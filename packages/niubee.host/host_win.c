@@ -407,7 +407,7 @@ int nh_init(int w, int h, const char *title) {
         vstate.bufferCount = 2;
         vstate.buffers = bufs;
         WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
-        cts.format = g_ctx.format;
+        cts.format = WGPUTextureFormat_BGRA8Unorm;
         WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
         fstate.module = imod;
         fstate.entryPoint = sv("fs");
