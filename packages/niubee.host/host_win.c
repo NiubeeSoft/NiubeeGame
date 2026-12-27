@@ -27,7 +27,11 @@ typedef struct {
     WGPUPipelineLayout playout;
     WGPUBindGroup ubg;
     WGPUBuffer uniform;
-    WGPUBuffer vbuf;
+    WGPUBuffer vbuf[3];
+    int vb_done[3];
+    uint32_t vb_ix;
+    uint32_t client_w;
+    uint32_t client_h;
     WGPUQueue queue;
     HWND hwnd;
     uint32_t keys;
@@ -42,6 +46,32 @@ static WGPUStringView sv(const char *s) {
     v.data = s;
     v.length = strlen(s);
     return v;
+}
+
+static void on_work_done(WGPUQueueWorkDoneStatus st, WGPUStringView m, void *u1, void *u2) {
+    (void)st; (void)m; (void)u2;
+    g_ctx.vb_done[(uintptr_t)u1] = 1;
+}
+
+/// Round-robin over three vertex buffers with a tiny bounded spin. GPU work
+/// finishes far inside one frame, so three slots apart is race-free in
+/// practice; the spin bound keeps a stalled work-done callback (seen on
+/// D3D12) from ever wedging the main thread.
+#define NH_VBUF_SPIN_MAX 200
+static uint32_t nh_pick_vbuf(void) {
+    uint32_t i = g_ctx.vb_ix;
+    for (int k = 0; k < NH_VBUF_SPIN_MAX && !g_ctx.vb_done[i]; k++) wgpuInstanceProcessEvents(g_ctx.instance);
+    g_ctx.vb_done[i] = 0;
+    g_ctx.vb_ix = (i + 1u) % 3u;
+    return i;
+}
+
+static void nh_fence_vbuf(uint32_t i) {
+    WGPUQueueWorkDoneCallbackInfo wi = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
+    wi.mode = WGPUCallbackMode_AllowSpontaneous;
+    wi.callback = on_work_done;
+    wi.userdata1 = (void *)(uintptr_t)i;
+    wgpuQueueOnSubmittedWorkDone(g_ctx.queue, wi);
 }
 
 static void on_adapter(WGPURequestAdapterStatus st, WGPUAdapter a, WGPUStringView m, void *u1, void *u2) {
@@ -82,6 +112,13 @@ static LRESULT CALLBACK nh_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (wp == VK_RIGHT) g_ctx.keys &= ~NH_KEY_RIGHT;
             else if (wp == VK_SPACE) g_ctx.keys &= ~NH_KEY_JUMP;
             return 0;
+        case WM_SIZE: {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            g_ctx.client_w = (uint32_t)(rc.right - rc.left);
+            g_ctx.client_h = (uint32_t)(rc.bottom - rc.top);
+            return 0;
+        }
         case WM_DESTROY:
             g_ctx.quit = 1;
             return 0;
@@ -160,7 +197,13 @@ int nh_init(int w, int h, const char *title) {
     g_ctx.uniform = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
     bdesc.size = (uint64_t)NH_MAX_QUADS_VERTS * 6 * sizeof(float);
     bdesc.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
-    g_ctx.vbuf = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+    g_ctx.vbuf[0] = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+    g_ctx.vbuf[1] = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+    g_ctx.vbuf[2] = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+    g_ctx.vb_done[0] = 1;
+    g_ctx.vb_done[1] = 1;
+    g_ctx.vb_done[2] = 1;
+    g_ctx.vb_ix = 0;
     float res[4] = { (float)scfg.width, (float)scfg.height, 0, 0 };
     wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uniform, 0, res, 16);
 
@@ -251,11 +294,33 @@ int nh_begin_frame(void) {
     if (!g_ctx.ready) return 1;
     nh_pump_messages();
     if (g_ctx.quit) return 1;
-    RECT rc;
-    GetClientRect(g_ctx.hwnd, &rc);
-    uint32_t w = (uint32_t)(rc.right - rc.left);
-    uint32_t h = (uint32_t)(rc.bottom - rc.top);
+    uint32_t w = g_ctx.client_w;
+    uint32_t h = g_ctx.client_h;
+    if (w == 0 || h == 0) {
+        RECT rc;
+        GetClientRect(g_ctx.hwnd, &rc);
+        w = (uint32_t)(rc.right - rc.left);
+        h = (uint32_t)(rc.bottom - rc.top);
+        g_ctx.client_w = w;
+        g_ctx.client_h = h;
+    }
     if (w > 0 && h > 0) {
+        // Reconfigure the swapchain when the client area changed (resize).
+        static uint32_t cfg_w = 0, cfg_h = 0;
+        if (w != cfg_w || h != cfg_h) {
+            cfg_w = w;
+            cfg_h = h;
+            wgpuSurfaceUnconfigure(g_ctx.surface);
+            WGPUSurfaceConfiguration scfg = WGPU_SURFACE_CONFIGURATION_INIT;
+            scfg.device = g_ctx.device;
+            scfg.format = g_ctx.format;
+            scfg.usage = WGPUTextureUsage_RenderAttachment;
+            scfg.alphaMode = WGPUCompositeAlphaMode_Auto;
+            scfg.presentMode = WGPUPresentMode_Fifo;
+            scfg.width = w;
+            scfg.height = h;
+            wgpuSurfaceConfigure(g_ctx.surface, &scfg);
+        }
         float res[4] = { (float)w, (float)h, 0, 0 };
         wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uniform, 0, res, 16);
     }
@@ -272,7 +337,8 @@ int nh_submit_quads(const float *verts, uint64_t n) {
     }
     uint64_t bytes = n * 6 * sizeof(float);
     if (bytes > (uint64_t)NH_MAX_QUADS_VERTS * 6 * sizeof(float)) return 1;
-    wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.vbuf, 0, verts, (size_t)bytes);
+    uint32_t vi = nh_pick_vbuf();
+    wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.vbuf[vi], 0, verts, (size_t)bytes);
     WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_ctx.device, &ced);
     WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
@@ -286,12 +352,13 @@ int nh_submit_quads(const float *verts, uint64_t n) {
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     wgpuRenderPassEncoderSetPipeline(rp, g_ctx.pipeline);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g_ctx.ubg, 0, NULL);
-    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.vbuf, 0, bytes);
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.vbuf[vi], 0, bytes);
     wgpuRenderPassEncoderDraw(rp, (uint32_t)n, 1, 0, 0);
     wgpuRenderPassEncoderEnd(rp);
     WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
     wgpuQueueSubmit(g_ctx.queue, 1, &cmd);
+    nh_fence_vbuf(vi);
     wgpuSurfacePresent(g_ctx.surface);
     wgpuTextureRelease(st.texture);
     return 0;
