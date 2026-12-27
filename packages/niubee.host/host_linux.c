@@ -19,3 +19,8 @@ int nh_upload_atlas(const uint8_t *px, uint32_t w, uint32_t h) { (void)px; (void
 int nh_draw_instances(const float *i, uint64_t n, int o) { (void)i; (void)n; (void)o; return 1; }
 uint64_t nh_gamepad_buttons(void) { return 0; }
 int nh_gamepad_axes(float *out, int n) { for (int i = 0; i < n; i++) out[i] = 0.0f; return 0; }
+void nh_set_gi(float amb) { (void)amb; }
+int nh_draw_lights(const float *i, uint64_t n) { (void)i; (void)n; return 1; }
+int nh_composite(void) { return 1; }
+int nh_present(void) { return 1; }
+void nh_rumble(int ms, float strong, float weak) { (void)ms; (void)strong; (void)weak; }
