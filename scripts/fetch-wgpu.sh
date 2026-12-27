@@ -17,6 +17,10 @@ fetch() { # fetch <asset> <dest-dir>
     tmp=$(mktemp -d)
     curl -fsSL "$BASE/$asset" -o "$tmp/w.zip"
     unzip -q -o "$tmp/w.zip" -d "$dest"
+    # Prefer the DLL import library under the plain name (see ci.yml note).
+    if [ -f "$dest/lib/wgpu_native.dll.lib" ]; then
+        cp "$dest/lib/wgpu_native.dll.lib" "$dest/lib/wgpu_native.lib"
+    fi
     rm -rf "$tmp"
     echo "fetched $asset -> $dest"
 }
