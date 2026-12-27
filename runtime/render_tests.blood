@@ -32,3 +32,59 @@ test "render: oversized/negative world rect is clipped without panic" {
     let gp = fb_offset(fb.w, 10u64, 20u64)
     assert fb.px[gp] == 96u8
 }
+
+test "render: fb_add_glow brightens centre and fades outward" {
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    fb_add_glow(mut fb, 32.0f32, 32.0f32, 16.0f32, 200u8, 100u8, 50u8)
+    let c = fb_offset(fb.w, 32u64, 32u64)
+    assert fb.px[c] > 150u8
+    // Far outside the radius stays black.
+    let o = fb_offset(fb.w, 2u64, 2u64)
+    assert fb.px[o] == 0u8
+    // Mid-radius is lit but dimmer than the centre.
+    let m = fb_offset(fb.w, 40u64, 32u64)
+    assert fb.px[m] > 0u8
+    assert fb.px[m] < fb.px[c]
+}
+
+test "render: fb_add_glow clips at buffer edges without panic" {
+    let fb = fb_new(32u64, 32u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    // Glow centred on the corner, mostly off-screen.
+    fb_add_glow(mut fb, 0.0f32, 0.0f32, 20.0f32, 255u8, 255u8, 255u8)
+    assert fb.px.len() == 32u64 * 32u64 * 4u64
+    let c = fb_offset(fb.w, 0u64, 0u64)
+    assert fb.px[c] > 100u8
+}
+
+fn glow_checksum() -> u64 {
+    let fb = fb_new(48u64, 48u64)
+    let f = fb
+    fb_add_glow(mut f, 24.0f32, 24.0f32, 18.0f32, 180u8, 90u8, 200u8)
+    let sum = 0u64
+    for i in 0..f.px.len() {
+        sum = sum + f.px[i].to_u64()
+    }
+    sum
+}
+
+test "render: fb_add_glow is deterministic" {
+    assert glow_checksum() == glow_checksum()
+}
+
+test "render: fb_draw_world_lights brightens around entities" {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 80.0f32, 200.0f32, 12.0f32, 12.0f32)
+    spawn_ent(mut w, 200.0f32, 100.0f32, 0.0f32, 0.0f32)
+    let base = fb_new(448u64, 280u64)
+    fb_draw_world(mut base, w)
+    let lit = fb_new(448u64, 280u64)
+    fb_draw_world(mut lit, w)
+    fb_draw_world_lights(mut lit, w)
+    // At the orb centre the lit frame's red channel exceeds the base frame's.
+    let lp = fb_offset(lit.w, 200u64, 100u64)
+    let bp = fb_offset(base.w, 200u64, 100u64)
+    assert lit.px[lp] > base.px[bp]
+}

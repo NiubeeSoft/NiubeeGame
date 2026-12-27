@@ -54,3 +54,64 @@ pub fn fb_draw_world(mut fb: Framebuffer, w: World) {
         draw_rect_world(mut fb, e.x - e.hw, e.y - e.hh, e.hw * 2.0f32, e.hh * 2.0f32, cr, cg, cb)
     }
 }
+
+/// Clamp a float channel value into [0, 255].
+fn clamp255(v: f32) -> u8 {
+    if v <= 0.0f32 { 0u8 } else { if v >= 255.0f32 { 255u8 } else { v.to_u8() } }
+}
+
+/// Additively blend a radial glow into `fb`, centred at world (cx, cy) with the
+/// given radius and colour. Intensity falls off linearly from centre to edge and
+/// each channel is clamped at 255. The glow's bounding box is clipped to the
+/// buffer. Uses IEEE sqrt (deterministic), so it is byte-identical on
+/// desktop, WASM and mobile — the software counterpart of the GPU light pass.
+pub fn fb_add_glow(mut fb: Framebuffer, cx: f32, cy: f32, radius: f32, r: u8, g: u8, b: u8) {
+    if radius <= 0.0f32 { return }
+    let fw = fb.w.to_f32()
+    let fh = fb.h.to_f32()
+    let bx0 = if cx - radius < 0.0f32 { 0.0f32 } else { cx - radius }
+    let by0 = if cy - radius < 0.0f32 { 0.0f32 } else { cy - radius }
+    let bx1r = cx + radius
+    let by1r = cy + radius
+    let bx1 = if bx1r > fw { fw } else { if bx1r < 0.0f32 { 0.0f32 } else { bx1r } }
+    let by1 = if by1r > fh { fh } else { if by1r < 0.0f32 { 0.0f32 } else { by1r } }
+    if bx1 <= bx0 || by1 <= by0 { return }
+    let x0 = bx0.to_u64()
+    let y0 = by0.to_u64()
+    let x1 = bx1.to_u64()
+    let y1 = by1.to_u64()
+    let rr = radius * radius
+    let rf = r.to_f32()
+    let gf = g.to_f32()
+    let bf = b.to_f32()
+    for py in y0..y1 {
+        let dy = py.to_f32() + 0.5f32 - cy
+        for px in x0..x1 {
+            let dx = px.to_f32() + 0.5f32 - cx
+            let d2 = dx * dx + dy * dy
+            if d2 <= rr {
+                let dist = std.f32.sqrt(d2)
+                let fall = 1.0f32 - dist / radius
+                let i = fb_offset(fb.w, px, py)
+                fb.px[i] = clamp255(fb.px[i].to_f32() + rf * fall)
+                fb.px[i + 1u64] = clamp255(fb.px[i + 1u64].to_f32() + gf * fall)
+                fb.px[i + 2u64] = clamp255(fb.px[i + 2u64].to_f32() + bf * fall)
+            }
+        }
+    }
+}
+
+/// Add the software light pass on top of `fb_draw_world`: a warm aura around the
+/// player and a coloured glow around each live entity (mirroring the GPU demo's
+/// additive light instances). Call after `fb_draw_world`.
+pub fn fb_draw_world_lights(mut fb: Framebuffer, w: World) {
+    let p = w.player
+    fb_add_glow(mut fb, p.x, p.y, 46.0f32, 255u8, 209u8, 115u8)
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if !e.alive { continue }
+        let (cr, cg, cb) = ent_color(e.kind, e.fly)
+        let rad = if e.kind == 0u64 { 22.0f32 } else { 26.0f32 }
+        fb_add_glow(mut fb, e.x, e.y, rad, cr, cg, cb)
+    }
+}
