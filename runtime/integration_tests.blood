@@ -1,0 +1,38 @@
+namespace niubee.runtime
+
+// End-to-end integration: a procedurally generated level must flow through the
+// asset pipeline into a World and survive a long fixed-step simulation without
+// crashing, staying stable and bit-deterministic (the deterministic-core payoff).
+
+/// Build a world from a generated scene and run `ticks` fixed steps with a
+/// simple input pattern; returns (player.x, player.y, collected, ent_n).
+fn sim_generated(seed: u64, ticks: u64) -> (f32, f32, u64, u64) {
+    let w = scene_to_world(gen_level(seed, 20u64, 6u64))
+    for i in 0..ticks {
+        let input = Input {
+            left: i % 7u64 == 0u64,
+            right: i % 5u64 == 0u64,
+            jump: i % 100u64 == 0u64,
+            jump_held: i % 100u64 < 10u64,
+        }
+        step_tick(mut w, input)
+    }
+    (w.player.x, w.player.y, w.collected, w.ent_n)
+}
+
+test "integration: generated level simulates stably and deterministically" {
+    let (x1, y1, c1, n1) = sim_generated(2026u64, 600u64)
+    // Stability: the player stayed within a sane band (no fall-through / blow-up).
+    assert x1 > -2000.0f32
+    assert x1 < 2000.0f32
+    assert y1 > -2000.0f32
+    assert y1 < 2000.0f32
+    // Entities survived the run (no despawn/index crash).
+    assert n1 > 0u64
+    // Determinism: identical seed => identical outcome, field for field.
+    let (x2, y2, c2, n2) = sim_generated(2026u64, 600u64)
+    assert x1 == x2
+    assert y1 == y2
+    assert c1 == c2
+    assert n1 == n2
+}
