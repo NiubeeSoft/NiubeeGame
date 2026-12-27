@@ -79,6 +79,9 @@ pub const MAX_ENTS: u64 = 256u64
     hw: f32
     hh: f32
     alive: bool
+    /// 0 = collectible orb (gravity+bounce), 1 = patrolling enemy (no
+    /// gravity, flips at its bounds, respawns the player on contact).
+    kind: u64 = 0u64
 }
 
 pub const ENT_ZERO: Ent = Ent { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32, hw: 6.0f32, hh: 6.0f32, alive: false }
@@ -104,6 +107,12 @@ pub const BENCH_TICKS: u64 = 2_000_000u64
     pub plat_lo: [f32; 8] = [0.0f32; 8]
     pub plat_hi: [f32; 8] = [0.0f32; 8]
     pub plat_dx: [f32; 8] = [0.0f32; 8]
+    /// Per-enemy patrol bounds (x of center) for kind==1 entities.
+    pub ent_lo: [f32; 256] = [-1.0f32; 256]
+    pub ent_hi: [f32; 256] = [1.0f32; 256]
+    /// Player respawn point, set by spawn_player.
+    pub respawn_x: f32 = 0.0f32
+    pub respawn_y: f32 = 0.0f32
     pub tick: u64
     pub ents: [Ent; 256]
     pub ent_n: u64
@@ -116,6 +125,18 @@ pub fn new_world() -> World {
 
 pub fn spawn_player(mut w: World, x: f32, y: f32, hw: f32, hh: f32) {
     w.player = Body { x, y, vx: 0.0f32, vy: 0.0f32, hw, hh, on_ground: false, py: y }
+    w.respawn_x = x
+    w.respawn_y = y
+}
+
+/// Spawns a patrolling enemy between `lo` and `hi` (center x) at `speed`.
+pub fn spawn_enemy(mut w: World, x: f32, y: f32, lo: f32, hi: f32, speed: f32) -> bool {
+    if w.ent_n >= MAX_ENTS { return false }
+    w.ents[w.ent_n] = Ent { x, y, vx: speed, vy: 0.0f32, hw: 10.0f32, hh: 10.0f32, alive: true, kind: 1u64 }
+    w.ent_lo[w.ent_n] = lo
+    w.ent_hi[w.ent_n] = hi
+    w.ent_n += 1u64
+    true
 }
 
 pub fn add_platform(mut w: World, r: Rect) {
@@ -174,6 +195,24 @@ fn step_ents(mut w: World) {
     for i in 0..w.ent_n {
         if !w.ents[i].alive { continue }
         let ne = w.ents[i]
+        if ne.kind == 1u64 {
+            // Patrol: horizontal only, flip at bounds, respawn on contact.
+            ne.x += ne.vx * TICK_DT
+            if ne.x < w.ent_lo[i] { ne.x = w.ent_lo[i]; ne.vx = -ne.vx }
+            if ne.x > w.ent_hi[i] { ne.x = w.ent_hi[i]; ne.vx = -ne.vx }
+            let px = w.player.x
+            let py = w.player.y
+            let phw = w.player.hw
+            let phh = w.player.hh
+            if (ne.x - px).abs() < ne.hw + phw && (ne.y - py).abs() < ne.hh + phh {
+                w.player.x = w.respawn_x
+                w.player.y = w.respawn_y
+                w.player.vx = 0.0f32
+                w.player.vy = 0.0f32
+            }
+            w.ents[i] = ne
+            continue
+        }
         ne.vy += g * TICK_DT
         ne.x += ne.vx * TICK_DT
         ne.y += ne.vy * TICK_DT
