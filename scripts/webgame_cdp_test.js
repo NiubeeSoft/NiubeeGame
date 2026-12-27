@@ -124,8 +124,8 @@ async function main() {
       pending.set(id, { res, rej });
       ws.send(JSON.stringify({ id, method, params }));
     });
-    const evaluate = async (expression) => {
-      const r = await send("Runtime.evaluate", { expression, returnByValue: true });
+    const evaluate = async (expression, awaitPromise = false) => {
+      const r = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise });
       if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description || "eval error");
       return r.result.value;
     };
@@ -219,6 +219,18 @@ async function main() {
     check("page synthesises level-clear SFX via wasm", sfxClear > 0, `bytes=${sfxClear}`);
     const audioInfo = await evaluate("JSON.stringify(window.__niubee.audio)");
     check("audio subsystem reachable without error", typeof audioInfo === "string" && audioInfo.length > 0, String(audioInfo));
+
+    // 8. PWA: the page links a web app manifest that serves valid JSON, so the
+    //    game can be installed to the home screen as a standalone app.
+    const pwa = await evaluate(`(async () => {
+      const link = document.querySelector('link[rel="manifest"]');
+      if (!link) return { linked: false };
+      const r = await fetch(link.href);
+      const m = await r.json();
+      return { linked: true, status: r.status, name: m.name || "", display: m.display || "", icons: (m.icons || []).length };
+    })()`, true);
+    check("PWA manifest linked and served", pwa.linked && pwa.status === 200, JSON.stringify(pwa));
+    check("manifest is standalone + has an icon", pwa.display === "standalone" && pwa.icons >= 1, `display=${pwa.display} icons=${pwa.icons}`);
 
     ws.close();
   } catch (e) {
