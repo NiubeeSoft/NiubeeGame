@@ -41,7 +41,9 @@ typedef struct {
     WGPUPipelineLayout playout;
     WGPUBindGroup ubg;
     WGPUBuffer uniform;
-    WGPUBuffer vbuf;
+    WGPUBuffer vbuf[2];
+    int vb_done[2];
+    uint32_t vb_ix;
     WGPUQueue queue;
     NSWindow *window;
     CAMetalLayer *layer;
@@ -90,6 +92,29 @@ static NSEvent *key_monitor(NSEvent *ev) {
     if ([ev type] == NSEventTypeKeyDown) on_key(ev, YES);
     else if ([ev type] == NSEventTypeKeyUp) on_key(ev, NO);
     return ev;
+}
+
+static void on_work_done(WGPUQueueWorkDoneStatus st, WGPUStringView m, void *u1, void *u2) {
+    (void)st; (void)m; (void)u2;
+    g_ctx.vb_done[(uintptr_t)u1] = 1;
+}
+
+/// Picks the next vertex buffer, waiting (bounded) for its previous frame's
+/// GPU work to finish so we never overwrite data still in flight.
+static uint32_t nh_pick_vbuf(void) {
+    uint32_t i = g_ctx.vb_ix;
+    for (int k = 0; k < 1000000 && !g_ctx.vb_done[i]; k++) wgpuInstanceProcessEvents(g_ctx.instance);
+    g_ctx.vb_done[i] = 0;
+    g_ctx.vb_ix = i ^ 1u;
+    return i;
+}
+
+static void nh_fence_vbuf(uint32_t i) {
+    WGPUQueueWorkDoneCallbackInfo wi = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
+    wi.mode = WGPUCallbackMode_AllowSpontaneous;
+    wi.callback = on_work_done;
+    wi.userdata1 = (void *)(uintptr_t)i;
+    wgpuQueueOnSubmittedWorkDone(g_ctx.queue, wi);
 }
 
 static void on_adapter(WGPURequestAdapterStatus st, WGPUAdapter a, WGPUStringView m, void *u1, void *u2) {
@@ -190,7 +215,11 @@ int nh_init(int w, int h, const char *title) {
         g_ctx.uniform = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
         bdesc.size = (uint64_t)NH_MAX_QUADS_VERTS * 6 * sizeof(float);
         bdesc.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
-        g_ctx.vbuf = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+        g_ctx.vbuf[0] = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+        g_ctx.vbuf[1] = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+        g_ctx.vb_done[0] = 1;
+        g_ctx.vb_done[1] = 1;
+        g_ctx.vb_ix = 0;
         float res[4] = { (float)w, (float)h, 0, 0 };
         wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uniform, 0, res, 16);
 
@@ -301,7 +330,8 @@ int nh_submit_quads(const float *verts, uint64_t n) {
         if ((st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal && st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) || st.texture == NULL) return 1;
         uint64_t bytes = n * 6 * sizeof(float);
         if (bytes > (uint64_t)NH_MAX_QUADS_VERTS * 6 * sizeof(float)) bytes = (uint64_t)NH_MAX_QUADS_VERTS * 6 * sizeof(float);
-        wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.vbuf, 0, verts, (size_t)bytes);
+        uint32_t vi = nh_pick_vbuf();
+        wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.vbuf[vi], 0, verts, (size_t)bytes);
 
         WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
         WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_ctx.device, &ced);
@@ -316,12 +346,13 @@ int nh_submit_quads(const float *verts, uint64_t n) {
         WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
         wgpuRenderPassEncoderSetPipeline(rp, g_ctx.pipeline);
         wgpuRenderPassEncoderSetBindGroup(rp, 0, g_ctx.ubg, 0, NULL);
-        wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.vbuf, 0, bytes);
+        wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.vbuf[vi], 0, bytes);
         wgpuRenderPassEncoderDraw(rp, (uint32_t)n, 1, 0, 0);
         wgpuRenderPassEncoderEnd(rp);
         WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
         WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
         wgpuQueueSubmit(g_ctx.queue, 1, &cmd);
+        nh_fence_vbuf(vi);
         wgpuSurfacePresent(g_ctx.surface);
         wgpuTextureRelease(st.texture);
     }
@@ -372,7 +403,11 @@ int nh_init_offscreen(int w, int h) {
     g_ctx.uniform = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
     bdesc.size = (uint64_t)NH_MAX_QUADS_VERTS * 6 * sizeof(float);
     bdesc.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
-    g_ctx.vbuf = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+    g_ctx.vbuf[0] = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+    g_ctx.vbuf[1] = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+    g_ctx.vb_done[0] = 1;
+    g_ctx.vb_done[1] = 1;
+    g_ctx.vb_ix = 0;
     float res[4] = { (float)w, (float)h, 0, 0 };
     wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uniform, 0, res, 16);
 
@@ -464,7 +499,8 @@ int nh_draw_offscreen(const float *verts, uint64_t n) {
     if (!g_ctx.ready || n == 0 || g_px == NULL) return 1;
     uint64_t bytes = n * 6 * sizeof(float);
     if (bytes > (uint64_t)NH_MAX_QUADS_VERTS * 6 * sizeof(float)) return 1;
-    wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.vbuf, 0, verts, (size_t)bytes);
+    uint32_t vi = nh_pick_vbuf();
+    wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.vbuf[vi], 0, verts, (size_t)bytes);
     WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_ctx.device, &ced);
     WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
@@ -478,7 +514,7 @@ int nh_draw_offscreen(const float *verts, uint64_t n) {
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     wgpuRenderPassEncoderSetPipeline(rp, g_ctx.pipeline);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g_ctx.ubg, 0, NULL);
-    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.vbuf, 0, bytes);
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.vbuf[vi], 0, bytes);
     wgpuRenderPassEncoderDraw(rp, (uint32_t)n, 1, 0, 0);
     wgpuRenderPassEncoderEnd(rp);
     WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
@@ -494,7 +530,9 @@ int nh_draw_offscreen(const float *verts, uint64_t n) {
     WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
     wgpuQueueSubmit(g_ctx.queue, 1, &cmd);
-    wgpuDevicePoll(g_ctx.device, true, NULL);
+    nh_fence_vbuf(vi);
+    // No blocking device poll: the mapAsync below fences on the copy itself,
+    // so the CPU overlaps with whatever GPU work is still in flight.
     // Transient map -> CPU copy -> unmap.
     g_map_done = 0;
     WGPUBufferMapCallbackInfo mi = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
