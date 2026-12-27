@@ -11,7 +11,7 @@ wgpu-native / Direct3D12 窗口渲染。本包随 CI 产出，附预编译 `win-
 2. 确认 `win-demo.exe` 与 `wgpu_native.dll` 在**同一文件夹**（压缩包已放在一处）；
 3. 双击 `win-demo.exe`，或在终端运行 `.\win-demo.exe`。
 
-会打开一个 448×280 窗口，终端同时打印 `fps / tick / collected` 状态行。
+会打开一个 448×280 窗口，终端打印启动阶段日志（`stage=main-enter → init-begin → init-rc → sfx-ready → begin-ok → first-submit-rc`）与操作提示横幅；实时 fps/tick/collected 统计仅在 debug 构建输出（release 构建剥离）。
 
 ### 操作（键盘）
 
