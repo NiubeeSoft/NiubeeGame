@@ -232,6 +232,16 @@ async function main() {
     check("PWA manifest linked and served", pwa.linked && pwa.status === 200, JSON.stringify(pwa));
     check("manifest is standalone + has an icon", pwa.display === "standalone" && pwa.icons >= 1, `display=${pwa.display} icons=${pwa.icons}`);
 
+    // 9. Level reset: the New Level button (same state-reset path the automatic
+    //    level-clear advance uses) loads a fresh seed and restarts the tick.
+    const seedBefore = await evaluate("window.__niubee.seed");
+    await evaluate("document.getElementById('btn-new').click()");
+    await sleep(180);
+    const seedAfter = await evaluate("window.__niubee.seed");
+    const tickAfter = await evaluate("window.__niubee.tick");
+    check("New Level loads a fresh seed", seedBefore !== seedAfter, `${seedBefore} -> ${seedAfter}`);
+    check("New Level restarts the tick counter", tickAfter < 60, `tick=${tickAfter} after reset`);
+
     ws.close();
   } catch (e) {
     console.error("test error:", e.message || e);
