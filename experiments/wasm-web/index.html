@@ -2,38 +2,67 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
   <title>NiubeeGame — WASM web renderer</title>
   <style>
-    body { font-family: system-ui, sans-serif; margin: 2rem; background: #111; color: #eee; }
-    canvas { background: #000; image-rendering: pixelated; border: 1px solid #333; max-width: 100%; }
+    body { font-family: system-ui, sans-serif; margin: 1rem; background: #111; color: #eee;
+           -webkit-user-select: none; user-select: none; touch-action: manipulation; }
+    canvas { background: #000; image-rendering: pixelated; border: 1px solid #333;
+             max-width: 100%; display: block; margin: 0 auto; }
     pre { color: #9fe; white-space: pre-wrap; }
     code { color: #fc6; }
     kbd { background: #333; border-radius: 3px; padding: 1px 6px; }
+    #controls { display: flex; gap: 12px; justify-content: center; margin: 1rem auto 0; max-width: 448px; }
+    .ctl { flex: 1; font-size: 2rem; padding: 1rem 0; background: #2a2a2a; color: #eee;
+           border: 1px solid #444; border-radius: 10px; -webkit-tap-highlight-color: transparent; }
+    .ctl:active { background: #444; }
   </style>
 </head>
 <body>
   <h1>NiubeeGame — interactive WASM software renderer</h1>
   <p>
     The engine's <code>wasm32-unknown-unknown</code> build simulates and renders a
-    procedurally generated level (with its GI light pass) entirely on the CPU, then
-    this page blits the pixels to a canvas via <code>putImageData</code>. JS owns the
-    frame loop and feeds input back each frame — no GPU host, no engine-side globals.
-    Runs in any modern browser including <strong>Android/iOS</strong>.
-  </p>
-  <p>
-    Controls: <kbd>←</kbd> <kbd>→</kbd> move, <kbd>Space</kbd> jump.
-    Build + serve: <code>sh scripts/build-web.sh</code> then
-    <code>cd experiments/wasm-web &amp;&amp; python3 -m http.server 8080</code>.
+    procedurally generated level (with GI light pass) on the CPU; this page blits the
+    pixels to a canvas via <code>putImageData</code>. Runs in any browser including
+    <strong>Android/iOS</strong> — use the on-screen buttons (touch) or
+    <kbd>←</kbd> <kbd>→</kbd> <kbd>Space</kbd> (keyboard).
   </p>
   <canvas id="screen" width="448" height="280" tabindex="0"></canvas>
+  <div id="controls">
+    <button id="btn-left" class="ctl" aria-label="move left">&#9664;</button>
+    <button id="btn-jump" class="ctl" aria-label="jump">&#9650;</button>
+    <button id="btn-right" class="ctl" aria-label="move right">&#9654;</button>
+  </div>
   <pre id="out">loading…</pre>
   <script>
     (async () => {
       const out = document.getElementById("out");
       const canvas = document.getElementById("screen");
       const ctx = canvas.getContext("2d");
-      canvas.focus();
+      const keys = { left: 0, right: 0, jump: 0 };
+
+      // Touch + mouse controls (on-screen buttons). preventDefault stops scroll/zoom.
+      function bind(id, key) {
+        const el = document.getElementById(id);
+        const on = (e) => { e.preventDefault(); keys[key] = 1; };
+        const off = (e) => { e.preventDefault(); keys[key] = 0; };
+        el.addEventListener("touchstart", on, { passive: false });
+        el.addEventListener("touchend", off, { passive: false });
+        el.addEventListener("touchcancel", off, { passive: false });
+        el.addEventListener("mousedown", on);
+        el.addEventListener("mouseup", off);
+        el.addEventListener("mouseleave", off);
+      }
+      bind("btn-left", "left");
+      bind("btn-jump", "jump");
+      bind("btn-right", "right");
+
+      // Keyboard controls.
+      const map = (code) =>
+        code === "ArrowLeft" ? "left" : code === "ArrowRight" ? "right" : code === "Space" ? "jump" : null;
+      addEventListener("keydown", (e) => { const k = map(e.code); if (k) { keys[k] = 1; e.preventDefault(); } });
+      addEventListener("keyup", (e) => { const k = map(e.code); if (k) keys[k] = 0; });
+
       try {
         const resp = await fetch("web.wasm");
         const bytes = await resp.arrayBuffer();
@@ -44,17 +73,11 @@
         const SEED = 12345n;
         const ptr = instance.exports.blood_alloc(need, 1);
         const img = ctx.createImageData(W, H);
-        for (let j = 3; j < img.data.length; j += 4) img.data[j] = 255; // prime alpha
-
-        const keys = { left: 0, right: 0, jump: 0 };
-        const map = (code) =>
-          code === "ArrowLeft" ? "left" : code === "ArrowRight" ? "right" : code === "Space" ? "jump" : null;
-        addEventListener("keydown", (e) => { const k = map(e.code); if (k) { keys[k] = 1; e.preventDefault(); } });
-        addEventListener("keyup", (e) => { const k = map(e.code); if (k) keys[k] = 0; });
+        for (let j = 3; j < img.data.length; j += 4) img.data[j] = 255;
 
         let tick = 0;
         function frame() {
-          tick += 1; // advance one fixed simulation step per displayed frame
+          tick += 1;
           instance.exports.niubee_render_input(ptr, need, SEED, BigInt(tick), keys.left, keys.right, keys.jump);
           const rgb = new Uint8Array(instance.exports.memory.buffer, ptr, need);
           for (let i = 0, j = 0; i < need; i += 3, j += 4) {
@@ -65,7 +88,7 @@
           ctx.putImageData(img, 0, 0);
           requestAnimationFrame(frame);
         }
-        out.textContent = "Running: hold ← / → to move, Space to jump. (CPU software renderer -> putImageData)";
+        out.textContent = "Running: touch the buttons or use ← / → / Space. (CPU software renderer -> putImageData)";
         requestAnimationFrame(frame);
       } catch (e) {
         out.textContent = "error: " + e + "\n(build web.wasm first: sh scripts/build-web.sh)";
