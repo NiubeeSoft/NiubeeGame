@@ -87,7 +87,6 @@ fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, 
 /// previous and current tick positions keeps motion fluid on high-Hz displays.
 fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 
-const SFX_SR: u32 = 22050u32
 
 /// Texture atlas: 8x8 tiles of 32px = 256x256 RGBA8. Tile ids:
 /// 0 player, 1 platform, 2..5 orb hues; unused tiles stay transparent.
@@ -115,48 +114,6 @@ fn synth_atlas() -> Vec<u8> {
         }
     }
     px.into_vec()
-}
-
-/// Synthesizes a mono 16-bit PCM blip and wraps it in a RIFF/WAVE container.
-/// `f0`->`f1` linear sweep in Hz; `square` picks chip-style sign(sin) tone.
-fn synth_blip(f0: f32, f1: f32, ms: u64, square: bool) -> Vec<u8> {
-    let frames = (SFX_SR.to_f64() * (ms.to_f64() / 1000.0)).to_u64()
-    let out = std.bytes.Bytes.new()
-    out.push_str("RIFF")
-    out.push_u32_le((36 + frames * 2u64).to_u32())
-    out.push_str("WAVE")
-    out.push_str("fmt ")
-    out.push_u32_le(16)
-    out.push_u16_le(1)
-    out.push_u16_le(1)
-    out.push_u32_le(SFX_SR)
-    out.push_u32_le((SFX_SR.to_u64() * 2u64).to_u32())
-    out.push_u16_le(2)
-    out.push_u16_le(16)
-    out.push_str("data")
-    out.push_u32_le((frames * 2u64).to_u32())
-    let phase = 0.0f32
-    for i in 0..frames {
-        let t = i.to_f32() / SFX_SR.to_f32()
-        let frac = t / (ms.to_f32() / 1000.0)
-        let f = f0 + (f1 - f0) * frac
-        phase += 6.2831853f32 * f / SFX_SR.to_f32()
-        let env = if frac > 1.0f32 { 0.0f32 } else { 1.0f32 - frac * 0.85f32 }
-        let wave = if square { if std.f32.sin(phase) >= 0.0f32 { 0.7f32 } else { -0.7f32 } } else { std.f32.sin(phase) }
-        let raw = (wave * env * 26000.0f32).to_i64()
-        let u = if raw < 0i64 { raw + 65536i64 } else { raw }
-        out.push_byte((u % 256i64).to_u8())
-        out.push_byte(((u / 256i64) % 256i64).to_u8())
-    }
-    out.into_vec()
-}
-
-/// Writes a blip to the temp dir; returns its path.
-fn write_sfx(name: str, bytes: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let tmp = std.sys.Env.var("TMPDIR") ?? "."
-    let path = std.path.join(tmp, name)
-    std.sys.Fs.write(path, bytes)?
-    path
 }
 
 fn play(path: str) -> i32 needs { niubee.host.NiubeeSfx, std.mem.Arena } fails { std.Malformed } {
@@ -339,8 +296,8 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host
     let atlas = synth_atlas()
     let tex_ok = niubee.host.NiubeeRenderTex.nh_upload_atlas(atlas.view_of(), ATLAS_PX, ATLAS_PX) > 0
     if !tex_ok { dbg("m2b: atlas upload failed") }
-    let jump_path = write_sfx("niubee_jump.wav", synth_blip(300.0f32, 620.0f32, 90u64, true))?
-    let collect_path = write_sfx("niubee_collect.wav", synth_blip(880.0f32, 1320.0f32, 70u64, false))?
+    let tmpdir = std.sys.Env.var("TMPDIR") ?? "."
+    let (jump_path, collect_path) = niubee.runtime.write_sfx_files(tmpdir)?
     let world = setup_world()
     let st0 = State { snap: Snap { px: 0.0f32, py: 0.0f32, phw: 0.0f32, phh: 0.0f32, plats: [niubee.runtime.RECT_ZERO; 8], plat_n: 0u64 }, tick: 0u64, collected: 0u64, ent_n: 0u64, fps: 0u64, frames: 0u64, win_ns: now0, render_ns: 0u64, render_frames: 0u64, panel_hz, pres_sum_ns: 0u64, pres_cnt: 0u64, pres_min_ns: 0u64, pres_max_ns: 0u64, last_pres_ns: 0u64, delta_ms: 0u64, hold_left_ns: 0u64, hold_right_ns: 0u64, press_jump: false, host_ok, seq: 0u64, render_alpha: 1.0f32, last_collected: 0u64, want_jump_sfx: false, ups_try: 0u64, ups_ok: 0u64 }
     let st = st0
