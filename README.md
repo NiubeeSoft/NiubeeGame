@@ -35,6 +35,9 @@ conservation, finite state, and shortest-path optimality):
   deterministic replay, and an xorshift64 RNG.
 - **AI** — A* pathfinding, flow-field navigation, and line-of-sight-gated chasing enemies.
 - **Effects** — a fixed-pool deterministic particle system (collection bursts, jump/landing dust).
+- **Camera** — a 2D viewport system for scrolling levels: world↔screen transforms, bounds
+  clamping, off-screen culling, smooth follow, and camera-aware rendering (see
+  `experiments/camera-demo`).
 
 ## Play it now — Android / iOS / desktop browser
 
