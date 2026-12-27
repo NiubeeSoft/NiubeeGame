@@ -294,30 +294,27 @@ int nh_init(int w, int h, const char *title) {
         float res[4] = { (float)w, (float)h, 0, 0 };
         wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uniform, 0, res, 16);
 
-        // Pipeline: triangle list, vec2f pos + vec4f color.
-        WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-        entry.binding = 0;
-        entry.visibility = WGPUShaderStage_Vertex;
-        entry.buffer.type = WGPUBufferBindingType_Uniform;
-        entry.buffer.minBindingSize = 16;
+        // Pipeline bind group layout: three bindings matching the fragment
+        // shader (which samples the atlas) and the Windows host — uniform@0
+        // (vertex), texture@1 + sampler@2 (fragment). Declaring only the uniform
+        // made wgpu reject the pipeline ("Error matching ShaderStages(FRAGMENT)").
+        // The bind group itself is built by nh_upload_atlas (which binds the real
+        // atlas texture + sampler), so it is not created here.
+        WGPUBindGroupLayoutEntry entries[3];
+        entries[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex,
+            .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform, .minBindingSize = 16 } };
+        entries[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
+            .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+        entries[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
+            .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
         WGPUBindGroupLayoutDescriptor bgld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-        bgld.entries = &entry;
-        bgld.entryCount = 1;
+        bgld.entries = entries;
+        bgld.entryCount = 3;
         g_ctx.bgl = wgpuDeviceCreateBindGroupLayout(g_ctx.device, &bgld);
         WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
         pld.bindGroupLayouts = &g_ctx.bgl;
         pld.bindGroupLayoutCount = 1;
         g_ctx.playout = wgpuDeviceCreatePipelineLayout(g_ctx.device, &pld);
-        WGPUBindGroupEntry be = WGPU_BIND_GROUP_ENTRY_INIT;
-        be.binding = 0;
-        be.buffer = g_ctx.uniform;
-        be.offset = 0;
-        be.size = 16;
-        WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-        bgd.layout = g_ctx.bgl;
-        bgd.entries = &be;
-        bgd.entryCount = 1;
-        g_ctx.ubg = wgpuDeviceCreateBindGroup(g_ctx.device, &bgd);
 
         WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
         wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
@@ -329,11 +326,17 @@ int nh_init(int w, int h, const char *title) {
         WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
         vstate.module = mod;
         vstate.entryPoint = sv("vs");
-        WGPUVertexAttribute attrs[2];
+        // The vertex shader reads three inputs (p: vec2f @loc0, c: vec4f @loc1,
+        // uv: vec2f @loc2), so the layout needs three attributes at stride 32
+        // (8 + 16 + 8). Declaring only two while setting attributeCount = 3 made
+        // wgpu read an uninitialised third attribute (invalid vertex format).
+        // Matches the Windows host's quad pipeline.
+        WGPUVertexAttribute attrs[3];
         attrs[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 0 };
         attrs[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x4, .offset = 8, .shaderLocation = 1 };
+        attrs[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
         WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-        vbl.arrayStride = 24;
+        vbl.arrayStride = 32;
         vbl.stepMode = WGPUVertexStepMode_Vertex;
         vbl.attributeCount = 3;
         vbl.attributes = attrs;
