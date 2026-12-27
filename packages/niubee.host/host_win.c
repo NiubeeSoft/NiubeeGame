@@ -866,6 +866,9 @@ void nh_set_gi(float amb) {
     wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.ambbuf, 0, u, 16);
 }
 
+/// Windowed pass 3 alias (win composite already presents the swapchain).
+int nh_present(void) { return nh_composite(); }
+
 uint32_t nh_keys(void) { return g_ctx.keys; }
 int nh_should_quit(void) { return g_ctx.quit; }
 void nh_shutdown(void) { g_ctx.ready = 0; }
