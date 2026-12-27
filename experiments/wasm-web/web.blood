@@ -124,6 +124,13 @@ pub fn niubee_render_input_hist(mut out: [u8], hist: [u8], seed: u64, ticks: u64
     let scene = niubee.runtime.gen_level(seed, 40u64, 6u64)
     let world = niubee.runtime.scene_to_world(scene)
     let total = niubee.runtime.orbs_remaining(world)
+    // Deterministic particle effects replayed alongside the simulation: each orb
+    // collection sparks a short burst at the player, aged every tick. Because the
+    // whole history is re-simulated each frame, only recent bursts are still alive
+    // (and visible) at the end - no persistent state required.
+    let ps = niubee.runtime.particle_system_new()
+    let prev_collected = world.collected
+    let dt = 1.0f32 / 60.0f32
     for i in 0..ticks {
         let b = if i < hist.len() { hist[i] } else { 0u8 }
         let input = niubee.runtime.Input {
@@ -133,11 +140,17 @@ pub fn niubee_render_input_hist(mut out: [u8], hist: [u8], seed: u64, ticks: u64
             jump_held: (b & 4u8) != 0u8,
         }
         niubee.runtime.step_tick(mut world, input)
+        if world.collected > prev_collected {
+            niubee.runtime.particle_burst(mut ps, world.player.x, world.player.y, 10u64, 60.0f32, 0.5f32, 255u8, 220u8, 90u8)
+            prev_collected = world.collected
+        }
+        niubee.runtime.particle_update(mut ps, dt, 120.0f32)
     }
     let collected = world.collected
     let fb = niubee.runtime.fb_new(fw, fh)
     niubee.runtime.fb_draw_world(mut fb, world)
     niubee.runtime.fb_draw_world_lights(mut fb, world)
+    niubee.runtime.fb_draw_particles(mut fb, ps)
     let oi = 0u64
     for y in 0..fh {
         for x in 0..fw {

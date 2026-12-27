@@ -60,6 +60,40 @@ fn clamp255(v: f32) -> u8 {
     if v <= 0.0f32 { 0u8 } else { if v >= 255.0f32 { 255u8 } else { v.to_u8() } }
 }
 
+/// Draw every live particle in `ps` into `fb` as a small additive dot whose
+/// colour is scaled by its remaining life (so bursts fade out). World coords map
+/// 1:1 to pixels; off-screen and negative positions are skipped. Call after
+/// `fb_draw_world` (and the light pass) so effects sit on top of the scene.
+/// Deterministic: pure pixel math over the particle pool.
+pub fn fb_draw_particles(mut fb: Framebuffer, ps: ParticleSystem) {
+    let fw = fb.w
+    let fh = fb.h
+    for i in 0..PARTICLE_MAX {
+        let p = ps.parts[i]
+        if !p.alive { continue }
+        let fade = if p.max_life > 0.0f32 { p.life / p.max_life } else { 0.0f32 }
+        if fade <= 0.0f32 { continue }
+        if p.x < 0.0f32 || p.y < 0.0f32 { continue }
+        let ix = p.x.to_u64()
+        let iy = p.y.to_u64()
+        if ix >= fw || iy >= fh { continue }
+        let cr = clamp255(p.r.to_f32() * fade)
+        let cg = clamp255(p.g.to_f32() * fade)
+        let cb = clamp255(p.b.to_f32() * fade)
+        for dy in 0..2u64 {
+            for dx in 0..2u64 {
+                let px = ix + dx
+                let py = iy + dy
+                if px >= fw || py >= fh { continue }
+                let o = fb_offset(fw, px, py)
+                fb.px[o] = clamp255(fb.px[o].to_f32() + cr.to_f32())
+                fb.px[o + 1u64] = clamp255(fb.px[o + 1u64].to_f32() + cg.to_f32())
+                fb.px[o + 2u64] = clamp255(fb.px[o + 2u64].to_f32() + cb.to_f32())
+            }
+        }
+    }
+}
+
 /// Additively blend a radial glow into `fb`, centred at world (cx, cy) with the
 /// given radius and colour. Intensity falls off linearly from centre to edge and
 /// each channel is clamped at 255. The glow's bounding box is clipped to the
