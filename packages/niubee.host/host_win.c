@@ -223,13 +223,29 @@ int nh_init(int w, int h, const char *title) {
     return 1;
 }
 
-int nh_begin_frame(void) {
-    if (!g_ctx.ready) return 1;
+/// Filtered pump: only key, destroy and quit messages are dispatched.
+/// Full-message pumping lets third-party IME hooks (seen crashing the first
+/// Windows build: SogouPY.ime / PicFace64.dll in the fault stack) run their
+/// own code inside our message path; this demo needs no IME, paint or
+/// composition messages, so we never hand those to the dispatcher.
+static void nh_pump_messages(void) {
     MSG msg;
-    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+    while (PeekMessageW(&msg, NULL, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE)) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    while (PeekMessageW(&msg, NULL, WM_DESTROY, WM_DESTROY, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    while (PeekMessageW(&msg, NULL, WM_QUIT, WM_QUIT, PM_REMOVE)) {
+        g_ctx.quit = 1;
+    }
+}
+
+int nh_begin_frame(void) {
+    if (!g_ctx.ready) return 1;
+    nh_pump_messages();
     if (g_ctx.quit) return 1;
     RECT rc;
     GetClientRect(g_ctx.hwnd, &rc);
