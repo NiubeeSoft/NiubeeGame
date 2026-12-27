@@ -107,14 +107,19 @@ jobs:
       - name: Package artifact
         shell: pwsh
         run: |
+          # Version = the git tag on tag pushes, else a short-sha dev version.
+          if ("${{ github.ref_type }}" -eq "tag") { $ver = "${{ github.ref_name }}" }
+          else { $ver = "0.0.0-" + "${{ github.sha }}".Substring(0, 7) }
+          Add-Content -Path $env:GITHUB_ENV -Value "PKG_VERSION=$ver"
           $stage = "$env:RUNNER_TEMP\pkg"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item win-demo.exe, wgpu_native.dll, README-win.md $stage
-          Compress-Archive -Path "$stage\*" -DestinationPath "NiubeeGame-win-${{ github.sha }}.zip"
+          Set-Content -Path "$stage\VERSION" -Value $ver
+          Compress-Archive -Path "$stage\*" -DestinationPath "NiubeeGame-win-$ver.zip"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: NiubeeGame-win-${{ github.sha }}
+          name: NiubeeGame-win-${{ env.PKG_VERSION }}
           path: NiubeeGame-win-${{ github.sha }}.zip
 
       - name: Attach to release (tags only)
@@ -123,6 +128,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh release create "${{ github.ref_name }}" "NiubeeGame-win-${{ github.sha }}.zip" `
+          gh release create "${{ github.ref_name }}" "NiubeeGame-win-$env:PKG_VERSION.zip" `
             --title "NiubeeGame ${{ github.ref_name }} (Windows)" `
             --notes "Automated Windows build: win-demo.exe + wgpu_native.dll. Run the exe next to the dll."
