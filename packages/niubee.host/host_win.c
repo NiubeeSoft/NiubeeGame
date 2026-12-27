@@ -1,6 +1,7 @@
 // NiubeeGame native host — Windows port (M2b+): Win32 window + wgpu-native
 // (Direct3D12 backend) surface from the HWND. Same C API as host.m's macOS
 // windowed path, so Blood-side bindings are platform-independent.
+#include <stdbool.h>
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
 #include <windows.h>
@@ -782,7 +783,6 @@ int nh_draw_instances(const float *inst, uint64_t n, int offscreen) {
 
 // --- Gamepad via XInput (dynamically loaded; absent dll => zeros) ----------
 #include <xinput.h>
-#include <stdbool.h>
 
 static DWORD (*g_xget)(DWORD, XINPUT_STATE *) = NULL;
 static DWORD (*g_xset)(DWORD, const XINPUT_VIBRATION *) = NULL;
