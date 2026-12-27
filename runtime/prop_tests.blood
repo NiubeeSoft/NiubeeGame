@@ -1,0 +1,70 @@
+namespace niubee.runtime
+
+// Property-based / fuzz tests for the core simulation. Instead of fixed example
+// inputs, these drive step_tick with pseudo-random (but deterministic, via the
+// engine's own xorshift RNG) inputs across many seeds and assert invariants that
+// must hold for ANY input sequence. This lives up to the engine's "verify"
+// philosophy and complements the example-based suite by probing edge cases.
+
+/// Run `ticks` steps on a generated level with RNG-driven inputs. Asserts the
+/// core invariants every tick - orb conservation (collecting moves one orb from
+/// "remaining" to "collected", so the total is conserved), monotonic collection,
+/// and finite/bounded player state - then returns a final-state checksum.
+/// Deterministic for a given (seed, input_seed), so any failure reproduces.
+fn prop_run(seed: u64, input_seed: u64, ticks: u64) -> i64 {
+    let w = scene_to_world(gen_level(seed, 12u64, 4u64))
+    let initial_orbs = orbs_remaining(w)
+    let rs = rng_new(input_seed)
+    let collected_prev = 0u64
+    for _ in 0..ticks {
+        let (f1, s1) = rng_f32(rs)
+        let (f2, s2) = rng_f32(s1)
+        rs = s2
+        let input = Input {
+            left: f1 < 0.34f32,
+            right: f1 >= 0.34f32 && f1 < 0.67f32,
+            jump: f2 < 0.25f32,
+            jump_held: f2 < 0.25f32,
+        }
+        step_tick(mut w, input)
+        // Orb conservation: the live-orb count plus the collected count is the
+        // level's starting orb total, every single tick.
+        assert w.collected + orbs_remaining(w) == initial_orbs
+        // Collection never goes backwards.
+        assert w.collected >= collected_prev
+        collected_prev = w.collected
+        // Player state stays finite (x == x is false only for NaN) and within
+        // generous bounds - the simulation must never blow up or diverge.
+        assert w.player.x == w.player.x
+        assert w.player.y == w.player.y
+        assert w.player.x > -100000.0f32 && w.player.x < 100000.0f32
+        assert w.player.y > -100000.0f32 && w.player.y < 100000.0f32
+    }
+    let qx = (w.player.x * 1000.0f32).to_i64()
+    let qy = (w.player.y * 1000.0f32).to_i64()
+    qx * 1000003i64 + qy + w.collected.to_i64() * 7919i64
+}
+
+test "prop: simulation is deterministic under random inputs" {
+    assert prop_run(111u64, 222u64, 200u64) == prop_run(111u64, 222u64, 200u64)
+    assert prop_run(987654u64, 13u64, 300u64) == prop_run(987654u64, 13u64, 300u64)
+    assert prop_run(42u64, 42u64, 150u64) == prop_run(42u64, 42u64, 150u64)
+}
+
+test "prop: orb conservation + finite state hold under random play" {
+    // prop_run asserts orb conservation + monotonic collection + finite/bounded
+    // player state every tick; running several seed/input combinations exercises
+    // varied trajectories (any invariant violation fails the test).
+    let _ = prop_run(1u64, 2u64, 400u64)
+    let _ = prop_run(555u64, 556u64, 400u64)
+    let _ = prop_run(20261228u64, 7u64, 400u64)
+    let _ = prop_run(99999u64, 12345u64, 500u64)
+}
+
+test "prop: different seeds and inputs give different outcomes" {
+    // Sanity that the fuzz inputs actually explore the state space (distinct
+    // seeds/inputs should not collapse to one trajectory).
+    let a = prop_run(1000u64, 1u64, 300u64)
+    let b = prop_run(2000u64, 2u64, 300u64)
+    assert a != b
+}
