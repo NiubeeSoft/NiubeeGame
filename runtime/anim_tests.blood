@@ -1,0 +1,71 @@
+namespace niubee.runtime
+
+// Build a 16-slot frame array from up to three tile ids (rest zeroed).
+fn f3x(a: u64, b: u64, c: u64) -> [u64; 16] {
+    [a, b, c, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+}
+
+test "anim: loop wraps around" {
+    let a = anim_make(f3x(10u64, 11u64, 12u64), 3u64, 4.0f32, ANIM_LOOP)
+    assert anim_len(a) == 3u64
+    assert anim_tile(a, 0u64) == 10u64
+    let st = anim_state_new()
+    let (t0, st) = anim_tick(a, st, 0.25f32)
+    assert t0 == 11u64
+    let (t1, st) = anim_tick(a, st, 0.25f32)
+    assert t1 == 12u64
+    let (t2, _) = anim_tick(a, st, 0.25f32)
+    assert t2 == 10u64
+}
+
+test "anim: once clamps to last frame and holds" {
+    let a = anim_make(f3x(5u64, 6u64, 7u64), 3u64, 2.0f32, ANIM_ONCE)
+    let st = anim_state_new()
+    let (t0, st) = anim_tick(a, st, 0.5f32)
+    assert t0 == 6u64
+    let (t1, st) = anim_tick(a, st, 0.5f32)
+    assert t1 == 7u64
+    let (t2, st) = anim_tick(a, st, 0.5f32)
+    assert t2 == 7u64
+    let (t3, _) = anim_tick(a, st, 100.0f32)
+    assert t3 == 7u64
+}
+
+test "anim: pingpong bounces without holding" {
+    let a = anim_make(f3x(20u64, 21u64, 22u64), 3u64, 4.0f32, ANIM_PINGPONG)
+    let st = anim_state_new()
+    let (t0, st) = anim_tick(a, st, 0.25f32)
+    assert t0 == 21u64
+    let (t1, st) = anim_tick(a, st, 0.25f32)
+    assert t1 == 22u64
+    let (t2, st) = anim_tick(a, st, 0.25f32)
+    assert t2 == 21u64
+    let (t3, st) = anim_tick(a, st, 0.25f32)
+    assert t3 == 20u64
+    let (t4, _) = anim_tick(a, st, 0.25f32)
+    assert t4 == 21u64
+}
+
+test "anim: sub-frame dt accumulates before advancing" {
+    let a = anim_make(f3x(1u64, 2u64, 0u64), 2u64, 2.0f32, ANIM_LOOP)
+    let st = anim_state_new()
+    let (t0, st) = anim_tick(a, st, 0.3f32)
+    assert t0 == 1u64
+    let (t1, _) = anim_tick(a, st, 0.3f32)
+    assert t1 == 2u64
+}
+
+test "anim: tile lookup clamps out-of-range index" {
+    let a = anim_make(f3x(3u64, 4u64, 0u64), 2u64, 1.0f32, ANIM_LOOP)
+    assert anim_tile(a, 0u64) == 3u64
+    assert anim_tile(a, 1u64) == 4u64
+    assert anim_tile(a, 99u64) == 4u64
+}
+
+test "anim: empty anim is safe" {
+    let a = anim_make(f3x(7u64, 0u64, 0u64), 0u64, 4.0f32, ANIM_LOOP)
+    let st = anim_state_new()
+    let (t, _) = anim_tick(a, st, 0.25f32)
+    assert t == 0u64
+    assert anim_tile(a, 0u64) == 0u64
+}

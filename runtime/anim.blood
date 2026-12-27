@@ -1,0 +1,95 @@
+namespace niubee.runtime
+
+// Minimal sprite-frame animation core: a fixed frame list played over time.
+// Pure data + math (no platform services), so it behaves identically on
+// desktop, mobile and WASM. Mirrors the ECS convention of @derive(Copy)
+// scalar/fixed-array structs (see ecs.blood's World/Body/Ent).
+
+/// Hard cap on frames per animation (keeps Anim a fixed-size Copy value).
+pub const ANIM_MAX_FRAMES: u64 = 16u64
+
+/// Playback modes for `Anim.mode`.
+pub const ANIM_ONCE: u64 = 0u64     // play to the last frame, then hold
+pub const ANIM_LOOP: u64 = 1u64     // wrap around forever
+pub const ANIM_PINGPONG: u64 = 2u64 // bounce 0..n-1..0 forever
+
+/// A sprite animation: up to ANIM_MAX_FRAMES atlas tile ids played at `fps`.
+@derive(Copy) pub struct Anim {
+    frames: [u64; 16],
+    n: u64,
+    fps: f32,
+    mode: u64,
+}
+
+/// Playback cursor for one Anim. Advance with `anim_tick`.
+@derive(Copy) pub struct AnimState {
+    index: u64,
+    t: f32,
+    dir: i32,
+    done: bool,
+}
+
+/// Construct an Anim from a frame list. Only the first `n` slots are used
+/// (n is clamped to ANIM_MAX_FRAMES); `fps` is frames-per-second.
+pub fn anim_make(frames: [u64; 16], n: u64, fps: f32, mode: u64) -> Anim {
+    let cnt = if n > ANIM_MAX_FRAMES { ANIM_MAX_FRAMES } else { n }
+    Anim { frames: frames, n: cnt, fps: fps, mode: mode }
+}
+
+/// Fresh playback cursor at frame 0.
+pub fn anim_state_new() -> AnimState {
+    AnimState { index: 0u64, t: 0.0f32, dir: 1i32, done: false }
+}
+
+/// Bounds-checked tile lookup: out-of-range indices clamp to the last frame.
+pub fn anim_tile(a: Anim, index: u64) -> u64 {
+    if a.n == 0u64 { return 0u64 }
+    let i = if index < a.n { index } else { a.n - 1u64 }
+    a.frames[i]
+}
+
+/// Number of active frames.
+pub fn anim_len(a: Anim) -> u64 { a.n }
+
+/// Advance playback by `dt` seconds. Returns (current tile id, updated state).
+/// Deterministic: the same (state, dt) sequence always yields the same tiles,
+/// keeping animation in lockstep with the fixed-step simulation (replays /
+/// netcode friendly). Advances first, then reports, so a fresh cursor reports
+/// its frame 0 only via `anim_tile` until the first non-zero `dt`.
+pub fn anim_tick(a: Anim, st: AnimState, dt: f32) -> (u64, AnimState) {
+    if a.n == 0u64 || a.fps <= 0.0f32 {
+        return (0u64, st)
+    }
+    if st.done {
+        // Play-once already finished: hold the last frame.
+        return (anim_tile(a, st.index), st)
+    }
+    let cur = st
+    cur.t = cur.t + dt * a.fps
+    loop {
+        if cur.t < 1.0f32 { break }
+        cur.t = cur.t - 1.0f32
+        if a.mode == ANIM_PINGPONG && a.n > 1u64 {
+            if cur.dir == 1i32 {
+                if cur.index == a.n - 1u64 { cur.dir = -1i32; cur.index = cur.index - 1u64 }
+                else { cur.index = cur.index + 1u64 }
+            } else {
+                if cur.index == 0u64 { cur.dir = 1i32; cur.index = cur.index + 1u64 }
+                else { cur.index = cur.index - 1u64 }
+            }
+        } else if a.mode == ANIM_LOOP || a.n <= 1u64 {
+            cur.index = (cur.index + 1u64) % a.n
+        } else {
+            // ANIM_ONCE: step one frame; stop and hold on the last.
+            if cur.index + 1u64 >= a.n {
+                cur.index = a.n - 1u64
+                cur.done = true
+                cur.t = 0.0f32
+                break
+            } else {
+                cur.index = cur.index + 1u64
+            }
+        }
+    }
+    (anim_tile(a, cur.index), cur)
+}
