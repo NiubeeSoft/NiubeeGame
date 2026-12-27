@@ -1,0 +1,65 @@
+namespace niubee.runtime
+
+test "particle: spawn activates a slot and count reflects it" {
+    let ps = particle_system_new()
+    assert particle_alive_count(ps) == 0u64
+    let ok = particle_spawn(mut ps, 10.0f32, 20.0f32, 5.0f32, -5.0f32, 1.0f32, 255u8, 0u8, 0u8)
+    assert ok
+    assert particle_alive_count(ps) == 1u64
+}
+
+test "particle: update integrates position" {
+    let ps = particle_system_new()
+    particle_spawn(mut ps, 0.0f32, 0.0f32, 10.0f32, 0.0f32, 1.0f32, 255u8, 255u8, 255u8)
+    particle_update(mut ps, 0.5f32, 0.0f32)
+    assert ps.parts[0].alive
+    assert ps.parts[0].x == 5.0f32
+    assert ps.parts[0].y == 0.0f32
+}
+
+test "particle: gravity curves velocity and expiry retires it" {
+    let ps = particle_system_new()
+    particle_spawn(mut ps, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.4f32, 200u8, 100u8, 50u8)
+    particle_update(mut ps, 0.2f32, 100.0f32)
+    assert ps.parts[0].alive
+    assert ps.parts[0].vy == 20.0f32
+    particle_update(mut ps, 0.3f32, 0.0f32)
+    assert !ps.parts[0].alive
+    assert particle_alive_count(ps) == 0u64
+}
+
+test "particle: burst spawns the requested count" {
+    let ps = particle_system_new()
+    let n = particle_burst(mut ps, 50.0f32, 50.0f32, 8u64, 30.0f32, 1.0f32, 255u8, 200u8, 0u8)
+    assert n == 8u64
+    assert particle_alive_count(ps) == 8u64
+}
+
+test "particle: pool capacity is respected" {
+    let ps = particle_system_new()
+    let spawned = 0u64
+    for i in 0..(PARTICLE_MAX + 5u64) {
+        if particle_spawn(mut ps, i.to_f32(), 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1u8, 1u8, 1u8) {
+            spawned = spawned + 1u64
+        }
+    }
+    assert spawned == PARTICLE_MAX
+    assert particle_alive_count(ps) == PARTICLE_MAX
+}
+
+fn burst_checksum() -> i64 {
+    let ps = particle_system_new()
+    particle_burst(mut ps, 10.0f32, 10.0f32, 12u64, 40.0f32, 0.5f32, 200u8, 100u8, 50u8)
+    particle_update(mut ps, 0.1f32, 50.0f32)
+    let sum = 0i64
+    for i in 0..PARTICLE_MAX {
+        if ps.parts[i].alive {
+            sum = sum + (ps.parts[i].x * 100.0f32).to_i64() + (ps.parts[i].y * 100.0f32).to_i64()
+        }
+    }
+    sum
+}
+
+test "particle: simulation is deterministic" {
+    assert burst_checksum() == burst_checksum()
+}

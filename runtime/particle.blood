@@ -1,0 +1,95 @@
+namespace niubee.runtime
+
+// Lightweight deterministic particle system for visual effects (collection
+// bursts, jump dust, sparks). A fixed-size pool avoids per-frame allocation, and
+// everything is plain scalar/float math, so it is deterministic and identical on
+// desktop, WASM/mobile and headless CI. Rendering is the caller's job (read the
+// live particles and draw them); this module owns simulation only.
+
+/// One particle. Copyable scalars only.
+@derive(Copy) pub struct Particle {
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+    pub life: f32       // seconds remaining
+    pub max_life: f32
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub alive: bool
+}
+
+/// Hard pool capacity.
+pub const PARTICLE_MAX: u64 = 256u64
+
+pub const PARTICLE_DEAD: Particle = Particle {
+    x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32,
+    life: 0.0f32, max_life: 0.0f32, r: 0u8, g: 0u8, b: 0u8, alive: false,
+}
+
+/// A fixed-capacity particle pool.
+@derive(Copy) pub struct ParticleSystem {
+    pub parts: [Particle; 256]
+}
+
+/// Empty pool (all slots dead).
+pub fn particle_system_new() -> ParticleSystem {
+    ParticleSystem { parts: [PARTICLE_DEAD; 256] }
+}
+
+/// Spawn one particle into a free slot. Returns false if the pool is full (no
+/// slot recycled), keeping gameplay allocation-free and predictable.
+pub fn particle_spawn(mut ps: ParticleSystem, x: f32, y: f32, vx: f32, vy: f32, life: f32, r: u8, g: u8, b: u8) -> bool {
+    for i in 0..PARTICLE_MAX {
+        if !ps.parts[i].alive {
+            ps.parts[i] = Particle { x: x, y: y, vx: vx, vy: vy, life: life, max_life: life, r: r, g: g, b: b, alive: true }
+            return true
+        }
+    }
+    false
+}
+
+/// Emit `count` particles radially from (cx, cy) at evenly spaced angles
+/// (deterministic), each moving at `speed` for `life` seconds.
+pub fn particle_burst(mut ps: ParticleSystem, cx: f32, cy: f32, count: u64, speed: f32, life: f32, r: u8, g: u8, b: u8) -> u64 {
+    let tau = 6.2831853f32
+    let spawned = 0u64
+    for k in 0..count {
+        let ang = tau * (k.to_f32() / count.to_f32())
+        let vx = std.f32.cos(ang) * speed
+        let vy = std.f32.sin(ang) * speed
+        if particle_spawn(mut ps, cx, cy, vx, vy, life, r, g, b) { spawned = spawned + 1u64 }
+    }
+    spawned
+}
+
+/// Advance every live particle by `dt` seconds: integrate position, apply
+/// `gravity` to vertical velocity, age, and retire expired particles.
+pub fn particle_update(mut ps: ParticleSystem, dt: f32, gravity: f32) {
+    for i in 0..PARTICLE_MAX {
+        if !ps.parts[i].alive { continue }
+        let p = ps.parts[i]
+        let nx = p.x + p.vx * dt
+        let ny = p.y + p.vy * dt
+        let nvy = p.vy + gravity * dt
+        let nl = p.life - dt
+        if nl <= 0.0f32 {
+            ps.parts[i].alive = false
+        } else {
+            ps.parts[i].x = nx
+            ps.parts[i].y = ny
+            ps.parts[i].vy = nvy
+            ps.parts[i].life = nl
+        }
+    }
+}
+
+/// Number of live particles.
+pub fn particle_alive_count(ps: ParticleSystem) -> u64 {
+    let n = 0u64
+    for i in 0..PARTICLE_MAX {
+        if ps.parts[i].alive { n = n + 1u64 }
+    }
+    n
+}
