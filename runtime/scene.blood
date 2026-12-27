@@ -39,6 +39,9 @@ namespace niubee.runtime
     pub lo: f32 = 0.0f32
     pub hi: f32 = 0.0f32
     pub speed: f32 = 0.0f32
+    /// Kind-1 enemies only: pursue the player when in range with line of sight
+    /// (instead of just patrolling). Survives a save/load round-trip.
+    pub chase: bool = false
 }
 
 /// A whole level: player spawn + platforms + entities.
@@ -74,7 +77,8 @@ pub fn world_to_scene(w: World) -> Scene {
         let lo = if e.kind == 1u64 { w.ent_lo[i] } else { 0.0f32 }
         let hi = if e.kind == 1u64 { w.ent_hi[i] } else { 0.0f32 }
         let sp = if e.kind == 1u64 { w.ent_speed[i] } else { 0.0f32 }
-        ents.push(SceneEnt { kind: e.kind, x: e.x, y: e.y, vx: e.vx, vy: e.vy, hw: e.hw, hh: e.hh, fly: e.fly, lo: lo, hi: hi, speed: sp })
+        let chase = if e.kind == 1u64 { e.chase } else { false }
+        ents.push(SceneEnt { kind: e.kind, x: e.x, y: e.y, vx: e.vx, vy: e.vy, hw: e.hw, hh: e.hh, fly: e.fly, lo: lo, hi: hi, speed: sp, chase: chase })
     }
     Scene {
         player_x: w.player.x,
@@ -103,10 +107,15 @@ pub fn scene_to_world(s: Scene) -> World {
     for e in s.ents {
         if e.kind == 0u64 {
             spawn_ent(mut w, e.x, e.y, e.vx, e.vy)
-        } else if e.kind == 1u64 && e.fly {
-            spawn_flying_enemy(mut w, e.x, e.y, e.lo, e.hi, e.speed)
         } else if e.kind == 1u64 {
-            spawn_enemy(mut w, e.x, e.y, e.lo, e.hi, e.speed)
+            if e.fly {
+                spawn_flying_enemy(mut w, e.x, e.y, e.lo, e.hi, e.speed)
+            } else {
+                spawn_enemy(mut w, e.x, e.y, e.lo, e.hi, e.speed)
+            }
+            if e.chase {
+                set_ent_chase(mut w, w.ent_n - 1u64, true)
+            }
         } else if e.kind == 2u64 {
             spawn_pad(mut w, e.x, e.y, e.hw)
         } else if e.kind == 3u64 {
