@@ -28,6 +28,47 @@ jobs:
           blood test
           blood check
 
+  wasm:
+    name: wasm portability + determinism (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch packages
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood pkg fetch
+      - name: WASM probe determinism (wasip1)
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood build wasm.probe.main --target wasm32-wasip1 -o /tmp/probe.wasm
+          A=$(node scripts/run-wasm.js /tmp/probe.wasm)
+          B=$(node scripts/run-wasm.js /tmp/probe.wasm)
+          echo "probe run A: $A"
+          echo "probe run B: $B"
+          if [ -z "$A" ]; then echo "::error::wasm probe produced no output"; exit 1; fi
+          if [ "$A" != "$B" ]; then echo "::error::wasm probe not deterministic"; exit 1; fi
+      - name: WASM web module JS-callable + deterministic (unknown-unknown)
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood build wasm.web --target wasm32-unknown-unknown --emit cdylib -o /tmp/web.wasm
+          node -e '
+            const fs = require("fs");
+            WebAssembly.instantiate(fs.readFileSync("/tmp/web.wasm"), {}).then(({ instance }) => {
+              if (instance.exports.__wasm_call_ctors) instance.exports.__wasm_call_ctors();
+              const a = instance.exports.niubee_sim_checksum(BigInt(12345), BigInt(300));
+              const b = instance.exports.niubee_sim_checksum(BigInt(12345), BigInt(300));
+              const c = instance.exports.niubee_sim_checksum(BigInt(999), BigInt(300));
+              if (a !== b) { console.error("::error::wasm-web checksum not deterministic"); process.exit(1); }
+              if (a === c) { console.error("::error::wasm-web checksum not seed-sensitive"); process.exit(1); }
+              console.log("wasm-web ok: deterministic + seed-sensitive (" + a.toString() + ")");
+            }).catch((e) => { console.error("::error::" + e); process.exit(1); });
+          '
+
   bench:
     name: perf gate (ubuntu)
     runs-on: ubuntu-latest
