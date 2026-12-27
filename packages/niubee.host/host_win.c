@@ -782,6 +782,7 @@ int nh_draw_instances(const float *inst, uint64_t n, int offscreen) {
 
 // --- Gamepad via XInput (dynamically loaded; absent dll => zeros) ----------
 #include <xinput.h>
+#include <stdbool.h>
 
 static DWORD (*g_xget)(DWORD, XINPUT_STATE *) = NULL;
 static DWORD (*g_xset)(DWORD, const XINPUT_VIBRATION *) = NULL;
