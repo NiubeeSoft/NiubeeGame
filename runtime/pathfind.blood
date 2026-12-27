@@ -1,0 +1,103 @@
+namespace niubee.runtime
+
+// Deterministic 4-connected A* pathfinding over a grid. Pure data + integer
+// math, so it is bit-identical across platforms (desktop, WASM/mobile, CI) and
+// free of any host dependency. Foundation for enemy chase AI, NPC navigation and
+// procedural-level validation.
+
+/// A grid cell (column, row).
+@derive(Copy) pub struct Cell {
+    pub x: u64
+    pub y: u64
+}
+
+fn manhattan(ax: u64, ay: u64, bx: u64, by: u64) -> i64 {
+    let dx = if ax > bx { ax - bx } else { bx - ax }
+    let dy = if ay > by { ay - by } else { by - ay }
+    (dx + dy).to_i64()
+}
+
+fn reverse_cells(v: Vec<Cell>) -> Vec<Cell> {
+    let n = v.len()
+    let out = Vec.with_capacity<Cell>(n)
+    for i in 0..n {
+        out.push(v[n - 1u64 - i])
+    }
+    out
+}
+
+/// A* from (sx,sy) to (gx,gy) over a row-major `blocked` bitmap of w*h cells
+/// (true = wall). Returns the path start..goal inclusive, or empty if the goal
+/// is unreachable / out of bounds / blocked. Equal-cost ties break toward the
+/// lower cell index, so identical inputs always yield the identical path.
+pub fn astar(w: u64, h: u64, blocked: Vec<bool>, sx: u64, sy: u64, gx: u64, gy: u64) -> Vec<Cell> {
+    let none = Vec.new<Cell>()
+    if sx >= w || sy >= h || gx >= w || gy >= h { return none }
+    let n = w * h
+    if blocked[sy * w + sx] || blocked[gy * w + gx] { return none }
+    if sx == gx && sy == gy {
+        none.push(Cell { x: sx, y: sy })
+        return none
+    }
+
+    let inf = 1_000_000_000i64
+    let g = Vec.filled<i64>(n, inf)
+    let came = Vec.filled<i64>(n, -1i64)
+    let closed = Vec.filled<bool>(n, false)
+    let open = Vec.new<u64>()
+    let start = sy * w + sx
+    let goal = gy * w + gx
+    g[start] = 0i64
+    open.push(start)
+
+    while open.len() > 0u64 {
+        // Pick the open node with the lowest f = g + heuristic (tie: lowest index).
+        let bi = 0u64
+        let bf = inf * 2i64
+        for k in 0..open.len() {
+            let c = open[k]
+            if closed[c] { continue }
+            let f = g[c] + manhattan(c % w, c / w, gx, gy)
+            if f < bf || (f == bf && c < open[bi]) {
+                bf = f
+                bi = k
+            }
+        }
+        if bf >= inf { break }
+        let cur = open[bi]
+        closed[cur] = true
+        if cur == goal {
+            // Walk parents from the goal back to the start (came[start] == -1),
+            // collecting both endpoints, then reverse into start..goal order.
+            let path = Vec.new<Cell>()
+            let p = cur.to_i64()
+            while p != -1i64 {
+                let u = p.to_u64()
+                path.push(Cell { x: u % w, y: u / w })
+                p = came[u]
+            }
+            return reverse_cells(path)
+        }
+        let cx = cur % w
+        let cy = cur / w
+        let tent = g[cur] + 1i64
+        // Four neighbours in a fixed order (up, down, left, right).
+        if cy > 0u64 {
+            let ni = (cy - 1u64) * w + cx
+            if !blocked[ni] && !closed[ni] && tent < g[ni] { g[ni] = tent; came[ni] = cur.to_i64(); open.push(ni) }
+        }
+        if cy + 1u64 < h {
+            let ni = (cy + 1u64) * w + cx
+            if !blocked[ni] && !closed[ni] && tent < g[ni] { g[ni] = tent; came[ni] = cur.to_i64(); open.push(ni) }
+        }
+        if cx > 0u64 {
+            let ni = cy * w + (cx - 1u64)
+            if !blocked[ni] && !closed[ni] && tent < g[ni] { g[ni] = tent; came[ni] = cur.to_i64(); open.push(ni) }
+        }
+        if cx + 1u64 < w {
+            let ni = cy * w + (cx + 1u64)
+            if !blocked[ni] && !closed[ni] && tent < g[ni] { g[ni] = tent; came[ni] = cur.to_i64(); open.push(ni) }
+        }
+    }
+    none
+}
