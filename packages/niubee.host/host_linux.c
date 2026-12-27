@@ -1,6 +1,7 @@
 // Linux link stubs: the bench path never calls into the host, but dyld/ld
 // still need the symbols to resolve. Every entry returns "unavailable".
 #include <stdint.h>
+#include <stddef.h>
 
 int nh_init_offscreen(int w, int h) { (void)w; (void)h; return 0; }
 int nh_draw_offscreen(const float *v, uint64_t n) { (void)v; (void)n; return 1; }
