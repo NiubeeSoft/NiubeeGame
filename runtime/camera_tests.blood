@@ -89,3 +89,52 @@ test "camera: follow is deterministic" {
     assert a.x == b.x
     assert a.y == b.y
 }
+
+test "camera: screen_shake_offset is zero outside the active window" {
+    let (dx, dy) = screen_shake_offset(-1.0f32, 10.0f32, 0.5f32, 20.0f32, 0.0f32)
+    assert dx == 0.0f32 && dy == 0.0f32                       // before start
+    let (dx2, dy2) = screen_shake_offset(0.5f32, 10.0f32, 0.5f32, 20.0f32, 0.0f32)
+    assert dx2 == 0.0f32 && dy2 == 0.0f32                      // at/after duration
+    let (dx3, dy3) = screen_shake_offset(0.1f32, 0.0f32, 0.5f32, 20.0f32, 0.0f32)
+    assert dx3 == 0.0f32 && dy3 == 0.0f32                      // zero strength
+}
+
+test "camera: screen_shake_offset starts at full strength and decays deterministically" {
+    // t=0, phase=0: dx = sin(0)*strength = 0, dy = cos(0)*strength = strength.
+    let (dx0, dy0) = screen_shake_offset(0.0f32, 8.0f32, 0.4f32, 30.0f32, 0.0f32)
+    assert dx0 == 0.0f32
+    assert dy0 == 8.0f32
+    // Near the end (t=0.3 of duration 0.4) the amplitude has decayed to 25%.
+    let (_, dyE) = screen_shake_offset(0.3f32, 8.0f32, 0.4f32, 30.0f32, 0.0f32)
+    assert dyE >= -2.0f32 && dyE <= 2.0f32
+    // Deterministic: identical inputs give identical outputs.
+    let (ax, ay) = screen_shake_offset(0.13f32, 6.0f32, 0.5f32, 25.0f32, 1.2f32)
+    let (bx, by) = screen_shake_offset(0.13f32, 6.0f32, 0.5f32, 25.0f32, 1.2f32)
+    assert ax == bx && ay == by
+}
+
+test "camera: shake state activates, advances, and retires" {
+    let s = shake_state_new()
+    assert !s.active
+    let started = shake_start(10.0f32, 0.2f32, 30.0f32, 0.0f32)
+    assert started.active
+    assert started.t == 0.0f32
+    let (s1, _, _) = shake_tick(started, 0.1f32)
+    assert s1.active                    // 0.1 < 0.2 duration
+    assert s1.t == 0.1f32
+    let (s2, dx2, dy2) = shake_tick(s1, 0.15f32)   // t = 0.25 >= duration -> retire
+    assert !s2.active
+    assert dx2 == 0.0f32 && dy2 == 0.0f32
+    // An idle state stays idle with zero offset.
+    let (idle, ix, iy) = shake_tick(shake_state_new(), 0.5f32)
+    assert !idle.active && ix == 0.0f32 && iy == 0.0f32
+}
+
+test "camera: camera_shaken shifts the camera by the offset" {
+    let cam = camera_new(100.0f32, 50.0f32, 200.0f32, 100.0f32)
+    let shaken = camera_shaken(cam, 5.0f32, -3.0f32)
+    assert shaken.x == 105.0f32
+    assert shaken.y == 47.0f32
+    assert shaken.screen_w == 200.0f32
+    assert shaken.screen_h == 100.0f32
+}

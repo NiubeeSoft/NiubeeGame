@@ -96,3 +96,58 @@ pub fn camera_follow(cam: Camera, tx: f32, ty: f32, max_step: f32, world_w: f32,
     }
     camera_clamp(c, world_w, world_h)
 }
+
+/// Deterministic screen-shake offset. Given elapsed time `t` since a shake began,
+/// a peak `strength` (pixels), `duration`, `frequency`, and `phase`, returns the
+/// (dx, dy) pixel offset. Pure trig math (no RNG) => deterministic and identical on
+/// desktop, WASM/mobile and headless, so it is safe for replay / netcode. Strength
+/// decays linearly to zero over `duration`; outside [0, duration) the offset is 0.
+pub fn screen_shake_offset(t: f32, strength: f32, duration: f32, frequency: f32, phase: f32) -> (f32, f32) {
+    if t < 0.0f32 || t >= duration || strength <= 0.0f32 || duration <= 0.0f32 {
+        return (0.0f32, 0.0f32)
+    }
+    let decay = 1.0f32 - t / duration
+    let amp = strength * decay
+    let w = 6.2831853f32 * frequency * t + phase
+    let dx = std.f32.sin(w) * amp
+    let dy = std.f32.cos(w * 1.3f32) * amp
+    (dx, dy)
+}
+
+/// Stateful screen shake: trigger it on gameplay events (heavy landing, impact,
+/// collection), advance it each frame, and read the resulting offset. Deterministic
+/// for a given trigger + dt sequence.
+@derive(Copy) pub struct ShakeState {
+    pub t: f32
+    pub strength: f32
+    pub duration: f32
+    pub frequency: f32
+    pub phase: f32
+    pub active: bool
+}
+
+/// An idle (inactive) shake state.
+pub fn shake_state_new() -> ShakeState {
+    ShakeState { t: 0.0f32, strength: 0.0f32, duration: 0.0f32, frequency: 0.0f32, phase: 0.0f32, active: false }
+}
+
+/// (Re)start a shake with the given peak strength, duration, frequency and phase.
+/// `phase` adds deterministic variety between triggers. Returns the new active state.
+pub fn shake_start(strength: f32, duration: f32, frequency: f32, phase: f32) -> ShakeState {
+    ShakeState { t: 0.0f32, strength: strength, duration: duration, frequency: frequency, phase: phase, active: true }
+}
+
+/// Advance the shake by `dt` seconds; returns the new state and the current
+/// (dx, dy) offset. Deactivates (zero offset thereafter) once the duration elapses.
+pub fn shake_tick(s: ShakeState, dt: f32) -> (ShakeState, f32, f32) {
+    if !s.active { return (s, 0.0f32, 0.0f32) }
+    let t = s.t + dt
+    let (dx, dy) = screen_shake_offset(t, s.strength, s.duration, s.frequency, s.phase)
+    let active = t < s.duration
+    (ShakeState { t: t, strength: s.strength, duration: s.duration, frequency: s.frequency, phase: s.phase, active: active }, dx, dy)
+}
+
+/// A camera shifted by a screen-shake offset, for rendering with shake applied.
+pub fn camera_shaken(cam: Camera, dx: f32, dy: f32) -> Camera {
+    camera_new(cam.x + dx, cam.y + dy, cam.screen_w, cam.screen_h)
+}
