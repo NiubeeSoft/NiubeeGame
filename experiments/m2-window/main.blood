@@ -59,6 +59,7 @@ const DEAD_Y: f32 = -999.0f32
     want_jump_sfx: bool
     ups_try: u64
     ups_ok: u64
+    light_fail: u64
 }
 
 fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, b: f32, tile: u64) {
@@ -112,6 +113,17 @@ fn synth_atlas() -> Vec<u8> {
         for x in 0..ATLAS_PX {
             let tile = (y.to_u64() / ATLAS_TILE) * ATLAS_N + (x.to_u64() / ATLAS_TILE)
             let (r, g, b, a) = tile_color(tile)
+            if tile == 7u64 {
+                // Radial falloff glow tile: white core fading to transparent.
+                let cx = (x.to_f32() + 0.5f32) - (tile % ATLAS_N).to_f32() * ATLAS_TILE.to_f32() - ATLAS_TILE.to_f32() / 2.0f32
+                let cy = (y.to_f32() + 0.5f32) - (tile / ATLAS_N).to_f32() * ATLAS_TILE.to_f32() - ATLAS_TILE.to_f32() / 2.0f32
+                let half = ATLAS_TILE.to_f32() / 2.0f32
+                let d = std.f32.sqrt(cx * cx + cy * cy) / half
+                let fall = if d > 1.0f32 { 0.0f32 } else { (1.0f32 - d) * (1.0f32 - d) }
+                let av = (fall * 255.0f32).to_u64()
+                px.push_byte(255u8); px.push_byte(255u8); px.push_byte(255u8); px.push_byte(av.to_u8())
+                continue
+            }
             px.push_byte(r); px.push_byte(g); px.push_byte(b); px.push_byte(a)
         }
     }
@@ -181,6 +193,30 @@ fn build_inst_into(w: niubee.runtime.World, prev: [f32], alpha: f32, mut out: Ve
     }
 }
 
+/// Additive glow instances: player aura, per-orb halo, enemy menace.
+fn build_lights_into(w: niubee.runtime.World, prev: [f32], alpha: f32, mut out: Vec<f32>) {
+    out.clear()
+    let p = w.player
+    let px = if prev[0] <= -900.0f32 { p.x } else { lerp(prev[0], p.x, alpha) }
+    let py = if prev[1] <= -900.0f32 { p.y } else { lerp(prev[1], p.y, alpha) }
+    push_inst(mut out, px, py, 46.0f32, 46.0f32, 1.0f32, 0.82f32, 0.45f32, 7u64)
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if !e.alive { continue }
+        let ox = if prev[2 + i * 2u64] <= -900.0f32 { e.x } else { lerp(prev[2 + i * 2u64], e.x, alpha) }
+        let oy = if prev[3 + i * 2u64] <= -900.0f32 { e.y } else { lerp(prev[3 + i * 2u64], e.y, alpha) }
+        if e.kind == 1u64 {
+            push_inst(mut out, ox, oy, 24.0f32, 24.0f32, 0.95f32, 0.25f32, 0.25f32, 7u64)
+        } else {
+            let hue = i % 4u64
+            let r = if hue == 0u64 { 0.95f32 } else { if hue == 1u64 { 0.35f32 } else { if hue == 2u64 { 0.55f32 } else { 0.90f32 } } }
+            let g = if hue == 0u64 { 0.45f32 } else { if hue == 1u64 { 0.75f32 } else { if hue == 2u64 { 0.85f32 } else { 0.55f32 } } }
+            let b = if hue == 0u64 { 0.55f32 } else { if hue == 1u64 { 0.95f32 } else { if hue == 2u64 { 0.45f32 } else { 0.95f32 } } }
+            push_inst(mut out, ox, oy, 18.0f32, 18.0f32, r, g, b, 7u64)
+        }
+    }
+}
+
 fn push_inst(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, b: f32, tile: u64) {
     let ts = 1.0f32 / ATLAS_N.to_f32()
     v.push(x); v.push(y)
@@ -194,7 +230,7 @@ fn push_inst(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, 
 fn capture_prev(w: niubee.runtime.World, mut prev: Vec<f32>) {
     prev[0] = w.player.x
     prev[1] = w.player.y
-    for i in 0..ORBS {
+    for i in 0..w.ent_n {
         let e = w.ents[i]
         prev[2 + i * 2u64] = e.x
         prev[3 + i * 2u64] = if e.alive { e.y } else { -999.0f32 }
@@ -304,7 +340,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     move cmds
 }
 
-fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host.NiubeeSfx, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderInst, niubee.host.NiubeePad, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host.NiubeeSfx, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderInst, niubee.host.NiubeeRenderLight, niubee.host.NiubeePad, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let host_ok = niubee.host.NiubeeHost.nh_init_offscreen(448, 280) > 0
     let sh = ui.Window.open(472.0, 352.0, "NiubeeGame M2b Window Demo", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
@@ -319,11 +355,12 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host
     let tmpdir = std.sys.Env.var("TMPDIR") ?? "."
     let (jump_path, collect_path) = niubee.runtime.write_sfx_files(tmpdir)?
     let world = setup_world()
-    let st0 = State { snap: Snap { px: 0.0f32, py: 0.0f32, phw: 0.0f32, phh: 0.0f32, plats: [niubee.runtime.RECT_ZERO; 8], plat_n: 0u64 }, tick: 0u64, collected: 0u64, ent_n: 0u64, fps: 0u64, frames: 0u64, win_ns: now0, render_ns: 0u64, render_frames: 0u64, panel_hz, pres_sum_ns: 0u64, pres_cnt: 0u64, pres_min_ns: 0u64, pres_max_ns: 0u64, last_pres_ns: 0u64, delta_ms: 0u64, hold_left_ns: 0u64, hold_right_ns: 0u64, hold_jump_ns: 0u64, press_jump: false, host_ok, seq: 0u64, render_alpha: 1.0f32, last_collected: 0u64, want_jump_sfx: false, ups_try: 0u64, ups_ok: 0u64 }
+    let st0 = State { snap: Snap { px: 0.0f32, py: 0.0f32, phw: 0.0f32, phh: 0.0f32, plats: [niubee.runtime.RECT_ZERO; 8], plat_n: 0u64 }, tick: 0u64, collected: 0u64, ent_n: 0u64, fps: 0u64, frames: 0u64, win_ns: now0, render_ns: 0u64, render_frames: 0u64, panel_hz, pres_sum_ns: 0u64, pres_cnt: 0u64, pres_min_ns: 0u64, pres_max_ns: 0u64, last_pres_ns: 0u64, delta_ms: 0u64, hold_left_ns: 0u64, hold_right_ns: 0u64, hold_jump_ns: 0u64, press_jump: false, host_ok, seq: 0u64, render_alpha: 1.0f32, last_collected: 0u64, want_jump_sfx: false, ups_try: 0u64, ups_ok: 0u64, light_fail: 0u64 }
     let st = st0
     sync_snap(mut st, world)
-    let prev_buf = Vec.filled<f32>((2 + ORBS * 2u64) * 1u64, -999.0f32)
+    let prev_buf = Vec.filled<f32>((2 + 512u64) * 1u64, -999.0f32)
     let insts = Vec.with_capacity<f32>((ORBS + 16u64) * 9u64)
+    let lights = Vec.with_capacity<f32>((ORBS + 16u64) * 9u64)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let px = Vec.filled<u8>(CW * CH * 4u64, 0u8)
     let acc_ns = 0u64
@@ -339,6 +376,9 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host
             build_inst_into(world, prev_buf.view_of(), st.render_alpha, mut insts)
             let t0 = std.perf.now_ns()
             let rc = niubee.host.NiubeeRenderInst.nh_draw_instances(insts.view_of(), insts.len() / 9u64, 1)
+            build_lights_into(world, prev_buf.view_of(), st.render_alpha, mut lights)
+            let lrc = niubee.host.NiubeeRenderLight.nh_draw_lights(lights.view_of(), lights.len() / 9u64)
+            if rc == 0 && lrc != 0 { st.light_fail += 1u64 }
             let t1 = std.perf.now_ns()
             st.ups_try += 1u64
             if rc == 0 {
@@ -429,7 +469,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } 
     // Headless builder benchmark: vertex-path vs instance-path CPU cost.
     if std.sys.Env.var("NIUBEE_INST_BENCH") is .Some(_) {
         let w = setup_world()
-        let prev = Vec.filled<f32>((2 + ORBS * 2u64) * 1u64, -999.0f32)
+        let prev = Vec.filled<f32>((2 + 512u64) * 1u64, -999.0f32)
         let outv = Vec.with_capacity<f32>((ORBS + 16u64) * 48u64)
         let outi = Vec.with_capacity<f32>((ORBS + 16u64) * 9u64)
         let n = 200_000u64
@@ -445,7 +485,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } 
     // Headless vertex-build benchmark: NIUBEE_VERT_BENCH=1 ./m2-demo
     if std.sys.Env.var("NIUBEE_VERT_BENCH") is .Some(_) {
         let w = setup_world()
-        let prev = Vec.filled<f32>((2 + ORBS * 2u64) * 1u64, -999.0f32)
+        let prev = Vec.filled<f32>((2 + 512u64) * 1u64, -999.0f32)
         let out = Vec.with_capacity<f32>((ORBS + 16u64) * 48u64)
         let n = 200_000u64
         let t0 = std.perf.now_ns()
@@ -461,8 +501,10 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } 
             provide { niubee.host.NiubeeSfx } {
                 provide { niubee.host.NiubeeRenderTex } {
                     provide { niubee.host.NiubeeRenderInst } {
-                        provide { niubee.host.NiubeePad } {
-                            run_window()?
+                        provide { niubee.host.NiubeeRenderLight } {
+                            provide { niubee.host.NiubeePad } {
+                                run_window()?
+                            }
                         }
                     }
                 }

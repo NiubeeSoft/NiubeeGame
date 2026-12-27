@@ -34,6 +34,7 @@ typedef struct {
     int ib_done[3];
     uint32_t ib_ix;
     WGPURenderPipeline ipipe;
+    WGPURenderPipeline lpipe;
     WGPUBuffer uniform;
     WGPUBuffer vbuf[3];
     int vb_done[3];
@@ -119,7 +120,8 @@ static const char kWgsl[] =
     "  o.uv = uv;\n"
     "  return o;\n"
     "}\n"
-    "@fragment fn fs(i: VsOut) -> @location(0) vec4f { return textureSample(tex, samp, i.uv) * i.color; }\n";
+    "@fragment fn fs(i: VsOut) -> @location(0) vec4f { return textureSample(tex, samp, i.uv) * i.color; }\n"
+    "@fragment fn fs_light(i: VsOut) -> @location(0) vec4f { let t = textureSample(tex, samp, i.uv); return vec4f(t.rgb * t.a * i.color.rgb, t.a); }\n";
 static const char kInstWgsl[] =
     "struct VsOut { @builtin(position) pos: vec4f, @location(0) color: vec4f, @location(1) uv: vec2f };\n"
     "struct Res { res: vec2f };\n"
@@ -137,7 +139,8 @@ static const char kInstWgsl[] =
     "  o.uv = uv0 + cuv * 0.125;\n"
     "  return o;\n"
     "}\n"
-    "@fragment fn fs(i: VsOut) -> @location(0) vec4f { return textureSample(tex, samp, i.uv) * i.color; }\n";
+    "@fragment fn fs(i: VsOut) -> @location(0) vec4f { return textureSample(tex, samp, i.uv) * i.color; }\n"
+    "@fragment fn fs_light(i: VsOut) -> @location(0) vec4f { let t = textureSample(tex, samp, i.uv); return vec4f(t.rgb * t.a * i.color.rgb, t.a); }\n";
 
 #define NH_INST_FLOATS 9u
 
@@ -374,7 +377,30 @@ int nh_init(int w, int h, const char *title) {
         rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
         g_ctx.ipipe = wgpuDeviceCreateRenderPipeline(g_ctx.device, &rpd);
         if (g_ctx.ipipe == NULL) return 0;
+        WGPUBlendComponent bc = WGPU_BLEND_COMPONENT_INIT;
+        bc.srcFactor = WGPUBlendFactor_One;
+        bc.dstFactor = WGPUBlendFactor_One;
+        bc.operation = WGPUBlendOperation_Add;
+        WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
+        bs.color = bc;
+        bs.alpha = bc;
+        WGPUColorTargetState lcts = WGPU_COLOR_TARGET_STATE_INIT;
+        lcts.format = WGPUTextureFormat_BGRA8Unorm;
+        lcts.blend = &bs;
+        WGPUFragmentState lfstate = WGPU_FRAGMENT_STATE_INIT;
+        lfstate.module = imod;
+        lfstate.entryPoint = sv("fs_light");
+        lfstate.targetCount = 1;
+        lfstate.targets = &lcts;
+        WGPURenderPipelineDescriptor lrpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        lrpd.label = sv("nh-light-pipeline");
+        lrpd.layout = g_ctx.playout;
+        lrpd.vertex = vstate;
+        lrpd.fragment = &lfstate;
+        lrpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        g_ctx.lpipe = wgpuDeviceCreateRenderPipeline(g_ctx.device, &lrpd);
     }
+
 
     g_ctx.ready = 1;
     return 1;
@@ -609,6 +635,58 @@ uint64_t nh_gamepad_buttons(void) { return 0; }
 
 int nh_gamepad_axes(float *out, int n) {
     for (int i = 0; i < n; i++) out[i] = 0.0f;
+    return 0;
+}
+
+
+/// Additive light pass: same instance layout as nh_draw_instances but with an
+/// additive blend pipeline, drawn with LoadOp::Load over the existing target.
+/// Used for radial glows (atlas tile 7) around entities.
+int nh_draw_lights(const float *inst, uint64_t n) {
+    if (!g_ctx.ready || n == 0 || inst == NULL || g_ctx.lpipe == NULL || g_ctx.ubg == NULL) return 1;
+    uint64_t bytes = n * NH_INST_FLOATS * sizeof(float);
+    if (bytes > (uint64_t)NH_MAX_QUADS_VERTS * NH_INST_FLOATS * sizeof(float)) return 1;
+    uint32_t i = g_ctx.ib_ix;
+    for (int k = 0; k < 200 && !g_ctx.ib_done[i]; k++) wgpuInstanceProcessEvents(g_ctx.instance);
+    g_ctx.ib_done[i] = 0;
+    g_ctx.ib_ix = (i + 1u) % 3u;
+    wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.ibuf[i], 0, inst, (size_t)bytes);
+
+    WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
+    wgpuSurfaceGetCurrentTexture(g_ctx.surface, &st);
+    if ((st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
+         st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) || st.texture == NULL) {
+        return 1;
+    }
+    WGPUTexture target = st.texture;
+
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_ctx.device, &ced);
+    WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad.view = wgpuTextureCreateView(target, NULL);
+    cad.loadOp = WGPULoadOp_Load;
+    cad.storeOp = WGPUStoreOp_Store;
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &cad;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(rp, g_ctx.lpipe);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_ctx.ubg, 0, NULL);
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.uq, 0, 6 * 4 * sizeof(float));
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 1, g_ctx.ibuf[i], 0, bytes);
+    wgpuRenderPassEncoderDraw(rp, 6, (uint32_t)n, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(g_ctx.queue, 1, &cmd);
+    WGPUQueueWorkDoneCallbackInfo wi = WGPU_QUEUE_WORK_DONE_CALLBACK_INFO_INIT;
+    wi.mode = WGPUCallbackMode_AllowSpontaneous;
+    wi.callback = on_work_done_ib;
+    wi.userdata1 = (void *)(uintptr_t)i;
+    wgpuQueueOnSubmittedWorkDone(g_ctx.queue, wi);
+    wgpuSurfacePresent(g_ctx.surface);
+    wgpuTextureRelease(st.texture);
     return 0;
 }
 
