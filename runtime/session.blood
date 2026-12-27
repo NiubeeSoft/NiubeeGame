@@ -1,0 +1,63 @@
+namespace niubee.runtime
+
+// A deterministic multi-level play session: the game-loop structure that ties
+// procedural level generation to the win condition and progression. The same
+// base seed yields the same level sequence on every platform, so a whole play
+// through is reproducible (replay / netcode / regression friendly). Pure
+// orchestration over already-verified primitives (gen_level, scene_to_world,
+// step_tick, orbs_remaining, level_complete), hence platform agnostic.
+
+/// Orbs per generated level (kept modest so a level is completable).
+const SESSION_ORBS: u64 = 40u64
+/// Floating platforms per generated level.
+const SESSION_PLATS: u64 = 6u64
+
+/// State of a play session: which level is loaded, its objective, and how many
+/// levels have been cleared.
+@derive(Copy) pub struct GameSession {
+    pub base_seed: u64
+    pub index: u64
+    pub world: World
+    pub total_orbs: u64
+    pub cleared: u64
+}
+
+/// Build the world for level `index` of a session seeded with `base_seed`, plus
+/// that level's orb total (all orbs are alive at level start).
+fn session_load(base_seed: u64, index: u64) -> (World, u64) {
+    let scene = gen_level(base_seed + index, SESSION_ORBS, SESSION_PLATS)
+    let w = scene_to_world(scene)
+    let total = orbs_remaining(w)
+    (w, total)
+}
+
+/// Start a fresh session at level 0.
+pub fn session_new(base_seed: u64) -> GameSession {
+    let (w, total) = session_load(base_seed, 0u64)
+    GameSession { base_seed: base_seed, index: 0u64, world: w, total_orbs: total, cleared: 0u64 }
+}
+
+/// Advance the current level by one fixed tick with `input`.
+pub fn session_step(mut s: GameSession, input: Input) {
+    step_tick(mut s.world, input)
+}
+
+/// True when every orb in the current level has been collected.
+pub fn session_complete(s: GameSession) -> bool {
+    level_complete(s.world, s.total_orbs)
+}
+
+/// Return the session advanced to the next level (call once `session_complete`
+/// is true). Deterministic: level N+1 uses seed `base_seed + index + 1`. Pure —
+/// reads `s` and returns a new session, leaving the caller's value untouched.
+pub fn session_next(s: GameSession) -> GameSession {
+    let next_index = s.index + 1u64
+    let (w, total) = session_load(s.base_seed, next_index)
+    GameSession {
+        base_seed: s.base_seed,
+        index: next_index,
+        world: w,
+        total_orbs: total,
+        cleared: s.cleared + 1u64,
+    }
+}

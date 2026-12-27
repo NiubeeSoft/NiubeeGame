@@ -1,0 +1,49 @@
+namespace niubee.runtime
+
+test "session: new session starts at level 0 with the level's orbs" {
+    let s = session_new(1000u64)
+    assert s.index == 0u64
+    assert s.cleared == 0u64
+    assert s.total_orbs == 40u64
+    assert orbs_remaining(s.world) == 40u64
+    assert !session_complete(s)
+}
+
+test "session: step advances the simulation" {
+    let s = session_new(1000u64)
+    let t0 = s.world.tick
+    session_step(mut s, Input { left: false, right: false, jump: false })
+    assert s.world.tick == t0 + 1u64
+}
+
+test "session: deterministic for a given base seed" {
+    let a = session_new(777u64)
+    let b = session_new(777u64)
+    assert a.world.player.x == b.world.player.x
+    assert a.total_orbs == b.total_orbs
+    assert a.world.ents[0].x == b.world.ents[0].x
+}
+
+test "session: next level loads a different deterministic level" {
+    let s0 = session_new(500u64)
+    let s1 = session_next(s0)
+    assert s1.index == 1u64
+    assert s1.cleared == 1u64
+    assert s1.total_orbs == 40u64
+    // Level 1 uses seed 501 => a different layout from level 0 (seed 500).
+    assert s1.world.ents[0].x != s0.world.ents[0].x || s1.world.ents[0].y != s0.world.ents[0].y
+}
+
+test "session: level sequence is deterministic across advances" {
+    let a = session_new(31u64)
+    let b = session_new(31u64)
+    for _ in 0..3u64 {
+        a = session_next(a)
+        b = session_next(b)
+    }
+    assert a.index == 3u64
+    assert b.index == 3u64
+    assert a.cleared == 3u64
+    assert a.world.ents[0].x == b.world.ents[0].x
+    assert a.total_orbs == b.total_orbs
+}
