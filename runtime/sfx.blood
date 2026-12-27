@@ -1,0 +1,48 @@
+namespace niubee.runtime
+
+/// Shared SFX synthesis: mono 16-bit PCM WAV blips used by the demos.
+/// Hand-rolled encoder (44-byte RIFF header) keeps the runtime dependency-free.
+pub const SFX_SR: u32 = 22050u32
+
+/// Synthesizes a blip sweeping `f0`->`f1` Hz over `ms`; `square` picks a
+/// chip-style sign(sin) tone, otherwise a sine with decay envelope.
+pub fn synth_blip(f0: f32, f1: f32, ms: u64, square: bool) -> Vec<u8> {
+    let frames = (SFX_SR.to_f64() * (ms.to_f64() / 1000.0)).to_u64()
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le((36 + frames * 2u64).to_u32())
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(SFX_SR)
+    out.push_u32_le((SFX_SR.to_u64() * 2u64).to_u32())
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le((frames * 2u64).to_u32())
+    let phase = 0.0f32
+    for i in 0..frames {
+        let t = i.to_f32() / SFX_SR.to_f32()
+        let frac = t / (ms.to_f32() / 1000.0)
+        let f = f0 + (f1 - f0) * frac
+        phase += 6.2831853f32 * f / SFX_SR.to_f32()
+        let env = if frac > 1.0f32 { 0.0f32 } else { 1.0f32 - frac * 0.85f32 }
+        let wave = if square { if std.f32.sin(phase) >= 0.0f32 { 0.7f32 } else { -0.7f32 } } else { std.f32.sin(phase) }
+        let raw = (wave * env * 26000.0f32).to_i64()
+        let u = if raw < 0i64 { raw + 65536i64 } else { raw }
+        out.push_byte((u % 256i64).to_u8())
+        out.push_byte(((u / 256i64) % 256i64).to_u8())
+    }
+    out.into_vec()
+}
+
+/// Writes jump + collect blips into `dir`; returns their paths.
+pub fn write_sfx_files(dir: str) -> (str, str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let jp = std.path.join(dir, "niubee_jump.wav")
+    let cp = std.path.join(dir, "niubee_collect.wav")
+    std.sys.Fs.write(jp, synth_blip(300.0f32, 620.0f32, 90u64, true))?
+    std.sys.Fs.write(cp, synth_blip(880.0f32, 1320.0f32, 70u64, false))?
+    (jp, cp)
+}

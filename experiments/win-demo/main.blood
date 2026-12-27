@@ -101,7 +101,12 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(bytes.view_of())?
 }
 
-fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderTex, std.sys.Stdio } fails { std.sys.IoError } {
+fn play(path: str) -> i32 needs { niubee.host.NiubeeSfx, std.mem.Arena } fails { std.Malformed } {
+    let c = std.ffi.CStr.from_str(path)?
+    niubee.host.NiubeeSfx.nh_play(c)
+}
+
+fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeSfx, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     say("win-demo: stage=main-enter\n")?
     say("win-demo: stage=init-begin\n")?
     let rc = niubee.host.NiubeeWindowHost.nh_init(448, 280, c"NiubeeGame win demo")
@@ -115,6 +120,9 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderTex
     if niubee.host.NiubeeRenderTex.nh_upload_atlas(atlas.view_of(), ATLAS_PX, ATLAS_PX) <= 0 {
         say("win-demo: stage=atlas-failed\n")?
     }
+    let tmp = std.sys.Env.var("TMPDIR") ?? "."
+    let (jump_path, collect_path) = niubee.runtime.write_sfx_files(tmp)?
+    say("win-demo: stage=sfx-ready\n")?
     let world = setup_world()
     let now0 = std.perf.now_ns()
     let acc_ns = 0u64
@@ -123,6 +131,7 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderTex
     let frames = 0u64
     let fps = 0u64
     let prev_keys = 0u32
+    let prev_collected = 0u64
     let st_first = true
     let open = true
     while open {
@@ -144,6 +153,16 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderTex
             steps += 1u64
         }
         let verts = build_frame(w)
+        if jump {
+            provide { std.mem.Arena } {
+                let _s = try { play(jump_path)? } catch { std.Malformed { .. } => 0 }
+            }
+        }
+        if w.collected > prev_collected {
+            provide { std.mem.Arena } {
+                let _s = try { play(collect_path)? } catch { std.Malformed { .. } => 0 }
+            }
+        }
         let src = niubee.host.NiubeeWindowHost.nh_submit_quads(verts.view_of(), verts.len() / 8u64)
         if st_first { st_first = false; say("win-demo: stage=first-submit-rc=")?; say(if src == 0 { "0\n" } else { "1\n" })? }
         frames += 1u64
@@ -154,16 +173,19 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderTex
             frames = 0u64
             win_ns = now
         }
+        prev_collected = w.collected
         world = w
     }
     niubee.host.NiubeeWindowHost.nh_shutdown()
     0u8
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     provide { niubee.host.NiubeeWindowHost } {
         provide { niubee.host.NiubeeRenderTex } {
-            run()?
+            provide { niubee.host.NiubeeSfx } {
+                run()?
+            }
         }
     }
 }
