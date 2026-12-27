@@ -56,3 +56,47 @@ test "harden: raycast with zero direction misses when origin is outside" {
     let t = ray_box(0.0f32, 0.0f32, 0.0f32, 0.0f32, 5.0f32, 5.0f32, 1.0f32, 1.0f32)
     assert t == RAY_MISS
 }
+
+test "harden: spawning beyond entity capacity fails gracefully without corruption" {
+    let w = new_world()
+    // Fill the entity store to capacity.
+    let i = 0u64
+    while i < MAX_ENTS {
+        spawn_ent(mut w, 10.0f32, 10.0f32, 0.0f32, 0.0f32)
+        i = i + 1u64
+    }
+    assert w.ent_n == MAX_ENTS
+    // One more spawn must fail cleanly (false) and leave ent_n unchanged.
+    let ok = spawn_ent(mut w, 10.0f32, 10.0f32, 0.0f32, 0.0f32)
+    assert !ok
+    assert w.ent_n == MAX_ENTS
+}
+
+test "harden: gen_level with more platforms than capacity converts to a capped world" {
+    // Far more platforms requested than the World's fixed array holds; the
+    // Scene->World conversion must cap at MAX_PLATS rather than overflow.
+    let s = gen_level(7u64, 4u64, 50u64)
+    let w = scene_to_world(s)
+    assert w.plat_n <= MAX_PLATS
+    assert w.plat_n > 0u64
+}
+
+test "harden: gen_level with more orbs than capacity converts to a capped world" {
+    let s = gen_level(9u64, 500u64, 3u64)
+    let w = scene_to_world(s)
+    assert w.ent_n <= MAX_ENTS
+}
+
+test "harden: synth_voice handles degenerate and normal durations sanely" {
+    // Zero duration yields an empty buffer (no samples, no panic).
+    let zero = synth_voice(440.0f32, 880.0f32, 0.0f32, 22050u32, false)
+    assert zero.len() == 0u64
+    // A normal short tone yields finite samples within [-1, 1].
+    let v = synth_voice(440.0f32, 880.0f32, 0.05f32, 22050u32, false)
+    assert v.len() > 0u64
+    let in_range = true
+    for i in 0..v.len() {
+        if v[i] < -1.0f32 || v[i] > 1.0f32 { in_range = false }
+    }
+    assert in_range
+}
