@@ -129,24 +129,28 @@ fn play(path: str) -> i32 needs { niubee.host.NiubeeSfx, std.mem.Arena } fails {
     niubee.host.NiubeeSfx.nh_play(c)
 }
 
-fn build_frame(w: niubee.runtime.World, prev: [f32], alpha: f32) -> Vec<f32> {
-    let v = Vec.with_capacity<f32>((ORBS + 16u64) * 36u64)
+/// Fills `out` (reused across frames, cleared here) with the triangle list.
+/// Orbs are emitted hue-bucketed so same-color quads stay contiguous:
+/// cache-friendly now, and the layout an atlas/instanced pass will want later.
+fn build_frame_into(w: niubee.runtime.World, prev: [f32], alpha: f32, mut out: Vec<f32>) {
+    out.clear()
     for i in 0..w.plat_n {
         let r = w.plats[i]
-        push_quad(mut v, r.x + r.w / 2.0f32, r.y + r.h / 2.0f32, r.w / 2.0f32, r.h / 2.0f32, 0.38f32, 0.41f32, 0.50f32)
+        push_quad(mut out, r.x + r.w / 2.0f32, r.y + r.h / 2.0f32, r.w / 2.0f32, r.h / 2.0f32, 0.38f32, 0.41f32, 0.50f32)
     }
     let p = w.player
     let px = if prev[0] <= -900.0f32 { p.x } else { lerp(prev[0], p.x, alpha) }
     let py = if prev[1] <= -900.0f32 { p.y } else { lerp(prev[1], p.y, alpha) }
-    push_quad(mut v, px, py, p.hw, p.hh, 0.91f32, 0.72f32, 0.25f32)
-    for i in 0..w.ent_n {
-        let e = w.ents[i]
-        if !e.alive { continue }
-        let ox = if prev[2 + i * 2u64] <= -900.0f32 { e.x } else { lerp(prev[2 + i * 2u64], e.x, alpha) }
-        let oy = if prev[3 + i * 2u64] <= -900.0f32 { e.y } else { lerp(prev[3 + i * 2u64], e.y, alpha) }
-        push_ent(mut v, i, ox, oy, e.hw, e.hh)
+    push_quad(mut out, px, py, p.hw, p.hh, 0.91f32, 0.72f32, 0.25f32)
+    for hue in 0..4u64 {
+        for i in 0..w.ent_n {
+            let e = w.ents[i]
+            if !e.alive || i % 4u64 != hue { continue }
+            let ox = if prev[2 + i * 2u64] <= -900.0f32 { e.x } else { lerp(prev[2 + i * 2u64], e.x, alpha) }
+            let oy = if prev[3 + i * 2u64] <= -900.0f32 { e.y } else { lerp(prev[3 + i * 2u64], e.y, alpha) }
+            push_ent(mut out, i, ox, oy, e.hw, e.hh)
+        }
     }
-    v
 }
 
 /// Captures current positions into `prev` (sentinel -999 for dead orbs).
@@ -275,6 +279,7 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host
     let st = st0
     sync_snap(mut st, world)
     let prev_buf = Vec.filled<f32>((2 + ORBS * 2u64) * 1u64, -999.0f32)
+    let verts = Vec.with_capacity<f32>((ORBS + 16u64) * 36u64)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let px = Vec.filled<u8>(CW * CH * 4u64, 0u8)
     let acc_ns = 0u64
@@ -287,7 +292,7 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host
         open = sh.poll_inputs_with(2u64, mut into, mut scene, mut st, text, draw, on)
         loops += 1u64
         if open && st.host_ok {
-            let verts = build_frame(world, prev_buf.view_of(), st.render_alpha)
+            build_frame_into(world, prev_buf.view_of(), st.render_alpha, mut verts)
             let t0 = std.perf.now_ns()
             let rc = niubee.host.NiubeeHost.nh_draw_offscreen(verts.view_of(), verts.len())
             let t1 = std.perf.now_ns()
@@ -372,6 +377,20 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    // Headless vertex-build benchmark: NIUBEE_VERT_BENCH=1 ./m2-demo
+    if std.sys.Env.var("NIUBEE_VERT_BENCH") is .Some(_) {
+        let w = setup_world()
+        let prev = Vec.filled<f32>((2 + ORBS * 2u64) * 1u64, -999.0f32)
+        let out = Vec.with_capacity<f32>((ORBS + 16u64) * 36u64)
+        let n = 200_000u64
+        let t0 = std.perf.now_ns()
+        for _ in 0..n {
+            build_frame_into(w, prev.view_of(), 0.5f32, mut out)
+        }
+        let dt = std.perf.now_ns() - t0
+        dbg("vert_bench: ${dt / n} ns/frame (${n} frames)")
+        return 0u8
+    }
     provide { ui.WindowHost } {
         provide { niubee.host.NiubeeHost } {
             provide { niubee.host.NiubeeSfx } {
