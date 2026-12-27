@@ -79,8 +79,12 @@ attaches it to a GitHub Release), or build from source with `.\scripts\build-win
 (needs Blood for Windows + VS Build Tools). Controls: ← → move, Space jump, Esc quit.
 See [README-win.md](README-win.md).
 
-CI runs four gates: `blood test` (macOS/Ubuntu), a WASM portability + determinism job, a perf
-gate, and the Windows package build.
+CI runs five gates: `blood test` (135 unit/integration tests); a WASM portability +
+determinism job that verifies **native == WASM byte-identity** across ECS / animation /
+audio / procgen / A* / raycast / particles / flow-field / web-pipeline / software-render;
+**web-game browser tests** (CDP functional + stress + mobile-emulation — 38 checks against
+headless Chrome, guarding the Android/iOS experience on every push); a perf gate; and the
+Windows package build.
 
 ## Docs
 
