@@ -50,9 +50,9 @@ sh scripts/build-web.sh                                  # build experiments/was
 cd experiments/wasm-web && python3 -m http.server 8080   # then open http://localhost:8080/
 ```
 
-Controls: ◀ ▲ ▶ buttons or ← → Space; ↻ loads a fresh random level. Collect orbs to clear the
+Controls: ◀ ▲ ▶ buttons or ← → Space; ↻ loads a fresh random level; the speaker toggles sound. Collect orbs to clear the
 level and auto-advance. Verified end-to-end in headless Chromium (`node scripts/webgame_cdp_test.js`,
-24 checks) — see [docs/开发状态与测试指南.md](docs/开发状态与测试指南.md).
+27 checks) — see [docs/开发状态与测试指南.md](docs/开发状态与测试指南.md).
 
 ## Status
 

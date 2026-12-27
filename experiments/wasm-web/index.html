@@ -40,7 +40,7 @@
     procedurally generated level (with GI light pass) on the CPU; this page blits the
     pixels to a canvas via <code>putImageData</code>. Runs in any browser including
     <strong>Android/iOS</strong>. Touch the buttons or use <kbd>←</kbd> <kbd>→</kbd> <kbd>Space</kbd>;
-    tap &#8635; for a fresh random level.
+    tap &#8635; for a fresh random level, or the speaker to mute sound.
   </p>
   <div id="stage">
     <canvas id="screen" width="448" height="280" tabindex="0"></canvas>
@@ -51,6 +51,7 @@
     <button id="btn-jump" class="ctl" aria-label="jump">&#9650;</button>
     <button id="btn-right" class="ctl" aria-label="move right">&#9654;</button>
     <button id="btn-new" class="ctl ctl-new" aria-label="new level">&#8635;</button>
+    <button id="btn-mute" class="ctl ctl-new" aria-label="mute sound">&#128266;</button>
   </div>
   <pre id="out">loading…</pre>
   <script>
@@ -98,6 +99,15 @@
     }
     loadProgress();
 
+    // Sound mute preference (persisted). Gates playSfx so players in quiet
+    // environments can silence the synthesised SFX; haptics are unaffected.
+    const MUTE_KEY = "niubee.muted.v1";
+    let muted = false;
+    try { muted = localStorage.getItem(MUTE_KEY) === "1"; } catch (e) { muted = false; }
+    function saveMuted() {
+      try { localStorage.setItem(MUTE_KEY, muted ? "1" : "0"); } catch (e) { /* non-fatal */ }
+    }
+
     function bindHold(id, key) {
       const el = document.getElementById(id);
       const on = (e) => { e.preventDefault(); keys[key] = 1; };
@@ -120,6 +130,21 @@
       lastCollected = 0;
       clearCountdown = 0;
     });
+
+    // Sound toggle: flips the mute gate, persists the preference, and updates its
+    // own icon/label. Haptics are intentionally left unaffected (mute = audio).
+    const muteBtn = document.getElementById("btn-mute");
+    function refreshMuteBtn() {
+      muteBtn.textContent = muted ? "\u{1F507}" : "\u{1F50A}";
+      muteBtn.setAttribute("aria-label", muted ? "unmute sound" : "mute sound");
+    }
+    muteBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      muted = !muted;
+      saveMuted();
+      refreshMuteBtn();
+    });
+    refreshMuteBtn();
 
     const map = (code) =>
       code === "ArrowLeft" ? "left" : code === "ArrowRight" ? "right" : code === "Space" ? "jump" : null;
@@ -167,7 +192,7 @@
           if (audioCtx && audioCtx.state === "suspended") { audioCtx.resume().catch(() => {}); }
         }
         function playSfx(kind) {
-          if (!audioCtx) return;
+          if (muted || !audioCtx) return;
           let n;
           try { n = Number(instance.exports.niubee_sfx_pcm(sfxPtr, SFX_CAP, kind, audioCtx.sampleRate | 0)); }
           catch (e) { return; }
@@ -201,6 +226,7 @@
           get total() { return hookTotal; },
           get progress() { return { levelsCleared: levelsCleared, totalOrbsAll: totalOrbsAll }; },
           get audio() { return { ready: !!audioCtx, state: audioCtx ? audioCtx.state : "none" }; },
+          get muted() { return muted; },
           sfxBytes: (kind) => {
             try { return Number(instance.exports.niubee_sfx_pcm(sfxPtr, SFX_CAP, kind, audioCtx ? (audioCtx.sampleRate | 0) : 48000)); }
             catch (e) { return -1; }

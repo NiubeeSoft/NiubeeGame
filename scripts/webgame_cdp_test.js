@@ -263,6 +263,20 @@ async function main() {
     check("New Level loads a fresh seed", seedBefore !== seedAfter, `${seedBefore} -> ${seedAfter}`);
     check("New Level restarts the tick counter", tickAfter < 60, `tick=${tickAfter} after reset`);
 
+    // 9b. Sound mute toggle: flips the playSfx gate and persists the preference
+    //     to localStorage. Restored at the end so later checks see default state.
+    const muted0 = await evaluate("window.__niubee.muted");
+    await evaluate("document.getElementById('btn-mute').click()");
+    await sleep(120);
+    const muted1 = await evaluate("window.__niubee.muted");
+    const lsMuted = await evaluate("localStorage.getItem('niubee.muted.v1')");
+    check("mute button toggles the sound gate", muted1 === !muted0, `before=${muted0} after=${muted1}`);
+    check("mute preference persists to localStorage", lsMuted === (muted1 ? "1" : "0"), `ls=${lsMuted}`);
+    await evaluate("document.getElementById('btn-mute').click()");
+    await sleep(120);
+    const muted2 = await evaluate("window.__niubee.muted");
+    check("mute toggles back to original", muted2 === muted0, `restored=${muted2}`);
+
     // 10. Progress persistence: meta-progress survives a page reload through
     //     localStorage. Seed storage with a known value, reload, and confirm the
     //     reloaded page restores it (exercises the load path).
