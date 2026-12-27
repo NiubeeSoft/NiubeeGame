@@ -1,0 +1,85 @@
+namespace niubee.runtime
+
+// Breadth-first flow field: a distance field from a target cell over a walkable
+// grid. Many agents each read the local downhill direction, so one BFS steers a
+// whole swarm to a single goal — far cheaper than running A* per agent. This
+// complements the single-path A* with efficient multi-agent navigation (e.g.
+// enemies converging on the player around obstacles). Pure integer math =>
+// deterministic and identical on desktop, WASM/mobile and headless CI.
+
+/// Distance field: `dist[y*w + x]` is the step count from cell (x,y) to the
+/// target, or -1 for a wall / unreachable cell.
+pub struct FlowField {
+    pub w: u64
+    pub h: u64
+    pub dist: Vec<i32>
+}
+
+/// BFS from target (tx,ty) across 4-connected non-blocked cells. `blocked` is a
+/// row-major w*h bitmap (true = wall). Returns the distance field (-1 for walls
+/// and unreachable cells). Deterministic.
+pub fn flow_field(w: u64, h: u64, blocked: [bool], tx: u64, ty: u64) -> FlowField {
+    let n = w * h
+    let dist = Vec.filled<i32>(n, -1i32)
+    if tx >= w || ty >= h || blocked[ty * w + tx] {
+        return FlowField { w: w, h: h, dist: dist }
+    }
+    let queue = Vec.new<u64>()
+    let start = ty * w + tx
+    dist[start] = 0i32
+    queue.push(start)
+    let head = 0u64
+    while head < queue.len() {
+        let cur = queue[head]
+        head = head + 1u64
+        let cx = cur % w
+        let cy = cur / w
+        let d = dist[cur] + 1i32
+        if cy > 0u64 {
+            let ni = (cy - 1u64) * w + cx
+            if !blocked[ni] && dist[ni] < 0i32 { dist[ni] = d; queue.push(ni) }
+        }
+        if cy + 1u64 < h {
+            let ni = (cy + 1u64) * w + cx
+            if !blocked[ni] && dist[ni] < 0i32 { dist[ni] = d; queue.push(ni) }
+        }
+        if cx > 0u64 {
+            let ni = cy * w + (cx - 1u64)
+            if !blocked[ni] && dist[ni] < 0i32 { dist[ni] = d; queue.push(ni) }
+        }
+        if cx + 1u64 < w {
+            let ni = cy * w + (cx + 1u64)
+            if !blocked[ni] && dist[ni] < 0i32 { dist[ni] = d; queue.push(ni) }
+        }
+    }
+    FlowField { w: w, h: h, dist: dist }
+}
+
+/// Downhill step direction from cell (x,y): the 4-neighbour with the smallest
+/// distance (ties broken up, down, left, right for determinism). Returns (0,0)
+/// when at the target, on a wall, or unreachable.
+pub fn flow_field_dir(ff: FlowField, x: u64, y: u64) -> (i32, i32) {
+    if x >= ff.w || y >= ff.h { return (0i32, 0i32) }
+    let here = ff.dist[y * ff.w + x]
+    if here <= 0i32 { return (0i32, 0i32) }
+    let bx = 0i32
+    let by = 0i32
+    let best = here
+    if y > 0u64 {
+        let d = ff.dist[(y - 1u64) * ff.w + x]
+        if d >= 0i32 && d < best { best = d; bx = 0i32; by = -1i32 }
+    }
+    if y + 1u64 < ff.h {
+        let d = ff.dist[(y + 1u64) * ff.w + x]
+        if d >= 0i32 && d < best { best = d; bx = 0i32; by = 1i32 }
+    }
+    if x > 0u64 {
+        let d = ff.dist[y * ff.w + (x - 1u64)]
+        if d >= 0i32 && d < best { best = d; bx = -1i32; by = 0i32 }
+    }
+    if x + 1u64 < ff.w {
+        let d = ff.dist[y * ff.w + (x + 1u64)]
+        if d >= 0i32 && d < best { best = d; bx = 1i32; by = 0i32 }
+    }
+    (bx, by)
+}

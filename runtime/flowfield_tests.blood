@@ -1,0 +1,79 @@
+namespace niubee.runtime
+
+test "flowfield: BFS distances radiate from target" {
+    let w = 5u64
+    let h = 5u64
+    let blocked = Vec.filled<bool>(w * h, false)
+    let ff = flow_field(w, h, blocked.view_of(), 4u64, 4u64)
+    assert ff.dist[4 * w + 4] == 0i32
+    assert ff.dist[4 * w + 3] == 1i32
+    assert ff.dist[3 * w + 4] == 1i32
+    // Open-grid Manhattan distance from (0,0) to (4,4) is 8.
+    assert ff.dist[0] == 8i32
+}
+
+test "flowfield: walls create unreachable cells" {
+    let w = 3u64
+    let h = 3u64
+    let blocked = Vec.filled<bool>(w * h, false)
+    // Seal column 1 so column 2 is cut off from the target at (0,0).
+    blocked[0 * w + 1] = true
+    blocked[1 * w + 1] = true
+    blocked[2 * w + 1] = true
+    let ff = flow_field(w, h, blocked.view_of(), 0u64, 0u64)
+    assert ff.dist[0] == 0i32
+    assert ff.dist[2 * w + 2] == -1i32
+    assert ff.dist[1 * w + 1] == -1i32
+}
+
+test "flowfield: direction points downhill toward the target" {
+    let w = 5u64
+    let h = 5u64
+    let blocked = Vec.filled<bool>(w * h, false)
+    let ff = flow_field(w, h, blocked.view_of(), 4u64, 4u64)
+    let (dx, dy) = flow_field_dir(ff, 0u64, 0u64)
+    // From the far corner the first step must be +x or +y (both reduce distance).
+    assert (dx == 1i32 && dy == 0i32) || (dx == 0i32 && dy == 1i32)
+    // At the target there is nowhere to go.
+    let (tx, ty) = flow_field_dir(ff, 4u64, 4u64)
+    assert tx == 0i32 && ty == 0i32
+}
+
+test "flowfield: an agent following the field reaches the target" {
+    let w = 6u64
+    let h = 6u64
+    let blocked = Vec.filled<bool>(w * h, false)
+    let ff = flow_field(w, h, blocked.view_of(), 5u64, 5u64)
+    let ax = 0u64
+    let ay = 0u64
+    let steps = 0u64
+    while !(ax == 5u64 && ay == 5u64) && steps < 100u64 {
+        let (dx, dy) = flow_field_dir(ff, ax, ay)
+        if dx == 0i32 && dy == 0i32 { break }
+        if dx == 1i32 { ax = ax + 1u64 }
+        if dx == -1i32 { ax = ax - 1u64 }
+        if dy == 1i32 { ay = ay + 1u64 }
+        if dy == -1i32 { ay = ay - 1u64 }
+        steps = steps + 1u64
+    }
+    assert ax == 5u64
+    assert ay == 5u64
+}
+
+fn ff_checksum() -> i64 {
+    let w = 8u64
+    let h = 8u64
+    let blocked = Vec.filled<bool>(w * h, false)
+    blocked[3 * w + 3] = true
+    blocked[3 * w + 4] = true
+    let ff = flow_field(w, h, blocked.view_of(), 7u64, 0u64)
+    let sum = 0i64
+    for i in 0..ff.dist.len() {
+        sum = sum + ff.dist[i].to_i64()
+    }
+    sum
+}
+
+test "flowfield: deterministic" {
+    assert ff_checksum() == ff_checksum()
+}
