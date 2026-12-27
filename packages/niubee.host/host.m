@@ -1184,5 +1184,9 @@ void nh_set_gi(float amb) {
 }
 
 uint32_t nh_keys(void) { return g_ctx.keys; }
+/// No-op on macOS: dual-rumble is a Windows XInput feature. Defined here so the
+/// shared Blood bindings (host.blood / package.blood) link on every platform.
+void nh_rumble(int ms, float strong, float weak) { (void)ms; (void)strong; (void)weak; }
+
 int nh_should_quit(void) { return g_ctx.quit; }
 void nh_shutdown(void) { g_ctx.ready = 0; }
