@@ -1,9 +1,9 @@
 # Windows VM 测试清单（win-demo）
 
-> 供明天本机 Win 虚拟机就绪后自测用。win-demo 是引擎的 Windows GPU 演示：程序化关卡 + 追击敌人 + GI 光照 + 音效，固定步长确定性模拟。
+> 供明天本机 Win 虚拟机就绪后自测用。win-demo 是引擎的 Windows GPU 演示：程序化关卡 + 追击敌人 + GI 光照 + 音效，固定步长确定性模拟。**目标版本 v0.7.5（当前 Latest）**。
 
 ## 0. 前置
-- [ ] 获取 Windows 包：从 GitHub Releases 下载最新的 `NiubeeGame-win-<版本>.zip`（或 main 分支 CI 每次推送构建的 artifact），解压到同一目录——`win-demo.exe` 必须和 `wgpu_native.dll` 同目录。
+- [ ] 获取 Windows 包：从 GitHub Releases 下载 **`NiubeeGame-win-v0.7.5.zip`**（标为 Latest 的那个），解压到同一目录——`win-demo.exe` 必须和 `wgpu_native.dll` 同目录。⚠️ **不要用 v0.7.4 及更早版本**：v0.7.4 含一个固定步长累加器 bug（游戏会冻结在 tick≈1），且缺少追击 AI / 程序化关卡 / 动画，这些都在 v0.7.5 修好/补齐。
 - [ ] 建议从 PowerShell 运行以便看分阶段日志：`.\win-demo.exe`。
 - [ ] 若提示缺 DLL：装 [VC++ Redist](https://aka.ms/vs/17/release/vc_redist.x64.exe)（wgpu_native.dll 是 msvc 构建）。
 
