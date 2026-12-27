@@ -106,6 +106,10 @@ int nh_init(int w, int h, const char *title) {
     if (g_ctx.hwnd == NULL) return 0;
     ShowWindow(g_ctx.hwnd, SW_SHOW);
     UpdateWindow(g_ctx.hwnd);
+    // Games never want an IME composition context attached: detaching stops
+    // third-party input-method hooks (Sogou et al.) from entering our message
+    // and thread paths, which faulted the first two Windows builds.
+    ImmAssociateContext(g_ctx.hwnd, NULL);
 
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
     g_ctx.instance = wgpuCreateInstance(&idesc);
