@@ -28,6 +28,44 @@ jobs:
           blood test
           blood check
 
+  bench:
+    name: perf gate (ubuntu)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Fetch linux wgpu-native (dyld resolution for bench binary)
+        run: |
+          V=v29.0.1.1
+          mkdir -p /tmp/wgpu-linux
+          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/$V/wgpu-linux-x86_64-release.zip" -o /tmp/wgpu.zip
+          unzip -q -o /tmp/wgpu.zip -d /tmp/wgpu-linux
+          echo "/tmp/wgpu-linux/lib" >> "$GITHUB_ENV"  # unused; LD path set per step below
+      - name: Build bench binary
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood pkg fetch
+          blood build m2.window.main --dev -o m2-bench
+      - name: Perf gate
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          export LD_LIBRARY_PATH="/tmp/wgpu-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          fail=0
+          sim=$(NIUBEE_BENCH=1 ./m2-bench 2>&1 | grep -oE 'ticks/sec = [0-9]+' | grep -oE '[0-9]+' | head -1)
+          echo "sim ticks/sec: $sim"
+          if [ -z "$sim" ] || [ "$sim" -lt 2000000 ]; then echo "::error::sim throughput regression ($sim < 2000000)"; fail=1; fi
+          vert=$(NIUBEE_VERT_BENCH=1 ./m2-bench 2>&1 | grep -oE '^.*vert_bench: [0-9]+' | grep -oE '[0-9]+$' | head -1)
+          echo "vert ns/frame: $vert"
+          if [ -z "$vert" ] || [ "$vert" -gt 30000 ]; then echo "::error::vert build regression ($vert > 30000)"; fail=1; fi
+          inst=$(NIUBEE_INST_BENCH=1 ./m2-bench 2>&1 | grep -oE 'inst=[0-9]+' | grep -oE '[0-9]+' | head -1)
+          echo "inst ns/frame: $inst"
+          if [ -z "$inst" ] || [ "$inst" -gt 12000 ]; then echo "::error::inst build regression ($inst > 12000)"; fail=1; fi
+          exit $fail
+
   build-win:
     name: build Windows package
     runs-on: windows-latest
