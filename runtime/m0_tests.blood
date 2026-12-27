@@ -1,0 +1,55 @@
+namespace niubee.runtime
+
+// M0 validation: the gpu.Gpu service contract is usable end-to-end from Blood
+// through the deterministic Gpu.Sim layer (no hardware required). This is the
+// headless half of the engine's render-path acceptance criteria; the windowed
+// half lives in experiments/m0-window.
+
+priv fn run_buffer_roundtrip() -> u32 needs { gpu.Gpu } fails { gpu.Error } {
+    let b = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ) })?
+    defer gpu.Gpu.destroy_buffer(move b)
+    let four: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    gpu.Gpu.write_buffer(mut b, 0u64, four)?
+    let got = Vec.filled(4u64, 0u8)
+    if gpu.Gpu.read_buffer(b, 0u64, mut got)? != 4u64 { return 1u32 }
+    for i in 0..4u64 { if got[i] != four[i] { return 2u32 } }
+    0u32
+}
+
+test "M0: buffer write/read roundtrip through Gpu.Sim" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_buffer_roundtrip()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_buffers() == 0u64
+    }
+}
+
+test "M0: triangle frame records, submits and completes" {
+    provide { gpu.Gpu.Sim } {
+        let draws: Result<u64, gpu.Error> = try { Result.Ok(draw_triangle_frame()?) } catch { e => Result.Err(e) }
+        assert draws == Result.Ok(1u64)
+        // Every resource created by the frame must be released by scope exit.
+        assert gpu.SimGpuTape.live_buffers() == 0u64
+        assert gpu.SimGpuTape.live_textures() == 0u64
+        assert gpu.SimGpuTape.live_shaders() == 0u64
+        assert gpu.SimGpuTape.live_pipelines() == 0u64
+        assert gpu.SimGpuTape.live_bind_groups() == 0u64
+        assert gpu.SimGpuTape.live_encoders() == 0u64
+        assert gpu.SimGpuTape.in_flight_fences() == 0u64
+        assert gpu.SimGpuTape.op_count() > 0u64
+    }
+}
+
+test "M0: compute dispatch records, submits and completes" {
+    provide { gpu.Gpu.Sim } {
+        let n: Result<u64, gpu.Error> = try { Result.Ok(compute_dispatch()?) } catch { e => Result.Err(e) }
+        assert n == Result.Ok(1u64)
+        assert gpu.SimGpuTape.live_buffers() == 0u64 && gpu.SimGpuTape.in_flight_fences() == 0u64
+    }
+}
+
+test "M0: sim issuer tag isolates provide scopes" {
+    provide { gpu.Gpu.Sim } {
+        assert (gpu.SimGpuTape.issuer_id() & gpu.SIM_ISSUER_TAG) != 0u64
+    }
+}

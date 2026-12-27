@@ -1,0 +1,536 @@
+// NiubeeGame native host (M2b): minimal windowed renderer on top of
+// wgpu-native (Metal backend) + AppKit/QuartzCore windowing.
+//
+// Design: the engine's RHI last mile lives here in C/ObjC (same placement as
+// pkg/ui's mac host); Blood binds only these six symbols via `extern service`.
+// Game logic, simulation and frame pacing stay in Blood.
+//
+// API:
+//   int  nh_init(int w, int h, const char* title)   -> handle id (>0) or 0
+//   int  nh_begin_frame(void)                       -> 0 ok, 1 skip frame
+//   int  nh_submit_quads(const float* verts, uint64_t n) -> 0 ok, 1 skip
+//        verts: interleaved [x, y, r, g, b, a] pixels, triangle list
+//   uint32_t nh_keys(void)                          -> held-key bitmask
+//   int  nh_should_quit(void)                       -> 1 when window closed/Esc
+//   void nh_shutdown(void)
+#include <webgpu/webgpu.h>
+#include <webgpu/wgpu.h>
+#include <AppKit/AppKit.h>
+#include <QuartzCore/QuartzCore.h>
+#import <Metal/Metal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define NH_MAX_QUADS_VERTS 65536u
+
+enum {
+    NH_KEY_LEFT = 1u << 0,
+    NH_KEY_RIGHT = 1u << 1,
+    NH_KEY_JUMP = 1u << 2,
+};
+
+typedef struct {
+    WGPUInstance instance;
+    WGPUAdapter adapter;
+    WGPUDevice device;
+    WGPUSurface surface;
+    WGPUTextureFormat format;
+    WGPURenderPipeline pipeline;
+    WGPUBindGroupLayout bgl;
+    WGPUPipelineLayout playout;
+    WGPUBindGroup ubg;
+    WGPUBuffer uniform;
+    WGPUBuffer vbuf;
+    WGPUQueue queue;
+    NSWindow *window;
+    CAMetalLayer *layer;
+    uint32_t keys;
+    int quit;
+    int ready;
+    int configured;
+    int ow;
+    int oh;
+} NHCtx;
+
+static NHCtx g_ctx;
+
+static WGPUStringView sv(const char *s) {
+    WGPUStringView v;
+    v.data = s;
+    v.length = strlen(s);
+    return v;
+}
+
+static void pump_events(void) {
+    // Drain pending AppKit events (key monitors fire inside sendEvent) without
+    // blocking; CAMetalLayer's nextDrawable paces frames instead.
+    for (;;) {
+        NSEvent *ev = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                          untilDate:[NSDate dateWithTimeIntervalSinceNow:0.0]
+                                             inMode:NSDefaultRunLoopMode
+                                            dequeue:YES];
+        if (ev == nil) break;
+        [NSApp sendEvent:ev];
+    }
+}
+
+static void on_key(NSEvent *ev, BOOL down) {
+    uint16_t code = [ev keyCode];
+    switch (code) {
+        case 123: if (down) g_ctx.keys |= NH_KEY_LEFT; else g_ctx.keys &= ~NH_KEY_LEFT; break;
+        case 124: if (down) g_ctx.keys |= NH_KEY_RIGHT; else g_ctx.keys &= ~NH_KEY_RIGHT; break;
+        case 49: if (down) g_ctx.keys |= NH_KEY_JUMP; else g_ctx.keys &= ~NH_KEY_JUMP; break;
+        case 53: g_ctx.quit = 1; break;
+        default: break;
+    }
+}
+
+static NSEvent *key_monitor(NSEvent *ev) {
+    if ([ev type] == NSEventTypeKeyDown) on_key(ev, YES);
+    else if ([ev type] == NSEventTypeKeyUp) on_key(ev, NO);
+    return ev;
+}
+
+static void on_adapter(WGPURequestAdapterStatus st, WGPUAdapter a, WGPUStringView m, void *u1, void *u2) {
+    (void)u1; (void)u2;
+    if (st == WGPURequestAdapterStatus_Success) g_ctx.adapter = a;
+    else fprintf(stderr, "nh: adapter failed\n");
+}
+
+static void on_device(WGPURequestDeviceStatus st, WGPUDevice d, WGPUStringView m, void *u1, void *u2) {
+    (void)u1; (void)u2;
+    if (st == WGPURequestDeviceStatus_Success) g_ctx.device = d;
+    else fprintf(stderr, "nh: device failed\n");
+}
+
+static const char kWgsl[] =
+    "struct VsOut { @builtin(position) pos: vec4f, @location(0) color: vec4f };\n"
+    "struct Res { res: vec2f };\n"
+    "@group(0) @binding(0) var<uniform> res: Res;\n"
+    "@vertex fn vs(@location(0) p: vec2f, @location(1) c: vec4f) -> VsOut {\n"
+    "  var o: VsOut;\n"
+    "  let ndc = vec2f(p.x / res.res.x * 2.0 - 1.0, 1.0 - p.y / res.res.y * 2.0);\n"
+    "  o.pos = vec4f(ndc, 0.0, 1.0);\n"
+    "  o.color = c;\n"
+    "  return o;\n"
+    "}\n"
+    "@fragment fn fs(i: VsOut) -> @location(0) vec4f { return i.color; }\n";
+
+int nh_init(int w, int h, const char *title) {
+    if (g_ctx.ready) return 1;
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
+
+        NSRect rect = NSMakeRect(0, 0, w, h);
+        g_ctx.window = [[NSWindow alloc] initWithContentRect:rect
+                                                   styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                                     backing:NSBackingStoreBuffered
+                                                       defer:NO];
+        g_ctx.window.title = [NSString stringWithUTF8String:title];
+        NSView *view = [[NSView alloc] initWithFrame:rect];
+        view.wantsLayer = YES;
+        g_ctx.layer = [CAMetalLayer layer];
+        g_ctx.layer.device = MTLCreateSystemDefaultDevice();
+        g_ctx.layer.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        CGFloat scale = [NSScreen mainScreen].backingScaleFactor;
+        g_ctx.layer.contentsScale = scale;
+        g_ctx.layer.drawableSize = CGSizeMake(rect.size.width * scale, rect.size.height * scale);
+        view.layer = g_ctx.layer;
+        [g_ctx.window setContentView:view];
+        [g_ctx.window center];
+        [g_ctx.window makeKeyAndOrderFront:nil];
+        [NSApp activateIgnoringOtherApps:YES];
+        __block NHCtx *ctxp = &g_ctx;
+        [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskKeyDown | NSEventMaskKeyUp) handler:^NSEvent *(NSEvent *e) {
+            key_monitor(e);
+            return e;
+        }];
+
+        // wgpu: instance -> adapter -> device (AllowSpontaneous + pump, the
+        // pattern proven by experiments/m0-wgpu/probe.c).
+        WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+        g_ctx.instance = wgpuCreateInstance(&idesc);
+        if (g_ctx.instance == NULL) return 0;
+        WGPURequestAdapterCallbackInfo ai = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+        ai.mode = WGPUCallbackMode_AllowSpontaneous;
+        ai.callback = on_adapter;
+        wgpuInstanceRequestAdapter(g_ctx.instance, NULL, ai);
+        for (int i = 0; i < 1000000 && g_ctx.adapter == NULL; i++) wgpuInstanceProcessEvents(g_ctx.instance);
+        if (g_ctx.adapter == NULL) return 0;
+        WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
+        WGPURequestDeviceCallbackInfo di = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
+        di.mode = WGPUCallbackMode_AllowSpontaneous;
+        di.callback = on_device;
+        wgpuAdapterRequestDevice(g_ctx.adapter, &ddesc, di);
+        for (int i = 0; i < 1000000 && g_ctx.device == NULL; i++) wgpuInstanceProcessEvents(g_ctx.instance);
+        if (g_ctx.device == NULL) return 0;
+        g_ctx.queue = wgpuDeviceGetQueue(g_ctx.device);
+
+        // Surface from the CAMetalLayer.
+        WGPUSurfaceSourceMetalLayer src = WGPU_SURFACE_SOURCE_METAL_LAYER_INIT;
+        src.chain.sType = WGPUSType_SurfaceSourceMetalLayer;
+        src.layer = (void *)CFBridgingRetain(g_ctx.layer);
+        WGPUSurfaceDescriptor sdesc = WGPU_SURFACE_DESCRIPTOR_INIT;
+        sdesc.nextInChain = (WGPUChainedStruct *)&src;
+        g_ctx.surface = wgpuInstanceCreateSurface(g_ctx.instance, &sdesc);
+        if (g_ctx.surface == NULL) return 0;
+        WGPUSurfaceCapabilities caps;
+        wgpuSurfaceGetCapabilities(g_ctx.surface, g_ctx.adapter, &caps);
+        g_ctx.format = caps.formats[0];
+        fprintf(stderr, "nh: caps formats=%u [0]=%d\n", caps.formatCount, (int)g_ctx.format);
+        // Surface configuration is deferred to the first nh_begin_frame so the
+        // window is fully on-screen and the event loop is running by then.
+
+        // Uniform (resolution) + dynamic vertex buffer.
+        WGPUBufferDescriptor bdesc = WGPU_BUFFER_DESCRIPTOR_INIT;
+        bdesc.size = 16;
+        bdesc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+        g_ctx.uniform = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+        bdesc.size = (uint64_t)NH_MAX_QUADS_VERTS * 6 * sizeof(float);
+        bdesc.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+        g_ctx.vbuf = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+        float res[4] = { (float)w, (float)h, 0, 0 };
+        wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uniform, 0, res, 16);
+
+        // Pipeline: triangle list, vec2f pos + vec4f color.
+        WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+        entry.binding = 0;
+        entry.visibility = WGPUShaderStage_Vertex;
+        entry.buffer.type = WGPUBufferBindingType_Uniform;
+        entry.buffer.minBindingSize = 16;
+        WGPUBindGroupLayoutDescriptor bgld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        bgld.entries = &entry;
+        bgld.entryCount = 1;
+        g_ctx.bgl = wgpuDeviceCreateBindGroupLayout(g_ctx.device, &bgld);
+        WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+        pld.bindGroupLayouts = &g_ctx.bgl;
+        pld.bindGroupLayoutCount = 1;
+        g_ctx.playout = wgpuDeviceCreatePipelineLayout(g_ctx.device, &pld);
+        WGPUBindGroupEntry be = WGPU_BIND_GROUP_ENTRY_INIT;
+        be.binding = 0;
+        be.buffer = g_ctx.uniform;
+        be.offset = 0;
+        be.size = 16;
+        WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bgd.layout = g_ctx.bgl;
+        bgd.entries = &be;
+        bgd.entryCount = 1;
+        g_ctx.ubg = wgpuDeviceCreateBindGroup(g_ctx.device, &bgd);
+
+        WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+        wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+        wsl.code = sv(kWgsl);
+        WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+        smd.nextInChain = (WGPUChainedStruct *)&wsl;
+        WGPUShaderModule mod = wgpuDeviceCreateShaderModule(g_ctx.device, &smd);
+        if (mod == NULL) return 0;
+        WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+        vstate.module = mod;
+        vstate.entryPoint = sv("vs");
+        WGPUVertexAttribute attrs[2];
+        attrs[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 0 };
+        attrs[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x4, .offset = 8, .shaderLocation = 1 };
+        WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+        vbl.arrayStride = 24;
+        vbl.stepMode = WGPUVertexStepMode_Vertex;
+        vbl.attributeCount = 2;
+        vbl.attributes = attrs;
+        vstate.bufferCount = 1;
+        vstate.buffers = &vbl;
+        WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+        cts.format = g_ctx.format;
+        WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+        fstate.module = mod;
+        fstate.entryPoint = sv("fs");
+        fstate.targetCount = 1;
+        fstate.targets = &cts;
+        WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        rpd.label = sv("nh-quad-pipeline");
+        rpd.layout = g_ctx.playout;
+        rpd.vertex = vstate;
+        rpd.fragment = &fstate;
+        rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        g_ctx.pipeline = wgpuDeviceCreateRenderPipeline(g_ctx.device, &rpd);
+        if (g_ctx.pipeline == NULL) return 0;
+
+        g_ctx.ready = 1;
+        return 1;
+    }
+}
+
+int nh_begin_frame(void) {
+    if (!g_ctx.ready) return 1;
+    @autoreleasepool {
+        pump_events();
+        if (g_ctx.quit) return 1;
+        if (!g_ctx.configured) {
+            g_ctx.configured = 1;
+            CGSize ds = g_ctx.layer.drawableSize;
+            WGPUSurfaceConfiguration scfg = WGPU_SURFACE_CONFIGURATION_INIT;
+            scfg.device = g_ctx.device;
+            scfg.format = g_ctx.format;
+            scfg.usage = WGPUTextureUsage_RenderAttachment;
+            scfg.alphaMode = WGPUCompositeAlphaMode_Auto;
+            scfg.presentMode = WGPUPresentMode_Fifo;
+            scfg.width = (uint32_t)ds.width;
+            scfg.height = (uint32_t)ds.height;
+            wgpuSurfaceConfigure(g_ctx.surface, &scfg);
+            fprintf(stderr, "nh: lazy configure %ux%u fmt=%d\n", (unsigned)ds.width, (unsigned)ds.height, (int)g_ctx.format);
+        }
+        CGSize sz = g_ctx.layer.drawableSize;
+        if (sz.width > 0 && sz.height > 0) {
+            float res[4] = { (float)sz.width, (float)sz.height, 0, 0 };
+            wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uniform, 0, res, 16);
+        }
+    }
+    return 0;
+}
+
+int nh_submit_quads(const float *verts, uint64_t n) {
+    if (!g_ctx.ready || n == 0) return 1;
+    @autoreleasepool {
+        WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
+        wgpuSurfaceGetCurrentTexture(g_ctx.surface, &st);
+        static int dbg_printed = 0;
+        if (!dbg_printed) {
+            fprintf(stderr, "nh: get_texture status=%d tex=%p\n", (int)st.status, (void *)st.texture);
+            dbg_printed = 1;
+        }
+        if ((st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal && st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) || st.texture == NULL) return 1;
+        uint64_t bytes = n * 6 * sizeof(float);
+        if (bytes > (uint64_t)NH_MAX_QUADS_VERTS * 6 * sizeof(float)) bytes = (uint64_t)NH_MAX_QUADS_VERTS * 6 * sizeof(float);
+        wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.vbuf, 0, verts, (size_t)bytes);
+
+        WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_ctx.device, &ced);
+        WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        cad.view = wgpuTextureCreateView(st.texture, NULL);
+        cad.loadOp = WGPULoadOp_Clear;
+        cad.storeOp = WGPUStoreOp_Store;
+        cad.clearValue = (WGPUColor){ 0.063f, 0.071f, 0.110f, 1.0f };
+        WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd.colorAttachmentCount = 1;
+        rpd.colorAttachments = &cad;
+        WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+        wgpuRenderPassEncoderSetPipeline(rp, g_ctx.pipeline);
+        wgpuRenderPassEncoderSetBindGroup(rp, 0, g_ctx.ubg, 0, NULL);
+        wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.vbuf, 0, bytes);
+        wgpuRenderPassEncoderDraw(rp, (uint32_t)n, 1, 0, 0);
+        wgpuRenderPassEncoderEnd(rp);
+        WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+        wgpuQueueSubmit(g_ctx.queue, 1, &cmd);
+        wgpuSurfacePresent(g_ctx.surface);
+        wgpuTextureRelease(st.texture);
+    }
+    return 0;
+}
+
+// --- Offscreen render target (M2b presentation path) -----------------------
+// The wgpu-native backend renders the whole frame into a persistent texture
+// and copies it into a permanently-mapped readback buffer. The host layer
+// (pkg/ui) uploads those bytes as a texture for display, so no CAMetalLayer
+// swapchain and no AppKit window are involved in this path.
+static uint8_t *g_px = NULL;
+static uint64_t g_px_len = 0;
+static WGPUTexture g_otex = NULL;
+static WGPUBuffer g_orb = NULL;
+static volatile int g_map_done = 0;
+
+static void on_map_cb(WGPUMapAsyncStatus st, WGPUStringView m, void *u1, void *u2) {
+    (void)m; (void)u1; (void)u2;
+    g_map_done = (st == WGPUMapAsyncStatus_Success) ? 1 : -1;
+}
+
+/// Headless init: wgpu device + quad pipeline + persistent offscreen target.
+/// Touches no AppKit object, so exit never trips the scene-lifecycle check.
+int nh_init_offscreen(int w, int h) {
+    if (g_ctx.ready) return 1;
+    WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
+    g_ctx.instance = wgpuCreateInstance(&idesc);
+    if (g_ctx.instance == NULL) return 0;
+    WGPURequestAdapterCallbackInfo ai = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
+    ai.mode = WGPUCallbackMode_AllowSpontaneous;
+    ai.callback = on_adapter;
+    wgpuInstanceRequestAdapter(g_ctx.instance, NULL, ai);
+    for (int i = 0; i < 1000000 && g_ctx.adapter == NULL; i++) wgpuInstanceProcessEvents(g_ctx.instance);
+    if (g_ctx.adapter == NULL) return 0;
+    WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
+    WGPURequestDeviceCallbackInfo di = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
+    di.mode = WGPUCallbackMode_AllowSpontaneous;
+    di.callback = on_device;
+    wgpuAdapterRequestDevice(g_ctx.adapter, &ddesc, di);
+    for (int i = 0; i < 1000000 && g_ctx.device == NULL; i++) wgpuInstanceProcessEvents(g_ctx.instance);
+    if (g_ctx.device == NULL) return 0;
+    g_ctx.queue = wgpuDeviceGetQueue(g_ctx.device);
+
+    WGPUBufferDescriptor bdesc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bdesc.size = 16;
+    bdesc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    g_ctx.uniform = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+    bdesc.size = (uint64_t)NH_MAX_QUADS_VERTS * 6 * sizeof(float);
+    bdesc.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+    g_ctx.vbuf = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+    float res[4] = { (float)w, (float)h, 0, 0 };
+    wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uniform, 0, res, 16);
+
+    WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
+    entry.binding = 0;
+    entry.visibility = WGPUShaderStage_Vertex;
+    entry.buffer.type = WGPUBufferBindingType_Uniform;
+    entry.buffer.minBindingSize = 16;
+    WGPUBindGroupLayoutDescriptor bgld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    bgld.entries = &entry;
+    bgld.entryCount = 1;
+    g_ctx.bgl = wgpuDeviceCreateBindGroupLayout(g_ctx.device, &bgld);
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayouts = &g_ctx.bgl;
+    pld.bindGroupLayoutCount = 1;
+    g_ctx.playout = wgpuDeviceCreatePipelineLayout(g_ctx.device, &pld);
+    WGPUBindGroupEntry be = WGPU_BIND_GROUP_ENTRY_INIT;
+    be.binding = 0;
+    be.buffer = g_ctx.uniform;
+    be.offset = 0;
+    be.size = 16;
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_ctx.bgl;
+    bgd.entries = &be;
+    bgd.entryCount = 1;
+    g_ctx.ubg = wgpuDeviceCreateBindGroup(g_ctx.device, &bgd);
+
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv(kWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(g_ctx.device, &smd);
+    if (mod == NULL) return 0;
+    WGPUVertexAttribute attrs[2];
+    attrs[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 0 };
+    attrs[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x4, .offset = 8, .shaderLocation = 1 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 24;
+    vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 2;
+    vbl.attributes = attrs;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod;
+    vstate.entryPoint = sv("vs");
+    vstate.bufferCount = 1;
+    vstate.buffers = &vbl;
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod;
+    fstate.entryPoint = sv("fs");
+    fstate.targetCount = 1;
+    fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv("nh-offscreen-pipeline");
+    rpd.layout = g_ctx.playout;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    g_ctx.pipeline = wgpuDeviceCreateRenderPipeline(g_ctx.device, &rpd);
+    if (g_ctx.pipeline == NULL) return 0;
+
+    WGPUTextureDescriptor tdesc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    tdesc.size = (WGPUExtent3D){ .width = (uint32_t)w, .height = (uint32_t)h, .depthOrArrayLayers = 1 };
+    tdesc.format = WGPUTextureFormat_BGRA8Unorm;
+    tdesc.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
+    g_otex = wgpuDeviceCreateTexture(g_ctx.device, &tdesc);
+    if (g_otex == NULL) return 0;
+    WGPUBufferDescriptor rdesc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    rdesc.size = (uint64_t)w * h * 4;
+    rdesc.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    g_orb = wgpuDeviceCreateBuffer(g_ctx.device, &rdesc);
+    if (g_orb == NULL) return 0;
+    // g_px is a plain CPU buffer; the GPU-mapped range is transient per frame
+    // (wgpu forbids copying into a mapped buffer).
+    g_px = (uint8_t *)malloc((size_t)(w * h * 4));
+    if (g_px == NULL) return 0;
+    g_px_len = (uint64_t)w * h * 4;
+    g_ctx.ow = w;
+    g_ctx.oh = h;
+    g_ctx.ready = 1;
+    return 1;
+}
+
+/// Renders one frame of `n` triangle-list vertices into the offscreen target
+/// and blocks until the readback buffer holds the result.
+int nh_draw_offscreen(const float *verts, uint64_t n) {
+    if (!g_ctx.ready || n == 0 || g_px == NULL) return 1;
+    uint64_t bytes = n * 6 * sizeof(float);
+    if (bytes > (uint64_t)NH_MAX_QUADS_VERTS * 6 * sizeof(float)) return 1;
+    wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.vbuf, 0, verts, (size_t)bytes);
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_ctx.device, &ced);
+    WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad.view = wgpuTextureCreateView(g_otex, NULL);
+    cad.loadOp = WGPULoadOp_Clear;
+    cad.storeOp = WGPUStoreOp_Store;
+    cad.clearValue = (WGPUColor){ 0.063f, 0.071f, 0.110f, 1.0f };
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &cad;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(rp, g_ctx.pipeline);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_ctx.ubg, 0, NULL);
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.vbuf, 0, bytes);
+    wgpuRenderPassEncoderDraw(rp, (uint32_t)n, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    src.texture = g_otex;
+    src.mipLevel = 0;
+    src.origin = (WGPUOrigin3D){ 0, 0, 0 };
+    WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    dst.buffer = g_orb;
+    dst.layout.bytesPerRow = (uint32_t)g_ctx.ow * 4;
+    dst.layout.rowsPerImage = (uint32_t)g_ctx.oh;
+    WGPUExtent3D extent = { .width = (uint32_t)g_ctx.ow, .height = (uint32_t)g_ctx.oh, .depthOrArrayLayers = 1 };
+    wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(g_ctx.queue, 1, &cmd);
+    wgpuDevicePoll(g_ctx.device, true, NULL);
+    // Transient map -> CPU copy -> unmap.
+    g_map_done = 0;
+    WGPUBufferMapCallbackInfo mi = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mi.mode = WGPUCallbackMode_AllowSpontaneous;
+    mi.callback = on_map_cb;
+    wgpuBufferMapAsync(g_orb, WGPUMapMode_Read, 0, (size_t)g_px_len, mi);
+    for (int i = 0; i < 1000000 && g_map_done == 0; i++) wgpuInstanceProcessEvents(g_ctx.instance);
+    if (g_map_done != 1) return 1;
+    const uint8_t *src_px = (const uint8_t *)wgpuBufferGetMappedRange(g_orb, 0, (size_t)g_px_len);
+    if (src_px == NULL) { wgpuBufferUnmap(g_orb); return 1; }
+    memcpy(g_px, src_px, (size_t)g_px_len);
+    wgpuBufferUnmap(g_orb);
+    return 0;
+}
+
+/// Copies the latest rendered frame (BGRA8 bytes) into `dst`, up to `n` bytes.
+int nh_copy_pixels(uint8_t *dst, size_t n) {
+    if (g_px == NULL) return 1;
+    size_t cp = n < g_px_len ? n : (size_t)g_px_len;
+    memcpy(dst, g_px, cp);
+    return 0;
+}
+
+uint64_t nh_pixel_bytes(void) { return g_px_len; }
+
+
+/// Main display's maximum refresh rate in Hz (0 when unavailable).
+double nh_display_hz(void) {
+    __block double hz = 0.0;
+    @autoreleasepool {
+        NSScreen *scr = [NSScreen mainScreen];
+        if (scr != nil) hz = [scr maximumFramesPerSecond];
+    }
+    return hz;
+}
+
+uint32_t nh_keys(void) { return g_ctx.keys; }
+int nh_should_quit(void) { return g_ctx.quit; }
+void nh_shutdown(void) { g_ctx.ready = 0; }

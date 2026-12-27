@@ -1,0 +1,111 @@
+namespace niubee.runtime
+
+// M1 validation: the fixed-step simulation is deterministic and behaves
+// correctly headlessly — no window, no GPU, exact float equality on replay.
+
+const GROUND_Y: f32 = 200.0f32
+const REST_Y: f32 = GROUND_Y - 12.0f32
+
+priv fn setup() -> World {
+    let w = new_world()
+    add_ground(mut w, GROUND_Y)
+    spawn_player(mut w, 50.0f32, 180.0f32, 12.0f32, 12.0f32)
+    w
+}
+
+/// Runs `ticks` ticks applying `script(t)` per tick; returns the final player.
+priv fn simulate(jump_at: u64, ticks: u64) -> Body {
+    let w = setup()
+    for t in 0..ticks {
+        let input = Input { left: false, right: false, jump: t == jump_at }
+        step_tick(mut w, input)
+    }
+    w.player
+}
+
+test "M1: same input script replays bit-identically" {
+    let a = simulate(7u64, 300u64)
+    let b = simulate(7u64, 300u64)
+    assert a.x == b.x && a.y == b.y && a.vx == b.vx && a.vy == b.vy && a.on_ground == b.on_ground
+}
+
+test "M1: gravity pulls the player onto the ground and they rest" {
+    let p = simulate(0u64, 120u64)
+    assert p.on_ground
+    assert p.y == REST_Y
+    assert p.vy == 0.0f32
+}
+
+test "M1: a jump lifts the player and they land again" {
+    let w = setup()
+    // Fall until resting on the ground.
+    for _ in 0..300u64 {
+        if w.player.on_ground { break }
+        step_tick(mut w, Input { left: false, right: false, jump: false })
+    }
+    assert w.player.on_ground
+    let start = w.player.y
+    // One jump tick, then sample mid-flight.
+    step_tick(mut w, Input { left: false, right: false, jump: true })
+    for _ in 0..15u64 { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    let air = w.player
+    assert !air.on_ground
+    assert air.y < start
+    for _ in 0..300u64 { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    assert w.player.on_ground
+    assert w.player.y == REST_Y
+}
+
+test "M1: horizontal taps move the player and friction stops them" {
+    let w = setup()
+    for _ in 0..10u64 { step_tick(mut w, Input { left: false, right: true, jump: false }) }
+    let moved = w.player.x
+    assert moved > 50.0f32
+    for _ in 0..120u64 { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    assert w.player.vx == 0.0f32
+    assert w.player.x > moved
+}
+
+test "M1: tick counter advances exactly once per step" {
+    let w = setup()
+    for _ in 0..60u64 { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    assert w.tick == 60u64
+}
+
+test "M1: held movement displaces in visible pixel scale" {
+    // Regression guard: sim coordinates are canvas pixels; a half-second of
+    // held input must move the player far enough to see (>40px).
+    let w = setup()
+    for _ in 0..30u64 { step_tick(mut w, Input { left: false, right: true, jump: false }) }
+    assert w.player.x > 90.0f32
+    let w2 = setup()
+    for _ in 0..30u64 { step_tick(mut w2, Input { left: true, right: false, jump: false }) }
+    assert w2.player.x < 10.0f32
+}
+
+test "M1: jump apex is visible (rises tens of pixels)" {
+    let w = setup()
+    for _ in 0..300u64 {
+        if w.player.on_ground { break }
+        step_tick(mut w, Input { left: false, right: false, jump: false })
+    }
+    let rest = w.player.y
+    step_tick(mut w, Input { left: false, right: false, jump: true })
+    let apex = rest
+    for _ in 0..60u64 {
+        step_tick(mut w, Input { left: false, right: false, jump: false })
+        if w.player.y < apex { apex = w.player.y }
+    }
+    assert rest - apex > 40.0f32
+}
+
+test "M1: fast fall does not tunnel through the ground" {
+    // Regression guard: spawn far above; impact speed makes per-tick travel
+    // exceed the old point-sample collision window. Swept collision must land it.
+    let w = new_world()
+    add_ground(mut w, GROUND_Y)
+    spawn_player(mut w, 50.0f32, -2000.0f32, 12.0f32, 12.0f32)
+    for _ in 0..600u64 { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    assert w.player.on_ground
+    assert w.player.y == REST_Y
+}

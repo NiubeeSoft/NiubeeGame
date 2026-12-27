@@ -1,0 +1,288 @@
+namespace m2.window
+
+// M2b demo: the multi-entity simulation (niubee.runtime) drives a vertex
+// batch that the wgpu-native backend (niubee.host) renders offscreen; the
+// resulting BGRA frame is uploaded into a pkg/ui external texture slot and
+// displayed. Every pixel inside the game view comes from wgpu-native.
+//
+// IMPORTANT (pkg/ui constraint found in M2): the UI-side `State` must stay a
+// small Copy struct. Passing a ~7KB struct (World with [Ent;256]) by value to
+// `step_with`/`poll_inputs_with` freezes the drawn snapshot (HUD stops
+// updating). So the loop owns the authoritative World and mirrors a compact
+// `Snap` into State every frame.
+
+const CW: u64 = 448u64
+const CH: u64 = 280u64
+const ORBS: u64 = 48u64
+const SLOT_RAW: u32 = 1u32
+const DEAD_Y: f32 = -999.0f32
+
+@derive(Copy, Eq) enum Msg { Quit, Left, Right, Jump }
+
+@derive(Copy) struct SnapPt { x: f32, y: f32 }
+
+/// Compact per-frame mirror of the simulation, safe to pass through pkg/ui.
+@derive(Copy) struct Snap {
+    px: f32
+    py: f32
+    phw: f32
+    phh: f32
+    plats: [niubee.runtime.Rect; 8]
+    plat_n: u64
+}
+
+@derive(Copy) struct State {
+    snap: Snap
+    tick: u64
+    collected: u64
+    ent_n: u64
+    fps: u64
+    frames: u64
+    win_ns: u64
+    render_ns: u64
+    render_frames: u64
+    panel_hz: u64
+    pres_sum_ns: u64
+    pres_cnt: u64
+    pres_min_ns: u64
+    pres_max_ns: u64
+    last_pres_ns: u64
+    delta_ms: u64
+    hold_left_ns: u64
+    hold_right_ns: u64
+    press_jump: bool
+    host_ok: bool
+    seq: u64
+}
+
+fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, b: f32) {
+    // The host expects sRGB bytes; sqrt approximates the sRGB encode curve.
+    let re = std.f32.sqrt(r)
+    let ge = std.f32.sqrt(g)
+    let be = std.f32.sqrt(b)
+    let tl = ui.canvas.Pt.new(x - hw, y - hh)
+    let tr = ui.canvas.Pt.new(x + hw, y - hh)
+    let br = ui.canvas.Pt.new(x + hw, y + hh)
+    let bl = ui.canvas.Pt.new(x - hw, y + hh)
+    v.push(tl.x); v.push(tl.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
+    v.push(tr.x); v.push(tr.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
+    v.push(br.x); v.push(br.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
+    v.push(tl.x); v.push(tl.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
+    v.push(br.x); v.push(br.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
+    v.push(bl.x); v.push(bl.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
+}
+
+fn build_frame(w: niubee.runtime.World) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>((ORBS + 16u64) * 36u64)
+    for i in 0..w.plat_n {
+        let r = w.plats[i]
+        push_quad(mut v, r.x + r.w / 2.0f32, r.y + r.h / 2.0f32, r.w / 2.0f32, r.h / 2.0f32, 0.38f32, 0.41f32, 0.50f32)
+    }
+    let p = w.player
+    push_quad(mut v, p.x, p.y, p.hw, p.hh, 0.91f32, 0.72f32, 0.25f32)
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if !e.alive { continue }
+        push_ent(mut v, i, e.x, e.y, e.hw, e.hh)
+    }
+    v
+}
+
+fn push_ent(mut v: Vec<f32>, i: u64, x: f32, y: f32, hw: f32, hh: f32) {
+    let hue = i % 4u64
+    let r = if hue == 0u64 { 0.95f32 } else { if hue == 1u64 { 0.35f32 } else { if hue == 2u64 { 0.55f32 } else { 0.90f32 } } }
+    let g = if hue == 0u64 { 0.45f32 } else { if hue == 1u64 { 0.75f32 } else { if hue == 2u64 { 0.85f32 } else { 0.55f32 } } }
+    let b = if hue == 0u64 { 0.55f32 } else { if hue == 1u64 { 0.95f32 } else { if hue == 2u64 { 0.45f32 } else { 0.95f32 } } }
+    push_quad(mut v, x, y, hw, hh, r, g, b)
+}
+
+fn setup_world() -> niubee.runtime.World {
+    let w = niubee.runtime.new_world()
+    niubee.runtime.add_ground(mut w, 250.0f32)
+    niubee.runtime.add_platform(mut w, niubee.runtime.Rect { x: 300.0f32, y: 170.0f32, w: 120.0f32, h: 14.0f32 })
+    niubee.runtime.spawn_player(mut w, 80.0f32, 200.0f32, 12.0f32, 12.0f32)
+    for i in 0..ORBS {
+        let x = 40.0f32 + ((i * 37u64) % 360u64).to_f32()
+        let y = 30.0f32 + ((i * 53u64) % 120u64).to_f32()
+        let vx = ((i * 29u64) % 120u64).to_f32() - 60.0f32
+        let vy = -((i * 17u64) % 80u64).to_f32()
+        niubee.runtime.spawn_ent(mut w, x, y, vx, vy)
+    }
+    w
+}
+
+/// Mirrors the authoritative world into the compact UI snapshot.
+fn sync_snap(mut st: State, w: niubee.runtime.World) {
+    st.tick = w.tick
+    st.collected = w.collected
+    st.ent_n = w.ent_n
+    st.snap.px = w.player.x
+    st.snap.py = w.player.y
+    st.snap.phw = w.player.hw
+    st.snap.phh = w.player.hh
+    st.snap.plat_n = w.plat_n
+    for i in 0..w.plat_n { st.snap.plats[i] = w.plats[i] }
+}
+
+fn paint_scene(s: State, mut c: ui.canvas.Ctx) {
+    let gold = ui.Color.srgb(232u8, 184u8, 64u8, 1.0)
+    let slate = ui.Color.srgb(96u8, 104u8, 128u8, 1.0)
+    let blue = ui.Color.srgb(90u8, 160u8, 240u8, 1.0)
+    for i in 0..s.snap.plat_n {
+        let r = s.snap.plats[i]
+        let cx = r.x + r.w / 2.0f32
+        let cy = r.y + r.h / 2.0f32
+        tri_square(cx, cy, r.w / 2.0f32, r.h / 2.0f32, slate, mut c)
+    }
+    tri_square(s.snap.px, s.snap.py, s.snap.phw, s.snap.phh, gold, mut c)
+    // Spinning aura around the player keeps paint frames flowing.
+    let spin = ui.canvas.StrokeStyle { width: 2.0, ink: blue, drift: ui.canvas.Drift.Spin { rad_per_s: 2.5 } }
+    c.ring(ui.canvas.Pt.new(s.snap.px, s.snap.py), 26.0, 0.0, 5.2, 1.0, spin)
+}
+
+fn tri_square(x: f32, y: f32, hw: f32, hh: f32, ink: ui.Color, mut c: ui.canvas.Ctx) {
+    let a = ui.canvas.Pt.new(x - hw, y - hh)
+    let b = ui.canvas.Pt.new(x + hw, y - hh)
+    let d = ui.canvas.Pt.new(x + hw, y + hh)
+    let e = ui.canvas.Pt.new(x - hw, y + hh)
+    c.tri_solid(a, b, d, ink, 0u32)
+    c.tri_solid(a, d, e, ink, 0u32)
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Left)
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Right)
+    v.key(ui.KeyIn.Space, ui.Mods {}, .Jump)
+    let root = v.style(ui.Style { bg: .Some(ui.Color.srgb(16u8, 18u8, 28u8, 1.0)), pad: ui.Insets.all(12.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root }) { mut v =>
+        v.row("head", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+            v.text("title", "NiubeeGame M2b — wgpu-native backend via niubee.host", ui.StyleId.none())
+            v.canvas("pulse", ui.Size { w: 22.0, h: 22.0 }) { mut c, _ =>
+                let spin = ui.canvas.StrokeStyle { width: 2.0, ink: ui.Color.srgb(90u8, 160u8, 240u8, 1.0), drift: ui.canvas.Drift.Spin { rad_per_s: 3.0 } }
+                c.ring(ui.canvas.Pt.new(11.0, 11.0), 8.0, 0.0, 5.2, 1.0, spin)
+            }
+        }
+        if s.host_ok {
+            v.image("game", ui.Size { w: CW.to_f32(), h: CH.to_f32() }, ui.ImageId.external(ui.ExternalSlot { raw: SLOT_RAW }))
+        } else {
+            v.canvas("fallback", ui.Size { w: CW.to_f32(), h: CH.to_f32() }) { mut c, _ =>
+                paint_scene(s, mut c)
+            }
+        }
+        let avg_ms = if s.render_frames > 0u64 { (s.render_ns / s.render_frames) / 1_000_000u64 } else { 0u64 }
+        v.text("hud", "FPS ${s.fps} · panel ${s.panel_hz}Hz · Δ${s.delta_ms}ms · render ${avg_ms}ms · tick ${s.tick} · seq ${s.seq}", ui.StyleId.none())
+        v.text("hud2", "orbs ${s.ent_n - s.collected}/${s.ent_n} · collected ${s.collected}", ui.StyleId.none())
+        v.text("hint", "←/→ move · SPACE jump · ESC quit — pixels rendered by wgpu-native (Metal)", ui.StyleId.none())
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Quit => cmds.quit()
+        .Left => { s.hold_left_ns = std.perf.now_ns() + 150_000_000u64 }
+        .Right => { s.hold_right_ns = std.perf.now_ns() + 150_000_000u64 }
+        .Jump => { s.press_jump = true }
+    }
+    move cmds
+}
+
+fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost } {
+    let host_ok = niubee.host.NiubeeHost.nh_init_offscreen(448, 280) > 0
+    let sh = ui.Window.open(472.0, 352.0, "NiubeeGame M2b Window Demo", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(64, 472.0, 352.0)
+    let text = ui.OutlineText { advance: 8.5 }
+    let now0 = std.perf.now_ns()
+    let panel_hz = niubee.host.NiubeeHost.nh_display_hz().to_u64()
+    let world = setup_world()
+    let st0 = State { snap: Snap { px: 0.0f32, py: 0.0f32, phw: 0.0f32, phh: 0.0f32, plats: [niubee.runtime.RECT_ZERO; 8], plat_n: 0u64 }, tick: 0u64, collected: 0u64, ent_n: 0u64, fps: 0u64, frames: 0u64, win_ns: now0, render_ns: 0u64, render_frames: 0u64, panel_hz, pres_sum_ns: 0u64, pres_cnt: 0u64, pres_min_ns: 0u64, pres_max_ns: 0u64, last_pres_ns: 0u64, delta_ms: 0u64, hold_left_ns: 0u64, hold_right_ns: 0u64, press_jump: false, host_ok, seq: 0u64 }
+    let st = st0
+    sync_snap(mut st, world)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let px = Vec.filled<u8>(CW * CH * 4u64, 0u8)
+    let acc_ns = 0u64
+    let last_ns = now0
+    let diag_ns = now0
+    let loops = 0u64
+    let open = true
+    while open {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+        open = sh.poll_inputs_with(2u64, mut into, mut scene, mut st, text, draw, on)
+        loops += 1u64
+        if open && st.host_ok {
+            let verts = build_frame(world)
+            let t0 = std.perf.now_ns()
+            let rc = niubee.host.NiubeeHost.nh_draw_offscreen(verts.view_of(), verts.len())
+            let t1 = std.perf.now_ns()
+            if rc == 0 {
+                st.render_ns += t1 - t0
+                st.render_frames += 1u64
+                let span = niubee.host.NiubeeHost.nh_pixel_bytes()
+                niubee.host.NiubeeHost.nh_copy_pixels(mut px.view_of_mut())
+                sh.upload_external(ui.ExternalSlot { raw: SLOT_RAW }, px.view_of(), CW, CH, ui.PixelOrder.Bgra8)
+            }
+        }
+        if open {
+            let now = std.perf.now_ns()
+            let acc = acc_ns + (now - last_ns)
+            last_ns = now
+            let steps = 0u64
+            loop {
+                if acc < niubee.runtime.TICK_NS || steps >= 4u64 { break }
+                let sample = std.perf.now_ns()
+                let input = niubee.runtime.Input { left: sample < st.hold_left_ns, right: sample < st.hold_right_ns, jump: st.press_jump }
+                st.press_jump = false
+                niubee.runtime.step_tick(mut world, input)
+                acc -= niubee.runtime.TICK_NS
+                steps += 1u64
+            }
+            acc_ns = acc
+            st.seq += 1u64
+            sync_snap(mut st, world)
+            let kind = scene.step_with(st, mut sh, text, draw)
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut scene, kind, scene.wants_frame())
+                st.frames += 1u64
+                if st.last_pres_ns != 0u64 {
+                    let d = now - st.last_pres_ns
+                    st.pres_sum_ns += d
+                    st.pres_cnt += 1u64
+                    if st.pres_min_ns == 0u64 || d < st.pres_min_ns { st.pres_min_ns = d }
+                    if d > st.pres_max_ns { st.pres_max_ns = d }
+                }
+                st.last_pres_ns = now
+                let elapsed = now - st.win_ns
+                if elapsed >= 1_000_000_000u64 {
+                    st.fps = st.frames * 1_000_000_000u64 / elapsed
+                    st.frames = 0u64
+                    st.win_ns = now
+                    if st.pres_cnt > 0u64 {
+                        st.delta_ms = (st.pres_sum_ns / st.pres_cnt) / 1_000_000u64
+                        dbg("m2b stats: fps=${st.fps} panel=${st.panel_hz}Hz avg_delta=${st.delta_ms}ms min=${st.pres_min_ns}ns max=${st.pres_max_ns}ns")
+                        st.pres_sum_ns = 0u64
+                        st.pres_cnt = 0u64
+                        st.pres_min_ns = 0u64
+                        st.pres_max_ns = 0u64
+                    }
+                }
+            }
+        }
+        let dn = std.perf.now_ns()
+        if dn - diag_ns >= 2_000_000_000u64 {
+            dbg("m2b loop: iters=${loops} tick=${st.tick} fps=${st.fps} collected=${st.collected}")
+            loops = 0u64
+            diag_ns = dn
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } {
+        provide { niubee.host.NiubeeHost } {
+            run_window()
+        }
+    }
+}

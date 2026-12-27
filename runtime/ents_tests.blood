@@ -1,0 +1,73 @@
+namespace niubee.runtime
+
+// M2a validation: multi-entity store — spawn/capacity, bounce + rest,
+// collection, bounds containment, and bit-identical replay with entities.
+
+priv fn ent_world() -> World {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 50.0f32, 180.0f32, 12.0f32, 12.0f32)
+    w
+}
+
+test "M2a: entity store enforces capacity" {
+    let w = ent_world()
+    for i in 0..MAX_ENTS { assert spawn_ent(mut w, 100.0f32 + i.to_f32(), 100.0f32, 0.0f32, 0.0f32) }
+    assert !spawn_ent(mut w, 100.0f32, 100.0f32, 0.0f32, 0.0f32)
+    assert w.ent_n == MAX_ENTS
+}
+
+test "M2a: orbs bounce off the ground and come to rest" {
+    let w = ent_world()
+    spawn_ent(mut w, 200.0f32, 50.0f32, 0.0f32, 0.0f32)
+    // Run long enough to fall, bounce a few times, and settle.
+    for _ in 0..900u64 { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    let e = w.ents[0]
+    assert e.alive
+    assert e.y == 250.0f32 - e.hh
+    assert e.vy == 0.0f32
+}
+
+test "M2a: orbs stay inside side walls" {
+    let w = ent_world()
+    spawn_ent(mut w, 10.0f32, 100.0f32, -200.0f32, 0.0f32)
+    for _ in 0..300u64 { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    let e = w.ents[0]
+    assert e.x - e.hw >= 0.0f32
+    assert e.x + e.hw <= 448.0f32
+}
+
+test "M2a: player collects nearby orbs exactly once" {
+    let w = ent_world()
+    // Orb directly on the resting player position.
+    spawn_ent(mut w, 50.0f32, 188.0f32, 0.0f32, 0.0f32)
+    spawn_ent(mut w, 400.0f32, 50.0f32, 0.0f32, 0.0f32)
+    for _ in 0..120u64 { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    assert w.collected == 1u64
+    assert !w.ents[0].alive
+    assert w.ents[1].alive
+}
+
+test "M2a: entity simulation replays bit-identically" {
+    let a = ent_replay()
+    let b = ent_replay()
+    assert a.collected == b.collected
+    assert a.ent_n == b.ent_n
+    for i in 0..a.ent_n {
+        assert a.ents[i].x == b.ents[i].x && a.ents[i].y == b.ents[i].y
+        assert a.ents[i].vx == b.ents[i].vx && a.ents[i].vy == b.ents[i].vy
+        assert a.ents[i].alive == b.ents[i].alive
+    }
+}
+
+priv fn ent_replay() -> World {
+    let w = ent_world()
+    for i in 0..8u64 {
+        spawn_ent(mut w, 60.0f32 + i.to_f32() * 40.0f32, 40.0f32 + i.to_f32() * 10.0f32, 60.0f32 - i.to_f32() * 15.0f32, -80.0f32)
+    }
+    for t in 0..600u64 {
+        let input = Input { left: t % 7u64 == 0u64, right: t % 5u64 == 0u64, jump: t % 90u64 == 0u64 }
+        step_tick(mut w, input)
+    }
+    w
+}

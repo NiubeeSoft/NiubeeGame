@@ -1,0 +1,192 @@
+namespace niubee.runtime
+
+// M1 playable-kernel core: a deterministic fixed-step simulation.
+//
+// Design notes (see docs/M0技术验证报告.md §6):
+// - One player body as a component struct; static platforms are append-only
+//   Vec data. Multi-entity archetype storage arrives in M2.
+// - Systems run in a fixed order inside step_tick; all randomness/clock/input
+//   enters through the per-tick `Input` snapshot, so a replay of the same
+//   input script reproduces the same state bit-for-bit.
+
+/// Fixed simulation timestep in nanoseconds (60 Hz).
+pub const TICK_NS: u64 = 16_666_667u64
+
+/// Fixed simulation timestep in seconds (f32 nearest to 1/60).
+pub const TICK_DT: f32 = 0.0166666675f32
+
+/// Static platform capacity per world. Fixed capacity keeps `World` a plain
+/// Copy value type: simulation state can be snapshotted and moved freely
+/// between the loop and the UI layer without heap ownership concerns.
+pub const MAX_PLATS: u64 = 8u64
+
+pub const RECT_ZERO: Rect = Rect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+
+// Pixel-space tuning: simulation coordinates ARE canvas pixels, so constants
+// are scaled accordingly (jump apex ~84px, full speed ~260px/s).
+pub const GRAVITY: f32 = 1200.0f32
+pub const MOVE_ACCEL: f32 = 2000.0f32
+pub const FRICTION: f32 = 900.0f32
+pub const JUMP_VY: f32 = -450.0f32
+pub const MAX_VX: f32 = 260.0f32
+
+@derive(Copy) pub struct Rect { x: f32, y: f32, w: f32, h: f32 }
+
+@derive(Copy) pub struct Body {
+    x: f32
+    y: f32
+    vx: f32
+    vy: f32
+    hw: f32
+    hh: f32
+    on_ground: bool
+    /// Previous tick's y: swept collision uses it so fast falls cannot
+    /// tunnel through thin platforms in a single step.
+    py: f32
+}
+
+/// Per-tick input snapshot: the only channel through which outside state
+/// enters the simulation, which keeps ticks deterministic and replayable.
+@derive(Copy) pub struct Input { left: bool, right: bool, jump: bool }
+
+/// Multi-entity capacity (M2a). Same fixed-array rationale as platforms.
+pub const MAX_ENTS: u64 = 256u64
+
+/// A dynamic entity: bouncing collectible orb. Position + velocity + half-size.
+@derive(Copy) pub struct Ent {
+    x: f32
+    y: f32
+    vx: f32
+    vy: f32
+    hw: f32
+    hh: f32
+    alive: bool
+}
+
+pub const ENT_ZERO: Ent = Ent { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32, hw: 6.0f32, hh: 6.0f32, alive: false }
+
+/// Restitution for orb bounces; below this speed an orb rests instead of jittering.
+pub const BOUNCE: f32 = 0.75f32
+pub const REST_VY: f32 = 30.0f32
+/// Orb gravity scale relative to the player (floatier feel).
+pub const ORB_GRAVITY_SCALE: f32 = 0.5f32
+/// Collection radius against the player center.
+pub const COLLECT_R: f32 = 20.0f32
+
+/// Benchmark tick count for `NIUBEE_BENCH` runs.
+pub const BENCH_TICKS: u64 = 2_000_000u64
+
+@derive(Copy) pub struct World {
+    pub player: Body
+    pub plats: [Rect; 8]
+    pub plat_n: u64
+    pub tick: u64
+    pub ents: [Ent; 256]
+    pub ent_n: u64
+    pub collected: u64
+}
+
+pub fn new_world() -> World {
+    World { player: Body { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32, hw: 12.0f32, hh: 12.0f32, on_ground: false, py: 0.0f32 }, plats: [RECT_ZERO; 8], plat_n: 0u64, tick: 0u64, ents: [ENT_ZERO; 256], ent_n: 0u64, collected: 0u64 }
+}
+
+pub fn spawn_player(mut w: World, x: f32, y: f32, hw: f32, hh: f32) {
+    w.player = Body { x, y, vx: 0.0f32, vy: 0.0f32, hw, hh, on_ground: false, py: y }
+}
+
+pub fn add_platform(mut w: World, r: Rect) {
+    if w.plat_n < MAX_PLATS {
+        w.plats[w.plat_n] = r
+        w.plat_n += 1u64
+    }
+}
+
+/// Adds a full-width ground plane whose top surface sits at `y`.
+pub fn add_ground(mut w: World, y: f32) {
+    add_platform(mut w, Rect { x: -1000.0f32, y, w: 3000.0f32, h: 200.0f32 })
+}
+
+/// Spawns a dynamic orb; returns false when the entity store is full.
+pub fn spawn_ent(mut w: World, x: f32, y: f32, vx: f32, vy: f32) -> bool {
+    if w.ent_n >= MAX_ENTS { return false }
+    w.ents[w.ent_n] = Ent { x, y, vx, vy, hw: 6.0f32, hh: 6.0f32, alive: true }
+    w.ent_n += 1u64
+    true
+}
+
+fn step_ents(mut w: World) {
+    let g = GRAVITY * ORB_GRAVITY_SCALE
+    for i in 0..w.ent_n {
+        if !w.ents[i].alive { continue }
+        let ne = w.ents[i]
+        ne.vy += g * TICK_DT
+        ne.x += ne.vx * TICK_DT
+        ne.y += ne.vy * TICK_DT
+        // Side walls.
+        if ne.x - ne.hw < 0.0f32 && ne.vx < 0.0f32 { ne.x = ne.hw; ne.vx = -ne.vx * BOUNCE }
+        if ne.x + ne.hw > 448.0f32 && ne.vx > 0.0f32 { ne.x = 448.0f32 - ne.hw; ne.vx = -ne.vx * BOUNCE }
+        // Ground bounce with rest threshold.
+        if ne.y + ne.hh >= 250.0f32 {
+            ne.y = 250.0f32 - ne.hh
+            if ne.vy > REST_VY { ne.vy = -ne.vy * BOUNCE } else { ne.vy = 0.0f32 }
+        }
+        // Collection: player center within COLLECT_R.
+        let dx = ne.x - w.player.x
+        let dy = ne.y - w.player.y
+        if dx * dx + dy * dy < COLLECT_R * COLLECT_R {
+            ne.alive = false
+            w.collected += 1u64
+        }
+        w.ents[i] = ne
+    }
+}
+
+fn apply_input(mut w: World, input: Input) {
+    if input.left { w.player.vx -= MOVE_ACCEL * TICK_DT }
+    if input.right { w.player.vx += MOVE_ACCEL * TICK_DT }
+    if !input.left && !input.right {
+        let f = FRICTION * TICK_DT
+        if w.player.vx > f { w.player.vx -= f } else { if w.player.vx < -f { w.player.vx += f } else { w.player.vx = 0.0f32 } }
+    }
+    if w.player.vx > MAX_VX { w.player.vx = MAX_VX }
+    if w.player.vx < -MAX_VX { w.player.vx = -MAX_VX }
+    if input.jump && w.player.on_ground {
+        w.player.vy = JUMP_VY
+        w.player.on_ground = false
+    }
+}
+
+fn integrate(mut w: World) {
+    w.player.vy += GRAVITY * TICK_DT
+    w.player.x += w.player.vx * TICK_DT
+    w.player.py = w.player.y
+    w.player.y += w.player.vy * TICK_DT
+}
+
+fn collide(mut w: World) {
+    w.player.on_ground = false
+    let b = w.player
+    // Swept vertical span: previous bottom to current bottom.
+    let prev_bottom = b.py + b.hh
+    let bottom = b.y + b.hh
+    for i in 0..w.plat_n {
+        let p = w.plats[i]
+        let overlaps_x = b.x + b.hw > p.x && b.x - b.hw < p.x + p.w
+        let crosses_top = b.vy >= 0.0f32 && prev_bottom <= p.y && bottom >= p.y
+        if overlaps_x && crosses_top {
+            w.player.y = p.y - b.hh
+            w.player.vy = 0.0f32
+            w.player.on_ground = true
+        }
+    }
+}
+
+/// Advances the world by exactly one fixed tick: input, integration,
+/// collision, counter — in that order, always.
+pub fn step_tick(mut w: World, input: Input) {
+    apply_input(mut w, input)
+    integrate(mut w)
+    collide(mut w)
+    step_ents(mut w)
+    w.tick += 1u64
+}

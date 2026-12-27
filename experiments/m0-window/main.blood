@@ -1,0 +1,214 @@
+namespace m0.window
+
+// M1 playable-kernel demo: a deterministic fixed-step simulation (niubee.runtime)
+// driven by a manual ui event loop, rendered through pkg/ui/Metal as triangles,
+// with keyboard input and a live FPS counter. SPACE jumps, arrows tap-move,
+// ESC quits. The spinning aura ring keeps paint frames flowing so the sim
+// presents continuously.
+
+@derive(Copy, Eq) enum Msg { Quit, Left, Right, Jump }
+
+@derive(Copy) struct State {
+    world: niubee.runtime.World
+    fps: u64
+    frames: u64
+    win_ns: u64
+    // Hold detection: ui delivers key presses (with OS auto-repeat) but no
+    // key-up events, so a press refreshes a 150ms "still held" deadline.
+    hold_left_ns: u64
+    hold_right_ns: u64
+    press_jump: bool
+    // Render interpolation: sim runs at a fixed 60Hz while present follows the
+    // display refresh; drawing lerps between the last two tick positions.
+    prev_x: f32
+    prev_y: f32
+    render_alpha: f32
+}
+
+const CW: f32 = 448.0f32
+const CH: f32 = 280.0f32
+
+fn tri_square(x: f32, y: f32, hw: f32, hh: f32, ink: ui.Color, mut c: ui.canvas.Ctx) {
+    let a = ui.canvas.Pt.new(x - hw, y - hh)
+    let b = ui.canvas.Pt.new(x + hw, y - hh)
+    let d = ui.canvas.Pt.new(x + hw, y + hh)
+    let e = ui.canvas.Pt.new(x - hw, y + hh)
+    c.tri_solid(a, b, d, ink, 0u32)
+    c.tri_solid(a, d, e, ink, 0u32)
+}
+
+fn paint_scene(s: State, mut c: ui.canvas.Ctx) {
+    let cur = s.world.player
+    let px = s.prev_x + (cur.x - s.prev_x) * s.render_alpha
+    let py = s.prev_y + (cur.y - s.prev_y) * s.render_alpha
+    let gold = ui.Color.srgb(232u8, 184u8, 64u8, 1.0)
+    let slate = ui.Color.srgb(96u8, 104u8, 128u8, 1.0)
+    let blue = ui.Color.srgb(90u8, 160u8, 240u8, 1.0)
+    for i in 0..s.world.plat_n {
+        let r = s.world.plats[i]
+        tri_square(r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0, r.h / 2.0, slate, mut c)
+    }
+    tri_square(px, py, cur.hw, cur.hh, gold, mut c)
+    // Spinning aura: drift-driven, keeps the window presenting every frame.
+    let spin = ui.canvas.StrokeStyle { width: 2.0, ink: blue, drift: ui.canvas.Drift.Spin { rad_per_s: 2.5 } }
+    c.ring(ui.canvas.Pt.new(px, py), 26.0, 0.0, 5.2, 1.0, spin)
+}
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Left)
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Right)
+    v.key(ui.KeyIn.Space, ui.Mods {}, .Jump)
+    let root = v.style(ui.Style { bg: .Some(ui.Color.srgb(16u8, 18u8, 28u8, 1.0)), pad: ui.Insets.all(16.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 10.0, style: root }) { mut v =>
+        v.text("title", "NiubeeGame M1 — playable kernel (fixed-step sim)", ui.StyleId.none())
+        v.canvas("scene", ui.Size { w: CW, h: CH }) { mut c, _ =>
+            paint_scene(s, mut c)
+        }
+        v.text("hud", "FPS ${s.fps}  ·  tick ${s.world.tick}  ·  ←/→ move  SPACE jump  ESC quit", ui.StyleId.none())
+    }
+}
+
+fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg {
+        .Quit => cmds.quit()
+        .Left => { s.hold_left_ns = std.perf.now_ns() + 150_000_000u64 }
+        .Right => { s.hold_right_ns = std.perf.now_ns() + 150_000_000u64 }
+        .Jump => { s.press_jump = true }
+    }
+    move cmds
+}
+
+fn setup_world() -> niubee.runtime.World {
+    let w = niubee.runtime.new_world()
+    niubee.runtime.add_ground(mut w, 250.0f32)
+    niubee.runtime.add_platform(mut w, niubee.runtime.Rect { x: 300.0f32, y: 170.0f32, w: 120.0f32, h: 14.0f32 })
+    niubee.runtime.spawn_player(mut w, 80.0f32, 200.0f32, 12.0f32, 12.0f32)
+    w
+}
+
+fn run_window() -> u8 needs { ui.WindowHost } {
+    let sh = ui.Window.open(480.0, 360.0, "NiubeeGame M1 Window Demo", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+    if !sh.is_open() { return 2u8 }
+    defer sh.close()
+    let scene = ui.Scene.open<Msg>(64, 480.0, 360.0)
+    let text = ui.OutlineText { advance: 8.5 }
+    let now0 = std.perf.now_ns()
+    let st = State { world: setup_world(), fps: 0u64, frames: 0u64, win_ns: now0, hold_left_ns: 0u64, hold_right_ns: 0u64, press_jump: false, prev_x: 80.0f32, prev_y: 200.0f32, render_alpha: 1.0f32 }
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
+    let acc_ns = 0u64
+    let last_ns = now0
+    let diag_ns = now0
+    let loops = 0u64
+    let open = true
+    while open {
+        let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0u64, 16u64)
+        open = sh.poll_inputs_with(2u64, mut into, mut scene, mut st, text, draw, on)
+        loops += 1u64
+        let dn = std.perf.now_ns()
+        if dn - diag_ns >= 1_000_000_000u64 {
+            dbg("loop: iters=${loops} tick=${st.world.tick} fps=${st.fps} x=${st.world.player.x} y=${st.world.player.y}")
+            loops = 0u64
+            diag_ns = dn
+        }
+        if open {
+            // Fixed-step catch-up: at most 4 ticks per frame to avoid spiral.
+            let now = std.perf.now_ns()
+            let acc = acc_ns + (now - last_ns)
+            last_ns = now
+            let steps = 0u64
+            loop {
+                if acc < niubee.runtime.TICK_NS || steps >= 4u64 { break }
+                let sample = std.perf.now_ns()
+                let input = niubee.runtime.Input { left: sample < st.hold_left_ns, right: sample < st.hold_right_ns, jump: st.press_jump }
+                st.press_jump = false
+                st.prev_x = st.world.player.x
+                st.prev_y = st.world.player.y
+                niubee.runtime.step_tick(mut st.world, input)
+                acc -= niubee.runtime.TICK_NS
+                steps += 1u64
+            }
+            acc_ns = acc
+            let alpha = acc.to_f32() / niubee.runtime.TICK_NS.to_f32()
+            st.render_alpha = if alpha > 1.0f32 { 1.0f32 } else { alpha }
+            let kind = scene.step_with(st, mut sh, text, draw)
+            if !(kind is ui.engine.FrameKind.Idle) {
+                let _ = sh.present(mut scene, kind, scene.wants_frame())
+                st.frames += 1u64
+                let elapsed = now - st.win_ns
+                if elapsed >= 1_000_000_000u64 {
+                    st.fps = st.frames * 1_000_000_000u64 / elapsed
+                    st.frames = 0u64
+                    st.win_ns = now
+                }
+            }
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    // Headless benchmark mode: measures raw fixed-step simulation headroom,
+    // independent of window/vsync. Run: NIUBEE_BENCH=1 ./m1-demo
+    if std.sys.Env.var("NIUBEE_BENCH") is .Some(_) {
+        return bench_main()?
+    }
+    // Offscreen render-rate benchmark: measures step+present pipeline
+    // throughput without vsync/display coupling. Run: NIUBEE_RENDER_BENCH=1 ./m1-demo
+    if std.sys.Env.var("NIUBEE_RENDER_BENCH") is .Some(_) {
+        let r = provide { ui.WindowHost } { render_bench()? }
+        return r
+    }
+    // Engine-core integration proof: gpu.Gpu contract paths run headlessly in
+    // this process before the window opens.
+    provide { gpu.Gpu.Sim } {
+        let draws = niubee.runtime.draw_triangle_frame() ?? 0u64
+        let dispatches = niubee.runtime.compute_dispatch() ?? 0u64
+        dbg("niubee engine core ok: triangle_draws=${draws} compute_dispatches=${dispatches}")
+    }
+    provide { ui.WindowHost } {
+        run_window()
+    }
+}
+
+fn bench_main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = niubee.runtime.BENCH_TICKS
+    let w = niubee.runtime.new_world()
+    niubee.runtime.add_ground(mut w, 250.0f32)
+    niubee.runtime.spawn_player(mut w, 80.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let t0 = std.perf.now_ns()
+    for i in 0..n {
+        let input = niubee.runtime.Input { left: i % 7u64 == 0u64, right: i % 5u64 == 0u64, jump: i % 100u64 == 0u64 }
+        niubee.runtime.step_tick(mut w, input)
+    }
+    let elapsed = std.perf.now_ns() - t0
+    let tps = n * 1_000_000_000u64 / elapsed
+    let line = "niubee_bench: fixed-step ticks/sec = ".clone()
+    std.text.push_u64(mut line, tps)
+    line.push("\n")
+    let bytes = std.bytes.of_str(line)
+    std.sys.Stdio.write_out(bytes.view_of())?
+    0u8
+}
+
+fn render_bench() -> u8 needs { std.sys.Stdio, ui.WindowHost } fails { std.sys.IoError } {
+    let sh = ui.Window.headless(ui.tokens.Theme.Dark)
+    let scene = ui.Scene.open<Msg>(64, 480.0, 360.0)
+    let text = ui.OutlineText { advance: 8.5 }
+    let st = State { world: setup_world(), fps: 0u64, frames: 0u64, win_ns: 0u64, hold_left_ns: 0u64, hold_right_ns: 0u64, press_jump: false, prev_x: 80.0f32, prev_y: 200.0f32, render_alpha: 1.0f32 }
+    let n = 600u64
+    let t0 = std.perf.now_ns()
+    for _ in 0..n {
+        let kind = scene.step_with(st, mut sh, text, draw)
+        let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
+    }
+    let elapsed = std.perf.now_ns() - t0
+    let fps = n * 1_000_000_000u64 / elapsed
+    let out = "niubee_render_bench: offscreen step+present fps = ".clone()
+    let line = out
+    std.text.push_u64(mut line, fps)
+    line.push("\n")
+    let bytes = std.bytes.of_str(line)
+    std.sys.Stdio.write_out(bytes.view_of())?
+    0u8
+}

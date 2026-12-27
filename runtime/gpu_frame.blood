@@ -1,0 +1,107 @@
+namespace niubee.runtime
+
+// M0 seed: the engine's first render path, expressed purely against the
+// gpu.Gpu service contract. The same code runs against Gpu.Sim (headless,
+// deterministic) today and against a real Metal/wgpu backend tomorrow.
+//
+// Linear-handle law: every fallible step whose failure would leave a linear
+// value unconsumed is wrapped in try/catch, all steps run unconditionally,
+// and the first captured error is raised at the end. Resources protected by
+// `defer` may use plain `?`.
+
+/// Uploads vertex/index/uniform data, builds a bind group, records and submits
+/// one indexed-triangle render pass into a 64x64 target, then waits for the fence.
+/// Returns the number of draw calls issued (1).
+pub fn draw_triangle_frame() -> u64 needs { gpu.Gpu } fails { gpu.Error } {
+    // 3 vertices x 8 bytes (vec2f positions).
+    // 0.5f = 0x3F000000, -0.5f = 0xBF000000, 0.0f = 0x00000000 (little-endian).
+    let verts: [u8; 24] = [
+        0x00u8, 0x00u8, 0x00u8, 0x3Fu8, 0x00u8, 0x00u8, 0x00u8, 0x3Fu8,
+        0x00u8, 0x00u8, 0x00u8, 0xBFu8, 0x00u8, 0x00u8, 0x00u8, 0x3Fu8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8, 0xBFu8,
+    ]
+    let indices: [u8; 12] = [
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x02u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+    let uniform: [u8; 16] = [
+        0x01u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+
+    let vb = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 24u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_VERTEX | gpu.BUF_COPY_DST) })?
+    defer gpu.Gpu.destroy_buffer(move vb)
+    let ib = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 12u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_INDEX | gpu.BUF_COPY_DST) })?
+    defer gpu.Gpu.destroy_buffer(move ib)
+    let ub = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_UNIFORM | gpu.BUF_COPY_DST) })?
+    defer gpu.Gpu.destroy_buffer(move ub)
+    gpu.Gpu.write_buffer(mut vb, 0u64, verts)?
+    gpu.Gpu.write_buffer(mut ib, 0u64, indices)?
+    gpu.Gpu.write_buffer(mut ub, 0u64, uniform)?
+
+    let rt = gpu.Gpu.create_texture(gpu.TextureDesc { width: 64u32, height: 64u32, format: .Bgra8UnormSrgb, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_COPY_SRC) })?
+    defer gpu.Gpu.destroy_texture(move rt)
+
+    let sh = gpu.Gpu.compile_shader(.Wgsl, b"@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); } @fragment fn fs() -> @location(0) vec4f { return vec4f(1.0, 0.5, 0.25, 1.0); }")?
+    defer gpu.Gpu.destroy_shader(move sh)
+    let pipe = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Bgra8UnormSrgb, vertex_stride: 8u32 })?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe)
+
+    let bgb = gpu.Gpu.begin_bind_group()?
+    let e_bind = try { gpu.Gpu.bind_buffer(mut bgb, 0u32, ub, 0u64, 64u64)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let bg = gpu.Gpu.build_bind_group(move bgb)?
+    defer gpu.Gpu.destroy_bind_group(move bg)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let rp = gpu.Gpu.begin_render(move enc, rt, .Clear, .Store, gpu.ClearColor { r: 0.05f32, g: 0.05f32, b: 0.1f32, a: 1.0f32 })?
+    let e_pipe = try { gpu.Gpu.set_render_pipeline(mut rp, pipe)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let e_group = try { gpu.Gpu.set_render_bind_group(mut rp, 0u32, bg)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let e_vb = try { gpu.Gpu.set_vertex_buffer(mut rp, 0u32, vb, 0u64, 24u64)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let e_ib = try { gpu.Gpu.set_index_buffer(mut rp, ib, .U32, 0u64, 12u64)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let e_draw = try { gpu.Gpu.draw_indexed(mut rp, 3u32, 1u32, 0u32, 0i32, 0u32)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let enc2 = gpu.Gpu.end_render(move rp)?
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let f = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(f)?
+    if e_bind is .Some(e) { fail e }
+    if e_pipe is .Some(e) { fail e }
+    if e_group is .Some(e) { fail e }
+    if e_vb is .Some(e) { fail e }
+    if e_ib is .Some(e) { fail e }
+    if e_draw is .Some(e) { fail e }
+    1u64
+}
+
+/// Records and submits one compute dispatch over a 16-byte storage buffer,
+/// then waits for the fence. Exercises the compute half of the contract.
+pub fn compute_dispatch() -> u64 needs { gpu.Gpu } fails { gpu.Error } {
+    let sb = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_STORAGE | gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC) })?
+    defer gpu.Gpu.destroy_buffer(move sb)
+    let sh = gpu.Gpu.compile_shader(.Wgsl, b"@compute @workgroup_size(64) fn main() {}")?
+    defer gpu.Gpu.destroy_shader(move sh)
+    let pipe = gpu.Gpu.create_compute_pipeline(sh, "main")?
+    defer gpu.Gpu.destroy_compute_pipeline(move pipe)
+
+    let bgb = gpu.Gpu.begin_bind_group()?
+    let e_bind = try { gpu.Gpu.bind_buffer(mut bgb, 0u32, sb, 0u64, 16u64)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let bg = gpu.Gpu.build_bind_group(move bgb)?
+    defer gpu.Gpu.destroy_bind_group(move bg)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let cp = gpu.Gpu.begin_compute(move enc)?
+    let e_pipe = try { gpu.Gpu.set_compute_pipeline(mut cp, pipe)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let e_group = try { gpu.Gpu.set_compute_bind_group(mut cp, 0u32, bg)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let e_dispatch = try { gpu.Gpu.dispatch(mut cp, 1u32, 1u32, 1u32)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let enc2 = gpu.Gpu.end_compute(move cp)?
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let f = gpu.Gpu.submit(move cmd)?
+    gpu.Gpu.wait_fence(f)?
+    if e_bind is .Some(e) { fail e }
+    if e_pipe is .Some(e) { fail e }
+    if e_group is .Some(e) { fail e }
+    if e_dispatch is .Some(e) { fail e }
+    1u64
+}

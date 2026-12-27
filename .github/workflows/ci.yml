@@ -1,0 +1,85 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: blood test (macOS)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Test workspace
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood test
+          blood check
+
+  build-win:
+    name: build Windows package
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch pinned wgpu-native (Windows gnu)
+        shell: pwsh
+        run: |
+          # Placeholder dirs so the macOS FFI section's paths validate on Windows.
+          New-Item -ItemType Directory -Force -Path "packages
+iubee.hostendor\include", "packages
+iubee.hostendor\lib" | Out-Null
+          $v = "v29.0.1.1"
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\wgpu" | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/gfx-rs/wgpu-native/releases/download/$v/wgpu-windows-x86_64-gnu-release.zip" -OutFile "$env:RUNNER_TEMP\wgpu.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\wgpu.zip" -DestinationPath "$env:RUNNER_TEMP\wgpu"
+          Copy-Item -Recurse -Force "$env:RUNNER_TEMP\wgpu" "packages\niubee.host\vendor-win"
+
+      - name: Install Blood (Windows)
+        shell: pwsh
+        run: |
+          $v = "0.0.25"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$v/blood-$v-windows-x86_64.zip" -OutFile "$env:RUNNER_TEMP\blood.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\blood.zip" -DestinationPath "$env:RUNNER_TEMP\blood"
+          Add-Content -Path $env:GITHUB_ENV -Value "$env:RUNNER_TEMP\blood`n"
+          & "$env:RUNNER_TEMP\blood\blood.exe" --version
+
+      - name: Build win-demo.exe
+        shell: pwsh
+        run: |
+          blood build win.demo.main --target windows-x64 -o win-demo.exe
+          Copy-Item "packages\niubee.host\vendor-win\lib\wgpu_native.dll" .
+
+      - name: Package artifact
+        shell: pwsh
+        run: |
+          $stage = "$env:RUNNER_TEMP\pkg"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item win-demo.exe, wgpu_native.dll, README-win.md $stage
+          Compress-Archive -Path "$stage\*" -DestinationPath "NiubeeGame-win-${{ github.sha }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NiubeeGame-win-${{ github.sha }}
+          path: NiubeeGame-win-${{ github.sha }}.zip
+
+      - name: Attach to release (tags only)
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" "NiubeeGame-win-${{ github.sha }}.zip" `
+            --title "NiubeeGame ${{ github.ref_name }} (Windows)" `
+            --notes "Automated Windows build: win-demo.exe + wgpu_native.dll. Run the exe next to the dll."
