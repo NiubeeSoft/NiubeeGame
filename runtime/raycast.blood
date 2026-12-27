@@ -1,0 +1,78 @@
+namespace niubee.runtime
+
+// 2D raycasting primitives. Pure integer/float math over plain scalars, so they
+// are deterministic and identical on desktop, WASM/mobile and headless CI.
+// Foundation for line-of-sight (e.g. chase AI only pursuing a visible player),
+// ground probes, and future projectiles.
+
+/// Sentinel returned by ray casts on a miss.
+pub const RAY_MISS: f32 = -1.0f32
+
+/// Ray-vs-AABB intersection (2D slab method).
+///
+/// Ray: origin `(ox, oy)` plus direction `(dx, dy)` (not necessarily normalised;
+/// the returned `t` is measured in direction-vector lengths). Box: centre
+/// `(cx, cy)` with half-extents `(hw, hh)`.
+///
+/// Returns the nearest FORWARD hit parameter `t >= 0`, or `RAY_MISS` when the
+/// ray misses or the box lies entirely behind the origin. Axis-parallel rays
+/// (a zero direction component) are handled without dividing by zero.
+pub fn ray_box(ox: f32, oy: f32, dx: f32, dy: f32, cx: f32, cy: f32, hw: f32, hh: f32) -> f32 {
+    let minx = cx - hw
+    let maxx = cx + hw
+    let miny = cy - hh
+    let maxy = cy + hh
+    let tmin = 0.0f32
+    let tmax = 1.0e30f32
+
+    // X slab.
+    if dx != 0.0f32 {
+        let inv = 1.0f32 / dx
+        let t1 = (minx - ox) * inv
+        let t2 = (maxx - ox) * inv
+        let lo = if t1 < t2 { t1 } else { t2 }
+        let hi = if t1 < t2 { t2 } else { t1 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return RAY_MISS }
+    } else if ox < minx || ox > maxx {
+        return RAY_MISS
+    }
+
+    // Y slab.
+    if dy != 0.0f32 {
+        let inv = 1.0f32 / dy
+        let t1 = (miny - oy) * inv
+        let t2 = (maxy - oy) * inv
+        let lo = if t1 < t2 { t1 } else { t2 }
+        let hi = if t1 < t2 { t2 } else { t1 }
+        if lo > tmin { tmin = lo }
+        if hi < tmax { tmax = hi }
+        if tmin > tmax { return RAY_MISS }
+    } else if oy < miny || oy > maxy {
+        return RAY_MISS
+    }
+
+    tmin
+}
+
+/// True when the segment from `(ax, ay)` to `(bx, by)` has unobstructed line of
+/// sight to a point, i.e. no box in `blocks` (passed as a flat x,y,hw,hh stride-4
+/// slice of length `n * 4`) intersects it. Used for "can the enemy see the
+/// player" checks. Pure and deterministic.
+pub fn line_of_sight(ax: f32, ay: f32, bx: f32, by: f32, blocks: [f32], n: u64) -> bool {
+    let dx = bx - ax
+    let dy = by - ay
+    for i in 0..n {
+        let cx = blocks[i * 4u64]
+        let cy = blocks[i * 4u64 + 1u64]
+        let hw = blocks[i * 4u64 + 2u64]
+        let hh = blocks[i * 4u64 + 3u64]
+        let t = ray_box(ax, ay, dx, dy, cx, cy, hw, hh)
+        // A hit strictly before the target (t in [0,1]) blocks sight.
+        if t >= 0.0f32 && t <= 1.0f32 {
+            return false
+        }
+    }
+    true
+}
