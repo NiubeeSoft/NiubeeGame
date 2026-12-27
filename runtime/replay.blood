@@ -1,0 +1,44 @@
+namespace niubee.runtime
+
+// Deterministic input recording + replay. The engine's fixed-step tick with
+// injectable input/RNG makes a simulation a pure function of (seed, input
+// stream); capturing that input stream and feeding it back reproduces the run
+// bit-for-bit. This is the foundation for replays, ghosts, lockstep netcode and
+// regression testing — and it is pure data + step_tick, so it is platform
+// agnostic (desktop, WASM/mobile, headless CI) and deterministic everywhere.
+
+/// One fixed tick's worth of input.
+@derive(Copy) pub struct ReplayFrame {
+    pub left: bool
+    pub right: bool
+    pub jump: bool
+    pub jump_held: bool
+}
+
+/// A recorded session: the world seed plus the per-tick input stream.
+pub struct Replay {
+    pub seed: u64
+    pub frames: Vec<ReplayFrame>
+}
+
+/// Start an empty replay tagged with `seed` (for reproducible RNG-driven worlds).
+pub fn replay_new(seed: u64) -> Replay {
+    Replay { seed: seed, frames: Vec.new<ReplayFrame>() }
+}
+
+/// Append one tick's input.
+pub fn replay_push(mut r: Replay, f: ReplayFrame) {
+    r.frames.push(f)
+}
+
+/// Run `start` forward through the recorded inputs, one fixed tick per frame.
+/// Deterministic: the same Replay over the same start yields the same world.
+pub fn replay_run(r: Replay, start: World) -> World {
+    let w = start
+    for i in 0..r.frames.len() {
+        let f = r.frames[i]
+        let input = Input { left: f.left, right: f.right, jump: f.jump, jump_held: f.jump_held }
+        step_tick(mut w, input)
+    }
+    w
+}

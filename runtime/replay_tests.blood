@@ -1,0 +1,57 @@
+namespace niubee.runtime
+
+// A fixed 120-tick input pattern (mixed move/jump), built identically each call.
+fn sample_replay() -> Replay {
+    let r = replay_new(1u64)
+    for i in 0..120u64 {
+        let f = ReplayFrame {
+            left: i % 7u64 == 0u64,
+            right: i % 5u64 == 0u64,
+            jump: i % 100u64 == 0u64,
+            jump_held: i % 100u64 < 10u64,
+        }
+        replay_push(mut r, f)
+    }
+    r
+}
+
+test "replay: same inputs reproduce the simulation bit-for-bit" {
+    let start = scene_to_world(gen_level(5u64, 10u64, 4u64))
+    let w1 = replay_run(sample_replay(), start)
+    let w2 = replay_run(sample_replay(), start)
+    assert w1.player.x == w2.player.x
+    assert w1.player.y == w2.player.y
+    assert w1.collected == w2.collected
+    assert w1.tick == w2.tick
+    assert w1.tick == 120u64
+}
+
+test "replay: input actually drives the player" {
+    let start = scene_to_world(gen_level(5u64, 10u64, 4u64))
+    let w = replay_run(sample_replay(), start)
+    // The pattern moves the player off the spawn point.
+    assert w.player.x != 40.0f32 || w.player.y != 200.0f32
+}
+
+test "replay: opposite inputs diverge" {
+    let start = scene_to_world(gen_level(5u64, 10u64, 4u64))
+    let rr = replay_new(1u64)
+    let rl = replay_new(1u64)
+    for _ in 0..120u64 {
+        replay_push(mut rr, ReplayFrame { left: false, right: true, jump: false, jump_held: false })
+        replay_push(mut rl, ReplayFrame { left: true, right: false, jump: false, jump_held: false })
+    }
+    let wr = replay_run(rr, start)
+    let wl = replay_run(rl, start)
+    // Right-only vs left-only must land the player at different x.
+    assert wr.player.x != wl.player.x
+}
+
+test "replay: empty replay leaves the world untouched" {
+    let start = scene_to_world(gen_level(5u64, 10u64, 4u64))
+    let empty = replay_new(1u64)
+    let w = replay_run(empty, start)
+    assert w.tick == 0u64
+    assert w.player.x == start.player.x
+    assert w.player.y == start.player.y
+}
