@@ -663,7 +663,11 @@ static void nh_gi_ensure(void) {
     cvstate.bufferCount = 1;
     cvstate.buffers = &cvbl;
     WGPUColorTargetState ccts = WGPU_COLOR_TARGET_STATE_INIT;
-    ccts.format = WGPUTextureFormat_BGRA8Unorm;
+    // Composite presents straight into the window swapchain, so its color
+    // target must match the surface format (Bgra8UnormSrgb on Windows), not
+    // the offscreen BGRA8Unorm used by the mac readback path. Mismatch here is
+    // a fatal wgpu validation error ("Incompatible color attachments").
+    ccts.format = g_ctx.format;
     WGPUFragmentState cfstate = WGPU_FRAGMENT_STATE_INIT;
     cfstate.module = cmod;
     cfstate.entryPoint = sv("fs_comp");
