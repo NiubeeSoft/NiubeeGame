@@ -458,8 +458,11 @@ static void nh_pump_messages(void) {
     }
 }
 
+static void nh_rumble_clear(void);
+
 int nh_begin_frame(void) {
     if (!g_ctx.ready) return 1;
+    nh_rumble_clear();
     nh_pump_messages();
     if (g_ctx.quit) return 1;
     uint32_t w = g_ctx.client_w;
@@ -781,14 +784,43 @@ int nh_draw_instances(const float *inst, uint64_t n, int offscreen) {
 #include <xinput.h>
 
 static DWORD (*g_xget)(DWORD, XINPUT_STATE *) = NULL;
+static DWORD (*g_xset)(DWORD, const XINPUT_VIBRATION *) = NULL;
+static unsigned long long g_rumble_until = 0;
 
 static void xinput_ensure(void) {
     if (g_xget != NULL) return;
     const wchar_t *names[3] = { L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll" };
     for (int i = 0; i < 3 && g_xget == NULL; i++) {
         HMODULE h = LoadLibraryW(names[i]);
-        if (h != NULL) g_xget = (DWORD (*)(DWORD, XINPUT_STATE *))GetProcAddress(h, "XInputGetState");
+        if (h != NULL) {
+            g_xget = (DWORD (*)(DWORD, XINPUT_STATE *))GetProcAddress(h, "XInputGetState");
+            g_xset = (DWORD (*)(DWORD, const XINPUT_VIBRATION *))GetProcAddress(h, "XInputSetState");
+        }
     }
+}
+
+/// Clears an expired rumble pulse; called each frame from nh_begin_frame.
+static void nh_rumble_clear(void) {
+    if (g_rumble_until != 0 && GetTickCount64() >= g_rumble_until) {
+        g_rumble_until = 0;
+        if (g_xset != NULL) {
+            XINPUT_VIBRATION v;
+            ZeroMemory(&v, sizeof(v));
+            g_xset(0, &v);
+        }
+    }
+}
+
+/// Dual-rumble pulse of `ms` milliseconds; auto-cleared in nh_begin_frame.
+void nh_rumble(int ms, float strong, float weak) {
+    xinput_ensure();
+    if (g_xset == NULL) return;
+    XINPUT_VIBRATION v;
+    ZeroMemory(&v, sizeof(v));
+    v.wLeftMotorSpeed = (WORD)(strong * 65535.0f);
+    v.wRightMotorSpeed = (WORD)(weak * 65535.0f);
+    g_xset(0, &v);
+    g_rumble_until = GetTickCount64() + (unsigned long long)ms;
 }
 
 uint64_t nh_gamepad_buttons(void) {
