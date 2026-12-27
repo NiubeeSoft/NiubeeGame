@@ -53,6 +53,7 @@ if [ -n "$NODE" ]; then
     run "build wasm-web"     sh scripts/build-web.sh
     run "CDP browser test"   "$NODE" scripts/webgame_cdp_test.js
     run "web stress test"    "$NODE" scripts/webgame_stress_test.js
+    run "mobile emulation"   "$NODE" scripts/webgame_mobile_test.js
 else
     echo "SKIP  browser tests (node not found)"
 fi
