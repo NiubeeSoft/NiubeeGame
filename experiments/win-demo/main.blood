@@ -84,6 +84,30 @@ fn build_frame(w: niubee.runtime.World) -> Vec<f32> {
     v
 }
 
+/// Instance-format scene builder (9 floats per quad) for the GI instance path:
+/// same entities/tiles as build_frame, but the GPU expands a unit quad per
+/// instance into the offscreen scene target (stex) instead of emitting 48-float
+/// vertex quads. This is the path nh_draw_instances + nh_composite expect.
+fn build_inst(w: niubee.runtime.World) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>((ORBS + 16u64) * 9u64)
+    for i in 0..w.plat_n {
+        let r = w.plats[i]
+        push_inst(mut v, r.x + r.w / 2.0f32, r.y + r.h / 2.0f32, r.w / 2.0f32, r.h / 2.0f32, 0.38f32, 0.41f32, 0.50f32, 1u64)
+    }
+    let p = w.player
+    push_inst(mut v, p.x, p.y, p.hw, p.hh, 0.91f32, 0.72f32, 0.25f32, 0u64)
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if !e.alive { continue }
+        let hue = if e.kind == 2u64 { 8u64 } else { if e.kind == 3u64 { 10u64 } else { if e.kind == 1u64 { if e.fly { 9u64 } else { 6u64 } } else { 2u64 + i % 4u64 } } }
+        let r = if hue == 0u64 { 0.95f32 } else { if hue == 1u64 { 0.35f32 } else { if hue == 2u64 { 0.55f32 } else { 0.90f32 } } }
+        let g = if hue == 0u64 { 0.45f32 } else { if hue == 1u64 { 0.75f32 } else { if hue == 2u64 { 0.85f32 } else { 0.55f32 } } }
+        let b = if hue == 0u64 { 0.55f32 } else { if hue == 1u64 { 0.95f32 } else { if hue == 2u64 { 0.45f32 } else { 0.95f32 } } }
+        push_inst(mut v, e.x, e.y, e.hw, e.hh, r, g, b, hue)
+    }
+    v
+}
+
 fn setup_world() -> niubee.runtime.World {
     let w = niubee.runtime.new_world()
     niubee.runtime.add_ground(mut w, 250.0f32)
@@ -117,7 +141,7 @@ fn play(path: str) -> i32 needs { niubee.host.NiubeeSfx, std.mem.Arena } fails {
     niubee.host.NiubeeSfx.nh_play(c)
 }
 
-fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeSfx, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderInst, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeSfx, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     say("win-demo: stage=main-enter\n")?
     say("win-demo: stage=init-begin\n")?
     let rc = niubee.host.NiubeeWindowHost.nh_init(448, 280, c"NiubeeGame win demo")
@@ -169,7 +193,7 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderTex
             acc -= niubee.runtime.TICK_NS
             steps += 1u64
         }
-        let verts = build_frame(w)
+        let insts = build_inst(w)
         if jump {
             provide { std.mem.Arena } {
                 let _s = try { play(jump_path)? } catch { std.Malformed { .. } => 0 }
@@ -184,7 +208,7 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderTex
             niubee.host.NiubeeRenderLight.nh_rumble(120, 0.6f32, 0.2f32)
         }
         prev_collected = w.collected
-        let src = niubee.host.NiubeeWindowHost.nh_submit_quads(verts.view_of(), verts.len() / 8u64)
+        let src = niubee.host.NiubeeRenderInst.nh_draw_instances(insts.view_of(), insts.len() / 9u64, 1)
         let lights = build_lights(w)
         let lrc = niubee.host.NiubeeRenderLight.nh_draw_lights(lights.view_of(), lights.len() / 9u64)
         let crc = niubee.host.NiubeeRenderLight.nh_composite()
@@ -207,10 +231,12 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderTex
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     provide { niubee.host.NiubeeWindowHost } {
-        provide { niubee.host.NiubeeRenderTex } {
-            provide { niubee.host.NiubeeRenderLight } {
-                provide { niubee.host.NiubeeSfx } {
-                    run()?
+        provide { niubee.host.NiubeeRenderInst } {
+            provide { niubee.host.NiubeeRenderTex } {
+                provide { niubee.host.NiubeeRenderLight } {
+                    provide { niubee.host.NiubeeSfx } {
+                        run()?
+                    }
                 }
             }
         }

@@ -205,6 +205,17 @@ static LRESULT CALLBACK nh_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DESTROY:
             g_ctx.quit = 1;
             return 0;
+        // We present through a GPU swapchain, not GDI. Tell Windows not to
+        // erase the background and not to service WM_PAINT with a GDI paint:
+        // letting DefWindowProc erase/paint the client area between our
+        // swapchain frames is a classic source of flicker. (Per Microsoft's
+        // "Eliminate flicker" guidance, handling WM_ERASEBKGND and returning
+        // TRUE stops the system background erase.)
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT:
+            ValidateRect(hwnd, NULL);
+            return 0;
         default:
             return DefWindowProcW(hwnd, msg, wp, lp);
     }
