@@ -1,0 +1,40 @@
+namespace niubee.runtime
+
+// Deterministic seeded PRNG for the engine's "deterministic core": reproducible
+// randomness for procedural content, replay, and (future) rollback netcode.
+//
+// Uses Marsaglia's xorshift64, which is built purely from shifts and xors. That
+// matters here: Blood traps on integer overflow and has no wrapping arithmetic,
+// so multipliers (splitmix/xoshiro/PCG) would crash. Shifts/xors are bitwise and
+// never overflow, making this both correct and bit-identical across platforms
+// (verified native == WASM by experiments/wasm-probe).
+
+/// A xorshift64 generator. Copyable; advance with `rng_next`.
+@derive(Copy) pub struct Rng {
+    state: u64
+}
+
+/// Create a generator from `seed`. xorshift requires non-zero state, so a zero
+/// seed is mapped to a fixed non-zero constant.
+pub fn rng_new(seed: u64) -> Rng {
+    let s = if seed == 0u64 { 0x9E3779B97F4A7C15u64 } else { seed }
+    Rng { state: s }
+}
+
+/// Advance one step and return (value, next generator). Never yields a zero
+/// state from a non-zero state, so the sequence cannot collapse to zero.
+pub fn rng_next(r: Rng) -> (u64, Rng) {
+    let x = r.state
+    let x1 = x ^ (x << 13u64)
+    let x2 = x1 ^ (x1 >> 7u64)
+    let x3 = x2 ^ (x2 << 17u64)
+    (x3, Rng { state: x3 })
+}
+
+/// A float in [0, 1) from the top 24 bits of the next value. Allocation-free and
+/// overflow-safe; the natural primitive for gameplay/procedural randomness.
+pub fn rng_f32(r: Rng) -> (f32, Rng) {
+    let (v, r2) = rng_next(r)
+    let f = (v >> 40u64).to_f32() / 16777216.0f32
+    (f, r2)
+}
