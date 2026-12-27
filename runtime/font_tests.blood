@@ -26,3 +26,45 @@ test "M7: font emit quad count is scale-independent" {
     assert v1.len() == v2.len()
     assert v1.len() > 0u64
 }
+
+test "font: fb_draw_text renders glyph pixels to the framebuffer" {
+    let fb = fb_new(64u64, 16u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    fb_draw_text(mut fb, "A", 0.0f32, 0.0f32, 1.0f32, 255u8, 255u8, 255u8)
+    // 'A' row 0 is 0b01110: cols 1-3 lit, cols 0 and 4 dark.
+    let lit = fb_offset(64u64, 2u64, 0u64)
+    assert fb.px[lit] == 255u8
+    let dark = fb_offset(64u64, 0u64, 0u64)
+    assert fb.px[dark] == 0u8
+}
+
+test "font: fb_draw_text skips unknown chars and clips off-screen safely" {
+    let fb = fb_new(32u64, 16u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    // '~' is outside the charset -> skipped, nothing drawn, no panic.
+    fb_draw_text(mut fb, "~", 0.0f32, 0.0f32, 1.0f32, 255u8, 255u8, 255u8)
+    let o = fb_offset(32u64, 0u64, 0u64)
+    assert fb.px[o] == 0u8
+    // Entirely off-screen (negative origin): clipped, nothing lands in-bounds.
+    fb_draw_text(mut fb, "AB", -20.0f32, -20.0f32, 1.0f32, 255u8, 255u8, 255u8)
+    // fb_clear leaves alpha=255 everywhere, so check only the RGB channels.
+    let all_zero = true
+    for i in 0..fb.px.len() {
+        if i % 4u64 != 3u64 && fb.px[i] != 0u8 { all_zero = false }
+    }
+    assert all_zero
+}
+
+test "font: fb_draw_text is deterministic" {
+    let fb1 = fb_new(64u64, 16u64)
+    fb_clear(mut fb1, 0u8, 0u8, 0u8)
+    fb_draw_text(mut fb1, "Hi 42", 2.0f32, 3.0f32, 2.0f32, 200u8, 100u8, 50u8)
+    let fb2 = fb_new(64u64, 16u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    fb_draw_text(mut fb2, "Hi 42", 2.0f32, 3.0f32, 2.0f32, 200u8, 100u8, 50u8)
+    let same = true
+    for i in 0..fb1.px.len() {
+        if fb1.px[i] != fb2.px[i] { same = false }
+    }
+    assert same
+}

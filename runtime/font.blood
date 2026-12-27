@@ -100,3 +100,49 @@ pub fn font_emit(text: str, x: f32, y: f32, scale: f32, mut out: Vec<f32>) {
         cx += step
     }
 }
+
+/// Draw `text` into the framebuffer at (x, y) using the 5x7 bitmap font, each font
+/// pixel rendered as a scale x scale block of `color`. This is the software/canvas
+/// counterpart of font_emit (which produces GPU instance geometry): it lets the
+/// WebGPU-free renderer - and thus the mobile/web build - draw its own HUD/text with
+/// no DOM overlay. Chars outside the charset are skipped; sub-pixels left of / above
+/// the buffer are clipped (fb_set_pixel clips the right/bottom edge). Use scale >= 1.
+/// Deterministic.
+pub fn fb_draw_text(mut fb: Framebuffer, text: str, x: f32, y: f32, scale: f32, r: u8, g: u8, b: u8) {
+    if scale <= 0.0f32 { return }
+    let step = (FONT_W + 1).to_f32() * scale
+    let n = scale.to_u64()
+    let cx = x
+    for ch in text.chars() {
+        let idx = font_index(ch.to_u8())
+        if idx.is_some() {
+            let gidx = idx.unwrap_or(0u64)
+            for row in 0..FONT_H {
+                let bits = FONT_ROWS[gidx * FONT_H + row]
+                for col in 0..FONT_W {
+                    let bit = (bits >> (4u64 - col)) & 1u64
+                    if bit == 0u64 { continue }
+                    let px0 = cx + col.to_f32() * scale
+                    let py0 = y + row.to_f32() * scale
+                    let ry = 0u64
+                    while ry < n {
+                        let pyf = py0 + ry.to_f32()
+                        if pyf >= 0.0f32 {
+                            let iy = pyf.to_u64()
+                            let rx = 0u64
+                            while rx < n {
+                                let pxf = px0 + rx.to_f32()
+                                if pxf >= 0.0f32 {
+                                    fb_set_pixel(mut fb, pxf.to_u64(), iy, r, g, b)
+                                }
+                                rx = rx + 1u64
+                            }
+                        }
+                        ry = ry + 1u64
+                    }
+                }
+            }
+        }
+        cx = cx + step
+    }
+}
