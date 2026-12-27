@@ -824,14 +824,118 @@ int nh_draw_instances(const float *inst, uint64_t n, int offscreen) {
 }
 
 
-/// Gamepad polling stubs: return zeros until real HID/XInput wiring lands
-/// (needs controller hardware to verify). Keeps the Blood-side abstraction
-/// honest: no device => identical behaviour to keyboard-only.
-uint64_t nh_gamepad_buttons(void) { return 0; }
+// --- Gamepad polling via IOHIDManager (macOS) ------------------------------
+// Elements are classified by usage page/usage (buttons 0x09, axes 0x01/0x30+),
+// never by element-type enums. With no controller attached every call returns
+// zeros, so keyboard-only behaviour is unchanged and nothing can crash.
+#include <IOKit/hid/IOHIDManager.h>
+
+static IOHIDManagerRef g_hid_mgr = NULL;
+static IOHIDDeviceRef g_pad = NULL;
+static IOHIDElementRef g_pad_axis_elems[4];
+static IOHIDElementRef g_pad_btn_elems[64];
+static int g_pad_axis_n = 0;
+static int g_pad_btn_n = 0;
+static long g_hid_poll = 0;
+
+static void hid_scan_elements(void) {
+    g_pad_axis_n = 0;
+    g_pad_btn_n = 0;
+    for (int i = 0; i < 4; i++) g_pad_axis_elems[i] = NULL;
+    for (int i = 0; i < 64; i++) g_pad_btn_elems[i] = NULL;
+    CFArrayRef elems = IOHIDDeviceCopyMatchingElements(g_pad, NULL, kIOHIDOptionsTypeNone);
+    if (elems == NULL) return;
+    for (CFIndex e = 0; e < CFArrayGetCount(elems); e++) {
+        IOHIDElementRef el = (IOHIDElementRef)CFArrayGetValueAtIndex(elems, e);
+        uint32_t page = IOHIDElementGetUsagePage(el);
+        uint32_t usage = IOHIDElementGetUsage(el);
+        if (page == 0x09 && usage >= 1 && usage <= 64 && g_pad_btn_n < 64) {
+            g_pad_btn_elems[g_pad_btn_n++] = (IOHIDElementRef)CFRetain(el);
+        } else if (page == 0x01 && usage >= 0x30 && usage <= 0x33 && g_pad_axis_n < 4) {
+            g_pad_axis_elems[g_pad_axis_n++] = (IOHIDElementRef)CFRetain(el);
+        }
+    }
+    CFRelease(elems);
+}
+
+static void hid_refresh(void) {
+    if (g_hid_mgr == NULL) {
+        g_hid_mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
+        if (g_hid_mgr == NULL) return;
+        IOHIDManagerOpen(g_hid_mgr, kIOHIDOptionsTypeNone);
+    }
+    if ((g_hid_poll++ % 60) != 0 && g_pad != NULL) return;
+    CFSetRef devs = IOHIDManagerCopyDevices(g_hid_mgr);
+    if (devs == NULL) return;
+    static CFStringRef k_page = NULL;
+    static CFStringRef k_usage = NULL;
+    if (k_page == NULL) {
+        k_page = CFStringCreateWithCString(kCFAllocatorDefault, kIOHIDPrimaryUsagePageKey, kCFStringEncodingUTF8);
+        k_usage = CFStringCreateWithCString(kCFAllocatorDefault, kIOHIDPrimaryUsageKey, kCFStringEncodingUTF8);
+    }
+    CFIndex ndev = CFSetGetCount(devs);
+    IOHIDDeviceRef *buf = (IOHIDDeviceRef *)malloc((size_t)ndev * sizeof(IOHIDDeviceRef));
+    IOHIDDeviceRef found = NULL;
+    if (buf != NULL && ndev > 0) {
+        CFSetGetValues(devs, (const void **)buf);
+        for (CFIndex d = 0; d < ndev && found == NULL; d++) {
+            IOHIDDeviceRef dev = buf[d];
+            SInt32 page = 0, usage = 0;
+            CFTypeRef pp = IOHIDDeviceGetProperty(dev, k_page);
+            if (pp != NULL) CFNumberGetValue((CFNumberRef)pp, kCFNumberSInt32Type, &page);
+            CFTypeRef pu = IOHIDDeviceGetProperty(dev, k_usage);
+            if (pu != NULL) CFNumberGetValue((CFNumberRef)pu, kCFNumberSInt32Type, &usage);
+            if (page == 0x01 && (usage == 0x04 || usage == 0x05)) found = dev;
+        }
+    }
+    free(buf);
+    if (found != g_pad) {
+        if (g_pad != NULL) {
+            for (int i = 0; i < g_pad_axis_n; i++) CFRelease(g_pad_axis_elems[i]);
+            for (int i = 0; i < g_pad_btn_n; i++) CFRelease(g_pad_btn_elems[i]);
+            CFRelease(g_pad);
+        }
+        g_pad = found != NULL ? (IOHIDDeviceRef)CFRetain(found) : NULL;
+        if (g_pad != NULL) hid_scan_elements();
+    }
+    CFRelease(devs);
+}
+
+static float hid_read_axis(IOHIDElementRef el) {
+    if (el == NULL) return 0.0f;
+    IOHIDValueRef val = NULL;
+    if (IOHIDDeviceGetValue(g_pad, el, &val) != kIOReturnSuccess || val == NULL) return 0.0f;
+    long long raw = IOHIDValueGetIntegerValue(val);
+    CFRelease(val);
+    float v = (float)raw / 32768.0f;
+    if (v > 1.0f) v = 1.0f;
+    if (v < -1.0f) v = -1.0f;
+    return v;
+}
+
+uint64_t nh_gamepad_buttons(void) {
+    hid_refresh();
+    if (g_pad == NULL) return 0;
+    uint64_t mask = 0;
+    for (int i = 0; i < g_pad_btn_n; i++) {
+        IOHIDValueRef val = NULL;
+        if (IOHIDDeviceGetValue(g_pad, g_pad_btn_elems[i], &val) != kIOReturnSuccess || val == NULL) continue;
+        if (IOHIDValueGetIntegerValue(val) != 0) mask |= (1ull << i);
+        CFRelease(val);
+    }
+    return mask;
+}
 
 int nh_gamepad_axes(float *out, int n) {
+    hid_refresh();
     for (int i = 0; i < n; i++) out[i] = 0.0f;
-    return 0;
+    if (g_pad == NULL) return 0;
+    int wrote = 0;
+    for (int i = 0; i < g_pad_axis_n && i < n; i++) {
+        out[i] = hid_read_axis(g_pad_axis_elems[i]);
+        wrote++;
+    }
+    return wrote;
 }
 
 uint32_t nh_keys(void) { return g_ctx.keys; }
