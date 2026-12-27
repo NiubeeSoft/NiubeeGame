@@ -163,7 +163,7 @@ static const char kCompWgsl[] =
     "@vertex fn vs_comp(@location(0) corner: vec2f, @location(1) cuv: vec2f) -> VsOut {\n"
     "  var o: VsOut;\n"
     "  o.pos = vec4f(corner, 0.0, 1.0);\n"
-    "  o.uv = cuv;\n"
+    "  o.uv = vec2f(cuv.x, 1.0 - cuv.y);\n"
     "  return o;\n"
     "}\n"
     "@fragment fn fs_comp(i: VsOut) -> @location(0) vec4f {\n"
