@@ -90,12 +90,13 @@ See [README-win.md](README-win.md).
 CI runs five gates: `blood test` (163 unit/integration tests); a WASM portability +
 determinism job that verifies **native == WASM byte-identity** across ECS / animation /
 audio / procgen / A* / raycast / particles / flow-field / web-pipeline / software-render;
-**web-game browser tests** (CDP functional + stress + mobile-emulation — 38 checks against
+**web-game browser tests** (CDP functional + stress + mobile-emulation — 41 checks against
 headless Chrome, guarding the Android/iOS experience on every push); a perf gate; and the
 Windows package build.
 
 ## Docs
 
+- [架构概览](docs/架构概览.md) — how the subsystems fit together + how to extend the engine
 - [开发状态与测试指南](docs/开发状态与测试指南.md) — capabilities, build/run/test, tunables, limits
 - [现状差距评估](docs/现状差距评估-M0M7后.md) — gap analysis and current-state snapshot
 - [移动端策略](docs/移动端策略.md) — the Android/iOS approach
