@@ -46,6 +46,8 @@ particle effects, an installable PWA shell, and progress that persists across re
 ![NiubeeGame web demo running in a browser](docs/assets/niubee-web-game-browser.png)
 
 ```sh
+sh scripts/play-web.sh        # build (if needed) + serve + print desktop & phone URLs
+# or manually:
 sh scripts/build-web.sh                                  # build experiments/wasm-web/web.wasm
 cd experiments/wasm-web && python3 -m http.server 8080   # then open http://localhost:8080/
 ```
