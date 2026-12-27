@@ -22,4 +22,4 @@ fetch() { # fetch <asset> <dest-dir>
 }
 
 fetch wgpu-macos-aarch64-release.zip "$DIR/packages/niubee.host/vendor"
-fetch wgpu-windows-x86_64-gnu-release.zip "$DIR/packages/niubee.host/vendor-win"
+fetch wgpu-windows-x86_64-msvc-release.zip "$DIR/packages/niubee.host/vendor-win"
