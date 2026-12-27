@@ -87,6 +87,12 @@ pub const MAX_ENTS: u64 = 256u64
     fly: bool = false
     /// Ticks spent at rest; dynamic bodies sleep once settled (stack stability).
     sleep: u64 = 0u64
+    /// Sprite animation index, 1-based into World.anims; 0 = not animated.
+    anim_id: u64 = 0u64
+    /// Playback cursor for anim_id (ignored while anim_id == 0).
+    anim_st: AnimState = ANIM_STATE_ZERO
+    /// Current animated tile id; renderers draw this when anim_id != 0.
+    anim_tile: u64 = 0u64
 }
 
 /// Restitution and ground friction for dynamic bodies (kind 3).
@@ -130,6 +136,10 @@ pub const BENCH_TICKS: u64 = 2_000_000u64
     pub ents: [Ent; 256]
     pub ent_n: u64
     pub collected: u64
+    /// Shared sprite animations. Ent.anim_id is a 1-based index into this
+    /// table (0 means "not animated"); at most 8 animations per world.
+    pub anims: [Anim; 8] = [ANIM_ZERO; 8]
+    pub anim_n: u64 = 0u64
 }
 
 pub fn new_world() -> World {
@@ -425,6 +435,38 @@ fn collide(mut w: World) {
 
 /// Advances the world by exactly one fixed tick: input, integration,
 /// collision, counter — in that order, always.
+/// Register a shared sprite animation; returns its 1-based id (0 if the table
+/// is full). Frames are atlas tile ids played at `fps` in `mode`.
+pub fn add_anim(mut w: World, frames: [u64; 16], n: u64, fps: f32, mode: u64) -> u64 {
+    if w.anim_n >= 8u64 { return 0u64 }
+    w.anims[w.anim_n] = anim_make(frames, n, fps, mode)
+    w.anim_n += 1u64
+    w.anim_n
+}
+
+/// Assign animation `anim_id` (1-based, from add_anim) to entity `i`, resetting
+/// its playback cursor. anim_id == 0 clears the animation.
+pub fn set_ent_anim(mut w: World, i: u64, anim_id: u64) {
+    if i >= w.ent_n { return }
+    w.ents[i].anim_id = anim_id
+    w.ents[i].anim_st = ANIM_STATE_ZERO
+    w.ents[i].anim_tile = 0u64
+}
+
+/// Advance every animated entity's sprite playback by one fixed tick. Entities
+/// without an animation are skipped, so this is a no-op for non-animated worlds
+/// (existing behaviour is preserved bit-for-bit).
+fn step_anims(mut w: World) {
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if !e.alive || e.anim_id == 0u64 || e.anim_id > w.anim_n { continue }
+        let a = w.anims[(e.anim_id - 1u64)]
+        let (tile, st) = anim_tick(a, e.anim_st, TICK_DT)
+        w.ents[i].anim_tile = tile
+        w.ents[i].anim_st = st
+    }
+}
+
 pub fn step_tick(mut w: World, input: Input) {
     apply_input(mut w, input)
     step_plats(mut w)
@@ -432,5 +474,6 @@ pub fn step_tick(mut w: World, input: Input) {
     integrate(mut w)
     collide(mut w)
     step_ents(mut w)
+    step_anims(mut w)
     w.tick += 1u64
 }

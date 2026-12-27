@@ -1,0 +1,60 @@
+namespace niubee.runtime
+
+// Integration tests: sprite animation driven by the fixed-step ECS. These run
+// headless and deterministically, so they hold on desktop, CI and (via the same
+// pure logic) WASM/mobile.
+
+fn no_input() -> Input { Input { left: false, right: false, jump: false } }
+
+test "ecs-anim: animated entity cycles tiles deterministically" {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_ent(mut w, 100.0f32, 100.0f32, 0.0f32, 0.0f32)
+    let frames = [10u64, 11u64, 12u64, 13u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let id = add_anim(mut w, frames, 4u64, 60.0f32, ANIM_LOOP)
+    assert id == 1u64
+    set_ent_anim(mut w, 0u64, id)
+    // fps == 60 => exactly one frame per fixed tick. Expect 11,12,13,10 (wrap).
+    step_tick(mut w, no_input())
+    assert w.ents[0].anim_tile == 11u64
+    step_tick(mut w, no_input())
+    assert w.ents[0].anim_tile == 12u64
+    step_tick(mut w, no_input())
+    assert w.ents[0].anim_tile == 13u64
+    step_tick(mut w, no_input())
+    assert w.ents[0].anim_tile == 10u64
+}
+
+test "ecs-anim: non-animated entities are untouched" {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_ent(mut w, 50.0f32, 100.0f32, 0.0f32, 0.0f32)
+    for _ in 0..10u64 { step_tick(mut w, no_input()) }
+    assert w.ents[0].anim_id == 0u64
+    assert w.ents[0].anim_tile == 0u64
+}
+
+test "ecs-anim: add_anim returns 1-based ids and caps at 8" {
+    let w = new_world()
+    let f = [1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let last = 0u64
+    for i in 0..8u64 {
+        let id = add_anim(mut w, f, 1u64, 1.0f32, ANIM_LOOP)
+        assert id == i + 1u64
+        last = id
+    }
+    assert last == 8u64
+    let ninth = add_anim(mut w, f, 1u64, 1.0f32, ANIM_LOOP)
+    assert ninth == 0u64
+}
+
+test "ecs-anim: set_ent_anim ignores out-of-range index" {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_ent(mut w, 50.0f32, 100.0f32, 0.0f32, 0.0f32)
+    let f = [2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let id = add_anim(mut w, f, 1u64, 1.0f32, ANIM_LOOP)
+    set_ent_anim(mut w, 999u64, id)
+    assert w.ent_n == 1u64
+    assert w.ents[0].anim_id == 0u64
+}
