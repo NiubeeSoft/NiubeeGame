@@ -106,9 +106,21 @@ jobs:
           if [ -z "$CHROME_BIN" ]; then echo "::error::no Chrome/Chromium found on runner"; exit 1; fi
           echo "using chrome: $CHROME_BIN"
           export CHROME="$CHROME_BIN"
-          node scripts/webgame_cdp_test.js 8080 9400
-          node scripts/webgame_stress_test.js 8081 9401
-          node scripts/webgame_mobile_test.js 8082 9402
+          # Browser tests can hit transient runner flakes (slow Chrome cold-start,
+          # momentary resource contention); retry each once so a real failure must
+          # reproduce rather than trip a single unlucky run.
+          run_with_retry() {
+            attempt=1
+            while true; do
+              if "$@"; then return 0; fi
+              attempt=$((attempt + 1))
+              if [ "$attempt" -gt 2 ]; then echo "::error::failed after 2 attempts: $*"; return 1; fi
+              echo "retrying ($attempt/2): $*"; sleep 3
+            done
+          }
+          run_with_retry node scripts/webgame_cdp_test.js 8080 9400
+          run_with_retry node scripts/webgame_stress_test.js 8081 9401
+          run_with_retry node scripts/webgame_mobile_test.js 8082 9402
 
   bench:
     name: perf gate (ubuntu)

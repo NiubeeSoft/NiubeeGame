@@ -56,7 +56,9 @@ async function main() {
   const errors = [];
   try {
     let targets = null;
-    for (let i = 0; i < 50; i++) {
+    // Generous ~40s budget: Chrome cold-start on a loaded CI runner can be slow;
+    // giving up early causes flaky "no page target" failures.
+    for (let i = 0; i < 200; i++) {
       try { const r = await fetch(`http://127.0.0.1:${devtoolsPort}/json/list`); targets = await r.json(); if (targets.some((t) => t.type === "page")) break; } catch {}
       await sleep(200);
     }

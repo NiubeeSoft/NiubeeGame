@@ -89,9 +89,11 @@ async function main() {
   };
 
   try {
-    // Wait for the DevTools HTTP endpoint, then grab the page target.
+    // Wait for the DevTools HTTP endpoint, then grab the page target. Generous
+    // budget (~40s): Chrome cold-start on a loaded/shared CI runner can be slow,
+    // and giving up too early causes flaky "no page target" failures.
     let targets = null;
-    for (let i = 0; i < 50; i++) {
+    for (let i = 0; i < 200; i++) {
       try {
         const r = await fetch(`http://127.0.0.1:${devtoolsPort}/json/list`);
         targets = await r.json();
