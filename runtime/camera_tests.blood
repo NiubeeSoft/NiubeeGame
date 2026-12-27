@@ -1,0 +1,57 @@
+namespace niubee.runtime
+
+test "camera: world_to_screen maps the centre to the viewport centre" {
+    let cam = camera_new(100.0f32, 50.0f32, 200.0f32, 100.0f32)
+    // The camera centre maps to the middle of a 200x100 viewport.
+    let (sx, sy) = camera_world_to_screen(cam, 100.0f32, 50.0f32)
+    assert sx == 100.0f32
+    assert sy == 50.0f32
+    // A point 30 right / 10 down of centre lands 30 right / 10 down of viewport centre.
+    let (sx2, sy2) = camera_world_to_screen(cam, 130.0f32, 60.0f32)
+    assert sx2 == 130.0f32
+    assert sy2 == 60.0f32
+}
+
+test "camera: screen_to_world inverts world_to_screen" {
+    let cam = camera_new(100.0f32, 50.0f32, 200.0f32, 100.0f32)
+    let (sx, sy) = camera_world_to_screen(cam, 42.0f32, -7.0f32)
+    let (bx, by) = camera_screen_to_world(cam, sx, sy)
+    assert bx == 42.0f32
+    assert by == -7.0f32
+}
+
+test "camera: clamp keeps the viewport inside world bounds" {
+    // Near the left edge (x=10 < half-width 50): clamped so the left edge sits at 0.
+    let c = camera_clamp(camera_new(10.0f32, 50.0f32, 100.0f32, 100.0f32), 500.0f32, 500.0f32)
+    assert c.x == 50.0f32
+    assert c.y == 50.0f32
+    // World smaller than the viewport on both axes: centred.
+    let c2 = camera_clamp(camera_new(999.0f32, 999.0f32, 100.0f32, 100.0f32), 40.0f32, 40.0f32)
+    assert c2.x == 20.0f32
+    assert c2.y == 20.0f32
+    // Deep inside: unchanged.
+    let c3 = camera_clamp(camera_new(250.0f32, 250.0f32, 100.0f32, 100.0f32), 500.0f32, 500.0f32)
+    assert c3.x == 250.0f32
+    assert c3.y == 250.0f32
+}
+
+test "camera: sees_rect culls off-screen rectangles" {
+    // Viewport covers world [50,150] x [50,150].
+    let cam = camera_new(100.0f32, 100.0f32, 100.0f32, 100.0f32)
+    assert camera_sees_rect(cam, 90.0f32, 90.0f32, 20.0f32, 20.0f32)      // fully inside
+    assert !camera_sees_rect(cam, 300.0f32, 300.0f32, 10.0f32, 10.0f32)    // far away
+    assert camera_sees_rect(cam, 145.0f32, 100.0f32, 20.0f32, 10.0f32)     // partial overlap (right edge)
+    assert !camera_sees_rect(cam, 200.0f32, 100.0f32, 10.0f32, 10.0f32)    // starts past the right edge
+    assert !camera_sees_rect(cam, 100.0f32, 10.0f32, 10.0f32, 10.0f32)     // above the top edge
+}
+
+test "camera: transforms are deterministic" {
+    let cam = camera_new(33.0f32, 44.0f32, 160.0f32, 120.0f32)
+    let (a1, b1) = camera_world_to_screen(cam, 10.0f32, 20.0f32)
+    let (a2, b2) = camera_world_to_screen(cam, 10.0f32, 20.0f32)
+    assert a1 == a2
+    assert b1 == b2
+    let c1 = camera_clamp(cam, 800.0f32, 600.0f32)
+    let c2 = camera_clamp(cam, 800.0f32, 600.0f32)
+    assert c1.x == c2.x && c1.y == c2.y
+}

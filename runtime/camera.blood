@@ -1,0 +1,76 @@
+namespace niubee.runtime
+
+// A 2D camera / viewport: maps world coordinates to screen coordinates so a level
+// larger than the display can scroll, with bounds clamping and rectangle culling.
+// This is the standard "scrolling level" primitive a 2D game needs; the engine's
+// bundled demos fit their level to the screen, but real games scroll a viewport over
+// a bigger world. Pure float math => deterministic and identical on desktop, WASM /
+// mobile and headless.
+
+/// A camera centred at (x, y) in world space, showing a screen_w x screen_h pixel
+/// viewport. Copyable scalars only.
+@derive(Copy) pub struct Camera {
+    pub x: f32
+    pub y: f32
+    pub screen_w: f32
+    pub screen_h: f32
+}
+
+/// A camera centred at (cx, cy) with the given viewport size in pixels.
+pub fn camera_new(cx: f32, cy: f32, screen_w: f32, screen_h: f32) -> Camera {
+    Camera { x: cx, y: cy, screen_w: screen_w, screen_h: screen_h }
+}
+
+/// World point -> screen point (screen origin top-left, +y down). The camera centre
+/// maps to the viewport centre, so a centred camera puts the player mid-screen.
+pub fn camera_world_to_screen(cam: Camera, wx: f32, wy: f32) -> (f32, f32) {
+    let sx = wx - cam.x + cam.screen_w / 2.0f32
+    let sy = wy - cam.y + cam.screen_h / 2.0f32
+    (sx, sy)
+}
+
+/// Screen point -> world point (exact inverse of camera_world_to_screen).
+pub fn camera_screen_to_world(cam: Camera, sx: f32, sy: f32) -> (f32, f32) {
+    let wx = sx + cam.x - cam.screen_w / 2.0f32
+    let wy = sy + cam.y - cam.screen_h / 2.0f32
+    (wx, wy)
+}
+
+/// Clamp the camera so its viewport stays inside the world rectangle
+/// [0, world_w] x [0, world_h]. On an axis where the world is no wider/taller than
+/// the viewport, that axis is centred (the camera cannot avoid showing the edges).
+pub fn camera_clamp(cam: Camera, world_w: f32, world_h: f32) -> Camera {
+    let c = cam
+    let half_w = cam.screen_w / 2.0f32
+    let half_h = cam.screen_h / 2.0f32
+    if world_w <= cam.screen_w {
+        c.x = world_w / 2.0f32
+    } else {
+        let minx = half_w
+        let maxx = world_w - half_w
+        if c.x < minx { c.x = minx }
+        if c.x > maxx { c.x = maxx }
+    }
+    if world_h <= cam.screen_h {
+        c.y = world_h / 2.0f32
+    } else {
+        let miny = half_h
+        let maxy = world_h - half_h
+        if c.y < miny { c.y = miny }
+        if c.y > maxy { c.y = maxy }
+    }
+    c
+}
+
+/// Is a world-space axis-aligned rectangle visible in the camera's viewport? Use it
+/// to skip drawing off-screen platforms/entities (classic viewport culling).
+pub fn camera_sees_rect(cam: Camera, rx: f32, ry: f32, rw: f32, rh: f32) -> bool {
+    let half_w = cam.screen_w / 2.0f32
+    let half_h = cam.screen_h / 2.0f32
+    let vminx = cam.x - half_w
+    let vmaxx = cam.x + half_w
+    let vminy = cam.y - half_h
+    let vmaxy = cam.y + half_h
+    // Visible unless the rect lies entirely on one side of the viewport.
+    !(rx > vmaxx || rx + rw < vminx || ry > vmaxy || ry + rh < vminy)
+}
