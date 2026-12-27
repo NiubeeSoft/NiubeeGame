@@ -113,6 +113,44 @@
         const img = ctx.createImageData(W, H);
         for (let j = 3; j < img.data.length; j += 4) img.data[j] = 255;
 
+        // --- Sound effects, synthesised by the engine's own audio subsystem ---
+        // (niubee_sfx_pcm emits 16-bit LE mono PCM played through Web Audio).
+        // The AudioContext is created lazily on the first user gesture to satisfy
+        // browser autoplay policies; everything degrades gracefully if unavailable.
+        const SFX_CAP = 1 << 17;
+        const sfxPtr = instance.exports.blood_alloc(SFX_CAP, 1);
+        let audioCtx = null;
+        function ensureAudio() {
+          if (!audioCtx) {
+            try {
+              const AC = window.AudioContext || window.webkitAudioContext;
+              if (AC) audioCtx = new AC();
+            } catch (e) { audioCtx = null; }
+          }
+          if (audioCtx && audioCtx.state === "suspended") { audioCtx.resume().catch(() => {}); }
+        }
+        function playSfx(kind) {
+          if (!audioCtx) return;
+          let n;
+          try { n = Number(instance.exports.niubee_sfx_pcm(sfxPtr, SFX_CAP, kind, audioCtx.sampleRate | 0)); }
+          catch (e) { return; }
+          if (!n) return;
+          try {
+            const i16 = new Int16Array(instance.exports.memory.buffer, sfxPtr, n / 2);
+            const buf = audioCtx.createBuffer(1, i16.length, audioCtx.sampleRate);
+            const ch = buf.getChannelData(0);
+            for (let i = 0; i < i16.length; i++) ch[i] = i16[i] / 32768;
+            const src = audioCtx.createBufferSource();
+            src.buffer = buf;
+            src.connect(audioCtx.destination);
+            src.start();
+          } catch (e) { /* playback unavailable (e.g. headless); synthesis still ran */ }
+        }
+        const unlockAudio = () => ensureAudio();
+        addEventListener("keydown", unlockAudio, { once: true });
+        addEventListener("pointerdown", unlockAudio, { once: true });
+        addEventListener("touchstart", unlockAudio, { once: true });
+
         // Read-only debug/test hook for automated browser verification (e.g.
         // scripts/webgame_cdp_test.js). Exposes live state without altering any
         // behaviour; safe to ignore in production.
@@ -123,8 +161,16 @@
           get status() { return out.textContent; },
           get hud() { return hud.textContent; },
           get collected() { return hookCollected; },
-          get total() { return hookTotal; }
+          get total() { return hookTotal; },
+          get audio() { return { ready: !!audioCtx, state: audioCtx ? audioCtx.state : "none" }; },
+          sfxBytes: (kind) => {
+            try { return Number(instance.exports.niubee_sfx_pcm(sfxPtr, SFX_CAP, kind, audioCtx ? (audioCtx.sampleRate | 0) : 48000)); }
+            catch (e) { return -1; }
+          }
         };
+
+        let prevJump = 0;
+        let prevCleared = false;
 
         function frame() {
           // Record this tick's held input into the history, then advance. The
@@ -141,6 +187,9 @@
           const total = Number(BigInt(ret) >> 48n);
           hookCollected = collected;
           hookTotal = total;
+          // Jump sound on the press edge only (not while held).
+          if (keys.jump === 1 && prevJump === 0) playSfx(1);
+          prevJump = keys.jump;
           const rgb = new Uint8Array(instance.exports.memory.buffer, ptr, need);
           for (let i = 0, j = 0; i < need; i += 3, j += 4) {
             img.data[j] = rgb[i];
@@ -150,10 +199,13 @@
           ctx.putImageData(img, 0, 0);
           if (collected > lastCollected) {
             if (navigator.vibrate) navigator.vibrate(25); // haptic pulse (Android; iOS lacks the API)
+            playSfx(0); // collect blip (engine-synthesised)
             lastCollected = collected;
           }
           const target = total > 0 ? Math.ceil(total * CLEAR_FRACTION) : 0;
           const cleared = total > 0 && collected >= target;
+          if (cleared && !prevCleared) playSfx(2); // level-clear arpeggio on the edge
+          prevCleared = cleared;
           if (cleared) {
             hud.textContent = "LEVEL CLEAR!";
             clearCountdown += 1;

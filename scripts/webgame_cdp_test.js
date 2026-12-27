@@ -210,6 +210,16 @@ async function main() {
       cAfter >= c0 + Math.floor(gain * 0.5),
       `after=${cAfter} peak=${peak} idle=${c0} (retained ${gain > 0 ? Math.round(100 * (cAfter - c0) / gain) : 0}% of gain)`);
 
+    // 7. Audio: the page's wasm SFX path synthesises PCM through the engine's
+    //    audio subsystem (wired to Web Audio). Headless has no output device, so
+    //    we verify the synthesis call returns bytes rather than audible playback.
+    const sfxCollect = await evaluate("window.__niubee.sfxBytes(0)");
+    const sfxClear = await evaluate("window.__niubee.sfxBytes(2)");
+    check("page synthesises collect SFX via wasm", sfxCollect > 0, `bytes=${sfxCollect}`);
+    check("page synthesises level-clear SFX via wasm", sfxClear > 0, `bytes=${sfxClear}`);
+    const audioInfo = await evaluate("JSON.stringify(window.__niubee.audio)");
+    check("audio subsystem reachable without error", typeof audioInfo === "string" && audioInfo.length > 0, String(audioInfo));
+
     ws.close();
   } catch (e) {
     console.error("test error:", e.message || e);

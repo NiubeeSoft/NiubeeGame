@@ -150,3 +150,49 @@ pub fn niubee_render_input_hist(mut out: [u8], hist: [u8], seed: u64, ticks: u64
     }
     need + (collected << 32u64) + (total << 48u64)
 }
+
+/// Build the mono float PCM for a sound effect kind, using the engine's audio
+/// synthesis (the same subsystem the desktop hosts use):
+///   0 = collect blip (rising sine sweep)
+///   1 = jump (short square upward sweep)
+///   2 = level clear (C-E-G arpeggio)
+///   3 = hit / hurt (square downward sweep)
+fn sfx_samples(kind: u32, sr: u32) -> Vec<f32> {
+    if kind == 1u32 {
+        return niubee.runtime.synth_voice(300.0f32, 650.0f32, 0.11f32, sr, true)
+    }
+    if kind == 2u32 {
+        let notes = Vec.new<niubee.runtime.Note>()
+        notes.push(niubee.runtime.Note { freq: 523.0f32, dur: 0.09f32, square: false, vol: 0.8f32 })
+        notes.push(niubee.runtime.Note { freq: 659.0f32, dur: 0.09f32, square: false, vol: 0.8f32 })
+        notes.push(niubee.runtime.Note { freq: 784.0f32, dur: 0.16f32, square: false, vol: 0.9f32 })
+        return niubee.runtime.sequence_to_pcm(notes, sr)
+    }
+    if kind == 3u32 {
+        return niubee.runtime.synth_voice(200.0f32, 70.0f32, 0.22f32, sr, true)
+    }
+    niubee.runtime.synth_voice(700.0f32, 1400.0f32, 0.09f32, sr, false)
+}
+
+/// Synthesise a sound effect into a caller-supplied buffer as 16-bit
+/// little-endian mono PCM (2 bytes/sample), so a browser can play it through the
+/// Web Audio API. Returns bytes written, or 0 if the buffer is too small. The
+/// sample rate is supplied by JS (typically `AudioContext.sampleRate`). This
+/// puts the engine's deterministic audio synthesis directly on mobile web.
+@export("niubee_sfx_pcm")
+pub fn niubee_sfx_pcm(mut out: [u8], kind: u32, sr: u32) -> u64 {
+    let samples = sfx_samples(kind, sr)
+    let n = samples.len()
+    let need = n * 2u64
+    if out.len() < need { return 0u64 }
+    for k in 0..n {
+        let s = samples[k]
+        let c = if s > 1.0f32 { 1.0f32 } else { if s < -1.0f32 { -1.0f32 } else { s } }
+        let raw = (c * 32767.0f32).to_i64()
+        let u = if raw < 0i64 { raw + 65536i64 } else { raw }
+        let bi = k * 2u64
+        out[bi] = (u % 256i64).to_u8()
+        out[bi + 1u64] = ((u / 256i64) % 256i64).to_u8()
+    }
+    need
+}
