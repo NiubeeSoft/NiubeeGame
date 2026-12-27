@@ -146,6 +146,54 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let los_blocks = [5.0f32, 0.0f32, 1.0f32, 4.0f32]
     let los_blocked = !niubee.runtime.line_of_sight(0.0f32, 0.0f32, 10.0f32, 0.0f32, los_blocks, 1u64)
 
-    say("wasm-probe: tick=${w.tick} px=${px} py=${py} collected=${collected} anim_tile=${cur} ecs_anim_tile=${ecs_tile} scene_ents=${scene_ents} scene_px=${scene_px} audio_n=${audio_n} audio_sample=${audio_sample} music_n=${music_n} music_sample=${music_sample} rng_acc=${racc} gen_plats=${gen_plats} gen_ents=${gen_ents} gen_sum=${gsum} replay_tick=${replay_tick} replay_x=${replay_x} path_len=${path_len} path_sum=${path_sum} ray_t=${ray_t} los_blocked=${los_blocked}\n")?
+    // --- Particles (round-43): deterministic fixed-pool effects must be portable.
+    // Spawn a radial burst, age it a few ticks, fold live state into a checksum.
+    let pps = niubee.runtime.particle_system_new()
+    let part_spawned = niubee.runtime.particle_burst(mut pps, 50.0f32, 60.0f32, 8u64, 30.0f32, 0.5f32, 255u8, 200u8, 90u8)
+    for _ in 0..10u64 {
+        niubee.runtime.particle_update(mut pps, 1.0f32 / 60.0f32, 120.0f32)
+    }
+    let part_alive = niubee.runtime.particle_alive_count(pps)
+    let part_sum = 0.0f32
+    for i in 0..niubee.runtime.PARTICLE_MAX {
+        let p = pps.parts[i]
+        if p.alive { part_sum = part_sum + p.x + p.y + p.life }
+    }
+
+    // --- Flow field (round-34): multi-agent BFS navigation must be portable.
+    // A two-cell wall forces a detour; sum the distance field as a checksum.
+    let fw2 = 6u64
+    let fh2 = 6u64
+    let fblock = Vec.filled<bool>(fw2 * fh2, false)
+    fblock[2 * fw2 + 1] = true
+    fblock[3 * fw2 + 1] = true
+    let ff = niubee.runtime.flow_field(fw2, fh2, fblock.view_of(), 5u64, 5u64)
+    let ff_sum = 0i64
+    for i in 0..ff.dist.len() {
+        ff_sum = ff_sum + ff.dist[i].to_i64()
+    }
+
+    // --- Web-game pipeline (the browser build's exact gameplay path): procedural
+    // level -> scene -> world -> fixed-step ticks with a deterministic input
+    // pattern (chase-enabled enemies) plus a particle replay, folded into one
+    // checksum. Proves the mobile core is deterministic and identical natively and
+    // on wasm - the foundation for replay / netcode / reproducible play.
+    let gw = niubee.runtime.scene_to_world(niubee.runtime.gen_level(20261228u64, 16u64, 4u64))
+    let gpps = niubee.runtime.particle_system_new()
+    let gprev = gw.collected
+    for i in 0..240u64 {
+        let gi = niubee.runtime.Input { left: i % 9u64 == 0u64, right: i % 6u64 == 0u64, jump: i % 40u64 == 0u64, jump_held: false }
+        niubee.runtime.step_tick(mut gw, gi)
+        if gw.collected > gprev {
+            niubee.runtime.particle_burst(mut gpps, gw.player.x, gw.player.y, 6u64, 40.0f32, 0.4f32, 255u8, 200u8, 90u8)
+            gprev = gw.collected
+        }
+        niubee.runtime.particle_update(mut gpps, 1.0f32 / 60.0f32, 120.0f32)
+    }
+    let pipe_x = gw.player.x
+    let pipe_collected = gw.collected
+    let pipe_part = niubee.runtime.particle_alive_count(gpps)
+
+    say("wasm-probe: tick=${w.tick} px=${px} py=${py} collected=${collected} anim_tile=${cur} ecs_anim_tile=${ecs_tile} scene_ents=${scene_ents} scene_px=${scene_px} audio_n=${audio_n} audio_sample=${audio_sample} music_n=${music_n} music_sample=${music_sample} rng_acc=${racc} gen_plats=${gen_plats} gen_ents=${gen_ents} gen_sum=${gsum} replay_tick=${replay_tick} replay_x=${replay_x} path_len=${path_len} path_sum=${path_sum} ray_t=${ray_t} los_blocked=${los_blocked} part_spawned=${part_spawned} part_alive=${part_alive} part_sum=${part_sum} ff_sum=${ff_sum} pipe_x=${pipe_x} pipe_collected=${pipe_collected} pipe_part=${pipe_part}\n")?
     0u8
 }
