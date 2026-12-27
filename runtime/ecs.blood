@@ -37,6 +37,9 @@ pub const COYOTE_TICKS: u64 = 6u64
 pub const JBUF_TICKS: u64 = 6u64
 pub const JUMP_CUT_FACTOR: f32 = 0.45f32
 
+/// Horizontal speed of moving platforms (px/s); direction flips at bounds.
+pub const PLAT_SPEED: f32 = 60.0f32
+
 @derive(Copy) pub struct Rect { x: f32, y: f32, w: f32, h: f32 }
 
 @derive(Copy) pub struct Body {
@@ -56,6 +59,8 @@ pub const JUMP_CUT_FACTOR: f32 = 0.45f32
     jbuf: u64 = 0u64
     /// Whether the variable-height cut already applied to this jump.
     cut: bool = false
+    /// Index of the platform currently carrying the player (-1 = none).
+    carried: i64 = -1
 }
 
 /// Per-tick input snapshot: the only channel through which outside state
@@ -93,6 +98,12 @@ pub const BENCH_TICKS: u64 = 2_000_000u64
     pub player: Body
     pub plats: [Rect; 8]
     pub plat_n: u64
+    /// Per-platform motion: velocity, patrol bounds, and this tick's delta
+    /// (used to carry a riding player). Zeros mean a static platform.
+    pub plat_vx: [f32; 8] = [0.0f32; 8]
+    pub plat_lo: [f32; 8] = [0.0f32; 8]
+    pub plat_hi: [f32; 8] = [0.0f32; 8]
+    pub plat_dx: [f32; 8] = [0.0f32; 8]
     pub tick: u64
     pub ents: [Ent; 256]
     pub ent_n: u64
@@ -111,6 +122,37 @@ pub fn add_platform(mut w: World, r: Rect) {
     if w.plat_n < MAX_PLATS {
         w.plats[w.plat_n] = r
         w.plat_n += 1u64
+    }
+}
+
+/// Adds a platform patrolling horizontally between `lo` and `hi` (x of its
+/// left edge) at `speed` px/s, flipping direction at the bounds.
+pub fn add_moving_platform(mut w: World, r: Rect, lo: f32, hi: f32, speed: f32) {
+    if w.plat_n < MAX_PLATS {
+        w.plats[w.plat_n] = r
+        w.plat_vx[w.plat_n] = speed
+        w.plat_lo[w.plat_n] = lo
+        w.plat_hi[w.plat_n] = hi
+        w.plat_n += 1u64
+    }
+}
+
+fn step_plats(mut w: World) {
+    for i in 0..w.plat_n {
+        if w.plat_vx[i] == 0.0f32 { w.plat_dx[i] = 0.0f32; continue }
+        let nx = w.plats[i].x + w.plat_vx[i] * TICK_DT
+        if nx < w.plat_lo[i] { nx = w.plat_lo[i]; w.plat_vx[i] = -w.plat_vx[i] }
+        if nx > w.plat_hi[i] { nx = w.plat_hi[i]; w.plat_vx[i] = -w.plat_vx[i] }
+        w.plat_dx[i] = nx - w.plats[i].x
+        w.plats[i].x = nx
+    }
+}
+
+/// A riding player inherits the platform's horizontal motion.
+fn carry(mut w: World) {
+    let c = w.player.carried
+    if c >= 0 && c < 8 {
+        if w.player.on_ground { w.player.x += w.plat_dx[c.to_u64()] } else { w.player.carried = -1 }
     }
 }
 
@@ -190,6 +232,7 @@ fn integrate(mut w: World) {
 
 fn collide(mut w: World) {
     w.player.on_ground = false
+    w.player.carried = -1
     let b = w.player
     // Swept vertical span: previous bottom to current bottom.
     let prev_bottom = b.py + b.hh
@@ -202,6 +245,7 @@ fn collide(mut w: World) {
             w.player.y = p.y - b.hh
             w.player.vy = 0.0f32
             w.player.on_ground = true
+            w.player.carried = i.to_i64()
         }
     }
 }
@@ -210,6 +254,8 @@ fn collide(mut w: World) {
 /// collision, counter — in that order, always.
 pub fn step_tick(mut w: World, input: Input) {
     apply_input(mut w, input)
+    step_plats(mut w)
+    carry(mut w)
     integrate(mut w)
     collide(mut w)
     step_ents(mut w)

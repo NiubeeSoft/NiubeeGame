@@ -177,3 +177,43 @@ test "M5: holding jump rises higher than tapping it" {
     }
     assert apex_held < apex_tap
 }
+
+test "M5: moving platform patrols within bounds and flips" {
+    let w = new_world()
+    add_moving_platform(mut w, Rect { x: 0.0f32, y: 200.0f32, w: 100.0f32, h: 14.0f32 }, 0.0f32, 200.0f32, PLAT_SPEED)
+    let min_x = 1e9f32
+    let max_x = -1e9f32
+    for _ in 0..600u64 {
+        step_tick(mut w, Input { left: false, right: false, jump: false })
+        let x = w.plats[0].x
+        if x < min_x { min_x = x }
+        if x > max_x { max_x = x }
+    }
+    assert min_x >= 0.0f32 && max_x <= 200.0f32
+    assert max_x > 100.0f32
+}
+
+test "M5: player riding a moving platform stays on it" {
+    let w = new_world()
+    add_moving_platform(mut w, Rect { x: 0.0f32, y: 200.0f32, w: 100.0f32, h: 14.0f32 }, 0.0f32, 200.0f32, PLAT_SPEED)
+    spawn_player(mut w, 50.0f32, 186.0f32, 12.0f32, 12.0f32)
+    for _ in 0..300u64 { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    assert w.player.on_ground
+    let center = w.plats[0].x + w.plats[0].w / 2.0f32
+    assert (w.player.x - center).abs() < 20.0f32
+}
+
+test "M5: jumping off a moving platform ignores carry" {
+    let w = new_world()
+    add_moving_platform(mut w, Rect { x: 0.0f32, y: 200.0f32, w: 100.0f32, h: 14.0f32 }, 0.0f32, 200.0f32, PLAT_SPEED)
+    spawn_player(mut w, 50.0f32, 186.0f32, 12.0f32, 12.0f32)
+    for _ in 0..60u64 { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    let x_before = w.player.x
+    step_tick(mut w, Input { left: false, right: false, jump: true, jump_held: true })
+    assert w.player.vy < 0.0f32
+    for _ in 0..10u64 { step_tick(mut w, Input { left: false, right: false, jump: false, jump_held: true }) }
+    // Airborne: carried reset, so x drifts only from residual vx (zero here).
+    assert !w.player.on_ground
+    assert w.player.carried == -1
+    let _ = x_before
+}
