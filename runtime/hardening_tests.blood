@@ -1,0 +1,58 @@
+namespace niubee.runtime
+
+// Hardening: edge cases and degenerate inputs that the happy-path tests don't
+// cover. These guard the mature core against regressions and unusual states.
+
+test "harden: gen_level with zero orbs and zero platforms" {
+    let s = gen_level(1u64, 0u64, 0u64)
+    // Only the ground platform remains; no floating platforms, no orbs.
+    assert s.plats.len() == 1u64
+    let orbs = 0u64
+    for i in 0..s.ents.len() {
+        if s.ents[i].kind == 0u64 { orbs = orbs + 1u64 }
+    }
+    assert orbs == 0u64
+    let w = scene_to_world(s)
+    assert w.plat_n == 1u64
+}
+
+test "harden: scene round-trip of an empty world" {
+    let w = new_world()
+    let s = world_to_scene(w)
+    assert s.plats.len() == 0u64
+    assert s.ents.len() == 0u64
+    let w2 = scene_to_world(scene_load(scene_save(s))?)
+    assert w2.plat_n == 0u64
+    assert w2.ent_n == 0u64
+}
+
+test "harden: particle slot is reused after expiry" {
+    let ps = particle_system_new()
+    particle_spawn(mut ps, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.1f32, 255u8, 0u8, 0u8)
+    particle_update(mut ps, 0.2f32, 0.0f32)
+    assert particle_alive_count(ps) == 0u64
+    // The expired particle's slot must be reusable.
+    let ok = particle_spawn(mut ps, 2.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32, 0u8, 255u8, 0u8)
+    assert ok
+    assert particle_alive_count(ps) == 1u64
+    assert ps.parts[0].x == 2.0f32
+}
+
+test "harden: flow_field with a walled-off target marks everything unreachable" {
+    let w = 3u64
+    let h = 3u64
+    let blocked = Vec.filled<bool>(w * h, false)
+    blocked[1 * w + 1] = true // the target cell itself is a wall
+    let ff = flow_field(w, h, blocked.view_of(), 1u64, 1u64)
+    let all_unreachable = true
+    for i in 0..ff.dist.len() {
+        if ff.dist[i] >= 0i32 { all_unreachable = false }
+    }
+    assert all_unreachable
+}
+
+test "harden: raycast with zero direction misses when origin is outside" {
+    // dx == dy == 0 exercises the axis-parallel branch on both axes.
+    let t = ray_box(0.0f32, 0.0f32, 0.0f32, 0.0f32, 5.0f32, 5.0f32, 1.0f32, 1.0f32)
+    assert t == RAY_MISS
+}
