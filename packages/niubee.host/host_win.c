@@ -601,6 +601,17 @@ int nh_draw_instances(const float *inst, uint64_t n, int offscreen) {
     return 0;
 }
 
+
+/// Gamepad polling stubs: return zeros until real HID/XInput wiring lands
+/// (needs controller hardware to verify). Keeps the Blood-side abstraction
+/// honest: no device => identical behaviour to keyboard-only.
+uint64_t nh_gamepad_buttons(void) { return 0; }
+
+int nh_gamepad_axes(float *out, int n) {
+    for (int i = 0; i < n; i++) out[i] = 0.0f;
+    return 0;
+}
+
 uint32_t nh_keys(void) { return g_ctx.keys; }
 int nh_should_quit(void) { return g_ctx.quit; }
 void nh_shutdown(void) { g_ctx.ready = 0; }

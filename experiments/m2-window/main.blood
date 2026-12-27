@@ -327,7 +327,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     move cmds
 }
 
-fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host.NiubeeSfx, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderInst, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host.NiubeeSfx, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderInst, niubee.host.NiubeePad, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let host_ok = niubee.host.NiubeeHost.nh_init_offscreen(448, 280) > 0
     let sh = ui.Window.open(472.0, 352.0, "NiubeeGame M2b Window Demo", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
@@ -381,7 +381,10 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host
             loop {
                 if acc < niubee.runtime.TICK_NS || steps >= 4u64 { break }
                 let sample = std.perf.now_ns()
-                let input = niubee.runtime.Input { left: sample < st.hold_left_ns, right: sample < st.hold_right_ns, jump: st.press_jump }
+                let axes = Vec.filled<f32>(2u64, 0.0f32)
+                let _nax = niubee.host.NiubeePad.nh_gamepad_axes(mut axes.view_of_mut(), 2)
+                let pad = niubee.runtime.PadState { left_x: axes[0], right_x: axes[1], btn_a: (niubee.host.NiubeePad.nh_gamepad_buttons() & 1u64) != 0u64, btn_b: false, btn_start: false }
+                let input = niubee.runtime.merge_input(sample < st.hold_left_ns, sample < st.hold_right_ns, st.press_jump, pad)
                 st.want_jump_sfx = input.jump
                 st.press_jump = false
                 niubee.runtime.step_tick(mut world, input)
@@ -481,7 +484,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } 
             provide { niubee.host.NiubeeSfx } {
                 provide { niubee.host.NiubeeRenderTex } {
                     provide { niubee.host.NiubeeRenderInst } {
-                        run_window()?
+                        provide { niubee.host.NiubeePad } {
+                            run_window()?
+                        }
                     }
                 }
             }
