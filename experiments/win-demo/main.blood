@@ -180,7 +180,6 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
     let fps = 0u64
     let prev_keys = 0u32
     let prev_collected = 0u64
-    let prev_collected = 0u64
     let st_first = true
     let open = true
     while open {
@@ -190,15 +189,19 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
         let jump = (keys & K_JUMP) != 0u32 && (prev_keys & K_JUMP) == 0u32
         prev_keys = keys
         let now = std.perf.now_ns()
-        let acc = acc_ns + (now - last_ns)
+        // Persistent fixed-step accumulator: add this frame's elapsed time, then
+        // consume whole ticks, keeping the remainder. A throwaway local would
+        // discard the remainder, and since a 60Hz delta sits right at TICK_NS the
+        // simulation would barely advance (tick stuck near 1 => frozen game).
+        acc_ns = acc_ns + (now - last_ns)
         last_ns = now
         let steps = 0u64
         let w = world
         loop {
-            if acc < niubee.runtime.TICK_NS || steps >= 4u64 { break }
+            if acc_ns < niubee.runtime.TICK_NS || steps >= 4u64 { break }
             let input = niubee.runtime.Input { left: (keys & K_LEFT) != 0u32, right: (keys & K_RIGHT) != 0u32, jump, jump_held: (keys & K_JUMP) != 0u32 }
             niubee.runtime.step_tick(mut w, input)
-            acc -= niubee.runtime.TICK_NS
+            acc_ns -= niubee.runtime.TICK_NS
             steps += 1u64
         }
         let insts = build_inst(w)
