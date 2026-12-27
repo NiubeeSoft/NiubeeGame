@@ -761,14 +761,42 @@ int nh_draw_instances(const float *inst, uint64_t n, int offscreen) {
 }
 
 
-/// Gamepad polling stubs: return zeros until real HID/XInput wiring lands
-/// (needs controller hardware to verify). Keeps the Blood-side abstraction
-/// honest: no device => identical behaviour to keyboard-only.
-uint64_t nh_gamepad_buttons(void) { return 0; }
+// --- Gamepad via XInput (dynamically loaded; absent dll => zeros) ----------
+#include <xinput.h>
+
+static DWORD (*g_xget)(DWORD, XINPUT_STATE *) = NULL;
+
+static void xinput_ensure(void) {
+    if (g_xget != NULL) return;
+    const wchar_t *names[3] = { L"xinput1_4.dll", L"xinput1_3.dll", L"xinput9_1_0.dll" };
+    for (int i = 0; i < 3 && g_xget == NULL; i++) {
+        HMODULE h = LoadLibraryW(names[i]);
+        if (h != NULL) g_xget = (DWORD (*)(DWORD, XINPUT_STATE *))GetProcAddress(h, "XInputGetState");
+    }
+}
+
+uint64_t nh_gamepad_buttons(void) {
+    xinput_ensure();
+    if (g_xget == NULL) return 0;
+    XINPUT_STATE st;
+    ZeroMemory(&st, sizeof(st));
+    if (g_xget(0, &st) != 0) return 0;
+    uint64_t m = 0;
+    if (st.Gamepad.wButtons & XINPUT_GAMEPAD_A) m |= 1u;
+    if (st.Gamepad.wButtons & XINPUT_GAMEPAD_B) m |= 2u;
+    return m;
+}
 
 int nh_gamepad_axes(float *out, int n) {
+    xinput_ensure();
     for (int i = 0; i < n; i++) out[i] = 0.0f;
-    return 0;
+    if (g_xget == NULL || n < 2) return 0;
+    XINPUT_STATE st;
+    ZeroMemory(&st, sizeof(st));
+    if (g_xget(0, &st) != 0) return 0;
+    out[0] = (float)st.Gamepad.sThumbLX / 32768.0f;
+    out[1] = (float)st.Gamepad.sThumbRX / 32768.0f;
+    return 2;
 }
 
 
