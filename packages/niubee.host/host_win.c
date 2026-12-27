@@ -48,6 +48,17 @@ static WGPUStringView sv(const char *s) {
     return v;
 }
 
+/// Black box: surface wgpu-internal errors/warnings instead of letting them
+/// die silently into a swapchain stall (the Windows hang signature).
+static void nh_log_cb(WGPULogLevel level, WGPUStringView message, void *userdata) {
+    (void)userdata;
+    const char *tag = "log";
+    if (level == WGPULogLevel_Error) tag = "ERR";
+    else if (level == WGPULogLevel_Warn) tag = "WARN";
+    fprintf(stderr, "nh[%s]: %.*s\n", tag, (int)message.length, message.data ? message.data : "");
+    fflush(stderr);
+}
+
 static void on_work_done(WGPUQueueWorkDoneStatus st, WGPUStringView m, void *u1, void *u2) {
     (void)st; (void)m; (void)u2;
     g_ctx.vb_done[(uintptr_t)u1] = 1;
@@ -148,6 +159,8 @@ int nh_init(int w, int h, const char *title) {
     // and thread paths, which faulted the first two Windows builds.
     ImmAssociateContext(g_ctx.hwnd, NULL);
 
+    wgpuSetLogCallback(nh_log_cb, NULL);
+    wgpuSetLogLevel(WGPULogLevel_Warn);
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
     g_ctx.instance = wgpuCreateInstance(&idesc);
     if (g_ctx.instance == NULL) return 0;
@@ -333,6 +346,13 @@ int nh_submit_quads(const float *verts, uint64_t n) {
     wgpuSurfaceGetCurrentTexture(g_ctx.surface, &st);
     if ((st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
          st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) || st.texture == NULL) {
+        // Diagnose swapchain stalls: first few skips verbatim, then sampled.
+        static long skip_n = 0;
+        skip_n++;
+        if (skip_n <= 5 || (skip_n % 300) == 0) {
+            fprintf(stderr, "nh: acquire skip #%ld status=%d tex=%p\n", skip_n, (int)st.status, (void *)st.texture);
+            fflush(stderr);
+        }
         return 1;
     }
     uint64_t bytes = n * 6 * sizeof(float);
