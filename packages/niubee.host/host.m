@@ -202,7 +202,7 @@ static const char kCompWgsl[] =
     "  let li = textureSample(light_tex, samp, i.uv);\n"
     "  let inten = max(li.r, max(li.g, li.b));\n"
     "  let k = clamp(res.amb + inten, 0.0, 1.0);\n"
-    "  return vec4f(sc.rgb * k, 1.0);\n"
+    "  return vec4f(sc.rgb * k + li.rgb, 1.0);\n"
     "}\n";
 
 #define NH_INST_FLOATS 9u
