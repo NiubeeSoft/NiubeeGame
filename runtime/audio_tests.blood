@@ -1,0 +1,71 @@
+namespace niubee.runtime
+
+fn vf(a: f32, b: f32) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(2)
+    v.push(a)
+    v.push(b)
+    v
+}
+
+test "audio: synth_voice length and bounded samples" {
+    let v = synth_voice(440.0f32, 440.0f32, 0.5f32, 22050u32, false)
+    assert v.len() == 11025u64
+    for i in 0..v.len() {
+        assert v[i] >= -1.0f32
+        assert v[i] <= 1.0f32
+    }
+}
+
+test "audio: mix_voices sums voices" {
+    let voices = Vec.with_capacity<Vec<f32>>(2)
+    voices.push(vf(0.5f32, 0.5f32))
+    voices.push(vf(0.25f32, -0.25f32))
+    let m = mix_voices(voices)
+    assert m.len() == 2u64
+    assert m[0] == 0.75f32
+    assert m[1] == 0.25f32
+}
+
+test "audio: mix_voices clamps to unit range" {
+    let voices = Vec.with_capacity<Vec<f32>>(2)
+    voices.push(vf(0.9f32, 0.9f32))
+    voices.push(vf(0.9f32, -0.9f32))
+    let m = mix_voices(voices)
+    assert m[0] == 1.0f32
+    assert m[1] == 0.0f32
+}
+
+test "audio: mix_voices zero-pads shorter voices" {
+    let long = Vec.with_capacity<f32>(2)
+    long.push(0.5f32)
+    long.push(0.5f32)
+    let short = Vec.with_capacity<f32>(1)
+    short.push(0.25f32)
+    let voices = Vec.with_capacity<Vec<f32>>(2)
+    voices.push(long)
+    voices.push(short)
+    let m = mix_voices(voices)
+    assert m.len() == 2u64
+    assert m[0] == 0.75f32
+    assert m[1] == 0.5f32
+}
+
+test "audio: pcm_to_wav emits header and correct size" {
+    let s = Vec.with_capacity<f32>(4)
+    s.push(0.0f32)
+    s.push(0.5f32)
+    s.push(-0.5f32)
+    s.push(0.25f32)
+    let wav = pcm_to_wav(s, 22050u32)
+    // 44-byte RIFF/WAVE header + 4 samples * 2 bytes (16-bit mono).
+    assert wav.len() == 52u64
+}
+
+test "audio: synthesis is deterministic" {
+    let a = synth_voice(300.0f32, 600.0f32, 0.05f32, 22050u32, true)
+    let b = synth_voice(300.0f32, 600.0f32, 0.05f32, 22050u32, true)
+    assert a.len() == b.len()
+    for i in 0..a.len() {
+        assert a[i] == b[i]
+    }
+}

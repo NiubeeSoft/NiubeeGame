@@ -1,0 +1,82 @@
+namespace niubee.runtime
+
+// Platform-agnostic audio core: float-PCM synthesis and mixing, decoupled from
+// any playback device. Pure math over Vec<f32>, so it is deterministic and
+// runs identically on desktop, WASM/mobile and headless CI. Hosts consume the
+// resulting PCM (or the encoded WAV) through their own audio service.
+//
+// This is the foundation for SFX layering and (later) music; spatial audio and
+// a full mixer graph build on top of `mix_voices`.
+
+/// Synthesise one mono voice as float samples in [-1, 1]: a `freq0`->`freq1`
+/// Hz sweep over `seconds` at sample rate `sr`, with a linear decay envelope.
+/// `square` selects a chip-style sign(sin) tone, otherwise a sine.
+pub fn synth_voice(freq0: f32, freq1: f32, seconds: f32, sr: u32, square: bool) -> Vec<f32> {
+    let frames = (seconds * sr.to_f32()).to_u64()
+    let out = Vec.with_capacity<f32>(frames)
+    let tau = 6.2831853f32
+    let phase = 0.0f32
+    let inv_sr = 1.0f32 / sr.to_f32()
+    for i in 0..frames {
+        let t = i.to_f32() * inv_sr
+        let frac = if seconds > 0.0f32 { t / seconds } else { 0.0f32 }
+        let f = freq0 + (freq1 - freq0) * frac
+        let ph = phase + tau * f * inv_sr
+        let env = if frac > 1.0f32 { 0.0f32 } else { 1.0f32 - frac * 0.85f32 }
+        let wave = if square { if std.f32.sin(ph) >= 0.0f32 { 0.7f32 } else { -0.7f32 } } else { std.f32.sin(ph) }
+        out.push(wave * env)
+    }
+    out
+}
+
+/// Sum any number of mono voices into one buffer (output length = longest
+/// input; shorter voices are zero-padded), clamped to [-1, 1]. Empty input
+/// yields an empty buffer.
+pub fn mix_voices(voices: Vec<Vec<f32>>) -> Vec<f32> {
+    let n = voices.len()
+    let max = 0u64
+    for i in 0..n {
+        let l = voices[i].len()
+        if l > max { max = l }
+    }
+    let out = Vec.with_capacity<f32>(max)
+    for s in 0..max {
+        let acc = 0.0f32
+        for i in 0..n {
+            let v = voices[i]
+            if s < v.len() { acc = acc + v[s] }
+        }
+        let c = if acc > 1.0f32 { 1.0f32 } else { if acc < -1.0f32 { -1.0f32 } else { acc } }
+        out.push(c)
+    }
+    out
+}
+
+/// Encode mono float PCM (values clamped to [-1, 1]) as 16-bit little-endian
+/// WAV bytes. Hand-rolled 44-byte RIFF header keeps the runtime dependency-free.
+pub fn pcm_to_wav(samples: Vec<f32>, sr: u32) -> Vec<u8> {
+    let frames = samples.len()
+    let out = std.bytes.Bytes.new()
+    out.push_str("RIFF")
+    out.push_u32_le((36 + frames * 2u64).to_u32())
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(sr)
+    out.push_u32_le((sr.to_u64() * 2u64).to_u32())
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le((frames * 2u64).to_u32())
+    for i in 0..frames {
+        let s = samples[i]
+        let c = if s > 1.0f32 { 1.0f32 } else { if s < -1.0f32 { -1.0f32 } else { s } }
+        let raw = (c * 32767.0f32).to_i64()
+        let u = if raw < 0i64 { raw + 65536i64 } else { raw }
+        out.push_byte((u % 256i64).to_u8())
+        out.push_byte(((u / 256i64) % 256i64).to_u8())
+    }
+    out.into_vec()
+}
