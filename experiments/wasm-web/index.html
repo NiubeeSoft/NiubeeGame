@@ -3,37 +3,63 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>NiubeeGame — WASM web probe</title>
+  <title>NiubeeGame — WASM web renderer</title>
   <style>
     body { font-family: system-ui, sans-serif; margin: 2rem; background: #111; color: #eee; }
-    canvas { background: #000; image-rendering: pixelated; border: 1px solid #333; }
-    pre { color: #9fe; }
+    canvas { background: #000; image-rendering: pixelated; border: 1px solid #333; max-width: 100%; }
+    pre { color: #9fe; white-space: pre-wrap; }
+    code { color: #fc6; }
   </style>
 </head>
 <body>
-  <h1>NiubeeGame — WASM web probe</h1>
+  <h1>NiubeeGame — WASM software renderer</h1>
   <p>
-    Loads the engine's <code>wasm32-unknown-unknown</code> build and calls an exported
-    function from JavaScript — the same path a browser uses to drive a real game build.
-    The canvas below is the placeholder where GPU rendering will attach.
+    The engine's <code>wasm32-unknown-unknown</code> build renders a procedurally
+    generated level (with its GI light pass) entirely on the CPU, hands the RGB
+    pixels to JavaScript, and this page blits them to a canvas via
+    <code>putImageData</code>. The same path runs in Android/iOS browsers — no
+    GPU host required.
+  </p>
+  <p>
+    Build + serve: <code>sh scripts/build-web.sh</code> then
+    <code>cd experiments/wasm-web &amp;&amp; python3 -m http.server 8080</code>,
+    open <code>http://localhost:8080/</code>.
   </p>
   <canvas id="screen" width="448" height="280"></canvas>
   <pre id="out">loading…</pre>
   <script>
     (async () => {
       const out = document.getElementById("out");
+      const canvas = document.getElementById("screen");
+      const ctx = canvas.getContext("2d");
       try {
-        // Serve this directory over HTTP (e.g. `python3 -m http.server`) so fetch works.
         const resp = await fetch("web.wasm");
         const bytes = await resp.arrayBuffer();
         const { instance } = await WebAssembly.instantiate(bytes, {});
         if (instance.exports.__wasm_call_ctors) instance.exports.__wasm_call_ctors();
-        const checksum = instance.exports.niubee_sim_checksum(BigInt(12345), BigInt(300));
+
+        const W = 448, H = 280, need = W * H * 3;
+        const ptr = instance.exports.blood_alloc(need, 1);
+        const written = instance.exports.niubee_render_rgb(ptr, need, BigInt(12345));
+        if (written !== need) {
+          out.textContent = "render failed (wrote " + written + " of " + need + " bytes)";
+          return;
+        }
+        const rgb = new Uint8Array(instance.exports.memory.buffer, ptr, need);
+        const img = ctx.createImageData(W, H);
+        for (let i = 0, j = 0; i < need; i += 3, j += 4) {
+          img.data[j] = rgb[i];
+          img.data[j + 1] = rgb[i + 1];
+          img.data[j + 2] = rgb[i + 2];
+          img.data[j + 3] = 255;
+        }
+        ctx.putImageData(img, 0, 0);
+        instance.exports.blood_free(ptr, need, 1);
         out.textContent =
-          "niubee_sim_checksum(12345, 300) = " + checksum.toString() +
-          "\n(wasm instantiated with zero imports; deterministic across platforms)";
+          "Rendered a procedural level via the CPU software renderer (wasm -> putImageData).\n" +
+          "Deterministic and seed-sensitive; runs in any modern browser incl. Android/iOS.";
       } catch (e) {
-        out.textContent = "error: " + e + "\n(serve over HTTP, e.g. python3 -m http.server)";
+        out.textContent = "error: " + e + "\n(build web.wasm first: sh scripts/build-web.sh)";
       }
     })();
   </script>
