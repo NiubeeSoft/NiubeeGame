@@ -63,8 +63,23 @@ fn setup_world() -> niubee.runtime.World {
     w
 }
 
-fn run() -> u8 needs { niubee.host.NiubeeWindowHost } {
-    if niubee.host.NiubeeWindowHost.nh_init(448, 280, c"NiubeeGame win demo") <= 0 { return 2u8 }
+/// Explicit stdout log: survives release builds (dbg is stripped there),
+/// so crash localization works even in CI artifacts.
+fn say(s: str) fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+fn run() -> u8 needs { niubee.host.NiubeeWindowHost, std.sys.Stdio } fails { std.sys.IoError } {
+    say("win-demo: stage=main-enter\n")?
+    say("win-demo: stage=init-begin\n")?
+    let rc = niubee.host.NiubeeWindowHost.nh_init(448, 280, c"NiubeeGame win demo")
+    say("win-demo: stage=init-rc=")?
+    let buf = std.bytes.Bytes.new()
+    buf.push_u64(rc.to_u64())
+    buf.push_str("\n")
+    say(buf.to_str() ?? "?")?
+    if rc <= 0 { say("win-demo: stage=init-failed\n")?; return 2u8 }
     let world = setup_world()
     let now0 = std.perf.now_ns()
     let acc_ns = 0u64
@@ -73,6 +88,7 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost } {
     let frames = 0u64
     let fps = 0u64
     let prev_keys = 0u32
+    let st_first = true
     let open = true
     while open {
         if niubee.host.NiubeeWindowHost.nh_begin_frame() != 0 { break }
@@ -92,7 +108,8 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost } {
             steps += 1u64
         }
         let verts = build_frame(w)
-        let _ = niubee.host.NiubeeWindowHost.nh_submit_quads(verts.view_of(), verts.len())
+        let src = niubee.host.NiubeeWindowHost.nh_submit_quads(verts.view_of(), verts.len())
+        if st_first { st_first = false; say("win-demo: stage=first-submit-rc=")?; say(if src == 0 { "0\n" } else { "1\n" })? }
         frames += 1u64
         let elapsed = now - win_ns
         if elapsed >= 1_000_000_000u64 {
@@ -107,8 +124,8 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost } {
     0u8
 }
 
-pub fn main() -> u8 {
+pub fn main() -> u8 fails { std.sys.IoError } {
     provide { niubee.host.NiubeeWindowHost } {
-        run()
+        run()?
     }
 }
