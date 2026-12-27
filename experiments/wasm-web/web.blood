@@ -1,0 +1,36 @@
+namespace wasm.web
+
+// Browser / mobile-web foundation: headless game logic exported for JS to call,
+// compiled to wasm32-unknown-unknown (no WASI). This mirrors how a browser would
+// instantiate and drive the engine's wasm build (WebAssembly.instantiate + call
+// an export), verifying the runtime core is a standard, JS-callable wasm module
+// rather than a WASI-only executable.
+
+/// Run a procedurally generated level for `ticks` fixed steps with a
+/// deterministic input pattern and return an integer checksum of the player's
+/// final position (quantised to avoid float-return ABI concerns). Same seed +
+/// ticks => same checksum on every platform.
+@export("niubee_sim_checksum")
+pub fn niubee_sim_checksum(seed: u64, ticks: u64) -> i64 {
+    let scene = niubee.runtime.gen_level(seed, 20u64, 5u64)
+    let w = niubee.runtime.scene_to_world(scene)
+    for i in 0..ticks {
+        let input = niubee.runtime.Input {
+            left: i % 7u64 == 0u64,
+            right: i % 5u64 == 0u64,
+            jump: i % 100u64 == 0u64,
+            jump_held: false,
+        }
+        niubee.runtime.step_tick(mut w, input)
+    }
+    let qx = (w.player.x * 1000.0f32).to_i64()
+    let qy = (w.player.y * 1000.0f32).to_i64()
+    let acc = qx * 100000i64 + qy
+    // Fold in live entity positions so the checksum reflects the generated level
+    // (and therefore varies by seed), not just the player trajectory.
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if e.alive { acc = acc + (e.x * 10.0f32).to_i64() }
+    }
+    acc
+}
