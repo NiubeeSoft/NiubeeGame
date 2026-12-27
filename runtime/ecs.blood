@@ -80,9 +80,15 @@ pub const MAX_ENTS: u64 = 256u64
     hh: f32
     alive: bool
     /// 0 = collectible orb (gravity+bounce), 1 = patrolling enemy (no
-    /// gravity, flips at its bounds, respawns the player on contact).
+    /// gravity, flips at its bounds, respawns the player on contact),
+    /// 2 = bounce pad (static, launches the player upward on contact).
     kind: u64 = 0u64
+    /// Flying enemies bob vertically instead of staying at spawn height.
+    fly: bool = false
 }
+
+/// Upward launch speed of a bounce pad (px/s).
+pub const PAD_LAUNCH: f32 = -700.0f32
 
 pub const ENT_ZERO: Ent = Ent { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32, hw: 6.0f32, hh: 6.0f32, alive: false }
 
@@ -127,6 +133,21 @@ pub fn spawn_player(mut w: World, x: f32, y: f32, hw: f32, hh: f32) {
     w.player = Body { x, y, vx: 0.0f32, vy: 0.0f32, hw, hh, on_ground: false, py: y }
     w.respawn_x = x
     w.respawn_y = y
+}
+
+/// Spawns a flying enemy: patrols like an enemy but bobs vertically.
+pub fn spawn_flying_enemy(mut w: World, x: f32, y: f32, lo: f32, hi: f32, speed: f32) -> bool {
+    let ok = spawn_enemy(mut w, x, y, lo, hi, speed)
+    if ok { w.ents[w.ent_n - 1u64].fly = true }
+    ok
+}
+
+/// Spawns a static bounce pad centered at (x, y) with half-width `hw`.
+pub fn spawn_pad(mut w: World, x: f32, y: f32, hw: f32) -> bool {
+    if w.ent_n >= MAX_ENTS { return false }
+    w.ents[w.ent_n] = Ent { x, y, vx: 0.0f32, vy: 0.0f32, hw, hh: 6.0f32, alive: true, kind: 2u64 }
+    w.ent_n += 1u64
+    true
 }
 
 /// Spawns a patrolling enemy between `lo` and `hi` (center x) at `speed`.
@@ -195,11 +216,28 @@ fn step_ents(mut w: World) {
     for i in 0..w.ent_n {
         if !w.ents[i].alive { continue }
         let ne = w.ents[i]
+        if ne.kind == 2u64 {
+            // Bounce pad: launch a falling player straight up.
+            let px = w.player.x
+            let py = w.player.y
+            let phw = w.player.hw
+            let phh = w.player.hh
+            if w.player.vy >= 0.0f32 && (ne.x - px).abs() < ne.hw + phw && (ne.y - ne.hh - py).abs() < ne.hh + phh {
+                w.player.vy = PAD_LAUNCH
+                w.player.on_ground = false
+            }
+            continue
+        }
         if ne.kind == 1u64 {
             // Patrol: horizontal only, flip at bounds, respawn on contact.
             ne.x += ne.vx * TICK_DT
             if ne.x < w.ent_lo[i] { ne.x = w.ent_lo[i]; ne.vx = -ne.vx }
             if ne.x > w.ent_hi[i] { ne.x = w.ent_hi[i]; ne.vx = -ne.vx }
+            if ne.fly {
+                // Deterministic vertical bob keyed off the tick counter.
+                ne.vy = std.f32.cos((w.tick.to_f32() + i.to_f32() * 37.0f32) * 0.08f32) * 60.0f32
+                ne.y += ne.vy * TICK_DT
+            }
             let px = w.player.x
             let py = w.player.y
             let phw = w.player.hw
