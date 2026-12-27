@@ -384,6 +384,13 @@ int nh_submit_quads(const float *verts, uint64_t n) {
     return 0;
 }
 
+/// One-shot SFX playback (Windows): async PlaySound from a file path.
+int nh_play(const char *path) {
+    wchar_t w[512];
+    MultiByteToWideChar(CP_UTF8, 0, path, -1, w, 512);
+    return PlaySoundW(w, NULL, SND_FILENAME | SND_ASYNC) ? 1 : 0;
+}
+
 uint32_t nh_keys(void) { return g_ctx.keys; }
 int nh_should_quit(void) { return g_ctx.quit; }
 void nh_shutdown(void) { g_ctx.ready = 0; }

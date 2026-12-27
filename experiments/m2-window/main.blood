@@ -54,6 +54,10 @@ const DEAD_Y: f32 = -999.0f32
     host_ok: bool
     seq: u64
     render_alpha: f32
+    last_collected: u64
+    want_jump_sfx: bool
+    jump_path: str
+    collect_path: str
 }
 
 fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, b: f32) {
@@ -77,6 +81,56 @@ fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, 
 /// fixed 60 Hz while present follows the panel refresh; lerping between the
 /// previous and current tick positions keeps motion fluid on high-Hz displays.
 fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+const SFX_SR: u32 = 22050u32
+
+/// Synthesizes a mono 16-bit PCM blip and wraps it in a RIFF/WAVE container.
+/// `f0`->`f1` linear sweep in Hz; `square` picks chip-style sign(sin) tone.
+fn synth_blip(f0: f32, f1: f32, ms: u64, square: bool) -> Vec<u8> {
+    let frames = (SFX_SR.to_f64() * (ms.to_f64() / 1000.0)).to_u64()
+    let out = std.bytes.Bytes.new()
+    let mut out = out
+    out.push_str("RIFF")
+    out.push_u32_le((36 + frames * 2u64).to_u64())
+    out.push_str("WAVE")
+    out.push_str("fmt ")
+    out.push_u32_le(16)
+    out.push_u16_le(1)
+    out.push_u16_le(1)
+    out.push_u32_le(SFX_SR.to_u64())
+    out.push_u32_le((SFX_SR * 2u64).to_u64())
+    out.push_u16_le(2)
+    out.push_u16_le(16)
+    out.push_str("data")
+    out.push_u32_le((frames * 2u64).to_u64())
+    let mut phase = 0.0f32
+    for i in 0..frames {
+        let t = i.to_f32() / SFX_SR.to_f32()
+        let frac = t / (ms.to_f32() / 1000.0)
+        let f = f0 + (f1 - f0) * frac
+        phase += 6.2831853f32 * f / SFX_SR.to_f32()
+        let env = if frac > 1.0f32 { 0.0f32 } else { 1.0f32 - frac * 0.85f32 }
+        let wave = if square { if std.f32.sin(phase) >= 0.0f32 { 0.7f32 } else { -0.7f32 } } else { std.f32.sin(phase) }
+        let raw = (wave * env * 26000.0f32).to_i64()
+        let u = if raw < 0i64 { raw + 65536i64 } else { raw }
+        out.push_byte((u % 256i64).to_u8())
+        out.push_byte(((u / 256i64) % 256i64).to_u8())
+    }
+    out.into_vec()
+}
+
+/// Writes a blip to the temp dir; returns its path.
+fn write_sfx(name: str, bytes: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let tmp = std.sys.Env.var("TMPDIR") ?? "."
+    let path = std.path.join(tmp, name)
+    std.sys.Fs.write(path, bytes)?
+    path
+}
+
+fn play(path: str) -> i32 needs { niubee.host.NiubeeSfx, std.mem.Arena } fails { std.Malformed } {
+    let c = std.ffi.CStr.from_str(path)?
+    niubee.host.NiubeeSfx.nh_play(c)
+}
 
 fn build_frame(w: niubee.runtime.World, prev: [f32], alpha: f32) -> Vec<f32> {
     let v = Vec.with_capacity<f32>((ORBS + 16u64) * 36u64)
@@ -208,7 +262,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     move cmds
 }
 
-fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost } {
+fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let host_ok = niubee.host.NiubeeHost.nh_init_offscreen(448, 280) > 0
     let sh = ui.Window.open(472.0, 352.0, "NiubeeGame M2b Window Demo", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
@@ -218,9 +272,11 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost } {
     let now0 = std.perf.now_ns()
     let panel_hz = niubee.host.NiubeeHost.nh_display_hz().to_u64()
     let world = setup_world()
-    let st0 = State { snap: Snap { px: 0.0f32, py: 0.0f32, phw: 0.0f32, phh: 0.0f32, plats: [niubee.runtime.RECT_ZERO; 8], plat_n: 0u64 }, tick: 0u64, collected: 0u64, ent_n: 0u64, fps: 0u64, frames: 0u64, win_ns: now0, render_ns: 0u64, render_frames: 0u64, panel_hz, pres_sum_ns: 0u64, pres_cnt: 0u64, pres_min_ns: 0u64, pres_max_ns: 0u64, last_pres_ns: 0u64, delta_ms: 0u64, hold_left_ns: 0u64, hold_right_ns: 0u64, press_jump: false, host_ok, seq: 0u64, render_alpha: 1.0f32 }
+    let st0 = State { snap: Snap { px: 0.0f32, py: 0.0f32, phw: 0.0f32, phh: 0.0f32, plats: [niubee.runtime.RECT_ZERO; 8], plat_n: 0u64 }, tick: 0u64, collected: 0u64, ent_n: 0u64, fps: 0u64, frames: 0u64, win_ns: now0, render_ns: 0u64, render_frames: 0u64, panel_hz, pres_sum_ns: 0u64, pres_cnt: 0u64, pres_min_ns: 0u64, pres_max_ns: 0u64, last_pres_ns: 0u64, delta_ms: 0u64, hold_left_ns: 0u64, hold_right_ns: 0u64, press_jump: false, host_ok, seq: 0u64, render_alpha: 1.0f32, last_collected: 0u64, want_jump_sfx: false, jump_path, collect_path }
     let st = st0
     sync_snap(mut st, world)
+    let jump_path = write_sfx("niubee_jump.wav", synth_blip(300.0f32, 620.0f32, 90u64, true))?
+    let collect_path = write_sfx("niubee_collect.wav", synth_blip(880.0f32, 1320.0f32, 70u64, false))?
     let prev_buf = Vec.filled<f32>((2 + ORBS * 2u64) * 1u64, -999.0f32)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let px = Vec.filled<u8>(CW * CH * 4u64, 0u8)
@@ -255,6 +311,7 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost } {
                 if acc < niubee.runtime.TICK_NS || steps >= 4u64 { break }
                 let sample = std.perf.now_ns()
                 let input = niubee.runtime.Input { left: sample < st.hold_left_ns, right: sample < st.hold_right_ns, jump: st.press_jump }
+                st.want_jump_sfx = input.jump
                 st.press_jump = false
                 niubee.runtime.step_tick(mut world, input)
                 acc -= niubee.runtime.TICK_NS
@@ -266,6 +323,18 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost } {
             st.render_alpha = if alpha > 1.0f32 { 1.0f32 } else { alpha }
             capture_prev(world, mut prev_buf)
             sync_snap(mut st, world)
+            if st.want_jump_sfx {
+                st.want_jump_sfx = false
+                provide { std.mem.Arena } {
+                    let _s = try { play(st.jump_path) } catch { std.Malformed { .. } => 0 }
+                }
+            }
+            if st.collected > st.last_collected {
+                st.last_collected = st.collected
+                provide { std.mem.Arena } {
+                    let _s = try { play(st.collect_path) } catch { std.Malformed { .. } => 0 }
+                }
+            }
             let kind = scene.step_with(st, mut sh, text, draw)
             if !(kind is ui.engine.FrameKind.Idle) {
                 let _ = sh.present(mut scene, kind, scene.wants_frame())
@@ -305,10 +374,10 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost } {
     0u8
 }
 
-pub fn main() -> u8 {
+pub fn main() -> u8 fails { std.sys.IoError } {
     provide { ui.WindowHost } {
         provide { niubee.host.NiubeeHost } {
-            run_window()
+            run_window()?
         }
     }
 }

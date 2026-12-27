@@ -569,6 +569,24 @@ double nh_display_hz(void) {
     return hz;
 }
 
+/// One-shot SFX playback (macOS): keeps a few NSSound refs alive so async
+/// playback survives until it finishes.
+static NSSound *g_sounds[8];
+static int g_sound_n = 0;
+
+int nh_play(const char *path) {
+    @autoreleasepool {
+        NSString *p = [NSString stringWithUTF8String:path];
+        if (!p) return 0;
+        NSSound *snd = [[NSSound alloc] initWithContentsOfFile:p byReference:YES];
+        if (!snd) return 0;
+        if (g_sound_n < 8) g_sounds[g_sound_n++] = snd;
+        [snd setVolume:0.6];
+        [snd play];
+        return 1;
+    }
+}
+
 uint32_t nh_keys(void) { return g_ctx.keys; }
 int nh_should_quit(void) { return g_ctx.quit; }
 void nh_shutdown(void) { g_ctx.ready = 0; }
