@@ -10,54 +10,14 @@ const K_LEFT: u32 = 1u32
 const K_RIGHT: u32 = 2u32
 const K_JUMP: u32 = 4u32
 
-const ATLAS_TILE: u64 = 32u64
-const ATLAS_N: u64 = 8u64
-const ATLAS_PX: i32 = 256
-
-fn tile_color(tile: u64) -> (u8, u8, u8, u8) {
-    if tile == 0u64 { return (232u8, 184u8, 64u8, 255u8) }
-    if tile == 1u64 { return (96u8, 104u8, 128u8, 255u8) }
-    if tile == 2u64 { return (242u8, 115u8, 140u8, 255u8) }
-    if tile == 3u64 { return (89u8, 191u8, 242u8, 255u8) }
-    if tile == 4u64 { return (140u8, 216u8, 115u8, 255u8) }
-    if tile == 5u64 { return (229u8, 140u8, 242u8, 255u8) }
-    if tile == 6u64 { return (242u8, 80u8, 80u8, 255u8) }
-    if tile == 8u64 { return (64u8, 200u8, 180u8, 255u8) }
-    if tile == 9u64 { return (200u8, 120u8, 255u8, 255u8) }
-    if tile == 10u64 { return (150u8, 110u8, 70u8, 255u8) }
-    (0u8, 0u8, 0u8, 0u8)
-}
-
-fn synth_atlas() -> Vec<u8> {
-    let px = std.bytes.Bytes.new()
-    for y in 0..ATLAS_PX {
-        for x in 0..ATLAS_PX {
-            let tile = (y.to_u64() / ATLAS_TILE) * ATLAS_N + (x.to_u64() / ATLAS_TILE)
-            let (r, g, b, a) = tile_color(tile)
-            if tile == 7u64 {
-                // Radial falloff glow tile: white core fading to transparent.
-                let cx = (x.to_f32() + 0.5f32) - (tile % ATLAS_N).to_f32() * ATLAS_TILE.to_f32() - ATLAS_TILE.to_f32() / 2.0f32
-                let cy = (y.to_f32() + 0.5f32) - (tile / ATLAS_N).to_f32() * ATLAS_TILE.to_f32() - ATLAS_TILE.to_f32() / 2.0f32
-                let half = ATLAS_TILE.to_f32() / 2.0f32
-                let d = std.f32.sqrt(cx * cx + cy * cy) / half
-                let fall = if d > 1.0f32 { 0.0f32 } else { (1.0f32 - d) * (1.0f32 - d) }
-                let av = (fall * 255.0f32).to_u64()
-                px.push_byte(255u8); px.push_byte(255u8); px.push_byte(255u8); px.push_byte(av.to_u8())
-                continue
-            }
-            px.push_byte(r); px.push_byte(g); px.push_byte(b); px.push_byte(a)
-        }
-    }
-    px.into_vec()
-}
 
 fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, b: f32, tile: u64) {
     let re = std.f32.sqrt(r)
     let ge = std.f32.sqrt(g)
     let be = std.f32.sqrt(b)
-    let ts = 1.0f32 / ATLAS_N.to_f32()
-    let u0 = (tile % ATLAS_N).to_f32() * ts
-    let v0 = (tile / ATLAS_N).to_f32() * ts
+    let ts = 1.0f32 / niubee.runtime.ATLAS_N.to_f32()
+    let u0 = (tile % niubee.runtime.ATLAS_N).to_f32() * ts
+    let v0 = (tile / niubee.runtime.ATLAS_N).to_f32() * ts
     let u1 = u0 + ts
     let v1 = v0 + ts
     let tlx = x - hw
@@ -75,12 +35,12 @@ fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, 
 }
 
 fn push_inst(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, b: f32, tile: u64) {
-    let ts = 1.0f32 / ATLAS_N.to_f32()
+    let ts = 1.0f32 / niubee.runtime.ATLAS_N.to_f32()
     v.push(x); v.push(y)
     v.push(hw); v.push(hh)
     v.push(std.f32.sqrt(r)); v.push(std.f32.sqrt(g)); v.push(std.f32.sqrt(b))
-    v.push((tile % ATLAS_N).to_f32() * ts)
-    v.push((tile / ATLAS_N).to_f32() * ts)
+    v.push((tile % niubee.runtime.ATLAS_N).to_f32() * ts)
+    v.push((tile / niubee.runtime.ATLAS_N).to_f32() * ts)
 }
 
 /// Additive glow instances mirroring the m2 demo's light pass.
@@ -172,8 +132,8 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderTex
         let fv = try { std.num.parse_f64(v)? } catch { std.Malformed { .. } => -999.0f64 }
         if fv > -900.0f64 { niubee.host.NiubeeRenderLight.nh_set_gi(fv.to_f32()) }
     }
-    let atlas = synth_atlas()
-    if niubee.host.NiubeeRenderTex.nh_upload_atlas(atlas.view_of(), ATLAS_PX, ATLAS_PX) <= 0 {
+    let atlas = niubee.runtime.synth_atlas()
+    if niubee.host.NiubeeRenderTex.nh_upload_atlas(atlas.view_of(), niubee.runtime.ATLAS_PX, niubee.runtime.ATLAS_PX) <= 0 {
         say("win-demo: stage=atlas-failed\n")?
     }
     let tmp = std.sys.Env.var("TMPDIR") ?? "."
