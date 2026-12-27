@@ -1,41 +1,45 @@
 # Windows VM 测试清单（win-demo）
 
-> 供明天本机 Win 虚拟机就绪后自测用。目标版本 **v0.7.4**（v0.7.3 已标记废弃，实例管线格式错误会首帧崩溃）。
+> 供明天本机 Win 虚拟机就绪后自测用。win-demo 是引擎的 Windows GPU 演示：程序化关卡 + 追击敌人 + GI 光照 + 音效，固定步长确定性模拟。
 
 ## 0. 前置
-- [ ] 从 Release 下载 `NiubeeGame-win-v0.7.4.zip` 并解压到同一目录（`win-demo.exe` 必须和 `wgpu_native.dll` 同目录）。
+- [ ] 获取 Windows 包：从 GitHub Releases 下载最新的 `NiubeeGame-win-<版本>.zip`（或 main 分支 CI 每次推送构建的 artifact），解压到同一目录——`win-demo.exe` 必须和 `wgpu_native.dll` 同目录。
 - [ ] 建议从 PowerShell 运行以便看分阶段日志：`.\win-demo.exe`。
 - [ ] 若提示缺 DLL：装 [VC++ Redist](https://aka.ms/vs/17/release/vc_redist.x64.exe)（wgpu_native.dll 是 msvc 构建）。
 
 ## 1. 启动 / 存活
-- [ ] 窗口正常打开，标题栏**不出现「未响应」**。
+- [ ] 窗口正常打开（448×280，标题 "NiubeeGame win demo"），标题栏**不出现「未响应」**。
 - [ ] 终端依次打印 `stage=main-enter → init-begin → init-rc=1 → sfx-ready → begin-ok → first-submit-rc=0`，**无 panic / Validation Error / abort**。
+      （release 构建只保留这些 `say` 阶段日志；fps/tick 实时统计仅在 debug 构建输出。）
 - [ ] 进程不闪退，持续运行。
+- [ ] 若初始化失败，终端会打印**可操作提示**（常见：缺 wgpu_native.dll、GPU/驱动不兼容）——详见 README-win.md。
 
-## 2. 画面（本轮重点修复项）
-- [ ] **不再闪烁**（之前每帧 present 两张图导致闪）。
-- [ ] 场景实体可见：玩家（黄）、平台、orb 排、木箱、敌人。
-- [ ] GI 光晕正确叠加在黑底上（orb/玩家的加性 halo）。
-- [ ] 字形 HUD 正立可读（FPS / TICK / COLLECTED），不镜像、不拉丝。
+## 2. 画面
+- [ ] **不再闪烁**（历史问题：每帧 present 两张图导致闪）。
+- [ ] 场景实体可见：玩家（黄）、平台（灰）、orb、木箱、敌人（红=地面 / 紫=飞行）。
+- [ ] **GI 光晕**正确叠加在黑底上（orb / 玩家的加性 halo）。
+- [ ] **动画**：地面敌人的贴图帧在循环变化（固定步长驱动的 step_anims）。
+- 注：win-demo **没有屏幕内 HUD**；FPS / TICK / COLLECTED 仅终端输出（且 release 构建剥离）。
 
-## 3. 交互
-- [ ] ←/→ 移动玩家，**画面里的东西真的跟着动**（之前 stex 为空导致"不动"）。
-- [ ] SPACE 跳跃（含可变高度/土狼时间手感）。
-- [ ] 点击/拖动标题栏、调整大小——窗口**不卡死**（消息泵已派发全部消息）。
-- [ ] 缩放窗口后画面自适应（swapchain 重配置）。
+## 3. 交互（键盘）
+- [ ] ← / → 移动玩家，**画面里的东西真的跟着动**（历史问题：stex 为空导致"不动"）。
+- [ ] SPACE 跳跃（含可变高度 / 土狼时间手感）。
+- [ ] **音效**：跳跃、收集 orb 时各有音效播放。
+- [ ] **追击 AI**：靠近某地面敌人（约 120px 内且视线无遮挡）时它会转身追你；远离后恢复巡逻。
+- [ ] 点击 / 拖动标题栏、调整大小——窗口**不卡死**（消息泵派发全部消息）；缩放后画面自适应（swapchain 重配置）。
 - [ ] ESC 正常退出。
 
-## 4. 可选（有手柄再测）
-- [ ] XInput 手柄：左摇杆移动、A/B 跳。
-- [ ] 收集 orb 时震动（需支持双震动手柄；VM 里通常无手柄，可跳过）。
+## 4. 手柄（可选）
+- [ ] 当前 win-demo **输入仅键盘**；XInput 手柄读取与震动 API 已在宿主层（host_win.c）实现，但**尚未接入 demo 的输入**（后续小改动即可启用）。
+- [ ] 收集 orb 时 demo 会尝试手柄震动（`nh_rumble`）——需支持震动手柄；VM 里通常无手柄，可跳过。
 
 ## 5. 回归基线
-- [ ] mac 侧不受影响：`blood test` 34/34、m2-window 仍正常（本次只改 `host_win.c` + `win-demo`）。
+- [ ] mac 侧不受影响：`sh scripts/verify-all.sh` 应全过（blood test **135/135**、web CDP 21 项 + 压力 9 项、win-demo 编译）。
 
 ## 已知遗留（非阻塞）
 - own-window 脱离 pkg/ui（wgpu 顶点校验待查）。
 - composite 在 win 输出到 Srgb 交换链、mac 输出到离屏 BGRA8Unorm，gamma 观感可能略有差异——视觉调优项，非崩溃。
 
 ## 明天自测需要的信息
-- 如何访问/驱动该 Windows VM（RDP？截图通道？还是我在 mac 上通过某工具操作 VM 窗口）。
+- 如何访问 / 驱动该 Windows VM（RDP？截图通道？还是我在 mac 上通过某工具操作 VM 窗口）。
 - 若 VM 无 GPU 直通，D3D12 可能回退到 WARP（软件渲染），帧率低属预期，重点看功能正确性而非性能。
