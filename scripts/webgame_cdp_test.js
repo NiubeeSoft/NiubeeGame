@@ -188,6 +188,25 @@ async function main() {
     check("Space keydown sets jump=1", kJ.jump === 1, JSON.stringify(kJ));
     await key("Space", 32, "keyUp"); await sleep(120);
 
+    // 5b. On-screen button controls - the mobile-primary input path. The ◀ ▲ ▶
+    //     buttons share handlers for touchstart and mousedown, so driving them
+    //     with mouse events exercises the same code a phone tap uses. Each press
+    //     must flip the matching key state and each release must clear it.
+    const centerOf = async (id) => evaluate(`(() => { const el = document.getElementById('${id}'); el.scrollIntoView(); const r = el.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+    const pressBtn = async (id, keyName) => {
+      const c = await centerOf(id);
+      await send("Input.dispatchMouseEvent", { type: "mousePressed", x: c.x, y: c.y, button: "left", clickCount: 1 });
+      await sleep(140);
+      const during = await evaluate(`window.__niubee.keys.${keyName}`);
+      await send("Input.dispatchMouseEvent", { type: "mouseReleased", x: c.x, y: c.y, button: "left", clickCount: 1 });
+      await sleep(140);
+      const after = await evaluate(`window.__niubee.keys.${keyName}`);
+      check(`button ${id} press/release drives ${keyName}`, during === 1 && after === 0, `pressed=${during} released=${after}`);
+    };
+    await pressBtn("btn-right", "right");
+    await pressBtn("btn-left", "left");
+    await pressBtn("btn-jump", "jump");
+
     // 6. Input responsiveness (the per-tick-history fix): holding a direction
     //    collects orbs, and the gain PERSISTS after release. Under the old
     //    constant-input re-sim, releasing the key reset the trajectory to the

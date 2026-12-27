@@ -49,7 +49,7 @@ cd experiments/wasm-web && python3 -m http.server 8080   # then open http://loca
 
 Controls: ◀ ▲ ▶ buttons or ← → Space; ↻ loads a fresh random level. Collect orbs to clear the
 level and auto-advance. Verified end-to-end in headless Chromium (`node scripts/webgame_cdp_test.js`,
-21 checks) — see [docs/开发状态与测试指南.md](docs/开发状态与测试指南.md).
+24 checks) — see [docs/开发状态与测试指南.md](docs/开发状态与测试指南.md).
 
 ## Status
 
