@@ -53,3 +53,47 @@ pub fn fb_fill_rect(mut fb: Framebuffer, x: u64, y: u64, w: u64, h: u64, r: u8, 
         }
     }
 }
+
+/// Encode the framebuffer as a 24-bit uncompressed BMP (bottom-up rows, BGR,
+/// 4-byte row padding). BMP is universally readable (e.g. macOS `sips`), giving a
+/// dependency-free way to export a rendered frame for inspection or display.
+pub fn fb_to_bmp(fb: Framebuffer) -> Vec<u8> {
+    let w = fb.w
+    let h = fb.h
+    let row_bytes = w * 3u64
+    let pad = (4u64 - (row_bytes % 4u64)) % 4u64
+    let data_size = (row_bytes + pad) * h
+    let out = std.bytes.Bytes.new()
+    // BITMAPFILEHEADER (14 bytes).
+    out.push_byte(66u8)                              // 'B'
+    out.push_byte(77u8)                              // 'M'
+    out.push_u32_le((54u64 + data_size).to_u32())    // file size
+    out.push_u32_le(0u32)                            // reserved
+    out.push_u32_le(54u32)                           // pixel data offset
+    // BITMAPINFOHEADER (40 bytes).
+    out.push_u32_le(40u32)                           // header size
+    out.push_u32_le(w.to_u32())                      // width
+    out.push_u32_le(h.to_u32())                      // height (>0 => bottom-up)
+    out.push_u16_le(1u16)                            // planes
+    out.push_u16_le(24u16)                           // bits per pixel
+    out.push_u32_le(0u32)                            // compression (BI_RGB)
+    out.push_u32_le(data_size.to_u32())              // image size
+    out.push_u32_le(0u32)                            // x pixels per metre
+    out.push_u32_le(0u32)                            // y pixels per metre
+    out.push_u32_le(0u32)                            // colours used
+    out.push_u32_le(0u32)                            // important colours
+    // Pixel data: bottom-up rows, BGR order, each row padded to 4 bytes.
+    for row in 0..h {
+        let yy = h - 1u64 - row
+        for x in 0..w {
+            let i = fb_offset(w, x, yy)
+            out.push_byte(fb.px[i + 2u64])   // B
+            out.push_byte(fb.px[i + 1u64])   // G
+            out.push_byte(fb.px[i])          // R
+        }
+        for _ in 0..pad {
+            out.push_byte(0u8)
+        }
+    }
+    out.into_vec()
+}
