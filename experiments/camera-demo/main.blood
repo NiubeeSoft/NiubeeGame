@@ -1,0 +1,68 @@
+namespace camera.demo
+
+// Demonstrates the 2D camera/viewport capability end-to-end: builds a world wider
+// than the screen, then renders it through a camera at several positions to show
+// the viewport panning (scrolling) across the level with off-screen culling, plus
+// smooth camera_follow easing. Outputs BMP files for visual inspection. Headless
+// (no window) - the same software pixel path a browser canvas uses on mobile/web.
+
+fn render_through_camera(mut fb: niubee.runtime.Framebuffer, cam: niubee.runtime.Camera, w: niubee.runtime.World) {
+    niubee.runtime.fb_clear(mut fb, 16u8, 18u8, 28u8)
+    // Platforms (grey).
+    for i in 0..w.plat_n {
+        let r = w.plats[i]
+        niubee.runtime.fb_draw_rect_cam(mut fb, cam, r.x, r.y, r.w, r.h, 96u8, 104u8, 128u8)
+    }
+    // Entities: orbs pink, everything else red, each with a soft glow.
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if !e.alive { continue }
+        let (cr, cg, cb) = if e.kind == 0u64 { (242u8, 115u8, 140u8) } else { (242u8, 80u8, 80u8) }
+        niubee.runtime.fb_draw_rect_cam(mut fb, cam, e.x - e.hw, e.y - e.hh, e.hw * 2.0f32, e.hh * 2.0f32, cr, cg, cb)
+        niubee.runtime.fb_add_glow_cam(mut fb, cam, e.x, e.y, 16.0f32, cr, cg, cb)
+    }
+    // Player (yellow) with a warm aura.
+    let p = w.player
+    niubee.runtime.fb_draw_rect_cam(mut fb, cam, p.x - p.hw, p.y - p.hh, p.hw * 2.0f32, p.hh * 2.0f32, 232u8, 184u8, 64u8)
+    niubee.runtime.fb_add_glow_cam(mut fb, cam, p.x, p.y, 40.0f32, 255u8, 209u8, 115u8)
+}
+
+pub fn main() -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
+    // A world wider than the 448px viewport: ground spans x=-1000..2000, with
+    // platforms/orbs/enemies spread across x~150..800 so panning reveals new area.
+    let w = niubee.runtime.new_world()
+    niubee.runtime.add_ground(mut w, 250.0f32)
+    niubee.runtime.add_platform(mut w, niubee.runtime.Rect { x: 250.0f32, y: 180.0f32, w: 80.0f32, h: 16.0f32 })
+    niubee.runtime.add_platform(mut w, niubee.runtime.Rect { x: 480.0f32, y: 150.0f32, w: 80.0f32, h: 16.0f32 })
+    niubee.runtime.add_platform(mut w, niubee.runtime.Rect { x: 700.0f32, y: 185.0f32, w: 80.0f32, h: 16.0f32 })
+    niubee.runtime.spawn_ent(mut w, 200.0f32, 150.0f32, 0.0f32, 0.0f32)
+    niubee.runtime.spawn_ent(mut w, 320.0f32, 120.0f32, 0.0f32, 0.0f32)
+    niubee.runtime.spawn_ent(mut w, 470.0f32, 110.0f32, 0.0f32, 0.0f32)
+    niubee.runtime.spawn_ent(mut w, 620.0f32, 120.0f32, 0.0f32, 0.0f32)
+    niubee.runtime.spawn_ent(mut w, 770.0f32, 150.0f32, 0.0f32, 0.0f32)
+    niubee.runtime.spawn_enemy(mut w, 600.0f32, 240.0f32, 520.0f32, 760.0f32, 40.0f32)
+    niubee.runtime.spawn_player(mut w, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+
+    let fb = niubee.runtime.fb_new(448u64, 280u64)
+
+    // View 1: camera on the left (player + first orbs/platform).
+    let cam_left = niubee.runtime.camera_new(220.0f32, 160.0f32, 448.0f32, 280.0f32)
+    render_through_camera(mut fb, cam_left, w)
+    std.sys.Fs.write("/tmp/niubee_camera_scroll_left.bmp", niubee.runtime.fb_to_bmp(fb))?
+
+    // View 2: camera panned right (enemy + right-side orbs/platform) - same world,
+    // different viewport window, proving the scroll.
+    let cam_right = niubee.runtime.camera_new(640.0f32, 160.0f32, 448.0f32, 280.0f32)
+    render_through_camera(mut fb, cam_right, w)
+    std.sys.Fs.write("/tmp/niubee_camera_scroll_right.bmp", niubee.runtime.fb_to_bmp(fb))?
+
+    // View 3: smooth follow - ease the camera from the left toward a mid-world
+    // target over several steps (camera_follow), landing between the two views.
+    let cf = niubee.runtime.camera_new(220.0f32, 160.0f32, 448.0f32, 280.0f32)
+    for _ in 0..6u64 {
+        cf = niubee.runtime.camera_follow(cf, 470.0f32, 160.0f32, 70.0f32, 1000.0f32, 400.0f32)
+    }
+    render_through_camera(mut fb, cf, w)
+    std.sys.Fs.write("/tmp/niubee_camera_scroll_follow.bmp", niubee.runtime.fb_to_bmp(fb))?
+    0u8
+}
