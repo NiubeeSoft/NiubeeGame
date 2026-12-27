@@ -188,6 +188,35 @@ fn build_frame_into(w: niubee.runtime.World, prev: [f32], alpha: f32, mut out: V
     }
 }
 
+/// Instance-buffer variant of build_frame_into: 9 floats per quad
+/// (center xy, half xy, rgb, uv0 xy) instead of 48 — the GPU expands the
+/// unit quad per instance.
+fn build_inst_into(w: niubee.runtime.World, prev: [f32], alpha: f32, mut out: Vec<f32>) {
+    out.clear()
+    let p = w.player
+    let px = if prev[0] <= -900.0f32 { p.x } else { lerp(prev[0], p.x, alpha) }
+    let py = if prev[1] <= -900.0f32 { p.y } else { lerp(prev[1], p.y, alpha) }
+    push_inst(mut out, px, py, p.hw, p.hh, 0.91f32, 0.72f32, 0.25f32, 0u64)
+    for hue in 0..4u64 {
+        for i in 0..w.ent_n {
+            let e = w.ents[i]
+            if !e.alive || i % 4u64 != hue { continue }
+            let ox = if prev[2 + i * 2u64] <= -900.0f32 { e.x } else { lerp(prev[2 + i * 2u64], e.x, alpha) }
+            let oy = if prev[3 + i * 2u64] <= -900.0f32 { e.y } else { lerp(prev[3 + i * 2u64], e.y, alpha) }
+            push_inst(mut out, ox, oy, e.hw, e.hh, 0.95f32, 0.45f32, 0.55f32, 2u64 + hue)
+        }
+    }
+}
+
+fn push_inst(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, b: f32, tile: u64) {
+    let ts = 1.0f32 / ATLAS_N.to_f32()
+    v.push(x); v.push(y)
+    v.push(hw); v.push(hh)
+    v.push(std.f32.sqrt(r)); v.push(std.f32.sqrt(g)); v.push(std.f32.sqrt(b))
+    v.push((tile % ATLAS_N).to_f32() * ts)
+    v.push((tile / ATLAS_N).to_f32() * ts)
+}
+
 /// Captures current positions into `prev` (sentinel -999 for dead orbs).
 fn capture_prev(w: niubee.runtime.World, mut prev: Vec<f32>) {
     prev[0] = w.player.x
@@ -417,6 +446,22 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    // Headless builder benchmark: vertex-path vs instance-path CPU cost.
+    if std.sys.Env.var("NIUBEE_INST_BENCH") is .Some(_) {
+        let w = setup_world()
+        let prev = Vec.filled<f32>((2 + ORBS * 2u64) * 1u64, -999.0f32)
+        let outv = Vec.with_capacity<f32>((ORBS + 16u64) * 48u64)
+        let outi = Vec.with_capacity<f32>((ORBS + 16u64) * 9u64)
+        let n = 200_000u64
+        let t0 = std.perf.now_ns()
+        for _ in 0..n { build_frame_into(w, prev.view_of(), 0.5f32, mut outv) }
+        let tv = std.perf.now_ns() - t0
+        let t1 = std.perf.now_ns()
+        for _ in 0..n { build_inst_into(w, prev.view_of(), 0.5f32, mut outi) }
+        let ti = std.perf.now_ns() - t1
+        dbg("inst_bench: vert=${tv / n} ns/frame inst=${ti / n} ns/frame (${n} frames)")
+        return 0u8
+    }
     // Headless vertex-build benchmark: NIUBEE_VERT_BENCH=1 ./m2-demo
     if std.sys.Env.var("NIUBEE_VERT_BENCH") is .Some(_) {
         let w = setup_world()
