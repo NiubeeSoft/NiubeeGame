@@ -56,6 +56,8 @@ const DEAD_Y: f32 = -999.0f32
     render_alpha: f32
     last_collected: u64
     want_jump_sfx: bool
+    ups_try: u64
+    ups_ok: u64
 }
 
 fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, b: f32) {
@@ -275,7 +277,7 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host
     let jump_path = write_sfx("niubee_jump.wav", synth_blip(300.0f32, 620.0f32, 90u64, true))?
     let collect_path = write_sfx("niubee_collect.wav", synth_blip(880.0f32, 1320.0f32, 70u64, false))?
     let world = setup_world()
-    let st0 = State { snap: Snap { px: 0.0f32, py: 0.0f32, phw: 0.0f32, phh: 0.0f32, plats: [niubee.runtime.RECT_ZERO; 8], plat_n: 0u64 }, tick: 0u64, collected: 0u64, ent_n: 0u64, fps: 0u64, frames: 0u64, win_ns: now0, render_ns: 0u64, render_frames: 0u64, panel_hz, pres_sum_ns: 0u64, pres_cnt: 0u64, pres_min_ns: 0u64, pres_max_ns: 0u64, last_pres_ns: 0u64, delta_ms: 0u64, hold_left_ns: 0u64, hold_right_ns: 0u64, press_jump: false, host_ok, seq: 0u64, render_alpha: 1.0f32, last_collected: 0u64, want_jump_sfx: false }
+    let st0 = State { snap: Snap { px: 0.0f32, py: 0.0f32, phw: 0.0f32, phh: 0.0f32, plats: [niubee.runtime.RECT_ZERO; 8], plat_n: 0u64 }, tick: 0u64, collected: 0u64, ent_n: 0u64, fps: 0u64, frames: 0u64, win_ns: now0, render_ns: 0u64, render_frames: 0u64, panel_hz, pres_sum_ns: 0u64, pres_cnt: 0u64, pres_min_ns: 0u64, pres_max_ns: 0u64, last_pres_ns: 0u64, delta_ms: 0u64, hold_left_ns: 0u64, hold_right_ns: 0u64, press_jump: false, host_ok, seq: 0u64, render_alpha: 1.0f32, last_collected: 0u64, want_jump_sfx: false, ups_try: 0u64, ups_ok: 0u64 }
     let st = st0
     sync_snap(mut st, world)
     let prev_buf = Vec.filled<f32>((2 + ORBS * 2u64) * 1u64, -999.0f32)
@@ -296,12 +298,14 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host
             let t0 = std.perf.now_ns()
             let rc = niubee.host.NiubeeHost.nh_draw_offscreen(verts.view_of(), verts.len())
             let t1 = std.perf.now_ns()
+            st.ups_try += 1u64
             if rc == 0 {
                 st.render_ns += t1 - t0
                 st.render_frames += 1u64
                 let span = niubee.host.NiubeeHost.nh_pixel_bytes()
                 niubee.host.NiubeeHost.nh_copy_pixels(mut px.view_of_mut())
-                sh.upload_external(ui.ExternalSlot { raw: SLOT_RAW }, px.view_of(), CW, CH, ui.PixelOrder.Bgra8)
+                let up = sh.upload_external(ui.ExternalSlot { raw: SLOT_RAW }, px.view_of(), CW, CH, ui.PixelOrder.Bgra8)
+                if up { st.ups_ok += 1u64 }
             }
         }
         if open {
@@ -357,7 +361,7 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host
                     if st.pres_cnt > 0u64 {
                         st.delta_ms = (st.pres_sum_ns / st.pres_cnt) / 1_000_000u64
                         let ravg = if st.render_frames > 0u64 { (st.render_ns / st.render_frames) / 1_000_000u64 } else { 0u64 }
-                        dbg("m2b stats: fps=${st.fps} panel=${st.panel_hz}Hz avg_delta=${st.delta_ms}ms render_avg=${ravg}ms")
+                        dbg("m2b stats: fps=${st.fps} panel=${st.panel_hz}Hz avg_delta=${st.delta_ms}ms render_avg=${ravg}ms up=${st.ups_ok}/${st.ups_try}")
                         st.pres_sum_ns = 0u64
                         st.pres_cnt = 0u64
                         st.pres_min_ns = 0u64
