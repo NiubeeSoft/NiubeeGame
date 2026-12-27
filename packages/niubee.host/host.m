@@ -40,6 +40,9 @@ typedef struct {
     WGPUBindGroupLayout bgl;
     WGPUPipelineLayout playout;
     WGPUBindGroup ubg;
+    WGPUTexture atex;
+    WGPUTextureView aview;
+    WGPUSampler asamp;
     WGPUBuffer uniform;
     WGPUBuffer vbuf[2];
     int vb_done[2];
@@ -130,17 +133,20 @@ static void on_device(WGPURequestDeviceStatus st, WGPUDevice d, WGPUStringView m
 }
 
 static const char kWgsl[] =
-    "struct VsOut { @builtin(position) pos: vec4f, @location(0) color: vec4f };\n"
+    "struct VsOut { @builtin(position) pos: vec4f, @location(0) color: vec4f, @location(1) uv: vec2f };\n"
     "struct Res { res: vec2f };\n"
     "@group(0) @binding(0) var<uniform> res: Res;\n"
-    "@vertex fn vs(@location(0) p: vec2f, @location(1) c: vec4f) -> VsOut {\n"
+    "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(2) var samp: sampler;\n"
+    "@vertex fn vs(@location(0) p: vec2f, @location(1) c: vec4f, @location(2) uv: vec2f) -> VsOut {\n"
     "  var o: VsOut;\n"
     "  let ndc = vec2f(p.x / res.res.x * 2.0 - 1.0, 1.0 - p.y / res.res.y * 2.0);\n"
     "  o.pos = vec4f(ndc, 0.0, 1.0);\n"
     "  o.color = c;\n"
+    "  o.uv = uv;\n"
     "  return o;\n"
     "}\n"
-    "@fragment fn fs(i: VsOut) -> @location(0) vec4f { return i.color; }\n";
+    "@fragment fn fs(i: VsOut) -> @location(0) vec4f { return textureSample(tex, samp, i.uv) * i.color; }\n";
 
 int nh_init(int w, int h, const char *title) {
     if (g_ctx.ready) return 1;
@@ -264,7 +270,7 @@ int nh_init(int w, int h, const char *title) {
         WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
         vbl.arrayStride = 24;
         vbl.stepMode = WGPUVertexStepMode_Vertex;
-        vbl.attributeCount = 2;
+        vbl.attributeCount = 3;
         vbl.attributes = attrs;
         vstate.bufferCount = 1;
         vstate.buffers = &vbl;
@@ -401,7 +407,7 @@ int nh_init_offscreen(int w, int h) {
     bdesc.size = 16;
     bdesc.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g_ctx.uniform = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
-    bdesc.size = (uint64_t)NH_MAX_QUADS_VERTS * 6 * sizeof(float);
+    bdesc.size = (uint64_t)NH_MAX_QUADS_VERTS * 8 * sizeof(float);
     bdesc.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
     g_ctx.vbuf[0] = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
     g_ctx.vbuf[1] = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
@@ -411,29 +417,21 @@ int nh_init_offscreen(int w, int h) {
     float res[4] = { (float)w, (float)h, 0, 0 };
     wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uniform, 0, res, 16);
 
-    WGPUBindGroupLayoutEntry entry = WGPU_BIND_GROUP_LAYOUT_ENTRY_INIT;
-    entry.binding = 0;
-    entry.visibility = WGPUShaderStage_Vertex;
-    entry.buffer.type = WGPUBufferBindingType_Uniform;
-    entry.buffer.minBindingSize = 16;
+    WGPUBindGroupLayoutEntry entries[3];
+    entries[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform, .minBindingSize = 16 } };
+    entries[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    entries[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
     WGPUBindGroupLayoutDescriptor bgld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bgld.entries = &entry;
-    bgld.entryCount = 1;
+    bgld.entries = entries;
+    bgld.entryCount = 3;
     g_ctx.bgl = wgpuDeviceCreateBindGroupLayout(g_ctx.device, &bgld);
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     pld.bindGroupLayouts = &g_ctx.bgl;
     pld.bindGroupLayoutCount = 1;
     g_ctx.playout = wgpuDeviceCreatePipelineLayout(g_ctx.device, &pld);
-    WGPUBindGroupEntry be = WGPU_BIND_GROUP_ENTRY_INIT;
-    be.binding = 0;
-    be.buffer = g_ctx.uniform;
-    be.offset = 0;
-    be.size = 16;
-    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_ctx.bgl;
-    bgd.entries = &be;
-    bgd.entryCount = 1;
-    g_ctx.ubg = wgpuDeviceCreateBindGroup(g_ctx.device, &bgd);
 
     WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
     wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
@@ -442,13 +440,14 @@ int nh_init_offscreen(int w, int h) {
     smd.nextInChain = (WGPUChainedStruct *)&wsl;
     WGPUShaderModule mod = wgpuDeviceCreateShaderModule(g_ctx.device, &smd);
     if (mod == NULL) return 0;
-    WGPUVertexAttribute attrs[2];
+    WGPUVertexAttribute attrs[3];
     attrs[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 0 };
     attrs[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x4, .offset = 8, .shaderLocation = 1 };
+    attrs[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
     WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-    vbl.arrayStride = 24;
+    vbl.arrayStride = 32;
     vbl.stepMode = WGPUVertexStepMode_Vertex;
-    vbl.attributeCount = 2;
+    vbl.attributeCount = 3;
     vbl.attributes = attrs;
     WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
     vstate.module = mod;
@@ -497,8 +496,8 @@ int nh_init_offscreen(int w, int h) {
 /// and blocks until the readback buffer holds the result.
 int nh_draw_offscreen(const float *verts, uint64_t n) {
     if (!g_ctx.ready || n == 0 || g_px == NULL) return 1;
-    uint64_t bytes = n * 6 * sizeof(float);
-    if (bytes > (uint64_t)NH_MAX_QUADS_VERTS * 6 * sizeof(float)) return 1;
+    uint64_t bytes = n * 8 * sizeof(float);
+    if (bytes > (uint64_t)NH_MAX_QUADS_VERTS * 8 * sizeof(float)) return 1;
     uint32_t vi = nh_pick_vbuf();
     wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.vbuf[vi], 0, verts, (size_t)bytes);
     WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
@@ -585,6 +584,58 @@ int nh_play(const char *path) {
         [snd play];
         return 1;
     }
+}
+
+
+/// Uploads an RGBA8 atlas texture and (re)binds group 0 with tex+sampler.
+int nh_upload_atlas(const uint8_t *px, uint32_t w, uint32_t h) {
+    if (!g_ctx.ready || px == NULL || w == 0 || h == 0) return 0;
+    WGPUTextureDescriptor tdesc = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    tdesc.size = (WGPUExtent3D){ .width = w, .height = h, .depthOrArrayLayers = 1 };
+    tdesc.format = WGPUTextureFormat_RGBA8Unorm;
+    tdesc.usage = WGPUTextureUsage_CopyDst | WGPUTextureUsage_TextureBinding;
+    WGPUTexture tex = wgpuDeviceCreateTexture(g_ctx.device, &tdesc);
+    if (tex == NULL) return 0;
+    WGPUBufferDescriptor bdesc = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bdesc.size = (uint64_t)w * h * 4;
+    bdesc.usage = WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+    WGPUBuffer buf = wgpuDeviceCreateBuffer(g_ctx.device, &bdesc);
+    if (buf == NULL) { wgpuTextureRelease(tex); return 0; }
+    wgpuQueueWriteBuffer(g_ctx.queue, buf, 0, px, (size_t)(w * h * 4));
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_ctx.device, &ced);
+    WGPUTexelCopyBufferInfo src = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    src.buffer = buf;
+    src.layout.bytesPerRow = w * 4;
+    src.layout.rowsPerImage = h;
+    WGPUTexelCopyTextureInfo dst = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    dst.texture = tex;
+    WGPUExtent3D extent = { .width = w, .height = h, .depthOrArrayLayers = 1 };
+    wgpuCommandEncoderCopyBufferToTexture(enc, &src, &dst, &extent);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(g_ctx.queue, 1, &cmd);
+    wgpuDevicePoll(g_ctx.device, true, NULL);
+    g_ctx.atex = tex;
+    g_ctx.aview = wgpuTextureCreateView(tex, NULL);
+    WGPUSamplerDescriptor sdesc = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    sdesc.minFilter = WGPUFilterMode_Linear;
+    sdesc.magFilter = WGPUFilterMode_Linear;
+    g_ctx.asamp = wgpuDeviceCreateSampler(g_ctx.device, &sdesc);
+    WGPUBindGroupEntry e0 = WGPU_BIND_GROUP_ENTRY_INIT;
+    e0.binding = 0; e0.buffer = g_ctx.uniform; e0.offset = 0; e0.size = 16;
+    WGPUBindGroupEntry e1 = WGPU_BIND_GROUP_ENTRY_INIT;
+    e1.binding = 1; e1.textureView = g_ctx.aview;
+    WGPUBindGroupEntry e2 = WGPU_BIND_GROUP_ENTRY_INIT;
+    e2.binding = 2; e2.sampler = g_ctx.asamp;
+    WGPUBindGroupEntry entries[3] = { e0, e1, e2 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_ctx.bgl;
+    bgd.entries = entries;
+    bgd.entryCount = 3;
+    g_ctx.ubg = wgpuDeviceCreateBindGroup(g_ctx.device, &bgd);
+    wgpuBufferRelease(buf);
+    return g_ctx.ubg != NULL ? 1 : 0;
 }
 
 uint32_t nh_keys(void) { return g_ctx.keys; }

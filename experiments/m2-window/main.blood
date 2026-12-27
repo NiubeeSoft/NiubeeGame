@@ -60,21 +60,26 @@ const DEAD_Y: f32 = -999.0f32
     ups_ok: u64
 }
 
-fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, b: f32) {
+fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, b: f32, tile: u64) {
     // The host expects sRGB bytes; sqrt approximates the sRGB encode curve.
     let re = std.f32.sqrt(r)
     let ge = std.f32.sqrt(g)
     let be = std.f32.sqrt(b)
+    let ts = 1.0f32 / ATLAS_N.to_f32()
+    let u0 = (tile % ATLAS_N).to_f32() * ts
+    let v0 = (tile / ATLAS_N).to_f32() * ts
+    let u1 = u0 + ts
+    let v1 = v0 + ts
     let tl = ui.canvas.Pt.new(x - hw, y - hh)
     let tr = ui.canvas.Pt.new(x + hw, y - hh)
     let br = ui.canvas.Pt.new(x + hw, y + hh)
     let bl = ui.canvas.Pt.new(x - hw, y + hh)
-    v.push(tl.x); v.push(tl.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
-    v.push(tr.x); v.push(tr.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
-    v.push(br.x); v.push(br.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
-    v.push(tl.x); v.push(tl.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
-    v.push(br.x); v.push(br.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
-    v.push(bl.x); v.push(bl.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
+    v.push(tl.x); v.push(tl.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32); v.push(u0); v.push(v0)
+    v.push(tr.x); v.push(tr.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32); v.push(u1); v.push(v0)
+    v.push(br.x); v.push(br.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32); v.push(u1); v.push(v1)
+    v.push(tl.x); v.push(tl.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32); v.push(u0); v.push(v0)
+    v.push(br.x); v.push(br.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32); v.push(u1); v.push(v1)
+    v.push(bl.x); v.push(bl.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32); v.push(u0); v.push(v1)
 }
 
 /// Linear interpolation for render-side smoothing: the simulation runs at a
@@ -83,6 +88,34 @@ fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, 
 fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
 
 const SFX_SR: u32 = 22050u32
+
+/// Texture atlas: 8x8 tiles of 32px = 256x256 RGBA8. Tile ids:
+/// 0 player, 1 platform, 2..5 orb hues; unused tiles stay transparent.
+const ATLAS_TILE: u64 = 32u64
+const ATLAS_N: u64 = 8u64
+const ATLAS_PX: i32 = 256
+
+fn tile_color(tile: u64) -> (u8, u8, u8, u8) {
+    if tile == 0u64 { return (232u8, 184u8, 64u8, 255u8) }
+    if tile == 1u64 { return (96u8, 104u8, 128u8, 255u8) }
+    if tile == 2u64 { return (242u8, 115u8, 140u8, 255u8) }
+    if tile == 3u64 { return (89u8, 191u8, 242u8, 255u8) }
+    if tile == 4u64 { return (140u8, 216u8, 115u8, 255u8) }
+    if tile == 5u64 { return (229u8, 140u8, 242u8, 255u8) }
+    (0u8, 0u8, 0u8, 0u8)
+}
+
+fn synth_atlas() -> Vec<u8> {
+    let px = std.bytes.Bytes.new()
+    for y in 0..ATLAS_PX {
+        for x in 0..ATLAS_PX {
+            let tile = (y.to_u64() / ATLAS_TILE) * ATLAS_N + (x.to_u64() / ATLAS_TILE)
+            let (r, g, b, a) = tile_color(tile)
+            px.push_byte(r); px.push_byte(g); px.push_byte(b); px.push_byte(a)
+        }
+    }
+    px.into_vec()
+}
 
 /// Synthesizes a mono 16-bit PCM blip and wraps it in a RIFF/WAVE container.
 /// `f0`->`f1` linear sweep in Hz; `square` picks chip-style sign(sin) tone.
@@ -138,12 +171,12 @@ fn build_frame_into(w: niubee.runtime.World, prev: [f32], alpha: f32, mut out: V
     out.clear()
     for i in 0..w.plat_n {
         let r = w.plats[i]
-        push_quad(mut out, r.x + r.w / 2.0f32, r.y + r.h / 2.0f32, r.w / 2.0f32, r.h / 2.0f32, 0.38f32, 0.41f32, 0.50f32)
+        push_quad(mut out, r.x + r.w / 2.0f32, r.y + r.h / 2.0f32, r.w / 2.0f32, r.h / 2.0f32, 0.38f32, 0.41f32, 0.50f32, 1u64)
     }
     let p = w.player
     let px = if prev[0] <= -900.0f32 { p.x } else { lerp(prev[0], p.x, alpha) }
     let py = if prev[1] <= -900.0f32 { p.y } else { lerp(prev[1], p.y, alpha) }
-    push_quad(mut out, px, py, p.hw, p.hh, 0.91f32, 0.72f32, 0.25f32)
+    push_quad(mut out, px, py, p.hw, p.hh, 0.91f32, 0.72f32, 0.25f32, 0u64)
     for hue in 0..4u64 {
         for i in 0..w.ent_n {
             let e = w.ents[i]
@@ -167,11 +200,11 @@ fn capture_prev(w: niubee.runtime.World, mut prev: Vec<f32>) {
 }
 
 fn push_ent(mut v: Vec<f32>, i: u64, x: f32, y: f32, hw: f32, hh: f32) {
-    let hue = i % 4u64
+    let hue = 2u64 + i % 4u64
     let r = if hue == 0u64 { 0.95f32 } else { if hue == 1u64 { 0.35f32 } else { if hue == 2u64 { 0.55f32 } else { 0.90f32 } } }
     let g = if hue == 0u64 { 0.45f32 } else { if hue == 1u64 { 0.75f32 } else { if hue == 2u64 { 0.85f32 } else { 0.55f32 } } }
     let b = if hue == 0u64 { 0.55f32 } else { if hue == 1u64 { 0.95f32 } else { if hue == 2u64 { 0.45f32 } else { 0.95f32 } } }
-    push_quad(mut v, x, y, hw, hh, r, g, b)
+    push_quad(mut v, x, y, hw, hh, r, g, b, hue)
 }
 
 fn setup_world() -> niubee.runtime.World {
@@ -265,7 +298,7 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
     move cmds
 }
 
-fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host.NiubeeSfx, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host.NiubeeSfx, niubee.host.NiubeeRenderTex, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     let host_ok = niubee.host.NiubeeHost.nh_init_offscreen(448, 280) > 0
     let sh = ui.Window.open(472.0, 352.0, "NiubeeGame M2b Window Demo", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
@@ -274,6 +307,9 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host
     let text = ui.OutlineText { advance: 8.5 }
     let now0 = std.perf.now_ns()
     let panel_hz = niubee.host.NiubeeHost.nh_display_hz().to_u64()
+    let atlas = synth_atlas()
+    let tex_ok = niubee.host.NiubeeRenderTex.nh_upload_atlas(atlas.view_of(), ATLAS_PX, ATLAS_PX) > 0
+    if !tex_ok { dbg("m2b: atlas upload failed") }
     let jump_path = write_sfx("niubee_jump.wav", synth_blip(300.0f32, 620.0f32, 90u64, true))?
     let collect_path = write_sfx("niubee_collect.wav", synth_blip(880.0f32, 1320.0f32, 70u64, false))?
     let world = setup_world()
@@ -281,7 +317,7 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host
     let st = st0
     sync_snap(mut st, world)
     let prev_buf = Vec.filled<f32>((2 + ORBS * 2u64) * 1u64, -999.0f32)
-    let verts = Vec.with_capacity<f32>((ORBS + 16u64) * 36u64)
+    let verts = Vec.with_capacity<f32>((ORBS + 16u64) * 48u64)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let px = Vec.filled<u8>(CW * CH * 4u64, 0u8)
     let acc_ns = 0u64
@@ -296,7 +332,7 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost, niubee.host
         if open && st.host_ok {
             build_frame_into(world, prev_buf.view_of(), st.render_alpha, mut verts)
             let t0 = std.perf.now_ns()
-            let rc = niubee.host.NiubeeHost.nh_draw_offscreen(verts.view_of(), verts.len())
+            let rc = niubee.host.NiubeeHost.nh_draw_offscreen(verts.view_of(), verts.len() / 8u64)
             let t1 = std.perf.now_ns()
             st.ups_try += 1u64
             if rc == 0 {
@@ -385,7 +421,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } 
     if std.sys.Env.var("NIUBEE_VERT_BENCH") is .Some(_) {
         let w = setup_world()
         let prev = Vec.filled<f32>((2 + ORBS * 2u64) * 1u64, -999.0f32)
-        let out = Vec.with_capacity<f32>((ORBS + 16u64) * 36u64)
+        let out = Vec.with_capacity<f32>((ORBS + 16u64) * 48u64)
         let n = 200_000u64
         let t0 = std.perf.now_ns()
         for _ in 0..n {
@@ -398,7 +434,9 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } 
     provide { ui.WindowHost } {
         provide { niubee.host.NiubeeHost } {
             provide { niubee.host.NiubeeSfx } {
-                run_window()?
+                provide { niubee.host.NiubeeRenderTex } {
+                    run_window()?
+                }
             }
         }
     }

@@ -10,40 +10,71 @@ const K_LEFT: u32 = 1u32
 const K_RIGHT: u32 = 2u32
 const K_JUMP: u32 = 4u32
 
-fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, b: f32) {
+const ATLAS_TILE: u64 = 32u64
+const ATLAS_N: u64 = 8u64
+const ATLAS_PX: i32 = 256
+
+fn tile_color(tile: u64) -> (u8, u8, u8, u8) {
+    if tile == 0u64 { return (232u8, 184u8, 64u8, 255u8) }
+    if tile == 1u64 { return (96u8, 104u8, 128u8, 255u8) }
+    if tile == 2u64 { return (242u8, 115u8, 140u8, 255u8) }
+    if tile == 3u64 { return (89u8, 191u8, 242u8, 255u8) }
+    if tile == 4u64 { return (140u8, 216u8, 115u8, 255u8) }
+    if tile == 5u64 { return (229u8, 140u8, 242u8, 255u8) }
+    (0u8, 0u8, 0u8, 0u8)
+}
+
+fn synth_atlas() -> Vec<u8> {
+    let px = std.bytes.Bytes.new()
+    for y in 0..ATLAS_PX {
+        for x in 0..ATLAS_PX {
+            let tile = (y.to_u64() / ATLAS_TILE) * ATLAS_N + (x.to_u64() / ATLAS_TILE)
+            let (r, g, b, a) = tile_color(tile)
+            px.push_byte(r); px.push_byte(g); px.push_byte(b); px.push_byte(a)
+        }
+    }
+    px.into_vec()
+}
+
+fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, b: f32, tile: u64) {
     let re = std.f32.sqrt(r)
     let ge = std.f32.sqrt(g)
     let be = std.f32.sqrt(b)
+    let ts = 1.0f32 / ATLAS_N.to_f32()
+    let u0 = (tile % ATLAS_N).to_f32() * ts
+    let v0 = (tile / ATLAS_N).to_f32() * ts
+    let u1 = u0 + ts
+    let v1 = v0 + ts
     let tlx = x - hw
     let tly = y - hh
     let trx = x + hw
     let brx = x + hw
     let bry = y + hh
     let blx = x - hw
-    v.push(tlx); v.push(tly); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
-    v.push(trx); v.push(tly); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
-    v.push(brx); v.push(bry); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
-    v.push(tlx); v.push(tly); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
-    v.push(brx); v.push(bry); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
-    v.push(blx); v.push(bry); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
+    v.push(tlx); v.push(tly); v.push(re); v.push(ge); v.push(be); v.push(1.0f32); v.push(u0); v.push(v0)
+    v.push(trx); v.push(tly); v.push(re); v.push(ge); v.push(be); v.push(1.0f32); v.push(u1); v.push(v0)
+    v.push(brx); v.push(bry); v.push(re); v.push(ge); v.push(be); v.push(1.0f32); v.push(u1); v.push(v1)
+    v.push(tlx); v.push(tly); v.push(re); v.push(ge); v.push(be); v.push(1.0f32); v.push(u0); v.push(v0)
+    v.push(brx); v.push(bry); v.push(re); v.push(ge); v.push(be); v.push(1.0f32); v.push(u1); v.push(v1)
+    v.push(blx); v.push(bry); v.push(re); v.push(ge); v.push(be); v.push(1.0f32); v.push(u0); v.push(v1)
 }
 
 fn build_frame(w: niubee.runtime.World) -> Vec<f32> {
-    let v = Vec.with_capacity<f32>((ORBS + 16u64) * 36u64)
+    let v = Vec.with_capacity<f32>((ORBS + 16u64) * 48u64)
     for i in 0..w.plat_n {
         let r = w.plats[i]
-        push_quad(mut v, r.x + r.w / 2.0f32, r.y + r.h / 2.0f32, r.w / 2.0f32, r.h / 2.0f32, 0.38f32, 0.41f32, 0.50f32)
+        push_quad(mut v, r.x + r.w / 2.0f32, r.y + r.h / 2.0f32, r.w / 2.0f32, r.h / 2.0f32, 0.38f32, 0.41f32, 0.50f32, 1u64)
     }
     let p = w.player
-    push_quad(mut v, p.x, p.y, p.hw, p.hh, 0.91f32, 0.72f32, 0.25f32)
+    push_quad(mut v, p.x, p.y, p.hw, p.hh, 0.91f32, 0.72f32, 0.25f32, 0u64)
     for i in 0..w.ent_n {
         let e = w.ents[i]
         if !e.alive { continue }
-        let hue = i % 4u64
+        let hue = 2u64 + i % 4u64
         let r = if hue == 0u64 { 0.95f32 } else { if hue == 1u64 { 0.35f32 } else { if hue == 2u64 { 0.55f32 } else { 0.90f32 } } }
         let g = if hue == 0u64 { 0.45f32 } else { if hue == 1u64 { 0.75f32 } else { if hue == 2u64 { 0.85f32 } else { 0.55f32 } } }
         let b = if hue == 0u64 { 0.55f32 } else { if hue == 1u64 { 0.95f32 } else { if hue == 2u64 { 0.45f32 } else { 0.95f32 } } }
-        push_quad(mut v, e.x, e.y, e.hw, e.hh, r, g, b)
+        push_quad(mut v, e.x, e.y, e.hw, e.hh, r, g, b, hue)
     }
     v
 }
@@ -70,7 +101,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(bytes.view_of())?
 }
 
-fn run() -> u8 needs { niubee.host.NiubeeWindowHost, std.sys.Stdio } fails { std.sys.IoError } {
+fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderTex, std.sys.Stdio } fails { std.sys.IoError } {
     say("win-demo: stage=main-enter\n")?
     say("win-demo: stage=init-begin\n")?
     let rc = niubee.host.NiubeeWindowHost.nh_init(448, 280, c"NiubeeGame win demo")
@@ -80,6 +111,10 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, std.sys.Stdio } fails { std
     buf.push_str("\n")
     say(buf.to_str() ?? "?")?
     if rc <= 0 { say("win-demo: stage=init-failed\n")?; return 2u8 }
+    let atlas = synth_atlas()
+    if niubee.host.NiubeeRenderTex.nh_upload_atlas(atlas.view_of(), ATLAS_PX, ATLAS_PX) <= 0 {
+        say("win-demo: stage=atlas-failed\n")?
+    }
     let world = setup_world()
     let now0 = std.perf.now_ns()
     let acc_ns = 0u64
@@ -109,7 +144,7 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, std.sys.Stdio } fails { std
             steps += 1u64
         }
         let verts = build_frame(w)
-        let src = niubee.host.NiubeeWindowHost.nh_submit_quads(verts.view_of(), verts.len())
+        let src = niubee.host.NiubeeWindowHost.nh_submit_quads(verts.view_of(), verts.len() / 8u64)
         if st_first { st_first = false; say("win-demo: stage=first-submit-rc=")?; say(if src == 0 { "0\n" } else { "1\n" })? }
         frames += 1u64
         let elapsed = now - win_ns
@@ -127,6 +162,8 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, std.sys.Stdio } fails { std
 
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     provide { niubee.host.NiubeeWindowHost } {
-        run()?
+        provide { niubee.host.NiubeeRenderTex } {
+            run()?
+        }
     }
 }
