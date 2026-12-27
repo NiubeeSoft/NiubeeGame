@@ -1,0 +1,46 @@
+namespace niubee.runtime
+
+test "scene: json encode/decode round-trips a scene" {
+    let plats = Vec.new<ScenePlat>()
+    plats.push(ScenePlat { x: 300.0f32, y: 170.0f32, w: 120.0f32, h: 14.0f32 })
+    let ents = Vec.new<SceneEnt>()
+    ents.push(SceneEnt { kind: 0u64, x: 40.0f32, y: 30.0f32, vx: 10.0f32, vy: -20.0f32, hw: 6.0f32, hh: 6.0f32, fly: false })
+    let s = Scene { player_x: 80.0f32, player_y: 200.0f32, player_hw: 12.0f32, player_hh: 12.0f32, plats: plats, ents: ents }
+    let txt = scene_save(s)
+    let s2 = scene_load(txt)?
+    assert s2.player_x == 80.0f32
+    assert s2.player_y == 200.0f32
+    assert s2.plats.len() == 1u64
+    assert s2.plats[0].x == 300.0f32
+    assert s2.plats[0].w == 120.0f32
+    assert s2.ents.len() == 1u64
+    assert s2.ents[0].kind == 0u64
+    assert s2.ents[0].vx == 10.0f32
+    assert s2.ents[0].vy == -20.0f32
+}
+
+test "scene: world -> scene -> world preserves layout" {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 80.0f32, 200.0f32, 12.0f32, 12.0f32)
+    add_platform(mut w, Rect { x: 300.0f32, y: 170.0f32, w: 120.0f32, h: 14.0f32 })
+    spawn_ent(mut w, 40.0f32, 30.0f32, 10.0f32, -20.0f32)
+    spawn_crate(mut w, 60.0f32, 190.0f32, 10.0f32, 10.0f32)
+    let s = world_to_scene(w)
+    let txt = scene_save(s)
+    let s2 = scene_load(txt)?
+    let w2 = scene_to_world(s2)
+    assert w2.player.x == 80.0f32
+    assert w2.player.y == 200.0f32
+    assert w2.plat_n == 2u64
+    assert w2.ent_n == 2u64
+    // orb (entity 0): kind + velocity preserved through JSON
+    assert w2.ents[0].kind == 0u64
+    assert w2.ents[0].x == 40.0f32
+    assert w2.ents[0].vx == 10.0f32
+    assert w2.ents[0].vy == -20.0f32
+    // crate (entity 1): kind + size preserved
+    assert w2.ents[1].kind == 3u64
+    assert w2.ents[1].hw == 10.0f32
+    assert w2.ents[1].hh == 10.0f32
+}

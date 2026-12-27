@@ -1,0 +1,101 @@
+namespace niubee.runtime
+
+// Minimal asset pipeline: a declarative, text-serialisable Scene that bridges
+// to the ECS World. Levels-as-data fits the engine's data-driven positioning,
+// and because it is pure data + std.json it is platform-agnostic (works on
+// desktop, WASM/mobile, and in headless CI) and deterministic.
+//
+// Format is JSON via @derive(std.Json): human-editable, tool-friendly, and
+// round-trips losslessly for the scalar/Vec fields used here.
+
+/// A platform rectangle (the ground is just a wide platform).
+@derive(std.Json) pub struct ScenePlat {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// An entity spec. `kind` matches the ECS entity kind (0 orb, 1 enemy, 2 pad,
+/// 3 crate); `fly` marks a flying enemy. vx/vy/hw/hh come straight from the
+/// entity so orbs/crates/pads round-trip exactly. (Enemy patrol bounds/speed
+/// are not yet part of the scene — they reload at defaults; see docs.)
+@derive(std.Json) pub struct SceneEnt {
+    pub kind: u64
+    pub x: f32
+    pub y: f32
+    pub vx: f32
+    pub vy: f32
+    pub hw: f32
+    pub hh: f32
+    pub fly: bool
+}
+
+/// A whole level: player spawn + platforms + entities.
+@derive(std.Json) pub struct Scene {
+    pub player_x: f32
+    pub player_y: f32
+    pub player_hw: f32
+    pub player_hh: f32
+    pub plats: Vec<ScenePlat>
+    pub ents: Vec<SceneEnt>
+}
+
+/// Extract a Scene from a live World (captures authored layout, not transient
+/// physics state such as sleep counters or animation cursors).
+pub fn world_to_scene(w: World) -> Scene {
+    let plats = Vec.new<ScenePlat>()
+    for i in 0..w.plat_n {
+        let r = w.plats[i]
+        plats.push(ScenePlat { x: r.x, y: r.y, w: r.w, h: r.h })
+    }
+    let ents = Vec.new<SceneEnt>()
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if !e.alive { continue }
+        ents.push(SceneEnt { kind: e.kind, x: e.x, y: e.y, vx: e.vx, vy: e.vy, hw: e.hw, hh: e.hh, fly: e.fly })
+    }
+    Scene {
+        player_x: w.player.x,
+        player_y: w.player.y,
+        player_hw: w.player.hw,
+        player_hh: w.player.hh,
+        plats: plats,
+        ents: ents,
+    }
+}
+
+/// Rebuild a World from a Scene. Enemies/flying enemies reload with stationary
+/// default patrol (bounds/speed are not yet serialised); positions and kinds
+/// are preserved.
+pub fn scene_to_world(s: Scene) -> World {
+    let w = new_world()
+    spawn_player(mut w, s.player_x, s.player_y, s.player_hw, s.player_hh)
+    for p in s.plats {
+        add_platform(mut w, Rect { x: p.x, y: p.y, w: p.w, h: p.h })
+    }
+    for e in s.ents {
+        if e.kind == 0u64 {
+            spawn_ent(mut w, e.x, e.y, e.vx, e.vy)
+        } else if e.kind == 1u64 && e.fly {
+            spawn_flying_enemy(mut w, e.x, e.y, e.x, e.x, 0.0f32)
+        } else if e.kind == 1u64 {
+            spawn_enemy(mut w, e.x, e.y, e.x, e.x, 0.0f32)
+        } else if e.kind == 2u64 {
+            spawn_pad(mut w, e.x, e.y, e.hw)
+        } else if e.kind == 3u64 {
+            spawn_crate(mut w, e.x, e.y, e.hw, e.hh)
+        }
+    }
+    w
+}
+
+/// Serialise a Scene to JSON text.
+pub fn scene_save(s: Scene) -> str {
+    std.json.encode(s)
+}
+
+/// Parse JSON text back into a Scene.
+pub fn scene_load(text: str) -> Scene fails { std.json.Bad } {
+    std.json.decode(text)?
+}
