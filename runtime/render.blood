@@ -1,0 +1,56 @@
+namespace niubee.runtime
+
+// Software rendering of a game world into a Framebuffer: flat-coloured rects for
+// platforms, the player and entities, with world->screen mapping and clipping.
+// This is a WebGPU-free preview path (and the basis for sprite/texture
+// rasterisation later). Pure integer/pixel math over the Framebuffer, so it is
+// deterministic and identical on desktop, WASM and mobile.
+
+/// Flat colour for an entity by kind (mirrors the atlas palette loosely).
+fn ent_color(kind: u64, fly: bool) -> (u8, u8, u8) {
+    if kind == 0u64 { return (242u8, 115u8, 140u8) }              // orb
+    if kind == 1u64 {
+        if fly { return (200u8, 120u8, 255u8) }                    // flying enemy
+        return (242u8, 80u8, 80u8)                                 // ground enemy
+    }
+    if kind == 2u64 { return (64u8, 200u8, 180u8) }                // bounce pad
+    if kind == 3u64 { return (150u8, 110u8, 70u8) }                // crate
+    (200u8, 200u8, 200u8)
+}
+
+/// Draw an axis-aligned world-space rectangle (float coords, may be negative or
+/// oversized) into `fb`, clipped to the buffer bounds.
+fn draw_rect_world(mut fb: Framebuffer, wx: f32, wy: f32, ww: f32, wh: f32, r: u8, g: u8, b: u8) {
+    let fw = fb.w.to_f32()
+    let fh = fb.h.to_f32()
+    let x0 = if wx < 0.0f32 { 0.0f32 } else { wx }
+    let y0 = if wy < 0.0f32 { 0.0f32 } else { wy }
+    let x1r = wx + ww
+    let y1r = wy + wh
+    let x1 = if x1r > fw { fw } else { if x1r < 0.0f32 { 0.0f32 } else { x1r } }
+    let y1 = if y1r > fh { fh } else { if y1r < 0.0f32 { 0.0f32 } else { y1r } }
+    if x1 <= x0 || y1 <= y0 { return }
+    let ix = x0.to_u64()
+    let iy = y0.to_u64()
+    let rw = (x1 - x0).to_u64()
+    let rh = (y1 - y0).to_u64()
+    fb_fill_rect(mut fb, ix, iy, rw, rh, r, g, b)
+}
+
+/// Render a world into `fb`: dark background, grey platforms, a yellow player and
+/// per-kind coloured entities. Coordinates map 1:1 (world px == framebuffer px).
+pub fn fb_draw_world(mut fb: Framebuffer, w: World) {
+    fb_clear(mut fb, 16u8, 18u8, 28u8)
+    for i in 0..w.plat_n {
+        let r = w.plats[i]
+        draw_rect_world(mut fb, r.x, r.y, r.w, r.h, 96u8, 104u8, 128u8)
+    }
+    let p = w.player
+    draw_rect_world(mut fb, p.x - p.hw, p.y - p.hh, p.hw * 2.0f32, p.hh * 2.0f32, 232u8, 184u8, 64u8)
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if !e.alive { continue }
+        let (cr, cg, cb) = ent_color(e.kind, e.fly)
+        draw_rect_world(mut fb, e.x - e.hw, e.y - e.hh, e.hw * 2.0f32, e.hh * 2.0f32, cr, cg, cb)
+    }
+}
