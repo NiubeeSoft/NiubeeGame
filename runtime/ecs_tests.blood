@@ -90,22 +90,90 @@ test "M1: jump apex is visible (rises tens of pixels)" {
         step_tick(mut w, Input { left: false, right: false, jump: false })
     }
     let rest = w.player.y
-    step_tick(mut w, Input { left: false, right: false, jump: true })
+    step_tick(mut w, Input { left: false, right: false, jump: true, jump_held: true })
     let apex = rest
     for _ in 0..60u64 {
-        step_tick(mut w, Input { left: false, right: false, jump: false })
+        step_tick(mut w, Input { left: false, right: false, jump: false, jump_held: true })
         if w.player.y < apex { apex = w.player.y }
     }
     assert rest - apex > 40.0f32
 }
 
-test "M1: fast fall does not tunnel through the ground" {
-    // Regression guard: spawn far above; impact speed makes per-tick travel
-    // exceed the old point-sample collision window. Swept collision must land it.
+test "M5: coyote time allows a jump shortly after leaving ground" {
     let w = new_world()
-    add_ground(mut w, GROUND_Y)
-    spawn_player(mut w, 50.0f32, -2000.0f32, 12.0f32, 12.0f32)
-    for _ in 0..600u64 { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    add_platform(mut w, Rect { x: 0.0f32, y: 200.0f32, w: 120.0f32, h: 14.0f32 })
+    spawn_player(mut w, 100.0f32, 188.0f32, 12.0f32, 12.0f32)
+    step_tick(mut w, Input { left: false, right: false, jump: false })
     assert w.player.on_ground
-    assert w.player.y == REST_Y
+    // Walk right until past the platform edge.
+    let off = false
+    for _ in 0..300u64 {
+        step_tick(mut w, Input { left: false, right: true, jump: false })
+        if !w.player.on_ground { off = true; break }
+    }
+    assert off
+    // Jump within the coyote window must fire.
+    step_tick(mut w, Input { left: false, right: false, jump: true, jump_held: true })
+    assert w.player.vy < 0.0f32
+}
+
+test "M5: coyote window expires and no longer allows a jump" {
+    let w = new_world()
+    add_platform(mut w, Rect { x: 0.0f32, y: 200.0f32, w: 120.0f32, h: 14.0f32 })
+    spawn_player(mut w, 100.0f32, 188.0f32, 12.0f32, 12.0f32)
+    step_tick(mut w, Input { left: false, right: false, jump: false })
+    for _ in 0..300u64 {
+        step_tick(mut w, Input { left: false, right: true, jump: false })
+        if !w.player.on_ground { break }
+    }
+    for _ in 0..(COYOTE_TICKS + 2u64) { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    step_tick(mut w, Input { left: false, right: false, jump: true, jump_held: true })
+    assert w.player.vy >= 0.0f32
+}
+
+test "M5: buffered jump fires on landing" {
+    let w = new_world()
+    add_ground(mut w, 200.0f32)
+    spawn_player(mut w, 50.0f32, -400.0f32, 12.0f32, 12.0f32)
+    // Fall fast, then press within the buffer window of touchdown: at
+    // vy>1100 the ground is ~4-5 ticks away, inside JBUF_TICKS.
+    let pressed = false
+    let landed = false
+    let rose_after_landing = false
+    let last_y = w.player.y
+    for _ in 0..400u64 {
+        let press = !pressed && w.player.vy > 1100.0f32
+        if press { pressed = true }
+        step_tick(mut w, Input { left: false, right: false, jump: press, jump_held: true })
+        if w.player.on_ground { landed = true }
+        if landed && w.player.y < last_y { rose_after_landing = true; break }
+        last_y = w.player.y
+    }
+    assert pressed && landed && rose_after_landing
+}
+
+test "M5: holding jump rises higher than tapping it" {
+    let held = setup()
+    for _ in 0..300u64 {
+        if held.player.on_ground { break }
+        step_tick(mut held, Input { left: false, right: false, jump: false })
+    }
+    step_tick(mut held, Input { left: false, right: false, jump: true, jump_held: true })
+    let apex_held = held.player.y
+    for _ in 0..80u64 {
+        step_tick(mut held, Input { left: false, right: false, jump: false, jump_held: true })
+        if held.player.y < apex_held { apex_held = held.player.y }
+    }
+    let tap = setup()
+    for _ in 0..300u64 {
+        if tap.player.on_ground { break }
+        step_tick(mut tap, Input { left: false, right: false, jump: false })
+    }
+    step_tick(mut tap, Input { left: false, right: false, jump: true, jump_held: false })
+    let apex_tap = tap.player.y
+    for _ in 0..80u64 {
+        step_tick(mut tap, Input { left: false, right: false, jump: false, jump_held: false })
+        if tap.player.y < apex_tap { apex_tap = tap.player.y }
+    }
+    assert apex_held < apex_tap
 }

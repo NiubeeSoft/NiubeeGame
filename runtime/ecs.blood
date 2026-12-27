@@ -30,6 +30,13 @@ pub const FRICTION: f32 = 900.0f32
 pub const JUMP_VY: f32 = -450.0f32
 pub const MAX_VX: f32 = 260.0f32
 
+// Jump-feel tuning (game-feel physics, deterministic):
+// coyote time lets a jump fire shortly after leaving ground; a buffered press
+// fires when landing within the window; releasing early cuts the rise once.
+pub const COYOTE_TICKS: u64 = 6u64
+pub const JBUF_TICKS: u64 = 6u64
+pub const JUMP_CUT_FACTOR: f32 = 0.45f32
+
 @derive(Copy) pub struct Rect { x: f32, y: f32, w: f32, h: f32 }
 
 @derive(Copy) pub struct Body {
@@ -43,11 +50,17 @@ pub const MAX_VX: f32 = 260.0f32
     /// Previous tick's y: swept collision uses it so fast falls cannot
     /// tunnel through thin platforms in a single step.
     py: f32
+    /// Ticks left where a jump is still allowed after leaving ground.
+    coyote: u64 = 0u64
+    /// Ticks left where a pressed jump stays buffered until landing.
+    jbuf: u64 = 0u64
+    /// Whether the variable-height cut already applied to this jump.
+    cut: bool = false
 }
 
 /// Per-tick input snapshot: the only channel through which outside state
 /// enters the simulation, which keeps ticks deterministic and replayable.
-@derive(Copy) pub struct Input { left: bool, right: bool, jump: bool }
+@derive(Copy) pub struct Input { left: bool, right: bool, jump: bool, jump_held: bool = false }
 
 /// Multi-entity capacity (M2a). Same fixed-array rationale as platforms.
 pub const MAX_ENTS: u64 = 256u64
@@ -142,6 +155,22 @@ fn step_ents(mut w: World) {
 }
 
 fn apply_input(mut w: World, input: Input) {
+    // Jump-feel timers: coyote counts down after leaving ground, buffer after
+    // a press; both reset/fire inside the jump decision below.
+    if w.player.on_ground { w.player.coyote = COYOTE_TICKS } else { if w.player.coyote > 0u64 { w.player.coyote -= 1u64 } }
+    if w.player.jbuf > 0u64 { w.player.jbuf -= 1u64 }
+    if input.jump { w.player.jbuf = JBUF_TICKS }
+    if (w.player.on_ground || w.player.coyote > 0u64) && w.player.jbuf > 0u64 {
+        w.player.vy = JUMP_VY
+        w.player.on_ground = false
+        w.player.coyote = 0u64
+        w.player.jbuf = 0u64
+        w.player.cut = false
+    }
+    if !input.jump_held && w.player.vy < 0.0f32 && !w.player.cut {
+        w.player.vy *= JUMP_CUT_FACTOR
+        w.player.cut = true
+    }
     if input.left { w.player.vx -= MOVE_ACCEL * TICK_DT }
     if input.right { w.player.vx += MOVE_ACCEL * TICK_DT }
     if !input.left && !input.right {
@@ -150,10 +179,6 @@ fn apply_input(mut w: World, input: Input) {
     }
     if w.player.vx > MAX_VX { w.player.vx = MAX_VX }
     if w.player.vx < -MAX_VX { w.player.vx = -MAX_VX }
-    if input.jump && w.player.on_ground {
-        w.player.vy = JUMP_VY
-        w.player.on_ground = false
-    }
 }
 
 fn integrate(mut w: World) {
