@@ -149,6 +149,31 @@ pub fn spawn_flying_enemy(mut w: World, x: f32, y: f32, lo: f32, hi: f32, speed:
     ok
 }
 
+/// Marks an entity dead (slots stay put so index-keyed buffers stay valid).
+pub fn despawn_ent(mut w: World, i: u64) {
+    if i < w.ent_n { w.ents[i].alive = false }
+}
+
+/// True when a dynamic body still rests on something (platform or live crate).
+fn body_supported(w: World, i: u64) -> bool {
+    let e = w.ents[i]
+    for pi in 0..w.plat_n {
+        let p = w.plats[pi]
+        if e.x + e.hw > p.x && e.x - e.hw < p.x + p.w && (e.y + e.hh) >= p.y - 1.0f32 && (e.y + e.hh) <= p.y + 2.0f32 {
+            return true
+        }
+    }
+    for j in 0..w.ent_n {
+        if j == i { continue }
+        let o = w.ents[j]
+        if !o.alive || o.kind != 3u64 { continue }
+        if e.x + e.hw > o.x - o.hw && e.x - e.hw < o.x + o.hw && (e.y + e.hh) >= (o.y - o.hh) - 1.0f32 && (e.y + e.hh) <= (o.y - o.hh) + 2.0f32 {
+            return true
+        }
+    }
+    false
+}
+
 /// Spawns a dynamic crate: full rigid-ish body (gravity, AABB resolution,
 /// stacking, friction, restitution, sleep). Deterministic fixed-order solver.
 pub fn spawn_crate(mut w: World, x: f32, y: f32, hw: f32, hh: f32) -> bool {
@@ -233,7 +258,11 @@ fn step_ents(mut w: World) {
         if !w.ents[i].alive { continue }
         let ne = w.ents[i]
         if ne.kind == 3u64 {
-            if ne.sleep > 0u64 { w.ents[i] = ne; continue }
+            if ne.sleep > 0u64 {
+                // Wake when its support disappears (stack collapse etc.).
+                if body_supported(w, i) { w.ents[i] = ne; continue }
+                ne.sleep = 0u64
+            }
             ne.vy += GRAVITY * TICK_DT
             ne.x += ne.vx * TICK_DT
             ne.y += ne.vy * TICK_DT
