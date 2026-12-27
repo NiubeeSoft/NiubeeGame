@@ -1,0 +1,61 @@
+namespace niubee.runtime
+
+test "fb: new framebuffer is zeroed with correct size" {
+    let fb = fb_new(4u64, 3u64)
+    assert fb.w == 4u64
+    assert fb.h == 3u64
+    assert fb.px.len() == 48u64
+    for i in 0..fb.px.len() {
+        assert fb.px[i] == 0u8
+    }
+}
+
+test "fb: set_pixel writes RGBA and ignores out-of-bounds" {
+    let fb = fb_new(4u64, 3u64)
+    fb_set_pixel(mut fb, 1u64, 1u64, 10u8, 20u8, 30u8)
+    let i = fb_offset(fb.w, 1u64, 1u64)
+    assert fb.px[i] == 10u8
+    assert fb.px[i + 1u64] == 20u8
+    assert fb.px[i + 2u64] == 30u8
+    assert fb.px[i + 3u64] == 255u8
+    // Out-of-bounds is a silent no-op (buffer size unchanged).
+    fb_set_pixel(mut fb, 99u64, 99u64, 1u8, 2u8, 3u8)
+    assert fb.px.len() == 48u64
+}
+
+test "fb: fill_rect paints the region and clips outside" {
+    let fb = fb_new(4u64, 4u64)
+    fb_fill_rect(mut fb, 1u64, 1u64, 2u64, 2u64, 200u8, 100u8, 50u8)
+    let a = fb_offset(fb.w, 1u64, 1u64)
+    assert fb.px[a] == 200u8
+    let b = fb_offset(fb.w, 2u64, 2u64)
+    assert fb.px[b] == 200u8
+    // Corners outside the rect stay clear.
+    let c = fb_offset(fb.w, 0u64, 0u64)
+    assert fb.px[c] == 0u8
+    let d = fb_offset(fb.w, 3u64, 3u64)
+    assert fb.px[d] == 0u8
+}
+
+test "fb: fill_rect partially off-screen is clipped without panic" {
+    let fb = fb_new(4u64, 4u64)
+    // A rect starting near the edge and running past it: only the in-bounds part
+    // is written; this must not panic or resize the buffer.
+    fb_fill_rect(mut fb, 3u64, 3u64, 5u64, 5u64, 9u8, 9u8, 9u8)
+    assert fb.px.len() == 64u64
+    let last = fb_offset(fb.w, 3u64, 3u64)
+    assert fb.px[last] == 9u8
+}
+
+test "fb: clear fills every pixel" {
+    let fb = fb_new(3u64, 2u64)
+    fb_clear(mut fb, 7u8, 8u8, 9u8)
+    for i in 0..fb.px.len() {
+        if i % 4u64 == 0u64 {
+            assert fb.px[i] == 7u8
+        }
+        if i % 4u64 == 3u64 {
+            assert fb.px[i] == 255u8
+        }
+    }
+}

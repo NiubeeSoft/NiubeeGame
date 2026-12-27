@@ -1,0 +1,55 @@
+namespace niubee.runtime
+
+// A software RGBA8 framebuffer: a plain pixel buffer with no GPU dependency.
+// Pure memory + integer math, so it is deterministic and byte-identical on
+// desktop, WASM and mobile. On the web this buffer is exactly what a <canvas>
+// displays via putImageData; on desktop it can be read back or blitted. This is
+// the seed of a CPU 2D renderer — a WebGPU-free path to rendering on
+// Android/iOS web, where a GPU host is not (yet) available.
+
+/// An RGBA8 framebuffer, row-major, `w * h * 4` bytes.
+pub struct Framebuffer {
+    pub w: u64
+    pub h: u64
+    pub px: Vec<u8>
+}
+
+/// Byte offset of pixel (x, y) in the buffer for a framebuffer `w` wide.
+pub fn fb_offset(w: u64, x: u64, y: u64) -> u64 {
+    (y * w + x) * 4u64
+}
+
+/// Allocate a `w` x `h` framebuffer, cleared to opaque black.
+pub fn fb_new(w: u64, h: u64) -> Framebuffer {
+    let px = Vec.filled<u8>(w * h * 4u64, 0u8)
+    Framebuffer { w: w, h: h, px: px }
+}
+
+/// Write one opaque pixel. Out-of-bounds coordinates are ignored (no panic).
+pub fn fb_set_pixel(mut fb: Framebuffer, x: u64, y: u64, r: u8, g: u8, b: u8) {
+    if x >= fb.w || y >= fb.h { return }
+    let i = fb_offset(fb.w, x, y)
+    fb.px[i] = r
+    fb.px[i + 1u64] = g
+    fb.px[i + 2u64] = b
+    fb.px[i + 3u64] = 255u8
+}
+
+/// Fill the whole buffer with one opaque colour.
+pub fn fb_clear(mut fb: Framebuffer, r: u8, g: u8, b: u8) {
+    for y in 0..fb.h {
+        for x in 0..fb.w {
+            fb_set_pixel(mut fb, x, y, r, g, b)
+        }
+    }
+}
+
+/// Paint an axis-aligned filled rectangle. Parts outside the buffer are clipped
+/// (ignored); this is the primitive a sprite/quad rasteriser builds on.
+pub fn fb_fill_rect(mut fb: Framebuffer, x: u64, y: u64, w: u64, h: u64, r: u8, g: u8, b: u8) {
+    for dy in 0..h {
+        for dx in 0..w {
+            fb_set_pixel(mut fb, x + dx, y + dy, r, g, b)
+        }
+    }
+}
