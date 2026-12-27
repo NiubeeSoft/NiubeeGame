@@ -20,9 +20,10 @@ Pronounced /ˈnjuː.biː/ — a pun on Chinese slang "牛逼" ("badass"). The be
 
 ## What's in the box
 
-A complete 2D platformer core, every piece deterministic and tested (138 tests —
-unit, integration, and **property-based fuzz tests** that drive the simulation with
-random inputs and assert invariants like orb conservation and finite state):
+A complete 2D platformer core, every piece deterministic and tested (140 tests —
+unit, integration, and **property-based fuzz tests** that drive the simulation and
+flow-field pathfinding with random inputs/seeds, asserting invariants like orb
+conservation, finite state, and shortest-path optimality):
 
 - **Simulation** — entity-component system, fixed-step physics with platformer "jump feel"
   (coyote time, jump buffering, variable jump height), moving platforms, bounce pads, crates,
@@ -67,7 +68,7 @@ path**. Cryptography and TLS of the underlying language are unaudited — do not
 sh scripts/fetch-wgpu.sh
 
 export PATH="$HOME/.blood/bin:$PATH"   # Blood toolchain: https://blood-lang.org
-blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (138)
+blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (140)
 
 # macOS windowed demo (wgpu-native backend)
 blood build m2.window.main --dev -o m2-demo
@@ -81,7 +82,7 @@ attaches it to a GitHub Release), or build from source with `.\scripts\build-win
 (needs Blood for Windows + VS Build Tools). Controls: ← → move, Space jump, Esc quit.
 See [README-win.md](README-win.md).
 
-CI runs five gates: `blood test` (138 unit/integration tests); a WASM portability +
+CI runs five gates: `blood test` (140 unit/integration tests); a WASM portability +
 determinism job that verifies **native == WASM byte-identity** across ECS / animation /
 audio / procgen / A* / raycast / particles / flow-field / web-pipeline / software-render;
 **web-game browser tests** (CDP functional + stress + mobile-emulation — 38 checks against

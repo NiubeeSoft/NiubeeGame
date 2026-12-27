@@ -1,0 +1,85 @@
+namespace niubee.runtime
+
+// Property-based tests for flow-field pathfinding. Across many random grids and
+// targets, verify the distance field is a valid shortest-path field (BFS
+// optimality) and that flow_field_dir always steps downhill toward the goal -
+// the properties that make a single BFS steer a whole swarm correctly. Fixed
+// example tests can't cover the space of wall layouts / tie-breaks these probe.
+
+/// Build a random grid (random walls) + pick a random open target, verify the
+/// flow-field invariants every cell, and return a checksum of the distance
+/// field. Deterministic for a given seed, so any failure reproduces.
+fn prop_check_flowfield(gw: u64, gh: u64, wall_pct: f32, seed: u64) -> i64 {
+    let n = gw * gh
+    // Random walls via the engine's deterministic RNG.
+    let rs = rng_new(seed)
+    let blocked = Vec.filled<bool>(n, false)
+    let cur = rs
+    for i in 0..n {
+        let (f, nx) = rng_f32(cur)
+        cur = nx
+        if f < wall_pct { blocked[i] = true }
+    }
+    // Pick a random open cell as the target (scan forward from a random start).
+    let (tf, tn) = rng_f32(cur)
+    let raw = (tf * n.to_f32()).to_u64()
+    let start = if raw >= n { n - 1u64 } else { raw }
+    let target = 0u64
+    let have = false
+    for k in 0..n {
+        let c = (start + k) % n
+        if !blocked[c] { target = c; have = true; break }
+    }
+    if !have { return 0i64 } // fully-walled grid: nothing to check
+    let ff = flow_field(gw, gh, blocked.view_of(), target % gw, target / gw)
+    assert ff.dist[target] == 0i32
+    let sum = 0i64
+    for c in 0..n {
+        let x = c % gw
+        let y = c / gw
+        let d = ff.dist[c]
+        if blocked[c] {
+            assert d == -1i32
+        } else if c == target {
+            // distance 0, checked above
+        } else if d >= 0i32 {
+            // BFS optimality: a reachable cell's distance is 1 more than its
+            // closest reachable neighbour's (the next step on its shortest path).
+            let best = 999999i32
+            if y > 0u64 { let v = ff.dist[(y - 1u64) * gw + x]; if !blocked[(y - 1u64) * gw + x] && v >= 0i32 && v < best { best = v } }
+            if y + 1u64 < gh { let v = ff.dist[(y + 1u64) * gw + x]; if !blocked[(y + 1u64) * gw + x] && v >= 0i32 && v < best { best = v } }
+            if x > 0u64 { let v = ff.dist[y * gw + (x - 1u64)]; if !blocked[y * gw + (x - 1u64)] && v >= 0i32 && v < best { best = v } }
+            if x + 1u64 < gw { let v = ff.dist[y * gw + (x + 1u64)]; if !blocked[y * gw + (x + 1u64)] && v >= 0i32 && v < best { best = v } }
+            assert best < 999999i32   // a reachable cell must border the goal region
+            assert d == best + 1i32   // BFS optimality
+            // Downhill navigability: the reported direction steps to dist-1.
+            let (dx, dy) = flow_field_dir(ff, x, y)
+            assert !(dx == 0i32 && dy == 0i32)
+            let nx = (x.to_i32() + dx).to_u64()
+            let ny = (y.to_i32() + dy).to_u64()
+            assert nx < gw && ny < gh
+            assert ff.dist[ny * gw + nx] == d - 1i32
+        } else {
+            // Unreachable open cell: no direction is offered.
+            let (dx, dy) = flow_field_dir(ff, x, y)
+            assert dx == 0i32 && dy == 0i32
+        }
+        sum = sum + d.to_i64()
+    }
+    sum
+}
+
+test "prop: flow-field is a valid shortest-path field + downhill across random grids" {
+    // Diverse layouts: sparse, medium, and dense walls (dense grids create
+    // unreachable pockets, exercising the -1 / no-direction paths).
+    let _ = prop_check_flowfield(8u64, 8u64, 0.15f32, 1u64)
+    let _ = prop_check_flowfield(12u64, 9u64, 0.20f32, 2u64)
+    let _ = prop_check_flowfield(10u64, 10u64, 0.25f32, 3u64)
+    let _ = prop_check_flowfield(16u64, 12u64, 0.18f32, 42u64)
+    let _ = prop_check_flowfield(8u64, 8u64, 0.35f32, 7u64)
+}
+
+test "prop: flow-field is deterministic" {
+    assert prop_check_flowfield(11u64, 7u64, 0.2f32, 99u64) == prop_check_flowfield(11u64, 7u64, 0.2f32, 99u64)
+    assert prop_check_flowfield(13u64, 13u64, 0.22f32, 12345u64) == prop_check_flowfield(13u64, 13u64, 0.22f32, 12345u64)
+}
