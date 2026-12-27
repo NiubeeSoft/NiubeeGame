@@ -68,3 +68,26 @@ test "font: fb_draw_text is deterministic" {
     }
     assert same
 }
+
+test "font: fb_draw_text handles empty text and boundary overflow safely" {
+    let fb = fb_new(32u64, 16u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    // Empty string draws nothing, no panic.
+    fb_draw_text(mut fb, "", 0.0f32, 0.0f32, 1.0f32, 255u8, 255u8, 255u8)
+    // Text running off the bottom-right corner clips without crashing or resizing.
+    fb_draw_text(mut fb, "AB", 28.0f32, 12.0f32, 2.0f32, 255u8, 255u8, 255u8)
+    assert fb.px.len() == 32u64 * 16u64 * 4u64
+}
+
+test "font: fb_draw_text lands at camera-mapped screen coordinates" {
+    // A camera centred at (100,100) with a 100x100 viewport maps world (100,100) to
+    // screen (50,50); drawing 'A' there puts its lit top-middle pixel at (52,50).
+    // Verifies the camera transform and software text compose correctly.
+    let cam = camera_new(100.0f32, 100.0f32, 100.0f32, 100.0f32)
+    let (sx, sy) = camera_world_to_screen(cam, 100.0f32, 100.0f32)
+    let fb = fb_new(100u64, 100u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    fb_draw_text(mut fb, "A", sx, sy, 1.0f32, 255u8, 255u8, 255u8)
+    let o = fb_offset(100u64, 52u64, 50u64)
+    assert fb.px[o] == 255u8
+}

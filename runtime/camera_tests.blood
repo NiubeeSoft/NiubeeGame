@@ -138,3 +138,37 @@ test "camera: camera_shaken shifts the camera by the offset" {
     assert shaken.screen_w == 200.0f32
     assert shaken.screen_h == 100.0f32
 }
+
+test "camera: clamp pulls an out-of-bounds camera back inside the world" {
+    // Camera far outside an 800x600 world is clamped to the valid centre range.
+    let c = camera_clamp(camera_new(5000.0f32, -3000.0f32, 100.0f32, 80.0f32), 800.0f32, 600.0f32)
+    assert c.x >= 50.0f32 && c.x <= 750.0f32    // [half_w, world_w - half_w]
+    assert c.y >= 40.0f32 && c.y <= 560.0f32
+}
+
+test "camera: follow with zero step stays put and converges toward a target" {
+    let cam = camera_new(100.0f32, 100.0f32, 80.0f32, 60.0f32)
+    // max_step 0 cannot move, even toward a distant target.
+    let z = camera_follow(cam, 300.0f32, 100.0f32, 0.0f32, 1000.0f32, 1000.0f32)
+    assert z.x == 100.0f32
+    // Repeated steps converge onto the (in-bounds) target.
+    let c = camera_new(0.0f32, 0.0f32, 80.0f32, 60.0f32)
+    let steps = 0u64
+    while steps < 50u64 {
+        c = camera_follow(c, 200.0f32, 100.0f32, 20.0f32, 1000.0f32, 1000.0f32)
+        steps = steps + 1u64
+    }
+    assert c.x == 200.0f32
+    assert c.y == 100.0f32
+}
+
+test "shake: extreme parameters stay bounded and deterministic" {
+    // Huge frequency/strength: the offset magnitude never exceeds the strength.
+    let (dx, dy) = screen_shake_offset(0.05f32, 12.0f32, 0.5f32, 5000.0f32, 0.0f32)
+    assert dx >= -12.0f32 && dx <= 12.0f32
+    assert dy >= -12.0f32 && dy <= 12.0f32
+    // Deterministic even at high frequency / odd phase.
+    let (ax, ay) = screen_shake_offset(0.07f32, 9.0f32, 0.4f32, 1234.0f32, 2.5f32)
+    let (bx, by) = screen_shake_offset(0.07f32, 9.0f32, 0.4f32, 1234.0f32, 2.5f32)
+    assert ax == bx && ay == by
+}
