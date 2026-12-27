@@ -289,6 +289,20 @@ pub fn spawn_ent(mut w: World, x: f32, y: f32, vx: f32, vy: f32) -> bool {
     true
 }
 
+/// True when no platform blocks the straight line from an enemy at (ex,ey) to
+/// the player — i.e. the enemy has line of sight. Uses ray-vs-AABB over the
+/// world's platforms; pure and deterministic.
+fn enemy_sees_player(w: World, ex: f32, ey: f32) -> bool {
+    let dx = w.player.x - ex
+    let dy = w.player.y - ey
+    for pi in 0..w.plat_n {
+        let r = w.plats[pi]
+        let t = ray_box(ex, ey, dx, dy, r.x + r.w / 2.0f32, r.y + r.h / 2.0f32, r.w / 2.0f32, r.h / 2.0f32)
+        if t >= 0.0f32 && t <= 1.0f32 { return false }
+    }
+    true
+}
+
 fn step_ents(mut w: World) {
     let g = GRAVITY * ORB_GRAVITY_SCALE
     for i in 0..w.ent_n {
@@ -367,7 +381,9 @@ fn step_ents(mut w: World) {
             let chasing = false
             if ne.chase {
                 let pdx = w.player.x - ne.x
-                if pdx.abs() < CHASE_RANGE {
+                if pdx.abs() < CHASE_RANGE && enemy_sees_player(w, ne.x, ne.y) {
+                    // In range AND visible: pursue. The line-of-sight check stops
+                    // enemies from chasing through walls/platforms.
                     let dir = if pdx > 0.0f32 { 1.0f32 } else { -1.0f32 }
                     ne.vx = dir * ENEMY_CHASE_SPEED
                     chasing = true
