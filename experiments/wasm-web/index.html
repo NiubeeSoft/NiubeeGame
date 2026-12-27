@@ -70,6 +70,26 @@
     let hookCollected = 0;
     let hookTotal = 0;
 
+    // Persist meta-progress across page reloads via localStorage, so a player's
+    // journey survives closing the tab. Guarded: storage throws in private
+    // browsing / restricted contexts, in which case we simply start fresh.
+    const PROGRESS_KEY = "niubee.progress.v1";
+    function loadProgress() {
+      try {
+        const raw = localStorage.getItem(PROGRESS_KEY);
+        if (!raw) return;
+        const p = JSON.parse(raw);
+        if (typeof p.levelsCleared === "number" && p.levelsCleared >= 0) levelsCleared = p.levelsCleared;
+        if (typeof p.totalOrbsAll === "number" && p.totalOrbsAll >= 0) totalOrbsAll = p.totalOrbsAll;
+      } catch (e) { /* storage unavailable or corrupt -> fresh start */ }
+    }
+    function saveProgress() {
+      try {
+        localStorage.setItem(PROGRESS_KEY, JSON.stringify({ levelsCleared: levelsCleared, totalOrbsAll: totalOrbsAll }));
+      } catch (e) { /* storage unavailable -> progress just won't persist */ }
+    }
+    loadProgress();
+
     function bindHold(id, key) {
       const el = document.getElementById(id);
       const on = (e) => { e.preventDefault(); keys[key] = 1; };
@@ -171,6 +191,7 @@
           get hud() { return hud.textContent; },
           get collected() { return hookCollected; },
           get total() { return hookTotal; },
+          get progress() { return { levelsCleared: levelsCleared, totalOrbsAll: totalOrbsAll }; },
           get audio() { return { ready: !!audioCtx, state: audioCtx ? audioCtx.state : "none" }; },
           sfxBytes: (kind) => {
             try { return Number(instance.exports.niubee_sfx_pcm(sfxPtr, SFX_CAP, kind, audioCtx ? (audioCtx.sampleRate | 0) : 48000)); }
@@ -221,6 +242,7 @@
             if (clearCountdown >= 120) { // ~2s at 60fps, then auto-advance
               levelsCleared += 1;
               totalOrbsAll += collected;
+              saveProgress(); // persist the journey across reloads
               seed = BigInt(Math.floor(Math.random() * 1000000000));
               tick = 0;
               lastCollected = 0;

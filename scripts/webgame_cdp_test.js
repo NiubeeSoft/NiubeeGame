@@ -242,6 +242,23 @@ async function main() {
     check("New Level loads a fresh seed", seedBefore !== seedAfter, `${seedBefore} -> ${seedAfter}`);
     check("New Level restarts the tick counter", tickAfter < 60, `tick=${tickAfter} after reset`);
 
+    // 10. Progress persistence: meta-progress survives a page reload through
+    //     localStorage. Seed storage with a known value, reload, and confirm the
+    //     reloaded page restores it (exercises the load path).
+    const prog0 = await evaluate("JSON.stringify(window.__niubee.progress)");
+    check("progress readable via hook", typeof prog0 === "string" && prog0.length > 0, String(prog0));
+    await evaluate(`localStorage.setItem("niubee.progress.v1", JSON.stringify({ levelsCleared: 7, totalOrbsAll: 42 }))`);
+    await send("Page.navigate", { url: `http://localhost:${PORT}/` });
+    let status2 = "";
+    const dl2 = Date.now() + TIMEOUT_MS;
+    while (Date.now() < dl2) {
+      status2 = await evaluate("window.__niubee ? window.__niubee.status : ''").catch(() => "");
+      if (typeof status2 === "string" && status2.startsWith("Running:")) break;
+      await sleep(200);
+    }
+    const prog1 = await evaluate("window.__niubee ? window.__niubee.progress : null").catch(() => null);
+    check("progress persists across reload (localStorage)", prog1 && prog1.levelsCleared === 7 && prog1.totalOrbsAll === 42, JSON.stringify(prog1));
+
     ws.close();
   } catch (e) {
     console.error("test error:", e.message || e);
