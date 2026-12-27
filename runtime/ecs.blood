@@ -85,7 +85,14 @@ pub const MAX_ENTS: u64 = 256u64
     kind: u64 = 0u64
     /// Flying enemies bob vertically instead of staying at spawn height.
     fly: bool = false
+    /// Ticks spent at rest; dynamic bodies sleep once settled (stack stability).
+    sleep: u64 = 0u64
 }
+
+/// Restitution and ground friction for dynamic bodies (kind 3).
+pub const BODY_RESTITUTION: f32 = 0.25f32
+pub const BODY_FRICTION: f32 = 0.85f32
+pub const BODY_SLEEP_TICKS: u64 = 30u64
 
 /// Upward launch speed of a bounce pad (px/s).
 pub const PAD_LAUNCH: f32 = -700.0f32
@@ -140,6 +147,15 @@ pub fn spawn_flying_enemy(mut w: World, x: f32, y: f32, lo: f32, hi: f32, speed:
     let ok = spawn_enemy(mut w, x, y, lo, hi, speed)
     if ok { w.ents[w.ent_n - 1u64].fly = true }
     ok
+}
+
+/// Spawns a dynamic crate: full rigid-ish body (gravity, AABB resolution,
+/// stacking, friction, restitution, sleep). Deterministic fixed-order solver.
+pub fn spawn_crate(mut w: World, x: f32, y: f32, hw: f32, hh: f32) -> bool {
+    if w.ent_n >= MAX_ENTS { return false }
+    w.ents[w.ent_n] = Ent { x, y, vx: 0.0f32, vy: 0.0f32, hw, hh, alive: true, kind: 3u64 }
+    w.ent_n += 1u64
+    true
 }
 
 /// Spawns a static bounce pad centered at (x, y) with half-width `hw`.
@@ -216,6 +232,57 @@ fn step_ents(mut w: World) {
     for i in 0..w.ent_n {
         if !w.ents[i].alive { continue }
         let ne = w.ents[i]
+        if ne.kind == 3u64 {
+            if ne.sleep > 0u64 { w.ents[i] = ne; continue }
+            ne.vy += GRAVITY * TICK_DT
+            ne.x += ne.vx * TICK_DT
+            ne.y += ne.vy * TICK_DT
+            let grounded = false
+            for pi in 0..w.plat_n {
+                let p = w.plats[pi]
+                if ne.x + ne.hw > p.x && ne.x - ne.hw < p.x + p.w && ne.vy >= 0.0f32 && (ne.y + ne.hh) >= p.y && (ne.y - ne.hh) < p.y {
+                    ne.y = p.y - ne.hh
+                    if ne.vy > 40.0f32 { ne.vy = -ne.vy * BODY_RESTITUTION } else { ne.vy = 0.0f32; grounded = true }
+                }
+            }
+            // Body-vs-body AABB separation; vertical pushes stack.
+            for j in 0..w.ent_n {
+                if j == i { continue }
+                let o = w.ents[j]
+                if !o.alive || o.kind != 3u64 { continue }
+                let dx = ne.x - o.x
+                let dy = ne.y - o.y
+                let px = ne.hw + o.hw - dx.abs()
+                let py = ne.hh + o.hh - dy.abs()
+                if px > 0.0f32 && py > 0.0f32 {
+                    if py < px {
+                        if dy < 0.0f32 {
+                            ne.y -= py
+                            if ne.vy > 0.0f32 { ne.vy = 0.0f32 }
+                            grounded = true
+                        } else {
+                            ne.y += py
+                            if ne.vy < 0.0f32 { ne.vy = 0.0f32 }
+                        }
+                    } else {
+                        ne.x += if dx < 0.0f32 { -px } else { px }
+                        ne.vx = 0.0f32
+                    }
+                }
+            }
+            if grounded {
+                ne.vx *= BODY_FRICTION
+                if ne.vx.abs() < 2.0f32 { ne.vx = 0.0f32 }
+            }
+            if grounded && ne.vx == 0.0f32 && ne.vy == 0.0f32 {
+                ne.sleep += 1u64
+                if ne.sleep > BODY_SLEEP_TICKS { ne.vx = 0.0f32; ne.vy = 0.0f32 }
+            } else {
+                ne.sleep = 0u64
+            }
+            w.ents[i] = ne
+            continue
+        }
         if ne.kind == 2u64 {
             // Bounce pad: launch a falling player straight up.
             let px = w.player.x

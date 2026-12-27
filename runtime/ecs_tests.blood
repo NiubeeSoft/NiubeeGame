@@ -276,3 +276,48 @@ test "M6: flying enemy bobs vertically while patrolling" {
     assert max_y - min_y > 10.0f32
     assert w.ents[0].x >= 150.0f32 && w.ents[0].x <= 250.0f32
 }
+
+test "M6: crate stack settles stably and sleeps" {
+    let w = new_world()
+    add_ground(mut w, 200.0f32)
+    spawn_player(mut w, 50.0f32, 180.0f32, 12.0f32, 12.0f32)
+    spawn_crate(mut w, 200.0f32, 190.0f32, 10.0f32, 10.0f32)
+    spawn_crate(mut w, 200.0f32, 170.0f32, 10.0f32, 10.0f32)
+    spawn_crate(mut w, 200.0f32, 150.0f32, 10.0f32, 10.0f32)
+    for _ in 0..400u64 { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    // Order preserved and velocities zeroed (asleep).
+    // y grows downward: the bottom crate has the largest y.
+    assert w.ents[0].y > w.ents[1].y
+    assert w.ents[1].y > w.ents[2].y
+    assert w.ents[0].vy == 0.0f32 && w.ents[1].vy == 0.0f32 && w.ents[2].vy == 0.0f32
+    assert w.ents[0].sleep > 0u64 && w.ents[1].sleep > 0u64 && w.ents[2].sleep > 0u64
+    // No jitter: positions identical after two more seconds.
+    let y1 = w.ents[2].y
+    for _ in 0..120u64 { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    assert w.ents[2].y == y1
+}
+
+test "M6: dropped crate bounces then rests on ground" {
+    let w = new_world()
+    add_ground(mut w, 200.0f32)
+    spawn_player(mut w, 50.0f32, 180.0f32, 12.0f32, 12.0f32)
+    spawn_crate(mut w, 200.0f32, 100.0f32, 10.0f32, 10.0f32)
+    let bounced = false
+    for _ in 0..400u64 {
+        step_tick(mut w, Input { left: false, right: false, jump: false })
+        if w.ents[0].vy < 0.0f32 { bounced = true }
+    }
+    assert bounced
+    assert w.ents[0].y == 200.0f32 - 10.0f32
+    assert w.ents[0].vy == 0.0f32
+}
+
+test "M6: sliding crate friction brings it to rest" {
+    let w = new_world()
+    add_ground(mut w, 200.0f32)
+    spawn_player(mut w, 50.0f32, 180.0f32, 12.0f32, 12.0f32)
+    spawn_crate(mut w, 200.0f32, 190.0f32, 10.0f32, 10.0f32)
+    w.ents[1].vx = 200.0f32
+    for _ in 0..200u64 { step_tick(mut w, Input { left: false, right: false, jump: false }) }
+    assert w.ents[0].vx == 0.0f32
+}
