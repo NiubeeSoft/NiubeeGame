@@ -29,6 +29,10 @@ namespace niubee.runtime
     pub hw: f32
     pub hh: f32
     pub fly: bool
+    /// Enemy patrol bounds (center x) and speed, used by kind 1; zero elsewhere.
+    pub lo: f32 = 0.0f32
+    pub hi: f32 = 0.0f32
+    pub speed: f32 = 0.0f32
 }
 
 /// A whole level: player spawn + platforms + entities.
@@ -53,7 +57,12 @@ pub fn world_to_scene(w: World) -> Scene {
     for i in 0..w.ent_n {
         let e = w.ents[i]
         if !e.alive { continue }
-        ents.push(SceneEnt { kind: e.kind, x: e.x, y: e.y, vx: e.vx, vy: e.vy, hw: e.hw, hh: e.hh, fly: e.fly })
+        // Enemy patrol bounds/speed live in parallel World arrays; capture them
+        // so a reload reproduces the patrol. Other kinds leave them zero.
+        let lo = if e.kind == 1u64 { w.ent_lo[i] } else { 0.0f32 }
+        let hi = if e.kind == 1u64 { w.ent_hi[i] } else { 0.0f32 }
+        let sp = if e.kind == 1u64 { w.ent_speed[i] } else { 0.0f32 }
+        ents.push(SceneEnt { kind: e.kind, x: e.x, y: e.y, vx: e.vx, vy: e.vy, hw: e.hw, hh: e.hh, fly: e.fly, lo: lo, hi: hi, speed: sp })
     }
     Scene {
         player_x: w.player.x,
@@ -78,9 +87,9 @@ pub fn scene_to_world(s: Scene) -> World {
         if e.kind == 0u64 {
             spawn_ent(mut w, e.x, e.y, e.vx, e.vy)
         } else if e.kind == 1u64 && e.fly {
-            spawn_flying_enemy(mut w, e.x, e.y, e.x, e.x, 0.0f32)
+            spawn_flying_enemy(mut w, e.x, e.y, e.lo, e.hi, e.speed)
         } else if e.kind == 1u64 {
-            spawn_enemy(mut w, e.x, e.y, e.x, e.x, 0.0f32)
+            spawn_enemy(mut w, e.x, e.y, e.lo, e.hi, e.speed)
         } else if e.kind == 2u64 {
             spawn_pad(mut w, e.x, e.y, e.hw)
         } else if e.kind == 3u64 {
