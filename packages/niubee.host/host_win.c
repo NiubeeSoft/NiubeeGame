@@ -43,6 +43,7 @@ typedef struct {
     WGPUTextureView stview;
     WGPUTexture ltex;
     WGPUTextureView ltview;
+    float gi_amb;
     WGPUBuffer uniform;
     WGPUBuffer vbuf[3];
     int vb_done[3];
@@ -116,7 +117,7 @@ static void on_device(WGPURequestDeviceStatus st, WGPUDevice d, WGPUStringView m
 
 static const char kWgsl[] =
     "struct VsOut { @builtin(position) pos: vec4f, @location(0) color: vec4f, @location(1) uv: vec2f };\n"
-    "struct Res { res: vec2f };\n"
+    "struct Res { res: vec2f, amb: f32 };\n"
     "@group(0) @binding(0) var<uniform> res: Res;\n"
     "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var samp: sampler;\n"
@@ -132,7 +133,7 @@ static const char kWgsl[] =
     "@fragment fn fs_light(i: VsOut) -> @location(0) vec4f { let t = textureSample(tex, samp, i.uv); return vec4f(t.rgb * t.a * i.color.rgb, t.a); }\n";
 static const char kInstWgsl[] =
     "struct VsOut { @builtin(position) pos: vec4f, @location(0) color: vec4f, @location(1) uv: vec2f };\n"
-    "struct Res { res: vec2f };\n"
+    "struct Res { res: vec2f, amb: f32 };\n"
     "@group(0) @binding(0) var<uniform> res: Res;\n"
     "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var samp: sampler;\n"
@@ -152,9 +153,11 @@ static const char kInstWgsl[] =
 
 static const char kCompWgsl[] =
     "struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };\n"
+    "struct Res { res: vec2f, amb: f32 };\n"
     "@group(0) @binding(0) var scene_tex: texture_2d<f32>;\n"
     "@group(0) @binding(1) var light_tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var samp: sampler;\n"
+    "@group(0) @binding(3) var<uniform> res: Res;\n"
     "@vertex fn vs_comp(@location(0) corner: vec2f, @location(1) cuv: vec2f) -> VsOut {\n"
     "  var o: VsOut;\n"
     "  o.pos = vec4f(corner, 0.0, 1.0);\n"
@@ -165,7 +168,7 @@ static const char kCompWgsl[] =
     "  let sc = textureSample(scene_tex, samp, i.uv);\n"
     "  let li = textureSample(light_tex, samp, i.uv);\n"
     "  let inten = max(li.r, max(li.g, li.b));\n"
-    "  let k = clamp(0.22 + inten, 0.0, 1.0);\n"
+    "  let k = clamp(res.amb + inten, 0.0, 1.0);\n"
     "  return vec4f(sc.rgb * k, 1.0);\n"
     "}\n";
 
@@ -284,7 +287,8 @@ int nh_init(int w, int h, const char *title) {
     g_ctx.vb_done[1] = 1;
     g_ctx.vb_done[2] = 1;
     g_ctx.vb_ix = 0;
-    float res[4] = { (float)scfg.width, (float)scfg.height, 0, 0 };
+    g_ctx.gi_amb = 0.22f;
+    float res[4] = { (float)scfg.width, (float)scfg.height, g_ctx.gi_amb, 0 };
     wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uniform, 0, res, 16);
 
     WGPUBindGroupLayoutEntry entries[3];
@@ -484,7 +488,7 @@ int nh_begin_frame(void) {
             scfg.height = h;
             wgpuSurfaceConfigure(g_ctx.surface, &scfg);
         }
-        float res[4] = { (float)w, (float)h, 0, 0 };
+        float res[4] = { (float)w, (float)h, g_ctx.gi_amb, 0 };
         wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uniform, 0, res, 16);
     }
     return 0;
@@ -840,6 +844,14 @@ int nh_draw_lights(const float *inst, uint64_t n) {
     wi.userdata1 = (void *)(uintptr_t)i;
     wgpuQueueOnSubmittedWorkDone(g_ctx.queue, wi);
     return 0;
+}
+
+/// Sets the GI ambient floor (0..1); rewrites the shared uniform buffer.
+void nh_set_gi(float amb) {
+    g_ctx.gi_amb = amb;
+    if (!g_ctx.ready || g_ctx.uniform == NULL) return;
+    float u[4] = { 0.0f, 0.0f, amb, 0.0f };
+    wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uniform, 0, u, 16);
 }
 
 uint32_t nh_keys(void) { return g_ctx.keys; }
