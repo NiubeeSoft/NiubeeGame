@@ -1,15 +1,43 @@
 # NiubeeGame Windows 包
 
-## 这是什么
+Blood 语言游戏引擎的 Windows 演示（`win-demo`）：多实体 ECS 确定性模拟 +
+wgpu-native / Direct3D12 窗口渲染。本包随 CI 产出，附预编译 `win-demo.exe`。
 
-Blood 语言游戏引擎的 Windows 可构建源码包：多实体 ECS 模拟（`runtime/`）+
-wgpu-native/Direct3D12 窗口后端（`packages/niubee.host/host_win.c`，已用
-mingw-w64 交叉验证可编译）+ 无 UI  toolkit 依赖的 demo（`experiments/win-demo/`）。
+## 已下载 Release 压缩包？直接运行（推荐，无需构建）
 
-## 在 Windows 上构建（一条命令）
+如果你从 Releases 下载了 `NiubeeGame-win-<版本>.zip`：
 
-前置（一次性）：Blood Windows 工具链（见 Blood 仓库 docs/windows-bootstrap.md）+
-Visual Studio Build Tools（"Desktop development with C++"）。
+1. 解压到任意目录；
+2. 确认 `win-demo.exe` 与 `wgpu_native.dll` 在**同一文件夹**（压缩包已放在一处）；
+3. 双击 `win-demo.exe`，或在终端运行 `.\win-demo.exe`。
+
+会打开一个 448×280 窗口，终端同时打印 `fps / tick / collected` 状态行。
+
+### 操作（键盘）
+
+| 按键 | 作用 |
+|------|------|
+| ← / → | 左右移动 |
+| SPACE | 跳跃 |
+| ESC | 退出 |
+
+> 宿主层（`host_win.c`）已实现 XInput 手柄读取与震动（`nh_gamepad_buttons` /
+> `nh_gamepad_axes`），但本 demo 当前仅接入键盘输入；手柄接入是后续小改动。
+
+### 你会看到什么
+
+- **程序化生成关卡**（固定种子，跨平台逐字节一致）：浮动平台、orb、木箱；
+- **追击 AI**：敌人先按边界巡逻，玩家进入范围且视线无遮挡时转身追你；
+- 弹板、飞行敌人、带帧动画循环的巡逻敌人；
+- 跳跃 / 收集音效；
+- 60Hz 固定步长**确定性模拟**（同一种子 => 同一结果，便于回放与测试）。
+
+---
+
+## 从源码构建（可选）
+
+前置（一次性）：Visual Studio Build Tools（勾选"使用 C++ 的桌面开发"）。
+脚本会在需要时自动下载固定版 wgpu-native 与 Blood 编译器。
 
 ```powershell
 .\scripts\build-win.ps1
@@ -17,21 +45,19 @@ Visual Studio Build Tools（"Desktop development with C++"）。
 ```
 
 产物 `win-demo.exe` 需与 `wgpu_native.dll` 同目录（脚本会自动复制）。
-
-## 操作
-
-←/→ 移动 · SPACE 跳 · ESC 退出。终端每秒打印 `win demo: fps=… tick=… collected=…`。
+该脚本是 CI `build-win` job 的本地等价实现。
 
 ## 架构说明
 
 - 模拟与渲染解耦：固定步长 60Hz 确定性模拟；present 被 vsync pace 到面板刷新率
   （换高刷屏自动跟随，终端 fps 会变化）。
-- `host_win.c` 与 macOS 的 `host.m` 实现同一套 C API（nh_init/nh_begin_frame/
-  nh_submit_quads/nh_keys/...），Blood 侧绑定平台无关（package.blood 按平台分 Ffi 段）。
+- `host_win.c` 与 macOS 的 `host.m` 实现同一套 C API（nh_init / nh_begin_frame /
+  nh_submit_quads / nh_keys / ...），Blood 侧绑定平台无关（package.blood 按平台分
+  Ffi 段）。
 - 本包不含 macOS 预编译库（vendor/）；Windows 构建只需 vendor-win/。
 
 ## 为什么这个 Mac 上没有现成 .exe
 
-Blood 的 windows-x64 目标链接需要 MSVC CRT/导入库（Windows SDK），macOS 上不存在；
-Apple clang 的内置 intrinsics 又与 mingw 头冲突。官方支持路径即在 Windows 上构建，
-本包即为该路径的完整输入。C 侧已在本机用 mingw-w64 验证可编译（host_win.o）。
+Blood 的 windows-x64 目标链接需要 MSVC CRT / 导入库（Windows SDK），macOS 上不存在；
+Apple clang 的内置 intrinsics 又与 mingw 头冲突。官方支持路径即在 Windows 上构建
+（或直接使用 CI 产出的 Release 压缩包）。C 侧已在本机用 mingw-w64 验证可编译。
