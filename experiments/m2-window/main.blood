@@ -53,6 +53,7 @@ const DEAD_Y: f32 = -999.0f32
     press_jump: bool
     host_ok: bool
     seq: u64
+    render_alpha: f32
 }
 
 fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, b: f32) {
@@ -72,20 +73,40 @@ fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, 
     v.push(bl.x); v.push(bl.y); v.push(re); v.push(ge); v.push(be); v.push(1.0f32)
 }
 
-fn build_frame(w: niubee.runtime.World) -> Vec<f32> {
+/// Linear interpolation for render-side smoothing: the simulation runs at a
+/// fixed 60 Hz while present follows the panel refresh; lerping between the
+/// previous and current tick positions keeps motion fluid on high-Hz displays.
+fn lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+fn build_frame(w: niubee.runtime.World, prev: [f32], alpha: f32) -> Vec<f32> {
     let v = Vec.with_capacity<f32>((ORBS + 16u64) * 36u64)
     for i in 0..w.plat_n {
         let r = w.plats[i]
         push_quad(mut v, r.x + r.w / 2.0f32, r.y + r.h / 2.0f32, r.w / 2.0f32, r.h / 2.0f32, 0.38f32, 0.41f32, 0.50f32)
     }
     let p = w.player
-    push_quad(mut v, p.x, p.y, p.hw, p.hh, 0.91f32, 0.72f32, 0.25f32)
+    let px = if prev[0] <= -900.0f32 { p.x } else { lerp(prev[0], p.x, alpha) }
+    let py = if prev[1] <= -900.0f32 { p.y } else { lerp(prev[1], p.y, alpha) }
+    push_quad(mut v, px, py, p.hw, p.hh, 0.91f32, 0.72f32, 0.25f32)
     for i in 0..w.ent_n {
         let e = w.ents[i]
         if !e.alive { continue }
-        push_ent(mut v, i, e.x, e.y, e.hw, e.hh)
+        let ox = if prev[2 + i * 2u64] <= -900.0f32 { e.x } else { lerp(prev[2 + i * 2u64], e.x, alpha) }
+        let oy = if prev[3 + i * 2u64] <= -900.0f32 { e.y } else { lerp(prev[3 + i * 2u64], e.y, alpha) }
+        push_ent(mut v, i, ox, oy, e.hw, e.hh)
     }
     v
+}
+
+/// Captures current positions into `prev` (sentinel -999 for dead orbs).
+fn capture_prev(w: niubee.runtime.World, mut prev: Vec<f32>) {
+    prev[0] = w.player.x
+    prev[1] = w.player.y
+    for i in 0..ORBS {
+        let e = w.ents[i]
+        prev[2 + i * 2u64] = e.x
+        prev[3 + i * 2u64] = if e.alive { e.y } else { -999.0f32 }
+    }
 }
 
 fn push_ent(mut v: Vec<f32>, i: u64, x: f32, y: f32, hw: f32, hh: f32) {
@@ -197,9 +218,10 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost } {
     let now0 = std.perf.now_ns()
     let panel_hz = niubee.host.NiubeeHost.nh_display_hz().to_u64()
     let world = setup_world()
-    let st0 = State { snap: Snap { px: 0.0f32, py: 0.0f32, phw: 0.0f32, phh: 0.0f32, plats: [niubee.runtime.RECT_ZERO; 8], plat_n: 0u64 }, tick: 0u64, collected: 0u64, ent_n: 0u64, fps: 0u64, frames: 0u64, win_ns: now0, render_ns: 0u64, render_frames: 0u64, panel_hz, pres_sum_ns: 0u64, pres_cnt: 0u64, pres_min_ns: 0u64, pres_max_ns: 0u64, last_pres_ns: 0u64, delta_ms: 0u64, hold_left_ns: 0u64, hold_right_ns: 0u64, press_jump: false, host_ok, seq: 0u64 }
+    let st0 = State { snap: Snap { px: 0.0f32, py: 0.0f32, phw: 0.0f32, phh: 0.0f32, plats: [niubee.runtime.RECT_ZERO; 8], plat_n: 0u64 }, tick: 0u64, collected: 0u64, ent_n: 0u64, fps: 0u64, frames: 0u64, win_ns: now0, render_ns: 0u64, render_frames: 0u64, panel_hz, pres_sum_ns: 0u64, pres_cnt: 0u64, pres_min_ns: 0u64, pres_max_ns: 0u64, last_pres_ns: 0u64, delta_ms: 0u64, hold_left_ns: 0u64, hold_right_ns: 0u64, press_jump: false, host_ok, seq: 0u64, render_alpha: 1.0f32 }
     let st = st0
     sync_snap(mut st, world)
+    let prev_buf = Vec.filled<f32>((2 + ORBS * 2u64) * 1u64, -999.0f32)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let px = Vec.filled<u8>(CW * CH * 4u64, 0u8)
     let acc_ns = 0u64
@@ -212,7 +234,7 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost } {
         open = sh.poll_inputs_with(2u64, mut into, mut scene, mut st, text, draw, on)
         loops += 1u64
         if open && st.host_ok {
-            let verts = build_frame(world)
+            let verts = build_frame(world, prev_buf.view_of(), st.render_alpha)
             let t0 = std.perf.now_ns()
             let rc = niubee.host.NiubeeHost.nh_draw_offscreen(verts.view_of(), verts.len())
             let t1 = std.perf.now_ns()
@@ -240,6 +262,9 @@ fn run_window() -> u8 needs { ui.WindowHost, niubee.host.NiubeeHost } {
             }
             acc_ns = acc
             st.seq += 1u64
+            let alpha = acc.to_f32() / niubee.runtime.TICK_NS.to_f32()
+            st.render_alpha = if alpha > 1.0f32 { 1.0f32 } else { alpha }
+            capture_prev(world, mut prev_buf)
             sync_snap(mut st, world)
             let kind = scene.step_with(st, mut sh, text, draw)
             if !(kind is ui.engine.FrameKind.Idle) {
