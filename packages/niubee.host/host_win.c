@@ -446,16 +446,14 @@ int nh_init(int w, int h, const char *title) {
 /// composition messages, so we never hand those to the dispatcher.
 static void nh_pump_messages(void) {
     MSG msg;
-    while (PeekMessageW(&msg, NULL, WM_KEYFIRST, WM_KEYLAST, PM_REMOVE)) {
+    // Dispatch EVERY queued message. Filtering to only the key-message range
+    // starves the rest of the queue -- notably the system's responsiveness
+    // probe (WM_NULL) and WM_PAINT/mouse/size messages -- which makes Windows
+    // mark the window "Not Responding" even though the render loop is running.
+    while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) { g_ctx.quit = 1; continue; }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
-    }
-    while (PeekMessageW(&msg, NULL, WM_DESTROY, WM_DESTROY, PM_REMOVE)) {
-        TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-    while (PeekMessageW(&msg, NULL, WM_QUIT, WM_QUIT, PM_REMOVE)) {
-        g_ctx.quit = 1;
     }
 }
 
@@ -463,6 +461,18 @@ static void nh_rumble_clear(void);
 
 int nh_begin_frame(void) {
     if (!g_ctx.ready) return 1;
+    // Cap the loop near display refresh. FIFO present already paces us when it
+    // blocks; this is the safety net for when it doesn't, so an uncapped loop
+    // can't saturate a CPU core or over-present (which shows up as flicker).
+    static double hz = 0.0, last_ms = 0.0;
+    LARGE_INTEGER freq, cnt;
+    QueryPerformanceFrequency(&freq);
+    if (hz == 0.0) hz = (double)freq.QuadPart;
+    QueryPerformanceCounter(&cnt);
+    double now_ms = (double)cnt.QuadPart / hz * 1000.0;
+    if (last_ms != 0.0 && now_ms - last_ms < 15.0) Sleep((DWORD)(15.0 - (now_ms - last_ms)));
+    QueryPerformanceCounter(&cnt);
+    last_ms = (double)cnt.QuadPart / hz * 1000.0;
     nh_rumble_clear();
     nh_pump_messages();
     if (g_ctx.quit) return 1;
