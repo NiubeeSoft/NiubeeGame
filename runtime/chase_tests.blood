@@ -1,0 +1,59 @@
+namespace niubee.runtime
+
+fn sim_chase() -> f32 {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 150.0f32, 240.0f32, 12.0f32, 12.0f32)
+    spawn_chasing_enemy(mut w, 100.0f32, 240.0f32, 50.0f32, 200.0f32, 70.0f32)
+    for i in 0..40u64 {
+        let input = Input { left: i % 7u64 == 0u64, right: i % 5u64 == 0u64, jump: false, jump_held: false }
+        step_tick(mut w, input)
+    }
+    w.ents[0].x
+}
+
+test "chase: enemy pursues player within range" {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 150.0f32, 240.0f32, 12.0f32, 12.0f32)
+    spawn_chasing_enemy(mut w, 100.0f32, 240.0f32, 50.0f32, 200.0f32, 70.0f32)
+    let start_x = w.ents[0].x
+    for _ in 0..10u64 {
+        step_tick(mut w, Input { left: false, right: false, jump: false })
+    }
+    // Player sits to the right (150 > 100) and within CHASE_RANGE: enemy closes in.
+    assert w.ents[0].x > start_x
+}
+
+test "chase: enemy out of range patrols within bounds" {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 400.0f32, 240.0f32, 12.0f32, 12.0f32)
+    spawn_chasing_enemy(mut w, 100.0f32, 240.0f32, 80.0f32, 120.0f32, 70.0f32)
+    for _ in 0..60u64 {
+        step_tick(mut w, Input { left: false, right: false, jump: false })
+    }
+    // Player is far (dist 300 > CHASE_RANGE): the enemy must keep patrolling.
+    assert w.ents[0].x >= 80.0f32
+    assert w.ents[0].x <= 120.0f32
+}
+
+test "chase: set_ent_chase toggles pursuit on a plain enemy" {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 150.0f32, 240.0f32, 12.0f32, 12.0f32)
+    spawn_enemy(mut w, 100.0f32, 240.0f32, 50.0f32, 200.0f32, 70.0f32)
+    set_ent_chase(mut w, 0u64, true)
+    assert w.ents[0].chase
+    let x0 = w.ents[0].x
+    for _ in 0..8u64 {
+        step_tick(mut w, Input { left: false, right: false, jump: false })
+    }
+    assert w.ents[0].x > x0
+}
+
+test "chase: simulation is deterministic" {
+    let a = sim_chase()
+    let b = sim_chase()
+    assert a == b
+}

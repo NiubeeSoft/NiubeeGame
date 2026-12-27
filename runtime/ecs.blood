@@ -85,6 +85,10 @@ pub const MAX_ENTS: u64 = 256u64
     kind: u64 = 0u64
     /// Flying enemies bob vertically instead of staying at spawn height.
     fly: bool = false
+    /// When true and the player is within CHASE_RANGE, a kind-1 enemy pursues
+    /// the player instead of patrolling. Off by default, so existing worlds keep
+    /// their patrol behaviour bit-for-bit.
+    chase: bool = false
     /// Ticks spent at rest; dynamic bodies sleep once settled (stack stability).
     sleep: u64 = 0u64
     /// Sprite animation index, 1-based into World.anims; 0 = not animated.
@@ -102,6 +106,12 @@ pub const BODY_SLEEP_TICKS: u64 = 30u64
 
 /// Upward launch speed of a bounce pad (px/s).
 pub const PAD_LAUNCH: f32 = -700.0f32
+
+/// Horizontal distance within which a chasing enemy pursues the player (px).
+pub const CHASE_RANGE: f32 = 120.0f32
+/// Pursuit speed of a chasing enemy (px/s); slower than the player so it can be
+/// outrun.
+pub const ENEMY_CHASE_SPEED: f32 = 90.0f32
 
 pub const ENT_ZERO: Ent = Ent { x: 0.0f32, y: 0.0f32, vx: 0.0f32, vy: 0.0f32, hw: 6.0f32, hh: 6.0f32, alive: false }
 
@@ -159,6 +169,19 @@ pub fn spawn_player(mut w: World, x: f32, y: f32, hw: f32, hh: f32) {
 pub fn spawn_flying_enemy(mut w: World, x: f32, y: f32, lo: f32, hi: f32, speed: f32) -> bool {
     let ok = spawn_enemy(mut w, x, y, lo, hi, speed)
     if ok { w.ents[w.ent_n - 1u64].fly = true }
+    ok
+}
+
+/// Enable or disable chase AI on an entity (kind 1). A chasing enemy pursues the
+/// player when within CHASE_RANGE instead of patrolling between its bounds.
+pub fn set_ent_chase(mut w: World, i: u64, on: bool) {
+    if i < w.ent_n { w.ents[i].chase = on }
+}
+
+/// Spawns a patrolling enemy that switches to chasing the player when close.
+pub fn spawn_chasing_enemy(mut w: World, x: f32, y: f32, lo: f32, hi: f32, speed: f32) -> bool {
+    let ok = spawn_enemy(mut w, x, y, lo, hi, speed)
+    if ok { w.ents[w.ent_n - 1u64].chase = true }
     ok
 }
 
@@ -339,10 +362,22 @@ fn step_ents(mut w: World) {
             continue
         }
         if ne.kind == 1u64 {
-            // Patrol: horizontal only, flip at bounds, respawn on contact.
+            // Movement: pursue the player when chasing and within range, else
+            // patrol (flip at bounds). Respawn-on-contact below is unchanged.
+            let chasing = false
+            if ne.chase {
+                let pdx = w.player.x - ne.x
+                if pdx.abs() < CHASE_RANGE {
+                    let dir = if pdx > 0.0f32 { 1.0f32 } else { -1.0f32 }
+                    ne.vx = dir * ENEMY_CHASE_SPEED
+                    chasing = true
+                }
+            }
             ne.x += ne.vx * TICK_DT
-            if ne.x < w.ent_lo[i] { ne.x = w.ent_lo[i]; ne.vx = -ne.vx }
-            if ne.x > w.ent_hi[i] { ne.x = w.ent_hi[i]; ne.vx = -ne.vx }
+            if !chasing {
+                if ne.x < w.ent_lo[i] { ne.x = w.ent_lo[i]; ne.vx = -ne.vx }
+                if ne.x > w.ent_hi[i] { ne.x = w.ent_hi[i]; ne.vx = -ne.vx }
+            }
             if ne.fly {
                 // Deterministic vertical bob keyed off the tick counter.
                 ne.vy = std.f32.cos((w.tick.to_f32() + i.to_f32() * 37.0f32) * 0.08f32) * 60.0f32
