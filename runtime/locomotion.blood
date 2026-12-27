@@ -1,0 +1,59 @@
+namespace niubee.runtime
+
+// Character locomotion animation selection. Maps kinematic state (grounded,
+// horizontal speed, vertical speed) to one of idle/run/jump/fall, with optional
+// hysteresis so an animation doesn't flicker when a character hovers near the
+// run threshold or briefly leaves the ground. Pure logic => deterministic and
+// identical on desktop, WASM/mobile and headless CI.
+
+/// Animation ids for a character's four locomotion states.
+@derive(Copy) pub struct LocomotionAnims {
+    pub idle: u64
+    pub run: u64
+    pub jump: u64
+    pub fall: u64
+}
+
+/// Consecutive ticks a differing desired state must persist before the
+/// controller commits to it (debounce / hysteresis).
+pub const ANIM_HYSTERESIS: u64 = 4u64
+
+/// Stateless selection: the animation for a mover right now. `h_speed` is
+/// absolute horizontal speed; `v_speed` is vertical (negative = rising).
+pub fn locomotion_anim(a: LocomotionAnims, on_ground: bool, h_speed: f32, v_speed: f32, run_threshold: f32) -> u64 {
+    if !on_ground {
+        if v_speed < 0.0f32 { a.jump } else { a.fall }
+    } else if h_speed > run_threshold {
+        a.run
+    } else {
+        a.idle
+    }
+}
+
+/// Stateful controller that debounces `locomotion_anim`: a switch only commits
+/// once the desired state has held for ANIM_HYSTERESIS consecutive ticks, so a
+/// character jittering around the run threshold keeps a stable animation.
+@derive(Copy) pub struct AnimController {
+    pub current: u64
+    pub settle: u64
+}
+
+/// Start a controller playing `idle`.
+pub fn anim_controller_new(idle: u64) -> AnimController {
+    AnimController { current: idle, settle: 0u64 }
+}
+
+/// Advance the controller one tick in place; `c.current` then holds the stable
+/// animation to play. Mutates `c` (call with `mut` at the call site).
+pub fn anim_controller_update(mut c: AnimController, a: LocomotionAnims, on_ground: bool, h_speed: f32, v_speed: f32, run_threshold: f32) {
+    let desired = locomotion_anim(a, on_ground, h_speed, v_speed, run_threshold)
+    if desired == c.current {
+        c.settle = 0u64
+    } else {
+        c.settle = c.settle + 1u64
+        if c.settle >= ANIM_HYSTERESIS {
+            c.current = desired
+            c.settle = 0u64
+        }
+    }
+}

@@ -1,0 +1,58 @@
+namespace niubee.runtime
+
+fn loco() -> LocomotionAnims {
+    LocomotionAnims { idle: 1u64, run: 2u64, jump: 3u64, fall: 4u64 }
+}
+
+test "locomotion: selects state from kinematics" {
+    let a = loco()
+    // grounded + slow => idle
+    assert locomotion_anim(a, true, 0.0f32, 0.0f32, 30.0f32) == 1u64
+    // grounded + fast => run
+    assert locomotion_anim(a, true, 50.0f32, 0.0f32, 30.0f32) == 2u64
+    // airborne + rising (v < 0) => jump
+    assert locomotion_anim(a, false, 10.0f32, -100.0f32, 30.0f32) == 3u64
+    // airborne + falling (v > 0) => fall
+    assert locomotion_anim(a, false, 10.0f32, 100.0f32, 30.0f32) == 4u64
+}
+
+test "locomotion: hysteresis prevents threshold flicker" {
+    let a = loco()
+    let c = anim_controller_new(1u64)
+    // Toggle speed across the threshold (30) every tick: the desired state flips
+    // run/idle each tick and never sustains long enough to commit a switch.
+    for i in 0..10u64 {
+        let h = if i % 2u64 == 0u64 { 50.0f32 } else { 10.0f32 }
+        anim_controller_update(mut c, a, true, h, 0.0f32, 30.0f32)
+    }
+    assert c.current == 1u64
+}
+
+test "locomotion: sustained change commits after hysteresis" {
+    let a = loco()
+    let c = anim_controller_new(1u64)
+    let committed_at = 0u64
+    for i in 0..10u64 {
+        anim_controller_update(mut c, a, true, 50.0f32, 0.0f32, 30.0f32)
+        if c.current == 2u64 && committed_at == 0u64 { committed_at = i + 1u64 }
+    }
+    assert c.current == 2u64
+    // Commits exactly once the desired state has held ANIM_HYSTERESIS ticks.
+    assert committed_at == ANIM_HYSTERESIS
+}
+
+fn seq_final() -> u64 {
+    let a = loco()
+    let c = anim_controller_new(1u64)
+    for i in 0..20u64 {
+        let on_ground = i % 3u64 != 0u64
+        let h = (i % 5u64).to_f32() * 12.0f32
+        let v = if i % 2u64 == 0u64 { -50.0f32 } else { 50.0f32 }
+        anim_controller_update(mut c, a, on_ground, h, v, 30.0f32)
+    }
+    c.current
+}
+
+test "locomotion: controller is deterministic" {
+    assert seq_final() == seq_final()
+}
