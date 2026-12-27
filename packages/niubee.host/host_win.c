@@ -582,7 +582,7 @@ int nh_draw_instances(const float *inst, uint64_t n, int offscreen) {
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     wgpuRenderPassEncoderSetPipeline(rp, g_ctx.ipipe);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g_ctx.ubg, 0, NULL);
-    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.uq, 0, 6 * 2 * sizeof(float));
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.uq, 0, 6 * 4 * sizeof(float));
     wgpuRenderPassEncoderSetVertexBuffer(rp, 1, g_ctx.ibuf[i], 0, bytes);
     wgpuRenderPassEncoderDraw(rp, 6, (uint32_t)n, 0, 0);
     wgpuRenderPassEncoderEnd(rp);

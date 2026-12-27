@@ -570,7 +570,7 @@ int nh_init_offscreen(int w, int h) {
         vstate.bufferCount = 2;
         vstate.buffers = bufs;
         WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
-        cts.format = g_ctx.format;
+        cts.format = WGPUTextureFormat_BGRA8Unorm;
         WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
         fstate.module = imod;
         fstate.entryPoint = sv("fs");
@@ -777,7 +777,7 @@ int nh_draw_instances(const float *inst, uint64_t n, int offscreen) {
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     wgpuRenderPassEncoderSetPipeline(rp, g_ctx.ipipe);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g_ctx.ubg, 0, NULL);
-    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.uq, 0, 6 * 2 * sizeof(float));
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.uq, 0, 6 * 4 * sizeof(float));
     wgpuRenderPassEncoderSetVertexBuffer(rp, 1, g_ctx.ibuf[i], 0, bytes);
     wgpuRenderPassEncoderDraw(rp, 6, (uint32_t)n, 0, 0);
     wgpuRenderPassEncoderEnd(rp);
@@ -789,9 +789,9 @@ int nh_draw_instances(const float *inst, uint64_t n, int offscreen) {
         src.origin = (WGPUOrigin3D){ 0, 0, 0 };
         WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
         dst.buffer = g_orb;
-        dst.layout.bytesPerRow = (uint32_t)((g_px_len / 4) * 4);
-        dst.layout.rowsPerImage = (uint32_t)(g_px_len / 4);
-        WGPUExtent3D extent = { .width = (uint32_t)(g_px_len / 4), .height = 1, .depthOrArrayLayers = 1 };
+        dst.layout.bytesPerRow = (uint32_t)g_ctx.ow * 4;
+        dst.layout.rowsPerImage = (uint32_t)g_ctx.oh;
+        WGPUExtent3D extent = { .width = (uint32_t)g_ctx.ow, .height = (uint32_t)g_ctx.oh, .depthOrArrayLayers = 1 };
         wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent);
     }
     WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
