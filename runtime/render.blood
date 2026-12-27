@@ -115,3 +115,78 @@ pub fn fb_draw_world_lights(mut fb: Framebuffer, w: World) {
         fb_add_glow(mut fb, e.x, e.y, rad, cr, cg, cb)
     }
 }
+
+/// Sample the texture atlas at tile `tile` (an ATLAS_N x ATLAS_N grid of
+/// ATLAS_TILE-sized cells) at normalised coords (u, v) in [0,1) within the tile,
+/// nearest-neighbour. Returns RGBA. Pure integer/pixel math => deterministic.
+pub fn sample_atlas(atlas: [u8], aw: u64, tile: u64, u: f32, v: f32) -> (u8, u8, u8, u8) {
+    let tx = (tile % ATLAS_N) * ATLAS_TILE
+    let ty = (tile / ATLAS_N) * ATLAS_TILE
+    let ux = (u * ATLAS_TILE.to_f32()).to_u64()
+    let vy = (v * ATLAS_TILE.to_f32()).to_u64()
+    let px = tx + if ux >= ATLAS_TILE { ATLAS_TILE - 1u64 } else { ux }
+    let py = ty + if vy >= ATLAS_TILE { ATLAS_TILE - 1u64 } else { vy }
+    let i = (py * aw + px) * 4u64
+    (atlas[i], atlas[i + 1u64], atlas[i + 2u64], atlas[i + 3u64])
+}
+
+/// Atlas tile id for an entity by kind (mirrors the GPU instance builder's
+/// tile selection): orbs cycle hues, enemies/pads/crates map to their tiles.
+fn ent_tile(kind: u64, fly: bool, i: u64) -> u64 {
+    if kind == 0u64 { return 2u64 + (i % 4u64) }
+    if kind == 1u64 { if fly { return 9u64 } else { return 6u64 } }
+    if kind == 2u64 { return 8u64 }
+    if kind == 3u64 { return 10u64 }
+    11u64
+}
+
+/// Draw one entity as an atlas-textured quad: its screen rect samples the tile
+/// (nearest-neighbour), clipped to the framebuffer. This is the sprite path —
+/// flat coloured rects become real textured sprites once the atlas holds art.
+fn draw_textured_entity(mut fb: Framebuffer, ex: f32, ey: f32, hw: f32, hh: f32, atlas: [u8], aw: u64, tile: u64) {
+    let fw = fb.w.to_f32()
+    let fh = fb.h.to_f32()
+    let x0 = ex - hw
+    let y0 = ey - hh
+    let x1 = ex + hw
+    let y1 = ey + hh
+    let fullw = x1 - x0
+    let fullh = y1 - y0
+    if fullw <= 0.0f32 || fullh <= 0.0f32 { return }
+    let cx0 = if x0 < 0.0f32 { 0.0f32 } else { x0 }
+    let cy0 = if y0 < 0.0f32 { 0.0f32 } else { y0 }
+    let cx1 = if x1 > fw { fw } else { if x1 < 0.0f32 { 0.0f32 } else { x1 } }
+    let cy1 = if y1 > fh { fh } else { if y1 < 0.0f32 { 0.0f32 } else { y1 } }
+    if cx1 <= cx0 || cy1 <= cy0 { return }
+    let ix0 = cx0.to_u64()
+    let iy0 = cy0.to_u64()
+    let ix1 = cx1.to_u64()
+    let iy1 = cy1.to_u64()
+    for py in iy0..iy1 {
+        let v = (py.to_f32() + 0.5f32 - y0) / fullh
+        for px in ix0..ix1 {
+            let u = (px.to_f32() + 0.5f32 - x0) / fullw
+            let (r, g, b, _a) = sample_atlas(atlas, aw, tile, u, v)
+            fb_set_pixel(mut fb, px, py, r, g, b)
+        }
+    }
+}
+
+/// Render a world with atlas-TEXTURED entities (platforms stay flat grey, the
+/// player and entities sample their atlas tiles), then the GI light pass is
+/// typically applied on top via `fb_draw_world_lights`.
+pub fn fb_draw_world_textured(mut fb: Framebuffer, w: World, atlas: [u8], aw: u64) {
+    fb_clear(mut fb, 16u8, 18u8, 28u8)
+    for i in 0..w.plat_n {
+        let r = w.plats[i]
+        draw_rect_world(mut fb, r.x, r.y, r.w, r.h, 96u8, 104u8, 128u8)
+    }
+    let p = w.player
+    draw_textured_entity(mut fb, p.x, p.y, p.hw, p.hh, atlas, aw, 0u64)
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if !e.alive { continue }
+        let tile = ent_tile(e.kind, e.fly, i)
+        draw_textured_entity(mut fb, e.x, e.y, e.hw, e.hh, atlas, aw, tile)
+    }
+}
