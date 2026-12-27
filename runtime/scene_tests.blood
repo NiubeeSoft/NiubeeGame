@@ -60,3 +60,34 @@ test "scene: enemy patrol bounds and speed survive round-trip" {
     assert w2.ent_hi[0] == 320.0f32
     assert w2.ent_speed[0] == 70.0f32
 }
+
+test "scene: moving platform patrol survives round-trip" {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 80.0f32, 200.0f32, 12.0f32, 12.0f32)
+    // A moving platform patrolling [100, 300] at 60 px/s.
+    add_moving_platform(mut w, Rect { x: 150.0f32, y: 170.0f32, w: 100.0f32, h: 14.0f32 }, 100.0f32, 300.0f32, 60.0f32)
+    let s = world_to_scene(w)
+    let s2 = scene_load(scene_save(s))?
+    let w2 = scene_to_world(s2)
+    assert w2.plat_n == 2u64
+    // Platform 1 is the moving one: bounds + speed preserved through JSON.
+    assert w2.plat_lo[1] == 100.0f32
+    assert w2.plat_hi[1] == 300.0f32
+    assert w2.plat_vx[1] == 60.0f32
+    // The static ground (platform 0) keeps zero velocity.
+    assert w2.plat_vx[0] == 0.0f32
+}
+
+test "scene: reloaded moving platform actually moves" {
+    let w = new_world()
+    add_moving_platform(mut w, Rect { x: 150.0f32, y: 170.0f32, w: 100.0f32, h: 14.0f32 }, 100.0f32, 300.0f32, 60.0f32)
+    let s = world_to_scene(w)
+    let w2 = scene_to_world(scene_load(scene_save(s))?)
+    let x0 = w2.plats[0].x
+    for _ in 0..30u64 {
+        step_tick(mut w2, Input { left: false, right: false, jump: false })
+    }
+    // step_plats drives it; it must have displaced from its spawn x.
+    assert w2.plats[0].x != x0
+}

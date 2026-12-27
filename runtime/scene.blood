@@ -8,12 +8,18 @@ namespace niubee.runtime
 // Format is JSON via @derive(std.Json): human-editable, tool-friendly, and
 // round-trips losslessly for the scalar/Vec fields used here.
 
-/// A platform rectangle (the ground is just a wide platform).
+/// A platform rectangle (the ground is just a wide platform). When `speed` is
+/// non-zero the platform patrols horizontally between `lo` and `hi` (left-edge
+/// bounds); `speed == 0` means static. Mirrors the ECS moving-platform arrays so
+/// motion survives a save/load round-trip.
 @derive(std.Json) pub struct ScenePlat {
     pub x: f32
     pub y: f32
     pub w: f32
     pub h: f32
+    pub lo: f32 = 0.0f32
+    pub hi: f32 = 0.0f32
+    pub speed: f32 = 0.0f32
 }
 
 /// An entity spec. `kind` matches the ECS entity kind (0 orb, 1 enemy, 2 pad,
@@ -51,7 +57,13 @@ pub fn world_to_scene(w: World) -> Scene {
     let plats = Vec.new<ScenePlat>()
     for i in 0..w.plat_n {
         let r = w.plats[i]
-        plats.push(ScenePlat { x: r.x, y: r.y, w: r.w, h: r.h })
+        // A platform is moving iff its velocity is non-zero (static platforms
+        // keep plat_vx == 0). Capture patrol bounds + signed speed for reload.
+        let moving = w.plat_vx[i] != 0.0f32
+        let lo = if moving { w.plat_lo[i] } else { 0.0f32 }
+        let hi = if moving { w.plat_hi[i] } else { 0.0f32 }
+        let sp = if moving { w.plat_vx[i] } else { 0.0f32 }
+        plats.push(ScenePlat { x: r.x, y: r.y, w: r.w, h: r.h, lo: lo, hi: hi, speed: sp })
     }
     let ents = Vec.new<SceneEnt>()
     for i in 0..w.ent_n {
@@ -81,7 +93,12 @@ pub fn scene_to_world(s: Scene) -> World {
     let w = new_world()
     spawn_player(mut w, s.player_x, s.player_y, s.player_hw, s.player_hh)
     for p in s.plats {
-        add_platform(mut w, Rect { x: p.x, y: p.y, w: p.w, h: p.h })
+        let rect = Rect { x: p.x, y: p.y, w: p.w, h: p.h }
+        if p.speed != 0.0f32 {
+            add_moving_platform(mut w, rect, p.lo, p.hi, p.speed)
+        } else {
+            add_platform(mut w, rect)
+        }
     }
     for e in s.ents {
         if e.kind == 0u64 {
