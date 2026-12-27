@@ -44,6 +44,7 @@ typedef struct {
     WGPUTexture ltex;
     WGPUTextureView ltview;
     float gi_amb;
+    WGPUBuffer ambbuf;
     WGPUBuffer uniform;
     WGPUBuffer vbuf[3];
     int vb_done[3];
@@ -616,16 +617,18 @@ static void nh_gi_ensure(void) {
     if (g_ctx.stex == NULL || g_ctx.ltex == NULL) { g_gi_ready = 0; return; }
     g_ctx.stview = wgpuTextureCreateView(g_ctx.stex, NULL);
     g_ctx.ltview = wgpuTextureCreateView(g_ctx.ltex, NULL);
-    WGPUBindGroupLayoutEntry ce[3];
+    WGPUBindGroupLayoutEntry ce[4];
     ce[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Fragment,
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
     ce[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
     ce[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
         .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    ce[3] = (WGPUBindGroupLayoutEntry){ .binding = 3, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform, .minBindingSize = 16 } };
     WGPUBindGroupLayoutDescriptor cbl = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     cbl.entries = ce;
-    cbl.entryCount = 3;
+    cbl.entryCount = 4;
     g_ctx.cbgl = wgpuDeviceCreateBindGroupLayout(g_ctx.device, &cbl);
     WGPUPipelineLayoutDescriptor cpld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     cpld.bindGroupLayouts = &g_ctx.cbgl;
@@ -682,11 +685,20 @@ static void nh_gi_ensure(void) {
     e1.binding = 1; e1.textureView = g_ctx.ltview;
     WGPUBindGroupEntry e2 = WGPU_BIND_GROUP_ENTRY_INIT;
     e2.binding = 2; e2.sampler = g_ctx.asamp;
-    WGPUBindGroupEntry centries[3] = { e0, e1, e2 };
+    WGPUBufferDescriptor abd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    abd.size = 16;
+    abd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    g_ctx.ambbuf = wgpuDeviceCreateBuffer(g_ctx.device, &abd);
+    if (g_ctx.ambbuf == NULL) { g_gi_ready = 0; return; }
+    float au[4] = { 0.0f, 0.0f, g_ctx.gi_amb, 0.0f };
+    wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.ambbuf, 0, au, 16);
+    WGPUBindGroupEntry e3 = WGPU_BIND_GROUP_ENTRY_INIT;
+    e3.binding = 3; e3.buffer = g_ctx.ambbuf; e3.offset = 0; e3.size = 16;
+    WGPUBindGroupEntry centries[4] = { e0, e1, e2, e3 };
     WGPUBindGroupDescriptor cbgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     cbgd.layout = g_ctx.cbgl;
     cbgd.entries = centries;
-    cbgd.entryCount = 3;
+    cbgd.entryCount = 4;
     g_ctx.cbg = wgpuDeviceCreateBindGroup(g_ctx.device, &cbgd);
     if (g_ctx.cbg == NULL) { g_gi_ready = 0; }
 }
@@ -849,9 +861,9 @@ int nh_draw_lights(const float *inst, uint64_t n) {
 /// Sets the GI ambient floor (0..1); rewrites the shared uniform buffer.
 void nh_set_gi(float amb) {
     g_ctx.gi_amb = amb;
-    if (!g_ctx.ready || g_ctx.uniform == NULL) return;
+    if (!g_ctx.ready || g_ctx.ambbuf == NULL) return;
     float u[4] = { 0.0f, 0.0f, amb, 0.0f };
-    wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uniform, 0, u, 16);
+    wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.ambbuf, 0, u, 16);
 }
 
 uint32_t nh_keys(void) { return g_ctx.keys; }
