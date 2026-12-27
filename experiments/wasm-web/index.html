@@ -57,6 +57,9 @@
     // Session meta-progress across the infinite procedural levels.
     let levelsCleared = 0;
     let totalOrbsAll = 0;
+    // Latest sim results, mirrored for the read-only test hook.
+    let hookCollected = 0;
+    let hookTotal = 0;
 
     function bindHold(id, key) {
       const el = document.getElementById(id);
@@ -99,6 +102,14 @@
 
         const W = 448, H = 280, need = W * H * 3;
         const ptr = instance.exports.blood_alloc(need, 1);
+        // Per-tick input history: one byte per tick (bit0 left, bit1 right,
+        // bit2 jump). The wasm re-simulation reads this so tap/release controls
+        // behave like a real platformer (movement persists after key release)
+        // instead of re-applying the current keys across the whole history.
+        // Sized generously; the view is rebuilt each frame because rendering
+        // grows wasm memory (which detaches typed-array views).
+        const HIST_CAP = 1 << 20;
+        const histPtr = instance.exports.blood_alloc(HIST_CAP, 1);
         const img = ctx.createImageData(W, H);
         for (let j = 3; j < img.data.length; j += 4) img.data[j] = 255;
 
@@ -110,16 +121,26 @@
           get keys() { return { left: keys.left, right: keys.right, jump: keys.jump }; },
           get seed() { return seed.toString(); },
           get status() { return out.textContent; },
-          get hud() { return hud.textContent; }
+          get hud() { return hud.textContent; },
+          get collected() { return hookCollected; },
+          get total() { return hookTotal; }
         };
 
         function frame() {
+          // Record this tick's held input into the history, then advance. The
+          // wasm re-simulates ticks 0..tick-1 applying each tick's own input.
+          if (tick < HIST_CAP) {
+            const hv = new Uint8Array(instance.exports.memory.buffer, histPtr, HIST_CAP);
+            hv[tick] = (keys.left ? 1 : 0) | (keys.right ? 2 : 0) | (keys.jump ? 4 : 0);
+          }
           tick += 1;
-          const ret = instance.exports.niubee_render_input(ptr, need, seed, BigInt(tick), keys.left, keys.right, keys.jump);
+          const ret = instance.exports.niubee_render_input_hist(ptr, need, histPtr, HIST_CAP, seed, BigInt(tick));
           const written = Number(BigInt(ret) & 0xFFFFFFFFn);
           if (written !== need) { out.textContent = "render failed (wrote " + written + " of " + need + ")"; return; }
           const collected = Number((BigInt(ret) >> 32n) & 0xFFFFn);
           const total = Number(BigInt(ret) >> 48n);
+          hookCollected = collected;
+          hookTotal = total;
           const rgb = new Uint8Array(instance.exports.memory.buffer, ptr, need);
           for (let i = 0, j = 0; i < need; i += 3, j += 4) {
             img.data[j] = rgb[i];

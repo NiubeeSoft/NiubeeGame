@@ -188,6 +188,28 @@ async function main() {
     check("Space keydown sets jump=1", kJ.jump === 1, JSON.stringify(kJ));
     await key("Space", 32, "keyUp"); await sleep(120);
 
+    // 6. Input responsiveness (the per-tick-history fix): holding a direction
+    //    collects orbs, and the gain PERSISTS after release. Under the old
+    //    constant-input re-sim, releasing the key reset the trajectory to the
+    //    idle one (collected fell back to baseline); with history it stays high.
+    const c0 = await evaluate("window.__niubee.collected");
+    await key("ArrowRight", 39, "keyDown");
+    let peak = c0;
+    const holdUntil = Date.now() + 1200;
+    while (Date.now() < holdUntil) {
+      const cc = await evaluate("window.__niubee.collected");
+      if (cc > peak) peak = cc;
+      await sleep(60);
+    }
+    await key("ArrowRight", 39, "keyUp");
+    await sleep(600); // let the released trajectory settle
+    const cAfter = await evaluate("window.__niubee.collected");
+    const gain = peak - c0;
+    check("holding right collects orbs beyond idle", gain >= 3, `idle=${c0} peak=${peak}`);
+    check("movement persists after release (responsive controls)",
+      cAfter >= c0 + Math.floor(gain * 0.5),
+      `after=${cAfter} peak=${peak} idle=${c0} (retained ${gain > 0 ? Math.round(100 * (cAfter - c0) / gain) : 0}% of gain)`);
+
     ws.close();
   } catch (e) {
     console.error("test error:", e.message || e);
