@@ -497,6 +497,94 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if crh3 is .Some(v) { cr_h = cr_h + v.to_i64() * 100i64 }
     let comp_res = cr_h * 10000i64 + cres.loads.to_i64() * 100i64 + cres.hits.to_i64()
 
-    say("wasm-probe: tick=${w.tick} px=${px} py=${py} collected=${collected} anim_tile=${cur} ecs_anim_tile=${ecs_tile} scene_ents=${scene_ents} scene_px=${scene_px} audio_n=${audio_n} audio_sample=${audio_sample} music_n=${music_n} music_sample=${music_sample} rng_acc=${racc} gen_plats=${gen_plats} gen_ents=${gen_ents} gen_sum=${gsum} replay_tick=${replay_tick} replay_x=${replay_x} path_len=${path_len} path_sum=${path_sum} ray_t=${ray_t} los_blocked=${los_blocked} part_spawned=${part_spawned} part_alive=${part_alive} part_sum=${part_sum} ff_sum=${ff_sum} pipe_x=${pipe_x} pipe_collected=${pipe_collected} pipe_part=${pipe_part} render_sum=${render_sum} cam_sum=${cam_sum} crender_sum=${crender_sum} shake_sum=${shake_sum} blit_sum=${blit_sum} comp_q=${comp_q} comp_t=${comp_t} comp_i=${comp_i} comp_s=${comp_s} comp_l=${comp_l} comp_n=${comp_n} comp_p=${comp_p} comp_g=${comp_g} comp_ph=${comp_ph} comp_nav=${comp_nav} comp_r=${comp_r} comp_u=${comp_u} comp_a=${comp_a} comp_m=${comp_m} comp_e=${comp_e} comp_res=${comp_res}\n")?
+    // --- Component library determinism, batch 2 (rounds 23-29): theme,
+    // character body with slopes, resource dependency graph, input event
+    // queue, crowd navigation, and box-based scene statics.
+    // UI theme resolution fold.
+    let cth = niubee.runtime.uit_new()
+    let ctrec = niubee.runtime.UiThemeRec { type_name: "Button", fg_r: 0.2f32, fg_g: 0.9f32, fg_b: 0.4f32, fg_a: 1.0f32, bg_r: 0.1f32, bg_g: 0.1f32, bg_b: 0.1f32, bg_a: 0.8f32, font_size: 22.0f32, padding: 6.0f32 }
+    let _cts = niubee.runtime.uit_set(mut cth, ctrec)
+    let ctlook = niubee.runtime.uit_look(cth, "Button")
+    let ctdflt = niubee.runtime.uit_look(cth, "Label")
+    let comp_th = (ctlook.fg_g * 1000.0f32).to_i64() * 100000i64 + (ctlook.font_size * 100.0f32).to_i64() * 100i64 + (ctdflt.font_size * 10.0f32).to_i64()
+
+    // Character body: walk onto a gentle ramp and follow its surface.
+    let ccw = niubee.runtime.cb_world_new()
+    let _ccs = niubee.runtime.cb_add_static(mut ccw, niubee.runtime.AABB3 { min: niubee.runtime.v3(-20.0f32, -2.0f32, -20.0f32), max: niubee.runtime.v3(20.0f32, 0.0f32, 20.0f32) })
+    let _ccr = niubee.runtime.cb_add_ramp(mut ccw, niubee.runtime.Ramp3 { axis: 0u64, x0: 2.0f32, z0: -5.0f32, x1: 6.0f32, z1: 5.0f32, y_lo: 0.0f32, y_hi: 1.0f32 })
+    let ccb0 = niubee.runtime.char_new(0.0f32, 0.0f32, 0.0f32, 0.4f32, 1.6f32)
+    let ccb = ccb0
+    let cci = 0u64
+    while cci < 60u64 {
+        niubee.runtime.char_step(ccw, mut ccb, niubee.runtime.v3(4.0f32, 0.0f32, 0.0f32), -18.0f32, 1.0f32 / 60.0f32, 0.7853981f32, 0.3f32)
+        cci = cci + 1u64
+    }
+    let comp_cb = (ccb.pos.x * 1000.0f32).to_i64() * 100000i64 + (ccb.pos.y * 1000.0f32).to_i64() * 100i64 + (if ccb.on_slope { 1i64 } else { 0i64 })
+
+    // Resource dependency chain + idle sweep (both idle resources free: the
+    // sweep re-checks liveness per candidate, so the dependent goes too).
+    let cdr = niubee.runtime.res_new()
+    let cdra = niubee.runtime.res_load(mut cdr, "mat", niubee.runtime.RES_DATA, [1u8])
+    let cdrb = niubee.runtime.res_load(mut cdr, "tex", niubee.runtime.RES_TEXTURE, [2u8])
+    let cdrh_a = 0u64
+    let cdrh_b = 1u64
+    if cdra is .Some(v) { cdrh_a = v }
+    if cdrb is .Some(v) { cdrh_b = v }
+    let _cdrd = niubee.runtime.res_depend(mut cdr, cdrh_a, cdrh_b)
+    let _cdrd2 = niubee.runtime.res_unref(mut cdr, cdrh_a)
+    let _cdrd3 = niubee.runtime.res_unref(mut cdr, cdrh_b)
+    let cdr_sweep = niubee.runtime.res_unload_idle(mut cdr)
+    let comp_rd = cdr_sweep.to_i64() * 100i64 + cdr.deps.len().to_i64()
+
+    // Input event translation over a scripted two-frame history.
+    let ciev_q = niubee.runtime.iev_queue_new()
+    let ciev_im = niubee.runtime.im_new()
+    let _ciev_b = niubee.runtime.im_bind(mut ciev_im, 0u64, niubee.runtime.IM_B_KEY, 8u64, 0.0f32)
+    let cievr = niubee.runtime.input_source_new()
+    cievr.keys = 8u32
+    niubee.runtime.iev_translate(mut ciev_q, cievr, ciev_im)
+    let cievs1 = Vec.new<niubee.runtime.InputEvent>()
+    let cien1 = niubee.runtime.iev_drain(mut ciev_q, mut cievs1)
+    let cievr2 = niubee.runtime.input_source_new()
+    niubee.runtime.iev_translate(mut ciev_q, cievr2, ciev_im)
+    let cievs2 = Vec.new<niubee.runtime.InputEvent>()
+    let cien2 = niubee.runtime.iev_drain(mut ciev_q, mut cievs2)
+    let comp_ie = cien1.to_i64() * 100i64 + cien2.to_i64()
+
+    // Crowd navigation: area-target + avoiding steps around a wall.
+    let ccn = niubee.runtime.nav_world_new(8u64, 8u64)
+    let caw = 1u64
+    while caw < 6u64 {
+        niubee.runtime.nav_set_blocked(mut ccn.grid, 3u64, caw, true)
+        caw = caw + 1u64
+    }
+    let _ccna = niubee.runtime.nav_add_agent(mut ccn, 1u64, 0u64, 3u64)
+    let _ccnt = niubee.runtime.nav_set_target_area(mut ccn, 1u64, 6u64, 3u64, 0u64)
+    let ccni = 0u64
+    while ccni < 200u64 {
+        niubee.runtime.nav_step_avoiding(mut ccn, 1u64, 3.0f32, 1.0f32 / 60.0f32)
+        ccni = ccni + 1u64
+    }
+    let comp_cn = (ccn.agents[0].px * 100.0f32).to_i64() * 1000i64 + (ccn.agents[0].py * 100.0f32).to_i64()
+
+    // Scene document with full-extent boxes instantiates and lands a body.
+    let cbx_doc = niubee.runtime.si_doc_new()
+    cbx_doc.boxes.push(niubee.runtime.SiBox { minx: -5.0f32, miny: -1.0f32, minz: -5.0f32, maxx: 5.0f32, maxy: 0.0f32, maxz: 5.0f32 })
+    let cbx_node = niubee.runtime.SiNode { name: "drop", parent: "", px: 0.0f32, py: 3.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: true, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    cbx_doc.nodes.push(cbx_node)
+    let cbx_meshes = Vec.new<niubee.runtime.Mesh>()
+    let cbx_opt = niubee.runtime.si_instantiate(cbx_doc, cbx_meshes, 1.0f32 / 60.0f32)
+    let comp_bx = 0i64
+    if cbx_opt is .Some(be) {
+        let be2 = be
+        let bxi = 0u64
+        while bxi < 120u64 {
+            let _bxr = niubee.runtime.me_frame(mut be2, 1.0f32 / 60.0f32)
+            bxi = bxi + 1u64
+        }
+        comp_bx = (be2.phy.bodies[0].pos.y * 1000.0f32).to_i64()
+    }
+
+    say("wasm-probe: tick=${w.tick} px=${px} py=${py} collected=${collected} anim_tile=${cur} ecs_anim_tile=${ecs_tile} scene_ents=${scene_ents} scene_px=${scene_px} audio_n=${audio_n} audio_sample=${audio_sample} music_n=${music_n} music_sample=${music_sample} rng_acc=${racc} gen_plats=${gen_plats} gen_ents=${gen_ents} gen_sum=${gsum} replay_tick=${replay_tick} replay_x=${replay_x} path_len=${path_len} path_sum=${path_sum} ray_t=${ray_t} los_blocked=${los_blocked} part_spawned=${part_spawned} part_alive=${part_alive} part_sum=${part_sum} ff_sum=${ff_sum} pipe_x=${pipe_x} pipe_collected=${pipe_collected} pipe_part=${pipe_part} render_sum=${render_sum} cam_sum=${cam_sum} crender_sum=${crender_sum} shake_sum=${shake_sum} blit_sum=${blit_sum} comp_q=${comp_q} comp_t=${comp_t} comp_i=${comp_i} comp_s=${comp_s} comp_l=${comp_l} comp_n=${comp_n} comp_p=${comp_p} comp_g=${comp_g} comp_ph=${comp_ph} comp_nav=${comp_nav} comp_r=${comp_r} comp_u=${comp_u} comp_a=${comp_a} comp_m=${comp_m} comp_e=${comp_e} comp_res=${comp_res} comp_th=${comp_th} comp_cb=${comp_cb} comp_rd=${comp_rd} comp_ie=${comp_ie} comp_cn=${comp_cn} comp_bx=${comp_bx}\n")?
     0u8
 }
