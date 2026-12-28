@@ -13,16 +13,22 @@ namespace bot.playtest
 // jump/walk reachability envelope, platform-aware edge drops, unstick hops,
 // enemy threat scan with a timed retreat window, and a cornered leap-in-place.
 //
-// Baseline findings (20 seeds, 90s cap, clear = 60% of orbs):
-// - Greedy reflex play clears ~8/20 seeds, avg ~42% collected => reaching the
-//   60% threshold requires above-greedy (planned, route-using) play. Useful
-//   calibration point: challenging but not unfair for engaged players.
-// - Known pathological seed 20261233: a chasing enemy camps the spawn fall
-//   path, producing an endless respawn loop the bot cannot break (it never
-//   touches ground to leap). Level-design observation: keeping chase enemies
-//   away from the spawn point (or brief spawn protection) would remove this
-//   trap - candidate gen_level tweak, deferred until real-player data confirms
-//   it matters (humans have timing/route tools the reflex bot lacks).
+// Baseline findings (100-seed run; default N_SEEDS=20 keeps quick runs fast -
+// raise it for deeper stats):
+// - Greedy reflex play clears 44/100 seeds, avg 44% collected, avg clear time
+//   ~900 ticks (15s) => reaching the 60% threshold requires above-greedy
+//   (planned, route-using) play. Calibration point: challenging but not unfair
+//   for engaged players.
+// - Stalls (<20% collected) affect ~13% of seeds, but correlation analysis
+//   showed they are NOT primarily level unfairness: only 3/13 stalled seeds
+//   had an enemy within 100px of spawn, versus 31/87 non-stalled seeds -
+//   stalls mostly reflect the bot's route-planning skill ceiling.
+// - Spawn threats (enemy within 100px of spawn) occur in 34% of seeds yet
+//   91% of them are handled without stalling (retreat + corner-leap suffice;
+//   humans have better tools still). One rare hard case exists (seed
+//   20261233: a chaser camps the spawn fall path -> endless respawn loop),
+//   but a gen_level fairness tweak is NOT evidence-backed as a stall fix -
+//   deferred unless real-player data shows spawn frustration matters.
 
 const SEED_BASE: u64 = 20261228u64
 const N_SEEDS: u64 = 20u64
@@ -147,12 +153,25 @@ fn bot_input(w: niubee.runtime.World, stuck: u64, tgt: u64) -> niubee.runtime.In
     inp
 }
 
-/// Runs one seed end-to-end; returns (cleared, ticks_used, collected, total).
-fn run_seed(seed: u64) -> (bool, u64, u64, u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// Runs one seed end-to-end; returns (cleared, ticks_used, collected, total,
+/// spawn_threat_px) where spawn_threat_px is the closest enemy's distance to
+/// the player spawn at level start - a level-fairness metric (an enemy camping
+/// the spawn fall path creates an endless respawn loop for weak play).
+fn run_seed(seed: u64) -> (bool, u64, u64, u64, f32) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let scene = niubee.runtime.gen_level(seed, 40u64, 6u64)
     let w = niubee.runtime.scene_to_world(scene)
     let total = niubee.runtime.orbs_remaining(w)
     let target = total * CLEAR_NUM / CLEAR_DEN
+    // Spawn-threat telemetry: closest kind-1 enemy to the spawn point at t=0.
+    let threat = 99999.0f32
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if e.kind != 1u64 { continue }
+        let dx = e.x - scene.player_x
+        let dy = e.y - scene.player_y
+        let d = std.f32.sqrt(dx * dx + dy * dy)
+        if d < threat { threat = d }
+    }
     let stuck = 0u64
     let last_x = w.player.x
     let t = 0u64
@@ -251,17 +270,19 @@ fn run_seed(seed: u64) -> (bool, u64, u64, u64) needs { std.sys.Stdio } fails { 
             say(dbg.to_str() ?? "?")?
         }
     }
-    (w.collected >= target, t, w.collected, total)
+    (w.collected >= target, t, w.collected, total, threat)
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     say("bot-playtest: greedy orb-seeker, 20 procedural seeds, cap 90s, clear = 60% of orbs\n")?
     let cleared_n = 0u64
+    let threatened_n = 0u64
     let sum_ticks = 0u64
     let sum_pct = 0u64
     for s in 0..N_SEEDS {
         let seed = SEED_BASE + s
-        let (cleared, t, col, tot) = run_seed(seed)?
+        let (cleared, t, col, tot, threat) = run_seed(seed)?
+        if threat < 100.0f32 { threatened_n = threatened_n + 1u64 }
         if cleared {
             cleared_n = cleared_n + 1u64
             sum_ticks = sum_ticks + t
@@ -273,7 +294,9 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         buf.push_u64(seed)
         buf.push_str("  collected ")
         buf.push_u64(pct)
-        buf.push_str("%  ")
+        buf.push_str("%  threat=")
+        buf.push_u64(threat.to_i64().to_u64())
+        buf.push_str("px  ")
         if cleared {
             buf.push_str("CLEAR @ ")
             buf.push_u64(t)
@@ -297,6 +320,11 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         buf.push_u64(sum_ticks / cleared_n)
         buf.push_str(" ticks")
     }
+    buf.push_str("  |  spawn-threat: ")
+    buf.push_u64(threatened_n)
+    buf.push_str("/")
+    buf.push_u64(N_SEEDS)
+    buf.push_str(" seeds start with an enemy within 100px of spawn")
     buf.push_str("\n")
     say(buf.to_str() ?? "?")?
     0u8
