@@ -525,7 +525,15 @@ jobs:
           case "$bout" in *"batch done fails=0"*) ;; *) echo "::error::batch failed: $bout"; exit 1;; esac
           v=$(/tmp/scene-tool /tmp/fx.json getprop 1 speed)
           [ "$v" = "7.25" ] || { echo "::error::batch edit not persisted: $v"; exit 1; }
-          echo "scene-tool smoke OK (incl. undo/redo journal + batch)"
+          # Undo-after-batch (round 72): the journal must revert the batch's
+          # addnode and redo must restore it - editor automation closed loop.
+          /tmp/scene-tool /tmp/fx.json undo >/dev/null || { echo "::error::undo after batch failed"; exit 1; }
+          n=$(/tmp/scene-tool /tmp/fx.json info | head -1)
+          case "$n" in *"nodes=2"*) ;; *) echo "::error::undo did not revert addnode: $n"; exit 1;; esac
+          /tmp/scene-tool /tmp/fx.json redo >/dev/null || { echo "::error::redo after batch failed"; exit 1; }
+          n2=$(/tmp/scene-tool /tmp/fx.json info | head -1)
+          case "$n2" in *"nodes=3"*) ;; *) echo "::error::redo did not re-add node: $n2"; exit 1;; esac
+          echo "scene-tool smoke OK (incl. undo/redo journal + batch + undo-after-batch)"
 
   android-spike:
     name: android spike (NDK compile+link)
