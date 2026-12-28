@@ -173,3 +173,93 @@ test "physics raycast: nearest hit wins, kinds and cutoffs correct" {
     let ht = phy_ray_cast(tw, v3(0.0f32, 5.0f32, 0.0f32), down, 100.0f32, true)
     if ht is .Some(r) { assert r.body_id == 3u64 } else { assert false }
 }
+
+test "physics queries: sphere overlap reports bodies and statics in order" {
+    let w = phy_world_new()
+    // Ground slab under everything.
+    assert phy_add_static(mut w, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 0.5f32, 0.0f32), 0.5f32, 0.0f32, false)
+    assert phy_add_body(mut w, 2u64, v3(1.2f32, 0.5f32, 0.0f32), 0.5f32, 0.0f32, false)
+    assert phy_add_body(mut w, 3u64, v3(50.0f32, 0.5f32, 0.0f32), 0.5f32, 0.0f32, false)
+    // Sphere at the origin touching both near bodies and the ground.
+    let hits = phy_query_overlap(w, v3(0.0f32, 0.5f32, 0.0f32), 1.5f32, false)
+    // Bodies first (insertion order), then statics.
+    let ok = hits.len() >= 2u64
+    assert ok
+    assert hits[0].kind == 0u64 && hits[0].body_id == 1u64
+    let saw_two = false
+    let i = 0u64
+    while i < hits.len() {
+        if hits[i].kind == 0u64 && hits[i].body_id == 2u64 { saw_two = true }
+        if hits[i].kind == 1u64 && hits[i].static_idx == 0u64 { saw_two = true }
+        i = i + 1u64
+    }
+    assert saw_two
+    // Far body excluded.
+    let far_hit = false
+    let j = 0u64
+    while j < hits.len() {
+        if hits[j].body_id == 3u64 { far_hit = true }
+        j = j + 1u64
+    }
+    assert !far_hit
+}
+
+test "physics queries: trigger visibility gates overlap results" {
+    let w = phy_world_new()
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, true)
+    let hidden = phy_query_overlap(w, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, false)
+    assert hidden.len() == 0u64
+    let shown = phy_query_overlap(w, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, true)
+    assert shown.len() == 1u64 && shown[0].body_id == 1u64
+}
+
+test "physics queries: ray-all returns sorted hits consistent with nearest" {
+    let w = phy_world_new()
+    // Two slabs stacked along the ray path at y=0 and y=-5.
+    assert phy_add_static(mut w, AABB3 { min: v3(-2.0f32, 0.0f32, -2.0f32), max: v3(2.0f32, 0.5f32, 2.0f32) })
+    assert phy_add_static(mut w, AABB3 { min: v3(-2.0f32, -5.0f32, -2.0f32), max: v3(2.0f32, -4.5f32, 2.0f32) })
+    let down = v3(0.0f32, -1.0f32, 0.0f32)
+    let all = phy_query_ray_all(w, v3(0.0f32, 5.0f32, 0.0f32), down, 100.0f32, false)
+    assert all.len() == 2u64
+    // Sorted by distance: first slab entry at y=0.5 (dist 4.5), second at y=-4.5 (dist 9.5).
+    assert phy_close(all[0].dist, 4.5f32, 1.0e-5)
+    assert phy_close(all[1].dist, 9.5f32, 1.0e-5)
+    assert all[0].static_idx == 0u64 && all[1].static_idx == 1u64
+    // Nearest-only cast agrees with the first hit.
+    let nearest = phy_ray_cast(w, v3(0.0f32, 5.0f32, 0.0f32), down, 100.0f32, false)
+    if nearest is .Some(r) {
+        assert phy_close(r.dist, all[0].dist, 1.0e-9)
+    } else { assert false }
+    // max_dist cuts the far hit.
+    let cut = phy_query_ray_all(w, v3(0.0f32, 5.0f32, 0.0f32), down, 5.0f32, false)
+    assert cut.len() == 1u64
+}
+
+fn phyq_build_demo() -> PhyWorld {
+        let w = phy_world_new()
+        assert phy_add_static(mut w, AABB3 { min: v3(-5.0f32, -1.0f32, -5.0f32), max: v3(5.0f32, 0.0f32, 5.0f32) })
+        assert phy_add_body(mut w, 1u64, v3(0.0f32, 1.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+    return w
+}
+
+test "physics queries: identical worlds give identical query results" {
+    let a = phyq_build_demo()
+    let b = phyq_build_demo()
+    let ha = phy_query_overlap(a, v3(0.0f32, 0.5f32, 0.0f32), 2.0f32, false)
+    let hb = phy_query_overlap(b, v3(0.0f32, 0.5f32, 0.0f32), 2.0f32, false)
+    assert ha.len() == hb.len()
+    let i = 0u64
+    while i < ha.len() {
+        assert ha[i].kind == hb[i].kind && ha[i].body_id == hb[i].body_id && ha[i].static_idx == hb[i].static_idx
+        i = i + 1u64
+    }
+    let ra = phy_query_ray_all(a, v3(0.0f32, 5.0f32, 0.0f32), v3(0.0f32, -1.0f32, 0.0f32), 50.0f32, false)
+    let rb = phy_query_ray_all(b, v3(0.0f32, 5.0f32, 0.0f32), v3(0.0f32, -1.0f32, 0.0f32), 50.0f32, false)
+    assert ra.len() == rb.len()
+    let j = 0u64
+    while j < ra.len() {
+        assert ra[j].dist == rb[j].dist && ra[j].body_id == rb[j].body_id
+        j = j + 1u64
+    }
+}

@@ -183,6 +183,106 @@ pub fn phy_separate_pairs(mut w: PhyWorld) {
     pub static_idx: u64
 }
 
+// --------------------------------------------------- Query extensions (R17) ---
+
+@derive(Copy) pub struct PhyOverlapHit {
+    /// 0 = body (see body_id), 1 = static geometry (see static_idx).
+    pub kind: u64
+    pub body_id: u64
+    pub static_idx: u64
+}
+
+/// Sphere-vs-world overlap query: every body (optionally triggers too) and
+/// static whose AABB comes within `r` of `c`. Deterministic order: bodies in
+/// insertion order, then statics in order. This is the headless equivalent of
+/// PhysicsDirectSpaceState.get_overlapping_bodies plus area queries.
+pub fn phy_query_overlap(w: PhyWorld, c: Vec3, r: f32, hits_triggers: bool) -> Vec<PhyOverlapHit> {
+    let out = Vec.new<PhyOverlapHit>()
+    let n = w.bodies.len()
+    let i = 0u64
+    while i < n {
+        let b = w.bodies[i]
+        if b.is_trigger && !hits_triggers {
+            i = i + 1u64
+            continue
+        }
+        let bx = aabb3_from_center(b.pos, b.half)
+        // Closest point on the AABB to the sphere center.
+        let cx = if c.x < bx.min.x { bx.min.x } else { if c.x > bx.max.x { bx.max.x } else { c.x } }
+        let cy = if c.y < bx.min.y { bx.min.y } else { if c.y > bx.max.y { bx.max.y } else { c.y } }
+        let cz = if c.z < bx.min.z { bx.min.z } else { if c.z > bx.max.z { bx.max.z } else { c.z } }
+        let dx = c.x - cx
+        let dy = c.y - cy
+        let dz = c.z - cz
+        if dx * dx + dy * dy + dz * dz <= r * r {
+            out.push(PhyOverlapHit { kind: 0u64, body_id: b.id, static_idx: 0u64 })
+        }
+        i = i + 1u64
+    }
+    let s = 0u64
+    while s < w.statics.len() {
+        let st = w.statics[s]
+        let cx = if c.x < st.min.x { st.min.x } else { if c.x > st.max.x { st.max.x } else { c.x } }
+        let cy = if c.y < st.min.y { st.min.y } else { if c.y > st.max.y { st.max.y } else { c.y } }
+        let cz = if c.z < st.min.z { st.min.z } else { if c.z > st.max.z { st.max.z } else { c.z } }
+        let dx = c.x - cx
+        let dy = c.y - cy
+        let dz = c.z - cz
+        if dx * dx + dy * dy + dz * dz <= r * r {
+            out.push(PhyOverlapHit { kind: 1u64, body_id: 0u64, static_idx: s })
+        }
+        s = s + 1u64
+    }
+    return out
+}
+
+/// All ray hits along the path (not just the nearest), sorted by distance -
+/// the intersect_ray equivalent. Stable insertion-order tie-breaking keeps it
+/// deterministic. Complements phy_ray_cast (nearest-only).
+pub fn phy_query_ray_all(w: PhyWorld, ro: Vec3, rd: Vec3, max_dist: f32, hits_triggers: bool) -> Vec<RayHit3> {
+    let out = Vec.new<RayHit3>()
+    let n = w.bodies.len()
+    let i = 0u64
+    while i < n {
+        let b = w.bodies[i]
+        if b.is_trigger && !hits_triggers {
+            i = i + 1u64
+            continue
+        }
+        let bx = aabb3_from_center(b.pos, b.half)
+        let t = ray3_aabb(ro, rd, bx)
+        if t is .Some(tv) {
+            if tv >= 0.0f32 && tv <= max_dist {
+                out.push(RayHit3 { dist: tv, point: v3_add(ro, v3_scale(rd, tv)), kind: 0u64, body_id: b.id, static_idx: 0u64 })
+            }
+        }
+        i = i + 1u64
+    }
+    let s = 0u64
+    while s < w.statics.len() {
+        let t = ray3_aabb(ro, rd, w.statics[s])
+        if t is .Some(tv) {
+            if tv >= 0.0f32 && tv <= max_dist {
+                out.push(RayHit3 { dist: tv, point: v3_add(ro, v3_scale(rd, tv)), kind: 1u64, body_id: 0u64, static_idx: s })
+            }
+        }
+        s = s + 1u64
+    }
+    // Insertion sort by distance (stable; lists are tiny).
+    let j = 1u64
+    while j < out.len() {
+        let key = out[j]
+        let k = j
+        while k > 0u64 && out[k - 1u64].dist > key.dist {
+            out[k] = out[k - 1u64]
+            k = k - 1u64
+        }
+        out[k] = key
+        j = j + 1u64
+    }
+    return out
+}
+
 /// Ray vs the whole world: nearest entry hit among bodies (optionally
 /// triggers too) and statics. Direction must be normalized; max_dist cuts off
 /// distant hits. Ties resolve to the lower index - fully deterministic.
