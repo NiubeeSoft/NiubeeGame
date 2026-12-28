@@ -1,0 +1,135 @@
+namespace niubee.runtime
+
+// Mini engine loop (Godot-benchmark round 7, integration): glues the W1-W5
+// component layers into ONE deterministic frame pipeline that is fully
+// headless-testable - the proof that the components compose, not just exist:
+//
+//   PackedScene --ps_to_tree--> NtWorld (node hierarchy, world transforms)
+//   per fixed tick:  TimeState accumulator -> lifecycle FIXED calls
+//                    -> physics step -> Area trigger hits
+//   per render frame: lifecycle UPDATE calls -> RScene -> rscene_compile
+//
+// Everything is pure data flow: no host, no wall clock, no closures. Two
+// engines fed identical inputs produce bit-identical frame reports, which no
+// mainstream engine can promise without special replay tooling.
+
+@derive(Copy) pub struct MeBind {
+    /// Node id whose world transform places the mesh.
+    pub node: u64
+    /// Index into the engine's mesh table.
+    pub mesh: u64
+}
+
+pub struct MiniEngine {
+    pub t: TimeState
+    pub lc: LcWorld
+    pub nt: NtWorld
+    pub phy: PhyWorld
+    pub doc: PackedScene
+    pub meshes: Vec<Mesh>
+    pub binds: Vec<MeBind>
+    pub bills: Vec<RBillboard>
+    pub cam: RCamera
+    pub light: RLight
+    pub gravity: Vec3
+    pub frame_no: u64
+}
+
+pub struct MeReport {
+    pub ticks: u64
+    pub frame_no: u64
+    pub lc_calls: Vec<LcCall>
+    pub hits: Vec<PhyHit>
+    pub plan: RPlan
+}
+
+pub fn me_new(fixed_dt: f32) -> MiniEngine {
+    MiniEngine {
+        t: time_new(fixed_dt),
+        lc: lc_world_new(),
+        nt: nt_world_new(),
+        phy: phy_world_new(),
+        doc: ps_new(),
+        meshes: Vec.new<Mesh>(),
+        binds: Vec.new<MeBind>(),
+        bills: Vec.new<RBillboard>(),
+        cam: rcam_new(v3(0.0f32, 0.0f32, 5.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.2f32, 1.6f32, 0.05f32, 64.0f32),
+        light: RLight { dir: v3(0.3f32, 1.0f32, -0.2f32), ambient: 0.35f32 },
+        gravity: v3(0.0f32, -20.0f32, 0.0f32),
+        frame_no: 0u64,
+    }
+}
+
+/// Load a PackedScene document into the engine's node tree. Fails when the
+/// document is invalid (dangling parent reference).
+pub fn me_load_scene(mut e: MiniEngine, move s: PackedScene) -> bool {
+    let tw = ps_to_tree(s)
+    let ok = false
+    if tw is .Some(w) {
+        e.nt = w
+        e.doc = s
+        ok = true
+    }
+    return ok
+}
+
+pub fn me_add_mesh(mut e: MiniEngine, m: Mesh) -> bool {
+    if e.meshes.len() >= 64u64 { return false }
+    e.meshes.push(m)
+    return true
+}
+
+pub fn me_bind(mut e: MiniEngine, node: u64, mesh: u64) -> bool {
+    e.binds.push(MeBind { node: node, mesh: mesh })
+    return true
+}
+
+/// Run one render frame: advance the fixed-step accumulator, execute that many
+/// simulation ticks (lifecycle FIXED + physics + trigger hits), then produce
+/// the render-frame lifecycle calls and the compiled draw plan.
+pub fn me_frame(mut e: MiniEngine, real_dt: f32) -> MeReport {
+    let ticks = time_advance(mut e.t, real_dt)
+    let dt = time_fixed_delta(e.t)
+    let mut_calls = Vec.new<LcCall>()
+    let i = 0u64
+    while i < ticks {
+        let step_calls = lc_fixed_step(mut e.lc)
+        let j = 0u64
+        while j < step_calls.len() {
+            mut_calls.push(step_calls[j])
+            j = j + 1u64
+        }
+        phy_step(mut e.phy, dt, e.gravity)
+        i = i + 1u64
+    }
+    let hits = phy_trigger_hits(e.phy)
+    // Render-frame lifecycle pass.
+    let upd_calls = lc_render_frame(mut e.lc)
+    let j = 0u64
+    while j < upd_calls.len() {
+        mut_calls.push(upd_calls[j])
+        j = j + 1u64
+    }
+    // Compile the draw plan: one instance per binding, placed by the node's
+    // WORLD transform (hierarchy-aware rendering).
+    let scene = rscene_new(e.cam, e.light)
+    let k = 0u64
+    while k < e.binds.len() {
+        let b = e.binds[k]
+        let wt = nt_world_transform(e.nt, b.node)
+        if wt is .Some(t) {
+            if b.mesh < e.meshes.len() {
+                scene.insts.push(RMeshInst { mesh: b.mesh, t: t })
+            }
+        }
+        k = k + 1u64
+    }
+    let m = 0u64
+    while m < e.bills.len() {
+        scene.bills.push(e.bills[m])
+        m = m + 1u64
+    }
+    let plan = rscene_compile(scene, e.meshes)
+    e.frame_no = e.frame_no + 1u64
+    return MeReport { ticks: ticks, frame_no: e.frame_no - 1u64, lc_calls: mut_calls, hits: hits, plan: plan }
+}

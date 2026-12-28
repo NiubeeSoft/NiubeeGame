@@ -47,6 +47,7 @@
 | W3b（已交付） | `packed_scene.blood`：PackedScene/PsNode，ps_add/to_tree/save/load，父名引用严格解析 | 往返+确定性测试 |
 | W4（已交付） | `physics_comp.blood`：phy_world_new/add_body/add_static/step/trigger_hits | 单元+确定性测试 |
 | W5（已交付） | `render_comp.blood`：rcam_view_proj/rmesh_world/rscene_compile（平面化顶点流+重基索引+9-float 实例流） | 单元+确定性测试 |
+| R7 集成（已交付） | `mini_engine.blood`：PackedScene→Node 树→生命周期→物理→渲染计划的单管线帧循环 | 端到端+确定性测试 |
 
 ## 4. W1 API 摘要
 
@@ -118,6 +119,17 @@
   逐字段对齐）。运行时层**不调用宿主**（分离 lint 护栏），实验层负责把 RPlan 绑到窗口
   符号。未知网格索引是确定性跳过而非 panic。5 个测试：相机 NDC 中心/朝向、世界烘焙
   数值期望、draw call 偏移与索引重基、公告板布局、双场景逐位一致。
+
+### Round 7 交付（集成验证）
+
+- **迷你引擎循环**（`runtime/mini_engine.blood`）：把 W1-W5 组件串成一条确定性帧
+  管线并 headless 可测——`me_new` 聚合 TimeState/LcWorld/NtWorld/PhyWorld/PackedScene/
+  网格表/绑定；`me_frame(real_dt)` 一帧内完成：固定步累加器产出 N 个 tick → 每 tick
+  跑生命周期 FIXED + 物理步进 → Area 触发命中 → 渲染帧生命周期 UPDATE → 按 Node 树
+  **世界变换**放置网格实例 → rscene_compile 出绘制计划。4 个端到端测试：场景加载+
+  2-tick 帧+Awake/Start/Fixed×2/Update 精确顺序+层级放置的顶点烘焙+物理落地静止、
+  触发命中流入帧报告、time.scale=0 暂停模拟但保留渲染、双引擎 60 帧逐位一致。
+  **超越点实证**：整条引擎管线可逐位复现——主流引擎需要专用回放工具才能做到这一点。
 
 ### 后续路线（对齐 Godot 概念，逐轮推进）
 
