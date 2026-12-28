@@ -175,6 +175,10 @@ pub fn cb_ground_query(w: CbWorld, x: f32, z: f32, from_y: f32, snap: f32) -> Op
     /// refused against static/mover boxes whose vertical span overlaps the
     /// body (side-face collision); false keeps legacy pass-through behavior.
     pub wall_collide: bool = false
+    /// Crouched posture (old round 202): halves the effective body height for
+    /// boxes, ceiling probes and wall hits so low passages admit the body;
+    /// false keeps the full height bit-for-bit.
+    pub crouched: bool = false
 }
 
 pub fn char_new(x: f32, y: f32, z: f32, half: f32, height: f32) -> CharBody {
@@ -184,7 +188,7 @@ pub fn char_new(x: f32, y: f32, z: f32, half: f32, height: f32) -> CharBody {
 fn cb_box(cb: CharBody) -> AABB3 {
     AABB3 {
         min: v3(cb.pos.x - cb.half, cb.pos.y, cb.pos.z - cb.half),
-        max: v3(cb.pos.x + cb.half, cb.pos.y + cb.height, cb.pos.z + cb.half),
+        max: v3(cb.pos.x + cb.half, cb.pos.y + cb_eff_height(cb), cb.pos.z + cb.half),
     }
 }
 
@@ -336,8 +340,8 @@ pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32
         // stops at a static box's bottom face and upward velocity zeroes.
         if cb.check_ceiling {
             let ceil = cb_ceiling_above(w, cb, cb.vel.y * dt)
-            if ceil >= 0.0f32 && cb.pos.y + cb.height + cb.vel.y * dt > ceil {
-                cb.pos.y = ceil - cb.height
+            if ceil >= 0.0f32 && cb.pos.y + cb_eff_height(cb) + cb.vel.y * dt > ceil {
+                cb.pos.y = ceil - cb_eff_height(cb)
                 cb.vel.y = 0.0f32
             } else {
                 cb.pos.y = ny
@@ -408,6 +412,13 @@ pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32
     }
 }
 
+/// Effective body height (old round 202): crouching halves it for boxes,
+/// ceiling probes and wall hits; false keeps the full height.
+fn cb_eff_height(cb: CharBody) -> f32 {
+    if cb.crouched { return cb.height * 0.5f32 }
+    return cb.height
+}
+
 /// Side-face collision probe (round 164): true when the body box translated
 /// to (nx, nz) intersects any static or mover box with overlapping vertical
 /// span. Ground slabs below the feet never qualify (vertical spans touch).
@@ -417,7 +428,7 @@ fn cb_wall_hit(w: CbWorld, cb: CharBody, nx: f32, nz: f32) -> bool {
     let minz = nz - cb.half
     let maxz = nz + cb.half
     let miny = cb.pos.y
-    let maxy = cb.pos.y + cb.height
+    let maxy = cb.pos.y + cb_eff_height(cb)
     let i = 0u64
     while i < w.statics.len() {
         let b = w.statics[i]
@@ -460,7 +471,7 @@ pub fn cb_separate(mut a: CharBody, mut b: CharBody, old_a: Vec3, old_b: Vec3) -
 /// when the column overhead is clear (round 118 ceiling probe). Column overlap
 /// uses the body's half-extents, matching cb_box's footprint.
 fn cb_ceiling_above(w: CbWorld, cb: CharBody, max_up: f32) -> f32 {
-    let head = cb.pos.y + cb.height
+    let head = cb.pos.y + cb_eff_height(cb)
     let best = -1.0f32
     let i = 0u64
     while i < w.statics.len() {
