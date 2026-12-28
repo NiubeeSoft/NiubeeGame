@@ -1,0 +1,130 @@
+namespace niubee.runtime
+
+fn si_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn si_tris() -> Mesh {
+    let m = mesh_new()
+    assert mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(0.0f32, 1.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 2u16)
+    return m
+}
+
+fn si_demo_doc() -> SceneDoc {
+    let d = si_doc_new()
+    // Ground static at y=0 top surface.
+    d.statics.push(SiStatic { cx: 0.0f32, cy: -5.0f32, cz: 0.0f32, half: 5.0f32 })
+    // Root node.
+    let root = SiNode { name: "root", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: LC_F_ALL, mesh: -1i64 }
+    d.nodes.push(root)
+    // Body node under root at local (2, 4, 0): dynamic + lifecycle + mesh.
+    let body_n = SiNode { name: "crate", parent: "root", px: 2.0f32, py: 4.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: true, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: LC_F_FIXED | LC_F_UPDATE, mesh: 0i64 }
+    d.nodes.push(body_n)
+    // Trigger zone sibling.
+    let trig = SiNode { name: "zone", parent: "root", px: 2.0f32, py: 0.5f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: true, body_half: 1.0f32, body_grav: 0.0f32, body_trigger: true, lc_flags: 0u64, mesh: -1i64 }
+    d.nodes.push(trig)
+    return d
+}
+
+test "scene instantiate: doc becomes a running wired engine" {
+    let meshes = Vec.new<Mesh>()
+    meshes.push(si_tris())
+    let e_opt = si_instantiate(si_demo_doc(), meshes, 1.0f32 / 60.0f32)
+    let ran = false
+    if e_opt is .Some(e) {
+        let eng = e
+        ran = true
+        // Tree shape: root + two children.
+        assert nt_child_count(eng.nt, 0u64) == 2u64
+        // Physics: crate body spawned at the WORLD position (2,4,0) and lands.
+        assert eng.phy.bodies.len() == 2u64
+        let i = 0u64
+        while i < 300u64 {
+            let _r = me_frame(mut eng, 1.0f32 / 60.0f32)
+            i = i + 1u64
+        }
+        // Crate (body index 0) grounded above the static ground.
+        assert eng.phy.bodies[0].grounded
+        assert si_close(eng.phy.bodies[0].pos.y, 0.5f32, 1.0e-4)
+        // Lifecycle ran for the nodes that subscribed.
+        let r = me_frame(mut eng, 1.0f32 / 60.0f32)
+        let saw_fixed = false
+        let j = 0u64
+        while j < r.lc_calls.len() {
+            if r.lc_calls[j].phase == LC_PHASE_FIXED { saw_fixed = true }
+            j = j + 1u64
+        }
+        assert saw_fixed
+        // Render plan carries the crate's mesh instance.
+        assert r.plan.calls.len() == 1u64
+    }
+    assert ran
+}
+
+test "scene instantiate: invalid documents fail loudly" {
+    let meshes = Vec.new<Mesh>()
+    meshes.push(si_tris())
+    // Dangling parent.
+    let d1 = si_doc_new()
+    let n1 = SiNode { name: "orphan", parent: "ghost", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    d1.nodes.push(n1)
+    assert si_instantiate(d1, meshes, 1.0f32 / 60.0f32) is .None
+    // Mesh index out of range.
+    let d2 = si_doc_new()
+    let n2 = SiNode { name: "a", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: 9i64 }
+    d2.nodes.push(n2)
+    assert si_instantiate(d2, meshes, 1.0f32 / 60.0f32) is .None
+}
+
+test "scene instantiate: JSON round-trip yields identical simulation" {
+    let meshes = Vec.new<Mesh>()
+    meshes.push(si_tris())
+    let doc = si_demo_doc()
+    let text = si_save(doc)
+    let doc2: SceneDoc = si_load(text)?
+    let ea = si_instantiate(doc, meshes, 1.0f32 / 60.0f32)
+    let eb = si_instantiate(doc2, meshes, 1.0f32 / 60.0f32)
+    let same = false
+    if ea is .Some(x) {
+        if eb is .Some(y) {
+            let ax = x
+            let by = y
+            let i = 0u64
+            while i < 120u64 {
+                let _ra = me_frame(mut ax, 1.0f32 / 60.0f32)
+                let _rb = me_frame(mut by, 1.0f32 / 60.0f32)
+                i = i + 1u64
+            }
+            same = ax.phy.bodies[0].pos.x == by.phy.bodies[0].pos.x && ax.phy.bodies[0].pos.y == by.phy.bodies[0].pos.y && ax.phy.bodies[0].pos.z == by.phy.bodies[0].pos.z
+        }
+    }
+    assert same
+}
+
+test "scene instantiate: trigger zones flow hits through frames" {
+    let meshes = Vec.new<Mesh>()
+    meshes.push(si_tris())
+    let e_opt = si_instantiate(si_demo_doc(), meshes, 1.0f32 / 60.0f32)
+    if e_opt is .Some(e) {
+        let eng = e
+        // Run until the crate falls into the trigger zone's volume.
+        let saw_hit = false
+        let i = 0u64
+        while i < 300u64 && !saw_hit {
+            let r = me_frame(mut eng, 1.0f32 / 60.0f32)
+            let j = 0u64
+            while j < r.hits.len() {
+                if r.hits[j].a == 2u64 || r.hits[j].b == 2u64 { saw_hit = true }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        assert saw_hit
+    } else { assert false }
+}

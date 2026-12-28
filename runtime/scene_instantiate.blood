@@ -1,0 +1,127 @@
+namespace niubee.runtime
+
+// Scene instantiation (Godot-benchmark round 14): the PackedScene.instantiate()
+// equivalent. A SceneDoc describes nodes WITH component payloads - physics
+// body parameters, lifecycle subscriptions, mesh bindings - plus optional
+// static collision geometry; si_instantiate wires all of it into a ready-to-run
+// MiniEngine in one deterministic pass:
+//
+//   SceneDoc --validate--> node tree (ps machinery)
+//             --> per node: physics body at the WORLD transform position,
+//                 lifecycle node, render binding
+//             --> statics into the physics world
+//
+// This is the moment the W1-W5 layers stop being isolated modules and become
+// one authorable asset: a .json scene file on disk becomes a running simulation
+// with zero hand-written wiring. Invalid documents (dangling parents, bad mesh
+// indices) fail loudly as None rather than half-instantiating.
+
+@derive(std.Json) pub struct SiNode {
+    pub name: str
+    /// Parent node name; "" = root. Parents must precede children.
+    pub parent: str = ""
+    pub px: f32 = 0.0f32
+    pub py: f32 = 0.0f32
+    pub pz: f32 = 0.0f32
+    pub qx: f32 = 0.0f32
+    pub qy: f32 = 0.0f32
+    pub qz: f32 = 0.0f32
+    pub qw: f32 = 1.0f32
+    /// Physics body component (CollisionShape3D + RigidBody3D lite).
+    pub has_body: bool = false
+    pub body_half: f32 = 0.5f32
+    pub body_grav: f32 = 1.0f32
+    pub body_trigger: bool = false
+    /// Lifecycle subscription bitmask (LC_F_*); 0 = no lifecycle node.
+    pub lc_flags: u64 = 0u64
+    /// Render binding: mesh table index, -1 = no mesh.
+    pub mesh: i64 = -1i64
+}
+
+@derive(std.Json) pub struct SiStatic {
+    pub cx: f32
+    pub cy: f32
+    pub cz: f32
+    pub half: f32
+}
+
+@derive(std.Json) pub struct SceneDoc {
+    pub version: u64 = 2u64
+    pub nodes: Vec<SiNode>
+    pub statics: Vec<SiStatic>
+}
+
+pub fn si_doc_new() -> SceneDoc {
+    SceneDoc { version: 2u64, nodes: Vec.new<SiNode>(), statics: Vec.new<SiStatic>() }
+}
+
+/// Instantiate a scene document into a running engine. Returns None when the
+/// document is invalid: dangling parent references, duplicate names, mesh
+/// indices out of range, or capacity overflow anywhere in the target engine.
+pub fn si_instantiate(doc: SceneDoc, meshes: Vec<Mesh>, fixed_dt: f32) -> Option<MiniEngine> {
+    // Pass 1: translate to the PackedScene record format and validate refs.
+    let ps = ps_new()
+    let i = 0u64
+    while i < doc.nodes.len() {
+        let n = doc.nodes[i]
+        let q = Quat { x: n.qx, y: n.qy, z: n.qz, w: n.qw }
+        let t = Transform3D { basis: basis_from_quat(q), origin: v3(n.px, n.py, n.pz) }
+        if !ps_add(mut ps, n.name.clone(), n.parent.clone(), t) { return .None }
+        if n.mesh >= 0i64 && n.mesh.to_u64() >= meshes.len() { return .None }
+        i = i + 1u64
+    }
+    // Pass 2: load the tree, then wire components per node (ids = record order).
+    let e = me_new(fixed_dt)
+    if !me_load_scene(mut e, ps) { return .None }
+    // The engine owns a copy of the mesh table so bindings resolve at compile
+    // time without threading the table through every frame call.
+    let mi = 0u64
+    while mi < meshes.len() {
+        if !me_add_mesh(mut e, meshes[mi]) { return .None }
+        mi = mi + 1u64
+    }
+    let j = 0u64
+    while j < doc.statics.len() {
+        let s = doc.statics[j]
+        let box0 = AABB3 {
+            min: v3(s.cx - s.half, s.cy - s.half, s.cz - s.half),
+            max: v3(s.cx + s.half, s.cy + s.half, s.cz + s.half),
+        }
+        if !phy_add_static(mut e.phy, box0) { return .None }
+        j = j + 1u64
+    }
+    let k = 0u64
+    while k < doc.nodes.len() {
+        let n = doc.nodes[k]
+        if n.has_body {
+            // Bodies spawn at the node's WORLD position (hierarchy-aware).
+            let wt = nt_world_transform(e.nt, k)
+            let have_wt = false
+            let wp = v3(0.0f32, 0.0f32, 0.0f32)
+            if wt is .Some(t) {
+                have_wt = true
+                wp = t.origin
+            }
+            if !have_wt { return .None }
+            if !phy_add_body(mut e.phy, k, wp, n.body_half, n.body_grav, n.body_trigger) { return .None }
+        }
+        if n.lc_flags != 0u64 {
+            if !lc_add(mut e.lc, k, n.lc_flags) { return .None }
+        }
+        if n.mesh >= 0i64 {
+            if !me_bind(mut e, k, n.mesh.to_u64()) { return .None }
+        }
+        k = k + 1u64
+    }
+    return .Some(e)
+}
+
+/// Serialise a scene document to JSON text.
+pub fn si_save(d: SceneDoc) -> str {
+    std.json.encode(d)
+}
+
+/// Parse JSON text back into a scene document.
+pub fn si_load(text: str) -> SceneDoc fails { std.json.Bad } {
+    std.json.decode(text)?
+}
