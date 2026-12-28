@@ -1,0 +1,104 @@
+namespace niubee.runtime
+
+fn asm_clip(fps: f32, mode: u64) -> Anim {
+    let frames = [0u64, 1u64, 2u64, 3u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    return anim_make(frames, 4u64, fps, mode)
+}
+
+test "asm: param transitions drive idle-run-idle flow" {
+    let m = asm_new(0u64)
+    assert asm_add_state(mut m, 0u64, asm_clip(8.0f32, ANIM_LOOP))
+    assert asm_add_state(mut m, 1u64, asm_clip(12.0f32, ANIM_LOOP))
+    // idle -> run when speed > 0.5; run -> idle when speed < 0.5.
+    assert asm_add_transition(mut m, 0u64, 1u64, ASC_PARAM_GT, 0u64, 0.5f32, 0u64)
+    assert asm_add_transition(mut m, 1u64, 0u64, ASC_PARAM_LT, 0u64, 0.5f32, 0u64)
+    asm_play(mut m)
+    assert asm_current(m) == 0u64
+    let hi = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let r = asm_step(mut m, 0.1f32, hi)
+    if r is .Some(v) { assert v == 1u64 } else { assert false }
+    assert asm_current(m) == 1u64
+    // Clip restarted on entry.
+    assert m.st.index == 0u64
+    let lo = [0.1f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let r2 = asm_step(mut m, 0.1f32, lo)
+    if r2 is .Some(v) { assert v == 0u64 } else { assert false }
+    assert asm_current(m) == 0u64
+}
+
+test "asm: priority beats insertion order, ties keep earliest" {
+    let m = asm_new(0u64)
+    assert asm_add_state(mut m, 0u64, asm_clip(8.0f32, ANIM_LOOP))
+    assert asm_add_state(mut m, 1u64, asm_clip(8.0f32, ANIM_LOOP))
+    assert asm_add_state(mut m, 2u64, asm_clip(8.0f32, ANIM_LOOP))
+    // Both fire immediately; state 2 has higher priority.
+    assert asm_add_transition(mut m, 0u64, 1u64, ASC_NONE, 0u64, 0.0f32, 1u64)
+    assert asm_add_transition(mut m, 0u64, 2u64, ASC_NONE, 0u64, 0.0f32, 5u64)
+    asm_play(mut m)
+    let p = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let r = asm_step(mut m, 0.1f32, p)
+    if r is .Some(v) { assert v == 2u64 } else { assert false }
+    // Equal priorities: earliest insertion wins.
+    let m2 = asm_new(0u64)
+    assert asm_add_state(mut m2, 0u64, asm_clip(8.0f32, ANIM_LOOP))
+    assert asm_add_state(mut m2, 1u64, asm_clip(8.0f32, ANIM_LOOP))
+    assert asm_add_state(mut m2, 2u64, asm_clip(8.0f32, ANIM_LOOP))
+    assert asm_add_transition(mut m2, 0u64, 2u64, ASC_NONE, 0u64, 0.0f32, 3u64)
+    assert asm_add_transition(mut m2, 0u64, 1u64, ASC_NONE, 0u64, 0.0f32, 3u64)
+    asm_play(mut m2)
+    let r2 = asm_step(mut m2, 0.1f32, p)
+    if r2 is .Some(v) { assert v == 2u64 } else { assert false }
+}
+
+test "asm: no transition keeps the clip advancing" {
+    let m = asm_new(0u64)
+    assert asm_add_state(mut m, 0u64, asm_clip(8.0f32, ANIM_LOOP))
+    asm_play(mut m)
+    let p = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    // 8 fps: one step of 0.125s advances exactly one frame.
+    let r = asm_step(mut m, 0.125f32, p)
+    assert r is .None
+    assert m.st.index == 1u64
+    let r2 = asm_step(mut m, 0.125f32, p)
+    assert r2 is .None
+    assert m.st.index == 2u64
+}
+
+test "asm: invalid endpoints and duplicates refused" {
+    let m = asm_new(0u64)
+    assert asm_add_state(mut m, 0u64, asm_clip(8.0f32, ANIM_LOOP))
+    assert !asm_add_state(mut m, 0u64, asm_clip(8.0f32, ANIM_LOOP))
+    // Transition to a missing state refused.
+    assert !asm_add_transition(mut m, 0u64, 9u64, ASC_NONE, 0u64, 0.0f32, 0u64)
+    assert !asm_add_transition(mut m, 9u64, 0u64, ASC_NONE, 0u64, 0.0f32, 0u64)
+    // Unstarted machine does not step.
+    let r = asm_step(mut m, 0.1f32, [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32])
+    assert r is .None
+}
+
+fn asm_build_demo() -> AnimStateMachine {
+        let m = asm_new(0u64)
+        assert asm_add_state(mut m, 0u64, asm_clip(8.0f32, ANIM_LOOP))
+        assert asm_add_state(mut m, 1u64, asm_clip(12.0f32, ANIM_ONCE))
+        assert asm_add_transition(mut m, 0u64, 1u64, ASC_FLAG, 1u64, 0.0f32, 0u64)
+        assert asm_add_transition(mut m, 1u64, 0u64, ASC_PARAM_LT, 0u64, 0.2f32, 0u64)
+    asm_play(mut m)
+    return m
+}
+
+test "asm: identical machines stay bit-identical" {
+    let a = asm_build_demo()
+    let b = asm_build_demo()
+    let i = 0u64
+    while i < 30u64 {
+        let pa = [0.9f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let pb = [0.9f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let _ra = asm_step(mut a, 1.0f32 / 60.0f32, pa)
+        let _rb = asm_step(mut b, 1.0f32 / 60.0f32, pb)
+        i = i + 1u64
+    }
+    assert a.current == b.current
+    assert a.st.index == b.st.index
+    assert a.st.t == b.st.t
+    assert a.started == b.started
+}

@@ -1,0 +1,137 @@
+namespace niubee.runtime
+
+// Animation state machine (Godot-benchmark round 20): the AnimationNode /
+// StateMachine mental model over the existing clip primitives. States own an
+// Anim clip; transitions carry DATA conditions (param comparisons against a
+// float vector the game supplies each tick - no closures, fully deterministic);
+// asm_step advances the current clip, then fires the highest-priority true
+// transition out of the current state, restarting the destination clip.
+//
+// Condition semantics mirror the engine's determinism rules: evaluation order
+// is insertion order, ties break by priority then by order, and the parameter
+// vector is caller-owned data - identical inputs produce identical state flows.
+
+pub const ASM_MAX_STATES: u64 = 16u64
+pub const ASM_MAX_TRANS: u64 = 32u64
+
+// Condition kinds.
+pub const ASC_NONE: u64 = 0u64       // always true (fires when no better option)
+pub const ASC_PARAM_GT: u64 = 1u64   // params[param_idx] > threshold
+pub const ASC_PARAM_LT: u64 = 2u64   // params[param_idx] < threshold
+pub const ASC_FLAG: u64 = 3u64       // params[param_idx] != 0 (boolean-style)
+
+@derive(Copy) pub struct AsmState {
+    pub id: u64
+    pub anim: Anim
+}
+
+@derive(Copy) pub struct AsmTransition {
+    pub from: u64
+    pub to: u64
+    pub cond: u64
+    pub param_idx: u64
+    pub threshold: f32
+    /// Higher priority wins among simultaneously-true transitions.
+    pub priority: u64
+}
+
+pub struct AnimStateMachine {
+    pub states: Vec<AsmState>
+    pub trans: Vec<AsmTransition>
+    pub current: u64
+    pub st: AnimState
+    pub started: bool
+}
+
+pub fn asm_new(start: u64) -> AnimStateMachine {
+    AnimStateMachine { states: Vec.new<AsmState>(), trans: Vec.new<AsmTransition>(), current: start, st: anim_state_new(), started: false }
+}
+
+fn asm_has_state(m: AnimStateMachine, id: u64) -> bool {
+    let i = 0u64
+    while i < m.states.len() {
+        if m.states[i].id == id { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Add a state. Refused on capacity or duplicate id.
+pub fn asm_add_state(mut m: AnimStateMachine, id: u64, anim: Anim) -> bool {
+    if m.states.len() >= ASM_MAX_STATES { return false }
+    if asm_has_state(m, id) { return false }
+    m.states.push(AsmState { id: id, anim: anim })
+    return true
+}
+
+/// Add a transition. Refused on capacity or when either endpoint is missing.
+pub fn asm_add_transition(mut m: AnimStateMachine, from: u64, to: u64, cond: u64, param_idx: u64, threshold: f32, priority: u64) -> bool {
+    if m.trans.len() >= ASM_MAX_TRANS { return false }
+    if !asm_has_state(m, from) { return false }
+    if !asm_has_state(m, to) { return false }
+    m.trans.push(AsmTransition { from: from, to: to, cond: cond, param_idx: param_idx, threshold: threshold, priority: priority })
+    return true
+}
+
+fn asm_cond_true(t: AsmTransition, params: [f32]) -> bool {
+    if t.cond == ASC_NONE { return true }
+    if t.param_idx >= 64u64 { return false }
+    let v = params[t.param_idx]
+    if t.cond == ASC_PARAM_GT { return v > t.threshold }
+    if t.cond == ASC_PARAM_LT { return v < t.threshold }
+    if t.cond == ASC_FLAG { return v != 0.0f32 }
+    return false
+}
+
+/// Enter/restart playback from the current state.
+pub fn asm_play(mut m: AnimStateMachine) {
+    m.st = anim_state_new()
+    m.started = true
+}
+
+pub fn asm_current(m: AnimStateMachine) -> u64 {
+    return m.current
+}
+
+/// Advance one frame: tick the current clip, then evaluate transitions out of
+/// the current state. Returns Some(destination) when a transition fired (the
+/// destination clip restarts from frame zero), None otherwise. The parameter
+/// vector carries the game's decision data (speeds, flags as floats).
+pub fn asm_step(mut m: AnimStateMachine, dt: f32, params: [f32]) -> Option<u64> {
+    if !m.started { return .None }
+    // Find the current state's clip and tick it.
+    let clip = ANIM_ZERO
+    let have_clip = false
+    let i = 0u64
+    while i < m.states.len() {
+        if m.states[i].id == m.current {
+            clip = m.states[i].anim
+            have_clip = true
+        }
+        i = i + 1u64
+    }
+    if !have_clip { return .None }
+    let (_, next_st) = anim_tick(clip, m.st, dt)
+    m.st = next_st
+    // Evaluate transitions out of the current state; highest priority wins,
+    // ties broken by insertion order (strictly-greater comparison keeps the
+    // earliest among equals).
+    let best = -1i64
+    let best_prio = 0u64
+    let j = 0u64
+    while j < m.trans.len() {
+        let t = m.trans[j]
+        if t.from == m.current && asm_cond_true(t, params) {
+            if best < 0i64 || t.priority > best_prio {
+                best = j.to_i64()
+                best_prio = t.priority
+            }
+        }
+        j = j + 1u64
+    }
+    if best < 0i64 { return .None }
+    let dest = m.trans[best.to_u64()].to
+    m.current = dest
+    m.st = anim_state_new()
+    return .Some(dest)
+}
