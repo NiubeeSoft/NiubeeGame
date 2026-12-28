@@ -134,15 +134,20 @@ static uint32_t g_mouse_btns = 0;
 static void nh_lock_mouse(void) {
     if (g_mouse_locked) return;
     g_mouse_locked = 1;
-    CGAssociateMouseAndMouseCursorPosition(false);
+    // NOTE: we deliberately do NOT call CGAssociateMouseAndMouseCursorPosition
+    // (false): freezing the cursor kills the position-delta path the view uses.
+    // Confinement comes from hiding the cursor + warping it to window center
+    // every frame (nh_warp_center), which keeps deltas flowing and the cursor
+    // inside the window.
+    fprintf(stderr, "nh: mouse lock requested (warp confinement)\n");
     CGDisplayHideCursor(kCGDirectMainDisplay);
     g_mouse_have_prev = 0;
 }
 
-static void nh_unlock_mouse(void) {
+static void nh_unlock_mouse(const char *why) {
     if (!g_mouse_locked) return;
     g_mouse_locked = 0;
-    CGAssociateMouseAndMouseCursorPosition(true);
+    fprintf(stderr, "nh: mouse unlocked (%s)\n", why);
     CGDisplayShowCursor(kCGDirectMainDisplay);
     g_mouse_have_prev = 0;
 }
@@ -186,7 +191,7 @@ static void on_key(NSEvent *ev, BOOL down) {
         case 0: if (down) g_ctx.keys |= NH_KEY_STRAFE_L; else g_ctx.keys &= ~NH_KEY_STRAFE_L; break;
         case 2: if (down) g_ctx.keys |= NH_KEY_STRAFE_R; else g_ctx.keys &= ~NH_KEY_STRAFE_R; break;
         case 15: if (down) g_ctx.keys |= NH_KEY_RELOAD; else g_ctx.keys &= ~NH_KEY_RELOAD; break;
-        case 48: if (down) nh_unlock_mouse(); break;
+        case 48: if (down) nh_unlock_mouse("tab"); break;
         case 53: g_ctx.quit = 1; break;
         default: break;
     }
@@ -341,7 +346,7 @@ int nh_init(int w, int h, const char *title) {
                                                           object:g_ctx.window
                                                            queue:[NSOperationQueue mainQueue]
                                                       usingBlock:^(NSNotification *note) {
-            nh_unlock_mouse();
+            nh_unlock_mouse("resign-key");
         }];
 
         // wgpu: instance -> adapter -> device (AllowSpontaneous + pump, the
@@ -485,7 +490,17 @@ static WGPUPresentMode nh_present_mode(void) {
     return cached;
 }
 
+// While locked, keep re-centering the cursor so it cannot escape the window
+// even if the OS ignores the associate call (belt-and-braces confinement).
+static void nh_warp_center(void) {
+    if (!g_mouse_locked || g_ctx.window == nil) return;
+    NSRect scr = [g_ctx.window convertRectToScreen:[g_ctx.window frame]];
+    CGPoint c = CGPointMake(NSMidX(scr), NSMidY(scr));
+    CGWarpMouseCursorPosition(c);
+}
+
 int nh_begin_frame(void) {
+    nh_warp_center();
     if (!g_ctx.ready) return 1;
     @autoreleasepool {
         pump_events();
@@ -1505,7 +1520,7 @@ void nh_rumble(int ms, float strong, float weak) { (void)ms; (void)strong; (void
 
 int nh_should_quit(void) { return g_ctx.quit; }
 void nh_shutdown(void) {
-    nh_unlock_mouse(); g_ctx.ready = 0; }
+    nh_unlock_mouse("shutdown"); g_ctx.ready = 0; }
 
 // ---- FPS mouse input contract ----
 float nh_mouse_dx(void) { float v = g_mouse_dx; g_mouse_dx = 0.0f; return v; }
