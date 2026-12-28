@@ -26,7 +26,11 @@
 #include <android/native_window.h>
 #endif
 
-enum { NH_KEY_LEFT = 1u << 0, NH_KEY_RIGHT = 1u << 1, NH_KEY_JUMP = 1u << 2 };
+enum {
+    NH_KEY_LEFT = 1u << 0, NH_KEY_RIGHT = 1u << 1, NH_KEY_JUMP = 1u << 2,
+    NH_KEY_FWD = 1u << 3, NH_KEY_BACK = 1u << 4,
+    NH_KEY_STRAFE_L = 1u << 5, NH_KEY_STRAFE_R = 1u << 6,
+};
 
 // Windowed state. Wayland is deferred: X11 covers native X sessions and
 // XWayland, which is what desktop Linux games actually run on today.
@@ -39,6 +43,14 @@ static int g_resize_pending = 0;
 #endif /* __ANDROID__ */
 static WGPUTextureFormat g_surf_fmt = WGPUTextureFormat_Undefined;
 static int g_windowed = 0;
+// Mouse look state (FPS input): accumulated deltas reset on read.
+static float g_mouse_dx = 0.0f;
+static float g_mouse_dy = 0.0f;
+static int g_mouse_px = 0;
+static int g_mouse_py = 0;
+static int g_mouse_have_prev = 0;
+static uint32_t g_mouse_btns = 0;
+
 static uint32_t g_frame_count = 0;
 static uint32_t g_max_frames = 0;
 
@@ -352,7 +364,25 @@ static void nh_pump_events(void) {
             if (ks == XK_Left) g_ctx.keys |= NH_KEY_LEFT;
             if (ks == XK_Right) g_ctx.keys |= NH_KEY_RIGHT;
             if (ks == XK_space) g_ctx.keys |= NH_KEY_JUMP;
+            if (ks == XK_w || ks == XK_Up) g_ctx.keys |= NH_KEY_FWD;
+            if (ks == XK_s || ks == XK_Down) g_ctx.keys |= NH_KEY_BACK;
+            if (ks == XK_a) g_ctx.keys |= NH_KEY_STRAFE_L;
+            if (ks == XK_d) g_ctx.keys |= NH_KEY_STRAFE_R;
             if (ks == XK_Escape) g_ctx.quit = 1;
+        } else if (ev.type == MotionNotify) {
+            if (g_mouse_have_prev) {
+                g_mouse_dx += (float)(ev.xmotion.x - g_mouse_px);
+                g_mouse_dy += (float)(ev.xmotion.y - g_mouse_py);
+            }
+            g_mouse_px = ev.xmotion.x;
+            g_mouse_py = ev.xmotion.y;
+            g_mouse_have_prev = 1;
+        } else if (ev.type == ButtonPress) {
+            if (ev.xbutton.button == Button1) g_mouse_btns |= 1u;
+            if (ev.xbutton.button == Button3) g_mouse_btns |= 2u;
+        } else if (ev.type == ButtonRelease) {
+            if (ev.xbutton.button == Button1) g_mouse_btns &= ~1u;
+            if (ev.xbutton.button == Button3) g_mouse_btns &= ~2u;
         } else if (ev.type == ClientMessage) {
             if ((unsigned long)ev.xclient.data.l[0] == (unsigned long)g_wm_delete) g_ctx.quit = 1;
         } else if (ev.type == ConfigureNotify) {
@@ -844,3 +874,8 @@ int nh_draw_mesh_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64
 // Each returns "unavailable" so callers degrade explicitly instead of crashing.
 int nh_draw_offscreen(const float *v, uint64_t n) { (void)v; (void)n; return 1; }
 int nh_gamepad_axes(float *out, int n) { for (int i = 0; i < n; i++) out[i] = 0.0f; return 0; }
+
+// ---- FPS mouse input contract ----
+float nh_mouse_dx(void) { float v = g_mouse_dx; g_mouse_dx = 0.0f; return v; }
+float nh_mouse_dy(void) { float v = g_mouse_dy; g_mouse_dy = 0.0f; return v; }
+uint32_t nh_mouse_buttons(void) { return g_mouse_btns; }

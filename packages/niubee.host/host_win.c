@@ -17,6 +17,10 @@ enum {
     NH_KEY_LEFT = 1u << 0,
     NH_KEY_RIGHT = 1u << 1,
     NH_KEY_JUMP = 1u << 2,
+    NH_KEY_FWD = 1u << 3,
+    NH_KEY_BACK = 1u << 4,
+    NH_KEY_STRAFE_L = 1u << 5,
+    NH_KEY_STRAFE_R = 1u << 6,
 };
 
 typedef struct {
@@ -201,19 +205,51 @@ static void on_work_done_ib(WGPUQueueWorkDoneStatus st, WGPUStringView m, void *
 }
 
 
+// Mouse look state (FPS input): accumulated deltas reset on read.
+static float g_mouse_dx = 0.0f;
+static float g_mouse_dy = 0.0f;
+static int g_mouse_px = 0;
+static int g_mouse_py = 0;
+static int g_mouse_have_prev = 0;
+static uint32_t g_mouse_btns = 0;
+
 static LRESULT CALLBACK nh_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_KEYDOWN:
             if (wp == VK_LEFT) g_ctx.keys |= NH_KEY_LEFT;
             else if (wp == VK_RIGHT) g_ctx.keys |= NH_KEY_RIGHT;
             else if (wp == VK_SPACE) g_ctx.keys |= NH_KEY_JUMP;
+            else if (wp == VK_W || wp == VK_UP) g_ctx.keys |= NH_KEY_FWD;
+            else if (wp == VK_S || wp == VK_DOWN) g_ctx.keys |= NH_KEY_BACK;
+            else if (wp == VK_A) g_ctx.keys |= NH_KEY_STRAFE_L;
+            else if (wp == VK_D) g_ctx.keys |= NH_KEY_STRAFE_R;
             else if (wp == VK_ESCAPE) g_ctx.quit = 1;
             return 0;
         case WM_KEYUP:
             if (wp == VK_LEFT) g_ctx.keys &= ~NH_KEY_LEFT;
             else if (wp == VK_RIGHT) g_ctx.keys &= ~NH_KEY_RIGHT;
             else if (wp == VK_SPACE) g_ctx.keys &= ~NH_KEY_JUMP;
+            else if (wp == VK_W || wp == VK_UP) g_ctx.keys &= ~NH_KEY_FWD;
+            else if (wp == VK_S || wp == VK_DOWN) g_ctx.keys &= ~NH_KEY_BACK;
+            else if (wp == VK_A) g_ctx.keys &= ~NH_KEY_STRAFE_L;
+            else if (wp == VK_D) g_ctx.keys &= ~NH_KEY_STRAFE_R;
             return 0;
+        case WM_MOUSEMOVE: {
+            int mx = (int)(short)LOWORD(lp);
+            int my = (int)(short)HIWORD(lp);
+            if (g_mouse_have_prev) {
+                g_mouse_dx += (float)(mx - g_mouse_px);
+                g_mouse_dy += (float)(my - g_mouse_py);
+            }
+            g_mouse_px = mx;
+            g_mouse_py = my;
+            g_mouse_have_prev = 1;
+            return 0;
+        }
+        case WM_LBUTTONDOWN: g_mouse_btns |= 1u; return 0;
+        case WM_LBUTTONUP: g_mouse_btns &= ~1u; return 0;
+        case WM_RBUTTONDOWN: g_mouse_btns |= 2u; return 0;
+        case WM_RBUTTONUP: g_mouse_btns &= ~2u; return 0;
         case WM_SIZE: {
             RECT rc;
             GetClientRect(hwnd, &rc);
@@ -1140,3 +1176,8 @@ int nh_draw_mesh_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64
 uint32_t nh_keys(void) { return g_ctx.keys; }
 int nh_should_quit(void) { return g_ctx.quit; }
 void nh_shutdown(void) { g_ctx.ready = 0; }
+
+// ---- FPS mouse input contract ----
+float nh_mouse_dx(void) { float v = g_mouse_dx; g_mouse_dx = 0.0f; return v; }
+float nh_mouse_dy(void) { float v = g_mouse_dy; g_mouse_dy = 0.0f; return v; }
+uint32_t nh_mouse_buttons(void) { return g_mouse_btns; }

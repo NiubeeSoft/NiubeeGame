@@ -31,6 +31,10 @@ enum {
     NH_KEY_LEFT = 1u << 0,
     NH_KEY_RIGHT = 1u << 1,
     NH_KEY_JUMP = 1u << 2,
+    NH_KEY_FWD = 1u << 3,
+    NH_KEY_BACK = 1u << 4,
+    NH_KEY_STRAFE_L = 1u << 5,
+    NH_KEY_STRAFE_R = 1u << 6,
 };
 
 typedef struct {
@@ -99,12 +103,48 @@ static void pump_events(void) {
     }
 }
 
+// Mouse look state (FPS input): accumulated screen-space deltas reset on read.
+static float g_mouse_dx = 0.0f;
+static float g_mouse_dy = 0.0f;
+static double g_mouse_px = 0.0;
+static double g_mouse_py = 0.0;
+static int g_mouse_have_prev = 0;
+static uint32_t g_mouse_btns = 0;
+
+static NSEvent *mouse_monitor(NSEvent *ev) {
+    NSEventType t = [ev type];
+    if (t == NSEventTypeMouseMoved || t == NSEventTypeLeftMouseDragged ||
+        t == NSEventTypeRightMouseDragged || t == NSEventTypeOtherMouseDragged) {
+        NSPoint p = [NSEvent mouseLocation];
+        if (g_mouse_have_prev) {
+            g_mouse_dx += (float)(p.x - g_mouse_px);
+            g_mouse_dy += (float)(p.y - g_mouse_py);
+        }
+        g_mouse_px = p.x;
+        g_mouse_py = p.y;
+        g_mouse_have_prev = 1;
+    } else if (t == NSEventTypeLeftMouseDown) {
+        g_mouse_btns |= 1u;
+    } else if (t == NSEventTypeLeftMouseUp) {
+        g_mouse_btns &= ~1u;
+    } else if (t == NSEventTypeRightMouseDown) {
+        g_mouse_btns |= 2u;
+    } else if (t == NSEventTypeRightMouseUp) {
+        g_mouse_btns &= ~2u;
+    }
+    return ev;
+}
+
 static void on_key(NSEvent *ev, BOOL down) {
     uint16_t code = [ev keyCode];
     switch (code) {
         case 123: if (down) g_ctx.keys |= NH_KEY_LEFT; else g_ctx.keys &= ~NH_KEY_LEFT; break;
         case 124: if (down) g_ctx.keys |= NH_KEY_RIGHT; else g_ctx.keys &= ~NH_KEY_RIGHT; break;
         case 49: if (down) g_ctx.keys |= NH_KEY_JUMP; else g_ctx.keys &= ~NH_KEY_JUMP; break;
+        case 13: case 126: if (down) g_ctx.keys |= NH_KEY_FWD; else g_ctx.keys &= ~NH_KEY_FWD; break;
+        case 1: case 125: if (down) g_ctx.keys |= NH_KEY_BACK; else g_ctx.keys &= ~NH_KEY_BACK; break;
+        case 0: if (down) g_ctx.keys |= NH_KEY_STRAFE_L; else g_ctx.keys &= ~NH_KEY_STRAFE_L; break;
+        case 2: if (down) g_ctx.keys |= NH_KEY_STRAFE_R; else g_ctx.keys &= ~NH_KEY_STRAFE_R; break;
         case 53: g_ctx.quit = 1; break;
         default: break;
     }
@@ -248,6 +288,10 @@ int nh_init(int w, int h, const char *title) {
         __block NHCtx *ctxp = &g_ctx;
         [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskKeyDown | NSEventMaskKeyUp) handler:^NSEvent *(NSEvent *e) {
             key_monitor(e);
+            return e;
+        }];
+        [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp) handler:^NSEvent *(NSEvent *e) {
+            mouse_monitor(e);
             return e;
         }];
 
@@ -1412,3 +1456,8 @@ void nh_rumble(int ms, float strong, float weak) { (void)ms; (void)strong; (void
 
 int nh_should_quit(void) { return g_ctx.quit; }
 void nh_shutdown(void) { g_ctx.ready = 0; }
+
+// ---- FPS mouse input contract ----
+float nh_mouse_dx(void) { float v = g_mouse_dx; g_mouse_dx = 0.0f; return v; }
+float nh_mouse_dy(void) { float v = g_mouse_dy; g_mouse_dy = 0.0f; return v; }
+uint32_t nh_mouse_buttons(void) { return g_mouse_btns; }
