@@ -1,0 +1,105 @@
+namespace niubee.runtime
+
+// UI interaction state (Godot-benchmark round 57): hover and focus tracking
+// over the control tree as pure data - Godot's Control state model (hovered /
+// focused) reduced to deterministic queries and transition reports.
+//
+//   pointer move  -> (entered, left) transition pair from the hit chain head
+//   focus move    -> explicit (click or keyboard-style next-in-tree)
+//
+// No event queues, no closures: callers poll state or apply transitions, so
+// the whole interaction model stays replayable and unit-testable headless.
+
+pub struct UiState {
+    /// Id of the hovered control (0 = none).
+    pub hovered: u64
+    /// Id of the focused control (0 = none).
+    pub focused: u64
+}
+
+pub fn uist_new() -> UiState {
+    UiState { hovered: 0u64, focused: 0u64 }
+}
+
+/// Topmost visible control under the point (pass filters included - they are
+/// hoverable), or 0 when nothing contains it.
+fn uist_hover_target(w: UiWorld, px: f32, py: f32) -> u64 {
+    let chain = ui_hit_chain(w, px, py)
+    if chain.len() > 0u64 { return chain[0] }
+    return 0u64
+}
+
+/// Move the pointer to (px, py); returns (entered, left): the newly hovered
+/// control (0 when the pointer left everything) and the one being left (0 when
+/// entering from nowhere). State updates in place.
+pub fn uist_pointer_move(w: UiWorld, mut st: UiState, px: f32, py: f32) -> (u64, u64) {
+    let target = uist_hover_target(w, px, py)
+    let entered = 0u64
+    let left = 0u64
+    if target != st.hovered {
+        if target != 0u64 { entered = target }
+        if st.hovered != 0u64 { left = st.hovered }
+    }
+    st.hovered = target
+    return (entered, left)
+}
+
+/// Focus a specific control; refused when unknown or invisible.
+pub fn uist_focus(w: UiWorld, mut st: UiState, id: u64) -> bool {
+    let i = 0u64
+    while i < w.controls.len() {
+        if w.controls[i].id == id {
+            if !w.controls[i].visible { return false }
+            st.focused = id
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Keyboard-style focus advance: next visible control in DFS order after the
+/// current focus (wrapping at the end). Returns false when nothing is visible.
+pub fn uist_focus_next(w: UiWorld, mut st: UiState) -> bool {
+    let n = w.controls.len()
+    if n == 0u64 { return false }
+    // Current index by id (sentinel when unset or not found).
+    let cur_idx = 0xFFFFFFFFFFFFFFFFu64
+    let i = 0u64
+    while i < n {
+        if w.controls[i].id == st.focused { cur_idx = i }
+        i = i + 1u64
+    }
+    // First visible control after the current one in insertion order, wrapping
+    // to the first visible overall. Insertion order equals DFS pre-order for
+    // trees built parent-before-child (the ui_add invariant), which is the
+    // realistic case; deep re-parented trees advance in insertion order.
+    let start = if cur_idx == 0xFFFFFFFFFFFFFFFFu64 { 0u64 } else { cur_idx + 1u64 }
+    let k = start
+    while k < n {
+        if w.controls[k].visible {
+            st.focused = w.controls[k].id
+            return true
+        }
+        k = k + 1u64
+    }
+    let j = 0u64
+    while j < n {
+        if w.controls[j].visible {
+            st.focused = w.controls[j].id
+            return true
+        }
+        j = j + 1u64
+    }
+    return false
+}
+
+/// Click-to-focus: the topmost click receiver (first delivered control) takes
+/// focus, mirroring how clicking a button focuses it. Returns true when focus
+/// moved to a real control.
+pub fn uist_click_focus(w: UiWorld, mut st: UiState, px: f32, py: f32) -> bool {
+    let d = ui_route_click(w, px, py)
+    if d.len() == 0u64 { return false }
+    st.focused = d[0]
+    return true
+}

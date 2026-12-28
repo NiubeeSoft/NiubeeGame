@@ -1,0 +1,76 @@
+namespace niubee.runtime
+
+fn uist_tree() -> UiWorld {
+    let w = ui_world_new(100.0f32, 100.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let b1 = UiOffsets { left: 0.0f32, top: 0.0f32, right: 40.0f32, bottom: 40.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, b1, "Button")
+    let b2 = UiOffsets { left: 50.0f32, top: 0.0f32, right: 90.0f32, bottom: 40.0f32 }
+    assert ui_add_typed(mut w, 3u64, 1i64, ba, b2, "Button")
+    ui_layout(mut w)
+    return w
+}
+
+test "ui state: pointer move reports enter/leave transitions" {
+    let w = uist_tree()
+    let st = uist_new()
+    // Enter button 2 from nowhere.
+    let (e1, l1) = uist_pointer_move(w, mut st, 20.0f32, 20.0f32)
+    assert e1 == 2u64 && l1 == 0u64
+    assert st.hovered == 2u64
+    // Slide to button 3: leave 2, enter 3.
+    let (e2, l2) = uist_pointer_move(w, mut st, 70.0f32, 20.0f32)
+    assert e2 == 3u64 && l2 == 2u64
+    // "Leave" the buttons: the full-viewport root becomes the hover target.
+    let (e3, l3) = uist_pointer_move(w, mut st, 20.0f32, 80.0f32)
+    assert e3 == 1u64 && l3 == 3u64
+    assert st.hovered == 1u64
+}
+
+test "ui state: focus advances in DFS order and wraps" {
+    let w = uist_tree()
+    let st = uist_new()
+    // No focus yet: next picks the first visible in DFS order (root).
+    assert uist_focus_next(w, mut st)
+    assert st.focused == 1u64
+    assert uist_focus_next(w, mut st)
+    assert st.focused == 2u64
+    assert uist_focus_next(w, mut st)
+    assert st.focused == 3u64
+    // Wrap around to the root.
+    assert uist_focus_next(w, mut st)
+    assert st.focused == 1u64
+    // Explicit focus of an invisible control refused.
+    ui_set_visible(mut w, 3u64, false)
+    assert !uist_focus(w, mut st, 3u64)
+    assert uist_focus(w, mut st, 2u64)
+    assert st.focused == 2u64
+}
+
+test "ui state: click focuses the topmost receiver" {
+    let w = uist_tree()
+    let st = uist_new()
+    assert uist_click_focus(w, mut st, 20.0f32, 20.0f32)
+    assert st.focused == 2u64
+    // Miss delivers nothing and leaves focus untouched.
+    let before = st.focused
+    assert !uist_click_focus(w, mut st, 200.0f32, 200.0f32)
+    assert st.focused == before
+}
+
+test "ui state: transitions are deterministic" {
+    let wa = uist_tree()
+    let wb = uist_tree()
+    let sa = uist_new()
+    let sb = uist_new()
+    let i = 0u64
+    while i < 10u64 {
+        let x = 10.0f32 + i.to_f32() * 8.0f32
+        let (ea, la) = uist_pointer_move(wa, mut sa, x, 20.0f32)
+        let (eb, lb) = uist_pointer_move(wb, mut sb, x, 20.0f32)
+        assert ea == eb && la == lb
+        i = i + 1u64
+    }
+    assert sa.hovered == sb.hovered && sa.focused == sb.focused
+}
