@@ -128,3 +128,83 @@ test "scene instantiate: trigger zones flow hits through frames" {
         assert saw_hit
     } else { assert false }
 }
+
+test "editor data: property set/get with replace semantics" {
+    let d = si_doc_new()
+    let n = SiNode { name: "a", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    d.nodes.push(n)
+    assert si_set_prop(mut d, 0u64, "speed", 4.5f32)
+    let v = si_get_prop(d, 0u64, "speed")
+    if v is .Some(x) { assert x == 4.5f32 } else { assert false }
+    // Replace per node+key keeps one record.
+    assert si_set_prop(mut d, 0u64, "speed", 9.0f32)
+    let v2 = si_get_prop(d, 0u64, "speed")
+    if v2 is .Some(x) { assert x == 9.0f32 } else { assert false }
+    assert d.props.len() == 1u64
+    // Unknown node refused; missing key reads None.
+    assert !si_set_prop(mut d, 7u64, "x", 1.0f32)
+    assert si_get_prop(d, 0u64, "nope") is .None
+}
+
+test "editor data: validation reports every refusal class" {
+    let d = si_doc_new()
+    let a = SiNode { name: "a", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    let b = SiNode { name: "b", parent: "ghost", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    let c = SiNode { name: "a", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -5i64 }
+    d.nodes.push(a)
+    d.nodes.push(b)
+    d.nodes.push(c)
+    // Dangling property reference on top.
+    d.props.push(SiProp { node: 99u64, key: "x", value: 1.0f32 })
+    let diags = si_validate(d)
+    // Expect: code 0 (dangling parent at node 1), code 1 (dup name at node 2),
+    // code 2 (bad mesh at node 2), code 3 (prop node 99).
+    let saw0 = false
+    let saw1 = false
+    let saw2 = false
+    let saw3 = false
+    let i = 0u64
+    while i < diags.len() {
+        if diags[i].code == 0u64 && diags[i].node == 1u64 { saw0 = true }
+        if diags[i].code == 1u64 && diags[i].node == 2u64 { saw1 = true }
+        if diags[i].code == 2u64 && diags[i].node == 2u64 { saw2 = true }
+        if diags[i].code == 3u64 && diags[i].node == 99u64 { saw3 = true }
+        i = i + 1u64
+    }
+    assert saw0 && saw1 && saw2 && saw3
+    // A clean document validates empty.
+    let clean = si_doc_new()
+    let ok_node = SiNode { name: "ok", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    clean.nodes.push(ok_node)
+    assert si_validate(clean).len() == 0u64
+}
+
+test "editor data: metadata and props survive JSON round-trip" {
+    let d = si_doc_new()
+    d.name = "arena"
+    d.notes = "round-38 fixture"
+    let n = SiNode { name: "a", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    d.nodes.push(n)
+    assert si_set_prop(mut d, 0u64, "speed", 3.25f32)
+    let text = si_save(d)
+    let d2: SceneDoc = si_load(text)?
+    assert d2.name == "arena"
+    assert d2.notes == "round-38 fixture"
+    let v = si_get_prop(d2, 0u64, "speed")
+    if v is .Some(x) { assert x == 3.25f32 } else { assert false }
+    assert si_save(d2) == text
+}
+
+test "editor data: validation is deterministic" {
+    let d = si_doc_new()
+    let a = SiNode { name: "x", parent: "y", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    d.nodes.push(a)
+    let d1 = si_validate(d)
+    let d2 = si_validate(d)
+    assert d1.len() == d2.len()
+    let i = 0u64
+    while i < d1.len() {
+        assert d1[i].code == d2[i].code && d1[i].node == d2[i].node
+        i = i + 1u64
+    }
+}

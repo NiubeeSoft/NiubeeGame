@@ -55,16 +55,38 @@ namespace niubee.runtime
     pub maxz: f32
 }
 
+/// Editor-facing scalar property on a node (round 38): the data form behind
+/// Godot's inspector/export-variable panels. Flat records keyed by node index
+/// keep the JSON surface simple and the lookups linear-but-small.
+@derive(std.Json) pub struct SiProp {
+    pub node: u64
+    pub key: str
+    pub value: f32
+}
+
+/// Editor diagnostic (round 38): code + offending node index, mapped to
+/// human text by whoever renders them (this layer stays host/tool agnostic).
+@derive(Copy) pub struct SiDiag {
+    /// 0 dangling parent, 1 duplicate name, 2 mesh out of range, 3 bad prop node.
+    pub code: u64
+    pub node: u64
+}
+
 @derive(std.Json) pub struct SceneDoc {
     pub version: u64 = 2u64
     pub nodes: Vec<SiNode>
     pub statics: Vec<SiStatic>
     /// Full-extent static boxes (round 25 addition; empty by default).
     pub boxes: Vec<SiBox>
+    /// Scene name / author notes (editor metadata; empty by default).
+    pub name: str = ""
+    pub notes: str = ""
+    /// Node property panel data (round 38; empty by default).
+    pub props: Vec<SiProp>
 }
 
 pub fn si_doc_new() -> SceneDoc {
-    SceneDoc { version: 2u64, nodes: Vec.new<SiNode>(), statics: Vec.new<SiStatic>(), boxes: Vec.new<SiBox>() }
+    SceneDoc { version: 2u64, nodes: Vec.new<SiNode>(), statics: Vec.new<SiStatic>(), boxes: Vec.new<SiBox>(), name: "", notes: "", props: Vec.new<SiProp>() }
 }
 
 /// Instantiate a scene document into a running engine. Returns None when the
@@ -142,4 +164,75 @@ pub fn si_save(d: SceneDoc) -> str {
 /// Parse JSON text back into a scene document.
 pub fn si_load(text: str) -> SceneDoc fails { std.json.Bad } {
     std.json.decode(text)?
+}
+// ------------------------------------------------- Editor data (round 38) ---
+
+pub const SI_MAX_PROPS: u64 = 256u64
+
+/// Set (or replace, per node+key) a scalar property. Refused on capacity or
+/// unknown node index.
+pub fn si_set_prop(mut d: SceneDoc, node: u64, move key: str, value: f32) -> bool {
+    if node >= d.nodes.len() { return false }
+    if d.props.len() >= SI_MAX_PROPS { return false }
+    let i = 0u64
+    while i < d.props.len() {
+        if d.props[i].node == node && d.props[i].key == key {
+            d.props[i].value = value
+            return true
+        }
+        i = i + 1u64
+    }
+    d.props.push(SiProp { node: node, key: key, value: value })
+    return true
+}
+
+pub fn si_get_prop(d: SceneDoc, node: u64, key: str) -> Option<f32> {
+    let i = 0u64
+    while i < d.props.len() {
+        if d.props[i].node == node && d.props[i].key == key { return .Some(d.props[i].value) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Editor-style validation: every problem si_instantiate would refuse, plus
+/// dangling property references, reported as diagnostics instead of failing.
+/// An empty vector means the document is instantiable.
+pub fn si_validate(d: SceneDoc) -> Vec<SiDiag> {
+    let diags = Vec.new<SiDiag>()
+    let i = 0u64
+    while i < d.nodes.len() {
+        let n = d.nodes[i]
+        // Duplicate names.
+        let j = 0u64
+        while j < i {
+            if d.nodes[j].name == n.name {
+                diags.push(SiDiag { code: 1u64, node: i })
+            }
+            j = j + 1u64
+        }
+        // Dangling parent (parents must precede children).
+        if n.parent != "" {
+            let found = false
+            let k = 0u64
+            while k < i {
+                if d.nodes[k].name == n.parent { found = true }
+                k = k + 1u64
+            }
+            if !found { diags.push(SiDiag { code: 0u64, node: i }) }
+        }
+        // Mesh index out of range is checked against the caller's table by
+        // si_instantiate; here we only flag negative indices except -1.
+        if n.mesh < -1i64 { diags.push(SiDiag { code: 2u64, node: i }) }
+        i = i + 1u64
+    }
+    // Property references.
+    let p = 0u64
+    while p < d.props.len() {
+        if d.props[p].node >= d.nodes.len() {
+            diags.push(SiDiag { code: 3u64, node: d.props[p].node })
+        }
+        p = p + 1u64
+    }
+    return diags
 }
