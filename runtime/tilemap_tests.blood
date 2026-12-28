@@ -141,3 +141,32 @@ test "tilemap: malformed inputs decode to None, never panic" {
     // Valid minimal map still decodes.
     assert tilemap_from_json("{\"w\":2,\"h\":2,\"runs\":[{\"id\":1,\"n\":4}]}") is .Some(_)
 }
+
+test "tilemap: neighborhood masks and auto-tile variants" {
+    let tm = tilemap_new(8u64, 8u64)
+    // L-shaped wall: column x=3 rows 0..4 plus row y=4 cols 3..6.
+    let r = 0u64
+    while r < 5u64 {
+        tilemap_set(mut tm, 3u64, r, 1u8)
+        r = r + 1u64
+    }
+    let c = 3u64
+    while c < 7u64 {
+        tilemap_set(mut tm, c, 4u64, 1u8)
+        c = c + 1u64
+    }
+    // Corner cell (3,4) touches N,E,S,W all solid? N=(3,3) solid, E=(4,4) solid,
+    // S=(3,5) clear, W=(2,4) clear -> mask N|E = 3.
+    assert tilemask_around(tm, 3u64, 4u64) == 3u64
+    // Mid-column cell (3,2): N and S solid -> opposite pair = 5.
+    assert tilemask_around(tm, 3u64, 2u64) == 5u64
+    // Interior elbow (4,4): W and N solid (N=(4,3) clear!) -> recompute:
+    // N=(4,3) clear, E=(5,4) solid, S=(4,5) clear, W=(3,4) solid -> E|W = 10.
+    assert tilemask_around(tm, 4u64, 4u64) == 10u64
+    // Variants: plain cell far from walls -> 0; line cell (3,2) -> 2;
+    // elbow cell (4,4) -> 2 (opposite pair); corner (3,4) -> 1 (adjacent pair).
+    assert tile_auto_variant(tm, 6u64, 1u64) == 0u64
+    assert tile_auto_variant(tm, 3u64, 2u64) == 2u64
+    assert tile_auto_variant(tm, 4u64, 4u64) == 2u64
+    assert tile_auto_variant(tm, 3u64, 4u64) == 1u64
+}
