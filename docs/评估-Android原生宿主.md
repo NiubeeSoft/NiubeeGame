@@ -26,7 +26,7 @@
 | 阶段 | 内容 | 验证 | 状态 |
 |------|------|------|------|
 | MA0 | 事实核查 + 共享触摸映射 | 单测（225/225） | ✅ 本轮 |
-| MA1 | **spike 门**：android_host.c 骨架（JNI glue + ANativeWindow surface）；验证 Blood native 产物能否被 NDK clang 交叉编译并链接 wgpu-android 库 | CI 编译 job（NDK，仅编译不运行） | 待做 |
+| MA1 | **spike 门**：android_host.c 骨架（JNI glue + ANativeWindow surface）；验证 Blood native 产物能否被 NDK clang 交叉编译并链接 wgpu-android 库 | 本地 NDK 实链 + CI 回归 job | ✅ **GO**（见 §4.1） |
 | MA2 | 模拟器冒烟：真 ANativeWindow 走窗口路径渲染一帧 | reactivecircus/android-emulator-runner（SwiftShader 软件 Vulkan，同 lavapipe 故事）+ adb screencap 像素断言；标记 experimental（模拟器抖动风险） | 待做 |
 | MA3 | 输入 + 生命周期 | 模拟器注入 MotionEvent → 断言 pad 状态日志 | 待做 |
 | MA4 | 音频（AAudio） | best-effort（模拟器音频验证弱） | 待做 |
@@ -39,6 +39,14 @@
 - 原生降级为可选打磨项，不再投入 MA2-MA5。
 
 spike 结论写入本文档后再决定是否继续。
+
+### 4.1 MA1 spike 结论（2026-12-28，本地 NDK r27c 实链）
+
+**GO。** 实证链：`blood build --target aarch64-linux-android --emit ir`（36 个 .ll shard）→ NDK clang 编 host_linux.c（`__ANDROID__` 分支）+ render3d_common.c → `-shared` 链接 wgpu-android aarch64 库 → **ELF aarch64 .so 产出**，`nh_init_android/nh_draw_mesh_3d/nh_present` 导出、DT_NEEDED = libwgpu_native/libvulkan/libdl/libm/libc。复现脚本 `scripts/build-android-spike.sh`。
+
+修正本文档原假设的两个事实：
+- **Blood 原生支持 android target**（需 ANDROID_NDK_HOME；原文档写"无 android 目标"不准确）；但 `--emit staticlib` 对 android 不提供，且包 FFI schema 无 android 键（check 拒绝）→ 故走 IR + 手动链接，**打包集成缺口归 MA2**（扩 blood schema 或沿用本脚本）；
+- Bionic 无独立 pthread 库：链接旗标为 `-lwgpu_native -ldl -lvulkan -lm`（无 -lpthread）。
 
 ## 5. 风险登记
 

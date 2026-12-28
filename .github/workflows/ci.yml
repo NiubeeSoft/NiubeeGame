@@ -417,3 +417,60 @@ jobs:
         with:
           name: linux-demo3d-frame
           path: /tmp/demo3d-cube.bmp
+
+  android-spike:
+    name: android spike (NDK compile+link)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          ok=0
+          for i in 1 2 3 4 5; do
+            if curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh; then ok=1; break; fi
+            echo "Blood install attempt $i failed; retrying in 10s"
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then echo "::error::Blood install failed after 5 attempts"; exit 1; fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Android NDK
+        id: ndk-cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/android-ndk
+          key: ndk-r27c-linux
+
+      - name: Install Android NDK
+        if: steps.ndk-cache.outputs.cache-hit != 'true'
+        run: |
+          ok=0
+          for i in 1 2 3 4 5; do
+            if curl -fsSL https://dl.google.com/android/repository/android-ndk-r27c-linux.zip -o /tmp/ndk.zip; then ok=1; break; fi
+            echo "ndk download attempt $i failed; retrying in 15s"
+            sleep 15
+          done
+          if [ "$ok" != "1" ]; then echo "::error::NDK download failed"; exit 1; fi
+          sudo mkdir -p /opt/android-ndk
+          sudo unzip -q /tmp/ndk.zip -d /opt/android-ndk --strip-components=1
+
+      - name: Fetch pinned wgpu-native (Android aarch64)
+        run: |
+          v=v29.0.1.1
+          dest=packages/niubee.host/vendor-android
+          mkdir -p "$dest"
+          ok=0
+          for i in 1 2 3 4 5; do
+            if curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/$v/wgpu-android-aarch64-release.zip" -o /tmp/w.zip; then ok=1; break; fi
+            echo "download attempt $i failed; retrying in 10s..."
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then echo "::error::wgpu-native android download failed"; exit 1; fi
+          unzip -q -o /tmp/w.zip -d "$dest"
+
+      - name: Compile + link android spike
+        run: |
+          export ANDROID_NDK_HOME=/opt/android-ndk
+          export PATH="$HOME/.blood/bin:$PATH"
+          sh scripts/build-android-spike.sh

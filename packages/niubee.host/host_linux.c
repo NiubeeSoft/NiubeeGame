@@ -18,20 +18,27 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include "render3d_common.h"
+#ifndef __ANDROID__
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#else
+#include <android/native_window.h>
+#endif
 
 enum { NH_KEY_LEFT = 1u << 0, NH_KEY_RIGHT = 1u << 1, NH_KEY_JUMP = 1u << 2 };
 
-// Windowed (X11) state. Wayland is deferred: X11 covers native X sessions and
+// Windowed state. Wayland is deferred: X11 covers native X sessions and
 // XWayland, which is what desktop Linux games actually run on today.
+// Android gets its surface from an ANativeWindow instead (see nh_init_android).
+#ifndef __ANDROID__
 static Display *g_xdisp = NULL;
 static Window g_xwin = 0;
 static Atom g_wm_delete = 0;
-static int g_windowed = 0;
 static int g_resize_pending = 0;
+#endif /* __ANDROID__ */
 static WGPUTextureFormat g_surf_fmt = WGPUTextureFormat_Undefined;
+static int g_windowed = 0;
 static uint32_t g_frame_count = 0;
 static uint32_t g_max_frames = 0;
 
@@ -335,6 +342,7 @@ static WGPUTextureFormat nh_pick_surface_format(WGPUSurfaceCapabilities const *c
     return caps->formatCount > 0 ? caps->formats[0] : WGPUTextureFormat_Undefined;
 }
 
+#ifndef __ANDROID__
 static void nh_pump_events(void) {
     while (XPending(g_xdisp) > 0) {
         XEvent ev;
@@ -352,7 +360,46 @@ static void nh_pump_events(void) {
         }
     }
 }
+#endif /* __ANDROID__ */
 
+#ifdef __ANDROID__
+/// Android entry point (MA2 will wire the Java side via JNI): the surface
+/// comes from an ANativeWindow handed over by the Activity. Everything below
+/// the surface (core pipelines, instances/lights/composite/present) is shared
+/// with the X11 path because nh_present is surface-agnostic.
+int nh_init_android(void *awin, int w, int h) {
+    if (g_ctx.ready) return 1;
+    if (!nh_core_init(w, h)) return 0;
+    WGPUSurfaceSourceAndroidNativeWindow as;
+    as.chain.sType = WGPUSType_SurfaceSourceAndroidNativeWindow;
+    as.chain.next = NULL;
+    as.window = awin;
+    WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
+    sd.nextInChain = (WGPUChainedStruct *)&as.chain;
+    g_ctx.surface = wgpuInstanceCreateSurface(g_ctx.instance, &sd);
+    if (g_ctx.surface == NULL) return 0;
+    WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
+    wgpuSurfaceGetCapabilities(g_ctx.surface, g_ctx.adapter, &caps);
+    g_surf_fmt = nh_pick_surface_format(&caps);
+    if (g_surf_fmt == WGPUTextureFormat_Undefined) return 0;
+    WGPUSurfaceConfiguration sc = WGPU_SURFACE_CONFIGURATION_INIT;
+    sc.device = g_ctx.device;
+    sc.format = g_surf_fmt;
+    sc.usage = WGPUTextureUsage_RenderAttachment;
+    sc.width = (uint32_t)w;
+    sc.height = (uint32_t)h;
+    sc.presentMode = WGPUPresentMode_Immediate;
+    sc.alphaMode = WGPUCompositeAlphaMode_Auto;
+    wgpuSurfaceConfigure(g_ctx.surface, &sc);
+    const char *mf = getenv("NIUBEE_MAX_FRAMES");
+    g_max_frames = mf != NULL ? (uint32_t)atoi(mf) : 0;
+    g_windowed = 1;
+    g_ctx.ready = 1;
+    return 1;
+}
+
+int nh_init(int w, int h, const char *title) { (void)w; (void)h; (void)title; return 0; }
+#else
 /// Windowed init: X11 window + wgpu surface + swapchain configure. The rest of
 /// the pipeline stack is identical to offscreen (instances/lights render into
 /// stex/ltex; nh_present composites into the swapchain and presents).
@@ -397,10 +444,13 @@ int nh_init(int w, int h, const char *title) {
     g_ctx.ready = 1;
     return 1;
 }
+#endif /* __ANDROID__ */
 
 int nh_begin_frame(void) {
     if (!g_ctx.ready) return 1;
+#ifndef __ANDROID__
     nh_pump_events();
+#endif
     g_frame_count++;
     if (g_max_frames != 0 && g_frame_count > g_max_frames) g_ctx.quit = 1;
     return g_ctx.quit ? 1 : 0;
@@ -410,7 +460,9 @@ int nh_submit_quads(const float *v, uint64_t n) { (void)v; (void)n; return 1; }
 uint32_t nh_keys(void) { return g_ctx.keys; }
 int nh_should_quit(void) { return g_ctx.quit; }
 void nh_shutdown(void) {
+#ifndef __ANDROID__
     if (g_xdisp != NULL) { XCloseDisplay(g_xdisp); g_xdisp = NULL; }
+#endif
     g_ctx.ready = 0;
     g_windowed = 0;
 }
@@ -421,6 +473,7 @@ int nh_play(const char *p) { (void)p; return 0; }
 int nh_present(void) {
     if (!g_ctx.ready || !g_windowed || g_ctx.cpipeline == NULL || g_ctx.cbg == NULL) return 1;
     nh_gi_ensure();
+#ifndef __ANDROID__
     if (g_resize_pending) {
         g_resize_pending = 0;
         XWindowAttributes wa;
@@ -436,6 +489,7 @@ int nh_present(void) {
             wgpuSurfaceConfigure(g_ctx.surface, &sc);
         }
     }
+#endif
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
     wgpuSurfaceGetCurrentTexture(g_ctx.surface, &st);
     if ((st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
