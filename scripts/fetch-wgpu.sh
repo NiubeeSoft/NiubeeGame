@@ -15,7 +15,20 @@ fetch() { # fetch <asset> <dest-dir>
     fi
     mkdir -p "$dest"
     tmp=$(mktemp -d)
-    curl -fsSL "$BASE/$asset" -o "$tmp/w.zip"
+    # Retry on transient GitHub errors (same failure class that reddened CI
+    # twice; contributors hitting a 503 on the first setup step deserve better
+    # than a cryptic curl error).
+    ok=0
+    for i in 1 2 3 4 5; do
+        if curl -fsSL "$BASE/$asset" -o "$tmp/w.zip"; then ok=1; break; fi
+        echo "download attempt $i failed; retrying in 10s..."
+        sleep 10
+    done
+    if [ "$ok" != "1" ]; then
+        echo "error: download failed after 5 attempts: $BASE/$asset" >&2
+        rm -rf "$tmp"
+        exit 1
+    fi
     unzip -q -o "$tmp/w.zip" -d "$dest"
     # Prefer the DLL import library under the plain name (see ci.yml note).
     if [ -f "$dest/lib/wgpu_native.dll.lib" ]; then
