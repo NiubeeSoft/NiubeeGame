@@ -1,0 +1,126 @@
+namespace niubee.runtime
+
+// 3D mesh representation + procedural primitives (cube, plane). Fixed-copy
+// storage like the rest of the core (no allocation), pure functions => the
+// engine's determinism guarantee extends to geometry. Winding is counter-
+// clockwise seen from outside each face (standard front-face convention);
+// normals point outward / up.
+//
+// v1 limits (documented): max 256 verts / 256 indices per mesh; mesh_transform
+// rotates normals with the matrix's linear part and renormalizes (exact for
+// rotations/uniform scales; shears are an approximation).
+
+/// Maximum vertices / indices per fixed-copy mesh.
+pub const MESH_MAX_VERTS: u64 = 256u64
+pub const MESH_MAX_IDX: u64 = 256u64
+
+@derive(Copy) pub struct MeshVert {
+    pub pos: Vec3
+    pub normal: Vec3
+    pub u: f32
+    pub v: f32
+}
+
+@derive(Copy) pub struct Mesh {
+    pub verts: [MeshVert; 256]
+    pub vert_n: u64
+    pub idx: [u16; 256]
+    pub idx_n: u64
+}
+
+const MESH_V_ZERO: MeshVert = MeshVert {
+    pos: v3(0.0f32, 0.0f32, 0.0f32),
+    normal: v3(0.0f32, 0.0f32, 0.0f32),
+    u: 0.0f32,
+    v: 0.0f32,
+}
+
+pub fn mesh_new() -> Mesh {
+    Mesh { verts: [MESH_V_ZERO; 256], vert_n: 0u64, idx: [0u16; 256], idx_n: 0u64 }
+}
+
+/// Append a vertex; false when the mesh is full (no panic, no overwrite).
+pub fn mesh_add_vert(mut m: Mesh, p: Vec3, n: Vec3, u: f32, v: f32) -> bool {
+    if m.vert_n >= MESH_MAX_VERTS { return false }
+    m.verts[m.vert_n] = MeshVert { pos: p, normal: n, u: u, v: v }
+    m.vert_n = m.vert_n + 1u64
+    true
+}
+
+/// Append a triangle-index; false when full.
+pub fn mesh_add_idx(mut m: Mesh, i: u16) -> bool {
+    if m.idx_n >= MESH_MAX_IDX { return false }
+    m.idx[m.idx_n] = i
+    m.idx_n = m.idx_n + 1u64
+    true
+}
+
+/// Axis-aligned cube centered at `c` with half-extent `h`: 24 verts (4 per
+/// face, per-face normals + 0..1 UVs), 36 indices, CCW-from-outside winding.
+pub fn mesh_cube(c: Vec3, h: f32) -> Mesh {
+    let m = mesh_new()
+    // face definitions: normal + four corners in CCW order from outside
+    let faces: [[f32; 15]; 6] = [
+        // nx ny nz | x0 y0 z0 x1 y1 z1 x2 y2 z2 x3 y3 z3
+        [1.0f32, 0.0f32, 0.0f32, h, -h, h, h, -h, -h, h, h, -h, h, h, h],
+        [-1.0f32, 0.0f32, 0.0f32, -h, -h, -h, -h, -h, h, -h, h, h, -h, h, -h],
+        [0.0f32, 1.0f32, 0.0f32, -h, h, h, h, h, h, h, h, -h, -h, h, -h],
+        [0.0f32, -1.0f32, 0.0f32, -h, -h, -h, h, -h, -h, h, -h, h, -h, -h, h],
+        [0.0f32, 0.0f32, 1.0f32, -h, -h, h, h, -h, h, h, h, h, -h, h, h],
+        [0.0f32, 0.0f32, -1.0f32, h, -h, -h, -h, -h, -h, -h, h, -h, h, h, -h],
+    ]
+    let f = 0u64
+    while f < 6u64 {
+        let row = faces[f]
+        let base = m.vert_n
+        mesh_add_vert(mut m, v3(c.x + row[3], c.y + row[4], c.z + row[5]), v3(row[0], row[1], row[2]), 0.0f32, 0.0f32)
+        mesh_add_vert(mut m, v3(c.x + row[6], c.y + row[7], c.z + row[8]), v3(row[0], row[1], row[2]), 1.0f32, 0.0f32)
+        mesh_add_vert(mut m, v3(c.x + row[9], c.y + row[10], c.z + row[11]), v3(row[0], row[1], row[2]), 1.0f32, 1.0f32)
+        mesh_add_vert(mut m, v3(c.x + row[12], c.y + row[13], c.z + row[14]), v3(row[0], row[1], row[2]), 0.0f32, 1.0f32)
+        mesh_add_idx(mut m, base.to_u16())
+        mesh_add_idx(mut m, (base + 1u64).to_u16())
+        mesh_add_idx(mut m, (base + 2u64).to_u16())
+        mesh_add_idx(mut m, base.to_u16())
+        mesh_add_idx(mut m, (base + 2u64).to_u16())
+        mesh_add_idx(mut m, (base + 3u64).to_u16())
+        f = f + 1u64
+    }
+    m
+}
+
+/// Flat XZ-plane quad centered at origin, +Y normal, size `s` (full width).
+pub fn mesh_plane(s: f32) -> Mesh {
+    let m = mesh_new()
+    let r = s * 0.5f32
+    mesh_add_vert(mut m, v3(-r, 0.0f32, r), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    mesh_add_vert(mut m, v3(r, 0.0f32, r), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    mesh_add_vert(mut m, v3(r, 0.0f32, -r), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
+    mesh_add_vert(mut m, v3(-r, 0.0f32, -r), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 1u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 3u16)
+    m
+}
+
+/// Apply an affine transform to positions; normals follow the linear part and
+/// are renormalized (exact for rotation/uniform scale). Returns a new mesh.
+pub fn mesh_transform(m: Mesh, xform: Mat4) -> Mesh {
+    let out = m
+    let i = 0u64
+    while i < m.vert_n {
+        let vt = m.verts[i]
+        out.verts[i].pos = mat4_xform_affine(xform, vt.pos)
+        // Normals follow the LINEAR part only (translation must not shift
+        // them); renormalize absorbs uniform scale.
+        let nr = v3(
+            xform.m[0] * vt.normal.x + xform.m[4] * vt.normal.y + xform.m[8] * vt.normal.z,
+            xform.m[1] * vt.normal.x + xform.m[5] * vt.normal.y + xform.m[9] * vt.normal.z,
+            xform.m[2] * vt.normal.x + xform.m[6] * vt.normal.y + xform.m[10] * vt.normal.z)
+        out.verts[i].normal = v3_norm(nr)
+        i = i + 1u64
+    }
+    out
+}
