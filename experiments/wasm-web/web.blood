@@ -142,6 +142,112 @@ pub fn niubee_render_input_hist(mut out: [u8], hist: [u8], seed: u64, ticks: u64
     need + (collected << 32u64) + (total << 48u64)
 }
 
+/// Interpolated presentation variant of niubee_render_input_hist: renders the
+/// visual state BETWEEN the last two simulation ticks, blended by `alpha`
+/// (millipercent, 0..1000), so motion stays fluid at any display refresh rate
+/// while the simulation itself remains fixed-step deterministic. Implementation:
+/// re-simulate with full effect replay, snapshot dynamic positions (player,
+/// platforms, entities) right before the final tick, step once more, then
+/// overwrite positions with render_lerp(snapshot, current, alpha) before
+/// drawing. Teleports (>50px, e.g. respawn) snap instead of streaking.
+/// Particles and shake replay exactly as in the non-interpolated path.
+/// NOTE: alpha comes from the caller's wall clock, so pixels vary with
+/// presentation timing by design; the simulation contract (seed + history =>
+/// state) is untouched - use niubee_render_input_hist / niubee_sim_checksum
+/// for deterministic checks.
+@export("niubee_render_interp")
+pub fn niubee_render_interp(mut out: [u8], hist: [u8], seed: u64, ticks: u64, alpha_milli: u32) -> u64 {
+    let fw = 448u64
+    let fh = 280u64
+    let need = fw * fh * 3u64
+    if out.len() < need { return 0u64 }
+    let scene = niubee.runtime.gen_level(seed, 40u64, 6u64)
+    let world = niubee.runtime.scene_to_world(scene)
+    let total = niubee.runtime.orbs_remaining(world)
+    let ps = niubee.runtime.particle_system_new()
+    let prev_collected = world.collected
+    let prev_on_ground = world.player.on_ground
+    let shake = niubee.runtime.shake_state_new()
+    let sdx = 0.0f32
+    let sdy = 0.0f32
+    let dt = 1.0f32 / 60.0f32
+    // Snapshot buffers (slot indices are stable across ticks; sizes mirror the
+    // World's fixed capacities MAX_PLATS=8 / MAX_ENTS=256).
+    let snap_px = 0.0f32
+    let snap_py = 0.0f32
+    let snap_plx: [f32; 8] = [0.0f32; 8]
+    let snap_ely: [f32; 8] = [0.0f32; 8]
+    let snap_ex: [f32; 256] = [0.0f32; 256]
+    let snap_ey: [f32; 256] = [0.0f32; 256]
+    let n_full = if ticks > 0u64 { ticks - 1u64 } else { 0u64 }
+    for i in 0..ticks {
+        // Right before the final tick: capture the previous-tick positions.
+        if i == n_full {
+            snap_px = world.player.x
+            snap_py = world.player.y
+            for j in 0..world.plat_n {
+                snap_plx[j] = world.plats[j].x
+                snap_ely[j] = world.plats[j].y
+            }
+            for j in 0..world.ent_n {
+                snap_ex[j] = world.ents[j].x
+                snap_ey[j] = world.ents[j].y
+            }
+        }
+        let b = if i < hist.len() { hist[i] } else { 0u8 }
+        let input = niubee.runtime.Input {
+            left: (b & 1u8) != 0u8,
+            right: (b & 2u8) != 0u8,
+            jump: (b & 4u8) != 0u8,
+            jump_held: (b & 4u8) != 0u8,
+        }
+        niubee.runtime.step_tick(mut world, input)
+        if world.collected > prev_collected {
+            niubee.runtime.particle_burst(mut ps, world.player.x, world.player.y, 10u64, 60.0f32, 0.5f32, 255u8, 220u8, 90u8)
+            let phase = world.collected.to_f32() * 1.7f32
+            shake = niubee.runtime.shake_start(3.0f32, 0.18f32, 26.0f32, phase)
+            prev_collected = world.collected
+        }
+        if prev_on_ground && !world.player.on_ground && world.player.vy < 0.0f32 {
+            niubee.runtime.particle_burst(mut ps, world.player.x, world.player.y + world.player.hh, 6u64, 22.0f32, 0.3f32, 175u8, 165u8, 150u8)
+        }
+        if !prev_on_ground && world.player.on_ground {
+            niubee.runtime.particle_burst(mut ps, world.player.x, world.player.y + world.player.hh, 8u64, 26.0f32, 0.32f32, 175u8, 165u8, 150u8)
+        }
+        prev_on_ground = world.player.on_ground
+        let (ns, ox, oy) = niubee.runtime.shake_tick(shake, dt)
+        shake = ns
+        sdx = ox
+        sdy = oy
+        niubee.runtime.particle_update(mut ps, dt, 120.0f32)
+    }
+    // Blend positions toward the current state (skipped for ticks=0: nothing
+    // was simulated, snapshots were never taken).
+    if ticks > 0u64 {
+        let a_raw = alpha_milli.to_f32() / 1000.0f32
+        let alpha = if a_raw > 1.0f32 { 1.0f32 } else { if a_raw < 0.0f32 { 0.0f32 } else { a_raw } }
+        world.player.x = niubee.runtime.render_lerp(snap_px, world.player.x, alpha)
+        world.player.y = niubee.runtime.render_lerp(snap_py, world.player.y, alpha)
+        for j in 0..world.plat_n {
+            world.plats[j].x = niubee.runtime.render_lerp(snap_plx[j], world.plats[j].x, alpha)
+            world.plats[j].y = niubee.runtime.render_lerp(snap_ely[j], world.plats[j].y, alpha)
+        }
+        for j in 0..world.ent_n {
+            world.ents[j].x = niubee.runtime.render_lerp(snap_ex[j], world.ents[j].x, alpha)
+            world.ents[j].y = niubee.runtime.render_lerp(snap_ey[j], world.ents[j].y, alpha)
+        }
+    }
+    let collected = world.collected
+    let fb = niubee.runtime.fb_new(fw, fh)
+    niubee.runtime.fb_draw_world(mut fb, world)
+    niubee.runtime.fb_draw_world_lights(mut fb, world)
+    niubee.runtime.fb_draw_particles(mut fb, ps)
+    let dxi = sdx.to_i64()
+    let dyi = sdy.to_i64()
+    niubee.runtime.fb_blit_rgb_shifted(fb, mut out, dxi, dyi)
+    need + (collected << 32u64) + (total << 48u64)
+}
+
 /// Build the mono float PCM for a sound effect kind, using the engine's audio
 /// synthesis (the same subsystem the desktop hosts use):
 ///   0 = collect blip (rising sine sweep)

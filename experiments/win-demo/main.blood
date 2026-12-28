@@ -56,21 +56,25 @@ fn shake_offset_instances(mut v: Vec<f32>, dx: f32, dy: f32) {
     }
 }
 
-fn build_lights(w: niubee.runtime.World) -> Vec<f32> {
+fn build_lights(w: niubee.runtime.World, prev: niubee.runtime.World, alpha: f32) -> Vec<f32> {
     let v = Vec.with_capacity<f32>((ORBS + 16u64) * 9u64)
     let p = w.player
-    push_inst(mut v, p.x, p.y, 46.0f32, 46.0f32, 1.0f32, 0.82f32, 0.45f32, 7u64)
+    let pp = prev.player
+    push_inst(mut v, niubee.runtime.render_lerp(pp.x, p.x, alpha), niubee.runtime.render_lerp(pp.y, p.y, alpha), 46.0f32, 46.0f32, 1.0f32, 0.82f32, 0.45f32, 7u64)
     for i in 0..w.ent_n {
         let e = w.ents[i]
         if !e.alive { continue }
+        let pe = prev.ents[i]
+        let ex = niubee.runtime.render_lerp(pe.x, e.x, alpha)
+        let ey = niubee.runtime.render_lerp(pe.y, e.y, alpha)
         if e.kind == 1u64 {
-            push_inst(mut v, e.x, e.y, 24.0f32, 24.0f32, 0.95f32, 0.25f32, 0.25f32, 7u64)
+            push_inst(mut v, ex, ey, 24.0f32, 24.0f32, 0.95f32, 0.25f32, 0.25f32, 7u64)
         } else {
             let hue = i % 4u64
             let r = if hue == 0u64 { 0.95f32 } else { if hue == 1u64 { 0.35f32 } else { if hue == 2u64 { 0.55f32 } else { 0.90f32 } } }
             let g = if hue == 0u64 { 0.45f32 } else { if hue == 1u64 { 0.75f32 } else { if hue == 2u64 { 0.85f32 } else { 0.55f32 } } }
             let b = if hue == 0u64 { 0.55f32 } else { if hue == 1u64 { 0.95f32 } else { if hue == 2u64 { 0.45f32 } else { 0.95f32 } } }
-            push_inst(mut v, e.x, e.y, 18.0f32, 18.0f32, r, g, b, 7u64)
+            push_inst(mut v, ex, ey, 18.0f32, 18.0f32, r, g, b, 7u64)
         }
     }
     v
@@ -100,17 +104,23 @@ fn build_frame(w: niubee.runtime.World) -> Vec<f32> {
 /// same entities/tiles as build_frame, but the GPU expands a unit quad per
 /// instance into the offscreen scene target (stex) instead of emitting 48-float
 /// vertex quads. This is the path nh_draw_instances + nh_composite expect.
-fn build_inst(w: niubee.runtime.World) -> Vec<f32> {
+/// Positions are interpolated between the previous tick (`prev`) and the
+/// current tick by `alpha` (accumulator remainder), so motion stays fluid at
+/// any present rate while the simulation remains fixed-step deterministic.
+fn build_inst(w: niubee.runtime.World, prev: niubee.runtime.World, alpha: f32) -> Vec<f32> {
     let v = Vec.with_capacity<f32>((ORBS + 16u64) * 9u64)
     for i in 0..w.plat_n {
         let r = w.plats[i]
-        push_inst(mut v, r.x + r.w / 2.0f32, r.y + r.h / 2.0f32, r.w / 2.0f32, r.h / 2.0f32, 0.38f32, 0.41f32, 0.50f32, 1u64)
+        let pr = prev.plats[i]
+        push_inst(mut v, niubee.runtime.render_lerp(pr.x, r.x, alpha) + r.w / 2.0f32, niubee.runtime.render_lerp(pr.y, r.y, alpha) + r.h / 2.0f32, r.w / 2.0f32, r.h / 2.0f32, 0.38f32, 0.41f32, 0.50f32, 1u64)
     }
     let p = w.player
-    push_inst(mut v, p.x, p.y, p.hw, p.hh, 0.91f32, 0.72f32, 0.25f32, 0u64)
+    let pp = prev.player
+    push_inst(mut v, niubee.runtime.render_lerp(pp.x, p.x, alpha), niubee.runtime.render_lerp(pp.y, p.y, alpha), p.hw, p.hh, 0.91f32, 0.72f32, 0.25f32, 0u64)
     for i in 0..w.ent_n {
         let e = w.ents[i]
         if !e.alive { continue }
+        let pe = prev.ents[i]
         let animated = e.anim_id != 0u64 && e.anim_tile != 0u64
         let hue = if e.kind == 2u64 { 8u64 } else { if e.kind == 3u64 { 10u64 } else { if e.kind == 1u64 { if e.fly { 9u64 } else { 6u64 } } else { 2u64 + i % 4u64 } } }
         // Animated entities draw their current animation frame with a white tint
@@ -119,7 +129,7 @@ fn build_inst(w: niubee.runtime.World) -> Vec<f32> {
         let r = if animated { 1.0f32 } else { if hue == 0u64 { 0.95f32 } else { if hue == 1u64 { 0.35f32 } else { if hue == 2u64 { 0.55f32 } else { 0.90f32 } } } }
         let g = if animated { 1.0f32 } else { if hue == 0u64 { 0.45f32 } else { if hue == 1u64 { 0.75f32 } else { if hue == 2u64 { 0.85f32 } else { 0.55f32 } } } }
         let b = if animated { 1.0f32 } else { if hue == 0u64 { 0.55f32 } else { if hue == 1u64 { 0.95f32 } else { if hue == 2u64 { 0.45f32 } else { 0.95f32 } } } }
-        push_inst(mut v, e.x, e.y, e.hw, e.hh, r, g, b, tile)
+        push_inst(mut v, niubee.runtime.render_lerp(pe.x, e.x, alpha), niubee.runtime.render_lerp(pe.y, e.y, alpha), e.hw, e.hh, r, g, b, tile)
     }
     v
 }
@@ -209,6 +219,11 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
     let shake = niubee.runtime.shake_state_new()
     let sdx = 0.0f32
     let sdy = 0.0f32
+    // Previous-tick mirror for render-side interpolation: copied right before
+    // each consumed tick, so after the loop it holds the state one tick behind
+    // `w`; the accumulator remainder gives the blend weight (render_lerp).
+    // Render-only - the simulation itself stays fixed-step deterministic.
+    let prev_w = world
     let st_first = true
     let open = true
     while open {
@@ -230,6 +245,7 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
             if acc_ns < niubee.runtime.TICK_NS || steps >= 4u64 { break }
             let input = niubee.runtime.Input { left: (keys & K_LEFT) != 0u32, right: (keys & K_RIGHT) != 0u32, jump, jump_held: (keys & K_JUMP) != 0u32 }
             let col_before = w.collected
+            prev_w = w
             niubee.runtime.step_tick(mut w, input)
             if w.collected > col_before {
                 // Impact juice: phase varies with the collection count so
@@ -243,7 +259,11 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
             acc_ns -= niubee.runtime.TICK_NS
             steps += 1u64
         }
-        let insts = build_inst(w)
+        // Blend weight: accumulator remainder as a fraction of one tick,
+        // clamped (the 4-step catch-up cap can leave a remainder >= TICK_NS).
+        let alpha_raw = acc_ns.to_f32() / niubee.runtime.TICK_NS.to_f32()
+        let alpha = if alpha_raw > 1.0f32 { 1.0f32 } else { alpha_raw }
+        let insts = build_inst(w, prev_w, alpha)
         shake_offset_instances(mut insts, sdx, sdy)
         if jump {
             provide { std.mem.Arena } {
@@ -260,7 +280,7 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
         }
         prev_collected = w.collected
         let src = niubee.host.NiubeeRenderInst.nh_draw_instances(insts.view_of(), insts.len() / 9u64, 1)
-        let lights = build_lights(w)
+        let lights = build_lights(w, prev_w, alpha)
         shake_offset_instances(mut lights, sdx, sdy)
         let lrc = niubee.host.NiubeeRenderLight.nh_draw_lights(lights.view_of(), lights.len() / 9u64)
         let crc = niubee.host.NiubeeRenderLight.nh_composite()

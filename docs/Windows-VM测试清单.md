@@ -36,7 +36,7 @@
 - [ ] 收集 orb 时 demo 会尝试手柄震动（`nh_rumble`）——需支持震动手柄；VM 里通常无手柄，可跳过。
 
 ## 5. 回归基线
-- [ ] mac 侧不受影响：`sh scripts/verify-all.sh` 应全过（blood test **173/173**、web CDP 27 项 + 压力 9 项 + 移动仿真 5 项、win-demo 编译）。
+- [ ] mac 侧不受影响：`sh scripts/verify-all.sh` 应全过（blood test **174/174**、web CDP 27 项 + 压力 9 项 + 移动仿真 5 项、win-demo 编译）。
 
 ## 已知遗留（非阻塞）
 - own-window 脱离 pkg/ui（wgpu 顶点校验待查）。
