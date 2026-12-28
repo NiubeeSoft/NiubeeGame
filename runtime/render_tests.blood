@@ -294,3 +294,113 @@ test "tilemap-iso: invalid ids skipped and render deterministic" {
     assert fbpix(fa, 80u64, 82u64, 2u64) > 0u8
     assert fbpix(fa, 80u64, 98u64, 2u64) == 0u8
 }
+
+fn ihpix(fb: Framebuffer, x: u64, y: u64, c: u64) -> u8 {
+    fb.px[(y * fb.w + x) * 4u64 + c]
+}
+
+fn ihclose(a: u8, b: u8, e: u64) -> bool {
+    let d = if a > b { (a - b).to_u64() } else { (b - a).to_u64() }
+    d <= e
+}
+
+test "tilemap-iso-h: level 0 matches the flat iso renderer pixel-for-pixel" {
+    let tm = tilemap_new(6u64, 6u64)
+    let y = 0u64
+    while y < 6u64 {
+        let x = 0u64
+        while x < 6u64 {
+            tilemap_set(mut tm, x, y, 4u8)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    let atlas = synth_atlas()
+    let fa = fb_new(200u64, 140u64)
+    fb_draw_tilemap_iso(mut fa, tm, 100.0f32, 60.0f32, atlas.view_of(), ATLAS_PX.to_u64())
+    let h0 = Vec.new<u8>()
+    let i = 0u64
+    while i < 36u64 {
+        h0.push(0u8)
+        i = i + 1u64
+    }
+    let fb2 = fb_new(200u64, 140u64)
+    fb_draw_tilemap_iso_h(mut fb2, tm, 100.0f32, 60.0f32, atlas.view_of(), ATLAS_PX.to_u64(), mut h0)
+    let same = true
+    let j = 0u64
+    while j < fa.px.len() {
+        if fa.px[j] != fb2.px[j] { same = false }
+        j = j + 1u64
+    }
+    assert same
+}
+
+test "tilemap-iso-h: lifted top and shaded side faces" {
+    let tm = tilemap_new(2u64, 2u64)
+    tilemap_set(mut tm, 0u64, 0u64, 4u8)
+    let atlas = synth_atlas()
+    let h = Vec.new<u8>()
+    let i = 0u64
+    while i < 4u64 {
+        h.push(if i == 0u64 { 2u8 } else { 0u8 })
+        i = i + 1u64
+    }
+    let fb = fb_new(200u64, 140u64)
+    fb_draw_tilemap_iso_h(mut fb, tm, 100.0f32, 60.0f32, atlas.view_of(), ATLAS_PX.to_u64(), mut h)
+    // Lev 2 => 16px lift: top diamond center at (100, 44), exact albedo.
+    assert ihpix(fb, 100u64, 44u64, 0u64) == 140u8
+    assert ihpix(fb, 100u64, 44u64, 1u64) == 216u8
+    // Left face probe (90,55): s(90)=47, band [47,63] => shade 0.72 of green.
+    assert ihclose(ihpix(fb, 90u64, 55u64, 0u64), 100u8, 1u64)
+    assert ihclose(ihpix(fb, 90u64, 55u64, 1u64), 155u8, 1u64)
+    // Right face probe (110,55): shade 0.55 of green.
+    assert ihclose(ihpix(fb, 110u64, 55u64, 0u64), 77u8, 1u64)
+    assert ihclose(ihpix(fb, 110u64, 55u64, 1u64), 118u8, 1u64)
+    // Above the lifted top stays background.
+    assert ihpix(fb, 100u64, 20u64, 3u64) == 0u8
+}
+
+test "tilemap-iso-h: painter order lets nearer tiles cover taller ones" {
+    let tm = tilemap_new(2u64, 2u64)
+    tilemap_set(mut tm, 0u64, 0u64, 4u8)
+    tilemap_set(mut tm, 1u64, 1u64, 6u8)
+    let atlas = synth_atlas()
+    let h = Vec.new<u8>()
+    let i = 0u64
+    while i < 4u64 {
+        h.push(if i == 0u64 { 3u8 } else { 0u8 })
+        i = i + 1u64
+    }
+    let fb = fb_new(200u64, 140u64)
+    fb_draw_tilemap_iso_h(mut fb, tm, 100.0f32, 60.0f32, atlas.view_of(), ATLAS_PX.to_u64(), mut h)
+    // Tile (1,1) draws after (0,0): its top diamond center (100,76) keeps
+    // the exact red albedo even though (0,0) stands three levels tall behind.
+    assert ihpix(fb, 100u64, 76u64, 0u64) == 242u8
+    assert ihpix(fb, 100u64, 76u64, 1u64) == 80u8
+}
+
+fn ihheights() -> Vec<u8> {
+    let h = Vec.new<u8>()
+    let i = 0u64
+    while i < 16u64 {
+        h.push(if i == 5u64 { 2u8 } else { 0u8 })
+        i = i + 1u64
+    }
+    return h
+}
+
+test "tilemap-iso-h: renders are bit-deterministic" {
+    let tm = tilemap_new(4u64, 4u64)
+    tilemap_set(mut tm, 1u64, 1u64, 4u8)
+    tilemap_set(mut tm, 2u64, 2u64, 6u8)
+    let atlas = synth_atlas()
+    let fa = fb_new(160u64, 120u64)
+    fb_draw_tilemap_iso_h(mut fa, tm, 80.0f32, 50.0f32, atlas.view_of(), ATLAS_PX.to_u64(), mut ihheights())
+    let fb2 = fb_new(160u64, 120u64)
+    fb_draw_tilemap_iso_h(mut fb2, tm, 80.0f32, 50.0f32, atlas.view_of(), ATLAS_PX.to_u64(), mut ihheights())
+    let j = 0u64
+    while j < fa.px.len() {
+        assert fa.px[j] == fb2.px[j]
+        j = j + 1u64
+    }
+}

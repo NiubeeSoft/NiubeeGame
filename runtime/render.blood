@@ -387,3 +387,163 @@ pub fn fb_draw_tilemap_iso(mut fb: Framebuffer, tm: Tilemap, ox: f32, oy: f32, a
         ty = ty + 1u64
     }
 }
+
+/// Vertical pixels per height level in the extruded iso view.
+pub const ISO_LEVEL_PX: f32 = 8.0f32
+
+/// Height-aware isometric renderer: each solid tile's top diamond sits at
+/// `level = hgt[i]` (units of ISO_LEVEL_PX above the base plane) and extrudes
+/// left/right side faces down to the base, giving the classic extruded iso
+/// look. Caller owns `hgt`: a Vec<u8> of tm.w*tm.h levels (0 = flat, same as
+/// fb_draw_tilemap_iso). Shaded faces: top x1.00, left x0.72, right x0.55 of
+/// the atlas albedo. Painter order back-to-front (ty then tx ascending);
+/// per-tile order sides-then-top so the top seals the seam. v1 limitation
+/// (documented): columns extrude straight to the base plane (no per-face
+/// neighbor-height clipping), which taller neighbors simply paint over.
+///
+/// Face geometry: a lifted column's left face is the sheared parallelogram
+/// { x in [cx-hw, cx], y in [s(x), s(x)+lev] } with s(x) the top edge's slope
+/// (hh/hw = 0.5); the right face mirrors it with slope -0.5. Those tests are
+/// the exact face definitions - no extra mask belongs here (an earlier diamond
+/// mask cut the vertical edge columns off; caught by review before testing).
+pub fn fb_draw_tilemap_iso_h(mut fb: Framebuffer, tm: Tilemap, ox: f32, oy: f32, atlas: [u8], aw: u64, mut hgt: Vec<u8>) {
+    let hw = ISO_TILE_W * 0.5f32
+    let hh = ISO_TILE_H * 0.5f32
+    let max_id = ATLAS_N * ATLAS_N
+    // Conservative corner-derived tile range (same as flat iso), widened by
+    // two tiles because lifted tops reach above the base plane.
+    let cw = fb.w.to_f32()
+    let ch = fb.h.to_f32()
+    let u0 = (0.0f32 - ox) / hw
+    let v0 = (0.0f32 - oy) / hh
+    let u1 = (cw - ox) / hw
+    let v1 = (ch - oy) / hh
+    let ts: [[f32; 2]; 4] = [
+        [(u0 + v0) * 0.5f32, (v0 - u0) * 0.5f32],
+        [(u1 + v0) * 0.5f32, (v0 - u1) * 0.5f32],
+        [(u0 + v1) * 0.5f32, (v1 - u0) * 0.5f32],
+        [(u1 + v1) * 0.5f32, (v1 - u1) * 0.5f32],
+    ]
+    let tx0f = ts[0][0]
+    let tx1f = ts[0][0]
+    let ty0f = ts[0][1]
+    let ty1f = ts[0][1]
+    let i = 1u64
+    while i < 4u64 {
+        let a = ts[i][0]
+        let b = ts[i][1]
+        tx0f = if a < tx0f { a } else { tx0f }
+        tx1f = if a > tx1f { a } else { tx1f }
+        ty0f = if b < ty0f { b } else { ty0f }
+        ty1f = if b > ty1f { b } else { ty1f }
+        i = i + 1u64
+    }
+    let tx0 = if tx0f < 0.0f32 { 0u64 } else { tx0f.to_u64() }
+    let ty0 = if ty0f < 0.0f32 { 0u64 } else { ty0f.to_u64() }
+    let tx1 = if tx1f < 0.0f32 { 0u64 } else { tx1f.to_u64() + 2u64 }
+    let ty1 = if ty1f < 0.0f32 { 0u64 } else { ty1f.to_u64() + 2u64 }
+    let ty = ty0
+    while ty < ty1 {
+        if ty >= tm.h { break }
+        let tx = tx0
+        while tx < tx1 {
+            if tx >= tm.w { break }
+            let id = tilemap_get(tm, tx, ty)
+            if id == 0u8 || id.to_u64() >= max_id {
+                tx = tx + 1u64
+                continue
+            }
+            let hi = ty * tm.w + tx
+            let lev = if hi < hgt.len() { hgt[hi].to_f32() * ISO_LEVEL_PX } else { 0.0f32 }
+            let cx = (tx.to_f32() - ty.to_f32()) * hw + ox
+            let cy = (tx.to_f32() + ty.to_f32()) * hh + oy - lev
+            // Left side face (sheared parallelogram, shade 0.72).
+            let lx0 = if cx - hw < 0.0f32 { 0i64 } else { (cx - hw).to_i64() }
+            let lx1 = if cx > cw { fb.w.to_i64() - 1i64 } else { cx.to_i64() }
+            let ly0 = if cy < 0.0f32 { 0i64 } else { cy.to_i64() }
+            let ly1 = if cy + hh + lev > ch { fb.h.to_i64() - 1i64 } else { (cy + hh + lev).to_i64() }
+            let py = ly0
+            while py <= ly1 {
+                let pxx = lx0
+                while pxx <= lx1 {
+                    let fx = pxx.to_f32() + 0.5f32
+                    let fy = py.to_f32() + 0.5f32
+                    let s = cy + (fx - (cx - hw)) * 0.5f32
+                    if fy >= s && fy <= s + lev {
+                        let dx = (fx - cx) / hw
+                        let dy = (fy - (cy + hh)) / hh
+                        let su = (dx + 1.0f32) * 0.5f32
+                        let sv = (dy + 1.0f32) * 0.5f32
+                        let c = sample_atlas(atlas, aw, id.to_u64(), su, sv)
+                        let idx = (py.to_u64() * fb.w + pxx.to_u64()) * 4u64
+                        fb.px[idx] = (c.0.to_f32() * 0.72f32).to_u8()
+                        fb.px[idx + 1u64] = (c.1.to_f32() * 0.72f32).to_u8()
+                        fb.px[idx + 2u64] = (c.2.to_f32() * 0.72f32).to_u8()
+                        fb.px[idx + 3u64] = 255u8
+                    }
+                    pxx = pxx + 1i64
+                }
+                py = py + 1i64
+            }
+            // Right side face (mirrored shear, shade 0.55).
+            let rx0 = if cx < 0.0f32 { 0i64 } else { cx.to_i64() }
+            let rx1 = if cx + hw > cw { fb.w.to_i64() - 1i64 } else { (cx + hw).to_i64() }
+            let ry0 = if cy < 0.0f32 { 0i64 } else { cy.to_i64() }
+            let ry1 = if cy + hh + lev > ch { fb.h.to_i64() - 1i64 } else { (cy + hh + lev).to_i64() }
+            let py2 = ry0
+            while py2 <= ry1 {
+                let pxx = rx0
+                while pxx <= rx1 {
+                    let fx = pxx.to_f32() + 0.5f32
+                    let fy = py2.to_f32() + 0.5f32
+                    let s = cy + hh - (fx - cx) * 0.5f32
+                    if fy >= s && fy <= s + lev {
+                        let dx = (fx - cx) / hw
+                        let dy = (fy - (cy + hh)) / hh
+                        let su = (dx + 1.0f32) * 0.5f32
+                        let sv = (dy + 1.0f32) * 0.5f32
+                        let c = sample_atlas(atlas, aw, id.to_u64(), su, sv)
+                        let idx = (py2.to_u64() * fb.w + pxx.to_u64()) * 4u64
+                        fb.px[idx] = (c.0.to_f32() * 0.55f32).to_u8()
+                        fb.px[idx + 1u64] = (c.1.to_f32() * 0.55f32).to_u8()
+                        fb.px[idx + 2u64] = (c.2.to_f32() * 0.55f32).to_u8()
+                        fb.px[idx + 3u64] = 255u8
+                    }
+                    pxx = pxx + 1i64
+                }
+                py2 = py2 + 1i64
+            }
+            // Top diamond at the lifted center, drawn last to seal the seam.
+            let py3 = if cy - hh < 0.0f32 { 0i64 } else { (cy - hh).to_i64() }
+            let py4 = if cy + hh > ch { fb.h.to_i64() - 1i64 } else { (cy + hh).to_i64() }
+            let px3 = if cx - hw < 0.0f32 { 0i64 } else { (cx - hw).to_i64() }
+            let px4 = if cx + hw > cw { fb.w.to_i64() - 1i64 } else { (cx + hw).to_i64() }
+            let py = py3
+            while py <= py4 {
+                let pxx = px3
+                while pxx <= px4 {
+                    let fx = pxx.to_f32() + 0.5f32
+                    let fy = py.to_f32() + 0.5f32
+                    let dx = (fx - cx) / hw
+                    let dy = (fy - cy) / hh
+                    let adx = if dx < 0.0f32 { -dx } else { dx }
+                    let ady = if dy < 0.0f32 { -dy } else { dy }
+                    if adx + ady <= 1.0f32 {
+                        let su = (dx + 1.0f32) * 0.5f32
+                        let sv = (dy + 1.0f32) * 0.5f32
+                        let c = sample_atlas(atlas, aw, id.to_u64(), su, sv)
+                        let idx = (py.to_u64() * fb.w + pxx.to_u64()) * 4u64
+                        fb.px[idx] = c.0
+                        fb.px[idx + 1u64] = c.1
+                        fb.px[idx + 2u64] = c.2
+                        fb.px[idx + 3u64] = 255u8
+                    }
+                    pxx = pxx + 1i64
+                }
+                py = py + 1i64
+            }
+            tx = tx + 1u64
+        }
+        ty = ty + 1u64
+    }
+}
