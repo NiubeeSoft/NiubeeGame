@@ -404,3 +404,43 @@ test "tilemap-iso-h: renders are bit-deterministic" {
         j = j + 1u64
     }
 }
+
+test "render: iso tilemap painter honors cell flips" {
+    // Atlas tile 1: top band red, rest blue.
+    let side = ATLAS_N * ATLAS_TILE
+    let atlas = Vec.new<u8>()
+    let ai = 0u64
+    while ai < side * side {
+        atlas.push(0u8); atlas.push(0u8); atlas.push(200u8); atlas.push(255u8)
+        ai = ai + 1u64
+    }
+    let t1x = (1u64 % ATLAS_N) * ATLAS_TILE
+    let t1y = (1u64 / ATLAS_N) * ATLAS_TILE
+    let yy = 0u64
+    while yy < 16u64 {
+        let xx = 0u64
+        while xx < ATLAS_TILE {
+            let i = ((t1y + yy) * side + t1x + xx) * 4u64
+            atlas[i] = 200u8; atlas[i + 1u64] = 0u8; atlas[i + 2u64] = 0u8
+            xx = xx + 1u64
+        }
+        yy = yy + 1u64
+    }
+    let tm = tilemap_new(1u64, 1u64)
+    tilemap_set(mut tm, 0u64, 0u64, 1u8)
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    fb_draw_tilemap_iso(mut fb, tm, 32.0f32, 32.0f32, atlas.view_of(), side)
+    let buf = uir_buf(fb)
+    // Upper diamond interior samples the red band unflipped.
+    let (r0, _g0, b0) = uir_at_w(buf, 64u64, 32u64, 32u64 - 8u64)
+    assert r0 == 200u8 && b0 == 0u8
+    // Vertical flip moves the band to the lower interior.
+    tilemap_set_flip(mut tm, 0u64, 0u64, false, true)
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    fb_draw_tilemap_iso(mut fb2, tm, 32.0f32, 32.0f32, atlas.view_of(), side)
+    let buf2 = uir_buf(fb2)
+    let (r1, _g1, b1) = uir_at_w(buf2, 64u64, 32u64, 32u64 - 8u64)
+    assert r1 == 0u8 && b1 == 200u8
+}
