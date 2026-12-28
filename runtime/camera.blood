@@ -17,6 +17,13 @@ namespace niubee.runtime
     /// View zoom (old round 261): world units per screen pixel scale by 1/zoom -
     /// Godot Camera2D zoom parity; 1.0 keeps legacy mapping bit-for-bit.
     pub zoom: f32 = 1.0f32
+    /// Camera limits (old round 268): world-space bounds the center may not
+    /// leave once applied; the huge defaults mean "no limit" so legacy
+    /// behavior stays bit-for-bit until camera_apply_limits runs.
+    pub lim_l: f32 = -1.0e9f32
+    pub lim_r: f32 = 1.0e9f32
+    pub lim_t: f32 = -1.0e9f32
+    pub lim_b: f32 = 1.0e9f32
 }
 
 /// A camera centred at (cx, cy) with the given viewport size in pixels.
@@ -77,6 +84,21 @@ pub fn camera_follow_smooth(cam: Camera, tx: f32, ty: f32, speed: f32, dt: f32, 
     let nx = cam.x + (tx - cam.x) * k
     let ny = cam.y + (ty - cam.y) * k
     return camera_clamp(Camera { x: nx, y: ny, screen_w: cam.screen_w, screen_h: cam.screen_h, zoom: cam.zoom }, world_w, world_h)
+}
+
+/// Apply the configured limits (old round 268): clamp the camera center so
+/// the viewport edge never crosses a limit, mirroring Godot Camera2D's
+/// limit_left/right/top/bottom; the default huge bounds keep every camera
+/// untouched, preserving legacy behavior bit-for-bit.
+pub fn camera_apply_limits(cam: Camera) -> Camera {
+    let half_w = cam.screen_w / (2.0f32 * (if cam.zoom > 0.0f32 { cam.zoom } else { 1.0f32 }))
+    let half_h = cam.screen_h / (2.0f32 * (if cam.zoom > 0.0f32 { cam.zoom } else { 1.0f32 }))
+    let c = cam
+    if c.x < cam.lim_l + half_w { c.x = cam.lim_l + half_w }
+    if c.x > cam.lim_r - half_w { c.x = cam.lim_r - half_w }
+    if c.y < cam.lim_t + half_h { c.y = cam.lim_t + half_h }
+    if c.y > cam.lim_b - half_h { c.y = cam.lim_b - half_h }
+    return c
 }
 
 /// Is a world-space axis-aligned rectangle visible in the camera's viewport? Use it
