@@ -535,11 +535,22 @@ static WGPUPresentMode nh_present_mode(void) {
 static void nh_warp_center(void) {
     if (!g_mouse_locked || g_ctx.window == nil) return;
     NSRect scr = [g_ctx.window convertRectToScreen:[g_ctx.window frame]];
+    // On-demand confinement: only intervene when the cursor leaves the window
+    // (or strays far from center). Warping every frame fought the OS cursor
+    // and polluted the delta stream; free movement inside the window is fine.
+    NSPoint loc = [NSEvent mouseLocation];
+    CGFloat dx = fabs(loc.x - NSMidX(scr));
+    CGFloat dy = fabs(loc.y - NSMidY(scr));
+    BOOL outside = loc.x < scr.min.x || loc.x > scr.max.x || loc.y < scr.min.y || loc.y > scr.max.y;
+    if (!outside && dx < 80.0 && dy < 80.0) return;
+    // AppKit screen coords are bottom-left origin; CGWarpMouseCursorPosition
+    // takes top-left origin coords - feeding it AppKit Y mirrors the warp
+    // target vertically and injects a huge constant delta every frame (the
+    // "view spins / black sky" bug). Flip Y for the CG call only; the delta
+    // baseline stays in AppKit coords because NSEvent mouseLocation is too.
+    CGFloat sh = [NSScreen mainScreen].frame.size.height;
     CGPoint c = CGPointMake(NSMidX(scr), NSMidY(scr));
-    CGWarpMouseCursorPosition(c);
-    // Sync the delta baseline to the warped position: otherwise the next
-    // mouseMoved reports (center - user_position) as a huge spurious delta
-    // and the view spins to the sky ("black screen" reports).
+    CGWarpMouseCursorPosition(CGPointMake(c.x, sh - c.y));
     g_mouse_px = c.x;
     g_mouse_py = c.y;
     g_mouse_have_prev = 1;
