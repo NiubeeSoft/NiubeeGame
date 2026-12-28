@@ -120,6 +120,53 @@ fn st_run_cmd(path: str, jpath: str, mut d: niubee.runtime.SceneDoc, mut st: niu
         say("ok addnode ${args[2 - 1 + off]}\n")?
         return 0u8
     }
+    // Render the scene document as a UI preview image (round 77): nodes map
+    // to controls (offsets from px/py, fixed preview size), laid out, themed
+    // by node name, painted into a software framebuffer and written as BMP.
+    if cmd == "render" {
+        if args.len() < 2 + off { say("usage: render <out.bmp>\n")?; return 1u8 }
+        let out_path = args[1 + off]
+        // World size from node extents, clamped.
+        let span = 64.0f32
+        let ni = 0u64
+        while ni < d.nodes.len() {
+            let ex = d.nodes[ni].px + 32.0f32
+            let ey = d.nodes[ni].py + 24.0f32
+            if ex > span { span = ex }
+            if ey > span { span = ey }
+            ni = ni + 1u64
+        }
+        if span > 512.0f32 { span = 512.0f32 }
+        let w = niubee.runtime.ui_world_new(span + 8.0f32, span + 8.0f32)
+        let full = niubee.runtime.ui_anchor_full()
+        let zero = niubee.runtime.ui_off_zero()
+        let ri = 0u64
+        while ri < d.nodes.len() {
+            let n = d.nodes[ri]
+            let parent_id = -1i64
+            if n.parent != "" {
+                let pj = 0u64
+                while pj < ri {
+                    if d.nodes[pj].name == n.parent { parent_id = pj.to_i64() }
+                    pj = pj + 1u64
+                }
+            }
+            let ba = niubee.runtime.UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+            let bo = niubee.runtime.UiOffsets { left: n.px, top: n.py, right: n.px + 32.0f32, bottom: n.py + 24.0f32 }
+            let _ok = niubee.runtime.ui_add_typed(mut w, ri, parent_id, ba, bo, n.name.clone())
+            ri = ri + 1u64
+        }
+        niubee.runtime.ui_layout(mut w)
+        let t = niubee.runtime.uit_new()
+        let span_u = (span + 8.0f32).to_i64().to_u64()
+        let fb = niubee.runtime.fb_new(span_u, span_u)
+        niubee.runtime.fb_clear(mut fb, 16u8, 16u8, 24u8)
+        let _painted = niubee.runtime.ui_render_all(mut fb, w, t)
+        let bmp = niubee.runtime.fb_to_bmp(fb)
+        std.sys.Fs.write(out_path, bmp)?
+        say("ok render ${out_path} nodes=${d.nodes.len()}\n")?
+        return 0u8
+    }
     if cmd == "getprop" {
         if args.len() < 3u64 + off { say("usage: getprop <node_idx> <key>\n")?; return 1u8 }
         let idx = std.num.parse_u64(args[2 - 1 + off])?
