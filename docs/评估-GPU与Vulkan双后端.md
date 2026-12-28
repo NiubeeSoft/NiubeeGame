@@ -38,4 +38,4 @@
 
 ## 5. 结论
 
-**能。** Windows/Linux 上"GPU 现有路径 + Vulkan"可在同一二进制内共存（选择+回退），因为 wgpu-native 本就多后端编译在内；macOS/iOS 物理上只有 Metal，不做假承诺。建议顺序：① Windows 加 `NIUBEE_BACKEND` + 探测回退（小改，VM 可验证）；② Linux host（Vulkan 主后端）作独立里程碑；③ 原生 Android 时 Vulkan 首选。
+**能。** Windows/Linux 上"GPU 现有路径 + Vulkan"可在同一二进制内共存（选择+回退），因为 wgpu-native 本就多后端编译在内；macOS/iOS 物理上只有 Metal，不做假承诺。建议顺序：① Windows 加 `NIUBEE_BACKEND` + 探测回退（小改，VM 可验证）；② Linux host（Vulkan 主后端）作独立里程碑——**第一部分已落地**：headless 离屏宿主（host_linux.c 真实实现：实例/设备/队列、场景+光照目标、图集上传、实例化 2D+加性光、composite+阻塞回读、GI、共享 3D 核心；shader 源逐字复制自 host.m；窗口/输入/音频后置）。CI 新 job 'linux headless render (lavapipe)' 在 ubuntu 软件 Vulkan 下**原样构建并运行 experiments/demo3d** 并做像素断言——跨平台 parity 由 CI 证明；③ 原生 Android 时 Vulkan 首选。
