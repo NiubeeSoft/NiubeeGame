@@ -186,3 +186,24 @@ test "physics joint: motor drives the pair to rest length" {
     assert w2.bodies[0].pos.x == -0.5f32
     assert w2.bodies[1].pos.x == 1.5f32
 }
+
+test "physics joint: break force retires overloaded springs" {
+    let w = phy_world_new()
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    assert phy_add_body(mut w, 2u64, v3(4.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    let js = pj_new()
+    let j = PhyJoint { kind: PJ_DISTANCE, a: 1u64, b: 2u64, rest_length: 2.0f32, stiffness: 1.0f32, hinge_axis: v3(0.0f32, 1.0f32, 0.0f32), hinge_limit: 0.0f32, spring_k: 10.0f32, break_force: 5.0f32 }
+    assert pj_add(mut js, j)
+    // Extension 2 x k 10 = force 20 over the threshold of 5: the joint breaks.
+    let n = pj_break_check(mut js, w)
+    assert n == 1u64
+    assert js.joints[0].kind == PJ_BROKEN
+    // A second pass sees nothing left to break.
+    assert pj_break_check(mut js, w) == 0u64
+    // A generous threshold keeps the same joint alive.
+    let js2 = pj_new()
+    let j2 = PhyJoint { kind: PJ_DISTANCE, a: 1u64, b: 2u64, rest_length: 2.0f32, stiffness: 1.0f32, hinge_axis: v3(0.0f32, 1.0f32, 0.0f32), hinge_limit: 0.0f32, spring_k: 10.0f32, break_force: 100.0f32 }
+    assert pj_add(mut js2, j2)
+    assert pj_break_check(mut js2, w) == 0u64
+    assert js2.joints[0].kind == PJ_DISTANCE
+}

@@ -19,6 +19,9 @@ pub const PJ_MAX_JOINTS: u64 = 32u64
 
 pub const PJ_DISTANCE: u64 = 0u64
 pub const PJ_HINGE: u64 = 1u64
+/// Broken-joint sentinel (old round 278): pj_break_check retires overloaded
+/// distance joints into this kind so later passes ignore them.
+pub const PJ_BROKEN: u64 = 2u64
 
 @derive(Copy) pub struct PhyJoint {
     pub kind: u64
@@ -40,6 +43,9 @@ pub const PJ_HINGE: u64 = 1u64
     /// Linear-actuator speed (old round 257): positive values drive both
     /// bodies toward rest_length per second; 0 keeps legacy behavior.
     pub motor_speed: f32 = 0.0f32
+    /// Break threshold (old round 278): spring force above this retires the
+    /// joint into PJ_BROKEN; 0 means the joint never breaks.
+    pub break_force: f32 = 0.0f32
 }
 
 pub struct JointSet {
@@ -122,6 +128,43 @@ pub fn pj_apply_motor(mut w: PhyWorld, js: JointSet, dt: f32) -> u64 {
         i = i + 1u64
     }
     return applied
+}
+
+/// Break check (old round 278): distance joints whose spring force
+/// (spring_k times extension beyond rest length) exceeds break_force are
+/// retired into PJ_BROKEN so later passes ignore them; returns how many broke.
+pub fn pj_break_check(mut js: JointSet, w: PhyWorld) -> u64 {
+    let broke = 0u64
+    let i = 0u64
+    while i < js.joints.len() {
+        let j = js.joints[i]
+        if j.kind == PJ_DISTANCE && j.break_force > 0.0f32 && j.spring_k > 0.0f32 {
+            let ia = pj_index_of(w, j.a)
+            let ib = pj_index_of(w, j.b)
+            let have_both = false
+            if ia is .Some(_) {
+                if ib is .Some(_) { have_both = true }
+            }
+            if have_both {
+                let ai = 0u64
+                let bi = 0u64
+                if ia is .Some(v) { ai = v }
+                if ib is .Some(v) { bi = v }
+                let dx = w.bodies[bi].pos.x - w.bodies[ai].pos.x
+                let dy = w.bodies[bi].pos.y - w.bodies[ai].pos.y
+                let dz = w.bodies[bi].pos.z - w.bodies[ai].pos.z
+                let dist = v3_len(v3(dx, dy, dz))
+                let ext = dist - j.rest_length
+                let ef = if ext < 0.0f32 { -ext } else { ext }
+                if j.spring_k * ef > j.break_force {
+                    js.joints[i].kind = PJ_BROKEN
+                    broke = broke + 1u64
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    return broke
 }
 
 pub fn pj_apply_spring(mut w: PhyWorld, js: JointSet, dt: f32) -> u64 {
