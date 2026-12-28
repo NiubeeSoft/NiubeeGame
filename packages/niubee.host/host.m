@@ -541,7 +541,7 @@ static void nh_warp_center(void) {
     NSPoint loc = [NSEvent mouseLocation];
     CGFloat dx = fabs(loc.x - NSMidX(scr));
     CGFloat dy = fabs(loc.y - NSMidY(scr));
-    BOOL outside = loc.x < scr.min.x || loc.x > scr.max.x || loc.y < scr.min.y || loc.y > scr.max.y;
+    BOOL outside = loc.x < scr.origin.x || loc.x > scr.origin.x + scr.size.width || loc.y < scr.origin.y || loc.y > scr.origin.y + scr.size.height;
     if (!outside && dx < 80.0 && dy < 80.0) return;
     // AppKit screen coords are bottom-left origin; CGWarpMouseCursorPosition
     // takes top-left origin coords - feeding it AppKit Y mirrors the warp
