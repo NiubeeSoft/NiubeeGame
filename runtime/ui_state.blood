@@ -27,10 +27,13 @@ pub struct UiState {
     pub focus_vis: bool
     /// Id of the pressed control (round 121); 0 = none.
     pub pressed: u64
+    /// Control whose scrollbar track is being dragged (old round 234): set by
+    /// uist_scrollbar_grab, cleared by uist_release; 0 keeps legacy behavior.
+    pub sb_grab: u64 = 0
 }
 
 pub fn uist_new() -> UiState {
-    UiState { hovered: 0u64, focused: 0u64, scope: 0u64, focus_kb: false, focus_vis: false, pressed: 0u64 }
+    UiState { hovered: 0u64, focused: 0u64, scope: 0u64, focus_kb: false, focus_vis: false, pressed: 0u64, sb_grab: 0u64 }
 }
 
 /// Set (or clear, with 0) the focus scope root (round 74).
@@ -244,6 +247,35 @@ pub fn uist_press(w: UiWorld, mut st: UiState, px: f32, py: f32) -> bool {
 /// Clear the pressed control (pointer-up, round 121).
 pub fn uist_release(mut st: UiState) {
     st.pressed = 0u64
+    st.sb_grab = 0u64
+}
+
+/// Scrollbar grab (old round 234): when the pointer-down lands on a
+/// scrollable control's track, start dragging its thumb to that y and record
+/// the grab in the state; returns the grabbed control id or 0 when the press
+/// misses every track. The owner's pressed tint stays untouched - dragging a
+/// scrollbar does not visually press the content (Godot parity).
+pub fn uist_scrollbar_grab(mut w: UiWorld, mut st: UiState, px: f32, py: f32) -> u64 {
+    let i = 0u64
+    while i < w.controls.len() {
+        let g = ui_scrollbar_geom(w, w.controls[i].id)
+        if g.vis && px >= g.tx.to_f32() && px < (g.tx + g.tw).to_f32() && py >= g.ty.to_f32() && py < (g.ty + g.th).to_f32() {
+            ui_scrollbar_drag(mut w, w.controls[i].id, py)
+            st.sb_grab = w.controls[i].id
+            return w.controls[i].id
+        }
+        i = i + 1u64
+    }
+    return 0u64
+}
+
+/// Continue an active scrollbar drag (old round 234): while a grab is
+/// recorded, pointer motion re-targets the scroll offset; returns false when
+/// no grab is active.
+pub fn uist_scrollbar_move(mut w: UiWorld, mut st: UiState, py: f32) -> bool {
+    if st.sb_grab == 0u64 { return false }
+    ui_scrollbar_drag(mut w, st.sb_grab, py)
+    return true
 }
 
 /// Click-to-focus: the topmost click receiver (first delivered control) takes
