@@ -1,9 +1,9 @@
 # Windows VM 测试清单（win-demo）
 
-> 供明天本机 Win 虚拟机就绪后自测用。win-demo 是引擎的 Windows GPU 演示：程序化关卡 + 追击敌人 + GI 光照 + 音效，固定步长确定性模拟。**目标版本 v0.7.6（当前 Latest；请以 GitHub Releases 页标为 Latest 的版本为准）**。
+> 供明天本机 Win 虚拟机就绪后自测用。win-demo 是引擎的 Windows GPU 演示：程序化关卡 + 追击敌人 + GI 光照 + 音效，固定步长确定性模拟。**目标版本 v0.7.7（当前 Latest；请以 GitHub Releases 页标为 Latest 的版本为准）**。
 
 ## 0. 前置
-- [ ] 获取 Windows 包：从 GitHub Releases 下载 **`NiubeeGame-win-v0.7.6.zip`**（标为 Latest 的那个），解压到同一目录——`win-demo.exe` 必须和 `wgpu_native.dll` 同目录。⚠️ **不要用 v0.7.5 及更早版本**：v0.7.4 含一个固定步长累加器 bug（游戏会冻结在 tick≈1），且缺少追击 AI / 程序化关卡 / 动画；v0.7.5 补齐了这些但玩家仍可走出屏幕边缘消失；**v0.7.6 修复了玩家越界问题**（见 §3）。
+- [ ] 获取 Windows 包：从 GitHub Releases 下载 **`NiubeeGame-win-v0.7.7.zip`**（标为 Latest 的那个），解压到同一目录——`win-demo.exe` 必须和 `wgpu_native.dll` 同目录。⚠️ **不要用 v0.7.6 及更早版本**：v0.7.4 含一个固定步长累加器 bug（游戏会冻结在 tick≈1），且缺少追击 AI / 程序化关卡 / 动画；v0.7.5 补齐了这些但玩家仍可走出屏幕边缘消失；v0.7.6 修复了玩家越界问题；**v0.7.7 新增收集震动手感**（见 §2）。
 - [ ] 建议从 PowerShell 运行以便看分阶段日志：`.\win-demo.exe`。
 - [ ] 若提示缺 DLL：装 [VC++ Redist](https://aka.ms/vs/17/release/vc_redist.x64.exe)（wgpu_native.dll 是 msvc 构建）。
 
@@ -19,6 +19,7 @@
 - [ ] 场景实体可见：玩家（黄）、平台（灰）、orb、木箱、敌人（红=地面 / 紫=飞行）。
 - [ ] **GI 光晕**正确叠加在黑底上（orb / 玩家的加性 halo）。
 - [ ] **动画**：地面敌人的贴图帧在循环变化（固定步长驱动的 step_anims）。
+- [ ] **收集震动**（v0.7.7 新增）：吃到 orb 瞬间画面短促震动一下（打击感；与音效/光晕同步，GI 光晕跟随不脱位）。
 - 注：win-demo **没有屏幕内 HUD**；FPS / TICK / COLLECTED 仅终端输出（且 release 构建剥离）。
 
 ## 3. 交互（键盘）
