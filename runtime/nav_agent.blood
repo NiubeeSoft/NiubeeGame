@@ -242,6 +242,60 @@ pub const NAVC_AVOID_STRENGTH: f32 = 2.0f32
 pub const NAV_WAYPOINT_CAPTURE: f32 = 0.4f32
 pub const NAV_TARGET_EPS: f32 = 0.05f32
 
+/// Line-of-sight clearance between two cells (round 123): samples the segment
+/// at quarter-cell steps and requires every sampled cell to be free. Used by
+/// path post-processing to shortcut collinear waypoint runs.
+pub fn nav_los_clear(nw: NavWorld, a: Cell, b: Cell) -> bool {
+    let dx = if b.x > a.x { b.x - a.x } else { a.x - b.x }
+    let dy = if b.y > a.y { b.y - a.y } else { a.y - b.y }
+    let far = if dx > dy { dx } else { dy }
+    if far == 0u64 { return nav_is_free(nw.grid, a.x, a.y) }
+    let steps = far * 4u64
+    let s = 0u64
+    while s <= steps {
+        let t = s.to_f32() / steps.to_f32()
+        let cx = (a.x.to_f32() + (b.x.to_f32() - a.x.to_f32()) * t).to_u64()
+        let cy = (a.y.to_f32() + (b.y.to_f32() - a.y.to_f32()) * t).to_u64()
+        if !nav_is_free(nw.grid, cx, cy) { return false }
+        s = s + 1u64
+    }
+    return true
+}
+
+/// Post-processed path (round 123): greedy line-of-sight shortcutting keeps
+/// the first waypoint and jumps to the furthest waypoint visible from it,
+/// repeating until the goal - collapsing collinear runs while preserving the
+/// corners walls force. Returns an empty vector for unknown agents or empty
+/// paths; the stored path is never mutated.
+pub fn nav_path_smoothed(nw: NavWorld, id: u64) -> Vec<Cell> {
+    let out = Vec.new<Cell>()
+    let found = nav_index_of(nw, id)
+    let have = false
+    let ai = 0u64
+    if found is .Some(v) { have = true; ai = v }
+    if !have { return out }
+    let off = nw.path_off[ai]
+    let plen = nw.path_len[ai]
+    if plen == 0u64 { return out }
+    let cur = 0u64
+    let done = false
+    while !done {
+        out.push(nw.paths[off + cur])
+        if cur + 1u64 >= plen {
+            done = true
+        } else {
+            let best = cur
+            let k = cur + 1u64
+            while k < plen {
+                if nav_los_clear(nw, nw.paths[off + cur], nw.paths[off + k]) { best = k }
+                k = k + 1u64
+            }
+            cur = best
+        }
+    }
+    return out
+}
+
 /// Label a grid cell with an area id (0 = unrestricted).
 pub fn nav_set_area(mut nw: NavWorld, x: u64, y: u64, area: u64) {
     if x < nw.grid.w && y < nw.grid.h { nw.areas[y * nw.grid.w + x] = area }

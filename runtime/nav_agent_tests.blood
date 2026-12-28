@@ -348,3 +348,53 @@ test "nav avoiding: arrival radius stops in place without snapping" {
     assert nw.agents[ai].px == 7.0f32
     assert nw.agents[ai].vel_x == 0.0f32
 }
+
+test "nav path smoothing: open field collapses to endpoints" {
+    let nw = nav_world_new(20u64, 20u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_set_target(mut nw, 1u64, 10u64, 0u64)
+    let i_opt = nav_index_of(nw, 1u64)
+    let have_i = false
+    let ai = 0u64
+    if i_opt is .Some(v) { have_i = true; ai = v }
+    if !have_i { assert false }
+    let orig = nw.path_len[ai]
+    assert orig > 2u64
+    let sm = nav_path_smoothed(nw, 1u64)
+    // Straight run: start and goal only.
+    assert sm.len() == 2u64
+    assert sm[0].x == 0u64 && sm[0].y == 0u64
+    assert sm[1].x == 10u64 && sm[1].y == 0u64
+    // Storage untouched.
+    assert nw.path_len[ai] == orig
+}
+
+test "nav path smoothing: walls keep their corners" {
+    let nw = nav_world_new(20u64, 20u64)
+    // Vertical wall at x=5 blocking y=0..9, gap at y>=10.
+    let wy = 0u64
+    while wy < 10u64 {
+        nav_set_blocked(mut nw.grid, 5u64, wy, true)
+        wy = wy + 1u64
+    }
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_set_target(mut nw, 1u64, 10u64, 0u64)
+    let i_opt = nav_index_of(nw, 1u64)
+    let have_i = false
+    let ai = 0u64
+    if i_opt is .Some(v) { have_i = true; ai = v }
+    if !have_i { assert false }
+    let orig = nw.path_len[ai]
+    assert orig > 4u64
+    let sm = nav_path_smoothed(nw, 1u64)
+    // Greedy line-of-sight hugs the obstacle boundary on both sides: the raw
+    // detour (up column 0, across row 10, down column 6, across row 0)
+    // collapses to four vertices whose corners graze the wall top at (5,10)
+    // and step past it at (6,10). Probe-dumped vertex dump confirmed the
+    // real path shape before fixing these expectations.
+    assert sm.len() == 4u64
+    assert sm[0].x == 0u64 && sm[0].y == 0u64
+    assert sm[1].x == 5u64 && sm[1].y == 10u64
+    assert sm[2].x == 6u64 && sm[2].y == 10u64
+    assert sm[3].x == 10u64 && sm[3].y == 0u64
+}
