@@ -210,6 +210,12 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
     let last_ns = now0
     let win_ns = now0
     let frames = 0u64
+    // On-screen live stats (glyph HUD, same technique as m2-window: pkg/ui text
+    // nodes freeze under manual loops, bitmap-font glyphs do not). Refreshed
+    // once per second from the real presented-frame count.
+    let fps = 0u64
+    let fps_n = 0u64
+    let fps_t0 = now0
     let fps = 0u64
     let prev_keys = 0u32
     let prev_collected = 0u64
@@ -282,8 +288,22 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
         let src = niubee.host.NiubeeRenderInst.nh_draw_instances(insts.view_of(), insts.len() / 9u64, 1)
         let lights = build_lights(w, prev_w, alpha)
         shake_offset_instances(mut lights, sdx, sdy)
+        // Live on-screen stats as additive bitmap-font glyphs (bypasses the
+        // pkg/ui text freeze; same technique as m2-window). Emitted AFTER the
+        // shake offset so the HUD itself stays fixed while the world shakes.
+        niubee.runtime.font_emit("FPS ${fps}", 8.0f32, 8.0f32, 2.0f32, mut lights)
+        niubee.runtime.font_emit("TICK ${w.tick}", 8.0f32, 26.0f32, 2.0f32, mut lights)
+        niubee.runtime.font_emit("COLLECTED ${w.collected}", 8.0f32, 44.0f32, 2.0f32, mut lights)
         let lrc = niubee.host.NiubeeRenderLight.nh_draw_lights(lights.view_of(), lights.len() / 9u64)
         let crc = niubee.host.NiubeeRenderLight.nh_composite()
+        // Live fps: real presented-frame count over the last whole second.
+        fps_n = fps_n + 1u64
+        let felapsed = now - fps_t0
+        if felapsed >= 1_000_000_000u64 {
+            fps = fps_n * 1_000_000_000u64 / felapsed
+            fps_n = 0u64
+            fps_t0 = now
+        }
         if src == 0 && (lrc != 0 || crc != 0) { say("win-demo: stage=light-failed\n")? }
         if st_first { st_first = false; say("win-demo: stage=first-submit-rc=")?; say(if src == 0 { "0\n" } else { "1\n" })? }
         frames += 1u64
