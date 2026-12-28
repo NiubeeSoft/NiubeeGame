@@ -1,0 +1,101 @@
+namespace niubee.runtime
+
+// UI theme (Godot-benchmark round 23): the Theme equivalent as a flat,
+// name-keyed table of presentation records. Each entry binds a control TYPE
+// name ("Button", "Label", ...) to colors, font size and padding; controls
+// resolve their look through uit_look with built-in defaults as fallback -
+// mirroring Godot's type-name-based theming without any resource machinery.
+//
+// Pure data throughout: records serialize to JSON like every other asset,
+// lookups are linear scans over small tables (deterministic, insertion-ordered
+// replace semantics), and the default look matches Godot's conventions
+// (white text, 16px font) so unthemed UIs still render sanely.
+
+pub const UIT_MAX_ENTRIES: u64 = 32u64
+pub const UIT_DEFAULT_FONT_SIZE: f32 = 16.0f32
+pub const UIT_DEFAULT_PADDING: f32 = 4.0f32
+
+@derive(std.Json) pub struct UiThemeRec {
+    /// Control type name this entry styles.
+    pub type_name: str
+    pub fg_r: f32
+    pub fg_g: f32
+    pub fg_b: f32
+    pub fg_a: f32
+    pub bg_r: f32
+    pub bg_g: f32
+    pub bg_b: f32
+    pub bg_a: f32
+    pub font_size: f32
+    pub padding: f32
+}
+
+@derive(std.Json) pub struct UiTheme {
+    pub version: u64 = 1u64
+    pub recs: Vec<UiThemeRec>
+}
+
+/// Resolved presentation values for one control type.
+@derive(Copy) pub struct UiLook {
+    pub fg_r: f32
+    pub fg_g: f32
+    pub fg_b: f32
+    pub fg_a: f32
+    pub bg_r: f32
+    pub bg_g: f32
+    pub bg_b: f32
+    pub bg_a: f32
+    pub font_size: f32
+    pub padding: f32
+}
+
+pub fn uit_new() -> UiTheme {
+    UiTheme { version: 1u64, recs: Vec.new<UiThemeRec>() }
+}
+
+/// Insert or REPLACE the record for a type name (last write wins, matching
+/// Godot's theme override behavior). Refused on capacity.
+pub fn uit_set(mut t: UiTheme, move rec: UiThemeRec) -> bool {
+    let i = 0u64
+    while i < t.recs.len() {
+        if t.recs[i].type_name == rec.type_name {
+            t.recs[i] = rec
+            return true
+        }
+        i = i + 1u64
+    }
+    if t.recs.len() >= UIT_MAX_ENTRIES { return false }
+    t.recs.push(rec)
+    return true
+}
+
+pub fn uit_find(t: UiTheme, type_name: str) -> Option<u64> {
+    let i = 0u64
+    while i < t.recs.len() {
+        if t.recs[i].type_name == type_name { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Resolve the look for a control type: the themed record when present,
+/// otherwise the built-in default (white text, transparent background,
+/// 16px font, 4px padding).
+pub fn uit_look(t: UiTheme, type_name: str) -> UiLook {
+    let found = uit_find(t, type_name)
+    if found is .Some(v) {
+        let r = t.recs[v]
+        return UiLook { fg_r: r.fg_r, fg_g: r.fg_g, fg_b: r.fg_b, fg_a: r.fg_a, bg_r: r.bg_r, bg_g: r.bg_g, bg_b: r.bg_b, bg_a: r.bg_a, font_size: r.font_size, padding: r.padding }
+    }
+    return UiLook { fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: UIT_DEFAULT_FONT_SIZE, padding: UIT_DEFAULT_PADDING }
+}
+
+/// Serialise the theme to JSON text.
+pub fn uit_save(t: UiTheme) -> str {
+    std.json.encode(t)
+}
+
+/// Parse JSON text back into a theme.
+pub fn uit_load(text: str) -> UiTheme fails { std.json.Bad } {
+    std.json.decode(text)?
+}

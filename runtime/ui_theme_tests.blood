@@ -1,0 +1,81 @@
+namespace niubee.runtime
+
+fn uit_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn uit_rec(move name: str, fg: f32, bg: f32, size: f32, pad: f32) -> UiThemeRec {
+    return UiThemeRec { type_name: name, fg_r: fg, fg_g: fg, fg_b: fg, fg_a: 1.0f32, bg_r: bg, bg_g: bg, bg_b: bg, bg_a: 1.0f32, font_size: size, padding: pad }
+}
+
+test "ui theme: unthemed types resolve to sane defaults" {
+    let t = uit_new()
+    let look = uit_look(t, "Button")
+    assert uit_close(look.fg_r, 1.0f32, 1.0e-6)
+    assert uit_close(look.fg_a, 1.0f32, 1.0e-6)
+    assert uit_close(look.bg_a, 0.0f32, 1.0e-6)
+    assert uit_close(look.font_size, 16.0f32, 1.0e-6)
+    assert uit_close(look.padding, 4.0f32, 1.0e-6)
+}
+
+test "ui theme: themed entries override, others fall back" {
+    let t = uit_new()
+    assert uit_set(mut t, uit_rec("Button", 0.2f32, 0.8f32, 24.0f32, 8.0f32))
+    let btn = uit_look(t, "Button")
+    assert uit_close(btn.fg_r, 0.2f32, 1.0e-6)
+    assert uit_close(btn.bg_g, 0.8f32, 1.0e-6)
+    assert uit_close(btn.font_size, 24.0f32, 1.0e-6)
+    assert uit_close(btn.padding, 8.0f32, 1.0e-6)
+    // Unthemed Label keeps defaults.
+    let lbl = uit_look(t, "Label")
+    assert uit_close(lbl.font_size, 16.0f32, 1.0e-6)
+    assert uit_find(t, "Label") is .None
+    assert uit_find(t, "Button") is .Some(0u64)
+}
+
+test "ui theme: replace semantics keep one entry per type" {
+    let t = uit_new()
+    assert uit_set(mut t, uit_rec("Panel", 1.0f32, 0.0f32, 10.0f32, 2.0f32))
+    assert uit_set(mut t, uit_rec("Panel", 0.5f32, 0.25f32, 12.0f32, 3.0f32))
+    assert t.recs.len() == 1u64
+    let p = uit_look(t, "Panel")
+    assert uit_close(p.fg_r, 0.5f32, 1.0e-6)
+    assert uit_close(p.font_size, 12.0f32, 1.0e-6)
+}
+
+test "ui theme: JSON round-trip preserves looks exactly" {
+    let t = uit_new()
+    assert uit_set(mut t, uit_rec("Button", 0.9f32, 0.1f32, 20.0f32, 6.0f32))
+    assert uit_set(mut t, uit_rec("Label", 0.0f32, 0.0f32, 14.0f32, 0.0f32))
+    let text = uit_save(t)
+    let t2: UiTheme = uit_load(text)?
+    assert t2.recs.len() == 2u64
+    let b1 = uit_look(t, "Button")
+    let b2 = uit_look(t2, "Button")
+    assert b1.fg_r == b2.fg_r && b1.bg_r == b2.bg_r && b1.font_size == b2.font_size && b1.padding == b2.padding
+    let l1 = uit_look(t, "Label")
+    let l2 = uit_look(t2, "Label")
+    assert l1.fg_r == l2.fg_r && l1.font_size == l2.font_size
+    // Re-serializing yields identical text.
+    assert uit_save(t2) == text
+}
+
+test "ui theme: capacity guard and lookup determinism" {
+    let t = uit_new()
+    let i = 0u64
+    while i < UIT_MAX_ENTRIES {
+        // Unique type names via the push_u64 helper.
+        let nm = "t"
+        std.text.push_u64(mut nm, i)
+        assert uit_set(mut t, uit_rec(nm, 0.5f32, 0.5f32, 16.0f32, 4.0f32))
+        i = i + 1u64
+    }
+    let over = "t"
+    std.text.push_u64(mut over, UIT_MAX_ENTRIES)
+    assert !uit_set(mut t, uit_rec(over, 0.0f32, 0.0f32, 8.0f32, 0.0f32))
+    // Identical themes produce bit-identical looks.
+    let a = uit_look(t, "t3")
+    let b = uit_look(t, "t3")
+    assert a.fg_r == b.fg_r && a.font_size == b.font_size && a.padding == b.padding
+}
