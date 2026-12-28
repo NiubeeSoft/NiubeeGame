@@ -314,6 +314,50 @@ pub fn ui_render_frame(mut fb: Framebuffer, w: UiWorld, t: UiTheme, st: UiState,
     return n
 }
 
+/// One texel of an atlas tile in tile-local coordinates, clamped inside the
+/// tile so out-of-range samples stay on the tile's edge texels.
+fn uir_texel(atlas: [u8], aw: u64, tile: u64, x: u64, y: u64) -> (u8, u8, u8) {
+    let tx = (tile % ATLAS_N) * ATLAS_TILE
+    let ty = (tile / ATLAS_N) * ATLAS_TILE
+    let cx = if x >= ATLAS_TILE { ATLAS_TILE - 1u64 } else { x }
+    let cy = if y >= ATLAS_TILE { ATLAS_TILE - 1u64 } else { y }
+    let i = ((ty + cy) * aw + tx + cx) * 4u64
+    (atlas[i], atlas[i + 1u64], atlas[i + 2u64])
+}
+
+/// Map one target axis coordinate onto the source axis under 9-slice rules:
+/// border zones copy texel-for-texel, the middle zone stretches linearly with
+/// integer truncation (deterministic across platforms).
+fn uir_nine_map(p: u64, full: u64, bl: u64, br: u64, src_full: u64) -> u64 {
+    if p < bl { return p }
+    if p >= full - br { return src_full - 1u64 - (full - 1u64 - p) }
+    let inner = full - bl - br
+    let src_inner = src_full - bl - br
+    if inner == 0u64 { return bl }
+    return bl + (p - bl) * src_inner / inner
+}
+
+/// 9-slice stylebox draw (old round 248): corners copied 1:1, edges and
+/// center stretched from one atlas tile into the target rect - Godot
+/// StyleBoxTexture parity. Returns the painted pixel count.
+pub fn uir_draw_nineslice(mut fb: Framebuffer, atlas: [u8], aw: u64, tile: u64, rx: u64, ry: u64, rw: u64, rh: u64, bl: u64, br: u64, bt: u64, bb: u64) -> u64 {
+    let n = 0u64
+    let py = ry
+    while py < ry + rh {
+        let sy = uir_nine_map(py - ry, rh, bt, bb, ATLAS_TILE)
+        let px = rx
+        while px < rx + rw {
+            let sx = uir_nine_map(px - rx, rw, bl, br, ATLAS_TILE)
+            let (r, g, b) = uir_texel(atlas, aw, tile, sx, sy)
+            fb_set_pixel(mut fb, px, py, r, g, b)
+            n = n + 1u64
+            px = px + 1u64
+        }
+        py = py + 1u64
+    }
+    return n
+}
+
 /// Draw a scrollbar for every scrollable control (old round 230): dark track
 /// plus light thumb on the owner's right edge; returns the drawn count.
 /// Theme integration is deferred - neutral greys keep the kernel testable.

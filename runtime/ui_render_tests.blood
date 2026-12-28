@@ -670,3 +670,42 @@ test "ui render: scrollbar drag inverts the thumb placement" {
     // A non-scrollable control refuses the drag.
     assert !ui_scrollbar_drag(mut w, 1u64, 10.0f32)
 }
+
+test "ui render: nine-slice keeps corners and stretches the middle" {
+    // Atlas tile 0: gray base with four colored corner texels.
+    let side = ATLAS_N * ATLAS_TILE
+    let atlas = Vec.new<u8>()
+    let ai = 0u64
+    while ai < side * side {
+        atlas.push(100u8); atlas.push(100u8); atlas.push(100u8); atlas.push(255u8)
+        ai = ai + 1u64
+    }
+    // Paint corners directly via indexed writes (Vec supports them).
+    let corners: [[u64; 2]; 4] = [[0u64, 0u64], [31u64, 0u64], [0u64, 31u64], [31u64, 31u64]]
+    let cols: [[u8; 3]; 4] = [[255u8, 0u8, 0u8], [0u8, 255u8, 0u8], [0u8, 0u8, 255u8], [255u8, 255u8, 0u8]]
+    let ci = 0u64
+    while ci < 4u64 {
+        let i = (corners[ci][1] * side + corners[ci][0]) * 4u64
+        atlas[i] = cols[ci][0]
+        atlas[i + 1u64] = cols[ci][1]
+        atlas[i + 2u64] = cols[ci][2]
+        ci = ci + 1u64
+    }
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let n = uir_draw_nineslice(mut fb, atlas.view_of(), side, 0u64, 0u64, 0u64, 64u64, 64u64, 8u64, 8u64, 8u64, 8u64)
+    assert n == 64u64 * 64u64
+    let buf = uir_buf(fb)
+    // Corners copy texel-for-texel.
+    let (r0, g0, b0) = uir_at_w(buf, 64u64, 0u64, 0u64)
+    assert r0 == 255u8 && g0 == 0u8 && b0 == 0u8
+    let (r1, g1, b1) = uir_at_w(buf, 64u64, 63u64, 0u64)
+    assert r1 == 0u8 && g1 == 255u8 && b1 == 0u8
+    let (r2, g2, b2) = uir_at_w(buf, 64u64, 0u64, 63u64)
+    assert r2 == 0u8 && g2 == 0u8 && b2 == 255u8
+    let (r3, g3, b3) = uir_at_w(buf, 64u64, 63u64, 63u64)
+    assert r3 == 255u8 && g3 == 255u8 && b3 == 0u8
+    // The stretched middle shows the base gray, not a corner color.
+    let (rm, gm, bm) = uir_at_w(buf, 64u64, 32u64, 32u64)
+    assert rm == 100u8 && gm == 100u8 && bm == 100u8
+}
