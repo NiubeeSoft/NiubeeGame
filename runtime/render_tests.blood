@@ -167,3 +167,71 @@ test "render: fb_add_glow_cam lights through a camera and culls off-screen" {
     let o2 = fb_offset(100u64, 50u64, 50u64)
     assert fb2.px[o2] == 0u8
 }
+test "render: fb_draw_tilemap blits tiles at the camera offset" {
+    let tm = tilemap_new(2u64, 2u64)
+    tilemap_set(mut tm, 0u64, 0u64, 1u8)
+    tilemap_set(mut tm, 1u64, 1u64, 3u8)
+    let atlas = synth_atlas()
+    let aw = ATLAS_PX.to_u64()
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    fb_draw_tilemap(mut fb, tm, 0.0f32, 0.0f32, atlas.view_of(), aw)
+    // tile (0,0) covers screen 0..16: its center pixel matches the atlas color
+    let want = sample_atlas(atlas.view_of(), aw, 1u64, 0.5f32, 0.5f32)
+    let o = fb_offset(64u64, 8u64, 8u64)
+    assert fb.px[o] == want.0 && fb.px[o + 1u64] == want.1 && fb.px[o + 2u64] == want.2
+    assert fb.px[o + 3u64] == 255u8
+    // tile (1,1) at screen 16..32
+    let want2 = sample_atlas(atlas.view_of(), aw, 3u64, 0.5f32, 0.5f32)
+    let o2 = fb_offset(64u64, 24u64, 24u64)
+    assert fb.px[o2] == want2.0 && fb.px[o2 + 1u64] == want2.1
+    // empty area untouched
+    let oe = fb_offset(64u64, 48u64, 48u64)
+    assert fb.px[oe] == 0u8 && fb.px[oe + 1u64] == 0u8
+}
+
+test "render: fb_draw_tilemap offset scrolls and culls" {
+    let tm = tilemap_new(2u64, 2u64)
+    tilemap_set(mut tm, 0u64, 0u64, 1u8)
+    let atlas = synth_atlas()
+    let aw = ATLAS_PX.to_u64()
+    // scroll right by one tile: tile (0,0) leaves the view, (1,*) would show but is empty
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    fb_draw_tilemap(mut fb, tm, 16.0f32, 0.0f32, atlas.view_of(), aw)
+    let o = fb_offset(64u64, 8u64, 8u64)
+    assert fb.px[o] == 0u8
+    // far offset culls everything
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    fb_draw_tilemap(mut fb2, tm, 1000.0f32, 1000.0f32, atlas.view_of(), aw)
+    let all_black = true
+    let i = 0u64
+    while i < fb2.px.len() {
+        if i % 4u64 != 3u64 && fb2.px[i] != 0u8 { all_black = false }
+        i = i + 1u64
+    }
+    assert all_black
+}
+
+test "render: fb_draw_tilemap skips invalid ids and is deterministic" {
+    let tm = tilemap_new(2u64, 2u64)
+    tilemap_set(mut tm, 0u64, 0u64, 200u8) // beyond atlas capacity -> skipped
+    let atlas = synth_atlas()
+    let aw = ATLAS_PX.to_u64()
+    let fb1 = fb_new(64u64, 64u64)
+    fb_clear(mut fb1, 0u8, 0u8, 0u8)
+    fb_draw_tilemap(mut fb1, tm, 0.0f32, 0.0f32, atlas.view_of(), aw)
+    let o = fb_offset(64u64, 8u64, 8u64)
+    assert fb1.px[o] == 0u8
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    fb_draw_tilemap(mut fb2, tm, 0.0f32, 0.0f32, atlas.view_of(), aw)
+    let same = true
+    let i = 0u64
+    while i < fb1.px.len() {
+        if fb1.px[i] != fb2.px[i] { same = false }
+        i = i + 1u64
+    }
+    assert same
+}

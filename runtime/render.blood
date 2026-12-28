@@ -242,3 +242,56 @@ pub fn fb_draw_world_textured(mut fb: Framebuffer, w: World, atlas: [u8], aw: u6
         draw_textured_entity(mut fb, e.x, e.y, e.hw, e.hh, atlas, aw, tile)
     }
 }
+/// Draw a tilemap into the framebuffer: solid-or-decorative tiles (any nonzero
+/// id) blitted as TILE_PX squares sampled from the atlas (id indexes the atlas
+/// directly; ids >= ATLAS_N*ATLAS_N are skipped). (ox, oy) is the world-space
+/// coordinate landing at the framebuffer's top-left (camera offset), so
+/// scrolling levels just animate it. Per-pixel bounds-checked writes; tiles
+/// fully outside the view are skipped before any sampling. 16px tiles point-
+/// sample the 32px atlas art (retro downscale, documented limitation).
+pub fn fb_draw_tilemap(mut fb: Framebuffer, tm: Tilemap, ox: f32, oy: f32, atlas: [u8], aw: u64) {
+    let max_id = ATLAS_N * ATLAS_N
+    // Generous visible tile range (one tile margin on each side).
+    let tx0 = if ox < 0.0f32 { 0u64 } else { (ox / TILE_PX).to_u64() }
+    let ty0 = if oy < 0.0f32 { 0u64 } else { (oy / TILE_PX).to_u64() }
+    let tx1 = ((ox + fb.w.to_f32()) / TILE_PX).to_u64() + 2u64
+    let ty1 = ((oy + fb.h.to_f32()) / TILE_PX).to_u64() + 2u64
+    let ty = ty0
+    while ty < ty1 {
+        if ty >= tm.h { break }
+        let tx = tx0
+        while tx < tx1 {
+            if tx >= tm.w { break }
+            let id = tilemap_get(tm, tx, ty)
+            if id == 0u8 || id.to_u64() >= max_id {
+                tx = tx + 1u64
+                continue
+            }
+            let ix = (tx.to_f32() * TILE_PX - ox).to_i64()
+            let iy = (ty.to_f32() * TILE_PX - oy).to_i64()
+            let py = 0u64
+            while py < TILE_PX.to_u64() {
+                let dy = iy + py.to_i64()
+                if dy >= 0 && dy < fb.h.to_i64() {
+                    let px = 0u64
+                    while px < TILE_PX.to_u64() {
+                        let dx = ix + px.to_i64()
+                        if dx >= 0 && dx < fb.w.to_i64() {
+                            let c = sample_atlas(atlas, aw, id.to_u64(),
+                                (px.to_f32() + 0.5f32) / TILE_PX, (py.to_f32() + 0.5f32) / TILE_PX)
+                            let o = fb_offset(fb.w, dx.to_u64(), dy.to_u64())
+                            fb.px[o] = c.0
+                            fb.px[o + 1u64] = c.1
+                            fb.px[o + 2u64] = c.2
+                            fb.px[o + 3u64] = 255u8
+                        }
+                        px = px + 1u64
+                    }
+                }
+                py = py + 1u64
+            }
+            tx = tx + 1u64
+        }
+        ty = ty + 1u64
+    }
+}
