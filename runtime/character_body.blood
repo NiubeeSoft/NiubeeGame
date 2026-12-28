@@ -144,10 +144,16 @@ pub fn cb_ground_query(w: CbWorld, x: f32, z: f32, from_y: f32, snap: f32) -> Op
     /// jumps and slope launches carry momentum (Godot velocity parity).
     /// False keeps legacy wish-only motion bit-for-bit.
     pub keep_momentum: bool = false
+    /// Tether anchor (round 144): center of the PinJoint-style constraint
+    /// sphere; inactive while tether_len is zero.
+    pub tether_anchor: Vec3
+    /// Tether radius (round 144): >0 projects the body back inside the sphere
+    /// around tether_anchor after stepping (position-only projection).
+    pub tether_len: f32 = 0.0f32
 }
 
 pub fn char_new(x: f32, y: f32, z: f32, half: f32, height: f32) -> CharBody {
-    CharBody { pos: v3(x, y, z), vel: v3(0.0f32, 0.0f32, 0.0f32), half: half, height: height, grounded: false, on_slope: false }
+    CharBody { pos: v3(x, y, z), vel: v3(0.0f32, 0.0f32, 0.0f32), half: half, height: height, grounded: false, on_slope: false, tether_anchor: v3(0.0f32, 0.0f32, 0.0f32) }
 }
 
 fn cb_box(cb: CharBody) -> AABB3 {
@@ -309,6 +315,21 @@ pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32
     if cb.keep_momentum && !(cb.friction > 0.0f32 && cb.grounded) {
         cb.pos.x = cb.pos.x + cb.vel.x * dt
         cb.pos.z = cb.pos.z + cb.vel.z * dt
+    }
+    // Tether joint (round 144): opt-in via tether_len > 0; projects the body
+    // back inside the sphere around tether_anchor - a deterministic stand-in
+    // for a PinJoint constraint on a CharacterBody (position-only, documented).
+    if cb.tether_len > 0.0f32 {
+        let tx = cb.pos.x - cb.tether_anchor.x
+        let ty = cb.pos.y - cb.tether_anchor.y
+        let tz = cb.pos.z - cb.tether_anchor.z
+        let td = std.f32.sqrt(tx * tx + ty * ty + tz * tz)
+        if td > cb.tether_len && td > 0.0f32 {
+            let k = cb.tether_len / td
+            cb.pos.x = cb.tether_anchor.x + tx * k
+            cb.pos.y = cb.tether_anchor.y + ty * k
+            cb.pos.z = cb.tether_anchor.z + tz * k
+        }
     }
     // Airborne bookkeeping for coyote time (round 91); the jump budget resets
     // on ground contact (round 103).
