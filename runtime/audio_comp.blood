@@ -36,6 +36,17 @@ pub const AUD_MAX_PLAYERS: u64 = 16u64
     pub evz: f32 = 0.0f32
     /// Playback rate multiplier (round 71): playhead advances dt * pitch_scale.
     pub pitch_scale: f32 = 1.0f32
+    /// Mixing bus id (round 139): 0 = implicit master at unity; otherwise an
+    /// index into the world's bus tree whose volume chain multiplies the gain.
+    pub bus: u64 = 0u64
+}
+
+/// Mixing bus (round 139): named volume node in a parent chain, mirroring
+/// Godot's audio bus tree. Parent 0 routes to the implicit master.
+pub struct AudBus {
+    pub name: str
+    pub volume: f32
+    pub parent: u64
 }
 
 /// Listener pose + motion (round 49): orientation drives front/rear gain,
@@ -56,10 +67,12 @@ pub struct AudioWorld {
     pub sr: u64
     /// Flat concatenated sample store.
     pub streams: Vec<f32>
+    /// Mixing bus tree (round 139); empty means master-only mixing.
+    pub buses: Vec<AudBus>
 }
 
 pub fn aud_world_new(listener: Vec3, sr: u64) -> AudioWorld {
-    AudioWorld { players: Vec.new<AudPlayer>(), listener: listener, lstate: AudListener { pos: listener, forward: v3(0.0f32, 0.0f32, -1.0f32), vel: v3(0.0f32, 0.0f32, 0.0f32) }, sr: sr, streams: Vec.new<f32>() }
+    AudioWorld { players: Vec.new<AudPlayer>(), listener: listener, lstate: AudListener { pos: listener, forward: v3(0.0f32, 0.0f32, -1.0f32), vel: v3(0.0f32, 0.0f32, 0.0f32) }, sr: sr, streams: Vec.new<f32>(), buses: Vec.new<AudBus>() }
 }
 
 pub fn aud_set_listener_state(mut w: AudioWorld, ls: AudListener) {
@@ -347,6 +360,45 @@ pub fn aud_orientation_gain(w: AudioWorld, id: u64) -> f32 {
 
 /// Distance gain times orientation gain - the full spatial gain a consumer
 /// applies before doppler.
+/// Bus volume chain (round 139): product of volumes from the given bus up to
+/// the root; bus 0 is the implicit master at unity. The bounded walk guards
+/// against parent cycles.
+pub fn aud_bus_gain(w: AudioWorld, bus: u64) -> f32 {
+    if bus == 0u64 { return 1.0f32 }
+    let g = 1.0f32
+    let cur = bus
+    let guard = 0u64
+    while cur != 0u64 && guard < w.buses.len() + 1u64 {
+        let i = cur - 1u64
+        if i >= w.buses.len() { break }
+        g = g * w.buses[i].volume
+        cur = w.buses[i].parent
+        guard = guard + 1u64
+    }
+    return g
+}
+
+/// Register a mixing bus (round 139); its id is index+1 so 0 stays master.
+pub fn aud_add_bus(mut w: AudioWorld, move b: AudBus) -> bool {
+    w.buses.push(b)
+    return true
+}
+
+/// Route a player to a mixing bus (round 139); 0 returns to master.
+pub fn aud_set_player_bus(mut w: AudioWorld, id: u64, bus: u64) {
+    let i = 0u64
+    while i < w.players.len() {
+        if w.players[i].id == id { w.players[i].bus = bus }
+        i = i + 1u64
+    }
+}
+
 pub fn aud_full_gain(w: AudioWorld, id: u64) -> f32 {
-    return aud_gain_at(w, id) * aud_orientation_gain(w, id)
+    let bus = 0u64
+    let i = 0u64
+    while i < w.players.len() {
+        if w.players[i].id == id { bus = w.players[i].bus }
+        i = i + 1u64
+    }
+    return aud_gain_at(w, id) * aud_orientation_gain(w, id) * aud_bus_gain(w, bus)
 }
