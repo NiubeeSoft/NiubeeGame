@@ -159,10 +159,22 @@ static NSEvent *mouse_monitor(NSEvent *ev) {
         t == NSEventTypeRightMouseDragged || t == NSEventTypeOtherMouseDragged) {
         NSPoint p = [NSEvent mouseLocation];
         if (g_mouse_have_prev) {
-            g_mouse_dx += (float)(p.x - g_mouse_px);
-            // NSEvent mouseLocation is bottom-left origin (y up); the contract
-            // is screen-down-positive like Win32/X11 client coords, so negate.
-            g_mouse_dy -= (float)(p.y - g_mouse_py);
+            float ddx = (float)(p.x - g_mouse_px);
+            float ddy = (float)(p.y - g_mouse_py);
+            // Clamp single-event jumps: teleports/warps must never inject
+            // huge rotations (safety net on top of baseline syncing).
+            if (ddx > 200.0f) ddx = 200.0f;
+            if (ddx < -200.0f) ddx = -200.0f;
+            if (ddy > 200.0f) ddy = 200.0f;
+            if (ddy < -200.0f) ddy = -200.0f;
+            g_mouse_dx += ddx;
+            // mouseLocation is y-up; sim applies pitch -= mdy, so raw y-up
+            // accumulation already yields mouse-up -> look-up. (An earlier
+            // normalization here inverted vertical on mac only.)
+            // Contract: mdy positive = screen-DOWN. mouseLocation is y-up,
+            // so negate here; sim applies pitch -= mdy => mouse-up looks up.
+            // (Locked by the cs-sim look-convention unit test.)
+            g_mouse_dy -= ddy;
         }
         g_mouse_px = p.x;
         g_mouse_py = p.y;
@@ -497,6 +509,12 @@ static void nh_warp_center(void) {
     NSRect scr = [g_ctx.window convertRectToScreen:[g_ctx.window frame]];
     CGPoint c = CGPointMake(NSMidX(scr), NSMidY(scr));
     CGWarpMouseCursorPosition(c);
+    // Sync the delta baseline to the warped position: otherwise the next
+    // mouseMoved reports (center - user_position) as a huge spurious delta
+    // and the view spins to the sky ("black screen" reports).
+    g_mouse_px = c.x;
+    g_mouse_py = c.y;
+    g_mouse_have_prev = 1;
 }
 
 int nh_begin_frame(void) {
