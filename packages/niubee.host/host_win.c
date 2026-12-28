@@ -6,6 +6,28 @@
 #include <webgpu/wgpu.h>
 #include <windows.h>
 #include "render3d_common.h"
+
+// Fallback VK codes for toolchains whose windows headers lack them (the CI
+// windows build reported VK_W etc. undeclared); #ifndef keeps SDK-defined
+// values authoritative when present.
+#ifndef VK_W
+#define VK_W 0x57
+#endif
+#ifndef VK_S
+#define VK_S 0x53
+#endif
+#ifndef VK_A
+#define VK_A 0x41
+#endif
+#ifndef VK_D
+#define VK_D 0x44
+#endif
+#ifndef VK_UP
+#define VK_UP 0x26
+#endif
+#ifndef VK_DOWN
+#define VK_DOWN 0x28
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
