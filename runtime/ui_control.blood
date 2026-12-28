@@ -310,6 +310,32 @@ pub fn ui_scrollbar_geom(w: UiWorld, id: u64) -> ScrollGeom {
     return g
 }
 
+/// Scrollbar drag kernel (old round 232): maps a pointer y on the track back
+/// to a scroll offset - the inverse of ui_scrollbar_geom's thumb placement -
+/// so dragging the thumb or clicking the track scrolls the content like
+/// Godot's ScrollContainer. Out-of-track positions clamp to the ends; returns
+/// false when the control is not scrollable.
+pub fn ui_scrollbar_drag(mut w: UiWorld, id: u64, py: f32) -> bool {
+    let g = ui_scrollbar_geom(w, id)
+    if !g.vis { return false }
+    let i = 0u64
+    while i < w.controls.len() {
+        if w.controls[i].id == id {
+            let span = w.spans[i]
+            let rh = w.controls[i].rect.h
+            let max_scroll = span - rh
+            let travel = (g.th - g.hh).to_f32()
+            if travel <= 0.0f32 { w.scrolls[i] = 0.0f32; return true }
+            let ratio = (py - g.ty.to_f32()) / travel
+            let rc = if ratio < 0.0f32 { 0.0f32 } else { if ratio > 1.0f32 { 1.0f32 } else { ratio } }
+            w.scrolls[i] = rc * max_scroll
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
 /// Clamp every recorded scroll offset to [0, span - owner height] (old round
 /// 206): completes the ScrollContainer kernel so scrolling cannot run past the
 /// content; owners without a recorded span keep their offsets untouched.

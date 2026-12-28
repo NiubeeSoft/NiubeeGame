@@ -615,3 +615,58 @@ test "ui render: scrollbar pass paints track and thumb pixels" {
     let (br, bg_, bb) = uir_at_w(buf, 64u64, g.tx + 1u64, g.ty + g.th - 1u64)
     assert br == 48u8 && bg_ == 48u8 && bb == 48u8
 }
+
+test "ui render: scrollbar drag inverts the thumb placement" {
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 20.0f32, bottom: 40.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Panel")
+    ui_layout(mut w)
+    let i2 = 0u64
+    while i2 < w.controls.len() {
+        if w.controls[i2].id == 2u64 { w.spans[i2] = 120.0f32 }
+        i2 = i2 + 1u64
+    }
+    // Owner rect is 40 tall with a 120-tall span: max scroll 80, thumb 13,
+    // travel 27 pixels.
+    let g = ui_scrollbar_geom(w, 2u64)
+    assert g.vis && g.th == 40u64 && g.hh == 13u64
+    // Top of the track scrolls to zero.
+    assert ui_scrollbar_drag(mut w, 2u64, g.ty.to_f32())
+    let sc = 0.0f32
+    let j2 = 0u64
+    while j2 < w.controls.len() {
+        if w.controls[j2].id == 2u64 { sc = w.scrolls[j2] }
+        j2 = j2 + 1u64
+    }
+    assert sc == 0.0f32
+    // Mid-travel (13.5 of 27 pixels) lands on exactly half the range.
+    assert ui_scrollbar_drag(mut w, 2u64, g.ty.to_f32() + 13.5f32)
+    let j3 = 0u64
+    let sc2 = 0.0f32
+    while j3 < w.controls.len() {
+        if w.controls[j3].id == 2u64 { sc2 = w.scrolls[j3] }
+        j3 = j3 + 1u64
+    }
+    assert sc2 == 40.0f32
+    // Out-of-track clicks clamp to the ends.
+    assert ui_scrollbar_drag(mut w, 2u64, g.ty.to_f32() + 500.0f32)
+    let j4 = 0u64
+    let sc3 = 0.0f32
+    while j4 < w.controls.len() {
+        if w.controls[j4].id == 2u64 { sc3 = w.scrolls[j4] }
+        j4 = j4 + 1u64
+    }
+    assert sc3 == 80.0f32
+    assert ui_scrollbar_drag(mut w, 2u64, g.ty.to_f32() - 10.0f32)
+    let j5 = 0u64
+    let sc4 = 0.0f32
+    while j5 < w.controls.len() {
+        if w.controls[j5].id == 2u64 { sc4 = w.scrolls[j5] }
+        j5 = j5 + 1u64
+    }
+    assert sc4 == 0.0f32
+    // A non-scrollable control refuses the drag.
+    assert !ui_scrollbar_drag(mut w, 1u64, 10.0f32)
+}
