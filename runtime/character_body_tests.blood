@@ -813,3 +813,42 @@ test "character body: wall jump kicks away from the contacted wall" {
     assert cb2.vel.y == -2.0f32
     assert cb2.vel.x == 0.0f32
 }
+
+test "character body: one-way slabs admit jumps and catch falls" {
+    // Thin one-way slab with its top face at y=0.
+    let w = cb_world_new()
+    assert cb_add_static(mut w, AABB3 { min: v3(-5.0f32, -0.2f32, -5.0f32), max: v3(5.0f32, 0.0f32, 5.0f32), one_way: true })
+    let cb = char_new(0.0f32, -2.0f32, 0.0f32, 0.4f32, 1.6f32)
+    cb.jump_velocity = 12.0f32
+    cb.want_jump = true
+    // Rise through the slab: walls and ceilings ignore one-way boxes.
+    let t = 0u64
+    while t < 6u64 && cb.pos.y < 1.0f32 {
+        char_step(w, mut cb, v3(0.0f32, 0.0f32, 0.0f32), -20.0f32, 0.1f32, 0.7853981f32, 0.3f32)
+        t = t + 1u64
+    }
+    assert cb.pos.y > 0.0f32
+    // Fall back down: the ground probe catches the body on the top face.
+    let k = 0u64
+    while k < 40u64 && !cb.grounded {
+        char_step(w, mut cb, v3(0.0f32, 0.0f32, 0.0f32), -20.0f32, 0.1f32, 0.7853981f32, 0.3f32)
+        k = k + 1u64
+    }
+    assert cb.grounded
+    assert cb.pos.y == 0.0f32
+    // Control: a solid slab blocks the same jump from below.
+    let w2 = cb_world_new()
+    assert cb_add_static(mut w2, AABB3 { min: v3(-5.0f32, -0.2f32, -5.0f32), max: v3(5.0f32, 0.0f32, 5.0f32) })
+    // The ceiling probe checks the current head position, so the launch step
+    // must stay finer than the gap between head and slab underside (dt 0.01).
+    let cb2 = char_new(0.0f32, -1.9f32, 0.0f32, 0.4f32, 1.6f32)
+    cb2.jump_velocity = 3.0f32
+    cb2.want_jump = true
+    let j = 0u64
+    while j < 60u64 {
+        char_step(w2, mut cb2, v3(0.0f32, 0.0f32, 0.0f32), -20.0f32, 0.01f32, 0.7853981f32, 0.3f32)
+        j = j + 1u64
+    }
+    assert !cb2.grounded
+    assert cb2.pos.y < -1.0f32
+}
