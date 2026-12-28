@@ -66,6 +66,49 @@ fn c14_val() -> i64 {
     return comp_origins * 100i64 + (r3 * 10i64 + clear)
 }
 
+/// Pixel read helper for batch 74 (top level: closures cannot capture).
+fn c74_px(fb: niubee.runtime.Framebuffer, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = niubee.runtime.fb_offset(64u64, x, y)
+    (fb.px[i], fb.px[i + 1u64], fb.px[i + 2u64])
+}
+
+/// Batch-74 nine-slice checksum (old round 248): the painted rect covers all
+/// 4096 pixels (four thousands, weighted 10000) and each colored corner texel
+/// lands on its exact target corner - red (weighted 1000), green (100), blue
+/// (10), yellow (one) -> 41111.
+fn c74_ns() -> i64 {
+    let side = niubee.runtime.ATLAS_N * niubee.runtime.ATLAS_TILE
+    let atlas = Vec.new<u8>()
+    let ai = 0u64
+    while ai < side * side {
+        atlas.push(100u8); atlas.push(100u8); atlas.push(100u8); atlas.push(255u8)
+        ai = ai + 1u64
+    }
+    let corners: [[u64; 2]; 4] = [[0u64, 0u64], [31u64, 0u64], [0u64, 31u64], [31u64, 31u64]]
+    let cols: [[u8; 3]; 4] = [[255u8, 0u8, 0u8], [0u8, 255u8, 0u8], [0u8, 0u8, 255u8], [255u8, 255u8, 0u8]]
+    let ci = 0u64
+    while ci < 4u64 {
+        let i = (corners[ci][1] * side + corners[ci][0]) * 4u64
+        atlas[i] = cols[ci][0]
+        atlas[i + 1u64] = cols[ci][1]
+        atlas[i + 2u64] = cols[ci][2]
+        ci = ci + 1u64
+    }
+    let fb = niubee.runtime.fb_new(64u64, 64u64)
+    niubee.runtime.fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let n = niubee.runtime.uir_draw_nineslice(mut fb, atlas.view_of(), side, 0u64, 0u64, 0u64, 64u64, 64u64, 8u64, 8u64, 8u64, 8u64)
+    let tk = (n / 1000u64).to_i64()
+    let (r0, g0, b0) = c74_px(fb, 0u64, 0u64)
+    let (r1, g1, b1) = c74_px(fb, 63u64, 0u64)
+    let (r2, g2, b2) = c74_px(fb, 0u64, 63u64)
+    let (r3, g3, b3) = c74_px(fb, 63u64, 63u64)
+    let rf = if r0 == 255u8 && g0 == 0u8 && b0 == 0u8 { 1i64 } else { 0i64 }
+    let gf = if r1 == 0u8 && g1 == 255u8 && b1 == 0u8 { 1i64 } else { 0i64 }
+    let bf = if r2 == 0u8 && g2 == 0u8 && b2 == 255u8 { 1i64 } else { 0i64 }
+    let yf = if r3 == 255u8 && g3 == 255u8 && b3 == 0u8 { 1i64 } else { 0i64 }
+    return tk * 10000i64 + rf * 1000i64 + gf * 100i64 + bf * 10i64 + yf
+}
+
 /// Batch-73 one-way checksum (old round 246): the launched body passes
 /// through the slab upward, is caught on its top face at y=0.5 (five tenths,
 /// weighted 100) while grounded (weighted 10), and the solid-slab control
@@ -1842,7 +1885,7 @@ fn c13_row(buf: [u8; 30000], y: u64) -> i64 {
 /// "A BB CCCC" at max 19 fold to 4*100+9 = 409, and a wrapped render lights
 /// 5 pixels on the first line row (A .#. + B ##. + B ##.) and 8 on the second
 /// line row (four C .##) -> 8*10+5 = 85.
-fn c13_wrap() -> (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) {
+fn c13_wrap() -> (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64) {
     let e = niubee.runtime.uitext_wrap_ends("A BB CCCC", 1u64, 19u64)
     let comp_ends = e[0].to_i64() * 100i64 + e[1].to_i64()
     let w = niubee.runtime.ui_world_new(64.0f32, 64.0f32)
@@ -1922,7 +1965,8 @@ fn c13_wrap() -> (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i64, i6
     let v71 = c71_xf()
     let v72 = c72_wj()
     let v73 = c73_ow()
-    return (comp_ends, r2 * 10i64 + r1, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37, v38, v39, v40, v41, v42, v43, v44, v45, v46, v47, v48, v49, v50, v51, v52, v53, v54, v55, v56, v57, v58, v59, v60, v61, v62, v63, v64, v65, v66, v67, v68, v69, v70, v71, v72, v73)
+    let v74 = c74_ns()
+    return (comp_ends, r2 * 10i64 + r1, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31, v32, v33, v34, v35, v36, v37, v38, v39, v40, v41, v42, v43, v44, v45, v46, v47, v48, v49, v50, v51, v52, v53, v54, v55, v56, v57, v58, v59, v60, v61, v62, v63, v64, v65, v66, v67, v68, v69, v70, v71, v72, v73, v74)
 }
 
 /// Batch-12 multi-jump checksum (round 103): a double jumper's second impulse
@@ -2969,10 +3013,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let (comp_al11, comp_al11b) = c11r
     let comp_mj12 = c12_jump()
     let c13r = c13_wrap()
-    let (comp_wrap13, comp_mline13, comp_val14, comp_jc15, comp_clip16, comp_fv17, comp_ceil18, comp_press19, comp_smooth20, comp_align21, comp_mom22, comp_sp23, comp_scale24, comp_dim25, comp_sep26, comp_bus27, comp_scroll28, comp_tether29, comp_scrollc30, comp_mute31, comp_kbd32, comp_tw33, comp_mover34, comp_etw35, comp_fluid36, comp_tile37, comp_bridge38, comp_wall39, comp_slide40, comp_vis41, comp_sync42, comp_mat43, comp_corner44, comp_scale45, comp_ray46, comp_min47, comp_delay48, comp_dis49, comp_mix50, comp_loop51, comp_master52, comp_crouch53, comp_mod54, comp_clamp55, comp_anc56, comp_mtv57, comp_wheel58, comp_sleep59, comp_fric60, comp_raster61, comp_tex62, comp_ortho63, comp_nav64, comp_sb65, comp_drag66, comp_grab67, comp_sbfix68, comp_ease69, comp_cams70, comp_xf71, comp_wj72, comp_ow73) = c13r
+    let (comp_wrap13, comp_mline13, comp_val14, comp_jc15, comp_clip16, comp_fv17, comp_ceil18, comp_press19, comp_smooth20, comp_align21, comp_mom22, comp_sp23, comp_scale24, comp_dim25, comp_sep26, comp_bus27, comp_scroll28, comp_tether29, comp_scrollc30, comp_mute31, comp_kbd32, comp_tw33, comp_mover34, comp_etw35, comp_fluid36, comp_tile37, comp_bridge38, comp_wall39, comp_slide40, comp_vis41, comp_sync42, comp_mat43, comp_corner44, comp_scale45, comp_ray46, comp_min47, comp_delay48, comp_dis49, comp_mix50, comp_loop51, comp_master52, comp_crouch53, comp_mod54, comp_clamp55, comp_anc56, comp_mtv57, comp_wheel58, comp_sleep59, comp_fric60, comp_raster61, comp_tex62, comp_ortho63, comp_nav64, comp_sb65, comp_drag66, comp_grab67, comp_sbfix68, comp_ease69, comp_cams70, comp_xf71, comp_wj72, comp_ow73, comp_ns74) = c13r
 
 
     say("wasm-probe: tick=${w.tick} px=${px} py=${py} collected=${collected} anim_tile=${cur} ecs_anim_tile=${ecs_tile} scene_ents=${scene_ents} scene_px=${scene_px} audio_n=${audio_n} audio_sample=${audio_sample} music_n=${music_n} music_sample=${music_sample} rng_acc=${racc} gen_plats=${gen_plats} gen_ents=${gen_ents} gen_sum=${gsum} replay_tick=${replay_tick} replay_x=${replay_x} path_len=${path_len} path_sum=${path_sum} ray_t=${ray_t} los_blocked=${los_blocked} part_spawned=${part_spawned} part_alive=${part_alive} part_sum=${part_sum} ff_sum=${ff_sum} pipe_x=${pipe_x} pipe_collected=${pipe_collected} pipe_part=${pipe_part} render_sum=${render_sum} cam_sum=${cam_sum} crender_sum=${crender_sum} shake_sum=${shake_sum} blit_sum=${blit_sum} comp_q=${comp_q} comp_t=${comp_t} comp_i=${comp_i} comp_s=${comp_s} comp_l=${comp_l} comp_n=${comp_n} comp_p=${comp_p} comp_g=${comp_g} comp_ph=${comp_ph} comp_nav=${comp_nav} comp_r=${comp_r} comp_u=${comp_u} comp_a=${comp_a} comp_m=${comp_m} comp_e=${comp_e} comp_res=${comp_res} comp_th=${comp_th} comp_cb=${comp_cb} comp_rd=${comp_rd} comp_ie=${comp_ie} comp_cn=${comp_cn} comp_bx=${comp_bx} comp_rp=${comp_rp} comp_ds=${comp_ds} comp_tm=${comp_tm} comp_ck=${comp_ck} comp_sv=${comp_sv} comp_kb=${comp_kb} comp_ch=${comp_ch} comp_sv2=${comp_sv2} comp_nd=${comp_nd} comp_fs=${comp_fs} comp_as=${comp_as} comp_mx=${comp_mx} comp_tl=${comp_tl} comp_rmp=${comp_rmp} comp_tm7=${comp_tm7} comp_gl=${comp_gl} comp_rf=${comp_rf} comp_st=${comp_st}\n")?
-    say("wasm-probe-b: comp_jmp8=${comp_jmp8} comp_or8=${comp_or8} comp_nv9=${comp_nv9} comp_nv9b=${comp_nv9b} comp_nv9c=${comp_nv9c} comp_ac10=${comp_ac10} comp_al11=${comp_al11} comp_al11b=${comp_al11b} comp_mj12=${comp_mj12} comp_wrap13=${comp_wrap13} comp_mline13=${comp_mline13} comp_val14=${comp_val14} comp_jc15=${comp_jc15} comp_clip16=${comp_clip16} comp_fv17=${comp_fv17} comp_ceil18=${comp_ceil18} comp_press19=${comp_press19} comp_smooth20=${comp_smooth20} comp_align21=${comp_align21} comp_mom22=${comp_mom22} comp_sp23=${comp_sp23} comp_scale24=${comp_scale24} comp_dim25=${comp_dim25} comp_sep26=${comp_sep26} comp_bus27=${comp_bus27} comp_scroll28=${comp_scroll28} comp_tether29=${comp_tether29} comp_scrollc30=${comp_scrollc30} comp_mute31=${comp_mute31} comp_kbd32=${comp_kbd32} comp_tw33=${comp_tw33} comp_mover34=${comp_mover34} comp_etw35=${comp_etw35} comp_fluid36=${comp_fluid36} comp_tile37=${comp_tile37} comp_bridge38=${comp_bridge38} comp_wall39=${comp_wall39} comp_slide40=${comp_slide40} comp_vis41=${comp_vis41} comp_sync42=${comp_sync42} comp_mat43=${comp_mat43} comp_corner44=${comp_corner44} comp_scale45=${comp_scale45} comp_ray46=${comp_ray46} comp_min47=${comp_min47} comp_delay48=${comp_delay48} comp_dis49=${comp_dis49} comp_mix50=${comp_mix50} comp_loop51=${comp_loop51} comp_master52=${comp_master52} comp_crouch53=${comp_crouch53} comp_mod54=${comp_mod54} comp_clamp55=${comp_clamp55} comp_anc56=${comp_anc56} comp_mtv57=${comp_mtv57} comp_wheel58=${comp_wheel58} comp_sleep59=${comp_sleep59} comp_fric60=${comp_fric60} comp_raster61=${comp_raster61} comp_tex62=${comp_tex62} comp_ortho63=${comp_ortho63} comp_nav64=${comp_nav64} comp_sb65=${comp_sb65} comp_drag66=${comp_drag66} comp_grab67=${comp_grab67} comp_sbfix68=${comp_sbfix68} comp_ease69=${comp_ease69} comp_cams70=${comp_cams70} comp_xf71=${comp_xf71} comp_wj72=${comp_wj72} comp_ow73=${comp_ow73}\n")?
+    say("wasm-probe-b: comp_jmp8=${comp_jmp8} comp_or8=${comp_or8} comp_nv9=${comp_nv9} comp_nv9b=${comp_nv9b} comp_nv9c=${comp_nv9c} comp_ac10=${comp_ac10} comp_al11=${comp_al11} comp_al11b=${comp_al11b} comp_mj12=${comp_mj12} comp_wrap13=${comp_wrap13} comp_mline13=${comp_mline13} comp_val14=${comp_val14} comp_jc15=${comp_jc15} comp_clip16=${comp_clip16} comp_fv17=${comp_fv17} comp_ceil18=${comp_ceil18} comp_press19=${comp_press19} comp_smooth20=${comp_smooth20} comp_align21=${comp_align21} comp_mom22=${comp_mom22} comp_sp23=${comp_sp23} comp_scale24=${comp_scale24} comp_dim25=${comp_dim25} comp_sep26=${comp_sep26} comp_bus27=${comp_bus27} comp_scroll28=${comp_scroll28} comp_tether29=${comp_tether29} comp_scrollc30=${comp_scrollc30} comp_mute31=${comp_mute31} comp_kbd32=${comp_kbd32} comp_tw33=${comp_tw33} comp_mover34=${comp_mover34} comp_etw35=${comp_etw35} comp_fluid36=${comp_fluid36} comp_tile37=${comp_tile37} comp_bridge38=${comp_bridge38} comp_wall39=${comp_wall39} comp_slide40=${comp_slide40} comp_vis41=${comp_vis41} comp_sync42=${comp_sync42} comp_mat43=${comp_mat43} comp_corner44=${comp_corner44} comp_scale45=${comp_scale45} comp_ray46=${comp_ray46} comp_min47=${comp_min47} comp_delay48=${comp_delay48} comp_dis49=${comp_dis49} comp_mix50=${comp_mix50} comp_loop51=${comp_loop51} comp_master52=${comp_master52} comp_crouch53=${comp_crouch53} comp_mod54=${comp_mod54} comp_clamp55=${comp_clamp55} comp_anc56=${comp_anc56} comp_mtv57=${comp_mtv57} comp_wheel58=${comp_wheel58} comp_sleep59=${comp_sleep59} comp_fric60=${comp_fric60} comp_raster61=${comp_raster61} comp_tex62=${comp_tex62} comp_ortho63=${comp_ortho63} comp_nav64=${comp_nav64} comp_sb65=${comp_sb65} comp_drag66=${comp_drag66} comp_grab67=${comp_grab67} comp_sbfix68=${comp_sbfix68} comp_ease69=${comp_ease69} comp_cams70=${comp_cams70} comp_xf71=${comp_xf71} comp_wj72=${comp_wj72} comp_ow73=${comp_ow73} comp_ns74=${comp_ns74}\n")?
     0u8
 }
