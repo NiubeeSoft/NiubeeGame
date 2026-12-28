@@ -347,3 +347,57 @@ test "audio buses: mute silences the subtree" {
     assert aud_bus_gain(w, 2u64) == 0.0f32
     assert aud_bus_gain(w, 0u64) == 1.0f32
 }
+
+test "audio: loop region wraps the playhead inside its bounds" {
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 4u64)
+    let samples = Vec.new<f32>()
+    let s = 0u64
+    while s < 8u64 {
+        samples.push(0.0f32)
+        s = s + 1u64
+    }
+    assert aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, true)
+    assert aud_set_stream(mut w, 1u64, samples.view_of())
+    assert aud_play(mut w, 1u64)
+    let i1 = 0u64
+    while i1 < w.players.len() {
+        if w.players[i1].id == 1u64 {
+            w.players[i1].loop_start = 0.5f32
+            w.players[i1].loop_end = 1.0f32
+        }
+        i1 = i1 + 1u64
+    }
+    aud_step(mut w, 0.75f32)
+    aud_step(mut w, 0.75f32)
+    // 1.5 exceeds the 1.0 bound: wraps one period back into 0.5 exactly.
+    let ph = 0.0f32
+    let found = false
+    let val = 0.0f32
+    let j = 0u64
+    while j < w.players.len() {
+        if w.players[j].id == 1u64 { found = true; val = w.players[j].playhead }
+        j = j + 1u64
+    }
+    assert found
+    assert val == 0.5f32
+    // Legacy whole-stream loop control: no bounds, never stops, wraps at 2.0.
+    let w2 = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 4u64)
+    assert aud_add_player(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, true)
+    assert aud_set_stream(mut w2, 1u64, samples.view_of())
+    assert aud_play(mut w2, 1u64)
+    let k = 0u64
+    while k < 4u64 {
+        aud_step(mut w2, 0.75f32)
+        k = k + 1u64
+    }
+    let val2 = 0.0f32
+    let playing2 = true
+    let m = 0u64
+    while m < w2.players.len() {
+        if w2.players[m].id == 1u64 { val2 = w2.players[m].playhead; playing2 = w2.players[m].playing }
+        m = m + 1u64
+    }
+    assert playing2
+    // 3.0 wraps to 1.0 (3.0-2.0), still inside the stream.
+    assert val2 == 1.0f32
+}

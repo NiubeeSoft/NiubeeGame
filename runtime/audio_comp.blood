@@ -36,6 +36,11 @@ pub const AUD_MAX_PLAYERS: u64 = 16u64
     pub evz: f32 = 0.0f32
     /// Playback rate multiplier (round 71): playhead advances dt * pitch_scale.
     pub pitch_scale: f32 = 1.0f32
+    /// Loop region bounds in seconds (round 198): when loop_end > loop_start
+    /// and is_loop, the playhead wraps inside [loop_start, loop_end); zero
+    /// bounds keep legacy whole-stream looping.
+    pub loop_start: f32 = 0.0f32
+    pub loop_end: f32 = 0.0f32
     /// Mixing bus id (round 139): 0 = implicit master at unity; otherwise an
     /// index into the world's bus tree whose volume chain multiplies the gain.
     pub bus: u64 = 0u64
@@ -158,9 +163,18 @@ pub fn aud_step(mut w: AudioWorld, dt: f32) {
         if p.playing && p.stream_len > 0.0f32 {
             let ph = p.playhead + dt * p.pitch_scale
             if p.is_loop {
-                // Wrap by whole periods (deterministic even for dt > length).
-                while ph >= p.stream_len {
-                    ph = ph - p.stream_len
+                if p.loop_end > p.loop_start {
+                    // Region loop (round 198): wrap inside [start, end) by whole
+                    // periods - deterministic even for dt spanning several loops.
+                    let period = p.loop_end - p.loop_start
+                    while ph >= p.loop_end {
+                        ph = ph - period
+                    }
+                } else {
+                    // Wrap by whole periods (deterministic even for dt > length).
+                    while ph >= p.stream_len {
+                        ph = ph - p.stream_len
+                    }
                 }
             } else if ph >= p.stream_len {
                 ph = p.stream_len
