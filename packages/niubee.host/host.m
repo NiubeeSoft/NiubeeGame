@@ -1063,6 +1063,10 @@ int nh_present(void) {
     return 0;
 }
 
+/// Capability probe: the mac windowed host supports decoupled presentation
+/// (composite into pool, nh_present_latest blits the newest frame).
+int nh_has_decoupled(void) { return 1; }
+
 /// Present the most recently composited pool frame into the window surface.
 /// Blocks only until a drawable is available (compositor pace); returns 1 when
 /// nothing can be presented (occluded window etc.) - callers ignore the rc.

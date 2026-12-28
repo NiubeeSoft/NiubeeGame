@@ -945,6 +945,14 @@ void nh_set_gi(float amb) {
 /// Windowed pass 3 alias (win composite already presents the swapchain).
 int nh_present(void) { return nh_composite(); }
 
+/// Capability probe: the Windows host presents inside nh_composite (swapchain),
+/// so the decoupled pool/blit path is mac-only for now. 0 => callers use the
+/// classic single-pipeline-per-frame path.
+int nh_has_decoupled(void) { return 0; }
+
+/// Unused when nh_has_decoupled() == 0 (symbol must exist for the linker).
+int nh_present_latest(void) { return 1; }
+
 uint32_t nh_keys(void) { return g_ctx.keys; }
 int nh_should_quit(void) { return g_ctx.quit; }
 void nh_shutdown(void) { g_ctx.ready = 0; }

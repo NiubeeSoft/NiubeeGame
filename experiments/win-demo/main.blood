@@ -225,6 +225,7 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
         let bv = try { std.num.parse_f64(v)? } catch { std.Malformed { .. } => 0.0f64 }
         if bv >= 1.0f64 && bv <= 64.0f64 { render_batch = bv.to_u64() }
     }
+    let decoupled = niubee.host.NiubeeWindowHost.nh_has_decoupled() != 0
     let pres_n = 0u64
     let fps = 0u64
     let prev_keys = 0u32
@@ -304,19 +305,25 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
         niubee.runtime.font_emit("FPS ${fps}", 8.0f32, 8.0f32, 2.0f32, mut lights)
         niubee.runtime.font_emit("TICK ${w.tick}", 8.0f32, 26.0f32, 2.0f32, mut lights)
         niubee.runtime.font_emit("COLLECTED ${w.collected}", 8.0f32, 44.0f32, 2.0f32, mut lights)
-        // K full pipelines per presented frame (decoupled presentation); then
-        // present the latest composited pool frame once.
+        // Decoupled hosts: K full pipelines per presented frame, then present
+        // the latest pooled frame once. Classic hosts (Windows for now): one
+        // pipeline whose composite presents straight into the swapchain.
         let crc_last = 0u64
-        let kb = 0u64
-        while kb < render_batch {
+        if decoupled {
+            let kb = 0u64
+            while kb < render_batch {
+                let _lrc = niubee.host.NiubeeRenderLight.nh_draw_lights(lights.view_of(), lights.len() / 9u64)
+                crc_last = niubee.host.NiubeeRenderLight.nh_composite().to_u64()
+                kb = kb + 1u64
+            }
+            let _prc = niubee.host.NiubeeWindowHost.nh_present_latest()
+        } else {
             let _lrc = niubee.host.NiubeeRenderLight.nh_draw_lights(lights.view_of(), lights.len() / 9u64)
             crc_last = niubee.host.NiubeeRenderLight.nh_composite().to_u64()
-            kb = kb + 1u64
         }
-        let _prc = niubee.host.NiubeeWindowHost.nh_present_latest()
         pres_n = pres_n + 1u64
         // Live fps: real presented-frame count over the last whole second.
-        fps_n = fps_n + render_batch
+        if decoupled { fps_n = fps_n + render_batch } else { fps_n = fps_n + 1u64 }
         let felapsed = now - fps_t0
         if felapsed >= 1_000_000_000u64 {
             fps = fps_n * 1_000_000_000u64 / felapsed
