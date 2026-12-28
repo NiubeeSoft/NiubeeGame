@@ -229,7 +229,9 @@ fn st_run_cmd(path: str, jpath: str, mut d: niubee.runtime.SceneDoc, mut st: niu
             let rf = std.num.parse_u64(args[9 + off])?
             if rf > 0u64 {
                 let cam = niubee.runtime.rcam_new(niubee.runtime.v3(0.0f32, 0.0f32, 4.0f32), niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.1f32, 100.0f32)
-                let s = niubee.runtime.rscene_new(cam, niubee.runtime.RLight { dir: niubee.runtime.v3(0.0f32, 0.0f32, -1.0f32), ambient: 0.2f32 })
+                // Light along +Z so camera-facing cube fronts receive Lambert
+                // light in the preview (old round 224 fix).
+                let s = niubee.runtime.rscene_new(cam, niubee.runtime.RLight { dir: niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32 })
                 let meshes = Vec.new<niubee.runtime.Mesh>()
                 let mi = 0u64
                 while mi < d.nodes.len() {
@@ -240,7 +242,20 @@ fn st_run_cmd(path: str, jpath: str, mut d: niubee.runtime.SceneDoc, mut st: niu
                     mi = mi + 1u64
                 }
                 let plan = niubee.runtime.rscene_compile(s, meshes)
-                niubee.runtime.rplan_rasterize(mut fb, plan)
+                if rf == 1u64 {
+                    niubee.runtime.rplan_rasterize(mut fb, plan)
+                } else {
+                    // Textured mode (old round 224): synthesize a solid-red
+                    // tile-0 atlas so the preview shows sampled texels.
+                    let side = niubee.runtime.ATLAS_N * niubee.runtime.ATLAS_TILE
+                    let atlas = Vec.new<u8>()
+                    let ai = 0u64
+                    while ai < side * side {
+                        atlas.push(200u8); atlas.push(0u8); atlas.push(0u8); atlas.push(255u8)
+                        ai = ai + 1u64
+                    }
+                    niubee.runtime.rplan_rasterize_tex(mut fb, plan, atlas.view_of(), side, 0u64)
+                }
             }
         }
         let _painted = niubee.runtime.ui_render_frame(mut fb, w, theme, st, hpx, hpy)
