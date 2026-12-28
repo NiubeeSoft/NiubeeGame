@@ -198,12 +198,28 @@ static void on_key(NSEvent *ev, BOOL down) {
         case 123: if (down) g_ctx.keys |= NH_KEY_LEFT; else g_ctx.keys &= ~NH_KEY_LEFT; break;
         case 124: if (down) g_ctx.keys |= NH_KEY_RIGHT; else g_ctx.keys &= ~NH_KEY_RIGHT; break;
         case 49: if (down) g_ctx.keys |= NH_KEY_JUMP; else g_ctx.keys &= ~NH_KEY_JUMP; break;
-        case 13: case 126: if (down) g_ctx.keys |= NH_KEY_FWD; else g_ctx.keys &= ~NH_KEY_FWD; break;
+        case 13:
+            if (down && ([ev modifierFlags] & NSAlternateKeyMask)) {
+                // Option+Return: fullscreen toggle (F11 alone is consumed by
+                // macOS system shortcuts on default settings).
+                fprintf(stderr, "nh: fullscreen toggle (alt-return)\n");
+                [g_ctx.window toggleFullScreen:nil];
+                g_mouse_have_prev = 0;
+            } else if (down) { g_ctx.keys |= NH_KEY_FWD; } else { g_ctx.keys &= ~NH_KEY_FWD; }
+            break;
+        case 126: if (down) g_ctx.keys |= NH_KEY_FWD; else g_ctx.keys &= ~NH_KEY_FWD; break;
         case 1: case 125: if (down) g_ctx.keys |= NH_KEY_BACK; else g_ctx.keys &= ~NH_KEY_BACK; break;
         case 0: if (down) g_ctx.keys |= NH_KEY_STRAFE_L; else g_ctx.keys &= ~NH_KEY_STRAFE_L; break;
         case 2: if (down) g_ctx.keys |= NH_KEY_STRAFE_R; else g_ctx.keys &= ~NH_KEY_STRAFE_R; break;
         case 15: if (down) g_ctx.keys |= NH_KEY_RELOAD; else g_ctx.keys &= ~NH_KEY_RELOAD; break;
         case 48: if (down) nh_unlock_mouse("tab"); break;
+        case 103: if (down) {
+            // F11: native fullscreen toggle. The resize notification below
+            // reconfigures the swapchain for the new drawable size.
+            fprintf(stderr, "nh: F11 fullscreen toggle\n");
+            [g_ctx.window toggleFullScreen:nil];
+            g_mouse_have_prev = 0;
+        } break;
         case 53: g_ctx.quit = 1; break;
         default: break;
     }
@@ -327,7 +343,7 @@ int nh_init(int w, int h, const char *title) {
 
         NSRect rect = NSMakeRect(0, 0, w, h);
         g_ctx.window = [[NSWindow alloc] initWithContentRect:rect
-                                                   styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                                   styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
                                                      backing:NSBackingStoreBuffered
                                                        defer:NO];
         g_ctx.window.title = [NSString stringWithUTF8String:title];
@@ -353,6 +369,18 @@ int nh_init(int w, int h, const char *title) {
         [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp) handler:^NSEvent *(NSEvent *e) {
             mouse_monitor(e);
             return e;
+        }];
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidResizeNotification
+                                                          object:g_ctx.window
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification *note) {
+            // Fullscreen toggles and manual resizes change the drawable size;
+            // drop the configured flag so begin_frame reconfigures the surface
+            // at the new dimensions (stale sizes render black/garbage).
+            NSView *cv = g_ctx.window.contentView;
+            CGFloat sc = g_ctx.layer.contentsScale;
+            g_ctx.layer.drawableSize = CGSizeMake(cv.bounds.size.width * sc, cv.bounds.size.height * sc);
+            g_ctx.configured = 0;
         }];
         [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidResignKeyNotification
                                                           object:g_ctx.window
