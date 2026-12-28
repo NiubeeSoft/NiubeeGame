@@ -1,0 +1,133 @@
+namespace niubee.runtime
+
+// Resource registry (Godot-benchmark round 12): the ResourceLoader equivalent
+// as a pure-data cache. Resources are identified by path strings; loading a
+// path that is already resident returns the SAME handle without re-loading
+// (cache-hit semantics, counted for observability); payloads live in one flat
+// byte store addressed by (offset, len), so no nested vectors are needed and
+// released resources never invalidate live ones. Reference counting mirrors
+// Godot's refcounted resources in lite form: res_ref/res_unref track uses and
+// res_release frees a resource only at zero.
+//
+// Deterministic: identical load sequences produce identical registries
+// (handles follow insertion order, Map keeps insertion order until remove).
+
+pub const RES_MAX: u64 = 64u64
+
+// Resource kinds (payload interpretation is the caller's job).
+pub const RES_TEXTURE: u64 = 0u64
+pub const RES_MESH: u64 = 1u64
+pub const RES_AUDIO: u64 = 2u64
+pub const RES_SCENE: u64 = 3u64
+pub const RES_DATA: u64 = 4u64
+pub const RES_FREED: u64 = 9u64
+
+@derive(Copy) pub struct ResMeta {
+    pub kind: u64
+    /// Offset into the registry's flat data store.
+    pub off: u64
+    pub len: u64
+    /// Live reference count (res_release only frees at zero).
+    pub uses: u64
+    /// Index into the registry's append-only path table.
+    pub path_i: u64
+}
+
+pub struct ResourceRegistry {
+    pub index: Map<str, u64>
+    /// Append-only path table (freed entries keep their string; the map
+    /// binding is what gets removed on release).
+    pub paths: Vec<str>
+    pub metas: Vec<ResMeta>
+    pub data: Vec<u8>
+    /// Observability: actual payload loads vs cache hits.
+    pub loads: u64
+    pub hits: u64
+}
+
+pub fn res_new() -> ResourceRegistry {
+    ResourceRegistry { index: Map.new<str, u64>(), paths: Vec.new<str>(), metas: Vec.new<ResMeta>(), data: Vec.new<u8>(), loads: 0u64, hits: 0u64 }
+}
+
+/// Load (or cache-hit) a resource by path. Returns the handle, or None when
+/// the registry is full. A resident path NEVER re-loads: the existing handle
+/// comes back and the hit counter rises - matching ResourceLoader semantics.
+pub fn res_load(mut r: ResourceRegistry, move path: str, kind: u64, bytes: [u8]) -> Option<u64> {
+    let existing = r.index.lookup(path)
+    if existing is .Some(h) {
+        r.hits = r.hits + 1u64
+        return .Some(h)
+    }
+    if r.metas.len() >= RES_MAX { return .None }
+    let off = r.data.len()
+    let i = 0u64
+    while i < bytes.len() {
+        r.data.push(bytes[i])
+        i = i + 1u64
+    }
+    let h = r.metas.len()
+    let path_i = r.paths.len()
+    r.paths.push(path.clone())
+    r.index.insert(path, h)
+    r.metas.push(ResMeta { kind: kind, off: off, len: bytes.len(), uses: 1u64, path_i: path_i })
+    r.loads = r.loads + 1u64
+    return .Some(h)
+}
+
+pub fn res_meta(r: ResourceRegistry, h: u64) -> Option<ResMeta> {
+    if h < r.metas.len() {
+        let m = r.metas[h]
+        if m.kind != RES_FREED { return .Some(m) }
+    }
+    return .None
+}
+
+/// Copy a resource's payload into `out`; returns bytes copied (0 for unknown
+/// or freed handles).
+pub fn res_read(r: ResourceRegistry, h: u64, mut out: Vec<u8>) -> u64 {
+    let m = res_meta(r, h)
+    if m is .None { return 0u64 }
+    let n = 0u64
+    if m is .Some(mm) {
+        let i = 0u64
+        while i < mm.len {
+            out.push(r.data[mm.off + i])
+            n = n + 1u64
+            i = i + 1u64
+        }
+    }
+    return n
+}
+
+pub fn res_ref(mut r: ResourceRegistry, h: u64) -> bool {
+    if h < r.metas.len() && r.metas[h].kind != RES_FREED {
+        r.metas[h].uses = r.metas[h].uses + 1u64
+        return true
+    }
+    return false
+}
+
+pub fn res_unref(mut r: ResourceRegistry, h: u64) -> bool {
+    if h < r.metas.len() && r.metas[h].kind != RES_FREED {
+        if r.metas[h].uses > 0u64 { r.metas[h].uses = r.metas[h].uses - 1u64 }
+        return true
+    }
+    return false
+}
+
+/// Free a resource whose use count has reached zero. The path becomes loadable
+/// again; live resources keep valid offsets (the flat store is append-only).
+pub fn res_release(mut r: ResourceRegistry, h: u64) -> bool {
+    if h >= r.metas.len() { return false }
+    let m = r.metas[h]
+    if m.kind == RES_FREED { return false }
+    if m.uses > 0u64 { return false }
+    r.metas[h] = ResMeta { kind: RES_FREED, off: m.off, len: 0u64, uses: 0u64, path_i: m.path_i }
+    // Drop the path binding so a future load can reuse the name.
+    let _ = r.index.remove(r.paths[m.path_i])
+    return true
+}
+
+pub fn res_count(r: ResourceRegistry) -> u64 {
+    return r.index.len()
+}

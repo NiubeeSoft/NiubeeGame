@@ -1,0 +1,106 @@
+namespace niubee.runtime
+
+test "resource: path dedup gives cache-hit semantics" {
+    let r = res_new()
+    let h1 = res_load(mut r, "tex/player.png", RES_TEXTURE, [1u8, 2u8, 3u8])
+    let ok1 = false
+    if h1 is .Some(h) { ok1 = true; assert r.loads == 1u64 }
+    assert ok1
+    // Same path again: same handle, counted as a hit, no reload.
+    let h2 = res_load(mut r, "tex/player.png", RES_TEXTURE, [9u8, 9u8, 9u8])
+    if h2 is .Some(h) {
+        if h1 is .Some(h0) { assert h == h0 }
+    } else { assert false }
+    assert r.hits == 1u64 && r.loads == 1u64
+    // Different path loads separately.
+    let h3 = res_load(mut r, "tex/enemy.png", RES_TEXTURE, [4u8, 5u8])
+    if h3 is .Some(h) {
+        if h1 is .Some(h0) { assert h != h0 }
+    } else { assert false }
+    assert r.loads == 2u64 && res_count(r) == 2u64
+}
+
+test "resource: payload reads back byte-exact" {
+    let r = res_new()
+    let h = res_load(mut r, "audio/click.wav", RES_AUDIO, [10u8, 20u8, 30u8, 40u8])
+    if h is .Some(hh) {
+        let out = Vec.new<u8>()
+        let n = res_read(r, hh, mut out)
+        assert n == 4u64 && out.len() == 4u64
+        assert out[0] == 10u8 && out[1] == 20u8 && out[2] == 30u8 && out[3] == 40u8
+        let m = res_meta(r, hh)
+        if m is .Some(mm) { assert mm.kind == RES_AUDIO && mm.len == 4u64 && mm.uses == 1u64 } else { assert false }
+    } else { assert false }
+    // Unknown handle reads nothing.
+    let out2 = Vec.new<u8>()
+    assert res_read(r, 999u64, mut out2) == 0u64
+}
+
+test "resource: refcount gates release; freed paths reload fresh" {
+    let r = res_new()
+    let h = res_load(mut r, "scene/level.json", RES_SCENE, [1u8, 2u8])
+    let hh = 0u64
+    if h is .Some(v) { hh = v }
+    assert res_ref(mut r, hh)
+    let m = res_meta(r, hh)
+    if m is .Some(mm) { assert mm.uses == 2u64 } else { assert false }
+    // Release refused while referenced.
+    assert !res_release(mut r, hh)
+    assert res_unref(mut r, hh)
+    assert !res_release(mut r, hh)
+    assert res_unref(mut r, hh)
+    assert res_release(mut r, hh)
+    // Freed handle is dead.
+    assert res_meta(r, hh) is .None
+    let out = Vec.new<u8>()
+    assert res_read(r, hh, mut out) == 0u64
+    // The path is loadable again with a fresh handle.
+    let h2 = res_load(mut r, "scene/level.json", RES_SCENE, [7u8])
+    if h2 is .Some(v) { assert v != hh } else { assert false }
+    assert r.loads == 2u64
+}
+
+test "resource: capacity guard" {
+    let r = res_new()
+    let i = 0u64
+    while i < RES_MAX {
+        let nm = ""
+        // Unique paths without string formatting: reuse the push_u64 helper.
+        let p = "r"
+        std.text.push_u64(mut p, i)
+        let got = res_load(mut r, p, RES_DATA, [1u8])
+        if got is .Some(v) { assert v == i } else { assert false }
+        i = i + 1u64
+    }
+    let p2 = "r"
+    std.text.push_u64(mut p2, RES_MAX)
+    let over = res_load(mut r, p2, RES_DATA, [1u8])
+    assert over is .None
+}
+
+fn res_build_demo() -> ResourceRegistry {
+    let r = res_new()
+    let ha = res_load(mut r, "a", RES_TEXTURE, [1u8, 2u8])
+    if ha is .Some(v) { assert v == 0u64 } else { assert false }
+    let hb = res_load(mut r, "b", RES_MESH, [3u8])
+    if hb is .Some(v) { assert v == 1u64 } else { assert false }
+    let hc = res_load(mut r, "a", RES_TEXTURE, [9u8])
+    if hc is .Some(v) { assert v == 0u64 } else { assert false }
+    return r
+}
+
+test "resource: identical load sequences build identical registries" {
+    let x = res_build_demo()
+    let y = res_build_demo()
+    assert x.loads == y.loads && x.hits == y.hits
+    let i = 0u64
+    while i < x.metas.len() {
+        assert x.metas[i].kind == y.metas[i].kind && x.metas[i].off == y.metas[i].off && x.metas[i].len == y.metas[i].len
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < x.data.len() {
+        assert x.data[j] == y.data[j]
+        j = j + 1u64
+    }
+}
