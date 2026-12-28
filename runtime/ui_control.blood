@@ -257,6 +257,59 @@ pub fn ui_wheel_scroll(mut w: UiWorld, id: u64, delta: f32) {
     }
 }
 
+/// Scrollbar geometry result (old round 230): track rect plus thumb position
+/// in pixels; vis=false when the content fits the owner.
+@derive(Copy) pub struct ScrollGeom {
+    pub vis: bool
+    pub tx: u64
+    pub ty: u64
+    pub tw: u64
+    pub th: u64
+    pub hy: u64
+    pub hh: u64
+}
+
+pub const SCROLL_TRACK_W: u64 = 4u64
+pub const SCROLL_THUMB_MIN: u64 = 6u64
+
+/// Scrollbar geometry kernel (old round 230): derives the track and thumb
+/// rects from the recorded content span and scroll offset - Godot
+/// ScrollContainer scrollbar parity. Thumb height is proportional to the
+/// visible fraction with a floor; positions truncate toward zero like the
+/// pixel grid.
+pub fn ui_scrollbar_geom(w: UiWorld, id: u64) -> ScrollGeom {
+    let g = ScrollGeom { vis: false, tx: 0u64, ty: 0u64, tw: 0u64, th: 0u64, hy: 0u64, hh: 0u64 }
+    let i = 0u64
+    while i < w.controls.len() {
+        if w.controls[i].id == id {
+            if i >= w.spans.len() || i >= w.scrolls.len() { return g }
+            let span = w.spans[i]
+            let rh = w.controls[i].rect.h
+            if span <= rh || rh <= 0.0f32 { return g }
+            let max_scroll = span - rh
+            let ratio = w.scrolls[i] / max_scroll
+            if ratio < 0.0f32 { ratio = 0.0f32 }
+            if ratio > 1.0f32 { ratio = 1.0f32 }
+            let gg = ScrollGeom {
+                vis: true,
+                tx: (w.controls[i].rect.x + w.controls[i].rect.w - SCROLL_TRACK_W.to_f32()).to_u64(),
+                ty: w.controls[i].rect.y.to_u64(),
+                tw: SCROLL_TRACK_W,
+                th: rh.to_u64(),
+                hy: 0u64,
+                hh: 0u64,
+            }
+            let raw_hh = (rh * rh / span).to_u64()
+            let hh = if raw_hh < SCROLL_THUMB_MIN { SCROLL_THUMB_MIN } else { raw_hh }
+            let hh2 = if hh > gg.th { gg.th } else { hh }
+            let off = (ratio * (gg.th.to_f32() - hh2.to_f32())).to_u64()
+            return ScrollGeom { vis: true, tx: gg.tx, ty: gg.ty, tw: gg.tw, th: gg.th, hy: gg.ty + off, hh: hh2 }
+        }
+        i = i + 1u64
+    }
+    return g
+}
+
 /// Clamp every recorded scroll offset to [0, span - owner height] (old round
 /// 206): completes the ScrollContainer kernel so scrolling cannot run past the
 /// content; owners without a recorded span keep their offsets untouched.

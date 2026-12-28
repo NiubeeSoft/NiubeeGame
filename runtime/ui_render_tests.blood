@@ -543,3 +543,75 @@ test "ui render: wheel deltas drive and clamp the scroll offset" {
     }
     assert sc3 == 0.0f32
 }
+
+test "ui render: scrollbar geometry tracks the scroll offset" {
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 20.0f32, bottom: 40.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Panel")
+    let b1 = UiOffsets { left: 0.0f32, top: 0.0f32, right: 10.0f32, bottom: 30.0f32 }
+    assert ui_add_typed(mut w, 3u64, 2i64, ba, b1, "Label")
+    assert ui_add_typed(mut w, 4u64, 2i64, ba, b1, "Label")
+    ui_set_want(mut w, 3u64, 10.0f32, 30.0f32)
+    ui_set_want(mut w, 4u64, 10.0f32, 30.0f32)
+    ui_layout(mut w)
+    let specs = Vec.new<UiContainerSpec>()
+    specs.push(UiContainerSpec { owner: 2u64, mode: UIC_VBOX, separation: 2.0f32, margin: 0.0f32 })
+    ui_container_layout(mut w, specs)
+    // Content fits: no scrollbar.
+    let g0 = ui_scrollbar_geom(w, 1u64)
+    assert !g0.vis
+    // Give the owner a recorded span taller than its rect.
+    let i2 = 0u64
+    let rh = 0.0f32
+    while i2 < w.controls.len() {
+        if w.controls[i2].id == 2u64 { w.spans[i2] = 120.0f32; rh = w.controls[i2].rect.h }
+        i2 = i2 + 1u64
+    }
+    let max_scroll = 120.0f32 - rh
+    // Top position: thumb hugs the track top.
+    ui_set_scroll(mut w, 2u64, 0.0f32)
+    let gt = ui_scrollbar_geom(w, 2u64)
+    assert gt.vis
+    assert gt.tw == 4u64
+    assert gt.th == rh.to_u64()
+    let raw = (rh * rh / 120.0f32).to_u64()
+    let want_hh = if raw < 6u64 { 6u64 } else { raw }
+    assert gt.hh == want_hh
+    assert gt.hy == gt.ty
+    // Mid position: thumb slides proportionally.
+    ui_set_scroll(mut w, 2u64, max_scroll * 0.5f32)
+    let gm = ui_scrollbar_geom(w, 2u64)
+    let want_off = (0.5f32 * (gt.th.to_f32() - want_hh.to_f32())).to_u64()
+    assert gm.hy == gt.ty + want_off
+    // Bottom position: thumb hugs the track bottom.
+    ui_set_scroll(mut w, 2u64, max_scroll)
+    let gb = ui_scrollbar_geom(w, 2u64)
+    assert gb.hy == gt.ty + gt.th - want_hh
+}
+
+test "ui render: scrollbar pass paints track and thumb pixels" {
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 20.0f32, bottom: 40.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Panel")
+    ui_layout(mut w)
+    let i2 = 0u64
+    while i2 < w.controls.len() {
+        if w.controls[i2].id == 2u64 { w.spans[i2] = 120.0f32 }
+        i2 = i2 + 1u64
+    }
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let n = uir_draw_scrollbars(mut fb, w)
+    assert n == 1u64
+    let buf = uir_buf(fb)
+    let g = ui_scrollbar_geom(w, 2u64)
+    // Thumb at scroll 0 covers the track top; the far bottom stays track grey.
+    let (tr, tg, tb) = uir_at_w(buf, 64u64, g.tx + 1u64, g.ty)
+    assert tr == 160u8 && tg == 160u8 && tb == 160u8
+    let (br, bg_, bb) = uir_at_w(buf, 64u64, g.tx + 1u64, g.ty + g.th - 1u64)
+    assert br == 48u8 && bg_ == 48u8 && bb == 48u8
+}
