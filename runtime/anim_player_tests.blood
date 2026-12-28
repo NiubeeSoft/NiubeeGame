@@ -99,3 +99,32 @@ test "anim player: guards and determinism" {
     }
     assert a.t == b.t && ap_value(a, 0u64) == ap_value(b, 0u64)
 }
+
+test "anim player: crossfade blends old and new tracks" {
+    let p = ap_new()
+    let a0 = ap_anim_shell(0u64, 1.0f32, true, 1u64)
+    let a1 = ap_anim_shell(1u64, 1.0f32, true, 1u64)
+    assert ap_add_anim(mut p, a0)
+    assert ap_add_anim(mut p, a1)
+    assert ap_set_key(mut p, 0u64, 0u64, 0.0f32, 0.0f32)
+    assert ap_set_key(mut p, 0u64, 0u64, 1.0f32, 10.0f32)
+    assert ap_set_key(mut p, 1u64, 0u64, 0.0f32, 0.0f32)
+    assert ap_set_key(mut p, 1u64, 0u64, 1.0f32, 20.0f32)
+    assert ap_play(mut p, 0u64)
+    ap_step(mut p, 0.5f32)
+    assert ap_value(p, 0u64) == 5.0f32
+    // Fade starts: weight 0 keeps the old value exactly.
+    assert ap_crossfade(mut p, 1u64, 0.5f32)
+    assert ap_value(p, 0u64) == 5.0f32
+    // Halfway: old 7.5 (playhead 0.75), new 5 (playhead 0.25) -> 6.25.
+    ap_step(mut p, 0.25f32)
+    let v = ap_value(p, 0u64)
+    assert (v - 6.25f32 < 1.0e-6) && (6.25f32 - v < 1.0e-6)
+    // Fade complete: pure new value.
+    ap_step(mut p, 0.25f32)
+    assert p.xf_from == -1i64
+    assert ap_value(p, 0u64) == 10.0f32
+    // Invalid fades refuse.
+    assert !ap_crossfade(mut p, 9u64, 0.5f32)
+    assert !ap_crossfade(mut p, 1u64, 0.0f32)
+}

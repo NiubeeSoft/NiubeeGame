@@ -44,6 +44,14 @@ pub struct AnimPlayer {
     pub t: f32
     pub speed: f32
     pub finished: bool
+    /// Crossfade source anim index (old round 242): -1 = no fade in flight;
+    /// while >= 0, sampling blends this anim out against current.
+    pub xf_from: i64 = -1i64
+    /// Elapsed fade time and total fade duration.
+    pub xf_t: f32 = 0.0f32
+    pub xf_dur: f32 = 0.0f32
+    /// Playhead of the fading-out anim, kept advancing during the blend.
+    pub xf_old_t: f32 = 0.0f32
 }
 
 pub fn ap_new() -> AnimPlayer {
@@ -130,6 +138,17 @@ pub fn ap_stop(mut p: AnimPlayer) {
 /// end and raise finished; looping ones wrap by whole periods.
 pub fn ap_step(mut p: AnimPlayer, dt: f32) {
     if p.current < 0i64 { return }
+    // Crossfade bookkeeping (old round 242): the fading-out anim keeps
+    // advancing (looping) while the blend weight climbs toward one.
+    if p.xf_from >= 0i64 {
+        let od = p.anims[p.xf_from.to_u64()].duration
+        p.xf_old_t = p.xf_old_t + dt * p.speed
+        while od > 0.0f32 && p.xf_old_t >= od {
+            p.xf_old_t = p.xf_old_t - od
+        }
+        p.xf_t = p.xf_t + dt * p.speed
+        if p.xf_t >= p.xf_dur { p.xf_from = -1i64 }
+    }
     let idx = p.current.to_u64()
     let dur = p.anims[idx].duration
     if dur <= 0.0f32 { return }
@@ -144,28 +163,57 @@ pub fn ap_step(mut p: AnimPlayer, dt: f32) {
     }
 }
 
-/// Linear interpolation of one track at the current playhead; clamped at both
-/// ends. Returns 0 for unknown slots.
-pub fn ap_value(p: AnimPlayer, track: u64) -> f32 {
-    if p.current < 0i64 { return 0.0f32 }
-    let idx = p.current.to_u64()
+/// Start a crossfade from the current anim to `to` over `dur` seconds
+/// (old round 242): the current playhead resets and the fade blends the old
+/// anim out; returns false for invalid targets or non-positive durations.
+pub fn ap_crossfade(mut p: AnimPlayer, to: u64, dur: f32) -> bool {
+    if p.current < 0i64 || to >= p.anims.len() || dur <= 0.0f32 { return false }
+    p.xf_from = p.current
+    p.xf_old_t = p.t
+    p.xf_t = 0.0f32
+    p.xf_dur = dur
+    p.current = to.to_i64()
+    p.t = 0.0f32
+    p.finished = false
+    return true
+}
+
+/// Linear interpolation of one track of anim `idx` at time `t`; clamped at
+/// both ends. Returns 0 for unknown slots.
+fn ap_value_at(p: AnimPlayer, idx: u64, t: f32, track: u64) -> f32 {
     if track >= p.anims[idx].track_n { return 0.0f32 }
     let tr = p.anims[idx].tracks[track]
     if tr.n == 0u64 { return 0.0f32 }
-    if p.t <= tr.keys[0].t { return tr.keys[0].v }
-    if p.t >= tr.keys[tr.n - 1u64].t { return tr.keys[tr.n - 1u64].v }
+    if t <= tr.keys[0].t { return tr.keys[0].v }
+    if t >= tr.keys[tr.n - 1u64].t { return tr.keys[tr.n - 1u64].v }
     let i = 0u64
     while i + 1u64 < tr.n {
         let a = tr.keys[i]
         let b = tr.keys[(i + 1u64)]
-        if p.t >= a.t && p.t <= b.t {
+        if t >= a.t && t <= b.t {
             let span = b.t - a.t
-            let f = if span > 0.0f32 { (p.t - a.t) / span } else { 0.0f32 }
+            let f = if span > 0.0f32 { (t - a.t) / span } else { 0.0f32 }
             return a.v + (b.v - a.v) * f
         }
         i = i + 1u64
     }
     return tr.keys[tr.n - 1u64].v
+}
+
+/// Track value with crossfade blending (old round 242): while a fade is in
+/// flight the result is the linear mix of the fading-out anim's value at its
+/// own playhead and the current anim's value, weighted by fade progress -
+/// Godot AnimationPlayer crossfade parity. Without a fade this is exactly the
+/// legacy single-anim interpolation.
+pub fn ap_value(p: AnimPlayer, track: u64) -> f32 {
+    if p.current < 0i64 { return 0.0f32 }
+    if p.xf_from < 0i64 { return ap_value_at(p, p.current.to_u64(), p.t, track) }
+    let w = if p.xf_dur > 0.0f32 { p.xf_t / p.xf_dur } else { 1.0f32 }
+    if w < 0.0f32 { w = 0.0f32 }
+    if w > 1.0f32 { w = 1.0f32 }
+    let old = ap_value_at(p, p.xf_from.to_u64(), p.xf_old_t, track)
+    let new = ap_value_at(p, p.current.to_u64(), p.t, track)
+    return old + (new - old) * w
 }
 
 /// Sample every track of the current animation into parallel arrays; returns
