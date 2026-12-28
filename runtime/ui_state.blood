@@ -161,6 +161,10 @@ fn uist_eligible(w: UiWorld, idx: u64, root_idx: u64) -> bool {
 /// Keyboard navigation keys (round 58): the minimal Godot-style focus cycle.
 pub const UIK_TAB: u64 = 0u64
 pub const UIK_SHIFT_TAB: u64 = 1u64
+/// Page scrolling keys (round 151): adjust the focused control's scroll
+/// offset by UISCROLL_PAGE_STEP, clamped at zero.
+pub const UIK_PAGE_UP: u64 = 2u64
+pub const UIK_PAGE_DOWN: u64 = 3u64
 
 /// Backward focus advance: previous visible control in insertion order,
 /// wrapping to the last visible one. Mirror of uist_focus_next.
@@ -193,9 +197,27 @@ pub fn uist_focus_prev(w: UiWorld, mut st: UiState) -> bool {
 
 /// Key-driven focus navigation: Tab advances, Shift+Tab retreats; unknown keys
 /// leave state untouched. Mirrors Godot's default Control focus cycle.
-pub fn uist_key_nav(w: UiWorld, mut st: UiState, key: u64) -> bool {
+pub fn uist_key_nav(mut w: UiWorld, mut st: UiState, key: u64) -> bool {
     if key == UIK_TAB { return uist_focus_next(w, mut st) }
     if key == UIK_SHIFT_TAB { return uist_focus_prev(w, mut st) }
+    // Keyboard scrolling (round 151): page keys move the focused control's
+    // scroll offset, clamped at zero; unknown focus refuses.
+    if key == UIK_PAGE_UP || key == UIK_PAGE_DOWN {
+        let fi = 0u64
+        let have_f = false
+        let i = 0u64
+        while i < w.controls.len() {
+            if w.controls[i].id == st.focused { have_f = true; fi = i }
+            i = i + 1u64
+        }
+        if !have_f { return false }
+        if fi < w.scrolls.len() {
+            let d = if key == UIK_PAGE_DOWN { UISCROLL_PAGE_STEP } else { -UISCROLL_PAGE_STEP }
+            let nv = w.scrolls[fi] + d
+            w.scrolls[fi] = if nv < 0.0f32 { 0.0f32 } else { nv }
+        }
+        return true
+    }
     return false
 }
 
