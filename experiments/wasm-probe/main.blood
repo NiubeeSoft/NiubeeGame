@@ -260,6 +260,243 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         blit_sum = blit_sum + bout[i].to_i64()
     }
 
-    say("wasm-probe: tick=${w.tick} px=${px} py=${py} collected=${collected} anim_tile=${cur} ecs_anim_tile=${ecs_tile} scene_ents=${scene_ents} scene_px=${scene_px} audio_n=${audio_n} audio_sample=${audio_sample} music_n=${music_n} music_sample=${music_sample} rng_acc=${racc} gen_plats=${gen_plats} gen_ents=${gen_ents} gen_sum=${gsum} replay_tick=${replay_tick} replay_x=${replay_x} path_len=${path_len} path_sum=${path_sum} ray_t=${ray_t} los_blocked=${los_blocked} part_spawned=${part_spawned} part_alive=${part_alive} part_sum=${part_sum} ff_sum=${ff_sum} pipe_x=${pipe_x} pipe_collected=${pipe_collected} pipe_part=${pipe_part} render_sum=${render_sum} cam_sum=${cam_sum} crender_sum=${crender_sum} shake_sum=${shake_sum} blit_sum=${blit_sum}\n")?
+    // --- Component library determinism (Godot-benchmark rounds 1-20): every
+    // new runtime module gets a folded checksum here so the native==wasm CI
+    // gate covers the whole developer API surface, not just the legacy core.
+    // Quaternion + Transform3D stack.
+    let cq = niubee.runtime.quat_from_axis_angle(niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32), 0.7f32)
+    let crv = niubee.runtime.quat_rotate(cq, niubee.runtime.v3(1.0f32, 2.0f32, 3.0f32))
+    let cb = niubee.runtime.basis_from_quat(cq)
+    let ctv = niubee.runtime.basis_xform(cb, niubee.runtime.v3(1.0f32, 0.0f32, 0.0f32))
+    let ctt = niubee.runtime.transform_from_trs(niubee.runtime.v3(1.0f32, 2.0f32, 3.0f32), cq)
+    let ctp = niubee.runtime.transform_xform_point(ctt, niubee.runtime.v3(0.5f32, 0.0f32, 0.0f32))
+    let comp_q = (crv.x * 1000.0f32).to_i64() * 100000000i64 + (crv.y * 1000.0f32).to_i64() * 100000i64 + (crv.z * 1000.0f32).to_i64() * 100i64 + (ctv.x * 1000.0f32).to_i64() + (ctp.x * 1000.0f32).to_i64()
+
+    // Time accumulator with a scale change mid-run.
+    let cst = niubee.runtime.time_new(1.0f32 / 60.0f32)
+    let mut_cst = cst
+    let c_ticks = 0u64
+    let ci = 0u64
+    while ci < 30u64 {
+        if ci == 15u64 { mut_cst.scale = 0.5f32 }
+        c_ticks = c_ticks + niubee.runtime.time_advance(mut mut_cst, 1.0f32 / 30.0f32)
+        ci = ci + 1u64
+    }
+    let comp_t = c_ticks.to_i64() * 100000i64 + (mut_cst.elapsed * 1000.0f32).to_i64()
+
+    // Input map: key + axis bindings queried with fixed sources.
+    let cim = niubee.runtime.im_new()
+    let _cib1 = niubee.runtime.im_bind(mut cim, 0u64, niubee.runtime.IM_B_KEY, 8u64, 0.0f32)
+    let _cib2 = niubee.runtime.im_bind(mut cim, 1u64, niubee.runtime.IM_B_PAD_AXIS, 0u64, 1.0f32)
+    niubee.runtime.im_set_deadzone(mut cim, 1u64, 0.2f32)
+    let cisrc = niubee.runtime.input_source_new()
+    cisrc.keys = 8u32
+    cisrc.pad_axes[0] = 0.9f32
+    let cidown = niubee.runtime.im_is_down(cim, 0u64, cisrc)
+    let ciaxis = niubee.runtime.im_axis(cim, 1u64, cisrc)
+    let comp_i = (if cidown { 1i64 } else { 0i64 }) * 100000i64 + (ciaxis * 1000.0f32).to_i64()
+
+    // Signal bus FIFO round-trip.
+    let csb = niubee.runtime.signal_bus_new()
+    let _cs1 = niubee.runtime.signal_emit(mut csb, 3u64, 1.0f32, 0.0f32, 0.0f32)
+    let _cs2 = niubee.runtime.signal_emit(mut csb, 5u64, 2.0f32, 0.0f32, 0.0f32)
+    let cpk = niubee.runtime.signal_peek(csb, 3u64)
+    let cpeek = 0i64
+    if cpk is .Some(ev) { cpeek = (ev.a * 100.0f32).to_i64() }
+    let cp1 = niubee.runtime.signal_pop(mut csb)
+    let cpop = 0i64
+    if cp1 is .Some(ev) { cpop = ev.id.to_i64() * 10i64 + (ev.a * 10.0f32).to_i64() }
+    let comp_s = cpeek * 1000i64 + cpop
+
+    // Lifecycle ordering over three frames.
+    let clc = niubee.runtime.lc_world_new()
+    let _cl1 = niubee.runtime.lc_add(mut clc, 1u64, niubee.runtime.LC_F_ALL)
+    let _cl2 = niubee.runtime.lc_add(mut clc, 2u64, niubee.runtime.LC_F_FIXED)
+    let cphase = 0i64
+    let cli = 0u64
+    while cli < 3u64 {
+        let calls = niubee.runtime.lc_fixed_step(mut clc)
+        let cj = 0u64
+        while cj < calls.len() {
+            cphase = cphase * 31i64 + calls[cj].phase.to_i64() + 1i64
+            cj = cj + 1u64
+        }
+        cli = cli + 1u64
+    }
+    let comp_l = cphase
+
+    // Node tree world transforms.
+    let cnt = niubee.runtime.nt_world_new()
+    let _cn1 = niubee.runtime.nt_add(mut cnt, 1u64, niubee.runtime.NT_NO_PARENT, niubee.runtime.transform_from_trs(niubee.runtime.v3(2.0f32, 0.0f32, 0.0f32), cq))
+    let _cn2 = niubee.runtime.nt_add(mut cnt, 2u64, 1i64, niubee.runtime.transform_from_trs(niubee.runtime.v3(0.0f32, 3.0f32, 0.0f32), niubee.runtime.quat_identity()))
+    let cnw = niubee.runtime.nt_world_transform(cnt, 2u64)
+    let cn_sum = 0i64
+    if cnw is .Some(t) {
+        cn_sum = (t.origin.x * 100.0f32).to_i64() * 10000i64 + (t.origin.y * 100.0f32).to_i64() * 100i64 + (t.origin.z * 100.0f32).to_i64()
+    }
+    let comp_n = cn_sum
+
+    // Scene instantiation + physics landing + save/restore continuation.
+    let cdoc = niubee.runtime.si_doc_new()
+    cdoc.statics.push(niubee.runtime.SiStatic { cx: 0.0f32, cy: -5.0f32, cz: 0.0f32, half: 5.0f32 })
+    let croot = niubee.runtime.SiNode { name: "root", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: niubee.runtime.LC_F_ALL, mesh: -1i64 }
+    cdoc.nodes.push(croot)
+    let ccrate = niubee.runtime.SiNode { name: "crate", parent: "root", px: 1.0f32, py: 4.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: true, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    cdoc.nodes.push(ccrate)
+    let cempty_meshes = Vec.new<niubee.runtime.Mesh>()
+    let ceng_opt = niubee.runtime.si_instantiate(cdoc, cempty_meshes, 1.0f32 / 60.0f32)
+    let comp_p = 0i64
+    let comp_g = 0i64
+    if ceng_opt is .Some(e0) {
+        let ce = e0
+        let cpi = 0u64
+        while cpi < 90u64 {
+            let _cr = niubee.runtime.me_frame(mut ce, 1.0f32 / 60.0f32)
+            cpi = cpi + 1u64
+        }
+        comp_p = (ce.phy.bodies[0].pos.x * 1000.0f32).to_i64() * 10000i64 + (ce.phy.bodies[0].pos.y * 1000.0f32).to_i64()
+        // Snapshot, restore, continue: the continuation must match a plain run.
+        let csnap = niubee.runtime.gs_capture(ce)
+        let crest_opt = niubee.runtime.gs_restore(csnap, cempty_meshes)
+        if crest_opt is .Some(re) {
+            let cri = 0u64
+            while cri < 30u64 {
+                let _rr = niubee.runtime.me_frame(mut re, 1.0f32 / 60.0f32)
+                cri = cri + 1u64
+            }
+            comp_g = (re.phy.bodies[0].pos.y * 1000.0f32).to_i64() * 10000i64 + re.frame_no.to_i64()
+        }
+    }
+
+    // Physics queries: ray distance + shape cast stop.
+    let cph = niubee.runtime.phy_world_new()
+    let _cps = niubee.runtime.phy_add_static(mut cph, niubee.runtime.AABB3 { min: niubee.runtime.v3(-2.0f32, 0.0f32, -2.0f32), max: niubee.runtime.v3(2.0f32, 0.5f32, 2.0f32) })
+    let cray = niubee.runtime.phy_ray_cast(cph, niubee.runtime.v3(0.0f32, 5.0f32, 0.0f32), niubee.runtime.v3(0.0f32, -1.0f32, 0.0f32), 50.0f32, false)
+    let cray_d = 0i64
+    if cray is .Some(r) { cray_d = (r.dist * 1000.0f32).to_i64() }
+    let ccast = niubee.runtime.phy_cast_shape(cph, niubee.runtime.v3(0.0f32, 2.0f32, 0.0f32), 0.5f32, niubee.runtime.v3(0.0f32, -5.0f32, 0.0f32), false)
+    let ccast_d = 0i64
+    if ccast is .Some(h) { ccast_d = (h.stop_center.y * 1000.0f32).to_i64() }
+    let comp_ph = cray_d * 100000i64 + ccast_d
+
+    // Nav agent detour around a wall.
+    let cnv = niubee.runtime.nav_world_new(8u64, 8u64)
+    let cwy = 1u64
+    while cwy < 6u64 {
+        niubee.runtime.nav_set_blocked(mut cnv.grid, 3u64, cwy, true)
+        cwy = cwy + 1u64
+    }
+    let _cnva = niubee.runtime.nav_add_agent(mut cnv, 1u64, 0u64, 3u64)
+    let _cnvt = niubee.runtime.nav_set_target(mut cnv, 1u64, 6u64, 3u64)
+    let cnn = 0u64
+    while cnn < 200u64 {
+        niubee.runtime.nav_step(mut cnv, 1u64, 3.0f32, 1.0f32 / 60.0f32)
+        cnn = cnn + 1u64
+    }
+    let comp_nav = (cnv.agents[0].px * 100.0f32).to_i64() * 1000i64 + (cnv.agents[0].py * 100.0f32).to_i64()
+
+    // Render plan vertex fold.
+    let cmesh = niubee.runtime.mesh_new()
+    let _cmv1 = niubee.runtime.mesh_add_vert(mut cmesh, niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    let _cmv2 = niubee.runtime.mesh_add_vert(mut cmesh, niubee.runtime.v3(1.0f32, 0.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    let _cmv3 = niubee.runtime.mesh_add_vert(mut cmesh, niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    let _cmi1 = niubee.runtime.mesh_add_idx(mut cmesh, 0u16)
+    let _cmi2 = niubee.runtime.mesh_add_idx(mut cmesh, 1u16)
+    let _cmi3 = niubee.runtime.mesh_add_idx(mut cmesh, 2u16)
+    let cmeshes = Vec.new<niubee.runtime.Mesh>()
+    cmeshes.push(cmesh)
+    let cscene = niubee.runtime.rscene_new(niubee.runtime.rcam_new(niubee.runtime.v3(0.0f32, 0.0f32, 5.0f32), niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32), 1.2f32, 1.6f32, 0.05f32, 64.0f32), niubee.runtime.RLight { dir: niubee.runtime.v3(0.3f32, 1.0f32, -0.2f32), ambient: 0.35f32 })
+    cscene.insts.push(niubee.runtime.RMeshInst { mesh: 0u64, t: niubee.runtime.transform_from_trs(niubee.runtime.v3(1.0f32, 2.0f32, 0.0f32), cq) })
+    let cplan = niubee.runtime.rscene_compile(cscene, cmeshes)
+    let crsum = 0i64
+    let cri2 = 0u64
+    while cri2 < cplan.verts.len() {
+        crsum = (crsum * 31i64 + (cplan.verts[cri2] * 100.0f32).to_i64()) % 1000000007i64
+        cri2 = cri2 + 1u64
+    }
+    let comp_r = crsum
+
+    // UI layout fold.
+    let cuw = niubee.runtime.ui_world_new(200.0f32, 300.0f32)
+    let _cu1 = niubee.runtime.ui_add(mut cuw, 1u64, niubee.runtime.UI_NO_PARENT, niubee.runtime.ui_anchor_full(), niubee.runtime.ui_off_zero())
+    let _cu2 = niubee.runtime.ui_add(mut cuw, 2u64, 1i64, niubee.runtime.ui_anchor_full(), niubee.runtime.ui_off_zero())
+    niubee.runtime.ui_set_want(mut cuw, 2u64, 0.0f32, 40.0f32)
+    niubee.runtime.ui_layout(mut cuw)
+    let cuspecs = Vec.new<niubee.runtime.UiContainerSpec>()
+    cuspecs.push(niubee.runtime.UiContainerSpec { owner: 1u64, mode: niubee.runtime.UIC_VBOX, separation: 10.0f32, margin: 0.0f32 })
+    niubee.runtime.ui_container_layout(mut cuw, cuspecs)
+    let comp_u = (cuw.controls[1].rect.y * 100.0f32).to_i64() * 1000i64 + (cuw.controls[1].rect.h * 100.0f32).to_i64()
+
+    // Audio playback fold.
+    let cau = niubee.runtime.aud_world_new(niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    let _cau1 = niubee.runtime.aud_add_player(mut cau, 1u64, niubee.runtime.v3(5.0f32, 0.0f32, 0.0f32), 0.7f32, 10.0f32, true)
+    let casamples = Vec.new<f32>()
+    let cai = 0u64
+    while cai < 10u64 {
+        casamples.push(0.1f32)
+        cai = cai + 1u64
+    }
+    let _cau2 = niubee.runtime.aud_set_stream(mut cau, 1u64, casamples.view_of())
+    let _cau3 = niubee.runtime.aud_play(mut cau, 1u64)
+    let caa = 0u64
+    while caa < 25u64 {
+        niubee.runtime.aud_step(mut cau, 0.07f32)
+        caa = caa + 1u64
+    }
+    let comp_a = (cau.players[0].playhead * 1000.0f32).to_i64() * 1000i64 + (niubee.runtime.aud_gain_at(cau, 1u64) * 1000.0f32).to_i64()
+
+    // Animation state machine flow.
+    let cam = niubee.runtime.asm_new(0u64)
+    let cframes = [0u64, 1u64, 2u64, 3u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let _cam1 = niubee.runtime.asm_add_state(mut cam, 0u64, niubee.runtime.anim_make(cframes, 4u64, 8.0f32, niubee.runtime.ANIM_LOOP))
+    let _cam2 = niubee.runtime.asm_add_state(mut cam, 1u64, niubee.runtime.anim_make(cframes, 4u64, 12.0f32, niubee.runtime.ANIM_LOOP))
+    let _cam3 = niubee.runtime.asm_add_transition(mut cam, 0u64, 1u64, niubee.runtime.ASC_PARAM_GT, 0u64, 0.5f32, 0u64)
+    let _cam4 = niubee.runtime.asm_add_transition(mut cam, 1u64, 0u64, niubee.runtime.ASC_PARAM_LT, 0u64, 0.5f32, 0u64)
+    niubee.runtime.asm_play(mut cam)
+    let cpar = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let cmi = 0u64
+    while cmi < 30u64 {
+        let _car = niubee.runtime.asm_step(mut cam, 1.0f32 / 60.0f32, cpar)
+        cmi = cmi + 1u64
+    }
+    let comp_m = cam.current.to_i64() * 100000i64 + cam.st.index.to_i64() * 1000i64 + (cam.st.t * 100.0f32).to_i64()
+
+    // Extras: timer + tween + groups + deferred.
+    let ctimer = niubee.runtime.timer_new(1u64, 0.1f32, true)
+    niubee.runtime.timer_start(mut ctimer)
+    let cfired = false
+    let cti = 0u64
+    while cti < 5u64 {
+        if niubee.runtime.timer_step(mut ctimer, 0.03f32) { cfired = true }
+        cti = cti + 1u64
+    }
+    let ctween = niubee.runtime.tween_new(0.0f32, 10.0f32, 1.0f32, niubee.runtime.TWEEN_LINEAR)
+    niubee.runtime.tween_step(mut ctween, 0.15f32)
+    niubee.runtime.tween_step(mut ctween, 0.15f32)
+    niubee.runtime.tween_step(mut ctween, 0.15f32)
+    niubee.runtime.tween_step(mut ctween, 0.15f32)
+    let cgrp = niubee.runtime.grp_new()
+    let cgid = niubee.runtime.grp_intern(mut cgrp, "workers")
+    let cgv = 0u64
+    if cgid is .Some(v) { cgv = v }
+    let _cgr1 = niubee.runtime.grp_add(mut cgrp, cgv, 7u64)
+    let cdefq = niubee.runtime.defq_new()
+    let _cdef1 = niubee.runtime.defq_schedule(mut cdefq, 7u64, 500u64, 2.5f32)
+    let cdefout = Vec.new<niubee.runtime.DeferredCall>()
+    let cndef = niubee.runtime.defq_drain(mut cdefq, mut cdefout)
+    let comp_e = (if cfired { 1i64 } else { 0i64 }) * 100000000i64 + (niubee.runtime.tween_value(ctween) * 1000.0f32).to_i64() * 1000i64 + cndef.to_i64() * 100i64 + cgv.to_i64()
+
+    // Resource cache semantics.
+    let cres = niubee.runtime.res_new()
+    let crh1 = niubee.runtime.res_load(mut cres, "a", niubee.runtime.RES_TEXTURE, [1u8, 2u8])
+    let crh2 = niubee.runtime.res_load(mut cres, "a", niubee.runtime.RES_TEXTURE, [9u8])
+    let crh3 = niubee.runtime.res_load(mut cres, "b", niubee.runtime.RES_MESH, [3u8])
+    let cr_h = 0i64
+    if crh1 is .Some(v) { cr_h = v.to_i64() }
+    if crh2 is .Some(v) { cr_h = cr_h + v.to_i64() * 10i64 }
+    if crh3 is .Some(v) { cr_h = cr_h + v.to_i64() * 100i64 }
+    let comp_res = cr_h * 10000i64 + cres.loads.to_i64() * 100i64 + cres.hits.to_i64()
+
+    say("wasm-probe: tick=${w.tick} px=${px} py=${py} collected=${collected} anim_tile=${cur} ecs_anim_tile=${ecs_tile} scene_ents=${scene_ents} scene_px=${scene_px} audio_n=${audio_n} audio_sample=${audio_sample} music_n=${music_n} music_sample=${music_sample} rng_acc=${racc} gen_plats=${gen_plats} gen_ents=${gen_ents} gen_sum=${gsum} replay_tick=${replay_tick} replay_x=${replay_x} path_len=${path_len} path_sum=${path_sum} ray_t=${ray_t} los_blocked=${los_blocked} part_spawned=${part_spawned} part_alive=${part_alive} part_sum=${part_sum} ff_sum=${ff_sum} pipe_x=${pipe_x} pipe_collected=${pipe_collected} pipe_part=${pipe_part} render_sum=${render_sum} cam_sum=${cam_sum} crender_sum=${crender_sum} shake_sum=${shake_sum} blit_sum=${blit_sum} comp_q=${comp_q} comp_t=${comp_t} comp_i=${comp_i} comp_s=${comp_s} comp_l=${comp_l} comp_n=${comp_n} comp_p=${comp_p} comp_g=${comp_g} comp_ph=${comp_ph} comp_nav=${comp_nav} comp_r=${comp_r} comp_u=${comp_u} comp_a=${comp_a} comp_m=${comp_m} comp_e=${comp_e} comp_res=${comp_res}\n")?
     0u8
 }
