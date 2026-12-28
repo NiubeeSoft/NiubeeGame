@@ -46,6 +46,11 @@ pub struct CbWorld {
     /// empty keeps legacy static-only behavior bit-for-bit.
     pub movers: Vec<AABB3>
     pub mover_vels: Vec<Vec3>
+    /// Fluid domain (round 159): surface height and buoyant acceleration per
+    /// unit of submersion (clamped to one cell). Below -1e8 the domain is
+    /// inactive and legacy motion is bit-for-bit unchanged.
+    pub fluid_y: f32 = -1.0e9f32
+    pub fluid_buoy: f32 = 0.0f32
 }
 
 pub fn cb_world_new() -> CbWorld {
@@ -241,6 +246,16 @@ pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32
     }
     // Vertical integration first (velocity drives the snap decision).
     cb.vel.y = cb.vel.y + gravity * dt
+    // Fluid buoyancy (round 159): submerged bodies get an upward acceleration
+    // proportional to submersion depth (clamped to one cell); inactive domain
+    // leaves legacy motion untouched.
+    if w.fluid_y > -1.0e8f32 && w.fluid_buoy > 0.0f32 {
+        let sub = w.fluid_y - cb.pos.y
+        if sub > 0.0f32 {
+            let s = if sub > 1.0f32 { 1.0f32 } else { sub }
+            cb.vel.y = cb.vel.y + w.fluid_buoy * s * dt
+        }
+    }
     // Horizontal probe + move, axis-separated for wall sliding.
     let max_tan = std.f32.tan(max_slope_rad)
     // Air control (round 97): wish displacement scales with air_control while
