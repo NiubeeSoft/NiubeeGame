@@ -436,6 +436,8 @@ int nh_present(void) {
     }
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
     wgpuSurfaceGetCurrentTexture(g_ctx.surface, &st);
+    fprintf(stderr, "nh-linux diag: present gotex status=%d tex=%p fmt=%d\n",
+            (int)st.status, (void *)st.texture, (int)g_surf_fmt);
     if ((st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
          st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) || st.texture == NULL) {
         return 1;
@@ -479,7 +481,7 @@ static void nh_gi_ensure(void) {
     td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc;
     g_ctx.stex = wgpuDeviceCreateTexture(g_ctx.device, &td);
     g_ctx.ltex = wgpuDeviceCreateTexture(g_ctx.device, &td);
-    if (g_ctx.stex == NULL || g_ctx.ltex == NULL) { g_gi_ready = 0; return; }
+    fprintf(stderr, "nh-linux diag: gi_ensure failed at stex/ltex\n"); if (g_ctx.stex == NULL || g_ctx.ltex == NULL) { g_gi_ready = 0; return; }
     g_ctx.stview = wgpuTextureCreateView(g_ctx.stex, NULL);
     g_ctx.ltview = wgpuTextureCreateView(g_ctx.ltex, NULL);
     WGPUBindGroupLayoutEntry ce[4];
@@ -499,14 +501,14 @@ static void nh_gi_ensure(void) {
     cpld.bindGroupLayouts = &g_ctx.cbgl;
     cpld.bindGroupLayoutCount = 1;
     g_ctx.cplayout = wgpuDeviceCreatePipelineLayout(g_ctx.device, &cpld);
-    if (g_ctx.cplayout == NULL) { g_gi_ready = 0; return; }
+    fprintf(stderr, "nh-linux diag: gi_ensure failed at cplayout\n"); if (g_ctx.cplayout == NULL) { g_gi_ready = 0; return; }
     WGPUShaderSourceWGSL cws = WGPU_SHADER_SOURCE_WGSL_INIT;
     cws.chain.sType = WGPUSType_ShaderSourceWGSL;
     cws.code = sv(kCompWgsl);
     WGPUShaderModuleDescriptor csmd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
     csmd.nextInChain = (WGPUChainedStruct *)&cws;
     WGPUShaderModule cmod = wgpuDeviceCreateShaderModule(g_ctx.device, &csmd);
-    if (cmod == NULL) { g_gi_ready = 0; return; }
+    fprintf(stderr, "nh-linux diag: gi_ensure failed at cmod\n"); if (cmod == NULL) { g_gi_ready = 0; return; }
     WGPUVertexAttribute ca[2];
     ca[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 0 };
     ca[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 8, .shaderLocation = 1 };
@@ -537,7 +539,7 @@ static void nh_gi_ensure(void) {
     crpd.fragment = &cfstate;
     crpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
     g_ctx.cpipeline = wgpuDeviceCreateRenderPipeline(g_ctx.device, &crpd);
-    if (g_ctx.cpipeline == NULL) { g_gi_ready = 0; return; }
+    fprintf(stderr, "nh-linux diag: gi_ensure failed at cpipeline\n"); if (g_ctx.cpipeline == NULL) { g_gi_ready = 0; return; }
     if (g_ctx.asamp == NULL) {
         WGPUSamplerDescriptor sdesc = WGPU_SAMPLER_DESCRIPTOR_INIT;
         sdesc.minFilter = WGPUFilterMode_Linear;
@@ -554,7 +556,7 @@ static void nh_gi_ensure(void) {
     abd.size = 16;
     abd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g_ctx.ambbuf = wgpuDeviceCreateBuffer(g_ctx.device, &abd);
-    if (g_ctx.ambbuf == NULL) { g_gi_ready = 0; return; }
+    fprintf(stderr, "nh-linux diag: gi_ensure failed at ambbuf\n"); if (g_ctx.ambbuf == NULL) { g_gi_ready = 0; return; }
     float au[4] = { 0.0f, 0.0f, g_ctx.gi_amb, 0.0f };
     wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.ambbuf, 0, au, 16);
     WGPUBindGroupEntry e3 = WGPU_BIND_GROUP_ENTRY_INIT;
@@ -622,6 +624,7 @@ int nh_upload_atlas(const uint8_t *px, uint32_t w, uint32_t h) {
 /// parity with the windowed hosts; the headless host always renders offscreen).
 int nh_draw_instances(const float *inst, uint64_t n, int offscreen) {
     (void)offscreen;
+    fprintf(stderr, "nh-linux diag: instances enter, stview=%p\n", (void *)g_ctx.stview);
     if (!g_ctx.ready || n == 0 || inst == NULL || g_ctx.ipipe == NULL || g_ctx.ubg == NULL) return 1;
     nh_gi_ensure();
     uint64_t bytes = n * NH_INST_FLOATS * sizeof(float);
@@ -661,6 +664,7 @@ int nh_draw_instances(const float *inst, uint64_t n, int offscreen) {
 
 /// Additive light-glow pass into the light target (verbatim structure).
 int nh_draw_lights(const float *inst, uint64_t n) {
+    fprintf(stderr, "nh-linux diag: lights enter, ltview=%p\n", (void *)g_ctx.ltview);
     if (!g_ctx.ready || n == 0 || inst == NULL || g_ctx.lpipe == NULL || g_ctx.ubg == NULL) return 1;
     nh_gi_ensure();
     uint64_t bytes = n * NH_INST_FLOATS * sizeof(float);
