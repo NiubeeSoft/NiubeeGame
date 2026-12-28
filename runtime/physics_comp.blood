@@ -37,6 +37,9 @@ pub const PHY_MAX_STATICS: u64 = 128u64
     /// velocity damps by friction*dt per step (Godot physics-material friction
     /// parity); zero keeps legacy frictionless sliding.
     pub friction: f32 = 0.0f32
+    /// Restitution coefficient (old round 276): blocked velocity axes reflect
+    /// at -v*restitution instead of zeroing; 0 keeps legacy dead stops.
+    pub restitution: f32 = 0.0f32
 }
 
 @derive(Copy) pub struct PhyHit {
@@ -123,19 +126,21 @@ pub fn phy_step(mut w: PhyWorld, dt: f32, gravity: Vec3) {
             // Blocked from below while falling => grounded; kill vertical speed.
             if delta.y < 0.0f32 && r.min.y > expect_min_y {
                 b.grounded = true
-                b.vel.y = 0.0f32
+                // Restitution (old round 276): reflect the impact speed when
+                // configured, otherwise the legacy dead stop.
+                if b.restitution > 0.0f32 { b.vel.y = -b.vel.y * b.restitution } else { b.vel.y = 0.0f32 }
             }
             // Blocked along X/Z: zero that axis (exact stop, no bounce).
             if delta.x != 0.0f32 {
                 let expect_min_x = box0.min.x + delta.x
                 if r.min.x > expect_min_x || r.max.x < box0.max.x + delta.x {
-                    b.vel.x = 0.0f32
+                    if b.restitution > 0.0f32 { b.vel.x = -b.vel.x * b.restitution } else { b.vel.x = 0.0f32 }
                 }
             }
             if delta.z != 0.0f32 {
                 let expect_min_z = box0.min.z + delta.z
                 if r.min.z > expect_min_z || r.max.z < box0.max.z + delta.z {
-                    b.vel.z = 0.0f32
+                    if b.restitution > 0.0f32 { b.vel.z = -b.vel.z * b.restitution } else { b.vel.z = 0.0f32 }
                 }
             }
             // Ground friction (old round 217): grounded bodies damp horizontal
