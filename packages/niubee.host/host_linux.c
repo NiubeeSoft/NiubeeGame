@@ -292,6 +292,8 @@ static int nh_core_init(int w, int h) {
     lrpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
     g_ctx.lpipe = wgpuDeviceCreateRenderPipeline(g_ctx.device, &lrpd);
     if (g_ctx.lpipe == NULL) return 0;
+    g_ctx.ow = w;
+    g_ctx.oh = h;
     return 1;
 }
 
@@ -481,7 +483,11 @@ static void nh_gi_ensure(void) {
     td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc;
     g_ctx.stex = wgpuDeviceCreateTexture(g_ctx.device, &td);
     g_ctx.ltex = wgpuDeviceCreateTexture(g_ctx.device, &td);
-    fprintf(stderr, "nh-linux diag: gi_ensure failed at stex/ltex\n"); if (g_ctx.stex == NULL || g_ctx.ltex == NULL) { g_gi_ready = 0; return; }
+    if (g_ctx.stex == NULL || g_ctx.ltex == NULL) {
+        fprintf(stderr, "nh-linux diag: gi_ensure failed at stex/ltex\n");
+        g_gi_ready = 0;
+        return;
+    }
     g_ctx.stview = wgpuTextureCreateView(g_ctx.stex, NULL);
     g_ctx.ltview = wgpuTextureCreateView(g_ctx.ltex, NULL);
     WGPUBindGroupLayoutEntry ce[4];
