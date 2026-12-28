@@ -155,3 +155,53 @@ test "mini engine: spring joints settle inside the frame loop" {
     let ok = (err < 0.05f32) && (-err < 0.05f32)
     assert ok
 }
+
+test "mini engine: character bodies fall, land and walk inside the loop" {
+    let e = me_new(1.0f32 / 60.0f32)
+    // Ground slab via the physics statics (characters collide with them).
+    assert phy_add_static(mut e.phy, AABB3 { min: v3(-20.0f32, -2.0f32, -20.0f32), max: v3(20.0f32, 0.0f32, 20.0f32) })
+    assert me_add_char(mut e, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.4f32, 1.6f32)
+    let i = 0u64
+    while i < 300u64 && !e.chars[0].grounded {
+        let _r = me_frame(mut e, 1.0f32 / 60.0f32)
+        i = i + 1u64
+    }
+    assert e.chars[0].grounded
+    let dy = e.chars[0].pos.y - 0.0f32
+    let ok = (dy < 0.05f32) && (-dy < 0.05f32)
+    assert ok
+    // Walk right with wish input.
+    e.chars[0].wish = v3(4.0f32, 0.0f32, 0.0f32)
+    let x0 = e.chars[0].pos.x
+    let j = 0u64
+    while j < 60u64 {
+        let _r = me_frame(mut e, 1.0f32 / 60.0f32)
+        j = j + 1u64
+    }
+    let moved = e.chars[0].pos.x - x0
+    let ok2 = (moved > 3.0f32) && (moved < 5.0f32)
+    assert ok2
+}
+
+fn mec_build_demo() -> MiniEngine {
+        let e = me_new(1.0f32 / 60.0f32)
+        assert phy_add_static(mut e.phy, AABB3 { min: v3(-20.0f32, -2.0f32, -20.0f32), max: v3(20.0f32, 0.0f32, 20.0f32) })
+        assert me_add_char(mut e, 1u64, v3(1.0f32, 3.0f32, 0.0f32), 0.4f32, 1.6f32)
+    e.chars[0].wish = v3(2.0f32, 0.0f32, 1.0f32)
+    return e
+}
+
+test "mini engine: character stepping is deterministic" {
+    let a = mec_build_demo()
+    let b = mec_build_demo()
+    let i = 0u64
+    while i < 200u64 {
+        let _ra = me_frame(mut a, 1.0f32 / 60.0f32)
+        let _rb = me_frame(mut b, 1.0f32 / 60.0f32)
+        i = i + 1u64
+    }
+    assert a.chars[0].pos.x == b.chars[0].pos.x
+    assert a.chars[0].pos.y == b.chars[0].pos.y
+    assert a.chars[0].pos.z == b.chars[0].pos.z
+    assert a.chars[0].grounded == b.chars[0].grounded
+}

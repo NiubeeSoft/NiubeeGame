@@ -35,6 +35,8 @@ pub struct MiniEngine {
     pub frame_no: u64
     /// Joint constraints applied after each physics step (round 50).
     pub joints: JointSet
+    /// Character bodies stepped inside the fixed-step loop (round 69).
+    pub chars: Vec<MeCharState>
 }
 
 pub struct MeReport {
@@ -45,6 +47,32 @@ pub struct MeReport {
     pub plan: RPlan
 }
 
+/// A character body living inside the engine (round 69): feet-anchored capsule
+/// approximated as an AABB, stepped by char_step against the engine's static
+/// geometry each fixed tick. `wish` is the game's per-frame movement intent.
+@derive(Copy) pub struct MeCharState {
+    pub id: u64
+    pub pos: Vec3
+    pub vel: Vec3
+    pub half: f32
+    pub height: f32
+    pub grounded: bool
+    pub on_slope: bool
+    pub wish: Vec3
+}
+
+/// Register a character body. Refused on capacity or duplicate id.
+pub fn me_add_char(mut e: MiniEngine, id: u64, pos: Vec3, half: f32, height: f32) -> bool {
+    if e.chars.len() >= 16u64 { return false }
+    let i = 0u64
+    while i < e.chars.len() {
+        if e.chars[i].id == id { return false }
+        i = i + 1u64
+    }
+    e.chars.push(MeCharState { id: id, pos: pos, vel: v3(0.0f32, 0.0f32, 0.0f32), half: half, height: height, grounded: false, on_slope: false, wish: v3(0.0f32, 0.0f32, 0.0f32) })
+    return true
+}
+
 pub fn me_new(fixed_dt: f32) -> MiniEngine {
     MiniEngine {
         t: time_new(fixed_dt),
@@ -52,6 +80,7 @@ pub fn me_new(fixed_dt: f32) -> MiniEngine {
         nt: nt_world_new(),
         phy: phy_world_new(),
         joints: pj_new(),
+        chars: Vec.new<MeCharState>(),
         doc: ps_new(),
         meshes: Vec.new<Mesh>(),
         binds: Vec.new<MeBind>(),
@@ -130,6 +159,27 @@ pub fn me_frame(mut e: MiniEngine, real_dt: f32) -> MeReport {
         // dynamics (round 62) follow the rigid projection pass.
         pj_apply(mut e.phy, e.joints)
         pj_apply_spring(mut e.phy, e.joints, dt)
+        // Character bodies ride the same cadence (round 69): their collision
+        // world is rebuilt from the engine's statics each tick (documented
+        // simplicity over caching; worlds are small).
+        let cw = cb_world_new()
+        let si = 0u64
+        while si < e.phy.statics.len() {
+            cb_add_static(mut cw, e.phy.statics[si])
+            si = si + 1u64
+        }
+        let ci = 0u64
+        while ci < e.chars.len() {
+            let st = e.chars[ci]
+            let cb = char_new(st.pos.x, st.pos.y, st.pos.z, st.half, st.height)
+            cb.vel = st.vel
+            char_step(cw, mut cb, st.wish, e.gravity.y, dt, 0.7853981f32, 0.3f32)
+            e.chars[ci].pos = cb.pos
+            e.chars[ci].vel = cb.vel
+            e.chars[ci].grounded = cb.grounded
+            e.chars[ci].on_slope = cb.on_slope
+            ci = ci + 1u64
+        }
         i = i + 1u64
     }
     let hits = phy_trigger_hits(e.phy)
