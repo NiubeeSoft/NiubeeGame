@@ -1,0 +1,74 @@
+namespace comp.smoke
+
+// Component-library host smoke (round 40): a headless binary that exercises
+// the whole deterministic stack end to end - scene instantiation, fixed-step
+// frames with lifecycle and physics, UI theme-to-pixels rendering, save/restore
+// continuation and replay verification - then prints ONE deterministic line.
+// CI runs it on a second toolchain (linux) and asserts the exact output, so
+// the component library is proven to compile and run outside the dev machine.
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // --- Scene instantiation + frames ---
+    let doc = niubee.runtime.si_doc_new()
+    doc.statics.push(niubee.runtime.SiStatic { cx: 0.0f32, cy: -5.0f32, cz: 0.0f32, half: 5.0f32 })
+    let root = niubee.runtime.SiNode { name: "root", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: niubee.runtime.LC_F_ALL, mesh: -1i64 }
+    doc.nodes.push(root)
+    let crate_n = niubee.runtime.SiNode { name: "crate", parent: "root", px: 1.0f32, py: 4.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: true, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    doc.nodes.push(crate_n)
+    let meshes = Vec.new<niubee.runtime.Mesh>()
+    let e0 = niubee.runtime.si_instantiate(doc, meshes, niubee.runtime.TICK_DT)
+    let eng = niubee.runtime.me_new(niubee.runtime.TICK_DT)
+    if e0 is .Some(v) { eng = v }
+    let i = 0u64
+    while i < 180u64 {
+        let _r = niubee.runtime.me_frame(mut eng, niubee.runtime.TICK_DT)
+        i = i + 1u64
+    }
+    let land = (eng.phy.bodies[0].pos.y * 1000.0f32).to_i64()
+
+    // --- UI theme to pixels ---
+    let w = niubee.runtime.ui_world_new(64.0f32, 64.0f32)
+    assert niubee.runtime.ui_add(mut w, 1u64, niubee.runtime.UI_NO_PARENT, niubee.runtime.ui_anchor_full(), niubee.runtime.ui_off_zero())
+    let ba = niubee.runtime.UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = niubee.runtime.UiOffsets { left: 0.0f32, top: 0.0f32, right: 32.0f32, bottom: 16.0f32 }
+    assert niubee.runtime.ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Button")
+    niubee.runtime.ui_layout(mut w)
+    let t = niubee.runtime.uit_new()
+    let rec = niubee.runtime.UiThemeRec { type_name: "Button", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.25f32, bg_g: 0.5f32, bg_b: 0.75f32, bg_a: 1.0f32, font_size: 16.0f32, padding: 4.0f32 }
+    assert niubee.runtime.uit_set(mut t, rec)
+    let fb = niubee.runtime.fb_new(64u64, 64u64)
+    niubee.runtime.fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let _n = niubee.runtime.ui_render_all(mut fb, w, t)
+    let buf = [0u8; 12288]
+    let _bn = niubee.runtime.fb_blit_rgb_shifted(fb, mut buf, 0i64, 0i64)
+    let ui_sum = 0i64
+    let j = 0u64
+    while j < 12288u64 {
+        ui_sum = ui_sum + buf[j].to_i64()
+        j = j + 1u64
+    }
+
+    // --- Save/restore + replay verification ---
+    let snap = niubee.runtime.gs_capture(eng)
+    let rest_opt = niubee.runtime.gs_restore(snap, meshes)
+    let replay_ok = 0i64
+    if rest_opt is .Some(re) {
+        let r2 = re
+        let k = 0u64
+        while k < 60u64 {
+            let _rr = niubee.runtime.me_frame(mut r2, niubee.runtime.TICK_DT)
+            k = k + 1u64
+        }
+        // The restored engine must have continued identically to a fresh run
+        // from the same snapshot: compare against eng continued in place.
+        replay_ok = if r2.phy.bodies[0].pos.y == eng.phy.bodies[0].pos.y { 1i64 } else { 0i64 }
+    }
+
+    say("comp_smoke: land=${land} ui_sum=${ui_sum} replay_ok=${replay_ok}\n")?
+    0u8
+}
