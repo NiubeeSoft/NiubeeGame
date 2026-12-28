@@ -42,9 +42,19 @@ pub const UIT_DEFAULT_PADDING: f32 = 4.0f32
     pub focus_b: f32 = 0.0f32
 }
 
+/// Type alias (round 63): `child` resolves to `parent`'s record when it has
+/// none of its own - a bounded, deterministic stand-in for Godot's per-field
+/// theme fallback (alias-only when the child lacks a direct record; cycles are
+/// refused at registration and guarded at lookup).
+@derive(std.Json) pub struct UiAlias {
+    pub child: str
+    pub parent: str
+}
+
 @derive(std.Json) pub struct UiTheme {
     pub version: u64 = 1u64
     pub recs: Vec<UiThemeRec>
+    pub aliases: Vec<UiAlias>
 }
 
 /// Resolved presentation values for one control type.
@@ -62,7 +72,39 @@ pub const UIT_DEFAULT_PADDING: f32 = 4.0f32
 }
 
 pub fn uit_new() -> UiTheme {
-    UiTheme { version: 1u64, recs: Vec.new<UiThemeRec>() }
+    UiTheme { version: 1u64, recs: Vec.new<UiThemeRec>(), aliases: Vec.new<UiAlias>() }
+}
+
+/// Register a type alias. Refused on capacity, duplicate child, or a cycle
+/// (child already an ancestor via existing aliases).
+pub fn uit_alias(mut t: UiTheme, move child: str, move parent: str) -> bool {
+    if t.aliases.len() >= 16u64 { return false }
+    let i = 0u64
+    while i < t.aliases.len() {
+        if t.aliases[i].child == child { return false }
+        i = i + 1u64
+    }
+    // Cycle guard: walk parent chain from `parent`; reaching `child` loops.
+    let cur = parent.clone()
+    let guard = 0u64
+    let cyclic = false
+    loop {
+        if cur == child { cyclic = true; break }
+        guard = guard + 1u64
+        if guard > 16u64 { cyclic = true; break }
+        let found = false
+        let next = ""
+        let j = 0u64
+        while j < t.aliases.len() {
+            if t.aliases[j].child == cur { found = true; next = t.aliases[j].parent.clone() }
+            j = j + 1u64
+        }
+        if !found { break }
+        cur = next
+    }
+    if cyclic { return false }
+    t.aliases.push(UiAlias { child: child, parent: parent })
+    return true
 }
 
 /// Insert or REPLACE the record for a type name (last write wins, matching
@@ -117,7 +159,24 @@ pub fn uit_look_state(t: UiTheme, type_name: str, hovered: bool, focused: bool) 
 /// otherwise the built-in default (white text, transparent background,
 /// 16px font, 4px padding).
 pub fn uit_look(t: UiTheme, type_name: str) -> UiLook {
-    let found = uit_find(t, type_name)
+    // Resolve through the alias chain first (round 63): nearest record wins,
+    // aliases only apply while the current name has no direct record.
+    let resolved = type_name.clone()
+    let guard = 0u64
+    loop {
+        if uit_find(t, resolved) is .Some(_) { break }
+        let aliased = false
+        let next = ""
+        let i = 0u64
+        while i < t.aliases.len() {
+            if t.aliases[i].child == resolved { aliased = true; next = t.aliases[i].parent.clone() }
+            i = i + 1u64
+        }
+        guard = guard + 1u64
+        if !aliased || guard > 16u64 { break }
+        resolved = next
+    }
+    let found = uit_find(t, resolved)
     if found is .Some(v) {
         let r = t.recs[v]
         return UiLook { fg_r: r.fg_r, fg_g: r.fg_g, fg_b: r.fg_b, fg_a: r.fg_a, bg_r: r.bg_r, bg_g: r.bg_g, bg_b: r.bg_b, bg_a: r.bg_a, font_size: r.font_size, padding: r.padding }

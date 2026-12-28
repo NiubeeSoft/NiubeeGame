@@ -79,3 +79,40 @@ test "ui theme: capacity guard and lookup determinism" {
     let b = uit_look(t, "t3")
     assert a.fg_r == b.fg_r && a.font_size == b.font_size && a.padding == b.padding
 }
+
+test "ui theme alias: fallback chain resolves through missing records" {
+    let t = uit_new()
+    let base = UiThemeRec { type_name: "Interactable", fg_r: 0.1f32, fg_g: 0.2f32, fg_b: 0.3f32, fg_a: 1.0f32, bg_r: 0.4f32, bg_g: 0.5f32, bg_b: 0.6f32, bg_a: 1.0f32, font_size: 18.0f32, padding: 5.0f32 }
+    assert uit_set(mut t, base)
+    // Button has no record of its own: aliases to Interactable.
+    assert uit_alias(mut t, "Button".clone(), "Interactable".clone())
+    let look = uit_look(t, "Button")
+    assert uit_close(look.fg_r, 0.1f32, 1.0e-6)
+    assert uit_close(look.bg_g, 0.5f32, 1.0e-6)
+    assert uit_close(look.font_size, 18.0f32, 1.0e-6)
+    // A direct Button record overrides the alias.
+    let btn = UiThemeRec { type_name: "Button", fg_r: 0.9f32, fg_g: 0.9f32, fg_b: 0.9f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: 12.0f32, padding: 1.0f32 }
+    assert uit_set(mut t, btn)
+    let look2 = uit_look(t, "Button")
+    assert uit_close(look2.fg_r, 0.9f32, 1.0e-6)
+    assert uit_close(look2.font_size, 12.0f32, 1.0e-6)
+}
+
+test "ui theme alias: chains, cycles and guards" {
+    let t = uit_new()
+    // Chain A -> B -> C with a record only on C.
+    assert uit_alias(mut t, "A".clone(), "B".clone())
+    assert uit_alias(mut t, "B".clone(), "C".clone())
+    let rec = UiThemeRec { type_name: "C", fg_r: 0.5f32, fg_g: 0.5f32, fg_b: 0.5f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: 16.0f32, padding: 4.0f32 }
+    assert uit_set(mut t, rec)
+    let look = uit_look(t, "A")
+    assert uit_close(look.fg_r, 0.5f32, 1.0e-6)
+    // Cycles refused at registration.
+    assert uit_alias(mut t, "X".clone(), "Y".clone())
+    assert !uit_alias(mut t, "Y".clone(), "X".clone())
+    // Duplicate child refused.
+    assert !uit_alias(mut t, "A".clone(), "Z".clone())
+    // Unknown type still falls back to defaults.
+    let dflt = uit_look(t, "Unknown")
+    assert uit_close(dflt.font_size, 16.0f32, 1.0e-6)
+}
