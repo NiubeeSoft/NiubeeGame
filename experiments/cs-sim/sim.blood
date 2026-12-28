@@ -1,0 +1,301 @@
+namespace cs.sim
+
+// Pure simulation core for the CS-like slice: one fixed-step tick of player
+// movement/jump, hitscan fire, bot AI and round bookkeeping. No host, no
+// rendering, no globals - input arrives as an InputSample, output is a new
+// GameState. This is what makes "move / jump / shoot" verifiable by unit
+// tests instead of "looks like it works on screen".
+
+const DT: f32 = 0.0166667f32
+const EYE_H: f32 = 1.6f32
+const SPEED: f32 = 4.0f32
+const GRAV: f32 = -18.0f32
+const JUMP_V: f32 = 6.5f32
+const PLAYER_HALF: f32 = 0.35f32
+const BOT_HALF: f32 = 0.45f32
+const FIRE_CD: f32 = 0.15f32
+const BOT_CD: f32 = 1.2f32
+const BOT_DMG: i32 = 12
+const SHOT_DMG: i32 = 34
+const LOS_RANGE: f32 = 16.0f32
+const ATTACK_RANGE: f32 = 11.0f32
+
+// Key bits mirror the host contract (nh_keys).
+const K_LEFT: u32 = 1u32 << 0
+const K_RIGHT: u32 = 1u32 << 1
+const K_JUMP: u32 = 1u32 << 2
+const K_FWD: u32 = 1u32 << 3
+const K_BACK: u32 = 1u32 << 4
+const K_SL: u32 = 1u32 << 5
+const K_SR: u32 = 1u32 << 6
+const M_L: u32 = 1u32 << 0
+
+struct Bot {
+    pub px: f32
+    pub pz: f32
+    pub hp: i32
+    pub alive: bool
+    pub cd: f32
+    pub wx: f32
+    pub wz: f32
+    pub wt: f32
+}
+
+struct Rng { pub s: u64 }
+
+struct InputSample {
+    pub keys: u32
+    pub btns: u32
+    pub mdx: f32
+    pub mdy: f32
+}
+
+struct GameState {
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub vy: f32
+    pub yaw: f32
+    pub pitch: f32
+    pub hp: i32
+    pub ammo: i32
+    pub reserve: i32
+    pub kills: i32
+    pub rounds: i32
+    pub dead_t: f32
+    pub round_t: f32
+    pub fire_cd: f32
+    pub prev_fire: bool
+    pub rng_s: u64
+    pub bots: Vec<Bot>
+}
+
+fn rng_step(r: Rng) -> (u64, Rng) {
+    let x0 = r.s
+    let x1 = x0 ^ (x0 << 13u64)
+    let x2 = x1 ^ (x1 >> 7u64)
+    let x3 = x2 ^ (x2 << 17u64)
+    let out = r
+    out.s = x3
+    (x3, out)
+}
+
+fn rng_f01(s: u64) -> (f32, u64) {
+    let (v, nr) = rng_step(Rng { s: s })
+    ((v >> 11u64).to_f32() / 9007199254740992.0f32, nr.s)
+}
+
+/// Level layout: static collision boxes + crate centers (render mirrors these).
+pub fn level_statics() -> Vec<niubee.runtime.AABB3> {
+    let st = Vec.new<niubee.runtime.AABB3>()
+    st.push(niubee.runtime.AABB3 {
+        min: niubee.runtime.v3(-12.0f32, -0.2f32, -12.0f32),
+        max: niubee.runtime.v3(12.0f32, 0.0f32, 12.0f32),
+    })
+    st.push(niubee.runtime.AABB3 { min: niubee.runtime.v3(-12.5f32, 0.0f32, -12.5f32), max: niubee.runtime.v3(12.5f32, 3.0f32, -11.5f32) })
+    st.push(niubee.runtime.AABB3 { min: niubee.runtime.v3(-12.5f32, 0.0f32, 11.5f32), max: niubee.runtime.v3(12.5f32, 3.0f32, 12.5f32) })
+    st.push(niubee.runtime.AABB3 { min: niubee.runtime.v3(11.5f32, 0.0f32, -12.5f32), max: niubee.runtime.v3(12.5f32, 3.0f32, 12.5f32) })
+    st.push(niubee.runtime.AABB3 { min: niubee.runtime.v3(-12.5f32, 0.0f32, -12.5f32), max: niubee.runtime.v3(-11.5f32, 3.0f32, 12.5f32) })
+    let cp = level_crates()
+    let i = 0u64
+    while i < cp.len() {
+        st.push(niubee.runtime.aabb3_from_center(niubee.runtime.v3(cp[i][0], 0.6f32, cp[i][1]), 0.6f32))
+        i = i + 1u64
+    }
+    return st
+}
+
+pub fn level_crates() -> [[f32; 2]; 3] {
+    return [[-4.0f32, -3.0f32], [5.0f32, 2.0f32], [0.0f32, 6.0f32]]
+}
+
+pub fn game_new() -> GameState {
+    let mut_bots = Vec.new<Bot>()
+    let bi = 0u64
+    while bi < 3u64 {
+        mut_bots.push(Bot { px: -6.0f32 + bi.to_f32() * 6.0f32, pz: -6.0f32, hp: 100, alive: true, cd: 0.0f32, wx: 0.0f32, wz: 0.0f32, wt: 0.0f32 })
+        bi = bi + 1u64
+    }
+    return GameState {
+        px: 0.0f32, py: 0.0f32, pz: 8.0f32, vy: 0.0f32,
+        yaw: 0.0f32, pitch: 0.0f32,
+        hp: 100, ammo: 30, reserve: 90, kills: 0, rounds: 0,
+        dead_t: 0.0f32, round_t: 0.0f32, fire_cd: 0.0f32, prev_fire: false,
+        rng_s: 0x9E3779B97F4A7C15u64,
+        bots: mut_bots,
+    }
+}
+
+/// One fixed-step tick. `statics` from level_statics(). Pure: same (state,
+/// input) always yields the same new state.
+pub fn sim_step(move g: GameState, inp: InputSample, statics: Vec<niubee.runtime.AABB3>) -> GameState {
+    let n = g
+    // Mouse look.
+    n.yaw = n.yaw + inp.mdx * 0.0035f32
+    n.pitch = n.pitch - inp.mdy * 0.0035f32
+    if n.pitch > 1.48f32 { n.pitch = 1.48f32 }
+    if n.pitch < -1.48f32 { n.pitch = -1.48f32 }
+    let dt = DT
+    if n.dead_t <= 0.0f32 {
+        // Movement in yaw space.
+        let mf = if (inp.keys & K_FWD) != 0u32 { 1.0f32 } else { 0.0f32 } - (if (inp.keys & K_BACK) != 0u32 { 1.0f32 } else { 0.0f32 })
+        let ms = if (inp.keys & K_SR) != 0u32 { 1.0f32 } else { 0.0f32 } - (if (inp.keys & K_SL) != 0u32 { 1.0f32 } else { 0.0f32 })
+        let s_y = std.f32.sin(n.yaw)
+        let c_y = std.f32.cos(n.yaw)
+        let vx = (-s_y * mf) + (c_y * ms)
+        let vz = (-c_y * mf) + (-s_y * ms)
+        let vl = std.f32.sqrt(vx * vx + vz * vz)
+        let nvx = if vl > 0.001f32 { vx / vl * SPEED } else { 0.0f32 }
+        let nvz = if vl > 0.001f32 { vz / vl * SPEED } else { 0.0f32 }
+        n.vy = n.vy + GRAV * dt
+        if (inp.keys & K_JUMP) != 0u32 && n.py <= 0.001f32 { n.vy = JUMP_V }
+        // Foot-aligned box: min.y IS the foot height so the landing clamp and
+        // move_resolve agree (a centered half-extent box offsets the foot by
+        // half and makes the clamp never fire - runaway position bug).
+        let box0 = niubee.runtime.AABB3 {
+            min: niubee.runtime.v3(n.px - PLAYER_HALF, n.py, n.pz - PLAYER_HALF),
+            max: niubee.runtime.v3(n.px + PLAYER_HALF, n.py + 1.8f32, n.pz + PLAYER_HALF),
+        }
+        let moved = niubee.runtime.aabb3_move_resolve(box0, niubee.runtime.v3(nvx * dt, n.vy * dt, nvz * dt), statics)
+        n.px = (moved.min.x + moved.max.x) * 0.5f32
+        n.pz = (moved.min.z + moved.max.z) * 0.5f32
+        n.py = moved.min.y
+        if n.vy < 0.0f32 && n.py <= 0.001f32 { n.vy = 0.0f32; n.py = 0.0f32 }
+        // Hitscan fire on mouse-left edge.
+        n.fire_cd = n.fire_cd - dt
+        let fire_now = (inp.btns & M_L) != 0u32
+        if fire_now && !n.prev_fire && n.fire_cd <= 0.0f32 && n.ammo > 0 {
+            n.ammo = n.ammo - 1
+            n.fire_cd = FIRE_CD
+            let ex = n.px
+            let ey = n.py + EYE_H
+            let ez = n.pz
+            let cp = std.f32.cos(n.pitch)
+            let sp = std.f32.sin(n.pitch)
+            let rdx = -std.f32.sin(n.yaw) * cp
+            let rdy = sp
+            let rdz = -std.f32.cos(n.yaw) * cp
+            let best_t = 60.0f32
+            let hit_bot = -1i32
+            let bii = 0u64
+            while bii < n.bots.len() {
+                let b = n.bots[bii]
+                if b.alive {
+                    let bb = niubee.runtime.AABB3 {
+                        min: niubee.runtime.v3(b.px - BOT_HALF, 0.0f32, b.pz - BOT_HALF),
+                        max: niubee.runtime.v3(b.px + BOT_HALF, 0.9f32, b.pz + BOT_HALF),
+                    }
+                    let h = niubee.runtime.ray3_aabb(niubee.runtime.v3(ex, ey, ez), niubee.runtime.v3(rdx, rdy, rdz), bb)
+                    if h is .Some(t) && t < best_t {
+                        best_t = t
+                        hit_bot = bii.to_i32()
+                    }
+                }
+                bii = bii + 1u64
+            }
+            if hit_bot >= 0 {
+                let b = n.bots[hit_bot.to_u64()]
+                let nhp = b.hp - SHOT_DMG
+                let nb = Bot { px: b.px, pz: b.pz, hp: nhp, alive: nhp > 0, cd: b.cd, wx: b.wx, wz: b.wz, wt: b.wt }
+                n.bots[hit_bot.to_u64()] = nb
+                if nhp <= 0 { n.kills = n.kills + 1 }
+            }
+        }
+        n.prev_fire = fire_now
+    } else {
+        n.dead_t = n.dead_t - dt
+        if n.dead_t <= 0.0f32 {
+            n.px = 0.0f32; n.pz = 8.0f32; n.py = 0.0f32; n.vy = 0.0f32
+            n.hp = 100; n.ammo = 30; n.reserve = 90
+        }
+    }
+    // Bots: LOS-gated chase/attack, else wander.
+    let bii = 0u64
+    while bii < n.bots.len() {
+        let b = n.bots[bii]
+        if b.alive && n.dead_t <= 0.0f32 {
+            let ddx = n.px - b.px
+            let ddz = n.pz - b.pz
+            let dist = std.f32.sqrt(ddx * ddx + ddz * ddz)
+            let los = true
+            let li = 0u64
+            while li < statics.len() && los {
+                let s = statics[li]
+                let h = niubee.runtime.ray3_aabb(niubee.runtime.v3(b.px, 1.4f32, b.pz), niubee.runtime.v3(ddx / (dist + 0.001f32), 0.0f32, ddz / (dist + 0.001f32)), s)
+                if h is .Some(t) && t < dist - 0.6f32 { los = false }
+                li = li + 1u64
+            }
+            let nb = b
+            if los && dist < LOS_RANGE {
+                let ux = ddx / (dist + 0.001f32)
+                let uz = ddz / (dist + 0.001f32)
+                let bb = niubee.runtime.AABB3 {
+                    min: niubee.runtime.v3(nb.px - BOT_HALF, 0.0f32, nb.pz - BOT_HALF),
+                    max: niubee.runtime.v3(nb.px + BOT_HALF, 0.9f32, nb.pz + BOT_HALF),
+                }
+                let moved = niubee.runtime.aabb3_move_resolve(bb, niubee.runtime.v3(ux * 2.2f32 * dt, 0.0f32, uz * 2.2f32 * dt), statics)
+                nb.px = (moved.min.x + moved.max.x) * 0.5f32
+                nb.pz = (moved.min.z + moved.max.z) * 0.5f32
+                nb.cd = nb.cd - dt
+                if dist < ATTACK_RANGE && nb.cd <= 0.0f32 {
+                    nb.cd = BOT_CD
+                    let (r1, ns) = rng_f01(n.rng_s)
+                    n.rng_s = ns
+                    let spread = (r1 - 0.5f32) * 0.12f32
+                    let ty = (n.py + 1.0f32 - 1.4f32) / (dist + 0.001f32)
+                    let h = niubee.runtime.ray3_aabb(niubee.runtime.v3(nb.px, 1.4f32, nb.pz), niubee.runtime.v3(ux + spread, ty, uz + spread), niubee.runtime.AABB3 {
+                                min: niubee.runtime.v3(n.px - 0.4f32, n.py, n.pz - 0.4f32),
+                                max: niubee.runtime.v3(n.px + 0.4f32, n.py + 1.6f32, n.pz + 0.4f32),
+                            })
+                    if h is .Some(_) {
+                        n.hp = n.hp - BOT_DMG
+                        if n.hp <= 0 { n.hp = 0; n.dead_t = 1.5f32 }
+                    }
+                }
+            } else {
+                nb.wt = nb.wt - dt
+                if nb.wt <= 0.0f32 {
+                    let (r1, ns1) = rng_f01(n.rng_s)
+                    n.rng_s = ns1
+                    let (r2, ns2) = rng_f01(ns1)
+                    n.rng_s = ns2
+                    nb.wx = (r1 - 0.5f32) * 2.0f32
+                    nb.wz = (r2 - 0.5f32) * 2.0f32
+                    nb.wt = 2.0f32
+                }
+                let bb = niubee.runtime.AABB3 {
+                    min: niubee.runtime.v3(nb.px - BOT_HALF, 0.0f32, nb.pz - BOT_HALF),
+                    max: niubee.runtime.v3(nb.px + BOT_HALF, 0.9f32, nb.pz + BOT_HALF),
+                }
+                let moved = niubee.runtime.aabb3_move_resolve(bb, niubee.runtime.v3(nb.wx * 1.2f32 * dt, 0.0f32, nb.wz * 1.2f32 * dt), statics)
+                nb.px = (moved.min.x + moved.max.x) * 0.5f32
+                nb.pz = (moved.min.z + moved.max.z) * 0.5f32
+            }
+            n.bots[bii] = nb
+        }
+        bii = bii + 1u64
+    }
+    // Round bookkeeping.
+    let alive_n = 0u64
+    let ai = 0u64
+    while ai < n.bots.len() {
+        if n.bots[ai].alive { alive_n = alive_n + 1u64 }
+        ai = ai + 1u64
+    }
+    if alive_n == 0u64 && n.round_t <= 0.0f32 {
+        n.rounds = n.rounds + 1
+        n.round_t = 3.0f32
+    }
+    if n.round_t > 0.0f32 {
+        n.round_t = n.round_t - dt
+        if n.round_t <= 0.0f32 {
+            let ri = 0u64
+            while ri < n.bots.len() {
+                n.bots[ri] = Bot { px: -6.0f32 + ri.to_f32() * 6.0f32, pz: -6.0f32, hp: 100, alive: true, cd: 0.0f32, wx: 0.0f32, wz: 0.0f32, wt: 0.0f32 }
+                ri = ri + 1u64
+            }
+            n.hp = 100; n.ammo = 30; n.reserve = 90
+        }
+    }
+    return n
+}

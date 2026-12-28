@@ -1,0 +1,109 @@
+namespace cs.sim
+
+fn close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+test "cs-sim: forward movement advances along yaw and stays grounded" {
+    let st = level_statics()
+    let g = game_new()
+    let inp = InputSample { keys: K_FWD, btns: 0u32, mdx: 0.0f32, mdy: 0.0f32 }
+    let i = 0u64
+    while i < 60u64 {
+        g = sim_step(g, inp, st)
+        i = i + 1u64
+    }
+    // Reset and re-run along -x (clear path; the (0,6) crate blocks -z).
+    g = game_new()
+    g.yaw = 1.5707963f32
+    let i2 = 0u64
+    while i2 < 60u64 {
+        g = sim_step(g, inp, st)
+        i2 = i2 + 1u64
+    }
+    assert close(g.px, -4.0f32, 0.3f32)
+    assert close(g.pz, 8.0f32, 1.0e-4)
+    assert close(g.py, 0.0f32, 1.0e-4)
+    assert close(g.py, 0.0f32, 1.0e-4)
+}
+
+test "cs-sim: strafe-right moves along the right vector" {
+    let st = level_statics()
+    let g = game_new()
+    let inp = InputSample { keys: K_SR, btns: 0u32, mdx: 0.0f32, mdy: 0.0f32 }
+    let i = 0u64
+    while i < 60u64 {
+        g = sim_step(g, inp, st)
+        i = i + 1u64
+    }
+    // yaw=0 right = (+1,0,0): px grows by ~4.
+    assert close(g.px, 4.0f32, 0.3f32)
+    assert close(g.pz, 8.0f32, 1.0e-4)
+}
+
+test "cs-sim: jump rises then lands back on the ground" {
+    let st = level_statics()
+    let g = game_new()
+    let jump = InputSample { keys: K_JUMP, btns: 0u32, mdx: 0.0f32, mdy: 0.0f32 }
+    let idle = InputSample { keys: 0u32, btns: 0u32, mdx: 0.0f32, mdy: 0.0f32 }
+    let peak = 0.0f32
+    let i = 0u64
+    while i < 120u64 {
+        let inp = if i == 0u64 { jump } else { idle }
+        g = sim_step(g, inp, st)
+        if g.py > peak { peak = g.py }
+        i = i + 1u64
+    }
+    // JUMP_V^2 / (2*|GRAV|) ~= 1.17 apex; must land by 2s.
+    assert peak > 0.5f32
+    assert close(g.py, 0.0f32, 1.0e-4)
+    assert close(g.vy, 0.0f32, 1.0e-4)
+}
+
+test "cs-sim: aimed hitscan consumes ammo and kills a bot in three shots" {
+    let st = level_statics()
+    let g = game_new()
+    // Aim bot 0 at (-6,-6) from spawn (0,8): yaw = atan2(0.395, 0.923).
+    g.yaw = 0.404f32
+    g.pitch = -0.046f32
+    // Put bot 0 directly ahead at 4m for a deterministic aim.
+    g.bots[0] = Bot { px: 0.0f32, pz: 4.0f32, hp: 100, alive: true, cd: 0.0f32, wx: 0.0f32, wz: 0.0f32, wt: 0.0f32 }
+    g.yaw = 0.0f32
+    g.pitch = -0.2916f32
+    let i = 0u64
+    while i < 40u64 {
+        // Rising mouse-left edge every 2 ticks; fire cooldown gates to ~9.
+        let btns = if (i % 2u64) == 0u64 { M_L } else { 0u32 }
+        let inp = InputSample { keys: 0u32, btns: btns, mdx: 0.0f32, mdy: 0.0f32 }
+        g = sim_step(g, inp, st)
+        i = i + 1u64
+    }
+    assert g.ammo == 26
+    assert g.kills == 1
+    assert !g.bots[0].alive
+}
+
+test "cs-sim: identical input sequences produce bit-identical states" {
+    let st = level_statics()
+    let ga = game_new()
+    let gb = game_new()
+    let i = 0u64
+    while i < 120u64 {
+        let keys = if (i % 7u64) < 3u64 { K_FWD | K_SL } else { K_JUMP }
+        let btns = if (i % 11u64) == 0u64 { M_L } else { 0u32 }
+        let inp = InputSample { keys: keys, btns: btns, mdx: 0.01f32, mdy: -0.005f32 }
+        ga = sim_step(ga, inp, st)
+        gb = sim_step(gb, inp, st)
+        i = i + 1u64
+    }
+    assert ga.px == gb.px && ga.pz == gb.pz && ga.py == gb.py
+    assert ga.hp == gb.hp && ga.ammo == gb.ammo && ga.kills == gb.kills
+    assert ga.rng_s == gb.rng_s
+    let b = 0u64
+    while b < ga.bots.len() {
+        assert ga.bots[b].px == gb.bots[b].px
+        assert ga.bots[b].hp == gb.bots[b].hp
+        b = b + 1u64
+    }
+}
