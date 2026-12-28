@@ -225,3 +225,43 @@ test "tilemap: ray march finds the first solid cell deterministically" {
     let z = tilemap_ray_march(tm, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 10.0f32, 0.25f32)
     assert z is .None
 }
+
+test "tilemap: nav bridge routes agents around baked walls" {
+    let tm = tilemap_new(12u64, 4u64)
+    // Wall column x=5 across rows 0..2, leaving a gap at row 3.
+    let r = 0u64
+    while r < 3u64 {
+        tilemap_set(mut tm, 5u64, r, 1u8)
+        r = r + 1u64
+    }
+    let nw = nav_world_new(12u64, 4u64)
+    let blocked = nav_sync_tilemap(mut nw, tm)
+    assert blocked == 3u64
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_set_target(mut nw, 1u64, 10u64, 3u64)
+    // The path must thread the gap cell.
+    let i_opt = nav_index_of(nw, 1u64)
+    let have_i = false
+    let ai = 0u64
+    if i_opt is .Some(v) { have_i = true; ai = v }
+    if !have_i { assert false }
+    let saw_gap = false
+    let k = 0u64
+    while k < nw.path_len[ai] {
+        let c = nw.paths[nw.path_off[ai] + k]
+        if c.x == 5u64 && c.y == 3u64 { saw_gap = true }
+        k = k + 1u64
+    }
+    assert saw_gap
+    // Control on an open grid: the optimal straight path is exactly manhattan.
+    let nw2 = nav_world_new(12u64, 4u64)
+    assert nav_add_agent(mut nw2, 1u64, 0u64, 0u64)
+    assert nav_set_target(mut nw2, 1u64, 10u64, 3u64)
+    let j_opt = nav_index_of(nw2, 1u64)
+    let have_j = false
+    let aj = 0u64
+    if j_opt is .Some(v) { have_j = true; aj = v }
+    if !have_j { assert false }
+    // Manhattan distance 13 => 14 vertices on an unobstructed grid.
+    assert nw2.path_len[aj] == 14u64
+}
