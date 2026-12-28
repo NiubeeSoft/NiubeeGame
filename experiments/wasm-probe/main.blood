@@ -235,6 +235,31 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         crender_sum = crender_sum + rcfb.px[i].to_i64()
     }
 
-    say("wasm-probe: tick=${w.tick} px=${px} py=${py} collected=${collected} anim_tile=${cur} ecs_anim_tile=${ecs_tile} scene_ents=${scene_ents} scene_px=${scene_px} audio_n=${audio_n} audio_sample=${audio_sample} music_n=${music_n} music_sample=${music_sample} rng_acc=${racc} gen_plats=${gen_plats} gen_ents=${gen_ents} gen_sum=${gsum} replay_tick=${replay_tick} replay_x=${replay_x} path_len=${path_len} path_sum=${path_sum} ray_t=${ray_t} los_blocked=${los_blocked} part_spawned=${part_spawned} part_alive=${part_alive} part_sum=${part_sum} ff_sum=${ff_sum} pipe_x=${pipe_x} pipe_collected=${pipe_collected} pipe_part=${pipe_part} render_sum=${render_sum} cam_sum=${cam_sum} crender_sum=${crender_sum}\n")?
+    // --- Screen shake + shifted blit determinism (rounds 126/163): the web
+    // game presents collection shake as a pixel-shifted blit, and win-demo as
+    // an instance offset. Both must be byte-identical native vs wasm. Shake is
+    // pure trig over the exact argument ranges it uses in practice (explicitly
+    // covered here rather than relying on the audio probe analogy); the blit is
+    // integer math. The 30-tick window spans the active decay AND the retired
+    // (zero-offset) tail.
+    let shx = niubee.runtime.shake_start(3.0f32, 0.18f32, 26.0f32, 2.1f32)
+    let shake_sum = 0i64
+    for _ in 0..30u64 {
+        let (ns, ox, oy) = niubee.runtime.shake_tick(shx, niubee.runtime.TICK_DT)
+        shx = ns
+        shake_sum = shake_sum + (ox * 1000.0f32).to_i64() * 100000i64 + (oy * 1000.0f32).to_i64()
+    }
+    let bfb = niubee.runtime.fb_new(16u64, 8u64)
+    niubee.runtime.fb_clear(mut bfb, 40u8, 80u8, 120u8)
+    niubee.runtime.fb_set_pixel(mut bfb, 3u64, 2u64, 255u8, 0u8, 0u8)
+    niubee.runtime.fb_set_pixel(mut bfb, 12u64, 6u64, 0u8, 255u8, 0u8)
+    let bout: [u8; 384] = [0u8; 384]
+    let bn = niubee.runtime.fb_blit_rgb_shifted(bfb, mut bout, 2i64, -1i64)
+    let blit_sum = bn.to_i64() * 1000000i64
+    for i in 0..384u64 {
+        blit_sum = blit_sum + bout[i].to_i64()
+    }
+
+    say("wasm-probe: tick=${w.tick} px=${px} py=${py} collected=${collected} anim_tile=${cur} ecs_anim_tile=${ecs_tile} scene_ents=${scene_ents} scene_px=${scene_px} audio_n=${audio_n} audio_sample=${audio_sample} music_n=${music_n} music_sample=${music_sample} rng_acc=${racc} gen_plats=${gen_plats} gen_ents=${gen_ents} gen_sum=${gsum} replay_tick=${replay_tick} replay_x=${replay_x} path_len=${path_len} path_sum=${path_sum} ray_t=${ray_t} los_blocked=${los_blocked} part_spawned=${part_spawned} part_alive=${part_alive} part_sum=${part_sum} ff_sum=${ff_sum} pipe_x=${pipe_x} pipe_collected=${pipe_collected} pipe_part=${pipe_part} render_sum=${render_sum} cam_sum=${cam_sum} crender_sum=${crender_sum} shake_sum=${shake_sum} blit_sum=${blit_sum}\n")?
     0u8
 }
