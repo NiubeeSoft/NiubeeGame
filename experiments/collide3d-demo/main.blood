@@ -1,0 +1,71 @@
+namespace collide3d.demo
+
+// 3D collision demo: a cube falls under gravity and settles on the ground via
+// axis-separated AABB resolution, then a ray from the camera is cast against
+// the settled cube (Möller–Trumbore over its triangles) and the hit point is
+// projected back to screen and marked. Rendered through the software 3D path
+// (pure runtime, no host): the visual proof is the cube resting exactly on the
+// grass surface with a white dot on its camera-facing surface. Deterministic.
+
+pub fn main() -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
+    // ---- Physics: fall and settle ----
+    let ground = Vec.new<niubee.runtime.AABB3>()
+    ground.push(niubee.runtime.AABB3 {
+        min: niubee.runtime.v3(-4.0f32, 0.0f32, -4.0f32),
+        max: niubee.runtime.v3(4.0f32, 0.0f32, 4.0f32),
+    })
+    let mut_box = niubee.runtime.aabb3_from_center(niubee.runtime.v3(0.0f32, 3.0f32, 0.0f32), 0.5f32)
+    let vy = 0.0f32
+    let dt = 1.0f32 / 60.0f32
+    let steps = 0u64
+    while steps < 240u64 {
+        vy = vy - 9.8f32 * dt
+        let r = niubee.runtime.aabb3_move_resolve(mut_box, niubee.runtime.v3(0.0f32, vy * dt, 0.0f32), ground)
+        mut_box = r
+        steps = steps + 1u64
+    }
+    let cy = (mut_box.min.y + mut_box.max.y) * 0.5f32
+    dbg("collide3d-demo: settled center y=${cy} (expect 0.5)")
+    if cy < 0.4999f32 || cy > 0.5001f32 {
+        dbg("collide3d-demo: FATAL - settle mismatch")
+        return 1u8
+    }
+
+    // ---- Raycast from the camera onto the settled cube ----
+    let eye = niubee.runtime.v3(4.0f32, 3.0f32, 5.0f32)
+    let center = niubee.runtime.v3(0.0f32, cy, 0.0f32)
+    let rd = niubee.runtime.v3_norm(niubee.runtime.v3_sub(center, eye))
+    let cube = niubee.runtime.mesh_cube_tile(center, 0.5f32, 6u64)
+    let hit = niubee.runtime.ray3_mesh(eye, rd, cube)
+    if hit is .None {
+        dbg("collide3d-demo: FATAL - ray missed the cube")
+        return 1u8
+    }
+    let pair = hit.unwrap_or((0.0f32, 0u64))
+    let ht = pair.0
+    let hpt = niubee.runtime.v3_add(eye, niubee.runtime.v3_scale(rd, ht))
+    dbg("collide3d-demo: ray hit t=${ht} tri=${pair.1}")
+
+    // ---- Render: ground plane + settled cube + hit marker ----
+    let w = 448u64
+    let h = 280u64
+    let fb = niubee.runtime.fb_new(w, h)
+    niubee.runtime.fb_clear(mut fb, 16u8, 18u8, 26u8)
+    let depth = Vec.filled<f32>(w * h, 1.0f32)
+    let atlas = niubee.runtime.synth_atlas()
+    let plane = niubee.runtime.mesh_plane_tile(8.0f32, 4u64)
+    let view = niubee.runtime.mat4_look_at(eye, niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32))
+    let proj = niubee.runtime.mat4_perspective(1.0471976f32, 1.6f32, 0.1f32, 100.0f32)
+    let vp = niubee.runtime.mat4_mul(proj, view)
+    let light = niubee.runtime.v3_norm(niubee.runtime.v3(0.45f32, 1.0f32, 0.35f32))
+    niubee.runtime.fb_draw_mesh_3d_sw(mut fb, plane, vp, light, 0.3f32, mut depth, atlas.view_of(), niubee.runtime.ATLAS_PX.to_u64())
+    niubee.runtime.fb_draw_mesh_3d_sw(mut fb, cube, vp, light, 0.3f32, mut depth, atlas.view_of(), niubee.runtime.ATLAS_PX.to_u64())
+    // Project the hit point to screen and mark it.
+    let ndc = niubee.runtime.mat4_xform_ndc(vp, hpt)
+    let sx = (ndc.x * 0.5f32 + 0.5f32) * w.to_f32()
+    let sy = (0.5f32 - ndc.y * 0.5f32) * h.to_f32()
+    niubee.runtime.fb_fill_rect(mut fb, sx.to_u64() - 2u64, sy.to_u64() - 2u64, 5u64, 5u64, 255u8, 255u8, 255u8)
+    std.sys.Fs.write("/tmp/collide3d-demo.bmp", niubee.runtime.fb_to_bmp(fb))?
+    dbg("collide3d-demo: wrote /tmp/collide3d-demo.bmp")
+    return 0u8
+}

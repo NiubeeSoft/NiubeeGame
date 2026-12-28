@@ -1,0 +1,232 @@
+namespace niubee.runtime
+
+// 3D collision primitives: axis-aligned boxes, ray queries and a simple
+// axis-separated move resolver for gameplay physics in 3D scenes. Pure f32
+// math => deterministic and platform-agnostic like the rest of the core.
+// Naming keeps the 3D scope explicit (aabb3_/ray3_) next to the 2D raycast.blood.
+//
+// v1 conventions (documented):
+// - ray3_* are two-sided (no back-face culling); ray3_aabb treats an origin
+//   inside the box as an immediate hit at t = 0.
+// - aabb3_move_resolve moves one axis at a time and pushes back to contact on
+//   overlap; touching (zero penetration) does NOT count as overlap, so a
+//   resting body stays put. Diagonal moves slide along blocked axes.
+
+/// Axis-aligned bounding box in world space (min <= max per axis).
+@derive(Copy) pub struct AABB3 {
+    pub min: Vec3
+    pub max: Vec3
+}
+
+/// Box centered at `c` with uniform half-extent `h`.
+pub fn aabb3_from_center(c: Vec3, h: f32) -> AABB3 {
+    AABB3 {
+        min: v3_sub(c, v3(h, h, h)),
+        max: v3_add(c, v3(h, h, h)),
+    }
+}
+
+/// World-space bounds of a mesh's transformed vertices. Empty meshes yield a
+/// degenerate box at the origin (callers guard via vert_n if it matters).
+pub fn aabb3_of_mesh(m: Mesh) -> AABB3 {
+    let first = v3(m.verts[0].pos.x, m.verts[0].pos.y, m.verts[0].pos.z)
+    let b = AABB3 { min: first, max: first }
+    let i = 1u64
+    while i < m.vert_n {
+        let g = aabb3_grow(b, m.verts[i].pos)
+        b = g
+        i = i + 1u64
+    }
+    return b
+}
+
+/// Widen a box to include point `p` (used while scanning mesh vertices).
+pub fn aabb3_grow(b: AABB3, p: Vec3) -> AABB3 {
+    AABB3 {
+        min: v3(if p.x < b.min.x { p.x } else { b.min.x },
+               if p.y < b.min.y { p.y } else { b.min.y },
+               if p.z < b.min.z { p.z } else { b.min.z }),
+        max: v3(if p.x > b.max.x { p.x } else { b.max.x },
+               if p.y > b.max.y { p.y } else { b.max.y },
+               if p.z > b.max.z { p.z } else { b.max.z }),
+    }
+}
+
+/// True when the boxes share interior volume (touching faces do not overlap).
+pub fn aabb3_overlap(a: AABB3, b: AABB3) -> bool {
+    a.min.x < b.max.x && b.min.x < a.max.x &&
+    a.min.y < b.max.y && b.min.y < a.max.y &&
+    a.min.z < b.max.z && b.min.z < a.max.z
+}
+
+/// True when point `p` lies inside the box (inclusive of the surface).
+pub fn aabb3_contains(b: AABB3, p: Vec3) -> bool {
+    p.x >= b.min.x && p.x <= b.max.x &&
+    p.y >= b.min.y && p.y <= b.max.y &&
+    p.z >= b.min.z && p.z <= b.max.z
+}
+
+/// Slab-method ray vs AABB. Returns the entry distance t >= 0, or .None on
+/// miss; an origin inside the box yields 0. Degenerate ray components (0) skip
+/// that slab unless the origin lies outside it.
+pub fn ray3_aabb(ro: Vec3, rd: Vec3, b: AABB3) -> Option<f32> {
+    let tmin = 0.0f32
+    let tmax = 1.0e9f32
+    // X slab.
+    if rd.x == 0.0f32 {
+        if ro.x < b.min.x || ro.x > b.max.x { return .None }
+    } else {
+        let inv = 1.0f32 / rd.x
+        let t1 = (b.min.x - ro.x) * inv
+        let t2 = (b.max.x - ro.x) * inv
+        let lo = if t1 < t2 { t1 } else { t2 }
+        let hi = if t1 < t2 { t2 } else { t1 }
+        tmin = if lo > tmin { lo } else { tmin }
+        tmax = if hi < tmax { hi } else { tmax }
+    }
+    // Y slab.
+    if rd.y == 0.0f32 {
+        if ro.y < b.min.y || ro.y > b.max.y { return .None }
+    } else {
+        let inv = 1.0f32 / rd.y
+        let t1 = (b.min.y - ro.y) * inv
+        let t2 = (b.max.y - ro.y) * inv
+        let lo = if t1 < t2 { t1 } else { t2 }
+        let hi = if t1 < t2 { t2 } else { t1 }
+        tmin = if lo > tmin { lo } else { tmin }
+        tmax = if hi < tmax { hi } else { tmax }
+    }
+    // Z slab.
+    if rd.z == 0.0f32 {
+        if ro.z < b.min.z || ro.z > b.max.z { return .None }
+    } else {
+        let inv = 1.0f32 / rd.z
+        let t1 = (b.min.z - ro.z) * inv
+        let t2 = (b.max.z - ro.z) * inv
+        let lo = if t1 < t2 { t1 } else { t2 }
+        let hi = if t1 < t2 { t2 } else { t1 }
+        tmin = if lo > tmin { lo } else { tmin }
+        tmax = if hi < tmax { hi } else { tmax }
+    }
+    if tmax < tmin { return .None }
+    return .Some(tmin)
+}
+
+/// Möller–Trumbore ray vs triangle (two-sided). Returns t >= 0 or .None.
+pub fn ray3_tri(ro: Vec3, rd: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+    let e1 = v3_sub(b, a)
+    let e2 = v3_sub(c, a)
+    let h = v3_cross(rd, e2)
+    let det = v3_dot(e1, h)
+    if det > -1.0e-8f32 && det < 1.0e-8f32 { return .None }
+    let inv = 1.0f32 / det
+    let s = v3_sub(ro, a)
+    let u = inv * v3_dot(s, h)
+    if u < 0.0f32 || u > 1.0f32 { return .None }
+    let q = v3_cross(s, e1)
+    let v = inv * v3_dot(rd, q)
+    if v < 0.0f32 || u + v > 1.0f32 { return .None }
+    let t = inv * v3_dot(e2, q)
+    if t < 0.0f32 { return .None }
+    return .Some(t)
+}
+
+/// Nearest ray hit over a mesh's triangles. Returns (t, triangle index) or
+/// .None. Empty meshes never hit.
+pub fn ray3_mesh(ro: Vec3, rd: Vec3, m: Mesh) -> Option<(f32, u64)> {
+    let best = 1.0e9f32
+    let bt = 0.0f32
+    let bi = 0u64
+    let found = false
+    let t = 0u64
+    while t + 2u64 <= m.idx_n {
+        let i0 = m.idx[t].to_u64()
+        let i1 = m.idx[t + 1u64].to_u64()
+        let i2 = m.idx[t + 2u64].to_u64()
+        if i0 < m.vert_n && i1 < m.vert_n && i2 < m.vert_n {
+            let hit = ray3_tri(ro, rd, m.verts[i0].pos, m.verts[i1].pos, m.verts[i2].pos)
+            if hit is .Some(x) && x < best {
+                best = x
+                bt = x
+                bi = t / 3u64
+                found = true
+            }
+        }
+        t = t + 3u64
+    }
+    if !found { return .None }
+    return .Some((bt, bi))
+}
+
+/// Move box `b` by `delta`, resolving against static boxes axis-by-axis
+/// (X, then Y, then Z) with push-back-to-contact on overlap. Returns the
+/// resolved box; resting contact (zero penetration) is stable.
+pub fn aabb3_move_resolve(b: AABB3, delta: Vec3, statics: Vec<AABB3>) -> AABB3 {
+    // Value in / value out: work on a local copy so callers never need `mut`.
+    let r = b
+    let n = statics.len()
+    // X axis.
+    if delta.x != 0.0f32 {
+        r.min.x = r.min.x + delta.x
+        r.max.x = r.max.x + delta.x
+        let i = 0u64
+        while i < n {
+            let s = statics[i]
+            if aabb3_overlap(r, s) {
+                if delta.x > 0.0f32 {
+                    let d = r.max.x - s.min.x
+                    r.min.x = r.min.x - d
+                    r.max.x = r.max.x - d
+                } else {
+                    let d = s.max.x - r.min.x
+                    r.min.x = r.min.x + d
+                    r.max.x = r.max.x + d
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    // Y axis.
+    if delta.y != 0.0f32 {
+        r.min.y = r.min.y + delta.y
+        r.max.y = r.max.y + delta.y
+        let i = 0u64
+        while i < n {
+            let s = statics[i]
+            if aabb3_overlap(r, s) {
+                if delta.y > 0.0f32 {
+                    let d = r.max.y - s.min.y
+                    r.min.y = r.min.y - d
+                    r.max.y = r.max.y - d
+                } else {
+                    let d = s.max.y - r.min.y
+                    r.min.y = r.min.y + d
+                    r.max.y = r.max.y + d
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    // Z axis.
+    if delta.z != 0.0f32 {
+        r.min.z = r.min.z + delta.z
+        r.max.z = r.max.z + delta.z
+        let i = 0u64
+        while i < n {
+            let s = statics[i]
+            if aabb3_overlap(r, s) {
+                if delta.z > 0.0f32 {
+                    let d = r.max.z - s.min.z
+                    r.min.z = r.min.z - d
+                    r.max.z = r.max.z - d
+                } else {
+                    let d = s.max.z - r.min.z
+                    r.min.z = r.min.z + d
+                    r.max.z = r.max.z + d
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    return r
+}
