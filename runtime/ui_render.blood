@@ -358,6 +358,44 @@ pub fn uir_draw_nineslice(mut fb: Framebuffer, atlas: [u8], aw: u64, tile: u64, 
     return n
 }
 
+/// Paint one string at pixel (x, y) with integer scale and flat color
+/// (old round 265 tooltip text); unknown glyphs skip. Returns painted pixels.
+fn uir_draw_text_at(mut fb: Framebuffer, text: str, x: u64, y: u64, sc: u64, fr: u8, fgc: u8, fbc: u8) -> u64 {
+    let n = 0u64
+    let ci = 0u64
+    while ci < text.len() {
+        let g_opt = uitext_glyph(text.byte(ci))
+        let have_g = false
+        let gr0 = 0u8
+        let gr1 = 0u8
+        let gr2 = 0u8
+        let gr3 = 0u8
+        let gr4 = 0u8
+        if g_opt is .Some(g) {
+            have_g = true
+            gr0 = g[0]; gr1 = g[1]; gr2 = g[2]; gr3 = g[3]; gr4 = g[4]
+        }
+        if have_g {
+            let bx = x + ci * (UITEXT_CELL_W + UITEXT_TRACKING) * sc
+            let ry2 = 0u64
+            while ry2 < UITEXT_CELL_H {
+                let row = if ry2 == 0u64 { gr0 } else { if ry2 == 1u64 { gr1 } else { if ry2 == 2u64 { gr2 } else { if ry2 == 3u64 { gr3 } else { gr4 } } } }
+                let rx2 = 0u64
+                while rx2 < UITEXT_CELL_W {
+                    if (row & (1u8 << rx2.to_u8())) != 0u8 {
+                        uir_glyph_block(mut fb, bx + rx2 * sc, y + ry2 * sc, sc, 0u64, 0.0f32, 0.0f32, 0.0f32, 0.0f32, fr, fgc, fbc)
+                        n = n + 1u64
+                    }
+                    rx2 = rx2 + 1u64
+                }
+                ry2 = ry2 + 1u64
+            }
+        }
+        ci = ci + 1u64
+    }
+    return n
+}
+
 /// Tooltip box draw (old round 263): dark panel with a light border sized to
 /// the tooltip text at the themed font scale, anchored at the pointer; v1 is
 /// box-only (glyphs inside deferred). Returns the painted pixel count.
@@ -373,7 +411,7 @@ pub fn uir_draw_tooltip(mut fb: Framebuffer, w: UiWorld, t: UiTheme, id: u64, px
                 has = true
                 text_w = uitext_width(w.tips[i], 1u64)
             }
-            return 0u64
+            break
         }
         i = i + 1u64
     }
@@ -396,6 +434,17 @@ pub fn uir_draw_tooltip(mut fb: Framebuffer, w: UiWorld, t: UiTheme, id: u64, px
         }
         yy = yy + 1u64
     }
+    // Glyph text inside the panel (old round 265): white on the dark fill.
+    let ti = 0u64
+    let tip_text = ""
+    while ti < w.controls.len() {
+        if w.controls[ti].id == id {
+            if ti < w.tips.len() { tip_text = w.tips[ti] }
+            break
+        }
+        ti = ti + 1u64
+    }
+    let _g = uir_draw_text_at(mut fb, tip_text, bx + pad, by + pad, 1u64, 255u8, 255u8, 255u8)
     return n
 }
 
