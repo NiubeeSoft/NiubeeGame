@@ -156,3 +156,33 @@ test "joints spring: damping resists separation; zero params skip" {
     }
     assert wa.bodies[0].vel.x == wb.bodies[0].vel.x && wa.bodies[1].vel.x == wb.bodies[1].vel.x
 }
+
+test "physics joint: motor drives the pair to rest length" {
+    let w = phy_world_new()
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    assert phy_add_body(mut w, 2u64, v3(4.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    let js = pj_new()
+    let j = PhyJoint { kind: PJ_DISTANCE, a: 1u64, b: 2u64, rest_length: 2.0f32, stiffness: 1.0f32, hinge_axis: v3(0.0f32, 1.0f32, 0.0f32), hinge_limit: 0.0f32, motor_speed: 4.0f32 }
+    assert pj_add(mut js, j)
+    // One 0.5s pass moves 4*0.5*0.5 = 1 per body: separation 4 -> 2 exactly.
+    let n = pj_apply_motor(mut w, js, 0.5f32)
+    assert n == 1u64
+    assert w.bodies[0].pos.x == 1.0f32
+    assert w.bodies[1].pos.x == 3.0f32
+    // At rest length the motor idles.
+    let n2 = pj_apply_motor(mut w, js, 0.5f32)
+    assert n2 == 0u64
+    assert w.bodies[0].pos.x == 1.0f32
+    // Too-close pairs push apart instead.
+    let w2 = phy_world_new()
+    assert phy_add_body(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    assert phy_add_body(mut w2, 2u64, v3(1.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    let js2 = pj_new()
+    let j2 = PhyJoint { kind: PJ_DISTANCE, a: 1u64, b: 2u64, rest_length: 3.0f32, stiffness: 1.0f32, hinge_axis: v3(0.0f32, 1.0f32, 0.0f32), hinge_limit: 0.0f32, motor_speed: 2.0f32 }
+    assert pj_add(mut js2, j2)
+    let n3 = pj_apply_motor(mut w2, js2, 0.5f32)
+    assert n3 == 1u64
+    // Step = 2*0.5*0.5 = 0.5 per body: separation 1 -> 2 along -x/+x.
+    assert w2.bodies[0].pos.x == -0.5f32
+    assert w2.bodies[1].pos.x == 1.5f32
+}

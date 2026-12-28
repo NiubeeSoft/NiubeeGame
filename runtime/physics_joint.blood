@@ -37,6 +37,9 @@ pub const PJ_HINGE: u64 = 1u64
     pub spring_k: f32 = 0.0f32
     /// Proportional damping of the separating velocity (round 51).
     pub damping: f32 = 0.0f32
+    /// Linear-actuator speed (old round 257): positive values drive both
+    /// bodies toward rest_length per second; 0 keeps legacy behavior.
+    pub motor_speed: f32 = 0.0f32
 }
 
 pub struct JointSet {
@@ -67,6 +70,60 @@ fn pj_index_of(w: PhyWorld, id: u64) -> Option<u64> {
 /// (unit masses, half the correction to each body). Complements pj_apply's
 /// rigid projection: stiffness 0 keeps the projection-only behavior, positive
 /// k adds elastic dynamics. Caller supplies a stable dt (fixed-step cadence).
+/// Linear-actuator motor (old round 257): distance joints with a positive
+/// motor_speed drive both bodies along the connecting axis toward rest_length
+/// at that speed per second, split evenly between the pair - Godot joint-motor
+/// parity in simplified form. Joints already at rest length are left alone.
+/// Returns the number of joints driven this pass.
+pub fn pj_apply_motor(mut w: PhyWorld, js: JointSet, dt: f32) -> u64 {
+    let applied = 0u64
+    let i = 0u64
+    while i < js.joints.len() {
+        let j = js.joints[i]
+        if j.kind != PJ_DISTANCE || j.motor_speed <= 0.0f32 {
+            i = i + 1u64
+            continue
+        }
+        let ia = pj_index_of(w, j.a)
+        let ib = pj_index_of(w, j.b)
+        let have_both = false
+        if ia is .Some(_) {
+            if ib is .Some(_) { have_both = true }
+        }
+        if !have_both {
+            i = i + 1u64
+            continue
+        }
+        let ai = 0u64
+        let bi = 0u64
+        if ia is .Some(v) { ai = v }
+        if ib is .Some(v) { bi = v }
+        let pa = w.bodies[ai].pos
+        let pb = w.bodies[bi].pos
+        let dx = pb.x - pa.x
+        let dy = pb.y - pa.y
+        let dz = pb.z - pa.z
+        let dist = v3_len(v3(dx, dy, dz))
+        let eps = 1.0e-6f32
+        if dist > eps {
+            let dir = v3_scale(v3(dx, dy, dz), 1.0f32 / dist)
+            if dist > j.rest_length + eps {
+                let step = j.motor_speed * dt * 0.5f32
+                w.bodies[ai].pos = v3_add(pa, v3_scale(dir, step))
+                w.bodies[bi].pos = v3_sub(pb, v3_scale(dir, step))
+                applied = applied + 1u64
+            } else if dist < j.rest_length - eps {
+                let step = j.motor_speed * dt * 0.5f32
+                w.bodies[ai].pos = v3_sub(pa, v3_scale(dir, step))
+                w.bodies[bi].pos = v3_add(pb, v3_scale(dir, step))
+                applied = applied + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    return applied
+}
+
 pub fn pj_apply_spring(mut w: PhyWorld, js: JointSet, dt: f32) -> u64 {
     let applied = 0u64
     let i = 0u64
