@@ -135,6 +135,10 @@ pub fn cb_ground_query(w: CbWorld, x: f32, z: f32, from_y: f32, snap: f32) -> Op
     /// is released while rising, upward velocity clamps to this value (the
     /// platformer "jump cut"); 0 disables cutting (legacy behavior).
     pub jump_cut_velocity: f32 = 0.0f32
+    /// Ceiling collision (round 118): when true, an upward move cannot pass
+    /// through a static box's bottom face (Godot move_and_slide parity);
+    /// false keeps legacy pass-through behavior bit-for-bit.
+    pub check_ceiling: bool = false
 }
 
 pub fn char_new(x: f32, y: f32, z: f32, half: f32, height: f32) -> CharBody {
@@ -250,7 +254,19 @@ pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32
         }
         if !landed { cb.pos.y = ny }
     } else {
-        cb.pos.y = ny
+        // Ceiling collision (round 118): opt-in via check_ceiling; the head
+        // stops at a static box's bottom face and upward velocity zeroes.
+        if cb.check_ceiling {
+            let ceil = cb_ceiling_above(w, cb, cb.vel.y * dt)
+            if ceil >= 0.0f32 && cb.pos.y + cb.height + cb.vel.y * dt > ceil {
+                cb.pos.y = ceil - cb.height
+                cb.vel.y = 0.0f32
+            } else {
+                cb.pos.y = ny
+            }
+        } else {
+            cb.pos.y = ny
+        }
     }
     // Friction, slope slide and velocity integration (round 83, opt-in via
     // friction > 0 so legacy frictionless motion is bit-for-bit unchanged).
@@ -289,6 +305,25 @@ pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32
     } else {
         cb.air_ticks = cb.air_ticks + 1u64
     }
+}
+
+/// Lowest static-box bottom face at or above the head within `max_up`, or -1
+/// when the column overhead is clear (round 118 ceiling probe). Column overlap
+/// uses the body's half-extents, matching cb_box's footprint.
+fn cb_ceiling_above(w: CbWorld, cb: CharBody, max_up: f32) -> f32 {
+    let head = cb.pos.y + cb.height
+    let best = -1.0f32
+    let i = 0u64
+    while i < w.statics.len() {
+        let b = w.statics[i]
+        let over_x = (b.min.x <= cb.pos.x + cb.half) && (b.max.x >= cb.pos.x - cb.half)
+        let over_z = (b.min.z <= cb.pos.z + cb.half) && (b.max.z >= cb.pos.z - cb.half)
+        if over_x && over_z && b.min.y >= head && b.min.y <= head + max_up {
+            if best < 0.0f32 || b.min.y < best { best = b.min.y }
+        }
+        i = i + 1u64
+    }
+    return best
 }
 
 /// True when moving `delta` horizontally from the body's current spot would
