@@ -86,6 +86,8 @@ static uint64_t g_px_len = 0;
 static volatile int g_map_done = 0;
 static int g_gi_ready = 0;
 
+static void nh_gi_ensure(void);
+
 static WGPUStringView sv(const char *s) {
     WGPUStringView v;
     v.data = s;
@@ -779,5 +781,4 @@ int nh_draw_mesh_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64
 // ---- Deferred-scope stubs (windowing / input / audio / gamepad) ----
 // Each returns "unavailable" so callers degrade explicitly instead of crashing.
 int nh_draw_offscreen(const float *v, uint64_t n) { (void)v; (void)n; return 1; }
-int nh_submit_quads(const float *v, uint64_t n) { (void)v; (void)n; return 1; }
 int nh_gamepad_axes(float *out, int n) { for (int i = 0; i < n; i++) out[i] = 0.0f; return 0; }
