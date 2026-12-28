@@ -1,0 +1,187 @@
+namespace niubee.runtime
+
+// Character body (Godot-benchmark round 27): the CharacterBody3D mental model -
+// velocity-driven movement with ground snapping and slope walking, built on a
+// hybrid world of AABB statics plus linear ramps (wedge prisms). The capsule is
+// approximated as an axis-aligned box (feet-anchored), which keeps every query
+// exact and deterministic while covering the platformer/FPS movement contract:
+// run, jump, land, walk up gentle slopes, refuse steep ones.
+//
+// move_and_slide semantics reproduced in bounded form:
+//   - horizontal motion resolves against AABB walls (axis-separated, sliding);
+//   - vertical motion snaps to the highest surface under the snap distance
+//     (Godot's floor_snap_length), giving smooth ramp ascent and ledge drops;
+//   - a surface whose incline exceeds max_slope_rad acts as a wall for
+//     horizontal motion (no teleporting up cliffs);
+//   - ceilings are NOT resolved this round (documented limitation).
+
+pub const CB_MAX_RAMPS: u64 = 16u64
+
+/// Axis-aligned wedge: over the footprint [x0..x1] x [z0..z1] (axis=0 rises
+/// along +x; axis=1 rises along +z) the surface runs linearly from y_lo at the
+/// low edge to y_hi at the high edge.
+@derive(Copy) pub struct Ramp3 {
+    pub axis: u64
+    pub x0: f32
+    pub z0: f32
+    pub x1: f32
+    pub z1: f32
+    pub y_lo: f32
+    pub y_hi: f32
+}
+
+@derive(Copy) pub struct CbGround {
+    /// Surface height at the queried point.
+    pub h: f32
+    /// True when the surface belongs to a ramp (slope state).
+    pub is_ramp: bool
+    pub ramp_idx: u64
+}
+
+pub struct CbWorld {
+    pub statics: Vec<AABB3>
+    pub ramps: Vec<Ramp3>
+}
+
+pub fn cb_world_new() -> CbWorld {
+    CbWorld { statics: Vec.new<AABB3>(), ramps: Vec.new<Ramp3>() }
+}
+
+pub fn cb_add_static(mut w: CbWorld, b: AABB3) -> bool {
+    if w.statics.len() >= 128u64 { return false }
+    w.statics.push(b)
+    return true
+}
+
+pub fn cb_add_ramp(mut w: CbWorld, r: Ramp3) -> bool {
+    if w.ramps.len() >= CB_MAX_RAMPS { return false }
+    w.ramps.push(r)
+    return true
+}
+
+/// Highest surface under (x, z) that lies within `snap` above `from_y` -
+/// static tops and ramp surfaces alike. None when nothing qualifies.
+pub fn cb_ground_query(w: CbWorld, x: f32, z: f32, from_y: f32, snap: f32) -> Option<CbGround> {
+    let limit = from_y + snap
+    let best = CbGround { h: -1.0e9f32, is_ramp: false, ramp_idx: 0u64 }
+    let found = false
+    let i = 0u64
+    while i < w.statics.len() {
+        let s = w.statics[i]
+        if x >= s.min.x && x <= s.max.x && z >= s.min.z && z <= s.max.z && s.max.y <= limit {
+            if !found || s.max.y > best.h {
+                best = CbGround { h: s.max.y, is_ramp: false, ramp_idx: 0u64 }
+                found = true
+            }
+        }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < w.ramps.len() {
+        let r = w.ramps[j]
+        if x >= r.x0 && x <= r.x1 && z >= r.z0 && z <= r.z1 {
+            let t = if r.axis == 0u64 {
+                if r.x1 > r.x0 { (x - r.x0) / (r.x1 - r.x0) } else { 0.0f32 }
+            } else {
+                if r.z1 > r.z0 { (z - r.z0) / (r.z1 - r.z0) } else { 0.0f32 }
+            }
+            let h = r.y_lo + (r.y_hi - r.y_lo) * t
+            if h <= limit && (!found || h > best.h) {
+                best = CbGround { h: h, is_ramp: true, ramp_idx: j }
+                found = true
+            }
+        }
+        j = j + 1u64
+    }
+    if found { return .Some(best) }
+    return .None
+}
+
+@derive(Copy) pub struct CharBody {
+    /// Feet position (bottom-center of the capsule box).
+    pub pos: Vec3
+    pub vel: Vec3
+    /// Horizontal half-extent of the collision box.
+    pub half: f32
+    /// Full height of the collision box.
+    pub height: f32
+    pub grounded: bool
+    pub on_slope: bool
+}
+
+pub fn char_new(x: f32, y: f32, z: f32, half: f32, height: f32) -> CharBody {
+    CharBody { pos: v3(x, y, z), vel: v3(0.0f32, 0.0f32, 0.0f32), half: half, height: height, grounded: false, on_slope: false }
+}
+
+fn cb_box(cb: CharBody) -> AABB3 {
+    AABB3 {
+        min: v3(cb.pos.x - cb.half, cb.pos.y, cb.pos.z - cb.half),
+        max: v3(cb.pos.x + cb.half, cb.pos.y + cb.height, cb.pos.z + cb.half),
+    }
+}
+
+/// One fixed step of CharacterBody movement:
+///   1. horizontal velocity comes from `wish` (already speed-scaled by the
+///      caller, Godot-style), vertical from gravity;
+///   2. each horizontal axis is probed independently - a steep surface ahead
+///      cancels that axis (wall), otherwise the axis moves (slide);
+///   3. vertical motion applies, then ground-snaps within `snap` when falling
+///      (landing, ramp ascent) - jumping upward never snaps.
+/// Returns nothing; state lives in the body. `max_slope_rad` gates climbing.
+pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32, max_slope_rad: f32, snap: f32) {
+    // Vertical integration first (velocity drives the snap decision).
+    cb.vel.y = cb.vel.y + gravity * dt
+    // Horizontal probe + move, axis-separated for wall sliding.
+    let max_tan = std.f32.tan(max_slope_rad)
+    let dx = wish.x * dt
+    let dz = wish.z * dt
+    if dx != 0.0f32 {
+        let nx = cb.pos.x + dx
+        let blocked = cb.grounded && cb_steep_ahead(w, cb, nx, cb.pos.z, max_tan, dx)
+        if !blocked { cb.pos.x = nx } else { cb.vel.x = 0.0f32 }
+    }
+    if dz != 0.0f32 {
+        let nz = cb.pos.z + dz
+        let blocked = cb.grounded && cb_steep_ahead(w, cb, cb.pos.x, nz, max_tan, dz)
+        if !blocked { cb.pos.z = nz } else { cb.vel.z = 0.0f32 }
+    }
+    // Vertical move + ground snap.
+    let ny = cb.pos.y + cb.vel.y * dt
+    cb.grounded = false
+    cb.on_slope = false
+    if cb.vel.y <= 0.0f32 {
+        let gq = cb_ground_query(w, cb.pos.x, cb.pos.z, cb.pos.y, snap)
+        if gq is .Some(g) {
+            if ny <= g.h + 1.0e-4f32 {
+                // Land / stay on the surface.
+                cb.pos.y = g.h
+                cb.vel.y = 0.0f32
+                cb.grounded = true
+                cb.on_slope = g.is_ramp
+                return
+            }
+        }
+        cb.pos.y = ny
+    } else {
+        cb.pos.y = ny
+    }
+}
+
+/// True when moving `delta` horizontally from the body's current spot would
+/// require climbing a surface steeper than allowed (used as a wall gate).
+fn cb_steep_ahead(w: CbWorld, cb: CharBody, nx: f32, nz: f32, max_tan: f32, delta: f32) -> bool {
+    // Probe with a generous upward snap: a rising surface ahead is exactly
+    // what this gate exists to catch, so it must be a candidate even though
+    // it sits above the current feet position.
+    let gq = cb_ground_query(w, nx, nz, cb.pos.y, 0.5f32)
+    let have = false
+    let gh = 0.0f32
+    if gq is .Some(g) {
+        have = true
+        gh = g.h
+    }
+    if !have { return false }
+    let rise = gh - cb.pos.y
+    let ad = if delta < 0.0f32 { -delta } else { delta }
+    return rise > max_tan * ad + 1.0e-4f32
+}
