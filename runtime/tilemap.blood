@@ -1,0 +1,81 @@
+namespace niubee.runtime
+
+// Tilemap layer: the grid-based level representation real 2D games are built
+// on (solid tiles = ground/walls/shelves), complementing the procedural float
+// platforms in gen_level. Pure data + pure functions => deterministic and
+// platform-agnostic like the rest of the core.
+//
+// v1 conventions (documented limitations, extensions come later):
+// - tile id 0 = empty; any nonzero id = solid (collision); ids also index the
+//   texture atlas directly for rendering (ids 1..ATLAS_N*ATLAS_N-1).
+// - max grid 64x64 (fixed-copy struct, no allocation).
+// - collision conversion merges horizontal runs per row into Rects (vertical
+//   stacks stay as separate stacked rects, which AABB collision handles).
+
+/// One tile square in world pixels.
+pub const TILE_PX: f32 = 16.0f32
+
+/// Maximum tilemap dimensions (fixed-copy storage, 64x64 = 4096 tiles).
+pub const TILEMAP_MAX: u64 = 64u64
+
+@derive(Copy) pub struct Tilemap {
+    pub w: u64
+    pub h: u64
+    pub tiles: [u8; 4096]
+}
+
+/// An empty (all-zero) tilemap of the given size; sizes above TILEMAP_MAX are
+/// clamped so the struct always fits its fixed storage.
+pub fn tilemap_new(w: u64, h: u64) -> Tilemap {
+    let cw = if w > TILEMAP_MAX { TILEMAP_MAX } else { w }
+    let ch = if h > TILEMAP_MAX { TILEMAP_MAX } else { h }
+    Tilemap { w: cw, h: ch, tiles: [0u8; 4096] }
+}
+
+/// Write a tile id; out-of-bounds writes are ignored (no panic).
+pub fn tilemap_set(mut tm: Tilemap, x: u64, y: u64, id: u8) {
+    if x >= tm.w || y >= tm.h { return }
+    tm.tiles[y * tm.w + x] = id
+}
+
+/// Read a tile id; out-of-bounds reads yield 0 (empty).
+pub fn tilemap_get(tm: Tilemap, x: u64, y: u64) -> u8 {
+    if x >= tm.w || y >= tm.h { return 0u8 }
+    tm.tiles[y * tm.w + x]
+}
+
+/// Solidity convention (v1): any nonzero id is solid.
+pub fn tile_is_solid(id: u8) -> bool {
+    id != 0u8
+}
+
+/// Convert solid tiles into merged horizontal-run Rects (world space, origin at
+/// the map corner). Pushes onto `out` and returns how many were added; callers
+/// adding them to a World cap at MAX_PLATS themselves.
+pub fn tilemap_to_rects(tm: Tilemap, mut out: Vec<Rect>) -> u64 {
+    let added = 0u64
+    let y = 0u64
+    while y < tm.h {
+        let x = 0u64
+        while x < tm.w {
+            if !tile_is_solid(tilemap_get(tm, x, y)) {
+                x = x + 1u64
+                continue
+            }
+            // Extend the run while solid.
+            let x0 = x
+            while x < tm.w && tile_is_solid(tilemap_get(tm, x, y)) {
+                x = x + 1u64
+            }
+            out.push(Rect {
+                x: x0.to_f32() * TILE_PX,
+                y: y.to_f32() * TILE_PX,
+                w: (x - x0).to_f32() * TILE_PX,
+                h: TILE_PX,
+            })
+            added = added + 1u64
+        }
+        y = y + 1u64
+    }
+    added
+}
