@@ -21,6 +21,25 @@ fn uir_chan(f: f32) -> u8 {
 /// State-aware draw (round 59): hover tint and focus outline come from the
 /// themed record via uit_look_state; focused controls with an outline config
 /// get a 2px border in the focus color, everything else draws as before.
+/// Modal dim (round 133): checkerboard-darken every pixel outside the scope
+/// rect - a deterministic stand-in for Godot's modal scrim that needs no alpha
+/// blending and stays byte-reproducible across platforms. Top level for the
+/// resolver's nesting budget.
+fn uir_dim_outside(mut fb: Framebuffer, rx: f32, ry: f32, rw: f32, rh: f32) {
+    let y = 0u64
+    while y < fb.h {
+        let x = 0u64
+        while x < fb.w {
+            let inside = (x.to_f32() >= rx) && (x.to_f32() < rx + rw) && (y.to_f32() >= ry) && (y.to_f32() < ry + rh)
+            if !inside && ((x + y) % 2u64) == 0u64 {
+                fb_set_pixel(mut fb, x, y, 40u8, 40u8, 40u8)
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+}
+
 /// Paint one scaled glyph pixel block (round 131 helper): sc x sc pixels at
 /// (px0, py0), honoring the clip-text window. Top level so the resolver's
 /// nesting budget stays free for the renderer loops.
@@ -232,6 +251,30 @@ pub fn ui_render_frame(mut fb: Framebuffer, w: UiWorld, t: UiTheme, st: UiState,
         let prs = id == st.pressed
         if ui_render_draw_state_p(mut fb, w, t, id, hov, foc, prs) { n = n + 1u64 }
         i = i + 1u64
+    }
+    // Modal scrim (round 133): with an active focus scope, darken everything
+    // outside the scope rect in a checkerboard so the trapped region reads
+    // visually distinct.
+    if st.scope != 0u64 {
+        let si = 0u64
+        let have_s = false
+        let sx = 0.0f32
+        let sy = 0.0f32
+        let sw = 0.0f32
+        let sh = 0.0f32
+        while si < w.controls.len() {
+            if w.controls[si].id == st.scope {
+                have_s = true
+                sx = w.controls[si].rect.x
+                sy = w.controls[si].rect.y
+                sw = w.controls[si].rect.w
+                sh = w.controls[si].rect.h
+            }
+            si = si + 1u64
+        }
+        if have_s {
+            uir_dim_outside(mut fb, sx, sy, sw, sh)
+        }
     }
     return n
 }

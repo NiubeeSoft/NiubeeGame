@@ -252,3 +252,31 @@ test "ui render frame: pressed tint overrides hover while held" {
     let (r1, r2, r3) = uir_at_w(b3, 64u64, 16u64, 8u64)
     assert r1 == 229u8 && r2 == 25u8 && r3 == 25u8
 }
+
+test "ui render frame: modal scope dims outside its rect in checkerboard" {
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 32.0f32, bottom: 16.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Button")
+    ui_layout(mut w)
+    let t = uit_new()
+    let rec = UiThemeRec { type_name: "Button", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: 16.0f32, padding: 2.0f32 }
+    assert uit_set(mut t, rec)
+    let st = uist_new()
+    uist_set_scope(mut st, 2u64)
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 16u8, 16u8, 24u8)
+    ui_render_frame(mut fb, w, t, st, 50.0f32, 50.0f32)
+    let buf = uir_buf(fb)
+    // Outside the scope rect, even-parity pixels dim to (40,40,40); odd stay
+    // clear. (50,50) sums even, (51,50) odd.
+    let (d1, d2, d3) = uir_at_w(buf, 64u64, 50u64, 50u64)
+    assert d1 == 40u8 && d2 == 40u8 && d3 == 40u8
+    let (d4, d5, d6) = uir_at_w(buf, 64u64, 51u64, 50u64)
+    assert d4 == 16u8 && d5 == 16u8 && d6 == 24u8
+    // Inside the scope rect the same parity stays untouched: (16,8) sums even
+    // but sits within the button rect (0,0)-(32,16).
+    let (i1, i2, i3) = uir_at_w(buf, 64u64, 16u64, 8u64)
+    assert i1 == 16u8 && i2 == 16u8 && i3 == 24u8
+}
