@@ -174,3 +174,37 @@ test "render: z-buffer resolves overlap in favor of the nearer cube" {
     // Center pixel follows the NEAR cube under depth testing.
     assert rc == ra
 }
+
+test "render: textured rasterization samples the atlas tile" {
+    let cam = rcam_new(v3(0.0f32, 0.0f32, 4.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.1f32, 10.0f32)
+    let light = RLight { dir: v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32 }
+    let s = rscene_new(cam, light)
+    let cube = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 0.5f32)
+    s.insts.push(RMeshInst { mesh: 0u64, t: transform_identity() })
+    let meshes = Vec.new<Mesh>()
+    meshes.push(cube)
+    let plan = rscene_compile(s, meshes)
+    // Solid-red tile 0 atlas: every texel of tile 0 is (200,0,0,255).
+    let side = ATLAS_N * ATLAS_TILE
+    let atlas = Vec.new<u8>()
+    let i = 0u64
+    while i < side * side {
+        let tx = i % side
+        let ty = i / side
+        if tx < ATLAS_TILE && ty < ATLAS_TILE {
+            atlas.push(200u8); atlas.push(0u8); atlas.push(0u8); atlas.push(255u8)
+        } else {
+            atlas.push(0u8); atlas.push(0u8); atlas.push(0u8); atlas.push(255u8)
+        }
+        i = i + 1u64
+    }
+    let fb = fb_new(32u64, 32u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let drawn = rplan_rasterize_tex(mut fb, plan, atlas.view_of(), side, 0u64)
+    assert drawn == cube.idx_n / 3u64
+    let buf = uir_buf(fb)
+    // Front face fully lit (ambient 0.2 + Lambert 0.8): texel red passes at
+    // full strength in the silhouette center.
+    let (r1, g1, b1) = uir_at_w(buf, 32u64, 16u64, 16u64)
+    assert r1 == 200u8 && g1 == 0u8 && b1 == 0u8
+}
