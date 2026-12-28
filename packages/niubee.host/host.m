@@ -118,6 +118,9 @@ static void pump_events(void) {
 - (void)flagsChanged:(NSEvent *)event {}
 @end
 
+static id g_key_monitor = nil;
+static id g_mouse_monitor = nil;
+
 // Pointer lock (FPS feel): while locked the cursor is hidden and raw mouse
 // deltas drive the view; unlocked on Tab or when the window resigns key so
 // the user always gets their cursor back.
@@ -152,6 +155,27 @@ static void nh_unlock_mouse(const char *why) {
     g_mouse_have_prev = 0;
 }
 
+
+// Accumulate one cursor-position sample into the look-delta accumulators.
+// Called from the per-frame poll (see nh_begin_frame): polling the global
+// cursor position is focus/key/monitor-delivery independent, unlike event
+// monitors which silently stop delivering in several focus states.
+static void nh_accum_location(NSPoint p) {
+    if (g_mouse_have_prev) {
+        float ddx = (float)(p.x - g_mouse_px);
+        float ddy = (float)(p.y - g_mouse_py);
+        if (ddx > 200.0f) ddx = 200.0f;
+        if (ddx < -200.0f) ddx = -200.0f;
+        if (ddy > 200.0f) ddy = 200.0f;
+        if (ddy < -200.0f) ddy = -200.0f;
+        g_mouse_dx += ddx;
+        // mouseLocation is y-up; contract is screen-down-positive.
+        g_mouse_dy -= ddy;
+    }
+    g_mouse_px = p.x;
+    g_mouse_py = p.y;
+    g_mouse_have_prev = 1;
+}
 
 static NSEvent *mouse_monitor(NSEvent *ev) {
     NSEventType t = [ev type];
@@ -362,11 +386,14 @@ int nh_init(int w, int h, const char *title) {
         [g_ctx.window makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
         __block NHCtx *ctxp = &g_ctx;
-        [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskKeyDown | NSEventMaskKeyUp) handler:^NSEvent *(NSEvent *e) {
+        // Retain the monitors: addLocalMonitorForEventsMatchingMask returns an
+        // object that must be kept alive; dropping it lets ARC free it and the
+        // monitor silently stops delivering events (dead input state).
+        g_key_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskKeyDown | NSEventMaskKeyUp) handler:^NSEvent *(NSEvent *e) {
             key_monitor(e);
             return e;
         }];
-        [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp) handler:^NSEvent *(NSEvent *e) {
+        g_mouse_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp) handler:^NSEvent *(NSEvent *e) {
             mouse_monitor(e);
             return e;
         }];
@@ -538,11 +565,14 @@ static void nh_warp_center(void) {
     // On-demand confinement: only intervene when the cursor leaves the window
     // (or strays far from center). Warping every frame fought the OS cursor
     // and polluted the delta stream; free movement inside the window is fine.
+    // Confine ONLY on true escape (cursor outside the window rect). An earlier
+    // ">80px from center" rule fought fast drags: the warp snapped the cursor
+    // back mid-motion so every delivered event read as a zero delta and the
+    // view ignored the user entirely (telemetry: 8000 frames of 0.0 during an
+    // active drag). Free roaming inside the window keeps deltas flowing.
     NSPoint loc = [NSEvent mouseLocation];
-    CGFloat dx = fabs(loc.x - NSMidX(scr));
-    CGFloat dy = fabs(loc.y - NSMidY(scr));
     BOOL outside = loc.x < scr.origin.x || loc.x > scr.origin.x + scr.size.width || loc.y < scr.origin.y || loc.y > scr.origin.y + scr.size.height;
-    if (!outside && dx < 80.0 && dy < 80.0) return;
+    if (!outside) return;
     // AppKit screen coords are bottom-left origin; CGWarpMouseCursorPosition
     // takes top-left origin coords - feeding it AppKit Y mirrors the warp
     // target vertically and injects a huge constant delta every frame (the
@@ -558,6 +588,11 @@ static void nh_warp_center(void) {
 
 int nh_begin_frame(void) {
     nh_warp_center();
+    // Poll the global cursor position every frame while locked (or while the
+    // window is key): independent of event-monitor delivery and focus states.
+    if (g_mouse_locked || (g_ctx.window != nil && [g_ctx.window isKeyWindow])) {
+        nh_accum_location([NSEvent mouseLocation]);
+    }
     if (!g_ctx.ready) return 1;
     @autoreleasepool {
         pump_events();
