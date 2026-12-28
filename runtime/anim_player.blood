@@ -1,0 +1,184 @@
+namespace niubee.runtime
+
+// Animation player (Godot-benchmark round 34): the AnimationPlayer equivalent
+// in pure data form. An animation is a set of scalar tracks; each track is a
+// sorted keyframe list (time, value) interpolated linearly. The player plays
+// named animations at a speed scale with optional looping, and exposes current
+// track values for renderers or logic to consume. No closures, no allocation
+// in the step path (fixed-size key arrays), fully deterministic - the same
+// playback history always yields the same sampled values.
+//
+// Property identity is numeric (prop ids): the game maps ids to its own fields
+// at consumption time, keeping this layer host-agnostic and serializable.
+
+pub const AP_MAX_ANIMS: u64 = 16u64
+pub const AP_MAX_TRACKS: u64 = 4u64
+pub const AP_MAX_KEYS: u64 = 16u64
+
+@derive(Copy) pub struct ApKey {
+    pub t: f32
+    pub v: f32
+}
+
+@derive(Copy) pub struct ApTrack {
+    /// Game-defined property id this track drives.
+    pub prop: u64
+    pub n: u64
+    /// Keyframes sorted by ascending t; entries beyond n are zero defaults.
+    pub keys: [ApKey; 16]
+}
+
+@derive(Copy) pub struct ApAnim {
+    /// Numeric animation id (name hash or registry index).
+    pub name_id: u64
+    pub duration: f32
+    pub is_loop: bool
+    pub track_n: u64
+    pub tracks: [ApTrack; 4]
+}
+
+pub struct AnimPlayer {
+    pub anims: Vec<ApAnim>
+    /// Index into anims; -1 = nothing playing.
+    pub current: i64
+    pub t: f32
+    pub speed: f32
+    pub finished: bool
+}
+
+pub fn ap_new() -> AnimPlayer {
+    AnimPlayer { anims: Vec.new<ApAnim>(), current: -1i64, t: 0.0f32, speed: 1.0f32, finished: false }
+}
+
+/// Make an empty animation shell with room for `track_n` tracks.
+pub fn ap_anim_shell(name_id: u64, duration: f32, is_loop: bool, track_n: u64) -> ApAnim {
+    let zero_key = ApKey { t: 0.0f32, v: 0.0f32 }
+    let zero_track = ApTrack { prop: 0u64, n: 0u64, keys: [zero_key; 16] }
+    let tracks = [zero_track; 4]
+    let i = 0u64
+    while i < track_n {
+        tracks[i] = ApTrack { prop: i, n: 0u64, keys: [zero_key; 16] }
+        i = i + 1u64
+    }
+    return ApAnim { name_id: name_id, duration: duration, is_loop: is_loop, track_n: track_n, tracks: tracks }
+}
+
+/// Set one keyframe on track `ti` of animation slot `ai` (insertion order,
+/// re-sorted by t). Refused on bad indices or key overflow.
+pub fn ap_set_key(mut p: AnimPlayer, ai: u64, ti: u64, t: f32, v: f32) -> bool {
+    if ai >= p.anims.len() { return false }
+    let tr = p.anims[ai].tracks[ti]
+    if tr.n >= AP_MAX_KEYS { return false }
+    let keys = tr.keys
+    let n = tr.n
+    let placed = false
+    let i = 0u64
+    while i < n {
+        if !placed && t <= keys[i].t {
+            // Shift right from i.
+            let j = n
+            while j > i {
+                keys[j] = keys[j - 1u64]
+                j = j - 1u64
+            }
+            keys[i] = ApKey { t: t, v: v }
+            placed = true
+            break
+        }
+        i = i + 1u64
+    }
+    if !placed {
+        keys[n] = ApKey { t: t, v: v }
+        n = n + 1u64
+    }
+    p.anims[ai].tracks[ti] = ApTrack { prop: tr.prop, n: n, keys: keys }
+    return true
+}
+
+pub fn ap_add_anim(mut p: AnimPlayer, anim: ApAnim) -> bool {
+    if p.anims.len() >= AP_MAX_ANIMS { return false }
+    let i = 0u64
+    while i < p.anims.len() {
+        if p.anims[i].name_id == anim.name_id { return false }
+        i = i + 1u64
+    }
+    p.anims.push(anim)
+    return true
+}
+
+pub fn ap_play(mut p: AnimPlayer, name_id: u64) -> bool {
+    let i = 0u64
+    while i < p.anims.len() {
+        if p.anims[i].name_id == name_id {
+            p.current = i.to_i64()
+            p.t = 0.0f32
+            p.finished = false
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+pub fn ap_stop(mut p: AnimPlayer) {
+    p.current = -1i64
+    p.t = 0.0f32
+    p.finished = false
+}
+
+/// Advance playback by dt scaled by speed. Non-looping animations pin at the
+/// end and raise finished; looping ones wrap by whole periods.
+pub fn ap_step(mut p: AnimPlayer, dt: f32) {
+    if p.current < 0i64 { return }
+    let idx = p.current.to_u64()
+    let dur = p.anims[idx].duration
+    if dur <= 0.0f32 { return }
+    p.t = p.t + dt * p.speed
+    if p.anims[idx].is_loop {
+        while p.t >= dur {
+            p.t = p.t - dur
+        }
+    } else if p.t >= dur {
+        p.t = dur
+        p.finished = true
+    }
+}
+
+/// Linear interpolation of one track at the current playhead; clamped at both
+/// ends. Returns 0 for unknown slots.
+pub fn ap_value(p: AnimPlayer, track: u64) -> f32 {
+    if p.current < 0i64 { return 0.0f32 }
+    let idx = p.current.to_u64()
+    if track >= p.anims[idx].track_n { return 0.0f32 }
+    let tr = p.anims[idx].tracks[track]
+    if tr.n == 0u64 { return 0.0f32 }
+    if p.t <= tr.keys[0].t { return tr.keys[0].v }
+    if p.t >= tr.keys[tr.n - 1u64].t { return tr.keys[tr.n - 1u64].v }
+    let i = 0u64
+    while i + 1u64 < tr.n {
+        let a = tr.keys[i]
+        let b = tr.keys[(i + 1u64)]
+        if p.t >= a.t && p.t <= b.t {
+            let span = b.t - a.t
+            let f = if span > 0.0f32 { (p.t - a.t) / span } else { 0.0f32 }
+            return a.v + (b.v - a.v) * f
+        }
+        i = i + 1u64
+    }
+    return tr.keys[tr.n - 1u64].v
+}
+
+/// Sample every track of the current animation into parallel arrays; returns
+/// the count written.
+pub fn ap_sample_all(p: AnimPlayer, mut props: Vec<u64>, mut vals: Vec<f32>) -> u64 {
+    if p.current < 0i64 { return 0u64 }
+    let idx = p.current.to_u64()
+    let tn = p.anims[idx].track_n
+    let i = 0u64
+    while i < tn {
+        props.push(p.anims[idx].tracks[i].prop)
+        vals.push(ap_value(p, i))
+        i = i + 1u64
+    }
+    return tn
+}

@@ -1,0 +1,101 @@
+namespace niubee.runtime
+
+fn ap_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn ap_ramp_anim(is_loop: bool) -> ApAnim {
+    let a = ap_anim_shell(1u64, 1.0f32, is_loop, 1u64)
+    assert ap_set_key_in_shell(mut a, 0u64, 0.0f32, 0.0f32)
+    assert ap_set_key_in_shell(mut a, 0u64, 1.0f32, 10.0f32)
+    return a
+}
+
+// Helper: set keys directly on a shell before adding (shell tracks start empty).
+fn ap_set_key_in_shell(mut a: ApAnim, ti: u64, t: f32, v: f32) -> bool {
+    let tr = a.tracks[ti]
+    let n = tr.n
+    if n >= 16u64 { return false }
+    let keys = tr.keys
+    keys[n] = ApKey { t: t, v: v }
+    a.tracks[ti] = ApTrack { prop: tr.prop, n: n + 1u64, keys: keys }
+    return true
+}
+
+test "anim player: linear interpolation between keys" {
+    let p = ap_new()
+    assert ap_add_anim(mut p, ap_ramp_anim(false))
+    assert ap_play(mut p, 1u64)
+    ap_step(mut p, 0.5f32)
+    assert ap_close(ap_value(p, 0u64), 5.0f32, 1.0e-4)
+    ap_step(mut p, 0.5f32)
+    assert p.finished
+    assert ap_close(ap_value(p, 0u64), 10.0f32, 1.0e-4)
+    // Clamped past the end.
+    ap_step(mut p, 1.0f32)
+    assert ap_close(ap_value(p, 0u64), 10.0f32, 1.0e-4)
+}
+
+test "anim player: looping wraps by whole periods" {
+    let p = ap_new()
+    assert ap_add_anim(mut p, ap_ramp_anim(true))
+    assert ap_play(mut p, 1u64)
+    ap_step(mut p, 1.5f32)
+    assert !p.finished
+    // Wrapped to t=0.5 -> value 5.
+    assert ap_close(ap_value(p, 0u64), 5.0f32, 1.0e-4)
+    // Speed scale doubles advancement: replay from zero at speed 2, one
+    // quarter-second step lands mid-ramp (value 5 instead of 2.5).
+    p.speed = 2.0f32
+    assert ap_play(mut p, 1u64)
+    ap_step(mut p, 0.25f32)
+    assert ap_close(ap_value(p, 0u64), 5.0f32, 1.0e-4)
+}
+
+test "anim player: multi-track sampling in order" {
+    let p = ap_new()
+    let a = ap_anim_shell(2u64, 1.0f32, false, 2u64)
+    assert ap_set_key_in_shell(mut a, 0u64, 0.0f32, 0.0f32)
+    assert ap_set_key_in_shell(mut a, 0u64, 1.0f32, 100.0f32)
+    assert ap_set_key_in_shell(mut a, 1u64, 0.0f32, 5.0f32)
+    assert ap_set_key_in_shell(mut a, 1u64, 1.0f32, 15.0f32)
+    assert ap_add_anim(mut p, a)
+    assert ap_play(mut p, 2u64)
+    ap_step(mut p, 0.25f32)
+    let props = Vec.new<u64>()
+    let vals = Vec.new<f32>()
+    let n = ap_sample_all(p, mut props, mut vals)
+    assert n == 2u64 && props.len() == 2u64 && vals.len() == 2u64
+    assert props[0] == 0u64 && props[1] == 1u64
+    assert ap_close(vals[0], 25.0f32, 1.0e-4)
+    assert ap_close(vals[1], 7.5f32, 1.0e-4)
+}
+
+fn ap_build_player() -> AnimPlayer {
+    let q = ap_new()
+    assert ap_add_anim(mut q, ap_ramp_anim(true))
+    assert ap_play(mut q, 1u64)
+    return q
+}
+
+test "anim player: guards and determinism" {
+    let p = ap_new()
+    assert !ap_play(mut p, 99u64)
+    // Nothing playing samples zero.
+    assert ap_value(p, 0u64) == 0.0f32
+    assert ap_sample_all(p, mut Vec.new<u64>(), mut Vec.new<f32>()) == 0u64
+    // Duplicate animation ids refused.
+    assert ap_add_anim(mut p, ap_ramp_anim(false))
+    assert !ap_add_anim(mut p, ap_ramp_anim(false))
+    // Identical playback histories sample identically.
+    let a = ap_build_player()
+    let b = ap_build_player()
+    let i = 0u64
+    while i < 50u64 {
+        ap_step(mut a, 0.037f32)
+        ap_step(mut b, 0.037f32)
+        i = i + 1u64
+    }
+    assert a.t == b.t && ap_value(a, 0u64) == ap_value(b, 0u64)
+}
