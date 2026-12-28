@@ -29,6 +29,9 @@ const K_BACK: u32 = 1u32 << 4
 const K_SL: u32 = 1u32 << 5
 const K_SR: u32 = 1u32 << 6
 const M_L: u32 = 1u32 << 0
+const K_RELOAD: u32 = 1u32 << 7
+const RELOAD_T: f32 = 1.5f32
+const MAG_SIZE: i32 = 30
 
 struct Bot {
     pub px: f32
@@ -66,6 +69,8 @@ struct GameState {
     pub round_t: f32
     pub fire_cd: f32
     pub prev_fire: bool
+    pub reloading: bool
+    pub reload_t: f32
     pub rng_s: u64
     pub bots: Vec<Bot>
 }
@@ -121,6 +126,7 @@ pub fn game_new() -> GameState {
         yaw: 0.0f32, pitch: 0.0f32,
         hp: 100, ammo: 30, reserve: 90, kills: 0, rounds: 0,
         dead_t: 0.0f32, round_t: 0.0f32, fire_cd: 0.0f32, prev_fire: false,
+        reloading: false, reload_t: 0.0f32,
         rng_s: 0x9E3779B97F4A7C15u64,
         bots: mut_bots,
     }
@@ -161,6 +167,20 @@ pub fn sim_step(move g: GameState, inp: InputSample, statics: Vec<niubee.runtime
         n.pz = (moved.min.z + moved.max.z) * 0.5f32
         n.py = moved.min.y
         if n.vy < 0.0f32 && n.py <= 0.001f32 { n.vy = 0.0f32; n.py = 0.0f32 }
+        // Reload: hold R to start; completes after RELOAD_T seconds.
+        if n.reloading {
+            n.reload_t = n.reload_t - dt
+            if n.reload_t <= 0.0f32 {
+                let need = MAG_SIZE - n.ammo
+                let take = if need < n.reserve { need } else { n.reserve }
+                n.ammo = n.ammo + take
+                n.reserve = n.reserve - take
+                n.reloading = false
+            }
+        } else if (inp.keys & K_RELOAD) != 0u32 && n.ammo < MAG_SIZE && n.reserve > 0 {
+            n.reloading = true
+            n.reload_t = RELOAD_T
+        }
         // Hitscan fire on mouse-left edge.
         n.fire_cd = n.fire_cd - dt
         let fire_now = (inp.btns & M_L) != 0u32

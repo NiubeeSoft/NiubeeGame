@@ -30,6 +30,7 @@ enum {
     NH_KEY_LEFT = 1u << 0, NH_KEY_RIGHT = 1u << 1, NH_KEY_JUMP = 1u << 2,
     NH_KEY_FWD = 1u << 3, NH_KEY_BACK = 1u << 4,
     NH_KEY_STRAFE_L = 1u << 5, NH_KEY_STRAFE_R = 1u << 6,
+    NH_KEY_RELOAD = 1u << 7,
 };
 
 // Windowed state. Wayland is deferred: X11 covers native X sessions and
@@ -368,6 +369,7 @@ static void nh_pump_events(void) {
             if (ks == XK_s || ks == XK_Down) g_ctx.keys |= NH_KEY_BACK;
             if (ks == XK_a) g_ctx.keys |= NH_KEY_STRAFE_L;
             if (ks == XK_d) g_ctx.keys |= NH_KEY_STRAFE_R;
+            if (ks == XK_r) g_ctx.keys |= NH_KEY_RELOAD;
             if (ks == XK_Escape) g_ctx.quit = 1;
         } else if (ev.type == MotionNotify) {
             if (g_mouse_have_prev) {

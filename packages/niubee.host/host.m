@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <AppKit/AppKit.h>
+#include <ApplicationServices/ApplicationServices.h>
 #include "render3d_common.h"
 #include <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
@@ -35,6 +36,7 @@ enum {
     NH_KEY_BACK = 1u << 4,
     NH_KEY_STRAFE_L = 1u << 5,
     NH_KEY_STRAFE_R = 1u << 6,
+    NH_KEY_RELOAD = 1u << 7,
 };
 
 typedef struct {
@@ -103,6 +105,11 @@ static void pump_events(void) {
     }
 }
 
+// Pointer lock (FPS feel): while locked the cursor is hidden and raw mouse
+// deltas drive the view; unlocked on Tab or when the window resigns key so
+// the user always gets their cursor back.
+static int g_mouse_locked = 0;
+
 // Mouse look state (FPS input): accumulated screen-space deltas reset on read.
 static float g_mouse_dx = 0.0f;
 static float g_mouse_dy = 0.0f;
@@ -110,6 +117,23 @@ static double g_mouse_px = 0.0;
 static double g_mouse_py = 0.0;
 static int g_mouse_have_prev = 0;
 static uint32_t g_mouse_btns = 0;
+
+static void nh_lock_mouse(void) {
+    if (g_mouse_locked) return;
+    g_mouse_locked = 1;
+    CGAssociateMouseAndMouseCursorPosition(false);
+    CGDisplayHideCursor(kCGDirectMainDisplay);
+    g_mouse_have_prev = 0;
+}
+
+static void nh_unlock_mouse(void) {
+    if (!g_mouse_locked) return;
+    g_mouse_locked = 0;
+    CGAssociateMouseAndMouseCursorPosition(true);
+    CGDisplayShowCursor(kCGDirectMainDisplay);
+    g_mouse_have_prev = 0;
+}
+
 
 static NSEvent *mouse_monitor(NSEvent *ev) {
     NSEventType t = [ev type];
@@ -125,6 +149,7 @@ static NSEvent *mouse_monitor(NSEvent *ev) {
         g_mouse_have_prev = 1;
     } else if (t == NSEventTypeLeftMouseDown) {
         g_mouse_btns |= 1u;
+        nh_lock_mouse();
     } else if (t == NSEventTypeLeftMouseUp) {
         g_mouse_btns &= ~1u;
     } else if (t == NSEventTypeRightMouseDown) {
@@ -145,6 +170,8 @@ static void on_key(NSEvent *ev, BOOL down) {
         case 1: case 125: if (down) g_ctx.keys |= NH_KEY_BACK; else g_ctx.keys &= ~NH_KEY_BACK; break;
         case 0: if (down) g_ctx.keys |= NH_KEY_STRAFE_L; else g_ctx.keys &= ~NH_KEY_STRAFE_L; break;
         case 2: if (down) g_ctx.keys |= NH_KEY_STRAFE_R; else g_ctx.keys &= ~NH_KEY_STRAFE_R; break;
+        case 15: if (down) g_ctx.keys |= NH_KEY_RELOAD; else g_ctx.keys &= ~NH_KEY_RELOAD; break;
+        case 48: if (down) nh_unlock_mouse(); break;
         case 53: g_ctx.quit = 1; break;
         default: break;
     }
@@ -293,6 +320,12 @@ int nh_init(int w, int h, const char *title) {
         [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged | NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp) handler:^NSEvent *(NSEvent *e) {
             mouse_monitor(e);
             return e;
+        }];
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidResignKeyNotification
+                                                          object:g_ctx.window
+                                                           queue:[NSOperationQueue mainQueue]
+                                                      usingBlock:^(NSNotification *note) {
+            nh_unlock_mouse();
         }];
 
         // wgpu: instance -> adapter -> device (AllowSpontaneous + pump, the
@@ -1455,7 +1488,8 @@ uint32_t nh_keys(void) { return g_ctx.keys; }
 void nh_rumble(int ms, float strong, float weak) { (void)ms; (void)strong; (void)weak; }
 
 int nh_should_quit(void) { return g_ctx.quit; }
-void nh_shutdown(void) { g_ctx.ready = 0; }
+void nh_shutdown(void) {
+    nh_unlock_mouse(); g_ctx.ready = 0; }
 
 // ---- FPS mouse input contract ----
 float nh_mouse_dx(void) { float v = g_mouse_dx; g_mouse_dx = 0.0f; return v; }

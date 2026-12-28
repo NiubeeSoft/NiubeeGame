@@ -28,6 +28,9 @@
 #ifndef VK_DOWN
 #define VK_DOWN 0x28
 #endif
+#ifndef VK_R
+#define VK_R 0x52
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -43,6 +46,7 @@ enum {
     NH_KEY_BACK = 1u << 4,
     NH_KEY_STRAFE_L = 1u << 5,
     NH_KEY_STRAFE_R = 1u << 6,
+    NH_KEY_RELOAD = 1u << 7,
 };
 
 typedef struct {
@@ -245,6 +249,7 @@ static LRESULT CALLBACK nh_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             else if (wp == VK_S || wp == VK_DOWN) g_ctx.keys |= NH_KEY_BACK;
             else if (wp == VK_A) g_ctx.keys |= NH_KEY_STRAFE_L;
             else if (wp == VK_D) g_ctx.keys |= NH_KEY_STRAFE_R;
+            else if (wp == VK_R) g_ctx.keys |= NH_KEY_RELOAD;
             else if (wp == VK_ESCAPE) g_ctx.quit = 1;
             return 0;
         case WM_KEYUP:
