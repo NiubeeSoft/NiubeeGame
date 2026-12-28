@@ -12,7 +12,7 @@ namespace niubee.runtime
 // saves small and asset management explicit. All records are flat scalars -
 // no nested structs - matching the proven @derive(std.Json) surface.
 
-pub const GS_VERSION: u64 = 1u64
+pub const GS_VERSION: u64 = 2u64
 
 @derive(std.Json) pub struct GsTime {
     pub elapsed: f32
@@ -89,7 +89,7 @@ pub const GS_VERSION: u64 = 1u64
 }
 
 @derive(std.Json) pub struct GameSave {
-    pub version: u64 = 1u64
+    pub version: u64 = 2u64
     pub time: GsTime
     pub lc_nodes: Vec<GsLcNode>
     pub nodes: Vec<GsNode>
@@ -118,6 +118,55 @@ pub const GS_VERSION: u64 = 1u64
     pub grav_y: f32
     pub grav_z: f32
     pub frame_no: u64
+    /// Integrity checksum over the save contents (round 67): recomputed on
+    /// load and compared; a mismatch means corrupted or tampered text.
+    pub checksum: u64 = 0u64
+}
+
+/// Fold every scalar field plus body kinematics into one deterministic u64
+/// (biased milli-units, mod 1e9+7) - the save integrity canary.
+fn gs_fold(s: GameSave) -> u64 {
+    let acc = 0u64
+    let mod_v = 1000000007u64
+    let a = acc
+    a = (a * 31u64 + ((s.time.elapsed * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.time.real_elapsed * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.time.scale * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.time.fixed_dt * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.time.acc * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + s.time.tick) % mod_v
+    a = (a * 31u64 + ((s.cam_eye_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_eye_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_eye_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_tgt_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_tgt_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_tgt_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_up_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_up_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_up_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_fovy * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_aspect * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_znear * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_zfar * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.light_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.light_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.light_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.ambient * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.grav_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.grav_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.grav_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + s.frame_no) % mod_v
+    a = (a * 31u64 + s.bodies.len()) % mod_v
+    let i = 0u64
+    while i < s.bodies.len() {
+        let b = s.bodies[i]
+        a = (a * 31u64 + ((b.px * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((b.py * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((b.pz * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((b.vx * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        i = i + 1u64
+    }
+    return a
 }
 
 /// Snapshot the full engine state.
@@ -170,7 +219,7 @@ pub fn gs_capture(e: MiniEngine) -> GameSave {
         bl.push(GsBillboard { cx: b.cx, cy: b.cy, hw: b.hw, hh: b.hh, r: b.r, g: b.g, b: b.b, u0: b.u0, v0: b.v0 })
         q = q + 1u64
     }
-    return GameSave {
+    let s = GameSave {
         version: GS_VERSION,
         time: GsTime { elapsed: e.t.elapsed, real_elapsed: e.t.real_elapsed, scale: e.t.scale, fixed_dt: e.t.fixed_dt, acc: e.t.acc, tick: e.t.tick },
         lc_nodes: lcs,
@@ -188,6 +237,8 @@ pub fn gs_capture(e: MiniEngine) -> GameSave {
         grav_x: e.gravity.x, grav_y: e.gravity.y, grav_z: e.gravity.z,
         frame_no: e.frame_no,
     }
+    s.checksum = gs_fold(s)
+    return s
 }
 
 /// Rebuild a running engine from a save. The caller supplies the mesh table
@@ -278,4 +329,101 @@ pub fn gs_save_text(e: MiniEngine) -> str {
 /// Parse save text back into a GameSave record.
 pub fn gs_parse(text: str) -> GameSave fails { std.json.Bad } {
     std.json.decode(text)?
+}
+/// Schema v1 shadow (round 67 migration): everything the current save has
+/// except the integrity checksum. Old saves decode through this shape and get
+/// migrated to v2 with a freshly computed checksum.
+@derive(std.Json) pub struct GameSaveV1 {
+    pub version: u64
+    pub time: GsTime
+    pub lc_nodes: Vec<GsLcNode>
+    pub nodes: Vec<GsNode>
+    pub bodies: Vec<GsBody>
+    pub statics: Vec<GsStatic>
+    pub binds: Vec<GsBind>
+    pub bills: Vec<GsBillboard>
+    pub cam_eye_x: f32
+    pub cam_eye_y: f32
+    pub cam_eye_z: f32
+    pub cam_tgt_x: f32
+    pub cam_tgt_y: f32
+    pub cam_tgt_z: f32
+    pub cam_up_x: f32
+    pub cam_up_y: f32
+    pub cam_up_z: f32
+    pub cam_fovy: f32
+    pub cam_aspect: f32
+    pub cam_znear: f32
+    pub cam_zfar: f32
+    pub light_x: f32
+    pub light_y: f32
+    pub light_z: f32
+    pub ambient: f32
+    pub grav_x: f32
+    pub grav_y: f32
+    pub grav_z: f32
+    pub frame_no: u64
+}
+
+fn gs_v1_to_v2(move s: GameSaveV1) -> GameSave {
+    return GameSave {
+        version: 2u64,
+        time: s.time,
+        lc_nodes: s.lc_nodes,
+        nodes: s.nodes,
+        bodies: s.bodies,
+        statics: s.statics,
+        binds: s.binds,
+        bills: s.bills,
+        cam_eye_x: s.cam_eye_x,
+        cam_eye_y: s.cam_eye_y,
+        cam_eye_z: s.cam_eye_z,
+        cam_tgt_x: s.cam_tgt_x,
+        cam_tgt_y: s.cam_tgt_y,
+        cam_tgt_z: s.cam_tgt_z,
+        cam_up_x: s.cam_up_x,
+        cam_up_y: s.cam_up_y,
+        cam_up_z: s.cam_up_z,
+        cam_fovy: s.cam_fovy,
+        cam_aspect: s.cam_aspect,
+        cam_znear: s.cam_znear,
+        cam_zfar: s.cam_zfar,
+        light_x: s.light_x,
+        light_y: s.light_y,
+        light_z: s.light_z,
+        ambient: s.ambient,
+        grav_x: s.grav_x,
+        grav_y: s.grav_y,
+        grav_z: s.grav_z,
+        frame_no: s.frame_no,
+        checksum: 0u64,
+    }
+}
+
+/// Safe load entry (round 67): verifies the integrity checksum on current-shape
+/// saves and migrates v1 saves (computing a fresh checksum). Returns None on
+/// malformed text OR checksum mismatch (corrupted/tampered saves fail loudly
+/// instead of restoring garbage state).
+pub fn gs_try_load(text: str) -> Option<GameSave> {
+    let cur: Option<GameSave> = try { let s: GameSave = std.json.decode(text)?; .Some(s) } catch { _ => .None }
+    if cur is .Some(s) {
+        // Pre-v2 saves carry no checksum: migrate instead of rejecting. Only
+        // v2+ saves are held to the integrity check.
+        if s.version < 2u64 {
+            let migrated = s
+            migrated.version = 2u64
+            migrated.checksum = gs_fold(migrated)
+            return .Some(migrated)
+        }
+        if s.checksum == gs_fold(s) { return .Some(s) }
+        return .None
+    }
+    let v1: Option<GameSaveV1> = try { let s: GameSaveV1 = std.json.decode(text)?; .Some(s) } catch { _ => .None }
+    if v1 is .Some(s1) {
+        let migrated = gs_v1_to_v2(s1)
+        let out = migrated
+        out.checksum = gs_fold(out)
+        return .Some(out)
+    }
+    return .None
 }

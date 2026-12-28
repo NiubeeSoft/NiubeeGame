@@ -102,3 +102,69 @@ test "game save: fresh engine snapshots and restores cleanly" {
         assert b.frame_no == 1u64
     } else { assert false }
 }
+
+fn gsv_engine() -> MiniEngine {
+    let e_opt = si_instantiate(si_demo_doc(), gs_meshes(), 1.0f32 / 60.0f32)
+    if e_opt is .Some(e) { return e }
+    return me_new(1.0f32 / 60.0f32)
+}
+
+test "game save checksum: clean round-trip passes, corruption fails loudly" {
+    let e = gsv_engine()
+    let i = 0u64
+    while i < 30u64 {
+        let _r = me_frame(mut e, 1.0f32 / 60.0f32)
+        i = i + 1u64
+    }
+    let text = gs_save_text(e)
+    let ok = gs_try_load(text)
+    if ok is .Some(s) {
+        assert s.version == 2u64
+        assert s.checksum != 0u64
+    } else { assert false }
+    // A hand-written save with a bogus checksum must be rejected.
+    let bad = "{\n  \"version\": 2,\n  \"time\": {\"elapsed\": 999.0, \"real_elapsed\": 0.0, \"scale\": 1.0, \"fixed_dt\": 0.0166667, \"acc\": 0.0, \"tick\": 0},\n  \"lc_nodes\": [], \"nodes\": [], \"bodies\": [], \"statics\": [], \"binds\": [], \"bills\": [],\n  \"cam_eye_x\": 0.0, \"cam_eye_y\": 0.0, \"cam_eye_z\": 5.0, \"cam_tgt_x\": 0.0, \"cam_tgt_y\": 0.0, \"cam_tgt_z\": 0.0, \"cam_up_x\": 0.0, \"cam_up_y\": 1.0, \"cam_up_z\": 0.0, \"cam_fovy\": 1.2, \"cam_aspect\": 1.6, \"cam_znear\": 0.05, \"cam_zfar\": 64.0,\n  \"light_x\": 0.0, \"light_y\": 1.0, \"light_z\": 0.0, \"ambient\": 0.3, \"grav_x\": 0.0, \"grav_y\": -20.0, \"grav_z\": 0.0, \"frame_no\": 0,\n  \"checksum\": 12345\n}"
+    assert gs_try_load(bad) is .None
+}
+
+test "game save migration: v1 shadow upgrades with fresh checksum" {
+    let v1 = GameSaveV1 {
+        version: 1u64,
+        time: GsTime { elapsed: 1.0f32, real_elapsed: 1.0f32, scale: 1.0f32, fixed_dt: 1.0f32 / 60.0f32, acc: 0.0f32, tick: 60u64 },
+        lc_nodes: Vec.new<GsLcNode>(),
+        nodes: Vec.new<GsNode>(),
+        bodies: Vec.new<GsBody>(),
+        statics: Vec.new<GsStatic>(),
+        binds: Vec.new<GsBind>(),
+        bills: Vec.new<GsBillboard>(),
+        cam_eye_x: 0.0f32, cam_eye_y: 0.0f32, cam_eye_z: 5.0f32,
+        cam_tgt_x: 0.0f32, cam_tgt_y: 0.0f32, cam_tgt_z: 0.0f32,
+        cam_up_x: 0.0f32, cam_up_y: 1.0f32, cam_up_z: 0.0f32,
+        cam_fovy: 1.2f32, cam_aspect: 1.6f32, cam_znear: 0.05f32, cam_zfar: 64.0f32,
+        light_x: 0.0f32, light_y: 1.0f32, light_z: 0.0f32, ambient: 0.3f32,
+        grav_x: 0.0f32, grav_y: -20.0f32, grav_z: 0.0f32,
+        frame_no: 60u64,
+    }
+    let text = std.json.encode(v1)
+    let m = gs_try_load(text)
+    if m is .Some(s) {
+        assert s.version == 2u64
+        assert s.checksum != 0u64
+        assert s.time.tick == 60u64
+        // Re-serializing the migrated save and loading again must verify clean
+        // (the fresh checksum is consistent with the folded contents).
+        let text2 = std.json.encode(s)
+        let again = gs_try_load(text2)
+        if again is .Some(s2) {
+            assert s2.checksum == s.checksum
+        } else { assert false }
+    } else { assert false }
+}
+
+test "game save checksum: identical states fold identically" {
+    let ea = gsv_engine()
+    let eb = gsv_engine()
+    let ta = gs_save_text(ea)
+    let tb = gs_save_text(eb)
+    assert ta == tb
+}
