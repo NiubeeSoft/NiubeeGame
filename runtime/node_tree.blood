@@ -17,6 +17,9 @@ pub const NT_NO_PARENT: i64 = -1i64
     pub parent: i64
     /// Local transform relative to the parent's world transform.
     pub t: Transform3D
+    /// Own visibility flag (round 171); effective visibility also requires
+    /// every ancestor to be visible (Godot CanvasItem inheritance).
+    pub visible: bool = true
 }
 
 // Owns a heap vector, so not Copy; callers pass it by `mut` place.
@@ -134,6 +137,40 @@ fn nt_find_raw(w: NtWorld, id: u64) -> u64 {
 }
 
 /// Number of direct children of a node.
+/// Set a node's own visibility flag (round 171).
+pub fn nt_set_visible(mut w: NtWorld, id: u64, on: bool) -> bool {
+    let i = 0u64
+    while i < w.nodes.len() {
+        if w.nodes[i].id == id { w.nodes[i].visible = on; return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Effective visibility (round 171): false when the node or any ancestor is
+/// hidden - Godot CanvasItem visibility inheritance in deterministic form.
+/// Unknown ids report false; the bounded walk guards malformed parent chains.
+pub fn nt_visible_effective(w: NtWorld, id: u64) -> bool {
+    let cur = id
+    let guard = 0u64
+    while guard < w.nodes.len() + 1u64 {
+        let i = 0u64
+        let found = false
+        let fi = 0u64
+        while i < w.nodes.len() {
+            if w.nodes[i].id == cur { found = true; fi = i }
+            i = i + 1u64
+        }
+        if !found { return false }
+        if !w.nodes[fi].visible { return false }
+        let p = w.nodes[fi].parent
+        if p == NT_NO_PARENT { return true }
+        cur = p.to_u64()
+        guard = guard + 1u64
+    }
+    return false
+}
+
 pub fn nt_child_count(w: NtWorld, id: u64) -> u64 {
     let c = 0u64
     let i = 0u64
