@@ -208,3 +208,64 @@ test "editor data: validation is deterministic" {
         i = i + 1u64
     }
 }
+
+const SI_NODE_JSON: str = "{\"name\":\"crate\",\"parent\":\"\",\"px\":1.0,\"py\":4.0,\"pz\":0.0,\"qx\":0.0,\"qy\":0.0,\"qz\":0.0,\"qw\":1.0,\"has_body\":true,\"body_half\":0.5,\"body_grav\":1.0,\"body_trigger\":false,\"lc_flags\":0,\"mesh\":-1}"
+
+test "migration: v2 document upgrades to current schema" {
+    let text = "{\"version\":2,\"nodes\":[${SI_NODE_JSON}],\"statics\":[],\"boxes\":[]}"
+    let d_opt = si_load_migrated(text)
+    if d_opt is .Some(d) {
+        assert d.version == SI_VER_CURRENT
+        assert d.nodes.len() == 1u64
+        assert d.nodes[0].name == "crate"
+        assert d.props.len() == 0u64
+        assert d.name == ""
+    } else { assert false }
+}
+
+test "migration: v1 document upgrades with empty boxes" {
+    let text = "{\"version\":1,\"nodes\":[${SI_NODE_JSON}],\"statics\":[]}"
+    let d_opt = si_load_migrated(text)
+    if d_opt is .Some(d) {
+        assert d.version == SI_VER_CURRENT
+        assert d.nodes.len() == 1u64
+        assert d.boxes.len() == 0u64
+    } else { assert false }
+}
+
+test "migration: current schema loads directly" {
+    let d = si_doc_new()
+    let n = SiNode { name: "a", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    d.nodes.push(n)
+    assert si_set_prop(mut d, 0u64, "k", 1.0f32)
+    let text = si_save(d)
+    let back = si_load_migrated(text)
+    if back is .Some(b) {
+        assert b.version == SI_VER_CURRENT
+        assert b.nodes.len() == 1u64
+        let v = si_get_prop(b, 0u64, "k")
+        if v is .Some(x) { assert x == 1.0f32 } else { assert false }
+    } else { assert false }
+}
+
+test "migration: garbage yields None and migrated docs instantiate" {
+    assert si_load_migrated("{not json") is .None
+    // End-to-end: a v2 document migrates, validates clean, and runs.
+    let text = "{\"version\":2,\"nodes\":[${SI_NODE_JSON}],\"statics\":[{\"cx\":0.0,\"cy\":-5.0,\"cz\":0.0,\"half\":5.0}],\"boxes\":[]}"
+    let d_opt = si_load_migrated(text)
+    if d_opt is .Some(d) {
+        assert si_validate(d).len() == 0u64
+        let meshes = Vec.new<Mesh>()
+        let e_opt = si_instantiate(d, meshes, 1.0f32 / 60.0f32)
+        if e_opt is .Some(e) {
+            let eng = e
+            let i = 0u64
+            while i < 120u64 {
+                let _r = me_frame(mut eng, 1.0f32 / 60.0f32)
+                i = i + 1u64
+            }
+            // The crate landed on the ground slab.
+            assert eng.phy.bodies[0].pos.y < 1.0f32
+        } else { assert false }
+    } else { assert false }
+}

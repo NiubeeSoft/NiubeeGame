@@ -86,7 +86,7 @@ namespace niubee.runtime
 }
 
 pub fn si_doc_new() -> SceneDoc {
-    SceneDoc { version: 2u64, nodes: Vec.new<SiNode>(), statics: Vec.new<SiStatic>(), boxes: Vec.new<SiBox>(), name: "", notes: "", props: Vec.new<SiProp>() }
+    SceneDoc { version: 3u64, nodes: Vec.new<SiNode>(), statics: Vec.new<SiStatic>(), boxes: Vec.new<SiBox>(), name: "", notes: "", props: Vec.new<SiProp>() }
 }
 
 /// Instantiate a scene document into a running engine. Returns None when the
@@ -235,4 +235,54 @@ pub fn si_validate(d: SceneDoc) -> Vec<SiDiag> {
         p = p + 1u64
     }
     return diags
+}
+
+// ------------------------------------------------- Migration (round 39) ---
+
+// Version-gated loading: std.json.decode is strict about missing fields, so
+// documents written against older schemas (which lacked name/notes/props, or
+// boxes) cannot decode into the current struct at all. Legacy shadow structs
+// mirror the old schemas exactly; si_load_migrated tries current-first, then
+// upgrades each legacy shape field-by-field. Round 38's pitfall, turned into a
+// feature: old scene files keep working forever.
+
+pub const SI_VER_CURRENT: u64 = 3u64
+
+/// Schema v2 shape: everything current except name/notes/props.
+@derive(std.Json) pub struct SceneDocV2 {
+    pub version: u64
+    pub nodes: Vec<SiNode>
+    pub statics: Vec<SiStatic>
+    pub boxes: Vec<SiBox>
+}
+
+/// Schema v1 shape: no boxes either.
+@derive(std.Json) pub struct SceneDocV1 {
+    pub version: u64
+    pub nodes: Vec<SiNode>
+    pub statics: Vec<SiStatic>
+}
+
+fn si_upgrade_v2(move d: SceneDocV2) -> SceneDoc {
+    return SceneDoc { version: SI_VER_CURRENT, nodes: d.nodes, statics: d.statics, boxes: d.boxes, name: "", notes: "", props: Vec.new<SiProp>() }
+}
+
+fn si_upgrade_v1(move d: SceneDocV1) -> SceneDoc {
+    return SceneDoc { version: SI_VER_CURRENT, nodes: d.nodes, statics: d.statics, boxes: Vec.new<SiBox>(), name: "", notes: "", props: Vec.new<SiProp>() }
+}
+
+/// Load a scene document from JSON of ANY known schema version, upgrading
+/// legacy shapes to the current one. Returns None only when the text parses
+/// as none of the known schemas.
+pub fn si_load_migrated(text: str) -> Option<SceneDoc> {
+    // Current schema first (fast path, no upgrade).
+    let cur: Option<SceneDoc> = try { let d: SceneDoc = std.json.decode(text)?; .Some(d) } catch { _ => .None }
+    if cur is .Some(_) { return cur }
+    // v2 (pre name/notes/props).
+    let v2: Option<SceneDoc> = try { let d: SceneDocV2 = std.json.decode(text)?; .Some(si_upgrade_v2(d)) } catch { _ => .None }
+    if v2 is .Some(_) { return v2 }
+    // v1 (pre boxes too).
+    let v1: Option<SceneDoc> = try { let d: SceneDocV1 = std.json.decode(text)?; .Some(si_upgrade_v1(d)) } catch { _ => .None }
+    if v1 is .Some(_) { return v1 }
+    return .None
 }
