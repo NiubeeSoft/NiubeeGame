@@ -1,0 +1,80 @@
+namespace niubee.runtime
+
+// UI render bridge (Godot-benchmark round 31): turns resolved UiWorld layouts
+// plus UiTheme looks into framebuffer pixels through the pure software path -
+// headless, deterministic, and pixel-assertable inside the normal test suite
+// (no host, no GPU). This closes the UI data loop end to end: anchors ->
+// layout -> containers -> theme -> pixels.
+//
+// Painting rules (simple, documented): a control's background fills only when
+// its themed bg alpha is non-zero (transparent backgrounds leave the canvas
+// untouched, like Godot's StyleBoxEmpty); a 1-pixel foreground border always
+// paints, giving every control a visible outline even unthemed. Rects are
+// clipped to the framebuffer bounds.
+
+fn uir_chan(f: f32) -> u8 {
+    let v = f * 255.0f32
+    let c = if v < 0.0f32 { 0.0f32 } else { if v > 255.0f32 { 255.0f32 } else { v } }
+    return c.to_u8()
+}
+
+/// Draw one control (background fill + 1px border) at its resolved rect.
+/// Returns false for unknown or invisible controls.
+pub fn ui_render_draw(mut fb: Framebuffer, w: UiWorld, t: UiTheme, id: u64) -> bool {
+    let found = ui_find(w, id)
+    let have = false
+    let idx = 0u64
+    if found is .Some(v) {
+        have = true
+        idx = v
+    }
+    if !have { return false }
+    let c = w.controls[idx]
+    if !c.visible { return false }
+    let type_name = ""
+    if idx < w.types.len() { type_name = w.types[idx] }
+    let look = uit_look(t, type_name)
+    // Clip the rect to the framebuffer.
+    let x0 = if c.rect.x < 0.0f32 { 0.0f32 } else { c.rect.x }
+    let y0 = if c.rect.y < 0.0f32 { 0.0f32 } else { c.rect.y }
+    let x1 = if c.rect.x + c.rect.w > w.vw { w.vw } else { if c.rect.x + c.rect.w > fb.w.to_f32() { fb.w.to_f32() } else { c.rect.x + c.rect.w } }
+    let y1 = if c.rect.y + c.rect.h > w.vh { w.vh } else { if c.rect.y + c.rect.h > fb.h.to_f32() { fb.h.to_f32() } else { c.rect.y + c.rect.h } }
+    if x1 <= x0 || y1 <= y0 { return true }
+    let rx = x0.to_u64()
+    let ry = y0.to_u64()
+    let rw = (x1 - x0).to_u64()
+    let rh = (y1 - y0).to_u64()
+    // Background fill (skipped when fully transparent).
+    if look.bg_a > 0.0f32 {
+        fb_fill_rect(mut fb, rx, ry, rw, rh, uir_chan(look.bg_r), uir_chan(look.bg_g), uir_chan(look.bg_b))
+    }
+    // 1px foreground border.
+    let fr = uir_chan(look.fg_r)
+    let fg = uir_chan(look.fg_g)
+    let fb2 = uir_chan(look.fg_b)
+    let bx = 0u64
+    while bx < rw {
+        fb_set_pixel(mut fb, rx + bx, ry, fr, fg, fb2)
+        if rh > 1u64 { fb_set_pixel(mut fb, rx + bx, ry + rh - 1u64, fr, fg, fb2) }
+        bx = bx + 1u64
+    }
+    let by = 0u64
+    while by < rh {
+        fb_set_pixel(mut fb, rx, ry + by, fr, fg, fb2)
+        if rw > 1u64 { fb_set_pixel(mut fb, rx + rw - 1u64, ry + by, fr, fg, fb2) }
+        by = by + 1u64
+    }
+    return true
+}
+
+/// Draw every visible control in insertion order; returns the count painted.
+pub fn ui_render_all(mut fb: Framebuffer, w: UiWorld, t: UiTheme) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < w.controls.len() {
+        let id = w.controls[i].id
+        if ui_render_draw(mut fb, w, t, id) { n = n + 1u64 }
+        i = i + 1u64
+    }
+    return n
+}

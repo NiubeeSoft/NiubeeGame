@@ -1,0 +1,91 @@
+namespace niubee.runtime
+
+fn uir_buf(fb: Framebuffer) -> [u8; 30000] {
+    let out = [0u8; 30000]
+    let _n = fb_blit_rgb_shifted(fb, mut out, 0i64, 0i64)
+    return out
+}
+
+fn uir_at(buf: [u8; 30000], x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * 100u64 + x) * 3u64
+    return (buf[i], buf[i + 1u64], buf[i + 2u64])
+}
+
+fn uir_scene() -> (UiWorld, UiTheme) {
+    let w = ui_world_new(100.0f32, 100.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    // Button: 40x20 at the top-left corner.
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 40.0f32, bottom: 20.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Button")
+    // Untyped panel: 10x10 at (50,50).
+    let pa = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let po = UiOffsets { left: 50.0f32, top: 50.0f32, right: 60.0f32, bottom: 60.0f32 }
+    assert ui_add_typed(mut w, 3u64, 1i64, pa, po, "")
+    ui_layout(mut w)
+    let t = uit_new()
+    let rec = UiThemeRec { type_name: "Button", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.2f32, bg_g: 0.9f32, bg_b: 0.4f32, bg_a: 1.0f32, font_size: 16.0f32, padding: 4.0f32 }
+    assert uit_set(mut t, rec)
+    return (w, t)
+}
+
+test "ui render: themed button paints bg and border pixels" {
+    let (w, t) = uir_scene()
+    let fb = fb_new(100u64, 100u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let n = ui_render_all(mut fb, w, t)
+    assert n == 3u64
+    let buf = uir_buf(fb)
+    // Interior of the button: themed bg (0.2,0.9,0.4) -> (51,229,102).
+    let (r, g, b) = uir_at(buf, 20u64, 10u64)
+    assert r == 51u8 && g == 229u8 && b == 102u8
+    // Border pixel: white.
+    let (r2, g2, b2) = uir_at(buf, 0u64, 0u64)
+    assert r2 == 255u8 && g2 == 255u8 && b2 == 255u8
+    // Outside everything (root untyped, transparent bg): clear color.
+    let (r3, g3, b3) = uir_at(buf, 70u64, 80u64)
+    assert r3 == 0u8 && g3 == 0u8 && b3 == 0u8
+}
+
+test "ui render: untyped control shows border only" {
+    let (w, t) = uir_scene()
+    let fb = fb_new(100u64, 100u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    ui_render_all(mut fb, w, t)
+    let buf = uir_buf(fb)
+    // Panel interior at (55,55): transparent bg leaves the canvas untouched.
+    let (r, g, b) = uir_at(buf, 55u64, 55u64)
+    assert r == 0u8 && g == 0u8 && b == 0u8
+    // Panel border at (50,50): default white.
+    let (r2, g2, b2) = uir_at(buf, 50u64, 50u64)
+    assert r2 == 255u8 && g2 == 255u8 && b2 == 255u8
+}
+
+test "ui render: hidden controls paint nothing" {
+    let (w, t) = uir_scene()
+    ui_set_visible(mut w, 2u64, false)
+    let fb = fb_new(100u64, 100u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let n = ui_render_all(mut fb, w, t)
+    assert n == 2u64
+    let buf = uir_buf(fb)
+    let (r, g, b) = uir_at(buf, 20u64, 10u64)
+    assert r == 0u8 && g == 0u8 && b == 0u8
+}
+
+test "ui render: repeated renders are bit-identical" {
+    let (w, t) = uir_scene()
+    let fb1 = fb_new(100u64, 100u64)
+    fb_clear(mut fb1, 0u8, 0u8, 0u8)
+    ui_render_all(mut fb1, w, t)
+    let fb2 = fb_new(100u64, 100u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    ui_render_all(mut fb2, w, t)
+    let b1 = uir_buf(fb1)
+    let b2 = uir_buf(fb2)
+    let i = 0u64
+    while i < 30000u64 {
+        assert b1[i] == b2[i]
+        i = i + 1u64
+    }
+}
