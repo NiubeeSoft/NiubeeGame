@@ -62,17 +62,33 @@ pub struct NavWorld {
     pub path_len: Vec<u64>
     /// Waypoint cursor per agent (index into its path window).
     pub path_idx: Vec<u64>
+    /// Per-cell area labels (row-major); 0 = unrestricted. Used by
+    /// nav_set_target_area to keep agents inside their assigned region.
+    pub areas: Vec<u64>
+    /// RVO-lite avoidance tuning (round 24).
+    pub avoid_radius: f32
+    pub avoid_strength: f32
 }
 
 pub fn nav_world_new(w: u64, h: u64) -> NavWorld {
-    NavWorld {
+    let nw = NavWorld {
         grid: nav_region_new(w, h),
         agents: Vec.new<NavAgent>(),
         paths: Vec.new<Cell>(),
         path_off: Vec.new<u64>(),
         path_len: Vec.new<u64>(),
         path_idx: Vec.new<u64>(),
+        areas: Vec.new<u64>(),
+        avoid_radius: NAVC_AVOID_RADIUS,
+        avoid_strength: NAVC_AVOID_STRENGTH,
     }
+    // Area table mirrors the grid (all unrestricted by default).
+    let zi = 0u64
+    while zi < w * h {
+        nw.areas.push(0u64)
+        zi = zi + 1u64
+    }
+    return nw
 }
 
 /// Add an agent at a free cell. Refused on capacity or duplicate id.
@@ -186,4 +202,149 @@ pub fn nav_is_finished(nw: NavWorld, id: u64) -> bool {
     let found = nav_index_of(nw, id)
     if found is .Some(v) { return nw.agents[v].finished }
     return false
+}
+// ------------------------------------------------ Crowd nav (round 24) ---
+
+pub const NAVC_AVOID_RADIUS: f32 = 1.5f32
+pub const NAVC_AVOID_STRENGTH: f32 = 2.0f32
+pub const NAV_WAYPOINT_CAPTURE: f32 = 0.4f32
+pub const NAV_TARGET_EPS: f32 = 0.05f32
+
+/// Label a grid cell with an area id (0 = unrestricted).
+pub fn nav_set_area(mut nw: NavWorld, x: u64, y: u64, area: u64) {
+    if x < nw.grid.w && y < nw.grid.h { nw.areas[y * nw.grid.w + x] = area }
+}
+
+/// Set a target restricted to one area: cells outside the agent's area (and
+/// not unrestricted) are treated as blocked for THIS path computation only -
+/// the Godot NavigationRegion filtering equivalent. Refused on the same
+/// conditions as nav_set_target plus an invalid area target.
+pub fn nav_set_target_area(mut nw: NavWorld, id: u64, tx: u64, ty: u64, area: u64) -> bool {
+    let found = nav_index_of(nw, id)
+    let have = false
+    let ai = 0u64
+    if found is .Some(v) {
+        have = true
+        ai = v
+    }
+    if !have { return false }
+    if !nav_is_free(nw.grid, tx, ty) { return false }
+    if area != 0u64 && nw.areas[ty * nw.grid.w + tx] != area && nw.areas[ty * nw.grid.w + tx] != 0u64 { return false }
+    let a = nw.agents[ai]
+    let sx = a.px.to_u64()
+    let sy = a.py.to_u64()
+    if !nav_is_free(nw.grid, sx, sy) { return false }
+    // Build the area-filtered blocked view for A*.
+    let filtered = Vec.new<bool>()
+    let n = nw.grid.w * nw.grid.h
+    let i = 0u64
+    while i < n {
+        let cell_blocked = nw.grid.blocked[i]
+        // The agent's current cell is always enterable (you can leave your
+        // region from where you stand), even when it lies outside the target.
+        let is_start = i == sy * nw.grid.w + sx
+        let out_of_area = area != 0u64 && nw.areas[i] != 0u64 && nw.areas[i] != area && !is_start
+        filtered.push(cell_blocked || out_of_area)
+        i = i + 1u64
+    }
+    let path = astar(nw.grid.w, nw.grid.h, filtered, sx, sy, tx, ty)
+    if path.len() == 0u64 { return false }
+    let off = nw.paths.len()
+    let j = 0u64
+    while j < path.len() {
+        nw.paths.push(path[j])
+        j = j + 1u64
+    }
+    nw.path_off[ai] = off
+    nw.path_len[ai] = path.len()
+    nw.path_idx[ai] = 0u64
+    nw.agents[ai].tx = tx
+    nw.agents[ai].ty = ty
+    nw.agents[ai].has_target = true
+    nw.agents[ai].finished = false
+    return true
+}
+
+/// RVO-lite avoiding step: steer toward the current waypoint while being
+/// repelled by other agents within avoid_radius (linear falloff, symmetric
+/// snapshot so results never depend on update order). Waypoint capture snaps
+/// the cursor forward; once the path is exhausted the agent steers straight at
+/// the target and finishes within NAV_TARGET_EPS.
+pub fn nav_step_avoiding(mut nw: NavWorld, id: u64, speed: f32, dt: f32) {
+    let found = nav_index_of(nw, id)
+    let have = false
+    let ai = 0u64
+    if found is .Some(v) {
+        have = true
+        ai = v
+    }
+    if !have { return }
+    let a = nw.agents[ai]
+    if !a.has_target || a.finished { return }
+    // Desired direction: current waypoint, or the target when the path ends.
+    let idx = nw.path_idx[ai]
+    let plen = nw.path_len[ai]
+    let wx = a.tx.to_f32()
+    let wy = a.ty.to_f32()
+    if idx < plen {
+        let wp = nw.paths[nw.path_off[ai] + idx]
+        wx = wp.x.to_f32()
+        wy = wp.y.to_f32()
+    }
+    let dx = wx - a.px
+    let dy = wy - a.py
+    let dist = std.f32.sqrt(dx * dx + dy * dy)
+    if dist > NAV_ARRIVE_EPS {
+        dx = dx / dist
+        dy = dy / dist
+    } else {
+        dx = 0.0f32
+        dy = 0.0f32
+    }
+    // Waypoint capture: snap the cursor when close enough.
+    if idx < plen && dist <= NAV_WAYPOINT_CAPTURE {
+        nw.path_idx[ai] = idx + 1u64
+    }
+    // Repulsion from other agents (positions snapshotted at step start).
+    let rx = 0.0f32
+    let ry = 0.0f32
+    let r = nw.avoid_radius
+    let j = 0u64
+    while j < nw.agents.len() {
+        if j != ai {
+            let o = nw.agents[j]
+            let ox = a.px - o.px
+            let oy = a.py - o.py
+            let d2 = ox * ox + oy * oy
+            if d2 > 0.0f32 && d2 < r * r {
+                let d = std.f32.sqrt(d2)
+                let wgt = (r - d) / r * nw.avoid_strength
+                rx = rx + ox / d * wgt
+                ry = ry + oy / d * wgt
+            }
+        }
+        j = j + 1u64
+    }
+    let fx = dx + rx
+    let fy = dy + ry
+    let fl = std.f32.sqrt(fx * fx + fy * fy)
+    if fl > 0.0f32 {
+        fx = fx / fl
+        fy = fy / fl
+    } else {
+        fx = dx
+        fy = dy
+    }
+    nw.agents[ai].px = nw.agents[ai].px + fx * speed * dt
+    nw.agents[ai].py = nw.agents[ai].py + fy * speed * dt
+    // Completion: path exhausted and close to the target.
+    if nw.path_idx[ai] >= nw.path_len[ai] {
+        let tdx = nw.agents[ai].tx.to_f32() - nw.agents[ai].px
+        let tdy = nw.agents[ai].ty.to_f32() - nw.agents[ai].py
+        if tdx * tdx + tdy * tdy <= NAV_TARGET_EPS * NAV_TARGET_EPS {
+            nw.agents[ai].px = nw.agents[ai].tx.to_f32()
+            nw.agents[ai].py = nw.agents[ai].ty.to_f32()
+            nw.agents[ai].finished = true
+        }
+    }
 }

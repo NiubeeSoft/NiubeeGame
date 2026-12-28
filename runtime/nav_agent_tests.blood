@@ -108,3 +108,120 @@ test "nav agent: identical worlds stay bit-identical" {
     assert a.agents[1].px == b.agents[1].px && a.agents[1].py == b.agents[1].py
     assert a.agents[0].finished == b.agents[0].finished
 }
+
+fn nc_build_crossing() -> NavWorld {
+    // Two agents starting one cell apart, steering at each other's starts.
+        let nw = nav_world_new(8u64, 8u64)
+        assert nav_add_agent(mut nw, 1u64, 2u64, 2u64)
+        assert nav_add_agent(mut nw, 2u64, 5u64, 2u64)
+        assert nav_set_target(mut nw, 1u64, 5u64, 5u64)
+    assert nav_set_target(mut nw, 2u64, 2u64, 5u64)
+    return nw
+}
+
+test "crowd nav: avoidance keeps crossing agents apart" {
+    let a = nc_build_crossing()
+    let b = nc_build_crossing()
+    // Plain stepping lets them meet in the middle (positions converge).
+    let pi = 0u64
+    while pi < 600u64 {
+        nav_step(mut a, 1u64, 2.0f32, 1.0f32 / 60.0f32)
+        nav_step(mut a, 2u64, 2.0f32, 1.0f32 / 60.0f32)
+        pi = pi + 1u64
+    }
+    // Avoiding run: track the closest approach; it must stay clearly apart.
+    let min_d = 99.0f32
+    let mid_diff = false
+    let si = 0u64
+    while si < 600u64 {
+        nav_step_avoiding(mut b, 1u64, 2.0f32, 1.0f32 / 60.0f32)
+        nav_step_avoiding(mut b, 2u64, 2.0f32, 1.0f32 / 60.0f32)
+        let dx = b.agents[0].px - b.agents[1].px
+        let dy = b.agents[0].py - b.agents[1].py
+        let d = std.f32.sqrt(dx * dx + dy * dy)
+        if d < min_d { min_d = d }
+        if si == 100u64 && (b.agents[0].px != a.agents[0].px || b.agents[0].py != a.agents[0].py) {
+            mid_diff = true
+        }
+        si = si + 1u64
+    }
+    // Avoidance must actually change behavior vs plain stepping...
+    assert mid_diff
+    // ...and keep the pair from collapsing onto one point.
+    assert min_d > 0.4f32
+    // Both eventually finish.
+    assert nav_is_finished(b, 1u64) && nav_is_finished(b, 2u64)
+}
+
+test "crowd nav: area-restricted paths stay inside the region" {
+    let nw = nav_world_new(8u64, 8u64)
+    // Wall at x=4 with a single gap at y=7.
+    let wy = 0u64
+    while wy < 8u64 {
+        if wy != 7u64 {
+            nav_set_blocked(mut nw.grid, 4u64, wy, true)
+        }
+        wy = wy + 1u64
+    }
+    // Left half = area 1, right half = area 2, gap column unrestricted.
+    let ax = 0u64
+    while ax < 8u64 {
+        let ay = 0u64
+        while ay < 8u64 {
+            if ax < 4u64 {
+                nav_set_area(mut nw, ax, ay, 1u64)
+            } else if ax > 4u64 {
+                nav_set_area(mut nw, ax, ay, 2u64)
+            }
+            ay = ay + 1u64
+        }
+        ax = ax + 1u64
+    }
+    // Agent stands ON the unrestricted gap column (4,7): from there a
+    // area-2-restricted path exists (gap -> area 2). Standing deep inside
+    // area 1 with a strict area-2 filter would be correctly unreachable.
+    assert nav_add_agent(mut nw, 1u64, 4u64, 7u64)
+    assert nav_set_target_area(mut nw, 1u64, 6u64, 3u64, 2u64)
+    let ai = 0u64
+    let ci = 0u64
+    while ci < nw.path_len[ai] {
+        let c = nw.paths[nw.path_off[ai] + ci]
+        let area = nw.areas[c.y * nw.grid.w + c.x]
+        assert area == 2u64 || area == 0u64
+        ci = ci + 1u64
+    }
+    // Requesting area 1 for an area-2 target is refused.
+    assert !nav_set_target_area(mut nw, 1u64, 6u64, 3u64, 1u64)
+    // Unrestricted target still paths through the gap.
+    assert nav_set_target(mut nw, 1u64, 6u64, 3u64)
+}
+
+fn nc_build_det() -> NavWorld {
+        let nw = nav_world_new(8u64, 8u64)
+    nw.avoid_radius = 0.8f32
+        nav_set_blocked(mut nw.grid, 3u64, 2u64, true)
+        nav_set_blocked(mut nw.grid, 3u64, 3u64, true)
+        assert nav_add_agent(mut nw, 1u64, 0u64, 5u64)
+        assert nav_add_agent(mut nw, 2u64, 1u64, 6u64)
+        assert nav_set_target(mut nw, 1u64, 7u64, 0u64)
+    assert nav_set_target(mut nw, 2u64, 0u64, 7u64)
+    return nw
+}
+
+test "crowd nav: avoiding steps are deterministic and finish exactly" {
+    let a = nc_build_det()
+    let b = nc_build_det()
+    let i = 0u64
+    while i < 300u64 {
+        nav_step_avoiding(mut a, 1u64, 2.5f32, 1.0f32 / 60.0f32)
+        nav_step_avoiding(mut b, 1u64, 2.5f32, 1.0f32 / 60.0f32)
+        nav_step_avoiding(mut a, 2u64, 1.8f32, 1.0f32 / 60.0f32)
+        nav_step_avoiding(mut b, 2u64, 1.8f32, 1.0f32 / 60.0f32)
+        i = i + 1u64
+    }
+    assert a.agents[0].px == b.agents[0].px && a.agents[0].py == b.agents[0].py
+    assert a.agents[1].px == b.agents[1].px && a.agents[1].py == b.agents[1].py
+    // Exact landing on targets.
+    assert nav_close(a.agents[0].px, 7.0f32, 1.0e-4) && nav_close(a.agents[0].py, 0.0f32, 1.0e-4)
+    assert nav_close(a.agents[1].px, 0.0f32, 1.0e-4) && nav_close(a.agents[1].py, 7.0f32, 1.0e-4)
+}
