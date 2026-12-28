@@ -10,6 +10,28 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out(bytes.view_of())?
 }
 
+/// Position-weighted lit-pixel fold over the 8x8 window x,y in [1,8] of a
+/// blitted RGB buffer (batch 8): the window excludes the control border ring
+/// on x=0/y=0, so the result isolates the glyph: corrected F gives
+/// sum(x)=20, sum(y)=28 -> 2028; a mirrored table gives 2428, a flipped one
+/// 2036. Lives at top level because the resolver's nesting budget does not
+/// fit another while>while>if inside main.
+fn c8_fold(buf: [u8; 30000]) -> i64 {
+    let sx = 0i64
+    let sy = 0i64
+    let y = 1u64
+    while y < 9u64 {
+        let x = 1u64
+        while x < 9u64 {
+            let i = (y * 64u64 + x) * 3u64
+            if buf[i] > 200u8 { sx = sx + x.to_i64(); sy = sy + y.to_i64() }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    return sx * 100i64 + sy
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     // --- ECS physics: deterministic fixed-step run ---
     let w = niubee.runtime.new_world()
@@ -851,6 +873,43 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let c7drift_slide = ((c7loose.pos.x - c7x1) * 1000.0f32).to_i64()
     let comp_st = c7drift_hold * 10i64 + (if c7drift_slide < -500i64 { 1i64 } else { 0i64 })
 
-    say("wasm-probe: tick=${w.tick} px=${px} py=${py} collected=${collected} anim_tile=${cur} ecs_anim_tile=${ecs_tile} scene_ents=${scene_ents} scene_px=${scene_px} audio_n=${audio_n} audio_sample=${audio_sample} music_n=${music_n} music_sample=${music_sample} rng_acc=${racc} gen_plats=${gen_plats} gen_ents=${gen_ents} gen_sum=${gsum} replay_tick=${replay_tick} replay_x=${replay_x} path_len=${path_len} path_sum=${path_sum} ray_t=${ray_t} los_blocked=${los_blocked} part_spawned=${part_spawned} part_alive=${part_alive} part_sum=${part_sum} ff_sum=${ff_sum} pipe_x=${pipe_x} pipe_collected=${pipe_collected} pipe_part=${pipe_part} render_sum=${render_sum} cam_sum=${cam_sum} crender_sum=${crender_sum} shake_sum=${shake_sum} blit_sum=${blit_sum} comp_q=${comp_q} comp_t=${comp_t} comp_i=${comp_i} comp_s=${comp_s} comp_l=${comp_l} comp_n=${comp_n} comp_p=${comp_p} comp_g=${comp_g} comp_ph=${comp_ph} comp_nav=${comp_nav} comp_r=${comp_r} comp_u=${comp_u} comp_a=${comp_a} comp_m=${comp_m} comp_e=${comp_e} comp_res=${comp_res} comp_th=${comp_th} comp_cb=${comp_cb} comp_rd=${comp_rd} comp_ie=${comp_ie} comp_cn=${comp_cn} comp_bx=${comp_bx} comp_rp=${comp_rp} comp_ds=${comp_ds} comp_tm=${comp_tm} comp_ck=${comp_ck} comp_sv=${comp_sv} comp_kb=${comp_kb} comp_ch=${comp_ch} comp_sv2=${comp_sv2} comp_nd=${comp_nd} comp_fs=${comp_fs} comp_as=${comp_as} comp_mx=${comp_mx} comp_tl=${comp_tl} comp_rmp=${comp_rmp} comp_tm7=${comp_tm7} comp_gl=${comp_gl} comp_rf=${comp_rf} comp_st=${comp_st}\n")?
+    // --- Batch 8 (rounds 91-92): the jump impulse arc in dyadic-exact
+    // arithmetic, and glyph orientation as a position-weighted pixel fold.
+    // Jump step: vel = 8 - 8*0.25 = 6 exactly; the jump sets air_ticks to
+    // coyote+1 = 1 and the tail bookkeeping adds 1 once airborne -> 2.
+    let c8w = niubee.runtime.cb_world_new()
+    assert niubee.runtime.cb_add_static(mut c8w, niubee.runtime.AABB3 { min: niubee.runtime.v3(-8.0f32, -2.0f32, -8.0f32), max: niubee.runtime.v3(8.0f32, 0.0f32, 8.0f32) })
+    let c8cb = niubee.runtime.char_new(0.0f32, 2.0f32, 0.0f32, 0.4f32, 1.6f32)
+    c8cb.jump_velocity = 8.0f32
+    c8cb.coyote_ticks = 0u64
+    let c8li = 0u64
+    while c8li < 40u64 && !c8cb.grounded {
+        niubee.runtime.char_step(c8w, mut c8cb, niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), -8.0f32, 0.25f32, 0.7853981f32, 0.3f32)
+        c8li = c8li + 1u64
+    }
+    c8cb.want_jump = true
+    niubee.runtime.char_step(c8w, mut c8cb, niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), -8.0f32, 0.25f32, 0.7853981f32, 0.3f32)
+    let comp_jmp8 = (c8cb.vel.y * 10.0f32).to_i64() * 10i64 + c8cb.air_ticks.to_i64()
+    // Orientation fold: render "F" and sum lit-pixel coordinates over the
+    // border-free window (see c8_fold): corrected F -> 2028, mirrored 2428,
+    // flipped 2036.
+    let c8ow = niubee.runtime.ui_world_new(64.0f32, 64.0f32)
+    assert niubee.runtime.ui_add(mut c8ow, 1u64, niubee.runtime.UI_NO_PARENT, niubee.runtime.ui_anchor_full(), niubee.runtime.ui_off_zero())
+    let c8ba = niubee.runtime.UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let c8bo = niubee.runtime.UiOffsets { left: 0.0f32, top: 0.0f32, right: 32.0f32, bottom: 16.0f32 }
+    assert niubee.runtime.ui_add_typed(mut c8ow, 2u64, 1i64, c8ba, c8bo, "Button")
+    niubee.runtime.ui_set_label(mut c8ow, 2u64, "F".clone())
+    niubee.runtime.ui_layout(mut c8ow)
+    let c8t = niubee.runtime.uit_new()
+    let c8rec = niubee.runtime.UiThemeRec { type_name: "Button", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: 16.0f32, padding: 2.0f32 }
+    assert niubee.runtime.uit_set(mut c8t, c8rec)
+    let c8fb = niubee.runtime.fb_new(64u64, 64u64)
+    niubee.runtime.fb_clear(mut c8fb, 0u8, 0u8, 0u8)
+    niubee.runtime.ui_render_draw_state(mut c8fb, c8ow, c8t, 2u64, false, false)
+    let c8buf = [0u8; 30000]
+    let _c8bn = niubee.runtime.fb_blit_rgb_shifted(c8fb, mut c8buf, 0i64, 0i64)
+    let comp_or8 = c8_fold(c8buf)
+
+    say("wasm-probe: tick=${w.tick} px=${px} py=${py} collected=${collected} anim_tile=${cur} ecs_anim_tile=${ecs_tile} scene_ents=${scene_ents} scene_px=${scene_px} audio_n=${audio_n} audio_sample=${audio_sample} music_n=${music_n} music_sample=${music_sample} rng_acc=${racc} gen_plats=${gen_plats} gen_ents=${gen_ents} gen_sum=${gsum} replay_tick=${replay_tick} replay_x=${replay_x} path_len=${path_len} path_sum=${path_sum} ray_t=${ray_t} los_blocked=${los_blocked} part_spawned=${part_spawned} part_alive=${part_alive} part_sum=${part_sum} ff_sum=${ff_sum} pipe_x=${pipe_x} pipe_collected=${pipe_collected} pipe_part=${pipe_part} render_sum=${render_sum} cam_sum=${cam_sum} crender_sum=${crender_sum} shake_sum=${shake_sum} blit_sum=${blit_sum} comp_q=${comp_q} comp_t=${comp_t} comp_i=${comp_i} comp_s=${comp_s} comp_l=${comp_l} comp_n=${comp_n} comp_p=${comp_p} comp_g=${comp_g} comp_ph=${comp_ph} comp_nav=${comp_nav} comp_r=${comp_r} comp_u=${comp_u} comp_a=${comp_a} comp_m=${comp_m} comp_e=${comp_e} comp_res=${comp_res} comp_th=${comp_th} comp_cb=${comp_cb} comp_rd=${comp_rd} comp_ie=${comp_ie} comp_cn=${comp_cn} comp_bx=${comp_bx} comp_rp=${comp_rp} comp_ds=${comp_ds} comp_tm=${comp_tm} comp_ck=${comp_ck} comp_sv=${comp_sv} comp_kb=${comp_kb} comp_ch=${comp_ch} comp_sv2=${comp_sv2} comp_nd=${comp_nd} comp_fs=${comp_fs} comp_as=${comp_as} comp_mx=${comp_mx} comp_tl=${comp_tl} comp_rmp=${comp_rmp} comp_tm7=${comp_tm7} comp_gl=${comp_gl} comp_rf=${comp_rf} comp_st=${comp_st} comp_jmp8=${comp_jmp8} comp_or8=${comp_or8}\n")?
     0u8
 }
