@@ -103,3 +103,73 @@ test "physics: identical worlds step bit-identically" {
     }
     assert same
 }
+
+test "physics multi-body: stacked bodies separate and rest without overlap" {
+    let w = phy_world_new()
+    assert phy_add_static(mut w, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    // Lower body rests on the platform; upper body drops onto it.
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 0.5f32, 0.0f32), 0.5f32, 1.0f32, false)
+    assert phy_add_body(mut w, 2u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let i = 0u64
+    while i < 300u64 {
+        phy_step(mut w, dt, g)
+        i = i + 1u64
+    }
+    let b1 = w.bodies[0]
+    let b2 = w.bodies[1]
+    // Upper stays above lower and the two boxes never interpenetrate.
+    assert b2.pos.y > b1.pos.y
+    let dy = b2.pos.y - b1.pos.y
+    assert dy >= 1.0f32 - 1.0e-4
+    // Lower body still grounded on the platform.
+    assert b1.grounded
+}
+
+test "physics multi-body: horizontal overlap separates along min axis" {
+    let w = phy_world_new()
+    // Two bodies spawned overlapping along X at the same height, no gravity.
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+    assert phy_add_body(mut w, 2u64, v3(0.4f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+    phy_separate_pairs(mut w)
+    let dx = w.bodies[1].pos.x - w.bodies[0].pos.x
+    // Separated to exactly touching along X (penetration was 0.6, half each).
+    assert dx >= 1.0f32 - 1.0e-5
+    // A trigger never participates in separation.
+    let t = phy_world_new()
+    assert phy_add_body(mut t, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, true)
+    assert phy_add_body(mut t, 2u64, v3(0.1f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+    phy_separate_pairs(mut t)
+    assert t.bodies[0].pos.x == 0.0f32
+}
+
+test "physics raycast: nearest hit wins, kinds and cutoffs correct" {
+    let w = phy_world_new()
+    assert phy_add_static(mut w, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    assert phy_add_body(mut w, 7u64, v3(0.0f32, 2.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+    let down = v3(0.0f32, -1.0f32, 0.0f32)
+    // Ray through the body: hits the body first (entry at y=2.5, dist 2.5).
+    let h = phy_ray_cast(w, v3(0.0f32, 5.0f32, 0.0f32), down, 100.0f32, false)
+    let ok_body = false
+    if h is .Some(r) {
+        ok_body = r.kind == 0u64 && r.body_id == 7u64 && phy_close(r.dist, 2.5f32, 1.0e-5) && phy_close(r.point.y, 2.5f32, 1.0e-5)
+    }
+    assert ok_body
+    // Ray beside the body: hits the platform static instead.
+    let h2 = phy_ray_cast(w, v3(5.0f32, 5.0f32, 0.0f32), down, 100.0f32, false)
+    let ok_static = false
+    if h2 is .Some(r) {
+        ok_static = r.kind == 1u64 && r.static_idx == 0u64 && phy_close(r.dist, 5.0f32, 1.0e-5)
+    }
+    assert ok_static
+    // max_dist cutoff and miss return None.
+    assert phy_ray_cast(w, v3(0.0f32, 5.0f32, 0.0f32), down, 1.0f32, false) is .None
+    assert phy_ray_cast(w, v3(50.0f32, 5.0f32, 0.0f32), down, 100.0f32, false) is .None
+    // Trigger visibility flag.
+    let tw = phy_world_new()
+    assert phy_add_body(mut tw, 3u64, v3(0.0f32, 2.0f32, 0.0f32), 0.5f32, 0.0f32, true)
+    assert phy_ray_cast(tw, v3(0.0f32, 5.0f32, 0.0f32), down, 100.0f32, false) is .None
+    let ht = phy_ray_cast(tw, v3(0.0f32, 5.0f32, 0.0f32), down, 100.0f32, true)
+    if ht is .Some(r) { assert r.body_id == 3u64 } else { assert false }
+}

@@ -111,6 +111,115 @@ pub fn phy_step(mut w: PhyWorld, dt: f32, gravity: Vec3) {
         w.bodies[i] = b
         i = i + 1u64
     }
+    // Body-body separation pass (multi-body collision, round 9).
+    phy_separate_pairs(mut w)
+}
+
+/// One deterministic separation pass over dynamic body pairs: on overlap,
+/// push both apart along the minimum-penetration axis (half each) and zero
+/// the approaching velocity component on that axis. Triggers never participate.
+/// Single pass per step keeps it cheap and jitter-free for resting stacks of
+/// two or three; deeper stacking is a documented limitation.
+pub fn phy_separate_pairs(mut w: PhyWorld) {
+    let n = w.bodies.len()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            let bi = w.bodies[i]
+            let bj = w.bodies[j]
+            if !bi.is_trigger && !bj.is_trigger {
+                let ai = aabb3_from_center(bi.pos, bi.half)
+                let aj = aabb3_from_center(bj.pos, bj.half)
+                if aabb3_overlap(ai, aj) {
+                    // Penetration depth per axis.
+                    let px = std.f32.min(ai.max.x, aj.max.x) - std.f32.max(ai.min.x, aj.min.x)
+                    let py = std.f32.min(ai.max.y, aj.max.y) - std.f32.max(ai.min.y, aj.min.y)
+                    let pz = std.f32.min(ai.max.z, aj.max.z) - std.f32.max(ai.min.z, aj.min.z)
+                    // Minimum positive axis wins; sign pushes i away from j.
+                    let axis = 0u64
+                    let depth = px
+                    if py < depth { depth = py; axis = 1u64 }
+                    if pz < depth { depth = pz; axis = 2u64 }
+                    let half_push = depth * 0.5f32
+                    if axis == 0u64 {
+                        let dir = if bi.pos.x >= bj.pos.x { 1.0f32 } else { -1.0f32 }
+                        bi.pos.x = bi.pos.x + dir * half_push
+                        bj.pos.x = bj.pos.x - dir * half_push
+                        if (bi.vel.x > 0.0f32 && dir < 0.0f32) || (bi.vel.x < 0.0f32 && dir > 0.0f32) { bi.vel.x = 0.0f32 }
+                        if (bj.vel.x > 0.0f32 && dir > 0.0f32) || (bj.vel.x < 0.0f32 && dir < 0.0f32) { bj.vel.x = 0.0f32 }
+                    } else if axis == 1u64 {
+                        let dir = if bi.pos.y >= bj.pos.y { 1.0f32 } else { -1.0f32 }
+                        bi.pos.y = bi.pos.y + dir * half_push
+                        bj.pos.y = bj.pos.y - dir * half_push
+                        if (bi.vel.y > 0.0f32 && dir < 0.0f32) || (bi.vel.y < 0.0f32 && dir > 0.0f32) { bi.vel.y = 0.0f32 }
+                        if (bj.vel.y > 0.0f32 && dir > 0.0f32) || (bj.vel.y < 0.0f32 && dir < 0.0f32) { bj.vel.y = 0.0f32 }
+                    } else {
+                        let dir = if bi.pos.z >= bj.pos.z { 1.0f32 } else { -1.0f32 }
+                        bi.pos.z = bi.pos.z + dir * half_push
+                        bj.pos.z = bj.pos.z - dir * half_push
+                        if (bi.vel.z > 0.0f32 && dir < 0.0f32) || (bi.vel.z < 0.0f32 && dir > 0.0f32) { bi.vel.z = 0.0f32 }
+                        if (bj.vel.z > 0.0f32 && dir > 0.0f32) || (bj.vel.z < 0.0f32 && dir < 0.0f32) { bj.vel.z = 0.0f32 }
+                    }
+                    w.bodies[i] = bi
+                    w.bodies[j] = bj
+                }
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+}
+
+// ------------------------------------------------------------- RayCast3D ---
+
+@derive(Copy) pub struct RayHit3 {
+    /// Distance along the (unit) ray to the entry point.
+    pub dist: f32
+    pub point: Vec3
+    /// 0 = dynamic/trigger body (see body_id), 1 = static geometry (see static_idx).
+    pub kind: u64
+    pub body_id: u64
+    pub static_idx: u64
+}
+
+/// Ray vs the whole world: nearest entry hit among bodies (optionally
+/// triggers too) and statics. Direction must be normalized; max_dist cuts off
+/// distant hits. Ties resolve to the lower index - fully deterministic.
+pub fn phy_ray_cast(w: PhyWorld, ro: Vec3, rd: Vec3, max_dist: f32, hits_triggers: bool) -> Option<RayHit3> {
+    let best = RayHit3 { dist: 0.0f32, point: v3(0.0f32, 0.0f32, 0.0f32), kind: 0u64, body_id: 0u64, static_idx: 0u64 }
+    let found = false
+    let n = w.bodies.len()
+    let i = 0u64
+    while i < n {
+        let b = w.bodies[i]
+        if b.is_trigger && !hits_triggers {
+            i = i + 1u64
+            continue
+        }
+        let bx = aabb3_from_center(b.pos, b.half)
+        let t = ray3_aabb(ro, rd, bx)
+        if t is .Some(tv) {
+            if tv >= 0.0f32 && tv <= max_dist && (!found || tv < best.dist) {
+                best = RayHit3 { dist: tv, point: v3_add(ro, v3_scale(rd, tv)), kind: 0u64, body_id: b.id, static_idx: 0u64 }
+                found = true
+            }
+        }
+        i = i + 1u64
+    }
+    let s = 0u64
+    while s < w.statics.len() {
+        let t = ray3_aabb(ro, rd, w.statics[s])
+        if t is .Some(tv) {
+            if tv >= 0.0f32 && tv <= max_dist && (!found || tv < best.dist) {
+                best = RayHit3 { dist: tv, point: v3_add(ro, v3_scale(rd, tv)), kind: 1u64, body_id: 0u64, static_idx: s }
+                found = true
+            }
+        }
+        s = s + 1u64
+    }
+    if found { return .Some(best) }
+    return .None
 }
 
 /// Area3D-style detection: for every trigger body (insertion order), report
