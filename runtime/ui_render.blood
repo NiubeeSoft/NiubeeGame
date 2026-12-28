@@ -189,9 +189,14 @@ pub fn ui_render_draw_state_p(mut fb: Framebuffer, w: UiWorld, t: UiTheme, id: u
             // Scroll offset (round 142): shift the band up inside the clip.
             let sy = 0u64
             if idx < w.scrolls.len() && w.scrolls[idx] > 0.0f32 { sy = w.scrolls[idx].to_u64() }
-            let base_y = ly + li * pitch - sy
+            // Underflow guard (old round 236 fix): a scroll past the band top
+            // would underflow unsigned pixels; such lines are skipped since
+            // the glyph helper's clip window would reject them anyway.
+            let line_top = ly + li * pitch
+            let scrolled_out = line_top < sy
+            let base_y = if scrolled_out { 0u64 } else { line_top - sy }
             let ci = 0u64
-            while ci < chars {
+            while ci < chars && !scrolled_out {
                 let ch = raw.byte(s0t + ci)
                 let g_opt = uitext_glyph(ch)
                 let have_g = false
