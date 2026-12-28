@@ -313,6 +313,22 @@ pub fn nav_step_avoiding(mut nw: NavWorld, id: u64, speed: f32, dt: f32) {
     if !have { return }
     let a = nw.agents[ai]
     if !a.has_target || a.finished { return }
+    // Arrival radius (round 95): stop inside the desired distance instead of
+    // steering onto the goal; 0 keeps the legacy epsilon-snap completion.
+    if a.arrival_radius > 0.0f32 {
+        let adx = a.tx.to_f32() - a.px
+        let ady = a.ty.to_f32() - a.py
+        let ad = std.f32.sqrt(adx * adx + ady * ady)
+        if ad <= a.arrival_radius {
+            nw.agents[ai].finished = true
+            nw.agents[ai].vel_x = 0.0f32
+            nw.agents[ai].vel_y = 0.0f32
+            return
+        }
+    }
+    // Agent-owned top speed caps the caller-supplied one (round 95, matches
+    // nav_step semantics).
+    let eff_speed = if a.max_speed > 0.0f32 && a.max_speed < speed { a.max_speed } else { speed }
     // Desired direction: current waypoint, or the target when the path ends.
     let idx = nw.path_idx[ai]
     let plen = nw.path_len[ai]
@@ -367,16 +383,25 @@ pub fn nav_step_avoiding(mut nw: NavWorld, id: u64, speed: f32, dt: f32) {
         fx = dx
         fy = dy
     }
-    nw.agents[ai].px = nw.agents[ai].px + fx * speed * dt
-    nw.agents[ai].py = nw.agents[ai].py + fy * speed * dt
-    // Completion: path exhausted and close to the target.
+    nw.agents[ai].px = nw.agents[ai].px + fx * eff_speed * dt
+    nw.agents[ai].py = nw.agents[ai].py + fy * eff_speed * dt
+    nw.agents[ai].vel_x = fx * eff_speed
+    nw.agents[ai].vel_y = fy * eff_speed
+    // Completion: path exhausted and close to the target. With an arrival
+    // radius the agent stops in place inside it; without one (legacy) it
+    // snaps onto the goal within the epsilon.
     if nw.path_idx[ai] >= nw.path_len[ai] {
         let tdx = nw.agents[ai].tx.to_f32() - nw.agents[ai].px
         let tdy = nw.agents[ai].ty.to_f32() - nw.agents[ai].py
-        if tdx * tdx + tdy * tdy <= NAV_TARGET_EPS * NAV_TARGET_EPS {
-            nw.agents[ai].px = nw.agents[ai].tx.to_f32()
-            nw.agents[ai].py = nw.agents[ai].ty.to_f32()
+        let thr = if a.arrival_radius > 0.0f32 { a.arrival_radius } else { NAV_TARGET_EPS }
+        if tdx * tdx + tdy * tdy <= thr * thr {
+            if a.arrival_radius <= 0.0f32 {
+                nw.agents[ai].px = nw.agents[ai].tx.to_f32()
+                nw.agents[ai].py = nw.agents[ai].ty.to_f32()
+            }
             nw.agents[ai].finished = true
+            nw.agents[ai].vel_x = 0.0f32
+            nw.agents[ai].vel_y = 0.0f32
         }
     }
 }

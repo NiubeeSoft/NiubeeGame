@@ -294,3 +294,57 @@ test "nav agent: arrival radius stops before the goal" {
     if !have_j { assert false }
     assert nw2.agents[aj].px == 10.0f32
 }
+
+test "nav avoiding: max_speed caps displacement and velocity" {
+    let nw = nav_world_new(20u64, 20u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_set_target(mut nw, 1u64, 10u64, 0u64)
+    let i_opt = nav_index_of(nw, 1u64)
+    let have_i = false
+    let ai = 0u64
+    if i_opt is .Some(v) { have_i = true; ai = v }
+    if !have_i { assert false }
+    nw.agents[ai].max_speed = 2.0f32
+    // The path starts at the agent's own cell: the first step captures that
+    // waypoint without moving, the second walks the capped budget (2*0.5 = 1
+    // cell) with observed velocity equal to max_speed.
+    nav_step_avoiding(mut nw, 1u64, 10.0f32, 0.5f32)
+    nav_step_avoiding(mut nw, 1u64, 10.0f32, 0.5f32)
+    assert nw.agents[ai].px == 1.0f32
+    assert nw.agents[ai].vel_x == 2.0f32
+    // Legacy agent uses the caller speed: 10*0.5 = 5 cells.
+    let nw2 = nav_world_new(20u64, 20u64)
+    assert nav_add_agent(mut nw2, 1u64, 0u64, 0u64)
+    assert nav_set_target(mut nw2, 1u64, 10u64, 0u64)
+    nav_step_avoiding(mut nw2, 1u64, 10.0f32, 0.5f32)
+    nav_step_avoiding(mut nw2, 1u64, 10.0f32, 0.5f32)
+    let j_opt = nav_index_of(nw2, 1u64)
+    let have_j = false
+    let aj = 0u64
+    if j_opt is .Some(v) { have_j = true; aj = v }
+    if !have_j { assert false }
+    assert nw2.agents[aj].px == 5.0f32
+}
+
+test "nav avoiding: arrival radius stops in place without snapping" {
+    let nw = nav_world_new(20u64, 20u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_set_target(mut nw, 1u64, 10u64, 0u64)
+    let i_opt = nav_index_of(nw, 1u64)
+    let have_i = false
+    let ai = 0u64
+    if i_opt is .Some(v) { have_i = true; ai = v }
+    if !have_i { assert false }
+    nw.agents[ai].arrival_radius = 3.0f32
+    // Small dyadic steps keep the waypoint-capture window (0.4) reachable:
+    // the pre-check fires at px 7.0 (exactly three from the goal), finishing
+    // in place without snapping.
+    let g = 0u64
+    while g < 40u64 && !nw.agents[ai].finished {
+        nav_step_avoiding(mut nw, 1u64, 0.5f32, 1.0f32)
+        g = g + 1u64
+    }
+    assert nw.agents[ai].finished
+    assert nw.agents[ai].px == 7.0f32
+    assert nw.agents[ai].vel_x == 0.0f32
+}
