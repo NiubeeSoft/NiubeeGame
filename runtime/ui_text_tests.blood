@@ -99,3 +99,33 @@ test "ui text font: glyph table lookups and pixel counts" {
     // Unsupported characters yield None (renderer skips them).
     assert uitext_glyph(35u8) is .None
 }
+
+test "ui text font: glyph orientation is not mirrored or flipped" {
+    // 'F' = [7,4,6,4,4] under the documented bit0=left contract: row1 lights
+    // the left column only, row2 lights middle+right. A mirrored table would
+    // swap these; a flipped one would reverse the row order.
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 32.0f32, bottom: 16.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Button")
+    ui_set_label(mut w, 2u64, "F".clone())
+    ui_layout(mut w)
+    let t = uit_new()
+    let rec = UiThemeRec { type_name: "Button", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: 16.0f32, padding: 2.0f32 }
+    assert uit_set(mut t, rec)
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb, w, t, 2u64, false, false)
+    let buf = uir_buf(fb)
+    // Label origin (2,2): glyph occupies x=2..4, y=2..6.
+    let (r_l1, _, _) = uir_at_w(buf, 64u64, 2u64, 3u64)
+    let (r_r1, _, _) = uir_at_w(buf, 64u64, 4u64, 3u64)
+    assert r_l1 == 255u8 && r_r1 == 0u8
+    let (r_l2, _, _) = uir_at_w(buf, 64u64, 2u64, 4u64)
+    let (r_m2, _, _) = uir_at_w(buf, 64u64, 3u64, 4u64)
+    let (r_r2, _, _) = uir_at_w(buf, 64u64, 4u64, 4u64)
+    // Row2 of F is 3 = left+middle lit, right column clear (a mirrored
+    // table would light the right column here instead).
+    assert r_l2 == 255u8 && r_m2 == 255u8 && r_r2 == 0u8
+}
