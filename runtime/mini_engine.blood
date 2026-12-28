@@ -43,6 +43,9 @@ pub struct MiniEngine {
     /// pairs revert to their pre-tick positions. False keeps legacy
     /// interpenetrating multi-character behavior bit-for-bit.
     pub separate_bodies: bool = false
+    /// Engine-driven tween (round 157): stepped once per frame at the fixed
+    /// dt so games read eased values inside the loop without external clocks.
+    pub tw: Tween
 }
 
 pub struct MeReport {
@@ -94,6 +97,7 @@ pub fn me_new(fixed_dt: f32) -> MiniEngine {
         phy: phy_world_new(),
         joints: pj_new(),
         chars: Vec.new<MeCharState>(),
+        tw: tw_new(),
         ramps: Vec.new<Ramp3>(),
         doc: ps_new(),
         meshes: Vec.new<Mesh>(),
@@ -134,6 +138,11 @@ pub fn me_bind(mut e: MiniEngine, node: u64, mesh: u64) -> bool {
 /// frame counter, node/lifecycle counts) - the replay checkpoint value (round
 /// 32). Floats fold through truncated milli-units; wraparound is fine because
 /// identical states always produce identical folds.
+/// Eased value of engine tween channel i (round 157).
+pub fn me_tw_value(e: MiniEngine, i: u64) -> f32 {
+    return tw_value(e.tw, i)
+}
+
 pub fn me_fold(e: MiniEngine) -> u64 {
     let h = 0u64
     let i = 0u64
@@ -221,6 +230,8 @@ pub fn me_frame(mut e: MiniEngine, real_dt: f32) -> MeReport {
         }
         i = i + 1u64
     }
+    // Engine-driven tween (round 157): one eased step per frame at fixed dt.
+    tw_step(mut e.tw, e.t.fixed_dt)
     let hits = phy_trigger_hits(e.phy)
     // Render-frame lifecycle pass.
     let upd_calls = lc_render_frame(mut e.lc)
