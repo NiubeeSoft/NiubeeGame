@@ -11,6 +11,11 @@ fn uir_at(buf: [u8; 30000], x: u64, y: u64) -> (u8, u8, u8) {
     return (buf[i], buf[i + 1u64], buf[i + 2u64])
 }
 
+fn uir_at_w(buf: [u8; 30000], w: u64, x: u64, y: u64) -> (u8, u8, u8) {
+    let i = (y * w + x) * 3u64
+    return (buf[i], buf[i + 1u64], buf[i + 2u64])
+}
+
 fn uir_scene() -> (UiWorld, UiTheme) {
     let w = ui_world_new(100.0f32, 100.0f32)
     assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
@@ -88,4 +93,42 @@ test "ui render: repeated renders are bit-identical" {
         assert b1[i] == b2[i]
         i = i + 1u64
     }
+}
+
+test "ui render state: hover tint and focus outline pixels" {
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 32.0f32, bottom: 16.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Button")
+    ui_layout(mut w)
+    let t = uit_new()
+    let rec = UiThemeRec { type_name: "Button", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.25f32, bg_g: 0.5f32, bg_b: 0.75f32, bg_a: 1.0f32, font_size: 16.0f32, padding: 4.0f32, hover_a: 1.0f32, hover_r: 0.9f32, hover_g: 0.1f32, hover_b: 0.1f32, focus_a: 1.0f32, focus_r: 1.0f32, focus_g: 0.0f32, focus_b: 0.0f32 }
+    assert uit_set(mut t, rec)
+    // Not hovered: base background at the interior pixel.
+    let fb1 = fb_new(64u64, 64u64)
+    fb_clear(mut fb1, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb1, w, t, 2u64, false, false)
+    let b1 = uir_buf(fb1)
+    let (r, g, b) = uir_at_w(b1, 64u64, 16u64, 8u64)
+    assert r == 63u8 && g == 127u8 && b == 191u8
+    // Hovered: hover tint replaces the background.
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb2, w, t, 2u64, true, false)
+    let b2 = uir_buf(fb2)
+    let (r2, g2, b2c) = uir_at_w(b2, 64u64, 16u64, 8u64)
+    assert r2 == 229u8 && g2 == 25u8 && b2c == 25u8
+    // Focused: 2px red border at the corner instead of 1px white.
+    let fb3 = fb_new(64u64, 64u64)
+    fb_clear(mut fb3, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb3, w, t, 2u64, false, true)
+    let b3 = uir_buf(fb3)
+    let (r3, g3, b3c) = uir_at_w(b3, 64u64, 0u64, 0u64)
+    assert r3 == 255u8 && g3 == 0u8 && b3c == 0u8
+    let (r4, g4, b4) = uir_at_w(b3, 64u64, 1u64, 0u64)
+    assert r4 == 255u8 && g4 == 0u8 && b4 == 0u8
+    // Without focus the corner is white (1px fg border).
+    let (r5, g5, b5) = uir_at_w(b1, 64u64, 0u64, 0u64)
+    assert r5 == 255u8 && g5 == 255u8 && b5 == 255u8
 }
