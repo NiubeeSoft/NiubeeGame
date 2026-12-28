@@ -280,6 +280,11 @@ jobs:
           if ("${{ github.ref_type }}" -eq "tag") { $ver = "${{ github.ref_name }}" }
           else { $ver = "0.0.0-" + "${{ github.sha }}".Substring(0, 7) }
           Add-Content -Path $env:GITHUB_ENV -Value "PKG_VERSION=$ver"
+          # Dev pushes get a clearly-marked artifact name so test builds are
+          # never confused with stable releases (docs/发布与版本策略.md).
+          if ("${{ github.ref_type }}" -eq "tag") { $art = "NiubeeGame-win-$ver" }
+          else { $art = "NiubeeGame-win-dev-$ver" }
+          Add-Content -Path $env:GITHUB_ENV -Value "ART_NAME=$art"
           $stage = "$env:RUNNER_TEMP\pkg"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item win-demo.exe, wgpu_native.dll, README-win.md $stage
@@ -288,11 +293,12 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: NiubeeGame-win-${{ env.PKG_VERSION }}
+          name: ${{ env.ART_NAME }}
           # PKG_VERSION (short-sha on dev pushes, tag name on tags) names the
           # zip; the old full-sha path matched nothing and upload-artifact's
           # default warn silently skipped every dev-push artifact.
           path: NiubeeGame-win-${{ env.PKG_VERSION }}.zip
+          retention-days: 30
 
       - name: Attach to release (tags only)
         if: startsWith(github.ref, 'refs/tags/')
@@ -300,9 +306,19 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # Auto-generated release notes: commits since the previous tag,
+          # bucketed feat/fix/other (docs/发布与版本策略.md section 2).
+          $last = git describe --tags --abbrev=0 HEAD~1 2>$null
+          if (-not $last) { $last = "(root)" }
+          $log = git log --pretty=format:"- %s" "$last..HEAD"
+          $feat = ($log | Where-Object { $_ -match "^- feat" }) -join "`n"
+          $fix = ($log | Where-Object { $_ -match "^- fix" }) -join "`n"
+          $other = ($log | Where-Object { $_ -notmatch "^- (feat|fix)" }) -join "`n"
+          $notes = "Automated Windows build: win-demo.exe + wgpu_native.dll. Run the exe next to the dll.`n`n## Changes since $last`n### Features`n$feat`n`n### Fixes`n$fix`n`n### Other`n$other"
+          Set-Content -Path "$env:RUNNER_TEMP\notes.md" -Value $notes
           gh release create "${{ github.ref_name }}" "NiubeeGame-win-$env:PKG_VERSION.zip" `
             --title "NiubeeGame ${{ github.ref_name }} (Windows)" `
-            --notes "Automated Windows build: win-demo.exe + wgpu_native.dll. Run the exe next to the dll."
+            --notes-file "$env:RUNNER_TEMP\notes.md"
 
   linux-headless:
     name: linux headless render (lavapipe)
