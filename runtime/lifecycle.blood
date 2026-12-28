@@ -1,0 +1,167 @@
+namespace niubee.runtime
+
+// Component lifecycle scheduler (W2 of docs/engine-api-spec.md, Godot-benchmarked):
+// the _ready / _process / _physics_process mental model as a deterministic,
+// data-driven phase queue. Nodes subscribe to phases via a bitmask; the world
+// hands back an ordered call list each step and the game dispatches it with a
+// switch - no closures, no allocation churn, insertion-order determinism, so
+// native==WASM identity and replay stay intact.
+
+pub const LC_MAX_NODES: u64 = 64u64
+
+// Phase codes carried in LcCall.phase.
+pub const LC_PHASE_AWAKE: u64 = 0u64    // Godot _ready: once, on the first fixed step
+pub const LC_PHASE_START: u64 = 1u64    // once, right after Awake, before any FixedUpdate
+pub const LC_PHASE_FIXED: u64 = 2u64    // Godot _physics_process: every fixed step
+pub const LC_PHASE_UPDATE: u64 = 3u64   // Godot _process: every render frame
+pub const LC_PHASE_TRIGGER: u64 = 4u64  // OnTrigger-style event, arg carries the signal id
+
+// Subscription flags (LC_F_*), combinable.
+pub const LC_F_AWAKE: u64 = 1u64
+pub const LC_F_START: u64 = 2u64
+pub const LC_F_FIXED: u64 = 4u64
+pub const LC_F_UPDATE: u64 = 8u64
+pub const LC_F_TRIGGER: u64 = 16u64
+pub const LC_F_ALL: u64 = 31u64
+
+@derive(Copy) pub struct LcNode {
+    pub id: u64
+    pub flags: u64
+    pub enabled: bool = true
+    /// True once AWAKE+START have run (or were not subscribed).
+    pub started: bool = false
+}
+
+@derive(Copy) pub struct LcCall {
+    pub node: u64
+    pub phase: u64
+    pub arg: f32
+}
+
+// Not Copy: it owns a heap-allocated node vector. Callers pass it by `mut`
+// place, which keeps every entry point allocation-free after growth.
+pub struct LcWorld {
+    pub nodes: Vec<LcNode>
+}
+
+pub fn lc_world_new() -> LcWorld {
+    LcWorld { nodes: Vec.new<LcNode>() }
+}
+
+/// Register a node. Fails on full capacity or duplicate id.
+pub fn lc_add(mut w: LcWorld, id: u64, flags: u64) -> bool {
+    if w.nodes.len() >= LC_MAX_NODES { return false }
+    let i = 0u64
+    while i < w.nodes.len() {
+        if w.nodes[i].id == id { return false }
+        i = i + 1u64
+    }
+    w.nodes.push(LcNode { id: id, flags: flags, enabled: true, started: false })
+    return true
+}
+
+/// Remove a node by id; returns whether it existed. Vec has no in-place
+/// remove, so the survivors are copied into a fresh vector (order preserved).
+pub fn lc_remove(mut w: LcWorld, id: u64) -> bool {
+    let i = 0u64
+    while i < w.nodes.len() {
+        if w.nodes[i].id == id {
+            let kept = Vec.new<LcNode>()
+            let j = 0u64
+            while j < w.nodes.len() {
+                if j != i {
+                    kept.push(w.nodes[j])
+                }
+                j = j + 1u64
+            }
+            w.nodes = kept
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+pub fn lc_set_enabled(mut w: LcWorld, id: u64, on: bool) {
+    let i = 0u64
+    while i < w.nodes.len() {
+        if w.nodes[i].id == id {
+            w.nodes[i].enabled = on
+        }
+        i = i + 1u64
+    }
+}
+
+pub fn lc_find(w: LcWorld, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < w.nodes.len() {
+        if w.nodes[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+fn lc_has(n: LcNode, flag: u64) -> bool {
+    (n.flags & flag) != 0u64
+}
+
+/// One fixed simulation step (Godot _physics_process cadence). Emits, in
+/// insertion order: AWAKE then START for nodes that have not started yet, then
+/// FIXED for every enabled, started node. Disabled nodes are skipped entirely;
+/// re-enabling does not replay Awake/Start.
+pub fn lc_fixed_step(mut w: LcWorld) -> Vec<LcCall> {
+    let out = Vec.new<LcCall>()
+    let i = 0u64
+    while i < w.nodes.len() {
+        let n = w.nodes[i]
+        if n.enabled && !n.started {
+            if lc_has(n, LC_F_AWAKE) {
+                out.push(LcCall { node: n.id, phase: LC_PHASE_AWAKE, arg: 0.0f32 })
+            }
+            if lc_has(n, LC_F_START) {
+                out.push(LcCall { node: n.id, phase: LC_PHASE_START, arg: 0.0f32 })
+            }
+            w.nodes[i].started = true
+        }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < w.nodes.len() {
+        let m = w.nodes[j]
+        if m.enabled && m.started && lc_has(m, LC_F_FIXED) {
+            out.push(LcCall { node: m.id, phase: LC_PHASE_FIXED, arg: 0.0f32 })
+        }
+        j = j + 1u64
+    }
+    return out
+}
+
+/// One render frame (Godot _process cadence): UPDATE calls for enabled,
+/// started, subscribed nodes. Independent of how many fixed steps ran.
+pub fn lc_render_frame(mut w: LcWorld) -> Vec<LcCall> {
+    let out = Vec.new<LcCall>()
+    let i = 0u64
+    while i < w.nodes.len() {
+        let n = w.nodes[i]
+        if n.enabled && n.started && lc_has(n, LC_F_UPDATE) {
+            out.push(LcCall { node: n.id, phase: LC_PHASE_UPDATE, arg: 0.0f32 })
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Emit a trigger event to every enabled, started, TRIGGER-subscribed node;
+/// arg carries the caller's payload (e.g. a signal id from the signal bus).
+pub fn lc_emit_trigger(mut w: LcWorld, arg: f32) -> Vec<LcCall> {
+    let out = Vec.new<LcCall>()
+    let i = 0u64
+    while i < w.nodes.len() {
+        let n = w.nodes[i]
+        if n.enabled && n.started && lc_has(n, LC_F_TRIGGER) {
+            out.push(LcCall { node: n.id, phase: LC_PHASE_TRIGGER, arg: arg })
+        }
+        i = i + 1u64
+    }
+    return out
+}

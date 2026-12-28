@@ -1,0 +1,93 @@
+namespace niubee.runtime
+
+fn lc_seq(calls: Vec<LcCall>) -> u64 {
+    // Fold the call stream into one deterministic hash-like value so two runs
+    // can be compared for bit-identity without element-wise asserts.
+    let h = 0u64
+    let i = 0u64
+    while i < calls.len() {
+        h = h * 31u64 + calls[i].node * 7u64 + calls[i].phase
+        i = i + 1u64
+    }
+    return h
+}
+
+test "lifecycle: awake then start run once, fixed runs every step" {
+    let w = lc_world_new()
+    assert lc_add(mut w, 1u64, LC_F_ALL)
+    let s1 = lc_fixed_step(mut w)
+    assert s1.len() == 3u64
+    assert s1[0].node == 1u64 && s1[0].phase == LC_PHASE_AWAKE
+    assert s1[1].node == 1u64 && s1[1].phase == LC_PHASE_START
+    assert s1[2].node == 1u64 && s1[2].phase == LC_PHASE_FIXED
+    let s2 = lc_fixed_step(mut w)
+    assert s2.len() == 1u64
+    assert s2[0].phase == LC_PHASE_FIXED
+    let r = lc_render_frame(mut w)
+    assert r.len() == 1u64
+    assert r[0].phase == LC_PHASE_UPDATE
+}
+
+test "lifecycle: disabled nodes skip everything; re-enable does not replay start" {
+    let w = lc_world_new()
+    assert lc_add(mut w, 5u64, LC_F_ALL)
+    lc_set_enabled(mut w, 5u64, false)
+    let s1 = lc_fixed_step(mut w)
+    assert s1.len() == 0u64
+    lc_set_enabled(mut w, 5u64, true)
+    let s2 = lc_fixed_step(mut w)
+    // First enabled step still runs Awake+Start exactly once.
+    assert s2.len() == 3u64
+    assert s2[0].phase == LC_PHASE_AWAKE
+    let s3 = lc_fixed_step(mut w)
+    assert s3.len() == 1u64
+    assert s3[0].phase == LC_PHASE_FIXED
+}
+
+test "lifecycle: remove, duplicate id, and capacity" {
+    let w = lc_world_new()
+    assert lc_add(mut w, 2u64, LC_F_FIXED)
+    assert !lc_add(mut w, 2u64, LC_F_FIXED)
+    assert lc_remove(mut w, 2u64)
+    assert !lc_remove(mut w, 2u64)
+    let s = lc_fixed_step(mut w)
+    assert s.len() == 0u64
+    // Fill to capacity, then refuse.
+    let big = lc_world_new()
+    let i = 0u64
+    while i < LC_MAX_NODES {
+        assert lc_add(mut big, i, LC_F_FIXED)
+        i = i + 1u64
+    }
+    assert !lc_add(mut big, LC_MAX_NODES, LC_F_FIXED)
+}
+
+test "lifecycle: trigger carries arg in insertion order" {
+    let w = lc_world_new()
+    assert lc_add(mut w, 10u64, LC_F_TRIGGER)
+    assert lc_add(mut w, 11u64, LC_F_TRIGGER)
+    assert lc_add(mut w, 12u64, LC_F_FIXED)
+    lc_fixed_step(mut w) // starts 10/11 (no awake/start subscribed -> started set)
+    let t = lc_emit_trigger(mut w, 42.0f32)
+    assert t.len() == 2u64
+    assert t[0].node == 10u64 && t[0].arg == 42.0f32
+    assert t[1].node == 11u64 && t[1].phase == LC_PHASE_TRIGGER
+}
+
+test "lifecycle: identical worlds produce identical call streams" {
+    let a = lc_world_new()
+    let b = lc_world_new()
+    assert lc_add(mut a, 1u64, LC_F_ALL)
+    assert lc_add(mut b, 1u64, LC_F_ALL)
+    assert lc_add(mut a, 2u64, LC_F_FIXED | LC_F_UPDATE)
+    assert lc_add(mut b, 2u64, LC_F_FIXED | LC_F_UPDATE)
+    let sa1 = lc_fixed_step(mut a)
+    let sb1 = lc_fixed_step(mut b)
+    assert lc_seq(sa1) == lc_seq(sb1)
+    let ra = lc_render_frame(mut a)
+    let rb = lc_render_frame(mut b)
+    assert lc_seq(ra) == lc_seq(rb)
+    let ta = lc_emit_trigger(mut a, 1.0f32)
+    let tb = lc_emit_trigger(mut b, 1.0f32)
+    assert lc_seq(ta) == lc_seq(tb)
+}

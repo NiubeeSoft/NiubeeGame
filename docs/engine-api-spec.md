@@ -11,12 +11,12 @@
 |---|---|---|
 | GameObject / Entity + Components | `ecs.World` + Ent/Body 数组（结构化组件） | 已有 |
 | Transform（position/rotation/scale） | `Transform3D`/`Basis`（transform.blood，Godot 对标）+ `Vec3`/`Mat4`/`Quat` | W1 已有 |
-| MonoBehaviour 生命周期（Awake/Start/Update/FixedUpdate） | `step_tick` 固定步长 + 渲染帧循环；W2 引入组件 trait 生命周期 | W2 |
+| MonoBehaviour 生命周期（Awake/Start/Update/FixedUpdate） | `lifecycle.blood`：数据驱动相位调度器（LC_PHASE_AWAKE/START/FIXED/UPDATE/TRIGGER），挂 step_tick 固定步长 | W2 已有 |
 | Time.deltaTime / timeScale / time | `TimeState` + `time_advance`（W1） | W1 |
 | Input.GetAxis / GetButton / 动作映射 | `InputSource` + `input_axis/input_button/input_edges`（W1） | W1 |
 | Quaternion / Slerp / 旋转组合 | `quaternion.blood`（W1） | W1 |
 | Signals（观察者/事件总线） | `signal_bus.blood`：定容 FIFO 事件队列，确定性派发（无闭包、可回放） | W1 已有 |
-| Node 树 / SceneTree | `ecs.World` 扁平实体 + 父子关系待 W2/W3 随组件生命周期引入 | W2+ |
+| Node 树 / SceneTree | `LcWorld` 插入序节点表 + 父子关系待 W3 随场景序列化引入 | W3 |
 | Raycast / RaycastHit | `ray3_aabb/ray3_mesh`（collide3d） | 已有 |
 | Rigidbody / Collider / Trigger | W4：物理组件化（move_resolve 已具备解算原语） | W4 |
 | Scene / Prefab 序列化 | `scene.blood` Scene↔World + JSON | 已有 |
@@ -42,7 +42,7 @@
 | 阶段 | 内容 | 验证 |
 |---|---|---|
 | W1（本轮） | `quaternion.blood`、`time.blood`、`input_actions.blood` | 单元+性质测试 |
-| W2 | ecs 组件 trait 生命周期（Awake/Start/Update/FixedUpdate/OnTrigger） | 单测+demo |
+| W2（已交付） | `lifecycle.blood`：LcWorld/LcNode/LcCall，lc_add/remove/set_enabled/fixed_step/render_frame/emit_trigger | 单元+确定性测试 |
 | W3 | Scene/Prefab 序列化升级（嵌套组件、引用解析） | 往返测试 |
 | W4 | 物理组件化（Rigidbody/Collider/Trigger 基于 move_resolve/ray3） | 单测+demo |
 | W5 | 渲染组件（Camera/Light/MeshRenderer）绑定宿主符号 | 像素断言 |
@@ -68,12 +68,22 @@
   FIFO 事件队列，`emit/peek/pop/clear/count`；发射器追加、系统按 id 顺序排空。无闭包、
   无分配、满时拒绝发射（背压显式化），回放安全。
 
+### Round 2 交付
+
+- **组件生命周期调度器**（`runtime/lifecycle.blood`）：Godot `_ready`/`_process`/
+  `_physics_process` 心智模型的确定性实现。节点以位掩码订阅相位（AWAKE/START/FIXED/
+  UPDATE/TRIGGER），世界每步返回**有序调用列表**（LcCall{node,phase,arg}），游戏用
+  switch 派发——无闭包、插入序确定性、native==WASM 可字节一致。语义规则：Awake+Start
+  只在首个固定步跑一次且先于任何 FixedUpdate；禁用节点全相位跳过、重新启用不重放
+  Start；触发事件带 arg（可携带 SignalBus 的信号 id）按插入序派发。5 个测试含
+  双世界调用流逐位一致断言。
+
 ### 后续路线（对齐 Godot 概念，逐轮推进）
 
 | Godot 概念 | Niubee 落点 | 阶段 |
 |---|---|---|
-| `_process` / `_physics_process` / `_ready` | 组件 trait 生命周期挂在 step_tick 上 | W2 |
-| Node 树 / 父子继承变换 | World 内父实体索引 + 世界变换累积 | W2/W3 |
+| ~~`_process` / `_physics_process` / `_ready`~~ | ~~组件 trait 生命周期~~ → `lifecycle.blood` 已交付 | ✅ W2 |
+| Node 树 / 父子继承变换 | LcWorld 父索引字段 + 世界变换累积（Transform3D 已就位） | W3 |
 | Scene / PackedScene | scene.blood JSON 升级（嵌套组件、引用解析） | W3 |
 | RigidBody / CollisionShape / Area | move_resolve + collide3d 组件化 | W4 |
 | Camera3D / Light3D / MeshInstance3D | 宿主渲染符号绑定（nh_draw_*） | W5 |
