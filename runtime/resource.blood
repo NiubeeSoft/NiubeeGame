@@ -33,6 +33,13 @@ pub const RES_FREED: u64 = 9u64
     pub path_i: u64
 }
 
+@derive(Copy) pub struct ResDep {
+    /// Dependent handle (the resource that needs `to`).
+    pub from: u64
+    /// Prerequisite handle.
+    pub to: u64
+}
+
 pub struct ResourceRegistry {
     pub index: Map<str, u64>
     /// Append-only path table (freed entries keep their string; the map
@@ -40,13 +47,15 @@ pub struct ResourceRegistry {
     pub paths: Vec<str>
     pub metas: Vec<ResMeta>
     pub data: Vec<u8>
+    /// Dependency edges (round 26): `from` requires `to` to stay resident.
+    pub deps: Vec<ResDep>
     /// Observability: actual payload loads vs cache hits.
     pub loads: u64
     pub hits: u64
 }
 
 pub fn res_new() -> ResourceRegistry {
-    ResourceRegistry { index: Map.new<str, u64>(), paths: Vec.new<str>(), metas: Vec.new<ResMeta>(), data: Vec.new<u8>(), loads: 0u64, hits: 0u64 }
+    ResourceRegistry { index: Map.new<str, u64>(), paths: Vec.new<str>(), metas: Vec.new<ResMeta>(), data: Vec.new<u8>(), deps: Vec.new<ResDep>(), loads: 0u64, hits: 0u64 }
 }
 
 /// Load (or cache-hit) a resource by path. Returns the handle, or None when
@@ -126,6 +135,134 @@ pub fn res_release(mut r: ResourceRegistry, h: u64) -> bool {
     // Drop the path binding so a future load can reuse the name.
     let _ = r.index.remove(r.paths[m.path_i])
     return true
+}
+
+// ------------------------------------------------- Dependencies (R26) ---
+
+pub const RES_MAX_DEPS: u64 = 128u64
+
+/// Record that `from` depends on `to` (from must stay loaded while to is
+/// needed). Refused on capacity, self-dependency, duplicates, or dead handles.
+pub fn res_depend(mut r: ResourceRegistry, from: u64, to: u64) -> bool {
+    if r.deps.len() >= RES_MAX_DEPS { return false }
+    if from == to { return false }
+    if from >= r.metas.len() || r.metas[from].kind == RES_FREED { return false }
+    if to >= r.metas.len() || r.metas[to].kind == RES_FREED { return false }
+    let i = 0u64
+    while i < r.deps.len() {
+        if r.deps[i].from == from && r.deps[i].to == to { return false }
+        i = i + 1u64
+    }
+    r.deps.push(ResDep { from: from, to: to })
+    return true
+}
+
+/// How many live resources depend on `h`.
+pub fn res_dependent_count(r: ResourceRegistry, h: u64) -> u64 {
+    let c = 0u64
+    let i = 0u64
+    while i < r.deps.len() {
+        if r.deps[i].to == h {
+            // Count only if the dependent is still live.
+            let d = r.deps[i].from
+            if d < r.metas.len() && r.metas[d].kind != RES_FREED { c = c + 1u64 }
+        }
+        i = i + 1u64
+    }
+    return c
+}
+
+/// Transitive closure of `h`'s prerequisites (DFS in insertion order with a
+/// visited guard); fills `out` and returns the count. Cycles terminate safely.
+pub fn res_transitive_deps(r: ResourceRegistry, h: u64, mut out: Vec<u64>) -> u64 {
+    let stack = Vec.new<u64>()
+    stack.push(h)
+    let n = 0u64
+    while stack.len() > 0u64 {
+        let cur = stack[stack.len() - 1u64]
+        // pop last
+        let kept = Vec.new<u64>()
+        let k = 0u64
+        while k + 1u64 < stack.len() {
+            kept.push(stack[k])
+            k = k + 1u64
+        }
+        stack = kept
+        let i = 0u64
+        while i < r.deps.len() {
+            if r.deps[i].from == cur {
+                let to = r.deps[i].to
+                let seen = false
+                let j = 0u64
+                while j < out.len() {
+                    if out[j] == to { seen = true }
+                    j = j + 1u64
+                }
+                if !seen {
+                    out.push(to)
+                    n = n + 1u64
+                    stack.push(to)
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    return n
+}
+
+/// Refcount-aware release: refuses while the handle is referenced OR while any
+/// live resource depends on it. On success, drops every edge touching it.
+pub fn res_release_smart(mut r: ResourceRegistry, h: u64) -> bool {
+    if h >= r.metas.len() { return false }
+    let m = r.metas[h]
+    if m.kind == RES_FREED { return false }
+    if m.uses > 0u64 { return false }
+    if res_dependent_count(r, h) > 0u64 { return false }
+    r.metas[h] = ResMeta { kind: RES_FREED, off: m.off, len: 0u64, uses: 0u64, path_i: m.path_i }
+    let _ = r.index.remove(r.paths[m.path_i])
+    // Drop edges touching h (order-preserving rebuild).
+    let ka = Vec.new<ResDep>()
+    let i = 0u64
+    while i < r.deps.len() {
+        if r.deps[i].from != h && r.deps[i].to != h {
+            ka.push(r.deps[i])
+        }
+        i = i + 1u64
+    }
+    r.deps = ka
+    return true
+}
+
+/// Cache-pressure sweep (Godot's idle-resource unloading equivalent): free
+/// every handle whose use count is zero and that nothing depends on. Returns
+/// how many were freed. The caller controls liveness through res_ref/res_unref.
+pub fn res_unload_idle(mut r: ResourceRegistry) -> u64 {
+    let freed = 0u64
+    let i = 0u64
+    while i < r.metas.len() {
+        let m = r.metas[i]
+        if m.kind != RES_FREED && m.uses == 0u64 && res_dependent_count(r, i) == 0u64 {
+            // Inline the smart-release body (release_smart re-scans dependents).
+            r.metas[i] = ResMeta { kind: RES_FREED, off: m.off, len: 0u64, uses: 0u64, path_i: m.path_i }
+            let _ = r.index.remove(r.paths[m.path_i])
+            freed = freed + 1u64
+        }
+        i = i + 1u64
+    }
+    // Rebuild deps without edges touching freed handles.
+    let ka = Vec.new<ResDep>()
+    let j = 0u64
+    while j < r.deps.len() {
+        let d = r.deps[j]
+        let from_live = d.from < r.metas.len() && r.metas[d.from].kind != RES_FREED
+        let to_live = d.to < r.metas.len() && r.metas[d.to].kind != RES_FREED
+        if from_live && to_live {
+            ka.push(d)
+        }
+        j = j + 1u64
+    }
+    r.deps = ka
+    return freed
 }
 
 pub fn res_count(r: ResourceRegistry) -> u64 {

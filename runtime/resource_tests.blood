@@ -104,3 +104,125 @@ test "resource: identical load sequences build identical registries" {
         j = j + 1u64
     }
 }
+
+test "resource deps: edges, guards and transitive closure" {
+    let r = res_new()
+    let ha = 0u64
+    let hb = 1u64
+    let hc = 2u64
+    let ra = res_load(mut r, "material", RES_DATA, [1u8])
+    let rb = res_load(mut r, "texture", RES_TEXTURE, [2u8])
+    let rc = res_load(mut r, "mesh", RES_MESH, [3u8])
+    if ra is .Some(v) { ha = v }
+    if rb is .Some(v) { hb = v }
+    if rc is .Some(v) { hc = v }
+    // material -> texture -> mesh chain.
+    assert res_depend(mut r, ha, hb)
+    assert res_depend(mut r, hb, hc)
+    assert res_dependent_count(r, hb) == 1u64
+    assert res_dependent_count(r, hc) == 1u64
+    // Guards: self, duplicate, dead handle.
+    assert !res_depend(mut r, ha, ha)
+    assert !res_depend(mut r, ha, hb)
+    assert !res_depend(mut r, ha, 99u64)
+    // Transitive closure from material: {texture, mesh}.
+    let out = Vec.new<u64>()
+    let n = res_transitive_deps(r, ha, mut out)
+    assert n == 2u64 && out.len() == 2u64
+    let saw_b = false
+    let saw_c = false
+    let i = 0u64
+    while i < out.len() {
+        if out[i] == hb { saw_b = true }
+        if out[i] == hc { saw_c = true }
+        i = i + 1u64
+    }
+    assert saw_b && saw_c
+}
+
+test "resource deps: smart release respects the reference chain" {
+    let r = res_new()
+    let ra = res_load(mut r, "mat", RES_DATA, [1u8])
+    let rb = res_load(mut r, "tex", RES_TEXTURE, [2u8])
+    let ha = 0u64
+    let hb = 1u64
+    if ra is .Some(v) { ha = v }
+    if rb is .Some(v) { hb = v }
+    assert res_depend(mut r, ha, hb)
+    // Drop use counts to zero, but the chain still pins the texture.
+    assert res_unref(mut r, ha)
+    assert res_unref(mut r, hb)
+    // Material is idle and undemanded: releasable.
+    assert res_release_smart(mut r, ha)
+    // Texture still has... nothing depending on it now, so it goes too -
+    // but first prove the guard while a dependent lives.
+    let r2 = res_new()
+    let ra2 = res_load(mut r2, "mat2", RES_DATA, [1u8])
+    let rb2 = res_load(mut r2, "tex2", RES_TEXTURE, [2u8])
+    let h2a = 0u64
+    let h2b = 1u64
+    if ra2 is .Some(v) { h2a = v }
+    if rb2 is .Some(v) { h2b = v }
+    assert res_depend(mut r2, h2a, h2b)
+    assert res_unref(mut r2, h2b)
+    // Dependent (h2a) still live: texture pinned.
+    assert !res_release_smart(mut r2, h2b)
+    // Release the dependent, then the texture becomes free.
+    assert res_unref(mut r2, h2a)
+    assert res_release_smart(mut r2, h2a)
+    assert res_release_smart(mut r2, h2b)
+    // Edges touching released handles are gone.
+    assert r2.deps.len() == 0u64
+}
+
+test "resource deps: idle sweep frees only unreferenced resources" {
+    let r = res_new()
+    let rh1 = res_load(mut r, "a", RES_DATA, [1u8])
+    let rh2 = res_load(mut r, "b", RES_DATA, [2u8])
+    let rh3 = res_load(mut r, "c", RES_DATA, [3u8])
+    let h1 = 0u64
+    let h2 = 1u64
+    let h3 = 2u64
+    if rh1 is .Some(v) { h1 = v }
+    if rh2 is .Some(v) { h2 = v }
+    if rh3 is .Some(v) { h3 = v }
+    // Keep b referenced; drop a and c to zero uses.
+    assert res_unref(mut r, h1)
+    assert res_unref(mut r, h2)
+    assert res_unref(mut r, h3)
+    assert res_ref(mut r, h2)
+    let freed = res_unload_idle(mut r)
+    assert freed == 2u64
+    // a and c are dead; b survives.
+    let out = Vec.new<u8>()
+    assert res_read(r, h1, mut out) == 0u64
+    assert res_read(r, h3, mut out) == 0u64
+    assert res_meta(r, h2) is .Some(_)
+    // Re-referencing keeps it stable across another sweep.
+    assert res_unload_idle(mut r) == 0u64
+}
+
+fn resdep_build_demo() -> ResourceRegistry {
+        let r = res_new()
+        let x = res_load(mut r, "x", RES_DATA, [1u8])
+        let y = res_load(mut r, "y", RES_TEXTURE, [2u8])
+        let hx = 0u64
+        let hy = 1u64
+        if x is .Some(v) { hx = v }
+        if y is .Some(v) { hy = v }
+        assert res_depend(mut r, hx, hy)
+    assert res_unref(mut r, hx)
+    return r
+}
+
+test "resource deps: identical op sequences build identical registries" {
+    let a = resdep_build_demo()
+    let b = resdep_build_demo()
+    assert a.loads == b.loads && a.hits == b.hits
+    assert a.deps.len() == b.deps.len()
+    let i = 0u64
+    while i < a.metas.len() {
+        assert a.metas[i].kind == b.metas[i].kind && a.metas[i].uses == b.metas[i].uses
+        i = i + 1u64
+    }
+}
