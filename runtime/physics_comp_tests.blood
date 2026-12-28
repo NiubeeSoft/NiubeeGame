@@ -1,0 +1,105 @@
+namespace niubee.runtime
+
+fn phy_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+test "physics: body falls, lands on static, grounds with zero vertical speed" {
+    let w = phy_world_new()
+    // Platform: top surface at y = 0.
+    assert phy_add_static(mut w, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let landed = false
+    let steps = 0u64
+    while !landed && steps < 600u64 {
+        phy_step(mut w, dt, g)
+        if w.bodies[0].grounded { landed = true }
+        steps = steps + 1u64
+    }
+    assert landed
+    // Rest position: center sits exactly half-extent above the platform top.
+    assert phy_close(w.bodies[0].pos.y, 0.5f32, 1.0e-5)
+    assert phy_close(w.bodies[0].vel.y, 0.0f32, 1.0e-9)
+    // Steady state: further steps keep it grounded at rest.
+    phy_step(mut w, dt, g)
+    assert w.bodies[0].grounded
+    assert phy_close(w.bodies[0].pos.y, 0.5f32, 1.0e-5)
+}
+
+test "physics: horizontal motion stops exactly at a wall" {
+    let w = phy_world_new()
+    // Wall starting at x = 2.
+    assert phy_add_static(mut w, AABB3 { min: v3(2.0f32, -10.0f32, -10.0f32), max: v3(4.0f32, 10.0f32, 10.0f32) })
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+    w.bodies[0].vel = v3(60.0f32, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, 0.0f32, 0.0f32)
+    let stopped = false
+    let steps = 0u64
+    while !stopped && steps < 120u64 {
+        phy_step(mut w, dt, g)
+        if w.bodies[0].vel.x == 0.0f32 { stopped = true }
+        steps = steps + 1u64
+    }
+    assert stopped
+    // Face of the body rests exactly against the wall's min face.
+    assert phy_close(w.bodies[0].pos.x, 1.5f32, 1.0e-5)
+}
+
+test "physics: trigger reports overlaps without resolving" {
+    let w = phy_world_new()
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, true)
+    assert phy_add_body(mut w, 2u64, v3(0.5f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    assert phy_add_body(mut w, 3u64, v3(50.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    let hits = phy_trigger_hits(w)
+    assert hits.len() == 1u64
+    assert hits[0].a == 1u64 && hits[0].b == 2u64
+    // Trigger never resolves: stepping with zero gravity keeps positions put.
+    let before = w.bodies[0].pos
+    phy_step(mut w, 1.0f32 / 60.0f32, v3(0.0f32, 0.0f32, 0.0f32))
+    assert w.bodies[0].pos.x == before.x && w.bodies[0].pos.y == before.y && w.bodies[0].pos.z == before.z
+}
+
+test "physics: duplicate ids and capacity refused" {
+    let w = phy_world_new()
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    assert !phy_add_body(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    let big = phy_world_new()
+    let i = 0u64
+    while i < PHY_MAX_BODIES {
+        assert phy_add_body(mut big, i, v3(i.to_f32(), 0.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+        i = i + 1u64
+    }
+    assert !phy_add_body(mut big, PHY_MAX_BODIES, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+}
+
+fn phy_build_demo() -> PhyWorld {
+    let w = phy_world_new()
+    assert phy_add_static(mut w, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    assert phy_add_body(mut w, 1u64, v3(1.0f32, 4.0f32, -1.0f32), 0.5f32, 1.0f32, false)
+    assert phy_add_body(mut w, 2u64, v3(-2.0f32, 8.0f32, 0.0f32), 0.25f32, 0.5f32, false)
+    return w
+}
+
+test "physics: identical worlds step bit-identically" {
+    let a = phy_build_demo()
+    let b = phy_build_demo()
+    let g = v3(0.0f32, -9.8f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let i = 0u64
+    while i < 120u64 {
+        phy_step(mut a, dt, g)
+        phy_step(mut b, dt, g)
+        i = i + 1u64
+    }
+    let same = true
+    let j = 0u64
+    while j < a.bodies.len() {
+        same = same && a.bodies[j].pos.x == b.bodies[j].pos.x && a.bodies[j].pos.y == b.bodies[j].pos.y && a.bodies[j].pos.z == b.bodies[j].pos.z && a.bodies[j].vel.x == b.bodies[j].vel.x && a.bodies[j].vel.y == b.bodies[j].vel.y && a.bodies[j].vel.z == b.bodies[j].vel.z
+        j = j + 1u64
+    }
+    assert same
+}

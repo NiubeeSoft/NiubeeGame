@@ -1,0 +1,144 @@
+namespace niubee.runtime
+
+// Physics components (W4 of docs/engine-api-spec.md, Godot-benchmarked): the
+// RigidBody3D / CollisionShape3D / Area3D mental model over the existing
+// collide3d primitives. Bodies are uniform AABBs (the CollisionShape3D role),
+// integrated with semi-implicit Euler against static geometry via
+// aabb3_move_resolve (the RigidBody3D role), and trigger bodies behave like
+// Area3D: they report overlaps without ever being resolved.
+//
+// Determinism notes: fixed dt supplied by the caller (TimeState.fixed_dt),
+// no wall clock, insertion-order iteration, and contact responses are exact
+// push-backs (no restitution/bounce randomness), so identical worlds stepping
+// identical deltas stay bit-identical.
+
+pub const PHY_MAX_BODIES: u64 = 64u64
+pub const PHY_MAX_STATICS: u64 = 128u64
+
+@derive(Copy) pub struct PhyBody {
+    pub id: u64
+    pub pos: Vec3
+    pub vel: Vec3
+    /// Uniform half-extent of the collision box (CollisionShape3D equivalent).
+    pub half: f32
+    /// Multiplies the world gravity for this body (Godot gravity_scale).
+    pub gravity_scale: f32
+    /// True while the body was blocked from below during the last step.
+    pub grounded: bool
+    /// Area3D equivalent: overlaps are reported but never resolved.
+    pub is_trigger: bool
+}
+
+@derive(Copy) pub struct PhyHit {
+    /// Trigger body id.
+    pub a: u64
+    /// Overlapping body id.
+    pub b: u64
+}
+
+pub struct PhyWorld {
+    pub bodies: Vec<PhyBody>
+    pub statics: Vec<AABB3>
+}
+
+pub fn phy_world_new() -> PhyWorld {
+    PhyWorld { bodies: Vec.new<PhyBody>(), statics: Vec.new<AABB3>() }
+}
+
+/// Add a dynamic body. Fails on capacity or duplicate id.
+pub fn phy_add_body(mut w: PhyWorld, id: u64, pos: Vec3, half: f32, gravity_scale: f32, is_trigger: bool) -> bool {
+    if w.bodies.len() >= PHY_MAX_BODIES { return false }
+    let i = 0u64
+    while i < w.bodies.len() {
+        if w.bodies[i].id == id { return false }
+        i = i + 1u64
+    }
+    w.bodies.push(PhyBody { id: id, pos: pos, vel: v3(0.0f32, 0.0f32, 0.0f32), half: half, gravity_scale: gravity_scale, grounded: false, is_trigger: is_trigger })
+    return true
+}
+
+/// Add static collision geometry. Fails on capacity.
+pub fn phy_add_static(mut w: PhyWorld, b: AABB3) -> bool {
+    if w.statics.len() >= PHY_MAX_STATICS { return false }
+    w.statics.push(b)
+    return true
+}
+
+/// One fixed physics step: semi-implicit Euler integration, axis-separated
+/// move-resolve against statics for dynamic bodies, grounded flag refresh, and
+/// vertical velocity kill on downward contact (exact, no bounce). Triggers are
+/// integrated kinematically like any body but are never resolved.
+pub fn phy_step(mut w: PhyWorld, dt: f32, gravity: Vec3) {
+    let n = w.bodies.len()
+    let i = 0u64
+    while i < n {
+        let b = w.bodies[i]
+        b.grounded = false
+        // Semi-implicit Euler: velocity first, then position from new velocity.
+        b.vel.x = b.vel.x + gravity.x * b.gravity_scale * dt
+        b.vel.y = b.vel.y + gravity.y * b.gravity_scale * dt
+        b.vel.z = b.vel.z + gravity.z * b.gravity_scale * dt
+        let delta = v3_scale(b.vel, dt)
+        if !b.is_trigger {
+            let box0 = aabb3_from_center(b.pos, b.half)
+            let expect_min_y = box0.min.y + delta.y
+            let r = aabb3_move_resolve(box0, delta, w.statics)
+            let cx = (r.min.x + r.max.x) * 0.5f32
+            let cy = (r.min.y + r.max.y) * 0.5f32
+            let cz = (r.min.z + r.max.z) * 0.5f32
+            b.pos = v3(cx, cy, cz)
+            // Blocked from below while falling => grounded; kill vertical speed.
+            if delta.y < 0.0f32 && r.min.y > expect_min_y {
+                b.grounded = true
+                b.vel.y = 0.0f32
+            }
+            // Blocked along X/Z: zero that axis (exact stop, no bounce).
+            if delta.x != 0.0f32 {
+                let expect_min_x = box0.min.x + delta.x
+                if r.min.x > expect_min_x || r.max.x < box0.max.x + delta.x {
+                    b.vel.x = 0.0f32
+                }
+            }
+            if delta.z != 0.0f32 {
+                let expect_min_z = box0.min.z + delta.z
+                if r.min.z > expect_min_z || r.max.z < box0.max.z + delta.z {
+                    b.vel.z = 0.0f32
+                }
+            }
+        } else {
+            b.pos = v3_add(b.pos, delta)
+        }
+        w.bodies[i] = b
+        i = i + 1u64
+    }
+}
+
+/// Area3D-style detection: for every trigger body (insertion order), report
+/// overlap with each OTHER body (index order, deduplicated pairs). Statics are
+/// not reported here (use aabb3_overlap directly for geometry queries).
+pub fn phy_trigger_hits(w: PhyWorld) -> Vec<PhyHit> {
+    let out = Vec.new<PhyHit>()
+    let n = w.bodies.len()
+    let i = 0u64
+    while i < n {
+        let t = w.bodies[i]
+        if !t.is_trigger {
+            i = i + 1u64
+            continue
+        }
+        let tb = aabb3_from_center(t.pos, t.half)
+        let j = 0u64
+        while j < n {
+            if j != i {
+                let o = w.bodies[j]
+                let ob = aabb3_from_center(o.pos, o.half)
+                if aabb3_overlap(tb, ob) {
+                    out.push(PhyHit { a: t.id, b: o.id })
+                }
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    return out
+}

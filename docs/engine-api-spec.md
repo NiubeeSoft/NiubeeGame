@@ -18,7 +18,7 @@
 | Signals（观察者/事件总线） | `signal_bus.blood`：定容 FIFO 事件队列，确定性派发（无闭包、可回放） | W1 已有 |
 | Node 树 / SceneTree | `node_tree.blood`：父索引扁平表 + 世界变换累积（world = parent_world × local） | W3a 已有 |
 | Raycast / RaycastHit | `ray3_aabb/ray3_mesh`（collide3d） | 已有 |
-| Rigidbody / Collider / Trigger | W4：物理组件化（move_resolve 已具备解算原语） | W4 |
+| Rigidbody / Collider / Trigger | `physics_comp.blood`：PhyBody（刚体+AABB 碰撞盒）/phy_step（半隐式欧拉+move_resolve）/phy_trigger_hits（Area3D 式重叠检测） | W4 已有 |
 | Scene / Prefab 序列化 | `scene.blood`（平台游戏专用）+ `packed_scene.blood`（通用 PackedScene：命名节点 + 父名引用解析） | W3b 已有 |
 | Camera / Light / MeshRenderer 组件 | W5：渲染组件绑定宿主符号（nh_draw_* 已是组件化原语） | W5 |
 | AudioSource / ParticleSystem 组件 | audio/particle 模块已组件化数据形态 | 已有数据层 |
@@ -45,7 +45,7 @@
 | W2（已交付） | `lifecycle.blood`：LcWorld/LcNode/LcCall，lc_add/remove/set_enabled/fixed_step/render_frame/emit_trigger | 单元+确定性测试 |
 | W3a（已交付） | `node_tree.blood`：NtWorld/NtNode，nt_add/remove/set_parent/child_count/world_transform，环检测 + 深度上限 | 单元+确定性测试 |
 | W3b（已交付） | `packed_scene.blood`：PackedScene/PsNode，ps_add/to_tree/save/load，父名引用严格解析 | 往返+确定性测试 |
-| W4 | 物理组件化（Rigidbody/Collider/Trigger 基于 move_resolve/ray3） | 单测+demo |
+| W4（已交付） | `physics_comp.blood`：phy_world_new/add_body/add_static/step/trigger_hits | 单元+确定性测试 |
 | W5 | 渲染组件（Camera/Light/MeshRenderer）绑定宿主符号 | 像素断言 |
 
 ## 4. W1 API 摘要
@@ -98,6 +98,16 @@
   ps_save/ps_load 走 @derive(std.Json)，保存逐字节确定。4 个测试：三级树存档往返世界
   变换一致、悬空引用拒绝、重名/容量拒绝、保存确定性。
 
+### Round 5 交付
+
+- **物理组件**（`runtime/physics_comp.blood`）：Godot RigidBody3D/CollisionShape3D/Area3D
+  的确定性对标。PhyBody = 刚体状态（pos/vel/half/gravity_scale/grounded/is_trigger）；
+  `phy_step` 半隐式欧拉积分 + `aabb3_move_resolve` 轴分离解算，向下接触精确置零垂直速度
+  （无弹跳随机性）、X/Z 接触精确停住；`phy_trigger_hits` 为 Area3D 式检测——触发体只报告
+  重叠、永不被解算。确定性：调用方提供固定 dt、插入序迭代、接触响应为精确推回，双世界
+  120 步逐位一致有测试锁定。5 个测试：落地静止（精确停在平台面上方半高）、撞墙精确停止、
+  触发体重叠报告且不被解算、重名/容量拒绝、双世界逐位一致。
+
 ### 后续路线（对齐 Godot 概念，逐轮推进）
 
 | Godot 概念 | Niubee 落点 | 阶段 |
@@ -105,7 +115,7 @@
 | ~~`_process` / `_physics_process` / `_ready`~~ | ~~组件 trait 生命周期~~ → `lifecycle.blood` 已交付 | ✅ W2 |
 | ~~Node 树 / 父子继承变换~~ | ~~LcWorld 父索引~~ → `node_tree.blood` 已交付 | ✅ W3a |
 | ~~Scene / PackedScene~~ | ~~scene.blood JSON 升级~~ → `packed_scene.blood` 已交付 | ✅ W3b |
-| RigidBody / CollisionShape / Area | move_resolve + collide3d 组件化 | W4 |
+| ~~RigidBody / CollisionShape / Area~~ | ~~move_resolve + collide3d 组件化~~ → `physics_comp.blood` 已交付 | ✅ W4 |
 | Camera3D / Light3D / MeshInstance3D | 宿主渲染符号绑定（nh_draw_*） | W5 |
 | Groups / call_deferred / Timer / Tween | 世界级辅助设施 | W5+ |
 
