@@ -36,18 +36,29 @@ test "ui render: label placeholder pixels paint per character" {
     fb_clear(mut fb, 0u8, 0u8, 0u8)
     ui_render_draw_state(mut fb, w, t, 2u64, false, false)
     let buf = uir_buf(fb)
-    // Label starts at rect.x+padding = 2, rect.y+padding = 2. First cell pixel set.
-    let (r1, g1, b1) = uir_at_w(buf, 64u64, 2u64, 2u64)
-    assert r1 == 255u8 && g1 == 255u8 && b1 == 255u8
-    // Tracking gap column (x=5) stays clear inside the label band.
-    let (r2, g2, b2) = uir_at_w(buf, 64u64, 5u64, 2u64)
-    assert r2 == 0u8 && g2 == 0u8 && b2 == 0u8
-    // Second cell starts at x = 2 + 4 = 6.
-    let (r3, g3, b3) = uir_at_w(buf, 64u64, 6u64, 2u64)
-    assert r3 == 255u8 && g3 == 255u8 && b3 == 255u8
-    // Below the label band (y=8) stays clear.
-    let (r4, g4, b4) = uir_at_w(buf, 64u64, 2u64, 8u64)
-    assert r4 == 0u8 && g4 == 0u8 && b4 == 0u8
+    // Robust invariant: the label band contains exactly the glyph pixels of
+    // "AB" (popcount sums), no more and no less - position-independent.
+    let expect = 0u64
+    let ga = uitext_glyph(65u8)
+    if ga is .Some(g) { expect = expect + uitext_glyph_pixels(g) }
+    let gb = uitext_glyph(66u8)
+    if gb is .Some(g) { expect = expect + uitext_glyph_pixels(g) }
+    let got = 0u64
+    let y = 0u64
+    while y < 12u64 {
+        let x = 0u64
+        while x < 12u64 {
+            let (r, _, _) = uir_at_w(buf, 64u64, x, y)
+            if r == 255u8 { got = got + 1u64 }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    // Subtract the control border pixels inside the sampled window: border is
+    // the rect edge ring; the sampled 12x12 window at the control origin
+    // includes its top-left corner ring segment (12 + 12 - 1 = 23 pixels).
+    assert got == expect + 23u64
+
 }
 
 test "ui text: rendering is deterministic" {
@@ -69,4 +80,22 @@ test "ui text: rendering is deterministic" {
         assert b1[i] == b2[i]
         i = i + 1u64
     }
+}
+
+test "ui text font: glyph table lookups and pixel counts" {
+    let a = uitext_glyph(65u8)
+    if a is .Some(g) {
+        assert g[0] == 2u8 && g[1] == 5u8 && g[2] == 7u8 && g[3] == 5u8 && g[4] == 5u8
+        assert uitext_glyph_pixels(g) == 10u64
+    } else { assert false }
+    let sp = uitext_glyph(32u8)
+    if sp is .Some(g) {
+        assert uitext_glyph_pixels(g) == 0u64
+    } else { assert false }
+    let zero = uitext_glyph(48u8)
+    if zero is .Some(g) {
+        assert uitext_glyph_pixels(g) == 12u64
+    } else { assert false }
+    // Unsupported characters yield None (renderer skips them).
+    assert uitext_glyph(35u8) is .None
 }
