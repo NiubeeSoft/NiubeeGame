@@ -972,6 +972,14 @@ int nh_has_decoupled(void) { return 0; }
 /// Unused when nh_has_decoupled() == 0 (symbol must exist for the linker).
 int nh_present_latest(void) { return 1; }
 
+/// 3D mesh pipeline stub: the mac host implements depth+perspective+Lambert
+/// first; Windows gets it when hosts share a 3D core (see assessment doc).
+int nh_draw_mesh_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                    const float *view_proj, const float *light, float ambient, int clear_first) {
+    (void)verts; (void)nv; (void)idx; (void)ni; (void)view_proj; (void)light; (void)ambient; (void)clear_first;
+    return 1;
+}
+
 uint32_t nh_keys(void) { return g_ctx.keys; }
 int nh_should_quit(void) { return g_ctx.quit; }
 void nh_shutdown(void) { g_ctx.ready = 0; }

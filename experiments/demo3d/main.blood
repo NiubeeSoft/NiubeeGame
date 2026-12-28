@@ -1,0 +1,93 @@
+namespace demo.three
+
+// Headless 3D pipeline demo: renders a rotating cube over a ground plane with
+// perspective projection, depth testing and Lambert lighting through the host's
+// 3D mesh pipeline (offscreen init - no window needed), then dumps the final
+// frame as BMP for visual verification. Deterministic: rotation is a function
+// of the frame index, no RNG, no clock.
+
+pub fn main() -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Entry points cannot list extern host services in needs; provide them
+    // around the call (same wiring shape as m2-window).
+    provide { niubee.host.NiubeeHost } {
+        provide { niubee.host.NiubeeRenderTex } {
+            provide { niubee.host.NiubeeRenderLight } {
+                provide { niubee.host.NiubeeRender3d } {
+                    run()?
+                }
+            }
+        }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d } fails { std.sys.IoError } {
+    if niubee.host.NiubeeHost.nh_init_offscreen(448, 280) <= 0 {
+        dbg("demo3d: offscreen init failed")
+        return 1u8
+    }
+    let atlas = niubee.runtime.synth_atlas()
+    if niubee.host.NiubeeRenderTex.nh_upload_atlas(atlas.view_of(), niubee.runtime.ATLAS_PX, niubee.runtime.ATLAS_PX) <= 0 {
+        dbg("demo3d: atlas upload failed")
+        return 1u8
+    }
+    // Geometry: unit cube + 8px ground plane.
+    let cube = niubee.runtime.mesh_cube_tile(niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 2u64)
+    let plane = niubee.runtime.mesh_plane_tile(8.0f32, 4u64)
+    let cv = Vec.new<f32>()
+    niubee.runtime.mesh_flatten(cube, mut cv)
+    let ci = Vec.new<u16>()
+    niubee.runtime.mesh_indices_u16(cube, mut ci)
+    let pv = Vec.new<f32>()
+    niubee.runtime.mesh_flatten(plane, mut pv)
+    let pi = Vec.new<u16>()
+    niubee.runtime.mesh_indices_u16(plane, mut pi)
+
+    // Pure 3D passthrough through fs_comp: black light target + ambient 1.
+    niubee.host.NiubeeRenderLight.nh_set_gi(1.0f32)
+    let proj = niubee.runtime.mat4_perspective(1.0471976f32, 1.6f32, 0.1f32, 100.0f32)
+    let view = niubee.runtime.mat4_look_at(niubee.runtime.v3(4.0f32, 3.0f32, 5.0f32), niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32))
+    let ld = niubee.runtime.v3_norm(niubee.runtime.v3(0.5f32, 0.8f32, 0.3f32))
+    let lv = Vec.new<f32>()
+    lv.push(ld.x); lv.push(ld.y); lv.push(ld.z)
+
+    // 14 frames: final rotation ~0.7 rad shows two side faces + top (good for
+    // verifying Lambert shading and depth ordering at once).
+    let frames = 14u64
+    let f = 0u64
+    while f < frames {
+        let model = niubee.runtime.mat4_rot_y(f.to_f32() * 0.05f32)
+        let vm = niubee.runtime.mat4_mul(view, model)
+        let vp = niubee.runtime.mat4_mul(proj, vm)
+        let vpv = Vec.new<f32>()
+        let k = 0u64
+        while k < 16u64 {
+            vpv.push(vp.m[k])
+            k = k + 1u64
+        }
+        let r1 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(pv.view_of(), pv.len(), pi.view_of(), pi.len(), vpv.view_of(), lv.view_of(), 0.25f32, 1)
+        let r2 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(cv.view_of(), cv.len(), ci.view_of(), ci.len(), vpv.view_of(), lv.view_of(), 0.25f32, 0)
+        if r1 != 0i32 || r2 != 0i32 {
+            dbg("demo3d: draw failed rc1=${r1} rc2=${r2}")
+            return 1u8
+        }
+        f = f + 1u64
+    }
+    dbg("demo3d: rendered ${frames} frames")
+    niubee.host.NiubeeRenderLight.nh_composite()
+    let n = niubee.host.NiubeeHost.nh_pixel_bytes()
+    let buf = Vec.filled<u8>(n, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut buf)
+    // GPU gives BGRA; Framebuffer/BMP want RGBA.
+    let fb = niubee.runtime.fb_new(448u64, 280u64)
+    let i = 0u64
+    while i < fb.px.len() {
+        fb.px[i] = buf[i + 2u64]
+        fb.px[i + 1u64] = buf[i + 1u64]
+        fb.px[i + 2u64] = buf[i]
+        fb.px[i + 3u64] = 255u8
+        i = i + 4u64
+    }
+    std.sys.Fs.write("/tmp/demo3d-cube.bmp", niubee.runtime.fb_to_bmp(fb))?
+    dbg("demo3d: wrote /tmp/demo3d-cube.bmp")
+    return 0u8
+}

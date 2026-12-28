@@ -55,9 +55,24 @@ pub fn mesh_add_idx(mut m: Mesh, i: u16) -> bool {
     true
 }
 
-/// Axis-aligned cube centered at `c` with half-extent `h`: 24 verts (4 per
-/// face, per-face normals + 0..1 UVs), 36 indices, CCW-from-outside winding.
+
+/// Full-atlas-normalized UV for a point (u,v) in [0,1] inside atlas tile `tile`.
+pub fn uv_cell(tile: u64, u: f32, v: f32) -> (f32, f32) {
+    let cx = (tile % ATLAS_N).to_f32()
+    let cy = (tile / ATLAS_N).to_f32()
+    ((cx + u) / ATLAS_N.to_f32(), (cy + v) / ATLAS_N.to_f32())
+}
+
+/// Axis-aligned cube centered at `c` with half-extent `h`, every face mapped
+/// to a single atlas tile (`tile` indexes the 8x8 atlas; UVs stay inside the
+/// tile cell so large surfaces show one solid art tile instead of stretching
+/// the whole atlas). 24 verts, 36 indices, CCW-from-outside winding.
 pub fn mesh_cube(c: Vec3, h: f32) -> Mesh {
+    mesh_cube_tile(c, h, 0u64)
+}
+
+/// Tile-parameterized cube (see mesh_cube docs).
+pub fn mesh_cube_tile(c: Vec3, h: f32, tile: u64) -> Mesh {
     let m = mesh_new()
     // face definitions: normal + four corners in CCW order from outside
     let faces: [[f32; 15]; 6] = [
@@ -73,10 +88,14 @@ pub fn mesh_cube(c: Vec3, h: f32) -> Mesh {
     while f < 6u64 {
         let row = faces[f]
         let base = m.vert_n
-        mesh_add_vert(mut m, v3(c.x + row[3], c.y + row[4], c.z + row[5]), v3(row[0], row[1], row[2]), 0.0f32, 0.0f32)
-        mesh_add_vert(mut m, v3(c.x + row[6], c.y + row[7], c.z + row[8]), v3(row[0], row[1], row[2]), 1.0f32, 0.0f32)
-        mesh_add_vert(mut m, v3(c.x + row[9], c.y + row[10], c.z + row[11]), v3(row[0], row[1], row[2]), 1.0f32, 1.0f32)
-        mesh_add_vert(mut m, v3(c.x + row[12], c.y + row[13], c.z + row[14]), v3(row[0], row[1], row[2]), 0.0f32, 1.0f32)
+        let (u0, v0) = uv_cell(tile, 0.0f32, 0.0f32)
+        let (u1, v1) = uv_cell(tile, 1.0f32, 0.0f32)
+        let (u2, v2) = uv_cell(tile, 1.0f32, 1.0f32)
+        let (u3, v3v) = uv_cell(tile, 0.0f32, 1.0f32)
+        mesh_add_vert(mut m, v3(c.x + row[3], c.y + row[4], c.z + row[5]), v3(row[0], row[1], row[2]), u0, v0)
+        mesh_add_vert(mut m, v3(c.x + row[6], c.y + row[7], c.z + row[8]), v3(row[0], row[1], row[2]), u1, v1)
+        mesh_add_vert(mut m, v3(c.x + row[9], c.y + row[10], c.z + row[11]), v3(row[0], row[1], row[2]), u2, v2)
+        mesh_add_vert(mut m, v3(c.x + row[12], c.y + row[13], c.z + row[14]), v3(row[0], row[1], row[2]), u3, v3v)
         mesh_add_idx(mut m, base.to_u16())
         mesh_add_idx(mut m, (base + 1u64).to_u16())
         mesh_add_idx(mut m, (base + 2u64).to_u16())
@@ -90,12 +109,21 @@ pub fn mesh_cube(c: Vec3, h: f32) -> Mesh {
 
 /// Flat XZ-plane quad centered at origin, +Y normal, size `s` (full width).
 pub fn mesh_plane(s: f32) -> Mesh {
+    mesh_plane_tile(s, 0u64)
+}
+
+/// Tile-parameterized plane (see mesh_cube docs).
+pub fn mesh_plane_tile(s: f32, tile: u64) -> Mesh {
     let m = mesh_new()
     let r = s * 0.5f32
-    mesh_add_vert(mut m, v3(-r, 0.0f32, r), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
-    mesh_add_vert(mut m, v3(r, 0.0f32, r), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
-    mesh_add_vert(mut m, v3(r, 0.0f32, -r), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32)
-    mesh_add_vert(mut m, v3(-r, 0.0f32, -r), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    let (pu0, pv0) = uv_cell(tile, 0.0f32, 0.0f32)
+    let (pu1, pv1) = uv_cell(tile, 1.0f32, 0.0f32)
+    let (pu2, pv2) = uv_cell(tile, 1.0f32, 1.0f32)
+    let (pu3, pv3) = uv_cell(tile, 0.0f32, 1.0f32)
+    mesh_add_vert(mut m, v3(-r, 0.0f32, r), v3(0.0f32, 1.0f32, 0.0f32), pu0, pv0)
+    mesh_add_vert(mut m, v3(r, 0.0f32, r), v3(0.0f32, 1.0f32, 0.0f32), pu1, pv1)
+    mesh_add_vert(mut m, v3(r, 0.0f32, -r), v3(0.0f32, 1.0f32, 0.0f32), pu2, pv2)
+    mesh_add_vert(mut m, v3(-r, 0.0f32, -r), v3(0.0f32, 1.0f32, 0.0f32), pu3, pv3)
     mesh_add_idx(mut m, 0u16)
     mesh_add_idx(mut m, 1u16)
     mesh_add_idx(mut m, 2u16)
@@ -123,4 +151,29 @@ pub fn mesh_transform(m: Mesh, xform: Mat4) -> Mesh {
         i = i + 1u64
     }
     out
+}
+/// Flatten mesh vertices into an interleaved f32 stream (8 floats per vertex:
+/// pos xyz, normal xyz, uv uv) matching the GPU vertex layout (stride 32B).
+/// Returns floats written.
+pub fn mesh_flatten(m: Mesh, mut out: Vec<f32>) -> u64 {
+    let i = 0u64
+    while i < m.vert_n {
+        let vt = m.verts[i]
+        out.push(vt.pos.x); out.push(vt.pos.y); out.push(vt.pos.z)
+        out.push(vt.normal.x); out.push(vt.normal.y); out.push(vt.normal.z)
+        out.push(vt.u); out.push(vt.v)
+        i = i + 1u64
+    }
+    m.vert_n * 8u64
+}
+
+/// Copy mesh triangle indices into a u16 stream for the GPU index buffer.
+/// Returns indices copied.
+pub fn mesh_indices_u16(m: Mesh, mut out: Vec<u16>) -> u64 {
+    let i = 0u64
+    while i < m.idx_n {
+        out.push(m.idx[i])
+        i = i + 1u64
+    }
+    m.idx_n
 }
