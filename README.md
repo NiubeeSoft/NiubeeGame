@@ -70,11 +70,11 @@ cd experiments/wasm-web && python3 -m http.server 8080   # then open http://loca
 
 **Desktop FPS slice** — `blood build cs.game.main --dev -o cs-game` then run it: mouse-look
 (pointer-lock style), WASD + jump, hitscan pistol with reload, navigating bots and rounds;
-see `experiments/cs-game` and the controls table in [开发状态与测试指南](docs/开发状态与测试指南.md).
+see `experiments/cs-game`. Controls: mouse-look (click to lock), WASD/arrows move, Space jump, LMB fire, R reload, Option+Return fullscreen, Esc quit.
 
 Controls: ◀ ▲ ▶ buttons or ← → Space; ↻ loads a fresh random level; the speaker toggles sound. Collect orbs to clear the
 level and auto-advance. Verified end-to-end in headless Chromium (`node scripts/webgame_cdp_test.js`,
-27 checks) — see [docs/开发状态与测试指南.md](docs/开发状态与测试指南.md).
+27 checks).
 
 ## Status
 
@@ -117,15 +117,10 @@ APK structure job; and an engine/demo separation lint.
 
 ## Docs
 
-- [架构概览](docs/架构概览.md) — how the subsystems fit together + how to extend the engine
-- [开发状态与测试指南](docs/开发状态与测试指南.md) — capabilities, build/run/test, tunables, limits
-- [现状差距评估](docs/现状差距评估-M0M7后.md) — gap analysis and current-state snapshot
-- [移动端策略](docs/移动端策略.md) — the Android/iOS approach
-- [评估-GPU与Vulkan双后端](docs/评估-GPU与Vulkan双后端.md) · [评估-Android原生宿主](docs/评估-Android原生宿主.md) — backend & platform assessments
-- [发布与版本策略](docs/发布与版本策略.md) · [文件夹与文件说明](docs/文件夹与文件说明.md) — release cadence & repo map
-- [游戏引擎功能调研报告](docs/游戏引擎功能调研报告.md) — subsystem survey
-- Milestone reports: [M0](docs/M0技术验证报告.md) · [M1](docs/M1技术验证报告.md) · [M2](docs/M2技术验证报告.md) ·
-  [M4](docs/M4技术验证报告.md) · [M5](docs/M5技术验证报告.md) · [M6](docs/M6技术验证报告.md) · [M7](docs/M7技术验证报告.md)
+Development-process documentation (architecture notes, milestone reports, gap
+analyses, the engine API spec) is maintained in the project workspace and kept
+out of this public repository by policy; the evidence assets referenced above
+live in `docs/assets/`.
 
 ## License
 
