@@ -80,3 +80,22 @@ test "gamepad profile: guards and determinism" {
         j = j + 1u64
     }
 }
+
+test "gamepad profile: hot-reload swaps behavior and rejects malformed text" {
+    let pa = GpProfile { version: 1u64, radial_deadzone: 0.0f32, axes: Vec.new<GpAxisMap>() }
+    let ma = GpAxisMap { index: 0u64, invert: false, deadzone: 0.0f32, gain: 2.0f32, pair: -1i64 }
+    let pa2 = pa
+    pa2.axes.push(ma)
+    let raw = [0.5f32, 0.0f32, 0.0f32, 0.0f32]
+    let oa = gp_apply(pa2, raw)
+    assert gp_close(oa[0], 1.0f32, 1.0e-6)
+    // Malformed reload yields None: previous profile stays in effect.
+    assert gp_try_load("{broken") is .None
+    // v2: gain 1 -> unity output on the same raw input.
+    let text = "{\"version\":1,\"radial_deadzone\":0.0,\"axes\":[{\"index\":0,\"invert\":false,\"deadzone\":0.0,\"gain\":1.0,\"pair\":-1}]}"
+    let pb = gp_try_load(text)
+    if pb is .Some(b) {
+        let ob = gp_apply(b, raw)
+        assert gp_close(ob[0], 0.5f32, 1.0e-6)
+    } else { assert false }
+}

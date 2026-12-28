@@ -95,3 +95,64 @@ test "input map: doc round-trip and JSON save/load preserve behavior" {
     // Determinism: same text serializes identically.
     assert im_save(m) == im_save(m3)
 }
+
+test "input map: hot-reload swaps bindings and rejects malformed text" {
+    // v1: action 0 bound to key bit 8.
+    let v1 = "{\"version\":1,\"deadzones\":[],\"recs\":[{\"action\":0,\"kind\":0,\"code\":8,\"dir\":0.0}]}"
+    let m1 = im_try_load(v1)
+    if m1 is .Some(a) {
+        let s = input_source_new()
+        s.keys = 8u32
+        assert im_is_down(a, 0u64, s)
+    } else { assert false }
+    // Malformed reload yields None: caller keeps the previous map.
+    assert im_try_load("{broken") is .None
+    // v2: action 0 rebound to key bit 16.
+    let v2 = "{\"version\":1,\"deadzones\":[],\"recs\":[{\"action\":0,\"kind\":0,\"code\":16,\"dir\":0.0}]}"
+    let m2 = im_try_load(v2)
+    if m2 is .Some(b) {
+        let s8 = input_source_new()
+        s8.keys = 8u32
+        assert !im_is_down(b, 0u64, s8)
+        let s16 = input_source_new()
+        s16.keys = 16u32
+        assert im_is_down(b, 0u64, s16)
+    } else { assert false }
+}
+
+test "input map: action edges stay coherent across a hot swap" {
+    let v1 = "{\"version\":1,\"deadzones\":[],\"recs\":[{\"action\":0,\"kind\":0,\"code\":8,\"dir\":0.0}]}"
+    let m1 = im_try_load(v1)
+    let q = iev_queue_new()
+    let cur_map = im_new()
+    if m1 is .Some(v) { cur_map = v } else { assert false }
+    // Frame 1: key held -> action pressed edge.
+    let s1 = input_source_new()
+    s1.keys = 8u32
+    iev_translate(mut q, s1, cur_map)
+    let out1 = Vec.new<InputEvent>()
+    let n1 = iev_drain(mut q, mut out1)
+    let saw_pressed = false
+    let i = 0u64
+    while i < n1 {
+        if out1[i].kind == IEV_ACTION_PRESSED && out1[i].code == 0u64 { saw_pressed = true }
+        i = i + 1u64
+    }
+    assert saw_pressed
+    // Hot swap to a map with nothing bound; next translate must emit the
+    // matching release edge (previous-state bookkeeping survives the swap).
+    let v2 = "{\"version\":1,\"deadzones\":[],\"recs\":[]}"
+    let m2 = im_try_load(v2)
+    if m2 is .Some(b) { cur_map = b } else { assert false }
+    let s2 = input_source_new()
+    iev_translate(mut q, s2, cur_map)
+    let out2 = Vec.new<InputEvent>()
+    let n2 = iev_drain(mut q, mut out2)
+    let saw_released = false
+    let j = 0u64
+    while j < n2 {
+        if out2[j].kind == IEV_ACTION_RELEASED && out2[j].code == 0u64 { saw_released = true }
+        j = j + 1u64
+    }
+    assert saw_released
+}
