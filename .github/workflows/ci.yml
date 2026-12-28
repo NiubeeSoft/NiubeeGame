@@ -18,8 +18,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          # Retry: transient GitHub 503s have reddened CI twice on this step;
+          # a short retry loop keeps infrastructure hiccups from failing runs.
+          ok=0
+          for i in 1 2 3 4 5; do
+            if curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh; then ok=1; break; fi
+            echo "Blood install attempt $i failed; retrying in 10s"
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then echo "::error::Blood install failed after 5 attempts"; exit 1; fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Test workspace
         run: |
@@ -35,8 +42,15 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          # Retry: transient GitHub 503s have reddened CI twice on this step;
+          # a short retry loop keeps infrastructure hiccups from failing runs.
+          ok=0
+          for i in 1 2 3 4 5; do
+            if curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh; then ok=1; break; fi
+            echo "Blood install attempt $i failed; retrying in 10s"
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then echo "::error::Blood install failed after 5 attempts"; exit 1; fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Fetch packages
         run: |
@@ -92,8 +106,15 @@ jobs:
           node-version: '22'
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          # Retry: transient GitHub 503s have reddened CI twice on this step;
+          # a short retry loop keeps infrastructure hiccups from failing runs.
+          ok=0
+          for i in 1 2 3 4 5; do
+            if curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh; then ok=1; break; fi
+            echo "Blood install attempt $i failed; retrying in 10s"
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then echo "::error::Blood install failed after 5 attempts"; exit 1; fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Build web module
         run: |
@@ -129,14 +150,28 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          # Retry: transient GitHub 503s have reddened CI twice on this step;
+          # a short retry loop keeps infrastructure hiccups from failing runs.
+          ok=0
+          for i in 1 2 3 4 5; do
+            if curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh; then ok=1; break; fi
+            echo "Blood install attempt $i failed; retrying in 10s"
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then echo "::error::Blood install failed after 5 attempts"; exit 1; fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Fetch linux wgpu-native (dyld resolution for bench binary)
         run: |
           V=v29.0.1.1
           mkdir -p /tmp/wgpu-linux
-          curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/$V/wgpu-linux-x86_64-release.zip" -o /tmp/wgpu.zip
+          # Retry on transient GitHub errors (same class that reddened CI twice).
+          ok=0
+          for i in 1 2 3 4 5; do
+            if curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/$V/wgpu-linux-x86_64-release.zip" -o /tmp/wgpu.zip; then ok=1; break; fi
+            echo "wgpu download attempt $i failed; retrying in 10s"
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then echo "::error::wgpu-native download failed after 5 attempts"; exit 1; fi
           unzip -q -o /tmp/wgpu.zip -d /tmp/wgpu-linux
       - name: Build bench binary
         run: |
@@ -182,7 +217,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path "packages\niubee.host\vendor\include", "packages\niubee.host\vendor\lib" | Out-Null
           $v = "v29.0.1.1"
           New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\wgpu" | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/gfx-rs/wgpu-native/releases/download/$v/wgpu-windows-x86_64-msvc-release.zip" -OutFile "$env:RUNNER_TEMP\wgpu.zip"
+          # Retry on transient GitHub errors (same class that reddened CI twice).
+          $ok = $false
+          for ($i = 1; $i -le 5; $i++) {
+            try { Invoke-WebRequest -Uri "https://github.com/gfx-rs/wgpu-native/releases/download/$v/wgpu-windows-x86_64-msvc-release.zip" -OutFile "$env:RUNNER_TEMP\wgpu.zip"; $ok = $true; break }
+            catch { Write-Host "wgpu download attempt $i failed: $_"; Start-Sleep -Seconds 10 }
+          }
+          if (-not $ok) { throw "wgpu-native download failed after 5 attempts" }
           Expand-Archive -Path "$env:RUNNER_TEMP\wgpu.zip" -DestinationPath "$env:RUNNER_TEMP\wgpu"
           # Link against the DLL import library, not the static lib: the static
           # one embeds Rust std objects needing ntdll/profile symbols.
@@ -193,7 +234,13 @@ jobs:
         shell: pwsh
         run: |
           $v = "0.0.25"
-          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$v/blood-$v-windows-x86_64.zip" -OutFile "$env:RUNNER_TEMP\blood.zip"
+          # Retry on transient GitHub errors (same class that reddened CI twice).
+          $ok = $false
+          for ($i = 1; $i -le 5; $i++) {
+            try { Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v$v/blood-$v-windows-x86_64.zip" -OutFile "$env:RUNNER_TEMP\blood.zip"; $ok = $true; break }
+            catch { Write-Host "blood download attempt $i failed: $_"; Start-Sleep -Seconds 10 }
+          }
+          if (-not $ok) { throw "blood download failed after 5 attempts" }
           Expand-Archive -Path "$env:RUNNER_TEMP\blood.zip" -DestinationPath "$env:RUNNER_TEMP\blood"
           # The archive may nest a top-level folder; locate the executable.
           $exe = Get-ChildItem -Recurse -Filter "blood.exe" "$env:RUNNER_TEMP\blood" | Select-Object -First 1
