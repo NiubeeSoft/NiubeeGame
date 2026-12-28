@@ -99,3 +99,23 @@ test "render comp: identical scenes compile bit-identically" {
     }
     assert same
 }
+
+test "render: plan rasterization fills the cube silhouette" {
+    let cam = rcam_new(v3(0.0f32, 0.0f32, 4.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.1f32, 10.0f32)
+    let s = rscene_new(cam, RLight { dir: v3(0.0f32, 0.0f32, -1.0f32), ambient: 0.2f32 })
+    let cube = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    s.insts.push(RMeshInst { mesh: 0u64, t: transform_identity() })
+    let meshes = Vec.new<Mesh>()
+    meshes.push(cube)
+    let plan = rscene_compile(s, meshes)
+    let fb = fb_new(32u64, 32u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let drawn = rplan_rasterize(mut fb, plan)
+    assert drawn == cube.idx_n / 3u64
+    // Center pixel inside the silhouette is lit; corner stays clear.
+    let buf = uir_buf(fb)
+    let (r1, _, _) = uir_at_w(buf, 32u64, 16u64, 16u64)
+    assert r1 > 0u8
+    let (r2, _, _) = uir_at_w(buf, 32u64, 0u64, 0u64)
+    assert r2 == 0u8
+}
