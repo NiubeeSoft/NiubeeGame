@@ -81,45 +81,69 @@ pub fn ui_render_draw_state(mut fb: Framebuffer, w: UiWorld, t: UiTheme, id: u64
         let al = 0u64
         if idx < w.aligns.len() { al = w.aligns[idx] }
         let lr = uitext_label_rect_a(c.rect, look.padding, raw, 1u64, al)
-        let lx = lr.x.to_u64()
         let ly = lr.y.to_u64()
-        let lrx = lr.x + lr.w
-        let lry = lr.y + lr.h
-        let ci = 0u64
-        while ci < raw.len() {
-            let ch = raw.byte(ci)
-            let g_opt = uitext_glyph(ch)
-            let have_g = false
-            let gr0 = 0u8
-            let gr1 = 0u8
-            let gr2 = 0u8
-            let gr3 = 0u8
-            let gr4 = 0u8
-            if g_opt is .Some(g) {
-                have_g = true
-                gr0 = g[0]; gr1 = g[1]; gr2 = g[2]; gr3 = g[3]; gr4 = g[4]
-            }
-            if have_g {
-                let bx = lx + ci * (UITEXT_CELL_W + UITEXT_TRACKING)
-                let ry2 = 0u64
-                while ry2 < UITEXT_CELL_H {
-                    let row = if ry2 == 0u64 { gr0 } else { if ry2 == 1u64 { gr1 } else { if ry2 == 2u64 { gr2 } else { if ry2 == 3u64 { gr3 } else { gr4 } } } }
-                    let rx2 = 0u64
-                    while rx2 < UITEXT_CELL_W {
-                        if (row & (1u8 << rx2.to_u8())) != 0u8 {
-                            let px = bx + rx2
-                            let py = ly + ry2
-                            let in_lr = (px.to_f32() >= lr.x) && (px.to_f32() < lrx) && (py.to_f32() >= lr.y) && (py.to_f32() < lry)
-                            if in_lr && px < fb.w && py < fb.h {
-                                fb_set_pixel(mut fb, px, py, fr, fgc, fbc)
-                            }
-                        }
-                        rx2 = rx2 + 1u64
-                    }
-                    ry2 = ry2 + 1u64
+        // Wrap decision (round 107): when the single-line width exceeds the
+        // label rect and the greedy splitter produces multiple lines, draw one
+        // line per span at the fixed pitch; otherwise the legacy single band.
+        let twf = uitext_width(raw, 1u64).to_f32()
+        let ends = uitext_wrap_ends(raw, 1u64, lr.w.to_u64())
+        let nlines = 1u64
+        if twf > lr.w && ends.len() > 1u64 { nlines = ends.len() }
+        let band_h = nlines.to_f32() * UITEXT_LINE_PITCH.to_f32()
+        let lry = lr.y + band_h
+        if lry > c.rect.y + c.rect.h { lry = c.rect.y + c.rect.h }
+        let cx0 = c.rect.x + look.padding
+        let cx1 = c.rect.x + c.rect.w - look.padding
+        let prev_end = 0u64
+        let li = 0u64
+        while li < nlines {
+            let line_end = if nlines == 1u64 { raw.len() } else { ends[li] }
+            // Trim the separator space a wrapped span may carry at its head.
+            let s0 = prev_end
+            let s0t = s0
+            while s0t < line_end && raw.byte(s0t) == 32u8 { s0t = s0t + 1u64 }
+            let chars = line_end - s0t
+            let lwf = uitext_width_of_len(chars, 1u64).to_f32()
+            let lx = uitext_align_x(c.rect, look.padding, lwf, al).to_u64()
+            let base_y = ly + li * UITEXT_LINE_PITCH
+            let ci = 0u64
+            while ci < chars {
+                let ch = raw.byte(s0t + ci)
+                let g_opt = uitext_glyph(ch)
+                let have_g = false
+                let gr0 = 0u8
+                let gr1 = 0u8
+                let gr2 = 0u8
+                let gr3 = 0u8
+                let gr4 = 0u8
+                if g_opt is .Some(g) {
+                    have_g = true
+                    gr0 = g[0]; gr1 = g[1]; gr2 = g[2]; gr3 = g[3]; gr4 = g[4]
                 }
+                if have_g {
+                    let bx = lx + ci * (UITEXT_CELL_W + UITEXT_TRACKING)
+                    let ry2 = 0u64
+                    while ry2 < UITEXT_CELL_H {
+                        let row = if ry2 == 0u64 { gr0 } else { if ry2 == 1u64 { gr1 } else { if ry2 == 2u64 { gr2 } else { if ry2 == 3u64 { gr3 } else { gr4 } } } }
+                        let rx2 = 0u64
+                        while rx2 < UITEXT_CELL_W {
+                            if (row & (1u8 << rx2.to_u8())) != 0u8 {
+                                let px = bx + rx2
+                                let py = base_y + ry2
+                                let in_lr = (px.to_f32() >= cx0) && (px.to_f32() < cx1) && (py.to_f32() >= lr.y) && (py.to_f32() < lry)
+                                if in_lr && px < fb.w && py < fb.h {
+                                    fb_set_pixel(mut fb, px, py, fr, fgc, fbc)
+                                }
+                            }
+                            rx2 = rx2 + 1u64
+                        }
+                        ry2 = ry2 + 1u64
+                    }
+                }
+                ci = ci + 1u64
             }
-            ci = ci + 1u64
+            prev_end = line_end
+            li = li + 1u64
         }
     }
     let _ = lbl

@@ -203,3 +203,44 @@ test "ui text wrap: overlong word keeps its own line" {
     assert wt.len() == 1u64
     assert wt[0] == 7u64
 }
+
+test "ui text wrap ends: greedy line boundaries" {
+    let e = uitext_wrap_ends("A BB CCCC", 1u64, 19u64)
+    assert e.len() == 2u64
+    assert e[0] == 4u64 && e[1] == 9u64
+    let ee = uitext_wrap_ends("", 1u64, 19u64)
+    assert ee.len() == 0u64
+    let eo = uitext_wrap_ends("WWWWWWW", 1u64, 7u64)
+    assert eo.len() == 1u64 && eo[0] == 7u64
+    let et = uitext_wrap_ends("AB ", 1u64, 100u64)
+    assert et.len() == 1u64 && et[0] == 2u64
+}
+
+test "ui render: wrapped label draws a second line inside the rect" {
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 20.0f32, bottom: 12.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Button")
+    ui_set_label(mut w, 2u64, "A BB CCCC".clone())
+    ui_layout(mut w)
+    let t = uit_new()
+    let rec = UiThemeRec { type_name: "Button", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: 16.0f32, padding: 2.0f32 }
+    assert uit_set(mut t, rec)
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb, w, t, 2u64, false, false)
+    let buf = uir_buf(fb)
+    // Line 1 "A BB" at y=2: 'A' row0 (.#.) lights x=3.
+    let (r1, _, _) = uir_at_w(buf, 64u64, 3u64, 2u64)
+    assert r1 == 255u8
+    // Line 2 "CCCC" at y=2+6=8: 'C' row0 (.##) lights x=3,4; legacy single
+    // band (height 5) would leave row 8 empty.
+    let (r2, _, _) = uir_at_w(buf, 64u64, 4u64, 8u64)
+    assert r2 == 255u8
+    let (r2b, _, _) = uir_at_w(buf, 64u64, 2u64, 8u64)
+    assert r2b == 0u8
+    // Below the second line band (y=14) stays clear.
+    let (r3, _, _) = uir_at_w(buf, 64u64, 4u64, 14u64)
+    assert r3 == 0u8
+}

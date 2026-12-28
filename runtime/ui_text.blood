@@ -85,8 +85,12 @@ pub fn uitext_wrap_widths(text: str, scale: u64, max_w: u64) -> Vec<u64> {
     return out
 }
 
+/// Line pitch for wrapped labels (round 107): one cell row plus one leading
+/// pixel so consecutive lines never touch.
+pub const UITEXT_LINE_PITCH: u64 = 6u64
+
 /// Measured width of exactly `len` characters at the given scale.
-fn uitext_width_of_len(len: u64, scale: u64) -> u64 {
+pub fn uitext_width_of_len(len: u64, scale: u64) -> u64 {
     if len == 0u64 { return 0u64 }
     ((len * (UITEXT_CELL_W + UITEXT_TRACKING)) - UITEXT_TRACKING) * scale
 }
@@ -103,15 +107,60 @@ pub const UITEXT_ALIGN_RIGHT: u64 = 2u64
 /// align 0 reproduces uitext_label_rect bit-for-bit.
 pub fn uitext_label_rect_a(rect: UiRect, padding: f32, text: str, scale: u64, align: u64) -> UiRect {
     let base = uitext_label_rect(rect, padding, text, scale)
-    if align == UITEXT_ALIGN_LEFT { return base }
     let tw = uitext_width(text, scale).to_f32()
+    let x = uitext_align_x(rect, padding, tw, align)
+    return UiRect { x: x, y: base.y, w: base.w, h: base.h }
+}
+
+/// Horizontal origin for a text band of measured width `tw` inside the rect's
+/// padded area under the given alignment (round 107 extraction shared by the
+/// label rect and per-line rendering): left keeps the padding origin, center
+/// and right clamp inside the padded area, and a too-narrow rect never shifts.
+pub fn uitext_align_x(rect: UiRect, padding: f32, tw: f32, align: u64) -> f32 {
+    if align == UITEXT_ALIGN_LEFT { return rect.x + padding }
     let lo = rect.x + padding
     let hi = rect.x + rect.w - padding - tw
-    if hi <= lo { return base }
+    if hi <= lo { return rect.x + padding }
     let x = if align == UITEXT_ALIGN_CENTER { rect.x + (rect.w - tw) * 0.5f32 } else { hi }
     if x < lo { x = lo }
     if x > hi { x = hi }
-    return UiRect { x: x, y: base.y, w: base.w, h: base.h }
+    return x
+}
+
+/// Wrapped-line end offsets (round 107): exclusive end offset per line under
+/// the same greedy invariant as uitext_wrap_widths (a break happens only when
+/// the next word would exceed max_w; the first word of a line always fits).
+/// Lines may retain a single separator space at their head, which the renderer
+/// trims; empty text yields an empty vector.
+pub fn uitext_wrap_ends(text: str, scale: u64, max_w: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if text.len() == 0u64 { return out }
+    let line_start = 0u64
+    let last_end = 0u64
+    let have_line = false
+    let i = 0u64
+    while i < text.len() {
+        let ch = text.byte(i)
+        if ch == 32u8 {
+            i = i + 1u64
+            continue
+        }
+        let wl = 0u64
+        while i + wl < text.len() && text.byte(i + wl) != 32u8 { wl = wl + 1u64 }
+        if !have_line {
+            have_line = true
+            last_end = i + wl
+        } else if uitext_width_of_len(last_end - line_start + 1u64 + wl, scale) <= max_w {
+            last_end = i + wl
+        } else {
+            out.push(last_end)
+            line_start = i
+            last_end = i + wl
+        }
+        i = i + wl
+    }
+    if have_line { out.push(last_end) }
+    return out
 }
 
 /// Number of placeholder cells painted for `text` (one solid 3x5*scale block
