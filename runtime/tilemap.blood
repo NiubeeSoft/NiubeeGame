@@ -44,6 +44,42 @@ pub fn tilemap_get(tm: Tilemap, x: u64, y: u64) -> u8 {
     tm.tiles[y * tm.w + x]
 }
 
+/// Atlas-backed tilemap painting (old round 254): every nonzero tile draws
+/// its cell-sized block sampled from the atlas tile named by the tile id -
+/// Godot TileMap tileset-art parity. Per-pixel uv stays inside the tile cell
+/// so large cells show the tile's art instead of stretching neighbors.
+pub fn tilemap_paint_atlas(mut fb: Framebuffer, tm: Tilemap, cell: u64, atlas: [u8], aw: u64) -> u64 {
+    let n = 0u64
+    let y = 0u64
+    while y < tm.h {
+        let x = 0u64
+        while x < tm.w {
+            let id = tilemap_get(tm, x, y)
+            if id != 0u8 {
+                let tile = (id.to_u64()) % (ATLAS_N * ATLAS_N)
+                let cy = y * cell
+                let cx = x * cell
+                let py = 0u64
+                while py < cell {
+                    let px = 0u64
+                    while px < cell {
+                        let u = px.to_f32() / cell.to_f32()
+                        let v = py.to_f32() / cell.to_f32()
+                        let (r, g, b, _a) = sample_atlas(atlas, aw, tile, u, v)
+                        fb_set_pixel(mut fb, cx + px, cy + py, r, g, b)
+                        n = n + 1u64
+                        px = px + 1u64
+                    }
+                    py = py + 1u64
+                }
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    return n
+}
+
 /// Solidity convention (v1): any nonzero id is solid.
 pub fn tile_is_solid(id: u8) -> bool {
     id != 0u8
