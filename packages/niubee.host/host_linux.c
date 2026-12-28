@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdbool.h>
 #include "render3d_common.h"
 
 #define NH_MAX_QUADS_VERTS 65536u
