@@ -63,3 +63,47 @@ test "ui integration: chain ordering is deterministic" {
     }
     assert a[0] == 2u64 && a[1] == 1u64
 }
+
+test "ui route: pass controls receive without consuming" {
+    let w = ui_world_new(100.0f32, 100.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 60.0f32, bottom: 60.0f32 }
+    assert ui_add(mut w, 2u64, 1i64, ba, bo)
+    // Pass overlay inserted after the button, covering the same area.
+    assert ui_add_typed(mut w, 3u64, 1i64, ba, bo, "Overlay")
+    ui_set_filter(mut w, 3u64, 1u64)
+    ui_layout(mut w)
+    // Click inside both: overlay receives first (topmost), does not consume,
+    // button receives and consumes - root never sees it.
+    let d = ui_route_click(w, 30.0f32, 30.0f32)
+    assert d.len() == 2u64
+    assert d[0] == 3u64 && d[1] == 2u64
+}
+
+test "ui route: all-pass chain propagates to the stop root" {
+    let w = ui_world_new(100.0f32, 100.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let full = ui_anchor_full()
+    assert ui_add_typed(mut w, 2u64, 1i64, full, ui_off_zero(), "Panel")
+    ui_set_filter(mut w, 2u64, 1u64)
+    assert ui_add_typed(mut w, 3u64, 1i64, full, ui_off_zero(), "Overlay")
+    ui_set_filter(mut w, 3u64, 1u64)
+    ui_layout(mut w)
+    // Overlay (topmost, pass) -> panel (pass) -> root (stop): full chain.
+    let d = ui_route_click(w, 50.0f32, 50.0f32)
+    assert d.len() == 3u64
+    assert d[0] == 3u64 && d[1] == 2u64 && d[2] == 1u64
+}
+
+test "ui route: misses deliver nothing and ordering is deterministic" {
+    let w = ui_world_new(100.0f32, 100.0f32)
+    let d0 = ui_route_click(w, 50.0f32, 50.0f32)
+    assert d0.len() == 0u64
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    ui_layout(mut w)
+    let a = ui_route_click(w, 50.0f32, 50.0f32)
+    let b = ui_route_click(w, 50.0f32, 50.0f32)
+    assert a.len() == b.len() && a[0] == b[0]
+    assert a.len() == 1u64 && a[0] == 1u64
+}

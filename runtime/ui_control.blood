@@ -299,6 +299,52 @@ pub fn ui_hit_chain(w: UiWorld, px: f32, py: f32) -> Vec<u64> {
     return out
 }
 
+/// Click routing (round 56): Godot's _gui_input propagation model as pure
+/// data. The click is offered topmost-first down the tree; PASS-filtered
+/// controls RECEIVE it but do not consume (propagation continues to the next
+/// candidate), STOP-filtered controls receive it and END propagation. Returns
+/// the delivery list in order; empty when nothing visible contains the point.
+pub fn ui_route_click(w: UiWorld, px: f32, py: f32) -> Vec<u64> {
+    // Candidates: every visible control containing the point (pass included -
+    // they are in the visual path even though they do not consume).
+    let idxs = Vec.new<u64>()
+    let i = 0u64
+    while i < w.controls.len() {
+        let c = w.controls[i]
+        if c.visible && px >= c.rect.x && px < c.rect.x + c.rect.w && py >= c.rect.y && py < c.rect.y + c.rect.h {
+            idxs.push(i)
+        }
+        i = i + 1u64
+    }
+    let rank = ui_dfs_ranks(w)
+    let n = idxs.len()
+    let a = 0u64
+    while a < n {
+        let best = a
+        let b = a + 1u64
+        while b < n {
+            if rank[idxs[b]] > rank[idxs[best]] { best = b }
+            b = b + 1u64
+        }
+        if best != a {
+            let tmp = idxs[a]
+            idxs[a] = idxs[best]
+            idxs[best] = tmp
+        }
+        a = a + 1u64
+    }
+    let delivered = Vec.new<u64>()
+    let k = 0u64
+    while k < n {
+        let c = w.controls[idxs[k]]
+        delivered.push(c.id)
+        // STOP consumes: propagation ends here (Godot MOUSE_FILTER_STOP).
+        if c.mouse_filter == 0u64 { break }
+        k = k + 1u64
+    }
+    return delivered
+}
+
 pub fn ui_set_visible(mut w: UiWorld, id: u64, on: bool) {
     let i = 0u64
     while i < w.controls.len() {
