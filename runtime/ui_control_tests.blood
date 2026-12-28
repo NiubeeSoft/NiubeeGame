@@ -1,0 +1,89 @@
+namespace niubee.runtime
+
+fn ui_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+test "ui control: full-rect anchor fills the viewport" {
+    let w = ui_world_new(800.0f32, 600.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    ui_layout(mut w)
+    let r = w.controls[0].rect
+    assert ui_close(r.x, 0.0f32, 1.0e-5) && ui_close(r.y, 0.0f32, 1.0e-5)
+    assert ui_close(r.w, 800.0f32, 1.0e-5) && ui_close(r.h, 600.0f32, 1.0e-5)
+}
+
+test "ui control: corner-pinned box with negative offsets" {
+    let w = ui_world_new(800.0f32, 600.0f32)
+    // Root background + a 100x50 box pinned to the bottom-right corner.
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let corner = UiAnchor { left: 1.0f32, top: 1.0f32, right: 1.0f32, bottom: 1.0f32 }
+    let offs = UiOffsets { left: -100.0f32, top: -50.0f32, right: 0.0f32, bottom: 0.0f32 }
+    assert ui_add(mut w, 2u64, 1i64, corner, offs)
+    ui_layout(mut w)
+    let r = w.controls[1].rect
+    assert ui_close(r.x, 700.0f32, 1.0e-5)
+    assert ui_close(r.y, 550.0f32, 1.0e-5)
+    assert ui_close(r.w, 100.0f32, 1.0e-5)
+    assert ui_close(r.h, 50.0f32, 1.0e-5)
+}
+
+test "ui control: center-anchored child resolves against parent rect" {
+    let w = ui_world_new(400.0f32, 400.0f32)
+    // Parent occupies the left half.
+    let left_half = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.5f32, bottom: 1.0f32 }
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, left_half, ui_off_zero())
+    // Child centered on the parent's center point, 40x40.
+    let center = UiAnchor { left: 0.5f32, top: 0.5f32, right: 0.5f32, bottom: 0.5f32 }
+    let offs = UiOffsets { left: -20.0f32, top: -20.0f32, right: 20.0f32, bottom: 20.0f32 }
+    assert ui_add(mut w, 2u64, 1i64, center, offs)
+    ui_layout(mut w)
+    let r = w.controls[1].rect
+    // Parent rect: x 0..200, y 0..400; center point (100, 200).
+    assert ui_close(r.x, 80.0f32, 1.0e-5)
+    assert ui_close(r.y, 180.0f32, 1.0e-5)
+    assert ui_close(r.w, 40.0f32, 1.0e-5)
+    assert ui_close(r.h, 40.0f32, 1.0e-5)
+}
+
+test "ui control: hit test picks front-most visible control" {
+    let w = ui_world_new(100.0f32, 100.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    // Two overlapping buttons; the later one draws on top.
+    let btn = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.5f32, bottom: 0.5f32 }
+    assert ui_add(mut w, 2u64, 1i64, btn, ui_off_zero())
+    assert ui_add(mut w, 3u64, 1i64, btn, ui_off_zero())
+    ui_layout(mut w)
+    let hit = ui_hit_test(w, 10.0f32, 10.0f32)
+    if hit is .Some(v) { assert v == 3u64 } else { assert false }
+    // Invisible controls never hit.
+    ui_set_visible(mut w, 3u64, false)
+    let hit2 = ui_hit_test(w, 10.0f32, 10.0f32)
+    if hit2 is .Some(v) { assert v == 2u64 } else { assert false }
+    // Outside every rect misses.
+    let big = ui_world_new(10.0f32, 10.0f32)
+    assert ui_add(mut big, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    ui_layout(mut big)
+    assert ui_hit_test(big, 50.0f32, 50.0f32) is .None
+    // Empty world misses without panicking.
+    let empty = ui_world_new(10.0f32, 10.0f32)
+    assert ui_hit_test(empty, 1.0f32, 1.0f32) is .None
+}
+
+test "ui control: layout is deterministic and duplicate ids refused" {
+    let w = ui_world_new(320.0f32, 240.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    assert !ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    assert !ui_add(mut w, 2u64, 99i64, ui_anchor_full(), ui_off_zero())
+    let mid = UiAnchor { left: 0.25f32, top: 0.25f32, right: 0.75f32, bottom: 0.75f32 }
+    assert ui_add(mut w, 3u64, 1i64, mid, ui_off_zero())
+    ui_layout(mut w)
+    let x1 = w.controls[1].rect.x
+    let y1 = w.controls[1].rect.y
+    let w1 = w.controls[1].rect.w
+    ui_layout(mut w)
+    assert w.controls[1].rect.x == x1 && w.controls[1].rect.y == y1 && w.controls[1].rect.w == w1
+    // 25%..75% of 320x240 => x 80..240, y 60..180.
+    assert ui_close(x1, 80.0f32, 1.0e-5) && ui_close(y1, 60.0f32, 1.0e-5) && ui_close(w1, 160.0f32, 1.0e-5)
+}

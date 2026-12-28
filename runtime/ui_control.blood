@@ -1,0 +1,167 @@
+namespace niubee.runtime
+
+// UI controls (Godot-benchmark round 11): the Control node's geometry model as
+// pure data - anchors (normalized attachment points on the parent rect) plus
+// pixel offsets, resolved into absolute rects by a layout pass. This is the
+// foundation Godot's UI system is built on (anchors & offsets, visibility,
+// hit testing); containers/themes are future layers on top.
+//
+// Invariants mirror the node tree: parents are added before children, so one
+// insertion-order layout pass resolves everything without recursion. Resolved
+// rects are stored in ROOT (viewport) space, which is what hit testing and
+// drawing need; parent-local positions are one subtraction away.
+
+pub const UI_MAX_CONTROLS: u64 = 128u64
+pub const UI_NO_PARENT: i64 = -1i64
+
+@derive(Copy) pub struct UiAnchor {
+    /// Normalized anchor points on the parent rect (0..1). left/top anchor the
+    /// control's start edges, right/bottom its end edges.
+    pub left: f32
+    pub top: f32
+    pub right: f32
+    pub bottom: f32
+}
+
+@derive(Copy) pub struct UiOffsets {
+    /// Pixel offsets from the anchored edges. Right/bottom are usually <= 0
+    /// (measured inward from the end anchor).
+    pub left: f32
+    pub top: f32
+    pub right: f32
+    pub bottom: f32
+}
+
+@derive(Copy) pub struct UiRect {
+    /// Absolute (root-space) rect after layout.
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+@derive(Copy) pub struct UiControl {
+    pub id: u64
+    pub parent: i64
+    pub anchor: UiAnchor
+    pub off: UiOffsets
+    pub visible: bool
+    /// Filled by ui_layout; root-space.
+    pub rect: UiRect
+}
+
+pub struct UiWorld {
+    pub controls: Vec<UiControl>
+    pub vw: f32
+    pub vh: f32
+}
+
+pub fn ui_world_new(vw: f32, vh: f32) -> UiWorld {
+    UiWorld { controls: Vec.new<UiControl>(), vw: vw, vh: vh }
+}
+
+/// Add a control. Refused on capacity, duplicate id, or missing parent
+/// (parents must pre-exist - same rule as the node tree).
+pub fn ui_add(mut w: UiWorld, id: u64, parent: i64, anchor: UiAnchor, off: UiOffsets) -> bool {
+    if w.controls.len() >= UI_MAX_CONTROLS { return false }
+    let i = 0u64
+    while i < w.controls.len() {
+        if w.controls[i].id == id { return false }
+        i = i + 1u64
+    }
+    if parent != UI_NO_PARENT {
+        let exists = false
+        let j = 0u64
+        while j < w.controls.len() {
+            if w.controls[j].id == parent.to_u64() { exists = true }
+            j = j + 1u64
+        }
+        if !exists { return false }
+    }
+    w.controls.push(UiControl { id: id, parent: parent, anchor: anchor, off: off, visible: true, rect: UiRect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 } })
+    return true
+}
+
+/// Convenience: full-rect anchor with zero offsets.
+pub fn ui_anchor_full() -> UiAnchor {
+    UiAnchor { left: 0.0f32, top: 0.0f32, right: 1.0f32, bottom: 1.0f32 }
+}
+
+pub fn ui_off_zero() -> UiOffsets {
+    UiOffsets { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+}
+
+/// Resolve every control's absolute rect in insertion order (parents first).
+/// Root controls anchor against the viewport rect.
+pub fn ui_layout(mut w: UiWorld) {
+    let i = 0u64
+    while i < w.controls.len() {
+        let c = w.controls[i]
+        let pr = UiRect { x: 0.0f32, y: 0.0f32, w: w.vw, h: w.vh }
+        let have_parent = false
+        let pidx = 0u64
+        if c.parent != UI_NO_PARENT {
+            let j = 0u64
+            while j < i {
+                if w.controls[j].id == c.parent.to_u64() {
+                    pidx = j
+                    have_parent = true
+                }
+                j = j + 1u64
+            }
+        }
+        if c.parent != UI_NO_PARENT && !have_parent {
+            // Malformed tree (should be unreachable via ui_add): park at origin.
+            w.controls[i].rect = UiRect { x: 0.0f32, y: 0.0f32, w: 0.0f32, h: 0.0f32 }
+            i = i + 1u64
+            continue
+        }
+        if have_parent { pr = w.controls[pidx].rect }
+        let ax_l = pr.x + c.anchor.left * pr.w + c.off.left
+        let ax_t = pr.y + c.anchor.top * pr.h + c.off.top
+        let ax_r = pr.x + c.anchor.right * pr.w + c.off.right
+        let ax_b = pr.y + c.anchor.bottom * pr.h + c.off.bottom
+        w.controls[i].rect = UiRect { x: ax_l, y: ax_t, w: ax_r - ax_l, h: ax_b - ax_t }
+        i = i + 1u64
+    }
+}
+
+pub fn ui_find(w: UiWorld, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < w.controls.len() {
+        if w.controls[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+pub fn ui_set_visible(mut w: UiWorld, id: u64, on: bool) {
+    let i = 0u64
+    while i < w.controls.len() {
+        if w.controls[i].id == id { w.controls[i].visible = on }
+        i = i + 1u64
+    }
+}
+
+/// Front-most visible control under a root-space point: later insertions win
+/// (draw order), invisible controls never hit. Returns None on a miss.
+pub fn ui_hit_test(w: UiWorld, px: f32, py: f32) -> Option<u64> {
+    if w.controls.len() == 0u64 { return .None }
+    let found = false
+    let hit_id = 0u64
+    let i = w.controls.len()
+    // Walk backwards for front-most priority without allocation.
+    let k = if i > 0u64 { i - 1u64 } else { 0u64 }
+    while true {
+        let c = w.controls[k]
+        if c.visible && px >= c.rect.x && px < c.rect.x + c.rect.w && py >= c.rect.y && py < c.rect.y + c.rect.h {
+            hit_id = c.id
+            found = true
+            break
+        }
+        if k == 0u64 { break }
+        k = k - 1u64
+    }
+    if found { return .Some(hit_id) }
+    return .None
+}
