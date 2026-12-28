@@ -1,0 +1,195 @@
+namespace niubee.runtime
+
+// Node tree (W3a of docs/engine-api-spec.md, Godot-benchmarked): Godot's Node
+// hierarchy as a flat insertion-ordered table with parent indices. Each node
+// carries a LOCAL Transform3D; the world transform accumulates down the chain
+// (world = parent_world * local), matching Godot's global_transform semantics.
+// Cycles are structurally impossible on add (parents must pre-exist) and are
+// rejected on reparent; a depth cap guards the walk as a belt-and-braces net.
+
+pub const NT_MAX_NODES: u64 = 128u64
+pub const NT_MAX_DEPTH: u64 = 32u64
+pub const NT_NO_PARENT: i64 = -1i64
+
+@derive(Copy) pub struct NtNode {
+    pub id: u64
+    /// Parent node id, or NT_NO_PARENT for a root.
+    pub parent: i64
+    /// Local transform relative to the parent's world transform.
+    pub t: Transform3D
+}
+
+// Owns a heap vector, so not Copy; callers pass it by `mut` place.
+pub struct NtWorld {
+    pub nodes: Vec<NtNode>
+}
+
+pub fn nt_world_new() -> NtWorld {
+    NtWorld { nodes: Vec.new<NtNode>() }
+}
+
+/// Add a node. Fails on capacity, duplicate id, or a parent that does not
+/// exist (parents must pre-exist, which makes add-time cycles impossible).
+pub fn nt_add(mut w: NtWorld, id: u64, parent: i64, t: Transform3D) -> bool {
+    if w.nodes.len() >= NT_MAX_NODES { return false }
+    let i = 0u64
+    while i < w.nodes.len() {
+        if w.nodes[i].id == id { return false }
+        i = i + 1u64
+    }
+    if parent != NT_NO_PARENT {
+        let pi = nt_find_id(w, parent.to_u64())
+        if pi is .None { return false }
+    }
+    w.nodes.push(NtNode { id: id, parent: parent, t: t })
+    return true
+}
+
+/// Remove a leaf node. Refused while the node still has children (Godot would
+/// reparent them; refusing keeps the invariant explicit and testable).
+pub fn nt_remove(mut w: NtWorld, id: u64) -> bool {
+    let found = nt_find_id(w, id)
+    let have = false
+    let idx = 0u64
+    if found is .Some(v) {
+        have = true
+        idx = v
+    }
+    if !have { return false }
+    let j = 0u64
+    while j < w.nodes.len() {
+        if w.nodes[j].parent == id.to_i64() { return false }
+        j = j + 1u64
+    }
+    let kept = Vec.new<NtNode>()
+    let k = 0u64
+    while k < w.nodes.len() {
+        if k != idx {
+            kept.push(w.nodes[k])
+        }
+        k = k + 1u64
+    }
+    w.nodes = kept
+    return true
+}
+
+/// Reparent a node. Refused if the new parent is the node itself or one of its
+/// descendants (would create a cycle). NT_NO_PARENT promotes to root.
+pub fn nt_set_parent(mut w: NtWorld, id: u64, new_parent: i64) -> bool {
+    let here = nt_find_id(w, id)
+    let have_here = false
+    if here is .Some(_) { have_here = true }
+    if !have_here { return false }
+    if new_parent == id.to_i64() { return false }
+    let cyclic = false
+    if new_parent != NT_NO_PARENT {
+        let there = nt_find_id(w, new_parent.to_u64())
+        let have_there = false
+        if there is .Some(_) { have_there = true }
+        if !have_there { return false }
+        // Walk up from the proposed parent; reaching `id` means new_parent is
+        // a descendant of id -> cycle.
+        let cur = new_parent.to_u64()
+        let depth = 0u64
+        let walking = true
+        while walking {
+            if cur == id { cyclic = true; walking = false }
+            depth = depth + 1u64
+            if depth > NT_MAX_DEPTH { cyclic = true; walking = false }
+            if !cyclic {
+                let pidx = nt_find_id(w, cur)
+                let have_p = false
+                let p = NT_NO_PARENT
+                if pidx is .Some(pi) {
+                    have_p = true
+                    p = w.nodes[pi].parent
+                }
+                if !have_p { cyclic = true; walking = false }
+                if p == NT_NO_PARENT { walking = false }
+                if walking { cur = p.to_u64() }
+            }
+        }
+        if cyclic { return false }
+    }
+    let fin = nt_find_id(w, id)
+    if fin is .Some(fi) {
+        w.nodes[fi].parent = new_parent
+    }
+    return true
+}
+
+fn nt_find_id(w: NtWorld, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < w.nodes.len() {
+        if w.nodes[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+fn nt_find_raw(w: NtWorld, id: u64) -> u64 {
+    let r = nt_find_id(w, id)
+    if r is .Some(v) { return v }
+    return 0u64
+}
+
+/// Number of direct children of a node.
+pub fn nt_child_count(w: NtWorld, id: u64) -> u64 {
+    let c = 0u64
+    let i = 0u64
+    while i < w.nodes.len() {
+        if w.nodes[i].parent == id.to_i64() { c = c + 1u64 }
+        i = i + 1u64
+    }
+    return c
+}
+
+/// World (global) transform of a node: parent_world * local, accumulated down
+/// the chain. Returns None for unknown ids or depth-cap overflow (cycle guard).
+pub fn nt_world_transform(w: NtWorld, id: u64) -> Option<Transform3D> {
+    let start = nt_find_id(w, id)
+    let have_start = false
+    if start is .Some(_) { have_start = true }
+    if !have_start { return .None }
+    // Collect the chain from self up to the root.
+    let chain = Vec.new<u64>()
+    let start_idx = nt_find_raw(w, id)
+    let cur = start_idx
+    let depth = 0u64
+    let broken = false
+    while !broken {
+        chain.push(cur)
+        let p = w.nodes[cur].parent
+        if p == NT_NO_PARENT {
+            broken = true
+        } else {
+            depth = depth + 1u64
+            if depth > NT_MAX_DEPTH { broken = true }
+            // Resolve the parent ID to its INDEX; storing the id itself would
+            // mix two coordinate spaces and spin until the depth cap fired.
+            let pk = nt_find_id(w, p.to_u64())
+            if pk is .Some(pi) {
+                cur = pi
+            } else {
+                broken = true
+            }
+        }
+    }
+    if depth > NT_MAX_DEPTH { return .None }
+    // A broken walk that never reached a root is also invalid.
+    let tail_ok = false
+    if chain.len() > 0u64 {
+        let lastp = w.nodes[chain[chain.len() - 1u64]].parent
+        if lastp == NT_NO_PARENT { tail_ok = true }
+    }
+    if !tail_ok { return .None }
+    // Fold downward: world(root) = root.local; world(child) = world(parent) * child.local.
+    let last = chain.len() - 1u64
+    let acc = w.nodes[chain[last]].t
+    let j = last
+    while j > 0u64 {
+        j = j - 1u64
+        acc = transform_mul(acc, w.nodes[chain[j]].t)
+    }
+    return .Some(acc)
+}

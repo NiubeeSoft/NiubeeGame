@@ -1,0 +1,100 @@
+namespace niubee.runtime
+
+fn nt_vclose(a: Vec3, b: Vec3, e: f32) -> bool {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    (dx < e && -dx < e) && (dy < e && -dy < e) && (dz < e && -dz < e)
+}
+
+test "node tree: world transform accumulates parent * local" {
+    let w = nt_world_new()
+    let pt = transform_from_trs(v3(10.0f32, 0.0f32, 0.0f32), quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 1.5707963f32))
+    assert nt_add(mut w, 1u64, NT_NO_PARENT, pt)
+    let ct = transform_from_trs(v3(1.0f32, 0.0f32, 0.0f32), quat_identity())
+    assert nt_add(mut w, 2u64, 1i64, ct)
+    let cw = nt_world_transform(w, 2u64)
+    let ok = false
+    if cw is .Some(t) {
+        // Expected: parent world (rotation about Y by 90deg, translated +10 X)
+        // applied to the child's local +X offset -> parent rotates +X into -Z.
+        let expect_origin = v3(10.0f32, 0.0f32, -1.0f32)
+        ok = nt_vclose(t.origin, expect_origin, 1.0e-4)
+    }
+    assert ok
+    // Child count reflects the hierarchy.
+    assert nt_child_count(w, 1u64) == 1u64
+    assert nt_child_count(w, 2u64) == 0u64
+}
+
+test "node tree: three-level chain composes downward" {
+    let w = nt_world_new()
+    assert nt_add(mut w, 1u64, NT_NO_PARENT, transform_from_trs(v3(1.0f32, 0.0f32, 0.0f32), quat_identity()))
+    assert nt_add(mut w, 2u64, 1i64, transform_from_trs(v3(0.0f32, 2.0f32, 0.0f32), quat_identity()))
+    assert nt_add(mut w, 3u64, 2i64, transform_from_trs(v3(0.0f32, 0.0f32, 3.0f32), quat_identity()))
+    let gw = nt_world_transform(w, 3u64)
+    let ok = false
+    if gw is .Some(t) {
+        ok = nt_vclose(t.origin, v3(1.0f32, 2.0f32, 3.0f32), 1.0e-5)
+    }
+    assert ok
+    // Unknown id yields None.
+    assert nt_world_transform(w, 99u64) is .None
+}
+
+test "node tree: add validates parent existence and unique ids" {
+    let w = nt_world_new()
+    // Parent must pre-exist.
+    assert !nt_add(mut w, 1u64, 7i64, transform_identity())
+    assert nt_add(mut w, 1u64, NT_NO_PARENT, transform_identity())
+    assert !nt_add(mut w, 1u64, NT_NO_PARENT, transform_identity())
+    // Capacity refusal.
+    let big = nt_world_new()
+    let i = 0u64
+    while i < NT_MAX_NODES {
+        assert nt_add(mut big, i, NT_NO_PARENT, transform_identity())
+        i = i + 1u64
+    }
+    assert !nt_add(mut big, NT_MAX_NODES, NT_NO_PARENT, transform_identity())
+}
+
+test "node tree: reparent rejects cycles, allows promotion" {
+    let w = nt_world_new()
+    assert nt_add(mut w, 1u64, NT_NO_PARENT, transform_identity())
+    assert nt_add(mut w, 2u64, 1i64, transform_identity())
+    assert nt_add(mut w, 3u64, 2i64, transform_identity())
+    // 3 -> 1 would make 1 a descendant of 3: cycle, refused.
+    assert !nt_set_parent(mut w, 1u64, 3i64)
+    // Self-parent refused; unknown parent refused.
+    assert !nt_set_parent(mut w, 1u64, 1i64)
+    assert !nt_set_parent(mut w, 1u64, 42i64)
+    // Promotion to root is fine.
+    assert nt_set_parent(mut w, 3u64, NT_NO_PARENT)
+    assert nt_child_count(w, 2u64) == 0u64
+    // Removal refuses while children exist; leaves remove fine.
+    assert !nt_remove(mut w, 1u64)
+    assert nt_remove(mut w, 3u64)
+    assert !nt_remove(mut w, 3u64)
+}
+
+test "node tree: identical worlds produce identical world transforms" {
+    let a = nt_world_new()
+    let b = nt_world_new()
+    let t1 = transform_from_trs(v3(2.0f32, -1.0f32, 0.5f32), quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 0.7f32))
+    let t2 = transform_from_trs(v3(-0.5f32, 3.0f32, 1.0f32), quat_from_axis_angle(v3(1.0f32, 0.0f32, 0.0f32), -1.1f32))
+    assert nt_add(mut a, 1u64, NT_NO_PARENT, t1)
+    assert nt_add(mut b, 1u64, NT_NO_PARENT, t1)
+    assert nt_add(mut a, 2u64, 1i64, t2)
+    assert nt_add(mut b, 2u64, 1i64, t2)
+    assert nt_add(mut a, 3u64, 2i64, t1)
+    assert nt_add(mut b, 3u64, 2i64, t1)
+    let wa = nt_world_transform(a, 3u64)
+    let wb = nt_world_transform(b, 3u64)
+    let same = false
+    if wa is .Some(x) {
+        if wb is .Some(y) {
+            same = nt_vclose(x.origin, y.origin, 1.0e-9) && nt_vclose(x.basis.x, y.basis.x, 1.0e-9) && nt_vclose(x.basis.y, y.basis.y, 1.0e-9) && nt_vclose(x.basis.z, y.basis.z, 1.0e-9)
+        }
+    }
+    assert same
+}
