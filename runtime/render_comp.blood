@@ -149,6 +149,106 @@ fn rplan_fill_tri(mut fb: Framebuffer, x0: u64, y0: u64, x1: u64, y1: u64, s0x: 
     }
 }
 
+/// Scanline-fill one projected triangle with depth testing (old round 221
+/// rasterizer helper): interpolates NDC z barycentrically and writes only
+/// where the fragment is nearer than the stored depth. Top level for the
+/// resolver's nesting budget.
+fn rplan_fill_tri_z(mut fb: Framebuffer, mut depth: Vec<f32>, fw: u64, x0: u64, y0: u64, x1: u64, y1: u64, s0x: f32, s0y: f32, s1x: f32, s1y: f32, s2x: f32, s2y: f32, z0: f32, z1: f32, z2: f32, cr: u8, cg: u8, cb: u8) {
+    let ax = s1x - s0x
+    let ay = s1y - s0y
+    let bx = s2x - s0x
+    let by = s2y - s0y
+    let det = ax * by - ay * bx
+    if std.f32.abs(det) < 1.0e-6f32 { return }
+    let py = y0
+    while py <= y1 {
+        let px = x0
+        while px <= x1 {
+            let qx = px.to_f32() + 0.5f32 - s0x
+            let qy = py.to_f32() + 0.5f32 - s0y
+            let u = (qx * by - qy * bx) / det
+            let v = (ax * qy - ay * qx) / det
+            if u >= 0.0f32 && v >= 0.0f32 && u + v <= 1.0f32 {
+                let z = z0 + (z1 - z0) * u + (z2 - z0) * v
+                let di = py * fw + px
+                if z < depth[di] {
+                    depth[di] = z
+                    fb_set_pixel(mut fb, px, py, cr, cg, cb)
+                }
+            }
+            px = px + 1u64
+        }
+        py = py + 1u64
+    }
+}
+
+/// Depth-tested software rasterization (old round 221 second slice): same
+/// projection and flat shading as rplan_rasterize but resolves overlaps with
+/// an internal per-pixel z-buffer instead of draw-call order. Returns the
+/// number of triangles whose fragments passed the depth test at least once.
+pub fn rplan_rasterize_z(mut fb: Framebuffer, plan: RPlan) -> u64 {
+    let drawn = 0u64
+    let fw = fb.w
+    let fh = fb.h
+    let depth = Vec.new<f32>()
+    let d = 0u64
+    while d < fw * fh {
+        depth.push(1.0e30f32)
+        d = d + 1u64
+    }
+    let ffw = fw.to_f32()
+    let ffh = fh.to_f32()
+    let t = 0u64
+    while t * 3u64 + 2u64 < plan.idx.len() {
+        let i0 = plan.idx[t * 3u64].to_u64()
+        let i1 = plan.idx[t * 3u64 + 1u64].to_u64()
+        let i2 = plan.idx[t * 3u64 + 2u64].to_u64()
+        let p0 = v3(plan.verts[i0 * 8u64], plan.verts[i0 * 8u64 + 1u64], plan.verts[i0 * 8u64 + 2u64])
+        let p1 = v3(plan.verts[i1 * 8u64], plan.verts[i1 * 8u64 + 1u64], plan.verts[i1 * 8u64 + 2u64])
+        let p2 = v3(plan.verts[i2 * 8u64], plan.verts[i2 * 8u64 + 1u64], plan.verts[i2 * 8u64 + 2u64])
+        let n0 = v3(plan.verts[i0 * 8u64 + 3u64], plan.verts[i0 * 8u64 + 4u64], plan.verts[i0 * 8u64 + 5u64])
+        let c0 = mat4_xform_ndc(plan.vp, p0)
+        let c1 = mat4_xform_ndc(plan.vp, p1)
+        let c2 = mat4_xform_ndc(plan.vp, p2)
+        let s0x = (c0.x * 0.5f32 + 0.5f32) * ffw
+        let s0y = (1.0f32 - (c0.y * 0.5f32 + 0.5f32)) * ffh
+        let s1x = (c1.x * 0.5f32 + 0.5f32) * ffw
+        let s1y = (1.0f32 - (c1.y * 0.5f32 + 0.5f32)) * ffh
+        let s2x = (c2.x * 0.5f32 + 0.5f32) * ffw
+        let s2y = (1.0f32 - (c2.y * 0.5f32 + 0.5f32)) * ffh
+        let x0 = s0x
+        if s1x < x0 { x0 = s1x }
+        if s2x < x0 { x0 = s2x }
+        let x1 = s0x
+        if s1x > x1 { x1 = s1x }
+        if s2x > x1 { x1 = s2x }
+        let y0 = s0y
+        if s1y < y0 { y0 = s1y }
+        if s2y < y0 { y0 = s2y }
+        let y1 = s0y
+        if s1y > y1 { y1 = s1y }
+        if s2y > y1 { y1 = s2y }
+        if x0 < 0.0f32 { x0 = 0.0f32 }
+        if y0 < 0.0f32 { y0 = 0.0f32 }
+        if x1 > ffw - 1.0f32 { x1 = ffw - 1.0f32 }
+        if y1 > ffh - 1.0f32 { y1 = ffh - 1.0f32 }
+        if x0 > x1 || y0 > y1 { t = t + 1u64; continue }
+        let lam = v3_dot(n0, plan.light)
+        let k = if lam > 0.0f32 { lam } else { 0.0f32 }
+        let sh = plan.ambient + k * 0.8f32
+        let sc = if sh > 1.0f32 { 1.0f32 } else { sh }
+        let cr = (sc * 255.0f32).to_u64().to_u8()
+        let cg = (sc * 255.0f32).to_u64().to_u8()
+        let cb = (sc * 255.0f32).to_u64().to_u8()
+        let before = depth[y0.to_u64() * fw + x0.to_u64()]
+        rplan_fill_tri_z(mut fb, mut depth, fw, x0.to_u64(), y0.to_u64(), x1.to_u64(), y1.to_u64(), s0x, s0y, s1x, s1y, s2x, s2y, c0.z, c1.z, c2.z, cr, cg, cb)
+        let after = depth[y0.to_u64() * fw + x0.to_u64()]
+        if after < before { drawn = drawn + 1u64 }
+        t = t + 1u64
+    }
+    return drawn
+}
+
 /// Software rasterization first slice (old round 219): painter's-algorithm
 /// triangle fill of a compiled plan into a framebuffer with flat shading from
 /// the scene light (ambient + Lambert); no z-buffer - draw-call order wins, a

@@ -119,3 +119,58 @@ test "render: plan rasterization fills the cube silhouette" {
     let (r2, _, _) = uir_at_w(buf, 32u64, 0u64, 0u64)
     assert r2 == 0u8
 }
+
+test "render: z-buffer resolves overlap in favor of the nearer cube" {
+    let cam = rcam_new(v3(0.0f32, 0.0f32, 4.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.1f32, 10.0f32)
+    // Light along +Z so front faces receive Lambert light and the rotated
+    // far cube shades differently from the identity near cube.
+    let light = RLight { dir: v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32 }
+    let cube = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 0.5f32)
+    // Near cube alone: identity transform.
+    let sa = rscene_new(cam, light)
+    let cube2 = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 0.5f32)
+    sa.insts.push(RMeshInst { mesh: 0u64, t: transform_identity() })
+    let ma = Vec.new<Mesh>()
+    ma.push(cube2)
+    let pa = rscene_compile(sa, ma)
+    let fba = fb_new(32u64, 32u64)
+    fb_clear(mut fba, 0u8, 0u8, 0u8)
+    rplan_rasterize_z(mut fba, pa)
+    // Far cube alone: rotated so its faces shade differently.
+    let sb = rscene_new(cam, light)
+    // Offset lives in the instance transform only: rotating a pre-offset
+    // mesh would swing its position around the world origin as well.
+    let cube3 = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 0.5f32)
+    sb.insts.push(RMeshInst { mesh: 0u64, t: transform_from_trs(v3(0.0f32, 0.0f32, -2.0f32), quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.7f32)) })
+    let mb = Vec.new<Mesh>()
+    mb.push(cube3)
+    let pb = rscene_compile(sb, mb)
+    let fbb = fb_new(32u64, 32u64)
+    fb_clear(mut fbb, 0u8, 0u8, 0u8)
+    rplan_rasterize_z(mut fbb, pb)
+    // Combined scene, near first: painter's order would leave the far cube's
+    // shade on top; the z-buffer must keep the near cube's shade.
+    let sc = rscene_new(cam, light)
+    let cube4 = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 0.5f32)
+    sc.insts.push(RMeshInst { mesh: 0u64, t: transform_identity() })
+    let cube5 = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 0.5f32)
+    sc.insts.push(RMeshInst { mesh: 1u64, t: transform_from_trs(v3(0.0f32, 0.0f32, -2.0f32), quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.7f32)) })
+    let mc = Vec.new<Mesh>()
+    mc.push(cube4)
+    mc.push(cube5)
+    let pc = rscene_compile(sc, mc)
+    let fbc = fb_new(32u64, 32u64)
+    fb_clear(mut fbc, 0u8, 0u8, 0u8)
+    rplan_rasterize_z(mut fbc, pc)
+    let ba = uir_buf(fba)
+    let bb = uir_buf(fbb)
+    let bc = uir_buf(fbc)
+    let (ra, _, _) = uir_at_w(ba, 32u64, 16u64, 16u64)
+    let (rb, _, _) = uir_at_w(bb, 32u64, 16u64, 16u64)
+    let (rc, _, _) = uir_at_w(bc, 32u64, 16u64, 16u64)
+    assert ra > 0u8
+    assert rb > 0u8
+    assert ra != rb
+    // Center pixel follows the NEAR cube under depth testing.
+    assert rc == ra
+}
