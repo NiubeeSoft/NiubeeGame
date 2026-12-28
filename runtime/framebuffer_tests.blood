@@ -59,3 +59,52 @@ test "fb: clear fills every pixel" {
         }
     }
 }
+test "fb: blit_rgb_shifted zero shift equals a plain RGB copy" {
+    let fb = fb_new(4u64, 3u64)
+    fb_clear(mut fb, 10u8, 20u8, 30u8)
+    fb_set_pixel(mut fb, 2u64, 1u64, 200u8, 100u8, 50u8)
+    let out: [u8; 36] = [0u8; 36]
+    let n = fb_blit_rgb_shifted(fb, mut out, 0i64, 0i64)
+    assert n == 36u64
+    // Pixel (2,1) lands at output offset (1*4+2)*3 = 18.
+    assert out[18] == 200u8 && out[19] == 100u8 && out[20] == 50u8
+    // Background pixel (0,0) at offset 0.
+    assert out[0] == 10u8 && out[1] == 20u8 && out[2] == 30u8
+}
+
+test "fb: blit_rgb_shifted translates pixels and edge-clamps" {
+    let fb = fb_new(4u64, 3u64)
+    fb_clear(mut fb, 10u8, 20u8, 30u8)
+    fb_set_pixel(mut fb, 2u64, 1u64, 200u8, 100u8, 50u8)
+    let out: [u8; 36] = [0u8; 36]
+    // dx=dy=1: source (2,1) appears at output (3,2) -> offset (2*4+3)*3 = 33.
+    let n = fb_blit_rgb_shifted(fb, mut out, 1i64, 1i64)
+    assert n == 36u64
+    assert out[33] == 200u8 && out[34] == 100u8 && out[35] == 50u8
+    // Output (0,0) samples source (-1,-1) -> clamped to (0,0) = background.
+    assert out[0] == 10u8
+    // Large shift: everything samples clamped column/row 0, no wrap, no panic.
+    let out2: [u8; 36] = [0u8; 36]
+    let n2 = fb_blit_rgb_shifted(fb, mut out2, 100i64, 100i64)
+    assert n2 == 36u64
+    assert out2[0] == 10u8 && out2[33] == 10u8 && out2[35] == 30u8
+}
+
+test "fb: blit_rgb_shifted handles negative shifts" {
+    let fb = fb_new(4u64, 3u64)
+    fb_clear(mut fb, 10u8, 20u8, 30u8)
+    fb_set_pixel(mut fb, 3u64, 2u64, 7u8, 8u8, 9u8)
+    let out: [u8; 36] = [0u8; 36]
+    // dx=-1: output x samples source x+1, so source (3,2) shows at output (2,2).
+    let n = fb_blit_rgb_shifted(fb, mut out, -1i64, 0i64)
+    assert n == 36u64
+    let oi = (2u64 * 4u64 + 2u64) * 3u64
+    assert out[oi] == 7u8 && out[oi + 1u64] == 8u8 && out[oi + 2u64] == 9u8
+}
+
+test "fb: blit_rgb_shifted returns 0 when the output buffer is too small" {
+    let fb = fb_new(4u64, 3u64)
+    let out: [u8; 10] = [0u8; 10]
+    let n = fb_blit_rgb_shifted(fb, mut out, 0i64, 0i64)
+    assert n == 0u64
+}

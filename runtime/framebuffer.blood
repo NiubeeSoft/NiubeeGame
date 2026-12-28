@@ -97,3 +97,31 @@ pub fn fb_to_bmp(fb: Framebuffer) -> Vec<u8> {
     }
     out.into_vec()
 }
+/// Copy an RGBA8 framebuffer into a caller-supplied RGB buffer (3 bytes/pixel)
+/// with an integer pixel translation: output (x, y) samples source
+/// (x - dx, y - dy), edge-clamping samples that fall outside the source (no
+/// wrap, no panic). This is the presentation-side application of a
+/// deterministic screen shake: the draw pipeline stays untouched and the shift
+/// is pure integer math, so it is identical on every platform. Returns the
+/// number of bytes written (w*h*3), or 0 if `out` is too small.
+pub fn fb_blit_rgb_shifted(fb: Framebuffer, mut out: [u8], dx: i64, dy: i64) -> u64 {
+    let need = fb.w * fb.h * 3u64
+    if out.len() < need { return 0u64 }
+    let wmax = (fb.w - 1u64).to_i64()
+    let hmax = (fb.h - 1u64).to_i64()
+    let oi = 0u64
+    for y in 0..fb.h {
+        let sy = y.to_i64() - dy
+        let syc = if sy < 0i64 { 0i64 } else { if sy > hmax { hmax } else { sy } }
+        for x in 0..fb.w {
+            let sx = x.to_i64() - dx
+            let sxc = if sx < 0i64 { 0i64 } else { if sx > wmax { wmax } else { sx } }
+            let fi = fb_offset(fb.w, sxc.to_u64(), syc.to_u64())
+            out[oi] = fb.px[fi]
+            out[oi + 1u64] = fb.px[fi + 1u64]
+            out[oi + 2u64] = fb.px[fi + 2u64]
+            oi = oi + 3u64
+        }
+    }
+    need
+}

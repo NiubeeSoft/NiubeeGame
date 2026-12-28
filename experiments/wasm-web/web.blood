@@ -131,6 +131,13 @@ pub fn niubee_render_input_hist(mut out: [u8], hist: [u8], seed: u64, ticks: u64
     let ps = niubee.runtime.particle_system_new()
     let prev_collected = world.collected
     let prev_on_ground = world.player.on_ground
+    // Deterministic screen shake replayed alongside the simulation: each orb
+    // collection triggers a short decaying shake; because the whole history is
+    // re-simulated each frame, only the most recent trigger is still active at
+    // the end - no persistent state required (same pattern as particles).
+    let shake = niubee.runtime.shake_state_new()
+    let sdx = 0.0f32
+    let sdy = 0.0f32
     let dt = 1.0f32 / 60.0f32
     for i in 0..ticks {
         let b = if i < hist.len() { hist[i] } else { 0u8 }
@@ -141,9 +148,13 @@ pub fn niubee_render_input_hist(mut out: [u8], hist: [u8], seed: u64, ticks: u64
             jump_held: (b & 4u8) != 0u8,
         }
         niubee.runtime.step_tick(mut world, input)
-        // Orb collected: warm spark burst at the player.
+        // Orb collected: warm spark burst at the player + impact shake.
         if world.collected > prev_collected {
             niubee.runtime.particle_burst(mut ps, world.player.x, world.player.y, 10u64, 60.0f32, 0.5f32, 255u8, 220u8, 90u8)
+            // Phase varies with the collection count so consecutive pickups do
+            // not shake identically; pure trig => deterministic everywhere.
+            let phase = world.collected.to_f32() * 1.7f32
+            shake = niubee.runtime.shake_start(3.0f32, 0.18f32, 26.0f32, phase)
             prev_collected = world.collected
         }
         // Jump dust: left the ground moving upward this tick (vy < 0 = up).
@@ -155,6 +166,10 @@ pub fn niubee_render_input_hist(mut out: [u8], hist: [u8], seed: u64, ticks: u64
             niubee.runtime.particle_burst(mut ps, world.player.x, world.player.y + world.player.hh, 8u64, 26.0f32, 0.32f32, 175u8, 165u8, 150u8)
         }
         prev_on_ground = world.player.on_ground
+        let (ns, ox, oy) = niubee.runtime.shake_tick(shake, dt)
+        shake = ns
+        sdx = ox
+        sdy = oy
         niubee.runtime.particle_update(mut ps, dt, 120.0f32)
     }
     let collected = world.collected
@@ -162,16 +177,11 @@ pub fn niubee_render_input_hist(mut out: [u8], hist: [u8], seed: u64, ticks: u64
     niubee.runtime.fb_draw_world(mut fb, world)
     niubee.runtime.fb_draw_world_lights(mut fb, world)
     niubee.runtime.fb_draw_particles(mut fb, ps)
-    let oi = 0u64
-    for y in 0..fh {
-        for x in 0..fw {
-            let fi = niubee.runtime.fb_offset(fw, x, y)
-            out[oi] = fb.px[fi]
-            out[oi + 1u64] = fb.px[fi + 1u64]
-            out[oi + 2u64] = fb.px[fi + 2u64]
-            oi = oi + 3u64
-        }
-    }
+    // Present with the shake offset applied as an edge-clamped integer pixel
+    // translation (zero offset on most frames => plain copy, no extra cost).
+    let dxi = sdx.to_i64()
+    let dyi = sdy.to_i64()
+    niubee.runtime.fb_blit_rgb_shifted(fb, mut out, dxi, dyi)
     need + (collected << 32u64) + (total << 48u64)
 }
 
