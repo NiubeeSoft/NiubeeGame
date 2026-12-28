@@ -3,6 +3,28 @@
 Blood 语言游戏引擎的 Windows 演示（`win-demo`）：多实体 ECS 确定性模拟 +
 wgpu-native / Direct3D12 窗口渲染。本包随 CI 产出，附预编译 `win-demo.exe`。
 
+## 自己编译（Windows 本机）
+
+环境清单（与 CI build-win 完全同款）：
+
+1. **Blood 工具链 0.0.25**（ci.yml 钉住版本）：下载
+   `https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-windows-x86_64.zip`
+   解压后把含 `blood.exe` 的目录加入 PATH；
+2. **wgpu-native v29.0.1.1（windows msvc 包）**：
+   `powershell -ExecutionPolicy Bypass -File scripts\fetch-wgpu.ps1`
+   （或手动下 `wgpu-windows-x86_64-msvc-release.zip` 解压到 `packages\niubee.host\vendor-win\`）；
+3. 构建三步：
+   ```
+   blood pkg fetch
+   blood build win.demo.main --target windows-x64 -o win-demo.exe
+   copy packages\niubee.host\vendor-win\lib\wgpu_native.dll .
+   ```
+4. 运行时：[VC++ Redist x64](https://aka.ms/vs/17/release/vc_redist.x64.exe)（dll 是 msvc 构建）+
+   显卡驱动（D3D12；无 GPU 时 WARP 回退，帧率低属预期）；可选 `NIUBEE_BACKEND=vulkan`、
+   `NIUBEE_PRESENT=fifo`、`NIUBEE_MAX_FRAMES=N`。
+
+编译器说明：CI 在 Windows 上仅装 Blood zip 即可编译（诊断输出为 clang），若本地报缺编译器装 LLVM 即可。
+
 ## 已下载 Release 压缩包？直接运行（推荐，无需构建）
 
 如果你从 Releases 下载了 `NiubeeGame-win-<版本>.zip`：
