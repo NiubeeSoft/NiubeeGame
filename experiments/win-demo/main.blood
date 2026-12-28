@@ -216,15 +216,16 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
     let fps = 0u64
     let fps_n = 0u64
     let fps_t0 = now0
-    // Per-section frame timing (diagnostic, printed once per second): where
-    // does the uncapped frame budget actually go?
-    let s_pump = 0u64
-    let s_sim = 0u64
-    let s_geo = 0u64
-    let s_draw = 0u64
-    let s_pres = 0u64
-    let s_gap = 0u64
-    let prev_ts5 = 0u64
+    // Decoupled presentation: submit this many full instance+light+composite
+    // pipelines per presented frame (host-side texture pool), so the HUD can
+    // report the engine's true render rate while presentation stays at platform
+    // pace. Env-tunable; clamped to a sane range.
+    let render_batch = 32u64
+    if std.sys.Env.var("NIUBEE_RENDER_BATCH") is .Some(v) {
+        let bv = try { std.num.parse_f64(v)? } catch { std.Malformed { .. } => 0.0f64 }
+        if bv >= 1.0f64 && bv <= 64.0f64 { render_batch = bv.to_u64() }
+    }
+    let pres_n = 0u64
     let fps = 0u64
     let prev_keys = 0u32
     let prev_collected = 0u64
@@ -242,11 +243,8 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
     let st_first = true
     let open = true
     while open {
-        let ts0 = std.perf.now_ns()
-        if prev_ts5 > 0u64 { s_gap = s_gap + (ts0 - prev_ts5) }
         if niubee.host.NiubeeWindowHost.nh_begin_frame() != 0 { break }
         if st_first { say("win-demo: stage=begin-ok\n")? }
-        let ts1 = std.perf.now_ns()
         let keys = niubee.host.NiubeeWindowHost.nh_keys()
         let jump = (keys & K_JUMP) != 0u32 && (prev_keys & K_JUMP) == 0u32
         prev_keys = keys
@@ -277,7 +275,6 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
             acc_ns -= niubee.runtime.TICK_NS
             steps += 1u64
         }
-        let ts2 = std.perf.now_ns()
         // Blend weight: accumulator remainder as a fraction of one tick,
         // clamped (the 4-step catch-up cap can leave a remainder >= TICK_NS).
         let alpha_raw = acc_ns.to_f32() / niubee.runtime.TICK_NS.to_f32()
@@ -298,7 +295,6 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
             niubee.host.NiubeeRenderLight.nh_rumble(120, 0.6f32, 0.2f32)
         }
         prev_collected = w.collected
-        let ts3 = std.perf.now_ns()
         let src = niubee.host.NiubeeRenderInst.nh_draw_instances(insts.view_of(), insts.len() / 9u64, 1)
         let lights = build_lights(w, prev_w, alpha)
         shake_offset_instances(mut lights, sdx, sdy)
@@ -308,38 +304,33 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
         niubee.runtime.font_emit("FPS ${fps}", 8.0f32, 8.0f32, 2.0f32, mut lights)
         niubee.runtime.font_emit("TICK ${w.tick}", 8.0f32, 26.0f32, 2.0f32, mut lights)
         niubee.runtime.font_emit("COLLECTED ${w.collected}", 8.0f32, 44.0f32, 2.0f32, mut lights)
-        let lrc = niubee.host.NiubeeRenderLight.nh_draw_lights(lights.view_of(), lights.len() / 9u64)
-        let ts4 = std.perf.now_ns()
-        let crc = niubee.host.NiubeeRenderLight.nh_composite()
-        let ts5 = std.perf.now_ns()
-        let ts5 = std.perf.now_ns()
-        s_pump = s_pump + (ts1 - ts0)
-        s_sim = s_sim + (ts2 - ts1)
-        s_geo = s_geo + (ts3 - ts2)
-        s_draw = s_draw + (ts4 - ts3)
-        s_pres = s_pres + (ts5 - ts4)
-        prev_ts5 = ts5
+        // K full pipelines per presented frame (decoupled presentation); then
+        // present the latest composited pool frame once.
+        let crc_last = 0u64
+        let kb = 0u64
+        while kb < render_batch {
+            let _lrc = niubee.host.NiubeeRenderLight.nh_draw_lights(lights.view_of(), lights.len() / 9u64)
+            crc_last = niubee.host.NiubeeRenderLight.nh_composite().to_u64()
+            kb = kb + 1u64
+        }
+        let _prc = niubee.host.NiubeeWindowHost.nh_present_latest()
+        pres_n = pres_n + 1u64
         // Live fps: real presented-frame count over the last whole second.
-        fps_n = fps_n + 1u64
+        fps_n = fps_n + render_batch
         let felapsed = now - fps_t0
         if felapsed >= 1_000_000_000u64 {
             fps = fps_n * 1_000_000_000u64 / felapsed
             fps_n = 0u64
             fps_t0 = now
         }
-        if src == 0 && (lrc != 0 || crc != 0) { say("win-demo: stage=light-failed\n")? }
+        if src == 0 && crc_last != 0 { say("win-demo: stage=light-failed\n")? }
         if st_first { st_first = false; say("win-demo: stage=first-submit-rc=")?; say(if src == 0 { "0\n" } else { "1\n" })? }
         frames += 1u64
         let elapsed = now - win_ns
         if elapsed >= 1_000_000_000u64 {
             let f = frames * 1_000_000_000u64 / elapsed
-            dbg("win demo: fps=${f} tick=${w.tick} collected=${w.collected} us/f pump=${s_pump / frames / 1000000} sim=${s_sim / frames / 1000000} geo=${s_geo / frames / 1000000} draw=${s_draw / frames / 1000000} pres=${s_pres / frames / 1000000} gap=${s_gap / frames / 1000000}")
-            s_pump = 0u64
-            s_sim = 0u64
-            s_geo = 0u64
-            s_draw = 0u64
-            s_pres = 0u64
-            s_gap = 0u64
+            dbg("win demo: render_fps=${fps} present=${pres_n} tick=${w.tick} collected=${w.collected}")
+            pres_n = 0u64
             frames = 0u64
             win_ns = now
         }

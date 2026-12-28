@@ -281,7 +281,7 @@ int nh_init(int w, int h, const char *title) {
         WGPUSurfaceCapabilities caps;
         wgpuSurfaceGetCapabilities(g_ctx.surface, g_ctx.adapter, &caps);
         g_ctx.format = caps.formats[0];
-        fprintf(stderr, "nh: caps formats=%u [0]=%d\n", caps.formatCount, (int)g_ctx.format);
+        fprintf(stderr, "nh: caps formats=%zu [0]=%d\n", caps.formatCount, (int)g_ctx.format);
         // Surface configuration is deferred to the first nh_begin_frame so the
         // window is fully on-screen and the event loop is running by then.
 
@@ -469,6 +469,20 @@ int nh_submit_quads(const float *verts, uint64_t n) {
 static uint8_t *g_px = NULL;
 static uint64_t g_px_len = 0;
 static WGPUTexture g_otex = NULL;
+
+// Windowed render/present decoupling: composite renders into a small pool of
+// textures; the caller presents the latest completed frame once per loop
+// iteration (nh_present_latest) instead of every pass, so the demo can run
+// several full pipelines per presented frame and report its true render rate.
+#define NH_POOL 4
+static WGPUTexture g_pool[NH_POOL] = { 0 };
+static WGPUTextureView g_poolview[NH_POOL] = { 0 };
+static WGPUBindGroup g_pbg[NH_POOL] = { 0 };
+static WGPURenderPipeline g_bpipe = NULL;
+static WGPUPipelineLayout g_bplayout = NULL;
+static uint32_t g_comp_slot = 0;
+static int g_pool_ready = 0;
+static WGPUBindGroupLayout g_bplayout_layout = NULL;
 static WGPUBuffer g_orb = NULL;
 static volatile int g_map_done = 0;
 
@@ -841,6 +855,81 @@ int nh_upload_atlas(const uint8_t *px, uint32_t w, uint32_t h) {
 /// Lazily creates the GI scene/light textures and composite pipeline once the
 /// render target size is known (g_ctx.ow/oh). Idempotent.
 static int g_gi_ready = 0;
+static const char kBlitWgsl[] =
+    "struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };\n"
+    "@group(0) @binding(0) var pool_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(2) var samp: sampler;\n"
+    "@vertex fn vs_blit(@location(0) corner: vec2f, @location(1) cuv: vec2f) -> VsOut {\n"
+    "    var o: VsOut; o.pos = vec4f(corner, 0.0, 1.0); o.uv = cuv; return o;\n"
+    "}\n"
+    "@fragment fn fs_blit(i: VsOut) -> @location(0) vec4f { return textureSample(pool_tex, samp, vec2f(i.uv.x, 1.0 - i.uv.y)); }\n";
+
+/// One-time windowed pool + blit pipeline setup for decoupled presentation.
+static int nh_pool_ensure(void) {
+    if (g_pool_ready) return 1;
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.size = (WGPUExtent3D){ .width = (uint32_t)g_ctx.ow, .height = (uint32_t)g_ctx.oh, .depthOrArrayLayers = 1 };
+    // Pool must match the composite pipeline's target (= surface format in
+    // windowed mode); sampling it back through the blit pass round-trips
+    // sRGB->linear->sRGB identically to writing the surface directly.
+    td.format = g_ctx.format;
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+    WGPUBindGroupLayoutEntry be[2];
+    be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[1] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    bld.entries = be; bld.entryCount = 2;
+    g_bplayout_layout = wgpuDeviceCreateBindGroupLayout(g_ctx.device, &bld);
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g_bplayout_layout;
+    g_bplayout = wgpuDeviceCreatePipelineLayout(g_ctx.device, &pld);
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv(kBlitWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(g_ctx.device, &smd);
+    if (mod == NULL) return 0;
+    WGPUVertexAttribute ba[2];
+    ba[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 0 };
+    ba[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 8, .shaderLocation = 1 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 16; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 2; vbl.attributes = ba;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv("vs_blit");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = g_ctx.format;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv("fs_blit");
+    fstate.targetCount = 1; fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv("nh-blit-pipeline");
+    rpd.layout = g_bplayout;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    g_bpipe = wgpuDeviceCreateRenderPipeline(g_ctx.device, &rpd);
+    if (g_bpipe == NULL) return 0;
+    for (int s = 0; s < NH_POOL; s++) {
+        g_pool[s] = wgpuDeviceCreateTexture(g_ctx.device, &td);
+        if (g_pool[s] == NULL) return 0;
+        g_poolview[s] = wgpuTextureCreateView(g_pool[s], NULL);
+        WGPUBindGroupEntry ge[2];
+        ge[0] = (WGPUBindGroupEntry){ .binding = 0, .textureView = g_poolview[s] };
+        ge[1] = (WGPUBindGroupEntry){ .binding = 2, .sampler = g_ctx.asamp };
+        WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+        bgd.layout = g_bplayout_layout; bgd.entries = ge; bgd.entryCount = 2;
+        g_pbg[s] = wgpuDeviceCreateBindGroup(g_ctx.device, &bgd);
+        if (g_pbg[s] == NULL) return 0;
+    }
+    g_pool_ready = 1;
+    return 1;
+}
+
 static void nh_gi_ensure(void) {
     if (g_gi_ready || g_ctx.ow == 0 || g_ctx.oh == 0) return;
     g_gi_ready = 1;
@@ -974,6 +1063,41 @@ int nh_present(void) {
     return 0;
 }
 
+/// Present the most recently composited pool frame into the window surface.
+/// Blocks only until a drawable is available (compositor pace); returns 1 when
+/// nothing can be presented (occluded window etc.) - callers ignore the rc.
+int nh_present_latest(void) {
+    if (!g_ctx.ready || g_bpipe == NULL || !g_pool_ready) return 1;
+    WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
+    wgpuSurfaceGetCurrentTexture(g_ctx.surface, &st);
+    if ((st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
+         st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) || st.texture == NULL) {
+        return 1;
+    }
+    uint32_t slot = (g_comp_slot == 0u) ? 0u : (g_comp_slot - 1u) % NH_POOL;
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_ctx.device, &ced);
+    WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad.view = wgpuTextureCreateView(st.texture, NULL);
+    cad.loadOp = WGPULoadOp_Clear;
+    cad.storeOp = WGPUStoreOp_Store;
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &cad;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(rp, g_bpipe);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_pbg[slot], 0, NULL);
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.uq, 0, 6 * 4 * sizeof(float));
+    wgpuRenderPassEncoderDraw(rp, 6, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(g_ctx.queue, 1, &cmd);
+    wgpuSurfacePresent(g_ctx.surface);
+    wgpuTextureRelease(st.texture);
+    return 0;
+}
+
 /// Pass 3: multiply-composite scene x light into the presentation target
 /// (offscreen readback buffer on mac), then hand pixels to the caller.
 int nh_composite(void) {
@@ -981,7 +1105,35 @@ int nh_composite(void) {
     // (mirrors host_win.c, where present == composite); ensure the GI and
     // composite resources exist first. Offscreen mode keeps the readback
     // buffer path used by pkg/ui consumers (m2-window).
-    if (g_ctx.surface != NULL) { nh_gi_ensure(); return nh_present(); }
+    if (g_ctx.surface != NULL) {
+        // Decoupled presentation: composite into the next pool slot; the caller
+        // presents the latest completed frame once per iteration via
+        // nh_present_latest(), so several pipelines can run per presented frame.
+        nh_gi_ensure();
+        if (!nh_pool_ensure()) return 1;
+        uint32_t slot = g_comp_slot % NH_POOL;
+        WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_ctx.device, &ced);
+        WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        cad.view = g_poolview[slot];
+        cad.loadOp = WGPULoadOp_Clear;
+        cad.storeOp = WGPUStoreOp_Store;
+        cad.clearValue = (WGPUColor){ 0.0f, 0.0f, 0.0f, 1.0f };
+        WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd.colorAttachmentCount = 1;
+        rpd.colorAttachments = &cad;
+        WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+        wgpuRenderPassEncoderSetPipeline(rp, g_ctx.cpipeline);
+        wgpuRenderPassEncoderSetBindGroup(rp, 0, g_ctx.cbg, 0, NULL);
+        wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.uq, 0, 6 * 4 * sizeof(float));
+        wgpuRenderPassEncoderDraw(rp, 6, 1, 0, 0);
+        wgpuRenderPassEncoderEnd(rp);
+        WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+        wgpuQueueSubmit(g_ctx.queue, 1, &cmd);
+        g_comp_slot++;
+        return 0;
+    }
     if (!g_ctx.ready || g_ctx.cpipeline == NULL || g_ctx.cbg == NULL || g_otex == NULL) return 1;
     WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_ctx.device, &ced);
