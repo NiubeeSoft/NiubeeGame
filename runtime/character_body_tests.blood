@@ -282,3 +282,75 @@ test "char body coyote time: grace window allows late jump" {
     char_step(w, mut strict, v3(0.0f32, 0.0f32, 0.0f32), -18.0f32, dt, 0.7853981f32, 0.3f32)
     assert strict.vel.y < 0.0f32
 }
+
+test "char body air control: zero disables mid-air steering" {
+    let w = cb_world_new()
+    assert cb_add_static(mut w, AABB3 { min: v3(-20.0f32, -2.0f32, -20.0f32), max: v3(20.0f32, 0.0f32, 20.0f32) })
+    let dt = 0.25f32
+    // Land first, then jump; mid-air wish steers the default character but
+    // not the air-control-zero one.
+    let ctrl = char_new(0.0f32, 2.0f32, 0.0f32, 0.4f32, 1.6f32)
+    let noac = char_new(0.0f32, 2.0f32, 0.0f32, 0.4f32, 1.6f32)
+    let li = 0u64
+    while li < 30u64 && !ctrl.grounded {
+        char_step(w, mut ctrl, v3(0.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        char_step(w, mut noac, v3(0.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        li = li + 1u64
+    }
+    assert ctrl.grounded && noac.grounded
+    let c1 = ctrl
+    let c2 = noac
+    c1.jump_velocity = 8.0f32
+    c2.jump_velocity = 8.0f32
+    c2.air_control = 0.0f32
+    c1.want_jump = true
+    c2.want_jump = true
+    char_step(w, mut c1, v3(0.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+    char_step(w, mut c2, v3(0.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+    let x0 = c1.pos.x
+    let t = 0u64
+    while t < 4u64 {
+        char_step(w, mut c1, v3(4.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        char_step(w, mut c2, v3(4.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        t = t + 1u64
+    }
+    // Default control drifts 4 * 0.25 * 4 = 4 cells; zero control stays put.
+    assert c1.pos.x == x0 + 4.0f32
+    assert c2.pos.x == x0
+}
+
+test "char body air control: partial scaling halves mid-air drift" {
+    let w = cb_world_new()
+    assert cb_add_static(mut w, AABB3 { min: v3(-20.0f32, -2.0f32, -20.0f32), max: v3(20.0f32, 0.0f32, 20.0f32) })
+    let dt = 0.25f32
+    let full = char_new(0.0f32, 2.0f32, 0.0f32, 0.4f32, 1.6f32)
+    let half = char_new(0.0f32, 2.0f32, 0.0f32, 0.4f32, 1.6f32)
+    half.air_control = 0.5f32
+    let li = 0u64
+    while li < 30u64 && !full.grounded {
+        char_step(w, mut full, v3(0.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        li = li + 1u64
+    }
+    assert full.grounded
+    // Both lifted identically airborne: dyadic budgets give exact ratio 2.
+    let f1 = full
+    let h = half
+    // Lift high enough that every step's pre-move ground probe misses the
+    // snap window (a sunk probe would re-land the body and restore full
+    // control mid-loop).
+    f1.pos.y = f1.pos.y + 4.0f32
+    h.pos.y = h.pos.y + 4.0f32
+    // One neutral step clears the stale grounded flag so both characters
+    // enter the wish loop airborne (symmetric, x untouched).
+    char_step(w, mut f1, v3(0.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+    char_step(w, mut h, v3(0.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+    let t = 0u64
+    while t < 4u64 {
+        char_step(w, mut f1, v3(4.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        char_step(w, mut h, v3(4.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        t = t + 1u64
+    }
+    // Full drift 4 cells vs half drift 2 cells over the same ticks.
+    assert f1.pos.x == 4.0f32
+    assert h.pos.x == 2.0f32
+}

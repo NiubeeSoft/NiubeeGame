@@ -122,6 +122,10 @@ pub fn cb_ground_query(w: CbWorld, x: f32, z: f32, from_y: f32, snap: f32) -> Op
     pub air_ticks: u64 = 0u64
     /// Game-set jump request, consumed by char_step (round 91).
     pub want_jump: bool = false
+    /// Air control scale (round 97): wish-displacement multiplier while
+    /// airborne (previous tick's grounded state); 1.0 keeps legacy full
+    /// mid-air control, 0 disables mid-air steering entirely.
+    pub air_control: f32 = 1.0f32
 }
 
 pub fn char_new(x: f32, y: f32, z: f32, half: f32, height: f32) -> CharBody {
@@ -186,8 +190,11 @@ pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32
     cb.vel.y = cb.vel.y + gravity * dt
     // Horizontal probe + move, axis-separated for wall sliding.
     let max_tan = std.f32.tan(max_slope_rad)
-    let dx = wish.x * dt
-    let dz = wish.z * dt
+    // Air control (round 97): wish displacement scales with air_control while
+    // airborne; grounded steps keep full control regardless of the field.
+    let ac = if cb.grounded { 1.0f32 } else { cb.air_control }
+    let dx = wish.x * dt * ac
+    let dz = wish.z * dt * ac
     if dx != 0.0f32 {
         let nx = cb.pos.x + dx
         let blocked = cb.grounded && cb_steep_ahead(w, cb, nx, cb.pos.z, max_tan, dx)
