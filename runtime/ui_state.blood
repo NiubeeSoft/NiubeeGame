@@ -30,10 +30,15 @@ pub struct UiState {
     /// Control whose scrollbar track is being dragged (old round 234): set by
     /// uist_scrollbar_grab, cleared by uist_release; 0 keeps legacy behavior.
     pub sb_grab: u64 = 0
+    /// Tooltip dwell bookkeeping (old round 263): hovered id seen last tick,
+    /// accumulated dwell seconds and the currently revealed tooltip id.
+    pub tip_last: u64 = 0
+    pub tip_dwell: f32 = 0.0f32
+    pub tip_shown: u64 = 0
 }
 
 pub fn uist_new() -> UiState {
-    UiState { hovered: 0u64, focused: 0u64, scope: 0u64, focus_kb: false, focus_vis: false, pressed: 0u64, sb_grab: 0u64 }
+    UiState { hovered: 0u64, focused: 0u64, scope: 0u64, focus_kb: false, focus_vis: false, pressed: 0u64, sb_grab: 0u64, tip_last: 0u64, tip_dwell: 0.0f32, tip_shown: 0u64 }
 }
 
 /// Set (or clear, with 0) the focus scope root (round 74).
@@ -267,6 +272,31 @@ pub fn uist_scrollbar_grab(mut w: UiWorld, mut st: UiState, px: f32, py: f32) ->
         i = i + 1u64
     }
     return 0u64
+}
+
+/// Tooltip reveal tick (old round 263): accumulate hover dwell on the hovered
+/// control and return its id once the dwell passes UI_TIP_DELAY and the
+/// control carries tooltip text; moving to another control resets the dwell.
+/// Returns 0 while nothing is revealed.
+pub fn uist_tooltip_tick(w: UiWorld, mut st: UiState, dt: f32) -> u64 {
+    if st.hovered != st.tip_last {
+        st.tip_last = st.hovered
+        st.tip_dwell = 0.0f32
+        st.tip_shown = 0u64
+    }
+    if st.hovered == 0u64 { return 0u64 }
+    st.tip_dwell = st.tip_dwell + dt
+    if st.tip_dwell >= UI_TIP_DELAY {
+        let i = 0u64
+        while i < w.controls.len() {
+            if w.controls[i].id == st.hovered {
+                if i < w.tips.len() && w.tips[i] != "" { st.tip_shown = st.hovered }
+                return st.tip_shown
+            }
+            i = i + 1u64
+        }
+    }
+    return st.tip_shown
 }
 
 /// Continue an active scrollbar drag (old round 234): while a grab is
