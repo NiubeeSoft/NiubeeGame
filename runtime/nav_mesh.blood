@@ -22,12 +22,120 @@ pub const NM_MAX_VERTS: u64 = 8u64
     pub connections: u64
 }
 
+/// Weighted connection record (round 73): traversal cost between two polygon
+/// ids. Absent records mean unit cost (nm_connect semantics preserved).
+@derive(Copy) pub struct NmWeight {
+    pub a: u64
+    pub b: u64
+    pub cost: f32
+}
+
 pub struct NavMesh {
     pub polys: Vec<NavPoly>
+    pub weights: Vec<NmWeight>
 }
 
 pub fn nm_new() -> NavMesh {
-    NavMesh { polys: Vec.new<NavPoly>() }
+    NavMesh { polys: Vec.new<NavPoly>(), weights: Vec.new<NmWeight>() }
+}
+
+/// Connect two polygons with an explicit traversal cost (round 73). Refused on
+/// unknown ids or self-links; re-connecting replaces the existing weight.
+pub fn nm_connect_cost(mut m: NavMesh, a: u64, b: u64, cost: f32) -> bool {
+    if a >= m.polys.len() || b >= m.polys.len() { return false }
+    if a == b { return false }
+    if cost <= 0.0f32 { return false }
+    // Ensure the bitmask connection exists so traversal sees the edge.
+    let ba = 1u64 << a
+    let bb = 1u64 << b
+    m.polys[a].connections = m.polys[a].connections | bb
+    m.polys[b].connections = m.polys[b].connections | ba
+    let i = 0u64
+    while i < m.weights.len() {
+        if (m.weights[i].a == a && m.weights[i].b == b) || (m.weights[i].a == b && m.weights[i].b == a) {
+            m.weights[i].cost = cost
+            return true
+        }
+        i = i + 1u64
+    }
+    m.weights.push(NmWeight { a: a, b: b, cost: cost })
+    return true
+}
+
+fn nm_edge_cost(m: NavMesh, a: u64, b: u64) -> f32 {
+    let i = 0u64
+    while i < m.weights.len() {
+        if (m.weights[i].a == a && m.weights[i].b == b) || (m.weights[i].a == b && m.weights[i].b == a) {
+            return m.weights[i].cost
+        }
+        i = i + 1u64
+    }
+    return 1.0f32
+}
+
+/// Weighted shortest path over connections (Dijkstra, dense O(n^2) - meshes
+/// are small). Ties break toward the lower polygon id, keeping it deterministic.
+/// Returns the polygon sequence inclusive of endpoints, or empty when
+/// unreachable. Unit-cost graphs reproduce the BFS path shape.
+pub fn nm_dijkstra(m: NavMesh, from: u64, to: u64) -> Vec<u64> {
+    let path = Vec.new<u64>()
+    let n = m.polys.len()
+    if from >= n || to >= n { return path }
+    if from == to {
+        path.push(from)
+        return path
+    }
+    let dist = Vec.filled<f32>(n, 1.0e30f32)
+    let done = Vec.filled<bool>(n, false)
+    let prev = Vec.filled<u64>(n, 0xFFFFFFFFFFFFFFFFu64)
+    dist[from] = 0.0f32
+    let iter = 0u64
+    while iter < n {
+        // Pick the unfinished node with the smallest distance (ties: lowest id).
+        let best = 0xFFFFFFFFFFFFFFFFu64
+        let best_d = 1.0e30f32
+        let i = 0u64
+        while i < n {
+            if !done[i] && dist[i] < best_d {
+                best_d = dist[i]
+                best = i
+            }
+            i = i + 1u64
+        }
+        if best == 0xFFFFFFFFFFFFFFFFu64 { break }
+        if best == to { break }
+        done[best] = true
+        // Relax neighbors present in the bitmask or weight table.
+        let mask = m.polys[best].connections
+        let j = 0u64
+        while j < n {
+            if j != best && (mask & (1u64 << j)) != 0u64 {
+                let c = nm_edge_cost(m, best, j)
+                let nd = dist[best] + c
+                if nd < dist[j] {
+                    dist[j] = nd
+                    prev[j] = best
+                }
+            }
+            j = j + 1u64
+        }
+    }
+    if dist[to] >= 1.0e30f32 { return path }
+    // Reconstruct backwards then reverse.
+    let rev = Vec.new<u64>()
+    let cur = to
+    while cur != from {
+        rev.push(cur)
+        cur = prev[cur]
+        if cur == 0xFFFFFFFFFFFFFFFFu64 { return path }
+    }
+    rev.push(from)
+    let i = rev.len()
+    while i > 0u64 {
+        path.push(rev[i - 1u64])
+        i = i - 1u64
+    }
+    return path
 }
 
 /// Add a polygon (id = insertion index). Refused on capacity or bad vertex count.

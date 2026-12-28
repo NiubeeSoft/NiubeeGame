@@ -88,3 +88,72 @@ test "nav mesh: guards and determinism" {
     let pb = nm_bfs_path(m, 0u64, 0u64)
     assert pa.len() == pb.len() && pa[0] == pb[0]
 }
+
+test "nav mesh dijkstra: weighted path prefers the cheap detour" {
+    let m = nm_new()
+    let i = 0u64
+    while i < 4u64 {
+        let (xs, zs) = nm_square(i.to_f32() * 10.0f32, 0.0f32, 2.0f32)
+        assert nm_expect(nm_add_poly(mut m, xs, zs, 4u64), i)
+        i = i + 1u64
+    }
+    // Direct 0->3 expensive; detour 0->1->2->3 cheap.
+    assert nm_connect_cost(mut m, 0u64, 3u64, 100.0f32)
+    assert nm_connect_cost(mut m, 0u64, 1u64, 1.0f32)
+    assert nm_connect_cost(mut m, 1u64, 2u64, 1.0f32)
+    assert nm_connect_cost(mut m, 2u64, 3u64, 1.0f32)
+    let p = nm_dijkstra(m, 0u64, 3u64)
+    assert p.len() == 4u64
+    assert p[0] == 0u64 && p[1] == 1u64 && p[2] == 2u64 && p[3] == 3u64
+}
+
+test "nav mesh dijkstra: unreachable and unit-cost equivalence" {
+    let m = nm_new()
+    let (xa, za) = nm_square(0.0f32, 0.0f32, 2.0f32)
+    let (xb, zb) = nm_square(10.0f32, 0.0f32, 2.0f32)
+    assert nm_add_poly(mut m, xa, za, 4u64) is .Some(0u64)
+    assert nm_add_poly(mut m, xb, zb, 4u64) is .Some(1u64)
+    // No connection at all: unreachable.
+    assert nm_dijkstra(m, 0u64, 1u64).len() == 0u64
+    // Unit-cost connect reproduces the BFS shape.
+    assert nm_connect(mut m, 0u64, 1u64)
+    let p = nm_dijkstra(m, 0u64, 1u64)
+    assert p.len() == 2u64 && p[0] == 0u64 && p[1] == 1u64
+    // Guards.
+    assert !nm_connect_cost(mut m, 0u64, 0u64, 1.0f32)
+    assert !nm_connect_cost(mut m, 0u64, 9u64, 1.0f32)
+    assert !nm_connect_cost(mut m, 0u64, 1u64, 0.0f32)
+}
+
+fn nmd_build_demo() -> NavMesh {
+        let m = nm_new()
+        let i = 0u64
+        while i < 5u64 {
+            let (xs, zs) = nm_square(i.to_f32() * 8.0f32, 0.0f32, 2.0f32)
+            assert nm_expect(nm_add_poly(mut m, xs, zs, 4u64), i)
+            i = i + 1u64
+        }
+        assert nm_connect(mut m, 0u64, 1u64)
+        assert nm_connect(mut m, 1u64, 2u64)
+        assert nm_connect(mut m, 2u64, 3u64)
+        assert nm_connect(mut m, 3u64, 4u64)
+        assert nm_connect(mut m, 0u64, 4u64)
+    assert nm_connect_cost(mut m, 0u64, 4u64, 9.0f32)
+    return m
+}
+
+test "nav mesh dijkstra: deterministic across identical meshes" {
+    let a = nmd_build_demo()
+    let b = nmd_build_demo()
+    let pa = nm_dijkstra(a, 0u64, 4u64)
+    let pb = nm_dijkstra(b, 0u64, 4u64)
+    assert pa.len() == pb.len()
+    let i = 0u64
+    while i < pa.len() {
+        assert pa[i] == pb[i]
+        i = i + 1u64
+    }
+    // Cheap direct edge wins over the 4-hop detour (4x1.0 vs 9.0? detour=4 < 9!)
+    // -> detour should win here; assert the cheaper total explicitly.
+    assert pa.len() == 5u64
+}
