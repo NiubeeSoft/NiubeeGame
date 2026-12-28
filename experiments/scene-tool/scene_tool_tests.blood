@@ -1,0 +1,31 @@
+namespace scene.tool
+
+test "scene tool: report distinguishes clean from diagnosed" {
+    let d = niubee.runtime.si_doc_new()
+    assert st_add_node(mut d, "root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let rep_clean = st_report(d)
+    assert rep_clean == "clean\n"
+    // Dangling parent node -> diagnostic line.
+    let bad = niubee.runtime.SiNode { name: "orphan", parent: "ghost", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    d.nodes.push(bad)
+    let rep_bad = st_report(d)
+    assert rep_bad.contains("dangling-parent")
+}
+
+test "scene tool: setprop and addnode guards" {
+    let d = niubee.runtime.si_doc_new()
+    assert st_add_node(mut d, "a".clone(), "_".clone(), 1.0f32, 2.0f32, 3.0f32)
+    // Duplicate name refused.
+    assert !st_add_node(mut d, "a".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    // Missing parent refused.
+    assert !st_add_node(mut d, "b".clone(), "nope".clone(), 0.0f32, 0.0f32, 0.0f32)
+    // Child under existing parent accepted.
+    assert st_add_node(mut d, "b".clone(), "a".clone(), 0.0f32, 0.0f32, 0.0f32)
+    // Property edit on valid node, bad index refused.
+    assert st_set_prop(mut d, 0u64, "speed".clone(), 4.0f32)
+    assert !st_set_prop(mut d, 9u64, "x".clone(), 1.0f32)
+    let v = niubee.runtime.si_get_prop(d, 0u64, "speed")
+    if v is .Some(x) { assert x == 4.0f32 } else { assert false }
+    // Still validates clean after edits.
+    assert niubee.runtime.si_validate(d).len() == 0u64
+}

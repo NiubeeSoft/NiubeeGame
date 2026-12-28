@@ -493,6 +493,23 @@ jobs:
             exit 1
           fi
 
+      - name: Scene editor tool smoke (round 43)
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood build scene.tool.main --dev -o /tmp/scene-tool
+          cp experiments/scene-tool/fixture.json /tmp/fx.json
+          # The fixture is v2-era JSON: the tool must migrate it, report clean,
+          # accept a property edit, persist it, and reject a bad parent.
+          info=$(/tmp/scene-tool /tmp/fx.json info)
+          echo "$info"
+          case "$info" in *"nodes=2 props=0 version=3"*"clean"*) ;; *) echo "::error::scene-tool info mismatch: $info"; exit 1;; esac
+          /tmp/scene-tool /tmp/fx.json setprop 1 speed 4.5 >/dev/null || { echo "::error::setprop failed"; exit 1; }
+          /tmp/scene-tool /tmp/fx.json validate || { echo "::error::validate failed after edit"; exit 1; }
+          after=$(/tmp/scene-tool /tmp/fx.json info)
+          case "$after" in *"props=1"*) ;; *) echo "::error::edit not persisted: $after"; exit 1;; esac
+          if /tmp/scene-tool /tmp/fx.json addnode x nope 0 0 0; then echo "::error::bad parent accepted"; exit 1; fi
+          echo "scene-tool smoke OK"
+
   android-spike:
     name: android spike (NDK compile+link)
     runs-on: ubuntu-latest

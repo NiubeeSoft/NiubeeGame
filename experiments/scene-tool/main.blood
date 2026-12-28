@@ -1,0 +1,114 @@
+namespace scene.tool
+
+// Scene editor prototype (round 43): a command-line tool over the runtime's
+// scene-document layers - migrated load (round 39), property panel data and
+// diagnostics (round 38), validated save. The editing logic lives in pure
+// functions over SceneDoc so it is unit-testable without touching the disk;
+// main() only wires argv, files and printing.
+//
+// Usage:
+//   scene-tool <file> info
+//   scene-tool <file> validate
+//   scene-tool <file> setprop <node_idx> <key> <value>
+//   scene-tool <file> addnode <name> <parent_name|_-> <px> <py> <pz>
+
+/// One-line-per-diagnostic report; empty document reports clean.
+pub fn st_report(d: niubee.runtime.SceneDoc) -> str {
+    let diags = niubee.runtime.si_validate(d)
+    if diags.len() == 0u64 {
+        return "clean\n"
+    }
+    let out = ""
+    let i = 0u64
+    while i < diags.len() {
+        let code = if diags[i].code == 0u64 { "dangling-parent" } else { if diags[i].code == 1u64 { "duplicate-name" } else { if diags[i].code == 2u64 { "bad-mesh" } else { "bad-prop-ref" } } }
+        out.push(code)
+        out.push(" node=")
+        std.text.push_u64(mut out, diags[i].node)
+        out.push("\n")
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Apply a property edit; returns false when the node index is invalid.
+pub fn st_set_prop(mut d: niubee.runtime.SceneDoc, node: u64, move key: str, value: f32) -> bool {
+    return niubee.runtime.si_set_prop(mut d, node, key, value)
+}
+
+/// Append a node under an existing parent name ("_" = root); returns false on
+/// duplicate name, missing parent or capacity.
+pub fn st_add_node(mut d: niubee.runtime.SceneDoc, move name: str, move parent: str, px: f32, py: f32, pz: f32) -> bool {
+    let i = 0u64
+    while i < d.nodes.len() {
+        if d.nodes[i].name == name { return false }
+        i = i + 1u64
+    }
+    if parent != "_" {
+        let found = false
+        let j = 0u64
+        while j < d.nodes.len() {
+            if d.nodes[j].name == parent { found = true }
+            j = j + 1u64
+        }
+        if !found { return false }
+    }
+    let n = niubee.runtime.SiNode { name: name, parent: if parent == "_" { "" } else { parent }, px: px, py: py, pz: pz, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    d.nodes.push(n)
+    return true
+}
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    // std.os.args() excludes argv[0]: args[0] is the scene file.
+    let args = std.os.args()
+    if args.len() < 2u64 {
+        say("usage: scene-tool <file> info|validate|setprop|addnode ...\n")?
+        return 1u8
+    }
+    let path = args[0]
+    let cmd = args[1]
+    let text = std.sys.Fs.read_text(path)?
+    let d_opt = niubee.runtime.si_load_migrated(text)
+    if d_opt is .None {
+        say("error: unparseable scene document\n")?
+        return 1u8
+    }
+    let d = niubee.runtime.si_doc_new()
+    if d_opt is .Some(v) { d = v }
+    if cmd == "info" {
+        say("nodes=${d.nodes.len()} props=${d.props.len()} version=${d.version}\n")?
+        say(st_report(d)) ?
+        return 0u8
+    }
+    if cmd == "validate" {
+        say(st_report(d))?
+        let diags = niubee.runtime.si_validate(d)
+        return if diags.len() == 0u64 { 0u8 } else { 1u8 }
+    }
+    if cmd == "setprop" {
+        if args.len() < 5u64 { say("usage: setprop <node_idx> <key> <value>\n")?; return 1u8 }
+        let idx = std.num.parse_u64(args[2])?
+        let val = std.num.parse_f64(args[4])?.to_f32()
+        if !st_set_prop(mut d, idx, args[3].clone(), val) { say("error: bad node index\n")?; return 1u8 }
+        std.sys.Fs.write(path, std.bytes.of_str(niubee.runtime.si_save(d)))?
+        say("ok setprop node=${idx} key=${args[3]} value=${val}\n")?
+        return 0u8
+    }
+    if cmd == "addnode" {
+        if args.len() < 7u64 { say("usage: addnode <name> <parent|_-> <px> <py> <pz>\n")?; return 1u8 }
+        if !st_add_node(mut d, args[2].clone(), args[3].clone(), std.num.parse_f64(args[4])?.to_f32(), std.num.parse_f64(args[5])?.to_f32(), std.num.parse_f64(args[6])?.to_f32()) {
+            say("error: cannot add node (duplicate/missing parent/capacity)\n")?
+            return 1u8
+        }
+        std.sys.Fs.write(path, std.bytes.of_str(niubee.runtime.si_save(d)))?
+        say("ok addnode ${args[2]}\n")?
+        return 0u8
+    }
+    say("error: unknown command\n")?
+    1u8
+}
