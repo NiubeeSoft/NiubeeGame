@@ -114,6 +114,14 @@ pub fn cb_ground_query(w: CbWorld, x: f32, z: f32, from_y: f32, snap: f32) -> Op
     /// sliding only engages when the ground gradient magnitude exceeds it.
     /// 0 = slide on any slope (legacy round-83 behavior).
     pub slide_threshold: f32 = 0.0f32
+    /// Jump impulse velocity (round 91); 0 disables jumping (legacy behavior).
+    pub jump_velocity: f32 = 0.0f32
+    /// Coyote-time grace in ticks after leaving ground (round 91); 0 = strict.
+    pub coyote_ticks: u64 = 0u64
+    /// Ticks spent airborne since last ground contact (internal bookkeeping).
+    pub air_ticks: u64 = 0u64
+    /// Game-set jump request, consumed by char_step (round 91).
+    pub want_jump: bool = false
 }
 
 pub fn char_new(x: f32, y: f32, z: f32, half: f32, height: f32) -> CharBody {
@@ -163,6 +171,17 @@ pub fn cb_ground_gradient(w: CbWorld, x: f32, z: f32, from_y: f32) -> (f32, f32)
 ///      (landing, ramp ascent) - jumping upward never snaps.
 /// Returns nothing; state lives in the body. `max_slope_rad` gates climbing.
 pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32, max_slope_rad: f32, snap: f32) {
+    // Jump impulse applies before gravity integration (round 91): grounded or
+    // within coyote grace consumes the request; the request is always cleared.
+    if cb.want_jump {
+        let can = cb.grounded || cb.air_ticks <= cb.coyote_ticks
+        if can && cb.jump_velocity > 0.0f32 {
+            cb.vel.y = cb.jump_velocity
+            // Consume the grace window so one jump per leave-ground.
+            cb.air_ticks = cb.coyote_ticks + 1u64
+        }
+        cb.want_jump = false
+    }
     // Vertical integration first (velocity drives the snap decision).
     cb.vel.y = cb.vel.y + gravity * dt
     // Horizontal probe + move, axis-separated for wall sliding.
@@ -228,7 +247,14 @@ pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32
         // Velocity integrates into position (wish-driven motion unaffected).
         cb.pos.x = cb.pos.x + cb.vel.x * dt
         cb.pos.z = cb.pos.z + cb.vel.z * dt
-    }}
+    }
+    // Airborne bookkeeping for coyote time (round 91).
+    if cb.grounded {
+        cb.air_ticks = 0u64
+    } else {
+        cb.air_ticks = cb.air_ticks + 1u64
+    }
+}
 
 /// True when moving `delta` horizontally from the body's current spot would
 /// require climbing a surface steeper than allowed (used as a wall gate).
