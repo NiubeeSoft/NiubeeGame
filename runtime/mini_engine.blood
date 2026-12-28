@@ -39,6 +39,10 @@ pub struct MiniEngine {
     pub chars: Vec<MeCharState>
     /// Ramp geometry available to character bodies (round 80).
     pub ramps: Vec<Ramp3>
+    /// Pair-separate character bodies after stepping (round 137): intersecting
+    /// pairs revert to their pre-tick positions. False keeps legacy
+    /// interpenetrating multi-character behavior bit-for-bit.
+    pub separate_bodies: bool = false
 }
 
 pub struct MeReport {
@@ -183,9 +187,11 @@ pub fn me_frame(mut e: MiniEngine, real_dt: f32) -> MeReport {
             cb_add_ramp(mut cw, e.ramps[ri])
             ri = ri + 1u64
         }
+        let snap = Vec.new<Vec3>()
         let ci = 0u64
         while ci < e.chars.len() {
             let st = e.chars[ci]
+            snap.push(st.pos)
             let cb = char_new(st.pos.x, st.pos.y, st.pos.z, st.half, st.height)
             cb.vel = st.vel
             char_step(cw, mut cb, st.wish, e.gravity.y, dt, 0.7853981f32, 0.3f32)
@@ -194,6 +200,24 @@ pub fn me_frame(mut e: MiniEngine, real_dt: f32) -> MeReport {
             e.chars[ci].grounded = cb.grounded
             e.chars[ci].on_slope = cb.on_slope
             ci = ci + 1u64
+        }
+        // Pair separation (round 137): intersecting character pairs revert to
+        // their pre-tick snapshot so multi-body sims stay non-penetrating.
+        if e.separate_bodies {
+            let pi = 0u64
+            while pi < e.chars.len() {
+                let pj = pi + 1u64
+                while pj < e.chars.len() {
+                    let ba = char_new(e.chars[pi].pos.x, e.chars[pi].pos.y, e.chars[pi].pos.z, e.chars[pi].half, e.chars[pi].height)
+                    let bb = char_new(e.chars[pj].pos.x, e.chars[pj].pos.y, e.chars[pj].pos.z, e.chars[pj].half, e.chars[pj].height)
+                    if cb_boxes_hit(ba, bb) {
+                        e.chars[pi].pos = snap[pi]
+                        e.chars[pj].pos = snap[pj]
+                    }
+                    pj = pj + 1u64
+                }
+                pi = pi + 1u64
+            }
         }
         i = i + 1u64
     }
