@@ -205,6 +205,13 @@ fn st_run_cmd(path: str, jpath: str, mut d: niubee.runtime.SceneDoc, mut st: niu
         let span_u = (span + 8.0f32).to_i64().to_u64()
         let fb = niubee.runtime.fb_new(span_u, span_u)
         niubee.runtime.fb_clear(mut fb, 16u8, 16u8, 24u8)
+        // Optional tilemap overlay (round 169): solid cells painted as gray
+        // blocks beneath the UI layer.
+        if args.len() >= 8 + off {
+            let ttext = std.sys.Fs.read_text(args[7 + off])?
+            let tm_opt = niubee.runtime.tilemap_from_json(ttext)
+            if tm_opt is .Some(tm) { st_paint_tiles(mut fb, tm, 8u64) }
+        }
         let _painted = niubee.runtime.ui_render_frame(mut fb, w, theme, st, hpx, hpy)
         let bmp = niubee.runtime.fb_to_bmp(fb)
         std.sys.Fs.write(out_path, bmp)?
@@ -230,6 +237,25 @@ fn st_run_cmd(path: str, jpath: str, mut d: niubee.runtime.SceneDoc, mut st: niu
     1u8
 }
 
+
+/// Paint solid tilemap cells as gray blocks over the framebuffer (round 169
+/// preview overlay). Flat two-level pixel loop keeps the resolver's nesting
+/// budget free; cell size in pixels is a parameter.
+fn st_paint_tiles(mut fb: niubee.runtime.Framebuffer, tm: niubee.runtime.Tilemap, cell: u64) {
+    let py = 0u64
+    while py < tm.h * cell {
+        let px = 0u64
+        while px < tm.w * cell {
+            let tx = px / cell
+            let ty = py / cell
+            if niubee.runtime.tile_is_solid(niubee.runtime.tilemap_get(tm, tx, ty)) {
+                niubee.runtime.fb_set_pixel(mut fb, px, py, 120u8, 120u8, 120u8)
+            }
+            px = px + 1u64
+        }
+        py = py + 1u64
+    }
+}
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, std.Overflow } {
     // std.os.args() excludes argv[0]: args[0] is the scene file.
