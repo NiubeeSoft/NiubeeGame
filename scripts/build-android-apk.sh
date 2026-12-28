@@ -46,9 +46,10 @@ mkdir -p "$TMP/lib/arm64-v8a"
 cp "$V/lib/libwgpu_native.so" "$TMP/lib/arm64-v8a/"
 
 # 2) java -> dex
-mkdir -p "$TMP/classes"
+mkdir -p "$TMP/classes" "$TMP/dexout"
 javac -source 8 -target 8 -classpath "$PLATFORM" -d "$TMP/classes" "$APP/java/niubee/smoke/MainActivity.java"
-"$BT/d8" --release --lib "$PLATFORM" --output "$TMP/classes.dex" \
+# d8's --output takes a DIRECTORY (it writes classes.dex inside it).
+"$BT/d8" --release --lib "$PLATFORM" --output "$TMP/dexout" \
     "$TMP/classes/niubee/smoke/MainActivity.class"
 
 # 3) manifest -> apk skeleton (no resources referenced)
@@ -56,6 +57,7 @@ javac -source 8 -target 8 -classpath "$PLATFORM" -d "$TMP/classes" "$APP/java/ni
 
 # 4) assemble
 cd "$TMP"
+cp "$TMP/dexout/classes.dex" "$TMP/classes.dex"
 zip -q base.apk classes.dex
 zip -qr base.apk lib
 
