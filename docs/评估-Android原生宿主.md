@@ -27,7 +27,7 @@
 |------|------|------|------|
 | MA0 | 事实核查 + 共享触摸映射 | 单测（225/225） | ✅ 本轮 |
 | MA1 | **spike 门**：android_host.c 骨架（JNI glue + ANativeWindow surface）；验证 Blood native 产物能否被 NDK clang 交叉编译并链接 wgpu-android 库 | 本地 NDK 实链 + CI 回归 job | ✅ **GO**（见 §4.1） |
-| MA2 | 模拟器冒烟：真 ANativeWindow 走窗口路径渲染一帧 | reactivecircus/android-emulator-runner（SwiftShader 软件 Vulkan，同 lavapipe 故事）+ adb screencap 像素断言；标记 experimental（模拟器抖动风险） | 待做 |
+| MA2 | JNI glue + 签名 APK（无 Gradle 管线） | CI job `android-apk` 产出签名 APK artifact（已验证结构：dex magic、jniLibs 双 .so、签名块）；**模拟器冒烟改判为不可行**（GH runner 无 KVM + arm64/x86 镜像错配），真机冒烟由用户手机执行（见 §4.2） | ✅ |
 | MA3 | 输入 + 生命周期 | 模拟器注入 MotionEvent → 断言 pad 状态日志 | 待做 |
 | MA4 | 音频（AAudio） | best-effort（模拟器音频验证弱） | 待做 |
 | MA5 | 打包 + 签名产物 + 版本同步 | CI artifact + 模拟器安装冒烟 | 待做 |
@@ -47,6 +47,13 @@ spike 结论写入本文档后再决定是否继续。
 修正本文档原假设的两个事实：
 - **Blood 原生支持 android target**（需 ANDROID_NDK_HOME；原文档写"无 android 目标"不准确）；但 `--emit staticlib` 对 android 不提供，且包 FFI schema 无 android 键（check 拒绝）→ 故走 IR + 手动链接，**打包集成缺口归 MA2**（扩 blood schema 或沿用本脚本）；
 - Bionic 无独立 pthread 库：链接旗标为 `-lwgpu_native -ldl -lvulkan -lm`（无 -lpthread）。
+
+### 4.2 MA2 真机冒烟指令（用户手机执行）
+
+1. 取包：最新 CI run 的 `niubee-smoke-apk` artifact（或本地 `ANDROID_NDK_HOME=... ANDROID_HOME=... sh scripts/build-android-apk.sh`，需 NDK r27+ 与 SDK build-tools;34 + platforms;android-34）；
+2. 手机开 USB 调试后 `adb install niubee-smoke.apk`（或直接侧载）；**需 arm64 设备**；
+3. 启动 "Niubee Smoke"：预期黑底上三个彩色矩形（粉/蓝/绿图集瓦片）+ 中部暖色加性光晕；
+4. `adb logcat -s niubee-smoke` 应见 `nativeInit rc=0 size=...` 与 `smoke loop finished`；rc≠0 或黑屏即宿主 surface 路径有问题，回报日志。
 
 ## 5. 风险登记
 
