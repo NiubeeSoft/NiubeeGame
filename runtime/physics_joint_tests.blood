@@ -1,0 +1,85 @@
+namespace niubee.runtime
+
+fn pj_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn pj_world() -> PhyWorld {
+    let w = phy_world_new()
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+    assert phy_add_body(mut w, 2u64, v3(6.0f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+    return w
+}
+
+test "joints: distance joint converges toward rest length" {
+    let w = pj_world()
+    let js = pj_new()
+    assert pj_add(mut js, PhyJoint { kind: PJ_DISTANCE, a: 1u64, b: 2u64, rest_length: 2.0f32, stiffness: 1.0f32, hinge_axis: v3(0.0f32, 1.0f32, 0.0f32), hinge_limit: 0.0f32 })
+    // Several passes converge: each pass halves the gap.
+    let i = 0u64
+    while i < 10u64 {
+        pj_apply(mut w, js)
+        i = i + 1u64
+    }
+    let dx = w.bodies[1].pos.x - w.bodies[0].pos.x
+    let dist = std.f32.sqrt(dx * dx)
+    assert pj_close(dist, 2.0f32, 1.0e-3)
+    // Separating velocity was removed.
+    assert w.bodies[1].vel.x <= 0.0f32 || w.bodies[0].vel.x >= 0.0f32
+}
+
+test "joints: zero stiffness changes nothing" {
+    let w = pj_world()
+    let js = pj_new()
+    assert pj_add(mut js, PhyJoint { kind: PJ_DISTANCE, a: 1u64, b: 2u64, rest_length: 2.0f32, stiffness: 0.0f32, hinge_axis: v3(0.0f32, 1.0f32, 0.0f32), hinge_limit: 0.0f32 })
+    let before_x = w.bodies[1].pos.x
+    pj_apply(mut w, js)
+    assert w.bodies[1].pos.x == before_x
+}
+
+test "joints: hinge clamps swing angle to the limit" {
+    let w = phy_world_new()
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+    // Offset far off-axis (90 degrees from the Y hinge axis).
+    assert phy_add_body(mut w, 2u64, v3(4.0f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+    let js = pj_new()
+    let limit = 0.5f32
+    assert pj_add(mut js, PhyJoint { kind: PJ_HINGE, a: 1u64, b: 2u64, rest_length: 0.0f32, stiffness: 0.0f32, hinge_axis: v3(0.0f32, 1.0f32, 0.0f32), hinge_limit: limit })
+    let applied = pj_apply(mut w, js)
+    assert applied == 1u64
+    // Recompute the swing angle: must equal the limit now.
+    let dx = w.bodies[1].pos.x - w.bodies[0].pos.x
+    let dy = w.bodies[1].pos.y - w.bodies[0].pos.y
+    let dz = w.bodies[1].pos.z - w.bodies[0].pos.z
+    let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let cos_a = dy / dist
+    let angle = std.f32.acos(cos_a)
+    assert pj_close(angle, limit, 1.0e-4)
+    assert pj_close(dist, 4.0f32, 1.0e-4)
+}
+
+test "joints: unknown ids skip safely and determinism holds" {
+    let w = pj_world()
+    let js = pj_new()
+    assert pj_add(mut js, PhyJoint { kind: PJ_DISTANCE, a: 1u64, b: 99u64, rest_length: 2.0f32, stiffness: 1.0f32, hinge_axis: v3(0.0f32, 1.0f32, 0.0f32), hinge_limit: 0.0f32 })
+    let applied = pj_apply(mut w, js)
+    assert applied == 0u64
+    // Determinism: identical worlds+joints converge identically.
+    let wa = pj_world()
+    let wb = pj_world()
+    let ja = pj_new()
+    let jb = pj_new()
+    let j1 = PhyJoint { kind: PJ_DISTANCE, a: 1u64, b: 2u64, rest_length: 3.0f32, stiffness: 0.5f32, hinge_axis: v3(0.0f32, 1.0f32, 0.0f32), hinge_limit: 0.0f32 }
+    let j2 = j1
+    assert pj_add(mut ja, j1)
+    assert pj_add(mut jb, j2)
+    let i = 0u64
+    while i < 5u64 {
+        pj_apply(mut wa, ja)
+        pj_apply(mut wb, jb)
+        i = i + 1u64
+    }
+    assert wa.bodies[0].pos.x == wb.bodies[0].pos.x && wa.bodies[1].pos.x == wb.bodies[1].pos.x
+    assert wa.bodies[0].pos.y == wb.bodies[0].pos.y && wa.bodies[1].pos.y == wb.bodies[1].pos.y
+}

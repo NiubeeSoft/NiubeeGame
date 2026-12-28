@@ -1,0 +1,167 @@
+namespace niubee.runtime
+
+// Physics joints (Godot-benchmark round 48): the Joint3D family as deterministic
+// constraints over PhyWorld bodies. A joint records its two body ids plus rest
+// parameters; pj_apply runs ONE Gauss-Seidel relaxation pass per step in
+// insertion order:
+//
+//   DistanceJoint3D  - projects both bodies halfway toward the target
+//                      separation along the connecting axis and removes the
+//                      separating velocity component (stiffness-scaled);
+//   HingeJoint3D     - clamps the offset direction's swing angle around the
+//                      hinge axis to the configured limit.
+//
+// One pass keeps it cheap, jitter-free for gentle setups and - like everything
+// else here - fully deterministic: identical worlds and joints always converge
+// identically. Springs/damping/motors are documented as future layers.
+
+pub const PJ_MAX_JOINTS: u64 = 32u64
+
+pub const PJ_DISTANCE: u64 = 0u64
+pub const PJ_HINGE: u64 = 1u64
+
+@derive(Copy) pub struct PhyJoint {
+    pub kind: u64
+    /// Body ids (resolved against the world at apply time; unknown ids skip).
+    pub a: u64
+    pub b: u64
+    /// Target separation (distance joints).
+    pub rest_length: f32
+    /// Projection factor per pass, 0..1.
+    pub stiffness: f32
+    /// Hinge axis (normalized internally at use).
+    pub hinge_axis: Vec3
+    /// Max swing angle in radians (hinge joints).
+    pub hinge_limit: f32
+}
+
+pub struct JointSet {
+    pub joints: Vec<PhyJoint>
+}
+
+pub fn pj_new() -> JointSet {
+    JointSet { joints: Vec.new<PhyJoint>() }
+}
+
+pub fn pj_add(mut js: JointSet, move j: PhyJoint) -> bool {
+    if js.joints.len() >= PJ_MAX_JOINTS { return false }
+    js.joints.push(j)
+    return true
+}
+
+fn pj_index_of(w: PhyWorld, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < w.bodies.len() {
+        if w.bodies[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// One relaxation pass over all joints. Triggers participate like any body
+/// (joints on triggers are the caller's responsibility). Returns the number of
+/// joints actually applied.
+pub fn pj_apply(mut w: PhyWorld, js: JointSet) -> u64 {
+    let applied = 0u64
+    let i = 0u64
+    while i < js.joints.len() {
+        let j = js.joints[i]
+        let ia = pj_index_of(w, j.a)
+        let ib = pj_index_of(w, j.b)
+        let have_both = false
+        if ia is .Some(_) {
+            if ib is .Some(_) { have_both = true }
+        }
+        if !have_both {
+            i = i + 1u64
+            continue
+        }
+        let ai = 0u64
+        let bi = 0u64
+        if ia is .Some(v) { ai = v }
+        if ib is .Some(v) { bi = v }
+        let pa = w.bodies[ai].pos
+        let pb = w.bodies[bi].pos
+        if j.kind == PJ_DISTANCE {
+            let dx = pb.x - pa.x
+            let dy = pb.y - pa.y
+            let dz = pb.z - pa.z
+            let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            if dist > 1.0e-6f32 && j.rest_length > 0.0f32 {
+                let nx = dx / dist
+                let ny = dy / dist
+                let nz = dz / dist
+                let delta = dist - j.rest_length
+                // Position projection: half each, stiffness-scaled.
+                let push = delta * j.stiffness * 0.5f32
+                w.bodies[ai].pos.x = pa.x + nx * push
+                w.bodies[ai].pos.y = pa.y + ny * push
+                w.bodies[ai].pos.z = pa.z + nz * push
+                w.bodies[bi].pos.x = pb.x - nx * push
+                w.bodies[bi].pos.y = pb.y - ny * push
+                w.bodies[bi].pos.z = pb.z - nz * push
+                // Remove the separating velocity component along the axis.
+                let rvx = w.bodies[bi].vel.x - w.bodies[ai].vel.x
+                let rvy = w.bodies[bi].vel.y - w.bodies[ai].vel.y
+                let rvz = w.bodies[bi].vel.z - w.bodies[ai].vel.z
+                let along = rvx * nx + rvy * ny + rvz * nz
+                if (delta > 0.0f32 && along > 0.0f32) || (delta < 0.0f32 && along < 0.0f32) {
+                    let corr = along * j.stiffness * 0.5f32
+                    w.bodies[ai].vel.x = w.bodies[ai].vel.x + nx * corr
+                    w.bodies[ai].vel.y = w.bodies[ai].vel.y + ny * corr
+                    w.bodies[ai].vel.z = w.bodies[ai].vel.z + nz * corr
+                    w.bodies[bi].vel.x = w.bodies[bi].vel.x - nx * corr
+                    w.bodies[bi].vel.y = w.bodies[bi].vel.y - ny * corr
+                    w.bodies[bi].vel.z = w.bodies[bi].vel.z - nz * corr
+                }
+                applied = applied + 1u64
+            }
+        } else if j.kind == PJ_HINGE {
+            // Clamp the swing angle of the offset direction around the axis.
+            let ax = j.hinge_axis
+            let al = std.f32.sqrt(ax.x * ax.x + ax.y * ax.y + ax.z * ax.z)
+            if al > 1.0e-6f32 {
+                let ux = ax.x / al
+                let uy = ax.y / al
+                let uz = ax.z / al
+                let dx = pb.x - pa.x
+                let dy = pb.y - pa.y
+                let dz = pb.z - pa.z
+                let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+                if dist > 1.0e-6f32 {
+                    let dnx = dx / dist
+                    let dny = dy / dist
+                    let dnz = dz / dist
+                    let dot = dnx * ux + dny * uy + dnz * uz
+                    let cos_a = if dot < -1.0f32 { -1.0f32 } else { if dot > 1.0f32 { 1.0f32 } else { dot } }
+                    let angle = std.f32.acos(cos_a)
+                    if angle > j.hinge_limit {
+                        // Perpendicular component of the direction.
+                        let px = dnx - ux * dot
+                        let py = dny - uy * dot
+                        let pz = dnz - uz * dot
+                        let pl = std.f32.sqrt(px * px + py * py + pz * pz)
+                        if pl > 1.0e-6f32 {
+                            let qx = px / pl
+                            let qy = py / pl
+                            let qz = pz / pl
+                            let ca = std.f32.cos(j.hinge_limit)
+                            let sa = std.f32.sin(j.hinge_limit)
+                            // q already carries the swing side; reconstruct
+                            // the clamped direction as axis*cos + perp*sin.
+                            let nx2 = ux * ca + qx * sa
+                            let ny2 = uy * ca + qy * sa
+                            let nz2 = uz * ca + qz * sa
+                            w.bodies[bi].pos.x = pa.x + nx2 * dist
+                            w.bodies[bi].pos.y = pa.y + ny2 * dist
+                            w.bodies[bi].pos.z = pa.z + nz2 * dist
+                            applied = applied + 1u64
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    return applied
+}
