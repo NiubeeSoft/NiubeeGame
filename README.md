@@ -21,7 +21,7 @@ Pronounced /ˈnjuː.biː/ — a pun on Chinese slang "牛逼" ("badass"). The be
 ## What's in the box
 
 A complete game core — 2D platformer plus 2.5D/3D layers — every piece deterministic
-and tested (**501 tests**: unit, integration, and **property-based fuzz tests** driving the
+and tested (**505 tests**: unit, integration, and **property-based fuzz tests** driving the
 simulation, flow-field pathfinding and 3D math with random inputs/seeds, asserting invariants
 like orb conservation, finite state, shortest-path optimality and bit-identical replays):
 
@@ -66,14 +66,15 @@ tests, and whole pipelines are asserted reproducible across dual worlds.
 | Time & input | `time`, `input_actions`, `input_map`, `input_events`, `gamepad_profile` | Time, Input.GetAxis, Input Map, InputEvent queue, deadzone/sensitivity profiles |
 | Scene graph | `node_tree`, `packed_scene`, `scene_instantiate` | Node tree, PackedScene, instantiate() |
 | Behavior | `lifecycle`, `signal_bus`, `engine_extras`, `anim_state_machine`, `anim_player`, `tween`, `editor_undo` | _ready/_process, Signals, Groups/call_deferred/Timer, AnimationStateMachine, AnimationPlayer, numeric Tween kernel with four ease curves driven by the engine loop, editor undo/redo journal |
-| Physics | `physics_comp`, `collide3d`, `nav_agent`, `character_body`, `physics_joint`, `nav_mesh` | RigidBody3D/CollisionShape3D/Area3D, PhysicsDirectSpaceState queries, NavigationAgent3D, CharacterBody3D in-engine with ramps, Joint3D family (rigid + spring), NavigationPolygon + weighted Dijkstra, CharacterBody movement tuning (friction, slope slide, static-friction angle, jump + coyote time, air control), NavigationAgent speed caps + arrival radius, variable jump height (jump cut), ceiling collision, multi-body pair separation, tether joint, moving-platform carry, fluid buoyancy |
+| Physics | `physics_comp`, `collide3d`, `nav_agent`, `character_body`, `physics_joint`, `nav_mesh` | RigidBody3D/CollisionShape3D/Area3D, PhysicsDirectSpaceState queries, NavigationAgent3D, CharacterBody3D in-engine with ramps, Joint3D family (rigid + spring), NavigationPolygon + weighted Dijkstra, CharacterBody movement tuning (friction, slope slide, static-friction angle, jump + coyote time, air control), NavigationAgent speed caps + arrival radius, variable jump height (jump cut), ceiling collision, multi-body pair separation, tether joint, moving-platform carry, fluid buoyancy, side-face wall collision with axis-separated sliding, tilemap collision bridge |
 | Presentation | `render_comp`, `ui_control`, `ui_container`, `ui_theme`, `ui_render`, `ui_state`, `audio_comp` | Camera3D/Light3D/MeshInstance3D, Control + Containers + Theme + bitmap-font text + hover/focus(scope)/keyboard-nav state driving pixels, AudioStreamPlayer3D with orientation, doppler, seek/pitch, frame mixer, orientation-verified bitmap-font labels in interactive render previews, horizontal/vertical label alignment, greedy word wrap with multi-line rendering, clip-text overflow mode, focus-visible keyboard ring, pressed tint, container block alignment, theme-driven text scaling, modal scrim dim, audio bus mixing tree with mute, label scroll offsets, ScrollContainer kernel with layout-time clip, keyboard page scrolling |
+| World & tiles | `tilemap` | TileMap/TileMapLayer, RLE save format, neighborhood masks + auto-tile variants, AABB collision bridge into character worlds |
 | Assets & persistence | `resource`, `game_save` | ResourceLoader (with dependency graph + idle unload), GameSave |
 | Replay & verification | `replay`, `replay_comp`, wasm-probe gates | Deterministic simulation recording, cross-platform bit-identity CI |
 | Tooling | `scripts/gen_api_doc.py`, `experiments/scene-tool`, `experiments/comp-smoke` | Self-generated API reference, CLI scene editor with undo, three-toolchain host smoke |
 
-One hundred sixty rounds of systematic Godot benchmarking: 42 new deterministic runtime modules,
-234 -> 501 tests, 59 concept domains, and an evidence chain (headless tests -> dual-world
+One hundred seventy rounds of systematic Godot benchmarking: 42 new deterministic runtime modules,
+234 -> 505 tests, 59 concept domains, and an evidence chain (headless tests -> dual-world
 bit identity -> native==WASM byte identity -> cross-platform replay -> perf gate ->
 self-generated API docs -> three-toolchain host smoke) that makes every claim checkable.
 
@@ -124,7 +125,7 @@ use them here either.
 sh scripts/fetch-wgpu.sh
 
 export PATH="$HOME/.blood/bin:$PATH"   # Blood toolchain: https://blood-lang.org
-blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (501)
+blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (505)
 
 # macOS windowed demo (wgpu-native backend)
 blood build m2.window.main --dev -o m2-demo
@@ -138,7 +139,7 @@ attaches it to a GitHub Release), or build from source with `.\scripts\build-win
 (needs Blood for Windows + VS Build Tools). Controls: ← → move, Space jump, Esc quit.
 See [README-win.md](README-win.md).
 
-CI runs ten gates: `blood test` (501 unit/integration tests); a WASM portability +
+CI runs ten gates: `blood test` (505 unit/integration tests); a WASM portability +
 determinism job verifying **native == WASM byte-identity** across ECS / animation / audio /
 procgen / A* / raycast / particles / flow-field / web-pipeline / software-render; **web-game
 browser tests** (CDP functional + stress + mobile-emulation against headless Chrome, guarding
