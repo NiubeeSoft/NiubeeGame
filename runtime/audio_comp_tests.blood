@@ -245,3 +245,69 @@ test "audio streaming: pitch scale doubles playback rate" {
     // 1.9 + 0.4 = 2.3 wraps to 0.3 of a 2s stream.
     assert aud_close(aud_progress(w, 1u64), 0.15f32, 1.0e-5)
 }
+
+test "audio mixer: frame renders summed samples with spatial gain" {
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    // Two players at the listener position (full gain), constant streams.
+    assert aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+    assert aud_add_player(mut w, 2u64, v3(0.0f32, 0.0f32, 0.0f32), 0.25f32, 0.0f32, false)
+    let s1 = Vec.new<f32>()
+    let i = 0u64
+    while i < 10u64 { s1.push(1.0f32); i = i + 1u64 }
+    let s2 = Vec.new<f32>()
+    let j = 0u64
+    while j < 10u64 { s2.push(1.0f32); j = j + 1u64 }
+    assert aud_set_stream(mut w, 1u64, s1.view_of())
+    assert aud_set_stream(mut w, 2u64, s2.view_of())
+    assert aud_play(mut w, 1u64)
+    assert aud_play(mut w, 2u64)
+    let frame = aud_render_frame(mut w, 0.2f32)
+    assert frame.len() == 2u64
+    // 0.5 + 0.25 gains sum to 0.75 per sample.
+    assert aud_close(frame[0], 0.75f32, 1.0e-6)
+    assert aud_close(frame[1], 0.75f32, 1.0e-6)
+}
+
+test "audio mixer: non-looping stream stops contributing after its end" {
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    assert aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    let s = Vec.new<f32>()
+    let i = 0u64
+    while i < 4u64 { s.push(1.0f32); i = i + 1u64 }
+    assert aud_set_stream(mut w, 1u64, s.view_of())
+    assert aud_play(mut w, 1u64)
+    // First frame covers samples 0..1 (dt*sr = 2).
+    let f1 = aud_render_frame(mut w, 0.2f32)
+    assert aud_close(f1[0], 1.0f32, 1.0e-6)
+    // Second frame: playhead at 0.2s; stream ends at 0.4s -> sample 2,3 exist.
+    let f2 = aud_render_frame(mut w, 0.2f32)
+    assert aud_close(f2[0], 1.0f32, 1.0e-6)
+    // Third frame: past the end -> player stopped, silence.
+    let f3 = aud_render_frame(mut w, 0.2f32)
+    assert aud_close(f3[0], 0.0f32, 1.0e-6)
+    assert !aud_playing(w, 1u64)
+}
+
+fn axm_build_demo() -> AudioWorld {
+        let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+        assert aud_add_player(mut w, 1u64, v3(3.0f32, 0.0f32, 0.0f32), 0.8f32, 6.0f32, true)
+        let s = Vec.new<f32>()
+        let i = 0u64
+        while i < 10u64 { s.push(0.5f32); i = i + 1u64 }
+        assert aud_set_stream(mut w, 1u64, s.view_of())
+    assert aud_play(mut w, 1u64)
+    return w
+}
+
+test "audio mixer: deterministic across identical worlds" {
+    let a = axm_build_demo()
+    let b = axm_build_demo()
+    let fa = aud_render_frame(mut a, 0.3f32)
+    let fb = aud_render_frame(mut b, 0.3f32)
+    assert fa.len() == fb.len()
+    let i = 0u64
+    while i < fa.len() {
+        assert fa[i] == fb[i]
+        i = i + 1u64
+    }
+}

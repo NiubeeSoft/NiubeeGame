@@ -233,6 +233,52 @@ pub fn aud_playing(w: AudioWorld, id: u64) -> bool {
     return false
 }
 
+/// One rendered audio frame (round 78): every playing player contributes its
+/// stream samples at the current playhead scaled by full spatial gain, summed
+/// into a single buffer of dt*sr samples - the AudioServer bus equivalent in
+/// pure data. Playheads advance afterwards (loop wraps, non-loop stops), so
+/// successive calls walk the streams like a real playback device would.
+pub fn aud_render_frame(mut w: AudioWorld, dt: f32) -> Vec<f32> {
+    let n = (dt * w.sr.to_f32()).to_u64()
+    let out = Vec.filled<f32>(n, 0.0f32)
+    let i = 0u64
+    while i < w.players.len() {
+        let p = w.players[i]
+        if p.playing && p.stream_n > 0u64 {
+            let g = aud_full_gain(w, p.id)
+            let j = 0u64
+            while j < n {
+                let t = p.playhead + j.to_f32() / w.sr.to_f32()
+                let si_raw = (t * w.sr.to_f32()).to_u64()
+                let si = si_raw
+                let add = true
+                if si >= p.stream_n {
+                    if p.is_loop {
+                        si = si % p.stream_n
+                    } else {
+                        add = false
+                    }
+                }
+                if add {
+                    out[j] = out[j] + w.streams[p.stream_off + si] * g
+                }
+                j = j + 1u64
+            }
+            // Advance the playhead for the next frame.
+            let ph = p.playhead + dt * p.pitch_scale
+            if p.is_loop {
+                while ph >= p.stream_len { ph = ph - p.stream_len }
+            } else if ph >= p.stream_len {
+                ph = p.stream_len
+                w.players[i].playing = false
+            }
+            w.players[i].playhead = ph
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
 pub fn aud_set_listener(mut w: AudioWorld, pos: Vec3) {
     w.listener = pos
     w.lstate.pos = pos
