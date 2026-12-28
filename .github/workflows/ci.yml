@@ -582,3 +582,47 @@ jobs:
         with:
           name: niubee-smoke-apk-${{ env.version }}
           path: niubee-smoke-*.apk
+
+  win-demo-smoke:
+    name: win demo smoke (windows runner)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch pinned wgpu-native (Windows gnu)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "packages\niubee.host\vendor\include", "packages\niubee.host\vendor\lib" | Out-Null
+          $v = "v29.0.1.1"
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\wgpu" | Out-Null
+          $ok = $false
+          for ($i = 1; $i -le 5; $i++) {
+            try { Invoke-WebRequest -Uri "https://github.com/gfx-rs/wgpu-native/releases/download/$v/wgpu-windows-x86_64-msvc-release.zip" -OutFile "$env:RUNNER_TEMP\wgpu.zip"; $ok = $true; break }
+            catch { Write-Host "wgpu download attempt $i failed: $_"; Start-Sleep -Seconds 10 }
+          }
+          if (-not $ok) { throw "wgpu-native download failed after 5 attempts" }
+          Expand-Archive -Path "$env:RUNNER_TEMP\wgpu.zip" -DestinationPath "$env:RUNNER_TEMP\wgpu"
+          Copy-Item "$env:RUNNER_TEMP\wgpu\lib\wgpu_native.dll.lib" "$env:RUNNER_TEMP\wgpu\lib\wgpu_native.lib" -Force
+
+      - name: Build win-demo.exe
+        shell: pwsh
+        run: |
+          # Reuse the build-win job's link setup: point the FFI lib dirs at the
+          # fetched zip, then build normally.
+          Copy-Item -Recurse "$env:RUNNER_TEMP\wgpu\*" "packages\niubee.host\vendor-win\"
+          $env:PATH = "$env:USERPROFILE\.blood\bin;$env:PATH"
+          blood build win.demo.main --dev -o win-demo.exe
+
+      - name: Run capped smoke (healthy = completes OR fails cleanly)
+        shell: pwsh
+        run: |
+          Copy-Item "$env:RUNNER_TEMP\wgpu\lib\wgpu_native.dll" ".\" -Force
+          $env:NIUBEE_MAX_FRAMES = "30"
+          $out = & .\win-demo.exe 2>&1 | Out-String
+          Write-Host $out
+          $crash = $out -match "panic|Validation Error|abort|SIGABRT|access violation"
+          $completed = ($LASTEXITCODE -eq 0 -and $out -match "stage=begin-ok")
+          $clean_fail = ($LASTEXITCODE -ne 0 -and $out -match "Ensure wgpu_native\.dll|Exiting")
+          if ($crash) { throw "crash signature detected in win-demo output" }
+          if (-not ($completed -or $clean_fail)) { throw "demo neither completed the stage chain nor failed with the actionable hint" }
+          Write-Host "win smoke OK (exit=$LASTEXITCODE completed=$completed clean_fail=$clean_fail)"
