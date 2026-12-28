@@ -32,6 +32,46 @@ fn c8_fold(buf: [u8; 30000]) -> i64 {
     return sx * 100i64 + sy
 }
 
+/// Batch-11 alignment checksums (round 101): left/center/right label offsets
+/// fold to 20*10000 + 65*100 + 110 = 26610 (dyadic-exact), and a centered
+/// "AB" render lights its first glyph column at x=7 with the legacy column 3
+/// clear -> 71. Top-level helper per the exhausted-main-budget convention.
+fn c11_align() -> (i64, i64) {
+    let rect = niubee.runtime.UiRect { x: 0.0f32, y: 0.0f32, w: 20.0f32, h: 12.0f32 }
+    let l = niubee.runtime.uitext_label_rect_a(rect, 2.0f32, "AB", 1u64, niubee.runtime.UITEXT_ALIGN_LEFT)
+    let c = niubee.runtime.uitext_label_rect_a(rect, 2.0f32, "AB", 1u64, niubee.runtime.UITEXT_ALIGN_CENTER)
+    let r = niubee.runtime.uitext_label_rect_a(rect, 2.0f32, "AB", 1u64, niubee.runtime.UITEXT_ALIGN_RIGHT)
+    let comp_off = (l.x * 10.0f32).to_i64() * 10000i64 + (c.x * 10.0f32).to_i64() * 100i64 + (r.x * 10.0f32).to_i64()
+    let w = niubee.runtime.ui_world_new(64.0f32, 64.0f32)
+    assert niubee.runtime.ui_add(mut w, 1u64, niubee.runtime.UI_NO_PARENT, niubee.runtime.ui_anchor_full(), niubee.runtime.ui_off_zero())
+    let ba = niubee.runtime.UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = niubee.runtime.UiOffsets { left: 0.0f32, top: 0.0f32, right: 20.0f32, bottom: 12.0f32 }
+    assert niubee.runtime.ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Button")
+    niubee.runtime.ui_set_label(mut w, 2u64, "AB".clone())
+    niubee.runtime.ui_set_align(mut w, 2u64, niubee.runtime.UITEXT_ALIGN_CENTER)
+    niubee.runtime.ui_layout(mut w)
+    let t = niubee.runtime.uit_new()
+    let rec = niubee.runtime.UiThemeRec { type_name: "Button", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: 16.0f32, padding: 2.0f32 }
+    assert niubee.runtime.uit_set(mut t, rec)
+    let fb = niubee.runtime.fb_new(64u64, 64u64)
+    niubee.runtime.fb_clear(mut fb, 0u8, 0u8, 0u8)
+    niubee.runtime.ui_render_draw_state(mut fb, w, t, 2u64, false, false)
+    let buf = [0u8; 30000]
+    let _bn = niubee.runtime.fb_blit_rgb_shifted(fb, mut buf, 0i64, 0i64)
+    // Scan from x=1: the control's left border column is white foreground
+    // at every row and would otherwise win the "first lit" race.
+    let first = 64i64
+    let x = 1u64
+    while x < 20u64 {
+        let i = (2u64 * 64u64 + x) * 3u64
+        if buf[i] == 255u8 && first == 64i64 { first = x.to_i64() }
+        x = x + 1u64
+    }
+    let oi = (2u64 * 64u64 + 3u64) * 3u64
+    let clear = if buf[oi] == 0u8 { 1i64 } else { 0i64 }
+    return (comp_off, first * 10i64 + clear)
+}
+
 /// Batch-10 air-control checksum (round 97): three characters jump together
 /// and steer mid-air for four ticks - default drift 4 cells, zero-control
 /// holds, half-control drifts 2 - folded as 40*10000 + 0*100 + 20 = 400020.
@@ -1001,8 +1041,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let c9r = c9_nav()
     let (comp_nv9, comp_nv9b, comp_nv9c) = c9r
     let comp_ac10 = c10_air()
+    let c11r = c11_align()
+    let (comp_al11, comp_al11b) = c11r
 
 
-    say("wasm-probe: tick=${w.tick} px=${px} py=${py} collected=${collected} anim_tile=${cur} ecs_anim_tile=${ecs_tile} scene_ents=${scene_ents} scene_px=${scene_px} audio_n=${audio_n} audio_sample=${audio_sample} music_n=${music_n} music_sample=${music_sample} rng_acc=${racc} gen_plats=${gen_plats} gen_ents=${gen_ents} gen_sum=${gsum} replay_tick=${replay_tick} replay_x=${replay_x} path_len=${path_len} path_sum=${path_sum} ray_t=${ray_t} los_blocked=${los_blocked} part_spawned=${part_spawned} part_alive=${part_alive} part_sum=${part_sum} ff_sum=${ff_sum} pipe_x=${pipe_x} pipe_collected=${pipe_collected} pipe_part=${pipe_part} render_sum=${render_sum} cam_sum=${cam_sum} crender_sum=${crender_sum} shake_sum=${shake_sum} blit_sum=${blit_sum} comp_q=${comp_q} comp_t=${comp_t} comp_i=${comp_i} comp_s=${comp_s} comp_l=${comp_l} comp_n=${comp_n} comp_p=${comp_p} comp_g=${comp_g} comp_ph=${comp_ph} comp_nav=${comp_nav} comp_r=${comp_r} comp_u=${comp_u} comp_a=${comp_a} comp_m=${comp_m} comp_e=${comp_e} comp_res=${comp_res} comp_th=${comp_th} comp_cb=${comp_cb} comp_rd=${comp_rd} comp_ie=${comp_ie} comp_cn=${comp_cn} comp_bx=${comp_bx} comp_rp=${comp_rp} comp_ds=${comp_ds} comp_tm=${comp_tm} comp_ck=${comp_ck} comp_sv=${comp_sv} comp_kb=${comp_kb} comp_ch=${comp_ch} comp_sv2=${comp_sv2} comp_nd=${comp_nd} comp_fs=${comp_fs} comp_as=${comp_as} comp_mx=${comp_mx} comp_tl=${comp_tl} comp_rmp=${comp_rmp} comp_tm7=${comp_tm7} comp_gl=${comp_gl} comp_rf=${comp_rf} comp_st=${comp_st} comp_jmp8=${comp_jmp8} comp_or8=${comp_or8} comp_nv9=${comp_nv9} comp_nv9b=${comp_nv9b} comp_nv9c=${comp_nv9c} comp_ac10=${comp_ac10}\n")?
+    say("wasm-probe: tick=${w.tick} px=${px} py=${py} collected=${collected} anim_tile=${cur} ecs_anim_tile=${ecs_tile} scene_ents=${scene_ents} scene_px=${scene_px} audio_n=${audio_n} audio_sample=${audio_sample} music_n=${music_n} music_sample=${music_sample} rng_acc=${racc} gen_plats=${gen_plats} gen_ents=${gen_ents} gen_sum=${gsum} replay_tick=${replay_tick} replay_x=${replay_x} path_len=${path_len} path_sum=${path_sum} ray_t=${ray_t} los_blocked=${los_blocked} part_spawned=${part_spawned} part_alive=${part_alive} part_sum=${part_sum} ff_sum=${ff_sum} pipe_x=${pipe_x} pipe_collected=${pipe_collected} pipe_part=${pipe_part} render_sum=${render_sum} cam_sum=${cam_sum} crender_sum=${crender_sum} shake_sum=${shake_sum} blit_sum=${blit_sum} comp_q=${comp_q} comp_t=${comp_t} comp_i=${comp_i} comp_s=${comp_s} comp_l=${comp_l} comp_n=${comp_n} comp_p=${comp_p} comp_g=${comp_g} comp_ph=${comp_ph} comp_nav=${comp_nav} comp_r=${comp_r} comp_u=${comp_u} comp_a=${comp_a} comp_m=${comp_m} comp_e=${comp_e} comp_res=${comp_res} comp_th=${comp_th} comp_cb=${comp_cb} comp_rd=${comp_rd} comp_ie=${comp_ie} comp_cn=${comp_cn} comp_bx=${comp_bx} comp_rp=${comp_rp} comp_ds=${comp_ds} comp_tm=${comp_tm} comp_ck=${comp_ck} comp_sv=${comp_sv} comp_kb=${comp_kb} comp_ch=${comp_ch} comp_sv2=${comp_sv2} comp_nd=${comp_nd} comp_fs=${comp_fs} comp_as=${comp_as} comp_mx=${comp_mx} comp_tl=${comp_tl} comp_rmp=${comp_rmp} comp_tm7=${comp_tm7} comp_gl=${comp_gl} comp_rf=${comp_rf} comp_st=${comp_st} comp_jmp8=${comp_jmp8} comp_or8=${comp_or8} comp_nv9=${comp_nv9} comp_nv9b=${comp_nv9b} comp_nv9c=${comp_nv9c} comp_ac10=${comp_ac10} comp_al11=${comp_al11} comp_al11b=${comp_al11b}\n")?
     0u8
 }
