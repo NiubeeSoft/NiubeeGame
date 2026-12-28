@@ -508,7 +508,17 @@ jobs:
           after=$(/tmp/scene-tool /tmp/fx.json info)
           case "$after" in *"props=1"*) ;; *) echo "::error::edit not persisted: $after"; exit 1;; esac
           if /tmp/scene-tool /tmp/fx.json addnode x nope 0 0 0; then echo "::error::bad parent accepted"; exit 1; fi
-          echo "scene-tool smoke OK"
+          # Undo/redo round-trip through the persisted session journal (round 45).
+          v=$(/tmp/scene-tool /tmp/fx.json getprop 1 speed)
+          [ "$v" = "4.5" ] || { echo "::error::getprop mismatch: $v"; exit 1; }
+          /tmp/scene-tool /tmp/fx.json undo >/dev/null || { echo "::error::undo failed"; exit 1; }
+          v=$(/tmp/scene-tool /tmp/fx.json getprop 1 speed)
+          [ "$v" = "0.0" ] || { echo "::error::undo did not restore prev: $v"; exit 1; }
+          /tmp/scene-tool /tmp/fx.json redo >/dev/null || { echo "::error::redo failed"; exit 1; }
+          v=$(/tmp/scene-tool /tmp/fx.json getprop 1 speed)
+          [ "$v" = "4.5" ] || { echo "::error::redo did not reapply: $v"; exit 1; }
+          if /tmp/scene-tool /tmp/fx.json undo >/dev/null && /tmp/scene-tool /tmp/fx.json undo; then echo "::error::empty-stack guard missing"; exit 1; fi
+          echo "scene-tool smoke OK (incl. undo/redo journal)"
 
   android-spike:
     name: android spike (NDK compile+link)

@@ -72,3 +72,19 @@ test "undo: empty-stack guards and journal serialization" {
     assert back.len() == 1u64
     assert back[0].kind == UC_SET_PROP && back[0].key == "g" && back[0].value == 5.0f32 && back[0].prev_value == 4.0f32
 }
+
+test "undo: journal preserves history and redo position" {
+    let st = ud_new()
+    let d = ud_doc()
+    assert ud_record(mut st, ud_cmd_setprop(0u64, "k".clone(), 1.0f32, 0.0f32))
+    assert ud_record(mut st, ud_cmd_setprop(0u64, "j".clone(), 2.0f32, 0.0f32))
+    assert ud_undo(mut st, mut d)
+    let text = ud_journal_save(st)
+    let back = ud_journal_load(text)?
+    assert back.history.len() == 2u64 && back.pos == 1u64
+    assert ud_can_redo(back)
+    // Redo from the restored position works.
+    assert ud_redo(mut back, mut d)
+    let v = si_get_prop(d, 0u64, "j")
+    if v is .Some(x) { assert x == 2.0f32 } else { assert false }
+}

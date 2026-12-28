@@ -80,6 +80,15 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std
     }
     let d = niubee.runtime.si_doc_new()
     if d_opt is .Some(v) { d = v }
+    // Session journal sidecar: <file>.undo.json survives process restarts.
+    let jpath = "${path}.undo.json"
+    let st = niubee.runtime.ud_new()
+    if std.sys.Fs.exists(jpath)? {
+        let jtext = std.sys.Fs.read_text(jpath)?
+        // Corrupt journal falls back to a fresh stack (fail-safe, like the
+        // scene loader's migration path).
+        st = try { niubee.runtime.ud_journal_load(jtext)? } catch { _ => niubee.runtime.ud_new() }
+    }
     if cmd == "info" {
         say("nodes=${d.nodes.len()} props=${d.props.len()} version=${d.version}\n")?
         say(st_report(d)) ?
@@ -94,8 +103,12 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std
         if args.len() < 5u64 { say("usage: setprop <node_idx> <key> <value>\n")?; return 1u8 }
         let idx = std.num.parse_u64(args[2])?
         let val = std.num.parse_f64(args[4])?.to_f32()
+        let prev = niubee.runtime.si_get_prop(d, idx, args[3]) ?? 0.0f32
         if !st_set_prop(mut d, idx, args[3].clone(), val) { say("error: bad node index\n")?; return 1u8 }
+        let cmd = niubee.runtime.UndoCmd { kind: niubee.runtime.UC_SET_PROP, node: idx, key: args[3].clone(), value: val, prev_value: prev, name: "", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32 }
+        assert niubee.runtime.ud_record(mut st, cmd)
         std.sys.Fs.write(path, std.bytes.of_str(niubee.runtime.si_save(d)))?
+        std.sys.Fs.write(jpath, std.bytes.of_str(niubee.runtime.ud_journal_save(st)))?
         say("ok setprop node=${idx} key=${args[3]} value=${val}\n")?
         return 0u8
     }
@@ -105,8 +118,26 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std
             say("error: cannot add node (duplicate/missing parent/capacity)\n")?
             return 1u8
         }
+        let cmd = niubee.runtime.UndoCmd { kind: niubee.runtime.UC_ADD_NODE, node: 0u64, key: "", value: 0.0f32, prev_value: 0.0f32, name: args[2].clone(), parent: args[3].clone(), px: std.num.parse_f64(args[4])?.to_f32(), py: std.num.parse_f64(args[5])?.to_f32(), pz: std.num.parse_f64(args[6])?.to_f32() }
+        assert niubee.runtime.ud_record(mut st, cmd)
         std.sys.Fs.write(path, std.bytes.of_str(niubee.runtime.si_save(d)))?
+        std.sys.Fs.write(jpath, std.bytes.of_str(niubee.runtime.ud_journal_save(st)))?
         say("ok addnode ${args[2]}\n")?
+        return 0u8
+    }
+    if cmd == "getprop" {
+        if args.len() < 4u64 { say("usage: getprop <node_idx> <key>\n")?; return 1u8 }
+        let idx = std.num.parse_u64(args[2])?
+        let v = niubee.runtime.si_get_prop(d, idx, args[3])
+        if v is .Some(x) { say("${x}\n")? } else { say("none\n")? }
+        return 0u8
+    }
+    if cmd == "undo" || cmd == "redo" {
+        let ok = if cmd == "undo" { niubee.runtime.ud_undo(mut st, mut d) } else { niubee.runtime.ud_redo(mut st, mut d) }
+        if !ok { say("error: nothing to ${cmd}\n")?; return 1u8 }
+        std.sys.Fs.write(path, std.bytes.of_str(niubee.runtime.si_save(d)))?
+        std.sys.Fs.write(jpath, std.bytes.of_str(niubee.runtime.ud_journal_save(st)))?
+        say("ok ${cmd}\n")?
         return 0u8
     }
     say("error: unknown command\n")?
