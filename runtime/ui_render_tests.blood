@@ -446,3 +446,54 @@ test "ui render: themed disabled tint overrides legacy graying" {
     let (r2, g2, b2) = uir_at_w(buf2, 64u64, 16u64, 8u64)
     assert r2 == 51u8 && g2 == 51u8 && b2 == 51u8
 }
+
+test "ui render: scroll clamps to the recorded content span" {
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 20.0f32, bottom: 40.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Panel")
+    let b1 = UiOffsets { left: 0.0f32, top: 0.0f32, right: 10.0f32, bottom: 30.0f32 }
+    assert ui_add_typed(mut w, 3u64, 2i64, ba, b1, "Label")
+    assert ui_add_typed(mut w, 4u64, 2i64, ba, b1, "Label")
+    ui_set_want(mut w, 3u64, 10.0f32, 30.0f32)
+    ui_set_want(mut w, 4u64, 10.0f32, 30.0f32)
+    ui_layout(mut w)
+    let specs = Vec.new<UiContainerSpec>()
+    specs.push(UiContainerSpec { owner: 2u64, mode: UIC_VBOX, separation: 2.0f32, margin: 0.0f32 })
+    ui_container_layout(mut w, specs)
+    // Span 62 in a 40-tall owner: max scroll 22.
+    ui_set_scroll(mut w, 2u64, 100.0f32)
+    ui_clamp_scrolls(mut w)
+    let i2 = 0u64
+    let sc = 0.0f32
+    while i2 < w.controls.len() {
+        if w.controls[i2].id == 2u64 { sc = w.scrolls[i2] }
+        i2 = i2 + 1u64
+    }
+    assert sc == 22.0f32
+    // In-range offsets survive clamping untouched.
+    ui_set_scroll(mut w, 2u64, 10.0f32)
+    ui_clamp_scrolls(mut w)
+    let j2 = 0u64
+    let sc2 = 0.0f32
+    while j2 < w.controls.len() {
+        if w.controls[j2].id == 2u64 { sc2 = w.scrolls[j2] }
+        j2 = j2 + 1u64
+    }
+    assert sc2 == 10.0f32
+    // Short content clamps to zero.
+    ui_set_want(mut w, 3u64, 10.0f32, 5.0f32)
+    ui_set_want(mut w, 4u64, 10.0f32, 5.0f32)
+    ui_layout(mut w)
+    ui_container_layout(mut w, specs)
+    ui_set_scroll(mut w, 2u64, 100.0f32)
+    ui_clamp_scrolls(mut w)
+    let k2 = 0u64
+    let sc3 = 0.0f32
+    while k2 < w.controls.len() {
+        if w.controls[k2].id == 2u64 { sc3 = w.scrolls[k2] }
+        k2 = k2 + 1u64
+    }
+    assert sc3 == 0.0f32
+}

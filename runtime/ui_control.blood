@@ -89,12 +89,16 @@ pub struct UiWorld {
     /// Control.modulate kernel - scales every rendered RGB channel; 1.0 keeps
     /// legacy colors bit-for-bit.
     pub mods: Vec<f32>
+    /// Vertical content span recorded by vbox container layout (old round 206):
+    /// consumed by ui_clamp_scrolls to bound scroll offsets like Godot's
+    /// ScrollContainer.
+    pub spans: Vec<f32>
     pub vw: f32
     pub vh: f32
 }
 
 pub fn ui_world_new(vw: f32, vh: f32) -> UiWorld {
-    UiWorld { controls: Vec.new<UiControl>(), types: Vec.new<str>(), labels: Vec.new<str>(), aligns: Vec.new<u64>(), valigns: Vec.new<u64>(), clips: Vec.new<u64>(), scrolls: Vec.new<f32>(), node_ids: Vec.new<u64>(), scales: Vec.new<u64>(), mins: Vec.new<f32>(), mods: Vec.new<f32>(), vw: vw, vh: vh }
+    UiWorld { controls: Vec.new<UiControl>(), types: Vec.new<str>(), labels: Vec.new<str>(), aligns: Vec.new<u64>(), valigns: Vec.new<u64>(), clips: Vec.new<u64>(), scrolls: Vec.new<f32>(), node_ids: Vec.new<u64>(), scales: Vec.new<u64>(), mins: Vec.new<f32>(), mods: Vec.new<f32>(), spans: Vec.new<f32>(), vw: vw, vh: vh }
 }
 
 /// Add a control. Refused on capacity, duplicate id, or missing parent
@@ -126,6 +130,7 @@ pub fn ui_add(mut w: UiWorld, id: u64, parent: i64, anchor: UiAnchor, off: UiOff
     w.scales.push(0u64)
     w.mins.push(0.0f32)
     w.mods.push(1.0f32)
+    w.spans.push(0.0f32)
     return true
 }
 
@@ -158,6 +163,7 @@ pub fn ui_add_typed(mut w: UiWorld, id: u64, parent: i64, anchor: UiAnchor, off:
     w.scales.push(0u64)
     w.mins.push(0.0f32)
     w.mods.push(1.0f32)
+    w.spans.push(0.0f32)
     return true
 }
 
@@ -232,6 +238,22 @@ pub fn ui_find(w: UiWorld, id: u64) -> Option<u64> {
         i = i + 1u64
     }
     return .None
+}
+
+/// Clamp every recorded scroll offset to [0, span - owner height] (old round
+/// 206): completes the ScrollContainer kernel so scrolling cannot run past the
+/// content; owners without a recorded span keep their offsets untouched.
+pub fn ui_clamp_scrolls(mut w: UiWorld) {
+    let i = 0u64
+    while i < w.controls.len() {
+        if i < w.spans.len() && i < w.scrolls.len() && w.spans[i] > 0.0f32 {
+            let max_scroll = w.spans[i] - w.controls[i].rect.h
+            if max_scroll < 0.0f32 { max_scroll = 0.0f32 }
+            if w.scrolls[i] > max_scroll { w.scrolls[i] = max_scroll }
+            if w.scrolls[i] < 0.0f32 { w.scrolls[i] = 0.0f32 }
+        }
+        i = i + 1u64
+    }
 }
 
 /// Set a control's color multiplier (old round 204): 1.0 keeps legacy colors.
