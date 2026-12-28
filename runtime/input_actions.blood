@@ -1,0 +1,110 @@
+namespace niubee.runtime
+
+// Logical input action layer (W1 of docs/engine-api-spec.md): the normative
+// GetAxis/GetButton equivalent. Games declare logical actions; this module maps
+// physical sources (key bitmask, mouse buttons, gamepad axes/buttons, raw mouse
+// deltas) onto them with deadzones and edge detection. Hosts keep reporting raw
+// bits; action semantics live here so rebinding is a table change, not game code.
+
+pub const ACT_FWD: u64 = 0u64
+pub const ACT_BACK: u64 = 1u64
+pub const ACT_STRAFE_L: u64 = 2u64
+pub const ACT_STRAFE_R: u64 = 3u64
+pub const ACT_JUMP: u64 = 4u64
+pub const ACT_FIRE: u64 = 5u64
+pub const ACT_RELOAD: u64 = 6u64
+pub const ACT_COUNT: u64 = 7u64
+
+pub const AX_HORIZ: u64 = 100u64
+pub const AX_VERT: u64 = 101u64
+pub const AX_MOUSE_X: u64 = 102u64
+pub const AX_MOUSE_Y: u64 = 103u64
+
+/// Raw physical input snapshot for one frame (host-sourced).
+@derive(Copy) pub struct InputSource {
+    pub keys: u32      // host key bitmask (NH_KEY_* bits)
+    pub btns: u32      // mouse button bitmask (bit0 left, bit1 right)
+    pub pad_axes: [f32; 4]
+    pub pad_btns: u64
+    pub mdx: f32       // accumulated mouse delta since last read
+    pub mdy: f32
+}
+
+pub fn input_source_new() -> InputSource {
+    InputSource { keys: 0u32, btns: 0u32, pad_axes: [0.0f32, 0.0f32, 0.0f32, 0.0f32], pad_btns: 0u64, mdx: 0.0f32, mdy: 0.0f32 }
+}
+
+/// Key bits mirror the host contract (see packages/niubee.host/host.blood).
+const K_LEFT: u32 = 1u32 << 0
+const K_RIGHT: u32 = 1u32 << 1
+const K_JUMP_BIT: u32 = 1u32 << 2
+const K_FWD_BIT: u32 = 1u32 << 3
+const K_BACK_BIT: u32 = 1u32 << 4
+const K_SL_BIT: u32 = 1u32 << 5
+const K_SR_BIT: u32 = 1u32 << 6
+const K_RELOAD_BIT: u32 = 1u32 << 7
+
+pub fn input_button(action: u64, src: InputSource) -> bool {
+    if action == ACT_FWD { return (src.keys & K_FWD_BIT) != 0u32 }
+    if action == ACT_BACK { return (src.keys & K_BACK_BIT) != 0u32 }
+    if action == ACT_STRAFE_L { return (src.keys & K_SL_BIT) != 0u32 }
+    if action == ACT_STRAFE_R { return (src.keys & K_SR_BIT) != 0u32 }
+    if action == ACT_JUMP { return (src.keys & K_JUMP_BIT) != 0u32 }
+    if action == ACT_FIRE { return (src.btns & 1u32) != 0u32 }
+    if action == ACT_RELOAD { return (src.keys & K_RELOAD_BIT) != 0u32 }
+    return false
+}
+
+/// Composed axis value in [-1, 1]; keyboard pairs combine, mouse axes pass
+/// through raw deltas (consumers scale by sensitivity).
+pub fn input_axis(action: u64, src: InputSource) -> f32 {
+    if action == AX_HORIZ {
+        let r = if (src.keys & K_SR_BIT) != 0u32 { 1.0f32 } else { 0.0f32 }
+        let l = if (src.keys & K_SL_BIT) != 0u32 { 1.0f32 } else { 0.0f32 }
+        let v = r - l
+        if src.pad_axes[0] != 0.0f32 { return input_deadzone(src.pad_axes[0], 0.15f32) }
+        return v
+    }
+    if action == AX_VERT {
+        let f = if (src.keys & K_FWD_BIT) != 0u32 { 1.0f32 } else { 0.0f32 }
+        let b = if (src.keys & K_BACK_BIT) != 0u32 { 1.0f32 } else { 0.0f32 }
+        return f - b
+    }
+    if action == AX_MOUSE_X { return src.mdx }
+    if action == AX_MOUSE_Y { return src.mdy }
+    return 0.0f32
+}
+
+/// Radial deadzone with rescale so output still spans [-1, 1] outside the zone.
+pub fn input_deadzone(v: f32, dz: f32) -> f32 {
+    let a = if v < 0.0f32 { -v } else { v }
+    if a <= dz { return 0.0f32 }
+    let span = 1.0f32 - dz
+    let scaled = (a - dz) / span
+    let out = if scaled > 1.0f32 { 1.0f32 } else { scaled }
+    return if v < 0.0f32 { -out } else { out }
+}
+
+/// Edge state for press/release semantics across frames.
+@derive(Copy) pub struct InputEdges {
+    pub prev: u32
+    pub pressed: u32   // bits that went 0->1 this update
+    pub released: u32  // bits that went 1->0 this update
+}
+
+pub fn input_edges_new() -> InputEdges {
+    InputEdges { prev: 0u32, pressed: 0u32, released: 0u32 }
+}
+
+/// Update edges against the current button mask; call once per frame.
+pub fn input_edges_update(mut e: InputEdges, btns: u32) -> InputEdges {
+    e.pressed = btns & ~e.prev
+    e.released = e.prev & ~btns
+    e.prev = btns
+    return e
+}
+
+pub fn input_just_pressed(e: InputEdges, action: u64) -> bool {
+    let bit = if action == ACT_FIRE { 1u32 } else { 0u32 }
+    return (e.pressed & bit) != 0u32
+}

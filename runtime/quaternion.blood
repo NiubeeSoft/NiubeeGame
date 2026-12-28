@@ -1,0 +1,94 @@
+namespace niubee.runtime
+
+// Quaternion math (W1 of docs/engine-api-spec.md): rotation composition without
+// gimbal lock, matching mainstream engines' Quat API surface. Hamilton convention,
+// unit quaternions; column-major Mat4 output matches math3d's layout.
+
+@derive(Copy) pub struct Quat {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+    pub w: f32
+}
+
+pub fn quat_identity() -> Quat {
+    Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+}
+
+pub fn quat_from_axis_angle(axis: Vec3, rad: f32) -> Quat {
+    let n = v3_norm(axis)
+    let s = std.f32.sin(rad * 0.5f32)
+    let c = std.f32.cos(rad * 0.5f32)
+    Quat { x: n.x * s, y: n.y * s, z: n.z * s, w: c }
+}
+
+/// Hamilton product: apply b first, then a.
+pub fn quat_mul(a: Quat, b: Quat) -> Quat {
+    Quat {
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    }
+}
+
+/// Rotate vector v by unit quaternion q: v + 2w(q×v) + 2(q×(q×v)).
+pub fn quat_rotate(q: Quat, v: Vec3) -> Vec3 {
+    let qv = v3(q.x, q.y, q.z)
+    let t = v3_scale(v3_cross(qv, v), 2.0f32)
+    v3_add(v3_add(v, v3_scale(t, q.w)), v3_scale(v3_cross(qv, t), 1.0f32))
+}
+
+pub fn quat_normalize(q: Quat) -> Quat {
+    let l = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+    if l < 1.0e-8f32 { return quat_identity() }
+    Quat { x: q.x / l, y: q.y / l, z: q.z / l, w: q.w / l }
+}
+
+/// Spherical linear interpolation; shortest arc (negates b when dot < 0).
+pub fn quat_slerp(a: Quat, b: Quat, t: f32) -> Quat {
+    let mut_dot = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    let bb = if mut_dot < 0.0f32 { Quat { x: -b.x, y: -b.y, z: -b.z, w: -b.w } } else { b }
+    let dot = if mut_dot < 0.0f32 { -mut_dot } else { mut_dot }
+    if dot > 0.9995f32 {
+        // Nearly parallel: linear blend + normalize avoids division blowup.
+        let r = Quat {
+            x: a.x + (bb.x - a.x) * t,
+            y: a.y + (bb.y - a.y) * t,
+            z: a.z + (bb.z - a.z) * t,
+            w: a.w + (bb.w - a.w) * t,
+        }
+        return quat_normalize(r)
+    }
+    let theta = std.f32.acos(if dot > 1.0f32 { 1.0f32 } else { dot })
+    let s0 = std.f32.sin((1.0f32 - t) * theta) / std.f32.sin(theta)
+    let s1 = std.f32.sin(t * theta) / std.f32.sin(theta)
+    Quat {
+        x: a.x * s0 + bb.x * s1,
+        y: a.y * s0 + bb.y * s1,
+        z: a.z * s0 + bb.z * s1,
+        w: a.w * s0 + bb.w * s1,
+    }
+}
+
+/// Rotation-only column-major Mat4 (matches math3d layout for vp composition).
+pub fn quat_to_mat4(q: Quat) -> Mat4 {
+    let x2 = q.x + q.x
+    let y2 = q.y + q.y
+    let z2 = q.z + q.z
+    let xx = q.x * x2
+    let xy = q.x * y2
+    let xz = q.x * z2
+    let yy = q.y * y2
+    let yz = q.y * z2
+    let zz = q.z * z2
+    let wx = q.w * x2
+    let wy = q.w * y2
+    let wz = q.w * z2
+    Mat4 {
+        m: [1.0f32 - (yy + zz), xy + wz, xz - wy, 0.0f32,
+            xy - wz, 1.0f32 - (xx + zz), yz + wx, 0.0f32,
+            xz + wy, yz - wx, 1.0f32 - (xx + yy), 0.0f32,
+            0.0f32, 0.0f32, 0.0f32, 1.0f32],
+    }
+}

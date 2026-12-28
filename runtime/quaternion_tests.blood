@@ -1,0 +1,60 @@
+namespace niubee.runtime
+
+fn qclose(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+test "quat: yaw rotation matches math3d mat4_rot_y exactly" {
+    let v = v3(1.0f32, 0.0f32, 0.0f32)
+    let th = 0.7f32
+    let q = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), th)
+    let r1 = quat_rotate(q, v)
+    let r2 = mat4_xform_affine(mat4_rot_y(th), v)
+    assert qclose(r1.x, r2.x, 1.0e-5)
+    assert qclose(r1.y, r2.y, 1.0e-5)
+    assert qclose(r1.z, r2.z, 1.0e-5)
+    // +90 deg about Y maps +X to -Z (right-handed).
+    let q90 = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 1.5707963f32)
+    let r90 = quat_rotate(q90, v)
+    assert qclose(r90.x, 0.0f32, 1.0e-5)
+    assert qclose(r90.z, -1.0f32, 1.0e-5)
+}
+
+test "quat: mul composition equals sequential rotation" {
+    let a = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.4f32)
+    let b = quat_from_axis_angle(v3(1.0f32, 0.0f32, 0.0f32), 0.9f32)
+    let v = v3(0.3f32, -0.6f32, 0.8f32)
+    let composed = quat_rotate(quat_mul(a, b), v)
+    let sequential = quat_rotate(a, quat_rotate(b, v))
+    assert qclose(composed.x, sequential.x, 1.0e-5)
+    assert qclose(composed.y, sequential.y, 1.0e-5)
+    assert qclose(composed.z, sequential.z, 1.0e-5)
+}
+
+test "quat: slerp endpoints, mid normalization, shortest arc" {
+    let a = quat_identity()
+    let b = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 1.2f32)
+    let s0 = quat_slerp(a, b, 0.0f32)
+    assert qclose(s0.x, a.x, 1.0e-5) && qclose(s0.w, a.w, 1.0e-5)
+    let s1 = quat_slerp(a, b, 1.0f32)
+    assert qclose(s1.x, b.x, 1.0e-5) && qclose(s1.w, b.w, 1.0e-5)
+    let mid = quat_slerp(a, b, 0.5f32)
+    let l = std.f32.sqrt(mid.x * mid.x + mid.y * mid.y + mid.z * mid.z + mid.w * mid.w)
+    assert qclose(l, 1.0f32, 1.0e-5)
+    // Opposite-hemisphere target takes the short way (w >= 0 result).
+    let neg = Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: -1.0f32 }
+    let sm = quat_slerp(a, neg, 0.5f32)
+    assert sm.w >= 0.0f32 || (qclose(sm.w, 0.0f32, 1.0e-5) && sm.x == 0.0f32)
+}
+
+test "quat: to_mat4 rotates vectors consistently with quat_rotate" {
+    let q = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.55f32)
+    let m = quat_to_mat4(q)
+    let v = v3(0.2f32, 0.9f32, -0.4f32)
+    let r1 = quat_rotate(q, v)
+    let r2 = mat4_xform_affine(m, v)
+    assert qclose(r1.x, r2.x, 1.0e-5)
+    assert qclose(r1.y, r2.y, 1.0e-5)
+    assert qclose(r1.z, r2.z, 1.0e-5)
+}

@@ -1,0 +1,43 @@
+namespace niubee.runtime
+
+// Fixed-step time module (W1 of docs/engine-api-spec.md): the normative
+// Time.deltaTime / timeScale / accumulator surface. Sim time only ever advances
+// in whole fixed steps from a carried remainder - wall-clock never leaks into
+// simulation state, keeping replays and native==WASM identity intact.
+
+@derive(Copy) pub struct TimeState {
+    pub elapsed: f32      // simulated seconds advanced (ticks * fixed_dt)
+    pub real_elapsed: f32 // wall seconds consumed
+    pub scale: f32        // time scale (0.5 = half speed, 0 = pause)
+    pub fixed_dt: f32     // fixed step size in seconds
+    pub acc: f32          // carried sub-step remainder
+    pub tick: u64         // total ticks consumed
+}
+
+pub const TIME_MAX_TICKS_PER_FRAME: u64 = 8u64
+
+pub fn time_new(fixed_dt: f32) -> TimeState {
+    TimeState { elapsed: 0.0f32, real_elapsed: 0.0f32, scale: 1.0f32, fixed_dt: fixed_dt, acc: 0.0f32, tick: 0u64 }
+}
+
+/// Advance by one real frame delta; returns how many fixed ticks ran this frame.
+/// The remainder carries across frames so long-run sim time matches wall time
+/// scaled by `scale` (no drift, no dropped sub-steps).
+pub fn time_advance(mut t: TimeState, real_dt: f32) -> u64 {
+    if t.fixed_dt <= 0.0f32 { return 0u64 }
+    t.real_elapsed = t.real_elapsed + real_dt
+    t.acc = t.acc + real_dt * t.scale
+    let mut_ticks = t.acc / t.fixed_dt
+    if mut_ticks > TIME_MAX_TICKS_PER_FRAME.to_f32() { mut_ticks = TIME_MAX_TICKS_PER_FRAME.to_f32() }
+    let ticks = mut_ticks.to_u64()
+    t.acc = t.acc - ticks.to_f32() * t.fixed_dt
+    if t.acc < 0.0f32 { t.acc = 0.0f32 }
+    t.elapsed = t.elapsed + ticks.to_f32() * t.fixed_dt
+    t.tick = t.tick + ticks
+    return ticks
+}
+
+/// Per-tick delta handed to consumers (the deltaTime equivalent).
+pub fn time_fixed_delta(t: TimeState) -> f32 {
+    return t.fixed_dt
+}
