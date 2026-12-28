@@ -21,7 +21,7 @@ Pronounced /ˈnjuː.biː/ — a pun on Chinese slang "牛逼" ("badass"). The be
 ## What's in the box
 
 A complete game core — 2D platformer plus 2.5D/3D layers — every piece deterministic
-and tested (**333 tests**: unit, integration, and **property-based fuzz tests** driving the
+and tested (**368 tests**: unit, integration, and **property-based fuzz tests** driving the
 simulation, flow-field pathfinding and 3D math with random inputs/seeds, asserting invariants
 like orb conservation, finite state, shortest-path optimality and bit-identical replays):
 
@@ -63,12 +63,13 @@ tests, and whole pipelines are asserted reproducible across dual worlds.
 | Domain | Modules | Godot counterpart |
 |---|---|---|
 | Math & transforms | `quaternion`, `math3d`, `transform` | Quat, Basis, Transform3D |
-| Time & input | `time`, `input_actions`, `input_map` | Time, Input.GetAxis, Input Map |
+| Time & input | `time`, `input_actions`, `input_map`, `input_events` | Time, Input.GetAxis, Input Map, InputEvent queue |
 | Scene graph | `node_tree`, `packed_scene`, `scene_instantiate` | Node tree, PackedScene, instantiate() |
-| Behavior | `lifecycle`, `signal_bus`, `engine_extras`, `anim_state_machine` | _ready/_process, Signals, Groups/call_deferred/Timer/Tween, AnimationStateMachine |
-| Physics | `physics_comp`, `collide3d`, `nav_agent` | RigidBody3D/CollisionShape3D/Area3D, PhysicsDirectSpaceState queries, NavigationAgent3D |
-| Presentation | `render_comp`, `ui_control`, `ui_container`, `audio_comp` | Camera3D/Light3D/MeshInstance3D, Control + Containers, AudioStreamPlayer3D |
-| Assets & persistence | `resource`, `game_save` | ResourceLoader, GameSave |
+| Behavior | `lifecycle`, `signal_bus`, `engine_extras`, `anim_state_machine`, `anim_player` | _ready/_process, Signals, Groups/call_deferred/Timer/Tween, AnimationStateMachine, AnimationPlayer |
+| Physics | `physics_comp`, `collide3d`, `nav_agent`, `character_body` | RigidBody3D/CollisionShape3D/Area3D, PhysicsDirectSpaceState queries, NavigationAgent3D, CharacterBody3D |
+| Presentation | `render_comp`, `ui_control`, `ui_container`, `ui_theme`, `ui_render`, `audio_comp` | Camera3D/Light3D/MeshInstance3D, Control + Containers + Theme (to pixels), AudioStreamPlayer3D |
+| Assets & persistence | `resource`, `game_save` | ResourceLoader (with dependency graph + idle unload), GameSave |
+| Replay & verification | `replay`, `replay_comp`, wasm-probe gates | Deterministic simulation recording, cross-platform bit-identity CI |
 
 The pieces compose: `mini_engine` runs the full loop headlessly — a JSON scene
 document instantiates into nodes + physics + lifecycle + render bindings, steps
@@ -117,7 +118,7 @@ use them here either.
 sh scripts/fetch-wgpu.sh
 
 export PATH="$HOME/.blood/bin:$PATH"   # Blood toolchain: https://blood-lang.org
-blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (333)
+blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (368)
 
 # macOS windowed demo (wgpu-native backend)
 blood build m2.window.main --dev -o m2-demo
@@ -131,7 +132,7 @@ attaches it to a GitHub Release), or build from source with `.\scripts\build-win
 (needs Blood for Windows + VS Build Tools). Controls: ← → move, Space jump, Esc quit.
 See [README-win.md](README-win.md).
 
-CI runs ten gates: `blood test` (333 unit/integration tests); a WASM portability +
+CI runs ten gates: `blood test` (368 unit/integration tests); a WASM portability +
 determinism job verifying **native == WASM byte-identity** across ECS / animation / audio /
 procgen / A* / raycast / particles / flow-field / web-pipeline / software-render; **web-game
 browser tests** (CDP functional + stress + mobile-emulation against headless Chrome, guarding
