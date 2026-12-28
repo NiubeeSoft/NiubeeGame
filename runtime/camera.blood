@@ -14,6 +14,9 @@ namespace niubee.runtime
     pub y: f32
     pub screen_w: f32
     pub screen_h: f32
+    /// View zoom (old round 261): world units per screen pixel scale by 1/zoom -
+    /// Godot Camera2D zoom parity; 1.0 keeps legacy mapping bit-for-bit.
+    pub zoom: f32 = 1.0f32
 }
 
 /// A camera centred at (cx, cy) with the given viewport size in pixels.
@@ -24,15 +27,17 @@ pub fn camera_new(cx: f32, cy: f32, screen_w: f32, screen_h: f32) -> Camera {
 /// World point -> screen point (screen origin top-left, +y down). The camera centre
 /// maps to the viewport centre, so a centred camera puts the player mid-screen.
 pub fn camera_world_to_screen(cam: Camera, wx: f32, wy: f32) -> (f32, f32) {
-    let sx = wx - cam.x + cam.screen_w / 2.0f32
-    let sy = wy - cam.y + cam.screen_h / 2.0f32
+    let z = if cam.zoom > 0.0f32 { cam.zoom } else { 1.0f32 }
+    let sx = (wx - cam.x) / z + cam.screen_w / 2.0f32
+    let sy = (wy - cam.y) / z + cam.screen_h / 2.0f32
     (sx, sy)
 }
 
 /// Screen point -> world point (exact inverse of camera_world_to_screen).
 pub fn camera_screen_to_world(cam: Camera, sx: f32, sy: f32) -> (f32, f32) {
-    let wx = sx + cam.x - cam.screen_w / 2.0f32
-    let wy = sy + cam.y - cam.screen_h / 2.0f32
+    let z = if cam.zoom > 0.0f32 { cam.zoom } else { 1.0f32 }
+    let wx = (sx - cam.screen_w / 2.0f32) * z + cam.x
+    let wy = (sy - cam.screen_h / 2.0f32) * z + cam.y
     (wx, wy)
 }
 
@@ -71,14 +76,15 @@ pub fn camera_follow_smooth(cam: Camera, tx: f32, ty: f32, speed: f32, dt: f32, 
     let k = if speed * dt > 0.0f32 { 1.0f32 - 1.0f32 / (1.0f32 + speed * dt) } else { 0.0f32 }
     let nx = cam.x + (tx - cam.x) * k
     let ny = cam.y + (ty - cam.y) * k
-    return camera_clamp(Camera { x: nx, y: ny, screen_w: cam.screen_w, screen_h: cam.screen_h }, world_w, world_h)
+    return camera_clamp(Camera { x: nx, y: ny, screen_w: cam.screen_w, screen_h: cam.screen_h, zoom: cam.zoom }, world_w, world_h)
 }
 
 /// Is a world-space axis-aligned rectangle visible in the camera's viewport? Use it
 /// to skip drawing off-screen platforms/entities (classic viewport culling).
 pub fn camera_sees_rect(cam: Camera, rx: f32, ry: f32, rw: f32, rh: f32) -> bool {
-    let half_w = cam.screen_w / 2.0f32
-    let half_h = cam.screen_h / 2.0f32
+    let z = if cam.zoom > 0.0f32 { cam.zoom } else { 1.0f32 }
+    let half_w = cam.screen_w / (2.0f32 * z)
+    let half_h = cam.screen_h / (2.0f32 * z)
     let vminx = cam.x - half_w
     let vmaxx = cam.x + half_w
     let vminy = cam.y - half_h

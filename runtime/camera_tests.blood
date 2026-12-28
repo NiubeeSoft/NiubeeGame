@@ -208,3 +208,27 @@ test "camera: smooth follow halves distance on equal steps" {
     assert c4.x == 50.0f32
     assert c4.y == 500.0f32
 }
+
+test "camera: zoom scales the world-to-screen mapping" {
+    let c = camera_new(0.0f32, 0.0f32, 32.0f32, 32.0f32)
+    // Legacy mapping: world 4 lands four pixels right of center.
+    let (lx, _ly) = camera_world_to_screen(c, 4.0f32, 0.0f32)
+    assert lx == 20.0f32
+    // Zoom 2 halves the offset: world 4 lands two pixels right of center.
+    let cz = camera_new(0.0f32, 0.0f32, 32.0f32, 32.0f32)
+    cz.zoom = 2.0f32
+    let (zx, zy) = camera_world_to_screen(cz, 4.0f32, 0.0f32)
+    assert zx == 18.0f32
+    assert zy == 16.0f32
+    // Round trip stays exact under zoom.
+    let (bx, by) = camera_screen_to_world(cz, zx, zy)
+    assert bx == 4.0f32
+    assert by == 0.0f32
+    // Culling respects zoom: a rect at x=10 is inside the legacy half-span
+    // (16) but outside the zoomed half-span (8).
+    assert camera_sees_rect(c, 10.0f32, 0.0f32, 2.0f32, 2.0f32)
+    assert !camera_sees_rect(cz, 10.0f32, 0.0f32, 2.0f32, 2.0f32)
+    // Smooth follow propagates the zoom instead of resetting it.
+    let cf = camera_follow_smooth(cz, 8.0f32, 0.0f32, 10.0f32, 0.1f32, 1000.0f32, 1000.0f32)
+    assert cf.zoom == 2.0f32
+}
