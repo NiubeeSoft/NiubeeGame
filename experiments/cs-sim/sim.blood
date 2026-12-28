@@ -14,8 +14,8 @@ const JUMP_V: f32 = 6.5f32
 const PLAYER_HALF: f32 = 0.35f32
 const BOT_HALF: f32 = 0.45f32
 const FIRE_CD: f32 = 0.15f32
-const BOT_CD: f32 = 1.2f32
-const BOT_DMG: i32 = 12
+const BOT_CD: f32 = 1.8f32
+const BOT_DMG: i32 = 6
 const SHOT_DMG: i32 = 34
 const LOS_RANGE: f32 = 16.0f32
 const ATTACK_RANGE: f32 = 11.0f32
@@ -78,6 +78,10 @@ struct GameState {
     pub reloading: bool
     pub reload_t: f32
     pub invuln_t: f32
+    // Out-of-combat regen: hit_cd counts down from REGEN_DELAY after the last
+    // damage tick; while zero, hp climbs so casual players are not shredded.
+    pub hit_cd: f32
+    pub hp_acc: f32
     pub rng_s: u64
     pub bots: Vec<Bot>
 }
@@ -133,7 +137,7 @@ pub fn game_new() -> GameState {
         yaw: 0.0f32, pitch: 0.0f32,
         hp: 100, ammo: 30, reserve: 90, kills: 0, rounds: 0,
         dead_t: 0.0f32, round_t: 0.0f32, fire_cd: 0.0f32, prev_fire: false,
-        reloading: false, reload_t: 0.0f32, invuln_t: 1.5f32,
+        reloading: false, reload_t: 0.0f32, invuln_t: 2.5f32, hit_cd: 0.0f32, hp_acc: 0.0f32,
         rng_s: 0x9E3779B97F4A7C15u64,
         bots: mut_bots,
     }
@@ -144,7 +148,7 @@ pub fn game_new() -> GameState {
 pub fn sim_step(move g: GameState, inp: InputSample, statics: Vec<niubee.runtime.AABB3>) -> GameState {
     let n = g
     // Mouse look.
-    n.yaw = n.yaw + inp.mdx * 0.0035f32
+    n.yaw = n.yaw - inp.mdx * 0.0035f32
     n.pitch = n.pitch - inp.mdy * 0.0035f32
     if n.pitch > 1.48f32 { n.pitch = 1.48f32 }
     if n.pitch < -1.48f32 { n.pitch = -1.48f32 }
@@ -234,10 +238,21 @@ pub fn sim_step(move g: GameState, inp: InputSample, statics: Vec<niubee.runtime
         if n.dead_t <= 0.0f32 {
             n.px = 0.0f32; n.pz = 8.0f32; n.py = 0.0f32; n.vy = 0.0f32
             n.hp = 100; n.ammo = 30; n.reserve = 90
-            n.invuln_t = 1.5f32
+            n.invuln_t = 2.5f32
         }
     }
     if n.invuln_t > 0.0f32 { n.invuln_t = n.invuln_t - DT }
+    if n.hit_cd > 0.0f32 {
+        n.hit_cd = n.hit_cd - DT
+    } else if n.hp < 100 && n.hp > 0 {
+        // Integer hp with a fractional accumulator for smooth regen rate.
+        n.hp_acc = n.hp_acc + 12.0f32 * DT
+        if n.hp_acc >= 1.0f32 {
+            n.hp = n.hp + 1
+            n.hp_acc = n.hp_acc - 1.0f32
+            if n.hp > 100 { n.hp = 100 }
+        }
+    }
     // Bots: LOS-gated chase/attack, else wander.
     let bii = 0u64
     while bii < n.bots.len() {
@@ -300,8 +315,14 @@ pub fn sim_step(move g: GameState, inp: InputSample, statics: Vec<niubee.runtime
                                 max: niubee.runtime.v3(n.px + 0.4f32, n.py + 1.6f32, n.pz + 0.4f32),
                             })
                     if h is .Some(_) {
-                        n.hp = n.hp - BOT_DMG
-                        if n.hp <= 0 { n.hp = 0; n.dead_t = 1.5f32 }
+                        // 35% miss roll keeps engagements survivable in a slice.
+                        let (rm, ns2) = rng_f01(n.rng_s)
+                        n.rng_s = ns2
+                        if rm >= 0.35f32 {
+                            n.hp = n.hp - BOT_DMG
+                            n.hit_cd = 3.0f32
+                            if n.hp <= 0 { n.hp = 0; n.dead_t = 1.5f32 }
+                        }
                     }
                 }
             } else {

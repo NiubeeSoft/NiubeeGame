@@ -105,6 +105,19 @@ static void pump_events(void) {
     }
 }
 
+// Swallows key events at the responder level. Without a first responder that
+// handles keys, NSApplication treats every keystroke (and repeat) as unhandled
+// and plays the system alert beep - the "dong per keypress" noise players
+// reported. The game reads keys via event monitors, so swallowing here is safe.
+@interface NhGameView : NSView
+@end
+@implementation NhGameView
+- (BOOL)acceptsFirstResponder { return YES; }
+- (void)keyDown:(NSEvent *)event {}
+- (void)keyUp:(NSEvent *)event {}
+- (void)flagsChanged:(NSEvent *)event {}
+@end
+
 // Pointer lock (FPS feel): while locked the cursor is hidden and raw mouse
 // deltas drive the view; unlocked on Tab or when the window resigns key so
 // the user always gets their cursor back.
@@ -142,7 +155,9 @@ static NSEvent *mouse_monitor(NSEvent *ev) {
         NSPoint p = [NSEvent mouseLocation];
         if (g_mouse_have_prev) {
             g_mouse_dx += (float)(p.x - g_mouse_px);
-            g_mouse_dy += (float)(p.y - g_mouse_py);
+            // NSEvent mouseLocation is bottom-left origin (y up); the contract
+            // is screen-down-positive like Win32/X11 client coords, so negate.
+            g_mouse_dy -= (float)(p.y - g_mouse_py);
         }
         g_mouse_px = p.x;
         g_mouse_py = p.y;
@@ -299,7 +314,7 @@ int nh_init(int w, int h, const char *title) {
                                                      backing:NSBackingStoreBuffered
                                                        defer:NO];
         g_ctx.window.title = [NSString stringWithUTF8String:title];
-        NSView *view = [[NSView alloc] initWithFrame:rect];
+        NhGameView *view = [[NhGameView alloc] initWithFrame:rect];
         view.wantsLayer = YES;
         g_ctx.layer = [CAMetalLayer layer];
         g_ctx.layer.device = MTLCreateSystemDefaultDevice();
@@ -309,6 +324,7 @@ int nh_init(int w, int h, const char *title) {
         g_ctx.layer.drawableSize = CGSizeMake(rect.size.width * scale, rect.size.height * scale);
         view.layer = g_ctx.layer;
         [g_ctx.window setContentView:view];
+        [g_ctx.window makeFirstResponder:view];
         [g_ctx.window center];
         [g_ctx.window makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
@@ -868,7 +884,7 @@ int nh_play(const char *path) {
         NSSound *snd = [[NSSound alloc] initWithContentsOfFile:p byReference:YES];
         if (!snd) return 0;
         if (g_sound_n < 8) g_sounds[g_sound_n++] = snd;
-        [snd setVolume:0.6];
+        [snd setVolume:0.9];
         [snd play];
         return 1;
     }
