@@ -131,6 +131,10 @@ pub fn cb_ground_query(w: CbWorld, x: f32, z: f32, from_y: f32, snap: f32) -> Op
     pub max_jumps: u64 = 1u64
     /// Jumps consumed since leaving ground (internal bookkeeping).
     pub jumps_used: u64 = 0u64
+    /// Variable jump height (round 111): when positive and the jump request
+    /// is released while rising, upward velocity clamps to this value (the
+    /// platformer "jump cut"); 0 disables cutting (legacy behavior).
+    pub jump_cut_velocity: f32 = 0.0f32
 }
 
 pub fn char_new(x: f32, y: f32, z: f32, half: f32, height: f32) -> CharBody {
@@ -182,6 +186,9 @@ pub fn cb_ground_gradient(w: CbWorld, x: f32, z: f32, from_y: f32) -> (f32, f32)
 pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32, max_slope_rad: f32, snap: f32) {
     // Jump impulse applies before gravity integration (round 91): grounded or
     // within coyote grace consumes the request; the request is always cleared.
+    // Held-state snapshot for the jump cut (round 111): want_jump is consumed
+    // inside the block below, so the cut must consult this pre-clear value.
+    let held_now = cb.want_jump
     if cb.want_jump {
         // Round 103: the coyote window governs only the FIRST jump (round 91
         // semantics - firing consumes it); further jumps are gated purely by
@@ -199,6 +206,11 @@ pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32
             cb.air_ticks = cb.coyote_ticks + 1u64
         }
         cb.want_jump = false
+    }
+    // Jump cut (round 111): releasing the request mid-rise clamps upward
+    // velocity to the configured cut value; gravity then integrates from it.
+    if cb.jump_cut_velocity > 0.0f32 && cb.jumps_used > 0u64 && !held_now {
+        if cb.vel.y > cb.jump_cut_velocity { cb.vel.y = cb.jump_cut_velocity }
     }
     // Vertical integration first (velocity drives the snap decision).
     cb.vel.y = cb.vel.y + gravity * dt
