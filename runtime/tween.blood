@@ -9,6 +9,12 @@ pub const TW_EASE_LINEAR: u64 = 0u64
 pub const TW_EASE_IN: u64 = 1u64
 pub const TW_EASE_OUT: u64 = 2u64
 pub const TW_EASE_IN_OUT: u64 = 3u64
+/// Bounce-out curve (old round 238): four parabolic arcs converging on one,
+/// Godot TweenEase.BOUNCE parity.
+pub const TW_EASE_BOUNCE: u64 = 4u64
+/// Elastic-out shape (old round 238): damped sine oscillation under a sqrt
+/// decay envelope that vanishes at k=1, so both endpoints stay exact.
+pub const TW_EASE_ELASTIC: u64 = 5u64
 
 pub const TW_MAX_CHANNELS: u64 = 8u64
 
@@ -54,6 +60,29 @@ fn tw_ease_k(ease: u64, k: f32) -> f32 {
         if k < 0.5f32 { return 2.0f32 * k * k }
         let r = 1.0f32 - k
         return 1.0f32 - 2.0f32 * r * r
+    }
+    if ease == TW_EASE_BOUNCE {
+        // Four parabolic arcs (easings.net form); the last arc lands exactly
+        // on one because 7.5625*(1-2.625/2.75)^2 + 0.984375 == 1 dyadically.
+        let a = 7.5625f32
+        if k < (1.0f32 / 2.75f32) { return a * k * k }
+        if k < (2.0f32 / 2.75f32) {
+            let d = k - (1.5f32 / 2.75f32)
+            return a * d * d + 0.75f32
+        }
+        if k < (2.5f32 / 2.75f32) {
+            let d = k - (2.25f32 / 2.75f32)
+            return a * d * d + 0.9375f32
+        }
+        let d = k - (2.625f32 / 2.75f32)
+        return a * d * d + 0.984375f32
+    }
+    if ease == TW_EASE_ELASTIC {
+        // Damped sine under a sqrt envelope: overshoots early, converges to
+        // one exactly at k=1 where the envelope vanishes.
+        let s = std.f32.sin((10.0f32 * k - 0.75f32) * 2.0943951f32)
+        let env = std.f32.sqrt(1.0f32 - k)
+        return env * s + 1.0f32
     }
     return k
 }
