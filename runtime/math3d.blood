@@ -1,0 +1,162 @@
+namespace niubee.runtime
+
+// 3D math core: vectors, 4x4 matrices, perspective projection and look-at view
+// matrices. Pure f32 arithmetic => deterministic and platform-identical like
+// the rest of the core (the engine's cross-platform guarantee extends to 3D).
+//
+// Conventions (documented, match wgpu/WebGPU defaults):
+// - Mat4 is COLUMN-major: element(row r, col c) = m[c * 4 + r].
+// - Right-handed coordinates, +Y up, camera looks down its local -Z.
+// - Perspective maps to NDC z in [-1, 1] (WebGPU range).
+// - Angles in radians.
+
+@derive(Copy) pub struct Vec3 {
+    pub x: f32
+    pub y: f32
+    pub z: f32
+}
+
+@derive(Copy) pub struct Mat4 {
+    pub m: [f32; 16]
+}
+
+pub fn v3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x: x, y: y, z: z }
+}
+
+pub fn v3_add(a: Vec3, b: Vec3) -> Vec3 {
+    v3(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+pub fn v3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    v3(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+pub fn v3_scale(a: Vec3, s: f32) -> Vec3 {
+    v3(a.x * s, a.y * s, a.z * s)
+}
+
+pub fn v3_dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn v3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+
+pub fn v3_len(a: Vec3) -> f32 {
+    std.f32.sqrt(v3_dot(a, a))
+}
+
+/// Normalize; a zero-length vector normalizes to (0,0,0) (callers must not
+/// rely on a unit result for degenerate input).
+pub fn v3_norm(a: Vec3) -> Vec3 {
+    let l = v3_len(a)
+    if l <= 0.0f32 { return v3(0.0f32, 0.0f32, 0.0f32) }
+    v3_scale(a, 1.0f32 / l)
+}
+
+pub fn mat4_identity() -> Mat4 {
+    Mat4 { m: [1.0f32, 0.0f32, 0.0f32, 0.0f32,
+               0.0f32, 1.0f32, 0.0f32, 0.0f32,
+               0.0f32, 0.0f32, 1.0f32, 0.0f32,
+               0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+}
+
+/// Column-major matrix multiply (a * b, apply b first).
+pub fn mat4_mul(a: Mat4, b: Mat4) -> Mat4 {
+    let out = [0.0f32; 16]
+    let col = 0u64
+    while col < 4u64 {
+        let row = 0u64
+        while row < 4u64 {
+            let acc = 0.0f32
+            let k = 0u64
+            while k < 4u64 {
+                acc = acc + a.m[k * 4 + row] * b.m[col * 4 + k]
+                k = k + 1u64
+            }
+            out[col * 4 + row] = acc
+            row = row + 1u64
+        }
+        col = col + 1u64
+    }
+    Mat4 { m: out }
+}
+
+pub fn mat4_translate(v: Vec3) -> Mat4 {
+    Mat4 { m: [1.0f32, 0.0f32, 0.0f32, 0.0f32,
+               0.0f32, 1.0f32, 0.0f32, 0.0f32,
+               0.0f32, 0.0f32, 1.0f32, 0.0f32,
+               v.x, v.y, v.z, 1.0f32] }
+}
+
+pub fn mat4_scale(v: Vec3) -> Mat4 {
+    Mat4 { m: [v.x, 0.0f32, 0.0f32, 0.0f32,
+               0.0f32, v.y, 0.0f32, 0.0f32,
+               0.0f32, 0.0f32, v.z, 0.0f32,
+               0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+}
+
+/// Rotation about +Y (yaw), right-handed.
+pub fn mat4_rot_y(rad: f32) -> Mat4 {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    Mat4 { m: [c, 0.0f32, -s, 0.0f32,
+               0.0f32, 1.0f32, 0.0f32, 0.0f32,
+               s, 0.0f32, c, 0.0f32,
+               0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+}
+
+/// Rotation about +X (pitch), right-handed.
+pub fn mat4_rot_x(rad: f32) -> Mat4 {
+    let c = std.f32.cos(rad)
+    let s = std.f32.sin(rad)
+    Mat4 { m: [1.0f32, 0.0f32, 0.0f32, 0.0f32,
+               0.0f32, c, s, 0.0f32,
+               0.0f32, -s, c, 0.0f32,
+               0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+}
+
+/// Right-handed perspective projection into NDC z [-1, 1] (WebGPU range).
+pub fn mat4_perspective(fovy_rad: f32, aspect: f32, znear: f32, zfar: f32) -> Mat4 {
+    let f = 1.0f32 / std.f32.tan(fovy_rad * 0.5f32)
+    let out = [0.0f32; 16]
+    // column-major placement per the GL/WebGPU perspective layout
+    out[0] = f / aspect
+    out[5] = f
+    out[10] = (zfar + znear) / (znear - zfar)
+    out[14] = (2.0f32 * zfar * znear) / (znear - zfar)  // row2,col3
+    out[11] = -1.0f32                                    // row3,col2
+    Mat4 { m: out }
+}
+
+/// View matrix: camera at `eye` looking at `target`, `up` as world up hint.
+pub fn mat4_look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let f = v3_norm(v3_sub(target, eye))
+    let s = v3_norm(v3_cross(f, up))
+    let u = v3_cross(s, f)
+    Mat4 { m: [s.x, u.x, -f.x, 0.0f32,
+               s.y, u.y, -f.y, 0.0f32,
+               s.z, u.z, -f.z, 0.0f32,
+               -v3_dot(s, eye), -v3_dot(u, eye), v3_dot(f, eye), 1.0f32] }
+}
+
+/// Apply an affine transform (model/view matrix) to a point: no w-division.
+pub fn mat4_xform_affine(m: Mat4, p: Vec3) -> Vec3 {
+    v3(m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z + m.m[12],
+       m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z + m.m[13],
+       m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z + m.m[14])
+}
+
+/// Apply a full transform (projection included) and divide by w, yielding NDC
+/// xyz in [-1,1]. Degenerate w returns the input unchanged (caller guards).
+pub fn mat4_xform_ndc(m: Mat4, p: Vec3) -> Vec3 {
+    let cx = m.m[0] * p.x + m.m[4] * p.y + m.m[8] * p.z + m.m[12]
+    let cy = m.m[1] * p.x + m.m[5] * p.y + m.m[9] * p.z + m.m[13]
+    let cz = m.m[2] * p.x + m.m[6] * p.y + m.m[10] * p.z + m.m[14]
+    let cw = m.m[3] * p.x + m.m[7] * p.y + m.m[11] * p.z + m.m[15]
+    if cw <= 0.0f32 || cw >= 1.0e30f32 { return p }
+    let iw = 1.0f32 / cw
+    v3(cx * iw, cy * iw, cz * iw)
+}

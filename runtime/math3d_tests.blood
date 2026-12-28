@@ -1,0 +1,82 @@
+namespace niubee.runtime
+
+fn close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn vclose(a: Vec3, b: Vec3, e: f32) -> bool {
+    close(a.x, b.x, e) && close(a.y, b.y, e) && close(a.z, b.z, e)
+}
+
+test "math3d: vec3 algebra basics" {
+    let a = v3(1.0f32, 2.0f32, 3.0f32)
+    let b = v3(-1.0f32, 0.5f32, 2.0f32)
+    assert v3_add(a, b).x == 0.0f32 && v3_add(a, b).y == 2.5f32 && v3_add(a, b).z == 5.0f32
+    assert v3_dot(a, b) == 6.0f32            // -1 + 1 + 6
+    let c = v3_cross(v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    assert c.x == 0.0f32 && c.y == -1.0f32 && c.z == 0.0f32   // x cross z = -y
+    assert close(v3_len(v3(3.0f32, 4.0f32, 0.0f32)), 5.0f32, 1.0e-6)
+    assert vclose(v3_norm(v3(0.0f32, 5.0f32, 0.0f32)), v3(0.0f32, 1.0f32, 0.0f32), 1.0e-6)
+    // degenerate input normalizes to zero without panicking
+    assert v3_norm(v3(0.0f32, 0.0f32, 0.0f32)).x == 0.0f32
+}
+
+test "math3d: identity multiply is exact" {
+    let i = mat4_identity()
+    let t = mat4_translate(v3(3.0f32, -4.0f32, 5.0f32))
+    let p = mat4_mul(i, t)
+    let k = 0u64
+    while k < 16u64 {
+        assert p.m[k] == t.m[k]
+        k = k + 1u64
+    }
+}
+
+test "math3d: translate and scale apply as expected (affine)" {
+    let t = mat4_translate(v3(10.0f32, 20.0f32, 30.0f32))
+    let p = mat4_xform_affine(t, v3(1.0f32, 2.0f32, 3.0f32))
+    assert p.x == 11.0f32 && p.y == 22.0f32 && p.z == 33.0f32
+    let s = mat4_scale(v3(2.0f32, 2.0f32, 2.0f32))
+    let q = mat4_xform_affine(s, v3(1.5f32, -1.0f32, 0.25f32))
+    assert q.x == 3.0f32 && q.y == -2.0f32 && q.z == 0.5f32
+}
+
+test "math3d: yaw rotation maps +X to -Z at 90 degrees" {
+    let r = mat4_rot_y(1.5707963f32)  // pi/2
+    let p = mat4_xform_affine(r, v3(1.0f32, 0.0f32, 0.0f32))
+    assert close(p.x, 0.0f32, 1.0e-6) && close(p.y, 0.0f32, 1.0e-6) && close(p.z, -1.0f32, 1.0e-6)
+}
+
+test "math3d: look_at puts the target on the view -Z axis" {
+    let view = mat4_look_at(v3(0.0f32, 0.0f32, 5.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32))
+    let o = mat4_xform_affine(view, v3(0.0f32, 0.0f32, 0.0f32))
+    assert vclose(o, v3(0.0f32, 0.0f32, -5.0f32), 1.0e-5)
+    let e = mat4_xform_affine(view, v3(0.0f32, 0.0f32, 5.0f32))
+    assert vclose(e, v3(0.0f32, 0.0f32, 0.0f32), 1.0e-5)
+}
+
+test "math3d: perspective maps near/far planes to NDC -1/+1" {
+    let zn = 0.1f32
+    let zf = 100.0f32
+    let proj = mat4_perspective(1.0471976f32, 16.0f32 / 9.0f32, zn, zf)  // 60deg
+    let near = mat4_xform_ndc(proj, v3(0.0f32, 0.0f32, -zn))
+    assert close(near.x, 0.0f32, 1.0e-5) && close(near.y, 0.0f32, 1.0e-5) && close(near.z, -1.0f32, 1.0e-5)
+    let far = mat4_xform_ndc(proj, v3(0.0f32, 0.0f32, -zf))
+    assert close(far.z, 1.0f32, 1.0e-5)
+    // full chain: world point in front of camera lands inside NDC cube
+    let view = mat4_look_at(v3(0.0f32, 0.0f32, 5.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32))
+    let ndc = mat4_xform_ndc(mat4_mul(proj, view), v3(0.0f32, 0.0f32, 0.0f32))
+    assert close(ndc.x, 0.0f32, 1.0e-5) && close(ndc.y, 0.0f32, 1.0e-5)
+    assert ndc.z > -1.0f32 && ndc.z < 1.0f32
+}
+
+test "math3d: pure functions are bit-deterministic" {
+    let a = mat4_perspective(1.0471976f32, 1.7777778f32, 0.1f32, 100.0f32)
+    let b = mat4_perspective(1.0471976f32, 1.7777778f32, 0.1f32, 100.0f32)
+    let k = 0u64
+    while k < 16u64 {
+        assert a.m[k] == b.m[k]
+        k = k + 1u64
+    }
+}
