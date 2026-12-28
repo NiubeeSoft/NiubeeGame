@@ -1,0 +1,64 @@
+namespace niubee.runtime
+
+// Material kernel (round 176): Godot's StandardMaterial3D reduced to a
+// deterministic shading surface - albedo, metallic/roughness coefficients and
+// emission - shaded by an explicit Lambert term plus emission. No GPU, no
+// texture sampling: games read shaded colors per tick, keeping the whole
+// pipeline reproducible across hosts like every other runtime module.
+
+/// Surface parameters of one material (all fields explicit for determinism).
+@derive(Copy) pub struct MaterialDef {
+    pub albedo_r: f32
+    pub albedo_g: f32
+    pub albedo_b: f32
+    pub albedo_a: f32
+    /// Metallic coefficient (0..1); documented as a shader input placeholder.
+    pub metallic: f32
+    /// Roughness coefficient (0..1); documented as a shader input placeholder.
+    pub roughness: f32
+    pub emission_r: f32
+    pub emission_g: f32
+    pub emission_b: f32
+}
+
+pub struct MaterialLib {
+    pub mats: Vec<MaterialDef>
+}
+
+pub fn mat_new() -> MaterialLib {
+    MaterialLib { mats: Vec.new<MaterialDef>() }
+}
+
+/// Register a material; returns its id (index+1, so 0 stays "no material").
+pub fn mat_add(mut lib: MaterialLib, def: MaterialDef) -> u64 {
+    lib.mats.push(def)
+    return lib.mats.len()
+}
+
+/// Overwrite one field group of a material (round 176 helper for tuning).
+pub fn mat_set_albedo(mut lib: MaterialLib, id: u64, r: f32, g: f32, b: f32, a: f32) -> bool {
+    if id == 0u64 || id > lib.mats.len() { return false }
+    let i = id - 1u64
+    let m = lib.mats[i]
+    m.albedo_r = r
+    m.albedo_g = g
+    m.albedo_b = b
+    m.albedo_a = a
+    lib.mats[i] = m
+    return true
+}
+
+/// Lambert + emission shade (round 176): albedo scaled by max(0, N·L) times
+/// the light color, plus emission. Unit vectors expected; the dot clamps at
+/// zero so backfaces contribute emission only.
+pub fn mat_shade(lib: MaterialLib, id: u64, normal: Vec3, light_dir: Vec3, light: Vec3) -> Vec3 {
+    if id == 0u64 || id > lib.mats.len() { return v3(0.0f32, 0.0f32, 0.0f32) }
+    let m = lib.mats[id - 1u64]
+    let ndotl = normal.x * light_dir.x + normal.y * light_dir.y + normal.z * light_dir.z
+    let k = if ndotl > 0.0f32 { ndotl } else { 0.0f32 }
+    return v3(
+        m.albedo_r * k * light.x + m.emission_r,
+        m.albedo_g * k * light.y + m.emission_g,
+        m.albedo_b * k * light.z + m.emission_b,
+    )
+}
