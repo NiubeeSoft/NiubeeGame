@@ -1,0 +1,134 @@
+namespace niubee.runtime
+
+// Input events (Godot-benchmark round 29): the InputEvent queue/dispatch
+// equivalent. Raw host samples become typed events appended to a fixed-capacity
+// FIFO; consumers drain and dispatch by kind with a switch - the same
+// no-closures pattern as the lifecycle layer. On top sit the two things games
+// actually consume: edge semantics (pressed vs released) and action translation
+// (input_map actions turning state changes into ACTION events).
+//
+// Determinism: fixed dt-free state machine over explicit previous-state masks,
+// insertion-order events, overflow counted (never silent), so identical input
+// histories produce identical event streams - replayable and netcode-safe.
+
+pub const IEV_MAX_QUEUE: u64 = 64u64
+
+// Event kinds.
+pub const IEV_KEY_PRESSED: u64 = 0u64
+pub const IEV_KEY_RELEASED: u64 = 1u64
+pub const IEV_MOUSE_MOTION: u64 = 2u64
+pub const IEV_MOUSE_BUTTON_PRESSED: u64 = 3u64
+pub const IEV_MOUSE_BUTTON_RELEASED: u64 = 4u64
+pub const IEV_ACTION_PRESSED: u64 = 5u64
+pub const IEV_ACTION_RELEASED: u64 = 6u64
+
+@derive(Copy) pub struct InputEvent {
+    pub kind: u64
+    /// Key/button bitmask value, or action id for ACTION events.
+    pub code: u64
+    /// Motion delta x / analog payload.
+    pub x: f32
+    pub y: f32
+}
+
+pub struct EventQueue {
+    pub evs: Vec<InputEvent>
+    /// Observability: events refused at capacity (never silent).
+    pub dropped: u64
+    /// Previous-frame state for edge detection.
+    pub prev_keys: u32
+    pub prev_btns: u32
+    pub prev_actions: u64
+}
+
+pub fn iev_queue_new() -> EventQueue {
+    EventQueue { evs: Vec.new<InputEvent>(), dropped: 0u64, prev_keys: 0u32, prev_btns: 0u32, prev_actions: 0u64 }
+}
+
+/// Append one event. Refused (and counted) at capacity.
+pub fn iev_push(mut q: EventQueue, kind: u64, code: u64, x: f32, y: f32) -> bool {
+    if q.evs.len() >= IEV_MAX_QUEUE {
+        q.dropped = q.dropped + 1u64
+        return false
+    }
+    q.evs.push(InputEvent { kind: kind, code: code, x: x, y: y })
+    return true
+}
+
+/// Drain all pending events into `out` (FIFO); returns the count drained.
+pub fn iev_drain(mut q: EventQueue, mut out: Vec<InputEvent>) -> u64 {
+    let start = out.len()
+    let i = 0u64
+    while i < q.evs.len() {
+        out.push(q.evs[i])
+        i = i + 1u64
+    }
+    q.evs.clear()
+    return out.len() - start
+}
+
+pub fn iev_pending(q: EventQueue) -> u64 {
+    return q.evs.len()
+}
+
+/// Translate one raw source frame into events: key/button edges, a single mouse
+/// motion event when deltas are present, and input_map action press/release
+/// edges (actions 0..63). Updates the queue's previous-state masks.
+pub fn iev_translate(mut q: EventQueue, src: InputSource, im: InputMap) {
+    // Key edges (bits 0..31).
+    let b = 0u64
+    while b < 32u64 {
+        let bit = (1u64 << b).to_u32()
+        let now = (src.keys & bit) != 0u32
+        let was = (q.prev_keys & bit) != 0u32
+        if now && !was {
+            iev_push(mut q, IEV_KEY_PRESSED, b, 0.0f32, 0.0f32)
+        } else if !now && was {
+            iev_push(mut q, IEV_KEY_RELEASED, b, 0.0f32, 0.0f32)
+        }
+        b = b + 1u64
+    }
+    // Mouse button edges.
+    let c = 0u64
+    while c < 32u64 {
+        let bit = (1u64 << c).to_u32()
+        let now = (src.btns & bit) != 0u32
+        let was = (q.prev_btns & bit) != 0u32
+        if now && !was {
+            iev_push(mut q, IEV_MOUSE_BUTTON_PRESSED, c, 0.0f32, 0.0f32)
+        } else if !now && was {
+            iev_push(mut q, IEV_MOUSE_BUTTON_RELEASED, c, 0.0f32, 0.0f32)
+        }
+        c = c + 1u64
+    }
+    // Mouse motion (one event per frame carrying the accumulated deltas).
+    if src.mdx != 0.0f32 || src.mdy != 0.0f32 {
+        iev_push(mut q, IEV_MOUSE_MOTION, 0u64, src.mdx, src.mdy)
+    }
+    // Action edges over the input map.
+    let a = 0u64
+    while a < 64u64 {
+        let down = im_is_down_present(im, a, src)
+        let bit = 1u64 << a
+        let was = (q.prev_actions & bit) != 0u64
+        if down && !was {
+            iev_push(mut q, IEV_ACTION_PRESSED, a, 0.0f32, 0.0f32)
+        } else if !down && was {
+            iev_push(mut q, IEV_ACTION_RELEASED, a, 0.0f32, 0.0f32)
+        }
+        if down {
+            q.prev_actions = q.prev_actions | bit
+        } else {
+            q.prev_actions = q.prev_actions & ~bit
+        }
+        a = a + 1u64
+    }
+    q.prev_keys = src.keys
+    q.prev_btns = src.btns
+}
+
+/// im_is_down for actions the map has never seen returns false without panic.
+fn im_is_down_present(im: InputMap, action: u64, src: InputSource) -> bool {
+    if action >= im.n_actions { return false }
+    return im_is_down(im, action, src)
+}

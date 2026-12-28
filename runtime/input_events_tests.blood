@@ -1,0 +1,135 @@
+namespace niubee.runtime
+
+const IEV_K_FWD: u32 = 8u32
+const IEV_K_JUMP: u32 = 16u32
+
+fn iev_src(keys: u32, btns: u32, mdx: f32, mdy: f32) -> InputSource {
+    let s = input_source_new()
+    s.keys = keys
+    s.btns = btns
+    s.mdx = mdx
+    s.mdy = mdy
+    return s
+}
+
+test "input events: FIFO drain and capacity accounting" {
+    let q = iev_queue_new()
+    assert iev_push(mut q, IEV_KEY_PRESSED, 1u64, 0.0f32, 0.0f32)
+    assert iev_push(mut q, IEV_MOUSE_MOTION, 0u64, 3.0f32, -4.0f32)
+    assert iev_pending(q) == 2u64
+    let out = Vec.new<InputEvent>()
+    let n = iev_drain(mut q, mut out)
+    assert n == 2u64 && out.len() == 2u64
+    assert out[0].kind == IEV_KEY_PRESSED && out[0].code == 1u64
+    assert out[1].kind == IEV_MOUSE_MOTION && out[1].x == 3.0f32 && out[1].y == -4.0f32
+    assert iev_pending(q) == 0u64
+    // Overflow is refused and counted, never silent.
+    let big = iev_queue_new()
+    let i = 0u64
+    while i < IEV_MAX_QUEUE {
+        assert iev_push(mut big, IEV_KEY_PRESSED, i, 0.0f32, 0.0f32)
+        i = i + 1u64
+    }
+    assert !iev_push(mut big, IEV_KEY_PRESSED, 999u64, 0.0f32, 0.0f32)
+    assert big.dropped == 1u64
+}
+
+test "input events: key press/release edges across frames" {
+    let q = iev_queue_new()
+    let im = im_new()
+    // Frame 1: forward pressed.
+    iev_translate(mut q, iev_src(IEV_K_FWD, 0u32, 0.0f32, 0.0f32), im)
+    let out1 = Vec.new<InputEvent>()
+    let n1 = iev_drain(mut q, mut out1)
+    assert n1 == 1u64 && out1[0].kind == IEV_KEY_PRESSED && out1[0].code == 3u64
+    // Frame 2: still held -> no new events.
+    iev_translate(mut q, iev_src(IEV_K_FWD, 0u32, 0.0f32, 0.0f32), im)
+    let out2 = Vec.new<InputEvent>()
+    assert iev_drain(mut q, mut out2) == 0u64
+    // Frame 3: released.
+    iev_translate(mut q, iev_src(0u32, 0u32, 0.0f32, 0.0f32), im)
+    let out3 = Vec.new<InputEvent>()
+    let n3 = iev_drain(mut q, mut out3)
+    assert n3 == 1u64 && out3[0].kind == IEV_KEY_RELEASED && out3[0].code == 3u64
+}
+
+test "input events: action edges follow the input map" {
+    let im = im_new()
+    // Action 0 = jump bound to the jump key bit.
+    assert im_bind(mut im, 0u64, IM_B_KEY, IEV_K_JUMP.to_u64(), 0.0f32)
+    let q = iev_queue_new()
+    // Press: one ACTION_PRESSED for action 0.
+    iev_translate(mut q, iev_src(IEV_K_JUMP, 0u32, 0.0f32, 0.0f32), im)
+    let out = Vec.new<InputEvent>()
+    let n = iev_drain(mut q, mut out)
+    // Expect: key pressed (bit 4) + action pressed.
+    assert n == 2u64
+    let saw_key = false
+    let saw_action = false
+    let i = 0u64
+    while i < out.len() {
+        if out[i].kind == IEV_KEY_PRESSED && out[i].code == 4u64 { saw_key = true }
+        if out[i].kind == IEV_ACTION_PRESSED && out[i].code == 0u64 { saw_action = true }
+        i = i + 1u64
+    }
+    assert saw_key && saw_action
+    // Held: nothing new.
+    iev_translate(mut q, iev_src(IEV_K_JUMP, 0u32, 0.0f32, 0.0f32), im)
+    let out2 = Vec.new<InputEvent>()
+    assert iev_drain(mut q, mut out2) == 0u64
+    // Release: key released + action released.
+    iev_translate(mut q, iev_src(0u32, 0u32, 0.0f32, 0.0f32), im)
+    let out3 = Vec.new<InputEvent>()
+    let n3 = iev_drain(mut q, mut out3)
+    assert n3 == 2u64
+    let saw_rel_a = false
+    let j = 0u64
+    while j < out3.len() {
+        if out3[j].kind == IEV_ACTION_RELEASED && out3[j].code == 0u64 { saw_rel_a = true }
+        j = j + 1u64
+    }
+    assert saw_rel_a
+}
+
+test "input events: mouse buttons and motion translate" {
+    let q = iev_queue_new()
+    let im = im_new()
+    iev_translate(mut q, iev_src(0u32, 1u32, 5.0f32, -2.0f32), im)
+    let out = Vec.new<InputEvent>()
+    let n = iev_drain(mut q, mut out)
+    assert n == 2u64
+    let saw_btn = false
+    let saw_motion = false
+    let i = 0u64
+    while i < out.len() {
+        if out[i].kind == IEV_MOUSE_BUTTON_PRESSED && out[i].code == 0u64 { saw_btn = true }
+        if out[i].kind == IEV_MOUSE_MOTION && out[i].x == 5.0f32 && out[i].y == -2.0f32 { saw_motion = true }
+        i = i + 1u64
+    }
+    assert saw_btn && saw_motion
+}
+
+test "input events: identical histories produce identical streams" {
+    let im = im_new()
+    assert im_bind(mut im, 1u64, IM_B_KEY, IEV_K_FWD.to_u64(), 0.0f32)
+    let qa = iev_queue_new()
+    let qb = iev_queue_new()
+    let frames = 6u64
+    let f = 0u64
+    while f < frames {
+        let keys = if f % 2u64 == 0u64 { IEV_K_FWD } else { 0u32 }
+        iev_translate(mut qa, iev_src(keys, 0u32, f.to_f32(), 0.0f32), im)
+        iev_translate(mut qb, iev_src(keys, 0u32, f.to_f32(), 0.0f32), im)
+        f = f + 1u64
+    }
+    let oa = Vec.new<InputEvent>()
+    let ob = Vec.new<InputEvent>()
+    let na = iev_drain(mut qa, mut oa)
+    let nb = iev_drain(mut qb, mut ob)
+    assert na == nb
+    let i = 0u64
+    while i < na {
+        assert oa[i].kind == ob[i].kind && oa[i].code == ob[i].code && oa[i].x == ob[i].x && oa[i].y == ob[i].y
+        i = i + 1u64
+    }
+}
