@@ -79,3 +79,90 @@ pub fn tilemap_to_rects(tm: Tilemap, mut out: Vec<Rect>) -> u64 {
     }
     added
 }
+// ---- Serialization: RLE runs + JSON (authored-level save/load) ----
+//
+// Format: {"w":W,"h":H,"runs":[{"id":I,"n":N},...]} - row-major RLE where runs
+// never cross row boundaries (one run per maximal same-id stretch within a
+// row). Human-editable and tool-friendly; decode validates structure and
+// returns .None on ANY malformed input (bad JSON, wrong dims, run-sum
+// mismatch, zero-length runs), so a corrupt asset file can never crash a
+// running game - it just loads as "no map".
+
+@derive(std.Json) pub struct TmRun {
+    pub id: u8
+    pub n: u64
+}
+
+@derive(std.Json) pub struct TilemapSave {
+    pub w: u64
+    pub h: u64
+    pub runs: Vec<TmRun>
+}
+
+/// RLE-encode into the save struct. Deterministic: same map => same runs.
+pub fn tilemap_to_save(tm: Tilemap) -> TilemapSave {
+    let runs = Vec.new<TmRun>()
+    let y = 0u64
+    while y < tm.h {
+        let x = 0u64
+        while x < tm.w {
+            let id = tilemap_get(tm, x, y)
+            let n = 1u64
+            while x + n < tm.w && tilemap_get(tm, x + n, y) == id {
+                n = n + 1u64
+            }
+            runs.push(TmRun { id: id, n: n })
+            x = x + n
+        }
+        y = y + 1u64
+    }
+    TilemapSave { w: tm.w, h: tm.h, runs: runs }
+}
+
+/// Encode to a JSON string (asset-file friendly).
+pub fn tilemap_save_json(tm: Tilemap) -> str {
+    std.json.encode(tilemap_to_save(tm))
+}
+
+/// Validate + reconstruct from the save struct. Rejects zero/oversized dims,
+/// run-length sum != w*h, and zero-length runs (non-canonical encoding).
+pub fn tilemap_from_save(s: TilemapSave) -> Option<Tilemap> {
+    if s.w == 0u64 || s.h == 0u64 || s.w > TILEMAP_MAX || s.h > TILEMAP_MAX {
+        return .None
+    }
+    let total = s.w * s.h
+    let sum = 0u64
+    let i = 0u64
+    while i < s.runs.len() {
+        sum = sum + s.runs[i].n
+        i = i + 1u64
+    }
+    if sum != total { return .None }
+    let tm = tilemap_new(s.w, s.h)
+    let x = 0u64
+    let y = 0u64
+    let ri = 0u64
+    while ri < s.runs.len() {
+        let r = s.runs[ri]
+        if r.n == 0u64 { return .None }
+        let k = 0u64
+        while k < r.n {
+            tilemap_set(mut tm, x, y, r.id)
+            x = x + 1u64
+            if x >= s.w {
+                x = 0u64
+                y = y + 1u64
+            }
+            k = k + 1u64
+        }
+        ri = ri + 1u64
+    }
+    return .Some(tm)
+}
+
+/// Decode from JSON text. Malformed JSON or invalid structure => .None
+/// (try/catch mirrors the wasm-probe scene_load pattern).
+pub fn tilemap_from_json(text: str) -> Option<Tilemap> {
+    let s = try { std.json.decode<TilemapSave>(text)? } catch { std.json.Bad { .. } => TilemapSave { w: 0u64, h: 0u64, runs: Vec.new<TmRun>() } }
+    return tilemap_from_save(s)
+}

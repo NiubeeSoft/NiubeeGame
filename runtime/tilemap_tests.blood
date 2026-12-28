@@ -52,3 +52,92 @@ test "tilemap: empty map yields no rects" {
     let out = Vec.new<Rect>()
     assert tilemap_to_rects(tm, mut out) == 0u64
 }
+test "tilemap: RLE save roundtrips through the save struct" {
+    let tm = tilemap_new(12u64, 5u64)
+    // Ground row (full width), a two-tile platform, singles elsewhere.
+    let x = 0u64
+    while x < 12u64 {
+        tilemap_set(mut tm, x, 4u64, 3u8)
+        x = x + 1u64
+    }
+    tilemap_set(mut tm, 2u64, 2u64, 5u8)
+    tilemap_set(mut tm, 3u64, 2u64, 5u8)
+    tilemap_set(mut tm, 7u64, 1u64, 6u8)
+    tilemap_set(mut tm, 9u64, 3u64, 4u8)
+    let s = tilemap_to_save(tm)
+    assert s.w == 12u64 && s.h == 5u64
+    let back = tilemap_from_save(s)
+    let ok = false
+    if back is .Some(tm2) {
+        ok = tm2.w == 12u64 && tm2.h == 5u64
+        let y = 0u64
+        while y < 5u64 {
+            let xx = 0u64
+            while xx < 12u64 {
+                if tilemap_get(tm, xx, y) != tilemap_get(tm2, xx, y) { ok = false }
+                xx = xx + 1u64
+            }
+            y = y + 1u64
+        }
+    }
+    assert ok
+}
+
+test "tilemap: JSON text roundtrip + determinism" {
+    let tm = tilemap_new(9u64, 6u64)
+    let y = 0u64
+    while y < 6u64 {
+        tilemap_set(mut tm, 0u64, y, 2u8)
+        tilemap_set(mut tm, 8u64, y, 2u8)
+        y = y + 1u64
+    }
+    let j1 = tilemap_save_json(tm)
+    let j2 = tilemap_save_json(tm)
+    assert j1 == j2
+    let back = tilemap_from_json(j1)
+    let ok = false
+    if back is .Some(tm2) {
+        ok = tm2.w == 9u64 && tm2.h == 6u64
+        let yy = 0u64
+        while yy < 6u64 {
+            let xx = 0u64
+            while xx < 9u64 {
+                if tilemap_get(tm, xx, yy) != tilemap_get(tm2, xx, yy) { ok = false }
+                xx = xx + 1u64
+            }
+            yy = yy + 1u64
+        }
+    }
+    assert ok
+}
+
+test "tilemap: uniform map compresses to one run per row" {
+    let tm = tilemap_new(64u64, 64u64)
+    let y = 0u64
+    while y < 64u64 {
+        let x = 0u64
+        while x < 64u64 {
+            tilemap_set(mut tm, x, y, 7u8)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    let s = tilemap_to_save(tm)
+    // Row-local runs: 64 rows, each a single run of 64 (runs never merge
+    // across rows - documented format decision).
+    assert s.runs.len() == 64u64
+    assert s.runs[0].n == 64u64 && s.runs[0].id == 7u8
+}
+
+test "tilemap: malformed inputs decode to None, never panic" {
+    assert tilemap_from_json("not json at all") is .None
+    assert tilemap_from_json("{}") is .None
+    // Run-sum mismatch.
+    assert tilemap_from_json("{\"w\":4,\"h\":2,\"runs\":[{\"id\":1,\"n\":5}]}") is .None
+    // Zero-length run (non-canonical).
+    assert tilemap_from_json("{\"w\":2,\"h\":2,\"runs\":[{\"id\":0,\"n\":0},{\"id\":1,\"n\":4}]}") is .None
+    // Oversized dims.
+    assert tilemap_from_json("{\"w\":99,\"h\":99,\"runs\":[{\"id\":1,\"n\":9801}]}") is .None
+    // Valid minimal map still decodes.
+    assert tilemap_from_json("{\"w\":2,\"h\":2,\"runs\":[{\"id\":1,\"n\":4}]}") is .Some(_)
+}
