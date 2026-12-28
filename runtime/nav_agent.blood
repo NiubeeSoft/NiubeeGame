@@ -79,6 +79,10 @@ pub struct NavWorld {
     /// RVO-lite avoidance tuning (round 24).
     pub avoid_radius: f32
     pub avoid_strength: f32
+    /// Store post-processed (LOS-smoothed) paths at set_target time (round
+    /// 129): nav_step and nav_step_avoiding then follow the shortcut polyline
+    /// transparently. False keeps raw grid paths bit-for-bit.
+    pub smooth_paths: bool = false
 }
 
 pub fn nav_world_new(w: u64, h: u64) -> NavWorld {
@@ -158,6 +162,34 @@ pub fn nav_set_target(mut nw: NavWorld, id: u64, tx: u64, ty: u64) -> bool {
     nw.agents[ai].ty = ty
     nw.agents[ai].has_target = true
     nw.agents[ai].finished = false
+    if nw.smooth_paths {
+        let sm = nav_path_smoothed(nw, id)
+        // Rebuild the flat store with this agent's window replaced by the
+        // smoothed polyline; other agents' segments shift accordingly.
+        let np = Vec.new<Cell>()
+        let noff = Vec.new<u64>()
+        let nlen = Vec.new<u64>()
+        let seg = 0u64
+        while seg < nw.agents.len() {
+            noff.push(np.len())
+            if seg == ai {
+                nlen.push(sm.len())
+                let k = 0u64
+                while k < sm.len() { np.push(sm[k]); k = k + 1u64 }
+            } else {
+                nlen.push(nw.path_len[seg])
+                let o = nw.path_off[seg]
+                let l = nw.path_len[seg]
+                let k = 0u64
+                while k < l { np.push(nw.paths[o + k]); k = k + 1u64 }
+            }
+            seg = seg + 1u64
+        }
+        nw.paths = np
+        nw.path_off = noff
+        nw.path_len = nlen
+        nw.path_idx[ai] = 0u64
+    }
     return true
 }
 
