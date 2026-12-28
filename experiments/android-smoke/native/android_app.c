@@ -143,13 +143,14 @@ static void smoke_beep_build(void) {
     }
 }
 
-static void smoke_beep_cb(AAudioStream *stream, void *opaque, void *data, int32_t num_frames) {
+static int smoke_beep_cb(AAudioStream *stream, void *opaque, void *data, int32_t num_frames) {
     (void)stream;
     (void)opaque;
     int16_t *out = (int16_t *)data;
     for (int32_t i = 0; i < num_frames; i++) {
         out[i] = g_beep_pos < BEEP_SAMPLES ? g_beep[g_beep_pos++] : 0;
     }
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 
 static void smoke_beep_play(void) {
