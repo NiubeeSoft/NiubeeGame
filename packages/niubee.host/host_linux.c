@@ -402,7 +402,7 @@ int nh_begin_frame(void) {
     if (!g_ctx.ready) return 1;
     nh_pump_events();
     g_frame_count++;
-    if (g_max_frames != 0 && g_frame_count >= g_max_frames) g_ctx.quit = 1;
+    if (g_max_frames != 0 && g_frame_count > g_max_frames) g_ctx.quit = 1;
     return g_ctx.quit ? 1 : 0;
 }
 
@@ -438,8 +438,6 @@ int nh_present(void) {
     }
     WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
     wgpuSurfaceGetCurrentTexture(g_ctx.surface, &st);
-    fprintf(stderr, "nh-linux diag: present gotex status=%d tex=%p fmt=%d\n",
-            (int)st.status, (void *)st.texture, (int)g_surf_fmt);
     if ((st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
          st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) || st.texture == NULL) {
         return 1;
@@ -630,7 +628,6 @@ int nh_upload_atlas(const uint8_t *px, uint32_t w, uint32_t h) {
 /// parity with the windowed hosts; the headless host always renders offscreen).
 int nh_draw_instances(const float *inst, uint64_t n, int offscreen) {
     (void)offscreen;
-    fprintf(stderr, "nh-linux diag: instances enter, stview=%p\n", (void *)g_ctx.stview);
     if (!g_ctx.ready || n == 0 || inst == NULL || g_ctx.ipipe == NULL || g_ctx.ubg == NULL) return 1;
     nh_gi_ensure();
     uint64_t bytes = n * NH_INST_FLOATS * sizeof(float);
@@ -670,7 +667,6 @@ int nh_draw_instances(const float *inst, uint64_t n, int offscreen) {
 
 /// Additive light-glow pass into the light target (verbatim structure).
 int nh_draw_lights(const float *inst, uint64_t n) {
-    fprintf(stderr, "nh-linux diag: lights enter, ltview=%p\n", (void *)g_ctx.ltview);
     if (!g_ctx.ready || n == 0 || inst == NULL || g_ctx.lpipe == NULL || g_ctx.ubg == NULL) return 1;
     nh_gi_ensure();
     uint64_t bytes = n * NH_INST_FLOATS * sizeof(float);
