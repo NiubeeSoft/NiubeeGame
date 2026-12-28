@@ -213,6 +213,10 @@ static void on_work_done_ib(WGPUQueueWorkDoneStatus st, WGPUStringView m, void *
 }
 
 
+/// Forward decl: defined below next to nh_init_offscreen; both init modes
+/// share it so windowed mode gets the full instance/light pipeline set.
+static int nh_build_inst_pipes(void);
+
 int nh_init(int w, int h, const char *title) {
     if (g_ctx.ready) return 1;
     @autoreleasepool {
@@ -229,7 +233,7 @@ int nh_init(int w, int h, const char *title) {
         view.wantsLayer = YES;
         g_ctx.layer = [CAMetalLayer layer];
         g_ctx.layer.device = MTLCreateSystemDefaultDevice();
-        g_ctx.layer.pixelFormat = MTLPixelFormatBGRA8Unorm_sRGB;
+        g_ctx.layer.pixelFormat = MTLPixelFormatBGRA8Unorm /* match hardcoded pipeline targets; same gamma as mac offscreen */;
         CGFloat scale = [NSScreen mainScreen].backingScaleFactor;
         g_ctx.layer.contentsScale = scale;
         g_ctx.layer.drawableSize = CGSizeMake(rect.size.width * scale, rect.size.height * scale);
@@ -358,6 +362,11 @@ int nh_init(int w, int h, const char *title) {
         g_ctx.pipeline = wgpuDeviceCreateRenderPipeline(g_ctx.device, &rpd);
         if (g_ctx.pipeline == NULL) return 0;
 
+        // Full instance/light pipeline set + fixed scene extents so the lazy
+        // GI/composite ensure works in windowed mode too (win-demo path).
+        g_ctx.ow = (uint32_t)w;
+        g_ctx.oh = (uint32_t)h;
+        if (!nh_build_inst_pipes()) return 0;
         g_ctx.ready = 1;
         return 1;
     }
@@ -451,6 +460,101 @@ static void on_map_cb(WGPUMapAsyncStatus st, WGPUStringView m, void *u1, void *u
 
 /// Headless init: wgpu device + quad pipeline + persistent offscreen target.
 /// Touches no AppKit object, so exit never trips the scene-lifecycle check.
+/// Shared GPU setup for the instance/light render path: unit-quad vertex
+/// buffer, triple instance buffers, instanced WGSL module, and the two
+/// pipelines (scene opaque, light additive). Called by BOTH windowed and
+/// offscreen init so every mode gets the full win-demo pipeline set.
+static int nh_build_inst_pipes(void) {
+    // Unit quad (corner, corner-uv) + instance triple buffers + instanced pipeline.
+    {
+        static const float uqverts[6 * 4] = {
+            -1, -1, 0, 0,   1, -1, 1, 0,   1, 1, 1, 1,
+            -1, -1, 0, 0,   1, 1, 1, 1,   -1, 1, 0, 1,
+        };
+        WGPUBufferDescriptor qd = WGPU_BUFFER_DESCRIPTOR_INIT;
+        qd.size = sizeof(uqverts);
+        qd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+        g_ctx.uq = wgpuDeviceCreateBuffer(g_ctx.device, &qd);
+        wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uq, 0, uqverts, sizeof(uqverts));
+        WGPUBufferDescriptor id = WGPU_BUFFER_DESCRIPTOR_INIT;
+        id.size = (uint64_t)NH_MAX_QUADS_VERTS * NH_INST_FLOATS * sizeof(float);
+        id.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+        for (int b = 0; b < 3; b++) {
+            g_ctx.ibuf[b] = wgpuDeviceCreateBuffer(g_ctx.device, &id);
+            g_ctx.ib_done[b] = 1;
+        }
+        g_ctx.ib_ix = 0;
+        WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+        wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+        wsl.code = sv(kInstWgsl);
+        WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+        smd.nextInChain = (WGPUChainedStruct *)&wsl;
+        WGPUShaderModule imod = wgpuDeviceCreateShaderModule(g_ctx.device, &smd);
+        if (imod == NULL) return 0;
+        WGPUVertexAttribute ia[6];
+        ia[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 0 };
+        ia[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 8, .shaderLocation = 1 };
+        ia[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 2 };
+        ia[3] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 8, .shaderLocation = 3 };
+        ia[4] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 16, .shaderLocation = 4 };
+        ia[5] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 28, .shaderLocation = 5 };
+        WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+        vbl.arrayStride = 16;
+        vbl.stepMode = WGPUVertexStepMode_Vertex;
+        vbl.attributeCount = 2;
+        vbl.attributes = ia;
+        WGPUVertexBufferLayout vbl2 = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+        vbl2.arrayStride = 36;
+        vbl2.stepMode = WGPUVertexStepMode_Instance;
+        vbl2.attributeCount = 4;
+        vbl2.attributes = &ia[2];
+        WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+        vstate.module = imod;
+        vstate.entryPoint = sv("vs");
+        WGPUVertexBufferLayout bufs[2] = { vbl, vbl2 };
+        vstate.bufferCount = 2;
+        vstate.buffers = bufs;
+        WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+        cts.format = WGPUTextureFormat_BGRA8Unorm;
+        WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+        fstate.module = imod;
+        fstate.entryPoint = sv("fs");
+        fstate.targetCount = 1;
+        fstate.targets = &cts;
+        WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        rpd.label = sv("nh-inst-pipeline");
+        rpd.layout = g_ctx.playout;
+        rpd.vertex = vstate;
+        rpd.fragment = &fstate;
+        rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        g_ctx.ipipe = wgpuDeviceCreateRenderPipeline(g_ctx.device, &rpd);
+        if (g_ctx.ipipe == NULL) return 0;
+        WGPUBlendComponent bc = WGPU_BLEND_COMPONENT_INIT;
+        bc.srcFactor = WGPUBlendFactor_One;
+        bc.dstFactor = WGPUBlendFactor_One;
+        bc.operation = WGPUBlendOperation_Add;
+        WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
+        bs.color = bc;
+        bs.alpha = bc;
+        WGPUColorTargetState lcts = WGPU_COLOR_TARGET_STATE_INIT;
+        lcts.format = WGPUTextureFormat_BGRA8Unorm;
+        lcts.blend = &bs;
+        WGPUFragmentState lfstate = WGPU_FRAGMENT_STATE_INIT;
+        lfstate.module = imod;
+        lfstate.entryPoint = sv("fs_light");
+        lfstate.targetCount = 1;
+        lfstate.targets = &lcts;
+        WGPURenderPipelineDescriptor lrpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+        lrpd.label = sv("nh-light-pipeline");
+        lrpd.layout = g_ctx.playout;
+        lrpd.vertex = vstate;
+        lrpd.fragment = &lfstate;
+        lrpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+        g_ctx.lpipe = wgpuDeviceCreateRenderPipeline(g_ctx.device, &lrpd);
+    }
+    return 1;
+}
+
 int nh_init_offscreen(int w, int h) {
     if (g_ctx.ready) return 1;
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
@@ -558,93 +662,7 @@ int nh_init_offscreen(int w, int h) {
     g_ctx.ow = w;
     g_ctx.oh = h;
 
-    // Unit quad (corner, corner-uv) + instance triple buffers + instanced pipeline.
-    {
-        static const float uqverts[6 * 4] = {
-            -1, -1, 0, 0,   1, -1, 1, 0,   1, 1, 1, 1,
-            -1, -1, 0, 0,   1, 1, 1, 1,   -1, 1, 0, 1,
-        };
-        WGPUBufferDescriptor qd = WGPU_BUFFER_DESCRIPTOR_INIT;
-        qd.size = sizeof(uqverts);
-        qd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
-        g_ctx.uq = wgpuDeviceCreateBuffer(g_ctx.device, &qd);
-        wgpuQueueWriteBuffer(g_ctx.queue, g_ctx.uq, 0, uqverts, sizeof(uqverts));
-        WGPUBufferDescriptor id = WGPU_BUFFER_DESCRIPTOR_INIT;
-        id.size = (uint64_t)NH_MAX_QUADS_VERTS * NH_INST_FLOATS * sizeof(float);
-        id.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
-        for (int b = 0; b < 3; b++) {
-            g_ctx.ibuf[b] = wgpuDeviceCreateBuffer(g_ctx.device, &id);
-            g_ctx.ib_done[b] = 1;
-        }
-        g_ctx.ib_ix = 0;
-        WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
-        wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
-        wsl.code = sv(kInstWgsl);
-        WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
-        smd.nextInChain = (WGPUChainedStruct *)&wsl;
-        WGPUShaderModule imod = wgpuDeviceCreateShaderModule(g_ctx.device, &smd);
-        if (imod == NULL) return 0;
-        WGPUVertexAttribute ia[6];
-        ia[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 0 };
-        ia[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 8, .shaderLocation = 1 };
-        ia[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 2 };
-        ia[3] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 8, .shaderLocation = 3 };
-        ia[4] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 16, .shaderLocation = 4 };
-        ia[5] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 28, .shaderLocation = 5 };
-        WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-        vbl.arrayStride = 16;
-        vbl.stepMode = WGPUVertexStepMode_Vertex;
-        vbl.attributeCount = 2;
-        vbl.attributes = ia;
-        WGPUVertexBufferLayout vbl2 = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
-        vbl2.arrayStride = 36;
-        vbl2.stepMode = WGPUVertexStepMode_Instance;
-        vbl2.attributeCount = 4;
-        vbl2.attributes = &ia[2];
-        WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
-        vstate.module = imod;
-        vstate.entryPoint = sv("vs");
-        WGPUVertexBufferLayout bufs[2] = { vbl, vbl2 };
-        vstate.bufferCount = 2;
-        vstate.buffers = bufs;
-        WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
-        cts.format = WGPUTextureFormat_BGRA8Unorm;
-        WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
-        fstate.module = imod;
-        fstate.entryPoint = sv("fs");
-        fstate.targetCount = 1;
-        fstate.targets = &cts;
-        WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        rpd.label = sv("nh-inst-pipeline");
-        rpd.layout = g_ctx.playout;
-        rpd.vertex = vstate;
-        rpd.fragment = &fstate;
-        rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-        g_ctx.ipipe = wgpuDeviceCreateRenderPipeline(g_ctx.device, &rpd);
-        if (g_ctx.ipipe == NULL) return 0;
-        WGPUBlendComponent bc = WGPU_BLEND_COMPONENT_INIT;
-        bc.srcFactor = WGPUBlendFactor_One;
-        bc.dstFactor = WGPUBlendFactor_One;
-        bc.operation = WGPUBlendOperation_Add;
-        WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
-        bs.color = bc;
-        bs.alpha = bc;
-        WGPUColorTargetState lcts = WGPU_COLOR_TARGET_STATE_INIT;
-        lcts.format = WGPUTextureFormat_BGRA8Unorm;
-        lcts.blend = &bs;
-        WGPUFragmentState lfstate = WGPU_FRAGMENT_STATE_INIT;
-        lfstate.module = imod;
-        lfstate.entryPoint = sv("fs_light");
-        lfstate.targetCount = 1;
-        lfstate.targets = &lcts;
-        WGPURenderPipelineDescriptor lrpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
-        lrpd.label = sv("nh-light-pipeline");
-        lrpd.layout = g_ctx.playout;
-        lrpd.vertex = vstate;
-        lrpd.fragment = &lfstate;
-        lrpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
-        g_ctx.lpipe = wgpuDeviceCreateRenderPipeline(g_ctx.device, &lrpd);
-    }
+    if (!nh_build_inst_pipes()) return 0;
 
 
     g_ctx.ready = 1;
@@ -858,7 +876,10 @@ static void nh_gi_ensure(void) {
     cvstate.bufferCount = 1;
     cvstate.buffers = &cvbl;
     WGPUColorTargetState ccts = WGPU_COLOR_TARGET_STATE_INIT;
-    ccts.format = WGPUTextureFormat_BGRA8Unorm;
+    // Composite target must match the presentation surface's format: windowed
+    // presents into the CAMetalLayer surface (sRGB on mac), offscreen reads back
+    // into the BGRA8Unorm g_otex. Mismatch = validation error at encoder finish.
+    ccts.format = g_ctx.surface != NULL ? g_ctx.format : WGPUTextureFormat_BGRA8Unorm;
     WGPUFragmentState cfstate = WGPU_FRAGMENT_STATE_INIT;
     cfstate.module = cmod;
     cfstate.entryPoint = sv("fs_comp");
@@ -937,6 +958,11 @@ int nh_present(void) {
 /// Pass 3: multiply-composite scene x light into the presentation target
 /// (offscreen readback buffer on mac), then hand pixels to the caller.
 int nh_composite(void) {
+    // Windowed mode: composite presents straight into the window surface
+    // (mirrors host_win.c, where present == composite); ensure the GI and
+    // composite resources exist first. Offscreen mode keeps the readback
+    // buffer path used by pkg/ui consumers (m2-window).
+    if (g_ctx.surface != NULL) { nh_gi_ensure(); return nh_present(); }
     if (!g_ctx.ready || g_ctx.cpipeline == NULL || g_ctx.cbg == NULL || g_otex == NULL) return 1;
     WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_ctx.device, &ced);
