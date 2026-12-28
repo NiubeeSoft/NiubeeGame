@@ -19,7 +19,7 @@
 | Node 树 / SceneTree | `node_tree.blood`：父索引扁平表 + 世界变换累积（world = parent_world × local） | W3a 已有 |
 | Raycast / RaycastHit | `ray3_aabb/ray3_mesh`（collide3d） | 已有 |
 | Rigidbody / Collider / Trigger | W4：物理组件化（move_resolve 已具备解算原语） | W4 |
-| Scene / Prefab 序列化 | `scene.blood` Scene↔World + JSON | 已有 |
+| Scene / Prefab 序列化 | `scene.blood`（平台游戏专用）+ `packed_scene.blood`（通用 PackedScene：命名节点 + 父名引用解析） | W3b 已有 |
 | Camera / Light / MeshRenderer 组件 | W5：渲染组件绑定宿主符号（nh_draw_* 已是组件化原语） | W5 |
 | AudioSource / ParticleSystem 组件 | audio/particle 模块已组件化数据形态 | 已有数据层 |
 | Coroutines / Tasks | Blood 结构化并发（tasks/races/scoped cancellation） | 已有 |
@@ -44,7 +44,7 @@
 | W1（本轮） | `quaternion.blood`、`time.blood`、`input_actions.blood` | 单元+性质测试 |
 | W2（已交付） | `lifecycle.blood`：LcWorld/LcNode/LcCall，lc_add/remove/set_enabled/fixed_step/render_frame/emit_trigger | 单元+确定性测试 |
 | W3a（已交付） | `node_tree.blood`：NtWorld/NtNode，nt_add/remove/set_parent/child_count/world_transform，环检测 + 深度上限 | 单元+确定性测试 |
-| W3b | Scene/Prefab 序列化升级（嵌套组件、引用解析） | 往返测试 |
+| W3b（已交付） | `packed_scene.blood`：PackedScene/PsNode，ps_add/to_tree/save/load，父名引用严格解析 | 往返+确定性测试 |
 | W4 | 物理组件化（Rigidbody/Collider/Trigger 基于 move_resolve/ray3） | 单测+demo |
 | W5 | 渲染组件（Camera/Light/MeshRenderer）绑定宿主符号 | 像素断言 |
 
@@ -88,13 +88,23 @@
   遍历带 NT_MAX_DEPTH=32 上限兜底；含子节点的删除被拒绝（不变量显式化）。5 个测试
   覆盖三级链复合、90° 旋转数值期望、环/重复/容量拒绝、双世界逐位一致。
 
+### Round 4 交付
+
+- **PackedScene**（`runtime/packed_scene.blood`）：Godot .tscn/PackedScene 的通用对标——
+  扁平有序命名节点记录，层级用**父名引用**表达，加载时单趟前向解析（父必须先于子出现，
+  结构上不可能成环）。每节点本地 Transform3D 序列化为位置 + 单位四元数（basis→quat 用
+  迹优先分支的标准矩阵转四元数算法，经 90° 数值用例与往返测试验证）。**引用解析严格化**：
+  悬空父名使整个文档无效（Option::None），不静默提升为根——坏场景响亮且确定地失败。
+  ps_save/ps_load 走 @derive(std.Json)，保存逐字节确定。4 个测试：三级树存档往返世界
+  变换一致、悬空引用拒绝、重名/容量拒绝、保存确定性。
+
 ### 后续路线（对齐 Godot 概念，逐轮推进）
 
 | Godot 概念 | Niubee 落点 | 阶段 |
 |---|---|---|
 | ~~`_process` / `_physics_process` / `_ready`~~ | ~~组件 trait 生命周期~~ → `lifecycle.blood` 已交付 | ✅ W2 |
 | ~~Node 树 / 父子继承变换~~ | ~~LcWorld 父索引~~ → `node_tree.blood` 已交付 | ✅ W3a |
-| Scene / PackedScene | scene.blood JSON 升级（嵌套组件、引用解析） | W3b |
+| ~~Scene / PackedScene~~ | ~~scene.blood JSON 升级~~ → `packed_scene.blood` 已交付 | ✅ W3b |
 | RigidBody / CollisionShape / Area | move_resolve + collide3d 组件化 | W4 |
 | Camera3D / Light3D / MeshInstance3D | 宿主渲染符号绑定（nh_draw_*） | W5 |
 | Groups / call_deferred / Timer / Tween | 世界级辅助设施 | W5+ |

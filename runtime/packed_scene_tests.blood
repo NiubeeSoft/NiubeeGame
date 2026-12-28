@@ -1,0 +1,78 @@
+namespace niubee.runtime
+
+fn ps_vclose(a: Vec3, b: Vec3, e: f32) -> bool {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    (dx < e && -dx < e) && (dy < e && -dy < e) && (dz < e && -dz < e)
+}
+
+fn ps_name(i: u64) -> str {
+    let s = "n"
+    std.text.push_u64(mut s, i)
+    return s
+}
+
+test "packed scene: authored tree survives save/load round-trip" {
+    let s = ps_new()
+    let root_t = transform_from_trs(v3(5.0f32, 0.0f32, -2.0f32), quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.9f32))
+    assert ps_add(mut s, "root", "", root_t)
+    let mid_t = transform_from_trs(v3(0.0f32, 3.0f32, 0.0f32), quat_from_axis_angle(v3(1.0f32, 0.0f32, 0.0f32), -0.6f32))
+    assert ps_add(mut s, "mid", "root", mid_t)
+    let leaf_t = transform_from_trs(v3(1.0f32, 0.0f32, 0.0f32), quat_identity())
+    assert ps_add(mut s, "leaf", "mid", leaf_t)
+    let text = ps_save(s)
+    let s2: PackedScene = ps_load(text)?
+    assert s2.nodes.len() == 3u64
+    let tw = ps_to_tree(s2)
+    let orig = ps_to_tree(s)
+    let ok = false
+    if tw is .Some(w) {
+        if orig is .Some(wo) {
+            let wl = nt_world_transform(w, 2u64)
+            let wol = nt_world_transform(wo, 2u64)
+            if wl is .Some(a) {
+                if wol is .Some(b) {
+                    ok = ps_vclose(a.origin, b.origin, 1.0e-5) && ps_vclose(a.basis.x, b.basis.x, 1.0e-5) && ps_vclose(a.basis.y, b.basis.y, 1.0e-5) && ps_vclose(a.basis.z, b.basis.z, 1.0e-5)
+                }
+            }
+        }
+    }
+    assert ok
+    // Hierarchy shape survived too.
+    let shape_ok = false
+    if tw is .Some(w) {
+        shape_ok = nt_child_count(w, 0u64) == 1u64 && nt_child_count(w, 1u64) == 1u64 && nt_child_count(w, 2u64) == 0u64
+    }
+    assert shape_ok
+}
+
+test "packed scene: unknown parent makes the document invalid" {
+    let s = ps_new()
+    let n = PsNode { name: "orphan", parent: "ghost", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32 }
+    s.nodes.push(n)
+    assert ps_to_tree(s) is .None
+    // ps_add refuses dangling parents up front.
+    let s2 = ps_new()
+    assert !ps_add(mut s2, "a", "nope", transform_identity())
+}
+
+test "packed scene: duplicate names and capacity refused" {
+    let s = ps_new()
+    assert ps_add(mut s, "a", "", transform_identity())
+    assert !ps_add(mut s, "a", "", transform_identity())
+    let big = ps_new()
+    let i = 0u64
+    while i < PS_MAX_NODES {
+        assert ps_add(mut big, ps_name(i), "", transform_identity())
+        i = i + 1u64
+    }
+    assert !ps_add(mut big, ps_name(PS_MAX_NODES), "", transform_identity())
+}
+
+test "packed scene: save is deterministic byte-for-byte" {
+    let s = ps_new()
+    assert ps_add(mut s, "r", "", transform_from_trs(v3(1.0f32, 2.0f32, 3.0f32), quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 0.4f32)))
+    assert ps_add(mut s, "c", "r", transform_from_trs(v3(-1.0f32, 0.5f32, 0.0f32), quat_identity()))
+    assert ps_save(s) == ps_save(s)
+}

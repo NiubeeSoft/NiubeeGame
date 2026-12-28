@@ -1,0 +1,143 @@
+namespace niubee.runtime
+
+// PackedScene (W3b of docs/engine-api-spec.md, Godot-benchmarked): the generic
+// scene document behind Godot's .tscn/PackedScene. A flat, ordered list of
+// named node records; the hierarchy is expressed through parent NAME references
+// that are resolved at load time (a parent must appear before its children, so
+// cycles are structurally impossible and resolution is a single forward pass).
+// Each node carries a local Transform3D serialized as position + unit quaternion.
+//
+// Reference resolution is strict: an unknown parent name makes the whole
+// document invalid (Option::None) rather than silently promoting to a root -
+// broken scenes fail loudly and deterministically.
+
+pub const PS_MAX_NODES: u64 = 128u64
+
+@derive(std.Json) pub struct PsNode {
+    pub name: str
+    /// Parent node name; "" means root. Must name an earlier node.
+    pub parent: str = ""
+    pub px: f32 = 0.0f32
+    pub py: f32 = 0.0f32
+    pub pz: f32 = 0.0f32
+    pub qx: f32 = 0.0f32
+    pub qy: f32 = 0.0f32
+    pub qz: f32 = 0.0f32
+    pub qw: f32 = 1.0f32
+}
+
+@derive(std.Json) pub struct PackedScene {
+    pub version: u64 = 1u64
+    pub nodes: Vec<PsNode>
+}
+
+pub fn ps_new() -> PackedScene {
+    PackedScene { version: 1u64, nodes: Vec.new<PsNode>() }
+}
+
+/// Basis (axis images as columns) back to a unit quaternion, trace-based
+/// branch selection. Verified against quat_from_axis_angle by round-trip tests.
+fn ps_basis_to_quat(b: Basis) -> Quat {
+    let tr = b.x.x + b.y.y + b.z.z
+    if tr > 0.0f32 {
+        let s = std.f32.sqrt(tr + 1.0f32) * 2.0f32
+        Quat {
+            x: (b.y.z - b.z.y) / s,
+            y: (b.z.x - b.x.z) / s,
+            z: (b.y.x - b.x.y) / s,
+            w: 0.25f32 * s,
+        }
+    } else if b.x.x > b.y.y && b.x.x > b.z.z {
+        let s = std.f32.sqrt(1.0f32 + b.x.x - b.y.y - b.z.z) * 2.0f32
+        Quat {
+            x: 0.25f32 * s,
+            y: (b.x.y + b.y.x) / s,
+            z: (b.x.z + b.z.x) / s,
+            w: (b.y.z - b.z.y) / s,
+        }
+    } else if b.y.y > b.z.z {
+        let s = std.f32.sqrt(1.0f32 + b.y.y - b.x.x - b.z.z) * 2.0f32
+        Quat {
+            x: (b.x.y + b.y.x) / s,
+            y: 0.25f32 * s,
+            z: (b.y.z + b.z.y) / s,
+            w: (b.z.x - b.x.z) / s,
+        }
+    } else {
+        let s = std.f32.sqrt(1.0f32 + b.z.z - b.x.x - b.y.y) * 2.0f32
+        Quat {
+            x: (b.z.x + b.x.z) / s,
+            y: (b.z.y + b.y.z) / s,
+            z: 0.25f32 * s,
+            w: (b.x.y - b.y.x) / s,
+        }
+    }
+}
+
+/// Append a node record. Fails on capacity or duplicate name. The parent (when
+/// non-empty) must already exist in the document: parents precede children.
+pub fn ps_add(mut s: PackedScene, move name: str, move parent: str, t: Transform3D) -> bool {
+    if s.nodes.len() >= PS_MAX_NODES { return false }
+    let dup = false
+    let j = 0u64
+    while j < s.nodes.len() {
+        if s.nodes[j].name == name { dup = true }
+        j = j + 1u64
+    }
+    if dup { return false }
+    if parent != "" {
+        let has_parent = false
+        let k = 0u64
+        while k < s.nodes.len() {
+            if s.nodes[k].name == parent { has_parent = true }
+            k = k + 1u64
+        }
+        if !has_parent { return false }
+    }
+    let q = ps_basis_to_quat(t.basis)
+    s.nodes.push(PsNode {
+        name: name,
+        parent: parent,
+        px: t.origin.x, py: t.origin.y, pz: t.origin.z,
+        qx: q.x, qy: q.y, qz: q.z, qw: q.w,
+    })
+    return true
+}
+
+/// Resolve the document into a live NtWorld (node ids = record indices).
+/// Returns None when any parent name does not resolve to an earlier record.
+pub fn ps_to_tree(s: PackedScene) -> Option<NtWorld> {
+    let tw = nt_world_new()
+    let i = 0u64
+    while i < s.nodes.len() {
+        let n = s.nodes[i]
+        let q = Quat { x: n.qx, y: n.qy, z: n.qz, w: n.qw }
+        let t = Transform3D { basis: basis_from_quat(q), origin: v3(n.px, n.py, n.pz) }
+        let pid = -1i64
+        if n.parent != "" {
+            let found = false
+            let j = 0u64
+            while j < i {
+                if s.nodes[j].name == n.parent {
+                    pid = j.to_i64()
+                    found = true
+                }
+                j = j + 1u64
+            }
+            if !found { return .None }
+        }
+        if !nt_add(mut tw, i, pid, t) { return .None }
+        i = i + 1u64
+    }
+    return .Some(tw)
+}
+
+/// Serialise the document to JSON text.
+pub fn ps_save(s: PackedScene) -> str {
+    std.json.encode(s)
+}
+
+/// Parse JSON text back into a document.
+pub fn ps_load(text: str) -> PackedScene fails { std.json.Bad } {
+    std.json.decode(text)?
+}
