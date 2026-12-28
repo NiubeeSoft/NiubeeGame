@@ -1,0 +1,83 @@
+namespace niubee.runtime
+
+fn uic_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+test "ui container: vbox stacks children top-down with separation" {
+    let w = ui_world_new(200.0f32, 300.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let child_anchor = UiAnchor { left: 0.0f32, top: 0.0f32, right: 1.0f32, bottom: 0.0f32 }
+    assert ui_add(mut w, 2u64, 1i64, child_anchor, ui_off_zero())
+    assert ui_add(mut w, 3u64, 1i64, child_anchor, ui_off_zero())
+    assert ui_add(mut w, 4u64, 1i64, child_anchor, ui_off_zero())
+    ui_set_want(mut w, 2u64, 0.0f32, 30.0f32)
+    ui_set_want(mut w, 3u64, 0.0f32, 40.0f32)
+    ui_set_want(mut w, 4u64, 0.0f32, 50.0f32)
+    ui_layout(mut w)
+    let specs = Vec.new<UiContainerSpec>()
+    specs.push(UiContainerSpec { owner: 1u64, mode: UIC_VBOX, separation: 10.0f32, margin: 0.0f32 })
+    ui_container_layout(mut w, specs)
+    // Heights 30/40/50 with 10px gaps: y = 0, 40, 90; full width.
+    assert uic_close(w.controls[1].rect.y, 0.0f32, 1.0e-5)
+    assert uic_close(w.controls[2].rect.y, 40.0f32, 1.0e-5)
+    assert uic_close(w.controls[3].rect.y, 90.0f32, 1.0e-5)
+    assert uic_close(w.controls[1].rect.h, 30.0f32, 1.0e-5)
+    assert uic_close(w.controls[1].rect.w, 200.0f32, 1.0e-5)
+}
+
+test "ui container: hbox stacks children left-right" {
+    let w = ui_world_new(300.0f32, 100.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let child_anchor = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 1.0f32 }
+    assert ui_add(mut w, 2u64, 1i64, child_anchor, ui_off_zero())
+    assert ui_add(mut w, 3u64, 1i64, child_anchor, ui_off_zero())
+    ui_set_want(mut w, 2u64, 60.0f32, 0.0f32)
+    ui_set_want(mut w, 3u64, 80.0f32, 0.0f32)
+    ui_layout(mut w)
+    let specs = Vec.new<UiContainerSpec>()
+    specs.push(UiContainerSpec { owner: 1u64, mode: UIC_HBOX, separation: 20.0f32, margin: 0.0f32 })
+    ui_container_layout(mut w, specs)
+    assert uic_close(w.controls[1].rect.x, 0.0f32, 1.0e-5)
+    assert uic_close(w.controls[2].rect.x, 80.0f32, 1.0e-5)
+    assert uic_close(w.controls[1].rect.w, 60.0f32, 1.0e-5)
+    assert uic_close(w.controls[1].rect.h, 100.0f32, 1.0e-5)
+}
+
+test "ui container: margin insets and center places" {
+    let w = ui_world_new(200.0f32, 100.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    assert ui_add(mut w, 2u64, 1i64, ui_anchor_full(), ui_off_zero())
+    ui_set_want(mut w, 2u64, 50.0f32, 40.0f32)
+    ui_layout(mut w)
+    let specs = Vec.new<UiContainerSpec>()
+    specs.push(UiContainerSpec { owner: 1u64, mode: UIC_MARGIN, separation: 0.0f32, margin: 20.0f32 })
+    ui_container_layout(mut w, specs)
+    // Margin: inset 20 on every side of the 200x100 owner.
+    assert uic_close(w.controls[1].rect.x, 20.0f32, 1.0e-5)
+    assert uic_close(w.controls[1].rect.y, 20.0f32, 1.0e-5)
+    assert uic_close(w.controls[1].rect.w, 160.0f32, 1.0e-5)
+    assert uic_close(w.controls[1].rect.h, 60.0f32, 1.0e-5)
+    // Center: 50x40 centered in 200x100 -> (75, 30).
+    let specs2 = Vec.new<UiContainerSpec>()
+    specs2.push(UiContainerSpec { owner: 1u64, mode: UIC_CENTER, separation: 0.0f32, margin: 0.0f32 })
+    ui_container_layout(mut w, specs2)
+    assert uic_close(w.controls[1].rect.x, 75.0f32, 1.0e-5)
+    assert uic_close(w.controls[1].rect.y, 30.0f32, 1.0e-5)
+}
+
+test "ui container: unknown owners skip; layout is deterministic" {
+    let w = ui_world_new(100.0f32, 100.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    ui_layout(mut w)
+    let specs = Vec.new<UiContainerSpec>()
+    // Unknown owner: silent no-op, no panic.
+    specs.push(UiContainerSpec { owner: 99u64, mode: UIC_VBOX, separation: 5.0f32, margin: 0.0f32 })
+    ui_container_layout(mut w, specs)
+    assert uic_close(w.controls[0].rect.w, 100.0f32, 1.0e-5)
+    // Repeated layout yields identical rects.
+    let x1 = w.controls[0].rect.x
+    ui_container_layout(mut w, specs)
+    assert w.controls[0].rect.x == x1
+}

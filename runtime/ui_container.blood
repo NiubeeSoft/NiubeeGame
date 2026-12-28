@@ -1,0 +1,103 @@
+namespace niubee.runtime
+
+// UI containers (Godot-benchmark round 16): automatic child layout on top of
+// the control foundation - the VBoxContainer / HBoxContainer / MarginContainer /
+// CenterContainer mental model. A container spec names an owner control and a
+// layout mode; ui_container_layout repositions the owner's children inside the
+// owner's resolved rect, in insertion order.
+//
+// Simplifications vs Godot (documented, deterministic by design): children use
+// their declared desired sizes (want_w/want_h) instead of minimum-size
+// propagation; the owner keeps its anchored rect (no auto-sizing to content);
+// one pass, no recursion. Enough for menus/HUDs built from simple stacks.
+
+pub const UIC_VBOX: u64 = 0u64
+pub const UIC_HBOX: u64 = 1u64
+pub const UIC_MARGIN: u64 = 2u64
+pub const UIC_CENTER: u64 = 3u64
+
+@derive(Copy) pub struct UiContainerSpec {
+    /// Id of the container control whose children get laid out.
+    pub owner: u64
+    pub mode: u64
+    /// Gap between stacked children (vbox/hbox).
+    pub separation: f32
+    /// Inset applied on every side (margin mode).
+    pub margin: f32
+}
+
+/// Run after ui_layout: reposition each container's children. Unknown owners
+/// are skipped silently (deterministic no-op); children keep insertion order.
+pub fn ui_container_layout(mut w: UiWorld, specs: Vec<UiContainerSpec>) {
+    let s = 0u64
+    while s < specs.len() {
+        let spec = specs[s]
+        // Locate the owner.
+        let oi = 0u64
+        let have_owner = false
+        while oi < w.controls.len() {
+            if w.controls[oi].id == spec.owner {
+                have_owner = true
+                break
+            }
+            oi = oi + 1u64
+        }
+        if !have_owner {
+            s = s + 1u64
+            continue
+        }
+        let or = w.controls[oi].rect
+        if spec.mode == UIC_VBOX {
+            let cy = or.y
+            let i = 0u64
+            while i < w.controls.len() {
+                if w.controls[i].parent == spec.owner.to_i64() {
+                    let ch = w.controls[i].want_h
+                    w.controls[i].rect = UiRect { x: or.x, y: cy, w: or.w, h: ch }
+                    cy = cy + ch + spec.separation
+                }
+                i = i + 1u64
+            }
+        } else if spec.mode == UIC_HBOX {
+            let cx = or.x
+            let i = 0u64
+            while i < w.controls.len() {
+                if w.controls[i].parent == spec.owner.to_i64() {
+                    let cw = w.controls[i].want_w
+                    w.controls[i].rect = UiRect { x: cx, y: or.y, w: cw, h: or.h }
+                    cx = cx + cw + spec.separation
+                }
+                i = i + 1u64
+            }
+        } else if spec.mode == UIC_MARGIN {
+            let i = 0u64
+            while i < w.controls.len() {
+                if w.controls[i].parent == spec.owner.to_i64() {
+                    w.controls[i].rect = UiRect {
+                        x: or.x + spec.margin,
+                        y: or.y + spec.margin,
+                        w: or.w - 2.0f32 * spec.margin,
+                        h: or.h - 2.0f32 * spec.margin,
+                    }
+                }
+                i = i + 1u64
+            }
+        } else if spec.mode == UIC_CENTER {
+            let i = 0u64
+            while i < w.controls.len() {
+                if w.controls[i].parent == spec.owner.to_i64() {
+                    let cw = w.controls[i].want_w
+                    let chh = w.controls[i].want_h
+                    w.controls[i].rect = UiRect {
+                        x: or.x + (or.w - cw) * 0.5f32,
+                        y: or.y + (or.h - chh) * 0.5f32,
+                        w: cw,
+                        h: chh,
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        s = s + 1u64
+    }
+}
