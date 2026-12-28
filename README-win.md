@@ -21,6 +21,8 @@ wgpu-native / Direct3D12 窗口渲染。本包随 CI 产出，附预编译 `win-
 | SPACE | 跳跃 |
 | ESC | 退出 |
 
+> 默认**不限帧**：游戏内 HUD 的 FPS 显示引擎真实渲染速率（通常 >60，取决于机器）；想锁垂直同步设环境变量 `NIUBEE_PRESENT=fifo`。
+>
 > 宿主层（`host_win.c`）已实现 XInput 手柄读取与震动（`nh_gamepad_buttons` /
 > `nh_gamepad_axes`），但本 demo 当前仅接入键盘输入；手柄接入是后续小改动。
 

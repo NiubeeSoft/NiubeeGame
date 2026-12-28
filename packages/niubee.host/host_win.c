@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 
 #define NH_MAX_QUADS_VERTS 65536u
 
@@ -58,6 +59,23 @@ typedef struct {
     int quit;
     int ready;
 } NHCtx;
+
+/// Present mode selection: NIUBEE_PRESENT env override (fifo|mailbox|immediate|
+/// relaxed); default Immediate = uncapped, so the fps counter shows the engine's
+/// true render rate instead of the panel refresh rate (demo tradeoff: tearing
+/// allowed; set NIUBEE_PRESENT=fifo for classic vsync pacing).
+static WGPUPresentMode nh_present_mode(void) {
+    static WGPUPresentMode cached = WGPUPresentMode_Fifo;
+    static int resolved = 0;
+    if (resolved) return cached;
+    resolved = 1;
+    const char *ev = getenv("NIUBEE_PRESENT");
+    if (ev == NULL || strcmp(ev, "immediate") == 0) cached = WGPUPresentMode_Immediate;
+    else if (strcmp(ev, "fifo") == 0) cached = WGPUPresentMode_Fifo;
+    else if (strcmp(ev, "mailbox") == 0) cached = WGPUPresentMode_Mailbox;
+    else if (strcmp(ev, "relaxed") == 0) cached = WGPUPresentMode_FifoRelaxed;
+    return cached;
+}
 
 static NHCtx g_ctx;
 
@@ -278,7 +296,7 @@ int nh_init(int w, int h, const char *title) {
     scfg.format = g_ctx.format;
     scfg.usage = WGPUTextureUsage_RenderAttachment;
     scfg.alphaMode = WGPUCompositeAlphaMode_Auto;
-    scfg.presentMode = WGPUPresentMode_Fifo;
+    scfg.presentMode = nh_present_mode();
     RECT rc;
     GetClientRect(g_ctx.hwnd, &rc);
     scfg.width = (uint32_t)(rc.right - rc.left);
@@ -509,7 +527,7 @@ int nh_begin_frame(void) {
             scfg.format = g_ctx.format;
             scfg.usage = WGPUTextureUsage_RenderAttachment;
             scfg.alphaMode = WGPUCompositeAlphaMode_Auto;
-            scfg.presentMode = WGPUPresentMode_Fifo;
+            scfg.presentMode = nh_present_mode();
             scfg.width = w;
             scfg.height = h;
             wgpuSurfaceConfigure(g_ctx.surface, &scfg);

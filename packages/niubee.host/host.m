@@ -15,6 +15,8 @@
 //   void nh_shutdown(void)
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
+#include <stdlib.h>
+#include <string.h>
 #include <AppKit/AppKit.h>
 #include <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
@@ -372,6 +374,23 @@ int nh_init(int w, int h, const char *title) {
     }
 }
 
+/// Present mode selection: NIUBEE_PRESENT env override (fifo|mailbox|immediate|
+/// relaxed); default Immediate = uncapped, so the fps counter shows the engine's
+/// true render rate instead of the panel refresh rate (demo tradeoff: tearing
+/// allowed; set NIUBEE_PRESENT=fifo for classic vsync pacing).
+static WGPUPresentMode nh_present_mode(void) {
+    static WGPUPresentMode cached = WGPUPresentMode_Fifo;
+    static int resolved = 0;
+    if (resolved) return cached;
+    resolved = 1;
+    const char *ev = getenv("NIUBEE_PRESENT");
+    if (ev == NULL || strcmp(ev, "immediate") == 0) cached = WGPUPresentMode_Immediate;
+    else if (strcmp(ev, "fifo") == 0) cached = WGPUPresentMode_Fifo;
+    else if (strcmp(ev, "mailbox") == 0) cached = WGPUPresentMode_Mailbox;
+    else if (strcmp(ev, "relaxed") == 0) cached = WGPUPresentMode_FifoRelaxed;
+    return cached;
+}
+
 int nh_begin_frame(void) {
     if (!g_ctx.ready) return 1;
     @autoreleasepool {
@@ -385,7 +404,7 @@ int nh_begin_frame(void) {
             scfg.format = g_ctx.format;
             scfg.usage = WGPUTextureUsage_RenderAttachment;
             scfg.alphaMode = WGPUCompositeAlphaMode_Auto;
-            scfg.presentMode = WGPUPresentMode_Fifo;
+            scfg.presentMode = nh_present_mode();
             scfg.width = (uint32_t)ds.width;
             scfg.height = (uint32_t)ds.height;
             wgpuSurfaceConfigure(g_ctx.surface, &scfg);
