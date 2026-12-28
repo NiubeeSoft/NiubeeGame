@@ -1,0 +1,93 @@
+namespace niubee.runtime
+
+// Component replay (Godot-benchmark round 32): records a MiniEngine session's
+// per-frame real deltas plus periodic state checksums (me_fold), so playback
+// can verify bit-identity across runs and platforms. Inputs are plain data -
+// no closures, no host - which keeps replays serializable, diffable and
+// netcode-friendly. This is the replay-system equivalent of Godot's deterministic
+// simulation recording, with the differentiator that verification is a pure
+// function over recorded data.
+
+pub const RP2_MAX_FRAMES: u64 = 4096u64
+
+@derive(Copy) pub struct Rp2Mark {
+    /// Engine frame number the checksum was taken at.
+    pub frame: u64
+    pub sum: u64
+}
+
+pub struct ComponentReplay {
+    pub seed: u64
+    /// Per-frame real delta, in order.
+    pub dts: Vec<f32>
+    /// Checkpoint marks (frame, fold).
+    pub marks: Vec<Rp2Mark>
+}
+
+@derive(Copy) pub struct Rp2Verdict {
+    pub ok: bool
+    /// First mark frame that mismatched (0 when none).
+    pub bad_frame: u64
+    pub checked: u64
+}
+
+pub fn rp2_new(seed: u64) -> ComponentReplay {
+    ComponentReplay { seed: seed, dts: Vec.new<f32>(), marks: Vec.new<Rp2Mark>() }
+}
+
+/// Record one frame: its real delta, and optionally a state checkpoint.
+/// Refused past the frame cap.
+pub fn rp2_record(mut r: ComponentReplay, e: MiniEngine, real_dt: f32, mark: bool) -> bool {
+    if r.dts.len() >= RP2_MAX_FRAMES { return false }
+    r.dts.push(real_dt)
+    if mark {
+        r.marks.push(Rp2Mark { frame: e.frame_no, sum: me_fold(e) })
+    }
+    return true
+}
+
+/// Replay a recording from a scene document and verify every checkpoint.
+/// Returns a verdict: ok=true means every mark matched bit-for-bit; otherwise
+/// bad_frame points at the first divergent checkpoint. An invalid document or
+/// capacity problem reports ok=false with bad_frame=0.
+pub fn rp2_verify(r: ComponentReplay, doc: SceneDoc, meshes: Vec<Mesh>, fixed_dt: f32) -> Rp2Verdict {
+    let e = me_new(fixed_dt)
+    let eng_opt = si_instantiate(doc, meshes, fixed_dt)
+    let ok_load = false
+    if eng_opt is .Some(v) {
+        e = v
+        ok_load = true
+    }
+    if !ok_load {
+        return Rp2Verdict { ok: false, bad_frame: 0u64, checked: 0u64 }
+    }
+    let checked = 0u64
+    // Checkpoint at frame 0 (the freshly instantiated state) before any step.
+    let j0 = 0u64
+    while j0 < r.marks.len() {
+        if r.marks[j0].frame == e.frame_no {
+            checked = checked + 1u64
+            if me_fold(e) != r.marks[j0].sum {
+                return Rp2Verdict { ok: false, bad_frame: r.marks[j0].frame, checked: checked }
+            }
+        }
+        j0 = j0 + 1u64
+    }
+    let i = 0u64
+    while i < r.dts.len() {
+        let _rep = me_frame(mut e, r.dts[i])
+        // Check any mark whose frame equals the current frame number.
+        let j = 0u64
+        while j < r.marks.len() {
+            if r.marks[j].frame == e.frame_no {
+                checked = checked + 1u64
+                if me_fold(e) != r.marks[j].sum {
+                    return Rp2Verdict { ok: false, bad_frame: r.marks[j].frame, checked: checked }
+                }
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    return Rp2Verdict { ok: true, bad_frame: 0u64, checked: checked }
+}

@@ -84,6 +84,28 @@ pub fn me_bind(mut e: MiniEngine, node: u64, mesh: u64) -> bool {
     return true
 }
 
+/// Deterministic state fold over the whole engine (physics bodies, time tick,
+/// frame counter, node/lifecycle counts) - the replay checkpoint value (round
+/// 32). Floats fold through truncated milli-units; wraparound is fine because
+/// identical states always produce identical folds.
+pub fn me_fold(e: MiniEngine) -> u64 {
+    let h = 0u64
+    let i = 0u64
+    while i < e.phy.bodies.len() {
+        let b = e.phy.bodies[i]
+        h = (h * 31u64 + ((b.pos.x * 1000.0f32 + 10000000.0f32).to_i64().to_u64())) % 1000000007u64
+        h = (h * 31u64 + ((b.pos.y * 1000.0f32 + 10000000.0f32).to_i64().to_u64())) % 1000000007u64
+        h = (h * 31u64 + ((b.pos.z * 1000.0f32 + 10000000.0f32).to_i64().to_u64())) % 1000000007u64
+        h = (h * 31u64 + ((b.vel.y * 1000.0f32 + 10000000.0f32).to_i64().to_u64())) % 1000000007u64
+        i = i + 1u64
+    }
+    h = (h * 31u64 + (e.t.tick)) % 1000000007u64
+    h = (h * 31u64 + (e.frame_no)) % 1000000007u64
+    h = (h * 31u64 + (e.nt.nodes.len())) % 1000000007u64
+    h = (h * 31u64 + (e.lc.nodes.len())) % 1000000007u64
+    return h
+}
+
 /// Run one render frame: advance the fixed-step accumulator, execute that many
 /// simulation ticks (lifecycle FIXED + physics + trigger hits), then produce
 /// the render-frame lifecycle calls and the compiled draw plan.

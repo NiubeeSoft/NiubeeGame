@@ -1,0 +1,100 @@
+namespace niubee.runtime
+
+fn rpc_doc() -> SceneDoc {
+    let d = si_doc_new()
+    d.statics.push(SiStatic { cx: 0.0f32, cy: -5.0f32, cz: 0.0f32, half: 5.0f32 })
+    let root = SiNode { name: "root", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: LC_F_ALL, mesh: -1i64 }
+    d.nodes.push(root)
+    let crate = SiNode { name: "crate", parent: "root", px: 1.0f32, py: 4.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: true, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    d.nodes.push(crate)
+    return d
+}
+
+fn rpc_meshes() -> Vec<Mesh> {
+    Vec.new<Mesh>()
+}
+
+test "replay comp: record then verify round-trips bit-exactly" {
+    let meshes = rpc_meshes()
+    let e0 = si_instantiate(rpc_doc(), meshes, 1.0f32 / 60.0f32)
+    let rec = rp2_new(42u64)
+    let r = rec
+    let e = me_new(1.0f32 / 60.0f32)
+    if e0 is .Some(v) { e = v } else { assert false }
+    let i = 0u64
+    while i < 120u64 {
+        assert rp2_record(mut r, e, 1.0f32 / 60.0f32, i % 30u64 == 0u64)
+        let _rep = me_frame(mut e, 1.0f32 / 60.0f32)
+        i = i + 1u64
+    }
+    assert r.dts.len() == 120u64
+    assert r.marks.len() == 4u64
+    let v = rp2_verify(r, rpc_doc(), meshes, 1.0f32 / 60.0f32)
+    assert v.ok
+    assert v.checked == 4u64
+    assert v.bad_frame == 0u64
+}
+
+test "replay comp: tampered delta diverges at the next mark" {
+    let meshes = rpc_meshes()
+    let e0 = si_instantiate(rpc_doc(), meshes, 1.0f32 / 60.0f32)
+    let r = rp2_new(7u64)
+    let e = me_new(1.0f32 / 60.0f32)
+    if e0 is .Some(v) { e = v } else { assert false }
+    let i = 0u64
+    while i < 90u64 {
+        assert rp2_record(mut r, e, 1.0f32 / 60.0f32, i % 30u64 == 0u64)
+        let _rep = me_frame(mut e, 1.0f32 / 60.0f32)
+        i = i + 1u64
+    }
+    // Tamper: double one early delta so playback diverges before frame 30.
+    r.dts[5] = r.dts[5] * 2.0f32
+    let v = rp2_verify(r, rpc_doc(), meshes, 1.0f32 / 60.0f32)
+    assert !v.ok
+    assert v.bad_frame == 30u64
+}
+
+test "replay comp: invalid document fails verification cleanly" {
+    let meshes = rpc_meshes()
+    let bad = si_doc_new()
+    let orphan = SiNode { name: "orphan", parent: "ghost", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    bad.nodes.push(orphan)
+    let r = rp2_new(1u64)
+    let e0 = si_instantiate(rpc_doc(), meshes, 1.0f32 / 60.0f32)
+    if e0 is .Some(e) {
+        assert rp2_record(mut r, e, 1.0f32 / 60.0f32, true)
+    }
+    let v = rp2_verify(r, bad, meshes, 1.0f32 / 60.0f32)
+    assert !v.ok && v.checked == 0u64
+}
+
+fn rpc_build_rec() -> ComponentReplay {
+    let meshes = rpc_meshes()
+    let e0 = si_instantiate(rpc_doc(), meshes, 1.0f32 / 60.0f32)
+    let r = rp2_new(99u64)
+    let e = me_new(1.0f32 / 60.0f32)
+    if e0 is .Some(v) { e = v } else { assert false }
+    let i = 0u64
+    while i < 60u64 {
+        assert rp2_record(mut r, e, 1.0f32 / 60.0f32, i % 20u64 == 0u64)
+        let _rep = me_frame(mut e, 1.0f32 / 60.0f32)
+        i = i + 1u64
+    }
+    return r
+}
+
+test "replay comp: identical recordings are identical data" {
+    let a = rpc_build_rec()
+    let b = rpc_build_rec()
+    assert a.dts.len() == b.dts.len() && a.marks.len() == b.marks.len()
+    let i = 0u64
+    while i < a.dts.len() {
+        assert a.dts[i] == b.dts[i]
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < a.marks.len() {
+        assert a.marks[j].frame == b.marks[j].frame && a.marks[j].sum == b.marks[j].sum
+        j = j + 1u64
+    }
+}
