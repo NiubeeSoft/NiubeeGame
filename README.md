@@ -38,13 +38,17 @@ conservation, finite state, and shortest-path optimality):
 - **Camera** — a 2D viewport system for scrolling levels: world↔screen transforms, bounds
   clamping, off-screen culling, smooth follow, and camera-aware rendering (see
   `experiments/camera-demo`).
+- **Screen shake** — deterministic impact juice (trig-only, no RNG → replay/netcode-safe and
+  native==WASM identical): decaying offsets from `ShakeState`, applied in both demos on
+  orb collection.
 
 ## Play it now — Android / iOS / desktop browser
 
 The engine compiles to a zero-import `wasm32-unknown-unknown` module that simulates and renders
 a procedural level **on the CPU**, blitted to a `<canvas>`. It runs in any browser — including
 phone browsers — with touch controls, tap-responsive movement, synthesised sound effects,
-particle effects, an installable PWA shell, and progress that persists across reloads.
+particle effects, deterministic screen-shake impact feedback, an installable PWA shell, and
+progress that persists across reloads.
 
 ![NiubeeGame web demo running in a browser](docs/assets/niubee-web-game-browser.png)
 
