@@ -29,3 +29,54 @@ test "scene tool: setprop and addnode guards" {
     // Still validates clean after edits.
     assert niubee.runtime.si_validate(d).len() == 0u64
 }
+
+test "scene tool: interactive render shows hover tint, focus outline and glyphs" {
+    // Mirrors the tool's world construction (round 92 preview path): root at
+    // (0,0), crate child at (1,4), node names as types and labels.
+    let w = niubee.runtime.ui_world_new(72.0f32, 72.0f32)
+    // Root mirrors the tool exactly: typed control at (0,0)-(32,24) with the
+    // zero-anchor struct, so the "root" theme record matches.
+    let wmut = w
+    let ba = niubee.runtime.UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let broot = niubee.runtime.UiOffsets { left: 0.0f32, top: 0.0f32, right: 32.0f32, bottom: 24.0f32 }
+    assert niubee.runtime.ui_add_typed(mut wmut, 0u64, -1i64, ba, broot, "root".clone())
+    let bo = niubee.runtime.UiOffsets { left: 1.0f32, top: 4.0f32, right: 33.0f32, bottom: 28.0f32 }
+    assert niubee.runtime.ui_add_typed(mut wmut, 1u64, 0i64, ba, bo, "crate".clone())
+    niubee.runtime.ui_set_label(mut wmut, 1u64, "crate".clone())
+    niubee.runtime.ui_layout(mut wmut)
+    let t = niubee.runtime.uit_new()
+    let rroot = niubee.runtime.UiThemeRec { type_name: "root", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.16f32, bg_g: 0.18f32, bg_b: 0.24f32, bg_a: 1.0f32, font_size: 16.0f32, padding: 2.0f32, hover_a: 1.0f32, hover_r: 0.9f32, hover_g: 0.25f32, hover_b: 0.25f32, focus_a: 1.0f32, focus_r: 1.0f32, focus_g: 0.85f32, focus_b: 0.1f32, set_mask: 63u64 }
+    assert niubee.runtime.uit_set(mut t, rroot)
+    let rcrate = niubee.runtime.UiThemeRec { type_name: "crate", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.45f32, bg_g: 0.3f32, bg_b: 0.18f32, bg_a: 1.0f32, font_size: 16.0f32, padding: 2.0f32, hover_a: 1.0f32, hover_r: 0.2f32, hover_g: 0.8f32, hover_b: 0.3f32, focus_a: 1.0f32, focus_r: 0.2f32, focus_g: 0.9f32, focus_b: 0.9f32, set_mask: 63u64 }
+    assert niubee.runtime.uit_set(mut t, rcrate)
+    // Pointer over the crate, focus on the root: hover tints the crate, the
+    // focus outline rings the root, and the label rasterizes as real glyphs.
+    let st = niubee.runtime.uist_new()
+    let foc = niubee.runtime.uist_focus(wmut, mut st, 0u64)
+    assert foc
+    let fb = niubee.runtime.fb_new(72u64, 72u64)
+    niubee.runtime.fb_clear(mut fb, 16u8, 16u8, 24u8)
+    niubee.runtime.ui_render_frame(mut fb, wmut, t, st, 17.0f32, 16.0f32)
+    let buf = niubee.runtime.uir_buf(fb)
+    // Crate interior: hover green (0.2,0.8,0.3) truncated to (51,204,76).
+    let (hr, hg, hb) = niubee.runtime.uir_at_w(buf, 72u64, 17u64, 16u64)
+    assert hr == 51u8 && hg == 204u8 && hb == 76u8
+    // Root corner: focus yellow (1.0,0.85,0.1) truncated to (255,216,25).
+    let (fr, fg2, fb2) = niubee.runtime.uir_at_w(buf, 72u64, 0u64, 0u64)
+    assert fr == 255u8 && fg2 == 216u8 && fb2 == 25u8
+    // Label glyph 'C' row0 (.##) lights x=4,5 at y=6 in foreground white.
+    let (cr, cg, cb2) = niubee.runtime.uir_at_w(buf, 72u64, 4u64, 6u64)
+    assert cr == 255u8 && cg == 255u8 && cb2 == 255u8
+    // Clear glyph column: hover-green background, red channel 51 (not the
+    // white foreground of a lit pixel).
+    let (cl, _, _) = niubee.runtime.uir_at_w(buf, 72u64, 3u64, 6u64)
+    assert cl == 51u8
+    // Base render (pointer off-screen, no focus): crate keeps its brown bg.
+    let st2 = niubee.runtime.uist_new()
+    let fb2b = niubee.runtime.fb_new(72u64, 72u64)
+    niubee.runtime.fb_clear(mut fb2b, 16u8, 16u8, 24u8)
+    niubee.runtime.ui_render_frame(mut fb2b, wmut, t, st2, -1.0f32, -1.0f32)
+    let buf2 = niubee.runtime.uir_buf(fb2b)
+    let (br, bg3, bb) = niubee.runtime.uir_at_w(buf2, 72u64, 17u64, 16u64)
+    assert br == 114u8 && bg3 == 76u8 && bb == 45u8
+}
