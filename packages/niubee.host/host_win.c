@@ -985,8 +985,8 @@ int nh_draw_mesh_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64
     h.light_view = g_ctx.ltview;
     h.atlas_view = g_ctx.aview;
     h.sampler = g_ctx.asamp;
-    h.width = (uint32_t)g_ctx.ow;
-    h.height = (uint32_t)g_ctx.oh;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
     return nh3d_draw_mesh(&h, verts, nv, idx, ni, view_proj, light, ambient, clear_first);
 }
 
