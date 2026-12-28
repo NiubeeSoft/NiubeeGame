@@ -290,7 +290,6 @@ int nh_init(int w, int h, const char *title) {
         for (int i = 0; i < 1000000 && g_ctx.adapter == NULL; i++) wgpuInstanceProcessEvents(g_ctx.instance);
     }
     if (g_ctx.adapter == NULL) return 0;
-    fprintf(stderr, "nh: adapter backendType=%d\n", (int)g_ctx.adapter->backendType);
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     WGPURequestDeviceCallbackInfo di = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     di.mode = WGPUCallbackMode_AllowSpontaneous;
