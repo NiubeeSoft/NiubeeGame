@@ -291,3 +291,35 @@ test "ui render: scrollbar visibility policy overrides overflow" {
     fb_clear(mut fb4, 0u8, 0u8, 0u8)
     assert uir_draw_scrollbars(mut fb4, w) == 1u64
 }
+
+test "ui render: z index orders overlapping controls" {
+    let th = uit_new()
+    let rp = UiThemeRec { type_name: "Panel".clone(), fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 1.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    let rb = UiThemeRec { type_name: "Button".clone(), fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 1.0f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, rp)
+    assert uit_set(mut th, rb)
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    // Offsets are absolute parent-space edges: a 32x32 box at the origin.
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 32.0f32, bottom: 32.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Panel")
+    assert ui_add_typed(mut w, 3u64, 1i64, ba, bo, "Button")
+    ui_layout(mut w)
+    // Insertion order puts the button last, so it wins the overlap.
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let st = uist_new()
+    ui_render_frame(mut fb, w, th, st, -1.0f32, -1.0f32)
+    let buf = uir_buf(fb)
+    let (r0, g0, b0) = uir_at_w(buf, 64u64, 8u64, 8u64)
+    assert r0 == 0u8 && g0 == 0u8 && b0 == 255u8
+    // Raising the panel above the button flips the winner.
+    ui_set_zindex(mut w, 2u64, 5i64)
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    ui_render_frame(mut fb2, w, th, st, -1.0f32, -1.0f32)
+    let buf2 = uir_buf(fb2)
+    let (r1, g1, b1) = uir_at_w(buf2, 64u64, 8u64, 8u64)
+    assert r1 == 255u8 && g1 == 0u8 && b1 == 0u8
+}
