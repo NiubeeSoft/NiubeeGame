@@ -28,9 +28,9 @@
 | MA0 | 事实核查 + 共享触摸映射 | 单测（225/225） | ✅ 本轮 |
 | MA1 | **spike 门**：android_host.c 骨架（JNI glue + ANativeWindow surface）；验证 Blood native 产物能否被 NDK clang 交叉编译并链接 wgpu-android 库 | 本地 NDK 实链 + CI 回归 job | ✅ **GO**（见 §4.1） |
 | MA2 | JNI glue + 签名 APK（无 Gradle 管线） | CI job `android-apk` 产出签名 APK artifact（已验证结构：dex magic、jniLibs 双 .so、签名块）；**模拟器冒烟改判为不可行**（GH runner 无 KVM + arm64/x86 镜像错配），真机冒烟由用户手机执行（见 §4.2） | ✅ |
-| MA3 | 输入 + 生命周期 | 模拟器注入 MotionEvent → 断言 pad 状态日志 | 待做 |
-| MA4 | 音频（AAudio） | best-effort（模拟器音频验证弱） | 待做 |
-| MA5 | 打包 + 签名产物 + 版本同步 | CI artifact + 模拟器安装冒烟 | 待做 |
+| MA3 | 输入 + 生命周期 | onTouchEvent→nativeTouch→C 侧 touch.blood v1 区镜像：光晕 x 跟随 left_x（可见摇杆反馈）、btn_a 边沿触发音频；onPause/onResume 原生暂停门控帧循环干净退出+恢复重启。编译级 CI 验证；手感由真机反馈 | ✅ |
+| MA4 | 音频（AAudio） | 生成式 440Hz 方波 beep（120ms、淡入淡出、无资产文件）经 AAudio PCM16 流，btn_a 边沿播放；`-laaudio` 链接 CI 验证；可听性由真机确认 | ✅ |
+| MA5 | 打包 + 签名产物 + 版本同步 | manifest versionName 令牌从 git describe 同步（APK 携带其发布版本）；CI artifact 带版本号命名；安装冒烟归真机（§4.2） | ✅ |
 
 ## 4. Spike 门（go/no-go）
 
