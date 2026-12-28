@@ -117,3 +117,43 @@ test "ui state: keyboard cycle is deterministic" {
         i = i + 1u64
     }
 }
+
+test "ui state: focus scope traps the cycle inside the subtree" {
+    // Tree: root(1) -> panel(2) -> btnA(3), btnB(4); plus sibling btnC(5) under root.
+    let w = ui_world_new(200.0f32, 200.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let pa = UiAnchor { left: 0.0f32, top: 0.0f32, right: 1.0f32, bottom: 1.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, pa, ui_off_zero(), "Panel")
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let b1 = UiOffsets { left: 0.0f32, top: 0.0f32, right: 40.0f32, bottom: 40.0f32 }
+    assert ui_add_typed(mut w, 3u64, 2i64, ba, b1, "Button")
+    let b2 = UiOffsets { left: 50.0f32, top: 0.0f32, right: 90.0f32, bottom: 40.0f32 }
+    assert ui_add_typed(mut w, 4u64, 2i64, ba, b2, "Button")
+    let b3 = UiOffsets { left: 0.0f32, top: 100.0f32, right: 40.0f32, bottom: 140.0f32 }
+    assert ui_add_typed(mut w, 5u64, 1i64, ba, b3, "Button")
+    ui_layout(mut w)
+    let st = uist_new()
+    // Scope to the panel: advance cycles only inside {2,3,4}.
+    uist_set_scope(mut st, 2u64)
+    assert uist_focus_next(w, mut st)
+    assert st.focused == 2u64
+    assert uist_focus_next(w, mut st)
+    assert st.focused == 3u64
+    assert uist_focus_next(w, mut st)
+    assert st.focused == 4u64
+    // Wrap stays inside the scope: back to the panel root, never btnC(5).
+    assert uist_focus_next(w, mut st)
+    assert st.focused == 2u64
+    // Backward advance also stays inside.
+    assert uist_focus_prev(w, mut st)
+    assert st.focused == 4u64
+    // Focus forced outside the scope is pulled back in on next advance.
+    st.focused = 5u64
+    assert uist_focus_next(w, mut st)
+    assert st.focused == 2u64 || st.focused == 3u64 || st.focused == 4u64
+    // Clearing the scope restores global cycling (btnC reachable).
+    uist_set_scope(mut st, 0u64)
+    st.focused = 4u64
+    assert uist_focus_next(w, mut st)
+    assert st.focused == 5u64
+}
