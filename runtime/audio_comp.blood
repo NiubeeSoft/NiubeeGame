@@ -30,11 +30,26 @@ pub const AUD_MAX_PLAYERS: u64 = 16u64
     /// Offset into the world's flat sample store.
     pub stream_off: u64
     pub stream_n: u64
+    /// Emitter velocity (round 49 doppler input); zero when unset.
+    pub evx: f32 = 0.0f32
+    pub evy: f32 = 0.0f32
+    pub evz: f32 = 0.0f32
 }
+
+/// Listener pose + motion (round 49): orientation drives front/rear gain,
+/// velocity feeds the classical doppler factor.
+@derive(Copy) pub struct AudListener {
+    pub pos: Vec3
+    pub forward: Vec3
+    pub vel: Vec3
+}
+
+pub const AUD_REAR_GAIN: f32 = 0.5f32
 
 pub struct AudioWorld {
     pub players: Vec<AudPlayer>
     pub listener: Vec3
+    pub lstate: AudListener
     /// Sample rate shared by all streams (kept explicit for determinism).
     pub sr: u64
     /// Flat concatenated sample store.
@@ -42,7 +57,12 @@ pub struct AudioWorld {
 }
 
 pub fn aud_world_new(listener: Vec3, sr: u64) -> AudioWorld {
-    AudioWorld { players: Vec.new<AudPlayer>(), listener: listener, sr: sr, streams: Vec.new<f32>() }
+    AudioWorld { players: Vec.new<AudPlayer>(), listener: listener, lstate: AudListener { pos: listener, forward: v3(0.0f32, 0.0f32, -1.0f32), vel: v3(0.0f32, 0.0f32, 0.0f32) }, sr: sr, streams: Vec.new<f32>() }
+}
+
+pub fn aud_set_listener_state(mut w: AudioWorld, ls: AudListener) {
+    w.lstate = ls
+    w.listener = ls.pos
 }
 
 /// Add a player. Refused on capacity or duplicate id.
@@ -175,4 +195,72 @@ pub fn aud_current_sample(w: AudioWorld, id: u64) -> f32 {
 
 pub fn aud_set_listener(mut w: AudioWorld, pos: Vec3) {
     w.listener = pos
+    w.lstate.pos = pos
+}
+
+/// Classical doppler pitch factor for one player: c / (c + separation_speed),
+/// clamped to [0.5, 2]. Separation speed is the emitter's velocity component
+/// along listener->emitter minus the listener's velocity component along the
+/// same axis (positive = separating). Consumers apply it as a playback-rate
+/// multiplier; this layer stays pure math.
+pub fn aud_doppler_factor(w: AudioWorld, id: u64, speed_of_sound: f32) -> f32 {
+    let found = aud_index_of(w, id)
+    let have = false
+    let ai = 0u64
+    if found is .Some(v) {
+        have = true
+        ai = v
+    }
+    if !have { return 1.0f32 }
+    let p = w.players[ai]
+    let dx = p.pos.x - w.lstate.pos.x
+    let dy = p.pos.y - w.lstate.pos.y
+    let dz = p.pos.z - w.lstate.pos.z
+    let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    if d <= 1.0e-6f32 || speed_of_sound <= 0.0f32 { return 1.0f32 }
+    let nx = dx / d
+    let ny = dy / d
+    let nz = dz / d
+    let v_e = p.evx * nx + p.evy * ny + p.evz * nz
+    let v_l = w.lstate.vel.x * nx + w.lstate.vel.y * ny + w.lstate.vel.z * nz
+    let sep = v_e - v_l
+    // Strong approach drives the denominator through zero: clamp to the top
+    // of the range instead of letting the sign flip (supersonic approach).
+    let denom = speed_of_sound + sep
+    if denom <= 1.0e-6f32 { return 2.0f32 }
+    let f = speed_of_sound / denom
+    if f < 0.5f32 { return 0.5f32 }
+    if f > 2.0f32 { return 2.0f32 }
+    return f
+}
+
+/// Front/rear orientation gain: emitters behind the listener face are attenuated
+/// by AUD_REAR_GAIN; in front they pass through unchanged.
+pub fn aud_orientation_gain(w: AudioWorld, id: u64) -> f32 {
+    let found = aud_index_of(w, id)
+    let have = false
+    let ai = 0u64
+    if found is .Some(v) {
+        have = true
+        ai = v
+    }
+    if !have { return 0.0f32 }
+    let p = w.players[ai]
+    let dx = p.pos.x - w.lstate.pos.x
+    let dy = p.pos.y - w.lstate.pos.y
+    let dz = p.pos.z - w.lstate.pos.z
+    let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    if d <= 1.0e-6f32 { return 1.0f32 }
+    let f = w.lstate.forward
+    let fl = std.f32.sqrt(f.x * f.x + f.y * f.y + f.z * f.z)
+    if fl <= 1.0e-6f32 { return 1.0f32 }
+    let dot = (dx * f.x + dy * f.y + dz * f.z) / (d * fl)
+    if dot < 0.0f32 { return AUD_REAR_GAIN }
+    return 1.0f32
+}
+
+/// Distance gain times orientation gain - the full spatial gain a consumer
+/// applies before doppler.
+pub fn aud_full_gain(w: AudioWorld, id: u64) -> f32 {
+    return aud_gain_at(w, id) * aud_orientation_gain(w, id)
 }
