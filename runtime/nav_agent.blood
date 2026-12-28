@@ -50,6 +50,17 @@ pub fn nav_is_free(r: NavRegion, x: u64, y: u64) -> bool {
     pub ty: u64
     pub has_target: bool
     pub finished: bool
+    /// Agent-owned top speed (round 94): >0 caps nav_step's speed argument;
+    /// 0 keeps the caller-supplied speed (legacy behavior).
+    pub max_speed: f32 = 0.0f32
+    /// Desired-distance arrival radius (round 94): >0 finishes the agent once
+    /// it moves inside this distance of the target instead of snapping onto
+    /// it at path end; 0 keeps the legacy snap-on-exhaustion behavior.
+    pub arrival_radius: f32 = 0.0f32
+    /// Last step's computed velocity (observability, round 94): displacement
+    /// over dt along the walked leg; zero when the agent did not move.
+    pub vel_x: f32
+    pub vel_y: f32
 }
 
 pub struct NavWorld {
@@ -99,7 +110,7 @@ pub fn nav_add_agent(mut nw: NavWorld, id: u64, x: u64, y: u64) -> bool {
         if nw.agents[i].id == id { return false }
         i = i + 1u64
     }
-    nw.agents.push(NavAgent { id: id, px: x.to_f32(), py: y.to_f32(), tx: 0u64, ty: 0u64, has_target: false, finished: false })
+    nw.agents.push(NavAgent { id: id, px: x.to_f32(), py: y.to_f32(), tx: 0u64, ty: 0u64, has_target: false, finished: false, max_speed: 0.0f32, arrival_radius: 0.0f32, vel_x: 0.0f32, vel_y: 0.0f32 })
     nw.path_off.push(0u64)
     nw.path_len.push(0u64)
     nw.path_idx.push(0u64)
@@ -165,7 +176,22 @@ pub fn nav_step(mut nw: NavWorld, id: u64, speed: f32, dt: f32) {
     if !have { return }
     let a = nw.agents[ai]
     if !a.has_target || a.finished { return }
-    let budget = speed * dt
+    // Arrival radius (round 94): stop inside the desired distance instead of
+    // snapping onto the goal; 0 keeps the legacy snap-on-exhaustion path.
+    if a.arrival_radius > 0.0f32 {
+        let tdx = a.tx.to_f32() - a.px
+        let tdy = a.ty.to_f32() - a.py
+        let td = std.f32.sqrt(tdx * tdx + tdy * tdy)
+        if td <= a.arrival_radius {
+            nw.agents[ai].finished = true
+            nw.agents[ai].vel_x = 0.0f32
+            nw.agents[ai].vel_y = 0.0f32
+            return
+        }
+    }
+    // Agent-owned top speed caps the caller-supplied one (round 94).
+    let eff_speed = if a.max_speed > 0.0f32 && a.max_speed < speed { a.max_speed } else { speed }
+    let budget = eff_speed * dt
     let moving = true
     while budget > 0.0f32 && moving {
         let idx = nw.path_idx[ai]
@@ -187,12 +213,18 @@ pub fn nav_step(mut nw: NavWorld, id: u64, speed: f32, dt: f32) {
             // Arrive at the waypoint, consume the budget for this leg, advance.
             nw.agents[ai].px = wx
             nw.agents[ai].py = wy
+            nw.agents[ai].vel_x = dx / dt
+            nw.agents[ai].vel_y = dy / dt
             budget = budget - dist
             nw.path_idx[ai] = idx + 1u64
         } else {
             let k = budget / dist
-            nw.agents[ai].px = nw.agents[ai].px + dx * k
-            nw.agents[ai].py = nw.agents[ai].py + dy * k
+            let mx = dx * k
+            let my = dy * k
+            nw.agents[ai].px = nw.agents[ai].px + mx
+            nw.agents[ai].py = nw.agents[ai].py + my
+            nw.agents[ai].vel_x = mx / dt
+            nw.agents[ai].vel_y = my / dt
             moving = false
         }
     }

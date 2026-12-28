@@ -225,3 +225,72 @@ test "crowd nav: avoiding steps are deterministic and finish exactly" {
     assert nav_close(a.agents[0].px, 7.0f32, 1.0e-4) && nav_close(a.agents[0].py, 0.0f32, 1.0e-4)
     assert nav_close(a.agents[1].px, 0.0f32, 1.0e-4) && nav_close(a.agents[1].py, 7.0f32, 1.0e-4)
 }
+
+test "nav agent: max_speed caps the step speed" {
+    let nw = nav_world_new(20u64, 20u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_set_target(mut nw, 1u64, 10u64, 0u64)
+    let i_opt = nav_index_of(nw, 1u64)
+    let have_i = false
+    let ai = 0u64
+    if i_opt is .Some(v) { have_i = true; ai = v }
+    if have_i {
+        // Capped agent: budget 2*0.25 = 0.5 < first waypoint distance 1, so
+        // the partial move lands at 0.5 with computed velocity equal to the
+        // agent-owned top speed.
+        nw.agents[ai].max_speed = 2.0f32
+        nav_step(mut nw, 1u64, 10.0f32, 0.25f32)
+        assert nw.agents[ai].px == 0.5f32
+        assert nw.agents[ai].vel_x == 2.0f32
+        // Legacy agent (max_speed 0) uses the caller speed: budget 2.5 walks
+        // two whole legs then half of the third.
+        let nw2 = nav_world_new(20u64, 20u64)
+        assert nav_add_agent(mut nw2, 1u64, 0u64, 0u64)
+        assert nav_set_target(mut nw2, 1u64, 10u64, 0u64)
+        nav_step(mut nw2, 1u64, 10.0f32, 0.25f32)
+        let j_opt = nav_index_of(nw2, 1u64)
+        let have_j = false
+        let aj = 0u64
+        if j_opt is .Some(v) { have_j = true; aj = v }
+        if !have_j { assert false }
+        assert nw2.agents[aj].px == 2.5f32
+    }
+}
+
+test "nav agent: arrival radius stops before the goal" {
+    let nw = nav_world_new(20u64, 20u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_set_target(mut nw, 1u64, 10u64, 0u64)
+    let i_opt = nav_index_of(nw, 1u64)
+    let have_i = false
+    let ai = 0u64
+    if i_opt is .Some(v) { have_i = true; ai = v }
+    if have_i {
+        nw.agents[ai].arrival_radius = 3.0f32
+        let g = 0u64
+        while g < 20u64 && !nw.agents[ai].finished {
+            nav_step(mut nw, 1u64, 2.0f32, 1.0f32)
+            g = g + 1u64
+        }
+        // Stops inside the radius (px 8, two short of the snap point) instead
+        // of snapping onto the goal.
+        assert nw.agents[ai].finished
+        assert nw.agents[ai].px == 8.0f32
+        assert nw.agents[ai].vel_x == 0.0f32
+    }
+    // Legacy agent snaps onto the goal at path end.
+    let nw2 = nav_world_new(20u64, 20u64)
+    assert nav_add_agent(mut nw2, 1u64, 0u64, 0u64)
+    assert nav_set_target(mut nw2, 1u64, 10u64, 0u64)
+    let g2 = 0u64
+    while g2 < 20u64 && !nav_is_finished(nw2, 1u64) {
+        nav_step(mut nw2, 1u64, 2.0f32, 1.0f32)
+        g2 = g2 + 1u64
+    }
+    let j_opt = nav_index_of(nw2, 1u64)
+    let have_j = false
+    let aj = 0u64
+    if j_opt is .Some(v) { have_j = true; aj = v }
+    if !have_j { assert false }
+    assert nw2.agents[aj].px == 10.0f32
+}
