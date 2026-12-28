@@ -1,0 +1,72 @@
+namespace niubee.runtime
+
+test "ui text: metrics measure width and height" {
+    assert uitext_width("", 1u64) == 0u64
+    // (3*4 - 1) * 2 = 22 for three chars at scale 2.
+    assert uitext_width("ABC", 2u64) == 22u64
+    assert uitext_height(1u64) == 5u64
+    assert uitext_height(3u64) == 15u64
+    assert uitext_cell_count("hello") == 5u64
+}
+
+test "ui text: label rect clamps inside the control" {
+    let rect = UiRect { x: 10.0f32, y: 10.0f32, w: 20.0f32, h: 12.0f32 }
+    let lr = uitext_label_rect(rect, 2.0f32, "ABCDEFGH", 1u64)
+    // Width would be (8*4-1)=31 but max_w = 20-4 = 16 clamps it.
+    assert lr.w == 16.0f32
+    assert lr.h == 5.0f32
+    assert lr.x == 12.0f32 && lr.y == 12.0f32
+    // Empty text measures zero and clamps to zero.
+    let lr2 = uitext_label_rect(rect, 2.0f32, "", 1u64)
+    assert lr2.w == 0.0f32
+}
+
+test "ui render: label placeholder pixels paint per character" {
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 40.0f32, bottom: 20.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Button")
+    ui_set_label(mut w, 2u64, "AB".clone())
+    ui_layout(mut w)
+    let t = uit_new()
+    let rec = UiThemeRec { type_name: "Button", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: 16.0f32, padding: 2.0f32 }
+    assert uit_set(mut t, rec)
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb, w, t, 2u64, false, false)
+    let buf = uir_buf(fb)
+    // Label starts at rect.x+padding = 2, rect.y+padding = 2. First cell pixel set.
+    let (r1, g1, b1) = uir_at_w(buf, 64u64, 2u64, 2u64)
+    assert r1 == 255u8 && g1 == 255u8 && b1 == 255u8
+    // Tracking gap column (x=5) stays clear inside the label band.
+    let (r2, g2, b2) = uir_at_w(buf, 64u64, 5u64, 2u64)
+    assert r2 == 0u8 && g2 == 0u8 && b2 == 0u8
+    // Second cell starts at x = 2 + 4 = 6.
+    let (r3, g3, b3) = uir_at_w(buf, 64u64, 6u64, 2u64)
+    assert r3 == 255u8 && g3 == 255u8 && b3 == 255u8
+    // Below the label band (y=8) stays clear.
+    let (r4, g4, b4) = uir_at_w(buf, 64u64, 2u64, 8u64)
+    assert r4 == 0u8 && g4 == 0u8 && b4 == 0u8
+}
+
+test "ui text: rendering is deterministic" {
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    ui_set_label(mut w, 1u64, "XY".clone())
+    ui_layout(mut w)
+    let t = uit_new()
+    let fb1 = fb_new(64u64, 64u64)
+    fb_clear(mut fb1, 0u8, 0u8, 0u8)
+    ui_render_all(mut fb1, w, t)
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    ui_render_all(mut fb2, w, t)
+    let b1 = uir_buf(fb1)
+    let b2 = uir_buf(fb2)
+    let i = 0u64
+    while i < 30000u64 {
+        assert b1[i] == b2[i]
+        i = i + 1u64
+    }
+}
