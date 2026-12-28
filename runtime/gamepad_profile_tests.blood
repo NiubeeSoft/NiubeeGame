@@ -1,0 +1,82 @@
+namespace niubee.runtime
+
+fn gp_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+test "gamepad profile: deadzone, gain, inversion and clamp" {
+    let p = gp_new()
+    p.radial_deadzone = 0.0f32
+    // Axis 0: dz 0.2, gain 2, no invert.
+    assert gp_add_axis(mut p, GpAxisMap { index: 0u64, invert: false, deadzone: 0.2f32, gain: 2.0f32, pair: -1i64 })
+    // Axis 1: inverted.
+    assert gp_add_axis(mut p, GpAxisMap { index: 1u64, invert: true, deadzone: 0.0f32, gain: 1.0f32, pair: -1i64 })
+    let raw = [0.5f32, 0.5f32, 0.0f32, 0.0f32]
+    let o = gp_apply(p, raw)
+    // 0.5 passes dz, x2 gain -> 1.0 clamped; inverted 0.5 -> -0.5.
+    assert gp_close(o[0], 1.0f32, 1.0e-6)
+    assert gp_close(o[1], -0.5f32, 1.0e-6)
+    // Below deadzone zeroes.
+    let raw2 = [0.1f32, 0.0f32, 0.0f32, 0.0f32]
+    let o2 = gp_apply(p, raw2)
+    assert o2[0] == 0.0f32
+    // Gain can push past 1 and clamps.
+    let raw3 = [0.9f32, 0.0f32, 0.0f32, 0.0f32]
+    let o3 = gp_apply(p, raw3)
+    assert gp_close(o3[0], 1.0f32, 1.0e-6)
+}
+
+test "gamepad profile: radial deadzone kills paired sticks together" {
+    let p = gp_new()
+    p.radial_deadzone = 0.3f32
+    assert gp_add_axis(mut p, GpAxisMap { index: 0u64, invert: false, deadzone: 0.0f32, gain: 1.0f32, pair: 1i64 })
+    assert gp_add_axis(mut p, GpAxisMap { index: 1u64, invert: false, deadzone: 0.0f32, gain: 1.0f32, pair: 0i64 })
+    // Tiny quadrature drift below the radial gate: both zero.
+    let drift = [0.1f32, 0.1f32, 0.0f32, 0.0f32]
+    let od = gp_apply(p, drift)
+    assert od[0] == 0.0f32 && od[1] == 0.0f32
+    // Real deflection passes the gate for both axes.
+    let real = [0.5f32, 0.0f32, 0.0f32, 0.0f32]
+    let or = gp_apply(p, real)
+    assert gp_close(or[0], 0.5f32, 1.0e-6)
+    assert or[1] == 0.0f32
+}
+
+test "gamepad profile: JSON round-trip preserves behavior" {
+    let p = gp_new()
+    p.radial_deadzone = 0.25f32
+    assert gp_add_axis(mut p, GpAxisMap { index: 2u64, invert: true, deadzone: 0.1f32, gain: 1.5f32, pair: -1i64 })
+    let text = gp_save(p)
+    let p2: GpProfile = gp_load(text)?
+    assert p2.axes.len() == 1u64
+    assert gp_close(p2.radial_deadzone, 0.25f32, 1.0e-6)
+    let raw = [0.0f32, 0.0f32, 0.4f32, 0.0f32]
+    let a = gp_apply(p, raw)
+    let b = gp_apply(p2, raw)
+    assert a[0] == b[0]
+    // 0.4 passes dz 0.1, x1.5 = 0.6, inverted -> -0.6.
+    assert gp_close(b[0], -0.6f32, 1.0e-5)
+    assert gp_save(p2) == text
+}
+
+test "gamepad profile: guards and determinism" {
+    let p = gp_new()
+    assert gp_add_axis(mut p, GpAxisMap { index: 0u64, invert: false, deadzone: 0.0f32, gain: 1.0f32, pair: -1i64 })
+    assert !gp_add_axis(mut p, GpAxisMap { index: 0u64, invert: false, deadzone: 0.0f32, gain: 1.0f32, pair: -1i64 })
+    let i = 1u64
+    while i < GP_MAX_AXES {
+        assert gp_add_axis(mut p, GpAxisMap { index: i, invert: false, deadzone: 0.0f32, gain: 1.0f32, pair: -1i64 })
+        i = i + 1u64
+    }
+    assert !gp_add_axis(mut p, GpAxisMap { index: 9u64, invert: false, deadzone: 0.0f32, gain: 1.0f32, pair: -1i64 })
+    // Identical inputs produce identical outputs.
+    let raw = [0.7f32, -0.3f32, 0.0f32, 0.2f32]
+    let a = gp_apply(p, raw)
+    let b = gp_apply(p, raw)
+    let j = 0u64
+    while j < 4u64 {
+        assert a[j] == b[j]
+        j = j + 1u64
+    }
+}

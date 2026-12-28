@@ -1,0 +1,93 @@
+namespace niubee.runtime
+
+// Gamepad profile (Godot-benchmark round 36): the deadzone / sensitivity half
+// of Godot's Input Map as serializable data. A profile describes how physical
+// pad axes become logical axes: per-axis linear deadzone, gain (sensitivity),
+// inversion, and an optional radial deadzone for paired stick axes (the
+// standard gamepad treatment where stick drift lives in the quadrature sum).
+// Outputs are clamped to [-1, 1]. Pure data in, pure data out - profiles save
+// and load like every other asset, and identical inputs always produce
+// identical outputs.
+
+pub const GP_MAX_AXES: u64 = 4u64
+
+@derive(std.Json) pub struct GpAxisMap {
+    /// Physical axis index (0..3).
+    pub index: u64
+    pub invert: bool
+    /// Linear deadzone in raw axis units.
+    pub deadzone: f32
+    /// Sensitivity multiplier applied after the deadzone.
+    pub gain: f32
+    /// Radial partner axis index, or -1 when unpaired. Paired axes share one
+    /// radial deadzone gate (stick quadrature sum).
+    pub pair: i64
+}
+
+@derive(std.Json) pub struct GpProfile {
+    pub version: u64 = 1u64
+    /// Radial deadzone applied to paired axes (raw units).
+    pub radial_deadzone: f32
+    pub axes: Vec<GpAxisMap>
+}
+
+pub fn gp_new() -> GpProfile {
+    GpProfile { version: 1u64, radial_deadzone: 0.0f32, axes: Vec.new<GpAxisMap>() }
+}
+
+/// Add an axis mapping. Refused on capacity or duplicate physical index.
+pub fn gp_add_axis(mut p: GpProfile, move map: GpAxisMap) -> bool {
+    if p.axes.len() >= GP_MAX_AXES { return false }
+    let i = 0u64
+    while i < p.axes.len() {
+        if p.axes[i].index == map.index { return false }
+        i = i + 1u64
+    }
+    p.axes.push(map)
+    return true
+}
+
+fn gp_clamp1(v: f32) -> f32 {
+    if v < -1.0f32 { return -1.0f32 }
+    if v > 1.0f32 { return 1.0f32 }
+    return v
+}
+
+/// Apply the profile to four raw axis values; returns one output per mapped
+/// axis, in profile order. Unmapped physical axes never appear in the output.
+pub fn gp_apply(p: GpProfile, raw: [f32; 4]) -> [f32; 4] {
+    let out = [0.0f32; 4]
+    let i = 0u64
+    while i < p.axes.len() && i < GP_MAX_AXES {
+        let m = p.axes[i]
+        let v = raw[m.index]
+        // Radial gate first: paired axes die together below the quadrature sum.
+        if m.pair >= 0i64 {
+            let partner = raw[m.pair.to_u64()]
+            let r = std.f32.sqrt(v * v + partner * partner)
+            if r < p.radial_deadzone {
+                v = 0.0f32
+            }
+        }
+        // Linear deadzone, gain, inversion, clamp.
+        let av = if v < 0.0f32 { -v } else { v }
+        if av < m.deadzone {
+            v = 0.0f32
+        }
+        v = v * m.gain
+        if m.invert { v = -v }
+        out[i] = gp_clamp1(v)
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Serialise the profile to JSON text.
+pub fn gp_save(p: GpProfile) -> str {
+    std.json.encode(p)
+}
+
+/// Parse JSON text back into a profile.
+pub fn gp_load(text: str) -> GpProfile fails { std.json.Bad } {
+    std.json.decode(text)?
+}
