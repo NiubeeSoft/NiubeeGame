@@ -1,0 +1,104 @@
+namespace niubee.runtime
+
+fn gs_tris() -> Mesh {
+    let m = mesh_new()
+    assert mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(0.0f32, 1.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 2u16)
+    return m
+}
+
+fn gs_meshes() -> Vec<Mesh> {
+    let v = Vec.new<Mesh>()
+    v.push(gs_tris())
+    return v
+}
+
+test "game save: restore continues bit-identically from the snapshot" {
+    let meshes = gs_meshes()
+    let e_opt = si_instantiate(si_demo_doc(), meshes, 1.0f32 / 60.0f32)
+    if e_opt is .Some(e0) {
+        let a = e0
+        let i = 0u64
+        while i < 60u64 {
+            let _r = me_frame(mut a, 1.0f32 / 60.0f32)
+            i = i + 1u64
+        }
+        // Snapshot mid-simulation and restore a second engine.
+        let snap = gs_capture(a)
+        let b_opt = gs_restore(snap, meshes)
+        if b_opt is .Some(b0) {
+            let b = b0
+            // Both continue for 60 more frames; states must stay identical.
+            let j = 0u64
+            while j < 60u64 {
+                let _ra = me_frame(mut a, 1.0f32 / 60.0f32)
+                let _rb = me_frame(mut b, 1.0f32 / 60.0f32)
+                j = j + 1u64
+            }
+            assert a.frame_no == 120u64 && b.frame_no == 120u64
+            assert a.t.tick == b.t.tick
+            assert a.phy.bodies.len() == b.phy.bodies.len()
+            let k = 0u64
+            while k < a.phy.bodies.len() {
+                assert a.phy.bodies[k].pos.x == b.phy.bodies[k].pos.x
+                assert a.phy.bodies[k].pos.y == b.phy.bodies[k].pos.y
+                assert a.phy.bodies[k].pos.z == b.phy.bodies[k].pos.z
+                assert a.phy.bodies[k].vel.x == b.phy.bodies[k].vel.x
+                assert a.phy.bodies[k].vel.y == b.phy.bodies[k].vel.y
+                k = k + 1u64
+            }
+            // Node tree world transforms match too.
+            let wa = nt_world_transform(a.nt, 1u64)
+            let wb = nt_world_transform(b.nt, 1u64)
+            if wa is .Some(x) {
+                if wb is .Some(y) {
+                    assert x.origin.x == y.origin.x && x.origin.y == y.origin.y && x.origin.z == y.origin.z
+                } else { assert false }
+            } else { assert false }
+        } else { assert false }
+    } else { assert false }
+}
+
+test "game save: JSON text round-trip is lossless" {
+    let meshes = gs_meshes()
+    let e_opt = si_instantiate(si_demo_doc(), meshes, 1.0f32 / 60.0f32)
+    if e_opt is .Some(e0) {
+        let a = e0
+        let i = 0u64
+        while i < 30u64 {
+            let _r = me_frame(mut a, 1.0f32 / 60.0f32)
+            i = i + 1u64
+        }
+        let text = gs_save_text(a)
+        let parsed: GameSave = gs_parse(text)?
+        assert parsed.version == GS_VERSION
+        assert parsed.nodes.len() == 3u64
+        assert parsed.bodies.len() == 2u64
+        assert parsed.statics.len() == 1u64
+        assert parsed.frame_no == 30u64
+        // Re-serializing the parsed save yields identical text.
+        let b_opt = gs_restore(parsed, meshes)
+        if b_opt is .Some(b0) {
+            let text2 = gs_save_text(b0)
+            assert text == text2
+        } else { assert false }
+    } else { assert false }
+}
+
+test "game save: fresh engine snapshots and restores cleanly" {
+    let meshes = gs_meshes()
+    let a = me_new(1.0f32 / 60.0f32)
+    let snap = gs_capture(a)
+    assert snap.nodes.len() == 0u64 && snap.bodies.len() == 0u64
+    let b_opt = gs_restore(snap, meshes)
+    if b_opt is .Some(b0) {
+        let b = b0
+        let r = me_frame(mut b, 1.0f32 / 60.0f32)
+        assert r.frame_no == 0u64
+        assert b.frame_no == 1u64
+    } else { assert false }
+}

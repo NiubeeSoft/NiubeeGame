@@ -1,0 +1,281 @@
+namespace niubee.runtime
+
+// Game save (Godot-benchmark round 15): full MiniEngine state serialization -
+// the GameSave concept. gs_capture snapshots every simulation-relevant field
+// (time accumulator, lifecycle nodes, node tree, physics bodies/statics,
+// bindings, billboards, camera, light, gravity, frame counter) into a flat
+// JSON-friendly record set; gs_restore rebuilds a running engine that continues
+// bit-identically from the snapshot.
+//
+// The mesh table is intentionally NOT saved: meshes are shared assets supplied
+// by the caller at restore time (same contract as si_instantiate), keeping
+// saves small and asset management explicit. All records are flat scalars -
+// no nested structs - matching the proven @derive(std.Json) surface.
+
+pub const GS_VERSION: u64 = 1u64
+
+@derive(std.Json) pub struct GsTime {
+    pub elapsed: f32
+    pub real_elapsed: f32
+    pub scale: f32
+    pub fixed_dt: f32
+    pub acc: f32
+    pub tick: u64
+}
+
+@derive(std.Json) pub struct GsLcNode {
+    pub id: u64
+    pub flags: u64
+    pub enabled: bool
+    pub started: bool
+}
+
+@derive(std.Json) pub struct GsNode {
+    pub id: u64
+    pub parent: i64
+    // Basis axis images (columns), flattened.
+    pub bxx: f32
+    pub bxy: f32
+    pub bxz: f32
+    pub byx: f32
+    pub byy: f32
+    pub byz: f32
+    pub bzx: f32
+    pub bzy: f32
+    pub bzz: f32
+    pub ox: f32
+    pub oy: f32
+    pub oz: f32
+}
+
+@derive(std.Json) pub struct GsBody {
+    pub id: u64
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub half: f32
+    pub grav: f32
+    pub grounded: bool
+    pub trigger: bool
+}
+
+@derive(std.Json) pub struct GsStatic {
+    pub minx: f32
+    pub miny: f32
+    pub minz: f32
+    pub maxx: f32
+    pub maxy: f32
+    pub maxz: f32
+}
+
+@derive(std.Json) pub struct GsBind {
+    pub node: u64
+    pub mesh: u64
+}
+
+@derive(std.Json) pub struct GsBillboard {
+    pub cx: f32
+    pub cy: f32
+    pub hw: f32
+    pub hh: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub u0: f32
+    pub v0: f32
+}
+
+@derive(std.Json) pub struct GameSave {
+    pub version: u64 = 1u64
+    pub time: GsTime
+    pub lc_nodes: Vec<GsLcNode>
+    pub nodes: Vec<GsNode>
+    pub bodies: Vec<GsBody>
+    pub statics: Vec<GsStatic>
+    pub binds: Vec<GsBind>
+    pub bills: Vec<GsBillboard>
+    pub cam_eye_x: f32
+    pub cam_eye_y: f32
+    pub cam_eye_z: f32
+    pub cam_tgt_x: f32
+    pub cam_tgt_y: f32
+    pub cam_tgt_z: f32
+    pub cam_up_x: f32
+    pub cam_up_y: f32
+    pub cam_up_z: f32
+    pub cam_fovy: f32
+    pub cam_aspect: f32
+    pub cam_znear: f32
+    pub cam_zfar: f32
+    pub light_x: f32
+    pub light_y: f32
+    pub light_z: f32
+    pub ambient: f32
+    pub grav_x: f32
+    pub grav_y: f32
+    pub grav_z: f32
+    pub frame_no: u64
+}
+
+/// Snapshot the full engine state.
+pub fn gs_capture(e: MiniEngine) -> GameSave {
+    let lcs = Vec.new<GsLcNode>()
+    let i = 0u64
+    while i < e.lc.nodes.len() {
+        let n = e.lc.nodes[i]
+        lcs.push(GsLcNode { id: n.id, flags: n.flags, enabled: n.enabled, started: n.started })
+        i = i + 1u64
+    }
+    let ns = Vec.new<GsNode>()
+    let j = 0u64
+    while j < e.nt.nodes.len() {
+        let n = e.nt.nodes[j]
+        let b = n.t.basis
+        ns.push(GsNode {
+            id: n.id, parent: n.parent,
+            bxx: b.x.x, bxy: b.x.y, bxz: b.x.z,
+            byx: b.y.x, byy: b.y.y, byz: b.y.z,
+            bzx: b.z.x, bzy: b.z.y, bzz: b.z.z,
+            ox: n.t.origin.x, oy: n.t.origin.y, oz: n.t.origin.z,
+        })
+        j = j + 1u64
+    }
+    let bs = Vec.new<GsBody>()
+    let k = 0u64
+    while k < e.phy.bodies.len() {
+        let b = e.phy.bodies[k]
+        bs.push(GsBody { id: b.id, px: b.pos.x, py: b.pos.y, pz: b.pos.z, vx: b.vel.x, vy: b.vel.y, vz: b.vel.z, half: b.half, grav: b.gravity_scale, grounded: b.grounded, trigger: b.is_trigger })
+        k = k + 1u64
+    }
+    let ss = Vec.new<GsStatic>()
+    let m = 0u64
+    while m < e.phy.statics.len() {
+        let s = e.phy.statics[m]
+        ss.push(GsStatic { minx: s.min.x, miny: s.min.y, minz: s.min.z, maxx: s.max.x, maxy: s.max.y, maxz: s.max.z })
+        m = m + 1u64
+    }
+    let bd = Vec.new<GsBind>()
+    let p = 0u64
+    while p < e.binds.len() {
+        bd.push(GsBind { node: e.binds[p].node, mesh: e.binds[p].mesh })
+        p = p + 1u64
+    }
+    let bl = Vec.new<GsBillboard>()
+    let q = 0u64
+    while q < e.bills.len() {
+        let b = e.bills[q]
+        bl.push(GsBillboard { cx: b.cx, cy: b.cy, hw: b.hw, hh: b.hh, r: b.r, g: b.g, b: b.b, u0: b.u0, v0: b.v0 })
+        q = q + 1u64
+    }
+    return GameSave {
+        version: GS_VERSION,
+        time: GsTime { elapsed: e.t.elapsed, real_elapsed: e.t.real_elapsed, scale: e.t.scale, fixed_dt: e.t.fixed_dt, acc: e.t.acc, tick: e.t.tick },
+        lc_nodes: lcs,
+        nodes: ns,
+        bodies: bs,
+        statics: ss,
+        binds: bd,
+        bills: bl,
+        cam_eye_x: e.cam.eye.x, cam_eye_y: e.cam.eye.y, cam_eye_z: e.cam.eye.z,
+        cam_tgt_x: e.cam.target.x, cam_tgt_y: e.cam.target.y, cam_tgt_z: e.cam.target.z,
+        cam_up_x: e.cam.up.x, cam_up_y: e.cam.up.y, cam_up_z: e.cam.up.z,
+        cam_fovy: e.cam.fovy, cam_aspect: e.cam.aspect, cam_znear: e.cam.znear, cam_zfar: e.cam.zfar,
+        light_x: e.light.dir.x, light_y: e.light.dir.y, light_z: e.light.dir.z,
+        ambient: e.light.ambient,
+        grav_x: e.gravity.x, grav_y: e.gravity.y, grav_z: e.gravity.z,
+        frame_no: e.frame_no,
+    }
+}
+
+/// Rebuild a running engine from a save. The caller supplies the mesh table
+/// (shared assets are not saved). Returns None on any capacity violation.
+pub fn gs_restore(s: GameSave, meshes: Vec<Mesh>) -> Option<MiniEngine> {
+    let e = me_new(s.time.fixed_dt)
+    e.t.elapsed = s.time.elapsed
+    e.t.real_elapsed = s.time.real_elapsed
+    e.t.scale = s.time.scale
+    e.t.acc = s.time.acc
+    e.t.tick = s.time.tick
+    let i = 0u64
+    while i < s.lc_nodes.len() {
+        let n = s.lc_nodes[i]
+        if !lc_add(mut e.lc, n.id, n.flags) { return .None }
+        let idx = lc_find(e.lc, n.id)
+        if idx is .Some(v) {
+            e.lc.nodes[v].enabled = n.enabled
+            e.lc.nodes[v].started = n.started
+        }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < s.nodes.len() {
+        let n = s.nodes[j]
+        let t = Transform3D {
+            basis: Basis { x: v3(n.bxx, n.bxy, n.bxz), y: v3(n.byx, n.byy, n.byz), z: v3(n.bzx, n.bzy, n.bzz) },
+            origin: v3(n.ox, n.oy, n.oz),
+        }
+        if !nt_add(mut e.nt, n.id, n.parent, t) { return .None }
+        j = j + 1u64
+    }
+    let k = 0u64
+    while k < s.statics.len() {
+        let st = s.statics[k]
+        if !phy_add_static(mut e.phy, AABB3 { min: v3(st.minx, st.miny, st.minz), max: v3(st.maxx, st.maxy, st.maxz) }) { return .None }
+        k = k + 1u64
+    }
+    let m = 0u64
+    while m < s.bodies.len() {
+        let b = s.bodies[m]
+        if !phy_add_body(mut e.phy, b.id, v3(b.px, b.py, b.pz), b.half, b.grav, b.trigger) { return .None }
+        let bi = phy_body_index(e.phy, b.id)
+        if bi is .Some(v) {
+            e.phy.bodies[v].vel = v3(b.vx, b.vy, b.vz)
+            e.phy.bodies[v].grounded = b.grounded
+        }
+        m = m + 1u64
+    }
+    let p = 0u64
+    while p < s.binds.len() {
+        if !me_bind(mut e, s.binds[p].node, s.binds[p].mesh) { return .None }
+        if s.binds[p].mesh >= meshes.len() { return .None }
+        p = p + 1u64
+    }
+    let q = 0u64
+    while q < s.bills.len() {
+        let b = s.bills[q]
+        e.bills.push(RBillboard { cx: b.cx, cy: b.cy, hw: b.hw, hh: b.hh, r: b.r, g: b.g, b: b.b, u0: b.u0, v0: b.v0 })
+        q = q + 1u64
+    }
+    let mi = 0u64
+    while mi < meshes.len() {
+        if !me_add_mesh(mut e, meshes[mi]) { return .None }
+        mi = mi + 1u64
+    }
+    e.cam = rcam_new(v3(s.cam_eye_x, s.cam_eye_y, s.cam_eye_z), v3(s.cam_tgt_x, s.cam_tgt_y, s.cam_tgt_z), v3(s.cam_up_x, s.cam_up_y, s.cam_up_z), s.cam_fovy, s.cam_aspect, s.cam_znear, s.cam_zfar)
+    e.light = RLight { dir: v3(s.light_x, s.light_y, s.light_z), ambient: s.ambient }
+    e.gravity = v3(s.grav_x, s.grav_y, s.grav_z)
+    e.frame_no = s.frame_no
+    return .Some(e)
+}
+
+fn phy_body_index(w: PhyWorld, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < w.bodies.len() {
+        if w.bodies[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Serialise a save to JSON text.
+pub fn gs_save_text(e: MiniEngine) -> str {
+    std.json.encode(gs_capture(e))
+}
+
+/// Parse save text back into a GameSave record.
+pub fn gs_parse(text: str) -> GameSave fails { std.json.Bad } {
+    std.json.decode(text)?
+}
