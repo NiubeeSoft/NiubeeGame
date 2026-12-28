@@ -44,6 +44,18 @@ fn push_inst(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, 
 }
 
 /// Additive glow instances mirroring the m2 demo's light pass.
+/// Apply a screen-shake offset to every instance in built geometry (9 floats
+/// per instance: x at index 0, y at index 1). Render-only post-pass - the
+/// simulation world is never touched, so determinism is unaffected.
+fn shake_offset_instances(mut v: Vec<f32>, dx: f32, dy: f32) {
+    let i = 0u64
+    while i + 1u64 < v.len() {
+        v[i] = v[i] + dx
+        v[i + 1u64] = v[i + 1u64] + dy
+        i = i + 9u64
+    }
+}
+
 fn build_lights(w: niubee.runtime.World) -> Vec<f32> {
     let v = Vec.with_capacity<f32>((ORBS + 16u64) * 9u64)
     let p = w.player
@@ -191,6 +203,12 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
     let fps = 0u64
     let prev_keys = 0u32
     let prev_collected = 0u64
+    // Deterministic screen shake (same system the web game uses): triggered on
+    // orb collection, advanced in simulation time, applied as a render-only
+    // offset to the built instance/light geometry. Simulation state untouched.
+    let shake = niubee.runtime.shake_state_new()
+    let sdx = 0.0f32
+    let sdy = 0.0f32
     let st_first = true
     let open = true
     while open {
@@ -211,11 +229,22 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
         loop {
             if acc_ns < niubee.runtime.TICK_NS || steps >= 4u64 { break }
             let input = niubee.runtime.Input { left: (keys & K_LEFT) != 0u32, right: (keys & K_RIGHT) != 0u32, jump, jump_held: (keys & K_JUMP) != 0u32 }
+            let col_before = w.collected
             niubee.runtime.step_tick(mut w, input)
+            if w.collected > col_before {
+                // Impact juice: phase varies with the collection count so
+                // consecutive pickups do not shake identically.
+                shake = niubee.runtime.shake_start(3.0f32, 0.18f32, 26.0f32, w.collected.to_f32() * 1.7f32)
+            }
+            let (ns, ox, oy) = niubee.runtime.shake_tick(shake, niubee.runtime.TICK_DT)
+            shake = ns
+            sdx = ox
+            sdy = oy
             acc_ns -= niubee.runtime.TICK_NS
             steps += 1u64
         }
         let insts = build_inst(w)
+        shake_offset_instances(mut insts, sdx, sdy)
         if jump {
             provide { std.mem.Arena } {
                 let _s = try { play(jump_path)? } catch { std.Malformed { .. } => 0 }
@@ -232,6 +261,7 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
         prev_collected = w.collected
         let src = niubee.host.NiubeeRenderInst.nh_draw_instances(insts.view_of(), insts.len() / 9u64, 1)
         let lights = build_lights(w)
+        shake_offset_instances(mut lights, sdx, sdy)
         let lrc = niubee.host.NiubeeRenderLight.nh_draw_lights(lights.view_of(), lights.len() / 9u64)
         let crc = niubee.host.NiubeeRenderLight.nh_composite()
         if src == 0 && (lrc != 0 || crc != 0) { say("win-demo: stage=light-failed\n")? }
