@@ -488,6 +488,41 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } 
         dbg("inst_bench: vert=${tv / n} ns/frame inst=${ti / n} ns/frame (${n} frames)")
         return 0u8
     }
+    // Headless GPU render-pipeline benchmark: NIUBEE_RENDER_BENCH=1 ./m2-demo
+    // Full instance+light+composite pass throughput offscreen (no window, no
+    // present): the engine's native GPU render ceiling on this machine.
+    if std.sys.Env.var("NIUBEE_RENDER_BENCH") is .Some(_) {
+        provide { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderInst, niubee.host.NiubeeRenderLight } {
+        if niubee.host.NiubeeHost.nh_init_offscreen(448, 280) <= 0 {
+            dbg("niubee_render_bench: offscreen init failed")
+            return 1u8
+        }
+        let atlas = niubee.runtime.synth_atlas()
+        if niubee.host.NiubeeRenderTex.nh_upload_atlas(atlas.view_of(), niubee.runtime.ATLAS_PX, niubee.runtime.ATLAS_PX) <= 0 {
+            dbg("niubee_render_bench: atlas upload failed")
+            return 1u8
+        }
+        let w = setup_world()
+        let prev = Vec.filled<f32>((2 + 512u64) * 1u64, -999.0f32)
+        let insts = Vec.with_capacity<f32>((ORBS + 16u64) * 9u64)
+        let lights = Vec.with_capacity<f32>((ORBS + 16u64) * 9u64)
+        let n = 1000u64
+        let t0 = std.perf.now_ns()
+        for i in 0..n {
+            let input = niubee.runtime.Input { left: i % 7u64 == 0u64, right: i % 5u64 == 0u64, jump: i % 100u64 == 0u64 }
+            niubee.runtime.step_tick(mut w, input)
+            build_inst_into(w, prev.view_of(), 1.0f32, mut insts)
+            let _src = niubee.host.NiubeeRenderInst.nh_draw_instances(insts.view_of(), insts.len() / 9u64, 1)
+            build_lights_into(w, prev.view_of(), 1.0f32, mut lights)
+            let _lrc = niubee.host.NiubeeRenderLight.nh_draw_lights(lights.view_of(), lights.len() / 9u64)
+            let _crc = niubee.host.NiubeeRenderLight.nh_composite()
+        }
+        let elapsed = std.perf.now_ns() - t0
+        let rps = n * 1_000_000_000u64 / elapsed
+        dbg("niubee_render_bench: full render pipeline fps = ${rps} (offscreen, incl. readback)")
+        return 0u8
+        }
+    }
     // Headless vertex-build benchmark: NIUBEE_VERT_BENCH=1 ./m2-demo
     if std.sys.Env.var("NIUBEE_VERT_BENCH") is .Some(_) {
         let w = setup_world()
