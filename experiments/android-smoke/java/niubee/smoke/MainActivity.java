@@ -18,6 +18,62 @@ public class MainActivity extends Activity {
 
     private native int nativeInit(Surface s, int w, int h);
     private native int nativeFrame();
+    private native void nativeTouch(int[] xs, int[] ys);
+    private native void nativePause();
+    private native void nativeResume();
+
+    private volatile boolean loopRunning = false;
+
+    // MA3: touch -> native zone mirror (glow follows the stick; btn_a beeps).
+    @Override
+    public boolean onTouchEvent(android.view.MotionEvent ev) {
+        int n = ev.getPointerCount();
+        if (n > 8) n = 8;
+        int[] xs = new int[n];
+        int[] ys = new int[n];
+        for (int i = 0; i < n; i++) {
+            xs[i] = (int) ev.getX(i);
+            ys[i] = (int) ev.getY(i);
+        }
+        nativeTouch(xs, ys);
+        return true;
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        nativePause();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        nativeResume();
+        startLoop();
+    }
+
+    // The native pause gate makes a stray restart harmless: while paused
+    // nativeFrame returns non-zero and the loop exits immediately.
+    private void startLoop() {
+        if (loopRunning) return;
+        loopRunning = true;
+        Thread t = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                for (int i = 0; i < 60; i++) {
+                    if (nativeFrame() != 0) break;
+                    try {
+                        Thread.sleep(16);
+                    } catch (InterruptedException e) {
+                        break;
+                    }
+                }
+                loopRunning = false;
+                Log.i("niubee-smoke", "smoke loop finished");
+            }
+        }, "niubee-smoke");
+        t.start();
+    }
 
     @Override
     public void onCreate(Bundle savedInstanceState) {
@@ -33,21 +89,7 @@ public class MainActivity extends Activity {
                 final int rc = nativeInit(s, w, h);
                 Log.i("niubee-smoke", "nativeInit rc=" + rc + " size=" + w + "x" + h);
                 if (rc != 0) return;
-                Thread t = new Thread(new Runnable() {
-                    @Override
-                    public void run() {
-                        for (int i = 0; i < 60; i++) {
-                            if (nativeFrame() != 0) break;
-                            try {
-                                Thread.sleep(16);
-                            } catch (InterruptedException e) {
-                                break;
-                            }
-                        }
-                        Log.i("niubee-smoke", "smoke loop finished");
-                    }
-                }, "niubee-smoke");
-                t.start();
+                startLoop();
             }
 
             @Override

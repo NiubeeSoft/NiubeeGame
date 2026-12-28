@@ -42,7 +42,7 @@ blood build demo.three.main --dev --target aarch64-linux-android --emit ir -o "$
 mkdir -p "$TMP/lib/arm64-v8a"
 # Bionic has no separate pthread library; vulkan/dl/m come from the sysroot.
 "$CC" -shared -o "$TMP/lib/arm64-v8a/libniubee.so" "$TMP"/ir/*.ll "$TMP/app.o" "$TMP/hl.o" "$TMP/rc.o" \
-    -L "$V/lib" -lwgpu_native -ldl -lvulkan -lm
+    -L "$V/lib" -lwgpu_native -ldl -lvulkan -lm -laaudio
 cp "$V/lib/libwgpu_native.so" "$TMP/lib/arm64-v8a/"
 
 # 2) java -> dex
@@ -52,8 +52,11 @@ javac -source 8 -target 8 -classpath "$PLATFORM" -d "$TMP/classes" "$APP/java/ni
 "$BT/d8" --release --lib "$PLATFORM" --output "$TMP/dexout" \
     "$TMP/classes/niubee/smoke/MainActivity.class"
 
-# 3) manifest -> apk skeleton (no resources referenced)
-"$BT/aapt2" link -o "$TMP/base.apk" -I "$PLATFORM" --manifest "$APP/AndroidManifest.xml"
+# 3) manifest -> apk skeleton. MA5: versionName synced from git tags so the
+# APK always carries the release it was built at (fallback 0.0.0).
+VER=$(git -C "$DIR" describe --tags --always 2>/dev/null | sed 's/^v//' || echo 0.0.0)
+sed "s/@VERSION@/$VER/g" "$APP/AndroidManifest.xml" > "$TMP/AndroidManifest.xml"
+"$BT/aapt2" link -o "$TMP/base.apk" -I "$PLATFORM" --manifest "$TMP/AndroidManifest.xml"
 
 # 4) assemble
 cd "$TMP"
