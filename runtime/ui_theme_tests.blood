@@ -116,3 +116,50 @@ test "ui theme alias: chains, cycles and guards" {
     let dflt = uit_look(t, "Unknown")
     assert uit_close(dflt.font_size, 16.0f32, 1.0e-6)
 }
+
+test "ui theme mask: per-field merge across the chain" {
+    let t = uit_new()
+    // Base level contributes bg + fg + font.
+    let base = UiThemeRec { type_name: "Interactable", fg_r: 0.1f32, fg_g: 0.1f32, fg_b: 0.1f32, fg_a: 1.0f32, bg_r: 0.4f32, bg_g: 0.5f32, bg_b: 0.6f32, bg_a: 1.0f32, font_size: 18.0f32, padding: 5.0f32, set_mask: UIT_BIT_BG | UIT_BIT_FG | UIT_BIT_FONT | UIT_BIT_PAD }
+    assert uit_set(mut t, base)
+    // Button aliases to Interactable so the chain carries both levels.
+    assert uit_alias(mut t, "Button".clone(), "Interactable".clone())
+    // Button overrides only fg.
+    let btn = UiThemeRec { type_name: "Button", fg_r: 0.9f32, fg_g: 0.2f32, fg_b: 0.2f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: 99.0f32, padding: 99.0f32, set_mask: UIT_BIT_FG }
+    assert uit_set(mut t, btn)
+    let look = uit_look(t, "Button")
+    // fg from Button, bg + font from the base level.
+    assert uit_close(look.fg_r, 0.9f32, 1.0e-6)
+    assert uit_close(look.bg_g, 0.5f32, 1.0e-6)
+    assert uit_close(look.font_size, 18.0f32, 1.0e-6)
+    assert uit_close(look.padding, 5.0f32, 1.0e-6)
+}
+
+test "ui theme mask: zero mask keeps legacy whole-record semantics" {
+    let t = uit_new()
+    let rec = UiThemeRec { type_name: "Legacy", fg_r: 0.25f32, fg_g: 0.25f32, fg_b: 0.25f32, fg_a: 1.0f32, bg_r: 0.75f32, bg_g: 0.75f32, bg_b: 0.75f32, bg_a: 1.0f32, font_size: 20.0f32, padding: 6.0f32 }
+    assert uit_set(mut t, rec)
+    let look = uit_look(t, "Legacy")
+    assert uit_close(look.bg_r, 0.75f32, 1.0e-6)
+    assert uit_close(look.font_size, 20.0f32, 1.0e-6)
+    assert uit_close(look.padding, 6.0f32, 1.0e-6)
+}
+
+test "ui theme mask: three-level chain merges nearest-first" {
+    let t = uit_new()
+    let l1 = UiThemeRec { type_name: "L1", fg_r: 0.1f32, fg_g: 0.1f32, fg_b: 0.1f32, fg_a: 1.0f32, bg_r: 0.2f32, bg_g: 0.2f32, bg_b: 0.2f32, bg_a: 1.0f32, font_size: 10.0f32, padding: 1.0f32, set_mask: UIT_BITS_ALL }
+    let l2 = UiThemeRec { type_name: "L2", fg_r: 0.3f32, fg_g: 0.3f32, fg_b: 0.3f32, fg_a: 1.0f32, bg_r: 0.4f32, bg_g: 0.4f32, bg_b: 0.4f32, bg_a: 1.0f32, font_size: 20.0f32, padding: 2.0f32, set_mask: UIT_BIT_BG }
+    let l3 = UiThemeRec { type_name: "L3", fg_r: 0.5f32, fg_g: 0.5f32, fg_b: 0.5f32, fg_a: 1.0f32, bg_r: 0.6f32, bg_g: 0.6f32, bg_b: 0.6f32, bg_a: 1.0f32, font_size: 30.0f32, padding: 3.0f32, set_mask: UIT_BIT_FG | UIT_BIT_PAD }
+    assert uit_set(mut t, l1)
+    assert uit_set(mut t, l2)
+    assert uit_set(mut t, l3)
+    assert uit_alias(mut t, "Leaf".clone(), "L3".clone())
+    assert uit_alias(mut t, "L3".clone(), "L2".clone())
+    assert uit_alias(mut t, "L2".clone(), "L1".clone())
+    let look = uit_look(t, "Leaf")
+    // L3 fg+pad, L2 bg, L1 font (nearest-first masked merge).
+    assert uit_close(look.fg_r, 0.5f32, 1.0e-6)
+    assert uit_close(look.bg_g, 0.4f32, 1.0e-6)
+    assert uit_close(look.font_size, 10.0f32, 1.0e-6)
+    assert uit_close(look.padding, 3.0f32, 1.0e-6)
+}

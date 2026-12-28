@@ -40,7 +40,20 @@ pub const UIT_DEFAULT_PADDING: f32 = 4.0f32
     pub focus_r: f32 = 0.0f32
     pub focus_g: f32 = 0.0f32
     pub focus_b: f32 = 0.0f32
+    /// Field mask (round 65): which fields this record contributes during
+    /// chain merging (nearest record wins per field). Bits below; 0 = the
+    /// record contributes nothing (pure placeholder level).
+    pub set_mask: u64 = 0u64
 }
+
+// set_mask bits.
+pub const UIT_BIT_BG: u64 = 1u64
+pub const UIT_BIT_FG: u64 = 2u64
+pub const UIT_BIT_FONT: u64 = 4u64
+pub const UIT_BIT_PAD: u64 = 8u64
+pub const UIT_BIT_HOVER: u64 = 16u64
+pub const UIT_BIT_FOCUS: u64 = 32u64
+pub const UIT_BITS_ALL: u64 = 63u64
 
 /// Type alias (round 63): `child` resolves to `parent`'s record when it has
 /// none of its own - a bounded, deterministic stand-in for Godot's per-field
@@ -158,13 +171,15 @@ pub fn uit_look_state(t: UiTheme, type_name: str, hovered: bool, focused: bool) 
 /// Resolve the look for a control type: the themed record when present,
 /// otherwise the built-in default (white text, transparent background,
 /// 16px font, 4px padding).
-pub fn uit_look(t: UiTheme, type_name: str) -> UiLook {
-    // Resolve through the alias chain first (round 63): nearest record wins,
-    // aliases only apply while the current name has no direct record.
+/// Collect the record indices for a type name, nearest first, walking the
+/// alias chain while a name has no direct record (round 63 semantics kept).
+fn uit_chain_indices(t: UiTheme, type_name: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
     let resolved = type_name.clone()
     let guard = 0u64
     loop {
-        if uit_find(t, resolved) is .Some(_) { break }
+        let f = uit_find(t, resolved)
+        if f is .Some(v) { out.push(v) }
         let aliased = false
         let next = ""
         let i = 0u64
@@ -176,12 +191,40 @@ pub fn uit_look(t: UiTheme, type_name: str) -> UiLook {
         if !aliased || guard > 16u64 { break }
         resolved = next
     }
-    let found = uit_find(t, resolved)
-    if found is .Some(v) {
-        let r = t.recs[v]
-        return UiLook { fg_r: r.fg_r, fg_g: r.fg_g, fg_b: r.fg_b, fg_a: r.fg_a, bg_r: r.bg_r, bg_g: r.bg_g, bg_b: r.bg_b, bg_a: r.bg_a, font_size: r.font_size, padding: r.padding }
+    return out
+}
+
+/// Apply one record's masked fields onto a look (round 65 per-field merge).
+fn uit_apply_masked(look: UiLook, r: UiThemeRec, mask_in: u64) -> UiLook {
+    // mask 0 keeps the legacy whole-record semantics; non-zero masks restrict
+    // the record to its listed fields (round 65 per-field merge).
+    let mask = if mask_in == 0u64 { UIT_BITS_ALL } else { mask_in }
+    let lk = look
+    let lk2 = lk
+    if (mask & UIT_BIT_BG) != 0u64 {
+        lk2.bg_r = r.bg_r; lk2.bg_g = r.bg_g; lk2.bg_b = r.bg_b; lk2.bg_a = r.bg_a
     }
-    return UiLook { fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: UIT_DEFAULT_FONT_SIZE, padding: UIT_DEFAULT_PADDING }
+    if (mask & UIT_BIT_FG) != 0u64 {
+        lk2.fg_r = r.fg_r; lk2.fg_g = r.fg_g; lk2.fg_b = r.fg_b; lk2.fg_a = r.fg_a
+    }
+    if (mask & UIT_BIT_FONT) != 0u64 { lk2.font_size = r.font_size }
+    if (mask & UIT_BIT_PAD) != 0u64 { lk2.padding = r.padding }
+    return lk2
+}
+
+pub fn uit_look(t: UiTheme, type_name: str) -> UiLook {
+    // Per-field chain merge (round 65): start from built-in defaults, apply
+    // chain records farthest-first so the nearest record wins per masked field.
+    let chain = uit_chain_indices(t, type_name)
+    let look = UiLook { fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: UIT_DEFAULT_FONT_SIZE, padding: UIT_DEFAULT_PADDING }
+    let merged = look
+    let i = chain.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let r = t.recs[chain[i]]
+        merged = uit_apply_masked(merged, r, r.set_mask)
+    }
+    return merged
 }
 
 /// Serialise the theme to JSON text.
