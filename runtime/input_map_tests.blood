@@ -98,7 +98,7 @@ test "input map: doc round-trip and JSON save/load preserve behavior" {
 
 test "input map: hot-reload swaps bindings and rejects malformed text" {
     // v1: action 0 bound to key bit 8.
-    let v1 = "{\"version\":1,\"deadzones\":[],\"recs\":[{\"action\":0,\"kind\":0,\"code\":8,\"dir\":0.0}]}"
+    let v1 = "{\"version\":1,\"deadzones\":[],\"recs\":[{\"action\":0,\"kind\":0,\"code\":8,\"dir\":0.0,\"mods\":0}]}"
     let m1 = im_try_load(v1)
     if m1 is .Some(a) {
         let s = input_source_new()
@@ -108,7 +108,7 @@ test "input map: hot-reload swaps bindings and rejects malformed text" {
     // Malformed reload yields None: caller keeps the previous map.
     assert im_try_load("{broken") is .None
     // v2: action 0 rebound to key bit 16.
-    let v2 = "{\"version\":1,\"deadzones\":[],\"recs\":[{\"action\":0,\"kind\":0,\"code\":16,\"dir\":0.0}]}"
+    let v2 = "{\"version\":1,\"deadzones\":[],\"recs\":[{\"action\":0,\"kind\":0,\"code\":16,\"dir\":0.0,\"mods\":0}]}"
     let m2 = im_try_load(v2)
     if m2 is .Some(b) {
         let s8 = input_source_new()
@@ -121,7 +121,7 @@ test "input map: hot-reload swaps bindings and rejects malformed text" {
 }
 
 test "input map: action edges stay coherent across a hot swap" {
-    let v1 = "{\"version\":1,\"deadzones\":[],\"recs\":[{\"action\":0,\"kind\":0,\"code\":8,\"dir\":0.0}]}"
+    let v1 = "{\"version\":1,\"deadzones\":[],\"recs\":[{\"action\":0,\"kind\":0,\"code\":8,\"dir\":0.0,\"mods\":0}]}"
     let m1 = im_try_load(v1)
     let q = iev_queue_new()
     let cur_map = im_new()
@@ -155,4 +155,71 @@ test "input map: action edges stay coherent across a hot swap" {
         j = j + 1u64
     }
     assert saw_released
+}
+
+test "input map combos: modifier keys gate the binding" {
+    // Modifier "key bits" are host-agnostic mask values; the map only requires
+    // every bit of code|mods to be present.
+    let mod_ctrl = 64u64
+    let mod_shift = 128u64
+    let key_s = 8u64
+    let m = im_new()
+    assert im_bind_ex(mut m, 0u64, IM_B_KEY, key_s, 0.0f32, mod_ctrl)
+    let s_ctrl_s = input_source_new()
+    s_ctrl_s.keys = (key_s | mod_ctrl).to_u32()
+    assert im_is_down(m, 0u64, s_ctrl_s)
+    // S alone does not fire the combo.
+    let s_s = input_source_new()
+    s_s.keys = key_s.to_u32()
+    assert !im_is_down(m, 0u64, s_s)
+    // Ctrl alone does not fire it either.
+    let s_ctrl = input_source_new()
+    s_ctrl.keys = mod_ctrl.to_u32()
+    assert !im_is_down(m, 0u64, s_ctrl)
+    // Shift+Ctrl+S fires too (superset of required bits).
+    let s_all = input_source_new()
+    s_all.keys = (key_s | mod_ctrl | mod_shift).to_u32()
+    assert im_is_down(m, 0u64, s_all)
+}
+
+test "input map combos: same code with different mods are distinct bindings" {
+    let mod_ctrl = 64u64
+    let key_s = 8u64
+    let m = im_new()
+    assert im_bind_ex(mut m, 0u64, IM_B_KEY, key_s, 0.0f32, 0u64)
+    assert im_bind_ex(mut m, 1u64, IM_B_KEY, key_s, 0.0f32, mod_ctrl)
+    // Plain S fires action 0 only.
+    let s_s = input_source_new()
+    s_s.keys = key_s.to_u32()
+    assert im_is_down(m, 0u64, s_s)
+    assert !im_is_down(m, 1u64, s_s)
+    // Ctrl+S fires both.
+    let s_cs = input_source_new()
+    s_cs.keys = (key_s | mod_ctrl).to_u32()
+    assert im_is_down(m, 0u64, s_cs)
+    assert im_is_down(m, 1u64, s_cs)
+    // Same (kind, code, mods) on a DIFFERENT action is allowed (Godot lets one
+    // event drive several actions); same-action duplicates stay refused.
+    assert im_bind_ex(mut m, 5u64, IM_B_KEY, key_s, 0.0f32, 0u64)
+    let s_s2 = input_source_new()
+    s_s2.keys = key_s.to_u32()
+    assert im_is_down(m, 5u64, s_s2)
+    assert !im_bind_ex(mut m, 0u64, IM_B_KEY, key_s, 0.0f32, 0u64)
+}
+
+test "input map combos: JSON round-trip preserves mods" {
+    let mod_alt = 256u64
+    let key_d = 16u64
+    let m = im_new()
+    assert im_bind_ex(mut m, 3u64, IM_B_KEY, key_d, 0.0f32, mod_alt)
+    let text = im_save(m)
+    let m2 = im_try_load(text)
+    if m2 is .Some(b) {
+        let s_d = input_source_new()
+        s_d.keys = key_d.to_u32()
+        assert !im_is_down(b, 3u64, s_d)
+        let s_ad = input_source_new()
+        s_ad.keys = (key_d | mod_alt).to_u32()
+        assert im_is_down(b, 3u64, s_ad)
+    } else { assert false }
 }

@@ -25,6 +25,8 @@ pub const IM_B_MOUSE_Y: u64 = 4u64  // raw accumulated mouse delta Y
     pub kind: u64
     pub code: u64
     pub dir: f32
+    /// Modifier key bits required together with `code` (round 66).
+    pub mods: u64 = 0u64
 }
 
 pub struct InputMap {
@@ -53,20 +55,32 @@ fn im_ensure(mut m: InputMap, action: u64) -> bool {
 
 /// Bind a physical source to an action. Refused on capacity (actions or
 /// per-action bindings) or duplicate (kind, code) pairs.
+/// Bind with modifier requirements (round 66): `mods` carries the modifier key
+/// bits that must be held together with `code`.
+pub fn im_bind_ex(mut m: InputMap, action: u64, kind: u64, code: u64, dir: f32, mods: u64) -> bool {
+    return im_push_rec(mut m, ImRec { action: action, kind: kind, code: code, dir: dir, mods: mods })
+}
+
 pub fn im_bind(mut m: InputMap, action: u64, kind: u64, code: u64, dir: f32) -> bool {
-    if !im_ensure(mut m, action) { return false }
+    return im_bind_ex(mut m, action, kind, code, dir, 0u64)
+}
+
+fn im_push_rec(mut m: InputMap, rec: ImRec) -> bool {
+    if !im_ensure(mut m, rec.action) { return false }
     let count = 0u64
     let i = 0u64
     while i < m.binding_of.len() {
-        if m.action_of[i] == action {
+        if m.action_of[i] == rec.action {
             count = count + 1u64
-            if m.binding_of[i].kind == kind && m.binding_of[i].code == code { return false }
+            // Same kind+code+mods is a duplicate; same code with different
+            // mods is a distinct binding (round 66 combos).
+            if m.binding_of[i].kind == rec.kind && m.binding_of[i].code == rec.code && m.binding_of[i].mods == rec.mods { return false }
         }
         i = i + 1u64
     }
     if count >= IM_MAX_BINDINGS { return false }
-    m.action_of.push(action)
-    m.binding_of.push(ImBinding { kind: kind, code: code, dir: dir })
+    m.action_of.push(rec.action)
+    m.binding_of.push(ImBinding { kind: rec.kind, code: rec.code, dir: rec.dir, mods: rec.mods })
     return true
 }
 
@@ -119,7 +133,11 @@ pub fn im_is_down(m: InputMap, action: u64, src: InputSource) -> bool {
     while i < m.binding_of.len() {
         if m.action_of[i] == action {
             let b = m.binding_of[i]
-            if b.kind == IM_B_KEY && (src.keys.to_u64() & b.code) == b.code && b.code != 0u64 { return true }
+            if b.kind == IM_B_KEY && b.code != 0u64 {
+                // Combo match (round 66): every bit of code|mods must be held.
+                let need = b.code | b.mods
+                if (src.keys.to_u64() & need) == need { return true }
+            }
             if b.kind == IM_B_BTN && (src.btns.to_u64() & b.code) == b.code && b.code != 0u64 { return true }
             if b.kind == IM_B_PAD_AXIS {
                 if b.code < 4u64 {
@@ -167,6 +185,10 @@ pub fn im_axis(m: InputMap, action: u64, src: InputSource) -> f32 {
     pub kind: u64
     pub code: u64
     pub dir: f32
+    /// Modifier key bits that must be held together with `code` (round 66):
+    /// the binding fires only when every bit of code|mods is present. 0 = no
+    /// modifiers required (legacy semantics).
+    pub mods: u64 = 0u64
 }
 
 @derive(std.Json) pub struct InputMapDoc {
@@ -179,7 +201,7 @@ pub fn im_to_doc(m: InputMap) -> InputMapDoc {
     let recs = Vec.new<ImRec>()
     let i = 0u64
     while i < m.binding_of.len() {
-        recs.push(ImRec { action: m.action_of[i], kind: m.binding_of[i].kind, code: m.binding_of[i].code, dir: m.binding_of[i].dir })
+        recs.push(ImRec { action: m.action_of[i], kind: m.binding_of[i].kind, code: m.binding_of[i].code, dir: m.binding_of[i].dir, mods: m.binding_of[i].mods })
         i = i + 1u64
     }
     let dzs = Vec.new<f32>()
@@ -196,7 +218,7 @@ pub fn im_from_doc(d: InputMapDoc) -> InputMap {
     let i = 0u64
     while i < d.recs.len() {
         let r = d.recs[i]
-        im_bind(mut m, r.action, r.kind, r.code, r.dir)
+        im_bind_ex(mut m, r.action, r.kind, r.code, r.dir, r.mods)
         i = i + 1u64
     }
     let j = 0u64
