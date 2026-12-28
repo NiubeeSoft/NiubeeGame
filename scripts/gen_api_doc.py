@@ -15,7 +15,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME = os.path.join(ROOT, "runtime")
 
-FN_RE = re.compile(r"^pub fn (\w+)\((.*)\) -> (.*) \{")
+FN_RE = re.compile(r"^pub fn (\w+)\((.*)\)(?: -> (.*)?)? \{")
 STRUCT_RE = re.compile(r"^pub struct (\w+) \{")
 CONST_RE = re.compile(r"^pub const (\w+)(?:: ([^ =]+))? ?= ?(.*)$")
 
@@ -32,7 +32,7 @@ def collect(path):
                 continue
             m = FN_RE.match(line)
             if m:
-                entries.append(("fn", m.group(1), m.group(2), m.group(3), doc))
+                entries.append(("fn", m.group(1), m.group(2), m.group(3) or "()", doc))
                 doc = []
                 continue
             m = STRUCT_RE.match(line)
