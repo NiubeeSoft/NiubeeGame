@@ -187,6 +187,45 @@ pub fn ui_set_filter(mut w: UiWorld, id: u64, filter: u64) {
     }
 }
 
+/// DFS pre-order ranks (round 55): later rank = drawn on top = receives hits
+/// first, matching Godot's tree-order event routing. Children follow their
+/// parent immediately, siblings in insertion order.
+fn ui_dfs_ranks(w: UiWorld) -> Vec<u64> {
+    let n = w.controls.len()
+    let rank = Vec.filled<u64>(n, 0u64)
+    let stack = Vec.new<u64>()
+    let i = n
+    while i > 0u64 {
+        i = i - 1u64
+        if w.controls[i].parent == UI_NO_PARENT { stack.push(i) }
+    }
+    let counter = 0u64
+    while stack.len() > 0u64 {
+        let cur = stack[stack.len() - 1u64]
+        let kept = Vec.new<u64>()
+        let k = 0u64
+        while k + 1u64 < stack.len() {
+            kept.push(stack[k])
+            k = k + 1u64
+        }
+        stack = kept
+        rank[cur] = counter
+        counter = counter + 1u64
+        let kids = Vec.new<u64>()
+        let j = 0u64
+        while j < n {
+            if j != cur && w.controls[j].parent == w.controls[cur].id.to_i64() { kids.push(j) }
+            j = j + 1u64
+        }
+        let m = kids.len()
+        while m > 0u64 {
+            stack.push(kids[m - 1u64])
+            m = m - 1u64
+        }
+    }
+    return rank
+}
+
 fn ui_depth(w: UiWorld, idx: u64) -> u64 {
     let d = 0u64
     let cur = idx
@@ -215,24 +254,49 @@ fn ui_depth(w: UiWorld, idx: u64) -> u64 {
 /// insertion order), ties broken by later insertion - matching how Godot's
 /// viewport routes clicks through the Control tree.
 pub fn ui_hit_test_deep(w: UiWorld, px: f32, py: f32) -> Option<u64> {
-    let best_id = 0u64
-    let best_depth = 0u64
-    let found = false
+    let chain = ui_hit_chain(w, px, py)
+    if chain.len() > 0u64 { return .Some(chain[0]) }
+    return .None
+}
+
+/// Full hit chain (round 55): every visible control containing the point,
+/// deepest first (ties by later insertion) - the order Godot's viewport would
+/// deliver an event through (topmost control first, then ancestors while the
+/// event goes unconsumed). Pass-filtered controls are excluded from the chain.
+pub fn ui_hit_chain(w: UiWorld, px: f32, py: f32) -> Vec<u64> {
+    let out = Vec.new<u64>()
     let i = 0u64
     while i < w.controls.len() {
         let c = w.controls[i]
         if c.visible && c.mouse_filter == 0u64 && px >= c.rect.x && px < c.rect.x + c.rect.w && py >= c.rect.y && py < c.rect.y + c.rect.h {
-            let d = ui_depth(w, i)
-            if !found || d >= best_depth {
-                best_id = c.id
-                best_depth = d
-                found = true
-            }
+            out.push(i)
         }
         i = i + 1u64
     }
-    if found { return .Some(best_id) }
-    return .None
+    // Sort candidates by DFS rank descending (topmost first).
+    let rank = ui_dfs_ranks(w)
+    let n = out.len()
+    let a = 0u64
+    while a < n {
+        let best = a
+        let b = a + 1u64
+        while b < n {
+            if rank[out[b]] > rank[out[best]] { best = b }
+            b = b + 1u64
+        }
+        if best != a {
+            let tmp = out[a]
+            out[a] = out[best]
+            out[best] = tmp
+        }
+        a = a + 1u64
+    }
+    let k = 0u64
+    while k < n {
+        out[k] = w.controls[out[k]].id
+        k = k + 1u64
+    }
+    return out
 }
 
 pub fn ui_set_visible(mut w: UiWorld, id: u64, on: bool) {

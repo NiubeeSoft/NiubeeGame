@@ -1,0 +1,65 @@
+namespace niubee.runtime
+
+test "ui integration: container layout plus deep hits and chains" {
+    // Realistic tree: root viewport -> vbox container -> two buttons, plus a
+    // pass-filtered overlay over button 1 and a stop-filtered overlay over
+    // button 2 (both children of the container, inserted after the buttons).
+    let w = ui_world_new(200.0f32, 200.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ca = UiAnchor { left: 0.0f32, top: 0.0f32, right: 1.0f32, bottom: 1.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ca, ui_off_zero(), "Panel")
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 100.0f32, bottom: 40.0f32 }
+    assert ui_add_typed(mut w, 3u64, 2i64, ba, bo, "Button")
+    ui_set_want(mut w, 3u64, 100.0f32, 40.0f32)
+    let bo2 = UiOffsets { left: 0.0f32, top: 50.0f32, right: 100.0f32, bottom: 90.0f32 }
+    assert ui_add_typed(mut w, 4u64, 2i64, ba, bo2, "Button")
+    ui_set_want(mut w, 4u64, 100.0f32, 40.0f32)
+    // Overlays inserted AFTER the buttons (would win insertion-order tests).
+    let oo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 100.0f32, bottom: 40.0f32 }
+    assert ui_add_typed(mut w, 5u64, 1i64, ba, oo, "Overlay")
+    ui_set_filter(mut w, 5u64, 1u64)
+    let oo2 = UiOffsets { left: 0.0f32, top: 50.0f32, right: 100.0f32, bottom: 90.0f32 }
+    assert ui_add_typed(mut w, 6u64, 1i64, ba, oo2, "Overlay")
+    ui_layout(mut w)
+    let specs = Vec.new<UiContainerSpec>()
+    specs.push(UiContainerSpec { owner: 2u64, mode: UIC_VBOX, separation: 10.0f32, margin: 0.0f32 })
+    ui_container_layout(mut w, specs)
+    // Button 1 occupies y 0..40, button 2 y 50..90 (vbox with 10px gap).
+    // Click on button 1: pass-overlay skipped, button wins; chain shows the
+    // ancestor stack deepest-first.
+    let hit1 = ui_hit_test_deep(w, 50.0f32, 20.0f32)
+    if hit1 is .Some(v) { assert v == 3u64 } else { assert false }
+    let chain1 = ui_hit_chain(w, 50.0f32, 20.0f32)
+    assert chain1.len() == 3u64
+    assert chain1[0] == 3u64 && chain1[1] == 2u64 && chain1[2] == 1u64
+    // Click on button 2: stop-overlay (inserted later, deeper-equal) wins.
+    let hit2 = ui_hit_test_deep(w, 50.0f32, 70.0f32)
+    if hit2 is .Some(v) { assert v == 6u64 } else { assert false }
+    let chain2 = ui_hit_chain(w, 50.0f32, 70.0f32)
+    // Topmost overlay first, then the button beneath it, then ancestors.
+    assert chain2.len() == 4u64
+    assert chain2[0] == 6u64 && chain2[1] == 4u64 && chain2[2] == 2u64 && chain2[3] == 1u64
+    // "Empty" space still sits inside the full-viewport panel: chain is
+    // panel over root, nothing else.
+    let chain3 = ui_hit_chain(w, 150.0f32, 150.0f32)
+    assert chain3.len() == 2u64 && chain3[0] == 2u64 && chain3[1] == 1u64
+}
+
+test "ui integration: chain ordering is deterministic" {
+    let w = ui_world_new(100.0f32, 100.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 60.0f32, bottom: 60.0f32 }
+    assert ui_add(mut w, 2u64, 1i64, ba, bo)
+    ui_layout(mut w)
+    let a = ui_hit_chain(w, 30.0f32, 30.0f32)
+    let b = ui_hit_chain(w, 30.0f32, 30.0f32)
+    assert a.len() == b.len()
+    let i = 0u64
+    while i < a.len() {
+        assert a[i] == b[i]
+        i = i + 1u64
+    }
+    assert a[0] == 2u64 && a[1] == 1u64
+}
