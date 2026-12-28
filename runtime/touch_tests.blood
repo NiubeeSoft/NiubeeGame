@@ -1,0 +1,69 @@
+namespace niubee.runtime
+
+fn tclose(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+test "touch: no touches yields the zero pad" {
+    let pts: [TouchPoint; 1] = [TouchPoint { x: 0.0f32, y: 0.0f32 }]
+    let p = touch_to_pad(pts, 0u64, 800.0f32, 480.0f32)
+    assert p.left_x == 0.0f32
+    assert !p.btn_a && !p.btn_b && !p.btn_start
+}
+
+test "touch: left-half stick maps and clamps around the quarter anchor" {
+    let pts: [TouchPoint; 4] = [
+        TouchPoint { x: 200.0f32, y: 240.0f32 },  // exactly the anchor -> 0
+        TouchPoint { x: 0.0f32, y: 240.0f32 },    // far left -> -1
+        TouchPoint { x: 399.0f32, y: 240.0f32 },  // near mid -> ~+1
+        TouchPoint { x: -50.0f32, y: 240.0f32 },  // off-screen left -> clamped -1
+    ]
+    let w = 800.0f32
+    let h = 480.0f32
+    // Anchor alone.
+    let one: [TouchPoint; 1] = [pts[0]]
+    let a = touch_to_pad(one, 1u64, w, h)
+    assert tclose(a.left_x, 0.0f32, 1.0e-6)
+    // Far left clamps to -1.
+    let two: [TouchPoint; 1] = [pts[1]]
+    let b = touch_to_pad(two, 1u64, w, h)
+    assert tclose(b.left_x, -1.0f32, 1.0e-6)
+    // Near mid clamps to +1.
+    let three: [TouchPoint; 1] = [pts[2]]
+    let c = touch_to_pad(three, 1u64, w, h)
+    assert tclose(c.left_x, 0.995f32, 1.0e-6)
+    // Off-screen coordinate clamps too.
+    let four: [TouchPoint; 1] = [pts[3]]
+    let d = touch_to_pad(four, 1u64, w, h)
+    assert tclose(d.left_x, -1.0f32, 1.0e-6)
+    // All four together: leftmost (-50 -> -1) wins over the anchor's 0.
+    let all = touch_to_pad(pts, 4u64, w, h)
+    assert tclose(all.left_x, -1.0f32, 1.0e-6)
+}
+
+test "touch: right-half zones classify start/b/jump" {
+    let w = 800.0f32
+    let h = 480.0f32
+    let top: [TouchPoint; 1] = [TouchPoint { x: 600.0f32, y: 48.0f32 }]
+    let s = touch_to_pad(top, 1u64, w, h)
+    assert s.btn_start && !s.btn_a && !s.btn_b
+    let mid: [TouchPoint; 1] = [TouchPoint { x: 600.0f32, y: 240.0f32 }]
+    let m = touch_to_pad(mid, 1u64, w, h)
+    assert m.btn_b && !m.btn_a && !m.btn_start
+    let bot: [TouchPoint; 1] = [TouchPoint { x: 600.0f32, y: 432.0f32 }]
+    let j = touch_to_pad(bot, 1u64, w, h)
+    assert j.btn_a && !j.btn_b && !j.btn_start
+}
+
+test "touch: multi-touch combines stick and buttons independently" {
+    let w = 800.0f32
+    let h = 480.0f32
+    let pts: [TouchPoint; 2] = [
+        TouchPoint { x: 300.0f32, y: 240.0f32 },  // stick slightly right of anchor
+        TouchPoint { x: 700.0f32, y: 440.0f32 },  // jump
+    ]
+    let p = touch_to_pad(pts, 2u64, w, h)
+    assert tclose(p.left_x, 0.5f32, 1.0e-6)
+    assert p.btn_a && !p.btn_b && !p.btn_start
+}

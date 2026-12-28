@@ -1,0 +1,55 @@
+# 评估：原生 Android 宿主（scope 与里程碑）
+
+> 2026-12-28 · 应需求"原生 Android 独立大里程碑，定 scope"。结论先行：**可行，但它是上行项而非基线**——wasm-web 路径已经端到端验证过安卓/iOS 浏览器可玩（渲染+触摸+音频+PWA）；原生 Android 的价值在性能、系统集成与离线分发。本文给出仓库实查事实、架构决策、分阶段计划与每阶段的验证手段，以及一个决定 go/no-go 的 spike 门。
+
+## 1. 仓库/vendor 实查事实
+
+| 事实 | 证据 |
+|------|------|
+| wgpu-native v29 支持 Android surface | `vendor/include/webgpu/webgpu.h` 含 `WGPUSurfaceSourceAndroidNativeWindow` 结构体 + `WGPUSType_SurfaceSourceAndroidNativeWindow = 0x8` |
+| 预编译库存在 | gfx-rs/wgpu-native v29.0.1.1 release 资产含 `wgpu-android-{aarch64,armv7,i686,x86_64}-{debug,release}.zip` |
+| 宿主契约平台无关 | `host.blood` 的窗口化符号集（init/begin_frame/submit/keys/should_quit/shutdown/present…）就是 C ABI；mac/Win/Linux 三宿主已实现同一套，Android 宿主照此对 NDK 实现即可 |
+| 共享触摸映射已落地 | `runtime/touch.blood`：TouchPoint → PadState 分区映射（左半虚拟摇杆+右半 start/b/jump），纯函数、4 测试、225/225 —— Android 输入队列与未来任何原生触摸宿主共用 |
+| 引擎无 android 目标 | Blood 工具链没有 android target（已知约束）→ 见 §4 spike 门 |
+
+## 2. 架构决策
+
+- **单 Activity + JNI**，不用 SDL/中间件：保持引擎"宿主 shim"模式与 mac/Win/Linux 宿主同构（C 符号 + Blood extern service 绑定）。
+- **surface**：`ANativeWindow_fromSurface` → `WGPUSurfaceSourceAndroidNativeWindow` → 与 X11 宿主完全相同的 swapchain 流程（配置/GetCurrentTexture/composite/present）。
+- **输入**：`AInputQueue` → MotionEvent → TouchPoint → `touch_to_pad` → `merge_input`（与 wasm-web 的 DOM 触摸概念同源、引擎侧逻辑共享）。
+- **生命周期**：onPause/onResume 门控 begin_frame/present；surfaceDestroyed 停送显；横竖屏由 swapchain 重配置吸收。
+- **音频后置**：AAudio 流单独成阶段（引擎 sfx 现为宿主侧 WAV 播放，mac/Win 各自实现）。
+- **构建**：CI 用 Android NDK（setup-android + 缓存）编 native 部分；APK 打包用 aapt2/apksigner 直编或 Gradle，MA5 定。
+
+## 3. 分阶段计划与验证手段
+
+| 阶段 | 内容 | 验证 | 状态 |
+|------|------|------|------|
+| MA0 | 事实核查 + 共享触摸映射 | 单测（225/225） | ✅ 本轮 |
+| MA1 | **spike 门**：android_host.c 骨架（JNI glue + ANativeWindow surface）；验证 Blood native 产物能否被 NDK clang 交叉编译并链接 wgpu-android 库 | CI 编译 job（NDK，仅编译不运行） | 待做 |
+| MA2 | 模拟器冒烟：真 ANativeWindow 走窗口路径渲染一帧 | reactivecircus/android-emulator-runner（SwiftShader 软件 Vulkan，同 lavapipe 故事）+ adb screencap 像素断言；标记 experimental（模拟器抖动风险） | 待做 |
+| MA3 | 输入 + 生命周期 | 模拟器注入 MotionEvent → 断言 pad 状态日志 | 待做 |
+| MA4 | 音频（AAudio） | best-effort（模拟器音频验证弱） | 待做 |
+| MA5 | 打包 + 签名产物 + 版本同步 | CI artifact + 模拟器安装冒烟 | 待做 |
+
+## 4. Spike 门（go/no-go）
+
+**未知数**：Blood 无 android target。MA1 必须证明"blood native 输出的 C 能被 NDK clang 编译 + 链接 wgpu-android"。若不可移植：
+- **fallback（已可用）**：wasm-web 构建进 WebView——今天就能玩，覆盖安卓/iOS 浏览器；
+- 原生降级为可选打磨项，不再投入 MA2-MA5。
+
+spike 结论写入本文档后再决定是否继续。
+
+## 5. 风险登记
+
+| 风险 | 缓解 |
+|------|------|
+| 本地无 SDK/设备/模拟器 | 全部验证走 CI 模拟器 job；接受其慢与抖动，标 experimental |
+| Blood android 交叉编译不可行 | §4 spike 门 + wasm-web fallback |
+| ABI 矩阵（arm64/armv7/x86_64） | 先 arm64-v8a 单 ABI 打通，再扩 |
+| 模拟器 GPU（SwiftShader）性能 | 冒烟只断言"有像素"，不断言帧率 |
+| 若将来上架商店的合规要求 | 当前不分发；届时另评 |
+
+## 6. 工作量估计
+
+MA1 spike：1 轮（编译级验证）。MA2：1-2 轮（模拟器 job 搭建+首绿通常要迭代）。MA3-MA5：各 1 轮起。**总计约 4-6 轮**，每轮有界可验证；spike 失败则提前终止于 fallback。

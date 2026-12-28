@@ -1,0 +1,54 @@
+namespace niubee.runtime
+
+// Touch -> gamepad mapping shared by every native touch host (future Android
+// host, any future tablet build) and available to the wasm/web layer too.
+// Pure functions over plain coordinates => deterministic and unit-testable
+// without a device.
+//
+// v1 zone layout (documented, deliberately simple):
+// - left half of the screen: virtual stick anchored at the quarter point;
+//   horizontal offset maps to left_x in [-1, 1] (clamped); the LEFTMOST
+//   left-half touch wins so a stray second finger cannot flip the stick.
+// - right half, top quarter: btn_start.
+// - right half, middle band: btn_b.
+// - right half, bottom band: btn_a (jump - the most common mobile action).
+// right_x is unused by the v1 layout (reserved for a right stick).
+
+@derive(Copy) pub struct TouchPoint {
+    pub x: f32
+    pub y: f32
+}
+
+/// Map up to `n` touch points (pixel coords, screen size w/h) to a PadState.
+/// No touches => PAD_ZERO. Zones are evaluated per touch; first touch of each
+/// kind wins (left stick = leftmost left-half touch).
+pub fn touch_to_pad(pts: [TouchPoint], n: u64, w: f32, h: f32) -> PadState {
+    let out = PAD_ZERO
+    let has_left = false
+    let best_lx = 0.0f32
+    let has_a = false
+    let has_b = false
+    let has_start = false
+    let i = 0u64
+    while i < n {
+        let p = pts[i]
+        if p.x < w * 0.5f32 {
+            // Virtual stick: offset from the quarter anchor, clamped.
+            let raw = (p.x - w * 0.25f32) / (w * 0.25f32)
+            let cx = if raw < -1.0f32 { -1.0f32 } else { if raw > 1.0f32 { 1.0f32 } else { raw } }
+            if !has_left || cx < best_lx {
+                best_lx = cx
+                has_left = true
+            }
+        } else if p.y < h * 0.25f32 {
+            if !has_start { out.btn_start = true; has_start = true }
+        } else if p.y < h * 0.75f32 {
+            if !has_b { out.btn_b = true; has_b = true }
+        } else {
+            if !has_a { out.btn_a = true; has_a = true }
+        }
+        i = i + 1u64
+    }
+    if has_left { out.left_x = best_lx }
+    return out
+}
