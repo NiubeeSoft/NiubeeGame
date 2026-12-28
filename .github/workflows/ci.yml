@@ -291,3 +291,73 @@ jobs:
           gh release create "${{ github.ref_name }}" "NiubeeGame-win-$env:PKG_VERSION.zip" `
             --title "NiubeeGame ${{ github.ref_name }} (Windows)" `
             --notes "Automated Windows build: win-demo.exe + wgpu_native.dll. Run the exe next to the dll."
+
+  linux-headless:
+    name: linux headless render (lavapipe)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          ok=0
+          for i in 1 2 3 4 5; do
+            if curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh; then ok=1; break; fi
+            echo "Blood install attempt $i failed; retrying in 10s"
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then echo "::error::Blood install failed after 5 attempts"; exit 1; fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Install Vulkan loader + lavapipe
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libvulkan1 mesa-vulkan-drivers unzip
+
+      - name: Fetch pinned wgpu-native (Linux x86_64)
+        run: |
+          v=v29.0.1.1
+          dest=packages/niubee.host/vendor-linux
+          mkdir -p "$dest"
+          ok=0
+          for i in 1 2 3 4 5; do
+            if curl -fsSL "https://github.com/gfx-rs/wgpu-native/releases/download/$v/wgpu-linux-x86_64-release.zip" -o /tmp/w.zip; then ok=1; break; fi
+            echo "download attempt $i failed; retrying in 10s..."
+            sleep 10
+          done
+          if [ "$ok" != "1" ]; then echo "::error::wgpu-native download failed after 5 attempts"; exit 1; fi
+          unzip -q -o /tmp/w.zip -d "$dest"
+
+      - name: Build headless demo
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood build demo.three.main --dev -o /tmp/demo3d-linux
+
+      - name: Run under lavapipe + pixel assert
+        run: |
+          export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+          /tmp/demo3d-linux
+          python3 - << 'PY'
+          import struct
+          d = open('/tmp/demo3d-cube.bmp', 'rb').read()
+          off = struct.unpack_from('<I', d, 10)[0]
+          w = struct.unpack_from('<i', d, 18)[0]
+          h = struct.unpack_from('<i', d, 22)[0]
+          row = w * 3 + (-(w * 3) % 4)
+          def px(x, y):
+              yy = h - 1 - y
+              i = off + yy * row + x * 3
+              return (d[i + 2], d[i + 1], d[i])
+          red = green = 0
+          for y in range(0, h, 2):
+              for x in range(0, w, 2):
+                  r, g, b = px(x, y)
+                  if r > 150 and g < 120 and b < 120:
+                      red += 1
+                  if g > 150 and r < 180 and b < 160:
+                      green += 1
+          print(f"red={red} green={green}")
+          assert red > 100, "cube not rendered on linux headless"
+          assert green > 500, "ground plane not rendered on linux headless"
+          print("linux headless parity OK")
+          PY
