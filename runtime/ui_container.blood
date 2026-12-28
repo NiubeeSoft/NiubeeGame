@@ -56,6 +56,12 @@ pub fn ui_container_layout(mut w: UiWorld, specs: Vec<UiContainerSpec>) {
             continue
         }
         let or = w.controls[oi].rect
+        // ScrollContainer kernel (round 146): the owner's scroll offset shifts
+        // the child stack, and children intersect their rects with the owner
+        // so scrolled-out content collapses to zero-size (nothing draws). With
+        // scroll zero the intersection is the identity, keeping legacy output.
+        let oscroll = 0.0f32
+        if oi < w.scrolls.len() { oscroll = w.scrolls[oi] }
         if spec.mode == UIC_VBOX {
             // Block alignment (round 125): offset the child stack inside the
             // container extent along the stacking axis.
@@ -75,12 +81,22 @@ pub fn ui_container_layout(mut w: UiWorld, specs: Vec<UiContainerSpec>) {
             let off_h = 0.0f32
             if room_h > 0.0f32 && spec.align == UIC_ALIGN_CENTER { off_h = room_h * 0.5f32 }
             if room_h > 0.0f32 && spec.align == UIC_ALIGN_END { off_h = room_h }
-            let cy = or.y + off_h
+            let cy = or.y + off_h - oscroll
             let i = 0u64
             while i < w.controls.len() {
                 if w.controls[i].parent == spec.owner.to_i64() {
                     let ch = w.controls[i].want_h
-                    w.controls[i].rect = UiRect { x: or.x, y: cy, w: or.w, h: ch }
+                    let ry = cy
+                    let rh = ch
+                    if oscroll > 0.0f32 {
+                        // Clip against the owner rect on the scroll axis.
+                        let top = or.y
+                        let bot = or.y + or.h
+                        if ry < top { rh = rh - (top - ry); ry = top }
+                        if ry + rh > bot { rh = bot - ry }
+                        if rh < 0.0f32 { rh = 0.0f32 }
+                    }
+                    w.controls[i].rect = UiRect { x: or.x, y: ry, w: or.w, h: rh }
                     cy = cy + ch + spec.separation
                 }
                 i = i + 1u64
