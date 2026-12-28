@@ -1,0 +1,178 @@
+namespace niubee.runtime
+
+// Audio components (Godot-benchmark round 18): the AudioStreamPlayer3D mental
+// model over the existing synth/mix primitives. Players own a playhead, loop
+// flag and 3D position; streams live in one flat sample store (offset+len per
+// player, no nested vectors). aud_step advances playheads by fixed dt;
+// aud_gain_at applies distance attenuation against the listener (linear
+// rolloff inside max_dist, silence beyond, global when max_dist <= 0).
+//
+// Everything is pure state + pure functions: deterministic playhead arithmetic,
+// insertion-order iteration, no wall clock - identical worlds stay bit-identical
+// and the whole audio graph is headless-testable.
+
+pub const AUD_MAX_PLAYERS: u64 = 16u64
+
+@derive(Copy) pub struct AudPlayer {
+    pub id: u64
+    /// Emitter position in world space.
+    pub pos: Vec3
+    /// Base volume multiplier (0..1 typical).
+    pub volume: f32
+    /// Attenuation radius; <= 0 means global (no distance falloff).
+    pub max_dist: f32
+    pub is_loop: bool
+    pub playing: bool
+    /// Seconds into the stream.
+    pub playhead: f32
+    /// Stream duration in seconds (0 when no stream assigned).
+    pub stream_len: f32
+    /// Offset into the world's flat sample store.
+    pub stream_off: u64
+    pub stream_n: u64
+}
+
+pub struct AudioWorld {
+    pub players: Vec<AudPlayer>
+    pub listener: Vec3
+    /// Sample rate shared by all streams (kept explicit for determinism).
+    pub sr: u64
+    /// Flat concatenated sample store.
+    pub streams: Vec<f32>
+}
+
+pub fn aud_world_new(listener: Vec3, sr: u64) -> AudioWorld {
+    AudioWorld { players: Vec.new<AudPlayer>(), listener: listener, sr: sr, streams: Vec.new<f32>() }
+}
+
+/// Add a player. Refused on capacity or duplicate id.
+pub fn aud_add_player(mut w: AudioWorld, id: u64, pos: Vec3, volume: f32, max_dist: f32, is_loop: bool) -> bool {
+    if w.players.len() >= AUD_MAX_PLAYERS { return false }
+    let i = 0u64
+    while i < w.players.len() {
+        if w.players[i].id == id { return false }
+        i = i + 1u64
+    }
+    w.players.push(AudPlayer { id: id, pos: pos, volume: volume, max_dist: max_dist, is_loop: is_loop, playing: false, playhead: 0.0f32, stream_len: 0.0f32, stream_off: 0u64, stream_n: 0u64 })
+    return true
+}
+
+fn aud_index_of(w: AudioWorld, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < w.players.len() {
+        if w.players[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Assign a PCM stream (appended to the flat store). Resets the playhead.
+/// Refused for unknown players or empty streams.
+pub fn aud_set_stream(mut w: AudioWorld, id: u64, move samples: [f32]) -> bool {
+    let found = aud_index_of(w, id)
+    let have = false
+    let ai = 0u64
+    if found is .Some(v) {
+        have = true
+        ai = v
+    }
+    if !have { return false }
+    if samples.len() == 0u64 { return false }
+    let off = w.streams.len()
+    let i = 0u64
+    while i < samples.len() {
+        w.streams.push(samples[i])
+        i = i + 1u64
+    }
+    w.players[ai].stream_off = off
+    w.players[ai].stream_n = samples.len()
+    w.players[ai].stream_len = samples.len().to_f32() / w.sr.to_f32()
+    w.players[ai].playhead = 0.0f32
+    return true
+}
+
+pub fn aud_play(mut w: AudioWorld, id: u64) -> bool {
+    let found = aud_index_of(w, id)
+    if found is .Some(v) {
+        if w.players[v].stream_n > 0u64 {
+            w.players[v].playing = true
+            return true
+        }
+    }
+    return false
+}
+
+pub fn aud_stop(mut w: AudioWorld, id: u64) {
+    let found = aud_index_of(w, id)
+    if found is .Some(v) {
+        w.players[v].playing = false
+        w.players[v].playhead = 0.0f32
+    }
+}
+
+/// Advance every playing player by dt. Non-looping streams stop at the end
+/// (playhead pinned to stream_len); looping streams wrap by whole periods so
+/// large dt values never overshoot silently.
+pub fn aud_step(mut w: AudioWorld, dt: f32) {
+    let i = 0u64
+    while i < w.players.len() {
+        let p = w.players[i]
+        if p.playing && p.stream_len > 0.0f32 {
+            let ph = p.playhead + dt
+            if p.is_loop {
+                // Wrap by whole periods (deterministic even for dt > length).
+                while ph >= p.stream_len {
+                    ph = ph - p.stream_len
+                }
+            } else if ph >= p.stream_len {
+                ph = p.stream_len
+                w.players[i].playing = false
+            }
+            w.players[i].playhead = ph
+        }
+        i = i + 1u64
+    }
+}
+
+/// Distance-attenuated gain for a player right now (volume included).
+pub fn aud_gain_at(w: AudioWorld, id: u64) -> f32 {
+    let found = aud_index_of(w, id)
+    let have = false
+    let ai = 0u64
+    if found is .Some(v) {
+        have = true
+        ai = v
+    }
+    if !have { return 0.0f32 }
+    let p = w.players[ai]
+    if p.max_dist <= 0.0f32 { return p.volume }
+    let dx = p.pos.x - w.listener.x
+    let dy = p.pos.y - w.listener.y
+    let dz = p.pos.z - w.listener.z
+    let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    let lin = 1.0f32 - d / p.max_dist
+    let clamped = if lin < 0.0f32 { 0.0f32 } else { if lin > 1.0f32 { 1.0f32 } else { lin } }
+    return p.volume * clamped
+}
+
+/// The sample under the current playhead (0.0 when nothing is assigned).
+pub fn aud_current_sample(w: AudioWorld, id: u64) -> f32 {
+    let found = aud_index_of(w, id)
+    let have = false
+    let ai = 0u64
+    if found is .Some(v) {
+        have = true
+        ai = v
+    }
+    if !have { return 0.0f32 }
+    let p = w.players[ai]
+    if p.stream_n == 0u64 || w.sr == 0u64 { return 0.0f32 }
+    let idx = p.playhead * w.sr.to_f32()
+    let si = idx.to_u64()
+    if si >= p.stream_n { return 0.0f32 }
+    return w.streams[p.stream_off + si]
+}
+
+pub fn aud_set_listener(mut w: AudioWorld, pos: Vec3) {
+    w.listener = pos
+}

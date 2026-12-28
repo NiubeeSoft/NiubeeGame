@@ -1,0 +1,152 @@
+namespace niubee.runtime
+
+fn aud_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+test "audio comp: non-looping playback stops at stream end" {
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    assert aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    // 1-second stream at sr=10.
+    let samples = Vec.new<f32>()
+    let i = 0u64
+    while i < 10u64 {
+        samples.push(0.5f32)
+        i = i + 1u64
+    }
+    assert aud_set_stream(mut w, 1u64, samples.view_of())
+    let p0 = aud_index_probe(w, 1u64)
+    assert p0
+    assert !aud_play(mut w, 1u64) == false
+    aud_step(mut w, 0.5f32)
+    let found = aud_find(w, 1u64)
+    if found is .Some(v) {
+        assert aud_close(w.players[v].playhead, 0.5f32, 1.0e-5)
+        assert w.players[v].playing
+    } else { assert false }
+    // Past the end: stops with playhead pinned.
+    aud_step(mut w, 0.6f32)
+    if found is .Some(v) {
+        assert !w.players[v].playing
+        assert aud_close(w.players[v].playhead, 1.0f32, 1.0e-5)
+    }
+}
+
+fn aud_find(w: AudioWorld, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < w.players.len() {
+        if w.players[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+fn aud_index_probe(w: AudioWorld, id: u64) -> bool {
+    let f = aud_find(w, id)
+    return f is .Some(_)
+}
+
+test "audio comp: looping playback wraps by whole periods" {
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    assert aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, true)
+    let samples = Vec.new<f32>()
+    let i = 0u64
+    while i < 10u64 {
+        samples.push(0.25f32)
+        i = i + 1u64
+    }
+    assert aud_set_stream(mut w, 1u64, samples.view_of())
+    assert aud_play(mut w, 1u64)
+    // 1.5 seconds on a 1-second loop -> playhead wraps to 0.5.
+    aud_step(mut w, 1.5f32)
+    let f = aud_find(w, 1u64)
+    if f is .Some(v) {
+        assert aud_close(w.players[v].playhead, 0.5f32, 1.0e-5)
+        assert w.players[v].playing
+    } else { assert false }
+}
+
+test "audio comp: distance attenuation follows the listener" {
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    assert aud_add_player(mut w, 1u64, v3(10.0f32, 0.0f32, 0.0f32), 0.8f32, 20.0f32, false)
+    // Linear rolloff: 1 - 10/20 = 0.5 of base volume.
+    assert aud_close(aud_gain_at(w, 1u64), 0.4f32, 1.0e-5)
+    // Listener at the emitter: full volume.
+    aud_set_listener(mut w, v3(10.0f32, 0.0f32, 0.0f32))
+    assert aud_close(aud_gain_at(w, 1u64), 0.8f32, 1.0e-5)
+    // Beyond max distance: silence.
+    aud_set_listener(mut w, v3(100.0f32, 0.0f32, 0.0f32))
+    assert aud_gain_at(w, 1u64) == 0.0f32
+    // Global player (max_dist <= 0) ignores distance.
+    let w2 = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    assert aud_add_player(mut w2, 2u64, v3(999.0f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+    assert aud_close(aud_gain_at(w2, 2u64), 0.5f32, 1.0e-5)
+}
+
+test "audio comp: current sample tracks the playhead" {
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    assert aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    // Unassigned player reads silence.
+    assert aud_current_sample(w, 1u64) == 0.0f32
+    // Stream with distinct values per sample index.
+    let samples = Vec.new<f32>()
+    let i = 0u64
+    while i < 10u64 {
+        samples.push(i.to_f32() * 0.1f32)
+        i = i + 1u64
+    }
+    assert aud_set_stream(mut w, 1u64, samples.view_of())
+    assert aud_play(mut w, 1u64)
+    aud_step(mut w, 0.35f32)
+    // Playhead 0.35s at sr=10 -> sample index 3 -> value 0.3.
+    assert aud_close(aud_current_sample(w, 1u64), 0.3f32, 1.0e-4)
+}
+
+test "audio comp: guards and determinism" {
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    assert aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    assert !aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    // Empty stream refused; play without stream refused.
+    let empty = Vec.new<f32>()
+    assert !aud_set_stream(mut w, 1u64, empty.view_of())
+    assert !aud_play(mut w, 1u64)
+    // Unknown player gains read as silence.
+    assert aud_gain_at(w, 99u64) == 0.0f32
+    // Capacity.
+    let big = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    let i = 0u64
+    while i < AUD_MAX_PLAYERS {
+        assert aud_add_player(mut big, i, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+        i = i + 1u64
+    }
+    assert !aud_add_player(mut big, AUD_MAX_PLAYERS, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    // Determinism: identical stepping keeps playheads and gains identical.
+    let a = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    let b = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    assert aud_add_player(mut a, 1u64, v3(5.0f32, 0.0f32, 0.0f32), 0.7f32, 10.0f32, true)
+    assert aud_add_player(mut b, 1u64, v3(5.0f32, 0.0f32, 0.0f32), 0.7f32, 10.0f32, true)
+    let sa = Vec.new<f32>()
+    let j = 0u64
+    while j < 10u64 {
+        sa.push(0.1f32)
+        j = j + 1u64
+    }
+    assert aud_set_stream(mut a, 1u64, sa.view_of())
+    assert aud_set_stream(mut b, 1u64, sa.view_of())
+    assert aud_play(mut a, 1u64) && aud_play(mut b, 1u64)
+    let k = 0u64
+    while k < 25u64 {
+        aud_step(mut a, 0.07f32)
+        aud_step(mut b, 0.07f32)
+        k = k + 1u64
+    }
+    let fa = aud_find(a, 1u64)
+    let fb = aud_find(b, 1u64)
+    if fa is .Some(x) {
+        if fb is .Some(y) {
+            assert a.players[x].playhead == b.players[y].playhead
+            assert aud_gain_at(a, 1u64) == aud_gain_at(b, 1u64)
+        } else { assert false }
+    } else { assert false }
+}
