@@ -66,14 +66,14 @@ tests, and whole pipelines are asserted reproducible across dual worlds.
 | Time & input | `time`, `input_actions`, `input_map`, `input_events`, `gamepad_profile` | Time, Input.GetAxis, Input Map, InputEvent queue, deadzone/sensitivity profiles |
 | Scene graph | `node_tree`, `packed_scene`, `scene_instantiate` | Node tree, PackedScene, instantiate() |
 | Behavior | `lifecycle`, `signal_bus`, `engine_extras`, `anim_state_machine`, `anim_player`, `editor_undo` | _ready/_process, Signals, Groups/call_deferred/Timer/Tween, AnimationStateMachine, AnimationPlayer, editor undo/redo journal |
-| Physics | `physics_comp`, `collide3d`, `nav_agent`, `character_body`, `physics_joint`, `nav_mesh` | RigidBody3D/CollisionShape3D/Area3D, PhysicsDirectSpaceState queries, NavigationAgent3D, CharacterBody3D in-engine, Joint3D family (rigid + spring), NavigationPolygon |
+| Physics | `physics_comp`, `collide3d`, `nav_agent`, `character_body`, `physics_joint`, `nav_mesh` | RigidBody3D/CollisionShape3D/Area3D, PhysicsDirectSpaceState queries, NavigationAgent3D, CharacterBody3D in-engine with ramps, Joint3D family (rigid + spring), NavigationPolygon + weighted Dijkstra |
 | Presentation | `render_comp`, `ui_control`, `ui_container`, `ui_theme`, `ui_render`, `ui_state`, `audio_comp` | Camera3D/Light3D/MeshInstance3D, Control + Containers + Theme + hover/focus(scope)/keyboard-nav state driving pixels, AudioStreamPlayer3D with orientation, doppler, seek/pitch |
 | Assets & persistence | `resource`, `game_save` | ResourceLoader (with dependency graph + idle unload), GameSave |
 | Replay & verification | `replay`, `replay_comp`, wasm-probe gates | Deterministic simulation recording, cross-platform bit-identity CI |
 | Tooling | `scripts/gen_api_doc.py`, `experiments/scene-tool`, `experiments/comp-smoke` | Self-generated API reference, CLI scene editor with undo, three-toolchain host smoke |
 
-Seventy-five rounds of systematic Godot benchmarking: 40 new deterministic runtime modules,
-234 -> 443 tests, 54 concept domains, and an evidence chain (headless tests -> dual-world
+Eighty-one rounds of systematic Godot benchmarking: 40 new deterministic runtime modules,
+234 -> 447 tests, 55 concept domains, and an evidence chain (headless tests -> dual-world
 bit identity -> native==WASM byte identity -> cross-platform replay -> perf gate ->
 self-generated API docs -> three-toolchain host smoke) that makes every claim checkable.
 
