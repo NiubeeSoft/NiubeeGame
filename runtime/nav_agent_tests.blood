@@ -1,0 +1,110 @@
+namespace niubee.runtime
+
+fn nav_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+test "nav agent: straight walk finishes exactly on target" {
+    let nw = nav_world_new(8u64, 8u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_set_target(mut nw, 1u64, 4u64, 0u64)
+    // Big speed so one step covers the whole path.
+    nav_step(mut nw, 1u64, 100.0f32, 1.0f32)
+    assert nav_is_finished(nw, 1u64)
+    assert nav_close(nw.agents[0].px, 4.0f32, 1.0e-5)
+    assert nav_close(nw.agents[0].py, 0.0f32, 1.0e-5)
+    // Finished agents do not move.
+    nav_step(mut nw, 1u64, 100.0f32, 1.0f32)
+    assert nav_close(nw.agents[0].px, 4.0f32, 1.0e-5)
+}
+
+test "nav agent: path routes around blocked cells" {
+    let nw = nav_world_new(8u64, 8u64)
+    // Vertical wall at x=2 from y=0..5, gap at y=6..7.
+    let y = 0u64
+    while y < 6u64 {
+        nav_set_blocked(mut nw.grid, 2u64, y, true)
+        y = y + 1u64
+    }
+    assert nav_add_agent(mut nw, 1u64, 0u64, 3u64)
+    assert nav_set_target(mut nw, 1u64, 4u64, 3u64)
+    // Every waypoint of the computed path must be free.
+    let ai = 0u64
+    let i = 0u64
+    while i < nw.path_len[ai] {
+        let c = nw.paths[nw.path_off[ai] + i]
+        assert nav_is_free(nw.grid, c.x, c.y)
+        i = i + 1u64
+    }
+    // The path must actually detour (more than the 4-cell straight line).
+    assert nw.path_len[ai] > 5u64
+    nav_step(mut nw, 1u64, 100.0f32, 1.0f32)
+    assert nav_is_finished(nw, 1u64)
+    assert nav_close(nw.agents[0].px, 4.0f32, 1.0e-5)
+    assert nav_close(nw.agents[0].py, 3.0f32, 1.0e-5)
+}
+
+test "nav agent: target validation and no-target immobility" {
+    let nw = nav_world_new(4u64, 4u64)
+    nav_set_blocked(mut nw.grid, 2u64, 2u64, true)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    // Blocked and out-of-bounds targets refused.
+    assert !nav_set_target(mut nw, 1u64, 2u64, 2u64)
+    assert !nav_set_target(mut nw, 1u64, 9u64, 0u64)
+    // Unknown agent refused.
+    assert !nav_set_target(mut nw, 99u64, 1u64, 1u64)
+    // No target: stepping does nothing.
+    nav_step(mut nw, 1u64, 10.0f32, 1.0f32)
+    assert nav_close(nw.agents[0].px, 0.0f32, 1.0e-9)
+    assert !nav_is_finished(nw, 1u64)
+    // Valid target accepted.
+    assert nav_set_target(mut nw, 1u64, 3u64, 3u64)
+}
+
+test "nav agent: mid-path retarget replaces the path" {
+    let nw = nav_world_new(8u64, 8u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_set_target(mut nw, 1u64, 6u64, 0u64)
+    // Walk partway along the first path.
+    nav_step(mut nw, 1u64, 2.0f32, 0.5f32)
+    let mid_x = nw.agents[0].px
+    assert mid_x > 0.0f32 && mid_x < 6.0f32
+    // Retarget upward: finished resets and the agent ends at the new target.
+    assert nav_set_target(mut nw, 1u64, 0u64, 5u64)
+    assert !nav_is_finished(nw, 1u64)
+    nav_step(mut nw, 1u64, 100.0f32, 1.0f32)
+    assert nav_is_finished(nw, 1u64)
+    assert nav_close(nw.agents[0].px, 0.0f32, 1.0e-5)
+    assert nav_close(nw.agents[0].py, 5.0f32, 1.0e-5)
+}
+
+fn nav_build_demo() -> NavWorld {
+        let nw = nav_world_new(8u64, 8u64)
+        let y = 1u64
+        while y < 5u64 {
+            nav_set_blocked(mut nw.grid, 3u64, y, true)
+            y = y + 1u64
+        }
+        assert nav_add_agent(mut nw, 1u64, 0u64, 2u64)
+        assert nav_add_agent(mut nw, 2u64, 7u64, 6u64)
+        assert nav_set_target(mut nw, 1u64, 6u64, 2u64)
+        assert nav_set_target(mut nw, 2u64, 0u64, 0u64)
+    return nw
+}
+
+test "nav agent: identical worlds stay bit-identical" {
+    let a = nav_build_demo()
+    let b = nav_build_demo()
+    let i = 0u64
+    while i < 40u64 {
+        nav_step(mut a, 1u64, 1.7f32, 1.0f32 / 60.0f32)
+        nav_step(mut b, 1u64, 1.7f32, 1.0f32 / 60.0f32)
+        nav_step(mut a, 2u64, 2.3f32, 1.0f32 / 60.0f32)
+        nav_step(mut b, 2u64, 2.3f32, 1.0f32 / 60.0f32)
+        i = i + 1u64
+    }
+    assert a.agents[0].px == b.agents[0].px && a.agents[0].py == b.agents[0].py
+    assert a.agents[1].px == b.agents[1].px && a.agents[1].py == b.agents[1].py
+    assert a.agents[0].finished == b.agents[0].finished
+}

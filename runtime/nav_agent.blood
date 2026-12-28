@@ -1,0 +1,189 @@
+namespace niubee.runtime
+
+// Navigation layer (Godot-benchmark round 13): the NavigationRegion +
+// NavigationAgent3D equivalents built on the existing A* primitive. A region
+// owns a blocked-cell grid; agents own a target cell and a computed path, and
+// nav_step walks them along the path at a fixed speed in cell units per
+// second. Everything is deterministic: fixed dt, insertion-order agents, no
+// randomness - two worlds fed identical inputs stay bit-identical.
+//
+// Crowd-scale steering (flow fields, RVO avoidance) sits above this layer and
+// uses flow_field directly; this module covers the single-agent API surface
+// games touch most (set target, follow path, know when finished).
+
+pub const NAV_MAX_AGENTS: u64 = 32u64
+pub const NAV_ARRIVE_EPS: f32 = 1.0e-4f32
+
+pub struct NavRegion {
+    pub w: u64
+    pub h: u64
+    /// Row-major blocked flags (w*h entries); true = impassable.
+    pub blocked: Vec<bool>
+}
+
+pub fn nav_region_new(w: u64, h: u64) -> NavRegion {
+    let n = w * h
+    let b = Vec.new<bool>()
+    let i = 0u64
+    while i < n {
+        b.push(false)
+        i = i + 1u64
+    }
+    NavRegion { w: w, h: h, blocked: b }
+}
+
+pub fn nav_set_blocked(mut r: NavRegion, x: u64, y: u64, on: bool) {
+    if x < r.w && y < r.h { r.blocked[y * r.w + x] = on }
+}
+
+pub fn nav_is_free(r: NavRegion, x: u64, y: u64) -> bool {
+    if x >= r.w || y >= r.h { return false }
+    return !r.blocked[y * r.w + x]
+}
+
+@derive(Copy) pub struct NavAgent {
+    pub id: u64
+    /// Continuous position in cell coordinates (cell (x,y) lives at (x,y)).
+    pub px: f32
+    pub py: f32
+    pub tx: u64
+    pub ty: u64
+    pub has_target: bool
+    pub finished: bool
+}
+
+pub struct NavWorld {
+    /// Blocked-cell grid (the word region is reserved).
+    pub grid: NavRegion
+    pub agents: Vec<NavAgent>
+    /// Flat path store; each agent's current path is [path_off[i] .. +path_len[i]).
+    pub paths: Vec<Cell>
+    pub path_off: Vec<u64>
+    pub path_len: Vec<u64>
+    /// Waypoint cursor per agent (index into its path window).
+    pub path_idx: Vec<u64>
+}
+
+pub fn nav_world_new(w: u64, h: u64) -> NavWorld {
+    NavWorld {
+        grid: nav_region_new(w, h),
+        agents: Vec.new<NavAgent>(),
+        paths: Vec.new<Cell>(),
+        path_off: Vec.new<u64>(),
+        path_len: Vec.new<u64>(),
+        path_idx: Vec.new<u64>(),
+    }
+}
+
+/// Add an agent at a free cell. Refused on capacity or duplicate id.
+pub fn nav_add_agent(mut nw: NavWorld, id: u64, x: u64, y: u64) -> bool {
+    if nw.agents.len() >= NAV_MAX_AGENTS { return false }
+    let i = 0u64
+    while i < nw.agents.len() {
+        if nw.agents[i].id == id { return false }
+        i = i + 1u64
+    }
+    nw.agents.push(NavAgent { id: id, px: x.to_f32(), py: y.to_f32(), tx: 0u64, ty: 0u64, has_target: false, finished: false })
+    nw.path_off.push(0u64)
+    nw.path_len.push(0u64)
+    nw.path_idx.push(0u64)
+    return true
+}
+
+pub fn nav_index_of(nw: NavWorld, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < nw.agents.len() {
+        if nw.agents[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Set (or replace) an agent's target and recompute its A* path. Refused for
+/// unknown agents, blocked or out-of-bounds targets, and unreachable goals
+/// (empty path). Replacing a target resets the waypoint cursor and finished.
+pub fn nav_set_target(mut nw: NavWorld, id: u64, tx: u64, ty: u64) -> bool {
+    let found = nav_index_of(nw, id)
+    let have = false
+    let ai = 0u64
+    if found is .Some(v) {
+        have = true
+        ai = v
+    }
+    if !have { return false }
+    if !nav_is_free(nw.grid, tx, ty) { return false }
+    let a = nw.agents[ai]
+    let sx = a.px.to_u64()
+    let sy = a.py.to_u64()
+    if !nav_is_free(nw.grid, sx, sy) { return false }
+    let path = astar(nw.grid.w, nw.grid.h, nw.grid.blocked, sx, sy, tx, ty)
+    if path.len() == 0u64 { return false }
+    let off = nw.paths.len()
+    let j = 0u64
+    while j < path.len() {
+        nw.paths.push(path[j])
+        j = j + 1u64
+    }
+    nw.path_off[ai] = off
+    nw.path_len[ai] = path.len()
+    nw.path_idx[ai] = 0u64
+    nw.agents[ai].tx = tx
+    nw.agents[ai].ty = ty
+    nw.agents[ai].has_target = true
+    nw.agents[ai].finished = false
+    return true
+}
+
+/// Advance one agent along its path at `speed` cell-units per second for `dt`.
+/// Waypoints are cell centers; reaching one (within NAV_ARRIVE_EPS) snaps to
+/// it and advances the cursor. Past the last waypoint the agent finishes and
+/// sits exactly on the target. No-target / finished agents do not move.
+pub fn nav_step(mut nw: NavWorld, id: u64, speed: f32, dt: f32) {
+    let found = nav_index_of(nw, id)
+    let have = false
+    let ai = 0u64
+    if found is .Some(v) {
+        have = true
+        ai = v
+    }
+    if !have { return }
+    let a = nw.agents[ai]
+    if !a.has_target || a.finished { return }
+    let budget = speed * dt
+    let moving = true
+    while budget > 0.0f32 && moving {
+        let idx = nw.path_idx[ai]
+        let plen = nw.path_len[ai]
+        if idx >= plen {
+            // Path exhausted: snap to target and finish.
+            nw.agents[ai].px = nw.agents[ai].tx.to_f32()
+            nw.agents[ai].py = nw.agents[ai].ty.to_f32()
+            nw.agents[ai].finished = true
+            return
+        }
+        let wp = nw.paths[nw.path_off[ai] + idx]
+        let wx = wp.x.to_f32()
+        let wy = wp.y.to_f32()
+        let dx = wx - nw.agents[ai].px
+        let dy = wy - nw.agents[ai].py
+        let dist = std.f32.sqrt(dx * dx + dy * dy)
+        if dist <= NAV_ARRIVE_EPS || dist <= budget {
+            // Arrive at the waypoint, consume the budget for this leg, advance.
+            nw.agents[ai].px = wx
+            nw.agents[ai].py = wy
+            budget = budget - dist
+            nw.path_idx[ai] = idx + 1u64
+        } else {
+            let k = budget / dist
+            nw.agents[ai].px = nw.agents[ai].px + dx * k
+            nw.agents[ai].py = nw.agents[ai].py + dy * k
+            moving = false
+        }
+    }
+}
+
+pub fn nav_is_finished(nw: NavWorld, id: u64) -> bool {
+    let found = nav_index_of(nw, id)
+    if found is .Some(v) { return nw.agents[v].finished }
+    return false
+}
