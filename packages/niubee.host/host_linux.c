@@ -18,6 +18,22 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include "render3d_common.h"
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
+
+enum { NH_KEY_LEFT = 1u << 0, NH_KEY_RIGHT = 1u << 1, NH_KEY_JUMP = 1u << 2 };
+
+// Windowed (X11) state. Wayland is deferred: X11 covers native X sessions and
+// XWayland, which is what desktop Linux games actually run on today.
+static Display *g_xdisp = NULL;
+static Window g_xwin = 0;
+static Atom g_wm_delete = 0;
+static int g_windowed = 0;
+static int g_resize_pending = 0;
+static WGPUTextureFormat g_surf_fmt = WGPUTextureFormat_Undefined;
+static uint32_t g_frame_count = 0;
+static uint32_t g_max_frames = 0;
 
 #define NH_MAX_QUADS_VERTS 65536u
 #define NH_INST_FLOATS 9u
@@ -50,6 +66,9 @@ typedef struct {
     WGPUBuffer ambbuf;
     WGPUBuffer uniform;
     WGPUQueue queue;
+    WGPUSurface surface;
+    uint32_t keys;
+    int quit;
     int ready;
     int ow;
     int oh;
@@ -139,8 +158,7 @@ static const char kCompWgsl[] =
     "  return vec4f(sc.rgb * k + li.rgb, 1.0);\n"
     "}\n";
 
-int nh_init_offscreen(int w, int h) {
-    if (g_ctx.ready) return 1;
+static int nh_core_init(int w, int h) {
     WGPUInstanceDescriptor idesc = WGPU_INSTANCE_DESCRIPTOR_INIT;
     g_ctx.instance = wgpuCreateInstance(&idesc);
     if (g_ctx.instance == NULL) return 0;
@@ -273,6 +291,10 @@ int nh_init_offscreen(int w, int h) {
     g_ctx.lpipe = wgpuDeviceCreateRenderPipeline(g_ctx.device, &lrpd);
     if (g_ctx.lpipe == NULL) return 0;
 
+
+int nh_init_offscreen(int w, int h) {
+    if (g_ctx.ready) return 1;
+    if (!nh_core_init(w, h)) return 0;
     // Offscreen color target + readback buffer + CPU mirror.
     WGPUTextureDescriptor tdesc = WGPU_TEXTURE_DESCRIPTOR_INIT;
     tdesc.size = (WGPUExtent3D){ .width = (uint32_t)w, .height = (uint32_t)h, .depthOrArrayLayers = 1 };
@@ -293,6 +315,152 @@ int nh_init_offscreen(int w, int h) {
     g_ctx.ready = 1;
     return 1;
 }
+
+
+/// Pick the swapchain format: prefer plain BGRA8Unorm (matches the hardcoded
+/// internal targets' gamma), then its sRGB-free twin, else whatever the
+/// surface offers (composite's target format follows the choice).
+static WGPUTextureFormat nh_pick_surface_format(WGPUSurfaceCapabilities const *caps) {
+    for (size_t i = 0; i < caps->formatCount; i++) {
+        if (caps->formats[i] == WGPUTextureFormat_BGRA8Unorm) return WGPUTextureFormat_BGRA8Unorm;
+    }
+    for (size_t i = 0; i < caps->formatCount; i++) {
+        if (caps->formats[i] == WGPUTextureFormat_B8G8R8A8Unorm) return WGPUTextureFormat_B8G8R8A8Unorm;
+    }
+    return caps->formatCount > 0 ? caps->formats[0] : WGPUTextureFormat_Undefined;
+}
+
+static void nh_pump_events(void) {
+    while (XPending(g_xdisp) > 0) {
+        XEvent ev;
+        XNextEvent(g_xdisp, &ev);
+        if (ev.type == KeyPress) {
+            KeySym ks = XLookupKeysym(&ev.xkey, 0);
+            if (ks == XK_Left) g_ctx.keys |= NH_KEY_LEFT;
+            if (ks == XK_Right) g_ctx.keys |= NH_KEY_RIGHT;
+            if (ks == XK_space) g_ctx.keys |= NH_KEY_JUMP;
+            if (ks == XK_Escape) g_ctx.quit = 1;
+        } else if (ev.type == ClientMessage) {
+            if ((unsigned long)ev.xclient.data.l[0] == (unsigned long)g_wm_delete) g_ctx.quit = 1;
+        } else if (ev.type == ConfigureNotify) {
+            g_resize_pending = 1;
+        }
+    }
+}
+
+/// Windowed init: X11 window + wgpu surface + swapchain configure. The rest of
+/// the pipeline stack is identical to offscreen (instances/lights render into
+/// stex/ltex; nh_present composites into the swapchain and presents).
+int nh_init(int w, int h, const char *title) {
+    if (g_ctx.ready) return 1;
+    g_xdisp = XOpenDisplay(NULL);
+    if (g_xdisp == NULL) return 0;
+    g_xwin = XCreateSimpleWindow(g_xdisp, DefaultRootWindow(g_xdisp), 0, 0, (unsigned)w, (unsigned)h,
+                                 0, BlackPixel(g_xdisp, DefaultScreen(g_xdisp)), BlackPixel(g_xdisp, DefaultScreen(g_xdisp)));
+    g_wm_delete = XInternAtom(g_xdisp, "WM_DELETE_WINDOW", False);
+    XSetWMProtocols(g_xdisp, g_xwin, &g_wm_delete, 1);
+    XSelectInput(g_xdisp, g_xwin, ExposureMask | KeyPressMask | StructureNotifyMask);
+    XStoreName(g_xdisp, g_xwin, title != NULL ? title : "NiubeeGame");
+    XMapWindow(g_xdisp, g_xwin);
+    if (!nh_core_init(w, h)) return 0;
+    WGPUSurfaceSourceXlibWindow xs;
+    xs.chain.sType = WGPUSType_SurfaceSourceXlibWindow;
+    xs.chain.next = NULL;
+    xs.display = (void *)g_xdisp;
+    xs.window = (uint64_t)g_xwin;
+    WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
+    sd.nextInChain = (WGPUChainedStruct *)&xs.chain;
+    g_ctx.surface = wgpuCreateSurface(g_ctx.instance, &sd);
+    if (g_ctx.surface == NULL) return 0;
+    WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
+    wgpuSurfaceGetCapabilities(g_ctx.surface, g_ctx.adapter, &caps);
+    g_surf_fmt = nh_pick_surface_format(&caps);
+    if (g_surf_fmt == WGPUTextureFormat_Undefined) return 0;
+    WGPUSurfaceConfiguration sc = WGPU_SURFACE_CONFIGURATION_INIT;
+    sc.device = g_ctx.device;
+    sc.format = g_surf_fmt;
+    sc.usage = WGPUTextureUsage_RenderAttachment;
+    sc.width = (uint32_t)w;
+    sc.height = (uint32_t)h;
+    // Immediate: xvfb/VM sessions have no real vsync; FIFO would stall headless runs.
+    sc.presentMode = WGPUPresentMode_Immediate;
+    wgpuSurfaceConfigure(g_ctx.surface, &sc);
+    const char *mf = getenv("NIUBEE_MAX_FRAMES");
+    g_max_frames = mf != NULL ? (uint32_t)atoi(mf) : 0;
+    g_windowed = 1;
+    g_ctx.ready = 1;
+    return 1;
+}
+
+int nh_begin_frame(void) {
+    if (!g_ctx.ready) return 1;
+    nh_pump_events();
+    g_frame_count++;
+    if (g_max_frames != 0 && g_frame_count >= g_max_frames) g_ctx.quit = 1;
+    return g_ctx.quit ? 1 : 0;
+}
+
+int nh_submit_quads(const float *v, uint64_t n) { (void)v; (void)n; return 1; }
+uint32_t nh_keys(void) { return g_ctx.keys; }
+int nh_should_quit(void) { return g_ctx.quit; }
+void nh_shutdown(void) {
+    if (g_xdisp != NULL) { XCloseDisplay(g_xdisp); g_xdisp = NULL; }
+    g_ctx.ready = 0;
+    g_windowed = 0;
+}
+int nh_play(const char *p) { (void)p; return 0; }
+
+/// Composite into the current swapchain texture and present (mirrors host.m's
+/// windowed present idiom).
+int nh_present(void) {
+    if (!g_ctx.ready || !g_windowed || g_ctx.cpipeline == NULL || g_ctx.cbg == NULL) return 1;
+    nh_gi_ensure();
+    if (g_resize_pending) {
+        g_resize_pending = 0;
+        XWindowAttributes wa;
+        if (XGetWindowAttributes(g_xdisp, g_xwin, &wa) && wa.width > 0 && wa.height > 0) {
+            WGPUSurfaceConfiguration sc = WGPU_SURFACE_CONFIGURATION_INIT;
+            sc.device = g_ctx.device;
+            sc.format = g_surf_fmt;
+            sc.usage = WGPUTextureUsage_RenderAttachment;
+            sc.width = (uint32_t)wa.width;
+            sc.height = (uint32_t)wa.height;
+            sc.presentMode = WGPUPresentMode_Immediate;
+            wgpuSurfaceConfigure(g_ctx.surface, &sc);
+        }
+    }
+    WGPUSurfaceTexture st = WGPU_SURFACE_TEXTURE_INIT;
+    wgpuSurfaceGetCurrentTexture(g_ctx.surface, &st);
+    if ((st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
+         st.status != WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) || st.texture == NULL) {
+        return 1;
+    }
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(g_ctx.device, &ced);
+    WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad.view = wgpuTextureCreateView(st.texture, NULL);
+    cad.loadOp = WGPULoadOp_Clear;
+    cad.storeOp = WGPUStoreOp_Store;
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &cad;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(rp, g_ctx.cpipeline);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_ctx.cbg, 0, NULL);
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_ctx.uq, 0, 6 * 4 * sizeof(float));
+    wgpuRenderPassEncoderDraw(rp, 6, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(g_ctx.queue, 1, &cmd);
+    wgpuSurfacePresent(g_ctx.surface);
+    wgpuTextureRelease(st.texture);
+    return 0;
+}
+int nh_present_latest(void) { return 0; }
+int nh_has_decoupled(void) { return 0; }
+void nh_rumble(int ms, float strong, float weak) { (void)ms; (void)strong; (void)weak; }
+uint64_t nh_gamepad_buttons(void) { return 0; }
 
 /// Lazily creates the GI scene/light textures and the composite pipeline once
 /// the render target size is known. Idempotent (verbatim from host.m, minus
@@ -348,7 +516,10 @@ static void nh_gi_ensure(void) {
     cvstate.bufferCount = 1;
     cvstate.buffers = &cvbl;
     WGPUColorTargetState ccts = WGPU_COLOR_TARGET_STATE_INIT;
-    ccts.format = WGPUTextureFormat_BGRA8Unorm;
+    // Windowed: composite writes the swapchain, whose format we chose at init
+    // (may differ from the internal BGRA8Unorm targets); offscreen reads back
+    // BGRA8Unorm. Mismatch here = validation error at encoder finish.
+    ccts.format = g_windowed ? g_surf_fmt : WGPUTextureFormat_BGRA8Unorm;
     WGPUFragmentState cfstate = WGPU_FRAGMENT_STATE_INIT;
     cfstate.module = cmod;
     cfstate.entryPoint = sv("fs_comp");
@@ -607,16 +778,5 @@ int nh_draw_mesh_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64
 // ---- Deferred-scope stubs (windowing / input / audio / gamepad) ----
 // Each returns "unavailable" so callers degrade explicitly instead of crashing.
 int nh_draw_offscreen(const float *v, uint64_t n) { (void)v; (void)n; return 1; }
-int nh_init(int w, int h, const char *t) { (void)w; (void)h; (void)t; return 0; }
-int nh_begin_frame(void) { return 1; }
 int nh_submit_quads(const float *v, uint64_t n) { (void)v; (void)n; return 1; }
-uint32_t nh_keys(void) { return 0; }
-int nh_should_quit(void) { return 1; }
-void nh_shutdown(void) {}
-int nh_play(const char *p) { (void)p; return 0; }
-int nh_present(void) { return 1; }
-int nh_present_latest(void) { return 1; }
-int nh_has_decoupled(void) { return 0; }
-void nh_rumble(int ms, float strong, float weak) { (void)ms; (void)strong; (void)weak; }
-uint64_t nh_gamepad_buttons(void) { return 0; }
 int nh_gamepad_axes(float *out, int n) { for (int i = 0; i < n; i++) out[i] = 0.0f; return 0; }

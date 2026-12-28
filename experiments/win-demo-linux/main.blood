@@ -1,0 +1,70 @@
+namespace winl.demo
+
+// Linux windowed-host smoke demo: opens an X11 window through the shared host
+// services, draws instanced quads + one additive light glow, and presents
+// frames until the host asks to quit (NIUBEE_MAX_FRAMES caps headless runs so
+// CI can exercise the full window path under xvfb without a display server's
+// event loop ever ending). Deterministic content, no input required.
+
+pub fn main() -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
+    provide { niubee.host.NiubeeWindowHost } {
+        provide { niubee.host.NiubeeRenderTex } {
+            provide { niubee.host.NiubeeRenderInst } {
+                provide { niubee.host.NiubeeRenderLight } {
+                    run()?
+                }
+            }
+        }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderInst, niubee.host.NiubeeRenderLight } fails { std.sys.IoError } {
+    if niubee.host.NiubeeWindowHost.nh_init(480, 320, "NiubeeGame Linux Window Demo") <= 0 {
+        dbg("winl-demo: window init failed")
+        return 1u8
+    }
+    let atlas = niubee.runtime.synth_atlas()
+    if niubee.host.NiubeeRenderTex.nh_upload_atlas(atlas.view_of(), niubee.runtime.ATLAS_PX, niubee.runtime.ATLAS_PX) <= 0 {
+        dbg("winl-demo: atlas upload failed")
+        return 1u8
+    }
+    // Instanced quads: center xy, half xy, rgb, uv0 xy (cell origin in 0..1).
+    let inst = Vec.new<f32>()
+    let q = 0u64
+    while q < 3u64 {
+        let cx = 120.0f32 + q.to_f32() * 120.0f32
+        let tile = q.to_u64() + 2u64
+        let tu = (tile % 8u64).to_f32() / 8.0f32
+        let tv = (tile / 8u64).to_f32() / 8.0f32
+        inst.push(cx); inst.push(160.0f32)
+        inst.push(40.0f32); inst.push(30.0f32)
+        inst.push(1.0f32); inst.push(1.0f32); inst.push(1.0f32)
+        inst.push(tu); inst.push(tv)
+        q = q + 1u64
+    }
+    // One radial glow over the middle quad (atlas tile 7).
+    let lights = Vec.new<f32>()
+    lights.push(240.0f32); lights.push(160.0f32)
+    lights.push(60.0f32); lights.push(60.0f32)
+    lights.push(1.0f32); lights.push(0.9f32); lights.push(0.5f32)
+    lights.push(0.875f32); lights.push(0.109375f32)
+    let mut frames = 0u64
+    while niubee.host.NiubeeWindowHost.nh_begin_frame() == 0i32 {
+        if niubee.host.NiubeeRenderInst.nh_draw_instances(inst.view_of(), inst.len(), 0i32) != 0i32 {
+            dbg("winl-demo: instances draw failed")
+            return 1u8
+        }
+        if niubee.host.NiubeeRenderLight.nh_draw_lights(lights.view_of(), 1u64) != 0i32 {
+            dbg("winl-demo: lights draw failed")
+            return 1u8
+        }
+        if niubee.host.NiubeeRenderLight.nh_present() != 0i32 {
+            dbg("winl-demo: present failed")
+            return 1u8
+        }
+        frames = frames + 1u64
+    }
+    dbg("winl-demo: presented ${frames} frames")
+    niubee.host.NiubeeWindowHost.nh_shutdown()
+    return 0u8
+}
