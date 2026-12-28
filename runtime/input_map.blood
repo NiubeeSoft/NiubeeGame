@@ -1,0 +1,217 @@
+namespace niubee.runtime
+
+// Input map (Godot-benchmark round 10): the Input Map equivalent - named
+// actions bound to physical sources, rebindable at runtime and serializable
+// for persistence. Games query logical actions; players' key configs live in
+// data, not code. Bindings are plain records (kind + code + axis direction),
+// so the whole map round-trips through JSON like every other scene asset.
+//
+// Key/button codes are raw bitmask values supplied by the host layer; this
+// module never interprets them beyond bit tests, keeping it host-agnostic and
+// deterministic. Axis bindings carry a direction (+1/-1) and share the action
+// deadzone.
+
+pub const IM_MAX_ACTIONS: u64 = 32u64
+pub const IM_MAX_BINDINGS: u64 = 8u64
+
+// Binding kinds.
+pub const IM_B_KEY: u64 = 0u64      // code = key bitmask value (any subset match)
+pub const IM_B_BTN: u64 = 1u64      // code = mouse button bitmask value
+pub const IM_B_PAD_AXIS: u64 = 2u64 // code = pad axis index (0..3), dir = sign
+pub const IM_B_MOUSE_X: u64 = 3u64  // raw accumulated mouse delta X
+pub const IM_B_MOUSE_Y: u64 = 4u64  // raw accumulated mouse delta Y
+
+@derive(Copy) pub struct ImBinding {
+    pub kind: u64
+    pub code: u64
+    pub dir: f32
+}
+
+pub struct InputMap {
+    // Flat binding records grouped by action slot (action ids are dense 0..n).
+    pub action_of: Vec<u64>
+    pub binding_of: Vec<ImBinding>
+    pub n_actions: u64
+    pub deadzones: Vec<f32>
+}
+
+pub fn im_new() -> InputMap {
+    InputMap { action_of: Vec.new<u64>(), binding_of: Vec.new<ImBinding>(), n_actions: 0u64, deadzones: Vec.new<f32>() }
+}
+
+/// Ensure an action slot exists (idempotent). Fails past capacity.
+fn im_ensure(mut m: InputMap, action: u64) -> bool {
+    if action >= m.n_actions {
+        if action >= IM_MAX_ACTIONS { return false }
+        while m.n_actions <= action {
+            m.deadzones.push(0.0f32)
+            m.n_actions = m.n_actions + 1u64
+        }
+    }
+    return true
+}
+
+/// Bind a physical source to an action. Refused on capacity (actions or
+/// per-action bindings) or duplicate (kind, code) pairs.
+pub fn im_bind(mut m: InputMap, action: u64, kind: u64, code: u64, dir: f32) -> bool {
+    if !im_ensure(mut m, action) { return false }
+    let count = 0u64
+    let i = 0u64
+    while i < m.binding_of.len() {
+        if m.action_of[i] == action {
+            count = count + 1u64
+            if m.binding_of[i].kind == kind && m.binding_of[i].code == code { return false }
+        }
+        i = i + 1u64
+    }
+    if count >= IM_MAX_BINDINGS { return false }
+    m.action_of.push(action)
+    m.binding_of.push(ImBinding { kind: kind, code: code, dir: dir })
+    return true
+}
+
+pub fn im_unbind(mut m: InputMap, action: u64, kind: u64, code: u64) -> bool {
+    let i = 0u64
+    while i < m.binding_of.len() {
+        if m.action_of[i] == action && m.binding_of[i].kind == kind && m.binding_of[i].code == code {
+            let ka = Vec.new<u64>()
+            let kb = Vec.new<ImBinding>()
+            let j = 0u64
+            while j < m.binding_of.len() {
+                if j != i {
+                    ka.push(m.action_of[j])
+                    kb.push(m.binding_of[j])
+                }
+                j = j + 1u64
+            }
+            m.action_of = ka
+            m.binding_of = kb
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Drop every binding of an action (the slot itself remains).
+pub fn im_clear(mut m: InputMap, action: u64) {
+    let ka = Vec.new<u64>()
+    let kb = Vec.new<ImBinding>()
+    let i = 0u64
+    while i < m.binding_of.len() {
+        if m.action_of[i] != action {
+            ka.push(m.action_of[i])
+            kb.push(m.binding_of[i])
+        }
+        i = i + 1u64
+    }
+    m.action_of = ka
+    m.binding_of = kb
+}
+
+pub fn im_set_deadzone(mut m: InputMap, action: u64, dz: f32) {
+    if action < m.n_actions { m.deadzones[action] = dz }
+}
+
+/// True when ANY binding of the action matches the source (button-style).
+pub fn im_is_down(m: InputMap, action: u64, src: InputSource) -> bool {
+    let i = 0u64
+    while i < m.binding_of.len() {
+        if m.action_of[i] == action {
+            let b = m.binding_of[i]
+            if b.kind == IM_B_KEY && (src.keys.to_u64() & b.code) == b.code && b.code != 0u64 { return true }
+            if b.kind == IM_B_BTN && (src.btns.to_u64() & b.code) == b.code && b.code != 0u64 { return true }
+            if b.kind == IM_B_PAD_AXIS {
+                if b.code < 4u64 {
+                    let v = src.pad_axes[b.code] * b.dir
+                    let dz = if action < m.deadzones.len() { m.deadzones[action] } else { 0.0f32 }
+                    if (v > dz && b.dir > 0.0f32) || (v < -dz && b.dir < 0.0f32) { return true }
+                }
+            }
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Axis value for an action: the first axis-style binding whose magnitude
+/// passes the deadzone, scaled by its direction; 0.0 when none applies.
+pub fn im_axis(m: InputMap, action: u64, src: InputSource) -> f32 {
+    let dz = if action < m.deadzones.len() { m.deadzones[action] } else { 0.0f32 }
+    let i = 0u64
+    while i < m.binding_of.len() {
+        if m.action_of[i] == action {
+            let b = m.binding_of[i]
+            let raw = if b.kind == IM_B_PAD_AXIS {
+                if b.code < 4u64 { src.pad_axes[b.code] } else { 0.0f32 }
+            } else if b.kind == IM_B_MOUSE_X {
+                src.mdx
+            } else if b.kind == IM_B_MOUSE_Y {
+                src.mdy
+            } else {
+                0.0f32
+            }
+            let scaled = raw * b.dir
+            let mag = if scaled < 0.0f32 { -scaled } else { scaled }
+            if mag >= dz && mag > 0.0f32 { return scaled }
+        }
+        i = i + 1u64
+    }
+    return 0.0f32
+}
+
+// ---------------------------------------------------------- serialization ---
+
+@derive(std.Json) pub struct ImRec {
+    pub action: u64
+    pub kind: u64
+    pub code: u64
+    pub dir: f32
+}
+
+@derive(std.Json) pub struct InputMapDoc {
+    pub version: u64 = 1u64
+    pub deadzones: Vec<f32>
+    pub recs: Vec<ImRec>
+}
+
+pub fn im_to_doc(m: InputMap) -> InputMapDoc {
+    let recs = Vec.new<ImRec>()
+    let i = 0u64
+    while i < m.binding_of.len() {
+        recs.push(ImRec { action: m.action_of[i], kind: m.binding_of[i].kind, code: m.binding_of[i].code, dir: m.binding_of[i].dir })
+        i = i + 1u64
+    }
+    let dzs = Vec.new<f32>()
+    let k = 0u64
+    while k < m.deadzones.len() {
+        dzs.push(m.deadzones[k])
+        k = k + 1u64
+    }
+    return InputMapDoc { version: 1u64, deadzones: dzs, recs: recs }
+}
+
+pub fn im_from_doc(d: InputMapDoc) -> InputMap {
+    let m = im_new()
+    let i = 0u64
+    while i < d.recs.len() {
+        let r = d.recs[i]
+        im_bind(mut m, r.action, r.kind, r.code, r.dir)
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < d.deadzones.len() {
+        if j < m.n_actions { m.deadzones[j] = d.deadzones[j] }
+        j = j + 1u64
+    }
+    return m
+}
+
+pub fn im_save(m: InputMap) -> str {
+    std.json.encode(im_to_doc(m))
+}
+
+pub fn im_load(text: str) -> InputMap fails { std.json.Bad } {
+    let d: InputMapDoc = std.json.decode(text)?
+    return im_from_doc(d)
+}

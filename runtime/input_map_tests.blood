@@ -1,0 +1,97 @@
+namespace niubee.runtime
+
+const IM_TEST_KEY_A: u64 = 1u64
+const IM_TEST_KEY_B: u64 = 2u64
+const IM_TEST_BTN_L: u64 = 1u64
+
+fn im_src(keys: u32, btns: u32) -> InputSource {
+    let s = input_source_new()
+    s.keys = keys
+    s.btns = btns
+    return s
+}
+
+test "input map: key/button bindings query logically" {
+    let m = im_new()
+    assert im_bind(mut m, 0u64, IM_B_KEY, IM_TEST_KEY_A, 0.0f32)
+    assert im_bind(mut m, 0u64, IM_B_KEY, IM_TEST_KEY_B, 0.0f32)
+    assert im_bind(mut m, 0u64, IM_B_BTN, IM_TEST_BTN_L, 0.0f32)
+    // Any binding matches (OR semantics).
+    assert im_is_down(m, 0u64, im_src(IM_TEST_KEY_A.to_u32(), 0u32))
+    assert im_is_down(m, 0u64, im_src(0u32, IM_TEST_BTN_L.to_u32()))
+    assert !im_is_down(m, 0u64, im_src(0u32, 0u32))
+    // Unrelated action stays down-free.
+    assert !im_is_down(m, 5u64, im_src(IM_TEST_KEY_A.to_u32(), 0u32))
+    // Duplicate binding refused.
+    assert !im_bind(mut m, 0u64, IM_B_KEY, IM_TEST_KEY_A, 0.0f32)
+    assert im_unbind(mut m, 0u64, IM_B_KEY, IM_TEST_KEY_A)
+    assert !im_unbind(mut m, 0u64, IM_B_KEY, IM_TEST_KEY_A)
+    assert !im_is_down(m, 0u64, im_src(IM_TEST_KEY_A.to_u32(), 0u32))
+    // Clear drops all bindings of the action.
+    im_clear(mut m, 0u64)
+    assert !im_is_down(m, 0u64, im_src(IM_TEST_KEY_B.to_u32(), 0u32))
+}
+
+test "input map: axis bindings honor direction and deadzone" {
+    let m = im_new()
+    // Action 1 = horizontal look from pad axis 0, positive direction.
+    assert im_bind(mut m, 1u64, IM_B_PAD_AXIS, 0u64, 1.0f32)
+    im_set_deadzone(mut m, 1u64, 0.2f32)
+    let s = input_source_new()
+    s.pad_axes[0] = 0.1f32
+    assert im_axis(m, 1u64, s) == 0.0f32
+    s.pad_axes[0] = 0.8f32
+    assert im_axis(m, 1u64, s) == 0.8f32
+    // Inverted binding flips the sign.
+    let m2 = im_new()
+    assert im_bind(mut m2, 2u64, IM_B_PAD_AXIS, 0u64, -1.0f32)
+    s.pad_axes[0] = 0.8f32
+    assert im_axis(m2, 2u64, s) == -0.8f32
+    // Mouse axes pass through raw deltas.
+    let m3 = im_new()
+    assert im_bind(mut m3, 3u64, IM_B_MOUSE_X, 0u64, 1.0f32)
+    s.mdx = 12.5f32
+    assert im_axis(m3, 3u64, s) == 12.5f32
+    // Axis-style binding also drives is_down past the deadzone.
+    assert im_is_down(m, 1u64, s)
+}
+
+test "input map: capacity and duplicate guards" {
+    let m = im_new()
+    // Fill one action to its binding cap.
+    let i = 0u64
+    while i < IM_MAX_BINDINGS {
+        assert im_bind(mut m, 0u64, IM_B_KEY, i + 1u64, 0.0f32)
+        i = i + 1u64
+    }
+    assert !im_bind(mut m, 0u64, IM_B_KEY, 999u64, 0.0f32)
+    // Action slots beyond the cap are refused.
+    let big = im_new()
+    let j = 0u64
+    while j < IM_MAX_ACTIONS {
+        assert im_bind(mut big, j, IM_B_KEY, 1u64, 0.0f32)
+        j = j + 1u64
+    }
+    assert !im_bind(mut big, IM_MAX_ACTIONS, IM_B_KEY, 1u64, 0.0f32)
+}
+
+test "input map: doc round-trip and JSON save/load preserve behavior" {
+    let m = im_new()
+    assert im_bind(mut m, 0u64, IM_B_KEY, IM_TEST_KEY_A, 0.0f32)
+    assert im_bind(mut m, 1u64, IM_B_PAD_AXIS, 0u64, -1.0f32)
+    im_set_deadzone(mut m, 1u64, 0.15f32)
+    // Doc round-trip.
+    let doc = im_to_doc(m)
+    let m2 = im_from_doc(doc)
+    assert im_is_down(m2, 0u64, im_src(IM_TEST_KEY_A.to_u32(), 0u32))
+    let s = input_source_new()
+    s.pad_axes[0] = 0.5f32
+    assert im_axis(m2, 1u64, s) == -0.5f32
+    // JSON text round-trip.
+    let text = im_save(m)
+    let m3: InputMap = im_load(text)?
+    assert im_is_down(m3, 0u64, im_src(IM_TEST_KEY_A.to_u32(), 0u32))
+    assert im_axis(m3, 1u64, s) == -0.5f32
+    // Determinism: same text serializes identically.
+    assert im_save(m) == im_save(m3)
+}
