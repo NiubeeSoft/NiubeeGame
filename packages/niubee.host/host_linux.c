@@ -322,11 +322,11 @@ int nh_init_offscreen(int w, int h) {
 /// internal targets' gamma), then its sRGB-free twin, else whatever the
 /// surface offers (composite's target format follows the choice).
 static WGPUTextureFormat nh_pick_surface_format(WGPUSurfaceCapabilities const *caps) {
+    // Prefer plain BGRA8Unorm (same gamma as the internal targets); v29 offers
+    // no non-sRGB B8G8R8A8 twin, so anything else falls back to the surface's
+    // first format (composite's target follows the choice either way).
     for (size_t i = 0; i < caps->formatCount; i++) {
         if (caps->formats[i] == WGPUTextureFormat_BGRA8Unorm) return WGPUTextureFormat_BGRA8Unorm;
-    }
-    for (size_t i = 0; i < caps->formatCount; i++) {
-        if (caps->formats[i] == WGPUTextureFormat_B8G8R8A8Unorm) return WGPUTextureFormat_B8G8R8A8Unorm;
     }
     return caps->formatCount > 0 ? caps->formats[0] : WGPUTextureFormat_Undefined;
 }
@@ -371,7 +371,7 @@ int nh_init(int w, int h, const char *title) {
     xs.window = (uint64_t)g_xwin;
     WGPUSurfaceDescriptor sd = WGPU_SURFACE_DESCRIPTOR_INIT;
     sd.nextInChain = (WGPUChainedStruct *)&xs.chain;
-    g_ctx.surface = wgpuCreateSurface(g_ctx.instance, &sd);
+    g_ctx.surface = wgpuInstanceCreateSurface(g_ctx.instance, &sd);
     if (g_ctx.surface == NULL) return 0;
     WGPUSurfaceCapabilities caps = WGPU_SURFACE_CAPABILITIES_INIT;
     wgpuSurfaceGetCapabilities(g_ctx.surface, g_ctx.adapter, &caps);
