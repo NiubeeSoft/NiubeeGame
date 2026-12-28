@@ -100,6 +100,28 @@ pub fn tilemap_to_rects(tm: Tilemap, mut out: Vec<Rect>) -> u64 {
 }
 
 /// RLE-encode into the save struct. Deterministic: same map => same runs.
+/// Ray march over the tile grid (round 184): samples the ray at fixed steps
+/// and returns the first solid cell entered (origin included), or None when
+/// nothing solid lies within max_len. Fixed-step marching keeps the result
+/// deterministic and host-independent - the minimal kernel for bullets and
+/// line-of-sight against TileMap geometry.
+pub fn tilemap_ray_march(tm: Tilemap, ox: f32, oy: f32, dx: f32, dy: f32, max_len: f32, step: f32) -> Option<Cell> {
+    let l = std.f32.sqrt(dx * dx + dy * dy)
+    if l <= 0.0f32 || step <= 0.0f32 { return .None }
+    let ux = dx / l
+    let uy = dy / l
+    let t = 0.0f32
+    while t <= max_len {
+        let cx = (ox + ux * t).to_u64()
+        let cy = (oy + uy * t).to_u64()
+        if cx < tm.w && cy < tm.h && tile_is_solid(tilemap_get(tm, cx, cy)) {
+            return .Some(Cell { x: cx, y: cy })
+        }
+        t = t + step
+    }
+    return .None
+}
+
 /// Collision bridge (round 165): register every solid tile as an AABB static
 /// of the given cell size and wall height, so a CbWorld with wall_collide
 /// bodies collides with tilemap geometry. Returns the number of boxes added.
