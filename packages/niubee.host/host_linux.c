@@ -290,7 +290,8 @@ static int nh_core_init(int w, int h) {
     lrpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
     g_ctx.lpipe = wgpuDeviceCreateRenderPipeline(g_ctx.device, &lrpd);
     if (g_ctx.lpipe == NULL) return 0;
-
+    return 1;
+}
 
 int nh_init_offscreen(int w, int h) {
     if (g_ctx.ready) return 1;
