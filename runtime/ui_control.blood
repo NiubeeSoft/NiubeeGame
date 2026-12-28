@@ -49,6 +49,9 @@ pub const UI_NO_PARENT: i64 = -1i64
     /// Desired size for container auto-layout (round 16); ignored otherwise.
     pub want_w: f32 = 0.0f32
     pub want_h: f32 = 0.0f32
+    /// Mouse filter (round 54): 0 = stop (hit-testable), 1 = pass-through
+    /// (skipped by hit-tests, still drawn). Godot's MOUSE_FILTER_STOP/PASS.
+    pub mouse_filter: u64 = 0u64
     /// Filled by ui_layout; root-space.
     pub rect: UiRect
 }
@@ -173,6 +176,62 @@ pub fn ui_find(w: UiWorld, id: u64) -> Option<u64> {
         if w.controls[i].id == id { return .Some(i) }
         i = i + 1u64
     }
+    return .None
+}
+
+pub fn ui_set_filter(mut w: UiWorld, id: u64, filter: u64) {
+    let i = 0u64
+    while i < w.controls.len() {
+        if w.controls[i].id == id { w.controls[i].mouse_filter = filter }
+        i = i + 1u64
+    }
+}
+
+fn ui_depth(w: UiWorld, idx: u64) -> u64 {
+    let d = 0u64
+    let cur = idx
+    let guard = 0u64
+    loop {
+        let p = w.controls[cur].parent
+        if p == UI_NO_PARENT { break }
+        // Resolve parent index.
+        let found = false
+        let pi = 0u64
+        let j = 0u64
+        while j < w.controls.len() {
+            if w.controls[j].id == p.to_u64() { found = true; pi = j }
+            j = j + 1u64
+        }
+        if !found || guard > 64u64 { break }
+        cur = pi
+        d = d + 1u64
+        guard = guard + 1u64
+    }
+    return d
+}
+
+/// Depth-aware hit test (round 54): the DEEPEST visible, stop-filtered
+/// control containing the point wins (children over parents regardless of
+/// insertion order), ties broken by later insertion - matching how Godot's
+/// viewport routes clicks through the Control tree.
+pub fn ui_hit_test_deep(w: UiWorld, px: f32, py: f32) -> Option<u64> {
+    let best_id = 0u64
+    let best_depth = 0u64
+    let found = false
+    let i = 0u64
+    while i < w.controls.len() {
+        let c = w.controls[i]
+        if c.visible && c.mouse_filter == 0u64 && px >= c.rect.x && px < c.rect.x + c.rect.w && py >= c.rect.y && py < c.rect.y + c.rect.h {
+            let d = ui_depth(w, i)
+            if !found || d >= best_depth {
+                best_id = c.id
+                best_depth = d
+                found = true
+            }
+        }
+        i = i + 1u64
+    }
+    if found { return .Some(best_id) }
     return .None
 }
 

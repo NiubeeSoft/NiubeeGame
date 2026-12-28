@@ -87,3 +87,52 @@ test "ui control: layout is deterministic and duplicate ids refused" {
     // 25%..75% of 320x240 => x 80..240, y 60..180.
     assert ui_close(x1, 80.0f32, 1.0e-5) && ui_close(y1, 60.0f32, 1.0e-5) && ui_close(w1, 160.0f32, 1.0e-5)
 }
+
+test "ui hit deep: children win over later-inserted parents" {
+    let w = ui_world_new(100.0f32, 100.0f32)
+    // Child first, parent second (reverse of natural tree order).
+    let full = ui_anchor_full()
+    assert ui_add(mut w, 2u64, UI_NO_PARENT, full, ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 10.0f32, top: 10.0f32, right: 50.0f32, bottom: 50.0f32 }
+    assert ui_add(mut w, 1u64, 2i64, ba, bo)
+    ui_layout(mut w)
+    // Point inside the child: deep test picks the child even though the
+    // parent was inserted later.
+    let hit = ui_hit_test_deep(w, 20.0f32, 20.0f32)
+    if hit is .Some(v) { assert v == 1u64 } else { assert false }
+    // Outside the child but inside the parent: parent wins.
+    let hit2 = ui_hit_test_deep(w, 80.0f32, 80.0f32)
+    if hit2 is .Some(v) { assert v == 2u64 } else { assert false }
+}
+
+test "ui hit deep: pass-filtered controls are skipped" {
+    let w = ui_world_new(100.0f32, 100.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 10.0f32, top: 10.0f32, right: 50.0f32, bottom: 50.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Overlay")
+    ui_set_filter(mut w, 2u64, 1u64)
+    ui_layout(mut w)
+    // Overlay covers the point but passes through: the parent receives it.
+    let hit = ui_hit_test_deep(w, 20.0f32, 20.0f32)
+    if hit is .Some(v) { assert v == 1u64 } else { assert false }
+    // Stop-filter again restores overlay priority.
+    ui_set_filter(mut w, 2u64, 0u64)
+    let hit2 = ui_hit_test_deep(w, 20.0f32, 20.0f32)
+    if hit2 is .Some(v) { assert v == 2u64 } else { assert false }
+}
+
+test "ui hit deep: hidden never hits and results are deterministic" {
+    let w = ui_world_new(100.0f32, 100.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    ui_layout(mut w)
+    ui_set_visible(mut w, 1u64, false)
+    assert ui_hit_test_deep(w, 50.0f32, 50.0f32) is .None
+    ui_set_visible(mut w, 1u64, true)
+    let a = ui_hit_test_deep(w, 50.0f32, 50.0f32)
+    let b = ui_hit_test_deep(w, 50.0f32, 50.0f32)
+    if a is .Some(x) {
+        if b is .Some(y) { assert x == y } else { assert false }
+    } else { assert false }
+}
