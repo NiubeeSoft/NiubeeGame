@@ -24,7 +24,16 @@ pub const UIC_CENTER: u64 = 3u64
     pub separation: f32
     /// Inset applied on every side (margin mode).
     pub margin: f32
+    /// Block alignment along the stacking axis (round 125): 0 = start
+    /// (legacy), 1 = center, 2 = end; clamped so children never escape the
+    /// container. Mirrors Godot container alignment.
+    pub align: u64 = 0u64
 }
+
+/// Container block alignment constants (round 125).
+pub const UIC_ALIGN_START: u64 = 0u64
+pub const UIC_ALIGN_CENTER: u64 = 1u64
+pub const UIC_ALIGN_END: u64 = 2u64
 
 /// Run after ui_layout: reposition each container's children. Unknown owners
 /// are skipped silently (deterministic no-op); children keep insertion order.
@@ -48,7 +57,25 @@ pub fn ui_container_layout(mut w: UiWorld, specs: Vec<UiContainerSpec>) {
         }
         let or = w.controls[oi].rect
         if spec.mode == UIC_VBOX {
-            let cy = or.y
+            // Block alignment (round 125): offset the child stack inside the
+            // container extent along the stacking axis.
+            let total_h = 0.0f32
+            let nch = 0u64
+            let j = 0u64
+            while j < w.controls.len() {
+                if w.controls[j].parent == spec.owner.to_i64() {
+                    total_h = total_h + w.controls[j].want_h
+                    nch = nch + 1u64
+                }
+                j = j + 1u64
+            }
+            let gap_h = if nch > 1u64 { spec.separation * (nch - 1u64).to_f32() } else { 0.0f32 }
+            let span_h = total_h + gap_h
+            let room_h = or.h - span_h
+            let off_h = 0.0f32
+            if room_h > 0.0f32 && spec.align == UIC_ALIGN_CENTER { off_h = room_h * 0.5f32 }
+            if room_h > 0.0f32 && spec.align == UIC_ALIGN_END { off_h = room_h }
+            let cy = or.y + off_h
             let i = 0u64
             while i < w.controls.len() {
                 if w.controls[i].parent == spec.owner.to_i64() {
@@ -59,7 +86,24 @@ pub fn ui_container_layout(mut w: UiWorld, specs: Vec<UiContainerSpec>) {
                 i = i + 1u64
             }
         } else if spec.mode == UIC_HBOX {
-            let cx = or.x
+            // Block alignment (round 125), horizontal stacking axis.
+            let total_w = 0.0f32
+            let nch2 = 0u64
+            let j2 = 0u64
+            while j2 < w.controls.len() {
+                if w.controls[j2].parent == spec.owner.to_i64() {
+                    total_w = total_w + w.controls[j2].want_w
+                    nch2 = nch2 + 1u64
+                }
+                j2 = j2 + 1u64
+            }
+            let gap_w = if nch2 > 1u64 { spec.separation * (nch2 - 1u64).to_f32() } else { 0.0f32 }
+            let span_w = total_w + gap_w
+            let room_w = or.w - span_w
+            let off_w = 0.0f32
+            if room_w > 0.0f32 && spec.align == UIC_ALIGN_CENTER { off_w = room_w * 0.5f32 }
+            if room_w > 0.0f32 && spec.align == UIC_ALIGN_END { off_w = room_w }
+            let cx = or.x + off_w
             let i = 0u64
             while i < w.controls.len() {
                 if w.controls[i].parent == spec.owner.to_i64() {
