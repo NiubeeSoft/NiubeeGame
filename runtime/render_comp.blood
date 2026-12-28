@@ -1,0 +1,167 @@
+namespace niubee.runtime
+
+// Render components (W5 of docs/engine-api-spec.md, Godot-benchmarked): the
+// Camera3D / DirectionalLight3D / MeshInstance3D / billboard mental model as
+// PURE DATA that compiles into host-ready draw plans. This layer never calls
+// the host (engine/demo separation); experiments bind an RPlan to the window
+// symbols (one indexed-mesh call per draw call, one 9-float instance stream
+// for billboards). Everything is deterministic: insertion-order compilation,
+// no allocation surprises, identical scenes compile bit-identically.
+
+@derive(Copy) pub struct RCamera {
+    pub eye: Vec3
+    pub target: Vec3
+    pub up: Vec3
+    pub fovy: f32
+    pub aspect: f32
+    pub znear: f32
+    pub zfar: f32
+}
+
+pub fn rcam_new(eye: Vec3, target: Vec3, up: Vec3, fovy: f32, aspect: f32, znear: f32, zfar: f32) -> RCamera {
+    RCamera { eye: eye, target: target, up: up, fovy: fovy, aspect: aspect, znear: znear, zfar: zfar }
+}
+
+/// View-projection matrix in the host's expected order: proj * view.
+pub fn rcam_view_proj(c: RCamera) -> Mat4 {
+    let view = mat4_look_at(c.eye, c.target, c.up)
+    let proj = mat4_perspective(c.fovy, c.aspect, c.znear, c.zfar)
+    return mat4_mul(proj, view)
+}
+
+@derive(Copy) pub struct RLight {
+    /// Direction TOWARD the light (normalized when compiled).
+    pub dir: Vec3
+    /// GI ambient floor handed to the host (0..1).
+    pub ambient: f32
+}
+
+@derive(Copy) pub struct RMeshInst {
+    /// Index into the scene's mesh table.
+    pub mesh: u64
+    /// Local-to-world transform (composes with the node tree upstream).
+    pub t: Transform3D
+}
+
+/// One instanced billboard quad: 9 floats matching the host instance contract
+/// (center xy, half xy, rgb, atlas uv0 xy).
+@derive(Copy) pub struct RBillboard {
+    pub cx: f32
+    pub cy: f32
+    pub hw: f32
+    pub hh: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+    pub u0: f32
+    pub v0: f32
+}
+
+pub fn rbillboard_emit(mut out: Vec<f32>, b: RBillboard) {
+    out.push(b.cx); out.push(b.cy)
+    out.push(b.hw); out.push(b.hh)
+    out.push(b.r); out.push(b.g); out.push(b.b)
+    out.push(b.u0); out.push(b.v0)
+}
+
+// Owns heap vectors, so not Copy; passed by value or mut place.
+pub struct RScene {
+    pub cam: RCamera
+    pub light: RLight
+    pub insts: Vec<RMeshInst>
+    pub bills: Vec<RBillboard>
+}
+
+pub fn rscene_new(cam: RCamera, light: RLight) -> RScene {
+    RScene { cam: cam, light: light, insts: Vec.new<RMeshInst>(), bills: Vec.new<RBillboard>() }
+}
+
+/// A mesh baked into world space: positions through the full transform,
+/// normals rotated by the basis (renormalized), uv untouched.
+pub fn rmesh_world(m: Mesh, t: Transform3D) -> Mesh {
+    let out = mesh_new()
+    let i = 0u64
+    while i < m.vert_n {
+        let vt = m.verts[i]
+        let wp = transform_xform_point(t, vt.pos)
+        let wn = v3_norm(basis_xform(t.basis, vt.normal))
+        mesh_add_vert(mut out, wp, wn, vt.u, vt.v)
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < m.idx_n {
+        mesh_add_idx(mut out, m.idx[j])
+        j = j + 1u64
+    }
+    return out
+}
+
+@derive(Copy) pub struct RDrawCall {
+    pub mesh: u64
+    pub vert_off: u64
+    pub vert_n: u64
+    pub idx_off: u64
+    pub idx_n: u64
+}
+
+// Owns heap vectors, so not Copy.
+pub struct RPlan {
+    pub vp: Mat4
+    /// Normalized light direction, host-ready.
+    pub light: Vec3
+    pub ambient: f32
+    /// Per-mesh draw calls in insertion order.
+    pub calls: Vec<RDrawCall>
+    /// Flat vertex stream, 8 floats per vertex (pos3 + normal3 + uv2).
+    pub verts: Vec<f32>
+    /// Flat index stream; indices rebased per call so each call is self-contained.
+    pub idx: Vec<u16>
+    /// 9-float-per-instance billboard stream (host nh_draw_instances layout).
+    pub bill_inst: Vec<f32>
+}
+
+/// Compile a scene against a mesh table into a host-ready plan. Instances are
+/// emitted in insertion order; unknown mesh indices are skipped (deterministic
+/// no-op rather than a panic - the caller can diff calls.len() to detect it).
+pub fn rscene_compile(s: RScene, meshes: Vec<Mesh>) -> RPlan {
+    let plan = RPlan {
+        vp: rcam_view_proj(s.cam),
+        light: v3_norm(s.light.dir),
+        ambient: s.light.ambient,
+        calls: Vec.new<RDrawCall>(),
+        verts: Vec.new<f32>(),
+        idx: Vec.new<u16>(),
+        bill_inst: Vec.new<f32>(),
+    }
+    let i = 0u64
+    while i < s.insts.len() {
+        let inst = s.insts[i]
+        if inst.mesh < meshes.len() {
+            let wm = rmesh_world(meshes[inst.mesh], inst.t)
+            let vert_off = plan.verts.len() / 8u64
+            mesh_flatten(wm, mut plan.verts)
+            let idx_off = plan.idx.len()
+            let j = 0u64
+            while j < wm.idx_n {
+                // Rebase indices by the call's vertex offset.
+                let v = wm.idx[j].to_u64() + vert_off
+                plan.idx.push(v.to_u16())
+                j = j + 1u64
+            }
+            plan.calls.push(RDrawCall {
+                mesh: inst.mesh,
+                vert_off: vert_off,
+                vert_n: wm.vert_n,
+                idx_off: idx_off,
+                idx_n: wm.idx_n,
+            })
+        }
+        i = i + 1u64
+    }
+    let k = 0u64
+    while k < s.bills.len() {
+        rbillboard_emit(mut plan.bill_inst, s.bills[k])
+        k = k + 1u64
+    }
+    return plan
+}

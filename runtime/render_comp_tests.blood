@@ -1,0 +1,101 @@
+namespace niubee.runtime
+
+fn rc_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn rc_tris() -> Mesh {
+    let m = mesh_new()
+    assert mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(0.0f32, 1.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 2u16)
+    return m
+}
+
+test "render comp: camera view-proj centers the target and orients +X right" {
+    let cam = rcam_new(v3(0.0f32, 0.0f32, 5.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.5707963f32, 1.0f32, 0.1f32, 100.0f32)
+    let vp = rcam_view_proj(cam)
+    let c = mat4_xform_ndc(vp, v3(0.0f32, 0.0f32, 0.0f32))
+    assert rc_close(c.x, 0.0f32, 1.0e-5)
+    assert rc_close(c.y, 0.0f32, 1.0e-5)
+    // A point to the right of the view axis lands in the positive-NDC half.
+    let r = mat4_xform_ndc(vp, v3(1.0f32, 0.0f32, 0.0f32))
+    assert r.x > 0.0f32
+}
+
+test "render comp: rmesh_world bakes position and rotation into vertices" {
+    let m = mesh_new()
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32), 0.0f32, 0.0f32)
+    // Translation only.
+    let t1 = transform_from_trs(v3(5.0f32, 0.0f32, 0.0f32), quat_identity())
+    let w1 = rmesh_world(m, t1)
+    assert rc_close(w1.verts[0].pos.x, 6.0f32, 1.0e-5)
+    // 90deg about Y maps +X to -Z (right-handed, locked elsewhere too).
+    let t2 = transform_from_trs(v3(0.0f32, 0.0f32, 0.0f32), quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 1.5707963f32))
+    let w2 = rmesh_world(m, t2)
+    assert rc_close(w2.verts[0].pos.x, 0.0f32, 1.0e-5)
+    assert rc_close(w2.verts[0].pos.z, -1.0f32, 1.0e-5)
+    // Normals stay unit length after rotation.
+    let n = w2.verts[0].normal
+    let ln = std.f32.sqrt(n.x * n.x + n.y * n.y + n.z * n.z)
+    assert rc_close(ln, 1.0f32, 1.0e-5)
+}
+
+test "render comp: compile emits ordered draw calls with rebased indices" {
+    let tris = rc_tris()
+    let meshes = Vec.new<Mesh>()
+    meshes.push(tris)
+    let s = rscene_new(
+        rcam_new(v3(0.0f32, 0.0f32, 5.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.5707963f32, 1.0f32, 0.1f32, 100.0f32),
+        RLight { dir: v3(0.0f32, 1.0f32, 0.0f32), ambient: 0.35f32 })
+    s.insts.push(RMeshInst { mesh: 0u64, t: transform_from_trs(v3(0.0f32, 0.0f32, 0.0f32), quat_identity()) })
+    s.insts.push(RMeshInst { mesh: 0u64, t: transform_from_trs(v3(2.0f32, 0.0f32, 0.0f32), quat_identity()) })
+    let plan = rscene_compile(s, meshes)
+    assert plan.calls.len() == 2u64
+    assert plan.calls[0].vert_off == 0u64 && plan.calls[0].vert_n == 3u64 && plan.calls[0].idx_n == 3u64
+    assert plan.calls[1].vert_off == 3u64 && plan.calls[1].idx_off == 3u64
+    // Second call's indices are rebased by its vertex offset.
+    assert plan.idx[3] == 3u16 && plan.idx[4] == 4u16 && plan.idx[5] == 5u16
+    assert plan.verts.len() == 48u64
+    // Unknown mesh index is a deterministic skip.
+    let s2 = rscene_new(s.cam, s.light)
+    s2.insts.push(RMeshInst { mesh: 9u64, t: transform_identity() })
+    let p2 = rscene_compile(s2, meshes)
+    assert p2.calls.len() == 0u64
+}
+
+test "render comp: billboard stream matches the 9-float host layout" {
+    let out = Vec.new<f32>()
+    rbillboard_emit(mut out, RBillboard { cx: 1.0f32, cy: 2.0f32, hw: 0.5f32, hh: 0.25f32, r: 0.1f32, g: 0.2f32, b: 0.3f32, u0: 0.0f32, v0: 0.75f32 })
+    assert out.len() == 9u64
+    assert out[0] == 1.0f32 && out[1] == 2.0f32 && out[2] == 0.5f32 && out[3] == 0.25f32
+    assert out[4] == 0.1f32 && out[5] == 0.2f32 && out[6] == 0.3f32 && out[7] == 0.0f32 && out[8] == 0.75f32
+}
+
+fn rc_build_scene() -> RScene {
+    let s = rscene_new(
+        rcam_new(v3(1.0f32, 2.0f32, 5.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.2f32, 1.6f32, 0.05f32, 64.0f32),
+        RLight { dir: v3(0.3f32, 1.0f32, -0.2f32), ambient: 0.35f32 })
+    s.insts.push(RMeshInst { mesh: 0u64, t: transform_from_trs(v3(1.0f32, 0.0f32, 0.0f32), quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.5f32)) })
+    s.bills.push(RBillboard { cx: 0.0f32, cy: 1.0f32, hw: 0.5f32, hh: 0.5f32, r: 1.0f32, g: 0.0f32, b: 0.0f32, u0: 0.0f32, v0: 0.0f32 })
+    return s
+}
+
+test "render comp: identical scenes compile bit-identically" {
+    let tris = rc_tris()
+    let meshes = Vec.new<Mesh>()
+    meshes.push(tris)
+    let pa = rscene_compile(rc_build_scene(), meshes)
+    let pb = rscene_compile(rc_build_scene(), meshes)
+    let same = pa.calls.len() == pb.calls.len() && pa.verts.len() == pb.verts.len() && pa.bill_inst.len() == pb.bill_inst.len()
+    let i = 0u64
+    while i < pa.verts.len() {
+        same = same && pa.verts[i] == pb.verts[i]
+        i = i + 1u64
+    }
+    assert same
+}

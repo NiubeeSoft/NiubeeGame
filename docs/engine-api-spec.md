@@ -20,7 +20,7 @@
 | Raycast / RaycastHit | `ray3_aabb/ray3_mesh`（collide3d） | 已有 |
 | Rigidbody / Collider / Trigger | `physics_comp.blood`：PhyBody（刚体+AABB 碰撞盒）/phy_step（半隐式欧拉+move_resolve）/phy_trigger_hits（Area3D 式重叠检测） | W4 已有 |
 | Scene / Prefab 序列化 | `scene.blood`（平台游戏专用）+ `packed_scene.blood`（通用 PackedScene：命名节点 + 父名引用解析） | W3b 已有 |
-| Camera / Light / MeshRenderer 组件 | W5：渲染组件绑定宿主符号（nh_draw_* 已是组件化原语） | W5 |
+| Camera / Light / MeshRenderer 组件 | `render_comp.blood`：RCamera/RLight/RMeshInst/RBillboard → rscene_compile 编译为宿主就绪绘制计划 | W5 已有 |
 | AudioSource / ParticleSystem 组件 | audio/particle 模块已组件化数据形态 | 已有数据层 |
 | Coroutines / Tasks | Blood 结构化并发（tasks/races/scoped cancellation） | 已有 |
 
@@ -46,7 +46,7 @@
 | W3a（已交付） | `node_tree.blood`：NtWorld/NtNode，nt_add/remove/set_parent/child_count/world_transform，环检测 + 深度上限 | 单元+确定性测试 |
 | W3b（已交付） | `packed_scene.blood`：PackedScene/PsNode，ps_add/to_tree/save/load，父名引用严格解析 | 往返+确定性测试 |
 | W4（已交付） | `physics_comp.blood`：phy_world_new/add_body/add_static/step/trigger_hits | 单元+确定性测试 |
-| W5 | 渲染组件（Camera/Light/MeshRenderer）绑定宿主符号 | 像素断言 |
+| W5（已交付） | `render_comp.blood`：rcam_view_proj/rmesh_world/rscene_compile（平面化顶点流+重基索引+9-float 实例流） | 单元+确定性测试 |
 
 ## 4. W1 API 摘要
 
@@ -108,6 +108,17 @@
   120 步逐位一致有测试锁定。5 个测试：落地静止（精确停在平台面上方半高）、撞墙精确停止、
   触发体重叠报告且不被解算、重名/容量拒绝、双世界逐位一致。
 
+### Round 6 交付
+
+- **渲染组件**（`runtime/render_comp.blood`）：Godot Camera3D/DirectionalLight3D/
+  MeshInstance3D 的纯数据对标。RCamera 产出宿主期望顺序的 view-proj（proj×view）；
+  rmesh_world 把网格烘焙到世界空间（位置走完整变换、法线随基旋转后归一化）；
+  rscene_compile 按插入序编译为 RPlan——平面化顶点流（8 floats/顶点，pos3+normal3+uv2）、
+  每 draw call 自包含的重基索引、9-float/实例的公告板流（与宿主 nh_draw_instances 契约
+  逐字段对齐）。运行时层**不调用宿主**（分离 lint 护栏），实验层负责把 RPlan 绑到窗口
+  符号。未知网格索引是确定性跳过而非 panic。5 个测试：相机 NDC 中心/朝向、世界烘焙
+  数值期望、draw call 偏移与索引重基、公告板布局、双场景逐位一致。
+
 ### 后续路线（对齐 Godot 概念，逐轮推进）
 
 | Godot 概念 | Niubee 落点 | 阶段 |
@@ -116,7 +127,7 @@
 | ~~Node 树 / 父子继承变换~~ | ~~LcWorld 父索引~~ → `node_tree.blood` 已交付 | ✅ W3a |
 | ~~Scene / PackedScene~~ | ~~scene.blood JSON 升级~~ → `packed_scene.blood` 已交付 | ✅ W3b |
 | ~~RigidBody / CollisionShape / Area~~ | ~~move_resolve + collide3d 组件化~~ → `physics_comp.blood` 已交付 | ✅ W4 |
-| Camera3D / Light3D / MeshInstance3D | 宿主渲染符号绑定（nh_draw_*） | W5 |
+| ~~Camera3D / Light3D / MeshInstance3D~~ | ~~宿主渲染符号绑定~~ → `render_comp.blood` 已交付 | ✅ W5 |
 | Groups / call_deferred / Timer / Tween | 世界级辅助设施 | W5+ |
 
 ### 超越点（差异化）
