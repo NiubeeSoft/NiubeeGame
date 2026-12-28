@@ -20,6 +20,10 @@ pub const TW_MAX_CHANNELS: u64 = 8u64
     /// Elapsed time in seconds.
     pub t: f32
     pub dur: f32
+    /// Hold time before progression begins (round 189): the channel stays at
+    /// its start value until elapsed time exceeds the delay; 0 keeps legacy
+    /// immediate progression.
+    pub delay: f32 = 0.0f32
     pub ease: u64
     pub done: bool
 }
@@ -59,9 +63,11 @@ pub fn tw_step(mut tw: Tween, dt: f32) {
     let i = 0u64
     while i < tw.chans.len() {
         if !tw.chans[i].done {
+            // Delay-aware stepping (round 189): completion happens at
+            // delay + dur of total elapsed time.
             let nt = tw.chans[i].t + dt
-            if nt >= tw.chans[i].dur {
-                tw.chans[i].t = tw.chans[i].dur
+            if nt >= tw.chans[i].delay + tw.chans[i].dur {
+                tw.chans[i].t = tw.chans[i].delay + tw.chans[i].dur
                 tw.chans[i].done = true
             } else {
                 tw.chans[i].t = nt
@@ -84,7 +90,9 @@ pub fn tw_value(tw: Tween, i: u64) -> f32 {
     if i >= tw.chans.len() { return 0.0f32 }
     let c = tw.chans[i]
     if c.dur <= 0.0f32 { return c.end }
-    let k = c.t / c.dur
+    // Delay-aware progress (round 189): elapsed beyond the delay drives k.
+    let e = c.t - c.delay
+    let k = if e > 0.0f32 { e / c.dur } else { 0.0f32 }
     if k < 0.0f32 { k = 0.0f32 }
     if k > 1.0f32 { k = 1.0f32 }
     let e = tw_ease_k(c.ease, k)
