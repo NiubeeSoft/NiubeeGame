@@ -46,4 +46,4 @@ for (const t of [1000, 3000, 10000, 30000]) {
   const ms = measure(t);
   console.log(`${t} | ${ms.toFixed(2)} | ${((ms * 1000) / t).toFixed(3)}`);
 }
-console.log("model: cost ~= fixed overhead (~0.8ms) + ~0.34-0.37us/tick (see dev guide section 4)");
+console.log("model: cost ~= fixed overhead (~0.8ms) + ~0.34-0.38us/tick (incl. shake trig) (see dev guide section 4)");
