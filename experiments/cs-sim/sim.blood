@@ -42,6 +42,12 @@ struct Bot {
     pub wx: f32
     pub wz: f32
     pub wt: f32
+    // Sidestep-around-obstacle state: when a chase step barely moves the bot
+    // (blocked by a crate/wall), it strafes perpendicular for st seconds so it
+    // walks around cover instead of grinding into it.
+    pub sx: f32
+    pub sz: f32
+    pub st: f32
 }
 
 struct Rng { pub s: u64 }
@@ -118,7 +124,7 @@ pub fn game_new() -> GameState {
     let mut_bots = Vec.new<Bot>()
     let bi = 0u64
     while bi < 3u64 {
-        mut_bots.push(Bot { px: -6.0f32 + bi.to_f32() * 6.0f32, pz: -6.0f32, hp: 100, alive: true, cd: 0.0f32, wx: 0.0f32, wz: 0.0f32, wt: 0.0f32 })
+        mut_bots.push(Bot { px: -6.0f32 + bi.to_f32() * 6.0f32, pz: -6.0f32, hp: 100, alive: true, cd: 0.0f32, wx: 0.0f32, wz: 0.0f32, wt: 0.0f32, sx: 0.0f32, sz: 0.0f32, st: 0.0f32 })
         bi = bi + 1u64
     }
     return GameState {
@@ -216,7 +222,7 @@ pub fn sim_step(move g: GameState, inp: InputSample, statics: Vec<niubee.runtime
             if hit_bot >= 0 {
                 let b = n.bots[hit_bot.to_u64()]
                 let nhp = b.hp - SHOT_DMG
-                let nb = Bot { px: b.px, pz: b.pz, hp: nhp, alive: nhp > 0, cd: b.cd, wx: b.wx, wz: b.wz, wt: b.wt }
+                let nb = Bot { px: b.px, pz: b.pz, hp: nhp, alive: nhp > 0, cd: b.cd, wx: b.wx, wz: b.wz, wt: b.wt, sx: b.sx, sz: b.sz, st: b.st }
                 n.bots[hit_bot.to_u64()] = nb
                 if nhp <= 0 { n.kills = n.kills + 1 }
             }
@@ -253,9 +259,32 @@ pub fn sim_step(move g: GameState, inp: InputSample, statics: Vec<niubee.runtime
                     min: niubee.runtime.v3(nb.px - BOT_HALF, 0.0f32, nb.pz - BOT_HALF),
                     max: niubee.runtime.v3(nb.px + BOT_HALF, 0.9f32, nb.pz + BOT_HALF),
                 }
-                let moved = niubee.runtime.aabb3_move_resolve(bb, niubee.runtime.v3(ux * 2.2f32 * dt, 0.0f32, uz * 2.2f32 * dt), statics)
-                nb.px = (moved.min.x + moved.max.x) * 0.5f32
-                nb.pz = (moved.min.z + moved.max.z) * 0.5f32
+                // While sidestepping, move perpendicular; otherwise straight in.
+                let mx = if nb.st > 0.0f32 { nb.sx * 2.2f32 * dt } else { ux * 2.2f32 * dt }
+                let mz = if nb.st > 0.0f32 { nb.sz * 2.2f32 * dt } else { uz * 2.2f32 * dt }
+                let moved = niubee.runtime.aabb3_move_resolve(bb, niubee.runtime.v3(mx, 0.0f32, mz), statics)
+                let nx = (moved.min.x + moved.max.x) * 0.5f32
+                let nz = (moved.min.z + moved.max.z) * 0.5f32
+                if nb.st > 0.0f32 {
+                    nb.st = nb.st - dt
+                    if nb.st <= 0.0f32 { nb.sx = 0.0f32; nb.sz = 0.0f32 }
+                } else {
+                    let ddx2 = nx - nb.px
+                    let ddz2 = nz - nb.pz
+                    let disp = std.f32.sqrt(ddx2 * ddx2 + ddz2 * ddz2)
+                    let want = std.f32.sqrt(mx * mx + mz * mz)
+                    if disp < want * 0.5f32 {
+                        // Blocked: pick a perpendicular sidestep direction.
+                        let (r1, ns) = rng_f01(n.rng_s)
+                        n.rng_s = ns
+                        let sgn = if r1 < 0.5f32 { 1.0f32 } else { -1.0f32 }
+                        nb.sx = -uz * sgn
+                        nb.sz = ux * sgn
+                        nb.st = 0.5f32
+                    }
+                }
+                nb.px = nx
+                nb.pz = nz
                 nb.cd = nb.cd - dt
                 if dist < ATTACK_RANGE && nb.cd <= 0.0f32 {
                     nb.cd = BOT_CD
@@ -311,7 +340,7 @@ pub fn sim_step(move g: GameState, inp: InputSample, statics: Vec<niubee.runtime
         if n.round_t <= 0.0f32 {
             let ri = 0u64
             while ri < n.bots.len() {
-                n.bots[ri] = Bot { px: -6.0f32 + ri.to_f32() * 6.0f32, pz: -6.0f32, hp: 100, alive: true, cd: 0.0f32, wx: 0.0f32, wz: 0.0f32, wt: 0.0f32 }
+                n.bots[ri] = Bot { px: -6.0f32 + ri.to_f32() * 6.0f32, pz: -6.0f32, hp: 100, alive: true, cd: 0.0f32, wx: 0.0f32, wz: 0.0f32, wt: 0.0f32, sx: 0.0f32, sz: 0.0f32, st: 0.0f32 }
                 ri = ri + 1u64
             }
             n.hp = 100; n.ammo = 30; n.reserve = 90
