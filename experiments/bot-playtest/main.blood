@@ -1,0 +1,303 @@
+namespace bot.playtest
+
+// Automated playtest harness: a deterministic greedy orb-seeking bot measures
+// level fairness and difficulty telemetry across procedural seeds. Pure
+// simulation (no rendering, no browser), so every number is reproducible on any
+// platform - this is the "real play data" instrument for the feel/difficulty
+// tuning decisions (clear-rate vs CLEAR_FRACTION, stuck spots, enemy pressure)
+// that previously had no measurement behind them.
+//
+// Run:  blood run bot.playtest.main
+//
+// Bot skills (all deterministic, no RNG): reactive nearest-orb targeting with a
+// jump/walk reachability envelope, platform-aware edge drops, unstick hops,
+// enemy threat scan with a timed retreat window, and a cornered leap-in-place.
+//
+// Baseline findings (20 seeds, 90s cap, clear = 60% of orbs):
+// - Greedy reflex play clears ~8/20 seeds, avg ~42% collected => reaching the
+//   60% threshold requires above-greedy (planned, route-using) play. Useful
+//   calibration point: challenging but not unfair for engaged players.
+// - Known pathological seed 20261233: a chasing enemy camps the spawn fall
+//   path, producing an endless respawn loop the bot cannot break (it never
+//   touches ground to leap). Level-design observation: keeping chase enemies
+//   away from the spawn point (or brief spawn protection) would remove this
+//   trap - candidate gen_level tweak, deferred until real-player data confirms
+//   it matters (humans have timing/route tools the reflex bot lacks).
+
+const SEED_BASE: u64 = 20261228u64
+const N_SEEDS: u64 = 20u64
+const TICK_CAP: u64 = 5400u64 // 90s at 60Hz
+const CLEAR_NUM: u64 = 3u64 // clear target = 3/5 of orbs (web game default 0.6)
+const CLEAR_DEN: u64 = 5u64
+const STUCK_TICKS: u64 = 25u64 // pushing but not moving this long => hop
+const DEBUG_SEED: u64 = 0u64 // temporary: trace this seed's bot behaviour (0 = off)
+
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// Index of the nearest alive orb (squared distance), or 999 when none left.
+fn nearest_orb_idx(w: niubee.runtime.World) -> u64 {
+    let best = 9999999.0f32
+    let bi = 999u64
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if !e.alive || e.kind != 0u64 { continue }
+        let dx = e.x - w.player.x
+        let dy = e.y - w.player.y
+        let d2 = dx * dx + dy * dy
+        if d2 < best {
+            best = d2
+            bi = i
+        }
+    }
+    bi
+}
+
+/// Target selection with a reachability envelope: orbs that would require
+/// climbing beyond the jump apex (~84px + collect radius) or a huge horizontal
+/// leap are skipped in favour of orbs the bot can actually reach now (walk,
+/// drop, or jump). Level-or-below orbs are always eligible. Falls back to the
+/// plain-nearest orb when nothing is in the envelope. This removes the
+/// "jump in place forever under an unreachable overhead orb" pathology.
+fn best_orb_idx(w: niubee.runtime.World) -> u64 {
+    let best = 9999999.0f32
+    let bi = 999u64
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if !e.alive || e.kind != 0u64 { continue }
+        let dx = e.x - w.player.x
+        let dy = e.y - w.player.y
+        let adx = if dx < 0.0f32 { -dx } else { dx }
+        if dy < -20.0f32 && (dy < -100.0f32 || adx > 200.0f32) { continue }
+        let d2 = dx * dx + dy * dy
+        if d2 < best {
+            best = d2
+            bi = i
+        }
+    }
+    if bi != 999u64 { return bi }
+    nearest_orb_idx(w)
+}
+
+/// Greedy policy with platform awareness, fully deterministic given the world:
+/// - target at/above current height: walk toward it (small deadzone), full jump
+///   when it is clearly higher and grounded;
+/// - target below: drop off the current platform - walk toward the orb if it is
+///   horizontally off the platform, otherwise walk off the nearer edge;
+/// - hop when stuck against geometry, hop away from close enemies.
+fn bot_input(w: niubee.runtime.World, stuck: u64, tgt: u64) -> niubee.runtime.Input {
+    let inp = niubee.runtime.Input { left: false, right: false, jump: false, jump_held: false }
+    if tgt >= w.ent_n { return inp }
+    let e = w.ents[tgt]
+    if !e.alive || e.kind != 0u64 { return inp }
+    let dx = e.x - w.player.x
+    let dy = e.y - w.player.y
+    if dy > 15.0f32 {
+        // Target is below: find the platform we stand on and drop off it.
+        let px0 = 0.0f32
+        let px1 = 0.0f32
+        let plat_found = false
+        let foot = w.player.y + w.player.hh
+        for i in 0..w.plat_n {
+            let p = w.plats[i]
+            if foot >= p.y - 2.0f32 && foot <= p.y + 6.0f32 && w.player.x >= p.x - 2.0f32 && w.player.x <= p.x + p.w + 2.0f32 {
+                px0 = p.x
+                px1 = p.x + p.w
+                plat_found = true
+            }
+        }
+        if plat_found && e.x >= px0 && e.x <= px1 {
+            // Orb sits directly below our platform: walk off the nearer edge.
+            let d_left = w.player.x - px0
+            let d_right = px1 - w.player.x
+            if d_left < d_right { inp.left = true } else { inp.right = true }
+        } else {
+            // Orb is horizontally off our platform (or we are not on one):
+            // walk toward it - we fall off the edge naturally.
+            if dx < -2.0f32 { inp.left = true } else { if dx > 2.0f32 { inp.right = true } }
+        }
+    } else {
+        // Target at or above: walk toward it; jump when clearly higher.
+        if dx < -6.0f32 { inp.left = true } else { if dx > 6.0f32 { inp.right = true } }
+        if w.player.on_ground && dy < -15.0f32 {
+            inp.jump = true
+            inp.jump_held = true
+        }
+    }
+    // Unstick hop: commanded horizontally but barely moving.
+    if stuck >= STUCK_TICKS && w.player.on_ground {
+        inp.jump = true
+        inp.jump_held = true
+    }
+    // Enemy avoidance: an enemy close by and grounded -> hop over it.
+    for i in 0..w.ent_n {
+        let en = w.ents[i]
+        if !en.alive || en.kind != 1u64 { continue }
+        let ex = en.x - w.player.x
+        let adx = if ex < 0.0f32 { -ex } else { ex }
+        let ey = en.y - w.player.y
+        let ady = if ey < 0.0f32 { -ey } else { ey }
+        if adx < 50.0f32 && ady < 40.0f32 && w.player.on_ground {
+            inp.jump = true
+            inp.jump_held = true
+        }
+    }
+    inp
+}
+
+/// Runs one seed end-to-end; returns (cleared, ticks_used, collected, total).
+fn run_seed(seed: u64) -> (bool, u64, u64, u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let scene = niubee.runtime.gen_level(seed, 40u64, 6u64)
+    let w = niubee.runtime.scene_to_world(scene)
+    let total = niubee.runtime.orbs_remaining(w)
+    let target = total * CLEAR_NUM / CLEAR_DEN
+    let stuck = 0u64
+    let last_x = w.player.x
+    let t = 0u64
+    // Enemy retreat window: when a threat is close, back off for a moment
+    // instead of walking into it (the respawn-camping loop this prevents is a
+    // real player trap too). The player out-speeds any chase, so retreating
+    // reliably breaks contact; the window expires once the threat is gone.
+    let avoid_until = 0u64
+    while t < TICK_CAP && w.collected < target {
+        // Reactive targeting: always head for the nearest alive orb. (Target
+        // persistence was tried and hurt: chasing a stale far target while
+        // nearer orbs sit by is worse than rare oscillation.)
+        let tgt = best_orb_idx(w)
+        let inp = bot_input(w, stuck, tgt)
+        // Threat scan: closest enemy within 80x60px starts/extends a retreat.
+        let threat_dist = 9999999.0f32
+        let threat_x = 0.0f32
+        for i in 0..w.ent_n {
+            let en = w.ents[i]
+            if !en.alive || en.kind != 1u64 { continue }
+            let ex = (en.x - w.player.x).abs()
+            let ey = (en.y - w.player.y).abs()
+            if ex < 80.0f32 && ey < 60.0f32 && ex < threat_dist {
+                threat_dist = ex
+                threat_x = en.x
+            }
+        }
+        if threat_dist < 9999999.0f32 { avoid_until = t + 90u64 }
+        if t < avoid_until {
+            inp.left = false
+            inp.right = false
+            if threat_x > w.player.x { inp.left = true } else { inp.right = true }
+            // Cornered: the retreat direction runs into the world edge. Stop
+            // pressing the wall and leap in place when the threat closes in -
+            // the vertical dimension lets a grounded player slip past an
+            // approaching enemy instead of looping respawn-forever.
+            let at_left = w.player.x <= 14.0f32
+            let at_right = w.player.x >= niubee.runtime.WORLD_W - 14.0f32
+            let cornered = (at_left && threat_x > w.player.x) || (at_right && threat_x < w.player.x)
+            if cornered && w.player.on_ground && threat_dist < 60.0f32 {
+                inp.left = false
+                inp.right = false
+                inp.jump = true
+                inp.jump_held = true
+            }
+        }
+        let pre_x = w.player.x
+        let pre_y = w.player.y
+        niubee.runtime.step_tick(mut w, inp)
+        let dx = w.player.x - last_x
+        let moved = if dx < 0.0f32 { -dx } else { dx }
+        if (inp.left || inp.right) && moved < 0.15f32 {
+            stuck = stuck + 1u64
+        } else {
+            stuck = 0u64
+        }
+        last_x = w.player.x
+        t = t + 1u64
+        if seed == DEBUG_SEED && t % 600u64 == 0u64 {
+            let dbg = std.bytes.Bytes.new()
+            dbg.push_str("  trace t=")
+            dbg.push_u64(t)
+            dbg.push_str(" pos=(")
+            dbg.push_u64((w.player.x + 1000.0f32).to_i64().to_u64())
+            dbg.push_str(",")
+            dbg.push_u64(w.player.y.to_i64().to_u64())
+            dbg.push_str(") og=")
+            if w.player.on_ground { dbg.push_str("1") } else { dbg.push_str("0") }
+            dbg.push_str(" stuck=")
+            dbg.push_u64(stuck)
+            dbg.push_str(" col=")
+            dbg.push_u64(w.collected)
+            dbg.push_str(" pre=(")
+            dbg.push_u64((pre_x + 1000.0f32).to_i64().to_u64())
+            dbg.push_str(",")
+            dbg.push_u64(pre_y.to_i64().to_u64())
+            dbg.push_str(") inp=")
+            if inp.left { dbg.push_str("L") }
+            if inp.right { dbg.push_str("R") }
+            if inp.jump { dbg.push_str("J") }
+            if tgt < w.ent_n {
+                let te = w.ents[tgt]
+                dbg.push_str(" tgt=(")
+                dbg.push_u64((te.x + 1000.0f32).to_i64().to_u64())
+                dbg.push_str(",")
+                dbg.push_u64(te.y.to_i64().to_u64())
+                dbg.push_str(") alive=")
+                if te.alive { dbg.push_str("1") } else { dbg.push_str("0") }
+                dbg.push_str(" d=(")
+                dbg.push_u64(((te.x - w.player.x).abs() + 1000.0f32).to_i64().to_u64())
+                dbg.push_str(",")
+                dbg.push_u64(((te.y - w.player.y).abs() + 1000.0f32).to_i64().to_u64())
+                dbg.push_str(")")
+            }
+            dbg.push_str("\n")
+            say(dbg.to_str() ?? "?")?
+        }
+    }
+    (w.collected >= target, t, w.collected, total)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    say("bot-playtest: greedy orb-seeker, 20 procedural seeds, cap 90s, clear = 60% of orbs\n")?
+    let cleared_n = 0u64
+    let sum_ticks = 0u64
+    let sum_pct = 0u64
+    for s in 0..N_SEEDS {
+        let seed = SEED_BASE + s
+        let (cleared, t, col, tot) = run_seed(seed)?
+        if cleared {
+            cleared_n = cleared_n + 1u64
+            sum_ticks = sum_ticks + t
+        }
+        let pct = col * 100u64 / tot
+        sum_pct = sum_pct + pct
+        let buf = std.bytes.Bytes.new()
+        buf.push_str("seed ")
+        buf.push_u64(seed)
+        buf.push_str("  collected ")
+        buf.push_u64(pct)
+        buf.push_str("%  ")
+        if cleared {
+            buf.push_str("CLEAR @ ")
+            buf.push_u64(t)
+            buf.push_str(" ticks")
+        } else {
+            buf.push_str("timeout (cap reached)")
+        }
+        buf.push_str("\n")
+        say(buf.to_str() ?? "?")?
+    }
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("summary: cleared ")
+    buf.push_u64(cleared_n)
+    buf.push_str("/")
+    buf.push_u64(N_SEEDS)
+    buf.push_str("  avg collected ")
+    buf.push_u64(sum_pct / N_SEEDS)
+    buf.push_str("%")
+    if cleared_n > 0u64 {
+        buf.push_str("  avg clear time ")
+        buf.push_u64(sum_ticks / cleared_n)
+        buf.push_str(" ticks")
+    }
+    buf.push_str("\n")
+    say(buf.to_str() ?? "?")?
+    0u8
+}
