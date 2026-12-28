@@ -439,3 +439,38 @@ test "physics: ground friction damps horizontal velocity" {
     }
     assert w2.bodies[0].vel.x == 4.0f32
 }
+
+test "physics: one-way platforms admit jumps and catch falls" {
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Thin one-way slab with its top face at y=0.
+    let w = phy_world_new()
+    assert phy_add_static(mut w, AABB3 { min: v3(-5.0f32, -0.2f32, -5.0f32), max: v3(5.0f32, 0.0f32, 5.0f32), one_way: true })
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, -2.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    w.bodies[0].vel.y = 12.0f32
+    // Rise through the slab: upward moves ignore one-way boxes.
+    let t = 0u64
+    while t < 6u64 && w.bodies[0].pos.y < 1.0f32 {
+        phy_step(mut w, 0.1f32, g)
+        t = t + 1u64
+    }
+    assert w.bodies[0].pos.y > 0.5f32
+    // Fall back down: the slab catches the body on its top face.
+    let k = 0u64
+    while k < 40u64 && !w.bodies[0].grounded {
+        phy_step(mut w, 0.1f32, g)
+        k = k + 1u64
+    }
+    assert w.bodies[0].grounded
+    assert w.bodies[0].pos.y == 0.5f32
+    // Control: a solid slab blocks the same jump from below.
+    let w2 = phy_world_new()
+    assert phy_add_static(mut w2, AABB3 { min: v3(-5.0f32, -0.2f32, -5.0f32), max: v3(5.0f32, 0.0f32, 5.0f32) })
+    assert phy_add_body(mut w2, 1u64, v3(0.0f32, -2.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    w2.bodies[0].vel.y = 12.0f32
+    let j = 0u64
+    while j < 20u64 {
+        phy_step(mut w2, 0.1f32, g)
+        j = j + 1u64
+    }
+    assert !w2.bodies[0].grounded
+}
