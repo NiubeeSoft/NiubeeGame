@@ -5,6 +5,7 @@
 #include <webgpu/webgpu.h>
 #include <webgpu/wgpu.h>
 #include <windows.h>
+#include "render3d_common.h"
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -972,12 +973,21 @@ int nh_has_decoupled(void) { return 0; }
 /// Unused when nh_has_decoupled() == 0 (symbol must exist for the linker).
 int nh_present_latest(void) { return 1; }
 
-/// 3D mesh pipeline stub: the mac host implements depth+perspective+Lambert
-/// first; Windows gets it when hosts share a 3D core (see assessment doc).
+// ---- 3D mesh pipeline: shared core (render3d_common.c) ----
 int nh_draw_mesh_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
                     const float *view_proj, const float *light, float ambient, int clear_first) {
-    (void)verts; (void)nv; (void)idx; (void)ni; (void)view_proj; (void)light; (void)ambient; (void)clear_first;
-    return 1;
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_draw_mesh(&h, verts, nv, idx, ni, view_proj, light, ambient, clear_first);
 }
 
 uint32_t nh_keys(void) { return g_ctx.keys; }
