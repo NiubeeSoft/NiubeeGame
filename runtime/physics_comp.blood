@@ -146,6 +146,56 @@ pub fn phy_step(mut w: PhyWorld, dt: f32, gravity: Vec3) {
     phy_separate_pairs(mut w)
 }
 
+/// Shared minimum-translation push-apart for one body pair (old round 215
+/// consolidation of phy_separate_pairs and phy_resolve_bodies): returns true
+/// when the pair overlapped and was resolved. `zero_vel` clears approaching
+/// velocity components on the push axis (phy_separate_pairs' historical
+/// behavior); the standalone counter API keeps it false.
+fn phy_mtv_pair(mut w: PhyWorld, i: u64, j: u64, zero_vel: bool) -> bool {
+    let bi = w.bodies[i]
+    let bj = w.bodies[j]
+    if bi.is_trigger || bj.is_trigger { return false }
+    let ai = aabb3_from_center(bi.pos, bi.half)
+    let aj = aabb3_from_center(bj.pos, bj.half)
+    if !aabb3_overlap(ai, aj) { return false }
+    let px = std.f32.min(ai.max.x, aj.max.x) - std.f32.max(ai.min.x, aj.min.x)
+    let py = std.f32.min(ai.max.y, aj.max.y) - std.f32.max(ai.min.y, aj.min.y)
+    let pz = std.f32.min(ai.max.z, aj.max.z) - std.f32.max(ai.min.z, aj.min.z)
+    let axis = 0u64
+    let depth = px
+    if py < depth { depth = py; axis = 1u64 }
+    if pz < depth { depth = pz; axis = 2u64 }
+    let half_push = depth * 0.5f32
+    if axis == 0u64 {
+        let dir = if bi.pos.x >= bj.pos.x { 1.0f32 } else { -1.0f32 }
+        bi.pos.x = bi.pos.x + dir * half_push
+        bj.pos.x = bj.pos.x - dir * half_push
+        if zero_vel {
+            if (bi.vel.x > 0.0f32 && dir < 0.0f32) || (bi.vel.x < 0.0f32 && dir > 0.0f32) { bi.vel.x = 0.0f32 }
+            if (bj.vel.x > 0.0f32 && dir > 0.0f32) || (bj.vel.x < 0.0f32 && dir < 0.0f32) { bj.vel.x = 0.0f32 }
+        }
+    } else if axis == 1u64 {
+        let dir = if bi.pos.y >= bj.pos.y { 1.0f32 } else { -1.0f32 }
+        bi.pos.y = bi.pos.y + dir * half_push
+        bj.pos.y = bj.pos.y - dir * half_push
+        if zero_vel {
+            if (bi.vel.y > 0.0f32 && dir < 0.0f32) || (bi.vel.y < 0.0f32 && dir > 0.0f32) { bi.vel.y = 0.0f32 }
+            if (bj.vel.y > 0.0f32 && dir > 0.0f32) || (bj.vel.y < 0.0f32 && dir < 0.0f32) { bj.vel.y = 0.0f32 }
+        }
+    } else {
+        let dir = if bi.pos.z >= bj.pos.z { 1.0f32 } else { -1.0f32 }
+        bi.pos.z = bi.pos.z + dir * half_push
+        bj.pos.z = bj.pos.z - dir * half_push
+        if zero_vel {
+            if (bi.vel.z > 0.0f32 && dir < 0.0f32) || (bi.vel.z < 0.0f32 && dir > 0.0f32) { bi.vel.z = 0.0f32 }
+            if (bj.vel.z > 0.0f32 && dir > 0.0f32) || (bj.vel.z < 0.0f32 && dir < 0.0f32) { bj.vel.z = 0.0f32 }
+        }
+    }
+    w.bodies[i] = bi
+    w.bodies[j] = bj
+    return true
+}
+
 /// One deterministic separation pass over dynamic body pairs: on overlap,
 /// push both apart along the minimum-penetration axis (half each) and zero
 /// the approaching velocity component on that axis. Triggers never participate.
@@ -157,45 +207,9 @@ pub fn phy_separate_pairs(mut w: PhyWorld) {
     while i < n {
         let j = i + 1u64
         while j < n {
-            let bi = w.bodies[i]
-            let bj = w.bodies[j]
-            if !bi.is_trigger && !bj.is_trigger {
-                let ai = aabb3_from_center(bi.pos, bi.half)
-                let aj = aabb3_from_center(bj.pos, bj.half)
-                if aabb3_overlap(ai, aj) {
-                    // Penetration depth per axis.
-                    let px = std.f32.min(ai.max.x, aj.max.x) - std.f32.max(ai.min.x, aj.min.x)
-                    let py = std.f32.min(ai.max.y, aj.max.y) - std.f32.max(ai.min.y, aj.min.y)
-                    let pz = std.f32.min(ai.max.z, aj.max.z) - std.f32.max(ai.min.z, aj.min.z)
-                    // Minimum positive axis wins; sign pushes i away from j.
-                    let axis = 0u64
-                    let depth = px
-                    if py < depth { depth = py; axis = 1u64 }
-                    if pz < depth { depth = pz; axis = 2u64 }
-                    let half_push = depth * 0.5f32
-                    if axis == 0u64 {
-                        let dir = if bi.pos.x >= bj.pos.x { 1.0f32 } else { -1.0f32 }
-                        bi.pos.x = bi.pos.x + dir * half_push
-                        bj.pos.x = bj.pos.x - dir * half_push
-                        if (bi.vel.x > 0.0f32 && dir < 0.0f32) || (bi.vel.x < 0.0f32 && dir > 0.0f32) { bi.vel.x = 0.0f32 }
-                        if (bj.vel.x > 0.0f32 && dir > 0.0f32) || (bj.vel.x < 0.0f32 && dir < 0.0f32) { bj.vel.x = 0.0f32 }
-                    } else if axis == 1u64 {
-                        let dir = if bi.pos.y >= bj.pos.y { 1.0f32 } else { -1.0f32 }
-                        bi.pos.y = bi.pos.y + dir * half_push
-                        bj.pos.y = bj.pos.y - dir * half_push
-                        if (bi.vel.y > 0.0f32 && dir < 0.0f32) || (bi.vel.y < 0.0f32 && dir > 0.0f32) { bi.vel.y = 0.0f32 }
-                        if (bj.vel.y > 0.0f32 && dir > 0.0f32) || (bj.vel.y < 0.0f32 && dir < 0.0f32) { bj.vel.y = 0.0f32 }
-                    } else {
-                        let dir = if bi.pos.z >= bj.pos.z { 1.0f32 } else { -1.0f32 }
-                        bi.pos.z = bi.pos.z + dir * half_push
-                        bj.pos.z = bj.pos.z - dir * half_push
-                        if (bi.vel.z > 0.0f32 && dir < 0.0f32) || (bi.vel.z < 0.0f32 && dir > 0.0f32) { bi.vel.z = 0.0f32 }
-                        if (bj.vel.z > 0.0f32 && dir > 0.0f32) || (bj.vel.z < 0.0f32 && dir < 0.0f32) { bj.vel.z = 0.0f32 }
-                    }
-                    w.bodies[i] = bi
-                    w.bodies[j] = bj
-                }
-            }
+            // Delegated to the shared MTV kernel (old round 215) with velocity
+            // zeroing preserved.
+            let _r = phy_mtv_pair(mut w, i, j, true)
             j = j + 1u64
         }
         i = i + 1u64
@@ -477,29 +491,9 @@ pub fn phy_resolve_bodies(mut w: PhyWorld) -> u64 {
     while i < w.bodies.len() {
         let j = i + 1u64
         while j < w.bodies.len() {
-            let a = w.bodies[i]
-            let b = w.bodies[j]
-            if !a.is_trigger && !b.is_trigger {
-                let ox = (a.half + b.half) - std.f32.abs(b.pos.x - a.pos.x)
-                let oy = (a.half + b.half) - std.f32.abs(b.pos.y - a.pos.y)
-                let oz = (a.half + b.half) - std.f32.abs(b.pos.z - a.pos.z)
-                if ox > 0.0f32 && oy > 0.0f32 && oz > 0.0f32 {
-                    if ox <= oy && ox <= oz {
-                        let s = if b.pos.x >= a.pos.x { 1.0f32 } else { -1.0f32 }
-                        w.bodies[i].pos.x = a.pos.x - s * ox * 0.5f32
-                        w.bodies[j].pos.x = b.pos.x + s * ox * 0.5f32
-                    } else if oy <= oz {
-                        let s = if b.pos.y >= a.pos.y { 1.0f32 } else { -1.0f32 }
-                        w.bodies[i].pos.y = a.pos.y - s * oy * 0.5f32
-                        w.bodies[j].pos.y = b.pos.y + s * oy * 0.5f32
-                    } else {
-                        let s = if b.pos.z >= a.pos.z { 1.0f32 } else { -1.0f32 }
-                        w.bodies[i].pos.z = a.pos.z - s * oz * 0.5f32
-                        w.bodies[j].pos.z = b.pos.z + s * oz * 0.5f32
-                    }
-                    n = n + 1u64
-                }
-            }
+            // Position-only variant of the shared MTV kernel (old round 215):
+            // approaching velocities are preserved.
+            if phy_mtv_pair(mut w, i, j, false) { n = n + 1u64 }
             j = j + 1u64
         }
         i = i + 1u64
