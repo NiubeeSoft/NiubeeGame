@@ -34,6 +34,8 @@ pub const AUD_MAX_PLAYERS: u64 = 16u64
     pub evx: f32 = 0.0f32
     pub evy: f32 = 0.0f32
     pub evz: f32 = 0.0f32
+    /// Playback rate multiplier (round 71): playhead advances dt * pitch_scale.
+    pub pitch_scale: f32 = 1.0f32
 }
 
 /// Listener pose + motion (round 49): orientation drives front/rear gain,
@@ -138,7 +140,7 @@ pub fn aud_step(mut w: AudioWorld, dt: f32) {
     while i < w.players.len() {
         let p = w.players[i]
         if p.playing && p.stream_len > 0.0f32 {
-            let ph = p.playhead + dt
+            let ph = p.playhead + dt * p.pitch_scale
             if p.is_loop {
                 // Wrap by whole periods (deterministic even for dt > length).
                 while ph >= p.stream_len {
@@ -191,6 +193,44 @@ pub fn aud_current_sample(w: AudioWorld, id: u64) -> f32 {
     let si = idx.to_u64()
     if si >= p.stream_n { return 0.0f32 }
     return w.streams[p.stream_off + si]
+}
+
+/// Seek to an absolute time (round 71), clamped into the stream. No-op for
+/// unknown ids or empty streams.
+pub fn aud_seek(mut w: AudioWorld, id: u64, t: f32) {
+    let found = aud_index_of(w, id)
+    let have = false
+    let ai = 0u64
+    if found is .Some(v) {
+        have = true
+        ai = v
+    }
+    if !have { return }
+    if w.players[ai].stream_len <= 0.0f32 { return }
+    let clamped = if t < 0.0f32 { 0.0f32 } else { if t > w.players[ai].stream_len { w.players[ai].stream_len } else { t } }
+    w.players[ai].playhead = clamped
+}
+
+/// Normalized playback progress 0..1 (0 when nothing is assigned).
+pub fn aud_progress(w: AudioWorld, id: u64) -> f32 {
+    let found = aud_index_of(w, id)
+    let have = false
+    let ai = 0u64
+    if found is .Some(v) {
+        have = true
+        ai = v
+    }
+    if !have { return 0.0f32 }
+    let p = w.players[ai]
+    if p.stream_len <= 0.0f32 { return 0.0f32 }
+    return p.playhead / p.stream_len
+}
+
+/// Whether the player is currently playing (round 71).
+pub fn aud_playing(w: AudioWorld, id: u64) -> bool {
+    let found = aud_index_of(w, id)
+    if found is .Some(v) { return w.players[v].playing }
+    return false
 }
 
 pub fn aud_set_listener(mut w: AudioWorld, pos: Vec3) {

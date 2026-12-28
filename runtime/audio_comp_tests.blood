@@ -197,3 +197,51 @@ test "audio 3d: full gain combines distance and orientation" {
     // Determinism: repeated queries identical.
     assert aud_full_gain(w, 1u64) == aud_full_gain(w, 1u64)
 }
+
+test "audio streaming: seek clamps and progress tracks the playhead" {
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    assert aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    let samples = Vec.new<f32>()
+    let i = 0u64
+    while i < 10u64 {
+        samples.push(0.5f32)
+        i = i + 1u64
+    }
+    assert aud_set_stream(mut w, 1u64, samples.view_of())
+    assert aud_play(mut w, 1u64)
+    assert aud_playing(w, 1u64)
+    // Progress starts at zero and advances with steps.
+    assert aud_close(aud_progress(w, 1u64), 0.0f32, 1.0e-6)
+    aud_step(mut w, 0.5f32)
+    assert aud_close(aud_progress(w, 1u64), 0.5f32, 1.0e-5)
+    // Seek mid-stream and beyond both clamp correctly.
+    aud_seek(mut w, 1u64, 0.8f32)
+    assert aud_close(aud_progress(w, 1u64), 0.8f32, 1.0e-5)
+    aud_seek(mut w, 1u64, 99.0f32)
+    assert aud_close(aud_progress(w, 1u64), 1.0f32, 1.0e-5)
+    aud_seek(mut w, 1u64, -5.0f32)
+    assert aud_close(aud_progress(w, 1u64), 0.0f32, 1.0e-5)
+}
+
+test "audio streaming: pitch scale doubles playback rate" {
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    assert aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    let samples = Vec.new<f32>()
+    let i = 0u64
+    while i < 20u64 {
+        samples.push(0.5f32)
+        i = i + 1u64
+    }
+    assert aud_set_stream(mut w, 1u64, samples.view_of())
+    w.players[0].pitch_scale = 2.0f32
+    assert aud_play(mut w, 1u64)
+    aud_step(mut w, 0.25f32)
+    // 0.25s at 2x = 0.5s of a 2s stream -> progress 0.25.
+    assert aud_close(aud_progress(w, 1u64), 0.25f32, 1.0e-5)
+    // Looping with pitch wraps by whole periods of the scaled advance.
+    w.players[0].is_loop = true
+    aud_seek(mut w, 1u64, 1.9f32)
+    aud_step(mut w, 0.2f32)
+    // 1.9 + 0.4 = 2.3 wraps to 0.3 of a 2s stream.
+    assert aud_close(aud_progress(w, 1u64), 0.15f32, 1.0e-5)
+}
