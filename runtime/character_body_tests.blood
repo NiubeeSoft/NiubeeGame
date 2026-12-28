@@ -109,3 +109,59 @@ test "char body: identical worlds step bit-identically" {
     assert ca.pos.x == cb2.pos.x && ca.pos.y == cb2.pos.y && ca.pos.z == cb2.pos.z
     assert ca.grounded == cb2.grounded && ca.on_slope == cb2.on_slope
 }
+
+test "char body friction: grounded character decelerates to a stop" {
+    let w = cb_flat()
+    let cb = char_new(0.0f32, 0.0f32, 0.0f32, 0.4f32, 1.6f32)
+    cb.friction = 1.0f32
+    // Land first.
+    let dt = 1.0f32 / 60.0f32
+    let i = 0u64
+    while i < 120u64 && !cb.grounded {
+        char_step(w, mut cb, v3(0.0f32, 0.0f32, 0.0f32), -18.0f32, dt, 0.7853981f32, 0.3f32)
+        i = i + 1u64
+    }
+    assert cb.grounded
+    // Impulse then coast: friction stops it within a bounded distance.
+    cb.vel.x = 6.0f32
+    let x0 = cb.pos.x
+    let j = 0u64
+    while j < 300u64 {
+        char_step(w, mut cb, v3(0.0f32, 0.0f32, 0.0f32), -18.0f32, dt, 0.7853981f32, 0.3f32)
+        j = j + 1u64
+    }
+    assert cb_close(cb.vel.x, 0.0f32, 1.0e-6)
+    let traveled = cb.pos.x - x0
+    // v^2/(2*a) with a=10 -> 1.8 units plus one step of overshoot bound.
+    let ok = (traveled > 1.5f32) && (traveled < 2.5f32)
+    assert ok
+}
+
+test "char body friction: slope slide vs static hold" {
+    let w = cb_world_new()
+    assert cb_add_static(mut w, AABB3 { min: v3(-20.0f32, -2.0f32, -20.0f32), max: v3(20.0f32, 0.0f32, 20.0f32) })
+    assert cb_add_ramp(mut w, Ramp3 { axis: 0u64, x0: 2.0f32, z0: -5.0f32, x1: 6.0f32, z1: 5.0f32, y_lo: 0.0f32, y_hi: 1.0f32 })
+    let dt = 1.0f32 / 60.0f32
+    // Low friction slides downhill (x decreases from mid-ramp).
+    let loose = char_new(4.0f32, 0.5f32, 0.0f32, 0.4f32, 1.6f32)
+    loose.friction = 0.2f32
+    let x_lo0 = loose.pos.x
+    let i = 0u64
+    while i < 120u64 {
+        char_step(w, mut loose, v3(0.0f32, 0.0f32, 0.0f32), -18.0f32, dt, 0.7853981f32, 0.3f32)
+        i = i + 1u64
+    }
+    assert loose.pos.x < x_lo0 - 0.5f32
+    // High friction holds position on the same slope.
+    let grip = char_new(4.0f32, 0.5f32, 0.0f32, 0.4f32, 1.6f32)
+    grip.friction = 1.0f32
+    let x_hi0 = grip.pos.x
+    let j = 0u64
+    while j < 120u64 {
+        char_step(w, mut grip, v3(0.0f32, 0.0f32, 0.0f32), -18.0f32, dt, 0.7853981f32, 0.3f32)
+        j = j + 1u64
+    }
+    let drift = grip.pos.x - x_hi0
+    let ok = (drift < 0.05f32) && (-drift < 0.05f32)
+    assert ok
+}

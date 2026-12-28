@@ -107,6 +107,9 @@ pub fn cb_ground_query(w: CbWorld, x: f32, z: f32, from_y: f32, snap: f32) -> Op
     pub height: f32
     pub grounded: bool
     pub on_slope: bool
+    /// Surface friction (round 83): >0 enables horizontal deceleration when
+    /// grounded and slope sliding resistance. 0 = legacy frictionless motion.
+    pub friction: f32 = 0.0f32
 }
 
 pub fn char_new(x: f32, y: f32, z: f32, half: f32, height: f32) -> CharBody {
@@ -118,6 +121,33 @@ fn cb_box(cb: CharBody) -> AABB3 {
         min: v3(cb.pos.x - cb.half, cb.pos.y, cb.pos.z - cb.half),
         max: v3(cb.pos.x + cb.half, cb.pos.y + cb.height, cb.pos.z + cb.half),
     }
+}
+
+/// Central-difference ground gradient (round 83): the surface slope direction
+/// under a point, used for slope sliding. Zero when either probe misses.
+pub fn cb_ground_gradient(w: CbWorld, x: f32, z: f32, from_y: f32) -> (f32, f32) {
+    let e = 0.1f32
+    let gx_p = cb_ground_query(w, x + e, z, from_y, 1.0f32)
+    let gx_n = cb_ground_query(w, x - e, z, from_y, 1.0f32)
+    let gz_p = cb_ground_query(w, x, z + e, from_y, 1.0f32)
+    let gz_n = cb_ground_query(w, x, z - e, from_y, 1.0f32)
+    let hp = 0.0f32
+    let hn = 0.0f32
+    let vp = 0.0f32
+    let vn = 0.0f32
+    let have_x = false
+    let have_z = false
+    if gx_p is .Some(a) { hp = a.h }
+    if gx_n is .Some(b) { hn = b.h }
+    if gz_p is .Some(c) { vp = c.h }
+    if gz_n is .Some(d) { vn = d.h }
+    if gx_p is .Some(_) && gx_n is .Some(_) { have_x = true }
+    if gz_p is .Some(_) && gz_n is .Some(_) { have_z = true }
+    let gx = 0.0f32
+    let gz = 0.0f32
+    if have_x { gx = (hp - hn) / (2.0f32 * e) }
+    if have_z { gz = (vp - vn) / (2.0f32 * e) }
+    return (gx, gz)
 }
 
 /// One fixed step of CharacterBody movement:
@@ -149,6 +179,7 @@ pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32
     let ny = cb.pos.y + cb.vel.y * dt
     cb.grounded = false
     cb.on_slope = false
+    let landed = false
     if cb.vel.y <= 0.0f32 {
         let gq = cb_ground_query(w, cb.pos.x, cb.pos.z, cb.pos.y, snap)
         if gq is .Some(g) {
@@ -158,14 +189,36 @@ pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32
                 cb.vel.y = 0.0f32
                 cb.grounded = true
                 cb.on_slope = g.is_ramp
-                return
+                landed = true
             }
         }
-        cb.pos.y = ny
+        if !landed { cb.pos.y = ny }
     } else {
         cb.pos.y = ny
     }
-}
+    // Friction, slope slide and velocity integration (round 83, opt-in via
+    // friction > 0 so legacy frictionless motion is bit-for-bit unchanged).
+    // Runs AFTER the ground snap so grounded/on_slope reflect this step.
+    if cb.friction > 0.0f32 && cb.grounded {
+        let drop = cb.friction * 10.0f32 * dt
+        let spx = if cb.vel.x < 0.0f32 { -cb.vel.x } else { cb.vel.x }
+        let spz = if cb.vel.z < 0.0f32 { -cb.vel.z } else { cb.vel.z }
+        if spx > 0.0f32 {
+            cb.vel.x = if spx <= drop { 0.0f32 } else { cb.vel.x - drop }
+        }
+        if spz > 0.0f32 {
+            cb.vel.z = if spz <= drop { 0.0f32 } else { cb.vel.z - drop }
+        }
+        if cb.on_slope {
+            let (gx, gz) = cb_ground_gradient(w, cb.pos.x, cb.pos.z, cb.pos.y)
+            let k = (1.0f32 - cb.friction) * 18.0f32 * dt
+            cb.vel.x = cb.vel.x - gx * k
+            cb.vel.z = cb.vel.z - gz * k
+        }
+        // Velocity integrates into position (wish-driven motion unaffected).
+        cb.pos.x = cb.pos.x + cb.vel.x * dt
+        cb.pos.z = cb.pos.z + cb.vel.z * dt
+    }}
 
 /// True when moving `delta` horizontally from the body's current spot would
 /// require climbing a surface steeper than allowed (used as a wall gate).
@@ -184,4 +237,6 @@ fn cb_steep_ahead(w: CbWorld, cb: CharBody, nx: f32, nz: f32, max_tan: f32, delt
     let rise = gh - cb.pos.y
     let ad = if delta < 0.0f32 { -delta } else { delta }
     return rise > max_tan * ad + 1.0e-4f32
+
+
 }
