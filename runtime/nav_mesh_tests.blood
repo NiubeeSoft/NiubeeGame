@@ -1,0 +1,90 @@
+namespace niubee.runtime
+
+fn nm_expect(opt: Option<u64>, want: u64) -> bool {
+    let ok = false
+    if opt is .Some(v) { ok = v == want }
+    return ok
+}
+
+fn nm_square(cx: f32, cz: f32, h: f32) -> ([f32; 8], [f32; 8]) {
+    let xs = [cx - h, cx + h, cx + h, cx - h, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let zs = [cz - h, cz - h, cz + h, cz + h, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    return (xs, zs)
+}
+
+test "nav mesh: point-in-polygon and poly_at pick the right region" {
+    let m = nm_new()
+    let (xs0, zs0) = nm_square(0.0f32, 0.0f32, 2.0f32)
+    assert nm_expect(nm_add_poly(mut m, xs0, zs0, 4u64), 0u64)
+    let (xs1, zs1) = nm_square(10.0f32, 0.0f32, 2.0f32)
+    assert nm_expect(nm_add_poly(mut m, xs1, zs1, 4u64), 1u64)
+    assert nm_poly_at(m, 1.0f32, 1.0f32) is .Some(0u64)
+    assert nm_poly_at(m, 10.0f32, -1.0f32) is .Some(1u64)
+    assert nm_poly_at(m, 50.0f32, 50.0f32) is .None
+    // Corner-exclusion sanity: just outside the square is not inside.
+    assert nm_poly_at(m, 2.5f32, 0.0f32) is .None
+}
+
+test "nav mesh: connections are bidirectional and guarded" {
+    let m = nm_new()
+    let (xs0, zs0) = nm_square(0.0f32, 0.0f32, 2.0f32)
+    let (xs1, zs1) = nm_square(10.0f32, 0.0f32, 2.0f32)
+    let (xs2, zs2) = nm_square(20.0f32, 0.0f32, 2.0f32)
+    assert nm_expect(nm_add_poly(mut m, xs0, zs0, 4u64), 0u64)
+    assert nm_expect(nm_add_poly(mut m, xs1, zs1, 4u64), 1u64)
+    assert nm_expect(nm_add_poly(mut m, xs2, zs2, 4u64), 2u64)
+    assert nm_connect(mut m, 0u64, 1u64)
+    assert !nm_connect(mut m, 0u64, 1u64)
+    assert !nm_connect(mut m, 1u64, 1u64)
+    assert !nm_connect(mut m, 0u64, 9u64)
+    let out = Vec.new<u64>()
+    let n = nm_neighbors(m, 0u64, mut out)
+    assert n == 1u64 && out[0] == 1u64
+    let out2 = Vec.new<u64>()
+    let n2 = nm_neighbors(m, 1u64, mut out2)
+    assert n2 == 1u64 && out2[0] == 0u64
+}
+
+test "nav mesh: BFS finds deterministic polygon paths" {
+    let m = nm_new()
+    let i = 0u64
+    while i < 4u64 {
+        let (xs, zs) = nm_square(i.to_f32() * 10.0f32, 0.0f32, 2.0f32)
+        assert nm_expect(nm_add_poly(mut m, xs, zs, 4u64), i)
+        i = i + 1u64
+    }
+    assert nm_connect(mut m, 0u64, 1u64)
+    assert nm_connect(mut m, 1u64, 2u64)
+    assert nm_connect(mut m, 2u64, 3u64)
+    let p = nm_bfs_path(m, 0u64, 3u64)
+    assert p.len() == 4u64
+    assert p[0] == 0u64 && p[1] == 1u64 && p[2] == 2u64 && p[3] == 3u64
+    // Same-source query is trivially itself.
+    let s = nm_bfs_path(m, 2u64, 2u64)
+    assert s.len() == 1u64 && s[0] == 2u64
+    // Unreachable target yields empty.
+    let iso = nm_new()
+    let (xa, za) = nm_square(0.0f32, 0.0f32, 2.0f32)
+    let (xb, zb) = nm_square(10.0f32, 0.0f32, 2.0f32)
+    assert nm_expect(nm_add_poly(mut iso, xa, za, 4u64), 0u64)
+    assert nm_expect(nm_add_poly(mut iso, xb, zb, 4u64), 1u64)
+    assert nm_bfs_path(iso, 0u64, 1u64).len() == 0u64
+}
+
+test "nav mesh: guards and determinism" {
+    let m = nm_new()
+    let (xs, zs) = nm_square(0.0f32, 0.0f32, 2.0f32)
+    // Bad vertex counts refused.
+    assert nm_add_poly(mut m, xs, zs, 2u64) is .None
+    assert nm_add_poly(mut m, xs, zs, 9u64) is .None
+    assert nm_expect(nm_add_poly(mut m, xs, zs, 4u64), 0u64)
+    // Determinism: identical queries give identical results.
+    let a = nm_poly_at(m, 0.5f32, 0.5f32)
+    let b = nm_poly_at(m, 0.5f32, 0.5f32)
+    if a is .Some(x) {
+        if b is .Some(y) { assert x == y } else { assert false }
+    }
+    let pa = nm_bfs_path(m, 0u64, 0u64)
+    let pb = nm_bfs_path(m, 0u64, 0u64)
+    assert pa.len() == pb.len() && pa[0] == pb[0]
+}

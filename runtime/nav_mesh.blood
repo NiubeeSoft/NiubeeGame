@@ -1,0 +1,142 @@
+namespace niubee.runtime
+
+// Nav mesh (Godot-benchmark round 46): the NavigationPolygon / NavigationRegion
+// equivalent as pure data. Polygons are convex-or-concave vertex lists in the
+// x-z plane (fixed-size arrays keep them Copy); explicit polygon-to-polygon
+// connections drive region-granularity pathfinding - Godot's NavigationLayer
+// model - complementing the cell-grid nav_agent layer for large open spaces
+// where per-cell grids would be wasteful.
+//
+// Everything is deterministic: point-in-polygon uses the crossing-number test,
+// neighbor iteration follows bit order, and BFS visits neighbors in ascending
+// id order, so identical meshes always yield identical paths.
+
+pub const NM_MAX_POLYS: u64 = 32u64
+pub const NM_MAX_VERTS: u64 = 8u64
+
+@derive(Copy) pub struct NavPoly {
+    pub n: u64
+    pub xs: [f32; 8]
+    pub zs: [f32; 8]
+    /// Bitmask of connected polygon ids (ids < 32 fit in u64).
+    pub connections: u64
+}
+
+pub struct NavMesh {
+    pub polys: Vec<NavPoly>
+}
+
+pub fn nm_new() -> NavMesh {
+    NavMesh { polys: Vec.new<NavPoly>() }
+}
+
+/// Add a polygon (id = insertion index). Refused on capacity or bad vertex count.
+pub fn nm_add_poly(mut m: NavMesh, xs: [f32; 8], zs: [f32; 8], n: u64) -> Option<u64> {
+    if m.polys.len() >= NM_MAX_POLYS { return .None }
+    if n < 3u64 || n > NM_MAX_VERTS { return .None }
+    m.polys.push(NavPoly { n: n, xs: xs, zs: zs, connections: 0u64 })
+    return .Some(m.polys.len() - 1u64)
+}
+
+/// Connect two polygons bidirectionally. Refused on unknown ids, self-links
+/// and duplicates.
+pub fn nm_connect(mut m: NavMesh, a: u64, b: u64) -> bool {
+    if a >= m.polys.len() || b >= m.polys.len() { return false }
+    if a == b { return false }
+    let ba = 1u64 << a
+    let bb = 1u64 << b
+    if (m.polys[a].connections & bb) != 0u64 { return false }
+    m.polys[a].connections = m.polys[a].connections | bb
+    m.polys[b].connections = m.polys[b].connections | ba
+    return true
+}
+
+/// Crossing-number point-in-polygon test in the x-z plane.
+pub fn nm_point_in_poly(p: NavPoly, x: f32, z: f32) -> bool {
+    let inside = false
+    let i = 0u64
+    while i < p.n {
+        let j = if i == 0u64 { p.n - 1u64 } else { i - 1u64 }
+        let xi = p.xs[i]
+        let zi = p.zs[i]
+        let xj = p.xs[j]
+        let zj = p.zs[j]
+        if ((zi > z) != (zj > z)) && (x < (xj - xi) * (z - zi) / (zj - zi) + xi) {
+            inside = !inside
+        }
+        i = i + 1u64
+    }
+    return inside
+}
+
+/// First polygon containing the point (insertion order); None when outside all.
+pub fn nm_poly_at(m: NavMesh, x: f32, z: f32) -> Option<u64> {
+    let i = 0u64
+    while i < m.polys.len() {
+        if nm_point_in_poly(m.polys[i], x, z) { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Connected polygon ids in ascending order into `out`; returns the count.
+pub fn nm_neighbors(m: NavMesh, pid: u64, mut out: Vec<u64>) -> u64 {
+    if pid >= m.polys.len() { return 0u64 }
+    let mask = m.polys[pid].connections
+    let start = out.len()
+    let b = 0u64
+    while b < NM_MAX_POLYS {
+        if (mask & (1u64 << b)) != 0u64 {
+            out.push(b)
+        }
+        b = b + 1u64
+    }
+    return out.len() - start
+}
+
+/// BFS over connections from `from` to `to`; returns the polygon sequence
+/// (inclusive) or an empty vector when unreachable. Ascending-id neighbor
+/// visitation keeps it deterministic.
+pub fn nm_bfs_path(m: NavMesh, from: u64, to: u64) -> Vec<u64> {
+    let path = Vec.new<u64>()
+    if from >= m.polys.len() || to >= m.polys.len() { return path }
+    if from == to {
+        path.push(from)
+        return path
+    }
+    let came = Vec.filled<u64>(NM_MAX_POLYS, 0xFFFFFFFFFFFFFFFFu64)
+    let queue = Vec.new<u64>()
+    queue.push(from)
+    came[from] = from
+    let head = 0u64
+    let found = false
+    while head < queue.len() && !found {
+        let cur = queue[head]
+        head = head + 1u64
+        let mask = m.polys[cur].connections
+        let b = 0u64
+        while b < NM_MAX_POLYS {
+            if (mask & (1u64 << b)) != 0u64 && came[b] == 0xFFFFFFFFFFFFFFFFu64 {
+                came[b] = cur
+                queue.push(b)
+                if b == to { found = true }
+            }
+            b = b + 1u64
+        }
+    }
+    if came[to] == 0xFFFFFFFFFFFFFFFFu64 { return path }
+    // Reconstruct backwards then reverse into order.
+    let rev = Vec.new<u64>()
+    let cur = to
+    while cur != from {
+        rev.push(cur)
+        cur = came[cur]
+    }
+    rev.push(from)
+    let i = rev.len()
+    while i > 0u64 {
+        path.push(rev[i - 1u64])
+        i = i - 1u64
+    }
+    return path
+}
