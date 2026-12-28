@@ -263,3 +263,69 @@ test "physics queries: identical worlds give identical query results" {
         j = j + 1u64
     }
 }
+
+test "shape cast: free motion returns None" {
+    let w = phy_world_new()
+    assert phy_add_static(mut w, AABB3 { min: v3(5.0f32, -5.0f32, -5.0f32), max: v3(6.0f32, 5.0f32, 5.0f32) })
+    // Box at origin moving in -x, away from the wall at +x.
+    let r = phy_cast_shape(w, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, v3(-2.0f32, 0.0f32, 0.0f32), false)
+    assert r is .None
+}
+
+test "shape cast: blocked by static reports exact contact and source" {
+    let w = phy_world_new()
+    // Wall whose min face is at x=2.
+    assert phy_add_static(mut w, AABB3 { min: v3(2.0f32, -5.0f32, -5.0f32), max: v3(4.0f32, 5.0f32, 5.0f32) })
+    // Delta 2 lands the endpoint box (1.5..2.5) into the wall (2..4) without
+    // tunneling past it - endpoint sweeps need game-scale per-step deltas.
+    let r = phy_cast_shape(w, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, v3(2.0f32, 0.0f32, 0.0f32), false)
+    if r is .Some(h) {
+        assert h.kind == 1u64 && h.static_idx == 0u64
+        // Stopping center: box face touches wall min face -> center x = 2 - 0.5.
+        assert phy_close(h.stop_center.x, 1.5f32, 1.0e-5)
+        assert phy_close(h.dist, 1.5f32, 1.0e-5)
+    } else { assert false }
+}
+
+test "shape cast: blocked by body reports the body id" {
+    let w = phy_world_new()
+    assert phy_add_body(mut w, 7u64, v3(3.0f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+    let r = phy_cast_shape(w, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, v3(2.5f32, 0.0f32, 0.0f32), false)
+    if r is .Some(h) {
+        assert h.kind == 0u64 && h.body_id == 7u64
+        // Contact: caster max face (x+0.5) meets target min face (3-0.5=2.5)
+        // -> caster center stops at 2.0.
+        assert phy_close(h.stop_center.x, 2.0f32, 1.0e-5)
+    } else { assert false }
+}
+
+test "shape cast: trigger visibility gates the sweep" {
+    let w = phy_world_new()
+    assert phy_add_body(mut w, 3u64, v3(3.0f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, true)
+    // Triggers ignored by default: free motion.
+    assert phy_cast_shape(w, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, v3(2.5f32, 0.0f32, 0.0f32), false) is .None
+    // With triggers included: blocked.
+    let r = phy_cast_shape(w, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, v3(2.5f32, 0.0f32, 0.0f32), true)
+    if r is .Some(h) {
+        assert h.kind == 0u64 && h.body_id == 3u64
+    } else { assert false }
+}
+
+fn psc_build_demo() -> PhyWorld {
+        let w = phy_world_new()
+        assert phy_add_static(mut w, AABB3 { min: v3(2.0f32, -5.0f32, -5.0f32), max: v3(4.0f32, 5.0f32, 5.0f32) })
+        assert phy_add_body(mut w, 1u64, v3(1.0f32, 0.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+    return w
+}
+
+test "shape cast: deterministic across identical worlds" {
+    let a = psc_build_demo()
+    let b = psc_build_demo()
+    let ra = phy_cast_shape(a, v3(-1.0f32, 0.0f32, 0.0f32), 0.5f32, v3(5.0f32, 0.0f32, 0.0f32), false)
+    let rb = phy_cast_shape(b, v3(-1.0f32, 0.0f32, 0.0f32), 0.5f32, v3(5.0f32, 0.0f32, 0.0f32), false)
+    if ra is .Some(x) {
+        if rb is .Some(y) {
+            assert x.dist == y.dist && x.stop_center.x == y.stop_center.x && x.kind == y.kind && x.body_id == y.body_id && x.static_idx == y.static_idx
+        } else { assert false }
+    } else { assert false }
+}

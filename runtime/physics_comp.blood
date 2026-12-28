@@ -183,6 +183,89 @@ pub fn phy_separate_pairs(mut w: PhyWorld) {
     pub static_idx: u64
 }
 
+// -------------------------------------------------- Shape cast (R19) ---
+
+@derive(Copy) pub struct PhyCastHit {
+    /// Distance traveled before stopping (length of the actual displacement).
+    pub dist: f32
+    /// Center of the swept box at its stopping position.
+    pub stop_center: Vec3
+    /// What blocked the sweep: 0 = body, 1 = static geometry.
+    pub kind: u64
+    pub body_id: u64
+    pub static_idx: u64
+}
+
+@derive(Copy) pub struct PhyCastSrc {
+    pub kind: u64
+    pub body_id: u64
+    pub static_idx: u64
+}
+
+/// Sweep an AABB along `delta` (discrete endpoint sweep via move_resolve):
+/// returns Some(hit) when the motion is blocked - with the stopping center,
+/// the distance traveled, and the first blocking object in insertion order -
+/// or None when the box moves freely (the caller applies the full delta).
+///
+/// Limitation (documented, deterministic by design): the sweep is endpoint-
+/// based, so a delta larger than a thin obstacle can tunnel through it; game-
+/// scale per-step deltas are the intended use, matching how engines typically
+/// feed shape casts per frame.
+pub fn phy_cast_shape(w: PhyWorld, center: Vec3, half: f32, delta: Vec3, hits_triggers: bool) -> Option<PhyCastHit> {
+    let box0 = aabb3_from_center(center, half)
+    // Combined obstacle list: statics first, then bodies (insertion order).
+    let obs = Vec.new<AABB3>()
+    let srcs = Vec.new<PhyCastSrc>()
+    let s = 0u64
+    while s < w.statics.len() {
+        obs.push(w.statics[s])
+        srcs.push(PhyCastSrc { kind: 1u64, body_id: 0u64, static_idx: s })
+        s = s + 1u64
+    }
+    let b = 0u64
+    while b < w.bodies.len() {
+        let body = w.bodies[b]
+        if body.is_trigger && !hits_triggers {
+            b = b + 1u64
+            continue
+        }
+        obs.push(aabb3_from_center(body.pos, body.half))
+        srcs.push(PhyCastSrc { kind: 0u64, body_id: body.id, static_idx: 0u64 })
+        b = b + 1u64
+    }
+    let resolved = aabb3_move_resolve(box0, delta, obs)
+    // Free motion: resolved box equals the naively translated box exactly.
+    let ex_min = v3_add(box0.min, delta)
+    let ex_max = v3_add(box0.max, delta)
+    if resolved.min.x == ex_min.x && resolved.min.y == ex_min.y && resolved.min.z == ex_min.z && resolved.max.x == ex_max.x && resolved.max.y == ex_max.y && resolved.max.z == ex_max.z {
+        return .None
+    }
+    let stop_center = v3((resolved.min.x + resolved.max.x) * 0.5f32, (resolved.min.y + resolved.max.y) * 0.5f32, (resolved.min.z + resolved.max.z) * 0.5f32)
+    let dx = stop_center.x - center.x
+    let dy = stop_center.y - center.y
+    let dz = stop_center.z - center.z
+    let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+    // Identify the blocker: first source touching the stopped box (epsilon
+    // expansion accounts for exact face contact).
+    let eps_box = AABB3 { min: v3_sub(resolved.min, v3(1.0e-4f32, 1.0e-4f32, 1.0e-4f32)), max: v3_add(resolved.max, v3(1.0e-4f32, 1.0e-4f32, 1.0e-4f32)) }
+    let hit = PhyCastHit { dist: dist, stop_center: stop_center, kind: 1u64, body_id: 0u64, static_idx: 0u64 }
+    let found_blocker = false
+    let k = 0u64
+    while k < srcs.len() {
+        if aabb3_overlap(eps_box, obs[k]) {
+            hit = PhyCastHit { dist: dist, stop_center: stop_center, kind: srcs[k].kind, body_id: srcs[k].body_id, static_idx: srcs[k].static_idx }
+            found_blocker = true
+            break
+        }
+        k = k + 1u64
+    }
+    if !found_blocker {
+        // Stopped but no source touches it (degenerate): report as generic static.
+        hit = PhyCastHit { dist: dist, stop_center: stop_center, kind: 1u64, body_id: 0u64, static_idx: 0u64 }
+    }
+    return .Some(hit)
+}
+
 // --------------------------------------------------- Query extensions (R17) ---
 
 @derive(Copy) pub struct PhyOverlapHit {
