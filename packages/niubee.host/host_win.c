@@ -268,9 +268,29 @@ int nh_init(int w, int h, const char *title) {
     WGPURequestAdapterCallbackInfo ai = WGPU_REQUEST_ADAPTER_CALLBACK_INFO_INIT;
     ai.mode = WGPUCallbackMode_AllowSpontaneous;
     ai.callback = on_adapter;
-    wgpuInstanceRequestAdapter(g_ctx.instance, NULL, ai);
-    for (int i = 0; i < 1000000 && g_ctx.adapter == NULL; i++) wgpuInstanceProcessEvents(g_ctx.instance);
+    // Backend selection (see docs/评估-GPU与Vulkan双后端.md): default unchanged
+    // (wgpu picks D3D12 on Windows). NIUBEE_BACKEND=vulkan opts into the Vulkan
+    // backend compiled into the same dll; when no Vulkan adapter/driver exists
+    // we log and fall back to the default request - never hard-fail.
+    const char *be = getenv("NIUBEE_BACKEND");
+    int want_vulkan = (be != NULL && strcmp(be, "vulkan") == 0);
+    if (want_vulkan) {
+        WGPURequestAdapterOptions aopt = WGPU_REQUEST_ADAPTER_OPTIONS_INIT;
+        aopt.backendType = WGPUBackendType_Vulkan;
+        fprintf(stderr, "nh: requesting Vulkan backend (NIUBEE_BACKEND=vulkan)\n");
+        wgpuInstanceRequestAdapter(g_ctx.instance, &aopt, ai);
+        for (int i = 0; i < 1000000 && g_ctx.adapter == NULL; i++) wgpuInstanceProcessEvents(g_ctx.instance);
+        if (g_ctx.adapter == NULL) {
+            fprintf(stderr, "nh: no Vulkan adapter available; falling back to default backend\n");
+            wgpuInstanceRequestAdapter(g_ctx.instance, NULL, ai);
+            for (int i = 0; i < 1000000 && g_ctx.adapter == NULL; i++) wgpuInstanceProcessEvents(g_ctx.instance);
+        }
+    } else {
+        wgpuInstanceRequestAdapter(g_ctx.instance, NULL, ai);
+        for (int i = 0; i < 1000000 && g_ctx.adapter == NULL; i++) wgpuInstanceProcessEvents(g_ctx.instance);
+    }
     if (g_ctx.adapter == NULL) return 0;
+    fprintf(stderr, "nh: adapter backendType=%d\n", (int)g_ctx.adapter->backendType);
     WGPUDeviceDescriptor ddesc = WGPU_DEVICE_DESCRIPTOR_INIT;
     WGPURequestDeviceCallbackInfo di = WGPU_REQUEST_DEVICE_CALLBACK_INFO_INIT;
     di.mode = WGPUCallbackMode_AllowSpontaneous;
