@@ -1,0 +1,144 @@
+namespace niubee.runtime
+
+// Software 3D fallback: rasterize a Mesh into a Framebuffer with perspective
+// projection, depth testing and per-vertex Lambert lighting - the CPU path for
+// platforms without the GPU host (wasm/web builds, headless CI). Pure f32
+// math => the engine's determinism guarantee holds here too.
+//
+// v1 limitations (documented, deliberate):
+// - No back-face culling: both sides rasterize and the depth test resolves
+//   closed meshes correctly (open meshes show their interior).
+// - Affine (screen-space) interpolation of depth, uv and Lambert factor
+//   instead of perspective-correct (exact enough at demo scales); albedo is
+//   sampled per pixel like the GPU path.
+//   perspective-correct; exact enough at demo scales, cheaper and simpler.
+// - Normals stay in object space (same convention as the GPU path's shader),
+//   so rotate meshes with mesh_transform before drawing for correct shading.
+// - Caller supplies the depth buffer: a Vec<f32> of fb.w*fb.h cleared to 1.0
+//   once per frame (smaller z = nearer wins).
+
+/// Clamp a lit 0..1 channel to an RGBA byte.
+fn sw_byte(v: f32) -> u8 {
+    let b = v * 255.0f32
+    if b < 0.0f32 { 0u8 } else { if b > 255.0f32 { 255u8 } else { b.to_u8() } }
+}
+
+/// Sample the atlas at ABSOLUTE uv (0..1 across the whole atlas), unlike
+/// sample_atlas which takes a tile id plus cell-local uv.
+fn sw_atlas_rgb(atlas: [u8], aw: u64, u: f32, v: f32) -> (u8, u8, u8) {
+    let apx = (ATLAS_N * ATLAS_TILE).to_f32()
+    let px = u * apx
+    let py = v * apx
+    if px < 0.0f32 { px = 0.0f32 }
+    if py < 0.0f32 { py = 0.0f32 }
+    let ix = px.to_u64()
+    let iy = py.to_u64()
+    if ix >= aw { ix = aw - 1u64 }
+    if iy >= aw { iy = aw - 1u64 }
+    let i = (iy * aw + ix) * 4u64
+    (atlas[i], atlas[i + 1u64], atlas[i + 2u64])
+}
+
+/// Rasterize one mesh with perspective + depth + Lambert into `fb`. `vp` is
+/// the full projection*view*model matrix; `light` a normalized world direction;
+/// `ambient` the Lambert floor; `depth` the caller-owned per-pixel depth buffer
+/// (size fb.w*fb.h, pre-cleared to 1.0). Returns triangles drawn.
+pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, ambient: f32, mut depth: Vec<f32>, atlas: [u8], aw: u64) -> u64 {
+    let ln = v3_norm(light)
+    // Transform every vertex once: screen xy (pixels, y down) + ndc z.
+    let n = m.vert_n
+    let sx = Vec.new<f32>()
+    let sy = Vec.new<f32>()
+    let sz = Vec.new<f32>()
+    let vu = Vec.new<f32>()
+    let vv = Vec.new<f32>()
+    let vl = Vec.new<f32>()
+    let i = 0u64
+    while i < n {
+        let vt = m.verts[i]
+        let p = mat4_xform_ndc(vp, vt.pos)
+        sx.push((p.x * 0.5f32 + 0.5f32) * fb.w.to_f32())
+        sy.push((0.5f32 - p.y * 0.5f32) * fb.h.to_f32())
+        sz.push(p.z)
+        // Per-vertex: uv + Lambert factor. Albedo is sampled PER PIXEL below
+        // (matching the GPU path's semantics): baking color per vertex leaks
+        // atlas-cell boundary colors across whole faces, because uv_cell maps
+        // local 1.0 onto the NEXT cell's edge.
+        vu.push(vt.u)
+        vv.push(vt.v)
+        let lam = v3_dot(vt.normal, ln)
+        vl.push(if lam < 0.0f32 { 0.0f32 } else { lam })
+        i = i + 1u64
+    }
+    let drawn = 0u64
+    let t = 0u64
+    while t + 3u64 <= m.idx_n {
+        let i0 = m.idx[t].to_u64()
+        let i1 = m.idx[t + 1u64].to_u64()
+        let i2 = m.idx[t + 2u64].to_u64()
+        if i0 >= n || i1 >= n || i2 >= n {
+            t = t + 3u64
+            continue
+        }
+        let ax = sx[i0]
+        let ay = sy[i0]
+        let bx = sx[i1]
+        let by = sy[i1]
+        let cx = sx[i2]
+        let cy = sy[i2]
+        let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        // Bounding box clamped to the framebuffer (one-pixel margin).
+        let minx = if ax < bx { if ax < cx { ax } else { cx } } else { if bx < cx { bx } else { cx } }
+        let maxx = if ax > bx { if ax > cx { ax } else { cx } } else { if bx > cx { bx } else { cx } }
+        let miny = if ay < by { if ay < cy { ay } else { cy } } else { if by < cy { by } else { cy } }
+        let maxy = if ay > by { if ay > cy { ay } else { cy } } else { if by > cy { by } else { cy } }
+        let x0 = if minx < 0.0f32 { 0u64 } else { minx.to_u64() }
+        let y0 = if miny < 0.0f32 { 0u64 } else { miny.to_u64() }
+        let x1f = maxx + 1.0f32
+        let y1f = maxy + 1.0f32
+        let x1 = if x1f > fb.w.to_f32() { fb.w } else { x1f.to_u64() }
+        let y1 = if y1f > fb.h.to_f32() { fb.h } else { y1f.to_u64() }
+        let py = y0
+        while py < y1 {
+            let pxx = x0
+            while pxx < x1 {
+                let fx = pxx.to_f32() + 0.5f32
+                let fy = py.to_f32() + 0.5f32
+                let d0 = (bx - ax) * (fy - ay) - (by - ay) * (fx - ax)
+                let d1 = (cx - bx) * (fy - by) - (cy - by) * (fx - bx)
+                let d2 = (ax - cx) * (fy - cy) - (ay - cy) * (fx - cx)
+                let inside = (d0 >= 0.0f32 && d1 >= 0.0f32 && d2 >= 0.0f32) || (d0 <= 0.0f32 && d1 <= 0.0f32 && d2 <= 0.0f32)
+                if inside {
+                    let inv = 1.0f32 / area
+                    // Edge-function -> barycentric mapping: d0 = cross(b-a, p-a)
+                    // vanishes on edge ab, so it weights vertex C; likewise d1
+                    // weights A and d2 weights B. (Cyclic misassignment here was
+                    // caught by the occlusion test.)
+                    let wa = d1 * inv
+                    let wb = d2 * inv
+                    let wc = d0 * inv
+                    let z = wa * sz[i0] + wb * sz[i1] + wc * sz[i2]
+                    let di = py * fb.w + pxx
+                    if z < depth[di] {
+                        depth[di] = z
+                        let su = wa * vu[i0] + wb * vu[i1] + wc * vu[i2]
+                        let sv = wa * vv[i0] + wb * vv[i1] + wc * vv[i2]
+                        let sl = wa * vl[i0] + wb * vl[i1] + wc * vl[i2]
+                        let k = ambient + (1.0f32 - ambient) * sl
+                        let alb = sw_atlas_rgb(atlas, aw, su, sv)
+                        let pi = di * 4u64
+                        fb.px[pi] = sw_byte(alb.0.to_f32() / 255.0f32 * k)
+                        fb.px[pi + 1u64] = sw_byte(alb.1.to_f32() / 255.0f32 * k)
+                        fb.px[pi + 2u64] = sw_byte(alb.2.to_f32() / 255.0f32 * k)
+                        fb.px[pi + 3u64] = 255u8
+                    }
+                }
+                pxx = pxx + 1u64
+            }
+            py = py + 1u64
+        }
+        drawn = drawn + 1u64
+        t = t + 3u64
+    }
+    return drawn
+}

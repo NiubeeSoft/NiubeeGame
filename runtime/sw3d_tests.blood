@@ -1,0 +1,105 @@
+namespace niubee.runtime
+
+fn swpix(fb: Framebuffer, x: u64, y: u64, c: u64) -> u8 {
+    fb.px[(y * fb.w + x) * 4u64 + c]
+}
+
+test "sw3d: identity vp fills screen with exact albedo at ambient 1" {
+    let ident = Mat4 { m: [1.0f32, 0.0f32, 0.0f32, 0.0f32,
+                           0.0f32, 1.0f32, 0.0f32, 0.0f32,
+                           0.0f32, 0.0f32, 1.0f32, 0.0f32,
+                           0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    let bb = billboard_quad(v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 2.0f32, 4u64)
+    let fb = fb_new(64u64, 64u64)
+    let depth = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let atlas = synth_atlas()
+    let n = fb_draw_mesh_3d_sw(mut fb, bb, ident, v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut depth, atlas.view_of(), ATLAS_PX.to_u64())
+    assert n == 2u64 // billboard = 2 triangles
+    // Tile 4 = green (140,216,115); ambient 1 => k = 1 => exact bytes.
+    assert swpix(fb, 32u64, 32u64, 0u64) == 140u8
+    assert swpix(fb, 32u64, 32u64, 1u64) == 216u8
+    assert swpix(fb, 32u64, 32u64, 2u64) == 115u8
+    assert swpix(fb, 32u64, 32u64, 3u64) == 255u8
+    // Quad spans NDC [-1,1] => the whole framebuffer.
+    assert swpix(fb, 0u64, 0u64, 0u64) == 140u8
+    assert swpix(fb, 63u64, 63u64, 1u64) == 216u8
+}
+
+test "sw3d: depth test resolves occlusion in either draw order" {
+    let ident = Mat4 { m: [1.0f32, 0.0f32, 0.0f32, 0.0f32,
+                           0.0f32, 1.0f32, 0.0f32, 0.0f32,
+                           0.0f32, 0.0f32, 1.0f32, 0.0f32,
+                           0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    // Near quad (z=-0.5, green) vs far quad (z=+0.5, pink); smaller z wins.
+    let near = billboard_quad(v3(0.0f32, 0.0f32, -0.5f32), v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 2.0f32, 4u64)
+    let far = billboard_quad(v3(0.0f32, 0.0f32, 0.5f32), v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 2.0f32, 2u64)
+    let atlas = synth_atlas()
+    // Order 1: far then near.
+    let fb = fb_new(32u64, 32u64)
+    let d1 = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    fb_draw_mesh_3d_sw(mut fb, far, ident, v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut d1, atlas.view_of(), ATLAS_PX.to_u64())
+    fb_draw_mesh_3d_sw(mut fb, near, ident, v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut d1, atlas.view_of(), ATLAS_PX.to_u64())
+    assert swpix(fb, 16u64, 16u64, 1u64) == 216u8
+    // Order 2: near then far - depth test must still keep the near quad.
+    let fb2 = fb_new(32u64, 32u64)
+    let d2 = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    fb_draw_mesh_3d_sw(mut fb2, near, ident, v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut d2, atlas.view_of(), ATLAS_PX.to_u64())
+    fb_draw_mesh_3d_sw(mut fb2, far, ident, v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut d2, atlas.view_of(), ATLAS_PX.to_u64())
+    assert swpix(fb2, 16u64, 16u64, 1u64) == 216u8
+}
+
+test "sw3d: no back-face culling - away-facing tri draws at ambient floor" {
+    let ident = Mat4 { m: [1.0f32, 0.0f32, 0.0f32, 0.0f32,
+                           0.0f32, 1.0f32, 0.0f32, 0.0f32,
+                           0.0f32, 0.0f32, 1.0f32, 0.0f32,
+                           0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    // Single triangle whose normal points AWAY from the light; ambient 0 =>
+    // lit color collapses to black but the fragment still writes (no cull).
+    let m = mesh_new()
+    mesh_add_vert(mut m, v3(-0.8f32, -0.8f32, 0.0f32), v3(0.0f32, 0.0f32, -1.0f32), 0.0f32, 0.0f32)
+    mesh_add_vert(mut m, v3(0.8f32, -0.8f32, 0.0f32), v3(0.0f32, 0.0f32, -1.0f32), 1.0f32, 0.0f32)
+    mesh_add_vert(mut m, v3(0.0f32, 0.8f32, 0.0f32), v3(0.0f32, 0.0f32, -1.0f32), 0.5f32, 1.0f32)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 1u16)
+    mesh_add_idx(mut m, 2u16)
+    let fb = fb_new(32u64, 32u64)
+    fb_clear(mut fb, 255u8, 255u8, 255u8)
+    let depth = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    let atlas = synth_atlas()
+    let n = fb_draw_mesh_3d_sw(mut fb, m, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, mut depth, atlas.view_of(), ATLAS_PX.to_u64())
+    assert n == 1u64
+    assert swpix(fb, 16u64, 16u64, 0u64) == 0u8
+    assert swpix(fb, 16u64, 16u64, 3u64) == 255u8
+    // Outside the triangle stays white.
+    assert swpix(fb, 1u64, 1u64, 0u64) == 255u8
+}
+
+test "sw3d: renders are bit-deterministic" {
+    let ident = Mat4 { m: [1.0f32, 0.0f32, 0.0f32, 0.0f32,
+                           0.0f32, 1.0f32, 0.0f32, 0.0f32,
+                           0.0f32, 0.0f32, 1.0f32, 0.0f32,
+                           0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    let cube = mesh_cube_tile(v3(0.0f32, 0.0f32, 0.0f32), 0.7f32, 6u64)
+    let atlas = synth_atlas()
+    let fa = fb_new(48u64, 48u64)
+    let da = Vec.filled<f32>(48u64 * 48u64, 1.0f32)
+    fb_draw_mesh_3d_sw(mut fa, cube, ident, v3(0.4f32, 0.8f32, 0.4f32), 0.3f32, mut da, atlas.view_of(), ATLAS_PX.to_u64())
+    let fb2 = fb_new(48u64, 48u64)
+    let db = Vec.filled<f32>(48u64 * 48u64, 1.0f32)
+    fb_draw_mesh_3d_sw(mut fb2, cube, ident, v3(0.4f32, 0.8f32, 0.4f32), 0.3f32, mut db, atlas.view_of(), ATLAS_PX.to_u64())
+    let i = 0u64
+    while i < fa.px.len() {
+        assert fa.px[i] == fb2.px[i]
+        i = i + 1u64
+    }
+    // Something was actually drawn (not an empty frame).
+    let painted = 0u64
+    let j = 0u64
+    while j < fa.px.len() {
+        if fa.px[j + 3u64] == 255u8 && (fa.px[j] != 0u8 || fa.px[j + 1u64] != 0u8 || fa.px[j + 2u64] != 0u8) {
+            painted = painted + 1u64
+        }
+        j = j + 4u64
+    }
+    assert painted > 100u64
+}
