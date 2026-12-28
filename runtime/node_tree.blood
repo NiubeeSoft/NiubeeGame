@@ -76,6 +76,49 @@ pub fn nt_remove(mut w: NtWorld, id: u64) -> bool {
     return true
 }
 
+/// Membership test for the id list (top level so the subtree walk keeps the
+/// resolver's nesting budget free).
+fn nt_in_list(list: Vec<u64>, v: u64) -> bool {
+    let i = 0u64
+    while i < list.len() {
+        if list[i] == v { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Remove a node together with its whole subtree (round 196): Godot's
+/// remove_child semantics, where nt_remove alone refuses nodes with children.
+/// Returns the number of nodes removed (0 for unknown ids).
+pub fn nt_remove_subtree(mut w: NtWorld, id: u64) -> u64 {
+    let found = nt_find_id(w, id)
+    if found is .None { return 0u64 }
+    let removed = Vec.new<u64>()
+    removed.push(id)
+    let changed = true
+    while changed {
+        changed = false
+        let i = 0u64
+        while i < w.nodes.len() {
+            let n = w.nodes[i]
+            let par_hit = n.parent != NT_NO_PARENT && nt_in_list(removed, n.parent.to_u64())
+            if par_hit && !nt_in_list(removed, n.id) {
+                removed.push(n.id)
+                changed = true
+            }
+            i = i + 1u64
+        }
+    }
+    let kept = Vec.new<NtNode>()
+    let k = 0u64
+    while k < w.nodes.len() {
+        if !nt_in_list(removed, w.nodes[k].id) { kept.push(w.nodes[k]) }
+        k = k + 1u64
+    }
+    w.nodes = kept
+    return removed.len()
+}
+
 /// Reparent a node. Refused if the new parent is the node itself or one of its
 /// descendants (would create a cycle). NT_NO_PARENT promotes to root.
 pub fn nt_set_parent(mut w: NtWorld, id: u64, new_parent: i64) -> bool {
