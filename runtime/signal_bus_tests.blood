@@ -1,0 +1,49 @@
+namespace niubee.runtime
+
+test "signal bus: FIFO order, peek filtering, clear, cap backpressure" {
+    let bus = signal_bus_new()
+    assert signal_count(bus) == 0u64
+    let bus0 = signal_bus_new()
+    let r1 = signal_emit(mut bus0, 7u64, 1.0f32, 2.0f32, 3.0f32)
+    let r2 = signal_emit(mut bus0, 9u64, 4.0f32, 5.0f32, 6.0f32)
+    let r3 = signal_emit(mut bus0, 7u64, 7.0f32, 8.0f32, 9.0f32)
+    assert r1 && r2 && r3
+    assert signal_count(bus0) == 3u64
+    let pk = signal_peek(bus0, 7u64)
+    let ok_peek = false
+    if pk is .Some(e) {
+        ok_peek = e.a == 1.0f32
+    }
+    assert ok_peek
+    let p0 = signal_pop(mut bus0)
+    let ok0 = false
+    if p0 is .Some(e0) {
+        ok0 = e0.id == 7u64 && e0.a == 1.0f32
+    }
+    assert ok0
+    let p1 = signal_pop(mut bus0)
+    let ok1 = false
+    if p1 is .Some(e1) {
+        ok1 = e1.id == 9u64
+    }
+    assert ok1
+    let p2 = signal_pop(mut bus0)
+    let ok2 = false
+    if p2 is .Some(e2) {
+        ok2 = e2.id == 7u64 && e2.a == 7.0f32
+    }
+    assert ok2
+    let p3 = signal_pop(mut bus0)
+    assert p3 is .None
+    // Cap backpressure: fill to SIG_MAX_EVENTS then refuse.
+    let big = signal_bus_new()
+    let i = 0u64
+    while i < SIG_MAX_EVENTS {
+        let ok_emit = signal_emit(mut big, i, 0.0f32, 0.0f32, 0.0f32)
+        assert ok_emit
+        i = i + 1u64
+    }
+    assert !signal_emit(mut big, 999u64, 0.0f32, 0.0f32, 0.0f32)
+    let cleared = signal_clear(mut big)
+    assert signal_count(cleared) == 0u64
+}

@@ -1,0 +1,66 @@
+namespace niubee.runtime
+
+// Signal bus (Godot-benchmarked W1): Godot's Signals are the observer backbone
+// of every engine scene. Niubee keeps determinism by making signals a fixed-
+// capacity FIFO event queue per world: emitters append typed events, systems
+// drain and dispatch by id in deterministic order. No closures, no allocation,
+// replay-safe.
+
+pub const SIG_MAX_EVENTS: u64 = 256u64
+
+@derive(Copy) pub struct SignalEvent {
+    pub id: u64
+    pub a: f32
+    pub b: f32
+    pub c: f32
+}
+
+@derive(Copy) pub struct SignalBus {
+    pub n: u64
+    pub ev: [SignalEvent; 256]
+}
+
+pub fn signal_bus_new() -> SignalBus {
+    SignalBus { n: 0u64, ev: [SignalEvent { id: 0u64, a: 0.0f32, b: 0.0f32, c: 0.0f32 }; 256] }
+}
+
+/// Append one event; false when the queue is full (emitter decides policy -
+/// deterministic backpressure instead of silent drops).
+pub fn signal_emit(mut bus: SignalBus, id: u64, a: f32, b: f32, c: f32) -> bool {
+    if bus.n >= SIG_MAX_EVENTS { return false }
+    bus.ev[bus.n] = SignalEvent { id: id, a: a, b: b, c: c }
+    bus.n = bus.n + 1u64
+    return true
+}
+
+pub fn signal_count(bus: SignalBus) -> u64 {
+    return bus.n
+}
+
+/// Pop the oldest event (FIFO); None when empty.
+pub fn signal_pop(mut bus: SignalBus) -> Option<SignalEvent> {
+    if bus.n == 0u64 { return .None }
+    let first = bus.ev[0]
+    let i = 0u64
+    while i + 1u64 < bus.n {
+        bus.ev[i] = bus.ev[i + 1u64]
+        i = i + 1u64
+    }
+    bus.n = bus.n - 1u64
+    return .Some(first)
+}
+
+/// First event matching id without consuming (peek for interest filtering).
+pub fn signal_peek(bus: SignalBus, id: u64) -> Option<SignalEvent> {
+    let i = 0u64
+    while i < bus.n {
+        if bus.ev[i].id == id { return .Some(bus.ev[i]) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+pub fn signal_clear(mut bus: SignalBus) -> SignalBus {
+    bus.n = 0u64
+    return bus
+}

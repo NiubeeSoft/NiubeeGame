@@ -1,0 +1,44 @@
+namespace niubee.runtime
+
+fn tfclose(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+test "transform: basis_from_quat rotates like quat_rotate" {
+    let q = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.6f32)
+    let b = basis_from_quat(q)
+    let v = v3(0.4f32, -0.7f32, 0.9f32)
+    let r1 = quat_rotate(q, v)
+    let r2 = basis_xform(b, v)
+    assert tfclose(r1.x, r2.x, 1.0e-5)
+    assert tfclose(r1.y, r2.y, 1.0e-5)
+    assert tfclose(r1.z, r2.z, 1.0e-5)
+}
+
+test "transform: composition matches sequential application" {
+    let ta = transform_from_trs(v3(1.0f32, 2.0f32, 3.0f32), quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.5f32))
+    let tb = transform_from_trs(v3(-2.0f32, 0.5f32, 1.0f32), quat_from_axis_angle(v3(1.0f32, 0.0f32, 0.0f32), 0.8f32))
+    let p = v3(0.3f32, 0.6f32, -0.9f32)
+    let composed = transform_xform_point(transform_mul(ta, tb), p)
+    let sequential = transform_xform_point(ta, transform_xform_point(tb, p))
+    assert tfclose(composed.x, sequential.x, 1.0e-5)
+    assert tfclose(composed.y, sequential.y, 1.0e-5)
+    assert tfclose(composed.z, sequential.z, 1.0e-5)
+}
+
+test "transform: inverse undoes transform; to_mat4 agrees with xform" {
+    let t = transform_from_trs(v3(4.0f32, -1.0f32, 2.0f32), quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 1.1f32))
+    let p = v3(0.7f32, 0.2f32, -0.5f32)
+    let back = transform_xform_point(transform_inverse(t), transform_xform_point(t, p))
+    assert tfclose(back.x, p.x, 1.0e-5)
+    assert tfclose(back.y, p.y, 1.0e-5)
+    assert tfclose(back.z, p.z, 1.0e-5)
+    let m = transform_to_mat4(t)
+    let r1 = transform_xform_point(t, p)
+    let r2 = mat4_xform_affine(m, p)
+    assert tfclose(r1.x, r2.x, 1.0e-5)
+    assert tfclose(r1.z, r2.z, 1.0e-5)
+    // Orthonormal basis determinant is +1.
+    assert tfclose(basis_determinant(t.basis), 1.0f32, 1.0e-5)
+}

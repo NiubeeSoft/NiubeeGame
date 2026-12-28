@@ -10,11 +10,13 @@
 | 主流引擎概念 | Niubee 对应 | 状态 |
 |---|---|---|
 | GameObject / Entity + Components | `ecs.World` + Ent/Body 数组（结构化组件） | 已有 |
-| Transform（position/rotation/scale） | `Vec3` + `Mat4`/`Quat`（W1 补齐 Quat） | W1 部分 |
+| Transform（position/rotation/scale） | `Transform3D`/`Basis`（transform.blood，Godot 对标）+ `Vec3`/`Mat4`/`Quat` | W1 已有 |
 | MonoBehaviour 生命周期（Awake/Start/Update/FixedUpdate） | `step_tick` 固定步长 + 渲染帧循环；W2 引入组件 trait 生命周期 | W2 |
 | Time.deltaTime / timeScale / time | `TimeState` + `time_advance`（W1） | W1 |
 | Input.GetAxis / GetButton / 动作映射 | `InputSource` + `input_axis/input_button/input_edges`（W1） | W1 |
 | Quaternion / Slerp / 旋转组合 | `quaternion.blood`（W1） | W1 |
+| Signals（观察者/事件总线） | `signal_bus.blood`：定容 FIFO 事件队列，确定性派发（无闭包、可回放） | W1 已有 |
+| Node 树 / SceneTree | `ecs.World` 扁平实体 + 父子关系待 W2/W3 随组件生命周期引入 | W2+ |
 | Raycast / RaycastHit | `ray3_aabb/ray3_mesh`（collide3d） | 已有 |
 | Rigidbody / Collider / Trigger | W4：物理组件化（move_resolve 已具备解算原语） | W4 |
 | Scene / Prefab 序列化 | `scene.blood` Scene↔World + JSON | 已有 |
@@ -51,3 +53,34 @@
 - `TimeState`：`time_new(fixed_dt)/time_advance(st, real_dt) -> ticks`；字段 `elapsed/real_elapsed/scale/fixed_dt/acc/tick`。
 - `InputSource{keys,btns,pad_axes,pad_btns,mdx,mdy}` + 动作常量 `ACT_*`/`AX_*` +
   `input_button/action/src`、`input_axis/action/src`、`input_edges_update/pressed/released`、`input_deadzone`。
+
+## 5. Godot 对标（benchmark: godotengine/godot + godot-docs）
+
+目标：**实现/扩展/超越** Godot 面向开发者的接口面，同时保持 Niubee 的确定性内核优势。
+
+### 已交付（Round 1）
+
+- **Transform3D / Basis**（`runtime/transform.blood`）：Godot 节点变换原语的对标实现——
+  `basis_identity/from_quat/xform/mul/transpose/determinant`、`transform_identity/from_trs/
+  xform_point/xform_dir/mul/inverse/to_mat4`。矩阵约定与 math3d 一致（列主序，列 = 轴像），
+  与 `quat_rotate`/`mat4_xform_affine` 数值等价（单测锁定）。
+- **SignalBus**（`runtime/signal_bus.blood`）：Godot Signals 的确定性等价物——定容（256）
+  FIFO 事件队列，`emit/peek/pop/clear/count`；发射器追加、系统按 id 顺序排空。无闭包、
+  无分配、满时拒绝发射（背压显式化），回放安全。
+
+### 后续路线（对齐 Godot 概念，逐轮推进）
+
+| Godot 概念 | Niubee 落点 | 阶段 |
+|---|---|---|
+| `_process` / `_physics_process` / `_ready` | 组件 trait 生命周期挂在 step_tick 上 | W2 |
+| Node 树 / 父子继承变换 | World 内父实体索引 + 世界变换累积 | W2/W3 |
+| Scene / PackedScene | scene.blood JSON 升级（嵌套组件、引用解析） | W3 |
+| RigidBody / CollisionShape / Area | move_resolve + collide3d 组件化 | W4 |
+| Camera3D / Light3D / MeshInstance3D | 宿主渲染符号绑定（nh_draw_*） | W5 |
+| Groups / call_deferred / Timer / Tween | 世界级辅助设施 | W5+ |
+
+### 超越点（差异化）
+
+- 信号是**确定性队列**而非任意回调：原生==WASM 字节一致、回放可复现，Godot 做不到；
+- 全部 API 纯函数 + 单测/性质测试覆盖，数学模块有结合律/归一化/端点断言；
+- 固定步长内核天然支持暂停/倍速/回退（TimeState.scale），无需引擎级特权。

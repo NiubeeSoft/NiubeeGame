@@ -1,0 +1,102 @@
+namespace niubee.runtime
+
+// Transform3D / Basis math (Godot-benchmarked W1): the node transform primitive
+// every mainstream engine exposes (Godot Transform3D = Basis + origin). Basis
+// stores the images of the three axes (matrix COLUMNS in math3d's column-major
+// Mat4 convention); orthonormal bases invert by transpose.
+
+@derive(Copy) pub struct Basis {
+    pub x: Vec3
+    pub y: Vec3
+    pub z: Vec3
+}
+
+@derive(Copy) pub struct Transform3D {
+    pub basis: Basis
+    pub origin: Vec3
+}
+
+pub fn basis_identity() -> Basis {
+    Basis { x: v3(1.0f32, 0.0f32, 0.0f32), y: v3(0.0f32, 1.0f32, 0.0f32), z: v3(0.0f32, 0.0f32, 1.0f32) }
+}
+
+/// Basis from a unit quaternion via the rotation matrix's linear part.
+pub fn basis_from_quat(q: Quat) -> Basis {
+    let m = quat_to_mat4(q)
+    // Column-major storage: column j (m[j*4 .. j*4+2]) holds the image of axis j.
+    Basis {
+        x: v3(m.m[0], m.m[1], m.m[2]),
+        y: v3(m.m[4], m.m[5], m.m[6]),
+        z: v3(m.m[8], m.m[9], m.m[10]),
+    }
+}
+
+/// Rotate a vector by the basis: v' = v.x*b.x + v.y*b.y + v.z*b.z (M*v with
+/// the basis vectors as columns).
+pub fn basis_xform(b: Basis, v: Vec3) -> Vec3 {
+    v3_add(v3_add(v3_scale(b.x, v.x), v3_scale(b.y, v.y)), v3_scale(b.z, v.z))
+}
+
+/// Composition: apply b first, then a. Product columns are a applied to b's
+/// columns: result.col_i = a(b.col_i).
+pub fn basis_mul(a: Basis, b: Basis) -> Basis {
+    Basis {
+        x: v3_add(v3_add(v3_scale(a.x, b.x.x), v3_scale(a.y, b.x.y)), v3_scale(a.z, b.x.z)),
+        y: v3_add(v3_add(v3_scale(a.x, b.y.x), v3_scale(a.y, b.y.y)), v3_scale(a.z, b.y.z)),
+        z: v3_add(v3_add(v3_scale(a.x, b.z.x), v3_scale(a.y, b.z.y)), v3_scale(a.z, b.z.z)),
+    }
+}
+
+/// Inverse of an orthonormal basis = transpose.
+pub fn basis_transpose(b: Basis) -> Basis {
+    Basis {
+        x: v3(b.x.x, b.y.x, b.z.x),
+        y: v3(b.x.y, b.y.y, b.z.y),
+        z: v3(b.x.z, b.y.z, b.z.z),
+    }
+}
+
+pub fn basis_determinant(b: Basis) -> f32 {
+    b.x.x * (b.y.y * b.z.z - b.z.y * b.y.z) - b.y.x * (b.x.y * b.z.z - b.z.y * b.x.z) + b.z.x * (b.x.y * b.y.z - b.y.y * b.x.z)
+}
+
+pub fn transform_identity() -> Transform3D {
+    Transform3D { basis: basis_identity(), origin: v3(0.0f32, 0.0f32, 0.0f32) }
+}
+
+pub fn transform_from_trs(pos: Vec3, q: Quat) -> Transform3D {
+    Transform3D { basis: basis_from_quat(q), origin: pos }
+}
+
+pub fn transform_xform_point(t: Transform3D, p: Vec3) -> Vec3 {
+    v3_add(basis_xform(t.basis, p), t.origin)
+}
+
+pub fn transform_xform_dir(t: Transform3D, d: Vec3) -> Vec3 {
+    basis_xform(t.basis, d)
+}
+
+/// Composition: apply b first, then a (matches matrix semantics).
+pub fn transform_mul(a: Transform3D, b: Transform3D) -> Transform3D {
+    Transform3D {
+        basis: basis_mul(a.basis, b.basis),
+        origin: transform_xform_point(a, b.origin),
+    }
+}
+
+/// Inverse of a rigid (orthonormal) transform.
+pub fn transform_inverse(t: Transform3D) -> Transform3D {
+    let ib = basis_transpose(t.basis)
+    Transform3D { basis: ib, origin: v3_scale(basis_xform(ib, t.origin), -1.0f32) }
+}
+
+pub fn transform_to_mat4(t: Transform3D) -> Mat4 {
+    let b = t.basis
+    // Column-major: column j holds the image of axis j, last column the origin.
+    Mat4 {
+        m: [b.x.x, b.x.y, b.x.z, 0.0f32,
+            b.y.x, b.y.y, b.y.z, 0.0f32,
+            b.z.x, b.z.y, b.z.z, 0.0f32,
+            t.origin.x, t.origin.y, t.origin.z, 1.0f32],
+    }
+}
