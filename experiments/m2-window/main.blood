@@ -472,6 +472,47 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } 
         dbg("niubee_bench: fixed-step ticks/sec = ${tps}")
         return 0u8
     }
+    // Component-library throughput benchmark (round 37): proves the new
+    // deterministic layers do not sacrifice performance. NIUBEE_COMP_BENCH=1.
+    if std.sys.Env.var("NIUBEE_COMP_BENCH") is .Some(_) {
+        let doc = niubee.runtime.si_doc_new()
+        doc.statics.push(niubee.runtime.SiStatic { cx: 0.0f32, cy: -5.0f32, cz: 0.0f32, half: 5.0f32 })
+        let croot = niubee.runtime.SiNode { name: "root", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: niubee.runtime.LC_F_ALL, mesh: -1i64 }
+        doc.nodes.push(croot)
+        let ccrate = niubee.runtime.SiNode { name: "crate", parent: "root", px: 1.0f32, py: 4.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: true, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+        doc.nodes.push(ccrate)
+        let cmeshes = Vec.new<niubee.runtime.Mesh>()
+        let ce0 = niubee.runtime.si_instantiate(doc, cmeshes, niubee.runtime.TICK_DT)
+        let frames = 2000u64
+        let t0 = std.perf.now_ns()
+        if ce0 is .Some(e) {
+            let eng = e
+            let fi = 0u64
+            while fi < frames {
+                let _r = niubee.runtime.me_frame(mut eng, niubee.runtime.TICK_DT)
+                fi = fi + 1u64
+            }
+        }
+        let t1 = std.perf.now_ns()
+        let efps = frames * 1_000_000_000u64 / (t1 - t0)
+        // Query throughput: ray casts + overlap queries over a small world.
+        let qw = niubee.runtime.phy_world_new()
+        let _qs = niubee.runtime.phy_add_static(mut qw, niubee.runtime.AABB3 { min: niubee.runtime.v3(-2.0f32, 0.0f32, -2.0f32), max: niubee.runtime.v3(2.0f32, 0.5f32, 2.0f32) })
+        let _qb = niubee.runtime.phy_add_body(mut qw, 1u64, niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32), 0.5f32, 0.0f32, false)
+        let qn = 20000u64
+        let t2 = std.perf.now_ns()
+        let qi = 0u64
+        while qi < qn {
+            let _h = niubee.runtime.phy_ray_cast(qw, niubee.runtime.v3(0.0f32, 5.0f32, 0.0f32), niubee.runtime.v3(0.0f32, -1.0f32, 0.0f32), 50.0f32, false)
+            let _o = niubee.runtime.phy_query_overlap(qw, niubee.runtime.v3(0.0f32, 0.5f32, 0.0f32), 2.0f32, false)
+            qi = qi + 1u64
+        }
+        let t3 = std.perf.now_ns()
+        let qps = qn * 2u64 * 1_000_000_000u64 / (t3 - t2)
+        dbg("niubee_comp_bench: engine_fps=${efps} queries_per_sec=${qps}\n")
+        return 0u8
+    }
+
     // Headless builder benchmark: vertex-path vs instance-path CPU cost.
     if std.sys.Env.var("NIUBEE_INST_BENCH") is .Some(_) {
         let w = setup_world()

@@ -219,6 +219,22 @@ jobs:
           inst=$(NIUBEE_INST_BENCH=1 ./m2-bench 2>&1 | grep -oE 'inst=[0-9]+' | grep -oE '[0-9]+' | head -1)
           echo "inst ns/frame: $inst"
           if [ -z "$inst" ] || [ "$inst" -gt 12000 ]; then echo "::error::inst build regression ($inst > 12000)"; fail=1; fi
+          # Component-library throughput (round 37): the deterministic layers
+          # must not sacrifice performance. Local mac reference ~1.7-2.2M
+          # engine fps and ~12-16M queries/sec; ubuntu runners are slower and
+          # vary, so these floors are a coarse catastrophic-regression backstop.
+          comp_fps=0
+          comp_qps=0
+          for _ in 1 2 3; do
+            line=$(NIUBEE_COMP_BENCH=1 ./m2-bench 2>&1 | grep -oE 'engine_fps=[0-9]+ queries_per_sec=[0-9]+' | head -1)
+            f=$(echo "$line" | grep -oE 'engine_fps=[0-9]+' | grep -oE '[0-9]+')
+            q=$(echo "$line" | grep -oE 'queries_per_sec=[0-9]+' | grep -oE '[0-9]+')
+            if [ -n "$f" ] && [ "$f" -gt "$comp_fps" ]; then comp_fps=$f; fi
+            if [ -n "$q" ] && [ "$q" -gt "$comp_qps" ]; then comp_qps=$q; fi
+          done
+          echo "comp bench best-of-3: engine_fps=$comp_fps queries_per_sec=$comp_qps"
+          if [ -z "$comp_fps" ] || [ "$comp_fps" -lt 100000 ]; then echo "::error::component engine throughput regression ($comp_fps < 100000)"; fail=1; fi
+          if [ -z "$comp_qps" ] || [ "$comp_qps" -lt 500000 ]; then echo "::error::component query throughput regression ($comp_qps < 500000)"; fail=1; fi
           exit $fail
 
   build-win:
