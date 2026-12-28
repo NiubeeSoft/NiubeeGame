@@ -27,6 +27,12 @@ pub const PHY_MAX_STATICS: u64 = 128u64
     pub grounded: bool
     /// Area3D equivalent: overlaps are reported but never resolved.
     pub is_trigger: bool
+    /// Sleep state (old round 214): a grounded body with negligible velocity
+    /// for several steps falls asleep and skips integration until an external
+    /// impulse wakes it - Godot rigid-body sleep parity.
+    pub sleeping: bool = false
+    /// Consecutive quiet grounded steps counted toward sleep (old round 214).
+    pub sleep_ticks: u64 = 0
 }
 
 @derive(Copy) pub struct PhyHit {
@@ -73,6 +79,17 @@ pub fn phy_step(mut w: PhyWorld, dt: f32, gravity: Vec3) {
     let i = 0u64
     while i < n {
         let b = w.bodies[i]
+        // Sleeping bodies skip integration until an impulse wakes them.
+        if b.sleeping {
+            let sv = std.f32.abs(b.vel.x) + std.f32.abs(b.vel.y) + std.f32.abs(b.vel.z)
+            if sv > 0.05f32 {
+                b.sleeping = false
+                b.sleep_ticks = 0u64
+            } else {
+                i = i + 1u64
+                continue
+            }
+        }
         b.grounded = false
         // Semi-implicit Euler: velocity first, then position from new velocity.
         b.vel.x = b.vel.x + gravity.x * b.gravity_scale * dt
@@ -107,6 +124,20 @@ pub fn phy_step(mut w: PhyWorld, dt: f32, gravity: Vec3) {
             }
         } else {
             b.pos = v3_add(b.pos, delta)
+        }
+        // Sleep bookkeeping (old round 214): eight quiet grounded steps put a
+        // body to sleep; any motion resets the counter.
+        if b.grounded {
+            let sv = std.f32.abs(b.vel.x) + std.f32.abs(b.vel.y) + std.f32.abs(b.vel.z)
+            if sv < 0.05f32 {
+                let t = b.sleep_ticks + 1u64
+                b.sleep_ticks = t
+                if t >= 8u64 { b.sleeping = true }
+            } else {
+                b.sleep_ticks = 0u64
+            }
+        } else {
+            b.sleep_ticks = 0u64
         }
         w.bodies[i] = b
         i = i + 1u64
