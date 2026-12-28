@@ -295,3 +295,95 @@ pub fn fb_draw_tilemap(mut fb: Framebuffer, tm: Tilemap, ox: f32, oy: f32, atlas
         ty = ty + 1u64
     }
 }
+
+/// Isometric tile constants: classic 2:1 diamond footprint.
+pub const ISO_TILE_W: f32 = 32.0f32
+pub const ISO_TILE_H: f32 = 16.0f32
+
+/// Draw a tilemap in isometric projection: each solid tile becomes a 2:1
+/// diamond (L1-norm mask) sampled from the atlas at its id. (ox, oy) is the
+/// screen position of tile (0,0)'s CENTER, so scrolling animates it. Visible
+/// tile range comes from inverse-transforming the four screen corners (the
+/// transform is linear, so corner min/max is the exact axis-aligned bound).
+/// v1 limitation (documented): flat top faces only - no extruded sides, no
+/// depth ordering needed because flat diamonds never overlap.
+pub fn fb_draw_tilemap_iso(mut fb: Framebuffer, tm: Tilemap, ox: f32, oy: f32, atlas: [u8], aw: u64) {
+    let hw = ISO_TILE_W * 0.5f32
+    let hh = ISO_TILE_H * 0.5f32
+    let max_id = ATLAS_N * ATLAS_N
+    // Inverse iso: u = (X-ox)/hw, v = (Y-oy)/hh; tx = (u+v)/2, ty = (v-u)/2.
+    let cw = fb.w.to_f32()
+    let ch = fb.h.to_f32()
+    let u0 = (0.0f32 - ox) / hw
+    let v0 = (0.0f32 - oy) / hh
+    let u1 = (cw - ox) / hw
+    let v1 = (ch - oy) / hh
+    let ts: [[f32; 2]; 4] = [
+        [(u0 + v0) * 0.5f32, (v0 - u0) * 0.5f32],
+        [(u1 + v0) * 0.5f32, (v0 - u1) * 0.5f32],
+        [(u0 + v1) * 0.5f32, (v1 - u0) * 0.5f32],
+        [(u1 + v1) * 0.5f32, (v1 - u1) * 0.5f32],
+    ]
+    let tx0f = ts[0][0]
+    let tx1f = ts[0][0]
+    let ty0f = ts[0][1]
+    let ty1f = ts[0][1]
+    let i = 1u64
+    while i < 4u64 {
+        let a = ts[i][0]
+        let b = ts[i][1]
+        // min/max via comparisons (no float->int until bounds settled)
+        tx0f = if a < tx0f { a } else { tx0f }
+        tx1f = if a > tx1f { a } else { tx1f }
+        ty0f = if b < ty0f { b } else { ty0f }
+        ty1f = if b > ty1f { b } else { ty1f }
+        i = i + 1u64
+    }
+    let tx0 = if tx0f < 0.0f32 { 0u64 } else { tx0f.to_u64() }
+    let ty0 = if ty0f < 0.0f32 { 0u64 } else { ty0f.to_u64() }
+    let mut_tx1 = if tx1f < 0.0f32 { 0u64 } else { tx1f.to_u64() + 2u64 }
+    let mut_ty1 = if ty1f < 0.0f32 { 0u64 } else { ty1f.to_u64() + 2u64 }
+    let ty = ty0
+    while ty < mut_ty1 {
+        if ty >= tm.h { break }
+        let tx = tx0
+        while tx < mut_tx1 {
+            if tx >= tm.w { break }
+            let id = tilemap_get(tm, tx, ty)
+            if id == 0u8 || id.to_u64() >= max_id {
+                tx = tx + 1u64
+                continue
+            }
+            let cx = (tx.to_f32() - ty.to_f32()) * hw + ox
+            let cy = (tx.to_f32() + ty.to_f32()) * hh + oy
+            let py0 = if cy - hh < 0.0f32 { 0i64 } else { (cy - hh).to_i64() }
+            let px0 = if cx - hw < 0.0f32 { 0i64 } else { (cx - hw).to_i64() }
+            let py1 = if cy + hh > ch { fb.h.to_i64() - 1i64 } else { (cy + hh).to_i64() }
+            let px1 = if cx + hw > cw { fb.w.to_i64() - 1i64 } else { (cx + hw).to_i64() }
+            let py = py0
+            while py <= py1 {
+                let pxx = px0
+                while pxx <= px1 {
+                    let dx = (pxx.to_f32() + 0.5f32 - cx) / hw
+                    let dy = (py.to_f32() + 0.5f32 - cy) / hh
+                    let adx = if dx < 0.0f32 { -dx } else { dx }
+                    let ady = if dy < 0.0f32 { -dy } else { dy }
+                    if adx + ady <= 1.0f32 {
+                        let su = (dx + 1.0f32) * 0.5f32
+                        let sv = (dy + 1.0f32) * 0.5f32
+                        let c = sample_atlas(atlas, aw, id.to_u64(), su, sv)
+                        let idx = (py.to_u64() * fb.w + pxx.to_u64()) * 4u64
+                        fb.px[idx] = c.0
+                        fb.px[idx + 1u64] = c.1
+                        fb.px[idx + 2u64] = c.2
+                        fb.px[idx + 3u64] = 255u8
+                    }
+                    pxx = pxx + 1i64
+                }
+                py = py + 1i64
+            }
+            tx = tx + 1u64
+        }
+        ty = ty + 1u64
+    }
+}

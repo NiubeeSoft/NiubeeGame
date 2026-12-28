@@ -235,3 +235,62 @@ test "render: fb_draw_tilemap skips invalid ids and is deterministic" {
     }
     assert same
 }
+
+fn fbpix(fb: Framebuffer, x: u64, y: u64, c: u64) -> u8 {
+    fb.px[(y * fb.w + x) * 4u64 + c]
+}
+
+test "tilemap-iso: diamond placement at known centers" {
+    let tm = tilemap_new(8u64, 8u64)
+    tilemap_set(mut tm, 0u64, 0u64, 3u8)
+    tilemap_set(mut tm, 1u64, 0u64, 3u8)
+    let fb = fb_new(200u64, 120u64)
+    let atlas = synth_atlas()
+    fb_draw_tilemap_iso(mut fb, tm, 100.0f32, 60.0f32, atlas.view_of(), ATLAS_PX.to_u64())
+    // Tile (0,0) center at (100,60): painted. Tile (1,0) center at (116,68): painted.
+    assert fbpix(fb, 100u64, 60u64, 2u64) > 200u8
+    assert fbpix(fb, 116u64, 68u64, 2u64) > 200u8
+    // Outside both diamonds (e.g. (100,80)) untouched background.
+    assert fbpix(fb, 100u64, 80u64, 0u64) == 0u8
+    assert fbpix(fb, 100u64, 80u64, 1u64) == 0u8
+    assert fbpix(fb, 100u64, 80u64, 2u64) == 0u8
+}
+
+test "tilemap-iso: camera offset shifts and far tiles cull" {
+    let tm = tilemap_new(4u64, 4u64)
+    let x = 0u64
+    while x < 4u64 {
+        tilemap_set(mut tm, x, 0u64, 4u8)
+        x = x + 1u64
+    }
+    let atlas = synth_atlas()
+    let fb1 = fb_new(120u64, 80u64)
+    fb_draw_tilemap_iso(mut fb1, tm, 60.0f32, 20.0f32, atlas.view_of(), ATLAS_PX.to_u64())
+    let fb2 = fb_new(120u64, 80u64)
+    fb_draw_tilemap_iso(mut fb2, tm, 60.0f32 + 32.0f32, 20.0f32, atlas.view_of(), ATLAS_PX.to_u64())
+    // Shifting ox by one tile width moves tile (0,0)'s diamond right by 32px:
+    // pixel (60,20) painted in fb1, empty in fb2; (92,20) vice versa.
+    assert fbpix(fb1, 60u64, 20u64, 1u64) > 150u8
+    assert fbpix(fb2, 60u64, 20u64, 1u64) == 0u8
+    assert fbpix(fb2, 92u64, 20u64, 1u64) > 150u8
+}
+
+test "tilemap-iso: invalid ids skipped and render deterministic" {
+    let tm = tilemap_new(6u64, 6u64)
+    tilemap_set(mut tm, 2u64, 2u64, 3u8)
+    tilemap_set(mut tm, 3u64, 3u64, 99u8)
+    let atlas = synth_atlas()
+    let fa = fb_new(160u64, 100u64)
+    fb_draw_tilemap_iso(mut fa, tm, 80.0f32, 50.0f32, atlas.view_of(), ATLAS_PX.to_u64())
+    let fb2 = fb_new(160u64, 100u64)
+    fb_draw_tilemap_iso(mut fb2, tm, 80.0f32, 50.0f32, atlas.view_of(), ATLAS_PX.to_u64())
+    let i = 0u64
+    while i < fa.px.len() {
+        assert fa.px[i] == fb2.px[i]
+        i = i + 1u64
+    }
+    // Valid id 3 paints at tile (2,2)'s diamond center ((2-2)*16+80, (2+2)*8+50);
+    // invalid id 99 (>= ATLAS_N*ATLAS_N) leaves the background untouched.
+    assert fbpix(fa, 80u64, 82u64, 2u64) > 0u8
+    assert fbpix(fa, 80u64, 98u64, 2u64) == 0u8
+}
