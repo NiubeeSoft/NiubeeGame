@@ -320,3 +320,38 @@ test "ui render: clip-text off lets glyphs overflow the label rect" {
     let (r2, _, _) = uir_at_w(b2, 64u64, 23u64, 2u64)
     assert r2 == 255u8
 }
+
+test "ui render: font size scales glyph pixels" {
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 40.0f32, bottom: 20.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Button")
+    ui_set_label(mut w, 2u64, "A".clone())
+    ui_layout(mut w)
+    let t = uit_new()
+    let rec = UiThemeRec { type_name: "Button", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: 32.0f32, padding: 2.0f32 }
+    assert uit_set(mut t, rec)
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb, w, t, 2u64, false, false)
+    let buf = uir_buf(fb)
+    // Scale 2: label origin (2,2); this font's 'A' row0 is .#. (single middle
+    // column), so the first 2x2 block sits at x=4..5, y=2..3; column 0
+    // (x=2..3) stays clear. Probe-dumped pattern confirmed before fixing.
+    let (r1, _, _) = uir_at_w(buf, 64u64, 4u64, 2u64)
+    assert r1 == 255u8
+    // Row1 (#.#) lights columns 0 and 2: the column-2 block spans x=6..7,
+    // y=4..5 at scale 2.
+    let (r1b, _, _) = uir_at_w(buf, 64u64, 7u64, 4u64)
+    assert r1b == 255u8
+    let (r0, _, _) = uir_at_w(buf, 64u64, 2u64, 2u64)
+    assert r0 == 0u8
+    // Row1 (#..) lights column 0 only: x=2..3, y=4..5.
+    let (r2, _, _) = uir_at_w(buf, 64u64, 2u64, 4u64)
+    assert r2 == 255u8
+    // Legacy scale 1 would light (3,2) instead of (4,2); confirm it is dark
+    // here because column 0 is clear at scale 2.
+    let (r3, _, _) = uir_at_w(buf, 64u64, 3u64, 2u64)
+    assert r3 == 0u8
+}

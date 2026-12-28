@@ -21,6 +21,26 @@ fn uir_chan(f: f32) -> u8 {
 /// State-aware draw (round 59): hover tint and focus outline come from the
 /// themed record via uit_look_state; focused controls with an outline config
 /// get a 2px border in the focus color, everything else draws as before.
+/// Paint one scaled glyph pixel block (round 131 helper): sc x sc pixels at
+/// (px0, py0), honoring the clip-text window. Top level so the resolver's
+/// nesting budget stays free for the renderer loops.
+fn uir_glyph_block(mut fb: Framebuffer, px0: u64, py0: u64, sc: u64, cl: u64, cx0: f32, cx1: f32, ty: f32, by: f32, fr: u8, fgc: u8, fbc: u8) {
+    let sy = 0u64
+    while sy < sc {
+        let sx = 0u64
+        while sx < sc {
+            let px = px0 + sx
+            let py = py0 + sy
+            let in_lr = if cl == 0u64 { true } else { (px.to_f32() >= cx0) && (px.to_f32() < cx1) && (py.to_f32() >= ty) && (py.to_f32() < by) }
+            if in_lr && px < fb.w && py < fb.h {
+                fb_set_pixel(mut fb, px, py, fr, fgc, fbc)
+            }
+            sx = sx + 1u64
+        }
+        sy = sy + 1u64
+    }
+}
+
 pub fn ui_render_draw_state(mut fb: Framebuffer, w: UiWorld, t: UiTheme, id: u64, hovered: bool, focused: bool) -> bool {
     return ui_render_draw_state_p(mut fb, w, t, id, hovered, focused, false)
 }
@@ -84,15 +104,20 @@ pub fn ui_render_draw_state_p(mut fb: Framebuffer, w: UiWorld, t: UiTheme, id: u
         let raw = w.labels[idx]
         let al = 0u64
         if idx < w.aligns.len() { al = w.aligns[idx] }
-        let lr = uitext_label_rect_a(c.rect, look.padding, raw, 1u64, al)
+        // Text scale (round 131): theme font_size drives glyph scale in whole
+        // multiples of the 16px base, clamped 1..4; 16 keeps legacy rendering.
+        let sc_raw = (look.font_size / 16.0f32).to_u64()
+        let sc = if sc_raw < 1u64 { 1u64 } else { if sc_raw > 4u64 { 4u64 } else { sc_raw } }
+        let pitch = (UITEXT_CELL_H + 1u64) * sc
+        let lr = uitext_label_rect_a(c.rect, look.padding, raw, sc, al)
         // Wrap decision (round 107): when the single-line width exceeds the
         // label rect and the greedy splitter produces multiple lines, draw one
         // line per span at the fixed pitch; otherwise the legacy single band.
-        let twf = uitext_width(raw, 1u64).to_f32()
-        let ends = uitext_wrap_ends(raw, 1u64, lr.w.to_u64())
+        let twf = uitext_width(raw, sc).to_f32()
+        let ends = uitext_wrap_ends(raw, sc, lr.w.to_u64())
         let nlines = 1u64
         if twf > lr.w && ends.len() > 1u64 { nlines = ends.len() }
-        let band_h = nlines.to_f32() * UITEXT_LINE_PITCH.to_f32()
+        let band_h = nlines.to_f32() * pitch.to_f32()
         // Vertical alignment (round 109) positions the whole band; top keeps
         // the legacy label-rect origin bit-for-bit.
         let va = 0u64
@@ -113,9 +138,9 @@ pub fn ui_render_draw_state_p(mut fb: Framebuffer, w: UiWorld, t: UiTheme, id: u
             let s0t = s0
             while s0t < line_end && raw.byte(s0t) == 32u8 { s0t = s0t + 1u64 }
             let chars = line_end - s0t
-            let lwf = uitext_width_of_len(chars, 1u64).to_f32()
+            let lwf = uitext_width_of_len(chars, sc).to_f32()
             let lx = uitext_align_x(c.rect, look.padding, lwf, al).to_u64()
-            let base_y = ly + li * UITEXT_LINE_PITCH
+            let base_y = ly + li * pitch
             let ci = 0u64
             while ci < chars {
                 let ch = raw.byte(s0t + ci)
@@ -131,25 +156,16 @@ pub fn ui_render_draw_state_p(mut fb: Framebuffer, w: UiWorld, t: UiTheme, id: u
                     gr0 = g[0]; gr1 = g[1]; gr2 = g[2]; gr3 = g[3]; gr4 = g[4]
                 }
                 if have_g {
-                    let bx = lx + ci * (UITEXT_CELL_W + UITEXT_TRACKING)
+                    let bx = lx + ci * (UITEXT_CELL_W + UITEXT_TRACKING) * sc
                     let ry2 = 0u64
                     while ry2 < UITEXT_CELL_H {
                         let row = if ry2 == 0u64 { gr0 } else { if ry2 == 1u64 { gr1 } else { if ry2 == 2u64 { gr2 } else { if ry2 == 3u64 { gr3 } else { gr4 } } } }
                         let rx2 = 0u64
                         while rx2 < UITEXT_CELL_W {
                             if (row & (1u8 << rx2.to_u8())) != 0u8 {
-                            let px = bx + rx2
-                            let py = base_y + ry2
-                            // Clip-text flag (round 113): 0 skips the label-rect
-                            // window so glyphs overflow toward the fb edge.
-                            let in_lr = if cl == 0u64 {
-                                true
-                            } else {
-                                (px.to_f32() >= cx0) && (px.to_f32() < cx1) && (py.to_f32() >= lr.y) && (py.to_f32() < lry)
-                            }
-                            if in_lr && px < fb.w && py < fb.h {
-                                    fb_set_pixel(mut fb, px, py, fr, fgc, fbc)
-                                }
+                                // Scaled block paint (round 131); the helper owns
+                                // the clip window and framebuffer bounds.
+                                uir_glyph_block(mut fb, bx + rx2 * sc, base_y + ry2 * sc, sc, cl, cx0, cx1, lr.y, lry, fr, fgc, fbc)
                             }
                             rx2 = rx2 + 1u64
                         }
