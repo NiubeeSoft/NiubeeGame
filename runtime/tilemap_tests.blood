@@ -312,3 +312,48 @@ test "tilemap: atlas painter samples per-tile art" {
     let (r2, g2, b2) = uir_at_w(buf, 16u64, 12u64, 4u64)
     assert r2 == 0u8 && g2 == 0u8 && b2 == 200u8
 }
+
+test "tilemap: cell flips mirror the sampled art" {
+    // Atlas tile 1: left half red, right half blue.
+    let side = ATLAS_N * ATLAS_TILE
+    let atlas = Vec.new<u8>()
+    let ai = 0u64
+    while ai < side * side {
+        atlas.push(0u8); atlas.push(0u8); atlas.push(0u8); atlas.push(255u8)
+        ai = ai + 1u64
+    }
+    let t1x = (1u64 % ATLAS_N) * ATLAS_TILE
+    let t1y = (1u64 / ATLAS_N) * ATLAS_TILE
+    let yy = 0u64
+    while yy < ATLAS_TILE {
+        let xx = 0u64
+        while xx < ATLAS_TILE {
+            let i = ((t1y + yy) * side + t1x + xx) * 4u64
+            if xx < 16u64 {
+                atlas[i] = 200u8; atlas[i + 1u64] = 0u8; atlas[i + 2u64] = 0u8
+            } else {
+                atlas[i] = 0u8; atlas[i + 1u64] = 0u8; atlas[i + 2u64] = 200u8
+            }
+            xx = xx + 1u64
+        }
+        yy = yy + 1u64
+    }
+    let tm = tilemap_new(1u64, 1u64)
+    tilemap_set(mut tm, 0u64, 0u64, 1u8)
+    let fb = fb_new(8u64, 8u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    tilemap_paint_atlas(mut fb, tm, 8u64, atlas.view_of(), side)
+    let buf = uir_buf(fb)
+    let (r_l, _g_l, b_l) = uir_at_w(buf, 8u64, 1u64, 4u64)
+    assert r_l == 200u8 && b_l == 0u8
+    // Horizontal flip mirrors: left pixel now samples the blue half.
+    tilemap_set_flip(mut tm, 0u64, 0u64, true, false)
+    let fb2 = fb_new(8u64, 8u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    tilemap_paint_atlas(mut fb2, tm, 8u64, atlas.view_of(), side)
+    let buf2 = uir_buf(fb2)
+    let (r2, _g2, b2) = uir_at_w(buf2, 8u64, 1u64, 4u64)
+    assert r2 == 0u8 && b2 == 200u8
+    let (r6, _g6, b6) = uir_at_w(buf2, 8u64, 6u64, 4u64)
+    assert r6 == 200u8 && b6 == 0u8
+}

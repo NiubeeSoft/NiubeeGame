@@ -22,6 +22,9 @@ pub const TILEMAP_MAX: u64 = 64u64
     pub w: u64
     pub h: u64
     pub tiles: [u8; 4096]
+    /// Per-cell flip flags (old round 259): bit0 horizontal, bit1 vertical -
+    /// Godot TileSet cell-flip parity; zero keeps legacy orientation.
+    pub flips: [u8; 4096]
 }
 
 /// An empty (all-zero) tilemap of the given size; sizes above TILEMAP_MAX are
@@ -29,7 +32,7 @@ pub const TILEMAP_MAX: u64 = 64u64
 pub fn tilemap_new(w: u64, h: u64) -> Tilemap {
     let cw = if w > TILEMAP_MAX { TILEMAP_MAX } else { w }
     let ch = if h > TILEMAP_MAX { TILEMAP_MAX } else { h }
-    Tilemap { w: cw, h: ch, tiles: [0u8; 4096] }
+    Tilemap { w: cw, h: ch, tiles: [0u8; 4096], flips: [0u8; 4096] }
 }
 
 /// Write a tile id; out-of-bounds writes are ignored (no panic).
@@ -65,6 +68,11 @@ pub fn tilemap_paint_atlas(mut fb: Framebuffer, tm: Tilemap, cell: u64, atlas: [
                     while px < cell {
                         let u = px.to_f32() / cell.to_f32()
                         let v = py.to_f32() / cell.to_f32()
+                        // Cell flips (old round 259): mirror the sampling uv so
+                        // asymmetric art appears mirrored in the painted cell.
+                        let fl = tm.flips[y * tm.w + x]
+                        if (fl & 1u8) != 0u8 { u = 1.0f32 - u }
+                        if (fl & 2u8) != 0u8 { v = 1.0f32 - v }
                         let (r, g, b, _a) = sample_atlas(atlas, aw, tile, u, v)
                         fb_set_pixel(mut fb, cx + px, cy + py, r, g, b)
                         n = n + 1u64
@@ -78,6 +86,16 @@ pub fn tilemap_paint_atlas(mut fb: Framebuffer, tm: Tilemap, cell: u64, atlas: [
         y = y + 1u64
     }
     return n
+}
+
+/// Set or clear a cell's flip flags (old round 259); out-of-range cells are
+/// ignored. Flags: bit0 horizontal, bit1 vertical.
+pub fn tilemap_set_flip(mut tm: Tilemap, x: u64, y: u64, hflip: bool, vflip: bool) {
+    if x >= tm.w || y >= tm.h { return }
+    let f = tm.flips[y * tm.w + x]
+    if hflip { f = f | 1u8 } else { f = f & 254u8 }
+    if vflip { f = f | 2u8 } else { f = f & 253u8 }
+    tm.flips[y * tm.w + x] = f
 }
 
 /// Solidity convention (v1): any nonzero id is solid.
