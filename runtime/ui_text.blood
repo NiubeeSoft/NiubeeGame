@@ -44,6 +44,53 @@ pub fn uitext_label_rect(rect: UiRect, padding: f32, text: str, scale: u64) -> U
     return UiRect { x: x, y: y, w: lw, h: lh }
 }
 
+/// Greedy word-wrap measurement (round 106), the metrics half of Godot
+/// Label's autowrap: text splits at spaces into lines whose measured width
+/// stays within max_w where possible; a single word longer than max_w keeps
+/// its own overflowing line (documented greedy fallback). Returns one entry
+/// per line holding that line's pixel width at the given scale. Empty text
+/// yields an empty vector. The renderer consumes this in a later round; the
+/// contract ships first so layout decisions never depend on rasterization.
+pub fn uitext_wrap_widths(text: str, scale: u64, max_w: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if text.len() == 0u64 { return out }
+    // Greedy fill over words: a space is a candidate separator, not an
+    // automatic break - the line only ends when the next word would exceed
+    // max_w. The first word of a line is always accepted (an overlong word
+    // keeps its own overflowing line, documented fallback). Multiple
+    // consecutive spaces collapse to one separator character.
+    let line_len = 0u64
+    let have_line = false
+    let i = 0u64
+    while i < text.len() {
+        let ch = text.byte(i)
+        if ch == 32u8 {
+            i = i + 1u64
+            continue
+        }
+        let wl = 0u64
+        while i + wl < text.len() && text.byte(i + wl) != 32u8 { wl = wl + 1u64 }
+        if !have_line {
+            line_len = wl
+            have_line = true
+        } else if uitext_width_of_len(line_len + 1u64 + wl, scale) <= max_w {
+            line_len = line_len + 1u64 + wl
+        } else {
+            out.push(uitext_width_of_len(line_len, scale))
+            line_len = wl
+        }
+        i = i + wl
+    }
+    if have_line || line_len > 0u64 { out.push(uitext_width_of_len(line_len, scale)) }
+    return out
+}
+
+/// Measured width of exactly `len` characters at the given scale.
+fn uitext_width_of_len(len: u64, scale: u64) -> u64 {
+    if len == 0u64 { return 0u64 }
+    ((len * (UITEXT_CELL_W + UITEXT_TRACKING)) - UITEXT_TRACKING) * scale
+}
+
 /// Horizontal label alignment (round 101), mirroring Godot Label's
 /// horizontal_alignment: 0 = left (legacy), 1 = center, 2 = right.
 pub const UITEXT_ALIGN_LEFT: u64 = 0u64
