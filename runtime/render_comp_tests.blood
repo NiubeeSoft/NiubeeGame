@@ -226,3 +226,48 @@ test "render: ortho camera projects depth-independently" {
     let pb = mat4_xform_ndc(pvp, v3(1.0f32, 0.0f32, -5.0f32))
     assert !rc_close(pa.x, pb.x, 1.0e-5)
 }
+
+test "render comp: point light falls off with distance" {
+    let cam = rcam_new(v3(0.0f32, 0.0f32, 4.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.1f32, 10.0f32)
+    let light = RLight { dir: v3(0.0f32, 0.0f32, 0.0f32), ambient: 0.2f32 }
+    // A single camera-facing triangle: painter's order would otherwise let
+    // the cube's back face overwrite its lit front.
+    let tri = mesh_new()
+    assert mesh_add_vert(mut tri, v3(-0.5f32, -0.5f32, 0.5f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut tri, v3(0.5f32, -0.5f32, 0.5f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut tri, v3(0.0f32, 0.5f32, 0.5f32), v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, 1.0f32)
+    assert mesh_add_idx(mut tri, 0u16)
+    assert mesh_add_idx(mut tri, 1u16)
+    assert mesh_add_idx(mut tri, 2u16)
+    let s = rscene_new(cam, light)
+    s.insts.push(RMeshInst { mesh: 0u64, t: transform_identity() })
+    let meshes = Vec.new<Mesh>()
+    meshes.push(tri)
+    let plan = rscene_compile(s, meshes)
+    let white = RPointLight { pos: v3(0.0f32, 0.0f32, 2.0f32), range: 10.0f32, intensity: 1.0f32, r: 1.0f32, g: 1.0f32, b: 1.0f32 }
+    let fb1 = fb_new(32u64, 32u64)
+    fb_clear(mut fb1, 0u8, 0u8, 0u8)
+    rplan_rasterize_pl(mut fb1, plan, white)
+    let buf1 = uir_buf(fb1)
+    let (r1, _g1, _b1) = uir_at_w(buf1, 32u64, 16u64, 16u64)
+    // Close light: falloff 0.75 x Lambert 0.8 + ambient 0.2 = 0.8 -> wait,
+    // dist 2 / range 10 leaves 0.8; 0.2 + 0.8*0.8 = 0.84? Recompute: the front
+    // face normal is +Z and the light sits on +Z, so Lambert is 1: 0.2+0.8=1.0.
+    assert r1 == 255u8
+    // Out-of-range light: only ambient survives.
+    let near = RPointLight { pos: v3(0.0f32, 0.0f32, 2.0f32), range: 1.0f32, intensity: 1.0f32, r: 1.0f32, g: 1.0f32, b: 1.0f32 }
+    let fb2 = fb_new(32u64, 32u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    rplan_rasterize_pl(mut fb2, plan, near)
+    let buf2 = uir_buf(fb2)
+    let (r2, _g2, _b2) = uir_at_w(buf2, 32u64, 16u64, 16u64)
+    assert r2 == 51u8
+    // Zero intensity also leaves ambient only.
+    let dim = RPointLight { pos: v3(0.0f32, 0.0f32, 2.0f32), range: 10.0f32, intensity: 0.0f32, r: 1.0f32, g: 1.0f32, b: 1.0f32 }
+    let fb3 = fb_new(32u64, 32u64)
+    fb_clear(mut fb3, 0u8, 0u8, 0u8)
+    rplan_rasterize_pl(mut fb3, plan, dim)
+    let buf3 = uir_buf(fb3)
+    let (r3, _g3, _b3) = uir_at_w(buf3, 32u64, 16u64, 16u64)
+    assert r3 == 51u8
+}

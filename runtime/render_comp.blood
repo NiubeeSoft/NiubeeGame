@@ -370,6 +370,84 @@ pub fn rplan_rasterize_tex(mut fb: Framebuffer, plan: RPlan, atlas: [u8], aw: u6
 /// triangle fill of a compiled plan into a framebuffer with flat shading from
 /// the scene light (ambient + Lambert); no z-buffer - draw-call order wins, a
 /// documented limitation. Returns the number of triangles drawn.
+/// Point light description (old round 250): position, falloff range,
+/// intensity and RGB tint - OmniLight3D parity in flat per-triangle form.
+@derive(Copy) pub struct RPointLight {
+    pub pos: Vec3
+    pub range: f32
+    pub intensity: f32
+    pub r: f32
+    pub g: f32
+    pub b: f32
+}
+
+/// Point-lit rasterization (old round 250): same projection as the painter's
+/// first slice but each triangle's flat shade adds the point light's linear
+/// distance falloff times Lambert on the direction toward the light; outside
+/// the range only ambient survives. Returns the drawn triangle count.
+pub fn rplan_rasterize_pl(mut fb: Framebuffer, plan: RPlan, lp: RPointLight) -> u64 {
+    let drawn = 0u64
+    let fw = fb.w.to_f32()
+    let fh = fb.h.to_f32()
+    let t = 0u64
+    while t * 3u64 + 2u64 < plan.idx.len() {
+        let i0 = plan.idx[t * 3u64].to_u64()
+        let i1 = plan.idx[t * 3u64 + 1u64].to_u64()
+        let i2 = plan.idx[t * 3u64 + 2u64].to_u64()
+        let p0 = v3(plan.verts[i0 * 8u64], plan.verts[i0 * 8u64 + 1u64], plan.verts[i0 * 8u64 + 2u64])
+        let p1 = v3(plan.verts[i1 * 8u64], plan.verts[i1 * 8u64 + 1u64], plan.verts[i1 * 8u64 + 2u64])
+        let p2 = v3(plan.verts[i2 * 8u64], plan.verts[i2 * 8u64 + 1u64], plan.verts[i2 * 8u64 + 2u64])
+        let n0 = v3(plan.verts[i0 * 8u64 + 3u64], plan.verts[i0 * 8u64 + 4u64], plan.verts[i0 * 8u64 + 5u64])
+        let c0 = mat4_xform_ndc(plan.vp, p0)
+        let c1 = mat4_xform_ndc(plan.vp, p1)
+        let c2 = mat4_xform_ndc(plan.vp, p2)
+        let s0x = (c0.x * 0.5f32 + 0.5f32) * fw
+        let s0y = (1.0f32 - (c0.y * 0.5f32 + 0.5f32)) * fh
+        let s1x = (c1.x * 0.5f32 + 0.5f32) * fw
+        let s1y = (1.0f32 - (c1.y * 0.5f32 + 0.5f32)) * fh
+        let s2x = (c2.x * 0.5f32 + 0.5f32) * fw
+        let s2y = (1.0f32 - (c2.y * 0.5f32 + 0.5f32)) * fh
+        let x0 = s0x
+        if s1x < x0 { x0 = s1x }
+        if s2x < x0 { x0 = s2x }
+        let x1 = s0x
+        if s1x > x1 { x1 = s1x }
+        if s2x > x1 { x1 = s2x }
+        let y0 = s0y
+        if s1y < y0 { y0 = s1y }
+        if s2y < y0 { y0 = s2y }
+        let y1 = s0y
+        if s1y > y1 { y1 = s1y }
+        if s2y > y1 { y1 = s2y }
+        if x0 < 0.0f32 { x0 = 0.0f32 }
+        if y0 < 0.0f32 { y0 = 0.0f32 }
+        if x1 > fw - 1.0f32 { x1 = fw - 1.0f32 }
+        if y1 > fh - 1.0f32 { y1 = fh - 1.0f32 }
+        if x0 > x1 || y0 > y1 { t = t + 1u64; continue }
+        // Flat point-light shade: ambient plus intensity times linear falloff
+        // times Lambert toward the light, clipped to 1.
+        let cx = (p0.x + p1.x + p2.x) / 3.0f32
+        let cy = (p0.y + p1.y + p2.y) / 3.0f32
+        let cz = (p0.z + p1.z + p2.z) / 3.0f32
+        let to_l = v3(lp.pos.x - cx, lp.pos.y - cy, lp.pos.z - cz)
+        let dist = v3_len(to_l)
+        let dir = if dist > 0.0f32 { v3_scale(to_l, 1.0f32 / dist) } else { v3(0.0f32, 0.0f32, 1.0f32) }
+        let lam = v3_dot(n0, dir)
+        let kl = if lam > 0.0f32 { lam } else { 0.0f32 }
+        let att = 1.0f32 - dist / lp.range
+        let ka = if att > 0.0f32 { att } else { 0.0f32 }
+        let sh = plan.ambient + lp.intensity * ka * kl
+        let sc = if sh > 1.0f32 { 1.0f32 } else { sh }
+        let cr = (sc * lp.r * 255.0f32).to_u64().to_u8()
+        let cg = (sc * lp.g * 255.0f32).to_u64().to_u8()
+        let cb = (sc * lp.b * 255.0f32).to_u64().to_u8()
+        rplan_fill_tri(mut fb, x0.to_u64(), y0.to_u64(), x1.to_u64(), y1.to_u64(), s0x, s0y, s1x, s1y, s2x, s2y, cr, cg, cb)
+        drawn = drawn + 1u64
+        t = t + 1u64
+    }
+    return drawn
+}
+
 pub fn rplan_rasterize(mut fb: Framebuffer, plan: RPlan) -> u64 {
     let drawn = 0u64
     let fw = fb.w.to_f32()
