@@ -1,0 +1,97 @@
+namespace niubee.runtime
+
+// Numeric tween kernel (round 153): Godot's Tween reduced to deterministic
+// scalar channels with four ease curves. No object graph, no signal plumbing -
+// games drive channels directly and read eased values per tick, keeping the
+// whole system reproducible across hosts like every other runtime module.
+
+pub const TW_EASE_LINEAR: u64 = 0u64
+pub const TW_EASE_IN: u64 = 1u64
+pub const TW_EASE_OUT: u64 = 2u64
+pub const TW_EASE_IN_OUT: u64 = 3u64
+
+pub const TW_MAX_CHANNELS: u64 = 8u64
+
+/// One eased scalar channel: linear interpolation from start to end over dur
+/// seconds shaped by the ease curve; clamped once the duration elapses.
+@derive(Copy) pub struct TwChannel {
+    pub start: f32
+    pub end: f32
+    /// Elapsed time in seconds.
+    pub t: f32
+    pub dur: f32
+    pub ease: u64
+    pub done: bool
+}
+
+pub struct Tween {
+    pub chans: Vec<TwChannel>
+    pub finished: bool
+}
+
+pub fn tw_new() -> Tween {
+    Tween { chans: Vec.new<TwChannel>(), finished: false }
+}
+
+/// Add a channel; refused at capacity or with non-positive duration.
+pub fn tw_add(mut tw: Tween, start: f32, end: f32, dur: f32, ease: u64) -> bool {
+    if tw.chans.len() >= TW_MAX_CHANNELS { return false }
+    if dur <= 0.0f32 { return false }
+    tw.chans.push(TwChannel { start: start, end: end, t: 0.0f32, dur: dur, ease: ease, done: false })
+    return true
+}
+
+/// Ease shape factor for progress k in [0,1] (quadratic family, dyadic-exact
+/// at common sample points so tests can assert exact values).
+fn tw_ease_k(ease: u64, k: f32) -> f32 {
+    if ease == TW_EASE_IN { return k * k }
+    if ease == TW_EASE_OUT { return k * (2.0f32 - k) }
+    if ease == TW_EASE_IN_OUT {
+        if k < 0.5f32 { return 2.0f32 * k * k }
+        let r = 1.0f32 - k
+        return 1.0f32 - 2.0f32 * r * r
+    }
+    return k
+}
+
+/// Advance every unfinished channel by dt; sets finished when all are done.
+pub fn tw_step(mut tw: Tween, dt: f32) {
+    let i = 0u64
+    while i < tw.chans.len() {
+        if !tw.chans[i].done {
+            let nt = tw.chans[i].t + dt
+            if nt >= tw.chans[i].dur {
+                tw.chans[i].t = tw.chans[i].dur
+                tw.chans[i].done = true
+            } else {
+                tw.chans[i].t = nt
+            }
+        }
+        i = i + 1u64
+    }
+    let all = true
+    let j = 0u64
+    while j < tw.chans.len() {
+        if !tw.chans[j].done { all = false }
+        j = j + 1u64
+    }
+    tw.finished = all
+}
+
+/// Eased value of channel i at its current time; clamps outside the range and
+/// returns the end value once done. Unknown indices give zero.
+pub fn tw_value(tw: Tween, i: u64) -> f32 {
+    if i >= tw.chans.len() { return 0.0f32 }
+    let c = tw.chans[i]
+    if c.dur <= 0.0f32 { return c.end }
+    let k = c.t / c.dur
+    if k < 0.0f32 { k = 0.0f32 }
+    if k > 1.0f32 { k = 1.0f32 }
+    let e = tw_ease_k(c.ease, k)
+    return c.start + (c.end - c.start) * e
+}
+
+pub fn tw_done(tw: Tween, i: u64) -> bool {
+    if i >= tw.chans.len() { return true }
+    return tw.chans[i].done
+}
