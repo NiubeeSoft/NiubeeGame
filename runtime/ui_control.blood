@@ -82,12 +82,15 @@ pub struct UiWorld {
     /// themed font_size; otherwise an integer glyph scale (Godot per-Control
     /// font size parity).
     pub scales: Vec<u64>
+    /// Parallel per-control minimum size (round 187): a positive value clamps
+    /// both layout axes (Godot Control.min_size kernel); 0 keeps legacy sizes.
+    pub mins: Vec<f32>
     pub vw: f32
     pub vh: f32
 }
 
 pub fn ui_world_new(vw: f32, vh: f32) -> UiWorld {
-    UiWorld { controls: Vec.new<UiControl>(), types: Vec.new<str>(), labels: Vec.new<str>(), aligns: Vec.new<u64>(), valigns: Vec.new<u64>(), clips: Vec.new<u64>(), scrolls: Vec.new<f32>(), node_ids: Vec.new<u64>(), scales: Vec.new<u64>(), vw: vw, vh: vh }
+    UiWorld { controls: Vec.new<UiControl>(), types: Vec.new<str>(), labels: Vec.new<str>(), aligns: Vec.new<u64>(), valigns: Vec.new<u64>(), clips: Vec.new<u64>(), scrolls: Vec.new<f32>(), node_ids: Vec.new<u64>(), scales: Vec.new<u64>(), mins: Vec.new<f32>(), vw: vw, vh: vh }
 }
 
 /// Add a control. Refused on capacity, duplicate id, or missing parent
@@ -117,6 +120,7 @@ pub fn ui_add(mut w: UiWorld, id: u64, parent: i64, anchor: UiAnchor, off: UiOff
     w.scrolls.push(0.0f32)
     w.node_ids.push(0u64)
     w.scales.push(0u64)
+    w.mins.push(0.0f32)
     return true
 }
 
@@ -147,6 +151,7 @@ pub fn ui_add_typed(mut w: UiWorld, id: u64, parent: i64, anchor: UiAnchor, off:
     w.scrolls.push(0.0f32)
     w.node_ids.push(0u64)
     w.scales.push(0u64)
+    w.mins.push(0.0f32)
     return true
 }
 
@@ -201,7 +206,15 @@ pub fn ui_layout(mut w: UiWorld) {
         let ax_t = pr.y + c.anchor.top * pr.h + c.off.top
         let ax_r = pr.x + c.anchor.right * pr.w + c.off.right
         let ax_b = pr.y + c.anchor.bottom * pr.h + c.off.bottom
-        w.controls[i].rect = UiRect { x: ax_l, y: ax_t, w: ax_r - ax_l, h: ax_b - ax_t }
+        let rw = ax_r - ax_l
+        let rh = ax_b - ax_t
+        // Minimum-size constraint (round 187): a positive mins entry clamps
+        // both axes; zero keeps legacy sizes bit-for-bit.
+        if i < w.mins.len() && w.mins[i] > 0.0f32 {
+            if rw < w.mins[i] { rw = w.mins[i] }
+            if rh < w.mins[i] { rh = w.mins[i] }
+        }
+        w.controls[i].rect = UiRect { x: ax_l, y: ax_t, w: rw, h: rh }
         i = i + 1u64
     }
 }
@@ -213,6 +226,19 @@ pub fn ui_find(w: UiWorld, id: u64) -> Option<u64> {
         i = i + 1u64
     }
     return .None
+}
+
+/// Set a control's minimum size on both layout axes (round 187); 0 removes
+/// the constraint.
+pub fn ui_set_min_dim(mut w: UiWorld, id: u64, v: f32) {
+    let i = 0u64
+    while i < w.controls.len() {
+        if w.controls[i].id == id {
+            if i < w.mins.len() { w.mins[i] = v }
+            return
+        }
+        i = i + 1u64
+    }
 }
 
 /// Set a control's text scale override (round 181): 0 follows the themed
