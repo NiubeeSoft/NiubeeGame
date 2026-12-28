@@ -320,6 +320,29 @@ pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32
     }
 }
 
+/// True when two body boxes intersect (round 136 pair-separation probe).
+fn cb_boxes_hit(x: CharBody, y: CharBody) -> bool {
+    let ax = cb_box(x)
+    let by = cb_box(y)
+    return (ax.min.x < by.max.x) && (ax.max.x > by.min.x) &&
+           (ax.min.y < by.max.y) && (ax.max.y > by.min.y) &&
+           (ax.min.z < by.max.z) && (ax.max.z > by.min.z)
+}
+
+/// Pair separation (round 136): after stepping, two characters whose boxes
+/// intersect revert to their pre-step positions - a deterministic stand-in for
+/// body-body collision response. A body that did not move is never reverted,
+/// so a stationary blocker keeps its place while the mover bounces off.
+pub fn cb_separate(mut a: CharBody, mut b: CharBody, old_a: Vec3, old_b: Vec3) -> (CharBody, CharBody) {
+    if cb_boxes_hit(a, b) {
+        let amoved = (a.pos.x != old_a.x) || (a.pos.y != old_a.y) || (a.pos.z != old_a.z)
+        let bmoved = (b.pos.x != old_b.x) || (b.pos.y != old_b.y) || (b.pos.z != old_b.z)
+        if amoved { a.pos = old_a }
+        if bmoved { b.pos = old_b }
+    }
+    return (a, b)
+}
+
 /// Lowest static-box bottom face at or above the head within `max_up`, or -1
 /// when the column overhead is clear (round 118 ceiling probe). Column overlap
 /// uses the body's half-extents, matching cb_box's footprint.

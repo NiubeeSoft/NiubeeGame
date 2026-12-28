@@ -524,3 +524,49 @@ test "char body momentum: impulse velocity carries across ticks" {
     assert m.pos.x == 5.0f32
     assert m.pos.y > 0.0f32
 }
+
+test "char body separation: opposing walkers never interpenetrate" {
+    let w = cb_world_new()
+    assert cb_add_static(mut w, AABB3 { min: v3(-20.0f32, -2.0f32, -20.0f32), max: v3(20.0f32, 0.0f32, 20.0f32) })
+    let dt = 0.25f32
+    let a = char_new(0.0f32, 2.0f32, 0.0f32, 0.4f32, 1.6f32)
+    let b = char_new(4.0f32, 2.0f32, 0.0f32, 0.4f32, 1.6f32)
+    let li = 0u64
+    while li < 30u64 && !a.grounded {
+        char_step(w, mut a, v3(0.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        char_step(w, mut b, v3(0.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        li = li + 1u64
+    }
+    assert a.grounded && b.grounded
+    // Walk toward each other with separation applied every tick.
+    let t = 0u64
+    while t < 10u64 {
+        let oa = a.pos
+        let ob = b.pos
+        char_step(w, mut a, v3(4.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        char_step(w, mut b, v3(-4.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        let sep = cb_separate(mut a, mut b, oa, ob)
+        a = sep.0
+        b = sep.1
+        t = t + 1u64
+    }
+    // Boxes half-width 0.4 each: contact needs gap < 0.8; separation holds
+    // them at the last non-overlapping spacing (gap 2.0 after tick 1).
+    assert b.pos.x - a.pos.x >= 1.9f32
+    // Control without separation: the same walk interpenetrates.
+    let c = char_new(0.0f32, 2.0f32, 0.0f32, 0.4f32, 1.6f32)
+    let d = char_new(4.0f32, 2.0f32, 0.0f32, 0.4f32, 1.6f32)
+    let li2 = 0u64
+    while li2 < 30u64 && !c.grounded {
+        char_step(w, mut c, v3(0.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        char_step(w, mut d, v3(0.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        li2 = li2 + 1u64
+    }
+    let t2 = 0u64
+    while t2 < 10u64 {
+        char_step(w, mut c, v3(4.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        char_step(w, mut d, v3(-4.0f32, 0.0f32, 0.0f32), -8.0f32, dt, 0.7853981f32, 0.3f32)
+        t2 = t2 + 1u64
+    }
+    assert d.pos.x - c.pos.x < 0.8f32
+}
