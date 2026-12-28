@@ -1,0 +1,243 @@
+namespace niubee.runtime
+
+// Engine extras (Godot-benchmark round 8): four developer-facing conveniences
+// from Godot's API surface, re-implemented as deterministic data structures:
+//
+//   Groups          - named membership sets (add_to_group / get_tree().call_group)
+//   call_deferred   - FIFO queue of scheduled calls, drained at the safe point
+//                     between ticks (no closures: calls are ids + args, the game
+//                     dispatches them with a switch, like the lifecycle layer)
+//   Timer           - wait_time countdown with one_shot/repeat and a timeout flag
+//   Tween           - eased scalar interpolation (linear / sine / quad methods)
+//
+// All four are pure state + pure functions: fixed-dt driven, insertion-order
+// deterministic, replay-safe, and unit-testable headless.
+
+// ---------------------------------------------------------------- Groups ---
+
+pub const GRP_MAX_GROUPS: u64 = 16u64
+pub const GRP_MAX_MEMBERS: u64 = 256u64
+
+@derive(Copy) pub struct GroupMember {
+    pub group: u64
+    pub ent: u64
+}
+
+pub struct GroupWorld {
+    pub names: Vec<str>
+    pub members: Vec<GroupMember>
+}
+
+pub fn grp_new() -> GroupWorld {
+    GroupWorld { names: Vec.new<str>(), members: Vec.new<GroupMember>() }
+}
+
+/// Find or create a group by name; returns its id, or None when full.
+pub fn grp_intern(mut w: GroupWorld, move name: str) -> Option<u64> {
+    let i = 0u64
+    while i < w.names.len() {
+        if w.names[i] == name { return .Some(i) }
+        i = i + 1u64
+    }
+    if w.names.len() >= GRP_MAX_GROUPS { return .None }
+    w.names.push(name)
+    return .Some(w.names.len() - 1u64)
+}
+
+/// Add an entity to a group. Refused on duplicates or member overflow.
+pub fn grp_add(mut w: GroupWorld, group: u64, ent: u64) -> bool {
+    if w.members.len() >= GRP_MAX_MEMBERS { return false }
+    let i = 0u64
+    while i < w.members.len() {
+        if w.members[i].group == group && w.members[i].ent == ent { return false }
+        i = i + 1u64
+    }
+    w.members.push(GroupMember { group: group, ent: ent })
+    return true
+}
+
+pub fn grp_remove(mut w: GroupWorld, group: u64, ent: u64) -> bool {
+    let i = 0u64
+    while i < w.members.len() {
+        if w.members[i].group == group && w.members[i].ent == ent {
+            let kept = Vec.new<GroupMember>()
+            let j = 0u64
+            while j < w.members.len() {
+                if j != i { kept.push(w.members[j]) }
+                j = j + 1u64
+            }
+            w.members = kept
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+pub fn grp_has(w: GroupWorld, group: u64, ent: u64) -> bool {
+    let i = 0u64
+    while i < w.members.len() {
+        if w.members[i].group == group && w.members[i].ent == ent { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Fill `out` with the group's members in insertion order; returns the count.
+pub fn grp_members(w: GroupWorld, group: u64, mut out: Vec<u64>) -> u64 {
+    let c = 0u64
+    let i = 0u64
+    while i < w.members.len() {
+        if w.members[i].group == group {
+            out.push(w.members[i].ent)
+            c = c + 1u64
+        }
+        i = i + 1u64
+    }
+    return c
+}
+
+// --------------------------------------------------------- call_deferred ---
+
+pub const DEFQ_MAX_PENDING: u64 = 64u64
+
+@derive(Copy) pub struct DeferredCall {
+    /// Target entity/system id.
+    pub target: u64
+    /// Game-defined call identifier (dispatched by switch, no closures).
+    pub call_id: u64
+    /// Payload for the call.
+    pub arg: f32
+}
+
+pub struct DeferredQueue {
+    pub pending: Vec<DeferredCall>
+}
+
+pub fn defq_new() -> DeferredQueue {
+    DeferredQueue { pending: Vec.new<DeferredCall>() }
+}
+
+/// Schedule a call for the next safe point. Refused on overflow.
+pub fn defq_schedule(mut q: DeferredQueue, target: u64, call_id: u64, arg: f32) -> bool {
+    if q.pending.len() >= DEFQ_MAX_PENDING { return false }
+    q.pending.push(DeferredCall { target: target, call_id: call_id, arg: arg })
+    return true
+}
+
+/// Take ALL pending calls in FIFO order into `out` (the safe-point drain);
+/// the queue is left empty. Deterministic: schedule order == delivery order.
+pub fn defq_drain(mut q: DeferredQueue, mut out: Vec<DeferredCall>) -> u64 {
+    let start = out.len()
+    let i = 0u64
+    while i < q.pending.len() {
+        out.push(q.pending[i])
+        i = i + 1u64
+    }
+    q.pending.clear()
+    return out.len() - start
+}
+
+pub fn defq_pending(q: DeferredQueue) -> u64 {
+    return q.pending.len()
+}
+
+// ---------------------------------------------------------------- Timer ---
+
+@derive(Copy) pub struct TimerComp {
+    pub id: u64
+    pub wait_time: f32
+    pub time_left: f32
+    pub one_shot: bool
+    pub running: bool
+    /// Set on the tick a timeout fires; the consumer clears it after handling.
+    pub just_timeout: bool
+}
+
+pub fn timer_new(id: u64, wait_time: f32, one_shot: bool) -> TimerComp {
+    TimerComp { id: id, wait_time: wait_time, time_left: wait_time, one_shot: one_shot, running: false, just_timeout: false }
+}
+
+pub fn timer_start(mut t: TimerComp) {
+    t.running = true
+    t.time_left = t.wait_time
+    t.just_timeout = false
+}
+
+pub fn timer_stop(mut t: TimerComp) {
+    t.running = false
+    t.time_left = t.wait_time
+}
+
+/// Advance by one fixed dt; returns true on the tick the timeout fires.
+/// One-shot timers stop after firing; repeating timers reset their countdown.
+pub fn timer_step(mut t: TimerComp, dt: f32) -> bool {
+    if !t.running { return false }
+    t.time_left = t.time_left - dt
+    if t.time_left <= 0.0f32 {
+        t.just_timeout = true
+        if t.one_shot {
+            t.running = false
+            t.time_left = t.wait_time
+        } else {
+            t.time_left = t.wait_time
+        }
+        return true
+    }
+    return false
+}
+
+pub fn timer_clear_flag(mut t: TimerComp) {
+    t.just_timeout = false
+}
+
+// ---------------------------------------------------------------- Tween ---
+
+pub const TWEEN_LINEAR: u64 = 0u64
+pub const TWEEN_SINE_EASE_IN_OUT: u64 = 1u64
+pub const TWEEN_QUAD_EASE_OUT: u64 = 2u64
+
+@derive(Copy) pub struct TweenItem {
+    pub from: f32
+    pub to: f32
+    pub elapsed: f32
+    pub duration: f32
+    pub method: u64
+    pub done: bool
+}
+
+pub fn tween_new(from: f32, to: f32, duration: f32, method: u64) -> TweenItem {
+    TweenItem { from: from, to: to, elapsed: 0.0f32, duration: duration, method: method, done: false }
+}
+
+fn tween_ease(method: u64, t: f32) -> f32 {
+    if method == TWEEN_SINE_EASE_IN_OUT {
+        // -(cos(pi*t) - 1) / 2
+        return -(std.f32.cos(3.14159265f32 * t) - 1.0f32) * 0.5f32
+    }
+    if method == TWEEN_QUAD_EASE_OUT {
+        let o = 1.0f32 - t
+        return 1.0f32 - o * o
+    }
+    return t
+}
+
+/// Advance the tween by dt; returns true on the step it completes.
+pub fn tween_step(mut tw: TweenItem, dt: f32) -> bool {
+    if tw.done { return false }
+    tw.elapsed = tw.elapsed + dt
+    if tw.elapsed >= tw.duration {
+        tw.elapsed = tw.duration
+        tw.done = true
+        return true
+    }
+    return false
+}
+
+/// Current interpolated value, clamped at both ends.
+pub fn tween_value(tw: TweenItem) -> f32 {
+    if tw.duration <= 0.0f32 { return tw.to }
+    let t = tw.elapsed / tw.duration
+    let tc = if t < 0.0f32 { 0.0f32 } else { if t > 1.0f32 { 1.0f32 } else { t } }
+    return tw.from + (tw.to - tw.from) * tween_ease(tw.method, tc)
+}

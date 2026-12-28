@@ -1,0 +1,148 @@
+namespace niubee.runtime
+
+fn ex_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+test "extras groups: intern dedup, membership order, duplicate refusal" {
+    let w = grp_new()
+    let g1 = grp_intern(mut w, "enemies")
+    let ok1 = false
+    if g1 is .Some(v) { ok1 = v == 0u64 }
+    assert ok1
+    // Same name interns to the same id.
+    let g1b = grp_intern(mut w, "enemies")
+    if g1b is .Some(v) { assert v == 0u64 } else { assert false }
+    let g2 = grp_intern(mut w, "orbs")
+    if g2 is .Some(v) { assert v == 1u64 } else { assert false }
+    assert grp_add(mut w, 0u64, 10u64)
+    assert grp_add(mut w, 0u64, 11u64)
+    assert grp_add(mut w, 0u64, 12u64)
+    assert !grp_add(mut w, 0u64, 10u64)
+    assert grp_has(w, 0u64, 11u64)
+    assert !grp_has(w, 1u64, 11u64)
+    let out = Vec.new<u64>()
+    let n = grp_members(w, 0u64, mut out)
+    assert n == 3u64 && out.len() == 3u64
+    // Insertion order preserved.
+    assert out[0] == 10u64 && out[1] == 11u64 && out[2] == 12u64
+    assert grp_remove(mut w, 0u64, 11u64)
+    assert !grp_remove(mut w, 0u64, 11u64)
+    let out2 = Vec.new<u64>()
+    assert grp_members(w, 0u64, mut out2) == 2u64
+    assert out2[0] == 10u64 && out2[1] == 12u64
+}
+
+test "extras deferred: FIFO schedule/drain with capacity guard" {
+    let q = defq_new()
+    assert defq_schedule(mut q, 1u64, 100u64, 1.0f32)
+    assert defq_schedule(mut q, 2u64, 200u64, 2.0f32)
+    assert defq_pending(q) == 2u64
+    let batch = Vec.new<DeferredCall>()
+    let n_drained = defq_drain(mut q, mut batch)
+    assert n_drained == 2u64 && batch.len() == 2u64
+    assert batch[0].target == 1u64 && batch[0].call_id == 100u64 && batch[0].arg == 1.0f32
+    assert batch[1].target == 2u64 && batch[1].call_id == 200u64
+    assert defq_pending(q) == 0u64
+    // Overflow refused.
+    let big = defq_new()
+    let i = 0u64
+    while i < DEFQ_MAX_PENDING {
+        assert defq_schedule(mut big, i, i, 0.0f32)
+        i = i + 1u64
+    }
+    assert !defq_schedule(mut big, 999u64, 999u64, 0.0f32)
+}
+
+test "extras timer: one-shot fires once, repeat resets, flag clears" {
+    let t = timer_new(1u64, 0.1f32, true)
+    assert !t.running
+    timer_start(mut t)
+    let dt = 0.04f32
+    let fired = false
+    let steps = 0u64
+    while !fired && steps < 10u64 {
+        fired = timer_step(mut t, dt)
+        steps = steps + 1u64
+    }
+    assert fired
+    assert t.just_timeout
+    assert !t.running
+    timer_clear_flag(mut t)
+    assert !t.just_timeout
+    // Repeating timer keeps firing on its period.
+    let r = timer_new(2u64, 0.1f32, false)
+    timer_start(mut r)
+    let mut_fires = 0u64
+    let j = 0u64
+    while j < 8u64 {
+        if timer_step(mut r, 0.04f32) { mut_fires = mut_fires + 1u64 }
+        j = j + 1u64
+    }
+    assert mut_fires == 2u64
+    assert r.running
+}
+
+test "extras tween: linear midpoint exact, sine endpoints, completion clamp" {
+    let lin = tween_new(0.0f32, 10.0f32, 1.0f32, TWEEN_LINEAR)
+    assert ex_close(tween_value(lin), 0.0f32, 1.0e-6)
+    let l2 = lin
+    tween_step(mut l2, 0.5f32)
+    assert ex_close(tween_value(l2), 5.0f32, 1.0e-5)
+    let done = tween_step(mut l2, 0.5f32)
+    assert done && l2.done
+    assert ex_close(tween_value(l2), 10.0f32, 1.0e-5)
+    // Past the end the value clamps at `to`.
+    tween_step(mut l2, 1.0f32)
+    assert ex_close(tween_value(l2), 10.0f32, 1.0e-5)
+    // Sine ease-in-out: endpoints exact, midpoint near 0.5.
+    let sin = tween_new(0.0f32, 1.0f32, 1.0f32, TWEEN_SINE_EASE_IN_OUT)
+    assert ex_close(tween_value(sin), 0.0f32, 1.0e-6)
+    let s2 = sin
+    tween_step(mut s2, 0.5f32)
+    assert ex_close(tween_value(s2), 0.5f32, 1.0e-5)
+    tween_step(mut s2, 0.5f32)
+    assert ex_close(tween_value(s2), 1.0f32, 1.0e-5)
+    // Quad ease-out reaches >= linear at the midpoint (fast start).
+    let q = tween_new(0.0f32, 1.0f32, 1.0f32, TWEEN_QUAD_EASE_OUT)
+    let q2 = q
+    tween_step(mut q2, 0.5f32)
+    assert tween_value(q2) >= 0.5f32
+}
+
+fn ex_run_scenario() -> u64 {
+    // Scenario: a repeating timer fires; each fire schedules a deferred call;
+    // the safe-point drain delivers them; members are looked up by group.
+
+        let g = grp_new()
+        let gid = grp_intern(mut g, "workers")
+        let gidv = 0u64
+        if gid is .Some(v) { gidv = v }
+        assert grp_add(mut g, gidv, 7u64)
+        let q = defq_new()
+        let t = timer_new(1u64, 0.1f32, false)
+        timer_start(mut t)
+        let total = 0u64
+        let tick = 0u64
+        while tick < 10u64 {
+            // Safe point: drain last tick's scheduled calls.
+            let batch = Vec.new<DeferredCall>()
+            let n_d = defq_drain(mut q, mut batch)
+            let b = 0u64
+            while b < n_d {
+                if grp_has(g, gidv, batch[b].target) { total = total + 1u64 }
+                b = b + 1u64
+            }
+            // Tick: timer may fire and schedule.
+            if timer_step(mut t, 0.04f32) {
+                assert defq_schedule(mut q, 7u64, 500u64, 0.0f32)
+            }
+            tick = tick + 1u64
+        }
+    return total
+}
+
+test "extras: timer-fires-deferred-call-group integration is deterministic" {
+    assert ex_run_scenario() == ex_run_scenario()
+}
