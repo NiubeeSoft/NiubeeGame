@@ -1,0 +1,74 @@
+namespace niubee.runtime
+
+fn ud_doc() -> SceneDoc {
+    let d = si_doc_new()
+    let n = SiNode { name: "a", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    d.nodes.push(n)
+    return d
+}
+
+fn ud_cmd_setprop(node: u64, move key: str, value: f32, prev: f32) -> UndoCmd {
+    return UndoCmd { kind: UC_SET_PROP, node: node, key: key, value: value, prev_value: prev, name: "", parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32 }
+}
+
+fn ud_cmd_addnode(move name: str, move parent: str, px: f32, py: f32, pz: f32) -> UndoCmd {
+    return UndoCmd { kind: UC_ADD_NODE, node: 0u64, key: "", value: 0.0f32, prev_value: 0.0f32, name: name, parent: parent, px: px, py: py, pz: pz }
+}
+
+test "undo: setprop round-trips through undo and redo" {
+    let st = ud_new()
+    let d = ud_doc()
+    assert si_set_prop(mut d, 0u64, "speed".clone(), 9.0f32)
+    assert ud_record(mut st, ud_cmd_setprop(0u64, "speed".clone(), 9.0f32, 0.0f32))
+    assert ud_can_undo(st) && !ud_can_redo(st)
+    assert ud_undo(mut st, mut d)
+    let v = si_get_prop(d, 0u64, "speed")
+    if v is .Some(x) { assert x == 0.0f32 } else { assert false }
+    assert !ud_can_undo(st) && ud_can_redo(st)
+    assert ud_redo(mut st, mut d)
+    let v2 = si_get_prop(d, 0u64, "speed")
+    if v2 is .Some(x) { assert x == 9.0f32 } else { assert false }
+}
+
+test "undo: addnode undo removes, redo re-adds" {
+    let st = ud_new()
+    let d = ud_doc()
+    let cmd = ud_cmd_addnode("b".clone(), "".clone(), 1.0f32, 2.0f32, 3.0f32)
+    assert ud_record(mut st, cmd)
+    // Mirror the editor flow: forward-apply, then exercise undo/redo.
+    d.nodes.push(SiNode { name: "b", parent: "", px: 1.0f32, py: 2.0f32, pz: 3.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 })
+    assert d.nodes.len() == 2u64
+    assert ud_undo(mut st, mut d)
+    assert d.nodes.len() == 1u64
+    assert ud_redo(mut st, mut d)
+    assert d.nodes.len() == 2u64
+}
+
+test "undo: new command after undo truncates the redo window" {
+    let st = ud_new()
+    let d = ud_doc()
+    assert ud_record(mut st, ud_cmd_setprop(0u64, "k1".clone(), 1.0f32, 0.0f32))
+    assert ud_record(mut st, ud_cmd_setprop(0u64, "k2".clone(), 2.0f32, 0.0f32))
+    assert ud_undo(mut st, mut d)
+    assert ud_undo(mut st, mut d)
+    assert ud_can_redo(st)
+    // A fresh command kills the redo window.
+    assert ud_record(mut st, ud_cmd_setprop(0u64, "k3".clone(), 3.0f32, 0.0f32))
+    assert !ud_can_redo(st)
+    assert st.history.len() == 1u64 && st.pos == 1u64
+}
+
+test "undo: empty-stack guards and journal serialization" {
+    let st = ud_new()
+    assert !ud_can_undo(st) && !ud_can_redo(st)
+    let d = ud_doc()
+    assert !ud_undo(mut st, mut d)
+    assert !ud_redo(mut st, mut d)
+    // Journal round-trip.
+    let st2 = ud_new()
+    assert ud_record(mut st2, ud_cmd_setprop(1u64, "g".clone(), 5.0f32, 4.0f32))
+    let text = ud_save(st2)
+    let back: Vec<UndoCmd> = ud_load(text)?
+    assert back.len() == 1u64
+    assert back[0].kind == UC_SET_PROP && back[0].key == "g" && back[0].value == 5.0f32 && back[0].prev_value == 4.0f32
+}

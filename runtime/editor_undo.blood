@@ -1,0 +1,135 @@
+namespace niubee.runtime
+
+// Editor undo/redo (Godot-benchmark round 44): command-log based undo/redo
+// over SceneDoc - the editor's answer to Godot's undo system, with the
+// differentiator that the whole edit history is DATA: serializable, replayable,
+// diffable. Each edit records one command (kind + payload); undo applies the
+// inverse command, redo reapplies the forward one. The redo window truncates
+// when a new command is recorded after an undo, exactly like a mainstream
+// editor's linear history.
+//
+// Pure functions over SceneDoc: no document state lives in the stack itself,
+// so the same command list replayed against the same base document always
+// yields the same result - deterministic by construction.
+
+pub const UNDO_MAX_CMDS: u64 = 256u64
+
+// Command kinds.
+pub const UC_SET_PROP: u64 = 0u64
+pub const UC_ADD_NODE: u64 = 1u64
+
+@derive(std.Json) pub struct UndoCmd {
+    pub kind: u64
+    /// Node index (setprop) or unused (addnode).
+    pub node: u64
+    /// Property key (setprop).
+    pub key: str
+    /// New value (setprop forward).
+    pub value: f32
+    /// Previous value captured at record time (setprop inverse).
+    pub prev_value: f32
+    /// Node name / parent (addnode).
+    pub name: str
+    pub parent: str
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+}
+
+pub struct UndoStack {
+    /// Applied commands in order; redo window is history[pos..].
+    pub history: Vec<UndoCmd>
+    pub pos: u64
+}
+
+pub fn ud_new() -> UndoStack {
+    UndoStack { history: Vec.new<UndoCmd>(), pos: 0u64 }
+}
+
+/// Record a command: truncates any redo tail, then appends. Refused at capacity.
+pub fn ud_record(mut st: UndoStack, move cmd: UndoCmd) -> bool {
+    if st.history.len() >= UNDO_MAX_CMDS { return false }
+    // Truncate redo tail.
+    if st.pos < st.history.len() {
+        let kept = Vec.new<UndoCmd>()
+        let i = 0u64
+        while i < st.pos {
+            kept.push(st.history[i].clone())
+            i = i + 1u64
+        }
+        st.history = kept
+    }
+    st.history.push(cmd)
+    st.pos = st.pos + 1u64
+    return true
+}
+
+pub fn ud_can_undo(st: UndoStack) -> bool {
+    return st.pos > 0u64
+}
+
+pub fn ud_can_redo(st: UndoStack) -> bool {
+    return st.pos < st.history.len()
+}
+
+fn ud_remove_node(mut d: SceneDoc, name: str) -> bool {
+    let i = 0u64
+    while i < d.nodes.len() {
+        if d.nodes[i].name == name {
+            let kept = Vec.new<SiNode>()
+            let j = 0u64
+            while j < d.nodes.len() {
+                if j != i { kept.push(d.nodes[j].clone()) }
+                j = j + 1u64
+            }
+            d.nodes = kept
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+fn ud_append_node(mut d: SceneDoc, move name: str, move parent: str, px: f32, py: f32, pz: f32) -> bool {
+    let n = SiNode { name: name, parent: parent, px: px, py: py, pz: pz, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    d.nodes.push(n)
+    return true
+}
+
+/// Undo the last applied command IN PLACE on `d`; false when nothing to undo.
+/// The document stays owned by the caller (mut place must not be returned).
+pub fn ud_undo(mut st: UndoStack, mut d: SceneDoc) -> bool {
+    if st.pos == 0u64 { return false }
+    st.pos = st.pos - 1u64
+    let c = st.history[st.pos]
+    if c.kind == UC_SET_PROP {
+        si_set_prop(mut d, c.node, c.key.clone(), c.prev_value)
+    } else if c.kind == UC_ADD_NODE {
+        ud_remove_node(mut d, c.name.clone())
+    }
+    return true
+}
+
+/// Redo the next undone command IN PLACE on `d`; false when the redo window
+/// is empty.
+pub fn ud_redo(mut st: UndoStack, mut d: SceneDoc) -> bool {
+    if st.pos >= st.history.len() { return false }
+    let c = st.history[st.pos]
+    if c.kind == UC_SET_PROP {
+        si_set_prop(mut d, c.node, c.key.clone(), c.value)
+    } else if c.kind == UC_ADD_NODE {
+        ud_append_node(mut d, c.name.clone(), c.parent.clone(), c.px, c.py, c.pz)
+    }
+    st.pos = st.pos + 1u64
+    return true
+}
+
+/// Serialize the command history (editor session journal).
+pub fn ud_save(st: UndoStack) -> str {
+    std.json.encode(st.history)
+}
+
+/// Parse a command history back; used by replay/tooling.
+pub fn ud_load(text: str) -> Vec<UndoCmd> fails { std.json.Bad } {
+    std.json.decode(text)?
+}
