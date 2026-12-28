@@ -20,10 +20,10 @@ Pronounced /ˈnjuː.biː/ — a pun on Chinese slang "牛逼" ("badass"). The be
 
 ## What's in the box
 
-A complete 2D platformer core, every piece deterministic and tested (174 tests —
-unit, integration, and **property-based fuzz tests** that drive the simulation and
-flow-field pathfinding with random inputs/seeds, asserting invariants like orb
-conservation, finite state, and shortest-path optimality):
+A complete game core — 2D platformer plus 2.5D/3D layers — every piece deterministic
+and tested (**234 tests**: unit, integration, and **property-based fuzz tests** driving the
+simulation, flow-field pathfinding and 3D math with random inputs/seeds, asserting invariants
+like orb conservation, finite state, shortest-path optimality and bit-identical replays):
 
 - **Simulation** — entity-component system, fixed-step physics with platformer "jump feel"
   (coyote time, jump buffering, variable jump height), moving platforms, bounce pads, crates,
@@ -41,6 +41,15 @@ conservation, finite state, and shortest-path optimality):
 - **Screen shake** — deterministic impact juice (trig-only, no RNG → replay/netcode-safe and
   native==WASM identical): decaying offsets from `ShakeState`, applied in both demos on
   orb collection.
+- **3D & 2.5D** — Vec3/Mat4 math with WebGPU-convention projection, fixed-copy meshes and
+  primitives, camera-facing billboard sprites, a CPU software rasterizer fallback for
+  GPU-less paths, AABB/ray collision with move-resolve, and a GPU 3D pipeline (perspective +
+  depth + Lambert) shared across mac/Windows/Linux hosts via `render3d_common`. Verified by
+  `experiments/demo3d`, `demo25d`, `sw3d-demo`, `collide3d-demo` and the playable **CS-style
+  FPS slice** (`experiments/cs-game`: mouse-look, WASD, hitscan, navigating bots, rounds).
+- **Tilemaps** — 64×64 grids with run-merged collision rects, atlas blitting with camera
+  offset and culling, isometric projection (flat + extruded height), and RLE-JSON
+  serialization that fails safe on corrupt assets.
 
 ## Play it now — Android / iOS / desktop browser
 
@@ -59,16 +68,22 @@ sh scripts/build-web.sh                                  # build experiments/was
 cd experiments/wasm-web && python3 -m http.server 8080   # then open http://localhost:8080/
 ```
 
+**Desktop FPS slice** — `blood build cs.game.main --dev -o cs-game` then run it: mouse-look
+(pointer-lock style), WASD + jump, hitscan pistol with reload, navigating bots and rounds;
+see `experiments/cs-game` and the controls table in [开发状态与测试指南](docs/开发状态与测试指南.md).
+
 Controls: ◀ ▲ ▶ buttons or ← → Space; ↻ loads a fresh random level; the speaker toggles sound. Collect orbs to clear the
 level and auto-advance. Verified end-to-end in headless Chromium (`node scripts/webgame_cdp_test.js`,
 27 checks) — see [docs/开发状态与测试指南.md](docs/开发状态与测试指南.md).
 
 ## Status
 
-The core is mature, interlocking, deterministic and CI-guarded, but still **pre-1.0** — the API
-changes freely until 1.0 and it is not yet production-hardened. Native mobile apps are blocked on
-toolchain support (no iOS SDK / Blood Android target yet); **WASM-web is the current Android/iOS
-path**. Cryptography and TLS of the underlying language are unaudited — do not use them here either.
+The core is mature, interlocking, deterministic and CI-guarded (ten jobs), but still **pre-1.0** —
+the API changes freely until 1.0 and it is not yet production-hardened. Browser play
+(Android/iOS/desktop) is the verified mobile path via WASM; native hosts cover macOS, Windows and
+Linux (headless + X11), plus an Android JNI/APK smoke pipeline awaiting device verification;
+Blood has no iOS SDK yet. Cryptography and TLS of the underlying language are unaudited — do not
+use them here either.
 
 ## Build & run
 
@@ -77,7 +92,7 @@ path**. Cryptography and TLS of the underlying language are unaudited — do not
 sh scripts/fetch-wgpu.sh
 
 export PATH="$HOME/.blood/bin:$PATH"   # Blood toolchain: https://blood-lang.org
-blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (174)
+blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (234)
 
 # macOS windowed demo (wgpu-native backend)
 blood build m2.window.main --dev -o m2-demo
@@ -91,12 +106,14 @@ attaches it to a GitHub Release), or build from source with `.\scripts\build-win
 (needs Blood for Windows + VS Build Tools). Controls: ← → move, Space jump, Esc quit.
 See [README-win.md](README-win.md).
 
-CI runs five gates: `blood test` (174 unit/integration tests); a WASM portability +
-determinism job that verifies **native == WASM byte-identity** across ECS / animation /
-audio / procgen / A* / raycast / particles / flow-field / web-pipeline / software-render;
-**web-game browser tests** (CDP functional + stress + mobile-emulation — 41 checks against
-headless Chrome, guarding the Android/iOS experience on every push); a perf gate; and the
-Windows package build.
+CI runs ten gates: `blood test` (234 unit/integration tests); a WASM portability +
+determinism job verifying **native == WASM byte-identity** across ECS / animation / audio /
+procgen / A* / raycast / particles / flow-field / web-pipeline / software-render; **web-game
+browser tests** (CDP functional + stress + mobile-emulation against headless Chrome, guarding
+the Android/iOS experience); a perf gate; the Windows package build; a Windows-runner demo
+smoke (stage-chain health on GPU-less runners); Linux headless rendering under lavapipe with
+pixel asserts plus an xvfb windowed demo; an Android NDK compile+link spike; a signed Android
+APK structure job; and an engine/demo separation lint.
 
 ## Docs
 
@@ -104,6 +121,8 @@ Windows package build.
 - [开发状态与测试指南](docs/开发状态与测试指南.md) — capabilities, build/run/test, tunables, limits
 - [现状差距评估](docs/现状差距评估-M0M7后.md) — gap analysis and current-state snapshot
 - [移动端策略](docs/移动端策略.md) — the Android/iOS approach
+- [评估-GPU与Vulkan双后端](docs/评估-GPU与Vulkan双后端.md) · [评估-Android原生宿主](docs/评估-Android原生宿主.md) — backend & platform assessments
+- [发布与版本策略](docs/发布与版本策略.md) · [文件夹与文件说明](docs/文件夹与文件说明.md) — release cadence & repo map
 - [游戏引擎功能调研报告](docs/游戏引擎功能调研报告.md) — subsystem survey
 - Milestone reports: [M0](docs/M0技术验证报告.md) · [M1](docs/M1技术验证报告.md) · [M2](docs/M2技术验证报告.md) ·
   [M4](docs/M4技术验证报告.md) · [M5](docs/M5技术验证报告.md) · [M6](docs/M6技术验证报告.md) · [M7](docs/M7技术验证报告.md)
