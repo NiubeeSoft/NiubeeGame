@@ -205,3 +205,26 @@ test "mini engine: character stepping is deterministic" {
     assert a.chars[0].pos.z == b.chars[0].pos.z
     assert a.chars[0].grounded == b.chars[0].grounded
 }
+
+test "mini engine: character walks up an engine ramp following the surface" {
+    let e = me_new(1.0f32 / 60.0f32)
+    assert phy_add_static(mut e.phy, AABB3 { min: v3(-20.0f32, -2.0f32, -20.0f32), max: v3(20.0f32, 0.0f32, 20.0f32) })
+    // Gentle ramp rising 1 unit over 4 units from x=2.
+    assert me_add_ramp(mut e, Ramp3 { axis: 0u64, x0: 2.0f32, z0: -5.0f32, x1: 6.0f32, z1: 5.0f32, y_lo: 0.0f32, y_hi: 1.0f32 })
+    assert me_add_char(mut e, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.4f32, 1.6f32)
+    e.chars[0].wish = v3(3.0f32, 0.0f32, 0.0f32)
+    // 80 frames at 3 u/s = 4 units: ends mid-ramp (x ~ 4), not past the crest.
+    let i = 0u64
+    while i < 80u64 {
+        let _r = me_frame(mut e, 1.0f32 / 60.0f32)
+        i = i + 1u64
+    }
+    // Ended on the ramp: height matches the linear surface at the final x.
+    let x = e.chars[0].pos.x
+    let expect = (x - 2.0f32) * 0.25f32
+    let dy = e.chars[0].pos.y - expect
+    let ok = (dy < 0.1f32) && (-dy < 0.1f32)
+    assert ok
+    assert e.chars[0].grounded
+    assert e.chars[0].on_slope
+}
