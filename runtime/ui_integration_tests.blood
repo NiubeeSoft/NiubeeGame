@@ -107,3 +107,58 @@ test "ui route: misses deliver nothing and ordering is deterministic" {
     assert a.len() == b.len() && a[0] == b[0]
     assert a.len() == 1u64 && a[0] == 1u64
 }
+
+test "ui disabled: excluded from hits, routing and focus" {
+    let w = ui_world_new(100.0f32, 100.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 60.0f32, bottom: 60.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Button")
+    ui_layout(mut w)
+    // Enabled: button receives the click.
+    let d1 = ui_route_click(w, 30.0f32, 30.0f32)
+    assert d1.len() == 1u64 && d1[0] == 2u64
+    // Disabled: click passes through to the root only.
+    ui_set_disabled(mut w, 2u64, true)
+    let d2 = ui_route_click(w, 30.0f32, 30.0f32)
+    assert d2.len() == 1u64 && d2[0] == 1u64
+    // Hit chain and deep test agree.
+    let c = ui_hit_chain(w, 30.0f32, 30.0f32)
+    assert c.len() == 1u64 && c[0] == 1u64
+    let h = ui_hit_test_deep(w, 30.0f32, 30.0f32)
+    if h is .Some(v) { assert v == 1u64 } else { assert false }
+    // Focus refuses and skips disabled controls.
+    let st = uist_new()
+    assert !uist_focus(w, mut st, 2u64)
+    assert uist_focus(w, mut st, 1u64)
+    assert uist_focus_next(w, mut st)
+    // Only the root is focusable -> stays on root.
+    assert st.focused == 1u64
+}
+
+test "ui disabled: renders grayed out" {
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 32.0f32, bottom: 16.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Button")
+    ui_layout(mut w)
+    let t = uit_new()
+    let rec = UiThemeRec { type_name: "Button", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.8f32, bg_g: 0.4f32, bg_b: 0.0f32, bg_a: 1.0f32, font_size: 16.0f32, padding: 4.0f32 }
+    assert uit_set(mut t, rec)
+    // Enabled interior pixel: 0.8*255=204.
+    let fb1 = fb_new(64u64, 64u64)
+    fb_clear(mut fb1, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb1, w, t, 2u64, false, false)
+    let b1 = uir_buf(fb1)
+    let (r1, g1, bl1) = uir_at_w(b1, 64u64, 16u64, 8u64)
+    assert r1 == 204u8 && g1 == 102u8 && bl1 == 0u8
+    // Disabled: channels halved (0.4*255=102, 0.2*255=51).
+    ui_set_disabled(mut w, 2u64, true)
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb2, w, t, 2u64, false, false)
+    let b2 = uir_buf(fb2)
+    let (r2, g2, bl2) = uir_at_w(b2, 64u64, 16u64, 8u64)
+    assert r2 == 102u8 && g2 == 51u8 && bl2 == 0u8
+}
