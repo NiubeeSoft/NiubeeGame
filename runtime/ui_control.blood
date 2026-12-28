@@ -75,12 +75,15 @@ pub struct UiWorld {
     /// Parallel per-control scroll offset in pixels (round 142): the label
     /// band shifts up by this amount inside the unchanged clip window.
     pub scrolls: Vec<f32>
+    /// Parallel scene-graph node ids (round 173): 0 = unbound; ui_sync_node_
+    /// visibility copies effective node visibility onto these controls.
+    pub node_ids: Vec<u64>
     pub vw: f32
     pub vh: f32
 }
 
 pub fn ui_world_new(vw: f32, vh: f32) -> UiWorld {
-    UiWorld { controls: Vec.new<UiControl>(), types: Vec.new<str>(), labels: Vec.new<str>(), aligns: Vec.new<u64>(), valigns: Vec.new<u64>(), clips: Vec.new<u64>(), scrolls: Vec.new<f32>(), vw: vw, vh: vh }
+    UiWorld { controls: Vec.new<UiControl>(), types: Vec.new<str>(), labels: Vec.new<str>(), aligns: Vec.new<u64>(), valigns: Vec.new<u64>(), clips: Vec.new<u64>(), scrolls: Vec.new<f32>(), node_ids: Vec.new<u64>(), vw: vw, vh: vh }
 }
 
 /// Add a control. Refused on capacity, duplicate id, or missing parent
@@ -108,6 +111,7 @@ pub fn ui_add(mut w: UiWorld, id: u64, parent: i64, anchor: UiAnchor, off: UiOff
     w.valigns.push(0u64)
     w.clips.push(1u64)
     w.scrolls.push(0.0f32)
+    w.node_ids.push(0u64)
     return true
 }
 
@@ -136,6 +140,7 @@ pub fn ui_add_typed(mut w: UiWorld, id: u64, parent: i64, anchor: UiAnchor, off:
     w.valigns.push(0u64)
     w.clips.push(1u64)
     w.scrolls.push(0.0f32)
+    w.node_ids.push(0u64)
     return true
 }
 
@@ -202,6 +207,31 @@ pub fn ui_find(w: UiWorld, id: u64) -> Option<u64> {
         i = i + 1u64
     }
     return .None
+}
+
+/// Bind a control to a scene-graph node id (round 173); 0 unbinds.
+pub fn ui_set_node_id(mut w: UiWorld, id: u64, node: u64) {
+    let i = 0u64
+    while i < w.controls.len() {
+        if w.controls[i].id == id {
+            if i < w.node_ids.len() { w.node_ids[i] = node }
+            return
+        }
+        i = i + 1u64
+    }
+}
+
+/// Copy effective scene-graph visibility onto bound controls (round 173):
+/// a control whose node (or any ancestor) is hidden becomes invisible, so
+/// hit-tests and rendering skip it exactly like Godot's inherited visibility.
+pub fn ui_sync_node_visibility(mut w: UiWorld, nw: NtWorld) {
+    let i = 0u64
+    while i < w.controls.len() {
+        if i < w.node_ids.len() && w.node_ids[i] != 0u64 {
+            w.controls[i].visible = nt_visible_effective(nw, w.node_ids[i])
+        }
+        i = i + 1u64
+    }
 }
 
 /// Set a control's label scroll offset in pixels (round 142): the band shifts

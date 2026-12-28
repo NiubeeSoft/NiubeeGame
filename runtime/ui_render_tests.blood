@@ -322,3 +322,53 @@ test "ui state: page keys scroll the focused control" {
     // Clamped at zero, never negative.
     assert val2 == 0.0f32
 }
+
+test "ui render: node visibility sync hides bound controls" {
+    let nw = nt_world_new()
+    let pt = transform_from_trs(v3(0.0f32, 0.0f32, 0.0f32), quat_identity())
+    let ct = transform_from_trs(v3(1.0f32, 0.0f32, 0.0f32), quat_identity())
+    assert nt_add(mut nw, 1u64, NT_NO_PARENT, pt)
+    assert nt_add(mut nw, 2u64, 1i64, ct)
+    assert nt_set_visible(mut nw, 2u64, false)
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 32.0f32, bottom: 16.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Button")
+    assert ui_add_typed(mut w, 3u64, 1i64, ba, bo, "Button")
+    ui_layout(mut w)
+    ui_set_node_id(mut w, 2u64, 2u64)
+    ui_set_node_id(mut w, 3u64, 1u64)
+    ui_sync_node_visibility(mut w, nw)
+    // The control bound to the hidden node is invisible; the root-bound one
+    // stays visible.
+    let i2 = 0u64
+    let v2 = true
+    let v3 = true
+    while i2 < w.controls.len() {
+        if w.controls[i2].id == 2u64 { v2 = w.controls[i2].visible }
+        if w.controls[i2].id == 3u64 { v3 = w.controls[i2].visible }
+        i2 = i2 + 1u64
+    }
+    assert !v2
+    assert v3
+    // Hit-test over the hidden control's rect skips it.
+    let chain = ui_hit_chain(w, 16.0f32, 8.0f32)
+    let hits_hidden = false
+    let k = 0u64
+    while k < chain.len() {
+        if chain[k] == 2u64 { hits_hidden = true }
+        k = k + 1u64
+    }
+    assert !hits_hidden
+    // Restoring the node brings the control back.
+    assert nt_set_visible(mut nw, 2u64, true)
+    ui_sync_node_visibility(mut w, nw)
+    let j2 = 0u64
+    let v2b = false
+    while j2 < w.controls.len() {
+        if w.controls[j2].id == 2u64 { v2b = w.controls[j2].visible }
+        j2 = j2 + 1u64
+    }
+    assert v2b
+}
