@@ -110,4 +110,6 @@ Windows package build.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+GPL-3.0 — see [LICENSE](LICENSE). Copyright (C) 2026 NiubeeSoft contributors.
+
+Vendored third-party GPU binaries (wgpu-native, fetched by `scripts/fetch-wgpu.sh` and not committed to this repository) remain under their own licenses (MIT / Apache-2.0).
