@@ -33,6 +33,10 @@ pub const PJ_HINGE: u64 = 1u64
     pub hinge_axis: Vec3
     /// Max swing angle in radians (hinge joints).
     pub hinge_limit: f32
+    /// Hooke stiffness (round 51 spring layer); 0 = rigid projection only.
+    pub spring_k: f32 = 0.0f32
+    /// Proportional damping of the separating velocity (round 51).
+    pub damping: f32 = 0.0f32
 }
 
 pub struct JointSet {
@@ -56,6 +60,70 @@ fn pj_index_of(w: PhyWorld, id: u64) -> Option<u64> {
         i = i + 1u64
     }
     return .None
+}
+
+/// Spring-damper pass (round 51): Hooke's law along each distance joint's axis
+/// plus proportional damping of the separating velocity, integrated over dt
+/// (unit masses, half the correction to each body). Complements pj_apply's
+/// rigid projection: stiffness 0 keeps the projection-only behavior, positive
+/// k adds elastic dynamics. Caller supplies a stable dt (fixed-step cadence).
+pub fn pj_apply_spring(mut w: PhyWorld, js: JointSet, dt: f32) -> u64 {
+    let applied = 0u64
+    let i = 0u64
+    while i < js.joints.len() {
+        let j = js.joints[i]
+        if j.kind != PJ_DISTANCE || (j.spring_k <= 0.0f32 && j.damping <= 0.0f32) {
+            i = i + 1u64
+            continue
+        }
+        let ia = pj_index_of(w, j.a)
+        let ib = pj_index_of(w, j.b)
+        let have_both = false
+        if ia is .Some(_) {
+            if ib is .Some(_) { have_both = true }
+        }
+        if !have_both {
+            i = i + 1u64
+            continue
+        }
+        let ai = 0u64
+        let bi = 0u64
+        if ia is .Some(v) { ai = v }
+        if ib is .Some(v) { bi = v }
+        let pa = w.bodies[ai].pos
+        let pb = w.bodies[bi].pos
+        let dx = pb.x - pa.x
+        let dy = pb.y - pa.y
+        let dz = pb.z - pa.z
+        let dist = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+        if dist > 1.0e-6f32 {
+            let nx = dx / dist
+            let ny = dy / dist
+            let nz = dz / dist
+            let delta = dist - j.rest_length
+            // Separating speed along the axis (positive = pulling apart).
+            let rvx = w.bodies[bi].vel.x - w.bodies[ai].vel.x
+            let rvy = w.bodies[bi].vel.y - w.bodies[ai].vel.y
+            let rvz = w.bodies[bi].vel.z - w.bodies[ai].vel.z
+            let sep = rvx * nx + rvy * ny + rvz * nz
+            // Force on body a toward b: spring attracts when stretched and
+            // damping resists separation - both pull a toward b when the pair
+            // is stretched-and-separating, so the terms share the sign.
+            let force = j.spring_k * delta + j.damping * sep
+            let ax = nx * force * dt * 0.5f32
+            let ay = ny * force * dt * 0.5f32
+            let az = nz * force * dt * 0.5f32
+            w.bodies[ai].vel.x = w.bodies[ai].vel.x + ax
+            w.bodies[ai].vel.y = w.bodies[ai].vel.y + ay
+            w.bodies[ai].vel.z = w.bodies[ai].vel.z + az
+            w.bodies[bi].vel.x = w.bodies[bi].vel.x - ax
+            w.bodies[bi].vel.y = w.bodies[bi].vel.y - ay
+            w.bodies[bi].vel.z = w.bodies[bi].vel.z - az
+            applied = applied + 1u64
+        }
+        i = i + 1u64
+    }
+    return applied
 }
 
 /// One relaxation pass over all joints. Triggers participate like any body
