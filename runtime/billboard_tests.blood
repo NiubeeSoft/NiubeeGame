@@ -1,0 +1,90 @@
+namespace niubee.runtime
+
+fn bclose(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+test "billboard: view basis of a known look_at matches the camera axes" {
+    // Eye on +Z looking at origin: right=+X, up=+Y, toward-camera=+Z.
+    let view = mat4_look_at(v3(0.0f32, 0.0f32, 5.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32))
+    let (rt, up, tc) = view_basis(view)
+    assert bclose(rt.x, 1.0f32, 1.0e-6) && bclose(rt.y, 0.0f32, 1.0e-6) && bclose(rt.z, 0.0f32, 1.0e-6)
+    assert bclose(up.x, 0.0f32, 1.0e-6) && bclose(up.y, 1.0f32, 1.0e-6) && bclose(up.z, 0.0f32, 1.0e-6)
+    assert bclose(tc.x, 0.0f32, 1.0e-6) && bclose(tc.y, 0.0f32, 1.0e-6) && bclose(tc.z, 1.0f32, 1.0e-6)
+}
+
+test "billboard: oblique basis is orthonormal and points at the eye" {
+    let eye = v3(3.0f32, 4.0f32, 5.0f32)
+    let view = mat4_look_at(eye, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32))
+    let (rt, up, tc) = view_basis(view)
+    assert bclose(v3_len(rt), 1.0f32, 1.0e-6)
+    assert bclose(v3_len(up), 1.0f32, 1.0e-6)
+    assert bclose(v3_len(tc), 1.0f32, 1.0e-6)
+    assert bclose(v3_dot(rt, up), 0.0f32, 1.0e-6)
+    assert bclose(v3_dot(rt, tc), 0.0f32, 1.0e-6)
+    assert bclose(v3_dot(up, tc), 0.0f32, 1.0e-6)
+    // Toward-camera must equal normalize(eye - target).
+    let want = v3_norm(eye)
+    assert bclose(tc.x, want.x, 1.0e-6) && bclose(tc.y, want.y, 1.0e-6) && bclose(tc.z, want.z, 1.0e-6)
+}
+
+test "billboard: quad geometry, normal, winding and UV cell" {
+    let c = v3(1.0f32, 2.0f32, 3.0f32)
+    let m = billboard_quad(c, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 2.0f32, 10u64)
+    assert m.vert_n == 4u64 && m.idx_n == 6u64
+    // Corners at center +/- 1 on each axis.
+    let expect: [[f32; 3]; 4] = [
+        [0.0f32, 1.0f32, 3.0f32], [2.0f32, 1.0f32, 3.0f32],
+        [2.0f32, 3.0f32, 3.0f32], [0.0f32, 3.0f32, 3.0f32],
+    ]
+    let i = 0u64
+    while i < 4u64 {
+        let p = m.verts[i].pos
+        assert bclose(p.x, expect[i][0], 1.0e-6)
+        assert bclose(p.y, expect[i][1], 1.0e-6)
+        assert bclose(p.z, expect[i][2], 1.0e-6)
+        // Normal faces +Z (right x up for this basis).
+        assert bclose(m.verts[i].normal.z, 1.0f32, 1.0e-6)
+        i = i + 1u64
+    }
+    // Winding: triangle (0,1,2) crosses toward +Z (CCW from the front).
+    let v0 = m.verts[0].pos
+    let v1 = m.verts[1].pos
+    let v2 = m.verts[2].pos
+    let cr = v3_cross(v3_sub(v1, v0), v3_sub(v2, v1))
+    assert cr.z > 0.0f32
+    // UVs inside tile 10's cell (col 2, row 1 of the 8x8 atlas).
+    let k = 0u64
+    while k < 4u64 {
+        let u = m.verts[k].u
+        let v = m.verts[k].v
+        assert u >= 2.0f32 / 8.0f32 - 1.0e-6 && u <= 3.0f32 / 8.0f32 + 1.0e-6
+        assert v >= 1.0f32 / 8.0f32 - 1.0e-6 && v <= 2.0f32 / 8.0f32 + 1.0e-6
+        k = k + 1u64
+    }
+}
+
+test "billboard: from_view matches explicit-basis build, bit-deterministic" {
+    let view = mat4_look_at(v3(2.0f32, 3.0f32, 4.0f32), v3(0.0f32, 1.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32))
+    let a = billboard_from_view(view, v3(0.5f32, 0.0f32, 0.0f32), 1.5f32, 3u64)
+    let (rt, up, _tc) = view_basis(view)
+    let b = billboard_quad(v3(0.5f32, 0.0f32, 0.0f32), rt, up, 1.5f32, 3u64)
+    let i = 0u64
+    while i < a.vert_n {
+        assert a.verts[i].pos.x == b.verts[i].pos.x
+        assert a.verts[i].pos.y == b.verts[i].pos.y
+        assert a.verts[i].pos.z == b.verts[i].pos.z
+        assert a.verts[i].normal.x == b.verts[i].normal.x
+        assert a.verts[i].u == b.verts[i].u
+        i = i + 1u64
+    }
+    // Same inputs twice => identical bits.
+    let c = billboard_from_view(view, v3(0.5f32, 0.0f32, 0.0f32), 1.5f32, 3u64)
+    let j = 0u64
+    while j < a.vert_n {
+        assert a.verts[j].pos.x == c.verts[j].pos.x
+        assert a.verts[j].normal.y == c.verts[j].normal.y
+        j = j + 1u64
+    }
+}

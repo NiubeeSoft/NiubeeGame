@@ -1215,7 +1215,10 @@ int nh_draw_mesh_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64
     float ub[24];
     memcpy(ub, view_proj, 64u);
     ub[16] = light[0]; ub[17] = light[1]; ub[18] = light[2]; ub[19] = 0.0f;
-    ub[20] = ambient; ub[21] = 0.0f; ub[22] = 0.0f; ub[23] = 0.0f;
+    // WGSL packs vec3f at 12 bytes (component alignment), so light sits at
+    // bytes 64..75 and ambient belongs at byte 76 = ub[19]. Writing it at
+    // ub[20] (byte 80) made the shader read our zero padding => ambient 0.
+    ub[19] = ambient; ub[20] = 0.0f; ub[21] = 0.0f; ub[22] = 0.0f; ub[23] = 0.0f;
     wgpuQueueWriteBuffer(g_ctx.queue, g_3d_ubuf, 0, ub, 96u);
     if (clear_first) {
         // fs_comp computes scene*(gi_amb+light_intensity) + light_rgb, so a

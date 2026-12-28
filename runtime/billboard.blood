@@ -1,0 +1,60 @@
+namespace niubee.runtime
+
+// 2.5D billboards: camera-facing sprite quads living in 3D space - the classic
+// "3D world, facing-camera sprites" look (sprite-stack style). They reuse the
+// existing 2D atlas art through the SAME GPU mesh path as cubes/planes
+// (nh_draw_mesh_3d), so no host changes are needed and the whole thing stays
+// pure CPU math => deterministic and testable on every platform, GPU or not.
+//
+// Convention notes:
+// - The view matrix's flat array is column-major (shader convention): camera
+//   axes live in its ROWS, i.e. right = (m[0], m[4], m[8]), up = (m[1], m[5],
+//   m[9]), toward-camera = (m[2], m[6], m[10]).
+// - For a mat4_look_at basis, right x up == toward-camera exactly, so the quad
+//   winding (bl, br, tr / bl, tr, tl) is CCW seen from the camera and the
+//   pipeline's back-face culling keeps it.
+
+/// Extract the camera basis (right, up, toward-camera unit vectors) from a
+/// view matrix. Works for any orthonormal view rotation.
+pub fn view_basis(view: Mat4) -> (Vec3, Vec3, Vec3) {
+    (v3_norm(v3(view.m[0], view.m[4], view.m[8])),
+     v3_norm(v3(view.m[1], view.m[5], view.m[9])),
+     v3_norm(v3(view.m[2], view.m[6], view.m[10])))
+}
+
+/// Camera-facing quad centered at `c` with edge length `size`, mapped to a
+/// single atlas tile (`tile` indexes the 8x8 atlas; UVs stay inside the cell).
+/// The normal faces along right x up (toward the viewer for a look_at basis);
+/// 4 verts / 6 indices, CCW-from-front winding.
+pub fn billboard_quad(c: Vec3, right: Vec3, up: Vec3, size: f32, tile: u64) -> Mesh {
+    let h = size * 0.5f32
+    let n = v3_norm(v3_cross(right, up))
+    let m = mesh_new()
+    let rh = v3_scale(right, h)
+    let uh = v3_scale(up, h)
+    let bl = v3_sub(v3_sub(c, rh), uh)
+    let br = v3_sub(v3_add(c, rh), uh)
+    let tr = v3_add(v3_add(c, rh), uh)
+    let tl = v3_sub(v3_add(c, uh), rh)
+    let (u0, w0) = uv_cell(tile, 0.0f32, 0.0f32)
+    let (u1, w1) = uv_cell(tile, 1.0f32, 0.0f32)
+    let (u2, w2) = uv_cell(tile, 1.0f32, 1.0f32)
+    let (u3, w3) = uv_cell(tile, 0.0f32, 1.0f32)
+    mesh_add_vert(mut m, bl, n, u0, w0)
+    mesh_add_vert(mut m, br, n, u1, w1)
+    mesh_add_vert(mut m, tr, n, u2, w2)
+    mesh_add_vert(mut m, tl, n, u3, w3)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 1u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 3u16)
+    m
+}
+
+/// One-call form: build a billboard directly from the view matrix.
+pub fn billboard_from_view(view: Mat4, c: Vec3, size: f32, tile: u64) -> Mesh {
+    let (rt, up, _tc) = view_basis(view)
+    billboard_quad(c, rt, up, size, tile)
+}
