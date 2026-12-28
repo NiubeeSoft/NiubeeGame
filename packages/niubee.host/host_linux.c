@@ -387,6 +387,7 @@ int nh_init(int w, int h, const char *title) {
     sc.height = (uint32_t)h;
     // Immediate: xvfb/VM sessions have no real vsync; FIFO would stall headless runs.
     sc.presentMode = WGPUPresentMode_Immediate;
+    sc.alphaMode = WGPUCompositeAlphaMode_Auto;
     wgpuSurfaceConfigure(g_ctx.surface, &sc);
     const char *mf = getenv("NIUBEE_MAX_FRAMES");
     g_max_frames = mf != NULL ? (uint32_t)atoi(mf) : 0;
@@ -429,6 +430,7 @@ int nh_present(void) {
             sc.width = (uint32_t)wa.width;
             sc.height = (uint32_t)wa.height;
             sc.presentMode = WGPUPresentMode_Immediate;
+    sc.alphaMode = WGPUCompositeAlphaMode_Auto;
             wgpuSurfaceConfigure(g_ctx.surface, &sc);
         }
     }
