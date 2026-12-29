@@ -884,3 +884,39 @@ test "engine: camera shake scales with trauma and decays" {
     let (zx, zy) = shake_offset(s, 0.375f32, 7u64)
     assert zx == 0.0f32 && zy == 0.0f32
 }
+
+test "engine: fade ramps alpha linearly and snaps on arrival" {
+    // A fresh fade starts transparent and done.
+    let f = fade_new()
+    assert f.alpha == 0.0f32
+    assert fade_done(f)
+    // Half a second at one unit per second reaches half alpha.
+    fade_to(mut f, 1.0f32)
+    fade_step(mut f, 0.5f32)
+    assert f.alpha == 0.5f32
+    assert !fade_done(f)
+    // The next half second completes and snaps done.
+    fade_step(mut f, 0.5f32)
+    assert f.alpha == 1.0f32
+    assert fade_done(f)
+    // Overshooting steps snap instead of exceeding.
+    fade_to(mut f, 0.0f32)
+    fade_step(mut f, 5.0f32)
+    assert f.alpha == 0.0f32
+    // Targets clamp into zero-one.
+    let c = fade_new()
+    fade_to(mut c, 2.0f32)
+    assert c.target == 1.0f32
+    fade_to(mut c, -1.0f32)
+    assert c.target == 0.0f32
+    // Mid-flight direction reverses cleanly.
+    let r = fade_new()
+    fade_to(mut r, 1.0f32)
+    fade_step(mut r, 0.5f32)
+    fade_to(mut r, 0.0f32)
+    fade_step(mut r, 0.25f32)
+    assert r.alpha == 0.25f32
+    // Non-positive deltas leave alpha untouched.
+    fade_step(mut r, -1.0f32)
+    assert r.alpha == 0.25f32
+}
