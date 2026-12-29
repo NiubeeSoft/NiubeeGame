@@ -1783,3 +1783,50 @@ test "ui render: margin frame paints at the kernel inset position" {
     assert hg == 0u8
     assert hb == 0u8
 }
+
+test "ui render: window manager tracks focus close and stacking" {
+    // Three windows: left, middle-overlapping and right.
+    let wm = wmgr_new()
+    assert wmgr_open_count(wm) == 0u64
+    let wa = win_new(4.0f32, 4.0f32, 40.0f32, 30.0f32)
+    let wb = win_new(20.0f32, 12.0f32, 40.0f32, 30.0f32)
+    let wc = win_new(40.0f32, 20.0f32, 20.0f32, 20.0f32)
+    assert wmgr_add(mut wm, wa) == 0u64
+    assert wmgr_add(mut wm, wb) == 1u64
+    assert wmgr_add(mut wm, wc) == 2u64
+    assert wmgr_open_count(wm) == 3u64
+    // Focusing the middle window activates only it.
+    assert wmgr_focus(mut wm, 1u64)
+    assert wm.focus == 1i64
+    assert wm.wins[1].focused
+    assert !wm.wins[0].focused
+    assert !wm.wins[2].focused
+    // Out-of-range focus refuses.
+    assert !wmgr_focus(mut wm, 9u64)
+    // Closing the focused window drops focus to none.
+    assert wmgr_close(mut wm, 1u64)
+    assert wm.focus == -1i64
+    assert wmgr_open_count(wm) == 2u64
+    // Closed windows refuse focus.
+    assert !wmgr_focus(mut wm, 1u64)
+    // The batch pass draws only open windows, later on top.
+    let e = uit_new()
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let drawn = uir_draw_windows(mut fb, wm, e)
+    assert drawn == 2u64
+    let buf = uir_buf(fb)
+    // Window c (last open) covers the overlap with its title accent.
+    let (tr, tg, tb) = uir_at_w(buf, 64u64, 44u64, 24u64)
+    assert tr == 60u8
+    assert tg == 90u8
+    assert tb == 160u8
+    // An all-closed manager draws nothing.
+    let wm2 = wmgr_new()
+    let wd = win_new(4.0f32, 4.0f32, 40.0f32, 30.0f32)
+    wmgr_add(mut wm2, wd)
+    wmgr_close(mut wm2, 0u64)
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    assert uir_draw_windows(mut fb2, wm2, e) == 0u64
+}
