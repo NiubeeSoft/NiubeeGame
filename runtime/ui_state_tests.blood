@@ -352,3 +352,38 @@ test "ui render: toggle mode paints a check glyph" {
     let (r2, _g2, b2) = uir_at_w(buf2, 64u64, 7u64, 7u64)
     assert r2 == 255u8 && b2 == 255u8
 }
+
+test "ui state: press on a scrollbar track grabs without pressing owner" {
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 20.0f32, bottom: 40.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Panel")
+    ui_layout(mut w)
+    let i2 = 0u64
+    while i2 < w.controls.len() {
+        if w.controls[i2].id == 2u64 { w.spans[i2] = 120.0f32 }
+        i2 = i2 + 1u64
+    }
+    let g = ui_scrollbar_geom(w, 2u64)
+    assert g.vis
+    let st = uist_new()
+    // Press on the track: grab starts, owner stays unpressed.
+    assert uist_press(mut w, mut st, g.tx.to_f32() + 1.0f32, g.ty.to_f32() + 5.0f32)
+    assert st.sb_grab == 2u64
+    assert st.pressed == 0u64
+    // Motion continues the drag through the press-driven grab.
+    assert uist_scrollbar_move(mut w, mut st, g.ty.to_f32() + 500.0f32)
+    let j3 = 0u64
+    let sc = 0.0f32
+    while j3 < w.controls.len() {
+        if w.controls[j3].id == 2u64 { sc = w.scrolls[j3] }
+        j3 = j3 + 1u64
+    }
+    assert sc == 80.0f32
+    // A press away from the track presses the owner instead.
+    uist_release(mut st)
+    assert uist_press(mut w, mut st, 10.0f32, 10.0f32)
+    assert st.pressed == 2u64
+    assert st.sb_grab == 0u64
+}
