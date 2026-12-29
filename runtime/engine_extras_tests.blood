@@ -676,3 +676,35 @@ test "engine: fixed-step accumulator emits whole steps and caps the spiral" {
     assert ta_add(mut z, 1.0f32) == 0u64
     assert ta_remainder(z) == 0.0f32
 }
+
+test "engine: cooldown tracker gates abilities and decays without undershoot" {
+    // An absent ability counts as ready with zero remaining.
+    let c = cool_new()
+    assert cool_count(c) == 0u64
+    assert cool_ready(c, 5u64)
+    assert cool_left(c, 5u64) == 0.0f32
+    // Non-positive durations refuse; valid ones track.
+    assert !cool_set(mut c, 5u64, -1.0f32)
+    assert cool_set(mut c, 5u64, 1.0f32)
+    assert cool_set(mut c, 7u64, 0.5f32)
+    assert cool_count(c) == 2u64
+    assert !cool_ready(c, 5u64)
+    assert cool_left(c, 5u64) == 1.0f32
+    // Four quarter ticks expire the one-second timer exactly.
+    cool_tick(mut c, 0.25f32)
+    cool_tick(mut c, 0.25f32)
+    cool_tick(mut c, 0.25f32)
+    cool_tick(mut c, 0.25f32)
+    assert cool_ready(c, 5u64)
+    assert cool_left(c, 5u64) == 0.0f32
+    // The half-second timer expired after two ticks; no undershoot.
+    assert cool_ready(c, 7u64)
+    // Resetting an existing id restarts its timer.
+    assert cool_set(mut c, 5u64, 2.0f32)
+    assert cool_count(c) == 2u64
+    cool_tick(mut c, 1.0f32)
+    assert cool_left(c, 5u64) == 1.0f32
+    // Negative deltas leave timers untouched.
+    cool_tick(mut c, -1.0f32)
+    assert cool_left(c, 5u64) == 1.0f32
+}

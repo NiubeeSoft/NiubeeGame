@@ -1282,3 +1282,76 @@ pub fn ta_add(mut a: TimeAccum, dt: f32) -> u64 {
 pub fn ta_remainder(a: TimeAccum) -> f32 {
     return a.acc
 }
+
+
+/// Cooldown entry (campaign 2 round 167): one tracked ability's remaining time.
+pub struct CoolEntry {
+    pub id: u64
+    pub left: f32
+}
+
+/// Cooldown tracker (campaign 2 round 167): per-ability remaining times decayed
+/// per tick - ability gating infrastructure in minimal deterministic form.
+/// Setting an existing id resets its timer; ticking never drives a timer below
+/// zero and negative deltas leave every timer untouched.
+pub struct CoolTrack {
+    pub entries: Vec<CoolEntry>
+}
+
+/// Fresh tracker with no abilities.
+pub fn cool_new() -> CoolTrack {
+    return CoolTrack { entries: Vec.new<CoolEntry>() }
+}
+
+/// Start or reset a cooldown; non-positive durations refuse.
+pub fn cool_set(mut c: CoolTrack, id: u64, dur: f32) -> bool {
+    if dur <= 0.0f32 { return false }
+    let i = 0u64
+    while i < c.entries.len() {
+        if c.entries[i].id == id {
+            c.entries[i].left = dur
+            return true
+        }
+        i = i + 1u64
+    }
+    c.entries.push(CoolEntry { id: id, left: dur })
+    return true
+}
+
+/// Decay every timer by dt, clamping at zero.
+pub fn cool_tick(mut c: CoolTrack, dt: f32) {
+    if dt < 0.0f32 { return }
+    let i = 0u64
+    while i < c.entries.len() {
+        if c.entries[i].left > 0.0f32 {
+            c.entries[i].left = c.entries[i].left - dt
+            if c.entries[i].left < 0.0f32 { c.entries[i].left = 0.0f32 }
+        }
+        i = i + 1u64
+    }
+}
+
+/// Whether an ability is off cooldown (absent counts as ready).
+pub fn cool_ready(c: CoolTrack, id: u64) -> bool {
+    let i = 0u64
+    while i < c.entries.len() {
+        if c.entries[i].id == id { return c.entries[i].left == 0.0f32 }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Remaining time for an ability; zero when absent.
+pub fn cool_left(c: CoolTrack, id: u64) -> f32 {
+    let i = 0u64
+    while i < c.entries.len() {
+        if c.entries[i].id == id { return c.entries[i].left }
+        i = i + 1u64
+    }
+    return 0.0f32
+}
+
+/// Number of tracked abilities.
+pub fn cool_count(c: CoolTrack) -> u64 {
+    return c.entries.len()
+}
