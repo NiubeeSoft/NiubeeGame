@@ -625,3 +625,32 @@ test "engine: min heap drains by priority with insertion-order ties" {
     assert op == 7u64 && os == 9u64
     assert heap_count(one) == 0u64
 }
+
+test "engine: object pool claims releases and reuses slots in order" {
+    // Two slots fill then refuse a third claim.
+    let p = pool_new(2u64)
+    assert pool_free(p) == 2u64
+    assert pool_acquire(mut p, 10u64) == 0u64
+    assert pool_acquire(mut p, 20u64) == 1u64
+    assert pool_acquire(mut p, 30u64) == 18446744073709551615u64
+    // Releasing frees a slot; the next claim reuses the lowest free index.
+    assert pool_release(mut p, 0u64)
+    assert pool_free(p) == 1u64
+    assert pool_acquire(mut p, 30u64) == 0u64
+    assert pool_payload(p, 0u64) == 30u64
+    // Out-of-range releases refuse; the re-acquired slot frees once then refuses again.
+    assert !pool_release(mut p, 5u64)
+    assert pool_release(mut p, 0u64)
+    assert !pool_release(mut p, 0u64)
+    assert !pool_alive(p, 0u64)
+    assert !pool_alive(p, 7u64)
+    assert pool_payload(p, 1u64) == 20u64
+    // A dead slot reports the sentinel payload.
+    assert pool_release(mut p, 1u64)
+    assert pool_payload(p, 1u64) == 18446744073709551615u64
+    assert !pool_alive(p, 1u64)
+    // Zero capacity refuses everything.
+    let z = pool_new(0u64)
+    assert pool_acquire(mut z, 1u64) == 18446744073709551615u64
+    assert pool_free(z) == 0u64
+}

@@ -1173,3 +1173,79 @@ pub fn heap_pop_min(mut h: MinHeap) -> (u64, u64) {
 pub fn heap_count(h: MinHeap) -> u64 {
     return h.pri.len()
 }
+
+
+/// Object pool slot (campaign 2 round 159): alive flag plus payload tag - one
+/// reusable slot of the pool below.
+pub struct PoolSlot {
+    pub alive: bool
+    pub payload: u64
+}
+
+/// Object pool (campaign 2 round 159): fixed capacity of reusable slots -
+/// bullet and VFX pooling infrastructure in minimal deterministic form.
+/// Acquire takes the lowest-index free slot or refuses when full; release
+/// frees a slot by index and freed slots are reused in index order. Zero
+/// capacity refuses everything.
+pub struct ObjPool {
+    pub slots: Vec<PoolSlot>
+    pub cap: u64
+}
+
+/// Fresh pool with every slot dead.
+pub fn pool_new(cap: u64) -> ObjPool {
+    let slots = Vec.new<PoolSlot>()
+    let i = 0u64
+    while i < cap {
+        slots.push(PoolSlot { alive: false, payload: 18446744073709551615u64 })
+        i = i + 1u64
+    }
+    return ObjPool { slots: slots, cap: cap }
+}
+
+/// Claim a free slot with a payload; returns its index or the sentinel when
+/// the pool is full or has zero capacity.
+pub fn pool_acquire(mut p: ObjPool, payload: u64) -> u64 {
+    let i = 0u64
+    while i < p.slots.len() {
+        if !p.slots[i].alive {
+            p.slots[i].alive = true
+            p.slots[i].payload = payload
+            return i
+        }
+        i = i + 1u64
+    }
+    return 18446744073709551615u64
+}
+
+/// Free a slot by index; refuses out-of-range or already-dead indices.
+pub fn pool_release(mut p: ObjPool, idx: u64) -> bool {
+    if idx >= p.slots.len() { return false }
+    if !p.slots[idx].alive { return false }
+    p.slots[idx].alive = false
+    p.slots[idx].payload = 18446744073709551615u64
+    return true
+}
+
+/// Whether a slot index is currently alive.
+pub fn pool_alive(p: ObjPool, idx: u64) -> bool {
+    if idx >= p.slots.len() { return false }
+    return p.slots[idx].alive
+}
+
+/// Payload of a live slot; sentinel for dead or out-of-range indices.
+pub fn pool_payload(p: ObjPool, idx: u64) -> u64 {
+    if idx >= p.slots.len() || !p.slots[idx].alive { return 18446744073709551615u64 }
+    return p.slots[idx].payload
+}
+
+/// Number of free slots.
+pub fn pool_free(p: ObjPool) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < p.slots.len() {
+        if !p.slots[i].alive { n = n + 1u64 }
+        i = i + 1u64
+    }
+    return n
+}
