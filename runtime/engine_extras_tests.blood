@@ -164,3 +164,43 @@ test "ui: localization table falls back locale then default then key" {
     let e = loc_new("en")
     assert loc_tr(e, "fr", "anything") == "anything"
 }
+
+test "net: multiplayer queue registers peers and drains channels" {
+    // Two peers register; a duplicate refuses.
+    let q = mpq_new()
+    assert mpq_add_peer(mut q, 1u64)
+    assert mpq_add_peer(mut q, 2u64)
+    assert !mpq_add_peer(mut q, 1u64)
+    // Sends from unknown peers refuse.
+    let d0 = Vec.new<u8>()
+    assert !mpq_send(mut q, 9u64, 0u64, d0)
+    // Known peers queue on their channels.
+    let a = Vec.new<u8>()
+    a.push(7u8)
+    let b = Vec.new<u8>()
+    b.push(8u8)
+    assert mpq_send(mut q, 1u64, 0u64, a)
+    assert mpq_send(mut q, 2u64, 1u64, b)
+    let c = Vec.new<u8>()
+    c.push(9u8)
+    assert mpq_send(mut q, 1u64, 0u64, c)
+    assert mpq_pending(q) == 3u64
+    // Draining channel zero pops both of its packets in order.
+    let out = Vec.new<NetPacket>()
+    let n0 = mpq_drain(mut q, 0u64, mut out)
+    assert n0 == 2u64
+    assert out[0].from == 1u64
+    assert out[0].data[0] == 7u8
+    assert out[1].from == 1u64
+    assert out[1].data[0] == 9u8
+    // The other channel keeps its packet until drained.
+    assert mpq_pending(q) == 1u64
+    let o2 = Vec.new<NetPacket>()
+    let n1 = mpq_drain(mut q, 1u64, mut o2)
+    assert n1 == 1u64
+    assert o2[0].data[0] == 8u8
+    // An empty channel drains zero safely.
+    let o3 = Vec.new<NetPacket>()
+    assert mpq_drain(mut q, 5u64, mut o3) == 0u64
+    assert mpq_pending(q) == 0u64
+}

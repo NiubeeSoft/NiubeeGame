@@ -284,3 +284,75 @@ pub fn loc_tr(t: LocTable, locale: str, key: str) -> str {
     }
     return key.clone()
 }
+
+
+/// Network packet (campaign 2 round 88): one queued message - sender peer,
+/// channel and payload bytes. Godot's MultiplayerAPI transport in minimal
+/// deterministic form.
+@derive(std.Json) pub struct NetPacket {
+    pub from: u64
+    pub chan: u64
+    pub data: Vec<u8>
+}
+
+/// Multiplayer queue (campaign 2 round 88): a peer registry plus per-channel
+/// packet queues - Godot's MultiplayerAPI poll model in minimal deterministic
+/// form. Sends from unknown peers refuse; draining a channel pops its packets
+/// in send order.
+pub struct MultiplayerQueue {
+    pub peers: Vec<u64>
+    pub packets: Vec<NetPacket>
+}
+
+/// Fresh empty queue with no peers.
+pub fn mpq_new() -> MultiplayerQueue {
+    return MultiplayerQueue { peers: Vec.new<u64>(), packets: Vec.new<NetPacket>() }
+}
+
+/// Register a peer; duplicates refuse so the registry stays unique.
+pub fn mpq_add_peer(mut q: MultiplayerQueue, move peer: u64) -> bool {
+    let i = 0u64
+    while i < q.peers.len() {
+        if q.peers[i] == peer { return false }
+        i = i + 1u64
+    }
+    q.peers.push(peer)
+    return true
+}
+
+/// Queue a packet from `from` on `chan`; unknown senders refuse.
+pub fn mpq_send(mut q: MultiplayerQueue, from: u64, chan: u64, move data: Vec<u8>) -> bool {
+    let i = 0u64
+    let known = false
+    while i < q.peers.len() {
+        if q.peers[i] == from { known = true; break }
+        i = i + 1u64
+    }
+    if !known { return false }
+    q.packets.push(NetPacket { from: from, chan: chan, data: data })
+    return true
+}
+
+/// Pop every queued packet on `chan` in send order into `out`; returns the
+/// drained count. An empty channel drains zero safely.
+pub fn mpq_drain(mut q: MultiplayerQueue, chan: u64, mut out: Vec<NetPacket>) -> u64 {
+    let kept = Vec.new<NetPacket>()
+    let n = 0u64
+    let i = 0u64
+    while i < q.packets.len() {
+        if q.packets[i].chan == chan {
+            out.push(q.packets[i].clone())
+            n = n + 1u64
+        } else {
+            kept.push(q.packets[i].clone())
+        }
+        i = i + 1u64
+    }
+    q.packets = kept
+    return n
+}
+
+/// Number of queued packets still waiting.
+pub fn mpq_pending(q: MultiplayerQueue) -> u64 {
+    return q.packets.len()
+}
