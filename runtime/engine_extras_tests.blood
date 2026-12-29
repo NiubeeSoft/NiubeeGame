@@ -1281,3 +1281,37 @@ test "engine: loadout slots equip replace and clear cleanly" {
     assert eq_worn(l, 2u64) == 300u64
     assert eq_worn(l, 3u64) == 400u64
 }
+
+test "engine: wallet credits debits and transfers without overdraft" {
+    // A fresh wallet holds nothing.
+    let w = wallet_new()
+    assert wallet_count(w) == 0u64
+    assert wallet_balance(w, 5u64) == 0u64
+    // Credit opens a currency; zero amounts refuse.
+    assert wallet_credit(mut w, 5u64, 100u64)
+    assert !wallet_credit(mut w, 5u64, 0u64)
+    assert wallet_balance(w, 5u64) == 100u64
+    assert wallet_count(w) == 1u64
+    // Debit succeeds within balance and refuses shortfalls and unknown ids.
+    assert wallet_debit(mut w, 5u64, 30u64)
+    assert wallet_balance(w, 5u64) == 70u64
+    assert !wallet_debit(mut w, 5u64, 999u64)
+    assert wallet_balance(w, 5u64) == 70u64
+    assert !wallet_debit(mut w, 9u64, 1u64)
+    assert !wallet_debit(mut w, 5u64, 0u64)
+    // Transfer moves atomically and opens the destination.
+    assert wallet_transfer(mut w, 5u64, 7u64, 20u64)
+    assert wallet_balance(w, 5u64) == 50u64
+    assert wallet_balance(w, 7u64) == 20u64
+    assert wallet_count(w) == 2u64
+    // Shortfall transfers leave both balances untouched.
+    assert !wallet_transfer(mut w, 5u64, 7u64, 999u64)
+    assert wallet_balance(w, 5u64) == 50u64
+    assert wallet_balance(w, 7u64) == 20u64
+    // Zero-amount transfers refuse.
+    assert !wallet_transfer(mut w, 5u64, 7u64, 0u64)
+    // Transfers into a new currency open it at the moved amount.
+    assert wallet_transfer(mut w, 5u64, 8u64, 10u64)
+    assert wallet_balance(w, 8u64) == 10u64
+    assert wallet_count(w) == 3u64
+}
