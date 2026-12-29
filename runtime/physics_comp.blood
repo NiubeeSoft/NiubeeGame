@@ -40,6 +40,12 @@ pub const PHY_MAX_STATICS: u64 = 128u64
     /// Restitution coefficient (old round 276): blocked velocity axes reflect
     /// at -v*restitution instead of zeroing; 0 keeps legacy dead stops.
     pub restitution: f32 = 0.0f32
+    /// Collision layer bit (old round 317): which layer family the body
+    /// belongs to; Godot collision-layer parity against body/static masks.
+    pub layer: u64 = 1u64
+    /// Collision mask (old round 317): layers this body collides with; zero
+    /// means wildcard so legacy behavior stays bit-for-bit.
+    pub mask: u64 = 0u64
 }
 
 @derive(Copy) pub struct PhyHit {
@@ -113,7 +119,9 @@ pub fn phy_step(mut w: PhyWorld, dt: f32, gravity: Vec3) {
             let si = 0u64
             while si < w.statics.len() {
                 let sb = w.statics[si]
-                if !sb.one_way || (delta.y < 0.0f32 && box0.min.y >= sb.max.y) {
+                let layers_ok = (sb.mask == 0u64) || (b.mask == 0u64) ||
+                    ((b.layer & sb.mask) != 0u64 && (sb.layer & b.mask) != 0u64)
+                if layers_ok && (!sb.one_way || (delta.y < 0.0f32 && box0.min.y >= sb.max.y)) {
                     eff.push(sb)
                 }
                 si = si + 1u64
@@ -181,6 +189,13 @@ pub fn phy_step(mut w: PhyWorld, dt: f32, gravity: Vec3) {
 /// velocity components on the push axis (phy_separate_pairs' historical
 /// behavior); the standalone counter API keeps it false.
 fn phy_mtv_pair(mut w: PhyWorld, i: u64, j: u64, zero_vel: bool) -> bool {
+    // Collision-layer gate (old round 317): mismatched families never touch;
+    // wildcard masks (zero) keep the legacy always-collide behavior.
+    let bi = w.bodies[i]
+    let bj = w.bodies[j]
+    if bi.mask != 0u64 && bj.mask != 0u64 {
+        if (bi.layer & bj.mask) == 0u64 || (bj.layer & bi.mask) == 0u64 { return false }
+    }
     let bi = w.bodies[i]
     let bj = w.bodies[j]
     if bi.is_trigger || bj.is_trigger { return false }
