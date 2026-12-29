@@ -69,3 +69,37 @@ test "anim: empty anim is safe" {
     assert t == 0u64
     assert anim_tile(a, 0u64) == 0u64
 }
+test "anim: skeleton forward kinematics chains offsets and rotations" {
+    // A pure-translation chain stays exact: root at origin, child two right,
+    // grandchild three up.
+    let chain = [
+        SkelBone { parent: -1i64, ox: 0.0f32, oy: 0.0f32, ang: 0.0f32 },
+        SkelBone { parent: 0i64, ox: 2.0f32, oy: 0.0f32, ang: 0.0f32 },
+        SkelBone { parent: 1i64, ox: 0.0f32, oy: 3.0f32, ang: 0.0f32 }
+    ]
+    let w = skel_fk(chain, 3u64)
+    assert w.len() == 3u64
+    assert w[0].x == 0.0f32
+    assert w[0].y == 0.0f32
+    assert w[1].x == 2.0f32
+    assert w[1].y == 0.0f32
+    assert w[2].x == 2.0f32
+    assert w[2].y == 3.0f32
+    // A quarter-turn parent swings its child's offset onto the other axis.
+    let turn = [
+        SkelBone { parent: -1i64, ox: 0.0f32, oy: 0.0f32, ang: 0.0f32 },
+        SkelBone { parent: 0i64, ox: 2.0f32, oy: 0.0f32, ang: 1.5707963f32 },
+        SkelBone { parent: 1i64, ox: 1.0f32, oy: 0.0f32, ang: 0.0f32 }
+    ]
+    let w2 = skel_fk(turn, 3u64)
+    // cos(pi/2) is ~0 and sin(pi/2) is 1 within float error.
+    assert w2[2].x - 2.0f32 < 0.000001f32
+    assert w2[2].x - 2.0f32 > -0.000001f32
+    assert w2[2].y - 1.0f32 < 0.000001f32
+    assert w2[2].y - 1.0f32 > -0.000001f32
+    // A dangling parent index falls back to the root transform.
+    let orphan = [SkelBone { parent: 7i64, ox: 5.0f32, oy: -2.0f32, ang: 0.0f32 }]
+    let w3 = skel_fk(orphan, 1u64)
+    assert w3[0].x == 5.0f32
+    assert w3[0].y == -2.0f32
+}

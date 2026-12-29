@@ -34,6 +34,50 @@ pub const ANIM_PINGPONG: u64 = 2u64 // bounce 0..n-1..0 forever
 pub const ANIM_STATE_ZERO: AnimState = AnimState { index: 0u64, t: 0.0f32, dir: 1i32, done: false }
 pub const ANIM_ZERO: Anim = Anim { frames: [0u64; 16], n: 0u64, fps: 0.0f32, mode: 0u64 }
 
+/// One skeleton bone (old round 382): parent index (-1 for a root), a local
+/// offset from the parent joint and a rotation angle in radians around Z -
+/// Godot Skeleton3D parity for the deterministic path. Bones must be listed
+/// parent-before-child; an out-of-order or dangling parent falls back to root.
+pub struct SkelBone {
+    pub parent: i64
+    pub ox: f32
+    pub oy: f32
+    pub ang: f32
+}
+
+/// Forward-kinematics pass: world position of every bone after chaining the
+/// local offsets through each ancestor's accumulated rotation. Deterministic:
+/// the same input always yields the same positions.
+pub fn skel_fk(bones: [SkelBone], n: u64) -> Vec<Vec3> {
+    let out = Vec.new<Vec3>()
+    let wpos = Vec.new<f32>()
+    let wang = Vec.new<f32>()
+    let i = 0u64
+    while i < n {
+        let b = bones[i]
+        let px = 0.0f32
+        let py = 0.0f32
+        let pa = 0.0f32
+        if b.parent >= 0i64 && b.parent.to_u64() < i {
+            let p = b.parent.to_u64()
+            px = wpos[p * 2u64]
+            py = wpos[p * 2u64 + 1u64]
+            pa = wang[p]
+        }
+        // Rotate the local offset by the parent's accumulated angle.
+        let c = std.f32.cos(pa)
+        let s = std.f32.sin(pa)
+        let wx = px + b.ox * c - b.oy * s
+        let wy = py + b.ox * s + b.oy * c
+        out.push(v3(wx, wy, 0.0f32))
+        wpos.push(wx)
+        wpos.push(wy)
+        wang.push(pa + b.ang)
+        i = i + 1u64
+    }
+    return out
+}
+
 /// Construct an Anim from a frame list. Only the first `n` slots are used
 /// (n is clamped to ANIM_MAX_FRAMES); `fps` is frames-per-second.
 pub fn anim_make(frames: [u64; 16], n: u64, fps: f32, mode: u64) -> Anim {
