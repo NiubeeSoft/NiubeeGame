@@ -1830,3 +1830,42 @@ test "ui render: window manager tracks focus close and stacking" {
     fb_clear(mut fb2, 0u8, 0u8, 0u8)
     assert uir_draw_windows(mut fb2, wm2, e) == 0u64
 }
+
+test "ui render: shadow band paints the clamped span on the ground line" {
+    // A symmetric span from -10 to 10 clamps its left edge into the frame.
+    let s = shadow_cast(0.0f32, -10.0f32, -5.0f32, 5.0f32, 0.0f32, 10.0f32)
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let e = uit_new()
+    let w = uir_draw_shadow_band(mut fb, s, 20u64, 4u64, e)
+    assert w == 10u64
+    let buf = uir_buf(fb)
+    // The band lights at the clamped left edge on the ground row.
+    let (br, bg, bb) = uir_at_w(buf, 64u64, 2u64, 21u64)
+    assert br == 12u8
+    assert bg == 12u8
+    assert bb == 16u8
+    // Past the span's right edge the backdrop shows.
+    let (nr, ng, nb) = uir_at_w(buf, 64u64, 14u64, 21u64)
+    assert nr == 0u8
+    assert ng == 0u8
+    assert nb == 0u8
+    // Degenerate spans draw nothing.
+    let z = shadow_cast(0.0f32, 0.0f32, -5.0f32, 5.0f32, 0.0f32, 10.0f32)
+    let fb2 = fb_new(32u64, 32u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    assert uir_draw_shadow_band(mut fb2, z, 10u64, 4u64, e) == 0u64
+    // A themed band swaps the tone.
+    let th = uit_new()
+    let rc = UiThemeRec { type_name: "ShadowBand", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.5f32, bg_g: 0.0f32, bg_b: 0.5f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, rc)
+    let fb3 = fb_new(64u64, 64u64)
+    fb_clear(mut fb3, 0u8, 0u8, 0u8)
+    uir_draw_shadow_band(mut fb3, s, 20u64, 4u64, th)
+    let buf3 = uir_buf(fb3)
+    let (tr, tg, tb) = uir_at_w(buf3, 64u64, 2u64, 21u64)
+    // 0.5 * 255 truncates to 127.
+    assert tr == 127u8
+    assert tg == 0u8
+    assert tb == 127u8
+}
