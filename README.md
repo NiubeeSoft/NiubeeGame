@@ -21,7 +21,7 @@ Pronounced /ˈnjuː.biː/ — a pun on Chinese slang "牛逼" ("badass"). The be
 ## What's in the box
 
 A complete game core — 2D platformer plus 2.5D/3D layers — every piece deterministic
-and tested (**692 tests**: unit, integration, and **property-based fuzz tests** driving the
+and tested (**694 tests**: unit, integration, and **property-based fuzz tests** driving the
 simulation, flow-field pathfinding and 3D math with random inputs/seeds, asserting invariants
 like orb conservation, finite state, shortest-path optimality and bit-identical replays):
 
@@ -80,7 +80,7 @@ surfaces (seven renderers plus tooltips), integrate ScrollContainer child clippi
 path, ship vertical split containers, make the hit chain clip-aware so scrolled-out content is neither painted nor hoverable,
 paint grid cells through the layout kernel, prove hover tint follows the clipped window and ship floating windows with
 drag, close/stacking and focus states, a multi-window manager, margin-frame painting, Control size flags
-and BlendSpace1D weight interpolation, YSort draw ordering, TranslationServer-style localization and point-light shadow casting with band painting, 2D ray casts, swept box casts, overlap queries, deterministic cursor glyphs, tween groups, 2D light falloff with lit ground pools and a minimal multiplayer packet queue with RPC dispatch, accessibility metadata, lit ground pools, node-path resolution, percent decoding, zero padding, fixed-decimal formatting, FNV hashing, substring counting with trims, and lerp/smoothstep/range math kernels, with smoothstep easing, chained tween sequences, controller vibration, bilinear lightmap sampling, frame profiling, an LRU entry cache, input maps, RGBA color operations, gradient sampling, value noise, spline and Bezier sampling, spatial-hash broadphase, deterministic shuffling, binary search, ring-buffer event queues, min-heaps, object pools, 2D geometry primitives, fixed-step accumulators, cooldown trackers, item-stack inventories, XP curves, damage mitigation, loot tables, quest flag sets, camera shake and screen fades.
+and BlendSpace1D weight interpolation, YSort draw ordering, TranslationServer-style localization and point-light shadow casting with band painting, 2D ray casts, swept box casts, overlap queries, deterministic cursor glyphs, tween groups, 2D light falloff with lit ground pools and a minimal multiplayer packet queue with RPC dispatch, accessibility metadata, lit ground pools, node-path resolution, percent decoding, zero padding, fixed-decimal formatting, FNV hashing, substring counting with trims, and lerp/smoothstep/range math kernels, with smoothstep easing, chained tween sequences, controller vibration, bilinear lightmap sampling, frame profiling, an LRU entry cache, input maps, RGBA color operations, gradient sampling, value noise, spline and Bezier sampling, spatial-hash broadphase, deterministic shuffling, binary search, ring-buffer event queues, min-heaps, object pools, 2D geometry primitives, fixed-step accumulators, cooldown trackers, item-stack inventories, XP curves, damage mitigation, loot tables, quest flag sets, camera shake, screen fades, generic state machines and combo multipliers.
 
 Two hundred fifty-six rounds - the full re-counted 256-round campaign (old round 402): 43 new deterministic runtime modules,
 234 -> 613 tests, 60 concept domains, and an evidence chain (headless tests -> dual-world
@@ -134,7 +134,7 @@ use them here either.
 sh scripts/fetch-wgpu.sh
 
 export PATH="$HOME/.blood/bin:$PATH"   # Blood toolchain: https://blood-lang.org
-blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (692)
+blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (694)
 
 # macOS windowed demo (wgpu-native backend)
 blood build m2.window.main --dev -o m2-demo
@@ -148,7 +148,7 @@ attaches it to a GitHub Release), or build from source with `.\scripts\build-win
 (needs Blood for Windows + VS Build Tools). Controls: ← → move, Space jump, Esc quit.
 See [README-win.md](README-win.md).
 
-CI runs ten gates: `blood test` (692 unit/integration tests); a WASM portability +
+CI runs ten gates: `blood test` (694 unit/integration tests); a WASM portability +
 determinism job verifying **native == WASM byte-identity** across ECS / animation / audio /
 procgen / A* / raycast / particles / flow-field / web-pipeline / software-render; **web-game
 browser tests** (CDP functional + stress + mobile-emulation against headless Chrome, guarding
