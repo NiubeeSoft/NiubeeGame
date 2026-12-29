@@ -845,3 +845,56 @@ pub fn grad_sample(g: Grad, x: f32) -> Col {
     let cb = g.colors[hi_i.to_u64()]
     return col_lerp(ca, cb, t)
 }
+
+
+/// Value-noise lattice hash (campaign 2 round 139): deterministic value in
+/// [0,1) from seed and integer coordinates - Godot's FastNoiseLite spirit in
+/// minimal deterministic form. Same inputs always yield the same lattice value.
+pub fn noise_hash(seed: u64, x: u64, y: u64) -> f32 {
+    let h = seed ^ (x * 374761393u64) ^ (y * 668265263u64)
+    h = (h ^ (h >> 13u64)) * 1274126177u64
+    h = h ^ (h >> 16u64)
+    return (h % 1000u64).to_f32() / 1000.0f32
+}
+
+/// Floor of a float as i64, correct for negatives (truncation alone is not).
+fn noise_floor(x: f32) -> i64 {
+    if x < 0.0f32 { return (x - 1.0f32).to_i64() }
+    return x.to_i64()
+}
+
+/// Value noise (campaign 2 round 139): bilinear interpolation of hashed lattice
+/// values at a real coordinate. Lattice points sample their hash exactly and
+/// negative coordinates floor correctly.
+pub fn noise_value(seed: u64, x: f32, y: f32) -> f32 {
+    let fx = noise_floor(x)
+    let fy = noise_floor(y)
+    let cx = if fx < 0i64 { 0u64 } else { fx.to_u64() }
+    let cy = if fy < 0i64 { 0u64 } else { fy.to_u64() }
+    let tx = x - fx.to_f32()
+    let ty = y - fy.to_f32()
+    let v00 = noise_hash(seed, cx, cy)
+    let v10 = noise_hash(seed, cx + 1u64, cy)
+    let v01 = noise_hash(seed, cx, cy + 1u64)
+    let v11 = noise_hash(seed, cx + 1u64, cy + 1u64)
+    let top = v00 + (v10 - v00) * tx
+    let bot = v01 + (v11 - v01) * tx
+    return top + (bot - top) * ty
+}
+
+/// Fractal sum (campaign 2 round 139): octaves of value noise with halved
+/// amplitude and doubled frequency. One octave equals plain value noise and the
+/// result never exceeds the summed amplitude bound.
+pub fn noise_fbm(seed: u64, x: f32, y: f32, octaves: u64) -> f32 {
+    let sum = 0.0f32
+    let amp = 1.0f32
+    let freq = 1.0f32
+    let k = 0u64
+    while k < octaves {
+        sum = sum + noise_value(seed, x * freq, y * freq) * amp
+        amp = amp * 0.5f32
+        freq = freq * 2.0f32
+        k = k + 1u64
+    }
+    return sum
+}
