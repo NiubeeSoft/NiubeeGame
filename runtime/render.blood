@@ -296,6 +296,49 @@ pub fn fb_draw_tilemap(mut fb: Framebuffer, tm: Tilemap, ox: f32, oy: f32, atlas
     }
 }
 
+/// Axis-aligned billboard painter (old round 295): fills each billboard's
+/// screen-space quad with atlas texels sampled by local uv and tinted by the
+/// bill's rgb channels - Sprite3D-style quad rendering for the runtime path.
+/// Returns the painted pixel count.
+pub fn fb_draw_billboards(mut fb: Framebuffer, bills: Vec<RBillboard>, ox: f32, oy: f32, scale: f32, tile: u64, atlas: [u8], aw: u64) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < bills.len() {
+        let b = bills[i]
+        let cx = (b.cx + ox) * scale
+        let cy = (b.cy + oy) * scale
+        let hw = b.hw * scale
+        let hh = b.hh * scale
+        if hw <= 0.0f32 || hh <= 0.0f32 { i = i + 1u64; continue }
+        let x0 = cx - hw
+        let y0 = cy - hh
+        let ix0 = if x0 < 0.0f32 { 0i64 } else { x0.to_i64() }
+        let iy0 = if y0 < 0.0f32 { 0i64 } else { y0.to_i64() }
+        let ix1 = if cx + hw > fb.w.to_f32() { fb.w.to_i64() - 1i64 } else { (cx + hw).to_i64() }
+        let iy1 = if cy + hh > fb.h.to_f32() { fb.h.to_i64() - 1i64 } else { (cy + hh).to_i64() }
+        let py = iy0
+        while py <= iy1 {
+            let pxx = ix0
+            while pxx <= ix1 {
+                let u = (pxx.to_f32() + 0.5f32 - x0) / (2.0f32 * hw)
+                let v = (py.to_f32() + 0.5f32 - y0) / (2.0f32 * hh)
+                if u >= 0.0f32 && u < 1.0f32 && v >= 0.0f32 && v < 1.0f32 {
+                    let c = sample_atlas(atlas, aw, tile, u, v)
+                    let tr = (c.0.to_f32() * b.r).to_u64().to_u8()
+                    let tg = (c.1.to_f32() * b.g).to_u64().to_u8()
+                    let tb = (c.2.to_f32() * b.b).to_u64().to_u8()
+                    fb_set_pixel(mut fb, pxx.to_u64(), py.to_u64(), tr, tg, tb)
+                    n = n + 1u64
+                }
+                pxx = pxx + 1i64
+            }
+            py = py + 1i64
+        }
+        i = i + 1u64
+    }
+    return n
+}
+
 /// Isometric tile constants: classic 2:1 diamond footprint.
 pub const ISO_TILE_W: f32 = 32.0f32
 pub const ISO_TILE_H: f32 = 16.0f32
