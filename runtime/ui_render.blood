@@ -824,3 +824,59 @@ pub fn uir_draw_split(mut fb: Framebuffer, s: SplitBox, x0: u64, y0: u64, w: u64
     fb_fill_rect(mut fb, x0 + aw + split_w, y0, w - aw - split_w, h, 24u8, 26u8, 32u8)
     return 2u64
 }
+
+
+/// Theme lookup helper (campaign 2 round 14): resolves one background triple
+/// through the theme palette when a record exists for `name`, otherwise keeps
+/// the supplied legacy default bytes. Bridges uit_palette into the pixel
+/// renderers without breaking unthemed renders.
+fn uir_look_u8(th: UiTheme, name: str, def_r: u8, def_g: u8, def_b: u8, mut out: Vec<u8>) {
+    let fnd = uit_find(th, name)
+    let has = false
+    let z = 0u64
+    if fnd is .Some(v) { has = true; z = v }
+    let _ = z
+    if has {
+        let full = Vec.new<u8>()
+        uit_palette(uit_look(th, name), mut full)
+        out.push(full[0])
+        out.push(full[1])
+        out.push(full[2])
+    } else {
+        out.push(def_r)
+        out.push(def_g)
+        out.push(def_b)
+    }
+}
+
+/// Themed tab strip renderer (campaign 2 round 14): same geometry as
+/// uir_draw_tabs but the active fill, inactive fill and glyph color come from
+/// the theme records TabActive / TabInactive / TabText through the palette
+/// resolver, falling back to the legacy hardcodes when a record is missing.
+/// Godot Theme-driven control styling parity for the deterministic path.
+pub fn uir_draw_tabs_theme(mut fb: Framebuffer, t: TabCont, th: UiTheme, x0: u64, y0: u64, bar_w: u64, bar_h: u64) -> u64 {
+    let n = t.titles.len()
+    if n == 0u64 { return 0u64 }
+    let oa = Vec.new<u8>()
+    uir_look_u8(th, "TabActive", 60u8, 90u8, 160u8, mut oa)
+    let oi = Vec.new<u8>()
+    uir_look_u8(th, "TabInactive", 30u8, 34u8, 44u8, mut oi)
+    let ot = Vec.new<u8>()
+    uir_look_u8(th, "TabText", 235u8, 235u8, 235u8, mut ot)
+    let tw = bar_w / n
+    let i = 0u64
+    while i < n {
+        let tx = x0 + i * tw
+        // Active tab carries the themed accent, inactive tabs the themed base.
+        if i == t.cur {
+            fb_fill_rect(mut fb, tx, y0, tw, bar_h, oa[0], oa[1], oa[2])
+        } else {
+            fb_fill_rect(mut fb, tx, y0, tw, bar_h, oi[0], oi[1], oi[2])
+        }
+        fb_fill_rect(mut fb, tx, y0, 1u64, bar_h, 90u8, 90u8, 90u8)
+        let _g = uir_draw_text_at(mut fb, t.titles[i], tx + 3u64, y0 + 2u64, 1u64, ot[0], ot[1], ot[2])
+        i = i + 1u64
+    }
+    fb_fill_rect(mut fb, x0, y0 + bar_h, bar_w, 1u64, 90u8, 90u8, 90u8)
+    return n
+}
