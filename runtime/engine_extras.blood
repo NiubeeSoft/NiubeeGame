@@ -1711,3 +1711,45 @@ pub fn fsm_next(f: Fsm, state: u64, event: u64) -> u64 {
 pub fn fsm_edge_count(f: Fsm) -> u64 {
     return f.edges.len()
 }
+
+
+/// Combo tracker (campaign 2 round 189): hits within a two-second window build
+/// a combo whose multiplier grows by one every ten hits and caps at eight times;
+/// the window expiring resets the combo - scoring infrastructure in minimal
+/// deterministic form. Negative deltas leave the timer untouched.
+pub struct ComboTrack {
+    pub count: u64
+    pub timer: f32
+}
+
+/// Fresh idle tracker.
+pub fn combo_new() -> ComboTrack {
+    return ComboTrack { count: 0u64, timer: 0.0f32 }
+}
+
+/// Register a hit: continues an active combo or starts a new one; returns the
+/// current combo count and refreshes the window.
+pub fn combo_hit(mut c: ComboTrack) -> u64 {
+    if c.timer > 0.0f32 { c.count = c.count + 1u64 } else { c.count = 1u64 }
+    c.timer = 2.0f32
+    return c.count
+}
+
+/// Decay the window; expiry resets the combo to zero.
+pub fn combo_tick(mut c: ComboTrack, dt: f32) {
+    if dt <= 0.0f32 { return }
+    if c.timer > 0.0f32 {
+        c.timer = c.timer - dt
+        if c.timer <= 0.0f32 {
+            c.timer = 0.0f32
+            c.count = 0u64
+        }
+    }
+}
+
+/// Current multiplier: one plus one per ten hits, capped at eight.
+pub fn combo_mult(c: ComboTrack) -> u64 {
+    let m = 1u64 + c.count / 10u64
+    if m > 8u64 { return 8u64 }
+    return m
+}

@@ -945,3 +945,48 @@ test "engine: fsm resolves transitions and holds on unknown events" {
     assert fsm_next(f, 0u64, 3u64) == 2u64
     assert fsm_next(f, 0u64, 1u64) == 1u64
 }
+
+test "engine: combo builds within the window and caps its multiplier" {
+    // A fresh tracker is idle at one times.
+    let c = combo_new()
+    assert c.count == 0u64
+    assert combo_mult(c) == 1u64
+    // Ten hits build a two-times combo.
+    let n = 0u64
+    while n < 10u64 {
+        combo_hit(mut c)
+        n = n + 1u64
+    }
+    assert c.count == 10u64
+    assert combo_mult(c) == 2u64
+    // The window expiring resets everything.
+    combo_tick(mut c, 2.0f32)
+    assert c.count == 0u64
+    assert c.timer == 0.0f32
+    assert combo_mult(c) == 1u64
+    // Twenty-five hits reach three times.
+    n = 0u64
+    while n < 25u64 {
+        combo_hit(mut c)
+        n = n + 1u64
+    }
+    assert combo_mult(c) == 3u64
+    // Eighty hits cap at eight times.
+    n = 0u64
+    while n < 55u64 {
+        combo_hit(mut c)
+        n = n + 1u64
+    }
+    assert c.count == 80u64
+    assert combo_mult(c) == 8u64
+    // Partial decay keeps the combo; full expiry resets it.
+    combo_tick(mut c, 1.0f32)
+    assert c.count == 80u64
+    assert c.timer == 1.0f32
+    combo_tick(mut c, 1.5f32)
+    assert c.count == 0u64
+    // Negative deltas ignore.
+    combo_hit(mut c)
+    combo_tick(mut c, -1.0f32)
+    assert c.timer == 2.0f32
+}
