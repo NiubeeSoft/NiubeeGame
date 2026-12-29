@@ -176,6 +176,10 @@ pub fn cb_ground_query(w: CbWorld, x: f32, z: f32, from_y: f32, snap: f32) -> Op
     /// Tether radius (round 144): >0 projects the body back inside the sphere
     /// around tether_anchor after stepping (position-only projection).
     pub tether_len: f32 = 0.0f32
+    /// Motion mode (old round 355): 0 = full legacy collision; 1 = floors
+    /// only (walls never block); 2 = walls only (floors never catch) - Godot
+    /// CharacterBody MotionMode parity for the deterministic path.
+    pub motion_mode: u64 = 0u64
     /// Horizontal wall collision (round 164): when true, horizontal moves are
     /// refused against static/mover boxes whose vertical span overlaps the
     /// body (side-face collision); false keeps legacy pass-through behavior.
@@ -302,13 +306,13 @@ pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32
         let nx = cb.pos.x + dx
         // Wall collision (round 164): opt-in side-face blocking against
         // static/mover boxes with overlapping vertical span.
-        let wblock = cb.wall_collide && cb_wall_hit(w, cb, nx, cb.pos.z)
+        let wblock = cb.wall_collide && cb.motion_mode != 1u64 && cb_wall_hit(w, cb, nx, cb.pos.z)
         let blocked = (cb.grounded && cb_steep_ahead(w, cb, nx, cb.pos.z, max_tan, dx)) || wblock
         if !blocked { cb.pos.x = nx } else { cb.vel.x = 0.0f32 }
     }
     if dz != 0.0f32 {
         let nz = cb.pos.z + dz
-        let wblock = cb.wall_collide && cb_wall_hit(w, cb, cb.pos.x, nz)
+        let wblock = cb.wall_collide && cb.motion_mode != 1u64 && cb_wall_hit(w, cb, cb.pos.x, nz)
         let blocked = (cb.grounded && cb_steep_ahead(w, cb, cb.pos.x, nz, max_tan, dz)) || wblock
         if !blocked { cb.pos.z = nz } else { cb.vel.z = 0.0f32 }
     }
@@ -318,41 +322,48 @@ pub fn char_step(w: CbWorld, mut cb: CharBody, wish: Vec3, gravity: f32, dt: f32
     cb.on_slope = false
     let landed = false
     if cb.vel.y <= 0.0f32 {
-        let gq = cb_ground_query(w, cb.pos.x, cb.pos.z, cb.pos.y, snap)
-        // Mover platforms (round 155): kinematic boxes compete as ground
-        // surfaces; the highest candidate wins and landing on one carries the
-        // body with the platform velocity. Empty movers keep legacy behavior.
-        let mh = -1.0f32
-        let mi = 0u64
-        let mi0 = 0u64
-        while mi0 < w.movers.len() {
-            let b = w.movers[mi0]
-            let ox = (b.min.x <= cb.pos.x + cb.half) && (b.max.x >= cb.pos.x - cb.half)
-            let oz = (b.min.z <= cb.pos.z + cb.half) && (b.max.z >= cb.pos.z - cb.half)
-            if ox && oz && b.max.y <= cb.pos.y + snap && b.max.y > mh { mh = b.max.y; mi = mi0 }
-            mi0 = mi0 + 1u64
-        }
-        let gh = -1.0f32
-        let ramp = false
-        let from_mover = false
-        if gq is .Some(g) { gh = g.h; ramp = g.is_ramp }
-        if mh >= 0.0f32 && (gh < 0.0f32 || mh > gh) { gh = mh; ramp = false; from_mover = true }
-        if gh >= 0.0f32 {
-            if ny <= gh + 1.0e-4f32 {
-                // Land / stay on the surface.
-                cb.pos.y = gh
-                cb.vel.y = 0.0f32
-                cb.grounded = true
-                cb.on_slope = ramp
-                landed = true
-                if from_mover {
-                    let mv = w.mover_vels[mi]
-                    cb.pos.x = cb.pos.x + mv.x * dt
-                    cb.pos.z = cb.pos.z + mv.z * dt
+        if cb.motion_mode == 2u64 {
+            // Walls-only mode (old round 355): floors are not collidable and
+            // the body free-falls straight through them.
+            cb.pos.y = ny
+        } else {
+            let gq = cb_ground_query(w, cb.pos.x, cb.pos.z, cb.pos.y, snap)
+            // Mover platforms (round 155): kinematic boxes compete as ground
+            // surfaces; the highest candidate wins and landing on one carries the
+            // body with the platform velocity. Empty movers keep legacy behavior.
+            let mh = -1.0f32
+            let mi = 0u64
+            let mi0 = 0u64
+            while mi0 < w.movers.len() {
+                let b = w.movers[mi0]
+                let ox = (b.min.x <= cb.pos.x + cb.half) && (b.max.x >= cb.pos.x - cb.half)
+                let oz = (b.min.z <= cb.pos.z + cb.half) && (b.max.z >= cb.pos.z - cb.half)
+                if ox && oz && b.max.y <= cb.pos.y + snap && b.max.y > mh { mh = b.max.y; mi = mi0 }
+                mi0 = mi0 + 1u64
+            }
+            let gh = -1.0f32
+            let ramp = false
+            let from_mover = false
+            if gq is .Some(g) { gh = g.h; ramp = g.is_ramp }
+            if mh >= 0.0f32 && (gh < 0.0f32 || mh > gh) { gh = mh; ramp = false; from_mover = true }
+            if gh >= 0.0f32 {
+                if ny <= gh + 1.0e-4f32 {
+                    // Land / stay on the surface.
+                    cb.pos.y = gh
+                    cb.vel.y = 0.0f32
+                    cb.grounded = true
+                    cb.on_slope = ramp
+                    landed = true
+                    if from_mover {
+                        let mv = w.mover_vels[mi]
+                        cb.pos.x = cb.pos.x + mv.x * dt
+                        cb.pos.z = cb.pos.z + mv.z * dt
+                    }
                 }
             }
+            if !landed { cb.pos.y = ny }
+
         }
-        if !landed { cb.pos.y = ny }
     } else {
         // Ceiling collision (round 118): opt-in via check_ceiling; the head
         // stops at a static box's bottom face and upward velocity zeroes.
