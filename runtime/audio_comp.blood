@@ -41,6 +41,13 @@ pub const AUD_MAX_PLAYERS: u64 = 16u64
     pub vol_target: f32 = 0.0f32
     /// Fade speed in volume units per second; zero disables fading.
     pub fade_rate: f32 = 0.0f32
+    /// Vibrato depth (old round 366): sine LFO modulates the effective pitch
+    /// by (1 + depth*sin(2*pi*rate*vib_t)); 0 keeps legacy pitch bit-for-bit.
+    pub vib_depth: f32 = 0.0f32
+    /// Vibrato rate in hertz paired with the depth above.
+    pub vib_rate: f32 = 0.0f32
+    /// Vibrato phase accumulator advanced by aud_step.
+    pub vib_t: f32 = 0.0f32
     /// Loop region bounds in seconds (round 198): when loop_end > loop_start
     /// and is_loop, the playhead wraps inside [loop_start, loop_end); zero
     /// bounds keep legacy whole-stream looping.
@@ -183,8 +190,10 @@ pub fn aud_step(mut w: AudioWorld, dt: f32) {
     let i = 0u64
     while i < w.players.len() {
         let p = w.players[i]
+        w.players[i].vib_t = p.vib_t + dt
         if p.playing && p.stream_len > 0.0f32 {
-            let ph = p.playhead + dt * p.pitch_scale
+            let vib = 1.0f32 + p.vib_depth * std.f32.sin(6.2831853f32 * p.vib_rate * p.vib_t)
+            let ph = p.playhead + dt * p.pitch_scale * vib
             if p.is_loop {
                 if p.loop_end > p.loop_start {
                     // Region loop (round 198): wrap inside [start, end) by whole
@@ -378,7 +387,8 @@ pub fn aud_render_frame(mut w: AudioWorld, dt: f32) -> Vec<f32> {
                 j = j + 1u64
             }
             // Advance the playhead for the next frame.
-            let ph = p.playhead + dt * p.pitch_scale
+            let vib = 1.0f32 + p.vib_depth * std.f32.sin(6.2831853f32 * p.vib_rate * p.vib_t)
+            let ph = p.playhead + dt * p.pitch_scale * vib
             if p.is_loop {
                 while ph >= p.stream_len { ph = ph - p.stream_len }
             } else if ph >= p.stream_len {
