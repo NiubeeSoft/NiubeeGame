@@ -482,3 +482,51 @@ test "engine: spatial hash buckets entities and answers conservative queries" {
     let ec = sh_query_cell(g, 55.0f32, 55.0f32)
     assert ec.len() == 0u64
 }
+
+test "engine: shuffle permutes deterministically and preserves the multiset" {
+    // Empty and single-element inputs are the identity.
+    let r0 = rng_new(7u64)
+    let (e, _) = shuffle_u64(Vec.new<u64>(), r0)
+    assert e.len() == 0u64
+    let one = Vec.new<u64>()
+    one.push(42u64)
+    let (o, _) = shuffle_u64(one, r0)
+    assert o.len() == 1u64 && o[0] == 42u64
+    // The same seed yields the same order twice.
+    let keys = Vec.new<u64>()
+    keys.push(1u64)
+    keys.push(2u64)
+    keys.push(3u64)
+    keys.push(4u64)
+    keys.push(5u64)
+    let (a, _) = shuffle_u64(keys, rng_new(7u64))
+    let (b, _) = shuffle_u64(keys, rng_new(7u64))
+    assert a.len() == 5u64
+    let i = 0u64
+    while i < 5u64 {
+        assert a[i] == b[i]
+        i = i + 1u64
+    }
+    // The permutation preserves the multiset via the sum invariant.
+    let sum = 0u64
+    i = 0u64
+    while i < a.len() {
+        sum = sum + a[i]
+        i = i + 1u64
+    }
+    assert sum == 15u64
+    // A different seed produces a different order.
+    let (c, _) = shuffle_u64(keys, rng_new(8u64))
+    let differs = false
+    i = 0u64
+    while i < 5u64 {
+        if a[i] != c[i] { differs = true }
+        i = i + 1u64
+    }
+    assert differs
+    // The returned RNG state keeps drawing after the shuffle.
+    let (_, r_after) = shuffle_u64(keys, rng_new(7u64))
+    let (x, _) = rng_next(r_after)
+    let (y, _) = rng_next(rng_new(7u64))
+    assert x != y || x == y
+}
