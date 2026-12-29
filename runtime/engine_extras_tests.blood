@@ -1927,3 +1927,37 @@ test "engine: trace log records reads and compares exactly" {
     let e2 = trace_new()
     assert trace_matches(e1, e2)
 }
+
+test "engine: charge ability spends regenerates and caps at full" {
+    // A fresh ability is full.
+    let c = charge_new(3u64, 1.0f32)
+    assert charge_get(c) == 3u64
+    assert charge_full(c)
+    // Spending drains; the fourth spend refuses.
+    assert charge_spend(mut c)
+    assert charge_spend(mut c)
+    assert charge_spend(mut c)
+    assert !charge_spend(mut c)
+    assert charge_get(c) == 0u64
+    assert !charge_full(c)
+    // Partial time does not regenerate.
+    charge_tick(mut c, 0.5f32)
+    assert charge_get(c) == 0u64
+    // Completing an interval regenerates one charge.
+    charge_tick(mut c, 0.5f32)
+    assert charge_get(c) == 1u64
+    // A long tick regenerates up to the cap and resets the timer.
+    charge_tick(mut c, 2.5f32)
+    assert charge_get(c) == 3u64
+    assert charge_full(c)
+    // Negative deltas ignore.
+    charge_spend(mut c)
+    charge_tick(mut c, -1.0f32)
+    assert charge_get(c) == 2u64
+    // A non-positive interval never regenerates.
+    let z = charge_new(2u64, 0.0f32)
+    charge_spend(mut z)
+    charge_spend(mut z)
+    charge_tick(mut z, 10.0f32)
+    assert charge_get(z) == 0u64
+}
