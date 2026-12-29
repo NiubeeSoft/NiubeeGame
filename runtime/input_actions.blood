@@ -117,10 +117,18 @@ pub fn input_deadzone(v: f32, dz: f32) -> f32 {
     pub prev: u32
     pub pressed: u32   // bits that went 0->1 this update
     pub released: u32  // bits that went 1->0 this update
+    /// Auto-repeat bookkeeping (old round 307): per-bit continuous-hold time,
+    /// per-bit repeat timer and this update's repeat mask; Godot key-echo
+    /// parity once a hold passes rep_delay.
+    pub hold: [f32; 32]
+    pub rtimer: [f32; 32]
+    pub repeat: u32
+    pub rep_delay: f32 = 0.5f32
+    pub rep_rate: f32 = 0.1f32
 }
 
 pub fn input_edges_new() -> InputEdges {
-    InputEdges { prev: 0u32, pressed: 0u32, released: 0u32 }
+    InputEdges { prev: 0u32, pressed: 0u32, released: 0u32, hold: [0.0f32; 32], rtimer: [0.0f32; 32], repeat: 0u32 }
 }
 
 /// Update edges against the current button mask; call once per frame.
@@ -128,6 +136,37 @@ pub fn input_edges_update(mut e: InputEdges, btns: u32) -> InputEdges {
     e.pressed = btns & ~e.prev
     e.released = e.prev & ~btns
     e.prev = btns
+    return e
+}
+
+/// Auto-repeat update (old round 307): like input_edges_update but also
+/// tracks per-bit hold time; a held bit whose hold passed rep_delay emits a
+/// repeat edge every rep_rate seconds through e.repeat - Godot key-echo
+/// parity. Legacy input_edges_update stays untouched for non-repeat consumers.
+pub fn input_edges_repeat(mut e: InputEdges, btns: u32, dt: f32) -> InputEdges {
+    e.pressed = btns & ~e.prev
+    e.released = e.prev & ~btns
+    e.prev = btns
+    e.repeat = 0u32
+    let i = 0u64
+    while i < 32u64 {
+        let bit = (1u64 << i).to_u32()
+        let held = (btns & bit) != 0u32
+        if held {
+            e.hold[i] = e.hold[i] + dt
+            if e.hold[i] >= e.rep_delay {
+                e.rtimer[i] = e.rtimer[i] + dt
+                if e.rtimer[i] >= e.rep_rate {
+                    e.rtimer[i] = 0.0f32
+                    e.repeat = e.repeat | bit
+                }
+            }
+        } else {
+            e.hold[i] = 0.0f32
+            e.rtimer[i] = 0.0f32
+        }
+        i = i + 1u64
+    }
     return e
 }
 
