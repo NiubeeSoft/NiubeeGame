@@ -536,6 +536,76 @@ pub fn mb_title_x(b: MenuBar, i: u64, bar_w: f32) -> f32 {
     return bar_w * c.to_f32() / n.to_f32()
 }
 
+/// Tree view (old round 385): Godot Tree parity for the deterministic path -
+/// a flat row list with parent indices, per-row expansion state and ancestor-
+/// driven visibility filtering. Rows start collapsed like Godot items.
+pub struct TreeView {
+    pub parents: Vec<i64>
+    pub labels: Vec<str>
+    pub expanded: Vec<bool>
+}
+
+/// Fresh empty tree.
+pub fn tv_new() -> TreeView {
+    return TreeView { parents: Vec.new<i64>(), labels: Vec.new<str>(), expanded: Vec.new<bool>() }
+}
+
+/// Append a row under `parent` (-1 for a root) and return its index; always
+/// succeeds. The new row starts collapsed.
+pub fn tv_add(mut t: TreeView, parent: i64, move label: str) -> u64 {
+    t.parents.push(parent)
+    t.labels.push(label)
+    t.expanded.push(false)
+    return t.labels.len() - 1u64
+}
+
+/// Depth of row i: the number of ancestors above it. A malformed parent
+/// cycle stops at the row count instead of looping forever.
+pub fn tv_depth(t: TreeView, i: u64) -> u64 {
+    if i >= t.parents.len() { return 0u64 }
+    let d = 0u64
+    let cur = i
+    while t.parents[cur] >= 0i64 {
+        cur = t.parents[cur].to_u64()
+        if cur >= t.parents.len() { return t.parents.len() }
+        d = d + 1u64
+        if d >= t.parents.len() { return t.parents.len() }
+    }
+    return d
+}
+
+/// Flip a row's expansion state; out-of-range refuses.
+pub fn tv_toggle(mut t: TreeView, i: u64) -> bool {
+    if i >= t.expanded.len() { return false }
+    t.expanded[i] = !t.expanded[i]
+    return true
+}
+
+/// Number of rows whose every ancestor is expanded - the visible row count
+/// a renderer would lay out.
+pub fn tv_visible_count(t: TreeView) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < t.parents.len() {
+        let vis = true
+        let cur = i
+        while t.parents[cur] >= 0i64 {
+            let p = t.parents[cur].to_u64()
+            if p >= t.parents.len() || !t.expanded[p] { vis = false; break }
+            cur = p
+        }
+        if vis { n = n + 1u64 }
+        i = i + 1u64
+    }
+    return n
+}
+
+/// Label of row i, cloned; drifted indices stay empty.
+pub fn tv_label(t: TreeView, i: u64) -> str {
+    if i >= t.labels.len() { return "" }
+    return t.labels[i].clone()
+}
+
 /// Size-flag shrink constants (old round 370): where a control sits inside
 /// its anchor region when its desired size is smaller than that region -
 /// Godot's SIZE_SHRINK_BEGIN / CENTER / END flags.
