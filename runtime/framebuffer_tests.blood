@@ -156,3 +156,24 @@ test "framebuffer: BMP import decodes 24-bit rows bottom-up" {
     let jp = Vec.new<u8>()
     assert bmp_to_rgba(junk.view_of(), mut jp) == 0u64
 }
+
+test "framebuffer: sub-viewport blit copies and clips regions" {
+    let src = fb_new(8u64, 8u64)
+    fb_clear(mut src, 200u8, 0u8, 0u8)
+    let dst = fb_new(16u64, 16u64)
+    fb_clear(mut dst, 0u8, 0u8, 0u8)
+    let n = fb_blit_region(mut dst, src, 2u64, 2u64, 4u64, 4u64, 8u64, 8u64)
+    assert n == 16u64
+    let buf = uir_buf(dst)
+    // Inside the destination region: red.
+    let (r0, _g0, b0) = uir_at_w(buf, 16u64, 9u64, 9u64)
+    assert r0 == 200u8 && b0 == 0u8
+    // Outside: stays cleared.
+    let (r1, _g1, b1) = uir_at_w(buf, 16u64, 7u64, 7u64)
+    assert r1 == 0u8 && b1 == 0u8
+    let (r2, _g2, b2) = uir_at_w(buf, 16u64, 11u64, 11u64)
+    assert r2 == 200u8 && b2 == 0u8
+    // Over-source-edge region clips: only the intersecting part copies.
+    let n2 = fb_blit_region(mut dst, src, 6u64, 6u64, 4u64, 4u64, 0u64, 0u64)
+    assert n2 == 4u64
+}
