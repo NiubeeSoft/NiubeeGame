@@ -464,6 +464,41 @@ pub fn rscene_render_sub(s: RScene, meshes: Vec<Mesh>, w: u64, h: u64) -> Frameb
     return fb
 }
 
+/// Lightmap bake kernel (old round 380): accumulates static point-light
+/// contribution per grid cell - linear distance falloff times intensity,
+/// clamped into [0, 1] - Godot LightmapGI parity for the deterministic path.
+/// Cells sit at world (cx*cell, cy*cell, 0) row-major; lights outside a
+/// cell's range contribute nothing there.
+pub fn lm_bake(gw: u64, gh: u64, cell: f32, lpos: Vec<Vec3>, lint: Vec<f32>, lrange: Vec<f32>) -> Vec<f32> {
+    let out = Vec.filled<f32>(gw * gh, 0.0f32)
+    let li = 0u64
+    while li < lpos.len() {
+        let lp = lpos[li]
+        let inten = lint[li]
+        let rng = lrange[li]
+        let cy = 0u64
+        while cy < gh {
+            let cx = 0u64
+            while cx < gw {
+                let dx = lp.x - cx.to_f32() * cell
+                let dy = lp.y - cy.to_f32() * cell
+                let d = v3_len(v3(dx, dy, 0.0f32))
+                let f = if d >= rng { 0.0f32 } else { (1.0f32 - d / rng) * inten }
+                out[cy * gw + cx] = out[cy * gw + cx] + f
+                cx = cx + 1u64
+            }
+            cy = cy + 1u64
+        }
+        li = li + 1u64
+    }
+    let i = 0u64
+    while i < out.len() {
+        if out[i] > 1.0f32 { out[i] = 1.0f32 }
+        i = i + 1u64
+    }
+    return out
+}
+
 /// Point-lit rasterization (old round 250): same projection as the painter's
 /// first slice but each triangle's flat shade adds the point light's linear
 /// distance falloff times Lambert on the direction toward the light; outside
