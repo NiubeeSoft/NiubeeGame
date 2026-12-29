@@ -162,3 +162,41 @@ test "ui disabled: renders grayed out" {
     let (r2, g2, bl2) = uir_at_w(b2, 64u64, 16u64, 8u64)
     assert r2 == 102u8 && g2 == 51u8 && bl2 == 0u8
 }
+
+test "theme: palette resolver scales clamped look channels to bytes" {
+    // The default look resolves to black background and white foreground.
+    let t0 = uit_new()
+    let look0 = uit_look(t0, "Anything")
+    let o = Vec.new<u8>()
+    assert uit_palette(look0, mut o) == 6u64
+    assert o[0] == 0u8
+    assert o[1] == 0u8
+    assert o[2] == 0u8
+    assert o[3] == 255u8
+    assert o[4] == 255u8
+    assert o[5] == 255u8
+    // A themed record drives red foreground over a gray background.
+    let t1 = uit_new()
+    let rec = UiThemeRec { type_name: "Warn", fg_r: 1.0f32, fg_g: 0.0f32, fg_b: 0.0f32, fg_a: 1.0f32, bg_r: 0.5f32, bg_g: 0.5f32, bg_b: 0.5f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut t1, rec)
+    let look1 = uit_look(t1, "Warn")
+    let p = Vec.new<u8>()
+    uit_palette(look1, mut p)
+    // 0.5 * 255 truncates to 127; red foreground lands exactly.
+    assert p[0] == 127u8
+    assert p[1] == 127u8
+    assert p[2] == 127u8
+    assert p[3] == 255u8
+    assert p[4] == 0u8
+    assert p[5] == 0u8
+    // Out-of-range channels clamp instead of wrapping.
+    let t2 = uit_new()
+    let rec2 = UiThemeRec { type_name: "Hot", fg_r: 2.0f32, fg_g: -1.0f32, fg_b: 0.5f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut t2, rec2)
+    let look2 = uit_look(t2, "Hot")
+    let q = Vec.new<u8>()
+    uit_palette(look2, mut q)
+    assert q[3] == 255u8
+    assert q[4] == 0u8
+    assert q[5] == 127u8
+}
