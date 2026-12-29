@@ -1706,3 +1706,37 @@ test "engine: turn queue orders by initiative with id tiebreak" {
     tq_push(mut q, 10u64, 4u64)
     assert tq_peek(q) == 10u64
 }
+
+test "engine: gather node harvests depletes and regrows" {
+    // A fresh node is full and ready.
+    let n = gather_new(10u64, 2.0f32)
+    assert gather_stock(n) == 10u64
+    assert gather_ready(n)
+    // Partial harvest drains stock.
+    assert gather_harvest(mut n, 3u64) == 3u64
+    assert gather_stock(n) == 7u64
+    // Oversized harvest takes the rest and starts the respawn.
+    assert gather_harvest(mut n, 100u64) == 7u64
+    assert gather_stock(n) == 0u64
+    assert !gather_ready(n)
+    // Harvesting a cooling node refuses.
+    assert gather_harvest(mut n, 1u64) == 0u64
+    // Partial decay keeps the node empty.
+    gather_tick(mut n, 1.0f32)
+    assert gather_stock(n) == 0u64
+    assert !gather_ready(n)
+    // Full elapsed respawn regrows to maximum.
+    gather_tick(mut n, 1.5f32)
+    assert gather_stock(n) == 10u64
+    assert gather_ready(n)
+    // Zero amounts refuse.
+    assert gather_harvest(mut n, 0u64) == 0u64
+    // A non-positive cooldown means an emptied node never regrows.
+    let z = gather_new(5u64, 0.0f32)
+    assert gather_harvest(mut z, 5u64) == 5u64
+    assert gather_stock(z) == 0u64
+    assert gather_ready(z)
+    gather_tick(mut z, 10.0f32)
+    assert gather_stock(z) == 0u64
+    assert gather_harvest(mut z, 1u64) == 0u64
+}

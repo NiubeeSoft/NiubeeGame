@@ -2863,3 +2863,54 @@ pub fn tq_peek(q: TurnQueue) -> u64 {
 pub fn tq_count(q: TurnQueue) -> u64 {
     return q.entries.len()
 }
+
+
+/// Gather node (campaign 2 round 241): a harvestable resource with yield and
+/// respawn timer - gathering infrastructure in minimal deterministic form.
+/// Harvesting drains stock and starts the respawn cooldown when the node empties;
+/// ticking decays the cooldown and regrows the node to full when it elapses. A
+/// non-positive cooldown means an emptied node never regrows.
+pub struct GatherNode {
+    pub cur: u64
+    pub max: u64
+    pub cool: f32
+    pub cool_max: f32
+}
+
+/// Fresh node filled to the maximum.
+pub fn gather_new(max: u64, cool: f32) -> GatherNode {
+    return GatherNode { cur: max, max: max, cool: 0.0f32, cool_max: cool }
+}
+
+/// Harvest up to the requested amount; returns what was actually taken. Refuses
+/// zero amounts and empty or cooling nodes; emptying starts the respawn.
+pub fn gather_harvest(mut n: GatherNode, amt: u64) -> u64 {
+    if amt == 0u64 { return 0u64 }
+    if n.cool > 0.0f32 { return 0u64 }
+    let take = if n.cur < amt { n.cur } else { amt }
+    n.cur = n.cur - take
+    if n.cur == 0u64 && n.cool_max > 0.0f32 { n.cool = n.cool_max }
+    return take
+}
+
+/// Decay the respawn timer by dt; elapsing regrows the node to full.
+pub fn gather_tick(mut n: GatherNode, dt: f32) {
+    if dt <= 0.0f32 { return }
+    if n.cool > 0.0f32 {
+        n.cool = n.cool - dt
+        if n.cool <= 0.0f32 {
+            n.cool = 0.0f32
+            n.cur = n.max
+        }
+    }
+}
+
+/// Current stock.
+pub fn gather_stock(n: GatherNode) -> u64 {
+    return n.cur
+}
+
+/// Whether the node is off cooldown.
+pub fn gather_ready(n: GatherNode) -> bool {
+    return n.cool == 0.0f32
+}
