@@ -487,3 +487,37 @@ test "audio: bus solo silences off-path buses" {
     assert aud_bus_gain(w, 1u64) == 1.0f32
     assert aud_bus_gain(w, 2u64) == 1.0f32
 }
+
+test "audio: bus delay feeds previous samples back" {
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 4u64)
+    assert aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    let sv = Vec.new<f32>()
+    let si = 0u64
+    while si < 8u64 {
+        sv.push(1.0f32)
+        si = si + 1u64
+    }
+    assert aud_set_stream(mut w, 1u64, sv.view_of())
+    let b = AudBus { name: "fx".clone(), volume: 1.0f32, parent: 0u64 }
+    assert aud_add_bus(mut w, b)
+    aud_set_bus_delay(mut w, 1u64, 0.5f32)
+    w.players[0].bus = 1u64
+    // Constant input with half feedback: 1, 1.5, 1.75 exactly (dyadic).
+    let y1 = aud_delay_sample(mut w, 1u64)
+    assert y1 == 1.0f32
+    let y2 = aud_delay_sample(mut w, 1u64)
+    assert y2 == 1.5f32
+    let y3 = aud_delay_sample(mut w, 1u64)
+    assert y3 == 1.75f32
+    // A zero-feedback bus passes the raw sample.
+    let w2 = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 4u64)
+    assert aud_add_player(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    assert aud_set_stream(mut w2, 1u64, sv.view_of())
+    let b2 = AudBus { name: "dry".clone(), volume: 1.0f32, parent: 0u64 }
+    assert aud_add_bus(mut w2, b2)
+    w2.players[0].bus = 1u64
+    let d1 = aud_delay_sample(mut w2, 1u64)
+    let d2 = aud_delay_sample(mut w2, 1u64)
+    assert d1 == 1.0f32
+    assert d2 == 1.0f32
+}

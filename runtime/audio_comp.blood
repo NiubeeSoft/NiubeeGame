@@ -67,6 +67,10 @@ pub struct AudBus {
     /// solo path (self, ancestors or descendants) stay audible - Godot bus
     /// tree solo parity; all-false keeps legacy gains bit-for-bit.
     pub solo: bool = false
+    /// Delay feedback coefficient (old round 362): positive values feed the
+    /// previous sample back into this bus's output - AudioEffectDelay parity
+    /// in one-tap form; 0 bypasses the effect bit-for-bit.
+    pub delay_fb: f32 = 0.0f32
 }
 
 /// Listener pose + motion (round 49): orientation drives front/rear gain,
@@ -91,13 +95,15 @@ pub struct AudioWorld {
     pub buses: Vec<AudBus>
     /// Per-bus one-pole lowpass state (old round 302), parallel to buses.
     pub bus_lp: Vec<f32>
+    /// Per-bus one-tap delay memory (old round 362), parallel to buses.
+    pub delay_state: Vec<f32>
     /// Master bus volume (old round 199): multiplies every player's full gain
     /// like Godot's AudioServer master bus; 1.0 keeps legacy levels.
     pub master_volume: f32 = 1.0f32
 }
 
 pub fn aud_world_new(listener: Vec3, sr: u64) -> AudioWorld {
-    AudioWorld { players: Vec.new<AudPlayer>(), listener: listener, lstate: AudListener { pos: listener, forward: v3(0.0f32, 0.0f32, -1.0f32), vel: v3(0.0f32, 0.0f32, 0.0f32) }, sr: sr, streams: Vec.new<f32>(), buses: Vec.new<AudBus>(), bus_lp: Vec.new<f32>() }
+    AudioWorld { players: Vec.new<AudPlayer>(), listener: listener, lstate: AudListener { pos: listener, forward: v3(0.0f32, 0.0f32, -1.0f32), vel: v3(0.0f32, 0.0f32, 0.0f32) }, sr: sr, streams: Vec.new<f32>(), buses: Vec.new<AudBus>(), bus_lp: Vec.new<f32>(), delay_state: Vec.new<f32>() }
 }
 
 pub fn aud_set_listener_state(mut w: AudioWorld, ls: AudListener) {
@@ -476,6 +482,32 @@ pub fn aud_bus_gain(w: AudioWorld, bus: u64) -> f32 {
     return g
 }
 
+/// Set a bus's delay feedback coefficient (old round 362); 0 disables.
+pub fn aud_set_bus_delay(mut w: AudioWorld, bus: u64, fb: f32) {
+    if bus >= 1u64 && bus <= w.buses.len() { w.buses[bus - 1u64].delay_fb = fb }
+}
+
+/// Bus delay sample (old round 362): one-tap feedback delay y = x + fb*prev
+/// with the previous raw sample stored as next tap - AudioEffectDelay parity
+/// in kernel form. Zero feedback or an unregistered bus returns the raw
+/// sample untouched, keeping legacy audio bit-for-bit.
+pub fn aud_delay_sample(mut w: AudioWorld, id: u64) -> f32 {
+    let x = aud_current_sample(w, id)
+    let found = aud_index_of(w, id)
+    let have = false
+    let ai = 0u64
+    if found is .Some(v) { have = true; ai = v }
+    if !have { return x }
+    let p = w.players[ai]
+    if p.bus == 0u64 || p.bus > w.buses.len() { return x }
+    let bi = p.bus - 1u64
+    let fb = w.buses[bi].delay_fb
+    if fb <= 0.0f32 { return x }
+    let y = x + fb * w.delay_state[bi]
+    w.delay_state[bi] = y
+    return y
+}
+
 /// Set a bus's solo flag (old round 309); out-of-range ids are ignored.
 pub fn aud_set_bus_solo(mut w: AudioWorld, bus: u64, on: bool) {
     if bus >= 1u64 && bus <= w.buses.len() { w.buses[bus - 1u64].solo = on }
@@ -520,6 +552,7 @@ fn aud_bus_on_solo_path(w: AudioWorld, bus: u64) -> bool {
 pub fn aud_add_bus(mut w: AudioWorld, move b: AudBus) -> bool {
     w.buses.push(b)
     w.bus_lp.push(0.0f32)
+    w.delay_state.push(0.0f32)
     return true
 }
 
