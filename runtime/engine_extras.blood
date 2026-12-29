@@ -1912,3 +1912,51 @@ pub fn buff_left(t: BuffTrack, id: u64) -> f32 {
 pub fn buff_count(t: BuffTrack) -> u64 {
     return t.entries.len()
 }
+
+
+/// Path follower (campaign 2 round 197): moves a position along flat x-y
+/// waypoints at constant speed - AI movement infrastructure in minimal
+/// deterministic form. Each step advances toward the current target; reaching it
+/// snaps exactly and advances to the next waypoint; the final waypoint is
+/// terminal. Non-positive speeds or deltas leave the position untouched.
+pub struct PathFollower {
+    pub pts: Vec<f32>
+    pub x: f32
+    pub y: f32
+    pub speed: f32
+    pub ti: u64
+    pub done: bool
+}
+
+/// Fresh follower starting at the first waypoint; fewer than two waypoints is
+/// immediately done.
+pub fn path_new(move pts: Vec<f32>, speed: f32) -> PathFollower {
+    let f = PathFollower { pts: pts, x: 0.0f32, y: 0.0f32, speed: speed, ti: 1u64, done: false }
+    if f.pts.len() >= 2u64 {
+        f.x = f.pts[0]
+        f.y = f.pts[1]
+    }
+    if f.pts.len() < 4u64 { f.done = true }
+    return f
+}
+
+/// Advance by dt seconds; returns true once the final waypoint is reached.
+pub fn path_step(mut f: PathFollower, dt: f32) -> bool {
+    if f.done || f.speed <= 0.0f32 || dt <= 0.0f32 { return f.done }
+    let tx = f.pts[f.ti * 2u64]
+    let ty = f.pts[f.ti * 2u64 + 1u64]
+    let dx = tx - f.x
+    let dy = ty - f.y
+    let dist2 = dx * dx + dy * dy
+    let budget = f.speed * dt
+    if budget * budget >= dist2 {
+        f.x = tx
+        f.y = ty
+        if f.ti * 2u64 + 2u64 >= f.pts.len() { f.done = true } else { f.ti = f.ti + 1u64 }
+    } else {
+        let d = std.f32.sqrt(dist2)
+        f.x = f.x + dx / d * budget
+        f.y = f.y + dy / d * budget
+    }
+    return f.done
+}
