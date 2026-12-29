@@ -541,7 +541,7 @@ test "atlas: packer places tile images at grid cells" {
     bad.push(1u8)
     let tiles = Vec.new<Vec<u8>>()
     tiles.push(t0)
-    tiles.push(t1)
+    tiles.push(t1.clone())
     tiles.push(bad)
     let atlas = Vec.new<u8>()
     let n = atlas_pack_rgba(tiles, mut atlas)
@@ -597,4 +597,42 @@ test "render: rotated billboard samples the turned local frame" {
     let buf2 = uir_buf(fb2)
     let (r2, _g2, b2) = uir_at_w(buf2, 32u64, 8u64, 5u64)
     assert r2 == 200u8 && b2 == 0u8
+}
+
+test "atlas: slice recovers packed tiles byte-exactly" {
+    // Pack a red and a blue tile, then slice tile 1 back out.
+    let t0 = Vec.new<u8>()
+    let i0 = 0u64
+    while i0 < ATLAS_TILE * ATLAS_TILE {
+        t0.push(200u8); t0.push(0u8); t0.push(0u8); t0.push(255u8)
+        i0 = i0 + 1u64
+    }
+    let t1 = Vec.new<u8>()
+    let i1 = 0u64
+    while i1 < ATLAS_TILE * ATLAS_TILE {
+        t1.push(0u8); t1.push(0u8); t1.push(200u8); t1.push(255u8)
+        i1 = i1 + 1u64
+    }
+    let tiles = Vec.new<Vec<u8>>()
+    tiles.push(t0)
+    tiles.push(t1.clone())
+    let atlas = Vec.new<u8>()
+    let n = atlas_pack_rgba(tiles, mut atlas)
+    assert n == 2u64 * ATLAS_TILE * ATLAS_TILE
+    let side = ATLAS_N * ATLAS_TILE
+    let back = Vec.new<u8>()
+    let got = atlas_slice(atlas.view_of(), side, 1u64, mut back)
+    assert got == ATLAS_TILE * ATLAS_TILE
+    assert back.len() == t1.len()
+    let k = 0u64
+    let same = true
+    while k < back.len() {
+        if back[k] != t1[k] { same = false }
+        k = k + 1u64
+    }
+    assert same
+    // Out-of-range tiles refuse cleanly.
+    let junk = Vec.new<u8>()
+    assert atlas_slice(atlas.view_of(), side, 64u64, mut junk) == 0u64
+    assert junk.len() == 0u64
 }
