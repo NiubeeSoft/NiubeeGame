@@ -435,3 +435,34 @@ test "audio: fade step ramps volume toward the target" {
     let n2 = aud_fade_step(mut w0, 0.25f32)
     assert n2 == 0u64
 }
+
+test "audio: bus lowpass ramps successive samples" {
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 4u64)
+    let sv = Vec.new<f32>()
+    let si = 0u64
+    while si < 4u64 {
+        sv.push(1.0f32)
+        si = si + 1u64
+    }
+    assert aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    assert aud_set_stream(mut w, 1u64, sv.view_of())
+    // Register a bus with half-strength lowpass and route the player to it.
+    let b = AudBus { name: "fx".clone(), volume: 1.0f32, parent: 0u64 }
+    assert aud_add_bus(mut w, b)
+    aud_set_bus_cutoff(mut w, 1u64, 0.5f32)
+    w.players[0].bus = 1u64
+    // One-pole from rest: 0.5 then 0.75 exactly on a constant input.
+    let y1 = aud_sample_filtered(mut w, 1u64)
+    assert y1 == 0.5f32
+    let y2 = aud_sample_filtered(mut w, 1u64)
+    assert y2 == 0.75f32
+    // A zero-cutoff bus passes the raw sample immediately.
+    let w2 = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 4u64)
+    assert aud_add_player(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    assert aud_set_stream(mut w2, 1u64, sv.view_of())
+    let b2 = AudBus { name: "dry".clone(), volume: 1.0f32, parent: 0u64 }
+    assert aud_add_bus(mut w2, b2)
+    w2.players[0].bus = 1u64
+    let y3 = aud_sample_filtered(mut w2, 1u64)
+    assert y3 == 1.0f32
+}

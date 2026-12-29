@@ -60,6 +60,9 @@ pub struct AudBus {
     pub parent: u64
     /// Muted flag (round 148): true silences this bus and every child bus.
     pub muted: bool = false
+    /// Lowpass mix factor (old round 302): one-pole coefficient a in [0,1];
+    /// 0 bypasses the filter so legacy samples stay bit-for-bit.
+    pub cutoff: f32 = 0.0f32
 }
 
 /// Listener pose + motion (round 49): orientation drives front/rear gain,
@@ -82,13 +85,15 @@ pub struct AudioWorld {
     pub streams: Vec<f32>
     /// Mixing bus tree (round 139); empty means master-only mixing.
     pub buses: Vec<AudBus>
+    /// Per-bus one-pole lowpass state (old round 302), parallel to buses.
+    pub bus_lp: Vec<f32>
     /// Master bus volume (old round 199): multiplies every player's full gain
     /// like Godot's AudioServer master bus; 1.0 keeps legacy levels.
     pub master_volume: f32 = 1.0f32
 }
 
 pub fn aud_world_new(listener: Vec3, sr: u64) -> AudioWorld {
-    AudioWorld { players: Vec.new<AudPlayer>(), listener: listener, lstate: AudListener { pos: listener, forward: v3(0.0f32, 0.0f32, -1.0f32), vel: v3(0.0f32, 0.0f32, 0.0f32) }, sr: sr, streams: Vec.new<f32>(), buses: Vec.new<AudBus>() }
+    AudioWorld { players: Vec.new<AudPlayer>(), listener: listener, lstate: AudListener { pos: listener, forward: v3(0.0f32, 0.0f32, -1.0f32), vel: v3(0.0f32, 0.0f32, 0.0f32) }, sr: sr, streams: Vec.new<f32>(), buses: Vec.new<AudBus>(), bus_lp: Vec.new<f32>() }
 }
 
 pub fn aud_set_listener_state(mut w: AudioWorld, ls: AudListener) {
@@ -225,6 +230,33 @@ pub fn aud_fade_step(mut w: AudioWorld, dt: f32) -> u64 {
         i = i + 1u64
     }
     return n
+}
+
+/// Set a bus's lowpass mix factor (old round 302); 0 bypasses the filter.
+pub fn aud_set_bus_cutoff(mut w: AudioWorld, bus: u64, c: f32) {
+    if bus >= 1u64 && bus <= w.buses.len() { w.buses[bus - 1u64].cutoff = c }
+}
+
+/// Bus lowpass sample (old round 302): one-pole IIR y += a*(x-y) with a the
+/// bus cutoff mix factor and per-bus state carried across calls, so successive
+/// reads ramp toward the input - AudioEffectLowPassFilter parity in kernel
+/// form. Cutoff zero or an unregistered bus returns the raw sample untouched.
+pub fn aud_sample_filtered(mut w: AudioWorld, id: u64) -> f32 {
+    let x = aud_current_sample(w, id)
+    let found = aud_index_of(w, id)
+    let have = false
+    let ai = 0u64
+    if found is .Some(v) { have = true; ai = v }
+    if !have { return x }
+    let p = w.players[ai]
+    if p.bus == 0u64 || p.bus > w.buses.len() { return x }
+    let bi = p.bus - 1u64
+    let a = w.buses[bi].cutoff
+    if a <= 0.0f32 { return x }
+    let ac = if a > 1.0f32 { 1.0f32 } else { a }
+    let y = w.bus_lp[bi] + ac * (x - w.bus_lp[bi])
+    w.bus_lp[bi] = y
+    return y
 }
 
 /// Distance-attenuated gain for a player right now (volume included).
@@ -441,6 +473,7 @@ pub fn aud_bus_gain(w: AudioWorld, bus: u64) -> f32 {
 /// Register a mixing bus (round 139); its id is index+1 so 0 stays master.
 pub fn aud_add_bus(mut w: AudioWorld, move b: AudBus) -> bool {
     w.buses.push(b)
+    w.bus_lp.push(0.0f32)
     return true
 }
 
