@@ -1186,3 +1186,84 @@ test "ui render: themed menu bar and popup take colors from records" {
     assert sg == 127u8
     assert sb == 0u8
 }
+
+test "ui render: themed optbtn richtext and split take record colors" {
+    // A theme covering optbtn face/open, richtext base and split panes.
+    let th = uit_new()
+    let r1 = UiThemeRec { type_name: "OptBtnBg", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.2f32, bg_g: 0.2f32, bg_b: 0.25f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, r1)
+    let r2 = UiThemeRec { type_name: "OptBtnOpen", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 1.0f32, bg_g: 0.5f32, bg_b: 0.0f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, r2)
+    let r3 = UiThemeRec { type_name: "RichText", fg_r: 0.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, r3)
+    let r4 = UiThemeRec { type_name: "SplitPaneA", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.3f32, bg_g: 0.1f32, bg_b: 0.1f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, r4)
+    let r5 = UiThemeRec { type_name: "SplitPaneB", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.1f32, bg_g: 0.3f32, bg_b: 0.1f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, r5)
+    let r6 = UiThemeRec { type_name: "SplitBar", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.9f32, bg_g: 0.9f32, bg_b: 0.9f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, r6)
+    // The themed optbtn face takes its fill from OptBtnBg.
+    let pm = pm_new()
+    assert pm_add(mut pm, "One") == 0u64
+    assert pm_select(mut pm, 0u64)
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let rows = uir_draw_optbtn_theme(mut fb, pm, th, 8u64, 8u64, 40u64, 16u64)
+    assert rows == 0u64
+    let buf = uir_buf(fb)
+    let (fr, fg2, fb2) = uir_at_w(buf, 64u64, 44u64, 16u64)
+    // 0.2 * 255 truncates to 51 and 0.25 * 255 = 63.75 truncates to 63.
+    assert fr == 51u8
+    assert fg2 == 51u8
+    assert fb2 == 63u8
+    // Opening accents the border with OptBtnOpen orange.
+    assert pm_open(mut pm)
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    uir_draw_optbtn_theme(mut fb2, pm, th, 8u64, 8u64, 40u64, 16u64)
+    let buf2 = uir_buf(fb2)
+    let (ar, ag, ab) = uir_at_w(buf2, 64u64, 12u64, 8u64)
+    assert ar == 255u8
+    assert ag == 127u8
+    assert ab == 0u8
+    // The themed richtext paints its base run in cyan.
+    let fb3 = fb_new(64u64, 64u64)
+    fb_clear(mut fb3, 0u8, 0u8, 0u8)
+    let adv = uir_draw_richtext_theme(mut fb3, "plain", th, 4u64, 8u64)
+    assert adv > 0u64
+    let buf3 = uir_buf(fb3)
+    let cyan = 0u64
+    let sy = 0u64
+    while sy < 8u64 {
+        let sx = 4u64
+        while sx < 4u64 + uitext_width("plain", 1u64) {
+            let (pr, pg, pb) = uir_at_w(buf3, 64u64, sx, 8u64 + sy)
+            if pr < 100u8 && pg > 200u8 && pb > 200u8 { cyan = cyan + 1u64 }
+            sx = sx + 1u64
+        }
+        sy = sy + 1u64
+    }
+    assert cyan > 0u64
+    // The themed split paints its three tones from records.
+    let sp = split_new()
+    split_set(mut sp, 60.0f32, 24.0f32)
+    let fb4 = fb_new(64u64, 64u64)
+    fb_clear(mut fb4, 0u8, 0u8, 0u8)
+    let drawn = uir_draw_split_theme(mut fb4, sp, th, 2u64, 4u64, 60u64, 20u64, 4u64)
+    assert drawn == 2u64
+    let buf4 = uir_buf(fb4)
+    // Truncation: 0.3 * 255 = 76.5 -> 76 and 0.1 * 255 = 25.5 -> 25.
+    let (pa_r, pa_g, pa_b) = uir_at_w(buf4, 64u64, 10u64, 10u64)
+    assert pa_r == 76u8
+    assert pa_g == 25u8
+    assert pa_b == 25u8
+    let (sb_r, sb_g, sb_b) = uir_at_w(buf4, 64u64, 28u64, 10u64)
+    // 0.9 * 255 = 229.5 truncates to 229.
+    assert sb_r == 229u8
+    assert sb_g == 229u8
+    assert sb_b == 229u8
+    let (pb_r, pb_g, pb_b) = uir_at_w(buf4, 64u64, 40u64, 10u64)
+    assert pb_r == 25u8
+    assert pb_g == 76u8
+    assert pb_b == 25u8
+}

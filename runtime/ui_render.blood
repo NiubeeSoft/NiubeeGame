@@ -947,3 +947,124 @@ pub fn uir_draw_popmenu_theme(mut fb: Framebuffer, m: PopMenu, th: UiTheme, x0: 
     }
     return m.items.len()
 }
+
+
+/// Foreground lookup helper (campaign 2 round 18): sibling of uir_look_u8
+/// that resolves the fg triple instead of the bg one, keeping the legacy
+/// default bytes when no record exists for `name`.
+fn uir_look_fg_u8(th: UiTheme, name: str, def_r: u8, def_g: u8, def_b: u8, mut out: Vec<u8>) {
+    let fnd = uit_find(th, name)
+    let has = false
+    let z = 0u64
+    if fnd is .Some(v) { has = true; z = v }
+    let _ = z
+    if has {
+        let full = Vec.new<u8>()
+        uit_palette(uit_look(th, name), mut full)
+        out.push(full[3])
+        out.push(full[4])
+        out.push(full[5])
+    } else {
+        out.push(def_r)
+        out.push(def_g)
+        out.push(def_b)
+    }
+}
+
+/// Themed option button renderer (campaign 2 round 18): the face fill and the
+/// open-state accent resolve through OptBtnBg / OptBtnOpen records while the
+/// dropdown delegates to the themed popup renderer. Godot Theme-driven styling
+/// parity, fourth consumer of the palette resolver.
+pub fn uir_draw_optbtn_theme(mut fb: Framebuffer, m: PopMenu, th: UiTheme, x0: u64, y0: u64, bw: u64, bh: u64) -> u64 {
+    let of = Vec.new<u8>()
+    uir_look_u8(th, "OptBtnBg", 30u8, 34u8, 44u8, mut of)
+    let oo = Vec.new<u8>()
+    uir_look_u8(th, "OptBtnOpen", 60u8, 90u8, 160u8, mut oo)
+    // Face fill with the legacy gray border frame.
+    fb_fill_rect(mut fb, x0, y0, bw, bh, of[0], of[1], of[2])
+    fb_fill_rect(mut fb, x0, y0, bw, 1u64, 90u8, 90u8, 90u8)
+    fb_fill_rect(mut fb, x0, y0 + bh - 1u64, bw, 1u64, 90u8, 90u8, 90u8)
+    fb_fill_rect(mut fb, x0, y0, 1u64, bh, 90u8, 90u8, 90u8)
+    fb_fill_rect(mut fb, x0 + bw - 1u64, y0, 1u64, bh, 90u8, 90u8, 90u8)
+    // An open list accents the face border top and bottom.
+    if m.open {
+        fb_fill_rect(mut fb, x0, y0, bw, 1u64, oo[0], oo[1], oo[2])
+        fb_fill_rect(mut fb, x0, y0 + bh - 1u64, bw, 1u64, oo[0], oo[1], oo[2])
+    }
+    let face = pm_selected_text(m)
+    let _g = uir_draw_text_at(mut fb, face, x0 + 4u64, y0 + bh / 2u64 - 2u64, 1u64, 235u8, 235u8, 235u8)
+    return uir_draw_popmenu_theme(mut fb, m, th, x0, y0 + bh, 12u64)
+}
+
+/// Themed rich-text renderer (campaign 2 round 18): same segment painting as
+/// uir_draw_richtext but the base glyph color resolves through the RichText
+/// fg record with the legacy default kept when missing; tag colors stay
+/// inline. Fifth consumer of the palette resolver.
+pub fn uir_draw_richtext_theme(mut fb: Framebuffer, text: str, th: UiTheme, x0: u64, y0: u64) -> u64 {
+    let of = Vec.new<u8>()
+    uir_look_fg_u8(th, "RichText", 235u8, 235u8, 235u8, mut of)
+    let br = of[0]
+    let bgc = of[1]
+    let bb = of[2]
+    let cx = x0
+    let cr = br
+    let cg = bgc
+    let cb = bb
+    let i = 0u64
+    let seg_start = 0u64
+    while i < text.len() {
+        if text.byte(i) == 91u8 {
+            if i > seg_start {
+                let run = text[seg_start..i]
+                let _g = uir_draw_text_at(mut fb, run, cx, y0, 1u64, cr, cg, cb)
+                cx = cx + uitext_width(run, 1u64)
+            }
+            let j = i + 1u64
+            let close = text.len()
+            while j < text.len() {
+                if text.byte(j) == 93u8 { close = j; break }
+                j = j + 1u64
+            }
+            if close >= text.len() { break }
+            let tag = text[i + 1u64..close]
+            let closing = tag.starts_with("/")
+            let name = if closing { tag[1..tag.len()] } else { tag }
+            if name == "r" {
+                if closing { cr = br; cg = bgc; cb = bb } else { cr = 235u8; cg = 80u8; cb = 80u8 }
+            } else if name == "g" {
+                if closing { cr = br; cg = bgc; cb = bb } else { cr = 80u8; cg = 235u8; cb = 80u8 }
+            } else if name == "b" {
+                if closing { cr = br; cg = bgc; cb = bb } else { cr = 80u8; cg = 140u8; cb = 235u8 }
+            } else if name == "y" {
+                if closing { cr = br; cg = bgc; cb = bb } else { cr = 235u8; cg = 220u8; cb = 80u8 }
+            }
+            i = close + 1u64
+            seg_start = i
+        } else {
+            i = i + 1u64
+        }
+    }
+    if seg_start < text.len() {
+        let _g = uir_draw_text_at(mut fb, text[seg_start..text.len()], cx, y0, 1u64, cr, cg, cb)
+        cx = cx + uitext_width(text[seg_start..text.len()], 1u64)
+    }
+    return cx - x0
+}
+
+/// Themed split renderer (campaign 2 round 18): pane fills and the splitter
+/// bar resolve through SplitPaneA / SplitPaneB / SplitBar records with legacy
+/// fallbacks. Sixth consumer of the palette resolver.
+pub fn uir_draw_split_theme(mut fb: Framebuffer, s: SplitBox, th: UiTheme, x0: u64, y0: u64, w: u64, h: u64, split_w: u64) -> u64 {
+    let aw = s.offset.to_u64()
+    if aw + split_w >= w { return 0u64 }
+    let oa = Vec.new<u8>()
+    uir_look_u8(th, "SplitPaneA", 44u8, 48u8, 58u8, mut oa)
+    let ob = Vec.new<u8>()
+    uir_look_u8(th, "SplitPaneB", 24u8, 26u8, 32u8, mut ob)
+    let os = Vec.new<u8>()
+    uir_look_u8(th, "SplitBar", 90u8, 90u8, 90u8, mut os)
+    fb_fill_rect(mut fb, x0, y0, aw, h, oa[0], oa[1], oa[2])
+    fb_fill_rect(mut fb, x0 + aw, y0, split_w, h, os[0], os[1], os[2])
+    fb_fill_rect(mut fb, x0 + aw + split_w, y0, w - aw - split_w, h, ob[0], ob[1], ob[2])
+    return 2u64
+}
