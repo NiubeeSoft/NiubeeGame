@@ -58,10 +58,18 @@ pub const PHY_MAX_STATICS: u64 = 128u64
 pub struct PhyWorld {
     pub bodies: Vec<PhyBody>
     pub statics: Vec<AABB3>
+    /// Previous-step overlap set (old round 359): packed pair keys used by
+    /// phy_poll_events to diff entered/exited contacts - the signal source
+    /// behind Godot's body_entered/body_exited notifications.
+    pub ov_prev: Vec<u64>
+    /// Entered-contact pairs from the last poll (old round 359).
+    pub ev_entered: Vec<u64>
+    /// Exited-contact pairs from the last poll (old round 359).
+    pub ev_exited: Vec<u64>
 }
 
 pub fn phy_world_new() -> PhyWorld {
-    PhyWorld { bodies: Vec.new<PhyBody>(), statics: Vec.new<AABB3>() }
+    PhyWorld { bodies: Vec.new<PhyBody>(), statics: Vec.new<AABB3>(), ov_prev: Vec.new<u64>(), ev_entered: Vec.new<u64>(), ev_exited: Vec.new<u64>() }
 }
 
 /// Add a dynamic body. Fails on capacity or duplicate id.
@@ -265,6 +273,60 @@ pub fn phy_overlap_count(w: PhyWorld, box: AABB3) -> u64 {
 /// the approaching velocity component on that axis. Triggers never participate.
 /// Single pass per step keeps it cheap and jitter-free for resting stacks of
 /// two or three; deeper stacking is a documented limitation.
+/// Overlap event poll (old round 359): diffs the current dynamic-body
+/// overlap set against the previous one and fills ev_entered/ev_exited with
+/// packed pair keys - the deterministic source behind Godot's
+/// body_entered/body_exited signals. Returns the total event count.
+pub fn phy_poll_events(mut w: PhyWorld) -> u64 {
+    let n = w.bodies.len()
+    let cur = Vec.new<u64>()
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            let bi = w.bodies[i]
+            let bj = w.bodies[j]
+            let ai = aabb3_from_center(bi.pos, bi.half)
+            let aj = aabb3_from_center(bj.pos, bj.half)
+            if (ai.min.x < aj.max.x) && (ai.max.x > aj.min.x) &&
+               (ai.min.y < aj.max.y) && (ai.max.y > aj.min.y) &&
+               (ai.min.z < aj.max.z) && (ai.max.z > aj.min.z) {
+                cur.push(i * 1024u64 + j)
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    w.ev_entered = Vec.new<u64>()
+    w.ev_exited = Vec.new<u64>()
+    let ci = 0u64
+    while ci < cur.len() {
+        let key = cur[ci]
+        let found = false
+        let pi = 0u64
+        while pi < w.ov_prev.len() {
+            if w.ov_prev[pi] == key { found = true }
+            pi = pi + 1u64
+        }
+        if !found { w.ev_entered.push(key) }
+        ci = ci + 1u64
+    }
+    let pi = 0u64
+    while pi < w.ov_prev.len() {
+        let key = w.ov_prev[pi]
+        let found = false
+        let cj = 0u64
+        while cj < cur.len() {
+            if cur[cj] == key { found = true }
+            cj = cj + 1u64
+        }
+        if !found { w.ev_exited.push(key) }
+        pi = pi + 1u64
+    }
+    w.ov_prev = cur
+    return w.ev_entered.len() + w.ev_exited.len()
+}
+
 pub fn phy_separate_pairs(mut w: PhyWorld) {
     let n = w.bodies.len()
     let i = 0u64
