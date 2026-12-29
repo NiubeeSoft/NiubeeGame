@@ -1484,3 +1484,51 @@ pub fn hp_after(hp: u64, raw: u64, armor: u64) -> u64 {
     if d >= hp { return 0u64 }
     return hp - d
 }
+
+
+/// Loot table (campaign 2 round 177): weighted payload entries rolled with the
+/// seeded RNG - reward infrastructure in minimal deterministic form. Zero-weight
+/// entries refuse to join; an empty or all-zero table rolls the max-u64 sentinel
+/// and the returned RNG state continues the stream for further rolls.
+pub struct LootTable {
+    pub weights: Vec<u64>
+    pub payloads: Vec<u64>
+}
+
+/// Fresh empty table.
+pub fn loot_new() -> LootTable {
+    return LootTable { weights: Vec.new<u64>(), payloads: Vec.new<u64>() }
+}
+
+/// Add a weighted entry; zero weights refuse.
+pub fn loot_add(mut t: LootTable, w: u64, p: u64) -> bool {
+    if w == 0u64 { return false }
+    t.weights.push(w)
+    t.payloads.push(p)
+    return true
+}
+
+/// Number of entries.
+pub fn loot_count(t: LootTable) -> u64 {
+    return t.weights.len()
+}
+
+/// Roll one entry by weight; returns the payload and the advanced RNG state.
+pub fn loot_roll(t: LootTable, r: Rng) -> (u64, Rng) {
+    let total = 0u64
+    let i = 0u64
+    while i < t.weights.len() {
+        total = total + t.weights[i]
+        i = i + 1u64
+    }
+    if total == 0u64 { return (18446744073709551615u64, r) }
+    let (v, r2) = rng_next(r)
+    let pick = v % total
+    let j = 0u64
+    while j < t.weights.len() {
+        if pick < t.weights[j] { return (t.payloads[j], r2) }
+        pick = pick - t.weights[j]
+        j = j + 1u64
+    }
+    return (t.payloads[t.payloads.len() - 1u64], r2)
+}
