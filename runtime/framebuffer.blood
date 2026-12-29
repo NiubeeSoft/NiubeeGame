@@ -14,6 +14,44 @@ pub struct Framebuffer {
     pub px: Vec<u8>
 }
 
+/// BMP import (old round 311): parses a 24-bit uncompressed Windows BMP into
+/// the provided RGBA vector plus its row stride - Godot texture-import parity
+/// for the deterministic path. Rows are stored bottom-up and padded to
+/// 4-byte boundaries; anything else returns stride 0. Returns the stride.
+pub fn bmp_to_rgba(bytes: [u8], mut out: Vec<u8>) -> u64 {
+    if bytes.len() < 54u64 { return 0u64 }
+    // 'BM' magic.
+    if bytes[0] != 66u8 || bytes[1] != 77u8 { return 0u64 }
+    // Pixel-data offset at byte 10, DIB header size at 14 must be 40.
+    let off = bytes[10].to_u64() | (bytes[11].to_u64() << 8) | (bytes[12].to_u64() << 16) | (bytes[13].to_u64() << 24)
+    let dib = bytes[14].to_u64() | (bytes[15].to_u64() << 8) | (bytes[16].to_u64() << 16) | (bytes[17].to_u64() << 24)
+    if dib != 40u64 { return 0u64 }
+    let w = bytes[18].to_u64() | (bytes[19].to_u64() << 8) | (bytes[20].to_u64() << 16) | (bytes[21].to_u64() << 24)
+    let h_raw = bytes[22].to_u64() | (bytes[23].to_u64() << 8) | (bytes[24].to_u64() << 16) | (bytes[25].to_u64() << 24)
+    let bpp = bytes[28].to_u64() | (bytes[29].to_u64() << 8) | (bytes[30].to_u64() << 16) | (bytes[31].to_u64() << 24)
+    if bpp != 24u64 { return 0u64 }
+    let h = if h_raw >= 0u64 { h_raw } else { 0u64 - h_raw }
+    if w == 0u64 || h == 0u64 { return 0u64 }
+    let row_pad = (w * 3u64 + 3u64) / 4u64 * 4u64
+    if off + row_pad * h > bytes.len() { return 0u64 }
+    let yi = 0u64
+    while yi < h {
+        // BMP rows run bottom-up.
+        let src_row = off + row_pad * (h - 1u64 - yi)
+        let xi = 0u64
+        while xi < w {
+            let b = src_row + xi * 3u64
+            out.push(bytes[b + 2u64])
+            out.push(bytes[b + 1u64])
+            out.push(bytes[b])
+            out.push(255u8)
+            xi = xi + 1u64
+        }
+        yi = yi + 1u64
+    }
+    return w
+}
+
 /// Byte offset of pixel (x, y) in the buffer for a framebuffer `w` wide.
 pub fn fb_offset(w: u64, x: u64, y: u64) -> u64 {
     (y * w + x) * 4u64

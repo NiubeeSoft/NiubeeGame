@@ -108,3 +108,51 @@ test "fb: blit_rgb_shifted returns 0 when the output buffer is too small" {
     let n = fb_blit_rgb_shifted(fb, mut out, 0i64, 0i64)
     assert n == 0u64
 }
+
+test "framebuffer: BMP import decodes 24-bit rows bottom-up" {
+    // 2x2 24bpp BMP: rows bottom-up, each row padded to 8 bytes.
+    let b = Vec.new<u8>()
+    // File header: 'BM', size, reserved, pixel offset 54.
+    b.push(66u8); b.push(77u8)
+    b.push(0u8); b.push(0u8); b.push(0u8); b.push(0u8)
+    b.push(0u8); b.push(0u8); b.push(0u8); b.push(0u8)
+    b.push(54u8); b.push(0u8); b.push(0u8); b.push(0u8)
+    // DIB header: 40 bytes, width 2, height 2, planes 1, bpp 24.
+    b.push(40u8); b.push(0u8); b.push(0u8); b.push(0u8)
+    b.push(2u8); b.push(0u8); b.push(0u8); b.push(0u8)
+    b.push(2u8); b.push(0u8); b.push(0u8); b.push(0u8)
+    b.push(1u8); b.push(0u8)
+    b.push(24u8); b.push(0u8)
+    b.push(0u8); b.push(0u8); b.push(0u8); b.push(0u8)  // compression
+    b.push(0u8); b.push(0u8); b.push(0u8); b.push(0u8)  // image size
+    b.push(0u8); b.push(0u8); b.push(0u8); b.push(0u8)  // x ppc
+    b.push(0u8); b.push(0u8); b.push(0u8); b.push(0u8)  // y ppc
+    b.push(0u8); b.push(0u8); b.push(0u8); b.push(0u8)  // colors
+    b.push(0u8); b.push(0u8); b.push(0u8); b.push(0u8)  // important
+    // Bottom row first: (255,0,0) (0,255,0) + 2 pad bytes.
+    b.push(0u8); b.push(0u8); b.push(255u8)
+    b.push(0u8); b.push(255u8); b.push(0u8)
+    b.push(0u8); b.push(0u8)
+    // Top row: (0,0,255) (255,255,0) + 2 pad bytes.
+    b.push(255u8); b.push(0u8); b.push(0u8)
+    b.push(0u8); b.push(255u8); b.push(255u8)
+    b.push(0u8); b.push(0u8)
+    let px = Vec.new<u8>()
+    let stride = bmp_to_rgba(b.view_of(), mut px)
+    assert stride == 2u64
+    assert px.len() == 16u64
+    // Top-left pixel is the top row's first texel: blue.
+    assert px[0] == 0u8 && px[1] == 0u8 && px[2] == 255u8
+    // Bottom-left is the bottom row's first texel: red.
+    let i2 = stride * 4u64
+    assert px[i2] == 255u8 && px[i2 + 1u64] == 0u8 && px[i2 + 2u64] == 0u8
+    // Garbage input refuses cleanly.
+    let junk = Vec.new<u8>()
+    let ji = 0u64
+    while ji < 60u64 {
+        junk.push(0u8)
+        ji = ji + 1u64
+    }
+    let jp = Vec.new<u8>()
+    assert bmp_to_rgba(junk.view_of(), mut jp) == 0u64
+}
