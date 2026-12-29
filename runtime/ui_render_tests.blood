@@ -984,3 +984,59 @@ test "ui render: option button shows the face selection and drops the list" {
     assert sg == 90u8
     assert sb == 160u8
 }
+
+test "ui render: richtext paints colored runs per bbcode tag" {
+    // A red run followed by a plain run.
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let adv = uir_draw_richtext(mut fb, "[r]RED[/r] ok", 4u64, 8u64)
+    assert adv > 0u64
+    let buf = uir_buf(fb)
+    // Red ink exists somewhere in the first run band.
+    let w_red = uitext_width("RED", 1u64)
+    let red_ink = 0u64
+    let sx = 0u64
+    while sx < w_red {
+        let (pr, pg, pb) = uir_at_w(buf, 64u64, 4u64 + sx, 11u64)
+        if pr > 200u8 && pg < 150u8 && pb < 150u8 { red_ink = red_ink + 1u64 }
+        sx = sx + 1u64
+    }
+    assert red_ink > 0u64
+    // Plain ink (all channels bright) exists in the trailing run band.
+    let x_plain = 4u64 + w_red
+    let white_ink = 0u64
+    let sy = 0u64
+    while sy < 8u64 {
+        let sx2 = x_plain
+        while sx2 < x_plain + uitext_width(" ok", 1u64) {
+            let (pr, pg, pb) = uir_at_w(buf, 64u64, sx2, 8u64 + sy)
+            if pr > 200u8 && pg > 200u8 && pb > 200u8 { white_ink = white_ink + 1u64 }
+            sx2 = sx2 + 1u64
+        }
+        sy = sy + 1u64
+    }
+    assert white_ink > 0u64
+    // A green tag colors its run; the closing tag restores white.
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    let adv2 = uir_draw_richtext(mut fb2, "[g]GO[/g]", 4u64, 8u64)
+    assert adv2 > 0u64
+    let buf2 = uir_buf(fb2)
+    let w_go = uitext_width("GO", 1u64)
+    let green_ink = 0u64
+    let sx3 = 0u64
+    while sx3 < w_go {
+        let (pr, pg, pb) = uir_at_w(buf2, 64u64, 4u64 + sx3, 11u64)
+        if pg > 200u8 && pr < 150u8 && pb < 150u8 { green_ink = green_ink + 1u64 }
+        sx3 = sx3 + 1u64
+    }
+    assert green_ink > 0u64
+    // Unclosed brackets paint literally without crashing.
+    let fb3 = fb_new(32u64, 32u64)
+    fb_clear(mut fb3, 0u8, 0u8, 0u8)
+    let adv3 = uir_draw_richtext(mut fb3, "[b", 2u64, 4u64)
+    assert adv3 > 0u64
+    // Empty text advances zero.
+    let adv4 = uir_draw_richtext(mut fb3, "", 2u64, 4u64)
+    assert adv4 == 0u64
+}

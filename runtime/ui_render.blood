@@ -752,3 +752,59 @@ pub fn uir_draw_optbtn(mut fb: Framebuffer, m: PopMenu, x0: u64, y0: u64, bw: u6
     // Open menus drop their list under the face.
     return uir_draw_popmenu(mut fb, m, x0, y0 + bh, 12u64)
 }
+
+
+/// Rich-text segment renderer (campaign 2 round 8): paints BBCode-marked text
+/// as colored runs - the one-character tags [r], [g], [b] and [y] switch the
+/// glyph color until their closing tag, unknown tags leave the color alone and
+/// unclosed brackets paint literally - Godot RichTextLabel parity for the
+/// deterministic path in minimal form. Returns the horizontal advance in
+/// pixels so callers can chain widgets after the text.
+pub fn uir_draw_richtext(mut fb: Framebuffer, text: str, x0: u64, y0: u64) -> u64 {
+    let cx = x0
+    let cr = 235u8
+    let cg = 235u8
+    let cb = 235u8
+    let i = 0u64
+    let seg_start = 0u64
+    while i < text.len() {
+        if text.byte(i) == 91u8 {
+            // Flush the plain run accumulated before this tag.
+            if i > seg_start {
+                let run = text[seg_start..i]
+                let _g = uir_draw_text_at(mut fb, run, cx, y0, 1u64, cr, cg, cb)
+                cx = cx + uitext_width(run, 1u64)
+            }
+            // Read the tag body up to its closing bracket.
+            let j = i + 1u64
+            let close = text.len()
+            while j < text.len() {
+                if text.byte(j) == 93u8 { close = j; break }
+                j = j + 1u64
+            }
+            if close >= text.len() { break }
+            let tag = text[i + 1u64..close]
+            let closing = tag.starts_with("/")
+            let name = if closing { tag[1..tag.len()] } else { tag }
+            if name == "r" {
+                if closing { cr = 235u8; cg = 235u8; cb = 235u8 } else { cr = 235u8; cg = 80u8; cb = 80u8 }
+            } else if name == "g" {
+                if closing { cr = 235u8; cg = 235u8; cb = 235u8 } else { cr = 80u8; cg = 235u8; cb = 80u8 }
+            } else if name == "b" {
+                if closing { cr = 235u8; cg = 235u8; cb = 235u8 } else { cr = 80u8; cg = 140u8; cb = 235u8 }
+            } else if name == "y" {
+                if closing { cr = 235u8; cg = 235u8; cb = 235u8 } else { cr = 235u8; cg = 220u8; cb = 80u8 }
+            }
+            i = close + 1u64
+            seg_start = i
+        } else {
+            i = i + 1u64
+        }
+    }
+    // Flush the trailing run after the last tag.
+    if seg_start < text.len() {
+        let _g = uir_draw_text_at(mut fb, text[seg_start..text.len()], cx, y0, 1u64, cr, cg, cb)
+        cx = cx + uitext_width(text[seg_start..text.len()], 1u64)
+    }
+    return cx - x0
+}
