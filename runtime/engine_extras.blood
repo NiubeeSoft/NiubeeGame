@@ -2002,3 +2002,37 @@ pub fn steer_arrive(px: f32, py: f32, tx: f32, ty: f32, speed: f32, radius: f32)
     let scale = d / radius
     return (dx / d * speed * scale, dy / d * speed * scale)
 }
+
+
+/// Snapshot interpolator (campaign 2 round 201): blends previous and next
+/// position snapshots element-wise - netcode state reconstruction infrastructure
+/// in minimal deterministic form. Mismatched lengths refuse by sampling empty;
+/// alpha clamps into zero-one so extrapolation never leaks.
+pub struct SnapLerp {
+    pub prev: Vec<f32>
+    pub next: Vec<f32>
+}
+
+/// Fresh interpolator holding two snapshots.
+pub fn snap_new(move prev: Vec<f32>, move next: Vec<f32>) -> SnapLerp {
+    return SnapLerp { prev: prev, next: next }
+}
+
+/// Element-wise blend at an alpha; empty when the snapshots differ in length.
+pub fn snap_sample(s: SnapLerp, alpha: f32) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    if s.prev.len() != s.next.len() { return out }
+    let c = if alpha < 0.0f32 { 0.0f32 } else { if alpha > 1.0f32 { 1.0f32 } else { alpha } }
+    let i = 0u64
+    while i < s.prev.len() {
+        out.push(s.prev[i] + (s.next[i] - s.prev[i]) * c)
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Number of blended elements; zero when the snapshots mismatch.
+pub fn snap_count(s: SnapLerp) -> u64 {
+    if s.prev.len() != s.next.len() { return 0u64 }
+    return s.prev.len()
+}
