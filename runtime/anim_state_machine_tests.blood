@@ -102,3 +102,31 @@ test "asm: identical machines stay bit-identical" {
     assert a.st.t == b.st.t
     assert a.started == b.started
 }
+
+test "asm: crossfade weight ramps after a transition" {
+    let m = asm_new(0u64)
+    assert asm_add_state(mut m, 0u64, asm_clip(8.0f32, ANIM_LOOP))
+    assert asm_add_state(mut m, 1u64, asm_clip(12.0f32, ANIM_LOOP))
+    assert asm_add_transition(mut m, 0u64, 1u64, ASC_PARAM_GT, 0u64, 0.5f32, 0u64)
+    asm_play(mut m)
+    m.xfade_dur = 0.4f32
+    // No fade yet: weight sits at one.
+    assert asm_blend_weight(m) == 1.0f32
+    let hi = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let r = asm_step(mut m, 0.1f32, hi)
+    if r is .Some(v) { assert v == 1u64 } else { assert false }
+    // The firing step itself starts the fade at zero weight.
+    assert m.xf_active
+    assert m.xf_from == 0u64
+    assert asm_blend_weight(m) == 0.0f32
+    // Each later step advances the ramp by a quarter of the duration.
+    asm_step(mut m, 0.1f32, hi)
+    assert asm_blend_weight(m) == 0.25f32
+    asm_step(mut m, 0.1f32, hi)
+    assert asm_blend_weight(m) == 0.5f32
+    // Past the duration the fade retires and weight returns to one.
+    asm_step(mut m, 0.1f32, hi)
+    asm_step(mut m, 0.1f32, hi)
+    assert !m.xf_active
+    assert asm_blend_weight(m) == 1.0f32
+}

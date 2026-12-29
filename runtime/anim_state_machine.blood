@@ -41,6 +41,14 @@ pub struct AnimStateMachine {
     pub current: u64
     pub st: AnimState
     pub started: bool
+    /// Transition crossfade duration (old round 305): positive values ramp
+    /// the blend weight from the outgoing state over this many seconds;
+    /// zero keeps legacy instant switching bit-for-bit.
+    pub xfade_dur: f32 = 0.0f32
+    /// Outgoing state of the active crossfade and its elapsed time.
+    pub xf_from: u64 = 0u64
+    pub xf_t: f32 = 0.0f32
+    pub xf_active: bool = false
 }
 
 pub fn asm_new(start: u64) -> AnimStateMachine {
@@ -97,8 +105,24 @@ pub fn asm_current(m: AnimStateMachine) -> u64 {
 /// the current state. Returns Some(destination) when a transition fired (the
 /// destination clip restarts from frame zero), None otherwise. The parameter
 /// vector carries the game's decision data (speeds, flags as floats).
+/// Blend weight of the active transition crossfade (old round 305): 0 at the
+/// outgoing clip, 1 once the duration elapses; 1 always when no fade is
+/// configured or running - AnimationTree transition-xfade parity.
+pub fn asm_blend_weight(m: AnimStateMachine) -> f32 {
+    if !m.xf_active || m.xfade_dur <= 0.0f32 { return 1.0f32 }
+    let w = m.xf_t / m.xfade_dur
+    if w < 0.0f32 { return 0.0f32 }
+    if w > 1.0f32 { return 1.0f32 }
+    return w
+}
+
 pub fn asm_step(mut m: AnimStateMachine, dt: f32, params: [f32]) -> Option<u64> {
     if !m.started { return .None }
+    // Advance an active crossfade (old round 305).
+    if m.xf_active {
+        m.xf_t = m.xf_t + dt
+        if m.xf_t >= m.xfade_dur { m.xf_active = false }
+    }
     // Find the current state's clip and tick it.
     let clip = ANIM_ZERO
     let have_clip = false
@@ -131,7 +155,17 @@ pub fn asm_step(mut m: AnimStateMachine, dt: f32, params: [f32]) -> Option<u64> 
     }
     if best < 0i64 { return .None }
     let dest = m.trans[best.to_u64()].to
+    // Crossfade bookkeeping (old round 305): remember the outgoing state so
+    // consumers can mix the two clips while the weight ramps to one.
+    let old = m.current
     m.current = dest
     m.st = anim_state_new()
+    if m.xfade_dur > 0.0f32 {
+        m.xf_from = old
+        m.xf_t = 0.0f32
+        m.xf_active = true
+    } else {
+        m.xf_active = false
+    }
     return .Some(dest)
 }
