@@ -300,7 +300,30 @@ pub fn fb_draw_tilemap(mut fb: Framebuffer, tm: Tilemap, ox: f32, oy: f32, atlas
 /// screen-space quad with atlas texels sampled by local uv and tinted by the
 /// bill's rgb channels - Sprite3D-style quad rendering for the runtime path.
 /// Returns the painted pixel count.
+/// Static billboard paint (legacy entry point): every bill samples the same
+/// atlas tile.
 pub fn fb_draw_billboards(mut fb: Framebuffer, bills: Vec<RBillboard>, ox: f32, oy: f32, scale: f32, tile: u64, atlas: [u8], aw: u64) -> u64 {
+    return fb_billboards_at(mut fb, bills, ox, oy, scale, tile, atlas, aw)
+}
+
+/// Animated billboard paint (old round 315): the frame index offsets the base
+/// tile so successive frames sample successive atlas tiles - AnimatedSprite2D
+/// frame selection parity for the deterministic path. Frames wrap inside the
+/// atlas tile count.
+pub fn fb_draw_billboards_frame(mut fb: Framebuffer, bills: Vec<RBillboard>, ox: f32, oy: f32, scale: f32, tile: u64, frame: u64, atlas: [u8], aw: u64) -> u64 {
+    let span = niubee_runtime_span()
+    let eff = if span > 0u64 { (tile + frame) % span } else { tile }
+    return fb_billboards_at(mut fb, bills, ox, oy, scale, eff, atlas, aw)
+}
+
+/// Atlas tile capacity helper (top level: keeps the frame wrapper branch-free).
+fn niubee_runtime_span() -> u64 {
+    return ATLAS_N * ATLAS_N
+}
+
+/// Billboard paint kernel (old round 315): shared by the static and animated
+/// entry points; `tile` is already the effective atlas tile for this draw.
+fn fb_billboards_at(mut fb: Framebuffer, bills: Vec<RBillboard>, ox: f32, oy: f32, scale: f32, tile: u64, atlas: [u8], aw: u64) -> u64 {
     let n = 0u64
     let i = 0u64
     while i < bills.len() {
