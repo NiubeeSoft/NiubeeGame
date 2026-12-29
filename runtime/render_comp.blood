@@ -699,3 +699,31 @@ pub fn light2d_atten(energy: f32, range: f32, dist: f32) -> f32 {
     let k = 1.0f32 - dist / range
     return energy * k * k
 }
+
+
+/// Lightmap sample (campaign 2 round 124): bilinear interpolation of a
+/// lightmap grid at a world position - Godot's lightmap-probe sampling in
+/// minimal deterministic form. Out-of-grid positions clamp to the edge texel
+/// and malformed grids return zero safely.
+pub fn lm_sample(map: Vec<f32>, gw: u64, gh: u64, cell: f32, x: f32, y: f32) -> f32 {
+    if gw == 0u64 || gh == 0u64 || map.len() != gw * gh { return 0.0f32 }
+    let gxm = (gw - 1u64).to_f32()
+    let gym = (gh - 1u64).to_f32()
+    let rx = x / cell
+    let ry = y / cell
+    let cx = if rx < 0.0f32 { 0.0f32 } else { if rx > gxm { gxm } else { rx } }
+    let cy = if ry < 0.0f32 { 0.0f32 } else { if ry > gym { gym } else { ry } }
+    let ix = cx.to_u64()
+    let iy = cy.to_u64()
+    let fx = cx - ix.to_f32()
+    let fy = cy - iy.to_f32()
+    let ix1 = if ix + 1u64 < gw { ix + 1u64 } else { ix }
+    let iy1 = if iy + 1u64 < gh { iy + 1u64 } else { iy }
+    let v00 = map[iy * gw + ix]
+    let v10 = map[iy * gw + ix1]
+    let v01 = map[iy1 * gw + ix]
+    let v11 = map[iy1 * gw + ix1]
+    let top = v00 + (v10 - v00) * fx
+    let bot = v01 + (v11 - v01) * fx
+    return top + (bot - top) * fy
+}
