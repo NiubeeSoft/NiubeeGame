@@ -1411,3 +1411,46 @@ test "engine: crafting checks pooled requirements and consumes atomically" {
     assert craft_craft(mut inv, r4)
     assert inv_total(inv, 10u64) == 1u64
 }
+
+test "engine: trade buys debits wallet and sells back at half cost" {
+    // One offer: item 10 for 50 coin. Stock the wallet.
+    let offers = Vec.new<TradeOffer>()
+    offers.push(TradeOffer { item: 10u64, cost: 50u64 })
+    let w = wallet_new()
+    wallet_credit(mut w, 1u64, 100u64)
+    let inv = inv_new(2u64)
+    // Affordability tracks the balance.
+    assert trade_can_afford(w, offers, 0u64, 1u64)
+    assert !trade_can_afford(w, offers, 9u64, 1u64)
+    // Two buys debit the wallet and stock the item.
+    assert trade_buy(mut inv, mut w, offers, 0u64, 1u64)
+    assert wallet_balance(w, 1u64) == 50u64
+    assert inv_total(inv, 10u64) == 1u64
+    assert trade_buy(mut inv, mut w, offers, 0u64, 1u64)
+    assert wallet_balance(w, 1u64) == 0u64
+    assert inv_total(inv, 10u64) == 2u64
+    // A third buy refuses on the empty wallet leaving state untouched.
+    assert !trade_buy(mut inv, mut w, offers, 0u64, 1u64)
+    assert wallet_balance(w, 1u64) == 0u64
+    assert inv_total(inv, 10u64) == 2u64
+    // Selling returns half cost and drains stock.
+    let e1 = trade_sell(mut inv, mut w, offers, 0u64, 1u64)
+    assert e1 == 25u64
+    assert wallet_balance(w, 1u64) == 25u64
+    assert inv_total(inv, 10u64) == 1u64
+    // Out-of-range and zero-cost-edge cases refuse safely.
+    assert trade_sell(mut inv, mut w, offers, 9u64, 1u64) == 0u64
+    let cheap = Vec.new<TradeOffer>()
+    cheap.push(TradeOffer { item: 11u64, cost: 1u64 })
+    let inv2 = inv_new(2u64)
+    let w2 = wallet_new()
+    wallet_credit(mut w2, 1u64, 10u64)
+    inv_add(mut inv2, 11u64, 1u64, 10u64)
+    // Half of one is zero: the sale refuses and stock stays.
+    assert trade_sell(mut inv2, mut w2, cheap, 0u64, 1u64) == 0u64
+    assert inv_total(inv2, 11u64) == 1u64
+    // Selling with no stock refuses.
+    let inv3 = inv_new(2u64)
+    let w3 = wallet_new()
+    assert trade_sell(mut inv3, mut w3, offers, 0u64, 1u64) == 0u64
+}

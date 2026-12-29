@@ -2434,3 +2434,42 @@ pub fn craft_craft(mut inv: Inventory, reqs: Vec<CraftReq>) -> bool {
     }
     return true
 }
+
+
+/// Trade listing (campaign 2 round 218): one vendor offer pairing an item id with
+/// a currency cost - economy infrastructure in minimal deterministic form.
+pub struct TradeOffer {
+    pub item: u64
+    pub cost: u64
+}
+
+/// Whether a wallet can afford an offer; out-of-range indices refuse.
+pub fn trade_can_afford(w: Wallet, offers: Vec<TradeOffer>, idx: u64, currency: u64) -> bool {
+    if idx >= offers.len() { return false }
+    return wallet_balance(w, currency) >= offers[idx].cost
+}
+
+/// Buy an offer: debits the wallet and credits the item; refuses out-of-range,
+/// unaffordable and table-full cases before anything moves. The capacity check
+/// is conservative: a full table refuses even when a top-up would fit.
+pub fn trade_buy(mut inv: Inventory, mut w: Wallet, offers: Vec<TradeOffer>, idx: u64, currency: u64) -> bool {
+    if idx >= offers.len() { return false }
+    let cost = offers[idx].cost
+    if wallet_balance(w, currency) < cost { return false }
+    if inv.slots.len() >= inv.cap { return false }
+    if !wallet_debit(mut w, currency, cost) { return false }
+    if inv_add(mut inv, offers[idx].item, 1u64, 1000000u64) == 0u64 { return false }
+    return true
+}
+
+/// Sell one unit back at half cost: removes the item and credits the wallet;
+/// returns the earnings, zero when the index is out of range or stock is short.
+pub fn trade_sell(mut inv: Inventory, mut w: Wallet, offers: Vec<TradeOffer>, idx: u64, currency: u64) -> u64 {
+    if idx >= offers.len() { return 0u64 }
+    let earn = offers[idx].cost / 2u64
+    if earn == 0u64 { return 0u64 }
+    if inv_total(inv, offers[idx].item) == 0u64 { return 0u64 }
+    if !inv_remove(mut inv, offers[idx].item, 1u64) { return 0u64 }
+    if !wallet_credit(mut w, currency, earn) { return 0u64 }
+    return earn
+}
