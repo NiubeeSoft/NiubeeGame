@@ -1593,3 +1593,34 @@ test "engine: set tracker counts pieces and unlocks tiers" {
     assert set_tier(t, 9u64) == 0u64
     assert set_count(t) == 2u64
 }
+
+test "engine: reward claims gate on completion and fire once" {
+    // Complete one achievement and leave another undone.
+    let ach = ach_new()
+    ach_set_goal(mut ach, 5u64, 1u64)
+    ach_bump(mut ach, 5u64, 1u64)
+    ach_set_goal(mut ach, 7u64, 2u64)
+    // A fresh log claims nothing.
+    let log = claim_new()
+    assert claim_count(log) == 0u64
+    assert !claim_is(log, 5u64)
+    // The completed achievement is claimable; the undone one is not.
+    assert claim_can(log, ach, 5u64)
+    assert !claim_can(log, ach, 7u64)
+    // Unknown achievements are not claimable.
+    assert !claim_can(log, ach, 99u64)
+    // Marking records the claim; duplicates refuse.
+    assert claim_mark(mut log, 5u64)
+    assert claim_is(log, 5u64)
+    assert claim_count(log) == 1u64
+    assert !claim_mark(mut log, 5u64)
+    // A claimed achievement is no longer claimable.
+    assert !claim_can(log, ach, 5u64)
+    // The undone achievement becomes claimable once completed.
+    ach_bump(mut ach, 7u64, 1u64)
+    assert !claim_can(log, ach, 7u64)
+    ach_bump(mut ach, 7u64, 1u64)
+    assert claim_can(log, ach, 7u64)
+    assert claim_mark(mut log, 7u64)
+    assert claim_count(log) == 2u64
+}
