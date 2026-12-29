@@ -1314,3 +1314,60 @@ test "ui render: scroll container clips and shifts child pixels" {
     assert dg == 25u8
     assert db == 25u8
 }
+
+test "ui render: tooltip takes its palette from theme records" {
+    // A world with one control carrying tooltip text.
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    ui_layout(mut w)
+    ui_set_tooltip(mut w, 1u64, "tip")
+    // Default theme keeps the legacy gray box.
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let t0 = uit_new()
+    let n0 = uir_draw_tooltip(mut fb, w, t0, 1u64, 8u64, 8u64)
+    assert n0 > 0u64
+    let buf = uir_buf(fb)
+    let (er, eg, eb) = uir_at_w(buf, 64u64, 8u64, 8u64)
+    assert er == 200u8
+    assert eg == 200u8
+    assert eb == 200u8
+    // Fill probe stays clear of the glyph band starting at (12, 12).
+    let (ir, ig, ib) = uir_at_w(buf, 64u64, 10u64, 20u64)
+    assert ir == 24u8
+    assert ig == 24u8
+    assert ib == 24u8
+    // A themed tooltip swaps fill, border and glyph color.
+    let th = uit_new()
+    let r1 = UiThemeRec { type_name: "TooltipBg", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.2f32, bg_g: 0.0f32, bg_b: 0.4f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, r1)
+    let r2 = UiThemeRec { type_name: "TooltipBorder", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 1.0f32, bg_b: 0.0f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, r2)
+    let r3 = UiThemeRec { type_name: "TooltipText", fg_r: 1.0f32, fg_g: 0.8666667f32, fg_b: 0.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, r3)
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    uir_draw_tooltip(mut fb2, w, th, 1u64, 8u64, 8u64)
+    let buf2 = uir_buf(fb2)
+    let (tr, tg, tb) = uir_at_w(buf2, 64u64, 8u64, 8u64)
+    assert tr == 0u8
+    assert tg == 255u8
+    assert tb == 0u8
+    let (fr, fg2, fbk) = uir_at_w(buf2, 64u64, 10u64, 20u64)
+    assert fr == 51u8
+    assert fg2 == 0u8
+    assert fbk == 102u8
+    // Yellow glyph ink lands inside the panel band.
+    let ink = 0u64
+    let sy = 0u64
+    while sy < 8u64 {
+        let sx = 12u64
+        while sx < 28u64 {
+            let (pr, pg, pb) = uir_at_w(buf2, 64u64, sx, 12u64 + sy)
+            if pr > 200u8 && pg > 150u8 && pb < 100u8 { ink = ink + 1u64 }
+            sx = sx + 1u64
+        }
+        sy = sy + 1u64
+    }
+    assert ink > 0u64
+}
