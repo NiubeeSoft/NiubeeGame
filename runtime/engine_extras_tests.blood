@@ -1021,3 +1021,45 @@ test "engine: achievement tracker clamps progress and reports completion" {
     assert ach_prog(t, 5u64) == 3u64
     assert !ach_done(t, 5u64)
 }
+
+test "engine: buff tracker stacks refreshes and expires cleanly" {
+    // A fresh tracker holds nothing.
+    let t = buff_new()
+    assert buff_count(t) == 0u64
+    assert buff_stacks(t, 5u64) == 0u64
+    assert buff_left(t, 5u64) == 0.0f32
+    // Non-positive durations and zero caps refuse.
+    assert !buff_apply(mut t, 5u64, -1.0f32, 3u64)
+    assert !buff_apply(mut t, 5u64, 2.0f32, 0u64)
+    assert buff_apply(mut t, 5u64, 2.0f32, 3u64)
+    assert buff_count(t) == 1u64
+    // Re-applying refreshes the timer and adds a stack.
+    assert buff_apply(mut t, 5u64, 2.0f32, 3u64)
+    assert buff_stacks(t, 5u64) == 2u64
+    assert buff_left(t, 5u64) == 2.0f32
+    // Stacks cap at the maximum.
+    buff_apply(mut t, 5u64, 2.0f32, 3u64)
+    buff_apply(mut t, 5u64, 2.0f32, 3u64)
+    buff_apply(mut t, 5u64, 2.0f32, 3u64)
+    assert buff_stacks(t, 5u64) == 3u64
+    // Partial decay keeps the effect; full expiry removes it.
+    buff_tick(mut t, 1.0f32)
+    assert buff_stacks(t, 5u64) == 3u64
+    assert buff_left(t, 5u64) == 1.0f32
+    buff_tick(mut t, 1.5f32)
+    assert buff_count(t) == 0u64
+    assert buff_stacks(t, 5u64) == 0u64
+    // Independent effects expire on their own schedules.
+    buff_apply(mut t, 7u64, 1.0f32, 1u64)
+    buff_apply(mut t, 8u64, 3.0f32, 1u64)
+    buff_tick(mut t, 0.5f32)
+    assert buff_left(t, 7u64) == 0.5f32
+    assert buff_left(t, 8u64) == 2.5f32
+    buff_tick(mut t, 0.5f32)
+    assert buff_count(t) == 1u64
+    assert buff_stacks(t, 7u64) == 0u64
+    assert buff_left(t, 8u64) == 2.0f32
+    // Negative deltas leave timers untouched.
+    buff_tick(mut t, -1.0f32)
+    assert buff_left(t, 8u64) == 2.0f32
+}

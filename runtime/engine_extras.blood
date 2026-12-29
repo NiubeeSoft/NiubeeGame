@@ -1832,3 +1832,83 @@ pub fn ach_done(t: AchTrack, id: u64) -> bool {
 pub fn ach_count(t: AchTrack) -> u64 {
     return t.entries.len()
 }
+
+
+/// Buff stack entry (campaign 2 round 194): one active timed effect with its
+/// stack count and remaining time.
+pub struct BuffEntry {
+    pub id: u64
+    pub stacks: u64
+    pub left: f32
+}
+
+/// Buff tracker (campaign 2 round 194): timed effects with capped stacks -
+/// status-effect infrastructure in minimal deterministic form. Re-applying an
+/// active buff refreshes its timer and adds one stack up to the cap; tick decays
+/// every timer and removes expired entries; non-positive durations and zero caps
+/// refuse.
+pub struct BuffTrack {
+    pub entries: Vec<BuffEntry>
+}
+
+/// Fresh tracker with no effects.
+pub fn buff_new() -> BuffTrack {
+    return BuffTrack { entries: Vec.new<BuffEntry>() }
+}
+
+/// Apply or refresh an effect; refuses non-positive durations and zero caps.
+pub fn buff_apply(mut t: BuffTrack, id: u64, dur: f32, max_stacks: u64) -> bool {
+    if dur <= 0.0f32 || max_stacks == 0u64 { return false }
+    let i = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].id == id {
+            t.entries[i].left = dur
+            if t.entries[i].stacks < max_stacks { t.entries[i].stacks = t.entries[i].stacks + 1u64 }
+            return true
+        }
+        i = i + 1u64
+    }
+    t.entries.push(BuffEntry { id: id, stacks: 1u64, left: dur })
+    return true
+}
+
+/// Decay every timer by dt and drop expired entries.
+pub fn buff_tick(mut t: BuffTrack, dt: f32) {
+    if dt <= 0.0f32 { return }
+    let keep = Vec.new<BuffEntry>()
+    let i = 0u64
+    while i < t.entries.len() {
+        let e = t.entries[i]
+        let nl = e.left - dt
+        if nl > 0.0f32 {
+            keep.push(BuffEntry { id: e.id, stacks: e.stacks, left: nl })
+        }
+        i = i + 1u64
+    }
+    t.entries = keep
+}
+
+/// Stack count for an id; zero when absent or expired.
+pub fn buff_stacks(t: BuffTrack, id: u64) -> u64 {
+    let i = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].id == id { return t.entries[i].stacks }
+        i = i + 1u64
+    }
+    return 0u64
+}
+
+/// Remaining time for an id; zero when absent.
+pub fn buff_left(t: BuffTrack, id: u64) -> f32 {
+    let i = 0u64
+    while i < t.entries.len() {
+        if t.entries[i].id == id { return t.entries[i].left }
+        i = i + 1u64
+    }
+    return 0.0f32
+}
+
+/// Number of active effects.
+pub fn buff_count(t: BuffTrack) -> u64 {
+    return t.entries.len()
+}
