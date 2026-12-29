@@ -2557,3 +2557,46 @@ pub fn sta_ratio(s: Stamina) -> f32 {
     if s.max <= 0.0f32 { return 0.0f32 }
     return s.cur / s.max
 }
+
+
+/// Global cooldown lock (campaign 2 round 226): a shared short lockout triggered
+/// by any action - ability gating infrastructure in minimal deterministic form.
+/// Triggering locks the GCD for its duration while it is already locked or the
+/// duration is non-positive; ticking decays it without undershoot and negative
+/// deltas ignore.
+pub struct GcdLock {
+    pub left: f32
+    pub dur: f32
+}
+
+/// Fresh unlocked GCD with the given lock duration.
+pub fn gcd_new(dur: f32) -> GcdLock {
+    return GcdLock { left: 0.0f32, dur: dur }
+}
+
+/// Trigger the lock; refuses when already locked or non-positive duration.
+pub fn gcd_trigger(mut g: GcdLock) -> bool {
+    if g.dur <= 0.0f32 { return false }
+    if g.left > 0.0f32 { return false }
+    g.left = g.dur
+    return true
+}
+
+/// Decay the lock by dt; never below zero, negative deltas ignore.
+pub fn gcd_tick(mut g: GcdLock, dt: f32) {
+    if dt <= 0.0f32 { return }
+    if g.left > 0.0f32 {
+        g.left = g.left - dt
+        if g.left < 0.0f32 { g.left = 0.0f32 }
+    }
+}
+
+/// Whether any action is currently allowed.
+pub fn gcd_ready(g: GcdLock) -> bool {
+    return g.left == 0.0f32
+}
+
+/// Remaining lock time.
+pub fn gcd_left(g: GcdLock) -> f32 {
+    return g.left
+}

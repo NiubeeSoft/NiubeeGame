@@ -1530,3 +1530,35 @@ test "engine: stamina spends regens and caps at the maximum" {
     let m = sta_new(0.0f32, 1.0f32)
     assert sta_ratio(m) == 0.0f32
 }
+
+test "engine: global cooldown locks triggers and decays cleanly" {
+    // A fresh GCD is ready.
+    let g = gcd_new(1.0f32)
+    assert gcd_ready(g)
+    assert gcd_left(g) == 0.0f32
+    // Triggering locks; re-triggering refuses while locked.
+    assert gcd_trigger(mut g)
+    assert !gcd_ready(g)
+    assert gcd_left(g) == 1.0f32
+    assert !gcd_trigger(mut g)
+    // Partial decay keeps the lock.
+    gcd_tick(mut g, 0.5f32)
+    assert gcd_left(g) == 0.5f32
+    assert !gcd_ready(g)
+    // Full expiry unlocks; negative deltas ignore.
+    gcd_tick(mut g, 1.0f32)
+    assert gcd_left(g) == 0.0f32
+    assert gcd_ready(g)
+    gcd_tick(mut g, -1.0f32)
+    assert gcd_left(g) == 0.0f32
+    // Re-trigger after expiry works again.
+    assert gcd_trigger(mut g)
+    assert gcd_left(g) == 1.0f32
+    // Overshooting decay clamps at zero.
+    gcd_tick(mut g, 5.0f32)
+    assert gcd_left(g) == 0.0f32
+    // A non-positive duration never locks.
+    let z = gcd_new(0.0f32)
+    assert !gcd_trigger(mut z)
+    assert gcd_ready(z)
+}
