@@ -21,7 +21,7 @@ Pronounced /ˈnjuː.biː/ — a pun on Chinese slang "牛逼" ("badass"). The be
 ## What's in the box
 
 A complete game core — 2D platformer plus 2.5D/3D layers — every piece deterministic
-and tested (**627 tests**: unit, integration, and **property-based fuzz tests** driving the
+and tested (**630 tests**: unit, integration, and **property-based fuzz tests** driving the
 simulation, flow-field pathfinding and 3D math with random inputs/seeds, asserting invariants
 like orb conservation, finite state, shortest-path optimality and bit-identical replays):
 
@@ -75,8 +75,9 @@ tests, and whole pipelines are asserted reproducible across dual worlds.
 
 A second campaign (UI-render-domain deepening) is underway: rounds 1-15 pixelize the state-only UI kernels - tree, tab,
 menu-bar, popup, option-button, rich-text and split renderers - each verified by pixel-unit tests plus scene-tool preview
-images, fold eight wasm determinism batches into the cross-platform gate, bridge the theme palette through eight
-surfaces (seven renderers plus tooltips) and integrate ScrollContainer child clipping into the core draw path.
+images, fold ten wasm determinism batches into the cross-platform gate, bridge the theme palette through eight
+surfaces (seven renderers plus tooltips), integrate ScrollContainer child clipping on both axes into the core draw
+path and ship vertical split containers.
 
 Two hundred fifty-six rounds - the full re-counted 256-round campaign (old round 402): 43 new deterministic runtime modules,
 234 -> 613 tests, 60 concept domains, and an evidence chain (headless tests -> dual-world
@@ -130,7 +131,7 @@ use them here either.
 sh scripts/fetch-wgpu.sh
 
 export PATH="$HOME/.blood/bin:$PATH"   # Blood toolchain: https://blood-lang.org
-blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (627)
+blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (630)
 
 # macOS windowed demo (wgpu-native backend)
 blood build m2.window.main --dev -o m2-demo
@@ -144,7 +145,7 @@ attaches it to a GitHub Release), or build from source with `.\scripts\build-win
 (needs Blood for Windows + VS Build Tools). Controls: ← → move, Space jump, Esc quit.
 See [README-win.md](README-win.md).
 
-CI runs ten gates: `blood test` (627 unit/integration tests); a WASM portability +
+CI runs ten gates: `blood test` (630 unit/integration tests); a WASM portability +
 determinism job verifying **native == WASM byte-identity** across ECS / animation / audio /
 procgen / A* / raycast / particles / flow-field / web-pipeline / software-render; **web-game
 browser tests** (CDP functional + stress + mobile-emulation against headless Chrome, guarding
