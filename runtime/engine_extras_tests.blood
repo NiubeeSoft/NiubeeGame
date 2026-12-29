@@ -1776,3 +1776,62 @@ test "engine: timing bar sweeps reflects and judges the sweet zone" {
     assert bar_pos(b) == 5.0f32
     assert bar_press(b)
 }
+
+test "engine: weather cycle advances states and wraps" {
+    // A three-state cycle starts at the first.
+    let s = Vec.new<u64>()
+    s.push(0u64)
+    s.push(1u64)
+    s.push(2u64)
+    let d = Vec.new<f32>()
+    d.push(1.0f32)
+    d.push(2.0f32)
+    d.push(0.5f32)
+    let w = weather_new(s, d)
+    assert weather_count(w) == 3u64
+    assert weather_current(w) == 0u64
+    assert weather_elapsed(w) == 0.0f32
+    // Partial time does not change the state.
+    assert !weather_tick(mut w, 0.5f32)
+    assert weather_current(w) == 0u64
+    assert weather_elapsed(w) == 0.5f32
+    // Completing the first duration advances.
+    assert weather_tick(mut w, 0.5f32)
+    assert weather_current(w) == 1u64
+    assert weather_elapsed(w) == 0.0f32
+    // The long middle state holds.
+    assert !weather_tick(mut w, 1.0f32)
+    assert weather_current(w) == 1u64
+    // Then advances to the short state.
+    assert weather_tick(mut w, 1.0f32)
+    assert weather_current(w) == 2u64
+    // The last state wraps back to the first.
+    assert weather_tick(mut w, 0.5f32)
+    assert weather_current(w) == 0u64
+    // Negative deltas ignore.
+    assert !weather_tick(mut w, -1.0f32)
+    assert weather_elapsed(w) == 0.0f32
+    // Mismatched lengths yield an empty cycle.
+    let s2 = Vec.new<u64>()
+    s2.push(0u64)
+    s2.push(1u64)
+    let d2 = Vec.new<f32>()
+    d2.push(1.0f32)
+    let e = weather_new(s2, d2)
+    assert weather_count(e) == 0u64
+    assert weather_current(e) == 18446744073709551615u64
+    assert !weather_tick(mut e, 1.0f32)
+    // Zero-duration states are dropped at construction.
+    let s3 = Vec.new<u64>()
+    s3.push(0u64)
+    s3.push(1u64)
+    s3.push(2u64)
+    let d3 = Vec.new<f32>()
+    d3.push(1.0f32)
+    d3.push(0.0f32)
+    d3.push(0.5f32)
+    let z = weather_new(s3, d3)
+    assert weather_count(z) == 2u64
+    assert weather_tick(mut z, 1.0f32)
+    assert weather_current(z) == 2u64
+}
