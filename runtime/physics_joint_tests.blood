@@ -207,3 +207,30 @@ test "physics joint: break force retires overloaded springs" {
     assert pj_break_check(mut js2, w) == 0u64
     assert js2.joints[0].kind == PJ_DISTANCE
 }
+
+test "physics joint: length limits snap the pair inside bounds" {
+    let w = phy_world_new()
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    assert phy_add_body(mut w, 2u64, v3(5.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    let js = pj_new()
+    let j = PhyJoint { kind: PJ_DISTANCE, a: 1u64, b: 2u64, rest_length: 2.0f32, stiffness: 1.0f32, hinge_axis: v3(0.0f32, 1.0f32, 0.0f32), hinge_limit: 0.0f32, max_len: 3.0f32 }
+    assert pj_add(mut js, j)
+    // Over-max separation snaps to exactly three along the axis.
+    let n = pj_limit_pass(mut w, js)
+    assert n == 1u64
+    assert w.bodies[0].pos.x == 1.0f32
+    assert w.bodies[1].pos.x == 4.0f32
+    // A second pass finds nothing left to correct.
+    assert pj_limit_pass(mut w, js) == 0u64
+    // Under-min separation pushes apart instead.
+    let w2 = phy_world_new()
+    assert phy_add_body(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    assert phy_add_body(mut w2, 2u64, v3(0.5f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    let js2 = pj_new()
+    let j2 = PhyJoint { kind: PJ_DISTANCE, a: 1u64, b: 2u64, rest_length: 2.0f32, stiffness: 1.0f32, hinge_axis: v3(0.0f32, 1.0f32, 0.0f32), hinge_limit: 0.0f32, min_len: 1.5f32 }
+    assert pj_add(mut js2, j2)
+    let n2 = pj_limit_pass(mut w2, js2)
+    assert n2 == 1u64
+    assert w2.bodies[0].pos.x == -0.5f32
+    assert w2.bodies[1].pos.x == 1.0f32
+}

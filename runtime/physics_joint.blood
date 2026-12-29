@@ -46,6 +46,12 @@ pub const PJ_BROKEN: u64 = 2u64
     /// Break threshold (old round 278): spring force above this retires the
     /// joint into PJ_BROKEN; 0 means the joint never breaks.
     pub break_force: f32 = 0.0f32
+    /// Minimum separation (old round 348): positive values push the pair
+    /// apart when closer than this - Godot distance-joint limit parity.
+    pub min_len: f32 = 0.0f32
+    /// Maximum separation (old round 348): positive values pull the pair
+    /// together when farther than this; 0 leaves that side unbounded.
+    pub max_len: f32 = 0.0f32
 }
 
 pub struct JointSet {
@@ -128,6 +134,57 @@ pub fn pj_apply_motor(mut w: PhyWorld, js: JointSet, dt: f32) -> u64 {
         i = i + 1u64
     }
     return applied
+}
+
+/// Joint length limits (old round 348): distance joints with positive min or
+/// max snap their pair back inside the allowed separation along the connecting
+/// axis, mirroring Godot distance-joint limits. Returns the corrections applied.
+pub fn pj_limit_pass(mut w: PhyWorld, js: JointSet) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < js.joints.len() {
+        let j = js.joints[i]
+        if j.kind != PJ_DISTANCE || (j.min_len <= 0.0f32 && j.max_len <= 0.0f32) {
+            i = i + 1u64
+            continue
+        }
+        let ia = pj_index_of(w, j.a)
+        let ib = pj_index_of(w, j.b)
+        let have_both = false
+        if ia is .Some(_) {
+            if ib is .Some(_) { have_both = true }
+        }
+        if !have_both {
+            i = i + 1u64
+            continue
+        }
+        let ai = 0u64
+        let bi = 0u64
+        if ia is .Some(v) { ai = v }
+        if ib is .Some(v) { bi = v }
+        let dx = w.bodies[bi].pos.x - w.bodies[ai].pos.x
+        let dy = w.bodies[bi].pos.y - w.bodies[ai].pos.y
+        let dz = w.bodies[bi].pos.z - w.bodies[ai].pos.z
+        let dist = v3_len(v3(dx, dy, dz))
+        if dist <= 0.0f32 {
+            i = i + 1u64
+            continue
+        }
+        let dir = v3_scale(v3(dx, dy, dz), 1.0f32 / dist)
+        if j.max_len > 0.0f32 && dist > j.max_len {
+            let delta = (dist - j.max_len) * 0.5f32
+            w.bodies[ai].pos = v3_add(w.bodies[ai].pos, v3_scale(dir, delta))
+            w.bodies[bi].pos = v3_sub(w.bodies[bi].pos, v3_scale(dir, delta))
+            n = n + 1u64
+        } else if j.min_len > 0.0f32 && dist < j.min_len {
+            let delta = (j.min_len - dist) * 0.5f32
+            w.bodies[ai].pos = v3_sub(w.bodies[ai].pos, v3_scale(dir, delta))
+            w.bodies[bi].pos = v3_add(w.bodies[bi].pos, v3_scale(dir, delta))
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    return n
 }
 
 /// Break check (old round 278): distance joints whose spring force
