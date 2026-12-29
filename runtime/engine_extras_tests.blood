@@ -850,3 +850,37 @@ test "engine: flag set tracks quest bits idempotently" {
     assert flags_clear(mut f, 7u64)
     assert flags_count(f) == 2u64
 }
+
+test "engine: camera shake scales with trauma and decays" {
+    // A steady camera reports zero offset.
+    let s = shake_new()
+    let (x0, y0) = shake_offset(s, 1.0f32, 7u64)
+    assert x0 == 0.0f32 && y0 == 0.0f32
+    // Adding clamps at one; negatives ignore.
+    shake_add(mut s, 0.5f32)
+    assert s.trauma == 0.5f32
+    shake_add(mut s, 1.0f32)
+    assert s.trauma == 1.0f32
+    shake_add(mut s, -1.0f32)
+    assert s.trauma == 1.0f32
+    // Full trauma keeps offsets within the unit square and deterministic.
+    let (ax, ay) = shake_offset(s, 0.375f32, 7u64)
+    let (bx, by) = shake_offset(s, 0.375f32, 7u64)
+    assert ax == bx && ay == by
+    assert ax >= -1.0f32 && ax <= 1.0f32
+    assert ay >= -1.0f32 && ay <= 1.0f32
+    // Half trauma halves the amplitude bound (squared scaling).
+    let half = shake_new()
+    shake_add(mut half, 0.5f32)
+    let (hx, _) = shake_offset(half, 0.375f32, 7u64)
+    assert hx >= -0.25f32 && hx <= 0.25f32
+    // Decay drains trauma and never undershoots; non-positive dt ignores.
+    shake_decay(mut s, 0.5f32)
+    assert s.trauma == 0.5f32
+    shake_decay(mut s, -1.0f32)
+    assert s.trauma == 0.5f32
+    shake_decay(mut s, 1.5f32)
+    assert s.trauma == 0.0f32
+    let (zx, zy) = shake_offset(s, 0.375f32, 7u64)
+    assert zx == 0.0f32 && zy == 0.0f32
+}

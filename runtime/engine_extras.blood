@@ -1589,3 +1589,40 @@ pub fn flags_count(f: FlagSet) -> u64 {
     }
     return n
 }
+
+
+/// Camera shake state (campaign 2 round 182): trauma-based decaying shake -
+/// offsets sampled from value noise and scaled by trauma squared. Trauma decays
+/// linearly per second and adding clamps at one; camera infrastructure in
+/// minimal deterministic form integrating the round-139 noise kernel.
+pub struct ShakeCam {
+    pub trauma: f32
+}
+
+/// Fresh steady camera.
+pub fn shake_new() -> ShakeCam {
+    return ShakeCam { trauma: 0.0f32 }
+}
+
+/// Add shake amount; negative amounts ignore and total clamps at one.
+pub fn shake_add(mut s: ShakeCam, amt: f32) {
+    if amt <= 0.0f32 { return }
+    s.trauma = s.trauma + amt
+    if s.trauma > 1.0f32 { s.trauma = 1.0f32 }
+}
+
+/// Decay trauma by dt seconds at one unit per second; never below zero.
+pub fn shake_decay(mut s: ShakeCam, dt: f32) {
+    if dt <= 0.0f32 { return }
+    s.trauma = s.trauma - dt
+    if s.trauma < 0.0f32 { s.trauma = 0.0f32 }
+}
+
+/// Shake offset at time t for a seed: noise-driven axes scaled by trauma
+/// squared, so a steady camera reports zero and heavier trauma shakes wider.
+pub fn shake_offset(s: ShakeCam, t: f32, seed: u64) -> (f32, f32) {
+    let amp = s.trauma * s.trauma
+    let nx = noise_value(seed, t, 0.0f32) * 2.0f32 - 1.0f32
+    let ny = noise_value(seed + 1u64, t, 7.0f32) * 2.0f32 - 1.0f32
+    return (nx * amp, ny * amp)
+}
