@@ -21,6 +21,46 @@ pub fn uitext_width(text: str, scale: u64) -> u64 {
     ((n * (UITEXT_CELL_W + UITEXT_TRACKING)) - UITEXT_TRACKING) * scale
 }
 
+/// Rich-text BBCode stripper (old round 374): removes [tag] and [/tag]
+/// markup - including tags with arguments like [color=ff0000] - returning
+/// the plain text between them. Unclosed brackets pass through literally.
+/// Godot RichTextLabel parsing parity for the deterministic path; UTF-8
+/// safe because only byte runs outside ASCII brackets are copied.
+pub fn rt_strip_bbcode(text: str) -> str {
+    let out = Vec.new<u8>()
+    let i = 0u64
+    while i < text.len() {
+        // Scan forward to the next '[' or the end of the string.
+        let k = i
+        while k < text.len() && text.byte(k) != 91u8 {
+            k = k + 1u64
+        }
+        let j = 0u64
+        while j < k - i {
+            out.push(text.byte(i + j))
+            j = j + 1u64
+        }
+        if k >= text.len() { break }
+        // At a bracket: skip to the matching ']' when one exists.
+        let m = k + 1u64
+        let close = text.len()
+        while m < text.len() {
+            if text.byte(m) == 93u8 { close = m; break }
+            m = m + 1u64
+        }
+        if close >= text.len() {
+            // Unclosed bracket: keep it literally and continue after it.
+            out.push(91u8)
+            i = k + 1u64
+        } else {
+            i = close + 1u64
+        }
+    }
+    let r: Option<str> = try { let s = std.text.from_utf8(out)?; .Some(s) } catch { _ => .None }
+    if r is .Some(v) { return v }
+    return ""
+}
+
 /// Measured height of text at the given scale.
 pub fn uitext_height(scale: u64) -> u64 {
     return UITEXT_CELL_H * scale
