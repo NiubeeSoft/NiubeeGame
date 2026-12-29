@@ -1454,3 +1454,41 @@ test "engine: trade buys debits wallet and sells back at half cost" {
     let w3 = wallet_new()
     assert trade_sell(mut inv3, mut w3, offers, 0u64, 1u64) == 0u64
 }
+
+test "engine: pity tracker forces a rare at the guarantee threshold" {
+    // A fresh tracker is unforced.
+    let p = pity_new(3u64)
+    assert pity_since(p) == 0u64
+    assert !pity_forced_next(p)
+    // With zero percent odds three pulls accumulate without firing.
+    let (r1, s1) = pity_pull(mut p, rng_new(7u64), 0u64)
+    let (r2, s2) = pity_pull(mut p, s1, 0u64)
+    let (r3, s3) = pity_pull(mut p, s2, 0u64)
+    assert !r1 && !r2 && !r3
+    assert pity_since(p) == 3u64
+    // The fourth pull is forced and resets the counter.
+    assert pity_forced_next(p)
+    let (r4, _) = pity_pull(mut p, s3, 0u64)
+    assert r4
+    assert pity_since(p) == 0u64
+    assert !pity_forced_next(p)
+    // A hundred percent chance fires naturally every pull.
+    let q = pity_new(5u64)
+    let (n1, t1) = pity_pull(mut q, rng_new(9u64), 100u64)
+    let (n2, t2) = pity_pull(mut q, t1, 100u64)
+    assert n1 && n2
+    assert pity_since(q) == 0u64
+    // A zero limit disables the guarantee: only odds fire.
+    let z = pity_new(0u64)
+    let (z1, u1) = pity_pull(mut z, rng_new(7u64), 0u64)
+    let (z2, _) = pity_pull(mut z, u1, 0u64)
+    assert !z1 && !z2
+    assert !pity_forced_next(z)
+    // Determinism: the same seed replays identically.
+    let a = pity_new(3u64)
+    let (x1, y1) = pity_pull(mut a, rng_new(11u64), 30u64)
+    let b = pity_new(3u64)
+    let (x2, y2) = pity_pull(mut b, rng_new(11u64), 30u64)
+    assert x1 == x2
+    assert pity_since(a) == pity_since(b)
+}

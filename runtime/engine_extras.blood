@@ -2473,3 +2473,45 @@ pub fn trade_sell(mut inv: Inventory, mut w: Wallet, offers: Vec<TradeOffer>, id
     if !wallet_credit(mut w, currency, earn) { return 0u64 }
     return earn
 }
+
+
+/// Pity tracker (campaign 2 round 221): counts pulls since the last rare and
+/// forces a rare at the guarantee threshold - summon infrastructure in minimal
+/// deterministic form. A forced or natural rare resets the counter; a zero limit
+/// disables the guarantee entirely so only natural odds ever fire.
+pub struct PityTrack {
+    pub since: u64
+    pub limit: u64
+}
+
+/// Fresh tracker with the guarantee armed at `limit` pulls.
+pub fn pity_new(limit: u64) -> PityTrack {
+    return PityTrack { since: 0u64, limit: limit }
+}
+
+/// Pull once: returns whether the result was rare and the advanced RNG state.
+/// The guarantee fires when the counter reaches the limit; natural rares fire
+/// on a percentage draw from the seeded stream.
+pub fn pity_pull(mut p: PityTrack, r: Rng, rare_chance_pct: u64) -> (bool, Rng) {
+    if p.limit > 0u64 && p.since >= p.limit {
+        p.since = 0u64
+        return (true, r)
+    }
+    let (v, r2) = rng_next(r)
+    if v % 100u64 < rare_chance_pct {
+        p.since = 0u64
+        return (true, r2)
+    }
+    p.since = p.since + 1u64
+    return (false, r2)
+}
+
+/// Pulls since the last rare.
+pub fn pity_since(p: PityTrack) -> u64 {
+    return p.since
+}
+
+/// Whether the next pull is guaranteed rare.
+pub fn pity_forced_next(p: PityTrack) -> bool {
+    return p.limit > 0u64 && p.since >= p.limit
+}
