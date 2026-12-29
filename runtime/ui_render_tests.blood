@@ -1486,3 +1486,45 @@ test "ui render: dual-axis scroll clips both directions together" {
     assert eg == 25u8
     assert eb == 25u8
 }
+
+test "ui render: grid cells paint at kernel layout positions" {
+    // Four cells in two columns of 20x16 with a 4-pixel gap.
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let e = uit_new()
+    let drawn = uir_draw_grid_cells(mut fb, 4u64, 2u64, 20.0f32, 16.0f32, 4.0f32, e, 4u64, 4u64)
+    assert drawn == 4u64
+    let buf = uir_buf(fb)
+    // Cell 0 fills at (4,4) with the legacy cell tone and gray frame.
+    let (fr, fg, fbk) = uir_at_w(buf, 64u64, 10u64, 10u64)
+    assert fr == 40u8
+    assert fg == 44u8
+    assert fbk == 54u8
+    let (lr, lg, lb) = uir_at_w(buf, 64u64, 4u64, 4u64)
+    assert lr == 90u8
+    assert lg == 90u8
+    assert lb == 90u8
+    // Cell 2 sits one row down at y 24 thanks to grid_y.
+    let (sr, sg, sb) = uir_at_w(buf, 64u64, 10u64, 30u64)
+    assert sr == 40u8
+    assert sg == 44u8
+    assert sb == 54u8
+    // A themed grid swaps the cell fill.
+    let th = uit_new()
+    let rc = UiThemeRec { type_name: "GridCell", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.5f32, bg_g: 0.0f32, bg_b: 0.5f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, rc)
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    uir_draw_grid_cells(mut fb2, 1u64, 1u64, 20.0f32, 16.0f32, 4.0f32, th, 4u64, 4u64)
+    let buf2 = uir_buf(fb2)
+    let (tr, tg, tb) = uir_at_w(buf2, 64u64, 10u64, 10u64)
+    // 0.5 * 255 truncates to 127.
+    assert tr == 127u8
+    assert tg == 0u8
+    assert tb == 127u8
+    // Degenerate inputs draw nothing.
+    let fb3 = fb_new(32u64, 32u64)
+    fb_clear(mut fb3, 0u8, 0u8, 0u8)
+    assert uir_draw_grid_cells(mut fb3, 0u64, 2u64, 20.0f32, 16.0f32, 4.0f32, e, 0u64, 0u64) == 0u64
+    assert uir_draw_grid_cells(mut fb3, 4u64, 0u64, 20.0f32, 16.0f32, 4.0f32, e, 0u64, 0u64) == 0u64
+}
