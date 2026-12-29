@@ -360,3 +360,24 @@ test "engine: input map interns actions and answers binding queries" {
     assert imap_action_of(m, 5u64) == 18446744073709551615u64
     assert imap_count(m) == 3u64
 }
+
+test "engine: color lerps inverts and round-trips through rgba8888" {
+    // Midpoint blends every channel evenly; out-of-range t clamps.
+    let black = col_new(0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let white = col_new(1.0f32, 1.0f32, 1.0f32, 1.0f32)
+    let mid = col_lerp(black, white, 0.5f32)
+    assert mid.r == 0.5f32 && mid.g == 0.5f32 && mid.b == 0.5f32 && mid.a == 0.5f32
+    let lo = col_lerp(black, white, -1.0f32)
+    let hi = col_lerp(black, white, 2.0f32)
+    assert lo.r == 0.0f32 && hi.r == 1.0f32 && hi.a == 1.0f32
+    // Inversion flips rgb and keeps alpha.
+    let inv = col_invert(col_new(0.25f32, 0.5f32, 0.75f32, 0.5f32))
+    assert inv.r == 0.75f32 && inv.g == 0.5f32 && inv.b == 0.25f32 && inv.a == 0.5f32
+    // Packing truncates scaled channels: 0.5->127, 0.25->63, 1.0->255, 0.0->0.
+    let packed = col_to_u32(col_new(0.5f32, 0.25f32, 1.0f32, 0.0f32))
+    assert packed == 2134900480u64
+    // The round trip recovers the exact packed value.
+    assert col_to_u32(col_from_u32(packed)) == packed
+    // Out-of-range channels clamp before packing.
+    assert col_to_u32(col_new(2.0f32, -1.0f32, 0.5f32, 0.5f32)) == col_to_u32(col_new(1.0f32, 0.0f32, 0.5f32, 0.5f32))
+}
