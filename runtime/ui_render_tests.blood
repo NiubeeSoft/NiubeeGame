@@ -1403,3 +1403,47 @@ test "ui render: vertical split stacks panes with a horizontal bar" {
     fb_clear(mut fb2, 0u8, 0u8, 0u8)
     assert uir_draw_split(mut fb2, tight, 0u64, 0u64, 10u64, 10u64, 4u64) == 0u64
 }
+
+test "ui render: horizontal scroll shifts and clips child pixels" {
+    // A 40x40 scrollable container with a child parked at x 30..50.
+    let w = ui_world_new(64.0f32, 64.0f32)
+    let ca = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let co = UiOffsets { left: 0.0f32, top: 0.0f32, right: 40.0f32, bottom: 40.0f32 }
+    assert ui_add_typed(mut w, 1u64, -1i64, ca, co, "Root")
+    let pa = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let po = UiOffsets { left: 30.0f32, top: 4.0f32, right: 50.0f32, bottom: 24.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, pa, po, "Panel")
+    ui_layout(mut w)
+    w.spans[0] = 100.0f32
+    let th = uit_new()
+    let rr = UiThemeRec { type_name: "Root", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.1f32, bg_g: 0.1f32, bg_b: 0.1f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, rr)
+    let pr = UiThemeRec { type_name: "Panel", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.2f32, bg_g: 0.4f32, bg_b: 0.2f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, pr)
+    let st = uist_new()
+    // Unscrolled: only the slice inside the parent window shows.
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    ui_render_frame(mut fb, w, th, st, -8.0f32, -8.0f32)
+    let buf = uir_buf(fb)
+    let (gr, gg, gb) = uir_at_w(buf, 64u64, 35u64, 10u64)
+    assert gr == 51u8
+    assert gg == 102u8
+    assert gb == 51u8
+    let (nr, ng, nb) = uir_at_w(buf, 64u64, 25u64, 10u64)
+    assert nr != 51u8 || ng != 102u8 || nb != 51u8
+    // Scrolled by 10: the child moves left into view.
+    w.hscrolls[0] = 10.0f32
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    ui_render_frame(mut fb2, w, th, st, -8.0f32, -8.0f32)
+    let buf2 = uir_buf(fb2)
+    let (sr, sg, sb) = uir_at_w(buf2, 64u64, 25u64, 10u64)
+    assert sr == 51u8
+    assert sg == 102u8
+    assert sb == 51u8
+    let (er, eg, eb) = uir_at_w(buf2, 64u64, 45u64, 10u64)
+    assert er == 0u8
+    assert eg == 0u8
+    assert eb == 0u8
+}
