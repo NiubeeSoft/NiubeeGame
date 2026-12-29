@@ -310,3 +310,31 @@ test "engine: frame profiler accumulates count total and peak" {
     assert perf_avg(p) == 0.0f32
     assert p.max == 0.0f32
 }
+
+test "engine: entry cache keeps recency order and evicts the tail" {
+    // A three-slot cache fills in touch order.
+    let c = cache_new(3u64)
+    assert cache_count(c) == 0u64
+    assert cache_lru(c) == 18446744073709551615u64
+    assert cache_touch(mut c, 1u64)
+    assert cache_touch(mut c, 2u64)
+    assert cache_touch(mut c, 3u64)
+    // The most recent touch sits at the front, so the tail is the oldest.
+    assert cache_count(c) == 3u64
+    assert cache_lru(c) == 1u64
+    // Touching an existing key moves it to the front without evicting.
+    assert cache_touch(mut c, 1u64)
+    assert cache_count(c) == 3u64
+    assert cache_has(c, 1u64)
+    assert cache_lru(c) == 2u64
+    // A new key past capacity evicts the least recently used tail.
+    assert cache_touch(mut c, 4u64)
+    assert cache_count(c) == 3u64
+    assert !cache_has(c, 2u64)
+    assert cache_has(c, 4u64)
+    assert cache_lru(c) == 3u64
+    // Zero capacity refuses everything.
+    let z = cache_new(0u64)
+    assert !cache_touch(mut z, 1u64)
+    assert cache_count(z) == 0u64
+}
