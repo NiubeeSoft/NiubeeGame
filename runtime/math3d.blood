@@ -122,6 +122,38 @@ pub fn mat4_rot_x(rad: f32) -> Mat4 {
 /// Orthographic projection (old round 226): maps the box [l,r]x[b,t]x[n,f]
 /// to NDC without perspective divide - parallel projection parity with
 /// Godot Camera3D's ORTHHO mode.
+/// Polyline arc-length follow (old round 330): walks a polyline by fraction
+/// t of its total length and returns the interpolated point - PathFollow2D
+/// parity for the deterministic path. Empty or single-point paths return the
+/// first point (or zero); t clamps into [0, 1].
+pub fn path_polyline_at(pts: Vec<Vec3>, t: f32) -> Vec3 {
+    if pts.len() == 0u64 { return v3(0.0f32, 0.0f32, 0.0f32) }
+    if pts.len() == 1u64 { return pts[0] }
+    let tc = if t < 0.0f32 { 0.0f32 } else { if t > 1.0f32 { 1.0f32 } else { t } }
+    // Total length first.
+    let total = 0.0f32
+    let i = 0u64
+    while i + 1u64 < pts.len() {
+        total = total + v3_len(v3_sub(pts[i + 1u64], pts[i]))
+        i = i + 1u64
+    }
+    if total <= 0.0f32 { return pts[0] }
+    let target = tc * total
+    let acc = 0.0f32
+    let j = 0u64
+    while j + 1u64 < pts.len() {
+        let seg = v3_len(v3_sub(pts[j + 1u64], pts[j]))
+        if acc + seg >= target || j + 2u64 >= pts.len() {
+            let f = if seg > 0.0f32 { (target - acc) / seg } else { 0.0f32 }
+            let fc = if f < 0.0f32 { 0.0f32 } else { if f > 1.0f32 { 1.0f32 } else { f } }
+            return v3_add(pts[j], v3_scale(v3_sub(pts[j + 1u64], pts[j]), fc))
+        }
+        acc = acc + seg
+        j = j + 1u64
+    }
+    return pts[pts.len() - 1u64]
+}
+
 pub fn mat4_ortho(l: f32, r: f32, b: f32, t: f32, n: f32, f: f32) -> Mat4 {
     let m = mat4_identity()
     m.m[0] = 2.0f32 / (r - l)
