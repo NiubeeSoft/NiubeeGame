@@ -304,3 +304,40 @@ test "render comp: fog mixes shaded color toward the fog color" {
     let (r2, g2, b2) = uir_at_w(buf2, 32u64, 16u64, 16u64)
     assert r2 == 255u8 && g2 == 255u8 && b2 == 255u8
 }
+
+test "render comp: sub-viewport renders into its own framebuffer" {
+    let cam = rcam_new(v3(0.0f32, 0.0f32, 4.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.1f32, 10.0f32)
+    let light = RLight { dir: v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32 }
+    let s = rscene_new(cam, light)
+    let cube = mesh_cube(v3(0.0f32, 0.0f32, 0.0f32), 0.5f32)
+    s.insts.push(RMeshInst { mesh: 0u64, t: transform_identity() })
+    let meshes = Vec.new<Mesh>()
+    meshes.push(cube)
+    let sub = rscene_render_sub(s, meshes, 16u64, 16u64)
+    assert sub.w == 16u64 && sub.h == 16u64
+    // The cube lights the sub-viewport center.
+    let lit = false
+    let yy = 0u64
+    while yy < 16u64 {
+        let xx = 0u64
+        while xx < 16u64 {
+            let i = fb_offset(16u64, xx, yy)
+            if sub.px[i] > 0u8 || sub.px[i + 1u64] > 0u8 || sub.px[i + 2u64] > 0u8 { lit = true }
+            xx = xx + 1u64
+        }
+        yy = yy + 1u64
+    }
+    assert lit
+    // An empty scene yields a fully cleared buffer of the right size.
+    let empty = rscene_new(cam, light)
+    let sub2 = rscene_render_sub(empty, Vec.new<Mesh>(), 8u64, 8u64)
+    assert sub2.w == 8u64
+    let clean = true
+    let j = 0u64
+    while j < 8u64 * 8u64 * 4u64 {
+        // fb_clear writes opaque alpha; only RGB must stay zero.
+        if (j % 4u64) != 3u64 && sub2.px[j] != 0u8 { clean = false }
+        j = j + 1u64
+    }
+    assert clean
+}
