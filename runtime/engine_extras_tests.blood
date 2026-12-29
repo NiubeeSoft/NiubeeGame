@@ -1492,3 +1492,41 @@ test "engine: pity tracker forces a rare at the guarantee threshold" {
     assert x1 == x2
     assert pity_since(a) == pity_since(b)
 }
+
+test "engine: stamina spends regens and caps at the maximum" {
+    // A fresh pool is full at ratio one.
+    let s = sta_new(10.0f32, 2.0f32)
+    assert sta_full(s)
+    assert sta_ratio(s) == 1.0f32
+    // Spending drains; shortfalls and non-positive amounts refuse.
+    assert sta_spend(mut s, 3.0f32)
+    assert s.cur == 7.0f32
+    assert !sta_spend(mut s, 100.0f32)
+    assert s.cur == 7.0f32
+    assert !sta_spend(mut s, 0.0f32)
+    assert !sta_spend(mut s, -1.0f32)
+    // Regen refills up to the cap and never overshoots.
+    sta_regen(mut s, 1.0f32)
+    assert s.cur == 9.0f32
+    sta_regen(mut s, 5.0f32)
+    assert s.cur == 10.0f32
+    assert sta_full(s)
+    // Negative deltas leave the pool untouched.
+    sta_regen(mut s, -1.0f32)
+    assert s.cur == 10.0f32
+    // A drained pool regens back to a half ratio.
+    let h = sta_new(10.0f32, 2.0f32)
+    sta_spend(mut h, 7.0f32)
+    assert h.cur == 3.0f32
+    sta_regen(mut h, 1.0f32)
+    assert h.cur == 5.0f32
+    assert sta_ratio(h) == 0.5f32
+    // A zero rate never regenerates.
+    let z = sta_new(10.0f32, 0.0f32)
+    sta_spend(mut z, 4.0f32)
+    sta_regen(mut z, 5.0f32)
+    assert z.cur == 6.0f32
+    // A non-positive maximum reports a zero ratio.
+    let m = sta_new(0.0f32, 1.0f32)
+    assert sta_ratio(m) == 0.0f32
+}
