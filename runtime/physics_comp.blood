@@ -626,3 +626,69 @@ pub fn phy_resolve_bodies(mut w: PhyWorld) -> u64 {
     }
     return n
 }
+
+
+/// 2D collision box (campaign 2 round 71): an axis-aligned rectangle for the
+/// deterministic 2D ray query - Godot's 2D physics shapes in minimal form.
+pub struct PhyBox2 {
+    pub x: f32
+    pub y: f32
+    pub w: f32
+    pub h: f32
+}
+
+/// 2D ray hit (campaign 2 round 71): entry distance along the ray plus the box
+/// index; a miss reports (-1, max-u64) safely.
+pub struct RayHit2D {
+    pub dist: f32
+    pub idx: u64
+}
+
+/// 2D ray cast (campaign 2 round 71): slab-method intersection of a ray with
+/// axis-aligned boxes, returning the nearest entry within max_dist - Godot
+/// ray_cast_2d parity for the deterministic path. Parallel or origin-outside
+/// rays miss cleanly; ties keep the lower box index.
+pub fn ray2d_cast(ox: f32, oy: f32, dx: f32, dy: f32, boxes: [PhyBox2], n: u64, max_dist: f32) -> RayHit2D {
+    let best_d = -1.0f32
+    let best_i = 18446744073709551615u64
+    let i = 0u64
+    while i < n {
+        let b = boxes[i]
+        let tmin = 0.0f32
+        let tmax = max_dist
+        // X slab.
+        if dx > 0.0f32 || dx < 0.0f32 {
+            let inv = 1.0f32 / dx
+            let t0 = (b.x - ox) * inv
+            let t1 = (b.x + b.w - ox) * inv
+            let lo = if t0 < t1 { t0 } else { t1 }
+            let hi = if t0 < t1 { t1 } else { t0 }
+            if lo > tmin { tmin = lo }
+            if hi < tmax { tmax = hi }
+        } else {
+            if ox < b.x || ox > b.x + b.w { tmax = -1.0f32 }
+        }
+        // Y slab.
+        if tmax >= tmin {
+            if dy > 0.0f32 || dy < 0.0f32 {
+                let inv = 1.0f32 / dy
+                let t0 = (b.y - oy) * inv
+                let t1 = (b.y + b.h - oy) * inv
+                let lo = if t0 < t1 { t0 } else { t1 }
+                let hi = if t0 < t1 { t1 } else { t0 }
+                if lo > tmin { tmin = lo }
+                if hi < tmax { tmax = hi }
+            } else {
+                if oy < b.y || oy > b.y + b.h { tmax = -1.0f32 }
+            }
+        }
+        if tmax >= tmin && tmin <= max_dist && tmin >= 0.0f32 {
+            if best_d < 0.0f32 || tmin < best_d {
+                best_d = tmin
+                best_i = i
+            }
+        }
+        i = i + 1u64
+    }
+    return RayHit2D { dist: best_d, idx: best_i }
+}
