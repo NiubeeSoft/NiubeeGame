@@ -78,6 +78,52 @@ pub fn skel_fk(bones: [SkelBone], n: u64) -> Vec<Vec3> {
     return out
 }
 
+/// Two-bone IK result (old round 397): the solved middle and end points of a
+/// three-point chain - Godot SkeletonIK3D parity for the deterministic path.
+pub struct IkResult {
+    pub mx: f32
+    pub my: f32
+    pub ex: f32
+    pub ey: f32
+}
+
+/// Closed-form two-bone IK solver: places the middle joint at the intersection
+/// of the circle of radius l1 around the root and the circle of radius l2
+/// around the target when the target is reachable, stretches collinearly
+/// toward the target when beyond full reach and folds collinearly inside the
+/// dead zone - Godot SkeletonIK3D parity for the deterministic path. The
+/// elbow side is fixed by the perpendicular choice, so results are exact and
+/// iteration-free. A zero-distance target degenerates along +x.
+pub fn ik_two_bone(rx: f32, ry: f32, l1: f32, l2: f32, tx: f32, ty: f32) -> IkResult {
+    let dx = tx - rx
+    let dy = ty - ry
+    let dr = v3_len(v3(dx, dy, 0.0f32))
+    let ux = 1.0f32
+    let uy = 0.0f32
+    if dr > 0.000001f32 {
+        ux = dx / dr
+        uy = dy / dr
+    }
+    let total = l1 + l2
+    let diff = if l1 > l2 { l1 - l2 } else { l2 - l1 }
+    if dr >= total {
+        // Beyond full reach: stretch straight toward the target.
+        return IkResult { mx: rx + ux * l1, my: ry + uy * l1, ex: rx + ux * total, ey: ry + uy * total }
+    }
+    if dr <= diff {
+        // Inside the dead zone: fold collinearly to the nearest reachable spot.
+        return IkResult { mx: rx + ux * l1, my: ry + uy * l1, ex: rx + ux * (l1 - l2), ey: ry + uy * (l1 - l2) }
+    }
+    // Reachable: intersect the two circles.
+    let a = (l1 * l1 - l2 * l2 + dr * dr) / (2.0f32 * dr)
+    let hsq = l1 * l1 - a * a
+    let h = if hsq > 0.0f32 { std.f32.sqrt(hsq) } else { 0.0f32 }
+    let bx = rx + ux * a
+    let by = ry + uy * a
+    // Perpendicular (-uy, ux) picks a deterministic elbow side.
+    return IkResult { mx: bx - uy * h, my: by + ux * h, ex: tx, ey: ty }
+}
+
 /// Construct an Anim from a frame list. Only the first `n` slots are used
 /// (n is clamped to ANIM_MAX_FRAMES); `fps` is frames-per-second.
 pub fn anim_make(frames: [u64; 16], n: u64, fps: f32, mode: u64) -> Anim {
