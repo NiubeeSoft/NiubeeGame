@@ -1164,8 +1164,35 @@ pub fn ui_hit_chain(w: UiWorld, px: f32, py: f32) -> Vec<u64> {
     let i = 0u64
     while i < w.controls.len() {
         let c = w.controls[i]
-        if c.visible && !c.disabled && c.mouse_filter == 0u64 && px >= c.rect.x && px < c.rect.x + c.rect.w && py >= c.rect.y && py < c.rect.y + c.rect.h {
-            out.push(i)
+        if c.visible && !c.disabled && c.mouse_filter == 0u64 {
+            // Clip-aware hit rect (campaign 2 round 33): inside a scrollable
+            // parent the child rect shifts by the scroll offsets and intersects
+            // the parent window, so scrolled-out content is neither hoverable
+            // nor tints - the hit side of the render clip rule.
+            let rx0 = c.rect.x
+            let ry0 = c.rect.y
+            let rx1 = c.rect.x + c.rect.w
+            let ry1 = c.rect.y + c.rect.h
+            if c.parent >= 0i64 {
+                let pi = 0u64
+                let found = false
+                while pi < w.controls.len() {
+                    if w.controls[pi].id == c.parent.to_u64() { found = true; break }
+                    pi = pi + 1u64
+                }
+                if found && pi < w.spans.len() && pi < w.scrolls.len() && pi < w.hscrolls.len() && w.spans[pi] > 0.0f32 {
+                    let pr = w.controls[pi].rect
+                    let sv = w.scrolls[pi]
+                    let sh = w.hscrolls[pi]
+                    rx0 = if c.rect.x - sh > pr.x { c.rect.x - sh } else { pr.x }
+                    ry0 = if c.rect.y - sv > pr.y { c.rect.y - sv } else { pr.y }
+                    rx1 = if c.rect.x + c.rect.w - sh < pr.x + pr.w { c.rect.x + c.rect.w - sh } else { pr.x + pr.w }
+                    ry1 = if c.rect.y + c.rect.h - sv < pr.y + pr.h { c.rect.y + c.rect.h - sv } else { pr.y + pr.h }
+                }
+            }
+            if rx1 > rx0 && ry1 > ry0 && px >= rx0 && px < rx1 && py >= ry0 && py < ry1 {
+                out.push(i)
+            }
         }
         i = i + 1u64
     }
