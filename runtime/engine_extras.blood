@@ -898,3 +898,105 @@ pub fn noise_fbm(seed: u64, x: f32, y: f32, octaves: u64) -> f32 {
     }
     return sum
 }
+
+
+/// Spatial hash bucket (campaign 2 round 144): one grid cell holding entity
+/// indices - broadphase acceleration in minimal deterministic form.
+pub struct HashBucket {
+    pub cx: i64
+    pub cy: i64
+    pub ents: Vec<u64>
+}
+
+/// Spatial hash grid (campaign 2 round 144): fixed cell size with buckets
+/// created on demand - Godot-adjacent broadphase infrastructure in minimal
+/// deterministic form. Queries are conservative supersets: a radius query
+/// includes every bucket whose center lies within r plus one cell size.
+pub struct SpatialHash {
+    pub cell: f32
+    pub buckets: Vec<HashBucket>
+}
+
+/// Floor of a float as i64 for negative-safe cell coordinates.
+fn sh_floor(x: f32) -> i64 {
+    if x < 0.0f32 { return (x - 1.0f32).to_i64() }
+    return x.to_i64()
+}
+
+/// Fresh grid; a non-positive cell size refuses everything.
+pub fn sh_new(cell: f32) -> SpatialHash {
+    return SpatialHash { cell: cell, buckets: Vec.new<HashBucket>() }
+}
+
+/// Insert an entity at a world position into its cell bucket.
+pub fn sh_insert(mut g: SpatialHash, ent: u64, x: f32, y: f32) -> bool {
+    if g.cell <= 0.0f32 { return false }
+    let cx = sh_floor(x / g.cell)
+    let cy = sh_floor(y / g.cell)
+    let i = 0u64
+    while i < g.buckets.len() {
+        if g.buckets[i].cx == cx && g.buckets[i].cy == cy {
+            g.buckets[i].ents.push(ent)
+            return true
+        }
+        i = i + 1u64
+    }
+    g.buckets.push(HashBucket { cx: cx, cy: cy, ents: Vec.new<u64>() })
+    g.buckets[g.buckets.len() - 1u64].ents.push(ent)
+    return true
+}
+
+/// Entities in the cell containing a position; empty when the cell has none.
+pub fn sh_query_cell(g: SpatialHash, x: f32, y: f32) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if g.cell <= 0.0f32 { return out }
+    let cx = sh_floor(x / g.cell)
+    let cy = sh_floor(y / g.cell)
+    let i = 0u64
+    while i < g.buckets.len() {
+        if g.buckets[i].cx == cx && g.buckets[i].cy == cy {
+            let j = 0u64
+            while j < g.buckets[i].ents.len() {
+                out.push(g.buckets[i].ents[j])
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Conservative radius query: every entity in buckets whose center lies within
+/// r plus one cell size of the query point.
+pub fn sh_query_radius(g: SpatialHash, x: f32, y: f32, r: f32) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if g.cell <= 0.0f32 || r < 0.0f32 { return out }
+    let reach = r + g.cell
+    let i = 0u64
+    while i < g.buckets.len() {
+        let bx = g.buckets[i].cx.to_f32() * g.cell + g.cell * 0.5f32
+        let by = g.buckets[i].cy.to_f32() * g.cell + g.cell * 0.5f32
+        let dx = bx - x
+        let dy = by - y
+        if dx * dx + dy * dy <= reach * reach {
+            let j = 0u64
+            while j < g.buckets[i].ents.len() {
+                out.push(g.buckets[i].ents[j])
+                j = j + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Total inserted entities across all buckets.
+pub fn sh_count(g: SpatialHash) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < g.buckets.len() {
+        n = n + g.buckets[i].ents.len()
+        i = i + 1u64
+    }
+    return n
+}
