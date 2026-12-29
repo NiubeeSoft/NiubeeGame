@@ -692,3 +692,69 @@ pub fn ray2d_cast(ox: f32, oy: f32, dx: f32, dy: f32, boxes: [PhyBox2], n: u64, 
     }
     return RayHit2D { dist: best_d, idx: best_i }
 }
+
+
+/// 2D sweep hit (campaign 2 round 73): entry time along a moving box's delta
+/// plus the contact axis (0 = x face, 1 = y face) - Godot's 2D shape-cast
+/// parity for the deterministic path. A miss reports (-1, 0) safely; only
+/// entries with t inside [0, 1] count, so a zero delta never hits.
+pub struct SweepHit2D {
+    pub t: f32
+    pub axis: u64
+}
+
+/// 2D box cast (campaign 2 round 73): sweeps a moving box along its delta and
+/// reports the first static-box entry by expanding each static box by the
+/// mover's extents and running the slab test from the mover's corner - Godot's
+/// 2D shape-cast parity for the deterministic path. Ties keep the lower box
+/// index; the axis records which slab produced the entry.
+pub fn boxcast2d(mx: f32, my: f32, mw: f32, mh: f32, dx: f32, dy: f32, boxes: [PhyBox2], n: u64) -> SweepHit2D {
+    let best_t = -1.0f32
+    let best_a = 0u64
+    let i = 0u64
+    while i < n {
+        let b = boxes[i]
+        // Expand the static box by the mover's extents.
+        let ex = b.x - mw
+        let ey = b.y - mh
+        let ew = b.w + mw
+        let eh = b.h + mh
+        let tmin = 0.0f32
+        let tmax = 1.0f32
+        let axis = 0u64
+        // X slab.
+        if dx > 0.0f32 || dx < 0.0f32 {
+            let inv = 1.0f32 / dx
+            let t0 = (ex - mx) * inv
+            let t1 = (ex + ew - mx) * inv
+            let lo = if t0 < t1 { t0 } else { t1 }
+            let hi = if t0 < t1 { t1 } else { t0 }
+            if lo > tmin { tmin = lo; axis = 0u64 }
+            if hi < tmax { tmax = hi }
+        } else {
+            if mx < ex || mx > ex + ew { tmax = -1.0f32 }
+        }
+        // Y slab.
+        if tmax >= tmin {
+            if dy > 0.0f32 || dy < 0.0f32 {
+                let inv = 1.0f32 / dy
+                let t0 = (ey - my) * inv
+                let t1 = (ey + eh - my) * inv
+                let lo = if t0 < t1 { t0 } else { t1 }
+                let hi = if t0 < t1 { t1 } else { t0 }
+                if lo > tmin { tmin = lo; axis = 1u64 }
+                if hi < tmax { tmax = hi }
+            } else {
+                if my < ey || my > ey + eh { tmax = -1.0f32 }
+            }
+        }
+        if tmax >= tmin && tmin >= 0.0f32 && tmin <= 1.0f32 {
+            if best_t < 0.0f32 || tmin < best_t {
+                best_t = tmin
+                best_a = axis
+            }
+        }
+        i = i + 1u64
+    }
+    return SweepHit2D { t: best_t, axis: best_a }
+}
