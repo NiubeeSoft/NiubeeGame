@@ -548,3 +548,38 @@ test "audio: vibrato modulates effective pitch over time" {
     assert w.players[0].playhead == 1.0f32
     assert w.players[1].playhead > 1.0f32
 }
+
+test "audio: spectrum bands concentrate energy near the signal frequency" {
+    // A 250 hertz sine over 64 samples at a 1 kHz rate.
+    let sig = Vec.new<f32>()
+    let i = 0u64
+    while i < 64u64 {
+        sig.push(std.f32.sin(6.2831853f32 * 250.0f32 * i.to_f32() / 1000.0f32))
+        i = i + 1u64
+    }
+    let e = sa_bands(sig, 1000.0f32, 8u64)
+    assert e.len() == 8u64
+    // Bands near 250 Hz (indices 2 and 3) outrun the far-away 100 Hz and
+    // 500 Hz bands.
+    assert e[3] > e[0]
+    assert e[2] > e[0]
+    assert e[3] > e[7]
+    // Silence yields exact zeros everywhere.
+    let sil = Vec.new<f32>()
+    let j = 0u64
+    while j < 64u64 {
+        sil.push(0.0f32)
+        j = j + 1u64
+    }
+    let z = sa_bands(sil, 1000.0f32, 8u64)
+    assert z[0] == 0.0f32
+    assert z[7] == 0.0f32
+    // A single band never divides by zero.
+    let one = sa_bands(sig, 1000.0f32, 1u64)
+    assert one.len() == 1u64
+    // Empty windows stay safe.
+    let emp = sa_bands(Vec.new<f32>(), 1000.0f32, 4u64)
+    assert emp.len() == 4u64
+    assert emp[0] == 0.0f32
+    assert emp[3] == 0.0f32
+}
