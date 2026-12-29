@@ -1308,3 +1308,32 @@ pub fn uir_draw_cursor(mut fb: Framebuffer, shape: u64, x: u64, y: u64) -> u64 {
     }
     return 1u64
 }
+
+
+/// Light pool renderer (campaign 2 round 86): paints a shadow span's ground
+/// band with per-column brightness following the 2D light falloff from the
+/// light's position - combining the shadow cast geometry with the Light2D
+/// intensity curve into one pixel surface, Godot's lit-ground parity for the
+/// deterministic path. Columns beyond the light's range stay at backdrop
+/// darkness; degenerate spans or heights draw nothing. Returns painted width.
+pub fn uir_draw_light_pool(mut fb: Framebuffer, s: ShadowSpan, gy: u64, gh: u64, lx: f32, ly: f32, energy: f32, range: f32) -> u64 {
+    if s.b <= s.a || gh == 0u64 { return 0u64 }
+    let xa = if s.a < 0.0f32 { 0u64 } else { s.a.to_u64() }
+    let xb = if s.b > fb.w.to_f32() { fb.w } else { s.b.to_u64() }
+    if xb <= xa { return 0u64 }
+    let n = 0u64
+    let x = xa
+    while x < xb {
+        let dx = x.to_f32() - lx
+        let dy = gy.to_f32() - ly
+        let d = v3_len(v3(dx, dy, 0.0f32))
+        let inten = light2d_atten(energy, range, d)
+        // Base darkness plus the falloff contribution, clamped into bytes.
+        let c = 12.0f32 + inten * 200.0f32
+        let cc = if c > 255.0f32 { 255u8 } else { c.to_u8() }
+        fb_fill_rect(mut fb, x, gy, 1u64, gh, cc, cc, cc)
+        n = n + 1u64
+        x = x + 1u64
+    }
+    return n
+}

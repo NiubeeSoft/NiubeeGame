@@ -1909,3 +1909,34 @@ test "ui render: cursor glyphs paint their deterministic patterns" {
     assert uir_draw_cursor(mut fb, 99u64, 4u64, 4u64) == 0u64
     assert uir_draw_cursor(mut fb, CURSOR_ARROW, 30u64, 30u64) == 0u64
 }
+
+test "ui render: light pool brightens toward the light's ground point" {
+    // A ten-wide span on the ground with the light above its center.
+    let s = shadow_cast(0.0f32, -10.0f32, -5.0f32, 5.0f32, 0.0f32, 10.0f32)
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let n = uir_draw_light_pool(mut fb, s, 20u64, 4u64, 0.0f32, -10.0f32, 1.0f32, 40.0f32)
+    assert n == 10u64
+    let buf = uir_buf(fb)
+    // The center column sits closest to the light and stays brightest; the
+    // span clamps to x 0..9 so both probes stay inside it.
+    let (cr, cg, cb) = uir_at_w(buf, 64u64, 5u64, 21u64)
+    let (er, eg, eb) = uir_at_w(buf, 64u64, 9u64, 21u64)
+    assert cr > er
+    assert cg > eg
+    // Beyond the light's range every column collapses to base darkness.
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    uir_draw_light_pool(mut fb2, s, 20u64, 4u64, 0.0f32, -10.0f32, 1.0f32, 25.0f32)
+    let buf2 = uir_buf(fb2)
+    let (ar, ag, ab) = uir_at_w(buf2, 64u64, 5u64, 21u64)
+    let (br, bg, bb) = uir_at_w(buf2, 64u64, 9u64, 21u64)
+    assert ar == 12u8
+    assert br == 12u8
+    // Degenerate spans and heights draw nothing.
+    let z = shadow_cast(0.0f32, 0.0f32, -5.0f32, 5.0f32, 0.0f32, 10.0f32)
+    let fb3 = fb_new(32u64, 32u64)
+    fb_clear(mut fb3, 0u8, 0u8, 0u8)
+    assert uir_draw_light_pool(mut fb3, z, 10u64, 4u64, 0.0f32, -10.0f32, 1.0f32, 40.0f32) == 0u64
+    assert uir_draw_light_pool(mut fb3, s, 10u64, 0u64, 0.0f32, -10.0f32, 1.0f32, 40.0f32) == 0u64
+}
