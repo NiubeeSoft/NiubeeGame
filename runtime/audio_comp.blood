@@ -36,6 +36,11 @@ pub const AUD_MAX_PLAYERS: u64 = 16u64
     pub evz: f32 = 0.0f32
     /// Playback rate multiplier (round 71): playhead advances dt * pitch_scale.
     pub pitch_scale: f32 = 1.0f32
+    /// Fade destination volume (old round 298): aud_fade_step ramps the current
+    /// volume toward it while fade_rate is positive; legacy fades stay off.
+    pub vol_target: f32 = 0.0f32
+    /// Fade speed in volume units per second; zero disables fading.
+    pub fade_rate: f32 = 0.0f32
     /// Loop region bounds in seconds (round 198): when loop_end > loop_start
     /// and is_loop, the playhead wraps inside [loop_start, loop_end); zero
     /// bounds keep legacy whole-stream looping.
@@ -187,6 +192,39 @@ pub fn aud_step(mut w: AudioWorld, dt: f32) {
         }
         i = i + 1u64
     }
+}
+
+/// Set a player's fade destination volume (old round 298); pairing it with a
+/// positive fade_rate makes aud_fade_step ramp the current volume toward it -
+/// the AudioStreamPlayer fade pattern in kernel form.
+pub fn aud_set_volume_target(mut w: AudioWorld, id: u64, target: f32) {
+    let found = aud_index_of(w, id)
+    if found is .Some(v) { w.players[v].vol_target = target }
+}
+
+/// Fade step (old round 298): moves every player's volume toward its target by
+/// fade_rate per second, clamping exactly at the target; zero rates leave
+/// legacy volumes untouched. Returns how many players moved this step.
+pub fn aud_fade_step(mut w: AudioWorld, dt: f32) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < w.players.len() {
+        let p = w.players[i]
+        if p.fade_rate > 0.0f32 && p.volume != p.vol_target {
+            let step = p.fade_rate * dt
+            let nv = p.volume
+            if nv < p.vol_target {
+                let t = nv + step
+                w.players[i].volume = if t > p.vol_target { p.vol_target } else { t }
+            } else {
+                let t = nv - step
+                w.players[i].volume = if t < p.vol_target { p.vol_target } else { t }
+            }
+            n = n + 1u64
+        }
+        i = i + 1u64
+    }
+    return n
 }
 
 /// Distance-attenuated gain for a player right now (volume included).

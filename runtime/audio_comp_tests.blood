@@ -415,3 +415,23 @@ test "audio: master volume scales every player gain" {
     w.master_volume = 0.0f32
     assert aud_full_gain(w, 1u64) == 0.0f32
 }
+
+test "audio: fade step ramps volume toward the target" {
+    let w0 = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 44100u64)
+    assert aud_add_player(mut w0, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    assert aud_add_player(mut w0, 2u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, false)
+    // Player 1 fades out at four units per second; one quarter-second step
+    // lands exactly on zero.
+    aud_set_volume_target(mut w0, 1u64, 0.0f32)
+    w0.players[0].fade_rate = 4.0f32
+    // Player 2 keeps legacy behavior (zero rate).
+    let n = aud_fade_step(mut w0, 0.25f32)
+    assert n == 1u64
+    assert w0.players[0].volume == 0.0f32
+    assert w0.players[1].volume == 1.0f32
+    assert aud_gain_at(w0, 1u64) == 0.0f32
+    assert aud_gain_at(w0, 2u64) == 1.0f32
+    // An already-at-target player does not move again.
+    let n2 = aud_fade_step(mut w0, 0.25f32)
+    assert n2 == 0u64
+}
