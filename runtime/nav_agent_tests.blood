@@ -459,3 +459,29 @@ test "nav: avoidance separates close agents along their axis" {
     assert n2 == 0u64
     assert nw2.agents[0].px == 0.0f32
 }
+
+test "nav: statics bridge blocks cells and paths thread gaps" {
+    // Wall column occupying x=[5,6), z=[0,3) leaves row 3 open.
+    let cw = cb_world_new()
+    assert cb_add_static(mut cw, AABB3 { min: v3(5.0f32, 0.0f32, 0.0f32), max: v3(6.0f32, 2.0f32, 3.0f32) })
+    let nw = nav_world_new(8u64, 4u64)
+    let n = nav_sync_statics(mut nw, cw)
+    assert n == 3u64
+    assert nav_is_free(nw.grid, 5u64, 0u64) == false
+    assert nav_is_free(nw.grid, 5u64, 3u64) == true
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_set_target(mut nw, 1u64, 7u64, 3u64)
+    let i_opt = nav_index_of(nw, 1u64)
+    let have_i = false
+    let ai = 0u64
+    if i_opt is .Some(v) { have_i = true; ai = v }
+    if !have_i { assert false }
+    let saw_gap = false
+    let k = 0u64
+    while k < nw.path_len[ai] {
+        let c = nw.paths[nw.path_off[ai] + k]
+        if c.x == 5u64 && c.y == 3u64 { saw_gap = true }
+        k = k + 1u64
+    }
+    assert saw_gap
+}
