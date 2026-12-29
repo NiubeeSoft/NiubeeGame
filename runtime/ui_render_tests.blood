@@ -1669,3 +1669,38 @@ test "ui render: window drag moves the rect and repaints at the new spot" {
     assert og == 0u8
     assert ob == 0u8
 }
+
+test "ui render: closed windows paint nothing and stacking keeps order" {
+    // Two overlapping windows: the later draw sits on top.
+    let wa = win_new(4.0f32, 4.0f32, 40.0f32, 30.0f32)
+    let wb = win_new(20.0f32, 12.0f32, 40.0f32, 30.0f32)
+    let e = uit_new()
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    assert uir_draw_window(mut fb, wa, "A", e) == 1u64
+    assert uir_draw_window(mut fb, wb, "B", e) == 1u64
+    let buf = uir_buf(fb)
+    // The overlap region shows the later window's title bar accent.
+    let (tr, tg, tb) = uir_at_w(buf, 64u64, 30u64, 16u64)
+    assert tr == 60u8
+    assert tg == 90u8
+    assert tb == 160u8
+    // Closing the top window reveals the one beneath in its body area.
+    let closed = win_close(wb)
+    assert closed.closed
+    assert !wb.closed
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    assert uir_draw_window(mut fb2, wa, "A", e) == 1u64
+    assert uir_draw_window(mut fb2, closed, "B", e) == 0u64
+    let buf2 = uir_buf(fb2)
+    let (dr, dg, db) = uir_at_w(buf2, 64u64, 30u64, 16u64)
+    // Window A's body covers that spot once B is gone.
+    assert dr == 24u8
+    assert dg == 26u8
+    assert db == 32u8
+    // Dragging preserves the closed flag.
+    let moved_closed = win_move(closed, 5.0f32, 5.0f32)
+    assert moved_closed.closed
+    assert moved_closed.x == 25.0f32
+}
