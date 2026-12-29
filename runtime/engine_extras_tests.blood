@@ -1856,3 +1856,38 @@ test "engine: day-night intensity arches linearly through the day" {
     assert day_intensity(1.375f32) == 0.5f32
     assert day_intensity(-0.625f32) == 0.5f32
 }
+
+test "engine: timeline schedules sorts and fires due events" {
+    // A fresh timeline is empty at zero.
+    let t = tl_new()
+    assert tl_pending(t) == 0u64
+    assert tl_now(t) == 0.0f32
+    // Scheduling sorts by time regardless of insertion order.
+    assert tl_schedule(mut t, 1.0f32, 10u64)
+    assert tl_schedule(mut t, 0.5f32, 20u64)
+    assert tl_pending(t) == 2u64
+    // Past-due schedules refuse.
+    assert !tl_schedule(mut t, -1.0f32, 5u64)
+    // The first tick fires only the early event.
+    assert tl_tick(mut t, 0.5f32) == 1u64
+    assert tl_now(t) == 0.5f32
+    assert tl_pending(t) == 1u64
+    // The second tick fires the later event.
+    assert tl_tick(mut t, 0.5f32) == 1u64
+    assert tl_pending(t) == 0u64
+    // Nothing left to fire.
+    assert tl_tick(mut t, 1.0f32) == 0u64
+    // Equal times preserve insertion order.
+    let e = tl_new()
+    tl_schedule(mut e, 2.0f32, 1u64)
+    tl_schedule(mut e, 2.0f32, 2u64)
+    tl_schedule(mut e, 2.0f32, 3u64)
+    assert tl_tick(mut e, 2.0f32) == 3u64
+    assert tl_pending(e) == 0u64
+    // Negative deltas ignore.
+    let n = tl_new()
+    tl_schedule(mut n, 1.0f32, 7u64)
+    assert tl_tick(mut n, -1.0f32) == 0u64
+    assert tl_now(n) == 0.0f32
+    assert tl_pending(n) == 1u64
+}
