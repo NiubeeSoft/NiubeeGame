@@ -1372,3 +1372,42 @@ test "engine: quest chain activates completes and finishes in order" {
     // Out-of-range state reads the sentinel.
     assert quest_state(q, 9u64) == 18446744073709551615u64
 }
+
+test "engine: crafting checks pooled requirements and consumes atomically" {
+    // Stock two item types.
+    let inv = inv_new(4u64)
+    inv_add(mut inv, 10u64, 5u64, 10u64)
+    inv_add(mut inv, 20u64, 3u64, 10u64)
+    // A satisfiable recipe crafts and drains both items.
+    let r1 = Vec.new<CraftReq>()
+    r1.push(CraftReq { id: 10u64, n: 2u64 })
+    r1.push(CraftReq { id: 20u64, n: 1u64 })
+    assert craft_has(inv, r1)
+    assert craft_craft(mut inv, r1)
+    assert inv_total(inv, 10u64) == 3u64
+    assert inv_total(inv, 20u64) == 2u64
+    // A shortfall refuses before anything is consumed.
+    let r2 = Vec.new<CraftReq>()
+    r2.push(CraftReq { id: 10u64, n: 100u64 })
+    assert !craft_has(inv, r2)
+    assert !craft_craft(mut inv, r2)
+    assert inv_total(inv, 10u64) == 3u64
+    assert inv_total(inv, 20u64) == 2u64
+    // An empty recipe trivially succeeds.
+    let e = Vec.new<CraftReq>()
+    assert craft_has(inv, e)
+    assert craft_craft(mut inv, e)
+    // Duplicate ids pool: two single-item asks need two items.
+    let r3 = Vec.new<CraftReq>()
+    r3.push(CraftReq { id: 10u64, n: 1u64 })
+    r3.push(CraftReq { id: 10u64, n: 1u64 })
+    assert craft_has(inv, r3)
+    assert craft_craft(mut inv, r3)
+    assert inv_total(inv, 10u64) == 1u64
+    // Zero-count entries are no-ops.
+    let r4 = Vec.new<CraftReq>()
+    r4.push(CraftReq { id: 10u64, n: 0u64 })
+    assert craft_has(inv, r4)
+    assert craft_craft(mut inv, r4)
+    assert inv_total(inv, 10u64) == 1u64
+}
