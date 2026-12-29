@@ -188,3 +188,39 @@ pub fn anim_tick(a: Anim, st: AnimState, dt: f32) -> (u64, AnimState) {
     }
     (anim_tile(a, cur.index), cur)
 }
+
+/// Blend space sample (campaign 2 round 58): one anchor of a one-dimensional
+/// blend space - a parameter position and the weight pair it carries for the
+/// two blended animations.
+pub struct BlendSample {
+    pub pos: f32
+    pub wa: f32
+    pub wb: f32
+}
+
+/// Blend result (campaign 2 round 58): the interpolated weight pair at a
+/// parameter position.
+pub struct BlendResult {
+    pub wa: f32
+    pub wb: f32
+}
+
+/// Blend space evaluation (campaign 2 round 58): interpolates the weight pair
+/// across sorted samples at `param` - Godot BlendSpace1D parity for the
+/// deterministic path. Parameters outside the range clamp to the end samples;
+/// empty inputs return a zero pair safely.
+pub fn blend_eval(samples: [BlendSample], n: u64, param: f32) -> BlendResult {
+    if n == 0u64 { return BlendResult { wa: 0.0f32, wb: 0.0f32 } }
+    if param <= samples[0].pos { return BlendResult { wa: samples[0].wa, wb: samples[0].wb } }
+    if param >= samples[n - 1u64].pos { return BlendResult { wa: samples[n - 1u64].wa, wb: samples[n - 1u64].wb } }
+    let i = 0u64
+    while i + 1u64 < n {
+        if param >= samples[i].pos && param <= samples[i + 1u64].pos {
+            let span = samples[i + 1u64].pos - samples[i].pos
+            let f = if span > 0.0f32 { (param - samples[i].pos) / span } else { 0.0f32 }
+            return BlendResult { wa: samples[i].wa + (samples[i + 1u64].wa - samples[i].wa) * f, wb: samples[i].wb + (samples[i + 1u64].wb - samples[i].wb) * f }
+        }
+        i = i + 1u64
+    }
+    return BlendResult { wa: samples[n - 1u64].wa, wb: samples[n - 1u64].wb }
+}
