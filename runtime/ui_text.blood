@@ -374,3 +374,64 @@ pub fn str_pad_zeros(text: str, length: u64) -> str {
     r.push(text)
     return r
 }
+
+
+/// Fixed-decimal formatter (campaign 2 round 104): renders a float with
+/// exactly `digits` decimal places using integer arithmetic - Godot's
+/// String.pad_decimals parity for the deterministic path. Negative values gain
+/// a leading minus and fractional parts truncate following the existing
+/// byte-truncation discipline; invalid UTF-8 output yields an empty string
+/// safely.
+pub fn fmt_fixed(v: f32, digits: u64) -> str {
+    let out = Vec.new<u8>()
+    let neg = v < 0.0f32
+    let av = if neg { -v } else { v }
+    if neg { out.push(45u8) }
+    let whole = av.to_u64()
+    let wbuf = Vec.new<u8>()
+    if whole == 0u64 {
+        wbuf.push(48u8)
+    } else {
+        let w = whole
+        while w > 0u64 {
+            wbuf.push((w % 10u64).to_u8() + 48u8)
+            w = w / 10u64
+        }
+    }
+    let wk = wbuf.len()
+    while wk > 0u64 {
+        out.push(wbuf[wk - 1u64])
+        wk = wk - 1u64
+    }
+    if digits > 0u64 {
+        out.push(46u8)
+        let frac = ((av - whole.to_f32()) * pow10(digits)).to_u64()
+        let fbuf = Vec.new<u8>()
+        let d = digits
+        let f = frac
+        while d > 0u64 {
+            fbuf.push((f % 10u64).to_u8() + 48u8)
+            f = f / 10u64
+            d = d - 1u64
+        }
+        let k = fbuf.len()
+        while k > 0u64 {
+            out.push(fbuf[k - 1u64])
+            k = k - 1u64
+        }
+    }
+    let r: Option<str> = try { let s = std.text.from_utf8(out)?; .Some(s) } catch { _ => .None }
+    if r is .Some(v) { return v }
+    return ""
+}
+
+/// Ten-to-the-n as a float for the formatter's scaling step.
+fn pow10(n: u64) -> f32 {
+    let r = 1.0f32
+    let i = 0u64
+    while i < n {
+        r = r * 10.0f32
+        i = i + 1u64
+    }
+    return r
+}
