@@ -437,3 +437,68 @@ pub fn acc_value(t: AccTable, id: u64) -> f32 {
 pub fn acc_count(t: AccTable) -> u64 {
     return t.entries.len()
 }
+
+
+/// RPC call entry (campaign 2 round 93): a queued remote call - target peer,
+/// interned method name index and packed argument bytes.
+@derive(std.Json) pub struct RpcCall {
+    pub to: u64
+    pub name_idx: u64
+    pub args: Vec<u8>
+}
+
+/// RPC registry (campaign 2 round 93): an interned method-name table plus a
+/// per-peer call queue - Godot's MultiplayerAPI rpc dispatch in minimal
+/// deterministic command-pattern form. Interning dedupes names; polling a peer
+/// drains its calls in send order.
+pub struct RpcRegistry {
+    pub names: Vec<str>
+    pub calls: Vec<RpcCall>
+}
+
+/// Fresh empty registry.
+pub fn rpc_new() -> RpcRegistry {
+    return RpcRegistry { names: Vec.new<str>(), calls: Vec.new<RpcCall>() }
+}
+
+/// Intern a method name and return its index; duplicates reuse the slot.
+pub fn rpc_intern(mut r: RpcRegistry, move name: str) -> u64 {
+    let i = 0u64
+    while i < r.names.len() {
+        if r.names[i] == name { return i }
+        i = i + 1u64
+    }
+    r.names.push(name)
+    return r.names.len() - 1u64
+}
+
+/// Queue a remote call; unknown name indices refuse.
+pub fn rpc_call(mut r: RpcRegistry, to: u64, name_idx: u64, move args: Vec<u8>) -> bool {
+    if name_idx >= r.names.len() { return false }
+    r.calls.push(RpcCall { to: to, name_idx: name_idx, args: args })
+    return true
+}
+
+/// Drain the calls queued for `to` in send order into `out`.
+pub fn rpc_poll(mut r: RpcRegistry, to: u64, mut out: Vec<RpcCall>) -> u64 {
+    let kept = Vec.new<RpcCall>()
+    let n = 0u64
+    let i = 0u64
+    while i < r.calls.len() {
+        if r.calls[i].to == to {
+            out.push(r.calls[i].clone())
+            n = n + 1u64
+        } else {
+            kept.push(r.calls[i].clone())
+        }
+        i = i + 1u64
+    }
+    r.calls = kept
+    return n
+}
+
+/// Method name for an interned index; empty when out of range.
+pub fn rpc_name(r: RpcRegistry, idx: u64) -> str {
+    if idx >= r.names.len() { return "" }
+    return r.names[idx].clone()
+}

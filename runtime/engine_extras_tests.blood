@@ -232,3 +232,37 @@ test "ui: accessibility table stores replaces and queries per control" {
     assert acc_label(e, 1u64) == ""
     assert acc_role(e, 1u64) == ACC_ROLE_UNKNOWN
 }
+
+test "net: rpc registry interns names and polls per-peer calls" {
+    // Interning dedupes repeated names.
+    let r = rpc_new()
+    assert rpc_intern(mut r, "fire") == 0u64
+    assert rpc_intern(mut r, "fire") == 0u64
+    assert rpc_intern(mut r, "move") == 1u64
+    // Calls queue per target; unknown names refuse.
+    let a = Vec.new<u8>()
+    a.push(7u8)
+    assert rpc_call(mut r, 1u64, 0u64, a)
+    let b = Vec.new<u8>()
+    b.push(8u8)
+    assert rpc_call(mut r, 2u64, 1u64, b)
+    let c = Vec.new<u8>()
+    assert !rpc_call(mut r, 1u64, 9u64, c)
+    // Polling drains only the target's calls in order.
+    let out = Vec.new<RpcCall>()
+    let n1 = rpc_poll(mut r, 1u64, mut out)
+    assert n1 == 1u64
+    assert out[0].name_idx == 0u64
+    assert out[0].args[0] == 7u8
+    let o2 = Vec.new<RpcCall>()
+    let n2 = rpc_poll(mut r, 1u64, mut o2)
+    assert n2 == 0u64
+    let o3 = Vec.new<RpcCall>()
+    let n3 = rpc_poll(mut r, 2u64, mut o3)
+    assert n3 == 1u64
+    assert o3[0].args[0] == 8u8
+    // Names read back; out-of-range indices stay empty.
+    assert rpc_name(r, 0u64) == "fire"
+    assert rpc_name(r, 1u64) == "move"
+    assert rpc_name(r, 9u64) == ""
+}
