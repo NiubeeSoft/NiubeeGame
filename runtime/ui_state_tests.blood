@@ -387,3 +387,55 @@ test "ui state: press on a scrollbar track grabs without pressing owner" {
     assert st.pressed == 2u64
     assert st.sb_grab == 0u64
 }
+
+test "ui render: nine-slice skin paints border art over the control" {
+    let th = uit_new()
+    let rp = UiThemeRec { type_name: "Panel".clone(), fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32, nine_tile: 5u64, nine_b: 4.0f32 }
+    assert uit_set(mut th, rp)
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 32.0f32, bottom: 32.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Panel")
+    ui_layout(mut w)
+    // Atlas tile 5: dark border ring, light center.
+    let side = ATLAS_N * ATLAS_TILE
+    let atlas = Vec.new<u8>()
+    let ai = 0u64
+    while ai < side * side {
+        atlas.push(180u8); atlas.push(180u8); atlas.push(180u8); atlas.push(255u8)
+        ai = ai + 1u64
+    }
+    let tx = (5u64 % ATLAS_N) * ATLAS_TILE
+    let ty = (5u64 / ATLAS_N) * ATLAS_TILE
+    let yy = 0u64
+    while yy < ATLAS_TILE {
+        let xx = 0u64
+        while xx < ATLAS_TILE {
+            let edge = (xx < 4u64) || (yy < 4u64) || (xx >= 28u64) || (yy >= 28u64)
+            if edge {
+                let i = ((ty + yy) * side + tx + xx) * 4u64
+                atlas[i] = 60u8; atlas[i + 1u64] = 60u8; atlas[i + 2u64] = 60u8
+            }
+            xx = xx + 1u64
+        }
+        yy = yy + 1u64
+    }
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    assert ui_render_nine_slice(mut fb, w, th, 2u64, atlas.view_of(), side)
+    let buf = uir_buf(fb)
+    // Corner pixel carries the dark border art.
+    let (r0, _g0, b0) = uir_at_w(buf, 64u64, 0u64, 0u64)
+    assert r0 == 60u8 && b0 == 60u8
+    // Interior shows the light center texel.
+    let (r1, _g1, b1) = uir_at_w(buf, 64u64, 16u64, 16u64)
+    assert r1 == 180u8 && b1 == 180u8
+    // A record without a tile refuses.
+    let th2 = uit_new()
+    let rp2 = UiThemeRec { type_name: "Panel".clone(), fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th2, rp2)
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    assert !ui_render_nine_slice(mut fb2, w, th2, 2u64, atlas.view_of(), side)
+}
