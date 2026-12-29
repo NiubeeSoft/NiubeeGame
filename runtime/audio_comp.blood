@@ -587,6 +587,32 @@ pub fn aud_full_gain(w: AudioWorld, id: u64) -> f32 {
     return aud_gain_at(w, id) * aud_orientation_gain(w, id) * aud_bus_gain(w, bus) * w.master_volume
 }
 
+/// Compressor processor (old round 389): a one-pole envelope follower plus
+/// piecewise-linear gain reduction - Godot AudioEffectCompressor parity for
+/// the deterministic path. Signals below the threshold pass untouched; above
+/// it the excess is divided by the ratio. Attack/release are per-sample
+/// follower coefficients in [0, 1].
+pub struct CompProc {
+    pub env: f32
+    pub gain: f32
+}
+
+/// Fresh processor: empty envelope, unity gain.
+pub fn comp_new() -> CompProc {
+    return CompProc { env: 0.0f32, gain: 1.0f32 }
+}
+
+/// Push one sample through the compressor and return the compressed value.
+pub fn comp_sample(mut p: CompProc, x: f32, threshold: f32, ratio: f32, attack: f32, release: f32) -> f32 {
+    let ax = if x < 0.0f32 { -x } else { x }
+    // Envelope follower: fast up, slow down.
+    if ax > p.env { p.env = p.env + attack * (ax - p.env) } else { p.env = p.env + release * (ax - p.env) }
+    // Piecewise-linear gain target in the amplitude domain.
+    let g = if p.env <= threshold { 1.0f32 } else { (threshold + (p.env - threshold) / ratio) / p.env }
+    p.gain = g
+    return x * p.gain
+}
+
 /// Spectrum band energies (old round 387): Goertzel magnitude-squared at
 /// evenly spaced band centers - a compact spectrum-analyzer kernel in the
 /// spirit of Godot's AudioEffectSpectrumAnalyzer. Band centers sweep from

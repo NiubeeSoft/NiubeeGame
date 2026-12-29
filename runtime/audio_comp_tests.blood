@@ -583,3 +583,24 @@ test "audio: spectrum bands concentrate energy near the signal frequency" {
     assert emp[0] == 0.0f32
     assert emp[3] == 0.0f32
 }
+
+test "audio: compressor passes quiet signals and divides loud excess" {
+    let p = comp_new()
+    assert p.env == 0.0f32
+    assert p.gain == 1.0f32
+    // Below threshold: untouched, exact.
+    assert comp_sample(mut p, 0.25f32, 0.5f32, 2.0f32, 1.0f32, 0.5f32) == 0.25f32
+    // Instant attack on a full-scale signal: excess halved by ratio two.
+    // gain = (0.5 + 0.5/2)/1 = 0.75.
+    assert comp_sample(mut p, 1.0f32, 0.5f32, 2.0f32, 1.0f32, 0.5f32) == 0.75f32
+    // Sustained loudness keeps compressing identically.
+    assert comp_sample(mut p, 1.0f32, 0.5f32, 2.0f32, 1.0f32, 0.5f32) == 0.75f32
+    // Release decays the envelope back under the threshold.
+    comp_sample(mut p, 0.0f32, 0.5f32, 2.0f32, 1.0f32, 0.5f32)
+    comp_sample(mut p, 0.0f32, 0.5f32, 2.0f32, 1.0f32, 0.5f32)
+    // A quiet signal now passes untouched again.
+    assert comp_sample(mut p, 0.25f32, 0.5f32, 2.0f32, 1.0f32, 0.5f32) == 0.25f32
+    // Negative peaks compress on magnitude too.
+    let q = comp_new()
+    assert comp_sample(mut q, -1.0f32, 0.5f32, 4.0f32, 1.0f32, 0.5f32) == -0.625f32
+}
