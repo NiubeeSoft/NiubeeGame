@@ -770,3 +770,78 @@ pub fn col_from_u32(v: u64) -> Col {
         a: a8.to_f32() / 255.0f32,
     }
 }
+
+
+/// Gradient (campaign 2 round 137): offset-and-color stop pairs sampled by
+/// offset - Godot's Gradient in minimal deterministic form. Stops may be added
+/// in any order; sampling finds the bracketing pair regardless.
+pub struct Grad {
+    pub offsets: Vec<f32>
+    pub colors: Vec<Col>
+}
+
+/// Fresh empty gradient.
+pub fn grad_new() -> Grad {
+    return Grad { offsets: Vec.new<f32>(), colors: Vec.new<Col>() }
+}
+
+/// Append a stop and return its index; always succeeds.
+pub fn grad_add(mut g: Grad, off: f32, move c: Col) -> u64 {
+    g.offsets.push(off)
+    g.colors.push(c)
+    return g.offsets.len() - 1u64
+}
+
+/// Number of stops.
+pub fn grad_count(g: Grad) -> u64 {
+    return g.offsets.len()
+}
+
+/// Sample at an offset: linear blend between the bracketing stops, clamping to
+/// the leftmost or rightmost stop outside the span. An empty gradient samples
+/// black and a single stop samples that color everywhere.
+pub fn grad_sample(g: Grad, x: f32) -> Col {
+    if g.offsets.len() == 0u64 { return col_new(0.0f32, 0.0f32, 0.0f32, 1.0f32) }
+    let lo_i = -1i64
+    let hi_i = -1i64
+    let lo_off = 0.0f32
+    let hi_off = 0.0f32
+    let i = 0u64
+    while i < g.offsets.len() {
+        let o = g.offsets[i]
+        if o <= x {
+            if lo_i < 0i64 || o > lo_off { lo_i = i.to_f32().to_u64().to_i64(); lo_off = o }
+        }
+        if o >= x {
+            if hi_i < 0i64 || o < hi_off { hi_i = i.to_f32().to_u64().to_i64(); hi_off = o }
+        }
+        i = i + 1u64
+    }
+    if lo_i < 0i64 {
+        // Left of every stop: clamp to the leftmost.
+        let li = 0u64
+        let lo = g.offsets[0]
+        let j = 1u64
+        while j < g.offsets.len() {
+            if g.offsets[j] < lo { lo = g.offsets[j]; li = j }
+            j = j + 1u64
+        }
+        return g.colors[li]
+    }
+    if hi_i < 0i64 {
+        // Right of every stop: clamp to the rightmost.
+        let ri = 0u64
+        let ro = g.offsets[0]
+        let j = 1u64
+        while j < g.offsets.len() {
+            if g.offsets[j] > ro { ro = g.offsets[j]; ri = j }
+            j = j + 1u64
+        }
+        return g.colors[ri]
+    }
+    if lo_i == hi_i || lo_off == hi_off { return g.colors[lo_i.to_u64()] }
+    let t = (x - lo_off) / (hi_off - lo_off)
+    let ca = g.colors[lo_i.to_u64()]
+    let cb = g.colors[hi_i.to_u64()]
+    return col_lerp(ca, cb, t)
+}

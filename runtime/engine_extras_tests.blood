@@ -381,3 +381,35 @@ test "engine: color lerps inverts and round-trips through rgba8888" {
     // Out-of-range channels clamp before packing.
     assert col_to_u32(col_new(2.0f32, -1.0f32, 0.5f32, 0.5f32)) == col_to_u32(col_new(1.0f32, 0.0f32, 0.5f32, 0.5f32))
 }
+
+test "engine: gradient samples bracketing stops and clamps outside the span" {
+    // An empty gradient samples opaque black.
+    let g0 = grad_new()
+    assert grad_count(g0) == 0u64
+    let e = grad_sample(g0, 0.5f32)
+    assert e.r == 0.0f32 && e.g == 0.0f32 && e.b == 0.0f32 && e.a == 1.0f32
+    // Three dyadic stops: red, half-gray and white.
+    let g = grad_new()
+    assert grad_add(mut g, 0.0f32, col_new(1.0f32, 0.0f32, 0.0f32, 1.0f32)) == 0u64
+    assert grad_add(mut g, 0.5f32, col_new(0.5f32, 0.5f32, 0.5f32, 1.0f32)) == 1u64
+    assert grad_add(mut g, 1.0f32, col_new(1.0f32, 1.0f32, 1.0f32, 1.0f32)) == 2u64
+    assert grad_count(g) == 3u64
+    // Stop offsets sample exactly.
+    let s0 = grad_sample(g, 0.0f32)
+    assert s0.r == 1.0f32 && s0.g == 0.0f32
+    let s2 = grad_sample(g, 1.0f32)
+    assert s2.r == 1.0f32 && s2.g == 1.0f32
+    // Midpoint blends red toward half-gray evenly.
+    let sm = grad_sample(g, 0.25f32)
+    assert sm.r == 0.75f32 && sm.g == 0.25f32 && sm.b == 0.25f32
+    // Outside the span clamps to the end stops.
+    let sl = grad_sample(g, -1.0f32)
+    assert sl.r == 1.0f32 && sl.g == 0.0f32
+    let sr = grad_sample(g, 2.0f32)
+    assert sr.r == 1.0f32 && sr.g == 1.0f32
+    // A single stop samples that color everywhere.
+    let one = grad_new()
+    grad_add(mut one, 0.3f32, col_new(0.25f32, 0.25f32, 0.25f32, 1.0f32))
+    let so = grad_sample(one, 0.9f32)
+    assert so.r == 0.25f32 && so.g == 0.25f32 && so.b == 0.25f32
+}
