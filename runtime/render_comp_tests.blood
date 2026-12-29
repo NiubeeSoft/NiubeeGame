@@ -271,3 +271,36 @@ test "render comp: point light falls off with distance" {
     let (r3, _g3, _b3) = uir_at_w(buf3, 32u64, 16u64, 16u64)
     assert r3 == 51u8
 }
+
+test "render comp: fog mixes shaded color toward the fog color" {
+    let cam = rcam_new(v3(0.0f32, 0.0f32, 4.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.1f32, 10.0f32)
+    // Light away from the face keeps the flat shade at ambient-only grey so
+    // the fogged white case stays distinguishable.
+    let light = RLight { dir: v3(0.0f32, 0.0f32, -1.0f32), ambient: 0.2f32 }
+    let tri = mesh_new()
+    assert mesh_add_vert(mut tri, v3(-0.5f32, -0.5f32, 0.5f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut tri, v3(0.5f32, -0.5f32, 0.5f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut tri, v3(0.0f32, 0.5f32, 0.5f32), v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, 1.0f32)
+    assert mesh_add_idx(mut tri, 0u16)
+    assert mesh_add_idx(mut tri, 1u16)
+    assert mesh_add_idx(mut tri, 2u16)
+    let s = rscene_new(cam, light)
+    s.insts.push(RMeshInst { mesh: 0u64, t: transform_identity() })
+    let meshes = Vec.new<Mesh>()
+    meshes.push(tri)
+    let plan = rscene_compile(s, meshes)
+    // Fog range entirely beyond the depth span: shaded color survives.
+    let fb1 = fb_new(32u64, 32u64)
+    fb_clear(mut fb1, 0u8, 0u8, 0u8)
+    rplan_rasterize_fog(mut fb1, plan, 10.0f32, 11.0f32, 255u8, 255u8, 255u8)
+    let buf1 = uir_buf(fb1)
+    let (r1, g1, b1) = uir_at_w(buf1, 32u64, 16u64, 16u64)
+    assert r1 == 51u8 && g1 == 51u8 && b1 == 51u8
+    // Full white fog below the depth span: every channel saturates.
+    let fb2 = fb_new(32u64, 32u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    rplan_rasterize_fog(mut fb2, plan, -10.0f32, -9.0f32, 255u8, 255u8, 255u8)
+    let buf2 = uir_buf(fb2)
+    let (r2, g2, b2) = uir_at_w(buf2, 32u64, 16u64, 16u64)
+    assert r2 == 255u8 && g2 == 255u8 && b2 == 255u8
+}

@@ -381,6 +381,71 @@ pub fn rplan_rasterize_tex(mut fb: Framebuffer, plan: RPlan, atlas: [u8], aw: u6
     pub b: f32
 }
 
+/// Foggy rasterization (old round 289): same projection as the painter's
+/// first slice but each triangle's shaded color mixes toward a fog color by a
+/// flat factor from its mean NDC depth between start and end - WorldEnvironment
+/// fog parity in per-triangle form. Returns the drawn triangle count.
+pub fn rplan_rasterize_fog(mut fb: Framebuffer, plan: RPlan, fog_start: f32, fog_end: f32, fr: u8, fg: u8, fb_: u8) -> u64 {
+    let drawn = 0u64
+    let fw = fb.w.to_f32()
+    let fh = fb.h.to_f32()
+    let t = 0u64
+    while t * 3u64 + 2u64 < plan.idx.len() {
+        let i0 = plan.idx[t * 3u64].to_u64()
+        let i1 = plan.idx[t * 3u64 + 1u64].to_u64()
+        let i2 = plan.idx[t * 3u64 + 2u64].to_u64()
+        let p0 = v3(plan.verts[i0 * 8u64], plan.verts[i0 * 8u64 + 1u64], plan.verts[i0 * 8u64 + 2u64])
+        let p1 = v3(plan.verts[i1 * 8u64], plan.verts[i1 * 8u64 + 1u64], plan.verts[i1 * 8u64 + 2u64])
+        let p2 = v3(plan.verts[i2 * 8u64], plan.verts[i2 * 8u64 + 1u64], plan.verts[i2 * 8u64 + 2u64])
+        let n0 = v3(plan.verts[i0 * 8u64 + 3u64], plan.verts[i0 * 8u64 + 4u64], plan.verts[i0 * 8u64 + 5u64])
+        let c0 = mat4_xform_ndc(plan.vp, p0)
+        let c1 = mat4_xform_ndc(plan.vp, p1)
+        let c2 = mat4_xform_ndc(plan.vp, p2)
+        let s0x = (c0.x * 0.5f32 + 0.5f32) * fw
+        let s0y = (1.0f32 - (c0.y * 0.5f32 + 0.5f32)) * fh
+        let s1x = (c1.x * 0.5f32 + 0.5f32) * fw
+        let s1y = (1.0f32 - (c1.y * 0.5f32 + 0.5f32)) * fh
+        let s2x = (c2.x * 0.5f32 + 0.5f32) * fw
+        let s2y = (1.0f32 - (c2.y * 0.5f32 + 0.5f32)) * fh
+        let x0 = s0x
+        if s1x < x0 { x0 = s1x }
+        if s2x < x0 { x0 = s2x }
+        let x1 = s0x
+        if s1x > x1 { x1 = s1x }
+        if s2x > x1 { x1 = s2x }
+        let y0 = s0y
+        if s1y < y0 { y0 = s1y }
+        if s2y < y0 { y0 = s2y }
+        let y1 = s0y
+        if s1y > y1 { y1 = s1y }
+        if s2y > y1 { y1 = s2y }
+        if x0 < 0.0f32 { x0 = 0.0f32 }
+        if y0 < 0.0f32 { y0 = 0.0f32 }
+        if x1 > fw - 1.0f32 { x1 = fw - 1.0f32 }
+        if y1 > fh - 1.0f32 { y1 = fh - 1.0f32 }
+        if x0 > x1 || y0 > y1 { t = t + 1u64; continue }
+        let lam = v3_dot(n0, plan.light)
+        let k = if lam > 0.0f32 { lam } else { 0.0f32 }
+        let sh = plan.ambient + k * 0.8f32
+        let sc = if sh > 1.0f32 { 1.0f32 } else { sh }
+        // Flat fog factor from the triangle's mean NDC depth.
+        let zm = (c0.z + c1.z + c2.z) / 3.0f32
+        let span = fog_end - fog_start
+        let f = if span > 0.0f32 { (zm - fog_start) / span } else { 0.0f32 }
+        let fc = if f < 0.0f32 { 0.0f32 } else { if f > 1.0f32 { 1.0f32 } else { f } }
+        let sr = sc * 255.0f32
+        let sg = sc * 255.0f32
+        let sb = sc * 255.0f32
+        let cr = ((sr + (fr.to_f32() - sr) * fc)).to_u64().to_u8()
+        let cg = ((sg + (fg.to_f32() - sg) * fc)).to_u64().to_u8()
+        let cb = ((sb + (fb_.to_f32() - sb) * fc)).to_u64().to_u8()
+        rplan_fill_tri(mut fb, x0.to_u64(), y0.to_u64(), x1.to_u64(), y1.to_u64(), s0x, s0y, s1x, s1y, s2x, s2y, cr, cg, cb)
+        drawn = drawn + 1u64
+        t = t + 1u64
+    }
+    return drawn
+}
+
 /// Point-lit rasterization (old round 250): same projection as the painter's
 /// first slice but each triangle's flat shade adds the point light's linear
 /// distance falloff times Lambert on the direction toward the light; outside
