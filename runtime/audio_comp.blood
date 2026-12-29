@@ -63,6 +63,10 @@ pub struct AudBus {
     /// Lowpass mix factor (old round 302): one-pole coefficient a in [0,1];
     /// 0 bypasses the filter so legacy samples stay bit-for-bit.
     pub cutoff: f32 = 0.0f32
+    /// Solo flag (old round 309): when any bus is soloed, only buses on the
+    /// solo path (self, ancestors or descendants) stay audible - Godot bus
+    /// tree solo parity; all-false keeps legacy gains bit-for-bit.
+    pub solo: bool = false
 }
 
 /// Listener pose + motion (round 49): orientation drives front/rear gain,
@@ -467,7 +471,49 @@ pub fn aud_bus_gain(w: AudioWorld, bus: u64) -> f32 {
         cur = w.buses[i].parent
         guard = guard + 1u64
     }
+    // Solo gate (old round 309): off-path buses go silent once any bus solos.
+    if !aud_bus_on_solo_path(w, bus) { return 0.0f32 }
     return g
+}
+
+/// Set a bus's solo flag (old round 309); out-of-range ids are ignored.
+pub fn aud_set_bus_solo(mut w: AudioWorld, bus: u64, on: bool) {
+    if bus >= 1u64 && bus <= w.buses.len() { w.buses[bus - 1u64].solo = on }
+}
+
+/// Solo gate helper (old round 309): true when the bus sits on the solo path -
+/// itself or an ancestor soloed, or any descendant soloed. With no solo flags
+/// anywhere every bus passes, keeping legacy behavior.
+fn aud_bus_on_solo_path(w: AudioWorld, bus: u64) -> bool {
+    let any_solo = false
+    let si = 0u64
+    while si < w.buses.len() {
+        if w.buses[si].solo { any_solo = true }
+        si = si + 1u64
+    }
+    if !any_solo { return true }
+    let aud = false
+    let cur = bus
+    while cur != 0u64 {
+        let i = cur - 1u64
+        if i < w.buses.len() && w.buses[i].solo { aud = true }
+        if i >= w.buses.len() { break }
+        cur = w.buses[i].parent
+    }
+    let di = 0u64
+    while di < w.buses.len() {
+        if w.buses[di].solo {
+            let c = di + 1u64
+            while c != 0u64 {
+                if c == bus { aud = true }
+                let ci = c - 1u64
+                if ci >= w.buses.len() { break }
+                c = w.buses[ci].parent
+            }
+        }
+        di = di + 1u64
+    }
+    return aud
 }
 
 /// Register a mixing bus (round 139); its id is index+1 so 0 stays master.
