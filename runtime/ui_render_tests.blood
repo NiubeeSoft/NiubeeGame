@@ -709,3 +709,54 @@ test "ui render: nine-slice keeps corners and stretches the middle" {
     let (rm, gm, bm) = uir_at_w(buf, 64u64, 32u64, 32u64)
     assert rm == 100u8 && gm == 100u8 && bm == 100u8
 }
+
+test "ui render: tree rows paint guides markers labels and hide collapsed subtrees" {
+    // Root A (expanded) with child B; B (collapsed) with grandchild C; A also
+    // has child D. Visible rows: A, B, D - C stays hidden under collapsed B.
+    let tr = tv_new()
+    assert tv_add(mut tr, -1i64, "A") == 0u64
+    assert tv_add(mut tr, 0i64, "B") == 1u64
+    assert tv_add(mut tr, 1i64, "C") == 2u64
+    assert tv_add(mut tr, 0i64, "D") == 3u64
+    assert tv_toggle(mut tr, 0u64)
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let drawn = uir_draw_tree(mut fb, tr, 4u64, 4u64, 12u64, 10u64)
+    assert drawn == 3u64
+    let buf = uir_buf(fb)
+    // Row A sits at y=4: expanded parent draws a filled marker at (5, 8).
+    let (ar, ag, ab) = uir_at_w(buf, 64u64, 5u64, 8u64)
+    assert ar == 200u8
+    assert ag == 200u8
+    assert ab == 60u8
+    // Row B sits at y=16: depth-1 indent guide at x=9.
+    let (gr, gg, gb) = uir_at_w(buf, 64u64, 9u64, 20u64)
+    assert gr == 90u8
+    assert gg == 90u8
+    assert gb == 90u8
+    // Collapsed B draws a hollow ring: rim lit, center dark.
+    let (hr, hg, hb) = uir_at_w(buf, 64u64, 15u64, 20u64)
+    assert hr == 200u8
+    let (cr, cg, cb) = uir_at_w(buf, 64u64, 17u64, 22u64)
+    assert cr == 0u8
+    assert cg == 0u8
+    assert cb == 0u8
+    // Hidden row C paints nothing at its would-be slot y=40.
+    let (nr, ng, nb) = uir_at_w(buf, 64u64, 9u64, 44u64)
+    assert nr == 0u8
+    assert ng == 0u8
+    assert nb == 0u8
+    // Row A's label band carries glyph pixels somewhere between x=12 and x=30.
+    let ink = 0u64
+    let sy = 0u64
+    while sy < 12u64 {
+        let sx = 12u64
+        while sx < 30u64 {
+            let (pr, pg, pb) = uir_at_w(buf, 64u64, sx, sy + 4u64)
+            if pr != 0u8 || pg != 0u8 || pb != 0u8 { ink = ink + 1u64 }
+            sx = sx + 1u64
+        }
+        sy = sy + 1u64
+    }
+    assert ink > 0u64
+}

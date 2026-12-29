@@ -577,3 +577,61 @@ pub fn ui_render_all(mut fb: Framebuffer, w: UiWorld, t: UiTheme) -> u64 {
     }
     return n
 }
+
+
+/// Tree view renderer (campaign 2 round 1): paints the visible rows of a
+/// TreeView - per-depth indent guides, expand markers for rows that have
+/// children (filled square when expanded, hollow ring when collapsed) and
+/// label glyphs - Godot Tree parity for the deterministic pixel path. Rows
+/// follow the ancestor-expansion visibility rule; hidden rows paint nothing.
+/// Returns the number of rows drawn. Requires row_h >= 8 for marker geometry.
+pub fn uir_draw_tree(mut fb: Framebuffer, t: TreeView, x0: u64, y0: u64, row_h: u64, indent: u64) -> u64 {
+    let drawn = 0u64
+    let i = 0u64
+    while i < t.parents.len() {
+        // Visibility: every ancestor expanded, same rule as tv_visible_count.
+        let vis = true
+        let cur = i
+        while t.parents[cur] >= 0i64 {
+            let p = t.parents[cur].to_u64()
+            if p >= t.parents.len() || !t.expanded[p] { vis = false; break }
+            cur = p
+        }
+        if vis {
+            let ry = y0 + drawn * row_h
+            let depth = tv_depth(t, i)
+            // Indent guides: one vertical line per depth level.
+            let d = 0u64
+            while d < depth {
+                let gx = x0 + d * indent + indent / 2u64
+                fb_fill_rect(mut fb, gx, ry, 1u64, row_h, 90u8, 90u8, 90u8)
+                d = d + 1u64
+            }
+            // Expand marker when any row lists this one as its parent.
+            let has_kids = false
+            let j = 0u64
+            while j < t.parents.len() {
+                if t.parents[j] == i.to_i64() { has_kids = true; break }
+                j = j + 1u64
+            }
+            let mx = x0 + depth * indent
+            if has_kids && row_h >= 8u64 {
+                let my = ry + row_h / 2u64 - 2u64
+                if t.expanded[i] {
+                    fb_fill_rect(mut fb, mx + 1u64, my, 5u64, 5u64, 200u8, 200u8, 60u8)
+                } else {
+                    fb_fill_rect(mut fb, mx + 1u64, my, 5u64, 1u64, 200u8, 200u8, 60u8)
+                    fb_fill_rect(mut fb, mx + 1u64, my + 4u64, 5u64, 1u64, 200u8, 200u8, 60u8)
+                    fb_fill_rect(mut fb, mx + 1u64, my, 1u64, 5u64, 200u8, 200u8, 60u8)
+                    fb_fill_rect(mut fb, mx + 4u64, my, 1u64, 5u64, 200u8, 200u8, 60u8)
+                }
+            }
+            // Label glyphs after the marker column.
+            let tx = mx + 8u64
+            let _g = uir_draw_text_at(mut fb, t.labels[i], tx, ry + 2u64, 1u64, 235u8, 235u8, 235u8)
+            drawn = drawn + 1u64
+        }
+        i = i + 1u64
+    }
+    return drawn
+}
