@@ -562,3 +562,33 @@ test "engine: binary search finds keys and computes insertion points" {
     assert bin_lower(one, 5u64) == 0u64
     assert bin_lower(one, 6u64) == 1u64
 }
+
+test "engine: ring buffer queues in order refuses overflow and frees slots" {
+    // A fresh buffer is empty with the sentinel peek.
+    let r0 = ring_new(3u64)
+    assert ring_count(r0) == 0u64
+    assert ring_peek(r0) == 18446744073709551615u64
+    // Filling to capacity succeeds; one past refuses.
+    let g = ring_new(3u64)
+    assert ring_push(mut g, 1u64)
+    assert ring_push(mut g, 2u64)
+    assert ring_push(mut g, 3u64)
+    assert !ring_push(mut g, 4u64)
+    assert ring_count(g) == 3u64
+    // Peek shows the oldest; pops drain in FIFO order.
+    assert ring_peek(g) == 1u64
+    assert ring_pop(mut g) == 1u64
+    assert ring_pop(mut g) == 2u64
+    assert ring_pop(mut g) == 3u64
+    assert ring_pop(mut g) == 18446744073709551615u64
+    assert ring_count(g) == 0u64
+    // Freed slots accept new events after draining.
+    assert ring_push(mut g, 7u64)
+    assert ring_push(mut g, 8u64)
+    assert ring_count(g) == 2u64
+    assert ring_pop(mut g) == 7u64
+    // Zero capacity refuses everything.
+    let z = ring_new(0u64)
+    assert !ring_push(mut z, 1u64)
+    assert ring_count(z) == 0u64
+}
