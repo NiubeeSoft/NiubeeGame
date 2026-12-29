@@ -613,6 +613,38 @@ pub fn comp_sample(mut p: CompProc, x: f32, threshold: f32, ratio: f32, attack: 
     return x * p.gain
 }
 
+/// Comb reverb processor (old round 391): one feedback comb filter - the
+/// building block of Schroeder reverb - plus a dry/wet mix. Godot
+/// AudioEffectReverb parity for the deterministic path in minimal form; a
+/// zero-length delay bypasses to dry audio.
+pub struct RevProc {
+    pub buf: Vec<f32>
+    pub i: u64
+}
+
+/// Fresh processor with `delay` empty slots.
+pub fn rev_new(delay: u64) -> RevProc {
+    let b = Vec.new<f32>()
+    let k = 0u64
+    while k < delay {
+        b.push(0.0f32)
+        k = k + 1u64
+    }
+    return RevProc { buf: b, i: 0u64 }
+}
+
+/// Push one sample: the wet signal is the input plus feedback times the
+/// sample delayed by the buffer length; the output mixes dry and wet by
+/// `mix` in [0, 1].
+pub fn rev_sample(mut p: RevProc, x: f32, feedback: f32, mix: f32) -> f32 {
+    if p.buf.len() == 0u64 { return x }
+    let delayed = p.buf[p.i]
+    let wet = x + feedback * delayed
+    p.buf[p.i] = wet
+    p.i = (p.i + 1u64) % p.buf.len()
+    return x * (1.0f32 - mix) + wet * mix
+}
+
 /// Spectrum band energies (old round 387): Goertzel magnitude-squared at
 /// evenly spaced band centers - a compact spectrum-analyzer kernel in the
 /// spirit of Godot's AudioEffectSpectrumAnalyzer. Band centers sweep from
