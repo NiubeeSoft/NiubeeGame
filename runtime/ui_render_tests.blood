@@ -870,3 +870,62 @@ test "ui render: menu bar packs titles and highlights the open menu" {
     fb_clear(mut fb2, 0u8, 0u8, 0u8)
     assert uir_draw_menubar(mut fb2, e, 0u64, 0u64, 10u64) == 0u64
 }
+
+test "ui render: popup list borders rows and highlights the selection" {
+    // A three-item menu with the middle entry selected and the list open.
+    let pm = pm_new()
+    assert pm_add(mut pm, "New") == 0u64
+    assert pm_add(mut pm, "Open") == 1u64
+    assert pm_add(mut pm, "Save") == 2u64
+    assert pm_select(mut pm, 1u64)
+    assert pm_open(mut pm)
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let drawn = uir_draw_popmenu(mut fb, pm, 8u64, 8u64, 12u64)
+    assert drawn == 3u64
+    let buf = uir_buf(fb)
+    let bw = uitext_width("Open", 1u64) + 12u64
+    // Top border lights the first row of the box.
+    let (tr, tg, tb) = uir_at_w(buf, 64u64, 12u64, 8u64)
+    assert tr == 90u8
+    assert tg == 90u8
+    assert tb == 90u8
+    // Unselected row keeps the dark backdrop, probed past the glyph band.
+    let (dr, dg, db) = uir_at_w(buf, 64u64, 8u64 + bw - 3u64, 14u64)
+    assert dr == 24u8
+    assert dg == 26u8
+    assert db == 32u8
+    // The selected row carries the accent, probed at its right edge.
+    // Row one spans y 20..32 and its accent inset starts at y 21, so probe
+    // the row middle rather than its top edge.
+    let (ar, ag, ab) = uir_at_w(buf, 64u64, 8u64 + bw - 3u64, 26u64)
+    assert ar == 60u8
+    assert ag == 90u8
+    assert ab == 160u8
+    // Bottom border closes the box three rows down.
+    let (br2, bg2, bb2) = uir_at_w(buf, 64u64, 12u64, 8u64 + 3u64 * 12u64 - 1u64)
+    assert br2 == 90u8
+    assert bg2 == 90u8
+    assert bb2 == 90u8
+    // Glyph ink lands inside the first row band.
+    let ink = 0u64
+    let sy = 0u64
+    while sy < 10u64 {
+        let sx = 14u64
+        while sx < 30u64 {
+            let (pr, pg, pb) = uir_at_w(buf, 64u64, sx, sy + 8u64)
+            if pr != 0u8 || pg != 0u8 || pb != 0u8 { ink = ink + 1u64 }
+            sx = sx + 1u64
+        }
+        sy = sy + 1u64
+    }
+    assert ink > 0u64
+    // Closed and empty menus paint nothing.
+    let closed = pm_new()
+    assert pm_add(mut closed, "X") == 0u64
+    let fb2 = fb_new(32u64, 32u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    assert uir_draw_popmenu(mut fb2, closed, 0u64, 0u64, 10u64) == 0u64
+    let e = pm_new()
+    assert uir_draw_popmenu(mut fb2, e, 0u64, 0u64, 10u64) == 0u64
+}
