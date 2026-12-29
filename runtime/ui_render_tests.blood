@@ -1571,3 +1571,71 @@ test "ui render: hover tint follows the clipped child window" {
     assert dg == 25u8
     assert db == 25u8
 }
+
+test "ui render: window paints border title bar body and close square" {
+    // A 60x40 window at (4,4) with default colors.
+    let wb = win_new(4.0f32, 4.0f32, 60.0f32, 40.0f32)
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let e = uit_new()
+    let drawn = uir_draw_window(mut fb, wb, "Doc", e)
+    assert drawn == 1u64
+    let buf = uir_buf(fb)
+    // Border lights gray on all four edges.
+    let (br, bg, bb) = uir_at_w(buf, 64u64, 4u64, 4u64)
+    assert br == 90u8
+    assert bg == 90u8
+    assert bb == 90u8
+    // Title bar carries the accent below the top border.
+    let (tr, tg, tb) = uir_at_w(buf, 64u64, 20u64, 8u64)
+    assert tr == 60u8
+    assert tg == 90u8
+    assert tb == 160u8
+    // Body stays dark below the title bar.
+    let (dr, dg, db) = uir_at_w(buf, 64u64, 20u64, 30u64)
+    assert dr == 24u8
+    assert dg == 26u8
+    assert db == 32u8
+    // The close square lights at the title bar's right edge.
+    let (cr, cg, cb) = uir_at_w(buf, 64u64, 58u64, 9u64)
+    assert cr == 200u8
+    assert cg == 80u8
+    assert cb == 80u8
+    // Title glyph ink lands in the bar band.
+    let ink = 0u64
+    let sy = 0u64
+    while sy < 8u64 {
+        let sx = 8u64
+        while sx < 24u64 {
+            let (pr, pg, pb) = uir_at_w(buf, 64u64, sx, 8u64 + sy)
+            if pr > 200u8 && pg > 200u8 && pb > 200u8 { ink = ink + 1u64 }
+            sx = sx + 1u64
+        }
+        sy = sy + 1u64
+    }
+    assert ink > 0u64
+    // Degenerate geometry draws nothing.
+    let tiny = win_new(0.0f32, 0.0f32, 8.0f32, 8.0f32)
+    let fb2 = fb_new(32u64, 32u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    assert uir_draw_window(mut fb2, tiny, "X", e) == 0u64
+    // A themed window swaps body and title colors.
+    let th = uit_new()
+    let r1 = UiThemeRec { type_name: "WinBody", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.2f32, bg_b: 0.0f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, r1)
+    let r2 = UiThemeRec { type_name: "WinTitleBar", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.5f32, bg_g: 0.5f32, bg_b: 0.0f32, bg_a: 1.0f32, font_size: 8.0f32, padding: 2.0f32 }
+    assert uit_set(mut th, r2)
+    let fb3 = fb_new(64u64, 64u64)
+    fb_clear(mut fb3, 0u8, 0u8, 0u8)
+    uir_draw_window(mut fb3, wb, "Doc", th)
+    let buf3 = uir_buf(fb3)
+    let (sr, sg, sb) = uir_at_w(buf3, 64u64, 20u64, 8u64)
+    // 0.5 * 255 truncates to 127.
+    assert sr == 127u8
+    assert sg == 127u8
+    assert sb == 0u8
+    let (gr2, gg2, gb2) = uir_at_w(buf3, 64u64, 20u64, 30u64)
+    assert gr2 == 0u8
+    assert gg2 == 51u8
+    assert gb2 == 0u8
+}
