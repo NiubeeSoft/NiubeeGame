@@ -117,6 +117,34 @@ pub fn ui_render_draw_state_p(mut fb: Framebuffer, w: UiWorld, t: UiTheme, id: u
     let ry = y0.to_u64()
     let rw = (x1 - x0).to_u64()
     let rh = (y1 - y0).to_u64()
+    // ScrollContainer clip (campaign 2 round 21): when the parent is a
+    // scrollable container (positive span), the child rect translates up by
+    // the parent's scroll offset and clips to the parent rect - Godot
+    // ScrollContainer parity for the deterministic pixel path. Zero-span or
+    // rootless controls keep bit-for-bit legacy rects.
+    let pidx = 0u64
+    let has_par = false
+    if c.parent >= 0i64 {
+        let pi = 0u64
+        while pi < w.controls.len() {
+            if w.controls[pi].id == c.parent.to_u64() { has_par = true; pidx = pi; break }
+            pi = pi + 1u64
+        }
+    }
+    if has_par && pidx < w.spans.len() && pidx < w.scrolls.len() && w.spans[pidx] > 0.0f32 {
+        let pr = w.controls[pidx].rect
+        let py0 = if pr.y < 0.0f32 { 0.0f32 } else { pr.y }
+        let py1 = if pr.y + pr.h > fb.h.to_f32() { fb.h.to_f32() } else { if pr.y + pr.h > w.vh { w.vh } else { pr.y + pr.h } }
+        let sc = w.scrolls[pidx]
+        let sy = if sc > 0.0f32 { sc.to_u64() } else { 0u64 }
+        let ty = if ry >= sy { ry - sy } else { 0u64 }
+        let by = ty + rh
+        let vy0 = if ty.to_f32() > py0 { ty } else { py0.to_u64() }
+        let vy1 = if by.to_f32() < py1 { by } else { py1.to_u64() }
+        if vy1 <= vy0 { return true }
+        ry = vy0
+        rh = vy1 - vy0
+    }
     if look.bg_a > 0.0f32 {
         fb_fill_rect(mut fb, rx, ry, rw, rh, uir_chan(look.bg_r), uir_chan(look.bg_g), uir_chan(look.bg_b))
     }
