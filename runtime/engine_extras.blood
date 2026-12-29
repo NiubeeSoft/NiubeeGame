@@ -1355,3 +1355,96 @@ pub fn cool_left(c: CoolTrack, id: u64) -> f32 {
 pub fn cool_count(c: CoolTrack) -> u64 {
     return c.entries.len()
 }
+
+
+/// Inventory slot (campaign 2 round 169): one item stack of an item id.
+pub struct InvSlot {
+    pub id: u64
+    pub n: u64
+}
+
+/// Inventory (campaign 2 round 169): fixed-capacity stack table - item storage
+/// infrastructure in minimal deterministic form. Adding tops up existing stacks
+/// first (capped by max_stack) then opens new slots until capacity runs out;
+/// removing drains stacks and refuses when the total is insufficient. Empty
+/// stacks stay in place so slot indices remain stable.
+pub struct Inventory {
+    pub slots: Vec<InvSlot>
+    pub cap: u64
+}
+
+/// Fresh empty inventory holding up to `cap` stacks.
+pub fn inv_new(cap: u64) -> Inventory {
+    return Inventory { slots: Vec.new<InvSlot>(), cap: cap }
+}
+
+/// Add up to n items of an id; returns how many actually fit. Non-positive
+/// counts add nothing.
+pub fn inv_add(mut inv: Inventory, id: u64, n: u64, max_stack: u64) -> u64 {
+    if n == 0u64 || max_stack == 0u64 { return 0u64 }
+    let room = n
+    // Top up existing stacks first.
+    let i = 0u64
+    while i < inv.slots.len() && room > 0u64 {
+        if inv.slots[i].id == id && inv.slots[i].n < max_stack {
+            let can = max_stack - inv.slots[i].n
+            let take = if can < room { can } else { room }
+            inv.slots[i].n = inv.slots[i].n + take
+            room = room - take
+        }
+        i = i + 1u64
+    }
+    // Then open new slots while capacity allows.
+    while room > 0u64 && inv.slots.len() < inv.cap {
+        let take = if max_stack < room { max_stack } else { room }
+        inv.slots.push(InvSlot { id: id, n: take })
+        room = room - take
+    }
+    return n - room
+}
+
+/// Remove n items of an id; refuses when the total is insufficient or the count
+/// is zero. Drained stacks stay in place.
+pub fn inv_remove(mut inv: Inventory, id: u64, n: u64) -> bool {
+    if n == 0u64 { return false }
+    let have = 0u64
+    let i = 0u64
+    while i < inv.slots.len() {
+        if inv.slots[i].id == id { have = have + inv.slots[i].n }
+        i = i + 1u64
+    }
+    if have < n { return false }
+    let need = n
+    let j = 0u64
+    while j < inv.slots.len() && need > 0u64 {
+        if inv.slots[j].id == id {
+            let take = if inv.slots[j].n < need { inv.slots[j].n } else { need }
+            inv.slots[j].n = inv.slots[j].n - take
+            need = need - take
+        }
+        j = j + 1u64
+    }
+    return true
+}
+
+/// Total items of an id across all stacks.
+pub fn inv_total(inv: Inventory, id: u64) -> u64 {
+    let t = 0u64
+    let i = 0u64
+    while i < inv.slots.len() {
+        if inv.slots[i].id == id { t = t + inv.slots[i].n }
+        i = i + 1u64
+    }
+    return t
+}
+
+/// Number of non-empty stacks.
+pub fn inv_used(inv: Inventory) -> u64 {
+    let c = 0u64
+    let i = 0u64
+    while i < inv.slots.len() {
+        if inv.slots[i].n > 0u64 { c = c + 1u64 }
+        i = i + 1u64
+    }
+    return c
+}

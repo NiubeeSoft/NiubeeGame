@@ -708,3 +708,32 @@ test "engine: cooldown tracker gates abilities and decays without undershoot" {
     cool_tick(mut c, -1.0f32)
     assert cool_left(c, 5u64) == 1.0f32
 }
+
+test "engine: inventory stacks tops up then opens slots and refuses shortfalls" {
+    // A fresh inventory is empty.
+    let inv = inv_new(2u64)
+    assert inv_used(inv) == 0u64
+    assert inv_total(inv, 10u64) == 0u64
+    // Adding fills one stack; overflow opens a second same-id stack.
+    assert inv_add(mut inv, 10u64, 3u64, 5u64) == 3u64
+    assert inv_total(inv, 10u64) == 3u64
+    assert inv_used(inv) == 1u64
+    assert inv_add(mut inv, 10u64, 4u64, 5u64) == 4u64
+    assert inv_total(inv, 10u64) == 7u64
+    assert inv_used(inv) == 2u64
+    // Capacity is full: a new id cannot fit.
+    assert inv_add(mut inv, 20u64, 1u64, 5u64) == 0u64
+    assert inv_total(inv, 20u64) == 0u64
+    // Removing drains across stacks; shortfalls and unknown ids refuse.
+    assert !inv_remove(mut inv, 10u64, 8u64)
+    assert inv_remove(mut inv, 10u64, 7u64)
+    assert inv_total(inv, 10u64) == 0u64
+    assert inv_used(inv) == 0u64
+    assert !inv_remove(mut inv, 10u64, 1u64)
+    assert !inv_remove(mut inv, 99u64, 1u64)
+    // Empty stacks keep their capacity: a new id still cannot fit.
+    assert inv_add(mut inv, 20u64, 2u64, 5u64) == 0u64
+    // Zero counts do nothing.
+    assert inv_add(mut inv, 10u64, 0u64, 5u64) == 0u64
+    assert !inv_remove(mut inv, 10u64, 0u64)
+}
