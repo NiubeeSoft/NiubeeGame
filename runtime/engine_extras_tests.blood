@@ -2161,3 +2161,34 @@ test "engine: adventure progress accumulates settlements across rounds" {
     assert wins4 == 0u64
     assert lvl4 == 2u64
 }
+
+test "engine: gear fighter derives stats from set pieces and feeds combat" {
+    // Two pieces of set 7 add flat armor and raw damage.
+    let st = set_new()
+    set_add_piece(mut st, 7u64)
+    set_add_piece(mut st, 7u64)
+    assert set_pieces(st, 7u64) == 2u64
+    let base = Fighter { id: 1u64, init: 5u64, hp: 100u64, armor: 10u64, raw: 20u64, heavy: 0u64, charges: 0u64, stamina: 0u64 }
+    let geared = gear_fighter(base, st, 7u64)
+    assert geared.armor == 20u64
+    assert geared.raw == 26u64
+    assert geared.id == 1u64
+    assert geared.hp == 100u64
+    // An unknown set leaves the profile unchanged.
+    let plain = gear_fighter(base, st, 9u64)
+    assert plain.armor == 10u64
+    assert plain.raw == 20u64
+    // Four pieces scale the bonuses further.
+    set_add_piece(mut st, 7u64)
+    set_add_piece(mut st, 7u64)
+    let heavy_gear = gear_fighter(base, st, 7u64)
+    assert heavy_gear.armor == 30u64
+    assert heavy_gear.raw == 32u64
+    // The geared fighter feeds combat_round with its derived stats.
+    let foe = Fighter { id: 2u64, init: 1u64, hp: 50u64, armor: 0u64, raw: 10u64, heavy: 0u64, charges: 0u64, stamina: 0u64 }
+    let (hh, fh, _, _) = combat_round(geared, foe)
+    // hero raw 26 vs foe armor 0 deals 26 -> foe at 24; foe raw 10 vs hero armor 20
+    // mitigates to 8 -> hero at 92.
+    assert hh == 92u64
+    assert fh == 24u64
+}
