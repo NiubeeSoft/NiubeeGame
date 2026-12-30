@@ -1,0 +1,250 @@
+namespace rng.demo
+
+// GameSave v4 bit-exact fidelity demo (gap re-survey finding F-B): the first
+// legitimate consumer proving the rng_state lane end to end in a LIVE game
+// loop. An RNG-driven input policy genuinely drives world state - every tick
+// the character's wish vector comes from rng_f32 thresholds, and me_frame
+// steps chars by st.wish - so the save seam is the only place a stream could
+// desync. Zero runtime increments: pure consumer over niubee.runtime.
+//
+// Deterministic and timing-free on purpose: no wall clock, no std.perf
+// anywhere (the wasip1 zero-stub is pinned fail-closed in CI and this demo
+// must stay runnable there). The contract asserts structure - capture bit
+// equality across the JSON text round trip, element-wise fingerprint series
+// identity FA == FB across the save seam, fold identity at N, the zero-state
+// normalization pin, and a double-run workload identity. Values are printed
+// for humans; the greppable lines gate the shape (perf-demo precedent).
+
+/// Scripted ticks per run.
+const RD_N: u64 = 240u64
+
+/// Mid-run capture tick (state after RD_K frames completed).
+const RD_K: u64 = 120u64
+
+/// Seed for the reference generator.
+const RD_SEED: u64 = 20261230u64
+
+/// Ticks for the migration continuation comparison.
+const RD_MIG_TICKS: u64 = 60u64
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// The demo world: ground static + ramp + one character body + one dynamic
+/// body + one tween channel - every fidelity lane the save carries.
+fn rd_world() -> niubee.runtime.MiniEngine {
+    let e = niubee.runtime.me_new(niubee.runtime.TICK_DT)
+    assert niubee.runtime.phy_add_static(mut e.phy, niubee.runtime.AABB3 { min: niubee.runtime.v3(-20.0f32, -2.0f32, -20.0f32), max: niubee.runtime.v3(20.0f32, 0.0f32, 20.0f32) })
+    assert niubee.runtime.me_add_ramp(mut e, niubee.runtime.Ramp3 { axis: 0u64, x0: 2.0f32, z0: -5.0f32, x1: 6.0f32, z1: 5.0f32, y_lo: 0.0f32, y_hi: 1.0f32 })
+    assert niubee.runtime.me_add_char(mut e, 1u64, niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), 0.4f32, 1.6f32)
+    assert niubee.runtime.phy_add_body(mut e.phy, 2u64, niubee.runtime.v3(5.0f32, 4.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    assert niubee.runtime.tw_add(mut e.tw, 0.0f32, 1.0f32, 2.0f32, niubee.runtime.TW_EASE_SMOOTH)
+    return e
+}
+
+/// RNG-driven input policy: two draws per tick pick the character's wish
+/// vector (>0.6 forward on the axis, <0.2 reverse, else idle), so the RNG
+/// genuinely drives world state through me_frame's char_step(wish) path.
+/// Also returns the raw 24-bit draw words for the XOR accumulator.
+fn rd_wish(rng: niubee.runtime.Rng) -> (niubee.runtime.Vec3, niubee.runtime.Rng, u64, u64) {
+    let (fx, r1) = niubee.runtime.rng_f32(rng)
+    let (fz, r2) = niubee.runtime.rng_f32(r1)
+    let wx = if fx > 0.6f32 { 3.0f32 } else { if fx < 0.2f32 { -3.0f32 } else { 0.0f32 } }
+    let wz = if fz > 0.6f32 { 3.0f32 } else { if fz < 0.2f32 { -3.0f32 } else { 0.0f32 } }
+    let ba = (fx * 16777216.0f32).to_i64().to_u64()
+    let bb = (fz * 16777216.0f32).to_i64().to_u64()
+    return (niubee.runtime.v3(wx, 0.0f32, wz), r2, ba, bb)
+}
+
+/// Per-tick fingerprint: the sanctioned me_fold extended with the character
+/// lanes (me_fold alone does not cover chars) and the XOR draw accumulator,
+/// all folded through the house mod-1e9+7 pattern - never raw unmodded h*31.
+fn rd_fold(e: niubee.runtime.MiniEngine, dacc: u64) -> u64 {
+    let h = niubee.runtime.me_fold(e)
+    let mod_v = 1000000007u64
+    let i = 0u64
+    while i < e.chars.len() {
+        let c = e.chars[i]
+        h = (h * 31u64 + ((c.pos.x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        h = (h * 31u64 + ((c.pos.y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        h = (h * 31u64 + ((c.pos.z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        h = (h * 31u64 + ((c.vel.x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        h = (h * 31u64 + ((c.vel.y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        h = (h * 31u64 + ((c.vel.z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        h = (h * 31u64 + ((c.wish.x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        h = (h * 31u64 + ((c.wish.z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        if c.grounded { h = (h * 31u64 + 1u64) % mod_v }
+        if c.on_slope { h = (h * 31u64 + 1u64) % mod_v }
+        i = i + 1u64
+    }
+    h = (h * 31u64 + dacc) % mod_v
+    return h
+}
+
+/// Build a legacy v3 shadow from a current capture: the frozen pre-v4 shape
+/// WITHOUT the rng_state key (strict decoding refuses it as the v4 shape).
+fn rd_v3_of(move c: niubee.runtime.GameSave) -> niubee.runtime.GameSaveV3 {
+    return niubee.runtime.GameSaveV3 {
+        version: 3u64,
+        time: c.time,
+        lc_nodes: c.lc_nodes, nodes: c.nodes, bodies: c.bodies, statics: c.statics,
+        binds: c.binds, bills: c.bills,
+        cam_eye_x: c.cam_eye_x, cam_eye_y: c.cam_eye_y, cam_eye_z: c.cam_eye_z,
+        cam_tgt_x: c.cam_tgt_x, cam_tgt_y: c.cam_tgt_y, cam_tgt_z: c.cam_tgt_z,
+        cam_up_x: c.cam_up_x, cam_up_y: c.cam_up_y, cam_up_z: c.cam_up_z,
+        cam_fovy: c.cam_fovy, cam_aspect: c.cam_aspect, cam_znear: c.cam_znear, cam_zfar: c.cam_zfar,
+        light_x: c.light_x, light_y: c.light_y, light_z: c.light_z, ambient: c.ambient,
+        grav_x: c.grav_x, grav_y: c.grav_y, grav_z: c.grav_z,
+        frame_no: c.frame_no,
+        joints: c.joints, chars: c.chars, ramps: c.ramps, tw_chans: c.tw_chans,
+        tw_finished: c.tw_finished, separate_bodies: c.separate_bodies,
+        checksum: 0u64,
+    }
+}
+
+/// One full scenario run. Returns the reference fingerprint series plus the
+/// gate flags (1 = pass): capture bit equality, resume series/fold identity,
+/// zero-state normalization, v3 migration. Everything derives from RD_SEED;
+/// two runs of this function must produce element-wise equal series.
+fn rd_scenario() -> (Vec<u64>, u64, u64, u64, u64, u64) {
+    let meshes = Vec.new<niubee.runtime.Mesh>()
+    let e = rd_world()
+    let rng = niubee.runtime.rng_new(RD_SEED)
+    let fa = Vec.new<u64>()
+    let fb = Vec.new<u64>()
+    let dacc = 0u64
+    let dacc_at_k = 0u64
+    let cap_ok = 0u64
+    let resume_ok = 0u64
+    let fold_ok = 0u64
+    let zero_ok = 0u64
+    let mig_ok = 0u64
+    let loaded: Option<niubee.runtime.GameSave> = .None
+    // --- Reference run: N scripted ticks, RNG-driven wish each tick ---
+    let i = 0u64
+    while i < RD_N {
+        let (w, r2, ba, bb) = rd_wish(rng)
+        rng = r2
+        e.chars[0].wish = w
+        let _rep = niubee.runtime.me_frame(mut e, niubee.runtime.TICK_DT)
+        dacc = dacc ^ ba ^ bb
+        fa.push(rd_fold(e, dacc))
+        if i == RD_K - 1u64 {
+            // --- Mid-run capture: engine + live stream position ---
+            let snap = niubee.runtime.gs_capture_rng(e, rng)
+            let text = std.json.encode(snap)
+            // Strict decode proves the v4 shape is really required: the load
+            // succeeds only because the rng_state lane is present and covers
+            // the checksum.
+            if niubee.runtime.gs_try_load(text) is .Some(ls) {
+                cap_ok = if ls.version == niubee.runtime.GS_VERSION && ls.rng_state == rng.state { 1u64 } else { 0u64 }
+                loaded = .Some(ls)
+            }
+            dacc_at_k = dacc
+        }
+        i = i + 1u64
+    }
+    // --- Restore run: same scripted schedule for the remaining ticks ---
+    if loaded is .Some(ls) {
+        if niubee.runtime.gs_restore_rng(ls, meshes) is .Some(pair) {
+            let re = pair.0
+            let rrng = pair.1
+            // The restored generator sits on the exact saved word...
+            let bit2 = if rrng.state == ls.rng_state { 1u64 } else { 0u64 }
+            let dr = dacc_at_k
+            let j = RD_K
+            while j < RD_N {
+                let (w, r2, ba, bb) = rd_wish(rrng)
+                rrng = r2
+                re.chars[0].wish = w
+                let _rep = niubee.runtime.me_frame(mut re, niubee.runtime.TICK_DT)
+                dr = dr ^ ba ^ bb
+                fb.push(rd_fold(re, dr))
+                j = j + 1u64
+            }
+            // Element-wise FA == FB over the continuation window: the claim
+            // no unit test makes - RNG actually driving world state across
+            // the save seam in a live loop.
+            let eq = 1u64
+            if fa.len() != RD_N || fb.len() != RD_N - RD_K { eq = 0u64 }
+            let q = 0u64
+            while q < fb.len() {
+                if fa[RD_K + q] != fb[q] { eq = 0u64 }
+                q = q + 1u64
+            }
+            resume_ok = if eq == 1u64 && bit2 == 1u64 { 1u64 } else { 0u64 }
+            // Fold identity at N (char-inclusive fold + final stream word).
+            fold_ok = if rd_fold(re, dr) == rd_fold(e, dacc) && rrng.state == rng.state { 1u64 } else { 0u64 }
+        }
+    }
+    // --- Zero-state normalization pin (fail-closed at demo level) ---
+    // Capture normally, then zero the rng_state field IN MEMORY before
+    // restore (bypassing gs_try_load, which would legitimately refuse the
+    // now-mismatched checksum): rng_new must normalize zero to the documented
+    // default and continued draws must not collapse.
+    let zs = niubee.runtime.gs_capture_rng(e, rng)
+    let zs2 = zs
+    zs2.rng_state = 0u64
+    if niubee.runtime.gs_restore_rng(zs2, meshes) is .Some(zpair) {
+        let zrng = zpair.1
+        let st0 = zrng.state
+        let (v1, nr1) = niubee.runtime.rng_next(zrng)
+        let (v2, nr2) = niubee.runtime.rng_next(nr1)
+        zero_ok = if st0 == niubee.runtime.GS_RNG_DEFAULT_STATE && v1 != 0u64 && v2 != 0u64 && nr2.state != 0u64 { 1u64 } else { 0u64 }
+    }
+    // --- Migration phase: a v3 shadow (no rng_state key) must migrate to the
+    // documented default stream and continue identically to a plain-capture
+    // run started from the default generator. ---
+    let base = niubee.runtime.gs_capture(e)
+    let v3s = rd_v3_of(niubee.runtime.gs_capture(e))
+    v3s.checksum = niubee.runtime.gs_fold_v3(v3s)
+    let t3 = std.json.encode(v3s)
+    if niubee.runtime.gs_try_load(t3) is .Some(s4) {
+        if niubee.runtime.gs_restore_rng(base, meshes) is .Some(cpair) {
+            if niubee.runtime.gs_restore_rng(s4, meshes) is .Some(mpair) {
+                let ce = cpair.0
+                let me2 = mpair.0
+                let j = 0u64
+                while j < RD_MIG_TICKS {
+                    let wx = if j % 7u64 == 0u64 { 3.0f32 } else { if j % 5u64 == 0u64 { -3.0f32 } else { 0.0f32 } }
+                    ce.chars[0].wish = niubee.runtime.v3(wx, 0.0f32, 0.0f32)
+                    me2.chars[0].wish = niubee.runtime.v3(wx, 0.0f32, 0.0f32)
+                    let _rc = niubee.runtime.me_frame(mut ce, niubee.runtime.TICK_DT)
+                    let _rm = niubee.runtime.me_frame(mut me2, niubee.runtime.TICK_DT)
+                    j = j + 1u64
+                }
+                mig_ok = if s4.rng_state == niubee.runtime.GS_RNG_DEFAULT_STATE && rd_fold(ce, 0u64) == rd_fold(me2, 0u64) { 1u64 } else { 0u64 }
+            }
+        }
+    }
+    return (fa, cap_ok, resume_ok, fold_ok, zero_ok, mig_ok)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (sa, ca, ra, foa, za, ma) = rd_scenario()
+    let (sb, cb, rb, fob, zb, mb) = rd_scenario()
+    // Double-run identity: the whole scenario is deterministic - two fresh
+    // runs fingerprint the same element-wise AND agree on every flag.
+    let dual = 1u64
+    if sa.len() != sb.len() { dual = 0u64 }
+    let p = 0u64
+    while p < sa.len() {
+        if sa[p] != sb[p] { dual = 0u64 }
+        p = p + 1u64
+    }
+    if ca != cb || ra != rb || foa != fob || za != zb || ma != mb { dual = 0u64 }
+    let k = RD_K
+    say("[rngdemo] cap_tick=$k rng_bit_equal=$ca\n")?
+    say("[rngdemo] resume fa_eq_fb=$ra fold_eq=$foa\n")?
+    say("[rngdemo] zero_norm=$za\n")?
+    say("[rngdemo] mig=$ma\n")?
+    let dual_b = dual == 1u64
+    say("[rngdemo] dual=$dual_b\n")?
+    let ok = ca == 1u64 && ra == 1u64 && foa == 1u64 && za == 1u64 && dual == 1u64
+    if ok { say("[rngdemo] checks green\n")? }
+    if !ok { say("[rngdemo] checks FAILED\n")? }
+    0u8
+}
