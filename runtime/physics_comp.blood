@@ -148,14 +148,18 @@ pub fn phy_step(mut w: PhyWorld, dt: f32, gravity: Vec3) {
             }
             // Blocked along X/Z: zero that axis (exact stop, no bounce).
             if delta.x != 0.0f32 {
+                // Round 78 hardening: the resolved-vs-naive comparison tolerates
+                // MOVE_RESOLVE_EPS so sub-ulp resolver residuals (round 77's bug
+                // family) can never register as a false block; genuine stops are
+                // orders of magnitude deeper and fire exactly as before.
                 let expect_min_x = box0.min.x + delta.x
-                if r.min.x > expect_min_x || r.max.x < box0.max.x + delta.x {
+                if r.min.x > expect_min_x + MOVE_RESOLVE_EPS || r.max.x < box0.max.x + delta.x - MOVE_RESOLVE_EPS {
                     if b.restitution > 0.0f32 { b.vel.x = -b.vel.x * b.restitution } else { b.vel.x = 0.0f32 }
                 }
             }
             if delta.z != 0.0f32 {
                 let expect_min_z = box0.min.z + delta.z
-                if r.min.z > expect_min_z || r.max.z < box0.max.z + delta.z {
+                if r.min.z > expect_min_z + MOVE_RESOLVE_EPS || r.max.z < box0.max.z + delta.z - MOVE_RESOLVE_EPS {
                     if b.restitution > 0.0f32 { b.vel.z = -b.vel.z * b.restitution } else { b.vel.z = 0.0f32 }
                 }
             }
@@ -405,10 +409,16 @@ pub fn phy_cast_shape(w: PhyWorld, center: Vec3, half: f32, delta: Vec3, hits_tr
         b = b + 1u64
     }
     let resolved = aabb3_move_resolve(box0, delta, obs)
-    // Free motion: resolved box equals the naively translated box exactly.
+    // Free motion: resolved box matches the naively translated box within
+    // MOVE_RESOLVE_EPS on every endpoint (round 78 hardening - sub-ulp resolver
+    // residuals must not register as cast hits; genuine blockers deviate far
+    // more and report exactly as before).
     let ex_min = v3_add(box0.min, delta)
     let ex_max = v3_add(box0.max, delta)
-    if resolved.min.x == ex_min.x && resolved.min.y == ex_min.y && resolved.min.z == ex_min.z && resolved.max.x == ex_max.x && resolved.max.y == ex_max.y && resolved.max.z == ex_max.z {
+    let dev = std.f32.max(std.f32.max(std.f32.abs(resolved.min.x - ex_min.x), std.f32.abs(resolved.min.y - ex_min.y)),
+        std.f32.max(std.f32.abs(resolved.min.z - ex_min.z), std.f32.max(std.f32.abs(resolved.max.x - ex_max.x),
+        std.f32.max(std.f32.abs(resolved.max.y - ex_max.y), std.f32.abs(resolved.max.z - ex_max.z)))))
+    if dev <= MOVE_RESOLVE_EPS {
         return .None
     }
     let stop_center = v3((resolved.min.x + resolved.max.x) * 0.5f32, (resolved.min.y + resolved.max.y) * 0.5f32, (resolved.min.z + resolved.max.z) * 0.5f32)
