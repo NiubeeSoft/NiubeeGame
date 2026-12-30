@@ -86,7 +86,10 @@ async function connectPage(url) {
   };
   const send = (method, params = {}) => new Promise((res, rej) => {
     const id = ++idc;
-    const t = setTimeout(() => { pending.delete(id); rej(new Error("cdp timeout after 15s: " + method)); }, 15000);
+    // 45s (not 15s): a contended CI runner can leave the renderer busy with wasm
+    // compilation / first-frame replay long enough to blow a tight early-phase
+    // budget; 45s still fails loudly far before GitHub's job timeout.
+    const t = setTimeout(() => { pending.delete(id); rej(new Error("cdp timeout after 45s: " + method)); }, 45000);
     pending.set(id, { res: (v) => { clearTimeout(t); res(v); }, rej: (e) => { clearTimeout(t); rej(e); } });
     ws.send(JSON.stringify({ id, method, params }));
   });
