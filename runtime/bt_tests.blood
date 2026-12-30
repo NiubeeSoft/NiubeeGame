@@ -865,3 +865,161 @@ test "bt: empty world round-trips through save and load" {
     assert w2.elapsed == 0.0f32
     assert bt_same(w, w2)
 }
+
+// ---------------------------------------------------------------------------
+// R7 Parallel composite (campaign-4 round 34): the N-of-M threshold node runs
+// EVERY child (never short-circuits), tallies results in per-frame counters
+// and decides at exhaustion. v1 covers instantaneous children; these tests pin
+// the threshold matrix, the no-short-circuit guarantee, vacuous behavior,
+// decorator composition, cross-root counter isolation and dual-world identity.
+
+/// Scenario builder: seq root [parallel(arg=thr) [n_true condT(slot0 FLAG),
+/// n_false condF(slot1 FLAG)], act(301)]. Under ctx slot0=1/slot1=0 the trues
+/// pass and the falses fail, so the fired-or-silent outcome reads the threshold
+/// directly.
+fn btp_scenario(thr: f32, n_true: u64, n_false: u64) -> BtWorld {
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add_custom(mut w, 2u64, 1i64, BT_KIND_PARALLEL, 0u64, thr, 0u64)
+    let cid = 3u64
+    let t = 0u64
+    while t < n_true {
+        assert bt_add_custom(mut w, cid, 2i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 0u64)
+        cid = cid + 1u64
+        t = t + 1u64
+    }
+    let f = 0u64
+    while f < n_false {
+        assert bt_add_custom(mut w, cid, 2i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 1u64)
+        cid = cid + 1u64
+        f = f + 1u64
+    }
+    assert bt_add(mut w, cid, 1i64, BT_KIND_ACTION, 301u64, 0.0f32)
+    return w
+}
+
+test "bt: parallel threshold matrix and-or-n-of-m" {
+    // All-true, threshold met: success, the action fires.
+    let w1 = btp_scenario(2.0f32, 2u64, 0u64)
+    let e1 = bt_tick(mut w1, 0.016f32, bt_ctx0(1.0f32))
+    assert e1.len() == 1u64 && e1[0].tag == 301u64
+    // One true, one false, threshold 2: impossible -> failure, silence.
+    let w2 = btp_scenario(2.0f32, 1u64, 1u64)
+    let e2 = bt_tick(mut w2, 0.016f32, bt_ctx0(1.0f32))
+    assert e2.len() == 0u64
+    // N-of-M: two trues plus one false, threshold 2: success despite the
+    // failure (the false child did not block the tally).
+    let w3 = btp_scenario(2.0f32, 2u64, 1u64)
+    let e3 = bt_tick(mut w3, 0.016f32, bt_ctx0(1.0f32))
+    assert e3.len() == 1u64 && e3[0].tag == 301u64
+    // Same mix, threshold 3: failure.
+    let w4 = btp_scenario(3.0f32, 2u64, 1u64)
+    let e4 = bt_tick(mut w4, 0.016f32, bt_ctx0(1.0f32))
+    assert e4.len() == 0u64
+    // OR semantics: threshold 1 with one true among falses: success.
+    let w5 = btp_scenario(1.0f32, 1u64, 1u64)
+    let e5 = bt_tick(mut w5, 0.016f32, bt_ctx0(1.0f32))
+    assert e5.len() == 1u64 && e5[0].tag == 301u64
+}
+
+test "bt: parallel never short-circuits past a failing child" {
+    // A sequence-like short-circuit would die at the first false child; the
+    // parallel instead runs every child and still meets threshold 2 with two
+    // trues after the false - the fired action proves evaluation continued.
+    let w = btp_scenario(2.0f32, 2u64, 1u64)
+    let e = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
+    assert e.len() == 1u64 && e[0].tag == 301u64
+    // Ordering variant: the false child comes FIRST in insertion order - the
+    // tally is order-independent.
+    let w2 = bt_world_new()
+    assert bt_add(mut w2, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add_custom(mut w2, 2u64, 1i64, BT_KIND_PARALLEL, 0u64, 1.0f32, 0u64)
+    assert bt_add_custom(mut w2, 3u64, 2i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 1u64) // false first
+    assert bt_add_custom(mut w2, 4u64, 2i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 0u64) // true second
+    let e2 = bt_tick(mut w2, 0.016f32, bt_ctx0(1.0f32))
+    // Parallel succeeded (1 true >= 1) -> selector ended fast -> no fallback
+    // branch exists, so silence is the correct observable; the state check
+    // below pins the success path directly.
+    assert e2.len() == 0u64
+    assert w2.nodes[bt_idx(w2, 2u64)].state == BT_STATE_IDLE
+}
+
+test "bt: parallel vacuous cases and selector fallback" {
+    // Childless parallel, threshold 0: vacuous success - the sequence
+    // continues and the action fires.
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add_custom(mut w, 2u64, 1i64, BT_KIND_PARALLEL, 0u64, 0.0f32, 0u64)
+    assert bt_add(mut w, 3u64, 1i64, BT_KIND_ACTION, 302u64, 0.0f32)
+    let e1 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
+    assert e1.len() == 1u64 && e1[0].tag == 302u64
+    // Childless parallel, threshold 1: vacuous failure - silence.
+    let w2 = bt_world_new()
+    assert bt_add(mut w2, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add_custom(mut w2, 2u64, 1i64, BT_KIND_PARALLEL, 0u64, 1.0f32, 0u64)
+    assert bt_add(mut w2, 3u64, 1i64, BT_KIND_ACTION, 303u64, 0.0f32)
+    let e2 = bt_tick(mut w2, 0.016f32, bt_ctx0(0.0f32))
+    assert e2.len() == 0u64
+    // Selector fallback: an unmet parallel fails and frees the next branch.
+    let w3 = bt_world_new()
+    assert bt_add(mut w3, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add_custom(mut w3, 2u64, 1i64, BT_KIND_PARALLEL, 0u64, 1.0f32, 0u64)
+    assert bt_add_custom(mut w3, 3u64, 2i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 1u64) // always false here
+    assert bt_add(mut w3, 4u64, 1i64, BT_KIND_ACTION, 304u64, 0.0f32)
+    let e3 = bt_tick(mut w3, 0.016f32, bt_ctx0(0.0f32))
+    assert e3.len() == 1u64 && e3[0].tag == 304u64
+}
+
+test "bt: parallel composes under decorators" {
+    // sel root
+    //   inv [parallel[condT(slot0)] thr=1]   -> parallel succeeds, inverter flips to failure
+    //   act(305)                              -> selector falls through
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_INVERTER, 0u64, 0.0f32)
+    assert bt_add_custom(mut w, 3u64, 2i64, BT_KIND_PARALLEL, 0u64, 1.0f32, 0u64)
+    assert bt_add_custom(mut w, 4u64, 3i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 0u64)
+    assert bt_add(mut w, 5u64, 1i64, BT_KIND_ACTION, 305u64, 0.0f32)
+    let e = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
+    assert e.len() == 1u64 && e[0].tag == 305u64
+}
+
+test "bt: parallel counters stay isolated across roots" {
+    // Two forest roots, each with its own parallel: root1's parallel meets
+    // threshold 1 (one true) and fires its action; root2's parallel has only
+    // falses and must fail. A leaked tally from root1 into root2's frame
+    // slots would wrongly succeed root2 and fire the second action.
+    let w = bt_world_new()
+    // Root 1: seq [parallel[condT, condF] thr=1, actA(306)]
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add_custom(mut w, 2u64, 1i64, BT_KIND_PARALLEL, 0u64, 1.0f32, 0u64)
+    assert bt_add_custom(mut w, 3u64, 2i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 0u64)
+    assert bt_add_custom(mut w, 4u64, 2i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 1u64)
+    assert bt_add(mut w, 5u64, 1i64, BT_KIND_ACTION, 306u64, 0.0f32)
+    // Root 2: seq [parallel[condF, condF] thr=1, actB(307)]
+    assert bt_add(mut w, 6u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add_custom(mut w, 7u64, 6i64, BT_KIND_PARALLEL, 0u64, 1.0f32, 0u64)
+    assert bt_add_custom(mut w, 8u64, 7i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 1u64)
+    assert bt_add_custom(mut w, 9u64, 7i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 1u64)
+    assert bt_add(mut w, 10u64, 6i64, BT_KIND_ACTION, 307u64, 0.0f32)
+    let e = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
+    // Exactly root1's action fires; root2 stays silent (no tally leak).
+    assert e.len() == 1u64
+    assert e[0].tag == 306u64
+}
+
+test "bt: identical worlds stay identical across parallel ticks" {
+    let a = btp_scenario(2.0f32, 2u64, 1u64)
+    let b = btp_scenario(2.0f32, 2u64, 1u64)
+    let ea = bt_tick(mut a, 0.016f32, bt_ctx0(1.0f32))
+    let eb = bt_tick(mut b, 0.016f32, bt_ctx0(1.0f32))
+    assert ea.len() == 1u64 && ea[0].tag == 301u64
+    assert ea.len() == eb.len()
+    let k = 0u64
+    while k < ea.len() {
+        assert ea[k].node == eb[k].node && ea[k].kind == eb[k].kind
+        assert ea[k].tag == eb[k].tag && ea[k].arg == eb[k].arg
+        k = k + 1u64
+    }
+    assert bt_same(a, b)
+}

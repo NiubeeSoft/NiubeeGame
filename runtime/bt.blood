@@ -46,6 +46,15 @@ namespace niubee.runtime
 // world (structure, state and clock) as a versioned JSON record behind an
 // integrity canary, following the GameSave precedent - the foundation for
 // hot-swapping decision logic and for persistence across sessions.
+//
+// Round 34 increment 7 adds the Parallel composite: an N-of-M threshold node
+// that never short-circuits - every child runs, results tally in per-frame
+// counters, and the decision lands at exhaustion (successes >= the node's arg
+// threshold -> success, otherwise failure). v1 covers instantaneous children
+// (conditions and instant composites): multi-sensor fusion like "at least two
+// of three perceptions hold" completes within one tick with no cross-tick
+// state; action children follow the standing occupancy semantics (an unresolved
+// action sticks wherever it sits).
 
 /// Maximum nodes in one tree world (lifecycle LC_MAX_NODES precedent).
 pub const BT_MAX_NODES: u64 = 64u64
@@ -65,8 +74,15 @@ pub const BT_KIND_ACTION: u64 = 3u64
 /// child's result; the cooldown arms a deadline (against the world's elapsed
 /// clock) after its child finishes and blocks re-entry until it passes. Both
 /// take exactly one child by convention; extra children are ignored.
+/// BT_KIND_PARALLEL (round 34) is the threshold composite described below.
 pub const BT_KIND_INVERTER: u64 = 4u64
 pub const BT_KIND_COOLDOWN: u64 = 5u64
+/// Parallel composite (round 34): runs EVERY child (never short-circuits),
+/// tallies successes and failures in per-frame counters, and decides at
+/// exhaustion - successes >= arg (the required count) yields success, otherwise
+/// failure. Thresholds <= 0 behave as 0 (always succeed). v1 supports
+/// instantaneous children; action children occupy like anywhere else.
+pub const BT_KIND_PARALLEL: u64 = 6u64
 
 /// Node states: the resumption memory a closure-free evaluator needs.
 pub const BT_STATE_IDLE: u64 = 0u64
@@ -334,6 +350,11 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
     // the two - the id/index duality that bit the structure layer stays out.
     let stk_idx = Vec.filled<u64>(BT_MAX_DEPTH + 1u64, 0u64)
     let stk_cur = Vec.filled<i64>(BT_MAX_DEPTH + 1u64, BT_NO_PARENT)
+    // Per-frame Parallel tally counters (successes/failures). Zeroed on every
+    // frame push - including the root slot - so slot reuse across roots can
+    // never leak a stale tally; only Parallel frames read them.
+    let stk_ps = Vec.filled<i64>(BT_MAX_DEPTH + 1u64, 0i64)
+    let stk_pf = Vec.filled<i64>(BT_MAX_DEPTH + 1u64, 0i64)
     // Active set for the auto-halt sweep: node indices the walk stuck at or
     // started this tick. Accumulated across roots, swept once at the end.
     let sticks = Vec.new<u64>()
@@ -348,6 +369,8 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
             let top = 0i64
             stk_idx[0u64] = ri
             stk_cur[0u64] = BT_NO_PARENT
+            stk_ps[0u64] = 0i64
+            stk_pf[0u64] = 0i64
             while top >= 0i64 {
                 // Depth net: never exceed the cap even on a malformed table.
                 if top >= (BT_MAX_DEPTH + 1u64).to_i64() { break }
@@ -368,6 +391,22 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
                         // duration and pass the result through unchanged.
                         w.nodes[stk_idx[pi]].timer = w.elapsed + pnd.arg
                         top = top - 1i64
+                    } else if pnd.kind == BT_KIND_PARALLEL {
+                        // Child finished: tally into this frame's counters.
+                        // With children left, continue to the next one -
+                        // Parallel never short-circuits. With the cursor
+                        // exhausted, decide HERE: the main loop reads cursor
+                        // -1 as "fresh frame" and would re-push the first
+                        // child forever (the sequence/selector branches never
+                        // hit this because their advance path requires a
+                        // non-negative cursor).
+                        if res == BT_STATE_SUCCESS { stk_ps[pi] = stk_ps[pi] + 1i64 } else { stk_pf[pi] = stk_pf[pi] + 1i64 }
+                        if stk_cur[pi] >= 0i64 {
+                            have_result = false
+                        } else {
+                            top = top - 1i64
+                            if stk_ps[pi] >= pnd.arg.to_i64() { res = BT_STATE_SUCCESS } else { res = BT_STATE_FAILURE }
+                        }
                     } else if pnd.kind == BT_KIND_SEQUENCE {
                         if res == BT_STATE_FAILURE {
                             // Fail fast: the sequence dies with its parent chain.
@@ -439,9 +478,17 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
                         let child = if stk_cur[si] < 0i64 { nd.first_child } else { stk_cur[si] }
                         let ci = bt_link_idx(w, child)
                         if ci < 0i64 {
-                            // No child left: vacuous composite result.
+                            // No child left: sequence succeeds vacuously;
+                            // Parallel decides from its tallies (threshold met
+                            // -> success); everything else fails closed.
                             top = top - 1i64
-                            if nd.kind == BT_KIND_SEQUENCE { res = BT_STATE_SUCCESS } else { res = BT_STATE_FAILURE }
+                            if nd.kind == BT_KIND_SEQUENCE {
+                                res = BT_STATE_SUCCESS
+                            } else if nd.kind == BT_KIND_PARALLEL {
+                                if stk_ps[si] >= nd.arg.to_i64() { res = BT_STATE_SUCCESS } else { res = BT_STATE_FAILURE }
+                            } else {
+                                res = BT_STATE_FAILURE
+                            }
                             have_result = true
                         } else {
                             // Advance this frame's cursor to the child's next
@@ -450,6 +497,8 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
                             let ni = top + 1i64
                             stk_idx[ni.to_u64()] = ci.to_u64()
                             stk_cur[ni.to_u64()] = BT_NO_PARENT
+                            stk_ps[ni.to_u64()] = 0i64
+                            stk_pf[ni.to_u64()] = 0i64
                             top = ni
                         }
                     }
