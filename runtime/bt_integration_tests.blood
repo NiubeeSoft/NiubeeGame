@@ -1,0 +1,140 @@
+namespace niubee.runtime
+
+// Campaign-4 round 26 integration contract: a behavior tree drives an enemy's
+// chase-mode flag through the decision/effect separation the blueprint
+// specifies - the game host bakes perception into the context vector, ticks
+// the tree, switches on event tags, applies effects game-side and resolves
+// what fired (the host duty that keeps mode transitions prompt) - and the
+// driven enemy behaves bit-identically to the hardcoded spawn_chasing_enemy
+// baseline across far/near/far/near phases. The final phase proves mode
+// transitions re-arm cleanly across the whole chain.
+
+const BTI_CHASE_TAG: u64 = 1u64
+const BTI_PATROL_TAG: u64 = 2u64
+
+fn bti_build_tree() -> BtWorld {
+    // Selector[Sequence[Cond(sees FLAG slot0), Cond(near LT slot1 < CHASE_RANGE)]
+    //           -> Act(chase)], Act(patrol) - the blueprint's flagship shape,
+    // with the simulation's own range constant as the condition threshold.
+    let w = bt_world_new()
+    let _s = bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    let _q = bt_add(mut w, 2u64, 1i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    let _c1 = bt_add_custom(mut w, 3u64, 2i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 0u64)
+    let _c2 = bt_add_custom(mut w, 4u64, 2i64, BT_KIND_CONDITION, BT_COND_LT, CHASE_RANGE, 1u64)
+    let _a1 = bt_add(mut w, 5u64, 2i64, BT_KIND_ACTION, BTI_CHASE_TAG, 0.0f32)
+    let _a2 = bt_add(mut w, 6u64, 1i64, BT_KIND_ACTION, BTI_PATROL_TAG, 0.0f32)
+    return w
+}
+
+/// One game-host tick: bake perception into ctx, tick the tree, apply event
+/// effects game-side, resolve what fired, then step the simulation - decision
+/// before effect before motion. Returns the action tags that fired.
+fn bti_drive(mut w: World, mut bw: BtWorld, ei: u64, ticks: u64) -> Vec<u64> {
+    let fired = Vec.new<u64>()
+    let t = 0u64
+    while t < ticks {
+        let sees = 0.0f32
+        let dist = 0.0f32
+        if ei < w.ent_n {
+            if ent_sees_player(w, ei) { sees = 1.0f32 }
+            let e = w.ents[ei]
+            let dx = w.player.x - e.x
+            dist = if dx < 0.0f32 { -dx } else { dx }
+        }
+        let ctx = [sees, dist, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let evs = bt_tick(mut bw, TICK_DT, ctx)
+        let k = 0u64
+        while k < evs.len() {
+            let ev = evs[k]
+            if ev.tag == BTI_CHASE_TAG { set_ent_chase(mut w, ei, true) }
+            if ev.tag == BTI_PATROL_TAG { set_ent_chase(mut w, ei, false) }
+            // Momentary mode actions: resolving what fired keeps the next
+            // decision transition prompt (no stale running state lingers).
+            let _r = bt_resolve(mut bw, ev.node, true)
+            fired.push(ev.tag)
+            k = k + 1u64
+        }
+        step_tick(mut w, Input { left: false, right: false, jump: false, jump_held: false })
+        t = t + 1u64
+    }
+    return fired
+}
+
+fn bti_homogeneous(f: Vec<u64>, tag: u64) -> bool {
+    // At least one event, every event carrying the given tag. Mode trees pulse
+    // their action while the branch stays active (resolve-and-consume cycle);
+    // hosts apply the effect idempotently, so homogeneity is the contract.
+    if f.len() == 0u64 { return false }
+    let i = 0u64
+    while i < f.len() {
+        if f[i] != tag { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Step the baseline world without a tree - the hardcoded reference simply
+/// runs the simulation under the same idle inputs as the driven world.
+fn bti_step_plain(mut w: World, ticks: u64) {
+    let t = 0u64
+    while t < ticks {
+        step_tick(mut w, Input { left: false, right: false, jump: false, jump_held: false })
+        t = t + 1u64
+    }
+}
+
+test "bt integration: tree-driven chase mode matches the hardcoded baseline" {
+    // Two identical worlds. World A uses the hardcoded spawn_chasing_enemy
+    // baseline; world B spawns a plain enemy and lets the tree drive its mode
+    // flag. The player is repositioned across four phases so both enemies see
+    // identical perception data at every tick.
+    let wa = new_world()
+    add_ground(mut wa, 250.0f32)
+    // Spawn above the ground surface (y=250 top): the approach-only collision
+    // resolver lets a player spawned inside geometry sink through the world.
+    spawn_player(mut wa, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let ok_a = spawn_chasing_enemy(mut wa, 300.0f32, 240.0f32, 250.0f32, 350.0f32, 70.0f32)
+    let wb = new_world()
+    add_ground(mut wb, 250.0f32)
+    spawn_player(mut wb, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let ok_b = spawn_enemy(mut wb, 300.0f32, 240.0f32, 250.0f32, 350.0f32, 70.0f32)
+    assert ok_a && ok_b
+    let bw = bti_build_tree()
+
+    // Phase 1: player far (dx ~ 150 > CHASE_RANGE) - both patrol.
+    bti_step_plain(mut wa, 20u64)
+    let f1 = bti_drive(mut wb, mut bw, 0u64, 20u64)
+    assert bti_homogeneous(f1, BTI_PATROL_TAG)
+    assert !wb.ents[0].chase
+    assert wa.ents[0].x == wb.ents[0].x
+    assert wa.player.x == wb.player.x
+
+    // Phase 2: player near (within range, clear line) - both chase.
+    wa.player.x = 250.0f32
+    wb.player.x = 250.0f32
+    bti_step_plain(mut wa, 10u64)
+    let f2 = bti_drive(mut wb, mut bw, 0u64, 10u64)
+    assert bti_homogeneous(f2, BTI_CHASE_TAG)
+    assert wb.ents[0].chase
+    assert wa.ents[0].x == wb.ents[0].x
+
+    // Phase 3: player far again - mode transition back to patrol.
+    wa.player.x = 600.0f32
+    wb.player.x = 600.0f32
+    bti_step_plain(mut wa, 20u64)
+    let f3 = bti_drive(mut wb, mut bw, 0u64, 20u64)
+    assert bti_homogeneous(f3, BTI_PATROL_TAG)
+    assert !wb.ents[0].chase
+    assert wa.ents[0].x == wb.ents[0].x
+
+    // Phase 4: player near once more - the chase mode re-engages, proving the
+    // whole transition chain re-arms cleanly (resolve, consume, auto-halt of
+    // any orphan, fresh START).
+    wa.player.x = 200.0f32
+    wb.player.x = 200.0f32
+    bti_step_plain(mut wa, 10u64)
+    let f4 = bti_drive(mut wb, mut bw, 0u64, 10u64)
+    assert bti_homogeneous(f4, BTI_CHASE_TAG)
+    assert wb.ents[0].chase
+    assert wa.ents[0].x == wb.ents[0].x
+}

@@ -29,6 +29,12 @@ namespace niubee.runtime
 // re-armed to idle - giving every activation exactly one START and letting
 // looping behaviours emerge naturally. bt_reset clears all states for a
 // forced restart.
+//
+// Round 26 increment 4 adds the auto-halt sweep: a running node the walk never
+// reached this tick is orphaned (its branch was short-circuited away) and
+// resets to idle, so mode-switching trees re-arm cleanly without any
+// game-side bookkeeping - the standard halt-on-abort behaviour of mature
+// behavior-tree runtimes, in minimal deterministic form.
 
 /// Maximum nodes in one tree world (lifecycle LC_MAX_NODES precedent).
 pub const BT_MAX_NODES: u64 = 64u64
@@ -279,6 +285,14 @@ fn bt_link_idx(w: BtWorld, link: i64) -> i64 {
 /// and allocation-free per tick; the depth net is unreachable through bt_add
 /// (add-time cap) and kept as a belt-and-braces guard. dt is reserved for
 /// future timer decorators and deliberately unused in v1.
+///
+/// Auto-halt: after every root has been walked, running nodes the walk never
+/// reached are orphaned - their branch was short-circuited away - and reset to
+/// idle so mode-switching trees re-arm cleanly (the halt-on-abort behaviour
+/// mature BT runtimes provide). Nodes the walk stuck at, and actions started
+/// this tick, are active by definition and survive the sweep; long-running
+/// actions stay running until bt_resolve because the walk visits them every
+/// tick.
 pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
     let events = Vec.new<BtEvent>()
     // Frame stacks sized to the depth cap: a top pointer drives push/pop
@@ -288,6 +302,9 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
     // the two - the id/index duality that bit the structure layer stays out.
     let stk_idx = Vec.filled<u64>(BT_MAX_DEPTH + 1u64, 0u64)
     let stk_cur = Vec.filled<i64>(BT_MAX_DEPTH + 1u64, BT_NO_PARENT)
+    // Active set for the auto-halt sweep: node indices the walk stuck at or
+    // started this tick. Accumulated across roots, swept once at the end.
+    let sticks = Vec.new<u64>()
     let ri = 0u64
     while ri < w.nodes.len() {
         let r = w.nodes[ri]
@@ -340,13 +357,18 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
                     if nd.state == BT_STATE_RUNNING {
                         // Stick semantics: halt this root's walk at the running
                         // node - its composites wait for bt_resolve and no
-                        // further children evaluate this tick.
+                        // further children evaluate this tick. The node is
+                        // active this tick: the sweep must not halt it.
+                        sticks.push(stk_idx[si])
                         top = -1i64
                     } else if nd.kind == BT_KIND_ACTION {
                         if nd.state == BT_STATE_IDLE {
                             // START: fire once, occupy the tick, halt the walk.
+                            // The started node is active this tick: the sweep
+                            // must not halt it.
                             events.push(BtEvent { node: nd.id, kind: BT_EV_ACTION, tag: nd.tag, arg: nd.arg })
                             w.nodes[stk_idx[si]].state = BT_STATE_RUNNING
+                            sticks.push(stk_idx[si])
                             top = -1i64
                         } else {
                             // Terminal state pending consumption: propagate the
@@ -385,6 +407,23 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
             }
         }
         ri = ri + 1u64
+    }
+    // Auto-halt sweep: running nodes outside the active set are orphaned -
+    // their branch was short-circuited away or never entered - and reset to
+    // idle so the next activation starts clean. O(nodes x sticks) with both
+    // bounded by BT_MAX_NODES: trivial at the kernel's scale.
+    let oi = 0u64
+    while oi < w.nodes.len() {
+        if w.nodes[oi].state == BT_STATE_RUNNING {
+            let keep = false
+            let si2 = 0u64
+            while si2 < sticks.len() {
+                if sticks[si2] == oi { keep = true }
+                si2 = si2 + 1u64
+            }
+            if !keep { w.nodes[oi].state = BT_STATE_IDLE }
+        }
+        oi = oi + 1u64
     }
     return events
 }

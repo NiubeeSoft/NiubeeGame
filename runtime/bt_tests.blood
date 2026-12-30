@@ -505,9 +505,9 @@ test "bt: conditions above a running action re-evaluate each tick" {
     //   cond(slot0 > 0)
     //   act(71)
     // The fresh-walk model: conditions above a running node are pure data
-    // reads re-evaluated every tick; the kernel never force-halts a running
-    // action, so a flipped condition can orphan it - and a later resolve
-    // still lands cleanly (self-healing).
+    // reads re-evaluated every tick. A flipped condition short-circuits the
+    // walk away from the running node, and the auto-halt sweep resets the
+    // orphaned action to idle so the tree re-arms cleanly.
     let w = bt_world_new()
     assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
     assert bt_add(mut w, 2u64, 1i64, BT_KIND_CONDITION, BT_COND_GT, 0.0f32)
@@ -515,14 +515,15 @@ test "bt: conditions above a running action re-evaluate each tick" {
     let e1 = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
     assert e1.len() == 1u64
     // Condition flips false while the action runs: the sequence fails fast
-    // before reaching it; the node stays running.
+    // before reaching it; the auto-halt sweep resets the orphan.
     let e2 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
     assert e2.len() == 0u64
-    assert w.nodes[bt_idx(w, 3u64)].state == BT_STATE_RUNNING
-    // Condition flips back: the walk sticks at the running node again.
+    assert w.nodes[bt_idx(w, 3u64)].state == BT_STATE_IDLE
+    // Condition flips back: the re-armed action fires a fresh START.
     let e3 = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
-    assert e3.len() == 0u64
-    // The resolution is still accepted and consumed normally.
+    assert e3.len() == 1u64
+    assert e3[0].tag == 71u64
+    // A resolve while running is accepted and consumed normally.
     assert bt_resolve(mut w, 3u64, true)
     let e4 = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
     assert e4.len() == 0u64
@@ -560,4 +561,57 @@ test "bt: identical worlds stay identical across resolve sequences" {
     assert ea3.len() == 0u64 && eb3.len() == 0u64
     // Final-state identity: every node matches field for field, states included.
     assert bt_same(a, b)
+}
+
+// ---------------------------------------------------------------------------
+// R4 auto-halt sweep (campaign-4 round 26): running nodes the walk never
+// reached are orphaned and reset to idle; nodes stuck at or started this tick
+// survive. Together with bt_resolve this keeps mode-switching trees healthy.
+
+test "bt: auto-halt spares stuck and started actions but orphans die" {
+    // sel root
+    //   seq [cond(slot0 > 0) -> actA(81)]
+    //   actB(82)
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 3u64, 2i64, BT_KIND_CONDITION, BT_COND_GT, 0.0f32)
+    assert bt_add(mut w, 4u64, 2i64, BT_KIND_ACTION, 81u64, 0.0f32)
+    assert bt_add(mut w, 5u64, 1i64, BT_KIND_ACTION, 82u64, 0.0f32)
+    let c_on = bt_ctx0(1.0f32)
+    let e1 = bt_tick(mut w, 0.016f32, c_on)
+    assert e1.len() == 1u64 && e1[0].tag == 81u64
+    // The started action survives its own tick and the next (stuck) tick.
+    assert w.nodes[bt_idx(w, 4u64)].state == BT_STATE_RUNNING
+    let e2 = bt_tick(mut w, 0.016f32, c_on)
+    assert e2.len() == 0u64
+    assert w.nodes[bt_idx(w, 4u64)].state == BT_STATE_RUNNING
+    // Flip the condition: the walk short-circuits away from actA and reaches
+    // actB. actA is orphaned -> auto-halt; actB starts and survives.
+    let e3 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
+    assert e3.len() == 1u64 && e3[0].tag == 82u64
+    assert w.nodes[bt_idx(w, 4u64)].state == BT_STATE_IDLE
+    assert w.nodes[bt_idx(w, 5u64)].state == BT_STATE_RUNNING
+    // Resolving the halted node refuses (no longer running).
+    assert !bt_resolve(mut w, 4u64, true)
+}
+
+test "bt: auto-halt respects forest independence across roots" {
+    // Two roots, each with its own action: root1's running action must survive
+    // root2's independent walk in the same tick.
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_ACTION, 91u64, 0.0f32)
+    assert bt_add(mut w, 2u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 3u64, 2i64, BT_KIND_ACTION, 92u64, 0.0f32)
+    let e1 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
+    // Both roots fire in table order.
+    assert e1.len() == 2u64
+    assert e1[0].tag == 91u64 && e1[1].tag == 92u64
+    assert w.nodes[bt_idx(w, 1u64)].state == BT_STATE_RUNNING
+    assert w.nodes[bt_idx(w, 3u64)].state == BT_STATE_RUNNING
+    // Next tick: both walks stick at their running actions; both survive.
+    let e2 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
+    assert e2.len() == 0u64
+    assert w.nodes[bt_idx(w, 1u64)].state == BT_STATE_RUNNING
+    assert w.nodes[bt_idx(w, 3u64)].state == BT_STATE_RUNNING
 }
