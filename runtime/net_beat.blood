@@ -1,0 +1,57 @@
+namespace niubee.runtime
+
+
+/// Net beat capacity (campaign 4 round 5): maximum fingerprints a single NetBeat retains -
+/// bounded-growth infrastructure in minimal deterministic form. Past the cap record refuses
+/// rather than dropping or overwriting, mirroring the event-queue back-pressure convention
+/// (IEV_MAX_QUEUE) so callers see saturation explicitly.
+pub const NET_BEAT_MAX: u64 = 64u64
+
+
+/// Net beat (campaign 4 round 5): periodic state-fingerprint checkpoint tracker -
+/// desync-cadence infrastructure in minimal deterministic form. Records world_fingerprint
+/// whenever the simulation tick lands on a multiple of the beat interval, so two peers
+/// exchange one word per beat instead of per tick; compare locates the first mismatched
+/// beat against a peer's list with the vec_first_diff sentinel contract. Composes
+/// world_fingerprint and vec_first_diff with refuse-not-silent cap semantics, completing
+/// the beat/checkpoint layer of the frame-sync design. An interval of zero disables
+/// recording entirely.
+pub struct NetBeat {
+    pub interval: u64
+    pub beats: Vec<u64>
+}
+
+
+/// Net beat new (campaign 4 round 5): creates an empty beat tracker with the given interval
+/// - checkpoint constructor in minimal deterministic form. The fingerprint list starts empty
+/// and grows only on beats; interval zero is stored as-is and disables recording (every
+/// record refuses). Composes struct construction and empty-vector initialization.
+pub fn net_beat_new(interval: u64) -> NetBeat {
+    return NetBeat { interval: interval, beats: Vec.new<u64>() }
+}
+
+
+/// Net beat record (campaign 4 round 5): appends the world's fingerprint when the tick is
+/// on a beat - cadence-recording infrastructure in minimal deterministic form. Returns true
+/// only when the tick modulo interval is zero and the tracker has not reached NET_BEAT_MAX;
+/// off-beat ticks, a zero interval and a full tracker all refuse (false) without mutating
+/// the list, so saturation stays visible to callers. Composes modular tick arithmetic,
+/// fingerprint hashing and push, feeding the peer comparison layer.
+pub fn net_beat_record(mut b: NetBeat, w: World) -> bool {
+    if b.interval == 0u64 { return false }
+    if b.beats.len() >= NET_BEAT_MAX { return false }
+    if w.tick % b.interval != 0u64 { return false }
+    b.beats.push(world_fingerprint(w))
+    return true
+}
+
+
+/// Net beat compare (campaign 4 round 5): locates the first mismatched beat between a local
+/// tracker and a peer's fingerprint list - desync-localization infrastructure in minimal
+/// deterministic form. Returns the index of the first differing beat or the shorter list's
+/// length as an in-sync sentinel, exactly the vec_first_diff contract; peers exchange beat
+/// lists only after a whole-word fingerprint check fails. Composes vec_first_diff over the
+/// beat lists, completing the beat/checkpoint layer for lockstep frame-sync.
+pub fn net_beat_compare(b: NetBeat, peer: Vec<u64>) -> u64 {
+    return vec_first_diff(b.beats, peer)
+}

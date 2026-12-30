@@ -1,0 +1,81 @@
+namespace niubee.runtime
+
+test "engine: net beat records on cadence and compares against peers" {
+    // A fresh tracker holds the interval and an empty fingerprint list.
+    let nb = net_beat_new(10u64)
+    assert nb.interval == 10u64
+    assert nb.beats.len() == 0u64
+    // The initial state records on tick zero and matches the world fingerprint.
+    let w0 = new_world()
+    let nb2 = net_beat_new(10u64)
+    assert net_beat_record(mut nb2, w0)
+    assert nb2.beats.len() == 1u64
+    assert nb2.beats[0] == world_fingerprint(w0)
+    // An off-beat tick refuses without mutating the list.
+    let w1 = new_world()
+    step_tick(mut w1, Input { left: false, right: false, jump: false })
+    let nb3 = net_beat_new(10u64)
+    assert !net_beat_record(mut nb3, w1)
+    assert nb3.beats.len() == 0u64
+    // Identically stepped worlds produce fully matching beat lists.
+    let inp = Input { left: false, right: true, jump: false }
+    let wa = new_world()
+    spawn_player(mut wa, 50.0f32, 100.0f32, 12.0f32, 12.0f32)
+    let nba = net_beat_new(10u64)
+    let t = 0u64
+    while t < 30u64 {
+        step_tick(mut wa, inp)
+        t = t + 1u64
+        if t % 10u64 == 0u64 {
+            assert net_beat_record(mut nba, wa)
+        }
+    }
+    assert nba.beats.len() == 3u64
+    let wb = new_world()
+    spawn_player(mut wb, 50.0f32, 100.0f32, 12.0f32, 12.0f32)
+    let nbb = net_beat_new(10u64)
+    let j = 0u64
+    while j < 30u64 {
+        step_tick(mut wb, inp)
+        j = j + 1u64
+        if j % 10u64 == 0u64 {
+            net_beat_record(mut nbb, wb)
+        }
+    }
+    assert net_beat_compare(nba, nbb.beats) == 3u64
+    // A one-tick perturbation diverges at the second recorded beat.
+    let wc = new_world()
+    spawn_player(mut wc, 50.0f32, 100.0f32, 12.0f32, 12.0f32)
+    let nbc = net_beat_new(10u64)
+    let k = 0u64
+    while k < 30u64 {
+        if k == 15u64 {
+            step_tick(mut wc, Input { left: true, right: false, jump: false })
+        } else {
+            step_tick(mut wc, inp)
+        }
+        k = k + 1u64
+        if k % 10u64 == 0u64 {
+            net_beat_record(mut nbc, wc)
+        }
+    }
+    assert net_beat_compare(nba, nbc.beats) == 1u64
+    // The cap refuses further records without dropping existing beats.
+    let nbd = net_beat_new(1u64)
+    let wd = new_world()
+    let m = 0u64
+    let recorded = 0u64
+    while m < NET_BEAT_MAX + 5u64 {
+        if net_beat_record(mut nbd, wd) {
+            recorded = recorded + 1u64
+        }
+        step_tick(mut wd, Input { left: false, right: false, jump: false })
+        m = m + 1u64
+    }
+    assert recorded == NET_BEAT_MAX
+    assert nbd.beats.len() == NET_BEAT_MAX
+    // A zero interval disables recording entirely.
+    let nbz = net_beat_new(0u64)
+    assert !net_beat_record(mut nbz, new_world())
+    assert nbz.beats.len() == 0u64
+}
