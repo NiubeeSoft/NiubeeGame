@@ -1,0 +1,75 @@
+namespace net.demo
+
+// Stateless lockstep multiplayer foundation: pure f(seed, hist, upto) queries over the
+// engine's frame-sync kernel, compiled to wasm32-unknown-unknown (no WASI) so a browser
+// page (or a headless Node runner) can drive mirrored peers through BroadcastChannel or
+// a relay. Blood has no mutable module-level state and every existing web export is a
+// stateless pure function, so live sessions never live in wasm: JS owns the input
+// histories, beat lists and pacing, and re-simulation purity (a full-length replay
+// reproduces the live world bit-identically) makes one query shape serve both live-step
+// and resync verification. Mirrors the wasm-web bridge precedent with zero runtime changes.
+
+/// Replay a packed input history from a base seed and return the world fingerprint -
+/// the stateless lockstep query. hist[i] is a net_input_pack wire word for tick i; upto
+/// clamps to the history length, and upto zero queries the fresh world. Doubles as the
+/// live-step fingerprint (peers compare after each beat) and the resync verification
+/// (both sides converge on the same word after a checkpoint replay). Deterministic for a
+/// given (seed, history) on native and wasm alike.
+@export("niubee_ls_step_fp")
+pub fn niubee_ls_step_fp(seed: u64, hist: [u64], upto: u64) -> u64 {
+    let ls = niubee.runtime.ls_new(seed)
+    let n = if upto < hist.len() { upto } else { hist.len() }
+    let i = 0u64
+    while i < n {
+        let (l, r, j, jh) = niubee.runtime.net_input_unpack(hist[i])
+        niubee.runtime.ls_step(mut ls, niubee.runtime.Input { left: l, right: r, jump: j, jump_held: jh })
+        i = i + 1u64
+    }
+    niubee.runtime.world_fingerprint(ls.s.world)
+}
+
+
+/// Fill a caller-supplied u64 buffer with the replayed world's state vector and return
+/// the word count written, or 0 when the buffer is too small - field-level diagnosis
+/// infrastructure for desync reports. The JS side pre-sizes generously (the fixed layout
+/// upper bound is 17 scalars plus 8 platform lanes plus 15 lanes per entity slot); the
+/// size-check-and-refuse pattern mirrors niubee_render_rgb. Composes the same replay as
+/// niubee_ls_step_fp into world_state_vec for the vec_first_diff field localization.
+@export("niubee_ls_state_fill")
+pub fn niubee_ls_state_fill(mut out: [u64], seed: u64, hist: [u64], upto: u64) -> u64 {
+    let ls = niubee.runtime.ls_new(seed)
+    let n = if upto < hist.len() { upto } else { hist.len() }
+    let i = 0u64
+    while i < n {
+        let (l, r, j, jh) = niubee.runtime.net_input_unpack(hist[i])
+        niubee.runtime.ls_step(mut ls, niubee.runtime.Input { left: l, right: r, jump: j, jump_held: jh })
+        i = i + 1u64
+    }
+    let v = niubee.runtime.world_state_vec(ls.s.world)
+    if v.len() > out.len() { return 0u64 }
+    let k = 0u64
+    while k < v.len() {
+        out[k] = v[k]
+        k = k + 1u64
+    }
+    v.len()
+}
+
+
+/// First divergent tick between two packed input histories, or the compared length as an
+/// in-sync sentinel - transport-divergence diagnosis for the relay layer. Only the first
+/// n entries are compared (capped by both lengths); the sentinel contract matches
+/// vec_first_diff so peers classify divergence as transport (index < length) versus
+/// simulation (histories identical but fingerprints differ). Pure inline scan, no
+/// allocation, safe to call from the desync recovery loop.
+@export("niubee_ls_input_diff")
+pub fn niubee_ls_input_diff(a: [u64], b: [u64], n: u64) -> u64 {
+    let m = if a.len() < b.len() { a.len() } else { b.len() }
+    let k = if n < m { n } else { m }
+    let i = 0u64
+    while i < k {
+        if a[i] != b[i] { return i }
+        i = i + 1u64
+    }
+    k
+}
