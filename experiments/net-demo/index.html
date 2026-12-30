@@ -69,6 +69,13 @@ let fatal = "";
 let matchDone = false;
 let stalled = false;
 let hudCollected = 0;
+let warmupUntil = D;                // ungated idle window: initial warmup, re-armed on resync snap
+let corruptWord = -1;               // test hook: wire-word override for the burst (-1 = flip bit0)
+let corruptCount = 0;               // test hook: remaining corrupted sends in the burst
+let recoveries = 0;                 // completed desync recoveries (test surface)
+let dbgCorrupted = 0;               // corrupted sends fired (test surface)
+let dbgLastSend = "";               // last outgoing wire word (test surface)
+let dbgPx = 0, dbgPy = 0;           // last rendered player position (test surface)
 let accMs = 0, lastFrameMs = performance.now();
 const keys = { left:false, right:false, jumpDown:false };
 let prevJumpDown = false;
@@ -83,8 +90,21 @@ window.__nd = {
   get fatal() { return fatal; },
   get matchDone() { return matchDone; },
   get peerSeen() { return peerSeen; },
+  get recoveries() { return recoveries; },
+  // Debug surface: direct history inspection (used by diagnostic probes).
+  get histLen() { return hist.length; },
+  histAt(i) { return hist[i]; },
+  get warmupUntil() { return warmupUntil; },
+  get dbgCorrupted() { return dbgCorrupted; },
+  get dbgLastSend() { return dbgLastSend; },
+  get dbgPos() { return [dbgPx, dbgPy]; },
   get keys() { return { left:keys.left, right:keys.right, jumpDown:keys.jumpDown }; },
   peerId: PEER_ID,
+  // Test hook: corrupt the next `n` outgoing input words with `word` (or flip
+  // bit0 when word < 0). A single flipped bit can be LEGITIMATELY absorbed by
+  // local geometry (state equivalence = correct no-resync verdict), so tests
+  // inject strong multi-tick bursts and retry across varied words.
+  corruptBurst(word, n) { corruptWord = word; corruptCount = n; },
 };
 
 function setStatus(text, cls) {
@@ -135,11 +155,13 @@ function onMsg(ev) {
     peerSeen = true;
     if (!(m.id in received)) received[m.id] = {};
     received[m.id][m.tick] = m.word;
+    if (m.tick <= 200) console.log("[nd] RECV-INPUT from=" + m.id + " tick=" + m.tick + " word=" + m.word);
     return;
   }
   if (m.t === "BEAT") {
     if (fatal || desyncAt >= 0) return;
     peerFpByTick[m.tick] = m.fp;
+    if (m.tick <= 200) console.log("[nd] RECV-BEAT from=" + m.id + " tick=" + m.tick + " fp=" + m.fp + " mine=" + (fpByTick[m.tick] === undefined ? "none" : String(fpByTick[m.tick])));
     // If we already published this beat, compare now (late-arrival race cover).
     if (fpByTick[m.tick] !== undefined && fpByTick[m.tick] !== m.fp) beginRecovery(m.tick);
     return;
@@ -150,7 +172,10 @@ function onMsg(ev) {
     return;
   }
   if (m.t === "HIST") {
-    if (fatal || desyncAt >= 0) return;
+    // Process peer histories ONLY while a recovery is active (the inverted guard
+    // here once deadlocked recovery: both sides ignored each other's HIST because
+    // desyncAt >= 0 was the in-recovery state, not the stray-message state).
+    if (fatal || desyncAt < 0) return;
     handlePeerHist(m.id, m.words);
     return;
   }
@@ -164,6 +189,7 @@ function onMsg(ev) {
 // Desync recovery: detect -> freeze -> exchange histories -> classify -> heal
 // (authority = lower peer id) -> confirm convergence -> snap + resume.
 function beginRecovery(beatTick) {
+  console.log("[nd] BEGIN-RECOVERY tb=" + beatTick);
   desyncAt = beatTick;
   setStatus("desync detected at beat " + beatTick + " — freezing, exchanging histories…", "warn");
   post({ t:"DESYNC", tick: beatTick });
@@ -207,12 +233,23 @@ function verifyResync(beatTick, fp) {
     return;
   }
   // Converged: snap tick/history to the disputed beat and re-align the cadence.
-  // Buffered words for the frozen window are kept, so replay re-executes identically.
+  // Words scheduled at or past the snap point are cleared: a peer may never have
+  // broadcast them before its own freeze (peers only send t+D when executing t),
+  // so waiting for them would deadlock. A fresh ungated warmup window of D ticks
+  // re-establishes the word schedule symmetrically on both sides, mirroring the
+  // initial match warmup; in-flight stale messages are symmetric and get overwritten
+  // by the fresh re-broadcasts (per-sender ordering keeps the newest last).
   tick = beatTick;
   hist.length = beatTick;
+  for (const k in ownWords) { if (Number(k) >= beatTick) delete ownWords[k]; }
+  for (const pid in received) {
+    for (const k in received[pid]) { if (Number(k) >= beatTick) delete received[pid][k]; }
+  }
   for (const k in fpByTick) { if (Number(k) > beatTick) delete fpByTick[k]; }
   for (const k in peerFpByTick) { if (Number(k) > beatTick) delete peerFpByTick[k]; }
+  warmupUntil = beatTick + D;
   desyncAt = -1;
+  recoveries += 1;
   setStatus("resync converged at beat " + beatTick + " — resumed", "ok");
 }
 
@@ -221,15 +258,23 @@ function tryAdvanceTick() {
   if (t >= MAX_TICKS) { matchDone = true; return false; }
   if (fatal) return false;
   if (desyncAt >= 0) { stalled = true; return false; }   // freeze during recovery
-  // Schedule + broadcast our word for t+D (sampled now).
+  // Schedule + broadcast our word for t+D (sampled now; test hook may flip it).
   const w = packWord();
   prevJumpDown = keys.jumpDown;
   if (t + D < MAX_TICKS) {
     ownWords[t + D] = w;
-    post({ t:"INPUT", tick: t + D, word: w });
+    let wireWord = w;
+    if (corruptCount > 0) {
+      wireWord = corruptWord >= 0 ? corruptWord : (w ^ 1);
+      corruptCount -= 1;
+      dbgCorrupted += 1;
+    }
+    dbgLastSend = (t + D) + ":" + wireWord;
+    if (t + D <= 200) console.log("[nd] SEND-INPUT tick=" + (t + D) + " word=" + wireWord + (corruptCount >= 0 && wireWord !== w ? " CORRUPTED" : ""));
+    post({ t:"INPUT", tick: t + D, word: wireWord });
   }
-  // Gate: ticks >= D need every peer's word for t (warmup ticks run on idle words).
-  if (t >= D) {
+  // Gate: ticks past the warmup window need every peer's word for t.
+  if (t >= warmupUntil) {
     if (!peerSeen) { stalled = true; return false; }
     for (const pid in received) {
       if (received[pid][t] === undefined) { stalled = true; return false; }
@@ -277,6 +322,7 @@ function render() {
   // Player.
   ctx.fillStyle = "#5a8fd8";
   const px = f(sv[0]), py = f(sv[1]), hw = f(sv[4]), hh = f(sv[5]);
+  dbgPx = px; dbgPy = py;
   ctx.fillRect(px - hw, py - hh, hw * 2, hh * 2);
 }
 
@@ -305,6 +351,7 @@ function frame() {
       lastBeat = tick;
       lastFp = fp;
       fpByTick[tick] = fp;
+      if (tick <= 200) console.log("[nd] PUBLISH-BEAT tick=" + tick + " fp=" + fp);
       post({ t:"BEAT", tick: tick, fp: fp });
       if (peerFpByTick[tick] !== undefined && peerFpByTick[tick] !== fp) {
         beginRecovery(tick);

@@ -13,6 +13,9 @@
 //   4. the run stays clean: no desync recovery, no fatal state, not stalled
 //   5. the canvas renders world content (non-background pixels)
 //   6. the real keyboard path works: dispatched ArrowRight flips the page key state
+//   7. an injected wire corruption is detected and fully recovered on both tabs
+//      (freeze -> history exchange -> heal -> resync confirmation -> resume)
+//   8. after recovery the beats re-align, fingerprints agree again and the match flows
 //
 // Exits 0 on success, 1 on any failure. Requires experiments/net-demo/net.wasm
 // (built automatically if missing) and a headless Chromium (Playwright's
@@ -63,6 +66,7 @@ async function connectPage(url) {
   let idc = 0;
   const pending = new Map();
   const exceptions = [];
+  const logs = [];
   ws.onmessage = (ev) => {
     const m = JSON.parse(typeof ev.data === "string" ? ev.data : ev.data.toString());
     if (m.id && pending.has(m.id)) {
@@ -71,6 +75,9 @@ async function connectPage(url) {
       if (m.error) rej(new Error(JSON.stringify(m.error))); else res(m.result);
     } else if (m.method === "Runtime.exceptionThrown") {
       exceptions.push(m.params.exceptionDetails?.exception?.description || m.params.exceptionDetails?.text || "exception");
+    } else if (m.method === "Runtime.consoleAPICalled") {
+      const txt = (m.params.args || []).map((a) => (a.value !== undefined ? String(a.value) : (a.description || ""))).join(" ");
+      if (txt.startsWith("[nd]")) logs.push(txt);
     }
   };
   const send = (method, params = {}) => new Promise((res, rej) => {
@@ -83,7 +90,7 @@ async function connectPage(url) {
     if (r.exceptionDetails) throw new Error(JSON.stringify(r.exceptionDetails));
     return r.result.value;
   };
-  return { ws, send, evaluate, exceptions, close: () => { try { ws.close(); } catch {} } };
+  return { ws, send, evaluate, exceptions, logs, close: () => { try { ws.close(); } catch {} } };
 }
 
 async function main() {
@@ -96,9 +103,32 @@ async function main() {
   const chrome = findChrome();
   if (!chrome) { console.error("no headless Chromium found (set CHROME=/path)"); process.exit(1); }
 
-  // Serve the demo directory.
+  // Serve the demo directory; verify it actually answers before launching Chrome.
   const server = spawn("python3", ["-m", "http.server", String(PORT)], { cwd: NET_DIR, stdio: "ignore" });
-  await sleep(800);
+  let served = false;
+  for (let i = 0; i < 50; i++) {
+    try {
+      const r = await fetch(`http://localhost:${PORT}/index.html`);
+      if ((await r.text()).includes("niubee-net-demo")) { served = true; break; }
+    } catch {}
+    await sleep(200);
+  }
+  if (!served) {
+    console.error(`demo server never answered on port ${PORT} (stale process holding it?)`);
+    try { server.kill("SIGKILL"); } catch {}
+    process.exit(1);
+  }
+
+  // Refuse to run against a stale Chrome holding the debug port: its pages would
+  // carry old code and masquerade as a logic failure.
+  try {
+    const stale = await fetch(`http://127.0.0.1:${DEBUG_PORT}/json/version`, { signal: AbortSignal.timeout(1500) });
+    if (stale.ok) {
+      console.error(`debug port ${DEBUG_PORT} is already held by another Chrome — aborting`);
+      try { server.kill("SIGKILL"); } catch {}
+      process.exit(1);
+    }
+  } catch {} // nothing listening: good
 
   // Launch headless Chromium with remote debugging (no initial URL: tabs are created
   // deterministically through the browser endpoint below).
@@ -175,7 +205,7 @@ async function main() {
     await A.send("Runtime.enable");
     await B.send("Runtime.enable");
 
-    const ndExpr = "JSON.stringify(window.__nd ? {tick:__nd.tick,beat:__nd.beat,lastFp:__nd.lastFp,stalled:__nd.stalled,desyncAt:__nd.desyncAt,fatal:__nd.fatal,matchDone:__nd.matchDone,peerSeen:__nd.peerSeen,keys:__nd.keys,peerId:__nd.peerId} : null)";
+    const ndExpr = "JSON.stringify(window.__nd ? {tick:__nd.tick,beat:__nd.beat,lastFp:__nd.lastFp,stalled:__nd.stalled,desyncAt:__nd.desyncAt,fatal:__nd.fatal,matchDone:__nd.matchDone,peerSeen:__nd.peerSeen,recoveries:__nd.recoveries,keys:__nd.keys,peerId:__nd.peerId} : null)";
     const readNd = async (page) => {
       const raw = await page.evaluate(ndExpr);
       return raw ? JSON.parse(raw) : null;
@@ -227,6 +257,67 @@ async function main() {
     kA = await readNd(A);
     check("keyboard path: ArrowRight down/up flips key state", downOk && !!(kA && kA.keys.right === false),
       `down=${downOk}`);
+
+    // Desync recovery phase: inject strong multi-tick wire corruption on tab A, then
+    // expect detection, heal, convergence and resumed flow on BOTH tabs. A single
+    // flipped bit can be LEGITIMATELY absorbed by local geometry (a wall-pinned
+    // player produces identical state for a cancelling input - correct lockstep
+    // semantics, no resync needed), so the phase bursts a strong combined word and
+    // retries across varied words until divergence is overwhelming.
+    let recovered = false;
+    let attempts = 0;
+    let lastX = null, lastY = null;
+    const burstWords = [14, 12, 10, 6]; // right+jump+held, jump+held, right+held, right+jump-edge
+    for (let ai = 0; ai < burstWords.length && !recovered; ai++) {
+      const sA0 = await readNd(A), sB0 = await readNd(B);
+      if ((sA0 && sA0.desyncAt >= 0) || (sB0 && sB0.desyncAt >= 0)) break; // already recovering; do not pile on
+      await A.evaluate(`window.__nd.corruptBurst(${burstWords[ai]}, 6)`);
+      attempts++;
+      const rDeadline = Date.now() + 6000;
+      while (Date.now() < rDeadline) {
+        const x = await readNd(A), y = await readNd(B);
+        lastX = x; lastY = y;
+        if (process.env.NETDEMO_VERBOSE) {
+          console.log(`  [poll a${ai}] A tick=${x && x.tick} beat=${x && x.beat} desync=${x && x.desyncAt} rec=${x && x.recoveries} | B tick=${y && y.tick} beat=${y && y.beat} desync=${y && y.desyncAt} rec=${y && y.recoveries}`);
+        }
+        if ((x && x.fatal) || (y && y.fatal)) break;
+        if (x && y && x.recoveries > sA0.recoveries && y.recoveries > sB0.recoveries
+            && x.desyncAt === -1 && y.desyncAt === -1) { recovered = true; break; }
+        await sleep(300);
+      }
+      if (!recovered) {
+        const st = await readNd(A);
+        if (st && st.desyncAt >= 0) break; // stuck mid-recovery: report, do not pile on
+      }
+    }
+    const sA1 = await readNd(A), sB1 = await readNd(B);
+    let traceDetail = "";
+    if (!recovered) {
+      const pick = (l) => /CORRUPT|BEGIN-RECOVERY|RESYNC|HEAL|FATAL/.test(l) ||
+        /tick=(5[0-9]|6[0-9]|7[0-9]|8[0-9]|9[0-9]|1[0-9][0-9])/.test(l);
+      const dA = await A.evaluate("JSON.stringify({corrupted:__nd.dbgCorrupted,last:__nd.dbgLastSend,pos:__nd.dbgPos,hl:__nd.histLen})");
+      const dB = await B.evaluate("JSON.stringify({corrupted:__nd.dbgCorrupted,last:__nd.dbgLastSend,pos:__nd.dbgPos,hl:__nd.histLen})");
+      const histTail = async (pg) => pg.evaluate("(() => { const o=[]; for (let i=Math.max(0,__nd.histLen-12); i<__nd.histLen; i++) o.push(__nd.histAt(i)); return o.join(','); })()");
+      const hA = await histTail(A), hB = await histTail(B);
+      traceDetail = "\n  diagA=" + dA + " diagB=" + dB + "\n  histTailA=[" + hA + "] histTailB=[" + hB + "]" +
+        "\n--- A trace ---\n" + A.logs.filter(pick).join("\n") +
+        "\n--- B trace ---\n" + B.logs.filter(pick).join("\n");
+    }
+    const sA0d = await readNd(A), sB0d = await readNd(B);
+    check("injected desync detected and fully recovered on both tabs", recovered,
+      `attempts=${attempts}, recoveries ${sA0d.recoveries}/${sB0d.recoveries}, fatal "${sA1.fatal}|${sB1.fatal}"` +
+      (recovered ? "" : `, lastPoll A{tick:${lastX && lastX.tick},desync:${lastX && lastX.desyncAt}} B{tick:${lastY && lastY.tick},desync:${lastY && lastY.desyncAt}}` + traceDetail));
+
+    // After recovery: beats re-align, fingerprints agree again, match flows.
+    let aligned = false;
+    const aDeadline = Date.now() + 20000;
+    while (Date.now() < aDeadline) {
+      const x = await readNd(A), y = await readNd(B);
+      if (x && y && x.beat >= 10 && y.beat >= 10 && x.beat === y.beat
+          && x.lastFp !== null && x.lastFp === y.lastFp && !x.stalled && !y.stalled) { aligned = true; break; }
+      await sleep(400);
+    }
+    check("post-recovery: beats re-aligned, fingerprints agree, match flows", aligned);
 
     A.close(); B.close();
     try { bws.close(); } catch {}
