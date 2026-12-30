@@ -1,0 +1,115 @@
+namespace niubee.runtime
+
+// Internationalization kernel (campaign 4 round 37): deterministic locale-aware
+// string lookup for UI text - the last named gap in the assessment's UI row.
+// Minimal data-driven form following the ui_theme/input_map precedents: flat
+// insertion-order tables, capacity refusal rather than silent dropping, pure
+// functions, no closures. The first added locale is the default (the fallback
+// target); an unknown key returns the key itself, the translation-server
+// convention. Values are plain strings - formatting/plural rules stay out of
+// scope until a consumer demands them (additive evolution path).
+
+/// Maximum locales in one table (ui_theme discipline).
+pub const I18N_MAX_LOCALES: u64 = 8u64
+/// Maximum entries per locale.
+pub const I18N_MAX_ENTRIES: u64 = 64u64
+
+/// One locale: a BCP-47-ish tag plus parallel key/value arrays (the ent_lo/
+/// ent_hi parallel-array house pattern; insertion order is lookup-independent
+/// but preserved for stable iteration and tests).
+pub struct I18nLocale {
+    pub tag: str
+    pub keys: Vec<str>
+    pub values: Vec<str>
+}
+
+
+/// An internationalization table: the locale list, insertion ordered. The
+/// first locale is the default fallback target.
+pub struct I18nTable {
+    pub locales: Vec<I18nLocale>
+}
+
+
+/// Create an empty table - constructor in minimal deterministic form.
+pub fn i18n_new() -> I18nTable {
+    return I18nTable { locales: Vec.new<I18nLocale>() }
+}
+
+
+/// Index of the locale carrying tag, or -1 - private lookup helper.
+fn i18n_locale_index(t: I18nTable, tag: str) -> i64 {
+    let i = 0u64
+    while i < t.locales.len() {
+        if t.locales[i].tag == tag { return i.to_i64() }
+        i = i + 1u64
+    }
+    return -1i64
+}
+
+
+/// Index of key within locale li, or -1 - private lookup helper.
+fn i18n_entry_index(t: I18nTable, li: u64, key: str) -> i64 {
+    let j = 0u64
+    while j < t.locales[li].keys.len() {
+        if t.locales[li].keys[j] == key { return j.to_i64() }
+        j = j + 1u64
+    }
+    return -1i64
+}
+
+
+/// Add a locale - refuses at capacity or on a duplicate tag (the lc_add
+/// discipline). The first added locale becomes the default fallback target.
+pub fn i18n_add_locale(mut t: I18nTable, move tag: str) -> bool {
+    if t.locales.len() >= I18N_MAX_LOCALES { return false }
+    if i18n_locale_index(t, tag) >= 0i64 { return false }
+    t.locales.push(I18nLocale { tag: tag, keys: Vec.new<str>(), values: Vec.new<str>() })
+    return true
+}
+
+
+/// Set one translation - refuses on an unknown locale or per-locale capacity.
+/// An existing key updates in place (insertion order preserved); a new key
+/// appends. Composes the private index helpers over the parallel arrays.
+pub fn i18n_set(mut t: I18nTable, move locale_tag: str, move key: str, move value: str) -> bool {
+    let li = i18n_locale_index(t, locale_tag)
+    if li < 0i64 { return false }
+    let lidx = li.to_u64()
+    let ei = i18n_entry_index(t, lidx, key)
+    if ei >= 0i64 {
+        t.locales[lidx].values[ei.to_u64()] = value
+        return true
+    }
+    if t.locales[lidx].keys.len() >= I18N_MAX_ENTRIES { return false }
+    t.locales[lidx].keys.push(key)
+    t.locales[lidx].values.push(value)
+    return true
+}
+
+
+/// Look up one translation with the fallback chain: exact locale hit wins;
+/// otherwise the default locale (first added) is tried; otherwise the key
+/// itself returns (translation-server convention). Returns an owned string -
+/// UI text lookup is a per-frame-cold path, the clone cost is immaterial and
+/// keeps the API borrow-free for callers.
+pub fn i18n_lookup(t: I18nTable, locale_tag: str, key: str) -> str {
+    let li = i18n_locale_index(t, locale_tag)
+    if li >= 0i64 {
+        let ei = i18n_entry_index(t, li.to_u64(), key)
+        if ei >= 0i64 { return t.locales[li.to_u64()].values[ei.to_u64()].clone() }
+    }
+    if t.locales.len() > 0u64 && li != 0i64 {
+        let ei = i18n_entry_index(t, 0u64, key)
+        if ei >= 0i64 { return t.locales[0].values[ei.to_u64()].clone() }
+    }
+    return key.clone()
+}
+
+
+/// Entry count of one locale - read-only observation; unknown locales report 0.
+pub fn i18n_count(t: I18nTable, locale_tag: str) -> u64 {
+    let li = i18n_locale_index(t, locale_tag)
+    if li < 0i64 { return 0u64 }
+    return t.locales[li.to_u64()].keys.len()
+}

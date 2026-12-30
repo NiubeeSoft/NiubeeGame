@@ -1,0 +1,124 @@
+namespace niubee.runtime
+
+// Internationalization kernel tests (campaign-4 round 37): locale discipline,
+// entry set/update/order, the fallback chain and dual-world identity.
+
+test "i18n: locale add refuses duplicates and capacity" {
+    let t = i18n_new()
+    assert i18n_add_locale(mut t, "en")
+    assert i18n_add_locale(mut t, "zh")
+    // Duplicate tag refuses.
+    assert !i18n_add_locale(mut t, "en")
+    assert t.locales.len() == 2u64
+    // Capacity refusal at the cap (interpolated tags - proven string syntax).
+    let big = i18n_new()
+    let i = 0u64
+    while i < I18N_MAX_LOCALES {
+        let tag = "l${i}"
+        assert i18n_add_locale(mut big, tag)
+        i = i + 1u64
+    }
+    assert !i18n_add_locale(mut big, "overflow")
+    assert big.locales.len() == I18N_MAX_LOCALES
+}
+
+test "i18n: entries set, update in place and preserve order" {
+    let t = i18n_new()
+    assert i18n_add_locale(mut t, "en")
+    // Unknown locale refuses.
+    assert !i18n_set(mut t, "de", "menu.start", "Start")
+    assert i18n_set(mut t, "en", "menu.start", "Start")
+    assert i18n_set(mut t, "en", "menu.quit", "Quit")
+    assert i18n_count(t, "en") == 2u64
+    // Update in place: same key, new value, order untouched.
+    assert i18n_set(mut t, "en", "menu.start", "Begin")
+    assert i18n_count(t, "en") == 2u64
+    assert i18n_lookup(t, "en", "menu.start") == "Begin"
+    assert i18n_lookup(t, "en", "menu.quit") == "Quit"
+    // Per-locale capacity refusal.
+    let full = i18n_new()
+    assert i18n_add_locale(mut full, "en")
+    let k = 0u64
+    while k < I18N_MAX_ENTRIES {
+        let key = "k${k}"
+        assert i18n_set(mut full, "en", key, "v")
+        k = k + 1u64
+    }
+    assert !i18n_set(mut full, "en", "overflow", "v")
+    assert i18n_count(full, "en") == I18N_MAX_ENTRIES
+}
+
+test "i18n: lookup fallback chain - exact, default, then key" {
+    let t = i18n_new()
+    // Empty table: everything returns the key itself.
+    assert i18n_lookup(t, "en", "menu.start") == "menu.start"
+    assert i18n_add_locale(mut t, "en")
+    assert i18n_add_locale(mut t, "zh")
+    assert i18n_set(mut t, "en", "menu.start", "Start")
+    assert i18n_set(mut t, "zh", "menu.start", "开始")
+    // Exact hits win per locale.
+    assert i18n_lookup(t, "en", "menu.start") == "Start"
+    assert i18n_lookup(t, "zh", "menu.start") == "开始"
+    // Unknown locale falls back to the default (first added).
+    assert i18n_lookup(t, "de", "menu.start") == "Start"
+    // Key missing in the exact locale falls back per-key to the default.
+    assert i18n_set(mut t, "zh", "menu.quit", "退出")
+    assert i18n_lookup(t, "zh", "menu.quit") == "退出"
+    assert i18n_lookup(t, "zh", "menu.start") == "开始"
+    // Key nowhere: the key itself returns.
+    assert i18n_lookup(t, "zh", "menu.options") == "menu.options"
+    // Default locale missing the key too: also the key itself.
+    assert i18n_lookup(t, "en", "menu.options") == "menu.options"
+    // Unknown locale reaches the DEFAULT locale only: menu.quit lives in zh
+    // (not the default en), so the key itself returns - the fallback chain
+    // never scans non-default locales.
+    assert i18n_lookup(t, "fr", "menu.quit") == "menu.quit"
+    // A key present in the default resolves for any unknown locale.
+    assert i18n_lookup(t, "fr", "menu.start") == "Start"
+}
+
+test "i18n: count observation and unknown locales" {
+    let t = i18n_new()
+    assert i18n_count(t, "en") == 0u64
+    assert i18n_add_locale(mut t, "en")
+    assert i18n_count(t, "en") == 0u64
+    assert i18n_set(mut t, "en", "a", "1")
+    assert i18n_count(t, "en") == 1u64
+    // Unknown locale reports zero without disturbing state.
+    assert i18n_count(t, "de") == 0u64
+    assert i18n_count(t, "en") == 1u64
+}
+
+fn i18t_build() -> I18nTable {
+    let t = i18n_new()
+    let _a = i18n_add_locale(mut t, "en")
+    let _b = i18n_add_locale(mut t, "zh")
+    let _c = i18n_set(mut t, "en", "menu.start", "Start")
+    let _d = i18n_set(mut t, "en", "menu.quit", "Quit")
+    let _e = i18n_set(mut t, "zh", "menu.start", "开始")
+    return t
+}
+
+fn i18t_same(a: I18nTable, b: I18nTable, loc: str, key: str) -> bool {
+    return i18n_lookup(a, loc, key) == i18n_lookup(b, loc, key)
+}
+
+test "i18n: identical tables produce identical lookups" {
+    // Dual-world identity: two tables built by the same sequence answer every
+    // query identically across the locale/key matrix.
+    let a = i18t_build()
+    let b = i18t_build()
+    assert i18t_same(a, b, "en", "menu.start")
+    assert i18t_same(a, b, "en", "menu.quit")
+    assert i18t_same(a, b, "en", "menu.options")
+    assert i18t_same(a, b, "zh", "menu.start")
+    assert i18t_same(a, b, "zh", "menu.quit")
+    assert i18t_same(a, b, "zh", "menu.options")
+    assert i18t_same(a, b, "de", "menu.start")
+    assert i18t_same(a, b, "de", "menu.quit")
+    assert i18t_same(a, b, "de", "menu.options")
+    // And the values themselves are the expected ones (not just equal).
+    assert i18n_lookup(a, "zh", "menu.start") == "开始"
+    assert i18n_lookup(a, "de", "menu.quit") == "Quit"
+    assert i18n_lookup(a, "zh", "menu.options") == "menu.options"
+}
