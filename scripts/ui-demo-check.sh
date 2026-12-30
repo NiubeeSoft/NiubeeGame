@@ -21,6 +21,9 @@ echo "$OUT" | grep -q "\[ud\] locale-diff=[1-9]" || { echo "FAIL: locale diff no
 # BMP artifacts exist, are non-trivial and differ between locales.
 test -s "$WORK/ui_en.bmp" || { echo "FAIL: ui_en.bmp missing"; exit 1; }
 test -s "$WORK/ui_es.bmp" || { echo "FAIL: ui_es.bmp missing"; exit 1; }
+test -s "$WORK/ui_fr.bmp" || { echo "FAIL: ui_fr.bmp missing"; exit 1; }
+echo "$OUT" | grep -q "\[ud\] locale-diff-fr=[1-9]" || { echo "FAIL: fr locale diff not positive"; exit 1; }
 if cmp -s "$WORK/ui_en.bmp" "$WORK/ui_es.bmp"; then echo "FAIL: locale BMPs identical"; exit 1; fi
+if cmp -s "$WORK/ui_en.bmp" "$WORK/ui_fr.bmp"; then echo "FAIL: en/fr BMPs identical"; exit 1; fi
 
 echo "ui-demo check: all phases green"

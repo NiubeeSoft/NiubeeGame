@@ -700,3 +700,38 @@ test "ui render cp: accented label paints over the baseline" {
         i = i + 1u64
     }
 }
+
+// ---------------------------------------------------------------------------
+// Campaign-4 round 46 (font A2 completion): accented lowercase folds onto the
+// uppercase glyphs, closing the case-insensitive design across the whole
+// Latin-1 subset so real-world labels like "Démarrer" render every character.
+
+test "ui text cp: accented lowercase folds onto uppercase glyphs" {
+    assert uitext_glyph_cp(0xE1u32).unwrap_or([0u8; 5]) == uitext_glyph_cp(0xC1u32).unwrap_or([0u8; 5]) // á -> Á
+    assert uitext_glyph_cp(0xE9u32).unwrap_or([0u8; 5]) == uitext_glyph_cp(0xC9u32).unwrap_or([0u8; 5]) // é -> É
+    assert uitext_glyph_cp(0xF1u32).unwrap_or([0u8; 5]) == uitext_glyph_cp(0xD1u32).unwrap_or([0u8; 5]) // ñ -> Ñ
+    assert uitext_glyph_cp(0xE7u32).unwrap_or([0u8; 5]) == uitext_glyph_cp(0xC7u32).unwrap_or([0u8; 5]) // ç -> Ç
+    assert uitext_glyph_cp(0xF6u32).unwrap_or([0u8; 5]) == uitext_glyph_cp(0xD6u32).unwrap_or([0u8; 5]) // ö -> Ö
+    // Non-foldable Latin-1 stays refused-or-legacy: CJK still none, plain ASCII
+    // lowercase still folds through the frozen u8 path.
+    assert uitext_glyph_cp(0x6E38u32).is_none()
+    assert uitext_glyph_cp(0x61u32).unwrap_or([0u8; 5]) == uitext_glyph('A').unwrap_or([0u8; 5])
+    // "Démarrer" measures eight cells over nine UTF-8 bytes (é is two).
+    let s = "Démarrer"
+    assert uitext_cells_span(s, 0u64, 9u64) == 8u64
+    assert uitext_width_cp(s, 1u64) == ((8u64 * (UITEXT_CELL_W + UITEXT_TRACKING)) - UITEXT_TRACKING) * 1u64
+}
+
+test "ui render cp: fr-style label paints over the baseline" {
+    let t = uit_theme()
+    let wb = uit_label_world("")
+    let fb0 = fb_new(64u64, 64u64)
+    fb_clear(mut fb0, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb0, wb, t, 2u64, false, false)
+    let base_lit = uit_lit_pixels(fb0)
+    let w = uit_label_world("Démarrer")
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb, w, t, 2u64, false, false)
+    assert uit_lit_pixels(fb) > base_lit
+}

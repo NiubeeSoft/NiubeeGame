@@ -38,20 +38,22 @@ fn ud_diff(a: niubee.runtime.Framebuffer, b: niubee.runtime.Framebuffer) -> u64 
     return n
 }
 
-/// Build the i18n table: en default + es, menu.start/menu.quit keys. The
-/// second locale is ASCII on purpose: the software bitmap font (font.blood's
-/// 5x7 glyphs) covers ASCII only and renders unknown glyphs as empty - the
-/// i18n KERNEL carries any string fine (its tests cover CJK at the data
-/// level), but a visible-label showcase must stay inside the font's coverage.
-/// CJK glyph extension is recorded as an observation, not faked here.
+/// Build the i18n table: en default + es + fr, menu.start/menu.quit keys. The
+/// fr locale carries accented uppercase labels (Démarrer/Quitter) - the Latin-1
+/// accent subset shipped in campaign-4 round 45 renders through the UI cp-aware
+/// path, so this demo is the visible proof of the whole i18n+font stack. CJK
+/// remains outside the font coverage (recorded observation, not faked here).
 fn ud_i18n() -> niubee.runtime.I18nTable {
     let t = niubee.runtime.i18n_new()
     let _a = niubee.runtime.i18n_add_locale(mut t, "en")
     let _b = niubee.runtime.i18n_add_locale(mut t, "es")
+    let _g = niubee.runtime.i18n_add_locale(mut t, "fr")
     let _c = niubee.runtime.i18n_set(mut t, "en", "menu.start", "Start")
     let _d = niubee.runtime.i18n_set(mut t, "en", "menu.quit", "Quit")
     let _e = niubee.runtime.i18n_set(mut t, "es", "menu.start", "Iniciar")
     let _f = niubee.runtime.i18n_set(mut t, "es", "menu.quit", "Salir")
+    let _h = niubee.runtime.i18n_set(mut t, "fr", "menu.start", "Démarrer")
+    let _i = niubee.runtime.i18n_set(mut t, "fr", "menu.quit", "Quitter")
     return t
 }
 
@@ -103,17 +105,32 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std
     let r1z = niubee.runtime.ui_render_draw_state(mut fb_es, world, theme, 2u64, false, false)
     let r2z = niubee.runtime.ui_render_draw_state(mut fb_es, world, theme, 3u64, false, false)
     let rok_zh = r1z && r2z
+    // French pass: accented uppercase labels exercise the R45 accent subset.
+    let fb_fr = niubee.runtime.fb_new(240u64, 120u64)
+    niubee.runtime.fb_clear(mut fb_fr, 0u8, 0u8, 0u8)
+    niubee.runtime.ui_set_label(mut world, 2u64, niubee.runtime.i18n_lookup(table, "fr", "menu.start"))
+    niubee.runtime.ui_set_label(mut world, 3u64, niubee.runtime.i18n_lookup(table, "fr", "menu.quit"))
+    niubee.runtime.ui_layout(mut world)
+    let r1f = niubee.runtime.ui_render_draw_state(mut fb_fr, world, theme, 2u64, false, false)
+    let r2f = niubee.runtime.ui_render_draw_state(mut fb_fr, world, theme, 3u64, false, false)
+    let rok_fr = r1f && r2f
     // Theme blue as 8-bit: uir_chan truncates f*255 toward zero, so
     // 0.235->59, 0.353->90, 0.549->139 exactly.
     let bg_en = ud_count_class(fb_en, 59u8, 90u8, 139u8)
     let bg_es = ud_count_class(fb_es, 59u8, 90u8, 139u8)
     let fg_en = ud_count_class(fb_en, 255u8, 255u8, 255u8)
     let fg_es = ud_count_class(fb_es, 255u8, 255u8, 255u8)
+    let bg_fr = ud_count_class(fb_fr, 59u8, 90u8, 139u8)
+    let fg_fr = ud_count_class(fb_fr, 255u8, 255u8, 255u8)
     let diff = ud_diff(fb_en, fb_es)
+    let diff_fr = ud_diff(fb_en, fb_fr)
     say("[ud] render=en bg=${bg_en} fg=${fg_en}\n")?
     say("[ud] render=es bg=${bg_es} fg=${fg_es}\n")?
+    say("[ud] render=fr bg=${bg_fr} fg=${fg_fr}\n")?
     say("[ud] locale-diff=${diff}\n")?
-    let ok = rok_en && rok_zh && bg_en > 0u64 && bg_es > 0u64 && fg_en > 0u64 && fg_es > 0u64 && diff > 0u64
+    say("[ud] locale-diff-fr=${diff_fr}\n")?
+    let ok = rok_en && rok_zh && rok_fr && bg_en > 0u64 && bg_es > 0u64 && bg_fr > 0u64
+        && fg_en > 0u64 && fg_es > 0u64 && fg_fr > 0u64 && diff > 0u64 && diff_fr > 0u64
     if !ok {
         say("[ud] FAIL checks\n")?
         return 1u8
@@ -121,8 +138,10 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std
     if bmp_dir != "" {
         let p1 = std.path.join(bmp_dir, "ui_en.bmp")
         let p2 = std.path.join(bmp_dir, "ui_es.bmp")
+        let p3 = std.path.join(bmp_dir, "ui_fr.bmp")
         std.sys.Fs.write(p1, niubee.runtime.fb_to_bmp(fb_en))?
         std.sys.Fs.write(p2, niubee.runtime.fb_to_bmp(fb_es))?
+        std.sys.Fs.write(p3, niubee.runtime.fb_to_bmp(fb_fr))?
         say("[ud] bmp=written\n")?
     }
     say("[ud] checks green\n")?
