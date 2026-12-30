@@ -42,3 +42,77 @@ test "rng: rng_f32 stays in [0, 1)" {
     assert f2 >= 0.0f32
     assert f2 < 1.0f32
 }
+// ---------------------------------------------------------------------------
+// Campaign-4 round 71: the low-bits unbiased integer helper (rng_f32's first-draw
+// top-bit mixing weakness recorded by R70 impl-prop is bypassed here).
+
+test "rng: rng_below stays in bounds and degenerates safely" {
+    let seeds = [358u64, 1319u64, 1u64, 42u64, 999983u64, 7u64]
+    let ns = [1000u64, 2u64, 1u64, 64u64, 1000000u64]
+    let si = 0u64
+    while si < seeds.len() {
+        let ni = 0u64
+        while ni < ns.len() {
+            let r = rng_new(seeds[si])
+            let k = 0u64
+            while k < 64u64 {
+                let (v, nr) = rng_below(r, ns[ni])
+                assert v < ns[ni]
+                r = nr
+                k = k + 1u64
+            }
+            ni = ni + 1u64
+        }
+        si = si + 1u64
+    }
+    // Degenerate n leaves the generator untouched.
+    let r0 = rng_new(5u64)
+    let (v0, r1) = rng_below(r0, 0u64)
+    assert v0 == 0u64 && r1.state == r0.state
+    let (v1, r2) = rng_below(r0, (1u64 << 48) + 1u64)
+    assert v1 == 0u64 && r2.state == r0.state
+    // n == 1 is always zero.
+    let r3 = rng_new(11u64)
+    let k = 0u64
+    while k < 32u64 {
+        let (v, nr) = rng_below(r3, 1u64)
+        assert v == 0u64
+        r3 = nr
+        k = k + 1u64
+    }
+}
+
+test "rng: rng_below distribution is uniform across seeds" {
+    // Mean of many draws over a mid-size range must sit near n/2; a biased
+    // first-draw extractor (the rng_f32 class of bug) would skew it low.
+    let seeds = [358u64, 1319u64, 42u64, 999983u64, 7u64, 1u64, 2024u64, 555u64]
+    let n = 1000u64
+    let si = 0u64
+    while si < seeds.len() {
+        let r = rng_new(seeds[si])
+        let sum = 0u64
+        let k = 0u64
+        while k < 2000u64 {
+            let (v, nr) = rng_below(r, n)
+            sum = sum + v
+            r = nr
+            k = k + 1u64
+        }
+        let mean = sum / 2000u64
+        let d = if mean > 500u64 { mean - 500u64 } else { 500u64 - mean }
+        assert d < 60u64
+        si = si + 1u64
+    }
+    // Double-run identity: same seed replays the same sequence.
+    let a = rng_new(777u64)
+    let b = rng_new(777u64)
+    let k = 0u64
+    while k < 64u64 {
+        let (va, na) = rng_below(a, 97u64)
+        let (vb, nb) = rng_below(b, 97u64)
+        assert va == vb
+        a = na
+        b = nb
+        k = k + 1u64
+    }
+}

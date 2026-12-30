@@ -1,0 +1,490 @@
+namespace niubee.runtime
+
+// Property-based tests for the rollback netcode kernels (campaign-4 round 71,
+// closing the R70 coverage-map gap that listed "rollback/state-sync kernels
+// (net_rollback, net_statesync)" as not yet under property coverage), following
+// the R64/R70 impl-fuzz precedent: seeded deterministic iteration over the
+// engine xorshift RNG, element-wise assertions (never folded hashes for
+// equality), fail-closed loud asserts and non-vacuity guards.
+//
+// This suite covers runtime/rollback.blood (the ring) and runtime/net_rollback.blood
+// (the prediction driver):
+//   - ring: over seeded push/evict sequences, rb_state_at/rb_input_at refuse
+//     outside the retained window and resolve INSIDE it element-wise against an
+//     independently maintained shadow of (tick, pre-state, input); eviction always
+//     drops the OLDEST frame (element-wise bookkeeping every push); capacity is
+//     never exceeded; rb_current and rb_resim cross-check against direct stepping.
+//   - driver: over a phase-structured scenario with hand-computable expectations,
+//     rbd_check's earliest mismatch tick equals the independently computed
+//     expectation, and the heal reproduces rb_resim over an independently built
+//     reference ring with the corrected history (raw field comparison); over
+//     seeded lossy delay schedules, every step converges (rbd_check is None after
+//     every rbd_step), outcome records stay shape-consistent, and the whole
+//     scenario is double-run identical.
+
+/// Element-wise RAW field equality over every simulation-relevant World lane:
+/// exact == per lane (bit-identity - never folded hashes, never the milli
+/// quantization world_state_vec applies). Same lane coverage as the lockstep prop
+/// helper: the player body (incl. the carried index and the full jump-feel
+/// counters), the global scalars, ALL platform slots and ALL entity slots (incl.
+/// per-entity animation cursors and patrol bounds). The shared anims table is
+/// caller-supplied data outside the snapshot contract and identical across paths
+/// by construction, so it stays out of scope.
+fn nrp_world_raw_eq(a: World, b: World) -> bool {
+    if a.tick != b.tick { return false }
+    if a.collected != b.collected { return false }
+    if a.ent_n != b.ent_n { return false }
+    if a.plat_n != b.plat_n { return false }
+    if a.respawn_x != b.respawn_x { return false }
+    if a.respawn_y != b.respawn_y { return false }
+    if a.player.x != b.player.x { return false }
+    if a.player.y != b.player.y { return false }
+    if a.player.vx != b.player.vx { return false }
+    if a.player.vy != b.player.vy { return false }
+    if a.player.hw != b.player.hw { return false }
+    if a.player.hh != b.player.hh { return false }
+    if a.player.on_ground != b.player.on_ground { return false }
+    if a.player.py != b.player.py { return false }
+    if a.player.coyote != b.player.coyote { return false }
+    if a.player.jbuf != b.player.jbuf { return false }
+    if a.player.cut != b.player.cut { return false }
+    if a.player.carried != b.player.carried { return false }
+    let i = 0u64
+    while i < MAX_PLATS {
+        if a.plats[i].x != b.plats[i].x { return false }
+        if a.plats[i].y != b.plats[i].y { return false }
+        if a.plats[i].w != b.plats[i].w { return false }
+        if a.plats[i].h != b.plats[i].h { return false }
+        if a.plat_vx[i] != b.plat_vx[i] { return false }
+        if a.plat_lo[i] != b.plat_lo[i] { return false }
+        if a.plat_hi[i] != b.plat_hi[i] { return false }
+        if a.plat_dx[i] != b.plat_dx[i] { return false }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < MAX_ENTS {
+        let ea = a.ents[j]
+        let eb = b.ents[j]
+        if ea.x != eb.x { return false }
+        if ea.y != eb.y { return false }
+        if ea.vx != eb.vx { return false }
+        if ea.vy != eb.vy { return false }
+        if ea.hw != eb.hw { return false }
+        if ea.hh != eb.hh { return false }
+        if ea.alive != eb.alive { return false }
+        if ea.kind != eb.kind { return false }
+        if ea.fly != eb.fly { return false }
+        if ea.chase != eb.chase { return false }
+        if ea.sleep != eb.sleep { return false }
+        if ea.anim_id != eb.anim_id { return false }
+        if ea.anim_tile != eb.anim_tile { return false }
+        if ea.anim_st.index != eb.anim_st.index { return false }
+        if ea.anim_st.t != eb.anim_st.t { return false }
+        if ea.anim_st.dir != eb.anim_st.dir { return false }
+        if ea.anim_st.done != eb.anim_st.done { return false }
+        if a.ent_lo[j] != b.ent_lo[j] { return false }
+        if a.ent_hi[j] != b.ent_hi[j] { return false }
+        if a.ent_speed[j] != b.ent_speed[j] { return false }
+        j = j + 1u64
+    }
+    return true
+}
+
+/// Element-wise Input lane equality (Input carries no Eq derive; four bool lanes).
+fn nrp_input_eq(a: Input, b: Input) -> bool {
+    return a.left == b.left && a.right == b.right && a.jump == b.jump && a.jump_held == b.jump_held
+}
+
+/// Test fixture world: ground + player + one patrolling enemy (the same shape as
+/// the fixed-example suites, so velocity lanes are live for every kernel path).
+fn nrp_world() -> World {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let _e = spawn_enemy(mut w, 300.0f32, 240.0f32, 250.0f32, 350.0f32, 70.0f32)
+    return w
+}
+
+/// Seeded input from two rng_f32 draws: the canonical 0.34/0.67/0.25 thresholds
+/// with jump_held mirroring jump (the established prop-stream idiom).
+fn nrp_seeded_input(f1: f32, f2: f32) -> Input {
+    return Input { left: f1 < 0.34f32, right: f1 >= 0.34f32 && f1 < 0.67f32, jump: f2 < 0.25f32, jump_held: f2 < 0.25f32 }
+}
+
+/// One seeded push/evict pass over the ring. An INDEPENDENT shadow of
+/// (tick, pre-state, input) is maintained beside the kernel: every push predicts
+/// the base_tick/front alignment and the oldest-frame persistence element-wise;
+/// past capacity the shadow evicts its front exactly when the kernel advances
+/// base_tick, and the dropped tick must stop resolving immediately (eviction is
+/// forward and always drops the OLDEST frame). After the sequence: out-of-window
+/// queries refuse, every in-window query resolves element-wise against the
+/// shadow, rb_current equals the shadow's live world, and rb_resim equals direct
+/// stepping of the shadow's pre-state with the corrected inputs (plus the
+/// fail-closed refusal matrix). Returns the eviction count.
+fn nrp_ring_run(seed: u64) -> u64 {
+    let w0 = nrp_world()
+    let ring = rb_new()
+    let cur = rng_new(seed * 6151u64 + 3u64)
+    // Push budget always past capacity: evictions are non-vacuous by construction.
+    let n = RB_MAX_FRAMES + 8u64 + seed % 17u64
+    // Shadow state: parallel vectors over the pushed frames (insertion order).
+    let sh_t = Vec.new<u64>()
+    let sh_w = Vec.new<World>()
+    let sh_i = Vec.new<Input>()
+    let sw = w0
+    let evictions = 0u64
+    let p = 0u64
+    while p < n {
+        let (f1, s1) = rng_f32(cur)
+        let (f2, s2) = rng_f32(s1)
+        cur = s2
+        let inp = nrp_seeded_input(f1, f2)
+        let prev_front = if sh_t.len() > 0u64 { sh_t[0] } else { 0u64 }
+        rb_push(mut ring, sw, inp.clone())
+        sh_t.push(p)
+        sh_w.push(sw)
+        sh_i.push(inp.clone())
+        // Shadow eviction mirror: residency beyond capacity drops the FRONT
+        // (mirrors rb_push's evict-before-push semantics).
+        if sh_t.len() > RB_MAX_FRAMES {
+            let nt = Vec.new<u64>()
+            let nw = Vec.new<World>()
+            let ni = Vec.new<Input>()
+            let k = 1u64
+            while k < sh_t.len() {
+                nt.push(sh_t[k])
+                nw.push(sh_w[k])
+                ni.push(sh_i[k])
+                k = k + 1u64
+            }
+            sh_t = nt
+            sh_w = nw
+            sh_i = ni
+            evictions = evictions + 1u64
+            // THE eviction property: the dropped oldest tick stops resolving.
+            assert rb_state_at(ring, prev_front).is_none()
+            assert rb_input_at(ring, prev_front).is_none()
+        }
+        // Capacity is never exceeded; the window aligns with the shadow front.
+        assert ring.frames.len() <= RB_MAX_FRAMES
+        assert ring.frames.len() == sh_t.len()
+        assert ring.base_tick == sh_t[0]
+        // Oldest-frame persistence: the front frame still resolves element-wise.
+        let front_st = rb_state_at(ring, sh_t[0])
+        assert front_st.is_some()
+        assert nrp_world_raw_eq(front_st.unwrap_or(new_world()), sh_w[0])
+        step_tick(mut sw, inp)
+        p = p + 1u64
+    }
+    // Non-vacuity: the sequence actually evicted and moved the window.
+    assert evictions > 0u64
+    assert ring.base_tick > 0u64
+    let hi = ring.base_tick + ring.frames.len()
+    // Out-of-window refusals (fail-closed): below the window, at/above the top.
+    assert rb_state_at(ring, ring.base_tick - 1u64).is_none()
+    assert rb_input_at(ring, ring.base_tick - 1u64).is_none()
+    assert rb_state_at(ring, hi).is_none()
+    assert rb_input_at(ring, hi).is_none()
+    assert rb_state_at(ring, hi + 100u64).is_none()
+    // In-window resolution: EVERY retained tick matches the shadow element-wise.
+    let q = ring.base_tick
+    while q < hi {
+        let idx = q - ring.base_tick
+        let st = rb_state_at(ring, q)
+        assert st.is_some()
+        assert nrp_world_raw_eq(st.unwrap_or(new_world()), sh_w[idx])
+        let it = rb_input_at(ring, q)
+        assert it.is_some()
+        assert nrp_input_eq(it.unwrap_or(rbp_idle()), sh_i[idx])
+        q = q + 1u64
+    }
+    // rb_current: the newest pre-state stepped with its input = the shadow's live world.
+    let curw = rb_current(ring)
+    assert curw.is_some()
+    assert nrp_world_raw_eq(curw.unwrap_or(new_world()), sw)
+    // rb_resim cross-check: a seeded window span healed with seeded corrected
+    // inputs must equal direct stepping of the shadow's pre-state at `from`.
+    let (ff, nf) = rng_f32(cur)
+    cur = nf
+    let off = (ff * 8.0f32).to_u64()
+    let from = ring.base_tick + off
+    let upto = from + 1u64 + seed % 5u64
+    let corr = Vec.new<Input>()
+    let z = 0u64
+    while z < upto - from {
+        let (fc1, sc1) = rng_f32(cur)
+        let (fc2, sc2) = rng_f32(sc1)
+        cur = sc2
+        corr.push(nrp_seeded_input(fc1, fc2))
+        z = z + 1u64
+    }
+    let healed = rb_resim(ring, from, upto, corr)
+    assert healed.is_some()
+    let fidx = from - ring.base_tick
+    let cw = sh_w[fidx]
+    let ci = 0u64
+    while ci < corr.len() {
+        step_tick(mut cw, corr[ci])
+        ci = ci + 1u64
+    }
+    assert nrp_world_raw_eq(healed.unwrap_or(new_world()), cw)
+    // Refusal matrix (fail-closed): degenerate spans and wrong lengths refuse.
+    let empty = Vec.new<Input>()
+    assert rb_resim(ring, from, from, empty).is_none()
+    assert rb_resim(ring, upto, from, empty).is_none()
+    assert rb_resim(ring, from, upto, empty).is_none()
+    let short = corr.slice(0u64, corr.len() - 1u64)
+    assert rb_resim(ring, from, upto, short).is_none()
+    // From outside the window (below): refuses even with a matching-length vector.
+    let below_from = ring.base_tick - 1u64
+    let below_upto = below_from + corr.len()
+    assert rb_resim(ring, below_from, below_upto, corr).is_none()
+    // From outside the window (above): same.
+    let above_from = hi
+    let above_upto = hi + corr.len()
+    assert rb_resim(ring, above_from, above_upto, corr).is_none()
+    return evictions
+}
+
+/// Re-prediction reference for the phase-structured scenario: under HOLD, the
+/// word of the highest delivered tick strictly below `upto` (deliveries happen in
+/// ascending tick order with unique targets, so the last delivered tick below
+/// `upto` IS the max - the knowledge model rbd_repredict implements); under IDLE,
+/// zero. Maintained independently of the driver's arrival tables.
+fn nrp_repredict_ref(delivered: Vec<bool>, words: Vec<u64>, upto: u64, policy: u64) -> u64 {
+    if policy != RB_POLICY_HOLD { return 0u64 }
+    let best = 0u64
+    let have = false
+    let i = 0u64
+    while i < upto {
+        if delivered[i] {
+            best = words[i]
+            have = true
+        }
+        i = i + 1u64
+    }
+    if !have { return 0u64 }
+    return best
+}
+
+/// Phase-structured driver scenario with hand-computable expectations:
+///   phase 1 - S steps with NO arrivals (both policies estimate idle, so every
+///     applied estimate is zero and the merged lane equals the local lane);
+///   phase 2 - a seeded delivery batch (seeded loss, words 0..15, plus one FORCED
+///     nonzero word at tick F so a correction always exists - non-vacuity by
+///     construction) lands between steps; rbd_check must report exactly the
+///     earliest delivered tick whose word differs from the applied zero estimate;
+///   phase 3 - one more step fires the heal; the outcome must name that exact
+///     origin and span, and the post-heal world must equal rb_resim over an
+///     independently built reference ring stepped with the corrected history
+///     (raw field comparison, never folded hashes).
+/// Returns the number of heals fired (always 1 - the forced word guarantees it).
+fn nrp_driver_heal_run(seed: u64) -> u64 {
+    let w0 = nrp_world()
+    let policy = if seed % 2u64 == 0u64 { RB_POLICY_IDLE } else { RB_POLICY_HOLD }
+    let delay = seed % 4u64
+    let d = rbd_make(w0, delay, policy)
+    let cur = rng_new(seed * 7919u64 + 101u64)
+    let S = 24u64
+    // Phase 1: no arrivals anywhere - estimates are zero under BOTH policies.
+    let locals = Vec.new<Input>()
+    let t = 0u64
+    while t < S {
+        let (f1, s1) = rng_f32(cur)
+        let (f2, s2) = rng_f32(s1)
+        cur = s2
+        let inp = nrp_seeded_input(f1, f2)
+        let out = rbd_step(mut d, inp.clone())
+        assert !out.rolled
+        locals.push(inp)
+        t = t + 1u64
+    }
+    assert rbd_check(d).is_none()
+    // The applied table holds zero for the whole window (phase-1 invariant).
+    let ap0 = rbd_applied(d, 0u64)
+    assert ap0.is_some() && ap0.unwrap_or(99u64) == 0u64
+    // Phase 2: seeded delivery batch over ticks [1, S); tick F is FORCED with a
+    // nonzero word so the earliest-mismatch expectation always exists.
+    let delivered = Vec.filled<bool>(S + 1u64, false)
+    let words = Vec.filled<u64>(S + 1u64, 0u64)
+    let F = 1u64 + seed % 5u64
+    delivered[F] = true
+    words[F] = 1u64 + seed % 15u64
+    let _pF = rbd_arrive(mut d, F, words[F])
+    let s = 1u64
+    while s < S {
+        let (fd, nd) = rng_next(cur)
+        let (fw, nw) = rng_next(nd)
+        cur = nw
+        if s != F && fd % 10u64 < 7u64 {
+            delivered[s] = true
+            words[s] = fw % 16u64
+            let _p = rbd_arrive(mut d, s, words[s])
+        }
+        s = s + 1u64
+    }
+    // Independent expectation: the earliest delivered tick whose word differs
+    // from the applied zero estimate (ascending scan; tick F guarantees a hit,
+    // so the sentinel can never survive - asserted below via the Some check).
+    let mut_eb = S + 1u64
+    let s3 = 0u64
+    while s3 < S {
+        if delivered[s3] && words[s3] != 0u64 {
+            mut_eb = s3
+            break
+        }
+        s3 = s3 + 1u64
+    }
+    assert mut_eb <= F
+    let chk = rbd_check(d)
+    assert chk.is_some()
+    assert chk.unwrap_or(99u64) == mut_eb
+    // Phase 3: one more step fires the heal from exactly the expected origin.
+    let (f1, s1) = rng_f32(cur)
+    let (f2, s2b) = rng_f32(s1)
+    cur = s2b
+    let lS = nrp_seeded_input(f1, f2)
+    let out = rbd_step(mut d, lS.clone())
+    assert out.rolled
+    assert out.tick == S
+    assert out.from_tick == mut_eb
+    assert out.resimmed == (S + 1u64) - mut_eb
+    // Heal correctness: rb_resim over an independently built reference ring.
+    // The reference ring holds the ORIGINAL pre-states (no heal touched them
+    // before this first one); the corrected vector carries the real word where
+    // delivered and the re-prediction otherwise, OR-merged with the local lane.
+    let rr = rb_new()
+    let rw = w0
+    let i = 0u64
+    while i <= S {
+        let inp = if i < S { locals[i].clone() } else { lS.clone() }
+        rb_push(mut rr, rw, inp)
+        step_tick(mut rw, inp)
+        i = i + 1u64
+    }
+    let corr = Vec.new<Input>()
+    let c = mut_eb
+    while c <= S {
+        let loc = if c < S { locals[c].clone() } else { lS.clone() }
+        let rw_word = if delivered[c] { words[c] } else { nrp_repredict_ref(delivered, words, c, policy) }
+        let m = rbd_merge(rbd_word(loc), rw_word)
+        corr.push(rbd_input(m))
+        c = c + 1u64
+    }
+    let healed = rb_resim(rr, mut_eb, S + 1u64, corr)
+    assert healed.is_some()
+    assert nrp_world_raw_eq(healed.unwrap_or(new_world()), rbd_world(d))
+    // Post-heal convergence + the applied-table pin at the origin: the heal
+    // rewrote the origin's estimate to the real word that triggered it.
+    assert rbd_check(d).is_none()
+    let apa = rbd_applied(d, mut_eb)
+    assert apa.is_some() && apa.unwrap_or(99u64) == words[mut_eb]
+    return 1u64
+}
+
+/// Continued-operation driver scenario over a seeded lossy fixed-delay channel:
+/// the word for tick u arrives at the top of iteration u + delay + 1 (one to
+/// three ticks late), with seeded per-tick loss; tick 0 is always delivered with
+/// a nonzero cycling word so the first correction is guaranteed (non-vacuity by
+/// construction). Invariants pinned every step: post-step convergence (rbd_check
+/// is None immediately after every rbd_step - the heal leaves no detectable
+/// mismatch), outcome-record shape (rolled implies an origin inside the window
+/// and resimmed spans exactly origin..live-tick), and window-aligned applied
+/// probes. Returns (final world, final tick, rolls).
+fn nrp_driver_loss_run(seed: u64) -> (World, u64, u64) {
+    let w0 = nrp_world()
+    let policy = if seed % 3u64 == 0u64 { RB_POLICY_IDLE } else { RB_POLICY_HOLD }
+    let delay = 1u64 + seed % 3u64
+    let d = rbd_make(w0, delay, policy)
+    let cur = rng_new(seed * 104729u64 + 7u64)
+    let T = 80u64
+    // Pre-generate the remote-word schedule: cycling nonzero words 1..15.
+    let words = Vec.filled<u64>(T, 0u64)
+    let loss = Vec.filled<bool>(T, false)
+    let u = 0u64
+    while u < T {
+        let (v, nx) = rng_next(cur)
+        let (fl, nl) = rng_next(nx)
+        cur = nl
+        words[u] = 1u64 + v % 15u64
+        // ~20% loss, except tick 0 which is forced delivered.
+        loss[u] = u > 0u64 && fl % 5u64 == 0u64
+        u = u + 1u64
+    }
+    let rolls = 0u64
+    let t = 0u64
+    while t < T {
+        // Channel: deliver the word for tick t - delay - 1 (if it exists and
+        // survived the seeded loss).
+        if t >= delay + 1u64 {
+            let ut = t - delay - 1u64
+            if !loss[ut] {
+                let _prev = rbd_arrive(mut d, ut, words[ut])
+            }
+        }
+        let (f1, s1) = rng_f32(cur)
+        let (f2, s2) = rng_f32(s1)
+        cur = s2
+        let inp = nrp_seeded_input(f1, f2)
+        let out = rbd_step(mut d, inp)
+        // Post-step convergence: the heal (when it fired) left no detectable
+        // mismatch anywhere in the window.
+        assert rbd_check(d).is_none()
+        // Outcome shape.
+        if out.rolled {
+            assert out.from_tick <= out.tick
+            assert out.resimmed == (out.tick + 1u64) - out.from_tick
+            rolls = rolls + 1u64
+        } else {
+            assert out.resimmed == 0u64
+            assert out.from_tick == 0u64
+        }
+        // Window-aligned applied probes: the previous tick resolves, the live
+        // tick (past the end) refuses.
+        assert rbd_applied(d, t).is_some()
+        assert rbd_applied(d, t + 1u64).is_none()
+        t = t + 1u64
+    }
+    assert rbd_tick(d) == T
+    // Non-vacuity: the forced tick-0 correction guarantees at least one heal.
+    assert rolls > 0u64
+    return (rbd_world(d), rbd_tick(d), rolls)
+}
+
+test "prop: rollback ring window and eviction invariants hold under seeded push sequences" {
+    // nrp_ring_run asserts capacity, oldest-drop eviction, out-of-window refusal,
+    // in-window element-wise resolution, rb_current and rb_resim agreement for
+    // every seed; several seeds exercise varied eviction depths (72..88 pushes
+    // over a 64-frame window). Any violation traps at the exact tick/frame.
+    let e1 = nrp_ring_run(11u64)
+    assert e1 > 0u64
+    let e2 = nrp_ring_run(4242u64)
+    assert e2 > 0u64
+    let e3 = nrp_ring_run(999983u64)
+    assert e3 > 0u64
+}
+
+test "prop: rollback driver detects the earliest mismatched tick and heals bit-exactly" {
+    // nrp_driver_heal_run pins the hand-computed earliest-mismatch expectation
+    // and the rb_resim heal reference for every seed; both policies are covered
+    // (seed parity) and the forced nonzero word guarantees a correction per seed
+    // (non-vacuity by construction, not by luck).
+    let h1 = nrp_driver_heal_run(11u64)
+    let h2 = nrp_driver_heal_run(4242u64)
+    let h3 = nrp_driver_heal_run(999983u64)
+    assert h1 == 1u64 && h2 == 1u64 && h3 == 1u64
+}
+
+test "prop: rollback driver converges after every step and is double-run identical under lossy schedules" {
+    // nrp_driver_loss_run pins per-step convergence, outcome shape and window
+    // alignment for every seed; running the whole scenario twice per seed must
+    // rebuild the identical final world element-wise (double-run identity).
+    let (wa, ta, ra) = nrp_driver_loss_run(5u64)
+    let (wb, tb, rb2) = nrp_driver_loss_run(5u64)
+    assert ta == tb && ra == rb2
+    assert nrp_world_raw_eq(wa, wb)
+    let (wc, tc, rc) = nrp_driver_loss_run(777u64)
+    let (wd, td, rd) = nrp_driver_loss_run(777u64)
+    assert tc == td && rc == rd
+    assert nrp_world_raw_eq(wc, wd)
+}

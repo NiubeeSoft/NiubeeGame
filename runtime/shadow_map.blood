@@ -30,13 +30,26 @@ namespace niubee.runtime
 // projection*view*model matrix" note (sw3d.blood:42-43) read in reverse: here
 // the model lives in the mesh, so interpolated positions come out correct.
 //
-// v1 limitations (documented, deliberate): binary occlusion (no PCF soft
-// edges - a multi-tap filter is the natural R2); affine interpolation (same
-// limitation class as sw3d.blood:11-14); orthographic lights are the natural
-// fit (mat4_ortho) though perspective light projections work too. This module
-// is unrelated to the 2D ShadowSpan ground-line caster (render_comp.blood:666-
-// 688) and the packed-u64 scale_color dimming utility (engine_extras.blood:
-// 3825-3838): those are 2D/UI color helpers, this is the 3D render lane.
+// v1 limitations (documented, deliberate): binary occlusion in shadow_sample
+// and affine interpolation in shadow_positions (same limitation class as
+// sw3d.blood:11-14); orthographic lights are the natural fit (mat4_ortho)
+// though perspective light projections work too. This module is unrelated to
+// the 2D ShadowSpan ground-line caster (render_comp.blood:666-688) and the
+// packed-u64 scale_color dimming utility (engine_extras.blood: 3825-3838):
+// those are 2D/UI color helpers, this is the 3D render lane.
+//
+// R2 additions (campaign 4 round 71, strictly ADDITIVE - every v1 function
+// above keeps its pinned semantics untouched):
+//   5. shadow_sample_pcf      - percentage-closer filtering: average occlusion
+//      over a (2*radius+1)^2 texel neighborhood with edge-clamped taps;
+//      radius 0 degenerates to shadow_sample EXACTLY (element-wise pin).
+//   6. shadow_positions_persp - perspective-CORRECT world positions: w-weighted
+//      (homogeneous divide) interpolation instead of screen-space affine,
+//      fixing the affine-interp skew under perspective projection.
+//   7. shadow_apply_pcf       - shadow_apply's composite driven by PCF
+//      occlusion; same occ == 1 never-touches-pixels and alpha-preserving
+//      invariants, new signature (shadow_apply itself is unchanged).
+// All three stay pure f32, insertion-order iteration, no clock => wasip1-safe.
 
 /// Light-space depth texture: resolution plus row-major NDC z in the sw3d
 /// convention ([-1, 1], 1.0 = untouched/far, smaller = nearer). Built by
@@ -261,6 +274,232 @@ pub fn shadow_apply(mut fb: Framebuffer, pos: Vec<f32>, drawn: Vec<u8>, sm: Shad
         if drawn[di] != 0u8 {
             let world = v3(pos[di * 3u64], pos[di * 3u64 + 1u64], pos[di * 3u64 + 2u64])
             let occ = shadow_sample(sm, world, light_vp, bias)
+            if occ < 1.0f32 {
+                let k = num_lerp(1.0f32, occ, strength)
+                let pi = di * 4u64
+                fb.px[pi] = shad_byte(fb.px[pi].to_f32() * k)
+                fb.px[pi + 1u64] = shad_byte(fb.px[pi + 1u64].to_f32() * k)
+                fb.px[pi + 2u64] = shad_byte(fb.px[pi + 2u64].to_f32() * k)
+                changed = changed + 1u64
+            }
+        }
+        di = di + 1u64
+    }
+    return changed
+}
+
+/// Percentage-closer filtering (R2): average the binary occlusion test over a
+/// (2*radius+1)^2 texel neighborhood centered on the projected point, so a
+/// hard shadow edge softens into a penumbra (the classic PCF move; the v1
+/// single-tap shadow_sample stays available for parity). Projection, guards
+/// and the per-tap comparison are EXACTLY shadow_sample's (same refusal forms
+/// => 1.0, same strict `nz - bias > stored` occludes rule, empty texels never
+/// occlude), so radius 0 degenerates to a single tap at the clamped center
+/// texel and is BIT-IDENTICAL to shadow_sample (pinned element-wise, refusal
+/// cases included). Tap coordinates clamp independently at every map edge
+/// (edge-repeat clamping, keeping all (2r+1)^2 taps); TAP ORDER IS FIXED for
+/// determinism: row-major insertion order - dy ascending (top to bottom in
+/// the y-down texel space) outer, dx ascending (left to right) inner, each
+/// tap contributing exactly one f32 summand in that order. Radius saturates
+/// at max(w, h): any larger radius behaves identically to max(w, h) (the
+/// neighborhood already covers the whole map), which also bounds the tap loop
+/// against u64 overflow. Pure f32 accumulation, no clock => wasip1-safe.
+pub fn shadow_sample_pcf(sm: ShadowMap, world_pos: Vec3, light_vp: Mat4, bias: f32, radius: u64) -> f32 {
+    if sm.w == 0u64 || sm.h == 0u64 { return 1.0f32 }
+    if sm.depth.len() != sm.w * sm.h { return 1.0f32 }
+    let cw = light_vp.m[3] * world_pos.x + light_vp.m[7] * world_pos.y + light_vp.m[11] * world_pos.z + light_vp.m[15]
+    if cw <= 0.0f32 || cw >= 1.0e30f32 { return 1.0f32 }
+    let iw = 1.0f32 / cw
+    let nx = (light_vp.m[0] * world_pos.x + light_vp.m[4] * world_pos.y + light_vp.m[8] * world_pos.z + light_vp.m[12]) * iw
+    let ny = (light_vp.m[1] * world_pos.x + light_vp.m[5] * world_pos.y + light_vp.m[9] * world_pos.z + light_vp.m[13]) * iw
+    let nz = (light_vp.m[2] * world_pos.x + light_vp.m[6] * world_pos.y + light_vp.m[10] * world_pos.z + light_vp.m[14]) * iw
+    if nx < -1.0f32 || nx > 1.0f32 || ny < -1.0f32 || ny > 1.0f32 { return 1.0f32 }
+    let tx = ((nx * 0.5f32 + 0.5f32) * sm.w.to_f32()).to_u64()
+    let ty = ((0.5f32 - ny * 0.5f32) * sm.h.to_f32()).to_u64()
+    let tcx = if tx >= sm.w { sm.w - 1u64 } else { tx }
+    let tcy = if ty >= sm.h { sm.h - 1u64 } else { ty }
+    let cap = if sm.w > sm.h { sm.w } else { sm.h }
+    let r = if radius > cap { cap } else { radius }
+    let n = 2u64 * r + 1u64
+    let acc = 0.0f32
+    let dy = 0u64
+    while dy < n {
+        // True tap row = tcy + dy - r; the guarded subtraction keeps every
+        // intermediate non-negative (tyu < r <=> the true coordinate is < 0,
+        // which clamps to the first row), then the high edge clamps.
+        let tyu = tcy + dy
+        let tyy = if tyu >= r { tyu - r } else { 0u64 }
+        let tyy = if tyy >= sm.h { sm.h - 1u64 } else { tyy }
+        let dx = 0u64
+        while dx < n {
+            let txu = tcx + dx
+            let txx = if txu >= r { txu - r } else { 0u64 }
+            let txx = if txx >= sm.w { sm.w - 1u64 } else { txx }
+            let stored = sm.depth[tyy * sm.w + txx]
+            if stored >= 1.0f32 {
+                acc = acc + 1.0f32
+            } else {
+                if nz - bias <= stored { acc = acc + 1.0f32 }
+            }
+            dx = dx + 1u64
+        }
+        dy = dy + 1u64
+    }
+    let cnt = n.to_f32() * n.to_f32()
+    return acc / cnt
+}
+
+/// Camera-POV world-position pass, PERSPECTIVE-CORRECT variant (R2): mirrors
+/// shadow_positions' rasterizer shape verbatim (edge functions, bbox clamp,
+/// inside test, affine NDC-z depth test - the frontmost-surface selection is
+/// IDENTICAL to shadow_positions, so the drawn masks agree) but interpolates
+/// the recorded world position with the homogeneous divide instead of screen-
+/// space affine interpolation. THE DIFFERENCE (documented, pinned): affine
+/// interpolation treats a world coordinate as linear across the triangle in
+/// SCREEN space, which is only exact when the clip w is constant across it
+/// (orthographic projection); under perspective w varies nonlinearly, so the
+/// affine result skews toward the near/far vertices (the classic affine-texture-
+/// mapping artifact class, sw3d.blood:11-14). The correct form interpolates
+/// (world * pw) and pw = 1/clip_w affinely and divides: world = SUM(lam_i *
+/// W_i * pw_i) / SUM(lam_i * pw_i). That construction has the defining
+/// reprojection property (pinned in tests): the recovered point reprojects
+/// through cam_vp EXACTLY onto the pixel center's NDC xy, because the clip
+/// coordinates of the recovered point are (pixel NDC xy) / den and 1 / den,
+/// and the w-divide cancels den. Per-vertex clip w uses mat4_xform_ndc's
+/// guard (math3d.blood:205): degenerate cw (<= 0 or >= 1e30) falls back to an
+/// affine weight of 1.0, mirroring that function's identity passthrough, so
+/// such vertices contribute as if orthographic instead of exploding. den is
+/// strictly positive (pw > 0 always; inside-triangle barycentrics are >= 0
+/// and sum to 1), so the division never traps. Refusal forms match
+/// shadow_positions: w == 0 or h == 0 yields empty buffers; out-of-range
+/// vertex indices skip their triangle. Pure f32, fixed expression order =>
+/// wasip1-safe.
+pub fn shadow_positions_persp(meshes: [Mesh], mesh_n: u64, cam_vp: Mat4, w: u64, h: u64) -> (Vec<f32>, Vec<u8>) {
+    let pos = Vec.filled<f32>(w * h * 3u64, 0.0f32)
+    let drawn = Vec.filled<u8>(w * h, 0u8)
+    if w == 0u64 || h == 0u64 { return (pos, drawn) }
+    let depth = Vec.filled<f32>(w * h, 1.0f32)
+    let i = 0u64
+    while i < mesh_n {
+        let m = meshes[i]
+        let n = m.vert_n
+        // Transform every vertex once: screen xy (pixels, y down) + ndc z +
+        // world position + perspective weight pw = 1 / clip_w (guarded).
+        let sx = Vec.new<f32>()
+        let sy = Vec.new<f32>()
+        let sz = Vec.new<f32>()
+        let wx = Vec.new<f32>()
+        let wy = Vec.new<f32>()
+        let wz = Vec.new<f32>()
+        let pw = Vec.new<f32>()
+        let k = 0u64
+        while k < n {
+            let vt = m.verts[k]
+            let p = mat4_xform_ndc(cam_vp, vt.pos)
+            sx.push((p.x * 0.5f32 + 0.5f32) * w.to_f32())
+            sy.push((0.5f32 - p.y * 0.5f32) * h.to_f32())
+            sz.push(p.z)
+            wx.push(vt.pos.x)
+            wy.push(vt.pos.y)
+            wz.push(vt.pos.z)
+            let cw = cam_vp.m[3] * vt.pos.x + cam_vp.m[7] * vt.pos.y + cam_vp.m[11] * vt.pos.z + cam_vp.m[15]
+            pw.push(if cw <= 0.0f32 || cw >= 1.0e30f32 { 1.0f32 } else { 1.0f32 / cw })
+            k = k + 1u64
+        }
+        let t = 0u64
+        while t + 3u64 <= m.idx_n {
+            let i0 = m.idx[t].to_u64()
+            let i1 = m.idx[t + 1u64].to_u64()
+            let i2 = m.idx[t + 2u64].to_u64()
+            if i0 >= n || i1 >= n || i2 >= n {
+                t = t + 3u64
+                continue
+            }
+            let ax = sx[i0]
+            let ay = sy[i0]
+            let bx = sx[i1]
+            let by = sy[i1]
+            let cx = sx[i2]
+            let cy = sy[i2]
+            let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+            // Bounding box clamped to the framebuffer (one-pixel margin),
+            // verbatim shadow_positions/sw3d shape.
+            let minx = if ax < bx { if ax < cx { ax } else { cx } } else { if bx < cx { bx } else { cx } }
+            let maxx = if ax > bx { if ax > cx { ax } else { cx } } else { if bx > cx { bx } else { cx } }
+            let miny = if ay < by { if ay < cy { ay } else { cy } } else { if by < cy { by } else { cy } }
+            let maxy = if ay > by { if ay > cy { ay } else { cy } } else { if by > cy { by } else { cy } }
+            let x0 = if minx < 0.0f32 { 0u64 } else { minx.to_u64() }
+            let y0 = if miny < 0.0f32 { 0u64 } else { miny.to_u64() }
+            let x1f = maxx + 1.0f32
+            let y1f = maxy + 1.0f32
+            let x1 = if x1f > w.to_f32() { w } else { x1f.to_u64() }
+            let y1 = if y1f > h.to_f32() { h } else { y1f.to_u64() }
+            let py = y0
+            while py < y1 {
+                let pxx = x0
+                while pxx < x1 {
+                    let fx = pxx.to_f32() + 0.5f32
+                    let fy = py.to_f32() + 0.5f32
+                    let d0 = (bx - ax) * (fy - ay) - (by - ay) * (fx - ax)
+                    let d1 = (cx - bx) * (fy - by) - (cy - by) * (fx - bx)
+                    let d2 = (ax - cx) * (fy - cy) - (ay - cy) * (fx - cx)
+                    let inside = (d0 >= 0.0f32 && d1 >= 0.0f32 && d2 >= 0.0f32) || (d0 <= 0.0f32 && d1 <= 0.0f32 && d2 <= 0.0f32)
+                    if inside {
+                        let inv = 1.0f32 / area
+                        // Same barycentric mapping as shadow_positions/sw3d.
+                        let wa = d1 * inv
+                        let wb = d2 * inv
+                        let wc = d0 * inv
+                        // Depth test stays AFFINE (identical to shadow_positions
+                        // and sw3d): only the recorded attribute changes, so the
+                        // frontmost selection and drawn mask are untouched.
+                        let z = wa * sz[i0] + wb * sz[i1] + wc * sz[i2]
+                        let di = py * w + pxx
+                        if z < depth[di] {
+                            depth[di] = z
+                            // Perspective-correct world position: interpolate
+                            // (world * pw) and pw affinely, then divide by the
+                            // homogeneous denominator (den > 0 guaranteed).
+                            let den = wa * pw[i0] + wb * pw[i1] + wc * pw[i2]
+                            pos[di * 3u64] = (wa * wx[i0] * pw[i0] + wb * wx[i1] * pw[i1] + wc * wx[i2] * pw[i2]) / den
+                            pos[di * 3u64 + 1u64] = (wa * wy[i0] * pw[i0] + wb * wy[i1] * pw[i1] + wc * wy[i2] * pw[i2]) / den
+                            pos[di * 3u64 + 2u64] = (wa * wz[i0] * pw[i0] + wb * wz[i1] * pw[i1] + wc * wz[i2] * pw[i2]) / den
+                            drawn[di] = 1u8
+                        }
+                    }
+                    pxx = pxx + 1u64
+                }
+                py = py + 1u64
+            }
+            t = t + 3u64
+        }
+        i = i + 1u64
+    }
+    return (pos, drawn)
+}
+
+/// Composite pass, PCF variant (R2): byte-for-byte shadow_apply's structure -
+/// same guards (strength <= 0, empty framebuffer, shape mismatch => 0, buffer
+/// untouched), same per-pixel mask gate, same read-modify-write RGB multiply
+/// with k = num_lerp(1, occ, strength) - except the occlusion factor comes
+/// from shadow_sample_pcf instead of shadow_sample. Invariants carried over
+/// verbatim: occ == 1 NEVER touches a pixel (lit pixels stay byte-identical),
+/// alpha is preserved exactly (direct px writes, not fb_set_pixel's forced
+/// 255). Returns the number of occluded (occ < 1) pixels processed. With
+/// radius 0 this is bit-identical to shadow_apply on the same inputs (pinned).
+/// New signature only - shadow_apply itself is unchanged. Pure f32, insertion-
+/// order loop, no clock => wasip1-safe.
+pub fn shadow_apply_pcf(mut fb: Framebuffer, pos: Vec<f32>, drawn: Vec<u8>, sm: ShadowMap, light_vp: Mat4, bias: f32, radius: u64, strength: f32) -> u64 {
+    if strength <= 0.0f32 { return 0u64 }
+    if fb.w == 0u64 || fb.h == 0u64 { return 0u64 }
+    if pos.len() != fb.w * fb.h * 3u64 || drawn.len() != fb.w * fb.h { return 0u64 }
+    let changed = 0u64
+    let total = fb.w * fb.h
+    let di = 0u64
+    while di < total {
+        if drawn[di] != 0u8 {
+            let world = v3(pos[di * 3u64], pos[di * 3u64 + 1u64], pos[di * 3u64 + 2u64])
+            let occ = shadow_sample_pcf(sm, world, light_vp, bias, radius)
             if occ < 1.0f32 {
                 let k = num_lerp(1.0f32, occ, strength)
                 let pi = di * 4u64

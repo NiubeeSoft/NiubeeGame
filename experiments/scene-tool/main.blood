@@ -11,6 +11,8 @@ namespace scene.tool
 //   scene-tool <file> validate
 //   scene-tool <file> setprop <node_idx> <key> <value>
 //   scene-tool <file> addnode <name> <parent_name|_-> <px> <py> <pz>
+//   scene-tool <file> dump
+//   scene-tool <file> diff <other_file>
 
 /// One-line-per-diagnostic report; empty document reports clean.
 pub fn st_report(d: niubee.runtime.SceneDoc) -> str {
@@ -78,6 +80,57 @@ fn st_tokenize(line: str) -> Vec<str> {
     return out
 }
 
+/// Owner label for a property record: the owning node's name when the index
+/// resolves, else "#<idx>" so diff stays total on dangling property refs
+/// (si_validate reports those separately).
+fn st_prop_label(d: niubee.runtime.SceneDoc, node_idx: u64) -> str {
+    if node_idx < d.nodes.len() { return d.nodes[node_idx].name.clone() }
+    let s = "#"
+    std.text.push_u64(mut s, node_idx)
+    return s
+}
+
+/// First node index whose name matches; None when absent. Node names are the
+/// cross-document identity (parent references are names too).
+fn st_find_node(d: niubee.runtime.SceneDoc, name: str) -> Option<u64> {
+    let i = 0u64
+    while i < d.nodes.len() {
+        if d.nodes[i].name == name { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Property lookup by owner label + key across a document's flat prop list.
+fn st_lookup_prop(d: niubee.runtime.SceneDoc, owner: str, key: str) -> Option<f32> {
+    let i = 0u64
+    while i < d.props.len() {
+        if st_prop_label(d, d.props[i].node) == owner && d.props[i].key == key { return .Some(d.props[i].value) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Compare two matched nodes (same name) component field by component field;
+/// pushes one "changed" line per differing field and returns the line count.
+fn st_diff_node(mut out: str, na: niubee.runtime.SiNode, nb: niubee.runtime.SiNode) -> u64 {
+    let n = 0u64
+    if na.parent != nb.parent { out.push("changed node=${na.name} key=parent old=${na.parent} new=${nb.parent}\n"); n = n + 1u64 }
+    if na.px != nb.px { out.push("changed node=${na.name} key=px old=${na.px} new=${nb.px}\n"); n = n + 1u64 }
+    if na.py != nb.py { out.push("changed node=${na.name} key=py old=${na.py} new=${nb.py}\n"); n = n + 1u64 }
+    if na.pz != nb.pz { out.push("changed node=${na.name} key=pz old=${na.pz} new=${nb.pz}\n"); n = n + 1u64 }
+    if na.qx != nb.qx { out.push("changed node=${na.name} key=qx old=${na.qx} new=${nb.qx}\n"); n = n + 1u64 }
+    if na.qy != nb.qy { out.push("changed node=${na.name} key=qy old=${na.qy} new=${nb.qy}\n"); n = n + 1u64 }
+    if na.qz != nb.qz { out.push("changed node=${na.name} key=qz old=${na.qz} new=${nb.qz}\n"); n = n + 1u64 }
+    if na.qw != nb.qw { out.push("changed node=${na.name} key=qw old=${na.qw} new=${nb.qw}\n"); n = n + 1u64 }
+    if na.has_body != nb.has_body { out.push("changed node=${na.name} key=has_body old=${na.has_body} new=${nb.has_body}\n"); n = n + 1u64 }
+    if na.body_half != nb.body_half { out.push("changed node=${na.name} key=body_half old=${na.body_half} new=${nb.body_half}\n"); n = n + 1u64 }
+    if na.body_grav != nb.body_grav { out.push("changed node=${na.name} key=body_grav old=${na.body_grav} new=${nb.body_grav}\n"); n = n + 1u64 }
+    if na.body_trigger != nb.body_trigger { out.push("changed node=${na.name} key=body_trigger old=${na.body_trigger} new=${nb.body_trigger}\n"); n = n + 1u64 }
+    if na.lc_flags != nb.lc_flags { out.push("changed node=${na.name} key=lc_flags old=${na.lc_flags} new=${nb.lc_flags}\n"); n = n + 1u64 }
+    if na.mesh != nb.mesh { out.push("changed node=${na.name} key=mesh old=${na.mesh} new=${nb.mesh}\n"); n = n + 1u64 }
+    return n
+}
 
 /// Execute one editor command against the document and journal. `off` shifts
 /// the argument window (batch tokens start at 0; main's argv at 1). Returns
@@ -709,6 +762,114 @@ fn st_run_cmd(path: str, jpath: str, mut d: niubee.runtime.SceneDoc, mut st: niu
         if v is .Some(x) { say("${x}\n")? } else { say("none\n")? }
         return 0u8
     }
+    // Fully resolved node tree dump (campaign-4 round 71): one line per node
+    // in insertion order (record order - the same order si_validate/render
+    // walk), every component field plus all inspector properties inline
+    // (k=v pairs, comma separated, insertion order; "none" when empty). Root
+    // parent prints as "-". Trailing summary carries the totals.
+    if cmd == "dump" {
+        let out = ""
+        let i = 0u64
+        while i < d.nodes.len() {
+            let n = d.nodes[i]
+            let plabel = if n.parent == "" { "-" } else { n.parent }
+            let plist = ""
+            let pi = 0u64
+            while pi < d.props.len() {
+                if d.props[pi].node == i {
+                    if plist.len() > 0u64 { plist.push(",") }
+                    plist.push(d.props[pi].key)
+                    plist.push("=")
+                    plist.push("${d.props[pi].value}")
+                }
+                pi = pi + 1u64
+            }
+            let plbl2 = if plist.len() == 0u64 { "none" } else { plist }
+            out.push("node ${i} name=${n.name} parent=${plabel} pos=(${n.px},${n.py},${n.pz}) rot=(${n.qx},${n.qy},${n.qz},${n.qw}) mesh=${n.mesh} body=${n.has_body} half=${n.body_half} grav=${n.body_grav} trig=${n.body_trigger} lc=${n.lc_flags} props=${plbl2}\n")
+            i = i + 1u64
+        }
+        out.push("dump: nodes=${d.nodes.len()} props=${d.props.len()}\n")
+        say(out)?
+        return 0u8
+    }
+    // Property-level diff between two scene files (campaign-4 round 71):
+    // nodes match by name; every component field and every inspector property
+    // compares by value. One line per difference, then a summary; exit 1 when
+    // any difference exists (validate's convention), 0 when identical. The
+    // second file loads through the same migration path as the primary one;
+    // a missing file fails IoError and malformed JSON reports the loader's
+    // standard error, exactly like main()'s primary-file handling.
+    if cmd == "diff" {
+        if args.len() < 2u64 + off { say("usage: diff <file>\n")?; return 1u8 }
+        let btext = std.sys.Fs.read_text(args[1 + off])?
+        let b_opt = niubee.runtime.si_load_migrated(btext)
+        if b_opt is .None { say("error: unparseable scene document\n")?; return 1u8 }
+        let db = niubee.runtime.si_doc_new()
+        if b_opt is .Some(v) { db = v }
+        let out = ""
+        let ndiff = 0u64
+        // Pass 1: nodes of this file - removed or changed against the other.
+        let i = 0u64
+        while i < d.nodes.len() {
+            let na = d.nodes[i]
+            let hit = st_find_node(db, na.name)
+            if hit is .Some(j) {
+                let nb = db.nodes[j]
+                ndiff = ndiff + st_diff_node(mut out, na, nb)
+            } else {
+                out.push("removed node=${na.name}\n")
+                ndiff = ndiff + 1u64
+            }
+            i = i + 1u64
+        }
+        // Pass 2: nodes only in the other file - added.
+        let k = 0u64
+        while k < db.nodes.len() {
+            let nb = db.nodes[k]
+            let hit = st_find_node(d, nb.name)
+            if hit is .None {
+                out.push("added node=${nb.name}\n")
+                ndiff = ndiff + 1u64
+            }
+            k = k + 1u64
+        }
+        // Pass 3: properties of this file - changed or missing in the other.
+        let pi = 0u64
+        while pi < d.props.len() {
+            let pa = d.props[pi]
+            let owner = st_prop_label(d, pa.node)
+            let bv = st_lookup_prop(db, owner, pa.key)
+            if bv is .Some(v) {
+                if v != pa.value {
+                    out.push("changed node=${owner} key=${pa.key} old=${pa.value} new=${v}\n")
+                    ndiff = ndiff + 1u64
+                }
+            } else {
+                out.push("changed node=${owner} key=${pa.key} old=${pa.value} new=none\n")
+                ndiff = ndiff + 1u64
+            }
+            pi = pi + 1u64
+        }
+        // Pass 4: properties only in the other file - added (none -> value).
+        let qi = 0u64
+        while qi < db.props.len() {
+            let pb = db.props[qi]
+            let owner = st_prop_label(db, pb.node)
+            let av = st_lookup_prop(d, owner, pb.key)
+            if av is .None {
+                out.push("changed node=${owner} key=${pb.key} old=none new=${pb.value}\n")
+                ndiff = ndiff + 1u64
+            }
+            qi = qi + 1u64
+        }
+        if ndiff == 0u64 {
+            say("diff: identical\n")?
+            return 0u8
+        }
+        say(out)?
+        say("diff: ${ndiff} differences\n")?
+        return 1u8
+    }
     if cmd == "undo" || cmd == "redo" {
         let ok = if cmd == "undo" { niubee.runtime.ud_undo(mut st, mut d) } else { niubee.runtime.ud_redo(mut st, mut d) }
         if !ok { say("error: nothing to ${cmd}\n")?; return 1u8 }
@@ -745,7 +906,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std
     // std.os.args() excludes argv[0]: args[0] is the scene file.
     let args = std.os.args()
     if args.len() < 2u64 {
-        say("usage: scene-tool <file> info|validate|setprop|addnode ...\n")?
+        say("usage: scene-tool <file> info|validate|setprop|addnode ...\n")? dump|diff
         return 1u8
     }
     let path = args[0]

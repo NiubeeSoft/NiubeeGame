@@ -31,6 +31,37 @@ pub fn rng_next(r: Rng) -> (u64, Rng) {
     (x3, Rng { state: x3 })
 }
 
+/// Unbiased uniform integer in [0, n) from the LOW bits (campaign-4 round 71):
+/// rng_f32's top-24-bit extraction mixes weakly on the FIRST xorshift output
+/// (R70 impl-prop finding: rng_f32(rng_new(358)) == 0.0 and rng_new(1319) yields
+/// ~6e-8), so consumers deriving small integer ranges from rng_f32 see skewed
+/// distributions. This helper draws two words, combines their low 24 bits into a
+/// 48-bit space and rejects until below n, keeping the result uniform for any
+/// n in [1, 2^48]. Degenerate n (0, or above 2^48) returns (0, r) unchanged,
+/// mirroring rng_new's documented silent-normalization style.
+pub fn rng_below(r: Rng, n: u64) -> (u64, Rng) {
+    if n == 0u64 || n > (1u64 << 48) { return (0u64, r) }
+    let space = 1u64 << 48
+    // Threshold rejection (Lemire-free): accept draws below the largest multiple
+    // of n that fits the space, so the acceptance probability stays near one for
+    // any supported n; v % n is then exactly uniform.
+    let lim = (space / n) * n
+    let cur = r
+    let v = 0u64
+    let have = false
+    while !have {
+        let (x, nx) = rng_next(cur)
+        let (y, ny) = rng_next(nx)
+        cur = ny
+        let lo = x & 0xFFFFFFu64
+        let hi = y & 0xFFFFFFu64
+        v = hi * 0x1000000u64 + lo
+        if v < lim { have = true }
+    }
+    return (v % n, cur)
+}
+
+
 /// A float in [0, 1) from the top 24 bits of the next value. Allocation-free and
 /// overflow-safe; the natural primitive for gameplay/procedural randomness.
 pub fn rng_f32(r: Rng) -> (f32, Rng) {

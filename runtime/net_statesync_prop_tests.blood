@@ -1,0 +1,630 @@
+namespace niubee.runtime
+
+// Property-based tests for the state-sync / interpolation kernel (campaign-4
+// round 71, closing the R70 coverage-map gap that listed "rollback/state-sync
+// kernels (net_rollback, net_statesync)" as not yet under property coverage),
+// following the R64/R70 impl-fuzz precedent: seeded deterministic iteration over
+// the engine xorshift RNG, element-wise assertions (never folded hashes for
+// equality), fail-closed loud asserts and non-vacuity guards.
+//
+// This suite covers runtime/net_statesync.blood (the SsClient):
+//   - cadence/eviction: over seeded record sequences, residency never exceeds
+//     SS_BUF_MAX, eviction is forward (the oldest resident stops resolving the
+//     instant it is dropped - element-wise), and off-beat/stale records refuse
+//     without mutation (element-wise invariance matrix);
+//   - ingest: malformed, stale, duplicate and ent_n-shrinking vectors refuse
+//     with zero buffer change (element-wise probe matrix);
+//   - render: over seeded (snapshot stream, render tick) pairs, sss_render's
+//     mode is INTERP exactly when the target lies inside a delivered bracket,
+//     EXTRAP past the newest and HOLD past the cap; interior blends sit
+//     component-wise between the bracket endpoints (monotonicity in alpha);
+//     exact-hit renders equal the source snapshot reconstruction element-wise;
+//   - heal: over seeded divergence injections, sss_snap_authority followed by
+//     render converges to the authority fingerprint element-wise;
+//   - double-run identity of the whole scenario.
+
+/// Element-wise RAW field equality over every simulation-relevant World lane:
+/// exact == per lane (bit-identity - never folded hashes, never the milli
+/// quantization world_state_vec applies). Same lane coverage as the lockstep and
+/// rollback prop helpers: the player body (incl. the carried index and the full
+/// jump-feel counters), the global scalars, ALL platform slots and ALL entity
+/// slots (incl. per-entity animation cursors and patrol bounds).
+fn nsp_world_raw_eq(a: World, b: World) -> bool {
+    if a.tick != b.tick { return false }
+    if a.collected != b.collected { return false }
+    if a.ent_n != b.ent_n { return false }
+    if a.plat_n != b.plat_n { return false }
+    if a.respawn_x != b.respawn_x { return false }
+    if a.respawn_y != b.respawn_y { return false }
+    if a.player.x != b.player.x { return false }
+    if a.player.y != b.player.y { return false }
+    if a.player.vx != b.player.vx { return false }
+    if a.player.vy != b.player.vy { return false }
+    if a.player.hw != b.player.hw { return false }
+    if a.player.hh != b.player.hh { return false }
+    if a.player.on_ground != b.player.on_ground { return false }
+    if a.player.py != b.player.py { return false }
+    if a.player.coyote != b.player.coyote { return false }
+    if a.player.jbuf != b.player.jbuf { return false }
+    if a.player.cut != b.player.cut { return false }
+    if a.player.carried != b.player.carried { return false }
+    let i = 0u64
+    while i < MAX_PLATS {
+        if a.plats[i].x != b.plats[i].x { return false }
+        if a.plats[i].y != b.plats[i].y { return false }
+        if a.plats[i].w != b.plats[i].w { return false }
+        if a.plats[i].h != b.plats[i].h { return false }
+        if a.plat_vx[i] != b.plat_vx[i] { return false }
+        if a.plat_lo[i] != b.plat_lo[i] { return false }
+        if a.plat_hi[i] != b.plat_hi[i] { return false }
+        if a.plat_dx[i] != b.plat_dx[i] { return false }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < MAX_ENTS {
+        let ea = a.ents[j]
+        let eb = b.ents[j]
+        if ea.x != eb.x { return false }
+        if ea.y != eb.y { return false }
+        if ea.vx != eb.vx { return false }
+        if ea.vy != eb.vy { return false }
+        if ea.hw != eb.hw { return false }
+        if ea.hh != eb.hh { return false }
+        if ea.alive != eb.alive { return false }
+        if ea.kind != eb.kind { return false }
+        if ea.fly != eb.fly { return false }
+        if ea.chase != eb.chase { return false }
+        if ea.sleep != eb.sleep { return false }
+        if ea.anim_id != eb.anim_id { return false }
+        if ea.anim_tile != eb.anim_tile { return false }
+        if ea.anim_st.index != eb.anim_st.index { return false }
+        if ea.anim_st.t != eb.anim_st.t { return false }
+        if ea.anim_st.dir != eb.anim_st.dir { return false }
+        if ea.anim_st.done != eb.anim_st.done { return false }
+        if a.ent_lo[j] != b.ent_lo[j] { return false }
+        if a.ent_hi[j] != b.ent_hi[j] { return false }
+        if a.ent_speed[j] != b.ent_speed[j] { return false }
+        j = j + 1u64
+    }
+    return true
+}
+
+/// Float closeness (the existing statesync test idiom): |a - b| <= eps.
+fn nsp_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0f32 { -d } else { d }
+    return ad <= e
+}
+
+/// Component-wise betweenness with epsilon: v sits between lo and hi
+/// (order-agnostic), tolerant of f32 rounding on the blend arithmetic.
+fn nsp_between(v: f32, lo: f32, hi: f32) -> bool {
+    let a = if lo < hi { lo } else { hi }
+    let b = if lo < hi { hi } else { lo }
+    return v >= a - 1.0e-3 && v <= b + 1.0e-3
+}
+
+/// Test fixture world: ground + player + one patrolling enemy, stepped a few
+/// ticks so the velocity lanes are live for blending and dead-reckoning paths
+/// (the same shape as the fixed-example statesync suite).
+fn nsp_world() -> World {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let _e = spawn_enemy(mut w, 300.0f32, 240.0f32, 250.0f32, 350.0f32, 70.0f32)
+    let k = 0u64
+    while k < 10u64 {
+        step_tick(mut w, rbp_idle())
+        k = k + 1u64
+    }
+    return w
+}
+
+/// Seeded input from two rng_f32 draws: the canonical 0.34/0.67/0.25 thresholds
+/// with jump_held mirroring jump (the established prop-stream idiom).
+fn nsp_seeded_input(f1: f32, f2: f32) -> Input {
+    return Input { left: f1 < 0.34f32, right: f1 >= 0.34f32 && f1 < 0.67f32, jump: f2 < 0.25f32, jump_held: f2 < 0.25f32 }
+}
+
+/// Probe the kernel's exact-window lookups for every resident shadow tick into a
+/// parallel Option vector (the element-wise invariance-matrix primitive).
+fn nsp_probe(c: SsClient, sh_t: Vec<u64>) -> Vec<Option<World>> {
+    let out = Vec.new<Option<World>>()
+    let i = 0u64
+    while i < sh_t.len() {
+        out.push(sss_world_at(c, sh_t[i]))
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Resident-set agreement (the element-wise primitive): every shadow tick must
+/// resolve through sss_world_at to a bit-identical decode of its stored vec.
+fn nsp_resident_agree(c: SsClient, sh_t: Vec<u64>, sh_v: Vec<Vec<u64>>) {
+    let i = 0u64
+    while i < sh_t.len() {
+        let at = sss_world_at(c, sh_t[i])
+        assert at.is_some()
+        let ref_w = world_from_state_vec(sh_v[i].clone())
+        assert ref_w.is_some()
+        assert nsp_world_raw_eq(at.unwrap_or(new_world()), ref_w.unwrap_or(new_world()))
+        i = i + 1u64
+    }
+}
+
+/// One seeded record pass. Structured rounds keep every counter non-vacuous by
+/// construction: mode 0 proposes an on-beat FORWARD tick (accepts), mode 1 a
+/// stale on-beat tick (refuses), mode 2 an off-beat forward tick (refuses). An
+/// independent shadow of the accepted (tick, vec) stream predicts acceptance
+/// element-wise and mirrors capacity eviction; around every refused record the
+/// full resident set is probed before and after and compared element-wise (the
+/// zero-mutation invariance matrix). Returns (accepted, evictions).
+fn nsp_record_run(seed: u64) -> (u64, u64) {
+    let w0 = nsp_world()
+    w0.tick = 0u64
+    let interval = 2u64 + seed % 5u64
+    let delay = seed % 12u64
+    let c = sss_make(w0.clone(), interval, delay)
+    // Shadow: accepted (tick, vec) stream, insertion order.
+    let sh_t = Vec.new<u64>()
+    let sh_v = Vec.new<Vec<u64>>()
+    sh_t.push(0u64)
+    sh_v.push(world_state_vec(w0))
+    let last = 0u64
+    // Stepping world: varied snapshot payloads.
+    let sw = w0
+    let cur = rng_new(seed * 2654435761u64 + 11u64)
+    let accepted = 0u64
+    let evictions = 0u64
+    let r = 0u64
+    while r < 60u64 {
+        let (f1, s1) = rng_f32(cur)
+        let (f2, s2) = rng_f32(s1)
+        cur = s2
+        step_tick(mut sw, nsp_seeded_input(f1, f2))
+        // Structured round: accept / stale-refuse / off-beat-refuse.
+        let mode = r % 3u64
+        let cand = 0u64
+        if mode == 0u64 {
+            let mult = 1u64 + (f1 * 3.0f32).to_u64()
+            cand = last + interval * mult
+        } else if mode == 1u64 {
+            // Stale: on-beat but strictly behind the newest recorded tick.
+            let back = if last >= 2u64 * interval && f2 < 0.5f32 { 2u64 } else { 1u64 }
+            cand = last - interval * back
+        } else {
+            // Off-beat forward: never a multiple of the interval.
+            let span = interval - 1u64
+            let off = (f1 * span.to_f32()).to_u64()
+            cand = last + 1u64 + off
+        }
+        let wc = sw
+        wc.tick = cand
+        // Element-wise invariance matrix: probe the full resident set BEFORE.
+        let pb = nsp_probe(c, sh_t)
+        let got = sss_record(mut c, wc)
+        let want = mode == 0u64
+        assert got == want
+        let pa = nsp_probe(c, sh_t)
+        if !want {
+            // Refusal leaves the buffer completely untouched (element-wise).
+            assert sss_buf_len(c) == sh_t.len()
+            assert sss_latest(c) == last
+            let i = 0u64
+            while i < pb.len() {
+                let ib = pb[i].clone()
+                let ia = pa[i].clone()
+                if ib.is_none() {
+                    assert ia.is_none()
+                } else {
+                    assert ia.is_some()
+                    assert nsp_world_raw_eq(ib.unwrap_or(new_world()), ia.unwrap_or(new_world()))
+                }
+                i = i + 1u64
+            }
+        } else {
+            // Accepted: mirror the shadow (append + forward eviction past capacity).
+            sh_t.push(cand)
+            sh_v.push(world_state_vec(wc))
+            if sh_t.len() > SS_BUF_MAX {
+                let nt = Vec.new<u64>()
+                let nv = Vec.new<Vec<u64>>()
+                let k = 1u64
+                while k < sh_t.len() {
+                    nt.push(sh_t[k])
+                    nv.push(sh_v[k].clone())
+                    k = k + 1u64
+                }
+                let evicted = sh_t[0]
+                sh_t = nt
+                sh_v = nv
+                evictions = evictions + 1u64
+                // Forward eviction: the dropped oldest tick stops resolving.
+                assert sss_world_at(c, evicted).is_none()
+            }
+            last = cand
+            accepted = accepted + 1u64
+            assert sss_buf_len(c) == sh_t.len()
+            assert sss_latest(c) == cand
+            // Resident-set agreement: every shadow tick resolves to the decode
+            // of its stored vec, element-wise.
+            nsp_resident_agree(c, sh_t, sh_v)
+        }
+        r = r + 1u64
+    }
+    // Non-vacuity by construction: 20 accepts over 60 rounds, 5 forward evictions
+    // (21 snapshots into a 16-slot window).
+    assert accepted == 20u64
+    assert evictions == 5u64
+    return (accepted, evictions)
+}
+
+/// One seeded (snapshot stream, render tick) pass. A stepping world feeds
+/// on-beat snapshots through sss_arrive; an independent shadow tracks the
+/// resident (tick, vec) window with the same forward-eviction mirror. Seeded
+/// render ticks then probe the mode contract: INTERP exactly when the target
+/// lies inside a delivered bracket, EXTRAP past the newest, HOLD past the cap,
+/// refusal below the oldest resident or below the delay. Interior blends sit
+/// component-wise between the bracket endpoints with monotonicity in alpha;
+/// exact hits equal the source snapshot reconstruction element-wise. Returns
+/// (interp, extrap, hold) counts.
+fn nsp_render_run(seed: u64) -> (u64, u64, u64) {
+    let w0 = nsp_world()
+    w0.tick = 0u64
+    let interval = 2u64 + seed % 5u64
+    let delay = seed % 10u64
+    let c = sss_make(w0.clone(), interval, delay)
+    let sh_t = Vec.new<u64>()
+    let sh_v = Vec.new<Vec<u64>>()
+    sh_t.push(0u64)
+    sh_v.push(world_state_vec(w0))
+    let sw = w0
+    let cur = rng_new(seed * 40503u64 + 71u64)
+    // Stream phase: T ticks; every on-beat tick delivers the stepped world.
+    // The snapshot is delivered BEFORE this tick's step so the record's tick
+    // field and its vec lane 11 agree (the snapshot describes the state AT
+    // tick t; sw.tick == t at the top of iteration t).
+    let T = 90u64
+    let t = 0u64
+    while t < T {
+        if t % interval == 0u64 && t > 0u64 {
+            let vv = world_state_vec(sw)
+            assert sss_arrive(mut c, t, vv.clone()).is_some()
+            sh_t.push(t)
+            sh_v.push(vv)
+            if sh_t.len() > SS_BUF_MAX {
+                let nt = Vec.new<u64>()
+                let nv = Vec.new<Vec<u64>>()
+                let k = 1u64
+                while k < sh_t.len() {
+                    nt.push(sh_t[k])
+                    nv.push(sh_v[k].clone())
+                    k = k + 1u64
+                }
+                let evicted = sh_t[0]
+                sh_t = nt
+                sh_v = nv
+                // Forward eviction: the dropped oldest tick stops resolving.
+                assert sss_world_at(c, evicted).is_none()
+            }
+        }
+        let (f1, s1) = rng_f32(cur)
+        let (f2, s2) = rng_f32(s1)
+        cur = s2
+        step_tick(mut sw, nsp_seeded_input(f1, f2))
+        t = t + 1u64
+    }
+    nsp_resident_agree(c, sh_t, sh_v)
+    let newest = sh_t[sh_t.len() - 1u64]
+    let oldest = sh_t[0u64]
+    // Render phase: seeded now-ticks across the whole interesting range.
+    let interp = 0u64
+    let extrap = 0u64
+    let hold = 0u64
+    let refusals = 0u64
+    let rp = 0u64
+    while rp < 30u64 {
+        let (fv, sn) = rng_f32(cur)
+        cur = sn
+        let span = newest + delay + SS_EXTRAP_MAX + 5u64
+        let now = (fv * span.to_f32()).to_u64()
+        let rendered = sss_render(c, now)
+        if now < delay {
+            // Below the delay: nothing to render (fail-closed refusal).
+            assert rendered.is_none()
+            refusals = refusals + 1u64
+        } else {
+            let target = now - delay
+            if target >= newest {
+                // Past the newest: dead reckoning, capped into HOLD.
+                let k = target - newest
+                let want_mode = if k >= SS_EXTRAP_MAX { SS_MODE_HOLD } else { SS_MODE_EXTRAP }
+                assert rendered.is_some()
+                let pair = rendered.unwrap_or((new_world(), 99u64))
+                let rw = pair.0
+                assert pair.1 == want_mode
+                if want_mode == SS_MODE_EXTRAP { extrap = extrap + 1u64 } else { hold = hold + 1u64 }
+                // The extrapolation math: position lanes advance by velocity
+                // times the capped dt; the tick tracks the target.
+                let kk = if k > SS_EXTRAP_MAX { SS_EXTRAP_MAX } else { k }
+                let kf = kk.to_f32() * TICK_DT
+                let src = world_from_state_vec(sh_v[sh_v.len() - 1u64].clone())
+                assert src.is_some()
+                let swsrc = src.unwrap_or(new_world())
+                assert nsp_close(rw.player.x, swsrc.player.x + swsrc.player.vx * kf, 1.0e-3)
+                assert nsp_close(rw.player.y, swsrc.player.y + swsrc.player.vy * kf, 1.0e-3)
+                assert rw.tick == target
+            } else if target < oldest {
+                // Below the oldest resident: nothing to blend (refusal).
+                assert rendered.is_none()
+                refusals = refusals + 1u64
+            } else {
+                // Inside the delivered window: INTERP exactly.
+                assert rendered.is_some()
+                let pair = rendered.unwrap_or((new_world(), 99u64))
+                let rw = pair.0
+                assert pair.1 == SS_MODE_INTERP
+                interp = interp + 1u64
+                assert rw.tick == target
+                // Locate the bracket [i, i+1) containing target (loud: it must
+                // exist - the resident window covers [oldest, newest) densely).
+                let bi = sh_t.len()
+                let i = 0u64
+                while i + 1u64 < sh_t.len() {
+                    if sh_t[i] <= target && target < sh_t[i + 1u64] { bi = i; break }
+                    i = i + 1u64
+                }
+                assert bi < sh_t.len()
+                let wa_o = world_from_state_vec(sh_v[bi].clone())
+                let wb_o = world_from_state_vec(sh_v[bi + 1u64].clone())
+                assert wa_o.is_some() && wb_o.is_some()
+                let wa = wa_o.unwrap_or(new_world())
+                let wb = wb_o.unwrap_or(new_world())
+                if target == sh_t[bi] {
+                    // Exact hit: equals the source snapshot reconstruction
+                    // element-wise (the rebuild path, bit-identical).
+                    assert nsp_world_raw_eq(rw, wa)
+                } else {
+                    // Interior blend: alpha in (0, 1); the position lanes sit
+                    // component-wise between the bracket endpoints.
+                    let alpha = (target - sh_t[bi]).to_f32() / (sh_t[bi + 1u64] - sh_t[bi]).to_f32()
+                    assert alpha > 0.0f32 && alpha < 1.0f32
+                    assert nsp_between(rw.player.x, wa.player.x, wb.player.x)
+                    assert nsp_between(rw.player.y, wa.player.y, wb.player.y)
+                    if wa.ent_n > 0u64 && wb.ent_n > 0u64 {
+                        assert nsp_between(rw.ents[0].x, wa.ents[0].x, wb.ents[0].x)
+                        assert nsp_between(rw.ents[0].y, wa.ents[0].y, wb.ents[0].y)
+                    }
+                    // Monotonicity in alpha: one tick further toward b moves the
+                    // blended lanes toward b's side (direction pinned by the
+                    // endpoint ordering, epsilon for f32 rounding).
+                    let target2 = target + 1u64
+                    if target2 < sh_t[bi + 1u64] {
+                        let r2 = sss_render(c, now + 1u64)
+                        assert r2.is_some()
+                        let rw2 = r2.unwrap_or((new_world(), 0u64)).0
+                        assert rw2.tick == target2
+                        if wb.player.x >= wa.player.x {
+                            assert rw2.player.x >= rw.player.x - 1.0e-3
+                        } else {
+                            assert rw2.player.x <= rw.player.x + 1.0e-3
+                        }
+                        if wb.player.y >= wa.player.y {
+                            assert rw2.player.y >= rw.player.y - 1.0e-3
+                        } else {
+                            assert rw2.player.y <= rw.player.y + 1.0e-3
+                        }
+                    }
+                    // Non-position lanes take the OLDER side wholesale (the
+                    // documented blend semantics: only x/y interpolate).
+                    assert rw.player.vx == wa.player.vx
+                    assert rw.player.vy == wa.player.vy
+                    assert rw.collected == wa.collected
+                    assert rw.ent_n == wa.ent_n
+                    assert rw.plat_n == wa.plat_n
+                }
+            }
+        }
+        rp = rp + 1u64
+    }
+    // Deterministic mode probes (non-vacuity by construction, not by luck).
+    // EXTRAP: one tick past the newest.
+    let re = sss_render(c, newest + delay + 1u64)
+    assert re.is_some()
+    assert re.unwrap_or((new_world(), 99u64)).1 == SS_MODE_EXTRAP
+    // HOLD: exactly at the cap.
+    let rh = sss_render(c, newest + delay + SS_EXTRAP_MAX)
+    assert rh.is_some()
+    assert rh.unwrap_or((new_world(), 99u64)).1 == SS_MODE_HOLD
+    // INTERP: the midpoint of the newest resident bracket.
+    let la = sh_t[sh_t.len() - 2u64]
+    let lb = sh_t[sh_t.len() - 1u64]
+    let mid = la + (lb - la) / 2u64
+    assert mid > la && mid < lb
+    let ri = sss_render(c, mid + delay)
+    assert ri.is_some()
+    assert ri.unwrap_or((new_world(), 99u64)).1 == SS_MODE_INTERP
+    // Refusal below the oldest resident (when the window has moved off tick 0).
+    if oldest > 0u64 {
+        assert sss_render(c, delay + oldest - 1u64).is_none()
+    }
+    // Refusal below the delay.
+    if delay > 0u64 {
+        assert sss_render(c, delay - 1u64).is_none()
+    }
+    let _ = refusals
+    return (interp, extrap, hold)
+}
+
+/// One seeded divergence-injection + snap-to-authority heal pass: a divergent
+/// snapshot lands in the buffer (accepted - the client cannot know it is wrong),
+/// the render visibly diverges from the authority (non-vacuity of the heal),
+/// then sss_snap_authority adopts the authoritative vec and the next render
+/// converges to the authority reconstruction element-wise (raw comparison
+/// primary; the fingerprint is the sanctioned divergence-only secondary).
+/// Malformed authority vecs refuse with zero buffer change. Returns the
+/// post-heal rendered world and its mode, for double-run identity comparison.
+fn nsp_heal_run(seed: u64) -> (World, u64) {
+    let w0 = nsp_world()
+    w0.tick = 0u64
+    let c = sss_make(w0.clone(), 5u64, 5u64)
+    // Divergent delivery: a shifted world at tick 10 (accepted - forward,
+    // well-formed, ent_n unchanged). The shift is seeded so different seeds
+    // probe different divergences.
+    let (sv, _sn) = rng_next(rng_new(seed * 7717u64 + 3u64))
+    let bad = nsp_world()
+    bad.tick = 10u64
+    bad.player.x = bad.player.x + 50.0f32 + (sv % 100u64).to_f32()
+    assert sss_arrive(mut c, 10u64, world_state_vec(bad)).is_some()
+    // The authority: the true state at tick 10 with a distinctive position.
+    let auth = nsp_world()
+    auth.tick = 10u64
+    auth.player.x = 42.5f32
+    let auth_vec = world_state_vec(auth)
+    // Pre-heal: the render at target 10 shows the divergence (the client
+    // dead-reckons from the wrong newest snapshot).
+    let pre = sss_render(c, 15u64)
+    assert pre.is_some()
+    let pre_w = pre.unwrap_or((new_world(), 0u64)).0
+    assert !nsp_world_raw_eq(pre_w, auth)
+    // Malformed authority refuses with zero buffer change.
+    let len_before = sss_buf_len(c)
+    let short_auth = auth_vec.slice(0u64, auth_vec.len() - 1u64)
+    assert !sss_snap_authority(mut c, short_auth)
+    assert sss_buf_len(c) == len_before
+    // Heal: adopt the authority; the window clears and reseeds.
+    assert sss_snap_authority(mut c, auth_vec.clone())
+    assert sss_buf_len(c) == 1u64
+    assert sss_latest(c) == 10u64
+    // Convergence: the next render equals the authority reconstruction
+    // element-wise. Target 10 sits exactly at the single resident snapshot, so
+    // the k=0 dead-reckoning path IS the identity reconstruction (mode EXTRAP).
+    let post = sss_render(c, 15u64)
+    assert post.is_some()
+    let post_pair = post.unwrap_or((new_world(), 0u64))
+    let post_w = post_pair.0
+    assert post_pair.1 == SS_MODE_EXTRAP
+    let expect = world_from_state_vec(auth_vec)
+    assert expect.is_some()
+    assert nsp_world_raw_eq(post_w, expect.unwrap_or(new_world()))
+    // Secondary divergence-only check: the authority fingerprint agrees.
+    assert world_fingerprint(post_w) == world_fingerprint(expect.unwrap_or(new_world()))
+    return (post_w, post_pair.1)
+}
+
+test "prop: statesync record cadence evicts forward and refuses off-beat/stale records without mutation" {
+    // nsp_record_run predicts every record decision from an independent shadow,
+    // pins forward eviction element-wise (the dropped tick stops resolving), and
+    // runs the zero-mutation invariance matrix around every refusal; several
+    // seeds exercise varied intervals (2..6). Any violation traps at the round.
+    let (a1, e1) = nsp_record_run(11u64)
+    assert a1 == 20u64 && e1 == 5u64
+    let (a2, e2) = nsp_record_run(4242u64)
+    assert a2 == 20u64 && e2 == 5u64
+    let (a3, e3) = nsp_record_run(999983u64)
+    assert a3 == 20u64 && e3 == 5u64
+}
+
+test "prop: statesync ingest refuses malformed, stale, duplicate and shrinking vectors without mutation" {
+    // The refusal matrix: every out-of-contract ingest refuses AND leaves the
+    // resident set element-wise untouched (probe-before/probe-after). The strict
+    // matrix is world_from_state_vec's passthrough; the ent_n shrink is the
+    // authority-reset signal (a well-formed zero-entity vector passes the strict
+    // matrix but trips the shrink guard).
+    let w0 = nsp_world()
+    w0.tick = 0u64
+    let c = sss_make(w0.clone(), 5u64, 5u64)
+    let sh_t = Vec.new<u64>()
+    let sh_v = Vec.new<Vec<u64>>()
+    sh_t.push(0u64)
+    sh_v.push(world_state_vec(w0))
+    // Accept three forward snapshots (integer position shifts for variety -
+    // decode-vs-decode comparison, so milli-cleanliness is irrelevant here).
+    let tk = 5u64
+    let j = 0u64
+    while j < 3u64 {
+        let wx = nsp_world()
+        wx.tick = tk
+        wx.player.x = wx.player.x + j.to_f32() * 7.0f32
+        let vv = world_state_vec(wx)
+        assert sss_arrive(mut c, tk, vv.clone()).is_some()
+        sh_t.push(tk)
+        sh_v.push(vv)
+        tk = tk + 5u64
+        j = j + 1u64
+    }
+    nsp_resident_agree(c, sh_t, sh_v)
+    let base_probe = nsp_probe(c, sh_t)
+    let len_before = sss_buf_len(c)
+    let latest_before = sss_latest(c)
+    // Malformed vectors refuse (strict matrix passthrough).
+    let last_v = sh_v[sh_v.len() - 1u64].clone()
+    let vt = last_v.slice(0u64, last_v.len() - 1u64)
+    assert sss_arrive(mut c, 100u64, vt).is_none()
+    let v2 = last_v.slice(0u64, last_v.len())
+    v2[13] = 257u64
+    assert sss_arrive(mut c, 101u64, v2).is_none()
+    let v3 = last_v.slice(0u64, last_v.len())
+    v3.push(0u64)
+    assert sss_arrive(mut c, 102u64, v3).is_none()
+    let ve = Vec.new<u64>()
+    assert sss_arrive(mut c, 103u64, ve).is_none()
+    // Stale and duplicate ticks refuse.
+    assert sss_arrive(mut c, 10u64, world_state_vec(w0)).is_none()
+    assert sss_arrive(mut c, 15u64, world_state_vec(w0)).is_none()
+    // An ent_n shrink refuses as the authority-reset signal.
+    let wne = new_world()
+    add_ground(mut wne, 250.0f32)
+    spawn_player(mut wne, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let vsh = world_state_vec(wne)
+    assert sss_arrive(mut c, 104u64, vsh).is_none()
+    // Zero-mutation matrix: resident set, length and latest all untouched.
+    assert sss_buf_len(c) == len_before
+    assert sss_latest(c) == latest_before
+    let pa = nsp_probe(c, sh_t)
+    let i = 0u64
+    while i < base_probe.len() {
+        let ib = base_probe[i].clone()
+        let ia = pa[i].clone()
+        if ib.is_none() {
+            assert ia.is_none()
+        } else {
+            assert ia.is_some()
+            assert nsp_world_raw_eq(ib.unwrap_or(new_world()), ia.unwrap_or(new_world()))
+        }
+        i = i + 1u64
+    }
+}
+
+test "prop: statesync render modes track brackets exactly and blends stay component-wise between endpoints" {
+    // nsp_render_run pins the mode contract and blend geometry for every seed;
+    // its deterministic probes guarantee each mode is exercised per seed
+    // regardless of the random draw spread, and the returned counts pin that
+    // the random phase explored the modes too.
+    let (i1, e1, h1) = nsp_render_run(11u64)
+    assert i1 > 0u64 || e1 > 0u64 || h1 > 0u64
+    let (i2, e2, h2) = nsp_render_run(4242u64)
+    assert i2 > 0u64 || e2 > 0u64 || h2 > 0u64
+    let (i3, e3, h3) = nsp_render_run(999983u64)
+    assert i3 > 0u64 || e3 > 0u64 || h3 > 0u64
+    // Batch-level exploration: across the seeds the random phase hit every mode
+    // at least once (the deterministic probes already pin each mode per seed).
+    let any_interp = i1 > 0u64 || i2 > 0u64 || i3 > 0u64
+    let any_extrap = e1 > 0u64 || e2 > 0u64 || e3 > 0u64
+    let any_hold = h1 > 0u64 || h2 > 0u64 || h3 > 0u64
+    assert any_interp && any_extrap && any_hold
+}
+
+test "prop: statesync snap-to-authority heals divergent buffers element-wise and scenarios are double-run identical" {
+    // nsp_heal_run pins the divergence -> heal -> convergence chain for every
+    // seed; running the whole scenario twice per seed must rebuild the identical
+    // post-heal render element-wise (double-run identity of the scenario).
+    let (pa, ma) = nsp_heal_run(11u64)
+    let (pb, mb) = nsp_heal_run(11u64)
+    assert ma == mb
+    assert nsp_world_raw_eq(pa, pb)
+    let (pc, mc) = nsp_heal_run(20261230u64)
+    let (pd, md) = nsp_heal_run(20261230u64)
+    assert mc == md
+    assert nsp_world_raw_eq(pc, pd)
+}

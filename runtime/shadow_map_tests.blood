@@ -1,6 +1,8 @@
 namespace niubee.runtime
 
-// Shadow-map kernel tests (campaign 4 round 70, rendering-depth arc). Strategy:
+// Shadow-map kernel tests (campaign 4 round 70, rendering-depth arc; R2 round
+// 71 appends the PCF + perspective-correct-position battery at the bottom).
+// Strategy:
 // unit-pin shadow_sample against HAND-BUILT ShadowMaps and identity/degenerate
 // matrices where every expectation is exact arithmetic (ties, bias signs, edge
 // clamping, refusal forms); integration-pin the rasterizer passes with
@@ -283,6 +285,382 @@ test "shadow: double-run identity across depth pass, positions and apply" {
     fb_clear(mut fbb, 16u8, 18u8, 26u8)
     let ca = shadow_apply(mut fba, posa, drawna, sma, light_vp, 0.02f32, 1.0f32)
     let cb = shadow_apply(mut fbb, posb, drawnb, smb, light_vp, 0.02f32, 1.0f32)
+    assert ca == cb
+    let p = 0u64
+    while p < 16u64 * 16u64 * 4u64 {
+        assert fba.px[p] == fbb.px[p]
+        p = p + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R2 battery (campaign 4 round 71): PCF sampling, perspective-correct world
+// positions, apply_pcf compositing. Same strategy as above: exact arithmetic
+// pins on hand-built maps wherever possible, element-wise comparisons only,
+// double-run identity everywhere, no clock, no RNG.
+// ---------------------------------------------------------------------------
+
+/// Mixed hand-built map for the PCF pins: 8x8, columns 0..3 store z=0.25
+/// (occluder), columns 4..7 stay far (1.0). Identity light vp => world x maps
+/// straight onto texel columns (tx = (nx*0.5+0.5)*8).
+fn shad_pcf_mixed_map() -> ShadowMap {
+    let depth = Vec.filled<f32>(64u64, 1.0f32)
+    let ty = 0u64
+    while ty < 8u64 {
+        let tx = 0u64
+        while tx < 4u64 {
+            depth[ty * 8u64 + tx] = 0.25f32
+            tx = tx + 1u64
+        }
+        ty = ty + 1u64
+    }
+    return ShadowMap { w: 8u64, h: 8u64, depth: depth }
+}
+
+/// Count mismatches between shadow_sample and shadow_sample_pcf(radius 0) over
+/// a fixed 12x12x5 world grid (element-wise, never folded). Returns the number
+/// of differing samples; 0 means bit-identical behavior.
+fn shad_pcf_r0_mismatch(sm: ShadowMap, vp: Mat4, bias: f32) -> u64 {
+    let bad = 0u64
+    let gx = 0u64
+    while gx < 12u64 {
+        let gy = 0u64
+        while gy < 12u64 {
+            let gz = 0u64
+            while gz < 5u64 {
+                let x = -1.5f32 + gx.to_f32() * 0.3f32
+                let y = -1.5f32 + gy.to_f32() * 0.3f32
+                let z = -0.5f32 + gz.to_f32() * 0.5f32
+                let a = shadow_sample(sm, v3(x, y, z), vp, bias)
+                let b = shadow_sample_pcf(sm, v3(x, y, z), vp, bias, 0u64)
+                if a != b { bad = bad + 1u64 }
+                gz = gz + 1u64
+            }
+            gy = gy + 1u64
+        }
+        gx = gx + 1u64
+    }
+    return bad
+}
+
+test "shadow: pcf radius 0 equals shadow_sample element-wise" {
+    let ident = mat4_identity()
+    let sm = shad_pcf_mixed_map()
+    // Mixed map, several biases: every grid sample must match EXACTLY (==,
+    // not tolerance) - radius 0 is a single tap at the same clamped center
+    // texel with the same guards and comparison.
+    assert shad_pcf_r0_mismatch(sm, ident, 0.0f32) == 0u64
+    assert shad_pcf_r0_mismatch(sm, ident, 0.05f32) == 0u64
+    assert shad_pcf_r0_mismatch(sm, ident, -0.1f32) == 0u64
+    // All-far map: parity in the lit direction too.
+    let blank = ShadowMap { w: 8u64, h: 8u64, depth: Vec.filled<f32>(64u64, 1.0f32) }
+    assert shad_pcf_r0_mismatch(blank, ident, 0.0f32) == 0u64
+    // Refusal forms degrade identically (both sides return 1.0 early):
+    // empty map, malformed map, zero matrix.
+    let empty = ShadowMap { w: 0u64, h: 0u64, depth: Vec.new<f32>() }
+    assert shad_pcf_r0_mismatch(empty, ident, 0.0f32) == 0u64
+    let bad = ShadowMap { w: 4u64, h: 4u64, depth: Vec.filled<f32>(8u64, 0.25f32) }
+    assert shad_pcf_r0_mismatch(bad, ident, 0.0f32) == 0u64
+    let zero = Mat4 { m: [0.0f32; 16] }
+    assert shad_pcf_r0_mismatch(sm, zero, 0.0f32) == 0u64
+    // Spot-check the actual values at the boundary point (not just parity):
+    // world (0, 0, 0.5) projects to texel (4, 4) - a FAR column - so radius 0
+    // is lit even though the neighbor column 3 occludes.
+    assert shadow_sample_pcf(sm, v3(0.0f32, 0.0f32, 0.5f32), ident, 0.0f32, 0u64) == 1.0f32
+}
+
+test "shadow: pcf softens a hard edge into a penumbra, interior and exterior hold" {
+    let ident = mat4_identity()
+    let sm = shad_pcf_mixed_map()
+    // Boundary point: center texel (4, 4) is far, but the radius-1 window
+    // reaches drawn column 3 => occ = 6/9 EXACTLY (six far taps sum to 6.0,
+    // nine taps total; insertion-order accumulation is exact here).
+    let o1 = shadow_sample_pcf(sm, v3(0.0f32, 0.0f32, 0.5f32), ident, 0.0f32, 1u64)
+    assert o1 > 0.0f32 && o1 < 1.0f32
+    assert o1 == 6.0f32 / 9.0f32
+    // Radius 2 widens the window to columns 2..6: two drawn columns => occ =
+    // 15/25 exactly, still strictly between (the penumbra deepens smoothly).
+    let o2 = shadow_sample_pcf(sm, v3(0.0f32, 0.0f32, 0.5f32), ident, 0.0f32, 2u64)
+    assert o2 > 0.0f32 && o2 < 1.0f32
+    assert o2 == 15.0f32 / 25.0f32
+    // Interior point (texel column 0, whole window inside the occluder):
+    // PCF preserves FULL occlusion.
+    assert shadow_sample_pcf(sm, v3(-1.0f32, 0.0f32, 0.5f32), ident, 0.0f32, 1u64) == 0.0f32
+    // Exterior point (window entirely in far texels after edge clamping):
+    // PCF preserves FULL lit.
+    assert shadow_sample_pcf(sm, v3(1.0f32, 0.0f32, 0.5f32), ident, 0.0f32, 1u64) == 1.0f32
+    // Edge-repeat clamping keeps every tap in bounds: a corner point with a
+    // large radius stays finite and bounded (no bounds trap, no NaN path).
+    let oc = shadow_sample_pcf(sm, v3(-1.0f32, -1.0f32, 0.5f32), ident, 0.0f32, 16u64)
+    assert oc >= 0.0f32 && oc <= 1.0f32
+}
+
+test "shadow: positions_persp reprojects to pixel center, disagrees measurably with affine under perspective" {
+    // Geometric argument (pinned below): under a perspective camera the clip w
+    // varies across a triangle, so screen-affine interpolation of world coords
+    // skews toward the near/far vertices (the affine-texture-mapping artifact
+    // class, sw3d.blood:11-14). The perspective-correct form interpolates
+    // (world * pw) and pw = 1/clip_w and divides; its defining property is
+    // REPROJECTION CONSISTENCY: the recovered world point reprojects through
+    // cam_vp exactly onto the pixel center's NDC xy (clip coords of the
+    // recovered point are (pixel NDC)/den and 1/den - the divide cancels den).
+    // The affine point does NOT have that property when w varies.
+    let cv = mat4_look_at(v3(3.0f32, 4.0f32, 6.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32))
+    let cp = mat4_perspective(0.9f32, 1.5f32, 0.5f32, 50.0f32)
+    let cam_vp = mat4_mul(cp, cv)
+    let plane = mesh_plane(6.0f32)
+    let meshes = [plane]
+    let (pos_a, drawn_a) = shadow_positions(meshes, 1u64, cam_vp, 32u64, 32u64)
+    let (pos_b, drawn_b) = shadow_positions_persp(meshes, 1u64, cam_vp, 32u64, 32u64)
+    // Depth test is affine in BOTH passes => frontmost selection identical.
+    let i = 0u64
+    while i < 1024u64 {
+        assert drawn_a[i] == drawn_b[i]
+        i = i + 1u64
+    }
+    // Scan drawn pixels for the largest affine-vs-persp disagreement and pin
+    // it: measurable (> 0.05 world units), the persp point reprojects onto the
+    // pixel center (< 0.01 px), the affine point provably misses (> 0.01 px).
+    let best_di = 1024u64
+    let best_diff = 0.0f32
+    let di = 0u64
+    while di < 1024u64 {
+        if drawn_a[di] != 0u8 {
+            // Per-pixel max component difference, then global argmax update.
+            let pdiff = 0.0f32
+            let c = 0u64
+            while c < 3u64 {
+                let d = shad_absdiff(pos_a[di * 3u64 + c], pos_b[di * 3u64 + c])
+                if d > pdiff { pdiff = d }
+                c = c + 1u64
+            }
+            if pdiff > best_diff {
+                best_diff = pdiff
+                best_di = di
+            }
+        }
+        di = di + 1u64
+    }
+    assert best_di != 1024u64
+    assert best_diff > 0.05f32
+    let wx = pos_b[best_di * 3u64]
+    let wy = pos_b[best_di * 3u64 + 1u64]
+    let wz = pos_b[best_di * 3u64 + 2u64]
+    let pb = mat4_xform_ndc(cam_vp, v3(wx, wy, wz))
+    let fb_x = (pb.x * 0.5f32 + 0.5f32) * 32.0f32
+    let fb_y = (0.5f32 - pb.y * 0.5f32) * 32.0f32
+    let cx = (best_di % 32u64).to_f32() + 0.5f32
+    let cy = (best_di / 32u64).to_f32() + 0.5f32
+    let err_b = shad_absdiff(fb_x, cx)
+    if shad_absdiff(fb_y, cy) > err_b { err_b = shad_absdiff(fb_y, cy) }
+    assert err_b < 0.01f32
+    let ax = pos_a[best_di * 3u64]
+    let ay = pos_a[best_di * 3u64 + 1u64]
+    let az = pos_a[best_di * 3u64 + 2u64]
+    let pa = mat4_xform_ndc(cam_vp, v3(ax, ay, az))
+    let fa_x = (pa.x * 0.5f32 + 0.5f32) * 32.0f32
+    let fa_y = (0.5f32 - pa.y * 0.5f32) * 32.0f32
+    let err_a = shad_absdiff(fa_x, cx)
+    if shad_absdiff(fa_y, cy) > err_a { err_a = shad_absdiff(fa_y, cy) }
+    assert err_a > 0.01f32
+}
+
+test "shadow: positions_persp agrees with affine within rounding under orthographic cameras" {
+    // Ortho projection => clip w == 1 everywhere => pw == 1 => the homogeneous
+    // denominator reduces to the barycentric sum, which is 1 up to f32 rounding
+    // (NOT bit-identity: wa+wb+wc need not be exactly 1.0 in f32). Agreement
+    // within 1e-5 is the pinned contract.
+    let cv = mat4_look_at(v3(0.0f32, 10.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let cp = mat4_ortho(-2.0f32, 2.0f32, -2.0f32, 2.0f32, 1.0f32, 20.0f32)
+    let cam_vp = mat4_mul(cp, cv)
+    let plane = mesh_plane(2.0f32)
+    let cube = mesh_cube_tile(v3(0.0f32, 0.5f32, 0.0f32), 0.5f32, 6u64)
+    let meshes = [plane, cube]
+    let (pos_a, drawn_a) = shadow_positions(meshes, 2u64, cam_vp, 16u64, 16u64)
+    let (pos_b, drawn_b) = shadow_positions_persp(meshes, 2u64, cam_vp, 16u64, 16u64)
+    let i = 0u64
+    while i < 256u64 {
+        assert drawn_a[i] == drawn_b[i]
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < 768u64 {
+        assert shad_absdiff(pos_a[j], pos_b[j]) < 0.00001f32
+        j = j + 1u64
+    }
+    // Empty-buffer refusal form matches shadow_positions'.
+    let (pos0, drawn0) = shadow_positions_persp(meshes, 2u64, cam_vp, 0u64, 8u64)
+    assert pos0.len() == 0u64 && drawn0.len() == 0u64
+}
+
+test "shadow: apply_pcf radius 0 is byte-identical to shadow_apply; PCF partials, alpha, strength halving" {
+    // Scene: 8x8 fb painted (200,100,50); mixed map (columns 0..3 occlude).
+    // Pixel (2,2) records world (-0.5, 0, 0.5) => texel column 2 => fully
+    // shadowed at EVERY radius. Pixel (5,5) records world (0, 0, 0.5) => center
+    // texel (4,4) far, but the radius-1 window reaches column 3 => occ = 6/9
+    // (partial). Pixel (6,6) records world (0.75, 0, 0.5) => window entirely
+    // far => occ 1 (the never-touches invariant on a DRAWN pixel). Pixel (7,7)
+    // is undrawn (mask gate). Alpha is set to 77 on the partial pixel.
+    let sm = shad_pcf_mixed_map()
+    let ident = mat4_identity()
+    let pos = Vec.filled<f32>(192u64, 0.0f32)
+    let drawn = Vec.filled<u8>(64u64, 0u8)
+    drawn[18u64] = 1u8
+    pos[18u64 * 3u64] = -0.5f32
+    pos[18u64 * 3u64 + 2u64] = 0.5f32
+    drawn[45u64] = 1u8
+    pos[45u64 * 3u64 + 2u64] = 0.5f32
+    drawn[54u64] = 1u8
+    pos[54u64 * 3u64] = 0.75f32
+    pos[54u64 * 3u64 + 2u64] = 0.5f32
+    drawn[63u64] = 0u8
+    pos[63u64 * 3u64 + 2u64] = 0.5f32
+    // Radius-0 PARITY: shadow_apply and shadow_apply_pcf(radius 0) must agree
+    // on the changed count AND every byte (element-wise, never folded).
+    let fb1 = fb_new(8u64, 8u64)
+    fb_clear(mut fb1, 200u8, 100u8, 50u8)
+    let fb2 = fb_new(8u64, 8u64)
+    fb_clear(mut fb2, 200u8, 100u8, 50u8)
+    let c1 = shadow_apply(mut fb1, pos, drawn, sm, ident, 0.0f32, 1.0f32)
+    let c2 = shadow_apply_pcf(mut fb2, pos, drawn, sm, ident, 0.0f32, 0u64, 1.0f32)
+    assert c1 == 1u64 && c2 == 1u64
+    let q = 0u64
+    while q < 256u64 {
+        assert fb1.px[q] == fb2.px[q]
+        q = q + 1u64
+    }
+    // Radius-1 run: partial occlusion at (5,5), full at (2,2), untouched
+    // elsewhere. occ = 6/9 with strength 1 => k = occ exactly => RGB
+    // (200,100,50) * 2/3 truncates to (133, 66, 33) - strictly between the
+    // lit bytes and the fully-shadowed zeros.
+    let fb3 = fb_new(8u64, 8u64)
+    fb_clear(mut fb3, 200u8, 100u8, 50u8)
+    fb3.px[45u64 * 4u64 + 3u64] = 77u8
+    let c3 = shadow_apply_pcf(mut fb3, pos, drawn, sm, ident, 0.0f32, 1u64, 1.0f32)
+    assert c3 == 2u64
+    // Fully shadowed pixel collapses (strength 1, occ 0).
+    assert fb3.px[18u64 * 4u64] == 0u8
+    assert fb3.px[18u64 * 4u64 + 1u64] == 0u8
+    assert fb3.px[18u64 * 4u64 + 2u64] == 0u8
+    // Partial pixel: strictly between lit and shadowed on every channel.
+    assert fb3.px[45u64 * 4u64] == 133u8
+    assert fb3.px[45u64 * 4u64 + 1u64] == 66u8
+    assert fb3.px[45u64 * 4u64 + 2u64] == 33u8
+    // Alpha survives the read-modify-write.
+    assert fb3.px[45u64 * 4u64 + 3u64] == 77u8
+    // Occ == 1 drawn pixel: ALL FOUR bytes byte-identical (never touched).
+    assert fb3.px[54u64 * 4u64] == 200u8
+    assert fb3.px[54u64 * 4u64 + 1u64] == 100u8
+    assert fb3.px[54u64 * 4u64 + 2u64] == 50u8
+    assert fb3.px[54u64 * 4u64 + 3u64] == 255u8
+    // Undrawn pixel: gated even though its position would partially shadow.
+    assert fb3.px[63u64 * 4u64] == 200u8
+    assert fb3.px[63u64 * 4u64 + 3u64] == 255u8
+    // Strength halving: occ 0 with strength 0.5 => k = 0.5 => (100, 50, 25);
+    // occ 6/9 with strength 0.5 => k = lerp(1, 2/3, 0.5) ~ 5/6 =>
+    // (166, 83, 41) truncated.
+    let fb4 = fb_new(8u64, 8u64)
+    fb_clear(mut fb4, 200u8, 100u8, 50u8)
+    let c4 = shadow_apply_pcf(mut fb4, pos, drawn, sm, ident, 0.0f32, 1u64, 0.5f32)
+    assert c4 == 2u64
+    assert fb4.px[18u64 * 4u64] == 100u8
+    assert fb4.px[18u64 * 4u64 + 1u64] == 50u8
+    assert fb4.px[18u64 * 4u64 + 2u64] == 25u8
+    assert fb4.px[45u64 * 4u64] == 166u8
+    assert fb4.px[45u64 * 4u64 + 1u64] == 83u8
+    assert fb4.px[45u64 * 4u64 + 2u64] == 41u8
+}
+
+test "shadow: apply_pcf refusals leave the framebuffer untouched" {
+    // Parity battery with shadow_apply's refusal test, plus the fail-closed
+    // shadow-map degradation forms (empty / malformed map => all-lit => no-op).
+    let fb = fb_new(8u64, 8u64)
+    fb_clear(mut fb, 200u8, 100u8, 50u8)
+    let sm = shad_pcf_mixed_map()
+    let ident = mat4_identity()
+    let pos = Vec.filled<f32>(192u64, 0.0f32)
+    let drawn = Vec.filled<u8>(64u64, 0u8)
+    drawn[18u64] = 1u8
+    pos[18u64 * 3u64] = -0.5f32
+    pos[18u64 * 3u64 + 2u64] = 0.5f32
+    // strength <= 0 is a pure no-op.
+    let c0 = shadow_apply_pcf(mut fb, pos, drawn, sm, ident, 0.0f32, 1u64, 0.0f32)
+    assert c0 == 0u64
+    assert fb.px[18u64 * 4u64] == 200u8
+    // Shape mismatch (short position buffer) refuses without mutating.
+    let short_pos = Vec.filled<f32>(191u64, 0.0f32)
+    let c1 = shadow_apply_pcf(mut fb, short_pos, drawn, sm, ident, 0.0f32, 1u64, 1.0f32)
+    assert c1 == 0u64
+    assert fb.px[18u64 * 4u64] == 200u8
+    assert fb.px[18u64 * 4u64 + 1u64] == 100u8
+    assert fb.px[18u64 * 4u64 + 2u64] == 50u8
+    // Shape mismatch (short drawn mask) refuses without mutating.
+    let short_drawn = Vec.filled<u8>(63u64, 0u8)
+    let c2 = shadow_apply_pcf(mut fb, pos, short_drawn, sm, ident, 0.0f32, 1u64, 1.0f32)
+    assert c2 == 0u64
+    assert fb.px[18u64 * 4u64] == 200u8
+    // Empty shadow map: every sample degrades to lit => nothing changes.
+    let empty = ShadowMap { w: 0u64, h: 0u64, depth: Vec.new<f32>() }
+    let c3 = shadow_apply_pcf(mut fb, pos, drawn, empty, ident, 0.0f32, 1u64, 1.0f32)
+    assert c3 == 0u64
+    assert fb.px[18u64 * 4u64] == 200u8
+    // Malformed map (depth.len() != w*h): same graceful degradation.
+    let bad = ShadowMap { w: 4u64, h: 4u64, depth: Vec.filled<f32>(8u64, 0.25f32) }
+    let c4 = shadow_apply_pcf(mut fb, pos, drawn, bad, ident, 0.0f32, 1u64, 1.0f32)
+    assert c4 == 0u64
+    assert fb.px[18u64 * 4u64] == 200u8
+    assert fb.px[18u64 * 4u64 + 1u64] == 100u8
+    assert fb.px[18u64 * 4u64 + 2u64] == 50u8
+    assert fb.px[18u64 * 4u64 + 3u64] == 255u8
+}
+
+test "shadow: pcf double-run identity across samples, positions and apply" {
+    // Same scene shape as the v1 double-run test, extended to the R2 surfaces:
+    // perspective camera + orthographic light, plane + cube. Every comparison
+    // is element-wise (never a folded hash).
+    let lv = mat4_look_at(v3(-3.0f32, 10.0f32, -3.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let lp = mat4_ortho(-8.0f32, 8.0f32, -8.0f32, 8.0f32, 1.0f32, 30.0f32)
+    let cv = mat4_look_at(v3(4.0f32, 5.0f32, 8.0f32), v3(0.0f32, 0.5f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32))
+    let cp = mat4_perspective(0.9f32, 1.5f32, 0.5f32, 50.0f32)
+    let cam_vp = mat4_mul(cp, cv)
+    let light_vp = mat4_mul(lp, lv)
+    let plane = mesh_plane(8.0f32)
+    let cube = mesh_cube_tile(v3(0.0f32, 0.75f32, 0.0f32), 0.75f32, 6u64)
+    let meshes = [plane, cube]
+    let sm = shadow_render_depth(lv, lp, meshes, 2u64, 32u64, 32u64)
+    // Perspective-correct positions twice => element-wise identical.
+    let (posa, drawna) = shadow_positions_persp(meshes, 2u64, cam_vp, 16u64, 16u64)
+    let (posb, drawnb) = shadow_positions_persp(meshes, 2u64, cam_vp, 16u64, 16u64)
+    let j = 0u64
+    while j < 768u64 {
+        assert posa[j] == posb[j]
+        j = j + 1u64
+    }
+    let k = 0u64
+    while k < 256u64 {
+        assert drawna[k] == drawnb[k]
+        k = k + 1u64
+    }
+    // PCF samples over every drawn pixel's recorded position, computed twice:
+    // tap-order determinism means both runs agree element-wise.
+    let di = 0u64
+    while di < 256u64 {
+        if drawna[di] != 0u8 {
+            let world = v3(posa[di * 3u64], posa[di * 3u64 + 1u64], posa[di * 3u64 + 2u64])
+            let oa = shadow_sample_pcf(sm, world, light_vp, 0.02f32, 2u64)
+            let ob = shadow_sample_pcf(sm, world, light_vp, 0.02f32, 2u64)
+            assert oa == ob
+        }
+        di = di + 1u64
+    }
+    // Full apply_pcf pipeline twice on identical framebuffers => element-wise
+    // identical final frames and changed counts.
+    let fba = fb_new(16u64, 16u64)
+    fb_clear(mut fba, 16u8, 18u8, 26u8)
+    let fbb = fb_new(16u64, 16u64)
+    fb_clear(mut fbb, 16u8, 18u8, 26u8)
+    let ca = shadow_apply_pcf(mut fba, posa, drawna, sm, light_vp, 0.02f32, 2u64, 1.0f32)
+    let cb = shadow_apply_pcf(mut fbb, posb, drawnb, sm, light_vp, 0.02f32, 2u64, 1.0f32)
     assert ca == cb
     let p = 0u64
     while p < 16u64 * 16u64 * 4u64 {
