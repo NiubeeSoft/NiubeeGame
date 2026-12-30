@@ -1,0 +1,955 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property-based tests for the deterministic physics subset (campaign-4 round
+// 77, closing the last named candidate from the R70/R71 coverage-map history:
+// "physics containment/determinism under random inputs" - the engine's
+// Godot-parity physics subset previously had example-based tests only).
+// Follows the R64/R70/R71/R72 impl-fuzz precedent exactly: seeded deterministic
+// iteration via the engine xorshift RNG (rng_below for seed-derived integers,
+// per the R71 low-bit finding), element-wise assertions (never folded hashes
+// for equality), fail-closed loud asserts, non-vacuity guards.
+//
+// Coverage (each suite guards its own domain; the whole-scenario test guards
+// the union - collision + sleep transition + removal):
+//   1. containment: over seeded static configurations and body spawns/
+//      velocities, a non-trigger body never ends a step strictly intersecting
+//      any solid static beyond PPT_PEN_EPS on all three axes (the precise
+//      invariant is documented at ppt_penetrates); violation detection is
+//      pinned by a mutated control.
+//   2. determinism: identical seeded worlds + identical input sequences step to
+//      bit-identical states (element-wise per field: pos/vel/grounded/
+//      sleeping/sleep_ticks), across double runs AND across two independently
+//      constructed copies of the same world.
+//   3. sleep monotonicity: a resting body sleeps and stays asleep absent an
+//      external impulse; wake-on-impulse and sub-threshold refusal are pinned
+//      element-wise.
+//   4. restitution/friction bounds: bounce reflections replicate the
+//      -v*restitution envelope within tolerance (outgoing <= incoming*e with
+//      e in [0,1]); free-flight mechanical energy decreases by exactly the
+//      integrator loss; friction never reverses horizontal direction.
+//   5. removal churn: seeded add/remove sequences keep ids stable for survivors
+//      (element-wise full-state continuity vs a shadow list), never leave
+//      dangling contact keys, and pin the capacity contract.
+//
+// Documented scope limits of the containment invariant (engine contracts, not
+// test gaps): trigger bodies are never resolved (Area3D parity), one-way
+// platforms pass through except when falling onto their top face, layer/mask
+// mismatches never touch, and body-body MTV separation is a single-pass
+// approximation that can push a body toward a static - so the containment
+// suites use non-trigger bodies, solid wildcard-mask statics, and (for the
+// strict invariant) single-body worlds; multi-body dynamics are covered by
+// the determinism suite instead.
+//
+// KNOWN ENGINE BUG (found by this suite, reported to the lead; collide3d.blood
+// is owned by other workers, so nothing here fixes it):
+// ORIGINAL FORM (pre-round-77-fix): aabb3_move_resolve's push-back left the
+// resolved box ~1 f32 ulp off from 2*half (rounded difference of two rounded
+// translations), so phy_step's center recomputation landed a moved body ~1 ulp
+// off exact contact; the next step's strict aabb3_overlap read that residual as
+// a side collision and the X/Z pass teleported the body by the static's FULL
+// extent. The lead's extent-snap fix (collide3d.blood, round 77) removed the
+// drift-amplification - the original repro (containment seed 1001, step 56) is
+// gone - but a NARROWER SURVIVING PATH remains: ext_y = fl(fl(p+h) - fl(p-h))
+// differs from 2h by ~1 ulp whenever the body is airborne (p != h), so after
+// push-back + snap the recomputed pos.y = fl(0.5*ext_y) can still sit 1 ulp
+// BELOW the contact height -> bb.min.y = -1ulp < face -> any later step with
+// delta.x != 0 (or z) fires an out-of-band X/Z block: teleport by the static's
+// full extent plus a vel rewrite. Surviving-path evidence: sleep batch settle
+// step 44 (pos.x = 100.79028 = slab max.x + half, then free-fall out of the
+// world) and restitution batch step 73 (vel.x flipped 0.619 -> -0.281 = -v*e
+// on a NON-grounded rising step; energy leaked 0.162 vs integrator loss
+// 0.0104). Example-based tests miss both forms because they drop bodies
+// straight down (delta.x == 0 skips the X/Z passes).
+// ROUND-77 STATUS (FINAL): three engine iterations landed in collide3d.blood
+// (owned by the lead): (1) extent-snap, (2) depth-gated overlap tests
+// (MOVE_RESOLVE_EPS = 1e-6), (3) extent-snap REVERTED (per this suite's
+// false-block finding above) + the gate refined (zero-extent plane-like
+// statics keep pure strict-crossing semantics). Final state: no teleports, no
+// out-of-band reflections; this suite's residual_blocks == 0 regression assert
+// is GREEN, all sanity bounds are TIGHT (the churn/determinism exceptions are
+// documented in-place where a tight cap is not provable), and the bug+repro
+// history above stays documented for future gap surveys. The sleep batch keeps
+// VERTICAL-ONLY impulses (bug-immune by construction; the sleep contract -
+// monotonicity/wake/sub-threshold - stays fully pinned either way).
+// ============================================================================
+
+/// Penetration epsilon for the containment invariant: aabb3_move_resolve pushes
+/// back to exact contact, so resting overlap is zero up to a few f32 ulps of
+/// rounding; 1e-3 world units absorbs that with orders of magnitude of margin
+/// while staying far below any real penetration the seeded scenarios produce.
+const PPT_PEN_EPS: f32 = 1.0e-3f32
+
+/// Tolerance for the free-flight energy pin: the integrator loses exactly
+/// 0.5*(g*dt)^2 per airborne step (semi-implicit Euler with the integrated
+/// position), which dwarfs f32 rounding (~1e-4 at these magnitudes); 1e-2
+/// separates the two cleanly.
+const PPT_E_TOL: f32 = 1.0e-2f32
+
+fn ppt_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+/// Uniform float in [0,1) from rng_below's 48-bit rejection space (R71: the
+/// first rng_f32 draw off a fresh seed is weakly mixed; rng_below is the
+/// sanctioned uniform integer source).
+fn ppt_unit(r: Rng) -> (f32, Rng) {
+    let (v, r2) = rng_below(r, 1048576u64)
+    return (v.to_f32() / 1048576.0f32, r2)
+}
+
+/// Uniform float in [lo, hi) from the unit draw.
+fn ppt_range(r: Rng, lo: f32, hi: f32) -> (f32, Rng) {
+    let (f, r2) = ppt_unit(r)
+    return (lo + f * (hi - lo), r2)
+}
+
+/// The containment invariant as a standalone predicate, so the detector itself
+/// is pinnable: true when body box `bb` STRICTLY intersects static `sb` beyond
+/// PPT_PEN_EPS on ALL THREE axes simultaneously. Face contact (zero overlap on
+/// one axis - e.g. a body resting on a slab top) is NOT penetration; edge/corner
+/// touches within eps are not either. This mirrors aabb3_move_resolve's
+/// "resting contact (zero penetration) is stable" contract: after push-back the
+/// box touches or separates from every static, up to f32 rounding.
+fn ppt_penetrates(bb: AABB3, sb: AABB3) -> bool {
+    let ox = std.f32.min(bb.max.x, sb.max.x) - std.f32.max(bb.min.x, sb.min.x)
+    let oy = std.f32.min(bb.max.y, sb.max.y) - std.f32.max(bb.min.y, sb.min.y)
+    let oz = std.f32.min(bb.max.z, sb.max.z) - std.f32.max(bb.min.z, sb.min.z)
+    return (ox > PPT_PEN_EPS) && (oy > PPT_PEN_EPS) && (oz > PPT_PEN_EPS)
+}
+
+/// Seeded static configuration: one wide floor slab (top at y=0, spanning
+/// +/-100 so seeded slides/bounces can never leave it) plus up to three
+/// floating platform boxes on a 4-unit subgrid (centers in [-8,8], distinct
+/// cells via the coprime stride 7), half in [0.5,1.5] and center height in
+/// [2,4] - guaranteeing pairwise gaps >= 1.0 and >= 0.5 clearance above the
+/// floor, so no wedging geometry exists and the containment invariant is
+/// expected to hold exactly (up to eps). All statics are solid (one_way=false)
+/// with wildcard masks - the documented containment domain. Deterministic for
+/// a given seed.
+fn ppt_make_statics(seed: u64) -> Vec<AABB3> {
+    let r = rng_new(seed)
+    let out = Vec.new<AABB3>()
+    out.push(AABB3 { min: v3(-100.0f32, -2.0f32, -100.0f32), max: v3(100.0f32, 0.0f32, 100.0f32) })
+    let (nq, r1) = rng_below(r, 3u64)
+    let n_plat = nq + 1u64
+    let (off, r2) = rng_below(r1, 25u64)
+    let pi = 0u64
+    while pi < n_plat {
+        let cell = (off + pi * 7u64) % 25u64
+        let px = ((cell % 5u64).to_f32() - 2.0f32) * 4.0f32
+        let pz = ((cell / 5u64).to_f32() - 2.0f32) * 4.0f32
+        let (hf, r3) = ppt_range(r2, 0.5f32, 1.5f32)
+        let (yf, r4) = ppt_range(r3, 2.0f32, 4.0f32)
+        r2 = r4
+        out.push(AABB3 { min: v3(px - hf, yf - hf, pz - hf), max: v3(px + hf, yf + hf, pz + hf) })
+        pi = pi + 1u64
+    }
+    return out
+}
+
+/// One seeded containment batch: build the static configuration, spawn ONE
+/// non-trigger body (wildcard mask) at a seeded position/velocity above all
+/// geometry (spawn y in [7,10] clears every static top <= 5.5, so the start is
+/// guaranteed disjoint), and step 1200 times asserting EVERY step:
+///   - finiteness and generous bounds (worst-case drift ~75 units << 99);
+///   - the containment invariant: the body AABB never strictly intersects any
+///     static beyond PPT_PEN_EPS on all three axes (ppt_penetrates);
+/// counts contact evidence (grounded rising edges + upward restitution
+/// reflections) for the non-vacuity guard. Returns (contacts, steps, final y,
+/// final sleeping) for the double-run identity comparison.
+fn ppt_containment_batch(seed: u64) -> (u64, u64, f32, bool) {
+    let statics = ppt_make_statics(seed)
+    assert statics.len() >= 1u64
+    let rb = rng_new(seed ^ 0x9E3779B97F4A7C15u64)
+    let (hb, r1) = rng_below(rb, 6u64)
+    let half = 0.3f32 + hb.to_f32() * 0.1f32          // [0.3, 0.8]
+    let (sx, r2) = rng_below(r1, 12001u64)
+    let spawn_x = sx.to_f32() / 1000.0f32 - 6.0f32     // [-6, 6]
+    let (sz, r3) = rng_below(r2, 12001u64)
+    let spawn_z = sz.to_f32() / 1000.0f32 - 6.0f32
+    let (sy, r4) = rng_below(r3, 3001u64)
+    let spawn_y = sy.to_f32() / 1000.0f32 + 7.0f32     // [7, 10]
+    let (vxq, r5) = rng_below(r4, 5001u64)
+    let vx0 = vxq.to_f32() / 1000.0f32 - 2.5f32        // [-2.5, 2.5]
+    let (vzq, r6) = rng_below(r5, 5001u64)
+    let vz0 = vzq.to_f32() / 1000.0f32 - 2.5f32
+    let (vyq, r7) = rng_below(r6, 2001u64)
+    let vy0 = vyq.to_f32() / 1000.0f32 - 1.0f32        // [-1, 1]
+    let (fr, r8) = rng_below(r7, 1201u64)
+    let friction = fr.to_f32() / 1000.0f32 + 0.3f32    // [0.3, 1.5]
+    let (re, r9) = rng_below(r8, 801u64)
+    let restitution = re.to_f32() / 1000.0f32          // [0, 0.8]
+    let (gyq, r10) = rng_below(r9, 1701u64)
+    let grav_y = -(gyq.to_f32() / 100.0f32 + 8.0f32)   // [-25, -8]
+
+    let w = phy_world_new()
+    let si = 0u64
+    while si < statics.len() {
+        assert phy_add_static(mut w, statics[si])
+        si = si + 1u64
+    }
+    assert phy_add_body(mut w, 1u64, v3(spawn_x, spawn_y, spawn_z), half, 1.0f32, false)
+    w.bodies[0].vel = v3(vx0, vy0, 0.0f32)
+    w.bodies[0].friction = friction
+    w.bodies[0].restitution = restitution
+    let g = v3(0.0f32, grav_y, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+
+    let contacts = 0u64
+    let grounded_prev = false
+    let k = 0u64
+    while k < 1200u64 {
+        let vy_pre = w.bodies[0].vel.y
+        phy_step(mut w, dt, g)
+        let b = w.bodies[0]
+        // Sanity guards - TIGHT now that the eps-gated overlap fix (round 77,
+        // second landing) closes the teleport path: worst-case drift ~75 units
+        // << 99; bounce apex <= ~44 < 200; resting sink stays at the ulp/eps
+        // scale, so -0.01 has orders of magnitude of margin.
+        assert b.pos.x == b.pos.x
+        assert b.pos.y == b.pos.y
+        assert b.pos.z == b.pos.z
+        assert std.f32.abs(b.pos.x) < 99.0f32
+        assert std.f32.abs(b.pos.z) < 99.0f32
+        assert b.pos.y > -0.01f32 && b.pos.y < 200.0f32
+        // Containment invariant, element-wise per static.
+        let bb = aabb3_from_center(b.pos, b.half)
+        let s = 0u64
+        while s < w.statics.len() {
+            assert !ppt_penetrates(bb, w.statics[s])
+            s = s + 1u64
+        }
+        // Contact evidence: grounded rising edge, or an upward restitution
+        // reflection (was falling into the ground, left it moving up).
+        if !grounded_prev && b.grounded { contacts = contacts + 1u64 }
+        if b.grounded && b.vel.y > 0.0f32 && (vy_pre + grav_y * dt) < 0.0f32 {
+            contacts = contacts + 1u64
+        }
+        grounded_prev = b.grounded
+        k = k + 1u64
+    }
+    // Non-vacuity: the batch must have exercised at least one collision.
+    assert contacts >= 1u64
+    return (contacts, 1200u64, w.bodies[0].pos.y, w.bodies[0].sleeping)
+}
+
+test "phys prop: containment invariant holds over seeded static/body configurations" {
+    // Six seeds over varied static layouts and body spawns/velocities; every
+    // step of every batch asserts the containment invariant + non-vacuity.
+    let _ = ppt_containment_batch(1001u64)
+    let _ = ppt_containment_batch(2002u64)
+    let _ = ppt_containment_batch(3003u64)
+    let _ = ppt_containment_batch(4004u64)
+    let _ = ppt_containment_batch(12345u64)
+    let _ = ppt_containment_batch(987654u64)
+}
+
+test "phys prop: containment detector catches a mutated penetration and spares exact contact" {
+    // Boundary pin: a body resting in exact face contact on the slab top is
+    // NOT a violation (zero overlap on the Y axis).
+    let w = phy_world_new()
+    assert phy_add_static(mut w, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let k = 0u64
+    while k < 600u64 {
+        phy_step(mut w, dt, g)
+        k = k + 1u64
+    }
+    let b = w.bodies[0]
+    assert b.grounded
+    let rest_box = aabb3_from_center(b.pos, b.half)
+    assert !ppt_penetrates(rest_box, w.statics[0])
+    // Mutated control: shove the body 0.4 units down into the slab - a real
+    // penetration the detector MUST report (all three axes overlap beyond eps).
+    w.bodies[0].pos.y = b.pos.y - 0.4f32
+    let mut_box = aabb3_from_center(w.bodies[0].pos, w.bodies[0].half)
+    assert ppt_penetrates(mut_box, w.statics[0])
+    // Sub-epsilon residual (rounding-scale sink) is tolerated: pins the eps
+    // boundary from below - 1e-4 of overlap must NOT report a violation.
+    w.bodies[0].pos.y = b.pos.y - 1.0e-4f32
+    let tiny_box = aabb3_from_center(w.bodies[0].pos, w.bodies[0].half)
+    assert !ppt_penetrates(tiny_box, w.statics[0])
+    // Restoring the position clears the violation.
+    w.bodies[0].pos.y = b.pos.y
+    let restored = aabb3_from_center(w.bodies[0].pos, w.bodies[0].half)
+    assert !ppt_penetrates(restored, w.statics[0])
+}
+
+/// Seeded multi-body world for the determinism probes: seeded statics plus 2-3
+/// dynamic bodies with seeded spawn positions (may overlap - the MTV pass is
+/// part of what must stay deterministic), velocities, friction/restitution and
+/// gravity scales. Construction is pure: calling it twice yields equal worlds.
+fn ppt_det_world(seed: u64) -> PhyWorld {
+    let statics = ppt_make_statics(seed)
+    let w = phy_world_new()
+    let si = 0u64
+    while si < statics.len() {
+        assert phy_add_static(mut w, statics[si])
+        si = si + 1u64
+    }
+    let r = rng_new(seed ^ 0xC0FFEE123u64)
+    let (nq, r1) = rng_below(r, 2u64)
+    let n_bodies = nq + 2u64    // 2..3
+    let bi = 0u64
+    while bi < n_bodies {
+        let id = bi + 1u64
+        let (px, r2) = ppt_range(r1, -5.0f32, 5.0f32)
+        let (py, r3) = ppt_range(r2, 0.5f32, 6.0f32)
+        let (pz, r4) = ppt_range(r3, -5.0f32, 5.0f32)
+        let (hx, r5) = ppt_range(r4, 0.3f32, 0.8f32)
+        let (vx, r6) = ppt_range(r5, -3.0f32, 3.0f32)
+        let (vy, r7) = ppt_range(r6, -2.0f32, 2.0f32)
+        let (vz, r8) = ppt_range(r7, -3.0f32, 3.0f32)
+        let (fr, r9) = ppt_range(r8, 0.0f32, 1.5f32)
+        let (re, r10) = ppt_range(r9, 0.0f32, 0.9f32)
+        let (gs, r11) = ppt_range(r10, 0.5f32, 1.5f32)
+        assert phy_add_body(mut w, id, v3(px, py, pz), hx, gs, false)
+        w.bodies[bi].vel = v3(vx, vy, vz)
+        w.bodies[bi].friction = fr
+        w.bodies[bi].restitution = re
+        r1 = r11
+        bi = bi + 1u64
+    }
+    return w
+}
+
+/// Element-wise RAW equality of two PhyWorlds' state: same body/static counts,
+/// same ids in the same order, and every field bit-identical (exact ==, never
+/// folded, never tolerant).
+fn ppt_world_eq(a: PhyWorld, b: PhyWorld) -> bool {
+    if a.bodies.len() != b.bodies.len() { return false }
+    if a.statics.len() != b.statics.len() { return false }
+    let i = 0u64
+    while i < a.statics.len() {
+        let sa = a.statics[i]
+        let sb = b.statics[i]
+        if sa.min.x != sb.min.x { return false }
+        if sa.min.y != sb.min.y { return false }
+        if sa.min.z != sb.min.z { return false }
+        if sa.max.x != sb.max.x { return false }
+        if sa.max.y != sb.max.y { return false }
+        if sa.max.z != sb.max.z { return false }
+        if sa.one_way != sb.one_way { return false }
+        if sa.layer != sb.layer { return false }
+        if sa.mask != sb.mask { return false }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < a.bodies.len() {
+        let ba = a.bodies[j]
+        let bb = b.bodies[j]
+        if ba.id != bb.id { return false }
+        if ba.pos.x != bb.pos.x { return false }
+        if ba.pos.y != bb.pos.y { return false }
+        if ba.pos.z != bb.pos.z { return false }
+        if ba.vel.x != bb.vel.x { return false }
+        if ba.vel.y != bb.vel.y { return false }
+        if ba.vel.z != bb.vel.z { return false }
+        if ba.half != bb.half { return false }
+        if ba.gravity_scale != bb.gravity_scale { return false }
+        if ba.grounded != bb.grounded { return false }
+        if ba.is_trigger != bb.is_trigger { return false }
+        if ba.sleeping != bb.sleeping { return false }
+        if ba.sleep_ticks != bb.sleep_ticks { return false }
+        if ba.friction != bb.friction { return false }
+        if ba.restitution != bb.restitution { return false }
+        if ba.layer != bb.layer { return false }
+        if ba.mask != bb.mask { return false }
+        j = j + 1u64
+    }
+    return true
+}
+
+/// The seeded per-tick input stream (dt + gravity vector), generated once and
+/// shared by every determinism path - identical draws in identical order.
+fn ppt_det_inputs(seed: u64, ticks: u64) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let r = rng_new(seed ^ 0xBEEF77u64)
+    let dts = Vec.new<f32>()
+    let gxs = Vec.new<f32>()
+    let gys = Vec.new<f32>()
+    let gzs = Vec.new<f32>()
+    let k = 0u64
+    while k < ticks {
+        let (dtf, r1) = ppt_range(r, 1.0f32 / 120.0f32, 1.0f32 / 30.0f32)
+        let (gx, r2) = ppt_range(r1, -5.0f32, 5.0f32)
+        let (gy, r3) = ppt_range(r2, -30.0f32, -5.0f32)
+        let (gz, r4) = ppt_range(r3, -5.0f32, 5.0f32)
+        dts.push(dtf)
+        gxs.push(gx)
+        gys.push(gy)
+        gzs.push(gz)
+        r = r4
+        k = k + 1u64
+    }
+    return (dts, gxs, gys, gzs)
+}
+
+/// Builds TWO independently constructed copies of the same seeded world, pins
+/// them equal element-wise BEFORE stepping, then steps both in lockstep over
+/// the shared seeded input stream, asserting after EVERY step that both worlds
+/// remain bit-identical element-wise (every body field, exact ==) and finite.
+/// This is the determinism contract: identical seeded worlds + identical input
+/// sequences => bit-identical states.
+fn ppt_det_cross_check(seed: u64, ticks: u64) {
+    let wa = ppt_det_world(seed)
+    let wb = ppt_det_world(seed)
+    assert ppt_world_eq(wa, wb)
+    let (dts, gxs, gys, gzs) = ppt_det_inputs(seed, ticks)
+    let k = 0u64
+    while k < ticks {
+        let g = v3(gxs[k], gys[k], gzs[k])
+        phy_step(mut wa, dts[k], g)
+        phy_step(mut wb, dts[k], g)
+        // Element-wise bit-identity after every step.
+        assert ppt_world_eq(wa, wb)
+        // Finiteness guards on every lane. Kept at no-blowup scale ON PURPOSE:
+        // this multi-body world has per-tick varying gravity, and a body that
+        // falls under strong gravity and bounces under weak gravity amplifies
+        // its apex by ~(e^2 * g_strong / g_weak) ~ 4.9x per cycle - a tight
+        // cap would need that chain bounded per seed, which is not provable
+        // without pinning the streams. 100000 catches any real blowup.
+        let i = 0u64
+        while i < wa.bodies.len() {
+            let b = wa.bodies[i]
+            assert b.pos.x == b.pos.x && b.pos.y == b.pos.y && b.pos.z == b.pos.z
+            assert b.vel.x == b.vel.x && b.vel.y == b.vel.y && b.vel.z == b.vel.z
+            assert std.f32.abs(b.pos.x) < 100000.0f32
+            assert std.f32.abs(b.pos.y) < 100000.0f32
+            assert std.f32.abs(b.pos.z) < 100000.0f32
+            i = i + 1u64
+        }
+        k = k + 1u64
+    }
+}
+
+/// Runs ONE seeded world over the seeded input stream and returns raw final
+/// observables (body count + every field of body 0) for cross-run comparison.
+fn ppt_det_final(seed: u64, ticks: u64) -> (u64, f32, f32, f32, f32, f32, f32, bool, bool, u64) {
+    let w = ppt_det_world(seed)
+    let (dts, gxs, gys, gzs) = ppt_det_inputs(seed, ticks)
+    let k = 0u64
+    while k < ticks {
+        let g = v3(gxs[k], gys[k], gzs[k])
+        phy_step(mut w, dts[k], g)
+        k = k + 1u64
+    }
+    let b = w.bodies[0]
+    return (w.bodies.len(), b.pos.x, b.pos.y, b.pos.z, b.vel.x, b.vel.y, b.vel.z, b.grounded, b.sleeping, b.sleep_ticks)
+}
+
+test "phys prop: determinism - independent constructions and double runs are bit-identical" {
+    // Two independently constructed copies of the same seeded world, stepped
+    // over the same seeded input stream, stay bit-identical every step
+    // (asserted inside, element-wise per field).
+    ppt_det_cross_check(31337u64, 250u64)
+    ppt_det_cross_check(424242u64, 300u64)
+    ppt_det_cross_check(7u64, 200u64)
+    // Double-run identity of the final observables: same seed => same raw
+    // fields, compared element-wise with exact ==.
+    let (n1, x1, y1, z1, vx1, vy1, vz1, g1, s1, t1) = ppt_det_final(31337u64, 250u64)
+    let (n2, x2, y2, z2, vx2, vy2, vz2, g2, s2, t2) = ppt_det_final(31337u64, 250u64)
+    assert n1 == n2
+    assert x1 == x2
+    assert y1 == y2
+    assert z1 == z2
+    assert vx1 == vx2
+    assert vy1 == vy2
+    assert vz1 == vz2
+    assert g1 == g2
+    assert s1 == s2
+    assert t1 == t2
+}
+
+/// One seeded sleep cycle on a dead-stop world (restitution 0 - documented:
+/// with e above roughly 0.075 the resting micro-bounce oscillation keeps the
+/// speed sum above the 0.05 sleep threshold forever, so the sleep contract
+/// only applies to the dead-stop path; the restitution envelope is pinned
+/// separately in ppt_rest_batch):
+///   phase 1 - settle from a seeded drop until the body sleeps (bounded);
+///             pins the transition tick carries sleep_ticks == 8 exactly;
+///   phase 2 - 40 more steps with NO impulse: every field stays bit-identical
+///             (sleeping bodies skip integration entirely) - monotone sleep;
+///   phase 3 - sub-threshold impulse (speed sum 0.04 <= 0.05): refused -
+///             still asleep, everything frozen element-wise;
+///   phase 4 - real impulse (vel.y = 3): wakes (sleeping false, ticks 0, body
+///             moves up), then re-settles and re-sleeps within budget.
+/// Returns (settle_steps, wake_steps, reslept).
+fn ppt_sleep_cycle(seed: u64) -> (u64, u64, bool) {
+    let w = phy_world_new()
+    assert phy_add_static(mut w, AABB3 { min: v3(-100.0f32, -2.0f32, -100.0f32), max: v3(100.0f32, 0.0f32, 100.0f32) })
+    let r = rng_new(seed ^ 0xDADA123u64)
+    let (hx, r1) = ppt_range(r, 0.3f32, 0.8f32)
+    let (sx, r2) = ppt_range(r1, -4.0f32, 4.0f32)
+    let (sz, r3) = ppt_range(r2, -4.0f32, 4.0f32)
+    let (sy, r4) = ppt_range(r3, 2.0f32, 5.0f32)
+    let (fr, r7) = ppt_range(r4, 0.3f32, 1.5f32)
+    let (gy, r8) = ppt_range(r7, -25.0f32, -8.0f32)
+    assert phy_add_body(mut w, 1u64, v3(sx, sy, sz), hx, 1.0f32, false)
+    // VERTICAL-ONLY motion (documented): the surviving residual-block engine
+    // bug needs delta.x/z != 0 to fire an out-of-band X/Z pass, so a body that
+    // only ever moves vertically is bug-immune and the sleep contract below
+    // stays fully pinned. Horizontal friction decay-to-sleep is incidental to
+    // the contract (the dead-stop reflection already zeroes vel.y) and is
+    // covered by the restitution suite instead.
+    w.bodies[0].vel = v3(0.0f32, 0.0f32, 0.0f32)
+    w.bodies[0].friction = fr
+    w.bodies[0].restitution = 0.0f32   // dead stop: the sleep contract's domain
+    let g = v3(0.0f32, gy, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+
+    // Phase 1: settle until asleep (bounded budget).
+    let settle_steps = 0u64
+    let slept = false
+    while settle_steps < 2000u64 && !slept {
+        phy_step(mut w, dt, g)
+        settle_steps = settle_steps + 1u64
+        let b = w.bodies[0]
+        // No-blowup guard - TIGHT: vertical-only motion plus the eps-gated
+        // overlap fix keep the body on or above the slab (resting sink stays
+        // at the ulp/eps scale); -0.01 has orders of magnitude of margin.
+        assert b.pos.y > -0.01f32 && b.pos.y < 200.0f32
+        if b.sleeping {
+            slept = true
+            // Transition pin: the first sleeping tick carries exactly 8 quiet
+            // grounded steps (the counter increments by one per quiet step).
+            assert b.sleep_ticks == 8u64
+        }
+    }
+    assert slept   // non-vacuity: the body must actually fall asleep
+    // Snapshot the sleeping state element-wise.
+    let snap_pos = w.bodies[0].pos
+    let snap_vel = w.bodies[0].vel
+    let snap_ticks = w.bodies[0].sleep_ticks
+    let snap_grounded = w.bodies[0].grounded
+
+    // Phase 2: monotone sleep - no impulse, nothing changes, ever.
+    let q = 0u64
+    while q < 40u64 {
+        phy_step(mut w, dt, g)
+        let b = w.bodies[0]
+        assert b.sleeping
+        assert b.pos.x == snap_pos.x && b.pos.y == snap_pos.y && b.pos.z == snap_pos.z
+        assert b.vel.x == snap_vel.x && b.vel.y == snap_vel.y && b.vel.z == snap_vel.z
+        assert b.sleep_ticks == snap_ticks
+        assert b.grounded == snap_grounded
+        q = q + 1u64
+    }
+
+    // Phase 3: sub-threshold impulse refused (speed sum 0.04 <= 0.05).
+    w.bodies[0].vel = v3(0.0f32, 0.04f32, 0.0f32)
+    phy_step(mut w, dt, g)
+    let b3 = w.bodies[0]
+    assert b3.sleeping
+    assert b3.sleep_ticks == snap_ticks
+    assert b3.pos.x == snap_pos.x && b3.pos.y == snap_pos.y && b3.pos.z == snap_pos.z
+    assert b3.vel.x == 0.0f32 && b3.vel.y == 0.04f32 && b3.vel.z == 0.0f32
+
+    // Phase 4: real impulse wakes the body; it re-settles and re-sleeps.
+    w.bodies[0].vel = v3(0.0f32, 3.0f32, 0.0f32)
+    phy_step(mut w, dt, g)
+    let b4 = w.bodies[0]
+    assert !b4.sleeping
+    assert b4.sleep_ticks == 0u64
+    assert b4.pos.y > snap_pos.y
+    let wake_steps = 0u64
+    let reslept = false
+    while wake_steps < 2000u64 && !reslept {
+        phy_step(mut w, dt, g)
+        wake_steps = wake_steps + 1u64
+        if w.bodies[0].sleeping { reslept = true }
+    }
+    assert reslept   // non-vacuity: the full wake -> settle -> sleep cycle closes
+    return (settle_steps, wake_steps, reslept)
+}
+
+test "phys prop: sleep is monotone, wakes on impulse, refuses sub-threshold nudges" {
+    let _ = ppt_sleep_cycle(11u64)
+    let _ = ppt_sleep_cycle(22u64)
+    let _ = ppt_sleep_cycle(33u64)
+    let _ = ppt_sleep_cycle(44u64)
+}
+
+/// One seeded restitution/friction batch on a floor-slab-only world (no side
+/// walls: horizontal velocity changes ONLY via friction, so the sign pin is
+/// unambiguous; gravity is vertical-only for the same reason). Single body.
+/// The pins are:
+///   - free-flight steps (not grounded before or after): mechanical energy
+///     E = 0.5*|v|^2 + g_up*y decreases by EXACTLY the semi-implicit Euler
+///     integrator loss 0.5*(g*dt)^2 within PPT_E_TOL (both directions pinned);
+///     horizontal velocity is bit-unchanged (nothing touches it);
+///   - reflection steps (grounded, left moving up, was falling): the outgoing
+///     vertical speed replicates -(incoming)*restitution within 1e-6 and stays
+///     within the [0,1] envelope (outgoing <= incoming*e <= incoming);
+///   - grounded friction steps: horizontal speed never grows and never flips
+///     sign (friction damping factor is in [0,1]); frictionless grounded steps
+///     leave horizontal velocity bit-unchanged;
+///   - non-vacuity: at least one reflection, one sliding grounded step and one
+///     free-flight step.
+/// Returns (reflections, slides, frees).
+fn ppt_rest_batch(seed: u64) -> (u64, u64, u64, u64) {
+    let w = phy_world_new()
+    assert phy_add_static(mut w, AABB3 { min: v3(-100.0f32, -2.0f32, -100.0f32), max: v3(100.0f32, 0.0f32, 100.0f32) })
+    let r = rng_new(seed ^ 0x9E3779B97F4A7C15u64)
+    let (hx, r1) = ppt_range(r, 0.3f32, 0.8f32)
+    let (sy, r2) = ppt_range(r1, 2.0f32, 6.0f32)
+    let (sign, r3) = rng_below(r2, 2u64)
+    let (sp, r4) = ppt_range(r3, 0.5f32, 2.0f32)
+    let vx0 = if sign == 0u64 { sp } else { -sp }
+    let (ef, r5) = ppt_range(r4, 0.2f32, 1.0f32)   // envelope domain [0,1]; >= 0.2 guarantees bounces
+    let (fr, r6) = ppt_range(r5, 0.0f32, 2.0f32)
+    let (gy, r7) = ppt_range(r6, -25.0f32, -8.0f32)
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, sy, 0.0f32), hx, 1.0f32, false)
+    w.bodies[0].vel = v3(vx0, 0.0f32, 0.0f32)
+    w.bodies[0].friction = fr
+    w.bodies[0].restitution = ef
+    let g = v3(0.0f32, gy, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g_up = -gy   // PE gradient magnitude (gravity_scale = 1)
+
+    let reflections = 0u64
+    let slides = 0u64
+    let frees = 0u64
+    let residual_blocks = 0u64
+    let grounded_prev = false
+    let k = 0u64
+    while k < 900u64 {
+        let bpre = w.bodies[0]
+        let e_pre = 0.5f32 * (bpre.vel.x * bpre.vel.x + bpre.vel.y * bpre.vel.y + bpre.vel.z * bpre.vel.z) + g_up * bpre.pos.y
+        phy_step(mut w, dt, g)
+        let b = w.bodies[0]
+        let e_post = 0.5f32 * (b.vel.x * b.vel.x + b.vel.y * b.vel.y + b.vel.z * b.vel.z) + g_up * b.pos.y
+        // Sanity guards - TIGHT now that the eps-gated overlap fix (round 77,
+        // second landing) closes the teleport/out-of-band-reflection paths:
+        // drift <= |vx0|*15s <= 30 << 99; bounce apex <= ~25 < 200; resting
+        // sink stays at the ulp/eps scale, so -0.01 has orders of margin.
+        assert std.f32.abs(b.pos.x) < 99.0f32 && std.f32.abs(b.pos.z) < 99.0f32
+        assert b.pos.y > -0.01f32 && b.pos.y < 200.0f32
+        let free_step = (!grounded_prev) && (!b.grounded)
+        if free_step {
+            frees = frees + 1u64
+            if b.vel.x == bpre.vel.x && b.vel.z == bpre.vel.z {
+                // Clean free flight: nothing touched the state, so the exact
+                // integrator loss applies: E_post == E_pre - 0.5*(g*dt)^2.
+                let loss = 0.5f32 * (g_up * dt) * (g_up * dt)
+                assert e_post <= e_pre - loss + PPT_E_TOL
+                assert e_post >= e_pre - loss - PPT_E_TOL
+            } else {
+                // Residual-block path: an out-of-band X/Z block rewrite hit a
+                // NON-grounded step. Round-77 history: the eps-gated overlap
+                // fix closed the pushback path, but the (now-reverted)
+                // extent-snap briefly introduced this one - phy_step's X/Z
+                // block detector compared the snapped r.max.x against the
+                // naive box0.max.x + delta.x, which differ by ~1 ulp in free
+                // flight, firing a false block that rewrites vel.x = -v*e with
+                // ZERO overlap. With the snap reverted and the gate refined,
+                // this counter must stay 0; it is counted (not silently
+                // passed) and pinned == 0 below as a standing regression
+                // guard against the residual path reopening.
+                residual_blocks = residual_blocks + 1u64
+            }
+        }
+        // Reflection event: grounded after, moving up after, was falling in.
+        let vy_in = bpre.vel.y + gy * dt
+        if b.grounded && b.vel.y > 0.0f32 && vy_in < 0.0f32 {
+            reflections = reflections + 1u64
+            // Formula replication: vel.y := -(vel.y_after_gravity) * restitution.
+            let want = (0.0f32 - vy_in) * ef
+            assert ppt_close(b.vel.y, want, 1.0e-6f32)
+            // Envelope: outgoing <= incoming * e <= incoming (e in [0,1]).
+            assert b.vel.y <= -vy_in * ef + 1.0e-6f32
+            assert b.vel.y <= -vy_in + 1.0e-6f32
+        }
+        // Friction pin on grounded steps, gated per axis on the replicated
+        // damping product being the ONLY actor on that axis. With the round-77
+        // eps-gated overlap fix in place no out-of-band X/Z block can fire on
+        // this floor-only world, so the gate should never exclude anything; it
+        // stays as defense-in-depth and documentation: a legitimate wall
+        // reflection rewrites vel BEFORE friction runs, and the sign/magnitude
+        // pin then applies exactly when the post-step velocity equals
+        // v*(1 - friction*dt) bit-for-bit. With f in [0,1] the product
+        // preserves sign and never grows, so the pins are exact (no tolerance
+        // needed once the gate holds).
+        if b.grounded {
+            let f = 1.0f32 - fr * dt
+            if f < 0.0f32 { f = 0.0f32 }
+            let exp_x = bpre.vel.x * f
+            let exp_z = bpre.vel.z * f
+            if b.vel.x == exp_x {
+                if fr > 0.0f32 {
+                    // Sign pin: friction never reverses horizontal direction.
+                    if bpre.vel.x > 0.0f32 { assert b.vel.x >= 0.0f32 }
+                    if bpre.vel.x < 0.0f32 { assert b.vel.x <= 0.0f32 }
+                    // Magnitude pin: damping never grows horizontal speed.
+                    assert std.f32.abs(b.vel.x) <= std.f32.abs(bpre.vel.x)
+                } else {
+                    // Frictionless: horizontal velocity is untouched, exactly.
+                    assert b.vel.x == bpre.vel.x
+                }
+                if std.f32.abs(b.vel.x) > 0.1f32 { slides = slides + 1u64 }
+            }
+            if b.vel.z == exp_z {
+                if fr > 0.0f32 {
+                    if bpre.vel.z > 0.0f32 { assert b.vel.z >= 0.0f32 }
+                    if bpre.vel.z < 0.0f32 { assert b.vel.z <= 0.0f32 }
+                    assert std.f32.abs(b.vel.z) <= std.f32.abs(bpre.vel.z)
+                } else {
+                    assert b.vel.z == bpre.vel.z
+                }
+            }
+        }
+        grounded_prev = b.grounded
+        k = k + 1u64
+    }
+    // Non-vacuity: bounces, sliding and free flight all exercised.
+    assert reflections >= 1u64
+    assert slides >= 1u64
+    assert frees >= 1u64
+    // Regression pin for the round-77 second fix (eps-gated overlap tests):
+    // out-of-band X/Z blocks on non-grounded steps must never fire again. A
+    // nonzero count here means the residual path reopened.
+    assert residual_blocks == 0u64
+    return (reflections, slides, frees, residual_blocks)
+}
+
+test "phys prop: restitution envelope and friction sign pins hold under seeded bounces" {
+    let _ = ppt_rest_batch(101u64)
+    let _ = ppt_rest_batch(202u64)
+    let _ = ppt_rest_batch(303u64)
+    let _ = ppt_rest_batch(404u64)
+    let _ = ppt_rest_batch(505u64)
+}
+
+/// One seeded removal-churn batch: a shadow list of live ids mirrors the
+/// world's bodies. Seeded ops (add / remove / step) run 240 iterations with a
+/// contact poll after every step, asserting after EVERY op:
+///   - shadow/world agreement: same length, same ids in the same order
+///     (removal preserves relative order; adds append);
+///   - survivor continuity: a removal snapshots every survivor's FULL state
+///     element-wise and re-finds it by id afterwards - all fields bit-identical
+///     (removal never disturbs survivors);
+///   - no dangling references: removal clears all contact memory (lengths 0);
+///     every poll key decodes to a valid ordered index pair (i < j < len);
+///   - capacity contract: phy_add_body succeeds iff len < PHY_MAX_BODIES and
+///     refuses without mutation otherwise;
+///   - finiteness/bounds on every step.
+/// Non-vacuity: adds, removes, steps and polls all exercised.
+fn ppt_churn_batch(seed: u64) -> (u64, u64, u64, u64) {
+    let statics = ppt_make_statics(seed)
+    let w = phy_world_new()
+    let si = 0u64
+    while si < statics.len() {
+        assert phy_add_static(mut w, statics[si])
+        si = si + 1u64
+    }
+    let r = rng_new(seed ^ 0xDADA99u64)
+    let shadow = Vec.new<u64>()
+    // Initial bodies.
+    let (k0, r1) = rng_below(r, 3u64)
+    let n0 = k0 + 2u64   // 2..4
+    let bi = 0u64
+    while bi < n0 {
+        let id = bi + 1u64
+        let (px, r2) = ppt_range(r1, -5.0f32, 5.0f32)
+        let (py, r3) = ppt_range(r2, 1.0f32, 4.0f32)
+        let (pz, r4) = ppt_range(r3, -5.0f32, 5.0f32)
+        let (hx, r5) = ppt_range(r4, 0.3f32, 0.6f32)
+        assert phy_add_body(mut w, id, v3(px, py, pz), hx, 1.0f32, false)
+        shadow.push(id)
+        r1 = r5
+        bi = bi + 1u64
+    }
+    let g = v3(0.0f32, -15.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let next_id = n0 + 1u64
+    let adds_ok = 0u64
+    let removes_ok = 0u64
+    let steps_done = 0u64
+    let polls_done = 0u64
+    let refusals = 0u64
+    let op = 0u64
+    while op < 240u64 {
+        let (kind, rnext) = rng_below(r, 10u64)
+        r = rnext
+        if kind < 4u64 {
+            // ADD: new unique id; succeeds iff capacity remains.
+            let room = shadow.len() < PHY_MAX_BODIES
+            let (px, r2) = ppt_range(r, -6.0f32, 6.0f32)
+            let (py, r3) = ppt_range(r2, 1.0f32, 5.0f32)
+            let (pz, r4) = ppt_range(r3, -6.0f32, 6.0f32)
+            let (hx, r5) = ppt_range(r4, 0.3f32, 0.6f32)
+            let added = phy_add_body(mut w, next_id, v3(px, py, pz), hx, 1.0f32, false)
+            r = r5
+            assert added == room
+            if added {
+                shadow.push(next_id)
+                adds_ok = adds_ok + 1u64
+            } else {
+                refusals = refusals + 1u64
+                assert w.bodies.len() == shadow.len()   // refusal without mutation
+            }
+            next_id = next_id + 1u64
+        } else if kind < 7u64 {
+            // REMOVE: pick a live id from the shadow; survivors must be
+            // bit-identical afterwards (full-state continuity).
+            if shadow.len() > 0u64 {
+                let (idx, r2) = rng_below(r, shadow.len())
+                r = r2
+                let victim = shadow[idx]
+                // Snapshot survivors (full Copy state) before the removal.
+                let snap = Vec.new<PhyBody>()
+                let s = 0u64
+                while s < w.bodies.len() {
+                    snap.push(w.bodies[s])
+                    s = s + 1u64
+                }
+                assert phy_remove_body(mut w, victim)
+                removes_ok = removes_ok + 1u64
+                // Contact memory clears with the removal (index-shift contract).
+                assert w.ov_prev.len() == 0u64
+                assert w.ev_entered.len() == 0u64
+                assert w.ev_exited.len() == 0u64
+                // Shadow update: drop the victim, keep relative order.
+                let ns = Vec.new<u64>()
+                let t = 0u64
+                while t < shadow.len() {
+                    if shadow[t] != victim { ns.push(shadow[t]) }
+                    t = t + 1u64
+                }
+                shadow = ns
+                // Survivor continuity: every snapshot entry re-found by id,
+                // every field bit-identical (element-wise, fail-closed).
+                let u = 0u64
+                while u < snap.len() {
+                    let sb = snap[u]
+                    if sb.id != victim {
+                        let vidx = 0u64
+                        let found = false
+                        let v = 0u64
+                        while v < w.bodies.len() {
+                            if w.bodies[v].id == sb.id { vidx = v; found = true; break }
+                            v = v + 1u64
+                        }
+                        assert found
+                        let nb = w.bodies[vidx]
+                        assert nb.pos.x == sb.pos.x && nb.pos.y == sb.pos.y && nb.pos.z == sb.pos.z
+                        assert nb.vel.x == sb.vel.x && nb.vel.y == sb.vel.y && nb.vel.z == sb.vel.z
+                        assert nb.half == sb.half
+                        assert nb.gravity_scale == sb.gravity_scale
+                        assert nb.grounded == sb.grounded
+                        assert nb.is_trigger == sb.is_trigger
+                        assert nb.sleeping == sb.sleeping
+                        assert nb.sleep_ticks == sb.sleep_ticks
+                        assert nb.friction == sb.friction
+                        assert nb.restitution == sb.restitution
+                        assert nb.layer == sb.layer
+                        assert nb.mask == sb.mask
+                    }
+                    u = u + 1u64
+                }
+                // Order stability: world ids match the shadow element-wise.
+                assert w.bodies.len() == shadow.len()
+                let z = 0u64
+                while z < shadow.len() {
+                    assert w.bodies[z].id == shadow[z]
+                    z = z + 1u64
+                }
+            } else {
+                // Empty world: removal of an absent id is a loud no-op.
+                assert !phy_remove_body(mut w, 999999u64)
+                assert w.bodies.len() == 0u64
+            }
+        } else {
+            // STEP + contact poll.
+            phy_step(mut w, dt, g)
+            steps_done = steps_done + 1u64
+            // TIGHT bounds: churn bodies spawn at x/z in [-5,5], y in [1,5]
+            // with ZERO velocity and dead-stop restitution - motion is a
+            // vertical fall plus bounded MTV drift (<= ~10 units), so the
+            // caps carry >= 5x margin and the floor cap sits at resting-sink
+            // scale.
+            let i = 0u64
+            while i < w.bodies.len() {
+                let b = w.bodies[i]
+                assert b.pos.x == b.pos.x && b.pos.y == b.pos.y && b.pos.z == b.pos.z
+                assert std.f32.abs(b.pos.x) < 50.0f32
+                assert std.f32.abs(b.pos.z) < 50.0f32
+                assert b.pos.y > -0.01f32 && b.pos.y < 50.0f32
+                i = i + 1u64
+            }
+            let _ev = phy_poll_events(mut w)
+            polls_done = polls_done + 1u64
+            // No dangling references: every packed key decodes to a valid
+            // ordered index pair into the CURRENT body list.
+            let a = 0u64
+            while a < w.ov_prev.len() {
+                let key = w.ov_prev[a]
+                let ki = key / 1024u64
+                let kj = key % 1024u64
+                assert ki < w.bodies.len() && kj < w.bodies.len() && ki < kj
+                a = a + 1u64
+            }
+            let a2 = 0u64
+            while a2 < w.ev_entered.len() {
+                let key = w.ev_entered[a2]
+                let ki = key / 1024u64
+                let kj = key % 1024u64
+                assert ki < w.bodies.len() && kj < w.bodies.len() && ki < kj
+                a2 = a2 + 1u64
+            }
+            let a3 = 0u64
+            while a3 < w.ev_exited.len() {
+                let key = w.ev_exited[a3]
+                let ki = key / 1024u64
+                let kj = key % 1024u64
+                assert ki < w.bodies.len() && kj < w.bodies.len() && ki < kj
+                a3 = a3 + 1u64
+            }
+        }
+        op = op + 1u64
+    }
+    // Non-vacuity: adds, removes, steps and polls all exercised.
+    assert adds_ok >= 1u64
+    assert removes_ok >= 1u64
+    assert steps_done >= 1u64
+    assert polls_done >= 1u64
+    return (adds_ok, removes_ok, steps_done, polls_done)
+}
+
+test "phys prop: removal churn keeps ids stable, memory clean, survivors continuous" {
+    let _ = ppt_churn_batch(77u64)
+    let _ = ppt_churn_batch(88u64)
+    let _ = ppt_churn_batch(99u64)
+}
+
+/// Whole-scenario runner: every suite phase over one seed family, returning
+/// raw summary observables for the double-run identity comparison. Internal
+/// assertions cover the invariants; this tuple covers cross-run reproducibility.
+fn ppt_scenario(seed: u64) -> (u64, u64, u64, f32, u64) {
+    let (c1, _s1, y1, _sl1) = ppt_containment_batch(seed)
+    let (_r1, _sl1b, _f1, _rb1) = ppt_rest_batch(seed + 1u64)
+    let (settle, _wake, _rs) = ppt_sleep_cycle(seed + 2u64)
+    let (adds, removes, _steps, _polls) = ppt_churn_batch(seed + 3u64)
+    // Non-vacuity of the union: collision + sleep transition + removal.
+    assert c1 >= 1u64
+    assert settle >= 1u64
+    assert removes >= 1u64
+    return (c1, removes, adds, y1, settle)
+}
+
+test "phys prop: whole-scenario double-run identity" {
+    let (a1, a2, a3, a4, a5) = ppt_scenario(2026u64)
+    let (b1, b2, b3, b4, b5) = ppt_scenario(2026u64)
+    assert a1 == b1
+    assert a2 == b2
+    assert a3 == b3
+    assert a4 == b4
+    assert a5 == b5
+    // Divergence sanity: a different seed explores a different outcome (raw
+    // fields compared element-wise, never folded hashes).
+    let (c1, c2, c3, c4, c5) = ppt_scenario(2027u64)
+    assert (a1 != c1) || (a2 != c2) || (a3 != c3) || (a4 != c4) || (a5 != c5)
+}

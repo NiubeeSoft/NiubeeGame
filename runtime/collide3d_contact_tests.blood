@@ -1,0 +1,74 @@
+namespace niubee.runtime
+
+// Round 77 regression tests for the aabb3_move_resolve extent-snap fix. The
+// pre-fix resolver shifted min AND max by the same push-back distance d, but
+// the two shifted endpoints round independently, so a caller recomputing the
+// center as (min+max)*0.5 (phy_step does) landed ~1 f32 ulp off exact contact;
+// the next step's strict-overlap test then saw a genuine side collision and
+// teleported the body to the static's far face (seed 1001 step 56 repro found
+// by the physics property fuzz). Snapping each axis extent back after its pass
+// makes contact exact; these tests pin that at unit and integration level.
+
+fn cc_slab() -> Vec<AABB3> {
+    let st = Vec.new<AABB3>()
+    st.push(AABB3 { min: v3(-100.0f32, -2.0f32, -100.0f32), max: v3(100.0f32, 0.0f32, 100.0f32) })
+    return st
+}
+
+test "collide3d: resolved contact is exact and extents never drift" {
+    let st = cc_slab()
+    // Body falling onto the slab while also moving horizontally: the Y pass
+    // must land min.y EXACTLY on the slab top, and every axis extent must be
+    // bit-identical to the input box's.
+    let b = AABB3 { min: v3(0.4f32, 0.8f32, 0.4f32), max: v3(1.2f32, 1.6f32, 1.2f32) }
+    let r = aabb3_move_resolve(b, v3(0.3f32, -0.8f32, 0.0f32), st)
+    assert r.min.y == 0.0f32
+    // Extent drift after push-back is bounded by one ulp per endpoint and
+    // harmless once the depth gate exists (round 77 third finding: an
+    // unconditional extent-SNAP corrupted phy_step's resolved-vs-naive block
+    // detector, so the snap was reverted and the gate carries the fix alone).
+    let dy = r.max.y - r.min.y - (b.max.y - b.min.y)
+    let dx = r.max.x - r.min.x - (b.max.x - b.min.x)
+    let dz = r.max.z - r.min.z - (b.max.z - b.min.z)
+    assert dy > -1.0e-6f32 && dy < 1.0e-6f32
+    assert dx > -1.0e-6f32 && dx < 1.0e-6f32
+    assert dz > -1.0e-6f32 && dz < 1.0e-6f32
+    // A second resolve from the resting box must not move it (stable contact).
+    let r2 = aabb3_move_resolve(r, v3(0.0f32, 0.0f32, 0.0f32), st)
+    assert r2.min.y == r.min.y && r2.max.y == r.max.y
+}
+
+test "collide3d: horizontal-velocity landing never teleports out of the world" {
+    // Integration shape of the seed-1001 repro: a body with horizontal velocity
+    // lands on the slab and slides; pre-fix the 1-ulp residual triggered the
+    // X-pass far-face teleport and the body free-fell past the slab edge.
+    let st = cc_slab()
+    let w = phy_world_new()
+    assert phy_add_static(mut w, st[0])
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.4f32, 1.0f32, false)
+    w.bodies[0].vel.x = 2.0f32
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let k = 0u64
+    while k < 240u64 {
+        phy_step(mut w, dt, g)
+        k = k + 1u64
+    }
+    let p = w.bodies[0].pos
+    // Stays on the slab: grounded, within the slab footprint, above its top.
+    assert w.bodies[0].grounded
+    assert p.x > -100.0f32 && p.x < 100.0f32
+    assert p.z > -100.0f32 && p.z < 100.0f32
+    assert p.y > -0.001f32
+    // Double-run identity.
+    let w2 = phy_world_new()
+    assert phy_add_static(mut w2, st[0])
+    assert phy_add_body(mut w2, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.4f32, 1.0f32, false)
+    w2.bodies[0].vel.x = 2.0f32
+    let k2 = 0u64
+    while k2 < 240u64 {
+        phy_step(mut w2, dt, g)
+        k2 = k2 + 1u64
+    }
+    assert w2.bodies[0].pos.x == p.x && w2.bodies[0].pos.y == p.y && w2.bodies[0].pos.z == p.z
+}

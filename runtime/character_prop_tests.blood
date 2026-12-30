@@ -1,0 +1,299 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property-based tests for the character controller (campaign-4 round 77,
+// optional companion to physics_prop_tests.blood). char_step is a PURE kernel
+// - (CbWorld, CharBody, wish, gravity, dt, max_slope_rad, snap) in, state
+// lives in the body - so the whole movement contract is pinnable headlessly
+// with no live-loop context (mini_engine rebuilds the collision world each
+// tick and calls char_step with explicit arguments, exactly like these suites
+// do). It never touches aabb3_move_resolve (ground queries + direct snap
+// assignment), so the round-77 contact-residual bug family cannot reach it.
+// Follows the R64/R70/R71/R72 impl-fuzz precedent: seeded deterministic
+// iteration via the engine xorshift RNG (rng_below for seed-derived integers),
+// element-wise assertions (never folded hashes for equality), fail-closed loud
+// asserts, non-vacuity guards.
+//
+// Coverage:
+//   1. grounded/snap semantics over seeded slope configurations: an airborne
+//      body is never grounded and always moving down; a grounded body's vel.y
+//      is exactly zero, its feet sit exactly on the highest surface (the query
+//      formula replicated element-wise), on_slope mirrors ramp membership, and
+//      uphill walking is monotone;
+//   2. steep-slope refusal: seeded approaches against a fixed steep ramp never
+//      climb it (the steep-ahead gate acts as a wall);
+//   3. determinism: identical seeded worlds + bodies + input sequences step to
+//      bit-identical states across double runs (element-wise per field, exact
+//      ==).
+//
+// Scenario geometry note: the walk scenario places ONE gentle ramp (rise/run
+// <= 0.4, below tan of every seeded max_slope in [0.6, 0.9] rad) on the walk
+// side so every batch is guaranteed to exercise ramp contact (non-vacuity);
+// the steep scenario uses a fixed 3-rise-over-1-run ramp (tan 3.0 > any seeded
+// max_slope) and constrains start/speed so the body always grounds BEFORE the
+// ramp base (otherwise it could fly through the footprint airborne - the
+// steep-ahead gate only acts while grounded, a documented controller
+// limitation).
+// ============================================================================
+
+fn cppt_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+/// Uniform float in [0,1) from rng_below's 48-bit rejection space (R71: the
+/// first rng_f32 draw off a fresh seed is weakly mixed; rng_below is the
+/// sanctioned uniform integer source).
+fn cppt_unit(r: Rng) -> (f32, Rng) {
+    let (v, r2) = rng_below(r, 1048576u64)
+    return (v.to_f32() / 1048576.0f32, r2)
+}
+
+/// Uniform float in [lo, hi) from the unit draw.
+fn cppt_range(r: Rng, lo: f32, hi: f32) -> (f32, Rng) {
+    let (f, r2) = cppt_unit(r)
+    return (lo + f * (hi - lo), r2)
+}
+
+/// Ramp surface height at (x, z), replicating cb_ground_query's linear
+/// interpolation with the same formula and operation order.
+fn cppt_ramp_h(r: Ramp3, x: f32, z: f32) -> f32 {
+    let t = if r.axis == 0u64 {
+        if r.x1 > r.x0 { (x - r.x0) / (r.x1 - r.x0) } else { 0.0f32 }
+    } else {
+        if r.z1 > r.z0 { (z - r.z0) / (r.z1 - r.z0) } else { 0.0f32 }
+    }
+    return r.y_lo + (r.y_hi - r.y_lo) * t
+}
+
+/// Highest surface under (x, z) for the scenario worlds (flat slab top 0 plus
+/// the single ramp): replicates cb_ground_query's winner selection.
+fn cppt_surface_h(w: CbWorld, x: f32, z: f32) -> f32 {
+    let h = 0.0f32
+    let i = 0u64
+    while i < w.ramps.len() {
+        let r = w.ramps[i]
+        if x >= r.x0 && x <= r.x1 && z >= r.z0 && z <= r.z1 {
+            let rh = cppt_ramp_h(r, x, z)
+            if rh > h { h = rh }
+        }
+        i = i + 1u64
+    }
+    return h
+}
+
+/// Ramp-membership predicate matching the engine's on_slope semantics: inside
+/// the footprint AND strictly above the slab top (at the exact low edge the
+/// ramp height ties the slab and the query's strict > keeps the slab winner,
+/// so on_slope is false there too).
+fn cppt_on_ramp(w: CbWorld, x: f32, z: f32) -> bool {
+    let i = 0u64
+    while i < w.ramps.len() {
+        let r = w.ramps[i]
+        if x >= r.x0 && x <= r.x1 && z >= r.z0 && z <= r.z1 && cppt_ramp_h(r, x, z) > 0.0f32 {
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Seeded walk world: flat slab (top y=0, +/-30) plus ONE gentle ramp on the
+/// walk side (rise/run <= 0.4 < tan of every seeded max_slope), low edge
+/// adjacent to the origin so the body always walks UPHILL. Deterministic for
+/// a given seed. Returns (world, ramp direction sign).
+fn cppt_make_walk_world(seed: u64, dir: f32, rise: f32) -> CbWorld {
+    let w = cb_world_new()
+    assert cb_add_static(mut w, AABB3 { min: v3(-30.0f32, -2.0f32, -30.0f32), max: v3(30.0f32, 0.0f32, 30.0f32) })
+    if dir > 0.0f32 {
+        // Rises toward +x: low edge at x=2 (next to the origin), high at x=6.
+        assert cb_add_ramp(mut w, Ramp3 { axis: 0u64, x0: 2.0f32, z0: -4.0f32, x1: 6.0f32, z1: 4.0f32, y_lo: 0.0f32, y_hi: rise })
+    } else {
+        // Rises toward -x: low edge at x=-2, high at x=-6.
+        assert cb_add_ramp(mut w, Ramp3 { axis: 0u64, x0: -6.0f32, z0: -4.0f32, x1: -2.0f32, z1: 4.0f32, y_lo: rise, y_hi: 0.0f32 })
+    }
+    return w
+}
+
+/// One seeded walk scenario: drop from a seeded height, walk uphill across the
+/// seeded ramp, step 240 ticks (4 s, travel <= 16 units << 30 slab). Pins EVERY
+/// step (see file header), guards non-vacuity (landing + ramp contact +
+/// airborne all exercised), and returns (final body, landings, on_slope steps,
+/// airborne steps) for the double-run comparison.
+fn cppt_walk_scenario(seed: u64) -> (CharBody, u64, u64, u64) {
+    let r = rng_new(seed ^ 0xC4A17u64)
+    let (sign, r1) = rng_below(r, 2u64)
+    let dir = if sign == 0u64 { 1.0f32 } else { -1.0f32 }
+    let (half, r2) = cppt_range(r1, 0.3f32, 0.5f32)
+    let (y0, r3) = cppt_range(r2, 0.5f32, 3.0f32)
+    let (speed, r4) = cppt_range(r3, 2.0f32, 4.0f32)
+    let (rise, r5) = cppt_range(r4, 0.5f32, 1.6f32)
+    let (grav, r6) = cppt_range(r5, -20.0f32, -12.0f32)
+    let (max_slope, r7) = cppt_range(r6, 0.6f32, 0.9f32)
+    let (snap, r8) = cppt_range(r7, 0.2f32, 0.5f32)
+    let w = cppt_make_walk_world(seed, dir, rise)
+    let cb = char_new(0.0f32, y0, 0.0f32, half, 1.6f32)
+    let wish = v3(dir * speed, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+
+    let landings = 0u64
+    let on_slope_seen = 0u64
+    let airborne = 0u64
+    let grounded_prev = false
+    let prev_y = cb.pos.y
+    let k = 0u64
+    while k < 240u64 {
+        char_step(w, mut cb, wish, grav, dt, max_slope, snap)
+        // Finiteness + bounds (travel <= 16 units; apex stays low - no jumps).
+        assert cb.pos.x == cb.pos.x
+        assert cb.pos.y == cb.pos.y
+        assert cb.pos.z == cb.pos.z
+        assert std.f32.abs(cb.pos.x) < 29.0f32
+        // z never moves: wish.z = 0 and no z-force exists in the scenario.
+        assert cb.pos.z == 0.0f32
+        assert cb.pos.y > -0.01f32 && cb.pos.y < 20.0f32
+        if cb.grounded {
+            // Grounded semantics: the snap zeroes vertical velocity exactly,
+            // and the feet sit exactly on the highest surface (query formula
+            // replicated element-wise).
+            assert cb.vel.y == 0.0f32
+            let sh = cppt_surface_h(w, cb.pos.x, cb.pos.z)
+            assert cppt_close(cb.pos.y, sh, 1.0e-4f32)
+            // on_slope mirrors ramp membership (low-edge tie -> slab winner).
+            let on_ramp = cppt_on_ramp(w, cb.pos.x, cb.pos.z)
+            assert cb.on_slope == on_ramp
+            if on_ramp {
+                on_slope_seen = on_slope_seen + 1u64
+                // Uphill walking is monotone (gentle ramp, never gated).
+                assert cb.pos.y >= prev_y - 1.0e-4f32
+            }
+            if !grounded_prev { landings = landings + 1u64 }
+        } else {
+            airborne = airborne + 1u64
+            // Airborne bodies are always moving down (no jump in this
+            // scenario: want_jump stays false, nothing launches upward).
+            assert cb.vel.y < 0.0f32
+        }
+        prev_y = cb.pos.y
+        grounded_prev = cb.grounded
+        k = k + 1u64
+    }
+    // Non-vacuity: landing, ramp contact and airborne time all exercised.
+    assert landings >= 1u64
+    assert on_slope_seen >= 1u64
+    assert airborne >= 1u64
+    return (cb, landings, on_slope_seen, airborne)
+}
+
+test "char prop: grounded/snap semantics and ramp tracking hold over seeded slope configurations" {
+    // Six seeds over varied ramp heights, walk directions, speeds, gravity,
+    // slope limits and snap distances; every step of every scenario asserts
+    // the grounded/snap/tracking invariants + non-vacuity.
+    let _ = cppt_walk_scenario(1001u64)
+    let _ = cppt_walk_scenario(2002u64)
+    let _ = cppt_walk_scenario(3003u64)
+    let _ = cppt_walk_scenario(4004u64)
+    let _ = cppt_walk_scenario(12345u64)
+    let _ = cppt_walk_scenario(987654u64)
+}
+
+/// One seeded steep-refusal scenario: a fixed steep ramp (3 rise over 1 run,
+/// tan 3.0 - steeper than any seeded max_slope) against a seeded approach.
+/// Start/speed are constrained so the body always grounds BEFORE the ramp base
+/// (the steep-ahead gate only acts while grounded - documented controller
+/// limitation), then pins EVERY step: the body never climbs past the base
+/// region (pos.x < 2.3, pos.y < 0.5 - the ramp reaches 3.0), stays grounded,
+/// and never reports slope state above the ramp's toe.
+fn cppt_steep_scenario(seed: u64) -> (f32, f32, bool, u64) {
+    let w = cb_world_new()
+    assert cb_add_static(mut w, AABB3 { min: v3(-30.0f32, -2.0f32, -30.0f32), max: v3(30.0f32, 0.0f32, 30.0f32) })
+    // Steep ramp: 3 units up over 1 unit (~71.6 degrees) from x=2 to x=3.
+    assert cb_add_ramp(mut w, Ramp3 { axis: 0u64, x0: 2.0f32, z0: -5.0f32, x1: 3.0f32, z1: 5.0f32, y_lo: 0.0f32, y_hi: 3.0f32 })
+    let r = rng_new(seed ^ 0x57EEDu64)
+    let (sx, r1) = cppt_range(r, -3.0f32, -1.0f32)
+    let (y0, r2) = cppt_range(r1, 0.5f32, 3.0f32)
+    let (speed, r3) = cppt_range(r2, 2.0f32, 3.0f32)
+    let (grav, r4) = cppt_range(r3, -20.0f32, -12.0f32)
+    let (max_slope, r5) = cppt_range(r4, 0.6f32, 0.9f32)
+    let (snap, r6) = cppt_range(r5, 0.2f32, 0.5f32)
+    let cb = char_new(sx, y0, 0.0f32, 0.4f32, 1.6f32)
+    let wish = v3(speed, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+
+    let landings = 0u64
+    let grounded_prev = false
+    let k = 0u64
+    while k < 240u64 {
+        char_step(w, mut cb, wish, grav, dt, max_slope, snap)
+        assert cb.pos.x == cb.pos.x && cb.pos.y == cb.pos.y && cb.pos.z == cb.pos.z
+        // Refusal pins: never climbs the steep face - the base region caps
+        // both coordinates (the ramp toe sits at x=2, y=0; the body may stand
+        // on the ramp's lowest snap-reachable sliver, y <= 0.25 there). They
+        // activate from the FIRST grounding onward: the initial drop starts
+        // above 0.5 by construction and falls through it legitimately.
+        if grounded_prev || cb.grounded {
+            assert cb.pos.x < 2.3f32
+            assert cb.pos.y < 0.5f32
+        }
+        assert cb.pos.y > -0.01f32
+        assert cb.pos.z == 0.0f32
+        if cb.grounded {
+            assert cb.vel.y == 0.0f32
+            if !grounded_prev { landings = landings + 1u64 }
+        }
+        grounded_prev = cb.grounded
+        k = k + 1u64
+    }
+    // Non-vacuity: the body must have landed and stayed grounded at the base.
+    assert landings >= 1u64
+    assert cb.grounded
+    return (cb.pos.x, cb.pos.y, cb.grounded, landings)
+}
+
+test "char prop: steep slopes refuse climbing across seeded approaches" {
+    let _ = cppt_steep_scenario(11u64)
+    let _ = cppt_steep_scenario(22u64)
+    let _ = cppt_steep_scenario(33u64)
+    let _ = cppt_steep_scenario(44u64)
+    let _ = cppt_steep_scenario(55u64)
+}
+
+test "char prop: character stepping is deterministic under double runs" {
+    // Walk scenario: same seed => same world, body and input sequence =>
+    // bit-identical final state, compared element-wise per field with exact ==.
+    let (ca, la, oa, aa) = cppt_walk_scenario(31337u64)
+    let (cb2, lb, ob, ab) = cppt_walk_scenario(31337u64)
+    assert la == lb
+    assert oa == ob
+    assert aa == ab
+    assert ca.pos.x == cb2.pos.x
+    assert ca.pos.y == cb2.pos.y
+    assert ca.pos.z == cb2.pos.z
+    assert ca.vel.x == cb2.vel.x
+    assert ca.vel.y == cb2.vel.y
+    assert ca.vel.z == cb2.vel.z
+    assert ca.grounded == cb2.grounded
+    assert ca.on_slope == cb2.on_slope
+    assert ca.air_ticks == cb2.air_ticks
+    assert ca.jumps_used == cb2.jumps_used
+    // A second seed family, same contract.
+    let (da, _, _, _) = cppt_walk_scenario(424242u64)
+    let (db, _, _, _) = cppt_walk_scenario(424242u64)
+    assert da.pos.x == db.pos.x
+    assert da.pos.y == db.pos.y
+    assert da.vel.y == db.vel.y
+    assert da.grounded == db.grounded
+    assert da.on_slope == db.on_slope
+    // Steep scenario double-run identity (raw observables).
+    let (xa, ya, ga, na) = cppt_steep_scenario(77u64)
+    let (xb, yb, gb, nb) = cppt_steep_scenario(77u64)
+    assert xa == xb
+    assert ya == yb
+    assert ga == gb
+    assert na == nb
+    // Divergence sanity: a different seed explores a different outcome (raw
+    // fields compared element-wise, never folded hashes).
+    let (ea, _, _, _) = cppt_walk_scenario(31337u64)
+    let (fa, _, _, _) = cppt_walk_scenario(31338u64)
+    assert (ea.pos.x != fa.pos.x) || (ea.pos.y != fa.pos.y) || (ea.grounded != fa.grounded) || (ea.on_slope != fa.on_slope)
+}

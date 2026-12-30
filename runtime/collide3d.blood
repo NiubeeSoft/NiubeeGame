@@ -168,9 +168,50 @@ pub fn ray3_mesh(ro: Vec3, rd: Vec3, m: Mesh) -> Option<(f32, u64)> {
     return .Some((bt, bi))
 }
 
+/// Sub-epsilon collision gate (round 77, second fix): f32 representation
+/// residuals of order one ulp (~6e-8 at unit scale) must never read as
+/// collisions, or a resting body's 1-ulp-below-face residual triggers a
+/// genuine-looking side push-back that teleports it across the static. The
+/// gate requires EVERY axis intersection depth to exceed MOVE_RESOLVE_EPS
+/// before any pass pushes back; genuine penetrations are orders of magnitude
+/// deeper and resolve exactly as before. Precedent for epsilon-box reasoning:
+/// phy_cast_shape's eps_box expansion (physics_comp.blood:421).
+pub const MOVE_RESOLVE_EPS: f32 = 1.0e-6f32
+
+/// Strict intersection whose every axis PENETRATION DEPTH exceeds
+/// MOVE_RESOLVE_EPS. Depth per axis is the intersection span
+/// min(r.max, s.max) - max(r.min, s.min): the resting-body residual gives a
+/// Y depth of one ulp (gated out), while genuine penetrations are orders of
+/// magnitude deeper and resolve exactly as before.
+fn aabb3_overlap_gated(r: AABB3, s: AABB3) -> bool {
+    // Strict intersection first (the pre-gate semantics).
+    if !(r.min.x < s.max.x && r.max.x > s.min.x) { return false }
+    if !(r.min.y < s.max.y && r.max.y > s.min.y) { return false }
+    if !(r.min.z < s.max.z && r.max.z > s.min.z) { return false }
+    // Depth gate on axes where the static has NONZERO extent: plane-like
+    // degenerate statics (zero extent on an axis, e.g. the ground plane
+    // represented as min.y == max.y) carry no penetration depth to measure,
+    // so they keep pure strict-crossing semantics; solid statics gate out
+    // sub-ulp residuals that would otherwise read as side collisions.
+    let ex = s.max.x - s.min.x
+    let ey = s.max.y - s.min.y
+    let ez = s.max.z - s.min.z
+    let lo_x = if r.min.x > s.min.x { r.min.x } else { s.min.x }
+    let hi_x = if r.max.x < s.max.x { r.max.x } else { s.max.x }
+    let lo_y = if r.min.y > s.min.y { r.min.y } else { s.min.y }
+    let hi_y = if r.max.y < s.max.y { r.max.y } else { s.max.y }
+    let lo_z = if r.min.z > s.min.z { r.min.z } else { s.min.z }
+    let hi_z = if r.max.z < s.max.z { r.max.z } else { s.max.z }
+    let okx = ex == 0.0f32 || (hi_x - lo_x) > MOVE_RESOLVE_EPS
+    let oky = ey == 0.0f32 || (hi_y - lo_y) > MOVE_RESOLVE_EPS
+    let okz = ez == 0.0f32 || (hi_z - lo_z) > MOVE_RESOLVE_EPS
+    return okx && oky && okz
+}
+
 /// Move box `b` by `delta`, resolving against static boxes axis-by-axis
 /// (X, then Y, then Z) with push-back-to-contact on overlap. Returns the
-/// resolved box; resting contact (zero penetration) is stable.
+/// resolved box; resting contact (zero penetration) is stable. Overlaps are
+/// depth-gated (MOVE_RESOLVE_EPS) so sub-ulp residuals never push back.
 pub fn aabb3_move_resolve(b: AABB3, delta: Vec3, statics: Vec<AABB3>) -> AABB3 {
     // Value in / value out: work on a local copy so callers never need `mut`.
     let r = b
@@ -182,7 +223,7 @@ pub fn aabb3_move_resolve(b: AABB3, delta: Vec3, statics: Vec<AABB3>) -> AABB3 {
         let i = 0u64
         while i < n {
             let s = statics[i]
-            if aabb3_overlap(r, s) {
+            if aabb3_overlap_gated(r, s) {
                 if delta.x > 0.0f32 {
                     let d = r.max.x - s.min.x
                     r.min.x = r.min.x - d
@@ -203,7 +244,7 @@ pub fn aabb3_move_resolve(b: AABB3, delta: Vec3, statics: Vec<AABB3>) -> AABB3 {
         let i = 0u64
         while i < n {
             let s = statics[i]
-            if aabb3_overlap(r, s) {
+            if aabb3_overlap_gated(r, s) {
                 if delta.y > 0.0f32 {
                     let d = r.max.y - s.min.y
                     r.min.y = r.min.y - d
@@ -224,7 +265,7 @@ pub fn aabb3_move_resolve(b: AABB3, delta: Vec3, statics: Vec<AABB3>) -> AABB3 {
         let i = 0u64
         while i < n {
             let s = statics[i]
-            if aabb3_overlap(r, s) {
+            if aabb3_overlap_gated(r, s) {
                 if delta.z > 0.0f32 {
                     let d = r.max.z - s.min.z
                     r.min.z = r.min.z - d
