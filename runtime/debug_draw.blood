@@ -1,0 +1,202 @@
+namespace niubee.runtime
+
+// Debug-draw kernel (campaign 4 round 32, debugviz R1): the engine's first
+// debug-visualization primitives - a fixed-capacity insertion-order shape table
+// plus software rasterization into the deterministic framebuffer. Render-side
+// only: nothing here reads or mutates simulation state, so determinism is
+// untouched (the screen-shake render-offset precedent). Shapes are flat Copy
+// records in a lifecycle-style capacity-refusing table; the game side rebuilds
+// the table every render frame (clear then push), insertion order is draw order, and the
+// rasterizer works in integer pixel space with explicit bounds checks - pure
+// memory + integer math, byte-identical on desktop, WASM and mobile like the
+// framebuffer itself. Text labels stay on the existing font_emit / fb_draw_text
+// paths: the kernel remains purely numeric (the domain-agnostic precedent).
+
+/// Maximum shapes in one debug-draw world (lifecycle LC_MAX_NODES discipline,
+/// sized for demo scenes: entities + platforms + navmesh edges + margin).
+pub const DG_MAX_SHAPES: u64 = 512u64
+
+/// Shape kinds. Coordinates reuse one field set per kind (minimal record, the
+/// LcCall three-field spirit): POINT uses (x, y); LINE runs (x, y) -> (hw, hh)
+/// with the second endpoint borrowing the half-extent slots; RECT is centered
+/// at (x, y) with half-extents (hw, hh), aligned to the instance-quad lanes;
+/// CIRCLE is centered at (x, y) with radius hw. Unknown kinds fail closed.
+pub const DG_POINT: u64 = 0u64
+pub const DG_LINE: u64 = 1u64
+pub const DG_RECT: u64 = 2u64
+pub const DG_CIRCLE: u64 = 3u64
+
+/// One debug shape: flat Copy record with an RGBA8-packed color (alpha byte
+/// reserved - the rasterizer writes opaque pixels, the framebuffer forces 255).
+@derive(Copy) pub struct DgShape {
+    pub kind: u64
+    pub x: f32
+    pub y: f32
+    pub hw: f32
+    pub hh: f32
+    pub rgba: u32
+}
+
+
+/// A debug-draw world: the flat shape table. Non-Copy heap holder (the
+/// LcWorld precedent); rebuilt every render frame by the game side.
+pub struct DgWorld {
+    pub shapes: Vec<DgShape>
+}
+
+
+/// Create an empty debug-draw world - constructor in minimal deterministic form.
+pub fn dg_world_new() -> DgWorld {
+    return DgWorld { shapes: Vec.new<DgShape>() }
+}
+
+
+/// Append a shape - refuses at capacity rather than silently dropping (the
+/// lc_add precedent). Returns false when the table is full.
+pub fn dg_push(mut w: DgWorld, s: DgShape) -> bool {
+    if w.shapes.len() >= DG_MAX_SHAPES { return false }
+    w.shapes.push(s)
+    return true
+}
+
+
+/// Clear the table for the next frame's rebuild - cannot fail; composes the
+/// vector's clear in minimal deterministic form.
+pub fn dg_clear(mut w: DgWorld) {
+    w.shapes.clear()
+}
+
+
+/// Number of queued shapes - read-only observation.
+pub fn dg_count(w: DgWorld) -> u64 {
+    return w.shapes.len()
+}
+
+
+/// Plot one pixel with explicit bounds checking: negative or oversized integer
+/// coordinates are ignored (the framebuffer's own guard would also catch them,
+/// but the explicit check keeps the intent readable and avoids relying on
+/// conversion-wrap behavior).
+fn dg_plot(mut fb: Framebuffer, x: i64, y: i64, r: u8, g: u8, b: u8) {
+    let fw = fb.w.to_i64()
+    let fh = fb.h.to_i64()
+    if x >= 0i64 && y >= 0i64 && x < fw && y < fh {
+        fb_set_pixel(mut fb, x.to_u64(), y.to_u64(), r, g, b)
+    }
+}
+
+
+/// Integer Bresenham line, endpoints inclusive (the recommended deterministic
+/// rasterizer: no float drift, matching the framebuffer's integer pixel model).
+/// The step guard scales with the framebuffer dimensions so even absurd
+/// coordinates terminate deterministically instead of looping.
+fn dg_line(mut fb: Framebuffer, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8) {
+    let dx = if x1 > x0 { x1 - x0 } else { x0 - x1 }
+    let dy = if y1 > y0 { y1 - y0 } else { y0 - y1 }
+    let sx = if x0 < x1 { 1i64 } else { -1i64 }
+    let sy = if y0 < y1 { 1i64 } else { -1i64 }
+    let err = dx - dy
+    let cx = x0
+    let cy = y0
+    let lim = (fb.w + fb.h) * 2u64 + 4u64
+    let steps = 0u64
+    while !(cx == x1 && cy == y1) && steps < lim {
+        dg_plot(mut fb, cx, cy, r, g, b)
+        let e2 = err * 2i64
+        if e2 > -dy {
+            err = err - dy
+            cx = cx + sx
+        }
+        if e2 < dx {
+            err = err + dx
+            cy = cy + sy
+        }
+        steps = steps + 1u64
+    }
+    dg_plot(mut fb, x1, y1, r, g, b)
+}
+
+
+/// Axis-aligned rectangle BORDER (one-pixel outline): full top/bottom rows and
+/// connecting side columns. Corner ordering normalizes automatically so
+/// negative half-extents behave.
+fn dg_rect_border(mut fb: Framebuffer, x0: i64, y0: i64, x1: i64, y1: i64, r: u8, g: u8, b: u8) {
+    let lx = if x0 < x1 { x0 } else { x1 }
+    let hx = if x0 < x1 { x1 } else { x0 }
+    let ly = if y0 < y1 { y0 } else { y1 }
+    let hy = if y0 < y1 { y1 } else { y0 }
+    let x = lx
+    while x <= hx {
+        dg_plot(mut fb, x, ly, r, g, b)
+        dg_plot(mut fb, x, hy, r, g, b)
+        x = x + 1i64
+    }
+    let y = ly + 1i64
+    while y < hy {
+        dg_plot(mut fb, lx, y, r, g, b)
+        dg_plot(mut fb, hx, y, r, g, b)
+        y = y + 1i64
+    }
+}
+
+
+/// Midpoint circle outline (classic integer algorithm): eight symmetric plots
+/// per step, deterministic, no trigonometry. Negative radii draw nothing
+/// (fail closed); the cardinal extremes always land for sane centers.
+fn dg_circle(mut fb: Framebuffer, cx: i64, cy: i64, rad: i64, r: u8, g: u8, b: u8) {
+    if rad < 0i64 { return }
+    let x = rad
+    let y = 0i64
+    let err = 1i64 - rad
+    while x >= y {
+        dg_plot(mut fb, cx + x, cy + y, r, g, b)
+        dg_plot(mut fb, cx + y, cy + x, r, g, b)
+        dg_plot(mut fb, cx - y, cy + x, r, g, b)
+        dg_plot(mut fb, cx - x, cy + y, r, g, b)
+        dg_plot(mut fb, cx - x, cy - y, r, g, b)
+        dg_plot(mut fb, cx - y, cy - x, r, g, b)
+        dg_plot(mut fb, cx + y, cy - x, r, g, b)
+        dg_plot(mut fb, cx + x, cy - y, r, g, b)
+        y = y + 1i64
+        if err < 0i64 {
+            err = err + 2i64 * y + 1i64
+        } else {
+            x = x - 1i64
+            err = err + 2i64 * (y - x) + 1i64
+        }
+    }
+}
+
+
+/// Rasterize a debug-draw world into the framebuffer, insertion order preserved
+/// (later shapes paint over earlier ones). f32 coordinates truncate toward zero
+/// into integer pixel space (the conversion's documented semantics); extreme
+/// values wrap per conversion rules and simply fall outside sane framebuffers.
+/// Colors unpack from the RGBA8 word with the alpha byte reserved. Composes the
+/// per-kind rasterizers over the flat table - pure render-side, zero simulation
+/// contact.
+pub fn fb_draw_shapes(mut fb: Framebuffer, w: DgWorld) {
+    let i = 0u64
+    while i < w.shapes.len() {
+        let s = w.shapes[i]
+        let c = s.rgba.to_u64()
+        let r = ((c >> 24) & 255u64).to_u8()
+        let g = ((c >> 16) & 255u64).to_u8()
+        let b = ((c >> 8) & 255u64).to_u8()
+        let fx = s.x.to_i64()
+        let fy = s.y.to_i64()
+        if s.kind == DG_POINT {
+            dg_plot(mut fb, fx, fy, r, g, b)
+        } else if s.kind == DG_LINE {
+            dg_line(mut fb, fx, fy, s.hw.to_i64(), s.hh.to_i64(), r, g, b)
+        } else if s.kind == DG_RECT {
+            let hx = s.hw.to_i64()
+            let hy = s.hh.to_i64()
+            dg_rect_border(mut fb, fx - hx, fy - hy, fx + hx, fy + hy, r, g, b)
+        } else if s.kind == DG_CIRCLE {
+            dg_circle(mut fb, fx, fy, s.hw.to_i64(), r, g, b)
+        }
+        // Unknown kinds fail closed: nothing drawn (bt_cond_true precedent).
+        i = i + 1u64
+    }
+}

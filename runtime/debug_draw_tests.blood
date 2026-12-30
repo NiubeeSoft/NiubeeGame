@@ -1,0 +1,197 @@
+namespace niubee.runtime
+
+// Debug-draw kernel R1 tests (campaign-4 round 32): table discipline (capacity
+// refusal, insertion order, dual-world identity) and per-kind software
+// rasterization asserted on concrete framebuffer pixels - pure unit tests that
+// run identically native and wasm.
+
+// Opaque packed colors: r/g/b in the high bytes, alpha reserved.
+const DGT_RED: u32 = 4278190080u32
+const DGT_GREEN: u32 = 16711680u32
+const DGT_BLUE: u32 = 65280u32
+
+fn dgt_rgb(fb: Framebuffer, x: u64, y: u64) -> u64 {
+    // Pack one pixel's RGB for exact comparison (bounded multiplies only).
+    let i = fb_offset(fb.w, x, y)
+    return fb.px[i].to_u64() * 65536u64 + fb.px[i + 1u64].to_u64() * 256u64 + fb.px[i + 2u64].to_u64()
+}
+
+fn dgt_shape(kind: u64, x: f32, y: f32, hw: f32, hh: f32, rgba: u32) -> DgShape {
+    return DgShape { kind: kind, x: x, y: y, hw: hw, hh: hh, rgba: rgba }
+}
+
+test "debug draw: empty world, clear and count" {
+    let w = dg_world_new()
+    assert dg_count(w) == 0u64
+    // Clear on an empty world is harmless.
+    dg_clear(mut w)
+    assert dg_count(w) == 0u64
+    assert dg_push(mut w, dgt_shape(DG_POINT, 1.0f32, 2.0f32, 0.0f32, 0.0f32, DGT_RED))
+    assert dg_count(w) == 1u64
+    dg_clear(mut w)
+    assert dg_count(w) == 0u64
+}
+
+test "debug draw: capacity refuses beyond the cap" {
+    let w = dg_world_new()
+    let i = 0u64
+    while i < DG_MAX_SHAPES {
+        assert dg_push(mut w, dgt_shape(DG_POINT, 0.0f32, 0.0f32, 0.0f32, 0.0f32, DGT_RED))
+        i = i + 1u64
+    }
+    assert dg_count(w) == DG_MAX_SHAPES
+    // The overflow push refuses; the table stays at the cap.
+    assert !dg_push(mut w, dgt_shape(DG_POINT, 0.0f32, 0.0f32, 0.0f32, 0.0f32, DGT_RED))
+    assert dg_count(w) == DG_MAX_SHAPES
+}
+
+fn dgt_build3() -> DgWorld {
+    let w = dg_world_new()
+    let _a = dg_push(mut w, dgt_shape(DG_POINT, 1.0f32, 2.0f32, 0.0f32, 0.0f32, DGT_RED))
+    let _b = dg_push(mut w, dgt_shape(DG_LINE, 0.0f32, 0.0f32, 4.0f32, 4.0f32, DGT_GREEN))
+    let _c = dg_push(mut w, dgt_shape(DG_RECT, 8.0f32, 8.0f32, 3.0f32, 2.0f32, DGT_BLUE))
+    return w
+}
+
+test "debug draw: insertion order preserved and dual worlds identical" {
+    // Two worlds built by the same sequence are element-wise identical...
+    let a = dgt_build3()
+    let b = dgt_build3()
+    assert dg_count(a) == dg_count(b)
+    let k = 0u64
+    while k < dg_count(a) {
+        let x = a.shapes[k]
+        let y = b.shapes[k]
+        assert x.kind == y.kind && x.x == y.x && x.y == y.y
+        assert x.hw == y.hw && x.hh == y.hh && x.rgba == y.rgba
+        k = k + 1u64
+    }
+    // ...while a different insertion order yields a different sequence.
+    let c = dg_world_new()
+    let _p = dg_push(mut c, dgt_shape(DG_RECT, 8.0f32, 8.0f32, 3.0f32, 2.0f32, DGT_BLUE))
+    let _q = dg_push(mut c, dgt_shape(DG_POINT, 1.0f32, 2.0f32, 0.0f32, 0.0f32, DGT_RED))
+    let _r = dg_push(mut c, dgt_shape(DG_LINE, 0.0f32, 0.0f32, 4.0f32, 4.0f32, DGT_GREEN))
+    assert c.shapes[0].kind != a.shapes[0].kind
+}
+
+test "debug draw: point rasterizes with truncation and color channels" {
+    let fb = fb_new(32u64, 32u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let w = dg_world_new()
+    // Fractional coordinates truncate toward zero: (5.7, 7.2) lands on (5, 7).
+    let _p = dg_push(mut w, dgt_shape(DG_POINT, 5.7f32, 7.2f32, 0.0f32, 0.0f32, DGT_RED))
+    let _g = dg_push(mut w, dgt_shape(DG_POINT, 10.0f32, 10.0f32, 0.0f32, 0.0f32, DGT_GREEN))
+    let _b = dg_push(mut w, dgt_shape(DG_POINT, 12.0f32, 12.0f32, 0.0f32, 0.0f32, DGT_BLUE))
+    fb_draw_shapes(mut fb, w)
+    assert dgt_rgb(fb, 5u64, 7u64) == 255u64 * 65536u64
+    assert dgt_rgb(fb, 10u64, 10u64) == 255u64 * 256u64
+    assert dgt_rgb(fb, 12u64, 12u64) == 255u64
+    // Neighbors stay untouched.
+    assert dgt_rgb(fb, 6u64, 7u64) == 0u64
+    assert dgt_rgb(fb, 5u64, 8u64) == 0u64
+    assert dgt_rgb(fb, 0u64, 0u64) == 0u64
+}
+
+test "debug draw: lines rasterize endpoints-inclusive on all axes" {
+    let fb = fb_new(32u64, 32u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let w = dg_world_new()
+    // Horizontal (0,4) -> (7,4), vertical (20,20) -> (20,27), diagonal
+    // (10,0) -> (15,5) - placed clear of the other two so each line's pixels
+    // stay uniquely its own color.
+    let _h = dg_push(mut w, dgt_shape(DG_LINE, 0.0f32, 4.0f32, 7.0f32, 4.0f32, DGT_RED))
+    let _v = dg_push(mut w, dgt_shape(DG_LINE, 20.0f32, 20.0f32, 20.0f32, 27.0f32, DGT_GREEN))
+    let _d = dg_push(mut w, dgt_shape(DG_LINE, 10.0f32, 0.0f32, 15.0f32, 5.0f32, DGT_BLUE))
+    fb_draw_shapes(mut fb, w)
+    let x = 0u64
+    while x <= 7u64 {
+        assert dgt_rgb(fb, x, 4u64) == 255u64 * 65536u64
+        x = x + 1u64
+    }
+    assert dgt_rgb(fb, 8u64, 4u64) == 0u64
+    let y = 20u64
+    while y <= 27u64 {
+        assert dgt_rgb(fb, 20u64, y) == 255u64 * 256u64
+        y = y + 1u64
+    }
+    let k = 0u64
+    while k <= 5u64 {
+        assert dgt_rgb(fb, 10u64 + k, k) == 255u64
+        k = k + 1u64
+    }
+    // Off-diagonal neighbors stay clear (the line is exactly the diagonal).
+    assert dgt_rgb(fb, 11u64, 0u64) == 0u64
+    assert dgt_rgb(fb, 10u64, 1u64) == 0u64
+}
+
+test "debug draw: rect draws a border and leaves the interior open" {
+    let fb = fb_new(32u64, 32u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let w = dg_world_new()
+    // Center (8,8), half (3,2): corners (5,6) to (11,10).
+    let _r = dg_push(mut w, dgt_shape(DG_RECT, 8.0f32, 8.0f32, 3.0f32, 2.0f32, DGT_RED))
+    fb_draw_shapes(mut fb, w)
+    // Top and bottom rows span the full width.
+    let x = 5u64
+    while x <= 11u64 {
+        assert dgt_rgb(fb, x, 6u64) == 255u64 * 65536u64
+        assert dgt_rgb(fb, x, 10u64) == 255u64 * 65536u64
+        x = x + 1u64
+    }
+    // Side columns connect them; interior stays clear.
+    let y = 7u64
+    while y <= 9u64 {
+        assert dgt_rgb(fb, 5u64, y) == 255u64 * 65536u64
+        assert dgt_rgb(fb, 11u64, y) == 255u64 * 65536u64
+        assert dgt_rgb(fb, 8u64, y) == 0u64
+        y = y + 1u64
+    }
+    assert dgt_rgb(fb, 4u64, 8u64) == 0u64
+    assert dgt_rgb(fb, 12u64, 8u64) == 0u64
+}
+
+test "debug draw: circle hits cardinal extremes and keeps its center open" {
+    let fb = fb_new(32u64, 32u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let w = dg_world_new()
+    let _c = dg_push(mut w, dgt_shape(DG_CIRCLE, 8.0f32, 8.0f32, 4.0f32, 0.0f32, DGT_GREEN))
+    fb_draw_shapes(mut fb, w)
+    // The four cardinal extremes always land for any correct circle raster.
+    assert dgt_rgb(fb, 12u64, 8u64) == 255u64 * 256u64
+    assert dgt_rgb(fb, 4u64, 8u64) == 255u64 * 256u64
+    assert dgt_rgb(fb, 8u64, 12u64) == 255u64 * 256u64
+    assert dgt_rgb(fb, 8u64, 4u64) == 255u64 * 256u64
+    // Ring, not disc: the center stays clear.
+    assert dgt_rgb(fb, 8u64, 8u64) == 0u64
+    // Negative radius fails closed: nothing drawn.
+    let fb2 = fb_new(32u64, 32u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    let w2 = dg_world_new()
+    let _n = dg_push(mut w2, dgt_shape(DG_CIRCLE, 8.0f32, 8.0f32, -4.0f32, 0.0f32, DGT_GREEN))
+    fb_draw_shapes(mut fb2, w2)
+    assert dgt_rgb(fb2, 12u64, 8u64) == 0u64
+    assert dgt_rgb(fb2, 8u64, 4u64) == 0u64
+}
+
+test "debug draw: out-of-range shapes and unknown kinds fail closed" {
+    let fb = fb_new(32u64, 32u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    let w = dg_world_new()
+    // Fully off-buffer points (negative and oversized) draw nothing and crash
+    // nothing.
+    let _a = dg_push(mut w, dgt_shape(DG_POINT, -5.0f32, -5.0f32, 0.0f32, 0.0f32, DGT_RED))
+    let _b = dg_push(mut w, dgt_shape(DG_POINT, 100.0f32, 100.0f32, 0.0f32, 0.0f32, DGT_RED))
+    // A line crossing the buffer draws its in-range part only.
+    let _c = dg_push(mut w, dgt_shape(DG_LINE, -10.0f32, 16.0f32, 41.0f32, 16.0f32, DGT_BLUE))
+    // Unknown kind at (20,20), clear of the crossing line's row: nothing
+    // drawn (fail-closed precedent).
+    let _d = dg_push(mut w, dgt_shape(99u64, 20.0f32, 20.0f32, 0.0f32, 0.0f32, DGT_RED))
+    fb_draw_shapes(mut fb, w)
+    // Off-buffer points left no trace (the buffer is still fully clear there).
+    assert dgt_rgb(fb, 0u64, 0u64) == 0u64
+    // The crossing line painted row 16 across the visible width.
+    assert dgt_rgb(fb, 0u64, 16u64) == 255u64
+    assert dgt_rgb(fb, 31u64, 16u64) == 255u64
+    // The unknown-kind shape at (20,20) drew nothing.
+    assert dgt_rgb(fb, 20u64, 20u64) == 0u64
+}
