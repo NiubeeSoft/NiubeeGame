@@ -1,0 +1,613 @@
+namespace extras.demo
+
+// Engine extras consumer proof (campaign-4 round 70 orphan-lane endgame):
+// the first legitimate headless consumer proving the group-query family
+// (grp_*), deferred-queue family (defq_*) and timer family (timer_*) of
+// runtime/engine_extras.blood end to end. Per docs/engine-api-spec.md §13.4
+// these families were flagged probe+tests-only: their single external surface
+// was the wasm-probe gate (experiments/wasm-probe/main.blood:12909-12930),
+// with semantics pinned only by runtime/engine_extras_tests.blood:8-85. This
+// demo consumes them the way the engine intends - the composition pattern of
+// runtime/engine_extras_tests.blood:114-148: a repeating timer fires into the
+// deferred queue, the safe-point drain delivers FIFO batches, and delivered
+// targets are routed through group membership queries.
+//
+// Kernel contract citations (runtime/engine_extras.blood):
+//   grp_*   :16-98   - intern dedup by name (:36-45), insertion-order member
+//                 query (:86-87 "insertion order"), duplicate refusal
+//                 (:47,:52), member overflow refusal at GRP_MAX_MEMBERS=256
+//                 (:19,:49), group overflow refusal at GRP_MAX_GROUPS=16
+//                 (:18,:42), remove rebuilds preserving order (:63-69).
+//   defq_*  :100-143 - FIFO guarantee "schedule order == delivery order"
+//                 (:128-129), drain appends into `out` after existing content
+//                 and returns only the drained count (:131,:138), queue
+//                 cleared on drain (:137), overflow refusal at
+//                 DEFQ_MAX_PENDING=64 (:102,:123).
+//   timer_* :145-192 - fires on the tick time_left <= 0.0 AFTER subtracting
+//                 dt (:174-177, inclusive boundary), one-shot stops and
+//                 resets to wait_time (:179-181), repeating resets countdown
+//                 and keeps running (:182-184), not-running steps are no-ops
+//                 returning false (:175), just_timeout is consumer-cleared
+//                 (:153,:190), stop/start reset time_left to wait_time
+//                 (:161-170).
+//
+// Deterministic and timing-free on purpose: no wall clock, no std.perf
+// anywhere (wasip1-safe; the contract script runs a native + wasip1 dual leg
+// with byte identity). Timers are driven by explicit fixed-dt inputs - the
+// kernel's own design (timer_step(t, dt), :174) - so every expiry tick is
+// hand-computable. Every float in this demo is an exactly-representable
+// binary fraction (dt 0.5; durations 2.0/1.0/1.5/0.0; payloads
+// 1.5/2.5/-2.25/0.75), so f32 assertions are bit-exact; observations are
+// integer-only (resource-demo R69 precedent) so the two legs cannot diverge
+// in formatting. Zero runtime increments: pure consumer over niubee.runtime.
+// Precedent: rng-demo / quat-demo / resource-demo.
+//
+// Stages (flags gate; values are printed for humans, never gated):
+//   grp    - intern ids in first-seen order + dedup, empty-group query,
+//            has/add/remove matrix, insertion-order member walks element-wise
+//            [10,11,12] -> [10,12] -> [10,12,13], and BOTH capacity refusal
+//            forms: the 17th distinct group name interns to None at
+//            GRP_MAX_GROUPS and the 257th member add refuses at
+//            GRP_MAX_MEMBERS (loud asserts - documented kernel guarantees,
+//            test precedent engine_extras_tests.blood:22,:55).
+//   defq   - pending visibility grows [1,2,3] per schedule BEFORE any drain
+//            (items invisible to delivery until the safe point), drain into a
+//            pre-filled batch proves append semantics (sentinel preserved,
+//            return counts only the drained 3), FIFO field-exact element-wise
+//            [1,100,1.5],[2,200,-2.25],[3,300,0.75], post-drain pending 0 and
+//            empty-drain no-op, plus the 65th-schedule refusal at
+//            DEFQ_MAX_PENDING.
+//   timer  - one-shot fires at hand-computed tick 4 (wait 2.0 / dt 0.5) with
+//            the tl series [1.5,1.0,0.5] observed between non-firing steps,
+//            post-fire form pinned (flag set, stopped, tl reset), repeating
+//            fires at ticks [2,4,6] element-wise over 6 ticks and stays
+//            running, the inclusive boundary pair (exact-zero arrival AND
+//            overshoot both fire - proving <= not ==), the not-running no-op
+//            pin (false + tl untouched), stop/start reset pins, zero-duration
+//            first-tick fire, and the consumer-clear flag lifecycle
+//            (persists across non-firing ticks until timer_clear_flag).
+//   compose - the engine-intended cross-family loop over 8 ticks at dt 0.5:
+//            one-shot tA fires at tick 1, repeating tB fires at ticks
+//            [1,3,5,7]; each fire schedules a call (tA -> worker 7/call 500,
+//            tB -> alternating workers-8/props-9 by fire parity / call 501);
+//            the safe-point drain delivers the hand-traced FIFO sequence
+//            [(2,7,500),(2,8,501),(4,9,501),(6,8,501)] element-wise, routes
+//            each target through grp_has (3 worker hits summing arg 6.5,
+//            1 prop pulse, 0 stray), and the tick-7 schedule is still pending
+//            at scenario end (deferral visibility: scheduled != delivered).
+//            Step order tA-then-tB is fixed by the loop, which is what makes
+//            the tick-2 batch order [7-call, 8-call] deterministic - swapping
+//            it would flip the element-wise pin loudly.
+// The whole scenario runs twice; every observation is element-wise equal and
+// every flag equal (double-run identity).
+
+/// Fixed tick dt for every timer-driven loop (dyadic: exact in f32).
+const ED_DT: f32 = 0.5f32
+
+/// Compose scenario length in ticks.
+const ED_TICKS: u64 = 8u64
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// Fail-closed Option unwrap: an unexpected None is a loud contract failure,
+/// never silently masked (house rule; resource-demo rd_need precedent).
+fn ed_need(o: Option<u64>) -> u64 {
+    if o is .Some(v) { return v }
+    assert false
+    return 0u64
+}
+
+/// Encode an exactly-representable f32 as an integer observation: x100 with
+/// a +1000 offset so negatives stay representable in the u64 lane (every
+/// payload/duration here is a binary fraction, so the encoding is lossless
+/// and both build legs print identical bytes).
+fn ed_enc(v: f32) -> u64 {
+    return ((v * 100.0f32) + 1000.0f32).to_i64().to_u64()
+}
+
+/// Stage grp: group-query family against hand-computed expectations.
+/// Observation layout (29 entries):
+///   0-3   intern ids [enemies, enemies-dedup, orbs, workers] = [0,0,1,2]
+///   4     empty-group member count (orbs before any add) = 0
+///   5-8   has flags [(0,11),(1,11),(2,7),(0,20)] = [1,0,1,0]
+///   9     members(0) count = 3
+///   10-12 members(0) elements = [10,11,12] (insertion order, :86-87)
+///   13-14 remove flags [first, repeat] = [1,0]
+///   15    members(0) count after remove = 2
+///   16-17 members(0) after remove = [10,12] (order preserved, :63-69)
+///   18    members(1) count after removing its only member = 0
+///   19    re-add (0,13) flag = 1
+///   20    members(0) final count = 3
+///   21-23 members(0) final = [10,12,13]
+///   24    member-fill successes = 251
+///   25    overflow member add refused (recorded; loudly asserted) = 0
+///   26    members.len() = 256 (GRP_MAX_MEMBERS)
+///   27    intern-when-full None-form (recorded; loudly asserted) = 1
+///   28    names.len() = 16 (GRP_MAX_GROUPS)
+fn ed_stage_grp(mut obs: Vec<u64>) -> u64 {
+    let w = niubee.runtime.grp_new()
+    // Intern: ids in first-seen order; the same name dedups to the same id.
+    let g0 = ed_need(niubee.runtime.grp_intern(mut w, "enemies"))
+    let g0b = ed_need(niubee.runtime.grp_intern(mut w, "enemies"))
+    let g1 = ed_need(niubee.runtime.grp_intern(mut w, "orbs"))
+    let g2 = ed_need(niubee.runtime.grp_intern(mut w, "workers"))
+    let ids_ok = g0 == 0u64 && g0b == 0u64 && g1 == 1u64 && g2 == 2u64
+    obs.push(g0)
+    obs.push(g0b)
+    obs.push(g1)
+    obs.push(g2)
+    // Empty-group query form: count 0, no elements.
+    let e0 = Vec.new<u64>()
+    let en = niubee.runtime.grp_members(w, 1u64, mut e0)
+    let empty_ok = en == 0u64 && e0.len() == 0u64
+    obs.push(en)
+    // Membership adds across three groups.
+    let a1 = niubee.runtime.grp_add(mut w, 0u64, 10u64)
+    let a2 = niubee.runtime.grp_add(mut w, 0u64, 11u64)
+    let a3 = niubee.runtime.grp_add(mut w, 0u64, 12u64)
+    let a4 = niubee.runtime.grp_add(mut w, 1u64, 20u64)
+    let a5 = niubee.runtime.grp_add(mut w, 2u64, 7u64)
+    let a6 = niubee.runtime.grp_add(mut w, 2u64, 8u64)
+    // Duplicate membership refuses (:47,:52).
+    let dup = niubee.runtime.grp_add(mut w, 0u64, 10u64)
+    let add_ok = a1 && a2 && a3 && a4 && a5 && a6 && !dup
+    // has matrix: positive, wrong-group negative, positive, absent negative.
+    let h1 = niubee.runtime.grp_has(w, 0u64, 11u64)
+    let h2 = niubee.runtime.grp_has(w, 1u64, 11u64)
+    let h3 = niubee.runtime.grp_has(w, 2u64, 7u64)
+    let h4 = niubee.runtime.grp_has(w, 0u64, 20u64)
+    let has_ok = h1 && !h2 && h3 && !h4
+    obs.push(if h1 { 1u64 } else { 0u64 })
+    obs.push(if h2 { 1u64 } else { 0u64 })
+    obs.push(if h3 { 1u64 } else { 0u64 })
+    obs.push(if h4 { 1u64 } else { 0u64 })
+    // Insertion-order member walk, element-wise.
+    let m0 = Vec.new<u64>()
+    let n0 = niubee.runtime.grp_members(w, 0u64, mut m0)
+    let ord_ok = n0 == 3u64 && m0[0] == 10u64 && m0[1] == 11u64 && m0[2] == 12u64
+    obs.push(n0)
+    obs.push(m0[0])
+    obs.push(m0[1])
+    obs.push(m0[2])
+    // Remove: first succeeds, repeat refuses, remaining order preserved.
+    let r1 = niubee.runtime.grp_remove(mut w, 0u64, 11u64)
+    let r2 = niubee.runtime.grp_remove(mut w, 0u64, 11u64)
+    let rm_ok = r1 && !r2
+    obs.push(if r1 { 1u64 } else { 0u64 })
+    obs.push(if r2 { 1u64 } else { 0u64 })
+    let m0b = Vec.new<u64>()
+    let n0b = niubee.runtime.grp_members(w, 0u64, mut m0b)
+    let rmord_ok = n0b == 2u64 && m0b[0] == 10u64 && m0b[1] == 12u64
+    obs.push(n0b)
+    obs.push(m0b[0])
+    obs.push(m0b[1])
+    // Draining a group to empty: count 0.
+    let r3 = niubee.runtime.grp_remove(mut w, 1u64, 20u64)
+    let m1 = Vec.new<u64>()
+    let n1 = niubee.runtime.grp_members(w, 1u64, mut m1)
+    let drain_ok = r3 && n1 == 0u64
+    obs.push(n1)
+    // Re-add after removal appends at the tail (insertion order again).
+    let a7 = niubee.runtime.grp_add(mut w, 0u64, 13u64)
+    let m0c = Vec.new<u64>()
+    let n0c = niubee.runtime.grp_members(w, 0u64, mut m0c)
+    let readd_ok = a7 && n0c == 3u64 && m0c[0] == 10u64 && m0c[1] == 12u64 && m0c[2] == 13u64
+    obs.push(if a7 { 1u64 } else { 0u64 })
+    obs.push(n0c)
+    obs.push(m0c[0])
+    obs.push(m0c[1])
+    obs.push(m0c[2])
+    // Member capacity: fill to GRP_MAX_MEMBERS, then the next add refuses
+    // with false (:19,:49) - loud pin per test precedent
+    // (engine_extras_tests.blood:22). 5 members present; 251 more unique.
+    let need_m = niubee.runtime.GRP_MAX_MEMBERS - 5u64
+    let j = 0u64
+    let fills = 0u64
+    while j < need_m {
+        if niubee.runtime.grp_add(mut w, 0u64, 100u64 + j) { fills = fills + 1u64 }
+        j = j + 1u64
+    }
+    let fill_ok = fills == need_m
+    assert !niubee.runtime.grp_add(mut w, 0u64, 999u64)
+    let len_ok = w.members.len() == niubee.runtime.GRP_MAX_MEMBERS
+    obs.push(fills)
+    obs.push(0u64)
+    obs.push(w.members.len())
+    // Group-name capacity: fill to GRP_MAX_GROUPS, then the next intern
+    // refuses with None (:35,:42) - loud pin per anim_state_machine_tests
+    // .blood:60. 3 names present; 13 more unique names, ids 3..15 each
+    // verified element-wise during the fill.
+    let need_n = niubee.runtime.GRP_MAX_GROUPS - 3u64
+    let i = 0u64
+    let capn_ok = true
+    while i < need_n {
+        let want = 3u64 + i
+        let r = niubee.runtime.grp_intern(mut w, "cap-$i")
+        if r is .Some(v) {
+            if v != want { capn_ok = false }
+        } else { capn_ok = false }
+        i = i + 1u64
+    }
+    assert niubee.runtime.grp_intern(mut w, "cap-full") is .None
+    let names_ok = w.names.len() == niubee.runtime.GRP_MAX_GROUPS
+    obs.push(1u64)
+    obs.push(w.names.len())
+    return if ids_ok && empty_ok && add_ok && has_ok && ord_ok && rm_ok && rmord_ok && drain_ok && readd_ok && fill_ok && len_ok && capn_ok && names_ok { 1u64 } else { 0u64 }
+}
+
+/// Stage defq: deferred-queue family against the documented FIFO guarantee.
+/// Observation layout (24 entries):
+///   0-2   pending after each schedule = [1,2,3] (visibility before drain)
+///   3-5   schedule flags = [1,1,1]
+///   6     drain count = 3
+///   7     batch.len() after drain = 4 (sentinel + 3 appended)
+///   8     sentinel-preserved flag = 1
+///   9-11  drained[0] target/call_id/pay = [1,100,1150]
+///   12-14 drained[1] = [2,200,775]
+///   15-17 drained[2] = [3,300,1075]
+///   18    pending after drain = 0
+///   19    second (empty) drain count = 0
+///   20    batch.len() unchanged = 4
+///   21    capacity fill successes = 64
+///   22    65th schedule refused (recorded; loudly asserted) = 0
+///   23    big pending = 64
+fn ed_stage_defq(mut obs: Vec<u64>) -> u64 {
+    let q = niubee.runtime.defq_new()
+    // Schedule three calls; pending grows per schedule BEFORE any drain -
+    // items are invisible to delivery until the safe point (:121,:141).
+    let s1 = niubee.runtime.defq_schedule(mut q, 1u64, 100u64, 1.5f32)
+    let p1 = niubee.runtime.defq_pending(q)
+    let s2 = niubee.runtime.defq_schedule(mut q, 2u64, 200u64, -2.25f32)
+    let p2 = niubee.runtime.defq_pending(q)
+    let s3 = niubee.runtime.defq_schedule(mut q, 3u64, 300u64, 0.75f32)
+    let p3 = niubee.runtime.defq_pending(q)
+    let vis_ok = p1 == 1u64 && p2 == 2u64 && p3 == 3u64
+    let sched_ok = s1 && s2 && s3
+    obs.push(p1)
+    obs.push(p2)
+    obs.push(p3)
+    obs.push(if s1 { 1u64 } else { 0u64 })
+    obs.push(if s2 { 1u64 } else { 0u64 })
+    obs.push(if s3 { 1u64 } else { 0u64 })
+    // Drain into a PRE-FILLED batch: the drain appends after existing
+    // content and returns only the drained count (:131 start=out.len(),
+    // :138); pre-existing content is preserved (slot 0 = sentinel).
+    let batch = Vec.new<niubee.runtime.DeferredCall>()
+    let sentinel = niubee.runtime.DeferredCall { target: 0u64, call_id: 0u64, arg: 0.0f32 }
+    batch.push(sentinel)
+    let nd = niubee.runtime.defq_drain(mut q, mut batch)
+    // FIFO element-wise: schedule order == delivery order (:128-129),
+    // fields bit-exact (all payloads dyadic).
+    let fifo_ok = nd == 3u64 && batch.len() == 4u64 && batch[0].target == 0u64 && batch[0].call_id == 0u64 && batch[0].arg == 0.0f32 && batch[1].target == 1u64 && batch[1].call_id == 100u64 && batch[1].arg == 1.5f32 && batch[2].target == 2u64 && batch[2].call_id == 200u64 && batch[2].arg == -2.25f32 && batch[3].target == 3u64 && batch[3].call_id == 300u64 && batch[3].arg == 0.75f32
+    let sent_ok = batch[0].target == 0u64 && batch[0].call_id == 0u64 && batch[0].arg == 0.0f32
+    obs.push(nd)
+    obs.push(batch.len())
+    obs.push(if sent_ok { 1u64 } else { 0u64 })
+    obs.push(batch[1].target)
+    obs.push(batch[1].call_id)
+    obs.push(ed_enc(batch[1].arg))
+    obs.push(batch[2].target)
+    obs.push(batch[2].call_id)
+    obs.push(ed_enc(batch[2].arg))
+    obs.push(batch[3].target)
+    obs.push(batch[3].call_id)
+    obs.push(ed_enc(batch[3].arg))
+    // Post-drain: queue emptied (:137); a second drain is a no-op returning 0.
+    let pend0 = niubee.runtime.defq_pending(q)
+    let nd2 = niubee.runtime.defq_drain(mut q, mut batch)
+    let post_ok = pend0 == 0u64 && nd2 == 0u64 && batch.len() == 4u64
+    obs.push(pend0)
+    obs.push(nd2)
+    obs.push(batch.len())
+    // Capacity: DEFQ_MAX_PENDING=64 schedules succeed; the 65th refuses
+    // with false (:102,:121,:123) - loud pin per test precedent
+    // (engine_extras_tests.blood:49-55).
+    let big = niubee.runtime.defq_new()
+    let i = 0u64
+    let filled = 0u64
+    while i < niubee.runtime.DEFQ_MAX_PENDING {
+        if niubee.runtime.defq_schedule(mut big, i, i, 0.0f32) { filled = filled + 1u64 }
+        i = i + 1u64
+    }
+    assert !niubee.runtime.defq_schedule(mut big, 999u64, 999u64, 0.0f32)
+    let big_pend = niubee.runtime.defq_pending(big)
+    let cap_ok = filled == niubee.runtime.DEFQ_MAX_PENDING && big_pend == niubee.runtime.DEFQ_MAX_PENDING
+    obs.push(filled)
+    obs.push(0u64)
+    obs.push(big_pend)
+    return if vis_ok && sched_ok && fifo_ok && post_ok && cap_ok { 1u64 } else { 0u64 }
+}
+
+/// Stage timer: timer family against the hand-computed expiry schedule.
+/// Observation layout (23 entries):
+///   0     fresh form (!running, tl==wait, !just_timeout) = 1
+///   1     start form (running, tl==wait) = 1
+///   2-4   one-shot tl after steps 1-3 (enc) = [1150,1100,1050]
+///   5     one-shot fire tick (1-indexed) = 4 (wait 2.0 / dt 0.5)
+///   6     post-fire form (flag set, stopped, tl reset) = 1
+///   7     post-stop step flag = 0
+///   8     flag-clear form = 1
+///   9-11  repeating fire ticks = [2,4,6] (wait 1.0 / dt 0.5, 6 ticks)
+///   12    repeating still running after 6 ticks = 1
+///   13    repeating tl after 6 ticks (enc) = 1100
+///   14    flag persists until cleared = 1
+///   15    exact-zero arrival fires = 1
+///   16    overshoot fires = 1
+///   17    not-running step flag = 0
+///   18    not-running tl untouched = 1
+///   19    stop resets tl = 1
+///   20    stopped step flag = 0
+///   21    restart resets = 1
+///   22    zero-duration fires first tick = 1
+fn ed_stage_timer(mut obs: Vec<u64>) -> u64 {
+    // One-shot: wait 2.0 at dt 0.5 fires on tick 4 (hand-computed); the tl
+    // series 1.5/1.0/0.5 is observed between the non-firing steps.
+    let t = niubee.runtime.timer_new(1u64, 2.0f32, true)
+    let fresh_ok = !t.running && t.time_left == 2.0f32 && !t.just_timeout
+    niubee.runtime.timer_start(mut t)
+    let start_ok = t.running && t.time_left == 2.0f32 && !t.just_timeout
+    obs.push(if fresh_ok { 1u64 } else { 0u64 })
+    obs.push(if start_ok { 1u64 } else { 0u64 })
+    let f1 = niubee.runtime.timer_step(mut t, ED_DT)
+    obs.push(ed_enc(t.time_left))
+    let f2 = niubee.runtime.timer_step(mut t, ED_DT)
+    obs.push(ed_enc(t.time_left))
+    let f3 = niubee.runtime.timer_step(mut t, ED_DT)
+    obs.push(ed_enc(t.time_left))
+    let f4 = niubee.runtime.timer_step(mut t, ED_DT)
+    let tl_series_ok = !f1 && !f2 && !f3 && f4
+    let post_ok = t.just_timeout && !t.running && t.time_left == 2.0f32
+    obs.push(4u64)
+    obs.push(if post_ok { 1u64 } else { 0u64 })
+    // A stopped one-shot no-ops (:175); the flag then clears on demand (:190).
+    let f5 = niubee.runtime.timer_step(mut t, ED_DT)
+    let halt_ok = !f5
+    niubee.runtime.timer_clear_flag(mut t)
+    let clr_ok = !t.just_timeout
+    obs.push(if f5 { 1u64 } else { 0u64 })
+    obs.push(if clr_ok { 1u64 } else { 0u64 })
+    // Repeating: wait 1.0 at dt 0.5 fires on ticks 2,4,6 of 6 and stays
+    // running with tl reset to wait after the last fire (:182-184).
+    let r = niubee.runtime.timer_new(2u64, 1.0f32, false)
+    niubee.runtime.timer_start(mut r)
+    let fticks = Vec.new<u64>()
+    let j = 1u64
+    while j <= 6u64 {
+        if niubee.runtime.timer_step(mut r, ED_DT) { fticks.push(j) }
+        j = j + 1u64
+    }
+    let rep_ok = fticks.len() == 3u64 && fticks[0] == 2u64 && fticks[1] == 4u64 && fticks[2] == 6u64 && r.running && r.time_left == 1.0f32
+    obs.push(fticks[0])
+    obs.push(fticks[1])
+    obs.push(fticks[2])
+    obs.push(if r.running { 1u64 } else { 0u64 })
+    obs.push(ed_enc(r.time_left))
+    // Flag lifecycle: just_timeout persists across non-firing ticks until
+    // the consumer clears it (:153 "the consumer clears it after handling").
+    let p = niubee.runtime.timer_new(3u64, 1.0f32, false)
+    niubee.runtime.timer_start(mut p)
+    let pf1 = niubee.runtime.timer_step(mut p, ED_DT)
+    let pf2 = niubee.runtime.timer_step(mut p, ED_DT)
+    let pf3 = niubee.runtime.timer_step(mut p, ED_DT)
+    let persist_ok = !pf1 && pf2 && !pf3 && p.just_timeout
+    niubee.runtime.timer_clear_flag(mut p)
+    let persist2_ok = !p.just_timeout
+    obs.push(if persist_ok && persist2_ok { 1u64 } else { 0u64 })
+    // Boundary pair: the fire test is time_left <= 0.0 AFTER subtracting dt
+    // (:177), so exact-zero arrival AND overshoot both fire - an == 0
+    // implementation would fail the overshoot pin.
+    let z = niubee.runtime.timer_new(4u64, 1.0f32, true)
+    niubee.runtime.timer_start(mut z)
+    let zf = niubee.runtime.timer_step(mut z, 1.0f32)
+    let o = niubee.runtime.timer_new(5u64, 1.0f32, true)
+    niubee.runtime.timer_start(mut o)
+    let ofire = niubee.runtime.timer_step(mut o, 3.0f32)
+    let bound_ok = zf && ofire
+    obs.push(if zf { 1u64 } else { 0u64 })
+    obs.push(if ofire { 1u64 } else { 0u64 })
+    // Not-running pin: a fresh (never started) timer no-ops and leaves
+    // time_left untouched (:175 early return).
+    let n = niubee.runtime.timer_new(6u64, 1.0f32, false)
+    let nf = niubee.runtime.timer_step(mut n, ED_DT)
+    let nr_ok = !nf && n.time_left == 1.0f32 && !n.running
+    obs.push(if nf { 1u64 } else { 0u64 })
+    obs.push(if nr_ok { 1u64 } else { 0u64 })
+    // Stop/start reset pins (:161-170): stop halts and restores wait_time;
+    // a stopped timer no-ops; start re-arms from wait_time.
+    let s = niubee.runtime.timer_new(7u64, 1.5f32, false)
+    niubee.runtime.timer_start(mut s)
+    let sf1 = niubee.runtime.timer_step(mut s, ED_DT)
+    niubee.runtime.timer_stop(mut s)
+    let stop_ok = !s.running && s.time_left == 1.5f32
+    let sf2 = niubee.runtime.timer_step(mut s, ED_DT)
+    niubee.runtime.timer_start(mut s)
+    let restart_ok = s.running && s.time_left == 1.5f32
+    let mid_ok = !sf1
+    obs.push(if stop_ok { 1u64 } else { 0u64 })
+    obs.push(if sf2 { 1u64 } else { 0u64 })
+    obs.push(if restart_ok { 1u64 } else { 0u64 })
+    // Zero-duration: wait 0.0 fires on the first step (tl = 0 - dt <= 0).
+    let zd = niubee.runtime.timer_new(8u64, 0.0f32, true)
+    niubee.runtime.timer_start(mut zd)
+    let zdf = niubee.runtime.timer_step(mut zd, ED_DT)
+    obs.push(if zdf { 1u64 } else { 0u64 })
+    return if fresh_ok && start_ok && tl_series_ok && post_ok && halt_ok && clr_ok && rep_ok && persist_ok && persist2_ok && bound_ok && nr_ok && stop_ok && mid_ok && !sf2 && restart_ok && zdf { 1u64 } else { 0u64 }
+}
+
+/// Stage compose: the engine-intended cross-family loop (the shape of
+/// runtime/engine_extras_tests.blood:114-148 and the wasm-probe gate at
+/// experiments/wasm-probe/main.blood:12909-12930), enriched to a fully
+/// hand-traced schedule. Setup: group "workers" (id 0) holds entities
+/// [7,8]; group "props" (id 1) holds entity 9. One-shot tA (wait 1.0) and
+/// repeating tB (wait 1.0) both start at tick 0; dt 0.5. Each tick:
+/// (1) safe point - drain the queue and route every delivered target
+/// through grp_has; (2) step tA then tB in that FIXED order - the order is
+/// what fixes the tick-2 FIFO batch as [7-call, 8-call].
+/// Hand-traced schedule (0-indexed ticks):
+///   tA fires at tick 1 only -> schedule (7, 500, 1.5)
+///   tB fires at ticks 1,3,5,7 -> schedule (8|9, 501, 2.5) alternating by
+///   fire parity (fires 1,3 -> worker 8; fires 2,4 -> prop 9)
+///   drains deliver [(2,7,500),(2,8,501),(4,9,501),(6,8,501)] FIFO
+///   routing: 3 worker hits (args 1.5+2.5+2.5 = 6.5 exact), 1 prop pulse,
+///   0 stray; the tick-7 schedule is still PENDING at scenario end.
+/// Observation layout (24 entries):
+///   0-11  delivery triples flat (tick,target,call_id) x4
+///   12    tA fire tick = 1
+///   13-16 tB fire ticks = [1,3,5,7]
+///   17    worker-route hits = 3
+///   18    prop-route pulses = 1
+///   19    stray routes = 0
+///   20    worker arg sum (enc) = 1650
+///   21    pending at scenario end = 1
+///   22    tA fire count = 1
+///   23    tB fire count = 4
+fn ed_stage_compose(mut obs: Vec<u64>) -> u64 {
+    let g = niubee.runtime.grp_new()
+    let gw = ed_need(niubee.runtime.grp_intern(mut g, "workers"))
+    let gp = ed_need(niubee.runtime.grp_intern(mut g, "props"))
+    let setup_ok = gw == 0u64 && gp == 1u64 && niubee.runtime.grp_add(mut g, gw, 7u64) && niubee.runtime.grp_add(mut g, gw, 8u64) && niubee.runtime.grp_add(mut g, gp, 9u64)
+    let q = niubee.runtime.defq_new()
+    let ta = niubee.runtime.timer_new(11u64, 1.0f32, true)
+    let tb = niubee.runtime.timer_new(12u64, 1.0f32, false)
+    niubee.runtime.timer_start(mut ta)
+    niubee.runtime.timer_start(mut tb)
+    let fa = 0u64
+    let fb = 0u64
+    let ta_tick = 0u64
+    let deliveries = Vec.new<u64>()
+    let tbticks = Vec.new<u64>()
+    let whits = 0u64
+    let ppul = 0u64
+    let stray = 0u64
+    let wsum = 0.0f32
+    let tick = 0u64
+    while tick < ED_TICKS {
+        // Safe point: deliver last tick's scheduled calls, FIFO (:128-129).
+        let batch = Vec.new<niubee.runtime.DeferredCall>()
+        let nd = niubee.runtime.defq_drain(mut q, mut batch)
+        let b = 0u64
+        while b < nd {
+            deliveries.push(tick)
+            deliveries.push(batch[b].target)
+            deliveries.push(batch[b].call_id)
+            if niubee.runtime.grp_has(g, gw, batch[b].target) {
+                whits = whits + 1u64
+                wsum = wsum + batch[b].arg
+            } else {
+                if niubee.runtime.grp_has(g, gp, batch[b].target) {
+                    ppul = ppul + 1u64
+                } else {
+                    stray = stray + 1u64
+                }
+            }
+            b = b + 1u64
+        }
+        // Tick: step tA then tB (fixed order - see header comment).
+        if niubee.runtime.timer_step(mut ta, ED_DT) {
+            fa = fa + 1u64
+            ta_tick = tick
+            assert niubee.runtime.defq_schedule(mut q, 7u64, 500u64, 1.5f32)
+        }
+        if niubee.runtime.timer_step(mut tb, ED_DT) {
+            fb = fb + 1u64
+            tbticks.push(tick)
+            // Fire parity: fires 1,3 target worker 8; fires 2,4 target prop 9.
+            let tgt = 8u64
+            if fb == 2u64 || fb == 4u64 { tgt = 9u64 }
+            assert niubee.runtime.defq_schedule(mut q, tgt, 501u64, 2.5f32)
+        }
+        tick = tick + 1u64
+    }
+    // Element-wise pin of the hand-traced delivery sequence.
+    let d_ok = deliveries.len() == 12u64 && deliveries[0] == 2u64 && deliveries[1] == 7u64 && deliveries[2] == 500u64 && deliveries[3] == 2u64 && deliveries[4] == 8u64 && deliveries[5] == 501u64 && deliveries[6] == 4u64 && deliveries[7] == 9u64 && deliveries[8] == 501u64 && deliveries[9] == 6u64 && deliveries[10] == 8u64 && deliveries[11] == 501u64
+    let t_ok = fa == 1u64 && ta_tick == 1u64 && tbticks.len() == 4u64 && tbticks[0] == 1u64 && tbticks[1] == 3u64 && tbticks[2] == 5u64 && tbticks[3] == 7u64 && fb == 4u64
+    let r_ok = whits == 3u64 && ppul == 1u64 && stray == 0u64 && wsum == 6.5f32
+    // Deferral visibility: the tick-7 schedule was never drained - the
+    // scenario ends with exactly one item pending (:141).
+    let pend_end = niubee.runtime.defq_pending(q)
+    let v_ok = pend_end == 1u64
+    let p = 0u64
+    while p < deliveries.len() {
+        obs.push(deliveries[p])
+        p = p + 1u64
+    }
+    obs.push(ta_tick)
+    let k = 0u64
+    while k < tbticks.len() {
+        obs.push(tbticks[k])
+        k = k + 1u64
+    }
+    obs.push(whits)
+    obs.push(ppul)
+    obs.push(stray)
+    obs.push(ed_enc(wsum))
+    obs.push(pend_end)
+    obs.push(fa)
+    obs.push(fb)
+    return if setup_ok && d_ok && t_ok && r_ok && v_ok { 1u64 } else { 0u64 }
+}
+
+/// One full scenario run: all four stages over one shared observation list
+/// (100 integer entries total: 29 grp + 24 defq + 23 timer + 24 compose).
+/// Two runs of this function must produce element-wise equal observations.
+fn ed_scenario() -> (Vec<u64>, u64, u64, u64, u64) {
+    let obs = Vec.new<u64>()
+    let fg = ed_stage_grp(mut obs)
+    let fd = ed_stage_defq(mut obs)
+    let ft = ed_stage_timer(mut obs)
+    let fc = ed_stage_compose(mut obs)
+    return (obs, fg, fd, ft, fc)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (oa, ga, da, ta, ca) = ed_scenario()
+    let (ob, gb, db, tb, cb) = ed_scenario()
+    // Double-run identity: the whole scenario is deterministic - two fresh
+    // runs observe element-wise equal integers AND agree on every flag.
+    let dual = 1u64
+    if oa.len() != ob.len() { dual = 0u64 }
+    let p = 0u64
+    while p < oa.len() {
+        if oa[p] != ob[p] { dual = 0u64 }
+        p = p + 1u64
+    }
+    if ga != gb || da != db || ta != tb || ca != cb { dual = 0u64 }
+    let ds = if dual == 1u64 { "true" } else { "false" }
+    say("[extrasdemo] grp=$ga defq=$da timer=$ta compose=$ca dual=$ds\n")?
+    // Detail line: integer diagnostics for humans (values printed, not
+    // gated; the flag line above is what the contract greps). Shared-list
+    // offsets: grp 0-28, defq 29-52, timer 53-75, compose 76-99.
+    let n = oa.len()
+    let i0 = oa[0]
+    let i1 = oa[1]
+    let i2 = oa[2]
+    let i3 = oa[3]
+    let ml = oa[26]
+    let nl = oa[28]
+    let a0 = oa[40]
+    let a1 = oa[43]
+    let a2 = oa[46]
+    let ofire = oa[58]
+    let r0 = oa[62]
+    let r1 = oa[63]
+    let r2 = oa[64]
+    let d0 = oa[76]
+    let d1 = oa[77]
+    let d2 = oa[78]
+    let d3 = oa[79]
+    let d4 = oa[80]
+    let d5 = oa[81]
+    let wh = oa[93]
+    let pp = oa[94]
+    let ws = oa[96]
+    let pe = oa[97]
+    say("[extrasdemo] detail obs_len=$n ids=$i0,$i1,$i2,$i3 memlen=$ml namelen=$nl drargs=$a0,$a1,$a2 oneshot_fire=$ofire rticks=$r0,$r1,$r2 del0=$d0,$d1,$d2 del1=$d3,$d4,$d5 whits=$wh ppul=$pp wsum=$ws pend=$pe\n")?
+    let ok = ga == 1u64 && da == 1u64 && ta == 1u64 && ca == 1u64 && dual == 1u64
+    if ok { say("[extrasdemo] checks green\n")? }
+    if !ok { say("[extrasdemo] checks FAILED\n")? }
+    0u8
+}

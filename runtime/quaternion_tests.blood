@@ -58,3 +58,228 @@ test "quat: to_mat4 rotates vectors consistently with quat_rotate" {
     assert qclose(r1.y, r2.y, 1.0e-5)
     assert qclose(r1.z, r2.z, 1.0e-5)
 }
+
+// ---------------------------------------------------------------------------
+// Campaign-4 round 70 (gap re-survey 9 item 9): property-based fuzz coverage
+// for quat_normalize and quat_slerp, following the R64 impl-fuzz precedent -
+// seeded deterministic iteration over the engine xorshift RNG, element-wise
+// assertions (never folded hashes), fail-closed loud asserts and non-vacuity
+// guards. Fixed-example tests above pin single cases; these probe the whole
+// seeded input space around them.
+
+/// Component-wise closeness over all four lanes (scalar qclose lifted to Quat).
+fn prop_q_close(a: Quat, b: Quat, e: f32) -> bool {
+    qclose(a.x, b.x, e) && qclose(a.y, b.y, e) && qclose(a.z, b.z, e) && qclose(a.w, b.w, e)
+}
+
+/// Plain dot product of two quaternions (hemisphere / angle bookkeeping).
+fn prop_q_dot(a: Quat, b: Quat) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+}
+
+/// Rotation angle between two unit quaternions (double-cover aware: uses the
+/// absolute dot, clamped for f32 noise, so antipodal pairs read pi, not NaN).
+fn prop_q_rot_angle(a: Quat, b: Quat) -> f32 {
+    let d = prop_q_dot(a, b)
+    let ad = if d < 0.0f32 { -d } else { d }
+    let c = if ad > 1.0f32 { 1.0f32 } else { ad }
+    return 2.0f32 * std.f32.acos(c)
+}
+
+/// A seeded random UNIT quaternion: uniform sphere axis (z = 2f-1, azimuth
+/// 2*pi*f) plus a seeded angle in [-pi, pi], built through the production
+/// constructor so the axis-angle path itself stays exercised. Returns the
+/// quaternion and the advanced generator (no local closures, tuple threading).
+fn prop_q_unit(rs: Rng) -> (Quat, Rng) {
+    let (f1, r1) = rng_f32(rs)
+    let (f2, r2) = rng_f32(r1)
+    let (f3, r3) = rng_f32(r2)
+    let z = f2 * 2.0f32 - 1.0f32
+    let rad = std.f32.sqrt(1.0f32 - z * z)
+    let az = f3 * 6.2831853f32
+    let axis = v3(rad * std.f32.cos(az), rad * std.f32.sin(az), z)
+    let ang = (f1 * 2.0f32 - 1.0f32) * 3.14159265f32
+    return (quat_from_axis_angle(axis, ang), r3)
+}
+
+test "prop: quat normalize is idempotent, unit-norm and direction-preserving" {
+    // Seeded scaled inputs: a random unit quaternion scaled by a seeded
+    // magnitude in [0.05, 20], half of them NEGATIVE (direction flip, same
+    // rotation). Normalize must recover a unit quaternion pointing along (or
+    // against) the original, idempotently, and rotate sample vectors exactly
+    // like the unscaled original does.
+    let seeds = [0x71e7u64, 0x9e37u64, 0x5eedu64, 0xc0ffeeu64, 0x1234abcdu64, 0xdeadbeefu64]
+    let si = 0u64
+    while si < seeds.len() {
+        let cur = rng_new(seeds[si])
+        let i = 0u64
+        while i < 8u64 {
+            let (q0, r1) = prop_q_unit(cur)
+            let (fmag, r2) = rng_f32(r1)
+            let (fsign, r3) = rng_f32(r2)
+            let (fv, r4) = rng_f32(r3)
+            cur = r4
+            let mag = 0.05f32 + fmag * 19.95f32
+            let sc = if fsign < 0.5f32 { -mag } else { mag }
+            let qs = Quat { x: q0.x * sc, y: q0.y * sc, z: q0.z * sc, w: q0.w * sc }
+            let n1 = quat_normalize(qs)
+            // Unit norm after normalize.
+            let l = std.f32.sqrt(n1.x * n1.x + n1.y * n1.y + n1.z * n1.z + n1.w * n1.w)
+            assert qclose(l, 1.0f32, 1.0e-5)
+            // Idempotence: normalizing an already-normal result changes nothing.
+            let n2 = quat_normalize(n1)
+            assert prop_q_close(n1, n2, 1.0e-5)
+            // Direction preservation: parallel (cross ~ 0) and hemisphere per
+            // the scale sign (positive scale keeps direction, negative flips).
+            let cr = v3_cross(v3(n1.x, n1.y, n1.z), v3(q0.x, q0.y, q0.z))
+            assert qclose(cr.x, 0.0f32, 1.0e-5)
+            assert qclose(cr.y, 0.0f32, 1.0e-5)
+            assert qclose(cr.z, 0.0f32, 1.0e-5)
+            let dt = prop_q_dot(n1, q0)
+            if sc > 0.0f32 {
+                assert dt > 0.9999f32
+            } else {
+                assert dt < -0.9999f32
+            }
+            // Recovery through the actual consumer: rotating a seeded sample
+            // vector matches the unscaled original's rotation.
+            let v = v3((fv * 2.0f32 - 1.0f32) * 10.0f32, (fmag * 2.0f32 - 1.0f32) * 10.0f32, (fsign * 2.0f32 - 1.0f32) * 10.0f32)
+            let rv1 = quat_rotate(n1, v)
+            let rv2 = quat_rotate(q0, v)
+            assert qclose(rv1.x, rv2.x, 1.0e-4)
+            assert qclose(rv1.y, rv2.y, 1.0e-4)
+            assert qclose(rv1.z, rv2.z, 1.0e-4)
+            i = i + 1u64
+        }
+        si = si + 1u64
+    }
+    // Non-vacuity: 6 seeds x 8 samples all processed (the loop bounds above
+    // make this structural; pinned here so a future edit cannot silently
+    // shrink the sample space to zero iterations).
+    assert seeds.len() == 6u64
+}
+
+test "prop: quat normalize zero-vector fail-closed branch pins identity" {
+    // Documented branch: norm below 1e-8 falls back to identity EXACTLY (no
+    // division, no NaN). Pin every flavor of degenerate input.
+    let z = quat_normalize(Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 })
+    assert z.x == 0.0f32 && z.y == 0.0f32 && z.z == 0.0f32 && z.w == 1.0f32
+    // Sub-threshold multi-lane input (norm ~1.7e-9 < 1e-8): identity, and the
+    // result is distinguishable from any genuine normalization of the input
+    // (which would keep non-zero lanes) - the branch really fired.
+    let tiny = quat_normalize(Quat { x: 1.0e-9f32, y: -1.0e-9f32, z: 1.0e-9f32, w: 0.0f32 })
+    assert tiny.x == 0.0f32 && tiny.y == 0.0f32 && tiny.z == 0.0f32 && tiny.w == 1.0f32
+    // Single-lane sub-threshold input: identity, not a unit spike.
+    let tiny1 = quat_normalize(Quat { x: 1.0e-9f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 })
+    assert tiny1.x == 0.0f32 && tiny1.w == 1.0f32
+    // Above threshold (norm ~2.2e-7 > 1e-8): the NORMAL path runs - unit norm
+    // and direction preserved (parallel, same hemisphere).
+    let small = quat_normalize(Quat { x: 1.0e-7f32, y: 2.0e-7f32, z: 0.0f32, w: 0.0f32 })
+    let ls = std.f32.sqrt(small.x * small.x + small.y * small.y + small.z * small.z + small.w * small.w)
+    assert qclose(ls, 1.0f32, 1.0e-5)
+    let cr = v3_cross(v3(small.x, small.y, small.z), v3(1.0e-7f32, 2.0e-7f32, 0.0f32))
+    assert qclose(cr.x, 0.0f32, 1.0e-6) && qclose(cr.y, 0.0f32, 1.0e-6) && qclose(cr.z, 0.0f32, 1.0e-6)
+    let dt = small.x * 1.0e-7f32 + small.y * 2.0e-7f32
+    assert dt > 0.0f32
+    // Non-vacuity: the degenerate results are the identity, never a scaled
+    // copy of the tiny input (a normalize that leaked the branch would fail).
+    assert z.w == 1.0f32 && tiny.w == 1.0f32 && tiny1.w == 1.0f32
+}
+
+test "prop: quat slerp endpoints exact and shortest-arc over seeded pairs" {
+    // Endpoint exactness: t=0 reproduces a (coefficients reduce to 1 and 0),
+    // t=1 reproduces b OR its hemisphere flip (shortest arc negates b when
+    // dot < 0 - both outcomes are the documented contract). Intermediate
+    // samples never exceed the total rotation angle and the angle from a grows
+    // monotonically with t: the short way, always.
+    let cur = rng_new(0x51e7u64)
+    let pairs = 24u64
+    let flips = 0u64
+    let i = 0u64
+    while i < pairs {
+        let (a, r1) = prop_q_unit(cur)
+        let (b2, r3) = prop_q_unit(r1)
+        cur = r3
+        let raw = prop_q_dot(a, b2)
+        if raw < 0.0f32 { flips = flips + 1u64 }
+        // t=0 endpoint: exact a.
+        let s0 = quat_slerp(a, b2, 0.0f32)
+        assert prop_q_close(s0, a, 1.0e-6)
+        // t=1 endpoint: b or -b (hemisphere flip is legal, component-wise).
+        let s1 = quat_slerp(a, b2, 1.0f32)
+        let neg_b = Quat { x: -b2.x, y: -b2.y, z: -b2.z, w: -b2.w }
+        assert prop_q_close(s1, b2, 1.0e-6) || prop_q_close(s1, neg_b, 1.0e-6)
+        // Shortest arc: bounded by the total angle, monotone from a.
+        let total = prop_q_rot_angle(a, b2)
+        let m1 = quat_slerp(a, b2, 0.25f32)
+        let ang1 = prop_q_rot_angle(a, m1)
+        assert ang1 <= total + 2.0e-3
+        let m2 = quat_slerp(a, b2, 0.5f32)
+        let ang2 = prop_q_rot_angle(a, m2)
+        assert ang2 <= total + 2.0e-3
+        assert ang2 >= ang1 - 2.0e-3
+        let m3 = quat_slerp(a, b2, 0.75f32)
+        let ang3 = prop_q_rot_angle(a, m3)
+        assert ang3 <= total + 2.0e-3
+        assert ang3 >= ang2 - 2.0e-3
+        i = i + 1u64
+    }
+    // Non-vacuity: the run sampled the full pair budget AND exercised the
+    // hemisphere-flip branch (without it the shortest-arc pin is untested).
+    assert pairs == 24u64
+    assert flips > 0u64
+}
+
+test "prop: quat slerp midpoint composition and constant angular speed" {
+    // Midpoint composition: slerp(q(0.25), q(0.75), 0.5) == q(0.5) - great-
+    // circle symmetry (the quarter-point pair is never antipodal, so no
+    // hemisphere re-flip interferes). Constant angular speed: K equal
+    // parameter steps cover equal rotation angles on the strict-slerp branch;
+    // the near-parallel lerp branch is a documented approximation, pinned only
+    // to unit norm there.
+    let cur = rng_new(0x9e37u64)
+    let pairs = 24u64
+    let strict = 0u64
+    let lerped = 0u64
+    let i = 0u64
+    while i < pairs {
+        let (a, r1) = prop_q_unit(cur)
+        let (b, r2) = prop_q_unit(r1)
+        cur = r2
+        let dot = prop_q_dot(a, b)
+        let ad = if dot < 0.0f32 { -dot } else { dot }
+        if ad > 0.9995f32 {
+            // Lerp branch: result stays unit-norm; speed constancy not claimed.
+            let m = quat_slerp(a, b, 0.5f32)
+            let l = std.f32.sqrt(m.x * m.x + m.y * m.y + m.z * m.z + m.w * m.w)
+            assert qclose(l, 1.0f32, 1.0e-5)
+            lerped = lerped + 1u64
+        } else {
+            strict = strict + 1u64
+            // Midpoint composition.
+            let q1 = quat_slerp(a, b, 0.25f32)
+            let q3 = quat_slerp(a, b, 0.75f32)
+            let mid = quat_slerp(a, b, 0.5f32)
+            let comp = quat_slerp(q1, q3, 0.5f32)
+            assert prop_q_close(comp, mid, 1.0e-4)
+            // Constant angular speed over 8 equal steps.
+            let total = prop_q_rot_angle(a, b)
+            let step_want = total / 8.0f32
+            let k = 0u64
+            while k < 8u64 {
+                let t0 = k.to_f32() / 8.0f32
+                let t1 = (k.to_f32() + 1.0f32) / 8.0f32
+                let p0 = quat_slerp(a, b, t0)
+                let p1 = quat_slerp(a, b, t1)
+                let step = prop_q_rot_angle(p0, p1)
+                assert qclose(step, step_want, 2.0e-3)
+                k = k + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    // Non-vacuity: every pair accounted for and the strict-slerp branch
+    // dominated (the speed/composition pins would be vacuous otherwise).
+    assert strict + lerped == pairs
+    assert strict > 0u64
+}

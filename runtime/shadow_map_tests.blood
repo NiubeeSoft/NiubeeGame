@@ -1,0 +1,292 @@
+namespace niubee.runtime
+
+// Shadow-map kernel tests (campaign 4 round 70, rendering-depth arc). Strategy:
+// unit-pin shadow_sample against HAND-BUILT ShadowMaps and identity/degenerate
+// matrices where every expectation is exact arithmetic (ties, bias signs, edge
+// clamping, refusal forms); integration-pin the rasterizer passes with
+// hand-computed NDC depths under a straight-down orthographic light (view z =
+// y - 10, NDC z = (-2/19)*vz - 21/19 for n=1, f=20 - see each test) at a
+// documented tolerance; pin shadow_apply element-wise on tiny framebuffers
+// (byte-identity for lit/undrawn pixels, alpha preservation, refusal forms);
+// and close with double-run identity everywhere. No clock, no RNG - pure f32.
+
+/// Absolute difference for tolerance comparisons.
+fn shad_absdiff(a: f32, b: f32) -> f32 {
+    if a > b { a - b } else { b - a }
+}
+
+test "shadow: depth pass records occluder depth, empty texels stay far" {
+    // Light straight above (up hint (0,0,1) avoids the parallel-up degeneracy
+    // of mat4_look_at); view coords become (-x, z, y-10). Cube centered origin
+    // half 0.5 => top face y=0.5 => view z=-9.5 => NDC z = -2/19 ~ -0.10526
+    // (mat4_ortho z row: (-2/(f-n))*vz - (f+n)/(f-n), n=1, f=20).
+    let lv = mat4_look_at(v3(0.0f32, 10.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let lp = mat4_ortho(-2.0f32, 2.0f32, -2.0f32, 2.0f32, 1.0f32, 20.0f32)
+    let cube = mesh_cube_tile(v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 6u64)
+    let meshes = [cube]
+    let sm = shadow_render_depth(lv, lp, meshes, 1u64, 16u64, 16u64)
+    assert sm.w == 16u64 && sm.h == 16u64
+    assert sm.depth.len() == 256u64
+    // Center texel: the cube covers it => depth near the hand-computed top-face
+    // NDC z (tolerance absorbs affine-interpolation rounding only).
+    let c = sm.depth[8u64 * 16u64 + 8u64]
+    assert c < 1.0f32
+    assert shad_absdiff(c, -0.10526316f32) < 0.001f32
+    // Corner texels: outside the cube's light footprint => untouched far value.
+    assert sm.depth[0u64] == 1.0f32
+    assert sm.depth[255u64] == 1.0f32
+}
+
+test "shadow: depth pass is insertion-order independent, nearest surface wins" {
+    let lv = mat4_look_at(v3(0.0f32, 10.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let lp = mat4_ortho(-2.0f32, 2.0f32, -2.0f32, 2.0f32, 1.0f32, 20.0f32)
+    // Two stacked-footprint cubes: low top y=-0.5 (NDC z = 0), high top y=1.5
+    // (view z=-8.5 => NDC z = -4/19 ~ -0.21053). The high cube is nearer the
+    // light and must win the shared texels in EITHER insertion order.
+    let low = mesh_cube_tile(v3(0.0f32, -1.0f32, 0.0f32), 0.5f32, 6u64)
+    let high = mesh_cube_tile(v3(0.0f32, 1.0f32, 0.0f32), 0.5f32, 6u64)
+    let ab = [low, high]
+    let ba = [high, low]
+    let sma = shadow_render_depth(lv, lp, ab, 2u64, 16u64, 16u64)
+    let smb = shadow_render_depth(lv, lp, ba, 2u64, 16u64, 16u64)
+    let i = 0u64
+    while i < 256u64 {
+        assert sma.depth[i] == smb.depth[i]
+        i = i + 1u64
+    }
+    let c = sma.depth[8u64 * 16u64 + 8u64]
+    assert shad_absdiff(c, -0.2105263f32) < 0.001f32
+}
+
+test "shadow: sample occludes behind stored depth, lights in front, tie stays lit" {
+    // Hand-built map: identity light vp, every texel stores z=0.25. Every
+    // expectation below is exact arithmetic (no rasterizer in the loop).
+    let sm = ShadowMap { w: 4u64, h: 4u64, depth: Vec.filled<f32>(16u64, 0.25f32) }
+    let ident = mat4_identity()
+    // Behind the stored surface (0.5 > 0.25) => fully shadowed.
+    assert shadow_sample(sm, v3(0.0f32, 0.0f32, 0.5f32), ident, 0.0f32) == 0.0f32
+    // In front (0.1 < 0.25) => lit.
+    assert shadow_sample(sm, v3(0.0f32, 0.0f32, 0.1f32), ident, 0.0f32) == 1.0f32
+    // Exact tie (z == stored) with bias 0 => LIT: the comparison is strict.
+    assert shadow_sample(sm, v3(0.0f32, 0.0f32, 0.25f32), ident, 0.0f32) == 1.0f32
+    // Negative bias flips the tie to shadowed (documented bias semantics).
+    assert shadow_sample(sm, v3(0.0f32, 0.0f32, 0.25f32), ident, -0.1f32) == 0.0f32
+    // Positive bias widens the lit side: 0.3 - 0.1 = 0.2, not > 0.25 => lit.
+    assert shadow_sample(sm, v3(0.0f32, 0.0f32, 0.3f32), ident, 0.1f32) == 1.0f32
+    // Without the bias, 0.3 > 0.25 shadows.
+    assert shadow_sample(sm, v3(0.0f32, 0.0f32, 0.3f32), ident, 0.0f32) == 0.0f32
+}
+
+test "shadow: sample refusals degrade to lit, edge texels clamp in bounds" {
+    let ident = mat4_identity()
+    let sm = ShadowMap { w: 4u64, h: 4u64, depth: Vec.filled<f32>(16u64, 0.25f32) }
+    // Empty map => lit.
+    let empty = ShadowMap { w: 0u64, h: 0u64, depth: Vec.new<f32>() }
+    assert shadow_sample(empty, v3(0.0f32, 0.0f32, 0.5f32), ident, 0.0f32) == 1.0f32
+    // Malformed map (depth.len() != w*h) => lit, never a bounds trap.
+    let bad = ShadowMap { w: 4u64, h: 4u64, depth: Vec.filled<f32>(8u64, 0.25f32) }
+    assert shadow_sample(bad, v3(0.0f32, 0.0f32, 0.5f32), ident, 0.0f32) == 1.0f32
+    // Zero matrix: clip w == 0 (behind the light plane / degenerate) => lit.
+    let zero = Mat4 { m: [0.0f32; 16] }
+    assert shadow_sample(sm, v3(0.0f32, 0.0f32, 0.5f32), zero, 0.0f32) == 1.0f32
+    // Outside the light frustum (NDC x = 5 > 1) => lit.
+    assert shadow_sample(sm, v3(5.0f32, 0.0f32, 0.5f32), ident, 0.0f32) == 1.0f32
+    // Empty texels never occlude: an all-far map with a point past z=1 stays
+    // lit even though 1.5 > 1.0 would shadow a drawn texel.
+    let blank = ShadowMap { w: 4u64, h: 4u64, depth: Vec.filled<f32>(16u64, 1.0f32) }
+    assert shadow_sample(blank, v3(0.0f32, 0.0f32, 1.5f32), ident, 0.0f32) == 1.0f32
+    // Edge clamping: NDC exactly +-1 maps to texel index w/h, clamped to the
+    // last texel - in bounds, and the stored 0.25 still shadows z=0.5.
+    assert shadow_sample(sm, v3(1.0f32, 0.0f32, 0.5f32), ident, 0.0f32) == 0.0f32
+    assert shadow_sample(sm, v3(-1.0f32, 0.0f32, 0.5f32), ident, 0.0f32) == 0.0f32
+    assert shadow_sample(sm, v3(0.0f32, -1.0f32, 0.5f32), ident, 0.0f32) == 0.0f32
+}
+
+test "shadow: positions pass marks frontmost world positions, skips empty pixels" {
+    // Straight-down orthographic CAMERA makes affine interpolation exact for
+    // positions (linear map, no perspective divide), so pixel-center world
+    // positions are hand-computable: view = (-x, z, y-10), NDC = view/2 per
+    // axis, pixel center (px+0.5)/16*2-1 per axis.
+    let cv = mat4_look_at(v3(0.0f32, 10.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let cp = mat4_ortho(-2.0f32, 2.0f32, -2.0f32, 2.0f32, 1.0f32, 20.0f32)
+    let cam_vp = mat4_mul(cp, cv)
+    // Plane size 2 covers view x,y in [-1,1] => NDC [-0.5,0.5] => pixels
+    // 4..11; the cube (footprint [-0.5,0.5]^2 world => pixels 6..9) sits on
+    // top of it.
+    let plane = mesh_plane(2.0f32)
+    let cube = mesh_cube_tile(v3(0.0f32, 0.5f32, 0.0f32), 0.5f32, 6u64)
+    let meshes = [plane, cube]
+    let (pos, drawn) = shadow_positions(meshes, 2u64, cam_vp, 16u64, 16u64)
+    assert pos.len() == 768u64 && drawn.len() == 256u64
+    // Pixel (4,4) center => NDC (-0.4375, 0.4375) => world (0.875, 0, 0.875):
+    // inside the plane, OUTSIDE the cube footprint => ground only.
+    assert drawn[4u64 * 16u64 + 4u64] == 1u8
+    assert shad_absdiff(pos[(4u64 * 16u64 + 4u64) * 3u64], 0.875f32) < 0.0001f32
+    assert shad_absdiff(pos[(4u64 * 16u64 + 4u64) * 3u64 + 1u64], 0.0f32) < 0.0001f32
+    assert shad_absdiff(pos[(4u64 * 16u64 + 4u64) * 3u64 + 2u64], 0.875f32) < 0.0001f32
+    // Pixel (6,6) center => world (0.375, *, 0.375): INSIDE the cube
+    // footprint => the frontmost surface is the cube TOP (y=1.0), proving the
+    // depth-test ordering carries into the position buffer.
+    assert drawn[6u64 * 16u64 + 6u64] == 1u8
+    assert shad_absdiff(pos[(6u64 * 16u64 + 6u64) * 3u64 + 1u64], 1.0f32) < 0.0001f32
+    // Corner pixel: outside the plane footprint => never drawn.
+    assert drawn[0u64] == 0u8
+    // Insertion-order independence: reversed mesh order yields element-wise
+    // identical buffers.
+    let ba = [cube, plane]
+    let (pos2, drawn2) = shadow_positions(ba, 2u64, cam_vp, 16u64, 16u64)
+    let i = 0u64
+    while i < 256u64 {
+        assert drawn[i] == drawn2[i]
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < 768u64 {
+        assert pos[j] == pos2[j]
+        j = j + 1u64
+    }
+    // Empty-buffer refusal form.
+    let (pos0, drawn0) = shadow_positions(meshes, 2u64, cam_vp, 0u64, 8u64)
+    assert pos0.len() == 0u64 && drawn0.len() == 0u64
+}
+
+test "shadow: apply darkens occluded pixels, leaves lit/undrawn pixels and alpha byte-identical" {
+    // Tiny hand-built scene: 8x8 fb painted (200,100,50); every texel of the
+    // shadow map stores z=0.25 under an identity light vp. Pixel (2,2) records
+    // world z=0.5 (behind the surface => occ 0 => k=0 => RGB collapses to 0);
+    // pixel (5,5) records z=0.1 (lit => bytes untouched); pixel (7,7) is
+    // undrawn (mask gates even a shadowed position). Alpha is preserved
+    // exactly (direct px writes, not fb_set_pixel's forced 255).
+    let fb = fb_new(8u64, 8u64)
+    fb_clear(mut fb, 200u8, 100u8, 50u8)
+    let sm = ShadowMap { w: 8u64, h: 8u64, depth: Vec.filled<f32>(64u64, 0.25f32) }
+    let ident = mat4_identity()
+    let pos = Vec.filled<f32>(192u64, 0.0f32)
+    let drawn = Vec.filled<u8>(64u64, 0u8)
+    drawn[18u64] = 1u8
+    pos[18u64 * 3u64 + 2u64] = 0.5f32
+    drawn[45u64] = 1u8
+    pos[45u64 * 3u64 + 2u64] = 0.1f32
+    drawn[63u64] = 0u8
+    pos[63u64 * 3u64 + 2u64] = 0.5f32
+    fb.px[18u64 * 4u64 + 3u64] = 123u8
+    let changed = shadow_apply(mut fb, pos, drawn, sm, ident, 0.0f32, 1.0f32)
+    assert changed == 1u64
+    // Occluded pixel: every RGB channel strictly darker (200,100,50 -> 0,0,0).
+    assert fb.px[18u64 * 4u64] == 0u8
+    assert fb.px[18u64 * 4u64 + 1u64] == 0u8
+    assert fb.px[18u64 * 4u64 + 2u64] == 0u8
+    // Alpha survives the read-modify-write.
+    assert fb.px[18u64 * 4u64 + 3u64] == 123u8
+    // Lit pixel: byte-identical.
+    assert fb.px[45u64 * 4u64] == 200u8
+    assert fb.px[45u64 * 4u64 + 1u64] == 100u8
+    assert fb.px[45u64 * 4u64 + 2u64] == 50u8
+    // Undrawn pixel: byte-identical even though its position would shadow.
+    assert fb.px[63u64 * 4u64] == 200u8
+    assert fb.px[63u64 * 4u64 + 1u64] == 100u8
+    assert fb.px[63u64 * 4u64 + 2u64] == 50u8
+    // Strength blending: occ 0 with strength 0.5 halves each channel
+    // (200*0.5=100, 100*0.5=50, 50*0.5=25 truncated).
+    let fb2 = fb_new(8u64, 8u64)
+    fb_clear(mut fb2, 200u8, 100u8, 50u8)
+    let changed2 = shadow_apply(mut fb2, pos, drawn, sm, ident, 0.0f32, 0.5f32)
+    assert changed2 == 1u64
+    assert fb2.px[18u64 * 4u64] == 100u8
+    assert fb2.px[18u64 * 4u64 + 1u64] == 50u8
+    assert fb2.px[18u64 * 4u64 + 2u64] == 25u8
+}
+
+test "shadow: apply refusals leave the framebuffer untouched" {
+    let fb = fb_new(8u64, 8u64)
+    fb_clear(mut fb, 200u8, 100u8, 50u8)
+    let sm = ShadowMap { w: 8u64, h: 8u64, depth: Vec.filled<f32>(64u64, 0.25f32) }
+    let ident = mat4_identity()
+    let pos = Vec.filled<f32>(192u64, 0.0f32)
+    let drawn = Vec.filled<u8>(64u64, 0u8)
+    drawn[18u64] = 1u8
+    pos[18u64 * 3u64 + 2u64] = 0.5f32
+    // strength <= 0 is a pure no-op.
+    let c0 = shadow_apply(mut fb, pos, drawn, sm, ident, 0.0f32, 0.0f32)
+    assert c0 == 0u64
+    assert fb.px[18u64 * 4u64] == 200u8
+    // Shape mismatch (short position buffer) refuses without mutating.
+    let short_pos = Vec.filled<f32>(191u64, 0.0f32)
+    let c1 = shadow_apply(mut fb, short_pos, drawn, sm, ident, 0.0f32, 1.0f32)
+    assert c1 == 0u64
+    assert fb.px[18u64 * 4u64] == 200u8
+    assert fb.px[18u64 * 4u64 + 1u64] == 100u8
+    assert fb.px[18u64 * 4u64 + 2u64] == 50u8
+}
+
+test "shadow: render refusals yield empty or all-far maps" {
+    let lv = mat4_look_at(v3(0.0f32, 10.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let lp = mat4_ortho(-2.0f32, 2.0f32, -2.0f32, 2.0f32, 1.0f32, 20.0f32)
+    let cube = mesh_cube_tile(v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 6u64)
+    let meshes = [cube]
+    // Zero resolution => empty map.
+    let sz = shadow_render_depth(lv, lp, meshes, 1u64, 0u64, 8u64)
+    assert sz.w == 0u64 && sz.h == 0u64 && sz.depth.len() == 0u64
+    // All-zero light projection => refused empty map.
+    let zero = Mat4 { m: [0.0f32; 16] }
+    let zd = shadow_render_depth(lv, zero, meshes, 1u64, 8u64, 8u64)
+    assert zd.w == 0u64 && zd.h == 0u64 && zd.depth.len() == 0u64
+    // Empty mesh list (mesh_n = 0) => valid all-far map.
+    let em = shadow_render_depth(lv, lp, meshes, 0u64, 8u64, 8u64)
+    assert em.w == 8u64 && em.h == 8u64 && em.depth.len() == 64u64
+    let i = 0u64
+    while i < 64u64 {
+        assert em.depth[i] == 1.0f32
+        i = i + 1u64
+    }
+    // An all-far map samples as lit everywhere in-frustum.
+    let ident = mat4_identity()
+    assert shadow_sample(em, v3(0.0f32, 0.0f32, 0.5f32), ident, 0.0f32) == 1.0f32
+}
+
+test "shadow: double-run identity across depth pass, positions and apply" {
+    let lv = mat4_look_at(v3(-3.0f32, 10.0f32, -3.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let lp = mat4_ortho(-8.0f32, 8.0f32, -8.0f32, 8.0f32, 1.0f32, 30.0f32)
+    let cv = mat4_look_at(v3(4.0f32, 5.0f32, 8.0f32), v3(0.0f32, 0.5f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32))
+    let cp = mat4_perspective(0.9f32, 1.5f32, 0.5f32, 50.0f32)
+    let cam_vp = mat4_mul(cp, cv)
+    let light_vp = mat4_mul(lp, lv)
+    let plane = mesh_plane(8.0f32)
+    let cube = mesh_cube_tile(v3(0.0f32, 0.75f32, 0.0f32), 0.75f32, 6u64)
+    let meshes = [plane, cube]
+    // Depth pass twice => element-wise identical.
+    let sma = shadow_render_depth(lv, lp, meshes, 2u64, 32u64, 32u64)
+    let smb = shadow_render_depth(lv, lp, meshes, 2u64, 32u64, 32u64)
+    let i = 0u64
+    while i < 1024u64 {
+        assert sma.depth[i] == smb.depth[i]
+        i = i + 1u64
+    }
+    // Positions twice => element-wise identical.
+    let (posa, drawna) = shadow_positions(meshes, 2u64, cam_vp, 16u64, 16u64)
+    let (posb, drawnb) = shadow_positions(meshes, 2u64, cam_vp, 16u64, 16u64)
+    let j = 0u64
+    while j < 768u64 {
+        assert posa[j] == posb[j]
+        j = j + 1u64
+    }
+    let k = 0u64
+    while k < 256u64 {
+        assert drawna[k] == drawnb[k]
+        k = k + 1u64
+    }
+    // Full apply pipeline twice on identical framebuffers => element-wise
+    // identical final frames (the demo's dual-run pin, at kernel scale).
+    let fba = fb_new(16u64, 16u64)
+    fb_clear(mut fba, 16u8, 18u8, 26u8)
+    let fbb = fb_new(16u64, 16u64)
+    fb_clear(mut fbb, 16u8, 18u8, 26u8)
+    let ca = shadow_apply(mut fba, posa, drawna, sma, light_vp, 0.02f32, 1.0f32)
+    let cb = shadow_apply(mut fbb, posb, drawnb, smb, light_vp, 0.02f32, 1.0f32)
+    assert ca == cb
+    let p = 0u64
+    while p < 16u64 * 16u64 * 4u64 {
+        assert fba.px[p] == fbb.px[p]
+        p = p + 1u64
+    }
+}

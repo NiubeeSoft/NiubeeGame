@@ -1,0 +1,292 @@
+namespace niubee.runtime
+
+// Property-based tests for the resource registry's refcount + dependency
+// release ordering (campaign-4 round 70, gap re-survey 9 item 9), following
+// the R64 impl-fuzz precedent: seeded deterministic iteration over the engine
+// xorshift RNG, element-wise assertions (never folded hashes), fail-closed
+// loud asserts and non-vacuity guards. Over seeded dependency graphs and
+// seeded release orders:
+//   - smart release never frees a resource with live dependents (an
+//     independently maintained shadow of uses + edges predicts every decision
+//     element-wise; any mismatch traps loudly);
+//   - freed handles die cleanly and every edge touching them is pruned
+//     (element-wise scan);
+//   - the kernel's stack-DFS transitive closure equals an independently coded
+//     fixpoint-relaxation closure (element-wise set equality, duplicate-free);
+//   - the idle sweep's one-pass ascending semantics match a shadow mirror
+//     element-wise, and no edge survives touching a dead handle;
+//   - identical seeds rebuild identical registries (element-wise).
+
+/// Independent transitive prerequisite closure via fixpoint relaxation
+/// (repeat-until-stable over the edge list), deliberately algorithmically
+/// distinct from the kernel's stack DFS. Semantics: every handle reachable
+/// from `h` through >= 1 dependency edge (cycles terminate safely because the
+/// output set grows monotonically over a finite handle space). Returns the
+/// closure set; comparison against the kernel output is set-equality
+/// (order-insensitive, element-wise membership both directions).
+fn prop_res_closure_fixpoint(r: ResourceRegistry, h: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let changed = true
+    while changed {
+        changed = false
+        let i = 0u64
+        while i < r.deps.len() {
+            let f = r.deps[i].from
+            let t = r.deps[i].to
+            let seeded = (f == h) || out.contains(f)
+            if seeded && !out.contains(t) {
+                out.push(t)
+                changed = true
+            }
+            i = i + 1u64
+        }
+    }
+    return out
+}
+
+/// Seeded dependency graph: `nres` resources with unique paths (handles follow
+/// insertion order, 0..nres-1) plus `nedges` seeded edges. Self-loops are
+/// skipped; res_depend additionally refuses duplicates (ignored here - the
+/// accepted-edge count stays observable through r.deps).
+fn prop_res_graph(seed: u64, nres: u64, nedges: u64) -> ResourceRegistry {
+    let r = res_new()
+    let i = 0u64
+    while i < nres {
+        let p = "res"
+        std.text.push_u64(mut p, i)
+        let got = res_load(mut r, p, RES_DATA, [1u8, 2u8])
+        assert got.is_some()
+        i = i + 1u64
+    }
+    let cur = rng_new(seed)
+    let e = 0u64
+    while e < nedges {
+        let (v1, r1) = rng_next(cur)
+        let (v2, r2) = rng_next(r1)
+        cur = r2
+        let from = v1 % nres
+        let to = v2 % nres
+        if from != to {
+            let _ = res_depend(mut r, from, to)
+        }
+        e = e + 1u64
+    }
+    return r
+}
+
+/// One seeded release-order pass over a seeded graph. A shadow of the use
+/// counts and the dependency edges is maintained INDEPENDENTLY of the kernel;
+/// every release decision is predicted from the shadow and compared
+/// element-wise with the kernel's answer (fail-closed: any mismatch traps).
+/// After the release phase, every still-live handle's transitive closure is
+/// checked against the fixpoint-relaxation closure, then the idle sweep runs
+/// against a one-pass ascending shadow mirror. Returns the FINAL registry
+/// (post-sweep) so determinism tests can compare element-wise.
+fn prop_res_release_order(seed: u64) -> ResourceRegistry {
+    let nres = 8u64
+    let nedges = 12u64
+    let r = prop_res_graph(seed, nres, nedges)
+    // Shadow state: uses mirror (initial load count 1 per resource) and an
+    // edge-list mirror of the kernel's deps (kept in sync on every prune).
+    let uses = Vec.filled<u64>(nres, 1u64)
+    let edges = r.deps.slice(0u64, r.deps.len())
+    // Non-vacuity: the seeded graph actually carries edges.
+    assert edges.len() > 0u64
+    // Seeded release order: Fisher-Yates shuffle of the handles via the
+    // engine RNG (low bits; modulo bias irrelevant at this scale).
+    let order = Vec.new<u64>()
+    let i = 0u64
+    while i < nres {
+        order.push(i)
+        i = i + 1u64
+    }
+    let cur = rng_new(seed * 31337u64 + 5u64)
+    let k = nres
+    while k > 1u64 {
+        let (v, nx) = rng_next(cur)
+        cur = nx
+        let j = v % k
+        k = k - 1u64
+        let tmp = order[k]
+        order[k] = order[j]
+        order[j] = tmp
+    }
+    // Release phase: drop each handle's load-time use at its seeded turn, then
+    // predict the smart-release outcome from the shadow and demand agreement.
+    let freed = 0u64
+    let refused = 0u64
+    let oi = 0u64
+    while oi < nres {
+        let h = order[oi]
+        assert res_unref(mut r, h)
+        uses[h] = 0u64
+        // Independent guard prediction: releasable iff uses == 0 AND no live
+        // dependent in the shadow edge list (every surviving edge has live
+        // endpoints - pruned on every successful release).
+        let deps_shadow = 0u64
+        let di = 0u64
+        while di < edges.len() {
+            if edges[di].to == h { deps_shadow = deps_shadow + 1u64 }
+            di = di + 1u64
+        }
+        // The kernel's own query must agree with the shadow count.
+        assert res_dependent_count(r, h) == deps_shadow
+        let want = uses[h] == 0u64 && deps_shadow == 0u64
+        let got = res_release_smart(mut r, h)
+        // THE core property: a release never frees a resource with live
+        // dependents (and never refuses one without) - element-wise.
+        assert got == want
+        if got {
+            freed = freed + 1u64
+            // Freed handle is dead ...
+            assert res_meta(r, h) is .None
+            // ... and every edge touching it is pruned (element-wise scan).
+            let ei = 0u64
+            while ei < r.deps.len() {
+                assert r.deps[ei].from != h
+                assert r.deps[ei].to != h
+                ei = ei + 1u64
+            }
+            // Mirror the prune in the shadow edge list (order-preserving rebuild).
+            let kept = Vec.new<ResDep>()
+            let xi = 0u64
+            while xi < edges.len() {
+                if edges[xi].from != h && edges[xi].to != h { kept.push(edges[xi]) }
+                xi = xi + 1u64
+            }
+            edges = kept
+        } else {
+            refused = refused + 1u64
+            // Refused release keeps the resource live (fail-closed).
+            assert res_meta(r, h) is .Some(_)
+        }
+        oi = oi + 1u64
+    }
+    // Non-vacuity: the chain actually pinned something AND freed something.
+    assert refused > 0u64
+    assert freed > 0u64
+    // Transitive closure: kernel stack-DFS vs independent fixpoint relaxation,
+    // element-wise set equality (plus duplicate-freedom) over every live handle.
+    let li = 0u64
+    while li < nres {
+        if res_meta(r, li) is .Some(_) {
+            let ko = Vec.new<u64>()
+            let n = res_transitive_deps(r, li, mut ko)
+            let fp = prop_res_closure_fixpoint(r, li)
+            assert n == fp.len()
+            assert ko.len() == fp.len()
+            let a = 0u64
+            while a < ko.len() {
+                // No duplicates in the kernel output (element-wise scan).
+                let b = a + 1u64
+                while b < ko.len() {
+                    assert ko[a] != ko[b]
+                    b = b + 1u64
+                }
+                // Membership both directions (set equality, never folded).
+                assert fp.contains(ko[a])
+                a = a + 1u64
+            }
+            let c = 0u64
+            while c < fp.len() {
+                assert ko.contains(fp[c])
+                c = c + 1u64
+            }
+        }
+        li = li + 1u64
+    }
+    // Idle sweep: mirror the kernel's ONE-PASS ascending semantics (a handle
+    // freed earlier in the pass stops counting as a dependent for later ones;
+    // a later-freed handle still protects an earlier one this pass).
+    let shadow_dead = Vec.filled<bool>(nres, false)
+    let si = 0u64
+    while si < nres {
+        if res_meta(r, si) is .None { shadow_dead[si] = true }
+        si = si + 1u64
+    }
+    let want_freed = Vec.new<u64>()
+    let wi = 0u64
+    while wi < nres {
+        let alive = res_meta(r, wi).is_some()
+        if alive {
+            let dc = 0u64
+            let dj = 0u64
+            while dj < edges.len() {
+                if edges[dj].to == wi && !shadow_dead[edges[dj].from] { dc = dc + 1u64 }
+                dj = dj + 1u64
+            }
+            if dc == 0u64 {
+                shadow_dead[wi] = true
+                want_freed.push(wi)
+            }
+        }
+        wi = wi + 1u64
+    }
+    let swept = res_unload_idle(mut r)
+    // Element-wise: the sweep freed exactly the mirrored set.
+    assert swept == want_freed.len()
+    let vi = 0u64
+    while vi < nres {
+        let dead_now = res_meta(r, vi) is .None
+        assert dead_now == shadow_dead[vi]
+        vi = vi + 1u64
+    }
+    // Post-sweep invariant: no edge survives touching a dead handle.
+    let ei2 = 0u64
+    while ei2 < r.deps.len() {
+        let d = r.deps[ei2]
+        assert res_meta(r, d.from) is .Some(_)
+        assert res_meta(r, d.to) is .Some(_)
+        ei2 = ei2 + 1u64
+    }
+    return r
+}
+
+test "prop: resource smart release never frees live-dependent resources over seeded graphs" {
+    // prop_res_release_order asserts the shadow-predicted guard agreement,
+    // clean death + edge pruning, closure equality and the sweep mirror
+    // element-wise for every seed; several seeds exercise varied graph shapes
+    // (chains, forks, near-cycles). Any violation traps at the exact handle.
+    let r1 = prop_res_release_order(11u64)
+    assert r1.loads == 8u64
+    let r2 = prop_res_release_order(4242u64)
+    assert r2.loads == 8u64
+    let r3 = prop_res_release_order(999983u64)
+    assert r3.loads == 8u64
+}
+
+test "prop: resource registry builds and release passes are deterministic per seed" {
+    // Identical seeds rebuild identical graphs (element-wise over loads, hits,
+    // edges and metas) and identical final registries after the full
+    // release/sweep pass - the registry's determinism contract under fuzz.
+    let g1 = prop_res_graph(77u64, 8u64, 12u64)
+    let g2 = prop_res_graph(77u64, 8u64, 12u64)
+    assert g1.loads == g2.loads && g1.hits == g2.hits
+    assert g1.deps.len() == g2.deps.len()
+    let i = 0u64
+    while i < g1.deps.len() {
+        assert g1.deps[i].from == g2.deps[i].from
+        assert g1.deps[i].to == g2.deps[i].to
+        i = i + 1u64
+    }
+    let m = 0u64
+    while m < g1.metas.len() {
+        assert g1.metas[m].kind == g2.metas[m].kind && g1.metas[m].uses == g2.metas[m].uses
+        m = m + 1u64
+    }
+    let f1 = prop_res_release_order(77u64)
+    let f2 = prop_res_release_order(77u64)
+    assert f1.loads == f2.loads && f1.hits == f2.hits
+    assert f1.deps.len() == f2.deps.len()
+    let j = 0u64
+    while j < f1.deps.len() {
+        assert f1.deps[j].from == f2.deps[j].from
+        assert f1.deps[j].to == f2.deps[j].to
+        j = j + 1u64
+    }
+    let n = 0u64
+    while n < f1.metas.len() {
+        assert f1.metas[n].kind == f2.metas[n].kind && f1.metas[n].uses == f2.metas[n].uses
+        n = n + 1u64
+    }
+}

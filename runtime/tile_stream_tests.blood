@@ -159,3 +159,207 @@ test "tile_stream: eviction sentinel and none semantics" {
     assert ts_resident_count(ts) == 0u64
     assert ts_evict_lru(mut ts).is_none()
 }
+
+// ---------------------------------------------------------------------------
+// Campaign-4 round 70 (gap re-survey 9 item 9): property-based fuzz coverage
+// for the LRU residency kernel, following the R64 impl-fuzz precedent - seeded
+// deterministic request streams over the engine xorshift RNG, element-wise
+// bookkeeping checks (never folded hashes), fail-closed loud asserts and
+// non-vacuity guards. The fixed-example tests above pin single scripts; these
+// probe the whole seeded request space around them.
+
+/// Seeded request sequence over the chunk grid: ids in [0, TS_MAX_CHUNKS) via
+/// the engine RNG (modulo only for range mapping - never for equality folds).
+fn prop_ts_seq(seed: u64, n: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let cur = rng_new(seed)
+    let i = 0u64
+    while i < n {
+        let (v, nx) = rng_next(cur)
+        cur = nx
+        out.push(v % TS_MAX_CHUNKS)
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Runs one seeded request stream through ts_request while checking every
+/// invariant element-wise after EVERY operation:
+///   - residency never exceeds capacity (before and after each demand);
+///   - LRU ticks stay unique (the victim is unambiguous);
+///   - an eviction's victim is exactly the independently predicted
+///     least-recently-touched resident (element-wise id comparison);
+///   - re-demand of a resident refreshes WITHOUT eviction: the refreshed entry
+///     carries the newest tick and every other entry's tick is untouched
+///     (element-wise comparison against a pre-request snapshot);
+///   - load-under-capacity grows the set by exactly one with no eviction.
+/// After the stream: double-run identity - the same sequence on a fresh stream
+/// reproduces residency order, LRU ticks, clock and eviction order element-wise.
+/// Returns the eviction history. Non-vacuity: the stream must reach capacity
+/// and actually evict at least once.
+fn prop_ts_run(seed: u64, n: u64) -> Vec<u64> {
+    let seq = prop_ts_seq(seed, n)
+    assert seq.len() == n
+    let ts = ts_new()
+    let ev = Vec.new<u64>()
+    let reached_cap = false
+    let i = 0u64
+    while i < seq.len() {
+        let c = seq[i]
+        // Capacity invariant before every operation.
+        assert ts.resident.len() <= TS_MAX_RESIDENT
+        // Bookkeeping integrity: LRU ticks are unique (victim unambiguous).
+        let p = 0u64
+        while p < ts.last_use.len() {
+            let q = p + 1u64
+            while q < ts.last_use.len() {
+                assert ts.last_use[p] != ts.last_use[q]
+                q = q + 1u64
+            }
+            p = p + 1u64
+        }
+        // Independently predict the LRU victim: smallest tick among residents.
+        let lru_idx = 0u64
+        let k = 1u64
+        while k < ts.last_use.len() {
+            if ts.last_use[k] < ts.last_use[lru_idx] { lru_idx = k }
+            k = k + 1u64
+        }
+        let want_victim = if ts.resident.len() > 0u64 { ts.resident[lru_idx] } else { 0u64 }
+        let was_resident = ts_resident(ts, c)
+        let lu_before = ts.last_use.slice(0u64, ts.last_use.len())
+        let cnt_before = ts.resident.len()
+        let r = ts_request(mut ts, c)
+        // Capacity invariant after every operation.
+        assert ts.resident.len() <= TS_MAX_RESIDENT
+        if ts.resident.len() == TS_MAX_RESIDENT { reached_cap = true }
+        if was_resident {
+            // Re-demand of a resident: pure refresh, never an eviction.
+            assert r.is_none()
+            assert ts_resident(ts, c)
+            assert ts.resident.len() == cnt_before
+            // The refreshed entry carries the newest tick ...
+            let ti = 0u64
+            let found = false
+            while ti < ts.resident.len() {
+                if ts.resident[ti] == c { found = true; break }
+                ti = ti + 1u64
+            }
+            assert found
+            assert ts.last_use[ti] == ts.clock - 1u64
+            // ... and every other entry's tick is untouched (element-wise).
+            let m = 0u64
+            while m < ts.last_use.len() {
+                if m != ti { assert ts.last_use[m] == lu_before[m] }
+                m = m + 1u64
+            }
+        } else if cnt_before < TS_MAX_RESIDENT {
+            // Load under capacity: no eviction, the set grew by exactly one.
+            assert r.is_none()
+            assert ts_resident(ts, c)
+            assert ts.resident.len() == cnt_before + 1u64
+        } else {
+            // Demand at capacity: exactly the predicted LRU victim was evicted.
+            let ok = false
+            if r is .Some(e) { ok = e == want_victim }
+            assert ok
+            assert !ts_resident(ts, want_victim)
+            assert ts_resident(ts, c)
+            assert ts.resident.len() == TS_MAX_RESIDENT
+            ev.push(want_victim)
+        }
+        i = i + 1u64
+    }
+    // Non-vacuity: the stream actually churned past capacity and evicted.
+    assert reached_cap
+    assert ev.len() > 0u64
+    // Double-run identity: the same sequence on a fresh stream reproduces
+    // residency order, LRU ticks, clock and eviction order element-wise.
+    let ts2 = ts_new()
+    let ev2 = Vec.new<u64>()
+    let j = 0u64
+    while j < seq.len() {
+        let r2 = ts_request(mut ts2, seq[j])
+        if r2 is .Some(e) { ev2.push(e) }
+        j = j + 1u64
+    }
+    assert ts2.resident.len() == ts.resident.len()
+    let m2 = 0u64
+    while m2 < ts.resident.len() {
+        assert ts2.resident[m2] == ts.resident[m2]
+        assert ts2.last_use[m2] == ts.last_use[m2]
+        m2 = m2 + 1u64
+    }
+    assert ts2.clock == ts.clock
+    assert ev2.len() == ev.len()
+    let m3 = 0u64
+    while m3 < ev.len() {
+        assert ev2[m3] == ev[m3]
+        m3 = m3 + 1u64
+    }
+    return ev
+}
+
+test "prop: tile-stream residency, LRU victim and refresh invariants under seeded streams" {
+    // prop_ts_run asserts every invariant element-wise after every request;
+    // running several seeds exercises varied churn patterns (fill-then-churn,
+    // early saturation, refresh-heavy and eviction-heavy mixes). Any violation
+    // fails loudly at the exact request index.
+    let e1 = prop_ts_run(1u64, 200u64)
+    assert e1.len() > 0u64
+    let e2 = prop_ts_run(7u64, 250u64)
+    assert e2.len() > 0u64
+    let e3 = prop_ts_run(12345u64, 300u64)
+    assert e3.len() > 0u64
+    let e4 = prop_ts_run(99999u64, 64u64)
+    assert e4.len() > 0u64
+}
+
+test "prop: tile-stream touch refuses non-resident loads at capacity without mutating" {
+    // Fill to capacity, then hammer ts_touch with seeded NON-resident chunks:
+    // every attempt must refuse (false) and leave residency order, LRU ticks
+    // and clock element-wise untouched - the documented budget-path contract.
+    let ts = ts_new()
+    let c = 0u64
+    while c < TS_MAX_RESIDENT {
+        assert ts_touch(mut ts, c)
+        c = c + 1u64
+    }
+    assert ts_resident_count(ts) == TS_MAX_RESIDENT
+    // Residents are chunks 0..8; non-resident ids live in 9..TS_MAX_CHUNKS.
+    let span = TS_MAX_CHUNKS - TS_MAX_RESIDENT
+    let cur = rng_new(0x75e7u64)
+    let k = 0u64
+    while k < 20u64 {
+        let (v, nx) = rng_next(cur)
+        cur = nx
+        let cand = TS_MAX_RESIDENT + (v % span)
+        assert !ts_resident(ts, cand)
+        let res_before = ts.resident.slice(0u64, ts.resident.len())
+        let lu_before = ts.last_use.slice(0u64, ts.last_use.len())
+        let clock_before = ts.clock
+        assert !ts_touch(mut ts, cand)
+        // Element-wise refusal-without-mutation matrix.
+        assert ts.resident.len() == res_before.len()
+        let m = 0u64
+        while m < res_before.len() {
+            assert ts.resident[m] == res_before[m]
+            assert ts.last_use[m] == lu_before[m]
+            m = m + 1u64
+        }
+        assert ts.clock == clock_before
+        k = k + 1u64
+    }
+    // Non-vacuity: the resident set survived the hammering intact.
+    assert ts_resident_count(ts) == TS_MAX_RESIDENT
+}
+
+test "prop: tile-stream different seeds explore different eviction histories" {
+    // Sanity that the seeded streams do not collapse to one script. Divergence
+    // is asserted through the sanctioned mod-1e9+7 seq_checksum (a fold is
+    // acceptable for divergence-only sanity; every equality claim in this file
+    // stays element-wise).
+    let a = prop_ts_run(3u64, 200u64)
+    let b = prop_ts_run(4u64, 200u64)
+    assert seq_checksum(a) != seq_checksum(b)
+}

@@ -232,3 +232,304 @@ test "lockstep: injection sets the authoritative level index" {
     // The injected world replaced the session's own.
     assert world_fingerprint(ls.s.world) == world_fingerprint(wa)
 }
+
+// ---------------------------------------------------------------------------
+// Campaign-4 round 70 (gap re-survey 9 item 9): property-based fuzz coverage
+// for the lockstep kernel - the engine's determinism differentiator - following
+// the R64 impl-fuzz precedent: seeded deterministic iteration over the engine
+// xorshift RNG, element-wise assertions (never folded hashes), fail-closed
+// loud asserts and non-vacuity guards. The fixed-seed pins above stay; these
+// probe the whole seeded input space around them.
+
+/// Element-wise RAW field equality over every simulation-relevant World lane:
+/// exact == per lane (bit-identity - never folded hashes, never the milli
+/// quantization world_state_vec applies). Covers the player body (incl. the
+/// carried index and the full jump-feel counters), the global scalars, ALL
+/// platform slots and ALL entity slots (incl. per-entity animation cursors and
+/// patrol bounds). The shared anims table is caller-supplied data outside the
+/// snapshot contract (world_from_state_vec precedent) and identical across
+/// replay paths by construction, so it stays out of scope. Returns true only
+/// when both worlds are bit-identical on every compared lane.
+fn ls_prop_world_raw_eq(a: World, b: World) -> bool {
+    if a.tick != b.tick { return false }
+    if a.collected != b.collected { return false }
+    if a.ent_n != b.ent_n { return false }
+    if a.plat_n != b.plat_n { return false }
+    if a.respawn_x != b.respawn_x { return false }
+    if a.respawn_y != b.respawn_y { return false }
+    if a.player.x != b.player.x { return false }
+    if a.player.y != b.player.y { return false }
+    if a.player.vx != b.player.vx { return false }
+    if a.player.vy != b.player.vy { return false }
+    if a.player.hw != b.player.hw { return false }
+    if a.player.hh != b.player.hh { return false }
+    if a.player.on_ground != b.player.on_ground { return false }
+    if a.player.py != b.player.py { return false }
+    if a.player.coyote != b.player.coyote { return false }
+    if a.player.jbuf != b.player.jbuf { return false }
+    if a.player.cut != b.player.cut { return false }
+    if a.player.carried != b.player.carried { return false }
+    let i = 0u64
+    while i < MAX_PLATS {
+        if a.plats[i].x != b.plats[i].x { return false }
+        if a.plats[i].y != b.plats[i].y { return false }
+        if a.plats[i].w != b.plats[i].w { return false }
+        if a.plats[i].h != b.plats[i].h { return false }
+        if a.plat_vx[i] != b.plat_vx[i] { return false }
+        if a.plat_lo[i] != b.plat_lo[i] { return false }
+        if a.plat_hi[i] != b.plat_hi[i] { return false }
+        if a.plat_dx[i] != b.plat_dx[i] { return false }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < MAX_ENTS {
+        let ea = a.ents[j]
+        let eb = b.ents[j]
+        if ea.x != eb.x { return false }
+        if ea.y != eb.y { return false }
+        if ea.vx != eb.vx { return false }
+        if ea.vy != eb.vy { return false }
+        if ea.hw != eb.hw { return false }
+        if ea.hh != eb.hh { return false }
+        if ea.alive != eb.alive { return false }
+        if ea.kind != eb.kind { return false }
+        if ea.fly != eb.fly { return false }
+        if ea.chase != eb.chase { return false }
+        if ea.sleep != eb.sleep { return false }
+        if ea.anim_id != eb.anim_id { return false }
+        if ea.anim_tile != eb.anim_tile { return false }
+        if ea.anim_st.index != eb.anim_st.index { return false }
+        if ea.anim_st.t != eb.anim_st.t { return false }
+        if ea.anim_st.dir != eb.anim_st.dir { return false }
+        if ea.anim_st.done != eb.anim_st.done { return false }
+        if a.ent_lo[j] != b.ent_lo[j] { return false }
+        if a.ent_hi[j] != b.ent_hi[j] { return false }
+        if a.ent_speed[j] != b.ent_speed[j] { return false }
+        j = j + 1u64
+    }
+    return true
+}
+
+/// Three-way lockstep identity under a seeded random input stream: a session
+/// driven through ls_step (codec-pack path), its re-simulation (ls_reresim),
+/// its replay (ls_replay) and a DIRECT sequential GameSession stepping the
+/// same generated inputs under the same canonical advance rule must produce
+/// bit-identical worlds - element-wise raw field comparison, never folded
+/// hashes. Also pins: full-length, midpoint-prefix and clamped-over-length
+/// replays plus the recorded-input count. Returns the number of level
+/// transitions observed (non-vacuity input for transition-aware coverage).
+/// Input generator: rng_new(seed * 7919 + 13), thresholds 0.34/0.67/0.25 with
+/// jump_held mirroring jump - the exact stream the transition-coverage seeds
+/// were probed against, kept here so coverage stays reproducible.
+fn ls_prop_identity(seed: u64, orbs: u64, plats: u64, ticks: u64) -> u64 {
+    // Session A: the lockstep driver path (pack -> record -> step -> advance -> beat).
+    let sa = session_new_custom(seed, orbs, plats)
+    let lsa = LockSession { s: sa, inputs: Vec.new<u64>(), beat: net_beat_new(LS_BEAT_INTERVAL) }
+    // Session B: direct sequential stepping - no codec, no history, no beats.
+    let sb = session_new_custom(seed, orbs, plats)
+    let cur = rng_new(seed * 7919u64 + 13u64)
+    let mid = ticks / 2u64
+    let snap_mid = lsa.s.world
+    let transitions = 0u64
+    let lv_prev = lsa.s.index
+    let t = 0u64
+    while t < ticks {
+        // Snapshot BEFORE this tick's step: at the top of iteration t exactly
+        // `mid` words are recorded, matching ls_replay(lsa, mid)'s prefix.
+        if t == mid { snap_mid = lsa.s.world }
+        let (f1, s1) = rng_f32(cur)
+        let (f2, s2) = rng_f32(s1)
+        cur = s2
+        let inp = Input { left: f1 < 0.34f32, right: f1 >= 0.34f32 && f1 < 0.67f32, jump: f2 < 0.25f32, jump_held: f2 < 0.25f32 }
+        ls_step(mut lsa, inp)
+        session_step(mut sb, inp)
+        if session_complete(sb) { sb = session_next(sb) }
+        if lsa.s.index != lv_prev { transitions = transitions + 1u64; lv_prev = lsa.s.index }
+        t = t + 1u64
+    }
+    // Non-vacuity: the stream ran the full budget and recorded every word.
+    assert ticks > 0u64
+    assert lsa.inputs.len() == ticks
+    // Cheap early cross-check: both sessions saw the same transitions.
+    assert sb.world.tick == lsa.s.world.tick
+    // Three-way bit-identity: live (codec path) vs re-sim vs replay vs direct.
+    let w_live = lsa.s.world
+    let w_rr = ls_reresim(lsa, ticks)
+    let w_rp = ls_replay(lsa, ticks).world
+    assert ls_prop_world_raw_eq(w_live, w_rr)
+    assert ls_prop_world_raw_eq(w_live, w_rp)
+    assert ls_prop_world_raw_eq(w_rp, sb.world)
+    // Midpoint-prefix replay reproduces the world snapshot taken at that tick
+    // (partial resync heals from any prefix, not just the full history).
+    let w_mid = ls_replay(lsa, mid).world
+    assert ls_prop_world_raw_eq(w_mid, snap_mid)
+    // Clamped over-length replay equals the full replay.
+    let w_cl = ls_reresim(lsa, ticks + 500u64)
+    assert ls_prop_world_raw_eq(w_cl, w_live)
+    return transitions
+}
+
+/// Desync-injection variant: two peers from the same seed diverge at a seeded
+/// tick and peer B runs a PERSISTENTLY divergent script from then on: every
+/// one of B's words is forced opposite to A's horizontal intent (right ->
+/// hard-left, everything else -> hard-right). Two probes drove this design:
+/// an all-lane XOR flip can share A's horizontal lanes (word differs, motion
+/// does not), and single-tick flips can fully re-converge under the sim's
+/// respawn attractor (enemy contact snaps the player to the respawn point with
+/// zeroed velocity). The opposite-intent scheme guarantees a different word
+/// AND separating horizontal acceleration on EVERY tick from the flip on.
+/// The documented recovery semantics are then probed end to end:
+///   - localization: ls_input_diff reports exactly the flipped tick;
+///   - detection: state vectors AND raw worlds differ one full beat after the
+///     flip - prompt detection at the beat cadence is the engine's actual
+///     contract;
+///   - convergence: dual injection (both peers adopt the authoritative vector)
+///     restores bit-identical worlds - non-vacuous because the pre-injection
+///     difference was just asserted - and continued identical stepping keeps
+///     them lane-identical (the R29/R30 dual-injection contract);
+///   - refusal: malformed vectors (truncated, tampered count lane, over-long,
+///     empty) refuse WITHOUT mutating world, history, beats or level.
+/// Runs div_tick + LS_BEAT_INTERVAL ticks of divergence, then 30 healed
+/// continuation ticks. Returns the divergence tick.
+fn ls_prop_desync(seed: u64, ticks: u64) -> u64 {
+    assert ticks > 41u64
+    // Seeded divergence tick in [1, ticks - 42] from the rng_next low bits
+    // (rng_f32's first draw is biased low for small seeds - probed - so the
+    // integer mapping avoids it entirely; modulo bias is irrelevant at this
+    // scale and the mapping never folds for equality).
+    let (dv, dvn) = rng_next(rng_new(seed * 31u64 + 17u64))
+    let _ = dvn
+    let div_mod = ticks - 42u64
+    assert div_mod > 0u64
+    let div_tick = 1u64 + dv % div_mod
+    assert div_tick >= 1u64 && div_tick <= div_mod
+    let la = ls_new(seed)
+    let lb = ls_new(seed)
+    let cur = rng_new(seed * 104729u64 + 7u64)
+    // Main phase: divergence from div_tick through one full beat cadence.
+    let stop_at = div_tick + LS_BEAT_INTERVAL
+    let t = 0u64
+    while t < stop_at {
+        let (f1, s1) = rng_f32(cur)
+        let (f2, s2) = rng_f32(s1)
+        cur = s2
+        let inp = Input { left: f1 < 0.34f32, right: f1 >= 0.34f32 && f1 < 0.67f32, jump: f2 < 0.25f32, jump_held: f2 < 0.25f32 }
+        ls_step(mut la, inp)
+        if t >= div_tick {
+            // Peer B's divergent script: opposite horizontal intent on EVERY
+            // tick from the flip on. Right-intent -> hard-left; everything
+            // else (left, idle, both-cancel, jump-only) -> hard-right. The
+            // word always differs from A's (asserted below) and the horizontal
+            // accelerations always separate (opposite single-direction pushes;
+            // wall clamps sit on opposite sides, so both peers cannot pin at
+            // once; a respawn snap re-separates on the very next tick).
+            let aw = net_input_pack(inp.left, inp.right, inp.jump, inp.jump_held)
+            let hard_r = net_input_pack(false, true, false, false)
+            let hard_l = net_input_pack(true, false, false, false)
+            let bw = if inp.right && !inp.left { hard_l } else { hard_r }
+            assert bw != aw
+            let (l2, r2, j2, jh2) = net_input_unpack(bw)
+            ls_step(mut lb, Input { left: l2, right: r2, jump: j2, jump_held: jh2 })
+        } else {
+            ls_step(mut lb, inp)
+        }
+        t = t + 1u64
+    }
+    // Localization: the first divergent RECORDED word is exactly the flip tick.
+    assert ls_input_diff(la, lb.inputs) == div_tick
+    // Detection at the beat cadence (one full interval after the flip):
+    // layouts AND raw fields differ (non-vacuity: the divergence is real and
+    // prompt - the contract peers actually rely on for desync checks).
+    let va = world_state_vec(la.s.world)
+    let vb = world_state_vec(lb.s.world)
+    assert !vec_eq(va, vb)
+    assert !ls_prop_world_raw_eq(la.s.world, lb.s.world)
+    // Convergence: the dual-injection contract - both peers adopt the same
+    // authoritative vector and land bit-identical (not merely
+    // fingerprint-equal). Non-vacuous: the worlds differed immediately above.
+    let vc = va.slice(0u64, va.len())
+    assert ls_inject(mut la, va, la.s.index)
+    assert ls_inject(mut lb, vc, lb.s.index)
+    assert ls_prop_world_raw_eq(la.s.world, lb.s.world)
+    // Continued identical stepping stays lane-identical from the healed state
+    // (the durable-bit-lockstep half of the dual-injection contract).
+    let k = 0u64
+    while k < 30u64 {
+        let (f1, s1) = rng_f32(cur)
+        let (f2, s2) = rng_f32(s1)
+        cur = s2
+        let inp = Input { left: f1 < 0.34f32, right: f1 >= 0.34f32 && f1 < 0.67f32, jump: f2 < 0.25f32, jump_held: f2 < 0.25f32 }
+        ls_step(mut la, inp)
+        ls_step(mut lb, inp)
+        k = k + 1u64
+    }
+    assert ls_prop_world_raw_eq(la.s.world, lb.s.world)
+    // Refusal matrix: malformed vectors refuse without mutating anything.
+    let vauth = world_state_vec(la.s.world)
+    let lc = ls_new(seed)
+    let idle = Input { left: false, right: false, jump: false }
+    let p = 0u64
+    while p < 5u64 {
+        ls_step(mut lc, idle)
+        p = p + 1u64
+    }
+    let world_before = lc.s.world
+    let len_before = lc.inputs.len()
+    let beats_before = lc.beat.beats.len()
+    // Truncated vector refuses.
+    let vt = vauth.slice(0u64, vauth.len() - 1u64)
+    assert !ls_inject(mut lc, vt, 0u64)
+    assert ls_prop_world_raw_eq(lc.s.world, world_before)
+    // Tampered entity-count lane refuses (cap validation before length math).
+    let v2 = vauth.slice(0u64, vauth.len())
+    v2[13] = 257u64
+    assert !ls_inject(mut lc, v2, 0u64)
+    assert ls_prop_world_raw_eq(lc.s.world, world_before)
+    // Over-long vector refuses.
+    let v3 = vauth.slice(0u64, vauth.len())
+    v3.push(0u64)
+    assert !ls_inject(mut lc, v3, 0u64)
+    assert ls_prop_world_raw_eq(lc.s.world, world_before)
+    // Empty vector refuses.
+    let ve = Vec.new<u64>()
+    assert !ls_inject(mut lc, ve, 0u64)
+    // Session untouched across the whole matrix: world, history, beats, level.
+    assert ls_prop_world_raw_eq(lc.s.world, world_before)
+    assert lc.inputs.len() == len_before
+    assert lc.beat.beats.len() == beats_before
+    assert ls_level(lc) == 0u64
+    return div_tick
+}
+
+test "prop: lockstep re-sim, replay and direct stepping are bit-identical under random streams" {
+    // Standard 40-orb levels: full, midpoint-prefix and clamped replays all
+    // reproduce the live world bit-identically (element-wise raw comparison).
+    let _ = ls_prop_identity(111u64, 40u64, 6u64, 300u64)
+    let _ = ls_prop_identity(987654u64, 40u64, 6u64, 200u64)
+    let _ = ls_prop_identity(42u64, 40u64, 6u64, 150u64)
+}
+
+test "prop: lockstep replay identity holds across level transitions" {
+    // Tiny single-orb levels: these seeds complete level 0 under the seeded
+    // stream (transition ticks 32/31/54 - probed against the kernel), so the
+    // canonical advance rule fires mid-stream and replay must reproduce the
+    // transition-aware history bit-identically. Non-vacuity: >= 1 transition.
+    let t1 = ls_prop_identity(3u64, 1u64, 2u64, 300u64)
+    assert t1 >= 1u64
+    let t2 = ls_prop_identity(24u64, 1u64, 2u64, 300u64)
+    assert t2 >= 1u64
+    let t3 = ls_prop_identity(27u64, 1u64, 2u64, 300u64)
+    assert t3 >= 1u64
+}
+
+test "prop: lockstep desync localizes, dual-injection converges, malformed refuses" {
+    // Seeded divergence ticks (bounds: [1, ticks - 42] by construction):
+    // localization, beat-cadence detection, dual-injection convergence and
+    // the malformed-refusal matrix all hold per documented semantics.
+    let d1 = ls_prop_desync(11u64, 200u64)
+    assert d1 >= 1u64 && d1 <= 160u64
+    let d2 = ls_prop_desync(987654u64, 250u64)
+    assert d2 >= 1u64 && d2 <= 210u64
+    let d3 = ls_prop_desync(42u64, 180u64)
+    assert d3 >= 1u64 && d3 <= 140u64
+}

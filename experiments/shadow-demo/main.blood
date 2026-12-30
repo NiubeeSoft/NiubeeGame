@@ -1,0 +1,179 @@
+namespace shadow.demo
+
+// Headless shadow-map showcase demo (campaign 4 round 70, rendering-depth
+// arc): the visible end-to-end proof of runtime/shadow_map.blood - one lit
+// scene rendered TWICE through the pure-CPU lane (fb_draw_mesh_3d_sw), once
+// without shadows and once composited through the shadow kernel (light-POV
+// depth pass -> per-pixel world positions -> occlusion sample -> framebuffer
+// multiply), with in-binary pins following the quat-demo precedent: the
+// binary prints greppable stage flags and the shell contract checks them plus
+// native/wasip1 byte-identity. No clock, no host services beyond Stdio -
+// every frame is a pure function of its inputs, so the whole pipeline runs
+// identically under wasip1.
+//
+// Scene: an 8x8 ground plane (atlas tile 1) with a 1.5-unit cube (tile 6)
+// sitting on it at the origin; the directional light looks down from
+// (-3, 10, -3) through an orthographic frustum, so the cube's shadow falls
+// toward (+x, +z) - the camera side at (4, 5, 8) - keeping the shadow region
+// on-screen. Pins:
+//   (a) a known shadow-region pixel is STRICTLY DARKER than its unshadowed
+//       counterpart, element-wise on RGB (strength 1 + occ 0 collapses the
+//       channels to zero; the scan requires the unshadowed pixel to be
+//       non-black so "strictly darker" is meaningful);
+//   (b) a known lit-region pixel AND the sky corner are BYTE-IDENTICAL
+//       between the two frames (the occ == 1 branch never touches pixels);
+//   (c) double-run identity: the entire pipeline runs twice and every output
+//       buffer compares element-wise (never a folded hash).
+
+/// Framebuffer size.
+const SD_W: u64 = 96u64
+const SD_H: u64 = 64u64
+
+/// Shadow-map resolution (independent of the framebuffer on purpose: the
+/// sampler edge-clamps texels, so any resolution works).
+const SD_SM_W: u64 = 64u64
+const SD_SM_H: u64 = 64u64
+
+/// Shadow bias in NDC z units (positive widens the lit side: anti-acne).
+const SD_BIAS: f32 = 0.02f32
+
+/// Shadow strength: 1.0 = full occlusion darkening.
+const SD_STRENGTH: f32 = 1.0f32
+
+/// Write a string to stdout (the per-package say precedent).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// One full deterministic pipeline run: scene -> frame A (unshadowed) ->
+/// light-POV depth pass -> camera-POV world positions -> frame B (full blit
+/// of A, then the shadow composite). Returns (frame A, frame B, shadow map,
+/// positions, drawn mask, blit count, darkened count, light view-projection).
+/// Pure function - no state, no clock - so calling it twice is the
+/// double-run identity probe.
+fn sd_run() -> (niubee.runtime.Framebuffer, niubee.runtime.Framebuffer, niubee.runtime.ShadowMap, Vec<f32>, Vec<u8>, u64, u64, niubee.runtime.Mat4) {
+    let w = SD_W
+    let h = SD_H
+    // World-space scene (the shadow kernel's contract: model transforms baked
+    // into the meshes; the view-projections carry no model matrix).
+    let plane = niubee.runtime.mesh_plane_tile(8.0f32, 1u64)
+    let cube = niubee.runtime.mesh_cube_tile(niubee.runtime.v3(0.0f32, 0.75f32, 0.0f32), 0.75f32, 6u64)
+    let meshes = [plane, cube]
+    // Camera: perspective over the scene.
+    let view = niubee.runtime.mat4_look_at(niubee.runtime.v3(4.0f32, 5.0f32, 8.0f32), niubee.runtime.v3(0.0f32, 0.5f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32))
+    let proj = niubee.runtime.mat4_perspective(0.9f32, 1.5f32, 0.5f32, 50.0f32)
+    let cam_vp = niubee.runtime.mat4_mul(proj, view)
+    // Light: directional stand-in from (-3, 10, -3) through an ortho box wide
+    // enough for the whole scene.
+    let light_view = niubee.runtime.mat4_look_at(niubee.runtime.v3(-3.0f32, 10.0f32, -3.0f32), niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32))
+    let light_proj = niubee.runtime.mat4_ortho(-8.0f32, 8.0f32, -8.0f32, 8.0f32, 1.0f32, 30.0f32)
+    let light_vp = niubee.runtime.mat4_mul(light_proj, light_view)
+    // Frame A: the ordinary unshadowed render (the shipping lane untouched).
+    let fb_a = niubee.runtime.fb_new(w, h)
+    niubee.runtime.fb_clear(mut fb_a, 16u8, 18u8, 26u8)
+    let depth_a = Vec.filled<f32>(w * h, 1.0f32)
+    let atlas = niubee.runtime.synth_atlas()
+    let lambert = niubee.runtime.v3_norm(niubee.runtime.v3(-3.0f32, 10.0f32, -3.0f32))
+    niubee.runtime.fb_draw_mesh_3d_sw(mut fb_a, meshes[0], cam_vp, lambert, 0.35f32, mut depth_a, atlas.view_of(), niubee.runtime.ATLAS_PX.to_u64())
+    niubee.runtime.fb_draw_mesh_3d_sw(mut fb_a, meshes[1], cam_vp, lambert, 0.35f32, mut depth_a, atlas.view_of(), niubee.runtime.ATLAS_PX.to_u64())
+    // Shadow kernel: depth pass + receiver positions.
+    let sm = niubee.runtime.shadow_render_depth(light_view, light_proj, meshes, 2u64, SD_SM_W, SD_SM_H)
+    let (pos, drawn) = niubee.runtime.shadow_positions(meshes, 2u64, cam_vp, w, h)
+    // Frame B: full sub-viewport blit of A (public-API copy), then composite.
+    let fb_b = niubee.runtime.fb_new(w, h)
+    let blit_n = niubee.runtime.fb_blit_region(mut fb_b, fb_a, 0u64, 0u64, w, h, 0u64, 0u64)
+    let darkened = niubee.runtime.shadow_apply(mut fb_b, pos, drawn, sm, light_vp, SD_BIAS, SD_STRENGTH)
+    return (fb_a, fb_b, sm, pos, drawn, blit_n, darkened, light_vp)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (fb_a, fb_b, sm, pos, drawn, blit_n, darkened, light_vp) = sd_run()
+    let total = SD_W * SD_H
+    // Scan the drawn pixels for one shadowed and one lit pixel whose frame-A
+    // RGB is non-black (so the element-wise pins are meaningful). Sentinel:
+    // `total` means "not found".
+    let shadow_px = total
+    let lit_px = total
+    let di = 0u64
+    while di < total {
+        if drawn[di] != 0u8 {
+            let world = niubee.runtime.v3(pos[di * 3u64], pos[di * 3u64 + 1u64], pos[di * 3u64 + 2u64])
+            let occ = niubee.runtime.shadow_sample(sm, world, light_vp, SD_BIAS)
+            let pi = di * 4u64
+            let bright = fb_a.px[pi] > 0u8 && fb_a.px[pi + 1u64] > 0u8 && fb_a.px[pi + 2u64] > 0u8
+            if occ == 0.0f32 && shadow_px == total && bright { shadow_px = di }
+            if occ == 1.0f32 && lit_px == total && bright { lit_px = di }
+        }
+        di = di + 1u64
+    }
+    // Depth-pass sanity: the occluder recorded near texels AND empty texels
+    // stayed at the far value.
+    let has_near = false
+    let has_far = false
+    let ti = 0u64
+    while ti < sm.depth.len() {
+        if sm.depth[ti] < 1.0f32 { has_near = true }
+        if sm.depth[ti] == 1.0f32 { has_far = true }
+        ti = ti + 1u64
+    }
+    // Pin (a): the shadow pixel is strictly darker element-wise on RGB.
+    let darker_ok = shadow_px != total
+    if shadow_px != total {
+        let pi = shadow_px * 4u64
+        let c = 0u64
+        while c < 3u64 {
+            if fb_b.px[pi + c] >= fb_a.px[pi + c] { darker_ok = false }
+            c = c + 1u64
+        }
+    }
+    // Pin (b): the lit pixel AND the sky corner are byte-identical (all four
+    // bytes, alpha included).
+    let lit_ok = lit_px != total
+    if lit_px != total {
+        let pi = lit_px * 4u64
+        let c = 0u64
+        while c < 4u64 {
+            if fb_b.px[pi + c] != fb_a.px[pi + c] { lit_ok = false }
+            c = c + 1u64
+        }
+    }
+    let sky_ok = true
+    let c = 0u64
+    while c < 4u64 {
+        if fb_b.px[c] != fb_a.px[c] { sky_ok = false }
+        c = c + 1u64
+    }
+    let blit_ok = blit_n == total
+    // Pin (c): double-run identity - rerun everything, compare element-wise.
+    let (fb_a2, fb_b2, sm2, _pos2, _drawn2, blit_n2, darkened2, _lvp2) = sd_run()
+    let dual = blit_n == blit_n2 && darkened == darkened2 && sm.w == sm2.w && sm.h == sm2.h && sm.depth.len() == sm2.depth.len()
+    let i = 0u64
+    while dual && i < sm.depth.len() {
+        if sm.depth[i] != sm2.depth[i] { dual = false }
+        i = i + 1u64
+    }
+    let p = 0u64
+    while dual && p < total * 4u64 {
+        if fb_a.px[p] != fb_a2.px[p] || fb_b.px[p] != fb_b2.px[p] { dual = false }
+        p = p + 1u64
+    }
+    // Stage flags (gated by the shell contract); values printed for humans.
+    let depth_flag = if has_near && has_far { 1u64 } else { 0u64 }
+    let sample_flag = if shadow_px != total && lit_px != total { 1u64 } else { 0u64 }
+    let apply_flag = if darker_ok && lit_ok && sky_ok && blit_ok { 1u64 } else { 0u64 }
+    let dual_str = if dual { "true" } else { "false" }
+    let sx = if shadow_px != total { shadow_px % SD_W } else { 0u64 }
+    let sy = if shadow_px != total { shadow_px / SD_W } else { 0u64 }
+    let lx = if lit_px != total { lit_px % SD_W } else { 0u64 }
+    let ly = if lit_px != total { lit_px / SD_W } else { 0u64 }
+    say("[shadowdemo] blit=${blit_n} darkened=${darkened} shadowpix=(${sx},${sy}) litpix=(${lx},${ly})\n")?
+    say("[shadowdemo] depth=${depth_flag} sample=${sample_flag} apply=${apply_flag} dual=${dual_str}\n")?
+    let good = depth_flag == 1u64 && sample_flag == 1u64 && apply_flag == 1u64 && dual
+    if !good {
+        say("[shadowdemo] FAIL checks\n")?
+        return 1u8
+    }
+    say("[shadowdemo] checks green\n")?
+    return 0u8
+}

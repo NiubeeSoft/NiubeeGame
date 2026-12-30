@@ -1,0 +1,757 @@
+namespace asm.demo
+
+// Animation-state-machine orphan-lane endgame demo (campaign-4 round 70 lane):
+// the first legitimate consumer proving the anim_state_machine cluster
+// (asm_new / asm_add_state / asm_add_transition / asm_play / asm_current /
+// asm_step / asm_blend_weight) end to end in one deterministic headless
+// scenario. The §13.4 registry lists asm_* as flagged probe+tests-only; the
+// only internal consumers today are runtime/anim_state_machine_tests.blood
+// and the wasm-probe smoke (experiments/wasm-probe/main.blood:9264-9280,
+// :12893-12903) - no game-shaped consumer existed. Zero runtime increments:
+// pure consumer over niubee.runtime, new files only (rng-demo/nav-demo
+// precedent).
+//
+// Deterministic and timing-free on purpose: no wall clock, no std.perf
+// anywhere (the wasip1 zero-stub is pinned fail-closed in CI and this demo
+// must stay runnable there, exactly like the rng-demo precedent). Every
+// float below is dyadic (dt = 0.25, fps in {4, 8}, xfade duration 1.0), so
+// frame arithmetic, crossfade weights and their comparisons are exact on
+// both legs - the byte-identity contract asserts it.
+//
+// ---------------------------------------------------------------------------
+// KERNEL SEMANTICS MIRRORED (runtime/anim_state_machine.blood, cited by line):
+//
+//   - Condition surface (lines 84-92): ONE scalar per transition. ASC_NONE is
+//     always true; ASC_PARAM_GT/LT compare params[param_idx] against
+//     threshold; ASC_FLAG tests params[param_idx] != 0. param_idx >= 64
+//     evaluates FALSE (line 86) and an unknown condition kind falls through
+//     to FALSE (line 91) - unknown condition sources fail closed at
+//     evaluation, never at registration.
+//   - Step order (lines 119-170): an unstarted machine returns None (line
+//     120); an active crossfade advances first (lines 122-125); the current
+//     state's clip is ticked via anim_tick (lines 127-139); a current state
+//     WITHOUT a registered clip returns None WITHOUT evaluating transitions
+//     (line 137); then transitions whose `from` equals the current state are
+//     scanned in INSERTION order (lines 146-155), highest priority wins, and
+//     the strictly-greater comparison (line 149) keeps the EARLIEST among
+//     equal priorities. The winner switches current (line 161) and RESTARTS
+//     the destination clip from frame zero (line 162); crossfade bookkeeping
+//     records the outgoing state when a duration is configured (lines 163-169).
+//   - Registration refusals (lines 69-70, 77-79): duplicate state id and
+//     missing transition endpoints are refused with a false return; capacity
+//     caps are ASM_MAX_STATES = 16 (line 14) and ASM_MAX_TRANS = 32 (line 15).
+//   - Crossfade (lines 44-51, 111-117): asm_blend_weight is 1.0 whenever no
+//     fade is configured or running; otherwise xf_t / xfade_dur clamped to
+//     [0, 1]. The firing step itself starts the fade at weight zero.
+//   - NO hook surface exists: the kernel exposes no enter/exit callbacks, no
+//     events and no counters (the whole surface is the 171-line file above).
+//     The HOOKS stage therefore pins the observable entry/exit side effects
+//     the kernel DOES expose - the returned destination, the exact firing
+//     tick, the destination-clip restart (st.index == 0 after every firing
+//     step, line 162) and the crossfade record/ramp (xf_from, xf_active,
+//     asm_blend_weight) - element-wise. This is the documented scope of the
+//     hooks= flag (kept, not dropped).
+//
+// VERIFICATION METHODS PER STAGE:
+//   seq    - a game-ish enemy machine (idle 0 -> patrol 1 -> chase 2 ->
+//            attack 3) driven by a scripted 15-tick condition sequence over
+//            params [dist, health, aggro, ...]. The per-tick triple
+//            (current state, clip frame index, fired destination or -1) is
+//            compared ELEMENT-WISE against hand-computed literal series
+//            (asm_expect_seq_*). Hand-computation basis: dt = 0.25 with
+//            fps 4 advances exactly one frame per tick (t lands on exactly
+//            1.0 and subtracts to 0.0 - anim.blood:163-176), fps 8 advances
+//            exactly two, ANIM_ONCE attack reaches frame 2 and holds
+//            (anim.blood:177-187), and every firing step leaves the
+//            destination cursor freshly zeroed (anim_state_machine.blood:162).
+//            Evaluation order/tie-breaks mirrored: insertion-order scan with
+//            strictly-greater priority comparison (lines 140-155); the only
+//            simultaneous-true tick in the script is tick 12 (0-based 11),
+//            where the wounded-disengage S5 (priority 1) outranks the
+//            recover S4 (priority 0) - pinned element-wise.
+//   cond   - a dedicated ladder machine (stand 0 / lunge 1 / flee 2 /
+//            taunt 3) over the SAME two decision scalars plus an aggro flag.
+//            The kernel's condition surface is per-transition single-scalar
+//            (lines 84-92), so multi-scalar gating is exercised the way the
+//            kernel designs it: several transitions reading different slots
+//            of one caller-owned vector, resolved per tick by priority then
+//            insertion order. Pins, element-wise over a 14-tick script:
+//            slot isolation (ticks 0-1: health alone never fires the
+//            distance-gated exit and vice versa - both scalars safe keeps
+//            the machine put while the clip advances), one-scalar-alone
+//            fires (tick 2: health<30 alone -> lunge; tick 4: dist>8 alone
+//            -> flee; tick 12: aggro alone -> taunt), both-true resolution
+//            (tick 6: health<30 AND dist>8 simultaneously -> the earliest
+//            inserted C0 wins the priority tie, mirroring lines 141-142 and
+//            the strictly-greater comparison at line 149), priority-beats-
+//            order (tick 8: adding the aggro scalar makes the LAST-inserted
+//            higher-priority C2 win over C0/C1), and the vice-versa contrast
+//            (tick 10: the same dist>8 that produced the tick-6 tie now
+//            yields flee alone once health normalises).
+//   hooks  - the enemy machine again with xfade_dur = 1.0 over a 10-tick
+//            script. Pins the exact firing ticks and EVERY observable
+//            entry/exit side effect element-wise: the returned destination
+//            per tick, the current state, the destination-clip restart
+//            (st.index == 0 asserted loudly on every firing tick, line 162),
+//            the crossfade record (xf_from tracks the outgoing state,
+//            including the fade RESTART when a second transition fires
+//            mid-fade at tick 1) and the blend-weight ramp 0 -> 0.25 -> 0.5
+//            -> 0.75 -> retired-at-1.0 (lines 111-117, 122-125, 163-169),
+//            then a fresh fade from the next transition at tick 9.
+//   guards - the kernel's documented refusal forms, loud fail-closed asserts
+//            plus recorded facts: duplicate state id refused (line 70),
+//            missing from/to endpoints refused (lines 78-79), unstarted
+//            machine never steps (line 120), a current state without a
+//            registered clip never evaluates transitions (line 137), an
+//            unknown condition kind (99) registers but never fires (line 91),
+//            param_idx 64 never fires even with a firing-looking vector
+//            (line 86), the state capacity admits 16 and refuses the 17th
+//            (line 69), the transition capacity admits 32 and refuses the
+//            33rd (line 77) - plus a valid-transition contrast proving the
+//            none-results above come from the refusals, not a dead machine.
+//   dual   - every stage runs twice from fresh machines; ALL recorded series
+//            (u64/i64/f32, element-wise, never folded hashes) and every flag
+//            must agree.
+//
+// Stage flags kept: seq=1 cond=1 hooks=1 guards=1 - none dropped. hooks= is
+// kept with the documented scope above (observable entry/exit side effects;
+// the kernel exposes no callback/event/counter hook surface to pin instead).
+
+/// Fixed simulation dt (seconds). Dyadic: every frame/weight computation
+/// below stays exact in f32 on both legs.
+const AS_D: f32 = 0.25f32
+
+/// Crossfade duration for the HOOKS stage (dyadic; weights are exact).
+const AS_XFADE_DUR: f32 = 1.0f32
+
+/// Ticks per stage script.
+const AS_SEQ_TICKS: u64 = 15u64
+const AS_COND_TICKS: u64 = 14u64
+const AS_HOOKS_TICKS: u64 = 10u64
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+// ------------------------------------------------------------- clip helpers
+
+// Frame arithmetic basis (anim.blood:154-190): anim_tick adds dt * fps to
+// the cursor time and consumes whole frames. At AS_D = 0.25 an fps of 4.0
+// adds exactly 1.0 (one frame per tick, time stays 0.0) and 8.0 adds exactly
+// 2.0 (two frames per tick). ANIM_ONCE stops and holds on the last frame
+// (lines 177-187); ANIM_LOOP wraps modulo n (line 176). All values below are
+// small integers - the hand-computed expectations are exact, no rounding.
+
+/// Idle clip: 4 frames at 4 fps LOOP - one frame advance per tick.
+fn asm_idle_clip() -> niubee.runtime.Anim {
+    let f = [10u64, 11u64, 12u64, 13u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    return niubee.runtime.anim_make(f, 4u64, 4.0f32, niubee.runtime.ANIM_LOOP)
+}
+
+/// Patrol clip: 4 frames at 8 fps LOOP - two frame advances per tick.
+fn asm_patrol_clip() -> niubee.runtime.Anim {
+    let f = [20u64, 21u64, 22u64, 23u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    return niubee.runtime.anim_make(f, 4u64, 8.0f32, niubee.runtime.ANIM_LOOP)
+}
+
+/// Chase clip: 4 frames at 4 fps LOOP - one frame advance per tick.
+fn asm_chase_clip() -> niubee.runtime.Anim {
+    let f = [30u64, 31u64, 32u64, 33u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    return niubee.runtime.anim_make(f, 4u64, 4.0f32, niubee.runtime.ANIM_LOOP)
+}
+
+/// Attack clip: 3 frames at 8 fps ONCE - first tick jumps to frame 2 (done),
+/// later ticks hold (anim.blood:158-161, 177-187).
+fn asm_attack_clip() -> niubee.runtime.Anim {
+    let f = [40u64, 41u64, 42u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    return niubee.runtime.anim_make(f, 3u64, 8.0f32, niubee.runtime.ANIM_ONCE)
+}
+
+/// Stand clip (cond machine): 4 frames at 4 fps LOOP.
+fn asm_stand_clip() -> niubee.runtime.Anim {
+    let f = [50u64, 51u64, 52u64, 53u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    return niubee.runtime.anim_make(f, 4u64, 4.0f32, niubee.runtime.ANIM_LOOP)
+}
+
+/// Lunge clip (cond machine): 3 frames at 8 fps ONCE.
+fn asm_lunge_clip() -> niubee.runtime.Anim {
+    let f = [60u64, 61u64, 62u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    return niubee.runtime.anim_make(f, 3u64, 8.0f32, niubee.runtime.ANIM_ONCE)
+}
+
+/// Flee clip (cond machine): 4 frames at 8 fps LOOP.
+fn asm_flee_clip() -> niubee.runtime.Anim {
+    let f = [70u64, 71u64, 72u64, 73u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    return niubee.runtime.anim_make(f, 4u64, 8.0f32, niubee.runtime.ANIM_LOOP)
+}
+
+/// Taunt clip (cond machine): 2 frames at 4 fps LOOP - one advance per tick.
+fn asm_taunt_clip() -> niubee.runtime.Anim {
+    let f = [80u64, 81u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    return niubee.runtime.anim_make(f, 2u64, 4.0f32, niubee.runtime.ANIM_LOOP)
+}
+
+// ---------------------------------------------------------- machine builders
+
+/// The enemy state machine shared by the SEQ and HOOKS stages:
+/// idle(0) -> patrol(1) -> chase(2) -> attack(3) over the caller-owned
+/// parameter vector [dist, health, aggro, 0, 0, 0, 0, 0]. Transitions carry
+/// DATA conditions only (no closures - anim_state_machine.blood:4-8); the
+/// insertion order below is part of the pinned semantics (tie-break
+/// reference, lines 140-155):
+///   S0 0->1 ASC_PARAM_GT dist > 4.0    prio 0  // idle spots the target
+///   S1 1->2 ASC_PARAM_GT dist > 2.0    prio 0  // patrol closes in
+///   S2 2->3 ASC_FLAG     aggro != 0    prio 0  // chase lunges when aggro
+///   S3 2->1 ASC_PARAM_GT dist > 6.0    prio 0  // chase gives up when fled
+///   S4 3->2 ASC_PARAM_GT dist > 1.0    prio 0  // attack recovers out of melee
+///   S5 3->1 ASC_PARAM_LT health < 20.0 prio 1  // wounded disengage outranks S4
+// Every transition is live under the scripts below (no dead edges): the
+// patrol exit is deliberately single (S1) so no scripted tick carries an
+// unintended simultaneous truth - the ONLY simultaneous-true evaluation in
+// the SEQ script is tick 11 (0-based), where S5 (prio 1) outranks S4 (prio 0).
+fn asm_scenario_machine() -> niubee.runtime.AnimStateMachine {
+    let m = niubee.runtime.asm_new(0u64)
+    assert niubee.runtime.asm_add_state(mut m, 0u64, asm_idle_clip())
+    assert niubee.runtime.asm_add_state(mut m, 1u64, asm_patrol_clip())
+    assert niubee.runtime.asm_add_state(mut m, 2u64, asm_chase_clip())
+    assert niubee.runtime.asm_add_state(mut m, 3u64, asm_attack_clip())
+    assert niubee.runtime.asm_add_transition(mut m, 0u64, 1u64, niubee.runtime.ASC_PARAM_GT, 0u64, 4.0f32, 0u64)
+    assert niubee.runtime.asm_add_transition(mut m, 1u64, 2u64, niubee.runtime.ASC_PARAM_GT, 0u64, 2.0f32, 0u64)
+    assert niubee.runtime.asm_add_transition(mut m, 2u64, 3u64, niubee.runtime.ASC_FLAG, 2u64, 0.0f32, 0u64)
+    assert niubee.runtime.asm_add_transition(mut m, 2u64, 1u64, niubee.runtime.ASC_PARAM_GT, 0u64, 6.0f32, 0u64)
+    assert niubee.runtime.asm_add_transition(mut m, 3u64, 2u64, niubee.runtime.ASC_PARAM_GT, 0u64, 1.0f32, 0u64)
+    assert niubee.runtime.asm_add_transition(mut m, 3u64, 1u64, niubee.runtime.ASC_PARAM_LT, 1u64, 20.0f32, 1u64)
+    return m
+}
+
+/// The condition-semantics machine for the COND stage: stand(0) / lunge(1) /
+/// flee(2) / taunt(3) over params [dist, health, aggro, ...]. The kernel's
+/// condition surface is per-transition single-scalar (lines 84-92), so
+/// multi-scalar gating is expressed the way the kernel designs it: several
+/// transitions reading different slots of one caller-owned vector, resolved
+/// per tick by priority then insertion order (lines 140-155). Insertion
+/// order (tie-break reference):
+///   C0 0->1 ASC_PARAM_LT health < 30.0  prio 0  // wounded lunge (FIRST)
+///   C1 0->2 ASC_PARAM_GT dist > 8.0     prio 0  // distant flee (ties lose to C0)
+///   C2 0->3 ASC_FLAG     aggro != 0     prio 1  // aggro taunt (outranks C0/C1)
+///   C3 1->0 ASC_NONE prio 0             // lunge always recovers to stand
+///   C4 2->0 ASC_NONE prio 0             // flee always recovers to stand
+///   C5 3->0 ASC_NONE prio 0             // taunt always recovers to stand
+fn asm_cond_machine() -> niubee.runtime.AnimStateMachine {
+    let m = niubee.runtime.asm_new(0u64)
+    assert niubee.runtime.asm_add_state(mut m, 0u64, asm_stand_clip())
+    assert niubee.runtime.asm_add_state(mut m, 1u64, asm_lunge_clip())
+    assert niubee.runtime.asm_add_state(mut m, 2u64, asm_flee_clip())
+    assert niubee.runtime.asm_add_state(mut m, 3u64, asm_taunt_clip())
+    assert niubee.runtime.asm_add_transition(mut m, 0u64, 1u64, niubee.runtime.ASC_PARAM_LT, 1u64, 30.0f32, 0u64)
+    assert niubee.runtime.asm_add_transition(mut m, 0u64, 2u64, niubee.runtime.ASC_PARAM_GT, 0u64, 8.0f32, 0u64)
+    assert niubee.runtime.asm_add_transition(mut m, 0u64, 3u64, niubee.runtime.ASC_FLAG, 2u64, 0.0f32, 1u64)
+    assert niubee.runtime.asm_add_transition(mut m, 1u64, 0u64, niubee.runtime.ASC_NONE, 0u64, 0.0f32, 0u64)
+    assert niubee.runtime.asm_add_transition(mut m, 2u64, 0u64, niubee.runtime.ASC_NONE, 0u64, 0.0f32, 0u64)
+    assert niubee.runtime.asm_add_transition(mut m, 3u64, 0u64, niubee.runtime.ASC_NONE, 0u64, 0.0f32, 0u64)
+    return m
+}
+
+// ------------------------------------------------------ scripted conditions
+
+// Parallel per-tick script arrays (tick order). Every value is dyadic; the
+// vectors are caller-owned data exactly as the kernel documents (lines
+// 10-12: identical inputs produce identical state flows).
+
+/// SEQ script: distance per tick.
+fn asm_seq_dist() -> [f32; 15] {
+    return [10.0f32, 3.0f32, 3.0f32, 3.0f32, 0.5f32, 0.5f32, 2.0f32, 2.0f32, 7.0f32, 3.0f32, 0.5f32, 3.0f32, 3.0f32, 0.5f32, 9.0f32]
+}
+
+/// SEQ script: health per tick (drops to 15 for the wounded-disengage window).
+fn asm_seq_health() -> [f32; 15] {
+    return [100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 15.0f32, 15.0f32, 15.0f32, 15.0f32, 15.0f32, 100.0f32]
+}
+
+/// SEQ script: aggro flag per tick.
+fn asm_seq_aggro() -> [f32; 15] {
+    return [0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32]
+}
+
+/// COND script: distance per tick.
+fn asm_cond_dist() -> [f32; 14] {
+    return [3.0f32, 3.0f32, 3.0f32, 3.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 9.0f32, 3.0f32, 3.0f32]
+}
+
+/// COND script: health per tick.
+fn asm_cond_health() -> [f32; 14] {
+    return [100.0f32, 100.0f32, 20.0f32, 20.0f32, 100.0f32, 100.0f32, 20.0f32, 20.0f32, 20.0f32, 20.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32]
+}
+
+/// COND script: aggro flag per tick.
+fn asm_cond_aggro() -> [f32; 14] {
+    return [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32]
+}
+
+/// HOOKS script: distance per tick.
+fn asm_hooks_dist() -> [f32; 10] {
+    return [10.0f32, 3.0f32, 3.0f32, 3.0f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 0.5f32, 2.0f32]
+}
+
+/// HOOKS script: health per tick (constant - the fades are the subject).
+fn asm_hooks_health() -> [f32; 10] {
+    return [100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32, 100.0f32]
+}
+
+/// HOOKS script: aggro flag per tick.
+fn asm_hooks_aggro() -> [f32; 10] {
+    return [0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32, 1.0f32]
+}
+
+// ------------------------------------------------------ hand-computed pins
+
+// Each expectation below is derived by hand from the kernel rules cited in
+// the stage headers: per-tick clip advance (anim.blood:154-190 at dt 0.25 /
+// fps 4 or 8), transition scan order and tie-breaks (anim_state_machine.
+// blood:140-155), destination-clip restart (line 162) and crossfade
+// bookkeeping (lines 122-125, 163-169). The -1 option sentinel marks None
+// (fail-closed consumption: asm_opt_rec maps None to -1, never masks it).
+
+/// SEQ expected current-state series (15 ticks).
+fn asm_expect_seq_cur() -> [u64; 15] {
+    return [1u64, 2u64, 2u64, 3u64, 3u64, 3u64, 2u64, 2u64, 1u64, 2u64, 3u64, 1u64, 2u64, 2u64, 1u64]
+}
+
+/// SEQ expected clip-frame-index series (0 after every firing tick: the
+/// destination clip restarted, line 162; otherwise the hand-traced advance).
+fn asm_expect_seq_idx() -> [u64; 15] {
+    return [0u64, 0u64, 1u64, 0u64, 2u64, 2u64, 0u64, 1u64, 0u64, 0u64, 0u64, 0u64, 0u64, 1u64, 0u64]
+}
+
+/// SEQ expected fired-destination series (-1 = None).
+fn asm_expect_seq_opt() -> [i64; 15] {
+    return [1i64, 2i64, -1i64, 3i64, -1i64, -1i64, 2i64, -1i64, 1i64, 2i64, 3i64, 1i64, 2i64, -1i64, 1i64]
+}
+
+/// COND expected current-state series (14 ticks).
+fn asm_expect_cond_cur() -> [u64; 14] {
+    return [0u64, 0u64, 1u64, 0u64, 2u64, 0u64, 1u64, 0u64, 3u64, 0u64, 2u64, 0u64, 3u64, 0u64]
+}
+
+/// COND expected clip-frame-index series.
+fn asm_expect_cond_idx() -> [u64; 14] {
+    return [1u64, 2u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+}
+
+/// COND expected fired-destination series (-1 = None).
+fn asm_expect_cond_opt() -> [i64; 14] {
+    return [-1i64, -1i64, 1i64, 0i64, 2i64, 0i64, 1i64, 0i64, 3i64, 0i64, 2i64, 0i64, 3i64, 0i64]
+}
+
+/// HOOKS expected current-state series (10 ticks).
+fn asm_expect_hooks_cur() -> [u64; 10] {
+    return [1u64, 2u64, 2u64, 2u64, 3u64, 3u64, 3u64, 3u64, 3u64, 2u64]
+}
+
+/// HOOKS expected clip-frame-index series (0 on every firing tick).
+fn asm_expect_hooks_idx() -> [u64; 10] {
+    return [0u64, 0u64, 1u64, 2u64, 0u64, 2u64, 2u64, 2u64, 2u64, 0u64]
+}
+
+/// HOOKS expected fired-destination series (-1 = None). Tick 0 fires S0
+/// (idle->patrol, dest 1); tick 1 fires S1 (patrol->chase, dest 2); tick 4
+/// fires S2 (chase->attack, dest 3); tick 9 fires S4 (attack->chase, dest 2).
+fn asm_expect_hooks_opt() -> [i64; 10] {
+    return [1i64, 2i64, -1i64, -1i64, 3i64, -1i64, -1i64, -1i64, -1i64, 2i64]
+}
+
+/// HOOKS expected blend-weight series (dyadic: exact f32 on both legs).
+fn asm_expect_hooks_w() -> [f32; 10] {
+    return [0.0f32, 0.0f32, 0.25f32, 0.5f32, 0.0f32, 0.25f32, 0.5f32, 0.75f32, 1.0f32, 0.0f32]
+}
+
+/// HOOKS expected xf_active series (1/0).
+fn asm_expect_hooks_xfa() -> [u64; 10] {
+    return [1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 0u64, 1u64]
+}
+
+/// HOOKS expected xf_from series (the outgoing state of the active fade;
+/// tick 1 pins the fade RESTART when a second transition fires mid-fade).
+fn asm_expect_hooks_xff() -> [u64; 10] {
+    return [0u64, 1u64, 1u64, 1u64, 2u64, 2u64, 2u64, 2u64, 2u64, 3u64]
+}
+
+// ------------------------------------------------------------ record types
+
+/// One SEQ/COND stage run: per-tick observation series plus the stage flag.
+struct AsmTickRun {
+    cur: Vec<u64>
+    idx: Vec<u64>
+    opt: Vec<i64>
+    ok: u64
+}
+
+/// One HOOKS stage run: per-tick observations incl. the crossfade record.
+struct AsmHooksRun {
+    cur: Vec<u64>
+    idx: Vec<u64>
+    opt: Vec<i64>
+    w: Vec<f32>
+    xfa: Vec<u64>
+    xff: Vec<u64>
+    ok: u64
+}
+
+// ------------------------------------------------------- comparison helpers
+
+/// Element-wise u64-series equality (never folded hashes: the house rule for
+/// equality claims).
+fn asm_u64_eq(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Element-wise i64-series equality.
+fn asm_i64_eq(a: Vec<i64>, b: Vec<i64>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Element-wise f32-series equality (bit-identical doubles runs compared
+/// element-wise; every value in this demo is dyadic, so equality is exact).
+fn asm_f32_eq(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Fail-closed Option consumption for the observation record: Some(dest)
+/// maps to dest, None maps to the -1 sentinel (destination ids are small
+/// non-negative, so the sentinel cannot collide). Never unwrap_or-masked.
+fn asm_opt_rec(opt: Option<u64>) -> i64 {
+    let v = -1i64
+    if opt is .Some(x) { v = x.to_i64() }
+    return v
+}
+
+/// Count of fired transitions in an observation series (detail print only).
+fn asm_count_fired(opt: Vec<i64>) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < opt.len() {
+        if opt[i] != -1i64 { n = n + 1u64 }
+        i = i + 1u64
+    }
+    return n
+}
+
+/// Last element of a u64 series, 0 when empty (detail print only).
+fn asm_last(cur: Vec<u64>) -> u64 {
+    let v = 0u64
+    if cur.len() > 0u64 { v = cur[cur.len() - 1u64] }
+    return v
+}
+
+// ------------------------------------------------------------------ seq stage
+
+/// SEQ stage: the enemy machine over the scripted 15-tick condition
+/// sequence. Records (current, clip index, fired destination) per tick and
+/// compares them element-wise against the hand-computed literals above.
+fn asm_seq_stage() -> AsmTickRun {
+    let m = asm_scenario_machine()
+    // Start-state fact: the machine begins in state 0, unstarted.
+    let start_ok = niubee.runtime.asm_current(m) == 0u64
+    niubee.runtime.asm_play(mut m)
+    let ds = asm_seq_dist()
+    let hs = asm_seq_health()
+    let gs = asm_seq_aggro()
+    let cur = Vec.new<u64>()
+    let idx = Vec.new<u64>()
+    let opt = Vec.new<i64>()
+    let t = 0u64
+    while t < AS_SEQ_TICKS {
+        let p = [ds[t], hs[t], gs[t], 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let r = niubee.runtime.asm_step(mut m, AS_D, p)
+        cur.push(niubee.runtime.asm_current(m))
+        idx.push(m.st.index)
+        opt.push(asm_opt_rec(r))
+        t = t + 1u64
+    }
+    // Element-wise comparison against the hand-computed expectations.
+    let ok = 1u64
+    if !start_ok { ok = 0u64 }
+    let wc = asm_expect_seq_cur()
+    let wi = asm_expect_seq_idx()
+    let wo = asm_expect_seq_opt()
+    if cur.len() != AS_SEQ_TICKS || idx.len() != AS_SEQ_TICKS || opt.len() != AS_SEQ_TICKS { ok = 0u64 }
+    let i = 0u64
+    while i < AS_SEQ_TICKS {
+        if cur[i] != wc[i] { ok = 0u64 }
+        if idx[i] != wi[i] { ok = 0u64 }
+        if opt[i] != wo[i] { ok = 0u64 }
+        i = i + 1u64
+    }
+    return AsmTickRun { cur: cur, idx: idx, opt: opt, ok: ok }
+}
+
+// ----------------------------------------------------------------- cond stage
+
+/// COND stage: the ladder machine over the scripted 14-tick sequence. Pins
+/// slot isolation, one-scalar-alone fires, both-true tie resolution
+/// (earliest insertion wins among equal priorities), priority-beats-order
+/// and the vice-versa contrast - all element-wise against the literals.
+fn asm_cond_stage() -> AsmTickRun {
+    let m = asm_cond_machine()
+    niubee.runtime.asm_play(mut m)
+    let ds = asm_cond_dist()
+    let hs = asm_cond_health()
+    let gs = asm_cond_aggro()
+    let cur = Vec.new<u64>()
+    let idx = Vec.new<u64>()
+    let opt = Vec.new<i64>()
+    let t = 0u64
+    while t < AS_COND_TICKS {
+        let p = [ds[t], hs[t], gs[t], 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let r = niubee.runtime.asm_step(mut m, AS_D, p)
+        cur.push(niubee.runtime.asm_current(m))
+        idx.push(m.st.index)
+        opt.push(asm_opt_rec(r))
+        t = t + 1u64
+    }
+    let ok = 1u64
+    let wc = asm_expect_cond_cur()
+    let wi = asm_expect_cond_idx()
+    let wo = asm_expect_cond_opt()
+    if cur.len() != AS_COND_TICKS || idx.len() != AS_COND_TICKS || opt.len() != AS_COND_TICKS { ok = 0u64 }
+    let i = 0u64
+    while i < AS_COND_TICKS {
+        if cur[i] != wc[i] { ok = 0u64 }
+        if idx[i] != wi[i] { ok = 0u64 }
+        if opt[i] != wo[i] { ok = 0u64 }
+        i = i + 1u64
+    }
+    return AsmTickRun { cur: cur, idx: idx, opt: opt, ok: ok }
+}
+
+// ---------------------------------------------------------------- hooks stage
+
+/// HOOKS stage: the enemy machine with a configured crossfade duration.
+/// Pins the exact firing ticks and every observable entry/exit side effect
+/// the kernel exposes (NO callback/event/counter hook surface exists - see
+/// the header): the returned destination, the current state, the
+/// destination-clip restart (st.index == 0, asserted loudly on every firing
+/// tick, line 162), the crossfade record (xf_from tracks the outgoing state
+/// including the mid-fade restart at tick 1) and the blend-weight ramp
+/// (lines 111-117, 122-125, 163-169). All element-wise against the literals.
+fn asm_hooks_stage() -> AsmHooksRun {
+    let m = asm_scenario_machine()
+    niubee.runtime.asm_play(mut m)
+    // Configured duration: dyadic, so every weight below is exact in f32.
+    m.xfade_dur = AS_XFADE_DUR
+    let ds = asm_hooks_dist()
+    let hs = asm_hooks_health()
+    let gs = asm_hooks_aggro()
+    let cur = Vec.new<u64>()
+    let idx = Vec.new<u64>()
+    let opt = Vec.new<i64>()
+    let w = Vec.new<f32>()
+    let xfa = Vec.new<u64>()
+    let xff = Vec.new<u64>()
+    let ok = 1u64
+    let t = 0u64
+    while t < AS_HOOKS_TICKS {
+        let p = [ds[t], hs[t], gs[t], 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let r = niubee.runtime.asm_step(mut m, AS_D, p)
+        let rec = asm_opt_rec(r)
+        // Entry-restart pin, loud: every firing step must leave the
+        // destination cursor freshly zeroed (line 162).
+        if rec != -1i64 && m.st.index != 0u64 { ok = 0u64 }
+        cur.push(niubee.runtime.asm_current(m))
+        idx.push(m.st.index)
+        opt.push(rec)
+        w.push(niubee.runtime.asm_blend_weight(m))
+        let av = if m.xf_active { 1u64 } else { 0u64 }
+        xfa.push(av)
+        xff.push(m.xf_from)
+        t = t + 1u64
+    }
+    let wc = asm_expect_hooks_cur()
+    let wi = asm_expect_hooks_idx()
+    let wo = asm_expect_hooks_opt()
+    let ww = asm_expect_hooks_w()
+    let wa = asm_expect_hooks_xfa()
+    let wf = asm_expect_hooks_xff()
+    if cur.len() != AS_HOOKS_TICKS || idx.len() != AS_HOOKS_TICKS || opt.len() != AS_HOOKS_TICKS { ok = 0u64 }
+    if w.len() != AS_HOOKS_TICKS || xfa.len() != AS_HOOKS_TICKS || xff.len() != AS_HOOKS_TICKS { ok = 0u64 }
+    let i = 0u64
+    while i < AS_HOOKS_TICKS {
+        if cur[i] != wc[i] { ok = 0u64 }
+        if idx[i] != wi[i] { ok = 0u64 }
+        if opt[i] != wo[i] { ok = 0u64 }
+        if w[i] != ww[i] { ok = 0u64 }
+        if xfa[i] != wa[i] { ok = 0u64 }
+        if xff[i] != wf[i] { ok = 0u64 }
+        i = i + 1u64
+    }
+    return AsmHooksRun { cur: cur, idx: idx, opt: opt, w: w, xfa: xfa, xff: xff, ok: ok }
+}
+
+// ---------------------------------------------------------------- guards stage
+
+/// GUARDS stage: the kernel's documented refusal forms as loud fail-closed
+/// asserts (registration refusals abort the run) plus recorded observational
+/// facts (evaluation-time refusals and the valid contrast). Returns the
+/// guards flag (1 = every fact held).
+fn asm_guard_stage() -> u64 {
+    let ok = 1u64
+    let p1 = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    // --- Registration refusals (loud asserts on the documented forms) ---
+    let g = niubee.runtime.asm_new(0u64)
+    assert niubee.runtime.asm_add_state(mut g, 0u64, asm_idle_clip())
+    // Duplicate state id refused (line 70).
+    let dup = niubee.runtime.asm_add_state(mut g, 0u64, asm_idle_clip())
+    assert !dup
+    if dup { ok = 0u64 }
+    assert niubee.runtime.asm_add_state(mut g, 1u64, asm_chase_clip())
+    // Missing transition endpoints refused (lines 78-79).
+    let mt = niubee.runtime.asm_add_transition(mut g, 0u64, 9u64, niubee.runtime.ASC_NONE, 0u64, 0.0f32, 0u64)
+    assert !mt
+    if mt { ok = 0u64 }
+    let mf = niubee.runtime.asm_add_transition(mut g, 9u64, 0u64, niubee.runtime.ASC_NONE, 0u64, 0.0f32, 0u64)
+    assert !mf
+    if mf { ok = 0u64 }
+    assert niubee.runtime.asm_add_transition(mut g, 0u64, 1u64, niubee.runtime.ASC_PARAM_GT, 0u64, 0.5f32, 0u64)
+    // --- Unstarted machine never steps (line 120) ---
+    let r0 = niubee.runtime.asm_step(mut g, AS_D, p1)
+    if asm_opt_rec(r0) != -1i64 { ok = 0u64 }
+    if niubee.runtime.asm_current(g) != 0u64 { ok = 0u64 }
+    // --- Valid contrast: after play, the GT transition fires on step one ---
+    niubee.runtime.asm_play(mut g)
+    let r1 = niubee.runtime.asm_step(mut g, AS_D, p1)
+    if asm_opt_rec(r1) != 1i64 { ok = 0u64 }
+    if niubee.runtime.asm_current(g) != 1u64 { ok = 0u64 }
+    // --- Current state without a registered clip: nothing ever evaluates ---
+    // (line 137). The machine starts at state 7, which is never added; state
+    // 0 exists WITH a self-loop transition (self-loops are legal - only
+    // endpoint presence and capacity are checked), yet stepping must refuse.
+    let g2 = niubee.runtime.asm_new(7u64)
+    assert niubee.runtime.asm_add_state(mut g2, 0u64, asm_idle_clip())
+    assert niubee.runtime.asm_add_transition(mut g2, 0u64, 0u64, niubee.runtime.ASC_NONE, 0u64, 0.0f32, 0u64)
+    niubee.runtime.asm_play(mut g2)
+    let j = 0u64
+    while j < 3u64 {
+        let rj = niubee.runtime.asm_step(mut g2, AS_D, p1)
+        if asm_opt_rec(rj) != -1i64 { ok = 0u64 }
+        j = j + 1u64
+    }
+    if niubee.runtime.asm_current(g2) != 7u64 { ok = 0u64 }
+    // --- Unknown condition kind: registers, never fires (line 91) ---
+    let g3 = niubee.runtime.asm_new(0u64)
+    assert niubee.runtime.asm_add_state(mut g3, 0u64, asm_idle_clip())
+    assert niubee.runtime.asm_add_state(mut g3, 1u64, asm_chase_clip())
+    let uc = niubee.runtime.asm_add_transition(mut g3, 0u64, 1u64, 99u64, 0u64, 0.0f32, 0u64)
+    assert uc
+    if !uc { ok = 0u64 }
+    niubee.runtime.asm_play(mut g3)
+    let k = 0u64
+    while k < 3u64 {
+        let rk = niubee.runtime.asm_step(mut g3, AS_D, p1)
+        if asm_opt_rec(rk) != -1i64 { ok = 0u64 }
+        k = k + 1u64
+    }
+    if niubee.runtime.asm_current(g3) != 0u64 { ok = 0u64 }
+    // --- Out-of-range param slot: param_idx >= 64 evaluates false (line 86)
+    // even though params[0] = 1.0 would satisfy a firing-looking GT. ---
+    let g4 = niubee.runtime.asm_new(0u64)
+    assert niubee.runtime.asm_add_state(mut g4, 0u64, asm_idle_clip())
+    assert niubee.runtime.asm_add_state(mut g4, 1u64, asm_chase_clip())
+    let ob = niubee.runtime.asm_add_transition(mut g4, 0u64, 1u64, niubee.runtime.ASC_PARAM_GT, 64u64, 0.0f32, 0u64)
+    assert ob
+    if !ob { ok = 0u64 }
+    niubee.runtime.asm_play(mut g4)
+    let q = 0u64
+    while q < 3u64 {
+        let rq = niubee.runtime.asm_step(mut g4, AS_D, p1)
+        if asm_opt_rec(rq) != -1i64 { ok = 0u64 }
+        q = q + 1u64
+    }
+    if niubee.runtime.asm_current(g4) != 0u64 { ok = 0u64 }
+    // --- State capacity: 16 accepted, the 17th refused (lines 14, 69) ---
+    let g5 = niubee.runtime.asm_new(0u64)
+    let c = 0u64
+    while c < 17u64 {
+        let rc = niubee.runtime.asm_add_state(mut g5, c, asm_idle_clip())
+        if c < 16u64 {
+            if !rc { ok = 0u64 }
+        } else {
+            if rc { ok = 0u64 }
+        }
+        c = c + 1u64
+    }
+    // --- Transition capacity: 32 accepted, the 33rd refused (lines 15, 77).
+    // Self-loops on state 0 are legal, so the loop exercises pure capacity. ---
+    let g6 = niubee.runtime.asm_new(0u64)
+    assert niubee.runtime.asm_add_state(mut g6, 0u64, asm_idle_clip())
+    let d = 0u64
+    while d < 33u64 {
+        let rd = niubee.runtime.asm_add_transition(mut g6, 0u64, 0u64, niubee.runtime.ASC_NONE, 0u64, 0.0f32, 0u64)
+        if d < 32u64 {
+            if !rd { ok = 0u64 }
+        } else {
+            if rd { ok = 0u64 }
+        }
+        d = d + 1u64
+    }
+    return ok
+}
+
+// ---------------------------------------------------------------------- main
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Run every stage twice from fresh machines; compare everything.
+    let sa = asm_seq_stage()
+    let ca = asm_cond_stage()
+    let ha = asm_hooks_stage()
+    let ga = asm_guard_stage()
+    let sb = asm_seq_stage()
+    let cb = asm_cond_stage()
+    let hb = asm_hooks_stage()
+    let gb = asm_guard_stage()
+    // Double-run identity: every recorded series element-wise equal (u64,
+    // i64 and f32 lanes, never folded hashes) AND every flag equal.
+    let dual = 1u64
+    if !asm_u64_eq(sa.cur, sb.cur) || !asm_u64_eq(sa.idx, sb.idx) || !asm_i64_eq(sa.opt, sb.opt) { dual = 0u64 }
+    if !asm_u64_eq(ca.cur, cb.cur) || !asm_u64_eq(ca.idx, cb.idx) || !asm_i64_eq(ca.opt, cb.opt) { dual = 0u64 }
+    if !asm_u64_eq(ha.cur, hb.cur) || !asm_u64_eq(ha.idx, hb.idx) || !asm_i64_eq(ha.opt, hb.opt) { dual = 0u64 }
+    if !asm_f32_eq(ha.w, hb.w) || !asm_u64_eq(ha.xfa, hb.xfa) || !asm_u64_eq(ha.xff, hb.xff) { dual = 0u64 }
+    if sa.ok != sb.ok || ca.ok != cb.ok || ha.ok != hb.ok || ga != gb { dual = 0u64 }
+    // Detail lines (values printed for humans; the flag line gates shape).
+    let fs = asm_count_fired(sa.opt)
+    let sf = asm_last(sa.cur)
+    let cf = asm_last(ca.cur)
+    let hf = asm_last(ha.cur)
+    say("[asmdemo] detail seq_ticks=15 cond_ticks=14 hooks_ticks=10 fired_seq=$fs final_seq=$sf\n")?
+    say("[asmdemo] detail final_cond=$cf final_hooks=$hf xfade_dur_milli=1000 dt_milli=250\n")?
+    // Greppable gate line (structure gated, values printed not gated).
+    let seq = sa.ok
+    let cond = ca.ok
+    let hooks = ha.ok
+    let guards = ga
+    let dual_b = dual == 1u64
+    say("[asmdemo] seq=$seq cond=$cond hooks=$hooks guards=$guards dual=$dual_b\n")?
+    let ok = seq == 1u64 && cond == 1u64 && hooks == 1u64 && guards == 1u64 && dual == 1u64
+    if ok { say("[asmdemo] checks green\n")? }
+    if !ok { say("[asmdemo] checks FAILED\n")? }
+    0u8
+}

@@ -1,0 +1,276 @@
+namespace niubee.runtime
+
+// CPU shadow-map kernel (campaign 4 round 70, rendering-depth arc): the
+// light-POV depth pass + occlusion sample + framebuffer composite for the
+// software-3D lane - a classic shadow map reduced to the deterministic CPU
+// subset. ADDITIVE slice (skin precedent): zero existing-file changes; the
+// depth pass REUSES fb_draw_mesh_3d_sw's caller-owned depth buffer
+// (sw3d.blood:46, depth test sw3d.blood:122-123), so the shadow map's depth
+// semantics are EXACTLY the main lane's: NDC z in [-1, 1], 1.0 = untouched
+// (far), smaller = nearer (sw3d.blood:17-18).
+//
+// Pipeline shape (all pure f32 arithmetic, insertion-order iteration, no
+// clock => wasip1-safe like every other kernel):
+//   1. shadow_render_depth - rasterize every mesh from the LIGHT's POV into
+//      a throwaway framebuffer and keep only its depth buffer => ShadowMap.
+//   2. shadow_positions    - rasterize the same meshes from the CAMERA's POV
+//      into a per-pixel world-position buffer + drawn mask (the receiver
+//      side: shadow_apply needs each pixel's world position, which the color
+//      path does not emit).
+//   3. shadow_sample       - project a world point into light space, compare
+//      its NDC z against the stored depth with bias => 0..1 occlusion factor.
+//   4. shadow_apply        - multiply already-lit framebuffer pixels by the
+//      occlusion factor (read-modify-write RGB; alpha and lit pixels stay
+//      byte-identical).
+//
+// World-space contract (documented, load-bearing): meshes fed to any of these
+// kernels must be WORLD-space - bake model transforms with mesh_transform
+// before the pass. light_vp = light_proj * light_view and cam_vp carry no
+// model matrix, mirroring fb_draw_mesh_3d_sw's "vp is the full
+// projection*view*model matrix" note (sw3d.blood:42-43) read in reverse: here
+// the model lives in the mesh, so interpolated positions come out correct.
+//
+// v1 limitations (documented, deliberate): binary occlusion (no PCF soft
+// edges - a multi-tap filter is the natural R2); affine interpolation (same
+// limitation class as sw3d.blood:11-14); orthographic lights are the natural
+// fit (mat4_ortho) though perspective light projections work too. This module
+// is unrelated to the 2D ShadowSpan ground-line caster (render_comp.blood:666-
+// 688) and the packed-u64 scale_color dimming utility (engine_extras.blood:
+// 3825-3838): those are 2D/UI color helpers, this is the 3D render lane.
+
+/// Light-space depth texture: resolution plus row-major NDC z in the sw3d
+/// convention ([-1, 1], 1.0 = untouched/far, smaller = nearer). Built by
+/// shadow_render_depth; a hand-built instance must keep depth.len() == w*h or
+/// shadow_sample degrades to lit (documented refusal form).
+pub struct ShadowMap {
+    pub w: u64
+    pub h: u64
+    pub depth: Vec<f32>
+}
+
+/// True when every element is exactly 0.0 - the refuse-form sentinel for a
+/// degenerate light transform (shadow_render_depth refuses it outright).
+fn shad_vp_zero(vp: Mat4) -> bool {
+    let i = 0u64
+    while i < 16u64 {
+        if vp.m[i] != 0.0f32 { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Clamp a 0..255-scaled channel to an RGBA byte (the sw_byte precedent,
+/// sw3d.blood:21-24, reused for direct byte multiplication).
+fn shad_byte(v: f32) -> u8 {
+    if v < 0.0f32 { 0u8 } else { if v > 255.0f32 { 255u8 } else { v.to_u8() } }
+}
+
+/// Light-POV depth pass: rasterize every mesh (world-space, insertion order)
+/// from the light's viewpoint and keep the depth buffer. The throwaway color
+/// framebuffer exists only because fb_draw_mesh_3d_sw writes both - its
+/// caller-owned depth output IS the shadow map (the recommended reuse path:
+/// no second rasterizer to drift). The discarded shade uses a fixed light
+/// direction and ambient 1.0 (any finite values do; color never leaves).
+/// Refusal forms (documented, pinned): res_w/res_h == 0 or an all-zero
+/// light_vp yield an EMPTY ShadowMap (w = h = 0, no depth); mesh_n == 0
+/// yields a valid all-far map; out-of-range vertex indices inherit sw3d's
+/// triangle skip (sw3d.blood:79-82); partially degenerate matrices fall
+/// through to mat4_xform_ndc's cw guard (math3d.blood:205) and shadow_sample
+/// catches them per-point.
+pub fn shadow_render_depth(light_view: Mat4, light_proj: Mat4, meshes: [Mesh], mesh_n: u64, res_w: u64, res_h: u64) -> ShadowMap {
+    let vp = mat4_mul(light_proj, light_view)
+    if res_w == 0u64 || res_h == 0u64 || shad_vp_zero(vp) {
+        return ShadowMap { w: 0u64, h: 0u64, depth: Vec.new<f32>() }
+    }
+    let fb = fb_new(res_w, res_h)
+    let depth = Vec.filled<f32>(res_w * res_h, 1.0f32)
+    let atlas = synth_atlas()
+    let i = 0u64
+    while i < mesh_n {
+        fb_draw_mesh_3d_sw(mut fb, meshes[i], vp, v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut depth, atlas.view_of(), ATLAS_PX.to_u64())
+        i = i + 1u64
+    }
+    return ShadowMap { w: res_w, h: res_h, depth: depth }
+}
+
+/// Project `world_pos` into light space and compare against the stored depth:
+/// returns 0.0 (fully shadowed) when the point is FARTHER from the light than
+/// the nearest surface at its texel by more than `bias`, else 1.0 (lit).
+/// Tie/bias semantics (documented, pinned): the test is STRICT -
+/// `nz - bias > stored` occludes - so equality (a point exactly on the
+/// occluder surface, bias >= 0) stays LIT (no self-shadow acne at zero bias);
+/// positive bias widens the lit side (anti-acne), negative bias eats into it
+/// (contact hardening, peter-panning risk). Texel mapping matches sw3d's
+/// screen mapping (y down, sw3d.blood:60-61) with edge clamping at the far
+/// texel. Refusal forms (all return 1.0 - graceful degradation in the render
+/// lane's house style, each pinned): empty map; malformed map (depth.len() !=
+/// w*h); clip w <= 0 or >= 1e30 (point behind the light plane / degenerate
+/// transform - mirrors mat4_xform_ndc's guard, math3d.blood:205); NDC xy
+/// outside [-1, 1] (outside the light frustum); and texels that were never
+/// drawn (stored >= 1.0: an empty texel can never occlude, so points past the
+/// light far plane stay lit). NaN inputs are not additionally guarded: the
+/// comparisons above fail closed toward lit and to_u64 maps NaN to 0
+/// (in-bounds), so the result stays bounded.
+pub fn shadow_sample(sm: ShadowMap, world_pos: Vec3, light_vp: Mat4, bias: f32) -> f32 {
+    if sm.w == 0u64 || sm.h == 0u64 { return 1.0f32 }
+    if sm.depth.len() != sm.w * sm.h { return 1.0f32 }
+    let cw = light_vp.m[3] * world_pos.x + light_vp.m[7] * world_pos.y + light_vp.m[11] * world_pos.z + light_vp.m[15]
+    if cw <= 0.0f32 || cw >= 1.0e30f32 { return 1.0f32 }
+    let iw = 1.0f32 / cw
+    let nx = (light_vp.m[0] * world_pos.x + light_vp.m[4] * world_pos.y + light_vp.m[8] * world_pos.z + light_vp.m[12]) * iw
+    let ny = (light_vp.m[1] * world_pos.x + light_vp.m[5] * world_pos.y + light_vp.m[9] * world_pos.z + light_vp.m[13]) * iw
+    let nz = (light_vp.m[2] * world_pos.x + light_vp.m[6] * world_pos.y + light_vp.m[10] * world_pos.z + light_vp.m[14]) * iw
+    if nx < -1.0f32 || nx > 1.0f32 || ny < -1.0f32 || ny > 1.0f32 { return 1.0f32 }
+    let tx = ((nx * 0.5f32 + 0.5f32) * sm.w.to_f32()).to_u64()
+    let ty = ((0.5f32 - ny * 0.5f32) * sm.h.to_f32()).to_u64()
+    let tcx = if tx >= sm.w { sm.w - 1u64 } else { tx }
+    let tcy = if ty >= sm.h { sm.h - 1u64 } else { ty }
+    let stored = sm.depth[tcy * sm.w + tcx]
+    if stored >= 1.0f32 { return 1.0f32 }
+    if nz - bias > stored { return 0.0f32 }
+    return 1.0f32
+}
+
+/// Camera-POV world-position pass: rasterize every mesh (world-space,
+/// insertion order) through `cam_vp` and record, per covered pixel, the
+/// interpolated world position of the FRONTMOST surface - the same depth-test
+/// idiom as sw3d.blood:122-123 against a fresh far-cleared buffer. Returns
+/// (positions, drawn): positions holds 3 f32 per pixel (row-major, y down -
+/// the framebuffer convention), drawn is 1 where geometry landed and 0
+/// elsewhere. Mirrors fb_draw_mesh_3d_sw's rasterizer shape (edge functions,
+/// bbox clamp, inside test, affine interpolation, sw3d.blood:89-139) but
+/// writes world positions instead of shaded color - kept in this module
+/// because additive slices must not modify sw3d.blood. Refusal form: w == 0
+/// or h == 0 yields empty buffers (len 0); out-of-range vertex indices skip
+/// their triangle (sw3d parity).
+pub fn shadow_positions(meshes: [Mesh], mesh_n: u64, cam_vp: Mat4, w: u64, h: u64) -> (Vec<f32>, Vec<u8>) {
+    let pos = Vec.filled<f32>(w * h * 3u64, 0.0f32)
+    let drawn = Vec.filled<u8>(w * h, 0u8)
+    if w == 0u64 || h == 0u64 { return (pos, drawn) }
+    let depth = Vec.filled<f32>(w * h, 1.0f32)
+    let i = 0u64
+    while i < mesh_n {
+        let m = meshes[i]
+        let n = m.vert_n
+        // Transform every vertex once: screen xy (pixels, y down) + ndc z +
+        // world position (the mesh is already world-space per the contract).
+        let sx = Vec.new<f32>()
+        let sy = Vec.new<f32>()
+        let sz = Vec.new<f32>()
+        let wx = Vec.new<f32>()
+        let wy = Vec.new<f32>()
+        let wz = Vec.new<f32>()
+        let k = 0u64
+        while k < n {
+            let vt = m.verts[k]
+            let p = mat4_xform_ndc(cam_vp, vt.pos)
+            sx.push((p.x * 0.5f32 + 0.5f32) * w.to_f32())
+            sy.push((0.5f32 - p.y * 0.5f32) * h.to_f32())
+            sz.push(p.z)
+            wx.push(vt.pos.x)
+            wy.push(vt.pos.y)
+            wz.push(vt.pos.z)
+            k = k + 1u64
+        }
+        let t = 0u64
+        while t + 3u64 <= m.idx_n {
+            let i0 = m.idx[t].to_u64()
+            let i1 = m.idx[t + 1u64].to_u64()
+            let i2 = m.idx[t + 2u64].to_u64()
+            if i0 >= n || i1 >= n || i2 >= n {
+                t = t + 3u64
+                continue
+            }
+            let ax = sx[i0]
+            let ay = sy[i0]
+            let bx = sx[i1]
+            let by = sy[i1]
+            let cx = sx[i2]
+            let cy = sy[i2]
+            let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+            // Bounding box clamped to the framebuffer (one-pixel margin),
+            // verbatim sw3d shape (sw3d.blood:91-100).
+            let minx = if ax < bx { if ax < cx { ax } else { cx } } else { if bx < cx { bx } else { cx } }
+            let maxx = if ax > bx { if ax > cx { ax } else { cx } } else { if bx > cx { bx } else { cx } }
+            let miny = if ay < by { if ay < cy { ay } else { cy } } else { if by < cy { by } else { cy } }
+            let maxy = if ay > by { if ay > cy { ay } else { cy } } else { if by > cy { by } else { cy } }
+            let x0 = if minx < 0.0f32 { 0u64 } else { minx.to_u64() }
+            let y0 = if miny < 0.0f32 { 0u64 } else { miny.to_u64() }
+            let x1f = maxx + 1.0f32
+            let y1f = maxy + 1.0f32
+            let x1 = if x1f > w.to_f32() { w } else { x1f.to_u64() }
+            let y1 = if y1f > h.to_f32() { h } else { y1f.to_u64() }
+            let py = y0
+            while py < y1 {
+                let pxx = x0
+                while pxx < x1 {
+                    let fx = pxx.to_f32() + 0.5f32
+                    let fy = py.to_f32() + 0.5f32
+                    let d0 = (bx - ax) * (fy - ay) - (by - ay) * (fx - ax)
+                    let d1 = (cx - bx) * (fy - by) - (cy - by) * (fx - bx)
+                    let d2 = (ax - cx) * (fy - cy) - (ay - cy) * (fx - cx)
+                    let inside = (d0 >= 0.0f32 && d1 >= 0.0f32 && d2 >= 0.0f32) || (d0 <= 0.0f32 && d1 <= 0.0f32 && d2 <= 0.0f32)
+                    if inside {
+                        let inv = 1.0f32 / area
+                        // Same barycentric mapping as sw3d (d1 weights A, d2
+                        // weights B, d0 weights C - sw3d.blood:113-119).
+                        let wa = d1 * inv
+                        let wb = d2 * inv
+                        let wc = d0 * inv
+                        let z = wa * sz[i0] + wb * sz[i1] + wc * sz[i2]
+                        let di = py * w + pxx
+                        if z < depth[di] {
+                            depth[di] = z
+                            pos[di * 3u64] = wa * wx[i0] + wb * wx[i1] + wc * wx[i2]
+                            pos[di * 3u64 + 1u64] = wa * wy[i0] + wb * wy[i1] + wc * wy[i2]
+                            pos[di * 3u64 + 2u64] = wa * wz[i0] + wb * wz[i1] + wc * wz[i2]
+                            drawn[di] = 1u8
+                        }
+                    }
+                    pxx = pxx + 1u64
+                }
+                py = py + 1u64
+            }
+            t = t + 3u64
+        }
+        i = i + 1u64
+    }
+    return (pos, drawn)
+}
+
+/// Composite pass: multiply the RGB of every pixel whose recorded world
+/// position is shadowed by the occlusion factor blended with `strength`
+/// (k = num_lerp(1, occ, strength)), leaving alpha and every lit pixel
+/// (occ == 1.0) BYTE-IDENTICAL - the occ == 1 branch never touches the
+/// buffer, which the lit-region identity pin depends on. Read-modify-write
+/// over the public framebuffer surface (px is a public field; direct writes
+/// follow the sw3d.blood:130-133 precedent and preserve alpha exactly, which
+/// fb_set_pixel's forced 255 would not). Returns the number of occluded
+/// (occ < 1) pixels processed. Refusal forms (return 0, buffer untouched,
+/// pinned): strength <= 0 (pure no-op), empty framebuffer, or a shape
+/// mismatch (pos.len() != 3*w*h or drawn.len() != w*h). Per-pixel guards
+/// degrade to lit via shadow_sample.
+pub fn shadow_apply(mut fb: Framebuffer, pos: Vec<f32>, drawn: Vec<u8>, sm: ShadowMap, light_vp: Mat4, bias: f32, strength: f32) -> u64 {
+    if strength <= 0.0f32 { return 0u64 }
+    if fb.w == 0u64 || fb.h == 0u64 { return 0u64 }
+    if pos.len() != fb.w * fb.h * 3u64 || drawn.len() != fb.w * fb.h { return 0u64 }
+    let changed = 0u64
+    let total = fb.w * fb.h
+    let di = 0u64
+    while di < total {
+        if drawn[di] != 0u8 {
+            let world = v3(pos[di * 3u64], pos[di * 3u64 + 1u64], pos[di * 3u64 + 2u64])
+            let occ = shadow_sample(sm, world, light_vp, bias)
+            if occ < 1.0f32 {
+                let k = num_lerp(1.0f32, occ, strength)
+                let pi = di * 4u64
+                fb.px[pi] = shad_byte(fb.px[pi].to_f32() * k)
+                fb.px[pi + 1u64] = shad_byte(fb.px[pi + 1u64].to_f32() * k)
+                fb.px[pi + 2u64] = shad_byte(fb.px[pi + 2u64].to_f32() * k)
+                changed = changed + 1u64
+            }
+        }
+        di = di + 1u64
+    }
+    return changed
+}

@@ -1,5 +1,64 @@
 namespace niubee.runtime
 
+// ============================================================================
+// COVERAGE MAP - property-based fuzz coverage across the runtime
+// (campaign-4 round 70, gap re-survey 9 item 9). Which kernels have property
+// coverage and where; future gap surveys should extend THIS map when adding
+// suites. Conventions (R64 impl-fuzz precedent): seeded deterministic iteration
+// via the engine xorshift RNG, element-wise assertions (never folded hashes
+// for equality), fail-closed loud asserts, non-vacuity guards, append-only
+// edits to existing suites.
+//
+//   kernel                              property coverage                     location
+//   ------                              ------------------                    --------
+//   step_tick core sim                  orb conservation, monotonic collection, prop_tests.blood
+//                                       finite/bounded player state, determinism
+//   tmr timer                           one-shot fires-once, period bound,    prop_tests.blood
+//                                       countdown stays within [0, wait]
+//   flow_field / flow_field_dir         BFS optimality, downhill navigability, flowfield_prop_tests.blood
+//                                       unreachable-cell contract over random grids
+//   ls_step / ls_reresim / ls_replay    re-sim = replay = direct sequential   net_lockstep_tests.blood
+//   (lockstep kernel)                   stepping bit-identical under seeded    (R70 suites: raw
+//                                       random streams, incl. level-          element-wise world
+//                                       transition-aware replay, midpoint-    comparison helper
+//                                       prefix and clamped replays; desync    ls_prop_world_raw_eq)
+//                                       localizes at the flipped tick, beat-
+//                                       cadence detection, dual-injection
+//                                       converges lane-identical, malformed
+//                                       vectors refuse without mutation
+//   quat_normalize                      idempotence, unit norm, direction     quaternion_tests.blood
+//                                       preservation over seeded scaled       (R70 suites)
+//                                       inputs (positive AND negative scale),
+//                                       zero/sub-threshold fail-closed
+//                                       identity pin, above-threshold path
+//   quat_slerp                          endpoint exactness (t=0 exact, t=1    quaternion_tests.blood
+//                                       b-or-hemisphere-flip), shortest-arc   (R70 suites)
+//                                       bound + monotonicity, midpoint
+//                                       composition q(.25)/q(.75)->q(.5),
+//                                       constant angular speed, lerp-branch
+//                                       unit-norm fallback
+//   ts_request / ts_touch /             residency never exceeds capacity,     tile_stream_tests.blood
+//   ts_evict_lru (tile streaming)       LRU victim is the least-recently-     (R70 suites)
+//                                       touched resident (predicted and
+//                                       compared element-wise), unique LRU
+//                                       ticks, refresh-without-eviction with
+//                                       element-wise tick bookkeeping,
+//                                       double-run identity, touch refusal at
+//                                       capacity without mutation
+//   res_release_smart /                 release never frees a resource with   resource_prop_tests.blood
+//   res_transitive_deps /               live dependents (independent shadow   (R70 suites)
+//   res_unload_idle (resources)         guard agreement, element-wise), freed
+//                                       handles die with edges pruned, stack-
+//                                       DFS closure = independent fixpoint
+//                                       relaxation (set equality), one-pass
+//                                       idle-sweep mirror, per-seed
+//                                       determinism
+//
+// Not yet under property coverage (candidates for future surveys): the
+// rollback/state-sync kernels (net_rollback, net_statesync), codec edge cases
+// beyond the lockstep pack/unpack round-trip, and the UI-layer state machines.
+// ============================================================================
+
 // Property-based / fuzz tests for the core simulation. Instead of fixed example
 // inputs, these drive step_tick with pseudo-random (but deterministic, via the
 // engine's own xorshift RNG) inputs across many seeds and assert invariants that
