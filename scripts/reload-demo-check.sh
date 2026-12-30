@@ -1,4 +1,8 @@
 #!/bin/sh
+# Single-leg status (documented R74, resurvey-10 item f): this contract has NO
+# wasip1 leg because reload-demo uses std.sys.Fs.stat as its core mechanism and
+# the wasip1 target libc lacks lstat/fstatat (hard-blocked like bt/ui, not
+# restructurable without changing what the demo proves).
 # Headless contract check for the reload-demo director: sequences valid / malformed /
 # valid fixture writes around separate demo runs and asserts the SWAPPED / REFUSED /
 # QUIET event contract end-to-end (build once, three runs, greppable event lines).

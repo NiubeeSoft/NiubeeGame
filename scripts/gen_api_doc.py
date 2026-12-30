@@ -16,6 +16,19 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RUNTIME = os.path.join(ROOT, "runtime")
 
 FN_RE = re.compile(r"^pub fn (\w+)\((.*)\)(?: -> (.*)?)? \{")
+
+
+def _clean_ret(ret):
+    """Round 74: strip `needs {...}` / `fails {...}` capability clauses that the
+    greedy return-type group swallows (only gpu_frame's service-needing fns are
+    affected), so the reference's return-type column stays truthful."""
+    if not ret:
+        return ret
+    for clause in (" needs ", " fails "):
+        idx = ret.find(clause)
+        if idx >= 0:
+            ret = ret[:idx]
+    return ret.strip()
 STRUCT_RE = re.compile(r"^pub struct (\w+) \{")
 CONST_RE = re.compile(r"^pub const (\w+)(?:: ([^ =]+))? ?= ?(.*)$")
 
@@ -32,7 +45,8 @@ def collect(path):
                 continue
             m = FN_RE.match(line)
             if m:
-                entries.append(("fn", m.group(1), m.group(2), m.group(3) or "()", doc))
+                _r = _clean_ret(m.group(3))
+                entries.append(("fn", m.group(1), m.group(2), _r if _r else "()", doc))
                 doc = []
                 continue
             m = STRUCT_RE.match(line)

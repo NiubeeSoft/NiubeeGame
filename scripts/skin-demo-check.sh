@@ -1,4 +1,9 @@
 #!/bin/sh
+# Single-leg status (documented R74, resurvey-10 item f): this contract has NO
+# wasip1 leg because skin-demo writes BMP artifacts via std.sys.Fs.write and the
+# wasip1 target libc lacks openat/unlinkat (the same blocker class as bt/ui, spec
+# record); restructuring to an env-gated export would trade strict full-stdout
+# byte-identity for a leg - a design call deferred to the user (resurvey-10 Q5).
 # Headless contract check for the skin-demo showcase: builds once, runs the
 # in-binary assertions (bind capture count, per-frame triangle draws, dual-run
 # determinism, walk-cycle motion, IK reach against the orbiting target) and

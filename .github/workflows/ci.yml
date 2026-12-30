@@ -106,7 +106,11 @@ jobs:
           # of silently shrinking the reference. The committed docs/api-reference.md
           # is a local archive (docs/* ignored by design), so the drift gate lives
           # here against the freshly generated file rather than a tracked snapshot.
-          for sym in quat_rotate char_step si_load_migrated me_fold gp_apply ui_render_all rp2_verify bt_spawn aud_render_frame sss_render skel_skin tw_step; do
+          # Round 74: R71-R73 public surfaces join the assert list (shadow map,
+          # cascade, post-FX, unbiased rng, UI state machine) - an individual
+          # rename or deletion of any of them now fails CI instead of hiding
+          # behind the aggregate entry-count floor.
+          for sym in quat_rotate char_step si_load_migrated me_fold gp_apply ui_render_all rp2_verify bt_spawn aud_render_frame sss_render skel_skin tw_step shadow_render_depth shadow_sample_pcf cascade_split_distances cascade_build postfx_grayscale postfx_chain rng_below uist_focus_next; do
             grep -q "$sym" /tmp/api-reference.md || { echo "::error::public symbol $sym missing from generated API reference"; exit 1; }
           done
           n_entries=$(grep -c '^- ' /tmp/api-reference.md)
@@ -618,6 +622,15 @@ jobs:
           case "$n" in *"nodes=2"*) ;; *) echo "::error::undo did not revert addnode: $n"; exit 1;; esac
           /tmp/scene-tool /tmp/fx.json redo >/dev/null || { echo "::error::redo after batch failed"; exit 1; }
           n2=$(/tmp/scene-tool /tmp/fx.json info | head -1)
+          # Round 74: dump/diff inspector commands gain permanent CI signal
+          # (resurvey-10 item b - they had none since R71).
+          dout=$(/tmp/scene-tool /tmp/fx.json dump)
+          case "$dout" in *"dump: nodes=2"*) ;; *) echo "::error::dump summary mismatch: $dout"; exit 1;; esac
+          /tmp/scene-tool /tmp/fx.json diff /tmp/fx.json >/dev/null || { echo "::error::self-diff should be identical"; exit 1; }
+          sed 's/"px":1.0/"px":2.5/' /tmp/fx.json > /tmp/fx2.json
+          dfout=$(/tmp/scene-tool /tmp/fx.json diff /tmp/fx2.json; echo "rc=$?")
+          case "$dfout" in *"changed node=crate key=px old=1.0 new=2.5"*"diff: 1 differences"*) ;; *) echo "::error::diff mutation mismatch: $dfout"; exit 1;; esac
+          case "$dfout" in *"rc=1"*) ;; *) echo "::error::diff should exit 1 on differences"; exit 1;; esac
           case "$n2" in *"nodes=3"*) ;; *) echo "::error::redo did not re-add node: $n2"; exit 1;; esac
           # Render command (round 77): scene document -> UI stack -> BMP preview.
           /tmp/scene-tool /tmp/fx.json render /tmp/preview.bmp >/dev/null || { echo "::error::render failed"; exit 1; }
