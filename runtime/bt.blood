@@ -635,6 +635,41 @@ pub fn bt_resolve(mut w: BtWorld, node_id: u64, success: bool) -> bool {
 }
 
 
+/// Instantiate a frozen tree template (campaign-4 round 50, BT v2 Round 2): the
+/// shared-template increment in its minimum coherent form - any well-formed
+/// world can serve as the authoring source and bt_spawn deep-copies its
+/// STRUCTURE into a fresh world with every runtime field zeroed (states idle,
+/// timers zero, tallies zero, clock zero), so one authored tree feeds many
+/// concurrent runs without duplicating authoring work (the anims precedent's
+/// semantics: author-once, instantiate-many, reset-on-instantiate, fail-closed
+/// lookup). Pathological sources refuse loudly: duplicate ids or dangling links
+/// return an empty world rather than a half-valid tree. Node data is copied per
+/// run (bounded exception documented in the blueprint: <= BT_MAX_NODES records);
+/// the true shared-table layout stays deferred until a second consumer demands
+/// it, keeping the id-link discipline and the tick signature untouched.
+pub fn bt_spawn(src: BtWorld) -> BtWorld {
+    let out = bt_world_new()
+    if !bt_links_ok(src) { return out }
+    let i = 0u64
+    while i < src.nodes.len() {
+        out.nodes.push(src.nodes[i])
+        i = i + 1u64
+    }
+    // Runtime fields zeroed: states idle, timers zero (BtNode literals above
+    // carry them), clock zero, and one zeroed tally per Parallel node.
+    let j = 0u64
+    while j < out.nodes.len() {
+        out.nodes[j].state = BT_STATE_IDLE
+        out.nodes[j].timer = 0.0f32
+        if out.nodes[j].kind == BT_KIND_PARALLEL {
+            out.ctrs.push(BtCtr { node: out.nodes[j].id, s: 0i64, f: 0i64 })
+        }
+        j = j + 1u64
+    }
+    return out
+}
+
+
 /// Clear every node state back to idle (and timers to zero) - the forced-restart
 /// half of the resumption contract: level transitions, respawns and tree swaps
 /// rebuild or reset rather than carry running actions across contexts. Cannot

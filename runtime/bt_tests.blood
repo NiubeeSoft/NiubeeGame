@@ -1175,3 +1175,85 @@ fn btr_run() -> BtWorld {
 test "bt: double-run identity over a cross-tick activation" {
     assert bt_same(btr_run(), btr_run())
 }
+
+// ---------------------------------------------------------------------------
+// Campaign-4 round 50 (BT v2 Round 2): bt_spawn instantiates frozen templates -
+// author-once, instantiate-many, reset-on-instantiate - with pathological
+// sources refusing loudly into empty worlds.
+
+fn bts_fresh() -> BtWorld {
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_PARALLEL, 0u64, 1.0f32)
+    assert bt_add_custom(mut w, 3u64, 2i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 0u64)
+    assert bt_add(mut w, 4u64, 2i64, BT_KIND_ACTION, 401u64, 0.0f32)
+    return w
+}
+
+test "bt: spawn equals a freshly built identical tree" {
+    let src = bts_fresh()
+    // Advance the source so states/timers/clock diverge from a fresh build.
+    let ctx = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let _e = bt_tick(mut src, 1.0f32 / 60.0f32, ctx)
+    assert src.elapsed > 0.0f32
+    let spawned = bt_spawn(src)
+    assert bt_same(spawned, bts_fresh())
+}
+
+test "bt: spawns are independent runs" {
+    let src = bts_fresh()
+    let a = bt_spawn(src)
+    let b = bt_spawn(src)
+    // Run A diverges: tick it, resolve its action, reset it.
+    let ctx = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let _e = bt_tick(mut a, 1.0f32 / 60.0f32, ctx)
+    let _r = bt_resolve(mut a, 4u64, true)
+    bt_reset(mut a)
+    // B stays pristine while A churns.
+    assert bt_same(b, bts_fresh())
+    // And A's churn did not leak into B's tallies or states.
+    assert b.ctrs.len() == 1u64 && b.ctrs[0].s == 0i64
+}
+
+test "bt: spawn refuses pathological sources into empty worlds" {
+    // Duplicate ids refuse.
+    let dup = bt_world_new()
+    assert bt_add(mut dup, 1u64, BT_NO_PARENT, BT_KIND_ACTION, 101u64, 0.0f32)
+    let dn = dup.nodes[0]
+    dup.nodes.push(BtNode { id: dn.id, parent: BT_NO_PARENT, first_child: BT_NO_PARENT, next_sibling: BT_NO_PARENT, kind: dn.kind, tag: dn.tag, arg: dn.arg, param_idx: dn.param_idx, state: dn.state, timer: dn.timer })
+    let ds = bt_spawn(dup)
+    assert ds.nodes.len() == 0u64
+    // Dangling link refuses.
+    let dang = bt_world_new()
+    assert bt_add(mut dang, 1u64, BT_NO_PARENT, BT_KIND_ACTION, 101u64, 0.0f32)
+    dang.nodes[0].parent = 999i64
+    let gs = bt_spawn(dang)
+    assert gs.nodes.len() == 0u64
+}
+
+test "bt: spawned mid-activation tree resumes from idle" {
+    let src = bts_fresh()
+    let ctx = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let _e = bt_tick(mut src, 1.0f32 / 60.0f32, ctx)
+    // Source has a running action; the spawn starts clean.
+    let sp = bt_spawn(src)
+    assert sp.nodes[3].state == BT_STATE_IDLE
+    assert sp.elapsed == 0.0f32
+    // The spawned run evaluates from scratch: same first-tick events as fresh.
+    let ea = bt_tick(mut sp, 1.0f32 / 60.0f32, ctx)
+    let ef = bt_tick(mut bts_fresh(), 1.0f32 / 60.0f32, ctx)
+    assert ea.len() == ef.len()
+    let i = 0u64
+    while i < ea.len() {
+        assert ea[i].node == ef[i].node && ea[i].tag == ef[i].tag
+        i = i + 1u64
+    }
+}
+
+test "bt: empty template spawns an empty world that round-trips" {
+    let sp = bt_spawn(bt_world_new())
+    assert sp.nodes.len() == 0u64 && sp.ctrs.len() == 0u64
+    let loaded = bt_load(bt_save(sp))
+    if loaded.is_none() { assert false }
+    assert bt_same(loaded.unwrap_or(sp.clone()), sp)
+}
