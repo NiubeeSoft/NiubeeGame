@@ -1,0 +1,350 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Niubee net-demo — lockstep mirror</title>
+<style>
+  body { background:#101418; color:#cdd6e4; font:14px/1.5 monospace; margin:0; padding:16px; }
+  canvas { background:#1b2735; image-rendering:pixelated; border:1px solid #2c3a4d; display:block; }
+  #hud { margin-top:8px; white-space:pre; }
+  #status { margin-top:4px; color:#8fa3bd; white-space:pre; }
+  .warn { color:#e0a34c; } .bad { color:#e0616c; } .ok { color:#7fc97f; }
+</style>
+</head>
+<body>
+<canvas id="screen" width="448" height="280"></canvas>
+<div id="hud">loading…</div>
+<div id="status"></div>
+<script>
+"use strict";
+// Stateless lockstep mirror demo: two tabs of this page form a two-peer match over
+// BroadcastChannel, driving the net-demo wasm module's pure exports. Blood has no
+// mutable module-level state, so ALL session state lives here in JS: input histories,
+// beat fingerprints, pacing and the desync recovery loop. The wasm side stays a pure
+// f(seed, hist, upto) oracle (re-simulation purity), mirroring the wasm-web precedent.
+//
+// Semantics (documented demo conventions):
+//  - Joint schedule: the word applied at tick t is the bitwise OR of every peer's word
+//    for tick t (cooperative shared-control toy; the kernel is semantics-agnostic).
+//  - Input delay D: a peer broadcasts its word for tick t+D while executing tick t, so
+//    words are in flight during ticks t..t+D-1; a peer executes tick t only once every
+//    peer's INPUT{t} has arrived (buffered, out-of-order ok). Missing word => STALL.
+//  - Beats: every LS_BEAT_INTERVAL (10) ticks each peer publishes its world fingerprint;
+//    a mismatch (checked both on receipt and on publication) triggers recovery.
+//  - Recovery: freeze pacing, exchange histories, classify (transport divergence =>
+//    heal; identical histories with differing fingerprints => simulation divergence =>
+//    FATAL). Healing convention: the LOWER peer id is authoritative — both sides adopt
+//    the authoritative history wholesale (prefixes are equal by the first-diff contract).
+//    Convergence is confirmed by a post-heal fingerprint RESYNC (safe under Broadcast-
+//    Channel's per-sender ordering: a peer only sends RESYNC after receiving our HIST).
+//    On convergence both sides snap tick/history to the disputed beat and replay the
+//    frozen window from buffered words, re-aligning the beat cadence.
+//  - Match horizon: 640 ticks (the 64-beat NetBeat cap); the demo then reports COMPLETE.
+
+const SEED = 42n;            // shared by construction: both tabs run the same seed
+const D = 2;                 // input delay ticks
+const TICK_MS = 1000 / 60;
+const BEAT = 10;             // LS_BEAT_INTERVAL (net_lockstep.blood)
+const MAX_TICKS = 640;       // 64 beats * 10 ticks: the beat-tracker horizon
+const WORLD_W = 448, WORLD_H = 280;
+const HIST_CAP = 700;
+const STATE_CAP = 4200;      // generous upper bound for world_state_vec lanes
+const MILLI_OFFSET = 10000000n;
+
+const PEER_ID = Math.floor(Math.random() * 1e9);
+
+let instance = null, ex = null, channel = null;
+let histPtr = 0, outPtr = 0;
+let tick = 0;                       // ticks executed locally
+const hist = [];                    // own applied-history (merged words), hist[t] = word at tick t
+const ownWords = {};                // tick -> own sampled word, scheduled at t-D
+const received = {};                // peerId -> { tick -> word }
+let peerSeen = false;
+let lastBeat = 0;                   // last beat tick published
+let lastFp = null;                  // own fingerprint at the last beat
+const fpByTick = {};                // beat tick -> own fingerprint
+const peerFpByTick = {};            // beat tick -> peer fingerprint (receipt cache)
+let desyncAt = -1;                  // beat tick under recovery, -1 = none
+let fatal = "";
+let matchDone = false;
+let stalled = false;
+let hudCollected = 0;
+let accMs = 0, lastFrameMs = performance.now();
+const keys = { left:false, right:false, jumpDown:false };
+let prevJumpDown = false;
+
+// Debug/test surface (read by scripts/netdemo_cdp_test.js).
+window.__nd = {
+  get tick() { return tick; },
+  get beat() { return lastBeat; },
+  get lastFp() { return lastFp === null ? null : lastFp.toString(); },
+  get stalled() { return stalled; },
+  get desyncAt() { return desyncAt; },
+  get fatal() { return fatal; },
+  get matchDone() { return matchDone; },
+  get peerSeen() { return peerSeen; },
+  get keys() { return { left:keys.left, right:keys.right, jumpDown:keys.jumpDown }; },
+  peerId: PEER_ID,
+};
+
+function setStatus(text, cls) {
+  const el = document.getElementById("status");
+  el.textContent = text;
+  el.className = cls || "";
+}
+
+addEventListener("keydown", (e) => {
+  if (e.code === "ArrowLeft") keys.left = true;
+  if (e.code === "ArrowRight") keys.right = true;
+  if (e.code === "Space") { keys.jumpDown = true; e.preventDefault(); }
+});
+addEventListener("keyup", (e) => {
+  if (e.code === "ArrowLeft") keys.left = false;
+  if (e.code === "ArrowRight") keys.right = false;
+  if (e.code === "Space") keys.jumpDown = false;
+});
+
+function packWord() {
+  // Four distinct codec bits: bit0 left, bit1 right, bit2 jump edge, bit3 jump held.
+  const edge = keys.jumpDown && !prevJumpDown;
+  return (keys.left ? 1 : 0) | (keys.right ? 2 : 0) | (edge ? 4 : 0) | (keys.jumpDown ? 8 : 0);
+}
+
+function post(msg) { msg.id = PEER_ID; channel.postMessage(msg); }
+
+function writeHist(words) {
+  const view = new BigInt64Array(instance.exports.memory.buffer, histPtr, words.length);
+  for (let i = 0; i < words.length; i++) view[i] = BigInt(words[i]);
+}
+
+function stepFp(upto) {
+  writeHist(hist);
+  return ex.niubee_ls_step_fp(SEED, histPtr, hist.length, BigInt(upto));
+}
+
+function onMsg(ev) {
+  const m = ev.data;
+  if (!m || m.id === PEER_ID) return;
+  if (m.t === "HELLO") {
+    peerSeen = true;
+    if (!(m.id in received)) received[m.id] = {};
+    post({ t:"HELLO" });
+    return;
+  }
+  if (m.t === "INPUT") {
+    peerSeen = true;
+    if (!(m.id in received)) received[m.id] = {};
+    received[m.id][m.tick] = m.word;
+    return;
+  }
+  if (m.t === "BEAT") {
+    if (fatal || desyncAt >= 0) return;
+    peerFpByTick[m.tick] = m.fp;
+    // If we already published this beat, compare now (late-arrival race cover).
+    if (fpByTick[m.tick] !== undefined && fpByTick[m.tick] !== m.fp) beginRecovery(m.tick);
+    return;
+  }
+  if (m.t === "DESYNC") {
+    if (fatal || desyncAt >= 0) return;
+    beginRecovery(m.tick);
+    return;
+  }
+  if (m.t === "HIST") {
+    if (fatal || desyncAt >= 0) return;
+    handlePeerHist(m.id, m.words);
+    return;
+  }
+  if (m.t === "RESYNC") {
+    if (fatal) return;
+    verifyResync(m.tick, m.fp);
+    return;
+  }
+}
+
+// Desync recovery: detect -> freeze -> exchange histories -> classify -> heal
+// (authority = lower peer id) -> confirm convergence -> snap + resume.
+function beginRecovery(beatTick) {
+  desyncAt = beatTick;
+  setStatus("desync detected at beat " + beatTick + " — freezing, exchanging histories…", "warn");
+  post({ t:"DESYNC", tick: beatTick });
+  post({ t:"HIST", words: hist.slice() });
+}
+
+function handlePeerHist(senderId, words) {
+  // Localize the first divergence (sentinel = compared length).
+  writeHist(hist);
+  const bPtr = ex.blood_alloc(words.length * 8, 1);
+  const bv = new BigInt64Array(instance.exports.memory.buffer, bPtr, words.length);
+  for (let i = 0; i < words.length; i++) bv[i] = BigInt(words[i]);
+  const n = Math.min(hist.length, words.length);
+  const idx = Number(ex.niubee_ls_input_diff(histPtr, hist.length, bPtr, words.length, BigInt(n)));
+  if (idx < n) {
+    // Transport divergence: the lower peer id is authoritative; adopt its history.
+    if (PEER_ID > senderId) {
+      hist.length = 0;
+      for (let i = 0; i < words.length; i++) hist.push(words[i]);
+    }
+    setStatus("transport divergence at tick " + idx + " — healed, confirming…", "warn");
+  } else {
+    // Histories identical but fingerprints differed: simulation divergence is fatal.
+    fatal = "simulation divergence at beat " + desyncAt + " (histories identical)";
+    setStatus("FATAL: " + fatal, "bad");
+    return;
+  }
+  // Publish the post-heal fingerprint at the disputed beat for mutual confirmation.
+  const healedFp = stepFp(desyncAt);
+  fpByTick[desyncAt] = healedFp;
+  post({ t:"RESYNC", tick: desyncAt, fp: healedFp });
+}
+
+function verifyResync(beatTick, fp) {
+  if (beatTick !== desyncAt || desyncAt < 0) return;
+  const mine = fpByTick[beatTick];
+  if (mine === undefined) return;             // we have not healed yet (should not happen)
+  if (mine !== fp) {
+    fatal = "resync fingerprints disagree at beat " + beatTick;
+    setStatus("FATAL: " + fatal, "bad");
+    return;
+  }
+  // Converged: snap tick/history to the disputed beat and re-align the cadence.
+  // Buffered words for the frozen window are kept, so replay re-executes identically.
+  tick = beatTick;
+  hist.length = beatTick;
+  for (const k in fpByTick) { if (Number(k) > beatTick) delete fpByTick[k]; }
+  for (const k in peerFpByTick) { if (Number(k) > beatTick) delete peerFpByTick[k]; }
+  desyncAt = -1;
+  setStatus("resync converged at beat " + beatTick + " — resumed", "ok");
+}
+
+function tryAdvanceTick() {
+  const t = tick;
+  if (t >= MAX_TICKS) { matchDone = true; return false; }
+  if (fatal) return false;
+  if (desyncAt >= 0) { stalled = true; return false; }   // freeze during recovery
+  // Schedule + broadcast our word for t+D (sampled now).
+  const w = packWord();
+  prevJumpDown = keys.jumpDown;
+  if (t + D < MAX_TICKS) {
+    ownWords[t + D] = w;
+    post({ t:"INPUT", tick: t + D, word: w });
+  }
+  // Gate: ticks >= D need every peer's word for t (warmup ticks run on idle words).
+  if (t >= D) {
+    if (!peerSeen) { stalled = true; return false; }
+    for (const pid in received) {
+      if (received[pid][t] === undefined) { stalled = true; return false; }
+    }
+  }
+  stalled = false;
+  // Merge schedule: OR of our scheduled word and all peers' words for this tick.
+  let merged = ownWords[t] !== undefined ? ownWords[t] : 0;
+  for (const pid in received) {
+    const rw = received[pid][t];
+    if (rw !== undefined) merged |= rw;
+  }
+  hist[t] = merged;
+  return true;
+}
+
+function render() {
+  const ctx = document.getElementById("screen").getContext("2d");
+  ctx.fillStyle = "#1b2735";
+  ctx.fillRect(0, 0, WORLD_W, WORLD_H);
+  if (!ex || hist.length === 0) return;
+  writeHist(hist);
+  const n = Number(ex.niubee_ls_state_fill(outPtr, STATE_CAP, SEED, histPtr, hist.length, BigInt(tick)));
+  if (n <= 0) return;
+  const sv = new BigInt64Array(instance.exports.memory.buffer, outPtr, n);
+  const f = (v) => Number(v - MILLI_OFFSET) / 1000;
+  const platN = Number(sv[14]), entN = Number(sv[13]);
+  hudCollected = Number(sv[12]);
+  // Platforms.
+  ctx.fillStyle = "#3d7a4a";
+  for (let i = 0; i < platN; i++) {
+    const b = 17 + i * 8;
+    ctx.fillRect(f(sv[b]), f(sv[b+1]), f(sv[b+2]), f(sv[b+3]));
+  }
+  // Entities (orbs gold, enemies red, flyers orange, others gray).
+  const eb = 17 + platN * 8;
+  for (let j = 0; j < entN; j++) {
+    const b = eb + j * 16;
+    if (sv[b+6] === 0n) continue;             // not alive
+    const kind = Number(sv[b+7]), fly = sv[b+8] !== 0n;
+    ctx.fillStyle = kind === 0 ? "#e0c060" : (fly ? "#e08a4c" : (kind === 1 ? "#c05050" : "#8a8f98"));
+    const s = fly ? 10 : 8;
+    ctx.fillRect(f(sv[b]) - s/2, f(sv[b+1]) - s/2, s, s);
+  }
+  // Player.
+  ctx.fillStyle = "#5a8fd8";
+  const px = f(sv[0]), py = f(sv[1]), hw = f(sv[4]), hh = f(sv[5]);
+  ctx.fillRect(px - hw, py - hh, hw * 2, hh * 2);
+}
+
+function updateHud() {
+  document.getElementById("hud").textContent =
+    "peer #" + PEER_ID + (peerSeen ? " · peer connected" : " · waiting for peer (open a 2nd tab)") +
+    "\ntick " + Math.min(tick, MAX_TICKS) + "/" + MAX_TICKS + " · orbs " + hudCollected +
+    " · beat " + (lastBeat / BEAT) +
+    (lastFp === null ? "" : " · fp " + String(lastFp).slice(-8));
+}
+
+function frame() {
+  if (!ex) return;
+  const now = performance.now();
+  const elapsed = now - lastFrameMs;
+  lastFrameMs = now;
+  if (matchDone || fatal) return;
+  if (elapsed > 250) { accMs = 0; } else { accMs += elapsed; }
+  while (accMs >= TICK_MS && !matchDone && !fatal) {
+    if (!tryAdvanceTick()) break;             // stall, freeze or done
+    accMs -= TICK_MS;
+    tick += 1;
+    // Beat publication on the horizon; compare against any cached peer beat.
+    if (tick % BEAT === 0 && tick <= MAX_TICKS) {
+      const fp = stepFp(tick);
+      lastBeat = tick;
+      lastFp = fp;
+      fpByTick[tick] = fp;
+      post({ t:"BEAT", tick: tick, fp: fp });
+      if (peerFpByTick[tick] !== undefined && peerFpByTick[tick] !== fp) {
+        beginRecovery(tick);
+        break;
+      }
+    }
+  }
+  render();
+  updateHud();
+  if (matchDone) setStatus("MATCH COMPLETE (" + MAX_TICKS + " ticks, 64-beat horizon)", "ok");
+  else if (fatal) setStatus("FATAL: " + fatal, "bad");
+  else if (desyncAt >= 0) { /* recovery status owns the line */ }
+  else if (stalled) setStatus("stalled — waiting for peer input at tick " + tick, "warn");
+  else setStatus("running — seed " + SEED + ", delay D=" + D + ", beat every " + BEAT + " ticks", "ok");
+  requestAnimationFrame(frame);
+}
+
+async function boot() {
+  try {
+    const resp = await fetch("net.wasm");
+    const bytes = await resp.arrayBuffer();
+    ({ instance } = await WebAssembly.instantiate(bytes, {}));
+    ex = instance.exports;
+    if (ex.__wasm_call_ctors) ex.__wasm_call_ctors();
+    histPtr = ex.blood_alloc(HIST_CAP * 8, 1);
+    outPtr = ex.blood_alloc(STATE_CAP * 8, 1);
+    channel = new BroadcastChannel("niubee-net-demo");
+    channel.onmessage = onMsg;
+    post({ t:"HELLO" });
+    setStatus("running — seed " + SEED + ", delay D=" + D + ", beat every " + BEAT + " ticks", "ok");
+    // Drive from rAF and a safety interval: headless/hidden tabs may throttle rAF,
+    // and the accumulator pattern is source-agnostic (real elapsed time governs).
+    requestAnimationFrame(frame);
+    setInterval(frame, 16);
+  } catch (e) {
+    setStatus("boot error: " + e, "bad");
+    console.error(e);
+  }
+}
+boot();
+</script>
+</body>
+</html>
