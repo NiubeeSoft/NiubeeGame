@@ -373,43 +373,97 @@ pub fn nav_sync_statics(mut nw: NavWorld, w: CbWorld) -> u64 {
 }
 
 pub fn nav_los_clear(nw: NavWorld, a: Cell, b: Cell) -> bool {
-    let dx = if b.x > a.x { b.x - a.x } else { a.x - b.x }
-    let dy = if b.y > a.y { b.y - a.y } else { a.y - b.y }
-    let far = if dx > dy { dx } else { dy }
-    if far == 0u64 { return nav_is_free(nw.grid, a.x, a.y) }
-    let steps = far * 4u64
-    let s = 0u64
-    while s <= steps {
-        let t = s.to_f32() / steps.to_f32()
-        let cx = (a.x.to_f32() + (b.x.to_f32() - a.x.to_f32()) * t).to_u64()
-        let cy = (a.y.to_f32() + (b.y.to_f32() - a.y.to_f32()) * t).to_u64()
-        if !nav_is_free(nw.grid, cx, cy) { return false }
-        s = s + 1u64
-    }
-    return true
+    // Round 83: exact Amanatides-Woo traversal (nav_seg_free) replaces the
+    // old quarter-cell sampling - same signature and semantics (every cell
+    // the segment passes through must be free), but with no resolution blind
+    // spot for short diagonal grazes across cell corners. Cell endpoints are
+    // the raw grid points, matching the waypoint convention.
+    return nav_seg_free(nw, a.x.to_f32(), a.y.to_f32(), b.x.to_f32(), b.y.to_f32())
 }
 
-/// Point-to-point segment clearance (round 81): mirrors nav_los_clear's
-/// quarter-cell sampling with float endpoints, because the capture gate checks
-/// segments between the agent's world position and raw cell-index waypoint
-/// points (not cell centers). Every sampled cell must be free; out-of-bounds
-/// samples fail closed through nav_is_free.
+/// Exact segment-vs-grid clearance (round 83): Amanatides-Woo incremental
+/// traversal enumerates EVERY cell the segment (ax,ay)->(bx,by) properly
+/// passes through, replacing the quarter-cell sampling whose fixed resolution
+/// missed short diagonal grazes across cell corners - found live by the
+/// round-83 smoothed-path fuzz: a capture point ~0.25 units west of a corner
+/// let the first sample land past a blocked cell while the actual motion
+/// walked through the cell's sliver. Semantics: a segment running exactly
+/// along a cell edge stays on its side (edge contact is legal grid-line
+/// riding); any properly-entered blocked cell refuses; out-of-bounds cells
+/// refuse (fail closed); a degenerate (point) segment checks its own cell.
 fn nav_seg_free(nw: NavWorld, ax: f32, ay: f32, bx: f32, by: f32) -> bool {
-    let dx = if bx > ax { bx - ax } else { ax - bx }
-    let dy = if by > ay { by - ay } else { ay - by }
-    let far = if dx > dy { dx } else { dy }
-    let steps = (far * 4.0f32).to_u64()
-    if steps == 0u64 {
+    if ax < 0.0f32 || ay < 0.0f32 || bx < 0.0f32 || by < 0.0f32 { return false }
+    let dx = bx - ax
+    let dy = by - ay
+    if dx == 0.0f32 && dy == 0.0f32 {
         return nav_is_free(nw.grid, ax.to_u64(), ay.to_u64())
     }
-    let s = 0u64
-    while s <= steps {
-        let t = s.to_f32() / steps.to_f32()
-        let cx = (ax + (bx - ax) * t).to_u64()
-        let cy = (ay + (by - ay) * t).to_u64()
-        if !nav_is_free(nw.grid, cx, cy) { return false }
-        s = s + 1u64
+    let gw = nw.grid.w.to_f32()
+    let gh = nw.grid.h.to_f32()
+    let cxf = ax.to_u64().to_f32()
+    let cyf = ay.to_u64().to_f32()
+    let fx = ax - cxf
+    let fy = ay - cyf
+    let sdx = if dx > 0.0f32 { 1.0f32 } else { if dx < 0.0f32 { -1.0f32 } else { 0.0f32 } }
+    let sdy = if dy > 0.0f32 { 1.0f32 } else { if dy < 0.0f32 { -1.0f32 } else { 0.0f32 } }
+    let adx = std.f32.abs(dx)
+    let ady = std.f32.abs(dy)
+    // Parametric distance to the next boundary per axis; an axis with no
+    // motion gets an infinite threshold so it never triggers a crossing.
+    let tmax_x = if dx > 0.0f32 { (1.0f32 - fx) / adx } else { if dx < 0.0f32 { fx / adx } else { 1.0e30f32 } }
+    let tmax_y = if dy > 0.0f32 { (1.0f32 - fy) / ady } else { if dy < 0.0f32 { fy / ady } else { 1.0e30f32 } }
+    let tstep_x = if dx != 0.0f32 { 1.0f32 / adx } else { 0.0f32 }
+    let tstep_y = if dy != 0.0f32 { 1.0f32 / ady } else { 0.0f32 }
+    if !nav_is_free(nw.grid, ax.to_u64(), ay.to_u64()) { return false }
+    let guard = 0u64
+    let cont = true
+    while cont && guard < 8192u64 {
+        guard = guard + 1u64
+        if tmax_x < tmax_y {
+            // Vertical boundary strictly first.
+            let ncx = cxf + sdx
+            if ncx >= gw || ncx < 0.0f32 || tmax_x >= 1.0f32 {
+                cont = false
+            } else {
+                cxf = ncx
+                tmax_x = tmax_x + tstep_x
+                if !nav_is_free(nw.grid, cxf.to_u64(), cyf.to_u64()) { return false }
+            }
+        } else { if tmax_y < tmax_x {
+            // Horizontal boundary strictly first.
+            let ncy = cyf + sdy
+            if ncy >= gh || ncy < 0.0f32 || tmax_y >= 1.0f32 {
+                cont = false
+            } else {
+                cyf = ncy
+                tmax_y = tmax_y + tstep_y
+                if !nav_is_free(nw.grid, cxf.to_u64(), cyf.to_u64()) { return false }
+            }
+        } else {
+            // Exact lattice-corner pass (round 83 refinement): the segment
+            // touches the corner point only, so the two side cells are NOT
+            // entered - advance BOTH axes and check the diagonal cell the
+            // segment actually continues into. An earlier single-axis tie
+            // rule over-rejected segments ending exactly on a corner beside
+            // a blocked side cell (the smoothing test's (0,0)->(5,10) run
+            // grazed blocked (5,9) at its endpoint corner). Edge-running
+            // segments keep their infinite threshold and stay on their side.
+            let ncx = cxf + sdx
+            let ncy = cyf + sdy
+            if ncx >= gw || ncx < 0.0f32 || ncy >= gh || ncy < 0.0f32 || tmax_x >= 1.0f32 {
+                cont = false
+            } else {
+                cxf = ncx
+                cyf = ncy
+                tmax_x = tmax_x + tstep_x
+                tmax_y = tmax_y + tstep_y
+                if !nav_is_free(nw.grid, cxf.to_u64(), cyf.to_u64()) { return false }
+            }
+        } }
     }
+    // Guard exhaustion is unreachable for in-grid segments (<= grid diagonal
+    // crossings); fail closed rather than trust it.
+    if guard >= 8192u64 { return false }
     return true
 }
 

@@ -1065,3 +1065,190 @@ test "nav prop: whole nav scenario double-runs are element-wise identical" {
     let (tc, _) = npt_avoid_scenario(79405u64)
     assert (ta.len() != tc.len()) || (ta[0] != tc[0]) || (ta[1] != tc[1]) || (ta[2] != tc[2])
 }
+
+// -------------------------------- suite 8: smoothed-path avoidance ---------
+
+/// Round 83: the R81 capture gate and the R82 recompute were fuzz-verified on
+/// raw 4-adjacent grid paths (suite 5 lane S). LOS-smoothed paths - long
+/// shortcut segments with wall-forced corners preserved - are a different
+/// shape the gate had never seen: this suite steps nav_step_avoiding over
+/// smoothed paths under the same strict-interior containment contract, and
+/// covers the multi-agent smooth rebuild (each retarget rebuilds the flat
+/// path store and shifts later agents' windows). Returns the per-tick
+/// position log for the double-run identity plus two non-vacuity counters:
+/// placements where smoothing strictly shortened the path, and GATE-HOLD
+/// events - ticks where an agent sat inside the capture window but the cursor
+/// did not advance, i.e. the gate actively defended a turn that would clip a
+/// blocked cell. The hold counter replaces the a+c-b inside-corner classifier
+/// (kept for the raw-path lane), which does not calibrate on smoothed
+/// long-segment turns; a hold event is direct evidence the kernel's own
+/// defense fired.
+fn npt_smooth_scenario(seed: u64) -> (Vec<f32>, u64, u64) {
+    let r = rng_new(seed ^ 0x5A0E8217u64)
+    let (wa, r1) = rng_below(r, 5u64)
+    let (ha, r2) = rng_below(r1, 5u64)
+    let w = 8u64 + wa
+    let h = 8u64 + ha
+    let (pa, r3) = rng_below(r2, 6u64)
+    let pct = 3u64 + pa
+    let nw = nav_world_new(w, h)
+    let i = 0u64
+    while i < w * h {
+        let (v, nx) = rng_below(r3, 100u64)
+        r3 = nx
+        if v < pct { nav_set_blocked(mut nw.grid, i % w, i / w, true) }
+        i = i + 1u64
+    }
+    // Repulsion-free (lane S precedent): the containment pins must not be
+    // perturbed by inter-agent push. Smoothing ON: stored paths become the
+    // LOS-shortcut polyline at set_target time.
+    nw.avoid_radius = 0.0f32
+    nw.smooth_paths = true
+    // Two agents, seeded interior starts.
+    let (sx0, r4) = rng_below(r3, w - 4u64)
+    let (sy0, r5) = rng_below(r4, h - 4u64)
+    let (ax0, ay0) = npt_find_free(nw, sx0 + 2u64, sy0 + 2u64)
+    assert nav_add_agent(mut nw, 1u64, ax0, ay0)
+    let (ux, r6) = rng_below(r5, w - 4u64)
+    let (uy, r7) = rng_below(r6, h - 4u64)
+    let (bx0, by0) = npt_find_free(nw, ux + 2u64, uy + 2u64)
+    assert nav_add_agent(mut nw, 2u64, bx0, by0)
+    let (u1, r8) = npt_unit(r7)
+    let speed1 = 1.2f32 + u1 * 1.0f32
+    let (u2, r9) = npt_unit(r8)
+    let speed2 = 1.2f32 + u2 * 1.0f32
+    // Targets: oracle-reachable INTERIOR cells at least 5 steps from the
+    // start (fallback threshold 1); the repair loop accepts any reachable
+    // placement - the R81 gate handles corner turns on both raw and smoothed
+    // shapes.
+    let shortened = 0u64
+    let tg = 0u64
+    while tg < 2u64 {
+        let a = nw.agents[tg]
+        let oc = npt_oracle_ucs(w, h, nw.grid.blocked, a.px.to_u64(), a.py.to_u64())
+        let thr = 5i64
+        let count = npt_count_interior(oc, thr, w, h)
+        if count == 0u64 {
+            thr = 1i64
+        }
+        let count2 = npt_count_interior(oc, thr, w, h)
+        assert count2 > 0u64
+        let placed = false
+        let attempt = 0u64
+        while !placed && attempt < 32u64 {
+            let (pick, r10) = rng_below(r9, count2)
+            r9 = r10
+            attempt = attempt + 1u64
+            let seen = 0u64
+            let tx = 0u64
+            let ty = 0u64
+            let found = false
+            let c = 0u64
+            while c < w * h && !found {
+                let ccx = c % w
+                let ccy = c / w
+                if oc[c] >= thr && ccx >= 2u64 && ccx + 1u64 < w && ccy >= 2u64 && ccy + 1u64 < h {
+                    if seen == pick {
+                        tx = ccx
+                        ty = ccy
+                        found = true
+                    }
+                    seen = seen + 1u64
+                }
+                c = c + 1u64
+            }
+            assert found
+            placed = nav_set_target(mut nw, tg + 1u64, tx, ty)
+        }
+        assert placed
+        // Non-vacuity inputs: compare against the raw astar route from the
+        // agent's start cell to the placed target.
+        let ai = tg
+        let raw = astar(w, h, nw.grid.blocked, nw.agents[ai].px.to_u64(), nw.agents[ai].py.to_u64(), nw.agents[ai].tx, nw.agents[ai].ty)
+        if raw.len() > nw.path_len[ai] { shortened = shortened + 1u64 }
+        tg = tg + 1u64
+    }
+    // Stepping: fixed dt, insertion order, per-tick strict-interior
+    // containment (documented eps contract), bounded arrival, exact landings.
+    let traj = Vec.new<f32>()
+    let holds = 0u64
+    let t = 0u64
+    while t < NPT_AV_TICKS {
+        // Pre-step capture-window snapshot (round 83 hold-event counter):
+        // an agent inside the window whose cursor does not advance after the
+        // step had its turn DEFENDED by the gate.
+        let inw0 = false
+        let idx0 = nw.path_idx[0]
+        if idx0 < nw.path_len[0] {
+            let wc = nw.paths[nw.path_off[0] + idx0]
+            let wdx = wc.x.to_f32() - nw.agents[0].px
+            let wdy = wc.y.to_f32() - nw.agents[0].py
+            inw0 = wdx * wdx + wdy * wdy <= NAV_WAYPOINT_CAPTURE * NAV_WAYPOINT_CAPTURE
+        }
+        let inw1 = false
+        let idx1 = nw.path_idx[1]
+        if idx1 < nw.path_len[1] {
+            let wc = nw.paths[nw.path_off[1] + idx1]
+            let wdx = wc.x.to_f32() - nw.agents[1].px
+            let wdy = wc.y.to_f32() - nw.agents[1].py
+            inw1 = wdx * wdx + wdy * wdy <= NAV_WAYPOINT_CAPTURE * NAV_WAYPOINT_CAPTURE
+        }
+        nav_step_avoiding(mut nw, 1u64, speed1, NPT_DT)
+        nav_step_avoiding(mut nw, 2u64, speed2, NPT_DT)
+        if inw0 && nw.path_idx[0] == idx0 { holds = holds + 1u64 }
+        if inw1 && nw.path_idx[1] == idx1 { holds = holds + 1u64 }
+        let q = 0u64
+        while q < 2u64 {
+            let ag = nw.agents[q]
+            assert ag.px == ag.px && ag.py == ag.py
+            assert ag.px >= 0.0f32 && ag.px < w.to_f32()
+            assert ag.py >= 0.0f32 && ag.py < h.to_f32()
+            let fcx = ag.px.to_u64()
+            let fcy = ag.py.to_u64()
+            if !nav_is_free(nw.grid, fcx, fcy) {
+                let deep_x = ag.px > fcx.to_f32() + NPT_CONTAIN_EPS && ag.px < (fcx + 1u64).to_f32() - NPT_CONTAIN_EPS
+                let deep_y = ag.py > fcy.to_f32() + NPT_CONTAIN_EPS && ag.py < (fcy + 1u64).to_f32() - NPT_CONTAIN_EPS
+                assert !(deep_x && deep_y)
+            }
+            traj.push(ag.px)
+            traj.push(ag.py)
+            q = q + 1u64
+        }
+        t = t + 1u64
+    }
+    // Bounded arrival: every agent finished exactly on its target.
+    let f = 0u64
+    while f < 2u64 {
+        assert nav_is_finished(nw, f + 1u64)
+        let ag = nw.agents[f]
+        assert ag.px == ag.tx.to_f32()
+        assert ag.py == ag.ty.to_f32()
+        f = f + 1u64
+    }
+    return (traj, shortened, holds)
+}
+
+test "nav prop: smoothed-path avoidance keeps containment and arrives bounded" {
+    // Four seeds, each double-run: identical seed => bit-identical trajectory
+    // (element-wise ==, never folded). Batch non-vacuity: across all
+    // placements, smoothing must strictly shorten at least one path (proof
+    // the shortcut fired) and the gate must DEFEND at least one turn (a
+    // hold event: agent inside the capture window, cursor held - direct
+    // evidence the corner geometry the R81/R83 fixes protect was exercised).
+    let short_total = 0u64
+    let hold_total = 0u64
+    let s8 = 0u64
+    while s8 < 4u64 {
+        let seed = 79601u64 + s8 * 104729u64
+        let (ta, sa, ha) = npt_smooth_scenario(seed)
+        let (tb, sb, hb) = npt_smooth_scenario(seed)
+        assert sa == sb && ha == hb
+        assert ta.len() == tb.len()
+        assert npt_f32_eq(ta, tb)
+        short_total = short_total + sa
+        hold_total = hold_total + ha
+        s8 = s8 + 1u64
+    }
+    assert short_total >= 1u64
+    assert hold_total >= 1u64
+}
