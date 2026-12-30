@@ -98,3 +98,107 @@ pub fn world_state_vec(w: World) -> Vec<u64> {
 pub fn world_fingerprint(w: World) -> u64 {
     return seq_checksum(world_state_vec(w))
 }
+
+
+/// Net de-quantization (campaign 4 round 29): exact inverse of net_milli on the
+/// milli grid - authoritative-snapshot resync infrastructure in minimal
+/// deterministic form. Signed arithmetic first (u64 subtraction would underflow
+/// on negative values, and integer conversion wraps rather than traps, so the
+/// wrapped words of large-magnitude negatives decode back exactly), then a
+/// single float division: the scaled value is an exact i64 integer, and below
+/// 2^24 milli-units (|v| < 16777 - far beyond simulation coordinates) the f32
+/// conversion stays exact, so round-trips are identity on milli-clean fixtures.
+/// Sub-milli fidelity was already masked by design in net_milli; injection lands
+/// on the same grid, which is exactly what peer convergence needs - desync
+/// recovery requires peers to agree with each other, not to reproduce the
+/// original timeline bit-for-bit.
+fn net_de_milli(u: u64) -> f32 {
+    let scaled = u.to_i64() - 10000000i64
+    return scaled.to_f32() / 1000.0f32
+}
+
+
+/// Net un-flag (campaign 4 round 29): inverse of net_flag - any nonzero lane
+/// reads as true (serialization only ever emits 0/1; the defensive reading keeps
+/// tampered vectors decodable instead of trapping).
+fn net_unflag(u: u64) -> bool {
+    return u != 0u64
+}
+
+
+/// World from state vec (campaign 4 round 29): the exact inverse mapping of
+/// world_state_vec - authoritative-snapshot resync infrastructure in minimal
+/// deterministic form. Rebuilds a World by direct field assignment (the
+/// gs_restore "records -> fields" route, NOT spawn-primitive replay: mid-flight
+/// state like velocities, the py sweep field, coyote/jbuf counters, sleep,
+/// chase and patrol bounds cannot be expressed as a spawn sequence). Strict
+/// refusals: fewer than 17 scalar lanes, entity/platform counts above the array
+/// caps (tamper - honest worlds can never exceed them because the spawn APIs
+/// refuse), or any length other than the exact layout 17 + 8*plat_n + 16*ent_n.
+/// Fields outside the vector's coverage keep fresh-world defaults (the vector
+/// covers simulation-relevant state by contract; shared-asset data like the
+/// anims table stays caller-supplied, the gs_restore meshes precedent).
+/// Quantization note: values decode onto the milli grid net_milli truncated,
+/// so vec(from(vec)) is identity on milli-clean fixtures and non-idempotent for
+/// negative sub-milli values - documented trade-off, tests use milli-clean
+/// fixtures. Composes new_world defaults and the net_milli/net_flag inverses.
+pub fn world_from_state_vec(vec: Vec<u64>) -> Option<World> {
+    if vec.len() < 17u64 { return .None }
+    let ent_n = vec[13]
+    let plat_n = vec[14]
+    // Cap validation BEFORE the expected-length arithmetic: honest worlds never
+    // exceed the caps (spawn APIs refuse), so this only fires on tamper.
+    if ent_n > 256u64 || plat_n > 8u64 { return .None }
+    let expected = 17u64 + 8u64 * plat_n + 16u64 * ent_n
+    if vec.len() != expected { return .None }
+    let w = new_world()
+    w.player.x = net_de_milli(vec[0])
+    w.player.y = net_de_milli(vec[1])
+    w.player.vx = net_de_milli(vec[2])
+    w.player.vy = net_de_milli(vec[3])
+    w.player.hw = net_de_milli(vec[4])
+    w.player.hh = net_de_milli(vec[5])
+    w.player.on_ground = net_unflag(vec[6])
+    w.player.py = net_de_milli(vec[7])
+    w.player.coyote = vec[8]
+    w.player.jbuf = vec[9]
+    w.player.cut = net_unflag(vec[10])
+    w.tick = vec[11]
+    w.collected = vec[12]
+    w.ent_n = ent_n
+    w.plat_n = plat_n
+    w.respawn_x = net_de_milli(vec[15])
+    w.respawn_y = net_de_milli(vec[16])
+    let pi = 0u64
+    while pi < plat_n {
+        let b = 17u64 + 8u64 * pi
+        w.plats[pi] = Rect { x: net_de_milli(vec[b]), y: net_de_milli(vec[b + 1u64]), w: net_de_milli(vec[b + 2u64]), h: net_de_milli(vec[b + 3u64]) }
+        w.plat_vx[pi] = net_de_milli(vec[b + 4u64])
+        w.plat_lo[pi] = net_de_milli(vec[b + 5u64])
+        w.plat_hi[pi] = net_de_milli(vec[b + 6u64])
+        w.plat_dx[pi] = net_de_milli(vec[b + 7u64])
+        pi = pi + 1u64
+    }
+    let ei = 0u64
+    while ei < ent_n {
+        let b = 17u64 + 8u64 * plat_n + 16u64 * ei
+        w.ents[ei].x = net_de_milli(vec[b])
+        w.ents[ei].y = net_de_milli(vec[b + 1u64])
+        w.ents[ei].vx = net_de_milli(vec[b + 2u64])
+        w.ents[ei].vy = net_de_milli(vec[b + 3u64])
+        w.ents[ei].hw = net_de_milli(vec[b + 4u64])
+        w.ents[ei].hh = net_de_milli(vec[b + 5u64])
+        w.ents[ei].alive = net_unflag(vec[b + 6u64])
+        w.ents[ei].kind = vec[b + 7u64]
+        w.ents[ei].fly = net_unflag(vec[b + 8u64])
+        w.ents[ei].chase = net_unflag(vec[b + 9u64])
+        w.ents[ei].sleep = vec[b + 10u64]
+        w.ents[ei].anim_id = vec[b + 11u64]
+        w.ents[ei].anim_tile = vec[b + 12u64]
+        w.ent_lo[ei] = net_de_milli(vec[b + 13u64])
+        w.ent_hi[ei] = net_de_milli(vec[b + 14u64])
+        w.ent_speed[ei] = net_de_milli(vec[b + 15u64])
+        ei = ei + 1u64
+    }
+    return .Some(w)
+}
