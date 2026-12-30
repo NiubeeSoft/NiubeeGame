@@ -1,0 +1,163 @@
+namespace niubee.runtime
+
+// Rollback netcode kernel tests (campaign-4 round 43): the ring restores
+// bit-exact snapshots (World is Copy - a snapshot is a struct copy, no
+// quantization), resim heals a divergent history to the independently-correct
+// result, eviction moves the window, and every out-of-window query refuses.
+
+fn rb_ref_world() -> World {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let _e = spawn_enemy(mut w, 300.0f32, 240.0f32, 250.0f32, 350.0f32, 70.0f32)
+    return w
+}
+
+fn rb_same(a: World, b: World) -> bool {
+    // Exact field comparison of simulation-relevant state; f32 equality on
+    // identical computation paths is bit-exact.
+    if a.tick != b.tick { return false }
+    if a.collected != b.collected { return false }
+    if a.ent_n != b.ent_n { return false }
+    if a.plat_n != b.plat_n { return false }
+    if a.player.x != b.player.x { return false }
+    if a.player.y != b.player.y { return false }
+    if a.player.vx != b.player.vx { return false }
+    if a.player.vy != b.player.vy { return false }
+    if a.player.on_ground != b.player.on_ground { return false }
+    if a.ent_n > 0u64 {
+        if a.ents[0].x != b.ents[0].x { return false }
+        if a.ents[0].y != b.ents[0].y { return false }
+        if a.ents[0].vx != b.ents[0].vx { return false }
+    }
+    return true
+}
+
+test "rollback: snapshots restore bit-exactly against an independent reference" {
+    let ring = rb_new()
+    let ref_w = rb_ref_world()
+    let right = Input { left: false, right: true, jump: false }
+    let i = 0u64
+    while i < 10u64 {
+        rb_push(mut ring, ref_w, right)
+        step_tick(mut ref_w, right)
+        i = i + 1u64
+    }
+    // The ring holds pre-states for ticks 0..9; ref_w is now at tick 10.
+    let s5 = rb_state_at(ring, 5)
+    if s5.is_none() { assert false }
+    let w5 = s5.unwrap_or(new_world())
+    let chk = rb_ref_world()
+    let j = 0u64
+    while j < 5u64 {
+        step_tick(mut chk, right)
+        j = j + 1u64
+    }
+    assert rb_same(w5, chk)
+    // rb_current steps the newest pre-state with its input: tick 10 state.
+    let cur = rb_current(ring)
+    if cur.is_none() { assert false }
+    assert rb_same(cur.unwrap_or(new_world()), ref_w)
+}
+
+test "rollback: resim heals a divergent history to the correct result" {
+    // History where tick 5 applied idle instead of right.
+    let ring = rb_new()
+    let w = rb_ref_world()
+    let right = Input { left: false, right: true, jump: false }
+    let idle = Input { left: false, right: false, jump: false }
+    let i = 0u64
+    while i < 10u64 {
+        let inp = if i == 5u64 { idle } else { right }
+        rb_push(mut ring, w, inp)
+        step_tick(mut w, inp)
+        i = i + 1u64
+    }
+    // Corrected window: tick 5 becomes right, ticks 6..9 stay right.
+    let corrected = Vec.new<Input>()
+    corrected.push(right)
+    let k = 6u64
+    while k < 10u64 {
+        corrected.push(right)
+        k = k + 1u64
+    }
+    let healed = rb_resim(ring, 5, 10, corrected)
+    if healed.is_none() { assert false }
+    // Reference: the all-right history from the start.
+    let ref_w = rb_ref_world()
+    let j = 0u64
+    while j < 10u64 {
+        step_tick(mut ref_w, right)
+        j = j + 1u64
+    }
+    assert rb_same(healed.unwrap_or(new_world()), ref_w)
+}
+
+test "rollback: eviction moves the window and keeps capacity" {
+    let ring = rb_new()
+    let w = rb_ref_world()
+    let idle = Input { left: false, right: false, jump: false }
+    let i = 0u64
+    while i < RB_MAX_FRAMES + 5u64 {
+        rb_push(mut ring, w, idle)
+        step_tick(mut w, idle)
+        i = i + 1u64
+    }
+    // Window now covers ticks 5 .. RB_MAX_FRAMES+4.
+    assert ring.base_tick == 5u64
+    assert ring.frames.len() == RB_MAX_FRAMES
+    assert rb_state_at(ring, 4).is_none()
+    assert rb_state_at(ring, 5).is_some()
+    assert rb_state_at(ring, RB_MAX_FRAMES + 4).is_some()
+    assert rb_state_at(ring, RB_MAX_FRAMES + 5).is_none()
+}
+
+test "rollback: out-of-window queries and malformed resims refuse" {
+    let ring = rb_new()
+    assert rb_current(ring).is_none()
+    assert rb_state_at(ring, 0).is_none()
+    let w = rb_ref_world()
+    let idle = Input { left: false, right: false, jump: false }
+    rb_push(mut ring, w, idle)
+    assert rb_state_at(ring, 0).is_some()
+    assert rb_state_at(ring, 1).is_none()
+    assert rb_input_at(ring, 0).is_some()
+    assert rb_input_at(ring, 1).is_none()
+    let empty = Vec.new<Input>()
+    assert rb_resim(ring, 0, 1, empty).is_none()
+    assert rb_resim(ring, 0, 0, empty).is_none()
+    let one = Vec.new<Input>()
+    one.push(idle)
+    assert rb_resim(ring, 0, 1, one).is_some()
+    assert rb_resim(ring, 1, 2, one).is_none()
+}
+
+test "rollback: identical histories produce identical rings and heals" {
+    let r1 = rb_new()
+    let r2 = rb_new()
+    let wa = rb_ref_world()
+    let wb = rb_ref_world()
+    let idle = Input { left: false, right: false, jump: false }
+    let i = 0u64
+    while i < 8u64 {
+        rb_push(mut r1, wa, idle)
+        rb_push(mut r2, wb, idle)
+        step_tick(mut wa, idle)
+        step_tick(mut wb, idle)
+        i = i + 1u64
+    }
+    let sa = rb_state_at(r1, 3)
+    let sb = rb_state_at(r2, 3)
+    if sa.is_none() || sb.is_none() { assert false }
+    assert rb_same(sa.unwrap_or(new_world()), sb.unwrap_or(new_world()))
+    let corr = Vec.new<Input>()
+    let k = 0u64
+    while k < 4u64 {
+        corr.push(idle)
+        k = k + 1u64
+    }
+    let ha = rb_resim(r1, 0, 4, corr)
+    let hb = rb_resim(r2, 0, 4, corr)
+    if ha.is_none() || hb.is_none() { assert false }
+    assert rb_same(ha.unwrap_or(new_world()), hb.unwrap_or(new_world()))
+}

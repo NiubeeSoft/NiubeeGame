@@ -1,0 +1,118 @@
+namespace niubee.runtime
+
+// Rollback netcode kernel (campaign 4 round 43, arc opening): the second major
+// netcode paradigm beside lockstep frame-sync, built directly on the engine's
+// determinism core. Rollback REQUIRES two things this engine already has:
+// bit-exact state save/restore and deterministic re-simulation. World is
+// @derive(Copy), so a snapshot is a plain struct copy - no serialization, no
+// lossiness, no quantization (unlike world_state_vec, which truncates to milli
+// units and therefore cannot serve rollback) - and step_tick is a pure function
+// of (state, input), so re-simulating a corrected window reproduces exactly what
+// the corrected history would have produced. The kernel keeps a ring of
+// (pre-state, input) frames; on receiving a corrected remote input that differs
+// from the local prediction, it rolls back to the affected frame and re-simulates
+// forward with the corrected history - the classic rollback loop, headless and
+// testable without any transport. Memory note: each frame carries a full World
+// copy (~16KB), so the ring costs RB_MAX_FRAMES * sizeof(World); delta or
+// diff-compression snapshots are future work once a consumer demands them.
+
+/// Ring capacity in frames - the rollback window. Standard rollback predictors
+/// run a handful of frames ahead; 64 leaves generous headroom for lag spikes.
+pub const RB_MAX_FRAMES: u64 = 64u64
+
+/// One recorded frame: the world state BEFORE the tick plus the input applied
+/// AT that tick. Replaying a frame means stepping its state with its input.
+pub struct RbFrame {
+    pub w: World
+    pub input: Input
+}
+
+
+/// The rollback ring: insertion-ordered frames over a moving absolute-tick
+/// window. frames[i] describes tick base_tick + i; pushing past capacity evicts
+/// the oldest frame and advances base_tick (ring semantics - eviction is the
+/// point of a rollback window, not an error).
+pub struct RollbackRing {
+    pub frames: Vec<RbFrame>
+    pub base_tick: u64
+}
+
+
+/// Create an empty ring - constructor in minimal deterministic form.
+pub fn rb_new() -> RollbackRing {
+    return RollbackRing { frames: Vec.new<RbFrame>(), base_tick: 0u64 }
+}
+
+
+/// Record the pre-state and input of the current tick. Never refuses: at
+/// capacity the oldest frame is evicted and base_tick advances (ring semantics).
+pub fn rb_push(mut rb: RollbackRing, w: World, input: Input) {
+    if rb.frames.len() >= RB_MAX_FRAMES {
+        // Evict the oldest frame by rebuilding past it (RbFrame carries a full
+        // World copy; the clone is a plain struct copy). remove(0) would drag
+        // in a failing signature for a branch the capacity check already rules
+        // unreachable.
+        let nb = Vec.new<RbFrame>()
+        let k = 1u64
+        while k < rb.frames.len() {
+            nb.push(rb.frames[k].clone())
+            k = k + 1u64
+        }
+        rb.frames = nb
+        rb.base_tick = rb.base_tick + 1u64
+    }
+    rb.frames.push(RbFrame { w: w, input: input })
+}
+
+
+/// Snapshot at an absolute tick, or none outside the retained window.
+pub fn rb_state_at(rb: RollbackRing, tick: u64) -> Option<World> {
+    if tick < rb.base_tick { return .None }
+    let i = tick - rb.base_tick
+    if i >= rb.frames.len() { return .None }
+    return .Some(rb.frames[i].w)
+}
+
+
+/// Recorded input at an absolute tick, or none outside the window.
+pub fn rb_input_at(rb: RollbackRing, tick: u64) -> Option<Input> {
+    if tick < rb.base_tick { return .None }
+    let i = tick - rb.base_tick
+    if i >= rb.frames.len() { return .None }
+    return .Some(rb.frames[i].input)
+}
+
+
+/// The live state after the newest recorded frame: step the last pre-state with
+/// its input. None on an empty ring.
+pub fn rb_current(rb: RollbackRing) -> Option<World> {
+    if rb.frames.len() == 0u64 { return .None }
+    let last = rb.frames.len() - 1u64
+    let f = rb.frames[last]
+    let w = f.w
+    step_tick(mut w, f.input)
+    return .Some(w)
+}
+
+
+/// The rollback heal primitive: restore the snapshot at from_tick and
+/// re-simulate forward applying the corrected inputs for ticks
+/// [from_tick, upto_tick). The corrected vector carries exactly one input per
+/// tick in the window (mismatch refuses); from_tick must sit inside the retained
+/// window (else refuses). The result is bit-identical to what the corrected
+/// history would have produced had it been played from the start - the property
+/// the tests pin against an independently stepped reference. Composes
+/// rb_state_at and the pure step_tick.
+pub fn rb_resim(rb: RollbackRing, from_tick: u64, upto_tick: u64, corrected: Vec<Input>) -> Option<World> {
+    if upto_tick <= from_tick { return .None }
+    if corrected.len() != upto_tick - from_tick { return .None }
+    let st = rb_state_at(rb, from_tick)
+    if st.is_none() { return .None }
+    let w = st.unwrap_or(new_world())
+    let i = 0u64
+    while i < corrected.len() {
+        step_tick(mut w, corrected[i])
+        i = i + 1u64
+    }
+    return .Some(w)
+}
