@@ -1,0 +1,960 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property-based tests for the asset bundle kernel (campaign-4 round 86):
+// runtime/asset_bundle.blood - the deterministic named-payload packaging
+// surface (BUNDLE_VERSION = 1, :45) over the two flat pools (names + blobs)
+// and the ordered BundleEntry lane table (:50-68). Extends the example suites
+// in asset_bundle_tests.blood (round-trip identity, the tamper refusal matrix,
+// capacity, determinism, plus the round-64 seeded mutation fuzz) with seeded
+// fuzzing over the spaces they cannot enumerate by hand: generated bundle
+// shapes (0..12 assets), generated name/payload classes, generated token-level
+// corruptions, and the frame-consistent capacity boundary on BOTH the add and
+// the unpack side. Follows the R64/R70/R71/R79/R85 impl-fuzz precedent: seeded
+// deterministic iteration via the engine xorshift RNG (rng_below for
+// seed-derived integers, per the R71 low-bit finding), element-wise assertions
+// (never folded hashes for equality - the KERNEL's own u64 canary is compared
+// directly as a value, which is fine; asset payloads are never folded into
+// hashes for equality checks), fail-closed loud asserts, non-vacuity guards
+// per batch. Helper prefix abf_ (asset bundle fuzz) - collision-checked
+// across runtime/*_tests.blood (the example suite owns ab_*).
+//
+// OBSERVED CONTRACTS PINNED LOUDLY (read off the kernel, not guessed):
+//
+// 1. Pack/unpack fidelity (suite 1): for every seeded bundle, pack -> unpack
+//    yields an element-wise identical bundle (entry count, all five lanes per
+//    entry, both pools byte-for-byte) whose per-name bundle_get returns the
+//    source payload byte-exact, and repack of the unpacked text is
+//    text-stable (idempotent) across two full cycles. Kernel claim at
+//    asset_bundle.blood:240-243 ("element-wise identical ... the round-trip
+//    identity the tests pin") holds under generated shapes.
+//
+// 2. Checksum semantics (suites 2-3): bundle_checksum (:163-189) is the
+//    mod-1e9+7 stepwise fold in a FIXED order - entries.len, names.len, every
+//    names-pool byte, blobs.len, every blobs-pool byte, then every entry lane
+//    (name_off, name_len, data_off, data_len, checksum) in index order. It is
+//    therefore ORDER-DEPENDENT by construction (:168-171 pool bytes, :178-187
+//    lanes in order): suite 3 pins that reversing the entry lanes, swapping
+//    two names-pool bytes or editing one entry checksum lane each flips the
+//    canary (the header claim at :161-162). Suite 2 pins determinism (same
+//    content built twice -> equal canaries) and seeded sensitivity to
+//    single-byte payload flips, appends, removals and renames (canary CHANGES
+//    in every observed case). CAVEAT PINNED AS DOCUMENTED BEHAVIOR, NOT
+//    ASSUMPTION: the fold is mod-1e9+7, so collisions are theoretically
+//    possible; these suites pin the OBSERVED change for the seeded/fixed
+//    mutations below and never assume injectivity.
+//
+// 3. Duplicate names (suite 4): bundle_add REFUSES a byte-exact duplicate
+//    name - asset_bundle.blood:124-136 scans every existing entry lane and
+//    returns false at :136 BEFORE any mutation (no replace, no eviction).
+//    Empty names refuse at :121. Detection is byte-exact against the names
+//    pool, hence CASE-SENSITIVE: "Key" and "key" are distinct entries (pinned
+//    as observed). Element-wise no-change on refusal is pinned via count,
+//    canary, pool lengths and the surviving payload read-back.
+//
+// 4. Malformed unpack refusal (suite 5): every corruption form lands on
+//    Option.None EXACTLY - the fail-closed shape at asset_bundle.blood:37-42
+//    ("every failure returns None, nothing partial"). A .Some escaping any
+//    malformed form traps loudly. Positive controls: the untampered pack and
+//    every seeded valid pack always unpack (.Some).
+//
+// 5. Limits (suite 6): BUNDLE_MAX_ENTRIES = 64 (:44) is the ONLY kernel
+//    constant bound; there is NO max-size constant. Add side: the 65th add
+//    refuses at :122 with zero mutation; the full 64-entry bundle packs and
+//    round-trips. Unpack side: a FRAME-CONSISTENT hand-built 65-entry document
+//    (so the token-count check :267 cannot be the refuser) refuses at the
+//    capacity guard :260, while the frame-consistent 64-entry twin unpacks -
+//    pinning the exact boundary on both sides. No size cap observed: a
+//    1024-byte payload round-trips byte-exact (the pool guards :264-265 scale
+//    with the token budget, not a fixed ceiling).
+//
+// Non-vacuity (batch guards): suite 1 tracks that empty-payload assets,
+// multi-asset bundles, non-ASCII names, long names, shared-prefix names and
+// single-char names were all exercised; suite 4 counts duplicate/empty
+// refusals per seed; suite 5 counts every malformed class fired. Loud asserts
+// at each suite tail.
+// ============================================================================
+
+/// Seed derivation for this arc's batches (round 86 base; the euf_seed
+/// round-85 precedent shape).
+fn abf_seed(s: u64) -> u64 {
+    return 86000u64 + s * 104729u64
+}
+
+/// Byte-exact pool comparison (Vec equality is not assumed; the ab_pool_eq
+/// precedent from asset_bundle_tests.blood, renamed for the abf_ namespace).
+fn abf_pool_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Element-wise BundleEntry lane comparison (all five lanes).
+fn abf_entry_eq(a: BundleEntry, b: BundleEntry) -> bool {
+    if a.name_off != b.name_off { return false }
+    if a.name_len != b.name_len { return false }
+    if a.data_off != b.data_off { return false }
+    if a.data_len != b.data_len { return false }
+    if a.checksum != b.checksum { return false }
+    return true
+}
+
+/// Element-wise bundle identity: entry count, every lane in order, and both
+/// pools byte-for-byte (the ab_bundle_eq precedent, renamed).
+fn abf_bundle_eq(a: AssetBundle, b: AssetBundle) -> bool {
+    if a.entries.len() != b.entries.len() { return false }
+    let i = 0u64
+    while i < a.entries.len() {
+        if !abf_entry_eq(a.entries[i], b.entries[i]) { return false }
+        i = i + 1u64
+    }
+    if !abf_pool_eq(a.names, b.names) { return false }
+    if !abf_pool_eq(a.blobs, b.blobs) { return false }
+    return true
+}
+
+/// Token surgery: rebuild the packed token list with the token at idx replaced
+/// by repl (out-of-range index leaves the list untouched; the ab_tamper
+/// precedent, renamed).
+fn abf_tamper(text: str, idx: u64, repl: str) -> str {
+    let toks = text.split(" ")
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < toks.len() {
+        if i == idx { out.push(repl.clone()) } else { out.push(toks[i].clone()) }
+        i = i + 1u64
+    }
+    return std.text.join(out, " ")
+}
+
+/// Truncation: keep the first k tokens of the packed stream (the
+/// ab_trunc_tokens precedent, renamed).
+fn abf_trunc(text: str, k: u64) -> str {
+    let toks = text.split(" ")
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < k && i < toks.len() {
+        out.push(toks[i].clone())
+        i = i + 1u64
+    }
+    return std.text.join(out, " ")
+}
+
+/// Deletion: drop the token at idx from the packed stream (the ab_del_token
+/// precedent, renamed).
+fn abf_del_token(text: str, idx: u64) -> str {
+    let toks = text.split(" ")
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < toks.len() {
+        if i != idx { out.push(toks[i].clone()) }
+        i = i + 1u64
+    }
+    return std.text.join(out, " ")
+}
+
+/// Insertion: insert tok BEFORE position idx (clamped to the end); grows the
+/// stream by exactly one token so the frame count check :267 must fire.
+fn abf_ins_token(text: str, idx: u64, tok: str) -> str {
+    let toks = text.split(" ")
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < toks.len() {
+        if i == idx { out.push(tok.clone()) }
+        out.push(toks[i].clone())
+        i = i + 1u64
+    }
+    if idx >= toks.len() { out.push(tok.clone()) }
+    return std.text.join(out, " ")
+}
+
+/// Seeded payload generator. class 0: random bytes (rng_below 256 per byte);
+/// class 1: all-zero; class 2: all-0xFF; class 3: structured pattern
+/// ((j*31+7) % 251, deterministic, no RNG draws). Returns the payload and the
+/// advanced RNG state.
+fn abf_payload(r: Rng, class: u64, len: u64) -> (Vec<u8>, Rng) {
+    let out = Vec.new<u8>()
+    let cur = r
+    let j = 0u64
+    while j < len {
+        let b = 0u8
+        if class == 0u64 {
+            let (v, r2) = rng_below(cur, 256u64)
+            cur = r2
+            b = v.to_u8()
+        } else if class == 1u64 {
+            b = 0u8
+        } else if class == 2u64 {
+            b = 255u8
+        } else {
+            b = ((j * 31u64 + 7u64) % 251u64).to_u8()
+        }
+        out.push(b)
+        j = j + 1u64
+    }
+    return (out, cur)
+}
+
+/// Seeded name generator, unique within one bundle by construction (class 0
+/// indexes distinct letters by i; classes 1-4 embed i). class 0: single char;
+/// class 1: ~104-char long name; class 2: shared-prefix family
+/// "asset/shared/prefix/<i>"; class 3: non-ASCII UTF-8 family; class 4:
+/// medium "med/<seed>/<i>".
+fn abf_name(seed: u64, i: u64, class: u64) -> str {
+    if class == 0u64 {
+        // Single char via Bytes (str indexing is not assumed).
+        let ob = std.bytes.Bytes.new()
+        ob.push_byte((97u64 + (i % 26u64)).to_u8())
+        let r: Option<str> = try { let s = ob.to_str()?; .Some(s) } catch { _ => .None }
+        if r is .Some(x) { return x }
+        return "a"
+    }
+    if class == 1u64 {
+        let ob = std.bytes.Bytes.new()
+        ob.push_str("long/")
+        let j = 0u64
+        while j < 96u64 {
+            ob.push_byte((97u64 + (j % 26u64)).to_u8())
+            j = j + 1u64
+        }
+        ob.push_str("/")
+        ob.push_str("${i}")
+        let r: Option<str> = try { let s = ob.to_str()?; .Some(s) } catch { _ => .None }
+        if r is .Some(x) { return x }
+        return "long/fallback"
+    }
+    if class == 2u64 {
+        return "asset/shared/prefix/${i}"
+    }
+    if class == 3u64 {
+        // Non-ASCII: names travel as raw UTF-8 bytes through the pools
+        // (the example suite's 纹理/玩家 precedent).
+        return "纹理/资产${i}"
+    }
+    return "med/${seed}/${i}"
+}
+
+/// The fixed three-entry base used by the checksum suites: "aa"/[1,2,3],
+/// "bb"/[4,5], "cc"/[] (an empty-payload entry included). Adds cannot fail
+/// (unique names, under capacity); results are bound to _ok lets (assert
+/// inside a helper fn would trap outside a test block) and the caller
+/// re-asserts the entry count.
+fn abf_base3() -> AssetBundle {
+    let b = bundle_new()
+    let _ok1 = bundle_add(mut b, "aa", [1u8, 2u8, 3u8])
+    let _ok2 = bundle_add(mut b, "bb", [4u8, 5u8])
+    let _ok3 = bundle_add(mut b, "cc", [])
+    return b
+}
+
+/// Frame-consistent hand-built capacity document: n entries named "cap/<i>"
+/// with EMPTY payloads, so every entry checksum lane is 0 (the kernel's data
+/// fold seeds h with len % mod_v = 0 for an empty lane, :78-87) and every
+/// range check trivially passes. Bundles built this way BYPASS the add-side
+/// capacity guard (:122), which is exactly what the unpack-side boundary pin
+/// needs: a document declaring nn > 64 with a self-consistent frame, so the
+/// capacity guard :260 - not the token-count check :267 - must be the refuser.
+fn abf_cap_bundle(n: u64) -> AssetBundle {
+    let names = Vec.new<u8>()
+    let ents = Vec.new<BundleEntry>()
+    let i = 0u64
+    while i < n {
+        let nm = "cap/${i}"
+        let nb = std.bytes.of_str(nm)
+        let start = names.len()
+        let j = 0u64
+        while j < nb.len() {
+            names.push(nb[j])
+            j = j + 1u64
+        }
+        ents.push(BundleEntry { name_off: start, name_len: nb.len(), data_off: 0u64, data_len: 0u64, checksum: 0u64 })
+        i = i + 1u64
+    }
+    return AssetBundle { entries: ents, blobs: Vec.new<u8>(), names: names }
+}
+
+test "asset bundle prop: seeded pack/unpack fidelity across 0..12-asset bundles" {
+    // Non-vacuity counters (batch guards asserted at the tail).
+    let multi_seen = 0u64
+    let empty_bundle_seen = 0u64
+    let empty_payload_seen = 0u64
+    let nonascii_seen = 0u64
+    let longname_seen = 0u64
+    let prefix_seen = 0u64
+    let singlechar_seen = 0u64
+    let si = 0u64
+    while si < 13u64 {
+        let s = abf_seed(si)
+        let cur = rng_new(s)
+        // Seed si carries si assets (0..12): seed 0 exercises the empty
+        // bundle, seed 12 the widest generated shape.
+        let n_assets = si % 13u64
+        let b = bundle_new()
+        // Independent oracle side: expected names + payloads recorded BEFORE
+        // the adds, so the round-trip read-back compares against the SOURCE
+        // data, never against the kernel's own view of it.
+        let exp_names = Vec.new<str>()
+        let exp_data = Vec.new<Vec<u8>>()
+        let ai = 0u64
+        while ai < n_assets {
+            let nclass = (si + ai) % 5u64
+            let nm = abf_name(s, ai, nclass)
+            let pclass = (s + ai * 3u64) % 4u64
+            // Force empty payloads on a seeded cadence (non-vacuity), else
+            // seeded lengths in 0..300 (rng_below per the R71 finding).
+            let plen = 0u64
+            if (si + ai) % 7u64 == 0u64 {
+                plen = 0u64
+            } else {
+                let (v, r2) = rng_below(cur, 301u64)
+                cur = r2
+                plen = v
+            }
+            let (pay, r3) = abf_payload(cur, pclass, plen)
+            cur = r3
+            exp_names.push(nm.clone())
+            exp_data.push(pay.clone())
+            // The generator guarantees unique names and stays under capacity,
+            // so every add MUST land; a refusal here is a harness bug and
+            // traps loudly.
+            let ok = bundle_add(mut b, nm.clone(), pay)
+            assert ok
+            if nclass == 0u64 { singlechar_seen = singlechar_seen + 1u64 }
+            if nclass == 1u64 { longname_seen = longname_seen + 1u64 }
+            if nclass == 2u64 { prefix_seen = prefix_seen + 1u64 }
+            if nclass == 3u64 { nonascii_seen = nonascii_seen + 1u64 }
+            if plen == 0u64 { empty_payload_seen = empty_payload_seen + 1u64 }
+            ai = ai + 1u64
+        }
+        assert bundle_entry_count(b) == n_assets
+        let t1 = bundle_pack(b)
+        if n_assets == 0u64 {
+            // Minimal container shape (the example suite's pin, re-observed
+            // under the fuzz umbrella): magic, version, zero lengths, zero
+            // canary.
+            assert t1 == "niubee-bundle 1 0 0 0 0"
+            empty_bundle_seen = empty_bundle_seen + 1u64
+        }
+        // Positive control: every valid pack MUST unpack (fail-open side of
+        // the fidelity contract).
+        let r = bundle_unpack(t1)
+        if r is .Some(bb) {
+            assert bundle_entry_count(bb) == n_assets
+            // Element-wise identity: lanes + both pools byte-for-byte.
+            assert abf_bundle_eq(bb, b)
+            // Canary equality (the kernel's own u64 value, compared directly).
+            assert bundle_checksum(bb) == bundle_checksum(b)
+            // Per-name read-back byte-exact against the independent source.
+            let i = 0u64
+            while i < n_assets {
+                let g = bundle_get(bb, exp_names[i].clone())
+                if g is .Some(gb) {
+                    assert abf_pool_eq(gb, exp_data[i].clone())
+                } else { assert false }
+                i = i + 1u64
+            }
+            // Unknown names still refuse after the round trip.
+            assert bundle_get(bb, "abf-absent-sentinel").is_none()
+            // Repack idempotence: text-stable, and stable a second cycle.
+            let t2 = bundle_pack(bb)
+            assert t2 == t1
+            let r2 = bundle_unpack(t2)
+            if r2 is .Some(bb2) {
+                assert abf_bundle_eq(bb2, bb)
+                assert bundle_pack(bb2) == t1
+            } else { assert false }
+            if n_assets >= 2u64 { multi_seen = multi_seen + 1u64 }
+        } else { assert false }
+        si = si + 1u64
+    }
+    // LOUD non-vacuity batch guards: the generated space actually exercised
+    // every claimed class (seeds 0..12 with class cycling (si+ai) % 5).
+    assert multi_seen >= 5u64
+    assert empty_bundle_seen >= 1u64
+    assert empty_payload_seen >= 3u64
+    assert nonascii_seen >= 2u64
+    assert longname_seen >= 2u64
+    assert prefix_seen >= 2u64
+    assert singlechar_seen >= 2u64
+    let _ = dbg(multi_seen)
+    let _ = dbg(empty_payload_seen)
+}
+
+test "asset bundle prop: checksum determinism and seeded mutation sensitivity" {
+    // Determinism: the same content built twice independently must carry the
+    // same canary AND the same packed text (bundle_checksum is a pure
+    // function of content, :163-189).
+    let b1 = abf_base3()
+    let b2 = abf_base3()
+    assert bundle_entry_count(b1) == 3u64
+    assert bundle_checksum(b1) == bundle_checksum(b2)
+    assert bundle_pack(b1) == bundle_pack(b2)
+    // Seeded sensitivity, 8 seeds x 4 mutation classes. Every class rebuilds
+    // a variant from scratch (the public API only appends) and the canary
+    // MUST CHANGE - observed sensitivity, not an injectivity assumption (the
+    // mod-1e9+7 fold admits theoretical collisions; see header caveat).
+    let flip_seen = 0u64
+    let append_seen = 0u64
+    let remove_seen = 0u64
+    let rename_seen = 0u64
+    let si = 0u64
+    while si < 8u64 {
+        let cur = rng_new(abf_seed(1000u64 + si))
+        let b = abf_base3()
+        let base_chk = bundle_checksum(b)
+        // (a) single-byte payload flip: entry "aa" last byte 3 -> seeded
+        //     different byte; also entry "bb" byte 0 seeded-flipped.
+        let (fx, r2) = rng_below(cur, 256u64)
+        cur = r2
+        let nb0 = if fx == 3u64 { 4u64 } else { fx }
+        let (fy, r3) = rng_below(cur, 256u64)
+        cur = r3
+        let nb1 = if fy == 4u64 { 5u64 } else { fy }
+        let bf = bundle_new()
+        let _f1 = bundle_add(mut bf, "aa", [1u8, 2u8, nb0.to_u8()])
+        let _f2 = bundle_add(mut bf, "bb", [nb1.to_u8(), 5u8])
+        let _f3 = bundle_add(mut bf, "cc", [])
+        assert bundle_checksum(bf) != base_chk
+        flip_seen = flip_seen + 1u64
+        // (b) append: one more entry changes the canary (entries.len folds
+        //     first, :165).
+        let ba = bundle_new()
+        let _a1 = bundle_add(mut ba, "aa", [1u8, 2u8, 3u8])
+        let _a2 = bundle_add(mut ba, "bb", [4u8, 5u8])
+        let _a3 = bundle_add(mut ba, "cc", [])
+        let _a4 = bundle_add(mut ba, "dd", [9u8])
+        assert bundle_checksum(ba) != base_chk
+        append_seen = append_seen + 1u64
+        // (c) removal: dropping the middle entry changes the canary
+        //     (entries.len + lane count fold, :165/:178-187).
+        let br = bundle_new()
+        let _r1 = bundle_add(mut br, "aa", [1u8, 2u8, 3u8])
+        let _r2 = bundle_add(mut br, "cc", [])
+        assert bundle_checksum(br) != base_chk
+        remove_seen = remove_seen + 1u64
+        // (d) rename: "bb" -> "bx" changes the names-pool bytes folded at
+        //     :168-171.
+        let bn = bundle_new()
+        let _n1 = bundle_add(mut bn, "aa", [1u8, 2u8, 3u8])
+        let _n2 = bundle_add(mut bn, "bx", [4u8, 5u8])
+        let _n3 = bundle_add(mut bn, "cc", [])
+        assert bundle_checksum(bn) != base_chk
+        rename_seen = rename_seen + 1u64
+        si = si + 1u64
+    }
+    // LOUD non-vacuity guards: every mutation class fired on every seed.
+    assert flip_seen == 8u64
+    assert append_seen == 8u64
+    assert remove_seen == 8u64
+    assert rename_seen == 8u64
+}
+
+test "asset bundle prop: checksum is order-sensitive and lane-edit sensitive" {
+    // The fold order is FIXED by the kernel (:163-189): entries.len,
+    // names.len, names bytes, blobs.len, blobs bytes, then entry lanes in
+    // index order. These hand-built variants (struct literals over slice
+    // copies - the public API cannot reorder) pin that every ordering axis
+    // flips the canary. Observed behavior; no injectivity assumed.
+    let b = abf_base3()
+    assert bundle_entry_count(b) == 3u64
+    let base_chk = bundle_checksum(b)
+    // (a) reversed entry lanes, pools untouched: lanes fold in index order
+    //     (:178-187), so reversal changes the canary.
+    let rev = Vec.new<BundleEntry>()
+    let n = b.entries.len()
+    let i = n
+    while i > 0u64 {
+        rev.push(b.entries[i - 1u64])
+        i = i - 1u64
+    }
+    let br = AssetBundle { entries: rev, blobs: b.blobs.slice(0u64, b.blobs.len()), names: b.names.slice(0u64, b.names.len()) }
+    assert bundle_checksum(br) != base_chk
+    // (b) two names-pool bytes swapped (positions 0 and 2 of the
+    //     "aa"+"bb"+"cc" pool): pool bytes fold in order (:168-171).
+    let nb2 = Vec.new<u8>()
+    let j = 0u64
+    while j < b.names.len() {
+        if j == 0u64 {
+            nb2.push(b.names[2])
+        } else if j == 2u64 {
+            nb2.push(b.names[0])
+        } else {
+            nb2.push(b.names[j])
+        }
+        j = j + 1u64
+    }
+    let bn = AssetBundle { entries: b.entries.slice(0u64, b.entries.len()), blobs: b.blobs.slice(0u64, b.blobs.len()), names: nb2 }
+    assert bundle_checksum(bn) != base_chk
+    // (c) hand-edited entry checksum lane (+1 on entry 0): the header claims
+    //     (:161-162) that even a hand-edited checksum lane flips the canary
+    //     (the lane itself folds at :185). Observed: it does.
+    let lanes2 = Vec.new<BundleEntry>()
+    let k = 0u64
+    while k < b.entries.len() {
+        let e = b.entries[k]
+        if k == 0u64 {
+            lanes2.push(BundleEntry { name_off: e.name_off, name_len: e.name_len, data_off: e.data_off, data_len: e.data_len, checksum: e.checksum + 1u64 })
+        } else {
+            lanes2.push(e)
+        }
+        k = k + 1u64
+    }
+    let be = AssetBundle { entries: lanes2, blobs: b.blobs.slice(0u64, b.blobs.len()), names: b.names.slice(0u64, b.names.len()) }
+    assert bundle_checksum(be) != base_chk
+    // (d) determinism re-pin: the untouched base still carries its canary
+    //     after all the hand-building above (no aliasing surprises).
+    assert bundle_checksum(b) == base_chk
+}
+
+test "asset bundle prop: duplicate and empty name refusal is element-wise silent" {
+    // Observed contract (asset_bundle.blood:116-136): bundle_add REFUSES a
+    // byte-exact duplicate name and an empty name, returning false BEFORE any
+    // mutation - no replace, no eviction, nothing partial. Detection is
+    // byte-exact against the names pool, hence CASE-SENSITIVE ("Key" vs
+    // "key" are distinct entries - pinned as observed below).
+    let dup_attempts = 0u64
+    let empty_attempts = 0u64
+    let case_pairs = 0u64
+    let si = 0u64
+    while si < 8u64 {
+        let cur = rng_new(abf_seed(2000u64 + si))
+        // Build k unique entries (k = 1..4 seeded). Expected names + payloads
+        // recorded as the independent oracle side for the no-change pins.
+        let k = 1u64 + ((si * 7u64 + 3u64) % 4u64)
+        let b = bundle_new()
+        let exp_names = Vec.new<str>()
+        let exp_data = Vec.new<Vec<u8>>()
+        let ki = 0u64
+        while ki < k {
+            let nm = "dup${si}_${ki}"
+            let (v, r2) = rng_below(cur, 200u64)
+            cur = r2
+            let (pay, r3) = abf_payload(cur, 0u64, v)
+            cur = r3
+            let ok = bundle_add(mut b, nm.clone(), pay.clone())
+            assert ok
+            exp_names.push(nm)
+            exp_data.push(pay)
+            ki = ki + 1u64
+        }
+        let chk_before = bundle_checksum(b)
+        let cnt_before = bundle_entry_count(b)
+        let names_len_before = b.names.len()
+        let blobs_len_before = b.blobs.len()
+        // (a) every existing name re-added with a DIFFERENT payload must
+        //     refuse, and the bundle must be element-wise unchanged.
+        let di = 0u64
+        while di < exp_names.len() {
+            let ok = bundle_add(mut b, exp_names[di].clone(), [250u8, 251u8, 252u8])
+            assert !ok
+            dup_attempts = dup_attempts + 1u64
+            assert bundle_entry_count(b) == cnt_before
+            assert bundle_checksum(b) == chk_before
+            assert b.names.len() == names_len_before
+            assert b.blobs.len() == blobs_len_before
+            // The surviving payload is still the ORIGINAL byte-exact (no
+            // replace): compare against the independent source record.
+            let g = bundle_get(b, exp_names[di].clone())
+            if g is .Some(gb) {
+                assert abf_pool_eq(gb, exp_data[di].clone())
+            } else { assert false }
+            di = di + 1u64
+        }
+        // (b) empty name refuses, element-wise silent (:121).
+        let ok = bundle_add(mut b, "", [9u8])
+        assert !ok
+        empty_attempts = empty_attempts + 1u64
+        assert bundle_entry_count(b) == cnt_before
+        assert bundle_checksum(b) == chk_before
+        // (c) case sensitivity: "DUP${si}_0" (uppercase D) is a DISTINCT
+        //     byte sequence from the stored lowercase name, so it LANDS.
+        let upper = "DUP${si}_0"
+        let ok2 = bundle_add(mut b, upper, [77u8])
+        assert ok2
+        case_pairs = case_pairs + 1u64
+        assert bundle_entry_count(b) == cnt_before + 1u64
+        let gu = bundle_get(b, upper)
+        if gu is .Some(ub) { assert ub.len() == 1u64 && ub[0] == 77u8 } else { assert false }
+        let gl = bundle_get(b, exp_names[0].clone())
+        if gl is .Some(lb) { assert abf_pool_eq(lb, exp_data[0].clone()) } else { assert false }
+        // (d) same-name SAME-payload duplicate still refuses (the dup check
+        //     is name-only, :124-136).
+        let ok3 = bundle_add(mut b, exp_names[0].clone(), [77u8])
+        assert !ok3
+        dup_attempts = dup_attempts + 1u64
+        assert bundle_entry_count(b) == cnt_before + 1u64
+        // The post-refusal bundle still round-trips cleanly.
+        let r = bundle_unpack(bundle_pack(b))
+        if r is .Some(rb) {
+            assert bundle_entry_count(rb) == cnt_before + 1u64
+        } else { assert false }
+        si = si + 1u64
+    }
+    // LOUD non-vacuity guards: duplicates and empty names were actually hit.
+    assert dup_attempts >= 8u64
+    assert empty_attempts >= 8u64
+    assert case_pairs >= 8u64
+}
+
+test "asset bundle prop: seeded malformed unpack refuses fail-closed with positive controls" {
+    // Base bundle: "aa"/[1,2,3], "bb"/[4,5]. Token layout (21 tokens):
+    // 0 magic, 1 version, 2 N=2, 3 M=4, 4 L=5, 5 C, 6..15 entry lanes
+    // (two entries x 5), 16..19 name bytes (97 97 98 98), 20 blob word.
+    let b = bundle_new()
+    let _ok1 = bundle_add(mut b, "aa", [1u8, 2u8, 3u8])
+    let _ok2 = bundle_add(mut b, "bb", [4u8, 5u8])
+    let text = bundle_pack(b)
+    let toks = text.split(" ")
+    let tl = toks.len()
+    assert tl == 21u64
+    // Class counters for the loud batch guards at the tail.
+    let c_empty = 0u64
+    let c_garbage = 0u64
+    let c_magic = 0u64
+    let c_version = 0u64
+    let c_decimal = 0u64
+    let c_trunc = 0u64
+    let c_del = 0u64
+    let c_ins = 0u64
+    let c_range = 0u64
+    let c_chk = 0u64
+    let c_frame = 0u64
+    let c_hand = 0u64
+    let c_pos = 0u64
+    // FAIL-CLOSED PROBE: the only acceptable outcome for a malformed form is
+    // Option.None exactly (asset_bundle.blood:37-42, "every failure returns
+    // None, nothing partial"). A .Some escaping ANY form below traps loudly.
+    // (Inline shape repeated per form - helpers may not assert.)
+    //
+    // -- Fixed forms ------------------------------------------------------
+    // Empty string refuses.
+    let r = bundle_unpack("")
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_empty = c_empty + 1u64
+    // Garbage: too few tokens, and a six-token wrong-magic frame.
+    let r = bundle_unpack("not a bundle")
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_garbage = c_garbage + 1u64
+    let r = bundle_unpack("a b c d e f")
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_garbage = c_garbage + 1u64
+    // Wrong magic (case-differing lookalike).
+    let r = bundle_unpack(abf_tamper(text, 0u64, "niubee-Bundle"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_magic = c_magic + 1u64
+    // Wrong version markers: 2, 0, and a u64-overflowing digit run (the
+    // parse overflow path at :112 catches to None).
+    let r = bundle_unpack(abf_tamper(text, 1u64, "2"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_version = c_version + 1u64
+    let r = bundle_unpack(abf_tamper(text, 1u64, "0"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_version = c_version + 1u64
+    let r = bundle_unpack(abf_tamper(text, 1u64, "99999999999999999999999999999"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_version = c_version + 1u64
+    // Structurally-valid-but-wrong-type fields: the token stream is decimal-
+    // only, so the wrong-type space is malformed/overflowing decimals. Each
+    // form must die in bundle_token (:110-114).
+    let r = bundle_unpack(abf_tamper(text, 2u64, "x"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_decimal = c_decimal + 1u64
+    let r = bundle_unpack(abf_tamper(text, 2u64, "-1"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_decimal = c_decimal + 1u64
+    let r = bundle_unpack(abf_tamper(text, 2u64, "1.5"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_decimal = c_decimal + 1u64
+    let r = bundle_unpack(abf_tamper(text, 2u64, "+3"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_decimal = c_decimal + 1u64
+    let r = bundle_unpack(abf_tamper(text, 2u64, "1e3"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_decimal = c_decimal + 1u64
+    // Frame/count lies: N=65 trips the capacity guard :260 FIRST; N=3 and
+    // M=5 break the exact token count :267; L=6 keeps the token count but
+    // lies about the pool length, so the rebuilt canary mismatches :334.
+    let r = bundle_unpack(abf_tamper(text, 2u64, "65"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_frame = c_frame + 1u64
+    let r = bundle_unpack(abf_tamper(text, 2u64, "3"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_frame = c_frame + 1u64
+    let r = bundle_unpack(abf_tamper(text, 3u64, "5"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_frame = c_frame + 1u64
+    let r = bundle_unpack(abf_tamper(text, 4u64, "6"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_frame = c_frame + 1u64
+    // Range lies: name_off beyond the names pool (:312), data_off beyond the
+    // blobs pool (:313), name byte > 255 (:275).
+    let r = bundle_unpack(abf_tamper(text, 6u64, "99"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_range = c_range + 1u64
+    let r = bundle_unpack(abf_tamper(text, 8u64, "999"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_range = c_range + 1u64
+    let r = bundle_unpack(abf_tamper(text, 16u64, "256"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_range = c_range + 1u64
+    // Checksum lies: per-entry lane (:330) and bundle canary (:334).
+    let r = bundle_unpack(abf_tamper(text, 10u64, "999999"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_chk = c_chk + 1u64
+    let r = bundle_unpack(abf_tamper(text, 5u64, "123456789"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_chk = c_chk + 1u64
+    // Blob word zeroed: payload bytes corrupt -> per-entry checksum :330
+    // refuses (the R64 observation, re-pinned).
+    let r = bundle_unpack(abf_tamper(text, 20u64, "0"))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_chk = c_chk + 1u64
+    // Hand-built structurally-valid-but-invalid bundles (pack succeeds - the
+    // refusal lives on the unpack side): duplicate name lanes (:322), empty
+    // name lane (:311), stale name_off (:312), stale data_off (:313).
+    let names2 = Vec.new<u8>()
+    names2.push(97u8)
+    names2.push(98u8)
+    let blobs2 = Vec.new<u8>()
+    blobs2.push(1u8)
+    blobs2.push(2u8)
+    let ents2 = Vec.new<BundleEntry>()
+    ents2.push(BundleEntry { name_off: 0u64, name_len: 1u64, data_off: 0u64, data_len: 1u64, checksum: 32u64 })
+    ents2.push(BundleEntry { name_off: 0u64, name_len: 1u64, data_off: 1u64, data_len: 1u64, checksum: 33u64 })
+    let bd = AssetBundle { entries: ents2, blobs: blobs2, names: names2 }
+    let r = bundle_unpack(bundle_pack(bd))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_hand = c_hand + 1u64
+    let ents3 = Vec.new<BundleEntry>()
+    ents3.push(BundleEntry { name_off: 0u64, name_len: 0u64, data_off: 0u64, data_len: 0u64, checksum: 0u64 })
+    let be = AssetBundle { entries: ents3, blobs: Vec.new<u8>(), names: Vec.new<u8>() }
+    let r = bundle_unpack(bundle_pack(be))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_hand = c_hand + 1u64
+    let names4 = Vec.new<u8>()
+    names4.push(97u8)
+    let blobs4 = Vec.new<u8>()
+    blobs4.push(1u8)
+    let ents4 = Vec.new<BundleEntry>()
+    ents4.push(BundleEntry { name_off: 50u64, name_len: 1u64, data_off: 0u64, data_len: 1u64, checksum: 32u64 })
+    let bs = AssetBundle { entries: ents4, blobs: blobs4, names: names4 }
+    let r = bundle_unpack(bundle_pack(bs))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_hand = c_hand + 1u64
+    // Fresh pools for the stale-data_off twin (the pools above moved into bs).
+    let names5 = Vec.new<u8>()
+    names5.push(97u8)
+    let blobs5 = Vec.new<u8>()
+    blobs5.push(1u8)
+    let ents5 = Vec.new<BundleEntry>()
+    ents5.push(BundleEntry { name_off: 0u64, name_len: 1u64, data_off: 50u64, data_len: 1u64, checksum: 32u64 })
+    let ds = AssetBundle { entries: ents5, blobs: blobs5, names: names5 }
+    let r = bundle_unpack(bundle_pack(ds))
+    if r is .Some(_) { assert false }
+    assert r.is_none()
+    c_hand = c_hand + 1u64
+    //
+    // -- Seeded token-stream mutations (8 seeds x 12 truncations + 12
+    //    deletions + 12 insertions + 8 decimal tamplers) -------------------
+    let mi = 0u64
+    while mi < 8u64 {
+        let cur = rng_new(abf_seed(3000u64 + mi))
+        // Truncations at seeded lengths in [0, tl): strictly shorter frames
+        // ALWAYS refuse (the R64 observation, re-pinned under new seeds).
+        let ti = 0u64
+        while ti < 12u64 {
+            let (ft, r2) = rng_below(cur, tl)
+            cur = r2
+            let mtext = abf_trunc(text, ft)
+            assert mtext != text
+            let r = bundle_unpack(mtext)
+            if r is .Some(_) { assert false }
+            assert r.is_none()
+            c_trunc = c_trunc + 1u64
+            ti = ti + 1u64
+        }
+        // Deletions at seeded indices: the frame count breaks, always refuse.
+        let di = 0u64
+        while di < 12u64 {
+            let (fd, r2) = rng_below(cur, tl)
+            cur = r2
+            let mtext = abf_del_token(text, fd)
+            assert mtext != text
+            let r = bundle_unpack(mtext)
+            if r is .Some(_) { assert false }
+            assert r.is_none()
+            c_del = c_del + 1u64
+            di = di + 1u64
+        }
+        // Insertions at seeded positions (including the end): the extra token
+        // breaks the exact count :267, always refuse.
+        let ii = 0u64
+        while ii < 12u64 {
+            let (fi, r2) = rng_below(cur, tl + 1u64)
+            cur = r2
+            let mtext = abf_ins_token(text, fi, "7")
+            assert mtext != text
+            let r = bundle_unpack(mtext)
+            if r is .Some(_) { assert false }
+            assert r.is_none()
+            c_ins = c_ins + 1u64
+            ii = ii + 1u64
+        }
+        // Decimal tamplers on random header/lane tokens: malformed or
+        // value-breaking decimals refuse (wrong-type fields in a decimal-only
+        // stream).
+        let qi = 0u64
+        while qi < 8u64 {
+            let (fq, r2) = rng_below(cur, tl)
+            cur = r2
+            let bad = if fq % 2u64 == 0u64 { "x".clone() } else { "-7".clone() }
+            let mtext = abf_tamper(text, fq, bad)
+            assert mtext != text
+            let r = bundle_unpack(mtext)
+            if r is .Some(_) { assert false }
+            assert r.is_none()
+            c_decimal = c_decimal + 1u64
+            qi = qi + 1u64
+        }
+        mi = mi + 1u64
+    }
+    // Positive controls: the untampered text unpacks, and every seeded valid
+    // pack from the fidelity generator unpacks too (fail-OPEN side pinned).
+    let r = bundle_unpack(text)
+    if r is .Some(rb) {
+        assert bundle_entry_count(rb) == 2u64
+        assert abf_bundle_eq(rb, b)
+    } else { assert false }
+    c_pos = c_pos + 1u64
+    let pc = bundle_new()
+    let _p1 = bundle_add(mut pc, "pos/ctrl", [0u8, 255u8, 128u8])
+    let _p2 = bundle_add(mut pc, "z", [])
+    let rp = bundle_unpack(bundle_pack(pc))
+    if rp is .Some(pb) {
+        assert bundle_entry_count(pb) == 2u64
+    } else { assert false }
+    c_pos = c_pos + 1u64
+    // LOUD batch guards: every malformed class fired, and the seeded mutation
+    // batches ran at full size.
+    assert c_empty >= 1u64
+    assert c_garbage >= 2u64
+    assert c_magic >= 1u64
+    assert c_version >= 3u64
+    assert c_decimal >= 13u64
+    assert c_trunc == 96u64
+    assert c_del == 96u64
+    assert c_ins == 96u64
+    assert c_range >= 3u64
+    assert c_chk >= 3u64
+    assert c_frame >= 4u64
+    assert c_hand >= 4u64
+    assert c_pos >= 2u64
+    let _ = dbg(c_trunc)
+    let _ = dbg(c_del)
+    let _ = dbg(c_ins)
+}
+
+test "asset bundle prop: capacity boundary 64 accepts / 65 refuses on add and unpack" {
+    // Add side (asset_bundle.blood:122): the 64th add lands, the 65th
+    // refuses with zero mutation; the full bundle round-trips at capacity.
+    let b = bundle_new()
+    let cur = rng_new(abf_seed(4000u64))
+    let exp_data = Vec.new<Vec<u8>>()
+    let i = 0u64
+    while i < BUNDLE_MAX_ENTRIES {
+        let nm = "e${i}"
+        let (v, r2) = rng_below(cur, 301u64)
+        cur = r2
+        let (pay, r3) = abf_payload(cur, (i % 4u64), v)
+        cur = r3
+        exp_data.push(pay.clone())
+        let ok = bundle_add(mut b, nm, pay)
+        assert ok
+        i = i + 1u64
+    }
+    assert bundle_entry_count(b) == BUNDLE_MAX_ENTRIES
+    // The 65th add refuses (capacity guard :122) and changes nothing.
+    let chk_full = bundle_checksum(b)
+    let ok = bundle_add(mut b, "e64", [255u8])
+    assert !ok
+    assert bundle_entry_count(b) == BUNDLE_MAX_ENTRIES
+    assert bundle_checksum(b) == chk_full
+    // The full 64-entry bundle packs and round-trips at capacity.
+    let t = bundle_pack(b)
+    let r = bundle_unpack(t)
+    if r is .Some(bb) {
+        assert bundle_entry_count(bb) == BUNDLE_MAX_ENTRIES
+        assert abf_bundle_eq(bb, b)
+        assert bundle_checksum(bb) == bundle_checksum(b)
+        // Spot-check first / middle / last payloads byte-exact.
+        let g0 = bundle_get(bb, "e0")
+        if g0 is .Some(gb) { assert abf_pool_eq(gb, exp_data[0].clone()) } else { assert false }
+        let gm = bundle_get(bb, "e32")
+        if gm is .Some(mb) { assert abf_pool_eq(mb, exp_data[32].clone()) } else { assert false }
+        let gl = bundle_get(bb, "e63")
+        if gl is .Some(lb) { assert abf_pool_eq(lb, exp_data[63].clone()) } else { assert false }
+    } else { assert false }
+    // Unpack side, FRAME-CONSISTENT boundary documents: the 65-entry twin
+    // declares N=65 with matching lanes/pools, so the token-count check :267
+    // cannot be the refuser - the capacity guard :260 must fire alone. The
+    // 64-entry twin proves the construction itself is valid (positive
+    // control), pinning the boundary exactly.
+    let b64 = abf_cap_bundle(BUNDLE_MAX_ENTRIES)
+    let t64 = bundle_pack(b64)
+    let tk64 = t64.split(" ")
+    assert tk64[2] == "64"
+    let r64 = bundle_unpack(t64)
+    if r64 is .Some(cb) {
+        assert bundle_entry_count(cb) == BUNDLE_MAX_ENTRIES
+        assert bundle_checksum(cb) == bundle_checksum(b64)
+    } else { assert false }
+    let b65 = abf_cap_bundle(BUNDLE_MAX_ENTRIES + 1u64)
+    let t65 = bundle_pack(b65)
+    let tk65 = t65.split(" ")
+    assert tk65[2] == "65"
+    let r65 = bundle_unpack(t65)
+    if r65 is .Some(_) { assert false }
+    assert r65.is_none()
+    // No max-SIZE constant exists in the kernel (only :44 entry cap): the
+    // pool guards :264-265 scale with the token budget. Observed: a 1024-byte
+    // payload round-trips byte-exact.
+    let big = bundle_new()
+    let bcur = rng_new(abf_seed(4001u64))
+    let (bp, _br) = abf_payload(bcur, 0u64, 1024u64)
+    let okb = bundle_add(mut big, "big/payload", bp.clone())
+    assert okb
+    let rb = bundle_unpack(bundle_pack(big))
+    if rb is .Some(bb2) {
+        let g = bundle_get(bb2, "big/payload")
+        if g is .Some(gb) { assert abf_pool_eq(gb, bp) } else { assert false }
+    } else { assert false }
+}

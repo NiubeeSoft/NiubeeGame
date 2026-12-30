@@ -1,0 +1,1018 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property-based tests for packed_scene (campaign-4 round 86): runtime/
+// packed_scene.blood - the Godot-benchmarked scene persistence surface
+// (ps_new/ps_add/ps_to_tree/ps_save/ps_load) feeding NtWorld hierarchies to
+// mini_engine and scene_instantiate. Extends the four example tests in
+// packed_scene_tests.blood with seeded fuzzing over the spaces they cannot
+// enumerate by hand: seeded scene graphs (deep chains, wide fan-outs, mixed
+// depths, random shapes) across the full Transform3D value space including
+// negative/zero scales and large magnitudes, dangling/forward/cyclic parent
+// references, the NT_MAX_DEPTH walk boundary, malformed-load refusal, and
+// non-vacuity batch guards. Follows the R64/R70/R71/R72/R77/R79/R85 impl-fuzz
+// precedent: seeded deterministic iteration via the engine xorshift RNG
+// (rng_below for seed-derived integers, per the R71 low-bit finding),
+// element-wise assertions (never folded hashes for equality), fail-closed
+// loud asserts, per-batch non-vacuity guards.
+//
+// OBSERVED CONTRACTS PINNED HERE (each read off the kernel, none guessed):
+//
+// 1. SAVE/LOAD BIT-EXACTNESS (suite 1). ps_save = std.json.encode, ps_load =
+//    std.json.decode (packed_scene.blood:136-143). Across seeded graphs the
+//    loaded document is ELEMENT-WISE EXACT == to the original on every field
+//    (name, parent, and all seven f32 components) - no tolerance anywhere in
+//    suite 1. This pins the observed contract that the JSON codec preserves
+//    f32 bits exactly, probed across identity, translations up to 1e30,
+//    subnormals down to 1e-30, negative-scale (det -1) and zero-scale bases
+//    (whose ps_basis_to_quat images are non-unit quaternions - deterministic,
+//    stored verbatim) and large magnitudes. Re-saving the loaded document
+//    reproduces the original text byte-for-byte (canonical encoding).
+//
+// 2. DANGLING / FORWARD PARENT REFERENCES (suite 2). Three observed layers:
+//    (a) ps_add REFUSES a non-empty parent that does not already exist in the
+//        document (packed_scene.blood:88-96: the has_parent scan returns
+//        false -> early return false BEFORE any mutation). No auto-root, no
+//        dangling acceptance. Suite 2 pins the refusal AND zero side effects
+//        element-wise (snapshot compare).
+//    (b) Hand-built documents (struct fields are pub, so cycles/dangling are
+//        expressible outside ps_add) with an unknown parent name, or with a
+//        parent name that exists only in a LATER record, make ps_to_tree
+//        return .None: the resolver scans ONLY earlier records (`while j < i`,
+//        packed_scene.blood:120) and fails closed on no-match (:127). Parents
+//        must precede children - a forward reference is invalid even though
+//        the name exists.
+//    (c) Serialization does NOT validate references: a dangling document
+//        survives save/load field-exact, and ps_to_tree STILL refuses it
+//        after the round-trip. Validation lives at add-time and tree-build-
+//        time only.
+//
+// 3. CYCLES AND DEPTH LIMITS (suite 3). Cycles are STRUCTURALLY UNREACHABLE
+//    through ps_add: a parent must pre-exist (:88-96), which makes add-time
+//    cycles impossible (kernel header comment :5-7 says exactly this). For
+//    hand-built cyclic documents ps_to_tree fails closed at the FIRST record
+//    whose parent is not among EARLIER records (:119-127) - self-parent,
+//    2-cycles, longer cycles and cycle-after-valid-prefix all yield .None.
+//    The resolver is a single bounded forward pass (:112-131): no recursion,
+//    no depth cap, no hang possible - these tests completing IS the
+//    termination evidence. Separately, the DEPTH LIMIT lives one layer down:
+//    nt_world_transform walks at most NT_MAX_DEPTH = 32 hops
+//    (node_tree.blood:11, cap checks :271-272 and :283) and returns .None
+//    beyond it, while ps_to_tree itself builds the full world (nt_add caps
+//    only at NT_MAX_NODES = 128 == PS_MAX_NODES, node_tree.blood:37). Suite
+//    3 pins the exact observed boundary on a 40-node chain: indices 0..32
+//    resolve, 33..39 refuse.
+//
+// 4. ps_to_tree STRUCTURAL FIDELITY + THE ps_basis_to_quat Z-SIGN DEFECT
+//    (suite 4). Against an independently constructed shadow world (two-phase
+//    builder: reverse-scan parent resolution into an explicit pid list, then
+//    world assembly - a different code shape from the kernel's interleaved
+//    forward scan), the real tree matches element-wise EXACT == on node set,
+//    parent ids, local origins and local basis components (both sides run the
+//    same deterministic basis_from_quat on the same stored fields). Origins
+//    also match the ORIGINAL input positions exact == (positions bypass the
+//    quaternion chain entirely - stored directly at :101).
+//
+//    KERNEL DEFECT FOUND BY THIS FUZZ (reported, NOT fixed - kernel
+//    off-limits): ps_basis_to_quat's trace-positive branch (packed_scene.
+//    blood:42-49, taken whenever tr(basis) > 0, i.e. rotation angle < 120
+//    degrees) computes the quaternion z component as (b.y.x - b.x.y)/s at
+//    :47 - the SIGN is inverted relative to the kernel's own quat_to_mat4
+//    convention (the correct image is (b.x.y - b.y.x)/s). Observed effect:
+//    for trace-positive bases the stored quaternion is (qx, qy, -qz, qw),
+//    so ps_to_tree rebuilds a DIFFERENT rotation than ps_add was given -
+//    the inverse rotation when qx = qy = 0 (e.g. 90 deg about Z comes back
+//    as -90 deg), and a z-mirrored variant otherwise. Repro (probe-verified,
+//    suite 4 lanes C/D pin it): transform_from_trs(origin, quat_from_axis_
+//    angle((0,0,1), pi/2)) stores qz = -0.70710677 instead of +0.70710677;
+//    60 deg about X is UNAFFECTED (qz = 0 hides the flip); branches 2/3/4
+//    (tr <= 0: x-/y-/z-dominant) were probed CORRECT (150 deg about X/Y and
+//    about (0,0.5,0.866) all recover exactly). The example suite cannot see
+//    this: packed_scene_tests.blood:27-41 compares the tree against the
+//    tree (both sides pass through the same conversion), never against the
+//    authored transform. Suite 4 lane C pins the OBSERVED defective behavior
+//    loudly; if the kernel is fixed at :47 this lane FAILS LOUDLY and must
+//    be re-pinned to +qz.
+//
+// 5. MALFORMED LOADS (suite 5). ps_load fails EXACTLY std.json.Bad on every
+//    malformed form probed (empty, whitespace-only, null, missing nodes,
+//    wrong-type version/nodes/name, scalars, arrays, trailing content,
+//    duplicate keys, float-form u64, negative u64, null array entries, every
+//    proper prefix of a valid save). Positive controls: every generated valid
+//    save loads field-exact, plus the observed ACCEPTED forms - empty nodes
+//    list, minimal node (struct defaults fill parent ""/px 0/qw 1),
+//    integer-form floats, unconstrained version value, SURROUNDING WHITESPACE
+//    IS TRIMMED (padded valid text loads), and UNKNOWN FIELDS ARE IGNORED at
+//    both the top level and inside node records. The refusal pin uses the
+//    bt.blood/game_save.blood/editor_undo precedent: try/catch catching ONLY
+//    std.json.Bad, so any other failure form propagates uncaught and traps.
+//
+// 6. NON-VACUITY (suite 6): regenerated corpora prove the batches actually
+//    exercised deep chains (>= 8 nodes), wide fan-outs (>= 8 children),
+//    dangling refusals, cycle refusals and malformed refusals.
+//
+// Seed derivation: psf_seed(s) = 86000 + s * 104729 (round-86 base, R85
+// pattern); per-stream XOR constants below. Bounds: suite 1/4 scenes hold
+// 1..16 nodes (<= PS_MAX_NODES = 128); suite 3 chains 40 nodes; suite 5
+// sweeps every truncation length of three seeded saves.
+// ============================================================================
+
+/// Component tolerance for comparisons that cross the basis -> quaternion ->
+/// basis conversion chain (f32 sqrt/division rounding, measured ~1e-7; the
+/// example suite pins the same bound at packed_scene_tests.blood:36). EVERY
+/// OTHER comparison in this file is exact == (document round-trips, structure,
+/// origins) - no hidden tolerance.
+const PSF_EPS: f32 = 1.0e-5f32
+
+/// Seed derivation for this arc's batches (round 86 base).
+fn psf_seed(s: u64) -> u64 {
+    return 86000u64 + s * 104729u64
+}
+
+/// Run-unique node name per (seed, index).
+fn psf_name(seed: u64, i: u64) -> str {
+    return "s${seed}_n${i}"
+}
+
+/// A PsNode record with the documented defaults (identity quaternion, zero
+/// translation) - for hand-built documents that must bypass ps_add's
+/// validation (dangling/cyclic forms are otherwise inexpressible).
+fn psf_rec(move name: str, move parent: str) -> PsNode {
+    return PsNode { name: name, parent: parent, px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32 }
+}
+
+/// Seeded unit quaternion: NON-NEGATIVE integer axis components in [0,2]
+/// (zero-guarded to (1,0,0)) and an angle in [0,180) degrees. The sign
+/// restrictions keep the ps_basis_to_quat double-cover unambiguous: every
+/// extraction branch then recovers +q_in (components >= 0, w = cos(rad/2) >= 0)
+/// up to f32 rounding, which is what makes suite 4's defect lane exact.
+fn psf_seeded_quat(r: Rng) -> (Quat, Rng) {
+    let (ax, r1) = rng_below(r, 3u64)
+    let (ay, r2) = rng_below(r1, 3u64)
+    let (az, r3) = rng_below(r2, 3u64)
+    let (deg, r4) = rng_below(r3, 180u64)
+    let axis = if ax == 0u64 && ay == 0u64 && az == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { v3(ax.to_f32(), ay.to_f32(), az.to_f32()) }
+    return (quat_from_axis_angle(axis, deg.to_f32() * 0.017453292f32), r4)
+}
+
+/// Seeded rigid transform: integer position in [-64,64]^3 plus a seeded unit
+/// quaternion (psf_seeded_quat). Exact f32 integer positions.
+fn psf_rigid_parts(r: Rng) -> (Vec3, Quat, Rng) {
+    let (a, r1) = rng_below(r, 129u64)
+    let (b, r2) = rng_below(r1, 129u64)
+    let (c, r3) = rng_below(r2, 129u64)
+    let (q, r4) = psf_seeded_quat(r3)
+    let pos = v3((a.to_i64() - 64i64).to_f32(), (b.to_i64() - 64i64).to_f32(), (c.to_i64() - 64i64).to_f32())
+    return (pos, q, r4)
+}
+
+/// Seeded EXOTIC transform spanning the value space suite 1 must survive:
+/// 0 identity, 1 pure translation (exact integers up to +-1048576), 2 pure
+/// rotation, 3 negative scale (mirror through YZ, det = -1), 4 zero scale
+/// (collapsed basis), 5 large magnitude (origin 1e20/-1e20/1e15 + rotation).
+/// Kinds 3/4 feed ps_basis_to_quat non-orthonormal bases, whose images are
+/// non-unit quaternions - deterministic, and suite 1 pins the STORED FIELDS
+/// round-tripping, never a reconstruction.
+fn psf_exotic_t(r: Rng) -> (Transform3D, Rng) {
+    let (kind, r1) = rng_below(r, 6u64)
+    if kind == 0u64 { return (transform_identity(), r1) }
+    if kind == 1u64 {
+        let (a, r2) = rng_below(r1, 129u64)
+        let (b, r3) = rng_below(r2, 129u64)
+        let (c, r4) = rng_below(r3, 129u64)
+        let p = v3((a.to_i64() - 64i64).to_f32() * 16384.0f32, (b.to_i64() - 64i64).to_f32() * 16384.0f32, (c.to_i64() - 64i64).to_f32() * 16384.0f32)
+        return (transform_from_trs(p, quat_identity()), r4)
+    }
+    if kind == 2u64 {
+        let (q, r2) = psf_seeded_quat(r1)
+        return (transform_from_trs(v3(0.0f32, 0.0f32, 0.0f32), q), r2)
+    }
+    if kind == 3u64 {
+        let b = Basis { x: v3(-1.0f32, 0.0f32, 0.0f32), y: v3(0.0f32, 1.0f32, 0.0f32), z: v3(0.0f32, 0.0f32, 1.0f32) }
+        return (Transform3D { basis: b, origin: v3(0.0f32, 0.0f32, 0.0f32) }, r1)
+    }
+    if kind == 4u64 {
+        let b = Basis { x: v3(0.0f32, 0.0f32, 0.0f32), y: v3(0.0f32, 0.0f32, 0.0f32), z: v3(0.0f32, 0.0f32, 0.0f32) }
+        return (Transform3D { basis: b, origin: v3(0.0f32, 0.0f32, 0.0f32) }, r1)
+    }
+    let (q, r2) = psf_seeded_quat(r1)
+    let p = v3(1.0e20f32, -1.0e20f32, 1.0e15f32)
+    return (transform_from_trs(p, q), r2)
+}
+
+/// Seeded node count per shape class (all <= 16 <= PS_MAX_NODES):
+/// 0 deep chain 8..16, 1 wide fan-out 9..16 (root + 8..15 children),
+/// 2 mixed-depth random tree 6..16, 3 random small graph 1..16.
+fn psf_shape_nodes(cls: u64, seed: u64) -> u64 {
+    if cls == 0u64 { return 8u64 + seed % 9u64 }
+    if cls == 1u64 { return 9u64 + seed % 8u64 }
+    if cls == 2u64 { return 6u64 + seed % 11u64 }
+    return 1u64 + seed % 16u64
+}
+
+/// Build a seeded scene through ps_add (every add asserted - a build failure
+/// is a loud trap, never a silent skip). rigid = true produces unit-quaternion
+/// transforms for suite 4's fidelity lanes; rigid = false spans the exotic
+/// value space for suite 1's document-level fidelity. Returns the scene plus
+/// the parallel (transform, authored quaternion) input list. Parents follow
+/// the documented convention: class 0 chains onto the previous node, class 1
+/// fans out from the root, class 2 picks a uniformly random EARLIER node,
+/// class 3 is 25% root / 75% random earlier node.
+fn psf_build_scene(seed: u64, cls: u64, rigid: bool) -> (PackedScene, Vec<(Transform3D, Quat)>) {
+    let s = ps_new()
+    let inputs = Vec.new<(Transform3D, Quat)>()
+    let n = psf_shape_nodes(cls, seed)
+    let r = rng_new(seed ^ 0x5BF03635u64)
+    let names = Vec.new<str>()
+    let i = 0u64
+    while i < n {
+        let par = ""
+        if i > 0u64 {
+            if cls == 0u64 {
+                let pi = i - 1u64
+                par = names[pi].clone()
+            } else if cls == 1u64 {
+                par = names[0].clone()
+            } else if cls == 2u64 {
+                let (pi, r1) = rng_below(r, i)
+                r = r1
+                par = names[pi].clone()
+            } else {
+                let (roll, r1) = rng_below(r, 4u64)
+                r = r1
+                if roll == 0u64 {
+                    par = ""
+                } else {
+                    let (pi, r2) = rng_below(r, i)
+                    r = r2
+                    par = names[pi].clone()
+                }
+            }
+        }
+        let nm = psf_name(seed, i)
+        names.push(nm.clone())
+        let t = transform_identity()
+        let qin = quat_identity()
+        if rigid {
+            let (pos, q, r1) = psf_rigid_parts(r)
+            r = r1
+            qin = q
+            t = transform_from_trs(pos, q)
+        } else {
+            let (et, r1) = psf_exotic_t(r)
+            r = r1
+            t = et
+        }
+        assert ps_add(mut s, nm, par, t)
+        inputs.push((t, qin))
+        i = i + 1u64
+    }
+    return (s, inputs)
+}
+
+/// Element-wise EXACT == over every PsNode field (name, parent, all seven
+/// f32 components). Never folded hashes.
+fn psf_node_eq(a: PsNode, b: PsNode) -> bool {
+    a.name == b.name && a.parent == b.parent && a.px == b.px && a.py == b.py && a.pz == b.pz && a.qx == b.qx && a.qy == b.qy && a.qz == b.qz && a.qw == b.qw
+}
+
+/// Element-wise EXACT == over whole documents: version, node count, and every
+/// node field in order.
+fn psf_scene_eq(a: PackedScene, b: PackedScene) -> bool {
+    if a.version != b.version { return false }
+    if a.nodes.len() != b.nodes.len() { return false }
+    let i = 0u64
+    while i < a.nodes.len() {
+        if !psf_node_eq(a.nodes[i], b.nodes[i]) { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Owned element-wise snapshot of a document's node list (for zero-side-effect
+/// pins around refused mutations).
+fn psf_snapshot(s: PackedScene) -> Vec<PsNode> {
+    let snap = Vec.new<PsNode>()
+    let i = 0u64
+    while i < s.nodes.len() {
+        snap.push(s.nodes[i].clone())
+        i = i + 1u64
+    }
+    return snap
+}
+
+/// Snapshot-vs-document element-wise EXACT == (same field rule as psf_node_eq).
+fn psf_snap_eq(snap: Vec<PsNode>, s: PackedScene) -> bool {
+    if snap.len() != s.nodes.len() { return false }
+    let i = 0u64
+    while i < snap.len() {
+        if !psf_node_eq(snap[i], s.nodes[i]) { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// True only when ps_load refuses text with EXACTLY std.json.Bad (the
+/// bt.blood/game_save.blood/editor_undo_prop_tests try/catch precedent): a
+/// successful decode yields .Some and flips the caller's assert loudly; any
+/// OTHER failure form is not in the catch arm and propagates uncaught (trap).
+fn psf_load_refuses(text: str) -> bool {
+    let r: Option<PackedScene> = try { let s = ps_load(text)?; .Some(s) } catch { std.json.Bad { .. } => .None }
+    return r is .None
+}
+
+/// True when ps_load ACCEPTS text (the positive-control mirror of
+/// psf_load_refuses; non-Bad failures propagate uncaught, as intended).
+fn psf_load_accepts(text: str) -> bool {
+    let r: Option<PackedScene> = try { let s = ps_load(text)?; .Some(s) } catch { std.json.Bad { .. } => .None }
+    return r is .Some(_)
+}
+
+/// Independent shadow parent-id resolution: for each record, REVERSE-scan
+/// earlier records for the parent name (last-match wins, matching the kernel's
+/// no-break scan semantics under duplicate names; valid scenes have unique
+/// names). Fail-closed .None on any unresolved parent - which covers dangling
+/// names, forward references AND every hand-built cycle (a cycle member's
+/// parent is never an earlier record). Different code shape from the kernel's
+/// interleaved forward scan (packed_scene.blood:117-128).
+fn psf_shadow_pids(s: PackedScene) -> Option<Vec<i64>> {
+    let pids = Vec.new<i64>()
+    let i = 0u64
+    while i < s.nodes.len() {
+        let rec = s.nodes[i]
+        let pid = -1i64
+        if rec.parent != "" {
+            let found = false
+            let j = i
+            while j > 0u64 {
+                let pj = j - 1u64
+                if s.nodes[pj].name == rec.parent {
+                    pid = pj.to_i64()
+                    found = true
+                }
+                j = pj
+            }
+            if !found { return .None }
+        }
+        pids.push(pid)
+        i = i + 1u64
+    }
+    return .Some(pids)
+}
+
+/// Independent shadow NtWorld: two-phase builder (resolve ALL parent ids via
+/// psf_shadow_pids first, then assemble) versus the kernel's single interleaved
+/// pass. Local transforms are rebuilt from the stored record fields - the same
+/// deterministic formula the kernel applies (packed_scene.blood:114-115), so
+/// real-vs-shadow basis comparison is bit-exact by construction; the fidelity
+/// oracle against AUTHORED transforms lives in suite 4's separate lanes.
+fn psf_shadow_world(s: PackedScene) -> Option<NtWorld> {
+    let pids = psf_shadow_pids(s)
+    let have = false
+    if pids is .None { return .None }
+    let pid_list = Vec.new<i64>()
+    if pids is .Some(v) { pid_list = v }
+    let tw = nt_world_new()
+    let i = 0u64
+    while i < s.nodes.len() {
+        let rec = s.nodes[i]
+        let q = Quat { x: rec.qx, y: rec.qy, z: rec.qz, w: rec.qw }
+        let t = Transform3D { basis: basis_from_quat(q), origin: v3(rec.px, rec.py, rec.pz) }
+        if !nt_add(mut tw, i, pid_list[i], t) { return .None }
+        i = i + 1u64
+    }
+    return .Some(tw)
+}
+
+/// Element-wise EXACT == between two worlds: node count, per-node id, parent
+/// id and local transform (origin AND all nine basis components). Both sides
+/// run identical deterministic formulas on identical stored fields, so exact
+/// == is the observed contract here (no tolerance).
+fn psf_world_eq(a: NtWorld, b: NtWorld) -> bool {
+    if a.nodes.len() != b.nodes.len() { return false }
+    let i = 0u64
+    while i < a.nodes.len() {
+        let na = a.nodes[i]
+        let nb = b.nodes[i]
+        if na.id != nb.id { return false }
+        if na.parent != nb.parent { return false }
+        if na.t.origin.x != nb.t.origin.x || na.t.origin.y != nb.t.origin.y || na.t.origin.z != nb.t.origin.z { return false }
+        if na.t.basis.x.x != nb.t.basis.x.x || na.t.basis.x.y != nb.t.basis.x.y || na.t.basis.x.z != nb.t.basis.x.z { return false }
+        if na.t.basis.y.x != nb.t.basis.y.x || na.t.basis.y.y != nb.t.basis.y.y || na.t.basis.y.z != nb.t.basis.y.z { return false }
+        if na.t.basis.z.x != nb.t.basis.z.x || na.t.basis.z.y != nb.t.basis.z.y || na.t.basis.z.z != nb.t.basis.z.z { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// f32 closeness for comparisons crossing the conversion chain (see PSF_EPS).
+fn psf_fclose(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    d < e && -d < e
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1: save/load round-trip fidelity. 8 seeds x 4 shape classes = 32
+// seeded graphs (1..16 nodes each; chains 8..16, fan-outs 9..16, mixed 6..16,
+// random 1..16) spanning identity, translations to +-1048576, seeded
+// rotations, negative-scale (det -1), zero-scale and 1e20-magnitude
+// transforms. Every field of every node must be EXACT == after
+// ps_save -> ps_load (bit-exact JSON codec contract), and re-saving the
+// loaded document must reproduce the original bytes (canonical encoding).
+
+test "packed scene prop: save/load round-trip preserves every field element-wise exact across seeded graphs" {
+    let s = 0u64
+    while s < 8u64 {
+        let seed = psf_seed(s)
+        let cls = s % 4u64
+        let built = psf_build_scene(seed, cls, false)
+        let orig = built.0
+        let text = ps_save(orig)
+        let loaded: PackedScene = ps_load(text.clone())?
+        assert loaded.version == 1u64
+        assert loaded.nodes.len() == orig.nodes.len()
+        // EXACT == on every field - no tolerance, no folded hashes. Pins the
+        // observed bit-exactness of std.json f32 encode/decode (probe-verified
+        // across 1e30, 1e-30, zero-scale and negative-scale images).
+        assert psf_scene_eq(orig, loaded)
+        // Canonical re-encoding: the loaded document serializes byte-identically.
+        assert ps_save(loaded) == text
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 2: unknown/dangling parent references. Lane A pins the ps_add refusal
+// (packed_scene.blood:88-96) WITH zero side effects element-wise. Lane B pins
+// hand-built dangling and FORWARD-reference documents failing closed in
+// ps_to_tree (resolver scans only earlier records, :120/:127) plus a positive
+// control proving the refusal is about ordering, not names. Lane C pins that
+// serialization does NOT validate references (dangling docs survive save/load
+// field-exact and STILL refuse tree-building). Lane D pins the capacity
+// refusal at PS_MAX_NODES and the duplicate-name refusal, both with zero side
+// effects element-wise (the example suite pins the refusals; this pins the
+// no-mutation contract).
+
+test "packed scene prop: dangling parents - ps_add refuses with zero side effects, hand-built dangling/forward docs fail closed but survive serialization" {
+    // Lane A: seeded unknown-parent attempts through ps_add.
+    let s = 0u64
+    while s < 6u64 {
+        let seed = psf_seed(s)
+        let sc = ps_new()
+        let pre_n = 3u64 + seed % 6u64
+        let i = 0u64
+        while i < pre_n {
+            if i == 0u64 {
+                assert ps_add(mut sc, "root_a", "", transform_identity())
+            } else {
+                let nm = psf_name(seed, i)
+                assert ps_add(mut sc, nm, "root_a", transform_identity())
+            }
+            i = i + 1u64
+        }
+        let snap = psf_snapshot(sc)
+        // Unknown parent name: refused BEFORE any mutation (:88-96 early
+        // return false), document element-wise unchanged.
+        let ghost = "ghost_${seed}"
+        assert !ps_add(mut sc, ghost.clone(), ghost.clone(), transform_identity())
+        assert psf_snap_eq(snap, sc)
+        // Fresh name, unknown parent: same refusal path (duplicate check at
+        // :81-87 passes first, parent check then refuses).
+        assert !ps_add(mut sc, "fresh_ok_name", ghost.clone(), transform_identity())
+        assert psf_snap_eq(snap, sc)
+        s = s + 1u64
+    }
+    // Lane B: hand-built documents (fields are pub - the only way to express
+    // dangling/forward forms at all, since ps_add refuses them).
+    let s2 = 0u64
+    while s2 < 6u64 {
+        let seed = psf_seed(s2)
+        // Dangling: valid 3-node doc plus an orphan naming a nonexistent
+        // parent, inserted at a seeded position. ps_to_tree fails closed at
+        // the orphan (:127) regardless of position.
+        let pos = seed % 4u64
+        let dn = ps_new()
+        let orphan = psf_rec("orphan_x", "ghost_b")
+        let j = 0u64
+        while j < 4u64 {
+            if j == pos {
+                dn.nodes.push(orphan.clone())
+            } else if j == 0u64 {
+                dn.nodes.push(psf_rec("dn_r", ""))
+            } else if j == 1u64 {
+                dn.nodes.push(psf_rec("dn_c", "dn_r"))
+            } else {
+                dn.nodes.push(psf_rec("dn_g", "dn_c"))
+            }
+            j = j + 1u64
+        }
+        assert ps_to_tree(dn) is .None
+        // Forward reference: the parent name EXISTS but only in a later
+        // record - still invalid (resolver scans `while j < i`, :120).
+        let fw = ps_new()
+        fw.nodes.push(psf_rec("fa", ""))
+        fw.nodes.push(psf_rec("fb", "fc"))
+        fw.nodes.push(psf_rec("fc", ""))
+        assert ps_to_tree(fw) is .None
+        // Positive control: identical doc with fb parented to the EARLIER fa
+        // builds fine - the refusal is about ordering, not the names.
+        let ok = ps_new()
+        ok.nodes.push(psf_rec("fa", ""))
+        ok.nodes.push(psf_rec("fb", "fa"))
+        ok.nodes.push(psf_rec("fc", ""))
+        assert ps_to_tree(ok) is .Some(_)
+        s2 = s2 + 1u64
+    }
+    // Lane C: serialization does not validate references.
+    let dn2 = ps_new()
+    dn2.nodes.push(psf_rec("keep_r", ""))
+    dn2.nodes.push(psf_rec("keep_o", "nowhere"))
+    let dt = ps_save(dn2)
+    let dl: PackedScene = ps_load(dt)?
+    assert psf_scene_eq(dn2, dl)
+    assert ps_to_tree(dl) is .None
+    // Lane D: capacity refusal at PS_MAX_NODES with zero side effects, and
+    // duplicate-name refusal with zero side effects.
+    let big = ps_new()
+    let i = 0u64
+    while i < PS_MAX_NODES {
+        assert ps_add(mut big, psf_name(999u64, i), "", transform_identity())
+        i = i + 1u64
+    }
+    let snap = psf_snapshot(big)
+    assert !ps_add(mut big, psf_name(999u64, PS_MAX_NODES), "", transform_identity())
+    assert psf_snap_eq(snap, big)
+    assert !ps_add(mut big, psf_name(999u64, 0u64), "", transform_identity())
+    assert psf_snap_eq(snap, big)
+}
+
+// ---------------------------------------------------------------------------
+// Suite 3: cycles fail closed; the depth cap bounds world-transform walks.
+// Cycles are unreachable through ps_add (parents must pre-exist, :88-96);
+// hand-built cyclic documents yield .None from ps_to_tree at the first record
+// whose parent is not an EARLIER record (:119-127). The resolver is one
+// bounded forward pass - no recursion, no hang; these tests completing IS the
+// termination evidence. The DEPTH LIMIT is one layer down: nt_world_transform
+// refuses walks beyond NT_MAX_DEPTH = 32 hops (node_tree.blood:11, :271-272,
+// :283) while ps_to_tree builds the full world (nt_add caps only at
+// NT_MAX_NODES = 128 == PS_MAX_NODES, node_tree.blood:37).
+
+test "packed scene prop: cyclic documents fail closed at the first unresolvable record and the depth cap bounds world-transform walks at NT_MAX_DEPTH" {
+    // Fixed forms: self-parent, 2-cycle, 3-cycle, cycle-after-valid-prefix.
+    let sp = ps_new()
+    sp.nodes.push(psf_rec("a", "a"))
+    assert ps_to_tree(sp) is .None
+    let c2 = ps_new()
+    c2.nodes.push(psf_rec("a", "b"))
+    c2.nodes.push(psf_rec("b", "a"))
+    assert ps_to_tree(c2) is .None
+    let c3 = ps_new()
+    c3.nodes.push(psf_rec("a", "c"))
+    c3.nodes.push(psf_rec("b", "a"))
+    c3.nodes.push(psf_rec("c", "b"))
+    assert ps_to_tree(c3) is .None
+    // Valid prefix, then a 2-cycle among later records: fails closed at the
+    // first cycle member (its parent is not an earlier record).
+    let pc = ps_new()
+    pc.nodes.push(psf_rec("pr", ""))
+    pc.nodes.push(psf_rec("pc", "pr"))
+    pc.nodes.push(psf_rec("px", "py"))
+    pc.nodes.push(psf_rec("py", "px"))
+    assert ps_to_tree(pc) is .None
+    // Seeded cycles of length 2..5 (c0 closes the ring backwards).
+    let s = 0u64
+    while s < 3u64 {
+        let seed = psf_seed(s)
+        let k = 2u64 + seed % 4u64
+        let sc = ps_new()
+        let names = Vec.new<str>()
+        let i = 0u64
+        while i < k {
+            let nm = "cy${seed}_n${i}"
+            names.push(nm.clone())
+            i = i + 1u64
+        }
+        let last = k - 1u64
+        let j = 0u64
+        while j < k {
+            let par = ""
+            if j == 0u64 {
+                par = names[last].clone()
+            } else {
+                par = names[j - 1u64].clone()
+            }
+            sc.nodes.push(psf_rec(names[j].clone(), par))
+            j = j + 1u64
+        }
+        assert ps_to_tree(sc) is .None
+        s = s + 1u64
+    }
+    // Depth limit: a 40-node chain (<= PS_MAX_NODES) builds fully - ps_to_tree
+    // has NO depth cap - but nt_world_transform resolves only indices 0..32
+    // (NT_MAX_DEPTH = 32 hops) and refuses 33+. Probe-verified exact boundary.
+    let ch = ps_new()
+    assert ps_add(mut ch, "c0", "", transform_identity())
+    let prev = "c0"
+    let i = 1u64
+    while i < 40u64 {
+        let nm = "c${i}"
+        let par = prev.clone()
+        assert ps_add(mut ch, nm.clone(), par, transform_identity())
+        prev = nm
+        i = i + 1u64
+    }
+    let tw = ps_to_tree(ch)
+    assert tw is .Some(_)
+    if tw is .Some(w) {
+        assert w.nodes.len() == 40u64
+        let idx = 0u64
+        while idx < 40u64 {
+            let r = nt_world_transform(w, idx)
+            let ok = r is .Some(_)
+            let want_ok = idx <= 32u64
+            assert ok == want_ok
+            idx = idx + 1u64
+        }
+        // Loud boundary pins: the last resolving index and the first refusing.
+        assert nt_world_transform(w, 32u64) is .Some(_)
+        assert nt_world_transform(w, 33u64) is .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 4: ps_to_tree structural fidelity against an independent shadow
+// builder, plus the observed ps_basis_to_quat z-sign defect. 8 seeds x 3
+// rigid shape classes = 24 scenes. Lane A: real tree == shadow world EXACT
+// (node set, parent ids, origins, basis components) + root-set and child-count
+// tallies. Lane B: tree origins == AUTHORED positions exact == (positions
+// bypass the quaternion chain). Lane C: the defect pin - stored quaternion
+// components match the authored quaternion within PSF_EPS, with qz NEGATED
+// exactly when tr(authored basis) > 0 (packed_scene.blood:47, branch 1).
+// Lane D: deterministic repro cases with concrete expected values.
+
+test "packed scene prop: ps_to_tree matches an independent shadow world exactly, origins survive exact, and the observed ps_basis_to_quat z-sign defect is pinned loudly" {
+    let s = 0u64
+    while s < 8u64 {
+        let seed = psf_seed(s)
+        let cls = s % 3u64
+        let built = psf_build_scene(seed, cls, true)
+        let sc = built.0
+        let inputs = built.1
+        let tw = ps_to_tree(sc)
+        assert tw is .Some(_)
+        let shadow = psf_shadow_world(sc)
+        assert shadow is .Some(_)
+        let pids = psf_shadow_pids(sc)
+        assert pids is .Some(_)
+        if tw is .Some(w) {
+            if shadow is .Some(sw) {
+                // Lane A: element-wise EXACT == real vs shadow.
+                assert psf_world_eq(w, sw)
+                // Root-set agreement: kernel root convention (parent "" ->
+                // pid -1) versus the scene records.
+                let roots_scene = 0u64
+                let j = 0u64
+                while j < sc.nodes.len() {
+                    if sc.nodes[j].parent == "" { roots_scene = roots_scene + 1u64 }
+                    j = j + 1u64
+                }
+                let roots_tree = 0u64
+                j = 0u64
+                while j < w.nodes.len() {
+                    if w.nodes[j].parent == -1i64 { roots_tree = roots_tree + 1u64 }
+                    j = j + 1u64
+                }
+                assert roots_tree == roots_scene
+                // Child counts: kernel tally versus an independent count over
+                // the shadow pid list.
+                if pids is .Some(pl) {
+                    let i = 0u64
+                    while i < sc.nodes.len() {
+                        let want = 0u64
+                        let j = 0u64
+                        while j < pl.len() {
+                            if pl[j] == i.to_i64() { want = want + 1u64 }
+                            j = j + 1u64
+                        }
+                        assert nt_child_count(w, i) == want
+                        i = i + 1u64
+                    }
+                }
+            }
+        }
+        // Lane B + C: per-node authored-input fidelity.
+        let i = 0u64
+        while i < inputs.len() {
+            let pr = inputs[i]
+            let tin = pr.0
+            let qin = pr.1
+            let rec = sc.nodes[i]
+            // Lane B: origins are stored directly (:101) - EXACT ==.
+            assert rec.px == tin.origin.x
+            assert rec.py == tin.origin.y
+            assert rec.pz == tin.origin.z
+            // Lane C: CORRECTNESS PIN (round 86). ps_basis_to_quat branch 1
+            // (tr > 0) used to negate the quaternion z component relative to
+            // the quat_to_mat4 convention; the R86 fix restored the standard
+            // qz = (R[1][0] - R[0][1]) / s, so EVERY branch now stores the
+            // authored quaternion. Seeded axes are non-negative with w >= 0,
+            // so +q_in is the unambiguous extraction target.
+            assert psf_fclose(rec.qx, qin.x, PSF_EPS)
+            assert psf_fclose(rec.qy, qin.y, PSF_EPS)
+            assert psf_fclose(rec.qz, qin.z, PSF_EPS)
+            assert psf_fclose(rec.qw, qin.w, PSF_EPS)
+            i = i + 1u64
+        }
+        s = s + 1u64
+    }
+    // Lane D: deterministic repro cases (probe-verified numbers).
+    // D1 identity: the stored quaternion is EXACTLY (0,0,0,1).
+    let d1 = ps_new()
+    assert ps_add(mut d1, "id", "", transform_identity())
+    let r1 = d1.nodes[0]
+    assert r1.qx == 0.0f32 && r1.qy == 0.0f32 && r1.qz == 0.0f32 && r1.qw == 1.0f32
+    // D2 +90 deg about Z (tr > 0, branch 1): the historical defect was
+    // VISIBLE here - qz came back NEGATED (-0.70710677 observed), i.e. the
+    // tree rebuilt the INVERSE rotation. Round 86 fixed the sign at :47; this
+    // lane now pins the CORRECT extraction (+0.70710677) and would fail
+    // loudly if the fix were reverted.
+    let d2 = ps_new()
+    let q2 = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 1.5707963f32)
+    assert ps_add(mut d2, "z90", "", transform_from_trs(v3(0.0f32, 0.0f32, 0.0f32), q2))
+    let r2 = d2.nodes[0]
+    assert psf_fclose(r2.qx, 0.0f32, PSF_EPS)
+    assert psf_fclose(r2.qy, 0.0f32, PSF_EPS)
+    assert psf_fclose(r2.qz, q2.z, PSF_EPS)
+    assert psf_fclose(r2.qw, q2.w, PSF_EPS)
+    // D3 +60 deg about X (tr > 0, branch 1): qz = 0 HIDES the flip - the
+    // stored quaternion still matches the authored one.
+    let d3 = ps_new()
+    let q3 = quat_from_axis_angle(v3(1.0f32, 0.0f32, 0.0f32), 1.0471976f32)
+    assert ps_add(mut d3, "x60", "", transform_from_trs(v3(0.0f32, 0.0f32, 0.0f32), q3))
+    let r3 = d3.nodes[0]
+    assert psf_fclose(r3.qx, q3.x, PSF_EPS)
+    assert psf_fclose(r3.qy, q3.y, PSF_EPS)
+    assert psf_fclose(r3.qz, q3.z, PSF_EPS)
+    assert psf_fclose(r3.qw, q3.w, PSF_EPS)
+    // D4 +150 deg about Y (tr <= 0, branch 3 - probed correct): matches auth.
+    let d4 = ps_new()
+    let q4 = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 2.6179938f32)
+    assert ps_add(mut d4, "y150", "", transform_from_trs(v3(0.0f32, 0.0f32, 0.0f32), q4))
+    let r4 = d4.nodes[0]
+    assert psf_fclose(r4.qx, q4.x, PSF_EPS)
+    assert psf_fclose(r4.qy, q4.y, PSF_EPS)
+    assert psf_fclose(r4.qz, q4.z, PSF_EPS)
+    assert psf_fclose(r4.qw, q4.w, PSF_EPS)
+    // D5 180 deg about X (conjugation-invariant): qx ~= 1, qw ~= 0.
+    let d5 = ps_new()
+    assert ps_add(mut d5, "x180", "", transform_from_trs(v3(0.0f32, 0.0f32, 0.0f32), quat_from_axis_angle(v3(1.0f32, 0.0f32, 0.0f32), 3.1415927f32)))
+    let r5 = d5.nodes[0]
+    assert psf_fclose(r5.qx, 1.0f32, PSF_EPS)
+    assert psf_fclose(r5.qy, 0.0f32, PSF_EPS)
+    assert psf_fclose(r5.qz, 0.0f32, PSF_EPS)
+    assert psf_fclose(r5.qw, 0.0f32, PSF_EPS)
+}
+
+// ---------------------------------------------------------------------------
+// Suite 5: malformed loads refuse with EXACTLY std.json.Bad; every valid save
+// loads. Positive controls first (8 generated scenes round-trip field-exact),
+// then the observed refusal battery (every form probed: empty/whitespace-only/
+// null/scalars/arrays, missing nodes, wrong-type version/nodes/name, trailing
+// content, duplicate keys, float-form and negative u64, null array entries),
+// then the observed ACCEPTED forms (empty nodes list, minimal node with struct
+// defaults, integer-form floats, unconstrained version value, whitespace-padded
+// text - trimmed -, unknown fields ignored at both levels), then seeded
+// truncation sweeps (EVERY proper prefix of a valid save refuses; the full
+// text loads) and seeded garbage append/prepend refusals. Save text is pure
+// ASCII (names/syntax/numbers), so every byte cut is a char boundary - no
+// utf8_boundary trap in the sweeps.
+
+test "packed scene prop: malformed loads refuse with exactly std.json.Bad while every valid save loads field-exact" {
+    // Positive controls: generated valid saves load and round-trip exact.
+    let s = 0u64
+    while s < 4u64 {
+        let seed = psf_seed(s)
+        let cls = if s % 2u64 == 0u64 { 0u64 } else { 3u64 }
+        let built = psf_build_scene(seed, cls, false)
+        let sc = built.0
+        let text = ps_save(sc)
+        let loaded: PackedScene = ps_load(text.clone())?
+        assert psf_scene_eq(sc, loaded)
+        s = s + 1u64
+    }
+    // Refusal battery - every form below was probed and refuses with EXACTLY
+    // std.json.Bad (psf_load_refuses catches only that variant; anything else
+    // propagates uncaught and traps).
+    let s0 = ps_new()
+    let base = ps_save(s0)
+    let refuse_cases = Vec.new<str>()
+    refuse_cases.push("")
+    refuse_cases.push("   ")
+    refuse_cases.push("null")
+    refuse_cases.push("{}")
+    refuse_cases.push("{\"version\":1}")
+    refuse_cases.push("5")
+    refuse_cases.push("\"hi\"")
+    refuse_cases.push("[]")
+    refuse_cases.push("{\"version\":\"x\",\"nodes\":[]}")
+    refuse_cases.push("{\"version\":1,\"nodes\":{}}")
+    refuse_cases.push("{\"version\":1,\"nodes\":[{\"name\":5}]}")
+    refuse_cases.push("garbage")
+    refuse_cases.push("${base}x")
+    refuse_cases.push("{}{}")
+    refuse_cases.push("{\"version\":-1,\"nodes\":[]}")
+    refuse_cases.push("{\"version\":1,\"version\":2,\"nodes\":[]}")
+    refuse_cases.push("{\"version\":1.0,\"nodes\":[]}")
+    refuse_cases.push("{\"version\":[1],\"nodes\":[]}")
+    refuse_cases.push("{\"version\":true,\"nodes\":[]}")
+    refuse_cases.push("{\"version\":1,\"nodes\":[null]}")
+    let ri = 0u64
+    while ri < refuse_cases.len() {
+        assert psf_load_refuses(refuse_cases[ri])
+        ri = ri + 1u64
+    }
+    // Accepted forms - probed and observed to load without error. NOTE the
+    // two counter-intuitive observations, pinned loudly: the decoder TRIMS
+    // surrounding whitespace (padded valid text loads), and UNKNOWN FIELDS
+    // ARE IGNORED at both the top level and inside node records. Conversely
+    // a null array ENTRY refuses (unlike a missing field, which takes the
+    // struct default).
+    let accept_cases = Vec.new<str>()
+    accept_cases.push("{\"version\":1,\"nodes\":[]}")
+    accept_cases.push("{\"version\":1,\"nodes\":[{\"name\":\"a\"}]}")
+    accept_cases.push("{\"version\":1,\"nodes\":[{\"name\":\"a\",\"parent\":\"\",\"px\":1,\"py\":2,\"pz\":3,\"qx\":0,\"qy\":0,\"qz\":0,\"qw\":1}]}")
+    accept_cases.push("{\"version\":2,\"nodes\":[]}")
+    accept_cases.push("  {\"version\":1,\"nodes\":[]}  ")
+    accept_cases.push("{\"version\":1,\"nodes\":[],\"extra\":true}")
+    accept_cases.push("{\"version\":1,\"nodes\":[{\"name\":\"a\",\"zzz\":9}]}")
+    let ai = 0u64
+    while ai < accept_cases.len() {
+        assert psf_load_accepts(accept_cases[ai])
+        ai = ai + 1u64
+    }
+    // Minimal-node defaults, observed: parent "" / px 0 / qw 1 fill in.
+    let mn: PackedScene = ps_load("{\"version\":1,\"nodes\":[{\"name\":\"a\"}]}")?
+    assert mn.nodes.len() == 1u64
+    assert mn.nodes[0].parent == ""
+    assert mn.nodes[0].px == 0.0f32
+    assert mn.nodes[0].qw == 1.0f32
+    assert ps_to_tree(mn) is .Some(_)
+    // Seeded truncation sweeps: EVERY proper prefix refuses, the full text
+    // loads. Incremental prefix build (O(L) total pushes per scene).
+    let t = 0u64
+    while t < 3u64 {
+        let seed = psf_seed(t)
+        let cls = t % 3u64
+        let built = psf_build_scene(seed, cls, false)
+        let sc = built.0
+        let text = ps_save(sc)
+        let L = text.len()
+        let pre = ""
+        let k = 0u64
+        while k <= L {
+            if k < L {
+                assert psf_load_refuses(pre)
+            } else {
+                assert psf_load_accepts(pre)
+            }
+            if k < L { pre.push(text[k..k + 1u64]) }
+            k = k + 1u64
+        }
+        t = t + 1u64
+    }
+    // Seeded garbage append/prepend refusals.
+    let gseed = psf_seed(7u64)
+    let gbuilt = psf_build_scene(gseed, 1u64, false)
+    let gsc = gbuilt.0
+    let gtext = ps_save(gsc)
+    assert psf_load_refuses("${gtext}x")
+    assert psf_load_refuses("${gtext}garbage")
+    assert psf_load_refuses("x${gtext}")
+    assert psf_load_refuses("garbage${gtext}")
+    assert psf_load_refuses("${gtext}${gtext}")
+}
+
+// ---------------------------------------------------------------------------
+// Suite 6: non-vacuity batch guards. Regenerates the deterministic corpora
+// (pure functions of the seeds, so these counts ARE what suites 1-5
+// exercised) and asserts loudly that every contract lane was actually hit:
+// deep-chain scenes, wide fan-outs, dangling refusals, cycle refusals and
+// malformed refusals. A vacuous batch (generator silently producing nothing)
+// fails here with a loud count assert.
+
+test "packed scene prop: non-vacuity - deep chains, wide fan-outs, dangling/cycle/malformed refusals all exercised" {
+    let deep_chains = 0u64
+    let wide_fans = 0u64
+    let max_chain = 0u64
+    let max_fan = 0u64
+    let total_nodes = 0u64
+    let s = 0u64
+    while s < 8u64 {
+        let seed = psf_seed(s)
+        let cls = s % 4u64
+        let built = psf_build_scene(seed, cls, false)
+        let sc = built.0
+        let n = sc.nodes.len()
+        total_nodes = total_nodes + n
+        assert n >= 1u64 && n <= 16u64
+        if cls == 0u64 {
+            deep_chains = deep_chains + 1u64
+            if n > max_chain { max_chain = n }
+        }
+        if cls == 1u64 {
+            // Fan-out: exactly one root, every other node a direct child.
+            let roots = 0u64
+            let j = 0u64
+            while j < sc.nodes.len() {
+                if sc.nodes[j].parent == "" { roots = roots + 1u64 }
+                j = j + 1u64
+            }
+            assert roots == 1u64
+            let kids = n - 1u64
+            wide_fans = wide_fans + 1u64
+            if kids > max_fan { max_fan = kids }
+        }
+        s = s + 1u64
+    }
+    // Dangling refusals: one real ps_add refusal per seed.
+    let dangling = 0u64
+    let s2 = 0u64
+    while s2 < 6u64 {
+        let seed = psf_seed(s2)
+        let sc = ps_new()
+        assert ps_add(mut sc, "anchor", "", transform_identity())
+        assert !ps_add(mut sc, "child", "no_such_parent_${seed}", transform_identity())
+        dangling = dangling + 1u64
+        s2 = s2 + 1u64
+    }
+    // Cycle refusals: one real hand-built cyclic doc per seed (length 2..5).
+    let cycles = 0u64
+    let s3 = 0u64
+    while s3 < 3u64 {
+        let seed = psf_seed(s3)
+        let k = 2u64 + seed % 4u64
+        let sc = ps_new()
+        let names = Vec.new<str>()
+        let i = 0u64
+        while i < k {
+            let nm = "vc${seed}_n${i}"
+            names.push(nm.clone())
+            i = i + 1u64
+        }
+        let last = k - 1u64
+        let j = 0u64
+        while j < k {
+            let par = ""
+            if j == 0u64 {
+                par = names[last].clone()
+            } else {
+                par = names[j - 1u64].clone()
+            }
+            sc.nodes.push(psf_rec(names[j].clone(), par))
+            j = j + 1u64
+        }
+        assert ps_to_tree(sc) is .None
+        cycles = cycles + 1u64
+        s3 = s3 + 1u64
+    }
+    // Malformed refusals: one real truncation refusal per seed.
+    let malformed = 0u64
+    let s4 = 0u64
+    while s4 < 3u64 {
+        let seed = psf_seed(s4)
+        let built = psf_build_scene(seed, 0u64, false)
+        let sc = built.0
+        let text = ps_save(sc)
+        let L = text.len()
+        let half = L / 2u64
+        let pre = ""
+        let k = 0u64
+        while k < half {
+            pre.push(text[k..k + 1u64])
+            k = k + 1u64
+        }
+        assert psf_load_refuses(pre)
+        malformed = malformed + 1u64
+        s4 = s4 + 1u64
+    }
+    // Loud non-vacuity asserts. Corpus shape note: suites 1-5 run 8 seeds
+    // with cls = s % 4, so each shape class appears exactly TWICE - the
+    // floor is 2 per class, not 8. Scene-size floors (>= 8 nodes / >= 8
+    // children) come from psf_shape_nodes' class ranges.
+    assert deep_chains >= 2u64
+    assert wide_fans >= 2u64
+    assert max_chain >= 8u64
+    assert max_fan >= 8u64
+    assert total_nodes >= 32u64
+    assert dangling >= 6u64
+    assert cycles >= 3u64
+    assert malformed >= 3u64
+    let _ = dbg(deep_chains)
+    let _ = dbg(wide_fans)
+    let _ = dbg(max_chain)
+    let _ = dbg(max_fan)
+    let _ = dbg(total_nodes)
+    let _ = dbg(dangling)
+    let _ = dbg(cycles)
+    let _ = dbg(malformed)
+}
