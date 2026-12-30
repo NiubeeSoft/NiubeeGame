@@ -29,6 +29,11 @@ echo "$OUT" | grep -q "\[audemo\] doppler=1 atten=1 fade=1 loop=1 bands=1 seek=1
 echo "building audio.demo (wasm32-wasip1) ..."
 blood build audio.demo.main --target wasm32-wasip1 -o "$WORK/audio.wasm"
 WOUT=$(node scripts/run-wasm.js "$WORK/audio.wasm")
+# N-4 (re-survey 6): enforce the recorded byte-identity claim - the
+# wasip1 run must be byte-identical to the native one, not merely
+# structurally similar; a lane-divergent float format or extra
+# diagnostic line now fails loudly instead of passing silently.
+[ "$WOUT" = "$OUT" ] || { echo "FAIL: wasip1 output diverged from native"; exit 1; }
 echo "$WOUT"
 echo "$WOUT" | grep -q "\[audemo\] checks green" || { echo "FAIL: wasip1 leg not green"; exit 1; }
 echo "$WOUT" | grep -q "\[audemo\] doppler=1 atten=1 fade=1 loop=1 bands=1 seek=1 dual=true" || { echo "FAIL: wasip1 stage flags broken"; exit 1; }

@@ -35,6 +35,11 @@ echo "$OUT" | grep -q "\[ss\] dual=true" || { echo "FAIL: double-run identity fa
 echo "building ss.demo (wasm32-wasip1) ..."
 blood build ss.demo.main --target wasm32-wasip1 -o "$WORK/ss.wasm"
 WOUT=$(node scripts/run-wasm.js "$WORK/ss.wasm")
+# N-4 (re-survey 6): enforce the recorded byte-identity claim - the
+# wasip1 run must be byte-identical to the native one, not merely
+# structurally similar; a lane-divergent float format or extra
+# diagnostic line now fails loudly instead of passing silently.
+[ "$WOUT" = "$OUT" ] || { echo "FAIL: wasip1 output diverged from native"; exit 1; }
 echo "$WOUT"
 echo "$WOUT" | grep -q "\[ss\] checks green" || { echo "FAIL: wasip1 leg not green"; exit 1; }
 echo "$WOUT" | grep -q "\[ss\] clean interp=[1-9]" || { echo "FAIL: wasip1 clean phase never interpolated"; exit 1; }

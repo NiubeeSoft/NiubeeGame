@@ -28,6 +28,11 @@ echo "$OUT" | grep -q "\[inp\] rebind=1 fire_order=1 axis=1 gp=1 profile_rt=1 to
 echo "building input.demo (wasm32-wasip1) ..."
 blood build input.demo.main --target wasm32-wasip1 -o "$WORK/input.wasm"
 WOUT=$(node scripts/run-wasm.js "$WORK/input.wasm")
+# N-4 (re-survey 6): enforce the recorded byte-identity claim - the
+# wasip1 run must be byte-identical to the native one, not merely
+# structurally similar; a lane-divergent float format or extra
+# diagnostic line now fails loudly instead of passing silently.
+[ "$WOUT" = "$OUT" ] || { echo "FAIL: wasip1 output diverged from native"; exit 1; }
 echo "$WOUT"
 echo "$WOUT" | grep -q "\[inp\] checks green" || { echo "FAIL: wasip1 leg not green"; exit 1; }
 echo "$WOUT" | grep -q "\[inp\] rebind=1 fire_order=1 axis=1 gp=1 profile_rt=1 touch=1 iev=1 dual=true" || { echo "FAIL: wasip1 stage flags broken"; exit 1; }

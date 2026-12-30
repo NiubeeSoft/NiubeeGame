@@ -37,6 +37,11 @@ echo "$OUT" | grep -q "multiset=1" || { echo "FAIL: static multiset equality fai
 echo "building stream.demo (wasm32-wasip1) ..."
 blood build stream.demo.main --target wasm32-wasip1 -o "$WORK/stream.wasm"
 WOUT=$(node scripts/run-wasm.js "$WORK/stream.wasm")
+# N-4 (re-survey 6): enforce the recorded byte-identity claim - the
+# wasip1 run must be byte-identical to the native one, not merely
+# structurally similar; a lane-divergent float format or extra
+# diagnostic line now fails loudly instead of passing silently.
+[ "$WOUT" = "$OUT" ] || { echo "FAIL: wasip1 output diverged from native"; exit 1; }
 echo "$WOUT"
 echo "$WOUT" | grep -q "\[sd\] checks green" || { echo "FAIL: wasip1 leg not green"; exit 1; }
 echo "$WOUT" | grep -q "\[sd\] bundle=roundtrip" || { echo "FAIL: wasip1 bundle round-trip failed"; exit 1; }

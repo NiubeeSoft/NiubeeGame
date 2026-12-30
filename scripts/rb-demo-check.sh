@@ -32,6 +32,11 @@ echo "$OUT" | grep -q "\[rb\] dual=true" || { echo "FAIL: double-run identity fa
 echo "building rb.demo (wasm32-wasip1) ..."
 blood build rb.demo.main --target wasm32-wasip1 -o "$WORK/rb.wasm"
 WOUT=$(node scripts/run-wasm.js "$WORK/rb.wasm")
+# N-4 (re-survey 6): enforce the recorded byte-identity claim - the
+# wasip1 run must be byte-identical to the native one, not merely
+# structurally similar; a lane-divergent float format or extra
+# diagnostic line now fails loudly instead of passing silently.
+[ "$WOUT" = "$OUT" ] || { echo "FAIL: wasip1 output diverged from native"; exit 1; }
 echo "$WOUT"
 echo "$WOUT" | grep -q "\[rb\] checks green" || { echo "FAIL: wasip1 leg not green"; exit 1; }
 echo "$WOUT" | grep -q "\[rb\] clean fp=true" || { echo "FAIL: wasip1 clean-phase convergence failed"; exit 1; }

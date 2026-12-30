@@ -630,3 +630,94 @@ test "audio: comb reverb echoes an impulse at the delay interval" {
     let r = z
     assert rev_sample(mut r, 0.75f32, 0.5f32, 1.0f32) == 0.75f32
 }
+
+test "audio comp: render wraps per-sample indices inside the loop region" {
+    // Campaign-4 round 63 (gap re-survey N-1): the render per-sample index
+    // wrap shares aud_step's region semantics. Region [0.5, 1.0) over a 2.0 s
+    // stream at sr=10: only indices 5..9 carry 0.25; every other index is
+    // distinguishable (0.1 before the region, 0.3 after it, 0.5 tail), so any
+    // emitted 0.25 proves the index landed in-region. Pre-fix this frame
+    // leaked tail samples (0.3/0.5) and, past stream end, would have jumped
+    // to sample 0 (0.1) instead of the region start.
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    assert aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, true)
+    let samples = Vec.new<f32>()
+    let i = 0u64
+    while i < 20u64 {
+        let v = 0.1f32
+        if i >= 5u64 && i < 10u64 { v = 0.25f32 }
+        if i >= 10u64 && i < 15u64 { v = 0.3f32 }
+        if i >= 15u64 { v = 0.5f32 }
+        samples.push(v)
+        i = i + 1u64
+    }
+    assert aud_set_stream(mut w, 1u64, samples.view_of())
+    assert aud_play(mut w, 1u64)
+    let i1 = 0u64
+    while i1 < w.players.len() {
+        if w.players[i1].id == 1u64 {
+            w.players[i1].loop_start = 0.5f32
+            w.players[i1].loop_end = 1.0f32
+        }
+        i1 = i1 + 1u64
+    }
+    // Park near the region end so the next frames straddle loop_end.
+    aud_seek(mut w, 1u64, 0.9f32)
+    // Frame 1: one sample from the in-region playhead.
+    let f1 = aud_render_frame(mut w, 0.1f32)
+    assert f1.len() == 1u64
+    assert f1[0] == 0.25f32
+    // Frame 2: ten samples straddling loop_end - every wrapped index must
+    // land back inside [5, 10), never on the tail or sample 0.
+    let f2 = aud_render_frame(mut w, 1.0f32)
+    assert f2.len() == 10u64
+    let k = 0u64
+    while k < f2.len() {
+        assert f2[k] == 0.25f32
+        k = k + 1u64
+    }
+    // The playhead survived the straddle inside the region (0.5 + 1.0 wraps
+    // two whole periods back onto the region start).
+    let f = aud_find(w, 1u64)
+    if f is .Some(v) {
+        assert aud_close(w.players[v].playhead, 0.5f32, 1.0e-5)
+    } else { assert false }
+}
+
+test "audio comp: stop resets the playhead and silences later renders" {
+    // Campaign-4 round 63 (gap re-survey N-2): aud_stop had zero consumers
+    // until now - pin its full lifecycle contract.
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), 10u64)
+    assert aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, true)
+    let samples = Vec.new<f32>()
+    let i = 0u64
+    while i < 10u64 {
+        samples.push(0.5f32)
+        i = i + 1u64
+    }
+    assert aud_set_stream(mut w, 1u64, samples.view_of())
+    assert aud_play(mut w, 1u64)
+    aud_step(mut w, 0.4f32)
+    let f = aud_find(w, 1u64)
+    if f is .Some(v) {
+        assert aud_close(w.players[v].playhead, 0.4f32, 1.0e-5)
+        assert w.players[v].playing
+    } else { assert false }
+    // Stop: playing flips off and the playhead resets to zero.
+    aud_stop(mut w, 1u64)
+    assert !aud_playing(w, 1u64)
+    if f is .Some(v) {
+        assert w.players[v].playhead == 0.0f32
+    } else { assert false }
+    // Subsequent renders stay silent even though a stream is still assigned.
+    let fr = aud_render_frame(mut w, 0.2f32)
+    assert fr.len() == 2u64
+    let k = 0u64
+    while k < fr.len() {
+        assert fr[k] == 0.0f32
+        k = k + 1u64
+    }
+    // Unknown ids are ignored (fail-closed no-op).
+    aud_stop(mut w, 99u64)
+    assert !aud_playing(w, 99u64)
+}

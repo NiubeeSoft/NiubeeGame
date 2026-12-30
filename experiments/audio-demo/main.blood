@@ -18,13 +18,13 @@ namespace audio.demo
 //
 // Timing model: per tick the loop calls BOTH aud_step(dt) and
 // aud_render_frame(dt); each advances every playing playhead by dt
-// (runtime/audio_comp.blood:196 and :391), so the effective playhead advance
+// (runtime/audio_comp.blood:196 and :417), so the effective playhead advance
 // is 2*dt = 0.125 s/tick. With sr = 1024 and dt = 0.0625 every frame is
 // exactly 64 samples and all pinned arithmetic is dyadic-exact where marked.
 //
 // Stage pins (hand-computed expectations at 1e-6, input-demo tolerance
 // precedent; exact == where the arithmetic is dyadic):
-//   doppler - aud_doppler_factor (runtime/audio_comp.blood:415) vs classical
+//   doppler - aud_doppler_factor (runtime/audio_comp.blood:441) vs classical
 //             separation-speed expectations: 2/3 separating, 2.0 approaching,
 //             1.0 co-moving, supersonic clamp at 2.0.
 //   atten   - aud_gain_at (:282): exact silence beyond max_dist, dyadic
@@ -33,19 +33,19 @@ namespace audio.demo
 //   fade    - aud_fade_step (:232) lands exactly on the target volume at the
 //             predicted tick and stops moving an already-at-target player.
 //   loop    - whole-period and region wraps inside the live loop: period
-//             arithmetic vs playhead (aud_step :189, aud_render_frame :363).
-//   bands   - sa_bands (:652) structural pins on RENDERED frames: a silent
+//             arithmetic vs playhead (aud_step :189, aud_render_frame :365).
+//   bands   - sa_bands (:678) structural pins on RENDERED frames: a silent
 //             frame yields exact zeros everywhere; an active frame concentrates
 //             energy near the injected 256 Hz (audio_comp_tests.blood:552-585
 //             idiom).
 //   seek    - aud_seek/aud_progress (:322/:337) bookkeeping across a loop
 //             boundary: clamp-high, clamp-low, park-near-end, then the step
 //             crosses the boundary and progress continues correctly.
-//   fx      - graph surface: comb-reverb impulse echoes (rev_* :626-646),
-//             compressor exact pins (comp_* :601-614), bus lowpass ramp
+//   fx      - graph surface: comb-reverb impulse echoes (rev_* :652-672),
+//             compressor exact pins (comp_* :627-640), bus lowpass ramp
 //             (aud_sample_filtered :263), delay-state evolution window
-//             (aud_delay_sample :504), bus cutoff sweep (aud_set_bus_cutoff
-//             :255), bus volume chain (aud_bus_gain :476).
+//             (aud_delay_sample :530), bus cutoff sweep (aud_set_bus_cutoff
+//             :255), bus volume chain (aud_bus_gain :502).
 //
 // Double-run identity (stage g) is expressed as TWO DISTINCT top-level run
 // functions - ad_run_alpha and ad_run_beta - each a full independent scenario
@@ -184,13 +184,13 @@ fn ad_run_alpha() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
     // Listener pose + scripted velocity (aud_set_listener_state, :116).
     let ls0 = niubee.runtime.AudListener { pos: niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), forward: niubee.runtime.v3(0.0f32, 0.0f32, -1.0f32), vel: niubee.runtime.v3(0.0f32, 0.0f32, -1.0f32) }
     niubee.runtime.aud_set_listener_state(mut w, ls0)
-    // Bus volume chain (aud_bus_gain, :476): music 0.5, fx 1.0, master unity.
+    // Bus volume chain (aud_bus_gain, :502): music 0.5, fx 1.0, master unity.
     let bg1 = niubee.runtime.aud_bus_gain(w, 1u64)
     let bg2 = niubee.runtime.aud_bus_gain(w, 2u64)
     let bg0 = niubee.runtime.aud_bus_gain(w, 0u64)
     assert ad_close(bg1, 0.5f32, AD_TOL) && bg2 == 1.0f32 && bg0 == 1.0f32
     obs.push(if ad_close(bg1, 0.5f32, AD_TOL) { 1u64 } else { 0u64 })
-    // --- Stage (a): doppler factor vs separation speed (aud_doppler_factor, :415) ---
+    // --- Stage (a): doppler factor vs separation speed (aud_doppler_factor, :441) ---
     let dop = 1u64
     // Q1 rover separating along +X at half the speed of sound: sep = 170 ->
     //    c/(c+sep) = 340/510 = 2/3.
@@ -209,7 +209,7 @@ fn ad_run_alpha() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
     w.players[2].evx = 0.0f32
     let q4 = niubee.runtime.aud_doppler_factor(w, 3u64, AD_C)
     if q4 != 2.0f32 { dop = 0u64 }
-    // Q5 supersonic approach: denominator through zero clamps at the top (:436-439).
+    // Q5 supersonic approach: denominator through zero clamps at the top (:462-465).
     w.players[2].evx = -10000.0f32
     let q5 = niubee.runtime.aud_doppler_factor(w, 3u64, AD_C)
     if q5 != 2.0f32 { dop = 0u64 }
@@ -292,7 +292,7 @@ fn ad_run_alpha() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
     det.push(ad_q(c2))
     // --- Stage (e) part 1: rendered silence -> exact-zero spectrum ---
     // Pre-roll frame: nobody plays yet, so aud_render_frame yields exact zeros
-    // and sa_bands must return exact zeros everywhere (:651-652).
+    // and sa_bands must return exact zeros everywhere (:677-678).
     let f0 = niubee.runtime.aud_render_frame(mut w, AD_DT)
     assert f0.len() == 64u64
     let z0 = niubee.runtime.sa_bands(f0, AD_SR.to_f32(), 8u64)
@@ -370,7 +370,7 @@ fn ad_run_alpha() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
         }
         if tick == 8u64 {
             // Bed full gain: volume 0.5 * front orientation 1.0 * music bus 0.5
-            // * master 1.0 = 0.25 exact (aud_full_gain, :578).
+            // * master 1.0 = 0.25 exact (aud_full_gain, :604).
             let fg = niubee.runtime.aud_full_gain(w, 1u64)
             if !ad_close(fg, 0.25f32, AD_TOL) { fx = 0u64 }
             obs.push(ad_q(fg))
@@ -388,7 +388,7 @@ fn ad_run_alpha() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
             obs.push(ad_q(w.buses[0].cutoff))
         }
         if tick == 14u64 {
-            // Delay-state evolution window opens (aud_set_bus_delay, :496).
+            // Delay-state evolution window opens (aud_set_bus_delay, :522).
             niubee.runtime.aud_set_bus_delay(mut w, 1u64, 0.5f32)
             if w.buses[0].delay_fb != 0.5f32 { fx = 0u64 }
             obs.push(ad_q(w.buses[0].delay_fb))
@@ -396,7 +396,7 @@ fn ad_run_alpha() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
         if tick >= 14u64 && tick <= 20u64 {
             // First tap after enabling must equal the raw sample exactly (the
             // per-bus delay memory starts at zero); later taps carry the
-            // feedback state forward (aud_delay_sample, :504).
+            // feedback state forward (aud_delay_sample, :530).
             let x = niubee.runtime.aud_current_sample(w, 1u64)
             let y = niubee.runtime.aud_delay_sample(mut w, 1u64)
             if tick == 14u64 && y != x { fx = 0u64 }
@@ -471,14 +471,17 @@ fn ad_run_alpha() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
         if tick == 17u64 {
             if w.players[2].playhead != 0.0f32 || !w.players[2].playing { loopf = 0u64 }
         }
-        // Chaser region loop [0.1, 0.3) (starts tick 10; period 0.2). NOTE:
-        // aud_step wraps region loops inside [start, end) (:198-204) but
-        // aud_render_frame wraps whole streams (:392-393 ignores loop bounds)
-        // - the pins below track that mixed semantics exactly: tick 11 =
-        // 0.25; tick 12: step wraps 0.3125 -> 0.1125, render lands 0.175;
-        // tick 14: step wraps 0.3625 -> 0.1625, render lands 0.225; tick 16:
-        // step wraps 0.4125 -> 0.2125, render lands 0.275. Reported to the
-        // lead as an existing-file finding.
+        // Chaser region loop [0.1, 0.3) (starts tick 10; period 0.2).
+        // Campaign-4 round 61 unified the two playhead wraps and round 63
+        // completed it (gap re-survey N-1/N-3): aud_step (:198-204), the
+        // render advance (:424-429) AND the per-sample index wrap (:398-402)
+        // now share ONE region semantic, so both advancers converge: ticks
+        // 11/12/14/16 = 0.25/0.175/0.225/0.275 hold either way. The
+        // DISCRIMINATING pin is tick 15: in f32 the tick-13 advance lands
+        // ~1.8e-8 BELOW loop_end (0.299999982, no wrap - the re-survey's
+        // exact-arithmetic trace expected 0.1 there), while tick 15 crosses
+        // the bound for real: 0.15 post-fix vs 0.35 if the round-61 render
+        // advance reverts to whole-stream - that revert turns loop RED.
         if tick == 11u64 {
             if !ad_close(w.players[3].playhead, 0.25f32, AD_TOL) { loopf = 0u64 }
         }
@@ -487,6 +490,9 @@ fn ad_run_alpha() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
         }
         if tick == 14u64 {
             if !ad_close(w.players[3].playhead, 0.225f32, AD_TOL) { loopf = 0u64 }
+        }
+        if tick == 15u64 {
+            if !ad_close(w.players[3].playhead, 0.15f32, AD_TOL) { loopf = 0u64 }
         }
         if tick == 16u64 {
             if !ad_close(w.players[3].playhead, 0.275f32, AD_TOL) { loopf = 0u64 }
@@ -612,13 +618,13 @@ fn ad_run_beta() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
     // Listener pose + scripted velocity (aud_set_listener_state, :116).
     let ls0 = niubee.runtime.AudListener { pos: niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), forward: niubee.runtime.v3(0.0f32, 0.0f32, -1.0f32), vel: niubee.runtime.v3(0.0f32, 0.0f32, -1.0f32) }
     niubee.runtime.aud_set_listener_state(mut w, ls0)
-    // Bus volume chain (aud_bus_gain, :476): music 0.5, fx 1.0, master unity.
+    // Bus volume chain (aud_bus_gain, :502): music 0.5, fx 1.0, master unity.
     let bg1 = niubee.runtime.aud_bus_gain(w, 1u64)
     let bg2 = niubee.runtime.aud_bus_gain(w, 2u64)
     let bg0 = niubee.runtime.aud_bus_gain(w, 0u64)
     assert ad_close(bg1, 0.5f32, AD_TOL) && bg2 == 1.0f32 && bg0 == 1.0f32
     obs.push(if ad_close(bg1, 0.5f32, AD_TOL) { 1u64 } else { 0u64 })
-    // --- Stage (a): doppler factor vs separation speed (aud_doppler_factor, :415) ---
+    // --- Stage (a): doppler factor vs separation speed (aud_doppler_factor, :441) ---
     let dop = 1u64
     // Q1 rover separating along +X at half the speed of sound: sep = 170 ->
     //    c/(c+sep) = 340/510 = 2/3.
@@ -637,7 +643,7 @@ fn ad_run_beta() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
     w.players[2].evx = 0.0f32
     let q4 = niubee.runtime.aud_doppler_factor(w, 3u64, AD_C)
     if q4 != 2.0f32 { dop = 0u64 }
-    // Q5 supersonic approach: denominator through zero clamps at the top (:436-439).
+    // Q5 supersonic approach: denominator through zero clamps at the top (:462-465).
     w.players[2].evx = -10000.0f32
     let q5 = niubee.runtime.aud_doppler_factor(w, 3u64, AD_C)
     if q5 != 2.0f32 { dop = 0u64 }
@@ -720,7 +726,7 @@ fn ad_run_beta() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
     det.push(ad_q(c2))
     // --- Stage (e) part 1: rendered silence -> exact-zero spectrum ---
     // Pre-roll frame: nobody plays yet, so aud_render_frame yields exact zeros
-    // and sa_bands must return exact zeros everywhere (:651-652).
+    // and sa_bands must return exact zeros everywhere (:677-678).
     let f0 = niubee.runtime.aud_render_frame(mut w, AD_DT)
     assert f0.len() == 64u64
     let z0 = niubee.runtime.sa_bands(f0, AD_SR.to_f32(), 8u64)
@@ -798,7 +804,7 @@ fn ad_run_beta() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
         }
         if tick == 8u64 {
             // Bed full gain: volume 0.5 * front orientation 1.0 * music bus 0.5
-            // * master 1.0 = 0.25 exact (aud_full_gain, :578).
+            // * master 1.0 = 0.25 exact (aud_full_gain, :604).
             let fg = niubee.runtime.aud_full_gain(w, 1u64)
             if !ad_close(fg, 0.25f32, AD_TOL) { fx = 0u64 }
             obs.push(ad_q(fg))
@@ -816,7 +822,7 @@ fn ad_run_beta() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
             obs.push(ad_q(w.buses[0].cutoff))
         }
         if tick == 14u64 {
-            // Delay-state evolution window opens (aud_set_bus_delay, :496).
+            // Delay-state evolution window opens (aud_set_bus_delay, :522).
             niubee.runtime.aud_set_bus_delay(mut w, 1u64, 0.5f32)
             if w.buses[0].delay_fb != 0.5f32 { fx = 0u64 }
             obs.push(ad_q(w.buses[0].delay_fb))
@@ -824,7 +830,7 @@ fn ad_run_beta() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
         if tick >= 14u64 && tick <= 20u64 {
             // First tap after enabling must equal the raw sample exactly (the
             // per-bus delay memory starts at zero); later taps carry the
-            // feedback state forward (aud_delay_sample, :504).
+            // feedback state forward (aud_delay_sample, :530).
             let x = niubee.runtime.aud_current_sample(w, 1u64)
             let y = niubee.runtime.aud_delay_sample(mut w, 1u64)
             if tick == 14u64 && y != x { fx = 0u64 }
@@ -899,14 +905,17 @@ fn ad_run_beta() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
         if tick == 17u64 {
             if w.players[2].playhead != 0.0f32 || !w.players[2].playing { loopf = 0u64 }
         }
-        // Chaser region loop [0.1, 0.3) (starts tick 10; period 0.2). NOTE:
-        // aud_step wraps region loops inside [start, end) (:198-204) but
-        // aud_render_frame wraps whole streams (:392-393 ignores loop bounds)
-        // - the pins below track that mixed semantics exactly: tick 11 =
-        // 0.25; tick 12: step wraps 0.3125 -> 0.1125, render lands 0.175;
-        // tick 14: step wraps 0.3625 -> 0.1625, render lands 0.225; tick 16:
-        // step wraps 0.4125 -> 0.2125, render lands 0.275. Reported to the
-        // lead as an existing-file finding.
+        // Chaser region loop [0.1, 0.3) (starts tick 10; period 0.2).
+        // Campaign-4 round 61 unified the two playhead wraps and round 63
+        // completed it (gap re-survey N-1/N-3): aud_step (:198-204), the
+        // render advance (:424-429) AND the per-sample index wrap (:398-402)
+        // now share ONE region semantic, so both advancers converge: ticks
+        // 11/12/14/16 = 0.25/0.175/0.225/0.275 hold either way. The
+        // DISCRIMINATING pin is tick 15: in f32 the tick-13 advance lands
+        // ~1.8e-8 BELOW loop_end (0.299999982, no wrap - the re-survey's
+        // exact-arithmetic trace expected 0.1 there), while tick 15 crosses
+        // the bound for real: 0.15 post-fix vs 0.35 if the round-61 render
+        // advance reverts to whole-stream - that revert turns loop RED.
         if tick == 11u64 {
             if !ad_close(w.players[3].playhead, 0.25f32, AD_TOL) { loopf = 0u64 }
         }
@@ -915,6 +924,9 @@ fn ad_run_beta() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
         }
         if tick == 14u64 {
             if !ad_close(w.players[3].playhead, 0.225f32, AD_TOL) { loopf = 0u64 }
+        }
+        if tick == 15u64 {
+            if !ad_close(w.players[3].playhead, 0.15f32, AD_TOL) { loopf = 0u64 }
         }
         if tick == 16u64 {
             if !ad_close(w.players[3].playhead, 0.275f32, AD_TOL) { loopf = 0u64 }

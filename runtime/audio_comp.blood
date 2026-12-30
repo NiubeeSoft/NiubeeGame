@@ -360,6 +360,8 @@ pub fn aud_playing(w: AudioWorld, id: u64) -> bool {
 /// into a single buffer of dt*sr samples - the AudioServer bus equivalent in
 /// pure data. Playheads advance afterwards (loop wraps, non-loop stops), so
 /// successive calls walk the streams like a real playback device would.
+/// Per-sample indices wrap inside the loop region when bounds are set
+/// (campaign-4 round 63 completion of the round-61 unification).
 pub fn aud_render_frame(mut w: AudioWorld, dt: f32) -> Vec<f32> {
     let n = (dt * w.sr.to_f32()).to_u64()
     let out = Vec.filled<f32>(n, 0.0f32)
@@ -368,13 +370,37 @@ pub fn aud_render_frame(mut w: AudioWorld, dt: f32) -> Vec<f32> {
         let p = w.players[i]
         if p.playing && p.stream_n > 0u64 {
             let g = aud_full_gain(w, p.id)
+            // Campaign-4 round 63 (gap re-survey N-1): complete the round-61
+            // loop-wrap unification - the per-sample index wrap below now shares
+            // aud_step's region semantics instead of whole-stream modulo, so a
+            // partial-region loop no longer renders tail samples past loop_end
+            // and never jumps to sample 0 when loop_start > 0. Bounds are
+            // hoisted once per player; the region-less branch keeps the legacy
+            // whole-stream modulo bit-for-bit.
+            let reg_on = false
+            let reg_lo = 0u64
+            let reg_hi = 0u64
+            if p.is_loop && p.loop_end > p.loop_start {
+                let lo_f = p.loop_start * w.sr.to_f32()
+                let hi_f = p.loop_end * w.sr.to_f32()
+                let lo = if lo_f < 0.0f32 { 0u64 } else { lo_f.to_u64() }
+                let hi = if hi_f > p.stream_n.to_f32() { p.stream_n } else { if hi_f < 0.0f32 { 0u64 } else { hi_f.to_u64() } }
+                // Fail-closed mirror of aud_step's region test: a region that
+                // collapses under clamping (hi <= lo) falls back to legacy.
+                if hi > lo { reg_on = true; reg_lo = lo; reg_hi = hi }
+            }
             let j = 0u64
             while j < n {
                 let t = p.playhead + j.to_f32() / w.sr.to_f32()
                 let si_raw = (t * w.sr.to_f32()).to_u64()
                 let si = si_raw
                 let add = true
-                if si >= p.stream_n {
+                if reg_on {
+                    // Wrap into [reg_lo, reg_hi) by whole region periods;
+                    // si >= reg_hi > reg_lo keeps the subtraction safe.
+                    let period = reg_hi - reg_lo
+                    while si >= reg_hi { si = si - period }
+                } else if si >= p.stream_n {
                     if p.is_loop {
                         si = si % p.stream_n
                     } else {

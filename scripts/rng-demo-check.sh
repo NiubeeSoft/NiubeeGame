@@ -28,6 +28,11 @@ echo "$OUT" | grep -q "\[rngdemo\] dual=true" || { echo "FAIL: scenario double-r
 echo "building rng.demo (wasm32-wasip1) ..."
 blood build rng.demo.main --target wasm32-wasip1 -o "$WORK/rng.wasm"
 WOUT=$(node scripts/run-wasm.js "$WORK/rng.wasm")
+# N-4 (re-survey 6): enforce the recorded byte-identity claim - the
+# wasip1 run must be byte-identical to the native one, not merely
+# structurally similar; a lane-divergent float format or extra
+# diagnostic line now fails loudly instead of passing silently.
+[ "$WOUT" = "$OUT" ] || { echo "FAIL: wasip1 output diverged from native"; exit 1; }
 echo "$WOUT"
 echo "$WOUT" | grep -q "\[rngdemo\] checks green" || { echo "FAIL: wasip1 leg not green"; exit 1; }
 echo "$WOUT" | grep -q "\[rngdemo\] cap_tick=120 rng_bit_equal=1" || { echo "FAIL: wasip1 capture contract broken"; exit 1; }
