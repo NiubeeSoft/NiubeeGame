@@ -1,0 +1,333 @@
+namespace quat.demo
+
+// Quaternion composition/interpolation consumer proof (gap re-survey 6
+// finding N-5): the first legitimate headless consumer proving the three dead
+// public ops - quat_mul, quat_normalize and quat_slerp in
+// runtime/quaternion.blood - end to end. The live quat subset today is
+// quat_identity / quat_from_axis_angle / quat_rotate / quat_to_mat4, reaching
+// the engine only through basis_from_quat (runtime/transform.blood:24) and
+// transform_from_trs (runtime/transform.blood:67), e.g. the render-instance
+// transforms at experiments/wasm-probe/main.blood:10519; quat_mul,
+// quat_normalize and quat_slerp had ZERO consumers outside their own test
+// file. This demo consumes all three in the shapes the engine actually uses
+// them (rotation chains feeding basis/camera-forward math), with
+// hand-computed expectations at documented tolerances.
+//
+// Deterministic and timing-free on purpose: no wall clock, no std.perf
+// anywhere (the wasip1 zero-stub is pinned fail-closed in CI and this demo
+// must stay runnable there). Zero runtime increments: pure consumer over
+// niubee.runtime. Precedent: rng-demo / input-demo / audio-demo.
+//
+// Stages (flags gate; values are printed for humans, never gated):
+//   mul   - compose 90-about-X then 90-about-Y; the composed quat rotates the
+//           test vector to the analytically chained single-axis image AND to
+//           the hand-computed triple (0.5, 2.0, -1.0) at 1e-5; order-matters
+//           pin: mul is NOT commutative on the non-commuting pair.
+//   norm  - idempotence (normalize twice == once), unit norm on a 3x-scaled
+//           input (1e-6), normalize(identity) == identity element-wise, and
+//           the zero-vector fail-closed pin: the kernel returns
+//           quat_identity() below norm 1e-8 (runtime/quaternion.blood:43-44)
+//           - never NaN, never div-by-zero.
+//   slerp - endpoint exactness (t=0 -> a, t=1 -> b at 1e-6), midpoint of the
+//           90-to-180 pair equals the 135-degree rotation image
+//           (hand-computed), constant angular speed over 4 samples (equal
+//           steps at 1e-4 rad), and the out-of-range pin: the kernel has NO
+//           t clamp (runtime/quaternion.blood:49-72 carries no range guard),
+//           so slerp(id, r, 2) equals the r*r double-rotation image and
+//           slerp(id, r, -1) equals the r^-1 reverse image - great-circle
+//           extrapolation, i.e. group exponentiation.
+//   cam   - integration relevance: yaw(+30) composed over pitch(-15) with
+//           quat_mul feeds basis_from_quat (the LIVE transform path,
+//           runtime/transform.blood:24-32, consumed via transform_from_trs at
+//           runtime/transform.blood:67-69 and e.g.
+//           experiments/wasm-probe/main.blood:10519); cameras look down local
+//           -Z (runtime/math3d.blood:9), and the composed basis forward axis
+//           matches both the pure quat_rotate path and the hand-computed
+//           chain image at 1e-5, plus basis orthonormality (det == 1,
+//           transpose round trip at 1e-5).
+// The whole scenario runs twice; every observation is element-wise equal and
+// every flag equal (double-run identity).
+
+/// 90 degrees (the runtime test constant, runtime/quaternion_tests.blood:18).
+const QD_HALF_PI: f32 = 1.5707963f32
+
+/// 180 degrees.
+const QD_PI: f32 = 3.1415927f32
+
+/// 135 degrees = 90 + half of (180 - 90): the slerp midpoint expectation.
+const QD_3Q_PI: f32 = 2.3561945f32
+
+/// Camera pitch -15 degrees and yaw +30 degrees (integration stage).
+const QD_PITCH: f32 = -0.2617994f32
+const QD_YAW: f32 = 0.5235988f32
+
+/// Slerp sample times for the constant-speed stage (4 samples, 3 steps).
+const QD_TS: [f32; 4] = [0.0f32, 0.33333334f32, 0.6666667f32, 1.0f32]
+
+/// Tolerances: vector/quaternion images at 1e-5, norms at 1e-6, angular
+/// steps at 1e-4 rad, non-commutativity floor at 1e-4.
+const QD_TOL_V: f32 = 1.0e-5f32
+const QD_TOL_N: f32 = 1.0e-6f32
+const QD_TOL_A: f32 = 1.0e-4f32
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+fn qclose(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+fn vec_close(a: niubee.runtime.Vec3, b: niubee.runtime.Vec3, e: f32) -> bool {
+    qclose(a.x, b.x, e) && qclose(a.y, b.y, e) && qclose(a.z, b.z, e)
+}
+
+fn quat_close(a: niubee.runtime.Quat, b: niubee.runtime.Quat, e: f32) -> bool {
+    qclose(a.x, b.x, e) && qclose(a.y, b.y, e) && qclose(a.z, b.z, e) && qclose(a.w, b.w, e)
+}
+
+fn quat_norm(q: niubee.runtime.Quat) -> f32 {
+    std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+}
+
+/// Geodesic angle between unit quaternions (radians): 2*acos(clamped dot).
+fn quat_ang(a: niubee.runtime.Quat, b: niubee.runtime.Quat) -> f32 {
+    let d = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    let dc = if d > 1.0f32 { 1.0f32 } else { if d < -1.0f32 { -1.0f32 } else { d } }
+    2.0f32 * std.f32.acos(dc)
+}
+
+/// Quantize an f32 observation for human-printed output (audio-demo
+/// precedent: scale + offset keeps negatives representable in the u64 text
+/// lane; all contract-gated values are integer flags, these are diagnostics).
+fn qk(v: f32) -> u64 {
+    return ((v * 1000000.0f32) + 10000000.0f32).to_i64().to_u64()
+}
+
+/// Stage mul: quat_mul composition against the analytically chained
+/// single-axis rotations plus the hand-computed image, and the
+/// order-matters (non-commutativity) pin.
+/// Hand computation: right-handed Rx(90) maps (x,y,z) -> (x,-z,y) and
+/// Ry(90) maps (x,y,z) -> (z,y,-x) (matching mat4_rot_x/mat4_rot_y in
+/// runtime/math3d.blood:101-119, which runtime/quaternion_tests.blood:8-22
+/// pins quat_rotate against). Chaining on v = (1.0, 0.5, -2.0):
+/// Rx(90) gives (1.0, 2.0, 0.5); Ry(90) gives (0.5, 2.0, -1.0).
+fn qd_stage_mul(mut obs: Vec<f32>) -> u64 {
+    let qx = niubee.runtime.quat_from_axis_angle(niubee.runtime.v3(1.0f32, 0.0f32, 0.0f32), QD_HALF_PI)
+    let qy = niubee.runtime.quat_from_axis_angle(niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32), QD_HALF_PI)
+    let v = niubee.runtime.v3(1.0f32, 0.5f32, -2.0f32)
+    // Chained expectation: X first, then Y (quat_mul(a, b) applies b first,
+    // runtime/quaternion.blood:25-26, so the composed quat is mul(qy, qx)).
+    let r1 = niubee.runtime.quat_rotate(qx, v)
+    let expect_chain = niubee.runtime.quat_rotate(qy, r1)
+    let composed = niubee.runtime.quat_rotate(niubee.runtime.quat_mul(qy, qx), v)
+    let chain_ok = vec_close(composed, expect_chain, QD_TOL_V)
+    let hand_ok = vec_close(composed, niubee.runtime.v3(0.5f32, 2.0f32, -1.0f32), QD_TOL_V)
+    obs.push(composed.x)
+    obs.push(composed.y)
+    obs.push(composed.z)
+    // Order matters: on the non-commuting pair the two orders differ
+    // element-wise well above the floor AND rotate the test vector apart.
+    let m1 = niubee.runtime.quat_mul(qx, qy)
+    let m2 = niubee.runtime.quat_mul(qy, qx)
+    let dx = std.f32.abs(m1.x - m2.x)
+    let dy = std.f32.abs(m1.y - m2.y)
+    let dz = std.f32.abs(m1.z - m2.z)
+    let dw = std.f32.abs(m1.w - m2.w)
+    let dmax = std.f32.max(std.f32.max(dx, dy), std.f32.max(dz, dw))
+    let img1 = niubee.runtime.quat_rotate(m1, v)
+    let img2 = niubee.runtime.quat_rotate(m2, v)
+    let nc_ok = dmax > QD_TOL_A && !vec_close(img1, img2, QD_TOL_V)
+    obs.push(dmax)
+    return if chain_ok && hand_ok && nc_ok { 1u64 } else { 0u64 }
+}
+
+/// Stage norm: quat_normalize idempotence, unit norm on scaled input,
+/// identity fixpoint, and the documented zero-vector fail-closed pin.
+fn qd_stage_norm(mut obs: Vec<f32>) -> u64 {
+    let base = niubee.runtime.quat_from_axis_angle(niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32), 0.7f32)
+    let scaled = niubee.runtime.Quat { x: base.x * 3.0f32, y: base.y * 3.0f32, z: base.z * 3.0f32, w: base.w * 3.0f32 }
+    let n1 = niubee.runtime.quat_normalize(scaled)
+    let unit_ok = qclose(quat_norm(n1), 1.0f32, QD_TOL_N)
+    // Direction preserved: normalizing a scaled unit quat recovers it.
+    let dir_ok = quat_close(n1, base, QD_TOL_N)
+    let n2 = niubee.runtime.quat_normalize(n1)
+    let idem_ok = quat_close(n2, n1, QD_TOL_N)
+    let idq = niubee.runtime.quat_identity()
+    let inorm = niubee.runtime.quat_normalize(idq)
+    let ident_ok = inorm.x == 0.0f32 && inorm.y == 0.0f32 && inorm.z == 0.0f32 && inorm.w == 1.0f32
+    // Zero-vector pin per the kernel's documented choice: below norm 1e-8 the
+    // kernel FAILS CLOSED to quat_identity() (runtime/quaternion.blood:43-44)
+    // - no NaN, no division by zero. Pinned exactly, plus a sub-threshold
+    // tiny-norm input taking the same branch.
+    let zq = niubee.runtime.quat_normalize(niubee.runtime.Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 })
+    let zero_ok = zq.x == 0.0f32 && zq.y == 0.0f32 && zq.z == 0.0f32 && zq.w == 1.0f32
+    let tq = niubee.runtime.quat_normalize(niubee.runtime.Quat { x: 1.0e-9f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 })
+    let tiny_ok = tq.x == 0.0f32 && tq.y == 0.0f32 && tq.z == 0.0f32 && tq.w == 1.0f32
+    obs.push(n1.x)
+    obs.push(n1.y)
+    obs.push(n1.z)
+    obs.push(n1.w)
+    obs.push(quat_norm(n1))
+    return if unit_ok && dir_ok && idem_ok && ident_ok && zero_ok && tiny_ok { 1u64 } else { 0u64 }
+}
+
+/// Stage slerp: endpoint exactness, hand-computed midpoint image, constant
+/// angular speed, and the documented out-of-range-t behavior (no clamp in
+/// runtime/quaternion.blood:49-72: great-circle extrapolation).
+fn qd_stage_slerp(mut obs: Vec<f32>) -> u64 {
+    let yaxis = niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32)
+    let a = niubee.runtime.quat_from_axis_angle(yaxis, QD_HALF_PI)
+    let b = niubee.runtime.quat_from_axis_angle(yaxis, QD_PI)
+    let vt = niubee.runtime.v3(0.3f32, -0.7f32, 0.5f32)
+    // Endpoint exactness: t=0 -> a, t=1 -> b within 1e-6.
+    let s0 = niubee.runtime.quat_slerp(a, b, 0.0f32)
+    let s1 = niubee.runtime.quat_slerp(a, b, 1.0f32)
+    let end_ok = quat_close(s0, a, QD_TOL_N) && quat_close(s1, b, QD_TOL_N)
+    // Midpoint: 90 + half of (180 - 90) = 135 degrees about Y; the slerp
+    // midpoint must rotate vt like that hand-computed quaternion and be unit.
+    let mid = niubee.runtime.quat_slerp(a, b, 0.5f32)
+    let q135 = niubee.runtime.quat_from_axis_angle(yaxis, QD_3Q_PI)
+    let mid_ok = quat_close(mid, q135, QD_TOL_V) && qclose(quat_norm(mid), 1.0f32, QD_TOL_N)
+    obs.push(mid.x)
+    obs.push(mid.y)
+    obs.push(mid.z)
+    obs.push(mid.w)
+    // Constant speed: 4 samples at t = 0, 1/3, 2/3, 1 give 3 equal angular
+    // steps of total/3 (total = 90 degrees here).
+    let total = quat_ang(a, b)
+    obs.push(total)
+    let step_target = total / 3.0f32
+    let prev = s0
+    let k = 0u64
+    let speed_ok = 1u64
+    while k < 3u64 {
+        let cur = niubee.runtime.quat_slerp(a, b, QD_TS[k + 1u64])
+        let st = quat_ang(prev, cur)
+        if !qclose(st, step_target, QD_TOL_A) { speed_ok = 0u64 }
+        obs.push(st)
+        prev = cur
+        k = k + 1u64
+    }
+    // Out-of-range t pin: the kernel does NOT clamp (no range guard in
+    // runtime/quaternion.blood:49-72); the formula extrapolates along the
+    // great circle, which is group exponentiation: slerp(id, r, 2) == r*r
+    // (double 90-degree rotation = 180) and slerp(id, r, -1) == r^-1
+    // (reverse 90). Pin both images against hand-computed chains, and pin
+    // that an out-of-range t does NOT collapse onto the endpoint.
+    let idq = niubee.runtime.quat_identity()
+    let e2 = niubee.runtime.quat_slerp(idq, a, 2.0f32)
+    let dbl = niubee.runtime.quat_mul(a, a)
+    let hi_img = niubee.runtime.quat_rotate(e2, vt)
+    let hi_ok = vec_close(hi_img, niubee.runtime.quat_rotate(dbl, vt), QD_TOL_V)
+    let eneg = niubee.runtime.quat_slerp(idq, a, -1.0f32)
+    let qneg = niubee.runtime.quat_from_axis_angle(yaxis, -QD_HALF_PI)
+    let lo_img = niubee.runtime.quat_rotate(eneg, vt)
+    let lo_ok = vec_close(lo_img, niubee.runtime.quat_rotate(qneg, vt), QD_TOL_V)
+    let ext = niubee.runtime.quat_slerp(a, b, -0.25f32)
+    let noclamp_ok = !quat_close(ext, a, QD_TOL_V)
+    obs.push(hi_img.x)
+    obs.push(hi_img.y)
+    obs.push(hi_img.z)
+    obs.push(lo_img.x)
+    obs.push(lo_img.y)
+    obs.push(lo_img.z)
+    return if end_ok && mid_ok && speed_ok == 1u64 && hi_ok && lo_ok && noclamp_ok { 1u64 } else { 0u64 }
+}
+
+/// Stage cam: integration relevance - reproduce the live transform path.
+/// basis_from_quat (runtime/transform.blood:24-32) turns a unit quat into the
+/// node-tree/render-instance Basis used by transform_from_trs
+/// (runtime/transform.blood:67-69), consumed e.g. at
+/// experiments/wasm-probe/main.blood:10519 and runtime/packed_scene_tests
+/// .blood:18. Cameras look down local -Z (runtime/math3d.blood:9), so the
+/// camera forward axis is the basis image of (0,0,-1).
+/// Hand computation on (0,0,-1): pitch -15 about X gives
+/// (0, -sin15, -cos15) = (0, -0.2588190, -0.9659258); yaw +30 about Y gives
+/// (-cos15*sin30, -sin15, -cos15*cos30) = (-0.4829629, -0.2588190,
+/// -0.8365163).
+fn qd_stage_cam(mut obs: Vec<f32>) -> u64 {
+    let xaxis = niubee.runtime.v3(1.0f32, 0.0f32, 0.0f32)
+    let yaxis = niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32)
+    let qpitch = niubee.runtime.quat_from_axis_angle(xaxis, QD_PITCH)
+    let qyaw = niubee.runtime.quat_from_axis_angle(yaxis, QD_YAW)
+    // Pitch first, then yaw: quat_mul(a, b) applies b first
+    // (runtime/quaternion.blood:25-26), so the composed camera quat is
+    // mul(qyaw, qpitch). Normalize folds the norm lane into the live path.
+    let qc = niubee.runtime.quat_normalize(niubee.runtime.quat_mul(qyaw, qpitch))
+    let basis = niubee.runtime.basis_from_quat(qc)
+    let fwd = niubee.runtime.basis_xform(basis, niubee.runtime.v3(0.0f32, 0.0f32, -1.0f32))
+    // Cross-check: the pure quat_mul+quat_rotate path must agree with the
+    // live basis path element-wise.
+    let fwd_q = niubee.runtime.quat_rotate(qc, niubee.runtime.v3(0.0f32, 0.0f32, -1.0f32))
+    let path_ok = vec_close(fwd, fwd_q, QD_TOL_V)
+    let hand_ok = vec_close(fwd, niubee.runtime.v3(-0.4829629f32, -0.2588190f32, -0.8365163f32), QD_TOL_V)
+    // Orthonormality invariant the renderer relies on: det == 1 and the
+    // transpose round trip is the identity (runtime/transform.blood:42-57).
+    let det = niubee.runtime.basis_determinant(basis)
+    let probe = niubee.runtime.v3(0.4f32, -0.2f32, 0.7f32)
+    let rt = niubee.runtime.basis_xform(niubee.runtime.basis_mul(basis, niubee.runtime.basis_transpose(basis)), probe)
+    let orth_ok = qclose(det, 1.0f32, QD_TOL_N) && vec_close(rt, probe, QD_TOL_V)
+    obs.push(fwd.x)
+    obs.push(fwd.y)
+    obs.push(fwd.z)
+    obs.push(det)
+    return if path_ok && hand_ok && orth_ok { 1u64 } else { 0u64 }
+}
+
+/// One full scenario run: all four stages over one shared observation list.
+/// Observation layout (documented for the detail line):
+///   0-2  composed mul image | 3  non-commutative component max-diff
+///   4-7  normalized quat    | 8  its norm
+///   9-12 slerp midpoint     | 13 total angle | 14-16 the three step angles
+///   17-19 out-of-range high image | 20-22 out-of-range low image
+///   23-25 camera forward    | 26 basis determinant
+/// Two runs of this function must produce element-wise equal observations.
+fn qd_scenario() -> (Vec<f32>, u64, u64, u64, u64) {
+    let obs = Vec.new<f32>()
+    let m = qd_stage_mul(mut obs)
+    let n = qd_stage_norm(mut obs)
+    let s = qd_stage_slerp(mut obs)
+    let c = qd_stage_cam(mut obs)
+    return (obs, m, n, s, c)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (oa, ma, na, sa, ca) = qd_scenario()
+    let (ob, mb, nb, sb, cb) = qd_scenario()
+    // Double-run identity: the whole scenario is deterministic - two fresh
+    // runs observe element-wise equal floats AND agree on every flag.
+    let dual = 1u64
+    if oa.len() != ob.len() { dual = 0u64 }
+    let p = 0u64
+    while p < oa.len() {
+        if oa[p] != ob[p] { dual = 0u64 }
+        p = p + 1u64
+    }
+    if ma != mb || na != nb || sa != sb || ca != cb { dual = 0u64 }
+    let n = oa.len()
+    let dual_b = dual == 1u64
+    say("[quatdemo] mul=$ma norm=$na slerp=$sa cam=$ca dual=$dual_b\n")?
+    // Detail line: quantized diagnostics for humans (values printed, not
+    // gated; the flag line above is what the contract greps).
+    let d0 = qk(oa[0])
+    let d1 = qk(oa[1])
+    let d2 = qk(oa[2])
+    let d3 = qk(oa[8])
+    let d4 = qk(oa[13])
+    let d5 = qk(oa[14])
+    let d6 = qk(oa[15])
+    let d7 = qk(oa[16])
+    let d8 = qk(oa[23])
+    let d9 = qk(oa[24])
+    let d10 = qk(oa[25])
+    let d11 = qk(oa[26])
+    say("[quatdemo] detail obs_len=$n comp_img=$d0,$d1,$d2 nlen=$d3 total=$d4 steps=$d5,$d6,$d7 fwd=$d8,$d9,$d10 det=$d11\n")?
+    let ok = ma == 1u64 && na == 1u64 && sa == 1u64 && ca == 1u64 && dual == 1u64
+    if ok { say("[quatdemo] checks green\n")? }
+    if !ok { say("[quatdemo] checks FAILED\n")? }
+    0u8
+}
