@@ -781,6 +781,21 @@ jobs:
           # the telemetry means the tree drive never fired - fail loudly.
           if ($completed -and -not ($out -match "bt=")) { throw "behavior-tree drive did not fire (no bt= telemetry in win-demo output)" }
           Write-Host "win smoke OK (exit=$LASTEXITCODE completed=$completed clean_fail=$clean_fail)"
+          # Campaign-4 round 35: the debug-draw overlay path - a capped run
+          # with NIUBEE_DEBUG_DRAW=1 must complete crash-free and prove the
+          # overlay fired (one-shot dbg=shapes= telemetry). The production
+          # path above stays byte-identical: the env defaults off.
+          $env:NIUBEE_DEBUG_DRAW = "1"
+          $out2 = & .\win-demo.exe 2>&1 | Out-String
+          Write-Host $out2
+          $crash2 = $out2 -match "panic|Validation Error|abort|SIGABRT|access violation"
+          if ($crash2) { throw "crash signature detected in win-demo debug-draw output" }
+          $completed2 = ($LASTEXITCODE -eq 0 -and $out2 -match "stage=begin-ok")
+          $clean_fail2 = ($LASTEXITCODE -ne 0 -and $out2 -match "Ensure wgpu_native\.dll|Exiting")
+          if (-not ($completed2 -or $clean_fail2)) { throw "debug-draw run neither completed the stage chain nor failed with the actionable hint" }
+          if ($completed2 -and -not ($out2 -match "dbg=shapes=")) { throw "debug-draw overlay did not emit shapes" }
+          Remove-Item Env:NIUBEE_DEBUG_DRAW
+          Write-Host "win debug-draw smoke OK (exit=$LASTEXITCODE completed=$completed2)"
 
       - name: Component-library host smoke (Windows)
         shell: pwsh

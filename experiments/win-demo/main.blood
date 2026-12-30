@@ -10,6 +10,13 @@ const K_LEFT: u32 = 1u32
 const K_RIGHT: u32 = 2u32
 const K_JUMP: u32 = 4u32
 
+// Debug-draw overlay colors (packed RGBA8, alpha reserved) - campaign-4
+// round 35, NIUBEE_DEBUG_DRAW.
+const WD_DBG_RED: u32 = 4278190080u32
+const WD_DBG_GREEN: u32 = 16711680u32
+const WD_DBG_YELLOW: u32 = 4294901760u32
+const WD_DBG_CYAN: u32 = 16777215u32
+
 
 fn push_quad(mut v: Vec<f32>, x: f32, y: f32, hw: f32, hh: f32, r: f32, g: f32, b: f32, tile: u64) {
     let re = std.f32.sqrt(r)
@@ -283,11 +290,22 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
         let mv = try { std.num.parse_f64(v)? } catch { std.Malformed { .. } => 0.0f64 }
         if mv > 0.0f64 { max_frames = mv.to_u64() }
     }
+    // Debug-draw overlay toggle (campaign-4 round 35): off by default, so the
+    // production render path stays byte-identical unless explicitly enabled.
+    let debug_draw = false
+    if std.sys.Env.var("NIUBEE_DEBUG_DRAW") is .Some(v) {
+        let dv = try { std.num.parse_f64(v)? } catch { std.Malformed { .. } => 0.0f64 }
+        if dv >= 1.0f64 { debug_draw = true }
+    }
     let decoupled = niubee.host.NiubeeWindowHost.nh_has_decoupled() != 0
     let pres_n = 0u64
     let fps = 0u64
     let prev_keys = 0u32
     let prev_collected = 0u64
+    // Debug-draw shape table: cleared and rebuilt from live world state every
+    // frame when the overlay is on (the per-frame rebuild discipline).
+    let dgw = niubee.runtime.dg_world_new()
+    let dbg_logged = false
     // One-shot BT telemetry: the first chase/patrol decision each logs once so
     // any run log (including CI smoke output) proves the tree is alive.
     let bt_chase_logged = false
@@ -381,6 +399,33 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
         niubee.runtime.font_emit("FPS ${fps}", 8.0f32, 8.0f32, 2.0f32, mut lights)
         niubee.runtime.font_emit("TICK ${w.tick}", 8.0f32, 26.0f32, 2.0f32, mut lights)
         niubee.runtime.font_emit("COLLECTED ${w.collected}", 8.0f32, 44.0f32, 2.0f32, mut lights)
+        // Debug-draw overlay: enemy patrol spans (green lines), chase-colored
+        // AABBs (red while chasing, yellow patrolling - the BT-driven mode
+        // flag made visible) and a player marker (cyan point), appended to the
+        // additive light track AFTER the shake pass so gizmos stay screen-
+        // stable like the HUD. Env off: zero shapes, unchanged output.
+        if debug_draw {
+            niubee.runtime.dg_clear(mut dgw)
+            let pl = w.player
+            let _pm = niubee.runtime.dg_push(mut dgw, niubee.runtime.DgShape { kind: niubee.runtime.DG_POINT, x: pl.x, y: pl.y, hw: 0.0f32, hh: 0.0f32, rgba: WD_DBG_CYAN })
+            let di = 0u64
+            while di < w.ent_n {
+                let e = w.ents[di]
+                if e.alive && e.kind == 1u64 && !e.fly {
+                    let _span = niubee.runtime.dg_push(mut dgw, niubee.runtime.DgShape { kind: niubee.runtime.DG_LINE, x: w.ent_lo[di], y: e.y, hw: w.ent_hi[di], hh: e.y, rgba: WD_DBG_GREEN })
+                    let col = if e.chase { WD_DBG_RED } else { WD_DBG_YELLOW }
+                    let _box = niubee.runtime.dg_push(mut dgw, niubee.runtime.DgShape { kind: niubee.runtime.DG_RECT, x: e.x, y: e.y, hw: e.hw, hh: e.hh, rgba: col })
+                }
+                di = di + 1u64
+            }
+            let _dn = niubee.runtime.dg_emit_instances(dgw, mut lights)
+            // One-shot telemetry: any run log (including CI smoke output) can
+            // prove the overlay is alive - the bt= precedent from round 27.
+            if !dbg_logged && _dn > 0u64 {
+                dbg_logged = true
+                say("win-demo: dbg=shapes=${_dn}\n")?
+            }
+        }
         // Decoupled hosts: K full pipelines per presented frame, then present
         // the latest pooled frame once. Classic hosts (Windows for now): one
         // pipeline whose composite presents straight into the swapchain.

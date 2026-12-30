@@ -195,3 +195,93 @@ test "debug draw: out-of-range shapes and unknown kinds fail closed" {
     // The unknown-kind shape at (20,20) drew nothing.
     assert dgt_rgb(fb, 20u64, 20u64) == 0u64
 }
+// ---------------------------------------------------------------------------
+// R2 instance emission (campaign-4 round 35): dg_emit_instances transforms
+// shapes into host 9-float lanes (push_inst convention: center, half,
+// sqrt-encoded rgb, tile-7 glow uv). Lane assertions use the runtime ATLAS_N
+// formula so they stay self-consistent with the host convention.
+
+fn dge_uv_u() -> f32 {
+    return (7u64 % niubee.runtime.ATLAS_N).to_f32() / niubee.runtime.ATLAS_N.to_f32()
+}
+
+fn dge_uv_v() -> f32 {
+    return (7u64 / niubee.runtime.ATLAS_N).to_f32() / niubee.runtime.ATLAS_N.to_f32()
+}
+
+test "debug draw: point emits one lane quad with sqrt color" {
+    let w = dg_world_new()
+    let _p = dg_push(mut w, dgt_shape(DG_POINT, 10.0f32, 20.0f32, 0.0f32, 0.0f32, DGT_RED))
+    let out = Vec.new<f32>()
+    let n = dg_emit_instances(w, mut out)
+    assert n == 1u64
+    assert out.len() == 9u64
+    assert out[0] == 10.0f32 && out[1] == 20.0f32   // center
+    assert out[2] == 2.0f32 && out[3] == 2.0f32     // small square half
+    // sqrt encoding: red 255/255 = 1.0 -> sqrt 1.0; green/blue zero.
+    assert out[4] == 1.0f32 && out[5] == 0.0f32 && out[6] == 0.0f32
+    assert out[7] == dge_uv_u() && out[8] == dge_uv_v()
+}
+
+test "debug draw: rect emits absolute-half region quad" {
+    let w = dg_world_new()
+    // Negative half-extents normalize (the fb path normalizes corners too).
+    let _r = dg_push(mut w, dgt_shape(DG_RECT, 5.0f32, 6.0f32, -3.0f32, 2.0f32, DGT_GREEN))
+    let out = Vec.new<f32>()
+    let n = dg_emit_instances(w, mut out)
+    assert n == 1u64 && out.len() == 9u64
+    assert out[0] == 5.0f32 && out[1] == 6.0f32
+    assert out[2] == 3.0f32 && out[3] == 2.0f32     // abs halves
+    // Green: sqrt(1.0)=1 on the green channel only.
+    assert out[4] == 0.0f32 && out[5] == 1.0f32 && out[6] == 0.0f32
+}
+
+test "debug draw: circle emits bounding box and skips negative radii" {
+    let w = dg_world_new()
+    let _c = dg_push(mut w, dgt_shape(DG_CIRCLE, 8.0f32, 8.0f32, 4.0f32, 0.0f32, DGT_BLUE))
+    let _n = dg_push(mut w, dgt_shape(DG_CIRCLE, 20.0f32, 20.0f32, -4.0f32, 0.0f32, DGT_BLUE))
+    let out = Vec.new<f32>()
+    let n = dg_emit_instances(w, mut out)
+    // Only the positive-radius circle emits; the quad is its bounding box.
+    assert n == 1u64 && out.len() == 9u64
+    assert out[0] == 8.0f32 && out[1] == 8.0f32
+    assert out[2] == 4.0f32 && out[3] == 4.0f32
+    assert out[4] == 0.0f32 && out[5] == 0.0f32 && out[6] == 1.0f32
+}
+
+test "debug draw: line samples endpoints-inclusive and respects the cap" {
+    let w = dg_world_new()
+    // Horizontal line (0,4) -> (7,4): max extent 7 -> steps = 7/2+1 = 4,
+    // k in 0..=4 -> 5 samples, endpoints included.
+    let _l = dg_push(mut w, dgt_shape(DG_LINE, 0.0f32, 4.0f32, 7.0f32, 4.0f32, DGT_RED))
+    let out = Vec.new<f32>()
+    let n = dg_emit_instances(w, mut out)
+    assert n == 5u64
+    assert out.len() == 45u64
+    // First sample sits at the start point, last at the end point.
+    assert out[0] == 0.0f32 && out[1] == 4.0f32
+    assert out[36] == 7.0f32 && out[37] == 4.0f32
+    // A pathological line clamps at the emission cap.
+    let w2 = dg_world_new()
+    let _big = dg_push(mut w2, dgt_shape(DG_LINE, 0.0f32, 0.0f32, 100000.0f32, 0.0f32, DGT_RED))
+    let out2 = Vec.new<f32>()
+    let n2 = dg_emit_instances(w2, mut out2)
+    assert n2 == DG_EMIT_CAP
+    assert out2.len() == DG_EMIT_CAP * 9u64
+}
+
+test "debug draw: empty world emits nothing and order is preserved" {
+    let out = Vec.new<f32>()
+    let empty = dg_world_new()
+    assert dg_emit_instances(empty, mut out) == 0u64
+    assert out.len() == 0u64
+    // Insertion order: point first, then rect - lanes follow.
+    let w = dg_world_new()
+    let _p = dg_push(mut w, dgt_shape(DG_POINT, 1.0f32, 2.0f32, 0.0f32, 0.0f32, DGT_RED))
+    let _r = dg_push(mut w, dgt_shape(DG_RECT, 3.0f32, 4.0f32, 1.0f32, 1.0f32, DGT_GREEN))
+    let out2 = Vec.new<f32>()
+    let n = dg_emit_instances(w, mut out2)
+    assert n == 2u64 && out2.len() == 18u64
+    assert out2[0] == 1.0f32 && out2[1] == 2.0f32   // point center first
+    assert out2[9] == 3.0f32 && out2[10] == 4.0f32  // rect center second
+}

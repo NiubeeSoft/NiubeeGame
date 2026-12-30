@@ -200,3 +200,79 @@ pub fn fb_draw_shapes(mut fb: Framebuffer, w: DgWorld) {
         i = i + 1u64
     }
 }
+
+/// Maximum instances one emission may produce - the cap on line/circle
+/// sampling so a pathological shape can never flood the host stream.
+pub const DG_EMIT_CAP: u64 = 2048u64
+
+/// Emit debug shapes as host instance lanes (9 floats each: center xy, half
+/// xy, sqrt-encoded rgb, tile-7 glow uv - the push_inst convention the demo
+/// hosts already consume). Callers append the result to whichever additive
+/// stream they choose (the light track keeps gizmos visible over the scene,
+/// the HUD precedent). Per-kind mapping: POINT -> one small quad; RECT -> one
+/// region quad with absolute half-extents (the filled-quad reading; border
+/// semantics stay fb-path-specific); CIRCLE -> one bounding-box quad, negative
+/// radii skipped like the rasterizer; LINE -> small quads sampled every ~2px
+/// along the segment, endpoints included. Emission follows insertion order and
+/// stops at DG_EMIT_CAP instances; returns the count written. Pure data
+/// transform - no framebuffer, no simulation contact.
+pub fn dg_emit_instances(w: DgWorld, mut out: Vec<f32>) -> u64 {
+    let ts = 1.0f32 / niubee.runtime.ATLAS_N.to_f32()
+    let gu = (7u64 % niubee.runtime.ATLAS_N).to_f32() * ts
+    let gv = (7u64 / niubee.runtime.ATLAS_N).to_f32() * ts
+    let emitted = 0u64
+    let i = 0u64
+    while i < w.shapes.len() && emitted < DG_EMIT_CAP {
+        let s = w.shapes[i]
+        let c = s.rgba.to_u64()
+        let r01 = ((c >> 24) & 255u64).to_f32() / 255.0f32
+        let g01 = ((c >> 16) & 255u64).to_f32() / 255.0f32
+        let b01 = ((c >> 8) & 255u64).to_f32() / 255.0f32
+        let cr = std.f32.sqrt(r01)
+        let cg = std.f32.sqrt(g01)
+        let cb = std.f32.sqrt(b01)
+        if s.kind == DG_POINT {
+            out.push(s.x); out.push(s.y)
+            out.push(2.0f32); out.push(2.0f32)
+            out.push(cr); out.push(cg); out.push(cb)
+            out.push(gu); out.push(gv)
+            emitted = emitted + 1u64
+        } else if s.kind == DG_RECT {
+            let ahx = if s.hw < 0.0f32 { -s.hw } else { s.hw }
+            let ahy = if s.hh < 0.0f32 { -s.hh } else { s.hh }
+            out.push(s.x); out.push(s.y)
+            out.push(ahx); out.push(ahy)
+            out.push(cr); out.push(cg); out.push(cb)
+            out.push(gu); out.push(gv)
+            emitted = emitted + 1u64
+        } else if s.kind == DG_CIRCLE {
+            if s.hw >= 0.0f32 {
+                out.push(s.x); out.push(s.y)
+                out.push(s.hw); out.push(s.hw)
+                out.push(cr); out.push(cg); out.push(cb)
+                out.push(gu); out.push(gv)
+                emitted = emitted + 1u64
+            }
+        } else if s.kind == DG_LINE {
+            let x1 = s.hw
+            let y1 = s.hh
+            let dx = if x1 > s.x { x1 - s.x } else { s.x - x1 }
+            let dy = if y1 > s.y { y1 - s.y } else { s.y - y1 }
+            let dm = if dx > dy { dx } else { dy }
+            let steps = (dm / 2.0f32).to_u64() + 1u64
+            let k = 0u64
+            while k <= steps && emitted < DG_EMIT_CAP {
+                let t = if steps == 0u64 { 0.0f32 } else { k.to_f32() / steps.to_f32() }
+                out.push(s.x + (x1 - s.x) * t); out.push(s.y + (y1 - s.y) * t)
+                out.push(1.5f32); out.push(1.5f32)
+                out.push(cr); out.push(cg); out.push(cb)
+                out.push(gu); out.push(gv)
+                emitted = emitted + 1u64
+                k = k + 1u64
+            }
+        }
+        // Unknown kinds emit nothing (fail-closed, rasterizer precedent).
+        i = i + 1u64
+    }
+    return emitted
+}
