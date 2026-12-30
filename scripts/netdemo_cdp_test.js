@@ -62,7 +62,11 @@ function spawnShell(cmd, args, opts) {
 
 async function connectPage(url) {
   const ws = new WebSocket(url);
-  await new Promise((res, rej) => { ws.onopen = res; ws.onerror = () => rej(new Error("ws error")); });
+  await new Promise((res, rej) => {
+    const t = setTimeout(() => rej(new Error("ws connect timeout")), 10000);
+    ws.onopen = () => { clearTimeout(t); res(); };
+    ws.onerror = () => { clearTimeout(t); rej(new Error("ws error")); };
+  });
   let idc = 0;
   const pending = new Map();
   const exceptions = [];
@@ -82,7 +86,8 @@ async function connectPage(url) {
   };
   const send = (method, params = {}) => new Promise((res, rej) => {
     const id = ++idc;
-    pending.set(id, { res, rej });
+    const t = setTimeout(() => { pending.delete(id); rej(new Error("cdp timeout after 15s: " + method)); }, 15000);
+    pending.set(id, { res: (v) => { clearTimeout(t); res(v); }, rej: (e) => { clearTimeout(t); rej(e); } });
     ws.send(JSON.stringify({ id, method, params }));
   });
   const evaluate = async (expression) => {
@@ -162,6 +167,14 @@ async function main() {
     try { server.kill("SIGKILL"); } catch {}
     try { fs.rmSync(userData, { recursive: true, force: true }); } catch {}
   };
+
+  // Global watchdog: any unforeseen hang (unresponsive renderer, stalled socket)
+  // must fail the job loudly instead of burning the runner until GitHub's timeout.
+  const watchdog = setTimeout(() => {
+    console.error("netdemo cdp: WATCHDOG fired after 300s — forcing exit 1");
+    cleanup();
+    process.exit(1);
+  }, 300000);
 
   try {
     // Wait for the DevTools HTTP endpoint.
@@ -329,6 +342,7 @@ async function main() {
 
     A.close(); B.close();
     try { bws.close(); } catch {}
+    clearTimeout(watchdog);
     cleanup();
     console.log(failures === 0 ? "netdemo cdp: all checks green" : `netdemo cdp: ${failures} failure(s)`);
     process.exit(failures === 0 ? 0 : 1);
