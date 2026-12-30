@@ -1,0 +1,375 @@
+namespace input.demo
+
+// Input subsystem consumer proof (gap re-survey finding F-D): the first
+// legitimate headless consumer of the input kernels - input_map bindings,
+// the ia_rebind runtime action layer, gamepad_profile and touch_to_pad -
+// driven entirely by synthetic InputSample-like records. Closes the
+// zero-consumer status: gamepad_profile.blood previously had no consumer
+// outside its own tests, input_actions/touch were probe-gated only, and
+// wasm-web reached pads through the JS DOM instead of touch_to_pad.
+//
+// Deterministic and timing-free on purpose: no real hardware, no wall clock,
+// no std.perf anywhere (the wasip1 zero-stub is pinned fail-closed in CI and
+// this demo must stay runnable there). Zero runtime increments: pure consumer
+// over niubee.runtime.
+//
+// Scenario stages (each asserts element-wise against documented mappings -
+// never folded hashes for equality claims):
+//   rebind     - ia_rebind moves ACT_FIRE off its legacy mouse-button default
+//                onto a key bitmask; the legacy source stops firing, the new
+//                source fires, an out-of-range rebind is refused.
+//   fire_order - a fixed 8-frame script; the rebound action fires exactly on
+//                frames 3, 4 and 6 and never before frame 3.
+//   axis       - InputMap pad-axis bindings with deadzones: im_axis passes
+//                raw*dir verbatim when |raw*dir| >= deadzone and 0.0 below
+//                (runtime/input_map.blood:157-179); input_deadzone rescales
+//                outside the zone (runtime/input_actions.blood:106-113);
+//                im_is_down honors the same deadzone for axis-style bindings
+//                (runtime/input_map.blood:142-148).
+//   gp         - gp_apply over synthetic raw axes: linear deadzone, gain,
+//                inversion, clamp (runtime/gamepad_profile.blood:58-83).
+//   profile_rt - gp_save -> gp_try_load round trip; the loaded profile is
+//                behaviorally identical on continued samples (element-wise,
+//                exact) and re-serializes to the same text; malformed text
+//                yields None (fail-safe hot reload, runtime/gamepad_profile
+//                .blood:93-96).
+//   touch      - touch_to_pad over synthetic coordinates equals the
+//                documented v1 zone layout (runtime/touch.blood:8-15)
+//                field-wise within 1e-6, plus the no-touch PAD_ZERO pin.
+// The whole scenario runs twice; every observation and flag must be
+// element-wise equal (double-run identity). Values are printed for humans;
+// the greppable lines gate the shape (rng-demo/perf-demo precedent).
+
+/// Frames in the rebound-fire script.
+const ID_FRAMES: u64 = 8u64
+
+/// Key bitmask the rebind moves ACT_FIRE onto (host NH_KEY contract bit 3).
+const ID_KEY_NEW: u32 = 8u32
+
+/// Mouse-button bit of the legacy ACT_FIRE default (bit 0 = left button).
+const ID_BTN_OLD: u32 = 1u32
+
+/// Screen size for the touch stage (documented v1 zone layout reference).
+const ID_W: f32 = 800.0f32
+const ID_H: f32 = 480.0f32
+
+/// Raw pad-axis values probed by the axis stage: below dz, exactly at dz,
+/// above dz, negative above dz, and zero.
+const ID_AXIS_RAWS: [f32; 5] = [0.1f32, 0.2f32, 0.5f32, -0.7f32, 0.0f32]
+
+/// Action deadzone shared by both axis bindings.
+const ID_DZ: f32 = 0.2f32
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+fn id_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+/// Quantize for the observation series (double-run identity comparisons
+/// only; value assertions use exact/close f32 comparisons, never these).
+fn id_q(v: f32) -> i64 {
+    return (v * 1000.0f32).to_i64()
+}
+
+/// Keys held per script frame: the rebound key fires on frames 3, 4, 6.
+fn id_script_keys(t: u64) -> u32 {
+    if t == 3u64 || t == 4u64 || t == 6u64 { return ID_KEY_NEW }
+    return 0u32
+}
+
+/// Buttons held per script frame: frame 1 presses the LEGACY fire source
+/// (must not fire after the rebind), frame 6 stacks it with the new key.
+fn id_script_btns(t: u64) -> u32 {
+    if t == 1u64 || t == 6u64 { return ID_BTN_OLD }
+    return 0u32
+}
+
+/// Documented im_axis mapping (runtime/input_map.blood:157-179): the first
+/// axis binding whose |raw*dir| passes the deadzone returns raw*dir verbatim,
+/// otherwise 0.0. Mirrored here so the contract compares against the doc,
+/// not against the implementation's own output.
+fn id_expect_axis(raw: f32, dir: f32, dz: f32) -> f32 {
+    let scaled = raw * dir
+    let a = if scaled < 0.0f32 { -scaled } else { scaled }
+    if a >= dz && a > 0.0f32 { return scaled }
+    return 0.0f32
+}
+
+fn id_src_axis(v: f32) -> niubee.runtime.InputSource {
+    let s = niubee.runtime.input_source_new()
+    s.pad_axes[0] = v
+    return s
+}
+
+/// Stages 1+2: ia_rebind moves ACT_FIRE off the legacy mouse-button default
+/// onto ID_KEY_NEW; then the fixed 8-frame script must fire the rebound
+/// action exactly on frames 3, 4, 6 - never before, never on the legacy
+/// source alone. Returns (rebind flag, fire_order flag).
+fn id_stage_rebind(mut obs: Vec<i64>) -> (u64, u64) {
+    // Legacy baseline: fresh bindings, the old mouse-button source fires.
+    let b0 = niubee.runtime.input_bindings_new()
+    let s_old = niubee.runtime.input_source_new()
+    s_old.btns = ID_BTN_OLD
+    let legacy = niubee.runtime.input_button_b(niubee.runtime.ACT_FIRE, s_old, b0)
+    obs.push(if legacy { 1i64 } else { 0i64 })
+    // The rebind itself must be accepted...
+    let b = niubee.runtime.input_bindings_new()
+    let ok = niubee.runtime.ia_rebind(mut b, niubee.runtime.ACT_FIRE, ID_KEY_NEW)
+    obs.push(if ok { 1i64 } else { 0i64 })
+    // ...and an out-of-range action must be refused.
+    let oor = niubee.runtime.ia_rebind(mut b, 99u64, 1u32)
+    obs.push(if oor { 0i64 } else { 1i64 })
+    // Post-rebind source discrimination under the same query.
+    let s_new = niubee.runtime.input_source_new()
+    s_new.keys = ID_KEY_NEW
+    let old_stops = !niubee.runtime.input_button_b(niubee.runtime.ACT_FIRE, s_old, b)
+    let new_fires = niubee.runtime.input_button_b(niubee.runtime.ACT_FIRE, s_new, b)
+    obs.push(if old_stops { 1i64 } else { 0i64 })
+    obs.push(if new_fires { 1i64 } else { 0i64 })
+    let rb_ok = legacy && ok && !oor && old_stops && new_fires
+    // Fire-order script: element-wise against the documented frame table.
+    let fo_ok = 1u64
+    let t = 0u64
+    while t < ID_FRAMES {
+        let src = niubee.runtime.input_source_new()
+        src.keys = id_script_keys(t)
+        src.btns = id_script_btns(t)
+        let fired = niubee.runtime.input_button_b(niubee.runtime.ACT_FIRE, src, b)
+        let want = t == 3u64 || t == 4u64 || t == 6u64
+        obs.push(if fired { 1i64 } else { 0i64 })
+        if fired != want { fo_ok = 0u64 }
+        t = t + 1u64
+    }
+    return ((if rb_ok { 1u64 } else { 0u64 }), fo_ok)
+}
+
+/// Stage 3: InputMap pad-axis bindings with deadzones. im_axis must equal the
+/// documented mapping element-wise (exact: pass-through is bit-exact by
+/// construction), input_deadzone must match its documented rescale formula,
+/// and im_is_down must honor the same deadzone for axis-style bindings.
+fn id_stage_axis(mut obs: Vec<i64>) -> u64 {
+    let m = niubee.runtime.im_new()
+    assert niubee.runtime.im_bind(mut m, 1u64, niubee.runtime.IM_B_PAD_AXIS, 0u64, 1.0f32)
+    assert niubee.runtime.im_bind(mut m, 2u64, niubee.runtime.IM_B_PAD_AXIS, 0u64, -1.0f32)
+    niubee.runtime.im_set_deadzone(mut m, 1u64, ID_DZ)
+    niubee.runtime.im_set_deadzone(mut m, 2u64, ID_DZ)
+    let ok = 1u64
+    let i = 0u64
+    while i < ID_AXIS_RAWS.len() {
+        let raw = ID_AXIS_RAWS[i]
+        let s = id_src_axis(raw)
+        let a1 = niubee.runtime.im_axis(m, 1u64, s)
+        let a2 = niubee.runtime.im_axis(m, 2u64, s)
+        let e1 = id_expect_axis(raw, 1.0f32, ID_DZ)
+        let e2 = id_expect_axis(raw, -1.0f32, ID_DZ)
+        obs.push(id_q(a1))
+        obs.push(id_q(a2))
+        if a1 != e1 { ok = 0u64 }
+        if a2 != e2 { ok = 0u64 }
+        i = i + 1u64
+    }
+    // im_is_down on axis-style bindings past/below the deadzone.
+    let hi = id_src_axis(0.5f32)
+    let lo = id_src_axis(0.1f32)
+    let down_hi = niubee.runtime.im_is_down(m, 1u64, hi)
+    let down_lo = niubee.runtime.im_is_down(m, 1u64, lo)
+    obs.push(if down_hi { 1i64 } else { 0i64 })
+    obs.push(if down_lo { 1i64 } else { 0i64 })
+    if !down_hi || down_lo { ok = 0u64 }
+    // Radial deadzone rescale (runtime/input_actions.blood:106-113): the
+    // documented formula mirrored independently below.
+    let d1 = niubee.runtime.input_deadzone(0.5f32, ID_DZ)
+    let d0 = niubee.runtime.input_deadzone(0.1f32, ID_DZ)
+    let e_d1 = (0.5f32 - ID_DZ) / (1.0f32 - ID_DZ)
+    obs.push(id_q(d1))
+    obs.push(id_q(d0))
+    if d1 != e_d1 || d0 != 0.0f32 { ok = 0u64 }
+    // Composed AX_HORIZ reads the stick through the documented 0.15 deadzone
+    // (runtime/input_actions.blood:87-94).
+    let sh = id_src_axis(0.5f32)
+    let ax = niubee.runtime.input_axis(niubee.runtime.AX_HORIZ, sh)
+    let e_ax = (0.5f32 - 0.15f32) / (1.0f32 - 0.15f32)
+    obs.push(id_q(ax))
+    if ax != e_ax { ok = 0u64 }
+    return ok
+}
+
+/// Stage 4: gp_apply over synthetic raw axes - linear deadzone, gain,
+/// inversion and clamp (runtime/gamepad_profile.blood:58-83). Returns the
+/// profile for the round-trip stage plus the stage flag.
+fn id_stage_gp(mut obs: Vec<i64>) -> (niubee.runtime.GpProfile, u64) {
+    let p = niubee.runtime.gp_new()
+    p.radial_deadzone = 0.0f32
+    assert niubee.runtime.gp_add_axis(mut p, niubee.runtime.GpAxisMap { index: 0u64, invert: false, deadzone: 0.2f32, gain: 2.0f32, pair: -1i64 })
+    assert niubee.runtime.gp_add_axis(mut p, niubee.runtime.GpAxisMap { index: 1u64, invert: true, deadzone: 0.0f32, gain: 1.0f32, pair: -1i64 })
+    let ok = 1u64
+    // Frame 0: 0.5 passes dz 0.2, x2 gain -> 1.0 clamped; inverted 0.5 -> -0.5.
+    let f0 = [0.5f32, 0.5f32, 0.0f32, 0.0f32]
+    let o0 = niubee.runtime.gp_apply(p, f0)
+    // Frame 1: below the deadzone zeroes.
+    let f1 = [0.1f32, 0.0f32, 0.0f32, 0.0f32]
+    let o1 = niubee.runtime.gp_apply(p, f1)
+    // Frame 2: gain pushes past 1 and clamps; the inverted negative flips.
+    let f2 = [0.9f32, -0.3f32, 0.0f32, 0.0f32]
+    let o2 = niubee.runtime.gp_apply(p, f2)
+    let j = 0u64
+    while j < 4u64 {
+        obs.push(id_q(o0[j]))
+        obs.push(id_q(o1[j]))
+        obs.push(id_q(o2[j]))
+        j = j + 1u64
+    }
+    if !id_close(o0[0], 1.0f32, 1.0e-6) || !id_close(o0[1], -0.5f32, 1.0e-6) { ok = 0u64 }
+    if o1[0] != 0.0f32 || o1[1] != 0.0f32 { ok = 0u64 }
+    if !id_close(o2[0], 1.0f32, 1.0e-6) || !id_close(o2[1], 0.3f32, 1.0e-6) { ok = 0u64 }
+    // Unmapped physical axes never appear in the output.
+    if o0[2] != 0.0f32 || o0[3] != 0.0f32 || o1[2] != 0.0f32 || o1[3] != 0.0f32 || o2[2] != 0.0f32 || o2[3] != 0.0f32 { ok = 0u64 }
+    return (p, ok)
+}
+
+/// Stage 5: gp_save -> gp_try_load round trip. The loaded profile must behave
+/// identically on continued samples (element-wise, exact - gp_apply is pure),
+/// re-serialize to the same text, and malformed text must yield None so the
+/// previous profile stays in effect (fail-safe hot reload).
+fn id_stage_profile_rt(p: niubee.runtime.GpProfile, mut obs: Vec<i64>) -> u64 {
+    let ok = 1u64
+    // Malformed reload yields None (previous-profile-stays semantics).
+    let bad = niubee.runtime.gp_try_load("{broken")
+    if bad is .None {
+        obs.push(1i64)
+    } else {
+        obs.push(0i64)
+        ok = 0u64
+    }
+    let text = niubee.runtime.gp_save(p)
+    // Continued samples, distinct from the stage-4 frames. Documented
+    // expectations: 0.45 passes dz 0.2 x2 -> 0.9; -0.25 passes dz -> -0.5
+    // and inverted 0.6 -> -0.6; unmapped axes 2/3 stay zero.
+    let c0 = [0.45f32, 0.0f32, 0.0f32, 0.0f32]
+    let c1 = [-0.25f32, 0.6f32, 0.0f32, 0.0f32]
+    let c2 = [0.0f32, 0.0f32, 0.3f32, 0.3f32]
+    if niubee.runtime.gp_try_load(text) is .Some(p2) {
+        let a0 = niubee.runtime.gp_apply(p, c0)
+        let b0 = niubee.runtime.gp_apply(p2, c0)
+        let a1 = niubee.runtime.gp_apply(p, c1)
+        let b1 = niubee.runtime.gp_apply(p2, c1)
+        let a2 = niubee.runtime.gp_apply(p, c2)
+        let b2 = niubee.runtime.gp_apply(p2, c2)
+        // Element-wise behavioral identity across the save seam (exact).
+        let k = 0u64
+        while k < 4u64 {
+            let e0 = if a0[k] == b0[k] { 1i64 } else { 0i64 }
+            let e1 = if a1[k] == b1[k] { 1i64 } else { 0i64 }
+            let e2 = if a2[k] == b2[k] { 1i64 } else { 0i64 }
+            obs.push(e0)
+            obs.push(e1)
+            obs.push(e2)
+            if e0 != 1i64 || e1 != 1i64 || e2 != 1i64 { ok = 0u64 }
+            k = k + 1u64
+        }
+        // Quantized outputs of the loaded profile (identity series only).
+        obs.push(id_q(b0[0]))
+        obs.push(id_q(b1[0]))
+        obs.push(id_q(b1[1]))
+        // Documented continued-sample values on the loaded profile.
+        if !id_close(b0[0], 0.9f32, 1.0e-6) || !id_close(b1[0], -0.5f32, 1.0e-6) || !id_close(b1[1], -0.6f32, 1.0e-6) { ok = 0u64 }
+        if b2[0] != 0.0f32 || b2[1] != 0.0f32 || b2[2] != 0.0f32 || b2[3] != 0.0f32 { ok = 0u64 }
+        // Re-serialization identity: the round trip is text-stable.
+        if niubee.runtime.gp_save(p2) == text {
+            obs.push(1i64)
+        } else {
+            obs.push(0i64)
+            ok = 0u64
+        }
+    } else {
+        // Fail-closed: a failed load is a broken contract, not a skip.
+        ok = 0u64
+        obs.push(0i64)
+    }
+    return ok
+}
+
+/// Stage 6: touch_to_pad over synthetic coordinates equals the documented v1
+/// zone layout (runtime/touch.blood:8-15) field-wise within 1e-6 - the
+/// kernel's first native consumer (F-D: wasm-web previously reached pads only
+/// through the JS DOM path, leaving touch_to_pad probe-gated).
+fn id_stage_touch(mut obs: Vec<i64>) -> u64 {
+    let ok = 1u64
+    // Case 1: stick slightly right of the quarter anchor + jump finger.
+    let pts1: [niubee.runtime.TouchPoint; 2] = [
+        niubee.runtime.TouchPoint { x: 300.0f32, y: 240.0f32 },
+        niubee.runtime.TouchPoint { x: 700.0f32, y: 440.0f32 },
+    ]
+    let p1 = niubee.runtime.touch_to_pad(pts1, 2u64, ID_W, ID_H)
+    let want1 = niubee.runtime.PadState { left_x: 0.5f32, right_x: 0.0f32, btn_a: true, btn_b: false, btn_start: false }
+    let c1 = id_close(p1.left_x, want1.left_x, 1.0e-6) && p1.right_x == want1.right_x && p1.btn_a == want1.btn_a && p1.btn_b == want1.btn_b && p1.btn_start == want1.btn_start
+    obs.push(if c1 { 1i64 } else { 0i64 })
+    obs.push(id_q(p1.left_x))
+    if !c1 { ok = 0u64 }
+    // Case 2: stick left of the anchor + start + btn_b fingers.
+    let pts2: [niubee.runtime.TouchPoint; 3] = [
+        niubee.runtime.TouchPoint { x: 100.0f32, y: 240.0f32 },
+        niubee.runtime.TouchPoint { x: 600.0f32, y: 48.0f32 },
+        niubee.runtime.TouchPoint { x: 600.0f32, y: 240.0f32 },
+    ]
+    let p2 = niubee.runtime.touch_to_pad(pts2, 3u64, ID_W, ID_H)
+    let want2 = niubee.runtime.PadState { left_x: -0.5f32, right_x: 0.0f32, btn_a: false, btn_b: true, btn_start: true }
+    let c2 = id_close(p2.left_x, want2.left_x, 1.0e-6) && p2.right_x == want2.right_x && p2.btn_a == want2.btn_a && p2.btn_b == want2.btn_b && p2.btn_start == want2.btn_start
+    obs.push(if c2 { 1i64 } else { 0i64 })
+    obs.push(id_q(p2.left_x))
+    if !c2 { ok = 0u64 }
+    // No touches => PAD_ZERO (documented at runtime/touch.blood:23-24).
+    let none: [niubee.runtime.TouchPoint; 1] = [niubee.runtime.TouchPoint { x: 0.0f32, y: 0.0f32 }]
+    let pz = niubee.runtime.touch_to_pad(none, 0u64, ID_W, ID_H)
+    let cz = pz.left_x == niubee.runtime.PAD_ZERO.left_x && pz.right_x == niubee.runtime.PAD_ZERO.right_x && pz.btn_a == niubee.runtime.PAD_ZERO.btn_a && pz.btn_b == niubee.runtime.PAD_ZERO.btn_b && pz.btn_start == niubee.runtime.PAD_ZERO.btn_start
+    obs.push(if cz { 1i64 } else { 0i64 })
+    if !cz { ok = 0u64 }
+    // Determinism: the same synthetic points map identically on re-query.
+    let p1b = niubee.runtime.touch_to_pad(pts1, 2u64, ID_W, ID_H)
+    let cd = p1b.left_x == p1.left_x && p1b.btn_a == p1.btn_a && p1b.btn_b == p1.btn_b && p1b.btn_start == p1.btn_start
+    obs.push(if cd { 1i64 } else { 0i64 })
+    if !cd { ok = 0u64 }
+    return ok
+}
+
+/// One full scenario run. Returns the observation series (every per-sample
+/// result, element-wise comparable) plus the six stage flags. Two runs of
+/// this function must produce element-wise equal series and equal flags.
+fn id_scenario() -> (Vec<i64>, u64, u64, u64, u64, u64, u64) {
+    let obs = Vec.new<i64>()
+    let (rb, fo) = id_stage_rebind(mut obs)
+    let ax = id_stage_axis(mut obs)
+    let (gp_prof, gp) = id_stage_gp(mut obs)
+    let pr = id_stage_profile_rt(gp_prof, mut obs)
+    let tc = id_stage_touch(mut obs)
+    return (obs, rb, fo, ax, gp, pr, tc)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (oa, ra, fa, aa, ga, pa, ta) = id_scenario()
+    let (ob, rb, fb, ab, gb, pb, tb) = id_scenario()
+    // Double-run identity: the whole scenario is deterministic - two fresh
+    // runs observe the same element-wise series AND agree on every flag.
+    let dual = 1u64
+    if oa.len() != ob.len() { dual = 0u64 }
+    let i = 0u64
+    while i < oa.len() {
+        if oa[i] != ob[i] { dual = 0u64 }
+        i = i + 1u64
+    }
+    if ra != rb || fa != fb || aa != ab || ga != gb || pa != pb || ta != tb { dual = 0u64 }
+    let n = oa.len()
+    let dual_b = dual == 1u64
+    say("[inp] rebind=$ra fire_order=$fa axis=$aa gp=$ga profile_rt=$pa touch=$ta dual=$dual_b\n")?
+    say("[inp] detail obs_len=$n fire_frames=3,4,6 axis_dz=$ID_DZ\n")?
+    let ok = ra == 1u64 && fa == 1u64 && aa == 1u64 && ga == 1u64 && pa == 1u64 && ta == 1u64 && dual == 1u64
+    if ok { say("[inp] checks green\n")? }
+    if !ok { say("[inp] checks FAILED\n")? }
+    0u8
+}
