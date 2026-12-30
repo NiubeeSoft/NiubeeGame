@@ -779,3 +779,89 @@ test "bt: identical worlds stay identical across decorator sequences" {
     assert a.elapsed == b.elapsed
     assert bt_same(a, b)
 }
+
+// ---------------------------------------------------------------------------
+// R6 serialization (campaign-4 round 31): bt_save/bt_load persist a whole
+// world - structure, states, deadlines and clock - behind an integrity canary
+// and a strict structural refusal matrix (GameSave precedent).
+
+test "bt: save-load round trip is bit-identical and behaviorally equivalent" {
+    // A decorator tree ticked through a resolve cycle so states, deadlines
+    // and the clock are all non-default before saving.
+    let w = bt_build_decor()
+    let _e1 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    let _r = bt_resolve(mut w, 4u64, true)
+    let _e2 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    assert w.elapsed == 1.0f32
+    let text = bt_save(w)
+    let back = bt_load(text)
+    if back.is_none() { assert false }
+    let w2 = back.unwrap_or(bt_world_new())
+    // Structural identity: every node field, the clock, all of it.
+    assert bt_same(w, w2)
+    // Behavioral equivalence: the loaded world ticks identically - same
+    // cooldown deadline, same inversion, same event stream.
+    let ea = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    let eb = bt_tick(mut w2, 0.5f32, bt_ctx0(0.0f32))
+    assert ea.len() == eb.len()
+    let k = 0u64
+    while k < ea.len() {
+        assert ea[k].node == eb[k].node && ea[k].kind == eb[k].kind
+        assert ea[k].tag == eb[k].tag && ea[k].arg == eb[k].arg
+        k = k + 1u64
+    }
+}
+
+test "bt: load refuses malformed, wrong-version, tampered and invalid tables" {
+    let w = bt_build_decor()
+    let good = bt_save(w)
+    // Malformed JSON refuses.
+    assert bt_load("{ not json").is_none()
+    assert bt_load("").is_none()
+    // Wrong version refuses.
+    let sv = BtSave { version: 2u64, elapsed: w.elapsed, nodes: w.nodes.clone(), checksum: bt_fold(w) }
+    assert bt_load(std.json.encode(sv)).is_none()
+    // Checksum tamper refuses (the canary earns its keep).
+    let bad_chk = BtSave { version: BT_SAVE_VERSION, elapsed: w.elapsed, nodes: w.nodes.clone(), checksum: bt_fold(w) + 1u64 }
+    assert bt_load(std.json.encode(bad_chk)).is_none()
+    // Duplicate ids refuse even with a valid checksum for the table.
+    let dn = w.nodes[0]
+    let dn2 = BtNode { id: dn.id, parent: BT_NO_PARENT, first_child: BT_NO_PARENT, next_sibling: BT_NO_PARENT, kind: dn.kind, tag: dn.tag, arg: dn.arg, param_idx: dn.param_idx, state: dn.state, timer: dn.timer }
+    let dup_nodes = Vec.new<BtNode>()
+    dup_nodes.push(dn)
+    dup_nodes.push(dn2)
+    let dup_w = BtWorld { nodes: dup_nodes.clone(), elapsed: 0.0f32 }
+    let dup_sv = BtSave { version: BT_SAVE_VERSION, elapsed: 0.0f32, nodes: dup_nodes, checksum: bt_fold(dup_w) }
+    assert bt_load(std.json.encode(dup_sv)).is_none()
+    // Dangling parent link refuses.
+    let dg = BtNode { id: 1u64, parent: 999i64, first_child: BT_NO_PARENT, next_sibling: BT_NO_PARENT, kind: BT_KIND_ACTION, tag: 0u64, arg: 0.0f32, param_idx: 0u64, state: BT_STATE_IDLE, timer: 0.0f32 }
+    let dang_nodes = Vec.new<BtNode>()
+    dang_nodes.push(dg)
+    let dang_w = BtWorld { nodes: dang_nodes.clone(), elapsed: 0.0f32 }
+    let dang_sv = BtSave { version: BT_SAVE_VERSION, elapsed: 0.0f32, nodes: dang_nodes, checksum: bt_fold(dang_w) }
+    assert bt_load(std.json.encode(dang_sv)).is_none()
+    // Over-capacity node count refuses.
+    let big_nodes = Vec.new<BtNode>()
+    let bi = 0u64
+    while bi <= BT_MAX_NODES {
+        big_nodes.push(BtNode { id: bi, parent: BT_NO_PARENT, first_child: BT_NO_PARENT, next_sibling: BT_NO_PARENT, kind: BT_KIND_ACTION, tag: bi, arg: 0.0f32, param_idx: 0u64, state: BT_STATE_IDLE, timer: 0.0f32 })
+        bi = bi + 1u64
+    }
+    let big_w = BtWorld { nodes: big_nodes.clone(), elapsed: 0.0f32 }
+    let big_sv = BtSave { version: BT_SAVE_VERSION, elapsed: 0.0f32, nodes: big_nodes, checksum: bt_fold(big_w) }
+    assert bt_load(std.json.encode(big_sv)).is_none()
+    // The good save still loads after all that.
+    let ok = bt_load(good)
+    if ok.is_none() { assert false }
+}
+
+test "bt: empty world round-trips through save and load" {
+    let w = bt_world_new()
+    let text = bt_save(w)
+    let back = bt_load(text)
+    if back.is_none() { assert false }
+    let w2 = back.unwrap_or(bt_world_new())
+    assert w2.nodes.len() == 0u64
+    assert w2.elapsed == 0.0f32
+    assert bt_same(w, w2)
+}

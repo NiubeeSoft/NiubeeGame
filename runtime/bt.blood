@@ -41,6 +41,11 @@ namespace niubee.runtime
 // child finishes, blocking re-entry until it passes). The world gains a
 // monotonic elapsed-time field accumulated by bt_tick; the node timer field
 // finally earns its purpose as the cooldown deadline slot.
+//
+// Round 31 increment 6 adds serialization: bt_save/bt_load persist a whole
+// world (structure, state and clock) as a versioned JSON record behind an
+// integrity canary, following the GameSave precedent - the foundation for
+// hot-swapping decision logic and for persistence across sessions.
 
 /// Maximum nodes in one tree world (lifecycle LC_MAX_NODES precedent).
 pub const BT_MAX_NODES: u64 = 64u64
@@ -105,7 +110,7 @@ pub const BT_CTX_SLOTS: u64 = 8u64
 /// the game-defined action code or condition kind, arg its payload/threshold,
 /// param_idx the context-vector slot conditions read, state the resumption cursor
 /// and timer future decorator support (zero in v1).
-@derive(Copy) pub struct BtNode {
+@derive(Copy, std.Json) pub struct BtNode {
     pub id: u64
     /// Parent node id, or BT_NO_PARENT for roots.
     pub parent: i64
@@ -502,4 +507,112 @@ pub fn bt_reset(mut w: BtWorld) {
         w.nodes[i].timer = 0.0f32
         i = i + 1u64
     }
+}
+
+
+/// Save format version (BT_SAVE_VERSION): v1 carries the full world - structure,
+/// node states, cooldown deadlines and the world clock. Future evolution follows
+/// the GameSave dual-struct migration pattern (frozen legacy shape + forward
+/// migration); std.json.decode's strictness makes missing required keys a loud
+/// refusal, so additive defaulted fields stay compatible.
+pub const BT_SAVE_VERSION: u64 = 1u64
+
+/// The serialized behavior-tree world: version, clock, node table and an
+/// integrity checksum over everything else (GameSave gs_fold precedent).
+@derive(std.Json) pub struct BtSave {
+    pub version: u64
+    pub elapsed: f32
+    pub nodes: Vec<BtNode>
+    pub checksum: u64
+}
+
+
+/// Integrity canary over the save contents (GameSave gs_fold precedent): the
+/// mod-1e9+7 step keeps every intermediate below 31 * (1e9+7), far under u64
+/// range, so the multiply never traps - the sanctioned exception to the
+/// ADD/XOR/shift-only rule for unmodded test folds (R22 lesson: the trap class
+/// is UNMODDED h*31 accumulation). Every lane passes through % mod_v before
+/// joining: raw u64 lanes from hand-edited JSON may be huge, and a wrapped
+/// negative link would otherwise overflow the sum. f32 lanes mix through
+/// net_milli-style milli-unit quantization, so the canary detects milli-scale
+/// tampering with positions, durations and deadlines.
+fn bt_fold(w: BtWorld) -> u64 {
+    let mod_v = 1000000007u64
+    let h = (w.elapsed * 1000.0f32 + 10000000.0f32).to_i64().to_u64() % mod_v
+    let i = 0u64
+    while i < w.nodes.len() {
+        let n = w.nodes[i]
+        h = (h * 31u64 + n.id % mod_v) % mod_v
+        h = (h * 31u64 + n.parent.to_u64() % mod_v) % mod_v
+        h = (h * 31u64 + n.first_child.to_u64() % mod_v) % mod_v
+        h = (h * 31u64 + n.next_sibling.to_u64() % mod_v) % mod_v
+        h = (h * 31u64 + n.kind % mod_v) % mod_v
+        h = (h * 31u64 + n.tag % mod_v) % mod_v
+        h = (h * 31u64 + (n.arg * 1000.0f32 + 10000000.0f32).to_i64().to_u64() % mod_v) % mod_v
+        h = (h * 31u64 + n.param_idx % mod_v) % mod_v
+        h = (h * 31u64 + n.state % mod_v) % mod_v
+        h = (h * 31u64 + (n.timer * 1000.0f32 + 10000000.0f32).to_i64().to_u64() % mod_v) % mod_v
+        i = i + 1u64
+    }
+    return h
+}
+
+
+/// Serialize a whole tree world - structure, states, deadlines and clock - into
+/// the versioned JSON save text (GameSave gs_save_text precedent). Composes
+/// bt_fold for the integrity canary and std.json.encode over the BtSave record.
+pub fn bt_save(w: BtWorld) -> str {
+    let chk = bt_fold(w)
+    let s = BtSave { version: BT_SAVE_VERSION, elapsed: w.elapsed, nodes: w.nodes.clone(), checksum: chk }
+    return std.json.encode(s)
+}
+
+
+/// True when a link resolves to an existing node id or the none sentinel -
+/// structural validation for loaded tables (hand-edited or corrupted JSON
+/// refuses loudly instead of entering evaluation ambiguous). Linear scan over
+/// at most BT_MAX_NODES ids: trivial at the kernel's scale.
+fn bt_link_ok(w: BtWorld, link: i64) -> bool {
+    if link < 0i64 { return true }
+    let k = 0u64
+    while k < w.nodes.len() {
+        if w.nodes[k].id == link.to_u64() { return true }
+        k = k + 1u64
+    }
+    return false
+}
+
+
+/// Load a tree world from save text - the inverse of bt_save in minimal
+/// deterministic form. Strict refusal matrix (every failure returns None,
+/// nothing partial): malformed JSON, wrong version, over-capacity node count,
+/// checksum mismatch (canary), duplicate ids, or any parent/first_child/
+/// next_sibling link pointing outside the table. On acceptance the world is
+/// bit-identical to the saved one - states, deadlines and clock included - so
+/// a loaded tree behaves exactly like its source (the round-trip identity the
+/// tests pin). Composes std.json.decode strictness, bt_fold verification and
+/// the structural scan.
+pub fn bt_load(text: str) -> Option<BtWorld> {
+    let d: Option<BtSave> = try { let s: BtSave = std.json.decode(text)?; .Some(s) } catch { _ => .None }
+    if d.is_none() { return .None }
+    let sv = d.unwrap_or(BtSave { version: 0u64, elapsed: 0.0f32, nodes: Vec.new<BtNode>(), checksum: 0u64 })
+    if sv.version != BT_SAVE_VERSION { return .None }
+    if sv.nodes.len() > BT_MAX_NODES { return .None }
+    let chk = sv.checksum
+    let w = BtWorld { nodes: sv.nodes, elapsed: sv.elapsed }
+    if chk != bt_fold(w) { return .None }
+    // Structural validation: unique ids and resolvable links.
+    let i = 0u64
+    while i < w.nodes.len() {
+        let j = i + 1u64
+        while j < w.nodes.len() {
+            if w.nodes[j].id == w.nodes[i].id { return .None }
+            j = j + 1u64
+        }
+        if !bt_link_ok(w, w.nodes[i].parent) { return .None }
+        if !bt_link_ok(w, w.nodes[i].first_child) { return .None }
+        if !bt_link_ok(w, w.nodes[i].next_sibling) { return .None }
+        i = i + 1u64
+    }
+    return .Some(w)
 }
