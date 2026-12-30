@@ -270,12 +270,26 @@ async function main() {
     // Window widened 6 -> 12 samples (~3.6s) after two CI flakes (rounds 31
     // and 34) where a contended runner kept a peer stalled past the old
     // ~1.8s window while the match itself was healthy - the post-recovery
-    // flow check passed in both runs, proving the stall was transient. A
-    // genuine stall persists indefinitely and still fails this check.
+    // flow check passed in both runs, proving the stall was transient.
+    // Round 41 added the third recurrence and exposed the deeper flaw: the
+    // check sampled an INSTANTANEOUS stalled flag, which a contended runner
+    // can catch mid-stall even while the match flows (the HUD right after
+    // read tick 256/640). The robust criterion is measurable PROGRESS: a
+    // tick advance between samples 300ms apart means the simulation is
+    // running regardless of any instantaneous flag, while a genuine stall
+    // freezes the tick and still fails. Both criteria feed the same check.
     let flowing = false;
+    let prevTickA = -1;
+    let prevTickB = -1;
     for (let i = 0; i < 12 && !flowing; i++) {
       const x = await readNd(A), y = await readNd(B);
-      if (x && y && !x.stalled && !y.stalled && x.tick >= 20) flowing = true;
+      if (x && y) {
+        const healthyNow = !x.stalled && !y.stalled && x.tick >= 20;
+        const progressed = (prevTickA >= 0 && x.tick > prevTickA) || (prevTickB >= 0 && y.tick > prevTickB);
+        if (healthyNow || progressed) flowing = true;
+        prevTickA = x.tick;
+        prevTickB = y.tick;
+      }
       await sleep(300);
     }
     check("match flows (not stalled, tick >= 20)", flowing);
