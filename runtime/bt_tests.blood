@@ -1,0 +1,177 @@
+namespace niubee.runtime
+
+// Behavior-tree kernel R1 structure tests: construction, lookup and the
+// refusal-tested mutation surface. No tick evaluation yet - that arrives with
+// the event layer - so every assertion here targets the flat table shape:
+// insertion-order sibling chains, add-time validation (duplicate id, missing
+// parent, depth cap, capacity) and leaf-only removal with pointer remapping.
+
+fn bt_idx(w: BtWorld, id: u64) -> u64 {
+    // Index of id, or a sentinel far past any legal table position so a failed
+    // lookup fails loudly on the following field assertions instead of trapping.
+    let f = bt_find(w, id)
+    if f.is_some() { return f.unwrap_or(0u64) }
+    return 1000000u64
+}
+
+fn bt_same(a: BtWorld, b: BtWorld) -> bool {
+    // Element-wise table identity for two worlds built by identical operation
+    // sequences. Field-by-field compares beat a folded hash here: no multiply
+    // (the checked-arithmetic trap class) and a mismatch pinpoints the field.
+    if a.nodes.len() != b.nodes.len() { return false }
+    let i = 0u64
+    while i < a.nodes.len() {
+        let x = a.nodes[i]
+        let y = b.nodes[i]
+        if x.id != y.id { return false }
+        if x.parent != y.parent { return false }
+        if x.first_child != y.first_child { return false }
+        if x.next_sibling != y.next_sibling { return false }
+        if x.kind != y.kind { return false }
+        if x.tag != y.tag { return false }
+        if x.arg != y.arg { return false }
+        if x.param_idx != y.param_idx { return false }
+        if x.state != y.state { return false }
+        if x.timer != y.timer { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+test "bt: empty world refuses lookups and removals" {
+    let w = bt_world_new()
+    assert w.nodes.len() == 0u64
+    assert bt_find(w, 0u64) is .None
+    assert !bt_remove(mut w, 0u64)
+    // A root joins the forest unlinked and stays findable.
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_ACTION, 7u64, 1.5f32)
+    assert bt_find(w, 1u64).is_some()
+    let r = bt_idx(w, 1u64)
+    assert w.nodes[r].parent == BT_NO_PARENT
+    assert w.nodes[r].first_child == -1i64
+    assert w.nodes[r].next_sibling == -1i64
+    assert w.nodes[r].state == BT_STATE_IDLE
+    assert w.nodes[r].kind == BT_KIND_ACTION
+    assert w.nodes[r].tag == 7u64
+}
+
+test "bt: add refuses missing parent, duplicate id, and capacity" {
+    let w = bt_world_new()
+    // Parent must pre-exist: cycles stay structurally impossible.
+    assert !bt_add(mut w, 1u64, 9i64, BT_KIND_ACTION, 0u64, 0.0f32)
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_ACTION, 0u64, 0.0f32)
+    // Duplicate id refused even with a different parent.
+    assert !bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    // Capacity refusal at BT_MAX_NODES (lifecycle precedent).
+    let big = bt_world_new()
+    let i = 0u64
+    while i < BT_MAX_NODES {
+        assert bt_add(mut big, i, BT_NO_PARENT, BT_KIND_ACTION, i, 0.0f32)
+        i = i + 1u64
+    }
+    assert !bt_add(mut big, BT_MAX_NODES, BT_NO_PARENT, BT_KIND_ACTION, 0u64, 0.0f32)
+    assert big.nodes.len() == BT_MAX_NODES
+}
+
+test "bt: depth cap allows exactly BT_MAX_DEPTH levels and refuses one more" {
+    let w = bt_world_new()
+    // Root sits at depth 1; each successive child adds one level. Ids double as
+    // indices here: node i hangs off node i-1, so depth(id) = id + 1.
+    assert bt_add(mut w, 0u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    let i = 1u64
+    while i < BT_MAX_DEPTH {
+        assert bt_add(mut w, i, (i - 1u64).to_i64(), BT_KIND_ACTION, i, 0.0f32)
+        i = i + 1u64
+    }
+    // The chain now holds BT_MAX_DEPTH nodes; one deeper is refused.
+    assert w.nodes.len() == BT_MAX_DEPTH
+    assert !bt_add(mut w, BT_MAX_DEPTH, (BT_MAX_DEPTH - 1u64).to_i64(), BT_KIND_ACTION, 0u64, 0.0f32)
+    // A shallow sibling under the root still fits after the deep refusal.
+    assert bt_add(mut w, 50u64, 0i64, BT_KIND_CONDITION, 3u64, 0.25f32)
+}
+
+test "bt: children append to the sibling chain in insertion order" {
+    let w = bt_world_new()
+    assert bt_add(mut w, 100u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 1u64, 100i64, BT_KIND_CONDITION, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 100i64, BT_KIND_ACTION, 5u64, 2.0f32)
+    assert bt_add(mut w, 3u64, 100i64, BT_KIND_ACTION, 6u64, 3.0f32)
+    let r = bt_idx(w, 100u64)
+    let a = bt_idx(w, 1u64)
+    let b = bt_idx(w, 2u64)
+    let c = bt_idx(w, 3u64)
+    // Chain follows insertion order; links carry node ids, not indices.
+    assert w.nodes[r].first_child == 1i64
+    assert w.nodes[a].next_sibling == 2i64
+    assert w.nodes[b].next_sibling == 3i64
+    assert w.nodes[c].next_sibling == -1i64
+    assert w.nodes[a].parent == 100i64
+    assert w.nodes[b].parent == 100i64
+    assert w.nodes[c].parent == 100i64
+    // Roots never join a sibling chain.
+    assert w.nodes[r].next_sibling == -1i64
+}
+
+test "bt: remove refuses parents and splices leaf survivors" {
+    let w = bt_world_new()
+    //      1 (selector, root)
+    //     /|\
+    //    2  3  4      2 is a sequence with leaf child 5.
+    //    |
+    //    5 (condition)
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 3u64, 1i64, BT_KIND_ACTION, 0u64, 0.0f32)
+    assert bt_add(mut w, 4u64, 1i64, BT_KIND_ACTION, 0u64, 0.0f32)
+    assert bt_add(mut w, 5u64, 2i64, BT_KIND_CONDITION, 0u64, 0.0f32)
+    // Parents refuse: 1 has three children, 2 has one.
+    assert !bt_remove(mut w, 1u64)
+    assert !bt_remove(mut w, 2u64)
+    // Unknown ids refuse.
+    assert !bt_remove(mut w, 99u64)
+    // Leaf grandchild removes; its parent's first_child clears.
+    assert bt_remove(mut w, 5u64)
+    assert bt_find(w, 5u64) is .None
+    let i2 = bt_idx(w, 2u64)
+    assert w.nodes[i2].first_child == -1i64
+    // Middle-child removal splices the chain: 2 must link straight to 4.
+    assert bt_remove(mut w, 3u64)
+    let i2b = bt_idx(w, 2u64)
+    let i4 = bt_idx(w, 4u64)
+    assert w.nodes[i2b].next_sibling == 4i64
+    assert w.nodes[i4].next_sibling == -1i64
+    assert w.nodes[i4].parent == 1i64
+    // First-child removal splices too: 2 was the head of 1's chain, so 4
+    // becomes the new head after 2 leaves.
+    assert bt_remove(mut w, 2u64)
+    let i1 = bt_idx(w, 1u64)
+    let i4b = bt_idx(w, 4u64)
+    assert w.nodes[i1].first_child == 4i64
+    assert w.nodes[i4b].next_sibling == -1i64
+    assert w.nodes.len() == 2u64
+}
+
+fn bt_build_demo() -> BtWorld {
+    // One shared build recipe: two calls must yield bit-identical tables.
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 3u64, 1i64, BT_KIND_ACTION, 9u64, -4.5f32)
+    assert bt_add(mut w, 4u64, 1i64, BT_KIND_ACTION, 10u64, 4.5f32)
+    assert bt_add(mut w, 5u64, 2i64, BT_KIND_CONDITION, 1u64, 0.125f32)
+    assert bt_add(mut w, 6u64, BT_NO_PARENT, BT_KIND_ACTION, 11u64, 0.0f32)
+    assert bt_remove(mut w, 5u64)
+    assert !bt_add(mut w, 2u64, BT_NO_PARENT, BT_KIND_ACTION, 0u64, 0.0f32)
+    return w
+}
+
+test "bt: identical builds produce identical tables" {
+    // Two worlds driven by the same operation sequence - including a removal
+    // that shifts indices - must end bit-identical, field for field.
+    let a = bt_build_demo()
+    let b = bt_build_demo()
+    assert bt_same(a, b)
+    // Sanity: the shared build really did shrink and relink.
+    assert a.nodes.len() == 5u64
+    assert bt_find(a, 5u64) is .None
+}

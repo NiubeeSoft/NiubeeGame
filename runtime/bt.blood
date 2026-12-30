@@ -1,0 +1,173 @@
+namespace niubee.runtime
+
+// Behavior-tree kernel (campaign 4 round 22, structure layer): a deterministic
+// decision-tree substrate for AI agents in minimal data-driven form. Mirrors the
+// house structural precedents - lifecycle's fixed-capacity node table with refusal
+// semantics and node_tree's flat insertion-order table with id-keyed parent links
+// and add-time validation - and keeps every node a Copy record so trees stay
+// serializable and native==WASM identical. Every linkage field (parent,
+// first_child, next_sibling) stores a node ID rather than a table index: ids are
+// stable across removals, so the node_tree removal precedent applies directly and
+// no id/index duality can creep in. The kernel owns tree state only; action
+// execution lands game-side through tag dispatch (the lifecycle LcCall contract),
+// so no closures ever enter the simulation path. This first layer is pure
+// structure: construction, lookup and refusal-tested mutation; tick evaluation and
+// Running-state resolution follow in later increments.
+
+/// Maximum nodes in one tree world (lifecycle LC_MAX_NODES precedent).
+pub const BT_MAX_NODES: u64 = 64u64
+/// Maximum node depth: a child whose parent sits at this depth is refused
+/// (shallower than the scene-tree cap; behavior trees are shallow).
+pub const BT_MAX_DEPTH: u64 = 16u64
+/// Link sentinel for "no node": roots carry BT_NO_PARENT as parent, chain tails
+/// carry it as next_sibling, childless composites carry it as first_child.
+pub const BT_NO_PARENT: i64 = -1i64
+
+/// Node kinds (v1): sequence and selector composites, condition and action leaves.
+pub const BT_KIND_SEQUENCE: u64 = 0u64
+pub const BT_KIND_SELECTOR: u64 = 1u64
+pub const BT_KIND_CONDITION: u64 = 2u64
+pub const BT_KIND_ACTION: u64 = 3u64
+
+/// Node states: the resumption memory a closure-free evaluator needs.
+pub const BT_STATE_IDLE: u64 = 0u64
+pub const BT_STATE_RUNNING: u64 = 1u64
+pub const BT_STATE_SUCCESS: u64 = 2u64
+pub const BT_STATE_FAILURE: u64 = 3u64
+
+
+/// One behavior-tree node: flat Copy record with id-keyed sibling-chain linkage.
+/// Children hang off first_child/next_sibling (node ids) so evaluation follows
+/// insertion order; parent (a node id) exists for add-time validation. tag carries
+/// the game-defined action code or condition kind, arg its payload/threshold,
+/// param_idx the context-vector slot conditions read, state the resumption cursor
+/// and timer future decorator support (zero in v1).
+@derive(Copy) pub struct BtNode {
+    pub id: u64
+    /// Parent node id, or BT_NO_PARENT for roots.
+    pub parent: i64
+    /// First child's node id, or BT_NO_PARENT when childless.
+    pub first_child: i64
+    /// Next sibling's node id, or BT_NO_PARENT at the chain tail.
+    pub next_sibling: i64
+    pub kind: u64
+    pub tag: u64
+    pub arg: f32
+    pub param_idx: u64
+    pub state: u64
+    pub timer: f32
+}
+
+
+/// A behavior-tree world: the flat node table. Roots are the nodes whose parent is
+/// BT_NO_PARENT; v1 permits a forest, and the tick layer defines traversal.
+pub struct BtWorld {
+    pub nodes: Vec<BtNode>
+}
+
+
+/// Create an empty tree world - constructor in minimal deterministic form.
+pub fn bt_world_new() -> BtWorld {
+    return BtWorld { nodes: Vec.new<BtNode>() }
+}
+
+
+/// Index of the node carrying id, or None - lookup in minimal deterministic form.
+pub fn bt_find(w: BtWorld, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < w.nodes.len() {
+        if w.nodes[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+
+/// Add a node - structure-building infrastructure with triple refusal in minimal
+/// deterministic form. Refuses on capacity (BT_MAX_NODES), duplicate id, missing
+/// parent (parents must pre-exist, making cycles structurally impossible) or a
+/// depth beyond BT_MAX_DEPTH (bounded upward walk with a guard counter). New
+/// children append to the parent's sibling chain so evaluation order equals
+/// insertion order; roots (parent BT_NO_PARENT) join the forest unlinked. Composes
+/// bt_find and id-keyed chain walks over the flat table.
+pub fn bt_add(mut w: BtWorld, id: u64, parent: i64, kind: u64, tag: u64, arg: f32) -> bool {
+    if w.nodes.len() >= BT_MAX_NODES { return false }
+    if bt_find(w, id).is_some() { return false }
+    if parent >= 0i64 {
+        let pf = bt_find(w, parent.to_u64())
+        if pf.is_none() { return false }
+        let pidx = pf.unwrap_or(0u64)
+        // Depth guard: the new node's depth is parent depth + 1, walking up by
+        // parent ids with a bounded counter (node_tree belt-and-braces net).
+        let pdepth = 1i64
+        let cur = w.nodes[pidx].parent
+        let guard = 0u64
+        while cur >= 0i64 && guard < w.nodes.len() {
+            pdepth = pdepth + 1i64
+            let cf = bt_find(w, cur.to_u64())
+            if cf.is_none() { return false }
+            cur = w.nodes[cf.unwrap_or(0u64)].parent
+            guard = guard + 1u64
+        }
+        if pdepth + 1i64 > BT_MAX_DEPTH.to_i64() { return false }
+        // Append to the parent's sibling chain (insertion order preserved).
+        let tail = w.nodes[pidx].first_child
+        if tail < 0i64 {
+            w.nodes[pidx].first_child = id.to_i64()
+        } else {
+            let cur_tail = tail
+            let steps = 0u64
+            let linked = false
+            while !linked && cur_tail >= 0i64 && steps < w.nodes.len() {
+                let tf = bt_find(w, cur_tail.to_u64())
+                if tf.is_none() { return false }
+                let ti = tf.unwrap_or(0u64)
+                if w.nodes[ti].next_sibling < 0i64 {
+                    w.nodes[ti].next_sibling = id.to_i64()
+                    linked = true
+                } else {
+                    cur_tail = w.nodes[ti].next_sibling
+                    steps = steps + 1u64
+                }
+            }
+            // A well-formed chain always terminates at a tail; refusing here
+            // keeps a malformed table loud instead of silently orphaning.
+            if !linked { return false }
+        }
+    }
+    w.nodes.push(BtNode {
+        id: id, parent: parent, first_child: BT_NO_PARENT, next_sibling: BT_NO_PARENT,
+        kind: kind, tag: tag, arg: arg, param_idx: 0u64,
+        state: BT_STATE_IDLE, timer: 0.0f32,
+    })
+    return true
+}
+
+
+/// Remove a leaf node - structure-mutation infrastructure in minimal deterministic
+/// form. Refuses any node with children (the node_tree leaf-only precedent) and
+/// unknown ids. Because every linkage field is a node id, removal needs no index
+/// remapping: the node's successor simply takes its place in whichever chain
+/// referenced it (parent fields cannot reference it - it has no children - so only
+/// first_child and next_sibling need splicing).
+pub fn bt_remove(mut w: BtWorld, id: u64) -> bool {
+    let found = bt_find(w, id)
+    if found.is_none() { return false }
+    let target = found.unwrap_or(0u64)
+    if w.nodes[target].first_child >= 0i64 { return false }
+    // The removed leaf's successor inherits its chain position.
+    let succ = w.nodes[target].next_sibling
+    let kept = Vec.new<BtNode>()
+    let k = 0u64
+    while k < w.nodes.len() {
+        if k != target {
+            let nd = w.nodes[k]
+            if nd.first_child == id.to_i64() { nd.first_child = succ }
+            if nd.next_sibling == id.to_i64() { nd.next_sibling = succ }
+            kept.push(nd)
+        }
+        k = k + 1u64
+    }
+    w.nodes = kept
+    return true
+}
