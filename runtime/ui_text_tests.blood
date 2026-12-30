@@ -656,3 +656,47 @@ test "ui render cp: punctuation paints and CJK stays empty but measured" {
         k = k + 1u64
     }
 }
+
+// ---------------------------------------------------------------------------
+// Campaign-4 round 45 (font A2 remainder): the Latin-1 accented uppercase
+// subset resolves through the cp-aware path, measures as one cell per character,
+// and renders through the label loop. Legacy indices and byte metrics stay put.
+
+test "ui text cp: accented vowels resolve and measure as single cells" {
+    assert uitext_glyph_cp(0xC1u32).is_some() // Á
+    assert uitext_glyph_cp(0xC9u32).is_some() // É
+    assert uitext_glyph_cp(0xD1u32).is_some() // Ñ
+    assert uitext_glyph_cp(0xC7u32).is_some() // Ç
+    assert uitext_glyph_cp(0x6E38u32).is_none() // CJK still refused
+    // Two accented codepoints over four UTF-8 bytes: cp width = 2 cells.
+    let s = "ÁÉ"
+    assert uitext_cells_span(s, 0u64, 4u64) == 2u64
+    assert uitext_width_cp(s, 1u64) == ((2u64 * (UITEXT_CELL_W + UITEXT_TRACKING)) - UITEXT_TRACKING) * 1u64
+    assert uitext_width(s, 1u64) == ((4u64 * (UITEXT_CELL_W + UITEXT_TRACKING)) - UITEXT_TRACKING) * 1u64
+    // Legacy stability: table head and byte metric untouched.
+    assert uitext_glyph('A').unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[1]
+    assert uitext_width("Niubee", 2u64) == 46u64
+}
+
+test "ui render cp: accented label paints over the baseline" {
+    let t = uit_theme()
+    let wb = uit_label_world("")
+    let fb_base = fb_new(64u64, 64u64)
+    fb_clear(mut fb_base, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb_base, wb, t, 2u64, false, false)
+    let base_lit = uit_lit_pixels(fb_base)
+    let w = uit_label_world("ÁÉ")
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb, w, t, 2u64, false, false)
+    assert uit_lit_pixels(fb) > base_lit
+    // Double-run identity.
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb2, w, t, 2u64, false, false)
+    let i = 0u64
+    while i < fb.px.len() {
+        assert fb.px[i] == fb2.px[i]
+        i = i + 1u64
+    }
+}
