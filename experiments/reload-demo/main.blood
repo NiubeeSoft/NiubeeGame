@@ -1,0 +1,73 @@
+namespace reload.demo
+
+// Headless data-hot-reload director demo: the binary tier of the Tier-1 story. Watches
+// three input-map asset files through the deterministic decision kernel (hr_stamp over
+// Fs.stat metadata, hr_poll change detection, rd_step event classification) and swaps
+// state through the fail-safe im_try_load wrapper, printing one greppable event line per
+// asset poll. The shell driver (scripts/reload-demo-check.sh) sequences valid/malformed/
+// valid fixture writes around separate runs so SWAPPED, REFUSED and QUIET are all
+// observed deterministically without in-run timing. Asset-type simplification note: three
+// input-map assets keep the fixture shapes verified (the director contract is loader-
+// agnostic); heterogeneous loaders can extend later rounds.
+
+/// Watched asset ids (stable across runs for the driver's write-run-grep cycle).
+const RD_ID_A: u64 = 1u64
+const RD_ID_B: u64 = 2u64
+const RD_ID_C: u64 = 3u64
+
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+
+/// Poll one watched asset through the director kernel and print its event. Stats the
+/// file, folds mtime and size into a stamp, reads the text and feeds the im_try_load
+/// success flag into rd_step; the tracker keeps per-asset bookkeeping so an unchanged
+/// file polls quiet and a refused load keeps the previous state per the wrapper
+/// contract. Prints "[rd] <tag> event=<NAME>" for the driver to grep.
+fn rd_poll(mut tracker: niubee.runtime.HrTracker, id: u64, tag: str, path: str) needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let st = std.sys.Fs.stat(path)?
+    let stamp = niubee.runtime.hr_stamp(st.modified.ns.to_u64(), st.len)
+    let text = std.sys.Fs.read_text(path)?
+    let opt = niubee.runtime.im_try_load(text)
+    let loaded = opt.is_some()
+    let ev = niubee.runtime.rd_step(mut tracker, id, stamp, loaded)
+    let name = if ev is .Swapped { "SWAPPED" } else { if ev is .Refused { "REFUSED" } else { "QUIET" } }
+    say("[rd] ")?
+    say(tag)?
+    say(" event=")?
+    say(name)?
+    say("\n")?
+}
+
+
+/// Demo entry: mode "once" polls each asset a single time; mode "twice" polls a second
+/// time so the unchanged-stamp QUIET event is observed within the run. Paths come from
+/// the optional directory argument (default "."). Effects mirror the scene-tool precedent:
+/// Stdio for output, Fs for stat/read, Env for argv.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let mode = if args.len() > 0u64 { args[0] } else { "once" }
+    let dir = if args.len() > 1u64 { args[1] } else { "." }
+    say("[rd] mode=")?
+    say(mode)?
+    say(" dir=")?
+    say(dir)?
+    say("\n")?
+    let tracker = niubee.runtime.hr_new()
+    let pa = std.path.join(dir, "map-a.json")
+    let pb = std.path.join(dir, "map-b.json")
+    let pc = std.path.join(dir, "map-c.json")
+    rd_poll(mut tracker, RD_ID_A, "asset=1", pa)?
+    rd_poll(mut tracker, RD_ID_B, "asset=2", pb)?
+    rd_poll(mut tracker, RD_ID_C, "asset=3", pc)?
+    if mode == "twice" {
+        rd_poll(mut tracker, RD_ID_A, "asset=1", pa)?
+        rd_poll(mut tracker, RD_ID_B, "asset=2", pb)?
+        rd_poll(mut tracker, RD_ID_C, "asset=3", pc)?
+    }
+    return 0u8
+}
