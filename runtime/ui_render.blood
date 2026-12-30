@@ -234,7 +234,7 @@ pub fn ui_render_draw_state_p(mut fb: Framebuffer, w: UiWorld, t: UiTheme, id: u
         // Wrap decision (round 107): when the single-line width exceeds the
         // label rect and the greedy splitter produces multiple lines, draw one
         // line per span at the fixed pitch; otherwise the legacy single band.
-        let twf = uitext_width(raw, sc).to_f32()
+        let twf = uitext_width_cp(raw, sc).to_f32()
         let ends = uitext_wrap_ends(raw, sc, lr.w.to_u64())
         let nlines = 1u64
         if twf > lr.w && ends.len() > 1u64 { nlines = ends.len() }
@@ -258,8 +258,8 @@ pub fn ui_render_draw_state_p(mut fb: Framebuffer, w: UiWorld, t: UiTheme, id: u
             let s0 = prev_end
             let s0t = s0
             while s0t < line_end && raw.byte(s0t) == 32u8 { s0t = s0t + 1u64 }
-            let chars = line_end - s0t
-            let lwf = uitext_width_of_len(chars, sc).to_f32()
+            let cells = uitext_cells_span(raw, s0t, line_end)
+            let lwf = uitext_width_of_len(cells, sc).to_f32()
             let lx = uitext_align_x(c.rect, look.padding, lwf, al).to_u64()
             // Scroll offset (round 142): shift the band up inside the clip.
             let sy = 0u64
@@ -270,38 +270,44 @@ pub fn ui_render_draw_state_p(mut fb: Framebuffer, w: UiWorld, t: UiTheme, id: u
             let line_top = ly + li * pitch
             let scrolled_out = line_top < sy
             let base_y = if scrolled_out { 0u64 } else { line_top - sy }
+            // Codepoint iteration over the line slice (boundaries hold by
+            // construction); the cell index drives placement so multi-byte
+            // UTF-8 reserves exactly one cell per character. Unknown codepoints
+            // skip painting but still advance the cell (cursor parity).
+            let line = raw[s0t..line_end]
             let ci = 0u64
-            while ci < chars && !scrolled_out {
-                let ch = raw.byte(s0t + ci)
-                let g_opt = uitext_glyph(ch)
-                let have_g = false
-                let gr0 = 0u8
-                let gr1 = 0u8
-                let gr2 = 0u8
-                let gr3 = 0u8
-                let gr4 = 0u8
-                if g_opt is .Some(g) {
-                    have_g = true
-                    gr0 = g[0]; gr1 = g[1]; gr2 = g[2]; gr3 = g[3]; gr4 = g[4]
-                }
-                if have_g {
-                    let bx = lx + ci * (UITEXT_CELL_W + UITEXT_TRACKING) * sc
-                    let ry2 = 0u64
-                    while ry2 < UITEXT_CELL_H {
-                        let row = if ry2 == 0u64 { gr0 } else { if ry2 == 1u64 { gr1 } else { if ry2 == 2u64 { gr2 } else { if ry2 == 3u64 { gr3 } else { gr4 } } } }
-                        let rx2 = 0u64
-                        while rx2 < UITEXT_CELL_W {
-                            if (row & (1u8 << rx2.to_u8())) != 0u8 {
-                                // Scaled block paint (round 131); the helper owns
-                                // the clip window and framebuffer bounds.
-                                uir_glyph_block(mut fb, bx + rx2 * sc, base_y + ry2 * sc, sc, cl, cx0, cx1, lr.y, lry, fr, fgc, fbc)
-                            }
-                            rx2 = rx2 + 1u64
-                        }
-                        ry2 = ry2 + 1u64
+            if !scrolled_out {
+                for ch in line.chars() {
+                    let g_opt = uitext_glyph_cp(ch)
+                    let have_g = false
+                    let gr0 = 0u8
+                    let gr1 = 0u8
+                    let gr2 = 0u8
+                    let gr3 = 0u8
+                    let gr4 = 0u8
+                    if g_opt is .Some(g) {
+                        have_g = true
+                        gr0 = g[0]; gr1 = g[1]; gr2 = g[2]; gr3 = g[3]; gr4 = g[4]
                     }
+                    if have_g {
+                        let bx = lx + ci * (UITEXT_CELL_W + UITEXT_TRACKING) * sc
+                        let ry2 = 0u64
+                        while ry2 < UITEXT_CELL_H {
+                            let row = if ry2 == 0u64 { gr0 } else { if ry2 == 1u64 { gr1 } else { if ry2 == 2u64 { gr2 } else { if ry2 == 3u64 { gr3 } else { gr4 } } } }
+                            let rx2 = 0u64
+                            while rx2 < UITEXT_CELL_W {
+                                if (row & (1u8 << rx2.to_u8())) != 0u8 {
+                                    // Scaled block paint (round 131); the helper owns
+                                    // the clip window and framebuffer bounds.
+                                    uir_glyph_block(mut fb, bx + rx2 * sc, base_y + ry2 * sc, sc, cl, cx0, cx1, lr.y, lry, fr, fgc, fbc)
+                                }
+                                rx2 = rx2 + 1u64
+                            }
+                            ry2 = ry2 + 1u64
+                        }
+                    }
+                    ci = ci + 1u64
                 }
-                ci = ci + 1u64
             }
             prev_end = line_end
             li = li + 1u64
@@ -460,8 +466,8 @@ pub fn uir_draw_nineslice(mut fb: Framebuffer, atlas: [u8], aw: u64, tile: u64, 
 fn uir_draw_text_at(mut fb: Framebuffer, text: str, x: u64, y: u64, sc: u64, fr: u8, fgc: u8, fbc: u8) -> u64 {
     let n = 0u64
     let ci = 0u64
-    while ci < text.len() {
-        let g_opt = uitext_glyph(text.byte(ci))
+    for ch in text.chars() {
+        let g_opt = uitext_glyph_cp(ch)
         let have_g = false
         let gr0 = 0u8
         let gr1 = 0u8

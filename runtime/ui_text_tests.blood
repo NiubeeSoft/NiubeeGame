@@ -545,3 +545,114 @@ test "ui text: substring count and prefix suffix trims follow godot semantics" {
     assert trim_suffix("foo.txt", ".bin") == "foo.txt"
     assert trim_suffix("foo", "") == "foo"
 }
+
+// ---------------------------------------------------------------------------
+// Campaign-4 round 44 (font A2): codepoint-aware UI text path. The >0xFF guard
+// closes the wrong-glyph hazard, cp-aware metrics close the layout mis-measure,
+// and the appended Latin-1 punctuation subset renders through both loops.
+
+fn uit_lit_pixels(fb: Framebuffer) -> u64 {
+    // RGB only: fb_set_pixel hardcodes alpha 255 on every pixel (R42 lesson).
+    let n = 0u64
+    let i = 0u64
+    while i + 2u64 < fb.px.len() {
+        if fb.px[i] > 0u8 || fb.px[i + 1u64] > 0u8 || fb.px[i + 2u64] > 0u8 { n = n + 1u64 }
+        i = i + 4u64
+    }
+    return n
+}
+
+fn uit_label_world(label: str) -> UiWorld {
+    let w = ui_world_new(64.0f32, 64.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let bo = UiOffsets { left: 0.0f32, top: 0.0f32, right: 40.0f32, bottom: 20.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, bo, "Button")
+    ui_set_label(mut w, 2u64, label.clone())
+    ui_layout(mut w)
+    return w
+}
+
+fn uit_theme() -> UiTheme {
+    let t = uit_new()
+    let rec = UiThemeRec { type_name: "Button", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.0f32, bg_g: 0.0f32, bg_b: 0.0f32, bg_a: 0.0f32, font_size: 16.0f32, padding: 2.0f32 }
+    assert uit_set(mut t, rec)
+    return t
+}
+
+test "ui text cp: guard refuses above U+00FF and legacy stays stable" {
+    assert uitext_glyph_cp(0x6E38u32).is_none()
+    assert uitext_glyph_cp(0x754Cu32).is_none()
+    assert uitext_glyph_cp(0xB7u32).is_some()
+    assert uitext_glyph_cp(0xD7u32).is_some()
+    assert uitext_glyph_cp(0x41u32).is_some()
+    // Legacy u8 path and byte metric untouched.
+    assert uitext_glyph('A').unwrap_or([0u8; 5]) == UITEXT_FONT_TABLE[1]
+    assert uitext_width("Niubee", 2u64) == 46u64
+}
+
+test "ui text cp: width closes the multi-byte mis-measure" {
+    // "·±" is two codepoints over four UTF-8 bytes: cp-aware width measures
+    // two cells, the legacy byte metric would reserve four.
+    let s = "·±"
+    assert uitext_count_chars_probe(s) == 2u64
+    assert uitext_width_cp(s, 1u64) == ((2u64 * (UITEXT_CELL_W + UITEXT_TRACKING)) - UITEXT_TRACKING) * 1u64
+    assert uitext_width(s, 1u64) == ((4u64 * (UITEXT_CELL_W + UITEXT_TRACKING)) - UITEXT_TRACKING) * 1u64
+    // ASCII identity: cp-aware and byte metrics agree exactly.
+    assert uitext_width_cp("ABC", 2u64) == uitext_width("ABC", 2u64)
+    assert uitext_width_cp("", 2u64) == 0u64
+}
+
+fn uitext_count_chars_probe(text: str) -> u64 {
+    return uitext_cells_span(text, 0u64, text.len())
+}
+
+test "ui text cp: span counts codepoints not bytes" {
+    // "A·B": A=1 byte, ·=2 bytes, B=1 byte => 4 bytes, 3 codepoints.
+    let s = "A·B"
+    assert s.len() == 4u64
+    assert uitext_cells_span(s, 0u64, 4u64) == 3u64
+    assert uitext_cells_span(s, 1u64, 3u64) == 1u64
+    assert uitext_cells_span(s, 0u64, 1u64) == 1u64
+    assert uitext_cells_span(s, 3u64, 4u64) == 1u64
+    assert uitext_cells_span(s, 2u64, 2u64) == 0u64
+}
+
+test "ui render cp: punctuation paints and CJK stays empty but measured" {
+    let t = uit_theme()
+    // Baseline: an empty label still paints the control border, so label
+    // contributions are isolated by DIFFING against this baseline rather than
+    // counting absolute pixels (the border would otherwise mask the signal).
+    let wb = uit_label_world("")
+    let fb_base = fb_new(64u64, 64u64)
+    fb_clear(mut fb_base, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb_base, wb, t, 2u64, false, false)
+    let base_lit = uit_lit_pixels(fb_base)
+    // Punctuation label adds lit pixels over the baseline.
+    let w = uit_label_world("·±×÷°")
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb, w, t, 2u64, false, false)
+    assert uit_lit_pixels(fb) > base_lit
+    // CJK label paints NOTHING beyond the baseline (guard closes the hazard)
+    // yet reserves one cell per codepoint (layout half of the fix).
+    let w2 = uit_label_world("游客")
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb2, w2, t, 2u64, false, false)
+    let i = 0u64
+    while i < fb_base.px.len() {
+        assert fb2.px[i] == fb_base.px[i]
+        i = i + 1u64
+    }
+    assert uitext_cells_span("游客", 0u64, 6u64) == 2u64
+    // Double-run identity on the punctuation label.
+    let fb3 = fb_new(64u64, 64u64)
+    fb_clear(mut fb3, 0u8, 0u8, 0u8)
+    ui_render_draw_state(mut fb3, w, t, 2u64, false, false)
+    let k = 0u64
+    while k < fb.px.len() {
+        assert fb.px[k] == fb3.px[k]
+        k = k + 1u64
+    }
+}

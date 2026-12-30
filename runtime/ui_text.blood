@@ -273,6 +273,15 @@ pub const UITEXT_FONT_6: [u8; 5] = [7u8, 1u8, 7u8, 5u8, 7u8]
 pub const UITEXT_FONT_7: [u8; 5] = [7u8, 4u8, 4u8, 4u8, 4u8]
 pub const UITEXT_FONT_8: [u8; 5] = [7u8, 5u8, 7u8, 5u8, 7u8]
 pub const UITEXT_FONT_9: [u8; 5] = [7u8, 5u8, 7u8, 4u8, 7u8]
+// Latin-1 punctuation subset (campaign-4 round 44): geometric marks that stay
+// legible at 3x5 without row compression. Appended after the legacy entries so
+// indices 0..36 never shift (the R42 charset-append pattern). Accented vowels
+// wait for a dedicated dot-matrix QA pass - cramped at this resolution.
+pub const UITEXT_FONT_MIDDOT: [u8; 5] = [0u8, 0u8, 2u8, 0u8, 0u8]
+pub const UITEXT_FONT_DEGREE: [u8; 5] = [2u8, 5u8, 2u8, 0u8, 0u8]
+pub const UITEXT_FONT_PLUSMINUS: [u8; 5] = [2u8, 2u8, 7u8, 0u8, 7u8]
+pub const UITEXT_FONT_TIMES: [u8; 5] = [0u8, 5u8, 2u8, 5u8, 0u8]
+pub const UITEXT_FONT_DIVIDE: [u8; 5] = [0u8, 2u8, 7u8, 2u8, 0u8]
 
 /// Glyph rows for one character; None for unsupported characters (the caller
 /// skips them, keeping rendering deterministic).
@@ -296,8 +305,54 @@ pub fn uitext_glyph(ch: u8) -> Option<[u8; 5]> {
     return .None
 }
 
+/// Codepoint-aware glyph lookup (campaign-4 round 44): the >0xFF guard mirrors
+/// font_index_cp - a codepoint above U+00FF resolves to none instead of wrapping
+/// onto a low byte - then the appended Latin-1 punctuation codes resolve through
+/// the extended table, and everything else falls through to the frozen u8 path
+/// (arithmetic ASCII ranges + case folding) so legacy behavior is untouched.
+pub fn uitext_glyph_cp(ch: u32) -> Option<[u8; 5]> {
+    if ch > 0xFFu32 { return .None }
+    let b = ch.to_u8()
+    let i = 0u64
+    while i < UITEXT_LATIN1_CODES.len() {
+        if UITEXT_LATIN1_CODES[i] == b {
+            let table = UITEXT_FONT_TABLE
+            return .Some(table[37u64 + i])
+        }
+        i = i + 1u64
+    }
+    return uitext_glyph(b)
+}
+
+/// Codepoint count of a string - the cell count for cp-aware metrics.
+fn uitext_count_chars(text: str) -> u64 {
+    let n = 0u64
+    for ch in text.chars() {
+        n = n + 1u64
+        let _ = ch
+    }
+    return n
+}
+
+/// Measured width in CODEPOINTS at the given scale - identical to uitext_width
+/// for ASCII (which is why the probe checksums hold) but correct for multi-byte
+/// UTF-8, where the byte-based uitext_width over-reserves one cell per extra
+/// byte. uitext_width stays byte-based as the documented legacy metric.
+pub fn uitext_width_cp(text: str, scale: u64) -> u64 {
+    return uitext_width_of_len(uitext_count_chars(text), scale)
+}
+
+/// Codepoint count in the byte range [from, to). Both endpoints must be char
+/// boundaries - callers construct them so (space-trim stops and wrap ends land
+/// on boundaries by construction). Powers per-line alignment and wrap
+/// measurement once labels can carry multi-byte UTF-8.
+pub fn uitext_cells_span(text: str, from: u64, to: u64) -> u64 {
+    if to <= from { return 0u64 }
+    return uitext_count_chars(text[from..to])
+}
+
 /// The full font table in index order (space, A-Z, 0-9).
-pub const UITEXT_FONT_TABLE: [[u8; 5]; 37] = [
+pub const UITEXT_FONT_TABLE: [[u8; 5]; 42] = [
     UITEXT_GLYPH_SPACE,
     UITEXT_FONT_A, UITEXT_FONT_B, UITEXT_FONT_C, UITEXT_FONT_D, UITEXT_FONT_E,
     UITEXT_FONT_F, UITEXT_FONT_G, UITEXT_FONT_H, UITEXT_FONT_I, UITEXT_FONT_J,
@@ -307,7 +362,11 @@ pub const UITEXT_FONT_TABLE: [[u8; 5]; 37] = [
     UITEXT_FONT_Z,
     UITEXT_FONT_0, UITEXT_FONT_1, UITEXT_FONT_2, UITEXT_FONT_3, UITEXT_FONT_4,
     UITEXT_FONT_5, UITEXT_FONT_6, UITEXT_FONT_7, UITEXT_FONT_8, UITEXT_FONT_9,
+    UITEXT_FONT_MIDDOT, UITEXT_FONT_DEGREE, UITEXT_FONT_PLUSMINUS, UITEXT_FONT_TIMES, UITEXT_FONT_DIVIDE,
 ]
+
+/// Latin-1 codepoints served by the appended table entries (index-aligned).
+pub const UITEXT_LATIN1_CODES: [u8; 5] = [0xB7u8, 0xB0u8, 0xB1u8, 0xD7u8, 0xF7u8]
 
 /// Popcount of a glyph's set pixels - the per-character pixel contract.
 pub fn uitext_glyph_pixels(g: [u8; 5]) -> u64 {
