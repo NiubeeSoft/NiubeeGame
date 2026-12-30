@@ -64,3 +64,48 @@ test "engine: lock advance fires on completion and refuses otherwise" {
     assert !ls_advance(mut done)
     assert ls_level(done) == 1u64
 }
+
+test "engine: lock step applies the canonical advance rule across levels" {
+    // Seed 42 driven thirty right-steps never completes its level: the rule stays inert.
+    let plain = ls_new(42u64)
+    let inp = Input { left: false, right: true, jump: false }
+    let t = 0u64
+    while t < 30u64 {
+        ls_step(mut plain, inp)
+        t = t + 1u64
+    }
+    assert ls_level(plain) == 0u64
+    assert plain.s.world.tick == 30u64
+    // A crafted session whose level is already complete advances on the very next step.
+    let w = new_world()
+    let gs = GameSession { base_seed: 42u64, index: 0u64, world: w, total_orbs: 40u64, cleared: 0u64 }
+    let ls = LockSession { s: gs, inputs: Vec.new<u64>(), beat: net_beat_new(10u64) }
+    ls_step(mut ls, inp)
+    // The step recorded exactly one input word - the transition is not an input word.
+    assert ls.inputs.len() == 1u64
+    // The advance rule fired: level one, cleared incremented, fresh world at tick zero.
+    assert ls_level(ls) == 1u64
+    assert ls.s.cleared == 1u64
+    assert ls.s.world.tick == 0u64
+    // The beat recorded AFTER the advance: it fingerprints the new level's fresh world.
+    assert ls.beat.beats.len() == 1u64
+    assert ls.beat.beats[0] == world_fingerprint(ls.s.world)
+    // A further step on the fresh level does not advance again (orbs are alive).
+    ls_step(mut ls, inp)
+    assert ls_level(ls) == 1u64
+    assert ls.inputs.len() == 2u64
+    assert ls.s.world.tick == 1u64
+    // Replay fidelity on the natural session: full, clamped and prefix replays match.
+    let rf = ls_replay(plain, 30u64)
+    assert world_fingerprint(rf.world) == world_fingerprint(plain.s.world)
+    let rc = ls_replay(plain, 999u64)
+    assert world_fingerprint(rc.world) == world_fingerprint(plain.s.world)
+    let half = ls_new(42u64)
+    let h = 0u64
+    while h < 15u64 {
+        ls_step(mut half, inp)
+        h = h + 1u64
+    }
+    let rp = ls_replay(plain, 15u64)
+    assert world_fingerprint(rp.world) == world_fingerprint(half.s.world)
+}

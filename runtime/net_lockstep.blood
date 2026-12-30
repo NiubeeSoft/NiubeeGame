@@ -31,38 +31,58 @@ pub fn ls_new(seed: u64) -> LockSession {
 }
 
 
-/// Lock step (campaign 4 round 6): advances a lockstep session by one tick with full
-/// bookkeeping - driver core in minimal deterministic form. Records the codec-packed input
-/// word first (the wire payload peers exchange), steps the game session, then records the
-/// world fingerprint when the tick lands on a beat. Composes net_input_pack, session_step
-/// and net_beat_record so one call maintains state, transport history and sync checkpoints
-/// in lockstep order.
+/// Lock step (campaign 4 round 16 update): advances a lockstep session by one tick with
+/// full bookkeeping - driver core in minimal deterministic form. Records the codec-packed
+/// input word first (the wire payload peers exchange), steps the game session, applies the
+/// canonical advance rule (session_next fires exactly once when the level is complete,
+/// before the next tick's input), then records the world fingerprint when the tick lands
+/// on a beat. The kernel owns the rule so drivers never decide transition timing: a
+/// forgotten advance would produce identical histories over different worlds and a false
+/// simulation-divergence verdict. Composes net_input_pack, session_step, ls_advance and
+/// net_beat_record so one call maintains state, transport history and sync checkpoints in
+/// lockstep order.
 pub fn ls_step(mut ls: LockSession, input: Input) {
     let packed = net_input_pack(input.left, input.right, input.jump, input.jump_held)
     ls.inputs.push(packed)
     session_step(mut ls.s, input)
+    let _ = ls_advance(mut ls)
     let wnow = ls.s.world
     let _ = net_beat_record(mut ls.beat, wnow)
 }
 
 
-/// Lock re-simulate (campaign 4 round 6): rebuilds the world by replaying recorded inputs -
-/// checkpoint-resync infrastructure in minimal deterministic form. Starts a fresh session
-/// from the base seed and steps the first `upto` recorded inputs (clamped to the available
-/// history), returning the resulting world; because stepping is a pure function of seed and
-/// input stream, a full-length re-simulation reproduces the live world bit-identically.
-/// Composes session_new, net_input_unpack and session_step, mirroring the replay kernel for
-/// the wire format. Assumes the session has not advanced levels since recording.
+/// Lock re-simulate (campaign 4 round 16 update): rebuilds the world by replaying recorded
+/// inputs - checkpoint-resync infrastructure in minimal deterministic form. Delegates to
+/// ls_replay, which replays the first `upto` recorded words (clamped to the available
+/// history) from the session's base seed under the canonical advance rule, so the rebuild
+/// is transition-aware: a full-length re-simulation reproduces the live session's world
+/// bit-identically across level boundaries. Composes ls_replay into the world-returning
+/// shape callers already use.
 pub fn ls_reresim(ls: LockSession, upto: u64) -> World {
+    return ls_replay(ls, upto).world
+}
+
+
+/// Lock replay (campaign 4 round 16): rebuilds a game session by replaying recorded inputs
+/// under the canonical advance rule - multi-level re-simulation infrastructure in minimal
+/// deterministic form. Starts from the session's base seed at level zero and steps the
+/// first `upto` recorded words (clamped to the available history), applying the same
+/// per-tick rule as ls_step (step, then advance when complete), so a full-length replay
+/// reproduces the live session bit-identically across level transitions. Transitions are
+/// derived, never recorded: they are not input words. Composes session_new,
+/// net_input_unpack, session_step, session_complete and session_next, superseding the
+/// level-0-only assumption ls_reresim used to carry.
+pub fn ls_replay(ls: LockSession, upto: u64) -> GameSession {
     let s = session_new(ls.s.base_seed)
     let n = if upto < ls.inputs.len() { upto } else { ls.inputs.len() }
     let i = 0u64
     while i < n {
         let (l, r, j, jh) = net_input_unpack(ls.inputs[i])
         session_step(mut s, Input { left: l, right: r, jump: j, jump_held: jh })
+        if session_complete(s) { s = session_next(s) }
         i = i + 1u64
     }
-    return s.world
+    return s
 }
 
 
