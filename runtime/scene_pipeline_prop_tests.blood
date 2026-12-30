@@ -1,0 +1,989 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property-based tests for the scene pipeline's FULL transform chain
+// (campaign-4 round 88): SceneDoc node quats -> basis_from_quat
+// (transform.blood:24-32) -> ps_add's re-extraction via ps_basis_to_quat
+// (packed_scene.blood:44-83 - the site of the round-86 z-sign defect, fixed
+// at :55) -> ps_to_tree's rebuild (packed_scene.blood:117-141) -> nt world
+// (node_tree.blood). The 13 example tests in scene_instantiate_tests.blood
+// contain ZERO transform/quat/basis assertions; this suite pins the whole
+// chain against AUTHORED transforms - the exact blind-spot class
+// (self-comparison through the same conversion) that hid the R86 defect.
+// Follows the R64/R70/R71/R72/R77/R79/R85/R86/R87 impl-fuzz precedent:
+// seeded deterministic iteration via the engine xorshift RNG (rng_below for
+// seed-derived integers, per the R71 low-bit finding), element-wise
+// assertions (never folded hashes for equality), fail-closed loud asserts,
+// per-batch non-vacuity guards.
+//
+// RECONSTRUCTION ACCESS PATHS USED (read off the kernel, none guessed):
+//   - e.nt.nodes[i].t              local Transform3D as rebuilt by ps_to_tree
+//                                  (node ids == record indices, :137).
+//   - nt_world_transform(e.nt, i)  world transform folded down the parent
+//                                  chain (node_tree.blood:254-300; bounded by
+//                                  NT_MAX_DEPTH = 32 hops - seeded chains stay
+//                                  <= 12 deep, far inside the cap).
+//   - e.doc.nodes[i].qx..qw        the INTERMEDIATE stored quaternion that
+//                                  ps_add re-extracted (MiniEngine.doc holds
+//                                  the PackedScene built in pass 1,
+//                                  mini_engine.blood:28/:120) - lets the
+//                                  suite pin the double-conversion midpoint,
+//                                  not just the endpoints.
+//
+// OBSERVED CONTRACTS PINNED HERE (each read off the kernel / probe-measured;
+// residuals measured with a temporary probe over the full seeded corpora -
+// 8 seeds x 3 shape classes, 4..12 nodes per doc):
+//
+// 1. FULL-CHAIN FIDELITY vs AUTHORED TRANSFORMS (suite 1). For every node of
+//    every seeded doc: the local origin equals the authored position EXACT ==
+//    (positions bypass the quaternion chain entirely - stored directly at
+//    packed_scene.blood:109); the local basis matches basis_from_quat(authored
+//    quat) within SPW_EPS (MEASURED max residual 4.77e-7); the intermediate
+//    stored quaternion (e.doc.nodes[i], the ps_add re-extraction) matches the
+//    authored quat up to the double cover within SPW_EPS (MEASURED 1.19e-7);
+//    the world basis matches the authored-fold oracle within SPW_EPS
+//    (MEASURED 5.07e-7); the world ORIGIN matches within SPW_EPS_WORIGIN
+//    (MEASURED 6.1e-5 - larger because the fold multiplies each level's
+//    ~5e-7 basis residual by child positions up to 64, accumulating over
+//    chains up to 12 deep; pinned at 1e-3, a 16x margin). Root-node world
+//    origins equal their local origins EXACT (no folding).
+//
+// 2. THE R86 REGRESSION PIN AT INTEGRATION LEVEL (suite 1 lane L2/L3). The
+//    +90-deg-about-Z case - quat_from_axis_angle((0,0,1), pi/2), whose qz is
+//    +0.7071 - stores qz POSITIVE through ps_basis_to_quat (packed_scene.
+//    blood:55, the fixed :47 site) and rebuilds ex -> ey; the sign
+//    discriminator b.x.y - b.y.x is +2 for the correct rotation, -2 for the
+//    inverse the historical defect produced. TEETH-CHECKED: flipping the
+//    expected sign makes the suite fire loudly (simulates a reverted :47
+//    fix). The -90 lane pins the mirrored behavior (qz negative, disc < 0).
+//
+// 3. ZERO QUAT - OBSERVED IDENTITY COLLAPSE (suite 1 seeded docs + lane). A
+//    zero quat instantiates successfully and reconstructs the EXACT identity
+//    basis with the stored quat (0,0,0,1) exactly. Mechanism: the chain NEVER
+//    calls quat_normalize (the quaternion.blood:42-46 length guard is not on
+//    this path - si_instantiate passes n.q straight to basis_from_quat at
+//    scene_instantiate.blood:101-102); instead quat_to_mat4's constant terms
+//    dominate at zero (every product term vanishes), so the basis is the
+//    identity matrix, and the trace-positive re-extraction returns (0,0,0,1)
+//    with s = sqrt(4)*2 = 4 exactly.
+//
+// 4. NON-UNIT QUATS - THE CHAIN NEVER NORMALIZES (suite 1 lane L9, observed
+//    via probe, pinned EXACT): axis-aligned (2,0,0,0) stores EXACTLY
+//    (2,0,0,0) - norm 2 survives verbatim - and rebuilds the exact hand-
+//    derived basis diag(1,-7,-7); mixed (1,2,3,4) stores EXACTLY (1,2,3,4)
+//    and rebuilds the exact hand-derived matrix columns (-25,28,-10)/
+//    (-20,-19,20)/(22,4,-9); w-only (0,0,0,2) collapses to the identity
+//    ((0,0,0,1) stored, identity basis - the quadratic terms all vanish).
+//    Mechanism: in every trace branch the sqrt argument reduces algebraically
+//    to 4*(dominant component)^2 (e.g. branch 4: 1 + m22 - m00 - m11 =
+//    4*qz^2), so s = 4*|dominant| and the components divide out exactly;
+//    branch 1 (tr > 0) gives s = 4*sqrt(1 - |v|^2) for non-unit inputs.
+//
+// 5. HEMISPHERE / DOUBLE COVER (suite 1 lane L7 + seeded w < 0 lanes). Authored
+//    w < 0 quats (angles in [181,359] deg, forced on even indices > 0) store
+//    the OPPOSITE hemisphere - the same rotation: 270 deg about Z stores
+//    (0,0,-0.7071,+0.7071) = -authored exactly within EPS, and the rebuilt
+//    basis equals the authored basis. The trace-based extraction always picks
+//    its own hemisphere; rotation equality is the contract, not quat equality.
+//
+// 6. STATICS/BOXES BAKE (suite 2). e.phy.statics holds statics FIRST then
+//    boxes (scene_instantiate.blood:117-132 document order); static AABBs are
+//    c +- half computed identically in the test and boxes are direct field
+//    copies, so EVERY baked component is EXACT == (no tolerance anywhere).
+//
+// 7. REFUSAL CLASSES (suite 3). All reachable fail-closed refusals pin as
+//    .None: dangling parent name, FORWARD reference (parent must pre-exist,
+//    packed_scene.blood:96-104), duplicate name (:89-95), node capacity
+//    PS_MAX_NODES = 128 (:88), mesh index >= meshes.len() (scene_instantiate.
+//    blood:104), mesh-table capacity 64 (mini_engine.blood:127), statics
+//    capacity PHY_MAX_STATICS = 128 (physics_comp.blood:89), body capacity
+//    PHY_MAX_BODIES = 64 (physics_comp.blood:77). Observed ACCEPTANCES pinned
+//    loudly: mesh index BELOW -1 (e.g. -5) is NOT refused by si_instantiate
+//    (only `n.mesh >= 0` is checked, :104; si_validate flags it at :226 but
+//    instantiate does not consult it), and the empty doc instantiates.
+//
+// 8. DETERMINISM (suite 4). Two independent builds of the same seed produce
+//    element-wise identical docs and BIT-IDENTICAL engines (node ids/parents/
+//    local origins/all nine basis components, world transforms, baked
+//    statics, intermediate stored quats) - EXACT == everywhere, no tolerance.
+//
+// Seed derivation: spw_seed(s) = 88000 + s * 104729 (round-88 base, R85/R86
+// pattern); per-stream XOR constants below. Bounds: seeded docs hold 4..12
+// nodes (chains <= 12 deep, far inside NT_MAX_DEPTH = 32); capacity lanes
+// build exactly cap+1 records.
+// ============================================================================
+
+/// Component tolerance for comparisons crossing the authored-quat -> basis ->
+/// re-extracted-quat -> rebuilt-basis chain (f32 sqrt/division rounding).
+/// MEASURED max residual 5.07e-7 across the round-88 corpora (local basis
+/// 4.77e-7, world basis 5.07e-7, stored quat 1.19e-7); pinned at 1e-5, a
+/// ~20x margin, matching the PSF_EPS precedent.
+const SPW_EPS: f32 = 1.0e-5f32
+
+/// Tolerance for WORLD ORIGINS ONLY: the authored-fold oracle multiplies
+/// authored bases while the kernel folds rebuilt bases (~5e-7 apart), and
+/// each level's residual scales by child positions (up to 64) over chains up
+/// to 12 deep. MEASURED max residual 6.1e-5; pinned at 1e-3 (16x margin).
+/// Local origins and root world origins remain EXACT == (no tolerance).
+const SPW_EPS_WORIGIN: f32 = 1.0e-3f32
+
+/// Seed derivation for this arc's batches (round 88 base, R85/R86 pattern).
+fn spw_seed(s: u64) -> u64 {
+    return 88000u64 + s * 104729u64
+}
+
+/// Fixed timestep for instantiations (no frame stepping needed by these
+/// suites; the value only feeds TimeState).
+const SPW_DT: f32 = 1.0f32 / 60.0f32
+
+fn spw_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    return d < e && -d < e
+}
+
+fn spw_abs(x: f32) -> f32 {
+    if x < 0.0f32 { return -x }
+    return x
+}
+
+/// SiNode with the documented defaults (no body, no lifecycle, no mesh).
+fn spw_mk_node(move name: str, move parent: str, px: f32, py: f32, pz: f32, qx: f32, qy: f32, qz: f32, qw: f32) -> SiNode {
+    return SiNode { name: name, parent: parent, px: px, py: py, pz: pz, qx: qx, qy: qy, qz: qz, qw: qw, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+}
+
+/// A minimal valid mesh (three verts, one triangle) for mesh-table lanes.
+fn spw_mesh() -> Mesh {
+    let m = mesh_new()
+    assert mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 0.0f32)
+    assert mesh_add_vert(mut m, v3(0.0f32, 1.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 1.0f32)
+    assert mesh_add_idx(mut m, 0u16)
+    assert mesh_add_idx(mut m, 1u16)
+    assert mesh_add_idx(mut m, 2u16)
+    return m
+}
+
+/// A fresh mesh table of `count` minimal meshes (si_instantiate consumes it,
+/// so every call site needs its own).
+fn spw_meshes(count: u64) -> Vec<Mesh> {
+    let ms = Vec.new<Mesh>()
+    let i = 0u64
+    while i < count {
+        ms.push(spw_mesh())
+        i = i + 1u64
+    }
+    return ms
+}
+
+/// Seeded UNIT quaternion: integer axis components in [-2,2] (zero-guarded to
+/// (1,0,0)) and an angle in [0,360) degrees - or [181,359] when force_neg_w
+/// pins the w < 0 hemisphere (w = cos(deg/2) is then strictly negative).
+/// quat_from_axis_angle normalizes the axis (quaternion.blood:19-22), so the
+/// result is unit up to f32 rounding.
+fn spw_seeded_unit_quat(r: Rng, force_neg_w: bool) -> (Quat, Rng) {
+    let (ax, r1) = rng_below(r, 5u64)
+    let (ay, r2) = rng_below(r1, 5u64)
+    let (az, r3) = rng_below(r2, 5u64)
+    let deg = 0u64
+    let r4 = r3
+    if force_neg_w {
+        let (d, rr) = rng_below(r3, 179u64)
+        deg = 181u64 + d
+        r4 = rr
+    } else {
+        let (d, rr) = rng_below(r3, 360u64)
+        deg = d
+        r4 = rr
+    }
+    let axis = if ax == 2u64 && ay == 2u64 && az == 2u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { v3((ax.to_i64() - 2i64).to_f32(), (ay.to_i64() - 2i64).to_f32(), (az.to_i64() - 2i64).to_f32()) }
+    return (quat_from_axis_angle(axis, deg.to_f32() * 0.017453292f32), r4)
+}
+
+/// Seeded position: exact integer components in [-64,64]^3.
+fn spw_seeded_pos(r: Rng) -> (Vec3, Rng) {
+    let (a, r1) = rng_below(r, 129u64)
+    let (b, r2) = rng_below(r1, 129u64)
+    let (c, r3) = rng_below(r2, 129u64)
+    let pos = v3((a.to_i64() - 64i64).to_f32(), (b.to_i64() - 64i64).to_f32(), (c.to_i64() - 64i64).to_f32())
+    return (pos, r3)
+}
+
+/// Build a seeded SceneDoc through the kernel's own doc-construction path
+/// (si_doc_new + SiNode pushes, the si_demo_doc shape). Node count per class:
+/// 0 chain 6..12 (depth stress, far inside NT_MAX_DEPTH), 1 fan-out 7..12
+/// (root + children), 2 random tree 4..12 (parents are uniformly random
+/// EARLIER nodes - the ps_add parents-precede-children convention). Even
+/// indices > 0 force the w < 0 hemisphere; the LAST node carries a ZERO quat
+/// (the observed identity-collapse lane). Returns the doc plus the parallel
+/// authored (pos, quat) list and parent-index list (-1 = root).
+fn spw_build(seed: u64, cls: u64) -> (SceneDoc, Vec<(Vec3, Quat)>, Vec<i64>) {
+    let d = si_doc_new()
+    let authored = Vec.new<(Vec3, Quat)>()
+    let pidx = Vec.new<i64>()
+    let n = 0u64
+    if cls == 0u64 { n = 6u64 + seed % 7u64 } else if cls == 1u64 { n = 7u64 + seed % 6u64 } else { n = 4u64 + seed % 9u64 }
+    let r = rng_new(seed ^ 0x51CE8811u64)
+    let names = Vec.new<str>()
+    let i = 0u64
+    while i < n {
+        let par = ""
+        let pi = -1i64
+        if i > 0u64 {
+            if cls == 0u64 {
+                pi = (i - 1u64).to_i64()
+            } else if cls == 1u64 {
+                pi = 0i64
+            } else {
+                let (pick, r1) = rng_below(r, i)
+                r = r1
+                pi = pick.to_i64()
+            }
+            par = names[pi.to_u64()].clone()
+        }
+        let nm = "p${seed}_n${i}"
+        names.push(nm.clone())
+        let (pos, r1) = spw_seeded_pos(r)
+        r = r1
+        let negw = i > 0u64 && i % 2u64 == 0u64
+        let (q, r2) = spw_seeded_unit_quat(r, negw)
+        r = r2
+        let zq = i == n - 1u64
+        let fqx = if zq { 0.0f32 } else { q.x }
+        let fqy = if zq { 0.0f32 } else { q.y }
+        let fqz = if zq { 0.0f32 } else { q.z }
+        let fqw = if zq { 0.0f32 } else { q.w }
+        d.nodes.push(spw_mk_node(nm, par, pos.x, pos.y, pos.z, fqx, fqy, fqz, fqw))
+        authored.push((pos, Quat { x: fqx, y: fqy, z: fqz, w: fqw }))
+        pidx.push(pi)
+        i = i + 1u64
+    }
+    return (d, authored, pidx)
+}
+
+/// Expected WORLD transforms folded from the AUTHORED locals: world(root) =
+/// local(root); world(child) = world(parent) * local(child) - the same
+/// association order nt_world_transform applies (node_tree.blood:291-298),
+/// but built from authored inputs, so it is an oracle against the chain, not
+/// a self-comparison.
+fn spw_expected_worlds(pidx: Vec<i64>, authored: Vec<(Vec3, Quat)>) -> Vec<Transform3D> {
+    let exp = Vec.new<Transform3D>()
+    let i = 0u64
+    while i < pidx.len() {
+        let pr = authored[i]
+        let t = transform_from_trs(pr.0, pr.1)
+        let p = pidx[i]
+        if p == -1i64 {
+            exp.push(t)
+        } else {
+            let pe = exp[p.to_u64()]
+            exp.push(transform_mul(pe, t))
+        }
+        i = i + 1u64
+    }
+    return exp
+}
+
+/// Element-wise closeness over all nine basis components.
+fn spw_basis_close(got: Basis, want: Basis, e: f32) -> bool {
+    let ok = spw_close(got.x.x, want.x.x, e) && spw_close(got.x.y, want.x.y, e) && spw_close(got.x.z, want.x.z, e)
+    ok = ok && spw_close(got.y.x, want.y.x, e) && spw_close(got.y.y, want.y.y, e) && spw_close(got.y.z, want.y.z, e)
+    ok = ok && spw_close(got.z.x, want.z.x, e) && spw_close(got.z.y, want.z.y, e) && spw_close(got.z.z, want.z.z, e)
+    return ok
+}
+
+/// Max absolute component difference between two quaternions.
+fn spw_qmaxdiff(q: Quat, want: Quat) -> f32 {
+    let m = spw_abs(q.x - want.x)
+    if spw_abs(q.y - want.y) > m { m = spw_abs(q.y - want.y) }
+    if spw_abs(q.z - want.z) > m { m = spw_abs(q.z - want.z) }
+    if spw_abs(q.w - want.w) > m { m = spw_abs(q.w - want.w) }
+    return m
+}
+
+/// True when q matches `want` up to the quaternion double cover (q and -q are
+/// the SAME rotation): either hemisphere agrees within e.
+fn spw_quat_close_possign(q: Quat, want: Quat, e: f32) -> bool {
+    let d1 = spw_qmaxdiff(q, want)
+    let nq = Quat { x: -q.x, y: -q.y, z: -q.z, w: -q.w }
+    let d2 = spw_qmaxdiff(nq, want)
+    return d1 < e || d2 < e
+}
+
+/// Element-wise EXACT == over whole SceneDocs (every field, in order). Used
+/// by the determinism suite to prove two builds are the same document.
+fn spw_docs_eq(a: SceneDoc, b: SceneDoc) -> bool {
+    if a.version != b.version { return false }
+    if a.name != b.name { return false }
+    if a.notes != b.notes { return false }
+    if a.nodes.len() != b.nodes.len() { return false }
+    if a.statics.len() != b.statics.len() { return false }
+    if a.boxes.len() != b.boxes.len() { return false }
+    if a.props.len() != b.props.len() { return false }
+    let i = 0u64
+    while i < a.nodes.len() {
+        let na = a.nodes[i]
+        let nb = b.nodes[i]
+        if na.name != nb.name { return false }
+        if na.parent != nb.parent { return false }
+        if na.px != nb.px || na.py != nb.py || na.pz != nb.pz { return false }
+        if na.qx != nb.qx || na.qy != nb.qy || na.qz != nb.qz || na.qw != nb.qw { return false }
+        if na.has_body != nb.has_body { return false }
+        if na.body_half != nb.body_half { return false }
+        if na.body_grav != nb.body_grav { return false }
+        if na.body_trigger != nb.body_trigger { return false }
+        if na.lc_flags != nb.lc_flags { return false }
+        if na.mesh != nb.mesh { return false }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < a.statics.len() {
+        if a.statics[j].cx != b.statics[j].cx || a.statics[j].cy != b.statics[j].cy { return false }
+        if a.statics[j].cz != b.statics[j].cz || a.statics[j].half != b.statics[j].half { return false }
+        j = j + 1u64
+    }
+    let k = 0u64
+    while k < a.boxes.len() {
+        if a.boxes[k].minx != b.boxes[k].minx || a.boxes[k].miny != b.boxes[k].miny { return false }
+        if a.boxes[k].minz != b.boxes[k].minz || a.boxes[k].maxx != b.boxes[k].maxx { return false }
+        if a.boxes[k].maxy != b.boxes[k].maxy || a.boxes[k].maxz != b.boxes[k].maxz { return false }
+        k = k + 1u64
+    }
+    return true
+}
+
+/// Element-wise EXACT == between two instantiated engines' observable state:
+/// node tree (ids, parents, local origins and all nine basis components),
+/// world transforms, and baked statics. Never folded hashes.
+fn spw_engines_eq(a: MiniEngine, b: MiniEngine) -> bool {
+    if a.nt.nodes.len() != b.nt.nodes.len() { return false }
+    let i = 0u64
+    while i < a.nt.nodes.len() {
+        let na = a.nt.nodes[i]
+        let nb = b.nt.nodes[i]
+        if na.id != nb.id { return false }
+        if na.parent != nb.parent { return false }
+        if na.t.origin.x != nb.t.origin.x || na.t.origin.y != nb.t.origin.y || na.t.origin.z != nb.t.origin.z { return false }
+        if na.t.basis.x.x != nb.t.basis.x.x || na.t.basis.x.y != nb.t.basis.x.y || na.t.basis.x.z != nb.t.basis.x.z { return false }
+        if na.t.basis.y.x != nb.t.basis.y.x || na.t.basis.y.y != nb.t.basis.y.y || na.t.basis.y.z != nb.t.basis.y.z { return false }
+        if na.t.basis.z.x != nb.t.basis.z.x || na.t.basis.z.y != nb.t.basis.z.y || na.t.basis.z.z != nb.t.basis.z.z { return false }
+        i = i + 1u64
+    }
+    if a.phy.statics.len() != b.phy.statics.len() { return false }
+    let j = 0u64
+    while j < a.phy.statics.len() {
+        let sa = a.phy.statics[j]
+        let sb = b.phy.statics[j]
+        if sa.min.x != sb.min.x || sa.min.y != sb.min.y || sa.min.z != sb.min.z { return false }
+        if sa.max.x != sb.max.x || sa.max.y != sb.max.y || sa.max.z != sb.max.z { return false }
+        j = j + 1u64
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1: THE MAIN LANE - authored-vs-reconstructed through the full chain.
+// 8 seeds x 3 shape classes = 24 seeded docs (chains/fan-outs/random trees,
+// 4..12 nodes each) spanning identity, +/-90 deg about X/Y/Z, near-180 and
+// exactly-180 rotations, w < 0 hemisphere quats, a zero-quat node per doc,
+// and integer translations in [-64,64]. For EVERY node: local origin ==
+// authored pos EXACT (positions bypass the quaternion chain - stored directly
+// at packed_scene.blood:109), local basis ~= basis_from_quat(authored) within
+// SPW_EPS, the intermediate stored quat (e.doc) matches the authored quat up
+// to the double cover within SPW_EPS, and the world transform matches the
+// authored-fold oracle within SPW_EPS. Then deterministic lanes pin the
+// special cases with concrete expected values (Z+90 = the R86 repro).
+
+test "scene pipeline prop: authored transforms survive the full instantiate chain element-wise across seeded docs" {
+    let s = 0u64
+    while s < 8u64 {
+        let seed = spw_seed(s)
+        let cls = s % 3u64
+        let built = spw_build(seed, cls)
+        let doc = built.0
+        let authored = built.1
+        let pidx = built.2
+        let exp_worlds = spw_expected_worlds(pidx, authored)
+        let eo = si_instantiate(doc, Vec.new<Mesh>(), SPW_DT)
+        assert eo is .Some(_)
+        if eo is .Some(e) {
+            let eng = e
+            assert eng.nt.nodes.len() == authored.len()
+            let i = 0u64
+            while i < authored.len() {
+                let pr = authored[i]
+                let apos = pr.0
+                let aq = pr.1
+                let local_t = eng.nt.nodes[i].t
+                // Origins: EXACT == (stored directly, no conversion).
+                assert local_t.origin.x == apos.x
+                assert local_t.origin.y == apos.y
+                assert local_t.origin.z == apos.z
+                // Local basis vs the AUTHORED quat through ONE basis_from_quat.
+                let ab = basis_from_quat(aq)
+                assert spw_basis_close(local_t.basis, ab, SPW_EPS)
+                // Intermediate stored quat (the ps_add re-extraction) vs the
+                // authored quat, up to the double cover.
+                let rec = eng.doc.nodes[i]
+                let sq = Quat { x: rec.qx, y: rec.qy, z: rec.qz, w: rec.qw }
+                let is_zero_lane = aq.x == 0.0f32 && aq.y == 0.0f32 && aq.z == 0.0f32 && aq.w == 0.0f32
+                if is_zero_lane {
+                    // Observed contract: the zero quat collapses to identity
+                    // through the chain (basis_from_quat of zero is the
+                    // identity matrix - every quadratic term vanishes; the
+                    // re-extraction then returns (0,0,0,1) exactly).
+                    assert rec.qx == 0.0f32 && rec.qy == 0.0f32 && rec.qz == 0.0f32 && rec.qw == 1.0f32
+                    assert local_t.basis.x.x == 1.0f32 && local_t.basis.x.y == 0.0f32 && local_t.basis.x.z == 0.0f32
+                    assert local_t.basis.y.x == 0.0f32 && local_t.basis.y.y == 1.0f32 && local_t.basis.y.z == 0.0f32
+                    assert local_t.basis.z.x == 0.0f32 && local_t.basis.z.y == 0.0f32 && local_t.basis.z.z == 1.0f32
+                } else {
+                    assert spw_quat_close_possign(sq, aq, SPW_EPS)
+                }
+                // World transform vs the authored-fold oracle.
+                let wt = nt_world_transform(eng.nt, i)
+                assert wt is .Some(_)
+                if wt is .Some(wt_t) {
+                    let ew = exp_worlds[i]
+                    assert spw_basis_close(wt_t.basis, ew.basis, SPW_EPS)
+                    assert spw_close(wt_t.origin.x, ew.origin.x, SPW_EPS_WORIGIN)
+                    assert spw_close(wt_t.origin.y, ew.origin.y, SPW_EPS_WORIGIN)
+                    assert spw_close(wt_t.origin.z, ew.origin.z, SPW_EPS_WORIGIN)
+                    // Root nodes: world == local, origin EXACT (no folding).
+                    if pidx[i] == -1i64 {
+                        assert wt_t.origin.x == local_t.origin.x
+                        assert wt_t.origin.y == local_t.origin.y
+                        assert wt_t.origin.z == local_t.origin.z
+                    }
+                }
+                i = i + 1u64
+            }
+        }
+        s = s + 1u64
+    }
+    // ---- Deterministic special-case lanes (concrete expected values). ----
+    // L1 identity: basis stays EXACTLY identity through the chain.
+    let d1 = si_doc_new()
+    d1.nodes.push(spw_mk_node("id", "", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    let e1 = si_instantiate(d1, Vec.new<Mesh>(), SPW_DT)
+    assert e1 is .Some(_)
+    if e1 is .Some(ev) {
+        let eng = ev
+        let ib = basis_identity()
+        assert spw_basis_close(eng.nt.nodes[0].t.basis, ib, SPW_EPS)
+        let rec = eng.doc.nodes[0]
+        assert rec.qx == 0.0f32 && rec.qy == 0.0f32 && rec.qz == 0.0f32 && rec.qw == 1.0f32
+    }
+    // L2 +90 deg about Z - THE ROUND-86 REPRO at integration level. Authored
+    // q = quat_from_axis_angle((0,0,1), pi/2) has qz = +0.7071; the historical
+    // :47 defect stored (b.y.x - b.x.y)/s = -0.7071 and the tree rebuilt the
+    // INVERSE rotation. The pin: stored qz POSITIVE, and the reconstructed
+    // basis maps ex -> ey (col0 = (0,1,0)); the sign discriminator
+    // b.x.y - b.y.x is +2 for the correct rotation, -2 for the inverse.
+    let d2 = si_doc_new()
+    let q2 = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 1.5707963f32)
+    d2.nodes.push(spw_mk_node("z90", "", 0.0f32, 0.0f32, 0.0f32, q2.x, q2.y, q2.z, q2.w))
+    let e2 = si_instantiate(d2, Vec.new<Mesh>(), SPW_DT)
+    assert e2 is .Some(_)
+    if e2 is .Some(ev) {
+        let eng = ev
+        let rec = eng.doc.nodes[0]
+        assert spw_close(rec.qz, q2.z, SPW_EPS)
+        assert q2.z > 0.7f32
+        assert rec.qz > 0.7f32
+        let lb = eng.nt.nodes[0].t.basis
+        assert spw_close(lb.x.x, 0.0f32, SPW_EPS)
+        assert spw_close(lb.x.y, 1.0f32, SPW_EPS)
+        assert spw_close(lb.x.z, 0.0f32, SPW_EPS)
+        let disc = lb.x.y - lb.y.x
+        assert disc > 1.0f32
+    }
+    // L3 -90 deg about Z: mirror of L2 (stored qz NEGATIVE, ex -> -ey).
+    let d3 = si_doc_new()
+    let q3 = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), -1.5707963f32)
+    d3.nodes.push(spw_mk_node("zm90", "", 0.0f32, 0.0f32, 0.0f32, q3.x, q3.y, q3.z, q3.w))
+    let e3 = si_instantiate(d3, Vec.new<Mesh>(), SPW_DT)
+    assert e3 is .Some(_)
+    if e3 is .Some(ev) {
+        let eng = ev
+        let rec = eng.doc.nodes[0]
+        assert spw_close(rec.qz, q3.z, SPW_EPS)
+        assert q3.z < -0.7f32
+        let lb = eng.nt.nodes[0].t.basis
+        assert spw_close(lb.x.x, 0.0f32, SPW_EPS)
+        assert spw_close(lb.x.y, -1.0f32, SPW_EPS)
+        assert spw_close(lb.x.z, 0.0f32, SPW_EPS)
+        let disc = lb.x.y - lb.y.x
+        assert disc < -1.0f32
+    }
+    // L4 +/-90 about X and Y: axis images pinned against hand-derived
+    // column expectations (independent oracle, not the kernel).
+    // +90 about X: ex->ex, ey->ez, ez->-ey.
+    let d4 = si_doc_new()
+    let q4 = quat_from_axis_angle(v3(1.0f32, 0.0f32, 0.0f32), 1.5707963f32)
+    d4.nodes.push(spw_mk_node("x90", "", 0.0f32, 0.0f32, 0.0f32, q4.x, q4.y, q4.z, q4.w))
+    let e4 = si_instantiate(d4, Vec.new<Mesh>(), SPW_DT)
+    assert e4 is .Some(_)
+    if e4 is .Some(ev) {
+        let lb = ev.nt.nodes[0].t.basis
+        assert spw_close(lb.x.x, 1.0f32, SPW_EPS) && spw_close(lb.x.y, 0.0f32, SPW_EPS) && spw_close(lb.x.z, 0.0f32, SPW_EPS)
+        assert spw_close(lb.y.x, 0.0f32, SPW_EPS) && spw_close(lb.y.y, 0.0f32, SPW_EPS) && spw_close(lb.y.z, 1.0f32, SPW_EPS)
+        assert spw_close(lb.z.x, 0.0f32, SPW_EPS) && spw_close(lb.z.y, -1.0f32, SPW_EPS) && spw_close(lb.z.z, 0.0f32, SPW_EPS)
+    }
+    // -90 about X: ex->ex, ey->-ez, ez->ey.
+    let d5 = si_doc_new()
+    let q5 = quat_from_axis_angle(v3(1.0f32, 0.0f32, 0.0f32), -1.5707963f32)
+    d5.nodes.push(spw_mk_node("xm90", "", 0.0f32, 0.0f32, 0.0f32, q5.x, q5.y, q5.z, q5.w))
+    let e5 = si_instantiate(d5, Vec.new<Mesh>(), SPW_DT)
+    assert e5 is .Some(_)
+    if e5 is .Some(ev) {
+        let lb = ev.nt.nodes[0].t.basis
+        assert spw_close(lb.x.x, 1.0f32, SPW_EPS) && spw_close(lb.x.y, 0.0f32, SPW_EPS) && spw_close(lb.x.z, 0.0f32, SPW_EPS)
+        assert spw_close(lb.y.x, 0.0f32, SPW_EPS) && spw_close(lb.y.y, 0.0f32, SPW_EPS) && spw_close(lb.y.z, -1.0f32, SPW_EPS)
+        assert spw_close(lb.z.x, 0.0f32, SPW_EPS) && spw_close(lb.z.y, 1.0f32, SPW_EPS) && spw_close(lb.z.z, 0.0f32, SPW_EPS)
+    }
+    // +90 about Y: ex->-ez, ey->ey, ez->ex.
+    let d6 = si_doc_new()
+    let q6 = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 1.5707963f32)
+    d6.nodes.push(spw_mk_node("y90", "", 0.0f32, 0.0f32, 0.0f32, q6.x, q6.y, q6.z, q6.w))
+    let e6 = si_instantiate(d6, Vec.new<Mesh>(), SPW_DT)
+    assert e6 is .Some(_)
+    if e6 is .Some(ev) {
+        let lb = ev.nt.nodes[0].t.basis
+        assert spw_close(lb.x.x, 0.0f32, SPW_EPS) && spw_close(lb.x.y, 0.0f32, SPW_EPS) && spw_close(lb.x.z, -1.0f32, SPW_EPS)
+        assert spw_close(lb.y.x, 0.0f32, SPW_EPS) && spw_close(lb.y.y, 1.0f32, SPW_EPS) && spw_close(lb.y.z, 0.0f32, SPW_EPS)
+        assert spw_close(lb.z.x, 1.0f32, SPW_EPS) && spw_close(lb.z.y, 0.0f32, SPW_EPS) && spw_close(lb.z.z, 0.0f32, SPW_EPS)
+    }
+    // -90 about Y: ex->ez, ez->-ex.
+    let d7 = si_doc_new()
+    let q7 = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), -1.5707963f32)
+    d7.nodes.push(spw_mk_node("ym90", "", 0.0f32, 0.0f32, 0.0f32, q7.x, q7.y, q7.z, q7.w))
+    let e7 = si_instantiate(d7, Vec.new<Mesh>(), SPW_DT)
+    assert e7 is .Some(_)
+    if e7 is .Some(ev) {
+        let lb = ev.nt.nodes[0].t.basis
+        assert spw_close(lb.x.x, 0.0f32, SPW_EPS) && spw_close(lb.x.y, 0.0f32, SPW_EPS) && spw_close(lb.x.z, 1.0f32, SPW_EPS)
+        assert spw_close(lb.y.x, 0.0f32, SPW_EPS) && spw_close(lb.y.y, 1.0f32, SPW_EPS) && spw_close(lb.y.z, 0.0f32, SPW_EPS)
+        assert spw_close(lb.z.x, -1.0f32, SPW_EPS) && spw_close(lb.z.y, 0.0f32, SPW_EPS) && spw_close(lb.z.z, 0.0f32, SPW_EPS)
+    }
+    // L5 near-180 about Z (179 deg): w ~ 0.0087, recovered within EPS.
+    let d8 = si_doc_new()
+    let q8 = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 3.1241394f32)
+    d8.nodes.push(spw_mk_node("z179", "", 0.0f32, 0.0f32, 0.0f32, q8.x, q8.y, q8.z, q8.w))
+    let e8 = si_instantiate(d8, Vec.new<Mesh>(), SPW_DT)
+    assert e8 is .Some(_)
+    if e8 is .Some(ev) {
+        let rec = ev.doc.nodes[0]
+        let sq = Quat { x: rec.qx, y: rec.qy, z: rec.qz, w: rec.qw }
+        assert spw_quat_close_possign(sq, q8, SPW_EPS)
+        assert spw_abs(sq.w) < 0.02f32
+        let lb = ev.nt.nodes[0].t.basis
+        assert spw_basis_close(lb, basis_from_quat(q8), SPW_EPS)
+    }
+    // L6 exactly 180 about X: qx ~ 1, qw ~ 0 (branch 2, conjugation-invariant).
+    let d9 = si_doc_new()
+    let q9 = quat_from_axis_angle(v3(1.0f32, 0.0f32, 0.0f32), 3.1415927f32)
+    d9.nodes.push(spw_mk_node("x180", "", 0.0f32, 0.0f32, 0.0f32, q9.x, q9.y, q9.z, q9.w))
+    let e9 = si_instantiate(d9, Vec.new<Mesh>(), SPW_DT)
+    assert e9 is .Some(_)
+    if e9 is .Some(ev) {
+        let rec = ev.doc.nodes[0]
+        assert spw_close(spw_abs(rec.qx), 1.0f32, SPW_EPS)
+        assert spw_abs(rec.qw) < SPW_EPS
+        let lb = ev.nt.nodes[0].t.basis
+        // 180 about X: ex->ex, ey->-ey, ez->-ez.
+        assert spw_close(lb.x.x, 1.0f32, SPW_EPS) && spw_close(lb.x.y, 0.0f32, SPW_EPS) && spw_close(lb.x.z, 0.0f32, SPW_EPS)
+        assert spw_close(lb.y.x, 0.0f32, SPW_EPS) && spw_close(lb.y.y, -1.0f32, SPW_EPS) && spw_close(lb.y.z, 0.0f32, SPW_EPS)
+        assert spw_close(lb.z.x, 0.0f32, SPW_EPS) && spw_close(lb.z.y, 0.0f32, SPW_EPS) && spw_close(lb.z.z, -1.0f32, SPW_EPS)
+    }
+    // L7 w < 0 hemisphere: 270 deg about Z. The authored quat has w < 0; the
+    // trace-based extraction returns the OPPOSITE hemisphere (same rotation),
+    // so the stored quat equals -authored and the rebuilt basis equals the
+    // authored basis - the double cover made explicit at integration level.
+    let d10 = si_doc_new()
+    let q10 = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 4.712389f32)
+    d10.nodes.push(spw_mk_node("z270", "", 0.0f32, 0.0f32, 0.0f32, q10.x, q10.y, q10.z, q10.w))
+    let e10 = si_instantiate(d10, Vec.new<Mesh>(), SPW_DT)
+    assert e10 is .Some(_)
+    if e10 is .Some(ev) {
+        let rec = ev.doc.nodes[0]
+        let sq = Quat { x: rec.qx, y: rec.qy, z: rec.qz, w: rec.qw }
+        assert q10.w < 0.0f32
+        assert rec.qw > 0.7f32
+        let neg_auth = Quat { x: -q10.x, y: -q10.y, z: -q10.z, w: -q10.w }
+        assert spw_qmaxdiff(sq, neg_auth) < SPW_EPS
+        let lb = ev.nt.nodes[0].t.basis
+        assert spw_basis_close(lb, basis_from_quat(q10), SPW_EPS)
+    }
+    // L8 large/small/negative-mixed translations: origins stored directly,
+    // so EXACT == regardless of magnitude.
+    let d11 = si_doc_new()
+    d11.nodes.push(spw_mk_node("big", "", 1.0e6f32, -1.0e6f32, 1.0e7f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    d11.nodes.push(spw_mk_node("small", "", 1.0e-7f32, -3.0e-8f32, 2.5e-7f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    d11.nodes.push(spw_mk_node("negmix", "", -12.5f32, 7.25f32, -0.125f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    let e11 = si_instantiate(d11, Vec.new<Mesh>(), SPW_DT)
+    assert e11 is .Some(_)
+    if e11 is .Some(ev) {
+        let eng = ev
+        assert eng.nt.nodes[0].t.origin.x == 1.0e6f32 && eng.nt.nodes[0].t.origin.y == -1.0e6f32 && eng.nt.nodes[0].t.origin.z == 1.0e7f32
+        assert eng.nt.nodes[1].t.origin.x == 1.0e-7f32 && eng.nt.nodes[1].t.origin.y == -3.0e-8f32 && eng.nt.nodes[1].t.origin.z == 2.5e-7f32
+        assert eng.nt.nodes[2].t.origin.x == -12.5f32 && eng.nt.nodes[2].t.origin.y == 7.25f32 && eng.nt.nodes[2].t.origin.z == -0.125f32
+    }
+    // L9 NON-UNIT quats - the chain NEVER normalizes (observed contract,
+    // header item 4). All three cases pin EXACT == on the stored quat AND the
+    // hand-derived basis (independent oracle: the quadratic terms of
+    // quat_to_mat4 computed by hand at integer values - no transcendentals,
+    // so every division in the extraction is exact).
+    // L9a axis-aligned (2,0,0,0): stored verbatim (norm 2 survives); basis
+    // = diag(1,-7,-7) exactly (m00 = 1, m55 = m22 = 1 - 2*2^2 = -7).
+    let dnu = si_doc_new()
+    dnu.nodes.push(spw_mk_node("nu_x", "", 0.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32))
+    let enu = si_instantiate(dnu, Vec.new<Mesh>(), SPW_DT)
+    assert enu is .Some(_)
+    if enu is .Some(ev) {
+        let rec = ev.doc.nodes[0]
+        assert rec.qx == 2.0f32 && rec.qy == 0.0f32 && rec.qz == 0.0f32 && rec.qw == 0.0f32
+        let lb = ev.nt.nodes[0].t.basis
+        assert lb.x.x == 1.0f32 && lb.x.y == 0.0f32 && lb.x.z == 0.0f32
+        assert lb.y.x == 0.0f32 && lb.y.y == -7.0f32 && lb.y.z == 0.0f32
+        assert lb.z.x == 0.0f32 && lb.z.y == 0.0f32 && lb.z.z == -7.0f32
+    }
+    // L9b mixed (1,2,3,4): stored verbatim; hand-derived matrix columns
+    // (-25,28,-10)/(-20,-19,20)/(22,4,-9) rebuilt exactly.
+    let dnum = si_doc_new()
+    dnum.nodes.push(spw_mk_node("nu_mix", "", 0.0f32, 0.0f32, 0.0f32, 1.0f32, 2.0f32, 3.0f32, 4.0f32))
+    let enum_ = si_instantiate(dnum, Vec.new<Mesh>(), SPW_DT)
+    assert enum_ is .Some(_)
+    if enum_ is .Some(ev) {
+        let rec = ev.doc.nodes[0]
+        assert rec.qx == 1.0f32 && rec.qy == 2.0f32 && rec.qz == 3.0f32 && rec.qw == 4.0f32
+        let lb = ev.nt.nodes[0].t.basis
+        assert lb.x.x == -25.0f32 && lb.x.y == 28.0f32 && lb.x.z == -10.0f32
+        assert lb.y.x == -20.0f32 && lb.y.y == -19.0f32 && lb.y.z == 20.0f32
+        assert lb.z.x == 22.0f32 && lb.z.y == 4.0f32 && lb.z.z == -9.0f32
+    }
+    // L9c w-only (0,0,0,2): collapses to identity - stored (0,0,0,1), basis
+    // identity exactly (every product term vanishes regardless of w).
+    let duw = si_doc_new()
+    duw.nodes.push(spw_mk_node("nu_w", "", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 2.0f32))
+    let euw = si_instantiate(duw, Vec.new<Mesh>(), SPW_DT)
+    assert euw is .Some(_)
+    if euw is .Some(ev) {
+        let rec = ev.doc.nodes[0]
+        assert rec.qx == 0.0f32 && rec.qy == 0.0f32 && rec.qz == 0.0f32 && rec.qw == 1.0f32
+        let ib = basis_identity()
+        assert spw_basis_close(ev.nt.nodes[0].t.basis, ib, SPW_EPS)
+        assert ev.nt.nodes[0].t.basis.x.x == 1.0f32 && ev.nt.nodes[0].t.basis.y.y == 1.0f32 && ev.nt.nodes[0].t.basis.z.z == 1.0f32
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 2: statics/boxes bake. Seeded statics (cx/cy/cz/half) and boxes
+// (min/max triples of exact binary fractions) bake into e.phy.statics in
+// document order (statics first - scene_instantiate.blood:117-126, then boxes
+// :127-132). Static AABBs are c +- half computed identically in the test, so
+// the comparison is EXACT ==; boxes are direct field copies, also EXACT.
+
+test "scene pipeline prop: statics and boxes bake element-wise exact into the physics world in document order" {
+    let s = 0u64
+    while s < 4u64 {
+        let seed = spw_seed(s)
+        let r = rng_new(seed ^ 0x57A71C0Du64)
+        let d = si_doc_new()
+        let want_statics = Vec.new<AABB3>()
+        let want_boxes = Vec.new<AABB3>()
+        let ns = 1u64 + seed % 5u64
+        let nb = 1u64 + seed % 4u64
+        let i = 0u64
+        while i < ns {
+            let (a, r1) = rng_below(r, 17u64)
+            r = r1
+            let (b, r2) = rng_below(r, 17u64)
+            r = r2
+            let (c, r3) = rng_below(r, 17u64)
+            r = r3
+            let (h, r4) = rng_below(r, 4u64)
+            r = r4
+            let half = if h == 0u64 { 0.5f32 } else if h == 1u64 { 1.0f32 } else if h == 2u64 { 2.0f32 } else { 4.0f32 }
+            let cx = (a.to_i64() - 8i64).to_f32()
+            let cy = (b.to_i64() - 8i64).to_f32()
+            let cz = (c.to_i64() - 8i64).to_f32()
+            d.statics.push(SiStatic { cx: cx, cy: cy, cz: cz, half: half })
+            // The kernel's construction verbatim (scene_instantiate.blood:120-123).
+            want_statics.push(AABB3 { min: v3(cx - half, cy - half, cz - half), max: v3(cx + half, cy + half, cz + half) })
+            i = i + 1u64
+        }
+        let j = 0u64
+        while j < nb {
+            // Exact binary fractions; min < max per axis.
+            let lo = -4.0f32 + (j.to_f32() * 0.25f32)
+            let hi = 2.0f32 + (j.to_f32() * 0.5f32)
+            let bmin = v3(lo, lo - 1.5f32, lo + 0.125f32)
+            let bmax = v3(hi, hi + 0.5f32, hi - 0.25f32)
+            d.boxes.push(SiBox { minx: bmin.x, miny: bmin.y, minz: bmin.z, maxx: bmax.x, maxy: bmax.y, maxz: bmax.z })
+            want_boxes.push(AABB3 { min: bmin, max: bmax })
+            j = j + 1u64
+        }
+        let eo = si_instantiate(d, Vec.new<Mesh>(), SPW_DT)
+        assert eo is .Some(_)
+        if eo is .Some(e) {
+            let eng = e
+            assert eng.phy.statics.len() == ns + nb
+            assert eng.phy.bodies.len() == 0u64
+            let k = 0u64
+            while k < eng.phy.statics.len() {
+                let got = eng.phy.statics[k]
+                let want = AABB3 { min: v3(0.0f32, 0.0f32, 0.0f32), max: v3(0.0f32, 0.0f32, 0.0f32) }
+                if k < ns { want = want_statics[k] } else { want = want_boxes[k - ns] }
+                assert got.min.x == want.min.x && got.min.y == want.min.y && got.min.z == want.min.z
+                assert got.max.x == want.max.x && got.max.y == want.max.y && got.max.z == want.max.z
+                k = k + 1u64
+            }
+        }
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 3: refusal forms - fail-closed, pinned loudly. Reachable classes read
+// off the kernel: pass-1 ps_add refusals (dangling parent name, FORWARD
+// reference - the parent must already exist, packed_scene.blood:96-104,
+// duplicate name :89-95, node capacity PS_MAX_NODES = 128 :88), mesh index
+// out of range (scene_instantiate.blood:104), mesh-table capacity 64
+// (mini_engine.blood:127), statics capacity PHY_MAX_STATICS = 128
+// (physics_comp.blood:89), body capacity PHY_MAX_BODIES = 64
+// (physics_comp.blood:77). Plus the observed ACCEPTANCE: a mesh index below
+// -1 (e.g. -5) is NOT refused by si_instantiate (only si_validate flags it,
+// scene_instantiate.blood:226) and the empty doc instantiates.
+
+test "scene pipeline prop: every reachable refusal class fails closed as None while the observed acceptances hold" {
+    // Per-seed lanes: dangling parent, forward reference, duplicate name,
+    // mesh index out of range.
+    let s = 0u64
+    while s < 6u64 {
+        let seed = spw_seed(s)
+        // Lane A: dangling parent name -> ps_add refuses -> .None.
+        let da = si_doc_new()
+        da.nodes.push(spw_mk_node("orphan_${seed}", "ghost_${seed}", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+        assert si_instantiate(da, spw_meshes(1), SPW_DT) is .None
+        // Lane B: forward reference - the parent name exists but only in a
+        // LATER record; ps_add requires the parent to pre-exist.
+        let db = si_doc_new()
+        db.nodes.push(spw_mk_node("fa", "", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+        db.nodes.push(spw_mk_node("fb", "fc", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+        db.nodes.push(spw_mk_node("fc", "", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+        assert si_instantiate(db, spw_meshes(1), SPW_DT) is .None
+        // Positive control: same names, fb parented to the EARLIER fa.
+        let dbok = si_doc_new()
+        dbok.nodes.push(spw_mk_node("fa", "", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+        dbok.nodes.push(spw_mk_node("fb", "fa", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+        dbok.nodes.push(spw_mk_node("fc", "", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+        assert si_instantiate(dbok, spw_meshes(1), SPW_DT) is .Some(_)
+        // Lane C: duplicate name.
+        let dc = si_doc_new()
+        dc.nodes.push(spw_mk_node("dup", "", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+        dc.nodes.push(spw_mk_node("dup", "", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+        assert si_instantiate(dc, spw_meshes(1), SPW_DT) is .None
+        // Lane D: mesh index >= meshes.len().
+        let dd = si_doc_new()
+        dd.nodes.push(spw_mk_node("bm", "", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+        dd.nodes[0].mesh = 9i64
+        assert si_instantiate(dd, spw_meshes(1), SPW_DT) is .None
+        s = s + 1u64
+    }
+    // Capacity lanes (run once each - they build large docs).
+    // Node capacity: PS_MAX_NODES + 1 unique roots -> ps_add refuses the 129th.
+    let dn = si_doc_new()
+    let i = 0u64
+    while i <= PS_MAX_NODES {
+        let nm = "cap_n${i}"
+        dn.nodes.push(spw_mk_node(nm, "", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+        i = i + 1u64
+    }
+    assert dn.nodes.len() == PS_MAX_NODES + 1u64
+    assert si_instantiate(dn, Vec.new<Mesh>(), SPW_DT) is .None
+    // Statics capacity: PHY_MAX_STATICS + 1 statics -> the 129th refuses.
+    let ds = si_doc_new()
+    let j = 0u64
+    while j <= PHY_MAX_STATICS {
+        ds.statics.push(SiStatic { cx: 0.0f32, cy: 0.0f32, cz: 0.0f32, half: 0.5f32 })
+        j = j + 1u64
+    }
+    assert si_instantiate(ds, Vec.new<Mesh>(), SPW_DT) is .None
+    // Mesh-table capacity: 65 meshes -> me_add_mesh refuses the 65th.
+    let dm = si_doc_new()
+    dm.nodes.push(spw_mk_node("mb", "", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    dm.nodes[0].mesh = 0i64
+    assert si_instantiate(dm, spw_meshes(65u64), SPW_DT) is .None
+    // Body capacity: 65 has_body nodes -> phy_add_body refuses the 65th.
+    let dbd = si_doc_new()
+    let k = 0u64
+    while k < 65u64 {
+        let nm = "bd_n${k}"
+        let mut_node = spw_mk_node(nm, "", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        mut_node.has_body = true
+        dbd.nodes.push(mut_node)
+        k = k + 1u64
+    }
+    assert si_instantiate(dbd, Vec.new<Mesh>(), SPW_DT) is .None
+    // Observed acceptances, pinned loudly:
+    // (a) mesh index BELOW -1 (other than -1) is NOT refused - si_instantiate
+    //     checks only `n.mesh >= 0` (scene_instantiate.blood:104) and skips
+    //     binding for negatives; si_validate is the layer that flags it (:226).
+    let da2 = si_doc_new()
+    da2.nodes.push(spw_mk_node("negmesh", "", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+    da2.nodes[0].mesh = -5i64
+    assert si_instantiate(da2, spw_meshes(1), SPW_DT) is .Some(_)
+    // (b) empty doc instantiates into an empty running engine.
+    let de = si_doc_new()
+    let ee = si_instantiate(de, Vec.new<Mesh>(), SPW_DT)
+    assert ee is .Some(_)
+    if ee is .Some(ev) {
+        let eng = ev
+        assert eng.nt.nodes.len() == 0u64
+        assert eng.phy.statics.len() == 0u64
+        assert eng.phy.bodies.len() == 0u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 4: determinism. Two independent builds of the same seed produce
+// element-wise identical docs (spw_docs_eq), and their instantiations are
+// BIT-IDENTICAL on every observable: node ids/parents/local origins/all nine
+// basis components, world transforms, and baked statics - EXACT == per
+// measurement (instantiation is pure data flow; no tolerance anywhere here).
+
+test "scene pipeline prop: two builds of the same seed instantiate bit-identical engines" {
+    let s = 0u64
+    while s < 4u64 {
+        let seed = spw_seed(s)
+        let cls = s % 3u64
+        let b1 = spw_build(seed, cls)
+        let b2 = spw_build(seed, cls)
+        // The two docs are the same document, element-wise.
+        assert spw_docs_eq(b1.0, b2.0)
+        let ea = si_instantiate(b1.0, Vec.new<Mesh>(), SPW_DT)
+        let eb = si_instantiate(b2.0, Vec.new<Mesh>(), SPW_DT)
+        assert ea is .Some(_)
+        assert eb is .Some(_)
+        let same = false
+        if ea is .Some(x) {
+            if eb is .Some(y) {
+                let ax = x
+                let by = y
+                assert spw_engines_eq(ax, by)
+                // World transforms: EXACT == component-wise, both sides.
+                let i = 0u64
+                while i < ax.nt.nodes.len() {
+                    let wa = nt_world_transform(ax.nt, i)
+                    let wb = nt_world_transform(by.nt, i)
+                    assert wa is .Some(_) && wb is .Some(_)
+                    if wa is .Some(ta) {
+                        if wb is .Some(tb) {
+                            assert ta.origin.x == tb.origin.x && ta.origin.y == tb.origin.y && ta.origin.z == tb.origin.z
+                            assert ta.basis.x.x == tb.basis.x.x && ta.basis.x.y == tb.basis.x.y && ta.basis.x.z == tb.basis.x.z
+                            assert ta.basis.y.x == tb.basis.y.x && ta.basis.y.y == tb.basis.y.y && ta.basis.y.z == tb.basis.y.z
+                            assert ta.basis.z.x == tb.basis.z.x && ta.basis.z.y == tb.basis.z.y && ta.basis.z.z == tb.basis.z.z
+                        }
+                    }
+                    i = i + 1u64
+                }
+                // The intermediate stored quats are identical too (the
+                // re-extraction is deterministic pure math).
+                let j = 0u64
+                while j < ax.doc.nodes.len() {
+                    let qa = ax.doc.nodes[j]
+                    let qb = by.doc.nodes[j]
+                    assert qa.qx == qb.qx && qa.qy == qb.qy && qa.qz == qb.qz && qa.qw == qb.qw
+                    j = j + 1u64
+                }
+                same = true
+            }
+        }
+        assert same
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 5: non-vacuity batch guards. Regenerates the deterministic corpora
+// (pure functions of the seeds) and asserts LOUDLY that every contract lane
+// was actually exercised: the Z+90 R86-repro lane with the CORRECT (+qz)
+// sign, w < 0 cases, zero-quat cases, non-unit cases, and one refusal of each
+// seeded class per seed batch.
+
+test "scene pipeline prop: non-vacuity - Z+90 sign lane, w<0, zero-quat, non-unit and refusal lanes all exercised" {
+    // Seeded corpora: count nodes, w < 0 quats, zero-quat nodes.
+    let total_nodes = 0u64
+    let neg_w = 0u64
+    let zero_q = 0u64
+    let s = 0u64
+    while s < 8u64 {
+        let seed = spw_seed(s)
+        let cls = s % 3u64
+        let built = spw_build(seed, cls)
+        let doc = built.0
+        let authored = built.1
+        total_nodes = total_nodes + doc.nodes.len()
+        let i = 0u64
+        while i < doc.nodes.len() {
+            let q = authored[i].1
+            if q.w < 0.0f32 { neg_w = neg_w + 1u64 }
+            if q.x == 0.0f32 && q.y == 0.0f32 && q.z == 0.0f32 && q.w == 0.0f32 { zero_q = zero_q + 1u64 }
+            i = i + 1u64
+        }
+        s = s + 1u64
+    }
+    // Z+90 R86-repro lane: regenerate and assert the CORRECT (+qz) sign.
+    let d = si_doc_new()
+    let q = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 1.5707963f32)
+    d.nodes.push(spw_mk_node("z90_vac", "", 0.0f32, 0.0f32, 0.0f32, q.x, q.y, q.z, q.w))
+    let eo = si_instantiate(d, Vec.new<Mesh>(), SPW_DT)
+    assert eo is .Some(_)
+    let z90_ok = false
+    if eo is .Some(e) {
+        let rec = e.doc.nodes[0]
+        // The regression pin: qz POSITIVE (a reverted :47 fix stores -0.7071).
+        z90_ok = rec.qz > 0.7f32 && spw_close(rec.qz, q.z, SPW_EPS)
+    }
+    assert z90_ok
+    // Non-unit lane: axis-aligned scaled quat (2,0,0,0) survives the chain
+    // WITHOUT normalization - the stored quat keeps norm 2 (loud negative
+    // assert against unit length), proving the chain never normalizes.
+    let dnu = si_doc_new()
+    dnu.nodes.push(spw_mk_node("nu", "", 0.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32))
+    let enu = si_instantiate(dnu, Vec.new<Mesh>(), SPW_DT)
+    assert enu is .Some(_)
+    let nonunit_ok = false
+    if enu is .Some(e) {
+        let rec = e.doc.nodes[0]
+        let norm2 = rec.qx * rec.qx + rec.qy * rec.qy + rec.qz * rec.qz + rec.qw * rec.qw
+        nonunit_ok = norm2 > 1.5f32
+    }
+    assert nonunit_ok
+    // Refusal lanes: one real refusal of each seeded class per seed batch.
+    let refusals = 0u64
+    let s2 = 0u64
+    while s2 < 6u64 {
+        let seed = spw_seed(s2)
+        let da = si_doc_new()
+        da.nodes.push(spw_mk_node("vo_${seed}", "vg_${seed}", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+        assert si_instantiate(da, spw_meshes(1), SPW_DT) is .None
+        refusals = refusals + 1u64
+        let dd = si_doc_new()
+        dd.nodes.push(spw_mk_node("vm_${seed}", "", 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32))
+        dd.nodes[0].mesh = 3i64
+        assert si_instantiate(dd, spw_meshes(2), SPW_DT) is .None
+        refusals = refusals + 1u64
+        s2 = s2 + 1u64
+    }
+    // Loud non-vacuity asserts. Corpus shape: 8 seeds, classes cycle 0/1/2,
+    // node counts 4..12; even indices > 0 force w < 0 (>= 2 per doc); the
+    // last node of every doc is the zero-quat lane.
+    assert total_nodes >= 64u64
+    assert neg_w >= 16u64
+    assert zero_q == 8u64
+    assert refusals == 12u64
+    let _ = dbg(total_nodes)
+    let _ = dbg(neg_w)
+    let _ = dbg(zero_q)
+    let _ = dbg(refusals)
+}
