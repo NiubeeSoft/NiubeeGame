@@ -319,6 +319,13 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
     // Debug-draw overlay toggle (campaign-4 round 35): off by default, so the
     // production render path stays byte-identical unless explicitly enabled.
     let debug_draw = false
+    // B5 (campaign-4 round 58): env-gated profiler consumer in the shipped demo -
+    // real now_ns frame samples into PerfStats plus a glyph HUD line and a one-shot
+    // CI telemetry line. Default off keeps production output byte-identical (the
+    // R35 NIUBEE_DEBUG_DRAW template).
+    let prof_on = std.sys.Env.var("NIUBEE_PROFILER") is .Some(_)
+    let ps = niubee.runtime.perf_new()
+    let prev_ns = std.perf.now_ns()
     if std.sys.Env.var("NIUBEE_DEBUG_DRAW") is .Some(v) {
         let dv = try { std.num.parse_f64(v)? } catch { std.Malformed { .. } => 0.0f64 }
         if dv >= 1.0f64 { debug_draw = true }
@@ -416,6 +423,15 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
             niubee.host.NiubeeRenderLight.nh_rumble(120, 0.6f32, 0.2f32)
         }
         prev_collected = w.collected
+        if prof_on {
+            let cur_ns = std.perf.now_ns()
+            niubee.runtime.perf_record_ns(mut ps, prev_ns, cur_ns)
+            prev_ns = cur_ns
+            if ps.frames == 10u64 {
+                let pavg = niubee.runtime.perf_avg(ps)
+                say("[wd] prof frames=10 avg=${pavg} max_ge_avg=${pavg <= ps.max}\n")?
+            }
+        }
         let src = niubee.host.NiubeeRenderInst.nh_draw_instances(insts.view_of(), insts.len() / 9u64, 1)
         let lights = build_lights(w, prev_w, alpha)
         shake_offset_instances(mut lights, sdx, sdy)
@@ -425,6 +441,10 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
         niubee.runtime.font_emit("FPS ${fps}", 8.0f32, 8.0f32, 2.0f32, mut lights)
         niubee.runtime.font_emit("TICK ${w.tick}", 8.0f32, 26.0f32, 2.0f32, mut lights)
         niubee.runtime.font_emit("COLLECTED ${w.collected}", 8.0f32, 44.0f32, 2.0f32, mut lights)
+        if prof_on {
+            let pavg_hud = niubee.runtime.perf_avg(ps)
+            niubee.runtime.font_emit("PROF N=${ps.frames} AVG=${pavg_hud} MAX=${ps.max}", 8.0f32, 62.0f32, 2.0f32, mut lights)
+        }
         // Debug-draw overlay: enemy patrol spans (green lines), chase-colored
         // AABBs (red while chasing, yellow patrolling - the BT-driven mode
         // flag made visible) and a player marker (cyan point), appended to the
