@@ -1,0 +1,130 @@
+namespace uidemo
+
+// Headless UI showcase demo: the first visible consumer of the UI control
+// modules and the i18n kernel - two themed buttons whose labels come from a
+// locale table, rendered through the deterministic software framebuffer path
+// (the same ui_render_draw_state the web/software renderers use). The binary
+// asserts its own contract in-process and prints greppable lines (the bt-demo
+// precedent): background-class and foreground-class pixel counts prove the
+// widgets and their text rasterized, and the en-vs-zh buffer difference proves
+// the locale switch changes what is drawn. An optional directory argument also
+// exports both locales as BMP artifacts for manual inspection.
+
+/// Write a string to stdout (the per-package say precedent).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// Count pixels matching one RGB class over the whole buffer.
+fn ud_count_class(fb: niubee.runtime.Framebuffer, r: u8, g: u8, b: u8) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i + 2u64 < fb.px.len() {
+        if fb.px[i] == r && fb.px[i + 1u64] == g && fb.px[i + 2u64] == b { n = n + 1u64 }
+        i = i + 4u64
+    }
+    return n
+}
+
+/// Count differing bytes between two same-size buffers.
+fn ud_diff(a: niubee.runtime.Framebuffer, b: niubee.runtime.Framebuffer) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < a.px.len() && i < b.px.len() {
+        if a.px[i] != b.px[i] { n = n + 1u64 }
+        i = i + 1u64
+    }
+    return n
+}
+
+/// Build the i18n table: en default + es, menu.start/menu.quit keys. The
+/// second locale is ASCII on purpose: the software bitmap font (font.blood's
+/// 5x7 glyphs) covers ASCII only and renders unknown glyphs as empty - the
+/// i18n KERNEL carries any string fine (its tests cover CJK at the data
+/// level), but a visible-label showcase must stay inside the font's coverage.
+/// CJK glyph extension is recorded as an observation, not faked here.
+fn ud_i18n() -> niubee.runtime.I18nTable {
+    let t = niubee.runtime.i18n_new()
+    let _a = niubee.runtime.i18n_add_locale(mut t, "en")
+    let _b = niubee.runtime.i18n_add_locale(mut t, "es")
+    let _c = niubee.runtime.i18n_set(mut t, "en", "menu.start", "Start")
+    let _d = niubee.runtime.i18n_set(mut t, "en", "menu.quit", "Quit")
+    let _e = niubee.runtime.i18n_set(mut t, "es", "menu.start", "Iniciar")
+    let _f = niubee.runtime.i18n_set(mut t, "es", "menu.quit", "Salir")
+    return t
+}
+
+/// Build the UI world: full-anchor root panel plus two buttons. Layout offsets
+//  are generous so ui_layout keeps both inside the viewport regardless of the
+/// exact anchor semantics; the assertions scan whole-buffer classes, so they
+/// hold for any sane layout outcome.
+fn ud_world() -> niubee.runtime.UiWorld {
+    let w = niubee.runtime.ui_world_new(240.0f32, 120.0f32)
+    let _root = niubee.runtime.ui_add(mut w, 1u64, niubee.runtime.UI_NO_PARENT, niubee.runtime.ui_anchor_full(), niubee.runtime.ui_off_zero())
+    let ba = niubee.runtime.UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    // Zero anchor => offsets are absolute edge positions in parent space
+    // (layout computes rw = off.right - off.left); the probe's {0,32} pattern.
+    let bo1 = niubee.runtime.UiOffsets { left: 20.0f32, right: 220.0f32, top: 16.0f32, bottom: 56.0f32 }
+    let _b1 = niubee.runtime.ui_add_typed(mut w, 2u64, 1i64, ba, bo1, "Button")
+    let bo2 = niubee.runtime.UiOffsets { left: 20.0f32, right: 220.0f32, top: 72.0f32, bottom: 104.0f32 }
+    let _b2 = niubee.runtime.ui_add_typed(mut w, 3u64, 1i64, ba, bo2, "Button")
+    return w
+}
+
+/// Theme: one Button record with a distinctive blue background and white text.
+fn ud_theme() -> niubee.runtime.UiTheme {
+    let t = niubee.runtime.uit_new()
+    let rec = niubee.runtime.UiThemeRec { type_name: "Button", fg_r: 1.0f32, fg_g: 1.0f32, fg_b: 1.0f32, fg_a: 1.0f32, bg_r: 0.235f32, bg_g: 0.353f32, bg_b: 0.549f32, bg_a: 1.0f32, font_size: 16.0f32, padding: 5.0f32, set_mask: niubee.runtime.UIT_BITS_ALL }
+    let _s = niubee.runtime.uit_set(mut t, rec)
+    return t
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let bmp_dir = if args.len() > 0u64 { args[0] } else { "" }
+    let table = ud_i18n()
+    let world = ud_world()
+    let theme = ud_theme()
+    // Render both locales through the same world: labels swap, layout stays.
+    let fb_en = niubee.runtime.fb_new(240u64, 120u64)
+    niubee.runtime.fb_clear(mut fb_en, 0u8, 0u8, 0u8)
+    niubee.runtime.ui_set_label(mut world, 2u64, niubee.runtime.i18n_lookup(table, "en", "menu.start"))
+    niubee.runtime.ui_set_label(mut world, 3u64, niubee.runtime.i18n_lookup(table, "en", "menu.quit"))
+    niubee.runtime.ui_layout(mut world)
+    let r1e = niubee.runtime.ui_render_draw_state(mut fb_en, world, theme, 2u64, false, false)
+    let r2e = niubee.runtime.ui_render_draw_state(mut fb_en, world, theme, 3u64, false, false)
+    let rok_en = r1e && r2e
+    let fb_es = niubee.runtime.fb_new(240u64, 120u64)
+    niubee.runtime.fb_clear(mut fb_es, 0u8, 0u8, 0u8)
+    niubee.runtime.ui_set_label(mut world, 2u64, niubee.runtime.i18n_lookup(table, "es", "menu.start"))
+    niubee.runtime.ui_set_label(mut world, 3u64, niubee.runtime.i18n_lookup(table, "es", "menu.quit"))
+    niubee.runtime.ui_layout(mut world)
+    let r1z = niubee.runtime.ui_render_draw_state(mut fb_es, world, theme, 2u64, false, false)
+    let r2z = niubee.runtime.ui_render_draw_state(mut fb_es, world, theme, 3u64, false, false)
+    let rok_zh = r1z && r2z
+    // Theme blue as 8-bit: uir_chan truncates f*255 toward zero, so
+    // 0.235->59, 0.353->90, 0.549->139 exactly.
+    let bg_en = ud_count_class(fb_en, 59u8, 90u8, 139u8)
+    let bg_es = ud_count_class(fb_es, 59u8, 90u8, 139u8)
+    let fg_en = ud_count_class(fb_en, 255u8, 255u8, 255u8)
+    let fg_es = ud_count_class(fb_es, 255u8, 255u8, 255u8)
+    let diff = ud_diff(fb_en, fb_es)
+    say("[ud] render=en bg=${bg_en} fg=${fg_en}\n")?
+    say("[ud] render=es bg=${bg_es} fg=${fg_es}\n")?
+    say("[ud] locale-diff=${diff}\n")?
+    let ok = rok_en && rok_zh && bg_en > 0u64 && bg_es > 0u64 && fg_en > 0u64 && fg_es > 0u64 && diff > 0u64
+    if !ok {
+        say("[ud] FAIL checks\n")?
+        return 1u8
+    }
+    if bmp_dir != "" {
+        let p1 = std.path.join(bmp_dir, "ui_en.bmp")
+        let p2 = std.path.join(bmp_dir, "ui_es.bmp")
+        std.sys.Fs.write(p1, niubee.runtime.fb_to_bmp(fb_en))?
+        std.sys.Fs.write(p2, niubee.runtime.fb_to_bmp(fb_es))?
+        say("[ud] bmp=written\n")?
+    }
+    say("[ud] checks green\n")?
+    return 0u8
+}
