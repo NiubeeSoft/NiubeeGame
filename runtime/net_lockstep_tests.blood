@@ -109,3 +109,126 @@ test "engine: lock step applies the canonical advance rule across levels" {
     let rp = ls_replay(plain, 15u64)
     assert world_fingerprint(rp.world) == world_fingerprint(half.s.world)
 }
+
+// ---------------------------------------------------------------------------
+// Campaign-4 round 30: authoritative-snapshot resync at the session layer
+// (netsync Tier-2 R2). ls_inject is the heal primitive for live sessions -
+// complementing ls_reresim's transport-divergence replay - and these tests
+// pin the dual-injection lockstep contract, the single-side snapshot claim,
+// the refusal-without-mutation matrix, structure preservation and index
+// propagation.
+
+test "lockstep: dual injection heals divergence into lane-identical lockstep" {
+    // Two sessions from the same seed diverge under different inputs; the
+    // divergence is detected by fingerprint, both peers adopt the authoritative
+    // vector (the dual-injection contract - R29 empirical finding: an injected
+    // copy sits on the milli grid while an off-grid original can flip boundary
+    // lanes under continued stepping), and the healed pair stays lane-identical.
+    let a = ls_new(42u64)
+    let b = ls_new(42u64)
+    let right = Input { left: false, right: true, jump: false }
+    let idle = Input { left: false, right: false, jump: false }
+    let i = 0u64
+    while i < 30u64 {
+        ls_step(mut a, right)
+        ls_step(mut b, idle)
+        i = i + 1u64
+    }
+    assert world_fingerprint(a.s.world) != world_fingerprint(b.s.world)
+    let va = world_state_vec(a.s.world)
+    assert ls_inject(mut a, va, a.s.index)
+    assert ls_inject(mut b, va, b.s.index)
+    assert world_fingerprint(a.s.world) == world_fingerprint(b.s.world)
+    // Continued stepping stays lane-identical (stronger than fingerprints).
+    let j = 0u64
+    while j < 10u64 {
+        ls_step(mut a, right)
+        ls_step(mut b, right)
+        j = j + 1u64
+    }
+    let v1 = world_state_vec(a.s.world)
+    let v2 = world_state_vec(b.s.world)
+    assert vec_eq(v1, v2)
+}
+
+test "lockstep: single-side injection restores snapshot agreement" {
+    // Same divergence; only the stalled peer adopts the authoritative vector:
+    // immediate snapshot convergence (fingerprint equality). Continued
+    // bit-lockstep against the off-grid original is NOT claimed - the R29
+    // boundary-lane finding applies - which is why the recovery contract snaps
+    // every peer to the grid (see the dual-injection test).
+    let a = ls_new(42u64)
+    let b = ls_new(42u64)
+    let right = Input { left: false, right: true, jump: false }
+    let idle = Input { left: false, right: false, jump: false }
+    let i = 0u64
+    while i < 30u64 {
+        ls_step(mut a, right)
+        ls_step(mut b, idle)
+        i = i + 1u64
+    }
+    let va = world_state_vec(a.s.world)
+    assert ls_inject(mut b, va, b.s.index)
+    assert world_fingerprint(b.s.world) == world_fingerprint(a.s.world)
+}
+
+test "lockstep: injection refuses malformed vectors without mutating" {
+    let ls = ls_new(7u64)
+    let inp = Input { left: true, right: false, jump: false }
+    ls_step(mut ls, inp)
+    let fp_before = world_fingerprint(ls.s.world)
+    let len_before = ls.inputs.len()
+    let beat_before = ls.beat.beats.len()
+    // Short vector refuses.
+    let short = Vec.new<u64>()
+    short.push(10000000u64)
+    assert !ls_inject(mut ls, short, 0u64)
+    // Tampered count refuses (cap validation before length arithmetic).
+    let wa = new_world()
+    add_ground(mut wa, 250.0f32)
+    spawn_player(mut wa, 50.0f32, 100.0f32, 12.0f32, 12.0f32)
+    let va = world_state_vec(wa)
+    let bad = va.slice(0u64, va.len())
+    bad[13] = 300u64
+    assert !ls_inject(mut ls, bad, 3u64)
+    // Session untouched: world, history, beats and index all preserved.
+    assert world_fingerprint(ls.s.world) == fp_before
+    assert ls.inputs.len() == len_before
+    assert ls.beat.beats.len() == beat_before
+    assert ls_level(ls) == 0u64
+}
+
+test "lockstep: injection preserves input history and beat tracker" {
+    let a = ls_new(11u64)
+    let b = ls_new(11u64)
+    let right = Input { left: false, right: true, jump: false }
+    let i = 0u64
+    while i < 20u64 {
+        ls_step(mut a, right)
+        ls_step(mut b, right)
+        i = i + 1u64
+    }
+    let va = world_state_vec(a.s.world)
+    let inputs_before = b.inputs.len()
+    let beats_before = b.beat.beats.len()
+    assert ls_inject(mut b, va, b.s.index)
+    // Bookkeeping survives the swap: the driver keeps appending inputs after
+    // healing exactly as before.
+    assert b.inputs.len() == inputs_before
+    assert b.beat.beats.len() == beats_before
+    ls_step(mut b, right)
+    assert b.inputs.len() == inputs_before + 1u64
+}
+
+test "lockstep: injection sets the authoritative level index" {
+    let ls = ls_new(42u64)
+    let wa = new_world()
+    add_ground(mut wa, 250.0f32)
+    spawn_player(mut wa, 50.0f32, 100.0f32, 12.0f32, 12.0f32)
+    let va = world_state_vec(wa)
+    assert ls_level(ls) == 0u64
+    assert ls_inject(mut ls, va, 1u64)
+    assert ls_level(ls) == 1u64
+    // The injected world replaced the session's own.
+    assert world_fingerprint(ls.s.world) == world_fingerprint(wa)
+}

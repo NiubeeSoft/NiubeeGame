@@ -21,7 +21,7 @@ Pronounced /ˈnjuː.biː/ — a pun on Chinese slang "牛逼" ("badass"). The be
 ## What's in the box
 
 A complete game core — 2D platformer plus 2.5D/3D layers — every piece deterministic
-and tested (**895 tests**: unit, integration, and **property-based fuzz tests** driving the
+and tested (**900 tests**: unit, integration, and **property-based fuzz tests** driving the
 simulation, flow-field pathfinding and 3D math with random inputs/seeds, asserting invariants
 like orb conservation, finite state, shortest-path optimality and bit-identical replays):
 
@@ -92,7 +92,7 @@ primitive families — set materialization (difference / intersection / union / 
 (ascending and descending sort, competition ranking), frequency (mode and mode count) and central
 tendency (median joining the existing average and mode). The gated families fold weighted checksum
 batches (through campaign-3 batch 78) into the cross-platform determinism gate, holding
-native==WASM byte identity throughout; the suite now stands at **895 tests**.
+native==WASM byte identity throughout; the suite now stands at **900 tests**.
 
 The pieces compose: `mini_engine` runs the full loop headlessly — a JSON scene
 document instantiates into nodes + physics + lifecycle + render bindings, steps
@@ -141,7 +141,7 @@ use them here either.
 sh scripts/fetch-wgpu.sh
 
 export PATH="$HOME/.blood/bin:$PATH"   # Blood toolchain: https://blood-lang.org
-blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (895)
+blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (900)
 
 # macOS windowed demo (wgpu-native backend)
 blood build m2.window.main --dev -o m2-demo
@@ -155,7 +155,7 @@ attaches it to a GitHub Release), or build from source with `.\scripts\build-win
 (needs Blood for Windows + VS Build Tools). Controls: ← → move, Space jump, Esc quit.
 See [README-win.md](README-win.md).
 
-CI runs ten gates: `blood test` (895 unit/integration tests); a WASM portability +
+CI runs ten gates: `blood test` (900 unit/integration tests); a WASM portability +
 determinism job verifying **native == WASM byte-identity** across ECS / animation / audio /
 procgen / A* / raycast / particles / flow-field / web-pipeline / software-render; **web-game
 browser tests** (CDP functional + stress + mobile-emulation against headless Chrome, guarding

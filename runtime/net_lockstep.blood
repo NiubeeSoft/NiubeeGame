@@ -119,3 +119,27 @@ pub fn ls_advance(mut ls: LockSession) -> bool {
     ls.s = session_next(ls.s)
     return true
 }
+
+
+/// Lock session inject (campaign 4 round 30): authoritative-snapshot resync for live
+/// sessions - the heal half of the detect-localize-heal story, complementing ls_reresim
+/// (which heals transport divergence by replaying from the seed). Replaces the session's
+/// world with the reconstruction of an authoritative state vector via
+/// world_from_state_vec and sets the caller-supplied authoritative level index - the
+/// index is session metadata outside the state vector, and passing it explicitly keeps
+/// cross-transition divergence correct for session_next. Malformed vectors refuse without
+/// mutating the session (world, inputs, beats and index all stay put) - refuse rather
+/// than silently corrupt. Session bookkeeping (base_seed, counts, cleared) is preserved:
+/// injection heals world divergence between peers running the same session config.
+/// Quantization note (R29 empirical finding): the injected world sits on the milli grid
+/// while a pre-divergence timeline sits off it - single-side injection restores snapshot
+/// agreement immediately, but durable bit-lockstep requires EVERY peer to inject the same
+/// authoritative vector (the dual-injection contract). Composes world_from_state_vec's
+/// strict refusal matrix into the session holder.
+pub fn ls_inject(mut ls: LockSession, vec: Vec<u64>, index: u64) -> bool {
+    let inj = world_from_state_vec(vec)
+    if inj.is_none() { return false }
+    ls.s.world = inj.unwrap_or(ls.s.world)
+    ls.s.index = index
+    return true
+}
