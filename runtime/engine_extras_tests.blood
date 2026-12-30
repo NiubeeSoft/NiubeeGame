@@ -5139,3 +5139,47 @@ test "engine: vec first diff locates the divergence between snapshots" {
     assert vec_first_diff(f, g) == 0u64
     assert vec_first_diff(f, f) == 1u64
 }
+
+// ---------------------------------------------------------------------------
+// Campaign-4 round 54: the nanosecond-span recorder feeding PerfStats real
+// samples - happy path, reversed-span refusal and zero-span recording.
+
+test "perf: record_ns happy path averages known spans" {
+    let p = perf_new()
+    perf_record_ns(mut p, 1_000_000u64, 6_000_000u64)
+    assert p.frames == 1u64
+    assert perf_avg(p) == 5.0f32
+    assert p.max == 5.0f32
+    perf_record_ns(mut p, 0u64, 12_000_000u64)
+    assert p.frames == 2u64
+    assert p.max == 12.0f32
+    // avg = (5 + 12) / 2 = 8.5
+    assert perf_avg(p) == 8.5f32
+}
+
+test "perf: record_ns ignores reversed spans" {
+    let p = perf_new()
+    perf_record_ns(mut p, 5_000_000u64, 1_000_000u64)
+    assert p.frames == 0u64
+    assert perf_avg(p) == 0.0f32
+}
+
+test "perf: record_ns keeps fractional sub-millisecond spans" {
+    let p = perf_new()
+    let pf = p
+    perf_record_ns(mut pf, 0u64, 732_458u64)
+    assert pf.frames == 1u64
+    // Fractional milliseconds survive: ~0.732458, not 0.
+    let avg = perf_avg(pf)
+    let d = avg - 0.732458f32
+    let ad = if d < 0.0f32 { -d } else { d }
+    assert ad < 1.0e-4f32
+}
+
+test "perf: record_ns zero span counts a frame at zero" {
+    let p = perf_new()
+    perf_record_ns(mut p, 7u64, 7u64)
+    assert p.frames == 1u64
+    assert perf_avg(p) == 0.0f32
+    assert p.max == 0.0f32
+}

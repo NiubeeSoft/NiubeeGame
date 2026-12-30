@@ -1,0 +1,164 @@
+namespace perf.demo
+
+// Headless profiler demo: the first real-sample consumer of the PerfStats kernel
+// (campaign-4 round 54). Three measured phases - simulation stepping, framebuffer
+// world rendering, behavior-tree ticking - each fed 200 chunk samples taken from
+// the monotonic nanosecond clock (std.perf.now_ns), so the profiler records REAL
+// work instead of synthetic constants. The contract asserts structure, never
+// absolute timings: chunk counts exact, averages positive, maxima at or above
+// averages, monotonic clock reads, and a double-run fingerprint identity proving
+// the WORKLOAD is deterministic while the clock stays the variable part (the
+// rb-demo greppable-no-timing precedent). Timing values are printed for humans
+// and deliberately not gated.
+
+/// Chunks per phase - the sample population.
+const PD_CHUNKS: u64 = 200u64
+
+/// Step ticks per simulation chunk (200 x 10k = the 2M-tick bench scale).
+const PD_SIM_CHUNK: u64 = 10_000u64
+
+/// Behavior-tree ticks per chunk.
+const PD_BT_CHUNK: u64 = 500u64
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+fn pd_world() -> niubee.runtime.World {
+    let w = niubee.runtime.new_world()
+    niubee.runtime.add_ground(mut w, 250.0f32)
+    niubee.runtime.spawn_player(mut w, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let _e = niubee.runtime.spawn_enemy(mut w, 300.0f32, 240.0f32, 250.0f32, 350.0f32, 70.0f32)
+    return w
+}
+
+fn pd_script(t: u64) -> niubee.runtime.Input {
+    if t % 97u64 == 0u64 {
+        return niubee.runtime.Input { left: false, right: true, jump: false }
+    }
+    return niubee.runtime.rbp_idle()
+}
+
+/// One simulation chunk: PD_SIM_CHUNK fixed steps under the input script.
+fn pd_sim_chunk(mut w: niubee.runtime.World, base: u64) {
+    let k = 0u64
+    while k < PD_SIM_CHUNK {
+        niubee.runtime.step_tick(mut w, pd_script(base + k))
+        k = k + 1u64
+    }
+}
+
+/// Phase 1 timed: 200 chunks of stepping, one real sample per chunk.
+fn pd_phase_sim() -> niubee.runtime.PerfStats {
+    let p = niubee.runtime.perf_new()
+    let w = pd_world()
+    let c = 0u64
+    while c < PD_CHUNKS {
+        let t0 = std.perf.now_ns()
+        pd_sim_chunk(mut w, c * PD_SIM_CHUNK)
+        let t1 = std.perf.now_ns()
+        niubee.runtime.perf_record_ns(mut p, t0, t1)
+        c = c + 1u64
+    }
+    return p
+}
+
+/// Phase 2 timed: 200 chunks of clear+world draw+lights on the live world.
+fn pd_phase_render() -> niubee.runtime.PerfStats {
+    let p = niubee.runtime.perf_new()
+    let w = pd_world()
+    let fb = niubee.runtime.fb_new(240u64, 120u64)
+    let c = 0u64
+    while c < PD_CHUNKS {
+        let t0 = std.perf.now_ns()
+        niubee.runtime.fb_clear(mut fb, 8u8, 10u8, 14u8)
+        niubee.runtime.fb_draw_world(mut fb, w)
+        niubee.runtime.fb_draw_world_lights(mut fb, w)
+        let t1 = std.perf.now_ns()
+        niubee.runtime.perf_record_ns(mut p, t0, t1)
+        pd_sim_chunk(mut w, c * PD_SIM_CHUNK)
+        c = c + 1u64
+    }
+    return p
+}
+
+/// Phase 3 timed: 200 chunks of behavior-tree ticking under a varying context.
+fn pd_phase_bt() -> niubee.runtime.PerfStats {
+    let p = niubee.runtime.perf_new()
+    let bw = pd_tree()
+    let c = 0u64
+    while c < PD_CHUNKS {
+        let ctx = [c.to_f32(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let t0 = std.perf.now_ns()
+        let k = 0u64
+        while k < PD_BT_CHUNK {
+            let _ev = niubee.runtime.bt_tick(mut bw, 1.0f32 / 60.0f32, ctx)
+            k = k + 1u64
+        }
+        let t1 = std.perf.now_ns()
+        niubee.runtime.perf_record_ns(mut p, t0, t1)
+        c = c + 1u64
+    }
+    return p
+}
+
+/// The measured tree: selector chasing a flag condition with a patrol fallback.
+fn pd_tree() -> niubee.runtime.BtWorld {
+    let w = niubee.runtime.bt_world_new()
+    assert niubee.runtime.bt_add(mut w, 1u64, niubee.runtime.BT_NO_PARENT, niubee.runtime.BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert niubee.runtime.bt_add_custom(mut w, 2u64, 1i64, niubee.runtime.BT_KIND_CONDITION, niubee.runtime.BT_COND_FLAG, 0.0f32, 0u64)
+    assert niubee.runtime.bt_add(mut w, 3u64, 1i64, niubee.runtime.BT_KIND_ACTION, 101u64, 0.0f32)
+    return w
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Clock self-check before any measurement: monotonic and non-zero reads.
+    let c0 = std.perf.now_ns()
+    let acc = 0u64
+    let i = 0u64
+    while i < 100_000u64 {
+        acc = acc + i
+        i = i + 1u64
+    }
+    let _keep = acc
+    let c1 = std.perf.now_ns()
+    let mono = if c1 >= c0 && c0 > 0u64 { 1u64 } else { 0u64 }
+    say("[perf] mono=${mono}\n")?
+
+    let ps = pd_phase_sim()
+    let s_avg = niubee.runtime.perf_avg(ps)
+    let s_a0 = if s_avg > 0.0f32 { 1u64 } else { 0u64 }
+    let s_mg = if ps.max >= s_avg { 1u64 } else { 0u64 }
+    let s_ok = ps.frames == PD_CHUNKS && s_a0 == 1u64 && s_mg == 1u64
+    say("[perf] sim chunks=${ps.frames} avg_gt0=${s_a0} max_ge_avg=${s_mg} avg_ms=${s_avg} max_ms=${ps.max}\n")?
+
+    let pr = pd_phase_render()
+    let r_avg = niubee.runtime.perf_avg(pr)
+    let r_a0 = if r_avg > 0.0f32 { 1u64 } else { 0u64 }
+    let r_mg = if pr.max >= r_avg { 1u64 } else { 0u64 }
+    let r_ok = pr.frames == PD_CHUNKS && r_a0 == 1u64 && r_mg == 1u64
+    say("[perf] render chunks=${pr.frames} avg_gt0=${r_a0} max_ge_avg=${r_mg} avg_ms=${r_avg} max_ms=${pr.max}\n")?
+
+    let pb = pd_phase_bt()
+    let b_avg = niubee.runtime.perf_avg(pb)
+    let b_a0 = if b_avg > 0.0f32 { 1u64 } else { 0u64 }
+    let b_mg = if pb.max >= b_avg { 1u64 } else { 0u64 }
+    let b_ok = pb.frames == PD_CHUNKS && b_a0 == 1u64 && b_mg == 1u64
+    say("[perf] bt chunks=${pb.frames} avg_gt0=${b_a0} max_ge_avg=${b_mg} avg_ms=${b_avg} max_ms=${pb.max}\n")?
+
+    // Double-run identity: the workload is deterministic even though the clock
+    // is not - two fresh worlds stepped identically fingerprint the same.
+    let wa = pd_world()
+    pd_sim_chunk(mut wa, 0u64)
+    let wb = pd_world()
+    pd_sim_chunk(mut wb, 0u64)
+    let dual = niubee.runtime.world_fingerprint(wa) == niubee.runtime.world_fingerprint(wb)
+    say("[perf] dual=${dual}\n")?
+
+    let ok = mono == 1u64 && s_ok && r_ok && b_ok && dual
+    if ok { say("[perf] checks green\n")? }
+    if !ok { say("[perf] checks FAILED\n")? }
+    0u8
+}
