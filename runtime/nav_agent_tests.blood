@@ -500,3 +500,65 @@ test "nav: path sampling interpolates the walked polyline" {
     let z = nav_path_point(nw, 9u64, 0.5f32)
     assert z.x == 0.0f32 && z.y == 0.0f32
 }
+
+// Round 81 regression pins for the capture gate: the pre-fix radius capture
+// let nav_step_avoiding snap a waypoint while the agent still sat outside the
+// waypoint's cell, then steer across the inside corner of an L-turn whose
+// corner cell was solid (R79 property-fuzz finding: agent deep inside blocked
+// cell (4,8) while waypoints ran (5,9)->(5,8)). The gate now requires both the
+// agent->waypoint and agent->next-desired-point segments to sample clear.
+
+test "nav agent: capture gate holds the cursor when the turn clips a solid corner" {
+    let nw = nav_world_new(12u64, 12u64)
+    nav_set_blocked(mut nw.grid, 4u64, 8u64, true)
+    assert nav_add_agent(mut nw, 1u64, 4u64, 9u64)
+    assert nav_set_target(mut nw, 1u64, 5u64, 8u64)
+    // The optimal route is the L-turn (4,9)->(5,9)->(5,8); (4,8) is the
+    // blocked inside corner the old capture used to cut through.
+    assert nw.path_len[0] == 3u64
+    assert nw.paths[nw.path_off[0] + 0].x == 4u64 && nw.paths[nw.path_off[0] + 0].y == 9u64
+    assert nw.paths[nw.path_off[0] + 1].x == 5u64 && nw.paths[nw.path_off[0] + 1].y == 9u64
+    assert nw.paths[nw.path_off[0] + 2].x == 5u64 && nw.paths[nw.path_off[0] + 2].y == 8u64
+    // Place the agent inside the capture radius of waypoint (5,9) but still
+    // outside its cell, one step in from the start cell.
+    nw.path_idx[0] = 1u64
+    nw.agents[0].px = 4.65f32
+    nw.agents[0].py = 9.0f32
+    nw.avoid_radius = 0.0f32
+    nav_step_avoiding(mut nw, 1u64, 2.0f32, 1.0f32 / 30.0f32)
+    // The segment agent->(5,8) clips blocked (4,8), so the cursor must HOLD
+    // (pre-fix it advanced here) while the agent keeps steering at (5,9).
+    assert nw.path_idx[0] == 1u64
+    assert nw.agents[0].px > 4.65f32
+    assert nav_close(nw.agents[0].py, 9.0f32, 1.0e-9)
+}
+
+test "nav agent: avoiding stepper never walks through a solid corner cell" {
+    let nw = nav_world_new(12u64, 12u64)
+    nav_set_blocked(mut nw.grid, 4u64, 8u64, true)
+    assert nav_add_agent(mut nw, 1u64, 4u64, 9u64)
+    assert nav_set_target(mut nw, 1u64, 5u64, 8u64)
+    let w = nw
+    w.avoid_radius = 0.0f32
+    let t = 0u64
+    let done = false
+    while t < 600u64 && !done {
+        nav_step_avoiding(mut w, 1u64, 2.0f32, 1.0f32 / 30.0f32)
+        // Per-tick containment under the engine's documented nav contract
+        // (R79 property-suite semantics): a breach is a point sitting more
+        // than NCT_EPS deep inside a blocked cell on BOTH axes - grid-line
+        // riding and sub-epsilon boundary grazes are tolerated, deep corner
+        // cuts are not. Pre-fix this fires: the captured turn walked the
+        // agent ~0.03 units deep through blocked (4,8).
+        let px = w.agents[0].px
+        let py = w.agents[0].py
+        let deep = px > 4.0f32 + 1.0e-4f32 && px < 5.0f32 - 1.0e-4f32 && py > 8.0f32 + 1.0e-4f32 && py < 9.0f32 - 1.0e-4f32
+        assert !deep
+        if nav_is_finished(w, 1u64) { done = true }
+        t = t + 1u64
+    }
+    // Bounded arrival with the legacy epsilon snap onto the target point.
+    assert done
+    assert nav_close(w.agents[0].px, 5.0f32, 1.0e-5)
+    assert nav_close(w.agents[0].py, 8.0f32, 1.0e-5)
+}

@@ -271,16 +271,21 @@ pub fn nav_is_finished(nw: NavWorld, id: u64) -> bool {
 
 pub const NAVC_AVOID_RADIUS: f32 = 1.5f32
 pub const NAVC_AVOID_STRENGTH: f32 = 2.0f32
-/// Waypoint capture radius (round 79 documented finding): an agent within this
-/// distance of the current waypoint snaps to it, which makes the stepper CUT THE
-/// INSIDE CORNER of L-turns whose corner cell is blocked - captured live at tick
-/// 21 of the R79 property fuzz (agent deep inside blocked cell (4,8) while
-/// waypoints ran (5,9)->(5,8)). The behavior is inherent to radius capture and
-/// reproduces even on repulsion-free steps; the R79 property suite works around
-/// it with an inside-corner oracle plus a bounded target-repair loop. A kernel
-/// fix (corner-aware capture, or blocking capture while the corner cell is solid)
-/// would change nav-demo path pins, so it stays a follow-up candidate requiring
-/// its own verified round rather than a silent tweak.
+/// Waypoint capture radius: an agent within this distance of the current
+/// waypoint snaps to it. Round 79 documented finding: radius capture alone cut
+/// the inside corner of L-turns whose corner cell was blocked (live capture at
+/// tick 21 of the property fuzz - agent deep inside blocked cell (4,8) while
+/// waypoints ran (5,9)->(5,8)); the R79 property suite worked around it with an
+/// inside-corner oracle plus a bounded target-repair loop. Round 81 landed the
+/// kernel fix: capture now additionally requires BOTH the agent->waypoint and
+/// agent->next-desired-point segments to sample clear of blocked cells
+/// (nav_seg_free), so the cursor only advances when the turn can be taken
+/// without crossing solid cells; an agent converged onto the waypoint itself
+/// (within NAV_ARRIVE_EPS) captures unconditionally, matching plain nav_step's
+/// arrival test so the gate can never deadlock a near-arrived agent.
+/// Obstacle-free worlds sample clear everywhere, so capture timing there is
+/// bit-identical to the old behavior; worlds with solid statics follow their
+/// paths instead of cutting corners.
 pub const NAV_WAYPOINT_CAPTURE: f32 = 0.4f32
 pub const NAV_TARGET_EPS: f32 = 0.05f32
 
@@ -378,6 +383,30 @@ pub fn nav_los_clear(nw: NavWorld, a: Cell, b: Cell) -> bool {
         let t = s.to_f32() / steps.to_f32()
         let cx = (a.x.to_f32() + (b.x.to_f32() - a.x.to_f32()) * t).to_u64()
         let cy = (a.y.to_f32() + (b.y.to_f32() - a.y.to_f32()) * t).to_u64()
+        if !nav_is_free(nw.grid, cx, cy) { return false }
+        s = s + 1u64
+    }
+    return true
+}
+
+/// Point-to-point segment clearance (round 81): mirrors nav_los_clear's
+/// quarter-cell sampling with float endpoints, because the capture gate checks
+/// segments between the agent's world position and raw cell-index waypoint
+/// points (not cell centers). Every sampled cell must be free; out-of-bounds
+/// samples fail closed through nav_is_free.
+fn nav_seg_free(nw: NavWorld, ax: f32, ay: f32, bx: f32, by: f32) -> bool {
+    let dx = if bx > ax { bx - ax } else { ax - bx }
+    let dy = if by > ay { by - ay } else { ay - by }
+    let far = if dx > dy { dx } else { dy }
+    let steps = (far * 4.0f32).to_u64()
+    if steps == 0u64 {
+        return nav_is_free(nw.grid, ax.to_u64(), ay.to_u64())
+    }
+    let s = 0u64
+    while s <= steps {
+        let t = s.to_f32() / steps.to_f32()
+        let cx = (ax + (bx - ax) * t).to_u64()
+        let cy = (ay + (by - ay) * t).to_u64()
         if !nav_is_free(nw.grid, cx, cy) { return false }
         s = s + 1u64
     }
@@ -534,9 +563,32 @@ pub fn nav_step_avoiding(mut nw: NavWorld, id: u64, speed: f32, dt: f32) {
         dx = 0.0f32
         dy = 0.0f32
     }
-    // Waypoint capture: snap the cursor when close enough.
+    // Waypoint capture: snap the cursor when close enough AND the turn is
+    // safe (round 81). Radius capture alone let the agent snap to a waypoint
+    // while still outside the waypoint's cell, then steer toward the next
+    // desired point across the inside corner of an L-turn whose corner cell is
+    // solid - walking through blocked cells (R79 property-fuzz finding). The
+    // gate requires both the segment to the current waypoint and the segment
+    // to the next desired point (following waypoint, or the target at path
+    // end) to sample clear of blocked cells; when either clips, the cursor
+    // holds and the agent keeps steering at the current waypoint until the
+    // turn can be taken safely. An agent that has converged onto the waypoint
+    // itself (dist <= NAV_ARRIVE_EPS, the same arrival test plain nav_step
+    // uses) captures unconditionally - without that branch the gate could
+    // deadlock an agent one ulp short of a waypoint point beside a solid
+    // corner (found live while pinning this fix: zero desired direction plus
+    // a held cursor never moves again).
     if idx < plen && dist <= NAV_WAYPOINT_CAPTURE {
-        nw.path_idx[ai] = idx + 1u64
+        let nx = a.tx.to_f32()
+        let ny = a.ty.to_f32()
+        if idx + 1u64 < plen {
+            let wp2 = nw.paths[nw.path_off[ai] + idx + 1u64]
+            nx = wp2.x.to_f32()
+            ny = wp2.y.to_f32()
+        }
+        if dist <= NAV_ARRIVE_EPS || (nav_seg_free(nw, a.px, a.py, wx, wy) && nav_seg_free(nw, a.px, a.py, nx, ny)) {
+            nw.path_idx[ai] = idx + 1u64
+        }
     }
     // Repulsion from other agents (positions snapshotted at step start).
     let rx = 0.0f32
