@@ -35,6 +35,12 @@ namespace niubee.runtime
 // resets to idle, so mode-switching trees re-arm cleanly without any
 // game-side bookkeeping - the standard halt-on-abort behaviour of mature
 // behavior-tree runtimes, in minimal deterministic form.
+//
+// Round 28 increment 5 adds the first decorators: inverter (flips its child's
+// result) and cooldown (arms a deadline against the world clock after its
+// child finishes, blocking re-entry until it passes). The world gains a
+// monotonic elapsed-time field accumulated by bt_tick; the node timer field
+// finally earns its purpose as the cooldown deadline slot.
 
 /// Maximum nodes in one tree world (lifecycle LC_MAX_NODES precedent).
 pub const BT_MAX_NODES: u64 = 64u64
@@ -50,6 +56,12 @@ pub const BT_KIND_SEQUENCE: u64 = 0u64
 pub const BT_KIND_SELECTOR: u64 = 1u64
 pub const BT_KIND_CONDITION: u64 = 2u64
 pub const BT_KIND_ACTION: u64 = 3u64
+/// Decorator kinds (round 28): single-child wrappers. The inverter flips its
+/// child's result; the cooldown arms a deadline (against the world's elapsed
+/// clock) after its child finishes and blocks re-entry until it passes. Both
+/// take exactly one child by convention; extra children are ignored.
+pub const BT_KIND_INVERTER: u64 = 4u64
+pub const BT_KIND_COOLDOWN: u64 = 5u64
 
 /// Node states: the resumption memory a closure-free evaluator needs.
 pub const BT_STATE_IDLE: u64 = 0u64
@@ -110,6 +122,9 @@ pub const BT_CTX_SLOTS: u64 = 8u64
     /// Conditions and composites stay idle in v1; the evaluator reads state
     /// only for actions.
     pub state: u64
+    /// Cooldown deadline for BT_KIND_COOLDOWN nodes: an absolute timestamp
+    /// against the world's elapsed clock, armed when the child finishes
+    /// (elapsed + arg). Zero or unused on every other kind.
     pub timer: f32
 }
 
@@ -118,6 +133,10 @@ pub const BT_CTX_SLOTS: u64 = 8u64
 /// BT_NO_PARENT; v1 permits a forest, and the tick layer defines traversal.
 pub struct BtWorld {
     pub nodes: Vec<BtNode>
+    /// Monotonic world clock (seconds) accumulated by bt_tick; cooldown
+    /// deadlines are absolute timestamps against it. Defaults to zero so
+    /// existing literals stay valid (additive evolution).
+    pub elapsed: f32 = 0.0f32
 }
 
 
@@ -293,8 +312,16 @@ fn bt_link_idx(w: BtWorld, link: i64) -> i64 {
 /// this tick, are active by definition and survive the sweep; long-running
 /// actions stay running until bt_resolve because the walk visits them every
 /// tick.
+///
+/// Decorators: the inverter passes its child's result flipped; the cooldown
+/// blocks re-entry while the world clock sits below its armed deadline (the
+/// node's arg is the duration), then passes results through unchanged after
+/// arming the next deadline. The world clock advances by dt at the top of
+/// every tick, so decorator timing is a pure function of the dt sequence.
 pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
     let events = Vec.new<BtEvent>()
+    // World clock: monotonic simulation time cooldown deadlines read against.
+    w.elapsed = w.elapsed + dt
     // Frame stacks sized to the depth cap: a top pointer drives push/pop
     // without ever calling the failing pop (bounded-walk house style).
     // stk_idx holds resolved table indices; stk_cur holds node-id links
@@ -326,7 +353,17 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
                     // zero and the loop ends.
                     let pi = top.to_u64()
                     let pnd = w.nodes[stk_idx[pi]]
-                    if pnd.kind == BT_KIND_SEQUENCE {
+                    if pnd.kind == BT_KIND_INVERTER {
+                        // Single-child pass-through with the result flipped;
+                        // the frame is done and the flip propagates onward.
+                        if res == BT_STATE_SUCCESS { res = BT_STATE_FAILURE } else { res = BT_STATE_SUCCESS }
+                        top = top - 1i64
+                    } else if pnd.kind == BT_KIND_COOLDOWN {
+                        // Child finished: arm the next deadline from the node's
+                        // duration and pass the result through unchanged.
+                        w.nodes[stk_idx[pi]].timer = w.elapsed + pnd.arg
+                        top = top - 1i64
+                    } else if pnd.kind == BT_KIND_SEQUENCE {
                         if res == BT_STATE_FAILURE {
                             // Fail fast: the sequence dies with its parent chain.
                             top = top - 1i64
@@ -382,10 +419,18 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
                         if bt_cond_true(nd, ctx) { res = BT_STATE_SUCCESS } else { res = BT_STATE_FAILURE }
                         top = top - 1i64
                         have_result = true
+                    } else if nd.kind == BT_KIND_COOLDOWN && w.elapsed < nd.timer {
+                        // Cooling down: the branch is unavailable until the
+                        // deadline passes - parents fail fast or fall through.
+                        top = top - 1i64
+                        res = BT_STATE_FAILURE
+                        have_result = true
                     } else {
                         // Composite: pick the next child (negative cursor =
                         // fresh frame, use first_child; otherwise the cursor
-                        // already names the next child) or complete.
+                        // already names the next child) or complete. Vacuous
+                        // results: sequence succeeds, everything else (selector,
+                        // inverter, cooldown, unknown kinds) fails closed.
                         let child = if stk_cur[si] < 0i64 { nd.first_child } else { stk_cur[si] }
                         let ci = bt_link_idx(w, child)
                         if ci < 0i64 {

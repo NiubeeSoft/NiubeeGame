@@ -18,6 +18,8 @@ fn bt_same(a: BtWorld, b: BtWorld) -> bool {
     // Element-wise table identity for two worlds built by identical operation
     // sequences. Field-by-field compares beat a folded hash here: no multiply
     // (the checked-arithmetic trap class) and a mismatch pinpoints the field.
+    // The world clock counts too: decorator deadlines depend on it.
+    if a.elapsed != b.elapsed { return false }
     if a.nodes.len() != b.nodes.len() { return false }
     let i = 0u64
     while i < a.nodes.len() {
@@ -614,4 +616,166 @@ test "bt: auto-halt respects forest independence across roots" {
     assert e2.len() == 0u64
     assert w.nodes[bt_idx(w, 1u64)].state == BT_STATE_RUNNING
     assert w.nodes[bt_idx(w, 3u64)].state == BT_STATE_RUNNING
+}
+
+// ---------------------------------------------------------------------------
+// R5 decorators (campaign-4 round 28): single-child wrappers. The inverter
+// flips its child's result; the cooldown arms a deadline against the world
+// clock after its child finishes and blocks re-entry until it passes.
+
+test "bt: inverter flips child results and fails vacuously" {
+    // seq root
+    //   inv [cond(slot0 > 0)]
+    //   act(101)
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_INVERTER, 0u64, 0.0f32)
+    assert bt_add(mut w, 3u64, 2i64, BT_KIND_CONDITION, BT_COND_GT, 0.0f32)
+    assert bt_add(mut w, 4u64, 1i64, BT_KIND_ACTION, 101u64, 0.0f32)
+    // cond true -> inverted false -> sequence dies silently.
+    let e1 = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
+    assert e1.len() == 0u64
+    // cond false -> inverted true -> action fires.
+    let e2 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
+    assert e2.len() == 1u64
+    assert e2[0].tag == 101u64
+    // Childless inverter fails vacuously: nothing to flip.
+    let w2 = bt_world_new()
+    assert bt_add(mut w2, 1u64, BT_NO_PARENT, BT_KIND_INVERTER, 0u64, 0.0f32)
+    let e3 = bt_tick(mut w2, 0.016f32, bt_ctx0(0.0f32))
+    assert e3.len() == 0u64
+    assert w2.nodes[bt_idx(w2, 1u64)].state == BT_STATE_IDLE
+}
+
+test "bt: cooldown arms after completion and blocks re-entry until expiry" {
+    // seq root
+    //   cooldown(arg=1.5) [act(111)]
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_COOLDOWN, 0u64, 1.5f32)
+    assert bt_add(mut w, 3u64, 2i64, BT_KIND_ACTION, 111u64, 0.0f32)
+    // Tick 1 (elapsed 0.5): the action starts.
+    let e1 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    assert e1.len() == 1u64 && e1[0].tag == 111u64
+    assert w.elapsed == 0.5f32
+    // Resolve; tick 2 (elapsed 1.0): consumption arms the deadline at 2.5.
+    assert bt_resolve(mut w, 3u64, true)
+    let e2 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    assert e2.len() == 0u64
+    assert w.elapsed == 1.0f32
+    assert w.nodes[bt_idx(w, 2u64)].timer == 2.5f32
+    // Ticks 3-4 (elapsed 1.5, 2.0): cooling down - blocked, action untouched.
+    let e3 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    assert e3.len() == 0u64
+    let e4 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    assert e4.len() == 0u64
+    assert w.nodes[bt_idx(w, 3u64)].state == BT_STATE_IDLE
+    // Tick 5 (elapsed 2.5): deadline passed - the re-armed action fires again.
+    let e5 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    assert e5.len() == 1u64 && e5[0].tag == 111u64
+}
+
+test "bt: cooldown passes results through and frees fallback branches" {
+    // sel root
+    //   cooldown(arg=1.0) [act(121)]
+    //   act(122)
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_COOLDOWN, 0u64, 1.0f32)
+    assert bt_add(mut w, 3u64, 2i64, BT_KIND_ACTION, 121u64, 0.0f32)
+    assert bt_add(mut w, 4u64, 1i64, BT_KIND_ACTION, 122u64, 0.0f32)
+    // Tick 1 (elapsed 0.5): the primary branch fires.
+    let e1 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    assert e1.len() == 1u64 && e1[0].tag == 121u64
+    assert bt_resolve(mut w, 3u64, true)
+    // Tick 2 (elapsed 1.0): consumption passes SUCCESS through - the selector
+    // ends fast (fallback not fired yet); the deadline arms at 2.0.
+    let e2 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    assert e2.len() == 0u64
+    // Tick 3 (elapsed 1.5): cooling down - the primary is unavailable, so the
+    // fallback fires instead (the rate-limit pattern: branch freed on cooldown).
+    let e3 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    assert e3.len() == 1u64 && e3[0].tag == 122u64
+    // Tick 4 (elapsed 2.0): deadline passed - the primary re-arms and fires
+    // again (selector takes the first available branch); the orphaned fallback
+    // from tick 3 is auto-halted by the sweep.
+    let e4 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    assert e4.len() == 1u64 && e4[0].tag == 121u64
+    assert w.nodes[bt_idx(w, 4u64)].state == BT_STATE_IDLE
+}
+
+test "bt: nested decorators compose and reset clears deadlines" {
+    // seq root
+    //   inv [cooldown(arg=1.0) [act(131)]]
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_INVERTER, 0u64, 0.0f32)
+    assert bt_add(mut w, 3u64, 2i64, BT_KIND_COOLDOWN, 0u64, 1.0f32)
+    assert bt_add(mut w, 4u64, 3i64, BT_KIND_ACTION, 131u64, 0.0f32)
+    // Tick 1 (elapsed 0.5): the action starts.
+    let e1 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    assert e1.len() == 1u64
+    assert bt_resolve(mut w, 4u64, true)
+    // Tick 2 (elapsed 1.0): consumption arms the cooldown (deadline 2.0),
+    // SUCCESS passes through, the inverter flips it to FAILURE, the sequence
+    // dies. No event.
+    let e2 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    assert e2.len() == 0u64
+    assert w.nodes[bt_idx(w, 3u64)].timer == 2.0f32
+    // Tick 3 (elapsed 1.5): the cooldown blocks (FAILURE), the inverter flips
+    // that to SUCCESS, the sequence completes - still no event.
+    let e3 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    assert e3.len() == 0u64
+    // Reset clears the deadline: the cooldown is available again even though
+    // the world clock keeps running (bt_reset never rewinds elapsed).
+    bt_reset(mut w)
+    assert w.nodes[bt_idx(w, 3u64)].timer == 0.0f32
+    let e4 = bt_tick(mut w, 0.5f32, bt_ctx0(0.0f32))
+    assert e4.len() == 1u64 && e4[0].tag == 131u64
+}
+
+fn bt_build_decor() -> BtWorld {
+    // seq root
+    //   inv [cooldown(arg=1.0) [act(141)]]
+    //   act(142)
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_INVERTER, 0u64, 0.0f32)
+    assert bt_add(mut w, 3u64, 2i64, BT_KIND_COOLDOWN, 0u64, 1.0f32)
+    assert bt_add(mut w, 4u64, 3i64, BT_KIND_ACTION, 141u64, 0.0f32)
+    assert bt_add(mut w, 5u64, 1i64, BT_KIND_ACTION, 142u64, 0.0f32)
+    return w
+}
+
+test "bt: identical worlds stay identical across decorator sequences" {
+    // Dual-world bit-identity through an identical tick/resolve sequence:
+    // event streams compared field by field, final worlds node-by-node and
+    // clock-for-clock.
+    let a = bt_build_decor()
+    let b = bt_build_decor()
+    let ea1 = bt_tick(mut a, 0.5f32, bt_ctx0(0.0f32))
+    let eb1 = bt_tick(mut b, 0.5f32, bt_ctx0(0.0f32))
+    assert ea1.len() == 1u64 && ea1[0].tag == 141u64
+    assert ea1.len() == eb1.len()
+    let k = 0u64
+    while k < ea1.len() {
+        assert ea1[k].node == eb1[k].node && ea1[k].kind == eb1[k].kind
+        assert ea1[k].tag == eb1[k].tag && ea1[k].arg == eb1[k].arg
+        k = k + 1u64
+    }
+    assert bt_resolve(mut a, 4u64, true)
+    assert bt_resolve(mut b, 4u64, true)
+    let ea2 = bt_tick(mut a, 0.5f32, bt_ctx0(0.0f32))
+    let eb2 = bt_tick(mut b, 0.5f32, bt_ctx0(0.0f32))
+    assert ea2.len() == 0u64 && eb2.len() == 0u64
+    // Tick 3 (elapsed 1.5): the cooldown blocks (FAILURE), the inverter flips
+    // that to SUCCESS, so the sequence advances past the decorator branch and
+    // the second action fires - both worlds identically.
+    let ea3 = bt_tick(mut a, 0.5f32, bt_ctx0(0.0f32))
+    let eb3 = bt_tick(mut b, 0.5f32, bt_ctx0(0.0f32))
+    assert ea3.len() == 1u64 && ea3[0].tag == 142u64
+    assert eb3.len() == 1u64 && eb3[0].tag == 142u64
+    // Final identity: clocks and every node field match.
+    assert a.elapsed == b.elapsed
+    assert bt_same(a, b)
 }
