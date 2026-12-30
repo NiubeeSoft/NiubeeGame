@@ -9,16 +9,22 @@ namespace niubee.runtime
 // collision/static state through the R49 removal primitives.
 //
 // Integration seam (documented, not wired here - the kernel stays
-// tilemap-agnostic and headless-testable):
-//   1. world/tile position -> chunk id: ts_chunk_of(x, y)
+// tilemap-agnostic and headless-testable; the bridge lives in tile_bridge.blood,
+// campaign-4 round 56, which closes gap F2 - no prior bridge wrote tilemap solids
+// into PhyWorld):
+//   1. world/tile position -> chunk id: ts_chunk_of(x, y); chunk -> inclusive
+//      tile range: tilemap_chunk_bounds(chunk)
 //   2. demand path: ts_request(mut stream, chunk) -> Option<u64>
-//      .Some(evicted) => the caller removes the evicted chunk's statics
-//        (phy_remove_static / phy_remove_body) and loads the requested chunk
-//        (re-run the tilemap collision bridge, e.g.
-//        tilemap_add_collision_masked, restricted to the chunk's tile range)
+//      .Some(evicted) => the caller batch-unloads the evicted chunk with
+//        phy_remove_statics_in_rect(w, v3(x0*cell, 0, y0*cell),
+//        v3((x1+1)*cell, height, (y1+1)*cell)) over the evicted chunk's bounds
+//        (ONE contact-memory clear for the batch), then loads the requested
+//        chunk with tilemap_add_collision_phy_masked(w, tm, cell, height, mask,
+//        x0, y0, x1, y1) over its bounds (count signal detects PHY_MAX_STATICS
+//        saturation)
 //      .None => nothing to drop; the chunk is resident
 //   3. budget path: ts_evict_lru unloads outside demand; the caller drops the
-//      returned chunk's state the same way.
+//      returned chunk's state through the same batched rect removal.
 //
 // Determinism contract: all bookkeeping is integer ticks over ordered Vecs -
 // identical request sequences produce identical residency sets and identical

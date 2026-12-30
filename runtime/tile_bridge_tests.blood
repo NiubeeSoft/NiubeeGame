@@ -1,0 +1,233 @@
+namespace niubee.runtime
+
+// Tile bridge tests (gap-resurvey finding F2 closure): bounded-range masked
+// adds with cap-saturation count signal, inside-containment batched rect
+// removal with single contact-memory clear and survivor bit-identity against a
+// world that never had the removed statics, determinism, and chunk-bounds
+// mapping against tile_stream's grid. Element-wise comparisons use exact f32
+// equality - both sides derive positions from the same integer tile coords and
+// the same cell, so the bits are identical by construction (no folded hashes).
+
+/// 8x4 mixed map: row 0 cols 0..3 are id 1, row 1 cols 4..7 are id 2, plus a
+/// lone id 1 at (6, 2). Nine solid tiles in two collision kinds.
+priv fn tb_map_mixed() -> Tilemap {
+    let tm = tilemap_new(8u64, 4u64)
+    let x = 0u64
+    while x < 4u64 {
+        tilemap_set(mut tm, x, 0u64, 1u8)
+        x = x + 1u64
+    }
+    x = 4u64
+    while x < 8u64 {
+        tilemap_set(mut tm, x, 1u64, 2u8)
+        x = x + 1u64
+    }
+    tilemap_set(mut tm, 6u64, 2u64, 1u8)
+    return tm
+}
+
+/// n x n map filled with solid id 1.
+priv fn tb_map_all_solid(n: u64) -> Tilemap {
+    let tm = tilemap_new(n, n)
+    let y = 0u64
+    while y < n {
+        let x = 0u64
+        while x < n {
+            tilemap_set(mut tm, x, y, 1u8)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    return tm
+}
+
+/// 8x8 all-solid map with the interior [1,3] x [1,3] block cleared (the
+/// reference for the rect-removal survivor bit-identity check).
+priv fn tb_map_8x8_hole() -> Tilemap {
+    let tm = tb_map_all_solid(8u64)
+    let y = 1u64
+    while y <= 3u64 {
+        let x = 1u64
+        while x <= 3u64 {
+            tilemap_set(mut tm, x, y, 0u8)
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    return tm
+}
+
+/// Element-wise statics identity (min/max per axis; both sides build boxes
+/// through the same bridge so the extra AABB3 fields carry identical defaults).
+priv fn tb_same_statics(a: Vec<AABB3>, b: Vec<AABB3>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i].min.x != b[i].min.x { return false }
+        if a[i].min.y != b[i].min.y { return false }
+        if a[i].min.z != b[i].min.z { return false }
+        if a[i].max.x != b[i].max.x { return false }
+        if a[i].max.y != b[i].max.y { return false }
+        if a[i].max.z != b[i].max.z { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+test "tile_bridge: bounded-range adds place only in-range solids" {
+    let tm = tb_map_mixed()
+    let w = phy_world_new()
+    // Range [0,3] x [0,1] covers row 0 cols 0..3 only: 4 id-1 tiles. Row 1
+    // (cols 4..7) and (6,2) lie outside the range and must not appear.
+    let n = tilemap_add_collision_phy_masked(mut w, tm, 1.0f32, 2.0f32, 6u64, 0u64, 0u64, 3u64, 1u64)
+    assert n == 4u64
+    assert w.statics.len() == 4u64
+    // Element-wise position checks: static i sits exactly at tile (i, 0).
+    let i = 0u64
+    while i < 4u64 {
+        assert w.statics[i].min.x == i.to_f32() && w.statics[i].min.z == 0.0f32
+        assert w.statics[i].max.x == (i + 1u64).to_f32() && w.statics[i].max.z == 1.0f32
+        assert w.statics[i].min.y == 0.0f32 && w.statics[i].max.y == 2.0f32
+        i = i + 1u64
+    }
+    // Clipping: an oversized range clips to map bounds and yields every solid
+    // tile in the map (9), never an out-of-bounds index or trap.
+    let wc = phy_world_new()
+    let nc = tilemap_add_collision_phy_masked(mut wc, tm, 1.0f32, 2.0f32, 6u64, 0u64, 0u64, 100u64, 100u64)
+    assert nc == 9u64 && wc.statics.len() == 9u64
+    // Inverted/empty ranges add nothing.
+    let we = phy_world_new()
+    assert tilemap_add_collision_phy_masked(mut we, tm, 1.0f32, 2.0f32, 6u64, 5u64, 0u64, 2u64, 3u64) == 0u64
+    assert we.statics.len() == 0u64
+}
+
+test "tile_bridge: mask filtering splits solids disjointly" {
+    let tm = tb_map_mixed()
+    // Bit-per-id filter semantics (tilemap.blood masked loop): id 1 needs bit
+    // 1, id 2 needs bit 2. The two single-bit masks select disjoint tile kinds.
+    let wa = phy_world_new()
+    let na = tilemap_add_collision_phy_masked(mut wa, tm, 1.0f32, 2.0f32, 2u64, 0u64, 0u64, 7u64, 3u64)
+    let wb = phy_world_new()
+    let nb = tilemap_add_collision_phy_masked(mut wb, tm, 1.0f32, 2.0f32, 4u64, 0u64, 0u64, 7u64, 3u64)
+    let wsum = phy_world_new()
+    let nsum = tilemap_add_collision_phy_masked(mut wsum, tm, 1.0f32, 2.0f32, 6u64, 0u64, 0u64, 7u64, 3u64)
+    // id-1 tiles: row 0 cols 0..3 plus (6,2) = 5; id-2 tiles: row 1 cols 4..7 = 4.
+    assert na == 5u64 && nb == 4u64 && nsum == 9u64
+    // Disjoint counts summing to the unmasked total.
+    assert na + nb == nsum
+    // A mask selecting neither kind adds nothing.
+    let wz = phy_world_new()
+    assert tilemap_add_collision_phy_masked(mut wz, tm, 1.0f32, 2.0f32, 8u64, 0u64, 0u64, 7u64, 3u64) == 0u64
+}
+
+test "tile_bridge: cap saturation reports the actual added count" {
+    // 64x64 all-solid map = 4096 candidate solids vs PHY_MAX_STATICS = 128.
+    let tm = tb_map_all_solid(TILEMAP_MAX)
+    // Pre-filled world: 100 slots consumed, the big add may fill exactly 28.
+    let w = phy_world_new()
+    let k = 0u64
+    while k < 100u64 {
+        assert phy_add_static(mut w, AABB3 { min: v3(0.0f32, 0.0f32, 0.0f32), max: v3(0.0f32, 0.0f32, 0.0f32) })
+        k = k + 1u64
+    }
+    let n = tilemap_add_collision_phy_masked(mut w, tm, 1.0f32, 2.0f32, 0xFFFFFFFFFFFFFFFFu64, 0u64, 0u64, 63u64, 63u64)
+    assert n == PHY_MAX_STATICS - 100u64
+    assert w.statics.len() == PHY_MAX_STATICS
+    // Further adds are loud no-ops by count: zero added, world untouched.
+    let n2 = tilemap_add_collision_phy_masked(mut w, tm, 1.0f32, 2.0f32, 0xFFFFFFFFFFFFFFFFu64, 0u64, 0u64, 63u64, 63u64)
+    assert n2 == 0u64 && w.statics.len() == PHY_MAX_STATICS
+    // Fresh world: the full map saturates at exactly the cap, then stops.
+    let wf = phy_world_new()
+    let nf = tilemap_add_collision_phy_masked(mut wf, tm, 1.0f32, 2.0f32, 0xFFFFFFFFFFFFFFFFu64, 0u64, 0u64, 63u64, 63u64)
+    assert nf == PHY_MAX_STATICS && wf.statics.len() == PHY_MAX_STATICS
+    assert tilemap_add_collision_phy_masked(mut wf, tm, 1.0f32, 2.0f32, 0xFFFFFFFFFFFFFFFFu64, 0u64, 0u64, 63u64, 63u64) == 0u64
+}
+
+test "tile_bridge: rect removal is containment-exact with survivor bit-identity" {
+    let tm = tb_map_all_solid(8u64)
+    let wd = phy_world_new()
+    assert tilemap_add_collision_phy_masked(mut wd, tm, 1.0f32, 2.0f32, 0xFFFFFFFFFFFFFFFFu64, 0u64, 0u64, 7u64, 7u64) == 64u64
+    // Rect [1,4] x [0,2] x [1,4] contains exactly the boxes of tiles
+    // [1,3] x [1,3] (boundaries inclusive: tile (3,3)'s box max == rmax).
+    // Straddling boxes (e.g. tile (0,0) or (3,0)) survive untouched.
+    let removed = phy_remove_statics_in_rect(mut wd, v3(1.0f32, 0.0f32, 1.0f32), v3(4.0f32, 2.0f32, 4.0f32))
+    assert removed == 9u64
+    assert wd.statics.len() == 55u64
+    // Survivor bit-identity vs a world that never had the removed statics.
+    let wr = phy_world_new()
+    assert tilemap_add_collision_phy_masked(mut wr, tb_map_8x8_hole(), 1.0f32, 2.0f32, 0xFFFFFFFFFFFFFFFFu64, 0u64, 0u64, 7u64, 7u64) == 55u64
+    assert tb_same_statics(wd.statics, wr.statics)
+    // Contact memory clears once for the batch: overlapping bodies produce an
+    // overlap key on the poll, the removal wipes it (index-shift contract).
+    let w2 = phy_world_new()
+    assert tilemap_add_collision_phy_masked(mut w2, tb_map_all_solid(4u64), 1.0f32, 2.0f32, 0xFFFFFFFFFFFFFFFFu64, 0u64, 0u64, 3u64, 3u64) == 16u64
+    assert phy_add_body(mut w2, 1u64, v3(0.5f32, 5.0f32, 0.5f32), 0.5f32, 1.0f32, false)
+    assert phy_add_body(mut w2, 2u64, v3(0.7f32, 5.0f32, 0.5f32), 0.5f32, 1.0f32, false)
+    let _ev = phy_poll_events(mut w2)
+    assert w2.ov_prev.len() == 1u64
+    let r2 = phy_remove_statics_in_rect(mut w2, v3(-10.0f32, -10.0f32, -10.0f32), v3(10.0f32, 10.0f32, 10.0f32))
+    assert r2 == 16u64 && w2.statics.len() == 0u64
+    assert w2.ov_prev.len() == 0u64 && w2.ev_entered.len() == 0u64 && w2.ev_exited.len() == 0u64
+}
+
+test "tile_bridge: rect removal empty match changes nothing" {
+    let tm = tb_map_all_solid(4u64)
+    let w = phy_world_new()
+    assert tilemap_add_collision_phy_masked(mut w, tm, 1.0f32, 2.0f32, 0xFFFFFFFFFFFFFFFFu64, 0u64, 0u64, 3u64, 3u64) == 16u64
+    // Populate contact memory so "zero clears" is observable, not vacuous.
+    assert phy_add_body(mut w, 1u64, v3(0.5f32, 5.0f32, 0.5f32), 0.5f32, 1.0f32, false)
+    assert phy_add_body(mut w, 2u64, v3(0.7f32, 5.0f32, 0.5f32), 0.5f32, 1.0f32, false)
+    let _ev = phy_poll_events(mut w)
+    assert w.ov_prev.len() == 1u64
+    // A rect far from every static matches nothing: zero removed, statics
+    // bit-identical to a freshly built world, contact memory untouched.
+    let n = phy_remove_statics_in_rect(mut w, v3(100.0f32, 100.0f32, 100.0f32), v3(200.0f32, 200.0f32, 200.0f32))
+    assert n == 0u64
+    let ref_w = phy_world_new()
+    assert tilemap_add_collision_phy_masked(mut ref_w, tm, 1.0f32, 2.0f32, 0xFFFFFFFFFFFFFFFFu64, 0u64, 0u64, 3u64, 3u64) == 16u64
+    assert tb_same_statics(w.statics, ref_w.statics)
+    assert w.ov_prev.len() == 1u64
+}
+
+test "tile_bridge: identical inputs produce identical statics" {
+    let tm = tb_map_mixed()
+    let wa = phy_world_new()
+    let na = tilemap_add_collision_phy_masked(mut wa, tm, 0.5f32, 3.0f32, 6u64, 1u64, 0u64, 6u64, 3u64)
+    let wb = phy_world_new()
+    let nb = tilemap_add_collision_phy_masked(mut wb, tm, 0.5f32, 3.0f32, 6u64, 1u64, 0u64, 6u64, 3u64)
+    assert na == nb && na > 0u64
+    assert tb_same_statics(wa.statics, wb.statics)
+    // Same map added in two halves reproduces the whole-range vec order-wise
+    // (row-major scan => left half then right half is the insertion order).
+    let wc = phy_world_new()
+    let n1 = tilemap_add_collision_phy_masked(mut wc, tm, 0.5f32, 3.0f32, 6u64, 1u64, 0u64, 3u64, 3u64)
+    let n2 = tilemap_add_collision_phy_masked(mut wc, tm, 0.5f32, 3.0f32, 6u64, 4u64, 0u64, 6u64, 3u64)
+    assert n1 + n2 == na
+    assert tb_same_statics(wa.statics, wc.statics)
+}
+
+test "tile_bridge: chunk bounds map the stream grid exactly" {
+    // Corner chunk: tiles [0,15] x [0,15].
+    let b0 = tilemap_chunk_bounds(0u64)
+    assert b0.0 == 0u64 && b0.1 == 0u64 && b0.2 == TS_CHUNK - 1u64 && b0.3 == TS_CHUNK - 1u64
+    assert ts_chunk_of(b0.0, b0.1) == 0u64 && ts_chunk_of(b0.2, b0.3) == 0u64
+    // Seam chunks: col 1 starts at tile 16; row 1 starts at tile 16.
+    let b1 = tilemap_chunk_bounds(1u64)
+    assert b1.0 == TS_CHUNK && b1.1 == 0u64 && b1.2 == 2u64 * TS_CHUNK - 1u64 && b1.3 == TS_CHUNK - 1u64
+    assert ts_chunk_of(b1.0, b1.1) == 1u64
+    let br = tilemap_chunk_bounds(TS_CHUNKS_PER_AXIS)
+    assert br.0 == 0u64 && br.1 == TS_CHUNK && br.2 == TS_CHUNK - 1u64 && br.3 == 2u64 * TS_CHUNK - 1u64
+    assert ts_chunk_of(br.0, br.1) == TS_CHUNKS_PER_AXIS
+    // Last chunk touches the substrate edge exactly.
+    let bl = tilemap_chunk_bounds(TS_MAX_CHUNKS - 1u64)
+    assert bl.0 == TILEMAP_MAX - TS_CHUNK && bl.1 == TILEMAP_MAX - TS_CHUNK
+    assert bl.2 == TILEMAP_MAX - 1u64 && bl.3 == TILEMAP_MAX - 1u64
+    assert ts_chunk_of(bl.0, bl.1) == TS_MAX_CHUNKS - 1u64 && ts_chunk_of(bl.2, bl.3) == TS_MAX_CHUNKS - 1u64
+    // Round trip: every chunk id's corners map back to itself.
+    let c = 0u64
+    while c < TS_MAX_CHUNKS {
+        let b = tilemap_chunk_bounds(c)
+        assert ts_chunk_of(b.0, b.1) == c && ts_chunk_of(b.2, b.3) == c
+        c = c + 1u64
+    }
+}

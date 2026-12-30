@@ -1,0 +1,132 @@
+namespace niubee.runtime
+
+// Tilemap -> PhyWorld residency bridge (gap-resurvey finding F2): the fresh
+// re-survey found no existing bridge that writes tilemap solids into a
+// PhyWorld - runtime/tile_stream.blood's seam comment names phy_remove_static/
+// phy_remove_body, but its load example targets CbWorld via
+// tilemap_add_collision_masked. This module closes that gap so chunk streaming
+// can drive PHYSICS residency headless: load a chunk's tile range as PhyWorld
+// statics, unload it with a batched rect removal.
+//
+// Contracts (pinned by tile_bridge_tests.blood):
+// - Cap saturation is a fail-closed count signal, consistent with the R49
+//   bounds-checked refusals: tilemap_add_collision_phy_masked stops adding when
+//   w.statics.len() would exceed PHY_MAX_STATICS and RETURNS THE COUNT ACTUALLY
+//   ADDED. A caller comparing the returned count against its expected solid
+//   count detects saturation (short count => world full); nothing traps and no
+//   partial state is corrupted - tiles are simply not added past the cap.
+// - Adds do NOT clear contact memory (phy_add_static precedent clears nothing;
+//   added statics cannot invalidate existing index-packed keys).
+// - phy_remove_statics_in_rect uses INSIDE-CONTAINMENT, not intersection: a
+//   static is removed only when its box lies fully within [rmin, rmax]
+//   (min >= rmin and max <= rmax per axis). Containment avoids partial-box
+//   surprises - a straddling box survives untouched, so an eviction rect that
+//   is slightly off can never silently delete geometry it does not cover.
+//   Removal rebuild-forms the statics vec (index-shift contract, phy_remove_static
+//   precedent), so contact memory clears ONCE for the whole batch instead of
+//   O(n) clears from looping phy_remove_static. An empty match changes nothing:
+//   no rebuild, no clears, return 0.
+// - Determinism: identical inputs produce element-wise identical statics vecs
+//   (insertion-order row-major scan, pure f32 arithmetic, no hashes).
+
+/// Masked collision bridge into a PhyWorld (F2 closure): mirrors the masked
+/// solid loop of tilemap.blood (a tile becomes a static only when its id bit is
+/// set in `mask`, same `(mask >> id) & 1` filter) but emits PhyWorld statics -
+/// AABB3 boxes of cell x height x cell at tile positions - restricted to the
+/// INCLUSIVE tile range [x0, x1] x [y0, y1], clipped to the map bounds before
+/// the loop (out-of-range coordinates are never indexed; an empty or inverted
+/// range adds nothing). Returns the number of statics actually added; see the
+/// cap-saturation contract in the header. Contact memory is not cleared.
+pub fn tilemap_add_collision_phy_masked(mut w: PhyWorld, tm: Tilemap, cell: f32, height: f32, mask: u64, x0: u64, y0: u64, x1: u64, y1: u64) -> u64 {
+    // Clip the inclusive range to exclusive half-open bounds first. tm.w/tm.h
+    // are at most TILEMAP_MAX (64), so x1 + 1 / y1 + 1 cannot overflow u64 on
+    // the taken branch, and a zero-sized map simply yields an empty range.
+    let ex0 = if x0 >= tm.w { tm.w } else { x0 }
+    let ex1 = if x1 >= tm.w { tm.w } else { x1 + 1u64 }
+    let ey0 = if y0 >= tm.h { tm.h } else { y0 }
+    let ey1 = if y1 >= tm.h { tm.h } else { y1 + 1u64 }
+    let n = 0u64
+    let y = ey0
+    while y < ey1 {
+        let x = ex0
+        while x < ex1 {
+            let id = tilemap_get(tm, x, y)
+            if tile_is_solid(id) && ((mask >> id.to_u64()) & 1u64) != 0u64 {
+                // Cap check BEFORE the add: fail-closed stop, count reflects
+                // what was actually inserted (header contract).
+                if w.statics.len() >= PHY_MAX_STATICS { return n }
+                let bx0 = x.to_f32() * cell
+                let bz0 = y.to_f32() * cell
+                let bx1 = (x + 1u64).to_f32() * cell
+                let bz1 = (y + 1u64).to_f32() * cell
+                assert phy_add_static(mut w, AABB3 { min: v3(bx0, 0.0f32, bz0), max: v3(bx1, height, bz1) })
+                n = n + 1u64
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    return n
+}
+
+/// Inside-containment predicate for the batched rect removal: true when the
+/// static's box lies FULLY within [rmin, rmax] on every axis (touching faces
+/// count as inside - the boundaries are inclusive). Straddling boxes stay.
+priv fn tb_static_inside(s: AABB3, rmin: Vec3, rmax: Vec3) -> bool {
+    return s.min.x >= rmin.x && s.max.x <= rmax.x &&
+        s.min.y >= rmin.y && s.max.y <= rmax.y &&
+        s.min.z >= rmin.z && s.max.z <= rmax.z
+}
+
+/// Batched static removal by rect (the unload half of the F2 bridge): removes
+/// every static whose box lies fully within [rmin, rmax] (containment, not
+/// intersection - header contract), rebuild-forms the statics vec once, and
+/// clears contact memory ONCE for the whole batch (the index-shift contract of
+/// phy_remove_static, amortized over the batch instead of per item). Returns
+/// the number removed. Empty match: zero change, zero clears, return 0 - the
+/// world is left bit-identical, including its contact memory.
+pub fn phy_remove_statics_in_rect(mut w: PhyWorld, rmin: Vec3, rmax: Vec3) -> u64 {
+    // First pass counts matches so an empty match can bail before touching
+    // anything (no rebuild, no clears).
+    let hits = 0u64
+    let i = 0u64
+    while i < w.statics.len() {
+        if tb_static_inside(w.statics[i], rmin, rmax) { hits = hits + 1u64 }
+        i = i + 1u64
+    }
+    if hits == 0u64 { return 0u64 }
+    let nb = Vec.new<AABB3>()
+    let k = 0u64
+    while k < w.statics.len() {
+        if !tb_static_inside(w.statics[k], rmin, rmax) { nb.push(w.statics[k]) }
+        k = k + 1u64
+    }
+    w.statics = nb
+    w.ov_prev = Vec.new<u64>()
+    w.ev_entered = Vec.new<u64>()
+    w.ev_exited = Vec.new<u64>()
+    return hits
+}
+
+/// Inclusive tile range [x0, x1] x [y0, y1] covered by a chunk id, using
+/// tile_stream.blood's TS_CHUNK / TS_CHUNKS_PER_AXIS grid (called, not
+/// redefined). Pure integer mapping - products stay in u64 with bounded
+/// factors (chunk < TS_MAX_CHUNKS = 16, TS_CHUNK = 16, so every product is at
+/// most 64*16 = 1024, far below any overflow) - and the result is clipped to
+/// the TILEMAP_MAX substrate edge. An out-of-grid chunk id traps loudly
+/// (fail-closed, bounds_check house rule): callers derive ids via ts_chunk_of,
+/// which cannot produce one.
+pub fn tilemap_chunk_bounds(chunk: u64) -> (u64, u64, u64, u64) {
+    assert chunk < TS_MAX_CHUNKS
+    let cx = chunk % TS_CHUNKS_PER_AXIS
+    let cy = chunk / TS_CHUNKS_PER_AXIS
+    let x0 = cx * TS_CHUNK
+    let y0 = cy * TS_CHUNK
+    let last_x = TILEMAP_MAX - 1u64
+    let last_y = TILEMAP_MAX - 1u64
+    let x1 = x0 + TS_CHUNK - 1u64
+    let y1 = y0 + TS_CHUNK - 1u64
+    let xc = if x1 > last_x { last_x } else { x1 }
+    let yc = if y1 > last_y { last_y } else { y1 }
+    return (x0, y0, xc, yc)
+}
