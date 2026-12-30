@@ -1,0 +1,44 @@
+namespace niubee.runtime
+
+test "engine: lockstep session records replays and localizes input divergence" {
+    // Two sessions from the same seed fed identical inputs stay bit-identical.
+    let la = ls_new(42u64)
+    let lb = ls_new(42u64)
+    let inp = Input { left: false, right: true, jump: false }
+    let t = 0u64
+    while t < 30u64 {
+        ls_step(mut la, inp)
+        ls_step(mut lb, inp)
+        t = t + 1u64
+    }
+    // Every recorded input matches the codec-packed contract.
+    assert la.inputs.len() == 30u64
+    assert la.s.world.tick == 30u64
+    assert la.inputs[0] == net_input_pack(false, true, false, false)
+    assert la.inputs[29] == net_input_pack(false, true, false, false)
+    // Beat lists match fully at the length sentinel.
+    assert la.beat.beats.len() == 3u64
+    assert net_beat_compare(la.beat, lb.beat.beats) == la.beat.beats.len()
+    // Final state vectors are identical.
+    let vfa = world_state_vec(la.s.world)
+    let vfb = world_state_vec(lb.s.world)
+    assert vec_eq(vfa, vfb)
+    // Re-simulation from the recorded inputs reproduces the live world exactly.
+    let rw = ls_reresim(la, 30u64)
+    assert world_fingerprint(rw) == world_fingerprint(la.s.world)
+    // A single flipped input bit localizes the exact divergent tick.
+    let peer = Vec.new<u64>()
+    let k = 0u64
+    while k < 30u64 {
+        if k == 17u64 {
+            peer.push(net_input_pack(true, false, false, false))
+        } else {
+            peer.push(la.inputs[k])
+        }
+        k = k + 1u64
+    }
+    assert ls_input_diff(la, peer) == 17u64
+    // Partial re-simulation clamps to the recorded prefix and still matches.
+    let rp = ls_reresim(la, 100u64)
+    assert world_fingerprint(rp) == world_fingerprint(la.s.world)
+}

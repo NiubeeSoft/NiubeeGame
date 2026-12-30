@@ -1,0 +1,77 @@
+namespace niubee.runtime
+
+
+/// Lockstep beat interval (campaign 4 round 6): default fingerprint cadence for lockstep
+/// sessions - ten simulation ticks per beat balances sync-check traffic against divergence
+/// detection latency in minimal deterministic form. Composes as the fixed interval handed
+/// to the session's beat tracker at construction.
+pub const LS_BEAT_INTERVAL: u64 = 10u64
+
+
+/// Lock session (campaign 4 round 6): a deterministic frame-sync play session bundling the
+/// game session, its packed input history and the beat tracker - lockstep driver
+/// infrastructure in minimal deterministic form. The input history is the wire-format record
+/// (net_input_pack words) that peers exchange and that re-simulation replays, so one
+/// structure carries state, transport payload and sync checkpoints together. Composes
+/// GameSession, packed inputs and NetBeat into a single mutable holder for the lockstep loop.
+pub struct LockSession {
+    pub s: GameSession
+    pub inputs: Vec<u64>
+    pub beat: NetBeat
+}
+
+
+/// Lock session new (campaign 4 round 6): starts a lockstep session from a base seed -
+/// driver constructor in minimal deterministic form. Builds the game session at level zero,
+/// an empty packed-input history and a beat tracker on the default interval. Composes
+/// session_new, empty-vector init and net_beat_new; identical seeds yield identical starting
+/// worlds on every platform.
+pub fn ls_new(seed: u64) -> LockSession {
+    return LockSession { s: session_new(seed), inputs: Vec.new<u64>(), beat: net_beat_new(LS_BEAT_INTERVAL) }
+}
+
+
+/// Lock step (campaign 4 round 6): advances a lockstep session by one tick with full
+/// bookkeeping - driver core in minimal deterministic form. Records the codec-packed input
+/// word first (the wire payload peers exchange), steps the game session, then records the
+/// world fingerprint when the tick lands on a beat. Composes net_input_pack, session_step
+/// and net_beat_record so one call maintains state, transport history and sync checkpoints
+/// in lockstep order.
+pub fn ls_step(mut ls: LockSession, input: Input) {
+    let packed = net_input_pack(input.left, input.right, input.jump, input.jump_held)
+    ls.inputs.push(packed)
+    session_step(mut ls.s, input)
+    let wnow = ls.s.world
+    let _ = net_beat_record(mut ls.beat, wnow)
+}
+
+
+/// Lock re-simulate (campaign 4 round 6): rebuilds the world by replaying recorded inputs -
+/// checkpoint-resync infrastructure in minimal deterministic form. Starts a fresh session
+/// from the base seed and steps the first `upto` recorded inputs (clamped to the available
+/// history), returning the resulting world; because stepping is a pure function of seed and
+/// input stream, a full-length re-simulation reproduces the live world bit-identically.
+/// Composes session_new, net_input_unpack and session_step, mirroring the replay kernel for
+/// the wire format. Assumes the session has not advanced levels since recording.
+pub fn ls_reresim(ls: LockSession, upto: u64) -> World {
+    let s = session_new(ls.s.base_seed)
+    let n = if upto < ls.inputs.len() { upto } else { ls.inputs.len() }
+    let i = 0u64
+    while i < n {
+        let (l, r, j, jh) = net_input_unpack(ls.inputs[i])
+        session_step(mut s, Input { left: l, right: r, jump: j, jump_held: jh })
+        i = i + 1u64
+    }
+    return s.world
+}
+
+
+/// Lock input diff (campaign 4 round 6): locates the first divergent tick between the
+/// session's recorded input history and a peer's - transport-divergence diagnosis
+/// infrastructure in minimal deterministic form. Returns the index of the first differing
+/// packed input or the shorter history's length as an in-sync sentinel, the vec_first_diff
+/// contract; checking inputs first separates transport bugs from simulation bugs before any
+/// state exchange. Composes vec_first_diff over the packed histories.
+pub fn ls_input_diff(ls: LockSession, peer_inputs: Vec<u64>) -> u64 {
+    return vec_first_diff(ls.inputs, peer_inputs)
+}
