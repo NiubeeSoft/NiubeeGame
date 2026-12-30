@@ -1,0 +1,65 @@
+namespace niubee.runtime
+
+
+/// Hot-reload stamp fold (campaign 4 round 8): combines a file's modification time and size
+/// into one comparable u64 stamp - asset-change-detection infrastructure in minimal
+/// deterministic form. Shifts mtime into the high lanes and masks size into the low
+/// thirty-two so both signals contribute without multiplication (which traps on overflow);
+/// sizes beyond four gigabytes alias in the low lanes, acceptable for asset files. Composes
+/// shift and mask only, feeding the tracker's change detection.
+pub fn hr_stamp(mtime: u64, size: u64) -> u64 {
+    return (mtime << 32u64) | (size & 0xFFFFFFFFu64)
+}
+
+
+/// Hot-reload capacity (campaign 4 round 8): maximum assets a single HrTracker registers -
+/// bounded-growth infrastructure in minimal deterministic form. Past the cap new
+/// registrations refuse (false) while known assets keep updating, mirroring the event-queue
+/// and beat-tracker back-pressure conventions so saturation stays visible.
+pub const HR_MAX_ASSETS: u64 = 32u64
+
+
+/// Hot-reload tracker (campaign 4 round 8): bounded per-asset stamp registry - reload-director
+/// decision kernel in minimal deterministic form. Each slot pairs an asset id with its
+/// last-seen stamp; hr_poll reports whether a freshly folded stamp differs from the registry
+/// (changed or newly registered) and updates the slot so consecutive polls stay quiet until
+/// the file changes again. The host side polls std.sys.Fs metadata and applies the existing
+/// fail-safe *_try_load swap wrappers on true; this kernel keeps the decision pure,
+/// deterministic and unit-testable without a filesystem. Composes hr_stamp with bounded
+/// parallel-vector scans.
+pub struct HrTracker {
+    pub ids: Vec<u64>
+    pub stamps: Vec<u64>
+}
+
+
+/// Hot-reload new (campaign 4 round 8): creates an empty tracker - reload-director
+/// constructor in minimal deterministic form. Both registries start empty and grow only on
+/// first registration of each asset id.
+pub fn hr_new() -> HrTracker {
+    return HrTracker { ids: Vec.new<u64>(), stamps: Vec.new<u64>() }
+}
+
+
+/// Hot-reload poll (campaign 4 round 8): detects and records an asset stamp change -
+/// change-detection core in minimal deterministic form. Returns true when the id is newly
+/// registered or its stamp differs from the recorded one (the host should reload), false
+/// when the stamp matches (quiet) or the registry is full and the id unknown (refused).
+/// Known ids always update their slot via indexed write even at capacity. Composes linear
+/// scan, indexed assignment and push over parallel vectors, completing the deterministic
+/// half of the Tier-1 data-hot-reload story.
+pub fn hr_poll(mut t: HrTracker, id: u64, stamp: u64) -> bool {
+    let i = 0u64
+    while i < t.ids.len() {
+        if t.ids[i] == id {
+            let changed = t.stamps[i] != stamp
+            t.stamps[i] = stamp
+            return changed
+        }
+        i = i + 1u64
+    }
+    if t.ids.len() >= HR_MAX_ASSETS { return false }
+    t.ids.push(id)
+    t.stamps.push(stamp)
+    return true
+}

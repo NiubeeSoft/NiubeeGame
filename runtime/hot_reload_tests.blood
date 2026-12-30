@@ -1,0 +1,39 @@
+namespace niubee.runtime
+
+test "engine: hot-reload tracker detects stamp changes within capacity" {
+    // The stamp fold places mtime high and size low.
+    assert hr_stamp(0u64, 0u64) == 0u64
+    assert hr_stamp(1u64, 0u64) == 4294967296u64
+    assert hr_stamp(0u64, 5u64) == 5u64
+    assert hr_stamp(2u64, 3u64) == 8589934595u64
+    // Size aliases into the low thirty-two lanes.
+    assert hr_stamp(0u64, 4294967296u64) == 0u64
+    // A fresh tracker registers nothing.
+    let t = hr_new()
+    assert t.ids.len() == 0u64
+    // A first poll registers the asset as changed.
+    let t1 = hr_new()
+    let sa = hr_stamp(1u64, 100u64)
+    let sb = hr_stamp(2u64, 100u64)
+    assert hr_poll(mut t1, 7u64, sa)
+    // An unchanged stamp polls quiet.
+    assert !hr_poll(mut t1, 7u64, sa)
+    // A changed stamp reports and updates the slot.
+    assert hr_poll(mut t1, 7u64, sb)
+    assert !hr_poll(mut t1, 7u64, sb)
+    // Other assets track independently.
+    assert hr_poll(mut t1, 8u64, sa)
+    assert t1.ids.len() == 2u64
+    // Capacity refuses new registrations but known assets keep updating.
+    let t2 = hr_new()
+    let k = 0u64
+    while k < HR_MAX_ASSETS {
+        assert hr_poll(mut t2, k, sa)
+        k = k + 1u64
+    }
+    assert t2.ids.len() == HR_MAX_ASSETS
+    assert !hr_poll(mut t2, 999u64, sa)
+    assert t2.ids.len() == HR_MAX_ASSETS
+    assert hr_poll(mut t2, 5u64, sb)
+    assert !hr_poll(mut t2, 5u64, sb)
+}
