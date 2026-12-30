@@ -266,9 +266,14 @@ async function main() {
     check("clean run: no desync, no fatal", !!(sA && sB && sA.desyncAt === -1 && sB.desyncAt === -1 && !sA.fatal && !sB.fatal),
       sA && sB ? `desync ${sA.desyncAt}/${sB.desyncAt}, fatal "${sA.fatal}|${sB.fatal}"` : "no state");
 
-    // Non-stalled sample with a few retries (transient warmup stalls are expected).
+    // Non-stalled sample with retries (transient warmup stalls are expected).
+    // Window widened 6 -> 12 samples (~3.6s) after two CI flakes (rounds 31
+    // and 34) where a contended runner kept a peer stalled past the old
+    // ~1.8s window while the match itself was healthy - the post-recovery
+    // flow check passed in both runs, proving the stall was transient. A
+    // genuine stall persists indefinitely and still fails this check.
     let flowing = false;
-    for (let i = 0; i < 6 && !flowing; i++) {
+    for (let i = 0; i < 12 && !flowing; i++) {
       const x = await readNd(A), y = await readNd(B);
       if (x && y && !x.stalled && !y.stalled && x.tick >= 20) flowing = true;
       await sleep(300);
