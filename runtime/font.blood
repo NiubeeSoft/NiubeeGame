@@ -2,12 +2,19 @@ namespace niubee.runtime
 
 /// Minimal 5x7 bitmap font for HUD text, emitted as additive instance quads
 /// (so GI ambient never dims it). Each glyph is 7 row bitmasks, bit 4 = left.
-/// Charset: space, A-Z, 0-9 and : . - / % * < >.
+/// Charset: space, A-Z, 0-9 and : . - / % * < >, extended (campaign-4 round
+/// 42) with a Latin-1 subset - accented uppercase vowels plus the Spanish and
+/// math punctuation - appended AFTER the original entries so every legacy
+/// glyph index stays bit-identical for the probe checksums. Accented glyphs
+/// carry a one-pixel diacritic in row 0 over a row-compressed base (duplicate
+/// base rows merged); the cedilla hangs a tail below. Codepoints above U+00FF
+/// resolve to NONE rather than wrapping to a low byte - the silent wrong-glyph
+/// hazard (CJK truncating to random ASCII) is closed by font_index_cp.
 pub const FONT_W: u64 = 5u64
 pub const FONT_H: u64 = 7u64
 
 /// Row bitmasks per glyph, indexed by the charset order below.
-const FONT_ROWS: [u64; 315] = [
+const FONT_ROWS: [u64; 518] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // space
     0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11, // A
     0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E, // B
@@ -53,12 +60,52 @@ const FONT_ROWS: [u64; 315] = [
     0x00, 0x0A, 0x04, 0x0E, 0x04, 0x0A, 0x00, // *
     0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02, // <
     0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08, // >
+    // --- Latin-1 subset (round 42): accent row 0 + row-compressed base. ---
+    0x02, 0x0E, 0x11, 0x1F, 0x11, 0x11, 0x11, // Á acute
+    0x08, 0x0E, 0x11, 0x1F, 0x11, 0x11, 0x11, // À grave
+    0x04, 0x0E, 0x11, 0x1F, 0x11, 0x11, 0x11, // Â circumflex
+    0x0A, 0x0E, 0x11, 0x1F, 0x11, 0x11, 0x11, // Ä umlaut
+    0x02, 0x1F, 0x10, 0x1E, 0x10, 0x10, 0x1F, // É
+    0x08, 0x1F, 0x10, 0x1E, 0x10, 0x10, 0x1F, // È
+    0x04, 0x1F, 0x10, 0x1E, 0x10, 0x10, 0x1F, // Ê
+    0x0A, 0x1F, 0x10, 0x1E, 0x10, 0x10, 0x1F, // Ë
+    0x02, 0x0E, 0x04, 0x04, 0x04, 0x04, 0x0E, // Í
+    0x08, 0x0E, 0x04, 0x04, 0x04, 0x04, 0x0E, // Ì
+    0x04, 0x0E, 0x04, 0x04, 0x04, 0x04, 0x0E, // Î
+    0x0A, 0x0E, 0x04, 0x04, 0x04, 0x04, 0x0E, // Ï
+    0x0C, 0x11, 0x19, 0x15, 0x13, 0x11, 0x11, // Ñ tilde
+    0x02, 0x0E, 0x11, 0x11, 0x11, 0x11, 0x0E, // Ó
+    0x08, 0x0E, 0x11, 0x11, 0x11, 0x11, 0x0E, // Ò
+    0x04, 0x0E, 0x11, 0x11, 0x11, 0x11, 0x0E, // Ô
+    0x0A, 0x0E, 0x11, 0x11, 0x11, 0x11, 0x0E, // Ö
+    0x02, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, // Ú
+    0x08, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, // Ù
+    0x04, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, // Û
+    0x0A, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E, // Ü
+    0x0E, 0x11, 0x10, 0x10, 0x11, 0x0E, 0x04, // Ç cedilla tail
+    0x04, 0x00, 0x04, 0x04, 0x04, 0x04, 0x04, // ¡ inverted exclam
+    0x04, 0x00, 0x04, 0x02, 0x04, 0x08, 0x08, // ¿ inverted quest
+    0x00, 0x00, 0x00, 0x06, 0x06, 0x00, 0x00, // · middle dot
+    0x06, 0x09, 0x09, 0x06, 0x00, 0x00, 0x00, // ° degree
+    0x04, 0x04, 0x1F, 0x04, 0x04, 0x00, 0x1F, // ± plus-minus
+    0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x00, // × multiply
+    0x00, 0x04, 0x00, 0x1F, 0x00, 0x04, 0x00, // ÷ divide
 ]
 
-const CHARSET: [u8; 45] = [
+const CHARSET: [u8; 74] = [
     ' ', 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M', 'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
     ':', '.', '-', '/', '%', '*', '<', '>',
+    // Latin-1 subset (round 42), appended so legacy indices stay stable.
+    0xC1, 0xC0, 0xC2, 0xC4, // Á À Â Ä
+    0xC9, 0xC8, 0xCA, 0xCB, // É È Ê Ë
+    0xCD, 0xCC, 0xCE, 0xCF, // Í Ì Î Ï
+    0xD1,                   // Ñ
+    0xD3, 0xD2, 0xD4, 0xD6, // Ó Ò Ô Ö
+    0xDA, 0xD9, 0xDB, 0xDC, // Ú Ù Û Ü
+    0xC7,                   // Ç
+    0xA1, 0xBF,             // ¡ ¿
+    0xB7, 0xB0, 0xB1, 0xD7, 0xF7, // · ° ± × ÷
 ]
 
 /// Glyph index for a char, or none when outside the charset.
@@ -67,6 +114,17 @@ pub fn font_index(ch: u8) -> Option<u64> {
         if CHARSET[i] == ch { return .Some(i) }
     }
     .None
+}
+
+/// Codepoint-aware glyph index (round 42): the u8 charset lookup guarded so a
+/// codepoint above U+00FF resolves to NONE instead of wrapping to a low byte.
+/// Without this guard str.chars() codepoints truncate through to_u8() and
+/// render as WRONG glyphs (CJK characters landing on random ASCII cells); with
+/// it they render as documented-empty, the fail-closed precedent. The u8 fast
+/// path (font_index) is untouched so legacy indices and probe checksums hold.
+pub fn font_index_cp(ch: u32) -> Option<u64> {
+    if ch > 0xFFu32 { return .None }
+    return font_index(ch.to_u8())
 }
 
 /// Emits one additive instance quad per lit pixel of `text` at (x, y) with
@@ -79,7 +137,7 @@ pub fn font_emit(text: str, x: f32, y: f32, scale: f32, mut out: Vec<f32>) {
     let step = (FONT_W + 1).to_f32() * scale
     let cx = x
     for ch in text.chars() {
-        let idx = font_index(ch.to_u8())
+        let idx = font_index_cp(ch)
         if idx.is_some() {
             let g = idx.unwrap_or(0u64)
             for row in 0..FONT_H {
@@ -114,7 +172,7 @@ pub fn fb_draw_text(mut fb: Framebuffer, text: str, x: f32, y: f32, scale: f32, 
     let n = scale.to_u64()
     let cx = x
     for ch in text.chars() {
-        let idx = font_index(ch.to_u8())
+        let idx = font_index_cp(ch)
         if idx.is_some() {
             let gidx = idx.unwrap_or(0u64)
             for row in 0..FONT_H {

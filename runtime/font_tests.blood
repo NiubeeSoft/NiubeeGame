@@ -91,3 +91,96 @@ test "font: fb_draw_text lands at camera-mapped screen coordinates" {
     let o = fb_offset(100u64, 52u64, 50u64)
     assert fb.px[o] == 255u8
 }
+// ---------------------------------------------------------------------------
+// Campaign-4 round 42 (font A1 slice): the codepoint guard closes the silent
+// wrong-glyph hazard (codepoints above U+00FF used to wrap through to_u8()
+// onto random ASCII cells) and the Latin-1 subset extends coverage. Legacy
+// indices stay bit-identical for the probe checksums.
+
+test "font: codepoint guard closes the wrong-glyph hazard" {
+    // The hazard inputs: CJK codepoints that truncated to random ASCII cells.
+    assert font_index_cp(0x6E38u32).is_none()
+    assert font_index_cp(0x754Cu32).is_none()
+    assert font_index_cp(0x4E2Du32).is_none()
+    // Latin-1 subset resolves through the guarded path.
+    assert font_index_cp(0xC9u32).is_some()
+    assert font_index_cp(0xD1u32).is_some()
+    assert font_index_cp(0xC7u32).is_some()
+    assert font_index_cp(0xF7u32).is_some()
+    // The u8 fast path and legacy indices are untouched.
+    let a = font_index('A')
+    let b = font_index_cp(65u32)
+    assert a.is_some() && b.is_some()
+    assert a.unwrap_or(0u64) == b.unwrap_or(0u64)
+    assert font_index('>').unwrap_or(0u64) == 44u64
+}
+
+test "font: every Latin-1 subset codepoint resolves and renders" {
+    let cps: [u32; 29] = [
+        0xC1u32, 0xC0u32, 0xC2u32, 0xC4u32, 0xC9u32, 0xC8u32, 0xCAu32, 0xCBu32,
+        0xCDu32, 0xCCu32, 0xCEu32, 0xCFu32, 0xD1u32, 0xD3u32, 0xD2u32, 0xD4u32,
+        0xD6u32, 0xDAu32, 0xD9u32, 0xDBu32, 0xDCu32, 0xC7u32, 0xA1u32, 0xBFu32,
+        0xB7u32, 0xB0u32, 0xB1u32, 0xD7u32, 0xF7u32,
+    ]
+    let i = 0u64
+    while i < 29u64 {
+        let g = font_index_cp(cps[i])
+        assert g.is_some()
+        // Each glyph lights a sane pixel population at scale 1 (not empty,
+        // not a solid block): catches table misalignment cheaply.
+        let fb = fb_new(16u64, 16u64)
+        fb_clear(mut fb, 0u8, 0u8, 0u8)
+        // Latin-1 supplement codepoints encode as two-byte UTF-8.
+        let sb = Vec.new<u8>()
+        let cp = cps[i]
+        if cp < 0x80u32 {
+            sb.push_byte(cp.to_u8())
+        } else {
+            sb.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+            sb.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+        }
+        let gs = std.text.from_utf8(sb)?
+        fb_draw_text(mut fb, gs, 0.0f32, 0.0f32, 1.0f32, 255u8, 255u8, 255u8)
+        let lit = 0u64
+        let j = 0u64
+        while j + 2u64 < fb.px.len() {
+            if fb.px[j] > 0u8 { lit = lit + 1u64 }
+            j = j + 4u64
+        }
+        assert lit >= 3u64 && lit <= 40u64
+        i = i + 1u64
+    }
+}
+
+test "font: accented render is deterministic and CJK stays empty" {
+    let fb = fb_new(64u64, 16u64)
+    fb_clear(mut fb, 0u8, 0u8, 0u8)
+    fb_draw_text(mut fb, "É", 0.0f32, 0.0f32, 2.0f32, 255u8, 255u8, 255u8)
+    let lit = 0u64
+    let i = 0u64
+    while i + 2u64 < fb.px.len() {
+        if fb.px[i] > 0u8 { lit = lit + 1u64 }
+        i = i + 4u64
+    }
+    assert lit > 0u64
+    // The hazard closed: CJK codepoints draw nothing at all.
+    let fb2 = fb_new(64u64, 16u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
+    fb_draw_text(mut fb2, "游客", 0.0f32, 0.0f32, 2.0f32, 255u8, 255u8, 255u8)
+    let lit2 = 0u64
+    let j = 0u64
+    while j + 2u64 < fb2.px.len() {
+        if fb2.px[j] > 0u8 { lit2 = lit2 + 1u64 }
+        j = j + 4u64
+    }
+    assert lit2 == 0u64
+    // Dual-run identity on the accented render.
+    let fb3 = fb_new(64u64, 16u64)
+    fb_clear(mut fb3, 0u8, 0u8, 0u8)
+    fb_draw_text(mut fb3, "É", 0.0f32, 0.0f32, 2.0f32, 255u8, 255u8, 255u8)
+    let k = 0u64
+    while k < fb.px.len() {
+        assert fb.px[k] == fb3.px[k]
+        k = k + 1u64
+    }
+}
