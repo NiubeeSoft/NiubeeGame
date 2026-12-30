@@ -1,0 +1,848 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property-based tests for the material kernel (campaign-4 round 87):
+// runtime/material.blood - MaterialLib (mat_new/mat_add/mat_set_albedo), the
+// legacy Lambert mat_shade, and the Cook-Torrance GGX PBR differentiator
+// pbr_shade / mat_shade_pbr. Extends the two example tests in
+// material_tests.blood and the hand-computed pins in pbr_tests.blood with
+// seeded fuzzing over the input space they cannot enumerate by hand: seeded
+// directions/albedos/light colors across a metallic-roughness grid INCLUDING
+// the {0.0, 1.0} boundaries, the degenerate-input classes (zero-length
+// vectors, zero light color, view == -light_dir, out-of-range coefficients),
+// physical-sanity lanes measured before pinning, the mat_shade/mat_shade_pbr
+// delegation contracts, MaterialLib state transitions, and non-vacuity batch
+// guards. Follows the R64/R70/R71/R72/R77/R79/R85/R86 impl-fuzz precedent:
+// seeded deterministic iteration via the engine xorshift RNG (rng_below for
+// seed-derived integers, per the R71 low-bit finding), element-wise
+// assertions (never folded hashes for equality), fail-closed loud asserts,
+// per-batch non-vacuity guards.
+//
+// OBSERVED CONTRACTS PINNED HERE (each read off the kernel, none guessed):
+//
+// 1. FINITENESS + DETERMINISM (suite 1). pbr_shade is pure f32 arithmetic
+//    (material.blood:82-84): every division denominator is guarded positive
+//    (facing guard :136, den > 0 :157, G denominators > 0 by nolc/novc > 0),
+//    the sqrt argument a2 + (1-a2)x^2 is non-negative for clamped r in
+//    [0,1] (:121-122 clamp, :161-162), so outputs are finite on the whole
+//    seeded grid - NaN rejected element-wise by x == x inside mtp_finite,
+//    +-inf by the range check against MTP_FMAX. Double-run is EXACT == (no
+//    state, no clock). Non-negative base/light inputs shade to non-negative
+//    outputs (every term is a product of non-negative guarded factors - the
+//    kernel applies NO output clamp); negative light passes through
+//    unclamped with the EXACT sign relation out(-L) == -out(+L) and exact
+//    power-of-2 homogeneity out(2L) == 2*out(L) (IEEE rounding commutes
+//    with exact sign flips and power-of-2 scales; diffuse and spec are both
+//    linear in light_color).
+//
+// 2. DEGENERATE CLASSES (suite 2), each pinned to the OBSERVED behavior:
+//    (a) zero-length normal/view/light_dir -> base_rgb passthrough BEFORE
+//        normalization (:126-128; v3_norm would map zero to zero and poison
+//        every dot). Exact element-wise.
+//    (b) zero light_color is NOT guarded (only vector lengths are checked):
+//        facing geometry with r > 0 shades to exact zero (every term
+//        multiplies light_color); EXCEPTION: the mirror-delta fallback
+//        (:157, den <= 0 only for a == 0 and N.H == 1) returns base_rgb
+//        BEFORE any light use, so zero light + r = 0 + N == H still yields
+//        base_rgb. Both lanes pinned.
+//    (c) view == -light_dir -> the facing guard rejects it (V = -L forces
+//        N.V = -N.L, so nol and nov cannot both be > 0; :136) -> exact zero.
+//        The H-degenerate branch (:140-143) is therefore UNREACHABLE through
+//        this class - documented defense, not a live lane.
+//    (d) metallic/roughness outside [0,1] are CLAMPED to the boundary
+//        (:121-122): out(m < 0, r > 1) == out(0, 1) and out(m > 1, r < 0) ==
+//        out(1, 0) element-wise EXACT (identical clamped f32 values feed
+//        identical downstream arithmetic).
+//
+// 3. PHYSICAL SANITY (suite 3), measured then pinned:
+//    (a) At roughness 0 the GGX D term collapses to zero unless N == H
+//        (mirror delta), isolating the diffuse law base*(1-m)*max(0,N.L)*
+//        light. With N = L = +Z (N.L = 1 exact) and V tilted by a seeded
+//        integer offset (H != N, no delta fallback): out(m=0) == base*light
+//        EXACT, out(m=0.5) == 0.5*out(m=0) EXACT (halving is a power-of-2
+//        scale), out(m=1) == zero EXACT (pure metal has no diffuse here).
+//    (b) Roughness monotonicity holds ONLY at facing geometry: at N = L = V
+//        the G/F/inv factors are constant in r, so output tracks
+//        D = 1/(pi*r^4), STRICTLY decreasing over r in (0,1] - pinned across
+//        a seeded chain; r = 0 is the documented mirror-delta discontinuity
+//        (base fallback, pinned below the r = 0.1 facing output). GLOBAL
+//        monotonicity measurably INVERTS off-peak (any N.H < 1: the GGX
+//        denominator widens faster than the peak height falls, so D - and
+//        the output - INCREASE with roughness away from the specular peak):
+//        the inversion config is found and pinned instead, documenting the
+//        non-monotonicity loudly.
+//    (c) Energy: outputs stay far inside f32 headroom across the grid; the
+//        measured maximum is pinned loose (MTP_ENERGY_CAP) with the 1/(pi
+//        r^4) D-peak mechanism documented. Light-color linearity (suite 1b)
+//        is the structural energy statement that holds exactly.
+//
+// 4. DELEGATION (suite 4). mat_shade_pbr with pbr_enabled = false delegates
+//    to mat_shade (:196) - bit-identical, EXACT ==, cross-checked against an
+//    independent Lambert oracle. With pbr_enabled = true it is pbr_shade
+//    (albedo, ...) + emission in the kernel's own op order (:197-199) -
+//    EXACT ==, no tolerance. mat_shade NEVER reads pbr_enabled (:23-24): a
+//    flag-only field difference is invisible to it. Unknown ids return zero
+//    on both lanes (:61, :194).
+//
+// 5. MATERIALLIB STATE (suite 5). mat_add returns index+1 sequentially with
+//    NO capacity refusal (plain Vec push, :39-42 - unlike ps_add there is no
+//    PS_MAX_NODES-style cap; pinned to 64 materials). mat_set_albedo refuses
+//    id 0 and id > len with FALSE and zero side effects (:45-46, snapshot-
+//    verified), and performs NO range validation on success - negative and
+//    > 1 albedo components pass through verbatim (:47-53) and re-shades
+//    reflect them EXACTLY (oracle recomputation).
+//
+// 6. NON-VACUITY (suite 6): every guard class, boundary coefficient,
+//    fallback path (mirror delta, facing zero), roughness inversion and lib
+//    modify-re-shade cycle is counted across seeds and asserted exercised.
+// ============================================================================
+
+/// Finiteness discriminator bound: safely finite when parsed (well below the
+/// f32 max 3.4028e38, whose decimal literal risks rounding to inf). A value
+/// is finite iff it survives x == x (rejects NaN) AND both range checks
+/// (rejects +-inf, since inf fails every strict bound).
+const MTP_FMAX: f32 = 3.0e38f32
+
+/// Seed derivation for this arc's batches (round 87 base).
+fn mtp_seed(s: u64) -> u64 {
+    return 87000u64 + s * 104729u64
+}
+
+/// Element-wise EXACT Vec3 equality (never folded hashes).
+fn mtp_v3_eq(a: Vec3, b: Vec3) -> bool {
+    return a.x == b.x && a.y == b.y && a.z == b.z
+}
+
+/// Exact zero test (0.0 == -0.0 in IEEE, so signed zeros count as zero).
+fn mtp_v3_zero(v: Vec3) -> bool {
+    return v.x == 0.0f32 && v.y == 0.0f32 && v.z == 0.0f32
+}
+
+/// Seeded direction: integer components in [-8,8] (zero-guarded to (1,0,0)),
+/// hand-normalized with v3_norm. Small integers keep dots away from the
+/// subnormal regime while still producing oblique geometry; perpendicular
+/// integer pairs give EXACTLY zero dots, which the facing guard then
+/// rejects - that is part of the space under test.
+fn mtp_unit_dir(r: Rng) -> (Vec3, Rng) {
+    let (x, r1) = rng_below(r, 17u64)
+    let (y, r2) = rng_below(r1, 17u64)
+    let (z, r3) = rng_below(r2, 17u64)
+    let d = if x == 0u64 && y == 0u64 && z == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { v3(x.to_f32() - 8.0f32, y.to_f32() - 8.0f32, z.to_f32() - 8.0f32) }
+    return (v3_norm(d), r3)
+}
+
+/// Seeded non-negative light color: per-channel integer in [0,4].
+fn mtp_light(r: Rng) -> (Vec3, Rng) {
+    let (x, r1) = rng_below(r, 5u64)
+    let (y, r2) = rng_below(r1, 5u64)
+    let (z, r3) = rng_below(r2, 5u64)
+    return (v3(x.to_f32(), y.to_f32(), z.to_f32()), r3)
+}
+
+/// Seeded albedo in [0,1]: per-channel integer in [0,1000]/1000.
+fn mtp_albedo01(r: Rng) -> (Vec3, Rng) {
+    let (x, r1) = rng_below(r, 1001u64)
+    let (y, r2) = rng_below(r1, 1001u64)
+    let (z, r3) = rng_below(r2, 1001u64)
+    return (v3(x.to_f32() / 1000.0f32, y.to_f32() / 1000.0f32, z.to_f32() / 1000.0f32), r3)
+}
+
+/// Seeded coefficient in [0,1] (interior draws for the grids; the boundary
+/// {0.0, 1.0} values come from the explicit grid axes, not from this draw).
+fn mtp_coef01(r: Rng) -> (f32, Rng) {
+    let (v, r2) = rng_below(r, 1001u64)
+    return (v.to_f32() / 1000.0f32, r2)
+}
+
+/// Independent house-Lambert oracle for mat_shade (reimplementation, never a
+/// call into the kernel): albedo*max(0, N.L)*light + emission. mat_shade does
+/// NOT normalize its inputs (:60-70), so the oracle reproduces the raw-dot
+/// formula exactly; on unit-ish inputs agreement is bit-exact.
+fn mtp_ref_lambert(alb: Vec3, em: Vec3, normal: Vec3, light_dir: Vec3, light: Vec3) -> Vec3 {
+    let ndotl = v3_dot(normal, light_dir)
+    let k = if ndotl > 0.0f32 { ndotl } else { 0.0f32 }
+    return v3(alb.x * k * light.x + em.x, alb.y * k * light.y + em.y, alb.z * k * light.z + em.z)
+}
+
+/// Finiteness discriminator: NaN fails x == x; +-inf fails the strict bounds.
+fn mtp_finite(x: f32) -> bool {
+    return x == x && x < MTP_FMAX && x > -MTP_FMAX
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1: finiteness + determinism across the seeded boundary+interior grid.
+// Grid axes: metallic and roughness each take {0.0, 1.0} plus a seeded
+// interior value (9 combinations per seed). r = 0 can hit the mirror-delta
+// base fallback and m = 1 zeroes the diffuse - both are finite lanes by
+// construction and are exercised here deliberately.
+
+test "material prop: pbr_shade stays finite and deterministic across seeded boundary+interior grids" {
+    let s = 0u64
+    let saw_nonzero = false
+    while s < 6u64 {
+        let r0 = rng_new(mtp_seed(s))
+        let (n, r1) = mtp_unit_dir(r0)
+        let (v, r2) = mtp_unit_dir(r1)
+        let (l, r3) = mtp_unit_dir(r2)
+        let (base, r4) = mtp_albedo01(r3)
+        let (lc, r5) = mtp_light(r4)
+        let (mi, r6) = mtp_coef01(r5)
+        let (ri, _) = mtp_coef01(r6)
+        let ms: [f32; 3] = [0.0f32, 1.0f32, mi]
+        let rs: [f32; 3] = [0.0f32, 1.0f32, ri]
+        let i = 0u64
+        while i < 3u64 {
+            let j = 0u64
+            while j < 3u64 {
+                let c = pbr_shade(base, n, v, l, lc, ms[i], rs[j])
+                // FINITE pin, element-wise and loud: NaN dies on x == x,
+                // +-inf dies on the MTP_FMAX range checks inside mtp_finite.
+                assert mtp_finite(c.x) && mtp_finite(c.y) && mtp_finite(c.z)
+                // Determinism: pure f32, no state => double-run EXACT ==.
+                let c2 = pbr_shade(base, n, v, l, lc, ms[i], rs[j])
+                assert c.x == c2.x && c.y == c2.y && c.z == c2.z
+                if c.x != 0.0f32 || c.y != 0.0f32 || c.z != 0.0f32 {
+                    saw_nonzero = true
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        s = s + 1u64
+    }
+    // Non-vacuity: the grid actually shaded something (not every point
+    // short-circuited to the zero/base fallbacks).
+    assert saw_nonzero
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1b: sign behavior and light-color linearity. The kernel applies NO
+// output clamp: with non-negative base/light every factor is guarded
+// non-negative (D >= 0, G > 0 by nolc/novc > 0, F >= min(F0, 1) >= 0, inv >
+// 0), so outputs are non-negative - pinned. Negative light_color passes
+// straight through and drives outputs negative - pinned, including the two
+// EXACT algebraic relations (negation and power-of-2 scaling commute with
+// IEEE rounding, and both the diffuse and spec terms are linear in
+// light_color): out(-L) == -out(L) and out(2L) == 2*out(L).
+
+test "material prop: non-negative inputs shade non-negative; negative light passes through with exact sign and doubling relations" {
+    let s = 0u64
+    let saw_neg = false
+    while s < 6u64 {
+        let r0 = rng_new(mtp_seed(s ^ 0x51ED23B7u64))
+        let (n, r1) = mtp_unit_dir(r0)
+        let (v, r2) = mtp_unit_dir(r1)
+        let (l, r3) = mtp_unit_dir(r2)
+        let (base, r4) = mtp_albedo01(r3)
+        let (lc, r5) = mtp_light(r4)
+        let (m, r6) = mtp_coef01(r5)
+        let (rr, _) = mtp_coef01(r6)
+        let c = pbr_shade(base, n, v, l, lc, m, rr)
+        // Non-negativity pin (observed contract for non-negative inputs).
+        assert c.x >= 0.0f32 && c.y >= 0.0f32 && c.z >= 0.0f32
+        // Sign pass-through: out(-L) == -out(L) EXACT (no clamp anywhere).
+        let cn = pbr_shade(base, n, v, l, v3(-lc.x, -lc.y, -lc.z), m, rr)
+        assert cn.x == -c.x && cn.y == -c.y && cn.z == -c.z
+        // Power-of-2 homogeneity: out(2L) == 2*out(L) EXACT.
+        let c2 = pbr_shade(base, n, v, l, v3(lc.x * 2.0f32, lc.y * 2.0f32, lc.z * 2.0f32), m, rr)
+        assert c2.x == c.x * 2.0f32 && c2.y == c.y * 2.0f32 && c2.z == c.z * 2.0f32
+        if cn.x < 0.0f32 || cn.y < 0.0f32 || cn.z < 0.0f32 {
+            saw_neg = true
+        }
+        s = s + 1u64
+    }
+    // Non-vacuity: at least one seed actually drove a channel negative
+    // (the unclamped pass-through was observed, not just vacuously equal).
+    assert saw_neg
+}
+// ---------------------------------------------------------------------------
+// Suite 2: degenerate input classes, each pinned to the OBSERVED behavior
+// read off the kernel (see header item 2 for line evidence). Classes:
+// (a) zero-length normal/view/light_dir -> base_rgb passthrough;
+// (b) zero light_color -> exact zero on facing geometry (unguarded), with
+//     the mirror-delta base-fallback EXCEPTION pinned alongside;
+// (c) view == -light_dir -> facing-guard zero (the H-degenerate branch is
+//     unreachable through this class);
+// (d) out-of-range metallic/roughness -> boundary-clamped, EXACT equivalence
+//     with the clamped-boundary call.
+
+test "material prop: degenerate input classes pin the observed robustness contract" {
+    let s = 0u64
+    let saw_nonzero_d = false
+    while s < 6u64 {
+        let r0 = rng_new(mtp_seed(s ^ 0x7A3C91D5u64))
+        let (base, r1) = mtp_albedo01(r0)
+        let (n, r2) = mtp_unit_dir(r1)
+        let (v, r3) = mtp_unit_dir(r2)
+        let (l, r4) = mtp_unit_dir(r3)
+        let (lc, r5) = mtp_light(r4)
+        let (m, r6) = mtp_coef01(r5)
+        let (rr, _) = mtp_coef01(r6)
+        // (a) Zero-length normal / view / light_dir: the guard at :126-128
+        // fires BEFORE normalization (v3_norm would map zero to zero and
+        // silently poison every dot), returning base_rgb verbatim. Pinned
+        // element-wise EXACT for each of the three slots.
+        let z = v3(0.0f32, 0.0f32, 0.0f32)
+        let za = pbr_shade(base, z, v, l, lc, m, rr)
+        assert mtp_v3_eq(za, base)
+        let zb = pbr_shade(base, n, z, l, lc, m, rr)
+        assert mtp_v3_eq(zb, base)
+        let zc = pbr_shade(base, n, v, z, lc, m, rr)
+        assert mtp_v3_eq(zc, base)
+        // (b) Zero light_color is NOT part of the degenerate guard (only the
+        // three vector LENGTHS are checked at :126). On facing geometry with
+        // r > 0 (so a2 > 0 and the D denominator cannot vanish) every output
+        // term multiplies light_color, so the result is exact zero. Retry up
+        // to 8 seeded draws for a facing config (nol > 0 AND nov > 0); the
+        // final assert found is the fail-closed non-vacuity gate.
+        let zl = v3(0.0f32, 0.0f32, 0.0f32)
+        let (rv, rx) = rng_below(r6, 1000u64)
+        let rrz = (rv + 1u64).to_f32() / 1000.0f32
+        let rcur = rx
+        let found = false
+        let tries = 0u64
+        while tries < 8u64 && !found {
+            let (nn, rn) = mtp_unit_dir(rcur)
+            let (nv, rvv) = mtp_unit_dir(rn)
+            let (nl, rl) = mtp_unit_dir(rvv)
+            rcur = rl
+            tries = tries + 1u64
+            if v3_dot(nn, nl) > 0.0f32 && v3_dot(nn, nv) > 0.0f32 {
+                found = true
+                let out = pbr_shade(base, nn, nv, nl, zl, m, rrz)
+                assert mtp_v3_zero(out)
+            }
+        }
+        assert found
+        // (b-exception) Mirror-delta fallback beats the zero light: with
+        // r = 0 and N == H (N = V = L = +Z here), den <= 0 at :156-157
+        // returns base_rgb BEFORE any light_color use - so even zl = 0
+        // yields base, NOT zero. This is the one lane where zero light does
+        // not zero the output; pinned loudly.
+        let dz = pbr_shade(base, v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), zl, m, 0.0f32)
+        assert mtp_v3_eq(dz, base)
+        // (c) view == -light_dir: V = -L forces N.V = -N.L, so nol and nov
+        // cannot both be positive and the facing guard (:136) returns exact
+        // zero REGARDLESS of the normal. The H-degenerate branch (:140-143)
+        // is unreachable through this class - documented defense only.
+        // Pinned for both a unit and a raw (unnormalized) light direction;
+        // negation commutes with v3_norm exactly, so both take the same path.
+        let vo = pbr_shade(base, n, v3(-l.x, -l.y, -l.z), l, lc, m, rr)
+        assert mtp_v3_zero(vo)
+        let lraw = v3(n.x * 3.0f32 - 1.0f32, n.y * 3.0f32 - 1.0f32, n.z * 3.0f32 - 1.0f32)
+        let vo2 = pbr_shade(base, n, v3(-lraw.x, -lraw.y, -lraw.z), lraw, lc, m, rr)
+        assert mtp_v3_zero(vo2)
+        // (d) Out-of-range coefficients CLAMP to the boundary (:121-122):
+        // the clamped call receives identical f32 values, so outputs are
+        // element-wise EXACT equal - including when the clamped side lands
+        // on the mirror-delta fallback (r = 0, m = 1). Far-outside values
+        // behave identically (clamping is absolute, not proportional).
+        let lo1 = pbr_shade(base, n, v, l, lc, -0.37f32, 1.7f32)
+        let hi1 = pbr_shade(base, n, v, l, lc, 0.0f32, 1.0f32)
+        assert mtp_v3_eq(lo1, hi1)
+        let lo2 = pbr_shade(base, n, v, l, lc, 2.5f32, -0.9f32)
+        let hi2 = pbr_shade(base, n, v, l, lc, 1.0f32, 0.0f32)
+        assert mtp_v3_eq(lo2, hi2)
+        let lo3 = pbr_shade(base, n, v, l, lc, -100.0f32, 50.0f32)
+        assert mtp_v3_eq(lo3, hi1)
+        let lo4 = pbr_shade(base, n, v, l, lc, 100.0f32, -50.0f32)
+        assert mtp_v3_eq(lo4, hi2)
+        if hi1.x != 0.0f32 || hi1.y != 0.0f32 || hi1.z != 0.0f32 {
+            saw_nonzero_d = true
+        }
+        s = s + 1u64
+    }
+    // Non-vacuity: the clamp-equivalence lane actually shaded something
+    // (not merely zero == zero across the board).
+    assert saw_nonzero_d
+}
+
+// ---------------------------------------------------------------------------
+// Suite 3a: physical sanity - the (1-metallic) diffuse law, isolated. At
+// roughness 0, a = a2 = 0 collapses D to zero unless N == H (the mirror
+// delta, handled by the :156-157 fallback), so the output is PURE diffuse
+// base*(1-m)*max(0,N.L)*light. Geometry N = L = +Z gives N.L = 1 exact;
+// V = (k,0,1) with seeded k in [1,9] keeps H != N strictly (noh =
+// 2/sqrt(k^2+4) < 1), so no delta fallback interferes. The pins are EXACT:
+// power-of-2 scaling (m = 0.5) commutes with f32 rounding, and the m = 1
+// diffuse factor is exactly zero.
+
+test "material prop: physical sanity - roughness 0 isolates the (1-metallic) diffuse law exactly" {
+    let s = 0u64
+    while s < 6u64 {
+        let r0 = rng_new(mtp_seed(s ^ 0x2C4F81A3u64))
+        let (k, r1) = rng_below(r0, 9u64)
+        let kk = k + 1u64
+        // Albedo forced into [0.2, 1.0] and light into [1, 4] so every
+        // channel is strictly positive: the non-vacuity assert below proves
+        // the law was observed on real signal, not on zeros.
+        let (br, r2) = rng_below(r1, 801u64)
+        let base_r = (br + 200u64).to_f32() / 1000.0f32
+        let (bg, r3) = rng_below(r2, 801u64)
+        let base_g = (bg + 200u64).to_f32() / 1000.0f32
+        let (bb, r4) = rng_below(r3, 801u64)
+        let base_b = (bb + 200u64).to_f32() / 1000.0f32
+        let (lr, r5) = rng_below(r4, 4u64)
+        let light_r = (lr + 1u64).to_f32()
+        let (lg, r6) = rng_below(r5, 4u64)
+        let light_g = (lg + 1u64).to_f32()
+        let (lb, _) = rng_below(r6, 4u64)
+        let light_b = (lb + 1u64).to_f32()
+        let base = v3(base_r, base_g, base_b)
+        let lc = v3(light_r, light_g, light_b)
+        let n = v3(0.0f32, 0.0f32, 1.0f32)
+        let l = v3(0.0f32, 0.0f32, 1.0f32)
+        let vdir = v3(kk.to_f32(), 0.0f32, 1.0f32)
+        // Pure dielectric at r = 0: diffuse only, N.L = 1 => base*light exact.
+        let c0 = pbr_shade(base, n, vdir, l, lc, 0.0f32, 0.0f32)
+        assert c0.x == base_r * light_r && c0.y == base_g * light_g && c0.z == base_b * light_b
+        assert c0.x > 0.0f32 && c0.y > 0.0f32 && c0.z > 0.0f32
+        // (1-m) scaling at m = 0.5: halving is an exact power-of-2 scale.
+        let c05 = pbr_shade(base, n, vdir, l, lc, 0.5f32, 0.0f32)
+        assert c05.x == 0.5f32 * c0.x && c05.y == 0.5f32 * c0.y && c05.z == 0.5f32 * c0.z
+        // Pure metal at r = 0: zero diffuse, no delta => exact zero.
+        let c1 = pbr_shade(base, n, vdir, l, lc, 1.0f32, 0.0f32)
+        assert mtp_v3_zero(c1)
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 3b: roughness ordering. At facing geometry (N = L = V = +Z) the
+// G/F/inv factors are constant in r (G1(1) = 1, voh = 1 kills Schlick,
+// inv = 1/4), so the output tracks D = 1/(pi*r^4): STRICTLY decreasing over
+// the chain {0.1, 0.2, 0.4, 0.6, 0.8, 1.0} - consecutive ratios >= 2x, far
+// beyond f32 rounding. r = 0 is the documented mirror-delta discontinuity:
+// it returns base_rgb, which sits BELOW the r = 0.1 facing output (D peak
+// ~ 3183 vs base <= 1). OFF-PEAK the ordering measurably INVERTS (energy
+// conservation redistributes radiance toward off-specular angles as the
+// lobe widens): a seeded search counts inversion configs and the explicit
+// grazing repro pins one loudly. Global monotonicity is therefore NOT
+// pinned - only the facing-geometry order, which is what the model claims.
+
+test "material prop: roughness ordering is strict at facing geometry and measurably inverts off-peak" {
+    let s = 0u64
+    let inv_seen = 0u64
+    let rs: [f32; 6] = [0.1f32, 0.2f32, 0.4f32, 0.6f32, 0.8f32, 1.0f32]
+    while s < 6u64 {
+        let r0 = rng_new(mtp_seed(s ^ 0x6B92D4E1u64))
+        let (base, r1) = mtp_albedo01(r0)
+        // Light forced >= 1 per channel so the r = 0 discontinuity compare
+        // is strict (spec(0.1) >= ~15.9 > 1 >= base when light >= 1).
+        let (lr, r2) = rng_below(r1, 4u64)
+        let light_r = (lr + 1u64).to_f32()
+        let (lg, r3) = rng_below(r2, 4u64)
+        let light_g = (lg + 1u64).to_f32()
+        let (lb, r4) = rng_below(r3, 4u64)
+        let light_b = (lb + 1u64).to_f32()
+        let lc = v3(light_r, light_g, light_b)
+        // m capped at 0.99: the r = 0 discontinuity compare below is strict
+        // for every m < 1 (spec(0.1) - base >= light*31.8*(1-m) > 0), while
+        // m == 1 with a zero-albedo channel could land both sides at zero.
+        let (mv, rx) = rng_below(r4, 991u64)
+        let m = mv.to_f32() / 1000.0f32
+        // Facing chain: strict decrease across consecutive r values.
+        let n = v3(0.0f32, 0.0f32, 1.0f32)
+        let prev = pbr_shade(base, n, n, n, lc, m, rs[0])
+        let i = 1u64
+        while i < 6u64 {
+            let cur = pbr_shade(base, n, n, n, lc, m, rs[i])
+            assert cur.x < prev.x && cur.y < prev.y && cur.z < prev.z
+            prev = cur
+            i = i + 1u64
+        }
+        // Mirror-delta discontinuity at r = 0: base fallback, and the r = 0.1
+        // facing output sits strictly above it (D peak dominates base <= 1).
+        let d0 = pbr_shade(base, n, n, n, lc, m, 0.0f32)
+        assert mtp_v3_eq(d0, base)
+        let r01 = pbr_shade(base, n, n, n, lc, m, 0.1f32)
+        assert r01.x > d0.x && r01.y > d0.y && r01.z > d0.z
+        // Off-peak inversion search: seeded geometry, r = 0.1 vs r = 0.9.
+        let (nn, rn) = mtp_unit_dir(rx)
+        let (nv, rvv) = mtp_unit_dir(rn)
+        let (nl, rl) = mtp_unit_dir(rvv)
+        if v3_dot(nn, nl) > 0.0f32 && v3_dot(nn, nv) > 0.0f32 {
+            let lo = pbr_shade(base, nn, nv, nl, lc, m, 0.1f32)
+            let hi = pbr_shade(base, nn, nv, nl, lc, m, 0.9f32)
+            if hi.x > lo.x || hi.y > lo.y || hi.z > lo.z {
+                inv_seen = inv_seen + 1u64
+            }
+        }
+        s = s + 1u64
+    }
+    // Explicit grazing repro (hand-derived from the GGX denominator: at
+    // noh ~ 0.156, D grows ~590x from r = 0.1 to r = 0.9): gray albedo/light
+    // keep all channels identical, so the inversion is channel-uniform.
+    let gbase = v3(0.5f32, 0.5f32, 0.5f32)
+    let glc = v3(1.0f32, 1.0f32, 1.0f32)
+    let gn = v3(0.0f32, 0.0f32, 1.0f32)
+    let gv = v3(8.0f32, 0.0f32, 1.0f32)
+    let gl = v3(4.0f32, -4.0f32, 1.0f32)
+    let glo = pbr_shade(gbase, gn, gv, gl, glc, 0.5f32, 0.1f32)
+    let ghi = pbr_shade(gbase, gn, gv, gl, glc, 0.5f32, 0.9f32)
+    assert ghi.x > glo.x && ghi.y > glo.y && ghi.z > glo.z
+    // Non-vacuity: the seeded search also found at least one inversion
+    // (the phenomenon is common off-peak, not a single hand-picked case).
+    assert inv_seen >= 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Suite 3c: energy behavior. Across the same boundary+interior grid as
+// suite 1 (widened to 12 seeds), track the maximum output channel and pin a
+// loose empirical cap. MEASURED before pinning: the maximum observed output
+// channel across 12 seeds x 9 grid points is 1.2377479 (round-87 capture,
+// dbg-visible below); the cap carries ~800x margin over it. Mechanism note:
+// the only unbounded growth path is the GGX D peak 1/(pi*r^4) as r -> 0 AT
+// N.H == 1 exactly; off-peak, den >= 1-noh^2 keeps D small, and the seeded
+// integer directions essentially never land on the exact-alignment cone. The
+// cap stays ~35 orders of magnitude inside f32 headroom - the kernel never
+// approaches overflow on this space; the pin catches order-of-magnitude
+// regressions (e.g. a broken guard letting D explode), not rounding drift.
+
+const MTP_ENERGY_CAP: f32 = 1.0e3f32
+
+test "material prop: energy stays far inside f32 headroom across the seeded grid" {
+    let s = 0u64
+    let max_obs = 0.0f32
+    while s < 12u64 {
+        let r0 = rng_new(mtp_seed(s ^ 0x1F7A63C9u64))
+        let (n, r1) = mtp_unit_dir(r0)
+        let (v, r2) = mtp_unit_dir(r1)
+        let (l, r3) = mtp_unit_dir(r2)
+        let (base, r4) = mtp_albedo01(r3)
+        let (lc, r5) = mtp_light(r4)
+        let (mi, r6) = mtp_coef01(r5)
+        let (ri, _) = mtp_coef01(r6)
+        let ms: [f32; 3] = [0.0f32, 1.0f32, mi]
+        let rs: [f32; 3] = [0.0f32, 1.0f32, ri]
+        let i = 0u64
+        while i < 3u64 {
+            let j = 0u64
+            while j < 3u64 {
+                let c = pbr_shade(base, n, v, l, lc, ms[i], rs[j])
+                let mx = std.f32.max(std.f32.max(c.x, c.y), c.z)
+                if mx > max_obs {
+                    max_obs = mx
+                }
+                // Loose empirical cap (see header): finite AND bounded.
+                assert mtp_finite(mx)
+                assert mx <= MTP_ENERGY_CAP
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        s = s + 1u64
+    }
+    // Measurement visibility (house precedent keeps dbg lines): the observed
+    // maximum across 12 seeds x 9 grid points.
+    let _ = dbg(max_obs)
+    // Non-vacuity: real signal was shaded (not just fallbacks).
+    assert max_obs > 0.0f32
+}
+
+// ---------------------------------------------------------------------------
+// Suite 4: delegation contracts. mat_shade_pbr with pbr_enabled = false is a
+// PURE delegation to mat_shade (:196) - bit-identical, EXACT ==, cross-checked
+// against the independent Lambert oracle. With pbr_enabled = true it is
+// pbr_shade(albedo, ...) + emission evaluated in the kernel's own op order
+// (:197-199) - EXACT ==, no tolerance needed. mat_shade NEVER reads
+// pbr_enabled (:23-24): a flag-only field difference between two otherwise
+// identical defs is invisible to it. Unknown ids return zero on both lanes
+// (:61, :194).
+
+test "material prop: mat_shade_pbr delegates exactly - legacy bit-identical, PBR equals pbr_shade plus emission" {
+    let s = 0u64
+    while s < 6u64 {
+        let r0 = rng_new(mtp_seed(s ^ 0x3D8E71B2u64))
+        let (alb, r1) = mtp_albedo01(r0)
+        let (em, r2) = mtp_albedo01(r1)
+        let (n, r3) = mtp_unit_dir(r2)
+        let (v, r4) = mtp_unit_dir(r3)
+        let (l, r5) = mtp_unit_dir(r4)
+        let (lc, r6) = mtp_light(r5)
+        let (m, r7) = mtp_coef01(r6)
+        let (rr, _) = mtp_coef01(r7)
+        // Legacy material (pbr_enabled OMITTED => default false): the PBR
+        // entry point must be bit-identical to legacy mat_shade AND match the
+        // independent oracle - all three element-wise EXACT.
+        let lib = mat_new()
+        let def = MaterialDef { albedo_r: alb.x, albedo_g: alb.y, albedo_b: alb.z, albedo_a: 1.0f32, metallic: m, roughness: rr, emission_r: em.x, emission_g: em.y, emission_b: em.z }
+        let id = mat_add(mut lib, def)
+        assert id == 1u64
+        let lp = mat_shade_pbr(lib, id, n, v, l, lc)
+        let ll = mat_shade(lib, id, n, l, lc)
+        assert mtp_v3_eq(lp, ll)
+        let oracle = mtp_ref_lambert(alb, em, n, l, lc)
+        assert mtp_v3_eq(lp, oracle)
+        // Opted-in material: mat_shade_pbr == pbr_shade + emission in the
+        // kernel's own op order (c.x + m.emission_r at :199) - EXACT.
+        let lib2 = mat_new()
+        let def2 = MaterialDef { albedo_r: alb.x, albedo_g: alb.y, albedo_b: alb.z, albedo_a: 1.0f32, metallic: m, roughness: rr, emission_r: em.x, emission_g: em.y, emission_b: em.z, pbr_enabled: true }
+        let id2 = mat_add(mut lib2, def2)
+        let pp = mat_shade_pbr(lib2, id2, n, v, l, lc)
+        let raw = pbr_shade(alb, n, v, l, lc, m, rr)
+        assert pp.x == raw.x + em.x && pp.y == raw.y + em.y && pp.z == raw.z + em.z
+        // mat_shade ignores pbr_enabled entirely: flag-only difference is
+        // invisible (the round-74 additive-slice guarantee, :23-24).
+        let lm = mat_shade(lib, id, n, l, lc)
+        let lm2 = mat_shade(lib2, id2, n, l, lc)
+        assert mtp_v3_eq(lm, lm2)
+        // Unknown ids return zero on BOTH lanes (:61, :194): id 0 ("no
+        // material") and id len+1.
+        let z1 = mat_shade(lib, 0u64, n, l, lc)
+        assert mtp_v3_zero(z1)
+        let z2 = mat_shade(lib, 2u64, n, l, lc)
+        assert mtp_v3_zero(z2)
+        let z3 = mat_shade_pbr(lib2, 0u64, n, v, l, lc)
+        assert mtp_v3_zero(z3)
+        let z4 = mat_shade_pbr(lib2, 2u64, n, v, l, lc)
+        assert mtp_v3_zero(z4)
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 5: MaterialLib state transitions. mat_add returns index+1
+// sequentially with NO capacity refusal (plain Vec push, :39-42 - unlike
+// ps_add there is no PS_MAX_NODES-style cap; pinned through 64 materials).
+// mat_set_albedo refuses id 0 and id > len with FALSE and zero side effects
+// (:45-46), snapshot-verified by rebuilding the identical seeded sequence in
+// a second lib and comparing EVERY field element-wise. On success it
+// performs NO range validation (:47-55 assigns verbatim): negative and > 1
+// components pass through and re-shades reflect them EXACTLY (oracle
+// recomputation on the legacy lane, pbr_shade+emission on the opted-in
+// lane), with untouched fields preserved and the shade observably changed.
+
+test "material prop: MaterialLib state - sequential ids without capacity refusal, unclamped albedo writes reflected exactly" {
+    let s = 0u64
+    while s < 4u64 {
+        let r0 = rng_new(mtp_seed(s ^ 0x4C2A97E8u64))
+        let (k, r1) = rng_below(r0, 8u64)
+        let kn = k + 1u64
+        // Build the same seeded sequence twice: lib gets mutated below,
+        // lib2 stays pristine as the refusal snapshot reference.
+        let lib = mat_new()
+        let lib2 = mat_new()
+        let i = 0u64
+        let rc = r1
+        while i < kn {
+            let (ar, rn) = rng_below(rc, 1001u64)
+            let (ag, rn2) = rng_below(rn, 1001u64)
+            let (ab, rn3) = rng_below(rn2, 1001u64)
+            let (aa, rn4) = rng_below(rn3, 1001u64)
+            let (mr, rn5) = rng_below(rn4, 1001u64)
+            let (rr, rn6) = rng_below(rn5, 1001u64)
+            let (er, rn7) = rng_below(rn6, 1001u64)
+            let (eg, rn8) = rng_below(rn7, 1001u64)
+            let (eb, rn9) = rng_below(rn8, 1001u64)
+            let (pb, _) = rng_below(rn9, 2u64)
+            let def = MaterialDef { albedo_r: ar.to_f32() / 1000.0f32, albedo_g: ag.to_f32() / 1000.0f32, albedo_b: ab.to_f32() / 1000.0f32, albedo_a: aa.to_f32() / 1000.0f32, metallic: mr.to_f32() / 1000.0f32, roughness: rr.to_f32() / 1000.0f32, emission_r: er.to_f32() / 1000.0f32, emission_g: eg.to_f32() / 1000.0f32, emission_b: eb.to_f32() / 1000.0f32, pbr_enabled: pb == 1u64 }
+            let id = mat_add(mut lib, def)
+            assert id == i + 1u64
+            let id2 = mat_add(mut lib2, def)
+            assert id2 == i + 1u64
+            rc = rn9
+            i = i + 1u64
+        }
+        assert lib.mats.len() == kn
+        // NO capacity refusal observed: plain Vec push keeps going (contrast
+        // ps_add's PS_MAX_NODES refusal). Pinned through 64 total materials.
+        let j = kn
+        while j < 64u64 {
+            let filler = MaterialDef { albedo_r: 0.25f32, albedo_g: 0.25f32, albedo_b: 0.25f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.5f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32 }
+            let id = mat_add(mut lib, filler)
+            assert id == j + 1u64
+            j = j + 1u64
+        }
+        assert lib.mats.len() == 64u64
+        // Refusals: id 0, len+1, far beyond len -> FALSE, zero side effects.
+        assert !mat_set_albedo(mut lib, 0u64, -1.0f32, -1.0f32, -1.0f32, -1.0f32)
+        assert !mat_set_albedo(mut lib, 65u64, -1.0f32, -1.0f32, -1.0f32, -1.0f32)
+        assert !mat_set_albedo(mut lib, 163u64, -1.0f32, -1.0f32, -1.0f32, -1.0f32)
+        // Snapshot verify: every seeded entry still matches the pristine
+        // rebuild field-for-field (element-wise, never folded hashes).
+        let q = 0u64
+        while q < kn {
+            let a = lib.mats[q]
+            let b = lib2.mats[q]
+            assert a.albedo_r == b.albedo_r && a.albedo_g == b.albedo_g && a.albedo_b == b.albedo_b && a.albedo_a == b.albedo_a
+            assert a.metallic == b.metallic && a.roughness == b.roughness
+            assert a.emission_r == b.emission_r && a.emission_g == b.emission_g && a.emission_b == b.emission_b
+            assert a.pbr_enabled == b.pbr_enabled
+            q = q + 1u64
+        }
+        // Success path with OUT-OF-RANGE values: NO range validation is
+        // performed (:45-55) - negative and > 1 components pass through
+        // verbatim. Drawn from [-2, 3) at 1e-3 granularity.
+        let (nr, rn) = rng_below(rc, 5001u64)
+        let new_r = (nr.to_f32() - 2000.0f32) / 1000.0f32
+        let (ng, rn2) = rng_below(rn, 5001u64)
+        let new_g = (ng.to_f32() - 2000.0f32) / 1000.0f32
+        let (nb, rn3) = rng_below(rn2, 5001u64)
+        let new_b = (nb.to_f32() - 2000.0f32) / 1000.0f32
+        let (na, _) = rng_below(rn3, 5001u64)
+        let new_a = (na.to_f32() - 2000.0f32) / 1000.0f32
+        // Facing geometry with strictly positive light so the shade depends
+        // on albedo strictly (the non-vacuity compare below is meaningful).
+        let n = v3(0.0f32, 0.0f32, 1.0f32)
+        let l = v3(0.0f32, 0.0f32, 1.0f32)
+        let lc = v3(1.0f32, 2.0f32, 3.0f32)
+        let target = 1u64
+        let before = mat_shade(lib, target, n, l, lc)
+        let m_before = lib.mats[0]
+        assert mat_set_albedo(mut lib, target, new_r, new_g, new_b, new_a)
+        let m_after = lib.mats[0]
+        // The write landed verbatim - including out-of-range components.
+        assert m_after.albedo_r == new_r && m_after.albedo_g == new_g && m_after.albedo_b == new_b && m_after.albedo_a == new_a
+        // Untouched field groups survive the write.
+        assert m_after.metallic == m_before.metallic && m_after.roughness == m_before.roughness
+        assert m_after.emission_r == m_before.emission_r && m_after.emission_g == m_before.emission_g && m_after.emission_b == m_before.emission_b
+        assert m_after.pbr_enabled == m_before.pbr_enabled
+        // Re-shade reflects the new albedo EXACTLY (independent oracle
+        // recomputation; mat_shade ignores the pbr flag either way).
+        let after = mat_shade(lib, target, n, l, lc)
+        let alb_new = v3(new_r, new_g, new_b)
+        let em_old = v3(m_before.emission_r, m_before.emission_g, m_before.emission_b)
+        let expect = mtp_ref_lambert(alb_new, em_old, n, l, lc)
+        assert mtp_v3_eq(after, expect)
+        // Non-vacuity: with light > 0 on every channel, any differing albedo
+        // channel moves the output - the modify actually propagated.
+        let differs = (new_r != m_before.albedo_r) || (new_g != m_before.albedo_g) || (new_b != m_before.albedo_b)
+        assert differs
+        assert !mtp_v3_eq(before, after)
+        // Opted-in lane: a dedicated pbr_enabled material reflects the new
+        // albedo through pbr_shade + emission EXACTLY (same contract as
+        // suite 4, now across a state transition).
+        let defp = MaterialDef { albedo_r: 0.5f32, albedo_g: 0.5f32, albedo_b: 0.5f32, albedo_a: 1.0f32, metallic: 0.5f32, roughness: 0.5f32, emission_r: 0.1f32, emission_g: 0.0f32, emission_b: 0.0f32, pbr_enabled: true }
+        let idp = mat_add(mut lib, defp)
+        assert idp == 65u64
+        let vdir = v3(1.0f32, 0.0f32, 1.0f32)
+        let pb_before = mat_shade_pbr(lib, idp, n, vdir, l, lc)
+        assert mat_set_albedo(mut lib, idp, new_r, new_g, new_b, new_a)
+        let pb_after = mat_shade_pbr(lib, idp, n, vdir, l, lc)
+        let raw_expect = pbr_shade(alb_new, n, vdir, l, lc, 0.5f32, 0.5f32)
+        assert pb_after.x == raw_expect.x + 0.1f32 && pb_after.y == raw_expect.y && pb_after.z == raw_expect.z
+        assert !mtp_v3_eq(pb_before, pb_after)
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 6: non-vacuity batch guards. A compact re-run across 8 seeds counts
+// every class of interest and asserts each was ACTUALLY exercised - the grid
+// points (with boundary coverage), all three zero-length-vector classes, the
+// zero-light-color facing lane, the mirror-delta fallback, the facing-guard
+// zeros (backface AND view == -light_dir), the clamp-equivalence pairs, an
+// off-peak roughness inversion, and a lib modify-re-shade cycle. Loud asserts
+// on every counter: a suite that silently stops traversing its lanes fails
+// here even if its inner asserts still pass.
+
+test "material prop: non-vacuity - every guard class, boundary and lib cycle actually exercised" {
+    let c_grid = 0u64
+    let c_boundary = 0u64
+    let c_zero_n = 0u64
+    let c_zero_v = 0u64
+    let c_zero_l = 0u64
+    let c_zerolight = 0u64
+    let c_mirror = 0u64
+    let c_backface = 0u64
+    let c_oppview = 0u64
+    let c_clamp = 0u64
+    let c_inversion = 0u64
+    let c_lib_cycle = 0u64
+    let s = 0u64
+    while s < 8u64 {
+        let r0 = rng_new(mtp_seed(s ^ 0x5E13B8A7u64))
+        let (n, r1) = mtp_unit_dir(r0)
+        let (v, r2) = mtp_unit_dir(r1)
+        let (l, r3) = mtp_unit_dir(r2)
+        let (base, r4) = mtp_albedo01(r3)
+        let (lc, r5) = mtp_light(r4)
+        let (mi, r6) = mtp_coef01(r5)
+        let (ri, _) = mtp_coef01(r6)
+        // Grid: boundary+interior, same shape as suite 1.
+        let ms: [f32; 3] = [0.0f32, 1.0f32, mi]
+        let rs: [f32; 3] = [0.0f32, 1.0f32, ri]
+        let i = 0u64
+        while i < 3u64 {
+            let j = 0u64
+            while j < 3u64 {
+                let c = pbr_shade(base, n, v, l, lc, ms[i], rs[j])
+                assert mtp_finite(c.x) && mtp_finite(c.y) && mtp_finite(c.z)
+                c_grid = c_grid + 1u64
+                if ms[i] == 0.0f32 || ms[i] == 1.0f32 || rs[j] == 0.0f32 || rs[j] == 1.0f32 {
+                    c_boundary = c_boundary + 1u64
+                }
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+        // Zero-length vector classes: passthrough equality IS the contract,
+        // so each verified hit counts.
+        let z = v3(0.0f32, 0.0f32, 0.0f32)
+        if mtp_v3_eq(pbr_shade(base, z, v, l, lc, mi, ri), base) { c_zero_n = c_zero_n + 1u64 }
+        if mtp_v3_eq(pbr_shade(base, n, z, l, lc, mi, ri), base) { c_zero_v = c_zero_v + 1u64 }
+        if mtp_v3_eq(pbr_shade(base, n, v, z, lc, mi, ri), base) { c_zero_l = c_zero_l + 1u64 }
+        // Zero light color on guaranteed facing geometry with r > 0: exact
+        // zero (unguarded input, every term multiplies light).
+        let zl = v3(0.0f32, 0.0f32, 0.0f32)
+        let rz = if ri > 0.0f32 { ri } else { 0.5f32 }
+        let nfix = v3(0.0f32, 0.0f32, 1.0f32)
+        let lfix = v3(0.0f32, 0.0f32, 1.0f32)
+        let vfix = v3(0.6f32, 0.0f32, 0.8f32)
+        let cz = pbr_shade(base, nfix, vfix, lfix, zl, mi, rz)
+        if mtp_v3_zero(cz) { c_zerolight = c_zerolight + 1u64 }
+        // Mirror-delta fallback: r = 0 with N == H returns base_rgb.
+        let cm = pbr_shade(base, nfix, nfix, nfix, lc, mi, 0.0f32)
+        if mtp_v3_eq(cm, base) { c_mirror = c_mirror + 1u64 }
+        // Facing-guard zeros: backface (guaranteed N.L = -1 < 0 with the
+        // fixed pair) and view == -light_dir (guard fires for ANY normal).
+        let nback = v3(0.0f32, 0.0f32, -1.0f32)
+        let lfront = v3(0.0f32, 0.0f32, 1.0f32)
+        let cb = pbr_shade(base, nback, v, lfront, lc, mi, ri)
+        if mtp_v3_zero(cb) { c_backface = c_backface + 1u64 }
+        let co = pbr_shade(base, n, v3(-l.x, -l.y, -l.z), l, lc, mi, ri)
+        if mtp_v3_zero(co) { c_oppview = c_oppview + 1u64 }
+        // Clamp equivalence: out-of-range pairs equal their clamped twins.
+        let c1 = pbr_shade(base, n, v, l, lc, -3.0f32, 4.0f32)
+        let c2 = pbr_shade(base, n, v, l, lc, 0.0f32, 1.0f32)
+        let c3 = pbr_shade(base, n, v, l, lc, 4.0f32, -3.0f32)
+        let c4 = pbr_shade(base, n, v, l, lc, 1.0f32, 0.0f32)
+        if mtp_v3_eq(c1, c2) { c_clamp = c_clamp + 1u64 }
+        if mtp_v3_eq(c3, c4) { c_clamp = c_clamp + 1u64 }
+        // Off-peak roughness inversion search (seeded facing configs).
+        if v3_dot(n, l) > 0.0f32 && v3_dot(n, v) > 0.0f32 {
+            let lo = pbr_shade(base, n, v, l, lc, mi, 0.1f32)
+            let hi = pbr_shade(base, n, v, l, lc, mi, 0.9f32)
+            if hi.x > lo.x || hi.y > lo.y || hi.z > lo.z {
+                c_inversion = c_inversion + 1u64
+            }
+        }
+        // Lib modify-re-shade cycle: shade, write, re-shade, oracle-exact.
+        // Fixed white light so the pre/post compare is strict (a seeded all-
+        // zero light would make both shades zero and the cycle vacuous).
+        let lwhite = v3(1.0f32, 1.0f32, 1.0f32)
+        let lib = mat_new()
+        let def = MaterialDef { albedo_r: 0.5f32, albedo_g: 0.5f32, albedo_b: 0.5f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.5f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32 }
+        let id = mat_add(mut lib, def)
+        let pre = mat_shade(lib, id, nfix, lfix, lwhite)
+        let ok = mat_set_albedo(mut lib, id, 0.9f32, 0.1f32, 0.4f32, 1.0f32)
+        let post = mat_shade(lib, id, nfix, lfix, lwhite)
+        let want = mtp_ref_lambert(v3(0.9f32, 0.1f32, 0.4f32), v3(0.0f32, 0.0f32, 0.0f32), nfix, lfix, lwhite)
+        if ok && mtp_v3_eq(post, want) && !mtp_v3_eq(pre, post) {
+            c_lib_cycle = c_lib_cycle + 1u64
+        }
+        s = s + 1u64
+    }
+    // Every lane must have been traversed - loud, element-wise counters.
+    assert c_grid == 72u64
+    assert c_boundary >= 64u64
+    assert c_zero_n == 8u64 && c_zero_v == 8u64 && c_zero_l == 8u64
+    assert c_zerolight == 8u64
+    assert c_mirror == 8u64
+    assert c_backface == 8u64
+    assert c_oppview >= 1u64
+    assert c_clamp >= 8u64
+    assert c_inversion >= 1u64
+    assert c_lib_cycle == 8u64
+}

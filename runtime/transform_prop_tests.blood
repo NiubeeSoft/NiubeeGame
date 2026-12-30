@@ -1,0 +1,618 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property-based tests for transform.blood (campaign-4 round 87): the Basis +
+// Transform3D algebra (basis_identity/basis_from_quat/basis_xform/basis_mul/
+// basis_transpose/basis_determinant/transform_identity/transform_from_trs/
+// transform_xform_point/transform_xform_dir/transform_mul/transform_inverse/
+// transform_to_mat4) - the core math surface the whole scene pipeline rests
+// on, and the neighborhood where the round-86 quaternion sign defect lived
+// (packed_scene.blood ps_basis_to_quat, pinned in packed_scene_prop_tests
+// suite 4). Extends the three example tests in transform_tests.blood with
+// seeded fuzzing over the spaces they cannot enumerate by hand: seeded unit
+// quaternions across BOTH hemispheres (w >= 0 and w < 0) and the near-identity
+// / near-180-degree angle extremes, seeded rigid transforms, hand-built
+// negative-determinant (mirrored) and degenerate bases, and the Mat4 bridge
+// against quaternion.blood's quat_to_mat4 convention. Follows the
+// R64/R70/R71/R72/R77/R79/R85/R86 impl-fuzz precedent: seeded deterministic
+// iteration via the engine xorshift RNG (rng_below for seed-derived integers,
+// per the R71 low-bit finding), element-wise assertions (never folded hashes
+// for equality), fail-closed loud asserts, per-batch non-vacuity guards.
+//
+// OBSERVED CONTRACTS PINNED HERE (each read off the kernel, none guessed):
+//
+// 1. ORTHONORMALITY + PROPERNESS (suite 1). basis_from_quat builds its columns
+//    straight out of quat_to_mat4 (transform.blood:25-31), whose entries are
+//    quadratic in the quaternion components (quaternion.blood:75-93). For
+//    unit quaternions (normalized through the kernel's OWN quat_normalize,
+//    quaternion.blood:42-46) the columns are unit-length and mutually
+//    orthogonal within measured f32 residual (TFP_EPS_UNIT below), and the
+//    determinant is +1 (proper rotation - no quaternion yields a mirror).
+//    DEVIATION FROM THE ROUND BRIEF, MEASURED: the brief asked to pin
+//    "basis_xform of each column reproduces the column itself" - that claim
+//    is FALSE for a general rotation (M * col_j = M^2 e_j != M e_j; the
+//    round-87 measurement probe saw residuals up to 2.0, e.g. 90 deg about Z
+//    maps col0 to col1). The TRUE identities are pinned instead:
+//    (i) basis_xform(b, e_j) == col_j EXACT == (the column interpretation of
+//    the storage, verifiable without any tolerance: every term is 1*col or
+//    0*col, and IEEE == holds through +-0 sign flips), and
+//    (ii) basis_xform(basis_transpose(b), col_j) == e_j within TFP_EPS_UNIT
+//    (orthonormality exercised THROUGH the transform path, not just dot
+//    products). Both hemispheres are covered: q and -q give the SAME
+//    rotation matrix (quadratic in q), so w < 0 inputs must behave identically
+//    to their w >= 0 twins - suite 1 exercises w < 0 directly via angles in
+//    (186, 360) degrees.
+//
+// 2. CROSS-MODULE CONVENTION BRIDGE - THE R86 LESSON LANE (suite 2). The
+//    round-86 defect was a SIGN disagreement between two conversion paths in
+//    different modules. Here the two paths are pinned AGAINST EACH OTHER, not
+//    just self-consistently:
+//    (a) basis_from_quat(q)'s columns are ELEMENT-WISE EXACT == to
+//        quat_to_mat4(q)'s columns m[0..2]/m[4..6]/m[8..10] - exact because
+//        transform.blood:28-30 reads those slots verbatim; ANY convention
+//        drift between transform.blood and quaternion.blood breaks this
+//        immediately (no tolerance hidden).
+//    (b) An INDEPENDENT oracle: hand-computed row-column dot products over
+//        the RAW quat_to_mat4 elements versus the kernel's basis_xform -
+//        different code shape, same convention claim (element-wise within
+//        TFP_EPS_BRIDGE).
+//    (c) quat_rotate (quaternion.blood:36-40, the vector formula v +
+//        2w(q x v) + 2(q x (q x v))) versus basis_xform(basis_from_quat(q)):
+//        two independent rotation implementations must agree within
+//        TFP_EPS_ROT (the example suite pins the same pair at 1e-5,
+//        transform_tests.blood:8-17).
+//    (d) transform_from_trs(pos, q) maps the ZERO point to pos EXACTLY
+//        (basis_xform of zero is zero: every term is 0*component = +-0, and
+//        +-0 + pos == pos for finite pos - no tolerance needed).
+//    (e) transform_to_mat4(t)'s rotation columns equal quat_to_mat4(q)'s
+//        columns element-wise EXACT == (both descend from the same
+//        basis_from_quat read; direct field copies).
+//
+// 3. COMPOSITION LAWS (suite 3). basis_mul(a, b) applies a to b's columns
+//    (transform.blood:42-48), so basis_xform(basis_mul(a, b), v) must equal
+//    basis_xform(a, basis_xform(b, v)) within measured summation-order
+//    residual (TFP_EPS_COMP). transform_mul is associative on seeded triples:
+//    (a*b)*c == a*(b*c) element-wise (basis AND origin) and pointwise.
+//    IDENTITY NEUTRALITY IS EXACT (measured, not assumed): transform_mul(t,
+//    identity) and transform_mul(identity, t) reproduce t with == on every
+//    component - the identity basis's 1/0 entries make every product term
+//    either x*1 = x or x*0 = +-0, and +-0 + x == x for the seeded finite
+//    values. Suite 3 pins exact ==; if a future kernel edit introduces
+//    tolerance here this lane fails loudly.
+//    transform_xform_dir ignores translation: dir(t, d) == point(t, p+d) -
+//    point(t, p) within TFP_EPS_COMP (different addition order).
+//
+// 4. INVERSE LAWS + THE DEGENERATE CONTRACT (suite 4). transform_inverse
+//    (transform.blood:88-91) is transpose-based: ib = basis_transpose(b),
+//    origin' = -(ib * origin). For ORTHONORMAL bases (unit quaternion images
+//    AND hand-built mirrors) transpose IS the inverse regardless of
+//    determinant sign, so t * inverse(t) == identity and inverse(t) * t ==
+//    identity pointwise within TFP_EPS_INV, and b^T * b == identity within
+//    TFP_EPS_INV. NOTE ON "NEGATIVE SCALE": Transform3D has NO scale field
+//    (transform.blood:14-17, basis + origin only), so negative-determinant
+//    orthonormal bases are expressible ONLY hand-built; suite 4 builds them
+//    by negating a quaternion basis's z column (det = -1, still orthonormal)
+//    and pins the same inverse laws there.
+//    DEGENERATE/SINGULAR INPUT - OBSERVED CONTRACT (read off transform.blood:
+//    88-91 FIRST, pinned loudly, not guessed): transform_inverse performs NO
+//    division and NO singularity check anywhere (basis_transpose is pure
+//    field permutation, :51-57; v3_scale is pure multiplication). It therefore
+//    NEVER traps on a singular basis - it returns the transpose-based
+//    "inverse", which simply fails to invert:
+//    (a) zero basis + nonzero origin: inverse basis is all zeros (EXACT),
+//        inverse origin is -0.0 (compares == 0.0 under IEEE f32), and
+//        t * inverse(t) has a ZERO basis and origin == t.origin (NOT
+//        identity). Suite 4 pins all of it element-wise, including the loud
+//        NEGATIVE assertion that the composition is NOT the identity.
+//    (b) partially degenerate basis (zero x column, det = 0): composition
+//        again fails to be the identity (loud negative assert).
+//    (c) zero quaternion: quat_normalize returns quat_identity() for
+//        length < 1e-8 (quaternion.blood:44), so basis_from_quat of the zero
+//        quaternion is EXACTLY the identity basis - a silent normalization,
+//        never a trap. Pinned exact ==.
+//    Tests completing at all IS the no-trap evidence (no try/catch needed:
+//    any trap fails the test loudly).
+//
+// 5. MAT4 BRIDGE (suite 5). transform_to_mat4 (transform.blood:93-102)
+//    follows the documented column-major layout (math3d.blood:8-11:
+//    element(row r, col c) = m[c*4 + r]): column j holds the image of axis j,
+//    the last column holds the origin, and the last row is (0, 0, 0, 1). All
+//    of these are direct field copies, so suite 5 pins them EXACT ==. The
+//    consumer path mat4_xform_affine (math3d.blood:192-198 - the same helper
+//    mesh3d.blood:164 and shadow_cascade.blood:246 use) must agree with
+//    transform_xform_point within TFP_EPS_BRIDGE, and against the INDEPENDENT
+//    quaternion-module oracle quat_rotate(q, p) + pos within TFP_EPS_ROT.
+//
+// 6. NON-VACUITY (suite 6): regenerated corpora prove the batches actually
+//    exercised near-identity rotations (basis within TFP_EPS_NEARID of
+//    identity), far-from-identity rotations (near-180-degree class is NOT
+//    near identity), w < 0 hemisphere quaternions, negative-determinant
+//    mirrored bases, the degenerate non-inversion observation, and that the
+//    composition / inverse / mat4 lanes each ran on every seed. Loud asserts.
+//
+// Seed derivation: tfp_seed(s) = 87000 + s * 104729 (round-87 base, R85/R86
+// pattern); per-stream XOR constants below. Bounds: quaternion angles drawn
+// in [0, 360) degrees, positions integer in [-64, 64]^3 (exact f32), vector
+// components in [-1, 1] quantized to 1e-6 steps.
+// ============================================================================
+
+/// Component tolerance for unit-length / orthogonality / determinant checks
+/// on quaternion-derived bases. MEASURED (round-87 probe, 64 seeded quats
+/// across all four angle classes): max |len-1| = 2.38e-7, max |dot| =
+/// 2.94e-7, max |det-1| = 7.15e-7, max transpose-column residual = 5.96e-7;
+/// 2.0e-6 gives >= 2.8x margin over the worst lane. See header suite 1.
+const TFP_EPS_UNIT: f32 = 2.0e-6f32
+
+/// Tolerance for the cross-module bridge: hand-computed mat4 row-column
+/// products vs basis_xform, and mat4_xform_affine vs transform_xform_point.
+/// MEASURED: BOTH LANES ARE EXACTLY 0.0 (identical summation order over the
+/// same slots - the bridge is bit-exact by construction); 1e-6 is pure
+/// defensive headroom, far below any convention drift (which is O(1)).
+const TFP_EPS_BRIDGE: f32 = 1.0e-6f32
+
+/// Tolerance for the quat_rotate (vector formula) vs basis_xform (matrix
+/// formula) cross-check - two independent rotation implementations. Also
+/// covers the mat4-vs-quat_rotate oracle lane. MEASURED: 2.38e-7 and
+/// 3.81e-6 respectively; 1e-5 matches the example suite's bound
+/// (transform_tests.blood:14) and keeps >= 2.6x margin.
+const TFP_EPS_ROT: f32 = 1.0e-5f32
+
+/// Tolerance for composition lanes: nested basis_xform vs basis_mul,
+/// associativity, dir-vs-point-difference (summation-order residuals over
+/// positions up to 64). MEASURED (64 seeds): nesting 2.38e-7, associativity
+/// (element-wise AND pointwise) 1.53e-5, dir-vs-point 3.52e-6; 1.0e-4 gives
+/// >= 6.5x margin over the worst lane.
+const TFP_EPS_COMP: f32 = 1.0e-4f32
+
+/// Tolerance for inverse lanes: round-trips and transpose-inverse products
+/// over positions up to 64. MEASURED (64 seeds, rigid + mirrored): round-
+/// trip 9.66e-6, t*inverse(t) vs identity 3.05e-5, b^T*b vs identity
+/// 5.96e-7; 1.0e-4 gives >= 3.3x margin over the worst lane.
+const TFP_EPS_INV: f32 = 1.0e-4f32
+
+/// Guard tolerance for the non-vacuity near-identity classification: a
+/// quaternion of angle < 5 degrees must yield a basis within this of the
+/// identity basis. DERIVED BOUND (not guessed): each component of R - I is
+/// at most (1 - cos(theta)) + sin(theta), which at theta -> 5 deg is
+/// 0.0038 + 0.0872 = 0.091; 0.12 keeps >= 1.3x margin. (The first draft of
+/// this guard used 1e-3 and failed loudly on real 5-degree-class samples -
+/// the measurement discipline earning its keep.)
+const TFP_EPS_NEARID: f32 = 0.12f32
+
+/// Seed derivation for this arc's batches (round 87 base).
+fn tfp_seed(s: u64) -> u64 {
+    return 87000u64 + s * 104729u64
+}
+
+/// f32 closeness (absolute, symmetric). Never folded hashes anywhere.
+fn tfp_fclose(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    d < e && -d < e
+}
+
+/// Element-wise Vec3 closeness.
+fn tfp_vclose(a: Vec3, b: Vec3, e: f32) -> bool {
+    tfp_fclose(a.x, b.x, e) && tfp_fclose(a.y, b.y, e) && tfp_fclose(a.z, b.z, e)
+}
+
+/// Element-wise Basis closeness (all nine components).
+fn tfp_basis_close(a: Basis, b: Basis, e: f32) -> bool {
+    tfp_vclose(a.x, b.x, e) && tfp_vclose(a.y, b.y, e) && tfp_vclose(a.z, b.z, e)
+}
+
+/// Element-wise EXACT == over all nine Basis components (for the lanes whose
+/// observed contract is exactness - see header suites 2/3/4).
+fn tfp_basis_exact(a: Basis, b: Basis) -> bool {
+    a.x.x == b.x.x && a.x.y == b.x.y && a.x.z == b.x.z && a.y.x == b.y.x && a.y.y == b.y.y && a.y.z == b.y.z && a.z.x == b.z.x && a.z.y == b.z.y && a.z.z == b.z.z
+}
+
+/// Element-wise Transform3D closeness (basis AND origin).
+fn tfp_transform_close(a: Transform3D, b: Transform3D, e: f32) -> bool {
+    tfp_basis_close(a.basis, b.basis, e) && tfp_vclose(a.origin, b.origin, e)
+}
+
+/// Element-wise EXACT == over a whole Transform3D (identity-neutrality lane).
+fn tfp_transform_exact(a: Transform3D, b: Transform3D) -> bool {
+    tfp_basis_exact(a.basis, b.basis) && a.origin.x == b.origin.x && a.origin.y == b.origin.y && a.origin.z == b.origin.z
+}
+
+/// Seeded unit quaternion. cls selects the angle band: 0 near-identity
+/// [0, 5) degrees, 1 general [5, 175), 2 near-180 [175, 186), 3 w < 0
+/// hemisphere (186, 360) - w = cos(rad/2) is strictly negative there. Axis
+/// components are integers in [-2, 2] (zero-guarded to (1,0,0)); the result
+/// goes through the kernel's OWN quat_normalize (quaternion.blood:42-46), so
+/// unit length is the kernel's guarantee, not the test's assumption.
+fn tfp_quat(r: Rng, cls: u64) -> (Quat, Rng) {
+    let (ax, r1) = rng_below(r, 5u64)
+    let (ay, r2) = rng_below(r1, 5u64)
+    let (az, r3) = rng_below(r2, 5u64)
+    let axis = if ax == 0u64 && ay == 0u64 && az == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { v3((ax.to_i64() - 2i64).to_f32(), (ay.to_i64() - 2i64).to_f32(), (az.to_i64() - 2i64).to_f32()) }
+    let (deg, r4) = rng_below(r3, 360u64)
+    let d = if cls == 0u64 { deg % 5u64 } else if cls == 1u64 { 5u64 + deg % 170u64 } else if cls == 2u64 { 175u64 + deg % 11u64 } else { 186u64 + deg % 174u64 }
+    return (quat_normalize(quat_from_axis_angle(axis, d.to_f32() * 0.017453292f32)), r4)
+}
+
+/// Seeded vector with components in [-1, 1], quantized to 1e-6 steps via
+/// rng_below (the R71 low-bit-safe primitive; rng_f32's weak first-output
+/// mixing is avoided entirely).
+fn tfp_vec(r: Rng) -> (Vec3, Rng) {
+    let (a, r1) = rng_below(r, 2000001u64)
+    let (b, r2) = rng_below(r1, 2000001u64)
+    let (c, r3) = rng_below(r2, 2000001u64)
+    let v = v3(a.to_f32() / 1000000.0f32 - 1.0f32, b.to_f32() / 1000000.0f32 - 1.0f32, c.to_f32() / 1000000.0f32 - 1.0f32)
+    return (v, r3)
+}
+
+/// Seeded rigid transform: integer position in [-64, 64]^3 (exact f32) plus
+/// a seeded unit quaternion. Returns (transform, source quaternion, next rng).
+fn tfp_rigid(r: Rng) -> (Transform3D, Quat, Rng) {
+    let (a, r1) = rng_below(r, 129u64)
+    let (b, r2) = rng_below(r1, 129u64)
+    let (c, r3) = rng_below(r2, 129u64)
+    let (q, r4) = tfp_quat(r3, 1u64)
+    let pos = v3((a.to_i64() - 64i64).to_f32(), (b.to_i64() - 64i64).to_f32(), (c.to_i64() - 64i64).to_f32())
+    return (transform_from_trs(pos, q), q, r4)
+}
+
+/// Orthonormal basis with determinant -1: the input basis with its z column
+/// negated (a mirror). Transform3D has NO scale field (transform.blood:14-17),
+/// so negative-determinant orthonormal bases are only expressible hand-built.
+fn tfp_mirror_basis(b: Basis) -> Basis {
+    Basis { x: b.x, y: b.y, z: v3_scale(b.z, -1.0f32) }
+}
+
+/// Running maximum (for the measurement lane).
+fn tfp_max(cur: f32, v: f32) -> f32 {
+    if v > cur { v } else { cur }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1: orthonormality + properness. 24 seeds x 4 angle classes = 24
+// seeded unit quaternions spanning near-identity (< 5 deg), general
+// [5, 175), near-180 [175, 186) and the w < 0 hemisphere (186, 360) deg.
+// Every basis_from_quat image must have unit columns, mutually orthogonal
+// columns, determinant +1, and basis_xform must reproduce each column.
+
+test "transform prop: basis_from_quat yields orthonormal proper-rotation bases across seeded hemispheres and angle classes" {
+    let s = 0u64
+    while s < 24u64 {
+        let seed = tfp_seed(s)
+        let r = rng_new(seed ^ 0x72A0C9u64)
+        let cls = s % 4u64
+        let (q, _) = tfp_quat(r, cls)
+        let b = basis_from_quat(q)
+        // Unit-length columns (measured residual <= TFP_EPS_UNIT).
+        assert tfp_fclose(v3_len(b.x), 1.0f32, TFP_EPS_UNIT)
+        assert tfp_fclose(v3_len(b.y), 1.0f32, TFP_EPS_UNIT)
+        assert tfp_fclose(v3_len(b.z), 1.0f32, TFP_EPS_UNIT)
+        // Mutual orthogonality.
+        assert tfp_fclose(v3_dot(b.x, b.y), 0.0f32, TFP_EPS_UNIT)
+        assert tfp_fclose(v3_dot(b.y, b.z), 0.0f32, TFP_EPS_UNIT)
+        assert tfp_fclose(v3_dot(b.x, b.z), 0.0f32, TFP_EPS_UNIT)
+        // Proper rotation: determinant +1 (no quaternion yields a mirror).
+        assert tfp_fclose(basis_determinant(b), 1.0f32, TFP_EPS_UNIT)
+        // (i) Column interpretation, EXACT: basis_xform(b, e_j) == col_j.
+        // (The brief's "transform each column, get the column back" is false
+        // for general rotations - measured residual up to 2.0; see header.)
+        let ex = basis_xform(b, v3(1.0f32, 0.0f32, 0.0f32))
+        assert ex.x == b.x.x && ex.y == b.x.y && ex.z == b.x.z
+        let ey = basis_xform(b, v3(0.0f32, 1.0f32, 0.0f32))
+        assert ey.x == b.y.x && ey.y == b.y.y && ey.z == b.y.z
+        let ez = basis_xform(b, v3(0.0f32, 0.0f32, 1.0f32))
+        assert ez.x == b.z.x && ez.y == b.z.y && ez.z == b.z.z
+        // (ii) Orthonormality THROUGH the transform path: the transpose maps
+        // each column back to the matching standard basis vector.
+        let bt = basis_transpose(b)
+        let tx = basis_xform(bt, b.x)
+        assert tfp_vclose(tx, v3(1.0f32, 0.0f32, 0.0f32), TFP_EPS_UNIT)
+        let ty = basis_xform(bt, b.y)
+        assert tfp_vclose(ty, v3(0.0f32, 1.0f32, 0.0f32), TFP_EPS_UNIT)
+        let tz = basis_xform(bt, b.z)
+        assert tfp_vclose(tz, v3(0.0f32, 0.0f32, 1.0f32), TFP_EPS_UNIT)
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 2: cross-module convention consistency (THE R86 LESSON LANE). 24
+// seeds x 4 classes. basis_from_quat's columns are pinned EXACT == against
+// quat_to_mat4's slots (verbatim reads), against a hand-computed row-column
+// oracle over the raw mat4 elements, and against quat_rotate's independent
+// vector formula; transform_from_trs maps zero to pos exactly;
+// transform_to_mat4's rotation columns equal quat_to_mat4's exactly.
+
+test "transform prop: basis_from_quat, quat_to_mat4 and quat_rotate pin one rotation convention element-wise" {
+    let s = 0u64
+    while s < 24u64 {
+        let seed = tfp_seed(s)
+        let r = rng_new(seed ^ 0x1F3B5D7u64)
+        let cls = s % 4u64
+        let (q, r1) = tfp_quat(r, cls)
+        let b = basis_from_quat(q)
+        let m = quat_to_mat4(q)
+        // (a) EXACT ==: transform.blood:28-30 reads these slots verbatim;
+        // any convention drift between the two modules breaks this loudly.
+        assert b.x.x == m.m[0] && b.x.y == m.m[1] && b.x.z == m.m[2]
+        assert b.y.x == m.m[4] && b.y.y == m.m[5] && b.y.z == m.m[6]
+        assert b.z.x == m.m[8] && b.z.y == m.m[9] && b.z.z == m.m[10]
+        // (b) Independent oracle: hand-computed row-column dot products over
+        // the RAW mat4 elements vs the kernel's basis_xform.
+        let (v, r2) = tfp_vec(r1)
+        let hx = m.m[0] * v.x + m.m[4] * v.y + m.m[8] * v.z
+        let hy = m.m[1] * v.x + m.m[5] * v.y + m.m[9] * v.z
+        let hz = m.m[2] * v.x + m.m[6] * v.y + m.m[10] * v.z
+        let kx = basis_xform(b, v)
+        assert tfp_fclose(hx, kx.x, TFP_EPS_BRIDGE)
+        assert tfp_fclose(hy, kx.y, TFP_EPS_BRIDGE)
+        assert tfp_fclose(hz, kx.z, TFP_EPS_BRIDGE)
+        // (c) quat_rotate (vector formula) vs basis_xform (matrix formula).
+        let rq = quat_rotate(q, v)
+        assert tfp_fclose(rq.x, kx.x, TFP_EPS_ROT)
+        assert tfp_fclose(rq.y, kx.y, TFP_EPS_ROT)
+        assert tfp_fclose(rq.z, kx.z, TFP_EPS_ROT)
+        // (d) transform_from_trs maps the zero point to pos EXACTLY.
+        let (pa, r3) = rng_below(r2, 129u64)
+        let (pb, r4) = rng_below(r3, 129u64)
+        let (pc, r5) = rng_below(r4, 129u64)
+        let pos = v3((pa.to_i64() - 64i64).to_f32(), (pb.to_i64() - 64i64).to_f32(), (pc.to_i64() - 64i64).to_f32())
+        let t = transform_from_trs(pos, q)
+        let o = transform_xform_point(t, v3(0.0f32, 0.0f32, 0.0f32))
+        assert o.x == pos.x && o.y == pos.y && o.z == pos.z
+        // (e) transform_to_mat4 rotation columns == quat_to_mat4 columns
+        // EXACT (both descend from the same basis_from_quat read).
+        let tm = transform_to_mat4(t)
+        assert tm.m[0] == m.m[0] && tm.m[1] == m.m[1] && tm.m[2] == m.m[2]
+        assert tm.m[4] == m.m[4] && tm.m[5] == m.m[5] && tm.m[6] == m.m[6]
+        assert tm.m[8] == m.m[8] && tm.m[9] == m.m[9] && tm.m[10] == m.m[10]
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 3: composition laws. 16 seeds x 3 seeded rigid transforms + 2 seeded
+// vectors. Nested basis_xform vs basis_mul, transform_mul associativity
+// (element-wise AND pointwise), identity neutrality pinned EXACT == (the
+// measured contract - see header suite 3), and dir-ignores-translation.
+
+test "transform prop: composition laws - basis_mul nesting, associativity, exact identity neutrality, dir ignores translation" {
+    let s = 0u64
+    while s < 16u64 {
+        let seed = tfp_seed(s)
+        let r = rng_new(seed ^ 0x3C9E11u64)
+        let (ta, _, r1) = tfp_rigid(r)
+        let (tb, _, r2) = tfp_rigid(r1)
+        let (tc, _, r3) = tfp_rigid(r2)
+        let (v, r4) = tfp_vec(r3)
+        let (p, r5) = tfp_vec(r4)
+        // basis_mul(a, b) applied to v == a applied to (b applied to v).
+        let lhs = basis_xform(basis_mul(ta.basis, tb.basis), v)
+        let rhs = basis_xform(ta.basis, basis_xform(tb.basis, v))
+        assert tfp_vclose(lhs, rhs, TFP_EPS_COMP)
+        // transform_mul associativity: element-wise (basis AND origin) AND
+        // pointwise on a seeded vector.
+        let abc = transform_mul(transform_mul(ta, tb), tc)
+        let bac = transform_mul(ta, transform_mul(tb, tc))
+        assert tfp_transform_close(abc, bac, TFP_EPS_COMP)
+        let pl = transform_xform_point(abc, p)
+        let pr = transform_xform_point(bac, p)
+        assert tfp_vclose(pl, pr, TFP_EPS_COMP)
+        // Identity neutrality: MEASURED EXACT (header suite 3) - pinned as
+        // == on every component, no tolerance.
+        let id = transform_identity()
+        let ti = transform_mul(ta, id)
+        let it = transform_mul(id, ta)
+        assert tfp_transform_exact(ti, ta)
+        assert tfp_transform_exact(it, ta)
+        // transform_xform_dir ignores translation: dir(t, d) ==
+        // point(t, p+d) - point(t, p).
+        let d1 = transform_xform_dir(ta, v)
+        let d2 = v3_sub(transform_xform_point(ta, v3_add(p, v)), transform_xform_point(ta, p))
+        assert tfp_vclose(d1, d2, TFP_EPS_COMP)
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 4: inverse laws + the degenerate contract. Lanes A/B: 16 seeds,
+// alternating quaternion-derived (det +1) and mirrored (det -1) orthonormal
+// bases with seeded integer origins; round-trips both orders, t * inv ==
+// identity, b^T * b == identity. Lane C: the OBSERVED singular-input
+// contract (header suite 4): transform_inverse never traps (no division, no
+// guard - transform.blood:88-91), returns a finite transpose-based "inverse"
+// that visibly fails to invert; every observed value pinned element-wise,
+// including loud NEGATIVE asserts that the compositions are NOT identity.
+
+test "transform prop: inverse laws hold for orthonormal and mirrored bases; singular-input contract pinned loudly" {
+    // Lanes A/B: orthonormal (det +1) and mirrored (det -1) bases.
+    let s = 0u64
+    while s < 16u64 {
+        let seed = tfp_seed(s)
+        let r = rng_new(seed ^ 0x517C3Bu64)
+        let mirrored = s % 2u64 == 1u64
+        let (t0, q, r1) = tfp_rigid(r)
+        let b = if mirrored { tfp_mirror_basis(basis_from_quat(q)) } else { t0.basis }
+        let (oa, r2) = rng_below(r1, 129u64)
+        let (ob, r3) = rng_below(r2, 129u64)
+        let (oc, r4) = rng_below(r3, 129u64)
+        let pos = v3((oa.to_i64() - 64i64).to_f32(), (ob.to_i64() - 64i64).to_f32(), (oc.to_i64() - 64i64).to_f32())
+        let t = Transform3D { basis: b, origin: pos }
+        // Determinant matches the handedness of construction.
+        let want_det = if mirrored { -1.0f32 } else { 1.0f32 }
+        assert tfp_fclose(basis_determinant(b), want_det, TFP_EPS_UNIT)
+        let inv = transform_inverse(t)
+        let (pv, r5) = tfp_vec(r4)
+        // Round-trips in both orders, pointwise.
+        let back = transform_xform_point(inv, transform_xform_point(t, pv))
+        assert tfp_vclose(back, pv, TFP_EPS_INV)
+        let back2 = transform_xform_point(t, transform_xform_point(inv, pv))
+        assert tfp_vclose(back2, pv, TFP_EPS_INV)
+        // t * inverse(t) == identity (basis AND origin, element-wise).
+        let comp = transform_mul(t, inv)
+        assert tfp_transform_close(comp, transform_identity(), TFP_EPS_INV)
+        // The transpose IS the inverse of an orthonormal basis regardless of
+        // determinant sign: b^T * b == identity.
+        let tt = basis_mul(basis_transpose(b), b)
+        assert tfp_basis_close(tt, basis_identity(), TFP_EPS_INV)
+        s = s + 1u64
+    }
+    // Lane C(a): zero basis + nonzero origin. OBSERVED contract (read off
+    // transform.blood:88-91 FIRST): no division, no singularity check, no
+    // trap - the inverse is the transpose-based "inverse" that fails to
+    // invert. Pinned element-wise, including the loud negative assert.
+    let zb = Basis { x: v3(0.0f32, 0.0f32, 0.0f32), y: v3(0.0f32, 0.0f32, 0.0f32), z: v3(0.0f32, 0.0f32, 0.0f32) }
+    let zt = Transform3D { basis: zb, origin: v3(5.0f32, 6.0f32, 7.0f32) }
+    let zi = transform_inverse(zt)
+    // Inverse basis: transpose of zeros is zeros - EXACT.
+    assert zi.basis.x.x == 0.0f32 && zi.basis.x.y == 0.0f32 && zi.basis.x.z == 0.0f32
+    assert zi.basis.y.x == 0.0f32 && zi.basis.y.y == 0.0f32 && zi.basis.y.z == 0.0f32
+    assert zi.basis.z.x == 0.0f32 && zi.basis.z.y == 0.0f32 && zi.basis.z.z == 0.0f32
+    // Inverse origin: -(zeros) = -0.0, which compares == 0.0 under IEEE f32.
+    assert zi.origin.x == 0.0f32 && zi.origin.y == 0.0f32 && zi.origin.z == 0.0f32
+    // Composition: basis stays ZERO, origin stays t.origin - NOT identity.
+    let zc = transform_mul(zt, zi)
+    assert zc.basis.x.x == 0.0f32 && zc.basis.x.y == 0.0f32 && zc.basis.x.z == 0.0f32
+    assert zc.basis.y.x == 0.0f32 && zc.basis.y.y == 0.0f32 && zc.basis.y.z == 0.0f32
+    assert zc.basis.z.x == 0.0f32 && zc.basis.z.y == 0.0f32 && zc.basis.z.z == 0.0f32
+    assert zc.origin.x == 5.0f32 && zc.origin.y == 6.0f32 && zc.origin.z == 7.0f32
+    // LOUD negative assert: the singular composition is NOT the identity.
+    assert !tfp_transform_close(zc, transform_identity(), TFP_EPS_INV)
+    // Lane C(b): partially degenerate basis (zero x column, det = 0): the
+    // composition again fails to be the identity.
+    let pb = Basis { x: v3(0.0f32, 0.0f32, 0.0f32), y: v3(0.0f32, 1.0f32, 0.0f32), z: v3(0.0f32, 0.0f32, 1.0f32) }
+    let pt = Transform3D { basis: pb, origin: v3(-1.0f32, 2.0f32, -3.0f32) }
+    let pc = transform_mul(pt, transform_inverse(pt))
+    assert !tfp_transform_close(pc, transform_identity(), TFP_EPS_INV)
+    // Lane C(c): zero quaternion normalizes to identity SILENTLY
+    // (quaternion.blood:44, length < 1e-8 guard) - never a trap.
+    let zq = quat_normalize(Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 })
+    assert zq.x == 0.0f32 && zq.y == 0.0f32 && zq.z == 0.0f32 && zq.w == 1.0f32
+    let zb2 = basis_from_quat(zq)
+    assert tfp_basis_exact(zb2, basis_identity())
+}
+
+// ---------------------------------------------------------------------------
+// Suite 5: Mat4 bridge. 16 seeds x seeded rigid transforms. The documented
+// column-major layout (transform.blood:93-102 + math3d.blood:8-11) is pinned
+// EXACT == (direct field copies), the consumer path mat4_xform_affine (the
+// same helper mesh3d/shadow_cascade use) agrees with transform_xform_point,
+// and the independent quaternion-module oracle quat_rotate(q, p) + pos agrees
+// within TFP_EPS_ROT.
+
+test "transform prop: transform_to_mat4 layout is exact and agrees with mat4_xform_affine and quat_rotate oracles" {
+    let s = 0u64
+    while s < 16u64 {
+        let seed = tfp_seed(s)
+        let r = rng_new(seed ^ 0x66A1D3u64)
+        let (t, q, r1) = tfp_rigid(r)
+        let (p, _) = tfp_vec(r1)
+        let m = transform_to_mat4(t)
+        // Documented layout: last row (0, 0, 0, 1), last column = origin,
+        // column j = basis column j - all direct field copies, EXACT ==.
+        assert m.m[3] == 0.0f32 && m.m[7] == 0.0f32 && m.m[11] == 0.0f32 && m.m[15] == 1.0f32
+        assert m.m[12] == t.origin.x && m.m[13] == t.origin.y && m.m[14] == t.origin.z
+        assert m.m[0] == t.basis.x.x && m.m[1] == t.basis.x.y && m.m[2] == t.basis.x.z
+        assert m.m[4] == t.basis.y.x && m.m[5] == t.basis.y.y && m.m[6] == t.basis.y.z
+        assert m.m[8] == t.basis.z.x && m.m[9] == t.basis.z.y && m.m[10] == t.basis.z.z
+        // Rotation columns == quat_to_mat4 columns EXACT (convention bridge).
+        let qm = quat_to_mat4(q)
+        assert m.m[0] == qm.m[0] && m.m[1] == qm.m[1] && m.m[2] == qm.m[2]
+        assert m.m[4] == qm.m[4] && m.m[5] == qm.m[5] && m.m[6] == qm.m[6]
+        assert m.m[8] == qm.m[8] && m.m[9] == qm.m[9] && m.m[10] == qm.m[10]
+        // Consumer agreement: mat4_xform_affine == transform_xform_point.
+        let a1 = mat4_xform_affine(m, p)
+        let a2 = transform_xform_point(t, p)
+        assert tfp_vclose(a1, a2, TFP_EPS_BRIDGE)
+        // Independent oracle: quaternion module's vector rotation + pos.
+        let a3 = v3_add(quat_rotate(q, p), t.origin)
+        assert tfp_vclose(a1, a3, TFP_EPS_ROT)
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 6: non-vacuity batch guards. Regenerates the corpora and proves the
+// batches actually exercised: near-identity rotations (basis within
+// TFP_EPS_NEARID of identity), far-from-identity rotations (the near-180
+// class is NOT near identity), w < 0 hemisphere quaternions, negative-
+// determinant mirrored bases, the degenerate non-inversion observation, and
+// the composition / inverse / mat4 lanes on every seed. Loud asserts.
+
+test "transform prop: non-vacuity guards prove every lane and edge class was exercised" {
+    let near_id = 0u64
+    let far_id = 0u64
+    let neg_w = 0u64
+    let neg_det = 0u64
+    let degen_seen = 0u64
+    let comp_checks = 0u64
+    let inv_checks = 0u64
+    let mat4_checks = 0u64
+    let s = 0u64
+    while s < 24u64 {
+        let seed = tfp_seed(s)
+        let r = rng_new(seed ^ 0x72A0C9u64)
+        let cls = s % 4u64
+        let (q, r1) = tfp_quat(r, cls)
+        let b = basis_from_quat(q)
+        // Near-identity class: the basis MUST be near the identity basis.
+        if cls == 0u64 {
+            assert tfp_basis_close(b, basis_identity(), TFP_EPS_NEARID)
+            near_id = near_id + 1u64
+        }
+        // Near-180 class: the basis must be FAR from identity (the batch
+        // genuinely contains large rotations, not degenerate ones).
+        if cls == 2u64 {
+            assert !tfp_basis_close(b, basis_identity(), 0.01f32)
+            far_id = far_id + 1u64
+        }
+        // w < 0 hemisphere: the quaternion's w is strictly negative.
+        if cls == 3u64 {
+            assert q.w < 0.0f32
+            neg_w = neg_w + 1u64
+        }
+        // Negative-determinant mirrored bases exist and invert by transpose.
+        let mb = tfp_mirror_basis(b)
+        if basis_determinant(mb) < 0.0f32 {
+            neg_det = neg_det + 1u64
+            let mt = Transform3D { basis: mb, origin: v3(1.0f32, 2.0f32, 3.0f32) }
+            let mi = transform_inverse(mt)
+            let mp = v3(0.25f32, -0.5f32, 0.75f32)
+            let mback = transform_xform_point(mi, transform_xform_point(mt, mp))
+            assert tfp_vclose(mback, mp, TFP_EPS_INV)
+        }
+        // Composition lane exercised on this seed.
+        let (ta, _, r2) = tfp_rigid(r1)
+        let (tb, _, r3) = tfp_rigid(r2)
+        let cv = basis_xform(basis_mul(ta.basis, tb.basis), v3(0.3f32, -0.6f32, 0.9f32))
+        let cr = basis_xform(ta.basis, basis_xform(tb.basis, v3(0.3f32, -0.6f32, 0.9f32)))
+        assert tfp_vclose(cv, cr, TFP_EPS_COMP)
+        comp_checks = comp_checks + 1u64
+        // Inverse lane exercised on this seed.
+        let iv = transform_inverse(ta)
+        let ip = v3(-0.4f32, 0.8f32, -0.2f32)
+        let iback = transform_xform_point(iv, transform_xform_point(ta, ip))
+        assert tfp_vclose(iback, ip, TFP_EPS_INV)
+        inv_checks = inv_checks + 1u64
+        // Mat4 lane exercised on this seed.
+        let mm = transform_to_mat4(ta)
+        let ma = mat4_xform_affine(mm, ip)
+        let mb2 = transform_xform_point(ta, ip)
+        assert tfp_vclose(ma, mb2, TFP_EPS_BRIDGE)
+        mat4_checks = mat4_checks + 1u64
+        // Degenerate observation reproduced on this seed (loud negative).
+        let zbt = Transform3D { basis: Basis { x: v3(0.0f32, 0.0f32, 0.0f32), y: v3(0.0f32, 0.0f32, 0.0f32), z: v3(0.0f32, 0.0f32, 0.0f32) }, origin: v3(1.0f32, 0.0f32, -1.0f32) }
+        let zbc = transform_mul(zbt, transform_inverse(zbt))
+        assert !tfp_transform_close(zbc, transform_identity(), TFP_EPS_INV)
+        degen_seen = degen_seen + 1u64
+        s = s + 1u64
+    }
+    // 24 seeds / 4 classes = 6 per class, deterministically.
+    assert near_id == 6u64
+    assert far_id == 6u64
+    assert neg_w == 6u64
+    assert neg_det == 24u64
+    assert degen_seen == 24u64
+    assert comp_checks == 24u64
+    assert inv_checks == 24u64
+    assert mat4_checks == 24u64
+}
+

@@ -1,0 +1,924 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property-based tests for the signal bus (campaign-4 round 87):
+// runtime/signal_bus.blood - the deterministic fixed-capacity FIFO event
+// queue (SIG_MAX_EVENTS = 256, signal_bus.blood:9) behind the engine's
+// observer backbone: emitters append typed SignalEvents, systems drain them
+// in order. Extends the single example test in signal_bus_tests.blood with
+// seeded fuzzing over the spaces it cannot enumerate by hand: long emit
+// sequences spanning the capacity boundary, peek stability/ordering, the
+// refusal contract, clear/recover cycles, emit-return prediction, double-run
+// replay identity and interleaved op streams against an independent shadow
+// list oracle. Follows the R64/R70/R71/R72/R77/R79/R85 impl-fuzz precedent:
+// seeded deterministic iteration via the engine xorshift RNG (rng_below for
+// seed-derived integers, per the R71 low-bit finding), element-wise
+// assertions (never folded hashes for equality), fail-closed loud asserts,
+// non-vacuity guards per batch.
+//
+// OBSERVED CAPACITY CONTRACT (suite 3, pinned loudly): signal_emit REFUSES
+// when the queue is full - `if bus.n >= SIG_MAX_EVENTS { return false }`
+// (signal_bus.blood:30) runs BEFORE any mutation. There is NO overwrite of
+// the oldest event and NO queue growth: the 257th emit is a pure no-op
+// returning false and the bus is element-wise unchanged. One pop frees
+// exactly one slot (the refusal is state-based, not once-per-bus).
+//
+// OBSERVED PEEK CONTRACT (suite 2, pinned loudly - NOTE the deviation from
+// the arc brief's "head peek" assumption): signal_peek is NOT a head peek.
+// It is a NON-CONSUMING SEARCH for the FIRST event whose id matches the
+// argument (signal_bus.blood:54-61, forward scan with early return); it
+// returns .None when no queued event carries the id (including the empty
+// bus). The suites pin: repeated peeks stable, peek leaves count untouched,
+// peek(id) == first queued match (first-match-not-last), miss -> .None, and
+// pop-then-peek advancing to the next match.
+//
+// OBSERVED RETURN SEMANTICS (suite 5): signal_emit returns true exactly when
+// the event was appended (pre-state count < SIG_MAX_EVENTS) and false on
+// refusal (signal_bus.blood:29-34); signal_pop returns .Some(oldest) or
+// .None when empty (signal_bus.blood:41-51); signal_clear returns the reset
+// bus (signal_bus.blood:63-66).
+//
+// SHADOW LIST ORACLE (suite 6): an independent Vec<SignalEvent> lane modelling
+// the documented queue semantics with deliberately different code shapes
+// (kept-list rebuild for pop vs the kernel's in-place shift, forward scan for
+// peek, fresh-vec clear vs the kernel's n = 0). Seeded emit/pop/peek/clear
+// interleavings run BOTH lanes step-for-step; after every step the real bus's
+// live region must be element-wise identical to the shadow AND every return
+// value must match the shadow's prediction. Double-run replay identity
+// (phase A) runs the same seeded stream twice over two fresh buses and pins
+// element-wise bus identity after every step.
+//
+// Value lanes are exact in f32 (integers up to +/-2^24, multiples of 0.125,
+// exact zeros; NaN-free by construction), so every comparison is exact ==
+// with no hidden tolerance. Ids include edge values (0, 1, SIG_MAX_EVENTS,
+// u64 max) plus a wide seeded pool.
+// ============================================================================
+
+/// Seed derivation for this arc's batches (round 87 base).
+fn sgf_seed(s: u64) -> u64 {
+    return 87000u64 + s * 104729u64
+}
+
+/// Seeded integer-valued f32 in [-64, 64] (exact in f32; rng_below per R71).
+fn sgf_small(r: Rng) -> (f32, Rng) {
+    let (v, r2) = rng_below(r, 129u64)
+    return ((v.to_i64() - 64i64).to_f32(), r2)
+}
+
+/// Seeded integer-valued f32 in [-16777216, 16777216]: every such integer is
+/// exact in f32 (large-magnitude lane, NaN-free).
+fn sgf_big(r: Rng) -> (f32, Rng) {
+    let (v, r2) = rng_below(r, 33554433u64)
+    return ((v.to_i64() - 16777216i64).to_f32(), r2)
+}
+
+/// Seeded multiple of 0.125 in [-1024, 1024) (exact in f32; fractional lane).
+fn sgf_frac(r: Rng) -> (f32, Rng) {
+    let (v, r2) = rng_below(r, 16385u64)
+    return (v.to_f32() * 0.125f32 - 1024.0f32, r2)
+}
+
+/// Mixed payload value: exact zero / small / big / frac by seeded roll.
+fn sgf_val(r: Rng) -> (f32, Rng) {
+    let (roll, r1) = rng_below(r, 4u64)
+    if roll == 0u64 { return (0.0f32, r1) }
+    if roll == 1u64 { return sgf_small(r1) }
+    if roll == 2u64 { return sgf_big(r1) }
+    return sgf_frac(r1)
+}
+
+/// Seeded event id: edge ids (0, 1, SIG_MAX_EVENTS, u64 max) plus a wide pool.
+fn sgf_id(r: Rng) -> (u64, Rng) {
+    let (roll, r1) = rng_below(r, 5u64)
+    if roll == 0u64 { return (0u64, r1) }
+    if roll == 1u64 { return (1u64, r1) }
+    if roll == 2u64 { return (SIG_MAX_EVENTS, r1) }
+    if roll == 3u64 { return (18446744073709551615u64, r1) }
+    let (v, r2) = rng_below(r1, 1000u64)
+    return (v, r2)
+}
+
+/// Element-wise SignalEvent identity: id + all three floats, exact ==.
+fn sgf_ev_eq(a: SignalEvent, b: SignalEvent) -> bool {
+    if a.id != b.id { return false }
+    if a.a != b.a || a.b != b.b || a.c != b.c { return false }
+    return true
+}
+
+/// Copy of the bus's LIVE region [0, n) into a Vec (snapshot for no-op pins).
+fn sgf_snapshot(bus: SignalBus) -> Vec<SignalEvent> {
+    let out = Vec.new<SignalEvent>()
+    let i = 0u64
+    while i < signal_count(bus) {
+        out.push(bus.ev[i])
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Element-wise bus identity over the live region: equal counts AND equal
+/// events at every index < n. Stale slots beyond n are out of contract.
+fn sgf_bus_same(a: SignalBus, b: SignalBus) -> bool {
+    if signal_count(a) != signal_count(b) { return false }
+    let i = 0u64
+    while i < signal_count(a) {
+        if !sgf_ev_eq(a.ev[i], b.ev[i]) { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Real bus vs shadow Vec: count match + element-wise live-region identity.
+fn sgf_shadow_eq(bus: SignalBus, sh: Vec<SignalEvent>) -> bool {
+    if signal_count(bus) != sh.len() { return false }
+    let i = 0u64
+    while i < sh.len() {
+        if !sgf_ev_eq(bus.ev[i], sh[i]) { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Loud fail-closed agreement pin for two Option<SignalEvent> results: both
+/// None, or both Some with element-wise identical payloads.
+fn sgf_opt_agree(a: Option<SignalEvent>, b: Option<SignalEvent>) {
+    if a is .Some(x) {
+        if b is .Some(y) {
+            assert sgf_ev_eq(x, y)
+        } else {
+            assert false
+        }
+    } else {
+        if b is .Some(_) { assert false }
+    }
+}
+
+// ------------------------------------------------------- shadow oracle ----
+
+/// Independent model of signal_emit: refuse at capacity, else append.
+fn sgf_sh_emit(mut sh: Vec<SignalEvent>, ev: SignalEvent) -> bool {
+    if sh.len() >= SIG_MAX_EVENTS { return false }
+    sh.push(ev)
+    return true
+}
+
+/// Independent model of signal_pop: remove index 0 via a kept-list rebuild
+/// (a different code shape from the kernel's in-place shift).
+fn sgf_sh_pop(mut sh: Vec<SignalEvent>) -> Option<SignalEvent> {
+    if sh.len() == 0u64 { return .None }
+    let first = sh[0]
+    let kept = Vec.new<SignalEvent>()
+    let i = 1u64
+    while i < sh.len() {
+        kept.push(sh[i])
+        i = i + 1u64
+    }
+    sh = kept
+    return .Some(first)
+}
+
+/// Independent model of signal_peek: forward scan for the first id match.
+fn sgf_sh_peek(sh: Vec<SignalEvent>, id: u64) -> Option<SignalEvent> {
+    let i = 0u64
+    while i < sh.len() {
+        if sh[i].id == id { return .Some(sh[i]) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Independent model of signal_clear: a fresh empty vec (the kernel zeroes n).
+fn sgf_sh_clear() -> Vec<SignalEvent> {
+    return Vec.new<SignalEvent>()
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1: FIFO fidelity. Six seeds x three length classes (below / at /
+// above SIG_MAX_EVENTS) = 18 seeded emit sequences with mixed payload lanes
+// (edge ids, negatives, zeros, large magnitudes, exact fractions): every
+// accepted event drains back element-wise in EXACT emission order (id + all
+// three floats, exact ==), count decrements consistently after every pop,
+// and the tail pop is .None. Above-capacity sequences pin the refusal count.
+
+test "signal bus prop: FIFO fidelity - seeded emit sequences drain in exact emission order across below/at/above capacity classes" {
+    let s = 0u64
+    while s < 6u64 {
+        let seed = sgf_seed(s)
+        let cls = s % 3u64
+        // Class 0: below capacity (1..255 attempts). Class 1: exactly at
+        // capacity. Class 2: above capacity (257..300 attempts; the excess is
+        // refused per the observed contract).
+        let attempts = if cls == 0u64 { 1u64 + seed % 255u64 } else if cls == 1u64 { SIG_MAX_EVENTS } else { 257u64 + seed % 44u64 }
+        let bus = signal_bus_new()
+        let r = rng_new(seed ^ 0x9E3779B9u64)
+        let want = Vec.new<SignalEvent>()
+        let accepted = 0u64
+        let refused = 0u64
+        let a = 0u64
+        while a < attempts {
+            let pre = signal_count(bus)
+            let (id, r1) = sgf_id(r)
+            let (va, r2) = sgf_val(r1)
+            let (vb, r3) = sgf_val(r2)
+            let (vc, r4) = sgf_val(r3)
+            r = r4
+            let ok = signal_emit(mut bus, id, va, vb, vc)
+            // Return value predicted from the pre-state count ALONE.
+            assert ok == (pre < SIG_MAX_EVENTS)
+            if ok {
+                want.push(SignalEvent { id: id, a: va, b: vb, c: vc })
+                accepted = accepted + 1u64
+                assert signal_count(bus) == accepted
+            } else {
+                refused = refused + 1u64
+                assert signal_count(bus) == pre
+            }
+            a = a + 1u64
+        }
+        assert accepted == want.len()
+        assert signal_count(bus) == want.len()
+        if attempts > SIG_MAX_EVENTS {
+            assert refused == attempts - SIG_MAX_EVENTS
+            assert accepted == SIG_MAX_EVENTS
+        } else {
+            assert refused == 0u64
+            assert accepted == attempts
+        }
+        // Drain: element-wise exact emission order, count decrements each pop.
+        let i = 0u64
+        while i < want.len() {
+            let p = signal_pop(mut bus)
+            if p is .Some(e) {
+                assert sgf_ev_eq(e, want[i])
+            } else {
+                assert false
+            }
+            assert signal_count(bus) == want.len() - i - 1u64
+            i = i + 1u64
+        }
+        assert signal_pop(mut bus) is .None
+        assert signal_count(bus) == 0u64
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 2: peek contract (OBSERVED: non-consuming first-match-by-id search,
+// NOT a head peek - see header). Empty-bus fail-closed shapes pinned loudly
+// first; then a forced first-match-not-last drill (two events share an id;
+// peek must return the EARLIER payload, and pop-then-peek must advance to the
+// LATER one); then seeded buses over a small id pool (repeats guaranteed):
+// repeated peeks stable, count untouched by peeks, absent-id misses -> .None,
+// and a full drain still in exact emission order (peeks disturbed nothing).
+
+test "signal bus prop: peek contract - non-consuming first-match-by-id search with stable repeats, miss shapes and first-match-not-last pinned" {
+    // Empty-bus fail-closed shapes, pinned loudly FIRST.
+    let e = signal_bus_new()
+    assert signal_count(e) == 0u64
+    assert signal_peek(e, 0u64) is .None
+    assert signal_peek(e, 18446744073709551615u64) is .None
+    assert signal_pop(mut e) is .None
+    // Forced first-match-not-last drill.
+    let b = signal_bus_new()
+    assert signal_emit(mut b, 5u64, 1.0f32, 2.0f32, 3.0f32)
+    assert signal_emit(mut b, 6u64, 4.0f32, 5.0f32, 6.0f32)
+    assert signal_emit(mut b, 5u64, 7.0f32, 8.0f32, 9.0f32)
+    let p1 = signal_peek(b, 5u64)
+    if p1 is .Some(f) {
+        assert f.id == 5u64 && f.a == 1.0f32 && f.b == 2.0f32 && f.c == 3.0f32
+    } else {
+        assert false
+    }
+    // Repeated peeks stable; peek consumed NOTHING.
+    let p2 = signal_peek(b, 5u64)
+    sgf_opt_agree(p1, p2)
+    assert signal_count(b) == 3u64
+    // Absent-id miss shape.
+    assert signal_peek(b, 8u64) is .None
+    // Peek-then-pop: the first pop yields exactly the peeked event.
+    let q = signal_pop(mut b)
+    if q is .Some(g) {
+        if p1 is .Some(f) {
+            assert sgf_ev_eq(g, f)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // Pop-then-peek advances: peek(5) now returns the SECOND 5-event, which
+    // differs element-wise from the original peeked event.
+    let p3 = signal_peek(b, 5u64)
+    if p3 is .Some(h) {
+        assert h.id == 5u64 && h.a == 7.0f32 && h.b == 8.0f32 && h.c == 9.0f32
+    } else {
+        assert false
+    }
+    if p1 is .Some(f) {
+        if p3 is .Some(h2) {
+            assert !sgf_ev_eq(f, h2)
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    // Drain the rest in FIFO order (6 before the second 5).
+    let r1 = signal_pop(mut b)
+    if r1 is .Some(x) { assert x.id == 6u64 } else { assert false }
+    let r2 = signal_pop(mut b)
+    if r2 is .Some(x) { assert x.id == 5u64 && x.a == 7.0f32 } else { assert false }
+    assert signal_pop(mut b) is .None
+    // Seeded lanes over a small id pool (repeats guaranteed).
+    let s = 0u64
+    while s < 5u64 {
+        let seed = sgf_seed(s + 10u64)
+        let bus = signal_bus_new()
+        let r = rng_new(seed ^ 0x2545F491u64)
+        let n = 4u64 + seed % 12u64
+        let want = Vec.new<SignalEvent>()
+        let i = 0u64
+        while i < n {
+            let (idi, r1) = rng_below(r, 3u64)
+            let (va, r2) = sgf_small(r1)
+            let (vb, r3) = sgf_small(r2)
+            let (vc, r4) = sgf_small(r3)
+            r = r4
+            let id = 3u64 + idi * 2u64 // pool {3, 5, 7}
+            assert signal_emit(mut bus, id, va, vb, vc)
+            want.push(SignalEvent { id: id, a: va, b: vb, c: vc })
+            i = i + 1u64
+        }
+        // An id guaranteed absent (the pool is {3,5,7}; scan 0..9 for a gap).
+        let absent = 0u64
+        let found_absent = false
+        let c = 0u64
+        while c < 10u64 && !found_absent {
+            let present = false
+            let w = 0u64
+            while w < want.len() {
+                if want[w].id == c { present = true }
+                w = w + 1u64
+            }
+            if !present { absent = c; found_absent = true }
+            c = c + 1u64
+        }
+        assert found_absent
+        assert signal_peek(bus, absent) is .None
+        // Every pool id: repeated peeks stable, count untouched, and the
+        // peeked event equals the FIRST queued match (or .None if absent).
+        let pid = 0u64
+        while pid < 3u64 {
+            let id = 3u64 + pid * 2u64
+            let k1 = signal_peek(bus, id)
+            let k2 = signal_peek(bus, id)
+            sgf_opt_agree(k1, k2)
+            let want_idx = -1i64
+            let w = 0u64
+            while w < want.len() {
+                if want[w].id == id { want_idx = w.to_i64(); break }
+                w = w + 1u64
+            }
+            if want_idx >= 0i64 {
+                if k1 is .Some(got) {
+                    assert sgf_ev_eq(got, want[want_idx.to_u64()])
+                } else {
+                    assert false
+                }
+            } else {
+                if k1 is .Some(_) { assert false }
+            }
+            pid = pid + 1u64
+        }
+        assert signal_count(bus) == n
+        // Full drain still in exact emission order (peeks disturbed nothing).
+        let d = 0u64
+        while d < want.len() {
+            let pp = signal_pop(mut bus)
+            if pp is .Some(got) {
+                assert sgf_ev_eq(got, want[d])
+            } else {
+                assert false
+            }
+            d = d + 1u64
+        }
+        assert signal_pop(mut bus) is .None
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 3: capacity contract. OBSERVED (signal_bus.blood:30): emit REFUSES
+// at SIG_MAX_EVENTS - false BEFORE any mutation, no overwrite of the oldest
+// event, no growth. Pins: the 255th/256th accepts with exact count tracking,
+// the 257th as a pure no-op (element-wise snapshot unchanged, refused payload
+// absent from the live region), recovery after exactly one pop (state-based,
+// not once-per-bus), then seeded emit/pop interleavings (70/30) predicting
+// every return from the pre-state count, followed by a per-seed
+// deterministic fill-to-capacity + refusal drill.
+
+test "signal bus prop: capacity contract - hard refusal at SIG_MAX_EVENTS with zero side effects, no eviction, recovery after one pop" {
+    // Main drill: boundary at exactly capacity.
+    let bus = signal_bus_new()
+    let i = 0u64
+    while i < SIG_MAX_EVENTS {
+        assert signal_emit(mut bus, i, i.to_f32(), 0.0f32, 0.0f32)
+        assert signal_count(bus) == i + 1u64
+        i = i + 1u64
+    }
+    assert signal_count(bus) == SIG_MAX_EVENTS
+    let snap = sgf_snapshot(bus)
+    // OBSERVED CONTRACT (signal_bus.blood:30): the 257th emit REFUSES - false
+    // before any mutation. No overwrite of the oldest event, no queue growth:
+    // the bus is element-wise unchanged and the refused payload appears
+    // nowhere in the live region.
+    assert !signal_emit(mut bus, 999u64, 1.0f32, 2.0f32, 3.0f32)
+    assert signal_count(bus) == SIG_MAX_EVENTS
+    assert sgf_shadow_eq(bus, snap)
+    let found = false
+    let j = 0u64
+    while j < signal_count(bus) {
+        if bus.ev[j].id == 999u64 { found = true }
+        j = j + 1u64
+    }
+    assert !found
+    // One pop frees exactly one slot: the next emit is accepted again (the
+    // refusal is state-based, not once-per-bus), then full again -> refuse.
+    let p = signal_pop(mut bus)
+    if p is .Some(ev) {
+        assert ev.id == 0u64
+    } else {
+        assert false
+    }
+    assert signal_count(bus) == SIG_MAX_EVENTS - 1u64
+    assert signal_emit(mut bus, 999u64, 1.0f32, 2.0f32, 3.0f32)
+    assert signal_count(bus) == SIG_MAX_EVENTS
+    assert !signal_emit(mut bus, 1000u64, 0.0f32, 0.0f32, 0.0f32)
+    assert signal_count(bus) == SIG_MAX_EVENTS
+    // Seeded interleavings: every emit return predicted from the pre-count.
+    let s = 0u64
+    let refusal_seeds = 0u64
+    while s < 4u64 {
+        let seed = sgf_seed(s + 100u64)
+        let sb = signal_bus_new()
+        let r = rng_new(seed ^ 0x51ED2703u64)
+        let steps = 900u64 + seed % 100u64
+        let refusals = 0u64
+        let t = 0u64
+        while t < steps {
+            let (roll, r1) = rng_below(r, 10u64)
+            r = r1
+            let pre = signal_count(sb)
+            if roll < 7u64 {
+                let (id, r2) = sgf_id(r1)
+                let (va, r3) = sgf_val(r2)
+                let (vb, r4) = sgf_val(r3)
+                let (vc, r5) = sgf_val(r4)
+                r = r5
+                let ok = signal_emit(mut sb, id, va, vb, vc)
+                assert ok == (pre < SIG_MAX_EVENTS)
+                if ok {
+                    assert signal_count(sb) == pre + 1u64
+                } else {
+                    refusals = refusals + 1u64
+                    assert signal_count(sb) == pre
+                }
+            } else {
+                let pp = signal_pop(mut sb)
+                if pp is .Some(ev) {
+                    assert pre > 0u64
+                    assert signal_count(sb) == pre - 1u64
+                } else {
+                    assert pre == 0u64
+                }
+            }
+            t = t + 1u64
+        }
+        if refusals >= 1u64 { refusal_seeds = refusal_seeds + 1u64 }
+        // Per-seed deterministic drill: drain, fill to capacity, refuse once.
+        while signal_count(sb) > 0u64 {
+            let dp = signal_pop(mut sb)
+            if dp is .None { assert false }
+        }
+        let f = 0u64
+        while f < SIG_MAX_EVENTS {
+            assert signal_emit(mut sb, f, 0.0f32, 0.0f32, 0.0f32)
+            f = f + 1u64
+        }
+        assert !signal_emit(mut sb, 777u64, 0.0f32, 0.0f32, 0.0f32)
+        assert signal_count(sb) == SIG_MAX_EVENTS
+        s = s + 1u64
+    }
+    // Non-vacuity: the seeded lane actually hit the refusal path somewhere.
+    assert refusal_seeds >= 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Suite 4: clear/reset. Empty-bus shapes pinned loudly first (count 0, pop
+// .None, peek .None); clear-on-empty stays empty; fill -> clear resets to the
+// empty shapes; re-emit after clear builds a FRESH FIFO draining in exact
+// order; seeded mid-stream clear cycles (including double clears) across
+// seeds.
+
+test "signal bus prop: clear reset - empty shapes pinned, mid-stream clear and re-emit produce a fresh FIFO in order" {
+    // Empty-bus shapes, pinned loudly FIRST.
+    let e = signal_bus_new()
+    assert signal_count(e) == 0u64
+    assert signal_pop(mut e) is .None
+    assert signal_peek(e, 0u64) is .None
+    // Clear on empty: still empty, shapes hold.
+    let e2 = signal_clear(mut e)
+    assert signal_count(e2) == 0u64
+    assert signal_pop(mut e2) is .None
+    assert signal_peek(e2, 7u64) is .None
+    // Fill -> clear -> empty shapes.
+    let b = signal_bus_new()
+    assert signal_emit(mut b, 1u64, 1.0f32, 0.0f32, 0.0f32)
+    assert signal_emit(mut b, 2u64, 0.0f32, 2.0f32, 0.0f32)
+    assert signal_emit(mut b, 3u64, 0.0f32, 0.0f32, 3.0f32)
+    assert signal_count(b) == 3u64
+    let c = signal_clear(mut b)
+    assert signal_count(c) == 0u64
+    assert signal_pop(mut c) is .None
+    assert signal_peek(c, 1u64) is .None
+    assert signal_peek(c, 2u64) is .None
+    assert signal_peek(c, 3u64) is .None
+    // Re-emit after clear: a FRESH FIFO in exact order.
+    assert signal_emit(mut c, 9u64, -1.0f32, 0.0f32, 1.0f32)
+    assert signal_emit(mut c, 8u64, 0.0f32, -2.0f32, 2.0f32)
+    let q1 = signal_pop(mut c)
+    if q1 is .Some(x) { assert x.id == 9u64 && x.a == -1.0f32 && x.c == 1.0f32 } else { assert false }
+    let q2 = signal_pop(mut c)
+    if q2 is .Some(x) { assert x.id == 8u64 && x.b == -2.0f32 && x.c == 2.0f32 } else { assert false }
+    assert signal_pop(mut c) is .None
+    // Seeded mid-stream clear cycles.
+    let s = 0u64
+    while s < 4u64 {
+        let seed = sgf_seed(s + 200u64)
+        let bus = signal_bus_new()
+        let r = rng_new(seed ^ 0x6C078965u64)
+        // Phase 1: seeded fill, optional partial drain, then CLEAR.
+        let n1 = 5u64 + seed % 20u64
+        let i = 0u64
+        while i < n1 {
+            let (id, r1) = sgf_id(r)
+            let (va, r2) = sgf_val(r1)
+            let (vb, r3) = sgf_val(r2)
+            let (vc, r4) = sgf_val(r3)
+            r = r4
+            assert signal_emit(mut bus, id, va, vb, vc)
+            i = i + 1u64
+        }
+        let d = seed % 3u64
+        let di = 0u64
+        while di < d {
+            let pp = signal_pop(mut bus)
+            if pp is .None { assert false }
+            di = di + 1u64
+        }
+        let cleared = signal_clear(mut bus)
+        assert signal_count(cleared) == 0u64
+        assert signal_pop(mut cleared) is .None
+        assert signal_peek(cleared, 0u64) is .None
+        // Double clear stays empty (idempotent).
+        let cleared2 = signal_clear(mut cleared)
+        assert signal_count(cleared2) == 0u64
+        // Phase 2: re-emit a fresh set and drain it in exact order.
+        let n2 = 3u64 + seed % 15u64
+        let want = Vec.new<SignalEvent>()
+        let j = 0u64
+        while j < n2 {
+            let (id, r1) = sgf_id(r)
+            let (va, r2) = sgf_val(r1)
+            let (vb, r3) = sgf_val(r2)
+            let (vc, r4) = sgf_val(r3)
+            r = r4
+            assert signal_emit(mut cleared2, id, va, vb, vc)
+            want.push(SignalEvent { id: id, a: va, b: vb, c: vc })
+            j = j + 1u64
+        }
+        assert signal_count(cleared2) == n2
+        let w = 0u64
+        while w < n2 {
+            let pp = signal_pop(mut cleared2)
+            if pp is .Some(got) {
+                assert sgf_ev_eq(got, want[w])
+            } else {
+                assert false
+            }
+            w = w + 1u64
+        }
+        assert signal_pop(mut cleared2) is .None
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 5: emit return semantics. Pin the OBSERVED bool meaning (true exactly
+// when appended, false on refusal - signal_bus.blood:29-34) across the accept
+// path (fresh bus, post-clear bus), the refuse path (full bus), and a seeded
+// emit/pop stream where every return is predicted from the pre-state count
+// ALONE and the count moves by exactly +1 on accept, 0 on refuse.
+
+test "signal bus prop: emit return semantics - true on accept, false on refuse, predicted from the pre-state count alone" {
+    // Accept path on a fresh bus; the event lands at index n-before-increment.
+    let b = signal_bus_new()
+    assert signal_emit(mut b, 1u64, -3.5f32, 0.0f32, 12.25f32)
+    assert signal_count(b) == 1u64
+    let pk = signal_peek(b, 1u64)
+    if pk is .Some(ev) {
+        assert ev.a == -3.5f32 && ev.c == 12.25f32
+    } else {
+        assert false
+    }
+    // Refuse path at capacity: false, count frozen.
+    let f = signal_bus_new()
+    let i = 0u64
+    while i < SIG_MAX_EVENTS {
+        assert signal_emit(mut f, i, 0.0f32, 0.0f32, 0.0f32)
+        i = i + 1u64
+    }
+    assert !signal_emit(mut f, 42u64, 9.0f32, 9.0f32, 9.0f32)
+    assert signal_count(f) == SIG_MAX_EVENTS
+    // Post-clear accept: the SAME payload that was refused now lands.
+    let g = signal_clear(mut f)
+    assert signal_emit(mut g, 42u64, 9.0f32, 9.0f32, 9.0f32)
+    assert signal_count(g) == 1u64
+    let pk2 = signal_peek(g, 42u64)
+    if pk2 is .Some(ev) {
+        assert ev.a == 9.0f32 && ev.b == 9.0f32 && ev.c == 9.0f32
+    } else {
+        assert false
+    }
+    // Seeded emit/pop stream: bool predicted from the pre-state count alone.
+    let s = 0u64
+    while s < 4u64 {
+        let seed = sgf_seed(s + 300u64)
+        let bus = signal_bus_new()
+        let r = rng_new(seed ^ 0x1000193u64)
+        let steps = 120u64 + seed % 60u64
+        let t = 0u64
+        while t < steps {
+            let (roll, r1) = rng_below(r, 10u64)
+            r = r1
+            let pre = signal_count(bus)
+            if roll < 6u64 {
+                let (id, r2) = sgf_id(r1)
+                let (va, r3) = sgf_val(r2)
+                let (vb, r4) = sgf_val(r3)
+                let (vc, r5) = sgf_val(r4)
+                r = r5
+                let ok = signal_emit(mut bus, id, va, vb, vc)
+                assert ok == (pre < SIG_MAX_EVENTS)
+                if ok {
+                    assert signal_count(bus) == pre + 1u64
+                } else {
+                    assert signal_count(bus) == pre
+                }
+            } else {
+                let pp = signal_pop(mut bus)
+                if pp is .Some(ev) {
+                    assert pre > 0u64 && signal_count(bus) == pre - 1u64
+                } else {
+                    assert pre == 0u64
+                }
+            }
+            t = t + 1u64
+        }
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 6: determinism. Phase A: the same seeded emit/pop/peek stream run
+// TWICE over two fresh buses - element-wise bus identity after every step
+// (replay identity). Phase B: seeded emit/pop/peek/clear interleavings run
+// against an independent shadow Vec<SignalEvent> lane step-for-step: every
+// return value matches the shadow's prediction and the real bus's live region
+// stays element-wise identical to the shadow. Forced opening drills pin the
+// empty-pop, absent-peek and clear-non-empty paths deterministically.
+
+test "signal bus prop: determinism - double-run replay identity and a shadow list oracle step-for-step" {
+    let emit_ok_total = 0u64
+    let pop_some_total = 0u64
+    let pop_none_total = 0u64
+    let peek_hit_total = 0u64
+    let peek_miss_total = 0u64
+    let clear_ne_total = 0u64
+    let s = 0u64
+    while s < 5u64 {
+        let seed = sgf_seed(s + 400u64)
+        // Phase A: double-run identity over two fresh buses.
+        let b1 = signal_bus_new()
+        let b2 = signal_bus_new()
+        let ra = rng_new(seed ^ 0x2545F493u64)
+        let stepsA = 32u64 + seed % 32u64
+        let t = 0u64
+        while t < stepsA {
+            let (roll, r1) = rng_below(ra, 10u64)
+            ra = r1
+            if roll < 5u64 {
+                let (id, r2) = sgf_id(r1)
+                let (va, r3) = sgf_val(r2)
+                let (vb, r4) = sgf_val(r3)
+                let (vc, r5) = sgf_val(r4)
+                ra = r5
+                let o1 = signal_emit(mut b1, id, va, vb, vc)
+                let o2 = signal_emit(mut b2, id, va, vb, vc)
+                assert o1 == o2
+            } else if roll < 8u64 {
+                let p1 = signal_pop(mut b1)
+                let p2 = signal_pop(mut b2)
+                sgf_opt_agree(p1, p2)
+            } else {
+                let (idi, r2) = rng_below(ra, 4u64)
+                ra = r2
+                let k1 = signal_peek(b1, idi)
+                let k2 = signal_peek(b2, idi)
+                sgf_opt_agree(k1, k2)
+            }
+            // Replay identity: the two buses are element-wise identical.
+            assert sgf_bus_same(b1, b2)
+            t = t + 1u64
+        }
+        // Phase B: shadow oracle.
+        let bus = signal_bus_new()
+        let sh = Vec.new<SignalEvent>()
+        // Forced drills (deterministic): empty pop, absent peek, clear-non-empty.
+        let ep = signal_pop(mut bus)
+        let es = sgf_sh_pop(mut sh)
+        sgf_opt_agree(ep, es)
+        if ep is .None { pop_none_total = pop_none_total + 1u64 }
+        let mp = signal_peek(bus, 12345u64)
+        let ms = sgf_sh_peek(sh, 12345u64)
+        sgf_opt_agree(mp, ms)
+        if mp is .None { peek_miss_total = peek_miss_total + 1u64 }
+        assert signal_emit(mut bus, 11u64, 1.0f32, 2.0f32, 3.0f32)
+        assert sgf_sh_emit(mut sh, SignalEvent { id: 11u64, a: 1.0f32, b: 2.0f32, c: 3.0f32 })
+        emit_ok_total = emit_ok_total + 1u64
+        let cb = signal_clear(mut bus)
+        sh = sgf_sh_clear()
+        assert signal_count(cb) == 0u64 && sh.len() == 0u64
+        assert sgf_shadow_eq(cb, sh)
+        clear_ne_total = clear_ne_total + 1u64
+        // Seeded interleavings.
+        let rb = rng_new(seed ^ 0x8F574F9Du64)
+        let stepsB = 48u64 + seed % 48u64
+        let t2 = 0u64
+        while t2 < stepsB {
+            let (roll, r1) = rng_below(rb, 10u64)
+            rb = r1
+            if roll < 5u64 {
+                // emit
+                let (id, r2) = sgf_id(r1)
+                let (va, r3) = sgf_val(r2)
+                let (vb, r4) = sgf_val(r3)
+                let (vc, r5) = sgf_val(r4)
+                rb = r5
+                let ev = SignalEvent { id: id, a: va, b: vb, c: vc }
+                let rr = signal_emit(mut bus, id, va, vb, vc)
+                let sr = sgf_sh_emit(mut sh, ev)
+                assert rr == sr
+                if rr { emit_ok_total = emit_ok_total + 1u64 }
+            } else if roll < 7u64 {
+                // pop
+                let rr = signal_pop(mut bus)
+                let sr = sgf_sh_pop(mut sh)
+                sgf_opt_agree(rr, sr)
+                if rr is .Some(_) { pop_some_total = pop_some_total + 1u64 } else { pop_none_total = pop_none_total + 1u64 }
+            } else if roll < 9u64 {
+                // peek (hit or miss by seeded id draw; must not mutate)
+                let (idi, r2) = rng_below(r1, 12u64)
+                rb = r2
+                let rr = signal_peek(bus, idi)
+                let sr = sgf_sh_peek(sh, idi)
+                sgf_opt_agree(rr, sr)
+                if rr is .Some(_) { peek_hit_total = peek_hit_total + 1u64 } else { peek_miss_total = peek_miss_total + 1u64 }
+            } else {
+                // clear
+                let pre_n = signal_count(bus)
+                let cb2 = signal_clear(mut bus)
+                sh = sgf_sh_clear()
+                assert signal_count(cb2) == 0u64 && sh.len() == 0u64
+                if pre_n > 0u64 { clear_ne_total = clear_ne_total + 1u64 }
+            }
+            // Step-wise oracle: live region element-wise identical to shadow.
+            assert sgf_shadow_eq(bus, sh)
+            t2 = t2 + 1u64
+        }
+        s = s + 1u64
+    }
+    // Non-vacuity guards (loud): every op path was exercised across the batch.
+    assert emit_ok_total >= 1u64
+    assert pop_some_total >= 1u64
+    assert pop_none_total >= 1u64
+    assert peek_hit_total >= 1u64
+    assert peek_miss_total >= 1u64
+    assert clear_ne_total >= 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Suite 7: non-vacuity batch guards. Across four seeds, one combined scenario
+// per seed exercises ALL FOUR contract areas, asserted loudly per seed and
+// again at batch level: (a) a full-capacity sequence (count reaches exactly
+// SIG_MAX_EVENTS), (b) an overflow refusal per the observed contract (false,
+// count frozen), (c) a clear-recover cycle (clear after non-empty, re-emit
+// drains in order), (d) a peek-heavy sequence (peeks outnumber pops, with
+// forced hit AND miss outcomes plus seeded peeks).
+
+test "signal bus prop: non-vacuity batch guards - full-capacity, overflow refusal, clear-recover and peek-heavy all exercised" {
+    let cap_seeds = 0u64
+    let ovf_seeds = 0u64
+    let clr_seeds = 0u64
+    let peek_seeds = 0u64
+    let s = 0u64
+    while s < 4u64 {
+        let seed = sgf_seed(s + 500u64)
+        // (a) Full-capacity sequence: fill to exactly SIG_MAX_EVENTS.
+        let b = signal_bus_new()
+        let i = 0u64
+        while i < SIG_MAX_EVENTS {
+            assert signal_emit(mut b, i, 0.0f32, 0.0f32, 0.0f32)
+            i = i + 1u64
+        }
+        let cap_hit = signal_count(b) == SIG_MAX_EVENTS
+        assert cap_hit
+        // (b) Overflow refusal per the observed contract (suite 3).
+        let ovf_hit = !signal_emit(mut b, 777u64, 0.0f32, 0.0f32, 0.0f32)
+        assert ovf_hit
+        assert signal_count(b) == SIG_MAX_EVENTS
+        // (c) Clear-recover cycle: clear the full bus, re-emit, drain in order.
+        let c = signal_clear(mut b)
+        assert signal_count(c) == 0u64
+        assert signal_emit(mut c, 1u64, 1.0f32, 2.0f32, 3.0f32)
+        assert signal_emit(mut c, 2u64, 4.0f32, 5.0f32, 6.0f32)
+        let rec1 = signal_pop(mut c)
+        let rec2 = signal_pop(mut c)
+        let clr_ok = false
+        if rec1 is .Some(e1) {
+            if rec2 is .Some(e2) {
+                clr_ok = e1.id == 1u64 && e1.a == 1.0f32 && e2.id == 2u64 && e2.c == 6.0f32
+            }
+        }
+        assert clr_ok
+        assert signal_pop(mut c) is .None
+        // (d) Peek-heavy sequence: forced miss + hit, then seeded peeks/pops
+        //     (peeks outnumber pops 2:1); hits and misses both occur.
+        let p = signal_bus_new()
+        let r = rng_new(seed ^ 0x73D1A5B3u64)
+        assert signal_emit(mut p, 3u64, 1.0f32, 0.0f32, 0.0f32)
+        assert signal_emit(mut p, 4u64, 0.0f32, 1.0f32, 0.0f32)
+        let miss1 = signal_peek(p, 8u64)
+        assert miss1 is .None
+        let hit1 = signal_peek(p, 3u64)
+        if hit1 is .Some(e) {
+            assert e.id == 3u64 && e.a == 1.0f32
+        } else {
+            assert false
+        }
+        let peeks = 2u64
+        let pops = 0u64
+        let hits = 1u64
+        let misses = 1u64
+        let t = 0u64
+        while t < 18u64 {
+            let (roll, r1) = rng_below(r, 3u64)
+            r = r1
+            if roll < 2u64 {
+                let (idi, r2) = rng_below(r1, 3u64)
+                r = r2
+                let id = 3u64 + idi // pool {3, 4, 5}; only 3 and 4 are queued
+                let pk = signal_peek(p, id)
+                peeks = peeks + 1u64
+                if pk is .Some(e) {
+                    assert e.id == id
+                    hits = hits + 1u64
+                } else {
+                    misses = misses + 1u64
+                }
+            } else {
+                // Pop: may legitimately return .None once the two queued
+                // events are drained; any Some must be one of the queued ids.
+                let pp = signal_pop(mut p)
+                pops = pops + 1u64
+                if pp is .Some(e) {
+                    assert e.id == 3u64 || e.id == 4u64
+                }
+            }
+            t = t + 1u64
+        }
+        let peek_heavy = peeks > pops && hits >= 1u64 && misses >= 1u64
+        assert peek_heavy
+        // Loud per-seed guards: every area exercised by THIS seed.
+        if cap_hit { cap_seeds = cap_seeds + 1u64 }
+        if ovf_hit { ovf_seeds = ovf_seeds + 1u64 }
+        if clr_ok { clr_seeds = clr_seeds + 1u64 }
+        if peek_heavy { peek_seeds = peek_seeds + 1u64 }
+        s = s + 1u64
+    }
+    // Batch-level loud guards: all four contract areas were exercised.
+    assert cap_seeds >= 1u64
+    assert ovf_seeds >= 1u64
+    assert clr_seeds >= 1u64
+    assert peek_seeds >= 1u64
+}
