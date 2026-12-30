@@ -1,0 +1,183 @@
+namespace skin.demo
+
+// Headless skinning showcase demo: the visible end-to-end proof of the whole
+// skinning stack - a procedural eight-bone stick figure (hip/chest/head/left
+// arm/two-bone right arm/left leg/right leg) authored in bind pose, captured
+// through skel_bind_capture, animated by a deterministic sin-driven walk cycle
+// plus an IK-reach variant driving the two-bone arm through ik_chain_angles,
+// skinned per frame through skel_xforms + skel_skin and rasterized through the
+// pure-CPU path (fb_draw_mesh_3d_sw, the wasm/web lane). BMP artifacts plus
+// in-binary self-assertions follow the ui-demo/tilemap-demo precedent: the
+// binary prints greppable lines and the shell contract checks them. No clock,
+// no host services - every frame is a pure function of its index.
+
+/// Reset the caller-owned depth buffer to far plane before each frame's draw
+/// (reusing stale depth across frames rejects valid fragments as speckle).
+fn sd_reset_depth(mut depth: Vec<f32>) {
+    let i = 0u64
+    while i < depth.len() {
+        depth[i] = 1.0f32
+        i = i + 1u64
+    }
+}
+
+/// Write a string to stdout (the per-package say precedent).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// Append one axis-aligned bind-pose quad (two triangles, +z normal) spanning
+/// (x0,y0)-(x1,y1). Returns false when the mesh is full.
+fn sd_quad(mut m: niubee.runtime.Mesh, x0: f32, y0: f32, x1: f32, y1: f32, tile: u64) -> bool {
+    let n = niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32)
+    let (u0, v0) = niubee.runtime.uv_cell(tile, 0.0f32, 0.0f32)
+    let (u1, v1) = niubee.runtime.uv_cell(tile, 1.0f32, 1.0f32)
+    let ok0 = niubee.runtime.mesh_add_vert(mut m, niubee.runtime.v3(x0, y0, 0.0f32), n, u0, v0)
+    let ok1 = niubee.runtime.mesh_add_vert(mut m, niubee.runtime.v3(x1, y0, 0.0f32), n, u1, v0)
+    let ok2 = niubee.runtime.mesh_add_vert(mut m, niubee.runtime.v3(x1, y1, 0.0f32), n, u1, v1)
+    let ok3 = niubee.runtime.mesh_add_vert(mut m, niubee.runtime.v3(x0, y1, 0.0f32), n, u0, v1)
+    if !ok0 || !ok1 || !ok2 || !ok3 { return false }
+    let base = m.vert_n - 4u64
+    let i0 = niubee.runtime.mesh_add_idx(mut m, base.to_u16())
+    let i1 = niubee.runtime.mesh_add_idx(mut m, (base + 1u64).to_u16())
+    let i2 = niubee.runtime.mesh_add_idx(mut m, (base + 2u64).to_u16())
+    let i3 = niubee.runtime.mesh_add_idx(mut m, base.to_u16())
+    let i4 = niubee.runtime.mesh_add_idx(mut m, (base + 2u64).to_u16())
+    let i5 = niubee.runtime.mesh_add_idx(mut m, (base + 3u64).to_u16())
+    return i0 && i1 && i2 && i3 && i4 && i5
+}
+
+/// The bind-pose stick figure: torso, head, left arm, two-bone right arm,
+/// both legs - seven quads, twenty-eight vertices.
+fn sd_build() -> niubee.runtime.Mesh {
+    let m = niubee.runtime.mesh_new()
+    let _t = sd_quad(mut m, -2.0f32, 0.0f32, 2.0f32, 12.0f32, 2u64)   // torso -> hip bone
+    let _h = sd_quad(mut m, -2.5f32, 11.0f32, 2.5f32, 17.0f32, 3u64)  // head -> head bone
+    let _al = sd_quad(mut m, -4.5f32, 2.0f32, -1.5f32, 10.0f32, 4u64) // left arm -> arm bone
+    let _ur = sd_quad(mut m, 4.0f32, 8.0f32, 12.0f32, 10.0f32, 5u64)  // upper right arm
+    let _fr = sd_quad(mut m, 12.0f32, 8.0f32, 20.0f32, 10.0f32, 5u64) // forearm
+    let _ll = sd_quad(mut m, -3.5f32, -10.0f32, -0.5f32, 1.0f32, 6u64) // left leg
+    let _lr = sd_quad(mut m, 0.5f32, -10.0f32, 3.5f32, 1.0f32, 6u64)  // right leg
+    return m
+}
+
+/// Per-vertex bone assignment matching sd_build's quad order.
+fn sd_bone_of() -> Vec<u64> {
+    let b = Vec.new<u64>()
+    let i = 0u64
+    while i < 4u64 { b.push(0u64); i = i + 1u64 }  // torso -> hip
+    while i < 8u64 { b.push(2u64); i = i + 1u64 }  // head
+    while i < 12u64 { b.push(3u64); i = i + 1u64 } // left arm
+    while i < 16u64 { b.push(4u64); i = i + 1u64 } // upper right arm
+    while i < 20u64 { b.push(5u64); i = i + 1u64 } // forearm
+    while i < 24u64 { b.push(6u64); i = i + 1u64 } // left leg
+    while i < 28u64 { b.push(7u64); i = i + 1u64 } // right leg
+    return b
+}
+
+/// The bind-pose skeleton: hip/chest/head/left arm/upper-right/fore-right/
+/// legs, parent-before-child.
+fn sd_bind_bones() -> [niubee.runtime.SkelBone; 8] {
+    return [
+        niubee.runtime.SkelBone { parent: -1i64, ox: 0.0f32, oy: 0.0f32, ang: 0.0f32 },
+        niubee.runtime.SkelBone { parent: 0i64, ox: 0.0f32, oy: 12.0f32, ang: 0.0f32 },
+        niubee.runtime.SkelBone { parent: 1i64, ox: 0.0f32, oy: 6.0f32, ang: 0.0f32 },
+        niubee.runtime.SkelBone { parent: 1i64, ox: -3.0f32, oy: -2.0f32, ang: 0.0f32 },
+        niubee.runtime.SkelBone { parent: 1i64, ox: 4.0f32, oy: -3.0f32, ang: 0.0f32 },
+        niubee.runtime.SkelBone { parent: 4i64, ox: 8.0f32, oy: 0.0f32, ang: 0.0f32 },
+        niubee.runtime.SkelBone { parent: 0i64, ox: -2.0f32, oy: 0.0f32, ang: 0.0f32 },
+        niubee.runtime.SkelBone { parent: 0i64, ox: 2.0f32, oy: 0.0f32, ang: 0.0f32 },
+    ]
+}
+
+/// One animation frame: walk-cycle swing plus the IK-reach arm solved against
+/// a moving target (two-pass: shoulder position first, then angles, then
+/// transforms). Pure function of the frame index - no clock anywhere.
+fn sd_frame(t: u64, m: niubee.runtime.Mesh, binds: Vec<niubee.runtime.SkinBind>) -> (niubee.runtime.Mesh, Vec<niubee.runtime.SkelXform>, f32, f32, f32, f32) {
+    let swing = 0.5f32 * std.f32.sin(t.to_f32() * 0.3f32)
+    let bones = sd_bind_bones()
+    bones[1].ang = 0.05f32 * std.f32.sin(t.to_f32() * 0.3f32)
+    bones[3].ang = swing
+    bones[6].ang = -swing * 0.8f32
+    bones[7].ang = swing * 0.8f32
+    // Pass 1: shoulder position under the non-IK angles.
+    let xf1 = niubee.runtime.skel_xforms(bones, 8u64)
+    let sh_pos = xf1[4]
+    // The reach target orbits on a deterministic ellipse.
+    let tx = 10.0f32 + 6.0f32 * std.f32.cos(t.to_f32() * 0.2f32)
+    let ty = 12.0f32 + 4.0f32 * std.f32.sin(t.to_f32() * 0.2f32)
+    // Pass 2: solve the two-bone arm and rebuild.
+    let (sh, el) = niubee.runtime.ik_chain_angles(sh_pos.x, sh_pos.y, 8.0f32, 8.0f32, tx, ty)
+    bones[4].ang = sh
+    bones[5].ang = el
+    let xf = niubee.runtime.skel_xforms(bones, 8u64)
+    let (dm, _bound) = niubee.runtime.skel_skin(m, xf, binds, 28u64)
+    // Wrist from the solved angles, for the reach assertion.
+    let wx = sh_pos.x + 8.0f32 * std.f32.cos(sh) + 8.0f32 * std.f32.cos(sh + el)
+    let wy = sh_pos.y + 8.0f32 * std.f32.sin(sh) + 8.0f32 * std.f32.sin(sh + el)
+    return (dm, xf, wx, wy, tx, ty)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let args = std.os.args()
+    let out_dir = if args.len() > 0u64 { args[0] } else { "/tmp" }
+    let w = 448u64
+    let h = 280u64
+    let fb = niubee.runtime.fb_new(w, h)
+    niubee.runtime.fb_clear(mut fb, 16u8, 18u8, 26u8)
+    let depth = Vec.filled<f32>(w * h, 1.0f32)
+    let atlas = niubee.runtime.synth_atlas()
+    let view = niubee.runtime.mat4_look_at(niubee.runtime.v3(0.0f32, 8.0f32, 40.0f32), niubee.runtime.v3(0.0f32, 8.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32))
+    let proj = niubee.runtime.mat4_perspective(0.8f32, 1.6f32, 1.0f32, 100.0f32)
+    let vp = niubee.runtime.mat4_mul(proj, view)
+    let light = niubee.runtime.v3_norm(niubee.runtime.v3(0.3f32, 0.6f32, 1.0f32))
+    let m = sd_build()
+    let bone_of = sd_bone_of()
+    let bind_bones = sd_bind_bones()
+    let bind_xf = niubee.runtime.skel_xforms(bind_bones, 8u64)
+    let binds = niubee.runtime.skel_bind_capture(m, bind_xf, bone_of, 28u64)
+    let ok = binds.len() == 28u64
+    // Render three landmark frames and dump their BMPs.
+    let t0 = sd_frame(0u64, m, binds)
+    sd_reset_depth(mut depth)
+    let tri0 = niubee.runtime.fb_draw_mesh_3d_sw(mut fb, t0.0, vp, light, 0.35f32, mut depth, atlas.view_of(), niubee.runtime.ATLAS_PX.to_u64())
+    std.sys.Fs.write(std.path.join(out_dir, "skin_f0.bmp"), niubee.runtime.fb_to_bmp(fb))?
+    niubee.runtime.fb_clear(mut fb, 16u8, 18u8, 26u8)
+    let t8 = sd_frame(8u64, m, binds)
+    sd_reset_depth(mut depth)
+    let tri8 = niubee.runtime.fb_draw_mesh_3d_sw(mut fb, t8.0, vp, light, 0.35f32, mut depth, atlas.view_of(), niubee.runtime.ATLAS_PX.to_u64())
+    std.sys.Fs.write(std.path.join(out_dir, "skin_f8.bmp"), niubee.runtime.fb_to_bmp(fb))?
+    niubee.runtime.fb_clear(mut fb, 16u8, 18u8, 26u8)
+    let t16 = sd_frame(16u64, m, binds)
+    sd_reset_depth(mut depth)
+    let tri16 = niubee.runtime.fb_draw_mesh_3d_sw(mut fb, t16.0, vp, light, 0.35f32, mut depth, atlas.view_of(), niubee.runtime.ATLAS_PX.to_u64())
+    std.sys.Fs.write(std.path.join(out_dir, "skin_f16.bmp"), niubee.runtime.fb_to_bmp(fb))?
+    // In-binary checks.
+    // Determinism: frame 5 computed twice yields identical vertices.
+    let d5a = sd_frame(5u64, m, binds)
+    let d5b = sd_frame(5u64, m, binds)
+    let det = d5a.0.verts[10].pos.x == d5b.0.verts[10].pos.x && d5a.0.verts[10].pos.y == d5b.0.verts[10].pos.y
+        && d5a.0.verts[25].pos.x == d5b.0.verts[25].pos.x && d5a.0.verts[25].pos.y == d5b.0.verts[25].pos.y
+    // Motion: a leg FOOT vertex (far from the hip pivot, ~10px lever) travels
+    // between frame 0 and frame 8 as the walk cycle swings the leg.
+    let mx = t0.0.verts[20].pos.x - t8.0.verts[20].pos.x
+    let my = t0.0.verts[20].pos.y - t8.0.verts[20].pos.y
+    let motion = mx * mx + my * my
+    // IK reach: the solved wrist lands on the orbiting target.
+    let rx = t8.2 - t8.4
+    let ry = t8.3 - t8.5
+    let reach = rx * rx + ry * ry
+    say("[sd] binds=${binds.len()} tris=${tri0}/${tri8}/${tri16}\n")?
+    say("[sd] determinism=${det}\n")?
+    say("[sd] motion=${motion}\n")?
+    say("[sd] ik-reach=${reach}\n")?
+    say("[sd] bmp=written\n")?
+    let good = ok && det && motion > 1.0f32 && reach < 1.0e-4f32 && tri0 > 0u64 && tri8 > 0u64 && tri16 > 0u64
+    if !good {
+        say("[sd] FAIL checks\n")?
+        return 1u8
+    }
+    say("[sd] checks green\n")?
+    return 0u8
+}
