@@ -623,12 +623,15 @@ jobs:
           /tmp/scene-tool /tmp/fx.json redo >/dev/null || { echo "::error::redo after batch failed"; exit 1; }
           n2=$(/tmp/scene-tool /tmp/fx.json info | head -1)
           # Round 74: dump/diff inspector commands gain permanent CI signal
-          # (resurvey-10 item b - they had none since R71).
-          dout=$(/tmp/scene-tool /tmp/fx.json dump)
-          case "$dout" in *"dump: nodes=2"*) ;; *) echo "::error::dump summary mismatch: $dout"; exit 1;; esac
-          /tmp/scene-tool /tmp/fx.json diff /tmp/fx.json >/dev/null || { echo "::error::self-diff should be identical"; exit 1; }
-          sed 's/"px":1.0/"px":2.5/' /tmp/fx.json > /tmp/fx2.json
-          dfout=$(/tmp/scene-tool /tmp/fx.json diff /tmp/fx2.json; echo "rc=$?")
+          # (resurvey-10 item b - they had none since R71). Run against a FRESH
+          # copy so the assertions stay state-independent of the undo/batch
+          # mutations earlier in this step (first CI run caught exactly that).
+          cp experiments/scene-tool/fixture.json /tmp/fx3.json
+          dout=$(/tmp/scene-tool /tmp/fx3.json dump)
+          case "$dout" in *"dump: nodes=2 props=0"*) ;; *) echo "::error::dump summary mismatch: $dout"; exit 1;; esac
+          /tmp/scene-tool /tmp/fx3.json diff /tmp/fx3.json >/dev/null || { echo "::error::self-diff should be identical"; exit 1; }
+          sed 's/"px":1.0/"px":2.5/' /tmp/fx3.json > /tmp/fx4.json
+          dfout=$(/tmp/scene-tool /tmp/fx3.json diff /tmp/fx4.json; echo "rc=$?")
           case "$dfout" in *"changed node=crate key=px old=1.0 new=2.5"*"diff: 1 differences"*) ;; *) echo "::error::diff mutation mismatch: $dfout"; exit 1;; esac
           case "$dfout" in *"rc=1"*) ;; *) echo "::error::diff should exit 1 on differences"; exit 1;; esac
           case "$n2" in *"nodes=3"*) ;; *) echo "::error::redo did not re-add node: $n2"; exit 1;; esac
