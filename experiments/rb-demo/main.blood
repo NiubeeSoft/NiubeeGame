@@ -1,0 +1,153 @@
+namespace rb.demo
+
+// Headless rollback prediction demo: the second tier proving the reconciliation
+// protocol reconciles - two RbDriver peers exchange input words over an
+// asymmetric one-tick-delay channel, a loss phase skips one direction's word for
+// tick 2 and delivers it three ticks late (a correction the driver must detect
+// and heal), and every phase ends with both peers' worlds bit-identical to an
+// independently stepped reference of the true merged history. Zero runtime
+// changes and zero transport: the channel schedule is a deterministic function
+// of the tick inside this binary, so the whole contract is greppable without
+// in-run timing (the bt-demo precedent). The scripts exercise all four codec
+// bits across the two local lanes, and the end-of-match delivery plus the final
+// idle tick give both lanes full knowledge so convergence is exact, not partial.
+
+/// Ticks stepped per phase: 0..RBD_TICKS inclusive (nine steps).
+const RBD_TICKS: u64 = 8u64
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+fn rbd_in(left: bool, right: bool, jump: bool, jh: bool) -> niubee.runtime.Input {
+    return niubee.runtime.Input { left, right, jump, jump_held: jh }
+}
+
+/// Peer A's local lane: exercises right, jump, left and idle.
+fn rbd_script_a(t: u64) -> niubee.runtime.Input {
+    if t == 0u64 { return rbd_in(false, true, false, false) }
+    if t == 2u64 { return rbd_in(false, false, true, false) }
+    if t == 3u64 { return rbd_in(false, true, false, false) }
+    if t == 5u64 { return rbd_in(true, false, false, false) }
+    if t == 7u64 { return rbd_in(false, false, true, false) }
+    return rbd_in(false, false, false, false)
+}
+
+/// Peer B's local lane: exercises left, right, jump-plus-held and idle.
+fn rbd_script_b(t: u64) -> niubee.runtime.Input {
+    if t == 0u64 { return rbd_in(true, false, false, false) }
+    if t == 1u64 { return rbd_in(false, true, false, false) }
+    if t == 2u64 { return rbd_in(true, false, false, false) }
+    if t == 3u64 { return rbd_in(false, false, true, false) }
+    if t == 4u64 { return rbd_in(false, false, true, true) }
+    if t == 6u64 { return rbd_in(false, true, false, false) }
+    return rbd_in(false, false, false, false)
+}
+
+fn rbd_word_a(t: u64) -> u64 {
+    return niubee.runtime.rbd_word(rbd_script_a(t))
+}
+
+fn rbd_word_b(t: u64) -> u64 {
+    return niubee.runtime.rbd_word(rbd_script_b(t))
+}
+
+fn rbd_base_world() -> niubee.runtime.World {
+    let w = niubee.runtime.new_world()
+    niubee.runtime.add_ground(mut w, 250.0f32)
+    niubee.runtime.spawn_player(mut w, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let _e = niubee.runtime.spawn_enemy(mut w, 300.0f32, 240.0f32, 250.0f32, 350.0f32, 70.0f32)
+    return w
+}
+
+/// Independent reference: the true merged history stepped tick by tick. The
+/// final tick's remote lane is the end-of-match idle word on both sides.
+fn rbd_ref_world() -> niubee.runtime.World {
+    let w = rbd_base_world()
+    let t = 0u64
+    while t <= RBD_TICKS {
+        let m = niubee.runtime.rbd_merge(rbd_word_a(t), rbd_word_b(t))
+        niubee.runtime.step_tick(mut w, niubee.runtime.rbd_input(m))
+        t = t + 1u64
+    }
+    return w
+}
+
+/// One two-peer run. With loss=false the channel is clean (one-tick delay both
+/// ways); with loss=true the B->A word for tick 2 is skipped at its delivery
+/// slot (start of step 3) and arrives three ticks late (start of step 6).
+/// Returns both final worlds, per-peer rollback counts, and the count of heals
+/// originating at the lost tick.
+fn rbd_run(loss: bool) -> (niubee.runtime.World, niubee.runtime.World, u64, u64, u64) {
+    let da = niubee.runtime.rbd_make(rbd_base_world(), 1u64, niubee.runtime.RB_POLICY_HOLD)
+    let db = niubee.runtime.rbd_make(rbd_base_world(), 1u64, niubee.runtime.RB_POLICY_HOLD)
+    let rolls_a = 0u64
+    let rolls_b = 0u64
+    let late_heals = 0u64
+    let t = 0u64
+    while t <= RBD_TICKS {
+        if t >= 1u64 {
+            // B -> A delivery of tick t-1, with the loss schedule applied.
+            if !(loss && t == 3u64) {
+                let _p = niubee.runtime.rbd_arrive(mut da, t - 1u64, rbd_word_b(t - 1u64))
+            }
+            if loss && t == 6u64 {
+                let _late = niubee.runtime.rbd_arrive(mut da, 2u64, rbd_word_b(2u64))
+            }
+            // A -> B delivery stays on schedule.
+            let _q = niubee.runtime.rbd_arrive(mut db, t - 1u64, rbd_word_a(t - 1u64))
+        }
+        if t == RBD_TICKS {
+            // End-of-match delivery: both lanes' final idle inputs become known.
+            let _x = niubee.runtime.rbd_arrive(mut da, RBD_TICKS, 0u64)
+            let _y = niubee.runtime.rbd_arrive(mut db, RBD_TICKS, 0u64)
+        }
+        let oa = niubee.runtime.rbd_step(mut da, rbd_script_a(t))
+        let ob = niubee.runtime.rbd_step(mut db, rbd_script_b(t))
+        if oa.rolled {
+            rolls_a = rolls_a + 1u64
+            if oa.from_tick == 2u64 { late_heals = late_heals + 1u64 }
+        }
+        if ob.rolled { rolls_b = rolls_b + 1u64 }
+        t = t + 1u64
+    }
+    return (niubee.runtime.rbd_world(da), niubee.runtime.rbd_world(db), rolls_a, rolls_b, late_heals)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let ref_w = rbd_ref_world()
+    let ref_fp = niubee.runtime.world_fingerprint(ref_w)
+
+    // Phase 1: clean match - no loss, one-tick delay both ways.
+    let (wa, wb, ra, rb, la) = rbd_run(false)
+    let fp_clean = niubee.runtime.world_fingerprint(wa) == ref_fp
+        && niubee.runtime.world_fingerprint(wb) == ref_fp
+    say("[rb] clean fp=${fp_clean} rolls_a=${ra} rolls_b=${rb}\n")?
+    // la (heals originating at tick 2) is reported, not gated: the clean
+    // channel also heals from tick 2 when the held estimate misses there.
+    let ok_clean = fp_clean && ra > 0u64 && rb > 0u64
+
+    // Phase 2: loss injection - the B->A word for tick 2 arrives three ticks
+    // late; the driver must detect it, heal from tick 2, and still converge.
+    let (la_w, lb_w, lra, lrb, lla) = rbd_run(true)
+    let fp_loss = niubee.runtime.world_fingerprint(la_w) == ref_fp
+        && niubee.runtime.world_fingerprint(lb_w) == ref_fp
+    say("[rb] loss fp=${fp_loss} rolls_a=${lra} rolls_b=${lrb} late_heals=${lla}\n")?
+    // The late heal at the lost tick is the evidence; per-peer roll COUNTS are
+    // not monotone under loss (the delayed word reshapes the estimate path), so
+    // they are reported, not asserted.
+    let ok_loss = fp_loss && lla > 0u64
+
+    // Phase 3: double-run identity over the lossy schedule.
+    let (da2, db2, _, _, _) = rbd_run(true)
+    let dual = niubee.runtime.world_fingerprint(da2) == niubee.runtime.world_fingerprint(la_w)
+        && niubee.runtime.world_fingerprint(db2) == niubee.runtime.world_fingerprint(lb_w)
+    say("[rb] dual=${dual}\n")?
+
+    let ok = ok_clean && ok_loss && dual
+    if ok { say("[rb] checks green\n")? }
+    if !ok { say("[rb] checks FAILED\n")? }
+    0u8
+}
