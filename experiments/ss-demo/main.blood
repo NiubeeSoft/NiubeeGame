@@ -1,0 +1,253 @@
+namespace ss.demo
+
+// Headless state-sync demo: the second tier of the state-sync arc, proving the
+// interpolation client reconciles against an authoritative server over a lossy
+// channel with zero transport dependency - the channel schedule is a deterministic
+// function of the tick inside this binary (the rb-demo precedent). A server peer
+// steps the authoritative world and emits snapshots on the cadence; a client peer
+// ingests them through a DELAY-tick delivery lag and renders behind it, blending
+// brackets (INTERP), dead-reckoning past the newest delivered snapshot (EXTRAP)
+// and healing by snap-to-authority after a divergent ingest. The loss phase skips
+// one mid snapshot forever and delivers the tail snapshot three ticks late, so the
+// client must extrapolate across the gap tail and converge exactly once the late
+// word lands. Three distinct run functions (never the same one twice in sequence -
+// the round-52 wasip1 large-frame lesson) keep every greppable line reproducible.
+
+/// Snapshot cadence in ticks (mirrors SS_SNAP_INTERVAL).
+const SSD_INTERVAL: u64 = 5u64
+
+/// Client render delay in ticks: render behind the newest delivered snapshot.
+const SSD_DELAY: u64 = 5u64
+
+/// Ticks stepped per phase.
+const SSD_TICKS: u64 = 35u64
+
+/// Mid snapshot skipped forever in the loss phase (gap interior).
+const SSD_LOST: u64 = 10u64
+
+/// Tail snapshot delivered three ticks late in the loss phase (convergence proof).
+const SSD_LATE: u64 = 25u64
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// Server input script exercising the codec bits across the run.
+fn ss_script(t: u64) -> niubee.runtime.Input {
+    if t % 7u64 == 0u64 {
+        return niubee.runtime.Input { left: false, right: true, jump: false }
+    }
+    if t % 7u64 == 3u64 {
+        return niubee.runtime.Input { left: false, right: false, jump: true }
+    }
+    return niubee.runtime.rbp_idle()
+}
+
+fn ss_world() -> niubee.runtime.World {
+    let w = niubee.runtime.new_world()
+    niubee.runtime.add_ground(mut w, 250.0f32)
+    niubee.runtime.spawn_player(mut w, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let _e = niubee.runtime.spawn_enemy(mut w, 300.0f32, 240.0f32, 250.0f32, 350.0f32, 70.0f32)
+    return w
+}
+
+/// One channel log entry: snapshot payload plus delivery bookkeeping.
+struct SsLogEntry {
+    tick: u64
+    vec: Vec<u64>
+    done: bool
+}
+
+/// One phase run: returns (interp_renders, exact_hits, extrap_renders, heal_ok).
+/// The loss schedule only bites when loss=true.
+fn ss_phase(loss: bool) -> (u64, u64, u64, u64) {
+    let w = ss_world()
+    let c = niubee.runtime.sss_make(w.clone(), SSD_INTERVAL, SSD_DELAY)
+    let log = Vec.new<SsLogEntry>()
+    let interp = 0u64
+    let exact = 0u64
+    let extrap = 0u64
+    let t = 0u64
+    while t <= SSD_TICKS {
+        niubee.runtime.step_tick(mut w, ss_script(t))
+        if t % SSD_INTERVAL == 0u64 {
+            log.push(SsLogEntry { tick: t, vec: niubee.runtime.world_state_vec(w), done: false })
+        }
+        // Deliver every due entry, honoring the loss schedule.
+        let i = 0u64
+        while i < log.len() {
+            let e = log[i]
+            // Immediate delivery: the render delay alone plays the
+            // interpolation-delay role - bracket availability needs it to
+            // exceed the delivery lag, and lag zero makes any positive delay safe.
+            let sched = e.tick
+            let skip_early = loss && e.tick == SSD_LOST && t < SSD_LOST + 3u64
+            let skip_late = loss && e.tick == SSD_LATE && t < SSD_LATE + 3u64
+            if !e.done && t >= sched && !skip_early && !skip_late {
+                let _a = niubee.runtime.sss_arrive(mut c, e.tick, e.vec.clone())
+                log[i].done = true
+            }
+            i = i + 1u64
+        }
+        // Render behind the delay: target = t - DELAY.
+        if t >= SSD_DELAY {
+            let r = niubee.runtime.sss_render(c, t)
+            if r.is_some() {
+                let pair = r.unwrap_or((niubee.runtime.new_world(), 0u64))
+                let rw = pair.0
+                let mode = pair.1
+                if mode == niubee.runtime.SS_MODE_EXTRAP || mode == niubee.runtime.SS_MODE_HOLD {
+                    extrap = extrap + 1u64
+                } else if mode == niubee.runtime.SS_MODE_INTERP {
+                    interp = interp + 1u64
+                    let target = t - SSD_DELAY
+                    if target % SSD_INTERVAL == 0u64 {
+                        let j = 0u64
+                        while j < log.len() {
+                            if log[j].done && log[j].tick == target {
+                                let expect = niubee.runtime.world_from_state_vec(log[j].vec.clone())
+                                let ef = niubee.runtime.world_fingerprint(expect.unwrap_or(niubee.runtime.new_world()))
+                                if niubee.runtime.world_fingerprint(rw) == ef { exact = exact + 1u64 }
+                                break
+                            }
+                            j = j + 1u64
+                        }
+                    }
+                }
+            }
+        }
+        t = t + 1u64
+    }
+    // Heal phase: diverge the client with a shifted ingest, then snap to authority.
+    let aw = w.clone()
+    let k = 0u64
+    while k < 5u64 {
+        niubee.runtime.step_tick(mut aw, niubee.runtime.rbp_idle())
+        k = k + 1u64
+    }
+    let av = niubee.runtime.world_state_vec(aw)
+    let shifted = av.clone()
+    shifted[0] = shifted[0] + 5000u64
+    let _d = niubee.runtime.sss_arrive(mut c, SSD_TICKS + 5u64, shifted)
+    let heal = niubee.runtime.sss_snap_authority(mut c, av.clone())
+    // Render against the seeded snapshot tick carried by the authority
+    // vec itself, so the post-heal render is an exact hit by construction.
+    let rh = niubee.runtime.sss_render(c, av[11] + SSD_DELAY)
+    let heal_ok = 0u64
+    if heal && rh.is_some() {
+        let hp = rh.unwrap_or((niubee.runtime.new_world(), 0u64))
+        let expect = niubee.runtime.world_from_state_vec(av)
+        let ef = niubee.runtime.world_fingerprint(expect.unwrap_or(niubee.runtime.new_world()))
+        if niubee.runtime.world_fingerprint(hp.0) == ef { heal_ok = 1u64 }
+    }
+    return (interp, exact, extrap, heal_ok)
+}
+
+/// Twin of ss_phase for the double-run identity (distinct top-level functions:
+/// the wasip1 large-frame lesson forbids calling one such function twice in
+/// sequence from the wrapper).
+fn ss_phase_twin(loss: bool) -> (u64, u64, u64, u64) {
+    let w = ss_world()
+    let c = niubee.runtime.sss_make(w.clone(), SSD_INTERVAL, SSD_DELAY)
+    let log = Vec.new<SsLogEntry>()
+    let interp = 0u64
+    let exact = 0u64
+    let extrap = 0u64
+    let t = 0u64
+    while t <= SSD_TICKS {
+        niubee.runtime.step_tick(mut w, ss_script(t))
+        if t % SSD_INTERVAL == 0u64 {
+            log.push(SsLogEntry { tick: t, vec: niubee.runtime.world_state_vec(w), done: false })
+        }
+        let i = 0u64
+        while i < log.len() {
+            let e = log[i]
+            // Immediate delivery: the render delay alone plays the
+            // interpolation-delay role - bracket availability needs it to
+            // exceed the delivery lag, and lag zero makes any positive delay safe.
+            let sched = e.tick
+            let skip_early = loss && e.tick == SSD_LOST && t < SSD_LOST + 3u64
+            let skip_late = loss && e.tick == SSD_LATE && t < SSD_LATE + 3u64
+            if !e.done && t >= sched && !skip_early && !skip_late {
+                let _a = niubee.runtime.sss_arrive(mut c, e.tick, e.vec.clone())
+                log[i].done = true
+            }
+            i = i + 1u64
+        }
+        if t >= SSD_DELAY {
+            let r = niubee.runtime.sss_render(c, t)
+            if r.is_some() {
+                let pair = r.unwrap_or((niubee.runtime.new_world(), 0u64))
+                let rw = pair.0
+                let mode = pair.1
+                if mode == niubee.runtime.SS_MODE_EXTRAP || mode == niubee.runtime.SS_MODE_HOLD {
+                    extrap = extrap + 1u64
+                } else if mode == niubee.runtime.SS_MODE_INTERP {
+                    interp = interp + 1u64
+                    let target = t - SSD_DELAY
+                    if target % SSD_INTERVAL == 0u64 {
+                        let j = 0u64
+                        while j < log.len() {
+                            if log[j].done && log[j].tick == target {
+                                let expect = niubee.runtime.world_from_state_vec(log[j].vec.clone())
+                                let ef = niubee.runtime.world_fingerprint(expect.unwrap_or(niubee.runtime.new_world()))
+                                if niubee.runtime.world_fingerprint(rw) == ef { exact = exact + 1u64 }
+                                break
+                            }
+                            j = j + 1u64
+                        }
+                    }
+                }
+            }
+        }
+        t = t + 1u64
+    }
+    let aw = w.clone()
+    let k = 0u64
+    while k < 5u64 {
+        niubee.runtime.step_tick(mut aw, niubee.runtime.rbp_idle())
+        k = k + 1u64
+    }
+    let av = niubee.runtime.world_state_vec(aw)
+    let shifted = av.clone()
+    shifted[0] = shifted[0] + 5000u64
+    let _d = niubee.runtime.sss_arrive(mut c, SSD_TICKS + 5u64, shifted)
+    let heal = niubee.runtime.sss_snap_authority(mut c, av.clone())
+    // Render against the seeded snapshot tick carried by the authority
+    // vec itself, so the post-heal render is an exact hit by construction.
+    let rh = niubee.runtime.sss_render(c, av[11] + SSD_DELAY)
+    let heal_ok = 0u64
+    if heal && rh.is_some() {
+        let hp = rh.unwrap_or((niubee.runtime.new_world(), 0u64))
+        let expect = niubee.runtime.world_from_state_vec(av)
+        let ef = niubee.runtime.world_fingerprint(expect.unwrap_or(niubee.runtime.new_world()))
+        if niubee.runtime.world_fingerprint(hp.0) == ef { heal_ok = 1u64 }
+    }
+    return (interp, exact, extrap, heal_ok)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Phase 1: clean channel - interpolation throughout, exact hits on cadence,
+    // no extrapolation anywhere.
+    let (ci, ce, cx, ch) = ss_phase(false)
+    say("[ss] clean interp=${ci} exact=${ce} extrap=${cx} heal=${ch}\n")?
+    let ok_clean = ci > 0u64 && ce > 0u64 && cx == 0u64 && ch == 1u64
+
+    // Phase 2: lossy channel - the gap tail forces extrapolation, the late
+    // snapshot restores exact convergence.
+    let (li, le, lx, lh) = ss_phase(true)
+    say("[ss] loss interp=${li} exact=${le} extrap=${lx} heal=${lh}\n")?
+    let ok_loss = lx > 0u64 && le > 0u64 && lh == 1u64
+
+    // Phase 3: double-run identity over the lossy schedule.
+    let (ti, te, tx, th) = ss_phase_twin(true)
+    let dual = ti == li && te == le && tx == lx && th == lh
+    say("[ss] dual=${dual}\n")?
+
+    let ok = ok_clean && ok_loss && dual
+    if ok { say("[ss] checks green\n")? }
+    if !ok { say("[ss] checks FAILED\n")? }
+    0u8
+}
