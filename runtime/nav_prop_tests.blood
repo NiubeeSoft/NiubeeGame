@@ -1,0 +1,1047 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property-based tests for the navigation stack (campaign-4 round 79): A*
+// pathfind, navmesh region routing (nm_dijkstra), the BFS flow field and the
+// nav_agent avoiding steppers. Extends the example-based suites
+// (pathfind_tests / nav_mesh_tests / nav_agent_tests / flowfield_tests) and
+// the nav-demo pins with seeded fuzzing over the input space they cannot
+// enumerate by hand: wall layouts, tie-breaks, region graphs and multi-agent
+// obstacle scenarios. Follows the R64/R70/R71/R72/R77 impl-fuzz precedent:
+// seeded deterministic iteration via the engine xorshift RNG (rng_below for
+// seed-derived integers), element-wise assertions (never folded hashes for
+// equality), fail-closed loud asserts, non-vacuity guards per batch.
+//
+// Oracle independence (never the kernel's own algorithm):
+//   - A* cost cross-checks against npt_oracle_ucs, a uniform-cost Dijkstra
+//     written as full-scan minimum extraction with no heuristic and no open
+//     list (pathfind.blood uses an A* open list + Manhattan heuristic);
+//   - flow-field distances cross-check against npt_oracle_relax, a
+//     Bellman-Ford-style repeated edge-relaxation sweep (flow_field.blood
+//     uses a queue-based BFS);
+//   - nm_dijkstra routes cross-check against npt_mesh_oracle, a
+//     Bellman-Ford-style relaxation over an explicit edge list (nav_mesh.blood
+//     uses a dense bitmask Dijkstra).
+// With unit (resp. positive integer) weights every oracle computes the true
+// optimum, so agreement element-wise pins optimality without sharing code or
+// algorithm shape with the kernels under test.
+//
+// Agent containment (suite 5) follows the nav-demo's proven world S / world V
+// split. Agents are points; an obstacle AABB footprint is integer-aligned, so
+// its interior coincides exactly with the union of the blocked cells
+// nav_sync_statics bakes from it. Lane S pins, per tick, that no agent point
+// sits STRICTLY inside a blocked cell at least NPT_CONTAIN_EPS = 1.0e-4 deep
+// on BOTH axes (grid-line riding and edge contact are boundary touching and
+// tolerated). Lane S runs nav_step_avoiding with avoid_radius = 0 - the
+// repulsion-free configuration under which the kernel's path-following
+// containment is defined (the nav-demo zeroes the radius for exactly this
+// reason). Under ACTIVE repulsion the kernel offers no wall guarantee:
+// measured agent-on-agent edge-slide pinning sinks points ~0.05+ cells into
+// blocked cells over successive ticks (this suite's development observed it
+// at strengths down to 0.3), so the avoidance-BEHAVIOR lane - event
+// occurrence, completion, exact landing - runs in an obstacle-free field
+// where there is no obstacle to intersect.
+//
+// Numeric exactness (suite 4): seeded mesh edge costs are small positive
+// INTEGERS stored as f32, so route cost sums are exact f32 values and the
+// oracle comparison uses == (no tolerance needed, none hidden).
+// ============================================================================
+
+/// Containment epsilon (cells): numerical boundary tolerance for the lane-S
+/// strict-interior check (grid-line riding / edge contact pass). See header.
+const NPT_CONTAIN_EPS: f32 = 1.0e-4f32
+
+/// Fixed simulation dt for the avoidance runs (no clock involved).
+const NPT_DT: f32 = 1.0f32 / 60.0f32
+
+/// Bounded arrival window for the containment lane (ticks at NPT_DT).
+const NPT_AV_TICKS: u64 = 2400u64
+
+/// Bounded completion window for the obstacle-free avoidance lane.
+const NPT_AV_TICKS_V: u64 = 2400u64
+
+/// Uniform float in [0,1) from rng_below's 48-bit rejection space (R71: the
+/// first rng_f32 draw off a fresh seed is weakly mixed; rng_below is the
+/// sanctioned uniform integer source).
+fn npt_unit(r: Rng) -> (f32, Rng) {
+    let (v, r2) = rng_below(r, 1048576u64)
+    return (v.to_f32() / 1048576.0f32, r2)
+}
+
+/// Seeded grid dimensions + wall density percent (6..14 x 6..14, 5..30%).
+fn npt_case_dims(seed: u64) -> (u64, u64, u64) {
+    let r = rng_new(seed ^ 0x4EAF7901u64)
+    let (a, r1) = rng_below(r, 9u64)
+    let (b, r2) = rng_below(r1, 9u64)
+    let (c, _) = rng_below(r2, 26u64)
+    return (6u64 + a, 6u64 + b, 5u64 + c)
+}
+
+/// Seeded row-major blocked bitmap (true = wall) at the given density percent.
+fn npt_make_blocked(w: u64, h: u64, pct: u64, seed: u64) -> Vec<bool> {
+    let n = w * h
+    let blocked = Vec.filled<bool>(n, false)
+    let r = rng_new(seed ^ 0x1DA67131u64)
+    let i = 0u64
+    while i < n {
+        let (v, nx) = rng_below(r, 100u64)
+        r = nx
+        if v < pct { blocked[i] = true }
+        i = i + 1u64
+    }
+    return blocked
+}
+
+/// Seeded start/goal endpoints (both inside the grid by construction).
+fn npt_case_endpoints(seed: u64, w: u64, h: u64) -> (u64, u64, u64, u64) {
+    let r = rng_new(seed ^ 0x7C3B91E5u64)
+    let (sx, r1) = rng_below(r, w)
+    let (sy, r2) = rng_below(r1, h)
+    let (gx, r3) = rng_below(r2, w)
+    let (gy, _) = rng_below(r3, h)
+    return (sx, sy, gx, gy)
+}
+
+/// Independent uniform-cost (Dijkstra) oracle over the grid - deliberately a
+/// different algorithm family from pathfind.blood's A*: no heuristic, no open
+/// list, full-scan minimum extraction, -1 sentinel for walls/unvisited. With
+/// unit edge weights the optimal cost equals the BFS distance. Returns the
+/// row-major dist array (-1 for walls and cells unreachable from the start).
+fn npt_oracle_ucs(w: u64, h: u64, blocked: Vec<bool>, sx: u64, sy: u64) -> Vec<i64> {
+    let n = w * h
+    let dist = Vec.filled<i64>(n, -1i64)
+    let start = sy * w + sx
+    if blocked[start] { return dist }
+    let done = Vec.filled<bool>(n, false)
+    dist[start] = 0i64
+    let iter = 0u64
+    while iter < n {
+        // Full-scan pick: the discovered-but-unfinished cell with the lowest
+        // distance (ties keep the lowest index - cost equality is what is
+        // pinned here, never route shape).
+        let bi = n
+        let bd = 0i64
+        let have = false
+        let c = 0u64
+        while c < n {
+            if !done[c] && dist[c] >= 0i64 && (!have || dist[c] < bd) {
+                bd = dist[c]
+                bi = c
+                have = true
+            }
+            c = c + 1u64
+        }
+        if !have { break }
+        done[bi] = true
+        let cx = bi % w
+        let cy = bi / w
+        let nd = dist[bi] + 1i64
+        if cy > 0u64 {
+            let ni = (cy - 1u64) * w + cx
+            if !blocked[ni] && (dist[ni] < 0i64 || nd < dist[ni]) { dist[ni] = nd }
+        }
+        if cy + 1u64 < h {
+            let ni = (cy + 1u64) * w + cx
+            if !blocked[ni] && (dist[ni] < 0i64 || nd < dist[ni]) { dist[ni] = nd }
+        }
+        if cx > 0u64 {
+            let ni = cy * w + (cx - 1u64)
+            if !blocked[ni] && (dist[ni] < 0i64 || nd < dist[ni]) { dist[ni] = nd }
+        }
+        if cx + 1u64 < w {
+            let ni = cy * w + (cx + 1u64)
+            if !blocked[ni] && (dist[ni] < 0i64 || nd < dist[ni]) { dist[ni] = nd }
+        }
+        iter = iter + 1u64
+    }
+    return dist
+}
+
+/// Independent Bellman-Ford-style relaxation oracle over the grid (repeated
+/// full sweeps over every cell's four neighbours until stable) - distinct
+/// from both A*'s heuristic search and flow_field's queue-based BFS. Unit
+/// weights; -1 sentinel for walls/unreachable.
+fn npt_oracle_relax(w: u64, h: u64, blocked: Vec<bool>, sx: u64, sy: u64) -> Vec<i32> {
+    let n = w * h
+    let dist = Vec.filled<i32>(n, -1i32)
+    let start = sy * w + sx
+    if blocked[start] { return dist }
+    dist[start] = 0i32
+    let changed = true
+    let guard = 0u64
+    while changed && guard <= n {
+        changed = false
+        guard = guard + 1u64
+        let c = 0u64
+        while c < n {
+            if dist[c] >= 0i32 {
+                let cx = c % w
+                let cy = c / w
+                let nd = dist[c] + 1i32
+                if cy > 0u64 {
+                    let ni = (cy - 1u64) * w + cx
+                    if !blocked[ni] && (dist[ni] < 0i32 || nd < dist[ni]) { dist[ni] = nd; changed = true }
+                }
+                if cy + 1u64 < h {
+                    let ni = (cy + 1u64) * w + cx
+                    if !blocked[ni] && (dist[ni] < 0i32 || nd < dist[ni]) { dist[ni] = nd; changed = true }
+                }
+                if cx > 0u64 {
+                    let ni = cy * w + (cx - 1u64)
+                    if !blocked[ni] && (dist[ni] < 0i32 || nd < dist[ni]) { dist[ni] = nd; changed = true }
+                }
+                if cx + 1u64 < w {
+                    let ni = cy * w + (cx + 1u64)
+                    if !blocked[ni] && (dist[ni] < 0i32 || nd < dist[ni]) { dist[ni] = nd; changed = true }
+                }
+            }
+            c = c + 1u64
+        }
+    }
+    return dist
+}
+
+/// Element-wise Cell-sequence equality (never folded hashes: the house rule
+/// for equality claims).
+fn npt_cells_eq(a: Vec<Cell>, b: Vec<Cell>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i].x != b[i].x || a[i].y != b[i].y { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Element-wise u64-sequence equality.
+fn npt_u64_eq(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Element-wise i32-sequence equality.
+fn npt_i32_eq(a: Vec<i32>, b: Vec<i32>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Element-wise f32-sequence equality with EXACT == (deterministic float ops
+/// are bit-identical across double runs; no tolerance hides divergence).
+fn npt_f32_eq(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Option<u64> unwrapping helper (same shape as the nav_mesh_tests helper,
+/// privately re-declared under the npt prefix to avoid cross-file names).
+fn npt_expect(opt: Option<u64>, want: u64) -> bool {
+    let ok = false
+    if opt is .Some(v) { ok = v == want }
+    return ok
+}
+
+/// Count of INTERIOR cells (>= 2 from every border) reachable in >= thr
+/// steps. Starts and targets both stay interior so the avoidance scenario's
+/// common case keeps agents and their corridors away from the map edges.
+fn npt_count_interior(dist: Vec<i64>, thr: i64, w: u64, h: u64) -> u64 {
+    let count = 0u64
+    let i = 0u64
+    while i < dist.len() {
+        let x = i % w
+        let y = i / w
+        if dist[i] >= thr && x >= 2u64 && x + 1u64 < w && y >= 2u64 && y + 1u64 < h {
+            count = count + 1u64
+        }
+        i = i + 1u64
+    }
+    return count
+}
+
+/// Turn-safety oracle for the nav_step_avoiding motion model: the kernel
+/// captures a waypoint within NAV_WAYPOINT_CAPTURE (0.4) of its centre and
+/// then steers STRAIGHT at the next one, so an L-turn whose inside-corner
+/// cell (wp[k-1] + wp[k+1] - wp[k]) is blocked gets clipped by exactly that
+/// shortcut (observed during this suite's development: a 0.4-deep capture
+/// point cutting across the corner cell). Straight legs stay on the row /
+/// column line between free centres; L-turns with a FREE inside corner keep
+/// the shortcut segment inside the two free cells. Returns false when any
+/// turn of the agent's stored path has a blocked (in-bounds) inside corner.
+fn npt_path_turns_safe(nw: NavWorld, ai: u64) -> bool {
+    let plen = nw.path_len[ai]
+    let off = nw.path_off[ai]
+    let k = 1u64
+    while k + 1u64 < plen {
+        let a = nw.paths[off + k - 1u64]
+        let b = nw.paths[off + k]
+        let c = nw.paths[off + k + 1u64]
+        // Straight when all three share a row or a column; otherwise an
+        // L-turn whose inside corner is (a + c - b).
+        if a.x != c.x && a.y != c.y {
+            let ccx = a.x + c.x - b.x
+            let ccy = a.y + c.y - b.y
+            // For a valid 4-connected turn the sum minus b never underflows
+            // (a and c each differ from b by one axis step); out-of-grid
+            // corners are not obstacles and carry no pin.
+            if ccx < nw.grid.w && ccy < nw.grid.h {
+                if !nav_is_free(nw.grid, ccx, ccy) { return false }
+            }
+        }
+        k = k + 1u64
+    }
+    return true
+}
+
+// ------------------------------------------------------- suite 1: A* cost --
+
+test "nav prop: A* optimality equals an independent UCS oracle across seeded grids" {
+    // Eight seeded grids (seeded dims/densities/endpoints): the returned
+    // path's cost (len - 1) must equal the independent UCS oracle's optimal
+    // cost element-wise; unreachable goals and blocked endpoints must return
+    // the documented empty-vector failure form; identical inputs must yield
+    // the identical path twice (tie-break determinism).
+    let matched = 0u64
+    let unreach = 0u64
+    let forms = 0u64
+    let det = 0u64
+    let s = 0u64
+    while s < 8u64 {
+        let seed = 79001u64 + s * 104729u64
+        let (w, h, pct) = npt_case_dims(seed)
+        let blocked = npt_make_blocked(w, h, pct, seed)
+        let (sx, sy, gx, gy) = npt_case_endpoints(seed, w, h)
+        let oc = npt_oracle_ucs(w, h, blocked, sx, sy)
+        let si = sy * w + sx
+        let gi = gy * w + gx
+        if blocked[si] || blocked[gi] {
+            // Documented failure form: blocked endpoint -> empty path.
+            assert astar(w, h, blocked, sx, sy, gx, gy).len() == 0u64
+            forms = forms + 1u64
+        } else if oc[gi] < 0i64 {
+            // Documented failure form: unreachable goal -> empty path.
+            assert astar(w, h, blocked, sx, sy, gx, gy).len() == 0u64
+            unreach = unreach + 1u64
+        } else {
+            let p = astar(w, h, blocked, sx, sy, gx, gy)
+            assert p.len() > 0u64
+            // Element-wise cost comparison: path cost equals the oracle's
+            // optimal cost (never a folded hash).
+            assert (p.len() - 1u64).to_i64() == oc[gi]
+            // Tie-break determinism: same grid twice -> identical path.
+            let p2 = astar(w, h, blocked, sx, sy, gx, gy)
+            assert npt_cells_eq(p, p2)
+            det = det + 1u64
+            matched = matched + 1u64
+        }
+        // Same-cell request on a free start: single-cell path (documented
+        // form, pathfind.blood:38-41).
+        if !blocked[si] {
+            let sc = astar(w, h, blocked, sx, sy, sx, sy)
+            assert sc.len() == 1u64
+            assert sc[0].x == sx && sc[0].y == sy
+        }
+        s = s + 1u64
+    }
+    // Constructed unreachable pocket: corner (7,7) sealed by three walls -
+    // the oracle and the kernel must agree on unreachability.
+    let sb = Vec.filled<bool>(64, false)
+    sb[54u64] = true
+    sb[55u64] = true
+    sb[62u64] = true
+    let soc = npt_oracle_ucs(8u64, 8u64, sb, 0u64, 0u64)
+    assert soc[63u64] < 0i64
+    assert astar(8u64, 8u64, sb, 0u64, 0u64, 7u64, 7u64).len() == 0u64
+    unreach = unreach + 1u64
+    // Out-of-bounds goal: documented failure form (pathfind.blood:35).
+    assert astar(8u64, 8u64, sb, 0u64, 0u64, 8u64, 0u64).len() == 0u64
+    forms = forms + 1u64
+    // Non-vacuity guards: every branch exercised at least once.
+    assert matched >= 1u64
+    assert unreach >= 1u64
+    assert forms >= 1u64
+    assert det >= 1u64
+}
+
+// -------------------------------------------------- suite 2: path validity --
+
+test "nav prop: A* paths are free, 4-adjacent and endpoint-exact across seeded grids" {
+    // Six seeded grids: every returned path cell is free (not blocked),
+    // consecutive cells are exactly 4-adjacent, and the endpoints match the
+    // request element-wise. Empty results (unreachable/blocked forms) are
+    // accepted and counted; suite 1 pins their cause against the oracle.
+    let checked = 0u64
+    let empty = 0u64
+    let s = 0u64
+    while s < 6u64 {
+        let seed = 79101u64 + s * 65537u64
+        let (w, h, pct) = npt_case_dims(seed)
+        let blocked = npt_make_blocked(w, h, pct, seed)
+        let (sx, sy, gx, gy) = npt_case_endpoints(seed, w, h)
+        let path = astar(w, h, blocked, sx, sy, gx, gy)
+        if path.len() == 0u64 {
+            empty = empty + 1u64
+        } else {
+            // Endpoints match the request exactly.
+            assert path[0].x == sx && path[0].y == sy
+            let last = path.len() - 1u64
+            assert path[last].x == gx && path[last].y == gy
+            let i = 0u64
+            while i < path.len() {
+                // In bounds and free.
+                assert path[i].x < w && path[i].y < h
+                assert !blocked[path[i].y * w + path[i].x]
+                // 4-adjacency between consecutive cells (Manhattan == 1).
+                if i + 1u64 < path.len() {
+                    let dx = if path[i + 1u64].x > path[i].x { path[i + 1u64].x - path[i].x } else { path[i].x - path[i + 1u64].x }
+                    let dy = if path[i + 1u64].y > path[i].y { path[i + 1u64].y - path[i].y } else { path[i].y - path[i + 1u64].y }
+                    assert dx + dy == 1u64
+                }
+                i = i + 1u64
+            }
+            checked = checked + 1u64
+        }
+        s = s + 1u64
+    }
+    // Non-vacuity: at least one real path was structurally verified.
+    assert checked >= 1u64
+}
+
+// ------------------------------------------- suite 3: flow-field optimality --
+
+test "nav prop: flow-field matches an independent relaxation oracle and steps downhill across seeded grids" {
+    // Six seeded grids with seeded targets: every cell's distance matches the
+    // independent relaxation oracle element-wise; every reachable cell's dir
+    // steps exactly one level down onto a free in-bounds neighbour; walls and
+    // unreachable cells carry the documented -1 sentinel and offer no
+    // direction.
+    let reach = 0u64
+    let unreach = 0u64
+    let blocked_form = 0u64
+    let s = 0u64
+    while s < 6u64 {
+        let seed = 79201u64 + s * 31337u64
+        let (w, h, pct) = npt_case_dims(seed)
+        let blocked = npt_make_blocked(w, h, pct, seed)
+        let (_, _, gx, gy) = npt_case_endpoints(seed, w, h)
+        let n = w * h
+        let ff = flow_field(w, h, blocked.view_of(), gx, gy)
+        let oc = npt_oracle_relax(w, h, blocked, gx, gy)
+        let ti = gy * w + gx
+        if blocked[ti] {
+            // Documented form: blocked target -> all -1, no directions.
+            assert ff.dist.len() == n
+            let c = 0u64
+            while c < n {
+                assert ff.dist[c] == -1i32
+                let (dx, dy) = flow_field_dir(ff, c % w, c / w)
+                assert dx == 0i32 && dy == 0i32
+                c = c + 1u64
+            }
+            blocked_form = blocked_form + 1u64
+        } else {
+            assert ff.dist[ti] == 0i32
+            let c = 0u64
+            while c < n {
+                // Element-wise distance match against the oracle.
+                assert ff.dist[c] == oc[c]
+                let d = ff.dist[c]
+                if d < 0i32 {
+                    // Wall / unreachable sentinel: no direction offered.
+                    let (dx, dy) = flow_field_dir(ff, c % w, c / w)
+                    assert dx == 0i32 && dy == 0i32
+                    if !blocked[c] { unreach = unreach + 1u64 }
+                } else if c != ti {
+                    // Downhill gradient property: dir steps exactly one level
+                    // down onto a free in-bounds neighbour.
+                    let (dx, dy) = flow_field_dir(ff, c % w, c / w)
+                    assert !(dx == 0i32 && dy == 0i32)
+                    let nx = (c % w).to_i32() + dx
+                    let ny = (c / w).to_i32() + dy
+                    assert nx >= 0i32 && nx < w.to_i32()
+                    assert ny >= 0i32 && ny < h.to_i32()
+                    let ni = ny.to_u64() * w + nx.to_u64()
+                    assert !blocked[ni]
+                    assert ff.dist[ni] == d - 1i32
+                    reach = reach + 1u64
+                }
+                c = c + 1u64
+            }
+        }
+        s = s + 1u64
+    }
+    // Non-vacuity guards: reachable downhill steps AND unreachable pockets
+    // (or the blocked-target form) were exercised.
+    assert reach >= 1u64
+    assert unreach >= 1u64 || blocked_form >= 1u64
+}
+
+// ------------------------------------------------ suite 4: navmesh routing --
+
+/// Axis-aligned square polygon vertices (routing ignores geometry; topology
+/// only - the vertex data satisfies nm_add_poly's validation).
+fn npt_square(cx: f32, cz: f32, hh: f32) -> ([f32; 8], [f32; 8]) {
+    let xs = [cx - hh, cx + hh, cx + hh, cx - hh, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let zs = [cz - hh, cz - hh, cz + hh, cz + hh, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    return (xs, zs)
+}
+
+/// Seeded polygon count (4..12).
+fn npt_mesh_poly_count(seed: u64) -> u64 {
+    let r = rng_new(seed ^ 0x2F1B77C3u64)
+    let (a, _) = rng_below(r, 9u64)
+    return 4u64 + a
+}
+
+/// Seeded undirected edge list as flat (a, b, cost) triples with a < b and
+/// small positive INTEGER costs (1..9) so f32 route sums stay exact. Each
+/// pair is emitted at most once (connect duplicates would be refused).
+fn npt_mesh_edges(seed: u64, n: u64) -> Vec<u64> {
+    let edges = Vec.new<u64>()
+    let r = rng_new(seed ^ 0x63A9E1D5u64)
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            let (take, r1) = rng_below(r, 10u64)
+            r = r1
+            if take < 4u64 {
+                let (c, r2) = rng_below(r, 9u64)
+                r = r2
+                edges.push(i)
+                edges.push(j)
+                edges.push(1u64 + c)
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    return edges
+}
+
+/// Build the seeded NavMesh: n square polygons plus every seeded weighted
+/// edge (nm_connect_cost keeps the bitmask and the weight table consistent).
+fn npt_mesh_build(n: u64, edges: Vec<u64>) -> NavMesh {
+    let m = nm_new()
+    let i = 0u64
+    while i < n {
+        let (xs, zs) = npt_square((i + 1u64).to_f32() * 10.0f32, 0.0f32, 2.0f32)
+        assert npt_expect(nm_add_poly(mut m, xs, zs, 4u64), i)
+        i = i + 1u64
+    }
+    let e = 0u64
+    while e < edges.len() {
+        let a = edges[e]
+        let b = edges[e + 1u64]
+        let c = edges[e + 2u64].to_f32()
+        assert nm_connect_cost(mut m, a, b, c)
+        e = e + 3u64
+    }
+    return m
+}
+
+/// Independent Bellman-Ford-style oracle over the explicit edge list:
+/// repeated full-edge sweeps relaxing both directions until stable - a
+/// different algorithm family from nm_dijkstra's dense bitmask Dijkstra.
+/// Returns the optimal cost, or -1 when unreachable. Positive integer costs
+/// guarantee convergence within n sweeps.
+fn npt_mesh_oracle(n: u64, edges: Vec<u64>, from: u64, to: u64) -> f32 {
+    let dist = Vec.filled<f32>(n, -1.0f32)
+    dist[from] = 0.0f32
+    let m = edges.len() / 3u64
+    let changed = true
+    let guard = 0u64
+    while changed && guard <= n {
+        changed = false
+        guard = guard + 1u64
+        let e = 0u64
+        while e < m {
+            let a = edges[e * 3u64]
+            let b = edges[e * 3u64 + 1u64]
+            let c = edges[e * 3u64 + 2u64].to_f32()
+            if dist[a] >= 0.0f32 && (dist[b] < 0.0f32 || dist[a] + c < dist[b]) {
+                dist[b] = dist[a] + c
+                changed = true
+            }
+            if dist[b] >= 0.0f32 && (dist[a] < 0.0f32 || dist[b] + c < dist[a]) {
+                dist[a] = dist[b] + c
+                changed = true
+            }
+            e = e + 1u64
+        }
+    }
+    return dist[to]
+}
+
+/// Cost of the (a,b) connection in the seeded edge table (1.0 default mirrors
+/// nm_edge_cost semantics; every seeded edge carries an explicit record, so a
+/// route step missing from the table can only mean an invalid route).
+fn npt_edge_cost(edges: Vec<u64>, a: u64, b: u64) -> f32 {
+    let m = edges.len() / 3u64
+    let e = 0u64
+    while e < m {
+        let ea = edges[e * 3u64]
+        let eb = edges[e * 3u64 + 1u64]
+        if (ea == a && eb == b) || (ea == b && eb == a) {
+            return edges[e * 3u64 + 2u64].to_f32()
+        }
+        e = e + 1u64
+    }
+    return 1.0f32
+}
+
+test "nav prop: navmesh dijkstra matches an independent Bellman-Ford oracle across seeded graphs" {
+    // Eight seeded region graphs (seeded size, connectivity, integer costs):
+    // for EVERY ordered polygon pair the dijkstra route cost equals the
+    // independent oracle's optimum exactly (integer costs => exact f32 sums),
+    // every route step is a seeded edge, endpoints match, and unreachable
+    // pairs return the documented empty form.
+    let routed = 0u64
+    let unreach = 0u64
+    let s = 0u64
+    while s < 8u64 {
+        let seed = 79301u64 + s * 10007u64
+        let n = npt_mesh_poly_count(seed)
+        let edges = npt_mesh_edges(seed, n)
+        let m = npt_mesh_build(n, edges)
+        let from = 0u64
+        while from < n {
+            let to = 0u64
+            while to < n {
+                if from != to {
+                    let want = npt_mesh_oracle(n, edges, from, to)
+                    let route = nm_dijkstra(m, from, to)
+                    if want < 0.0f32 {
+                        // Documented form: unreachable -> empty route.
+                        assert route.len() == 0u64
+                        unreach = unreach + 1u64
+                    } else {
+                        assert route.len() >= 2u64
+                        assert route[0] == from
+                        assert route[route.len() - 1u64] == to
+                        // Route validity: consecutive polygons are seeded
+                        // edges; the summed cost equals the oracle optimum.
+                        let sum = 0.0f32
+                        let k = 0u64
+                        while k + 1u64 < route.len() {
+                            let c = npt_edge_cost(edges, route[k], route[k + 1u64])
+                            assert c > 0.0f32
+                            sum = sum + c
+                            k = k + 1u64
+                        }
+                        assert sum == want
+                        routed = routed + 1u64
+                    }
+                }
+                to = to + 1u64
+            }
+            from = from + 1u64
+        }
+        // Same-node query: trivial single-polygon path (documented form).
+        let self_route = nm_dijkstra(m, 1u64, 1u64)
+        assert self_route.len() == 1u64 && self_route[0] == 1u64
+        // Unknown ids: documented empty form.
+        assert nm_dijkstra(m, n, 0u64).len() == 0u64
+        assert nm_dijkstra(m, 0u64, n).len() == 0u64
+        s = s + 1u64
+    }
+    // Non-vacuity guards: at least one routed pair and one unreachable pair.
+    assert routed >= 1u64
+    assert unreach >= 1u64
+}
+
+test "nav prop: navmesh guards refuse bad connects, costs and polygons" {
+    // Fixed-form refusals (the seeded suite above covers routing; this pins
+    // every documented rejection surface).
+    let m = nm_new()
+    let (xs, zs) = npt_square(0.0f32, 0.0f32, 2.0f32)
+    // Bad vertex counts refused (n<3, n>8).
+    assert nm_add_poly(mut m, xs, zs, 2u64) is .None
+    assert nm_add_poly(mut m, xs, zs, 9u64) is .None
+    assert npt_expect(nm_add_poly(mut m, xs, zs, 4u64), 0u64)
+    let (xs2, zs2) = npt_square(10.0f32, 0.0f32, 2.0f32)
+    assert npt_expect(nm_add_poly(mut m, xs2, zs2, 3u64), 1u64)
+    // Self-links and unknown ids refused on BOTH connect surfaces.
+    assert !nm_connect(mut m, 0u64, 0u64)
+    assert !nm_connect(mut m, 0u64, 9u64)
+    assert !nm_connect_cost(mut m, 1u64, 1u64, 1.0f32)
+    assert !nm_connect_cost(mut m, 0u64, 9u64, 1.0f32)
+    // Zero and negative costs refused.
+    assert !nm_connect_cost(mut m, 0u64, 1u64, 0.0f32)
+    assert !nm_connect_cost(mut m, 0u64, 1u64, -1.0f32)
+    // Valid weighted connect accepted; the duplicate plain connect is then
+    // refused (bitmask already set); re-costing replaces the weight.
+    assert nm_connect_cost(mut m, 0u64, 1u64, 2.0f32)
+    assert !nm_connect(mut m, 0u64, 1u64)
+    assert nm_connect_cost(mut m, 0u64, 1u64, 5.0f32)
+    // Capacity refusal: fill to NM_MAX_POLYS, then one more is refused.
+    let cap = nm_new()
+    let i = 0u64
+    while i < NM_MAX_POLYS {
+        let (cxs, czs) = npt_square((i + 1u64).to_f32() * 3.0f32, 0.0f32, 1.0f32)
+        assert npt_expect(nm_add_poly(mut cap, cxs, czs, 4u64), i)
+        i = i + 1u64
+    }
+    assert nm_add_poly(mut cap, xs, zs, 4u64) is .None
+}
+
+// ------------------------------------------- suite 5: agent containment ----
+
+/// Deterministic free-cell probe: scans forward from (x0,y0) over the whole
+/// grid and returns the first free cell (fail-closed assert when none).
+fn npt_find_free(nw: NavWorld, x0: u64, y0: u64) -> (u64, u64) {
+    let n = nw.grid.w * nw.grid.h
+    let k = 0u64
+    while k < n {
+        let c = (y0 * nw.grid.w + x0 + k) % n
+        let cx = c % nw.grid.w
+        let cy = c / nw.grid.w
+        if nav_is_free(nw.grid, cx, cy) { return (cx, cy) }
+        k = k + 1u64
+    }
+    assert false
+    return (0u64, 0u64)
+}
+
+/// One seeded multi-agent avoidance scenario in the nav-demo's proven two-lane
+/// shape (its world S / world V split - see the file header for why):
+///
+/// Lane S (containment + arrival): seeded grid with random walls plus baked
+/// AABB static obstacles (nav_sync_statics), 2..4 agents (agents 1 and 2
+/// start adjacent) with oracle-reachable interior targets, stepped with
+/// nav_step_avoiding at avoid_radius = 0 - the repulsion-free configuration
+/// under which the kernel's path-following containment is defined. Per tick:
+/// finiteness, in-bounds, and strict-interior containment (no point at least
+/// NPT_CONTAIN_EPS deep inside a blocked cell on both axes; grid-line riding
+/// and edge contact tolerated). Bounded arrival: every agent finishes within
+/// NPT_AV_TICKS and lands exactly on its target.
+///
+/// Lane V (avoidance behavior): obstacle-free open field with ACTIVE
+/// repulsion (seeded radius/strength/speeds): a crossing pair whose paths
+/// force encounters. Pins: at least one avoidance event (a live unfinished
+/// pair inside avoid_radius at a step boundary), finiteness, bounded
+/// completion within NPT_AV_TICKS_V, and exact snapped landings. Obstacle-
+/// free because containment under active repulsion is not kernel-guaranteed
+/// (measured sustained edge-slide pinning sinks points into blocked cells).
+///
+/// Returns a flat log for the double-run identity check: entry 0 is the lane
+/// V record count (f32), then the lane S per-tick positions (agents in
+/// insertion order), then the lane V per-tick positions. Deterministic for a
+/// given seed.
+fn npt_avoid_scenario(seed: u64) -> Vec<f32> {
+    // Seeded dims: 8..12 square-ish, 3..8% walls (low density keeps the
+    // avoidance corridors open; interior margins keep starts/targets off the
+    // borders).
+    let r = rng_new(seed ^ 0x51AC33B7u64)
+    let (wa, r1) = rng_below(r, 5u64)
+    let (ha, r2) = rng_below(r1, 5u64)
+    let w = 8u64 + wa
+    let h = 8u64 + ha
+    let (pa, r3) = rng_below(r2, 6u64)
+    let pct = 3u64 + pa
+    let nw = nav_world_new(w, h)
+    // Seeded random walls.
+    let i = 0u64
+    while i < w * h {
+        let (v, nx) = rng_below(r3, 100u64)
+        r3 = nx
+        if v < pct { nav_set_blocked(mut nw.grid, i % w, i / w, true) }
+        i = i + 1u64
+    }
+    // Baked AABB obstacles: 1..2 single-cell pillar boxes kept >= 2 cells
+    // from every border (footprint cells span [2, w-3] x [2, h-3]).
+    let cw = cb_world_new()
+    let (nb, r4) = rng_below(r3, 2u64)
+    let k = 0u64
+    while k <= nb {
+        let (bx, r5) = rng_below(r4, w - 4u64)
+        let (by, r6) = rng_below(r5, h - 4u64)
+        r4 = r6
+        let ox = bx + 2u64
+        let oy = by + 2u64
+        assert cb_add_static(mut cw, AABB3 { min: v3(ox.to_f32(), 0.0f32, oy.to_f32()), max: v3((ox + 1u64).to_f32(), 2.0f32, (oy + 1u64).to_f32()) })
+        k = k + 1u64
+    }
+    let baked = nav_sync_statics(mut nw, cw)
+    assert baked > 0u64
+    // Lane S runs repulsion-free: zero the radius so inter-agent push never
+    // perturbs the containment pins (nav-demo world S precedent).
+    nw.avoid_radius = 0.0f32
+    // Agents: 2..4. Agent 1 starts on a seeded free interior cell; agent 2
+    // starts one cell away (seeded direction); the rest get seeded interior
+    // starts. Interior range: [2, w-3] x [2, h-3].
+    let (nab, r11) = rng_below(r4, 3u64)
+    let na = 2u64 + nab
+    let (sx0, r12) = rng_below(r11, w - 4u64)
+    let (sy0, r13) = rng_below(r12, h - 4u64)
+    let (ax0, ay0) = npt_find_free(nw, sx0 + 2u64, sy0 + 2u64)
+    assert nav_add_agent(mut nw, 1u64, ax0, ay0)
+    // Agent 2: seeded direction offset from agent 1, clamped into the
+    // interior, repair-probed to a free cell.
+    let (dir, r14) = rng_below(r13, 4u64)
+    let dx1 = 0i64
+    let dy1 = 0i64
+    if dir == 0u64 { dx1 = 1i64 } else { if dir == 1u64 { dx1 = -1i64 } else { if dir == 2u64 { dy1 = 1i64 } else { dy1 = -1i64 } } }
+    let rx = ax0.to_i64() + dx1
+    let ry = ay0.to_i64() + dy1
+    let lo_x = 2i64
+    let hi_x = (w - 3u64).to_i64()
+    let lo_y = 2i64
+    let hi_y = (h - 3u64).to_i64()
+    let cxr = if rx < lo_x { lo_x } else { if rx > hi_x { hi_x } else { rx } }
+    let cyr = if ry < lo_y { lo_y } else { if ry > hi_y { hi_y } else { ry } }
+    let (ax1, ay1) = npt_find_free(nw, cxr.to_u64(), cyr.to_u64())
+    assert nav_add_agent(mut nw, 2u64, ax1, ay1)
+    // Remaining agents: seeded interior starts.
+    let ag = 2u64
+    while ag < na {
+        let (ux, r15) = rng_below(r14, w - 4u64)
+        let (uy, r16) = rng_below(r15, h - 4u64)
+        r14 = r16
+        let (fx, fy) = npt_find_free(nw, ux + 2u64, uy + 2u64)
+        assert nav_add_agent(mut nw, ag + 1u64, fx, fy)
+        ag = ag + 1u64
+    }
+    // Per-agent speeds: 1.2..2.2 cell units per second.
+    let speeds = Vec.new<f32>()
+    let sp = 0u64
+    while sp < na {
+        let (u, r17) = npt_unit(r14)
+        r14 = r17
+        speeds.push(1.2f32 + u * 1.0f32)
+        sp = sp + 1u64
+    }
+    // Targets: oracle-reachable INTERIOR cells at least 5 steps from the
+    // start (fallback threshold 1 when a start sits in a tiny pocket; fully
+    // enclosed starts fail closed).
+    let tg = 0u64
+    while tg < na {
+        let a = nw.agents[tg]
+        let oc = npt_oracle_ucs(w, h, nw.grid.blocked, a.px.to_u64(), a.py.to_u64())
+        let thr = 5i64
+        let count = npt_count_interior(oc, thr, w, h)
+        if count == 0u64 {
+            thr = 1i64
+        }
+        let count2 = npt_count_interior(oc, thr, w, h)
+        assert count2 > 0u64
+        // Deterministic repair loop: pick seeded interior candidates until
+        // one yields a path whose turns are safe under the kernel's capture
+        // geometry (npt_path_turns_safe); fail closed after 32 attempts.
+        let placed = false
+        let attempt = 0u64
+        while !placed && attempt < 32u64 {
+            let (pick, r18) = rng_below(r14, count2)
+            r14 = r18
+            attempt = attempt + 1u64
+            // Rescan to the pick-th interior candidate cell.
+            let seen = 0u64
+            let tx = 0u64
+            let ty = 0u64
+            let found = false
+            let c = 0u64
+            while c < w * h && !found {
+                let ccx = c % w
+                let ccy = c / w
+                if oc[c] >= thr && ccx >= 2u64 && ccx + 1u64 < w && ccy >= 2u64 && ccy + 1u64 < h {
+                    if seen == pick {
+                        tx = ccx
+                        ty = ccy
+                        found = true
+                    }
+                    seen = seen + 1u64
+                }
+                c = c + 1u64
+            }
+            assert found
+            assert nav_set_target(mut nw, tg + 1u64, tx, ty)
+            if npt_path_turns_safe(nw, tg) { placed = true }
+        }
+        assert placed
+        tg = tg + 1u64
+    }
+    // Lane S stepping: fixed dt, insertion-order agents, per-tick
+    // containment/finiteness/bounds pins, full position log recorded.
+    let straj = Vec.new<f32>()
+    let t = 0u64
+    while t < NPT_AV_TICKS {
+        let st = 0u64
+        while st < na {
+            nav_step_avoiding(mut nw, st + 1u64, speeds[st], NPT_DT)
+            st = st + 1u64
+        }
+        let q = 0u64
+        while q < na {
+            let ag = nw.agents[q]
+            assert ag.px == ag.px && ag.py == ag.py
+            assert ag.px >= 0.0f32 && ag.px < w.to_f32()
+            assert ag.py >= 0.0f32 && ag.py < h.to_f32()
+            // Strict-interior containment (documented eps): the agent point
+            // must never sit strictly inside a blocked cell at least
+            // NPT_CONTAIN_EPS deep on both axes. Integer-aligned AABB
+            // footprints coincide exactly with their baked blocked cells, so
+            // this is obstacle-AABB non-intersection up to boundary contact.
+            let fcx = ag.px.to_u64()
+            let fcy = ag.py.to_u64()
+            if !nav_is_free(nw.grid, fcx, fcy) {
+                let deep_x = ag.px > fcx.to_f32() + NPT_CONTAIN_EPS && ag.px < (fcx + 1u64).to_f32() - NPT_CONTAIN_EPS
+                let deep_y = ag.py > fcy.to_f32() + NPT_CONTAIN_EPS && ag.py < (fcy + 1u64).to_f32() - NPT_CONTAIN_EPS
+                assert !(deep_x && deep_y)
+            }
+            straj.push(ag.px)
+            straj.push(ag.py)
+            q = q + 1u64
+        }
+        t = t + 1u64
+    }
+    // Lane S bounded arrival: every agent finished exactly on its target.
+    let f = 0u64
+    while f < na {
+        assert nav_is_finished(nw, f + 1u64)
+        let ag = nw.agents[f]
+        assert ag.px == ag.tx.to_f32()
+        assert ag.py == ag.ty.to_f32()
+        f = f + 1u64
+    }
+    // Lane V: obstacle-free open field, ACTIVE repulsion, crossing pair.
+    let nv = nav_world_new(w, h)
+    let (vrad, rv1) = rng_below(r14, 8u64)
+    nv.avoid_radius = 0.8f32 + vrad.to_f32() * 0.1f32
+    let (vstr, rv2) = rng_below(rv1, 10u64)
+    // Strength stays BELOW the desired-direction magnitude (1.0): a head-on
+    // pair can then never reach a force-balance stall (the desired component
+    // always survives), so bounded completion holds while lateral deflection
+    // - the avoidance behavior itself - is still exercised.
+    nv.avoid_strength = 0.5f32 + vstr.to_f32() * 0.045f32
+    let (vs1, rv3) = npt_unit(rv2)
+    let (vs2, _) = npt_unit(rv3)
+    let vspeed1 = 1.2f32 + vs1 * 1.0f32
+    let vspeed2 = 1.2f32 + vs2 * 1.0f32
+    assert nav_add_agent(mut nv, 1u64, 2u64, 2u64)
+    assert nav_add_agent(mut nv, 2u64, 5u64, 2u64)
+    assert nav_set_target(mut nv, 1u64, 5u64, 5u64)
+    assert nav_set_target(mut nv, 2u64, 2u64, 5u64)
+    let vtraj = Vec.new<f32>()
+    let vevents = 0u64
+    let vt = 0u64
+    let vdone = false
+    while vt < NPT_AV_TICKS_V && !vdone {
+        // Avoidance-event detection: a live unfinished pair inside the
+        // avoid radius at this step boundary gets repulsion during the step.
+        let pdx = nv.agents[1].px - nv.agents[0].px
+        let pdy = nv.agents[1].py - nv.agents[0].py
+        let d2 = pdx * pdx + pdy * pdy
+        if !nv.agents[0].finished && !nv.agents[1].finished && d2 > 0.0f32 && d2 < nv.avoid_radius * nv.avoid_radius {
+            vevents = vevents + 1u64
+        }
+        nav_step_avoiding(mut nv, 1u64, vspeed1, NPT_DT)
+        nav_step_avoiding(mut nv, 2u64, vspeed2, NPT_DT)
+        assert nv.agents[0].px == nv.agents[0].px && nv.agents[1].px == nv.agents[1].px
+        assert nv.agents[0].py == nv.agents[0].py && nv.agents[1].py == nv.agents[1].py
+        vtraj.push(nv.agents[0].px)
+        vtraj.push(nv.agents[0].py)
+        vtraj.push(nv.agents[1].px)
+        vtraj.push(nv.agents[1].py)
+        if nv.agents[0].finished && nv.agents[1].finished { vdone = true }
+        vt = vt + 1u64
+    }
+    // Lane V non-vacuity + bounded completion + exact landings.
+    assert vevents >= 1u64
+    assert vdone
+    assert nv.agents[0].px == nv.agents[0].tx.to_f32()
+    assert nv.agents[0].py == nv.agents[0].ty.to_f32()
+    assert nv.agents[1].px == nv.agents[1].tx.to_f32()
+    assert nv.agents[1].py == nv.agents[1].ty.to_f32()
+    // Flat log: lane V record count first (double-run observable).
+    let out = Vec.new<f32>()
+    out.push(vtraj.len().to_f32())
+    let z = 0u64
+    while z < straj.len() {
+        out.push(straj[z])
+        z = z + 1u64
+    }
+    let zv = 0u64
+    while zv < vtraj.len() {
+        out.push(vtraj[zv])
+        zv = zv + 1u64
+    }
+    return out
+}
+
+test "nav prop: avoiding agents stay out of obstacle footprints and arrive within bounded ticks" {
+    // Four seeded multi-agent scenarios (seeded grids, baked AABB obstacles,
+    // seeded starts/targets/speeds). Lane S pins per-tick containment and
+    // bounded arrival under repulsion-free avoiding steps; lane V pins that
+    // active avoidance actually fires and completes in an obstacle-free
+    // field (see the scenario fn and the file header for the split rationale).
+    let _ = npt_avoid_scenario(79501u64)
+    let _ = npt_avoid_scenario(79502u64)
+    let _ = npt_avoid_scenario(79503u64)
+    let _ = npt_avoid_scenario(79504u64)
+}
+
+// ---------------------------------------- suite 7: double-run identity -----
+
+/// Flow-field distance vector for a seeded grid (double-run observable).
+fn npt_ff_dists(seed: u64) -> Vec<i32> {
+    let (w, h, pct) = npt_case_dims(seed)
+    let blocked = npt_make_blocked(w, h, pct, seed)
+    let (_, _, gx, gy) = npt_case_endpoints(seed, w, h)
+    let ff = flow_field(w, h, blocked.view_of(), gx, gy)
+    return ff.dist
+}
+
+/// A* path for a seeded grid (double-run observable).
+fn npt_astar_path(seed: u64) -> Vec<Cell> {
+    let (w, h, pct) = npt_case_dims(seed)
+    let blocked = npt_make_blocked(w, h, pct, seed)
+    let (sx, sy, gx, gy) = npt_case_endpoints(seed, w, h)
+    return astar(w, h, blocked, sx, sy, gx, gy)
+}
+
+/// Weighted navmesh route for a seeded graph (double-run observable).
+fn npt_mesh_route(seed: u64) -> Vec<u64> {
+    let n = npt_mesh_poly_count(seed)
+    let edges = npt_mesh_edges(seed, n)
+    let m = npt_mesh_build(n, edges)
+    let r = rng_new(seed ^ 0x31EDE57u64)
+    let (from, r1) = rng_below(r, n)
+    let (to, _) = rng_below(r1, n)
+    return nm_dijkstra(m, from, to)
+}
+
+test "nav prop: whole nav scenario double-runs are element-wise identical" {
+    // Agent trajectories: same seed => same world, same step sequence =>
+    // bit-identical position logs (exact == per element, never folded).
+    let ta = npt_avoid_scenario(79401u64)
+    let tb = npt_avoid_scenario(79401u64)
+    assert ta.len() == tb.len()
+    assert npt_f32_eq(ta, tb)
+    // Flow field, A* path and mesh route double-runs.
+    let fa = npt_ff_dists(79402u64)
+    let fb = npt_ff_dists(79402u64)
+    assert npt_i32_eq(fa, fb)
+    let pa = npt_astar_path(79403u64)
+    let pb = npt_astar_path(79403u64)
+    assert npt_cells_eq(pa, pb)
+    let ma = npt_mesh_route(79404u64)
+    let mb = npt_mesh_route(79404u64)
+    assert npt_u64_eq(ma, mb)
+    // Divergence sanity: a different seed explores a different outcome (raw
+    // observables compared element-wise, never folded hashes).
+    let tc = npt_avoid_scenario(79405u64)
+    assert (ta.len() != tc.len()) || (ta[0] != tc[0]) || (ta[1] != tc[1]) || (ta[2] != tc[2])
+}

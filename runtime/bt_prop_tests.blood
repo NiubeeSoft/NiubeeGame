@@ -1,0 +1,1648 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property-based tests for the behavior-tree kernel (campaign-4 round 79,
+// closing the coverage-map gap "behavior-tree kernel (bt_tick traversal,
+// resumption, auto-halt, decorators, serialization, Parallel tallies)" - the
+// engine's second differentiator after netcode determinism, previously under
+// example-based tests plus win-demo telemetry only). Follows the
+// R64/R70/R71/R72/R77 impl-fuzz precedent exactly: seeded deterministic
+// iteration via the engine xorshift RNG (rng_below for seed-derived integers,
+// per the R71 low-bit finding), element-wise assertions (never folded hashes
+// for equality), fail-closed loud asserts, non-vacuity guards per seed batch.
+//
+// Surface under test: runtime/bt.blood (the BtWorld kernel): bt_add/
+// bt_add_custom/bt_remove structure mutation, bt_tick traversal (frame
+// stacks, forest roots in table order, sequence/selector short-circuit,
+// stick semantics around RUNNING actions, terminal-state consumption and
+// re-arm, the auto-halt orphan sweep, inverter/cooldown decorators, the
+// Parallel N-of-M composite with its round-50 cross-tick tally side table),
+// bt_resolve's refusal matrix, bt_reset, and bt_save/bt_load's versioned
+// round trip with the integrity canary. The driver shape mirrors the real
+// consumer path (win-demo's bt_drive_enemy / the integration test's
+// bti_drive): bake perception into ctx, tick, switch on event tags game-side,
+// resolve what fired - so the properties exercise the shipped call pattern.
+//
+// Suites:
+//   1. determinism: identical seeded trees + identical tick sequences step to
+//      bit-identical states (element-wise per node field: state/timer/parent
+//      links/children order/clock/tallies), across double runs AND two
+//      independently built copies driven in lockstep (per-tick identity).
+//   2. serialization round-trip identity: save->load yields an element-wise
+//      identical node table + states + elapsed + tallies, and continued ticks
+//      after load match the un-saved twin tick-for-tick (the replay-identity
+//      claim for BT); the save point is pinned mid-activation (two RUNNING
+//      forced actions + a non-zero Parallel tally) so the round trip provably
+//      carries run state, not just structure.
+//   3. auto-halt invariant: over seeded tick sequences with short-circuiting
+//      decorators and flipping gates, RUNNING nodes outside the active set
+//      always return to IDLE by end of tick (element-wise scan every tick);
+//      no node is RUNNING across ticks unless genuinely mid-resumption (post-
+//      tick RUNNING implies START-this-tick or pre-tick RUNNING), every START
+//      leaves its node RUNNING, stale/duplicate resolve reports refuse with
+//      the full world element-wise unchanged, and the sweep's orphan path is
+//      observed (non-vacuity).
+//   4. Parallel tally invariants: over seeded child-success patterns the
+//      decision matches an independent hand-computed expectation per tick
+//      (instantaneous children: predicted success count -> predicted decision
+//      -> element-wise event pin + cleared side table), and the round-50
+//      cross-tick accumulation matches a shadow tally lane-by-lane every tick
+//      while an action child occupies the branch; threshold crossings fire
+//      exactly once (the fallback event appears on exactly one tick iff the
+//      decision failed).
+//   5. tree-mutation invariants: seeded add/remove churn keeps link integrity
+//      (no dangling parent/child/sibling refs, parent chains terminate, root
+//      chain walks cover exactly the live set) and insertion order for
+//      survivors, element-wise against a shadow list; every refusal (duplicate
+//      id, missing parent, parent-with-children, unknown id) leaves the world
+//      element-wise unchanged; the capacity contract pins at BT_MAX_NODES.
+//   6. non-vacuity guards per seed batch (at least one SUCCESS, one FAILURE,
+//      one resumption exercised per suite; the whole-scenario suite also
+//      exercises serialization).
+//   7. double-run identity of the whole scenario (build + drive + save/load +
+//      continued ticks + mutation churn, twice, element-wise).
+//
+// Fixture notes: the random builder stays far below every kernel cap (<= 18
+// nodes << BT_MAX_NODES, depth <= 5 << BT_MAX_DEPTH), so churn/add refusals
+// are probed explicitly instead of relying on cap collisions. Condition args
+// sit on a half-grid and halt-suite contexts on an integer grid so gates flip
+// often (the orphan path needs flips while an action occupies the tick).
+// Forced fixture roots (ids >= 500) guarantee each suite's critical path
+// structurally exists; the rest of the tree is seeded.
+// ============================================================================
+
+/// Element-wise world identity: clock, every node field (id, parent links,
+/// sibling links, kind, tag, arg, param_idx, state, timer) and the tally side
+/// table, lane by lane. Field compares beat a folded hash (no multiply trap
+/// class, mismatches pinpoint the lane); f32 lanes compare with == because
+/// both sides accumulate the identical operation sequence (bit-identical).
+fn bpt_world_eq(a: BtWorld, b: BtWorld) -> bool {
+    if a.elapsed != b.elapsed { return false }
+    if a.nodes.len() != b.nodes.len() { return false }
+    let i = 0u64
+    while i < a.nodes.len() {
+        let x = a.nodes[i]
+        let y = b.nodes[i]
+        if x.id != y.id { return false }
+        if x.parent != y.parent { return false }
+        if x.first_child != y.first_child { return false }
+        if x.next_sibling != y.next_sibling { return false }
+        if x.kind != y.kind { return false }
+        if x.tag != y.tag { return false }
+        if x.arg != y.arg { return false }
+        if x.param_idx != y.param_idx { return false }
+        if x.state != y.state { return false }
+        if x.timer != y.timer { return false }
+        i = i + 1u64
+    }
+    if a.ctrs.len() != b.ctrs.len() { return false }
+    let c = 0u64
+    while c < a.ctrs.len() {
+        if a.ctrs[c].node != b.ctrs[c].node { return false }
+        if a.ctrs[c].s != b.ctrs[c].s { return false }
+        if a.ctrs[c].f != b.ctrs[c].f { return false }
+        c = c + 1u64
+    }
+    return true
+}
+
+/// Element-wise event-stream identity (length + every field per event).
+fn bpt_events_eq(a: Vec<BtEvent>, b: Vec<BtEvent>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i].node != b[i].node { return false }
+        if a[i].kind != b[i].kind { return false }
+        if a[i].tag != b[i].tag { return false }
+        if a[i].arg != b[i].arg { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Node ids in table order (structural fingerprint for tick-phase stability
+/// and the mutation suite's shadow-list anchor).
+fn bpt_ids(w: BtWorld) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < w.nodes.len() {
+        out.push(w.nodes[i].id)
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Node states in table order (the per-tick scan snapshot).
+fn bpt_states(w: BtWorld) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < w.nodes.len() {
+        out.push(w.nodes[i].state)
+        i = i + 1u64
+    }
+    return out
+}
+
+/// State of a node id - fail-closed: an unknown id traps loudly on the assert
+/// instead of returning a sentinel that could mask a divergence.
+fn bpt_state_of(w: BtWorld, id: u64) -> u64 {
+    let f = bt_find(w, id)
+    if f.is_none() { assert false }
+    return w.nodes[f.unwrap_or(0u64)].state
+}
+
+/// Whether the event stream carries a START for the given node id.
+fn bpt_event_has(ev: Vec<BtEvent>, id: u64) -> bool {
+    let i = 0u64
+    while i < ev.len() {
+        if ev[i].node == id { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Uniform float in [0,1) from rng_below's 48-bit rejection space (R71: the
+/// first rng_f32 draw off a fresh seed is weakly mixed; rng_below is the
+/// sanctioned uniform integer source). Same helper idiom as ppt_unit.
+fn bpt_unit(r: Rng) -> (f32, Rng) {
+    let (v, r2) = rng_below(r, 1048576u64)
+    return (v.to_f32() / 1048576.0f32, r2)
+}
+
+/// Uniform float in [lo, hi) from the unit draw.
+fn bpt_range(r: Rng, lo: f32, hi: f32) -> (f32, Rng) {
+    let (f, r2) = bpt_unit(r)
+    return (lo + f * (hi - lo), r2)
+}
+
+/// Continuous context in [-6, 6) per slot (the det/serial/scenario suites).
+fn bpt_ctx_cont(r: Rng) -> ([f32; 8], Rng) {
+    let (f0, r1) = bpt_unit(r)
+    let (f1, r2) = bpt_unit(r1)
+    let (f2, r3) = bpt_unit(r2)
+    let (f3, r4) = bpt_unit(r3)
+    let (f4, r5) = bpt_unit(r4)
+    let (f5, r6) = bpt_unit(r5)
+    let (f6, r7) = bpt_unit(r6)
+    let (f7, r8) = bpt_unit(r7)
+    return ([f0 * 12.0f32 - 6.0f32, f1 * 12.0f32 - 6.0f32, f2 * 12.0f32 - 6.0f32, f3 * 12.0f32 - 6.0f32,
+             f4 * 12.0f32 - 6.0f32, f5 * 12.0f32 - 6.0f32, f6 * 12.0f32 - 6.0f32, f7 * 12.0f32 - 6.0f32], r8)
+}
+
+/// Fixed-step dt in [0.005, 0.050] (win-demo's per-tick cadence ballpark).
+fn bpt_dt(r: Rng) -> (f32, Rng) {
+    let (v, r2) = rng_below(r, 46u64)
+    return (0.005f32 + v.to_f32() * 0.001f32, r2)
+}
+
+/// Create one seeded node (kind/tag/arg/param drawn from the stream) and add
+/// it under `parent`. Returns the advanced RNG and the planned child count (0
+/// for leaves or when the depth cap / node budget blocks expansion; the caller
+/// pushes admitted composites onto its worklist). Kinds span the full v1 set
+/// so every suite sees decorators and Parallel nodes; condition slots 8/9
+/// appear sometimes and fail closed at evaluation (the documented
+/// out-of-range contract).
+fn bpt_make_node(mut w: BtWorld, r: Rng, id: u64, parent: i64, depth: u64, max_depth: u64) -> (Rng, u64) {
+    let cur = r
+    let (kv, r1) = rng_below(cur, 14u64)
+    cur = r1
+    // Kind distribution: SEQ/SEL/COND/ACT pairs, INV, CD, PAR pair, COND bias.
+    let kind = if kv < 2u64 { BT_KIND_SEQUENCE }
+        else if kv < 4u64 { BT_KIND_SELECTOR }
+        else if kv < 6u64 { BT_KIND_CONDITION }
+        else if kv < 8u64 { BT_KIND_ACTION }
+        else if kv == 8u64 { BT_KIND_INVERTER }
+        else if kv == 9u64 { BT_KIND_COOLDOWN }
+        else if kv < 12u64 { BT_KIND_PARALLEL }
+        else { BT_KIND_CONDITION }
+    let tag = 0u64
+    let arg = 0.0f32
+    let pidx = 0u64
+    let plan = 0u64
+    if kind == BT_KIND_CONDITION {
+        let (kt, r2) = rng_below(cur, 3u64)
+        cur = r2
+        tag = kt
+        let (av, r3) = bpt_range(cur, -3.0f32, 3.0f32)
+        cur = r3
+        // Half-grid args keep comparisons crisp against the grids below.
+        arg = (av * 2.0f32).to_i64().to_f32() / 2.0f32
+        let (pv, r4) = rng_below(cur, 10u64)
+        cur = r4
+        pidx = pv
+    } else if kind == BT_KIND_ACTION {
+        // Unique-per-node tags so event pins can name the firing node.
+        tag = 100u64 + id
+        let (av, r5) = bpt_range(cur, -2.0f32, 2.0f32)
+        cur = r5
+        arg = av
+    } else if kind == BT_KIND_COOLDOWN {
+        let (av, r6) = bpt_range(cur, 0.3f32, 1.5f32)
+        cur = r6
+        arg = av
+        plan = 1u64
+    } else if kind == BT_KIND_PARALLEL {
+        let (cv, r7) = rng_below(cur, 3u64)
+        cur = r7
+        plan = cv + 1u64
+        // Threshold drawn AFTER the child count: 0..plan (0 = vacuous success).
+        let (thv, r8) = rng_below(cur, plan + 1u64)
+        cur = r8
+        arg = thv.to_f32()
+    } else {
+        // Sequence / selector: 1..3 children; inverter: exactly one.
+        if kind == BT_KIND_INVERTER {
+            plan = 1u64
+        } else {
+            let (cv, r9) = rng_below(cur, 3u64)
+            cur = r9
+            plan = cv + 1u64
+        }
+    }
+    assert bt_add_custom(mut w, id, parent, kind, tag, arg, pidx)
+    // Worklist admission: composites below the depth cap, within the budget.
+    if plan > 0u64 && depth < max_depth && w.nodes.len() < 18u64 {
+        return (cur, plan)
+    }
+    return (cur, 0u64)
+}
+
+/// Seeded random tree: 1..2 composite roots, BFS expansion to depth 2..4,
+/// hard budget of 18 nodes (far below BT_MAX_NODES) so every structural
+/// refusal stays probeable. Deterministic for a given seed; two calls agree
+/// element-wise.
+fn bpt_build_random(seed: u64) -> BtWorld {
+    let w = bt_world_new()
+    let r0 = rng_new(seed * 2654435761u64 + 79u64)
+    let (nr, r1) = rng_below(r0, 3u64)
+    let (md, r2) = rng_below(r1, 3u64)
+    let max_depth = md + 2u64
+    let cur = r2
+    let wl_ids = Vec.new<u64>()
+    let wl_deps = Vec.new<u64>()
+    let wl_cnts = Vec.new<u64>()
+    let next_id = 1u64
+    let i = 0u64
+    while i < nr + 1u64 {
+        // Roots are always composites (SEQ/SEL) so every forest expands.
+        let (rk, r3) = rng_below(cur, 2u64)
+        let rkind = if rk == 0u64 { BT_KIND_SEQUENCE } else { BT_KIND_SELECTOR }
+        assert bt_add(mut w, next_id, BT_NO_PARENT, rkind, 0u64, 0.0f32)
+        let (cv, r4) = rng_below(r3, 3u64)
+        wl_ids.push(next_id)
+        wl_deps.push(0u64)
+        wl_cnts.push(cv + 1u64)
+        next_id = next_id + 1u64
+        i = i + 1u64
+    }
+    // BFS expansion: parents always pre-exist (cycles stay structurally impossible).
+    let head = 0u64
+    while head < wl_ids.len() {
+        let pid = wl_ids[head]
+        let pdepth = wl_deps[head]
+        let cnt = wl_cnts[head]
+        head = head + 1u64
+        let j = 0u64
+        while j < cnt {
+            if w.nodes.len() >= 18u64 { break }
+            let (r5, plan) = bpt_make_node(mut w, cur, next_id, pid.to_i64(), pdepth + 1u64, max_depth)
+            cur = r5
+            if plan > 0u64 {
+                wl_ids.push(next_id)
+                wl_deps.push(pdepth + 1u64)
+                wl_cnts.push(plan)
+            }
+            next_id = next_id + 1u64
+            j = j + 1u64
+        }
+    }
+    assert w.nodes.len() >= 2u64
+    return w
+}
+
+/// Forced chase-shape root for the auto-halt suite (ids >= 500 keep it clear
+/// of builder ids): SEL[SEQ[gate(slot0 GT 0), ACT503], CD[ACT512],
+/// INV[SEQ[gate(slot2 GT 0), ACT510]]]. The gate branch is the orphan farm (a
+/// held action whose gate flips mid-hold is swept), the cooldown branch pins
+/// decorator re-entry blocking, and the inverter branch pins decorator-driven
+/// short-circuit. Insertion order gives the later branches their fall-through
+/// turns when earlier branches stick or fail.
+fn bpt_append_halt_root(mut w: BtWorld) {
+    assert bt_add(mut w, 500u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 501u64, 500i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add_custom(mut w, 502u64, 501i64, BT_KIND_CONDITION, BT_COND_GT, 0.0f32, 0u64)
+    assert bt_add(mut w, 503u64, 501i64, BT_KIND_ACTION, 503u64, 0.0f32)
+    assert bt_add(mut w, 511u64, 500i64, BT_KIND_COOLDOWN, 0u64, 0.15f32)
+    assert bt_add(mut w, 512u64, 511i64, BT_KIND_ACTION, 512u64, 0.0f32)
+    assert bt_add(mut w, 507u64, 500i64, BT_KIND_INVERTER, 0u64, 0.0f32)
+    assert bt_add(mut w, 508u64, 507i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add_custom(mut w, 509u64, 508i64, BT_KIND_CONDITION, BT_COND_GT, 0.0f32, 2u64)
+    assert bt_add(mut w, 510u64, 508i64, BT_KIND_ACTION, 510u64, 0.0f32)
+}
+
+/// Serialization fixture: the random body plus two forced pulse roots that
+/// guarantee non-default run state at the save point regardless of the seeded
+/// body: ACT900 (bare unconditional root - fires START on tick 1 under ANY
+/// context) and SEQ[PAR(thr=2)[COND(slot0 FLAG), ACT913]] (the Parallel runs
+/// EVERY child, so ACT913 fires on tick 1 regardless of the condition and the
+/// side table carries a non-zero tally into the save).
+fn bpt_serial_fixture(seed: u64) -> BtWorld {
+    let w = bpt_build_random(seed)
+    assert bt_add(mut w, 900u64, BT_NO_PARENT, BT_KIND_ACTION, 900u64, 0.0f32)
+    assert bt_add(mut w, 910u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add_custom(mut w, 911u64, 910i64, BT_KIND_PARALLEL, 0u64, 2.0f32, 0u64)
+    assert bt_add_custom(mut w, 912u64, 911i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 0u64)
+    assert bt_add(mut w, 913u64, 911i64, BT_KIND_ACTION, 913u64, 0.0f32)
+    return w
+}
+
+/// Index of the tally entry for a node id, or a sentinel past any legal
+/// position so a missing entry fails loudly on the following field asserts.
+fn bpt_ctr_of(w: BtWorld, id: u64) -> u64 {
+    let i = 0u64
+    while i < w.ctrs.len() {
+        if w.ctrs[i].node == id { return i }
+        i = i + 1u64
+    }
+    return 1000000u64
+}
+
+/// External mirror of the kernel's tally-consistency contract (bt_struct_ok's
+/// lanes, checked from outside): every Parallel node owns exactly one entry,
+/// every entry names an existing Parallel node, no duplicates.
+fn bpt_ctrs_consistent(w: BtWorld) -> bool {
+    let i = 0u64
+    while i < w.nodes.len() {
+        if w.nodes[i].kind == BT_KIND_PARALLEL {
+            let n = 0u64
+            let j = 0u64
+            while j < w.ctrs.len() {
+                if w.ctrs[j].node == w.nodes[i].id { n = n + 1u64 }
+                j = j + 1u64
+            }
+            if n != 1u64 { return false }
+        }
+        i = i + 1u64
+    }
+    let c = 0u64
+    while c < w.ctrs.len() {
+        let owner = bt_find(w, w.ctrs[c].node)
+        if owner.is_none() { return false }
+        if w.nodes[owner.unwrap_or(0u64)].kind != BT_KIND_PARALLEL { return false }
+        let d = 0u64
+        let e = 0u64
+        while e < w.ctrs.len() {
+            if e != c && w.ctrs[e].node == w.ctrs[c].node { d = d + 1u64 }
+            e = e + 1u64
+        }
+        if d != 0u64 { return false }
+        c = c + 1u64
+    }
+    return true
+}
+
+/// Link-membership oracle against the shadow list: the none sentinel passes;
+/// any other link must name a live id.
+fn bpt_link_live(shadow: Vec<u64>, link: i64) -> bool {
+    if link < 0i64 { return true }
+    return shadow.contains(link.to_u64())
+}
+
+/// Shadow depth of a live id (fail-closed: unknown ids trap loudly).
+fn bpt_shadow_depth(shadow: Vec<u64>, depths: Vec<u64>, id: u64) -> u64 {
+    let k = 0u64
+    while k < shadow.len() {
+        if shadow[k] == id { return depths[k] }
+        k = k + 1u64
+    }
+    assert false
+    return 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1: determinism. Identical seeded trees + identical tick sequences step
+// to bit-identical states, across double runs AND two independently built
+// copies driven in lockstep (per-tick element-wise identity, not just final).
+
+/// One seeded determinism run: random tree, 24..39 ticks of continuous ctx /
+/// fixed-step dt, resolve policy per seed (immediate win-demo style, or held
+/// 1..3 ticks). Returns the final world and observations
+/// [ticks, events, zero-event ticks, accepted resolves].
+fn bpt_det_run(seed: u64) -> (BtWorld, Vec<u64>) {
+    let w = bpt_build_random(seed)
+    let ticks = 24u64 + seed % 16u64
+    let cur = rng_new(seed * 40503u64 + 79u64)
+    let (mode_v, r1) = rng_below(cur, 2u64)
+    let immediate = mode_v == 0u64
+    let events_total = 0u64
+    let zero_ticks = 0u64
+    let resolves_ok = 0u64
+    let pend_ids = Vec.new<u64>()
+    let pend_ok = Vec.new<bool>()
+    let pend_due = Vec.new<u64>()
+    let t = 0u64
+    while t < ticks {
+        // Due resolves land before the walk (host-duty ordering). A held node
+        // may have been orphaned by a gate flip since its START: such a report
+        // has nothing to resolve and both runs skip it identically.
+        let keep_ids = Vec.new<u64>()
+        let keep_ok = Vec.new<bool>()
+        let keep_due = Vec.new<u64>()
+        let pi = 0u64
+        while pi < pend_ids.len() {
+            if pend_due[pi] == t {
+                let nid = pend_ids[pi]
+                if bpt_state_of(w, nid) == BT_STATE_RUNNING {
+                    assert bt_resolve(mut w, nid, pend_ok[pi])
+                    resolves_ok = resolves_ok + 1u64
+                }
+            } else {
+                keep_ids.push(pend_ids[pi])
+                keep_ok.push(pend_ok[pi])
+                keep_due.push(pend_due[pi])
+            }
+            pi = pi + 1u64
+        }
+        pend_ids = keep_ids
+        pend_ok = keep_ok
+        pend_due = keep_due
+        let (ctx, r2) = bpt_ctx_cont(cur)
+        cur = r2
+        let (dt, r3) = bpt_dt(cur)
+        cur = r3
+        let ev = bt_tick(mut w, dt, ctx)
+        events_total = events_total + ev.len()
+        if ev.len() == 0u64 { zero_ticks = zero_ticks + 1u64 }
+        let k = 0u64
+        while k < ev.len() {
+            let (sv, r4) = rng_below(cur, 2u64)
+            cur = r4
+            let ok = sv == 0u64
+            if immediate {
+                // Fresh START: the node is RUNNING right now - accept once.
+                assert bt_resolve(mut w, ev[k].node, ok)
+                resolves_ok = resolves_ok + 1u64
+            } else {
+                let (hv, r5) = rng_below(cur, 3u64)
+                cur = r5
+                pend_ids.push(ev[k].node)
+                pend_ok.push(ok)
+                pend_due.push(t + 1u64 + hv)
+            }
+            k = k + 1u64
+        }
+        t = t + 1u64
+    }
+    let obs = Vec.new<u64>()
+    obs.push(ticks)
+    obs.push(events_total)
+    obs.push(zero_ticks)
+    obs.push(resolves_ok)
+    return (w, obs)
+}
+
+/// Lockstep determinism: TWO independently built copies of the same seeded
+/// tree, driven by one shared stream (same ctx/dt/resolve draws, same pending
+/// queue), compared element-wise after EVERY tick - the strongest form of the
+/// "two independently built copies" claim. Returns the same observation shape
+/// as bpt_det_run.
+fn bpt_det_lockstep(seed: u64) -> Vec<u64> {
+    let ta = bpt_build_random(seed)
+    let tb = bpt_build_random(seed)
+    assert bpt_world_eq(ta, tb)
+    let wa = ta
+    let wb = tb
+    let ticks = 24u64 + seed % 16u64
+    let cur = rng_new(seed * 40503u64 + 79u64)
+    let (mode_v, r1) = rng_below(cur, 2u64)
+    let immediate = mode_v == 0u64
+    let events_total = 0u64
+    let zero_ticks = 0u64
+    let resolves_ok = 0u64
+    let pend_ids = Vec.new<u64>()
+    let pend_ok = Vec.new<bool>()
+    let pend_due = Vec.new<u64>()
+    let t = 0u64
+    while t < ticks {
+        let keep_ids = Vec.new<u64>()
+        let keep_ok = Vec.new<bool>()
+        let keep_due = Vec.new<u64>()
+        let pi = 0u64
+        while pi < pend_ids.len() {
+            if pend_due[pi] == t {
+                let nid = pend_ids[pi]
+                let sa = bpt_state_of(wa, nid)
+                let sb = bpt_state_of(wb, nid)
+                assert sa == sb
+                if sa == BT_STATE_RUNNING {
+                    assert bt_resolve(mut wa, nid, pend_ok[pi])
+                    assert bt_resolve(mut wb, nid, pend_ok[pi])
+                    resolves_ok = resolves_ok + 1u64
+                }
+            } else {
+                keep_ids.push(pend_ids[pi])
+                keep_ok.push(pend_ok[pi])
+                keep_due.push(pend_due[pi])
+            }
+            pi = pi + 1u64
+        }
+        pend_ids = keep_ids
+        pend_ok = keep_ok
+        pend_due = keep_due
+        let (ctx, r2) = bpt_ctx_cont(cur)
+        cur = r2
+        let (dt, r3) = bpt_dt(cur)
+        cur = r3
+        let ea = bt_tick(mut wa, dt, ctx)
+        let eb = bt_tick(mut wb, dt, ctx)
+        assert bpt_events_eq(ea, eb)
+        assert bpt_world_eq(wa, wb)
+        events_total = events_total + ea.len()
+        if ea.len() == 0u64 { zero_ticks = zero_ticks + 1u64 }
+        let k = 0u64
+        while k < ea.len() {
+            let (sv, r4) = rng_below(cur, 2u64)
+            cur = r4
+            let ok = sv == 0u64
+            if immediate {
+                assert bt_resolve(mut wa, ea[k].node, ok)
+                assert bt_resolve(mut wb, eb[k].node, ok)
+                resolves_ok = resolves_ok + 1u64
+            } else {
+                let (hv, r5) = rng_below(cur, 3u64)
+                cur = r5
+                pend_ids.push(ea[k].node)
+                pend_ok.push(ok)
+                pend_due.push(t + 1u64 + hv)
+            }
+            k = k + 1u64
+        }
+        t = t + 1u64
+    }
+    let obs = Vec.new<u64>()
+    obs.push(ticks)
+    obs.push(events_total)
+    obs.push(zero_ticks)
+    obs.push(resolves_ok)
+    return obs
+}
+
+test "bt prop: determinism - seeded trees step bit-identical across double runs and independent builds" {
+    let seeds = [11u64, 4242u64, 999983u64]
+    let sum_events = 0u64
+    let sum_zero = 0u64
+    let sum_resolves = 0u64
+    let si = 0u64
+    while si < seeds.len() {
+        let seed = seeds[si]
+        // Double-run identity: the whole scenario twice, element-wise.
+        let (wa, oa) = bpt_det_run(seed)
+        let (wb, ob) = bpt_det_run(seed)
+        assert bpt_world_eq(wa, wb)
+        assert oa.len() == ob.len()
+        let i = 0u64
+        while i < oa.len() {
+            assert oa[i] == ob[i]
+            i = i + 1u64
+        }
+        // Independent-build lockstep: per-tick event AND world identity.
+        let oc = bpt_det_lockstep(seed)
+        assert oc.len() == oa.len()
+        let j = 0u64
+        while j < oc.len() {
+            assert oc[j] == oa[j]
+            j = j + 1u64
+        }
+        sum_events = sum_events + oa[1]
+        sum_zero = sum_zero + oa[2]
+        sum_resolves = sum_resolves + oa[3]
+        si = si + 1u64
+    }
+    // Non-vacuity per batch: success paths (START events), failure paths
+    // (zero-event ticks: short-circuited walks) and resumptions (accepted
+    // resolves) all occurred.
+    assert sum_events >= 3u64
+    assert sum_zero >= 1u64
+    assert sum_resolves >= 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Suite 2: serialization round-trip identity. Save mid-activation (two RUNNING
+// forced actions + a non-zero Parallel tally), load, verify element-wise
+// identity, then continue BOTH twins with one shared stream: the loaded world
+// must tick-for-tick match the un-saved twin (the replay-identity claim).
+
+fn bpt_serial_run(seed: u64) -> (BtWorld, BtWorld, Vec<u64>) {
+    let w = bpt_serial_fixture(seed)
+    let cur = rng_new(seed * 22695477u64 + 79u64)
+    // --- Phase A: one tick; both forced actions START and stay RUNNING. ---
+    let (ctx, r1) = bpt_ctx_cont(cur)
+    cur = r1
+    let (dt, r2) = bpt_dt(cur)
+    cur = r2
+    let e1 = bt_tick(mut w, dt, ctx)
+    assert bpt_event_has(e1, 900u64)
+    assert bpt_event_has(e1, 913u64)
+    assert bpt_state_of(w, 900u64) == BT_STATE_RUNNING
+    assert bpt_state_of(w, 913u64) == BT_STATE_RUNNING
+    // The save carries non-default run state, not just structure: clock
+    // advanced, and the Parallel side table holds one lane of evidence (the
+    // condition child tallied; the action child has not resolved yet).
+    assert w.elapsed > 0.0f32
+    let ci = bpt_ctr_of(w, 911u64)
+    if ci >= 1000000u64 { assert false }
+    assert w.ctrs[ci].s != 0i64 || w.ctrs[ci].f != 0i64
+    // --- Phase B: save/load round trip + fail-closed garbage probe. ---
+    let text = bt_save(w)
+    let opt = bt_load(text)
+    if opt.is_none() { assert false }
+    let ld = opt.unwrap_or(bt_world_new())
+    assert bpt_world_eq(w, ld)
+    assert bt_load("{ not json").is_none()
+    // --- Phase C: continued ticks on both twins, lockstep. ---
+    let k2 = 8u64 + seed % 8u64
+    let pend_ids = Vec.new<u64>()
+    let pend_ok = Vec.new<bool>()
+    let pend_due = Vec.new<u64>()
+    // The two forced actions resolve success before tick 2: resumption
+    // THROUGH the loaded world (consume + re-arm + tally decision).
+    pend_ids.push(900u64)
+    pend_ok.push(true)
+    pend_due.push(2u64)
+    pend_ids.push(913u64)
+    pend_ok.push(true)
+    pend_due.push(2u64)
+    let events_c = 0u64
+    let t = 0u64
+    while t < k2 {
+        let keep_ids = Vec.new<u64>()
+        let keep_ok = Vec.new<bool>()
+        let keep_due = Vec.new<u64>()
+        let pi = 0u64
+        while pi < pend_ids.len() {
+            if pend_due[pi] == t {
+                let nid = pend_ids[pi]
+                let sa = bpt_state_of(w, nid)
+                let sb = bpt_state_of(ld, nid)
+                assert sa == sb
+                if sa == BT_STATE_RUNNING {
+                    assert bt_resolve(mut w, nid, pend_ok[pi])
+                    assert bt_resolve(mut ld, nid, pend_ok[pi])
+                } else {
+                    // Orphaned/consumed before the report landed: refuse on both.
+                    assert !bt_resolve(mut w, nid, pend_ok[pi])
+                    assert !bt_resolve(mut ld, nid, pend_ok[pi])
+                }
+            } else {
+                keep_ids.push(pend_ids[pi])
+                keep_ok.push(pend_ok[pi])
+                keep_due.push(pend_due[pi])
+            }
+            pi = pi + 1u64
+        }
+        pend_ids = keep_ids
+        pend_ok = keep_ok
+        pend_due = keep_due
+        let (ctx2, r3) = bpt_ctx_cont(cur)
+        cur = r3
+        let (dt2, r4) = bpt_dt(cur)
+        cur = r4
+        let ea = bt_tick(mut w, dt2, ctx2)
+        let eb = bt_tick(mut ld, dt2, ctx2)
+        assert bpt_events_eq(ea, eb)
+        events_c = events_c + ea.len()
+        let k = 0u64
+        while k < ea.len() {
+            let (sv, r5) = rng_below(cur, 2u64)
+            cur = r5
+            let ok = sv == 0u64
+            let (hv, r6) = rng_below(cur, 2u64)
+            cur = r6
+            pend_ids.push(ea[k].node)
+            pend_ok.push(ok)
+            pend_due.push(t + 1u64 + hv)
+            k = k + 1u64
+        }
+        t = t + 1u64
+    }
+    // Replay identity: the continued twins converge element-wise.
+    assert bpt_world_eq(w, ld)
+    let obs = Vec.new<u64>()
+    obs.push(events_c)
+    return (w, ld, obs)
+}
+
+test "bt prop: serialization round-trip preserves run state and continued ticks match the un-saved twin" {
+    let seeds = [11u64, 4242u64, 999983u64]
+    let sum_events = 0u64
+    let si = 0u64
+    while si < seeds.len() {
+        let (wa, wb, ob) = bpt_serial_run(seeds[si])
+        // Round-trip identity and per-tick continuation identity were asserted
+        // inside the run; the converged finals are re-checked here element-wise.
+        assert bpt_world_eq(wa, wb)
+        assert ob.len() == 1u64
+        sum_events = sum_events + ob[0]
+        si = si + 1u64
+    }
+    // Non-vacuity per batch: serialization exercised (every seed saved+loaded
+    // mid-activation with a non-zero tally, asserted inside) and the continued
+    // runs produced decisions.
+    assert sum_events >= 3u64
+}
+
+// ---------------------------------------------------------------------------
+// Suite 3: auto-halt invariant. Over seeded tick sequences with flipping gates,
+// held/abandoned actions and decorator branches, the post-tick RUNNING set is
+// disciplined element-wise every tick: no phantom RUNNING (post RUNNING implies
+// START-this-tick or pre-tick RUNNING), orphans return to IDLE, consumptions
+// land on arrival, every START leaves its node RUNNING, and stale/duplicate
+// resolve reports refuse with the full world element-wise unchanged.
+
+fn bpt_halt_run(seed: u64) -> Vec<u64> {
+    let w = bpt_build_random(seed)
+    bpt_append_halt_root(mut w)
+    let ticks = 32u64 + seed % 16u64
+    let cur = rng_new(seed * 962287u64 + 7919u64)
+    let pend_ids = Vec.new<u64>()
+    let pend_ok = Vec.new<bool>()
+    let pend_due = Vec.new<u64>()
+    let events_total = 0u64
+    let zero_ticks = 0u64
+    let orphan_halts = 0u64
+    let stuck_survivals = 0u64
+    let consumptions = 0u64
+    let stale_refusals = 0u64
+    let probe_refusals = 0u64
+    let t = 0u64
+    while t < ticks {
+        // 1. Due resolves before the walk. A held action may have been
+        //    orphaned (gate flipped) since its START: the report refuses
+        //    fail-closed with zero state change - the stale-report pin.
+        let keep_ids = Vec.new<u64>()
+        let keep_ok = Vec.new<bool>()
+        let keep_due = Vec.new<u64>()
+        let pi = 0u64
+        while pi < pend_ids.len() {
+            if pend_due[pi] == t {
+                let nid = pend_ids[pi]
+                if bpt_state_of(w, nid) == BT_STATE_RUNNING {
+                    assert bt_resolve(mut w, nid, pend_ok[pi])
+                } else {
+                    let snap = w.clone()
+                    assert !bt_resolve(mut w, nid, pend_ok[pi])
+                    assert bpt_world_eq(snap, w)
+                    stale_refusals = stale_refusals + 1u64
+                }
+            } else {
+                keep_ids.push(pend_ids[pi])
+                keep_ok.push(pend_ok[pi])
+                keep_due.push(pend_due[pi])
+            }
+            pi = pi + 1u64
+        }
+        pend_ids = keep_ids
+        pend_ok = keep_ok
+        pend_due = keep_due
+        // 2. Integer-grid ctx (slots -3..3): gates flip often, which is what
+        //    feeds the orphan path.
+        let (v0, r1) = rng_below(cur, 7u64)
+        let (v1, r2) = rng_below(r1, 7u64)
+        let (v2, r3) = rng_below(r2, 7u64)
+        let (v3, r4) = rng_below(r3, 7u64)
+        let ctx = [(v0.to_i64() - 3i64).to_f32(), (v1.to_i64() - 3i64).to_f32(),
+                   (v2.to_i64() - 3i64).to_f32(), (v3.to_i64() - 3i64).to_f32(),
+                   0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        cur = r4
+        let (dt, r5) = bpt_dt(cur)
+        cur = r5
+        // 3. Pre-tick snapshots (structure is stable during the tick phase).
+        let pre_states = bpt_states(w)
+        let pre_ids = bpt_ids(w)
+        // 4. Tick.
+        let ev = bt_tick(mut w, dt, ctx)
+        let post_states = bpt_states(w)
+        let post_ids = bpt_ids(w)
+        assert pre_ids.len() == post_ids.len()
+        let q = 0u64
+        while q < post_ids.len() {
+            assert pre_ids[q] == post_ids[q]
+            q = q + 1u64
+        }
+        // 5. Element-wise RUNNING-set discipline scan.
+        let ei = 0u64
+        while ei < post_states.len() {
+            let id = post_ids[ei]
+            let pre = pre_states[ei]
+            let post = post_states[ei]
+            let fired = bpt_event_has(ev, id)
+            if post == BT_STATE_RUNNING {
+                // No phantom RUNNING: started this tick, or stuck at a node
+                // that was already running (genuinely mid-resumption).
+                assert fired || pre == BT_STATE_RUNNING
+            }
+            if pre == BT_STATE_RUNNING {
+                if post == BT_STATE_IDLE {
+                    // Auto-halted orphan: the sweep returned it to IDLE and it
+                    // never fires in the same breath.
+                    assert !fired
+                    orphan_halts = orphan_halts + 1u64
+                } else if post == BT_STATE_RUNNING {
+                    stuck_survivals = stuck_survivals + 1u64
+                }
+            }
+            if (pre == BT_STATE_SUCCESS || pre == BT_STATE_FAILURE) && post == BT_STATE_IDLE {
+                consumptions = consumptions + 1u64
+            }
+            ei = ei + 1u64
+        }
+        // 6. Every START leaves its node RUNNING.
+        let k = 0u64
+        while k < ev.len() {
+            assert bpt_state_of(w, ev[k].node) == BT_STATE_RUNNING
+            k = k + 1u64
+        }
+        events_total = events_total + ev.len()
+        if ev.len() == 0u64 { zero_ticks = zero_ticks + 1u64 }
+        // 7. Fail-closed resolve probe on a non-running node: refuses with the
+        //    FULL world element-wise unchanged.
+        let cand = Vec.new<u64>()
+        let ci = 0u64
+        while ci < post_states.len() {
+            if post_states[ci] != BT_STATE_RUNNING { cand.push(post_ids[ci]) }
+            ci = ci + 1u64
+        }
+        assert cand.len() >= 1u64
+        let (pv, r6) = rng_below(cur, cand.len())
+        cur = r6
+        let snap2 = w.clone()
+        assert !bt_resolve(mut w, cand[pv], true)
+        assert bpt_world_eq(snap2, w)
+        probe_refusals = probe_refusals + 1u64
+        // 8. New events: forced ids (>= 500) hold 1..2 ticks (never abandoned -
+        //    they feed the decorator/gate dynamics); body actions sometimes
+        //    abandon (the pure-orphan path: only the sweep can end them).
+        let k2 = 0u64
+        while k2 < ev.len() {
+            let nid = ev[k2].node
+            let (sv, r7) = rng_below(cur, 2u64)
+            cur = r7
+            let ok = sv == 0u64
+            if nid >= 500u64 {
+                let (hv, r8) = rng_below(cur, 2u64)
+                cur = r8
+                pend_ids.push(nid)
+                pend_ok.push(ok)
+                pend_due.push(t + 1u64 + hv)
+            } else {
+                let (av2, r9) = rng_below(cur, 4u64)
+                cur = r9
+                if av2 == 0u64 {
+                    pend_ids.push(nid)
+                    pend_ok.push(ok)
+                    pend_due.push(t + 1000u64)
+                } else {
+                    let (hv, r10) = rng_below(cur, 4u64)
+                    cur = r10
+                    pend_ids.push(nid)
+                    pend_ok.push(ok)
+                    pend_due.push(t + 1u64 + hv)
+                }
+            }
+            k2 = k2 + 1u64
+        }
+        t = t + 1u64
+    }
+    let obs = Vec.new<u64>()
+    obs.push(events_total)
+    obs.push(zero_ticks)
+    obs.push(orphan_halts)
+    obs.push(stuck_survivals)
+    obs.push(consumptions)
+    obs.push(stale_refusals)
+    obs.push(probe_refusals)
+    return obs
+}
+
+test "bt prop: auto-halt returns orphaned RUNNING nodes to IDLE and pins the resumption contract" {
+    let seeds = [11u64, 4242u64, 999983u64]
+    let sum_events = 0u64
+    let sum_zero = 0u64
+    let sum_orphans = 0u64
+    let sum_stuck = 0u64
+    let sum_consumes = 0u64
+    let sum_probes = 0u64
+    let si = 0u64
+    while si < seeds.len() {
+        let ob = bpt_halt_run(seeds[si])
+        assert ob.len() == 7u64
+        // Per-seed structural pin: the refusal probe fired every tick.
+        assert ob[6] >= 32u64
+        sum_events = sum_events + ob[0]
+        sum_zero = sum_zero + ob[1]
+        sum_orphans = sum_orphans + ob[2]
+        sum_stuck = sum_stuck + ob[3]
+        sum_consumes = sum_consumes + ob[4]
+        sum_probes = sum_probes + ob[6]
+        si = si + 1u64
+    }
+    // Non-vacuity per batch: the sweep actually orphaned someone (SUCCESS-path
+    // events, FAILURE-path silence, mid-resumption sticks, consumptions and
+    // refusal probes all occurred).
+    assert sum_events >= 3u64
+    assert sum_zero >= 1u64
+    assert sum_orphans >= 1u64
+    assert sum_stuck >= 1u64
+    assert sum_consumes >= 1u64
+    assert sum_probes >= 96u64
+}
+
+// ---------------------------------------------------------------------------
+// Suite 4a: Parallel tallies, instantaneous children. Over seeded child-success
+// patterns the decision matches an independent hand-computed expectation per
+// tick (predicted success count -> predicted decision -> element-wise event
+// pin), and the side table is cleared by every decision.
+
+fn bpt_parallel_instant(seed: u64) -> Vec<u64> {
+    let r0 = rng_new(seed * 2654435761u64 + 7901u64)
+    let (tv, r1) = rng_below(r0, 4u64)
+    let (nv, r2) = rng_below(r1, 3u64)
+    let n_ch = nv + 2u64
+    let thr = tv.to_f32()
+    // SEQ root [PAR(thr)[children], ACT(700 downstream)]
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add_custom(mut w, 2u64, 1i64, BT_KIND_PARALLEL, 0u64, thr, 0u64)
+    let cur = r2
+    let cid = 3u64
+    // Child descriptors for the oracle (parallel arrays: slot/kind/arg).
+    let c_slots = Vec.new<u64>()
+    let c_kinds = Vec.new<u64>()
+    let c_args = Vec.new<f32>()
+    let j = 0u64
+    while j < n_ch {
+        let (sv, r3) = rng_below(cur, 8u64)
+        cur = r3
+        let (kv, r4) = rng_below(cur, 3u64)
+        cur = r4
+        let (av, r5) = bpt_range(cur, -3.0f32, 3.0f32)
+        cur = r5
+        let arg = (av * 2.0f32).to_i64().to_f32() / 2.0f32
+        assert bt_add_custom(mut w, cid, 2i64, BT_KIND_CONDITION, kv, arg, sv)
+        c_slots.push(sv)
+        c_kinds.push(kv)
+        c_args.push(arg)
+        cid = cid + 1u64
+        j = j + 1u64
+    }
+    let down_id = cid
+    assert bt_add(mut w, down_id, 1i64, BT_KIND_ACTION, 700u64, 0.0f32)
+    let ticks = 12u64
+    let succ = 0u64
+    let fail = 0u64
+    let t = 0u64
+    while t < ticks {
+        bt_reset(mut w)
+        let (x0, r6) = rng_below(cur, 7u64)
+        let (x1, r7) = rng_below(r6, 7u64)
+        let (x2, r8) = rng_below(r7, 7u64)
+        let (x3, r9) = rng_below(r8, 7u64)
+        let (x4, r10) = rng_below(r9, 7u64)
+        let (x5, r11) = rng_below(r10, 7u64)
+        let (x6, r12) = rng_below(r11, 7u64)
+        let (x7, r13) = rng_below(r12, 7u64)
+        let ctx = [(x0.to_i64() - 3i64).to_f32(), (x1.to_i64() - 3i64).to_f32(),
+                   (x2.to_i64() - 3i64).to_f32(), (x3.to_i64() - 3i64).to_f32(),
+                   (x4.to_i64() - 3i64).to_f32(), (x5.to_i64() - 3i64).to_f32(),
+                   (x6.to_i64() - 3i64).to_f32(), (x7.to_i64() - 3i64).to_f32()]
+        cur = r13
+        let (dt, r14) = bpt_dt(cur)
+        cur = r14
+        // Independent hand-computed expectation: the documented condition
+        // algebra re-implemented here (slots are all in range by construction;
+        // FLAG ignores its arg; GT/LT are strict).
+        let exp_s = 0u64
+        let ci = 0u64
+        while ci < c_slots.len() {
+            let v = ctx[c_slots[ci]]
+            let truth = if c_kinds[ci] == BT_COND_GT { v > c_args[ci] }
+                else if c_kinds[ci] == BT_COND_LT { v < c_args[ci] }
+                else { v != 0.0f32 }
+            if truth { exp_s = exp_s + 1u64 }
+            ci = ci + 1u64
+        }
+        let ev = bt_tick(mut w, dt, ctx)
+        if exp_s >= tv {
+            // Threshold met: the sequence advances and the downstream fires.
+            assert ev.len() == 1u64
+            assert ev[0].node == down_id
+            assert ev[0].tag == 700u64
+            assert bpt_state_of(w, down_id) == BT_STATE_RUNNING
+            succ = succ + 1u64
+        } else {
+            assert ev.len() == 0u64
+            fail = fail + 1u64
+        }
+        // The decision popped the branch: the side table clears element-wise
+        // and the Parallel itself never leaves IDLE.
+        assert w.ctrs.len() == 1u64
+        assert w.ctrs[0].node == 2u64
+        assert w.ctrs[0].s == 0i64
+        assert w.ctrs[0].f == 0i64
+        assert bpt_state_of(w, 2u64) == BT_STATE_IDLE
+        t = t + 1u64
+    }
+    let obs = Vec.new<u64>()
+    obs.push(succ)
+    obs.push(fail)
+    obs.push(ticks)
+    return obs
+}
+
+// ---------------------------------------------------------------------------
+// Suite 4b: Parallel tallies, cross-tick accumulation (round-50 side table).
+// A slow action child lets the fast condition child keep ticking its evidence
+// into the persistent tally; the shadow predicts every lane every tick, and
+// the threshold decision fires exactly once (the fallback event appears on
+// exactly one tick iff the decision failed).
+
+fn bpt_parallel_cross(seed: u64) -> Vec<u64> {
+    // SEL[PAR(thr)[COND_T(slot0 FLAG), ACT(801)], ACT(802 fallback)]
+    let r0 = rng_new(seed * 2654435761u64 + 7902u64)
+    let (tv, r1) = rng_below(r0, 3u64)
+    let thr = tv + 1u64
+    let (hv, r2) = rng_below(r1, 3u64)
+    let hold = hv + 1u64
+    let (sv, r3) = rng_below(r2, 2u64)
+    let ok = sv == 0u64
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add_custom(mut w, 2u64, 1i64, BT_KIND_PARALLEL, 0u64, thr.to_f32(), 0u64)
+    assert bt_add_custom(mut w, 3u64, 2i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 0u64)
+    assert bt_add(mut w, 4u64, 2i64, BT_KIND_ACTION, 801u64, 0.0f32)
+    assert bt_add(mut w, 5u64, 1i64, BT_KIND_ACTION, 802u64, 0.0f32)
+    let cur = r3
+    // Shadow tally: the hand-computed expectation, lane-by-lane against the
+    // kernel's side table every tick.
+    let s_shadow = 0i64
+    let f_shadow = 0i64
+    let ticks = hold + 1u64
+    let events_total = 0u64
+    let act_starts = 0u64
+    let fb_fires = 0u64
+    let t = 0u64
+    while t < ticks {
+        // The action child resolves before the decision tick (hold h: the walk
+        // sticks at 801 for ticks 0..h-1; tick h consumes and decides).
+        if t == hold {
+            assert bt_resolve(mut w, 4u64, ok)
+        }
+        let (v, r4) = rng_below(cur, 3u64)
+        cur = r4
+        let slot0 = (v.to_i64() - 1i64).to_f32()
+        let ctx = [slot0, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+        let (dt, r5) = bpt_dt(cur)
+        cur = r5
+        let ev = bt_tick(mut w, dt, ctx)
+        events_total = events_total + ev.len()
+        // Shadow update: the condition child tallies EVERY tick the branch is
+        // alive (fresh frames re-walk cond; the side table persists).
+        let truth = slot0 != 0.0f32
+        if truth { s_shadow = s_shadow + 1i64 } else { f_shadow = f_shadow + 1i64 }
+        if t == 0u64 {
+            // Activation: 801 fires START and sticks.
+            assert ev.len() == 1u64
+            assert ev[0].node == 4u64
+            assert ev[0].tag == 801u64
+            act_starts = act_starts + 1u64
+        } else if t < hold {
+            // Stuck ticks: silence (the walk sticks at the running action).
+            assert ev.len() == 0u64
+        } else {
+            // Decision tick: 801's outcome tallies, the cursor exhausts, the
+            // decision lands HERE and clears the branch.
+            if ok { s_shadow = s_shadow + 1i64 } else { f_shadow = f_shadow + 1i64 }
+            if s_shadow >= thr.to_i64() {
+                assert ev.len() == 0u64
+            } else {
+                // Threshold unmet: the selector falls through - the fallback
+                // fires EXACTLY once, on this tick.
+                assert ev.len() == 1u64
+                assert ev[0].node == 5u64
+                assert ev[0].tag == 802u64
+                fb_fires = fb_fires + 1u64
+            }
+            // Branch-alive lifetime: the decision pops the branch and the
+            // tally clears with it (shadow follows).
+            assert w.ctrs[bpt_ctr_of(w, 2u64)].s == 0i64
+            assert w.ctrs[bpt_ctr_of(w, 2u64)].f == 0i64
+            s_shadow = 0i64
+            f_shadow = 0i64
+        }
+        // Side-table pin: the persistent tally equals the shadow every tick.
+        let cidx = bpt_ctr_of(w, 2u64)
+        if cidx >= 1000000u64 { assert false }
+        assert w.ctrs[cidx].s == s_shadow
+        assert w.ctrs[cidx].f == f_shadow
+        t = t + 1u64
+    }
+    let obs = Vec.new<u64>()
+    obs.push(act_starts)
+    obs.push(fb_fires)
+    obs.push(events_total)
+    return obs
+}
+
+test "bt prop: parallel tallies match hand-computed expectations and threshold decisions fire exactly once" {
+    let seeds = [11u64, 4242u64, 999983u64]
+    let sum_succ = 0u64
+    let sum_fail = 0u64
+    let sum_starts = 0u64
+    let sum_fb = 0u64
+    let si = 0u64
+    while si < seeds.len() {
+        let oi = bpt_parallel_instant(seeds[si])
+        assert oi.len() == 3u64
+        assert oi[0] + oi[1] == oi[2]
+        sum_succ = sum_succ + oi[0]
+        sum_fail = sum_fail + oi[1]
+        let oc = bpt_parallel_cross(seeds[si])
+        assert oc.len() == 3u64
+        // Exactly-once pins per seed: one activation START, and the fallback
+        // fires at most once (iff the decision failed).
+        assert oc[0] == 1u64
+        assert oc[1] <= 1u64
+        sum_starts = sum_starts + oc[0]
+        sum_fb = sum_fb + oc[1]
+        si = si + 1u64
+    }
+    // Non-vacuity per batch: both decision outcomes occurred in the
+    // instantaneous fuzz AND the cross-tick accumulator decided at least once.
+    assert sum_succ >= 1u64
+    assert sum_fail >= 1u64
+    assert sum_starts == 3u64
+}
+
+// ---------------------------------------------------------------------------
+// Suite 5: tree-mutation invariants. Seeded add/remove churn against a shadow
+// list: insertion order preserved for survivors, no dangling links, parent
+// chains terminate, root chain walks cover exactly the live set, tally entries
+// stay consistent, and every refusal leaves the world element-wise unchanged.
+
+fn bpt_mutation_run(seed: u64) -> Vec<u64> {
+    let w = bpt_build_random(seed)
+    let shadow = bpt_ids(w)
+    let shadow_parents = Vec.new<i64>()
+    let shadow_depths = Vec.new<u64>()
+    let i = 0u64
+    while i < w.nodes.len() {
+        shadow_parents.push(w.nodes[i].parent)
+        // Root depth 1 (the kernel's own depth convention).
+        shadow_depths.push(if w.nodes[i].parent == BT_NO_PARENT { 1u64 } else { 0u64 })
+        i = i + 1u64
+    }
+    // Resolve non-root depths by walking the shadow parent chains (parents
+    // always pre-exist, so one ascending pass suffices).
+    let d = 0u64
+    while d < shadow.len() {
+        if shadow_parents[d] >= 0i64 {
+            let pid = shadow_parents[d].to_u64()
+            shadow_depths[d] = bpt_shadow_depth(shadow, shadow_depths, pid) + 1u64
+        }
+        d = d + 1u64
+    }
+    let cur = rng_new(seed * 2654435761u64 + 7903u64)
+    let adds_ok = 0u64
+    let adds_ref = 0u64
+    let removes_ok = 0u64
+    let removes_ref = 0u64
+    let unknown_ref = 0u64
+    let nid = 1000u64
+    let ops = 30u64
+    let o = 0u64
+    while o < ops {
+        let (ov, r1) = rng_below(cur, 10u64)
+        cur = r1
+        if ov < 6u64 {
+            // --- Add op: fresh ids, duplicate-id probes, root/live/dead parents.
+            let (dv, r2) = rng_below(cur, 4u64)
+            cur = r2
+            let new_id = if dv == 0u64 && shadow.len() > 0u64 {
+                // Duplicate-id probe: reuse a live id (must refuse).
+                let (lv, r3) = rng_below(cur, shadow.len())
+                cur = r3
+                shadow[lv]
+            } else {
+                let taken = nid
+                nid = nid + 1u64
+                taken
+            }
+            let (pv, r4) = rng_below(cur, 4u64)
+            cur = r4
+            let parent = if pv == 0u64 {
+                BT_NO_PARENT
+            } else if pv == 1u64 && shadow.len() > 0u64 {
+                let (lv, r5) = rng_below(cur, shadow.len())
+                cur = r5
+                shadow[lv].to_i64()
+            } else {
+                // Missing-parent probe: a dead id (must refuse).
+                9999i64
+            }
+            // Legality oracle from the SHADOW: capacity + unused id + existing
+            // parent + depth cap (the kernel's own refusal matrix). Dead
+            // parents are already refused by the membership clause below, so
+            // the depth lane only reads live parents (fail-closed helper).
+            let depth_ok = if parent == BT_NO_PARENT || !shadow.contains(parent.to_u64()) { true } else {
+                bpt_shadow_depth(shadow, shadow_depths, parent.to_u64()) + 1u64 <= 16u64
+            }
+            let expect = w.nodes.len() < 64u64 && !shadow.contains(new_id)
+                && (parent == BT_NO_PARENT || shadow.contains(parent.to_u64()))
+                && depth_ok
+            let snap = w.clone()
+            let got = bt_add_custom(mut w, new_id, parent, BT_KIND_ACTION, 9000u64 + new_id, 0.0f32, 0u64)
+            assert got == expect
+            if !expect {
+                assert bpt_world_eq(snap, w)
+                adds_ref = adds_ref + 1u64
+            } else {
+                // Acceptance: append to the shadow (the kernel appends to the
+                // table tail, so table order == insertion order always).
+                let pdep = if parent == BT_NO_PARENT { 0u64 } else {
+                    bpt_shadow_depth(shadow, shadow_depths, parent.to_u64())
+                }
+                shadow.push(new_id)
+                shadow_parents.push(parent)
+                shadow_depths.push(pdep + 1u64)
+                adds_ok = adds_ok + 1u64
+            }
+        } else {
+            // --- Remove op: live leaves (accept) vs parents/unknown (refuse).
+            let (dv, r6) = rng_below(cur, 4u64)
+            cur = r6
+            let target = if dv == 0u64 && shadow.len() > 0u64 {
+                let (lv, r7) = rng_below(cur, shadow.len())
+                cur = r7
+                shadow[lv]
+            } else {
+                // Unknown-id probe (must refuse).
+                8888u64 + o
+            }
+            let is_live = shadow.contains(target)
+            // Leaf-only legality from the shadow: any survivor naming the
+            // target as parent makes it unremovable (let is mutable, so the
+            // flag reassigns in place).
+            let child_found = false
+            let k2 = 0u64
+            while k2 < shadow_parents.len() {
+                if shadow_parents[k2] == target.to_i64() {
+                    child_found = true
+                    break
+                }
+                k2 = k2 + 1u64
+            }
+            let expect = is_live && !child_found
+            let snap = w.clone()
+            let got = bt_remove(mut w, target)
+            assert got == expect
+            if !expect {
+                assert bpt_world_eq(snap, w)
+                if is_live {
+                    removes_ref = removes_ref + 1u64
+                } else {
+                    unknown_ref = unknown_ref + 1u64
+                }
+            } else {
+                // Rebuild the shadow triples without the target (order
+                // preserved for survivors; the kernel rebuilds the table the
+                // same way, so table order == insertion order always).
+                let ns = Vec.new<u64>()
+                let np = Vec.new<i64>()
+                let ndp = Vec.new<u64>()
+                let k = 0u64
+                while k < shadow.len() {
+                    if shadow[k] != target {
+                        ns.push(shadow[k])
+                        np.push(shadow_parents[k])
+                        ndp.push(shadow_depths[k])
+                    }
+                    k = k + 1u64
+                }
+                shadow = ns
+                shadow_parents = np
+                shadow_depths = ndp
+                removes_ok = removes_ok + 1u64
+            }
+        }
+        // --- Post-op integrity scan (element-wise against the shadow). ---
+        assert w.nodes.len() == shadow.len()
+        let z = 0u64
+        while z < w.nodes.len() {
+            assert w.nodes[z].id == shadow[z]
+            assert bpt_link_live(shadow, w.nodes[z].parent)
+            assert bpt_link_live(shadow, w.nodes[z].first_child)
+            assert bpt_link_live(shadow, w.nodes[z].next_sibling)
+            // Parent chains terminate at a root (no cycles, no danglers).
+            let cur_id = w.nodes[z].parent
+            let guard = 0u64
+            while cur_id >= 0i64 && guard <= 64u64 {
+                let pf = bt_find(w, cur_id.to_u64())
+                if pf.is_none() { assert false }
+                cur_id = w.nodes[pf.unwrap_or(0u64)].parent
+                guard = guard + 1u64
+            }
+            assert cur_id == BT_NO_PARENT
+            z = z + 1u64
+        }
+        // Root chain walks cover exactly the live set (no orphans, no dupes).
+        let visited = Vec.filled<bool>(4096u64, false)
+        let stack = Vec.new<u64>()
+        let ri = 0u64
+        while ri < w.nodes.len() {
+            if w.nodes[ri].parent == BT_NO_PARENT { stack.push(w.nodes[ri].id) }
+            ri = ri + 1u64
+        }
+        let covered = 0u64
+        while stack.len() > 0u64 {
+            let top_id = stack[stack.len() - 1u64]
+            // Pop: rebuild without the last element (no pop primitive needed).
+            let ns = Vec.new<u64>()
+            let m = 0u64
+            while m + 1u64 < stack.len() {
+                ns.push(stack[m])
+                m = m + 1u64
+            }
+            stack = ns
+            assert top_id < 4096u64
+            if visited[top_id] { continue }
+            visited[top_id] = true
+            covered = covered + 1u64
+            let nf = bt_find(w, top_id)
+            if nf.is_none() { assert false }
+            let nd = w.nodes[nf.unwrap_or(0u64)]
+            if nd.first_child >= 0i64 { stack.push(nd.first_child.to_u64()) }
+            if nd.next_sibling >= 0i64 { stack.push(nd.next_sibling.to_u64()) }
+        }
+        assert covered == shadow.len()
+        let vi = 0u64
+        while vi < 4096u64 {
+            if visited[vi] { assert shadow.contains(vi) }
+            vi = vi + 1u64
+        }
+        // Tally side-table consistency survives every op.
+        assert bpt_ctrs_consistent(w)
+        o = o + 1u64
+    }
+    // Capacity contract: fill to BT_MAX_NODES, then refuse one more.
+    let fill_id = nid
+    while w.nodes.len() < 64u64 {
+        assert bt_add_custom(mut w, fill_id, BT_NO_PARENT, BT_KIND_ACTION, 9100u64 + fill_id, 0.0f32, 0u64)
+        fill_id = fill_id + 1u64
+    }
+    assert w.nodes.len() == 64u64
+    let snap_cap = w.clone()
+    assert !bt_add_custom(mut w, fill_id, BT_NO_PARENT, BT_KIND_ACTION, 9200u64, 0.0f32, 0u64)
+    assert bpt_world_eq(snap_cap, w)
+    let obs = Vec.new<u64>()
+    obs.push(adds_ok)
+    obs.push(adds_ref)
+    obs.push(removes_ok)
+    obs.push(removes_ref)
+    obs.push(unknown_ref)
+    obs.push(w.nodes.len())
+    return obs
+}
+
+test "bt prop: seeded add-remove churn keeps link integrity and insertion order against a shadow list" {
+    let seeds = [11u64, 4242u64, 999983u64]
+    let sum_adds_ok = 0u64
+    let sum_adds_ref = 0u64
+    let sum_rems_ok = 0u64
+    let sum_rems_ref = 0u64
+    let sum_unknown = 0u64
+    let si = 0u64
+    while si < seeds.len() {
+        let ob = bpt_mutation_run(seeds[si])
+        assert ob.len() == 6u64
+        // Capacity contract pinned per seed.
+        assert ob[5] == 64u64
+        sum_adds_ok = sum_adds_ok + ob[0]
+        sum_adds_ref = sum_adds_ref + ob[1]
+        sum_rems_ok = sum_rems_ok + ob[2]
+        sum_rems_ref = sum_rems_ref + ob[3]
+        sum_unknown = sum_unknown + ob[4]
+        si = si + 1u64
+    }
+    // Non-vacuity per batch: both op classes accepted AND refused (duplicate
+    // ids, missing parents, parents-with-children, unknown ids all fired).
+    assert sum_adds_ok >= 3u64
+    assert sum_adds_ref >= 1u64
+    assert sum_rems_ok >= 1u64
+    assert sum_rems_ref >= 1u64
+    assert sum_unknown >= 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Suite 7: whole-scenario double-run identity. Build + drive + save/load +
+// continued ticks + mutation churn, twice from the same seed: the finals and
+// the whole observation vector match element-wise, and all four non-vacuity
+// classes (SUCCESS, FAILURE, resumption, serialization) are exercised.
+
+fn bpt_scenario(seed: u64) -> (BtWorld, Vec<u64>) {
+    // Phase A: build the serialization fixture and drive 6 ticks with the
+    // immediate host duty (resolve what fired, win-demo shape).
+    let w = bpt_serial_fixture(seed)
+    let cur = rng_new(seed * 40503u64 + 7907u64)
+    let events_a = 0u64
+    let zero_a = 0u64
+    let resolves_a = 0u64
+    let t = 0u64
+    while t < 6u64 {
+        let (ctx, r1) = bpt_ctx_cont(cur)
+        cur = r1
+        let (dt, r2) = bpt_dt(cur)
+        cur = r2
+        let ev = bt_tick(mut w, dt, ctx)
+        events_a = events_a + ev.len()
+        if ev.len() == 0u64 { zero_a = zero_a + 1u64 }
+        let k = 0u64
+        while k < ev.len() {
+            let (sv, r3) = rng_below(cur, 2u64)
+            cur = r3
+            let ok = sv == 0u64
+            assert bt_resolve(mut w, ev[k].node, ok)
+            resolves_a = resolves_a + 1u64
+            k = k + 1u64
+        }
+        t = t + 1u64
+    }
+    // Phase B: save/load round trip (fail-closed on refusal).
+    let text = bt_save(w)
+    let opt = bt_load(text)
+    if opt.is_none() { assert false }
+    let lw = opt.unwrap_or(bt_world_new())
+    assert bpt_world_eq(lw, w)
+    // Phase C: continue the LOADED world 6 more ticks (its own stream).
+    let events_c = 0u64
+    let t2 = 0u64
+    while t2 < 6u64 {
+        let (ctx2, r4) = bpt_ctx_cont(cur)
+        cur = r4
+        let (dt2, r5) = bpt_dt(cur)
+        cur = r5
+        let ev2 = bt_tick(mut lw, dt2, ctx2)
+        events_c = events_c + ev2.len()
+        let k2 = 0u64
+        while k2 < ev2.len() {
+            let (sv, r6) = rng_below(cur, 2u64)
+            cur = r6
+            let ok = sv == 0u64
+            assert bt_resolve(mut lw, ev2[k2].node, ok)
+            resolves_a = resolves_a + 1u64
+            k2 = k2 + 1u64
+        }
+        t2 = t2 + 1u64
+    }
+    // Phase D: mutation churn on the loaded world (shadow from its table).
+    let shadow = bpt_ids(lw)
+    let shadow_parents = Vec.new<i64>()
+    let shadow_depths = Vec.new<u64>()
+    let di = 0u64
+    while di < lw.nodes.len() {
+        shadow_parents.push(lw.nodes[di].parent)
+        shadow_depths.push(if lw.nodes[di].parent == BT_NO_PARENT { 1u64 } else { 0u64 })
+        di = di + 1u64
+    }
+    let dd = 0u64
+    while dd < shadow.len() {
+        if shadow_parents[dd] >= 0i64 {
+            let pid = shadow_parents[dd].to_u64()
+            shadow_depths[dd] = bpt_shadow_depth(shadow, shadow_depths, pid) + 1u64
+        }
+        dd = dd + 1u64
+    }
+    let nid = 2000u64
+    let adds_ok = 0u64
+    let rems_ok = 0u64
+    let oi = 0u64
+    while oi < 12u64 {
+        let (ov, r7) = rng_below(cur, 2u64)
+        cur = r7
+        if ov == 0u64 {
+            // Add: fresh id, root or seeded-live parent (always legal here:
+            // ids are fresh, depth stays far below the cap).
+            let (pv, r8) = rng_below(cur, 2u64)
+            cur = r8
+            let parent = if pv == 0u64 { BT_NO_PARENT } else {
+                let (lv, r9) = rng_below(cur, shadow.len())
+                cur = r9
+                shadow[lv].to_i64()
+            }
+            let expect = lw.nodes.len() < 64u64 && !shadow.contains(nid)
+            let got = bt_add_custom(mut lw, nid, parent, BT_KIND_ACTION, 9300u64 + nid, 0.0f32, 0u64)
+            assert got == expect
+            if got {
+                let pdep = if parent == BT_NO_PARENT { 0u64 } else {
+                    bpt_shadow_depth(shadow, shadow_depths, parent.to_u64())
+                }
+                shadow.push(nid)
+                shadow_parents.push(parent)
+                shadow_depths.push(pdep + 1u64)
+                adds_ok = adds_ok + 1u64
+            }
+            nid = nid + 1u64
+        } else {
+            // Remove: seeded live target; leaf-only legality from the shadow.
+            if shadow.len() > 0u64 {
+                let (lv, r10) = rng_below(cur, shadow.len())
+                cur = r10
+                let target = shadow[lv]
+                let child_found = false
+                let k = 0u64
+                while k < shadow_parents.len() {
+                    if shadow_parents[k] == target.to_i64() {
+                        child_found = true
+                        break
+                    }
+                    k = k + 1u64
+                }
+                let expect = !child_found
+                let snap = lw.clone()
+                let got = bt_remove(mut lw, target)
+                assert got == expect
+                if !got {
+                    assert bpt_world_eq(snap, lw)
+                } else {
+                    // Rebuild the shadow triples without the target (order
+                    // preserved for survivors).
+                    let ns = Vec.new<u64>()
+                    let np = Vec.new<i64>()
+                    let ndp = Vec.new<u64>()
+                    let k3 = 0u64
+                    while k3 < shadow.len() {
+                        if shadow[k3] != target {
+                            ns.push(shadow[k3])
+                            np.push(shadow_parents[k3])
+                            ndp.push(shadow_depths[k3])
+                        }
+                        k3 = k3 + 1u64
+                    }
+                    shadow = ns
+                    shadow_parents = np
+                    shadow_depths = ndp
+                    rems_ok = rems_ok + 1u64
+                }
+            }
+        }
+        // Integrity after every op (same lanes as the churn suite).
+        assert lw.nodes.len() == shadow.len()
+        let z = 0u64
+        while z < lw.nodes.len() {
+            assert lw.nodes[z].id == shadow[z]
+            assert bpt_link_live(shadow, lw.nodes[z].parent)
+            assert bpt_link_live(shadow, lw.nodes[z].first_child)
+            assert bpt_link_live(shadow, lw.nodes[z].next_sibling)
+            z = z + 1u64
+        }
+        assert bpt_ctrs_consistent(lw)
+        oi = oi + 1u64
+    }
+    let obs = Vec.new<u64>()
+    obs.push(events_a)
+    obs.push(zero_a)
+    obs.push(resolves_a)
+    obs.push(events_c)
+    obs.push(adds_ok)
+    obs.push(rems_ok)
+    return (lw, obs)
+}
+
+test "bt prop: whole-scenario double-run identity" {
+    let seeds = [11u64, 4242u64, 999983u64]
+    let sum_events = 0u64
+    let sum_zero = 0u64
+    let sum_resolves = 0u64
+    let si = 0u64
+    while si < seeds.len() {
+        let (wa, oa) = bpt_scenario(seeds[si])
+        let (wb, ob) = bpt_scenario(seeds[si])
+        // Whole-scenario identity: final worlds AND observations element-wise.
+        assert bpt_world_eq(wa, wb)
+        assert oa.len() == ob.len()
+        let i = 0u64
+        while i < oa.len() {
+            assert oa[i] == ob[i]
+            i = i + 1u64
+        }
+        sum_events = sum_events + oa[0] + oa[3]
+        sum_zero = sum_zero + oa[1]
+        sum_resolves = sum_resolves + oa[2]
+        si = si + 1u64
+    }
+    // Non-vacuity per batch: SUCCESS paths (events in both phases), FAILURE
+    // paths (zero-event ticks), resumptions (accepted resolves) and
+    // serialization (save/load exercised every seed, asserted inside) all fired.
+    assert sum_events >= 6u64
+    assert sum_zero >= 1u64
+    assert sum_resolves >= 3u64
+}
