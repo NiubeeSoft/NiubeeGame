@@ -1,0 +1,216 @@
+namespace niubee.runtime
+
+// Asset bundle tests (Group A item A4): round-trip identity, the strict
+// refusal matrix and pack determinism. Tamper variants are built by token
+// surgery on the packed stream - every failure must return None, nothing
+// partial.
+
+/// Byte-exact pool comparison (Vec equality is not assumed).
+fn ab_pool_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Token surgery helper: rebuild the packed token list with one token
+/// replaced (index-based; out-of-range index leaves the list untouched).
+fn ab_tamper(text: str, idx: u64, repl: str) -> str {
+    let toks = text.split(" ")
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < toks.len() {
+        if i == idx { out.push(repl.clone()) } else { out.push(toks[i].clone()) }
+        i = i + 1u64
+    }
+    return std.text.join(out, " ")
+}
+
+test "asset bundle: empty bundle round-trips" {
+    let b = bundle_new()
+    assert bundle_entry_count(b) == 0u64
+    let text = bundle_pack(b)
+    // Minimal container: magic, version, three zero lengths, zero checksum.
+    assert text == "niubee-bundle 1 0 0 0 0"
+    let b2 = bundle_unpack(text)
+    assert b2.is_some()
+    if b2 is .Some(bb) {
+        assert bundle_entry_count(bb) == 0u64
+        assert bb.names.len() == 0u64 && bb.blobs.len() == 0u64
+        assert bundle_checksum(bb) == bundle_checksum(b)
+        assert bundle_get(bb, "anything").is_none()
+    }
+}
+
+test "asset bundle: multi-entry round-trip is byte-exact" {
+    let b = bundle_new()
+    assert bundle_add(mut b, "tex/player", [1u8, 2u8, 3u8, 4u8])
+    assert bundle_add(mut b, "audio/click", [9u8])
+    // Empty-data entry: the lanes still exist, the payload is zero bytes.
+    assert bundle_add(mut b, "data/empty", [])
+    // Non-ASCII name: names travel as raw UTF-8 bytes through the pools.
+    assert bundle_add(mut b, "纹理/玩家", [7u8, 255u8, 0u8, 128u8])
+    assert bundle_entry_count(b) == 4u64
+    let text = bundle_pack(b)
+    let b2 = bundle_unpack(text)
+    assert b2.is_some()
+    if b2 is .Some(bb) {
+        assert bundle_entry_count(bb) == 4u64
+        assert ab_pool_eq(bb.names, b.names)
+        assert ab_pool_eq(bb.blobs, b.blobs)
+        assert bundle_checksum(bb) == bundle_checksum(b)
+        // Entries element-wise identical.
+        let i = 0u64
+        while i < 4u64 {
+            let e0 = b.entries[i]
+            let e1 = bb.entries[i]
+            assert e0.name_off == e1.name_off && e0.name_len == e1.name_len
+            assert e0.data_off == e1.data_off && e0.data_len == e1.data_len
+            assert e0.checksum == e1.checksum
+            i = i + 1u64
+        }
+        // Payloads read back byte-exact; unknown names refuse.
+        let p = bundle_get(bb, "tex/player")
+        assert p.is_some()
+        if p is .Some(pb) { assert ab_pool_eq(pb, [1u8, 2u8, 3u8, 4u8]) }
+        let c = bundle_get(bb, "audio/click")
+        if c is .Some(cb) { assert cb.len() == 1u64 && cb[0] == 9u8 } else { assert false }
+        let e = bundle_get(bb, "data/empty")
+        if e is .Some(eb) { assert eb.len() == 0u64 } else { assert false }
+        let u = bundle_get(bb, "纹理/玩家")
+        if u is .Some(ub) { assert ub.len() == 4u64 && ub[1] == 255u8 && ub[2] == 0u8 } else { assert false }
+        assert bundle_get(bb, "nope").is_none()
+    }
+}
+
+test "asset bundle: duplicate and empty names refused" {
+    let b = bundle_new()
+    assert bundle_add(mut b, "a", [1u8])
+    // Duplicate name refuses and leaves the bundle untouched.
+    assert !bundle_add(mut b, "a", [2u8])
+    // Empty name refuses.
+    assert !bundle_add(mut b, "", [3u8])
+    assert bundle_entry_count(b) == 1u64
+    // A distinct name still lands; the refused payloads never leak in.
+    assert bundle_add(mut b, "b", [4u8])
+    assert bundle_entry_count(b) == 2u64
+    let p = bundle_get(b, "a")
+    if p is .Some(pb) { assert pb.len() == 1u64 && pb[0] == 1u8 } else { assert false }
+    // The packed form of the untouched bundle round-trips cleanly.
+    let b2 = bundle_unpack(bundle_pack(b))
+    assert b2.is_some()
+    if b2 is .Some(bb) { assert bundle_entry_count(bb) == 2u64 }
+    // Unpack-side duplicate refusal: a hand-built bundle whose two entries
+    // share one name lane packs fine but must refuse on load. The entry
+    // checksums are the folds of their single-byte payloads ([1] -> 32,
+    // [2] -> 33) and every range is in bounds, so the duplicate lane is the
+    // only failure.
+    let names2 = Vec.new<u8>()
+    names2.push(97u8)
+    names2.push(98u8)
+    let blobs2 = Vec.new<u8>()
+    blobs2.push(1u8)
+    blobs2.push(2u8)
+    let ents2 = Vec.new<BundleEntry>()
+    ents2.push(BundleEntry { name_off: 0u64, name_len: 1u64, data_off: 0u64, data_len: 1u64, checksum: 32u64 })
+    ents2.push(BundleEntry { name_off: 0u64, name_len: 1u64, data_off: 1u64, data_len: 1u64, checksum: 33u64 })
+    let bd = AssetBundle { entries: ents2, blobs: blobs2, names: names2 }
+    assert bundle_unpack(bundle_pack(bd)).is_none()
+    // Empty-name lane refuses too (name_len 0, checksum of empty data is 0).
+    let ents3 = Vec.new<BundleEntry>()
+    ents3.push(BundleEntry { name_off: 0u64, name_len: 0u64, data_off: 0u64, data_len: 0u64, checksum: 0u64 })
+    let be = AssetBundle { entries: ents3, blobs: Vec.new<u8>(), names: Vec.new<u8>() }
+    assert bundle_unpack(bundle_pack(be)).is_none()
+}
+
+test "asset bundle: tampered packed text refuses across the matrix" {
+    let b = bundle_new()
+    assert bundle_add(mut b, "a", [1u8, 2u8, 3u8])
+    assert bundle_add(mut b, "bb", [4u8, 5u8])
+    let text = bundle_pack(b)
+    // Token layout: 0 magic, 1 version, 2 N, 3 M, 4 L, 5 C, 6..16 entry
+    // lanes (two entries * 5), 16..19 name bytes, 19 blob word.
+    let toks = text.split(" ")
+    assert toks.len() == 20u64
+    // Wrong magic / wrong version / malformed decimal.
+    assert bundle_unpack(ab_tamper(text, 0u64, "niubee-bundles")).is_none()
+    assert bundle_unpack(ab_tamper(text, 1u64, "2")).is_none()
+    assert bundle_unpack(ab_tamper(text, 2u64, "x")).is_none()
+    // Count tamper: entry count and names length both break the frame.
+    assert bundle_unpack(ab_tamper(text, 2u64, "3")).is_none()
+    assert bundle_unpack(ab_tamper(text, 3u64, "4")).is_none()
+    // Checksum tamper: a different valid number must mismatch the canary.
+    assert bundle_unpack(ab_tamper(text, 5u64, "12345")).is_none()
+    // Offset out of range: data_off beyond the blobs pool.
+    assert bundle_unpack(ab_tamper(text, 8u64, "999")).is_none()
+    // Name lane out of range: name_off beyond the names pool.
+    assert bundle_unpack(ab_tamper(text, 6u64, "99")).is_none()
+    // Name byte tamper: flips a pool byte -> canary mismatch.
+    assert bundle_unpack(ab_tamper(text, 16u64, "98")).is_none()
+    // Blob word tamper: zeroes the payload words -> canary mismatch.
+    assert bundle_unpack(ab_tamper(text, 19u64, "0")).is_none()
+    // Truncated and extended frames refuse.
+    let trunc = Vec.new<str>()
+    let i = 0u64
+    while i < 4u64 {
+        trunc.push(toks[i].clone())
+        i = i + 1u64
+    }
+    assert bundle_unpack(std.text.join(trunc, " ")).is_none()
+    let ext = Vec.new<str>()
+    let j = 0u64
+    while j < toks.len() {
+        ext.push(toks[j].clone())
+        j = j + 1u64
+    }
+    ext.push("0".clone())
+    assert bundle_unpack(std.text.join(ext, " ")).is_none()
+    // Garbage refuses.
+    assert bundle_unpack("").is_none()
+    assert bundle_unpack("not a bundle at all").is_none()
+    // The untampered text still unpacks.
+    assert bundle_unpack(text).is_some()
+}
+
+test "asset bundle: capacity bound refuses beyond BUNDLE_MAX_ENTRIES" {
+    let b = bundle_new()
+    let i = 0u64
+    while i < BUNDLE_MAX_ENTRIES {
+        let nm = "e"
+        std.text.push_u64(mut nm, i)
+        assert bundle_add(mut b, nm, [i.to_u8()])
+        i = i + 1u64
+    }
+    assert bundle_entry_count(b) == BUNDLE_MAX_ENTRIES
+    let nm = "e"
+    std.text.push_u64(mut nm, BUNDLE_MAX_ENTRIES)
+    assert !bundle_add(mut b, nm, [255u8])
+    assert bundle_entry_count(b) == BUNDLE_MAX_ENTRIES
+    // The full bundle still packs and round-trips at capacity.
+    let b2 = bundle_unpack(bundle_pack(b))
+    assert b2.is_some()
+    if b2 is .Some(bb) { assert bundle_entry_count(bb) == BUNDLE_MAX_ENTRIES }
+}
+
+test "asset bundle: pack is deterministic (double-pack identity)" {
+    let b = bundle_new()
+    assert bundle_add(mut b, "x/y", [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8])
+    assert bundle_add(mut b, "z", [])
+    let t1 = bundle_pack(b)
+    let t2 = bundle_pack(b)
+    assert t1 == t2
+    // Repack through the boundary: unpack(pack(b)) packs to the same text.
+    let b2 = bundle_unpack(t1)
+    assert b2.is_some()
+    if b2 is .Some(bb) {
+        let t3 = bundle_pack(bb)
+        assert t3 == t1
+        // And the cycle is stable a second time around.
+        let b3 = bundle_unpack(t3)
+        assert b3.is_some()
+        if b3 is .Some(bb3) { assert bundle_pack(bb3) == t1 }
+    }
+}

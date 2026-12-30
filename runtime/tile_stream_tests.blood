@@ -1,0 +1,161 @@
+namespace niubee.runtime
+
+// Tilemap chunk streaming tests: mapping boundaries, exact LRU eviction order,
+// request-sequence determinism (element-wise, never folded hashes), touch
+// refresh semantics, reset, and eviction sentinel/none behavior.
+
+test "tile_stream: chunk mapping at boundaries" {
+    // Derived grid over the tilemap cap: 64 / 16 = 4 chunks per axis, 16 total.
+    assert TS_CHUNKS_PER_AXIS == 4u64
+    assert TS_MAX_CHUNKS == 16u64
+    // Corner and seam coordinates.
+    assert ts_chunk_of(0u64, 0u64) == 0u64
+    assert ts_chunk_of(15u64, 15u64) == 0u64
+    assert ts_chunk_of(16u64, 0u64) == 1u64
+    assert ts_chunk_of(0u64, 16u64) == TS_CHUNKS_PER_AXIS
+    assert ts_chunk_of(63u64, 63u64) == TS_MAX_CHUNKS - 1u64
+    // Interior sample: tile (20, 33) -> chunk col 1, row 2 -> id 2*4+1 = 9.
+    assert ts_chunk_of(20u64, 33u64) == 9u64
+}
+
+test "tile_stream: over-capacity requests evict in exact LRU order" {
+    let ts = ts_new()
+    // Fill to capacity: chunks 0..8 load with no evictions.
+    let c = 0u64
+    while c < TS_MAX_RESIDENT {
+        assert ts_request(mut ts, c).is_none()
+        c = c + 1u64
+    }
+    assert ts_resident_count(ts) == TS_MAX_RESIDENT
+    // One past capacity: each demand evicts the oldest resident chunk, in order.
+    let want_evict = 0u64
+    while c < TS_MAX_CHUNKS {
+        let r = ts_request(mut ts, c)
+        let ok = false
+        if r is .Some(e) { ok = e == want_evict }
+        assert ok
+        want_evict = want_evict + 1u64
+        c = c + 1u64
+    }
+    // Capacity holds; residents are exactly chunks 7..15.
+    assert ts_resident_count(ts) == TS_MAX_RESIDENT
+    let k = 0u64
+    while k < TS_MAX_CHUNKS {
+        assert ts_resident(ts, k) == (k >= 7u64)
+        k = k + 1u64
+    }
+}
+
+test "tile_stream: identical request sequences produce identical residency" {
+    // Churn script: fill, interleave re-demands, push past capacity repeatedly.
+    let seq = Vec.new<u64>()
+    seq.push(2u64)
+    seq.push(5u64)
+    seq.push(1u64)
+    seq.push(9u64)
+    seq.push(3u64)
+    seq.push(7u64)
+    seq.push(11u64)
+    seq.push(0u64)
+    seq.push(4u64)
+    seq.push(8u64)
+    seq.push(12u64)
+    seq.push(6u64)
+    seq.push(10u64)
+    seq.push(13u64)
+    seq.push(1u64)
+    seq.push(5u64)
+    seq.push(14u64)
+    seq.push(2u64)
+    seq.push(15u64)
+    seq.push(3u64)
+    // Run the same script on two independent streams.
+    let a = ts_new()
+    let b = ts_new()
+    let ea = Vec.new<u64>()
+    let eb = Vec.new<u64>()
+    let j = 0u64
+    while j < seq.len() {
+        let ra = ts_request(mut a, seq[j])
+        let rb = ts_request(mut b, seq[j])
+        if ra is .Some(x) { ea.push(x) }
+        if rb is .Some(y) { eb.push(y) }
+        j = j + 1u64
+    }
+    // Element-wise equality: same eviction order AND same residency set/order.
+    assert ea.len() == eb.len()
+    let k = 0u64
+    while k < ea.len() {
+        assert ea[k] == eb[k]
+        k = k + 1u64
+    }
+    assert a.resident.len() == b.resident.len()
+    let m = 0u64
+    while m < a.resident.len() {
+        assert a.resident[m] == b.resident[m]
+        m = m + 1u64
+    }
+    assert a.clock == b.clock
+}
+
+test "tile_stream: touch refreshes LRU and changes eviction order" {
+    let ts = ts_new()
+    let c = 0u64
+    while c < TS_MAX_RESIDENT {
+        assert ts_touch(mut ts, c)
+        c = c + 1u64
+    }
+    // Touching chunk 0 refreshes it: chunk 1 becomes the new LRU victim.
+    assert ts_touch(mut ts, 0u64)
+    let r = ts_request(mut ts, 9u64)
+    let ok = false
+    if r is .Some(e) { ok = e == 1u64 }
+    assert ok
+    assert ts_resident(ts, 0u64) && !ts_resident(ts, 1u64)
+    // Touch on a non-resident chunk at capacity refuses without mutating state.
+    let before = ts_resident_count(ts)
+    assert !ts_touch(mut ts, 20u64)
+    assert ts_resident_count(ts) == before
+    assert !ts_resident(ts, 20u64)
+}
+
+test "tile_stream: reset clears residency and restarts the clock" {
+    let ts = ts_new()
+    let c = 0u64
+    while c < TS_MAX_RESIDENT {
+        assert ts_request(mut ts, c).is_none()
+        c = c + 1u64
+    }
+    ts_reset(mut ts)
+    assert ts_resident_count(ts) == 0u64
+    assert ts.resident.len() == 0u64 && ts.last_use.len() == 0u64
+    assert ts.clock == 0u64
+    // Fresh start: the same demand sequence evicts the same victims again.
+    let c2 = 0u64
+    while c2 < TS_MAX_RESIDENT {
+        assert ts_request(mut ts, c2).is_none()
+        c2 = c2 + 1u64
+    }
+    let r = ts_request(mut ts, 9u64)
+    let ok = false
+    if r is .Some(e) { ok = e == 0u64 }
+    assert ok
+}
+
+test "tile_stream: eviction sentinel and none semantics" {
+    let ts = ts_new()
+    // Empty stream: explicit eviction reports none; first demand never evicts.
+    assert ts_evict_lru(mut ts).is_none()
+    assert ts_request(mut ts, 3u64).is_none()
+    assert ts_resident(ts, 3u64)
+    // Re-demanding a resident chunk is a pure refresh: none, still resident.
+    assert ts_request(mut ts, 3u64).is_none()
+    assert ts_resident(ts, 3u64)
+    // Explicit eviction returns the LRU chunk and empties the set.
+    let r = ts_evict_lru(mut ts)
+    let ok = false
+    if r is .Some(e) { ok = e == 3u64 }
+    assert ok
+    assert ts_resident_count(ts) == 0u64
+    assert ts_evict_lru(mut ts).is_none()
+}

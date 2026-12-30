@@ -1,0 +1,360 @@
+namespace niubee.runtime
+
+// Asset bundle (docs/engine-api-spec.md campaign-4 gap-resurvey-2, Group A
+// item A4): the minimal deterministic package format over the existing asset
+// substrates. resource.blood keeps a registry of named payloads in one flat
+// byte store, packed_scene.blood ships an ordered record table, atlas.blood
+// composes tile payloads - this slice packages named byte payloads into a
+// single self-verifying document.
+//
+// Shape: an ordered entry table (BundleEntry lanes into two flat pools) plus
+// the pools themselves - names and blobs - mirroring resource.blood's
+// (offset, len) addressing so entries never nest vectors and a lookup is a
+// single forward scan. Deterministic: identical add sequences produce
+// identical bundles, and pack is a pure function of the bundle.
+//
+// Container: ONE line of space-separated decimal tokens - the text form
+// std.text/std.bytes support with zero new deps:
+//
+//   niubee-bundle <version> <N> <M> <L> <C>
+//     then N * 5 entry lanes: name_off name_len data_off data_len entry_chk
+//     then M name-byte lanes (each 0..255, the names pool byte-for-byte)
+//     then W blob-word lanes: big-endian u64 words of the blobs pool, the
+//     final word zero-padded, W = ceil(L / 8).
+//
+// A single token stream (not lines) keeps empty sections unambiguous: an
+// empty names/blobs pool simply contributes zero tokens, so split/join
+// behaviour on empty lines never matters. Size cost of decimal-per-word
+// encoding: each 8 blob bytes cost at most 21 chars (~2.6x raw), each name
+// byte 1-3 chars - accepted for the zero-dependency guarantee (base64 would
+// need a codec this slice must not introduce).
+//
+// Integrity: bundle_checksum is the mod-1e9+7 stepwise fold (bt_fold
+// precedent - the sanctioned exception to the ADD/XOR/shift-only rule; every
+// lane passes through % mod_v before joining, never unmodded h*31). Each
+// entry carries its own data fold; unpack re-verifies both layers.
+//
+// Strict refusal matrix (every failure returns None, nothing partial):
+// malformed tokens, wrong magic/version, over-capacity entry count, token
+// count mismatch, name byte > 255, offset/length out of range (checked by
+// subtraction so huge tampered lanes refuse instead of wrapping into range),
+// empty names, duplicate names, per-entry checksum mismatch, bundle checksum
+// mismatch.
+
+pub const BUNDLE_MAX_ENTRIES: u64 = 64u64
+pub const BUNDLE_VERSION: u64 = 1u64
+
+/// One packaged asset: name and data lanes into the bundle's flat pools
+/// (resource.blood ResMeta precedent - Copy, no nesting). `checksum` is the
+/// mod-1e9+7 fold of this entry's data bytes, re-verified on unpack.
+@derive(Copy) pub struct BundleEntry {
+    /// Offset into the bundle's names pool.
+    pub name_off: u64
+    pub name_len: u64
+    /// Offset into the bundle's blobs pool.
+    pub data_off: u64
+    pub data_len: u64
+    pub checksum: u64
+}
+
+/// A packaged asset collection: ordered entries plus the two flat byte pools
+/// they address. Built by bundle_add; serialized by bundle_pack.
+pub struct AssetBundle {
+    pub entries: Vec<BundleEntry>
+    /// Flat payload store (all entry data, append-only).
+    pub blobs: Vec<u8>
+    /// Flat name store (all entry names, append-only).
+    pub names: Vec<u8>
+}
+
+pub fn bundle_new() -> AssetBundle {
+    AssetBundle { entries: Vec.new<BundleEntry>(), blobs: Vec.new<u8>(), names: Vec.new<u8>() }
+}
+
+/// The mod-1e9+7 fold of one data lane (bt_fold precedent): seeded with the
+/// lane length so empty and non-empty payloads differ, every byte passes
+/// through % mod_v before joining, so the multiply never traps. Callers
+/// validate off + len against the pool first (bounds_check traps loudly).
+fn bundle_data_checksum(pool: [u8], off: u64, len: u64) -> u64 {
+    let mod_v = 1000000007u64
+    let h = len % mod_v
+    let i = 0u64
+    while i < len {
+        h = (h * 31u64 + pool[off + i].to_u64() % mod_v) % mod_v
+        i = i + 1u64
+    }
+    return h
+}
+
+/// True when two ranges in the pools name the same bytes (duplicate-name
+/// detection). Callers validate both ranges first.
+fn bundle_range_eq(sp: [u8], so: u64, sl: u64, tp: [u8], to: u64, tl: u64) -> bool {
+    if sl != tl { return false }
+    let i = 0u64
+    while i < sl {
+        if sp[so + i] != tp[to + i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Append one decimal token to the packed token list.
+fn bundle_push_tok(mut toks: Vec<str>, v: u64) {
+    let s = ""
+    std.text.push_u64(mut s, v)
+    toks.push(s)
+}
+
+/// Parse one token of a packed token list; None on any malformed or
+/// overflowing decimal (strict refusal, nothing partial).
+fn bundle_token(toks: Vec<str>, i: u64) -> Option<u64> {
+    if i >= toks.len() { return .None }
+    let v: Option<u64> = try { let x = std.num.parse_u64(toks[i])?; .Some(x) } catch { std.Malformed => .None, std.Overflow => .None }
+    return v
+}
+
+/// Add one named payload. Refuses empty names, duplicate names (byte-exact
+/// against the names pool) and the BUNDLE_MAX_ENTRIES capacity bound. Data
+/// borrows as [u8] (res_load precedent): callers pass literals or Vecs
+/// alike; the bytes are copied into the flat blobs store.
+pub fn bundle_add(mut b: AssetBundle, name: str, data: [u8]) -> bool {
+    if name.len() == 0u64 { return false }
+    if b.entries.len() >= BUNDLE_MAX_ENTRIES { return false }
+    let nb = std.bytes.of_str(name)
+    let dup = false
+    let i = 0u64
+    while i < b.entries.len() {
+        let e = b.entries[i]
+        // Defensive range check: hand-built bundles may carry stale offsets
+        // (subtraction form so a huge name_len cannot wrap the compare).
+        if e.name_len == nb.len() && e.name_off <= b.names.len() && e.name_len <= b.names.len() - e.name_off
+            && bundle_range_eq(b.names, e.name_off, e.name_len, nb, 0u64, nb.len()) {
+            dup = true
+        }
+        i = i + 1u64
+    }
+    if dup { return false }
+    let name_off = b.names.len()
+    let data_off = b.blobs.len()
+    let k = 0u64
+    while k < nb.len() {
+        b.names.push(nb[k])
+        k = k + 1u64
+    }
+    let j = 0u64
+    while j < data.len() {
+        b.blobs.push(data[j])
+        j = j + 1u64
+    }
+    let chk = bundle_data_checksum(data, 0u64, data.len())
+    b.entries.push(BundleEntry { name_off: name_off, name_len: nb.len(), data_off: data_off, data_len: data.len(), checksum: chk })
+    return true
+}
+
+/// How many entries the bundle carries.
+pub fn bundle_entry_count(b: AssetBundle) -> u64 {
+    return b.entries.len()
+}
+
+/// The integrity canary over the whole bundle (bt_fold / gs_fold precedent):
+/// entry count, both pool lengths, every pool byte and every entry lane,
+/// each lane through % mod_v before joining. Any content change - including
+/// a hand-edited entry checksum lane - flips the canary.
+pub fn bundle_checksum(b: AssetBundle) -> u64 {
+    let mod_v = 1000000007u64
+    let h = b.entries.len() % mod_v
+    h = (h * 31u64 + b.names.len() % mod_v) % mod_v
+    let i = 0u64
+    while i < b.names.len() {
+        h = (h * 31u64 + b.names[i].to_u64() % mod_v) % mod_v
+        i = i + 1u64
+    }
+    h = (h * 31u64 + b.blobs.len() % mod_v) % mod_v
+    let j = 0u64
+    while j < b.blobs.len() {
+        h = (h * 31u64 + b.blobs[j].to_u64() % mod_v) % mod_v
+        j = j + 1u64
+    }
+    let k = 0u64
+    while k < b.entries.len() {
+        let e = b.entries[k]
+        h = (h * 31u64 + e.name_off % mod_v) % mod_v
+        h = (h * 31u64 + e.name_len % mod_v) % mod_v
+        h = (h * 31u64 + e.data_off % mod_v) % mod_v
+        h = (h * 31u64 + e.data_len % mod_v) % mod_v
+        h = (h * 31u64 + e.checksum % mod_v) % mod_v
+        k = k + 1u64
+    }
+    return h
+}
+
+/// Serialize the bundle to the packed token-stream text (pure function: the
+/// same bundle always packs to the same text, pinned by tests).
+pub fn bundle_pack(b: AssetBundle) -> str {
+    let chk = bundle_checksum(b)
+    let toks = Vec.new<str>()
+    toks.push("niubee-bundle")
+    bundle_push_tok(mut toks, BUNDLE_VERSION)
+    bundle_push_tok(mut toks, b.entries.len())
+    bundle_push_tok(mut toks, b.names.len())
+    bundle_push_tok(mut toks, b.blobs.len())
+    bundle_push_tok(mut toks, chk)
+    let i = 0u64
+    while i < b.entries.len() {
+        let e = b.entries[i]
+        bundle_push_tok(mut toks, e.name_off)
+        bundle_push_tok(mut toks, e.name_len)
+        bundle_push_tok(mut toks, e.data_off)
+        bundle_push_tok(mut toks, e.data_len)
+        bundle_push_tok(mut toks, e.checksum)
+        i = i + 1u64
+    }
+    let m = 0u64
+    while m < b.names.len() {
+        bundle_push_tok(mut toks, b.names[m].to_u64())
+        m = m + 1u64
+    }
+    // Blob words: big-endian u64 lanes, the final word zero-padded (the
+    // entry data_len recovers the exact byte count on unpack). Shifts only
+    // move bits within the word - no arithmetic overflow path.
+    let w = (b.blobs.len() + 7u64) / 8u64
+    let wi = 0u64
+    while wi < w {
+        let word = 0u64
+        let bi = 0u64
+        while bi < 8u64 {
+            let idx = wi * 8u64 + bi
+            let byte = 0u64
+            if idx < b.blobs.len() { byte = b.blobs[idx].to_u64() }
+            word = (word << 8u64) | byte
+            bi = bi + 1u64
+        }
+        bundle_push_tok(mut toks, word)
+        wi = wi + 1u64
+    }
+    return std.text.join(toks, " ")
+}
+
+/// Parse packed text back into a bundle - the inverse of bundle_pack in
+/// minimal deterministic form. The strict refusal matrix (see header): every
+/// failure returns None and nothing partial escapes. On acceptance the
+/// bundle is element-wise identical to the packed one - names and blobs
+/// byte-for-byte - so a loaded bundle behaves exactly like its source (the
+/// round-trip identity the tests pin).
+pub fn bundle_unpack(text: str) -> Option<AssetBundle> {
+    let toks = text.split(" ")
+    if toks.len() < 6u64 { return .None }
+    if toks[0] != "niubee-bundle" { return .None }
+    let ver = bundle_token(toks, 1u64)
+    if ver.is_none() { return .None }
+    if ver.unwrap_or(0u64) != BUNDLE_VERSION { return .None }
+    let n = bundle_token(toks, 2u64)
+    let mlen = bundle_token(toks, 3u64)
+    let blen = bundle_token(toks, 4u64)
+    let chk = bundle_token(toks, 5u64)
+    if n.is_none() || mlen.is_none() || blen.is_none() || chk.is_none() { return .None }
+    let nn = n.unwrap_or(0u64)
+    let mm = mlen.unwrap_or(0u64)
+    let ll = blen.unwrap_or(0u64)
+    let cc = chk.unwrap_or(0u64)
+    if nn > BUNDLE_MAX_ENTRIES { return .None }
+    // Bound the pools by the token budget before any arithmetic on them:
+    // every name byte owns one token, every blob word eight bytes. This also
+    // keeps the expected-count sum below from overflowing on huge lanes.
+    if mm > toks.len() { return .None }
+    if ll > toks.len() * 8u64 { return .None }
+    let w = (ll + 7u64) / 8u64
+    if toks.len() != 6u64 + 5u64 * nn + mm + w { return .None }
+    // Rebuild the names pool (one decimal byte lane per byte).
+    let names = Vec.new<u8>()
+    let mi = 0u64
+    while mi < mm {
+        let v = bundle_token(toks, 6u64 + 5u64 * nn + mi)
+        if v.is_none() { return .None }
+        let vv = v.unwrap_or(0u64)
+        if vv > 255u64 { return .None }
+        names.push(vv.to_u8())
+        mi = mi + 1u64
+    }
+    // Rebuild the blobs pool (big-endian u64 words, final word zero-padded).
+    let blobs = Vec.new<u8>()
+    let wi = 0u64
+    while wi < w {
+        let word = bundle_token(toks, 6u64 + 5u64 * nn + mm + wi)
+        if word.is_none() { return .None }
+        let ww = word.unwrap_or(0u64)
+        let bi = 0u64
+        while bi < 8u64 {
+            let idx = wi * 8u64 + bi
+            if idx < ll {
+                let byte = ((ww >> ((7u64 - bi) * 8u64)) & 255u64).to_u8()
+                blobs.push(byte)
+            }
+            bi = bi + 1u64
+        }
+        wi = wi + 1u64
+    }
+    // Entry lanes: five decimals each. Ranges validate by subtraction so a
+    // huge tampered lane refuses instead of wrapping into range; empty names
+    // refuse (bundle_add never produces them).
+    let ents = Vec.new<BundleEntry>()
+    let i = 0u64
+    while i < nn {
+        let base = 6u64 + 5u64 * i
+        let no = bundle_token(toks, base)
+        let nl = bundle_token(toks, base + 1u64)
+        let doff = bundle_token(toks, base + 2u64)
+        let dlen = bundle_token(toks, base + 3u64)
+        let eck = bundle_token(toks, base + 4u64)
+        if no.is_none() || nl.is_none() || doff.is_none() || dlen.is_none() || eck.is_none() { return .None }
+        let e = BundleEntry { name_off: no.unwrap_or(0u64), name_len: nl.unwrap_or(0u64), data_off: doff.unwrap_or(0u64), data_len: dlen.unwrap_or(0u64), checksum: eck.unwrap_or(0u64) }
+        if e.name_len == 0u64 { return .None }
+        if e.name_len > names.len() || e.name_off > names.len() - e.name_len { return .None }
+        if e.data_len > blobs.len() || e.data_off > blobs.len() - e.data_len { return .None }
+        ents.push(e)
+        i = i + 1u64
+    }
+    // Duplicate names (byte-exact) refuse; ranges are validated above.
+    let di = 0u64
+    while di < nn {
+        let ej = di + 1u64
+        while ej < nn {
+            if bundle_range_eq(names, ents[di].name_off, ents[di].name_len, names, ents[ej].name_off, ents[ej].name_len) { return .None }
+            ej = ej + 1u64
+        }
+        di = di + 1u64
+    }
+    // Per-entry data checksums re-verify against the rebuilt blobs pool.
+    let ci = 0u64
+    while ci < nn {
+        if bundle_data_checksum(blobs, ents[ci].data_off, ents[ci].data_len) != ents[ci].checksum { return .None }
+        ci = ci + 1u64
+    }
+    let b = AssetBundle { entries: ents, blobs: blobs, names: names }
+    if bundle_checksum(b) != cc { return .None }
+    return .Some(b)
+}
+
+/// Look up one entry's payload by name; None for unknown names. Returns a
+/// fresh copy (the pool stays untouched), and defensive range checks keep a
+/// hand-built bundle with stale offsets from trapping.
+pub fn bundle_get(b: AssetBundle, name: str) -> Option<Vec<u8>> {
+    let nb = std.bytes.of_str(name)
+    let i = 0u64
+    while i < b.entries.len() {
+        let e = b.entries[i]
+        if e.name_len == nb.len() && e.name_off <= b.names.len() && e.name_len <= b.names.len() - e.name_off
+            && bundle_range_eq(b.names, e.name_off, e.name_len, nb, 0u64, nb.len()) {
+            if e.data_len > b.blobs.len() || e.data_off > b.blobs.len() - e.data_len { return .None }
+            let out = Vec.new<u8>()
+            let j = 0u64
+            while j < e.data_len {
+                out.push(b.blobs[e.data_off + j])
+                j = j + 1u64
+            }
+            return .Some(out)
+        }
+        i = i + 1u64
+    }
+    return .None
+}

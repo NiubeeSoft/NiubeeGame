@@ -1,0 +1,171 @@
+namespace niubee.runtime
+
+// Tilemap chunk streaming (campaign-4 round 50): an LRU residency kernel over
+// a fixed chunk grid spanning the tilemap substrate. The prior re-survey
+// promoted chunk streaming from A to B pending the static-removal primitive,
+// which landed in campaign-4 round 49 as phy_remove_static/phy_remove_body -
+// this module is the demand-driven half: it decides WHICH chunks stay resident
+// and reports evicted chunk ids, while the caller drops the evicted chunk's
+// collision/static state through the R49 removal primitives.
+//
+// Integration seam (documented, not wired here - the kernel stays
+// tilemap-agnostic and headless-testable):
+//   1. world/tile position -> chunk id: ts_chunk_of(x, y)
+//   2. demand path: ts_request(mut stream, chunk) -> Option<u64>
+//      .Some(evicted) => the caller removes the evicted chunk's statics
+//        (phy_remove_static / phy_remove_body) and loads the requested chunk
+//        (re-run the tilemap collision bridge, e.g.
+//        tilemap_add_collision_masked, restricted to the chunk's tile range)
+//      .None => nothing to drop; the chunk is resident
+//   3. budget path: ts_evict_lru unloads outside demand; the caller drops the
+//      returned chunk's state the same way.
+//
+// Determinism contract: all bookkeeping is integer ticks over ordered Vecs -
+// identical request sequences produce identical residency sets and identical
+// eviction orders (tests pin this element-wise; no folded hashes anywhere).
+
+/// Chunk edge in tiles.
+pub const TS_CHUNK: u64 = 16u64
+
+/// Chunks per axis over the tilemap cap (derived from TILEMAP_MAX, not hardcoded).
+pub const TS_CHUNKS_PER_AXIS: u64 = (TILEMAP_MAX + TS_CHUNK - 1u64) / TS_CHUNK
+
+/// Total chunks covering a full TILEMAP_MAX-sized map.
+pub const TS_MAX_CHUNKS: u64 = TS_CHUNKS_PER_AXIS * TS_CHUNKS_PER_AXIS
+
+/// Maximum concurrently resident chunks (LRU capacity).
+pub const TS_MAX_RESIDENT: u64 = 9u64
+
+/// Residency set of chunk ids with LRU bookkeeping: `resident` holds the live
+/// chunk ids (load-ordered, rebuilt on eviction), `last_use[i]` is the
+/// monotonically increasing tick of entry i's most recent touch, and `clock`
+/// hands out the next tick. Ticks are unique, so the LRU victim is unambiguous.
+pub struct TileStream {
+    pub resident: Vec<u64>
+    pub last_use: Vec<u64>
+    pub clock: u64
+}
+
+/// Fresh empty stream (level load / scene switch entry point).
+pub fn ts_new() -> TileStream {
+    return TileStream { resident: Vec.new<u64>(), last_use: Vec.new<u64>(), clock: 0u64 }
+}
+
+/// Pure coordinate->chunk mapping: tile coords divide by TS_CHUNK per axis and
+/// fold row-major. Contract: inputs are tile coordinates within the map
+/// ([0, TILEMAP_MAX) per axis); nothing is indexed here, so nothing can trap.
+pub fn ts_chunk_of(x: u64, y: u64) -> u64 {
+    return (y / TS_CHUNK) * TS_CHUNKS_PER_AXIS + (x / TS_CHUNK)
+}
+
+/// Index of `chunk` in the residency set, or .None when absent.
+priv fn ts_find(ts: TileStream, chunk: u64) -> Option<u64> {
+    let i = 0u64
+    while i < ts.resident.len() {
+        if ts.resident[i] == chunk { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Whether `chunk` is currently resident.
+pub fn ts_resident(ts: TileStream, chunk: u64) -> bool {
+    return ts_find(ts, chunk).is_some()
+}
+
+/// Number of resident chunks.
+pub fn ts_resident_count(ts: TileStream) -> u64 {
+    return ts.resident.len()
+}
+
+/// Mark `chunk` most-recently-used: refreshes its tick when already resident,
+/// loads it when not and capacity allows. Returns false ONLY when the chunk is
+/// not resident and the set is at capacity - the caller then uses ts_request
+/// (demand path, evicts internally) or ts_evict_lru (budget path) first.
+pub fn ts_touch(mut ts: TileStream, chunk: u64) -> bool {
+    if ts_find(ts, chunk) is .Some(i) {
+        ts.last_use[i] = ts.clock
+        ts.clock = ts.clock + 1u64
+        return true
+    }
+    if ts.resident.len() >= TS_MAX_RESIDENT { return false }
+    ts.resident.push(chunk)
+    ts.last_use.push(ts.clock)
+    ts.clock = ts.clock + 1u64
+    return true
+}
+
+/// Demand-driven load: ensures `chunk` is resident, refreshing its LRU tick.
+/// Returns .Some(evicted_chunk) when the load forced an LRU eviction - the
+/// caller MUST drop that chunk's collision/static state (R49 removal
+/// primitives) - and .None when nothing was evicted.
+pub fn ts_request(mut ts: TileStream, chunk: u64) -> Option<u64> {
+    if ts_find(ts, chunk) is .Some(i) {
+        ts.last_use[i] = ts.clock
+        ts.clock = ts.clock + 1u64
+        return .None
+    }
+    if ts.resident.len() >= TS_MAX_RESIDENT {
+        // Non-empty is proven here: the set is at capacity.
+        let lru = ts_lru_index(ts)
+        let evicted = ts.resident[lru]
+        ts_drop_index(mut ts, lru)
+        ts.resident.push(chunk)
+        ts.last_use.push(ts.clock)
+        ts.clock = ts.clock + 1u64
+        return .Some(evicted)
+    }
+    ts.resident.push(chunk)
+    ts.last_use.push(ts.clock)
+    ts.clock = ts.clock + 1u64
+    return .None
+}
+
+/// Explicit eviction hook: removes and returns the least-recently-used chunk
+/// so the caller can drop its collision/static state (R49 removal primitives);
+/// .None when nothing is resident. Budget-driven unloading outside demand.
+pub fn ts_evict_lru(mut ts: TileStream) -> Option<u64> {
+    if ts.resident.len() == 0u64 { return .None }
+    let lru = ts_lru_index(ts)
+    let chunk = ts.resident[lru]
+    ts_drop_index(mut ts, lru)
+    return .Some(chunk)
+}
+
+/// Clear all residency and restart the tick clock (level unload / scene switch).
+pub fn ts_reset(mut ts: TileStream) {
+    ts.resident.clear()
+    ts.last_use.clear()
+    ts.clock = 0u64
+}
+
+/// Remove the entry at `i` from both parallel vecs (rebuild form: the Vec has
+/// no order-preserving remove; same pattern as phy_remove_body). The caller
+/// must have validated i < resident.len() (loud-trap rule: validate first).
+priv fn ts_drop_index(mut ts: TileStream, i: u64) {
+    let nr = Vec.new<u64>()
+    let nl = Vec.new<u64>()
+    let k = 0u64
+    while k < ts.resident.len() {
+        if k != i {
+            nr.push(ts.resident[k])
+            nl.push(ts.last_use[k])
+        }
+        k = k + 1u64
+    }
+    ts.resident = nr
+    ts.last_use = nl
+}
+
+/// Index of the least-recently-used entry (smallest tick). Ticks are unique,
+/// so the victim is unambiguous. The caller must have validated the set is
+/// non-empty (loud-trap rule: validate before indexing).
+priv fn ts_lru_index(ts: TileStream) -> u64 {
+    let best = 0u64
+    let i = 1u64
+    while i < ts.last_use.len() {
+        if ts.last_use[i] < ts.last_use[best] { best = i }
+        i = i + 1u64
+    }
+    return best
+}
