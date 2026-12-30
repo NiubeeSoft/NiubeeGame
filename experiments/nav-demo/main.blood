@@ -1,0 +1,751 @@
+namespace nav.demo
+
+// Nav-stack orphan-consumption demo (campaign-4 round 68 lane): the first
+// legitimate consumer proving the pathfind_ / nm_ / nav_agent_ / flow_field
+// cluster end to end in one deterministic headless scenario. The NAV stack was
+// the largest remaining module-level orphan cluster (gap re-survey 7 §(d):
+// zero external consumers; §13.4 registry lists the surfaces test-only). Zero
+// runtime increments: pure consumer over niubee.runtime, new files only.
+//
+// Deterministic and timing-free on purpose: no wall clock, no std.perf
+// anywhere (the wasip1 zero-stub is pinned fail-closed in CI and this demo
+// must stay runnable there, exactly like the rng-demo precedent). The
+// contract asserts structure - element-wise waypoint equality against a
+// hand-computed literal route, an independent brute-force BFS optimality
+// cross-check, hand-computed navmesh routes (unit AND weighted), a full-field
+// element-wise flowfield match, per-tick obstacle containment for every
+// agent, arrival pins, one pinned detour event, area-filtered targeting, and
+// a double-run trajectory identity. Values are printed for humans; the
+// greppable flag line gates the shape (rng-demo precedent).
+//
+// ---------------------------------------------------------------------------
+// LAYOUT (grid 13x11, cell (x,y) free unless baked from an AABB static):
+//
+//   - Wall A  (AABB x[0,10) z[3,4)):  blocks row y=3, x=0..9.
+//     Its ONLY opening is row 3 at x=10..12.
+//   - Wall B  (AABB x[3,13) z[7,8)):  blocks row y=7, x=3..12.
+//     Its ONLY opening is row 7 at x=0..2.
+//   - Detour wall (AABB x[3,4) z[5,7)): blocks (3,5),(3,6) - forces the
+//     agent-2 hop (1,5)->(5,5) off the straight line and around via row 4.
+//   - Seal bars (AABBs x[11,12) z[0,1) and x[12,13) z[1,2)): block (11,0)
+//     and (12,1), sealing corner cell (12,0) into a fully enclosed pocket -
+//     the kernel's documented unreachable-target case.
+//
+// The two walls form a serpentine: start (1,1) -> goal (11,9) must cross row
+// 3 at x=10..12 and row 7 at x=0..2. Every path pays for both crossings; the
+// cheapest combination crosses row 3 at x=10 and row 7 at x=2, giving 34
+// steps / 35 cells:
+//     row 1 east   (1,1)..(10,1)         [10 cells]
+//     col 10 south (10,2),(10,3)         [ 2 cells]
+//     row 4 west   (10,4)..(2,4)         [ 9 cells]
+//     col 2 south  (2,5)..(2,8)          [ 4 cells]
+//     row 8 east   (3,8)..(11,8)         [ 9 cells]
+//     goal step    (11,9)                [ 1 cell ]
+// Two 34-step optima exist (the tail may run via row 9 instead of row 8);
+// the kernel's documented lower-cell-index tie-break picks the row-8 variant
+// (first divergence (2,8)->(3,8), index 107, beats (2,8)->(2,9), index 119).
+// Crossing row 3 at x=11/12 or row 7 at x=0/1 strictly adds steps, so the
+// crossing points are forced. The demo verifies optimality independently: a
+// plain BFS oracle (nd_bfs, written here, not the kernel's) must report
+// dist(start,goal)=34 = the literal's step count, and every literal prefix
+// cell must sit at BFS distance == its index.
+//
+// VERIFICATION METHODS PER STAGE:
+//   path  - astar output element-wise equal to the hand-computed literal
+//           above; structural checks (4-adjacency, freeness, endpoints);
+//           nd_bfs optimality cross-check (dist==index on every prefix);
+//           the kernel's documented failure forms: empty vector for
+//           out-of-bounds, blocked-target and unreachable (sealed-pocket)
+//           goals (pathfind.blood:33-37), and the same-cell single-cell
+//           path (pathfind.blood:38-41).
+//   mesh  - region graph P0-P1-P2-P3-P4 chain (unit) plus a 10.0-cost
+//           bypass edge P0-P4: unit dijkstra and BFS both pin the hand-
+//           computed chain [0,1,2,3,4]; raising P1-P2 to 8.0 flips the
+//           weighted optimum to the bypass [0,4] (11 > 10) - both routes
+//           hand-computed. Plus poly_at/point_in_poly/neighbors pins, the
+//           isolated-triangle unreachable pin, and the guard refusals
+//           (self-link, duplicate connect, n<3 polygon, unknown id).
+//   flow  - flow_field toward (11,9) matched ELEMENT-WISE against the
+//           independent nd_bfs oracle over all 143 cells; hand-computed
+//           literals at four open cells and four wall/seal cells;
+//           flow_field_dir hand-computed at three cells plus the downhill
+//           gradient property verified over every cell.
+//   agents- world S: three agents over 400 fixed ticks (dt=1/30). Per-tick
+//           containment: every agent's truncated cell must be free (nav_step
+//           and repulsion-free nav_step_avoiding move along segments between
+//           free cell centers, so truncation lands on a free cell). Arrival:
+//           all three finish within N with EXACT snapped final positions.
+//           Detour: agent 2's straight line (1,5)->(5,5) crosses blocked
+//           (3,5) (nav_los_clear == false, pinned), yet the agent arrives;
+//           its max perpendicular deviation from that straight line is
+//           pinned >= 0.5 cells (the segment is horizontal, so the
+//           perpendicular distance is exactly |py-5|). Smoothing:
+//           nav_path_smoothed(agent 2) must be shorter than the stored raw
+//           grid path while keeping endpoints. Areas: agent 3's target is
+//           set through nav_set_target_area with area filter 2; every path
+//           cell after the start must carry area 2, and both documented
+//           refusal cases (wrong-area target, unreachable-under-filter
+//           target) must return false. avoid_radius is zeroed in world S so
+//           inter-agent push never perturbs these path-following pins; the
+//           avoidance lanes are pinned separately in world V below.
+//   avoid - world V (8x8 open): nav_avoid_step separation of a pair at
+//           distance 1.0 with push 0.25 pins the exact symmetric post-push
+//           positions (1.75,4)/(3.25,4) and the second-pass zero-separation
+//           stability; nav_step_avoiding repulsion curvature pins that an
+//           agent steering +x past a neighbour at (3,3) drifts +y (away
+//           from the neighbour) while still progressing +x, and that the
+//           target-less neighbour stays bit-exactly put.
+//   dual  - the whole scenario runs twice from fresh worlds; every recorded
+//           trajectory series and flag must agree element-wise.
+//
+// Stage pins kept: path=1 mesh=1 flow=1 agents=1 avoid=1 arrive=1 - none of
+// the four kernel surfaces was dropped; the navmesh surface is polygon-based
+// (NavPoly vertex lists, NM_MAX_VERTS=8), so the "triangulated" claim is
+// covered by a genuine n=3 triangle polygon (the isolated P5) alongside the
+// quad regions.
+
+/// Grid width (cells).
+const ND_W: u64 = 13u64
+
+/// Grid height (cells).
+const ND_H: u64 = 11u64
+
+/// Fixed ticks per agent run (world S).
+const ND_N_TICKS: u64 = 400u64
+
+/// Fixed simulation dt for the avoiding steppers (no clock involved).
+const ND_DT: f32 = 1.0f32 / 30.0f32
+
+/// Agent 1 top speed (cell units per second), legacy nav_step follower.
+const ND_SPEED_1: f32 = 6.0f32
+
+/// Agents 2/3 top speed (cell units per second), nav_step_avoiding steppers.
+const ND_SPEED_2: f32 = 3.0f32
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+// ------------------------------------------------------- verification oracles
+
+/// Independent brute-force BFS distance field from (sx,sy): dist[i] is the
+/// step count from the source, -1 for walls and unreachable cells. Written
+/// here as a plain queue BFS - a different code path from BOTH astar and the
+/// kernel flow_field - so agreement is real cross-validation, not tautology.
+fn nd_bfs(w: u64, h: u64, blocked: Vec<bool>, sx: u64, sy: u64) -> Vec<i32> {
+    let n = w * h
+    let dist = Vec.filled<i32>(n, -1i32)
+    let queue = Vec.new<u64>()
+    let start = sy * w + sx
+    dist[start] = 0i32
+    queue.push(start)
+    let head = 0u64
+    while head < queue.len() {
+        let cur = queue[head]
+        head = head + 1u64
+        let cx = cur % w
+        let cy = cur / w
+        let d = dist[cur] + 1i32
+        if cy > 0u64 {
+            let ni = (cy - 1u64) * w + cx
+            if !blocked[ni] && dist[ni] < 0i32 { dist[ni] = d; queue.push(ni) }
+        }
+        if cy + 1u64 < h {
+            let ni = (cy + 1u64) * w + cx
+            if !blocked[ni] && dist[ni] < 0i32 { dist[ni] = d; queue.push(ni) }
+        }
+        if cx > 0u64 {
+            let ni = cy * w + (cx - 1u64)
+            if !blocked[ni] && dist[ni] < 0i32 { dist[ni] = d; queue.push(ni) }
+        }
+        if cx + 1u64 < w {
+            let ni = cy * w + (cx + 1u64)
+            if !blocked[ni] && dist[ni] < 0i32 { dist[ni] = d; queue.push(ni) }
+        }
+    }
+    return dist
+}
+
+/// Element-wise Cell-sequence equality (never folded hashes: the house rule
+/// for equality claims).
+fn nd_cells_eq(a: Vec<niubee.runtime.Cell>, b: Vec<niubee.runtime.Cell>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i].x != b[i].x || a[i].y != b[i].y { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Element-wise f32-series equality (bit-identical doubles runs compared
+/// element-wise, per the house trap list).
+fn nd_f32_eq(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Append the inclusive axis-aligned segment (x0,y0)..(x1,y1) to v.
+fn nd_seg(mut v: Vec<niubee.runtime.Cell>, x0: u64, y0: u64, x1: u64, y1: u64) {
+    let cx = x0
+    let cy = y0
+    while cx != x1 || cy != y1 {
+        v.push(niubee.runtime.Cell { x: cx, y: cy })
+        if cx < x1 {
+            cx = cx + 1u64
+        } else {
+            if cx > x1 {
+                cx = cx - 1u64
+            } else {
+                if cy < y1 { cy = cy + 1u64 } else { cy = cy - 1u64 }
+            }
+        }
+    }
+    v.push(niubee.runtime.Cell { x: x1, y: y1 })
+}
+
+/// The hand-computed shortest route (1,1)->(11,9) for the layout above:
+/// 35 cells / 34 steps, built segment by segment. TWO 34-step optima exist
+/// (via row 9 or via row 8 after the (2,7) crossing); the kernel's documented
+/// lower-cell-index tie-break (pathfind.blood:31-32,61) selects the row-8
+/// variant because the first divergence (2,8)->(3,8) (index 107) beats
+/// (2,8)->(2,9) (index 119). This literal pins exactly that sequence; the
+/// nd_bfs oracle independently confirms 34-step optimality and per-prefix
+/// distance == index.
+fn nd_expect_path() -> Vec<niubee.runtime.Cell> {
+    let v = Vec.new<niubee.runtime.Cell>()
+    nd_seg(mut v, 1u64, 1u64, 10u64, 1u64)   // row 1 east   [10 cells]
+    nd_seg(mut v, 10u64, 2u64, 10u64, 3u64)  // col 10 south [ 2 cells]
+    nd_seg(mut v, 10u64, 4u64, 2u64, 4u64)   // row 4 west   [ 9 cells]
+    nd_seg(mut v, 2u64, 5u64, 2u64, 8u64)    // col 2 south  [ 4 cells]
+    nd_seg(mut v, 3u64, 8u64, 11u64, 8u64)   // row 8 east   [ 9 cells]
+    nd_seg(mut v, 11u64, 9u64, 11u64, 9u64)  // step onto goal [1 cell]
+    return v
+}
+
+// ------------------------------------------------------------- world building
+
+/// The demo world: a fresh 13x11 NavWorld whose blocked grid is baked ONLY
+/// through the kernel's statics bridge - five AABB statics in a CbWorld fed
+/// to nav_sync_statics (nav_agent.blood:334). Every downstream pin (astar,
+/// flow_field, agents) reads this single source of truth, so the sync count
+/// and spot cells are load-bearing facts, asserted loudly here.
+fn nd_world() -> niubee.runtime.NavWorld {
+    let nw = niubee.runtime.nav_world_new(ND_W, ND_H)
+    let cw = niubee.runtime.cb_world_new()
+    // Wall A: row y=3, x=0..9 (opening at x=10..12).
+    assert niubee.runtime.cb_add_static(mut cw, niubee.runtime.AABB3 { min: niubee.runtime.v3(0.0f32, 0.0f32, 3.0f32), max: niubee.runtime.v3(10.0f32, 2.0f32, 4.0f32) })
+    // Wall B: row y=7, x=3..12 (opening at x=0..2).
+    assert niubee.runtime.cb_add_static(mut cw, niubee.runtime.AABB3 { min: niubee.runtime.v3(3.0f32, 0.0f32, 7.0f32), max: niubee.runtime.v3(13.0f32, 2.0f32, 8.0f32) })
+    // Detour wall: (3,5),(3,6) - breaks the straight (1,5)->(5,5) line.
+    assert niubee.runtime.cb_add_static(mut cw, niubee.runtime.AABB3 { min: niubee.runtime.v3(3.0f32, 0.0f32, 5.0f32), max: niubee.runtime.v3(4.0f32, 2.0f32, 7.0f32) })
+    // Seal bar 1: (11,0). Seal bar 2: (12,1). Pocket: (12,0) enclosed.
+    assert niubee.runtime.cb_add_static(mut cw, niubee.runtime.AABB3 { min: niubee.runtime.v3(11.0f32, 0.0f32, 0.0f32), max: niubee.runtime.v3(12.0f32, 2.0f32, 1.0f32) })
+    assert niubee.runtime.cb_add_static(mut cw, niubee.runtime.AABB3 { min: niubee.runtime.v3(12.0f32, 0.0f32, 1.0f32), max: niubee.runtime.v3(13.0f32, 2.0f32, 2.0f32) })
+    // Hand-computed bake count: 10 + 10 + 2 + 1 + 1 = 24 blocked writes.
+    let n = niubee.runtime.nav_sync_statics(mut nw, cw)
+    assert n == 24u64
+    // Spot cells: walls blocked, openings free, pocket interior free-but-sealed.
+    assert !niubee.runtime.nav_is_free(nw.grid, 0u64, 3u64)
+    assert !niubee.runtime.nav_is_free(nw.grid, 9u64, 3u64)
+    assert niubee.runtime.nav_is_free(nw.grid, 10u64, 3u64)
+    assert !niubee.runtime.nav_is_free(nw.grid, 3u64, 7u64)
+    assert !niubee.runtime.nav_is_free(nw.grid, 12u64, 7u64)
+    assert niubee.runtime.nav_is_free(nw.grid, 2u64, 7u64)
+    assert !niubee.runtime.nav_is_free(nw.grid, 3u64, 5u64)
+    assert !niubee.runtime.nav_is_free(nw.grid, 3u64, 6u64)
+    assert !niubee.runtime.nav_is_free(nw.grid, 11u64, 0u64)
+    assert !niubee.runtime.nav_is_free(nw.grid, 12u64, 1u64)
+    assert niubee.runtime.nav_is_free(nw.grid, 12u64, 0u64)
+    return nw
+}
+
+// ------------------------------------------------------------------ path stage
+
+/// A* pin: element-wise equality against the hand-computed literal, the
+/// structural adjacency/freeness/endpoint checks, the independent nd_bfs
+/// optimality cross-check, and the kernel's documented failure forms.
+fn nd_path_stage() -> u64 {
+    let nw = nd_world()
+    let blocked = nw.grid.blocked.clone()
+    let p = niubee.runtime.astar(ND_W, ND_H, blocked, 1u64, 1u64, 11u64, 9u64)
+    let want = nd_expect_path()
+    let ok = 1u64
+    // Element-wise equality against the hand-computed literal.
+    if !nd_cells_eq(p, want) { ok = 0u64 }
+    // Structural: endpoints, 4-adjacency, freeness of every visited cell.
+    if p.len() == 0u64 {
+        ok = 0u64
+    } else {
+        if p[0].x != 1u64 || p[0].y != 1u64 { ok = 0u64 }
+        let last = p[p.len() - 1u64]
+        if last.x != 11u64 || last.y != 9u64 { ok = 0u64 }
+        let i = 0u64
+        while i + 1u64 < p.len() {
+            let a = p[i]
+            let b = p[i + 1u64]
+            let dx = if a.x > b.x { a.x - b.x } else { b.x - a.x }
+            let dy = if a.y > b.y { a.y - b.y } else { b.y - a.y }
+            if dx + dy != 1u64 { ok = 0u64 }
+            if !niubee.runtime.nav_is_free(nw.grid, a.x, a.y) { ok = 0u64 }
+            i = i + 1u64
+        }
+        if !niubee.runtime.nav_is_free(nw.grid, last.x, last.y) { ok = 0u64 }
+    }
+    // Independent-BFS optimality: dist(start,goal) must equal the literal's
+    // step count, and every literal prefix cell must sit at BFS distance ==
+    // its index (each prefix is itself shortest along the forced corridor).
+    let d = nd_bfs(ND_W, ND_H, blocked, 1u64, 1u64)
+    let gidx = 9u64 * ND_W + 11u64
+    if d[gidx] != 34i32 { ok = 0u64 }
+    if want.len() != 35u64 { ok = 0u64 }
+    let i = 0u64
+    while i < want.len() {
+        let c = want[i]
+        if d[c.y * ND_W + c.x] != i.to_i32() { ok = 0u64 }
+        i = i + 1u64
+    }
+    // Documented failure forms (pathfind.blood:33-41): empty for
+    // out-of-bounds, blocked-target and unreachable goals; single-cell path
+    // for the same-cell query.
+    let foob = niubee.runtime.astar(ND_W, ND_H, blocked, 1u64, 1u64, 13u64, 5u64).len()
+    let fblk = niubee.runtime.astar(ND_W, ND_H, blocked, 1u64, 1u64, 0u64, 3u64).len()
+    let funr = niubee.runtime.astar(ND_W, ND_H, blocked, 1u64, 1u64, 12u64, 0u64).len()
+    if foob != 0u64 { ok = 0u64 }
+    if fblk != 0u64 { ok = 0u64 }
+    if funr != 0u64 { ok = 0u64 }
+    let same = niubee.runtime.astar(ND_W, ND_H, blocked, 5u64, 5u64, 5u64, 5u64)
+    if same.len() != 1u64 || same[0].x != 5u64 || same[0].y != 5u64 { ok = 0u64 }
+    return ok
+}
+
+// ------------------------------------------------------------------ mesh stage
+
+/// Square region vertices centered at (cx,cz) with half-extent h (the
+/// nm_square test idiom, padded to the fixed [f32; 8] arrays).
+fn nd_square(cx: f32, cz: f32, h: f32) -> ([f32; 8], [f32; 8]) {
+    let xs = [cx - h, cx + h, cx + h, cx - h, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let zs = [cz - h, cz - h, cz + h, cz + h, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    return (xs, zs)
+}
+
+/// Option-u64 expectation helper (fail-closed consumption: None never passes).
+fn nd_opt_eq(opt: Option<u64>, want: u64) -> bool {
+    let ok = false
+    if opt is .Some(v) { ok = v == want }
+    return ok
+}
+
+/// Navmesh pin: unit-cost chain vs 10.0-cost bypass (hand-computed routes),
+/// the weighted flip when P1-P2 rises to 8.0, BFS/dijkstra shape parity,
+/// point location, neighbor order, the isolated-triangle unreachable pin and
+/// every guard refusal.
+fn nd_mesh_stage() -> u64 {
+    let ok = 1u64
+    let m0 = niubee.runtime.nm_new()
+    let (xs0, zs0) = nd_square(0.0f32, 0.0f32, 2.0f32)
+    let (xs1, zs1) = nd_square(8.0f32, 0.0f32, 2.0f32)
+    let (xs2, zs2) = nd_square(16.0f32, 0.0f32, 2.0f32)
+    let (xs3, zs3) = nd_square(24.0f32, 0.0f32, 2.0f32)
+    let (xs4, zs4) = nd_square(32.0f32, 0.0f32, 2.0f32)
+    let (xt, zt) = nd_square(100.0f32, 0.0f32, 2.0f32)
+    if !nd_opt_eq(niubee.runtime.nm_add_poly(mut m0, xs0, zs0, 4u64), 0u64) { ok = 0u64 }
+    if !nd_opt_eq(niubee.runtime.nm_add_poly(mut m0, xs1, zs1, 4u64), 1u64) { ok = 0u64 }
+    if !nd_opt_eq(niubee.runtime.nm_add_poly(mut m0, xs2, zs2, 4u64), 2u64) { ok = 0u64 }
+    if !nd_opt_eq(niubee.runtime.nm_add_poly(mut m0, xs3, zs3, 4u64), 3u64) { ok = 0u64 }
+    if !nd_opt_eq(niubee.runtime.nm_add_poly(mut m0, xs4, zs4, 4u64), 4u64) { ok = 0u64 }
+    // The genuine triangle polygon (n=3): the isolated unreachable region.
+    let txs = [100.0f32 - 2.0f32, 100.0f32 + 2.0f32, 100.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let tzs = [-2.0f32, -2.0f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    if !nd_opt_eq(niubee.runtime.nm_add_poly(mut m0, txs, tzs, 3u64), 5u64) { ok = 0u64 }
+    // Guard refusals: n<3 polygon, duplicate connect, self-link, unknown id,
+    // non-positive cost, self-cost link.
+    if niubee.runtime.nm_add_poly(mut m0, xs0, zs0, 2u64) is .Some(_) { ok = 0u64 }
+    // Unit chain P0-P1-P2-P3-P4 plus the expensive bypass P0-P4 (cost 10.0).
+    if !niubee.runtime.nm_connect(mut m0, 0u64, 1u64) { ok = 0u64 }
+    if !niubee.runtime.nm_connect(mut m0, 1u64, 2u64) { ok = 0u64 }
+    if !niubee.runtime.nm_connect(mut m0, 2u64, 3u64) { ok = 0u64 }
+    if !niubee.runtime.nm_connect(mut m0, 3u64, 4u64) { ok = 0u64 }
+    if niubee.runtime.nm_connect(mut m0, 0u64, 1u64) { ok = 0u64 }
+    if niubee.runtime.nm_connect(mut m0, 1u64, 1u64) { ok = 0u64 }
+    if niubee.runtime.nm_connect(mut m0, 0u64, 9u64) { ok = 0u64 }
+    if !niubee.runtime.nm_connect_cost(mut m0, 0u64, 4u64, 10.0f32) { ok = 0u64 }
+    if niubee.runtime.nm_connect_cost(mut m0, 2u64, 2u64, 1.0f32) { ok = 0u64 }
+    if niubee.runtime.nm_connect_cost(mut m0, 0u64, 9u64, 1.0f32) { ok = 0u64 }
+    if niubee.runtime.nm_connect_cost(mut m0, 0u64, 4u64, 0.0f32) { ok = 0u64 }
+    // Unit-cost optimum: chain total 4.0 < bypass 10.0 -> [0,1,2,3,4].
+    let pu = niubee.runtime.nm_dijkstra(m0, 0u64, 4u64)
+    if pu.len() != 5u64 { ok = 0u64 } else {
+        let i = 0u64
+        while i < 5u64 {
+            if pu[i] != i { ok = 0u64 }
+            i = i + 1u64
+        }
+    }
+    // BFS ignores weights, but its visitation order is deterministic
+    // (ascending-id neighbor scan + FIFO queue, nav_mesh.blood:11-12): node
+    // 4 enters the queue while scanning 0's neighbors - before node 2, which
+    // is enqueued one level later - so P3 is reached via P4. The
+    // hand-computed result is [0,4,3], the same 3-hop shape as the chain.
+    let pb = niubee.runtime.nm_bfs_path(m0, 0u64, 3u64)
+    if pb.len() != 3u64 || pb[0] != 0u64 || pb[1] != 4u64 || pb[2] != 3u64 { ok = 0u64 }
+    let pb2 = niubee.runtime.nm_bfs_path(m0, 0u64, 4u64)
+    if pb2.len() != 2u64 || pb2[0] != 0u64 || pb2[1] != 4u64 { ok = 0u64 }
+    // Same-source trivial path; unreachable isolated triangle (P5).
+    let ps = niubee.runtime.nm_dijkstra(m0, 2u64, 2u64)
+    if ps.len() != 1u64 || ps[0] != 2u64 { ok = 0u64 }
+    if niubee.runtime.nm_dijkstra(m0, 0u64, 5u64).len() != 0u64 { ok = 0u64 }
+    if niubee.runtime.nm_bfs_path(m0, 0u64, 5u64).len() != 0u64 { ok = 0u64 }
+    // Neighbor order: P0 touches {1,4}, ascending.
+    let out = Vec.new<u64>()
+    let nn = niubee.runtime.nm_neighbors(m0, 0u64, mut out)
+    if nn != 2u64 || out[0] != 1u64 || out[1] != 4u64 { ok = 0u64 }
+    // Point location: inside P0, inside the triangle P5, outside everything.
+    if !nd_opt_eq(niubee.runtime.nm_poly_at(m0, 1.0f32, 1.0f32), 0u64) { ok = 0u64 }
+    if !nd_opt_eq(niubee.runtime.nm_poly_at(m0, 100.0f32, 0.0f32), 5u64) { ok = 0u64 }
+    if niubee.runtime.nm_poly_at(m0, 50.0f32, 50.0f32) is .Some(_) { ok = 0u64 }
+    if !niubee.runtime.nm_point_in_poly(m0.polys[0], 0.0f32, 0.0f32) { ok = 0u64 }
+    if niubee.runtime.nm_point_in_poly(m0.polys[0], 2.5f32, 0.0f32) { ok = 0u64 }
+    // Weighted flip: P1-P2 rises to 8.0 -> chain 1+8+1+1 = 11 > bypass 10 ->
+    // the hand-computed optimum becomes the direct edge [0,4].
+    let m1 = niubee.runtime.nm_connect_cost(mut m0, 1u64, 2u64, 8.0f32)
+    if !m1 { ok = 0u64 }
+    let pw = niubee.runtime.nm_dijkstra(m0, 0u64, 4u64)
+    if pw.len() != 2u64 || pw[0] != 0u64 || pw[1] != 4u64 { ok = 0u64 }
+    return ok
+}
+
+// ------------------------------------------------------------------ flow stage
+
+/// Flowfield pin: element-wise match against the independent nd_bfs oracle,
+/// hand-computed distance literals, hand-computed direction samples and the
+/// downhill gradient property over every cell.
+fn nd_flow_stage() -> u64 {
+    let nw = nd_world()
+    let blocked = nw.grid.blocked.clone()
+    let ff = niubee.runtime.flow_field(ND_W, ND_H, blocked.view_of(), 11u64, 9u64)
+    let ok = 1u64
+    // Hand-computed distance literals (steps to the (11,9) goal).
+    if ff.dist[9u64 * ND_W + 11u64] != 0i32 { ok = 0u64 }
+    if ff.dist[1u64 * ND_W + 1u64] != 34i32 { ok = 0u64 }
+    if ff.dist[3u64 * ND_W + 10u64] != 23i32 { ok = 0u64 }
+    if ff.dist[7u64 * ND_W + 2u64] != 11i32 { ok = 0u64 }
+    // Walls and seals read -1.
+    if ff.dist[3u64 * ND_W + 0u64] != -1i32 { ok = 0u64 }
+    if ff.dist[5u64 * ND_W + 3u64] != -1i32 { ok = 0u64 }
+    if ff.dist[0u64 * ND_W + 11u64] != -1i32 { ok = 0u64 }
+    if ff.dist[1u64 * ND_W + 12u64] != -1i32 { ok = 0u64 }
+    // The sealed pocket interior is an open but unreachable cell: -1.
+    if ff.dist[0u64 * ND_W + 12u64] != -1i32 { ok = 0u64 }
+    // Element-wise full-field match against the independent BFS oracle.
+    let d = nd_bfs(ND_W, ND_H, blocked, 11u64, 9u64)
+    let n = ND_W * ND_H
+    let i = 0u64
+    while i < n {
+        if ff.dist[i] != d[i] { ok = 0u64 }
+        i = i + 1u64
+    }
+    // Hand-computed downhill directions.
+    let (dx0, dy0) = niubee.runtime.flow_field_dir(ff, 11u64, 9u64)
+    if dx0 != 0i32 || dy0 != 0i32 { ok = 0u64 }
+    let (dx1, dy1) = niubee.runtime.flow_field_dir(ff, 11u64, 8u64)
+    if dx1 != 0i32 || dy1 != 1i32 { ok = 0u64 }
+    let (dx2, dy2) = niubee.runtime.flow_field_dir(ff, 2u64, 9u64)
+    if dx2 != 1i32 || dy2 != 0i32 { ok = 0u64 }
+    let (dx3, dy3) = niubee.runtime.flow_field_dir(ff, 0u64, 3u64)
+    if dx3 != 0i32 || dy3 != 0i32 { ok = 0u64 }
+    // Gradient property over every cell: walls/unreachable/target give (0,0);
+    // every other cell's direction must step exactly one level downhill.
+    let y = 0u64
+    while y < ND_H {
+        let x = 0u64
+        while x < ND_W {
+            let (gx, gy) = niubee.runtime.flow_field_dir(ff, x, y)
+            let here = ff.dist[y * ND_W + x]
+            if here <= 0i32 {
+                if gx != 0i32 || gy != 0i32 { ok = 0u64 }
+            } else {
+                let nx = (x.to_i32() + gx).to_u64()
+                let ny = (y.to_i32() + gy).to_u64()
+                if ff.dist[ny * ND_W + nx] != here - 1i32 { ok = 0u64 }
+            }
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    return ok
+}
+
+// --------------------------------------------------------------- agent stages
+
+/// Everything one world-S run records: the flat per-tick trajectory series
+/// (agent slot order 0,1,2 = ids 1,2,3; x then y per tick) plus the stage
+/// facts the flags gate.
+struct NdRun {
+    traj: Vec<f32>
+    fin1: u64
+    fin2: u64
+    fin3: u64
+    dev_milli: i64
+    contain: u64
+    arrive: u64
+    smooth: u64
+    detour: u64
+    area: u64
+}
+
+/// World S: the three-agent simulation over ND_N_TICKS fixed ticks.
+/// Agent 1 (id 1): (1,1)->(11,9) full-maze traverse on the legacy nav_step
+/// follower. Agent 2 (id 2): (1,5)->(5,5) detour hop on nav_step_avoiding
+/// (straight line crosses blocked (3,5); the route must detour via row 4).
+/// Agent 3 (id 3): (5,4)->(11,5) area-filtered target (area 2) on
+/// nav_step_avoiding. avoid_radius is zeroed so no inter-agent push can
+/// perturb the path-following pins; the avoidance lanes get their own world
+/// (nd_avoid_scenario).
+fn nd_agent_scenario() -> NdRun {
+    let nw = nd_world()
+    // Area labels: rows 0..4 = area 1, rows 5..10 = area 2 (all cells).
+    let ay = 0u64
+    while ay < ND_H {
+        let ax = 0u64
+        while ax < ND_W {
+            let ar = if ay < 5u64 { 1u64 } else { 2u64 }
+            niubee.runtime.nav_set_area(mut nw, ax, ay, ar)
+            ax = ax + 1u64
+        }
+        ay = ay + 1u64
+    }
+    // No inter-agent push in this world (pinned separately in world V).
+    nw.avoid_radius = 0.0f32
+    // Spawn the three agents and set their targets (loud asserts: spawn and
+    // target acceptance are world-construction facts).
+    assert niubee.runtime.nav_add_agent(mut nw, 1u64, 1u64, 1u64)
+    assert niubee.runtime.nav_set_target(mut nw, 1u64, 11u64, 9u64)
+    assert niubee.runtime.nav_add_agent(mut nw, 2u64, 1u64, 5u64)
+    assert niubee.runtime.nav_set_target(mut nw, 2u64, 5u64, 5u64)
+    assert niubee.runtime.nav_add_agent(mut nw, 3u64, 5u64, 4u64)
+    assert niubee.runtime.nav_set_target_area(mut nw, 3u64, 11u64, 5u64, 2u64)
+    // Loud Option consumption for the slot lookups (fail-closed, no silent
+    // unwrap_or masking).
+    let s1 = 0u64
+    if niubee.runtime.nav_index_of(nw, 1u64) is .Some(v) { s1 = v } else { assert false }
+    let s2 = 0u64
+    if niubee.runtime.nav_index_of(nw, 2u64) is .Some(v) { s2 = v } else { assert false }
+    let s3 = 0u64
+    if niubee.runtime.nav_index_of(nw, 3u64) is .Some(v) { s3 = v } else { assert false }
+    assert s1 == 0u64 && s2 == 1u64 && s3 == 2u64
+    // Detour precondition: the straight (1,5)->(5,5) line crosses blocked
+    // (3,5), so the kernel's LOS must report it unclear.
+    let los_blocked = !niubee.runtime.nav_los_clear(nw, niubee.runtime.Cell { x: 1u64, y: 5u64 }, niubee.runtime.Cell { x: 5u64, y: 5u64 })
+    // Smoothing pin (pre-step): the LOS-smoothed polyline for agent 2 must
+    // be strictly shorter than the stored raw grid path while keeping both
+    // endpoints (raw route is 7 cells; smoothing collapses it to 3).
+    let sm = niubee.runtime.nav_path_smoothed(nw, 2u64)
+    let raw_len = nw.path_len[s2]
+    let smooth_ok = sm.len() < raw_len && sm.len() >= 2u64
+        && sm[0].x == 1u64 && sm[0].y == 5u64
+        && sm[sm.len() - 1u64].x == 5u64 && sm[sm.len() - 1u64].y == 5u64
+    // Area pin (pre-step): agent 3's filtered path starts at (5,4) and every
+    // cell after the start carries area 2; the documented refusals hold.
+    let off3 = nw.path_off[s3]
+    let len3 = nw.path_len[s3]
+    let first3 = nw.paths[off3]
+    let last3 = nw.paths[off3 + len3 - 1u64]
+    let area_ok = 1u64
+    if !(first3.x == 5u64 && first3.y == 4u64 && last3.x == 11u64 && last3.y == 5u64) { area_ok = 0u64 }
+    let k = 1u64
+    while k < len3 {
+        let c = nw.paths[off3 + k]
+        if nw.areas[c.y * ND_W + c.x] != 2u64 { area_ok = 0u64 }
+        k = k + 1u64
+    }
+    if area_ok == 1u64 {
+        // Wrong-area target refused; unreachable-under-filter target refused.
+        if niubee.runtime.nav_set_target_area(mut nw, 3u64, 5u64, 5u64, 1u64) { area_ok = 0u64 }
+        if niubee.runtime.nav_set_target_area(mut nw, 3u64, 11u64, 9u64, 2u64) { area_ok = 0u64 }
+    }
+    // The fixed-tick simulation loop.
+    let traj = Vec.new<f32>()
+    let fin1 = 0u64
+    let fin2 = 0u64
+    let fin3 = 0u64
+    let dev_max = 0.0f32
+    let t = 0u64
+    while t < ND_N_TICKS {
+        niubee.runtime.nav_step(mut nw, 1u64, ND_SPEED_1, ND_DT)
+        niubee.runtime.nav_step_avoiding(mut nw, 2u64, ND_SPEED_2, ND_DT)
+        niubee.runtime.nav_step_avoiding(mut nw, 3u64, ND_SPEED_2, ND_DT)
+        // Per-tick containment: every agent's truncated cell must be free.
+        let s = 0u64
+        while s < nw.agents.len() {
+            let ag = nw.agents[s]
+            if !niubee.runtime.nav_is_free(nw.grid, ag.px.to_u64(), ag.py.to_u64()) {
+                // Fail closed and loud: a containment breach invalidates the
+                // whole run rather than passing a flag silently.
+                assert false
+            }
+            s = s + 1u64
+        }
+        // Record the trajectory series (slot order, x then y).
+        let q = 0u64
+        while q < nw.agents.len() {
+            traj.push(nw.agents[q].px)
+            traj.push(nw.agents[q].py)
+            q = q + 1u64
+        }
+        // First-finish tick bookkeeping (1-based).
+        if fin1 == 0u64 && niubee.runtime.nav_is_finished(nw, 1u64) { fin1 = t + 1u64 }
+        if fin2 == 0u64 && niubee.runtime.nav_is_finished(nw, 2u64) { fin2 = t + 1u64 }
+        if fin3 == 0u64 && niubee.runtime.nav_is_finished(nw, 3u64) { fin3 = t + 1u64 }
+        // Detour deviation: agent 2's straight line is horizontal, so the
+        // perpendicular distance from it is exactly |py - 5|.
+        let a2 = nw.agents[s2]
+        let ady = if a2.py > 5.0f32 { a2.py - 5.0f32 } else { 5.0f32 - a2.py }
+        if ady > dev_max { dev_max = ady }
+        t = t + 1u64
+    }
+    // Arrival: all three finished within N, with exact snapped final
+    // positions (nav_step snaps onto the goal; nav_step_avoiding's legacy
+    // epsilon-snap does the same with arrival_radius == 0).
+    let a1 = nw.agents[s1]
+    let a2f = nw.agents[s2]
+    let a3f = nw.agents[s3]
+    let arrive_ok = fin1 > 0u64 && fin2 > 0u64 && fin3 > 0u64
+        && fin1 <= 200u64 && fin2 <= 100u64 && fin3 <= 100u64
+        && a1.px == 11.0f32 && a1.py == 9.0f32
+        && a2f.px == 5.0f32 && a2f.py == 5.0f32
+        && a3f.px == 11.0f32 && a3f.py == 5.0f32
+    return NdRun {
+        traj: traj,
+        fin1: fin1,
+        fin2: fin2,
+        fin3: fin3,
+        dev_milli: (dev_max * 1000.0f32).to_i64(),
+        contain: 1u64,
+        arrive: if arrive_ok { 1u64 } else { 0u64 },
+        smooth: if smooth_ok { 1u64 } else { 0u64 },
+        detour: if los_blocked && dev_max >= 0.5f32 { 1u64 } else { 0u64 },
+        area: area_ok,
+    }
+}
+
+/// World V record: the avoidance-lane facts.
+struct NdAvoidRun {
+    sep1: u64
+    sep2: u64
+    pos_exact: u64
+    stable: u64
+    drift: u64
+    progress: u64
+    idle_exact: u64
+    traj: Vec<f32>
+}
+
+/// World V: the inter-agent avoidance lanes, pinned away from world S so the
+/// path-following pins stay clean. Part 1: nav_avoid_step separates the pair
+/// at distance 1.0 with push 0.25 into the exact symmetric positions
+/// (1.75,4)/(3.25,4), and a second pass at distance exactly the radius
+/// separates nothing. Part 2: nav_step_avoiding repulsion - agent 1 steers
+/// +x toward (6,4) while neighbour agent 2 sits at (3,3) (d^2 = 2 < r^2 =
+/// 2.25, so repulsion fires); the net force must curve agent 1 +y (away
+/// from the neighbour) while it still progresses +x, and the target-less
+/// neighbour must stay bit-exactly put.
+fn nd_avoid_scenario() -> NdAvoidRun {
+    // Part 1: explicit pairwise separation.
+    let vw = niubee.runtime.nav_world_new(8u64, 8u64)
+    assert niubee.runtime.nav_add_agent(mut vw, 1u64, 2u64, 4u64)
+    assert niubee.runtime.nav_add_agent(mut vw, 2u64, 3u64, 4u64)
+    let sep1 = niubee.runtime.nav_avoid_step(mut vw, 1.5f32, 0.25f32)
+    let p1 = vw.agents[0]
+    let p2 = vw.agents[1]
+    let pos_exact = p1.px == 1.75f32 && p1.py == 4.0f32 && p2.px == 3.25f32 && p2.py == 4.0f32
+    // Stability: separated distance is exactly the radius now -> no push.
+    let sep2 = niubee.runtime.nav_avoid_step(mut vw, 1.5f32, 0.25f32)
+    let p1b = vw.agents[0]
+    let stable = sep2 == 0u64 && p1b.px == 1.75f32 && p1b.py == 4.0f32
+    // Part 2: repulsion curvature under nav_step_avoiding.
+    let vw2 = niubee.runtime.nav_world_new(8u64, 8u64)
+    assert niubee.runtime.nav_add_agent(mut vw2, 1u64, 2u64, 4u64)
+    assert niubee.runtime.nav_add_agent(mut vw2, 2u64, 3u64, 3u64)
+    assert niubee.runtime.nav_set_target(mut vw2, 1u64, 6u64, 4u64)
+    // The target-less neighbour is inert under the avoiding stepper.
+    niubee.runtime.nav_step_avoiding(mut vw2, 2u64, ND_SPEED_2, ND_DT)
+    let b0 = vw2.agents[1]
+    let idle_exact = b0.px == 3.0f32 && b0.py == 3.0f32
+    let traj = Vec.new<f32>()
+    let t = 0u64
+    while t < 10u64 {
+        niubee.runtime.nav_step_avoiding(mut vw2, 1u64, ND_SPEED_2, ND_DT)
+        traj.push(vw2.agents[0].px)
+        traj.push(vw2.agents[0].py)
+        t = t + 1u64
+    }
+    let a = vw2.agents[0]
+    let b1 = vw2.agents[1]
+    return NdAvoidRun {
+        sep1: sep1,
+        sep2: sep2,
+        pos_exact: if pos_exact { 1u64 } else { 0u64 },
+        stable: if stable { 1u64 } else { 0u64 },
+        drift: if a.py > 4.0f32 { 1u64 } else { 0u64 },
+        progress: if a.px > 2.0f32 { 1u64 } else { 0u64 },
+        idle_exact: if idle_exact && b1.px == 3.0f32 && b1.py == 3.0f32 { 1u64 } else { 0u64 },
+        traj: traj,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Run the whole scenario twice from fresh worlds; compare everything.
+    let pa = nd_path_stage()
+    let ma = nd_mesh_stage()
+    let fa = nd_flow_stage()
+    let ra = nd_agent_scenario()
+    let va = nd_avoid_scenario()
+    let pb = nd_path_stage()
+    let mb = nd_mesh_stage()
+    let fb = nd_flow_stage()
+    let rb = nd_agent_scenario()
+    let vb = nd_avoid_scenario()
+    // Dual-run identity: every recorded series element-wise equal AND every
+    // scalar fact equal (element-wise comparisons, never folded hashes).
+    let dual = 1u64
+    if !nd_f32_eq(ra.traj, rb.traj) { dual = 0u64 }
+    if !nd_f32_eq(va.traj, vb.traj) { dual = 0u64 }
+    if ra.fin1 != rb.fin1 || ra.fin2 != rb.fin2 || ra.fin3 != rb.fin3 || ra.dev_milli != rb.dev_milli { dual = 0u64 }
+    if ra.contain != rb.contain || ra.arrive != rb.arrive || ra.smooth != rb.smooth || ra.detour != rb.detour || ra.area != rb.area { dual = 0u64 }
+    if va.sep1 != vb.sep1 || va.sep2 != vb.sep2 || va.pos_exact != vb.pos_exact || va.stable != vb.stable { dual = 0u64 }
+    if va.drift != vb.drift || va.progress != vb.progress || va.idle_exact != vb.idle_exact { dual = 0u64 }
+    if pa != pb || ma != mb || fa != fb { dual = 0u64 }
+    // Stage flags: agents = containment + smoothing + detour + area; the
+    // arrive flag gates the arrival pins on its own.
+    let agents_ok = if ra.contain == 1u64 && ra.smooth == 1u64 && ra.detour == 1u64 && ra.area == 1u64 { 1u64 } else { 0u64 }
+    let avoid_ok = if va.sep1 == 1u64 && va.sep2 == 0u64 && va.pos_exact == 1u64 && va.stable == 1u64 && va.drift == 1u64 && va.progress == 1u64 && va.idle_exact == 1u64 { 1u64 } else { 0u64 }
+    // Detail lines (values printed for humans; the flag line gates shape).
+    let want = nd_expect_path()
+    let pc = want.len()
+    say("[navdemo] detail statics_writes=24 path_cells=$pc bfs_dist=34\n")?
+    let f1 = ra.fin1
+    let f2 = ra.fin2
+    let f3 = ra.fin3
+    let dm = ra.dev_milli
+    say("[navdemo] detail fin1=$f1 fin2=$f2 fin3=$f3 dev_milli=$dm\n")?
+    let smv = ra.smooth
+    let lbv = ra.detour
+    let arv = ra.area
+    say("[navdemo] detail smoothed_lt_raw=$smv los_blocked=$lbv area_filtered=$arv\n")?
+    // Greppable gate line (structure gated, values printed not gated).
+    let arrive = ra.arrive
+    let dual_b = dual == 1u64
+    say("[navdemo] path=$pa mesh=$ma flow=$fa agents=$agents_ok avoid=$avoid_ok arrive=$arrive dual=$dual_b\n")?
+    let ok = pa == 1u64 && ma == 1u64 && fa == 1u64 && agents_ok == 1u64 && avoid_ok == 1u64 && ra.arrive == 1u64 && dual == 1u64
+    if ok { say("[navdemo] checks green\n")? }
+    if !ok { say("[navdemo] checks FAILED\n")? }
+    0u8
+}

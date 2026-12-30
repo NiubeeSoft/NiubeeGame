@@ -1,0 +1,309 @@
+namespace loco.demo
+
+// Locomotion AnimController consumer proof (campaign-4 round 68 orphan-
+// consumption lane, gap re-survey 6 N-5 / §13.4 registry): the first legitimate
+// headless consumer of runtime/locomotion.blood - the AnimController debounce
+// state machine (runtime/locomotion.blood:36-58) had ZERO consumers outside its
+// own test file (runtime/locomotion_tests.blood). The shipped demo drives enemy
+// animation WITHOUT it: experiments/win-demo/main.blood:216-221 registers one
+// raw walk anim via add_anim and assigns it to every ground enemy via
+// set_ent_anim - no threshold logic, no debounce, so a mover oscillating around
+// a run threshold would flicker its sprite. This demo closes that gap: a
+// scripted kinematic sequence feeds AnimController tick by tick, and the state
+// sequence, the hysteresis stability band, the exact transition ticks, and the
+// composed state -> anim-index mapping onto the live ecs anim path (add_anim /
+// set_ent_anim / World.anims / anim_tick - the same primitives the private
+// step_anims driver uses at runtime/ecs.blood:532-541) are pinned element-wise
+// against hand-computed expectations.
+//
+// Hysteresis rule mirrored (runtime/locomotion.blood:48-58): a switch commits
+// only once the DESIRED state (locomotion_anim, runtime/locomotion.blood:23-31:
+// airborne rising v<0 -> jump, airborne else -> fall, grounded h_speed above
+// run_threshold -> run, else idle) differs from current for ANIM_HYSTERESIS = 4
+// consecutive ticks (settle counts up, runtime/locomotion.blood:19); any tick
+// where desired == current resets settle to 0. A mover alternating above/below
+// the run threshold therefore flips desired every tick and NEVER commits a
+// switch - the debounce property win-demo lacks. Note the kernel has four
+// states (idle/run/jump/fall) and no distinct walk: the "walk" leg of the
+// script is the sub-threshold grounded leg.
+//
+// Subtlety this demo pins (and one a naive model gets wrong): the settle
+// counter is STATE-AGNOSTIC - it counts consecutive differing-desired ticks
+// even when the desired state itself changes between them; only a tick where
+// desired == current resets it. So the sub-threshold tick t21 (desired=idle)
+// seeds settle=1 and carries into the airborne leg, making the jump commit at
+// t24 rather than t25; the same carry-over moves the hyst-lane decel commit to
+// relative tick 26. Both are pinned element-wise below.
+//
+// Deterministic and timing-free on purpose: no wall clock, no std.perf anywhere
+// (the wasip1 zero-stub is pinned fail-closed in CI and this demo must stay
+// runnable there). Zero runtime increments: pure consumer over niubee.runtime.
+// Precedent: rng-demo / quat-demo.
+//
+// Stages (flags gate; values are printed for humans, never gated):
+//   seq   - 38-tick scripted sequence idle -> run -> threshold-band
+//           oscillation -> jump -> fall -> decel -> idle; the per-tick
+//           controller state equals the hand-computed LD_EXPECT array
+//           element-wise.
+//   hyst  - dedicated debounce pin: commit-to-run at relative tick 3 (settle
+//           reaches ANIM_HYSTERESIS), then 20 ticks alternating 31/29 around
+//           the 30.0 threshold must NOT flip the committed state (element-wise
+//           stability over K=20), then a 4-tick sustained decel MUST commit
+//           idle (negative control: debounce is not "never switch").
+//   trans - exact commit ticks of every state change against the hand-computed
+//           schedule [7, 24, 29, 33] and count == 4.
+//   anim  - integration relevance: each controller state maps onto a registered
+//           anim slot (add_anim with win-demo-style frame tables) assigned via
+//           set_ent_anim; the mapped anim id AND the advanced playback tile
+//           (anim_tick at TICK_DT with fps 60.0 = one frame advance per tick,
+//           cursor reset on reassignment mirroring the set_ent_anim contract at
+//           runtime/ecs.blood:522-527) follow the state sequence element-wise.
+// The whole scenario runs twice; every observation is element-wise equal and
+// every flag equal (double-run identity).
+
+/// Script length (ticks).
+const LD_N: u64 = 38u64
+
+/// Run threshold fed to the controller (the value the kernel tests use,
+/// runtime/locomotion_tests.blood:26).
+const LD_RUN_T: f32 = 30.0f32
+
+/// Band edges around the threshold for the oscillation legs: samples alternate
+/// just above / just below the threshold, i.e. inside the debounce band.
+const LD_BAND_HI: f32 = 31.0f32
+const LD_BAND_LO: f32 = 29.0f32
+
+/// Sustained speeds for the committed legs.
+const LD_SLOW: f32 = 10.0f32
+const LD_FAST: f32 = 50.0f32
+
+/// Vertical speeds for the airborne legs (negative = rising, per the kernel's
+/// sign convention, runtime/locomotion.blood:22).
+const LD_RISE: f32 = -50.0f32
+const LD_FALLV: f32 = 50.0f32
+
+/// Hand-computed expected controller state per tick (LocomotionAnims ids as in
+/// runtime/locomotion_tests.blood:4: idle=1 run=2 jump=3 fall=4). Derivation,
+/// mirroring runtime/locomotion.blood:48-58 with ANIM_HYSTERESIS = 4. Note the
+/// settle counter is STATE-AGNOSTIC (only a desired==current tick resets it),
+/// so the sub-threshold tick t21 seeds the counter that carries into the
+/// airborne leg:
+///   t0..6   idle   scripted slow; desired=run from t4, settle 1, 2, 3
+///   t7      run    settle hits 4 -> commit exactly at t7
+///   t8..23  run    t10..21 alternate 31/29: desired flips every tick, settle
+///                  never leaves {0, 1}; t21 (speed 29, desired=idle) seeds 1
+///   t22..23 run    airborne rising from t22; desired=jump, settle 2, 3
+///   t24     jump   settle hits 4 -> commit at t24 (seeded at t21)
+///   t25..28 jump   desired=jump matches at t25 (settle 0); t26 starts falling
+///                  (desired=fall), settling 1, 2, 3 from t26
+///   t29     fall   settle hits 4 -> commit at t29
+///   t30..32 fall   grounded slow from t30; desired=idle, settle 1, 2, 3
+///   t33     idle   settle hits 4 -> commit at t33
+///   t34..37 idle
+const LD_EXPECT: [u64; 38] = [
+    1u64, 1u64, 1u64, 1u64, 1u64, 1u64, 1u64,
+    2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64,
+    2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64, 2u64,
+    3u64, 3u64, 3u64, 3u64, 3u64,
+    4u64, 4u64, 4u64, 4u64,
+    1u64, 1u64, 1u64, 1u64, 1u64
+]
+
+/// Hand-computed transition commit ticks (0-based): idle->run at 7, run->jump
+/// at 24 (seeded at t21, see LD_EXPECT), jump->fall at 29, fall->idle at 33.
+const LD_TRANS_TICKS: [u64; 4] = [7u64, 24u64, 29u64, 33u64]
+
+/// Segment starts for the anim-stage tile hand computation (the tick each
+/// state segment begins; the playback cursor resets there, mirroring
+/// set_ent_anim's cursor reset at runtime/ecs.blood:522-527).
+const LD_SEG_RUN: u64 = 7u64
+
+/// Frame tables for the four registered anims. The run table reuses the head
+/// frames of the shipped win-demo walk cycle
+/// (experiments/win-demo/main.blood:216); idle/jump/fall use distinct constant
+/// tiles so a wrong mapping can never alias onto the right tile.
+const LD_IDLE_FRAMES: [u64; 16] = [10u64, 10u64, 10u64, 10u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+const LD_RUN_FRAMES: [u64; 16] = [6u64, 3u64, 4u64, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+const LD_JUMP_FRAMES: [u64; 16] = [7u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+const LD_FALL_FRAMES: [u64; 16] = [8u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// Scripted kinematics for tick t: (on_ground, h_speed, v_speed).
+///   t0..3   grounded, speed 0            (idle)
+///   t4..9   grounded, speed 50           (run desired; commits at t7)
+///   t10..21 grounded, alternating 31/29  (inside the debounce band)
+///   t22..25 airborne, rising (v < 0)     (jump desired; commits at t25)
+///   t26..29 airborne, falling (v > 0)    (fall desired; commits at t29)
+///   t30..37 grounded, speed 10           (idle desired; commits at t33)
+fn ld_input(t: u64) -> (bool, f32, f32) {
+    let on_ground = if t < 22u64 { true } else { if t < 30u64 { false } else { true } }
+    let h = if t < 4u64 { 0.0f32 } else { if t < 10u64 { LD_FAST } else { if t < 22u64 { if t % 2u64 == 0u64 { LD_BAND_HI } else { LD_BAND_LO } } else { LD_SLOW } } }
+    let v = if t >= 22u64 && t < 26u64 { LD_RISE } else { if t >= 26u64 && t < 30u64 { LD_FALLV } else { 0.0f32 } }
+    return (on_ground, h, v)
+}
+
+/// One full scenario run: the shared 38-tick controller+anim loop, the
+/// transition recording, and the dedicated 28-tick hysteresis lane.
+/// Observation layout (interleaved triples per tick; documented for the
+/// detail line):
+///   3t     controller state at tick t        (t = 0..37)
+///   3t+1   mapped anim id at tick t
+///   3t+2   playback tile at tick t
+///   114..117 transition commit ticks (padded with 0 when fewer fired)
+///   118     transition count
+///   119..146 hyst-lane observed current per tick (28 ticks)
+///   147     hyst-lane final current
+/// Two runs of this function must produce element-wise equal observations.
+fn ld_scenario() -> (Vec<u64>, u64, u64, u64, u64) {
+    let obs = Vec.new<u64>()
+    let a = niubee.runtime.LocomotionAnims { idle: 1u64, run: 2u64, jump: 3u64, fall: 4u64 }
+
+    // ---- anim registration: the live ecs path win-demo uses (its
+    // experiments/win-demo/main.blood:216-221 does add_anim + set_ent_anim
+    // WITHOUT the controller; here the controller decides the assignment).
+    // add_anim returns 1-based ids into World.anims (runtime/ecs.blood:513-519).
+    let w = niubee.runtime.new_world()
+    assert niubee.runtime.spawn_ent(mut w, 100.0f32, 50.0f32, 0.0f32, 0.0f32)
+    let idle_id = niubee.runtime.add_anim(mut w, LD_IDLE_FRAMES, 4u64, 60.0f32, niubee.runtime.ANIM_LOOP)
+    let run_id = niubee.runtime.add_anim(mut w, LD_RUN_FRAMES, 4u64, 60.0f32, niubee.runtime.ANIM_LOOP)
+    let jump_id = niubee.runtime.add_anim(mut w, LD_JUMP_FRAMES, 1u64, 60.0f32, niubee.runtime.ANIM_LOOP)
+    let fall_id = niubee.runtime.add_anim(mut w, LD_FALL_FRAMES, 1u64, 60.0f32, niubee.runtime.ANIM_LOOP)
+    // Registration pin: fresh world, four slots -> ids 1..4 in order.
+    let reg_ok = 1u64
+    if idle_id != 1u64 || run_id != 2u64 || jump_id != 3u64 || fall_id != 4u64 { reg_ok = 0u64 }
+
+    // ---- shared 38-tick loop: controller lane + anim lane together.
+    // Playback runs at fps 60.0 with TICK_DT = 1/60 (runtime/ecs.blood:16):
+    // dt*fps lands at/above 1.0 every tick, so anim_tick advances exactly one
+    // frame per tick (runtime/anim.blood:154-190). anim_tick advances FIRST
+    // then reports (runtime/anim.blood:152-153), so a fresh cursor shows
+    // frame 1 on its first tick and the hand-computed tile expectation is
+    // pure integer arithmetic: frames[(t - seg_start + 1) % n].
+    let c = niubee.runtime.anim_controller_new(a.idle)
+    let st = niubee.runtime.anim_state_new()
+    let prev_mapped = 0u64
+    let prev_state = a.idle
+    let seq_ok = 1u64
+    let anim_ok = reg_ok
+    let tt = Vec.new<u64>()
+    let t = 0u64
+    while t < LD_N {
+        let (og, h, v) = ld_input(t)
+        niubee.runtime.anim_controller_update(mut c, a, og, h, v, LD_RUN_T)
+        let got = c.current
+        // Stage seq: per-tick state equals the hand-computed expectation.
+        if got != LD_EXPECT[t] { seq_ok = 0u64 }
+        obs.push(got)
+        // Stage trans: record every tick where the state changed.
+        if got != prev_state { tt.push(t) }
+        prev_state = got
+        // Stage anim: map the stable state onto the registered slot, assign it
+        // through the live ecs setter, then advance playback with the exact
+        // primitive the private step_anims driver uses (runtime/ecs.blood:540).
+        let mapped = if got == 1u64 { idle_id } else { if got == 2u64 { run_id } else { if got == 3u64 { jump_id } else { fall_id } } }
+        niubee.runtime.set_ent_anim(mut w, 0u64, mapped)
+        // Cursor reset on reassignment mirrors set_ent_anim's contract
+        // (runtime/ecs.blood:522-527: anim_st = ANIM_STATE_ZERO).
+        let cur = if mapped != prev_mapped { niubee.runtime.anim_state_new() } else { st }
+        let aa = w.anims[mapped - 1u64]
+        let (tile, nxt) = niubee.runtime.anim_tick(aa, cur, niubee.runtime.TICK_DT)
+        st = nxt
+        // Element-wise pins: mapped id follows the expected state's slot, and
+        // the tile follows the hand-computed segment-local frame index.
+        let em = if LD_EXPECT[t] == 1u64 { idle_id } else { if LD_EXPECT[t] == 2u64 { run_id } else { if LD_EXPECT[t] == 3u64 { jump_id } else { fall_id } } }
+        let et = if LD_EXPECT[t] == 1u64 { 10u64 } else { if LD_EXPECT[t] == 2u64 { LD_RUN_FRAMES[((t - LD_SEG_RUN + 1u64) % 4u64)] } else { if LD_EXPECT[t] == 3u64 { 7u64 } else { 8u64 } } }
+        if mapped != em { anim_ok = 0u64 }
+        if tile != et { anim_ok = 0u64 }
+        obs.push(mapped)
+        obs.push(tile)
+        prev_mapped = mapped
+        t = t + 1u64
+    }
+    // Stage trans pin: exactly four changes, at the hand-computed ticks.
+    let trans_ok = 1u64
+    if tt.len() != 4u64 { trans_ok = 0u64 }
+    let p = 0u64
+    while p < 4u64 {
+        if p < tt.len() && tt[p] != LD_TRANS_TICKS[p] { trans_ok = 0u64 }
+        p = p + 1u64
+    }
+    let q = 0u64
+    while q < 4u64 {
+        if q < tt.len() { obs.push(tt[q]) } else { obs.push(0u64) }
+        q = q + 1u64
+    }
+    obs.push(tt.len())
+
+    // ---- hyst lane: dedicated debounce pin on a fresh controller.
+    // ht0..3   sustained 50: commit-to-run exactly at relative tick 3
+    //          (settle reaches ANIM_HYSTERESIS = 4 on the 4th differing tick,
+    //          matching runtime/locomotion_tests.blood:31-42 counting from 1)
+    // ht4..23  20 ticks alternating 31/29 around the threshold: desired flips
+    //          every tick, settle never leaves {0, 1}, the run state must hold
+    //          element-wise - the flicker win-demo is exposed to
+    // ht24..27 sustained 10: negative control - the debounce MUST eventually
+    //          commit idle (not "never switch"). Carry-over pin: the last
+    //          oscillation tick ht23 (speed 29, desired=idle) already seeded
+    //          settle=1, so the commit lands at relative tick 26, not 27.
+    let c2 = niubee.runtime.anim_controller_new(a.idle)
+    let hyst_ok = 1u64
+    let ht = 0u64
+    while ht < 28u64 {
+        let h2 = if ht < 4u64 { LD_FAST } else { if ht < 24u64 { if ht % 2u64 == 0u64 { LD_BAND_HI } else { LD_BAND_LO } } else { LD_SLOW } }
+        niubee.runtime.anim_controller_update(mut c2, a, true, h2, 0.0f32, LD_RUN_T)
+        obs.push(c2.current)
+        if ht < 4u64 {
+            let want = if ht == 3u64 { 2u64 } else { 1u64 }
+            if c2.current != want { hyst_ok = 0u64 }
+        }
+        if ht >= 4u64 && ht < 24u64 && c2.current != 2u64 { hyst_ok = 0u64 }
+        if ht >= 24u64 && ht < 26u64 && c2.current != 2u64 { hyst_ok = 0u64 }
+        if ht >= 26u64 && c2.current != 1u64 { hyst_ok = 0u64 }
+        ht = ht + 1u64
+    }
+    obs.push(c2.current)
+    return (obs, seq_ok, hyst_ok, trans_ok, anim_ok)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (oa, sa, ha, ta, aa) = ld_scenario()
+    let (ob, sb, hb, tb, ab) = ld_scenario()
+    // Double-run identity: the whole scenario is deterministic - two fresh
+    // runs observe element-wise equal integers AND agree on every flag.
+    let dual = 1u64
+    if oa.len() != ob.len() { dual = 0u64 }
+    let p = 0u64
+    while p < oa.len() {
+        if oa[p] != ob[p] { dual = 0u64 }
+        p = p + 1u64
+    }
+    if sa != sb || ha != hb || ta != tb || aa != ab { dual = 0u64 }
+    let n = oa.len()
+    let dual_b = dual == 1u64
+    say("[locodemo] seq=$sa hyst=$ha trans=$ta anim=$aa dual=$dual_b\n")?
+    // Detail line: diagnostics for humans (values printed, not gated; the flag
+    // line above is what the contract greps). Transition ticks, the first four
+    // run-segment tiles at ticks t7..t10 (interleaved slots 3t+2; hand-
+    // computed 3,4,5,6 with the advance-first cursor), the hyst-lane final
+    // current (must be 1 = idle after the negative control).
+    let d0 = oa[114]
+    let d1 = oa[115]
+    let d2 = oa[116]
+    let d3 = oa[117]
+    let d4 = oa[118]
+    let d5 = oa[23]
+    let d6 = oa[26]
+    let d7 = oa[29]
+    let d8 = oa[32]
+    let d9 = oa[147]
+    say("[locodemo] detail trans=$d0,$d1,$d2,$d3 ntrans=$d4 run_tiles=$d5,$d6,$d7,$d8 hyst_final=$d9 obs_len=$n\n")?
+    let ok = sa == 1u64 && ha == 1u64 && ta == 1u64 && aa == 1u64 && dual == 1u64
+    if ok { say("[locodemo] checks green\n")? }
+    if !ok { say("[locodemo] checks FAILED\n")? }
+    0u8
+}
