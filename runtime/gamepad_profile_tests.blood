@@ -99,3 +99,132 @@ test "gamepad profile: hot-reload swaps behavior and rejects malformed text" {
         assert gp_close(ob[0], 0.5f32, 1.0e-6)
     } else { assert false }
 }
+
+test "gamepad profile: load refuses duplicate axis map index" {
+    // Round 76 rule 1: two axes on one physical slot refuse (gp_add_axis
+    // already refuses this at build time; loaded JSON must not slip past).
+    let text = "{\"version\":1,\"radial_deadzone\":0.0,\"axes\":[{\"index\":1,\"invert\":false,\"deadzone\":0.0,\"gain\":1.0,\"pair\":-1},{\"index\":1,\"invert\":true,\"deadzone\":0.1,\"gain\":2.0,\"pair\":-1}]}"
+    assert gp_try_load(text) is .None
+}
+
+test "gamepad profile: load refuses out-of-range deadzones" {
+    // Round 76 rule 4: linear and radial deadzones must sit in [0, 1).
+    let dz_high = "{\"version\":1,\"radial_deadzone\":0.0,\"axes\":[{\"index\":0,\"invert\":false,\"deadzone\":1.0,\"gain\":1.0,\"pair\":-1}]}"
+    let dz_neg = "{\"version\":1,\"radial_deadzone\":0.0,\"axes\":[{\"index\":0,\"invert\":false,\"deadzone\":-0.5,\"gain\":1.0,\"pair\":-1}]}"
+    let rad_high = "{\"version\":1,\"radial_deadzone\":1.0,\"axes\":[{\"index\":0,\"invert\":false,\"deadzone\":0.0,\"gain\":1.0,\"pair\":-1}]}"
+    assert gp_try_load(dz_high) is .None
+    assert gp_try_load(dz_neg) is .None
+    assert gp_try_load(rad_high) is .None
+    // Boundary inside the range still loads.
+    let dz_ok = "{\"version\":1,\"radial_deadzone\":0.75,\"axes\":[{\"index\":0,\"invert\":false,\"deadzone\":0.9,\"gain\":1.0,\"pair\":-1}]}"
+    let ok = gp_try_load(dz_ok)
+    if ok is .Some(b) {
+        assert b.axes.len() == 1u64
+    } else { assert false }
+}
+
+test "gamepad profile: load refuses out-of-capacity indices" {
+    // Round 76 rules 2-3: index and pair live in 0..GP_MAX_AXES (pair may
+    // also be -1); the axis count stays within capacity.
+    let idx_hi = "{\"version\":1,\"radial_deadzone\":0.0,\"axes\":[{\"index\":4,\"invert\":false,\"deadzone\":0.0,\"gain\":1.0,\"pair\":-1}]}"
+    let pair_hi = "{\"version\":1,\"radial_deadzone\":0.0,\"axes\":[{\"index\":0,\"invert\":false,\"deadzone\":0.0,\"gain\":1.0,\"pair\":4}]}"
+    let pair_neg = "{\"version\":1,\"radial_deadzone\":0.0,\"axes\":[{\"index\":0,\"invert\":false,\"deadzone\":0.0,\"gain\":1.0,\"pair\":-2}]}"
+    let too_many = "{\"version\":1,\"radial_deadzone\":0.0,\"axes\":[{\"index\":0,\"invert\":false,\"deadzone\":0.0,\"gain\":1.0,\"pair\":-1},{\"index\":1,\"invert\":false,\"deadzone\":0.0,\"gain\":1.0,\"pair\":-1},{\"index\":2,\"invert\":false,\"deadzone\":0.0,\"gain\":1.0,\"pair\":-1},{\"index\":3,\"invert\":false,\"deadzone\":0.0,\"gain\":1.0,\"pair\":-1},{\"index\":4,\"invert\":false,\"deadzone\":0.0,\"gain\":1.0,\"pair\":-1}]}"
+    assert gp_try_load(idx_hi) is .None
+    assert gp_try_load(pair_hi) is .None
+    assert gp_try_load(pair_neg) is .None
+    assert gp_try_load(too_many) is .None
+}
+
+test "gamepad profile: empty axis list is a valid neutral profile" {
+    // Round 76 rule 5 pinned: zero mappings ALLOWED - gp_new() produces one
+    // and gp_apply over it yields all zeros.
+    let text = "{\"version\":1,\"radial_deadzone\":0.0,\"axes\":[]}"
+    let r = gp_try_load(text)
+    if r is .Some(p) {
+        assert p.axes.len() == 0u64
+        let raw = [0.5f32, -0.5f32, 0.25f32, 0.75f32]
+        let o = gp_apply(p, raw)
+        let j = 0u64
+        while j < 4u64 {
+            assert o[j] == 0.0f32
+            j = j + 1u64
+        }
+    } else { assert false }
+    // A fresh gp_new() survives the save/load seam too.
+    let nt = gp_save(gp_new())
+    let nr = gp_try_load(nt)
+    if nr is .Some(q) {
+        assert q.axes.len() == 0u64
+    } else { assert false }
+}
+
+test "gamepad profile: positive control - input-demo profile loads with element-wise identity" {
+    // The exact profile experiments/input-demo stage 4 builds and stage 5
+    // saves/reloads must survive validation unchanged (no regression).
+    let p = gp_new()
+    p.radial_deadzone = 0.0f32
+    assert gp_add_axis(mut p, GpAxisMap { index: 0u64, invert: false, deadzone: 0.2f32, gain: 2.0f32, pair: -1i64 })
+    assert gp_add_axis(mut p, GpAxisMap { index: 1u64, invert: true, deadzone: 0.0f32, gain: 1.0f32, pair: -1i64 })
+    let text = gp_save(p)
+    // Continued samples, identical to input-demo stage 5.
+    let c0 = [0.45f32, 0.0f32, 0.0f32, 0.0f32]
+    let c1 = [-0.25f32, 0.6f32, 0.0f32, 0.0f32]
+    let c2 = [0.0f32, 0.0f32, 0.3f32, 0.3f32]
+    let r = gp_try_load(text)
+    if r is .Some(p2) {
+        let a0 = gp_apply(p, c0)
+        let b0 = gp_apply(p2, c0)
+        let a1 = gp_apply(p, c1)
+        let b1 = gp_apply(p2, c1)
+        let a2 = gp_apply(p, c2)
+        let b2 = gp_apply(p2, c2)
+        // Element-wise behavioral identity across the seam (exact).
+        let k = 0u64
+        while k < 4u64 {
+            assert a0[k] == b0[k]
+            assert a1[k] == b1[k]
+            assert a2[k] == b2[k]
+            k = k + 1u64
+        }
+        // Documented continued-sample values (input-demo stage 5).
+        assert gp_close(b0[0], 0.9f32, 1.0e-6)
+        assert gp_close(b1[0], -0.5f32, 1.0e-6)
+        assert gp_close(b1[1], -0.6f32, 1.0e-6)
+        assert b2[0] == 0.0f32 && b2[1] == 0.0f32 && b2[2] == 0.0f32 && b2[3] == 0.0f32
+        assert gp_save(p2) == text
+    } else { assert false }
+}
+
+test "gamepad profile: validate-then-load double-run identity" {
+    // Two runs of the validate-then-load path on one text agree exactly.
+    let src = gp_new()
+    src.radial_deadzone = 0.25f32
+    assert gp_add_axis(mut src, GpAxisMap { index: 2u64, invert: true, deadzone: 0.1f32, gain: 1.5f32, pair: -1i64 })
+    let text = gp_save(src)
+    let r1 = gp_try_load(text)
+    let r2 = gp_try_load(text)
+    if r1 is .Some(p1) {
+        if r2 is .Some(p2) {
+            let raw = [0.0f32, 0.0f32, 0.4f32, 0.0f32]
+            let a = gp_apply(p1, raw)
+            let b = gp_apply(p2, raw)
+            let j = 0u64
+            while j < 4u64 {
+                assert a[j] == b[j]
+                j = j + 1u64
+            }
+            assert gp_save(p1) == text
+            assert gp_save(p2) == text
+        } else { assert false }
+    } else { assert false }
+}
+
+test "gamepad profile: gp_load stays decode-only (round 76 fails-set decision)" {
+    // Pinned decision: gp_load's fails set stays std.json.Bad - it decodes
+    // parseable-but-invalid text; the semantic refusal lives in gp_try_load.
+    let text = "{\"version\":1,\"radial_deadzone\":0.0,\"axes\":[{\"index\":1,\"invert\":false,\"deadzone\":0.0,\"gain\":1.0,\"pair\":-1},{\"index\":1,\"invert\":true,\"deadzone\":0.1,\"gain\":2.0,\"pair\":-1}]}"
+    let p: GpProfile = gp_load(text)?
+    assert p.axes.len() == 2u64
+    assert gp_try_load(text) is .None
+}

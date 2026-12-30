@@ -87,14 +87,62 @@ pub fn gp_save(p: GpProfile) -> str {
     std.json.encode(p)
 }
 
+/// Semantic validation for loaded profiles (campaign-4 round 76): refuses
+/// malformed-but-parseable data so gp_try_load fails closed instead of
+/// handing bad maps to gp_apply (which indexes raw[m.index] directly and
+/// would trap loudly on out-of-range indices). Rules enforced, each pinned
+/// by a test in gamepad_profile_tests.blood:
+/// 1. Axis count within GP_MAX_AXES capacity (mirrors gp_add_axis).
+/// 2. Every physical index within 0..GP_MAX_AXES - the field doc pins
+///    indices to 0..3.
+/// 3. pair is -1 (unpaired, per the field doc) or another valid physical
+///    index; anything else (e.g. -2, 4) is refused.
+/// 4. Linear deadzone and radial deadzone within [0, 1): raw axis units
+///    against outputs clamped to [-1, 1]; the negated-comparison form also
+///    refuses NaN/inf. Gain is deliberately unrestricted (any multiplier;
+///    sign composes with invert).
+/// An empty axis list is VALID: gp_new() produces one and zero mappings is
+/// the neutral profile (gp_apply yields all zeros). Version is not checked
+/// (no other version exists yet).
+fn gp_validate(p: GpProfile) -> bool {
+    if p.axes.len() > GP_MAX_AXES { return false }
+    if !(p.radial_deadzone >= 0.0f32 && p.radial_deadzone < 1.0f32) { return false }
+    let i = 0u64
+    while i < p.axes.len() {
+        let m = p.axes[i]
+        if m.index >= GP_MAX_AXES { return false }
+        if m.pair != -1i64 {
+            if m.pair < 0i64 { return false }
+            if m.pair.to_u64() >= GP_MAX_AXES { return false }
+        }
+        if !(m.deadzone >= 0.0f32 && m.deadzone < 1.0f32) { return false }
+        // Duplicate physical slot: two axes mapped onto one input.
+        let j = 0u64
+        while j < i {
+            if p.axes[j].index == m.index { return false }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
 /// Parse JSON text back into a profile.
 /// Fail-safe hot-reload wrapper (round 53): None on malformed text so the
 /// previous profile stays in effect.
+/// Round 76: also None when the text parses but the profile fails
+/// gp_validate (duplicate slots, out-of-range deadzones or indices). The
+/// semantic refusal lives HERE, not in gp_load, so gp_load's documented
+/// fails set (std.json.Bad) and decode-only behaviour stay unchanged.
 pub fn gp_try_load(text: str) -> Option<GpProfile> {
-    let r: Option<GpProfile> = try { let p = gp_load(text)?; .Some(p) } catch { _ => .None }
+    let r: Option<GpProfile> = try { let p = gp_load(text)?; if gp_validate(p) { .Some(p) } else { .None } } catch { _ => .None }
     return r
 }
 
+/// Decode JSON text into a profile WITHOUT semantic validation: the fails
+/// set stays std.json.Bad only (round 76 decision - callers that must refuse
+/// malformed-but-parseable profiles use gp_try_load, which runs gp_validate
+/// after this decode).
 pub fn gp_load(text: str) -> GpProfile fails { std.json.Bad } {
     std.json.decode(text)?
 }
