@@ -523,3 +523,229 @@ test "game save v4: double-save identity packs byte-equal" {
         assert s.rng_state == r1.state
     } else { assert false }
 }
+
+// Campaign-4 round 64 (property hardening): seeded fuzz over the v4 save
+// round trip. For seeded world configurations (body counts, joint presence,
+// character wish states, tween activity, RNG streams advanced by seeded
+// draws) the pair capture_rng -> encode -> try_load -> restore_rng must
+// continue bit-identically to an un-saved twin continued identically: every
+// compared field is checked element-wise (never via folded hashes), and the
+// RNG stream continuation is compared draw-by-draw.
+
+/// Build a seeded MiniEngine world: body count, joint presence, character
+/// wish state and tween activity all drawn deterministically from `seed`.
+/// Pure function of the seed - identical seeds build identical worlds.
+fn gsp_world(seed: u64) -> MiniEngine {
+    let e = me_new(1.0f32 / 60.0f32)
+    let (f0, r1) = rng_f32(rng_new(seed))
+    let nb = 1u64 + (f0 * 3.0f32).to_u64()
+    let (f1, r2) = rng_f32(r1)
+    let i = 0u64
+    while i < nb {
+        let (fx, rx) = rng_f32(r2)
+        let (fy, ry) = rng_f32(rx)
+        let px = (fx - 0.5f32) * 8.0f32
+        let py = 2.0f32 + fy * 3.0f32
+        let vx = (fy - 0.5f32) * 2.0f32
+        assert phy_add_body(mut e.phy, i + 1u64, v3(px, py, 0.0f32), 1.0f32, 1.0f32, false)
+        let k = 0u64
+        while k < e.phy.bodies.len() {
+            if e.phy.bodies[k].id == i + 1u64 {
+                e.phy.bodies[k].vel = v3(vx, 0.0f32, 0.0f32)
+            }
+            k = k + 1u64
+        }
+        r2 = ry
+        i = i + 1u64
+    }
+    // Joint presence (needs two bodies).
+    if nb >= 2u64 && f1 < 0.5f32 {
+        let (fs, rs) = rng_f32(r2)
+        let rest = 3.0f32 + fs * 4.0f32
+        let stiff = 0.5f32 + fs * 0.5f32
+        let j = PhyJoint { kind: 0u64, a: 1u64, b: 2u64, rest_length: rest, stiffness: stiff, hinge_axis: v3(0.0f32, 1.0f32, 0.0f32), hinge_limit: 0.5f32, spring_k: 0.2f32, damping: 0.1f32, motor_speed: 0.0f32, break_force: 0.0f32, min_len: 1.0f32, max_len: 9.0f32 }
+        assert pj_add(mut e.joints, j)
+        r2 = rs
+    }
+    // Character body with seeded motion state.
+    let (f2, r3) = rng_f32(r2)
+    if f2 < 0.6f32 {
+        let (fp, rp) = rng_f32(r3)
+        let (fq, rq) = rng_f32(rp)
+        assert me_add_char(mut e, 9u64, v3((fp - 0.5f32) * 6.0f32, 4.0f32, 1.0f32), 2.0f32, 6.0f32)
+        let wx = (fq - 0.5f32) * 2.0f32
+        let wy = (fp - 0.5f32) * 1.0f32
+        let grounded = fq < 0.5f32
+        let k = 0u64
+        while k < e.chars.len() {
+            if e.chars[k].id == 9u64 {
+                e.chars[k].vel = v3(wx, 0.0f32, 0.0f32)
+                e.chars[k].wish = v3(wx, wy, 0.0f32)
+                e.chars[k].grounded = grounded
+            }
+            k = k + 1u64
+        }
+        r3 = rq
+    }
+    // Tween activity: one or two channels with seeded progress.
+    let (f3, r4) = rng_f32(r3)
+    let ntw = 1u64 + (f3 * 2.0f32).to_u64()
+    let ti = 0u64
+    while ti < ntw {
+        let (fe, re) = rng_f32(r4)
+        let (fd2, rd) = rng_f32(re)
+        let (ft, rt) = rng_f32(rd)
+        let ease_raw = (fe * 7.0f32).to_u64()
+        let ec = if ease_raw > 6u64 { 6u64 } else { ease_raw }
+        assert tw_add(mut e.tw, 0.0f32, 1.0f32 + fe * 8.0f32, 0.5f32 + fd2 * 2.0f32, ec)
+        let k = 0u64
+        while k < e.tw.chans.len() {
+            if k == ti {
+                e.tw.chans[k].t = ft * 0.9f32
+                e.tw.chans[k].delay = fd2 * 0.4f32
+                if ti == 1u64 { e.tw.chans[k].done = ft < 0.3f32 }
+            }
+            k = k + 1u64
+        }
+        r4 = rt
+        ti = ti + 1u64
+    }
+    // Pair separation rides the same cadence as characters.
+    e.separate_bodies = f3 < 0.3f32
+    return e
+}
+
+/// One seed: build the twin pair, round-trip one through the v4 save format,
+/// continue both for K seeded frames and compare element-wise (including the
+/// RNG stream continuation). Fail-closed: any refusal or divergence fails.
+fn gsp_roundtrip(seed: u64) {
+    let e_a = gsp_world(seed)
+    let e_b = gsp_world(seed)
+    // Twin precondition: identical seeds build identical worlds.
+    assert e_a.phy.bodies.len() == e_b.phy.bodies.len()
+    assert e_a.chars.len() == e_b.chars.len()
+    assert e_a.joints.joints.len() == e_b.joints.joints.len()
+    assert e_a.tw.chans.len() == e_b.tw.chans.len()
+    let bi = 0u64
+    while bi < e_a.phy.bodies.len() {
+        assert e_a.phy.bodies[bi].pos.x == e_b.phy.bodies[bi].pos.x
+        assert e_a.phy.bodies[bi].pos.y == e_b.phy.bodies[bi].pos.y
+        assert e_a.phy.bodies[bi].pos.z == e_b.phy.bodies[bi].pos.z
+        assert e_a.phy.bodies[bi].vel.x == e_b.phy.bodies[bi].vel.x
+        bi = bi + 1u64
+    }
+    // Advance both generators by the same seeded number of draws.
+    let (fd, rd0) = rng_f32(rng_new(seed + 777u64))
+    let kd = 1u64 + (fd * 6.0f32).to_u64()
+    let ra = rd0
+    let ki = 0u64
+    while ki < kd {
+        let (_, nx) = rng_next(ra)
+        ra = nx
+        ki = ki + 1u64
+    }
+    let rb = ra
+    // Save path: capture with the RNG lane, encode, load, restore engine+Rng.
+    let text = std.json.encode(gs_capture_rng(e_a, ra))
+    let m = gs_try_load(text)
+    if m is .Some(s) {
+        let rr = gs_restore_rng(s, Vec.new<Mesh>())
+        if rr is .Some(pair) {
+            let reb = pair.0
+            let rrb = pair.1
+            // Continue both engines for K seeded frames.
+            let kfr = 8u64 + seed % 17u64
+            let j = 0u64
+            while j < kfr {
+                let _ra = me_frame(mut e_a, 1.0f32 / 60.0f32)
+                let _rb = me_frame(mut reb, 1.0f32 / 60.0f32)
+                j = j + 1u64
+            }
+            // Element-wise fingerprint comparison (never folded hashes).
+            assert e_a.frame_no == reb.frame_no
+            assert e_a.t.tick == reb.t.tick
+            assert e_a.t.elapsed == reb.t.elapsed
+            assert e_a.separate_bodies == reb.separate_bodies
+            assert e_a.phy.bodies.len() == reb.phy.bodies.len()
+            let i = 0u64
+            while i < e_a.phy.bodies.len() {
+                let ba = e_a.phy.bodies[i]
+                let bb = reb.phy.bodies[i]
+                assert ba.pos.x == bb.pos.x
+                assert ba.pos.y == bb.pos.y
+                assert ba.pos.z == bb.pos.z
+                assert ba.vel.x == bb.vel.x
+                assert ba.vel.y == bb.vel.y
+                i = i + 1u64
+            }
+            assert e_a.chars.len() == reb.chars.len()
+            let ci = 0u64
+            while ci < e_a.chars.len() {
+                let ca = e_a.chars[ci]
+                let cb = reb.chars[ci]
+                assert ca.pos.x == cb.pos.x
+                assert ca.pos.y == cb.pos.y
+                assert ca.pos.z == cb.pos.z
+                assert ca.vel.x == cb.vel.x
+                assert ca.wish.x == cb.wish.x
+                assert ca.wish.y == cb.wish.y
+                assert ca.grounded == cb.grounded
+                ci = ci + 1u64
+            }
+            assert e_a.joints.joints.len() == reb.joints.joints.len()
+            let ji = 0u64
+            while ji < e_a.joints.joints.len() {
+                assert e_a.joints.joints[ji].rest_length == reb.joints.joints[ji].rest_length
+                assert e_a.joints.joints[ji].stiffness == reb.joints.joints[ji].stiffness
+                ji = ji + 1u64
+            }
+            assert e_a.tw.chans.len() == reb.tw.chans.len()
+            let ti = 0u64
+            while ti < e_a.tw.chans.len() {
+                let ta = e_a.tw.chans[ti]
+                let tb = reb.tw.chans[ti]
+                assert ta.start == tb.start
+                assert ta.end == tb.end
+                assert ta.t == tb.t
+                assert ta.dur == tb.dur
+                assert ta.delay == tb.delay
+                assert ta.ease == tb.ease
+                assert ta.done == tb.done
+                assert me_tw_value(e_a, ti) == me_tw_value(reb, ti)
+                ti = ti + 1u64
+            }
+            // RNG stream continuation: identical draws, identical final word.
+            let ca = ra
+            let cb = rrb
+            let di = 0u64
+            while di < 8u64 {
+                let (va, na) = rng_next(ca)
+                let (vb, nb2) = rng_next(cb)
+                assert va == vb
+                ca = na
+                cb = nb2
+                di = di + 1u64
+            }
+            assert ca.state == cb.state
+            // The un-saved twin's generator kept its own stream untouched.
+            assert rb.state == ra.state
+        } else { assert false }
+    } else { assert false }
+}
+
+test "game save prop: v4 round trip continues identically across seeded worlds" {
+    // Deterministic seeded iteration over 5 world configurations; each runs
+    // the full capture -> encode -> load -> restore -> K-frame continuation
+    // pipeline with element-wise comparison against the un-saved twin.
+    let seeds = Vec.new<u64>()
+    seeds.push(101u64)
+    seeds.push(202u64)
+    seeds.push(303u64)
+    seeds.push(404u64)
+    seeds.push(505u64)
+    let si = 0u64
+    while si < seeds.len() {
+        gsp_roundtrip(seeds[si])
+        si = si + 1u64
+    }
+}

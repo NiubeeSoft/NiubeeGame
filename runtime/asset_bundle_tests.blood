@@ -214,3 +214,194 @@ test "asset bundle: pack is deterministic (double-pack identity)" {
         if b3 is .Some(bb3) { assert bundle_pack(bb3) == t1 }
     }
 }
+// Campaign-4 round 64 (property hardening): seeded fuzz over the unpack
+// refusal matrix. Random mutations of a valid packed text (byte flips at
+// seeded offsets, truncations at seeded lengths, token deletions) must either
+// refuse (None) or accept a bundle that is content-identical to the source
+// (checksum canary intact, entries round-trip) - never a silently-corrupt
+// accepted bundle. Documented ratio bounds: structured truncations and token
+// deletions ALWAYS refuse; byte flips almost always refuse - the only legal
+// acceptance class is a flip landing in the zero-padding of the final blob
+// word (padding bits are discarded on rebuild, so the accepted content is
+// unchanged), which stays far below a quarter of all flips.
+
+/// Element-wise bundle identity (entry lanes plus both pools).
+fn ab_bundle_eq(a: AssetBundle, b: AssetBundle) -> bool {
+    if a.entries.len() != b.entries.len() { return false }
+    let i = 0u64
+    while i < a.entries.len() {
+        let ea = a.entries[i]
+        let eb = b.entries[i]
+        if ea.name_off != eb.name_off { return false }
+        if ea.name_len != eb.name_len { return false }
+        if ea.data_off != eb.data_off { return false }
+        if ea.data_len != eb.data_len { return false }
+        if ea.checksum != eb.checksum { return false }
+        i = i + 1u64
+    }
+    if !ab_pool_eq(a.names, b.names) { return false }
+    if !ab_pool_eq(a.blobs, b.blobs) { return false }
+    return true
+}
+
+/// Byte-flip mutation: replace the byte at offset o with a different ASCII
+/// digit (non-digit bytes become a seeded digit). Always differs from the
+/// source byte. Fail-closed: falls back to the source text only if the byte
+/// stream were invalid UTF-8, impossible for ASCII-preserving flips.
+fn ab_flip_text(text: str, o: u64, d: u64) -> str {
+    let src = std.bytes.of_str(text)
+    let outb = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < src.len() {
+        let b = src[i]
+        if i == o {
+            let nb = 0u8
+            if b >= 48u8 && b <= 57u8 {
+                let x = b.to_u64() - 48u64
+                let y = (x + 1u64 + d) % 10u64
+                let z = if y == x { (y + 5u64) % 10u64 } else { y }
+                nb = (48u64 + z).to_u8()
+            } else {
+                nb = (48u64 + (d % 10u64)).to_u8()
+            }
+            outb.push_byte(nb)
+        } else {
+            outb.push_byte(b)
+        }
+        i = i + 1u64
+    }
+    let r: Option<str> = try { let s = outb.to_str()?; .Some(s) } catch { _ => .None }
+    if r is .Some(x) { return x }
+    return text.clone()
+}
+
+/// Truncation mutation: keep the first k tokens of the packed stream.
+fn ab_trunc_tokens(text: str, k: u64) -> str {
+    let toks = text.split(" ")
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < k && i < toks.len() {
+        out.push(toks[i].clone())
+        i = i + 1u64
+    }
+    return std.text.join(out, " ")
+}
+
+/// Deletion mutation: drop the token at index idx from the packed stream.
+fn ab_del_token(text: str, idx: u64) -> str {
+    let toks = text.split(" ")
+    let out = Vec.new<str>()
+    let i = 0u64
+    while i < toks.len() {
+        if i != idx { out.push(toks[i].clone()) }
+        i = i + 1u64
+    }
+    return std.text.join(out, " ")
+}
+
+test "asset bundle prop: seeded mutations refuse or accept only identical content" {
+    // Base bundle: three entries whose blobs pool (5 bytes) leaves the final
+    // big-endian word zero-padded (3 padding lanes) - the ONLY mutation class
+    // that can legally survive unpack (padding bits are discarded on rebuild,
+    // so accepted content is unchanged).
+    let b = bundle_new()
+    assert bundle_add(mut b, "alpha", [1u8, 2u8, 3u8])
+    assert bundle_add(mut b, "beta", [4u8, 5u8])
+    assert bundle_add(mut b, "gamma", [])
+    let text = bundle_pack(b)
+    let toks = text.split(" ")
+    let tl = toks.len()
+    // Token layout: 6 header + 5 per entry lane + one per name byte + one
+    // big-endian word per 8 blob bytes (final word zero-padded).
+    assert tl == 6u64 + 5u64 * bundle_entry_count(b) + b.names.len() + (b.blobs.len() + 7u64) / 8u64
+    // Deterministic seeded iteration: 3 seeds x (40 flips + 12 truncations +
+    // 12 deletions).
+    let seeds = Vec.new<u64>()
+    seeds.push(0xF1u64)
+    seeds.push(0xF2u64)
+    seeds.push(0xF3u64)
+    let flip_acc = 0u64
+    let flip_tot = 0u64
+    let trunc_acc = 0u64
+    let trunc_tot = 0u64
+    let del_acc = 0u64
+    let del_tot = 0u64
+    let si = 0u64
+    while si < seeds.len() {
+        let cur = rng_new(seeds[si])
+        // Byte flips at seeded offsets.
+        let fi = 0u64
+        while fi < 40u64 {
+            let (fo, rn) = rng_f32(cur)
+            let (fd, rn2) = rng_f32(rn)
+            cur = rn2
+            let o = (fo * text.len().to_f32()).to_u64()
+            let oc = if o >= text.len() { text.len() - 1u64 } else { o }
+            let d = (fd * 10.0f32).to_u64()
+            let mtext = ab_flip_text(text, oc, d)
+            assert mtext != text
+            flip_tot = flip_tot + 1u64
+            let r = bundle_unpack(mtext)
+            if r is .Some(bb) {
+                flip_acc = flip_acc + 1u64
+                // Accepted content must be identical to the source bundle
+                // (only padding-lane-equivalent flips survive), and the
+                // round trip must stay stable.
+                assert ab_bundle_eq(bb, b)
+                let t2 = bundle_pack(bb)
+                let r2 = bundle_unpack(t2)
+                if r2 is .Some(bb2) {
+                    assert ab_bundle_eq(bb2, bb)
+                } else { assert false }
+                // Entries round-trip through name lookup.
+                let p1 = bundle_get(bb, "alpha")
+                if p1 is .Some(pb) { assert ab_pool_eq(pb, [1u8, 2u8, 3u8]) } else { assert false }
+                let p2 = bundle_get(bb, "beta")
+                if p2 is .Some(cb) { assert ab_pool_eq(cb, [4u8, 5u8]) } else { assert false }
+                let p3 = bundle_get(bb, "gamma")
+                if p3 is .Some(eb) { assert eb.len() == 0u64 } else { assert false }
+            }
+            fi = fi + 1u64
+        }
+        // Structured truncations at seeded lengths: always refuse.
+        let ti = 0u64
+        while ti < 12u64 {
+            let (ft, rn) = rng_f32(cur)
+            cur = rn
+            let k = (ft * (tl - 1u64).to_f32()).to_u64()
+            let mtext = ab_trunc_tokens(text, k)
+            assert mtext != text
+            trunc_tot = trunc_tot + 1u64
+            let r = bundle_unpack(mtext)
+            if r is .Some(_) { trunc_acc = trunc_acc + 1u64 }
+            ti = ti + 1u64
+        }
+        // Token deletions at seeded indices: always refuse.
+        let di = 0u64
+        while di < 12u64 {
+            let (fd2, rn) = rng_f32(cur)
+            cur = rn
+            let idx = (fd2 * tl.to_f32()).to_u64()
+            let ic = if idx >= tl { tl - 1u64 } else { idx }
+            let mtext = ab_del_token(text, ic)
+            assert mtext != text
+            del_tot = del_tot + 1u64
+            let r = bundle_unpack(mtext)
+            if r is .Some(_) { del_acc = del_acc + 1u64 }
+            di = di + 1u64
+        }
+        si = si + 1u64
+    }
+    // Documented ratio bounds: structured mutations NEVER accept; random byte
+    // flips almost always refuse - the only legal acceptance class is a flip
+    // landing in the final blob word's zero-padding (content-equivalent),
+    // which stays far below a quarter of all flips.
+    assert trunc_acc == 0u64
+    assert del_acc == 0u64
+    assert flip_acc * 4u64 <= flip_tot
+    // Observed acceptance counts (visibility into the ratio).
+    let _ = dbg(flip_acc)
+    let _ = dbg(trunc_acc)
+    let _ = dbg(del_acc)
+    let _ = dbg(flip_tot)
+}

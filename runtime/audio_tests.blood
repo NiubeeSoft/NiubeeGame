@@ -110,3 +110,140 @@ test "music: sequence is deterministic" {
         assert p1[i] == p2[i]
     }
 }
+
+// Campaign-4 round 64 (property hardening): seeded fuzz over the round-61
+// synth_voice phase-accumulation fix. The pre-fix bug collapsed constant-
+// frequency voices toward DC (phase recomputed from a stale zero), which no
+// example test caught because none checked pitch content. These properties
+// render seeded (freq0, freq1, seconds, square) combos and pin three
+// invariants per combo: the dominant spectral band lands near the requested
+// frequency window (a DC-collapsed voice puts the argmax on the 100 Hz band
+// instead), samples stay bounded and finite, and the rendered length is
+// invariant (a pure function of seconds and sr, identical across repeated
+// renders of the same combo).
+
+/// Band center of band k of an sa_bands ladder (mirrors sa_bands' own sweep:
+/// 100 Hz up to sr/2, evenly spaced).
+fn avp_band_center(k: u64, sr: f32, n: u64) -> f32 {
+    if n <= 1u64 { return 100.0f32 }
+    return 100.0f32 + (sr * 0.5f32 - 100.0f32) * k.to_f32() / (n - 1u64).to_f32()
+}
+
+/// One seeded combo: draw parameters, render, and assert the pitch-content,
+/// boundedness and length invariants. Returns the advanced generator.
+fn avp_check_combo(cur: Rng) -> Rng {
+    let (fa, r1) = rng_f32(cur)
+    let (fb, r2) = rng_f32(r1)
+    let (fc, r3) = rng_f32(r2)
+    let (fd, r4) = rng_f32(r3)
+    let sr = 8000u32
+    let sr_f = 8000.0f32
+    let square = fd < 0.5f32
+    // Constant-frequency voices (freq0 == freq1) pinned near a band center:
+    // the undamped Goertzel ladder reads a tone between centers by persistent
+    // transient interference, so sweeps and mid-ladder tones cannot be
+    // resolved reliably (a 15 Hz chirp scattered less energy into its own
+    // band than a constant tone 10 Hz off-center leaked into the 100 Hz
+    // band). The round-61 bug class - an oscillating voice collapsed toward
+    // DC - is exactly what these constant-tone probes catch. Square waves
+    // stay in bands 2..3 so the 3rd harmonic (<= 2715 Hz) never sits closer
+    // to a band center than the fundamental; sines may use bands 2..12 (no
+    // harmonics).
+    let nb = 16u64
+    let kb_max = if square { 3u64 } else { 12u64 }
+    let kb = 2u64 + (fa * (kb_max - 1u64).to_f32()).to_u64()
+    let kbc = if kb > kb_max { kb_max } else { kb }
+    // Sines jitter +/-25 Hz around the center (no harmonics to collide with);
+    // squares pin EXACTLY to the center: a jittered square's 3rd harmonic can
+    // land on a neighboring band center while the fundamental sits off-center,
+    // and the harmonic then legitimately wins the argmax (observed: 900.5 Hz
+    // square -> 2701.6 Hz harmonic on the 2700 Hz center).
+    let jitter = if square { 0.0f32 } else { (fb - 0.5f32) * 50.0f32 }
+    let f = avp_band_center(kbc, sr_f, nb) + jitter
+    let seconds = 0.05f32 + fc * 0.1f32
+    let v = synth_voice(f, f, seconds, sr, square)
+    // Length invariance: frames are a pure function of (seconds, sr), computed
+    // exactly the way the kernel computes them.
+    let want = (seconds * sr.to_f32()).to_u64()
+    assert v.len() == want
+    // Bounded, finite samples.
+    let i = 0u64
+    while i < v.len() {
+        let x = v[i]
+        assert x >= -1.0f32 && x <= 1.0f32
+        assert x == x
+        i = i + 1u64
+    }
+    // Determinism across repeated renders of the same combo (seeded extension
+    // of the single-example determinism test).
+    let v2 = synth_voice(f, f, seconds, sr, square)
+    assert v2.len() == v.len()
+    let j = 0u64
+    while j < v.len() {
+        assert v[j] == v2[j]
+        j = j + 1u64
+    }
+    // Zero-crossing proxy: the sign-change rate estimates the frequency
+    // independently of the spectral ladder; a DC-collapsed voice crosses
+    // (almost) never. One crossing of estimator error costs 1/(2*seconds)
+    // Hz <= 10 Hz, so the +/-30 Hz window absorbs it.
+    let crossings = 0u64
+    let prev = v[0] >= 0.0f32
+    let zi = 1u64
+    while zi < v.len() {
+        let cur = v[zi] >= 0.0f32
+        if cur != prev {
+            crossings = crossings + 1u64
+        }
+        prev = cur
+        zi = zi + 1u64
+    }
+    let f_est = crossings.to_f32() / (2.0f32 * seconds)
+    assert f_est >= f - 30.0f32 && f_est <= f + 30.0f32
+    // Pitch content (the round-61 bug class): the dominant band of the 16-band
+    // ladder (100 Hz .. 4 kHz, 260 Hz spacing) must sit near the requested
+    // frequency and carry far more energy than the DC-adjacent 100 Hz band.
+    let e = sa_bands(v, sr_f, nb)
+    assert e.len() == nb
+    let best = 0u64
+    let bv = e[0]
+    let k = 1u64
+    while k < nb {
+        if e[k] > bv {
+            bv = e[k]
+            best = k
+        }
+        k = k + 1u64
+    }
+    let spacing = (sr_f * 0.5f32 - 100.0f32) / (nb - 1u64).to_f32()
+    let bc = avp_band_center(best, sr_f, nb)
+    // Not DC: pre-fix collapse had the 100 Hz band dominating the spectrum.
+    assert bv > 4.0f32 * e[0]
+    // Near the request: the band center sits within one band spacing of the
+    // requested frequency, and never on the 100 Hz band itself.
+    assert bc >= f - spacing && bc <= f + spacing
+    assert best >= 1u64
+    return r4
+}
+
+test "audio prop: synth_voice keeps pitch content across seeded combos" {
+    // Deterministic seeded iteration: 3 seeds x 12 combos. Any DC collapse,
+    // unbounded sample or length drift fails loudly.
+    let seeds = Vec.new<u64>()
+    seeds.push(0xA11CEu64)
+    seeds.push(0xBEEFu64)
+    seeds.push(0xC0FFEEu64)
+    let si = 0u64
+    while si < seeds.len() {
+        let cur = rng_new(seeds[si])
+        let ci = 0u64
+        while ci < 12u64 {
+            let nx = avp_check_combo(cur)
+            cur = nx
+            ci = ci + 1u64
+        }
+        si = si + 1u64
+    }
+}
+
+

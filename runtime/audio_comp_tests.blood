@@ -721,3 +721,173 @@ test "audio comp: stop resets the playhead and silences later renders" {
     aud_stop(mut w, 99u64)
     assert !aud_playing(w, 99u64)
 }
+
+// Campaign-4 round 64 (property hardening): seeded fuzz over the round-63
+// render region-wrap fix. The round-63 example pinned ONE partial-region
+// straddle; these properties iterate seeded (stream length, region bounds,
+// seek position, frame span) combos and pin the per-sample invariant for
+// EVERY emitted sample of aud_render_frame:
+//   - raw index below loop_start: the documented pre-region pass-through
+//     window emits the pre-region marker (the playhead parked below the
+//     region walks its samples through unchanged);
+//   - raw index inside [loop_start, loop_end): the region marker;
+//   - raw index at or past loop_end: the wrapped index lands back inside the
+//     region and emits the region marker - equal to the region-start sample
+//     value, never sample 0 (which the pre-fix whole-stream modulo produced).
+// Post-region and tail markers must NEVER be emitted by a region loop.
+// Marker layout per stream: 0.1 pre-region, 0.25 region, 0.3 post-region,
+// 0.5 tail - every class distinguishable, gain unity (global emitter at the
+// listener), so each emitted sample identifies its source index exactly.
+
+/// Mirror aud_render_frame's region-bound arithmetic exactly (same inputs,
+/// same operations) so the test knows the effective [reg_lo, reg_hi) the
+/// kernel clamps to; fractional-second bounds may shift a boundary by one
+/// sample and the test stays self-consistent either way.
+fn awr_bounds(ls: f32, le: f32, sr: f32, n: u64) -> (u64, u64) {
+    let lo_f = ls * sr
+    let lo = if lo_f < 0.0f32 { 0u64 } else { lo_f.to_u64() }
+    let hi_f = le * sr
+    let hi = if hi_f > n.to_f32() { n } else { if hi_f < 0.0f32 { 0u64 } else { hi_f.to_u64() } }
+    return (lo, hi)
+}
+
+/// Check one rendered frame element-wise against the stream markers, using
+/// the playhead the frame was emitted from. Returns (wrapped emissions,
+/// pass-through emissions) for coverage accounting.
+fn awr_check_frame(w: AudioWorld, f: Vec<f32>, off: u64, lo: u64, hi: u64, ph: f32, sr: f32) -> (u64, u64) {
+    let wrapped = 0u64
+    let passed = 0u64
+    let j = 0u64
+    while j < f.len() {
+        // Replicate the kernel's per-sample index arithmetic exactly.
+        let t = ph + j.to_f32() / sr
+        let r = (t * sr).to_u64()
+        let got = f[j]
+        if r < lo {
+            // Pre-region pass-through window (documented): the raw index is
+            // below the region start, so the pre-region marker passes through.
+            assert got == 0.1f32
+            passed = passed + 1u64
+        } else if r < hi {
+            assert got == 0.25f32
+        } else {
+            // Past loop_end: the wrapped index must land back inside the
+            // region - equal to the region-start sample, never sample 0.
+            let wi = lo + (r - lo) % (hi - lo)
+            assert got == 0.25f32
+            assert got == w.streams[off + wi]
+            wrapped = wrapped + 1u64
+        }
+        j = j + 1u64
+    }
+    return (wrapped, passed)
+}
+
+/// One seeded combo: build a marked stream, set a partial-region loop, seek,
+/// render two frames and check every emitted sample. Returns the advanced
+/// generator plus (wrapped, pass-through) emission counts.
+fn awr_check_combo(cur: Rng) -> (Rng, u64, u64) {
+    let sr = 10u64
+    let sr_f = 10.0f32
+    let (f0, r1) = rng_f32(cur)
+    let n = 16u64 + (f0 * 24.0f32).to_u64()
+    let (f1, r2) = rng_f32(r1)
+    let a = 2u64 + (f1 * 6.0f32).to_u64()
+    let (f2, r3) = rng_f32(r2)
+    let wid = 2u64 + (f2 * 4.0f32).to_u64()
+    let b = a + wid
+    // Effective bounds exactly as the kernel clamps them.
+    let (lo, hi) = awr_bounds(a.to_f32() / sr_f, b.to_f32() / sr_f, sr_f, n)
+    // Fail-closed geometry: non-empty region starting above sample 0, so a
+    // sample-0 jump would be distinguishable from the region start.
+    assert lo >= 1u64
+    assert hi > lo
+    let (f3, r4) = rng_f32(r3)
+    let c = hi + 1u64 + (f3 * 3.0f32).to_u64()
+    assert c < n
+    // Marked stream: 0.1 pre-region, 0.25 region, 0.3 post-region, 0.5 tail.
+    let w = aud_world_new(v3(0.0f32, 0.0f32, 0.0f32), sr)
+    let samples = Vec.new<f32>()
+    let i = 0u64
+    while i < n {
+        let val = 0.5f32
+        if i < lo { val = 0.1f32 }
+        if i >= lo && i < hi { val = 0.25f32 }
+        if i >= hi && i < c { val = 0.3f32 }
+        samples.push(val)
+        i = i + 1u64
+    }
+    assert aud_add_player(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, true)
+    assert aud_set_stream(mut w, 1u64, samples.view_of())
+    assert aud_play(mut w, 1u64)
+    let off = 0u64
+    let pi = 0u64
+    while pi < w.players.len() {
+        if w.players[pi].id == 1u64 {
+            w.players[pi].loop_start = a.to_f32() / sr_f
+            w.players[pi].loop_end = b.to_f32() / sr_f
+            off = w.players[pi].stream_off
+        }
+        pi = pi + 1u64
+    }
+    // Seek: half the combos park below the region (guaranteed pass-through
+    // coverage), half anywhere in the stream.
+    let (f4, r5) = rng_f32(r4)
+    let (f5, r6) = rng_f32(r5)
+    let q = 0u64
+    if f4 < 0.5f32 { q = (f5 * (lo.to_f32() - 1.0f32)).to_u64() } else { q = (f5 * n.to_f32()).to_u64() }
+    let qc = if q >= n { n - 1u64 } else { q }
+    aud_seek(mut w, 1u64, qc.to_f32() / sr_f)
+    let ph0 = 0.0f32
+    let p0 = 0u64
+    while p0 < w.players.len() {
+        if w.players[p0].id == 1u64 { ph0 = w.players[p0].playhead }
+        p0 = p0 + 1u64
+    }
+    // Frame spans: seeded output lengths (the kernel floors dt*sr itself, so
+    // the returned frame length - not the draw - drives the check).
+    let (f6, r7) = rng_f32(r6)
+    let span = 1u64 + (f6 * 24.0f32).to_u64()
+    let dt = span.to_f32() / sr_f
+    let f1v = aud_render_frame(mut w, dt)
+    let (wa1, pa1) = awr_check_frame(w, f1v, off, lo, hi, ph0, sr_f)
+    let ph1 = 0.0f32
+    let p1 = 0u64
+    while p1 < w.players.len() {
+        if w.players[p1].id == 1u64 { ph1 = w.players[p1].playhead }
+        p1 = p1 + 1u64
+    }
+    let f2v = aud_render_frame(mut w, dt)
+    let (wa2, pa2) = awr_check_frame(w, f2v, off, lo, hi, ph1, sr_f)
+    return (r7, wa1 + wa2, pa1 + pa2)
+}
+
+test "audio comp prop: render region-wrap holds across seeded combos" {
+    // Deterministic seeded iteration: 5 seeds x 6 combos x 2 frames, every
+    // emitted sample checked element-wise. Wrapped AND pass-through
+    // emissions must both occur across the sweep - otherwise the property
+    // would be vacuous.
+    let seeds = Vec.new<u64>()
+    seeds.push(0x5EAu64)
+    seeds.push(0xA5Eu64)
+    seeds.push(0xF00Du64)
+    seeds.push(0xBADu64)
+    seeds.push(0xDA7Au64)
+    let wrapped_total = 0u64
+    let passed_total = 0u64
+    let si = 0u64
+    while si < seeds.len() {
+        let cur = rng_new(seeds[si])
+        let ci = 0u64
+        while ci < 6u64 {
+            let (nx, wa, pa) = awr_check_combo(cur)
+            cur = nx
+            wrapped_total = wrapped_total + wa
+            passed_total = passed_total + pa
+            ci = ci + 1u64
+        }
+        si = si + 1u64
+    }
+    assert wrapped_total > 0u64
+    assert passed_total > 0u64
+}

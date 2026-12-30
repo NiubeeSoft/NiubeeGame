@@ -474,7 +474,47 @@ fn id_stage_iev(mut obs: Vec<i64>) -> u64 {
 /// One full scenario run. Returns the observation series (every per-sample
 /// result, element-wise comparable) plus the seven stage flags. Two runs of
 /// this function must produce element-wise equal series and equal flags.
-fn id_scenario() -> (Vec<i64>, u64, u64, u64, u64, u64, u64, u64) {
+/// Stage 8: the input_map persistence pair (runtime/input_map.blood:232-247) -
+/// the last dark surface of the input arc after stages 1-7 consumed the rest
+/// (re-survey 6 N-5: im_save/im_try_load had ext=0 while gp_save/gp_try_load
+/// were alive in stage 5). Round trip, continued-sample behavioral identity
+/// between original and loaded map, malformed refusal, re-serialization identity.
+fn id_stage_imp(mut obs: Vec<i64>) -> u64 {
+    let m = niubee.runtime.im_new()
+    assert niubee.runtime.im_bind(mut m, 0u64, niubee.runtime.IM_B_KEY, ID_KEY_NEW.to_u64(), 0.0f32)
+    assert niubee.runtime.im_bind(mut m, 1u64, niubee.runtime.IM_B_PAD_AXIS, 0u64, 1.0f32)
+    niubee.runtime.im_set_deadzone(mut m, 1u64, ID_DZ)
+    let text = niubee.runtime.im_save(m)
+    let loaded = niubee.runtime.im_try_load(text)
+    if loaded.is_none() { return 0u64 }
+    let lm = loaded.unwrap_or(niubee.runtime.im_new())
+    // Continued samples: key source for the key binding, axis raws for the axis
+    // binding - original vs loaded map must observe identically, element-wise.
+    let sk = niubee.runtime.input_source_new()
+    sk.keys = ID_KEY_NEW
+    let dk_o = niubee.runtime.im_is_down(m, 0u64, sk)
+    let dk_l = niubee.runtime.im_is_down(lm, 0u64, sk)
+    obs.push(if dk_o { 1i64 } else { 0i64 })
+    obs.push(if dk_l { 1i64 } else { 0i64 })
+    if dk_o != dk_l || !dk_o { return 0u64 }
+    let i = 0u64
+    while i < ID_AXIS_RAWS.len() {
+        let src = id_src_axis(ID_AXIS_RAWS[i])
+        let a_o = niubee.runtime.im_axis(m, 1u64, src)
+        let a_l = niubee.runtime.im_axis(lm, 1u64, src)
+        obs.push(id_q(a_o))
+        obs.push(id_q(a_l))
+        if a_o != a_l { return 0u64 }
+        i = i + 1u64
+    }
+    // Malformed text refuses.
+    if niubee.runtime.im_try_load("{broken").is_some() { return 0u64 }
+    // Re-serialization identity.
+    if niubee.runtime.im_save(lm) != text { return 0u64 }
+    return 1u64
+}
+
+fn id_scenario() -> (Vec<i64>, u64, u64, u64, u64, u64, u64, u64, u64) {
     let obs = Vec.new<i64>()
     let (rb, fo) = id_stage_rebind(mut obs)
     let ax = id_stage_axis(mut obs)
@@ -482,12 +522,13 @@ fn id_scenario() -> (Vec<i64>, u64, u64, u64, u64, u64, u64, u64) {
     let pr = id_stage_profile_rt(gp_prof, mut obs)
     let tc = id_stage_touch(mut obs)
     let iv = id_stage_iev(mut obs)
-    return (obs, rb, fo, ax, gp, pr, tc, iv)
+    let mp = id_stage_imp(mut obs)
+    return (obs, rb, fo, ax, gp, pr, tc, iv, mp)
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (oa, ra, fa, aa, ga, pa, ta, ia) = id_scenario()
-    let (ob, rb, fb, ab, gb, pb, tb, ib) = id_scenario()
+    let (oa, ra, fa, aa, ga, pa, ta, ia, ma) = id_scenario()
+    let (ob, rb, fb, ab, gb, pb, tb, ib, mb) = id_scenario()
     // Double-run identity: the whole scenario is deterministic - two fresh
     // runs observe the same element-wise series AND agree on every flag.
     let dual = 1u64
@@ -497,12 +538,12 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         if oa[i] != ob[i] { dual = 0u64 }
         i = i + 1u64
     }
-    if ra != rb || fa != fb || aa != ab || ga != gb || pa != pb || ta != tb || ia != ib { dual = 0u64 }
+    if ra != rb || fa != fb || aa != ab || ga != gb || pa != pb || ta != tb || ia != ib || ma != mb { dual = 0u64 }
     let n = oa.len()
     let dual_b = dual == 1u64
-    say("[inp] rebind=$ra fire_order=$fa axis=$aa gp=$ga profile_rt=$pa touch=$ta iev=$ia dual=$dual_b\n")?
+    say("[inp] rebind=$ra fire_order=$fa axis=$aa gp=$ga profile_rt=$pa touch=$ta iev=$ia imp=$ma dual=$dual_b\n")?
     say("[inp] detail obs_len=$n fire_frames=3,4,6 axis_dz=$ID_DZ\n")?
-    let ok = ra == 1u64 && fa == 1u64 && aa == 1u64 && ga == 1u64 && pa == 1u64 && ta == 1u64 && ia == 1u64 && dual == 1u64
+    let ok = ra == 1u64 && fa == 1u64 && aa == 1u64 && ga == 1u64 && pa == 1u64 && ta == 1u64 && ia == 1u64 && ma == 1u64 && dual == 1u64
     if ok { say("[inp] checks green\n")? }
     if !ok { say("[inp] checks FAILED\n")? }
     0u8
