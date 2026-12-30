@@ -1,0 +1,766 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property-based tests for nav_avoid_step (campaign-4 round 84): the pairwise
+// separation pass in nav_agent.blood - the simplified stand-in for Godot
+// NavigationAgent RVO avoidance. Extends the example-based pin
+// (nav_agent_tests.blood "nav: avoidance separates close agents along their
+// axis") with seeded fuzzing over the two-agent and cluster input spaces it
+// cannot enumerate by hand. Follows the R64/R70/R71/R72/R77/R79 impl-fuzz
+// precedent (nav_prop_tests.blood): seeded deterministic iteration via the
+// engine xorshift RNG (rng_below for seed-derived integers), element-wise
+// assertions (never folded hashes for equality), fail-closed loud asserts,
+// non-vacuity guards per batch.
+//
+// KERNEL SEMANTICS PINNED HERE (nav_agent.blood:320-343, confirmed by read):
+//   - Sequential Gauss-Seidel sweep: i ascending outer, j > i inner. Pairs
+//     with 0 < d < radius push apart SYMMETRICALLY by `push` along the unit
+//     separation vector (pointing from the lower index i to the higher index
+//     j); positions update IN PLACE, so later pairs see earlier pushes. The
+//     pass is ORDER-SENSITIVE BY DESIGN - a contract, not a defect, and the
+//     deliberate contrast with nav_step_avoiding's symmetric SNAPSHOT
+//     repulsion ("results never depend on update order", nav_agent.blood
+//     CONTRACT NOTE). Consequence: an early pair's push can move an agent
+//     toward a third agent, raising that pair's proximity before its own turn
+//     comes up in the sweep.
+//   - Returns the number of pairs separated this pass.
+//   - d == 0 (coincident agents) is SKIPPED (the d > 0 zero-division guard);
+//     d >= radius is untouched (strict <).
+//
+// Oracle independence:
+//   - Suites 1/2 cross-check against nav_nas_pair_oracle, a closed-form
+//     single-pair solution (no sweep, no ordering): for one pair the kernel's
+//     per-pair arithmetic IS the closed form, so the oracle replicates the
+//     exact operation order (same sqrt/div/mul/sub sequence) and landings pin
+//     element-wise with EXACT == - deterministic f32 is bit-identical, no
+//     tolerance hides divergence.
+//   - Suite 3 cross-checks the return count against nav_nas_shadow_count, a
+//     shadow replica of the sweep that re-implements the exact i/j iteration
+//     order and in-place updates over private copies - replicating the order
+//     IS the structural pin (plus bounded-displacement, distinctness,
+//     finiteness/in-bounds and double-run identity pins around it).
+//   - Suite 4 MEASURED the multi-pass overlap-energy behavior before pinning
+//     (temporary harness, 120-seed development batch): the energy is NOT
+//     monotonic - compounding raised the TOTAL in 4 of 120 scenarios (max
+//     single-pass rise 0.566) and raised INDIVIDUAL pair proximity 70 times
+//     (Gauss-Seidel order sensitivity, contract above) - but EVERY seed
+//     reached a zero-fire pass within 8 passes with the energy ALREADY 0
+//     (full pairwise separation). The pinned invariant is therefore
+//     convergence-to-zero-energy within a bounded window plus post-
+//     convergence stability, NOT non-increasing energy. See the suite.
+//
+// Seed families (disjoint from nav_prop_tests' 79xxx ranges):
+//   suite 1: 84101 + s*104729 (pairs), 84151 + c*7919 (coincident)
+//   suite 2: 84201 + s*65537 (near-boundary)
+//   suite 3: 84301 + s*31337 (clusters)
+//   suite 4: 84401 + s*10007 (multi-pass)
+//   suite 5: 84501/84551/84601 families (batch guards)
+// ============================================================================
+
+/// Rounding slack for inequality-style pins (displacement bound, in-bounds
+/// sanity): far below any real violation signal, absorbs f32 unit-vector
+/// normalization rounding (|u| can exceed 1 by ~1e-7 relative when d rounds
+/// down) without hiding double-push-scale bugs.
+const NAV_NAS_SLACK: f32 = 1.0e-3f32
+
+/// Absolute finiteness/sanity bound for suite 3 coordinates (initial spread
+/// <= 16, drift <= (na-1)*push <= 5; anything beyond 1e6 is blow-up).
+const NAV_NAS_ABS_BOUND: f32 = 1.0e6f32
+
+/// Multi-pass convergence window (passes). Measured worst case across the
+/// 120-seed development batch: 8 passes; 12 keeps margin without guessing.
+const NAV_NAS_PASSES: u64 = 12u64
+
+/// Uniform float in [0,1) from rng_below's 48-bit rejection space (R71: the
+/// first rng_f32 draw off a fresh seed is weakly mixed; rng_below is the
+/// sanctioned uniform integer source). Same shape as nav_prop_tests' npt_unit.
+fn nav_nas_unit(r: Rng) -> (f32, Rng) {
+    let (v, r2) = rng_below(r, 1048576u64)
+    return (v.to_f32() / 1048576.0f32, r2)
+}
+
+/// Seeded radius pick: {0.5, 1.0, 2.0, 4.0}.
+fn nav_nas_radius_pick(k: u64) -> f32 {
+    if k == 0u64 { return 0.5f32 }
+    if k == 1u64 { return 1.0f32 }
+    if k == 2u64 { return 2.0f32 }
+    return 4.0f32
+}
+
+/// Seeded push pick: {0.125, 0.25, 0.5, 1.0} (always positive - avoidance
+/// semantics; the kernel itself places no sign restriction on push).
+fn nav_nas_push_pick(k: u64) -> f32 {
+    if k == 0u64 { return 0.125f32 }
+    if k == 1u64 { return 0.25f32 }
+    if k == 2u64 { return 0.5f32 }
+    return 1.0f32
+}
+
+/// Well-separated direction set (axes plus the two 3-4-5 diagonals, >= ~37
+/// degrees apart): lengths are 1.0 for the axes and ~1.0 (f32-rounded) for
+/// the diagonals, so gap factors map cleanly onto the radius band.
+fn nav_nas_dir(k: u64) -> (f32, f32) {
+    if k == 0u64 { return (1.0f32, 0.0f32) }
+    if k == 1u64 { return (0.0f32, 1.0f32) }
+    if k == 2u64 { return (-1.0f32, 0.0f32) }
+    if k == 3u64 { return (0.0f32, -1.0f32) }
+    if k == 4u64 { return (0.6f32, 0.8f32) }
+    if k == 5u64 { return (-0.8f32, 0.6f32) }
+    if k == 6u64 { return (-0.6f32, -0.8f32) }
+    return (0.8f32, -0.6f32)
+}
+
+/// Seeded gap factor: strictly inside/outside the radius band ({0.25, 0.5,
+/// 0.75, 1.25, 2.0, 3.0} x radius) - the exact-boundary behavior is suite 2's
+/// job, so family 1 stays unambiguously on one side or the other.
+fn nav_nas_gap_factor(k: u64) -> f32 {
+    if k == 0u64 { return 0.25f32 }
+    if k == 1u64 { return 0.5f32 }
+    if k == 2u64 { return 0.75f32 }
+    if k == 3u64 { return 1.25f32 }
+    if k == 4u64 { return 2.0f32 }
+    return 3.0f32
+}
+
+/// Two-agent world at seeded positions/orientation with seeded radius/push.
+/// Agent 0 sits at a seeded position in [-8, 8)^2; agent 1 at a seeded offset
+/// (well-separated direction x seeded gap factor x radius). Positions are
+/// written directly after nav_add_agent (the example test's pattern).
+fn nav_nas_pair_world(seed: u64) -> (NavWorld, f32, f32) {
+    let r = rng_new(seed ^ 0x5EED9011u64)
+    let (ri, r1) = rng_below(r, 4u64)
+    let radius = nav_nas_radius_pick(ri)
+    let (pi, r2) = rng_below(r1, 4u64)
+    let push = nav_nas_push_pick(pi)
+    let (di, r3) = rng_below(r2, 8u64)
+    let (gi, r4) = rng_below(r3, 6u64)
+    let gap = nav_nas_gap_factor(gi) * radius
+    let (ux, uy) = nav_nas_dir(di)
+    let (u1, r5) = nav_nas_unit(r4)
+    let (u2, _) = nav_nas_unit(r5)
+    let ax = (u1 - 0.5f32) * 16.0f32
+    let ay = (u2 - 0.5f32) * 16.0f32
+    let bx = ax + ux * gap
+    let by = ay + uy * gap
+    let nw = nav_world_new(4u64, 4u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_add_agent(mut nw, 2u64, 0u64, 0u64)
+    nw.agents[0].px = ax
+    nw.agents[0].py = ay
+    nw.agents[1].px = bx
+    nw.agents[1].py = by
+    return (nw, radius, push)
+}
+
+/// Two-agent world with BOTH agents at the same seeded position (d == 0):
+/// the coincident-agents refusal case with seeded radius/push.
+fn nav_nas_coincident_world(seed: u64) -> (NavWorld, f32, f32) {
+    let r = rng_new(seed ^ 0xC011C1D7u64)
+    let (ri, r1) = rng_below(r, 4u64)
+    let radius = nav_nas_radius_pick(ri)
+    let (pi, r2) = rng_below(r1, 4u64)
+    let push = nav_nas_push_pick(pi)
+    let (u1, r3) = nav_nas_unit(r2)
+    let (u2, _) = nav_nas_unit(r3)
+    let ax = (u1 - 0.5f32) * 16.0f32
+    let ay = (u2 - 0.5f32) * 16.0f32
+    let nw = nav_world_new(4u64, 4u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_add_agent(mut nw, 2u64, 0u64, 0u64)
+    nw.agents[0].px = ax
+    nw.agents[0].py = ay
+    nw.agents[1].px = ax
+    nw.agents[1].py = ay
+    return (nw, radius, push)
+}
+
+/// Closed-form single-pair oracle: the kernel's per-pair arithmetic isolated
+/// from the sweep (one pair means no ordering complication), replicating the
+/// exact operation order - d = sqrt(dx*dx + dy*dy) (the kernel's v3_len adds
+/// a z term of 0*0 = +0.0, an exact identity on this non-negative sum), fire
+/// test d > 0 && d < radius, i moves -u*push, j moves +u*push. Returns
+/// (fired, expected agent-0 x/y, expected agent-1 x/y); non-firing cases
+/// return the inputs unchanged.
+fn nav_nas_pair_oracle(ax: f32, ay: f32, bx: f32, by: f32, radius: f32, push: f32) -> (bool, f32, f32, f32, f32) {
+    let dx = bx - ax
+    let dy = by - ay
+    let d = std.f32.sqrt(dx * dx + dy * dy)
+    if d > 0.0f32 && d < radius {
+        let ux = dx / d
+        let uy = dy / d
+        return (true, ax - ux * push, ay - uy * push, bx + ux * push, by + uy * push)
+    }
+    return (false, ax, ay, bx, by)
+}
+
+/// Cluster world: 3..6 agents in a seeded tight cluster (center in [-4,4]^2,
+/// each agent within +-0.75*radius of it), seeded radius {1.0, 1.5, 2.0} and
+/// push {0.25, 0.5}. Initial positions are pairwise DISTINCT by construction
+/// (bounded retry-redraw on exact duplicates; fail-closed assert if the
+/// retries ever exhaust - practically unreachable with 20-bit draws).
+fn nav_nas_cluster_world(seed: u64) -> (NavWorld, f32, f32) {
+    let r = rng_new(seed ^ 0x9A37C1D5u64)
+    let (nai, r1) = rng_below(r, 4u64)
+    let na = 3u64 + nai
+    let (ri, r2) = rng_below(r1, 3u64)
+    let radius = if ri == 0u64 { 1.0f32 } else { if ri == 1u64 { 1.5f32 } else { 2.0f32 } }
+    let (pi, r3) = rng_below(r2, 2u64)
+    let push = if pi == 0u64 { 0.25f32 } else { 0.5f32 }
+    let (cu, r4) = nav_nas_unit(r3)
+    let (cv, r5) = nav_nas_unit(r4)
+    let cx = (cu - 0.5f32) * 8.0f32
+    let cy = (cv - 0.5f32) * 8.0f32
+    let spread = radius * 0.75f32
+    let pxs = Vec.new<f32>()
+    let pys = Vec.new<f32>()
+    let rr = r5
+    let k = 0u64
+    while k < na {
+        let placed = false
+        let tries = 0u64
+        let rx = rr
+        while !placed && tries < 64u64 {
+            let (ou, r6) = nav_nas_unit(rx)
+            let (ov, r7) = nav_nas_unit(r6)
+            rx = r7
+            let ox = cx + (ou - 0.5f32) * 2.0f32 * spread
+            let oy = cy + (ov - 0.5f32) * 2.0f32 * spread
+            let dup = false
+            let m = 0u64
+            while m < pxs.len() {
+                if pxs[m] == ox && pys[m] == oy { dup = true }
+                m = m + 1u64
+            }
+            if !dup {
+                pxs.push(ox)
+                pys.push(oy)
+                placed = true
+            }
+            tries = tries + 1u64
+        }
+        assert placed
+        k = k + 1u64
+    }
+    let nw = nav_world_new(8u64, 8u64)
+    let i = 0u64
+    while i < na {
+        assert nav_add_agent(mut nw, i + 1u64, 0u64, 0u64)
+        nw.agents[i].px = pxs[i]
+        nw.agents[i].py = pys[i]
+        i = i + 1u64
+    }
+    return (nw, radius, push)
+}
+
+/// Shadow replica of the kernel sweep: the SAME i-ascending/j>i iteration
+/// order and the SAME in-place update arithmetic over private working copies
+/// (the caller's snapshot vectors stay pristine - read-borrow params). The
+/// replication of the order IS the structural pin for suite 3's count check.
+fn nav_nas_shadow_count(px: Vec<f32>, py: Vec<f32>, radius: f32, push: f32) -> u64 {
+    let n = px.len()
+    let wx = Vec.new<f32>()
+    let wy = Vec.new<f32>()
+    let c = 0u64
+    while c < n {
+        wx.push(px[c])
+        wy.push(py[c])
+        c = c + 1u64
+    }
+    let count = 0u64
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            let dx = wx[j] - wx[i]
+            let dy = wy[j] - wy[i]
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            if d > 0.0f32 && d < radius {
+                let ux = dx / d
+                let uy = dy / d
+                wx[i] = wx[i] - ux * push
+                wy[i] = wy[i] - uy * push
+                wx[j] = wx[j] + ux * push
+                wy[j] = wy[j] + uy * push
+                count = count + 1u64
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    return count
+}
+
+/// Position snapshot of a world's agents (insertion order) as flat vectors.
+fn nav_nas_snapshot(nw: NavWorld) -> (Vec<f32>, Vec<f32>) {
+    let px = Vec.new<f32>()
+    let py = Vec.new<f32>()
+    let i = 0u64
+    while i < nw.agents.len() {
+        px.push(nw.agents[i].px)
+        py.push(nw.agents[i].py)
+        i = i + 1u64
+    }
+    return (px, py)
+}
+
+/// Pairwise overlap energy: sum of max(0, radius - d) over all i<j pairs -
+/// the multi-pass convergence observable. Fixed ascending i<j summation order
+/// keeps the sum deterministic.
+fn nav_nas_energy(px: Vec<f32>, py: Vec<f32>, radius: f32) -> f32 {
+    let n = px.len()
+    let e = 0.0f32
+    let i = 0u64
+    while i < n {
+        let j = i + 1u64
+        while j < n {
+            let dx = px[j] - px[i]
+            let dy = py[j] - py[i]
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            let ov = radius - d
+            if ov > 0.0f32 { e = e + ov }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    return e
+}
+
+/// Overlap energy of a live world (snapshot + sum).
+fn nav_nas_world_energy(nw: NavWorld, radius: f32) -> f32 {
+    let (px, py) = nav_nas_snapshot(nw)
+    return nav_nas_energy(px, py, radius)
+}
+
+/// Element-wise f32-sequence equality with EXACT == (deterministic float ops
+/// are bit-identical across double runs; no tolerance hides divergence).
+fn nav_nas_f32_eq(a: Vec<f32>, b: Vec<f32>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+// ------------------------------------------- suite 1: single-pair exactness --
+
+test "nav avoid prop: single-pair separations match the closed-form oracle element-wise" {
+    // Seeded two-agent worlds spanning inside/outside the radius band with
+    // random orientation/radius/push: firing pairs pin the EXACT expected
+    // displacement element-wise (single pair => no ordering complication);
+    // non-firing pairs (d >= radius) pin element-wise no-change + return 0.
+    let fires = 0u64
+    let nofires = 0u64
+    let s = 0u64
+    while s < 32u64 {
+        let seed = 84101u64 + s * 104729u64
+        let (nw, radius, push) = nav_nas_pair_world(seed)
+        let ax = nw.agents[0].px
+        let ay = nw.agents[0].py
+        let bx = nw.agents[1].px
+        let by = nw.agents[1].py
+        let (did_fire, ex0, ey0, ex1, ey1) = nav_nas_pair_oracle(ax, ay, bx, by, radius, push)
+        let n = nav_avoid_step(mut nw, radius, push)
+        if did_fire {
+            assert n == 1u64
+            // Element-wise exact landings (bit-identical f32, no tolerance).
+            assert nw.agents[0].px == ex0
+            assert nw.agents[0].py == ey0
+            assert nw.agents[1].px == ex1
+            assert nw.agents[1].py == ey1
+            fires = fires + 1u64
+        } else {
+            assert n == 0u64
+            assert nw.agents[0].px == ax
+            assert nw.agents[0].py == ay
+            assert nw.agents[1].px == bx
+            assert nw.agents[1].py == by
+            nofires = nofires + 1u64
+        }
+        s = s + 1u64
+    }
+    // Coincident agents (d == 0): the zero-division guard REFUSES the pair -
+    // no movement, no trap, return 0 - across seeded radius/push draws.
+    let c = 0u64
+    while c < 8u64 {
+        let seed = 84151u64 + c * 7919u64
+        let (nw, radius, push) = nav_nas_coincident_world(seed)
+        let ax = nw.agents[0].px
+        let ay = nw.agents[0].py
+        let n = nav_avoid_step(mut nw, radius, push)
+        assert n == 0u64
+        assert nw.agents[0].px == ax
+        assert nw.agents[0].py == ay
+        assert nw.agents[1].px == ax
+        assert nw.agents[1].py == ay
+        c = c + 1u64
+    }
+    // Fixed dyadic coincident case (negative coordinates): same refusal.
+    let nw = nav_world_new(4u64, 4u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_add_agent(mut nw, 2u64, 0u64, 0u64)
+    nw.agents[0].px = -2.5f32
+    nw.agents[0].py = 1.25f32
+    nw.agents[1].px = -2.5f32
+    nw.agents[1].py = 1.25f32
+    let n = nav_avoid_step(mut nw, 1.0f32, 0.5f32)
+    assert n == 0u64
+    assert nw.agents[0].px == -2.5f32
+    assert nw.agents[0].py == 1.25f32
+    assert nw.agents[1].px == -2.5f32
+    assert nw.agents[1].py == 1.25f32
+    // Non-vacuity guards: both outcomes exercised by the seeded batch.
+    assert fires >= 1u64
+    assert nofires >= 1u64
+}
+
+// ------------------------------------------------ suite 2: boundary band ----
+
+test "nav avoid prop: boundary band pins strict-less-than with dyadic and seeded near-boundary geometry" {
+    // Dyadic-exact fixed geometry (all values exact f32: dyadic fractions,
+    // exact squares/sqrt - the 3-4-5 triangle scaled by 1/8 has legs
+    // 0.375/0.5 and hypotenuse 0.625, all dyadic).
+    // (a) Distance EXACTLY at radius on an axis: strict < leaves it untouched.
+    let nw = nav_world_new(4u64, 4u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_add_agent(mut nw, 2u64, 0u64, 0u64)
+    nw.agents[1].px = 2.0f32
+    let n = nav_avoid_step(mut nw, 2.0f32, 0.5f32)
+    assert n == 0u64
+    assert nw.agents[0].px == 0.0f32
+    assert nw.agents[1].px == 2.0f32
+    assert nw.agents[0].py == 0.0f32
+    assert nw.agents[1].py == 0.0f32
+    // (b) Epsilon-inside radius on an axis (1 - 1/256): FIRES with exact
+    // unit vector (ux = 1.0): agent 0 to -push, agent 1 to d + push.
+    let nw = nav_world_new(4u64, 4u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_add_agent(mut nw, 2u64, 0u64, 0u64)
+    nw.agents[1].px = 0.99609375f32
+    let n = nav_avoid_step(mut nw, 1.0f32, 0.25f32)
+    assert n == 1u64
+    assert nw.agents[0].px == -0.25f32
+    assert nw.agents[1].px == 1.24609375f32
+    assert nw.agents[0].py == 0.0f32
+    assert nw.agents[1].py == 0.0f32
+    // (c) Epsilon-outside radius on an axis (1 + 1/256): untouched.
+    let nw = nav_world_new(4u64, 4u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_add_agent(mut nw, 2u64, 0u64, 0u64)
+    nw.agents[1].px = 1.00390625f32
+    let n = nav_avoid_step(mut nw, 1.0f32, 0.25f32)
+    assert n == 0u64
+    assert nw.agents[0].px == 0.0f32
+    assert nw.agents[1].px == 1.00390625f32
+    // (d) Diagonal dyadic exactly at radius (3-4-5 scaled 1/8): untouched.
+    let nw = nav_world_new(4u64, 4u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_add_agent(mut nw, 2u64, 0u64, 0u64)
+    nw.agents[1].px = 0.375f32
+    nw.agents[1].py = 0.5f32
+    let n = nav_avoid_step(mut nw, 0.625f32, 0.25f32)
+    assert n == 0u64
+    assert nw.agents[1].px == 0.375f32
+    assert nw.agents[1].py == 0.5f32
+    // (e) Diagonal epsilon-inside (the 3-4-5 leg scaled by 255/256: d =
+    // 0.625 * 255/256 = 0.62255859375, unit vector exactly (0.6, 0.8) in
+    // f32): fires; landings pinned by the closed-form oracle (same geometry,
+    // exact arithmetic).
+    let nw = nav_world_new(4u64, 4u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_add_agent(mut nw, 2u64, 0u64, 0u64)
+    nw.agents[1].px = 0.37353515625f32
+    nw.agents[1].py = 0.498046875f32
+    let (did_fire, ex0, ey0, ex1, ey1) = nav_nas_pair_oracle(0.0f32, 0.0f32, 0.37353515625f32, 0.498046875f32, 0.625f32, 0.25f32)
+    assert did_fire
+    let n = nav_avoid_step(mut nw, 0.625f32, 0.25f32)
+    assert n == 1u64
+    assert nw.agents[0].px == ex0
+    assert nw.agents[0].py == ey0
+    assert nw.agents[1].px == ex1
+    assert nw.agents[1].py == ey1
+    // Seeded near-boundary cases: gaps at radius * (1 +/- {2^-6..2^-12}) and
+    // exactly at radius, across both axis and 3-4-5 directions (the latter
+    // land within ~1e-7 of the boundary either way - the oracle's OWN
+    // comparison decides the side, and the kernel must agree element-wise).
+    let bfires = 0u64
+    let bnofire = 0u64
+    let s = 0u64
+    while s < 48u64 {
+        let seed = 84201u64 + s * 65537u64
+        let (nw, radius, push) = nav_nas_boundary_world(seed)
+        let ax = nw.agents[0].px
+        let ay = nw.agents[0].py
+        let bx = nw.agents[1].px
+        let by = nw.agents[1].py
+        let (did_fire, ex0, ey0, ex1, ey1) = nav_nas_pair_oracle(ax, ay, bx, by, radius, push)
+        let n = nav_avoid_step(mut nw, radius, push)
+        if did_fire {
+            assert n == 1u64
+            assert nw.agents[0].px == ex0
+            assert nw.agents[0].py == ey0
+            assert nw.agents[1].px == ex1
+            assert nw.agents[1].py == ey1
+            bfires = bfires + 1u64
+        } else {
+            assert n == 0u64
+            assert nw.agents[0].px == ax
+            assert nw.agents[0].py == ay
+            assert nw.agents[1].px == bx
+            assert nw.agents[1].py == by
+            bnofire = bnofire + 1u64
+        }
+        s = s + 1u64
+    }
+    // Non-vacuity guards: both sides of the strict < exercised.
+    assert bfires >= 1u64
+    assert bnofire >= 1u64
+}
+
+/// Seeded near-boundary pair world: gap = radius * (1 + sign * eps) with eps
+/// in {2^-6, 2^-8, 2^-10, 2^-12} (draws 0..7 alternate sign/magnitude) or
+/// EXACTLY at radius (draw 8). Directions span axes and 3-4-5 diagonals.
+fn nav_nas_boundary_world(seed: u64) -> (NavWorld, f32, f32) {
+    let r = rng_new(seed ^ 0x8AD9B3F1u64)
+    let (ri, r1) = rng_below(r, 2u64)
+    let radius = if ri == 0u64 { 1.0f32 } else { 2.0f32 }
+    let (pi, r2) = rng_below(r1, 2u64)
+    let push = if pi == 0u64 { 0.25f32 } else { 0.5f32 }
+    let (di, r3) = rng_below(r2, 8u64)
+    let (ux, uy) = nav_nas_dir(di)
+    let (ei, r4) = rng_below(r3, 9u64)
+    let (mi, r5) = rng_below(r4, 4u64)
+    // Magnitudes: 2^-6, 2^-8, 2^-10, 2^-12 (dyadic, exact f32).
+    let mag = if mi == 0u64 { 0.015625f32 } else { if mi == 1u64 { 0.00390625f32 } else { if mi == 2u64 { 0.0009765625f32 } else { 0.000244140625f32 } } }
+    let factor = if ei == 8u64 { 1.0f32 } else { if ei < 4u64 { 1.0f32 + mag } else { 1.0f32 - mag } }
+    let gap = radius * factor
+    let (u1, r6) = nav_nas_unit(r5)
+    let (u2, _) = nav_nas_unit(r6)
+    let ax = (u1 - 0.5f32) * 16.0f32
+    let ay = (u2 - 0.5f32) * 16.0f32
+    let bx = ax + ux * gap
+    let by = ay + uy * gap
+    let nw = nav_world_new(4u64, 4u64)
+    assert nav_add_agent(mut nw, 1u64, 0u64, 0u64)
+    assert nav_add_agent(mut nw, 2u64, 0u64, 0u64)
+    nw.agents[0].px = ax
+    nw.agents[0].py = ay
+    nw.agents[1].px = bx
+    nw.agents[1].py = by
+    return (nw, radius, push)
+}
+
+// ---------------------------------------- suite 3: cluster compounding -----
+
+test "nav avoid prop: cluster passes replicate the Gauss-Seidel sweep count with bounded, distinct, finite results" {
+    // Seeded 3..6-agent tight clusters, one pass each. Pins: (a) return count
+    // == shadow-replicated firing-pair count (the exact i/j iteration order
+    // IS the structural pin); (b) every agent's total displacement magnitude
+    // <= (na-1)*push + slack (bounded movement: each firing pair contributes
+    // one unit-length push vector to each member, triangle inequality);
+    // (c) no two agents end at identical positions from initially distinct
+    // ones; (d) finiteness + in-bounds sanity (coordinates stay within the
+    // initial spread expanded by na*push); (e) determinism: same seed
+    // double-runs element-wise identical.
+    let multi = 0u64
+    let total_fires = 0u64
+    let s = 0u64
+    while s < 24u64 {
+        let seed = 84301u64 + s * 31337u64
+        let (nw, radius, push) = nav_nas_cluster_world(seed)
+        let na = nw.agents.len()
+        assert na >= 3u64 && na <= 6u64
+        let (ipx, ipy) = nav_nas_snapshot(nw)
+        // Initial distinctness (fail-closed: the generator promises it).
+        let a = 0u64
+        while a < na {
+            let b = a + 1u64
+            while b < na {
+                assert !(ipx[a] == ipx[b] && ipy[a] == ipy[b])
+                b = b + 1u64
+            }
+            a = a + 1u64
+        }
+        let shadow = nav_nas_shadow_count(ipx, ipy, radius, push)
+        let n = nav_avoid_step(mut nw, radius, push)
+        // (a) Structural pin: kernel count == shadow-replicated count.
+        assert n == shadow
+        total_fires = total_fires + n
+        if shadow >= 2u64 { multi = multi + 1u64 }
+        // (b)/(d) Bounded movement, finiteness, in-bounds sanity.
+        let lo_x = ipx[0]
+        let hi_x = ipx[0]
+        let lo_y = ipy[0]
+        let hi_y = ipy[0]
+        let k = 0u64
+        while k < na {
+            if ipx[k] < lo_x { lo_x = ipx[k] }
+            if ipx[k] > hi_x { hi_x = ipx[k] }
+            if ipy[k] < lo_y { lo_y = ipy[k] }
+            if ipy[k] > hi_y { hi_y = ipy[k] }
+            k = k + 1u64
+        }
+        let bound = (na - 1u64).to_f32() * push + NAV_NAS_SLACK
+        let i = 0u64
+        while i < na {
+            let nx = nw.agents[i].px
+            let ny = nw.agents[i].py
+            // Finiteness: NaN != NaN catches NaN; abs bound catches blow-ups.
+            assert nx == nx && ny == ny
+            assert std.f32.abs(nx) < NAV_NAS_ABS_BOUND
+            assert std.f32.abs(ny) < NAV_NAS_ABS_BOUND
+            // In-bounds: initial spread expanded by na*push (+ slack).
+            let reach = na.to_f32() * push + NAV_NAS_SLACK
+            assert nx >= lo_x - reach && nx <= hi_x + reach
+            assert ny >= lo_y - reach && ny <= hi_y + reach
+            // (b) Displacement magnitude bound.
+            let ddx = nx - ipx[i]
+            let ddy = ny - ipy[i]
+            let mag = std.f32.sqrt(ddx * ddx + ddy * ddy)
+            assert mag <= bound
+            i = i + 1u64
+        }
+        // (c) Distinctness preserved from initially distinct positions.
+        let p = 0u64
+        while p < na {
+            let q = p + 1u64
+            while q < na {
+                assert !(nw.agents[p].px == nw.agents[q].px && nw.agents[p].py == nw.agents[q].py)
+                q = q + 1u64
+            }
+            p = p + 1u64
+        }
+        // (e) Determinism: same seed rebuilt and re-stepped is element-wise
+        // identical (exact ==, never folded).
+        let (nw2, radius2, push2) = nav_nas_cluster_world(seed)
+        assert radius2 == radius && push2 == push
+        let n2 = nav_avoid_step(mut nw2, radius2, push2)
+        assert n2 == n
+        let i = 0u64
+        while i < na {
+            assert nw2.agents[i].px == nw.agents[i].px
+            assert nw2.agents[i].py == nw.agents[i].py
+            i = i + 1u64
+        }
+        s = s + 1u64
+    }
+    // Non-vacuity guards: the batch actually exercises multi-pair clusters.
+    assert multi >= 1u64
+    assert total_fires >= 2u64
+}
+
+test "nav avoid prop: multi-pass sweeps converge to full separation within a bounded window" {
+    // MEASURED invariant (120-seed development batch via a temporary harness,
+    // removed after observation - deliberately NOT the guessed one):
+    //   - Overlap energy is NOT monotonic: compounding raised the TOTAL in 4
+    //     of 120 scenarios (max single-pass rise 0.566) and raised INDIVIDUAL
+    //     pair proximity 70 times. That is the Gauss-Seidel order-sensitivity
+    //     CONTRACT (file header): an early pair's push moves an agent toward
+    //     a third agent before that pair's own turn comes up in the sweep.
+    //   - What held across EVERY seed: repeated passes with fixed radius/push
+    //     reach a ZERO-FIRE pass within 8 passes (worst case; the window
+    //     below is 12 for margin), and at that first zero-fire pass the
+    //     energy is ALREADY 0 - every pair fully separated beyond the radius
+    //     (a zero-fire pass moves nothing, so d == 0 coincidences cannot hide
+    //     inside it: they would keep the energy at radius).
+    // Pinned: convergence-to-zero-energy within NAV_NAS_PASSES plus
+    // post-convergence stability (two extra zero-fire passes, positions
+    // element-wise identical), per seed.
+    let max_used = 0u64
+    let multi_needed = 0u64
+    let s = 0u64
+    while s < 120u64 {
+        let seed = 84401u64 + s * 10007u64
+        let (nw, radius, push) = nav_nas_cluster_world(seed)
+        let p = 0u64
+        let done = false
+        let e_done = 0.0f32
+        while p < NAV_NAS_PASSES && !done {
+            let n = nav_avoid_step(mut nw, radius, push)
+            if n == 0u64 {
+                done = true
+                e_done = nav_nas_world_energy(nw, radius)
+            }
+            p = p + 1u64
+        }
+        // Loud fail-closed guards: convergence inside the window, and the
+        // converging pass found ZERO energy (full pairwise separation).
+        assert done
+        assert e_done == 0.0f32
+        if p > max_used { max_used = p }
+        if p >= 2u64 { multi_needed = multi_needed + 1u64 }
+        // Stability: the zero-fire pass moved nothing, so every further pass
+        // is also zero-fire and positions stay element-wise identical.
+        let (px0, py0) = nav_nas_snapshot(nw)
+        let n1 = nav_avoid_step(mut nw, radius, push)
+        assert n1 == 0u64
+        let (px1, py1) = nav_nas_snapshot(nw)
+        assert nav_nas_f32_eq(px0, px1)
+        assert nav_nas_f32_eq(py0, py1)
+        let n2 = nav_avoid_step(mut nw, radius, push)
+        assert n2 == 0u64
+        s = s + 1u64
+    }
+    // Non-vacuity guards: the batch genuinely exercised MULTI-pass behavior
+    // (not every cluster resolving in a single pass) and stayed in-window.
+    assert multi_needed >= 1u64
+    assert max_used <= NAV_NAS_PASSES
+}
+
+// ------------------------------------------ suite 5: batch guards ----------
+
+test "nav avoid prop: batch guards exercise fire, no-fire, coincidence and multi-pair clusters" {
+    // Cross-batch non-vacuity: across the seed families, at least one
+    // single-pair fire, one single-pair no-fire, one coincident refusal and
+    // one cluster with >= 2 firing pairs must occur. Loud asserts.
+    let fires = 0u64
+    let nofires = 0u64
+    let s = 0u64
+    while s < 24u64 {
+        let seed = 84501u64 + s * 104729u64
+        let (nw, radius, push) = nav_nas_pair_world(seed)
+        let (did_fire, _, _, _, _) = nav_nas_pair_oracle(nw.agents[0].px, nw.agents[0].py, nw.agents[1].px, nw.agents[1].py, radius, push)
+        let n = nav_avoid_step(mut nw, radius, push)
+        if did_fire {
+            assert n == 1u64
+            fires = fires + 1u64
+        } else {
+            assert n == 0u64
+            nofires = nofires + 1u64
+        }
+        s = s + 1u64
+    }
+    let coincident = 0u64
+    let c = 0u64
+    while c < 8u64 {
+        let seed = 84551u64 + c * 7919u64
+        let (nw, radius, push) = nav_nas_coincident_world(seed)
+        let ax = nw.agents[0].px
+        let ay = nw.agents[0].py
+        let n = nav_avoid_step(mut nw, radius, push)
+        assert n == 0u64
+        assert nw.agents[0].px == ax
+        assert nw.agents[0].py == ay
+        assert nw.agents[1].px == ax
+        assert nw.agents[1].py == ay
+        coincident = coincident + 1u64
+        c = c + 1u64
+    }
+    let multi = 0u64
+    let s = 0u64
+    while s < 16u64 {
+        let seed = 84601u64 + s * 31337u64
+        let (nw, radius, push) = nav_nas_cluster_world(seed)
+        let (ipx, ipy) = nav_nas_snapshot(nw)
+        let shadow = nav_nas_shadow_count(ipx, ipy, radius, push)
+        let n = nav_avoid_step(mut nw, radius, push)
+        assert n == shadow
+        if shadow >= 2u64 { multi = multi + 1u64 }
+        s = s + 1u64
+    }
+    assert fires >= 1u64
+    assert nofires >= 1u64
+    assert coincident >= 1u64
+    assert multi >= 1u64
+}

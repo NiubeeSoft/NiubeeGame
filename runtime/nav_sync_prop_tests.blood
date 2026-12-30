@@ -1,0 +1,663 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property/fuzz tests for the statics-to-nav bridge (campaign-4 round 84):
+// nav_sync_statics (nav_agent.blood:349-373) bakes every AABB static's ground
+// footprint into the nav grid as blocked cells - the bridge that feeds every
+// nav containment claim (astar walls, flow fields and agent paths all read
+// the baked grid). Extends the example-based pin (nav_agent_tests "statics
+// bridge blocks cells and paths thread gaps") and the nav-demo pillar baking
+// with seeded fuzzing over the input space they cannot enumerate by hand.
+// Follows the nav_prop_tests R64/R70-R83 impl-fuzz precedent: seeded
+// deterministic iteration via the engine xorshift RNG (rng_below for
+// seed-derived integers), element-wise assertions (never folded hashes for
+// equality), fail-closed loud asserts, non-vacuity guards per batch. Helper
+// prefix nsp_ (the statesync suite owns nsp_ in net_statesync_prop_tests.
+// blood; no name overlaps - verified by grep before writing).
+//
+// Kernel semantics pinned here (read off nav_agent.blood:349-373):
+//   - CENTER SAMPLING: for each static AABB the kernel scans EVERY grid cell
+//     (gx,gy) and blocks it iff the cell CENTER (gx+0.5, gy+0.5) satisfies
+//     min.x <= cx < max.x AND min.z <= cz < max.z - half-open intervals on
+//     both axes. The Y axis is ignored (ground footprint); grid-y maps to
+//     world-z. A box that partially covers a cell WITHOUT reaching its center
+//     leaves that cell free - the boundary the fuzz exercises with fractional
+//     offset boxes.
+//   - WRITE COUNT: the return value counts WRITES, not unique cells - an
+//     overlapped cell is counted once per covering AABB (double counting).
+//   - SET-ONLY: nav_set_blocked only ever SETS true; sync never unblocks
+//     pre-existing blocked cells (post-sync == pre-blocked OR covered).
+//
+// Oracle independence (never the kernel's own algorithm):
+//   - nsp_oracle is a CELL-MAJOR full scan: for every cell it ORs the
+//     center-in-box membership across ALL statics (no row/column pruning, no
+//     static-major iteration - structurally distinct from the kernel's
+//     z-prune-then-x-scan) and accumulates the write count as the sum over
+//     (cell, static) pairs.
+//   - nsp_oracle_writes_sm re-derives the same write count STATIC-MAJOR as
+//     per-static covered-cell counts (count-only, no grid mutation) - a
+//     different accumulation order pinning that the kernel's pruning cannot
+//     change the count.
+//   - nsp_boundary_witnesses defines coverage GEOMETRICALLY (positive-area
+//     intersection of the cell square with the footprint) - independent of
+//     the center predicate - and counts cells that are area-covered yet left
+//     free by the synced grid: direct evidence of center sampling.
+// With deterministic f32 inputs every comparison is exact, so agreement is
+// element-wise == with no tolerance (none hidden).
+//
+// Suite map:
+//   1. Center-in-box fidelity across ten seeded mixed-kind AABB sets
+//      (integer-aligned, fractional-offset, touching/overlapping,
+//      border-adjacent/crossing, fully-outside, degenerate zero-extent).
+//   2. Idempotency + monotonicity: re-sync adds no new blocked cells and
+//      returns the same count; pre-blocked cells survive; post == pre OR
+//      covered element-wise.
+//   3. Determinism: double-build element-wise identity + equal counts;
+//      adjacent-seed divergence sanity (batch guard: >= 1 divergent pair).
+//   4. Non-vacuity batch guards: blocks produced, overlap double counting,
+//      center-sampling boundary witnesses, zero-coverage statics; plus
+//      constructed pins for degenerate/outside boxes contributing nothing.
+// ============================================================================
+
+/// Box constructor (y values vary per seed: the kernel must ignore them).
+fn nsp_box(x0: f32, z0: f32, x1: f32, z1: f32, y0: f32, y1: f32) -> AABB3 {
+    return AABB3 { min: v3(x0, y0, z0), max: v3(x1, y1, z1) }
+}
+
+/// Fractional edge offset from {0.2, 0.4, 0.6, 0.8}: strictly between a cell
+/// edge and its center, so a box edge landing here splits a cell WITHOUT
+/// necessarily reaching the center (the center-sampling boundary).
+fn nsp_off(i: u64) -> f32 {
+    if i == 0u64 { return 0.2f32 }
+    if i == 1u64 { return 0.4f32 }
+    if i == 2u64 { return 0.6f32 }
+    return 0.8f32
+}
+
+/// Seeded grid dimensions (6..12 x 5..10: small enough for exhaustive
+/// oracle scans, big enough for overlap/border geometry).
+fn nsp_case_dims(seed: u64) -> (u64, u64) {
+    let r = rng_new(seed ^ 0x4EAF5D11u64)
+    let (a, r1) = rng_below(r, 7u64)
+    let (b, _) = rng_below(r1, 6u64)
+    return (6u64 + a, 5u64 + b)
+}
+
+/// Seeded mixed-kind AABB static set (3..8 boxes per seed). Kinds, drawn per
+/// box: 0 integer-aligned (size 1..3 cells, anchored in [-1, w] x [-1, h] so
+/// edges touch or cross borders); 1 fractional-offset (edges at cell +/-
+/// {0.2,0.4,0.6,0.8} - the center-sampling boundary); 2 touching/overlapping
+/// an earlier box (shared edge or half-cell overlap); 3 border-crossing
+/// (negative coords or beyond w/h - only the in-grid portion can block);
+/// 4 fully-outside (one of the four sides, zero coverage); 5 degenerate
+/// zero-extent (min == max, sometimes exactly AT a cell center - pins that
+/// the half-open upper bound excludes cx == max.x everywhere). Y extents vary
+/// per box: the kernel must ignore them.
+fn nsp_case_statics(seed: u64, w: u64, h: u64) -> (Vec<AABB3>, Rng) {
+    let r = rng_new(seed ^ 0x5D3F9A27u64)
+    let (cnt, r1) = rng_below(r, 6u64)
+    let want = 3u64 + cnt
+    let statics = Vec.new<AABB3>()
+    let k = 0u64
+    while k < want {
+        // Y extents drawn first so every kind varies them identically.
+        let (ya, r2) = rng_below(r1, 3u64)
+        let (yb, r3) = rng_below(r2, 3u64)
+        let (kind, r4) = rng_below(r3, 6u64)
+        r1 = r4
+        let y0 = ya.to_f32()
+        let y1 = (ya + 1u64 + yb).to_f32()
+        if kind == 0u64 {
+            // Integer-aligned box: anchor -1..w / -1..h, size 1..3 cells.
+            let (ax, r5) = rng_below(r1,w + 2u64)
+            let (az, r6) = rng_below(r5, h + 2u64)
+            let (sx, r7) = rng_below(r6, 3u64)
+            let (sz, _) = rng_below(r7, 3u64)
+            let x0 = (ax.to_i64() - 1i64).to_f32()
+            let z0 = (az.to_i64() - 1i64).to_f32()
+            statics.push(nsp_box(x0, z0, x0 + (sx + 1u64).to_f32(), z0 + (sz + 1u64).to_f32(), y0, y1))
+        } else {
+            if kind == 1u64 {
+                // Fractional-offset box straddling one cell on each axis.
+                let (cx, r5) = rng_below(r1,w)
+                let (cz, r6) = rng_below(r5, h)
+                let (f1, r7) = rng_below(r6, 4u64)
+                let (f2, r8) = rng_below(r7, 4u64)
+                let (g1, r9) = rng_below(r8, 4u64)
+                let (g2, _) = rng_below(r9, 4u64)
+                let x0 = cx.to_f32() + nsp_off(f1)
+                let x1 = (cx + 1u64).to_f32() + nsp_off(f2)
+                let z0 = cz.to_f32() + nsp_off(g1)
+                let z1 = (cz + 1u64).to_f32() + nsp_off(g2)
+                statics.push(nsp_box(x0, z0, x1, z1, y0, y1))
+            } else {
+                if kind == 2u64 {
+                    // Touching/overlapping an earlier box (x-axis relation,
+                    // independent z anchor). First box falls back to kind 0.
+                    if statics.len() == 0u64 {
+                        let (sx, r5) = rng_below(r1,3u64)
+                        let (sz, _) = rng_below(r5, 3u64)
+                        statics.push(nsp_box(0.0f32, 0.0f32, (sx + 1u64).to_f32(), (sz + 1u64).to_f32(), y0, y1))
+                    } else {
+                        let (j, r5) = rng_below(r1,statics.len())
+                        let base = statics[j]
+                        let (mode, r6) = rng_below(r5, 3u64)
+                        let (sx, r7) = rng_below(r6, 3u64)
+                        let (sz, r8) = rng_below(r7, 3u64)
+                        let (az, _) = rng_below(r8, h)
+                        let wid = (sx + 1u64).to_f32()
+                        let z0 = az.to_f32()
+                        let z1 = z0 + (sz + 1u64).to_f32()
+                        if mode == 0u64 {
+                            // Touch: share the base's right edge.
+                            let x0 = base.max.x
+                            statics.push(nsp_box(x0, z0, x0 + wid, z1, y0, y1))
+                        } else {
+                            if mode == 1u64 {
+                                // Overlap: half-cell shifted onto the base.
+                                let x0 = base.min.x + 0.5f32
+                                statics.push(nsp_box(x0, z0, x0 + wid, z1, y0, y1))
+                            } else {
+                                // Touch from the left: share the base's left edge.
+                                let x1 = base.min.x
+                                statics.push(nsp_box(x1 - wid, z0, x1, z1, y0, y1))
+                            }
+                        }
+                    }
+                } else {
+                    if kind == 3u64 {
+                        // Border-crossing box: past one grid border; only the
+                        // in-grid portion can block.
+                        let (side, r5) = rng_below(r1,4u64)
+                        let (ext, r6) = rng_below(r5, 3u64)
+                        let (span, r7) = rng_below(r6, 4u64)
+                        let sp = 2u64 + span
+                        if side == 0u64 {
+                            // Cross the left border (negative min.x).
+                            let (az, r8) = rng_below(r7, h)
+                            let (sz, _) = rng_below(r8, 3u64)
+                            let x0 = 0.0f32 - (ext + 1u64).to_f32()
+                            let z0 = az.to_f32()
+                            statics.push(nsp_box(x0, z0, sp.to_f32(), z0 + (sz + 1u64).to_f32(), y0, y1))
+                        } else {
+                            if side == 1u64 {
+                                // Cross the right border (max.x beyond w).
+                                let (az, r8) = rng_below(r7, h)
+                                let (sz, _) = rng_below(r8, 3u64)
+                                let z0 = az.to_f32()
+                                statics.push(nsp_box((w - sp).to_f32(), z0, (w + ext + 1u64).to_f32(), z0 + (sz + 1u64).to_f32(), y0, y1))
+                            } else {
+                                if side == 2u64 {
+                                    // Cross the top border (negative min.z).
+                                    let (ax, r8) = rng_below(r7, w)
+                                    let (sx, _) = rng_below(r8, 3u64)
+                                    let z1 = 0.0f32 - (ext + 1u64).to_f32()
+                                    let x0 = ax.to_f32()
+                                    statics.push(nsp_box(x0, z1 - (ext + 1u64).to_f32(), x0 + (sx + 1u64).to_f32(), sp.to_f32(), y0, y1))
+                                } else {
+                                    // Cross the bottom border (max.z beyond h).
+                                    let (ax, r8) = rng_below(r7, w)
+                                    let (sx, _) = rng_below(r8, 3u64)
+                                    let x0 = ax.to_f32()
+                                    statics.push(nsp_box(x0, (h - sp).to_f32(), x0 + (sx + 1u64).to_f32(), (h + ext + 1u64).to_f32(), y0, y1))
+                                }
+                            }
+                        }
+                    } else {
+                        if kind == 4u64 {
+                            // Fully outside the grid on one side (zero
+                            // coverage no matter the scan order).
+                            let (dir, r5) = rng_below(r1,4u64)
+                            let (a1, r6) = rng_below(r5, 3u64)
+                            let (a2, _) = rng_below(r6, 3u64)
+                            if dir == 0u64 {
+                                // Right of the grid.
+                                let x0 = (w + 1u64 + a1).to_f32()
+                                let z0 = a2.to_f32()
+                                statics.push(nsp_box(x0, z0, x0 + 2.0f32, z0 + 2.0f32, y0, y1))
+                            } else {
+                                if dir == 1u64 {
+                                    // Left of the grid (max.x <= 0).
+                                    let x1 = 0.0f32 - a1.to_f32()
+                                    let z0 = a2.to_f32()
+                                    statics.push(nsp_box(x1 - 2.0f32, z0, x1, z0 + 2.0f32, y0, y1))
+                                } else {
+                                    if dir == 2u64 {
+                                        // Above the grid (max.z <= 0).
+                                        let z1 = 0.0f32 - a1.to_f32()
+                                        let x0 = a2.to_f32()
+                                        statics.push(nsp_box(x0, z1 - 2.0f32, x0 + 2.0f32, z1, y0, y1))
+                                    } else {
+                                        // Below the grid (min.z beyond h).
+                                        let z0 = (h + 1u64 + a1).to_f32()
+                                        let x0 = a2.to_f32()
+                                        statics.push(nsp_box(x0, z0, x0 + 2.0f32, z0 + 2.0f32, y0, y1))
+                                    }
+                                }
+                            }
+                        } else {
+                            // Degenerate zero-extent box: min == max on both
+                            // sampled axes. Half the time the point sits EXACTLY
+                            // on a cell center (half-integer coords) - pins the
+                            // half-open upper bound (cx == max.x excludes) and
+                            // that degeneracy never blocks, even in-grid.
+                            let (px, r5) = rng_below(r1,w + 1u64)
+                            let (pz, r6) = rng_below(r5, h + 1u64)
+                            let (half, _) = rng_below(r6, 2u64)
+                            let hx = if half == 0u64 { 0.0f32 } else { 0.5f32 }
+                            let hz = if half == 0u64 { 0.0f32 } else { 0.5f32 }
+                            let px_f = px.to_f32() + hx
+                            let pz_f = pz.to_f32() + hz
+                            statics.push(nsp_box(px_f, pz_f, px_f, pz_f, y0, y1))
+                        }
+                    }
+                }
+            }
+        }
+        k = k + 1u64
+    }
+    return (statics, r1)
+}
+
+/// The spec predicate itself: cell-center membership, half-open on both axes,
+/// Y ignored. The oracle consumes it cell-major; the kernel inlines it with
+/// row/column pruning.
+fn nsp_center_in(cx: f32, cz: f32, s: AABB3) -> bool {
+    return cx >= s.min.x && cx < s.max.x && cz >= s.min.z && cz < s.max.z
+}
+
+/// Independent oracle: CELL-MAJOR full scan. For every grid cell, OR the
+/// center-in-box membership across ALL statics (no pruning, no static-major
+/// iteration) and accumulate the write count as the sum over (cell, static)
+/// pairs - overlap double counting included. Returns (expected blocked
+/// bitmap, expected write count).
+fn nsp_oracle(w: u64, h: u64, statics: Vec<AABB3>) -> (Vec<bool>, u64) {
+    let n = w * h
+    let covered = Vec.filled<bool>(n, false)
+    let writes = 0u64
+    let ci = 0u64
+    while ci < n {
+        let cx = (ci % w).to_f32() + 0.5f32
+        let cz = (ci / w).to_f32() + 0.5f32
+        let si = 0u64
+        while si < statics.len() {
+            let s = statics[si]
+            if nsp_center_in(cx, cz, s) {
+                covered[ci] = true
+                writes = writes + 1u64
+            }
+            si = si + 1u64
+        }
+        ci = ci + 1u64
+    }
+    return (covered, writes)
+}
+
+/// Per-static covered-cell counts (center-in-box, count-only, no grid
+/// mutation) - the building block of the static-major write-count
+/// re-derivation below.
+fn nsp_per_static_coverage(w: u64, h: u64, statics: Vec<AABB3>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let si = 0u64
+    while si < statics.len() {
+        let s = statics[si]
+        let cnt = 0u64
+        let gy = 0u64
+        while gy < h {
+            let cz = gy.to_f32() + 0.5f32
+            if cz >= s.min.z && cz < s.max.z {
+                let gx = 0u64
+                while gx < w {
+                    let cx = gx.to_f32() + 0.5f32
+                    if cx >= s.min.x && cx < s.max.x { cnt = cnt + 1u64 }
+                    gx = gx + 1u64
+                }
+            }
+            gy = gy + 1u64
+        }
+        out.push(cnt)
+        si = si + 1u64
+    }
+    return out
+}
+
+/// Second write-count formulation (cross-check for nsp_oracle's): static-major
+/// sum of per-static covered-cell counts - same value, different accumulation
+/// order; pins that the kernel's z-prune-then-x-scan cannot change the count.
+fn nsp_oracle_writes_sm(w: u64, h: u64, statics: Vec<AABB3>) -> u64 {
+    let cov = nsp_per_static_coverage(w, h, statics)
+    let total = 0u64
+    let i = 0u64
+    while i < cov.len() {
+        total = total + cov[i]
+        i = i + 1u64
+    }
+    return total
+}
+
+/// Element-wise bool-sequence equality (never folded hashes: the house rule
+/// for equality claims).
+fn nsp_bool_eq(a: Vec<bool>, b: Vec<bool>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Count of true entries (unique blocked cells).
+fn nsp_count_true(v: Vec<bool>) -> u64 {
+    let c = 0u64
+    let i = 0u64
+    while i < v.len() {
+        if v[i] { c = c + 1u64 }
+        i = i + 1u64
+    }
+    return c
+}
+
+/// Center-sampling boundary witnesses: cells a static GEOMETRICALLY covers
+/// (positive-area intersection of the cell square [gx,gx+1) x [gy,gy+1) with
+/// the footprint - independent of the center predicate) but whose CENTER lies
+/// outside it AND which the synced grid therefore leaves free. Each witness is
+/// direct evidence the kernel samples cell centers instead of testing area
+/// overlap. Counts across (static, cell) pairs.
+fn nsp_boundary_witnesses(w: u64, h: u64, statics: Vec<AABB3>, blocked: Vec<bool>) -> u64 {
+    let wit = 0u64
+    let si = 0u64
+    while si < statics.len() {
+        let s = statics[si]
+        let gy = 0u64
+        while gy < h {
+            let ggf = gy.to_f32()
+            let cz = ggf + 0.5f32
+            let z_lo = if s.min.z > ggf { s.min.z } else { ggf }
+            let z_hi = if s.max.z < ggf + 1.0f32 { s.max.z } else { ggf + 1.0f32 }
+            let z_area = z_lo < z_hi
+            let gx = 0u64
+            while gx < w {
+                let gxf = gx.to_f32()
+                let cx = gxf + 0.5f32
+                let x_lo = if s.min.x > gxf { s.min.x } else { gxf }
+                let x_hi = if s.max.x < gxf + 1.0f32 { s.max.x } else { gxf + 1.0f32 }
+                let area = x_lo < x_hi && z_area
+                if area && !nsp_center_in(cx, cz, s) && !blocked[gy * w + gx] {
+                    wit = wit + 1u64
+                }
+                gx = gx + 1u64
+            }
+            gy = gy + 1u64
+        }
+        si = si + 1u64
+    }
+    return wit
+}
+
+/// Feed a seeded static list into a fresh CbWorld (loud per-box).
+fn nsp_fill_cw(statics: Vec<AABB3>) -> CbWorld {
+    let cw = cb_world_new()
+    let i = 0u64
+    while i < statics.len() {
+        assert cb_add_static(mut cw, statics[i])
+        i = i + 1u64
+    }
+    return cw
+}
+
+// ------------------------------------------- suite 1: center-in-box -------
+
+test "nav sync prop: baked blocked set equals an independent cell-major center-in-box oracle" {
+    // Ten seeded mixed-kind AABB sets (integer-aligned, fractional-offset,
+    // touching/overlapping, border-adjacent/crossing, fully-outside,
+    // degenerate zero-extent): the synced grid must equal the oracle's
+    // covered bitmap ELEMENT-WISE (exact ==, never folded) and the returned
+    // write count must equal the oracle's sum-of-covered-cells INCLUDING
+    // overlap double counting, cross-checked against the static-major
+    // re-derivation.
+    let matched = 0u64
+    let s = 0u64
+    while s < 10u64 {
+        let seed = 84001u64 + s * 104729u64
+        let (w, h) = nsp_case_dims(seed)
+        let (statics, _) = nsp_case_statics(seed, w, h)
+        assert statics.len() >= 3u64 && statics.len() <= 8u64
+        let nw = nav_world_new(w, h)
+        let cw = nsp_fill_cw(statics)
+        let n = nav_sync_statics(mut nw, cw)
+        let (want_covered, want_writes) = nsp_oracle(w, h, statics)
+        // Element-wise blocked-set equality (both directions: every covered
+        // cell blocked, every blocked cell covered).
+        assert nsp_bool_eq(nw.grid.blocked.clone(), want_covered)
+        // Write count: geometry-only oracle sum INCLUDING double counting.
+        assert n == want_writes
+        // Second formulation cross-check (different accumulation order).
+        assert want_writes == nsp_oracle_writes_sm(w, h, statics)
+        matched = matched + 1u64
+        s = s + 1u64
+    }
+    assert matched == 10u64
+}
+
+// ------------------------------- suite 2: idempotency + monotonicity ------
+
+test "nav sync prop: re-sync is idempotent and never unblocks pre-existing cells" {
+    // Ten seeded sets, each with a seeded pre-blocked subset (1..8 cells)
+    // applied BEFORE the first sync:
+    //  - the second sync returns the SAME write count and leaves the grid
+    //    element-wise identical (idempotency: writes depend only on geometry);
+    //  - every pre-blocked cell stays blocked (sync only ever SETS true);
+    //  - post-sync == (pre-blocked OR oracle-covered) element-wise (the
+    //    union pin: the exact monotone closure of the kernel).
+    // Batch guard: at least one pre-blocked cell across the batch sits OUTSIDE
+    // every static's footprint - proof the never-unblock pin has teeth.
+    let seeds_checked = 0u64
+    let uncovered_pre_total = 0u64
+    let s = 0u64
+    while s < 10u64 {
+        let seed = 84001u64 + s * 104729u64
+        let (w, h) = nsp_case_dims(seed)
+        let (statics, r0) = nsp_case_statics(seed, w, h)
+        let (want_covered, want_writes) = nsp_oracle(w, h, statics)
+        let nw = nav_world_new(w, h)
+        // Seeded pre-blocked subset (indices may repeat - harmless).
+        let (pn, r1) = rng_below(r0, 8u64)
+        let pre_n = 1u64 + pn
+        let pi = 0u64
+        let r = r1
+        while pi < pre_n {
+            let (idx, nx) = rng_below(r, w * h)
+            r = nx
+            nav_set_blocked(mut nw.grid, idx % w, idx / w, true)
+            pi = pi + 1u64
+        }
+        // Snapshot the pre-state element-wise (union-pin reference).
+        let pre = nw.grid.blocked.clone()
+        let cw = nsp_fill_cw(statics)
+        let n1 = nav_sync_statics(mut nw, cw)
+        let after1 = nw.grid.blocked.clone()
+        // Idempotency: re-run on the same world.
+        let n2 = nav_sync_statics(mut nw, cw)
+        let after2 = nw.grid.blocked.clone()
+        assert n2 == n1
+        assert nsp_bool_eq(after1, after2)
+        // Write count matches the geometry-only oracle even with pre-blocks.
+        assert n1 == want_writes
+        // Monotonicity + union pin, element-wise over every cell.
+        let i = 0u64
+        while i < w * h {
+            if pre[i] { assert after1[i] }
+            let want_b = pre[i] || want_covered[i]
+            assert after1[i] == want_b
+            i = i + 1u64
+        }
+        // Pre-blocked cells the oracle does NOT cover: feed the batch guard.
+        let j = 0u64
+        while j < w * h {
+            if pre[j] && !want_covered[j] { uncovered_pre_total = uncovered_pre_total + 1u64 }
+            j = j + 1u64
+        }
+        seeds_checked = seeds_checked + 1u64
+        s = s + 1u64
+    }
+    assert seeds_checked == 10u64
+    assert uncovered_pre_total >= 1u64
+}
+
+// ------------------------------------------- suite 3: determinism ---------
+
+test "nav sync prop: double-run determinism and adjacent-seed divergence" {
+    // Eight seeds, each built TWICE from scratch (fresh NavWorld + fresh
+    // CbWorld, identical statics): grids must be element-wise identical and
+    // write counts equal (the deterministic core), and both runs must match
+    // the oracle. Adjacent-seed sanity: the seed+7919 variant on the SAME
+    // dims must produce a DIFFERENT grid for at least one pair across the
+    // batch (the fuzz inputs are not degenerate), and every divergent grid
+    // must still match its own oracle (divergence is real geometry, not
+    // noise).
+    let det = 0u64
+    let diverged_pairs = 0u64
+    let s = 0u64
+    while s < 8u64 {
+        let seed = 84001u64 + s * 104729u64
+        let (w, h) = nsp_case_dims(seed)
+        let (statics, _) = nsp_case_statics(seed, w, h)
+        // Build A.
+        let nw_a = nav_world_new(w, h)
+        let cw_a = nsp_fill_cw(statics)
+        let na = nav_sync_statics(mut nw_a, cw_a)
+        // Build B from scratch: identical inputs, fresh state.
+        let nw_b = nav_world_new(w, h)
+        let cw_b = nsp_fill_cw(statics)
+        let nb = nav_sync_statics(mut nw_b, cw_b)
+        assert na == nb
+        assert nsp_bool_eq(nw_a.grid.blocked.clone(), nw_b.grid.blocked.clone())
+        // Both runs match the oracle (same inputs, same verdict).
+        let (want, ww) = nsp_oracle(w, h, statics)
+        assert nsp_bool_eq(nw_a.grid.blocked.clone(), want)
+        assert na == ww
+        det = det + 1u64
+        // Adjacent-seed divergence on the SAME dims (element-wise comparable).
+        let (statics2, _) = nsp_case_statics(seed + 7919u64, w, h)
+        let nw_c = nav_world_new(w, h)
+        let cw_c = nsp_fill_cw(statics2)
+        let nc = nav_sync_statics(mut nw_c, cw_c)
+        let (want2, ww2) = nsp_oracle(w, h, statics2)
+        assert nsp_bool_eq(nw_c.grid.blocked.clone(), want2)
+        assert nc == ww2
+        let diff = 0u64
+        let m = 0u64
+        while m < w * h {
+            if nw_a.grid.blocked[m] != nw_c.grid.blocked[m] { diff = diff + 1u64 }
+            m = m + 1u64
+        }
+        if diff > 0u64 { diverged_pairs = diverged_pairs + 1u64 }
+        s = s + 1u64
+    }
+    assert det == 8u64
+    assert diverged_pairs >= 1u64
+}
+
+// ----------------------------------- suite 4: non-vacuity batch guards ----
+
+test "nav sync prop: batch guards prove overlap, boundary and degenerate geometry were exercised" {
+    // Across the ten-seed batch: at least one seed produced blocks; at least
+    // one exercised overlap double counting (write count STRICTLY above the
+    // unique blocked-cell count); at least one exercised the center-sampling
+    // boundary (a geometrically covered cell left free because its center lies
+    // outside); at least one included a zero-coverage static (degenerate or
+    // fully outside). Plus constructed pins: an empty CbWorld blocks nothing;
+    // a world of ONLY degenerate/outside boxes blocks nothing; adding those
+    // boxes to a good world changes neither the grid nor the write count.
+    let with_blocks = 0u64
+    let with_overlap = 0u64
+    let witness_total = 0u64
+    let with_zero_coverage = 0u64
+    let s = 0u64
+    while s < 10u64 {
+        let seed = 84001u64 + s * 104729u64
+        let (w, h) = nsp_case_dims(seed)
+        let (statics, _) = nsp_case_statics(seed, w, h)
+        assert statics.len() >= 3u64 && statics.len() <= 8u64
+        let nw = nav_world_new(w, h)
+        let cw = nsp_fill_cw(statics)
+        let n = nav_sync_statics(mut nw, cw)
+        let blocked = nw.grid.blocked.clone()
+        if n > 0u64 { with_blocks = with_blocks + 1u64 }
+        // Overlap double counting: writes exceed unique blocked cells.
+        let uniq = nsp_count_true(blocked)
+        if n > uniq { with_overlap = with_overlap + 1u64 }
+        // Center-sampling boundary witnesses (geometric coverage, free cell).
+        witness_total = witness_total + nsp_boundary_witnesses(w, h, statics, blocked)
+        // Zero-coverage statics (degenerate or fully outside).
+        let cov = nsp_per_static_coverage(w, h, statics)
+        let zi = 0u64
+        let has_zero = false
+        while zi < cov.len() {
+            if cov[zi] == 0u64 { has_zero = true }
+            zi = zi + 1u64
+        }
+        if has_zero { with_zero_coverage = with_zero_coverage + 1u64 }
+        s = s + 1u64
+    }
+    assert with_blocks >= 1u64
+    assert with_overlap >= 1u64
+    assert witness_total >= 1u64
+    assert with_zero_coverage >= 1u64
+
+    // Constructed pin 1: empty CbWorld - zero writes, grid untouched.
+    let gw = 8u64
+    let gh = 8u64
+    let nw_empty = nav_world_new(gw, gh)
+    let cw_empty = cb_world_new()
+    let n_empty = nav_sync_statics(mut nw_empty, cw_empty)
+    assert n_empty == 0u64
+    let ei = 0u64
+    while ei < gw * gh {
+        assert !nw_empty.grid.blocked[ei]
+        ei = ei + 1u64
+    }
+
+    // Constructed pin 2: the good box alone - [1,3)x[1,3) covers exactly the
+    // four centers (1.5/2.5, 1.5/2.5): 4 writes.
+    let nw_good = nav_world_new(gw, gh)
+    let cw_good = cb_world_new()
+    assert cb_add_static(mut cw_good, nsp_box(1.0f32, 1.0f32, 3.0f32, 3.0f32, 0.0f32, 2.0f32))
+    let n_good = nav_sync_statics(mut nw_good, cw_good)
+    assert n_good == 4u64
+    let grid_good = nw_good.grid.blocked.clone()
+
+    // Constructed pin 3: the good box PLUS a degenerate zero-extent point
+    // EXACTLY on cell (4,4)'s center (4.5, 4.5 - would block if a closed
+    // interval were used by mistake) and four fully-outside boxes (all four
+    // sides). Neither the grid nor the write count may change.
+    let nw_noise = nav_world_new(gw, gh)
+    let cw_noise = cb_world_new()
+    assert cb_add_static(mut cw_noise, nsp_box(1.0f32, 1.0f32, 3.0f32, 3.0f32, 0.0f32, 2.0f32))
+    assert cb_add_static(mut cw_noise, nsp_box(4.5f32, 4.5f32, 4.5f32, 4.5f32, 0.0f32, 2.0f32))
+    assert cb_add_static(mut cw_noise, nsp_box(9.0f32, 0.0f32, 11.0f32, 2.0f32, 0.0f32, 2.0f32))
+    assert cb_add_static(mut cw_noise, nsp_box(-3.0f32, 0.0f32, -1.0f32, 2.0f32, 0.0f32, 2.0f32))
+    assert cb_add_static(mut cw_noise, nsp_box(0.0f32, 9.0f32, 2.0f32, 11.0f32, 0.0f32, 2.0f32))
+    assert cb_add_static(mut cw_noise, nsp_box(0.0f32, -3.0f32, 2.0f32, -1.0f32, 0.0f32, 2.0f32))
+    let n_noise = nav_sync_statics(mut nw_noise, cw_noise)
+    assert n_noise == n_good
+    assert nsp_bool_eq(nw_noise.grid.blocked.clone(), grid_good)
+
+    // Constructed pin 4: a world of ONLY degenerate/outside boxes - zero
+    // writes, every cell free (nothing contributed).
+    let nw_alone = nav_world_new(gw, gh)
+    let cw_alone = cb_world_new()
+    assert cb_add_static(mut cw_alone, nsp_box(4.5f32, 4.5f32, 4.5f32, 4.5f32, 0.0f32, 2.0f32))
+    assert cb_add_static(mut cw_alone, nsp_box(9.0f32, 0.0f32, 11.0f32, 2.0f32, 0.0f32, 2.0f32))
+    assert cb_add_static(mut cw_alone, nsp_box(-3.0f32, 0.0f32, -1.0f32, 2.0f32, 0.0f32, 2.0f32))
+    assert cb_add_static(mut cw_alone, nsp_box(0.0f32, 9.0f32, 2.0f32, 11.0f32, 0.0f32, 2.0f32))
+    assert cb_add_static(mut cw_alone, nsp_box(0.0f32, -3.0f32, 2.0f32, -1.0f32, 0.0f32, 2.0f32))
+    let n_alone = nav_sync_statics(mut nw_alone, cw_alone)
+    assert n_alone == 0u64
+    let fi = 0u64
+    while fi < gw * gh {
+        assert !nw_alone.grid.blocked[fi]
+        fi = fi + 1u64
+    }
+}
