@@ -17,9 +17,9 @@
 //      (freeze -> history exchange -> heal -> resync confirmation -> resume)
 //   8. after recovery the beats re-align, fingerprints agree again and the match flows
 //
-// Exits 0 on success, 1 on any failure. Requires experiments/net-demo/net.wasm
-// (built automatically if missing) and a headless Chromium (Playwright's
-// chrome-headless-shell, or $CHROME).
+// Exits 0 on success, 1 on any failure. Rebuilds experiments/net-demo/net.wasm
+// on every run (stale artifacts silently serve old exports) and requires a
+// headless Chromium (Playwright's chrome-headless-shell, or $CHROME).
 //
 //   node scripts/netdemo_cdp_test.js [port] [debugPort]
 "use strict";
@@ -57,7 +57,12 @@ function check(name, ok, detail) {
 
 function spawnShell(cmd, args, opts) {
   const { spawnSync } = require("node:child_process");
-  return spawnSync(cmd, args, Object.assign({ stdio: "inherit" }, opts));
+  const r = spawnSync(cmd, args, Object.assign({ stdio: "inherit" }, opts));
+  if (r.status !== 0) {
+    console.error(`netdemo cdp: command failed (exit ${r.status}): ${cmd} ${args.join(" ")}`);
+    process.exit(1);
+  }
+  return r;
 }
 
 async function connectPage(url) {
@@ -102,12 +107,17 @@ async function connectPage(url) {
 }
 
 async function main() {
-  // Ensure the wasm module exists.
-  const wasmPath = path.join(NET_DIR, "net.wasm");
-  if (!fs.existsSync(wasmPath)) {
-    console.log("net.wasm missing — building ...");
-    spawnShell("sh", [path.join(ROOT, "scripts", "build-net-demo.sh")]);
-  }
+  // Always rebuild: a stale net.wasm next to edited net.blood silently serves old
+  // exports (the level-readout incident), and incremental builds are fast. The
+  // Blood toolchain path is ensured here so a bare `node` invocation works from
+  // any shell (a missing `blood` once failed silently and reused stale wasm).
+  console.log("building net-demo ...");
+  const home = process.env.HOME || "";
+  const bloodBin = path.join(home, ".blood", "bin");
+  const buildEnv = Object.assign({}, process.env, {
+    PATH: (process.env.PATH || "") + (fs.existsSync(bloodBin) ? ":" + bloodBin : ""),
+  });
+  spawnShell("sh", [path.join(ROOT, "scripts", "build-net-demo.sh")], { env: buildEnv });
   const chrome = findChrome();
   if (!chrome) { console.error("no headless Chromium found (set CHROME=/path)"); process.exit(1); }
 
@@ -270,6 +280,11 @@ async function main() {
     const pixA = await A.evaluate(pxExpr);
     const pixB = await B.evaluate(pxExpr);
     check("canvas renders world content", (pixA > 0 || pixB > 0), `pixels A=${pixA} B=${pixB}`);
+
+    // HUD level readout (multi-level observation export).
+    const hudTxt = await A.evaluate("document.getElementById('hud').textContent");
+    check("HUD renders level readout", typeof hudTxt === "string" && hudTxt.includes("Lv "),
+      hudTxt ? hudTxt.slice(0, 70).replace("\n", " | ") : "none");
 
     // Real keyboard path on tab A: dispatched ArrowRight must flip the page key state.
     await A.send("Input.dispatchKeyEvent", { type: "keyDown", code: "ArrowRight", key: "ArrowRight", windowsVirtualKeyCode: 39, nativeVirtualKeyCode: 39 });
