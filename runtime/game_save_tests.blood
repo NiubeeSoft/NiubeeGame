@@ -119,7 +119,7 @@ test "game save checksum: clean round-trip passes, corruption fails loudly" {
     let text = gs_save_text(e)
     let ok = gs_try_load(text)
     if ok is .Some(s) {
-        assert s.version == 3u64
+        assert s.version == GS_VERSION
         assert s.checksum != 0u64
     } else { assert false }
     // A hand-written save with a bogus checksum must be rejected.
@@ -148,7 +148,7 @@ test "game save migration: v1 shadow upgrades with fresh checksum" {
     let text = std.json.encode(v1)
     let m = gs_try_load(text)
     if m is .Some(s) {
-        assert s.version == 3u64
+        assert s.version == GS_VERSION
         assert s.checksum != 0u64
         assert s.time.tick == 60u64
         // Re-serializing the migrated save and loading again must verify clean
@@ -263,7 +263,7 @@ test "game save migration: v2 legacy upgrades with verified checksum" {
     let text = std.json.encode(s2)
     let m = gs_try_load(text)
     if m is .Some(s3) {
-        assert s3.version == 3u64
+        assert s3.version == GS_VERSION
         assert s3.checksum == gs_fold(s3)
         assert s3.joints.len() == 0u64
         assert s3.chars.len() == 0u64
@@ -294,4 +294,232 @@ test "game save checksum: v3 fold covers the fidelity fields" {
     s.chars[0].px = 99.0f32
     let text = std.json.encode(s)
     assert gs_try_load(text).is_none()
+}
+
+/// Build a legacy v3-shaped save from a fresh capture (test helper): the v3
+/// shape frozen before the RNG extension, checksummed with the frozen v3 fold.
+fn gs_test_v3(e: MiniEngine) -> GameSaveV3 {
+    let cur = gs_capture(e)
+    return GameSaveV3 {
+        version: 3u64,
+        time: cur.time,
+        lc_nodes: cur.lc_nodes,
+        nodes: cur.nodes,
+        bodies: cur.bodies,
+        statics: cur.statics,
+        binds: cur.binds,
+        bills: cur.bills,
+        cam_eye_x: cur.cam_eye_x,
+        cam_eye_y: cur.cam_eye_y,
+        cam_eye_z: cur.cam_eye_z,
+        cam_tgt_x: cur.cam_tgt_x,
+        cam_tgt_y: cur.cam_tgt_y,
+        cam_tgt_z: cur.cam_tgt_z,
+        cam_up_x: cur.cam_up_x,
+        cam_up_y: cur.cam_up_y,
+        cam_up_z: cur.cam_up_z,
+        cam_fovy: cur.cam_fovy,
+        cam_aspect: cur.cam_aspect,
+        cam_znear: cur.cam_znear,
+        cam_zfar: cur.cam_zfar,
+        light_x: cur.light_x,
+        light_y: cur.light_y,
+        light_z: cur.light_z,
+        ambient: cur.ambient,
+        grav_x: cur.grav_x,
+        grav_y: cur.grav_y,
+        grav_z: cur.grav_z,
+        frame_no: cur.frame_no,
+        joints: cur.joints,
+        chars: cur.chars,
+        ramps: cur.ramps,
+        tw_chans: cur.tw_chans,
+        tw_finished: cur.tw_finished,
+        separate_bodies: cur.separate_bodies,
+        checksum: 0u64,
+    }
+}
+
+test "game save v4: tween lanes round-trip element-wise and continue identically" {
+    let e = me_new(1.0f32 / 60.0f32)
+    // Two channels covering every TwChannel field, including a finished one.
+    assert tw_add(mut e.tw, 1.0f32, 9.0f32, 2.0f32, TW_EASE_IN_OUT)
+    assert tw_add(mut e.tw, 0.0f32, 4.0f32, 1.0f32, TW_EASE_BOUNCE)
+    e.tw.chans[0].t = 0.5f32
+    e.tw.chans[0].delay = 0.25f32
+    e.tw.chans[1].t = 0.75f32
+    e.tw.chans[1].done = true
+    let snap = gs_capture(e)
+    assert snap.tw_chans.len() == 2u64
+    // Element-wise lane comparison against the live engine (every field).
+    let i = 0u64
+    while i < snap.tw_chans.len() {
+        let c = snap.tw_chans[i]
+        assert c.start == e.tw.chans[i].start
+        assert c.end == e.tw.chans[i].end
+        assert c.t == e.tw.chans[i].t
+        assert c.dur == e.tw.chans[i].dur
+        assert c.delay == e.tw.chans[i].delay
+        assert c.ease == e.tw.chans[i].ease
+        assert c.done == e.tw.chans[i].done
+        i = i + 1u64
+    }
+    assert snap.tw_finished == e.tw.finished
+    // Restore and continue BOTH engines; the saved twin must track the
+    // un-saved original exactly (fingerprint identity, not folded hashes).
+    let r_opt = gs_restore(snap, Vec.new<Mesh>())
+    if r_opt is .Some(r0) {
+        let r = r0
+        let j = 0u64
+        while j < 30u64 {
+            let _ra = me_frame(mut e, 1.0f32 / 60.0f32)
+            let _rb = me_frame(mut r, 1.0f32 / 60.0f32)
+            j = j + 1u64
+        }
+        assert e.tw.chans.len() == r.tw.chans.len()
+        let k = 0u64
+        while k < e.tw.chans.len() {
+            assert e.tw.chans[k].start == r.tw.chans[k].start
+            assert e.tw.chans[k].end == r.tw.chans[k].end
+            assert e.tw.chans[k].t == r.tw.chans[k].t
+            assert e.tw.chans[k].dur == r.tw.chans[k].dur
+            assert e.tw.chans[k].delay == r.tw.chans[k].delay
+            assert e.tw.chans[k].ease == r.tw.chans[k].ease
+            assert e.tw.chans[k].done == r.tw.chans[k].done
+            k = k + 1u64
+        }
+        assert e.tw.finished == r.tw.finished
+        assert me_tw_value(e, 0u64) == me_tw_value(r, 0u64)
+        assert me_tw_value(e, 1u64) == me_tw_value(r, 1u64)
+    } else { assert false }
+}
+
+test "game save v4: RNG stream position round-trips and continues identically" {
+    let e = me_new(1.0f32 / 60.0f32)
+    // Advance the generator a few steps so the lane carries real stream
+    // position, not just a seed.
+    let r0 = rng_new(0xC0FFEEu64)
+    let (v1, r1) = rng_next(r0)
+    let (f1, r2) = rng_f32(r1)
+    let snap = gs_capture_rng(e, r2)
+    assert snap.rng_state == r2.state
+    let text = std.json.encode(snap)
+    let m = gs_try_load(text)
+    if m is .Some(s) {
+        assert s.rng_state == r2.state
+        let rr = gs_restore_rng(s, Vec.new<Mesh>())
+        if rr is .Some(pair) {
+            let restored_r = pair.1
+            // The restored generator sits on the exact same word...
+            assert restored_r.state == r2.state
+            // ...and every continued draw matches bit-for-bit.
+            let ca = r2
+            let cb = restored_r
+            let i = 0u64
+            while i < 16u64 {
+                let (va, na) = rng_next(ca)
+                let (vb, nb) = rng_next(cb)
+                assert va == vb
+                ca = na
+                cb = nb
+                let (fa, na2) = rng_f32(ca)
+                let (fb, nb2) = rng_f32(cb)
+                assert fa == fb
+                assert fa >= 0.0f32 && fa < 1.0f32
+                ca = na2
+                cb = nb2
+                i = i + 1u64
+            }
+            assert ca.state == cb.state
+            // The engine half still restores and runs.
+            let re = pair.0
+            let fr = me_frame(mut re, 1.0f32 / 60.0f32)
+            assert fr.frame_no == 0u64
+        } else { assert false }
+    } else { assert false }
+    // Sanity pins: the first draw of the default-state generator is stable,
+    // and rng_new is the identity on every legal (non-zero) state.
+    let (dv, _) = rng_next(rng_new(GS_RNG_DEFAULT_STATE))
+    assert dv != 0u64
+    assert rng_new(GS_RNG_DEFAULT_STATE).state == GS_RNG_DEFAULT_STATE
+    assert f1 >= 0.0f32 && f1 < 1.0f32
+    assert v1 != 0u64
+}
+
+test "game save migration: v3 shadow upgrades with verified checksum and documented default RNG" {
+    let e = me_new(1.0f32 / 60.0f32)
+    assert me_add_char(mut e, 1u64, v3(1.0f32, 2.0f32, 3.0f32), 6.0f32, 24.0f32)
+    assert tw_add(mut e.tw, 0.0f32, 1.0f32, 2.0f32, TW_EASE_SMOOTH)
+    e.tw.chans[0].delay = 0.5f32
+    let v3s = gs_test_v3(e)
+    let sv = v3s
+    sv.checksum = gs_fold_v3(sv)
+    let text = std.json.encode(sv)
+    let m = gs_try_load(text)
+    if m is .Some(s4) {
+        assert s4.version == GS_VERSION
+        assert s4.checksum == gs_fold(s4)
+        // Documented migration behavior: pre-v4 saves carry no generator
+        // history, so the RNG lane takes the documented default state.
+        assert s4.rng_state == GS_RNG_DEFAULT_STATE
+        // Fidelity collections survive the migration exactly.
+        assert s4.chars.len() == 1u64
+        assert s4.chars[0].id == 1u64
+        assert s4.tw_chans.len() == 1u64
+        assert s4.tw_chans[0].delay == 0.5f32
+        assert s4.tw_chans[0].ease == TW_EASE_SMOOTH
+        // Re-serializing the migrated save stays stable.
+        let text2 = std.json.encode(s4)
+        let again = gs_try_load(text2)
+        if again is .Some(s5) {
+            assert s5.checksum == s4.checksum
+        } else { assert false }
+    } else { assert false }
+    // A tampered v3 save fails the frozen-fold verification loudly.
+    let v3b = gs_test_v3(e)
+    let svb = v3b
+    svb.checksum = gs_fold_v3(svb)
+    svb.frame_no = svb.frame_no + 1u64
+    assert gs_try_load(std.json.encode(svb)).is_none()
+}
+
+test "game save v4: tampered tween and RNG lanes refuse via checksum canary" {
+    let e = me_new(1.0f32 / 60.0f32)
+    assert tw_add(mut e.tw, 0.0f32, 1.0f32, 2.0f32, TW_EASE_IN)
+    // Untampered save loads clean first (the canary is not vacuous).
+    let base = gs_capture_rng(e, rng_new(7u64))
+    assert gs_try_load(std.json.encode(base)).is_some()
+    // Tamper with a tween lane field after checksumming.
+    let t = gs_capture_rng(e, rng_new(7u64))
+    t.tw_chans[0].end = 99.0f32
+    assert gs_try_load(std.json.encode(t)).is_none()
+    // Tamper with the RNG lane itself.
+    let w = gs_capture_rng(e, rng_new(7u64))
+    w.rng_state = w.rng_state + 1u64
+    assert gs_try_load(std.json.encode(w)).is_none()
+    // And an untouched sibling still loads.
+    let u = gs_capture_rng(e, rng_new(7u64))
+    assert gs_try_load(std.json.encode(u)).is_some()
+}
+
+test "game save v4: double-save identity packs byte-equal" {
+    let e = gsv_engine()
+    let i = 0u64
+    while i < 30u64 {
+        let _r = me_frame(mut e, 1.0f32 / 60.0f32)
+        i = i + 1u64
+    }
+    let t1 = gs_save_text(e)
+    let t2 = gs_save_text(e)
+    assert t1 == t2
+    // Same identity holds for RNG-carrying captures of one state.
+    let (_, r1) = rng_next(rng_new(99u64))
+    let ta = std.json.encode(gs_capture_rng(e, r1))
+    let tb = std.json.encode(gs_capture_rng(e, r1))
+    assert ta == tb
+    // The RNG lane survives the text round trip byte-exactly.
+    let m = gs_try_load(ta)
+    if m is .Some(s) {
+        assert s.rng_state == r1.state
+    } else { assert false }
 }

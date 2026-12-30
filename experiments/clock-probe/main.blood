@@ -1,0 +1,62 @@
+namespace clock.probe
+
+// OQ-1 headless probe (clock blueprint: docs/engine-api-spec.md, section
+// "战役四 profiler 时钟可行性蓝图"): does the monotonic nanosecond clock intrinsic
+// std.perf.now_ns() compile AND run under the wasm targets, and is it
+// monotonic/non-zero there? Precedent copied from experiments/perf-demo/main.blood
+// (say helper, flag pattern, main signature). The probe REPORTS and never gates:
+// it always exits 0; the lead wires whatever CI assertion they choose from the
+// greppable [cp] lines. The verification recipe lives inside this main because
+// scripts/ is outside this package's domain:
+//   native:  blood build clock.probe.main --dev -o /tmp/clock-probe-native && /tmp/clock-probe-native
+//   wasip1:  blood build clock.probe.main --target wasm32-wasip1 -o /tmp/clock-probe.wasm
+//            node scripts/run-wasm.js /tmp/clock-probe.wasm   (from repo root)
+// Expected greppable lines on every target that compiles and runs:
+//   [cp] native_or_wasm=mono=true adjacent_delta_nonneg=true delta_ns=<nonzero>
+//   [cp] growth=true
+//   [cp] verdict=...
+
+/// Write a string to stdout (the per-package say precedent from scene-tool/perf-demo).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// Bounded deterministic busy sum: 100k iterations accumulating u64.
+fn cp_busy_sum() -> u64 {
+    let acc = 0u64
+    let i = 0u64
+    while i < 100_000u64 {
+        acc = acc + i
+        i = i + 1u64
+    }
+    return acc
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Read pair 1: c0, bounded busy sum, c1, then c2 immediately after c1.
+    let c0 = std.perf.now_ns()
+    let _keep1 = cp_busy_sum()
+    let c1 = std.perf.now_ns()
+    let c2 = std.perf.now_ns()
+
+    // Guard the subtraction so a broken (non-monotonic) clock still reports
+    // instead of trapping on overflow checks.
+    let d1 = if c1 >= c0 { c1 - c0 } else { 0u64 }
+    let mono = c1 >= c0 && c0 > 0u64
+    let adj = c2 >= c1
+    say("[cp] native_or_wasm=mono=${mono} adjacent_delta_nonneg=${adj} delta_ns=${d1}\n")?
+
+    // Read pair 2 after a second busy sum: growth proves the clock advances
+    // with real work between reads.
+    let _keep2 = cp_busy_sum()
+    let c3 = std.perf.now_ns()
+    let grow = c3 > c1
+    say("[cp] growth=${grow}\n")?
+
+    // Self-check verdict: the probe's own summary. Reports only, never gates.
+    let ok = mono && adj && grow && d1 > 0u64
+    if ok { say("[cp] verdict=OQ-1 clock usable under this target\n")? }
+    if !ok { say("[cp] verdict=OQ-1 clock UNUSABLE under this target\n")? }
+    0u8
+}

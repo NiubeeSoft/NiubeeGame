@@ -56,6 +56,16 @@ jobs:
         run: sh scripts/ss-demo-check.sh
       - name: Perf-demo contract check (real-sample profiler recipe)
         run: sh scripts/perf-demo-check.sh
+      - name: Clock probe OQ-1 (native green + wasip1 zero-stub pinned)
+        run: |
+          export PATH="$HOME/.blood/bin:$PATH"
+          blood build clock.probe.main --dev -o /tmp/cp-native && /tmp/cp-native | grep -q "mono=true"
+          blood build clock.probe.main --target wasm32-wasip1 -o /tmp/cp.wasm
+          # Fail-closed pin of today's known state: std.perf.now_ns() compiles and
+          # runs trap-free under wasip1 but is a constant-zero stub (zero clock
+          # imports). If the toolchain ever fixes the intrinsic this assertion
+          # goes red ON PURPOSE - update it deliberately, never silently.
+          node scripts/run-wasm.js /tmp/cp.wasm | grep -q "verdict=OQ-1 clock UNUSABLE"
       - name: Stream-demo contract check (bundle-carried chunk-streamed level)
         run: sh scripts/stream-demo-check.sh
       - name: API reference generation (round 41 toolchain)
@@ -808,6 +818,20 @@ jobs:
           if ($completed2 -and -not ($out2 -match "dbg=shapes=")) { throw "debug-draw overlay did not emit shapes" }
           Remove-Item Env:NIUBEE_DEBUG_DRAW
           Write-Host "win debug-draw smoke OK (exit=$LASTEXITCODE completed=$completed2)"
+          # Campaign-4 round 57: OQ-2 closure - the windows lane proves the
+          # monotonic clock in CI via an env-gated self-check (default off keeps
+          # the production path byte-identical, R35 template).
+          $env:NIUBEE_CLOCK_CHECK = "1"
+          $out3 = & .\win-demo.exe 2>&1 | Out-String
+          Write-Host $out3
+          $crash3 = $out3 -match "panic|Validation Error|abort|SIGABRT|access violation"
+          if ($crash3) { throw "crash signature detected in win-demo clock-check output" }
+          $completed3 = ($LASTEXITCODE -eq 0 -and $out3 -match "stage=begin-ok")
+          $clean_fail3 = ($LASTEXITCODE -ne 0 -and $out3 -match "Ensure wgpu_native\.dll|Exiting")
+          if (-not ($completed3 -or $clean_fail3)) { throw "clock-check run neither completed the stage chain nor failed with the actionable hint" }
+          if ($completed3 -and -not ($out3 -match "clock mono=1")) { throw "windows-lane now_ns self-check did not report a monotonic clock" }
+          Remove-Item Env:NIUBEE_CLOCK_CHECK
+          Write-Host "win clock-check smoke OK (exit=$LASTEXITCODE completed=$completed3)"
 
       - name: Component-library host smoke (Windows)
         shell: pwsh

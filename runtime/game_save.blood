@@ -3,16 +3,31 @@ namespace niubee.runtime
 // Game save (Godot-benchmark round 15): full MiniEngine state serialization -
 // the GameSave concept. gs_capture snapshots every simulation-relevant field
 // (time accumulator, lifecycle nodes, node tree, physics bodies/statics,
-// bindings, billboards, camera, light, gravity, frame counter) into a flat
-// JSON-friendly record set; gs_restore rebuilds a running engine that continues
-// bit-identically from the snapshot.
+// bindings, billboards, camera, light, gravity, frame counter, fidelity
+// collections, RNG stream state) into a flat JSON-friendly record set;
+// gs_restore rebuilds a running engine that continues bit-identically from the
+// snapshot.
 //
 // The mesh table is intentionally NOT saved: meshes are shared assets supplied
 // by the caller at restore time (same contract as si_instantiate), keeping
 // saves small and asset management explicit. All records are flat scalars -
 // no nested structs - matching the proven @derive(std.Json) surface.
+//
+// Version 4 (gap-resurvey-3 finding F4) closes the last fidelity remainder:
+// the RNG stream position joins the save. MiniEngine itself carries no RNG -
+// games thread an Rng alongside the engine - so the rng_state lane is filled
+// by gs_capture_rng and rebuilt by gs_restore_rng; plain gs_capture records
+// the documented default generator state (the same constant rng_new maps a
+// zero seed to), so every save carries a real, checksum-covered lane value
+// instead of a hole that could mask corruption.
 
-pub const GS_VERSION: u64 = 3u64
+pub const GS_VERSION: u64 = 4u64
+
+/// Documented default RNG stream state (round v4): the exact constant rng_new
+/// maps a zero seed to. Engines carry no RNG of their own, so plain gs_capture
+/// and every pre-v4 migration record this state; a restored world resumed
+/// through gs_restore_rng continues from the documented default generator.
+pub const GS_RNG_DEFAULT_STATE: u64 = 0x9E3779B97F4A7C15u64
 
 @derive(std.Json) pub struct GsTime {
     pub elapsed: f32
@@ -183,6 +198,12 @@ pub const GS_VERSION: u64 = 3u64
     pub tw_chans: Vec<GsTwChan>
     pub tw_finished: bool
     pub separate_bodies: bool
+    /// RNG stream state (round v4 fidelity): the xorshift64 word a world's
+    /// generator sits on, captured via gs_capture_rng and rebuilt via
+    /// gs_restore_rng. Required with NO default on purpose: strict JSON
+    /// decoding refuses pre-v4 text lacking this key, forcing legacy saves
+    /// through the frozen-shadow migration instead of a silent default fill.
+    pub rng_state: u64
     /// Integrity checksum over the save contents (round 67): recomputed on
     /// load and compared; a mismatch means corrupted or tampered text.
     pub checksum: u64 = 0u64
@@ -347,6 +368,7 @@ fn gs_fold(s: GameSave) -> u64 {
     }
     if s.tw_finished { a = (a * 31u64 + 1u64) % mod_v }
     if s.separate_bodies { a = (a * 31u64 + 1u64) % mod_v }
+    a = (a * 31u64 + s.rng_state) % mod_v
     return a
 }
 
@@ -451,7 +473,20 @@ pub fn gs_capture(e: MiniEngine) -> GameSave {
         tw_chans: tcs,
         tw_finished: e.tw.finished,
         separate_bodies: e.separate_bodies,
+        rng_state: GS_RNG_DEFAULT_STATE,
     }
+    s.checksum = gs_fold(s)
+    return s
+}
+
+/// Snapshot the engine PLUS an external generator's stream position (round
+/// v4): games thread their Rng alongside the MiniEngine, so process-level
+/// fidelity needs the generator word in the save too. The lane is a plain
+/// u64 - xorshift64 keeps its whole stream position in one word - and folds
+/// into the checksum like every other lane.
+pub fn gs_capture_rng(e: MiniEngine, r: Rng) -> GameSave {
+    let s = gs_capture(e)
+    s.rng_state = r.state
     s.checksum = gs_fold(s)
     return s
 }
@@ -459,6 +494,28 @@ pub fn gs_capture(e: MiniEngine) -> GameSave {
 /// Rebuild a running engine from a save. The caller supplies the mesh table
 /// (shared assets are not saved). Returns None on any capacity violation.
 pub fn gs_restore(s: GameSave, meshes: Vec<Mesh>) -> Option<MiniEngine> {
+    return gs_restore_inner(s, meshes)
+}
+
+/// Rebuild a running engine AND its RNG stream exactly (round v4): the
+/// companion to gs_capture_rng for worlds that thread a generator. The saved
+/// word is fed through rng_new, which is the identity for every state the
+/// xorshift stream can legally hold (non-zero) and normalizes a degenerate
+/// zero word to the documented default - fail-closed, never a collapsed
+/// stream. Plain gs_restore ignores the lane (the engine owns no RNG); the
+/// checksum still covers it, so tampering refuses before either path.
+pub fn gs_restore_rng(s: GameSave, meshes: Vec<Mesh>) -> Option<(MiniEngine, Rng)> {
+    let rs = s.rng_state
+    let eo = gs_restore_inner(s, meshes)
+    if eo is .Some(e) {
+        let r = rng_new(rs)
+        return .Some((e, r))
+    }
+    return .None
+}
+
+/// Shared restore body (round v4 split): engine rebuild only, no RNG lane.
+fn gs_restore_inner(s: GameSave, meshes: Vec<Mesh>) -> Option<MiniEngine> {
     let e = me_new(s.time.fixed_dt)
     e.t.elapsed = s.time.elapsed
     e.t.real_elapsed = s.time.real_elapsed
@@ -620,9 +677,9 @@ pub fn gs_parse(text: str) -> GameSave fails { std.json.Bad } {
     pub frame_no: u64
 }
 
-fn gs_v1_to_v3(move s: GameSaveV1) -> GameSave {
+fn gs_v1_to_v4(move s: GameSaveV1) -> GameSave {
     return GameSave {
-        version: 3u64,
+        version: GS_VERSION,
         time: s.time,
         lc_nodes: s.lc_nodes,
         nodes: s.nodes,
@@ -657,6 +714,7 @@ fn gs_v1_to_v3(move s: GameSaveV1) -> GameSave {
         tw_chans: Vec.new<GsTwChan>(),
         tw_finished: false,
         separate_bodies: false,
+        rng_state: GS_RNG_DEFAULT_STATE,
         checksum: 0u64,
     }
 }
@@ -698,11 +756,13 @@ fn gs_v1_to_v3(move s: GameSaveV1) -> GameSave {
     pub checksum: u64 = 0u64
 }
 
-/// Migrate a verified v2 save to the v3 shape: the fidelity collections start
-/// empty (legacy engines never saved them) and the flags stay false.
-fn gs_v2_to_v3(move s: GameSaveV2) -> GameSave {
+/// Migrate a verified v2 save to the v4 shape: the fidelity collections start
+/// empty (legacy engines never saved them), the flags stay false, and the RNG
+/// lane takes the documented default state - a pre-v4 save legitimately has no
+/// generator history, so the restored world resumes on the default stream.
+fn gs_v2_to_v4(move s: GameSaveV2) -> GameSave {
     return GameSave {
-        version: 3u64,
+        version: GS_VERSION,
         time: s.time,
         lc_nodes: s.lc_nodes,
         nodes: s.nodes,
@@ -737,27 +797,245 @@ fn gs_v2_to_v3(move s: GameSaveV2) -> GameSave {
         tw_chans: Vec.new<GsTwChan>(),
         tw_finished: false,
         separate_bodies: false,
+        rng_state: GS_RNG_DEFAULT_STATE,
+        checksum: 0u64,
+    }
+}
+
+/// Frozen v3 save shape (round v4 fidelity): legacy text decodes into this
+/// struct and migrates forward, mirroring the GameSaveV2 pattern. The required
+/// rng_state key is absent from v3 text, so strict decoding refuses it as the
+/// v4 shape - this bridge keeps old saves loadable and checksum-verified
+/// against the frozen v3 fold before migration.
+@derive(std.Json) pub struct GameSaveV3 {
+    pub version: u64 = 3u64
+    pub time: GsTime
+    pub lc_nodes: Vec<GsLcNode>
+    pub nodes: Vec<GsNode>
+    pub bodies: Vec<GsBody>
+    pub statics: Vec<GsStatic>
+    pub binds: Vec<GsBind>
+    pub bills: Vec<GsBillboard>
+    pub cam_eye_x: f32
+    pub cam_eye_y: f32
+    pub cam_eye_z: f32
+    pub cam_tgt_x: f32
+    pub cam_tgt_y: f32
+    pub cam_tgt_z: f32
+    pub cam_up_x: f32
+    pub cam_up_y: f32
+    pub cam_up_z: f32
+    pub cam_fovy: f32
+    pub cam_aspect: f32
+    pub cam_znear: f32
+    pub cam_zfar: f32
+    pub light_x: f32
+    pub light_y: f32
+    pub light_z: f32
+    pub ambient: f32
+    pub grav_x: f32
+    pub grav_y: f32
+    pub grav_z: f32
+    pub frame_no: u64
+    pub joints: Vec<GsJoint>
+    pub chars: Vec<GsChar>
+    pub ramps: Vec<GsRamp>
+    pub tw_chans: Vec<GsTwChan>
+    pub tw_finished: bool
+    pub separate_bodies: bool
+    pub checksum: u64 = 0u64
+}
+
+/// Frozen v3 fold (round v4 fidelity): byte-identical to the historical gs_fold
+/// before the rng_state lane joined it, used only to verify legacy v3 saves
+/// before migrating them forward.
+fn gs_fold_v3(s: GameSaveV3) -> u64 {
+    let acc = 0u64
+    let mod_v = 1000000007u64
+    let a = acc
+    a = (a * 31u64 + ((s.time.elapsed * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.time.real_elapsed * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.time.scale * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.time.fixed_dt * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.time.acc * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + s.time.tick) % mod_v
+    a = (a * 31u64 + ((s.cam_eye_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_eye_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_eye_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_tgt_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_tgt_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_tgt_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_up_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_up_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_up_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_fovy * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_aspect * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_znear * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_zfar * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.light_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.light_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.light_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.ambient * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.grav_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.grav_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.grav_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + s.frame_no) % mod_v
+    a = (a * 31u64 + s.bodies.len()) % mod_v
+    let i = 0u64
+    while i < s.bodies.len() {
+        let b = s.bodies[i]
+        a = (a * 31u64 + ((b.px * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((b.py * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((b.pz * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((b.vx * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        i = i + 1u64
+    }
+    a = (a * 31u64 + s.joints.len()) % mod_v
+    let ji = 0u64
+    while ji < s.joints.len() {
+        let g = s.joints[ji]
+        a = (a * 31u64 + g.kind) % mod_v
+        a = (a * 31u64 + g.a) % mod_v
+        a = (a * 31u64 + g.b) % mod_v
+        a = (a * 31u64 + ((g.rest_length * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.stiffness * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.hx * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.hy * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.hz * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.hinge_limit * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.spring_k * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.damping * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.motor_speed * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.break_force * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.min_len * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.max_len * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        ji = ji + 1u64
+    }
+    a = (a * 31u64 + s.chars.len()) % mod_v
+    let ci = 0u64
+    while ci < s.chars.len() {
+        let g = s.chars[ci]
+        a = (a * 31u64 + g.id) % mod_v
+        a = (a * 31u64 + ((g.px * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.py * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.pz * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.vx * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.vy * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.vz * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.half * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.height * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        if g.grounded { a = (a * 31u64 + 1u64) % mod_v }
+        if g.on_slope { a = (a * 31u64 + 1u64) % mod_v }
+        a = (a * 31u64 + ((g.wx * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.wy * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.wz * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        ci = ci + 1u64
+    }
+    a = (a * 31u64 + s.ramps.len()) % mod_v
+    let ri = 0u64
+    while ri < s.ramps.len() {
+        let g = s.ramps[ri]
+        a = (a * 31u64 + g.axis) % mod_v
+        a = (a * 31u64 + ((g.x0 * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.z0 * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.x1 * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.z1 * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.y_lo * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.y_hi * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        ri = ri + 1u64
+    }
+    a = (a * 31u64 + s.tw_chans.len()) % mod_v
+    let ti = 0u64
+    while ti < s.tw_chans.len() {
+        let g = s.tw_chans[ti]
+        a = (a * 31u64 + ((g.start * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.end * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.t * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.dur * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.delay * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + g.ease) % mod_v
+        if g.done { a = (a * 31u64 + 1u64) % mod_v }
+        ti = ti + 1u64
+    }
+    if s.tw_finished { a = (a * 31u64 + 1u64) % mod_v }
+    if s.separate_bodies { a = (a * 31u64 + 1u64) % mod_v }
+    return a
+}
+
+/// Migrate a verified v3 save to the v4 shape: every fidelity collection and
+/// flag carries over exactly; only the RNG lane is new, and a pre-v4 save
+/// legitimately has no generator history, so it takes the documented default
+/// state (the restored world resumes on the default stream).
+fn gs_v3_to_v4(move s: GameSaveV3) -> GameSave {
+    return GameSave {
+        version: GS_VERSION,
+        time: s.time,
+        lc_nodes: s.lc_nodes,
+        nodes: s.nodes,
+        bodies: s.bodies,
+        statics: s.statics,
+        binds: s.binds,
+        bills: s.bills,
+        cam_eye_x: s.cam_eye_x,
+        cam_eye_y: s.cam_eye_y,
+        cam_eye_z: s.cam_eye_z,
+        cam_tgt_x: s.cam_tgt_x,
+        cam_tgt_y: s.cam_tgt_y,
+        cam_tgt_z: s.cam_tgt_z,
+        cam_up_x: s.cam_up_x,
+        cam_up_y: s.cam_up_y,
+        cam_up_z: s.cam_up_z,
+        cam_fovy: s.cam_fovy,
+        cam_aspect: s.cam_aspect,
+        cam_znear: s.cam_znear,
+        cam_zfar: s.cam_zfar,
+        light_x: s.light_x,
+        light_y: s.light_y,
+        light_z: s.light_z,
+        ambient: s.ambient,
+        grav_x: s.grav_x,
+        grav_y: s.grav_y,
+        grav_z: s.grav_z,
+        frame_no: s.frame_no,
+        joints: s.joints,
+        chars: s.chars,
+        ramps: s.ramps,
+        tw_chans: s.tw_chans,
+        tw_finished: s.tw_finished,
+        separate_bodies: s.separate_bodies,
+        rng_state: GS_RNG_DEFAULT_STATE,
         checksum: 0u64,
     }
 }
 
 /// Safe load entry (round 67, fidelity round 19): verifies the integrity checksum
-/// on current-shape (v3) saves and migrates legacy v2/v1 saves (verifying v2
-/// against the frozen v2 fold, then computing a fresh v3 checksum). Returns None
-/// on malformed text OR checksum mismatch (corrupted/tampered saves fail loudly
-/// instead of restoring garbage state).
+/// on current-shape (v4) saves and migrates legacy v3/v2/v1 saves (verifying
+/// each against its frozen fold, then computing a fresh v4 checksum). Returns
+/// None on malformed text OR checksum mismatch (corrupted/tampered saves fail
+/// loudly instead of restoring garbage state).
 pub fn gs_try_load(text: str) -> Option<GameSave> {
     let cur: Option<GameSave> = try { let s: GameSave = std.json.decode(text)?; .Some(s) } catch { _ => .None }
     if cur is .Some(s) {
-        // Odd-version saves with a valid v3 shape migrate instead of rejecting.
-        if s.version < 3u64 {
+        // Odd-version saves with a valid current shape migrate instead of rejecting.
+        if s.version < GS_VERSION {
             let migrated = s
-            migrated.version = 3u64
+            migrated.version = GS_VERSION
             migrated.checksum = gs_fold(migrated)
             return .Some(migrated)
         }
         if s.checksum == gs_fold(s) { return .Some(s) }
         return .None
+    }
+    // Legacy v3 text: the v4 shape minus the rng_state key, which strict
+    // decoding refuses here - genuine v3 saves are verified against the frozen
+    // v3 fold first, then migrated with the documented default RNG state.
+    let v3: Option<GameSaveV3> = try { let s: GameSaveV3 = std.json.decode(text)?; .Some(s) } catch { _ => .None }
+    if v3 is .Some(s3) {
+        if s3.version >= 3u64 && s3.checksum != gs_fold_v3(s3) { return .None }
+        let migrated = gs_v3_to_v4(s3)
+        let out = migrated
+        out.checksum = gs_fold(out)
+        return .Some(out)
     }
     // Legacy v2 text: v1-shaped saves decode here too (the v2 shape minus the
     // checksum) - they carry no checksum, so migrate them fresh like the old
@@ -765,7 +1043,7 @@ pub fn gs_try_load(text: str) -> Option<GameSave> {
     let v2: Option<GameSaveV2> = try { let s: GameSaveV2 = std.json.decode(text)?; .Some(s) } catch { _ => .None }
     if v2 is .Some(s2) {
         if s2.version >= 2u64 && s2.checksum != gs_fold_v2(s2) { return .None }
-        let migrated = gs_v2_to_v3(s2)
+        let migrated = gs_v2_to_v4(s2)
         let out = migrated
         out.checksum = gs_fold(out)
         return .Some(out)
@@ -773,7 +1051,7 @@ pub fn gs_try_load(text: str) -> Option<GameSave> {
     // Pre-v2 / v1 text: migrate without checksum verification (none was carried).
     let v1: Option<GameSaveV1> = try { let s: GameSaveV1 = std.json.decode(text)?; .Some(s) } catch { _ => .None }
     if v1 is .Some(s1) {
-        let migrated = gs_v1_to_v3(s1)
+        let migrated = gs_v1_to_v4(s1)
         let out = migrated
         out.checksum = gs_fold(out)
         return .Some(out)
