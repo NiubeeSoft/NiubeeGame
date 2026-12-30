@@ -2034,3 +2034,41 @@ test "engine: apply damage clamps hp at zero without wrapping" {
     // Lethal mitigated damage clamps at zero.
     assert apply_damage(100u64, mitigate_dmg(200u64, 50u64)) == 0u64
 }
+
+test "engine: combat round orchestrates order strike and clamp deterministically" {
+    // A basic exchange: faster fighter strikes first, survivor retaliates.
+    let fa = Fighter { id: 1u64, init: 5u64, hp: 100u64, armor: 0u64, raw: 100u64, heavy: 0u64, charges: 0u64, stamina: 0u64 }
+    let fb = Fighter { id: 2u64, init: 9u64, hp: 100u64, armor: 0u64, raw: 50u64, heavy: 0u64, charges: 0u64, stamina: 0u64 }
+    let (ah, bh, au, bu) = combat_round(fa, fb)
+    assert ah == 50u64
+    assert bh == 0u64
+    assert !au
+    assert !bu
+    // A heavy strike fires and the killed foe does not retaliate.
+    let ha = Fighter { id: 1u64, init: 5u64, hp: 100u64, armor: 0u64, raw: 100u64, heavy: 1u64, charges: 1u64, stamina: 2u64 }
+    let hb = Fighter { id: 2u64, init: 1u64, hp: 100u64, armor: 0u64, raw: 0u64, heavy: 0u64, charges: 0u64, stamina: 0u64 }
+    let (ah2, bh2, au2, bu2) = combat_round(ha, hb)
+    assert ah2 == 100u64
+    assert bh2 == 0u64
+    assert au2
+    assert !bu2
+    // A downed fighter never retaliates even with overwhelming raw damage.
+    let da = Fighter { id: 1u64, init: 9u64, hp: 100u64, armor: 0u64, raw: 200u64, heavy: 0u64, charges: 0u64, stamina: 0u64 }
+    let db = Fighter { id: 2u64, init: 1u64, hp: 50u64, armor: 0u64, raw: 999u64, heavy: 0u64, charges: 0u64, stamina: 0u64 }
+    let (ah3, bh3, _, _) = combat_round(da, db)
+    assert ah3 == 100u64
+    assert bh3 == 0u64
+    // Equal initiative breaks the tie by lower id striking first.
+    let ta = Fighter { id: 5u64, init: 3u64, hp: 100u64, armor: 0u64, raw: 10u64, heavy: 0u64, charges: 0u64, stamina: 0u64 }
+    let tb = Fighter { id: 2u64, init: 3u64, hp: 100u64, armor: 0u64, raw: 20u64, heavy: 0u64, charges: 0u64, stamina: 0u64 }
+    let (ah4, bh4, _, _) = combat_round(ta, tb)
+    // b (id2) strikes first for 20 -> a at 80; a retaliates 10 -> b at 90.
+    assert ah4 == 80u64
+    assert bh4 == 90u64
+    // Armor mitigates incoming damage: the defender's armor reduces the strike.
+    let aa = Fighter { id: 1u64, init: 9u64, hp: 100u64, armor: 0u64, raw: 100u64, heavy: 0u64, charges: 0u64, stamina: 0u64 }
+    let ab = Fighter { id: 2u64, init: 1u64, hp: 100u64, armor: 50u64, raw: 0u64, heavy: 0u64, charges: 0u64, stamina: 0u64 }
+    let (ah5, bh5, _, _) = combat_round(aa, ab)
+    assert ah5 == 100u64
+    assert bh5 == 34u64
+}

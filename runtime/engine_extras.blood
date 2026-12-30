@@ -3244,3 +3244,53 @@ pub fn apply_damage(hp: u64, dmg: u64) -> u64 {
     if dmg >= hp { return 0u64 }
     return hp - dmg
 }
+
+
+/// Fighter stats (campaign 3 round 6): one combatant's static and resource state
+/// for a combat round - capstone input bundle. Heavy is stored as zero-or-one so
+/// the bundle stays Copy-safe.
+@derive(Copy) pub struct Fighter {
+    pub id: u64
+    pub init: u64
+    pub hp: u64
+    pub armor: u64
+    pub raw: u64
+    pub heavy: u64
+    pub charges: u64
+    pub stamina: u64
+}
+
+/// Combat round (campaign 3 round 6): resolves one deterministic exchange between
+/// two fighters - the integration capstone orchestrating the three primitives. Turn
+/// order comes from round_order (initiative, id tiebreak); each living fighter
+/// strikes once via resolve_strike (heavy when flagged and resourced) and the
+/// result is applied via apply_damage clamping hp at zero; a fighter dropped to
+/// zero hp does not retaliate. Returns both fighters' remaining hp plus whether
+/// each fired a heavy strike.
+pub fn combat_round(a: Fighter, b: Fighter) -> (u64, u64, bool, bool) {
+    let (first, second) = round_order(a.id, a.init, b.id, b.init)
+    let ah = a.hp
+    let bh = b.hp
+    let au = false
+    let bu = false
+    if first == a.id {
+        let (d, u, _, _) = resolve_strike(a.raw, b.armor, a.heavy != 0u64, a.charges, a.stamina)
+        au = u
+        bh = apply_damage(bh, d)
+        if bh > 0u64 {
+            let (d2, u2, _, _) = resolve_strike(b.raw, a.armor, b.heavy != 0u64, b.charges, b.stamina)
+            bu = u2
+            ah = apply_damage(ah, d2)
+        }
+    } else {
+        let (d, u, _, _) = resolve_strike(b.raw, a.armor, b.heavy != 0u64, b.charges, b.stamina)
+        bu = u
+        ah = apply_damage(ah, d)
+        if ah > 0u64 {
+            let (d2, u2, _, _) = resolve_strike(a.raw, b.armor, a.heavy != 0u64, a.charges, a.stamina)
+            au = u2
+            bh = apply_damage(bh, d2)
+        }
+    }
+    return (ah, bh, au, bu)
+}
