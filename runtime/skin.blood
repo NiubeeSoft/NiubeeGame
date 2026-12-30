@@ -1,0 +1,108 @@
+namespace niubee.runtime
+
+// Skeletal skinning kernel (campaign 4 round 39, skinning arc R1): rigid
+// single-bone skinning welding the skeleton kernels to the render path - the
+// FK pass gains the accumulated angle skel_fk computes internally and throws
+// away, and the deform reuses the Mesh container so both render lanes
+// (software fb_draw_mesh_3d_sw and GPU mesh_flatten) consume skinned output
+// unchanged. Render-side only: zero simulation contact, same posture as the
+// debugviz arc. v1 is rigid (each vertex rides one bone); weighted two-bone
+// blending waits for a consumer. The bind-offset convention follows Godot's
+// Skin modifier: offsets are stored in the bone's LOCAL (bind-pose) frame, so
+// the current pose is bone_pos + rot(bone_angle) * offset - R2's bind capture
+// derives offsets from a bind-pose mesh deterministically.
+
+/// Capacity constant for the bind/asset layer (R3 serialization); the R1
+/// kernels take caller-sized arrays mirroring skel_fk's signature discipline.
+pub const SKEL_MAX_BONES: u64 = 32u64
+
+/// One bone's world transform after the FK pass: position plus the ACCUMULATED
+/// rotation angle (radians around Z) - the value skel_fk computes internally
+/// and discards, which skinning needs.
+@derive(Copy) pub struct SkelXform {
+    pub x: f32
+    pub y: f32
+    pub ang: f32
+}
+
+
+/// One rigid vertex binding: the bone index it rides plus the bind-pose offset
+/// from that bone's joint, expressed in the bone's LOCAL frame (see module
+/// header). Out-of-range bone indices pass their vertex through unmodified.
+@derive(Copy) pub struct SkinBind {
+    pub bone: u64
+    pub ox: f32
+    pub oy: f32
+}
+
+
+/// Forward-kinematics pass returning full world transforms - the skel_fk walk
+/// verbatim (same parent-before-child chaining, same out-of-order/dangling
+/// parent fallback to root, same rotation composition) but keeping the
+/// accumulated angle alongside the position. skel_fk's signature stays
+/// untouched: its tests and probe batches depend on it. Deterministic: the
+/// same input always yields the same transforms.
+pub fn skel_xforms(bones: [SkelBone], n: u64) -> Vec<SkelXform> {
+    let out = Vec.new<SkelXform>()
+    let wpos = Vec.new<f32>()
+    let wang = Vec.new<f32>()
+    let i = 0u64
+    while i < n {
+        let b = bones[i]
+        let px = 0.0f32
+        let py = 0.0f32
+        let pa = 0.0f32
+        if b.parent >= 0i64 && b.parent.to_u64() < i {
+            let p = b.parent.to_u64()
+            px = wpos[p * 2u64]
+            py = wpos[p * 2u64 + 1u64]
+            pa = wang[p]
+        }
+        // Rotate the local offset by the parent's accumulated angle.
+        let c = std.f32.cos(pa)
+        let s = std.f32.sin(pa)
+        let wx = px + b.ox * c - b.oy * s
+        let wy = py + b.ox * s + b.oy * c
+        let wa = pa + b.ang
+        out.push(SkelXform { x: wx, y: wy, ang: wa })
+        wpos.push(wx)
+        wpos.push(wy)
+        wang.push(wa)
+        i = i + 1u64
+    }
+    return out
+}
+
+
+/// Rigid single-bone skinning deform: every bound vertex moves to
+/// bone_pos + rot(bone_angle) * bind_offset, its normal rotates by the same
+/// angle and renormalizes (the mesh_transform linear-part precedent), and its
+/// z passes through untouched (2D skinning). Vertices whose bind is missing or
+/// whose bone index is out of range pass through unmodified; the returned
+/// count reports how many vertices were actually bound (the tilemap_get OOB
+/// tolerance pattern). The mesh container is reused as-is so both render lanes
+/// consume the result without adaptation. Pure function: same input always
+/// yields the same output.
+pub fn skel_skin(m: Mesh, xf: Vec<SkelXform>, binds: Vec<SkinBind>, vert_n: u64) -> (Mesh, u64) {
+    let out = m
+    let bound = 0u64
+    let cnt = if vert_n < m.vert_n { vert_n } else { m.vert_n }
+    let i = 0u64
+    while i < cnt {
+        if i < binds.len() {
+            let bd = binds[i]
+            if bd.bone < xf.len() {
+                let x = xf[bd.bone]
+                let c = std.f32.cos(x.ang)
+                let s = std.f32.sin(x.ang)
+                let vt = out.verts[i]
+                out.verts[i].pos = v3(x.x + bd.ox * c - bd.oy * s, x.y + bd.ox * s + bd.oy * c, vt.pos.z)
+                let nr = v3(vt.normal.x * c - vt.normal.y * s, vt.normal.x * s + vt.normal.y * c, vt.normal.z)
+                out.verts[i].normal = v3_norm(nr)
+                bound = bound + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    return (out, bound)
+}

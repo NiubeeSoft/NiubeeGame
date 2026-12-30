@@ -1,0 +1,162 @@
+namespace niubee.runtime
+
+// Skeletal skinning kernel tests (campaign-4 round 39, R1): the xform pass
+// mirrors skel_fk bit-for-bit on positions while keeping the accumulated
+// angle, and the rigid deform moves bound vertices onto their bone frames
+// with normals following the rotation. Element-wise comparison per house
+// preference; epsilon only where trigonometry cannot be exact.
+
+fn sk_vclose(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    return d < e && -d < e
+}
+
+fn sk_chain() -> [SkelBone; 3] {
+    return [
+        SkelBone { parent: -1i64, ox: 0.0f32, oy: 0.0f32, ang: 0.0f32 },
+        SkelBone { parent: 0i64, ox: 10.0f32, oy: 0.0f32, ang: 0.5f32 },
+        SkelBone { parent: 1i64, ox: 8.0f32, oy: 0.0f32, ang: -0.25f32 },
+    ]
+}
+
+test "skin: xforms mirror skel_fk positions and keep accumulated angles" {
+    let bones = sk_chain()
+    let fk = skel_fk(bones, 3u64)
+    let xf = skel_xforms(bones, 3u64)
+    assert fk.len() == 3u64 && xf.len() == 3u64
+    // Positions: identical operation order => bit-identical, no epsilon.
+    let i = 0u64
+    while i < 3u64 {
+        assert xf[i].x == fk[i].x
+        assert xf[i].y == fk[i].y
+        i = i + 1u64
+    }
+    // Angles: accumulated chains (root 0, then +0.5, then -0.25).
+    assert xf[0].ang == 0.0f32
+    assert xf[1].ang == 0.5f32
+    assert xf[2].ang == 0.25f32
+}
+
+test "skin: dangling and out-of-order parents fall back to root" {
+    // Mirrors skel_fk's documented fallback: a parent index that is not
+    // strictly earlier is ignored, so the bone roots at the origin.
+    let bones = [
+        SkelBone { parent: -1i64, ox: 0.0f32, oy: 0.0f32, ang: 0.0f32 },
+        SkelBone { parent: 7i64, ox: 4.0f32, oy: 0.0f32, ang: 0.0f32 },
+        SkelBone { parent: -9i64, ox: 0.0f32, oy: 3.0f32, ang: 1.0f32 },
+    ]
+    let xf = skel_xforms(bones, 3u64)
+    assert xf[1].x == 4.0f32 && xf[1].y == 0.0f32 && xf[1].ang == 0.0f32
+    assert xf[2].x == 0.0f32 && xf[2].y == 3.0f32 && xf[2].ang == 1.0f32
+    // And the legacy kernel agrees on the same inputs.
+    let fk = skel_fk(bones, 3u64)
+    assert fk[1].x == xf[1].x && fk[1].y == xf[1].y
+    assert fk[2].x == xf[2].x && fk[2].y == xf[2].y
+}
+
+test "skin: rigid deform at zero angle is exact and keeps z" {
+    let m = mesh_new()
+    let _a = mesh_add_vert(mut m, v3(99.0f32, 99.0f32, 5.0f32), v3(1.0f32, 0.0f32, 0.0f32), 0.0f32, 0.0f32)
+    let xf = Vec.new<SkelXform>()
+    xf.push(SkelXform { x: 0.0f32, y: 0.0f32, ang: 0.0f32 })
+    let binds = Vec.new<SkinBind>()
+    binds.push(SkinBind { bone: 0u64, ox: 10.0f32, oy: 0.0f32 })
+    let (dm, bound) = skel_skin(m, xf, binds, 1u64)
+    assert bound == 1u64
+    // Zero angle: cos=1, sin=0 exactly - the offset lands axis-aligned.
+    assert dm.verts[0].pos.x == 10.0f32
+    assert dm.verts[0].pos.y == 0.0f32
+    // z passes through untouched (2D skinning).
+    assert dm.verts[0].pos.z == 5.0f32
+    // The unbound original position is fully replaced, not blended.
+    assert dm.verts[0].pos.x != 99.0f32
+    // Normal (1,0,0) under zero rotation stays exact.
+    assert dm.verts[0].normal.x == 1.0f32
+    assert dm.verts[0].normal.y == 0.0f32
+}
+
+test "skin: rotated bone moves vertex and normal by the angle" {
+    let m = mesh_new()
+    let _a = mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32), 0.0f32, 0.0f32)
+    let xf = Vec.new<SkelXform>()
+    xf.push(SkelXform { x: 2.0f32, y: 1.0f32, ang: 1.5707963f32 })
+    let binds = Vec.new<SkinBind>()
+    binds.push(SkinBind { bone: 0u64, ox: 10.0f32, oy: 0.0f32 })
+    let (dm, bound) = skel_skin(m, xf, binds, 1u64)
+    assert bound == 1u64
+    // Quarter turn: (10,0) rides to (~0,+10) around the bone joint.
+    assert sk_vclose(dm.verts[0].pos.x, 2.0f32, 1.0e-5)
+    assert sk_vclose(dm.verts[0].pos.y, 11.0f32, 1.0e-5)
+    // The normal follows the rotation and stays unit length.
+    assert sk_vclose(dm.verts[0].normal.x, 0.0f32, 1.0e-5)
+    assert sk_vclose(dm.verts[0].normal.y, 1.0f32, 1.0e-5)
+    let nl = v3_len(dm.verts[0].normal)
+    assert sk_vclose(nl, 1.0f32, 1.0e-5)
+}
+
+test "skin: out-of-range binds pass through and report honestly" {
+    let m = mesh_new()
+    let _a = mesh_add_vert(mut m, v3(1.0f32, 2.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    let _b = mesh_add_vert(mut m, v3(3.0f32, 4.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    let xf = Vec.new<SkelXform>()
+    xf.push(SkelXform { x: 0.0f32, y: 0.0f32, ang: 0.0f32 })
+    // Vertex 0 binds to a missing bone; vertex 1 has no bind entry at all.
+    let binds = Vec.new<SkinBind>()
+    binds.push(SkinBind { bone: 5u64, ox: 10.0f32, oy: 0.0f32 })
+    let (dm, bound) = skel_skin(m, xf, binds, 2u64)
+    assert bound == 0u64
+    assert dm.verts[0].pos.x == 1.0f32 && dm.verts[0].pos.y == 2.0f32
+    assert dm.verts[1].pos.x == 3.0f32 && dm.verts[1].pos.y == 4.0f32
+    // A valid bind still counts when mixed in.
+    let binds2 = Vec.new<SkinBind>()
+    binds2.push(SkinBind { bone: 5u64, ox: 0.0f32, oy: 0.0f32 })
+    binds2.push(SkinBind { bone: 0u64, ox: 7.0f32, oy: 0.0f32 })
+    let (dm2, bound2) = skel_skin(m, xf, binds2, 2u64)
+    assert bound2 == 1u64
+    assert dm2.verts[0].pos.x == 1.0f32
+    assert dm2.verts[1].pos.x == 7.0f32
+}
+
+test "skin: degenerate inputs stay safe" {
+    // Zero-bone walk: empty transform vector (n=0 over a valid array).
+    let xf0 = skel_xforms(sk_chain(), 0u64)
+    assert xf0.len() == 0u64
+    // Zero-vertex deform: nothing bound, mesh untouched.
+    let m = mesh_new()
+    let _a = mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    let xf = Vec.new<SkelXform>()
+    xf.push(SkelXform { x: 0.0f32, y: 0.0f32, ang: 0.0f32 })
+    let binds = Vec.new<SkinBind>()
+    binds.push(SkinBind { bone: 0u64, ox: 1.0f32, oy: 0.0f32 })
+    let (dm, bound) = skel_skin(m, xf, binds, 0u64)
+    assert bound == 0u64
+    assert dm.verts[0].pos.x == 1.0f32
+}
+
+fn sk_build2() -> Mesh {
+    let m = mesh_new()
+    let _a = mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32), 0.0f32, 0.0f32)
+    let _b = mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0.0f32)
+    return m
+}
+
+test "skin: identical inputs deform identically" {
+    // Dual-run identity: the same mesh and binds deformed twice produce
+    // element-wise identical vertices (house determinism discipline).
+    let xf = Vec.new<SkelXform>()
+    xf.push(SkelXform { x: 1.0f32, y: 2.0f32, ang: 0.7f32 })
+    let binds = Vec.new<SkinBind>()
+    binds.push(SkinBind { bone: 0u64, ox: 3.0f32, oy: -1.0f32 })
+    binds.push(SkinBind { bone: 0u64, ox: -2.0f32, oy: 4.0f32 })
+    let (da, ba) = skel_skin(sk_build2(), xf, binds, 2u64)
+    let (db, bb) = skel_skin(sk_build2(), xf, binds, 2u64)
+    assert ba == 2u64 && bb == 2u64
+    let i = 0u64
+    while i < 2u64 {
+        assert da.verts[i].pos.x == db.verts[i].pos.x
+        assert da.verts[i].pos.y == db.verts[i].pos.y
+        assert da.verts[i].normal.x == db.verts[i].normal.x
+        assert da.verts[i].normal.y == db.verts[i].normal.y
+        i = i + 1u64
+    }
+}
