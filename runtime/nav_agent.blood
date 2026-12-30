@@ -271,6 +271,16 @@ pub fn nav_is_finished(nw: NavWorld, id: u64) -> bool {
 
 pub const NAVC_AVOID_RADIUS: f32 = 1.5f32
 pub const NAVC_AVOID_STRENGTH: f32 = 2.0f32
+/// Waypoint capture radius (round 79 documented finding): an agent within this
+/// distance of the current waypoint snaps to it, which makes the stepper CUT THE
+/// INSIDE CORNER of L-turns whose corner cell is blocked - captured live at tick
+/// 21 of the R79 property fuzz (agent deep inside blocked cell (4,8) while
+/// waypoints ran (5,9)->(5,8)). The behavior is inherent to radius capture and
+/// reproduces even on repulsion-free steps; the R79 property suite works around
+/// it with an inside-corner oracle plus a bounded target-repair loop. A kernel
+/// fix (corner-aware capture, or blocking capture while the corner cell is solid)
+/// would change nav-demo path pins, so it stays a follow-up candidate requiring
+/// its own verified round rather than a silent tweak.
 pub const NAV_WAYPOINT_CAPTURE: f32 = 0.4f32
 pub const NAV_TARGET_EPS: f32 = 0.05f32
 
@@ -464,6 +474,15 @@ pub fn nav_set_target_area(mut nw: NavWorld, id: u64, tx: u64, ty: u64, area: u6
 }
 
 /// RVO-lite avoiding step: steer toward the current waypoint while being
+/// CONTRACT NOTE (round 79 documented finding): under ACTIVE repulsion the
+/// avoiding stepper has NO wall guarantee - agent-on-agent edge-slide pinning can
+/// sink points >=0.05 cells into blocked cells even at strengths as low as 0.3
+/// (measured across strength/radius/density families), which is why the consumer
+/// demo zeroes avoid_radius for its containment world and the R79 property suite
+/// splits containment (repulsion-free, obstacles on) and event (active repulsion,
+/// obstacles off) lanes. Setting avoid_radius > 0 in a world with solid statics
+/// trades containment for separation by design, not by defect.
+///
 /// repelled by other agents within avoid_radius (linear falloff, symmetric
 /// snapshot so results never depend on update order). Waypoint capture snaps
 /// the cursor forward; once the path is exhausted the agent steers straight at
