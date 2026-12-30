@@ -569,13 +569,21 @@ test "prop: statesync ingest refuses malformed, stale, duplicate and shrinking v
     assert sss_arrive(mut c, 102u64, v3).is_none()
     let ve = Vec.new<u64>()
     assert sss_arrive(mut c, 103u64, ve).is_none()
-    // Stale and duplicate ticks refuse.
-    assert sss_arrive(mut c, 10u64, world_state_vec(w0)).is_none()
-    assert sss_arrive(mut c, 15u64, world_state_vec(w0)).is_none()
+    // Stale and duplicate ticks refuse. R72: each producer below carries a vec
+    // whose lane 11 equals the delivered tick argument, so the stale/dup guard
+    // stays the cause of the refusal (a mismatched tick/lane-11 pair now has
+    // its own gate, pinned by the mismatch test below).
+    let wst = nsp_world()
+    wst.tick = 10u64
+    assert sss_arrive(mut c, 10u64, world_state_vec(wst)).is_none()
+    let wdp = nsp_world()
+    wdp.tick = 15u64
+    assert sss_arrive(mut c, 15u64, world_state_vec(wdp)).is_none()
     // An ent_n shrink refuses as the authority-reset signal.
     let wne = new_world()
     add_ground(mut wne, 250.0f32)
     spawn_player(mut wne, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    wne.tick = 104u64
     let vsh = world_state_vec(wne)
     assert sss_arrive(mut c, 104u64, vsh).is_none()
     // Zero-mutation matrix: resident set, length and latest all untouched.
@@ -627,4 +635,96 @@ test "prop: statesync snap-to-authority heals divergent buffers element-wise and
     let (pd, md) = nsp_heal_run(20261230u64)
     assert mc == md
     assert nsp_world_raw_eq(pc, pd)
+}
+
+/// One seeded mismatched-delivery pass (R72 self-consistency gate): consistent
+/// deliveries build the resident window, then each seed injects TWO mismatched
+/// producers - the tick argument ahead of the vec's lane 11, and the vec's lane
+/// 11 ahead of the tick argument - both forward past the newest accepted tick so
+/// ONLY the tick/lane-11 gate can refuse them. Every mismatched delivery must
+/// refuse with the resident set element-wise untouched (probe-before/probe-after
+/// invariance matrix); the consistent control delivery must still accept and grow
+/// the window. Returns (refusals, accepts).
+fn nsp_mismatch_run(seed: u64) -> (u64, u64) {
+    let w0 = nsp_world()
+    w0.tick = 0u64
+    let interval = 2u64 + seed % 5u64
+    let delay = seed % 10u64
+    let c = sss_make(w0.clone(), interval, delay)
+    let sh_t = Vec.new<u64>()
+    let sh_v = Vec.new<Vec<u64>>()
+    sh_t.push(0u64)
+    sh_v.push(world_state_vec(w0))
+    let refusals = 0u64
+    let accepts = 0u64
+    let tk = interval
+    let j = 0u64
+    while j < 3u64 {
+        // Consistent delivery: the snapshot's own tick names its lane 11.
+        let sw = nsp_world()
+        sw.tick = tk
+        let vv = world_state_vec(sw)
+        assert sss_arrive(mut c, tk, vv.clone()).is_some()
+        sh_t.push(tk)
+        sh_v.push(vv)
+        accepts = accepts + 1u64
+        tk = tk + interval
+        j = j + 1u64
+    }
+    nsp_resident_agree(c, sh_t, sh_v)
+    // Element-wise invariance matrix: probe the full resident set BEFORE.
+    let base_probe = nsp_probe(c, sh_t)
+    let len_before = sss_buf_len(c)
+    let latest_before = sss_latest(c)
+    // Mismatch A: the tick argument runs ahead of the vec's lane 11.
+    let wm = nsp_world()
+    wm.tick = tk
+    let vm = world_state_vec(wm)
+    assert sss_arrive(mut c, tk + 3u64, vm.clone()).is_none()
+    refusals = refusals + 1u64
+    // Mismatch B: the vec's lane 11 runs ahead of the tick argument (well-formed
+    // vec - the strict matrix passes it; only the gate refuses).
+    let vm2 = vm.clone()
+    vm2[11] = tk + 7u64
+    assert sss_arrive(mut c, tk + 5u64, vm2).is_none()
+    refusals = refusals + 1u64
+    // Zero-mutation matrix: resident set, length and latest all untouched.
+    assert sss_buf_len(c) == len_before
+    assert sss_latest(c) == latest_before
+    let pa = nsp_probe(c, sh_t)
+    let i = 0u64
+    while i < base_probe.len() {
+        let ib = base_probe[i].clone()
+        let ia = pa[i].clone()
+        if ib.is_none() {
+            assert ia.is_none()
+        } else {
+            assert ia.is_some()
+            assert nsp_world_raw_eq(ib.unwrap_or(new_world()), ia.unwrap_or(new_world()))
+        }
+        i = i + 1u64
+    }
+    // Control: a consistent delivery at the next cadence still accepts.
+    let wc = nsp_world()
+    wc.tick = tk + interval
+    let vc = world_state_vec(wc)
+    assert sss_arrive(mut c, tk + interval, vc.clone()).is_some()
+    accepts = accepts + 1u64
+    assert sss_buf_len(c) == len_before + 1u64
+    assert sss_latest(c) == tk + interval
+    return (refusals, accepts)
+}
+
+test "prop: statesync ingest refuses mismatched tick-field vs lane-11 producers without mutation" {
+    // Per seed: two mismatched deliveries (tick argument ahead of lane 11, and
+    // lane 11 ahead of the tick argument) each refuse with the resident set
+    // element-wise untouched, while the consistent control delivery still
+    // accepts - the R72 self-consistency gate over seeded producers. Counts are
+    // non-vacuous by construction: 2 refusals + 4 accepts per seed.
+    let (r1, a1) = nsp_mismatch_run(11u64)
+    assert r1 == 2u64 && a1 == 4u64
+    let (r2, a2) = nsp_mismatch_run(4242u64)
+    assert r2 == 2u64 && a2 == 4u64
+    let (r3, a3) = nsp_mismatch_run(999983u64)
+    assert r3 == 2u64 && a3 == 4u64
 }

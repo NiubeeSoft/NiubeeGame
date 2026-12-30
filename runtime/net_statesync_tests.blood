@@ -34,16 +34,24 @@ test "net statesync: construction and ingest refusals" {
     assert sss_new(w.clone(), 5u64, SS_BUF_MAX * 5u64).is_none()
     assert sss_new(w.clone(), 5u64, 10u64).is_some()
     let c = sss_make(w, 5u64, 5u64)
-    // Stale and duplicate ticks refuse.
-    assert sss_arrive(mut c, 0u64, world_state_vec(sss_fx_world())).is_none()
-    assert sss_arrive(mut c, 5u64, world_state_vec(sss_fx_world())).is_some()
-    assert sss_arrive(mut c, 5u64, world_state_vec(sss_fx_world())).is_none()
+    // Stale and duplicate ticks refuse. R72: every producer below carries a
+    // vec whose lane 11 equals the delivered tick argument, so each refusal's
+    // intended cause (stale / dup / malformed / shrink) stays the one firing -
+    // a mismatched tick/lane-11 pair now refuses on its own gate.
+    let ws = sss_fx_world()
+    ws.tick = 0u64
+    assert sss_arrive(mut c, 0u64, world_state_vec(ws)).is_none()
+    let wa = sss_fx_world()
+    wa.tick = 5u64
+    assert sss_arrive(mut c, 5u64, world_state_vec(wa.clone())).is_some()
+    assert sss_arrive(mut c, 5u64, world_state_vec(wa.clone())).is_none()
     // Malformed vectors refuse (strict matrix passthrough).
     let short = Vec.new<u64>()
     assert sss_arrive(mut c, 10u64, short).is_none()
     // An ent_n shrink is the authority-reset signal and refuses.
-    let shrunken = world_state_vec(sss_fx_world())
+    let shrunken = world_state_vec(wa.clone())
     shrunken[13] = 0u64
+    shrunken[11] = 15u64
     assert sss_arrive(mut c, 15u64, shrunken).is_none()
     assert sss_buf_len(c) == 2u64
 }
@@ -195,4 +203,32 @@ fn sss_run() -> u64 {
 
 test "net statesync: double-run identity over a lossy ingest script" {
     assert sss_run() == sss_run()
+}
+
+test "net statesync: mismatched tick field vs lane 11 refuses without mutation" {
+    let w = sss_fx_world()
+    w.tick = 0u64
+    let c = sss_make(w.clone(), 5u64, 5u64)
+    // Accept one consistent snapshot first (tick argument == the vec's lane 11).
+    let w5 = w.clone()
+    w5.tick = 5u64
+    let v5 = world_state_vec(w5)
+    assert sss_arrive(mut c, 5u64, v5.clone()).is_some()
+    let len_before = sss_buf_len(c)
+    let latest_before = sss_latest(c)
+    // Mismatch high: the tick argument runs ahead of the vec's lane 11 -
+    // forward past the newest, so only the self-consistency gate can refuse.
+    assert sss_arrive(mut c, 9u64, v5.clone()).is_none()
+    // Mismatch low: the vec's lane 11 runs ahead of the tick argument.
+    let v_late = v5.clone()
+    v_late[11] = 20u64
+    assert sss_arrive(mut c, 10u64, v_late).is_none()
+    // Zero-mutation: length, latest and the resident decode all untouched.
+    assert sss_buf_len(c) == len_before
+    assert sss_latest(c) == latest_before
+    let at = sss_world_at(c, 5u64)
+    if at.is_none() { assert false }
+    let expect = world_from_state_vec(v5)
+    if expect.is_none() { assert false }
+    assert world_fingerprint(at.unwrap_or(new_world())) == world_fingerprint(expect.unwrap_or(new_world()))
 }

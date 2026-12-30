@@ -1,0 +1,141 @@
+namespace postfx.demo
+
+// Headless post-FX chain showcase demo (campaign 4 round 72, rendering-depth
+// arc; gap re-survey 9 item 1: "post-FX chain over framebuffer is the cheaper
+// alternative (~100 lines)"): the visible end-to-end proof of
+// runtime/post_fx.blood - one small procedural scene rendered into a software
+// Framebuffer with plain rect fills, pushed through the documented fixed-order
+// chain (grayscale -> invert -> vignette), with in-binary pins following the
+// shadow-demo/quat-demo precedent: the binary prints greppable stage flags
+// and the shell contract checks them plus native/wasip1 byte-identity. No
+// clock, no host services beyond Stdio - every frame is a pure function of
+// its inputs, so the whole pipeline runs identically under wasip1.
+//
+// Scene: a 32x24 frame cleared to (10,12,18) with two patches - a colored
+// patch (200,100,50) at (4,4) 8x6 and a near-white patch (240,240,240) at
+// (20,4) 8x6. Chain parameters: grayscale strength 1.0, invert threshold
+// 0.5, vignette radius 0.6 / softness 0.4 / strength 1.0. Pins (all
+// hand-computed from the kernel's documented formulas, checked ELEMENT-WISE
+// against hardcoded expected bytes - never a folded hash):
+//   (a) the colored patch pixel (6,5): grayscale blends it to Rec.601 gray
+//       124.2 => (124,124,124); invert leaves it (luma 0.486 < 0.5); the
+//       vignette core keeps it (t < 0) => expected (124,124,124);
+//   (b) the near-white patch pixel (22,5): grayscale keeps (240,240,240)
+//       (gray 240.0 truncates to 240); invert flips it (luma 0.941 >= 0.5)
+//       => expected (15,15,15); the vignette core keeps it;
+//   (c) the corner (0,0): after grayscale+invert it is (12,12,12) (the
+//       un-vignetted counterpart); the vignette collapses it to (0,0,0)
+//       because d/max_r hits exactly 1.0 at the corner => smoothstep 1 =>
+//       shade 0 - STRICTLY DARKER element-wise than its counterpart;
+//   (d) double-run identity: the entire pipeline runs twice and every output
+//       buffer compares element-wise.
+
+/// Framebuffer size.
+const PD_W: u64 = 32u64
+const PD_H: u64 = 24u64
+
+/// Chain stage parameters (documented fixed order: grayscale -> invert -> vignette).
+const PD_GRAY_S: f32 = 1.0f32
+const PD_INV_T: f32 = 0.5f32
+const PD_VIG_R: f32 = 0.6f32
+const PD_VIG_SOFT: f32 = 0.4f32
+const PD_VIG_STR: f32 = 1.0f32
+
+/// Pin coordinates and hand-computed expected bytes.
+const PD_AX: u64 = 6u64
+const PD_AY: u64 = 5u64
+const PD_GRAY_EXP: u8 = 124u8
+const PD_BX: u64 = 22u64
+const PD_BY: u64 = 5u64
+const PD_INV_EXP: u8 = 15u8
+
+/// Write a string to stdout (the per-package say precedent).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// One full pipeline run's outputs: the scene itself, the un-vignetted
+/// counterpart (grayscale + invert only, the corner pin's reference) and the
+/// fully chained frame.
+struct PdRun {
+    fb_scene: niubee.runtime.Framebuffer
+    fb_pre_vig: niubee.runtime.Framebuffer
+    fb_post: niubee.runtime.Framebuffer
+    touched: u64
+    n_pre_gray: u64
+    n_pre_inv: u64
+}
+
+/// The procedural scene: background clear + colored patch + near-white patch.
+/// Plain rect fills only - no font/text dependency, no Fs artifacts.
+fn pd_scene() -> niubee.runtime.Framebuffer {
+    let fb = niubee.runtime.fb_new(PD_W, PD_H)
+    niubee.runtime.fb_clear(mut fb, 10u8, 12u8, 18u8)
+    niubee.runtime.fb_fill_rect(mut fb, 4u64, 4u64, 8u64, 6u64, 200u8, 100u8, 50u8)
+    niubee.runtime.fb_fill_rect(mut fb, 20u64, 4u64, 8u64, 6u64, 240u8, 240u8, 240u8)
+    return fb
+}
+
+/// One full deterministic pipeline run: scene -> un-vignetted counterpart
+/// (grayscale + invert) and the fixed-order chain on a fresh copy. Pure
+/// function - no state, no clock - so calling it twice is the double-run
+/// identity probe.
+fn pd_run() -> PdRun {
+    let scene = pd_scene()
+    let pre = pd_scene()
+    let n_pre_gray = niubee.runtime.postfx_grayscale(mut pre, PD_GRAY_S)
+    let n_pre_inv = niubee.runtime.postfx_invert(mut pre, PD_INV_T)
+    let post = pd_scene()
+    let touched = niubee.runtime.postfx_chain(mut post, PD_GRAY_S, PD_INV_T, PD_VIG_R, PD_VIG_SOFT, PD_VIG_STR)
+    // The counterpart's stage counts are part of the pipeline record (the
+    // corner pin compares against this exact intermediate).
+    return PdRun { fb_scene: scene, fb_pre_vig: pre, fb_post: post, touched: touched, n_pre_gray: n_pre_gray, n_pre_inv: n_pre_inv }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let r = pd_run()
+    // Pin (a): the colored-patch pixel lands on the hand-computed gray bytes.
+    let ia = (PD_AY * PD_W + PD_AX) * 4u64
+    let gray_ok = r.fb_post.px[ia] == PD_GRAY_EXP && r.fb_post.px[ia + 1u64] == PD_GRAY_EXP && r.fb_post.px[ia + 2u64] == PD_GRAY_EXP
+    // Pin (b): the near-white patch pixel lands on the hand-computed inverted
+    // bytes (alpha untouched at 255 throughout).
+    let ib = (PD_BY * PD_W + PD_BX) * 4u64
+    let inv_ok = r.fb_post.px[ib] == PD_INV_EXP && r.fb_post.px[ib + 1u64] == PD_INV_EXP && r.fb_post.px[ib + 2u64] == PD_INV_EXP && r.fb_post.px[ib + 3u64] == 255u8
+    // Pin (c): the corner collapses to zero AND is strictly darker than its
+    // un-vignetted counterpart element-wise on RGB.
+    let vig_ok = r.fb_post.px[0u64] == 0u8 && r.fb_post.px[1u64] == 0u8 && r.fb_post.px[2u64] == 0u8
+    let c = 0u64
+    while c < 3u64 {
+        if r.fb_post.px[c] >= r.fb_pre_vig.px[c] { vig_ok = false }
+        c = c + 1u64
+    }
+    // Pin (d): double-run identity - rerun everything, compare element-wise
+    // over BOTH buffers (never a folded hash) plus the touched count.
+    let r2 = pd_run()
+    let dual = r.touched == r2.touched && r.n_pre_gray == r2.n_pre_gray && r.n_pre_inv == r2.n_pre_inv
+    let total = PD_W * PD_H * 4u64
+    let i = 0u64
+    while dual && i < total {
+        if r.fb_scene.px[i] != r2.fb_scene.px[i] || r.fb_post.px[i] != r2.fb_post.px[i] || r.fb_pre_vig.px[i] != r2.fb_pre_vig.px[i] { dual = false }
+        i = i + 1u64
+    }
+    // Stage flags (gated by the shell contract); values printed for humans.
+    let touched = r.touched
+    let pre0 = r.fb_pre_vig.px[0u64]
+    let dual_str = if dual { "true" } else { "false" }
+    let gray_flag = if gray_ok { 1u64 } else { 0u64 }
+    let inv_flag = if inv_ok { 1u64 } else { 0u64 }
+    let vig_flag = if vig_ok { 1u64 } else { 0u64 }
+    let n_pre_gray = r.n_pre_gray
+    let n_pre_inv = r.n_pre_inv
+    say("[postfxdemo] graypix=(${PD_AX},${PD_AY}) invpix=(${PD_BX},${PD_BY}) vigpix=(0,0) pre=${pre0} pregay=${n_pre_gray} pinv=${n_pre_inv} touched=${touched}\n")?
+    say("[postfxdemo] gray=${gray_flag} invert=${inv_flag} vig=${vig_flag} dual=${dual_str}\n")?
+    let good = gray_ok && inv_ok && vig_ok && dual
+    if !good {
+        say("[postfxdemo] FAIL checks\n")?
+        return 1u8
+    }
+    say("[postfxdemo] checks green\n")?
+    return 0u8
+}

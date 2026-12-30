@@ -1,0 +1,750 @@
+namespace niubee.runtime
+
+// Property-based tests for the UI interaction state machine (campaign-4
+// round 72, closing the R70/R71 coverage-map candidate "the UI-layer state
+// machines"), following the R64/R70/R71 impl-fuzz precedent: seeded
+// deterministic iteration over the engine xorshift RNG (rng_below for
+// seed-derived integers, rng_f32 for float scaling), element-wise assertions
+// (never folded hashes for equality), fail-closed loud asserts and
+// non-vacuity guards.
+//
+// Surface under test: runtime/ui_state.blood (the UiState kernel). UiState is
+// pure data and every transition is a deterministic function over
+// (UiWorld, UiState) - no event queues, no closures, no live loop - so the
+// whole interaction model is queryable headless (the ui_state_tests
+// precedent). Suites:
+//   - pointer-move transition algebra: over seeded point streams on a seeded
+//     disjoint-cell tree, the (entered, left) pair and the post-move hovered
+//     id match an independent hit-target oracle element-wise; repeating a
+//     point is a (0, 0) no-op with the full UiState element-wise unchanged
+//     (zero-mutation invariance matrix);
+//   - focus cycle: focus_next cycles the eligible set (visible && enabled,
+//     insertion order) with wrap, focus_prev is its exact mirror, their
+//     composition is the identity, and the explicit-focus refusal matrix
+//     (unknown / invisible / disabled ids) refuses with zero state change;
+//   - scope confinement: with the panel scoped, advances stay inside the
+//     fixture-known subtree (element-wise membership), an outside focus is
+//     pulled back in, TAB/SHIFT_TAB mirror next/prev, page keys move ONLY
+//     the focused control's scroll lane by +/- UISCROLL_PAGE_STEP clamped at
+//     zero (element-wise scroll-vector comparison) and unknown keys refuse
+//     with state AND scrolls element-wise untouched;
+//   - press/release/click-focus and tooltip dwell: press lands the hit-chain
+//     head (oracle) or clears on a miss, release clears pressed+sb_grab,
+//     click-focus lands the route-click head or leaves focus untouched, and
+//     the tooltip dwell shadow predicts every tick exactly (cumulative dwell
+//     crossing UI_TIP_DELAY on a tipped control, reset on hover change);
+//   - double-run identity of every scenario.
+//
+// Fixture note: all controls use the default STOP mouse filter (pass-filter
+// hit/route divergence stays covered by the example-based suites); the tree
+// is built from disjoint cells so the hit-target oracle ("the unique eligible
+// child containing the point, else the root, else 0") is independent of the
+// kernel's DFS-rank sorting.
+//
+// Observation: uist_focus_next's WRAP path (second scan loop) does not set
+// focus_kb, while its forward path and every uist_focus_prev success do -
+// this suite deliberately does not pin focus_kb on wrap steps (flagged to
+// the lead as a possible kernel asymmetry, not asserted either way).
+
+/// Field-wise UiState equality (all ten lanes): the element-wise primitive
+/// for invariance matrices and double-run identity. tip_dwell compares with
+/// == : both sides accumulate the identical dt sequence in the identical
+/// order, so the f32 results are bit-identical.
+fn usp_state_eq(a: UiState, b: UiState) -> bool {
+    if a.hovered != b.hovered { return false }
+    if a.focused != b.focused { return false }
+    if a.scope != b.scope { return false }
+    if a.focus_kb != b.focus_kb { return false }
+    if a.focus_vis != b.focus_vis { return false }
+    if a.pressed != b.pressed { return false }
+    if a.sb_grab != b.sb_grab { return false }
+    if a.tip_last != b.tip_last { return false }
+    if a.tip_dwell != b.tip_dwell { return false }
+    if a.tip_shown != b.tip_shown { return false }
+    return true
+}
+
+/// Seeded fixture tree: root(1) full-viewport, panel(2) at [10,150)x[10,110),
+/// panel children in a disjoint 3x2 grid of 40x40 cells (ids 3..), root
+/// children in disjoint cells right of the panel (ids 9..). Forced structure
+/// keeps every suite non-vacuous: id 3 always visible+enabled+tipped
+/// ("Alpha"), id 5 always invisible (hit-exclusion + refusal probe), id 9
+/// always disabled (refusal probe), id 10 always visible+enabled+tipped
+/// ("Beta"); the remaining children carry seeded visibility (rng draw 0 ->
+/// invisible, 1 -> disabled, else enabled).
+fn usp_tree(seed: u64) -> UiWorld {
+    let w = ui_world_new(240.0f32, 180.0f32)
+    assert ui_add(mut w, 1u64, UI_NO_PARENT, ui_anchor_full(), ui_off_zero())
+    let ba = UiAnchor { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 0.0f32 }
+    let po = UiOffsets { left: 10.0f32, top: 10.0f32, right: 150.0f32, bottom: 110.0f32 }
+    assert ui_add_typed(mut w, 2u64, 1i64, ba, po, "Panel")
+    let npanel = 3u64 + seed % 4u64
+    let nroot = 2u64 + seed % 2u64
+    let i = 0u64
+    while i < npanel {
+        let col = i % 3u64
+        let row = i / 3u64
+        let co = UiOffsets { left: 20.0f32 + col.to_f32() * 45.0f32, top: 20.0f32 + row.to_f32() * 45.0f32, right: 60.0f32 + col.to_f32() * 45.0f32, bottom: 60.0f32 + row.to_f32() * 45.0f32 }
+        assert ui_add_typed(mut w, 3u64 + i, 2i64, ba, co, "Button")
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < nroot {
+        let ro = UiOffsets { left: 160.0f32, top: 20.0f32 + j.to_f32() * 50.0f32, right: 200.0f32, bottom: 60.0f32 + j.to_f32() * 50.0f32 }
+        assert ui_add_typed(mut w, 9u64 + j, 1i64, ba, ro, "Button")
+        j = j + 1u64
+    }
+    ui_layout(mut w)
+    // Forced anchors: id 3 visible+enabled (tooltip target), id 5 invisible
+    // (hit exclusion + focus refusal), id 9 disabled (focus refusal), id 10
+    // visible+enabled (second tooltip target); the rest seeded.
+    let cur = rng_new(seed * 40503u64 + 72u64)
+    let k = 0u64
+    while k < w.controls.len() {
+        let id = w.controls[k].id
+        if id == 5u64 {
+            w.controls[k].visible = false
+        } else if id == 9u64 {
+            w.controls[k].disabled = true
+        } else if id != 3u64 && id != 10u64 && id >= 3u64 {
+            let (v, c1) = rng_below(cur, 10u64)
+            cur = c1
+            if v == 0u64 {
+                w.controls[k].visible = false
+            } else if v == 1u64 {
+                w.controls[k].disabled = true
+            }
+        }
+        k = k + 1u64
+    }
+    ui_set_tooltip(mut w, 3u64, "Alpha".clone())
+    ui_set_tooltip(mut w, 10u64, "Beta".clone())
+    return w
+}
+
+/// Independent hit-target oracle for the disjoint-cell fixture: walking in
+/// REVERSE insertion order (which equals depth-descending order for this
+/// tree - panel children and root cells are added after their parents and
+/// never overlap each other), the first eligible control (visible &&
+/// !disabled, STOP filter) containing the point wins; 0 when nothing does.
+/// Children never overlap (panel cells x < 150, root cells x >= 160), so the
+/// kernel's DFS-rank sorting cannot change the head.
+fn usp_target(w: UiWorld, px: f32, py: f32) -> u64 {
+    let k = w.controls.len()
+    while k > 0u64 {
+        let idx = k - 1u64
+        let c = w.controls[idx]
+        if c.visible && !c.disabled && c.mouse_filter == 0u64
+            && px >= c.rect.x && px < c.rect.x + c.rect.w
+            && py >= c.rect.y && py < c.rect.y + c.rect.h {
+            return c.id
+        }
+        k = idx
+    }
+    return 0u64
+}
+
+/// Eligible-focus oracle: ids in insertion order that are visible and
+/// enabled (the documented uist_eligible rule without the scope clause).
+fn usp_eligible(w: UiWorld) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < w.controls.len() {
+        let c = w.controls[i]
+        if c.visible && !c.disabled { out.push(c.id) }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Position of an id inside the eligible list (fail-closed: the id must be
+/// present - every focus op in the suites lands on eligible controls).
+fn usp_pos_of(elig: Vec<u64>, id: u64) -> u64 {
+    let i = 0u64
+    while i < elig.len() {
+        if elig[i] == id { return i }
+        i = i + 1u64
+    }
+    assert false
+    return 0u64
+}
+
+/// Fixture-known panel-subtree membership: the panel itself (id 2) and the
+/// panel-child id block [3, 3 + npanel). Independent of any parent walk.
+fn usp_in_panel(id: u64, npanel: u64) -> bool {
+    return id == 2u64 || (id >= 3u64 && id < 3u64 + npanel)
+}
+
+/// Whether the control carries tooltip text (fixture lookup by id).
+fn usp_has_tip(w: UiWorld, id: u64) -> bool {
+    let i = 0u64
+    while i < w.controls.len() {
+        if w.controls[i].id == id {
+            return i < w.tips.len() && w.tips[i] != ""
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// One seeded pointer-move pass: fixed probes (enter from nowhere onto the
+/// tipped child, leave to nothing outside the viewport, re-enter) plus forty
+/// seeded points spanning slightly beyond the viewport edges. Every move is
+/// checked element-wise against the oracle: the (entered, left) pair follows
+/// the transition algebra exactly and hovered becomes the oracle target; each
+/// move is immediately repeated to pin the (0, 0) no-op with the full UiState
+/// element-wise unchanged. Returns (final state, observations):
+/// [enters, leaves, noop_moves, miss_moves].
+fn usp_pointer_run(seed: u64) -> (UiState, Vec<u64>) {
+    let w = usp_tree(seed)
+    let st = uist_new()
+    let enters = 0u64
+    let leaves = 0u64
+    let noops = 0u64
+    let misses = 0u64
+    // Fixed probes: enter from nowhere, leave to nothing, enter again.
+    let probes = 3u64
+    let p = 0u64
+    while p < probes {
+        let (px, py) = if p == 1u64 { (250.0f32, 100.0f32) } else { (30.0f32, 30.0f32) }
+        let prev = st.hovered
+        let (e, l) = uist_pointer_move(w, mut st, px, py)
+        let want = usp_target(w, px, py)
+        assert st.hovered == want
+        if want != 0u64 && want != prev {
+            assert e == want && l == prev
+            enters = enters + 1u64
+        } else if want == 0u64 && prev != 0u64 {
+            assert e == 0u64 && l == prev
+            leaves = leaves + 1u64
+        } else {
+            assert e == 0u64 && l == 0u64
+            noops = noops + 1u64
+        }
+        if want == 0u64 { misses = misses + 1u64 }
+        // Idempotence: the same point again is a (0, 0) no-op with the whole
+        // state element-wise unchanged.
+        let snap = st
+        let (e2, l2) = uist_pointer_move(w, mut st, px, py)
+        assert e2 == 0u64 && l2 == 0u64
+        assert usp_state_eq(snap, st)
+        noops = noops + 1u64
+        p = p + 1u64
+    }
+    // Seeded stream.
+    let cur = rng_new(seed * 2654435761u64 + 720720u64)
+    let n = 0u64
+    while n < 40u64 {
+        let (fx, s1) = rng_f32(cur)
+        let (fy, s2) = rng_f32(s1)
+        cur = s2
+        // Span slightly beyond the viewport edges so misses occur.
+        let px = -10.0f32 + fx * 260.0f32
+        let py = -10.0f32 + fy * 200.0f32
+        let prev = st.hovered
+        let (e, l) = uist_pointer_move(w, mut st, px, py)
+        let want = usp_target(w, px, py)
+        assert st.hovered == want
+        if want != 0u64 && want != prev {
+            assert e == want && l == prev
+            enters = enters + 1u64
+        } else if want == 0u64 && prev != 0u64 {
+            assert e == 0u64 && l == prev
+            leaves = leaves + 1u64
+        } else {
+            assert e == 0u64 && l == 0u64
+            noops = noops + 1u64
+        }
+        if want == 0u64 { misses = misses + 1u64 }
+        n = n + 1u64
+    }
+    let obs = Vec.new<u64>()
+    obs.push(enters)
+    obs.push(leaves)
+    obs.push(noops)
+    obs.push(misses)
+    return (st, obs)
+}
+
+/// One seeded focus-cycle pass: two full cycles of focus_next over the
+/// eligible set (shadow-predicted element-wise, wrap included), the exact
+/// focus_prev mirror with the next-then-prev composition identity on every
+/// eligible control, and the explicit-focus refusal matrix (unknown id,
+/// invisible child, disabled child) with the full UiState element-wise
+/// unchanged around each refusal. focus_kb is pinned true on forward and
+/// backward keyboard successes and false after explicit focus - EXCEPT on
+/// focus_next wrap steps, where the kernel's second scan loop leaves
+/// focus_kb untouched (asymmetry flagged to the lead, not asserted).
+/// Returns (final state, observations): [advances, wraps, refusals].
+fn usp_focus_run(seed: u64) -> (UiState, Vec<u64>) {
+    let w = usp_tree(seed)
+    let st = uist_new()
+    let elig = usp_eligible(w)
+    // Non-vacuity of the fixture: at least three eligible controls (root,
+    // panel and the forced-visible id 3), at least one invisible and one
+    // disabled control for the refusal matrix.
+    assert elig.len() >= 3u64
+    let inv = 0u64
+    let dis = 0u64
+    let k = 0u64
+    while k < w.controls.len() {
+        if !w.controls[k].visible { inv = inv + 1u64 }
+        if w.controls[k].disabled { dis = dis + 1u64 }
+        k = k + 1u64
+    }
+    assert inv >= 1u64 && dis >= 1u64
+    let K = elig.len()
+    let advances = 0u64
+    let wraps = 0u64
+    let refusals = 0u64
+    // Sentinel start: the first advance lands on the first eligible.
+    assert uist_focus_next(w, mut st)
+    assert st.focused == elig[0u64]
+    assert st.focus_kb
+    advances = advances + 1u64
+    // Two full cycles, shadow-predicted position by position.
+    let pos = 0u64
+    let c = 0u64
+    while c < 2u64 * K {
+        let want = elig[(pos + 1u64) % K]
+        let wrapped = pos + 1u64 >= K
+        assert uist_focus_next(w, mut st)
+        assert st.focused == want
+        if wrapped {
+            // The kernel's wrap path does not touch focus_kb: pin only that
+            // the advance succeeded and landed (asymmetry flagged, not
+            // asserted either way).
+            wraps = wraps + 1u64
+        } else {
+            assert st.focus_kb
+        }
+        pos = (pos + 1u64) % K
+        advances = advances + 1u64
+        c = c + 1u64
+    }
+    assert pos == 0u64
+    assert wraps >= 2u64
+    // focus_prev is the exact mirror, and next-then-prev restores the
+    // original position on every eligible control.
+    let q = 0u64
+    while q < K {
+        let cur_pos = usp_pos_of(elig, st.focused)
+        let steps = if q >= cur_pos { q - cur_pos } else { q + K - cur_pos }
+        let s = 0u64
+        while s < steps {
+            assert uist_focus_next(w, mut st)
+            s = s + 1u64
+        }
+        assert st.focused == elig[q]
+        let want_prev = elig[(q + K - 1u64) % K]
+        assert uist_focus_prev(w, mut st)
+        assert st.focused == want_prev
+        assert st.focus_kb
+        assert uist_focus_next(w, mut st)
+        assert st.focused == elig[q]
+        q = q + 1u64
+    }
+    // Explicit-focus refusal matrix: unknown, invisible and disabled ids all
+    // refuse with the FULL state element-wise unchanged.
+    let snap = st
+    assert !uist_focus(w, mut st, 77u64)
+    assert usp_state_eq(snap, st)
+    refusals = refusals + 1u64
+    let i2 = 0u64
+    while i2 < w.controls.len() {
+        if !w.controls[i2].visible { break }
+        i2 = i2 + 1u64
+    }
+    assert i2 < w.controls.len()
+    assert !uist_focus(w, mut st, w.controls[i2].id)
+    assert usp_state_eq(snap, st)
+    refusals = refusals + 1u64
+    let i3 = 0u64
+    while i3 < w.controls.len() {
+        if w.controls[i3].disabled { break }
+        i3 = i3 + 1u64
+    }
+    assert i3 < w.controls.len()
+    assert !uist_focus(w, mut st, w.controls[i3].id)
+    assert usp_state_eq(snap, st)
+    refusals = refusals + 1u64
+    // Explicit focus of an eligible control succeeds and clears focus_kb.
+    assert uist_focus(w, mut st, elig[1u64])
+    assert st.focused == elig[1u64]
+    assert !st.focus_kb
+    let obs = Vec.new<u64>()
+    obs.push(advances)
+    obs.push(wraps)
+    obs.push(refusals)
+    return (st, obs)
+}
+
+/// One seeded scope-confinement + key-nav pass: scope the panel, pin that
+/// every advance lands inside the fixture-known subtree (element-wise
+/// membership), pull an outside focus back in, restore global cycling on
+/// scope clear, mirror TAB/SHIFT_TAB onto next/prev, drive page keys on the
+/// focused control (ONLY its scroll lane moves, by +/- UISCROLL_PAGE_STEP,
+/// clamped at zero - element-wise scroll-vector comparison) and pin the
+/// unknown-key / no-focus refusals with state AND scrolls element-wise
+/// untouched. Returns (final state, final scrolls, observations):
+/// [scoped_advances, pullbacks, page_keys, clamps, refusals].
+fn usp_scope_run(seed: u64) -> (UiState, Vec<f32>, Vec<u64>) {
+    let w = usp_tree(seed)
+    let npanel = 3u64 + seed % 4u64
+    let st = uist_new()
+    uist_set_scope(mut st, 2u64)
+    let scoped_advances = 0u64
+    let pullbacks = 0u64
+    // Advance from the sentinel: lands inside the subtree; keep advancing
+    // until the scoped cycle closes back on the panel root.
+    assert uist_focus_next(w, mut st)
+    assert usp_in_panel(st.focused, npanel)
+    scoped_advances = scoped_advances + 1u64
+    let guard = 0u64
+    while st.focused != 2u64 || guard == 0u64 {
+        assert uist_focus_next(w, mut st)
+        assert usp_in_panel(st.focused, npanel)
+        scoped_advances = scoped_advances + 1u64
+        guard = guard + 1u64
+        if guard > 16u64 { assert false }
+    }
+    // Backward advance also stays inside.
+    assert uist_focus_prev(w, mut st)
+    assert usp_in_panel(st.focused, npanel)
+    scoped_advances = scoped_advances + 1u64
+    // An outside focus (an enabled root child) is pulled back into the scope
+    // on the next advance.
+    let outside = 0u64
+    let i = 0u64
+    while i < w.controls.len() {
+        let c = w.controls[i]
+        if c.id > 8u64 && c.visible && !c.disabled { outside = c.id; break }
+        i = i + 1u64
+    }
+    assert outside != 0u64
+    st.focused = outside
+    assert uist_focus_next(w, mut st)
+    assert usp_in_panel(st.focused, npanel)
+    pullbacks = pullbacks + 1u64
+    // Clearing the scope restores global cycling: the outside control becomes
+    // reachable again.
+    uist_set_scope(mut st, 0u64)
+    st.focused = 2u64
+    let el_all = usp_eligible(w)
+    let found_outside = false
+    let g2 = 0u64
+    while g2 <= el_all.len() {
+        assert uist_focus_next(w, mut st)
+        if st.focused == outside { found_outside = true; break }
+        g2 = g2 + 1u64
+    }
+    assert found_outside
+    // TAB/SHIFT_TAB mirror next/prev (delegated): from a known position,
+    // TAB lands where focus_next would and SHIFT_TAB where focus_prev would.
+    st.focused = 1u64
+    let p1 = usp_pos_of(el_all, 1u64)
+    assert uist_key_nav(mut w, mut st, UIK_TAB)
+    assert st.focused == el_all[(p1 + 1u64) % el_all.len()]
+    assert uist_key_nav(mut w, mut st, UIK_SHIFT_TAB)
+    assert st.focused == 1u64
+    // Page keys: focus the tipped child (id 3), drive PAGE_DOWN then PAGE_UP.
+    st.focused = 3u64
+    let fi = 0u64
+    while fi < w.controls.len() {
+        if w.controls[fi].id == 3u64 { break }
+        fi = fi + 1u64
+    }
+    assert fi < w.controls.len()
+    let before = w.scrolls.clone()
+    let page_keys = 0u64
+    let clamps = 0u64
+    let refusals = 0u64
+    assert uist_key_nav(mut w, mut st, UIK_PAGE_DOWN)
+    assert w.scrolls[fi] == before[fi] + UISCROLL_PAGE_STEP
+    page_keys = page_keys + 1u64
+    // Element-wise: ONLY the focused control's lane moved.
+    let z = 0u64
+    while z < w.scrolls.len() {
+        if z != fi { assert w.scrolls[z] == before[z] }
+        z = z + 1u64
+    }
+    // Clamp at zero: PAGE_UP past the floor never goes negative.
+    let u = 0u64
+    while u < 3u64 {
+        assert uist_key_nav(mut w, mut st, UIK_PAGE_UP)
+        u = u + 1u64
+    }
+    assert w.scrolls[fi] == 0.0f32
+    clamps = clamps + 1u64
+    let z2 = 0u64
+    while z2 < w.scrolls.len() {
+        if z2 != fi { assert w.scrolls[z2] == before[z2] }
+        z2 = z2 + 1u64
+    }
+    // Unknown key: refuses with state AND scrolls element-wise untouched.
+    let snap = st
+    let snap_scrolls = w.scrolls.clone()
+    assert !uist_key_nav(mut w, mut st, 77u64)
+    assert usp_state_eq(snap, st)
+    let z3 = 0u64
+    while z3 < w.scrolls.len() {
+        assert w.scrolls[z3] == snap_scrolls[z3]
+        z3 = z3 + 1u64
+    }
+    refusals = refusals + 1u64
+    // Page keys without any focus refuse (sentinel focus) with everything
+    // untouched.
+    let st_nf = uist_new()
+    let snap2 = st_nf
+    let snap_scrolls2 = w.scrolls.clone()
+    assert !uist_key_nav(mut w, mut st_nf, UIK_PAGE_UP)
+    assert usp_state_eq(snap2, st_nf)
+    let z4 = 0u64
+    while z4 < w.scrolls.len() {
+        assert w.scrolls[z4] == snap_scrolls2[z4]
+        z4 = z4 + 1u64
+    }
+    refusals = refusals + 1u64
+    let obs = Vec.new<u64>()
+    obs.push(scoped_advances)
+    obs.push(pullbacks)
+    obs.push(page_keys)
+    obs.push(clamps)
+    obs.push(refusals)
+    return (st, w.scrolls.clone(), obs)
+}
+
+/// One seeded press/release/click-focus/tooltip pass: a deterministic
+/// tooltip reveal+reset probe, then seeded press points (plus fixed miss
+/// probes) pinning the pressed lane to the oracle target or to zero-on-miss
+/// with the rest of the state element-wise unchanged; release clears pressed
+/// AND a manually-set sb_grab; click-focus lands the route head (oracle) or
+/// leaves focus untouched on a miss; a seeded dt stream runs the tooltip
+/// dwell shadow tick-for-tick (cumulative dwell crossing UI_TIP_DELAY on the
+/// tipped child, reset on hover change, inert on a miss). Returns
+/// (final state, observations): [press_hits, press_misses, releases,
+/// click_hits, click_misses, tip_reveals, tip_resets].
+fn usp_interact_run(seed: u64) -> (UiState, Vec<u64>) {
+    let w = usp_tree(seed)
+    let st = uist_new()
+    let press_hits = 0u64
+    let press_misses = 0u64
+    let releases = 0u64
+    let click_hits = 0u64
+    let click_misses = 0u64
+    let tip_reveals = 0u64
+    let tip_resets = 0u64
+    let (hx, hy) = (30.0f32, 30.0f32)
+    // Deterministic tooltip probe: a single 0.6s dwell crosses the delay at
+    // once on the tipped child, then a hover change resets dwell and hides.
+    uist_pointer_move(w, mut st, hx, hy)
+    assert st.hovered == 3u64
+    let r1 = uist_tooltip_tick(w, mut st, 0.6f32)
+    assert r1 == 3u64
+    assert st.tip_dwell == 0.6f32
+    tip_reveals = tip_reveals + 1u64
+    uist_pointer_move(w, mut st, 250.0f32, 100.0f32)
+    assert st.hovered == 0u64
+    let r2 = uist_tooltip_tick(w, mut st, 0.1f32)
+    assert r2 == 0u64
+    assert st.tip_dwell == 0.0f32 && st.tip_shown == 0u64
+    tip_resets = tip_resets + 1u64
+    // Press phase: fixed hit (tipped child centre), fixed miss (outside the
+    // viewport), then seeded points.
+    let snap0 = st
+    assert uist_press(mut w, mut st, hx, hy)
+    assert st.pressed == usp_target(w, hx, hy)
+    assert st.pressed == 3u64
+    press_hits = press_hits + 1u64
+    // The rest of the state is untouched by a press.
+    assert st.hovered == snap0.hovered && st.focused == snap0.focused
+    // Miss: clears a previously-set pressed lane.
+    assert !uist_press(mut w, mut st, 250.0f32, 100.0f32)
+    assert st.pressed == 0u64
+    press_misses = press_misses + 1u64
+    let cur = rng_new(seed * 962287u64 + 720720u64)
+    let n = 0u64
+    while n < 16u64 {
+        let (fx, s1) = rng_f32(cur)
+        let (fy, s2) = rng_f32(s1)
+        cur = s2
+        let px = -10.0f32 + fx * 260.0f32
+        let py = -10.0f32 + fy * 200.0f32
+        let want = usp_target(w, px, py)
+        let got = uist_press(mut w, mut st, px, py)
+        if want == 0u64 {
+            assert !got
+            assert st.pressed == 0u64
+            press_misses = press_misses + 1u64
+        } else {
+            assert got
+            assert st.pressed == want
+            press_hits = press_hits + 1u64
+        }
+        n = n + 1u64
+    }
+    // Release clears pressed AND sb_grab (manually set to prove the lane).
+    st.sb_grab = 5u64
+    uist_release(mut st)
+    assert st.pressed == 0u64 && st.sb_grab == 0u64
+    releases = releases + 1u64
+    // Click-focus phase: hit lands the route head (oracle), miss leaves the
+    // focus element-wise untouched.
+    assert uist_click_focus(w, mut st, hx, hy)
+    assert st.focused == usp_target(w, hx, hy)
+    assert !st.focus_kb
+    click_hits = click_hits + 1u64
+    let snapc = st
+    assert !uist_click_focus(w, mut st, 250.0f32, 250.0f32)
+    assert usp_state_eq(snapc, st)
+    click_misses = click_misses + 1u64
+    // Seeded dwell stream: hover the tipped child again and run the shadow
+    // tick-for-tick (the kernel state currently sits at tip_last 0 after the
+    // miss tick, so the first stream tick resets and starts accumulating).
+    uist_pointer_move(w, mut st, hx, hy)
+    assert st.hovered == 3u64
+    let dwell = 0.0f32
+    let shown = 0u64
+    let tip_last = 0u64
+    let t = 0u64
+    while t < 24u64 {
+        let (fd, s3) = rng_f32(cur)
+        cur = s3
+        let dt = fd * 0.4f32
+        // Shadow of the documented dwell algebra: reset on hover change,
+        // accumulate dt, reveal once the cumulative dwell crosses
+        // UI_TIP_DELAY on a tipped control.
+        let sd = dwell
+        let slast = tip_last
+        let sshown = shown
+        if st.hovered != slast {
+            slast = st.hovered
+            sd = 0.0f32
+            sshown = 0u64
+        }
+        if st.hovered != 0u64 {
+            sd = sd + dt
+            if sd >= UI_TIP_DELAY {
+                if usp_has_tip(w, st.hovered) { sshown = st.hovered }
+            }
+        }
+        let got = uist_tooltip_tick(w, mut st, dt)
+        assert got == sshown
+        assert st.tip_dwell == sd
+        assert st.tip_last == slast
+        assert st.tip_shown == sshown
+        dwell = sd
+        tip_last = slast
+        shown = sshown
+        if sshown != 0u64 { tip_reveals = tip_reveals + 1u64 }
+        t = t + 1u64
+    }
+    let obs = Vec.new<u64>()
+    obs.push(press_hits)
+    obs.push(press_misses)
+    obs.push(releases)
+    obs.push(click_hits)
+    obs.push(click_misses)
+    obs.push(tip_reveals)
+    obs.push(tip_resets)
+    return (st, obs)
+}
+
+test "prop: ui statemachine pointer moves report exact enter/leave pairs and repeat-idempotence" {
+    // Three seeds, each a full pointer stream (3 fixed probes + 40 seeded
+    // points); every move is asserted element-wise against the independent
+    // oracle and every move is repeated for the (0, 0) no-op invariance.
+    let (sa, oa) = usp_pointer_run(11u64)
+    let (sb, ob) = usp_pointer_run(11u64)
+    // Double-run identity: whole scenario twice, observations element-wise.
+    assert usp_state_eq(sa, sb)
+    assert oa.len() == ob.len()
+    let i = 0u64
+    while i < oa.len() {
+        assert oa[i] == ob[i]
+        i = i + 1u64
+    }
+    // Non-vacuity: enters, leaves, no-ops and misses all occurred (the fixed
+    // probes alone guarantee enters/leaves/misses/no-ops deterministically).
+    assert oa[0] >= 2u64 && oa[1] >= 1u64 && oa[2] >= 3u64 && oa[3] >= 1u64
+    let (ca, oc) = usp_pointer_run(4242u64)
+    assert oc[0] >= 2u64 && oc[1] >= 1u64 && oc[2] >= 3u64 && oc[3] >= 1u64
+    let (da, od) = usp_pointer_run(999983u64)
+    assert od[0] >= 2u64 && od[1] >= 1u64 && od[2] >= 3u64 && od[3] >= 1u64
+}
+
+test "prop: ui statemachine focus cycles wrap exactly, mirror backwards and refuse ineligible ids without mutation" {
+    // Three seeds, each two full eligible-set cycles plus the mirror and the
+    // refusal matrix; every advance is shadow-predicted element-wise.
+    let (sa, oa) = usp_focus_run(11u64)
+    let (sb, ob) = usp_focus_run(11u64)
+    assert usp_state_eq(sa, sb)
+    assert oa.len() == ob.len()
+    let i = 0u64
+    while i < oa.len() {
+        assert oa[i] == ob[i]
+        i = i + 1u64
+    }
+    // Non-vacuity: advances happened, wraps occurred (two full cycles over a
+    // set of at least three), and all three refusal classes fired.
+    assert oa[0] >= 7u64 && oa[1] >= 2u64 && oa[2] == 3u64
+    let (ca, oc) = usp_focus_run(4242u64)
+    assert oc[0] >= 7u64 && oc[1] >= 2u64 && oc[2] == 3u64
+    let (da, od) = usp_focus_run(999983u64)
+    assert od[0] >= 7u64 && od[1] >= 2u64 && od[2] == 3u64
+}
+
+test "prop: ui statemachine scope confines focus, key nav mirrors advances and page keys move only the focused scroll lane" {
+    // Three seeds, each a full scope pass: confined advances, pull-back,
+    // restored global cycling, TAB/SHIFT_TAB mirroring, page-key lanes and
+    // the unknown-key / no-focus refusal invariance matrices.
+    let (sa, sca, oa) = usp_scope_run(11u64)
+    let (sb, scb, ob) = usp_scope_run(11u64)
+    // Double-run identity: state AND the whole scroll vector element-wise.
+    assert usp_state_eq(sa, sb)
+    assert oa.len() == ob.len()
+    let i = 0u64
+    while i < oa.len() {
+        assert oa[i] == ob[i]
+        i = i + 1u64
+    }
+    assert sca.len() == scb.len()
+    let j = 0u64
+    while j < sca.len() {
+        assert sca[j] == scb[j]
+        j = j + 1u64
+    }
+    // Non-vacuity: confined advances, a pull-back, page keys, a zero-clamp
+    // and both refusal classes all occurred.
+    assert oa[0] >= 4u64 && oa[1] >= 1u64 && oa[2] >= 1u64 && oa[3] >= 1u64 && oa[4] >= 2u64
+    let (ca, cca, oc) = usp_scope_run(4242u64)
+    assert oc[0] >= 4u64 && oc[1] >= 1u64 && oc[2] >= 1u64 && oc[3] >= 1u64 && oc[4] >= 2u64
+    let (da, cda, od) = usp_scope_run(999983u64)
+    assert od[0] >= 4u64 && od[1] >= 1u64 && od[2] >= 1u64 && od[3] >= 1u64 && od[4] >= 2u64
+}
+
+test "prop: ui statemachine press/release/click-focus track the hit oracle and tooltip dwell reveals exactly on schedule" {
+    // Three seeds, each a full interaction pass; the tooltip shadow predicts
+    // every tick exactly (cumulative seeded dt crossing UI_TIP_DELAY), and
+    // every scenario is double-run identical.
+    let (sa, oa) = usp_interact_run(11u64)
+    let (sb, ob) = usp_interact_run(11u64)
+    assert usp_state_eq(sa, sb)
+    assert oa.len() == ob.len()
+    let i = 0u64
+    while i < oa.len() {
+        assert oa[i] == ob[i]
+        i = i + 1u64
+    }
+    // Non-vacuity: press hits AND misses, a release, click hits AND misses,
+    // a tooltip reveal and a hover-change reset all occurred (the fixed
+    // probes alone guarantee the tooltip counters deterministically).
+    assert oa[0] >= 1u64 && oa[1] >= 1u64 && oa[2] >= 1u64
+    assert oa[3] >= 1u64 && oa[4] >= 1u64 && oa[5] >= 1u64 && oa[6] >= 1u64
+    let (ca, oc) = usp_interact_run(4242u64)
+    assert oc[0] >= 1u64 && oc[1] >= 1u64 && oc[2] >= 1u64
+    assert oc[3] >= 1u64 && oc[4] >= 1u64 && oc[5] >= 1u64 && oc[6] >= 1u64
+    let (da, od) = usp_interact_run(999983u64)
+    assert od[0] >= 1u64 && od[1] >= 1u64 && od[2] >= 1u64
+    assert od[3] >= 1u64 && od[4] >= 1u64 && od[5] >= 1u64 && od[6] >= 1u64
+}

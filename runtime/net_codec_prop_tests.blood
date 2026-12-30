@@ -1,0 +1,962 @@
+namespace niubee.runtime
+
+// Property-based tests for the net codec surfaces (campaign-4 round 72,
+// closing the R70/R71 coverage-map candidate "codec edge cases beyond the
+// lockstep pack/unpack round-trip"), following the R64/R70/R71 impl-fuzz
+// precedent: seeded deterministic iteration over the engine xorshift RNG
+// (rng_below for seed-derived integers, rng_next low bits for masks, rng_f32
+// for float scaling), element-wise assertions (never folded hashes for
+// equality), fail-closed loud asserts and non-vacuity guards.
+//
+// Surfaces under test:
+//   runtime/net_codec.blood - net_input_pack / net_input_unpack, the four-bool
+//     platformer input word. Total by construction (mask-and-compare cannot
+//     fail), so its malformed surface is the exhaustive lane algebra plus
+//     high-bit ignoring, pinned per word instead of via an error path.
+//   runtime/net_state.blood - world_state_vec / world_from_state_vec /
+//     world_fingerprint, the milli-quantized state-vector envelope: seeded
+//     round-trip fidelity (exact on eighth-grid fixtures, within the derived
+//     milli tolerance on arbitrary f32 worlds), the strict malformed-refusal
+//     matrix with a zero-mutation invariance matrix, fingerprint stability,
+//     checksum composition and single-lane divergence localization.
+//
+// Envelope note: neither codec surface carries a magic or version field (the
+// input word is a bare u64, the state vector a bare u64 sequence), so the
+// wrong-magic/wrong-version refusal class collapses into the strict
+// length/count matrix below.
+//
+// Fixture classes: GRID lanes are multiples of 0.125 (exact in f32, exact
+// under milli quantization and de-quantization, so the round trip claims
+// element-wise IDENTITY); ARB lanes are arbitrary f32 in [-1000, 1000) (the
+// round trip claims the documented milli TOLERANCE, derived in ncp_tol).
+
+/// Float closeness (existing prop idiom): |a - b| <= eps.
+fn ncp_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0f32 { -d } else { d }
+    return ad <= e
+}
+
+/// Documented round-trip tolerance for arbitrary-f32 lanes, in world units:
+/// net_milli truncates fl(v*1000) (product rounding <= 0.063 milli at
+/// |v| <= 1000), the +1e7 offset addition rounds at half-ulp 0.5 milli (the
+/// sum lands in [2^23, 2^24) where the ulp is 1.0) and the truncation itself
+/// removes another < 1 milli; net_de_milli's division adds <= 0.00006 milli.
+/// Worst chain ~1.6 milli; 2.0e-3 world units covers it with margin. Grid-
+/// class fixtures claim exact identity instead (eps 0.0).
+fn ncp_tol() -> f32 { return 2.0e-3 }
+
+/// Element-wise agreement over exactly the lanes world_state_vec emits (the
+/// codec contract surface): float lanes compare within eps (0.0 pins
+/// bit-identity), flag and integer lanes exact. Fields the vector does not
+/// cover (carried, animation cursors, shared asset tables) are excluded by
+/// construction - the decode side keeps fresh-world defaults there. Count
+/// lanes are compared before the block loops, so the loops never read past
+/// the shorter world's arrays.
+fn ncp_covered_eq(a: World, b: World, e: f32) -> bool {
+    if !ncp_close(a.player.x, b.player.x, e) { return false }
+    if !ncp_close(a.player.y, b.player.y, e) { return false }
+    if !ncp_close(a.player.vx, b.player.vx, e) { return false }
+    if !ncp_close(a.player.vy, b.player.vy, e) { return false }
+    if !ncp_close(a.player.hw, b.player.hw, e) { return false }
+    if !ncp_close(a.player.hh, b.player.hh, e) { return false }
+    if !ncp_close(a.player.py, b.player.py, e) { return false }
+    if !ncp_close(a.respawn_x, b.respawn_x, e) { return false }
+    if !ncp_close(a.respawn_y, b.respawn_y, e) { return false }
+    if a.player.on_ground != b.player.on_ground { return false }
+    if a.player.cut != b.player.cut { return false }
+    if a.player.coyote != b.player.coyote { return false }
+    if a.player.jbuf != b.player.jbuf { return false }
+    if a.tick != b.tick { return false }
+    if a.collected != b.collected { return false }
+    if a.ent_n != b.ent_n { return false }
+    if a.plat_n != b.plat_n { return false }
+    let i = 0u64
+    while i < a.plat_n {
+        if !ncp_close(a.plats[i].x, b.plats[i].x, e) { return false }
+        if !ncp_close(a.plats[i].y, b.plats[i].y, e) { return false }
+        if !ncp_close(a.plats[i].w, b.plats[i].w, e) { return false }
+        if !ncp_close(a.plats[i].h, b.plats[i].h, e) { return false }
+        if !ncp_close(a.plat_vx[i], b.plat_vx[i], e) { return false }
+        if !ncp_close(a.plat_lo[i], b.plat_lo[i], e) { return false }
+        if !ncp_close(a.plat_hi[i], b.plat_hi[i], e) { return false }
+        if !ncp_close(a.plat_dx[i], b.plat_dx[i], e) { return false }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < a.ent_n {
+        let ea = a.ents[j]
+        let eb = b.ents[j]
+        if !ncp_close(ea.x, eb.x, e) { return false }
+        if !ncp_close(ea.y, eb.y, e) { return false }
+        if !ncp_close(ea.vx, eb.vx, e) { return false }
+        if !ncp_close(ea.vy, eb.vy, e) { return false }
+        if !ncp_close(ea.hw, eb.hw, e) { return false }
+        if !ncp_close(ea.hh, eb.hh, e) { return false }
+        if ea.alive != eb.alive { return false }
+        if ea.kind != eb.kind { return false }
+        if ea.fly != eb.fly { return false }
+        if ea.chase != eb.chase { return false }
+        if ea.sleep != eb.sleep { return false }
+        if ea.anim_id != eb.anim_id { return false }
+        if ea.anim_tile != eb.anim_tile { return false }
+        if !ncp_close(a.ent_lo[j], b.ent_lo[j], e) { return false }
+        if !ncp_close(a.ent_hi[j], b.ent_hi[j], e) { return false }
+        if !ncp_close(a.ent_speed[j], b.ent_speed[j], e) { return false }
+        j = j + 1u64
+    }
+    return true
+}
+
+/// One seeded milli-grid lane value: a multiple of 0.125 in [-1000, 1000].
+/// Every such value is exact in f32, v*1000 lands on an exact integer inside
+/// the f32-exact window and the de-quantization division reproduces it
+/// bit-for-bit, so grid fixtures carry the exact-identity claims.
+fn ncp_grid_lane(r: Rng) -> (f32, Rng) {
+    let (j, r2) = rng_below(r, 16001u64)
+    let v = j.to_f32() * 0.125f32 - 1000.0f32
+    return (v, r2)
+}
+
+/// One seeded arbitrary f32 lane value in [-1000, 1000): off-grid by
+/// construction, so only the documented milli tolerance applies.
+fn ncp_arb_lane(f: f32) -> f32 {
+    return (f - 0.5f32) * 2000.0f32
+}
+
+/// Seeded fixture world, grid class: every float lane a multiple of 0.125,
+/// counts within caps, flags and integer lanes seeded. Exercises every lane
+/// class world_state_vec emits (player body, global scalars, platform block,
+/// entity block) in insertion order.
+fn ncp_grid_world(seed: u64, salt: u64) -> World {
+    let w = new_world()
+    let cur = rng_new(seed * 2246822519u64 + salt * 3266489917u64 + 17u64)
+    let (px0, c1) = ncp_grid_lane(cur)
+    let (py0, c2) = ncp_grid_lane(c1)
+    let (pvx, c3) = ncp_grid_lane(c2)
+    let (pvy, c4) = ncp_grid_lane(c3)
+    let (phw, c5) = ncp_grid_lane(c4)
+    let (phh, c6) = ncp_grid_lane(c5)
+    let (ppy, c7) = ncp_grid_lane(c6)
+    w.player.x = px0
+    w.player.y = py0
+    w.player.vx = pvx
+    w.player.vy = pvy
+    w.player.hw = phw
+    w.player.hh = phh
+    w.player.py = ppy
+    let (og, c8) = rng_next(c7)
+    w.player.on_ground = (og & 1u64) != 0u64
+    let (coy, c9) = rng_below(c8, 12u64)
+    w.player.coyote = coy
+    let (jbf, c10) = rng_below(c9, 12u64)
+    w.player.jbuf = jbf
+    let (cut, c11) = rng_next(c10)
+    w.player.cut = (cut & 2u64) != 0u64
+    let (tk, c12) = rng_below(c11, 100000u64)
+    w.tick = tk
+    let (col, c13) = rng_below(c12, 1000u64)
+    w.collected = col
+    let (rx, c14) = ncp_grid_lane(c13)
+    let (ry, c15) = ncp_grid_lane(c14)
+    w.respawn_x = rx
+    w.respawn_y = ry
+    let (pn, c16) = rng_below(c15, 9u64)
+    w.plat_n = pn
+    let pi = 0u64
+    while pi < pn {
+        let (bx, c17) = ncp_grid_lane(c16)
+        let (by, c18) = ncp_grid_lane(c17)
+        let (bw, c19) = ncp_grid_lane(c18)
+        let (bh, c20) = ncp_grid_lane(c19)
+        let (bvx, c21) = ncp_grid_lane(c20)
+        let (blo, c22) = ncp_grid_lane(c21)
+        let (bhi, c23) = ncp_grid_lane(c22)
+        let (bdx, c24) = ncp_grid_lane(c23)
+        w.plats[pi] = Rect { x: bx, y: by, w: bw, h: bh }
+        w.plat_vx[pi] = bvx
+        w.plat_lo[pi] = blo
+        w.plat_hi[pi] = bhi
+        w.plat_dx[pi] = bdx
+        c16 = c24
+        pi = pi + 1u64
+    }
+    let (en, c25) = rng_below(c16, 17u64)
+    w.ent_n = en
+    let ei = 0u64
+    while ei < en {
+        let (ex, c26) = ncp_grid_lane(c25)
+        let (ey, c27) = ncp_grid_lane(c26)
+        let (evx, c28) = ncp_grid_lane(c27)
+        let (evy, c29) = ncp_grid_lane(c28)
+        let (ehw, c30) = ncp_grid_lane(c29)
+        let (ehh, c31) = ncp_grid_lane(c30)
+        let (al, c32) = rng_next(c31)
+        let (kd, c33) = rng_below(c32, 3u64)
+        let (fl, c34) = rng_next(c33)
+        let (ch, c35) = rng_next(c34)
+        let (slp, c36) = rng_below(c35, 64u64)
+        let (aid, c37) = rng_below(c36, 9u64)
+        let (atl, c38) = rng_below(c37, 16u64)
+        let (elo, c39) = ncp_grid_lane(c38)
+        let (ehi, c40) = ncp_grid_lane(c39)
+        let (esp, c41) = ncp_grid_lane(c40)
+        w.ents[ei].x = ex
+        w.ents[ei].y = ey
+        w.ents[ei].vx = evx
+        w.ents[ei].vy = evy
+        w.ents[ei].hw = ehw
+        w.ents[ei].hh = ehh
+        w.ents[ei].alive = (al & 1u64) != 0u64
+        w.ents[ei].kind = kd
+        w.ents[ei].fly = (fl & 2u64) != 0u64
+        w.ents[ei].chase = (ch & 4u64) != 0u64
+        w.ents[ei].sleep = slp
+        w.ents[ei].anim_id = aid
+        w.ents[ei].anim_tile = atl
+        w.ent_lo[ei] = elo
+        w.ent_hi[ei] = ehi
+        w.ent_speed[ei] = esp
+        c25 = c41
+        ei = ei + 1u64
+    }
+    return w
+}
+
+/// Seeded fixture world, arbitrary class: every float lane an arbitrary f32
+/// in [-1000, 1000), counts within caps, flags and integer lanes seeded -
+/// the same layout as the grid builder, off the milli grid by construction.
+fn ncp_arb_world(seed: u64, salt: u64) -> World {
+    let w = new_world()
+    let cur = rng_new(seed * 40503u64 + salt * 962287u64 + 720720u64)
+    let (f1, c1) = rng_f32(cur)
+    let (f2, c2) = rng_f32(c1)
+    let (f3, c3) = rng_f32(c2)
+    let (f4, c4) = rng_f32(c3)
+    let (f5, c5) = rng_f32(c4)
+    let (f6, c6) = rng_f32(c5)
+    let (f7, c7) = rng_f32(c6)
+    w.player.x = ncp_arb_lane(f1)
+    w.player.y = ncp_arb_lane(f2)
+    w.player.vx = ncp_arb_lane(f3)
+    w.player.vy = ncp_arb_lane(f4)
+    w.player.hw = ncp_arb_lane(f5)
+    w.player.hh = ncp_arb_lane(f6)
+    w.player.py = ncp_arb_lane(f7)
+    let (og, c8) = rng_next(c7)
+    w.player.on_ground = (og & 1u64) != 0u64
+    let (coy, c9) = rng_below(c8, 12u64)
+    w.player.coyote = coy
+    let (jbf, c10) = rng_below(c9, 12u64)
+    w.player.jbuf = jbf
+    let (cut, c11) = rng_next(c10)
+    w.player.cut = (cut & 2u64) != 0u64
+    let (tk, c12) = rng_below(c11, 100000u64)
+    w.tick = tk
+    let (col, c13) = rng_below(c12, 1000u64)
+    w.collected = col
+    let (f8, c14) = rng_f32(c13)
+    let (f9, c15) = rng_f32(c14)
+    w.respawn_x = ncp_arb_lane(f8)
+    w.respawn_y = ncp_arb_lane(f9)
+    let (pn, c16) = rng_below(c15, 9u64)
+    w.plat_n = pn
+    let pi = 0u64
+    while pi < pn {
+        let cur2 = c16
+        let (g1, d1) = rng_f32(cur2)
+        let (g2, d2) = rng_f32(d1)
+        let (g3, d3) = rng_f32(d2)
+        let (g4, d4) = rng_f32(d3)
+        let (g5, d5) = rng_f32(d4)
+        let (g6, d6) = rng_f32(d5)
+        let (g7, d7) = rng_f32(d6)
+        let (g8, d8) = rng_f32(d7)
+        w.plats[pi] = Rect { x: ncp_arb_lane(g1), y: ncp_arb_lane(g2), w: ncp_arb_lane(g3), h: ncp_arb_lane(g4) }
+        w.plat_vx[pi] = ncp_arb_lane(g5)
+        w.plat_lo[pi] = ncp_arb_lane(g6)
+        w.plat_hi[pi] = ncp_arb_lane(g7)
+        w.plat_dx[pi] = ncp_arb_lane(g8)
+        c16 = d8
+        pi = pi + 1u64
+    }
+    let (en, c25) = rng_below(c16, 17u64)
+    w.ent_n = en
+    let ei = 0u64
+    while ei < en {
+        let cur2 = c25
+        let (g1, d1) = rng_f32(cur2)
+        let (g2, d2) = rng_f32(d1)
+        let (g3, d3) = rng_f32(d2)
+        let (g4, d4) = rng_f32(d3)
+        let (g5, d5) = rng_f32(d4)
+        let (g6, d6) = rng_f32(d5)
+        let (al, d7) = rng_next(d6)
+        let (kd, d8) = rng_below(d7, 3u64)
+        let (fl, d9) = rng_next(d8)
+        let (ch, d10) = rng_next(d9)
+        let (slp, d11) = rng_below(d10, 64u64)
+        let (aid, d12) = rng_below(d11, 9u64)
+        let (atl, d13) = rng_below(d12, 16u64)
+        let (g7, d14) = rng_f32(d13)
+        let (g8, d15) = rng_f32(d14)
+        let (g9, d16) = rng_f32(d15)
+        w.ents[ei].x = ncp_arb_lane(g1)
+        w.ents[ei].y = ncp_arb_lane(g2)
+        w.ents[ei].vx = ncp_arb_lane(g3)
+        w.ents[ei].vy = ncp_arb_lane(g4)
+        w.ents[ei].hw = ncp_arb_lane(g5)
+        w.ents[ei].hh = ncp_arb_lane(g6)
+        w.ents[ei].alive = (al & 1u64) != 0u64
+        w.ents[ei].kind = kd
+        w.ents[ei].fly = (fl & 2u64) != 0u64
+        w.ents[ei].chase = (ch & 4u64) != 0u64
+        w.ents[ei].sleep = slp
+        w.ents[ei].anim_id = aid
+        w.ents[ei].anim_tile = atl
+        w.ent_lo[ei] = ncp_arb_lane(g7)
+        w.ent_hi[ei] = ncp_arb_lane(g8)
+        w.ent_speed[ei] = ncp_arb_lane(g9)
+        c25 = d16
+        ei = ei + 1u64
+    }
+    return w
+}
+
+/// All-zero boundary fixture: the fresh world - every lane at its zero
+/// encoding (the documented all-zero corner of the range).
+fn ncp_zero_world() -> World {
+    let w = new_world()
+    w.tick = 0u64
+    return w
+}
+
+/// Extremum boundary fixture: every float lane at a documented-range extreme
+/// (+/-1000 or +/-0.125, inside the f32-exact milli window), both flag
+/// polarities, integer lanes at zero and at wide values (including the u64
+/// maximum on the kind/sleep lanes), one platform and one entity so the
+/// batch pins the plat/ent lane blocks at their extremes too.
+fn ncp_extreme_world() -> World {
+    let w = new_world()
+    w.player.x = -1000.0f32
+    w.player.y = 1000.0f32
+    w.player.vx = 1000.0f32
+    w.player.vy = -1000.0f32
+    w.player.hw = 0.125f32
+    w.player.hh = -0.125f32
+    w.player.on_ground = true
+    w.player.py = -0.125f32
+    w.player.coyote = 7u64
+    w.player.jbuf = 0u64
+    w.player.cut = true
+    w.tick = 4294967296u64
+    w.collected = 1u64
+    w.respawn_x = -1000.0f32
+    w.respawn_y = 1000.0f32
+    w.plat_n = 1u64
+    w.plats[0] = Rect { x: 1000.0f32, y: -1000.0f32, w: 0.125f32, h: -0.125f32 }
+    w.plat_vx[0] = -1000.0f32
+    w.plat_lo[0] = 1000.0f32
+    w.plat_hi[0] = -1000.0f32
+    w.plat_dx[0] = 0.125f32
+    w.ent_n = 1u64
+    w.ents[0].x = -1000.0f32
+    w.ents[0].y = 1000.0f32
+    w.ents[0].vx = -0.125f32
+    w.ents[0].vy = 0.125f32
+    w.ents[0].hw = 1000.0f32
+    w.ents[0].hh = -1000.0f32
+    w.ents[0].alive = false
+    w.ents[0].kind = 0xFFFFFFFFFFFFFFFFu64
+    w.ents[0].fly = true
+    w.ents[0].chase = false
+    w.ents[0].sleep = 0xFFFFFFFFFFFFFFFFu64
+    w.ents[0].anim_id = 8u64
+    w.ents[0].anim_tile = 0u64
+    w.ent_lo[0] = -1000.0f32
+    w.ent_hi[0] = 1000.0f32
+    w.ent_speed[0] = 0.125f32
+    return w
+}
+
+/// Per-world lane-class hit counters (non-vacuity primitive), eight slots:
+/// 0 negative float lanes, 1 positive float lanes, 2 flag-true, 3 flag-false,
+/// 4 integer lane nonzero, 5 integer lane zero, 6 has platforms, 7 has
+/// entities. Slots 0..5 scan every lane class world_state_vec emits; the
+/// boundary fixtures alone guarantee all eight counters non-zero per batch.
+fn ncp_world_hits(w: World) -> Vec<u64> {
+    let neg = 0u64
+    let pos = 0u64
+    let ft = 0u64
+    let ff = 0u64
+    let inz = 0u64
+    let iz = 0u64
+    if w.player.x < 0.0f32 { neg = neg + 1u64 }
+    if w.player.x > 0.0f32 { pos = pos + 1u64 }
+    if w.player.y < 0.0f32 { neg = neg + 1u64 }
+    if w.player.y > 0.0f32 { pos = pos + 1u64 }
+    if w.player.vx < 0.0f32 { neg = neg + 1u64 }
+    if w.player.vx > 0.0f32 { pos = pos + 1u64 }
+    if w.player.vy < 0.0f32 { neg = neg + 1u64 }
+    if w.player.vy > 0.0f32 { pos = pos + 1u64 }
+    if w.player.hw < 0.0f32 { neg = neg + 1u64 }
+    if w.player.hw > 0.0f32 { pos = pos + 1u64 }
+    if w.player.hh < 0.0f32 { neg = neg + 1u64 }
+    if w.player.hh > 0.0f32 { pos = pos + 1u64 }
+    if w.player.py < 0.0f32 { neg = neg + 1u64 }
+    if w.player.py > 0.0f32 { pos = pos + 1u64 }
+    if w.respawn_x < 0.0f32 { neg = neg + 1u64 }
+    if w.respawn_x > 0.0f32 { pos = pos + 1u64 }
+    if w.respawn_y < 0.0f32 { neg = neg + 1u64 }
+    if w.respawn_y > 0.0f32 { pos = pos + 1u64 }
+    if w.player.on_ground { ft = ft + 1u64 } else { ff = ff + 1u64 }
+    if w.player.cut { ft = ft + 1u64 } else { ff = ff + 1u64 }
+    if w.player.coyote != 0u64 { inz = inz + 1u64 } else { iz = iz + 1u64 }
+    if w.player.jbuf != 0u64 { inz = inz + 1u64 } else { iz = iz + 1u64 }
+    if w.tick != 0u64 { inz = inz + 1u64 } else { iz = iz + 1u64 }
+    if w.collected != 0u64 { inz = inz + 1u64 } else { iz = iz + 1u64 }
+    let pi = 0u64
+    while pi < w.plat_n {
+        if w.plats[pi].x < 0.0f32 { neg = neg + 1u64 }
+        if w.plats[pi].x > 0.0f32 { pos = pos + 1u64 }
+        if w.plats[pi].y < 0.0f32 { neg = neg + 1u64 }
+        if w.plats[pi].y > 0.0f32 { pos = pos + 1u64 }
+        if w.plats[pi].w < 0.0f32 { neg = neg + 1u64 }
+        if w.plats[pi].w > 0.0f32 { pos = pos + 1u64 }
+        if w.plats[pi].h < 0.0f32 { neg = neg + 1u64 }
+        if w.plats[pi].h > 0.0f32 { pos = pos + 1u64 }
+        if w.plat_vx[pi] < 0.0f32 { neg = neg + 1u64 }
+        if w.plat_vx[pi] > 0.0f32 { pos = pos + 1u64 }
+        if w.plat_lo[pi] < 0.0f32 { neg = neg + 1u64 }
+        if w.plat_lo[pi] > 0.0f32 { pos = pos + 1u64 }
+        if w.plat_hi[pi] < 0.0f32 { neg = neg + 1u64 }
+        if w.plat_hi[pi] > 0.0f32 { pos = pos + 1u64 }
+        if w.plat_dx[pi] < 0.0f32 { neg = neg + 1u64 }
+        if w.plat_dx[pi] > 0.0f32 { pos = pos + 1u64 }
+        pi = pi + 1u64
+    }
+    let ei = 0u64
+    while ei < w.ent_n {
+        let e = w.ents[ei]
+        if e.x < 0.0f32 { neg = neg + 1u64 }
+        if e.x > 0.0f32 { pos = pos + 1u64 }
+        if e.y < 0.0f32 { neg = neg + 1u64 }
+        if e.y > 0.0f32 { pos = pos + 1u64 }
+        if e.vx < 0.0f32 { neg = neg + 1u64 }
+        if e.vx > 0.0f32 { pos = pos + 1u64 }
+        if e.vy < 0.0f32 { neg = neg + 1u64 }
+        if e.vy > 0.0f32 { pos = pos + 1u64 }
+        if e.hw < 0.0f32 { neg = neg + 1u64 }
+        if e.hw > 0.0f32 { pos = pos + 1u64 }
+        if e.hh < 0.0f32 { neg = neg + 1u64 }
+        if e.hh > 0.0f32 { pos = pos + 1u64 }
+        if w.ent_lo[ei] < 0.0f32 { neg = neg + 1u64 }
+        if w.ent_lo[ei] > 0.0f32 { pos = pos + 1u64 }
+        if w.ent_hi[ei] < 0.0f32 { neg = neg + 1u64 }
+        if w.ent_hi[ei] > 0.0f32 { pos = pos + 1u64 }
+        if w.ent_speed[ei] < 0.0f32 { neg = neg + 1u64 }
+        if w.ent_speed[ei] > 0.0f32 { pos = pos + 1u64 }
+        if e.alive { ft = ft + 1u64 } else { ff = ff + 1u64 }
+        if e.fly { ft = ft + 1u64 } else { ff = ff + 1u64 }
+        if e.chase { ft = ft + 1u64 } else { ff = ff + 1u64 }
+        if e.kind != 0u64 { inz = inz + 1u64 } else { iz = iz + 1u64 }
+        if e.sleep != 0u64 { inz = inz + 1u64 } else { iz = iz + 1u64 }
+        if e.anim_id != 0u64 { inz = inz + 1u64 } else { iz = iz + 1u64 }
+        if e.anim_tile != 0u64 { inz = inz + 1u64 } else { iz = iz + 1u64 }
+        ei = ei + 1u64
+    }
+    let out = Vec.new<u64>()
+    out.push(neg)
+    out.push(pos)
+    out.push(ft)
+    out.push(ff)
+    out.push(inz)
+    out.push(iz)
+    let hp = if w.plat_n > 0u64 { 1u64 } else { 0u64 }
+    let he = if w.ent_n > 0u64 { 1u64 } else { 0u64 }
+    out.push(hp)
+    out.push(he)
+    return out
+}
+
+/// Element-wise merge of two hit-counter vectors.
+fn ncp_hits_add(acc: Vec<u64>, h: Vec<u64>) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < acc.len() {
+        out.push(acc[i] + h[i])
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Tally helper: lane i's hit packs into byte i of the tally word (per-batch
+/// counts stay far below 256), so one u64 carries all four input lanes.
+fn ncp_tally_add(t: u64, lane: u64, hit: bool) -> u64 {
+    if hit { return t + (1u64 << (8u64 * lane)) }
+    return t
+}
+
+/// One seeded input-word batch: the exhaustive sixteen-word lane algebra in
+/// both directions, twelve fixed boundary words (zero, all-ones-in-range,
+/// full-width all-ones, the first out-of-range bit, single lanes and
+/// high-bit-only patterns) and sixty-four seeded full-width xorshift words.
+/// Every word is checked element-wise lane by lane (never folded): unpack
+/// must report each documented bit exactly and repack must rebuild p & 15
+/// (high bits sit outside the contract and are ignored). Returns
+/// (true_tally, false_tally, checked) for double-run identity.
+fn ncp_input_run(seed: u64) -> (u64, u64, u64) {
+    let tt = 0u64
+    let ft = 0u64
+    let checked = 0u64
+    // Exhaustive: every one of the sixteen documented words round-trips both
+    // directions, element-wise.
+    let q = 0u64
+    while q < 16u64 {
+        let (l, r, j, jh) = net_input_unpack(q)
+        assert net_input_pack(l, r, j, jh) == q
+        let (l2, r2, j2, jh2) = net_input_unpack(net_input_pack(l, r, j, jh))
+        assert l2 == l && r2 == r && j2 == j && jh2 == jh
+        tt = ncp_tally_add(tt, 0u64, l)
+        ft = ncp_tally_add(ft, 0u64, !l)
+        tt = ncp_tally_add(tt, 1u64, r)
+        ft = ncp_tally_add(ft, 1u64, !r)
+        tt = ncp_tally_add(tt, 2u64, j)
+        ft = ncp_tally_add(ft, 2u64, !j)
+        tt = ncp_tally_add(tt, 3u64, jh)
+        ft = ncp_tally_add(ft, 3u64, !jh)
+        checked = checked + 1u64
+        q = q + 1u64
+    }
+    // Boundary words: extremes of the documented range and the ignored-high-
+    // bit classes, each pinned lane by lane.
+    let b = 0u64
+    while b < 12u64 {
+        let p = 0u64
+        if b == 0u64 { p = 0u64 }
+        else if b == 1u64 { p = 15u64 }
+        else if b == 2u64 { p = 16u64 }
+        else if b == 3u64 { p = 0xFFFFFFFFFFFFFFFFu64 }
+        else if b == 4u64 { p = 0x8000000000000000u64 }
+        else if b == 5u64 { p = 0xF0F0F0F0F0F0F0F0u64 }
+        else if b == 6u64 { p = 1u64 }
+        else if b == 7u64 { p = 2u64 }
+        else if b == 8u64 { p = 4u64 }
+        else if b == 9u64 { p = 8u64 }
+        else if b == 10u64 { p = 0x0F0F0F0Fu64 }
+        else { p = 0xFFFFFFFFFFFFFFF0u64 }
+        let (l, r, j, jh) = net_input_unpack(p)
+        assert l == ((p & 1u64) != 0u64)
+        assert r == ((p & 2u64) != 0u64)
+        assert j == ((p & 4u64) != 0u64)
+        assert jh == ((p & 8u64) != 0u64)
+        assert net_input_pack(l, r, j, jh) == (p & 15u64)
+        // High-bit OR-ing cannot change any lane (element-wise).
+        let (l2, r2, j2, jh2) = net_input_unpack(p | 0xF0u64)
+        assert l2 == l && r2 == r && j2 == j && jh2 == jh
+        tt = ncp_tally_add(tt, 0u64, l)
+        ft = ncp_tally_add(ft, 0u64, !l)
+        tt = ncp_tally_add(tt, 1u64, r)
+        ft = ncp_tally_add(ft, 1u64, !r)
+        tt = ncp_tally_add(tt, 2u64, j)
+        ft = ncp_tally_add(ft, 2u64, !j)
+        tt = ncp_tally_add(tt, 3u64, jh)
+        ft = ncp_tally_add(ft, 3u64, !jh)
+        checked = checked + 1u64
+        b = b + 1u64
+    }
+    // Seeded full-width words: the complete 64-bit output space sample.
+    let cur = rng_new(seed * 2654435761u64 + 72u64)
+    let n = 0u64
+    while n < 64u64 {
+        let (p, r2) = rng_next(cur)
+        cur = r2
+        let (l, r, j, jh) = net_input_unpack(p)
+        assert l == ((p & 1u64) != 0u64)
+        assert r == ((p & 2u64) != 0u64)
+        assert j == ((p & 4u64) != 0u64)
+        assert jh == ((p & 8u64) != 0u64)
+        assert net_input_pack(l, r, j, jh) == (p & 15u64)
+        tt = ncp_tally_add(tt, 0u64, l)
+        ft = ncp_tally_add(ft, 0u64, !l)
+        tt = ncp_tally_add(tt, 1u64, r)
+        ft = ncp_tally_add(ft, 1u64, !r)
+        tt = ncp_tally_add(tt, 2u64, j)
+        ft = ncp_tally_add(ft, 2u64, !j)
+        tt = ncp_tally_add(tt, 3u64, jh)
+        ft = ncp_tally_add(ft, 3u64, !jh)
+        checked = checked + 1u64
+        n = n + 1u64
+    }
+    return (tt, ft, checked)
+}
+
+/// One seeded state-vector batch: the two fixed boundary fixtures (all-zero
+/// and range-extremum) plus eighteen seeded worlds alternating grid class
+/// (exact-identity claims) and arbitrary class (documented milli tolerance).
+/// Every payload pins the layout contract (len == 17 + 8*plat_n + 16*ent_n),
+/// decodes through world_from_state_vec and compares element-wise lane by
+/// lane; grid payloads additionally re-encode to the identical vector and
+/// fingerprint. Returns (last decoded world, observation vector): the
+/// observations carry the lane-hit counters (slots 0..7) plus the strict,
+/// tolerant and re-encode check counts (slots 8..10) for double-run identity.
+fn ncp_vec_run(seed: u64) -> (World, Vec<u64>) {
+    let zw = ncp_zero_world()
+    let ew = ncp_extreme_world()
+    let obs = ncp_world_hits(zw)
+    obs = ncp_hits_add(obs, ncp_world_hits(ew))
+    let strict = 0u64
+    let tol = 0u64
+    let reenc = 0u64
+    // Boundary fixtures: exact identity (every lane grid-clean or integer).
+    let bw = 0u64
+    while bw < 2u64 {
+        let wb = if bw == 0u64 { zw } else { ew }
+        let v1 = world_state_vec(wb)
+        assert v1.len() == 17u64 + 8u64 * wb.plat_n + 16u64 * wb.ent_n
+        let opt = world_from_state_vec(v1.clone())
+        assert opt.is_some()
+        let w2 = opt.unwrap_or(new_world())
+        assert ncp_covered_eq(wb, w2, 0.0f32)
+        // Re-encode identity: the decode landed on the grid, so the vector
+        // rebuilds lane-for-lane and the fingerprint agrees.
+        let v2 = world_state_vec(w2)
+        assert v2.len() == v1.len()
+        let k = 0u64
+        while k < v1.len() {
+            assert v2[k] == v1[k]
+            k = k + 1u64
+        }
+        assert world_fingerprint(wb) == world_fingerprint(w2)
+        strict = strict + 1u64
+        reenc = reenc + 1u64
+        bw = bw + 1u64
+    }
+    // Seeded payloads.
+    let n = 0u64
+    let last_w = zw
+    while n < 18u64 {
+        let wi = if n % 2u64 == 0u64 { ncp_grid_world(seed, n) } else { ncp_arb_world(seed, n) }
+        let v1 = world_state_vec(wi)
+        assert v1.len() == 17u64 + 8u64 * wi.plat_n + 16u64 * wi.ent_n
+        let opt = world_from_state_vec(v1.clone())
+        assert opt.is_some()
+        let w2 = opt.unwrap_or(new_world())
+        if n % 2u64 == 0u64 {
+            // Grid class: exact identity, lane for lane (eps 0.0).
+            assert ncp_covered_eq(wi, w2, 0.0f32)
+            let v2 = world_state_vec(w2)
+            assert v2.len() == v1.len()
+            let k = 0u64
+            while k < v1.len() {
+                assert v2[k] == v1[k]
+                k = k + 1u64
+            }
+            assert world_fingerprint(wi) == world_fingerprint(w2)
+            strict = strict + 1u64
+            reenc = reenc + 1u64
+        } else {
+            // Arbitrary class: documented milli tolerance per float lane,
+            // exact flag/integer lanes.
+            assert ncp_covered_eq(wi, w2, ncp_tol())
+            tol = tol + 1u64
+        }
+        obs = ncp_hits_add(obs, ncp_world_hits(wi))
+        last_w = w2
+        n = n + 1u64
+    }
+    let out = Vec.new<u64>()
+    let k2 = 0u64
+    while k2 < obs.len() {
+        out.push(obs[k2])
+        k2 = k2 + 1u64
+    }
+    out.push(strict)
+    out.push(tol)
+    out.push(reenc)
+    return (last_w, out)
+}
+
+/// One seeded refusal-matrix pass. Builds a valid reference envelope from a
+/// grid-class world (counts forced non-zero so every truncation variant is
+/// meaningful), then runs every documented refusal class against fresh
+/// tampered copies: the empty vector, every length below the 17-lane scalar
+/// floor, truncated body tails, over-long tails, tampered count lanes above
+/// the array caps (both stale-length and self-consistent-length variants -
+/// the cap check fires BEFORE the length arithmetic) and a self-consistent
+/// over-cap entity length. The pristine reference and the source world are
+/// compared element-wise after the whole matrix (zero-mutation invariance,
+/// the R71 statesync pattern), and valid controls at the minimum and maximum
+/// envelope sizes prove the matrix is not blanket. Returns
+/// (refusals, accepts, reference snapshot) for double-run identity.
+fn ncp_refuse_run(seed: u64) -> (u64, u64, Vec<u64>) {
+    let w_ref = ncp_grid_world(seed, 4242u64)
+    if w_ref.plat_n == 0u64 { w_ref.plat_n = 1u64 }
+    if w_ref.ent_n == 0u64 { w_ref.ent_n = 1u64 }
+    let w_pre = w_ref
+    let v_ref = world_state_vec(w_ref)
+    let pristine = v_ref.slice(0u64, v_ref.len())
+    let refusals = 0u64
+    let accepts = 0u64
+    // Empty vector refuses.
+    let ve = Vec.new<u64>()
+    assert world_from_state_vec(ve).is_none()
+    refusals = refusals + 1u64
+    // Every length below the scalar floor refuses (truncated buffers).
+    let n = 0u64
+    while n < 17u64 {
+        let vt = v_ref.slice(0u64, n)
+        assert world_from_state_vec(vt).is_none()
+        refusals = refusals + 1u64
+        n = n + 1u64
+    }
+    // Truncated body tails refuse (valid header, short body).
+    let cut1 = v_ref.slice(0u64, v_ref.len() - 1u64)
+    assert world_from_state_vec(cut1).is_none()
+    refusals = refusals + 1u64
+    let cut2 = v_ref.slice(0u64, 17u64)
+    assert world_from_state_vec(cut2).is_none()
+    refusals = refusals + 1u64
+    // Over-long tails refuse.
+    let pad = v_ref.slice(0u64, v_ref.len())
+    pad.push(0u64)
+    assert world_from_state_vec(pad).is_none()
+    refusals = refusals + 1u64
+    let pad8 = v_ref.slice(0u64, v_ref.len())
+    let z = 0u64
+    while z < 8u64 {
+        pad8.push(7u64)
+        z = z + 1u64
+    }
+    assert world_from_state_vec(pad8).is_none()
+    refusals = refusals + 1u64
+    // Tampered count lanes above the caps refuse - stale length and
+    // self-consistent over-cap length alike.
+    let bad_ent = v_ref.slice(0u64, v_ref.len())
+    bad_ent[13] = 257u64
+    assert world_from_state_vec(bad_ent).is_none()
+    refusals = refusals + 1u64
+    let bad_plat = v_ref.slice(0u64, v_ref.len())
+    bad_plat[14] = 9u64
+    assert world_from_state_vec(bad_plat).is_none()
+    refusals = refusals + 1u64
+    let big_ent = Vec.new<u64>()
+    let m = 0u64
+    while m < 17u64 + 16u64 * 257u64 {
+        big_ent.push(10000000u64)
+        m = m + 1u64
+    }
+    big_ent[13] = 257u64
+    assert world_from_state_vec(big_ent).is_none()
+    refusals = refusals + 1u64
+    let big_plat = Vec.new<u64>()
+    let q = 0u64
+    while q < 17u64 + 8u64 * 9u64 {
+        big_plat.push(10000000u64)
+        q = q + 1u64
+    }
+    big_plat[14] = 9u64
+    assert world_from_state_vec(big_plat).is_none()
+    refusals = refusals + 1u64
+    // Zero-mutation invariance matrix: the source world and its serialization
+    // survive the whole matrix element-wise untouched.
+    assert ncp_covered_eq(w_pre, w_ref, 0.0f32)
+    let v_after = world_state_vec(w_ref)
+    assert v_after.len() == pristine.len()
+    let k = 0u64
+    while k < pristine.len() {
+        assert v_after[k] == pristine[k]
+        k = k + 1u64
+    }
+    // Valid controls: the pristine envelope, the minimum envelope (scalar-only
+    // fresh world) and the maximum envelope (both count caps) all decode, and
+    // the maximum round-trips element-wise.
+    let ok = world_from_state_vec(pristine.clone())
+    assert ok.is_some()
+    let w_ok = ok.unwrap_or(new_world())
+    assert ncp_covered_eq(w_pre, w_ok, 0.0f32)
+    accepts = accepts + 1u64
+    let ok_min = world_from_state_vec(world_state_vec(new_world()))
+    assert ok_min.is_some()
+    accepts = accepts + 1u64
+    let w_max = new_world()
+    w_max.plat_n = 8u64
+    w_max.ent_n = 256u64
+    let v_max = world_state_vec(w_max)
+    assert v_max.len() == 17u64 + 64u64 + 4096u64
+    let ok_max = world_from_state_vec(v_max)
+    assert ok_max.is_some()
+    let w_max2 = ok_max.unwrap_or(new_world())
+    assert ncp_covered_eq(w_max, w_max2, 0.0f32)
+    accepts = accepts + 1u64
+    return (refusals, accepts, pristine)
+}
+
+/// One seeded fingerprint pass: stability under repeated calls, checksum
+/// composition, equality of independently built identical worlds (element-
+/// wise vector comparison primary), and single-lane divergence localization
+/// (twenty seeded lane flips - one bit XOR-ed in, never overflowing - each
+/// must leave exactly one differing lane at the flipped index while the
+/// fingerprint diverges; the fold is used divergence-only, never as a
+/// substitute for element-wise equality). Returns (stability_calls,
+/// localized_flips, fingerprint) for double-run identity.
+fn ncp_fp_run(seed: u64) -> (u64, u64, u64) {
+    let w = ncp_grid_world(seed, 77u64)
+    // Stability: three repeated calls agree (the documented contract).
+    let f1 = world_fingerprint(w)
+    let f2 = world_fingerprint(w)
+    let f3 = world_fingerprint(w)
+    assert f1 == f2 && f2 == f3
+    // Composition: the fingerprint IS the sequence checksum of the vector.
+    assert f1 == seq_checksum(world_state_vec(w))
+    // Independent identical builds agree element-wise and by fingerprint.
+    let w2 = ncp_grid_world(seed, 77u64)
+    let v1 = world_state_vec(w)
+    let v2 = world_state_vec(w2)
+    assert v1.len() == v2.len()
+    let k = 0u64
+    while k < v1.len() {
+        assert v1[k] == v2[k]
+        k = k + 1u64
+    }
+    assert world_fingerprint(w2) == f1
+    // Divergence localization over twenty seeded single-lane flips.
+    let cur = rng_new(seed * 962287u64 + 31u64)
+    let localized = 0u64
+    let n = 0u64
+    while n < 20u64 {
+        let (li, cr) = rng_below(cur, v1.len())
+        cur = cr
+        let (bit, cr2) = rng_below(cr, 64u64)
+        cur = cr2
+        let flipped = v1.slice(0u64, v1.len())
+        flipped[li] = v1[li] ^ (1u64 << bit)
+        // The flip always changes the lane (XOR, no overflow).
+        assert flipped[li] != v1[li]
+        // Element-wise: exactly one lane differs, at the flipped index.
+        assert vec_first_diff(v1, flipped) == li
+        let kf = 0u64
+        let diffs = 0u64
+        while kf < v1.len() {
+            if v1[kf] != flipped[kf] { diffs = diffs + 1u64 }
+            kf = kf + 1u64
+        }
+        assert diffs == 1u64
+        // Divergence-only fold use: the fingerprint must diverge.
+        assert seq_checksum(flipped) != f1
+        localized = localized + 1u64
+        n = n + 1u64
+    }
+    return (3u64, localized, f1)
+}
+
+test "prop: codec input words round-trip every lane combination and ignore high bits" {
+    // Three seeds, each a full batch (16 exhaustive + 12 boundary + 64 seeded
+    // words); every word is asserted lane-by-lane inside the run.
+    let (t1, f1, c1) = ncp_input_run(11u64)
+    let (t2, f2, c2) = ncp_input_run(4242u64)
+    let (t3, f3, c3) = ncp_input_run(999983u64)
+    // Non-vacuity: each of the four lane classes was hit in BOTH polarities
+    // across every batch (the boundary words pin this deterministically).
+    let i = 0u64
+    while i < 4u64 {
+        let m = 0xFFu64 << (8u64 * i)
+        assert (t1 & m) != 0u64
+        assert (f1 & m) != 0u64
+        assert (t2 & m) != 0u64
+        assert (f2 & m) != 0u64
+        assert (t3 & m) != 0u64
+        assert (f3 & m) != 0u64
+        i = i + 1u64
+    }
+    assert c1 == 92u64 && c2 == 92u64 && c3 == 92u64
+    // Double-run identity: the whole scenario twice per seed, observations
+    // element-wise equal (integer tallies compared directly).
+    let (ta, fa, ca) = ncp_input_run(20261230u64)
+    let (tb, fb, cb) = ncp_input_run(20261230u64)
+    assert ta == tb && fa == fb && ca == cb
+}
+
+test "prop: codec state vectors round-trip seeded worlds element-wise within the documented milli tolerance" {
+    // Three seeds, each a full batch (2 boundary + 18 seeded payloads); every
+    // payload is asserted lane-by-lane inside the run.
+    let (wa, oa) = ncp_vec_run(11u64)
+    let (wb, ob) = ncp_vec_run(11u64)
+    // Double-run identity: whole scenario twice, observations element-wise
+    // equal (decoded world covered-lane bit-identity, observation vector
+    // lane-for-lane).
+    assert ncp_covered_eq(wa, wb, 0.0f32)
+    assert oa.len() == ob.len()
+    let i = 0u64
+    while i < oa.len() {
+        assert oa[i] == ob[i]
+        i = i + 1u64
+    }
+    // Non-vacuity: every lane class and polarity was exercised across the
+    // batch (negative AND positive float lanes, both flag polarities,
+    // nonzero AND zero integer lanes, platform AND entity blocks). The two
+    // boundary fixtures alone guarantee all eight counters deterministically.
+    assert oa[0] > 0u64 && oa[1] > 0u64 && oa[2] > 0u64 && oa[3] > 0u64
+    assert oa[4] > 0u64 && oa[5] > 0u64 && oa[6] > 0u64 && oa[7] > 0u64
+    // Check counts: 11 strict (2 boundary + 9 grid), 9 tolerant, 11 re-encode.
+    assert oa[8] == 11u64 && oa[9] == 9u64 && oa[10] == 11u64
+    let (ca, oca) = ncp_vec_run(4242u64)
+    assert oca[8] == 11u64 && oca[9] == 9u64 && oca[10] == 11u64
+    assert oca[0] > 0u64 && oca[1] > 0u64 && oca[2] > 0u64 && oca[3] > 0u64
+    assert oca[4] > 0u64 && oca[5] > 0u64 && oca[6] > 0u64 && oca[7] > 0u64
+    let (da, oda) = ncp_vec_run(999983u64)
+    assert oda[8] == 11u64 && oda[9] == 9u64 && oda[10] == 11u64
+    assert oda[0] > 0u64 && oda[1] > 0u64 && oda[2] > 0u64 && oda[3] > 0u64
+    assert oda[4] > 0u64 && oda[5] > 0u64 && oda[6] > 0u64 && oda[7] > 0u64
+    // The three seeds explored different worlds (divergence-only observation;
+    // the element-wise pins live inside the runs).
+    assert !ncp_covered_eq(wa, ca, 0.0f32) || !ncp_covered_eq(ca, da, 0.0f32)
+}
+
+test "prop: codec refuses malformed envelopes without mutating caller state" {
+    // Three seeds, each running the full refusal matrix (empty, every
+    // sub-floor length, truncated tails, over-long tails, over-cap count
+    // lanes in both length variants, self-consistent over-cap lengths) with
+    // the zero-mutation invariance matrix around it, plus valid controls at
+    // the minimum and maximum envelope sizes.
+    let (r1, a1, p1) = ncp_refuse_run(11u64)
+    let (r2, a2, p2) = ncp_refuse_run(4242u64)
+    let (r3, a3, p3) = ncp_refuse_run(999983u64)
+    // Refusal counts are seed-invariant by construction (the matrix is
+    // structured, not random): 1 empty + 17 sub-floor + 2 truncated tails
+    // + 2 over-long + 4 over-cap = 26; accepts: pristine + min + max = 3.
+    assert r1 == 26u64 && r2 == 26u64 && r3 == 26u64
+    assert a1 == 3u64 && a2 == 3u64 && a3 == 3u64
+    // Double-run identity: whole scenario twice, observations element-wise.
+    let (ra, aa, pa) = ncp_refuse_run(20261230u64)
+    let (rb, ab, pb) = ncp_refuse_run(20261230u64)
+    assert ra == rb && aa == ab
+    assert pa.len() == pb.len()
+    let i = 0u64
+    while i < pa.len() {
+        assert pa[i] == pb[i]
+        i = i + 1u64
+    }
+    // Non-vacuity of the matrix: every seed's reference envelope is non-trivial
+    // (has both a platform block and an entity block to truncate).
+    assert p1.len() > 17u64 && p2.len() > 17u64 && p3.len() > 17u64
+}
+
+test "prop: codec fingerprints stay stable, compose with the checksum and localize single-lane divergence" {
+    // Three seeds, each a full pass (stability trio + composition pin +
+    // identical-build equality + twenty seeded single-lane divergence flips).
+    let (s1, l1, f1) = ncp_fp_run(11u64)
+    let (s2, l2, f2) = ncp_fp_run(4242u64)
+    let (s3, l3, f3) = ncp_fp_run(999983u64)
+    // Non-vacuity: every batch ran the stability trio and localized all
+    // twenty seeded flips.
+    assert s1 == 3u64 && s2 == 3u64 && s3 == 3u64
+    assert l1 == 20u64 && l2 == 20u64 && l3 == 20u64
+    // Different seeds explore different worlds (divergence-only observation;
+    // the element-wise pins live inside the runs).
+    assert f1 != f2 || f2 != f3
+    // Double-run identity: whole scenario twice per seed, observations equal.
+    let (sa, la, fa) = ncp_fp_run(20261230u64)
+    let (sb, lb, fb) = ncp_fp_run(20261230u64)
+    assert sa == sb && la == lb && fa == fb
+}

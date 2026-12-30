@@ -1,0 +1,364 @@
+namespace niubee.runtime
+
+// Post-FX chain kernel tests (campaign 4 round 72, rendering-depth arc).
+// Strategy (framebuffer/shadow-map test precedent): every expectation is
+// HAND-COMPUTED from the documented kernel formulas (Rec.601 weights
+// 0.299/0.587/0.114, clamp-then-truncate byte conversion, smoothstep
+// vignette falloff) on tiny framebuffers and compared ELEMENT-WISE (never a
+// folded hash): single known RGB inputs -> exact expected output bytes,
+// strength-0 bit-identity, alpha preservation on every op, boundary
+// inclusivity pins (invert >= threshold), the refusal battery (out-of-range
+// strength/threshold/radius, degenerate softness, empty and 1x1 buffers,
+// chain up-front validation), chain-order sensitivity, and double-run
+// identity over the whole chain. No clock, no RNG - pure f32/u8.
+
+/// Element-wise framebuffer equality (size + every px byte).
+fn pfx_same(a: Framebuffer, b: Framebuffer) -> bool {
+    if a.w != b.w || a.h != b.h { return false }
+    if a.px.len() != b.px.len() { return false }
+    let i = 0u64
+    while i < a.px.len() {
+        if a.px[i] != b.px[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Mixed-content framebuffer for the no-op/bit-identity pins: varied RGB and
+/// several distinct alpha values (including 0 and 255).
+fn pfx_mixed() -> Framebuffer {
+    let fb = fb_new(4u64, 3u64)
+    fb_clear(mut fb, 10u8, 20u8, 30u8)
+    fb_set_pixel(mut fb, 0u64, 0u64, 200u8, 100u8, 50u8)
+    fb_set_pixel(mut fb, 3u64, 2u64, 255u8, 255u8, 255u8)
+    fb_set_pixel(mut fb, 1u64, 2u64, 0u8, 0u8, 0u8)
+    // Distinct alphas (fb_set_pixel forces 255; overwrite byte 3 directly).
+    fb.px[0u64 + 3u64] = 128u8
+    fb.px[(2u64 * 4u64 + 3u64) * 4u64 + 3u64] = 7u8
+    fb.px[(2u64 * 4u64 + 1u64) * 4u64 + 3u64] = 0u8
+    return fb
+}
+
+/// Deterministic mini-scene for the double-run identity pin: background +
+/// colored patch + near-white patch.
+fn pfx_scene() -> Framebuffer {
+    let fb = fb_new(8u64, 6u64)
+    fb_clear(mut fb, 10u8, 12u8, 18u8)
+    fb_fill_rect(mut fb, 1u64, 1u64, 3u64, 2u64, 200u8, 100u8, 50u8)
+    fb_fill_rect(mut fb, 5u64, 2u64, 2u64, 3u64, 240u8, 240u8, 240u8)
+    return fb
+}
+
+test "postfx: byte conversion clamps and truncates toward zero (shad_byte precedent)" {
+    // The kernel's byte form is the documented truncation contract; pin it
+    // directly so every hand-computed pin below rests on a proven primitive.
+    assert postfx_byte(62.74f32) == 62u8
+    assert postfx_byte(0.99f32) == 0u8
+    assert postfx_byte(255.0f32) == 255u8
+    assert postfx_byte(300.0f32) == 255u8
+    assert postfx_byte(-3.0f32) == 0u8
+    assert postfx_byte(0.0f32) == 0u8
+}
+
+test "postfx: luma uses Rec.601 weights normalized to 0..1" {
+    assert postfx_luma(0u8, 0u8, 0u8) == 0.0f32
+    let lr = postfx_luma(255u8, 0u8, 0u8)
+    assert lr > 0.298f32 && lr < 0.300f32
+    let lg = postfx_luma(0u8, 255u8, 0u8)
+    assert lg > 0.586f32 && lg < 0.588f32
+    let lb = postfx_luma(0u8, 0u8, 255u8)
+    assert lb > 0.113f32 && lb < 0.115f32
+    // White saturates at ~1.0 (the f32 weight sum is 1.0000000265, so allow
+    // a hair above 1 - the invert threshold pins rely on this being >= 1.0).
+    let lw = postfx_luma(255u8, 255u8, 255u8)
+    assert lw >= 1.0f32 && lw < 1.001f32
+}
+
+test "postfx: grayscale strength 1 blends fully to gray, alpha preserved" {
+    let fb = fb_new(2u64, 2u64)
+    fb_set_pixel(mut fb, 0u64, 0u64, 200u8, 100u8, 50u8)
+    fb.px[3u64] = 128u8
+    // Hand-computed: gray = 0.299*200 + 0.587*100 + 0.114*50 = 124.2 (f32
+    // 124.200003) => strength 1 truncates every channel to 124.
+    let n = postfx_grayscale(mut fb, 1.0f32)
+    assert n == 1u64
+    assert fb.px[0u64] == 124u8
+    assert fb.px[1u64] == 124u8
+    assert fb.px[2u64] == 124u8
+    assert fb.px[3u64] == 128u8
+    // The black pixel at (1,1) has gray 0 => unchanged => NOT counted.
+    let i11 = (1u64 * 2u64 + 1u64) * 4u64
+    assert fb.px[i11] == 0u8 && fb.px[i11 + 1u64] == 0u8 && fb.px[i11 + 2u64] == 0u8
+}
+
+test "postfx: grayscale strength 0.5 blends halfway (hand-computed)" {
+    let fb = fb_new(1u64, 1u64)
+    fb_set_pixel(mut fb, 0u64, 0u64, 200u8, 100u8, 50u8)
+    // gray = 124.2; out = c*0.5 + gray*0.5 => R 162.1->162, G 112.1->112,
+    // B 87.1->87 (all safely away from truncation boundaries).
+    let n = postfx_grayscale(mut fb, 0.5f32)
+    assert n == 1u64
+    assert fb.px[0u64] == 162u8
+    assert fb.px[1u64] == 112u8
+    assert fb.px[2u64] == 87u8
+    assert fb.px[3u64] == 255u8
+}
+
+test "postfx: grayscale strength 0 is bit-identical no-op and touches nothing" {
+    let fb = pfx_mixed()
+    let ref_fb = pfx_mixed()
+    let n = postfx_grayscale(mut fb, 0.0f32)
+    assert n == 0u64
+    assert pfx_same(fb, ref_fb)
+}
+
+test "postfx: grayscale refuses out-of-range strength and empty buffers" {
+    let fb = pfx_mixed()
+    let ref_fb = pfx_mixed()
+    assert postfx_grayscale(mut fb, -0.1f32) == 0u64
+    assert pfx_same(fb, ref_fb)
+    assert postfx_grayscale(mut fb, 1.5f32) == 0u64
+    assert pfx_same(fb, ref_fb)
+    // Empty pixel buffer refuses even with a valid strength.
+    let empty = fb_new(0u64, 0u64)
+    assert postfx_grayscale(mut empty, 0.5f32) == 0u64
+    assert empty.px.len() == 0u64
+}
+
+test "postfx: invert flips at/above threshold inclusively, alpha preserved" {
+    let fb = fb_new(3u64, 1u64)
+    fb_set_pixel(mut fb, 0u64, 0u64, 200u8, 200u8, 200u8)
+    fb_set_pixel(mut fb, 2u64, 0u64, 255u8, 255u8, 255u8)
+    fb.px[3u64] = 7u8
+    fb.px[8u64 + 3u64] = 255u8
+    // Middle pixel stays (0,0,0,0) from fb_new.
+    // Hand-computed at threshold 0.5: p0 luma 0.784 >= 0.5 => (55,55,55);
+    // p1 luma 0.0 < 0.5 => untouched; p2 luma ~1.0 >= 0.5 => (0,0,0).
+    let n = postfx_invert(mut fb, 0.5f32)
+    assert n == 2u64
+    assert fb.px[0u64] == 55u8 && fb.px[1u64] == 55u8 && fb.px[2u64] == 55u8
+    assert fb.px[3u64] == 7u8
+    assert fb.px[4u64] == 0u8 && fb.px[5u64] == 0u8 && fb.px[6u64] == 0u8 && fb.px[7u64] == 0u8
+    assert fb.px[8u64] == 0u8 && fb.px[9u64] == 0u8 && fb.px[10u64] == 0u8 && fb.px[11u64] == 255u8
+    // Boundary inclusivity pin: threshold 0.0 inverts PURE BLACK (luma 0.0
+    // >= 0.0) - the >= boundary is load-bearing.
+    let fb2 = fb_new(1u64, 1u64)
+    let n2 = postfx_invert(mut fb2, 0.0f32)
+    assert n2 == 1u64
+    assert fb2.px[0u64] == 255u8 && fb2.px[1u64] == 255u8 && fb2.px[2u64] == 255u8
+    // Other boundary pin: threshold 1.0 inverts ONLY pure white (luma ~1.0
+    // >= 1.0); a 200-gray pixel (luma 0.784) stays untouched.
+    let fb3 = fb_new(2u64, 1u64)
+    fb_set_pixel(mut fb3, 0u64, 0u64, 200u8, 200u8, 200u8)
+    fb_set_pixel(mut fb3, 1u64, 0u64, 255u8, 255u8, 255u8)
+    let n3 = postfx_invert(mut fb3, 1.0f32)
+    assert n3 == 1u64
+    assert fb3.px[0u64] == 200u8 && fb3.px[1u64] == 200u8 && fb3.px[2u64] == 200u8
+    assert fb3.px[4u64] == 0u8 && fb3.px[5u64] == 0u8 && fb3.px[6u64] == 0u8
+}
+
+test "postfx: invert refuses out-of-range threshold and empty buffers" {
+    let fb = pfx_mixed()
+    let ref_fb = pfx_mixed()
+    assert postfx_invert(mut fb, -0.5f32) == 0u64
+    assert pfx_same(fb, ref_fb)
+    assert postfx_invert(mut fb, 1.5f32) == 0u64
+    assert pfx_same(fb, ref_fb)
+    let empty = fb_new(0u64, 0u64)
+    assert postfx_invert(mut empty, 0.5f32) == 0u64
+}
+
+test "postfx: vignette darkens corners to zero, keeps center 3x3, edge midpoints hand-pinned" {
+    let fb = fb_new(5u64, 5u64)
+    fb_clear(mut fb, 100u8, 100u8, 100u8)
+    fb.px[3u64] = 99u8
+    // Geometry: center (2,2), max_r = sqrt(8). Hand-computed at radius 0.5,
+    // softness 0.5, strength 1.0:
+    //  - corners: d = max_r => t = 1 => smoothstep 1 => shade 0 => (0,0,0);
+    //  - the 3x3 block around the center has d <= sqrt(2) => d/max_r <= 0.5
+    //    exactly at (1,1) etc. => t <= 0 => shade 1 => UNTOUCHED (9 pixels);
+    //  - edge midpoints (2,0) etc.: d = 2 => t = 0.41421 => smoothstep
+    //    0.37258 => shade 0.62742 => 100*0.62742 = 62.74 => 62.
+    // Touched = 25 - 9 = 16.
+    let n = postfx_vignette(mut fb, 0.5f32, 0.5f32, 1.0f32)
+    assert n == 16u64
+    // Corners collapse to zero; alpha preserved exactly.
+    assert fb.px[0u64] == 0u8 && fb.px[1u64] == 0u8 && fb.px[2u64] == 0u8 && fb.px[3u64] == 99u8
+    let ic = (4u64 * 5u64 + 4u64) * 4u64
+    assert fb.px[ic] == 0u8 && fb.px[ic + 1u64] == 0u8 && fb.px[ic + 2u64] == 0u8
+    // Center and its 3x3 neighborhood untouched.
+    let im = (2u64 * 5u64 + 2u64) * 4u64
+    assert fb.px[im] == 100u8 && fb.px[im + 1u64] == 100u8 && fb.px[im + 2u64] == 100u8
+    let i11 = (1u64 * 5u64 + 1u64) * 4u64
+    assert fb.px[i11] == 100u8 && fb.px[i11 + 1u64] == 100u8 && fb.px[i11 + 2u64] == 100u8
+    // Edge midpoint (2,0): hand-computed 62 per-channel.
+    assert fb.px[8u64] == 62u8 && fb.px[9u64] == 62u8 && fb.px[10u64] == 62u8
+}
+
+test "postfx: vignette clamps strength: negative is no-op, above 1 equals full" {
+    let fb_neg = fb_new(5u64, 5u64)
+    fb_clear(mut fb_neg, 100u8, 100u8, 100u8)
+    let ref_fb = fb_new(5u64, 5u64)
+    fb_clear(mut ref_fb, 100u8, 100u8, 100u8)
+    // Clamped to 0: every shade is 1 => bit-identical, nothing touched.
+    assert postfx_vignette(mut fb_neg, 0.5f32, 0.5f32, -1.0f32) == 0u64
+    assert pfx_same(fb_neg, ref_fb)
+    // Clamped to 1: element-wise identical to the strength-1.0 run.
+    let fb_hi = fb_new(5u64, 5u64)
+    fb_clear(mut fb_hi, 100u8, 100u8, 100u8)
+    let fb_full = fb_new(5u64, 5u64)
+    fb_clear(mut fb_full, 100u8, 100u8, 100u8)
+    let n_hi = postfx_vignette(mut fb_hi, 0.5f32, 0.5f32, 2.0f32)
+    let n_full = postfx_vignette(mut fb_full, 0.5f32, 0.5f32, 1.0f32)
+    assert n_hi == n_full
+    assert pfx_same(fb_hi, fb_full)
+}
+
+test "postfx: vignette refusals leave buffer untouched; radius 1 is a valid no-op" {
+    let fb = pfx_mixed()
+    let ref_fb = pfx_mixed()
+    assert postfx_vignette(mut fb, -0.1f32, 0.5f32, 1.0f32) == 0u64
+    assert pfx_same(fb, ref_fb)
+    assert postfx_vignette(mut fb, 1.5f32, 0.5f32, 1.0f32) == 0u64
+    assert pfx_same(fb, ref_fb)
+    assert postfx_vignette(mut fb, 0.5f32, 0.0f32, 1.0f32) == 0u64
+    assert pfx_same(fb, ref_fb)
+    assert postfx_vignette(mut fb, 0.5f32, -1.0f32, 1.0f32) == 0u64
+    assert pfx_same(fb, ref_fb)
+    // Degenerate 1x1 geometry (center-to-corner radius 0) refuses.
+    let one = fb_new(1u64, 1u64)
+    assert postfx_vignette(mut one, 0.5f32, 0.5f32, 1.0f32) == 0u64
+    // Empty buffer refuses.
+    let empty = fb_new(0u64, 0u64)
+    assert postfx_vignette(mut empty, 0.5f32, 0.5f32, 1.0f32) == 0u64
+    // radius 1.0 is VALID and a documented no-op: t <= 0 everywhere (t = 0
+    // exactly at the corners) => shade 1 => nothing touched.
+    let fb_r1 = pfx_mixed()
+    let ref_r1 = pfx_mixed()
+    assert postfx_vignette(mut fb_r1, 1.0f32, 0.5f32, 1.0f32) == 0u64
+    assert pfx_same(fb_r1, ref_r1)
+}
+
+test "postfx: chain applies the fixed order grayscale->invert->vignette (hand-computed)" {
+    let fb = fb_new(5u64, 5u64)
+    fb_clear(mut fb, 200u8, 100u8, 50u8)
+    // Hand-computed chain at (gray 1.0, invert 0.4, vignette 0.5/0.5/1.0):
+    //  stage 1: gray = 124.2 => every pixel (124,124,124), touched 25;
+    //  stage 2: luma 124/255 = 0.486 >= 0.4 => invert ALL => (131,131,131),
+    //           touched 25;
+    //  stage 3: same geometry as the standalone vignette pin => corners 0,
+    //           center 3x3 untouched, edge midpoints 131*0.62742 = 82.19
+    //           => 82, touched 16. Sum = 66.
+    let n = postfx_chain(mut fb, 1.0f32, 0.4f32, 0.5f32, 0.5f32, 1.0f32)
+    assert n == 66u64
+    // Corner (0,0) collapsed to zero, alpha preserved.
+    assert fb.px[0u64] == 0u8 && fb.px[1u64] == 0u8 && fb.px[2u64] == 0u8 && fb.px[3u64] == 255u8
+    // Center (2,2) survived both color stages untouched by the vignette.
+    let im = (2u64 * 5u64 + 2u64) * 4u64
+    assert fb.px[im] == 131u8 && fb.px[im + 1u64] == 131u8 && fb.px[im + 2u64] == 131u8
+    // Edge midpoint (2,0): 82 per-channel.
+    assert fb.px[8u64] == 82u8 && fb.px[9u64] == 82u8 && fb.px[10u64] == 82u8
+}
+
+test "postfx: chain order matters - invert-first yields different bytes" {
+    // Yellow (255,255,0) at invert threshold 0.5 separates the two orders:
+    //  FIXED order (gray -> invert): gray = 225.93 => (225,225,225); luma
+    //    0.886 >= 0.5 => invert => (30,30,30).
+    //  REVERSED (invert -> gray): luma 0.886 >= 0.5 => invert => (0,0,255);
+    //    gray = 29.07 => (29,29,29).
+    // 30 != 29: swapping stages changes the output element-wise. The chain
+    // runs with vignette radius 1.0 (documented no-op) to isolate the order
+    // effect; the manual reversed run calls the kernels directly.
+    let fb = fb_new(2u64, 1u64)
+    fb_set_pixel(mut fb, 0u64, 0u64, 255u8, 255u8, 0u8)
+    let n = postfx_chain(mut fb, 1.0f32, 0.5f32, 1.0f32, 0.5f32, 0.0f32)
+    assert n == 2u64
+    assert fb.px[0u64] == 30u8 && fb.px[1u64] == 30u8 && fb.px[2u64] == 30u8
+    // Black pixel (1,0) survives every stage unchanged.
+    assert fb.px[4u64] == 0u8 && fb.px[5u64] == 0u8 && fb.px[6u64] == 0u8
+    let fb_rev = fb_new(2u64, 1u64)
+    fb_set_pixel(mut fb_rev, 0u64, 0u64, 255u8, 255u8, 0u8)
+    let ni = postfx_invert(mut fb_rev, 0.5f32)
+    assert ni == 1u64
+    assert fb_rev.px[0u64] == 0u8 && fb_rev.px[1u64] == 0u8 && fb_rev.px[2u64] == 255u8
+    let ng = postfx_grayscale(mut fb_rev, 1.0f32)
+    assert ng == 1u64
+    assert fb_rev.px[0u64] == 29u8 && fb_rev.px[1u64] == 29u8 && fb_rev.px[2u64] == 29u8
+    // The two orders disagree element-wise on the pinned pixel.
+    assert fb_rev.px[0u64] != 30u8
+}
+
+test "postfx: chain refuses when ANY stage parameter is invalid (no partial application)" {
+    let fb = fb_new(3u64, 3u64)
+    fb_clear(mut fb, 100u8, 100u8, 100u8)
+    let ref_fb = fb_new(3u64, 3u64)
+    fb_clear(mut ref_fb, 100u8, 100u8, 100u8)
+    // Bad grayscale strength.
+    assert postfx_chain(mut fb, 2.0f32, 0.5f32, 0.5f32, 0.5f32, 1.0f32) == 0u64
+    assert pfx_same(fb, ref_fb)
+    assert postfx_chain(mut fb, -0.5f32, 0.5f32, 0.5f32, 0.5f32, 1.0f32) == 0u64
+    assert pfx_same(fb, ref_fb)
+    // Bad invert threshold.
+    assert postfx_chain(mut fb, 1.0f32, -0.1f32, 0.5f32, 0.5f32, 1.0f32) == 0u64
+    assert pfx_same(fb, ref_fb)
+    assert postfx_chain(mut fb, 1.0f32, 1.2f32, 0.5f32, 0.5f32, 1.0f32) == 0u64
+    assert pfx_same(fb, ref_fb)
+    // Bad vignette radius / softness.
+    assert postfx_chain(mut fb, 1.0f32, 0.5f32, 1.5f32, 0.5f32, 1.0f32) == 0u64
+    assert pfx_same(fb, ref_fb)
+    assert postfx_chain(mut fb, 1.0f32, 0.5f32, 0.5f32, 0.0f32, 1.0f32) == 0u64
+    assert pfx_same(fb, ref_fb)
+    // Degenerate 1x1 and empty buffers refuse the whole chain.
+    let one = fb_new(1u64, 1u64)
+    assert postfx_chain(mut one, 1.0f32, 0.5f32, 0.5f32, 0.5f32, 1.0f32) == 0u64
+    let empty = fb_new(0u64, 0u64)
+    assert postfx_chain(mut empty, 1.0f32, 0.5f32, 0.5f32, 0.5f32, 1.0f32) == 0u64
+}
+
+test "postfx: alpha preserved on every op" {
+    let fb = fb_new(4u64, 4u64)
+    let i = 0u64
+    while i < 16u64 {
+        let x = i % 4u64
+        let y = i / 4u64
+        fb_set_pixel(mut fb, x, y, (i * 53u64 % 256u64).to_u8(), (i * 97u64 % 256u64).to_u8(), (i * 31u64 % 256u64).to_u8())
+        fb.px[i * 4u64 + 3u64] = (i * 17u64 % 251u64 + 3u64).to_u8()
+        i = i + 1u64
+    }
+    // Snapshot the alpha lane element-wise.
+    let a0 = Vec.new<u8>()
+    let k = 0u64
+    while k < 16u64 {
+        a0.push(fb.px[k * 4u64 + 3u64])
+        k = k + 1u64
+    }
+    let _ = postfx_grayscale(mut fb, 1.0f32)
+    let k2 = 0u64
+    while k2 < 16u64 {
+        assert fb.px[k2 * 4u64 + 3u64] == a0[k2]
+        k2 = k2 + 1u64
+    }
+    let _ = postfx_invert(mut fb, 0.5f32)
+    let k3 = 0u64
+    while k3 < 16u64 {
+        assert fb.px[k3 * 4u64 + 3u64] == a0[k3]
+        k3 = k3 + 1u64
+    }
+    let _ = postfx_vignette(mut fb, 0.5f32, 0.5f32, 1.0f32)
+    let k4 = 0u64
+    while k4 < 16u64 {
+        assert fb.px[k4 * 4u64 + 3u64] == a0[k4]
+        k4 = k4 + 1u64
+    }
+}
+
+test "postfx: double-run identity across the whole chain" {
+    let fb1 = pfx_scene()
+    let n1 = postfx_chain(mut fb1, 1.0f32, 0.5f32, 0.6f32, 0.4f32, 1.0f32)
+    let fb2 = pfx_scene()
+    let n2 = postfx_chain(mut fb2, 1.0f32, 0.5f32, 0.6f32, 0.4f32, 1.0f32)
+    // Element-wise over the ENTIRE frame (never a folded hash) plus count
+    // identity.
+    assert n1 == n2
+    assert pfx_same(fb1, fb2)
+}

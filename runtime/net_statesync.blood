@@ -44,7 +44,11 @@ pub const SS_MODE_HOLD: u64 = 2u64
 
 /// One authoritative snapshot: the tick it describes plus its state-vector lanes.
 /// The tick duplicates lane 11 but keeps the record self-describing for bracket
-/// location without re-validating every read.
+/// location without re-validating every read. R72 contract: the two copies MUST
+/// agree - sss_record derives both from one world so they cannot diverge, and
+/// sss_arrive refuses any incoming pair whose tick field differs from the vec's
+/// lane 11 (a mismatched producer yields renders whose tick disagrees with the
+/// target: sss_render brackets on the field while exact-hit rebuilds keep lane 11).
 pub struct SsSnapshot {
     pub tick: u64
     pub vec: Vec<u64>
@@ -95,6 +99,10 @@ pub fn sss_make(w: World, interval: u64, delay_ticks: u64) -> SsClient {
 /// Server side: record the world when its tick lands on the snapshot cadence.
 /// Off-beat and stale (tick at or behind the newest recorded) refuse; past
 /// capacity the oldest snapshot evicts forward so the window moves with time.
+/// No tick/lane-11 validation is needed here: the tick field and the vec are
+/// BOTH derived from the same world in the same call (w.tick and
+/// world_state_vec(w)), so the pair agrees by construction - adding a check
+/// would only re-test the encoder against itself.
 pub fn sss_record(mut c: SsClient, w: World) -> bool {
     if w.tick % c.interval != 0u64 { return false }
     if w.tick <= c.last_tick && c.buf.len() > 0u64 { return false }
@@ -113,12 +121,19 @@ pub fn sss_record(mut c: SsClient, w: World) -> bool {
 }
 
 /// Client ingestion: the vec passes world_from_state_vec's strict matrix
-/// (malformed refuses), stale and duplicate ticks refuse, and an ent_n shrink
-/// refuses as the authority-reset signal - the caller then goes to
-/// sss_snap_authority. Returns the accepted tick.
+/// (malformed refuses), the tick argument must equal the vec's lane 11 (R72:
+/// a mismatched tick/lane-11 pair refuses before any buffer change - the
+/// snapshot must be self-consistent because sss_render trusts the tick field
+/// for bracket location while exact-hit rebuilds keep lane 11), stale and
+/// duplicate ticks refuse, and an ent_n shrink refuses as the authority-reset
+/// signal - the caller then goes to sss_snap_authority. Every refusal returns
+/// .None with zero buffer mutation. Returns the accepted tick.
 pub fn sss_arrive(mut c: SsClient, tick: u64, vec: Vec<u64>) -> Option<u64> {
     let probe = world_from_state_vec(vec.clone())
     if probe.is_none() { return .None }
+    // Self-consistency gate (after the strict matrix so lane 11 is in bounds):
+    // the snapshot's tick field and its tick lane must name the same tick.
+    if vec[11] != tick { return .None }
     if tick <= c.last_tick { return .None }
     if c.buf.len() > 0u64 {
         let prev = c.buf[c.buf.len() - 1u64]
@@ -229,6 +244,13 @@ pub fn sss_render(c: SsClient, now_tick: u64) -> Option<(World, u64)> {
 /// Snap-to-authority heal: adopt an authoritative vec as the only snapshot.
 /// Malformed vectors refuse with zero buffer change (the ls_inject precedent);
 /// acceptance clears the window and reseeds, so the next render is the authority.
+/// No tick/lane-11 cross-check applies here by design: this path seeds a single
+/// snapshot and DERIVES its tick field from the vec's own lane 11 (vtick below),
+/// so there is no second source of truth that could disagree - the mismatch
+/// class sss_arrive guards does not exist on this path. The strict matrix above
+/// remains the only validation; a lane-11 > 0 rule was considered and rejected
+/// because it would refuse legitimate tick-0 authority resets (early-session
+/// heals) without addressing the observation.
 pub fn sss_snap_authority(mut c: SsClient, vec: Vec<u64>) -> bool {
     let probe = world_from_state_vec(vec.clone())
     if probe.is_none() { return false }

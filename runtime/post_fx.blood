@@ -1,0 +1,193 @@
+namespace niubee.runtime
+
+// Post-FX chain kernel (campaign 4 round 72, rendering-depth arc; gap
+// re-survey 9 item 1: "post-FX chain over framebuffer is the cheaper
+// alternative (~100 lines)"): a deterministic, CPU-only post-processing chain
+// over the software Framebuffer - grayscale, threshold invert and radial
+// vignette composed in a FIXED documented order. ADDITIVE slice (skin/shadow
+// precedent): zero existing-file changes; every op is a pure read-modify-write
+// over fb.px following shadow_apply's pixel idiom (shadow_map.blood:280-282)
+// and sw_byte's clamp-then-truncate byte form (render.blood:60,
+// shadow_map.blood shad_byte). This module is unrelated to the packed-u64
+// color helpers col_grayscale/col_invert (engine_extras.blood:4193, :755):
+// those operate on single packed colors, this is the whole-frame pixel lane.
+//
+// Pipeline shape (all pure f32/u8 arithmetic, insertion-order iteration, no
+// RNG, no clock => wasip1-safe like every other kernel):
+//   1. postfx_grayscale - luma-weighted blend toward Rec.601 gray.
+//   2. postfx_invert    - RGB inversion gated by a luma threshold.
+//   3. postfx_vignette  - radial darkening from the frame center.
+//   4. postfx_chain     - the three stages in the fixed order above.
+//
+// Documented, load-bearing choices (pinned element-wise in post_fx_tests):
+//   - Luma: Rec.601 weights R 0.299 / G 0.587 / B 0.114 (sum 1.0), computed
+//     on the 0..255 channels and normalized to 0..1 by dividing by 255.
+//   - Byte conversion: clamp to 0..255 then truncate toward zero via to_u8
+//     (the shad_byte/sw_byte precedent) - NOT round-to-nearest.
+//   - Alpha: every op preserves px[i+3] EXACTLY (never read into the math,
+//     never written); the touched-pixel counts below never count alpha.
+//   - Touched count: a pixel counts iff at least one of its three RGB output
+//     bytes DIFFERS from its input byte. strength 0 / no-op stages therefore
+//     return 0 and leave the buffer bit-identical.
+//   - Refusal forms (fail-closed, buffer untouched, return 0): empty pixel
+//     buffer (w*h == 0); grayscale strength or invert threshold outside
+//     0..1; vignette radius outside 0..1, softness <= 0, or degenerate 1x1
+//     geometry (center-to-corner max radius 0 makes d/max_r undefined).
+//     postfx_chain validates ALL stage parameters up front: if ANY stage
+//     would refuse, the whole chain refuses - there is no partial application.
+//   - Vignette strength is CLAMPED into 0..1 (not refused): negative behaves
+//     as 0 (no-op), above 1 as 1 (full darkening).
+//   - Invert boundary inclusivity: a pixel is inverted when its luma is
+//     >= mask_luma_above (INCLUSIVE; threshold 0.0 therefore inverts pure
+//     black, threshold 1.0 only pure white).
+//   - Vignette falloff: t = clamp((d/max_r - radius) / softness, 0, 1),
+//     shade = 1 - strength * smoothstep(t) with smoothstep(t) = t*t*(3-2t);
+//     each RGB channel is multiplied by shade. d is the Euclidean distance
+//     from the pixel coord to the center ((w-1)/2, (h-1)/2); max_r is the
+//     center-to-corner distance, so t reaches 1 exactly at the corners.
+//     radius 0 vignettes the whole frame; radius 1 is a valid no-op.
+//   - Chain order is FIXED: grayscale -> invert -> vignette. The order is
+//     observable: swapping stages changes output element-wise (pinned in
+//     post_fx_tests), e.g. (200,0,0) at invert threshold 0.4 ends (59,59,59)
+//     in the fixed order but (195,195,195) when invert runs first.
+
+/// Rec.601 luma weight for the red channel (weights sum to 1.0).
+const POSTFX_LUMA_R: f32 = 0.299f32
+/// Rec.601 luma weight for the green channel.
+const POSTFX_LUMA_G: f32 = 0.587f32
+/// Rec.601 luma weight for the blue channel.
+const POSTFX_LUMA_B: f32 = 0.114f32
+
+/// Clamp a 0..255-scaled channel to an RGBA byte (the shad_byte precedent,
+/// shadow_map.blood:73-75, reused verbatim): out-of-range values saturate,
+/// in-range values TRUNCATE toward zero (never round).
+fn postfx_byte(v: f32) -> u8 {
+    if v < 0.0f32 { 0u8 } else { if v > 255.0f32 { 255u8 } else { v.to_u8() } }
+}
+
+/// Rec.601 luma of one RGB triple, normalized to 0..1 (documented weights
+/// POSTFX_LUMA_R/G/B). Pure arithmetic: identical on every host.
+pub fn postfx_luma(r: u8, g: u8, b: u8) -> f32 {
+    (POSTFX_LUMA_R * r.to_f32() + POSTFX_LUMA_G * g.to_f32() + POSTFX_LUMA_B * b.to_f32()) / 255.0f32
+}
+
+/// Blend every pixel toward its Rec.601 gray by `strength` (0 = bit-identical
+/// no-op, 1 = full gray; out-of-range strength REFUSES: buffer untouched,
+/// returns 0). Per channel: out = c * (1 - strength) + gray * strength, where
+/// gray = 0.299*R + 0.587*G + 0.114*B on the 0..255 channels; the result is
+/// clamped and truncated by postfx_byte. Alpha is preserved exactly. Returns
+/// the number of pixels whose RGB bytes changed (touched-pixel contract).
+pub fn postfx_grayscale(mut fb: Framebuffer, strength: f32) -> u64 {
+    if fb.px.len() == 0u64 { return 0u64 }
+    if strength < 0.0f32 || strength > 1.0f32 { return 0u64 }
+    let inv = 1.0f32 - strength
+    let touched = 0u64
+    for y in 0..fb.h {
+        for x in 0..fb.w {
+            let i = fb_offset(fb.w, x, y)
+            let r0 = fb.px[i]
+            let g0 = fb.px[i + 1u64]
+            let b0 = fb.px[i + 2u64]
+            let gray = POSTFX_LUMA_R * r0.to_f32() + POSTFX_LUMA_G * g0.to_f32() + POSTFX_LUMA_B * b0.to_f32()
+            let nr = postfx_byte(r0.to_f32() * inv + gray * strength)
+            let ng = postfx_byte(g0.to_f32() * inv + gray * strength)
+            let nb = postfx_byte(b0.to_f32() * inv + gray * strength)
+            if nr != r0 || ng != g0 || nb != b0 {
+                fb.px[i] = nr
+                fb.px[i + 1u64] = ng
+                fb.px[i + 2u64] = nb
+                touched = touched + 1u64
+            }
+        }
+    }
+    return touched
+}
+
+/// Invert RGB (255 - c per channel) for every pixel whose Rec.601 luma is
+/// >= mask_luma_above (INCLUSIVE boundary, documented + pinned); pixels below
+/// the threshold are never touched. Threshold outside 0..1 REFUSES (buffer
+/// untouched, returns 0). Alpha is preserved exactly. Returns the number of
+/// inverted (touched) pixels.
+pub fn postfx_invert(mut fb: Framebuffer, mask_luma_above: f32) -> u64 {
+    if fb.px.len() == 0u64 { return 0u64 }
+    if mask_luma_above < 0.0f32 || mask_luma_above > 1.0f32 { return 0u64 }
+    let touched = 0u64
+    for y in 0..fb.h {
+        for x in 0..fb.w {
+            let i = fb_offset(fb.w, x, y)
+            let l = postfx_luma(fb.px[i], fb.px[i + 1u64], fb.px[i + 2u64])
+            if l >= mask_luma_above {
+                fb.px[i] = 255u8 - fb.px[i]
+                fb.px[i + 1u64] = 255u8 - fb.px[i + 1u64]
+                fb.px[i + 2u64] = 255u8 - fb.px[i + 2u64]
+                touched = touched + 1u64
+            }
+        }
+    }
+    return touched
+}
+
+/// Radial vignette: darken RGB toward the frame center by a smoothstep
+/// falloff (documented formula in the module header). `radius` (0..1) is the
+/// undarkened core as a fraction of the center-to-corner distance; `softness`
+/// (> 0) is the falloff width beyond the core; `strength` is CLAMPED into
+/// 0..1 (negative = no-op, above 1 = full darkening). Refusals (buffer
+/// untouched, returns 0): empty pixel buffer, radius outside 0..1, softness
+/// <= 0, degenerate 1x1 geometry. Alpha is preserved exactly. Returns the
+/// number of pixels whose RGB bytes changed.
+pub fn postfx_vignette(mut fb: Framebuffer, radius: f32, softness: f32, strength: f32) -> u64 {
+    if fb.px.len() == 0u64 { return 0u64 }
+    if radius < 0.0f32 || radius > 1.0f32 { return 0u64 }
+    if softness <= 0.0f32 { return 0u64 }
+    let cx = (fb.w - 1u64).to_f32() * 0.5f32
+    let cy = (fb.h - 1u64).to_f32() * 0.5f32
+    let max_r = std.f32.sqrt(cx * cx + cy * cy)
+    if max_r == 0.0f32 { return 0u64 }
+    let s = if strength < 0.0f32 { 0.0f32 } else { if strength > 1.0f32 { 1.0f32 } else { strength } }
+    let touched = 0u64
+    for y in 0..fb.h {
+        for x in 0..fb.w {
+            let dx = x.to_f32() - cx
+            let dy = y.to_f32() - cy
+            let d = std.f32.sqrt(dx * dx + dy * dy)
+            let t = (d / max_r - radius) / softness
+            let tc = if t < 0.0f32 { 0.0f32 } else { if t > 1.0f32 { 1.0f32 } else { t } }
+            let sm = tc * tc * (3.0f32 - 2.0f32 * tc)
+            let shade = 1.0f32 - s * sm
+            let i = fb_offset(fb.w, x, y)
+            let nr = postfx_byte(fb.px[i].to_f32() * shade)
+            let ng = postfx_byte(fb.px[i + 1u64].to_f32() * shade)
+            let nb = postfx_byte(fb.px[i + 2u64].to_f32() * shade)
+            if nr != fb.px[i] || ng != fb.px[i + 1u64] || nb != fb.px[i + 2u64] {
+                fb.px[i] = nr
+                fb.px[i + 1u64] = ng
+                fb.px[i + 2u64] = nb
+                touched = touched + 1u64
+            }
+        }
+    }
+    return touched
+}
+
+/// The documented fixed-order chain: postfx_grayscale(gray_strength) ->
+/// postfx_invert(invert_threshold) -> postfx_vignette(vig_radius,
+/// vig_softness, vig_strength). ORDER MATTERS: swapping stages changes the
+/// output element-wise (pinned in post_fx_tests). Fail-closed composition:
+/// ALL stage parameters are validated up front - if ANY stage would refuse
+/// (including the degenerate 1x1 vignette geometry), the whole chain refuses
+/// with the buffer untouched; there is no partial application. Returns the
+/// SUM of the three stages' touched-pixel counts.
+pub fn postfx_chain(mut fb: Framebuffer, gray_strength: f32, invert_threshold: f32, vig_radius: f32, vig_softness: f32, vig_strength: f32) -> u64 {
+    if fb.px.len() == 0u64 { return 0u64 }
+    if gray_strength < 0.0f32 || gray_strength > 1.0f32 { return 0u64 }
+    if invert_threshold < 0.0f32 || invert_threshold > 1.0f32 { return 0u64 }
+    if vig_radius < 0.0f32 || vig_radius > 1.0f32 { return 0u64 }
+    if vig_softness <= 0.0f32 { return 0u64 }
+    // Degenerate vignette geometry (1x1 => center-to-corner radius 0): the
+    // vignette stage would refuse, so the whole chain refuses (fail-closed).
+    if fb.w == 1u64 && fb.h == 1u64 { return 0u64 }
+    let n1 = postfx_grayscale(mut fb, gray_strength)
+    let n2 = postfx_invert(mut fb, invert_threshold)
+    let n3 = postfx_vignette(mut fb, vig_radius, vig_softness, vig_strength)
+    return n1 + n2 + n3
+}
