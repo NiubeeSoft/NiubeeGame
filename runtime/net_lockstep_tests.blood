@@ -42,3 +42,25 @@ test "engine: lockstep session records replays and localizes input divergence" {
     let rp = ls_reresim(la, 100u64)
     assert world_fingerprint(rp) == world_fingerprint(la.s.world)
 }
+
+test "engine: lock advance fires on completion and refuses otherwise" {
+    // A fresh session sits at level zero and refuses to advance.
+    let fresh = ls_new(42u64)
+    assert ls_level(fresh) == 0u64
+    assert !ls_advance(mut fresh)
+    assert ls_level(fresh) == 0u64
+    // A crafted completed session (zero orbs alive, positive total) advances.
+    let w = new_world()
+    let gs = GameSession { base_seed: 42u64, index: 0u64, world: w, total_orbs: 40u64, cleared: 0u64 }
+    let done = LockSession { s: gs, inputs: Vec.new<u64>(), beat: net_beat_new(10u64) }
+    assert ls_level(done) == 0u64
+    assert ls_advance(mut done)
+    // The advanced session loads the next level deterministically.
+    assert ls_level(done) == 1u64
+    assert done.s.cleared == 1u64
+    assert done.s.world.tick == 0u64
+    assert done.s.total_orbs == 40u64
+    // The fresh next level has live orbs: a second advance refuses.
+    assert !ls_advance(mut done)
+    assert ls_level(done) == 1u64
+}
