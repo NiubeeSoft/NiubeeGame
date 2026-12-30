@@ -24,6 +24,9 @@ echo "$OUT" | grep -q "\[rngdemo\] cap_tick=120 rng_bit_equal=1" || { echo "FAIL
 echo "$OUT" | grep -q "\[rngdemo\] resume fa_eq_fb=1 fold_eq=1" || { echo "FAIL: resume series/fold identity broken"; exit 1; }
 echo "$OUT" | grep -q "\[rngdemo\] zero_norm=1" || { echo "FAIL: zero-state normalization pin broken"; exit 1; }
 echo "$OUT" | grep -q "\[rngdemo\] dual=true" || { echo "FAIL: scenario double-run identity failed"; exit 1; }
+# Round 67 item A1': the v3 migration phase joins the green gate (R59 had it
+# informational-only; the first gated run verified mig=1 passes today).
+echo "$OUT" | grep -q "\[rngdemo\] mig=1" || { echo "FAIL: v3 migration phase did not verify"; exit 1; }
 
 echo "building rng.demo (wasm32-wasip1) ..."
 blood build rng.demo.main --target wasm32-wasip1 -o "$WORK/rng.wasm"
@@ -38,5 +41,6 @@ echo "$WOUT" | grep -q "\[rngdemo\] checks green" || { echo "FAIL: wasip1 leg no
 echo "$WOUT" | grep -q "\[rngdemo\] cap_tick=120 rng_bit_equal=1" || { echo "FAIL: wasip1 capture contract broken"; exit 1; }
 echo "$WOUT" | grep -q "\[rngdemo\] resume fa_eq_fb=1 fold_eq=1" || { echo "FAIL: wasip1 resume contract broken"; exit 1; }
 echo "$WOUT" | grep -q "\[rngdemo\] zero_norm=1" || { echo "FAIL: wasip1 zero-norm pin broken"; exit 1; }
+echo "$WOUT" | grep -q "\[rngdemo\] mig=1" || { echo "FAIL: wasip1 v3 migration phase did not verify"; exit 1; }
 
 echo "rng-demo check: native + wasip1 all green"
