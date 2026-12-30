@@ -157,10 +157,21 @@ function onMsg(ev) {
     if (!helloAcked[m.id]) {
       helloAcked[m.id] = true;
       post({ t:"HELLO_ACK" });
-      // Late-join recovery: resend the full applied input history so a peer whose
-      // listener came up after our early broadcasts can fill its gaps - boot order
-      // must not matter (a missed INPUT{t} would deadlock the gated peer forever).
-      post({ t:"HIST_SYNC", words: hist.slice(0, tick) });
+      // Late-join recovery: resend every word we have APPLIED or SCHEDULED (hist
+      // plus ownWords through tick+D, -1 marking gaps) so a peer whose listener
+      // came up after our early broadcasts can fill its gaps. Applied history alone
+      // was insufficient: a word is broadcast at SCHEDULE time (executing tick t
+      // writes ownWords[t+D] and sends INPUT{t+D}) but only lands in hist when tick
+      // t executes - a sync fired early missed exactly the near-future words a
+      // joining peer gates on first, the residual 5/2 stall. Boot order must not
+      // matter (a missed INPUT{t} deadlocks the gated peer forever).
+      const syncWords = [];
+      for (let i = 0; i <= tick + D; i++) {
+        if (hist[i] !== undefined) syncWords.push(hist[i]);
+        else if (ownWords[i] !== undefined) syncWords.push(ownWords[i]);
+        else syncWords.push(-1);
+      }
+      post({ t:"HIST_SYNC", words: syncWords });
     }
     return;
   }
@@ -169,7 +180,8 @@ function onMsg(ev) {
     if (!(m.id in received)) received[m.id] = {};
     const slot = received[m.id];
     for (let i = 0; i < m.words.length; i++) {
-      if (slot[i] === undefined) slot[i] = m.words[i];
+      const w = m.words[i];
+      if (w >= 0 && slot[i] === undefined) slot[i] = w;
     }
     return;
   }
