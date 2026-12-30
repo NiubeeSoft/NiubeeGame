@@ -160,3 +160,126 @@ test "skin: identical inputs deform identically" {
         i = i + 1u64
     }
 }
+// ---------------------------------------------------------------------------
+// Skinning arc R2 (campaign-4 round 40): bind-pose capture and the IK angle
+// bridge. The capture carries a self-validating invariant - re-skinning at the
+// bind pose reproduces the authored mesh up to trigonometric rounding - and
+// the angle bridge is forward-checked against the gated ik_two_bone kernel.
+
+fn sk_fk_chain(rx: f32, ry: f32, l1: f32, l2: f32, sh: f32, el: f32) -> Vec<Vec3> {
+    // Three bones: bone0's head is the chain root, bone1's head the elbow,
+    // bone2's head the wrist - skel_fk reports JOINT positions, so the end
+    // effector needs the third segment.
+    let bones = [
+        SkelBone { parent: -1i64, ox: rx, oy: ry, ang: sh },
+        SkelBone { parent: 0i64, ox: l1, oy: 0.0f32, ang: el },
+        SkelBone { parent: 1i64, ox: l2, oy: 0.0f32, ang: 0.0f32 },
+    ]
+    return skel_fk(bones, 3u64)
+}
+
+test "skin: bind capture re-skins to the authored mesh at bind pose" {
+    let m = mesh_new()
+    let _a = mesh_add_vert(mut m, v3(5.0f32, 3.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    let _b = mesh_add_vert(mut m, v3(-2.0f32, 7.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    let _c = mesh_add_vert(mut m, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    let xf = Vec.new<SkelXform>()
+    xf.push(SkelXform { x: 1.0f32, y: 2.0f32, ang: 0.6f32 })
+    xf.push(SkelXform { x: 4.0f32, y: 4.0f32, ang: -0.3f32 })
+    let bone_of = Vec.new<u64>()
+    bone_of.push(0u64)
+    bone_of.push(1u64)
+    bone_of.push(0u64)
+    let binds = skel_bind_capture(m, xf, bone_of, 3u64)
+    assert binds.len() == 3u64
+    let (dm, bound) = skel_skin(m, xf, binds, 3u64)
+    assert bound == 3u64
+    // The identity invariant: capture then skin at the same pose returns the
+    // authored positions up to trigonometric rounding.
+    assert sk_vclose(dm.verts[0].pos.x, 5.0f32, 1.0e-4)
+    assert sk_vclose(dm.verts[0].pos.y, 3.0f32, 1.0e-4)
+    assert sk_vclose(dm.verts[1].pos.x, -2.0f32, 1.0e-4)
+    assert sk_vclose(dm.verts[1].pos.y, 7.0f32, 1.0e-4)
+    assert sk_vclose(dm.verts[2].pos.x, 0.0f32, 1.0e-4)
+    assert sk_vclose(dm.verts[2].pos.y, 0.0f32, 1.0e-4)
+}
+
+test "skin: capture marks invalid binds and skin passes them through" {
+    let m = mesh_new()
+    let _a = mesh_add_vert(mut m, v3(5.0f32, 3.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    let _b = mesh_add_vert(mut m, v3(-2.0f32, 7.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    let _c = mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    let xf = Vec.new<SkelXform>()
+    xf.push(SkelXform { x: 1.0f32, y: 2.0f32, ang: 0.6f32 })
+    xf.push(SkelXform { x: 4.0f32, y: 4.0f32, ang: -0.3f32 })
+    // Vertex 1 binds out of range; vertex 2 has no bone_of entry at all.
+    let bone_of = Vec.new<u64>()
+    bone_of.push(0u64)
+    bone_of.push(99u64)
+    let binds = skel_bind_capture(m, xf, bone_of, 3u64)
+    assert binds.len() == 3u64
+    let (dm, bound) = skel_skin(m, xf, binds, 3u64)
+    assert bound == 1u64
+    // Invalid vertices keep their authored positions untouched.
+    assert dm.verts[1].pos.x == -2.0f32 && dm.verts[1].pos.y == 7.0f32
+    assert dm.verts[2].pos.x == 1.0f32 && dm.verts[2].pos.y == 1.0f32
+    // The valid one still satisfies the identity invariant.
+    assert sk_vclose(dm.verts[0].pos.x, 5.0f32, 1.0e-4)
+    assert sk_vclose(dm.verts[0].pos.y, 3.0f32, 1.0e-4)
+}
+
+test "skin: ik angle bridge forward-checks against ik_two_bone" {
+    // Reachable target: the FK chain built from the solved angles lands on it.
+    let (sh, el) = ik_chain_angles(0.0f32, 0.0f32, 10.0f32, 8.0f32, 12.0f32, 5.0f32)
+    let fk = sk_fk_chain(0.0f32, 0.0f32, 10.0f32, 8.0f32, sh, el)
+    let r = ik_two_bone(0.0f32, 0.0f32, 10.0f32, 8.0f32, 12.0f32, 5.0f32)
+    // The wrist lands on the target...
+    assert sk_vclose(fk[2].x, 12.0f32, 1.0e-4)
+    assert sk_vclose(fk[2].y, 5.0f32, 1.0e-4)
+    // ...and the elbow agrees with the point solver's middle joint.
+    assert sk_vclose(fk[1].x, r.mx, 1.0e-4)
+    assert sk_vclose(fk[1].y, r.my, 1.0e-4)
+    // A second reachable target in another quadrant.
+    let (sh2, el2) = ik_chain_angles(3.0f32, -2.0f32, 6.0f32, 5.0f32, -1.0f32, 1.0f32)
+    let fk2 = sk_fk_chain(3.0f32, -2.0f32, 6.0f32, 5.0f32, sh2, el2)
+    assert sk_vclose(fk2[2].x, -1.0f32, 1.0e-4)
+    assert sk_vclose(fk2[2].y, 1.0f32, 1.0e-4)
+}
+
+test "skin: ik degenerate branches mirror ik_two_bone" {
+    // Beyond full reach: straight stretch, elbow angle zero.
+    let (sh, el) = ik_chain_angles(0.0f32, 0.0f32, 10.0f32, 8.0f32, 100.0f32, 0.0f32)
+    assert sk_vclose(el, 0.0f32, 1.0e-6)
+    let fk = sk_fk_chain(0.0f32, 0.0f32, 10.0f32, 8.0f32, sh, el)
+    assert sk_vclose(fk[2].x, 18.0f32, 1.0e-4)
+    assert sk_vclose(fk[2].y, 0.0f32, 1.0e-4)
+    // Inside the dead zone: collinear fold, elbow angle pi.
+    let (sh3, el3) = ik_chain_angles(0.0f32, 0.0f32, 10.0f32, 8.0f32, 1.0f32, 0.0f32)
+    let pi = 3.14159265f32
+    assert sk_vclose(el3, pi, 1.0e-5) || sk_vclose(el3, -pi, 1.0e-5)
+    let fk3 = sk_fk_chain(0.0f32, 0.0f32, 10.0f32, 8.0f32, sh3, el3)
+    assert sk_vclose(fk3[2].x, 2.0f32, 1.0e-4)
+    assert sk_vclose(fk3[2].y, 0.0f32, 1.0e-4)
+    // Zero distance: finite angles degenerating along +x.
+    let (sh0, el0) = ik_chain_angles(0.0f32, 0.0f32, 10.0f32, 8.0f32, 0.0f32, 0.0f32)
+    assert sk_vclose(sh0, 0.0f32, 1.0e-6)
+    assert sk_vclose(el0, pi, 1.0e-5) || sk_vclose(el0, -pi, 1.0e-5)
+}
+
+test "skin: ik bridge and capture are dual-run identical" {
+    let (sa, ea) = ik_chain_angles(1.0f32, 2.0f32, 7.0f32, 4.0f32, 5.0f32, -3.0f32)
+    let (sb, eb) = ik_chain_angles(1.0f32, 2.0f32, 7.0f32, 4.0f32, 5.0f32, -3.0f32)
+    assert sa == sb && ea == eb
+    let m = mesh_new()
+    let _a = mesh_add_vert(mut m, v3(2.0f32, 2.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    let xf = Vec.new<SkelXform>()
+    xf.push(SkelXform { x: 0.0f32, y: 0.0f32, ang: 0.4f32 })
+    let bone_of = Vec.new<u64>()
+    bone_of.push(0u64)
+    let ba = skel_bind_capture(m, xf, bone_of, 1u64)
+    let bb = skel_bind_capture(m, xf, bone_of, 1u64)
+    assert ba.len() == 1u64 && bb.len() == 1u64
+    assert ba[0].bone == bb[0].bone
+    assert ba[0].ox == bb[0].ox
+    assert ba[0].oy == bb[0].oy
+}

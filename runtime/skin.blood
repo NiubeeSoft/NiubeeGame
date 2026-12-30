@@ -106,3 +106,54 @@ pub fn skel_skin(m: Mesh, xf: Vec<SkelXform>, binds: Vec<SkinBind>, vert_n: u64)
     }
     return (out, bound)
 }
+
+/// Bind-pose capture: derive each vertex's LOCAL-frame offset from its bone
+/// joint so re-skinning at the bind pose reproduces the authored mesh (Godot
+/// Skin modifier bind-pose parity). The offset is the inverse-rotated delta
+/// from the bone's bind-pose joint: ox = dx*cos(a) + dy*sin(a),
+/// oy = dy*cos(a) - dx*sin(a), which skel_skin's forward rotation undoes
+/// exactly up to trigonometric rounding. Vertices whose bone index is out of
+/// range (or whose bone_of entry is missing) receive the xf.len() sentinel -
+/// always outside every valid index - so skel_skin's range check passes them
+/// through untouched. z is ignored (2D bind). One entry per vertex keeps the
+/// binds vector parallel to the vertex range.
+pub fn skel_bind_capture(m: Mesh, xf: Vec<SkelXform>, bone_of: Vec<u64>, vert_n: u64) -> Vec<SkinBind> {
+    let out = Vec.new<SkinBind>()
+    let cnt = if vert_n < m.vert_n { vert_n } else { m.vert_n }
+    let i = 0u64
+    while i < cnt {
+        let bd = if i < bone_of.len() { bone_of[i] } else { xf.len() }
+        let vt = m.verts[i]
+        if bd < xf.len() {
+            let x = xf[bd]
+            let dx = vt.pos.x - x.x
+            let dy = vt.pos.y - x.y
+            let c = std.f32.cos(x.ang)
+            let s = std.f32.sin(x.ang)
+            out.push(SkinBind { bone: bd, ox: dx * c + dy * s, oy: dy * c - dx * s })
+        } else {
+            out.push(SkinBind { bone: xf.len(), ox: 0.0f32, oy: 0.0f32 })
+        }
+        i = i + 1u64
+    }
+    return out
+}
+
+
+/// Two-bone IK solved into LOCAL bone angles - the bridge welding ik_two_bone's
+/// point solution onto the FK/skin path: bone0 (parent-less root) carries the
+/// shoulder angle toward the solved middle joint, bone1 carries the elbow angle
+/// relative to it. Geometry stays entirely in the gated ik_two_bone kernel;
+/// this adds only the angle extraction via std.f32.atan2 (compile-probe
+/// verified present - the survey had flagged it unconfirmed; cross-platform
+/// determinism rides the c4_b6 gate batch). Degenerate branches mirror
+/// ik_two_bone exactly: beyond full reach the chain stretches collinearly
+/// (elbow angle 0), inside the dead zone it folds collinearly (elbow angle
+/// pi), and a zero-distance target degenerates along +x. Pure f32,
+/// deterministic, iteration-free.
+pub fn ik_chain_angles(rx: f32, ry: f32, l1: f32, l2: f32, tx: f32, ty: f32) -> (f32, f32) {
+    let r = ik_two_bone(rx, ry, l1, l2, tx, ty)
+    let shoulder = std.f32.atan2(r.my - ry, r.mx - rx)
+    let elbow = std.f32.atan2(r.ey - r.my, r.ex - r.mx) - shoulder
+    return (shoulder, elbow)
+}
