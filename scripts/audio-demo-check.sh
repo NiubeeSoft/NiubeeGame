@@ -24,7 +24,7 @@ blood build audio.demo.main --dev -o "$WORK/audio-demo"
 OUT=$("$WORK/audio-demo")
 echo "$OUT"
 echo "$OUT" | grep -q "\[audemo\] checks green" || { echo "FAIL: audio-demo checks not green"; exit 1; }
-echo "$OUT" | grep -q "\[audemo\] doppler=1 atten=1 fade=1 loop=1 bands=1 seek=1 dual=true" || { echo "FAIL: audio-demo stage flags broken"; exit 1; }
+echo "$OUT" | grep -q "\[audemo\] doppler=1 atten=1 fade=1 loop=1 bands=1 seek=1 aud=1 dual=true" || { echo "FAIL: audio-demo stage flags broken"; exit 1; }
 
 echo "building audio.demo (wasm32-wasip1) ..."
 blood build audio.demo.main --target wasm32-wasip1 -o "$WORK/audio.wasm"
@@ -36,6 +36,6 @@ WOUT=$(node scripts/run-wasm.js "$WORK/audio.wasm")
 [ "$WOUT" = "$OUT" ] || { echo "FAIL: wasip1 output diverged from native"; exit 1; }
 echo "$WOUT"
 echo "$WOUT" | grep -q "\[audemo\] checks green" || { echo "FAIL: wasip1 leg not green"; exit 1; }
-echo "$WOUT" | grep -q "\[audemo\] doppler=1 atten=1 fade=1 loop=1 bands=1 seek=1 dual=true" || { echo "FAIL: wasip1 stage flags broken"; exit 1; }
+echo "$WOUT" | grep -q "\[audemo\] doppler=1 atten=1 fade=1 loop=1 bands=1 seek=1 aud=1 dual=true" || { echo "FAIL: wasip1 stage flags broken"; exit 1; }
 
 echo "audio-demo check: native + wasip1 all green"

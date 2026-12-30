@@ -128,7 +128,66 @@ fn ad_tone(freq: f32, n: u64, sr: u64) -> Vec<f32> {
 /// observation series, the printed detail series, and the seven stage flags.
 /// ad_run_beta is a distinct top-level twin - the two must agree element-wise
 /// and on every flag (double-run identity, stage g).
-fn ad_run_alpha() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
+/// Stage 9 (campaign-4 round 66): the last test-only surfaces of the audio kernel
+/// get consumer proofs - aud_playing lifecycle and aud_orientation_gain (re-survey
+/// 6 N-5 residual; closed by the campaign's established consumer-proof pattern).
+/// Hand-computed expectations follow the documented formula at
+/// runtime/audio_comp.blood:484-505: front (dot >= 0) passes 1.0, rear (dot < 0)
+/// takes AUD_REAR_GAIN, degenerate distance or forward length returns 1.0, unknown
+/// ids return 0.0 / false. Listener forward defaults to (0,0,-1) (camera
+/// convention, audio_comp.blood:113), so "front" is negative z.
+fn ad_stage_lifecycle(mut obs: Vec<u64>) -> u64 {
+    let w = niubee.runtime.aud_world_new(niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), 1024u64)
+    // Front emitter (negative z along forward), rear emitter (positive z), and a
+    // non-loop player with a short stream for the natural-end pin.
+    assert niubee.runtime.aud_add_player(mut w, 10u64, niubee.runtime.v3(0.0f32, 0.0f32, -2.0f32), 1.0f32, 0.0f32, true)
+    assert niubee.runtime.aud_add_player(mut w, 11u64, niubee.runtime.v3(0.0f32, 0.0f32, 2.0f32), 1.0f32, 0.0f32, true)
+    assert niubee.runtime.aud_add_player(mut w, 12u64, niubee.runtime.v3(0.0f32, 0.0f32, -1.0f32), 1.0f32, 0.0f32, false)
+    let tone = ad_tone(440.0f32, 64u64, 1024u64)
+    assert niubee.runtime.aud_set_stream(mut w, 10u64, tone.view_of())
+    assert niubee.runtime.aud_set_stream(mut w, 11u64, tone.view_of())
+    assert niubee.runtime.aud_set_stream(mut w, 12u64, tone.view_of())
+    // aud_play is the lifecycle op that arms playback (audio_comp.blood:167-175,
+    // requires an assigned stream) - another surface this stage now consumes.
+    assert niubee.runtime.aud_play(mut w, 10u64)
+    assert niubee.runtime.aud_play(mut w, 11u64)
+    assert niubee.runtime.aud_play(mut w, 12u64)
+    let ok = 1u64
+    // Orientation gains: front 1.0, rear AUD_REAR_GAIN, coincident 1.0, unknown 0.0.
+    let g_front = niubee.runtime.aud_orientation_gain(w, 10u64)
+    let g_rear = niubee.runtime.aud_orientation_gain(w, 11u64)
+    let g_coin = niubee.runtime.aud_orientation_gain(w, 12u64)
+    let g_unk = niubee.runtime.aud_orientation_gain(w, 999u64)
+    obs.push(ad_q(g_front))
+    obs.push(ad_q(g_rear))
+    obs.push(ad_q(g_coin))
+    obs.push(ad_q(g_unk))
+    if !ad_close(g_front, 1.0f32, AD_TOL) { ok = 0u64 }
+    if !ad_close(g_rear, niubee.runtime.AUD_REAR_GAIN, AD_TOL) { ok = 0u64 }
+    if !ad_close(g_coin, 1.0f32, AD_TOL) { ok = 0u64 }
+    if g_unk != 0.0f32 { ok = 0u64 }
+    // Playing lifecycle: alive after start, false for unknown ids, natural end
+    // for the non-loop player past its 64-sample stream, stop clears it.
+    let p_alive = niubee.runtime.aud_playing(w, 10u64)
+    let p_unk = niubee.runtime.aud_playing(w, 999u64)
+    obs.push(if p_alive { 1u64 } else { 0u64 })
+    obs.push(if p_unk { 1u64 } else { 0u64 })
+    if !p_alive || p_unk { ok = 0u64 }
+    // One tick at the demo's effective dt advances the playhead past 64 samples:
+    // the non-loop player ends naturally.
+    niubee.runtime.aud_step(mut w, 0.125f32)
+    let p_end = niubee.runtime.aud_playing(w, 12u64)
+    obs.push(if p_end { 1u64 } else { 0u64 })
+    if p_end { ok = 0u64 }
+    // Stop clears a live player.
+    niubee.runtime.aud_stop(mut w, 10u64)
+    let p_stop = niubee.runtime.aud_playing(w, 10u64)
+    obs.push(if p_stop { 1u64 } else { 0u64 })
+    if p_stop { ok = 0u64 }
+    return ok
+}
+
+fn ad_run_alpha() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64, u64) {
     let obs = Vec.new<u64>()
     let det = Vec.new<u64>()
     // --- World build: 2 buses, 6 players (4 static + 2 moving), synth streams ---
@@ -555,14 +614,15 @@ fn ad_run_alpha() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
     // window and the per-bus memory ended non-zero (state carried forward).
     if !saw_fb || w.delay_state[0] == 0.0f32 { fx = 0u64 }
     obs.push(if saw_fb { 1u64 } else { 0u64 })
-    return (obs, det, dop, att, fade, loopf, bands, seekf, fx)
+    let audf = ad_stage_lifecycle(mut obs)
+    return (obs, det, dop, att, fade, loopf, bands, seekf, fx, audf)
 }
 
 /// Full scenario run BETA: a DISTINCT top-level twin of ad_run_alpha (R52
 /// lesson: never the same world-sized function called twice from one
 /// wrapper). Identical scripted schedule; the two runs must produce
 /// element-wise equal observation series and equal flags.
-fn ad_run_beta() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
+fn ad_run_beta() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64, u64) {
     let obs = Vec.new<u64>()
     let det = Vec.new<u64>()
     // --- World build: 2 buses, 6 players (4 static + 2 moving), synth streams ---
@@ -989,12 +1049,13 @@ fn ad_run_beta() -> (Vec<u64>, Vec<u64>, u64, u64, u64, u64, u64, u64, u64) {
     // window and the per-bus memory ended non-zero (state carried forward).
     if !saw_fb || w.delay_state[0] == 0.0f32 { fx = 0u64 }
     obs.push(if saw_fb { 1u64 } else { 0u64 })
-    return (obs, det, dop, att, fade, loopf, bands, seekf, fx)
+    let audf = ad_stage_lifecycle(mut obs)
+    return (obs, det, dop, att, fade, loopf, bands, seekf, fx, audf)
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (oa, dea, dopa, atta, fadea, loa, ba, sea, fxa) = ad_run_alpha()
-    let (ob, deb, dopb, attb, fadeb, lob, bb, seb, fxb) = ad_run_beta()
+    let (oa, dea, dopa, atta, fadea, loa, ba, sea, fxa, auda) = ad_run_alpha()
+    let (ob, deb, dopb, attb, fadeb, lob, bb, seb, fxb, audb) = ad_run_beta()
     // Double-run identity (stage g): two distinct top-level runs of the whole
     // scenario observe the same element-wise series AND agree on every flag.
     let dual = 1u64
@@ -1004,7 +1065,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         if oa[i] != ob[i] { dual = 0u64 }
         i = i + 1u64
     }
-    if dopa != dopb || atta != attb || fadea != fadeb || loa != lob || ba != bb || sea != seb || fxa != fxb { dual = 0u64 }
+    if dopa != dopb || atta != attb || fadea != fadeb || loa != lob || ba != bb || sea != seb || fxa != fxb || auda != audb { dual = 0u64 }
     let dual_b = dual == 1u64
     let n = oa.len()
     let nd = dea.len()
@@ -1028,9 +1089,9 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let d13 = dea[13]
     let d14 = dea[14]
     let d15 = dea[15]
-    say("[audemo] doppler=$dopa atten=$atta fade=$fadea loop=$loa bands=$ba seek=$sea dual=$dual_b\n")?
+    say("[audemo] doppler=$dopa atten=$atta fade=$fadea loop=$loa bands=$ba seek=$sea aud=$auda dual=$dual_b\n")?
     say("[audemo] detail obs_len=$n det_len=$nd fx=$fxa dop_sep=$d0 dop_app=$d1 att_near=$d2 att_mid=$d3 rev_e1=$d4 rev_e2=$d5 comp=$d6 mono0=$d7 lp1=$d8 lp2=$d9 band_pk=$d10 band_lo=$d11 seek_set=$d12 seek_cross=$d13 fade_vol=$d14 monoN=$d15\n")?
-    let ok = dopa == 1u64 && atta == 1u64 && fadea == 1u64 && loa == 1u64 && ba == 1u64 && sea == 1u64 && fxa == 1u64 && dual == 1u64
+    let ok = dopa == 1u64 && atta == 1u64 && fadea == 1u64 && loa == 1u64 && ba == 1u64 && sea == 1u64 && fxa == 1u64 && auda == 1u64 && dual == 1u64
     if ok { say("[audemo] checks green\n")? }
     if !ok { say("[audemo] checks FAILED\n")? }
     0u8
