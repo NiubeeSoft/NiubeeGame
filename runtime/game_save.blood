@@ -12,7 +12,7 @@ namespace niubee.runtime
 // saves small and asset management explicit. All records are flat scalars -
 // no nested structs - matching the proven @derive(std.Json) surface.
 
-pub const GS_VERSION: u64 = 2u64
+pub const GS_VERSION: u64 = 3u64
 
 @derive(std.Json) pub struct GsTime {
     pub elapsed: f32
@@ -88,6 +88,61 @@ pub const GS_VERSION: u64 = 2u64
     pub v0: f32
 }
 
+@derive(std.Json) pub struct GsJoint {
+    pub kind: u64
+    pub a: u64
+    pub b: u64
+    pub rest_length: f32
+    pub stiffness: f32
+    pub hx: f32
+    pub hy: f32
+    pub hz: f32
+    pub hinge_limit: f32
+    pub spring_k: f32
+    pub damping: f32
+    pub motor_speed: f32
+    pub break_force: f32
+    pub min_len: f32
+    pub max_len: f32
+}
+
+@derive(std.Json) pub struct GsChar {
+    pub id: u64
+    pub px: f32
+    pub py: f32
+    pub pz: f32
+    pub vx: f32
+    pub vy: f32
+    pub vz: f32
+    pub half: f32
+    pub height: f32
+    pub grounded: bool
+    pub on_slope: bool
+    pub wx: f32
+    pub wy: f32
+    pub wz: f32
+}
+
+@derive(std.Json) pub struct GsRamp {
+    pub axis: u64
+    pub x0: f32
+    pub z0: f32
+    pub x1: f32
+    pub z1: f32
+    pub y_lo: f32
+    pub y_hi: f32
+}
+
+@derive(std.Json) pub struct GsTwChan {
+    pub start: f32
+    pub end: f32
+    pub t: f32
+    pub dur: f32
+    pub delay: f32
+    pub ease: u64
+    pub done: bool
+}
+
 @derive(std.Json) pub struct GameSave {
     pub version: u64 = 2u64
     pub time: GsTime
@@ -118,9 +173,66 @@ pub const GS_VERSION: u64 = 2u64
     pub grav_y: f32
     pub grav_z: f32
     pub frame_no: u64
+    /// Joint constraints (round 19 fidelity): rebuilt via pj_add on restore.
+    pub joints: Vec<GsJoint>
+    /// Character bodies (round 19 fidelity): rebuilt via me_add_char on restore.
+    pub chars: Vec<GsChar>
+    /// Ramp geometry (round 19 fidelity): rebuilt via me_add_ramp on restore.
+    pub ramps: Vec<GsRamp>
+    /// Tween channels (round 19 fidelity): rebuilt by direct push on restore.
+    pub tw_chans: Vec<GsTwChan>
+    pub tw_finished: bool
+    pub separate_bodies: bool
     /// Integrity checksum over the save contents (round 67): recomputed on
     /// load and compared; a mismatch means corrupted or tampered text.
     pub checksum: u64 = 0u64
+}
+
+/// Frozen v2 fold (campaign 4 round 19 fidelity): byte-identical to the historical
+/// gs_fold, used only to verify legacy v2 saves before migrating them forward.
+fn gs_fold_v2(s: GameSaveV2) -> u64 {
+
+    let acc = 0u64
+    let mod_v = 1000000007u64
+    let a = acc
+    a = (a * 31u64 + ((s.time.elapsed * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.time.real_elapsed * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.time.scale * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.time.fixed_dt * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.time.acc * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + s.time.tick) % mod_v
+    a = (a * 31u64 + ((s.cam_eye_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_eye_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_eye_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_tgt_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_tgt_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_tgt_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_up_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_up_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_up_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_fovy * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_aspect * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_znear * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.cam_zfar * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.light_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.light_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.light_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.ambient * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.grav_x * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.grav_y * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + ((s.grav_z * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+    a = (a * 31u64 + s.frame_no) % mod_v
+    a = (a * 31u64 + s.bodies.len()) % mod_v
+    let i = 0u64
+    while i < s.bodies.len() {
+        let b = s.bodies[i]
+        a = (a * 31u64 + ((b.px * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((b.py * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((b.pz * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((b.vx * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        i = i + 1u64
+    }
+    return a
 }
 
 /// Fold every scalar field plus body kinematics into one deterministic u64
@@ -166,6 +278,75 @@ fn gs_fold(s: GameSave) -> u64 {
         a = (a * 31u64 + ((b.vx * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
         i = i + 1u64
     }
+    a = (a * 31u64 + s.joints.len()) % mod_v
+    let ji = 0u64
+    while ji < s.joints.len() {
+        let g = s.joints[ji]
+        a = (a * 31u64 + g.kind) % mod_v
+        a = (a * 31u64 + g.a) % mod_v
+        a = (a * 31u64 + g.b) % mod_v
+        a = (a * 31u64 + ((g.rest_length * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.stiffness * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.hx * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.hy * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.hz * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.hinge_limit * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.spring_k * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.damping * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.motor_speed * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.break_force * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.min_len * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.max_len * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        ji = ji + 1u64
+    }
+    a = (a * 31u64 + s.chars.len()) % mod_v
+    let ci = 0u64
+    while ci < s.chars.len() {
+        let g = s.chars[ci]
+        a = (a * 31u64 + g.id) % mod_v
+        a = (a * 31u64 + ((g.px * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.py * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.pz * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.vx * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.vy * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.vz * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.half * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.height * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        if g.grounded { a = (a * 31u64 + 1u64) % mod_v }
+        if g.on_slope { a = (a * 31u64 + 1u64) % mod_v }
+        a = (a * 31u64 + ((g.wx * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.wy * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.wz * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        ci = ci + 1u64
+    }
+    a = (a * 31u64 + s.ramps.len()) % mod_v
+    let ri = 0u64
+    while ri < s.ramps.len() {
+        let g = s.ramps[ri]
+        a = (a * 31u64 + g.axis) % mod_v
+        a = (a * 31u64 + ((g.x0 * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.z0 * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.x1 * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.z1 * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.y_lo * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.y_hi * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        ri = ri + 1u64
+    }
+    a = (a * 31u64 + s.tw_chans.len()) % mod_v
+    let ti = 0u64
+    while ti < s.tw_chans.len() {
+        let g = s.tw_chans[ti]
+        a = (a * 31u64 + ((g.start * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.end * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.t * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.dur * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + ((g.delay * 1000.0f32 + 1.0e7f32).to_i64().to_u64())) % mod_v
+        a = (a * 31u64 + g.ease) % mod_v
+        if g.done { a = (a * 31u64 + 1u64) % mod_v }
+        ti = ti + 1u64
+    }
+    if s.tw_finished { a = (a * 31u64 + 1u64) % mod_v }
+    if s.separate_bodies { a = (a * 31u64 + 1u64) % mod_v }
     return a
 }
 
@@ -219,6 +400,34 @@ pub fn gs_capture(e: MiniEngine) -> GameSave {
         bl.push(GsBillboard { cx: b.cx, cy: b.cy, hw: b.hw, hh: b.hh, r: b.r, g: b.g, b: b.b, u0: b.u0, v0: b.v0 })
         q = q + 1u64
     }
+    let js = Vec.new<GsJoint>()
+    let ji = 0u64
+    while ji < e.joints.joints.len() {
+        let j = e.joints.joints[ji]
+        js.push(GsJoint { kind: j.kind, a: j.a, b: j.b, rest_length: j.rest_length, stiffness: j.stiffness, hx: j.hinge_axis.x, hy: j.hinge_axis.y, hz: j.hinge_axis.z, hinge_limit: j.hinge_limit, spring_k: j.spring_k, damping: j.damping, motor_speed: j.motor_speed, break_force: j.break_force, min_len: j.min_len, max_len: j.max_len })
+        ji = ji + 1u64
+    }
+    let cs = Vec.new<GsChar>()
+    let ci = 0u64
+    while ci < e.chars.len() {
+        let c = e.chars[ci]
+        cs.push(GsChar { id: c.id, px: c.pos.x, py: c.pos.y, pz: c.pos.z, vx: c.vel.x, vy: c.vel.y, vz: c.vel.z, half: c.half, height: c.height, grounded: c.grounded, on_slope: c.on_slope, wx: c.wish.x, wy: c.wish.y, wz: c.wish.z })
+        ci = ci + 1u64
+    }
+    let rs = Vec.new<GsRamp>()
+    let ri = 0u64
+    while ri < e.ramps.len() {
+        let r = e.ramps[ri]
+        rs.push(GsRamp { axis: r.axis, x0: r.x0, z0: r.z0, x1: r.x1, z1: r.z1, y_lo: r.y_lo, y_hi: r.y_hi })
+        ri = ri + 1u64
+    }
+    let tcs = Vec.new<GsTwChan>()
+    let ti = 0u64
+    while ti < e.tw.chans.len() {
+        let c = e.tw.chans[ti]
+        tcs.push(GsTwChan { start: c.start, end: c.end, t: c.t, dur: c.dur, delay: c.delay, ease: c.ease, done: c.done })
+        ti = ti + 1u64
+    }
     let s = GameSave {
         version: GS_VERSION,
         time: GsTime { elapsed: e.t.elapsed, real_elapsed: e.t.real_elapsed, scale: e.t.scale, fixed_dt: e.t.fixed_dt, acc: e.t.acc, tick: e.t.tick },
@@ -236,6 +445,12 @@ pub fn gs_capture(e: MiniEngine) -> GameSave {
         ambient: e.light.ambient,
         grav_x: e.gravity.x, grav_y: e.gravity.y, grav_z: e.gravity.z,
         frame_no: e.frame_no,
+        joints: js,
+        chars: cs,
+        ramps: rs,
+        tw_chans: tcs,
+        tw_finished: e.tw.finished,
+        separate_bodies: e.separate_bodies,
     }
     s.checksum = gs_fold(s)
     return s
@@ -300,6 +515,46 @@ pub fn gs_restore(s: GameSave, meshes: Vec<Mesh>) -> Option<MiniEngine> {
         e.bills.push(RBillboard { cx: b.cx, cy: b.cy, hw: b.hw, hh: b.hh, r: b.r, g: b.g, b: b.b, u0: b.u0, v0: b.v0 })
         q = q + 1u64
     }
+    let ji = 0u64
+    while ji < s.joints.len() {
+        let g = s.joints[ji]
+        let j = PhyJoint { kind: g.kind, a: g.a, b: g.b, rest_length: g.rest_length, stiffness: g.stiffness, hinge_axis: v3(g.hx, g.hy, g.hz), hinge_limit: g.hinge_limit, spring_k: g.spring_k, damping: g.damping, motor_speed: g.motor_speed, break_force: g.break_force, min_len: g.min_len, max_len: g.max_len }
+        if !pj_add(mut e.joints, j) { return .None }
+        ji = ji + 1u64
+    }
+    let ci = 0u64
+    while ci < s.chars.len() {
+        let g = s.chars[ci]
+        if !me_add_char(mut e, g.id, v3(g.px, g.py, g.pz), g.half, g.height) { return .None }
+        let k = 0u64
+        let found = false
+        while k < e.chars.len() {
+            if e.chars[k].id == g.id && !found {
+                e.chars[k].vel = v3(g.vx, g.vy, g.vz)
+                e.chars[k].grounded = g.grounded
+                e.chars[k].on_slope = g.on_slope
+                e.chars[k].wish = v3(g.wx, g.wy, g.wz)
+                found = true
+            }
+            k = k + 1u64
+        }
+        ci = ci + 1u64
+    }
+    let ri = 0u64
+    while ri < s.ramps.len() {
+        let g = s.ramps[ri]
+        if !me_add_ramp(mut e, Ramp3 { axis: g.axis, x0: g.x0, z0: g.z0, x1: g.x1, z1: g.z1, y_lo: g.y_lo, y_hi: g.y_hi }) { return .None }
+        ri = ri + 1u64
+    }
+    let ti = 0u64
+    while ti < s.tw_chans.len() {
+        if e.tw.chans.len() >= TW_MAX_CHANNELS { return .None }
+        let g = s.tw_chans[ti]
+        e.tw.chans.push(TwChannel { start: g.start, end: g.end, t: g.t, dur: g.dur, delay: g.delay, ease: g.ease, done: g.done })
+        ti = ti + 1u64
+    }
+    e.tw.finished = s.tw_finished
+    e.separate_bodies = s.separate_bodies
     let mi = 0u64
     while mi < meshes.len() {
         if !me_add_mesh(mut e, meshes[mi]) { return .None }
@@ -365,9 +620,9 @@ pub fn gs_parse(text: str) -> GameSave fails { std.json.Bad } {
     pub frame_no: u64
 }
 
-fn gs_v1_to_v2(move s: GameSaveV1) -> GameSave {
+fn gs_v1_to_v3(move s: GameSaveV1) -> GameSave {
     return GameSave {
-        version: 2u64,
+        version: 3u64,
         time: s.time,
         lc_nodes: s.lc_nodes,
         nodes: s.nodes,
@@ -396,31 +651,129 @@ fn gs_v1_to_v2(move s: GameSaveV1) -> GameSave {
         grav_y: s.grav_y,
         grav_z: s.grav_z,
         frame_no: s.frame_no,
+        joints: Vec.new<GsJoint>(),
+        chars: Vec.new<GsChar>(),
+        ramps: Vec.new<GsRamp>(),
+        tw_chans: Vec.new<GsTwChan>(),
+        tw_finished: false,
+        separate_bodies: false,
         checksum: 0u64,
     }
 }
 
-/// Safe load entry (round 67): verifies the integrity checksum on current-shape
-/// saves and migrates v1 saves (computing a fresh checksum). Returns None on
-/// malformed text OR checksum mismatch (corrupted/tampered saves fail loudly
+/// Frozen v2 save shape (campaign 4 round 19 fidelity): legacy text decodes into
+/// this struct and migrates forward, mirroring the GameSaveV1 pattern. Strict JSON
+/// decoding means the extended GameSave cannot read v2 text directly - this bridge
+/// keeps old saves loadable and checksum-verified against the frozen v2 fold.
+@derive(std.Json) pub struct GameSaveV2 {
+    pub version: u64 = 2u64
+    pub time: GsTime
+    pub lc_nodes: Vec<GsLcNode>
+    pub nodes: Vec<GsNode>
+    pub bodies: Vec<GsBody>
+    pub statics: Vec<GsStatic>
+    pub binds: Vec<GsBind>
+    pub bills: Vec<GsBillboard>
+    pub cam_eye_x: f32
+    pub cam_eye_y: f32
+    pub cam_eye_z: f32
+    pub cam_tgt_x: f32
+    pub cam_tgt_y: f32
+    pub cam_tgt_z: f32
+    pub cam_up_x: f32
+    pub cam_up_y: f32
+    pub cam_up_z: f32
+    pub cam_fovy: f32
+    pub cam_aspect: f32
+    pub cam_znear: f32
+    pub cam_zfar: f32
+    pub light_x: f32
+    pub light_y: f32
+    pub light_z: f32
+    pub ambient: f32
+    pub grav_x: f32
+    pub grav_y: f32
+    pub grav_z: f32
+    pub frame_no: u64
+    pub checksum: u64 = 0u64
+}
+
+/// Migrate a verified v2 save to the v3 shape: the fidelity collections start
+/// empty (legacy engines never saved them) and the flags stay false.
+fn gs_v2_to_v3(move s: GameSaveV2) -> GameSave {
+    return GameSave {
+        version: 3u64,
+        time: s.time,
+        lc_nodes: s.lc_nodes,
+        nodes: s.nodes,
+        bodies: s.bodies,
+        statics: s.statics,
+        binds: s.binds,
+        bills: s.bills,
+        cam_eye_x: s.cam_eye_x,
+        cam_eye_y: s.cam_eye_y,
+        cam_eye_z: s.cam_eye_z,
+        cam_tgt_x: s.cam_tgt_x,
+        cam_tgt_y: s.cam_tgt_y,
+        cam_tgt_z: s.cam_tgt_z,
+        cam_up_x: s.cam_up_x,
+        cam_up_y: s.cam_up_y,
+        cam_up_z: s.cam_up_z,
+        cam_fovy: s.cam_fovy,
+        cam_aspect: s.cam_aspect,
+        cam_znear: s.cam_znear,
+        cam_zfar: s.cam_zfar,
+        light_x: s.light_x,
+        light_y: s.light_y,
+        light_z: s.light_z,
+        ambient: s.ambient,
+        grav_x: s.grav_x,
+        grav_y: s.grav_y,
+        grav_z: s.grav_z,
+        frame_no: s.frame_no,
+        joints: Vec.new<GsJoint>(),
+        chars: Vec.new<GsChar>(),
+        ramps: Vec.new<GsRamp>(),
+        tw_chans: Vec.new<GsTwChan>(),
+        tw_finished: false,
+        separate_bodies: false,
+        checksum: 0u64,
+    }
+}
+
+/// Safe load entry (round 67, fidelity round 19): verifies the integrity checksum
+/// on current-shape (v3) saves and migrates legacy v2/v1 saves (verifying v2
+/// against the frozen v2 fold, then computing a fresh v3 checksum). Returns None
+/// on malformed text OR checksum mismatch (corrupted/tampered saves fail loudly
 /// instead of restoring garbage state).
 pub fn gs_try_load(text: str) -> Option<GameSave> {
     let cur: Option<GameSave> = try { let s: GameSave = std.json.decode(text)?; .Some(s) } catch { _ => .None }
     if cur is .Some(s) {
-        // Pre-v2 saves carry no checksum: migrate instead of rejecting. Only
-        // v2+ saves are held to the integrity check.
-        if s.version < 2u64 {
+        // Odd-version saves with a valid v3 shape migrate instead of rejecting.
+        if s.version < 3u64 {
             let migrated = s
-            migrated.version = 2u64
+            migrated.version = 3u64
             migrated.checksum = gs_fold(migrated)
             return .Some(migrated)
         }
         if s.checksum == gs_fold(s) { return .Some(s) }
         return .None
     }
+    // Legacy v2 text: v1-shaped saves decode here too (the v2 shape minus the
+    // checksum) - they carry no checksum, so migrate them fresh like the old
+    // path did; genuine v2 saves are verified against the frozen v2 fold first.
+    let v2: Option<GameSaveV2> = try { let s: GameSaveV2 = std.json.decode(text)?; .Some(s) } catch { _ => .None }
+    if v2 is .Some(s2) {
+        if s2.version >= 2u64 && s2.checksum != gs_fold_v2(s2) { return .None }
+        let migrated = gs_v2_to_v3(s2)
+        let out = migrated
+        out.checksum = gs_fold(out)
+        return .Some(out)
+    }
+    // Pre-v2 / v1 text: migrate without checksum verification (none was carried).
     let v1: Option<GameSaveV1> = try { let s: GameSaveV1 = std.json.decode(text)?; .Some(s) } catch { _ => .None }
     if v1 is .Some(s1) {
-        let migrated = gs_v1_to_v2(s1)
+        let migrated = gs_v1_to_v3(s1)
         let out = migrated
         out.checksum = gs_fold(out)
         return .Some(out)
