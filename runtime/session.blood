@@ -20,12 +20,16 @@ const SESSION_PLATS: u64 = 6u64
     pub world: World
     pub total_orbs: u64
     pub cleared: u64
+    /// Level generation sizes carried by the session so re-simulation rebuilds
+    /// the exact level sequence; the defaults preserve the classic levels.
+    pub orb_count: u64 = 40u64
+    pub plat_count: u64 = 6u64
 }
 
 /// Build the world for level `index` of a session seeded with `base_seed`, plus
 /// that level's orb total (all orbs are alive at level start).
-fn session_load(base_seed: u64, index: u64) -> (World, u64) {
-    let scene = gen_level(base_seed + index, SESSION_ORBS, SESSION_PLATS)
+fn session_load(base_seed: u64, index: u64, orbs: u64, plats: u64) -> (World, u64) {
+    let scene = gen_level(base_seed + index, orbs, plats)
     let w = scene_to_world(scene)
     let total = orbs_remaining(w)
     (w, total)
@@ -33,8 +37,17 @@ fn session_load(base_seed: u64, index: u64) -> (World, u64) {
 
 /// Start a fresh session at level 0.
 pub fn session_new(base_seed: u64) -> GameSession {
-    let (w, total) = session_load(base_seed, 0u64)
-    GameSession { base_seed: base_seed, index: 0u64, world: w, total_orbs: total, cleared: 0u64 }
+    let (w, total) = session_load(base_seed, 0u64, SESSION_ORBS, SESSION_PLATS)
+    GameSession { base_seed: base_seed, index: 0u64, world: w, total_orbs: total, cleared: 0u64, orb_count: SESSION_ORBS, plat_count: SESSION_PLATS }
+}
+
+/// Start a fresh session at level 0 with custom level sizes - multi-level test
+/// and tuning infrastructure in minimal deterministic form. The counts ride on
+/// the session so session_next and re-simulation rebuild the exact same level
+/// sequence; the classic session_new is the (40, 6) special case.
+pub fn session_new_custom(base_seed: u64, orb_count: u64, plat_count: u64) -> GameSession {
+    let (w, total) = session_load(base_seed, 0u64, orb_count, plat_count)
+    GameSession { base_seed: base_seed, index: 0u64, world: w, total_orbs: total, cleared: 0u64, orb_count: orb_count, plat_count: plat_count }
 }
 
 /// Advance the current level by one fixed tick with `input`.
@@ -52,12 +65,14 @@ pub fn session_complete(s: GameSession) -> bool {
 /// reads `s` and returns a new session, leaving the caller's value untouched.
 pub fn session_next(s: GameSession) -> GameSession {
     let next_index = s.index + 1u64
-    let (w, total) = session_load(s.base_seed, next_index)
+    let (w, total) = session_load(s.base_seed, next_index, s.orb_count, s.plat_count)
     GameSession {
         base_seed: s.base_seed,
         index: next_index,
         world: w,
         total_orbs: total,
         cleared: s.cleared + 1u64,
+        orb_count: s.orb_count,
+        plat_count: s.plat_count,
     }
 }

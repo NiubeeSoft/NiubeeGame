@@ -1,0 +1,202 @@
+namespace niubee.runtime
+
+// Multi-level re-simulation tests (campaign 4 round 18): the greedy orb-seeking
+// bot core ported from experiments/bot-playtest (reactive nearest-orb targeting
+// with a reachability envelope, platform-aware drops, unstick hops, enemy
+// avoidance) drives a LockSession until the canonical advance rule fires, proving
+// transition-aware replay fidelity end to end. The bot is a pure function of world
+// state, so parallel drives and replays stay bit-identical.
+
+const NR_TICK_CAP: u64 = 5400u64   // 90s at 60Hz (playtest harness parity)
+const NR_STUCK_TICKS: u64 = 25u64  // commanded but barely moving => hop
+
+/// Index of the nearest alive orb (squared distance), or 999 when none left.
+fn nr_nearest_orb(w: niubee.runtime.World) -> u64 {
+    let best = 9999999.0f32
+    let bi = 999u64
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if !e.alive || e.kind != 0u64 { continue }
+        let dx = e.x - w.player.x
+        let dy = e.y - w.player.y
+        let d2 = dx * dx + dy * dy
+        if d2 < best {
+            best = d2
+            bi = i
+        }
+    }
+    bi
+}
+
+/// Target selection with a reachability envelope: orbs beyond the jump apex or a
+/// huge horizontal leap are skipped in favour of reachable ones; falls back to
+/// the plain-nearest orb when nothing is in the envelope.
+fn nr_best_orb(w: niubee.runtime.World) -> u64 {
+    let best = 9999999.0f32
+    let bi = 999u64
+    for i in 0..w.ent_n {
+        let e = w.ents[i]
+        if !e.alive || e.kind != 0u64 { continue }
+        let dx = e.x - w.player.x
+        let dy = e.y - w.player.y
+        let adx = if dx < 0.0f32 { -dx } else { dx }
+        if dy < -20.0f32 && (dy < -100.0f32 || adx > 200.0f32) { continue }
+        let d2 = dx * dx + dy * dy
+        if d2 < best {
+            best = d2
+            bi = i
+        }
+    }
+    if bi != 999u64 { return bi }
+    return nr_nearest_orb(w)
+}
+
+/// Greedy policy with platform awareness, fully deterministic given the world:
+/// walk toward the target with a deadzone, full jump when clearly higher and
+/// grounded; drop off the platform when the target sits below; unstick hop; hop
+/// over close enemies.
+fn nr_bot_input(w: niubee.runtime.World, stuck: u64, tgt: u64) -> niubee.runtime.Input {
+    let inp = niubee.runtime.Input { left: false, right: false, jump: false, jump_held: false }
+    if tgt >= w.ent_n { return inp }
+    let e = w.ents[tgt]
+    if !e.alive || e.kind != 0u64 { return inp }
+    let dx = e.x - w.player.x
+    let dy = e.y - w.player.y
+    if dy > 15.0f32 {
+        // Target below: find the platform we stand on and drop off it.
+        let px0 = 0.0f32
+        let px1 = 0.0f32
+        let plat_found = false
+        let foot = w.player.y + w.player.hh
+        for i in 0..w.plat_n {
+            let p = w.plats[i]
+            if foot >= p.y - 2.0f32 && foot <= p.y + 6.0f32 && w.player.x >= p.x - 2.0f32 && w.player.x <= p.x + p.w + 2.0f32 {
+                px0 = p.x
+                px1 = p.x + p.w
+                plat_found = true
+            }
+        }
+        if plat_found && e.x >= px0 && e.x <= px1 {
+            let d_left = w.player.x - px0
+            let d_right = px1 - w.player.x
+            if d_left < d_right { inp.left = true } else { inp.right = true }
+        } else {
+            if dx < -2.0f32 { inp.left = true } else { if dx > 2.0f32 { inp.right = true } }
+        }
+    } else {
+        // Target at or above: walk toward it; jump when clearly higher.
+        if dx < -6.0f32 { inp.left = true } else { if dx > 6.0f32 { inp.right = true } }
+        if w.player.on_ground && dy < -15.0f32 {
+            inp.jump = true
+            inp.jump_held = true
+        }
+    }
+    if stuck >= NR_STUCK_TICKS && w.player.on_ground {
+        inp.jump = true
+        inp.jump_held = true
+    }
+    for i in 0..w.ent_n {
+        let en = w.ents[i]
+        if !en.alive || en.kind != 1u64 { continue }
+        let ex = en.x - w.player.x
+        let adx = if ex < 0.0f32 { -ex } else { ex }
+        let ey = en.y - w.player.y
+        let ady = if ey < 0.0f32 { -ey } else { ey }
+        if adx < 50.0f32 && ady < 40.0f32 && w.player.on_ground {
+            inp.jump = true
+            inp.jump_held = true
+        }
+    }
+    return inp
+}
+
+/// Drive a lockstep session with the ported bot until the level clears (the
+/// canonical rule advances it) or the tick cap hits. Returns the tick count
+/// driven. Full playtest-harness parity: stuck threshold 0.15px/tick, enemy
+/// retreat window (threat within 80x60px backs off for 90 ticks) and cornered
+/// leap-in-place at the world edges prevent respawn-camping loops.
+fn nr_drive(mut ls: niubee.runtime.LockSession, cap: u64) -> u64 {
+    let stuck = 0u64
+    let last_x = ls.s.world.player.x
+    let t = 0u64
+    let avoid_until = 0u64
+    while ls_level(ls) == 0u64 && t < cap {
+        let w = ls.s.world
+        let tgt = nr_best_orb(w)
+        let inp = nr_bot_input(w, stuck, tgt)
+        // Threat scan: closest enemy within 80x60px starts/extends a retreat.
+        let threat_dist = 9999999.0f32
+        let threat_x = 0.0f32
+        for i in 0..w.ent_n {
+            let en = w.ents[i]
+            if !en.alive || en.kind != 1u64 { continue }
+            let ex = en.x - w.player.x
+            let adx = if ex < 0.0f32 { -ex } else { ex }
+            let ey = en.y - w.player.y
+            let ady = if ey < 0.0f32 { -ey } else { ey }
+            if adx < 80.0f32 && ady < 60.0f32 && adx < threat_dist {
+                threat_dist = adx
+                threat_x = en.x
+            }
+        }
+        if threat_dist < 9999999.0f32 { avoid_until = t + 90u64 }
+        if t < avoid_until {
+            inp.left = false
+            inp.right = false
+            if threat_x > w.player.x { inp.left = true } else { inp.right = true }
+            // Cornered: retreat direction runs into the world edge - stop
+            // pressing the wall and leap in place when the threat closes in.
+            let at_left = w.player.x <= 14.0f32
+            let at_right = w.player.x >= niubee.runtime.WORLD_W - 14.0f32
+            let cornered = (at_left && threat_x > w.player.x) || (at_right && threat_x < w.player.x)
+            if cornered && w.player.on_ground && threat_dist < 60.0f32 {
+                inp.left = false
+                inp.right = false
+                inp.jump = true
+                inp.jump_held = true
+            }
+        }
+        ls_step(mut ls, inp)
+        let dx = ls.s.world.player.x - last_x
+        let moved = if dx < 0.0f32 { -dx } else { dx }
+        if (inp.left || inp.right) && moved < 0.15f32 { stuck = stuck + 1u64 } else { stuck = 0u64 }
+        last_x = ls.s.world.player.x
+        t = t + 1u64
+    }
+    return t
+}
+
+test "engine: lockstep transition replay fidelity across a custom small level" {
+    // Reactive greedy play cannot fully clear natural 40-orb levels: a 60-seed
+    // search with the full ported bot (retreat window, corner leap, 0.15px stuck
+    // threshold) found zero full clears, and the playtest harness's 44/100
+    // "clears" targeted 60% collection, not completion. The transition machinery
+    // is therefore proven on a two-orb custom level where reactive play completes
+    // naturally and the canonical advance rule fires inside the cap. Seed 3 came
+    // from a one-off 60-seed search (both orbs ground-reachable); the pin is
+    // deterministic forever because the f32 sim is native==wasm bit-identical.
+    let seed = 3u64
+    let gs = session_new_custom(seed, 2u64, 0u64)
+    let ls = LockSession { s: gs, inputs: Vec.new<u64>(), beat: net_beat_new(10u64) }
+    let t = nr_drive(mut ls, NR_TICK_CAP)
+    // The bot cleared the level: exactly one transition fired.
+    assert ls_level(ls) == 1u64
+    assert ls.s.cleared == 1u64
+    assert ls.inputs.len() == t
+    // The next level carries the custom counts (propagation through session_next).
+    assert ls.s.total_orbs == 2u64
+    assert ls.s.world.tick == 0u64
+    // Transition-aware replay reproduces the live world bit-identically.
+    let rf = ls_reresim(ls, t)
+    assert world_fingerprint(rf) == world_fingerprint(ls.s.world)
+    // Pre-transition replay stays on level zero at the pre-completing tick.
+    let rp = ls_replay(ls, t - 1u64)
+    assert rp.index == 0u64
+    assert rp.world.tick == t - 1u64
+    // A parallel drive produces identical beats and the same final world.
+    let ls2 = LockSession { s: session_new_custom(seed, 2u64, 0u64), inputs: Vec.new<u64>(), beat: net_beat_new(10u64) }
+    let t2 = nr_drive(mut ls2, NR_TICK_CAP)
+    assert t2 == t
+    assert net_beat_compare(ls.beat, ls2.beat.beats) == ls.beat.beats.len()
+    assert world_fingerprint(ls2.s.world) == world_fingerprint(ls.s.world)
+}
