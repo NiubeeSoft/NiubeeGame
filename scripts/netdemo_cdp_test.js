@@ -135,6 +135,14 @@ async function main() {
   const userData = fs.mkdtempSync("/tmp/niubee-netdemo-cdp-");
   const chromeProc = spawn(chrome, [
     "--headless", "--disable-gpu", "--no-sandbox",
+    // Multi-tab matches need BOTH tabs unthrottled: full Chrome backgrounds the
+    // first-created tab (rAF paused, timers throttled to ~1/s), and the page's
+    // >250ms gap accumulator reset (anti catch-up storm) would then fire every
+    // frame, starving the background tab to zero ticks and stalling the gated
+    // peer forever. These standard automation flags keep both tabs at full rate.
+    "--disable-background-timer-throttling",
+    "--disable-backgrounding-occluded-windows",
+    "--disable-renderer-backgrounding",
     "--remote-allow-origins=*",
     `--remote-debugging-port=${DEBUG_PORT}`,
     `--user-data-dir=${userData}`,
