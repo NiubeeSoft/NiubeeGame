@@ -1,0 +1,750 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property-based tests for hot reload (campaign-4 round 89):
+// runtime/hot_reload.blood - the deterministic hot-reload decision kernel:
+// hr_stamp folds (mtime, size) into one comparable u64 stamp
+// (hot_reload.blood:10-12), HrTracker is a bounded per-asset stamp registry
+// (HR_MAX_ASSETS = 32, hot_reload.blood:19, :30-33), hr_poll detects and
+// records stamp changes (hot_reload.blood:51-65) and rd_step classifies one
+// poll into RdEvent.Quiet / .Swapped / .Refused (hot_reload.blood:73, :85-89).
+// Extends the two example tests in hot_reload_tests.blood with seeded fuzzing
+// over the spaces they cannot enumerate by hand: the stamp fold's injective
+// domain and its documented aliasing lanes, tracker fidelity against an
+// independent shadow model across below/at/above capacity classes, director
+// classification against a shadow re-derivation with hr_poll interleavings on
+// shared ids, double-run replay identity and non-vacuity batch guards.
+// Follows the R64/R70/R71/R72/R77/R79/R85/R87 impl-fuzz precedent: seeded
+// deterministic iteration via the engine xorshift RNG (rng_below for
+// seed-derived integers, per the R71 low-bit finding), element-wise assertions
+// (never folded hashes for equality), fail-closed loud asserts, non-vacuity
+// guards per batch. Consumers of the kernel (grep-verified): experiments/
+// reload-demo/main.blood (rd_poll: Fs.stat -> hr_stamp -> im_try_load ->
+// rd_step), experiments/bt-demo/main.blood (bd_poll: same fold + rd_step),
+// experiments/wasm-probe/main.blood (native-vs-wasm stamp/tracker probe).
+//
+// OBSERVED STAMP PACKING CONTRACT (suite 1, pinned loudly): hr_stamp is
+// `(mtime << 32) | (size & 0xFFFFFFFF)` (hot_reload.blood:11). Shifts discard
+// high bits WITHOUT trapping (the traps guide checks only shift COUNTS, not
+// shifted-out bits), so mtime aliases modulo 2^32 in the high lanes and size
+// aliases modulo 2^32 in the low lanes (documented at hot_reload.blood:8:
+// "sizes beyond four gigabytes alias in the low lanes"). The fold is EXACTLY
+// injective on [0, 2^32) x [0, 2^32) and nowhere near it: (mtime, size) and
+// (mtime + k*2^32, size') collide whenever both components agree modulo 2^32.
+// The suites pin determinism, the exact in-domain formula, pairwise
+// distinctness over a seeded adjacent-mtime/size grid, the aliasing lanes and
+// the zero/max edges - WITHOUT assuming injectivity outside the domain.
+//
+// OBSERVED CAPACITY CONTRACT (suite 2, pinned loudly): hr_poll scans ids
+// linearly (hot_reload.blood:53-60). A KNOWN id always updates its slot via
+// indexed write (hot_reload.blood:54-57) even at capacity. An UNKNOWN id is
+// REFUSED when ids.len() >= HR_MAX_ASSETS (hot_reload.blood:61): the refusal
+// runs AFTER the scan and BEFORE any mutation - no eviction of the oldest
+// slot, no growth, element-wise unchanged registries. A first-seen id with
+// room registers (push) and returns TRUE (hot_reload.blood:62-64): first-seen
+// counts as "changed" so the host reloads on registration. Slots keep
+// first-seen insertion order (push order).
+//
+// OBSERVED CLASSIFICATION CONTRACT (suite 3, pinned loudly): rd_step
+// (hot_reload.blood:85-89) is Quiet EXACTLY when hr_poll returns false -
+// which CONFLATES unchanged-stamp polls with refused-at-capacity unknown-id
+// polls (a full tracker + unknown id + loaded=true yields QUIET, not Refused:
+// the director cannot distinguish refusal from unchanged). Otherwise
+// Swapped when the caller's load succeeded, Refused when it did not. The
+// refused stamp is RECORDED (hr_poll writes the slot at :56 before returning
+// true), so a genuinely bad file stays Quiet until its mtime/size evolve
+// again - retries come from the stamp changing, not from re-polling.
+//
+// SHADOW MODEL ORACLE (suites 2/3): independent parallel-vec lanes (id ->
+// last stamp) with deliberately different code shapes (BACKWARD scan and a
+// capacity check ordered AFTER the scan, versus the kernel's forward scan
+// with the check after; the director shadow re-derives the event from the
+// pre-state instead of composing hr_poll). Seeded streams run BOTH lanes
+// step-for-step; after every step the real tracker must be element-wise
+// identical to the shadow AND every return value must match the shadow's
+// prediction. Double-run replay identity (suite 4) runs the same seeded
+// stream twice over two fresh trackers with two identically-seeded RNGs and
+// pins element-wise tracker identity after every step.
+//
+// Value lanes are exact u64 throughout (no floats in the decision kernel),
+// so every comparison is exact == with no hidden tolerance. Ids include edge
+// values (0, 1, HR_MAX_ASSETS, u64 max) plus wide pools; stamps include the
+// 2^32 boundary lanes where the fold aliases.
+// ============================================================================
+
+/// Seed derivation for this arc's batches (round 89 base).
+fn hrf_seed(s: u64) -> u64 {
+    return 89000u64 + s * 104729u64
+}
+
+/// Seeded (mtime, size) pair over four lanes: small values, the 2^32 mtime
+/// boundary (aliasing lane), sizes beyond four gigabytes (aliasing lane) and
+/// an edge-heavy lane (0, 1, 2^32-1, 2^32, u64 max, large middles).
+fn hrf_msize(r: Rng) -> (u64, u64, Rng) {
+    let (roll, r1) = rng_below(r, 4u64)
+    if roll == 0u64 {
+        let (m, r2) = rng_below(r1, 64u64)
+        let (s, r3) = rng_below(r2, 64u64)
+        return (m, s, r3)
+    }
+    if roll == 1u64 {
+        let (m, r2) = rng_below(r1, 8u64)
+        let mtime = 4294967296u64 - 4u64 + m // 2^32-4 .. 2^32+3
+        let (s, r3) = rng_below(r2, 16u64)
+        return (mtime, s, r3)
+    }
+    if roll == 2u64 {
+        let (m, r2) = rng_below(r1, 32u64)
+        let (s, r3) = rng_below(r2, 8u64)
+        let size = 4294967296u64 + s // beyond four gigabytes: aliases low lanes
+        return (m, size, r3)
+    }
+    let (m, r2) = rng_below(r1, 6u64)
+    let mtime = if m == 0u64 { 0u64 } else { if m == 1u64 { 18446744073709551615u64 } else { if m == 2u64 { 4294967296u64 } else { if m == 3u64 { 4294967295u64 } else { 12345678901u64 } } } }
+    let (s, r3) = rng_below(r2, 6u64)
+    let size = if s == 0u64 { 0u64 } else { if s == 1u64 { 18446744073709551615u64 } else { if s == 2u64 { 4294967296u64 } else { if s == 3u64 { 4294967295u64 } else { 987654321u64 } } } }
+    return (mtime, size, r3)
+}
+
+/// Seeded asset id: edge ids (0, 1, HR_MAX_ASSETS, u64 max) plus a wide pool.
+fn hrf_id(r: Rng) -> (u64, Rng) {
+    let (roll, r1) = rng_below(r, 5u64)
+    if roll == 0u64 { return (0u64, r1) }
+    if roll == 1u64 { return (1u64, r1) }
+    if roll == 2u64 { return (HR_MAX_ASSETS, r1) }
+    if roll == 3u64 { return (18446744073709551615u64, r1) }
+    let (v, r2) = rng_below(r1, 1000u64)
+    return (v, r2)
+}
+
+/// Index of id in ids, or u64 max as the not-found sentinel (callers gate on
+/// hrf_has first).
+fn hrf_index_of(ids: Vec<u64>, id: u64) -> u64 {
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i] == id { return i }
+        i = i + 1u64
+    }
+    return 18446744073709551615u64
+}
+
+/// Membership probe over a parallel-vec id lane.
+fn hrf_has(ids: Vec<u64>, id: u64) -> bool {
+    let i = 0u64
+    while i < ids.len() {
+        if ids[i] == id { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Copy a tracker's registries into fresh vecs (snapshot for no-drift pins).
+fn hrf_snap(t: HrTracker) -> (Vec<u64>, Vec<u64>) {
+    let ids = Vec.new<u64>()
+    let stamps = Vec.new<u64>()
+    let i = 0u64
+    while i < t.ids.len() {
+        ids.push(t.ids[i])
+        stamps.push(t.stamps[i])
+        i = i + 1u64
+    }
+    return (ids, stamps)
+}
+
+/// Element-wise tracker identity: equal lengths AND equal ids/stamps at every
+/// index. Registration ORDER is part of the observed contract (push order),
+/// so element-wise comparison catches any reordering.
+fn hrf_tr_same(a: HrTracker, b: HrTracker) -> bool {
+    if a.ids.len() != b.ids.len() { return false }
+    if a.stamps.len() != b.stamps.len() { return false }
+    let i = 0u64
+    while i < a.ids.len() {
+        if a.ids[i] != b.ids[i] { return false }
+        if a.stamps[i] != b.stamps[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Real tracker vs shadow lanes: count match + element-wise identity.
+fn hrf_shadow_eq(t: HrTracker, sh_ids: Vec<u64>, sh_stamps: Vec<u64>) -> bool {
+    if t.ids.len() != sh_ids.len() { return false }
+    if t.stamps.len() != sh_stamps.len() { return false }
+    let i = 0u64
+    while i < sh_ids.len() {
+        if t.ids[i] != sh_ids[i] { return false }
+        if t.stamps[i] != sh_stamps[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Loud fail-closed RdEvent identity: both Quiet, both Swapped, or both
+/// Refused (enum-like variants pinned by the kernel's own representation,
+/// hot_reload.blood:73).
+fn hrf_ev_same(a: RdEvent, b: RdEvent) -> bool {
+    if a is .Quiet { return b is .Quiet }
+    if a is .Swapped { return b is .Swapped }
+    return b is .Refused
+}
+
+// ------------------------------------------------------- shadow oracle ----
+
+/// Independent model of hr_poll with deliberately different code shapes:
+/// BACKWARD scan (kernel scans forward) and the capacity check placed AFTER
+/// the scan (kernel places it at hot_reload.blood:61 after its forward scan -
+/// semantically equivalent because the scan never mutates). Known id: indexed
+/// stamp write, return changed. Unknown id: refuse at capacity (pure no-op),
+/// else register (push) and return true (first-seen counts as changed).
+fn hrf_sh_poll(mut sh_ids: Vec<u64>, mut sh_stamps: Vec<u64>, id: u64, stamp: u64) -> bool {
+    let n = sh_ids.len()
+    let i = n
+    while i > 0u64 {
+        let j = i - 1u64
+        if sh_ids[j] == id {
+            let changed = sh_stamps[j] != stamp
+            sh_stamps[j] = stamp
+            return changed
+        }
+        i = j
+    }
+    if n >= HR_MAX_ASSETS { return false }
+    sh_ids.push(id)
+    sh_stamps.push(stamp)
+    return true
+}
+
+/// Full op descriptor for the determinism suite: one draw consumes the RNG in
+/// a FIXED shape (roll, id, stamp, loaded) so two identically-seeded lanes
+/// advance in lockstep regardless of which op the roll selects.
+fn hrf_draw_op(r: Rng) -> (u64, u64, u64, bool, Rng) {
+    let (roll, r1) = rng_below(r, 10u64)
+    let (idi, r2) = rng_below(r1, 40u64)
+    let (fm, fs, r3) = hrf_msize(r2)
+    let fresh = hr_stamp(fm, fs)
+    let (rep, r4) = rng_below(r3, 2u64)
+    let stamp = if rep == 0u64 { 999999u64 } else { fresh }
+    let (lr, r5) = rng_below(r4, 2u64)
+    let loaded = lr == 0u64
+    return (roll, idi, stamp, loaded, r5)
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1: stamp packing semantics. Determinism (same inputs -> same stamp
+// EXACT over seeded pairs), the exact in-domain formula recomputed inline,
+// pairwise distinctness over a 12x9 seeded adjacent-mtime/size grid strictly
+// inside the injective domain [0, 2^32) x [0, 2^32), the documented ALIASING
+// lanes (mtime above 2^32 truncates - shifts discard high bits without
+// trapping; size above four gigabytes aliases; both lanes independently) and
+// the zero/max edge inputs. Injectivity is pinned ONLY inside the domain;
+// outside it the aliasing behavior is documented and probed, never assumed.
+
+test "hot reload prop: stamp packing - deterministic fold, in-domain injectivity, documented aliasing lanes and edge inputs" {
+    // --- determinism: same inputs -> same stamp EXACT (seeded pairs).
+    let s = 0u64
+    while s < 8u64 {
+        let seed = hrf_seed(s)
+        let r = rng_new(seed ^ 0x9E3779B9u64)
+        let (m, sz, r2) = hrf_msize(r)
+        let st1 = hr_stamp(m, sz)
+        let st2 = hr_stamp(m, sz)
+        assert st1 == st2
+        // The fold of the SAME pair through a fresh rng-derived re-draw of the
+        // same values is stable (guards against hidden state in hr_stamp).
+        assert hr_stamp(m, sz) == st1
+        s = s + 1u64
+    }
+    // --- exact formula pin INSIDE the injective domain + pairwise
+    //     distinctness over a 12x9 grid of adjacent mtimes/sizes, all < 2^32.
+    //     Grid rows: 0..3, 1000..1003, 4294967292..4294967295 (domain top).
+    //     Grid cols: 0..3, 4294967293..4294967295 (domain top), 12352..12353.
+    let stamps = Vec.new<u64>()
+    let total = 0u64
+    let mt = 0u64
+    while mt < 12u64 {
+        let mtime = if mt < 4u64 { mt } else { if mt < 8u64 { 1000u64 + (mt - 4u64) } else { 4294967292u64 + (mt - 8u64) } }
+        let sz = 0u64
+        while sz < 9u64 {
+            let size = if sz < 4u64 { sz } else { if sz < 7u64 { 4294967293u64 + (sz - 4u64) } else { 12345u64 + sz } }
+            let got = hr_stamp(mtime, size)
+            // Inline recomputation of the documented fold (hot_reload.blood:11).
+            assert got == (mtime << 32u64) | size
+            stamps.push(got)
+            total = total + 1u64
+            sz = sz + 1u64
+        }
+        mt = mt + 1u64
+    }
+    assert total == 108u64
+    assert stamps.len() == 108u64
+    // Pairwise distinctness, element-wise (never a folded hash): inside the
+    // domain the fold is exactly injective, so every pair must differ.
+    let i = 0u64
+    while i < total {
+        let j = i + 1u64
+        while j < total {
+            assert stamps[i] != stamps[j]
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    // --- ALIASING probes (OBSERVED contract, documented not assumed):
+    // mtime above 2^32 truncates into the high lanes (shift discards high
+    // bits without trapping - the traps guide checks only shift COUNTS).
+    assert hr_stamp(4294967296u64, 0u64) == hr_stamp(0u64, 0u64)
+    assert hr_stamp(4294967296u64 + 7u64, 9u64) == hr_stamp(7u64, 9u64)
+    // Size aliases into the low thirty-two lanes (hot_reload.blood:8).
+    assert hr_stamp(0u64, 4294967296u64) == hr_stamp(0u64, 0u64)
+    assert hr_stamp(5u64, 4294967296u64 + 5u64) == hr_stamp(5u64, 5u64)
+    // Both lanes alias independently.
+    assert hr_stamp(4294967296u64, 4294967296u64) == hr_stamp(0u64, 0u64)
+    // Seeded aliasing sweep: mtime += k*2^32 keeps the stamp identical.
+    let k = 0u64
+    while k < 8u64 {
+        assert hr_stamp(3u64 + k * 4294967296u64, 11u64) == hr_stamp(3u64, 11u64)
+        k = k + 1u64
+    }
+    // --- edge inputs: zeros and maxima, including both-max saturation.
+    assert hr_stamp(0u64, 0u64) == 0u64
+    assert hr_stamp(1u64, 0u64) == 4294967296u64
+    assert hr_stamp(0u64, 5u64) == 5u64
+    assert hr_stamp(0u64, 18446744073709551615u64) == 4294967295u64
+    // u64 max << 32 keeps only the low 32 bits (all ones) in the high lane.
+    assert hr_stamp(18446744073709551615u64, 0u64) == 18446744069414584320u64
+    // Both lanes all-ones: the fold saturates to u64 max.
+    assert hr_stamp(18446744073709551615u64, 18446744073709551615u64) == 18446744073709551615u64
+    assert hr_stamp(4294967295u64, 4294967295u64) == 18446744073709551615u64
+    assert hr_stamp(4294967296u64, 5u64) == 5u64
+    // Non-vacuity: the grid actually produced 108 distinct stamps.
+    assert stamps.len() == 108u64
+}
+
+// ---------------------------------------------------------------------------
+// Suite 2: tracker fidelity vs shadow model. A deterministic capacity-boundary
+// drill pins the observed contract FIRST (hot_reload.blood:54-64): first-seen
+// registers true, the 33rd distinct id refuses false as a pure no-op (no
+// eviction, element-wise unchanged), known ids keep updating at capacity via
+// indexed write, slots keep first-seen insertion order, and the id VALUE 32
+// is not special. Then six seeds x three length classes (below / at / above
+// HR_MAX_ASSETS) run seeded interleaved hr_poll streams against the
+// backward-scan shadow: every return value predicted from the shadow pre-state
+// (first-seen -> true, unchanged -> false with no drift, changed -> true,
+// refused -> false), tracker element-wise identical to the shadow after every
+// step, and loud per-outcome non-vacuity guards.
+
+test "hot reload prop: tracker fidelity - seeded hr_poll streams match a backward-scan shadow across below/at/above capacity classes" {
+    // --- deterministic capacity-boundary drill (contract pinned loudly).
+    let t = hr_new()
+    let (snap_ids, snap_stamps) = hrf_snap(t)
+    assert snap_ids.len() == 0u64
+    assert snap_stamps.len() == 0u64
+    // First-seen contract (hot_reload.blood:62-64): every registration returns
+    // true and grows both registries by exactly one, in push order.
+    let f = 0u64
+    while f < HR_MAX_ASSETS {
+        assert hr_poll(mut t, f, 100u64 + f)
+        f = f + 1u64
+    }
+    assert t.ids.len() == HR_MAX_ASSETS
+    assert t.stamps.len() == HR_MAX_ASSETS
+    let oi = 0u64
+    while oi < HR_MAX_ASSETS {
+        assert t.ids[oi] == oi // first-seen insertion order preserved
+        assert t.stamps[oi] == 100u64 + oi
+        oi = oi + 1u64
+    }
+    // Boundary: the 33rd DISTINCT id refuses (hot_reload.blood:61) - false,
+    // pure no-op: no eviction, no growth, element-wise unchanged registries.
+    let (pre_ids, pre_stamps) = hrf_snap(t)
+    assert !hr_poll(mut t, 999u64, 7u64)
+    let (post_ids, post_stamps) = hrf_snap(t)
+    assert post_ids.len() == HR_MAX_ASSETS
+    assert post_stamps.len() == HR_MAX_ASSETS
+    let z = 0u64
+    while z < HR_MAX_ASSETS {
+        assert post_ids[z] == pre_ids[z]
+        assert post_stamps[z] == pre_stamps[z]
+        z = z + 1u64
+    }
+    // Known id still updates at capacity (indexed write, hot_reload.blood:54-57).
+    assert hr_poll(mut t, 5u64, 777u64) // changed -> true
+    let idx5 = hrf_index_of(t.ids, 5u64)
+    assert idx5 == 5u64
+    assert t.stamps[idx5] == 777u64
+    assert t.ids.len() == HR_MAX_ASSETS
+    assert !hr_poll(mut t, 5u64, 777u64) // unchanged -> false
+    // The id VALUE 32 (equal to capacity) is not special: unknown refuses.
+    assert !hr_poll(mut t, 32u64, 1u64)
+    assert t.ids.len() == HR_MAX_ASSETS
+    assert !hr_poll(mut t, 18446744073709551615u64, 1u64) // u64 max id refuses too
+    assert t.ids.len() == HR_MAX_ASSETS
+    // --- seeded streams: 6 seeds x 3 classes.
+    let s = 0u64
+    let first_seen_total = 0u64
+    let quiet_total = 0u64
+    let changed_total = 0u64
+    let refused_total = 0u64
+    while s < 6u64 {
+        let seed = hrf_seed(s + 10u64)
+        let cls = s % 3u64
+        let t2 = hr_new()
+        let sh_ids = Vec.new<u64>()
+        let sh_stamps = Vec.new<u64>()
+        // Classes 1 and 2 pre-fill to capacity with 32 distinct ids (0..31).
+        if cls >= 1u64 {
+            let f2 = 0u64
+            while f2 < HR_MAX_ASSETS {
+                let st = f2 * 31u64 + 7u64
+                assert hr_poll(mut t2, f2, st)
+                assert hrf_sh_poll(mut sh_ids, mut sh_stamps, f2, st)
+                f2 = f2 + 1u64
+            }
+            assert t2.ids.len() == HR_MAX_ASSETS
+            assert hrf_shadow_eq(t2, sh_ids, sh_stamps)
+        }
+        let r = rng_new(seed ^ 0x41C64E6Du64)
+        let steps = 60u64 + seed % 60u64
+        let last = 0u64
+        let have_last = false
+        let stp = 0u64
+        while stp < steps {
+            // Id draw: class-dependent pool. Class 0: {0..7} (below capacity).
+            // Class 1: {0..39} (known 0..31 AND unknown 32..39 - refusal lane).
+            // Class 2: {32..39} (unknown only - every poll past the fill refuses).
+            let id = if cls == 0u64 {
+                let (v, r1) = rng_below(r, 8u64)
+                r = r1
+                v
+            } else {
+                if cls == 1u64 {
+                    let (v, r1) = rng_below(r, 40u64)
+                    r = r1
+                    v
+                } else {
+                    let (v, r1) = rng_below(r, 8u64)
+                    r = r1
+                    32u64 + v
+                }
+            }
+            // Stamp draw: half repeat the previous stamp (quiet lane), half a
+            // fresh fold from the seeded (mtime, size) lanes.
+            let (fm, fs, r1) = hrf_msize(r)
+            let fresh = hr_stamp(fm, fs)
+            let (rep, r2) = rng_below(r1, 2u64)
+            r = r2
+            let stamp = if have_last { if rep == 0u64 { last } else { fresh } } else { fresh }
+            // Pre-state facts from the SHADOW (independent oracle).
+            let known_before = hrf_has(sh_ids, id)
+            let rec = if known_before { sh_stamps[hrf_index_of(sh_ids, id)] } else { 0u64 }
+            let full_before = sh_ids.len() >= HR_MAX_ASSETS
+            let pre_len = t2.ids.len()
+            // Apply to both lanes.
+            let rr = hr_poll(mut t2, id, stamp)
+            let wr = hrf_sh_poll(mut sh_ids, mut sh_stamps, id, stamp)
+            // Return-value agreement and step-wise element-wise state identity.
+            assert rr == wr
+            assert hrf_shadow_eq(t2, sh_ids, sh_stamps)
+            // OBSERVED contracts pinned per step (loud):
+            if !known_before {
+                if full_before {
+                    // Unknown id at capacity -> refused false, NO mutation.
+                    assert !rr
+                    assert t2.ids.len() == pre_len
+                    refused_total = refused_total + 1u64
+                } else {
+                    // First-seen with room -> true (registration counts as changed).
+                    assert rr
+                    first_seen_total = first_seen_total + 1u64
+                }
+            } else {
+                if stamp == rec {
+                    // Unchanged stamp -> false with NO state drift: the slot
+                    // still holds the recorded stamp and lengths are frozen.
+                    assert !rr
+                    assert t2.ids.len() == pre_len
+                    let qi = hrf_index_of(t2.ids, id)
+                    assert t2.stamps[qi] == rec
+                    quiet_total = quiet_total + 1u64
+                } else {
+                    // Known id, different stamp -> true (slot updated).
+                    assert rr
+                    changed_total = changed_total + 1u64
+                }
+            }
+            last = stamp
+            have_last = true
+            stp = stp + 1u64
+        }
+        // End-of-seed: tracker element-wise identical to the shadow.
+        assert hrf_shadow_eq(t2, sh_ids, sh_stamps)
+        s = s + 1u64
+    }
+    // Non-vacuity guards (loud): every outcome path was exercised across the batch.
+    assert first_seen_total >= 1u64
+    assert quiet_total >= 1u64
+    assert changed_total >= 1u64
+    assert refused_total >= 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Suite 3: director classification. Deterministic drills pin the observed
+// contract FIRST (hot_reload.blood:85-89): first-seen + loaded -> Swapped;
+// unchanged -> Quiet regardless of the load flag; changed + failed load ->
+// Refused; the REFUSED stamp is recorded so re-polling it stays Quiet until
+// the stamp evolves; a FULL tracker + UNKNOWN id + loaded=true yields QUIET
+// (hr_poll's refusal is indistinguishable from unchanged at the director
+// level); a known id at capacity still classifies Swapped/Refused. Then five
+// seeds run seeded interleaved hr_poll/rd_step streams over a shared id pool
+// {0..5}: every emitted RdEvent matches a shadow re-derivation from the
+// pre-state, hr_poll returns match the shadow, and the tracker stays
+// element-wise identical to the shadow after every step.
+
+test "hot reload prop: director classification - rd_step matches a shadow re-derivation with hr_poll interleavings on shared ids" {
+    // --- deterministic classification drills.
+    let t = hr_new()
+    let s1 = hr_stamp(1u64, 100u64)
+    let s2 = hr_stamp(2u64, 100u64)
+    let s3 = hr_stamp(3u64, 200u64)
+    // First-seen + successful load -> Swapped.
+    assert rd_step(mut t, 7u64, s1, true) is .Swapped
+    // Unchanged stamp -> Quiet regardless of the load flag.
+    assert rd_step(mut t, 7u64, s1, true) is .Quiet
+    assert rd_step(mut t, 7u64, s1, false) is .Quiet
+    // Changed stamp + failed load -> Refused (previous state stays live upstream).
+    assert rd_step(mut t, 7u64, s2, false) is .Refused
+    // The refused stamp is RECORDED (hr_poll writes the slot at :56 before
+    // returning true): re-polling it stays Quiet until the stamp evolves -
+    // write-completion retries come from the stamp changing, not re-polling.
+    assert rd_step(mut t, 7u64, s2, false) is .Quiet
+    assert rd_step(mut t, 7u64, s2, true) is .Quiet
+    // A later valid change swaps again.
+    assert rd_step(mut t, 7u64, s3, true) is .Swapped
+    // Capacity interaction: a FULL tracker + UNKNOWN id surfaces as QUIET even
+    // with loaded=true - the director cannot distinguish refusal (hr_poll:61)
+    // from unchanged-stamp. Pinned loudly.
+    let f = hr_new()
+    let k = 0u64
+    while k < HR_MAX_ASSETS {
+        assert rd_step(mut f, k, 11u64, true) is .Swapped
+        k = k + 1u64
+    }
+    assert f.ids.len() == HR_MAX_ASSETS
+    assert rd_step(mut f, 500u64, 99u64, true) is .Quiet // refused registration -> Quiet
+    assert rd_step(mut f, 500u64, 99u64, false) is .Quiet // still Quiet (never registered)
+    // Known id at capacity still classifies (indexed write keeps working).
+    assert rd_step(mut f, 5u64, 12u64, false) is .Refused
+    assert rd_step(mut f, 5u64, 12u64, true) is .Quiet // refused stamp recorded
+    assert rd_step(mut f, 5u64, 13u64, true) is .Swapped
+    // --- seeded interleaved hr_poll/rd_step streams over a shared id pool.
+    let s = 0u64
+    let quiet_n = 0u64
+    let swapped_n = 0u64
+    let refused_n = 0u64
+    let poll_true_n = 0u64
+    let poll_false_n = 0u64
+    while s < 5u64 {
+        let seed = hrf_seed(s + 200u64)
+        let t2 = hr_new()
+        let sh_ids = Vec.new<u64>()
+        let sh_stamps = Vec.new<u64>()
+        let r = rng_new(seed ^ 0x1B5A4F3Eu64)
+        let steps = 80u64 + seed % 80u64
+        let stp = 0u64
+        while stp < steps {
+            let (roll, r1) = rng_below(r, 10u64)
+            let (idi, r2) = rng_below(r1, 6u64) // pool {0..5}: ids go known fast
+            let (fm, fs, r3) = hrf_msize(r2)
+            let fresh = hr_stamp(fm, fs)
+            let (rep, r4) = rng_below(r3, 2u64)
+            r = r4
+            // Repeat lane: a FIXED alternate stamp guarantees quiet polls.
+            let stamp = if rep == 0u64 { 424242u64 } else { fresh }
+            let id = idi
+            // Pre-state facts from the shadow (independent oracle).
+            let known = hrf_has(sh_ids, id)
+            let rec = if known { sh_stamps[hrf_index_of(sh_ids, id)] } else { 0u64 }
+            let changed_pred = if !known { sh_ids.len() < HR_MAX_ASSETS } else { rec != stamp }
+            if roll < 6u64 {
+                // hr_poll op: return predicted from the pre-state alone.
+                let rr = hr_poll(mut t2, id, stamp)
+                let wr = hrf_sh_poll(mut sh_ids, mut sh_stamps, id, stamp)
+                assert rr == wr
+                assert rr == changed_pred
+                if rr { poll_true_n = poll_true_n + 1u64 } else { poll_false_n = poll_false_n + 1u64 }
+            } else {
+                // rd_step op: event re-derived from the pre-state, then the
+                // shadow advances with the same poll rd_step performs internally.
+                let (lr, r5) = rng_below(r, 2u64)
+                r = r5
+                let loaded = lr == 0u64
+                let want = if !changed_pred { RdEvent.Quiet } else { if loaded { RdEvent.Swapped } else { RdEvent.Refused } }
+                let ev = rd_step(mut t2, id, stamp, loaded)
+                assert hrf_ev_same(ev, want)
+                let sr = hrf_sh_poll(mut sh_ids, mut sh_stamps, id, stamp)
+                assert sr == changed_pred
+                if ev is .Quiet { quiet_n = quiet_n + 1u64 } else { if ev is .Swapped { swapped_n = swapped_n + 1u64 } else { refused_n = refused_n + 1u64 } }
+            }
+            // Step-wise oracle: tracker element-wise identical to shadow.
+            assert hrf_shadow_eq(t2, sh_ids, sh_stamps)
+            stp = stp + 1u64
+        }
+        // End-of-seed: tracker element-wise identical to the shadow.
+        assert hrf_shadow_eq(t2, sh_ids, sh_stamps)
+        s = s + 1u64
+    }
+    // Non-vacuity guards (loud): every classification and poll outcome fired.
+    assert quiet_n >= 1u64
+    assert swapped_n >= 1u64
+    assert refused_n >= 1u64
+    assert poll_true_n >= 1u64
+    assert poll_false_n >= 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Suite 4: determinism. Five seeds run the SAME seeded op stream TWICE over
+// two fresh trackers with two identically-seeded RNGs: every draw is compared
+// element-wise between the lanes (roll, id, stamp, loaded), every return value
+// matches (hr_poll bools equal, RdEvents identical), and the two trackers stay
+// element-wise identical after EVERY step (replay identity, including
+// registration order). The op shape is drawn in a fixed order (hrf_draw_op)
+// so both lanes advance in lockstep regardless of which op a roll selects.
+
+test "hot reload prop: determinism - double-run replay identity over mixed hr_poll/rd_step streams" {
+    let s = 0u64
+    while s < 5u64 {
+        let seed = hrf_seed(s + 300u64)
+        let t1 = hr_new()
+        let t2 = hr_new()
+        let r1 = rng_new(seed ^ 0x2545F491u64)
+        let r2 = rng_new(seed ^ 0x2545F491u64)
+        let steps = 70u64 + seed % 70u64
+        let stp = 0u64
+        while stp < steps {
+            // Identical draws on both lanes, compared element-wise.
+            let (roll_a, id_a, stamp_a, loaded_a, nx_a) = hrf_draw_op(r1)
+            let (roll_b, id_b, stamp_b, loaded_b, nx_b) = hrf_draw_op(r2)
+            assert roll_a == roll_b
+            assert id_a == id_b
+            assert stamp_a == stamp_b
+            assert loaded_a == loaded_b
+            r1 = nx_a
+            r2 = nx_b
+            if roll_a < 6u64 {
+                let o1 = hr_poll(mut t1, id_a, stamp_a)
+                let o2 = hr_poll(mut t2, id_b, stamp_b)
+                assert o1 == o2
+            } else {
+                let e1 = rd_step(mut t1, id_a, stamp_a, loaded_a)
+                let e2 = rd_step(mut t2, id_b, stamp_b, loaded_b)
+                assert hrf_ev_same(e1, e2)
+            }
+            // Replay identity: element-wise tracker identity after EVERY step.
+            assert hrf_tr_same(t1, t2)
+            stp = stp + 1u64
+        }
+        // Final state: the two trackers are element-wise identical.
+        assert hrf_tr_same(t1, t2)
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 5: non-vacuity batch guards. Across four seeds, one combined scenario
+// per seed exercises ALL contract areas, asserted loudly per seed and again at
+// batch level: (a) a first-seen fill to exactly HR_MAX_ASSETS (capacity
+// boundary hit), (b) a seeded unknown-id refusal (false, pure no-op), (c) a
+// quiet re-poll of a registered id at its recorded stamp, (d) a swapped
+// classification (known id, evolved stamp, successful load), (e) a refused
+// classification (known id, evolved stamp, failed load) followed by the
+// recorded-refused-stamp quiet re-poll.
+
+test "hot reload prop: non-vacuity batch guards - capacity boundary, first-seen, quiet, swapped and refused all exercised" {
+    let cap_seeds = 0u64
+    let refuse_seeds = 0u64
+    let first_seeds = 0u64
+    let quiet_seeds = 0u64
+    let swap_seeds = 0u64
+    let refu_seeds = 0u64
+    let s = 0u64
+    while s < 4u64 {
+        let seed = hrf_seed(s + 400u64)
+        let r = rng_new(seed ^ 0x5DEECE66Du64)
+        let t = hr_new()
+        // (a) First-seen fill to exactly HR_MAX_ASSETS: ids 0..31, each a
+        //     first-seen registration returning true.
+        let f = 0u64
+        let first_seen_here = 0u64
+        while f < HR_MAX_ASSETS {
+            assert hr_poll(mut t, f, hr_stamp(f, f))
+            first_seen_here = first_seen_here + 1u64
+            f = f + 1u64
+        }
+        assert first_seen_here == HR_MAX_ASSETS
+        let cap_hit = t.ids.len() == HR_MAX_ASSETS
+        assert cap_hit
+        // (b) Seeded unknown-id refusal: ids drawn from 32..103 (never
+        //     registered) must refuse false with the registries frozen.
+        let (uid, r1) = rng_below(r, 72u64)
+        r = r1
+        let unknown = 32u64 + uid
+        let (pre_ids, pre_stamps) = hrf_snap(t)
+        assert !hr_poll(mut t, unknown, 12345u64)
+        let (post_ids, post_stamps) = hrf_snap(t)
+        assert post_ids.len() == pre_ids.len()
+        assert post_stamps.len() == pre_stamps.len()
+        let zi = 0u64
+        while zi < pre_ids.len() {
+            assert post_ids[zi] == pre_ids[zi]
+            assert post_stamps[zi] == pre_stamps[zi]
+            zi = zi + 1u64
+        }
+        let refusal_hit = true
+        // (c) Quiet: re-poll a seeded registered id at its recorded stamp.
+        let (qid, r2) = rng_below(r, HR_MAX_ASSETS)
+        r = r2
+        let qid_real = qid // ids 0..31 are all registered by the fill
+        assert !hr_poll(mut t, qid_real, hr_stamp(qid_real, qid_real))
+        let quiet_hit = true
+        // (d) Swapped: a seeded registered id with an evolved stamp and a
+        //     successful load swaps.
+        let (sid, r3) = rng_below(r, HR_MAX_ASSETS)
+        r = r3
+        let sid_real = sid
+        let (em, es, r4) = hrf_msize(r)
+        r = r4
+        let evolved = hr_stamp(em, es)
+        // Guarantee evolution: the recorded stamp is hr_stamp(sid, sid); if
+        // the seeded fold coincides, bump the size lane so the poll MUST fire.
+        let evolved = if evolved == hr_stamp(sid_real, sid_real) { hr_stamp(em, es + 1u64) } else { evolved }
+        assert rd_step(mut t, sid_real, evolved, true) is .Swapped
+        let swap_hit = true
+        // (e) Refused: another seeded registered id, evolved stamp, failed
+        //     load refuses; the refused stamp is then recorded (quiet re-poll).
+        let (rid, r5) = rng_below(r, HR_MAX_ASSETS)
+        r = r5
+        let rid_real = rid
+        let (rm, rs, r6) = hrf_msize(r)
+        r = r6
+        let revolved = hr_stamp(rm, rs)
+        let revolved = if revolved == hr_stamp(rid_real, rid_real) { hr_stamp(rm, rs + 1u64) } else { revolved }
+        assert rd_step(mut t, rid_real, revolved, false) is .Refused
+        // The refused stamp is recorded: re-polling it stays quiet.
+        assert rd_step(mut t, rid_real, revolved, true) is .Quiet
+        let refu_hit = true
+        // Loud per-seed guards: every area exercised by THIS seed.
+        if cap_hit { cap_seeds = cap_seeds + 1u64 }
+        if refusal_hit { refuse_seeds = refuse_seeds + 1u64 }
+        if first_seen_here >= 1u64 { first_seeds = first_seeds + 1u64 }
+        if quiet_hit { quiet_seeds = quiet_seeds + 1u64 }
+        if swap_hit { swap_seeds = swap_seeds + 1u64 }
+        if refu_hit { refu_seeds = refu_seeds + 1u64 }
+        s = s + 1u64
+    }
+    // Batch-level loud guards: all contract areas were exercised.
+    assert cap_seeds >= 1u64
+    assert refuse_seeds >= 1u64
+    assert first_seeds >= 1u64
+    assert quiet_seeds >= 1u64
+    assert swap_seeds >= 1u64
+    assert refu_seeds >= 1u64
+}
