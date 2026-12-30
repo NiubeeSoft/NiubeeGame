@@ -190,7 +190,7 @@ fn bt_ctx1(v1: f32) -> [f32; 8] {
     return [0.0f32, v1, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
 }
 
-test "bt: sequence short-circuits on failed condition, actions fire in order" {
+test "bt: sequence short-circuits on failed condition, actions occupy ticks until resolved" {
     let w = bt_world_new()
     assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
     assert bt_add(mut w, 2u64, 1i64, BT_KIND_CONDITION, BT_COND_GT, 5.0f32)
@@ -199,12 +199,28 @@ test "bt: sequence short-circuits on failed condition, actions fire in order" {
     // Condition false: the sequence dies before any action fires.
     let e1 = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
     assert e1.len() == 0u64
-    // Condition true: both actions fire, insertion order preserved, node ids
-    // and args carried through.
+    // Condition true: the first action fires its START and occupies the tick;
+    // the second waits behind it (node ids and args carried through).
     let e2 = bt_tick(mut w, 0.016f32, bt_ctx0(10.0f32))
-    assert e2.len() == 2u64
+    assert e2.len() == 1u64
     assert e2[0].node == 3u64 && e2[0].kind == BT_EV_ACTION && e2[0].tag == 11u64 && e2[0].arg == 1.0f32
-    assert e2[1].node == 4u64 && e2[1].tag == 12u64 && e2[1].arg == 2.0f32
+    // Running: the walk sticks - silence, and the second action stays put.
+    let e3 = bt_tick(mut w, 0.016f32, bt_ctx0(10.0f32))
+    assert e3.len() == 0u64
+    // Resolve success: the next tick consumes the terminal state and the
+    // sequence advances to the second action.
+    assert bt_resolve(mut w, 3u64, true)
+    let e4 = bt_tick(mut w, 0.016f32, bt_ctx0(10.0f32))
+    assert e4.len() == 1u64
+    assert e4[0].node == 4u64 && e4[0].tag == 12u64 && e4[0].arg == 2.0f32
+    // Re-arm: with the condition still true the consumed first action fires
+    // again - looping behaviour emerges from consume-and-reset alone.
+    let e5 = bt_tick(mut w, 0.016f32, bt_ctx0(10.0f32))
+    assert e5.len() == 1u64
+    assert e5[0].tag == 11u64
+    // Gating the condition off completes the sequence silently.
+    let e6 = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
+    assert e6.len() == 0u64
     // bt_add_custom refuses duplicates exactly like bt_add.
     assert !bt_add_custom(mut w, 3u64, BT_NO_PARENT, BT_KIND_ACTION, 0u64, 0.0f32, 0u64)
 }
@@ -249,19 +265,32 @@ test "bt: nested composites evaluate depth-first with slot-addressed conditions"
     assert bt_add_custom(mut w, 7u64, 6i64, BT_KIND_CONDITION, BT_COND_GT, 100.0f32, 1u64)
     assert bt_add(mut w, 8u64, 6i64, BT_KIND_ACTION, 32u64, 0.0f32)
     assert bt_add(mut w, 9u64, 1i64, BT_KIND_ACTION, 33u64, 0.0f32)
-    // Slot 0 set: first selector branch wins, then the sequence continues.
+    // Slot 0 set: first selector branch wins; actA occupies the tick.
     let c1 = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
     let e1 = bt_tick(mut w, 0.016f32, c1)
-    assert e1.len() == 2u64
-    assert e1[0].tag == 31u64 && e1[1].tag == 33u64
-    // Slot 0 clear, slot 1 above threshold: second branch wins.
+    assert e1.len() == 1u64
+    assert e1[0].tag == 31u64
+    // Resolve actA: one tick consumes it, the selector succeeds fast, the
+    // sequence advances and actC occupies the next tick.
+    assert bt_resolve(mut w, 5u64, true)
+    let e2 = bt_tick(mut w, 0.016f32, c1)
+    assert e2.len() == 1u64
+    assert e2[0].tag == 33u64
+    // Reset for the second scenario: slot 0 clear, slot 1 above threshold -
+    // second branch wins.
+    bt_reset(mut w)
     let c2 = [0.0f32, 200.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
-    let e2 = bt_tick(mut w, 0.016f32, c2)
-    assert e2.len() == 2u64
-    assert e2[0].tag == 32u64 && e2[1].tag == 33u64
+    let e3 = bt_tick(mut w, 0.016f32, c2)
+    assert e3.len() == 1u64
+    assert e3[0].tag == 32u64
+    assert bt_resolve(mut w, 8u64, true)
+    let e4 = bt_tick(mut w, 0.016f32, c2)
+    assert e4.len() == 1u64
+    assert e4[0].tag == 33u64
     // Both false: nothing fires.
-    let e3 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
-    assert e3.len() == 0u64
+    bt_reset(mut w)
+    let e5 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
+    assert e5.len() == 0u64
 }
 
 test "bt: flag conditions and unknown kinds fail closed" {
@@ -343,12 +372,18 @@ test "bt: identical worlds produce identical event streams" {
         assert ea1[k].tag == eb1[k].tag && ea1[k].arg == eb1[k].arg
         k = k + 1u64
     }
-    // Sees + far: distance condition fails, patrol branch fires.
+    // Sees + far: distance condition fails, patrol branch fires. Reset first:
+    // under resumption semantics the chase action occupies its tick, so each
+    // scenario starts from a clean tree.
+    bt_reset(mut a)
+    bt_reset(mut b)
     let ea2 = bt_tick(mut a, 0.016f32, sees_far)
     let eb2 = bt_tick(mut b, 0.016f32, sees_far)
     assert ea2.len() == 1u64 && ea2[0].tag == 2u64
     assert ea2.len() == eb2.len()
     // Blind: sequence dies at the sees condition, patrol still fires.
+    bt_reset(mut a)
+    bt_reset(mut b)
     let ea3 = bt_tick(mut a, 0.016f32, blind)
     let eb3 = bt_tick(mut b, 0.016f32, blind)
     assert ea3.len() == 1u64 && ea3[0].tag == 2u64
@@ -377,4 +412,152 @@ test "bt: childless composites take vacuous results" {
     // child skipped to it. Roots 1/2 stay silent.
     assert e2.len() == 2u64
     assert e2[0].tag == 61u64 && e2[1].tag == 62u64
+}
+
+// ---------------------------------------------------------------------------
+// R3 resumption layer: actions occupy the tick (START once, RUNNING until
+// bt_resolve), composites stick around the running node, terminal states are
+// consumed on arrival and re-arm the node, and bt_reset forces a clean restart.
+
+test "bt: resolve refuses unknown and non-running nodes; reset clears states" {
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_ACTION, 91u64, 0.0f32)
+    // Unknown id refuses.
+    assert !bt_resolve(mut w, 99u64, true)
+    // Idle action refuses - nothing started yet.
+    assert !bt_resolve(mut w, 1u64, true)
+    // Start: one event, state running.
+    let e1 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
+    assert e1.len() == 1u64 && e1[0].tag == 91u64
+    assert w.nodes[bt_idx(w, 1u64)].state == BT_STATE_RUNNING
+    // Resolve accepts once; a second report refuses (no longer running).
+    assert bt_resolve(mut w, 1u64, true)
+    assert !bt_resolve(mut w, 1u64, false)
+    // Consumption: the next tick propagates the terminal state (root done,
+    // silence) and re-arms the node to idle; resolving then refuses again.
+    let e2 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
+    assert e2.len() == 0u64
+    assert w.nodes[bt_idx(w, 1u64)].state == BT_STATE_IDLE
+    assert !bt_resolve(mut w, 1u64, true)
+    // Resolve-after-reset refuses: start again, reset mid-run, the running
+    // node is gone and the stale report fails loudly.
+    let e3 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
+    assert e3.len() == 1u64
+    bt_reset(mut w)
+    assert w.nodes[bt_idx(w, 1u64)].state == BT_STATE_IDLE
+    assert !bt_resolve(mut w, 1u64, true)
+    // Reset on an empty world is harmless.
+    let empty = bt_world_new()
+    bt_reset(mut empty)
+    assert empty.nodes.len() == 0u64
+}
+
+test "bt: selector falls through after a failed action resolves" {
+    // sel root
+    //   seq [cond(slot0 > 0) -> actA(81)]
+    //   actB(82)
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 3u64, 2i64, BT_KIND_CONDITION, BT_COND_GT, 0.0f32)
+    assert bt_add(mut w, 4u64, 2i64, BT_KIND_ACTION, 81u64, 0.0f32)
+    assert bt_add(mut w, 5u64, 1i64, BT_KIND_ACTION, 82u64, 0.0f32)
+    let e1 = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
+    assert e1.len() == 1u64 && e1[0].tag == 81u64
+    // Stick while running: the selector waits on the first branch.
+    let e2 = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
+    assert e2.len() == 0u64
+    // Failure resolve: the sequence dies, the selector advances to actB.
+    assert bt_resolve(mut w, 4u64, false)
+    let e3 = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
+    assert e3.len() == 1u64 && e3[0].tag == 82u64
+    // actA was consumed on arrival and re-armed for a future activation.
+    assert w.nodes[bt_idx(w, 4u64)].state == BT_STATE_IDLE
+}
+
+test "bt: a running action deep in the tree sticks every ancestor composite" {
+    // seq root
+    //   cond(slot0 > 0)
+    //   seq2 [cond(slot1 > 0) -> actDeep(71)]
+    //   actLast(72)
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_CONDITION, BT_COND_GT, 0.0f32)
+    assert bt_add(mut w, 3u64, 1i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 4u64, 3i64, BT_KIND_CONDITION, BT_COND_GT, 0.0f32)
+    assert bt_add(mut w, 5u64, 3i64, BT_KIND_ACTION, 71u64, 0.0f32)
+    assert bt_add(mut w, 6u64, 1i64, BT_KIND_ACTION, 72u64, 0.0f32)
+    let c = [1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let e1 = bt_tick(mut w, 0.016f32, c)
+    assert e1.len() == 1u64 && e1[0].tag == 71u64
+    // Stick: actLast never fires while actDeep runs.
+    let e2 = bt_tick(mut w, 0.016f32, c)
+    assert e2.len() == 0u64
+    // Resolve: consume actDeep, seq2 completes, the sequence advances to
+    // actLast within the same tick.
+    assert bt_resolve(mut w, 5u64, true)
+    let e3 = bt_tick(mut w, 0.016f32, c)
+    assert e3.len() == 1u64 && e3[0].tag == 72u64
+}
+
+test "bt: conditions above a running action re-evaluate each tick" {
+    // seq root
+    //   cond(slot0 > 0)
+    //   act(71)
+    // The fresh-walk model: conditions above a running node are pure data
+    // reads re-evaluated every tick; the kernel never force-halts a running
+    // action, so a flipped condition can orphan it - and a later resolve
+    // still lands cleanly (self-healing).
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_CONDITION, BT_COND_GT, 0.0f32)
+    assert bt_add(mut w, 3u64, 1i64, BT_KIND_ACTION, 71u64, 0.0f32)
+    let e1 = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
+    assert e1.len() == 1u64
+    // Condition flips false while the action runs: the sequence fails fast
+    // before reaching it; the node stays running.
+    let e2 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
+    assert e2.len() == 0u64
+    assert w.nodes[bt_idx(w, 3u64)].state == BT_STATE_RUNNING
+    // Condition flips back: the walk sticks at the running node again.
+    let e3 = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
+    assert e3.len() == 0u64
+    // The resolution is still accepted and consumed normally.
+    assert bt_resolve(mut w, 3u64, true)
+    let e4 = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
+    assert e4.len() == 0u64
+    assert w.nodes[bt_idx(w, 3u64)].state == BT_STATE_IDLE
+}
+
+test "bt: identical worlds stay identical across resolve sequences" {
+    // Dual-world bit-identity on the flagship chase tree driven through an
+    // identical operation sequence including resolves: event streams compared
+    // field by field, final states node by node.
+    let sees_near = [1.0f32, 50.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let a = bt_build_chase()
+    let b = bt_build_chase()
+    let ea1 = bt_tick(mut a, 0.016f32, sees_near)
+    let eb1 = bt_tick(mut b, 0.016f32, sees_near)
+    assert ea1.len() == 1u64 && ea1[0].tag == 1u64
+    assert ea1.len() == eb1.len()
+    let k = 0u64
+    while k < ea1.len() {
+        assert ea1[k].node == eb1[k].node && ea1[k].kind == eb1[k].kind
+        assert ea1[k].tag == eb1[k].tag && ea1[k].arg == eb1[k].arg
+        k = k + 1u64
+    }
+    // Stick tick: silence on both worlds.
+    let ea2 = bt_tick(mut a, 0.016f32, sees_near)
+    let eb2 = bt_tick(mut b, 0.016f32, sees_near)
+    assert ea2.len() == 0u64 && eb2.len() == 0u64
+    // Resolve the chase on both: consumption completes the sequence and the
+    // selector ends fast - patrol must not fire while the chase branch owned
+    // the selector.
+    assert bt_resolve(mut a, 5u64, true)
+    assert bt_resolve(mut b, 5u64, true)
+    let ea3 = bt_tick(mut a, 0.016f32, sees_near)
+    let eb3 = bt_tick(mut b, 0.016f32, sees_near)
+    assert ea3.len() == 0u64 && eb3.len() == 0u64
+    // Final-state identity: every node matches field for field, states included.
+    assert bt_same(a, b)
 }
