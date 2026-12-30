@@ -956,3 +956,34 @@ test "ui: size flags place and size children per godot semantics" {
     assert size_flag_pos(100.0f32, 20.0f32, SIZE_FLAG_EXPAND | SIZE_FLAG_SHRINK_END) == 0.0f32
     assert size_flag_size(100.0f32, 20.0f32, SIZE_FLAG_EXPAND | SIZE_FLAG_SHRINK_END) == 100.0f32
 }
+
+test "ui state: wrap-step focus_next marks keyboard focus and refusal leaves state untouched" {
+    let w = uist_tree()
+    let st = uist_new()
+    // Advance to the last eligible control (root, btn2, btn3).
+    assert uist_focus_next(w, mut st)
+    assert st.focused == 1u64
+    assert uist_focus_next(w, mut st)
+    assert st.focused == 2u64
+    assert uist_focus_next(w, mut st)
+    assert st.focused == 3u64
+    // The wrap step lands on the root and marks keyboard focus exactly like
+    // the forward path (round 73 kernel-consistency fix).
+    assert uist_focus_next(w, mut st)
+    assert st.focused == 1u64
+    assert st.focus_kb
+    // Wrap refusal: with every control hidden the advance fails and leaves
+    // the whole state element-wise untouched - focus_kb keeps its value.
+    let snap_focused = st.focused
+    let snap_kb = st.focus_kb
+    let i = 0u64
+    while i < w.controls.len() {
+        let cid = w.controls[i].id
+        ui_set_visible(mut w, cid, false)
+        i = i + 1u64
+    }
+    assert !uist_focus_next(w, mut st)
+    assert st.focused == snap_focused
+    assert st.focus_kb == snap_kb
+    assert st.hovered == 0u64 && st.pressed == 0u64
+}

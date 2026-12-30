@@ -41,10 +41,12 @@ namespace niubee.runtime
 // child containing the point, else the root, else 0") is independent of the
 // kernel's DFS-rank sorting.
 //
-// Observation: uist_focus_next's WRAP path (second scan loop) does not set
-// focus_kb, while its forward path and every uist_focus_prev success do -
-// this suite deliberately does not pin focus_kb on wrap steps (flagged to
-// the lead as a possible kernel asymmetry, not asserted either way).
+// Observation (CLOSED in round 73): uist_focus_next's WRAP path (second scan
+// loop) originally did not set focus_kb, while its forward path and every
+// uist_focus_prev success did. The kernel now sets focus_kb on wrap success
+// too, so this suite pins focus_kb true on EVERY focus_next success (wrap
+// included) and pins the focus_next refusal with the full UiState
+// element-wise unchanged (focus_kb included).
 
 /// Field-wise UiState equality (all ten lanes): the element-wise primitive
 /// for invariance matrices and double-run identity. tip_dwell compares with
@@ -271,10 +273,10 @@ fn usp_pointer_run(seed: u64) -> (UiState, Vec<u64>) {
 /// focus_prev mirror with the next-then-prev composition identity on every
 /// eligible control, and the explicit-focus refusal matrix (unknown id,
 /// invisible child, disabled child) with the full UiState element-wise
-/// unchanged around each refusal. focus_kb is pinned true on forward and
-/// backward keyboard successes and false after explicit focus - EXCEPT on
-/// focus_next wrap steps, where the kernel's second scan loop leaves
-/// focus_kb untouched (asymmetry flagged to the lead, not asserted).
+/// unchanged around each refusal. focus_kb is pinned true on EVERY keyboard
+/// advance success - forward, wrap (round 73 kernel fix) and backward - and
+/// false after explicit focus; a focus_next refusal (nothing eligible left)
+/// leaves the full UiState element-wise unchanged, focus_kb included.
 /// Returns (final state, observations): [advances, wraps, refusals].
 fn usp_focus_run(seed: u64) -> (UiState, Vec<u64>) {
     let w = usp_tree(seed)
@@ -310,13 +312,11 @@ fn usp_focus_run(seed: u64) -> (UiState, Vec<u64>) {
         let wrapped = pos + 1u64 >= K
         assert uist_focus_next(w, mut st)
         assert st.focused == want
+        // Round 73: the kernel's wrap path now marks keyboard focus like the
+        // forward path - every success pins focus_kb true, wrap included.
+        assert st.focus_kb
         if wrapped {
-            // The kernel's wrap path does not touch focus_kb: pin only that
-            // the advance succeeded and landed (asymmetry flagged, not
-            // asserted either way).
             wraps = wraps + 1u64
-        } else {
-            assert st.focus_kb
         }
         pos = (pos + 1u64) % K
         advances = advances + 1u64
@@ -333,6 +333,7 @@ fn usp_focus_run(seed: u64) -> (UiState, Vec<u64>) {
         let s = 0u64
         while s < steps {
             assert uist_focus_next(w, mut st)
+            assert st.focus_kb
             s = s + 1u64
         }
         assert st.focused == elig[q]
@@ -342,6 +343,7 @@ fn usp_focus_run(seed: u64) -> (UiState, Vec<u64>) {
         assert st.focus_kb
         assert uist_focus_next(w, mut st)
         assert st.focused == elig[q]
+        assert st.focus_kb
         q = q + 1u64
     }
     // Explicit-focus refusal matrix: unknown, invisible and disabled ids all
@@ -372,6 +374,18 @@ fn usp_focus_run(seed: u64) -> (UiState, Vec<u64>) {
     assert uist_focus(w, mut st, elig[1u64])
     assert st.focused == elig[1u64]
     assert !st.focus_kb
+    // Round 73: a focus_next refusal leaves the FULL UiState element-wise
+    // unchanged, focus_kb included: hide every control so both scan loops
+    // find nothing eligible (the wrap path refuses too).
+    let snapf = st
+    let kf = 0u64
+    while kf < w.controls.len() {
+        let cid = w.controls[kf].id
+        ui_set_visible(mut w, cid, false)
+        kf = kf + 1u64
+    }
+    assert !uist_focus_next(w, mut st)
+    assert usp_state_eq(snapf, st)
     let obs = Vec.new<u64>()
     obs.push(advances)
     obs.push(wraps)

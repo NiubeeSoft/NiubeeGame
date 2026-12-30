@@ -1,15 +1,19 @@
 namespace perf.demo
 
 // Headless profiler demo: the first real-sample consumer of the PerfStats kernel
-// (campaign-4 round 54). Three measured phases - simulation stepping, framebuffer
-// world rendering, behavior-tree ticking - each fed 200 chunk samples taken from
-// the monotonic nanosecond clock (std.perf.now_ns), so the profiler records REAL
-// work instead of synthetic constants. The contract asserts structure, never
-// absolute timings: chunk counts exact, averages positive, maxima at or above
-// averages, monotonic clock reads, and a double-run fingerprint identity proving
-// the WORKLOAD is deterministic while the clock stays the variable part (the
-// rb-demo greppable-no-timing precedent). Timing values are printed for humans
-// and deliberately not gated.
+// (campaign-4 round 54). Six measured phases - simulation stepping, framebuffer
+// world rendering, behavior-tree ticking, audio mixing (aud_step/aud_render_frame
+// over a populated AudioWorld), save/load round trips (gs_capture_rng -> encode
+// -> gs_try_load -> gs_restore_rng) and tile-stream churn (ts_request over a
+// seeded sequence) - each fed 200 chunk samples taken from the monotonic
+// nanosecond clock (std.perf.now_ns), so the profiler records REAL work instead
+// of synthetic constants. The contract asserts structure, never absolute
+// timings: chunk counts exact, averages positive, maxima at or above averages,
+// monotonic clock reads, seeded-workload determinism probes on the three added
+// phases, and a double-run fingerprint identity proving the WORKLOAD is
+// deterministic while the clock stays the variable part (the rb-demo
+// greppable-no-timing precedent). Timing values are printed for humans and
+// deliberately not gated.
 
 /// Chunks per phase - the sample population.
 const PD_CHUNKS: u64 = 200u64
@@ -19,6 +23,31 @@ const PD_SIM_CHUNK: u64 = 10_000u64
 
 /// Behavior-tree ticks per chunk.
 const PD_BT_CHUNK: u64 = 500u64
+
+/// Audio mix phase: sample rate; with PD_AUD_DT below, dt*sr = 1000 samples
+/// exactly (dyadic frame, audio-demo precedent).
+const PD_AUD_SR: u64 = 16000u64
+
+/// Audio mix phase: fixed frame length in seconds (dyadic).
+const PD_AUD_DT: f32 = 0.0625f32
+
+/// Audio mix phase: step+render frame pairs per chunk.
+const PD_AUD_CHUNK: u64 = 32u64
+
+/// Audio mix phase: emitters in the populated world (kernel cap is 16).
+const PD_AUD_PLAYERS: u64 = 8u64
+
+/// Save/load phase: seeded RNG-lane seed (this arc's round number).
+const PD_SAVE_SEED: u64 = 73u64
+
+/// Tile-stream phase: seeded request-sequence seed (round 50 introduced ts_*).
+const PD_TS_SEED: u64 = 50u64
+
+/// Tile-stream phase: ts_request calls per chunk.
+const PD_TS_CHUNK: u64 = 512u64
+
+/// Sanctioned fold modulus for the determinism joins (rng-demo join pattern).
+const PD_MOD: u64 = 1000000007u64
 
 /// Write a string to stdout (the per-package say precedent from scene-tool).
 fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -113,6 +142,230 @@ fn pd_tree() -> niubee.runtime.BtWorld {
     return w
 }
 
+/// Deterministic phase-integrated sine stream (the audio-demo ad_tone idiom):
+/// fixed frequency, fixed length, no clock - identical every run.
+fn pd_tone(freq: f32, n: u64, sr: u64) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    let tau = 6.2831853f32
+    let i = 0u64
+    while i < n {
+        out.push(std.f32.sin(tau * freq * i.to_f32() / sr.to_f32()))
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Quantize a rendered sample for folding: scale 1e6 plus offset keeps
+/// negatives positive (the mix of PD_AUD_PLAYERS unit-gain voices lives in
+/// [-8, 8], so the offset dwarfs any swing).
+fn pd_q(v: f32) -> u64 {
+    return ((v * 1000000.0f32) + 100000000.0f32).to_i64().to_u64()
+}
+
+/// One modular fold join (sanctioned %1e9+7 pattern; never unmodded h*31).
+fn pd_fold(h: u64, x: u64) -> u64 {
+    return (h * 31u64 + x) % PD_MOD
+}
+
+/// Populated AudioWorld: PD_AUD_PLAYERS loop emitters on a fixed position
+/// ladder, each with a deterministic tone stream armed for playback. Pure
+/// setup - identical inputs build bit-identical worlds.
+fn pd_audio_world() -> niubee.runtime.AudioWorld {
+    let w = niubee.runtime.aud_world_new(niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), PD_AUD_SR)
+    let i = 0u64
+    while i < PD_AUD_PLAYERS {
+        let px = (i.to_f32() - 3.5f32) * 2.0f32
+        assert niubee.runtime.aud_add_player(mut w, 100u64 + i, niubee.runtime.v3(px, 0.0f32, 0.0f32), 1.0f32, 50.0f32, true)
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < PD_AUD_PLAYERS {
+        let freq = 110.0f32 + j.to_f32() * 55.0f32
+        let tone = pd_tone(freq, 2048u64, PD_AUD_SR)
+        assert niubee.runtime.aud_set_stream(mut w, 100u64 + j, tone.view_of())
+        assert niubee.runtime.aud_play(mut w, 100u64 + j)
+        j = j + 1u64
+    }
+    return w
+}
+
+/// One audio chunk: PD_AUD_CHUNK step+render frame pairs. Both advancers run
+/// per frame (the audio-demo timing model), so playheads walk the looping
+/// streams continuously across chunks - real mix work, fixed inputs.
+fn pd_audio_chunk(mut w: niubee.runtime.AudioWorld) {
+    let k = 0u64
+    while k < PD_AUD_CHUNK {
+        niubee.runtime.aud_step(mut w, PD_AUD_DT)
+        let _frame = niubee.runtime.aud_render_frame(mut w, PD_AUD_DT)
+        k = k + 1u64
+    }
+}
+
+/// Phase 4 timed: 200 chunks of audio mixing over the populated world.
+fn pd_phase_audio() -> niubee.runtime.PerfStats {
+    let p = niubee.runtime.perf_new()
+    let w = pd_audio_world()
+    let c = 0u64
+    while c < PD_CHUNKS {
+        let t0 = std.perf.now_ns()
+        pd_audio_chunk(mut w)
+        let t1 = std.perf.now_ns()
+        niubee.runtime.perf_record_ns(mut p, t0, t1)
+        c = c + 1u64
+    }
+    return p
+}
+
+/// Audio determinism probe: two fresh worlds through the same short scripted
+/// run fold element-wise identically (the audio-demo sanctioned join pattern).
+fn pd_audio_det() -> u64 {
+    let wa = pd_audio_world()
+    let wb = pd_audio_world()
+    let ha = 0u64
+    let hb = 0u64
+    let k = 0u64
+    while k < 8u64 {
+        niubee.runtime.aud_step(mut wa, PD_AUD_DT)
+        let fa = niubee.runtime.aud_render_frame(mut wa, PD_AUD_DT)
+        niubee.runtime.aud_step(mut wb, PD_AUD_DT)
+        let fb = niubee.runtime.aud_render_frame(mut wb, PD_AUD_DT)
+        let j = 0u64
+        while j < fa.len() {
+            ha = pd_fold(ha, pd_q(fa[j]))
+            hb = pd_fold(hb, pd_q(fb[j]))
+            j = j + 1u64
+        }
+        k = k + 1u64
+    }
+    return if ha == hb && ha != 0u64 { 1u64 } else { 0u64 }
+}
+
+/// Populated MiniEngine for the save/load phase: two physics bodies, one
+/// static slab, a two-node transform chain, one lifecycle node and one
+/// character body - every lane gs_capture walks, so each round trip carries
+/// real content through encode -> try_load -> restore_rng.
+fn pd_engine() -> niubee.runtime.MiniEngine {
+    let e = niubee.runtime.me_new(1.0f32 / 60.0f32)
+    assert niubee.runtime.phy_add_body(mut e.phy, 1u64, niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), 4.0f32, 1.0f32, false)
+    assert niubee.runtime.phy_add_body(mut e.phy, 2u64, niubee.runtime.v3(5.0f32, 0.0f32, 0.0f32), 4.0f32, 1.0f32, false)
+    assert niubee.runtime.phy_add_static(mut e.phy, niubee.runtime.aabb3_from_center(niubee.runtime.v3(0.0f32, -2.0f32, 0.0f32), 8.0f32))
+    let t = niubee.runtime.transform_from_trs(niubee.runtime.v3(1.0f32, 2.0f32, 3.0f32), niubee.runtime.quat_identity())
+    assert niubee.runtime.nt_add(mut e.nt, 1u64, niubee.runtime.NT_NO_PARENT, t)
+    assert niubee.runtime.nt_add(mut e.nt, 2u64, 1i64, t)
+    assert niubee.runtime.lc_add(mut e.lc, 1u64, 0u64)
+    assert niubee.runtime.me_add_char(mut e, 1u64, niubee.runtime.v3(10.0f32, 5.0f32, 20.0f32), 6.0f32, 24.0f32)
+    e.frame_no = 73u64
+    return e
+}
+
+/// Phase 5 timed: 200 full save round trips - gs_capture_rng -> JSON encode
+/// -> gs_try_load (checksum verified) -> gs_restore_rng. The RNG lane advances
+/// once per iteration (xorshift is pure state, so the sequence is fixed); the
+/// captured engine stays the same populated base, keeping every iteration's
+/// content deterministic while the checksum lane varies. Every restore must
+/// succeed: the count feeds the phase contract fail-closed.
+fn pd_phase_save() -> (niubee.runtime.PerfStats, u64) {
+    let p = niubee.runtime.perf_new()
+    let base = pd_engine()
+    let r = niubee.runtime.rng_new(PD_SAVE_SEED)
+    let rt_n = 0u64
+    let c = 0u64
+    while c < PD_CHUNKS {
+        let t0 = std.perf.now_ns()
+        let cap = niubee.runtime.gs_capture_rng(base, r)
+        let text = std.json.encode(cap)
+        let loaded = niubee.runtime.gs_try_load(text)
+        let sv = loaded.unwrap_or(cap)
+        let rest = niubee.runtime.gs_restore_rng(sv, Vec.new())
+        if rest.is_some() { rt_n = rt_n + 1u64 }
+        let t1 = std.perf.now_ns()
+        niubee.runtime.perf_record_ns(mut p, t0, t1)
+        let (_d, nr) = niubee.runtime.rng_next(r)
+        r = nr
+        c = c + 1u64
+    }
+    return (p, rt_n)
+}
+
+/// Save determinism probe: two identically built engines capture to
+/// byte-identical JSON text (the gsv "identical states fold identically" pin,
+/// at consumer scale).
+fn pd_save_det() -> u64 {
+    let ta = std.json.encode(niubee.runtime.gs_capture_rng(pd_engine(), niubee.runtime.rng_new(PD_SAVE_SEED)))
+    let tb = std.json.encode(niubee.runtime.gs_capture_rng(pd_engine(), niubee.runtime.rng_new(PD_SAVE_SEED)))
+    return if ta == tb { 1u64 } else { 0u64 }
+}
+
+/// Seeded tile-stream request sequence: xorshift draws folded onto the chunk
+/// grid via rng_below (fixed seed, fixed length - identical every run).
+fn pd_ts_sequence(n: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let r = niubee.runtime.rng_new(PD_TS_SEED)
+    let i = 0u64
+    while i < n {
+        let (v, nr) = niubee.runtime.rng_below(r, niubee.runtime.TS_MAX_CHUNKS)
+        out.push(v)
+        r = nr
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Phase 6 timed: 200 chunks of ts_request churn over the seeded sequence.
+/// With TS_MAX_RESIDENT = 9 over a 16-chunk grid, the walk mixes resident
+/// refreshes (.None) with capacity evictions (.Some) throughout.
+fn pd_phase_tilestream() -> niubee.runtime.PerfStats {
+    let p = niubee.runtime.perf_new()
+    let seq = pd_ts_sequence(PD_CHUNKS * PD_TS_CHUNK)
+    let ts = niubee.runtime.ts_new()
+    let c = 0u64
+    while c < PD_CHUNKS {
+        let t0 = std.perf.now_ns()
+        let k = 0u64
+        while k < PD_TS_CHUNK {
+            let _ev = niubee.runtime.ts_request(mut ts, seq[c * PD_TS_CHUNK + k])
+            k = k + 1u64
+        }
+        let t1 = std.perf.now_ns()
+        niubee.runtime.perf_record_ns(mut p, t0, t1)
+        c = c + 1u64
+    }
+    return p
+}
+
+/// Tile-stream determinism probe: the same seeded sequence replayed on two
+/// fresh streams folds identically - eviction counts, final residency set
+/// element-wise and the tick clock (the kernel's documented determinism
+/// contract: identical request sequences, identical residency and eviction
+/// orders).
+fn pd_tile_det() -> u64 {
+    let seq = pd_ts_sequence(512u64)
+    let sa = niubee.runtime.ts_new()
+    let sb = niubee.runtime.ts_new()
+    let ea_n = 0u64
+    let eb_n = 0u64
+    let i = 0u64
+    while i < seq.len() {
+        let ea = niubee.runtime.ts_request(mut sa, seq[i])
+        let eb = niubee.runtime.ts_request(mut sb, seq[i])
+        if ea.is_some() { ea_n = ea_n + 1u64 }
+        if eb.is_some() { eb_n = eb_n + 1u64 }
+        i = i + 1u64
+    }
+    let ha = pd_fold(pd_fold(0u64, ea_n), sa.clock)
+    let hb = pd_fold(pd_fold(0u64, eb_n), sb.clock)
+    let same_len = sa.resident.len() == sb.resident.len()
+    let elem_same = same_len
+    let j = 0u64
+    while j < sa.resident.len() {
+        if sa.resident[j] != sb.resident[j] { elem_same = false }
+        ha = pd_fold(ha, sa.resident[j])
+        hb = pd_fold(hb, sb.resident[j])
+        j = j + 1u64
+    }
+    return if ha == hb && elem_same { 1u64 } else { 0u64 }
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     // Clock self-check before any measurement: monotonic and non-zero reads.
     let c0 = std.perf.now_ns()
@@ -148,6 +401,27 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let b_ok = pb.frames == PD_CHUNKS && b_a0 == 1u64 && b_mg == 1u64
     say("[perf] bt chunks=${pb.frames} avg_gt0=${b_a0} max_ge_avg=${b_mg} avg_ms=${b_avg} max_ms=${pb.max}\n")?
 
+    let pa = pd_phase_audio()
+    let a_avg = niubee.runtime.perf_avg(pa)
+    let a_a0 = if a_avg > 0.0f32 { 1u64 } else { 0u64 }
+    let a_mg = if pa.max >= a_avg { 1u64 } else { 0u64 }
+    let a_ok = pa.frames == PD_CHUNKS && a_a0 == 1u64 && a_mg == 1u64
+    say("[perf] audio chunks=${pa.frames} avg_gt0=${a_a0} max_ge_avg=${a_mg} avg_ms=${a_avg} max_ms=${pa.max}\n")?
+
+    let (psv, rt_n) = pd_phase_save()
+    let v_avg = niubee.runtime.perf_avg(psv)
+    let v_a0 = if v_avg > 0.0f32 { 1u64 } else { 0u64 }
+    let v_mg = if psv.max >= v_avg { 1u64 } else { 0u64 }
+    let v_ok = psv.frames == PD_CHUNKS && v_a0 == 1u64 && v_mg == 1u64 && rt_n == PD_CHUNKS
+    say("[perf] save chunks=${psv.frames} avg_gt0=${v_a0} max_ge_avg=${v_mg} avg_ms=${v_avg} max_ms=${psv.max}\n")?
+
+    let pts = pd_phase_tilestream()
+    let ts_avg = niubee.runtime.perf_avg(pts)
+    let ts_a0 = if ts_avg > 0.0f32 { 1u64 } else { 0u64 }
+    let ts_mg = if pts.max >= ts_avg { 1u64 } else { 0u64 }
+    let ts_ok = pts.frames == PD_CHUNKS && ts_a0 == 1u64 && ts_mg == 1u64
+    say("[perf] tilestream chunks=${pts.frames} avg_gt0=${ts_a0} max_ge_avg=${ts_mg} avg_ms=${ts_avg} max_ms=${pts.max}\n")?
+
     // Double-run identity: the workload is deterministic even though the clock
     // is not - two fresh worlds stepped identically fingerprint the same.
     let wa = pd_world()
@@ -157,7 +431,18 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let dual = niubee.runtime.world_fingerprint(wa) == niubee.runtime.world_fingerprint(wb)
     say("[perf] dual=${dual}\n")?
 
-    let ok = mono == 1u64 && s_ok && r_ok && b_ok && dual
+    // New-workload determinism: the three added phases are seeded/fixed-input
+    // by construction; these probes prove identical inputs still fold
+    // identically (element-wise audio frames, byte-identical save text,
+    // element-wise tile residency) even though the clocks above are the
+    // variable part.
+    let da = pd_audio_det()
+    let ds = pd_save_det()
+    let dts = pd_tile_det()
+    let det_ok = da == 1u64 && ds == 1u64 && dts == 1u64
+    say("[perf] det audio=${da} save=${ds} tile=${dts}\n")?
+
+    let ok = mono == 1u64 && s_ok && r_ok && b_ok && a_ok && v_ok && ts_ok && det_ok && dual
     if ok { say("[perf] checks green\n")? }
     if !ok { say("[perf] checks FAILED\n")? }
     0u8

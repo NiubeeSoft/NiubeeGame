@@ -1,0 +1,376 @@
+namespace niubee.runtime
+
+// Cascaded shadow maps (campaign 4 round 73, rendering-depth arc continuation):
+// an ADDITIVE kernel slice on top of the R70/R71 shadow_map surface - zero
+// existing-file changes (skin/shadow precedent). The single-map kernel's
+// weakness is texel density: one light-POV ortho box stretched over the whole
+// camera range spends resolution where the frustum is narrow and starves it
+// where it is wide. Cascades split the view-depth range into N bands, fit each
+// band its OWN light-POV ortho frustum (so texel density tracks the band's
+// frustum cross-section), and route every sample to the cascade that owns the
+// receiver's view-space depth.
+//
+// Depth semantics are EXACTLY shadow_map's: each cascade map is built by
+// REUSING shadow_render_depth per cascade (fb_draw_mesh_3d_sw's caller-owned
+// depth buffer; NDC z in [-1, 1], 1.0 = untouched/far, smaller = nearer), and
+// sampling REUSES shadow_sample_pcf (radius 0 degenerates to binary
+// shadow_sample element-wise). All pure f32, insertion-order iteration, no
+// clock => wasip1-safe like every other kernel.
+//
+// Pipeline shape:
+//   1. cascade_split_distances - log/uniform hybrid split distances over
+//      [near, far] for N cascades (the classic perspective-aware scheme).
+//   2. cascade_build           - per cascade: recover the camera frustum from
+//      cam_vp, take the frustum corners at the band's two depths, fit a
+//      light-space AABB around them, RECENTER the light view so the band sits
+//      on the light axis origin, build a symmetric ortho projection, and call
+//      shadow_render_depth. The recentering + per-band box is what makes
+//      texel density match the slice (near bands get small boxes => dense).
+//   3. cascade_select          - hard-switch cascade routing: the cascade
+//      whose half-open view-depth interval [splits[i], splits[i+1]) contains
+//      the point's clip w (== view-space depth under a perspective cam_vp).
+//   4. cascade_sample          - selected cascade's map sampled through
+//      shadow_sample_pcf with the cascade's own recentered matrices.
+//   5. cascade_apply           - shadow_apply_pcf's composite driven by
+//      cascade_sample; identical invariants (occ == 1 never touches pixels,
+//      alpha preserved, strength lerp, refusal forms return 0 untouched).
+//
+// View-space depth contract (documented, load-bearing): under mat4_perspective
+// (row 3 == [0, 0, -1, 0]), cam_vp's clip w equals dot(p - cam_pos, forward)
+// - the distance in front of the camera plane. cascade_build slices geometry
+// by exactly that metric (forward recovered from cam_vp row 3), and
+// cascade_select routes by it (clip w), so build-time slicing and sample-time
+// routing agree by construction (up to f32 association rounding, absorbed by
+// the documented band padding). A PERSPECTIVE cam_vp is required: an ortho or
+// all-zero cam_vp degenerates every band to empty maps (fail-closed, pinned),
+// because row 3 carries no forward direction then.
+//
+// BLEND CHOICE (documented, pinned): HARD SWITCH at cascade boundaries - no
+// cross-fade. Cascade i owns [splits[i], splits[i+1]): lower-inclusive,
+// upper-exclusive, so a point exactly at splits[k] routes to cascade k, and a
+// point outside [splits[0], splits[last]) degrades to LIT (graceful, house
+// style). Rationale: deterministic and cheap (one map touched per pixel), no
+// blend-weight semantics to pin, and PCF radius already softens WITHIN a
+// cascade; a boundary cross-fade would double sampling cost and need its own
+// weight battery. The boundary rule is pinned element-wise in tests.
+//
+// DEVIATION from the round-73 sketch (reported to the lead): cascade_build
+// takes an extra `cam_vp: Mat4` parameter (placed after light_view). The
+// sketch's inputs (light_view, cam_pos, splits, meshes) carry no camera
+// orientation, so a "view-space depth slice" has no axis to slice along and
+// the frustum cross-section cannot be recovered; with cam_vp, build recovers
+// forward/side/up + the frustum angles from cam_vp's rows (row 3 == forward,
+// |row 1| == 1/tan(fovy/2), aspect == |row 1| / |row 0| for any
+// mat4_perspective * mat4_look_at product) and the slice axis matches
+// cascade_select's clip-w metric exactly. Everything else follows the sketch.
+//
+// v1 limitations (documented, deliberate): frustum-corner fitting covers the
+// camera frustum slice, not a tighter geometry hull (conservative boxes, the
+// classic trade); empty-slice detection pads the band by CASCADED_BAND_PAD so
+// straddling triangles stay covered; ortho/degenerate cam_vp inputs fail
+// closed to empty maps rather than trapping. This module is unrelated to the
+// 2D ShadowSpan ground-line caster (render_comp.blood) and the packed-u64
+// scale_color dimming utility (engine_extras.blood).
+
+/// Sentinel returned by cascade_select when no cascade owns the point (outside
+/// every band, malformed structure, or degenerate clip w). Never a valid index.
+pub const CASCADE_NONE: u64 = 18446744073709551615u64
+
+/// Fraction of a band's depth span used as per-side padding when scanning mesh
+/// vertices for the empty-slice check (straddling-triangle coverage).
+const CASCADED_BAND_PAD: f32 = 0.1f32
+
+/// Fractional expansion of the fitted light-space half-extents (anti-edge
+/// rounding margin between adjacent cascades' frusta).
+const CASCADED_BOX_PAD: f32 = 0.05f32
+
+/// Ortho z-range padding: 5% of the light-space z span plus a 0.001 floor so a
+/// degenerate (zero-span) z range still yields nz < fz (no division trap).
+const CASCADED_ZPAD_FRAC: f32 = 0.05f32
+const CASCADED_ZPAD_FLOOR: f32 = 0.001f32
+
+/// One cascaded-shadow-map set: N bands over the camera's view-depth range.
+/// splits holds N+1 ascending view-space depth boundaries (cascade i covers
+/// [splits[i], splits[i+1])); maps[i] is cascade i's light-POV depth map
+/// (NDC z convention of ShadowMap); light_views[i]/light_projs[i] are the
+/// RECENTERED matrices cascade i's map was rendered with - sampling must pair
+/// map i with mul(light_projs[i], light_views[i]) (cascade_sample does; the
+/// separate-input signature lets unit tests hand-build consistent pairs, the
+/// same shape as shadow_sample taking light_vp apart from the map). cam_pos is
+/// the anchor the bands were fitted around (introspection/debug). Hand-built
+/// instances must keep splits.len() == maps.len() + 1 and both matrix vectors
+/// len == maps.len(), or every consumer degrades to lit / refuses (pinned).
+pub struct ShadowCascade {
+    pub splits: Vec<f32>
+    pub maps: Vec<ShadowMap>
+    pub light_views: Vec<Mat4>
+    pub light_projs: Vec<Mat4>
+    pub cam_pos: Vec3
+}
+
+/// Clamp a 0..255-scaled channel to an RGBA byte (the shad_byte precedent,
+/// shadow_map.blood:77-79, kept local so this slice stays self-contained).
+fn casc_byte(v: f32) -> u8 {
+    if v < 0.0f32 { 0u8 } else { if v > 255.0f32 { 255u8 } else { v.to_u8() } }
+}
+
+/// Log/uniform hybrid cascade split distances (the classic perspective-aware
+/// scheme): for cascade boundary i of n,
+///   s(i) = (1 - blend) * (near + (far - near) * i/n)
+///        + blend * (near * (far/near)^(i/n)),
+/// the uniform term spreading bands equally and the log term concentrating
+/// them near the camera (where perspective eats resolution); `blend` in [0, 1]
+/// picks the mix (0 = uniform, 1 = log). ENDPOINTS ARE EXACT by construction:
+/// s(0) == near and s(n) == far regardless of blend/pow rounding (assigned
+/// directly, not via the formula). Requires near > 0 (the log scale's origin)
+/// and near < far. Refusal forms (documented, pinned): n == 0, near >= far or
+/// near <= 0 all yield an EMPTY vec (no cascades can be formed; callers degrade
+/// to unshadowed). Out-of-range blend CLAMPS to [0, 1] (num_lerp precedent).
+/// Interior values are within 1 ulp of the formula (std.f32.pow contract);
+/// monotonicity holds for well-separated near/far (f32 rounding can collapse
+/// adjacent values only when the whole range is sub-ulp wide). Pure f32,
+/// insertion-order loop => wasip1-safe.
+pub fn cascade_split_distances(near: f32, far: f32, n: u64, blend: f32) -> Vec<f32> {
+    let out = Vec.new<f32>()
+    if n == 0u64 || near >= far || near <= 0.0f32 { return out }
+    let bc = if blend < 0.0f32 { 0.0f32 } else { if blend > 1.0f32 { 1.0f32 } else { blend } }
+    out.push(near)
+    let i = 1u64
+    while i < n {
+        let t = i.to_f32() / n.to_f32()
+        let uni = near + (far - near) * t
+        let lg = near * std.f32.pow(far / near, t)
+        out.push(uni + (lg - uni) * bc)
+        i = i + 1u64
+    }
+    out.push(far)
+    return out
+}
+
+/// Build N cascaded shadow maps (N = splits.len() - 1). Per cascade i:
+///  1. Recover the camera frustum from cam_vp (perspective required): forward
+///     = normalize(row 3), side = normalize(row 0), up = normalize(row 1),
+///     tan(fovy/2) = 1/|row 1|, aspect = |row 1|/|row 0| (exact for any
+///     mat4_perspective * mat4_look_at product: row 0 == (f/aspect) * side,
+///     row 1 == f_persp * up, row 3 == forward).
+///  2. Empty-slice check: scan every mesh vertex (insertion order); a vertex
+///     belongs to the slice when its view-space depth dot(v - cam_pos, forward)
+///     lies in [splits[i] - pad, splits[i+1] + pad], pad = CASCADED_BAND_PAD *
+///     span. No vertex in the padded band => the cascade gets an EMPTY map
+///     (unmodified light_view + identity projection stored; sampling degrades
+///     to lit via shadow_sample_pcf's empty-map refusal).
+///  3. Fit: the 8 frustum corners at depths splits[i] and splits[i+1]
+///     (cross-section half-size d * tan(fovy/2) * aspect / * tan(fovy/2)) are
+///     transformed by light_view and bounded by a light-space AABB. The light
+///     view is RECENTERED by translating so the AABB center sits on the light
+///     axis origin (lv_i = translate(-center) * light_view), and a symmetric
+///     ortho projection spans the padded box: xy half-extents square-ified to
+///     the larger axis * (1 + CASCADED_BOX_PAD) (isotropic texel density), z
+///     padded by CASCADED_ZPAD_FRAC * span + floor. Degenerate boxes (zero xy
+///     extent, e.g. splits[i] == splits[i+1]) yield an empty map, never a trap.
+///  4. maps[i] = shadow_render_depth(lv_i, proj_i, ...) - the R70 depth pass
+///     reused verbatim per cascade (all meshes render into every cascade; the
+///     frustum box clips coverage, the depth test resolves occluders).
+/// Refusal forms (documented, pinned): splits.len() < 2 => fully empty
+/// structure; mesh_n == 0 => all-empty maps; res_w/res_h == 0 => all-empty
+/// maps (shadow_render_depth's refusal, inherited); ortho/all-zero/degenerate
+/// cam_vp => all-empty maps (no forward direction => no slice axis); a
+/// light perpendicular to the slice axis can collapse the light-space z span
+/// to zero - guarded by the zpad floor, still renders without trapping. Pure
+/// f32, insertion-order loops => wasip1-safe.
+pub fn cascade_build(light_view: Mat4, cam_vp: Mat4, cam_pos: Vec3, splits: Vec<f32>, meshes: [Mesh], mesh_n: u64, res_w: u64, res_h: u64) -> ShadowCascade {
+    let empty = ShadowCascade { splits: Vec.new<f32>(), maps: Vec.new<ShadowMap>(), light_views: Vec.new<Mat4>(), light_projs: Vec.new<Mat4>(), cam_pos: cam_pos }
+    if splits.len() < 2u64 { return empty }
+    // Camera frustum recovery from cam_vp rows (column-major: row r == m[c*4+r]).
+    let fwd = v3_norm(v3(cam_vp.m[3], cam_vp.m[7], cam_vp.m[11]))
+    let side = v3_norm(v3(cam_vp.m[0], cam_vp.m[4], cam_vp.m[8]))
+    let up = v3_norm(v3(cam_vp.m[1], cam_vp.m[5], cam_vp.m[9]))
+    let r0len = v3_len(v3(cam_vp.m[0], cam_vp.m[4], cam_vp.m[8]))
+    let r1len = v3_len(v3(cam_vp.m[1], cam_vp.m[5], cam_vp.m[9]))
+    let flen = v3_len(fwd)
+    if flen <= 0.0f32 || r0len <= 0.0f32 || r1len <= 0.0f32 { return empty }
+    let tan_v = 1.0f32 / r1len
+    let aspect = r1len / r0len
+    let n_casc = splits.len() - 1u64
+    let out_splits = splits.clone()
+    let maps = Vec.new<ShadowMap>()
+    let views = Vec.new<Mat4>()
+    let projs = Vec.new<Mat4>()
+    let ci = 0u64
+    while ci < n_casc {
+        let d0 = splits[ci]
+        let d1 = splits[ci + 1u64]
+        let span = d1 - d0
+        let pad = CASCADED_BAND_PAD * span
+        // Empty-slice check: any mesh vertex within the padded depth band?
+        let any = false
+        let mi = 0u64
+        while mi < mesh_n && !any {
+            let m = meshes[mi]
+            let k = 0u64
+            while k < m.vert_n && !any {
+                let p = m.verts[k].pos
+                let d = (p.x - cam_pos.x) * fwd.x + (p.y - cam_pos.y) * fwd.y + (p.z - cam_pos.z) * fwd.z
+                if d >= d0 - pad && d <= d1 + pad { any = true }
+                k = k + 1u64
+            }
+            mi = mi + 1u64
+        }
+        if !any {
+            maps.push(ShadowMap { w: 0u64, h: 0u64, depth: Vec.new<f32>() })
+            views.push(light_view)
+            projs.push(mat4_identity())
+            ci = ci + 1u64
+            continue
+        }
+        // Light-space AABB of the 8 frustum corners at the band's two depths.
+        let mn_x = 1.0e30f32
+        let mn_y = 1.0e30f32
+        let mn_z = 1.0e30f32
+        let mx_x = -1.0e30f32
+        let mx_y = -1.0e30f32
+        let mx_z = -1.0e30f32
+        let di = 0u64
+        while di < 2u64 {
+            let d = if di == 0u64 { d0 } else { d1 }
+            let hw = d * tan_v * aspect
+            let hh = d * tan_v
+            let sa = 0u64
+            while sa < 2u64 {
+                let asgn = if sa == 0u64 { -1.0f32 } else { 1.0f32 }
+                let sb = 0u64
+                while sb < 2u64 {
+                    let bsgn = if sb == 0u64 { -1.0f32 } else { 1.0f32 }
+                    let base = v3_add(cam_pos, v3_scale(fwd, d))
+                    let corner = v3_add(v3_add(base, v3_scale(side, asgn * hw)), v3_scale(up, bsgn * hh))
+                    let lp = mat4_xform_affine(light_view, corner)
+                    if lp.x < mn_x { mn_x = lp.x }
+                    if lp.x > mx_x { mx_x = lp.x }
+                    if lp.y < mn_y { mn_y = lp.y }
+                    if lp.y > mx_y { mx_y = lp.y }
+                    if lp.z < mn_z { mn_z = lp.z }
+                    if lp.z > mx_z { mx_z = lp.z }
+                    sb = sb + 1u64
+                }
+                sa = sa + 1u64
+            }
+            di = di + 1u64
+        }
+        let cx = (mn_x + mx_x) * 0.5f32
+        let cy = (mn_y + mx_y) * 0.5f32
+        let cz = (mn_z + mx_z) * 0.5f32
+        let hx0 = (mx_x - mn_x) * 0.5f32 * (1.0f32 + CASCADED_BOX_PAD)
+        let hy0 = (mx_y - mn_y) * 0.5f32 * (1.0f32 + CASCADED_BOX_PAD)
+        let hx = if hx0 > hy0 { hx0 } else { hy0 }
+        if hx <= 0.0f32 {
+            maps.push(ShadowMap { w: 0u64, h: 0u64, depth: Vec.new<f32>() })
+            views.push(light_view)
+            projs.push(mat4_identity())
+            ci = ci + 1u64
+            continue
+        }
+        let zspan = mx_z - mn_z
+        let zpad = zspan * CASCADED_ZPAD_FRAC + CASCADED_ZPAD_FLOOR
+        let lv = mat4_mul(mat4_translate(v3(0.0f32 - cx, 0.0f32 - cy, 0.0f32 - cz)), light_view)
+
+        let lp = mat4_ortho(0.0f32 - hx, hx, 0.0f32 - hx, hx, 0.0f32 - zspan * 0.5f32 - zpad, zspan * 0.5f32 + zpad)
+        maps.push(shadow_render_depth(lv, lp, meshes, mesh_n, res_w, res_h))
+        views.push(lv)
+        projs.push(lp)
+        ci = ci + 1u64
+    }
+    return ShadowCascade { splits: out_splits, maps: maps, light_views: views, light_projs: projs, cam_pos: cam_pos }
+}
+
+/// Hard-switch cascade routing: returns the index i of the cascade owning
+/// world_pos's view-space depth, or CASCADE_NONE. The depth metric is cam_vp's
+/// clip w == dot(world_pos - cam_pos, forward) under a perspective cam_vp
+/// (mat4_perspective row 3 == [0, 0, -1, 0]); the interval rule is
+/// HALF-OPEN, LOWER-INCLUSIVE: cascade i owns [splits[i], splits[i+1]), so a
+/// point exactly at splits[k] routes to cascade k (the documented side), and a
+/// point below splits[0] or at/above splits[splits.len()-1] routes to NONE
+/// (degrades to lit downstream - graceful, house style). Refusal forms (all
+/// return CASCADE_NONE, pinned): empty maps list; splits.len() != maps.len()+1;
+/// clip w <= 0 or >= 1e30 (point behind the camera plane / degenerate transform
+/// - mirrors shadow_sample's cw guard, shadow_map.blood:131). NaN inputs fail
+/// closed: every comparison above is false for NaN, so NaN clip w routes to
+/// NONE. Pure f32, insertion-order scan => wasip1-safe.
+pub fn cascade_select(sc: ShadowCascade, world_pos: Vec3, cam_vp: Mat4) -> u64 {
+    if sc.maps.len() == 0u64 { return CASCADE_NONE }
+    if sc.splits.len() != sc.maps.len() + 1u64 { return CASCADE_NONE }
+    let cw = cam_vp.m[3] * world_pos.x + cam_vp.m[7] * world_pos.y + cam_vp.m[11] * world_pos.z + cam_vp.m[15]
+    if cw <= 0.0f32 || cw >= 1.0e30f32 { return CASCADE_NONE }
+    let i = 0u64
+    while i < sc.maps.len() {
+        if cw >= sc.splits[i] && cw < sc.splits[i + 1u64] { return i }
+        i = i + 1u64
+    }
+    return CASCADE_NONE
+}
+
+/// Sample the cascaded shadow map at a world position: route via cascade_select
+/// (hard switch, lower-inclusive boundaries), then evaluate the selected
+/// cascade's map with shadow_sample_pcf through the cascade's OWN recentered
+/// matrices mul(light_projs[i], light_views[i]) - the exact pair the map was
+/// rendered with. Radius 0 degenerates to binary shadow_sample element-wise
+/// (inherited from shadow_sample_pcf, pinned in tests). Refusal forms (all
+/// return 1.0 - graceful degradation in the render lane's house style, pinned):
+/// empty maps list; splits/maps length mismatch; light_views or light_projs
+/// length != maps.len(); cascade_select's forms (NONE => 1.0, including behind
+/// the camera plane and out-of-band depths); plus shadow_sample_pcf's own
+/// per-tap refusals (empty/malformed map, out-of-frustum, empty texels). The
+/// caller-supplied matrix vectors must be the ones the maps were built with
+/// (cascade_build stores them in the struct; consumers typically pass
+/// sc.light_views / sc.light_projs unchanged - the separate-input shape mirrors
+/// shadow_sample's light_vp-apart-from-the-map precedent and lets unit tests
+/// hand-build consistent pairs). Pure f32 => wasip1-safe.
+pub fn cascade_sample(sc: ShadowCascade, world_pos: Vec3, cam_vp: Mat4, light_views: Vec<Mat4>, light_projs: Vec<Mat4>, bias: f32, radius: u64) -> f32 {
+    if sc.maps.len() == 0u64 { return 1.0f32 }
+    if sc.splits.len() != sc.maps.len() + 1u64 { return 1.0f32 }
+    if light_views.len() != sc.maps.len() || light_projs.len() != sc.maps.len() { return 1.0f32 }
+    let idx = cascade_select(sc, world_pos, cam_vp)
+    if idx == CASCADE_NONE { return 1.0f32 }
+    let vp = mat4_mul(light_projs[idx], light_views[idx])
+    return shadow_sample_pcf(sc.maps[idx], world_pos, vp, bias, radius)
+}
+
+/// Composite pass: shadow_apply_pcf's structure verbatim - same guards
+/// (strength <= 0, empty framebuffer, pos/drawn shape mismatch => 0, buffer
+/// untouched), same per-pixel drawn-mask gate, same read-modify-write RGB
+/// multiply with k = num_lerp(1, occ, strength) - except the occlusion factor
+/// comes from cascade_sample (per-pixel cascade routing + PCF). Invariants
+/// carried over: occ == 1 NEVER touches a pixel (lit pixels stay byte-
+/// identical, alpha included), alpha is preserved exactly (direct px writes,
+/// not fb_set_pixel's forced 255). Returns the number of occluded (occ < 1)
+/// pixels processed. Additional refusal form (returns 0, buffer untouched,
+/// pinned): cascade shape mismatch (maps empty, splits.len() != maps.len()+1,
+/// or light_views/light_projs length != maps.len()). With radius 0 and a
+/// single-cascade set this reduces to shadow_apply_pcf's behavior. Pure f32,
+/// insertion-order loop, no clock => wasip1-safe.
+pub fn cascade_apply(mut fb: Framebuffer, pos: Vec<f32>, drawn: Vec<u8>, sc: ShadowCascade, cam_vp: Mat4, light_views: Vec<Mat4>, light_projs: Vec<Mat4>, bias: f32, radius: u64, strength: f32) -> u64 {
+    if strength <= 0.0f32 { return 0u64 }
+    if fb.w == 0u64 || fb.h == 0u64 { return 0u64 }
+    if pos.len() != fb.w * fb.h * 3u64 || drawn.len() != fb.w * fb.h { return 0u64 }
+    if sc.maps.len() == 0u64 { return 0u64 }
+    if sc.splits.len() != sc.maps.len() + 1u64 { return 0u64 }
+    if light_views.len() != sc.maps.len() || light_projs.len() != sc.maps.len() { return 0u64 }
+    let changed = 0u64
+    let total = fb.w * fb.h
+    let di = 0u64
+    while di < total {
+        if drawn[di] != 0u8 {
+            let world = v3(pos[di * 3u64], pos[di * 3u64 + 1u64], pos[di * 3u64 + 2u64])
+            let occ = cascade_sample(sc, world, cam_vp, light_views, light_projs, bias, radius)
+            if occ < 1.0f32 {
+                let k = num_lerp(1.0f32, occ, strength)
+                let pi = di * 4u64
+                fb.px[pi] = casc_byte(fb.px[pi].to_f32() * k)
+                fb.px[pi + 1u64] = casc_byte(fb.px[pi + 1u64].to_f32() * k)
+                fb.px[pi + 2u64] = casc_byte(fb.px[pi + 2u64].to_f32() * k)
+                changed = changed + 1u64
+            }
+        }
+        di = di + 1u64
+    }
+    return changed
+}
