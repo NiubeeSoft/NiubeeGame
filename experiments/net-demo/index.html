@@ -153,7 +153,23 @@ function onMsg(ev) {
     // message generator (each delivery spawns exactly one more), which saturates the
     // event loop on slower runners and starves the tick pacing - the one-shot ACK
     // keeps late-join discovery without the perpetual chain.
-    if (!helloAcked[m.id]) { helloAcked[m.id] = true; post({ t:"HELLO_ACK" }); }
+    if (!helloAcked[m.id]) {
+      helloAcked[m.id] = true;
+      post({ t:"HELLO_ACK" });
+      // Late-join recovery: resend the full applied input history so a peer whose
+      // listener came up after our early broadcasts can fill its gaps - boot order
+      // must not matter (a missed INPUT{t} would deadlock the gated peer forever).
+      post({ t:"HIST_SYNC", words: hist.slice(0, tick) });
+    }
+    return;
+  }
+  if (m.t === "HIST_SYNC") {
+    // Fill only missing entries; never overwrite words we already applied.
+    if (!(m.id in received)) received[m.id] = {};
+    const slot = received[m.id];
+    for (let i = 0; i < m.words.length; i++) {
+      if (slot[i] === undefined) slot[i] = m.words[i];
+    }
     return;
   }
   if (m.t === "HELLO_ACK") {
