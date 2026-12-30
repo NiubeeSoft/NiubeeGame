@@ -42,6 +42,14 @@ namespace niubee.runtime
 // occurrence, completion, exact landing - runs in an obstacle-free field
 // where there is no obstacle to intersect.
 //
+// Round 82 hardening: lane S targets are NO LONGER filtered by turn safety.
+// The R81 capture gate (double-segment clearance plus the arrival branch)
+// makes inside-corner turns safe, so seeded placements that DO contain
+// blocked inside corners - the geometry the R79 fuzz caught the pre-fix
+// kernel cutting through - are accepted and stepped under the same
+// containment pin. A batch non-vacuity guard in suite 5 proves the geometry
+// is actually exercised; npt_path_turns_safe survives as the classifier.
+//
 // Numeric exactness (suite 4): seeded mesh edge costs are small positive
 // INTEGERS stored as f32, so route cost sums are exact f32 values and the
 // oracle comparison uses == (no tolerance needed, none hidden).
@@ -272,15 +280,16 @@ fn npt_count_interior(dist: Vec<i64>, thr: i64, w: u64, h: u64) -> u64 {
     return count
 }
 
-/// Turn-safety oracle for the nav_step_avoiding motion model: the kernel
-/// captures a waypoint within NAV_WAYPOINT_CAPTURE (0.4) of its centre and
-/// then steers STRAIGHT at the next one, so an L-turn whose inside-corner
-/// cell (wp[k-1] + wp[k+1] - wp[k]) is blocked gets clipped by exactly that
-/// shortcut (observed during this suite's development: a 0.4-deep capture
-/// point cutting across the corner cell). Straight legs stay on the row /
-/// column line between free centres; L-turns with a FREE inside corner keep
-/// the shortcut segment inside the two free cells. Returns false when any
-/// turn of the agent's stored path has a blocked (in-bounds) inside corner.
+/// Inside-corner classifier (round 82 role): returns false when any L-turn of
+/// the agent's stored path has a blocked in-bounds inside corner
+/// (wp[k-1] + wp[k+1] - wp[k]). Historically this gated lane-S target
+/// placement because the PRE-R81 kernel captured a waypoint within
+/// NAV_WAYPOINT_CAPTURE (0.4) of its centre and then steered STRAIGHT at the
+/// next one, clipping exactly such corners (observed during this suite's
+/// development: a 0.4-deep capture point cutting across the corner cell).
+/// The R81 capture gate made those turns safe, so the filter became
+/// unnecessary; the oracle now classifies how many placements exercise the
+/// corner-cut geometry, feeding suite 5's non-vacuity guard.
 fn npt_path_turns_safe(nw: NavWorld, ai: u64) -> bool {
     let plen = nw.path_len[ai]
     let off = nw.path_off[ai]
@@ -740,8 +749,9 @@ fn npt_find_free(nw: NavWorld, x0: u64, y0: u64) -> (u64, u64) {
 /// Returns a flat log for the double-run identity check: entry 0 is the lane
 /// V record count (f32), then the lane S per-tick positions (agents in
 /// insertion order), then the lane V per-tick positions. Deterministic for a
-/// given seed.
-fn npt_avoid_scenario(seed: u64) -> Vec<f32> {
+/// given seed. The second component counts lane-S target placements whose
+/// stored path contains a blocked inside corner (round 82 non-vacuity input).
+fn npt_avoid_scenario(seed: u64) -> (Vec<f32>, u64) {
     // Seeded dims: 8..12 square-ish, 3..8% walls (low density keeps the
     // avoidance corridors open; interior margins keep starts/targets off the
     // borders).
@@ -826,8 +836,11 @@ fn npt_avoid_scenario(seed: u64) -> Vec<f32> {
     }
     // Targets: oracle-reachable INTERIOR cells at least 5 steps from the
     // start (fallback threshold 1 when a start sits in a tiny pocket; fully
-    // enclosed starts fail closed).
+    // enclosed starts fail closed). Round 82: placements with blocked
+    // inside corners are accepted (the R81 gate makes them safe) and counted
+    // for the batch non-vacuity guard.
     let tg = 0u64
+    let dangerous = 0u64
     while tg < na {
         let a = nw.agents[tg]
         let oc = npt_oracle_ucs(w, h, nw.grid.blocked, a.px.to_u64(), a.py.to_u64())
@@ -839,8 +852,10 @@ fn npt_avoid_scenario(seed: u64) -> Vec<f32> {
         let count2 = npt_count_interior(oc, thr, w, h)
         assert count2 > 0u64
         // Deterministic repair loop: pick seeded interior candidates until
-        // one yields a path whose turns are safe under the kernel's capture
-        // geometry (npt_path_turns_safe); fail closed after 32 attempts.
+        // one is reachable (nav_set_target refuses blocked and unreachable
+        // goals); fail closed after 32 attempts. Round 82: turn safety no
+        // longer filters placements - the R81 capture gate makes
+        // inside-corner turns safe, and stepping them IS the hardening.
         let placed = false
         let attempt = 0u64
         while !placed && attempt < 32u64 {
@@ -867,10 +882,10 @@ fn npt_avoid_scenario(seed: u64) -> Vec<f32> {
                 c = c + 1u64
             }
             assert found
-            assert nav_set_target(mut nw, tg + 1u64, tx, ty)
-            if npt_path_turns_safe(nw, tg) { placed = true }
+            placed = nav_set_target(mut nw, tg + 1u64, tx, ty)
         }
         assert placed
+        if !npt_path_turns_safe(nw, tg) { dangerous = dangerous + 1u64 }
         tg = tg + 1u64
     }
     // Lane S stepping: fixed dt, insertion-order agents, per-tick
@@ -978,7 +993,7 @@ fn npt_avoid_scenario(seed: u64) -> Vec<f32> {
         out.push(vtraj[zv])
         zv = zv + 1u64
     }
-    return out
+    return (out, dangerous)
 }
 
 test "nav prop: avoiding agents stay out of obstacle footprints and arrive within bounded ticks" {
@@ -987,10 +1002,15 @@ test "nav prop: avoiding agents stay out of obstacle footprints and arrive withi
     // bounded arrival under repulsion-free avoiding steps; lane V pins that
     // active avoidance actually fires and completes in an obstacle-free
     // field (see the scenario fn and the file header for the split rationale).
-    let _ = npt_avoid_scenario(79501u64)
-    let _ = npt_avoid_scenario(79502u64)
-    let _ = npt_avoid_scenario(79503u64)
-    let _ = npt_avoid_scenario(79504u64)
+    let d1 = npt_avoid_scenario(79501u64).1
+    let d2 = npt_avoid_scenario(79502u64).1
+    let d3 = npt_avoid_scenario(79503u64).1
+    let d4 = npt_avoid_scenario(79504u64).1
+    // Non-vacuity (round 82): the hardened lane S must actually step paths
+    // with blocked inside corners - the geometry the R79 fuzz caught the
+    // pre-fix kernel cutting through. If the seeded worlds never produce one,
+    // the containment pin proves nothing about the R81 fix.
+    assert d1 + d2 + d3 + d4 >= 1u64
 }
 
 // ---------------------------------------- suite 7: double-run identity -----
@@ -1026,8 +1046,8 @@ fn npt_mesh_route(seed: u64) -> Vec<u64> {
 test "nav prop: whole nav scenario double-runs are element-wise identical" {
     // Agent trajectories: same seed => same world, same step sequence =>
     // bit-identical position logs (exact == per element, never folded).
-    let ta = npt_avoid_scenario(79401u64)
-    let tb = npt_avoid_scenario(79401u64)
+    let (ta, _) = npt_avoid_scenario(79401u64)
+    let (tb, _) = npt_avoid_scenario(79401u64)
     assert ta.len() == tb.len()
     assert npt_f32_eq(ta, tb)
     // Flow field, A* path and mesh route double-runs.
@@ -1042,6 +1062,6 @@ test "nav prop: whole nav scenario double-runs are element-wise identical" {
     assert npt_u64_eq(ma, mb)
     // Divergence sanity: a different seed explores a different outcome (raw
     // observables compared element-wise, never folded hashes).
-    let tc = npt_avoid_scenario(79405u64)
+    let (tc, _) = npt_avoid_scenario(79405u64)
     assert (ta.len() != tc.len()) || (ta[0] != tc[0]) || (ta[1] != tc[1]) || (ta[2] != tc[2])
 }

@@ -305,18 +305,24 @@ test "nav avoiding: max_speed caps displacement and velocity" {
     if i_opt is .Some(v) { have_i = true; ai = v }
     if !have_i { assert false }
     nw.agents[ai].max_speed = 2.0f32
-    // The path starts at the agent's own cell: the first step captures that
-    // waypoint without moving, the second walks the capped budget (2*0.5 = 1
-    // cell) with observed velocity equal to max_speed.
+    // The path starts at the agent's own cell. Round 82: a capture tick now
+    // recomputes the desired direction toward the NEXT waypoint, so the agent
+    // walks the capped budget (2*0.5 = 1 cell) in the SAME tick that captures
+    // the waypoint it stands on - no wasted tick aimed backward at the
+    // waypoint already reached. Two capped ticks => 2 cells, observed
+    // velocity equal to max_speed.
     nav_step_avoiding(mut nw, 1u64, 10.0f32, 0.5f32)
     nav_step_avoiding(mut nw, 1u64, 10.0f32, 0.5f32)
-    assert nw.agents[ai].px == 1.0f32
+    assert nw.agents[ai].px == 2.0f32
     assert nw.agents[ai].vel_x == 2.0f32
-    // Legacy agent uses the caller speed: 10*0.5 = 5 cells.
+    // Legacy agent uses the caller speed: one tick walks 10*0.5 = 5 cells.
+    // Measured on the FIRST tick (capture-and-recompute moves the agent
+    // straight toward the next waypoint); a second tick would overshoot the
+    // one-cell leg and steer back, which is the pre-existing unclamped-step
+    // behaviour for step sizes larger than the leg, not a cap property.
     let nw2 = nav_world_new(20u64, 20u64)
     assert nav_add_agent(mut nw2, 1u64, 0u64, 0u64)
     assert nav_set_target(mut nw2, 1u64, 10u64, 0u64)
-    nav_step_avoiding(mut nw2, 1u64, 10.0f32, 0.5f32)
     nav_step_avoiding(mut nw2, 1u64, 10.0f32, 0.5f32)
     let j_opt = nav_index_of(nw2, 1u64)
     let have_j = false

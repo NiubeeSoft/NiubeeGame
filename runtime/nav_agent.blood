@@ -590,6 +590,37 @@ pub fn nav_step_avoiding(mut nw: NavWorld, id: u64, speed: f32, dt: f32) {
             nw.path_idx[ai] = idx + 1u64
         }
     }
+    // Round 82: recompute the desired direction when this tick's capture
+    // advanced the cursor. dx/dy above aimed at the PRE-capture waypoint; an
+    // agent that overshot that waypoint point (step larger than the remaining
+    // distance) would otherwise spend this tick steering BACKWARD at full
+    // speed - found live by the hardened lane-S fuzz: a capture at
+    // (5.026,9.0) produced a westward reversal tick landing at (4.994,9.0),
+    // from which the next tick's straight steer toward (5,8) walked down
+    // through blocked (4,8), invalidating the very turn the gate had just
+    // validated from the capture point. Recomputing toward the new current
+    // waypoint (or the target when the path just ended) keeps this tick's
+    // motion on the segment the gate validated.
+    if nw.path_idx[ai] != idx {
+        let nidx = nw.path_idx[ai]
+        let nwx = a.tx.to_f32()
+        let nwy = a.ty.to_f32()
+        if nidx < plen {
+            let nwp = nw.paths[nw.path_off[ai] + nidx]
+            nwx = nwp.x.to_f32()
+            nwy = nwp.y.to_f32()
+        }
+        let ndx = nwx - a.px
+        let ndy = nwy - a.py
+        let ndist = std.f32.sqrt(ndx * ndx + ndy * ndy)
+        if ndist > NAV_ARRIVE_EPS {
+            dx = ndx / ndist
+            dy = ndy / ndist
+        } else {
+            dx = 0.0f32
+            dy = 0.0f32
+        }
+    }
     // Repulsion from other agents (positions snapshotted at step start).
     let rx = 0.0f32
     let ry = 0.0f32
