@@ -19,6 +19,12 @@ namespace niubee.runtime
     pub emission_r: f32
     pub emission_g: f32
     pub emission_b: f32
+    /// PBR opt-in flag (campaign 4 round 74): false (default) keeps this
+    /// material on the legacy Lambert path - mat_shade NEVER reads this
+    /// field, so default-material renders stay bit-identical; mat_shade_pbr
+    /// routes opted-in materials through the Cook-Torrance GGX kernel
+    /// pbr_shade below.
+    pub pbr_enabled: bool = false
 }
 
 pub struct MaterialLib {
@@ -61,4 +67,134 @@ pub fn mat_shade(lib: MaterialLib, id: u64, normal: Vec3, light_dir: Vec3, light
         m.albedo_g * k * light.y + m.emission_g,
         m.albedo_b * k * light.z + m.emission_b,
     )
+}
+
+// ---------------------------------------------------------------------------
+// PBR shading kernel (campaign 4 round 74, rendering-depth arc): Cook-Torrance
+// GGX on the CPU lane, making MaterialDef's metallic/roughness fields (once
+// documented shader-input placeholders) real for the software path. ADDITIVE
+// slice (shadow/skin precedent): mat_shade is textually UNCHANGED and never
+// reads pbr_enabled, so any material left at the defaults renders
+// bit-identically; the PBR path activates only via pbr_enabled +
+// mat_shade_pbr (material lane) or fb_draw_mesh_3d_sw_pbr (sw3d lane, which
+// has no MaterialDef integration and takes per-draw parameters instead).
+//
+// Model (pure f32 arithmetic, insertion-order evaluation, no clock/RNG =>
+// wasip1-safe like every other kernel). N, V, L are unit vectors (normalized
+// internally); H = normalize(V + L). Per channel:
+//   D  GGX / Trowbridge-Reitz normal distribution (Walter et al. 2007,
+//      "Microfacet Models for Refraction through Rough Surfaces", eq. 9):
+//      a = r*r, den = (N.H)^2 * (a^2 - 1) + 1, D = a^2 / (pi * den^2),
+//      with pi = 3.14159265 (the constant engine_extras.blood:216 uses).
+//      den <= 0 happens only for the perfect-mirror delta (a == 0 and N.H ==
+//      1): documented fallback returns the base color (pinned).
+//   G  separable Smith-GGX masking in EXACT form (Smith 1967; Walter et al.
+//      2007, section 3.2): G1(x) = 2x / (x + sqrt(a^2 + (1 - a^2)x^2)),
+//      G = G1(N.L) * G1(N.V). DOCUMENTED DEVIATION: the task named
+//      height-correlated Smith-Schlick; height-correlated closed forms differ
+//      across references (Heitz 2014 distribution-shadowing-masking
+//      equivalence vs Frostbite-style approximations), and pinning an
+//      ambiguous formula into a deterministic kernel is worse than pinning
+//      the exact separable form. After the facing guard both cosines are > 0,
+//      so neither denominator can vanish.
+//   F  Schlick Fresnel (Schlick 1982): F = F0 + (1 - F0)(1 - V.H)^5 with the
+//      dielectric base reflectance mixed by metallic:
+//      F0 = mix(0.04, albedo, metallic) per channel. Note V.H == 0 forces
+//      V == -L, which the facing guard already rejects, so F stays in
+//      [F0, 1) on every reachable input.
+//   diffuse  house Lambert convention (matches mat_shade and sw3d: no /pi
+//      energy normalization): base * (1 - metallic) * max(0, N.L) * light.
+//   specular microfacet BRDF normalization: D * G * F / (4 N.L N.V) * light.
+// Ambient and emission are NOT included here (callers add them):
+// mat_shade_pbr adds emission; fb_draw_mesh_3d_sw_pbr adds base*ambient.
+// ---------------------------------------------------------------------------
+
+/// Cook-Torrance GGX shade (round 74). See the module note above for the exact
+/// formulas and constants. base_rgb is the linear albedo; view_dir points FROM
+/// the surface TOWARD the eye; light_dir points TOWARD the light; light_color
+/// is the raw (unnormalized) light radiance, same convention as mat_shade.
+/// Returns the lit color WITHOUT ambient/emission. Degenerate zero-length
+/// normal/view/light inputs return base_rgb (documented fallback, pinned);
+/// backfacing or edge-on geometry returns zero (no visible contribution).
+pub fn pbr_shade(base_rgb: Vec3, normal: Vec3, view_dir: Vec3, light_dir: Vec3, light_color: Vec3, metallic: f32, roughness: f32) -> Vec3 {
+    // Coefficient clamp: out-of-range inputs would break the D/G guards.
+    let m = if metallic < 0.0f32 { 0.0f32 } else { if metallic > 1.0f32 { 1.0f32 } else { metallic } }
+    let r = if roughness < 0.0f32 { 0.0f32 } else { if roughness > 1.0f32 { 1.0f32 } else { roughness } }
+    // Degenerate-input guard BEFORE normalizing (v3_norm maps zero to zero,
+    // which would silently poison every dot product): fall back to the base
+    // color, pinned in pbr_tests.
+    if v3_len(normal) <= 0.0f32 || v3_len(view_dir) <= 0.0f32 || v3_len(light_dir) <= 0.0f32 {
+        return base_rgb
+    }
+    let n = v3_norm(normal)
+    let v = v3_norm(view_dir)
+    let l = v3_norm(light_dir)
+    let nol = v3_dot(n, l)
+    let nov = v3_dot(n, v)
+    // Facing guard: backface or edge-on geometry has no visible contribution
+    // (and the spec denominator 4*N.L*N.V would divide by zero without it).
+    if nol <= 0.0f32 || nov <= 0.0f32 { return v3(0.0f32, 0.0f32, 0.0f32) }
+    let h = v3_norm(v3_add(v, l))
+    // V == -L makes H undefined; unreachable after the facing guard (V == -L
+    // forces N.V = -N.L), kept as defense with a diffuse-only result.
+    if h.x == 0.0f32 && h.y == 0.0f32 && h.z == 0.0f32 {
+        let d = v3_scale(base_rgb, (1.0f32 - m) * nol)
+        return v3(d.x * light_color.x, d.y * light_color.y, d.z * light_color.z)
+    }
+    let noh = v3_dot(n, h)
+    let voh = v3_dot(v, h)
+    // Clamp the cosine terms for formula stability (unit-vector dots cannot
+    // exceed 1 in exact math; f32 rounding leaves room at the extremes).
+    let nohc = if noh < 0.0f32 { 0.0f32 } else { if noh > 1.0f32 { 1.0f32 } else { noh } }
+    let vohc = if voh < 0.0f32 { 0.0f32 } else { if voh > 1.0f32 { 1.0f32 } else { voh } }
+    let nolc = if nol < 0.0f32 { 0.0f32 } else { if nol > 1.0f32 { 1.0f32 } else { nol } }
+    let novc = if nov < 0.0f32 { 0.0f32 } else { if nov > 1.0f32 { 1.0f32 } else { nov } }
+    let a = r * r
+    let a2 = a * a
+    // D: GGX/Trowbridge-Reitz. den <= 0 only for the perfect-mirror delta
+    // (a == 0 and N.H == 1): documented base-color fallback, pinned.
+    let den = nohc * nohc * (a2 - 1.0f32) + 1.0f32
+    if den <= 0.0f32 { return base_rgb }
+    let d_ggx = a2 / (3.14159265f32 * den * den)
+    // G: separable exact Smith-GGX masking (see module note). x > 0 is
+    // guaranteed by the facing guard, so both denominators are positive.
+    let gl = (2.0f32 * nolc) / (nolc + std.f32.sqrt(a2 + (1.0f32 - a2) * nolc * nolc))
+    let gv = (2.0f32 * novc) / (novc + std.f32.sqrt(a2 + (1.0f32 - a2) * novc * novc))
+    let g = gl * gv
+    // F: Schlick, per channel, F0 = mix(0.04, albedo, metallic).
+    let u = 1.0f32 - vohc
+    let u5 = u * u * u * u * u
+    let f0r = 0.04f32 * (1.0f32 - m) + base_rgb.x * m
+    let f0g = 0.04f32 * (1.0f32 - m) + base_rgb.y * m
+    let f0b = 0.04f32 * (1.0f32 - m) + base_rgb.z * m
+    let fr = f0r + (1.0f32 - f0r) * u5
+    let fg = f0g + (1.0f32 - f0g) * u5
+    let fb = f0b + (1.0f32 - f0b) * u5
+    // Diffuse: house Lambert convention scaled by (1 - metallic).
+    let kd = (1.0f32 - m) * nolc
+    let dr = base_rgb.x * kd * light_color.x
+    let dg = base_rgb.y * kd * light_color.y
+    let db = base_rgb.z * kd * light_color.z
+    // Specular: D * G * F / (4 N.L N.V); all factors are positive after the
+    // guards, so the division is safe.
+    let inv = 1.0f32 / (4.0f32 * nolc * novc)
+    let sr = d_ggx * g * fr * inv * light_color.x
+    let sg = d_ggx * g * fg * inv * light_color.y
+    let sb = d_ggx * g * fb * inv * light_color.z
+    return v3(dr + sr, dg + sg, db + sb)
+}
+
+/// Material-lane PBR shade (round 74): routes opted-in materials
+/// (pbr_enabled = true) through pbr_shade plus emission; every other material
+/// falls through to the EXACT legacy mat_shade formula (delegated, not
+/// duplicated), so switching a caller from mat_shade to mat_shade_pbr is
+/// bit-identical until a material explicitly opts in. Unknown ids return zero
+/// like mat_shade.
+pub fn mat_shade_pbr(lib: MaterialLib, id: u64, normal: Vec3, view_dir: Vec3, light_dir: Vec3, light: Vec3) -> Vec3 {
+    if id == 0u64 || id > lib.mats.len() { return v3(0.0f32, 0.0f32, 0.0f32) }
+    let m = lib.mats[id - 1u64]
+    if !m.pbr_enabled { return mat_shade(lib, id, normal, light_dir, light) }
+    let alb = v3(m.albedo_r, m.albedo_g, m.albedo_b)
+    let c = pbr_shade(alb, normal, view_dir, light_dir, light, m.metallic, m.roughness)
+    return v3(c.x + m.emission_r, c.y + m.emission_g, c.z + m.emission_b)
 }

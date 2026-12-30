@@ -142,3 +142,136 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
     }
     return drawn
 }
+
+/// PBR variant of the rasterizer (campaign 4 round 74, rendering-depth arc):
+/// identical projection, depth test and atlas sampling as fb_draw_mesh_3d_sw,
+/// but shades each fragment with the Cook-Torrance GGX kernel (material.blood
+/// pbr_shade) from per-pixel interpolated object-space normals instead of the
+/// baked Lambert factor. ADDITIVE slice (shadow/skin precedent):
+/// fb_draw_mesh_3d_sw is textually UNCHANGED, so every existing caller
+/// (demos, shadow lane, web lane) keeps bit-identical output; THIS entry point
+/// is the opt-in for the sw3d lane. The lane has no MaterialDef integration
+/// (albedo comes from the atlas), so metallic/roughness are per-draw
+/// parameters rather than material fields.
+///
+/// Conventions (documented):
+/// - view_dir is CONSTANT per draw (like light): the direction FROM the
+///   surface TOWARD the eye, world space, any length (normalized internally).
+///   Per-pixel eye reconstruction would need the inverse vp matrix - out of
+///   scope for this deterministic CPU lane (same limitation class as the
+///   affine-interpolation note at the top of this file).
+/// - Normals stay in object space (same convention as the legacy lane):
+///   rotate meshes with mesh_transform before drawing for correct shading.
+/// - Ambient is an ADDITIVE floor on albedo here: out = base*ambient +
+///   pbr_shade(...). The legacy path uses a multiplicative floor
+///   k = ambient + (1-ambient)*sl; the two agree at ambient 1, and the
+///   difference is moot for the byte-identity pins because this path never
+///   feeds them.
+/// - Degenerate per-pixel normals (interpolated to zero length) hit
+///   pbr_shade's base-color fallback: out = base*(1 + ambient).
+pub fn fb_draw_mesh_3d_sw_pbr(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, ambient: f32, mut depth: Vec<f32>, atlas: [u8], aw: u64, view_dir: Vec3, metallic: f32, roughness: f32) -> u64 {
+    let ln = v3_norm(light)
+    let vd = v3_norm(view_dir)
+    // Transform every vertex once: screen xy (pixels, y down) + ndc z.
+    let n = m.vert_n
+    let sx = Vec.new<f32>()
+    let sy = Vec.new<f32>()
+    let sz = Vec.new<f32>()
+    let vu = Vec.new<f32>()
+    let vv = Vec.new<f32>()
+    let nx = Vec.new<f32>()
+    let ny = Vec.new<f32>()
+    let nz = Vec.new<f32>()
+    let i = 0u64
+    while i < n {
+        let vt = m.verts[i]
+        let p = mat4_xform_ndc(vp, vt.pos)
+        sx.push((p.x * 0.5f32 + 0.5f32) * fb.w.to_f32())
+        sy.push((0.5f32 - p.y * 0.5f32) * fb.h.to_f32())
+        sz.push(p.z)
+        // Per-vertex: uv + object-space normal (interpolated per pixel below,
+        // unlike the legacy lane's baked Lambert factor). Albedo is sampled
+        // PER PIXEL exactly like the legacy path.
+        vu.push(vt.u)
+        vv.push(vt.v)
+        nx.push(vt.normal.x)
+        ny.push(vt.normal.y)
+        nz.push(vt.normal.z)
+        i = i + 1u64
+    }
+    let drawn = 0u64
+    let t = 0u64
+    while t + 3u64 <= m.idx_n {
+        let i0 = m.idx[t].to_u64()
+        let i1 = m.idx[t + 1u64].to_u64()
+        let i2 = m.idx[t + 2u64].to_u64()
+        if i0 >= n || i1 >= n || i2 >= n {
+            t = t + 3u64
+            continue
+        }
+        let ax = sx[i0]
+        let ay = sy[i0]
+        let bx = sx[i1]
+        let by = sy[i1]
+        let cx = sx[i2]
+        let cy = sy[i2]
+        let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        // Bounding box clamped to the framebuffer (one-pixel margin) - same
+        // edge-function rasterization shape as the legacy path above.
+        let minx = if ax < bx { if ax < cx { ax } else { cx } } else { if bx < cx { bx } else { cx } }
+        let maxx = if ax > bx { if ax > cx { ax } else { cx } } else { if bx > cx { bx } else { cx } }
+        let miny = if ay < by { if ay < cy { ay } else { cy } } else { if by < cy { by } else { cy } }
+        let maxy = if ay > by { if ay > cy { ay } else { cy } } else { if by > cy { by } else { cy } }
+        let x0 = if minx < 0.0f32 { 0u64 } else { minx.to_u64() }
+        let y0 = if miny < 0.0f32 { 0u64 } else { miny.to_u64() }
+        let x1f = maxx + 1.0f32
+        let y1f = maxy + 1.0f32
+        let x1 = if x1f > fb.w.to_f32() { fb.w } else { x1f.to_u64() }
+        let y1 = if y1f > fb.h.to_f32() { fb.h } else { y1f.to_u64() }
+        let py = y0
+        while py < y1 {
+            let pxx = x0
+            while pxx < x1 {
+                let fx = pxx.to_f32() + 0.5f32
+                let fy = py.to_f32() + 0.5f32
+                let d0 = (bx - ax) * (fy - ay) - (by - ay) * (fx - ax)
+                let d1 = (cx - bx) * (fy - by) - (cy - by) * (fx - bx)
+                let d2 = (ax - cx) * (fy - cy) - (ay - cy) * (fx - cx)
+                let inside = (d0 >= 0.0f32 && d1 >= 0.0f32 && d2 >= 0.0f32) || (d0 <= 0.0f32 && d1 <= 0.0f32 && d2 <= 0.0f32)
+                if inside {
+                    let inv = 1.0f32 / area
+                    // Same barycentric mapping as the legacy path (d1 weights
+                    // A, d2 weights B, d0 weights C).
+                    let wa = d1 * inv
+                    let wb = d2 * inv
+                    let wc = d0 * inv
+                    let z = wa * sz[i0] + wb * sz[i1] + wc * sz[i2]
+                    let di = py * fb.w + pxx
+                    if z < depth[di] {
+                        depth[di] = z
+                        let su = wa * vu[i0] + wb * vu[i1] + wc * vu[i2]
+                        let sv = wa * vv[i0] + wb * vv[i1] + wc * vv[i2]
+                        let snx = wa * nx[i0] + wb * nx[i1] + wc * nx[i2]
+                        let sny = wa * ny[i0] + wb * ny[i1] + wc * ny[i2]
+                        let snz = wa * nz[i0] + wb * nz[i1] + wc * nz[i2]
+                        let alb = sw_atlas_rgb(atlas, aw, su, sv)
+                        let br = alb.0.to_f32() / 255.0f32
+                        let bg = alb.1.to_f32() / 255.0f32
+                        let bb = alb.2.to_f32() / 255.0f32
+                        let lit = pbr_shade(v3(br, bg, bb), v3(snx, sny, snz), vd, ln, light, metallic, roughness)
+                        let pi = di * 4u64
+                        fb.px[pi] = sw_byte(br * ambient + lit.x)
+                        fb.px[pi + 1u64] = sw_byte(bg * ambient + lit.y)
+                        fb.px[pi + 2u64] = sw_byte(bb * ambient + lit.z)
+                        fb.px[pi + 3u64] = 255u8
+                    }
+                }
+                pxx = pxx + 1u64
+            }
+            py = py + 1u64
+        }
+        drawn = drawn + 1u64
+        t = t + 3u64
+    }
+    return drawn
+}

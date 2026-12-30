@@ -1,0 +1,252 @@
+namespace niubee.runtime
+
+// PBR kernel tests (campaign 4 round 74, rendering-depth arc): hand-computed
+// Cook-Torrance GGX pins, degenerate-input refusals, the legacy-reduction
+// property, and the byte-identity guarantee for default materials (both the
+// mat_shade delegation and a full-frame pre-change baseline capture).
+
+/// Reference house-Lambert formula (mat_shade's, with unit light direction so
+/// the normalization difference vs pbr_shade vanishes) used by reduction pins.
+fn pbr_ref_lambert(base: Vec3, normal: Vec3, light_dir: Vec3, light: Vec3) -> Vec3 {
+    let ndotl = v3_dot(normal, light_dir)
+    let k = if ndotl > 0.0f32 { ndotl } else { 0.0f32 }
+    return v3(base.x * k * light.x, base.y * k * light.y, base.z * k * light.z)
+}
+
+test "pbr: D peak hand-computed at N=H=L=V (metallic mirror)" {
+    // N = L = V = +Z, white light, m = 1, albedo white, r = 0.5:
+    //   NoL = NoV = NoH = VoH = 1 => G = G1(1)*G1(1) = 1*1 = 1,
+    //   F = F0 = albedo = 1 (VoH = 1 kills the Schlick term),
+    //   a = 0.25, a2 = 0.0625, den = 1*(0.0625-1)+1 = 0.0625,
+    //   D = 0.0625/(pi*0.0625^2) = 16/pi ~ 5.0929581,
+    //   spec = D*G*F/(4*1*1) = 4/pi ~ 1.2732395, diffuse = 0 (m = 1).
+    let c = pbr_shade(v3(1.0f32, 1.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(1.0f32, 1.0f32, 1.0f32), 1.0f32, 0.5f32)
+    assert (c.x - 1.2732395f32).abs() < 1e-6f32
+    assert c.x == c.y && c.y == c.z
+}
+
+test "pbr: facing guard - backface and edge-on return zero" {
+    // Backface: N = -L => N.L = -1 => zero (no visible contribution; the
+    // legacy lane's emission-only behavior stays the caller's job).
+    let b = pbr_shade(v3(0.5f32, 0.5f32, 0.5f32), v3(0.0f32, 0.0f32, -1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(1.0f32, 1.0f32, 1.0f32), 0.5f32, 0.5f32)
+    assert b.x == 0.0f32 && b.y == 0.0f32 && b.z == 0.0f32
+    // Edge-on viewer: N.V = 0 => zero (the spec denominator 4*N.L*N.V would
+    // divide by zero without this guard).
+    let e = pbr_shade(v3(0.5f32, 0.5f32, 0.5f32), v3(0.0f32, 0.0f32, 1.0f32), v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(1.0f32, 1.0f32, 1.0f32), 0.5f32, 0.5f32)
+    assert e.x == 0.0f32 && e.y == 0.0f32 && e.z == 0.0f32
+}
+
+test "pbr: Schlick F0 = 0.04 dielectric at VoH = 1" {
+    // N = L = V = +Z, albedo grey 0.5, m = 0, r = 0.5, white light:
+    //   F = F0 = 0.04 (VoH = 1), G = 1, D = 16/pi (as in the D-peak test),
+    //   spec = (16/pi)*0.04/4 = 0.16/pi ~ 0.0509296,
+    //   diffuse = 0.5*1*1*1 = 0.5 => total ~ 0.5509296 per channel.
+    let c = pbr_shade(v3(0.5f32, 0.5f32, 0.5f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(1.0f32, 1.0f32, 1.0f32), 0.0f32, 0.5f32)
+    assert (c.x - 0.5509296f32).abs() < 1e-6f32
+    assert c.x == c.y && c.y == c.z
+}
+
+test "pbr: metallic 0 roughness 1 reduces to house Lambert within documented tolerance" {
+    // At r = 1: den = 1, D = 1/pi, G1(x) = 2x/(x+1), so the spec residual is
+    // exactly F/(pi*(N.L+1)*(N.V+1)) <= 1/(4*pi) ~ 0.0795775 at facing
+    // geometry and bounded by 1/pi ~ 0.318310 (F <= 1 for albedo <= 1,
+    // m = 0) at grazing. Diffuse matches the house Lambert formula exactly
+    // (up to the unit-normalization rounding, covered by the tolerance).
+    let base = v3(0.7f32, 0.2f32, 0.4f32)
+    let light = v3(1.0f32, 1.0f32, 1.0f32)
+    // Exact hand-computed config: N = L = V = +Z => lambert = base,
+    // VoH = 1 => F = F0 = 0.04, spec = 0.04/(4*pi) = 0.01/pi ~ 0.0031831.
+    let c1 = pbr_shade(base, v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), light, 0.0f32, 1.0f32)
+    let exp1 = base.x + 0.04f32 / (4.0f32 * 3.14159265f32)
+    assert (c1.x - exp1).abs() < 1e-6f32
+    assert (c1.y - (base.y + 0.04f32 / (4.0f32 * 3.14159265f32))).abs() < 1e-6f32
+    assert (c1.z - (base.z + 0.04f32 / (4.0f32 * 3.14159265f32))).abs() < 1e-6f32
+    // Oblique configs stay within the documented worst-case residual bound.
+    let n2 = v3(0.6f32, 0.8f32, 0.0f32)
+    let l2 = v3(0.0f32, 1.0f32, 0.0f32)
+    let v2 = v3(0.0f32, 0.5f32, 0.8660254f32)
+    let c2 = pbr_shade(base, n2, v2, l2, light, 0.0f32, 1.0f32)
+    let r2 = pbr_ref_lambert(base, n2, l2, light)
+    assert (c2.x - r2.x).abs() <= 0.318311f32 && c2.x >= r2.x - 1e-6f32
+    assert (c2.y - r2.y).abs() <= 0.318311f32 && c2.y >= r2.y - 1e-6f32
+    assert (c2.z - r2.z).abs() <= 0.318311f32 && c2.z >= r2.z - 1e-6f32
+    let n3 = v3(0.8660254f32, 0.5f32, 0.0f32)
+    let c3 = pbr_shade(base, n3, v2, l2, light, 0.0f32, 1.0f32)
+    let r3 = pbr_ref_lambert(base, n3, l2, light)
+    assert (c3.x - r3.x).abs() <= 0.318311f32 && c3.x >= r3.x - 1e-6f32
+    assert (c3.y - r3.y).abs() <= 0.318311f32 && c3.y >= r3.y - 1e-6f32
+    assert (c3.z - r3.z).abs() <= 0.318311f32 && c3.z >= r3.z - 1e-6f32
+}
+
+test "pbr: degenerate inputs fall back to base color (pinned)" {
+    let base = v3(0.2f32, 0.3f32, 0.4f32)
+    let light = v3(1.0f32, 1.0f32, 1.0f32)
+    // Zero-length normal/view/light -> base color, no panic, no NaN.
+    let z1 = pbr_shade(base, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), light, 0.5f32, 0.5f32)
+    assert z1.x == 0.2f32 && z1.y == 0.3f32 && z1.z == 0.4f32
+    let z2 = pbr_shade(base, v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), light, 0.5f32, 0.5f32)
+    assert z2.x == 0.2f32 && z2.y == 0.3f32 && z2.z == 0.4f32
+    let z3 = pbr_shade(base, v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 0.0f32), light, 0.5f32, 0.5f32)
+    assert z3.x == 0.2f32 && z3.y == 0.3f32 && z3.z == 0.4f32
+    // Perfect-mirror delta: r = 0 with N = H => the D denominator vanishes
+    // (a == 0, N.H == 1) => documented base-color fallback.
+    let dz = pbr_shade(base, v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), light, 0.5f32, 0.0f32)
+    assert dz.x == 0.2f32 && dz.y == 0.3f32 && dz.z == 0.4f32
+    // Out-of-range coefficients clamp instead of breaking guards: m = 2 -> 1,
+    // r = -1 -> 0 => the same mirror-delta fallback.
+    let oc = pbr_shade(base, v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), light, 2.0f32, -1.0f32)
+    assert oc.x == 0.2f32 && oc.y == 0.3f32 && oc.z == 0.4f32
+}
+
+test "pbr: double-run identity (pure f32, no state)" {
+    let base = v3(0.7f32, 0.2f32, 0.4f32)
+    let n = v3(0.3f32, 0.6f32, 0.7f32)
+    let v = v3(-0.2f32, 0.4f32, 0.9f32)
+    let l = v3(0.5f32, -0.3f32, 0.8f32)
+    let lc = v3(1.2f32, 1.1f32, 0.9f32)
+    let a = pbr_shade(base, n, v, l, lc, 0.6f32, 0.35f32)
+    let b = pbr_shade(base, n, v, l, lc, 0.6f32, 0.35f32)
+    assert a.x == b.x && a.y == b.y && a.z == b.z
+    // Something was actually computed (not a degenerate short-circuit).
+    assert a.x != 0.0f32 || a.y != 0.0f32 || a.z != 0.0f32
+}
+
+test "pbr: mat_shade_pbr delegates to mat_shade for default materials" {
+    let lib = mat_new()
+    // pbr_enabled OMITTED => default false => legacy delegation.
+    let def = MaterialDef { albedo_r: 0.5f32, albedo_g: 0.5f32, albedo_b: 0.5f32, albedo_a: 1.0f32, metallic: 0.3f32, roughness: 0.7f32, emission_r: 0.25f32, emission_g: 0.0f32, emission_b: 0.0f32 }
+    let id = mat_add(mut lib, def)
+    // Front-facing: bit-identical to legacy mat_shade.
+    let c1 = mat_shade_pbr(lib, id, v3(0.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 1.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32))
+    let l1 = mat_shade(lib, id, v3(0.0f32, 1.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32))
+    assert c1.x == l1.x && c1.y == l1.y && c1.z == l1.z
+    assert c1.x == 0.75f32 && c1.y == 0.5f32 && c1.z == 0.5f32
+    // Back-facing: emission only, still bit-identical.
+    let c2 = mat_shade_pbr(lib, id, v3(0.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 1.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32))
+    let l2 = mat_shade(lib, id, v3(0.0f32, -1.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32))
+    assert c2.x == l2.x && c2.y == l2.y && c2.z == l2.z
+    assert c2.x == 0.25f32 && c2.y == 0.0f32 && c2.z == 0.0f32
+    // Unknown ids return zero like mat_shade.
+    let z = mat_shade_pbr(lib, 9u64, v3(0.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 1.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32))
+    assert z.x == 0.0f32 && z.y == 0.0f32 && z.z == 0.0f32
+}
+
+test "pbr: mat_shade_pbr routes opted-in materials through pbr_shade + emission" {
+    let lib = mat_new()
+    let def = MaterialDef { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, albedo_a: 1.0f32, metallic: 1.0f32, roughness: 0.5f32, emission_r: 0.1f32, emission_g: 0.0f32, emission_b: 0.0f32, pbr_enabled: true }
+    let id = mat_add(mut lib, def)
+    // N = L = V = +Z: pbr_shade = 4/pi per channel (D-peak test math);
+    // + emission => (4/pi + 0.1, 4/pi, 4/pi).
+    let c = mat_shade_pbr(lib, id, v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(1.0f32, 1.0f32, 1.0f32))
+    assert (c.x - (1.2732395f32 + 0.1f32)).abs() < 1e-6f32
+    assert (c.y - 1.2732395f32).abs() < 1e-6f32
+    assert (c.z - 1.2732395f32).abs() < 1e-6f32
+    // Wiring cross-check: exactly pbr_shade + emission, element-wise.
+    let s = pbr_shade(v3(1.0f32, 1.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(0.0f32, 0.0f32, 1.0f32), v3(1.0f32, 1.0f32, 1.0f32), 1.0f32, 0.5f32)
+    assert c.x == s.x + 0.1f32 && c.y == s.y && c.z == s.z
+}
+
+test "pbr: default-material full-frame render is byte-identical to pre-change baseline" {
+    // Fixed scene: cube tile 0.7, identity vp, light (0.4,0.8,0.4), ambient
+    // 0.35, 48x48 - the same shape as sw3d_tests' determinism test. The
+    // expected values below were captured BEFORE the round-74 change with
+    // fb_draw_mesh_3d_sw untouched (drawn count, per-channel byte sums over
+    // the whole frame, and every RGB triple of mid-row y = 24). Any drift in
+    // the legacy lane fails here.
+    let ident = Mat4 { m: [1.0f32, 0.0f32, 0.0f32, 0.0f32,
+                           0.0f32, 1.0f32, 0.0f32, 0.0f32,
+                           0.0f32, 0.0f32, 1.0f32, 0.0f32,
+                           0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    let cube = mesh_cube_tile(v3(0.0f32, 0.0f32, 0.0f32), 0.7f32, 6u64)
+    let atlas = synth_atlas()
+    let fb = fb_new(48u64, 48u64)
+    let depth = Vec.filled<f32>(48u64 * 48u64, 1.0f32)
+    let n = fb_draw_mesh_3d_sw(mut fb, cube, ident, v3(0.4f32, 0.8f32, 0.4f32), 0.35f32, mut depth, atlas.view_of(), ATLAS_PX.to_u64())
+    assert n == 12u64
+    let sr = 0u64
+    let sg = 0u64
+    let sb = 0u64
+    let i = 0u64
+    while i < fb.px.len() {
+        sr = sr + fb.px[i].to_u64()
+        sg = sg + fb.px[i + 1u64].to_u64()
+        sb = sb + fb.px[i + 2u64].to_u64()
+        i = i + 4u64
+    }
+    assert sr == 97104u64 && sg == 32368u64 && sb == 32368u64
+    // Mid-row y = 24, x = 0..47, RGB triples captured pre-change:
+    let want: [u8; 144] = [
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 84u8, 28u8, 28u8,
+    84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8,
+    84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8,
+    84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8,
+    84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8,
+    84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8,
+    84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8,
+    84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8,
+    84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8, 84u8, 28u8, 28u8,
+    84u8, 28u8, 28u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ]
+    let j = 0u64
+    while j < 144u64 {
+        let pi = (24u64 * 48u64 + j / 3u64) * 4u64 + j % 3u64
+        assert fb.px[pi] == want[j]
+        j = j + 1u64
+    }
+}
+
+test "pbr: sw3d PBR entry draws, is deterministic, and responds to parameters" {
+    let ident = Mat4 { m: [1.0f32, 0.0f32, 0.0f32, 0.0f32,
+                           0.0f32, 1.0f32, 0.0f32, 0.0f32,
+                           0.0f32, 0.0f32, 1.0f32, 0.0f32,
+                           0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+    // Billboard normals are +Z (cross(right, up)); light and view are +Z too,
+    // so NoL = NoV = 1 and the PBR terms are fully exercised.
+    let bb = billboard_quad(v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 2.0f32, 4u64)
+    let atlas = synth_atlas()
+    let fa = fb_new(32u64, 32u64)
+    let da = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    let n = fb_draw_mesh_3d_sw_pbr(mut fa, bb, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.35f32, mut da, atlas.view_of(), ATLAS_PX.to_u64(), v3(0.0f32, 0.0f32, 1.0f32), 0.8f32, 0.3f32)
+    assert n == 2u64
+    // The quad covers the frame; alpha written, RGB painted.
+    assert fa.px[(16u64 * 32u64 + 16u64) * 4u64 + 3u64] == 255u8
+    let painted = fa.px[(16u64 * 32u64 + 16u64) * 4u64] != 0u8 || fa.px[(16u64 * 32u64 + 16u64) * 4u64 + 1u64] != 0u8 || fa.px[(16u64 * 32u64 + 16u64) * 4u64 + 2u64] != 0u8
+    assert painted
+    // Double-run identity.
+    let fb2 = fb_new(32u64, 32u64)
+    let db = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr(mut fb2, bb, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.35f32, mut db, atlas.view_of(), ATLAS_PX.to_u64(), v3(0.0f32, 0.0f32, 1.0f32), 0.8f32, 0.3f32)
+    let i = 0u64
+    while i < fa.px.len() {
+        assert fa.px[i] == fb2.px[i]
+        i = i + 1u64
+    }
+    // Parameter sensitivity: a smooth metal (m = 0.8, r = 0.3) must differ
+    // from the legacy-like dielectric (m = 0, r = 1) somewhere in the frame.
+    let fc = fb_new(32u64, 32u64)
+    let dc = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr(mut fc, bb, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.35f32, mut dc, atlas.view_of(), ATLAS_PX.to_u64(), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32)
+    let differs = false
+    let k = 0u64
+    while k < fa.px.len() {
+        if fa.px[k] != fc.px[k] { differs = true }
+        k = k + 1u64
+    }
+    assert differs
+    // Degenerate view dir (zero vector): pbr_shade's base-color fallback keeps
+    // the lane alive - still draws, still deterministic.
+    let fd = fb_new(32u64, 32u64)
+    let dd = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    let nd = fb_draw_mesh_3d_sw_pbr(mut fd, bb, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.35f32, mut dd, atlas.view_of(), ATLAS_PX.to_u64(), v3(0.0f32, 0.0f32, 0.0f32), 0.8f32, 0.3f32)
+    assert nd == 2u64
+    let fe = fb_new(32u64, 32u64)
+    let de = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr(mut fe, bb, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.35f32, mut de, atlas.view_of(), ATLAS_PX.to_u64(), v3(0.0f32, 0.0f32, 0.0f32), 0.8f32, 0.3f32)
+    let q = 0u64
+    while q < fd.px.len() {
+        assert fd.px[q] == fe.px[q]
+        q = q + 1u64
+    }
+}
