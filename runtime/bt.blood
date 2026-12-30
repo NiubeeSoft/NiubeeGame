@@ -150,6 +150,20 @@ pub const BT_CTX_SLOTS: u64 = 8u64
 }
 
 
+/// One Parallel node's cross-tick tally (campaign-4 round 50): persistent
+/// success/failure accumulation over the node's ACTIVATION lifetime - the side
+/// table keeps the per-frame frame-stack tallies alive across ticks so a slow
+/// action child's evidence accumulates while fast conditions keep ticking.
+/// Keyed by node id (the house id discipline), sparse (only Parallel nodes pay),
+/// linear-scanned at the kernel's bounded scale, and cleared exactly when the
+/// branch decides or is swept/reset (branch-alive lifetime).
+@derive(Copy, std.Json) pub struct BtCtr {
+    pub node: u64
+    pub s: i64
+    pub f: i64
+}
+
+
 /// A behavior-tree world: the flat node table. Roots are the nodes whose parent is
 /// BT_NO_PARENT; v1 permits a forest, and the tick layer defines traversal.
 pub struct BtWorld {
@@ -158,6 +172,41 @@ pub struct BtWorld {
     /// deadlines are absolute timestamps against it. Defaults to zero so
     /// existing literals stay valid (additive evolution).
     pub elapsed: f32 = 0.0f32
+    /// Cross-tick Parallel tallies keyed by node id (round 50 additive field,
+    /// elapsed precedent); empty for trees without Parallel nodes.
+    pub ctrs: Vec<BtCtr> = Vec.new<BtCtr>()
+}
+
+
+/// Side-table index for a node id, or -1 when absent (fail-closed reads treat
+/// absence as a zero tally). Linear scan over at most one entry per Parallel
+/// node: trivial at the kernel's scale.
+fn bt_ctr_idx(w: BtWorld, id: u64) -> i64 {
+    let i = 0u64
+    while i < w.ctrs.len() {
+        if w.ctrs[i].node == id { return i.to_i64() }
+        i = i + 1u64
+    }
+    return -1i64
+}
+
+
+/// Persistent success tally for a node id; zero when the node has no entry.
+fn bt_ctr_s(w: BtWorld, id: u64) -> i64 {
+    let i = bt_ctr_idx(w, id)
+    if i < 0i64 { return 0i64 }
+    return w.ctrs[i.to_u64()].s
+}
+
+
+/// Zero every side-table entry (reset and sweep paths).
+fn bt_ctrs_clear(mut w: BtWorld) {
+    let i = 0u64
+    while i < w.ctrs.len() {
+        w.ctrs[i].s = 0i64
+        w.ctrs[i].f = 0i64
+        i = i + 1u64
+    }
 }
 
 
@@ -230,6 +279,10 @@ fn bt_add_impl(mut w: BtWorld, id: u64, parent: i64, kind: u64, tag: u64, arg: f
         kind: kind, tag: tag, arg: arg, param_idx: param_idx,
         state: BT_STATE_IDLE, timer: 0.0f32,
     })
+    // Round 50: Parallel nodes own a cross-tick tally entry from birth.
+    if kind == BT_KIND_PARALLEL {
+        w.ctrs.push(BtCtr { node: id, s: 0i64, f: 0i64 })
+    }
     return true
 }
 
@@ -268,6 +321,7 @@ pub fn bt_remove(mut w: BtWorld, id: u64) -> bool {
     if found.is_none() { return false }
     let target = found.unwrap_or(0u64)
     if w.nodes[target].first_child >= 0i64 { return false }
+    let tk = w.nodes[target].kind
     // The removed leaf's successor inherits its chain position.
     let succ = w.nodes[target].next_sibling
     let kept = Vec.new<BtNode>()
@@ -282,6 +336,16 @@ pub fn bt_remove(mut w: BtWorld, id: u64) -> bool {
         k = k + 1u64
     }
     w.nodes = kept
+    // Round 50: a removed Parallel leaf (vacuous or not) drops its tally entry.
+    if tk == BT_KIND_PARALLEL {
+        let nc = Vec.new<BtCtr>()
+        let k = 0u64
+        while k < w.ctrs.len() {
+            if w.ctrs[k].node != id { nc.push(w.ctrs[k]) }
+            k = k + 1u64
+        }
+        w.ctrs = nc
+    }
     return true
 }
 
@@ -350,11 +414,6 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
     // the two - the id/index duality that bit the structure layer stays out.
     let stk_idx = Vec.filled<u64>(BT_MAX_DEPTH + 1u64, 0u64)
     let stk_cur = Vec.filled<i64>(BT_MAX_DEPTH + 1u64, BT_NO_PARENT)
-    // Per-frame Parallel tally counters (successes/failures). Zeroed on every
-    // frame push - including the root slot - so slot reuse across roots can
-    // never leak a stale tally; only Parallel frames read them.
-    let stk_ps = Vec.filled<i64>(BT_MAX_DEPTH + 1u64, 0i64)
-    let stk_pf = Vec.filled<i64>(BT_MAX_DEPTH + 1u64, 0i64)
     // Active set for the auto-halt sweep: node indices the walk stuck at or
     // started this tick. Accumulated across roots, swept once at the end.
     let sticks = Vec.new<u64>()
@@ -369,8 +428,10 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
             let top = 0i64
             stk_idx[0u64] = ri
             stk_cur[0u64] = BT_NO_PARENT
-            stk_ps[0u64] = 0i64
-            stk_pf[0u64] = 0i64
+            // Round 50: an entered Parallel frame joins the active set so the
+            // orphan sweep spares mid-activation tallies while still clearing
+            // Parallel branches the walk never entered.
+            if r.kind == BT_KIND_PARALLEL { sticks.push(ri) }
             while top >= 0i64 {
                 // Depth net: never exceed the cap even on a malformed table.
                 if top >= (BT_MAX_DEPTH + 1u64).to_i64() { break }
@@ -400,12 +461,27 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
                         // child forever (the sequence/selector branches never
                         // hit this because their advance path requires a
                         // non-negative cursor).
-                        if res == BT_STATE_SUCCESS { stk_ps[pi] = stk_ps[pi] + 1i64 } else { stk_pf[pi] = stk_pf[pi] + 1i64 }
+                        // Round 50: the tally lands in the node's side table,
+                        // which outlives the frame - decisions read the
+                        // persistent total, so evidence accumulates across
+                        // ticks while the branch stays active.
+                        let cidx = bt_ctr_idx(w, pnd.id)
+                        if res == BT_STATE_SUCCESS {
+                            if cidx >= 0i64 { w.ctrs[cidx.to_u64()].s = w.ctrs[cidx.to_u64()].s + 1i64 }
+                        } else {
+                            if cidx >= 0i64 { w.ctrs[cidx.to_u64()].f = w.ctrs[cidx.to_u64()].f + 1i64 }
+                        }
                         if stk_cur[pi] >= 0i64 {
                             have_result = false
                         } else {
                             top = top - 1i64
-                            if stk_ps[pi] >= pnd.arg.to_i64() { res = BT_STATE_SUCCESS } else { res = BT_STATE_FAILURE }
+                            if bt_ctr_s(w, pnd.id) >= pnd.arg.to_i64() { res = BT_STATE_SUCCESS } else { res = BT_STATE_FAILURE }
+                            // Branch-alive lifetime: the decision pops the
+                            // branch, so the tally clears with it.
+                            if cidx >= 0i64 {
+                                w.ctrs[cidx.to_u64()].s = 0i64
+                                w.ctrs[cidx.to_u64()].f = 0i64
+                            }
                         }
                     } else if pnd.kind == BT_KIND_SEQUENCE {
                         if res == BT_STATE_FAILURE {
@@ -485,7 +561,12 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
                             if nd.kind == BT_KIND_SEQUENCE {
                                 res = BT_STATE_SUCCESS
                             } else if nd.kind == BT_KIND_PARALLEL {
-                                if stk_ps[si] >= nd.arg.to_i64() { res = BT_STATE_SUCCESS } else { res = BT_STATE_FAILURE }
+                                if bt_ctr_s(w, nd.id) >= nd.arg.to_i64() { res = BT_STATE_SUCCESS } else { res = BT_STATE_FAILURE }
+                                let vidx = bt_ctr_idx(w, nd.id)
+                                if vidx >= 0i64 {
+                                    w.ctrs[vidx.to_u64()].s = 0i64
+                                    w.ctrs[vidx.to_u64()].f = 0i64
+                                }
                             } else {
                                 res = BT_STATE_FAILURE
                             }
@@ -497,8 +578,7 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
                             let ni = top + 1i64
                             stk_idx[ni.to_u64()] = ci.to_u64()
                             stk_cur[ni.to_u64()] = BT_NO_PARENT
-                            stk_ps[ni.to_u64()] = 0i64
-                            stk_pf[ni.to_u64()] = 0i64
+                            if w.nodes[ci.to_u64()].kind == BT_KIND_PARALLEL { sticks.push(ci.to_u64()) }
                             top = ni
                         }
                     }
@@ -513,14 +593,24 @@ pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
     // bounded by BT_MAX_NODES: trivial at the kernel's scale.
     let oi = 0u64
     while oi < w.nodes.len() {
-        if w.nodes[oi].state == BT_STATE_RUNNING {
-            let keep = false
-            let si2 = 0u64
-            while si2 < sticks.len() {
-                if sticks[si2] == oi { keep = true }
-                si2 = si2 + 1u64
+        let keep = false
+        let si2 = 0u64
+        while si2 < sticks.len() {
+            if sticks[si2] == oi { keep = true }
+            si2 = si2 + 1u64
+        }
+        if !keep {
+            // Round 50: Parallel nodes never enter RUNNING, so the state reset
+            // above cannot reach them - orphaned branches clear their tallies
+            // explicitly (branch-alive lifetime, sweep half).
+            if w.nodes[oi].kind == BT_KIND_PARALLEL {
+                let vidx = bt_ctr_idx(w, w.nodes[oi].id)
+                if vidx >= 0i64 {
+                    w.ctrs[vidx.to_u64()].s = 0i64
+                    w.ctrs[vidx.to_u64()].f = 0i64
+                }
             }
-            if !keep { w.nodes[oi].state = BT_STATE_IDLE }
+            if w.nodes[oi].state == BT_STATE_RUNNING { w.nodes[oi].state = BT_STATE_IDLE }
         }
         oi = oi + 1u64
     }
@@ -556,19 +646,33 @@ pub fn bt_reset(mut w: BtWorld) {
         w.nodes[i].timer = 0.0f32
         i = i + 1u64
     }
+    // Round 50: a forced restart zeroes the cross-tick tallies too.
+    bt_ctrs_clear(mut w)
 }
 
 
-/// Save format version (BT_SAVE_VERSION): v1 carries the full world - structure,
-/// node states, cooldown deadlines and the world clock. Future evolution follows
-/// the GameSave dual-struct migration pattern (frozen legacy shape + forward
-/// migration); std.json.decode's strictness makes missing required keys a loud
-/// refusal, so additive defaulted fields stay compatible.
-pub const BT_SAVE_VERSION: u64 = 1u64
+/// Save format version (BT_SAVE_VERSION): v1 carried structure, node states,
+/// cooldown deadlines and the world clock; v2 adds the cross-tick Parallel tally
+/// side table (round 50). Evolution follows the GameSave dual-struct migration
+/// pattern (frozen legacy shape + forward migration): v1 text decodes against the
+/// frozen shadow, verifies against the frozen fold, migrates to zeroed tallies and
+/// re-checksums - so old saves load without rewriting and new saves carry the
+/// run state that makes replay identity hold.
+pub const BT_SAVE_VERSION: u64 = 2u64
 
-/// The serialized behavior-tree world: version, clock, node table and an
-/// integrity checksum over everything else (GameSave gs_fold precedent).
+/// The serialized behavior-tree world: version, clock, node table, cross-tick
+/// tallies and an integrity checksum over everything else (gs_fold precedent).
 @derive(std.Json) pub struct BtSave {
+    pub version: u64
+    pub elapsed: f32
+    pub nodes: Vec<BtNode>
+    pub ctrs: Vec<BtCtr>
+    pub checksum: u64
+}
+
+/// Frozen v1 shadow (round 50 migration): the pre-tally save shape, kept verbatim
+/// so legacy text still decodes and verifies against the legacy fold.
+@derive(std.Json) pub struct BtSaveV1 {
     pub version: u64
     pub elapsed: f32
     pub nodes: Vec<BtNode>
@@ -585,7 +689,7 @@ pub const BT_SAVE_VERSION: u64 = 1u64
 /// negative link would otherwise overflow the sum. f32 lanes mix through
 /// net_milli-style milli-unit quantization, so the canary detects milli-scale
 /// tampering with positions, durations and deadlines.
-fn bt_fold(w: BtWorld) -> u64 {
+fn bt_fold_core(w: BtWorld) -> u64 {
     let mod_v = 1000000007u64
     let h = (w.elapsed * 1000.0f32 + 10000000.0f32).to_i64().to_u64() % mod_v
     let i = 0u64
@@ -607,12 +711,37 @@ fn bt_fold(w: BtWorld) -> u64 {
 }
 
 
+/// The v2 canary: core lanes plus one lane per tally entry. Negative counters
+/// wrap through to_u64 mirroring the parent-link lane precedent - every lane
+/// passes through % mod_v before joining, so the multiply never traps.
+fn bt_fold(w: BtWorld) -> u64 {
+    let mod_v = 1000000007u64
+    let h = bt_fold_core(w)
+    let c = 0u64
+    while c < w.ctrs.len() {
+        let ct = w.ctrs[c]
+        h = (h * 31u64 + ct.node % mod_v) % mod_v
+        h = (h * 31u64 + ct.s.to_u64() % mod_v) % mod_v
+        h = (h * 31u64 + ct.f.to_u64() % mod_v) % mod_v
+        c = c + 1u64
+    }
+    return h
+}
+
+
+/// The frozen v1 canary: exactly the pre-round-50 lane set, so legacy text
+/// verifies bit-identically against its own checksum.
+fn bt_fold_v1(w: BtWorld) -> u64 {
+    return bt_fold_core(w)
+}
+
+
 /// Serialize a whole tree world - structure, states, deadlines and clock - into
 /// the versioned JSON save text (GameSave gs_save_text precedent). Composes
 /// bt_fold for the integrity canary and std.json.encode over the BtSave record.
 pub fn bt_save(w: BtWorld) -> str {
     let chk = bt_fold(w)
-    let s = BtSave { version: BT_SAVE_VERSION, elapsed: w.elapsed, nodes: w.nodes.clone(), checksum: chk }
+    let s = BtSave { version: BT_SAVE_VERSION, elapsed: w.elapsed, nodes: w.nodes.clone(), ctrs: w.ctrs.clone(), checksum: chk }
     return std.json.encode(s)
 }
 
@@ -641,27 +770,90 @@ fn bt_link_ok(w: BtWorld, link: i64) -> bool {
 /// a loaded tree behaves exactly like its source (the round-trip identity the
 /// tests pin). Composes std.json.decode strictness, bt_fold verification and
 /// the structural scan.
-pub fn bt_load(text: str) -> Option<BtWorld> {
-    let d: Option<BtSave> = try { let s: BtSave = std.json.decode(text)?; .Some(s) } catch { _ => .None }
-    if d.is_none() { return .None }
-    let sv = d.unwrap_or(BtSave { version: 0u64, elapsed: 0.0f32, nodes: Vec.new<BtNode>(), checksum: 0u64 })
-    if sv.version != BT_SAVE_VERSION { return .None }
-    if sv.nodes.len() > BT_MAX_NODES { return .None }
-    let chk = sv.checksum
-    let w = BtWorld { nodes: sv.nodes, elapsed: sv.elapsed }
-    if chk != bt_fold(w) { return .None }
-    // Structural validation: unique ids and resolvable links.
+/// Structural validation for loaded tables: unique ids, resolvable links, and
+/// round-50 tally consistency - every Parallel node owns exactly one entry and
+/// every entry names an existing Parallel node (no dangling, no duplicates).
+fn bt_links_ok(w: BtWorld) -> bool {
     let i = 0u64
     while i < w.nodes.len() {
         let j = i + 1u64
         while j < w.nodes.len() {
-            if w.nodes[j].id == w.nodes[i].id { return .None }
+            if w.nodes[j].id == w.nodes[i].id { return false }
             j = j + 1u64
         }
-        if !bt_link_ok(w, w.nodes[i].parent) { return .None }
-        if !bt_link_ok(w, w.nodes[i].first_child) { return .None }
-        if !bt_link_ok(w, w.nodes[i].next_sibling) { return .None }
+        if !bt_link_ok(w, w.nodes[i].parent) { return false }
+        if !bt_link_ok(w, w.nodes[i].first_child) { return false }
+        if !bt_link_ok(w, w.nodes[i].next_sibling) { return false }
         i = i + 1u64
     }
-    return .Some(w)
+    return true
+}
+
+
+/// Full structural validation including round-50 tally consistency; the v1
+/// migration path uses bt_links_ok alone because its world legitimately lacks
+/// tally entries until migration grants them.
+fn bt_struct_ok(w: BtWorld) -> bool {
+    if !bt_links_ok(w) { return false }
+    let c = 0u64
+    while c < w.ctrs.len() {
+        let ci = w.ctrs[c]
+        if !bt_link_ok(w, ci.node.to_i64()) { return false }
+        let owner = bt_find(w, ci.node)
+        if owner.is_none() { return false }
+        if w.nodes[owner.unwrap_or(0u64)].kind != BT_KIND_PARALLEL { return false }
+        let d = c + 1u64
+        while d < w.ctrs.len() {
+            if w.ctrs[d].node == ci.node { return false }
+            d = d + 1u64
+        }
+        c = c + 1u64
+    }
+    let p = 0u64
+    while p < w.nodes.len() {
+        if w.nodes[p].kind == BT_KIND_PARALLEL && bt_ctr_idx(w, w.nodes[p].id) < 0i64 { return false }
+        p = p + 1u64
+    }
+    return true
+}
+
+
+/// Load a tree world from save text - the inverse of bt_save in minimal
+/// deterministic form, with the round-50 dual-struct cascade: v2 text decodes,
+/// verifies against the v2 canary and the structural scan; failing that, v1 text
+/// decodes against the frozen shadow, verifies against the frozen canary,
+/// migrates to zeroed tallies and accepts. Every failure returns None, nothing
+/// partial: malformed JSON, wrong version, over-capacity node count, checksum
+/// mismatch, duplicate ids, dangling links or inconsistent tallies all refuse
+/// loudly. On acceptance the world is bit-identical to the saved one - states,
+/// deadlines, clock and tallies included - so a loaded tree behaves exactly like
+/// its source (the round-trip identity the tests pin).
+pub fn bt_load(text: str) -> Option<BtWorld> {
+    let d2: Option<BtSave> = try { let s: BtSave = std.json.decode(text)?; .Some(s) } catch { _ => .None }
+    if d2.is_some() {
+        let sv = d2.unwrap_or(BtSave { version: 0u64, elapsed: 0.0f32, nodes: Vec.new<BtNode>(), ctrs: Vec.new<BtCtr>(), checksum: 0u64 })
+        if sv.version == BT_SAVE_VERSION && sv.nodes.len() <= BT_MAX_NODES {
+            let w = BtWorld { nodes: sv.nodes, elapsed: sv.elapsed, ctrs: sv.ctrs }
+            if sv.checksum == bt_fold(w) && bt_struct_ok(w) { return .Some(w) }
+        }
+    }
+    // v1 migration path: frozen shadow decode, frozen-canary verify, migrate.
+    let d1: Option<BtSaveV1> = try { let s: BtSaveV1 = std.json.decode(text)?; .Some(s) } catch { _ => .None }
+    if d1.is_none() { return .None }
+    let sv1 = d1.unwrap_or(BtSaveV1 { version: 0u64, elapsed: 0.0f32, nodes: Vec.new<BtNode>(), checksum: 0u64 })
+    if sv1.version != 1u64 { return .None }
+    if sv1.nodes.len() > BT_MAX_NODES { return .None }
+    let w1 = BtWorld { nodes: sv1.nodes, elapsed: sv1.elapsed }
+    if sv1.checksum != bt_fold_v1(w1) { return .None }
+    if !bt_links_ok(w1) { return .None }
+    // Migrate: every Parallel node gains a zeroed tally entry.
+    let w2 = w1
+    let i = 0u64
+    while i < w2.nodes.len() {
+        if w2.nodes[i].kind == BT_KIND_PARALLEL {
+            w2.ctrs.push(BtCtr { node: w2.nodes[i].id, s: 0i64, f: 0i64 })
+        }
+        i = i + 1u64
+    }
+    return .Some(w2)
 }

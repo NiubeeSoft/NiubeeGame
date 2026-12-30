@@ -37,6 +37,15 @@ fn bt_same(a: BtWorld, b: BtWorld) -> bool {
         if x.timer != y.timer { return false }
         i = i + 1u64
     }
+    // Round 50: the cross-tick tally side table is part of run identity.
+    if a.ctrs.len() != b.ctrs.len() { return false }
+    let c = 0u64
+    while c < a.ctrs.len() {
+        if a.ctrs[c].node != b.ctrs[c].node { return false }
+        if a.ctrs[c].s != b.ctrs[c].s { return false }
+        if a.ctrs[c].f != b.ctrs[c].f { return false }
+        c = c + 1u64
+    }
     return true
 }
 
@@ -819,10 +828,10 @@ test "bt: load refuses malformed, wrong-version, tampered and invalid tables" {
     assert bt_load("{ not json").is_none()
     assert bt_load("").is_none()
     // Wrong version refuses.
-    let sv = BtSave { version: 2u64, elapsed: w.elapsed, nodes: w.nodes.clone(), checksum: bt_fold(w) }
+    let sv = BtSave { version: 3u64, elapsed: w.elapsed, nodes: w.nodes.clone(), ctrs: w.ctrs.clone(), checksum: bt_fold(w) }
     assert bt_load(std.json.encode(sv)).is_none()
     // Checksum tamper refuses (the canary earns its keep).
-    let bad_chk = BtSave { version: BT_SAVE_VERSION, elapsed: w.elapsed, nodes: w.nodes.clone(), checksum: bt_fold(w) + 1u64 }
+    let bad_chk = BtSave { version: BT_SAVE_VERSION, elapsed: w.elapsed, nodes: w.nodes.clone(), ctrs: w.ctrs.clone(), checksum: bt_fold(w) + 1u64 }
     assert bt_load(std.json.encode(bad_chk)).is_none()
     // Duplicate ids refuse even with a valid checksum for the table.
     let dn = w.nodes[0]
@@ -831,14 +840,14 @@ test "bt: load refuses malformed, wrong-version, tampered and invalid tables" {
     dup_nodes.push(dn)
     dup_nodes.push(dn2)
     let dup_w = BtWorld { nodes: dup_nodes.clone(), elapsed: 0.0f32 }
-    let dup_sv = BtSave { version: BT_SAVE_VERSION, elapsed: 0.0f32, nodes: dup_nodes, checksum: bt_fold(dup_w) }
+    let dup_sv = BtSave { version: BT_SAVE_VERSION, elapsed: 0.0f32, nodes: dup_nodes, ctrs: Vec.new<BtCtr>(), checksum: bt_fold(dup_w) }
     assert bt_load(std.json.encode(dup_sv)).is_none()
     // Dangling parent link refuses.
     let dg = BtNode { id: 1u64, parent: 999i64, first_child: BT_NO_PARENT, next_sibling: BT_NO_PARENT, kind: BT_KIND_ACTION, tag: 0u64, arg: 0.0f32, param_idx: 0u64, state: BT_STATE_IDLE, timer: 0.0f32 }
     let dang_nodes = Vec.new<BtNode>()
     dang_nodes.push(dg)
     let dang_w = BtWorld { nodes: dang_nodes.clone(), elapsed: 0.0f32 }
-    let dang_sv = BtSave { version: BT_SAVE_VERSION, elapsed: 0.0f32, nodes: dang_nodes, checksum: bt_fold(dang_w) }
+    let dang_sv = BtSave { version: BT_SAVE_VERSION, elapsed: 0.0f32, nodes: dang_nodes, ctrs: Vec.new<BtCtr>(), checksum: bt_fold(dang_w) }
     assert bt_load(std.json.encode(dang_sv)).is_none()
     // Over-capacity node count refuses.
     let big_nodes = Vec.new<BtNode>()
@@ -848,7 +857,7 @@ test "bt: load refuses malformed, wrong-version, tampered and invalid tables" {
         bi = bi + 1u64
     }
     let big_w = BtWorld { nodes: big_nodes.clone(), elapsed: 0.0f32 }
-    let big_sv = BtSave { version: BT_SAVE_VERSION, elapsed: 0.0f32, nodes: big_nodes, checksum: bt_fold(big_w) }
+    let big_sv = BtSave { version: BT_SAVE_VERSION, elapsed: 0.0f32, nodes: big_nodes, ctrs: Vec.new<BtCtr>(), checksum: bt_fold(big_w) }
     assert bt_load(std.json.encode(big_sv)).is_none()
     // The good save still loads after all that.
     let ok = bt_load(good)
@@ -1022,4 +1031,147 @@ test "bt: identical worlds stay identical across parallel ticks" {
         k = k + 1u64
     }
     assert bt_same(a, b)
+}
+
+// ---------------------------------------------------------------------------
+// Campaign-4 round 50 (BT v2 remainder): Parallel cross-tick tallies live in a
+// node-id-keyed side table with branch-alive lifetime, save format v2 carries
+// them through the GameSave dual-struct migration, and legacy v1 text migrates
+// to zeroed tallies without rewriting.
+
+fn btr_cross_tree() -> BtWorld {
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_PARALLEL, 0u64, 2.0f32)
+    assert bt_add_custom(mut w, 3u64, 2i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 0u64)
+    assert bt_add(mut w, 4u64, 2i64, BT_KIND_ACTION, 401u64, 0.0f32)
+    // Tail fires only when the Parallel fails: selector short-circuits on success.
+    assert bt_add(mut w, 5u64, 1i64, BT_KIND_ACTION, 501u64, 0.0f32)
+    return w
+}
+
+fn btr_has_tag(ev: Vec<BtEvent>, tag: u64) -> bool {
+    let i = 0u64
+    while i < ev.len() {
+        if ev[i].tag == tag { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+test "bt: parallel cross-tick tally accumulates across activation" {
+    let w = btr_cross_tree()
+    let ctx = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    // Tick 1: condition succeeds (tally 1), action starts and stays running.
+    let e1 = bt_tick(mut w, 1.0f32 / 60.0f32, ctx)
+    assert btr_has_tag(e1, 401u64)
+    assert w.ctrs.len() == 1u64 && w.ctrs[0].s == 1i64
+    // Tick 2: the action resolves success; the persistent tally reaches 2 and
+    // the Parallel succeeds - frame-only counters would have read 1 and failed,
+    // letting the selector tail fire.
+    assert bt_resolve(mut w, 4u64, true)
+    let e2 = bt_tick(mut w, 1.0f32 / 60.0f32, ctx)
+    assert !btr_has_tag(e2, 501u64)
+    // Branch-alive lifetime: the decision popped the branch, tally cleared.
+    assert w.ctrs[0].s == 0i64 && w.ctrs[0].f == 0i64
+}
+
+test "bt: reset zeroes the cross-tick tallies" {
+    let w = btr_cross_tree()
+    let ctx = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let _e = bt_tick(mut w, 1.0f32 / 60.0f32, ctx)
+    assert w.ctrs[0].s == 1i64
+    bt_reset(mut w)
+    assert w.ctrs.len() == 1u64
+    assert w.ctrs[0].s == 0i64 && w.ctrs[0].f == 0i64
+}
+
+test "bt: removing a vacuous parallel drops its tally entry" {
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_PARALLEL, 0u64, 1.0f32)
+    assert w.ctrs.len() == 1u64
+    assert bt_remove(mut w, 1u64)
+    assert w.ctrs.len() == 0u64
+}
+
+test "bt: v2 load rejects inconsistent tallies loudly" {
+    let w = btr_cross_tree()
+    let ctx = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let _e = bt_tick(mut w, 1.0f32 / 60.0f32, ctx)
+    // Missing entry for an existing Parallel node: canary recomputed over the
+    // tampered world so the structural scan is the refusing cause.
+    let miss_w = BtWorld { nodes: w.nodes.clone(), elapsed: w.elapsed, ctrs: Vec.new<BtCtr>() }
+    let miss_sv = BtSave { version: 2u64, elapsed: miss_w.elapsed, nodes: miss_w.nodes.clone(), ctrs: Vec.new<BtCtr>(), checksum: bt_fold(miss_w) }
+    assert bt_load(std.json.encode(miss_sv)).is_none()
+    // Dangling tally id refuses.
+    let dang_ctrs = Vec.new<BtCtr>()
+    dang_ctrs.push(BtCtr { node: 999u64, s: 0i64, f: 0i64 })
+    let dang_w = BtWorld { nodes: w.nodes.clone(), elapsed: w.elapsed, ctrs: dang_ctrs.clone() }
+    let dang_sv = BtSave { version: 2u64, elapsed: dang_w.elapsed, nodes: dang_w.nodes.clone(), ctrs: dang_ctrs, checksum: bt_fold(dang_w) }
+    assert bt_load(std.json.encode(dang_sv)).is_none()
+    // Duplicate tally entries refuse.
+    let dup_ctrs = Vec.new<BtCtr>()
+    dup_ctrs.push(BtCtr { node: 2u64, s: 0i64, f: 0i64 })
+    dup_ctrs.push(BtCtr { node: 2u64, s: 1i64, f: 0i64 })
+    let dup_w = BtWorld { nodes: w.nodes.clone(), elapsed: w.elapsed, ctrs: dup_ctrs.clone() }
+    let dup_sv = BtSave { version: 2u64, elapsed: dup_w.elapsed, nodes: dup_w.nodes.clone(), ctrs: dup_ctrs, checksum: bt_fold(dup_w) }
+    assert bt_load(std.json.encode(dup_sv)).is_none()
+    // The untampered save still loads.
+    let ok = bt_load(bt_save(w))
+    if ok.is_none() { assert false }
+}
+
+test "bt: v1 text migrates to zeroed tallies and behaves identically" {
+    let src = btp_scenario(2.0f32, 2u64, 0u64)
+    let v1 = BtSaveV1 { version: 1u64, elapsed: src.elapsed, nodes: src.nodes.clone(), checksum: bt_fold_v1(src) }
+    let loaded = bt_load(std.json.encode(v1))
+    if loaded.is_none() { assert false }
+    let lw = loaded.unwrap_or(btr_cross_tree())
+    // Migration grants one zeroed entry per Parallel node.
+    assert lw.ctrs.len() == 1u64
+    assert lw.ctrs[0].s == 0i64 && lw.ctrs[0].f == 0i64
+    // Continued behavior matches the un-migrated twin tick for tick.
+    let ctx = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let ea = bt_tick(mut lw, 1.0f32 / 60.0f32, ctx)
+    let eb = bt_tick(mut src, 1.0f32 / 60.0f32, ctx)
+    assert ea.len() == eb.len()
+    let i = 0u64
+    while i < ea.len() {
+        assert ea[i].node == eb[i].node && ea[i].tag == eb[i].tag
+        i = i + 1u64
+    }
+    assert bt_same(lw, src)
+}
+
+test "bt: v2 round-trip carries tallies mid-activation" {
+    let w = btr_cross_tree()
+    let ctx = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let _e = bt_tick(mut w, 1.0f32 / 60.0f32, ctx)
+    assert w.ctrs[0].s == 1i64
+    let loaded = bt_load(bt_save(w))
+    if loaded.is_none() { assert false }
+    let lw = loaded.unwrap_or(w.clone())
+    assert bt_same(lw, w)
+    // The loaded world resumes identically: resolve + tick converge the same way.
+    let wa = w
+    let wb = lw
+    assert bt_resolve(mut wa, 4u64, true)
+    assert bt_resolve(mut wb, 4u64, true)
+    let ea = bt_tick(mut wa, 1.0f32 / 60.0f32, ctx)
+    let eb = bt_tick(mut wb, 1.0f32 / 60.0f32, ctx)
+    assert ea.len() == eb.len()
+    assert bt_same(wa, wb)
+}
+
+fn btr_run() -> BtWorld {
+    let w = btr_cross_tree()
+    let ctx = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let _e1 = bt_tick(mut w, 1.0f32 / 60.0f32, ctx)
+    let _r = bt_resolve(mut w, 4u64, true)
+    let _e2 = bt_tick(mut w, 1.0f32 / 60.0f32, ctx)
+    return w
+}
+
+test "bt: double-run identity over a cross-tick activation" {
+    assert bt_same(btr_run(), btr_run())
 }
