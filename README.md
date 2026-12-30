@@ -33,7 +33,7 @@ like orb conservation, finite state, shortest-path optimality and bit-identical 
 - **Audio** — chip-style synthesis, mixing, WAV encoding, and a note sequencer.
 - **Content** — seeded procedural level generation, a Scene↔World asset pipeline (JSON),
   deterministic replay, and an xorshift64 RNG.
-- **AI** — A* pathfinding, flow-field navigation, and line-of-sight-gated chasing enemies.
+- **AI** — A* pathfinding, flow-field navigation, and line-of-sight-gated chasing enemies; the flagship enemy is driven by a deterministic behavior-tree kernel (structure/tick/resumption/auto-halt) behind the decision/effect separation contract.
 - **Effects** — a fixed-pool deterministic particle system (collection bursts, jump/landing dust).
 - **Camera** — a 2D viewport system for scrolling levels: world↔screen transforms, bounds
   clamping, off-screen culling, smooth follow, and camera-aware rendering (see

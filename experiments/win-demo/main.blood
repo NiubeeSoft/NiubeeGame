@@ -134,7 +134,55 @@ fn build_inst(w: niubee.runtime.World, prev: niubee.runtime.World, alpha: f32) -
     v
 }
 
-fn setup_world() -> niubee.runtime.World {
+// Behavior-tree-driven chase enemy (campaign-4 round 27, R5 milestone
+// integration per the blueprint): the tree owns the mode decision, the
+// simulation keeps its unchanged range/LOS gate. Host contract from the
+// integration spec: bake perception into ctx, tick the tree, apply event
+// effects game-side, resolve what fired - decision before effect before
+// motion. Mode actions are momentary: resolving each fired action keeps
+// phase transitions prompt (the host duty the integration test pins down).
+const WD_CHASE_TAG: u64 = 1u64
+const WD_PATROL_TAG: u64 = 2u64
+
+fn bt_chase_tree() -> niubee.runtime.BtWorld {
+    // Selector[Sequence[Cond(sees FLAG slot0), Cond(near LT slot1 < CHASE_RANGE)]
+    //           -> Act(chase)], Act(patrol) - the flagship integration shape.
+    let w = niubee.runtime.bt_world_new()
+    let _s = niubee.runtime.bt_add(mut w, 1u64, niubee.runtime.BT_NO_PARENT, niubee.runtime.BT_KIND_SELECTOR, 0u64, 0.0f32)
+    let _q = niubee.runtime.bt_add(mut w, 2u64, 1i64, niubee.runtime.BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    let _c1 = niubee.runtime.bt_add_custom(mut w, 3u64, 2i64, niubee.runtime.BT_KIND_CONDITION, niubee.runtime.BT_COND_FLAG, 0.0f32, 0u64)
+    let _c2 = niubee.runtime.bt_add_custom(mut w, 4u64, 2i64, niubee.runtime.BT_KIND_CONDITION, niubee.runtime.BT_COND_LT, niubee.runtime.CHASE_RANGE, 1u64)
+    let _a1 = niubee.runtime.bt_add(mut w, 5u64, 2i64, niubee.runtime.BT_KIND_ACTION, WD_CHASE_TAG, 0.0f32)
+    let _a2 = niubee.runtime.bt_add(mut w, 6u64, 1i64, niubee.runtime.BT_KIND_ACTION, WD_PATROL_TAG, 0.0f32)
+    return w
+}
+
+/// Drive the tree-driven enemy for one fixed tick: bake perception, tick the
+/// tree, apply the event effects game-side, resolve what fired. Returns the
+/// first event tag of the tick (0 = none) for startup telemetry.
+fn bt_drive_enemy(mut w: niubee.runtime.World, mut bw: niubee.runtime.BtWorld, ei: u64) -> u64 {
+    if ei >= w.ent_n { return 0u64 }
+    let sees = 0.0f32
+    if niubee.runtime.ent_sees_player(w, ei) { sees = 1.0f32 }
+    let e = w.ents[ei]
+    let dx = w.player.x - e.x
+    let dist = if dx < 0.0f32 { -dx } else { dx }
+    let ctx = [sees, dist, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let evs = niubee.runtime.bt_tick(mut bw, niubee.runtime.TICK_DT, ctx)
+    let first = 0u64
+    let k = 0u64
+    while k < evs.len() {
+        let ev = evs[k]
+        if ev.tag == WD_CHASE_TAG { niubee.runtime.set_ent_chase(mut w, ei, true) }
+        if ev.tag == WD_PATROL_TAG { niubee.runtime.set_ent_chase(mut w, ei, false) }
+        let _r = niubee.runtime.bt_resolve(mut bw, ev.node, true)
+        if first == 0u64 { first = ev.tag }
+        k = k + 1u64
+    }
+    return first
+}
+
+fn setup_world() -> (niubee.runtime.World, niubee.runtime.BtWorld, u64) {
     // Procedural base level (deterministic seed): floating platforms, orbs,
     // crates and two patrolling ground enemies. Same seed => same level on
     // every platform. Built through the asset pipeline (Scene -> World).
@@ -143,9 +191,12 @@ fn setup_world() -> niubee.runtime.World {
     // Augment with a bounce pad + a flying enemy to showcase those entity types.
     niubee.runtime.spawn_pad(mut w, 260.0f32, 244.0f32, 26.0f32)
     niubee.runtime.spawn_flying_enemy(mut w, 340.0f32, 120.0f32, 300.0f32, 420.0f32, 50.0f32)
-    // A chasing enemy: patrols its bounds until the player closes within range,
-    // then pursues (showcases the chase AI added this milestone).
-    niubee.runtime.spawn_chasing_enemy(mut w, 360.0f32, 240.0f32, 300.0f32, 420.0f32, 60.0f32)
+    // A chasing enemy, now driven by a behavior tree instead of a hardcoded
+    // flag (campaign-4 round 27): the tree decides chase-vs-patrol from baked
+    // perception while the simulation's range/LOS gate stays untouched.
+    niubee.runtime.spawn_enemy(mut w, 360.0f32, 240.0f32, 300.0f32, 420.0f32, 60.0f32)
+    let bt_ei = w.ent_n - 1u64
+    let bw = bt_chase_tree()
     // Animate every ground enemy with a visible tile cycle; playback is driven
     // deterministically by the fixed-step tick (step_anims).
     let walk = [6u64, 3u64, 4u64, 5u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
@@ -156,7 +207,7 @@ fn setup_world() -> niubee.runtime.World {
             niubee.runtime.set_ent_anim(mut w, i, anim)
         }
     }
-    w
+    return (w, bw, bt_ei)
 }
 
 /// Explicit stdout log: survives release builds (dbg is stripped there),
@@ -173,7 +224,7 @@ fn play(path: str) -> i32 needs { niubee.host.NiubeeSfx, std.mem.Arena } fails {
 
 fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderInst, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeSfx, std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     say("win-demo: stage=main-enter\n")?
-    say("win-demo: NiubeeGame engine demo - procedural level, chasing enemies, GI lighting\n")?
+    say("win-demo: NiubeeGame engine demo - procedural level, BT-driven chase enemy, GI lighting\n")?
     say("win-demo: controls  [Left]/[Right] move   [Space] jump   [Esc] quit\n")?
     say("win-demo: stage=init-begin\n")?
     let rc = niubee.host.NiubeeWindowHost.nh_init(448, 280, c"NiubeeGame win demo")
@@ -204,7 +255,7 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
     let tmp = std.sys.Env.var("TMPDIR") ?? "."
     let (jump_path, collect_path) = niubee.runtime.write_sfx_files(tmp)?
     say("win-demo: stage=sfx-ready\n")?
-    let world = setup_world()
+    let (world, bw, bt_ei) = setup_world()
     let now0 = std.perf.now_ns()
     let acc_ns = 0u64
     let last_ns = now0
@@ -237,6 +288,10 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
     let fps = 0u64
     let prev_keys = 0u32
     let prev_collected = 0u64
+    // One-shot BT telemetry: the first chase/patrol decision each logs once so
+    // any run log (including CI smoke output) proves the tree is alive.
+    let bt_chase_logged = false
+    let bt_patrol_logged = false
     // Deterministic screen shake (same system the web game uses): triggered on
     // orb collection, advanced in simulation time, applied as a render-only
     // offset to the built instance/light geometry. Simulation state untouched.
@@ -273,6 +328,17 @@ fn run() -> u8 needs { niubee.host.NiubeeWindowHost, niubee.host.NiubeeRenderIns
             let input = niubee.runtime.Input { left: (keys & K_LEFT) != 0u32, right: (keys & K_RIGHT) != 0u32, jump, jump_held: (keys & K_JUMP) != 0u32 }
             let col_before = w.collected
             prev_w = w
+            // BT-driven enemy mode decision: bake, tick, apply, resolve -
+            // then step (decision before effect before motion).
+            let bt_ev = bt_drive_enemy(mut w, mut bw, bt_ei)
+            if bt_ev == WD_CHASE_TAG && !bt_chase_logged {
+                bt_chase_logged = true
+                say("win-demo: bt=chase\n")?
+            }
+            if bt_ev == WD_PATROL_TAG && !bt_patrol_logged {
+                bt_patrol_logged = true
+                say("win-demo: bt=patrol\n")?
+            }
             niubee.runtime.step_tick(mut w, input)
             if w.collected > col_before {
                 // Impact juice: phase varies with the collection count so
