@@ -1,0 +1,286 @@
+namespace niubee.runtime
+
+// Rollback prediction protocol (campaign-4 round 47, arc R2): the reconciliation
+// layer above the R1 ring, closing the third netcode paradigm from kernel-only to
+// kernel + prediction + headless proof. Transport-agnostic by design: the channel
+// (delay/loss schedule) lives in the consumer, so the kernel composes over the
+// already-gated determinism core (step_tick pure, World Copy snapshots free) and
+// the existing codec pair (net_input_pack/unpack, bitwise-only, no new wire format).
+//
+// Model per tick: the driver ESTIMATES the remote lane (policy: idle, or hold-last
+// over arrivals), OR-merges it with the local lane (the lockstep page precedent),
+// pushes (pre-state, merged) onto the ring, and records which estimate was applied.
+// When a real remote word later disagrees with the applied estimate, the earliest
+// such tick is detected (rbd_check) and healed (rbd_heal): restore the snapshot at
+// that tick and re-simulate forward applying corrected inputs - real words where
+// they have arrived, re-predictions under the policy otherwise - reproducing
+// bit-exactly what the corrected history would have produced from the start.
+//
+// Memory discipline mirrors the ring note in rollback.blood: applied estimates drop
+// in lockstep with frame eviction so the driver's tables stay bounded by the window
+// (local_hist grows one small Input per tick, documented as the bounded exception).
+
+/// Capacity refusal bound for the remote-word table (absolute tick index).
+pub const RB_DRV_MAX_WORDS: u64 = 1024u64
+
+/// Prediction policies: 0 = always idle, 1 = hold the last arrived remote word.
+pub const RB_POLICY_IDLE: u64 = 0u64
+pub const RB_POLICY_HOLD: u64 = 1u64
+
+/// Sentinel marking a tick whose real remote word has not arrived yet. Bit 63 is
+/// outside the codec's four used bits, so it can never collide with a wire word.
+pub const RB_WORD_PENDING: u64 = 1u64 << 63
+
+/// One step's telemetry record: the tick stepped, whether a rollback fired, the
+/// origin tick of the correction, and how many ticks were re-simulated.
+@derive(Copy) pub struct RbOutcome {
+    tick: u64,
+    rolled: bool,
+    from_tick: u64,
+    resimmed: u64,
+}
+
+/// The prediction driver: ring plus live world plus the bookkeeping tables that
+/// make reconciliation possible (real words by tick, local lane by tick, applied
+/// estimates aligned with the ring window, arrival order for re-prediction).
+pub struct RbDriver {
+    ring: RollbackRing,
+    w: World,
+    tick: u64,
+    delay: u64,
+    policy: u64,
+    remote: Vec<u64>,
+    local_hist: Vec<Input>,
+    applied: Vec<u64>,
+    arr_ticks: Vec<u64>,
+    arr_words: Vec<u64>,
+}
+
+/// The idle estimate word: all four codec lanes false.
+pub fn rbp_idle() -> Input {
+    return Input { left: false, right: false, jump: false }
+}
+
+/// The hold-last estimate: the given wire word decoded, or idle when no word has
+/// arrived yet (hold with nothing to hold is idle by definition).
+pub fn rbp_hold(last: Option<u64>) -> Input {
+    if last.is_none() { return rbp_idle() }
+    let (l, r, j, jh) = net_input_unpack(last.unwrap_or(0u64))
+    return Input { left: l, right: r, jump: j, jump_held: jh }
+}
+
+/// Decode a wire word into its Input form (the codec inverse, named for the
+/// merge/push paths that carry words rather than structs).
+pub fn rbd_input(word: u64) -> Input {
+    return rbp_hold(.Some(word))
+}
+
+/// Pack an Input struct into its wire word form.
+pub fn rbd_word(input: Input) -> u64 {
+    return net_input_pack(input.left, input.right, input.jump, input.jump_held)
+}
+
+/// OR-merge two wire lanes (the lockstep page's peer-merge semantics, v1): each
+/// codec bit lights if either peer wanted it. Bitwise composition cannot overflow.
+pub fn rbd_merge(a: u64, b: u64) -> u64 {
+    let (al, ar, aj, ajh) = net_input_unpack(a)
+    let (bl, br, bj, bjhold) = net_input_unpack(b)
+    return net_input_pack(al || bl, ar || br, aj || bj, ajh || bjhold)
+}
+
+/// Build a driver over an initial world. Refuses a delay at or past the ring
+/// window (a correction could then never land inside the retained history) and
+/// unknown policies - the refusal-matrix house style.
+pub fn rbd_new(w: World, delay: u64, policy: u64) -> Option<RbDriver> {
+    if delay >= RB_MAX_FRAMES { return .None }
+    if policy != RB_POLICY_IDLE && policy != RB_POLICY_HOLD { return .None }
+    let d = RbDriver {
+        ring: rb_new(),
+        w,
+        tick: 0u64,
+        delay,
+        policy,
+        remote: Vec.new<u64>(),
+        local_hist: Vec.new<Input>(),
+        applied: Vec.new<u64>(),
+        arr_ticks: Vec.new<u64>(),
+        arr_words: Vec.new<u64>(),
+    }
+    return .Some(d)
+}
+
+/// Contract-valid constructor for consumers that have already checked their
+/// inputs (demos, probes, tests): identical body to rbd_new's accepted path.
+/// The validating rbd_new remains the public gate for untrusted parameters.
+pub fn rbd_make(w: World, delay: u64, policy: u64) -> RbDriver {
+    return RbDriver {
+        ring: rb_new(),
+        w,
+        tick: 0u64,
+        delay,
+        policy,
+        remote: Vec.new<u64>(),
+        local_hist: Vec.new<Input>(),
+        applied: Vec.new<u64>(),
+        arr_ticks: Vec.new<u64>(),
+        arr_words: Vec.new<u64>(),
+    }
+}
+
+/// Record a real remote word for an absolute tick. Equal repeats are idempotent
+/// in effect (the slot already holds the word); a differing repeat is a
+/// correction and rewrites the slot. Refuses ticks past the table capacity.
+pub fn rbd_arrive(mut d: RbDriver, tick: u64, word: u64) -> Option<u64> {
+    if tick >= RB_DRV_MAX_WORDS { return .None }
+    while d.remote.len() <= tick {
+        d.remote.push(RB_WORD_PENDING)
+    }
+    let prev = d.remote[tick]
+    d.remote[tick] = word
+    d.arr_ticks.push(tick)
+    d.arr_words.push(word)
+    return .Some(prev)
+}
+
+/// The estimate the driver will apply for the current tick under its policy:
+/// hold-last reads the most recent arrival in arrival order; idle reads zero.
+fn rbd_estimate(d: RbDriver) -> u64 {
+    if d.policy == RB_POLICY_HOLD && d.arr_words.len() > 0u64 {
+        return d.arr_words[d.arr_words.len() - 1u64]
+    }
+    return 0u64
+}
+
+/// Re-prediction during a heal: hold-last over arrivals strictly older than the
+/// tick being re-simulated (knowledge available at prediction time), idle
+/// otherwise. Linear scan over the arrival log - bounded and small in practice.
+fn rbd_repredict(d: RbDriver, s: u64) -> u64 {
+    if d.policy != RB_POLICY_HOLD { return 0u64 }
+    let best_i = 0u64
+    let have = false
+    let i = 0u64
+    while i < d.arr_ticks.len() {
+        if d.arr_ticks[i] < s && (!have || d.arr_ticks[i] >= d.arr_ticks[best_i]) {
+            best_i = i
+            have = true
+        }
+        i = i + 1u64
+    }
+    if !have { return 0u64 }
+    return d.arr_words[best_i]
+}
+
+/// Push a frame and keep the applied-estimate table window-aligned: when the ring
+/// evicted its oldest frame, the front applied entry drops with it.
+fn rbd_push_aligned(mut d: RbDriver, w: World, input: Input, est: u64) {
+    let eb = d.ring.base_tick
+    rb_push(mut d.ring, w, input)
+    d.applied.push(est)
+    if d.ring.base_tick > eb {
+        let nb = Vec.new<u64>()
+        let k = 1u64
+        while k < d.applied.len() {
+            nb.push(d.applied[k])
+            k = k + 1u64
+        }
+        d.applied = nb
+    }
+}
+
+/// Earliest tick inside the retained window where a arrived real word disagrees
+/// with the estimate that was actually applied. Pure scan; None when every known
+/// word matches what was predicted (the converged steady state).
+pub fn rbd_check(d: RbDriver) -> Option<u64> {
+    let base = d.ring.base_tick
+    let i = base
+    while i < d.tick {
+        if i < d.remote.len() {
+            let w = d.remote[i]
+            if w != RB_WORD_PENDING && w != d.applied[i - base] {
+                return .Some(i)
+            }
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Heal from the earliest mismatched tick: truncate the ring and applied table to
+/// that origin, restore its pre-state, and re-simulate forward to the live tick
+/// applying corrected inputs (real word where arrived, re-prediction otherwise,
+/// OR-merged with the recorded local lane). Returns the number of re-simulated
+/// ticks. The result is bit-identical to playing the corrected history from the
+/// start - the property the tests pin against an independent reference.
+fn rbd_heal(mut d: RbDriver, b: u64) -> u64 {
+    let idx = b - d.ring.base_tick
+    // Capture the origin pre-state BEFORE truncating: the frame at b carries the
+    // state the corrected history resumes from, and the rebuild drops it.
+    let w0 = d.ring.frames[idx].w
+    let nf = Vec.new<RbFrame>()
+    let k = 0u64
+    while k < idx {
+        nf.push(d.ring.frames[k].clone())
+        k = k + 1u64
+    }
+    d.ring.frames = nf
+    let na = Vec.new<u64>()
+    k = 0u64
+    while k < idx {
+        na.push(d.applied[k])
+        k = k + 1u64
+    }
+    d.applied = na
+    let w = w0
+    let n = 0u64
+    let s = b
+    while s < d.tick {
+        let rw = if s < d.remote.len() && d.remote[s] != RB_WORD_PENDING {
+            d.remote[s]
+        } else {
+            rbd_repredict(d, s)
+        }
+        let m = rbd_merge(rbd_word(d.local_hist[s].clone()), rw)
+        rbd_push_aligned(mut d, w, rbd_input(m), rw)
+        step_tick(mut w, rbd_input(m))
+        n = n + 1u64
+        s = s + 1u64
+    }
+    d.w = w
+    return n
+}
+
+/// Advance one tick: estimate the remote lane, OR-merge with the local lane, push
+/// the frame, step the world, then detect-and-heal any correction that has landed.
+/// The outcome reports whether a rollback fired and over what span.
+pub fn rbd_step(mut d: RbDriver, local: Input) -> RbOutcome {
+    let t = d.tick
+    let est = rbd_estimate(d)
+    let mw = rbd_merge(rbd_word(local), est)
+    rbd_push_aligned(mut d, d.w, rbd_input(mw), est)
+    d.local_hist.push(local)
+    step_tick(mut d.w, rbd_input(mw))
+    d.tick = t + 1u64
+    let bad = rbd_check(d)
+    if bad.is_none() {
+        return RbOutcome { tick: t, rolled: false, from_tick: 0u64, resimmed: 0u64 }
+    }
+    let b = bad.unwrap_or(0u64)
+    let n = rbd_heal(mut d, b)
+    return RbOutcome { tick: t, rolled: true, from_tick: b, resimmed: n }
+}
+
+/// Read-only accessors for consumers and tests.
+pub fn rbd_world(d: RbDriver) -> World {
+    return d.w
+}
+
+pub fn rbd_tick(d: RbDriver) -> u64 {
+    return d.tick
+}
+
+/// The estimate applied at an absolute tick, or None outside the window.
+pub fn rbd_applied(d: RbDriver, tick: u64) -> Option<u64> {
+    let base = d.ring.base_tick
+    if tick < base || tick >= d.tick { return .None }
+    return .Some(d.applied[tick - base])
+}

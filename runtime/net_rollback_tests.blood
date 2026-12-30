@@ -1,0 +1,194 @@
+namespace niubee.runtime
+
+// Rollback prediction protocol tests (campaign-4 round 47): the driver detects
+// corrections against applied estimates and heals them bit-exactly to an
+// independently stepped reference under the same protocol predictions, the policy
+// fns compose over the frozen codec, and every out-of-contract input refuses.
+
+fn nrb_world() -> World {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let _e = spawn_enemy(mut w, 300.0f32, 240.0f32, 250.0f32, 350.0f32, 70.0f32)
+    return w
+}
+
+fn nrb_right() -> Input {
+    return Input { left: false, right: true, jump: false }
+}
+
+// rbd_new only refuses contract violations, so a valid-argument driver always
+// exists; the fallback keeps the Option unwrapping honest without nesting chains.
+fn nrb_drv(w: World, delay: u64, policy: u64) -> RbDriver {
+    let o = rbd_new(w, delay, policy)
+    if o.is_none() {
+        return RbDriver {
+            ring: rb_new(),
+            w,
+            tick: 0u64,
+            delay,
+            policy,
+            remote: Vec.new<u64>(),
+            local_hist: Vec.new<Input>(),
+            applied: Vec.new<u64>(),
+            arr_ticks: Vec.new<u64>(),
+            arr_words: Vec.new<u64>(),
+        }
+    }
+    return o.unwrap_or(RbDriver {
+        ring: rb_new(),
+        w,
+        tick: 0u64,
+        delay,
+        policy,
+        remote: Vec.new<u64>(),
+        local_hist: Vec.new<Input>(),
+        applied: Vec.new<u64>(),
+        arr_ticks: Vec.new<u64>(),
+        arr_words: Vec.new<u64>(),
+    })
+}
+
+test "net rollback: driver construction and arrival refusals" {
+    let w = nrb_world()
+    // Delay at or past the ring window refuses; just inside it is accepted.
+    assert rbd_new(w.clone(), RB_MAX_FRAMES, RB_POLICY_IDLE).is_none()
+    assert rbd_new(w.clone(), RB_MAX_FRAMES - 1u64, RB_POLICY_IDLE).is_some()
+    // Unknown policies refuse.
+    assert rbd_new(w.clone(), 0u64, 2u64).is_none()
+    assert rbd_new(w.clone(), 0u64, RB_POLICY_HOLD).is_some()
+    // Ticks past the word-table capacity refuse.
+    let d = nrb_drv(w, 1u64, RB_POLICY_IDLE)
+    assert rbd_arrive(mut d, RB_DRV_MAX_WORDS, 2u64).is_none()
+    assert rbd_arrive(mut d, RB_DRV_MAX_WORDS - 1u64, 2u64).is_some()
+    // Fresh driver: nothing checked, nothing applied outside the empty window.
+    let d2 = nrb_drv(nrb_world(), 0u64, RB_POLICY_IDLE)
+    assert rbd_check(d2).is_none()
+    assert rbd_applied(d2, 0u64).is_none()
+    assert rbd_tick(d2) == 0u64
+}
+
+test "net rollback: policy fns and merge compose over the frozen codec" {
+    // Idle estimate decodes to all-false lanes.
+    let idle = rbp_idle()
+    assert !idle.left && !idle.right && !idle.jump && !idle.jump_held
+    // Hold with nothing to hold is idle; hold with a word decodes it.
+    assert !rbp_hold(.None).left && !rbp_hold(.None).right
+    let held = rbp_hold(.Some(2u64))
+    assert held.right && !held.left
+    // Word/input round-trip.
+    let inp = Input { left: true, right: false, jump: true, jump_held: false }
+    let back = rbd_input(rbd_word(inp))
+    assert back.left && back.jump && !back.right && !back.jump_held
+    // OR-merge lights either peer's bits; merging idle is identity.
+    let mi = rbd_input(rbd_merge(rbd_word(Input { left: true, right: false, jump: false }), rbd_word(nrb_right())))
+    assert mi.left && mi.right
+    assert rbd_merge(0u64, 2u64) == 2u64
+    // The pending sentinel never collides with a wire word (codec uses bits 0-3).
+    assert RB_WORD_PENDING > 15u64
+}
+
+test "net rollback: late correction is detected at the earliest mismatched tick" {
+    let d = nrb_drv(nrb_world(), 1u64, RB_POLICY_IDLE)
+    // Step three idle ticks with no arrivals: estimates are all zero.
+    let s0 = rbd_step(mut d, rbp_idle())
+    let s1 = rbd_step(mut d, rbp_idle())
+    let s2 = rbd_step(mut d, rbp_idle())
+    assert !s0.rolled && !s1.rolled && !s2.rolled
+    assert rbd_check(d).is_none()
+    // A real RIGHT word for tick 1 disagrees with the applied idle estimate.
+    let p1 = rbd_arrive(mut d, 1u64, 2u64).unwrap_or(0u64)
+    assert p1 == RB_WORD_PENDING
+    let bad = rbd_check(d)
+    assert bad.is_some() && bad.unwrap_or(99u64) == 1u64
+    // Applied table reports what was predicted at tick 1.
+    let ap = rbd_applied(d, 1u64)
+    assert ap.is_some() && ap.unwrap_or(99u64) == 0u64
+    // Equal repeat is idempotent in effect and returns the prior word.
+    let p2 = rbd_arrive(mut d, 1u64, 2u64).unwrap_or(0u64)
+    assert p2 == 2u64
+    assert rbd_check(d).is_some() && rbd_check(d).unwrap_or(99u64) == 1u64
+    // Outside the window: applied refuses past the live tick.
+    assert rbd_applied(d, 99u64).is_none()
+}
+
+test "net rollback: heal reproduces the corrected history bit-exactly" {
+    // Reference: independent world stepped with the TRUE merged history. The
+    // tick-5 true lane equals the hold-last prediction (word 4 was the last
+    // delivered), which is what the protocol converges to under loss.
+    let ref_w = nrb_world()
+    let locals = [rbp_idle(), rbp_idle(), nrb_right(), rbp_idle(), rbp_idle(), rbp_idle()]
+    let trues = [0u64, 2u64, 2u64, 0u64, 4u64, 4u64]
+    let i = 0u64
+    while i < 6u64 {
+        let m = rbd_merge(rbd_word(locals[i].clone()), trues[i])
+        step_tick(mut ref_w, rbd_input(m))
+        i = i + 1u64
+    }
+    // Driver: hold policy, true words delivered one tick late (delay-1 channel).
+    let d = nrb_drv(nrb_world(), 1u64, RB_POLICY_HOLD)
+    let rolls = 0u64
+    let k = 0u64
+    while k < 5u64 {
+        let out = rbd_step(mut d, locals[k].clone())
+        if out.rolled { rolls = rolls + 1u64 }
+        let _p = rbd_arrive(mut d, k, trues[k])
+        k = k + 1u64
+    }
+    // Lossy delivery must actually fire the rollback path at least once.
+    assert rolls > 0u64
+    // The sixth tick steps with the last delivered word as its hold estimate.
+    let _out2 = rbd_step(mut d, rbp_idle())
+    let _p5 = rbd_arrive(mut d, 5u64, 4u64)
+    assert rb_same(rbd_world(d), ref_w)
+    // Converged steady state: nothing left to detect.
+    assert rbd_check(d).is_none()
+    assert rbd_tick(d) == 6u64
+}
+
+test "net rollback: hold-last steers ahead, idle converges after learning" {
+    // Phase 1: hold-last folds an already-delivered remote word into the
+    // prediction, so the player moves before any correction exists; the idle
+    // driver, seeing no correction yet, stays put.
+    let h = nrb_drv(nrb_world(), 1u64, RB_POLICY_HOLD)
+    let ii = nrb_drv(nrb_world(), 1u64, RB_POLICY_IDLE)
+    let _p = rbd_arrive(mut h, 0u64, 2u64)
+    let _a = rbd_step(mut h, rbp_idle())
+    let _b = rbd_step(mut ii, rbp_idle())
+    let wh = rbd_world(h)
+    let wi = rbd_world(ii)
+    assert wh.player.x > 150.0f32
+    assert wi.player.x == 150.0f32
+    // Phase 2: the idle driver learns the word late; its next step detects the
+    // mismatch and heals - idle prediction is not blindness, it is a slower
+    // estimate that reconciliation corrects.
+    let _q = rbd_arrive(mut ii, 0u64, 2u64)
+    let _c = rbd_step(mut ii, rbp_idle())
+    let wi2 = rbd_world(ii)
+    assert wi2.player.x > wi.player.x
+    assert rbd_check(ii).is_none()
+}
+
+fn nrb_loss_run() -> (World, u64) {
+    // Lossy schedule: tick 1's word skips its delivery slot and arrives two
+    // ticks late - a correction the driver must detect and heal.
+    let d = nrb_drv(nrb_world(), 1u64, RB_POLICY_HOLD)
+    let locals = [rbp_idle(), nrb_right(), rbp_idle(), rbp_idle(), nrb_right()]
+    let k = 0u64
+    while k < 5u64 {
+        let _out = rbd_step(mut d, locals[k].clone())
+        if k == 0u64 { let _p = rbd_arrive(mut d, 0u64, 0u64) }
+        if k == 2u64 { let _p = rbd_arrive(mut d, 1u64, 2u64) }
+        if k == 3u64 { let _p = rbd_arrive(mut d, 3u64, 4u64) }
+        if k == 4u64 { let _p = rbd_arrive(mut d, 4u64, 0u64) }
+        k = k + 1u64
+    }
+    return (rbd_world(d), rbd_tick(d))
+}
+
+test "net rollback: double-run identity over a lossy script" {
+    let (wa, ta) = nrb_loss_run()
+    let (wb, tb) = nrb_loss_run()
+    assert ta == tb
+    assert rb_same(wa, wb)
+}
