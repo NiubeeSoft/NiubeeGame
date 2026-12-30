@@ -806,3 +806,53 @@ pub fn seg_dist_point2(sx: f32, sy: f32, ex: f32, ey: f32, px: f32, py: f32) -> 
     let ay = py - qy
     return std.f32.sqrt(ax * ax + ay * ay)
 }
+
+/// Remove a dynamic body by stable id (campaign-4 round 49): closes the named
+/// "body/static REMOVAL primitives" gap from the fresh gap audit. Rebuilds past
+/// the match (the Vec has no order-preserving remove that keeps failing-signature
+/// callers out), so indices shift - which is why the contact memory (ov_prev and
+/// both event sets, packed as INDEX pair keys) is cleared with the removal: the
+/// next poll re-establishes contacts conservatively instead of diffing against
+/// stale indices. Joints referencing the removed id skip at apply time by the
+/// existing unknown-id rule, so no joint bookkeeping is needed here. Returns
+/// false when the id is absent (idempotent callers get a loud no-op signal).
+pub fn phy_remove_body(mut w: PhyWorld, id: u64) -> bool {
+    let i = 0u64
+    while i < w.bodies.len() {
+        if w.bodies[i].id == id {
+            let nb = Vec.new<PhyBody>()
+            let k = 0u64
+            while k < w.bodies.len() {
+                if k != i { nb.push(w.bodies[k]) }
+                k = k + 1u64
+            }
+            w.bodies = nb
+            w.ov_prev = Vec.new<u64>()
+            w.ev_entered = Vec.new<u64>()
+            w.ev_exited = Vec.new<u64>()
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Remove a static collider by index (campaign-4 round 49): the static half of
+/// the removal gap (the audit named it cb_remove_static; statics live on the
+/// PhyWorld shared by every consumer, so the primitive sits beside the body one).
+/// Same index-shift contract as phy_remove_body: contact memory clears with the
+/// removal and the next poll re-establishes contacts. Bounds-refusing.
+pub fn phy_remove_static(mut w: PhyWorld, index: u64) -> bool {
+    if index >= w.statics.len() { return false }
+    let nb = Vec.new<AABB3>()
+    let k = 0u64
+    while k < w.statics.len() {
+        if k != index { nb.push(w.statics[k]) }
+        k = k + 1u64
+    }
+    w.statics = nb
+    w.ov_prev = Vec.new<u64>()
+    w.ev_entered = Vec.new<u64>()
+    w.ev_exited = Vec.new<u64>()
+    return true
+}

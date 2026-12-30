@@ -1,0 +1,112 @@
+namespace niubee.runtime
+
+// Physics removal primitive tests (campaign-4 round 49): body and static removal
+// close the named gap from the fresh gap audit with an honest contract - ids are
+// stable, indices shift, so contact memory clears with the removal and the next
+// poll re-establishes contacts; joints skip removed ids by the existing
+// unknown-id rule; survivors behave exactly as if the removed body never existed.
+
+fn pr_world() -> PhyWorld {
+    let w = phy_world_new()
+    assert phy_add_static(mut w, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    assert phy_add_body(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    assert phy_add_body(mut w, 2u64, v3(0.2f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    return w
+}
+
+test "physics remove: body removal by id with loud no-op signal" {
+    let w = pr_world()
+    // Unknown id refuses; known id removes.
+    assert !phy_remove_body(mut w, 99u64)
+    assert phy_remove_body(mut w, 1u64)
+    assert w.bodies.len() == 1u64
+    assert w.bodies[0].id == 2u64
+    // Idempotent callers get a loud false, not a panic or a silent true.
+    assert !phy_remove_body(mut w, 1u64)
+    assert w.bodies.len() == 1u64
+}
+
+test "physics remove: contact memory clears with the removal" {
+    let w = pr_world()
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Overlapping bodies produce overlap keys on the first poll.
+    phy_poll_events(mut w)
+    assert w.ov_prev.len() > 0u64
+    // Removal invalidates index-packed keys: all contact memory clears.
+    assert phy_remove_body(mut w, 2u64)
+    assert w.ov_prev.len() == 0u64
+    assert w.ev_entered.len() == 0u64
+    assert w.ev_exited.len() == 0u64
+    // A single survivor body cannot overlap anything: the re-poll stays empty
+    // rather than diffing against stale index keys.
+    phy_step(mut w, dt, g)
+    let _n = phy_poll_events(mut w)
+    assert w.ov_prev.len() == 0u64
+    assert w.ev_entered.len() == 0u64 && w.ev_exited.len() == 0u64
+}
+
+test "physics remove: survivor matches a world that never had the twin" {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Driver: two bodies, joint between them, then remove the twin.
+    let wd = pr_world()
+    let js = pj_new()
+    let _j = pj_add(mut js, PhyJoint { kind: PJ_DISTANCE, a: 1u64, b: 2u64, rest_length: 2.0f32, stiffness: 1.0f32, hinge_axis: v3(0.0f32, 1.0f32, 0.0f32), hinge_limit: 0.0f32 })
+    assert phy_remove_body(mut wd, 2u64)
+    // A joint pointing at the removed id skips: applied count stays zero and the
+    // world is untouched by the apply pass.
+    let before = wd.bodies[0].pos.y
+    let applied = pj_apply(mut wd, js)
+    assert applied == 0u64
+    assert wd.bodies[0].pos.y == before
+    // Reference: a world built with only the survivor, stepped identically.
+    let wr = phy_world_new()
+    assert phy_add_static(mut wr, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    assert phy_add_body(mut wr, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, false)
+    let k = 0u64
+    while k < 120u64 {
+        phy_step(mut wd, dt, g)
+        phy_step(mut wr, dt, g)
+        k = k + 1u64
+    }
+    assert wd.bodies.len() == 1u64 && wr.bodies.len() == 1u64
+    assert phy_close(wd.bodies[0].pos.y, wr.bodies[0].pos.y, 1.0e-6)
+    assert phy_close(wd.bodies[0].pos.x, wr.bodies[0].pos.x, 1.0e-6)
+    assert phy_close(wd.bodies[0].vel.y, wr.bodies[0].vel.y, 1.0e-6)
+    assert wd.bodies[0].grounded == wr.bodies[0].grounded
+}
+
+test "physics remove: static removal bounds-refuses and clears memory" {
+    let w = pr_world()
+    phy_poll_events(mut w)
+    // Out-of-bounds index refuses without touching anything.
+    assert !phy_remove_static(mut w, 5u64)
+    assert w.statics.len() == 1u64
+    assert phy_remove_static(mut w, 0u64)
+    assert w.statics.len() == 0u64
+    assert w.ov_prev.len() == 0u64
+    assert w.ev_entered.len() == 0u64 && w.ev_exited.len() == 0u64
+}
+
+fn pr_run() -> (u64, f32, f32) {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let w = pr_world()
+    phy_poll_events(mut w)
+    assert phy_remove_body(mut w, 2u64)
+    let k = 0u64
+    while k < 60u64 {
+        phy_step(mut w, dt, g)
+        k = k + 1u64
+    }
+    return (w.bodies.len(), w.bodies[0].pos.y, w.bodies[0].pos.x)
+}
+
+test "physics remove: double-run identity over a removal scenario" {
+    let (na, ya, xa) = pr_run()
+    let (nb, yb, xb) = pr_run()
+    assert na == nb
+    assert phy_close(ya, yb, 1.0e-6)
+    assert phy_close(xa, xb, 1.0e-6)
+}
