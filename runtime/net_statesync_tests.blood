@@ -1,0 +1,198 @@
+namespace niubee.runtime
+
+// State-sync kernel tests (campaign-4 round 52): the interpolation buffer
+// refuses malformed and stale ingests, evicts forward at capacity, blends brackets
+// exactly at hits and mid-way between them, dead-reckons past the newest snapshot
+// into a capped hold, and heals by snap-to-authority - all without touching the
+// simulation loop (the blended worlds are presentation-side reconstructions).
+
+fn sss_fx_world() -> World {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let _e = spawn_enemy(mut w, 300.0f32, 240.0f32, 250.0f32, 350.0f32, 70.0f32)
+    // A few steps so the enemy patrols with real velocity lanes for dead-reckoning.
+    let k = 0u64
+    while k < 10u64 {
+        step_tick(mut w, rbp_idle())
+        k = k + 1u64
+    }
+    return w
+}
+
+fn sss_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    let ad = if d < 0.0f32 { -d } else { d }
+    return ad <= e
+}
+
+test "net statesync: construction and ingest refusals" {
+    let w = sss_fx_world()
+    w.tick = 0u64
+    // Zero interval and an over-deep delay window refuse.
+    assert sss_new(w.clone(), 0u64, 0u64).is_none()
+    assert sss_new(w.clone(), 5u64, SS_BUF_MAX * 5u64).is_none()
+    assert sss_new(w.clone(), 5u64, 10u64).is_some()
+    let c = sss_make(w, 5u64, 5u64)
+    // Stale and duplicate ticks refuse.
+    assert sss_arrive(mut c, 0u64, world_state_vec(sss_fx_world())).is_none()
+    assert sss_arrive(mut c, 5u64, world_state_vec(sss_fx_world())).is_some()
+    assert sss_arrive(mut c, 5u64, world_state_vec(sss_fx_world())).is_none()
+    // Malformed vectors refuse (strict matrix passthrough).
+    let short = Vec.new<u64>()
+    assert sss_arrive(mut c, 10u64, short).is_none()
+    // An ent_n shrink is the authority-reset signal and refuses.
+    let shrunken = world_state_vec(sss_fx_world())
+    shrunken[13] = 0u64
+    assert sss_arrive(mut c, 15u64, shrunken).is_none()
+    assert sss_buf_len(c) == 2u64
+}
+
+test "net statesync: record cadence and forward eviction" {
+    let w = sss_fx_world()
+    w.tick = 0u64
+    let c0 = sss_make(w.clone(), 5u64, 5u64)
+    assert sss_buf_len(c0) == 1u64
+    // Off-beat ticks refuse; on-beat ticks record.
+    let off = w.clone()
+    off.tick = 3u64
+    let cc = c0
+    assert !sss_record(mut cc, off)
+    let on = w.clone()
+    on.tick = 5u64
+    assert sss_record(mut cc, on)
+    // Push past capacity: the window evicts forward and keeps its bound.
+    let t = 10u64
+    while t <= SS_BUF_MAX * 5u64 + 5u64 {
+        let ww = w.clone()
+        ww.tick = t
+        assert sss_record(mut cc, ww)
+        t = t + 5u64
+    }
+    assert sss_buf_len(cc) == SS_BUF_MAX
+    assert sss_latest(cc) == SS_BUF_MAX * 5u64 + 5u64
+}
+
+test "net statesync: exact bracket hit rebuilds bit-identically" {
+    let w = sss_fx_world()
+    w.tick = 0u64
+    let c = sss_make(w.clone(), 5u64, 0u64)
+    let w5 = w.clone()
+    w5.tick = 5u64
+    let vec5 = world_state_vec(w5)
+    assert sss_arrive(mut c, 5u64, vec5.clone()).is_some()
+    let rendered = sss_render(c, 5u64)
+    if rendered.is_none() { assert false }
+    let rw = rendered.unwrap_or((new_world(), 0u64)).0
+    let expect = world_from_state_vec(vec5)
+    if expect.is_none() { assert false }
+    let ew = expect.unwrap_or(new_world())
+    assert world_fingerprint(rw) == world_fingerprint(ew)
+    // The window lookup agrees verbatim.
+    let at = sss_world_at(c, 5u64)
+    if at.is_none() { assert false }
+    assert world_fingerprint(at.unwrap_or(new_world())) == world_fingerprint(ew)
+}
+
+test "net statesync: midpoint blends position lanes between brackets" {
+    let wa = sss_fx_world()
+    wa.tick = 0u64
+    wa.player.x = 100.0f32
+    let wb = sss_fx_world()
+    wb.tick = 10u64
+    wb.player.x = 200.0f32
+    let c = sss_make(wa.clone(), 5u64, 0u64)
+    assert sss_arrive(mut c, 10u64, world_state_vec(wb)).is_some()
+    let rendered = sss_render(c, 5u64)
+    if rendered.is_none() { assert false }
+    let rw = rendered.unwrap_or((new_world(), 0u64)).0
+    assert sss_close(rw.player.x, 150.0f32, 1.0e-3)
+    // Non-position lanes take the newer side: the tick tracks the target.
+    assert rw.tick == 5u64
+}
+
+test "net statesync: dead reckoning extrapolates then holds at the cap" {
+    let w = sss_fx_world()
+    w.tick = 0u64
+    w.player.vx = 60.0f32
+    w.player.vy = 0.0f32
+    let c = sss_make(w.clone(), 5u64, 0u64)
+    let x0 = w.player.x
+    // Past the newest snapshot with no newer arrival: linear extrapolation.
+    let r10 = sss_render(c, 10u64)
+    if r10.is_none() { assert false }
+    let w10 = r10.unwrap_or((new_world(), 0u64)).0
+    assert sss_close(w10.player.x, x0 + 60.0f32 * 10.0f32 * TICK_DT, 1.0e-3)
+    assert sss_close(w10.player.y, w.player.y, 1.0e-3)
+    // Past the cap the client holds at the capped position instead of drifting.
+    let r99 = sss_render(c, 99u64)
+    if r99.is_none() { assert false }
+    let w99 = r99.unwrap_or((new_world(), 0u64)).0
+    assert sss_close(w99.player.x, x0 + 60.0f32 * SS_EXTRAP_MAX.to_f32() * TICK_DT, 1.0e-3)
+}
+
+test "net statesync: snap-to-authority heals and refuses malformed vecs" {
+    let w = sss_fx_world()
+    w.tick = 0u64
+    let c = sss_make(w.clone(), 5u64, 0u64)
+    // Diverge the buffer with a shifted world, then heal to authority.
+    let auth = sss_fx_world()
+    auth.tick = 20u64
+    auth.player.x = 42.0f32
+    let bad = sss_fx_world()
+    bad.tick = 10u64
+    bad.player.x = 999.0f32
+    assert sss_arrive(mut c, 10u64, world_state_vec(bad)).is_some()
+    let pre_len = sss_buf_len(c)
+    // Malformed refuses with zero buffer change.
+    let short = world_state_vec(auth)
+    short.clear()
+    short.push(1u64)
+    assert !sss_snap_authority(mut c, short)
+    assert sss_buf_len(c) == pre_len
+    // Authority adoption clears the window and reseeds.
+    assert sss_snap_authority(mut c, world_state_vec(auth))
+    assert sss_buf_len(c) == 1u64
+    assert sss_latest(c) == 20u64
+    let rendered = sss_render(c, 20u64)
+    if rendered.is_none() { assert false }
+    let rw = rendered.unwrap_or((new_world(), 0u64)).0
+    let expect = world_from_state_vec(world_state_vec(auth))
+    if expect.is_none() { assert false }
+    assert world_fingerprint(rw) == world_fingerprint(expect.unwrap_or(new_world()))
+}
+
+fn sss_run() -> u64 {
+    let w = sss_fx_world()
+    w.tick = 0u64
+    let c = sss_make(w.clone(), 5u64, 5u64)
+    // Lossy schedule: skip tick 5's snapshot, deliver it late at 15.
+    let acc = 0u64
+    let t = 0u64
+    while t <= 25u64 {
+        if t % 5u64 == 0u64 && t != 5u64 {
+            let ww = w.clone()
+            ww.tick = t
+            let vec = world_state_vec(ww)
+            if sss_arrive(mut c, t, vec.clone()).is_some() {
+                let r = sss_render(c, t + 5u64)
+                if r.is_some() {
+                    let rw = r.unwrap_or((new_world(), 0u64)).0
+                    acc = acc + world_fingerprint(rw) % 1000003u64
+                }
+            }
+            if t == 15u64 {
+                let late = w.clone()
+                late.tick = 5u64
+                // Late delivery refuses as stale - the protocol's loud refusal.
+                assert sss_arrive(mut c, 5u64, world_state_vec(late)).is_none()
+            }
+        }
+        t = t + 1u64
+    }
+    return acc
+}
+
+test "net statesync: double-run identity over a lossy ingest script" {
+    assert sss_run() == sss_run()
+}

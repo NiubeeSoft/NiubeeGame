@@ -1,0 +1,263 @@
+namespace niubee.runtime
+
+// State-sync / interpolation kernel (campaign-4 round 52, arc closing the third
+// named netcode paradigm beside lockstep frame-sync and rollback prediction).
+// The client is a BUFFER-AND-BOOKKEEPING machine, not a history-replay machine:
+// it ingests authoritative state snapshots over the existing world_state_vec
+// lanes (no new wire format), keeps a bounded interpolation window, and renders
+// remote state by blending two snapshots or dead-reckoning past the newest one.
+// Interpolation lives entirely OUTSIDE the simulation loop - the engine's own
+// render_lerp and web-side niubee_render_interp precedents prove presentation
+// blending never touches step_tick - so the simulation contract (seed + history
+// => state) stays untouched and this kernel composes over already-gated
+// primitives (world_state_vec / world_from_state_vec strictness / fingerprint).
+//
+// Paradigm note: state-sync reconciles by SNAP-TO-AUTHORITY, not rollback-style
+// healing - the client never predicts remote state, so there is no estimate vs
+// truth mismatch to reconcile; a correction clears the buffer and adopts the
+// snapshot. Entity identity is index-keyed (despawn keeps slots, no slot-recycle
+// API exists, so ent_n grows monotonically within a session); an ent_n SHRINK is
+// the authority-reset signal and refuses at arrival, sending the caller to
+// sss_snap_authority. Snapshot payloads carry the milli-quantized vec lanes as-is:
+// animation phase (anim_st) and the carried flag are NOT in the vec layout and
+// stay presentation-layer concerns - adding lanes would invalidate every probe
+// batch prediction, which the house forbids.
+
+/// Default server snapshot cadence in ticks (interpolation needs denser brackets
+/// than the lockstep beat's 10).
+pub const SS_SNAP_INTERVAL: u64 = 5u64
+
+/// Interpolation window capacity in snapshots - forward-evicting like the
+/// rollback ring, because moving forward IS the point of an interpolation
+/// window (the NetBeat refuse-on-saturation semantics do not apply here).
+pub const SS_BUF_MAX: u64 = 16u64
+
+/// Dead-reckoning cap in ticks (~0.5s at 60Hz): past it the client HOLDs instead
+/// of extrapolating further into unknown territory.
+pub const SS_EXTRAP_MAX: u64 = 30u64
+
+/// Render modes reported through sss_mode: blend between two snapshots,
+/// extrapolate past the newest, or hold at the extrapolation cap.
+pub const SS_MODE_INTERP: u64 = 0u64
+pub const SS_MODE_EXTRAP: u64 = 1u64
+pub const SS_MODE_HOLD: u64 = 2u64
+
+/// One authoritative snapshot: the tick it describes plus its state-vector lanes.
+/// The tick duplicates lane 11 but keeps the record self-describing for bracket
+/// location without re-validating every read.
+pub struct SsSnapshot {
+    pub tick: u64
+    pub vec: Vec<u64>
+}
+
+/// The state-sync client: interpolation buffer plus bookkeeping.
+pub struct SsClient {
+    buf: Vec<SsSnapshot>,
+    last_tick: u64,
+    interval: u64,
+    delay_ticks: u64,
+    extrap_max: u64,
+}
+
+/// Validating constructor: refuses a zero interval and a delay that would need a
+/// window deeper than the buffer (checked by division to keep the arithmetic free
+/// of multiplication overflow). Seeds the buffer with the current world.
+pub fn sss_new(w: World, interval: u64, delay_ticks: u64) -> Option<SsClient> {
+    if interval == 0u64 { return .None }
+    if delay_ticks / interval >= SS_BUF_MAX { return .None }
+    let c = SsClient {
+        buf: Vec.new<SsSnapshot>(),
+        last_tick: w.tick,
+        interval,
+        delay_ticks,
+        extrap_max: SS_EXTRAP_MAX,
+    }
+    // Seed the window with the current world regardless of cadence: the client
+    // starts from whatever the server sent first, not from a beat boundary.
+    c.buf.push(SsSnapshot { tick: w.tick, vec: world_state_vec(w) })
+    return .Some(c)
+}
+
+/// Contract-valid twin for consumers that have checked their inputs (demos,
+/// probes, tests): identical body to sss_new's accepted path.
+pub fn sss_make(w: World, interval: u64, delay_ticks: u64) -> SsClient {
+    let c = SsClient {
+        buf: Vec.new<SsSnapshot>(),
+        last_tick: w.tick,
+        interval,
+        delay_ticks,
+        extrap_max: SS_EXTRAP_MAX,
+    }
+    c.buf.push(SsSnapshot { tick: w.tick, vec: world_state_vec(w) })
+    return c
+}
+
+/// Server side: record the world when its tick lands on the snapshot cadence.
+/// Off-beat and stale (tick at or behind the newest recorded) refuse; past
+/// capacity the oldest snapshot evicts forward so the window moves with time.
+pub fn sss_record(mut c: SsClient, w: World) -> bool {
+    if w.tick % c.interval != 0u64 { return false }
+    if w.tick <= c.last_tick && c.buf.len() > 0u64 { return false }
+    if c.buf.len() >= SS_BUF_MAX {
+        let nb = Vec.new<SsSnapshot>()
+        let k = 1u64
+        while k < c.buf.len() {
+            nb.push(c.buf[k].clone())
+            k = k + 1u64
+        }
+        c.buf = nb
+    }
+    c.buf.push(SsSnapshot { tick: w.tick, vec: world_state_vec(w) })
+    c.last_tick = w.tick
+    return true
+}
+
+/// Client ingestion: the vec passes world_from_state_vec's strict matrix
+/// (malformed refuses), stale and duplicate ticks refuse, and an ent_n shrink
+/// refuses as the authority-reset signal - the caller then goes to
+/// sss_snap_authority. Returns the accepted tick.
+pub fn sss_arrive(mut c: SsClient, tick: u64, vec: Vec<u64>) -> Option<u64> {
+    let probe = world_from_state_vec(vec.clone())
+    if probe.is_none() { return .None }
+    if tick <= c.last_tick { return .None }
+    if c.buf.len() > 0u64 {
+        let prev = c.buf[c.buf.len() - 1u64]
+        if vec[13] < prev.vec[13] { return .None }
+    }
+    if c.buf.len() >= SS_BUF_MAX {
+        let nb = Vec.new<SsSnapshot>()
+        let k = 1u64
+        while k < c.buf.len() {
+            nb.push(c.buf[k].clone())
+            k = k + 1u64
+        }
+        c.buf = nb
+    }
+    c.buf.push(SsSnapshot { tick, vec: vec.clone() })
+    c.last_tick = tick
+    return .Some(tick)
+}
+
+/// Rebuild a world from a snapshot vec, tolerating nothing: the strict matrix is
+/// the single source of validation for every ingest path.
+fn sss_rebuild(vec: Vec<u64>) -> Option<World> {
+    return world_from_state_vec(vec)
+}
+
+/// Blend two rebuilt worlds' position lanes by alpha (the web renderer's lane
+/// set: player x/y, platform x/y, entity x/y); every other lane takes the newer
+/// snapshot wholesale.
+fn sss_blend(mut wa: World, wb: World, alpha: f32) -> World {
+    wa.player.x = wa.player.x + (wb.player.x - wa.player.x) * alpha
+    wa.player.y = wa.player.y + (wb.player.y - wa.player.y) * alpha
+    let j = 0u64
+    while j < wb.plat_n {
+        if j < wa.plat_n {
+            wa.plats[j].x = wa.plats[j].x + (wb.plats[j].x - wa.plats[j].x) * alpha
+            wa.plats[j].y = wa.plats[j].y + (wb.plats[j].y - wa.plats[j].y) * alpha
+        }
+        j = j + 1u64
+    }
+    let e = 0u64
+    while e < wb.ent_n {
+        if e < wa.ent_n {
+            wa.ents[e].x = wa.ents[e].x + (wb.ents[e].x - wa.ents[e].x) * alpha
+            wa.ents[e].y = wa.ents[e].y + (wb.ents[e].y - wa.ents[e].y) * alpha
+        }
+        e = e + 1u64
+    }
+    return wa
+}
+
+/// Core render: target tick = now - delay. Past the newest snapshot the client
+/// dead-reckons with the velocity lanes, capped into HOLD; below the buffer's
+/// oldest snapshot there is nothing to blend and the call refuses; otherwise the
+/// bracket is located and blended (exact hits rebuild directly, bit-identical).
+pub fn sss_render(c: SsClient, now_tick: u64) -> Option<(World, u64)> {
+    if now_tick < c.delay_ticks { return .None }
+    let target = now_tick - c.delay_ticks
+    if c.buf.len() == 0u64 { return .None }
+    let newest = c.buf[c.buf.len() - 1u64]
+    if target >= newest.tick {
+        let base = sss_rebuild(newest.vec.clone())
+        if base.is_none() { return .None }
+        let w = base.unwrap_or(new_world())
+        let k = target - newest.tick
+        let kk = if k > c.extrap_max { c.extrap_max } else { k }
+        let kf = kk.to_f32() * TICK_DT
+        w.player.x = w.player.x + w.player.vx * kf
+        w.player.y = w.player.y + w.player.vy * kf
+        let e = 0u64
+        while e < w.ent_n {
+            w.ents[e].x = w.ents[e].x + w.ents[e].vx * kf
+            w.ents[e].y = w.ents[e].y + w.ents[e].vy * kf
+            e = e + 1u64
+        }
+        w.tick = target
+        let mode = if k >= c.extrap_max { SS_MODE_HOLD } else { SS_MODE_EXTRAP }
+        return .Some((w, mode))
+    }
+    let oldest = c.buf[0]
+    if target < oldest.tick { return .None }
+    // Locate the bracket [a, b) containing target.
+    let i = 0u64
+    while i + 1u64 < c.buf.len() {
+        let a = c.buf[i]
+        let b = c.buf[i + 1u64]
+        if a.tick <= target && target < b.tick {
+            if target == a.tick {
+                let w = sss_rebuild(a.vec.clone())
+                if w.is_none() { return .None }
+                return .Some((w.unwrap_or(new_world()), SS_MODE_INTERP))
+            }
+            let wa = sss_rebuild(a.vec.clone())
+            let wb = sss_rebuild(b.vec.clone())
+            if wa.is_none() || wb.is_none() { return .None }
+            let span = (b.tick - a.tick).to_f32()
+            let alpha = (target - a.tick).to_f32() / span
+            let w_a = wa.unwrap_or(new_world())
+            let w_b = wb.unwrap_or(new_world())
+            let mixed = sss_blend(mut w_a, w_b, alpha)
+            mixed.tick = target
+            return .Some((mixed, SS_MODE_INTERP))
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Snap-to-authority heal: adopt an authoritative vec as the only snapshot.
+/// Malformed vectors refuse with zero buffer change (the ls_inject precedent);
+/// acceptance clears the window and reseeds, so the next render is the authority.
+pub fn sss_snap_authority(mut c: SsClient, vec: Vec<u64>) -> bool {
+    let probe = world_from_state_vec(vec.clone())
+    if probe.is_none() { return false }
+    let vtick = vec[11]
+    let nb = Vec.new<SsSnapshot>()
+    nb.push(SsSnapshot { tick: vtick, vec: vec.clone() })
+    c.buf = nb
+    c.last_tick = vtick
+    return true
+}
+
+/// Read-only accessors for consumers and tests.
+pub fn sss_latest(c: SsClient) -> u64 {
+    return c.last_tick
+}
+
+pub fn sss_buf_len(c: SsClient) -> u64 {
+    return c.buf.len()
+}
+
+/// Exact-window lookup (the rb_state_at precedent): Some only for a tick the
+/// buffer still holds verbatim.
+pub fn sss_world_at(c: SsClient, tick: u64) -> Option<World> {
+    let i = 0u64
+    while i < c.buf.len() {
+        if c.buf[i].tick == tick {
+            return sss_rebuild(c.buf[i].vec.clone())
+        }
+        i = i + 1u64
+    }
+    return .None
+}
