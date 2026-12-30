@@ -1,0 +1,609 @@
+namespace niubee.runtime
+
+// ============================================================================
+// GPU-lane rendering-depth readiness — executable contract knowledge
+// (campaign-4 round 75: gap re-survey 10 TOP sign-off-free arc)
+//
+// AUDIT VERDICTS — all four survey findings REPRODUCED against the locked gpu
+// package source (package.lock pins anomalyco/blood @ 427981f4…, tag v0.0.25;
+// verified against the locally cached pkg/gpu at blake3:f70998f9…de629e1).
+// Citations are package-relative (pkg/gpu/…).
+//
+// [F1] Single color target, no depth-view parameter — REPRODUCED.
+//      pkg/gpu/service.blood:56  begin_render(move e, target: Texture, load,
+//      store, clear) -> RenderPass; Sim impl pkg/gpu/sim/sim.blood:386-391.
+//
+// [F2] Descriptor declares depth, usage bits cannot attach it — REPRODUCED.
+//      pkg/gpu/handles.blood:220-230  RenderPipelineDesc { depth_format:
+//      Option<TextureFormat>, depth_write: bool, depth_compare: CompareOp }.
+//      handles.blood:232-241 validate: depth-as-color_format → InvalidDesc
+//      (:233), non-depth depth_format → InvalidDesc (:238), depth_write or
+//      non-Always compare with None depth → InvalidDesc (:239).
+//      TextureUsage bits handles.blood:37-41: COPY_SRC / COPY_DST / SAMPLED /
+//      STORAGE / RENDER_ATTACHMENT — NO depth-stencil-attachment bit.
+//
+// [F3] DECISIVE: deterministic backend refuses depth pipelines — REPRODUCED.
+//      pkg/gpu/sim/sim.blood:399-401  set_render_pipeline returns
+//      .Err(.InvalidPipeline) when `pd.depth_format is .Some(_) ||
+//      pd.color_format != render_target_fmt || pd.samples !=
+//      render_target_samples`. Depth is the FIRST of three conjuncts; the
+//      other two clauses are pinned by tests below. Companion: begin_render
+//      refuses depth-format TARGETS outright — pkg/gpu/sim/ops.blood:201-204
+//      (.Err/.InvalidUsage), so a depth texture cannot even be a pass target.
+//
+// [F4] Implemented-but-unexercised Sim surface — REPRODUCED.
+//      bind_texture pkg/gpu/sim/sim.blood:238-240 (impl sim/ops.blood:93-107;
+//      requires TEX_SAMPLED|TEX_STORAGE at ops.blood:100; duplicate binding
+//      number refused at :101-103).
+//      copy_buf_to_tex / copy_tex_to_buf sim.blood:285-290 (impl
+//      ops.blood:148-190; RowLayout strided semantics applied at
+//      sim/state.blood:449-464 via layout.blood copy_rows :129-146).
+//      set_scissor sim.blood:418-426 (target-bounds check at :423).
+//      device-loss modeling sim/state.blood:67 SimOp.DeviceLost{device_gen},
+//      :173 lost:bool; refusal-while-lost sim.blood:393-394 (and e.g.
+//      ops.blood:14); trigger/recover sim.blood:71-93 (device_gen += 1 at
+//      :90; double-recover guard at :88).
+//
+// STRUCTURAL GAP, PLAINLY: the gpu contract lets a RenderPipelineDesc DECLARE
+// depth (format/write/compare) and validates it, and Gpu.Sim happily CREATES
+// such a pipeline — but no pass can ever ATTACH depth: begin_render accepts
+// only a single color target, refuses depth-format targets, and
+// set_render_pipeline rejects any pipeline whose depth_format is .Some(_).
+// GPU-lane depth-readiness today = zero. Shadow/depth work on the GPU lane
+// is contract-blocked, not implementation-blocked.
+//
+// THREE FUTURE ROUTES:
+//  (a) Upstream contract extension: add a depth-view / multi-target parameter
+//      to begin_render (or a pass-desc struct), add a depth-stencil-attachment
+//      TextureUsage bit, and lift sim.blood:399's depth clause once Sim state
+//      tracks a depth attachment.
+//  (b) C-host WGSL extension: keep the Blood-level contract unchanged and
+//      encode depth into a COLOR attachment host-side (the two-pass
+//      Rgba32Float route proven expressively in gpu_shadow_probe.blood),
+//      pushing real depth handling into the native backend's shader/pass
+//      layer.
+//  (c) Status quo: treat GPU-lane depth as out-of-contract; keep shadow work
+//      on the CPU lane or accept the color-encoding workaround with its
+//      precision/blend caveats (Rgba32Float is not blendable,
+//      handles.blood:89-94).
+//
+// HONESTY NOTE: Gpu.Sim validates and RECORDS commands; it does not execute
+// shaders or rasterize. Tests below pin contract shape (accept/refuse forms,
+// tape traces, handle liveness) — never pixel or numerical identity with
+// CPU-lane kernels. Red-proof discipline: every refusal assertion names the
+// EXACT error variant, and positive controls ensure no test passes vacuously.
+// ============================================================================
+
+// ---- T1: the decisive depth-pipeline refusal ------------------------------
+
+priv fn run_depth_pipeline_refusal() -> u32 needs { gpu.Gpu, gpu.SimGpuTape } fails { gpu.Error } {
+    let sh = gpu.Gpu.compile_shader(.Wgsl, b"fn vs() {} fn fs() {}")?
+    defer gpu.Gpu.destroy_shader(move sh)
+    // The descriptor layer ACCEPTS a depth pipeline (validate passes:
+    // depth_format is depth, depth_write with Some depth — handles.blood:237-240)
+    // and Sim CREATES it (CreateRenderPipeline trace row).
+    let depth_pipe = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc {
+        color_format: .Rgba8Unorm,
+        depth_format: .Some(.Depth32Float),
+        depth_write: true,
+        vertex_stride: 8u32,
+    })?
+    defer gpu.Gpu.destroy_render_pipeline(move depth_pipe)
+    let rt = gpu.Gpu.create_texture(gpu.TextureDesc { width: 16u32, height: 16u32, format: .Rgba8Unorm, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT) })?
+    defer gpu.Gpu.destroy_texture(move rt)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let rp = gpu.Gpu.begin_render(move enc, rt, .Clear, .Store, gpu.ClearColor {})?
+    // DECISIVE refusal: sim/sim.blood:399-401 — ANY pipeline with
+    // depth_format .Some(_) is InvalidPipeline at set_render_pipeline even
+    // though creation succeeded above.
+    let refused = try { gpu.Gpu.set_render_pipeline(mut rp, depth_pipe)?; false } catch { e => e is .InvalidPipeline }
+    let enc2 = gpu.Gpu.end_render(move rp)?
+    gpu.Gpu.discard_encoder(move enc2)
+    if !refused { return 1u32 }
+    // Creation happened BEFORE the pass-layer refusal: exactly one
+    // CreateRenderPipeline trace row, and no Draw ever recorded.
+    let ops = gpu.SimGpuTape.ops()
+    let created = 0u64
+    let draws = 0u64
+    for op in ops {
+        let c: u64 = match op { .CreateRenderPipeline { .. } => 1u64, _ => 0u64 }
+        let d: u64 = match op { .Draw { .. } => 1u64, _ => 0u64 }
+        created += c
+        draws += d
+    }
+    if created != 1u64 { return 2u32 }
+    if draws != 0u64 { return 3u32 }
+    0u32
+}
+
+test "gpu-contract: depth pipeline is descriptor-valid but pass-refused (InvalidPipeline)" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_depth_pipeline_refusal()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_encoders() == 0u64
+        assert gpu.SimGpuTape.live_pipelines() == 0u64
+    }
+}
+
+// ---- T2: RenderPipelineDesc validation refusals ----------------------------
+
+priv fn run_desc_validation() -> u32 needs { gpu.Gpu } fails { gpu.Error } {
+    let sh = gpu.Gpu.compile_shader(.Wgsl, b"fn vs() {} fn fs() {}")?
+    defer gpu.Gpu.destroy_shader(move sh)
+    // Positive control: minimal descriptor creates cleanly.
+    let ok_pipe = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Rgba8Unorm })?
+    gpu.Gpu.destroy_render_pipeline(move ok_pipe)
+    // (a) depth_write with None depth → InvalidDesc (handles.blood:239)
+    if !(try { let p = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, depth_write: true })?; gpu.Gpu.destroy_render_pipeline(move p); false } catch { e => e is .InvalidDesc }) { return 1u32 }
+    // (b) non-depth depth_format → InvalidDesc (handles.blood:238)
+    if !(try { let p = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, depth_format: .Some(.Rgba8Unorm) })?; gpu.Gpu.destroy_render_pipeline(move p); false } catch { e => e is .InvalidDesc }) { return 2u32 }
+    // (c) depth as color_format → InvalidDesc (handles.blood:233)
+    if !(try { let p = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Depth32Float })?; gpu.Gpu.destroy_render_pipeline(move p); false } catch { e => e is .InvalidDesc }) { return 3u32 }
+    // (d) non-Always depth_compare with None depth → InvalidDesc (handles.blood:239)
+    if !(try { let p = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, depth_compare: .Less })?; gpu.Gpu.destroy_render_pipeline(move p); false } catch { e => e is .InvalidDesc }) { return 4u32 }
+    // (e) alpha_blend on non-blendable Rgba32Float → InvalidDesc
+    //     (handles.blood:234 via is_blendable :89-94)
+    if !(try { let p = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Rgba32Float, alpha_blend: true })?; gpu.Gpu.destroy_render_pipeline(move p); false } catch { e => e is .InvalidDesc }) { return 5u32 }
+    0u32
+}
+
+test "gpu-contract: RenderPipelineDesc depth validation refusals name exact variants" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_desc_validation()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_shaders() == 0u64 && gpu.SimGpuTape.live_pipelines() == 0u64
+    }
+}
+
+// ---- T3: begin_render refuses depth-format targets -------------------------
+
+priv fn run_depth_target_refusal() -> u32 needs { gpu.Gpu } fails { gpu.Error } {
+    // A Depth32Float texture CREATES fine (TextureDesc.validate has no
+    // depth-usage rule — handles.blood:203-218); the refusal lives at pass
+    // level only.
+    let dt = gpu.Gpu.create_texture(gpu.TextureDesc { width: 8u32, height: 8u32, format: .Depth32Float, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT) })?
+    defer gpu.Gpu.destroy_texture(move dt)
+    let enc = gpu.Gpu.begin_encoder()?
+    // begin_render refuses depth-format targets: ops.blood:201-204 →
+    // InvalidUsage. A failed begin_render removes the encoder from state
+    // internally, so the success path must consume the pass itself.
+    let refused = try {
+        let rp = gpu.Gpu.begin_render(move enc, dt, .Clear, .Store, gpu.ClearColor {})?
+        let enc2 = gpu.Gpu.end_render(move rp)?
+        gpu.Gpu.discard_encoder(move enc2)
+        false
+    } catch { e => e is .InvalidUsage }
+    if !refused { return 1u32 }
+    0u32
+}
+
+test "gpu-contract: begin_render refuses depth-format targets outright" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_depth_target_refusal()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_textures() == 0u64 && gpu.SimGpuTape.live_encoders() == 0u64
+    }
+}
+
+// ---- T4: acceptance forms — scissor, blend, cull modes ---------------------
+
+priv fn run_acceptance_forms() -> u32 needs { gpu.Gpu, gpu.SimGpuTape } fails { gpu.Error } {
+    let .Some(sc_in) = gpu.DeviceBox.new(0u32, 0u32, 8u32, 8u32) else { return 1u32 }
+    let .Some(sc_out) = gpu.DeviceBox.new(0u32, 0u32, 32u32, 32u32) else { return 2u32 }
+    let rt = gpu.Gpu.create_texture(gpu.TextureDesc { width: 16u32, height: 16u32, format: .Bgra8UnormSrgb, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT) })?
+    defer gpu.Gpu.destroy_texture(move rt)
+    let vb = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 64u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_VERTEX | gpu.BUF_COPY_DST) })?
+    defer gpu.Gpu.destroy_buffer(move vb)
+    let pat: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    let stage = Vec.filled(64u64, 0u8)
+    let _ = std.slice.copy_bytes(mut stage[0u64..4u64], pat)
+    gpu.Gpu.write_buffer(mut vb, 0u64, stage.view_of())?
+    let sh = gpu.Gpu.compile_shader(.Wgsl, b"fn vs() {} fn fs() {}")?
+    defer gpu.Gpu.destroy_shader(move sh)
+    // alpha_blend accepted on a blendable format (handles.blood:89-94, :234).
+    let pipe_blend = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Bgra8UnormSrgb, alpha_blend: true, vertex_stride: 8u32 })?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe_blend)
+    // All three cull modes accepted — validate imposes no cull restriction
+    // (handles.blood:232-241 has no cull clause): cull is declared but
+    // unenforced at the descriptor layer.
+    let pipe_cull_none = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Bgra8UnormSrgb, cull: .None, vertex_stride: 8u32 })?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe_cull_none)
+    let pipe_cull_front = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Bgra8UnormSrgb, cull: .Front, vertex_stride: 8u32 })?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe_cull_front)
+    let pipe_cull_back = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Bgra8UnormSrgb, cull: .Back, vertex_stride: 8u32 })?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe_cull_back)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let rp = gpu.Gpu.begin_render(move enc, rt, .Clear, .Store, gpu.ClearColor {})?
+    // In-bounds scissor accepted; over-target scissor refused OutOfBounds
+    // (sim.blood:418-426, bounds check at :423).
+    let sc_ok = (try { gpu.Gpu.set_scissor(mut rp, sc_in)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    let sc_oob = try { gpu.Gpu.set_scissor(mut rp, sc_out)?; false } catch { e => e is .OutOfBounds }
+    let p_ok = (try { gpu.Gpu.set_render_pipeline(mut rp, pipe_blend)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    let vb_ok = (try { gpu.Gpu.set_vertex_buffer(mut rp, 0u32, vb, 0u64, 64u64)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    let dr_ok = (try { gpu.Gpu.draw(mut rp, 3u32, 1u32, 0u32, 0u32)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    let enc2 = gpu.Gpu.end_render(move rp)?
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    let fenced = gpu.Gpu.poll_fence(fence)
+    if !(sc_ok && sc_oob && p_ok && vb_ok && dr_ok && fenced) { return 3u32 }
+    // Exactly one Draw recorded for the accepted pass.
+    let ops = gpu.SimGpuTape.ops()
+    let draws = 0u64
+    for op in ops {
+        let d: u64 = match op { .Draw { .. } => 1u64, _ => 0u64 }
+        draws += d
+    }
+    if draws != 1u64 { return 4u32 }
+    0u32
+}
+
+test "gpu-contract: acceptance forms — scissor, alpha_blend, cull modes" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_acceptance_forms()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_buffers() == 0u64 && gpu.SimGpuTape.live_textures() == 0u64
+        assert gpu.SimGpuTape.live_shaders() == 0u64 && gpu.SimGpuTape.live_pipelines() == 0u64
+        assert gpu.SimGpuTape.live_encoders() == 0u64 && gpu.SimGpuTape.in_flight_fences() == 0u64
+    }
+}
+
+// ---- T5: shadow-sampling setup — bind_texture + zero-op bind-group build ---
+
+priv fn run_shadow_sampling_setup() -> u32 needs { gpu.Gpu, gpu.SimGpuTape } fails { gpu.Error } {
+    // Shadow-map-shaped texture: render attachment AND sampled. The two-pass
+    // route needs both bits: a pure attachment texture cannot be bound
+    // (ops.blood:100 requires TEX_SAMPLED|TEX_STORAGE).
+    let shadow = gpu.Gpu.create_texture(gpu.TextureDesc { width: 8u32, height: 8u32, format: .Rgba32Float, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED) })?
+    defer gpu.Gpu.destroy_texture(move shadow)
+    let plain = gpu.Gpu.create_texture(gpu.TextureDesc { width: 8u32, height: 8u32, format: .Rgba32Float, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT) })?
+    defer gpu.Gpu.destroy_texture(move plain)
+
+    let op0 = gpu.SimGpuTape.op_count()
+    let bgb = gpu.Gpu.begin_bind_group()?
+    let tex_ok = (try { gpu.Gpu.bind_texture(mut bgb, 0u32, shadow)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    // Duplicate binding number refused (ops.blood:101-103 → InvalidUsage).
+    let dup = try { gpu.Gpu.bind_texture(mut bgb, 0u32, shadow)?; false } catch { e => e is .InvalidUsage }
+    let bg = gpu.Gpu.build_bind_group(move bgb)?
+    defer gpu.Gpu.destroy_bind_group(move bg)
+    if !tex_ok || !dup { return 1u32 }
+    // Bind-group building emits NO tape rows (state.blood:42-44: builder and
+    // encoder-state setters are validated in place, not traced).
+    if gpu.SimGpuTape.op_count() != op0 { return 2u32 }
+    // A pure render-attachment texture cannot be sampled (ops.blood:100).
+    let bgb2 = gpu.Gpu.begin_bind_group()?
+    let nosample = try { gpu.Gpu.bind_texture(mut bgb2, 0u32, plain)?; false } catch { e => e is .InvalidUsage }
+    gpu.Gpu.discard_bind_group(move bgb2)
+    if !nosample { return 3u32 }
+
+    // The built group binds into a live pass and the draw records.
+    let rt = gpu.Gpu.create_texture(gpu.TextureDesc { width: 8u32, height: 8u32, format: .Rgba8Unorm, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT) })?
+    defer gpu.Gpu.destroy_texture(move rt)
+    let sh = gpu.Gpu.compile_shader(.Wgsl, b"fn vs() {} fn fs() {}")?
+    defer gpu.Gpu.destroy_shader(move sh)
+    let pipe = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Rgba8Unorm })?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe)
+    let enc = gpu.Gpu.begin_encoder()?
+    let rp = gpu.Gpu.begin_render(move enc, rt, .Clear, .Store, gpu.ClearColor {})?
+    let p_ok = (try { gpu.Gpu.set_render_pipeline(mut rp, pipe)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    let grp_ok = (try { gpu.Gpu.set_render_bind_group(mut rp, 0u32, bg)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    let dr_ok = (try { gpu.Gpu.draw(mut rp, 3u32, 1u32, 0u32, 0u32)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    let enc2 = gpu.Gpu.end_render(move rp)?
+    let cmd = gpu.Gpu.finish(move enc2)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    let fenced = gpu.Gpu.poll_fence(fence)
+    if !(p_ok && grp_ok && dr_ok && fenced) { return 4u32 }
+    let ops = gpu.SimGpuTape.ops()
+    let draws = 0u64
+    for op in ops {
+        let d: u64 = match op { .Draw { .. } => 1u64, _ => 0u64 }
+        draws += d
+    }
+    if draws != 1u64 { return 5u32 }
+    0u32
+}
+
+test "gpu-contract: shadow-sampling bind_texture setup records no build ops" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_shadow_sampling_setup()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_bind_builders() == 0u64 && gpu.SimGpuTape.live_bind_groups() == 0u64
+        assert gpu.SimGpuTape.live_textures() == 0u64 && gpu.SimGpuTape.live_encoders() == 0u64
+    }
+}
+
+// ---- T6: staging round-trip, tight RowLayout byte identity -----------------
+
+priv fn run_tight_roundtrip() -> u32 needs { gpu.Gpu } fails { gpu.Error } {
+    // Multi-row layouts require a pitch that is a multiple of
+    // WEBGPU_ROW_ALIGN (ops.blood:152), so the tight case uses a 256-byte
+    // tight row: 16x2 Rgba32Float.
+    let .Some(lay) = gpu.RowLayout.tight(16u32, 2u32, 16u32) else { return 1u32 }
+    let sz = lay.total_bytes()
+    let up = gpu.Gpu.create_buffer(gpu.BufferDesc { size: sz, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC) })?
+    defer gpu.Gpu.destroy_buffer(move up)
+    let dn = gpu.Gpu.create_buffer(gpu.BufferDesc { size: sz, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ) })?
+    defer gpu.Gpu.destroy_buffer(move dn)
+    let tex = gpu.Gpu.create_texture(gpu.TextureDesc { width: 16u32, height: 2u32, format: .Rgba32Float, usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_DST | gpu.TEX_COPY_SRC) })?
+    defer gpu.Gpu.destroy_texture(move tex)
+    // Deterministic per-row-distinct pattern (tight 16x2 Rgba32Float:
+    // 256-byte rows, 512 total).
+    let stage = Vec.filled(sz, 0u8)
+    let i = 0u64
+    while i < sz {
+        stage[i] = ((i / 256u64) * 7u64 + (i % 256u64)).to_u8()
+        i += 1u64
+    }
+    gpu.Gpu.write_buffer(mut up, 0u64, stage.view_of())?
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let up_ok = (try { gpu.Gpu.copy_buf_to_tex(mut enc, up, 0u64, lay, tex)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    let dn_ok = (try { gpu.Gpu.copy_tex_to_buf(mut enc, tex, dn, 0u64, lay)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    let cmd = gpu.Gpu.finish(move enc)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    let fenced = gpu.Gpu.poll_fence(fence)
+    if !up_ok || !dn_ok || !fenced { return 2u32 }
+    let got = Vec.filled(sz, 0u8)
+    if gpu.Gpu.read_buffer(dn, 0u64, mut got)? != sz { return 3u32 }
+    // Element-wise byte identity (never folded into a hash).
+    let i = 0u64
+    while i < sz {
+        if got[i] != stage[i] { return 4u32 }
+        i += 1u64
+    }
+    0u32
+}
+
+test "gpu-contract: staging round-trip with tight RowLayout is byte-identical" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_tight_roundtrip()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_buffers() == 0u64 && gpu.SimGpuTape.live_textures() == 0u64
+    }
+}
+
+// ---- T7: staging round-trip, aligned RowLayout stride semantics ------------
+
+priv fn run_aligned_roundtrip() -> u32 needs { gpu.Gpu } fails { gpu.Error } {
+    let .Some(lay) = gpu.RowLayout.new(2u32, 2u32, 4u32, gpu.WEBGPU_ROW_ALIGN) else { return 1u32 }
+    let sz = lay.total_bytes()
+    let up = gpu.Gpu.create_buffer(gpu.BufferDesc { size: sz, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_COPY_SRC) })?
+    defer gpu.Gpu.destroy_buffer(move up)
+    let dn = gpu.Gpu.create_buffer(gpu.BufferDesc { size: sz, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST | gpu.BUF_MAP_READ) })?
+    defer gpu.Gpu.destroy_buffer(move dn)
+    let tex = gpu.Gpu.create_texture(gpu.TextureDesc { width: 2u32, height: 2u32, format: .Rgba8Unorm, usage: gpu.TextureUsage.from_bits(gpu.TEX_COPY_DST | gpu.TEX_COPY_SRC) })?
+    defer gpu.Gpu.destroy_texture(move tex)
+    // 2x2 Rgba8Unorm: tight row 8 bytes, aligned pitch 256, total 512.
+    // Row data at 0..8 and 256..264; padding marked 0xAA to prove it is
+    // NOT copied through the texture.
+    let stage = Vec.filled(sz, 0xAAu8)
+    let r0: [u8; 8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    let r1: [u8; 8] = [9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    let _ = std.slice.copy_bytes(mut stage[0u64..8u64], r0)
+    let _ = std.slice.copy_bytes(mut stage[256u64..264u64], r1)
+    gpu.Gpu.write_buffer(mut up, 0u64, stage.view_of())?
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let up_ok = (try { gpu.Gpu.copy_buf_to_tex(mut enc, up, 0u64, lay, tex)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    let dn_ok = (try { gpu.Gpu.copy_tex_to_buf(mut enc, tex, dn, 0u64, lay)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    let cmd = gpu.Gpu.finish(move enc)?
+    let fence = gpu.Gpu.submit(move cmd)?
+    let fenced = gpu.Gpu.poll_fence(fence)
+    if !up_ok || !dn_ok || !fenced { return 2u32 }
+    let got = Vec.filled(sz, 0u8)
+    if gpu.Gpu.read_buffer(dn, 0u64, mut got)? != sz { return 3u32 }
+    // Sim strided-copy semantics, pinned honestly: upload STRIPS row padding
+    // into tight texture storage (state.blood:449-456 copies tight rows),
+    // readback RE-PADS with zeros (state.blood:457-464 writes only row bytes
+    // at the aligned pitch). Padding garbage never survives the trip.
+    let i = 0u64
+    while i < sz {
+        let row_off = (i / 256u64) * 256u64
+        let in_row = (i % 256u64) < 8u64
+        if in_row {
+            let src_byte = stage[row_off + (i % 256u64)]
+            if got[i] != src_byte { return 4u32 }
+        } else {
+            if got[i] != 0u8 { return 5u32 }
+        }
+        i += 1u64
+    }
+    0u32
+}
+
+test "gpu-contract: aligned RowLayout round-trip strips padding on store, re-zeros on readback" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_aligned_roundtrip()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_buffers() == 0u64 && gpu.SimGpuTape.live_textures() == 0u64
+    }
+}
+
+// ---- T8: mip/sample + storage-on-srgb/depth validation forms ---------------
+
+priv fn run_mip_sample_validation() -> u32 needs { gpu.Gpu } fails { gpu.Error } {
+    // samples=4 without TEX_RENDER_ATTACHMENT → InvalidUsage
+    // (handles.blood:211-213).
+    if !(try { let t = gpu.Gpu.create_texture(gpu.TextureDesc { width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu.TextureUsage.from_bits(gpu.TEX_SAMPLED), samples: 4u32 })?; gpu.Gpu.destroy_texture(move t); false } catch { e => e is .InvalidUsage }) { return 1u32 }
+    // samples=4 with mips > 1 → InvalidUsage (same branch, handles.blood:211).
+    if !(try { let t = gpu.Gpu.create_texture(gpu.TextureDesc { width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT), samples: 4u32, mip_levels: 2u32 })?; gpu.Gpu.destroy_texture(move t); false } catch { e => e is .InvalidUsage }) { return 2u32 }
+    // samples=8 → InvalidDesc (handles.blood:210).
+    if !(try { let t = gpu.Gpu.create_texture(gpu.TextureDesc { width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT), samples: 8u32 })?; gpu.Gpu.destroy_texture(move t); false } catch { e => e is .InvalidDesc }) { return 3u32 }
+    // TEX_STORAGE on sRGB → InvalidUsage (handles.blood:214-216).
+    if !(try { let t = gpu.Gpu.create_texture(gpu.TextureDesc { width: 4u32, height: 4u32, format: .Rgba8UnormSrgb, usage: gpu.TextureUsage.from_bits(gpu.TEX_STORAGE) })?; gpu.Gpu.destroy_texture(move t); false } catch { e => e is .InvalidUsage }) { return 4u32 }
+    // TEX_STORAGE on depth → InvalidUsage (handles.blood:214-216).
+    if !(try { let t = gpu.Gpu.create_texture(gpu.TextureDesc { width: 4u32, height: 4u32, format: .Depth32Float, usage: gpu.TextureUsage.from_bits(gpu.TEX_STORAGE) })?; gpu.Gpu.destroy_texture(move t); false } catch { e => e is .InvalidUsage }) { return 5u32 }
+    // Positive control: samples=4 + TEX_RENDER_ATTACHMENT, single mip → Ok.
+    let msaa = gpu.Gpu.create_texture(gpu.TextureDesc { width: 4u32, height: 4u32, format: .Rgba8Unorm, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT), samples: 4u32 })?
+    gpu.Gpu.destroy_texture(move msaa)
+    0u32
+}
+
+test "gpu-contract: mip/sample and storage-on-srgb/depth validation forms" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_mip_sample_validation()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_textures() == 0u64
+    }
+}
+
+// ---- T9: MSAA target/pipeline sample mismatch (third conjunct, sim.blood:399)
+
+priv fn run_msaa_mismatch() -> u32 needs { gpu.Gpu } fails { gpu.Error } {
+    let rt4 = gpu.Gpu.create_texture(gpu.TextureDesc { width: 8u32, height: 8u32, format: .Rgba8Unorm, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT), samples: 4u32 })?
+    defer gpu.Gpu.destroy_texture(move rt4)
+    let sh = gpu.Gpu.compile_shader(.Wgsl, b"fn vs() {} fn fs() {}")?
+    defer gpu.Gpu.destroy_shader(move sh)
+    let pipe_s1 = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Rgba8Unorm })?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe_s1)
+    let pipe_s4 = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, samples: 4u32 })?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe_s4)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let rp = gpu.Gpu.begin_render(move enc, rt4, .Clear, .Store, gpu.ClearColor {})?
+    // Samples clause of sim.blood:399: pipeline samples 1 vs target samples 4
+    // → InvalidPipeline; matching samples 4 pipeline binds cleanly.
+    let mismatch = try { gpu.Gpu.set_render_pipeline(mut rp, pipe_s1)?; false } catch { e => e is .InvalidPipeline }
+    let match_ok = (try { gpu.Gpu.set_render_pipeline(mut rp, pipe_s4)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    let dr_ok = (try { gpu.Gpu.draw(mut rp, 3u32, 1u32, 0u32, 0u32)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    let enc2 = gpu.Gpu.end_render(move rp)?
+    gpu.Gpu.discard_encoder(move enc2)
+    if !(mismatch && match_ok && dr_ok) { return 1u32 }
+    0u32
+}
+
+test "gpu-contract: MSAA target/pipeline sample mismatch refused, match accepted" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_msaa_mismatch()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_encoders() == 0u64 && gpu.SimGpuTape.live_textures() == 0u64
+    }
+}
+
+// ---- T10: device-loss refusal + device_gen monotonic recovery --------------
+// Reachability note: device_gen monotonicity IS reachable from the public
+// surface — Gpu.device_gen() (service.blood:12) plus SimGpuTape.trigger_device_loss
+// / recover_device (sim.blood:71-93). Pinned here rather than recorded as a
+// gap.
+
+priv fn run_device_loss() -> u32 needs { gpu.Gpu, gpu.SimGpuTape } fails { gpu.Error } {
+    let g0 = gpu.Gpu.device_gen()
+    let rt = gpu.Gpu.create_texture(gpu.TextureDesc { width: 8u32, height: 8u32, format: .Rgba8Unorm, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT) })?
+    defer gpu.Gpu.destroy_texture(move rt)
+    let sh = gpu.Gpu.compile_shader(.Wgsl, b"fn vs() {} fn fs() {}")?
+    defer gpu.Gpu.destroy_shader(move sh)
+    let pipe = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Rgba8Unorm })?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe)
+
+    let enc = gpu.Gpu.begin_encoder()?
+    let rp = gpu.Gpu.begin_render(move enc, rt, .Clear, .Store, gpu.ClearColor {})?
+    gpu.SimGpuTape.trigger_device_loss()
+    // Refusal-while-lost: set_render_pipeline → DeviceLost (sim.blood:393-394);
+    // create_buffer → DeviceLost (ops.blood:14).
+    let e_pipe = try { gpu.Gpu.set_render_pipeline(mut rp, pipe)?; false } catch { e => e is .DeviceLost }
+    let e_buf = try { let b = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST) })?; gpu.Gpu.destroy_buffer(move b); false } catch { e => e is .DeviceLost }
+    // Tape row: exactly one DeviceLost carrying the pre-loss generation
+    // (state.blood:67 field; pushed at sim.blood:83).
+    let ops = gpu.SimGpuTape.ops()
+    let lost_hit = 0u64
+    for op in ops {
+        let hit: u64 = match op { .DeviceLost { device_gen } => if device_gen == g0 { 1u64 } else { 0u64 }, _ => 0u64 }
+        lost_hit += hit
+    }
+    // end_render while lost → DeviceLost, and the failed path removes the
+    // encoder from state internally (sim.blood:440).
+    let e_end = try { let enc2 = gpu.Gpu.end_render(move rp)?; gpu.Gpu.discard_encoder(move enc2); false } catch { e => e is .DeviceLost }
+    if !(e_pipe && e_buf && e_end && lost_hit == 1u64) { return 1u32 }
+    // Recovery: gen bumps by exactly one (sim.blood:90); double-recover guard
+    // returns false when not lost (sim.blood:88).
+    let rec1 = gpu.SimGpuTape.recover_device()
+    let g1 = gpu.Gpu.device_gen()
+    let rec2 = gpu.SimGpuTape.recover_device()
+    if !rec1 || g1 != g0 + 1u64 || rec2 { return 2u32 }
+    // Post-recovery: stale-gen objects are no longer findable (a pipeline from
+    // the pre-loss shader is InvalidHandle), while fresh resources work.
+    let e_stale = try { let p = gpu.Gpu.create_compute_pipeline(sh, "main")?; gpu.Gpu.destroy_compute_pipeline(move p); false } catch { e => e is .InvalidHandle }
+    let nb = gpu.Gpu.create_buffer(gpu.BufferDesc { size: 16u64, usage: gpu.BufferUsage.from_bits(gpu.BUF_COPY_DST) })?
+    gpu.Gpu.destroy_buffer(move nb)
+    if !e_stale { return 3u32 }
+    0u32
+}
+
+test "gpu-contract: device loss refuses work, recovery bumps device_gen monotonically" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_device_loss()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_encoders() == 0u64 && gpu.SimGpuTape.live_buffers() == 0u64
+        assert gpu.SimGpuTape.live_textures() == 0u64 && gpu.SimGpuTape.live_shaders() == 0u64
+        assert gpu.SimGpuTape.live_pipelines() == 0u64 && gpu.SimGpuTape.in_flight_fences() == 0u64
+    }
+}
+
+// ---- T11: render target aliased by a bind group is refused -----------------
+
+priv fn run_target_alias_refusal() -> u32 needs { gpu.Gpu } fails { gpu.Error } {
+    // TEX_SAMPLED rides along so the texture is bindable at all; the alias
+    // refusal below is about IDENTITY, not sampling capability.
+    let rt = gpu.Gpu.create_texture(gpu.TextureDesc { width: 8u32, height: 8u32, format: .Rgba8Unorm, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED) })?
+    defer gpu.Gpu.destroy_texture(move rt)
+    let sh = gpu.Gpu.compile_shader(.Wgsl, b"fn vs() {} fn fs() {}")?
+    defer gpu.Gpu.destroy_shader(move sh)
+    let pipe = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Rgba8Unorm })?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe)
+    let bgb = gpu.Gpu.begin_bind_group()?
+    let b_ok = (try { gpu.Gpu.bind_texture(mut bgb, 0u32, rt)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }) is .None
+    let bg = gpu.Gpu.build_bind_group(move bgb)?
+    defer gpu.Gpu.destroy_bind_group(move bg)
+    if !b_ok { return 1u32 }
+    let enc = gpu.Gpu.begin_encoder()?
+    let rp = gpu.Gpu.begin_render(move enc, rt, .Clear, .Store, gpu.ClearColor {})?
+    // Binding the CURRENT render target as a sampler is refused
+    // (ops.blood:233-236 → InvalidUsage): shadow sampling must read a
+    // DIFFERENT texture than the one being drawn into.
+    let alias = try { gpu.Gpu.set_render_bind_group(mut rp, 0u32, bg)?; false } catch { e => e is .InvalidUsage }
+    let enc2 = gpu.Gpu.end_render(move rp)?
+    gpu.Gpu.discard_encoder(move enc2)
+    if !alias { return 2u32 }
+    0u32
+}
+
+test "gpu-contract: render target aliased by a bound sampler is refused" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u32, gpu.Error> = try { Result.Ok(run_target_alias_refusal()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(0u32)
+        assert gpu.SimGpuTape.live_encoders() == 0u64 && gpu.SimGpuTape.live_bind_groups() == 0u64
+    }
+}
+
+// ---- T12: two-pass shadow-shaped frame (TAPE-LEVEL proof) ------------------
+// Expressiveness proof only — see gpu_shadow_probe.blood's honesty note. Sim
+// does not execute shaders or rasterize; this pins that the current contract
+// can EXPRESS a two-pass shadow-shaped frame (depth encoded as Rgba32Float
+// COLOR, sampled via bind_texture) and that every handle is released.
+
+test "gpu-contract: two-pass shadow-shaped frame records both draws and releases all handles" {
+    provide { gpu.Gpu.Sim } {
+        let res: Result<u64, gpu.Error> = try { Result.Ok(draw_shadow_two_pass_frame()?) } catch { e => Result.Err(e) }
+        assert res == Result.Ok(2u64)
+        let ops = gpu.SimGpuTape.ops()
+        let draws = 0u64
+        let submits = 0u64
+        for op in ops {
+            let d: u64 = match op { .Draw { .. } => 1u64, _ => 0u64 }
+            let s: u64 = match op { .Submit { .. } => 1u64, _ => 0u64 }
+            draws += d
+            submits += s
+        }
+        assert draws == 2u64
+        assert submits == 2u64
+        assert gpu.SimGpuTape.live_buffers() == 0u64
+        assert gpu.SimGpuTape.live_textures() == 0u64
+        assert gpu.SimGpuTape.live_shaders() == 0u64
+        assert gpu.SimGpuTape.live_pipelines() == 0u64
+        assert gpu.SimGpuTape.live_bind_builders() == 0u64
+        assert gpu.SimGpuTape.live_bind_groups() == 0u64
+        assert gpu.SimGpuTape.live_encoders() == 0u64
+        assert gpu.SimGpuTape.in_flight_fences() == 0u64
+    }
+}

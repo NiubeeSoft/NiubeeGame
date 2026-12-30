@@ -1,0 +1,81 @@
+namespace niubee.runtime
+
+// GPU-lane shadow-shaped two-pass frame PROBE (campaign-4 round 75).
+//
+// HONESTY NOTE: this is a TAPE-LEVEL expressiveness proof, NOT numerical
+// identity with CPU-lane shadow kernels. Gpu.Sim validates and RECORDS
+// commands; it does not execute shaders or rasterize anything. What this
+// frame proves is that the CURRENT gpu contract can EXPRESS a two-pass
+// shadow-shaped pipeline at all:
+//
+//   pass 1 — render occluder "depth" into an Rgba32Float COLOR target.
+//            This is the only depth-encoding route the contract allows
+//            today: begin_render takes a single color target and no
+//            depth-view parameter (pkg/gpu/service.blood:56), refuses
+//            depth-format targets outright (pkg/gpu/sim/ops.blood:201-204),
+//            and set_render_pipeline rejects any pipeline whose
+//            depth_format is .Some(_) (pkg/gpu/sim/sim.blood:399-401).
+//   pass 2 — bind that texture as a SAMPLER via bind_texture (which
+//            requires TEX_SAMPLED, pkg/gpu/sim/ops.blood:100) and draw a
+//            lit quad over it.
+//
+// Caveats of the color-encoding workaround, stated plainly: Rgba32Float is
+// not blendable (pkg/gpu/handles.blood:89-94), so pass 1 cannot alpha-blend
+// occluders; float-color "depth" carries precision/range caveats real
+// backends would have to address; and nothing here computes or compares
+// depth values — Sim never runs a shader. See gpu_contract_tests.blood's
+// header for the full findings record and the three future routes.
+
+/// Records and submits the two-pass shadow-shaped frame; returns the number
+/// of draw calls issued (2). Every linear handle is consumed by defer or by
+/// its move-taking consumer, so scope exit leaves zero live resources.
+pub fn draw_shadow_two_pass_frame() -> u64 needs { gpu.Gpu } fails { gpu.Error } {
+    let sh = gpu.Gpu.compile_shader(.Wgsl, b"@vertex fn vs() -> @builtin(position) vec4f { return vec4f(0.0, 0.0, 0.0, 1.0); } @fragment fn fs() -> @location(0) vec4f { return vec4f(1.0); }")?
+    defer gpu.Gpu.destroy_shader(move sh)
+
+    // ---- Pass 1: occluder "depth" encoded into an Rgba32Float COLOR target ----
+    // TEX_SAMPLED rides along so pass 2 can bind the same texture as a sampler.
+    let shadow = gpu.Gpu.create_texture(gpu.TextureDesc { width: 8u32, height: 8u32, format: .Rgba32Float, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT | gpu.TEX_SAMPLED) })?
+    defer gpu.Gpu.destroy_texture(move shadow)
+    // Depth-free descriptor: depth_format None, depth_write false,
+    // depth_compare Always, alpha_blend false (Rgba32Float is not blendable).
+    let pipe_occ = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Rgba32Float })?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe_occ)
+
+    let enc1 = gpu.Gpu.begin_encoder()?
+    let rp1 = gpu.Gpu.begin_render(move enc1, shadow, .Clear, .Store, gpu.ClearColor { r: 1.0f32, g: 1.0f32, b: 1.0f32, a: 1.0f32 })?
+    let e1_pipe = try { gpu.Gpu.set_render_pipeline(mut rp1, pipe_occ)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let e1_draw = try { gpu.Gpu.draw(mut rp1, 3u32, 1u32, 0u32, 0u32)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let enc1b = gpu.Gpu.end_render(move rp1)?
+    let cmd1 = gpu.Gpu.finish(move enc1b)?
+    let f1 = gpu.Gpu.submit(move cmd1)?
+    gpu.Gpu.wait_fence(f1)?
+    if e1_pipe is .Some(e) { fail e }
+    if e1_draw is .Some(e) { fail e }
+
+    // ---- Pass 2: sample the encoded shadow map, draw the lit quad ----
+    let screen = gpu.Gpu.create_texture(gpu.TextureDesc { width: 8u32, height: 8u32, format: .Rgba8Unorm, usage: gpu.TextureUsage.from_bits(gpu.TEX_RENDER_ATTACHMENT) })?
+    defer gpu.Gpu.destroy_texture(move screen)
+    // Rgba8Unorm is blendable, so alpha_blend is descriptor-valid here.
+    let pipe_lit = gpu.Gpu.create_render_pipeline(sh, "vs", "fs", gpu.RenderPipelineDesc { color_format: .Rgba8Unorm, alpha_blend: true })?
+    defer gpu.Gpu.destroy_render_pipeline(move pipe_lit)
+    let bgb = gpu.Gpu.begin_bind_group()?
+    let e_bind = try { gpu.Gpu.bind_texture(mut bgb, 0u32, shadow)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let bg = gpu.Gpu.build_bind_group(move bgb)?
+    defer gpu.Gpu.destroy_bind_group(move bg)
+
+    let enc2 = gpu.Gpu.begin_encoder()?
+    let rp2 = gpu.Gpu.begin_render(move enc2, screen, .Clear, .Store, gpu.ClearColor {})?
+    let e2_pipe = try { gpu.Gpu.set_render_pipeline(mut rp2, pipe_lit)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let e2_group = try { gpu.Gpu.set_render_bind_group(mut rp2, 0u32, bg)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let e2_draw = try { gpu.Gpu.draw(mut rp2, 3u32, 1u32, 0u32, 0u32)?; Option<gpu.Error>.None } catch { e => Option.Some(e) }
+    let enc2b = gpu.Gpu.end_render(move rp2)?
+    let cmd2 = gpu.Gpu.finish(move enc2b)?
+    let f2 = gpu.Gpu.submit(move cmd2)?
+    gpu.Gpu.wait_fence(f2)?
+    if e_bind is .Some(e) { fail e }
+    if e2_pipe is .Some(e) { fail e }
+    if e2_group is .Some(e) { fail e }
+    if e2_draw is .Some(e) { fail e }
+    2u64
+}
