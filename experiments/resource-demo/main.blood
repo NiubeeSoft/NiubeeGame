@@ -1,0 +1,445 @@
+namespace res.demo
+
+// Resource registry consumer proof (campaign-4 round 69 orphan-consumption
+// lane): the first legitimate headless consumer proving the resource registry
+// in runtime/resource.blood end to end. Per docs/engine-api-spec.md §13.4 the
+// registry was flagged probe+tests-only - an orphan with no consumer outside
+// its own test file (runtime/resource_tests.blood). This demo consumes it the
+// way the engine intends: bottom-up loads with DECLARED dependency edges
+// (res_load itself has NO implicit transitive load - runtime/resource.blood:64-84
+// loads exactly the requested path; transitivity is modelled through
+// res_depend edges + res_transitive_deps closure + the release guards),
+// cache-hit dedup, refcount-gated release, reference-chain-aware smart
+// release with shared-dependency survival, and the idle-unload trigger
+// (res_unload_idle, runtime/resource.blood:239) driven explicitly five times.
+//
+// Zero runtime increments: pure consumer over niubee.runtime. Deterministic
+// and timing-free on purpose: no wall clock, no std.perf anywhere (wasip1-safe;
+// the contract script runs a native + wasip1 dual leg with byte identity).
+// Every observation is an integer - no floats - so the two legs cannot
+// diverge in formatting. Precedent: rng-demo / quat-demo.
+//
+// Stages (flags gate; values are printed for humans, never gated):
+//   load     - dependency graph registration: bottom-up load order with
+//              handles element-wise [0..5], cache-hit dedup, uses==1 per
+//              handle, edge guards (duplicate/self/dead), the transitive
+//              closure of scene == [material, texture, atlas] in DFS
+//              insertion order (hand-traced against resource.blood:177-211),
+//              dependent counts, payload readback byte-exact.
+//   refcount - two holders on the isolated prop: one holder releasing leaves
+//              the resource loaded (both release paths refuse at uses>0,
+//              resource.blood:133 and :219); the last holder's release frees
+//              it. Exact successful-release count pinned at 1.
+//   transitive- the documented release sequence over the shared-base graph:
+//              root scene frees first; the shared base atlas survives while
+//              ANY dependent lives; element-wise outcome pin
+//              [1,0,0,1,0,1,1] and deps.len() walk 4 -> 3 -> 1 -> 0.
+//   idle     - res_unload_idle driven five times over the reloaded graph:
+//              freed counts [1,1,1,1,0] element-wise (each pass frees the
+//              leaf-most idle resource because live dependents guard their
+//              prerequisites), death order [scene, material, texture,
+//              atlas]; the held audio resource survives every sweep.
+// The whole scenario runs twice; every observation is element-wise equal and
+// every flag equal (double-run identity).
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// Fail-closed Option unwrap: an unexpected None is a loud contract failure,
+/// never silently masked (house rule; the runtime tests use the same shape,
+/// e.g. runtime/resource_tests.blood:6-8).
+fn rd_need(o: Option<u64>) -> u64 {
+    if o is .Some(v) { return v }
+    assert false
+    return 0u64
+}
+
+/// Live use count of a handle (fail-closed on dead handles).
+fn rd_uses(r: niubee.runtime.ResourceRegistry, h: u64) -> u64 {
+    let m = niubee.runtime.res_meta(r, h)
+    if m is .Some(mm) { return mm.uses }
+    assert false
+    return 0u64
+}
+
+/// 1 when the handle is dead (freed), 0 while live.
+fn rd_dead(r: niubee.runtime.ResourceRegistry, h: u64) -> u64 {
+    if niubee.runtime.res_meta(r, h) is .None { return 1u64 }
+    return 0u64
+}
+
+/// Stage load: register the dependency graph and pin load order, cache-hit
+/// dedup, refcounts, edge guards, the transitive closure and dependent
+/// counts. Graph (handles follow insertion order, resource.blood:12-13):
+///   h0 art/base.atlas   (RES_DATA)    <- shared base
+///   h1 art/albedo.png   (RES_TEXTURE) depends on h0
+///   h2 mat/skin.mat     (RES_DATA)    depends on h1 AND h0 (shared base)
+///   h3 scene/hero.scene (RES_SCENE)   depends on h2
+///   h4 audio/click.wav  (RES_AUDIO)   isolated branch (idle-stage holder)
+///   h5 prop/box.mesh    (RES_MESH)    isolated (refcount-stage holder)
+fn rd_stage_load(mut r: niubee.runtime.ResourceRegistry, mut obs: Vec<u64>) -> u64 {
+    let ok = 1u64
+    // Bottom-up loads: dependencies before dependents (res_load has no
+    // implicit transitive load; the engine-intended pattern is load-then-
+    // declare, cf. runtime/resource_tests.blood:108-141).
+    let la = niubee.runtime.res_load(mut r, "art/base.atlas", niubee.runtime.RES_DATA, [1u8, 2u8, 3u8])
+    let ha = rd_need(la)
+    let lt = niubee.runtime.res_load(mut r, "art/albedo.png", niubee.runtime.RES_TEXTURE, [4u8, 5u8])
+    let ht = rd_need(lt)
+    let lm = niubee.runtime.res_load(mut r, "mat/skin.mat", niubee.runtime.RES_DATA, [6u8, 7u8, 8u8])
+    let hm = rd_need(lm)
+    let ls = niubee.runtime.res_load(mut r, "scene/hero.scene", niubee.runtime.RES_SCENE, [9u8])
+    let hs = rd_need(ls)
+    let lu = niubee.runtime.res_load(mut r, "audio/click.wav", niubee.runtime.RES_AUDIO, [10u8])
+    let hau = rd_need(lu)
+    let lp = niubee.runtime.res_load(mut r, "prop/box.mesh", niubee.runtime.RES_MESH, [11u8])
+    let hp = rd_need(lp)
+    // Handles follow insertion order, element-wise against hand-computed
+    // expectations; six actual loads, zero hits.
+    if ha != 0u64 || ht != 1u64 || hm != 2u64 || hs != 3u64 || hau != 4u64 || hp != 5u64 { ok = 0u64 }
+    if r.loads != 6u64 || r.hits != 0u64 { ok = 0u64 }
+    obs.push(ha)
+    obs.push(ht)
+    obs.push(hm)
+    obs.push(hs)
+    obs.push(hau)
+    obs.push(hp)
+    obs.push(r.loads)
+    // Cache-hit dedup: a resident path NEVER re-loads - the existing handle
+    // comes back and the hit counter rises (resource.blood:64-69).
+    let lg = niubee.runtime.res_load(mut r, "art/albedo.png", niubee.runtime.RES_TEXTURE, [9u8, 9u8])
+    let hg = rd_need(lg)
+    if hg != ht { ok = 0u64 }
+    if r.hits != 1u64 || r.loads != 6u64 { ok = 0u64 }
+    obs.push(r.hits)
+    obs.push(r.loads)
+    // Fresh load at uses==1 for every handle (element-wise).
+    let i = 0u64
+    while i < 6u64 {
+        let u = rd_uses(r, i)
+        if u != 1u64 { ok = 0u64 }
+        obs.push(u)
+        i = i + 1u64
+    }
+    // Dependency edges in documented insertion order:
+    //   e0 texture->atlas, e1 material->texture, e2 material->atlas (shared),
+    //   e3 scene->material. Guards: duplicate, self, dead handle - all
+    // refused (resource.blood:146-158).
+    if !niubee.runtime.res_depend(mut r, ht, ha) { ok = 0u64 }
+    if !niubee.runtime.res_depend(mut r, hm, ht) { ok = 0u64 }
+    if !niubee.runtime.res_depend(mut r, hm, ha) { ok = 0u64 }
+    if !niubee.runtime.res_depend(mut r, hs, hm) { ok = 0u64 }
+    if niubee.runtime.res_depend(mut r, ht, ha) { ok = 0u64 }
+    if niubee.runtime.res_depend(mut r, ha, ha) { ok = 0u64 }
+    if niubee.runtime.res_depend(mut r, 99u64, ha) { ok = 0u64 }
+    // Dependent counts: atlas 2 (texture+material), texture 1 (material),
+    // material 1 (scene), scene 0, audio 0.
+    let c0 = niubee.runtime.res_dependent_count(r, ha)
+    let c1 = niubee.runtime.res_dependent_count(r, ht)
+    let c2 = niubee.runtime.res_dependent_count(r, hm)
+    let c3 = niubee.runtime.res_dependent_count(r, hs)
+    let c4 = niubee.runtime.res_dependent_count(r, hau)
+    if c0 != 2u64 || c1 != 1u64 || c2 != 1u64 || c3 != 0u64 || c4 != 0u64 { ok = 0u64 }
+    obs.push(c0)
+    obs.push(c1)
+    obs.push(c2)
+    obs.push(c3)
+    obs.push(c4)
+    // Transitive closure of scene: DFS in edge-insertion order with the
+    // visited guard (resource.blood:177-211) yields [material, texture,
+    // atlas] - hand-traced: pop scene -> push material; pop material ->
+    // e1 pushes texture, e2 pushes atlas; texture's edge to atlas is seen.
+    let out = Vec.new<u64>()
+    let cn = niubee.runtime.res_transitive_deps(r, hs, mut out)
+    if cn != 3u64 || out.len() != 3u64 { ok = 0u64 }
+    if out[0] != hm || out[1] != ht || out[2] != ha { ok = 0u64 }
+    obs.push(cn)
+    obs.push(out[0])
+    obs.push(out[1])
+    obs.push(out[2])
+    // Isolated branches close empty.
+    let out2 = Vec.new<u64>()
+    let cn2 = niubee.runtime.res_transitive_deps(r, hau, mut out2)
+    if cn2 != 0u64 { ok = 0u64 }
+    obs.push(cn2)
+    // Payload readback byte-exact (material: [6,7,8]).
+    let buf = Vec.new<u8>()
+    let rn = niubee.runtime.res_read(r, hm, mut buf)
+    let pok = if rn == 3u64 && buf[0] == 6u8 && buf[1] == 7u8 && buf[2] == 8u8 { 1u64 } else { 0u64 }
+    if pok != 1u64 { ok = 0u64 }
+    obs.push(rn)
+    obs.push(pok)
+    return ok
+}
+
+/// Stage refcount: two holders on the isolated prop (h5 - no deps, no
+/// dependents). One holder releasing leaves the resource loaded while the
+/// other remains; the last holder's release drops it. The exact number of
+/// successful releases in this stage is pinned at 1.
+fn rd_stage_refcount(mut r: niubee.runtime.ResourceRegistry, mut obs: Vec<u64>) -> u64 {
+    let ok = 1u64
+    let hp = 5u64
+    // Second holder acquires: uses 1 -> 2.
+    if !niubee.runtime.res_ref(mut r, hp) { ok = 0u64 }
+    let u2 = rd_uses(r, hp)
+    if u2 != 2u64 { ok = 0u64 }
+    obs.push(u2)
+    // Holder A releases: uses 2 -> 1. The resource STAYS loaded and BOTH
+    // release paths refuse while uses > 0 (resource.blood:133 plain,
+    // resource.blood:219 smart).
+    if !niubee.runtime.res_unref(mut r, hp) { ok = 0u64 }
+    let u1 = rd_uses(r, hp)
+    if u1 != 1u64 { ok = 0u64 }
+    if rd_dead(r, hp) != 0u64 { ok = 0u64 }
+    let rs1 = niubee.runtime.res_release_smart(mut r, hp)
+    let rr1 = niubee.runtime.res_release(mut r, hp)
+    if rs1 { ok = 0u64 }
+    if rr1 { ok = 0u64 }
+    obs.push(u1)
+    obs.push(if rs1 { 1u64 } else { 0u64 })
+    obs.push(if rr1 { 1u64 } else { 0u64 })
+    // Holder B (the last holder) releases: uses 1 -> 0; the smart release
+    // now succeeds - exactly one successful release in this stage - and the
+    // freed handle is dead: no meta, no payload, one fewer resident path.
+    if !niubee.runtime.res_unref(mut r, hp) { ok = 0u64 }
+    let u0 = rd_uses(r, hp)
+    if u0 != 0u64 { ok = 0u64 }
+    let rs2 = niubee.runtime.res_release_smart(mut r, hp)
+    if !rs2 { ok = 0u64 }
+    if rd_dead(r, hp) != 1u64 { ok = 0u64 }
+    let buf = Vec.new<u8>()
+    if niubee.runtime.res_read(r, hp, mut buf) != 0u64 { ok = 0u64 }
+    let rc = niubee.runtime.res_count(r)
+    if rc != 5u64 { ok = 0u64 }
+    obs.push(u0)
+    obs.push(if rs2 { 1u64 } else { 0u64 })
+    obs.push(rc)
+    return ok
+}
+
+/// Stage transitive: drop every graph resource to zero uses (audio stays
+/// held at 1), then walk the documented release sequence. Element-wise pin
+/// of seven outcomes:
+///   scene frees (root, undemanded); texture REFUSED (material still
+///   depends on it); atlas REFUSED (texture+material still depend - the
+///   shared base survives); material frees (its only dependent, scene, is
+///   gone); atlas STILL refused (texture lives); texture frees; atlas frees.
+/// deps.len() walks 4 -> 3 -> 1 -> 0 as edges touching freed handles are
+/// dropped order-preservingly (resource.blood:223-232).
+fn rd_stage_transitive(mut r: niubee.runtime.ResourceRegistry, mut obs: Vec<u64>) -> u64 {
+    let ok = 1u64
+    let ha = 0u64
+    let ht = 1u64
+    let hm = 2u64
+    let hs = 3u64
+    // All four graph resources to zero uses (audio stays held at 1).
+    if !niubee.runtime.res_unref(mut r, ha) { ok = 0u64 }
+    if !niubee.runtime.res_unref(mut r, ht) { ok = 0u64 }
+    if !niubee.runtime.res_unref(mut r, hm) { ok = 0u64 }
+    if !niubee.runtime.res_unref(mut r, hs) { ok = 0u64 }
+    let s1 = niubee.runtime.res_release_smart(mut r, hs)
+    let d1 = r.deps.len()
+    let t1 = niubee.runtime.res_release_smart(mut r, ht)
+    let a1 = niubee.runtime.res_release_smart(mut r, ha)
+    let m1 = niubee.runtime.res_release_smart(mut r, hm)
+    let d2 = r.deps.len()
+    let a2 = niubee.runtime.res_release_smart(mut r, ha)
+    let t2 = niubee.runtime.res_release_smart(mut r, ht)
+    let d3 = r.deps.len()
+    let a3 = niubee.runtime.res_release_smart(mut r, ha)
+    if !s1 { ok = 0u64 }
+    if t1 { ok = 0u64 }
+    if a1 { ok = 0u64 }
+    if !m1 { ok = 0u64 }
+    if a2 { ok = 0u64 }
+    if !t2 { ok = 0u64 }
+    if !a3 { ok = 0u64 }
+    if d1 != 3u64 || d2 != 1u64 || d3 != 0u64 { ok = 0u64 }
+    let rc = niubee.runtime.res_count(r)
+    if rc != 1u64 { ok = 0u64 }
+    if rd_dead(r, hs) != 1u64 { ok = 0u64 }
+    let buf = Vec.new<u8>()
+    let rn = niubee.runtime.res_read(r, hs, mut buf)
+    if rn != 0u64 { ok = 0u64 }
+    obs.push(if s1 { 1u64 } else { 0u64 })
+    obs.push(if t1 { 1u64 } else { 0u64 })
+    obs.push(if a1 { 1u64 } else { 0u64 })
+    obs.push(if m1 { 1u64 } else { 0u64 })
+    obs.push(if a2 { 1u64 } else { 0u64 })
+    obs.push(if t2 { 1u64 } else { 0u64 })
+    obs.push(if a3 { 1u64 } else { 0u64 })
+    obs.push(d1)
+    obs.push(d2)
+    obs.push(d3)
+    obs.push(rc)
+    obs.push(rd_dead(r, hs))
+    obs.push(rn)
+    return ok
+}
+
+/// Stage idle: reload the four graph resources on their freed paths (the
+/// flat store is append-only and freed slots keep their meta entry, so the
+/// fresh handles are exactly [6,7,8,9]), re-declare the same four edges,
+/// drop all four to zero uses, then drive the idle trigger res_unload_idle
+/// (resource.blood:239) five times. Each pass frees exactly the leaf-most
+/// idle resource - live dependents guard their prerequisites until those
+/// die - giving freed counts [1,1,1,1,0] and death order [scene, material,
+/// texture, atlas]. The held audio resource (uses==1) survives every sweep.
+fn rd_stage_idle(mut r: niubee.runtime.ResourceRegistry, mut obs: Vec<u64>) -> u64 {
+    let ok = 1u64
+    let hau = 4u64
+    let l1 = niubee.runtime.res_load(mut r, "art/base.atlas", niubee.runtime.RES_DATA, [1u8, 2u8, 3u8])
+    let g0 = rd_need(l1)
+    let l2 = niubee.runtime.res_load(mut r, "art/albedo.png", niubee.runtime.RES_TEXTURE, [4u8, 5u8])
+    let g1 = rd_need(l2)
+    let l3 = niubee.runtime.res_load(mut r, "mat/skin.mat", niubee.runtime.RES_DATA, [6u8, 7u8, 8u8])
+    let g2 = rd_need(l3)
+    let l4 = niubee.runtime.res_load(mut r, "scene/hero.scene", niubee.runtime.RES_SCENE, [9u8])
+    let g3 = rd_need(l4)
+    if g0 != 6u64 || g1 != 7u64 || g2 != 8u64 || g3 != 9u64 { ok = 0u64 }
+    if r.loads != 10u64 || r.hits != 1u64 { ok = 0u64 }
+    obs.push(g0)
+    obs.push(g1)
+    obs.push(g2)
+    obs.push(g3)
+    obs.push(r.loads)
+    // Re-declare the same four edges on the fresh handles.
+    if !niubee.runtime.res_depend(mut r, g1, g0) { ok = 0u64 }
+    if !niubee.runtime.res_depend(mut r, g2, g1) { ok = 0u64 }
+    if !niubee.runtime.res_depend(mut r, g2, g0) { ok = 0u64 }
+    if !niubee.runtime.res_depend(mut r, g3, g2) { ok = 0u64 }
+    // Drop all four to zero uses; audio stays held at 1.
+    if !niubee.runtime.res_unref(mut r, g0) { ok = 0u64 }
+    if !niubee.runtime.res_unref(mut r, g1) { ok = 0u64 }
+    if !niubee.runtime.res_unref(mut r, g2) { ok = 0u64 }
+    if !niubee.runtime.res_unref(mut r, g3) { ok = 0u64 }
+    // Sweep 1: only scene is idle AND undemanded; texture/material/atlas
+    // are guarded by their live dependents. Audio untouched.
+    let f1 = niubee.runtime.res_unload_idle(mut r)
+    let x3 = rd_dead(r, g3)
+    if f1 != 1u64 || x3 != 1u64 { ok = 0u64 }
+    if rd_dead(r, g0) != 0u64 || rd_dead(r, g1) != 0u64 || rd_dead(r, g2) != 0u64 { ok = 0u64 }
+    if rd_dead(r, hau) != 0u64 { ok = 0u64 }
+    // Sweep 2: material becomes undemanded once scene is gone.
+    let f2 = niubee.runtime.res_unload_idle(mut r)
+    let x2 = rd_dead(r, g2)
+    if f2 != 1u64 || x2 != 1u64 { ok = 0u64 }
+    // Sweep 3: texture becomes undemanded once material is gone.
+    let f3 = niubee.runtime.res_unload_idle(mut r)
+    let x1 = rd_dead(r, g1)
+    if f3 != 1u64 || x1 != 1u64 { ok = 0u64 }
+    // Sweep 4: the shared base atlas is finally undemanded.
+    let f4 = niubee.runtime.res_unload_idle(mut r)
+    let x0 = rd_dead(r, g0)
+    if f4 != 1u64 || x0 != 1u64 { ok = 0u64 }
+    // Sweep 5: nothing left to free; the held audio resource is stable.
+    let f5 = niubee.runtime.res_unload_idle(mut r)
+    if f5 != 0u64 { ok = 0u64 }
+    // Final state: audio survived every sweep, reads back byte-exact, all
+    // edges are gone, exactly one resident path remains.
+    let alive = if rd_dead(r, hau) == 0u64 { 1u64 } else { 0u64 }
+    if alive != 1u64 { ok = 0u64 }
+    let ua = rd_uses(r, hau)
+    if ua != 1u64 { ok = 0u64 }
+    let buf = Vec.new<u8>()
+    let rn = niubee.runtime.res_read(r, hau, mut buf)
+    let pau = if rn == 1u64 && buf[0] == 10u8 { 1u64 } else { 0u64 }
+    if pau != 1u64 { ok = 0u64 }
+    let dl = r.deps.len()
+    if dl != 0u64 { ok = 0u64 }
+    let rc = niubee.runtime.res_count(r)
+    if rc != 1u64 { ok = 0u64 }
+    obs.push(f1)
+    obs.push(f2)
+    obs.push(f3)
+    obs.push(f4)
+    obs.push(f5)
+    obs.push(alive)
+    obs.push(ua)
+    obs.push(pau)
+    obs.push(dl)
+    obs.push(rc)
+    obs.push(x3)
+    obs.push(x2)
+    obs.push(x1)
+    obs.push(x0)
+    return ok
+}
+
+/// One full scenario run: the four stages over one shared observation list.
+/// Observation layout (66 entries, all integers - no floats anywhere, so the
+/// native and wasip1 legs cannot diverge in formatting):
+///   0-5   load handles [0..5]          | 6  loads (6) | 7  hits (1) | 8  loads after hit (6)
+///   9-14  uses per handle (all 1)      | 15-19 dependent counts [2,1,1,0,0]
+///   20    closure n (3)                | 21-23 closure [mat,tex,atlas]
+///   24    audio closure n (0)          | 25 material read n (3) | 26 payload ok (1)
+///   27    prop uses after ref (2)      | 28 uses after holder A (1)
+///   29-30 refused release pins (0,0)   | 31 uses after holder B (0)
+///   32    final smart release (1)      | 33 res_count (5)
+///   34-40 release sequence [1,0,0,1,0,1,1]
+///   41-43 deps.len walk [3,1,0]        | 44 res_count (1) | 45 scene dead (1) | 46 scene read (0)
+///   47-50 reload handles [6,7,8,9]     | 51 loads (10)
+///   52-56 sweep freed [1,1,1,1,0]      | 57 audio alive (1) | 58 audio uses (1) | 59 audio payload ok (1)
+///   60    deps.len (0)                 | 61 res_count (1)
+///   62-65 death order after each sweep [scene, material, texture, atlas] all (1)
+fn rd_scenario() -> (Vec<u64>, u64, u64, u64, u64) {
+    let r = niubee.runtime.res_new()
+    let obs = Vec.new<u64>()
+    let fl = rd_stage_load(mut r, mut obs)
+    let fr = rd_stage_refcount(mut r, mut obs)
+    let ft = rd_stage_transitive(mut r, mut obs)
+    let fi = rd_stage_idle(mut r, mut obs)
+    return (obs, fl, fr, ft, fi)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (oa, la, ra, ta, ia) = rd_scenario()
+    let (ob, lb, rb, tb, ib) = rd_scenario()
+    // Double-run identity: the whole scenario is deterministic - two fresh
+    // runs observe element-wise equal integers AND agree on every flag.
+    let dual = 1u64
+    if oa.len() != ob.len() { dual = 0u64 }
+    let p = 0u64
+    while p < oa.len() {
+        if oa[p] != ob[p] { dual = 0u64 }
+        p = p + 1u64
+    }
+    if la != lb || ra != rb || ta != tb || ia != ib { dual = 0u64 }
+    let ds = if dual == 1u64 { "true" } else { "false" }
+    say("[resdemo] load=$la refcount=$ra transitive=$ta idle=$ia dual=$ds\n")?
+    // Detail line: integer diagnostics for humans (values printed, not
+    // gated; the flag line above is what the contract greps).
+    let n = oa.len()
+    let L = oa[6]
+    let H = oa[7]
+    let c0 = oa[21]
+    let c1 = oa[22]
+    let c2 = oa[23]
+    let d0 = oa[15]
+    let d1 = oa[16]
+    let d2 = oa[17]
+    let r0 = oa[34]
+    let r1 = oa[35]
+    let r2 = oa[36]
+    let r3 = oa[37]
+    let r4 = oa[38]
+    let r5 = oa[39]
+    let r6 = oa[40]
+    let h0 = oa[47]
+    let h1 = oa[48]
+    let h2 = oa[49]
+    let h3 = oa[50]
+    let s0 = oa[52]
+    let s1 = oa[53]
+    let s2 = oa[54]
+    let s3 = oa[55]
+    let s4 = oa[56]
+    say("[resdemo] detail obs_len=$n loads=$L hits=$H closure=$c0,$c1,$c2 depcnt=$d0,$d1,$d2 relseq=$r0,$r1,$r2,$r3,$r4,$r5,$r6 reload=$h0,$h1,$h2,$h3 sweep=$s0,$s1,$s2,$s3,$s4\n")?
+    let ok = la == 1u64 && ra == 1u64 && ta == 1u64 && ia == 1u64 && dual == 1u64
+    if ok { say("[resdemo] checks green\n")? }
+    if !ok { say("[resdemo] checks FAILED\n")? }
+    0u8
+}

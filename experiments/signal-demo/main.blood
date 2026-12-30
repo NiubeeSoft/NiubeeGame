@@ -1,0 +1,353 @@
+namespace sig.demo
+
+// Signal bus consumer proof (campaign-4 round 69 orphan-consumption lane):
+// the first legitimate headless consumer of runtime/signal_bus.blood beyond
+// its own test file and the wasm-probe smoke touch (experiments/wasm-probe/
+// main.blood:12743-12753). The kernel is a fixed-capacity FIFO event queue
+// (SIG_MAX_EVENTS = 256, runtime/signal_bus.blood:9), NOT a listener registry:
+// there are no connect/listen/disconnect functions and no handler callbacks.
+// Emitters append typed events (signal_emit, :29-34); systems drain and
+// dispatch by id in deterministic order (:4-7 header contract). This demo
+// consumes the bus exactly that way, with the brief's listener-shaped pins
+// mapped onto the ACTUAL kernel semantics:
+//
+//   order      - FIFO delivery order: pop sequence equals emit sequence
+//                element-wise on interleaved ids (the documented guarantee,
+//                runtime/signal_bus.blood:40-51 "Pop the oldest event (FIFO)").
+//   payload    - payload fidelity: id/a/b/c delivered intact per event,
+//                element-wise exact (SignalEvent fields, :11-16; append copies
+//                verbatim, :31). All probe values are exactly-representable
+//                binary fractions, so == is the right comparison and the two
+//                build legs must agree byte-for-byte.
+//   disconnect - the kernel has no per-listener state, so detachment is
+//                consumer-side, which is how the engine intends it: a dispatch
+//                loop pops the shared FIFO and routes by id (:4-7). A demo-side
+//                listener "disconnects" mid-scenario; its later events are
+//                still popped (pop is head-only, :41-51, so the FIFO must
+//                advance past them) but no longer routed, while the other
+//                listeners keep receiving every subsequent emit element-wise.
+//   noop       - safe no-op pins: pop/peek on an empty bus return .None with
+//                no state change (:41-42, :54-61), peek for a never-emitted id
+//                is .None, and the cap refusal is deterministic backpressure:
+//                emit returns false at 256 queued (:29-30) leaving count, head
+//                and peek untouched; signal_clear resets to zero (:63-66).
+//   reentry    - DROPPED, documented omission: the kernel is a passive queue
+//                with no handlers or callbacks, so emitting from within a
+//                handler cannot happen and there are no deferred-drain or
+//                reentrant-dispatch semantics to pin. signal_emit is a pure
+//                array append (:29-34); nothing dispatches during emit.
+//
+// Deterministic and timing-free on purpose: no wall clock, no std.perf
+// anywhere (wasip1-safe, like every sibling contract demo). Zero runtime
+// increments: pure consumer over niubee.runtime. Precedent: rng-demo /
+// quat-demo templates. The whole scenario runs twice; every observation is
+// element-wise equal and every flag equal (double-run identity).
+
+/// Demo-side listener ids for the disconnect stage (dispatch-by-id routing).
+const SD_LA: u64 = 11u64
+const SD_LB: u64 = 22u64
+const SD_LC: u64 = 33u64
+
+/// Write a string to stdout (the per-package say precedent from scene-tool,
+/// copied from experiments/quat-demo/main.blood:74-77).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// Quantize an f32 observation for human-printed output (quat-demo qk
+/// precedent: scale + offset keeps negatives representable in the u64 text
+/// lane; all contract-gated values are integer flags, these are diagnostics).
+fn sdk(v: f32) -> u64 {
+    return ((v * 1000000.0f32) + 10000000.0f32).to_i64().to_u64()
+}
+
+/// Stage order: FIFO delivery order pin. Emit six events with INTERLEAVED ids
+/// (so a wrong implementation that groups by id cannot pass), then pop them
+/// all and compare element-wise: pop sequence == emit sequence on id, a, b
+/// and c. This pins the kernel's documented guarantee "Pop the oldest event
+/// (FIFO)" (runtime/signal_bus.blood:40-51) plus the count-down invariant
+/// (signal_count, :36-38) and the empty-tail .None (:41-42). All probe values
+/// are exactly-representable binary fractions, so == is exact and lane-safe.
+fn sd_stage_order(mut obs: Vec<f32>) -> u64 {
+    let bus = niubee.runtime.signal_bus_new()
+    let ids: [u64; 6] = [101u64, 202u64, 303u64, 101u64, 404u64, 202u64]
+    let aa: [f32; 6] = [1.5f32, -2.25f32, 0.0f32, 7.75f32, 13.125f32, -0.5f32]
+    let bb: [f32; 6] = [0.25f32, 0.5f32, -0.75f32, 1.0f32, -1.25f32, 2.5f32]
+    let cc: [f32; 6] = [-3.0f32, 4.0f32, 5.0f32, -6.25f32, 6.5f32, -7.0f32]
+    let ok = 1u64
+    let i = 0u64
+    while i < 6u64 {
+        let r = niubee.runtime.signal_emit(mut bus, ids[i], aa[i], bb[i], cc[i])
+        if !r { ok = 0u64 }
+        i = i + 1u64
+    }
+    if niubee.runtime.signal_count(bus) != 6u64 { ok = 0u64 }
+    let k = 0u64
+    while k < 6u64 {
+        let ev = niubee.runtime.signal_pop(mut bus)
+        if ev is .Some(e) {
+            // Element-wise fidelity against the emit slot k (id AND payload).
+            if e.id != ids[k] || e.a != aa[k] || e.b != bb[k] || e.c != cc[k] { ok = 0u64 }
+            // Count-down invariant: after popping k+1 of 6, exactly 5-k remain.
+            if niubee.runtime.signal_count(bus) != 5u64 - k { ok = 0u64 }
+            obs.push(e.a)
+        } else {
+            // Fail-closed: a missing event is a loud flag failure, never a
+            // silent default.
+            ok = 0u64
+        }
+        k = k + 1u64
+    }
+    // Drained bus pops .None forever (safe no-op, pinned again in stage noop).
+    let tail = niubee.runtime.signal_pop(mut bus)
+    if !(tail is .None) { ok = 0u64 }
+    return ok
+}
+
+/// Stage payload: payload-fidelity pin. Four distinct payload shapes/values -
+/// zero, all-negative, wide-id (> u32 max) with mixed magnitudes, and large-
+/// magnitude signed - are delivered intact to the drainer, element-wise exact
+/// on every SignalEvent field (struct at runtime/signal_bus.blood:11-16,
+/// verbatim append at :31, head-only pop at :41-51). Every probe value is an
+/// exactly-representable binary fraction (e.g. -1048576.0 = -2^20,
+/// 0.00006103515625 = 2^-14, 3.140625 = 3 + 9/64), so exact == is correct
+/// and the native/wasip1 legs must agree byte-for-byte.
+fn sd_stage_payload(mut obs: Vec<f32>) -> u64 {
+    let bus = niubee.runtime.signal_bus_new()
+    let r1 = niubee.runtime.signal_emit(mut bus, 0u64, 0.0f32, 0.0f32, 0.0f32)
+    let r2 = niubee.runtime.signal_emit(mut bus, 1u64, -7.5f32, -0.125f32, -1048576.0f32)
+    let r3 = niubee.runtime.signal_emit(mut bus, 5000000000u64, 1234.5625f32, 0.00006103515625f32, 3.140625f32)
+    let r4 = niubee.runtime.signal_emit(mut bus, 7u64, 8388608.0f32, -8388608.0f32, 0.125f32)
+    let ok = 1u64
+    if !r1 || !r2 || !r3 || !r4 { ok = 0u64 }
+    let p1 = niubee.runtime.signal_pop(mut bus)
+    if p1 is .Some(e1) {
+        if e1.id != 0u64 || e1.a != 0.0f32 || e1.b != 0.0f32 || e1.c != 0.0f32 { ok = 0u64 }
+        obs.push(e1.a)
+    } else { ok = 0u64 }
+    let p2 = niubee.runtime.signal_pop(mut bus)
+    if p2 is .Some(e2) {
+        if e2.id != 1u64 || e2.a != -7.5f32 || e2.b != -0.125f32 || e2.c != -1048576.0f32 { ok = 0u64 }
+        obs.push(e2.a)
+    } else { ok = 0u64 }
+    let p3 = niubee.runtime.signal_pop(mut bus)
+    if p3 is .Some(e3) {
+        if e3.id != 5000000000u64 || e3.a != 1234.5625f32 || e3.b != 0.00006103515625f32 || e3.c != 3.140625f32 { ok = 0u64 }
+        obs.push(e3.a)
+    } else { ok = 0u64 }
+    let p4 = niubee.runtime.signal_pop(mut bus)
+    if p4 is .Some(e4) {
+        if e4.id != 7u64 || e4.a != 8388608.0f32 || e4.b != -8388608.0f32 || e4.c != 0.125f32 { ok = 0u64 }
+        obs.push(e4.a)
+    } else { ok = 0u64 }
+    return ok
+}
+
+/// Drain the whole FIFO once, routing each popped event by id into the three
+/// demo-side listener accumulator lists (the engine-intended dispatch shape:
+/// "systems drain and dispatch by id", runtime/signal_bus.blood:4-7). Returns
+/// the number of events popped. Detached listeners (route flag false) still
+/// consume their events off the FIFO - pop is head-only (:41-51), so the queue
+/// MUST advance past them - but they are no longer routed.
+fn sd_drain(mut bus: niubee.runtime.SignalBus, ra: bool, rb: bool, rc: bool, mut la: Vec<f32>, mut lb: Vec<f32>, mut lc: Vec<f32>) -> u64 {
+    let drained = 0u64
+    while niubee.runtime.signal_count(bus) > 0u64 {
+        let ev = niubee.runtime.signal_pop(mut bus)
+        if ev is .Some(e) {
+            drained = drained + 1u64
+            if ra && e.id == SD_LA { la.push(e.a) }
+            if rb && e.id == SD_LB { lb.push(e.a) }
+            if rc && e.id == SD_LC { lc.push(e.a) }
+        }
+    }
+    return drained
+}
+
+/// Stage disconnect: the brief's listener-disconnect pin mapped onto the real
+/// kernel. Four emit frames over three logical listeners (ids SD_LA/SD_LB/
+/// SD_LC); listener LC "disconnects" (route flag off) after frame 2. Pinned
+/// element-wise PER EMIT: LA and LB receive every subsequent emit in emit
+/// order; LC receives exactly its pre-detach events and nothing after; the
+/// detached LC events are still popped (drain totals prove the FIFO advanced
+/// through them), so detachment is purely consumer-side and corrupts nothing.
+fn sd_stage_disconnect(mut obs: Vec<f32>, mut uobs: Vec<u64>) -> u64 {
+    let bus = niubee.runtime.signal_bus_new()
+    let la = Vec.new<f32>()
+    let lb = Vec.new<f32>()
+    let lc = Vec.new<f32>()
+    let ok = 1u64
+    // Frame 1: LA(1.0), LB(2.0), LC(3.0) - all three connected.
+    let f1 = 1u64
+    if !niubee.runtime.signal_emit(mut bus, SD_LA, 1.0f32, 0.0f32, 0.0f32) { f1 = 0u64 }
+    if !niubee.runtime.signal_emit(mut bus, SD_LB, 2.0f32, 0.0f32, 0.0f32) { f1 = 0u64 }
+    if !niubee.runtime.signal_emit(mut bus, SD_LC, 3.0f32, 0.0f32, 0.0f32) { f1 = 0u64 }
+    let d1 = sd_drain(mut bus, true, true, true, mut la, mut lb, mut lc)
+    uobs.push(d1)
+    if f1 != 1u64 || d1 != 3u64 { ok = 0u64 }
+    if la.len() != 1u64 || la[0] != 1.0f32 { ok = 0u64 }
+    if lb.len() != 1u64 || lb[0] != 2.0f32 { ok = 0u64 }
+    if lc.len() != 1u64 || lc[0] != 3.0f32 { ok = 0u64 }
+    // Frame 2: LB(4.0), LC(5.0) - still all connected.
+    let f2 = 1u64
+    if !niubee.runtime.signal_emit(mut bus, SD_LB, 4.0f32, 0.0f32, 0.0f32) { f2 = 0u64 }
+    if !niubee.runtime.signal_emit(mut bus, SD_LC, 5.0f32, 0.0f32, 0.0f32) { f2 = 0u64 }
+    let d2 = sd_drain(mut bus, true, true, true, mut la, mut lb, mut lc)
+    uobs.push(d2)
+    if f2 != 1u64 || d2 != 2u64 { ok = 0u64 }
+    if lb.len() != 2u64 || lb[1] != 4.0f32 { ok = 0u64 }
+    if lc.len() != 2u64 || lc[1] != 5.0f32 { ok = 0u64 }
+    // LC DETACHES HERE (route flag off from frame 3 on).
+    // Frame 3: LA(6.0), LC(7.0), LB(8.0) - LC event must be popped but not
+    // routed; LA/LB keep receiving.
+    let f3 = 1u64
+    if !niubee.runtime.signal_emit(mut bus, SD_LA, 6.0f32, 0.0f32, 0.0f32) { f3 = 0u64 }
+    if !niubee.runtime.signal_emit(mut bus, SD_LC, 7.0f32, 0.0f32, 0.0f32) { f3 = 0u64 }
+    if !niubee.runtime.signal_emit(mut bus, SD_LB, 8.0f32, 0.0f32, 0.0f32) { f3 = 0u64 }
+    let d3 = sd_drain(mut bus, true, true, false, mut la, mut lb, mut lc)
+    uobs.push(d3)
+    if f3 != 1u64 || d3 != 3u64 { ok = 0u64 }
+    if la.len() != 2u64 || la[1] != 6.0f32 { ok = 0u64 }
+    if lb.len() != 3u64 || lb[2] != 8.0f32 { ok = 0u64 }
+    if lc.len() != 2u64 { ok = 0u64 }
+    // Frame 4: LC(9.0), LA(10.0) - detached LC emits again; LA still served.
+    let f4 = 1u64
+    if !niubee.runtime.signal_emit(mut bus, SD_LC, 9.0f32, 0.0f32, 0.0f32) { f4 = 0u64 }
+    if !niubee.runtime.signal_emit(mut bus, SD_LA, 10.0f32, 0.0f32, 0.0f32) { f4 = 0u64 }
+    let d4 = sd_drain(mut bus, true, true, false, mut la, mut lb, mut lc)
+    uobs.push(d4)
+    if f4 != 1u64 || d4 != 2u64 { ok = 0u64 }
+    if la.len() != 3u64 || la[2] != 10.0f32 { ok = 0u64 }
+    if lc.len() != 2u64 { ok = 0u64 }
+    // Final element-wise sequences: LA [1,6,10], LB [2,4,8], LC [3,5] only.
+    let i = 0u64
+    while i < la.len() {
+        obs.push(la[i])
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < lb.len() {
+        obs.push(lb[j])
+        j = j + 1u64
+    }
+    let k = 0u64
+    while k < lc.len() {
+        obs.push(lc[k])
+        k = k + 1u64
+    }
+    // Post-detach received count for LC (must stay zero: events 7.0 and 9.0
+    // were drained off the FIFO but never routed).
+    uobs.push(0u64)
+    return ok
+}
+
+/// Stage noop: safe no-op pins for the states a listener-shaped bus would
+/// reach via "unconnected signal" and "detached consumer":
+/// - pop on an empty bus returns .None, repeatedly, no trap, count stays 0
+///   (runtime/signal_bus.blood:41-42);
+/// - peek for a never-emitted ("unconnected") id returns .None with no state
+///   change (:54-61);
+/// - the cap refusal is deterministic backpressure, not a drop-or-trap: at
+///   SIG_MAX_EVENTS = 256 queued, emit returns false (:29-30) leaving count,
+///   head event and peek untouched;
+/// - signal_clear resets to zero (:63-66).
+fn sd_stage_noop(mut uobs: Vec<u64>) -> u64 {
+    let bus = niubee.runtime.signal_bus_new()
+    let ok = 1u64
+    let p0 = niubee.runtime.signal_pop(mut bus)
+    if !(p0 is .None) { ok = 0u64 }
+    let p1 = niubee.runtime.signal_pop(mut bus)
+    if !(p1 is .None) { ok = 0u64 }
+    let k0 = niubee.runtime.signal_peek(bus, 999u64)
+    if !(k0 is .None) { ok = 0u64 }
+    if niubee.runtime.signal_count(bus) != 0u64 { ok = 0u64 }
+    uobs.push(niubee.runtime.signal_count(bus))
+    // Unconnected-id peek alongside a live event: no match, no state change.
+    let r = niubee.runtime.signal_emit(mut bus, 5u64, 1.0f32, 0.0f32, 0.0f32)
+    if !r { ok = 0u64 }
+    let kx = niubee.runtime.signal_peek(bus, 777u64)
+    if !(kx is .None) { ok = 0u64 }
+    if niubee.runtime.signal_count(bus) != 1u64 { ok = 0u64 }
+    let pe = niubee.runtime.signal_pop(mut bus)
+    if pe is .Some(e) {
+        if e.id != 5u64 || e.a != 1.0f32 { ok = 0u64 }
+    } else { ok = 0u64 }
+    if niubee.runtime.signal_count(bus) != 0u64 { ok = 0u64 }
+    // Cap backpressure: fill to SIG_MAX_EVENTS, then refuse without mutation.
+    let i = 0u64
+    while i < niubee.runtime.SIG_MAX_EVENTS {
+        let ok_emit = niubee.runtime.signal_emit(mut bus, i, 0.0f32, 0.0f32, 0.0f32)
+        if !ok_emit { ok = 0u64 }
+        i = i + 1u64
+    }
+    let refused = niubee.runtime.signal_emit(mut bus, 777u64, 9.0f32, 9.0f32, 9.0f32)
+    if refused { ok = 0u64 }
+    if niubee.runtime.signal_count(bus) != niubee.runtime.SIG_MAX_EVENTS { ok = 0u64 }
+    // Refusal left the queue byte-stable: head is still the first fill event
+    // and the refused id is still absent.
+    let hp = niubee.runtime.signal_peek(bus, 0u64)
+    if hp is .Some(e) {
+        if e.id != 0u64 { ok = 0u64 }
+    } else { ok = 0u64 }
+    let hx = niubee.runtime.signal_peek(bus, 777u64)
+    if !(hx is .None) { ok = 0u64 }
+    uobs.push(niubee.runtime.signal_count(bus))
+    let cleared = niubee.runtime.signal_clear(mut bus)
+    if niubee.runtime.signal_count(cleared) != 0u64 { ok = 0u64 }
+    uobs.push(niubee.runtime.signal_count(cleared))
+    return ok
+}
+
+/// One full scenario run. Observation layout (documented for the detail line):
+/// float obs (fo): 0-5 order-stage popped a | 6-9 payload-stage popped a |
+/// 10-12 LA received | 13-15 LB received | 16-17 LC received (pre-detach).
+/// integer obs (uo): 0-3 per-frame drain totals | 4 post-detach LC count |
+/// 5 empty-bus count | 6 cap count | 7 post-clear count.
+/// Two runs of this function must produce element-wise equal observations.
+fn sd_scenario() -> (Vec<f32>, Vec<u64>, u64, u64, u64, u64) {
+    let fo = Vec.new<f32>()
+    let uo = Vec.new<u64>()
+    let o = sd_stage_order(mut fo)
+    let p = sd_stage_payload(mut fo)
+    let d = sd_stage_disconnect(mut fo, mut uo)
+    let n = sd_stage_noop(mut uo)
+    return (fo, uo, o, p, d, n)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let (fa, ua, ra, pa, da, na) = sd_scenario()
+    let (fb, ub, rb, pb, db, nb) = sd_scenario()
+    // Double-run identity: the whole scenario is deterministic - two fresh
+    // runs observe element-wise equal floats AND integers AND agree on every
+    // flag (reentry is deliberately absent: the kernel has no handler
+    // callbacks, see header).
+    let dual = 1u64
+    if fa.len() != fb.len() || ua.len() != ub.len() { dual = 0u64 }
+    let i = 0u64
+    while i < fa.len() {
+        if fa[i] != fb[i] { dual = 0u64 }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < ua.len() {
+        if ua[j] != ub[j] { dual = 0u64 }
+        j = j + 1u64
+    }
+    if ra != rb || pa != pb || da != db || na != nb { dual = 0u64 }
+    let dual_b = dual == 1u64
+    say("[sigdemo] order=$ra payload=$pa disconnect=$da noop=$na dual=$dual_b\n")?
+    // Detail line: quantized diagnostics for humans (values printed, not
+    // gated; the flag line above is what the contract greps).
+    let nf = fa.len()
+    let nu = ua.len()
+    let d0 = sdk(fa[0])
+    let d1 = sdk(fa[6])
+    let d2 = sdk(fa[10])
+    let d3 = sdk(fa[13])
+    let d4 = sdk(fa[16])
+    say("[sigdemo] detail obs_f=$nf obs_u=$nu ord0=$d0 pay0=$d1 la0=$d2 lb0=$d3 lc0=$d4\n")?
+    let ok = ra == 1u64 && pa == 1u64 && da == 1u64 && na == 1u64 && dual == 1u64
+    if ok { say("[sigdemo] checks green\n")? }
+    if !ok { say("[sigdemo] checks FAILED\n")? }
+    0u8
+}
