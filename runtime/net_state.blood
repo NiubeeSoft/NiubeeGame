@@ -1,0 +1,100 @@
+namespace niubee.runtime
+
+/// Net milli quantization (campaign 4 round 3): converts an f32 simulation value into a
+/// deterministic u64 milli-unit word - fingerprint infrastructure in minimal deterministic
+/// form. Scales by one thousand and offsets by ten million before truncating, so negative
+/// values stay representable and identical inputs always produce identical words; sub-milli
+/// divergence is masked by design (documented trade-off following the me_fold precedent).
+/// Composes float scaling and integer truncation, feeding world_state_vec.
+fn net_milli(v: f32) -> u64 {
+    return (v * 1000.0f32 + 10000000.0f32).to_i64().to_u64()
+}
+
+
+/// Net flag (campaign 4 round 3): maps a bool to its zero-or-one u64 lane value -
+/// fingerprint helper infrastructure in minimal deterministic form. Keeps boolean state
+/// (ground contact, jump cut, entity life, flight, chase) inside the integer-only state
+/// vector so the fingerprint never depends on bool representation details.
+fn net_flag(b: bool) -> u64 {
+    if b { return 1u64 }
+    return 0u64
+}
+
+
+/// World state vec (campaign 4 round 3): serializes the simulation-relevant World state into
+/// a fixed-order u64 vector - lockstep desync-detection infrastructure in minimal
+/// deterministic form. Emits the player body (positions, velocities and half-extents in
+/// truncated milli-units, the ground flag, coyote and jump-buffer counters, the jump-cut
+/// flag), the global scalars (tick, collected, ent_n, plat_n, respawn point), then per
+/// active platform (rect plus motion lanes) and per active entity (body, kind, flags,
+/// sleep counter, animation selection, patrol bounds), all iterated in insertion order over
+/// the active prefix only - inactive array slots cannot affect simulation and are excluded.
+/// Composes milli quantization and flag mapping, complementing seq_checksum with a locatable
+/// snapshot for vec_first_diff divergence diagnosis. Clamps plat_n/ent_n defensively to the
+/// fixed array bounds.
+pub fn world_state_vec(w: World) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    out.push(net_milli(w.player.x))
+    out.push(net_milli(w.player.y))
+    out.push(net_milli(w.player.vx))
+    out.push(net_milli(w.player.vy))
+    out.push(net_milli(w.player.hw))
+    out.push(net_milli(w.player.hh))
+    out.push(net_flag(w.player.on_ground))
+    out.push(net_milli(w.player.py))
+    out.push(w.player.coyote)
+    out.push(w.player.jbuf)
+    out.push(net_flag(w.player.cut))
+    out.push(w.tick)
+    out.push(w.collected)
+    out.push(w.ent_n)
+    out.push(w.plat_n)
+    out.push(net_milli(w.respawn_x))
+    out.push(net_milli(w.respawn_y))
+    let np = if w.plat_n < 8u64 { w.plat_n } else { 8u64 }
+    let i = 0u64
+    while i < np {
+        out.push(net_milli(w.plats[i].x))
+        out.push(net_milli(w.plats[i].y))
+        out.push(net_milli(w.plats[i].w))
+        out.push(net_milli(w.plats[i].h))
+        out.push(net_milli(w.plat_vx[i]))
+        out.push(net_milli(w.plat_lo[i]))
+        out.push(net_milli(w.plat_hi[i]))
+        out.push(net_milli(w.plat_dx[i]))
+        i = i + 1u64
+    }
+    let ne = if w.ent_n < 256u64 { w.ent_n } else { 256u64 }
+    let j = 0u64
+    while j < ne {
+        let e = w.ents[j]
+        out.push(net_milli(e.x))
+        out.push(net_milli(e.y))
+        out.push(net_milli(e.vx))
+        out.push(net_milli(e.vy))
+        out.push(net_milli(e.hw))
+        out.push(net_milli(e.hh))
+        out.push(net_flag(e.alive))
+        out.push(e.kind)
+        out.push(net_flag(e.fly))
+        out.push(net_flag(e.chase))
+        out.push(e.sleep)
+        out.push(e.anim_id)
+        out.push(e.anim_tile)
+        out.push(net_milli(w.ent_lo[j]))
+        out.push(net_milli(w.ent_hi[j]))
+        out.push(net_milli(w.ent_speed[j]))
+        j = j + 1u64
+    }
+    return out
+}
+
+
+/// World fingerprint (campaign 4 round 3): hashes the serialized World state into a single
+/// u64 - lockstep sync-check infrastructure in minimal deterministic form. Composes
+/// world_state_vec and seq_checksum so two peers compare one word per beat and exchange full
+/// state vectors only on mismatch; identical worlds always fingerprint identically on native
+/// and WASM because the underlying quantization is pure integer-truncated arithmetic.
+pub fn world_fingerprint(w: World) -> u64 {
+    return seq_checksum(world_state_vec(w))
+}

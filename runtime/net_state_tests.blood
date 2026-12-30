@@ -1,0 +1,50 @@
+namespace niubee.runtime
+
+test "engine: world state vec fingerprints identical runs and localizes divergence" {
+    // Two worlds built and stepped identically produce identical state vectors.
+    let wa = new_world()
+    spawn_player(mut wa, 50.0f32, 100.0f32, 12.0f32, 12.0f32)
+    let wb = new_world()
+    spawn_player(mut wb, 50.0f32, 100.0f32, 12.0f32, 12.0f32)
+    let inp = Input { left: false, right: true, jump: false }
+    let i = 0u64
+    while i < 30u64 {
+        step_tick(mut wa, inp)
+        step_tick(mut wb, inp)
+        i = i + 1u64
+    }
+    let va = world_state_vec(wa)
+    let vb = world_state_vec(wb)
+    assert va.len() == vb.len()
+    assert va.len() == 17u64
+    let k = 0u64
+    while k < va.len() {
+        assert va[k] == vb[k]
+        k = k + 1u64
+    }
+    // Fingerprints of identical runs match and equal the sequence checksum.
+    assert world_fingerprint(wa) == world_fingerprint(wb)
+    assert world_fingerprint(wa) == seq_checksum(va)
+    // A one-tick input perturbation changes the fingerprint inside the player block.
+    let wc = new_world()
+    spawn_player(mut wc, 50.0f32, 100.0f32, 12.0f32, 12.0f32)
+    let j = 0u64
+    while j < 30u64 {
+        if j == 15u64 {
+            step_tick(mut wc, Input { left: true, right: false, jump: false })
+        } else {
+            step_tick(mut wc, inp)
+        }
+        j = j + 1u64
+    }
+    let vc = world_state_vec(wc)
+    assert vc.len() == va.len()
+    assert world_fingerprint(wc) != world_fingerprint(wa)
+    assert vec_first_diff(va, vc) < 11u64
+    // An untouched fresh world has the fixed scalar-only length and a stable fingerprint.
+    let w0 = new_world()
+    let v0 = world_state_vec(w0)
+    assert v0.len() == 17u64
+    assert world_fingerprint(w0) == seq_checksum(v0)
+    assert world_fingerprint(w0) == world_fingerprint(new_world())
+}
