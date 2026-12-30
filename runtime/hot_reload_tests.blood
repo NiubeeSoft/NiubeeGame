@@ -37,3 +37,24 @@ test "engine: hot-reload tracker detects stamp changes within capacity" {
     assert hr_poll(mut t2, 5u64, sb)
     assert !hr_poll(mut t2, 5u64, sb)
 }
+
+test "engine: reload director step classifies quiet swapped and refused" {
+    // A fresh tracker's first poll with a successful load swaps.
+    let t = hr_new()
+    let s1 = hr_stamp(1u64, 100u64)
+    assert rd_step(mut t, 7u64, s1, true) is .Swapped
+    // An unchanged stamp is quiet regardless of the load flag.
+    assert rd_step(mut t, 7u64, s1, true) is .Quiet
+    assert rd_step(mut t, 7u64, s1, false) is .Quiet
+    // A changed stamp with a failed load refuses (previous state kept upstream).
+    let s2 = hr_stamp(2u64, 100u64)
+    assert rd_step(mut t, 7u64, s2, false) is .Refused
+    // The refused stamp is recorded: re-polling it stays quiet until the file changes.
+    assert rd_step(mut t, 7u64, s2, false) is .Quiet
+    // A later valid change swaps again.
+    let s3 = hr_stamp(3u64, 200u64)
+    assert rd_step(mut t, 7u64, s3, true) is .Swapped
+    // Other assets track independently through the director.
+    assert rd_step(mut t, 8u64, s1, true) is .Swapped
+    assert rd_step(mut t, 8u64, s1, true) is .Quiet
+}

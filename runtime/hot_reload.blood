@@ -63,3 +63,27 @@ pub fn hr_poll(mut t: HrTracker, id: u64, stamp: u64) -> bool {
     t.stamps.push(stamp)
     return true
 }
+
+
+/// Reload director event (campaign 4 round 14): the three outcomes of a director step -
+/// decision-kernel vocabulary in minimal deterministic form. Quiet means the asset stamp
+/// is unchanged (nothing to do); Swapped means the stamp changed and the caller's typed
+/// load succeeded (new state is live); Refused means the stamp changed but the load did
+/// not, so the previous state stays live per the fail-safe wrappers' contract.
+pub enum RdEvent { Quiet, Swapped, Refused }
+
+
+/// Reload director step (campaign 4 round 14): classifies one asset poll into a director
+/// event - the deterministic decision core of the Tier-1 data-hot-reload story in minimal
+/// form. Composes hr_poll for change detection: an unchanged stamp is Quiet; a changed
+/// stamp reports Swapped when the caller's typed load succeeded and Refused when it did
+/// not. The tracker advances on every changed stamp, so a genuinely bad file stays quiet
+/// until its mtime/size evolve again - write-completion retries come from the stamp
+/// changing, not from re-polling the same stamp. Pure: no filesystem, no effects; the
+/// host side feeds stat-derived stamps (hr_stamp of Fs.stat modified/len) and try_load
+/// results, completing the first implementable increment of the reload-director design.
+pub fn rd_step(mut t: HrTracker, id: u64, stamp: u64, loaded: bool) -> RdEvent {
+    if !hr_poll(mut t, id, stamp) { return RdEvent.Quiet }
+    if loaded { return RdEvent.Swapped }
+    return RdEvent.Refused
+}
