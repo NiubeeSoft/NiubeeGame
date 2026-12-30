@@ -73,6 +73,7 @@ let warmupUntil = D;                // ungated idle window: initial warmup, re-a
 let corruptWord = -1;               // test hook: wire-word override for the burst (-1 = flip bit0)
 let corruptCount = 0;               // test hook: remaining corrupted sends in the burst
 let recoveries = 0;                 // completed desync recoveries (test surface)
+let helloAcked = {};                // peerId -> true: one-shot HELLO acknowledgment (storm guard)
 let dbgCorrupted = 0;               // corrupted sends fired (test surface)
 let dbgLastSend = "";               // last outgoing wire word (test surface)
 let dbgPx = 0, dbgPy = 0;           // last rendered player position (test surface)
@@ -148,7 +149,16 @@ function onMsg(ev) {
   if (m.t === "HELLO") {
     peerSeen = true;
     if (!(m.id in received)) received[m.id] = {};
-    post({ t:"HELLO" });
+    // Acknowledge ONCE per peer. Answering every HELLO with a HELLO is an unbounded
+    // message generator (each delivery spawns exactly one more), which saturates the
+    // event loop on slower runners and starves the tick pacing - the one-shot ACK
+    // keeps late-join discovery without the perpetual chain.
+    if (!helloAcked[m.id]) { helloAcked[m.id] = true; post({ t:"HELLO_ACK" }); }
+    return;
+  }
+  if (m.t === "HELLO_ACK") {
+    peerSeen = true;
+    if (!(m.id in received)) received[m.id] = {};
     return;
   }
   if (m.t === "INPUT") {
