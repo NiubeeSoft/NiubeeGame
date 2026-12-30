@@ -15,13 +15,19 @@ pub fn synth_voice(freq0: f32, freq1: f32, seconds: f32, sr: u32, square: bool) 
     let frames = (seconds * sr.to_f32()).to_u64()
     let out = Vec.with_capacity<f32>(frames)
     let tau = 6.2831853f32
+    // Campaign-4 round 61 bug fix: the phase ACCUMULATES across samples. The
+    // pre-fix code recomputed every sample's phase from a stale zero, collapsing
+    // a constant-frequency voice toward DC - found by the audio-demo consumer
+    // proof whose spectral stage showed a DC-dominated spectrum (b0=3.89 vs
+    // b3=0.77). Unit tests never checked pitch content, hence unnoticed.
     let phase = 0.0f32
     let inv_sr = 1.0f32 / sr.to_f32()
     for i in 0..frames {
         let t = i.to_f32() * inv_sr
         let frac = if seconds > 0.0f32 { t / seconds } else { 0.0f32 }
         let f = freq0 + (freq1 - freq0) * frac
-        let ph = phase + tau * f * inv_sr
+        phase = phase + tau * f * inv_sr
+        let ph = phase
         let env = if frac > 1.0f32 { 0.0f32 } else { 1.0f32 - frac * 0.85f32 }
         let wave = if square { if std.f32.sin(ph) >= 0.0f32 { 0.7f32 } else { -0.7f32 } } else { std.f32.sin(ph) }
         out.push(wave * env)

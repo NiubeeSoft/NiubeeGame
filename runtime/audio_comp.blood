@@ -390,7 +390,17 @@ pub fn aud_render_frame(mut w: AudioWorld, dt: f32) -> Vec<f32> {
             let vib = 1.0f32 + p.vib_depth * std.f32.sin(6.2831853f32 * p.vib_rate * p.vib_t)
             let ph = p.playhead + dt * p.pitch_scale * vib
             if p.is_loop {
-                while ph >= p.stream_len { ph = ph - p.stream_len }
+                // Campaign-4 round 61 bug fix: mirror aud_step's region branch so
+                // the render advance and the step advance share ONE wrap semantic.
+                // Pre-fix this wrapped by whole stream_len while aud_step wrapped
+                // inside [loop_start, loop_end), drifting playheads apart whenever
+                // both advancers ran (found by the audio-demo consumer proof).
+                if p.loop_end > p.loop_start {
+                    let period = p.loop_end - p.loop_start
+                    while ph >= p.loop_end { ph = ph - period }
+                } else {
+                    while ph >= p.stream_len { ph = ph - p.stream_len }
+                }
             } else if ph >= p.stream_len {
                 ph = p.stream_len
                 w.players[i].playing = false

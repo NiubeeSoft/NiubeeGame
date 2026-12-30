@@ -2,11 +2,12 @@ namespace input.demo
 
 // Input subsystem consumer proof (gap re-survey finding F-D): the first
 // legitimate headless consumer of the input kernels - input_map bindings,
-// the ia_rebind runtime action layer, gamepad_profile and touch_to_pad -
-// driven entirely by synthetic InputSample-like records. Closes the
-// zero-consumer status: gamepad_profile.blood previously had no consumer
-// outside its own tests, input_actions/touch were probe-gated only, and
-// wasm-web reached pads through the JS DOM instead of touch_to_pad.
+// the ia_rebind runtime action layer, gamepad_profile, touch_to_pad and the
+// iev event queue/dispatch kernel - driven entirely by synthetic
+// InputSample-like records. Closes the zero-consumer status:
+// gamepad_profile.blood previously had no consumer outside its own tests,
+// input_actions/touch were probe-gated only, wasm-web reached pads through
+// the JS DOM instead of touch_to_pad, and input_events was probe-only.
 //
 // Deterministic and timing-free on purpose: no real hardware, no wall clock,
 // no std.perf anywhere (the wasip1 zero-stub is pinned fail-closed in CI and
@@ -36,6 +37,13 @@ namespace input.demo
 //   touch      - touch_to_pad over synthetic coordinates equals the
 //                documented v1 zone layout (runtime/touch.blood:8-15)
 //                field-wise within 1e-6, plus the no-touch PAD_ZERO pin.
+//   iev        - iev_queue_new/iev_push/iev_drain/iev_translate over a
+//                deterministic 5-frame synthetic source script: element-wise
+//                kind/code/order/payload assertions against the documented
+//                translate table (runtime/input_events.blood:80-131), the
+//                fixed-capacity overflow refusal pinned fail-closed, and one
+//                translated event cross-checked against the rebound ACT_FIRE
+//                query path of the rebind stage.
 // The whole scenario runs twice; every observation and flag must be
 // element-wise equal (double-run identity). Values are printed for humans;
 // the greppable lines gate the shape (rng-demo/perf-demo precedent).
@@ -59,6 +67,17 @@ const ID_AXIS_RAWS: [f32; 5] = [0.1f32, 0.2f32, 0.5f32, -0.7f32, 0.0f32]
 
 /// Action deadzone shared by both axis bindings.
 const ID_DZ: f32 = 0.2f32
+
+/// Event kind values mirrored from the documented table at
+/// runtime/input_events.blood:17-26; stage 7 asserts against the doc, not
+/// against the implementation's own output (same philosophy as id_expect_axis).
+const EV_KEY_PRESSED: u64 = 0u64
+const EV_KEY_RELEASED: u64 = 1u64
+const EV_MOUSE_MOTION: u64 = 2u64
+const EV_MOUSE_BUTTON_PRESSED: u64 = 3u64
+const EV_MOUSE_BUTTON_RELEASED: u64 = 4u64
+const EV_ACTION_PRESSED: u64 = 5u64
+const EV_ACTION_RELEASED: u64 = 6u64
 
 /// Write a string to stdout (the per-package say precedent from scene-tool).
 fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -338,22 +357,137 @@ fn id_stage_touch(mut obs: Vec<i64>) -> u64 {
     return ok
 }
 
+/// Stage 7: the sixth input kernel - iev_* queue/dispatch
+/// (runtime/input_events.blood:47-131, previously probe-only). A
+/// deterministic 5-frame synthetic source script runs through iev_translate
+/// over a 2-action InputMap; every drained frame is asserted element-wise
+/// (kind/code/payload, insertion order preserved) against the hand-computed
+/// table below, the fixed-capacity overflow refusal is pinned fail-closed,
+/// and one translated event is cross-checked against the rebound ACT_FIRE
+/// query path of stages 1+2.
+fn id_stage_iev(mut obs: Vec<i64>) -> u64 {
+    let ok = 1u64
+    // 2-action map: action 0 = forward key bit (ID_KEY_NEW), action 1 = mouse
+    // left button (bit 0).
+    let m = niubee.runtime.im_new()
+    assert niubee.runtime.im_bind(mut m, 0u64, niubee.runtime.IM_B_KEY, ID_KEY_NEW.to_u64(), 0.0f32)
+    assert niubee.runtime.im_bind(mut m, 1u64, niubee.runtime.IM_B_BTN, 1u64, 0.0f32)
+    // Hand-computed expectation table for the 5-frame script. iev_translate
+    // emits key edges first, then mouse-button edges, then one motion event,
+    // then action edges in ascending action id (runtime/input_events
+    // .blood:81-128):
+    //   f0 keys=FWD          -> KEY_PRESSED(3), ACTION_PRESSED(0)
+    //   f1 keys=FWD (held)   -> nothing
+    //   f2 btns=left, motion -> KEY_RELEASED(3), MOUSE_BUTTON_PRESSED(0),
+    //                           MOUSE_MOTION(x=5,y=-2), ACTION_RELEASED(0),
+    //                           ACTION_PRESSED(1)
+    //   f3 btns held         -> nothing
+    //   f4 all released      -> MOUSE_BUTTON_RELEASED(0), ACTION_RELEASED(1)
+    let exp_counts: [u64; 5] = [2u64, 0u64, 5u64, 0u64, 2u64]
+    let exp_kinds: [u64; 9] = [EV_KEY_PRESSED, EV_ACTION_PRESSED, EV_KEY_RELEASED, EV_MOUSE_BUTTON_PRESSED, EV_MOUSE_MOTION, EV_ACTION_RELEASED, EV_ACTION_PRESSED, EV_MOUSE_BUTTON_RELEASED, EV_ACTION_RELEASED]
+    let exp_codes: [u64; 9] = [3u64, 0u64, 3u64, 0u64, 0u64, 0u64, 1u64, 0u64, 1u64]
+    let q = niubee.runtime.iev_queue_new()
+    let t = 0u64
+    let ei = 0u64
+    while t < 5u64 {
+        let src = niubee.runtime.input_source_new()
+        if t == 0u64 || t == 1u64 { src.keys = ID_KEY_NEW }
+        if t == 2u64 || t == 3u64 { src.btns = 1u32 }
+        if t == 2u64 { src.mdx = 5.0f32 }
+        if t == 2u64 { src.mdy = -2.0f32 }
+        niubee.runtime.iev_translate(mut q, src, m)
+        let out = Vec.new<niubee.runtime.InputEvent>()
+        let n = niubee.runtime.iev_drain(mut q, mut out)
+        obs.push(n.to_i64())
+        if n != exp_counts[t] { ok = 0u64 }
+        let j = 0u64
+        while j < n {
+            let e = out[j]
+            obs.push(e.kind.to_i64())
+            obs.push(e.code.to_i64())
+            obs.push(id_q(e.x))
+            obs.push(id_q(e.y))
+            if e.kind != exp_kinds[ei] { ok = 0u64 }
+            if e.code != exp_codes[ei] { ok = 0u64 }
+            // Payload pin: only the motion event carries deltas (exact - the
+            // literals round-trip bit-exactly); every other kind carries zeros.
+            if e.kind == EV_MOUSE_MOTION {
+                if e.x != 5.0f32 || e.y != -2.0f32 { ok = 0u64 }
+            } else {
+                if e.x != 0.0f32 || e.y != 0.0f32 { ok = 0u64 }
+            }
+            ei = ei + 1u64
+            j = j + 1u64
+        }
+        // Drain empties the queue completely (FIFO semantics).
+        assert niubee.runtime.iev_pending(q) == 0u64
+        t = t + 1u64
+    }
+    // Overflow refusal pinned fail-closed: at IEV_MAX_QUEUE capacity the push
+    // is refused, counted (never silent), and the queue keeps its contents
+    // (runtime/input_events.blood:52-59). Loud asserts: a broken refusal is a
+    // broken contract, not a flag flip.
+    let big = niubee.runtime.iev_queue_new()
+    let i = 0u64
+    while i < niubee.runtime.IEV_MAX_QUEUE {
+        assert niubee.runtime.iev_push(mut big, EV_KEY_PRESSED, i, 0.0f32, 0.0f32)
+        i = i + 1u64
+    }
+    assert !niubee.runtime.iev_push(mut big, EV_KEY_PRESSED, 999u64, 0.0f32, 0.0f32)
+    assert big.dropped == 1u64
+    assert niubee.runtime.iev_pending(big) == niubee.runtime.IEV_MAX_QUEUE
+    obs.push(1i64)
+    // Cross-check against the stages 1+2 action-binding path: the same source
+    // frame that fires the rebound ACT_FIRE through input_button_b must yield
+    // the same logical action through iev_translate (ACTION_PRESSED carrying
+    // the ACT_FIRE id) when the InputMap binds ACT_FIRE to the same key mask.
+    // The legacy pre-rebind bindings must NOT fire on that source - the stage-1
+    // rebind discrimination holds on the event path too.
+    let xb = niubee.runtime.input_bindings_new()
+    assert niubee.runtime.ia_rebind(mut xb, niubee.runtime.ACT_FIRE, ID_KEY_NEW)
+    let xs = niubee.runtime.input_source_new()
+    xs.keys = ID_KEY_NEW
+    let via_bound = niubee.runtime.input_button_b(niubee.runtime.ACT_FIRE, xs, xb)
+    let legacy = niubee.runtime.input_bindings_new()
+    let via_legacy = niubee.runtime.input_button_b(niubee.runtime.ACT_FIRE, xs, legacy)
+    let xm = niubee.runtime.im_new()
+    assert niubee.runtime.im_bind(mut xm, niubee.runtime.ACT_FIRE, niubee.runtime.IM_B_KEY, ID_KEY_NEW.to_u64(), 0.0f32)
+    let xq = niubee.runtime.iev_queue_new()
+    niubee.runtime.iev_translate(mut xq, xs, xm)
+    let xout = Vec.new<niubee.runtime.InputEvent>()
+    let xn = niubee.runtime.iev_drain(mut xq, mut xout)
+    let saw_fire = false
+    let xi = 0u64
+    while xi < xn {
+        if xout[xi].kind == EV_ACTION_PRESSED && xout[xi].code == niubee.runtime.ACT_FIRE { saw_fire = true }
+        xi = xi + 1u64
+    }
+    // Exactly two events on that frame: KEY_PRESSED(bit 3) + ACTION_PRESSED(ACT_FIRE).
+    obs.push(if via_bound { 1i64 } else { 0i64 })
+    obs.push(if via_legacy { 0i64 } else { 1i64 })
+    obs.push(if saw_fire { 1i64 } else { 0i64 })
+    obs.push(if xn == 2u64 { 1i64 } else { 0i64 })
+    if !via_bound || via_legacy || !saw_fire || xn != 2u64 { ok = 0u64 }
+    return ok
+}
+
 /// One full scenario run. Returns the observation series (every per-sample
-/// result, element-wise comparable) plus the six stage flags. Two runs of
+/// result, element-wise comparable) plus the seven stage flags. Two runs of
 /// this function must produce element-wise equal series and equal flags.
-fn id_scenario() -> (Vec<i64>, u64, u64, u64, u64, u64, u64) {
+fn id_scenario() -> (Vec<i64>, u64, u64, u64, u64, u64, u64, u64) {
     let obs = Vec.new<i64>()
     let (rb, fo) = id_stage_rebind(mut obs)
     let ax = id_stage_axis(mut obs)
     let (gp_prof, gp) = id_stage_gp(mut obs)
     let pr = id_stage_profile_rt(gp_prof, mut obs)
     let tc = id_stage_touch(mut obs)
-    return (obs, rb, fo, ax, gp, pr, tc)
+    let iv = id_stage_iev(mut obs)
+    return (obs, rb, fo, ax, gp, pr, tc, iv)
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (oa, ra, fa, aa, ga, pa, ta) = id_scenario()
-    let (ob, rb, fb, ab, gb, pb, tb) = id_scenario()
+    let (oa, ra, fa, aa, ga, pa, ta, ia) = id_scenario()
+    let (ob, rb, fb, ab, gb, pb, tb, ib) = id_scenario()
     // Double-run identity: the whole scenario is deterministic - two fresh
     // runs observe the same element-wise series AND agree on every flag.
     let dual = 1u64
@@ -363,12 +497,12 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         if oa[i] != ob[i] { dual = 0u64 }
         i = i + 1u64
     }
-    if ra != rb || fa != fb || aa != ab || ga != gb || pa != pb || ta != tb { dual = 0u64 }
+    if ra != rb || fa != fb || aa != ab || ga != gb || pa != pb || ta != tb || ia != ib { dual = 0u64 }
     let n = oa.len()
     let dual_b = dual == 1u64
-    say("[inp] rebind=$ra fire_order=$fa axis=$aa gp=$ga profile_rt=$pa touch=$ta dual=$dual_b\n")?
+    say("[inp] rebind=$ra fire_order=$fa axis=$aa gp=$ga profile_rt=$pa touch=$ta iev=$ia dual=$dual_b\n")?
     say("[inp] detail obs_len=$n fire_frames=3,4,6 axis_dz=$ID_DZ\n")?
-    let ok = ra == 1u64 && fa == 1u64 && aa == 1u64 && ga == 1u64 && pa == 1u64 && ta == 1u64 && dual == 1u64
+    let ok = ra == 1u64 && fa == 1u64 && aa == 1u64 && ga == 1u64 && pa == 1u64 && ta == 1u64 && ia == 1u64 && dual == 1u64
     if ok { say("[inp] checks green\n")? }
     if !ok { say("[inp] checks FAILED\n")? }
     0u8
