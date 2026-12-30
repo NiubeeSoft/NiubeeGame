@@ -13,6 +13,14 @@ namespace niubee.runtime
 // so no closures ever enter the simulation path. This first layer is pure
 // structure: construction, lookup and refusal-tested mutation; tick evaluation and
 // Running-state resolution follow in later increments.
+//
+// Round 23 increment 2 adds the tick layer: bt_tick walks every root in
+// insertion order over an allocation-free fixed-capacity frame stack and emits
+// the ordered decision stream (Vec<BtEvent>). Actions fire and succeed
+// immediately - the game owns continuity (resumption across ticks arrives with
+// bt_resolve in the next increment) - and conditions are data comparisons
+// against a caller-owned context vector, mirroring the animation state
+// machine's condition precedent.
 
 /// Maximum nodes in one tree world (lifecycle LC_MAX_NODES precedent).
 pub const BT_MAX_NODES: u64 = 64u64
@@ -34,6 +42,35 @@ pub const BT_STATE_IDLE: u64 = 0u64
 pub const BT_STATE_RUNNING: u64 = 1u64
 pub const BT_STATE_SUCCESS: u64 = 2u64
 pub const BT_STATE_FAILURE: u64 = 3u64
+
+/// Event kinds emitted by bt_tick. v1 carries action invocations only; result
+/// events arrive with the resumption increment.
+pub const BT_EV_ACTION: u64 = 0u64
+
+/// Condition kinds (animation-state-machine data-condition precedent): compare
+/// context slot param_idx against the node's arg threshold. Unknown kinds fail
+/// closed (false), matching asm_cond_true.
+pub const BT_COND_GT: u64 = 0u64    // ctx[param_idx] > arg
+pub const BT_COND_LT: u64 = 1u64    // ctx[param_idx] < arg
+pub const BT_COND_FLAG: u64 = 2u64  // ctx[param_idx] != 0 (boolean-style)
+
+/// One decision the tick produced: the game switches on tag (and reads arg) to
+/// apply the effect game-side - the kernel never touches the World (LcCall
+/// contract). node carries the action's stable id.
+@derive(Copy) pub struct BtEvent {
+    /// Action node id the decision belongs to.
+    pub node: u64
+    /// Event kind (BT_EV_*).
+    pub kind: u64
+    /// Game-defined action code.
+    pub tag: u64
+    /// Payload/threshold carried from the node.
+    pub arg: f32
+}
+
+/// Context slots a condition may address (bt_tick's ctx is fixed at this size;
+/// out-of-range param_idx fails closed like the ASM guard precedent).
+pub const BT_CTX_SLOTS: u64 = 8u64
 
 
 /// One behavior-tree node: flat Copy record with id-keyed sibling-chain linkage.
@@ -83,14 +120,9 @@ pub fn bt_find(w: BtWorld, id: u64) -> Option<u64> {
 }
 
 
-/// Add a node - structure-building infrastructure with triple refusal in minimal
-/// deterministic form. Refuses on capacity (BT_MAX_NODES), duplicate id, missing
-/// parent (parents must pre-exist, making cycles structurally impossible) or a
-/// depth beyond BT_MAX_DEPTH (bounded upward walk with a guard counter). New
-/// children append to the parent's sibling chain so evaluation order equals
-/// insertion order; roots (parent BT_NO_PARENT) join the forest unlinked. Composes
-/// bt_find and id-keyed chain walks over the flat table.
-pub fn bt_add(mut w: BtWorld, id: u64, parent: i64, kind: u64, tag: u64, arg: f32) -> bool {
+/// Shared add implementation: every refusal and linkage step in one place so
+/// bt_add and bt_add_custom cannot drift apart.
+fn bt_add_impl(mut w: BtWorld, id: u64, parent: i64, kind: u64, tag: u64, arg: f32, param_idx: u64) -> bool {
     if w.nodes.len() >= BT_MAX_NODES { return false }
     if bt_find(w, id).is_some() { return false }
     if parent >= 0i64 {
@@ -137,10 +169,33 @@ pub fn bt_add(mut w: BtWorld, id: u64, parent: i64, kind: u64, tag: u64, arg: f3
     }
     w.nodes.push(BtNode {
         id: id, parent: parent, first_child: BT_NO_PARENT, next_sibling: BT_NO_PARENT,
-        kind: kind, tag: tag, arg: arg, param_idx: 0u64,
+        kind: kind, tag: tag, arg: arg, param_idx: param_idx,
         state: BT_STATE_IDLE, timer: 0.0f32,
     })
     return true
+}
+
+
+/// Add a node - structure-building infrastructure with triple refusal in minimal
+/// deterministic form. Refuses on capacity (BT_MAX_NODES), duplicate id, missing
+/// parent (parents must pre-exist, making cycles structurally impossible) or a
+/// depth beyond BT_MAX_DEPTH (bounded upward walk with a guard counter). New
+/// children append to the parent's sibling chain so evaluation order equals
+/// insertion order; roots (parent BT_NO_PARENT) join the forest unlinked. Composes
+/// bt_find and id-keyed chain walks over the flat table. Conditions added this
+/// way read context slot zero; bt_add_custom addresses other slots.
+pub fn bt_add(mut w: BtWorld, id: u64, parent: i64, kind: u64, tag: u64, arg: f32) -> bool {
+    return bt_add_impl(mut w, id, parent, kind, tag, arg, 0u64)
+}
+
+
+/// Add a node addressing a specific context slot - the additive companion to
+/// bt_add (session_new/session_new_custom precedent): identical refusals and
+/// linkage, except conditions read ctx[param_idx] instead of always slot zero.
+/// Out-of-range param_idx is not refused here (bt_cond_true fails closed at
+/// evaluation), keeping add-time validation structural only.
+pub fn bt_add_custom(mut w: BtWorld, id: u64, parent: i64, kind: u64, tag: u64, arg: f32, param_idx: u64) -> bool {
+    return bt_add_impl(mut w, id, parent, kind, tag, arg, param_idx)
 }
 
 
@@ -170,4 +225,136 @@ pub fn bt_remove(mut w: BtWorld, id: u64) -> bool {
     }
     w.nodes = kept
     return true
+}
+
+
+/// Condition truth against the caller-owned context vector: data comparison, no
+/// closures (animation-state-machine precedent). Out-of-range slots and unknown
+/// kinds fail closed.
+fn bt_cond_true(nd: BtNode, ctx: [f32; 8]) -> bool {
+    if nd.param_idx >= BT_CTX_SLOTS { return false }
+    let v = ctx[nd.param_idx]
+    if nd.tag == BT_COND_GT { return v > nd.arg }
+    if nd.tag == BT_COND_LT { return v < nd.arg }
+    if nd.tag == BT_COND_FLAG { return v != 0.0f32 }
+    return false
+}
+
+
+/// Resolve a node-id link (first_child/next_sibling space) to a table index.
+/// The none sentinel passes through; a dangling link - impossible through
+/// bt_add/bt_remove, which validate parents and splice chains - fails closed
+/// to none rather than trapping.
+fn bt_link_idx(w: BtWorld, link: i64) -> i64 {
+    if link < 0i64 { return BT_NO_PARENT }
+    let f = bt_find(w, link.to_u64())
+    if f.is_none() { return BT_NO_PARENT }
+    return f.unwrap_or(0u64).to_i64()
+}
+
+
+/// Evaluate one tick: walk every root in insertion order and emit the ordered
+/// decision stream. Sequence fails fast on the first failed child and succeeds
+/// when all children succeed; selector succeeds fast on the first successful
+/// child and fails when all children fail; childless composites take the
+/// vacuous result (sequence succeeds, selector fails). Actions fire a
+/// BT_EV_ACTION event and succeed immediately - the game owns continuity until
+/// the resumption increment (bt_resolve) lands. The explicit frame stack is
+/// fixed-capacity and allocation-free per tick; the depth net is unreachable
+/// through bt_add (add-time cap) and kept as a belt-and-braces guard. dt is
+/// reserved for future timer decorators and deliberately unused in v1.
+pub fn bt_tick(mut w: BtWorld, dt: f32, ctx: [f32; 8]) -> Vec<BtEvent> {
+    let events = Vec.new<BtEvent>()
+    // Frame stacks sized to the depth cap: a top pointer drives push/pop
+    // without ever calling the failing pop (bounded-walk house style).
+    // stk_idx holds resolved table indices; stk_cur holds node-id links
+    // (first_child/next_sibling space) so cursor arithmetic never confuses
+    // the two - the id/index duality that bit the structure layer stays out.
+    let stk_idx = Vec.filled<u64>(BT_MAX_DEPTH + 1u64, 0u64)
+    let stk_cur = Vec.filled<i64>(BT_MAX_DEPTH + 1u64, BT_NO_PARENT)
+    let ri = 0u64
+    while ri < w.nodes.len() {
+        let r = w.nodes[ri]
+        if r.parent == BT_NO_PARENT {
+            // Fresh evaluation per root: stack reset, no pending result.
+            let have_result = false
+            let res = BT_STATE_IDLE
+            // Push the root frame (direct slot write; top pointer semantics).
+            let top = 0i64
+            stk_idx[0u64] = ri
+            stk_cur[0u64] = BT_NO_PARENT
+            while top >= 0i64 {
+                // Depth net: never exceed the cap even on a malformed table.
+                if top >= (BT_MAX_DEPTH + 1u64).to_i64() { break }
+                if have_result {
+                    // Propagate res into the parent frame (the completed
+                    // node's own frame is already popped). Roots need no
+                    // special case: when the last frame pops, top drops below
+                    // zero and the loop ends.
+                    let pi = top.to_u64()
+                    let pnd = w.nodes[stk_idx[pi]]
+                    if pnd.kind == BT_KIND_SEQUENCE {
+                        if res == BT_STATE_FAILURE {
+                            // Fail fast: the sequence dies with its parent chain.
+                            top = top - 1i64
+                        } else if stk_cur[pi] < 0i64 {
+                            // Success with a negative cursor: every child ran.
+                            top = top - 1i64
+                            res = BT_STATE_SUCCESS
+                        } else {
+                            // The main loop picks the child the cursor names.
+                            have_result = false
+                        }
+                    } else {
+                        // Selector branch.
+                        if res == BT_STATE_SUCCESS {
+                            // Succeed fast: later branches stay unevaluated.
+                            top = top - 1i64
+                        } else if stk_cur[pi] < 0i64 {
+                            // Failure with a negative cursor: all children ran.
+                            top = top - 1i64
+                            res = BT_STATE_FAILURE
+                        } else {
+                            have_result = false
+                        }
+                    }
+                } else {
+                    let si = top.to_u64()
+                    let nd = w.nodes[stk_idx[si]]
+                    if nd.kind == BT_KIND_ACTION {
+                        events.push(BtEvent { node: nd.id, kind: BT_EV_ACTION, tag: nd.tag, arg: nd.arg })
+                        top = top - 1i64
+                        res = BT_STATE_SUCCESS
+                        have_result = true
+                    } else if nd.kind == BT_KIND_CONDITION {
+                        if bt_cond_true(nd, ctx) { res = BT_STATE_SUCCESS } else { res = BT_STATE_FAILURE }
+                        top = top - 1i64
+                        have_result = true
+                    } else {
+                        // Composite: pick the next child (negative cursor =
+                        // fresh frame, use first_child; otherwise the cursor
+                        // already names the next child) or complete.
+                        let child = if stk_cur[si] < 0i64 { nd.first_child } else { stk_cur[si] }
+                        let ci = bt_link_idx(w, child)
+                        if ci < 0i64 {
+                            // No child left: vacuous composite result.
+                            top = top - 1i64
+                            if nd.kind == BT_KIND_SEQUENCE { res = BT_STATE_SUCCESS } else { res = BT_STATE_FAILURE }
+                            have_result = true
+                        } else {
+                            // Advance this frame's cursor to the child's next
+                            // sibling, then push the child's frame.
+                            stk_cur[si] = w.nodes[ci.to_u64()].next_sibling
+                            let ni = top + 1i64
+                            stk_idx[ni.to_u64()] = ci.to_u64()
+                            stk_cur[ni.to_u64()] = BT_NO_PARENT
+                            top = ni
+                        }
+                    }
+                }
+            }
+        }
+        ri = ri + 1u64
+    }
+    return events
 }

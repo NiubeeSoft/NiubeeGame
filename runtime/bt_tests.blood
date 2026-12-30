@@ -175,3 +175,206 @@ test "bt: identical builds produce identical tables" {
     assert a.nodes.len() == 5u64
     assert bt_find(a, 5u64) is .None
 }
+// ---------------------------------------------------------------------------
+// R2 tick layer: bt_tick evaluates the forest over an explicit frame stack and
+// emits the ordered decision stream. Actions fire and succeed immediately (the
+// game owns continuity); conditions are data comparisons against the caller's
+// context vector. Event-stream identity uses element-wise comparison - no
+// folded hash, staying clear of the checked-arithmetic trap class.
+
+fn bt_ctx0(v0: f32) -> [f32; 8] {
+    return [v0, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+fn bt_ctx1(v1: f32) -> [f32; 8] {
+    return [0.0f32, v1, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+}
+
+test "bt: sequence short-circuits on failed condition, actions fire in order" {
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_CONDITION, BT_COND_GT, 5.0f32)
+    assert bt_add(mut w, 3u64, 1i64, BT_KIND_ACTION, 11u64, 1.0f32)
+    assert bt_add(mut w, 4u64, 1i64, BT_KIND_ACTION, 12u64, 2.0f32)
+    // Condition false: the sequence dies before any action fires.
+    let e1 = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
+    assert e1.len() == 0u64
+    // Condition true: both actions fire, insertion order preserved, node ids
+    // and args carried through.
+    let e2 = bt_tick(mut w, 0.016f32, bt_ctx0(10.0f32))
+    assert e2.len() == 2u64
+    assert e2[0].node == 3u64 && e2[0].kind == BT_EV_ACTION && e2[0].tag == 11u64 && e2[0].arg == 1.0f32
+    assert e2[1].node == 4u64 && e2[1].tag == 12u64 && e2[1].arg == 2.0f32
+    // bt_add_custom refuses duplicates exactly like bt_add.
+    assert !bt_add_custom(mut w, 3u64, BT_NO_PARENT, BT_KIND_ACTION, 0u64, 0.0f32, 0u64)
+}
+
+test "bt: selector stops at the first succeeding branch" {
+    // sel root
+    //   seq [cond(slot0 < 5) -> act(21)]
+    //   act(22)
+    // Branch semantics need nesting: a FLAT selector would advance to act(21)
+    // after the condition fails (and a succeeding condition would end the
+    // selector silently without firing anything).
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 3u64, 2i64, BT_KIND_CONDITION, BT_COND_LT, 5.0f32)
+    assert bt_add(mut w, 4u64, 2i64, BT_KIND_ACTION, 21u64, 0.0f32)
+    assert bt_add(mut w, 5u64, 1i64, BT_KIND_ACTION, 22u64, 0.0f32)
+    // Condition true: first branch's sequence succeeds, selector ends fast.
+    let e1 = bt_tick(mut w, 0.016f32, bt_ctx0(1.0f32))
+    assert e1.len() == 1u64
+    assert e1[0].tag == 21u64
+    // Condition false: first sequence fails, the second branch fires (actions
+    // always succeed, so the selector stops there).
+    let e2 = bt_tick(mut w, 0.016f32, bt_ctx0(10.0f32))
+    assert e2.len() == 1u64
+    assert e2[0].tag == 22u64
+}
+
+test "bt: nested composites evaluate depth-first with slot-addressed conditions" {
+    // seq root
+    //   sel
+    //     seq [condA (FLAG slot 0) -> actA(31)]
+    //     seq [condB (GT slot 1 > 100) -> actB(32)]
+    //   actC(33)
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 3u64, 2i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add_custom(mut w, 4u64, 3i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 0u64)
+    assert bt_add(mut w, 5u64, 3i64, BT_KIND_ACTION, 31u64, 0.0f32)
+    assert bt_add(mut w, 6u64, 2i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add_custom(mut w, 7u64, 6i64, BT_KIND_CONDITION, BT_COND_GT, 100.0f32, 1u64)
+    assert bt_add(mut w, 8u64, 6i64, BT_KIND_ACTION, 32u64, 0.0f32)
+    assert bt_add(mut w, 9u64, 1i64, BT_KIND_ACTION, 33u64, 0.0f32)
+    // Slot 0 set: first selector branch wins, then the sequence continues.
+    let c1 = [1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let e1 = bt_tick(mut w, 0.016f32, c1)
+    assert e1.len() == 2u64
+    assert e1[0].tag == 31u64 && e1[1].tag == 33u64
+    // Slot 0 clear, slot 1 above threshold: second branch wins.
+    let c2 = [0.0f32, 200.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let e2 = bt_tick(mut w, 0.016f32, c2)
+    assert e2.len() == 2u64
+    assert e2[0].tag == 32u64 && e2[1].tag == 33u64
+    // Both false: nothing fires.
+    let e3 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
+    assert e3.len() == 0u64
+}
+
+test "bt: flag conditions and unknown kinds fail closed" {
+    // sel root
+    //   seq [cond FLAG slot 3 -> act(41)]
+    //   seq [cond kind 99 (unknown) -> act(42)]
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add_custom(mut w, 3u64, 2i64, BT_KIND_CONDITION, BT_COND_FLAG, 99.0f32, 3u64)
+    assert bt_add(mut w, 4u64, 2i64, BT_KIND_ACTION, 41u64, 0.0f32)
+    assert bt_add(mut w, 5u64, 1i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 6u64, 5i64, BT_KIND_CONDITION, 99u64, 0.0f32)
+    assert bt_add(mut w, 7u64, 5i64, BT_KIND_ACTION, 42u64, 0.0f32)
+    // Slot 3 zero: flag false, unknown kind false -> silence.
+    let e1 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
+    assert e1.len() == 0u64
+    // Slot 3 nonzero: flag ignores its arg entirely and fires.
+    let c = [0.0f32, 0.0f32, 0.0f32, 7.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let e2 = bt_tick(mut w, 0.016f32, c)
+    assert e2.len() == 1u64
+    assert e2[0].tag == 41u64
+    // Out-of-range slot fails closed even for a valid kind.
+    let w2 = bt_world_new()
+    assert bt_add(mut w2, 1u64, BT_NO_PARENT, BT_KIND_CONDITION, BT_COND_GT, 0.0f32)
+    let i = bt_find(w2, 1u64)
+    if i.is_some() { w2.nodes[i.unwrap_or(0u64)].param_idx = 8u64 }
+    let e3 = bt_tick(mut w2, 0.016f32, bt_ctx0(100.0f32))
+    assert e3.len() == 0u64
+}
+
+test "bt: forest roots evaluate in table order" {
+    let a = bt_world_new()
+    assert bt_add(mut a, 10u64, BT_NO_PARENT, BT_KIND_ACTION, 51u64, 0.0f32)
+    assert bt_add(mut a, 20u64, BT_NO_PARENT, BT_KIND_ACTION, 52u64, 0.0f32)
+    let ea = bt_tick(mut a, 0.016f32, bt_ctx0(0.0f32))
+    assert ea.len() == 2u64
+    assert ea[0].tag == 51u64 && ea[1].tag == 52u64
+    // Same trees, opposite insertion order: opposite event order (the
+    // evaluation-order determinism assertion the design blueprint calls for).
+    let b = bt_world_new()
+    assert bt_add(mut b, 20u64, BT_NO_PARENT, BT_KIND_ACTION, 52u64, 0.0f32)
+    assert bt_add(mut b, 10u64, BT_NO_PARENT, BT_KIND_ACTION, 51u64, 0.0f32)
+    let eb = bt_tick(mut b, 0.016f32, bt_ctx0(0.0f32))
+    assert eb.len() == 2u64
+    assert eb[0].tag == 52u64 && eb[1].tag == 51u64
+}
+
+fn bt_build_chase() -> BtWorld {
+    // The blueprint's flagship shape: Selector[Sequence[Cond(sees), Cond(near)]
+    // -> Act(chase)], Act(patrol) - perception baked into ctx slots 0/1 by the
+    // game side.
+    let w = bt_world_new()
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 2u64, 1i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add_custom(mut w, 3u64, 2i64, BT_KIND_CONDITION, BT_COND_FLAG, 0.0f32, 0u64)
+    assert bt_add_custom(mut w, 4u64, 2i64, BT_KIND_CONDITION, BT_COND_LT, 120.0f32, 1u64)
+    assert bt_add(mut w, 5u64, 2i64, BT_KIND_ACTION, 1u64, 0.0f32)
+    assert bt_add(mut w, 6u64, 1i64, BT_KIND_ACTION, 2u64, 0.0f32)
+    return w
+}
+
+test "bt: identical worlds produce identical event streams" {
+    // Dual-world bit-identity on the flagship chase tree across three
+    // perception contexts, compared field by field.
+    let sees_near = [1.0f32, 50.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let sees_far = [1.0f32, 500.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let blind = [0.0f32, 50.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    let a = bt_build_chase()
+    let b = bt_build_chase()
+    // Sees + near: chase fires.
+    let ea1 = bt_tick(mut a, 0.016f32, sees_near)
+    let eb1 = bt_tick(mut b, 0.016f32, sees_near)
+    assert ea1.len() == 1u64 && ea1[0].tag == 1u64 && ea1[0].node == 5u64
+    assert ea1.len() == eb1.len()
+    let k = 0u64
+    while k < ea1.len() {
+        assert ea1[k].node == eb1[k].node && ea1[k].kind == eb1[k].kind
+        assert ea1[k].tag == eb1[k].tag && ea1[k].arg == eb1[k].arg
+        k = k + 1u64
+    }
+    // Sees + far: distance condition fails, patrol branch fires.
+    let ea2 = bt_tick(mut a, 0.016f32, sees_far)
+    let eb2 = bt_tick(mut b, 0.016f32, sees_far)
+    assert ea2.len() == 1u64 && ea2[0].tag == 2u64
+    assert ea2.len() == eb2.len()
+    // Blind: sequence dies at the sees condition, patrol still fires.
+    let ea3 = bt_tick(mut a, 0.016f32, blind)
+    let eb3 = bt_tick(mut b, 0.016f32, blind)
+    assert ea3.len() == 1u64 && ea3[0].tag == 2u64
+    assert ea3.len() == eb3.len()
+}
+
+test "bt: childless composites take vacuous results" {
+    let w = bt_world_new()
+    // Childless sequence root: vacuous success, no events, no crash.
+    assert bt_add(mut w, 1u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    // Childless selector root: vacuous failure.
+    assert bt_add(mut w, 2u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    let e1 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
+    assert e1.len() == 0u64
+    // A vacuous-success sequence child lets its parent continue...
+    assert bt_add(mut w, 3u64, BT_NO_PARENT, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 4u64, 3i64, BT_KIND_SEQUENCE, 0u64, 0.0f32)
+    assert bt_add(mut w, 5u64, 3i64, BT_KIND_ACTION, 61u64, 0.0f32)
+    // ...while a vacuous-failure selector child lets its parent skip it.
+    assert bt_add(mut w, 6u64, BT_NO_PARENT, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 7u64, 6i64, BT_KIND_SELECTOR, 0u64, 0.0f32)
+    assert bt_add(mut w, 8u64, 6i64, BT_KIND_ACTION, 62u64, 0.0f32)
+    let e2 = bt_tick(mut w, 0.016f32, bt_ctx0(0.0f32))
+    // Roots 3 and 6 contribute: act 61 fires under the vacuous-success
+    // sequence; act 62 fires under the selector whose first (vacuous-failure)
+    // child skipped to it. Roots 1/2 stay silent.
+    assert e2.len() == 2u64
+    assert e2[0].tag == 61u64 && e2[1].tag == 62u64
+}
