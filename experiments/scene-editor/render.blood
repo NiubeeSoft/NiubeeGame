@@ -274,6 +274,15 @@ const HGH_B: u8 = 0u8
 ///     matches); clip_i/trk_i ride the same track-pair discipline as HANDLE -
 ///     the core's se_key_ovr_t resolver gates element-wise on all three, so
 ///     only the dragged key's marker moves mid-drag (sibling-key isolation).
+///   PART 22 extends the KEY kind's reach: the SAME payload now also feeds the
+///   CUR readout (se_anim_sample_at_tov / se_anim_qsample_at_tov), the curve
+///   POLYLINE (se_anim_curve_at_tov) and the handle GLYPHS' time base (the
+///   se_key_ovr_t gate inside pass 1d), so the whole sampled surface reshapes
+///   WITH the moving marker instead of lagging until END. The two override
+///   axes stay orthogonal per kind (HANDLE drives p_dx/p_dy through the dy
+///   axis; KEY drives p_key_t through the time axis - they never fire
+///   together), and every surface gates element-wise on the SAME
+///   (clip_i, trk_i, key_t) triple (one identity discipline, no drift).
 @derive(Copy) pub struct SeDragPreview {
     pub active: bool
     pub kind: u64
@@ -1139,6 +1148,19 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         i = i + 1u64
     }
     let a = d.anims[ci]
+    // PART 22 - the provisional key-time override rides ONE construction for
+    // the WHOLE timeline surface: the CUR readout below, the curve polyline
+    // (pass 1c), the handle glyphs (pass 1d) and the marker dots (pass 3) all
+    // gate through this SAME SeKeyOvr (element-wise clip_i/trk_i/key_t), so a
+    // KEY drag previews every sampled surface with ONE identity discipline -
+    // no per-surface drift. Active ONLY for a live KEY drag that grabbed a
+    // key (se_drg_preview's node-empty guard); every other gesture shape
+    // builds the INACTIVE form and the core's resolvers/samplers return the
+    // committed reads through the SAME expressions (the additive-witness
+    // contract - every pre-part-22 frame stays byte-identical).
+    let kovr_active = false
+    if dprev.active && dprev.kind == SE_DRAG_KIND_KEY { kovr_active = true }
+    let kovr = niubee.runtime.SeKeyOvr { active: kovr_active, clip_i: dprev.clip_i, trk_i: dprev.trk_i, key_t: dprev.key_t, p_key_t: dprev.p_key_t }
     // Blend descriptors owned by this node (Arc D deepening part 8): the
     // window-shading source and the readout-override candidate list. Empty
     // for every pre-blend document (the byte-identical-frame contract).
@@ -1176,11 +1198,21 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // (se_fmt_q3), SPACE-separated (the bitmap charset carries no ',' glyph);
     // the full six-digit se_fmt_num form would overflow the panel's pixel
     // budget at four components.
+    // LIVE READOUT PREVIEW (Arc D deepening part 22): both single-clip reads
+    // route through the _tov twins riding the hoisted kovr - while a KEY drag
+    // is live, the readout evaluates at the PROVISIONAL time structure (the
+    // dragged key's clamp regions extend / segments re-parameterize WITH the
+    // pointer) instead of lagging until END. Inactive kovr (no drag / any
+    // other kind) samples committed through the SAME expressions (the
+    // delegation neutrality). SCOPE (documented): the BLEND / ADDITIVE
+    // readout overrides below keep their committed reads mid-drag - they
+    // compose two/three clips' tracks and stay out of this arc's single-clip
+    // surface (a follow-up if the lead wants them too).
     let chan = niubee.runtime.se_anim_active_chan(a, anim_chan)
-    let v_opt = niubee.runtime.se_anim_sample_at(d, nname, active, chan, anim_cursor)
+    let v_opt = niubee.runtime.se_anim_sample_at_tov(d, nname, active, chan, anim_cursor, kovr)
     let vtxt = "-".clone()
     if chan == "rot" {
-        let q_opt = niubee.runtime.se_anim_qsample_at(d, nname, active, anim_cursor)
+        let q_opt = niubee.runtime.se_anim_qsample_at_tov(d, nname, active, anim_cursor, kovr)
         if q_opt is .Some(q) {
             let qq = q
             vtxt.push("${se_fmt_q3(qq.w)} ${se_fmt_q3(qq.x)} ${se_fmt_q3(qq.y)} ${se_fmt_q3(qq.z)}")
@@ -1382,15 +1414,33 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         // commits the provisional into the doc and clears dprev, so the
         // post-commit frame equals the mid-drag one BY CONSTRUCTION (the
         // seamless-transition pin extends to the polyline).
+        // PART 22 (KEY drags): the SAME polyline now also reshapes under a KEY
+        // drag - the time axis. A live KEY drag routes every column through
+        // se_anim_curve_at_tov riding the hoisted kovr: the cubic evaluates at
+        // the PROVISIONAL time structure (the dragged key's clamp region
+        // extends, its segments re-parameterize WITH the pointer), so the
+        // polyline tracks the moving marker instead of lagging until END. The
+        // two axes never fire together (a gesture is exactly one kind), so the
+        // per-column branch picks ONE sampler: HANDLE -> the dy-axis entry
+        // (unchanged from part 20), KEY -> the time-axis entry, neither -> the
+        // dy-axis entry with an inactive override (the committed path,
+        // byte-identical to pre-part-20). The VALUE scaling stays committed
+        // (se_anim_curve_range reads key VALUES, which a time drag never
+        // touches - the reshape is pure parameterization).
         let covr_active = false
         if dprev.active && dprev.kind == SE_DRAG_KIND_HANDLE { covr_active = true }
         let covr = niubee.runtime.SeCurveOvr { active: covr_active, clip_i: dprev.clip_i, trk_i: dprev.trk_i, key_t: dprev.key_t, side: dprev.side, dy: dprev.p_dy }
+        let use_tov = dprev.active && dprev.kind == SE_DRAG_KIND_KEY
         let vspan = rg.hi - rg.lo
         let prev_y = -1i64
         let j = 0u64
         while j < cv_nc {
             let u = j.to_f32() / (cv_nc - 1u64).to_f32()
-            let col_opt = niubee.runtime.se_anim_curve_at_ovr(d, nname.clone(), active.clone(), chan.clone(), u, covr)
+            let col_opt = if use_tov {
+                niubee.runtime.se_anim_curve_at_tov(d, nname.clone(), active.clone(), chan.clone(), u, kovr)
+            } else {
+                niubee.runtime.se_anim_curve_at_ovr(d, nname.clone(), active.clone(), chan.clone(), u, covr)
+            }
             if col_opt is .Some(cc) {
                 let frac = (cc.v - rg.lo) / vspan
                 if frac < 0.0f32 { frac = 0.0f32 }
@@ -1423,6 +1473,17 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         // curve and glyphs share one visual language. Off-frame offsets clamp
         // to the frame edges (se_r_glyph's documented form). Tracks WITHOUT
         // handled keys paint NOTHING here (byte-identical-frame contract).
+        // PART 22 (KEY drags): every glyph's TIME base routes through the
+        // hoisted kovr's se_key_ovr_t gate (element-wise clip_i/trk_i/key_t
+        // against the PAINTED track - ci + found_gti, the same identity pair
+        // the marker pass uses): while a KEY drag is live, the dragged key's
+        // glyphs move WITH its marker (the handles ride the key's time as
+        // relative offsets - exactly what the END commit carries verbatim),
+        // so glyph and dot never separate mid-gesture. Sibling keys keep
+        // their committed times (the key_t gate); a drag whose grabbed track
+        // is NOT the painted track fails closed to committed glyphs (the
+        // duplicate-channel corner - conservative by construction). The dy
+        // override below stays HANDLE-kind-only (the axes never mix).
         let gti = 0u64
         let found_gt = false
         let found_gti = 0u64
@@ -1453,8 +1514,9 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
                             if dprev.side == 0u64 { o_dx = dprev.p_dx; o_dy = dprev.p_dy }
                             else { i_dx = dprev.p_dx; i_dy = dprev.p_dy }
                         }
-                        se_r_glyph(mut fb, lay, k.t + o_dx, k.w + o_dy, dur, rg.lo, rg.hi, sel_out)
-                        se_r_glyph(mut fb, lay, k.t + i_dx, k.w + i_dy, dur, rg.lo, rg.hi, sel_in)
+                        let kt_base = niubee.runtime.se_key_ovr_t(k.t, ci, found_gti, kovr)
+                        se_r_glyph(mut fb, lay, kt_base + o_dx, k.w + o_dy, dur, rg.lo, rg.hi, sel_out)
+                        se_r_glyph(mut fb, lay, kt_base + i_dx, k.w + i_dy, dur, rg.lo, rg.hi, sel_in)
                     }
                     ki = ki + 1u64
                 }
@@ -1477,8 +1539,9 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
                             if dprev.side == 0u64 { o_dx = dprev.p_dx; o_dy = dprev.p_dy }
                             else { i_dx = dprev.p_dx; i_dy = dprev.p_dy }
                         }
-                        se_r_glyph(mut fb, lay, k.t + o_dx, k.v + o_dy, dur, rg.lo, rg.hi, sel_out)
-                        se_r_glyph(mut fb, lay, k.t + i_dx, k.v + i_dy, dur, rg.lo, rg.hi, sel_in)
+                        let kt_base = niubee.runtime.se_key_ovr_t(k.t, ci, found_gti, kovr)
+                        se_r_glyph(mut fb, lay, kt_base + o_dx, k.v + o_dy, dur, rg.lo, rg.hi, sel_out)
+                        se_r_glyph(mut fb, lay, kt_base + i_dx, k.v + i_dy, dur, rg.lo, rg.hi, sel_in)
                     }
                     ki = ki + 1u64
                 }
@@ -1516,9 +1579,10 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // commits the stored provisional into the doc and clears dprev, so the
     // post-commit frame equals the mid-drag one BY CONSTRUCTION (the seamless-
     // transition pin extends to the marker dot).
-    let kovr_active = false
-    if dprev.active && dprev.kind == SE_DRAG_KIND_KEY { kovr_active = true }
-    let kovr = niubee.runtime.SeKeyOvr { active: kovr_active, clip_i: dprev.clip_i, trk_i: dprev.trk_i, key_t: dprev.key_t, p_key_t: dprev.p_key_t }
+    // Part 22: the kovr construction HOISTED to the top of this function -
+    // the CUR readout, the curve polyline, the glyphs and THIS pass all ride
+    // the SAME override instance (one identity discipline; the pre-part-22
+    // paint is unchanged - the resolver gates element-wise exactly as before).
     let r = 0u64
     while r < rmax {
         let tr = a.tracks[soff + r]

@@ -2071,6 +2071,21 @@ fn se_ovr_dy(k_t: f32, committed: f32, side: u64, ovr: SeCurveOvr) -> f32 {
     return committed
 }
 
+/// Interpolator-side TIME resolution under the provisional key override (Arc D
+/// deepening part 22): the dragged key's committed time reads `ovr.p_key_t`;
+/// everything else (inactive override, mismatched key time) reads the
+/// committed time untouched. Element-wise match - no folding, no hash. The
+/// track-identity gate (clip_i/trk_i vs the resolved pair) runs UPSTREAM (the
+/// _ovr/_tov sampler entries zero a non-matching override before it reaches
+/// an interpolator), so this helper only needs the key-time pair - the exact
+/// division of labor se_ovr_dy established for the dy axis. The payload is
+/// the SAME SeKeyOvr the marker pass rides (single source of truth: one POD,
+/// one provisional value, every surface gates element-wise on it).
+fn se_ovr_kt(k_t: f32, ovr: SeKeyOvr) -> f32 {
+    if ovr.active && ovr.key_t == k_t { return ovr.p_key_t }
+    return k_t
+}
+
 /// Provisional key-time override (Arc D deepening part 21): the live-drag
 /// preview state the timeline MARKER paint reads WHILE a key drag is live.
 /// When `active` AND the key's identity matches, the dragged key's marker
@@ -2080,6 +2095,18 @@ fn se_ovr_dy(k_t: f32, committed: f32, side: u64, ovr: SeCurveOvr) -> f32 {
 /// surface). Pure data - no document mutation, no session state; the
 /// provisional value lives app-side and rides in as plain fields. Copy POD
 /// (the SeCurveOvr precedent).
+///
+/// PART 22 EXTENSION: the SAME payload now also feeds the curve SAMPLERS'
+/// time axis (se_anim_curve_at_tov / se_anim_sample_at_tov /
+/// se_anim_qsample_at_tov and the private _ovr interpolators' ktov slot):
+/// while a key drag is live, the polyline, the handle glyphs and the CUR
+/// readout evaluate the cubic at the PROVISIONAL time structure, so the
+/// whole sampled surface reshapes WITH the moving marker instead of lagging
+/// until END. The two override axes stay ORTHOGONAL per gesture kind (a
+/// HANDLE drag drives SeCurveOvr's dy alone; a KEY drag drives this time
+/// alone - they never fire together), and the interpolator-side gate is the
+/// index-free se_ovr_kt (the track gate runs upstream, the se_ovr_dy
+/// precedent).
 ///
 /// TRACK IDENTITY (element-wise, never folded): `clip_i` names the clip's
 /// index in doc.anims (the se_anim_find index space) and `trk_i` the track's
@@ -3176,7 +3203,25 @@ pub fn se_anim_seek_clamp(t: f32, dur: f32) -> f32 {
 /// writes anything - applying sampled poses to the EDIT session would violate
 /// session neutrality (play mode's job); a future "preview pose" op would need
 /// to be an explicit undoable command, documented as a follow-up.
+///
+/// PART 22 delegation: the committed read rides the INACTIVE key override, so
+/// this entry point stays bit-for-bit the pre-part-22 sampler BY CONSTRUCTION
+/// (the single source of truth lives in se_anim_sample_at_tov below - no
+/// duplicated body to drift; the se_anim_value_at delegation precedent).
 pub fn se_anim_sample_at(d: SceneDoc, node: str, clip: str, channel: str, t: f32) -> Option<f32> {
+    return se_anim_sample_at_tov(d, node, clip, channel, t, se_key_ovr_none())
+}
+
+/// Override-aware twin of se_anim_sample_at (Arc D deepening part 22): the
+/// resolution above EXCEPT the scalar interpolator routes through its _ovr
+/// twin with the PROVISIONAL key times - while a key drag is live, the CUR
+/// readout evaluates at the dragged key's provisional time structure instead
+/// of lagging until END. The track-identity gate mirrors the curve sampler's
+/// discipline: the override rides ONLY the (clip, track) pair it names
+/// (element-wise index comparison against the resolved ai/found_ti), every
+/// other track samples committed. With the INACTIVE override the whole
+/// expression sequence is IDENTICAL to se_anim_sample_at. Pure over data.
+pub fn se_anim_sample_at_tov(d: SceneDoc, node: str, clip: str, channel: str, t: f32, ktov: SeKeyOvr) -> Option<f32> {
     if channel == "rot" { return .None }
     let hit = se_anim_find(d, node, clip)
     let have_hit = false
@@ -3196,8 +3241,15 @@ pub fn se_anim_sample_at(d: SceneDoc, node: str, clip: str, channel: str, t: f32
     if !found { return .None }
     let tr = a.tracks[found_ti]
     if tr.keys.len() == 0u64 { return .None }
+    // Track-identity gate (the multi-track isolation pin - the curve
+    // sampler's twin): a drag on one track leaves every other track's
+    // readout committed even when both carry keys at the same times.
+    let efft = ktov
+    if !(ktov.active && ktov.clip_i == ai && ktov.trk_i == found_ti) {
+        efft = se_key_ovr_none()
+    }
     let lt = se_anim_time_at(a, t)
-    return .Some(se_anim_value_at(tr, lt))
+    return .Some(se_anim_value_at_ovr(tr, lt, se_ovr_none(), efft))
 }
 
 /// Insert a keyframe AT TIME t on (node, clip, channel) - the timeline's 'k'
@@ -4618,7 +4670,9 @@ pub fn se_anim_value_at(tr: SiAnimTrack, t: f32) -> f32 {
     // this entry point stays bit-for-bit the pre-part-20 sampler BY
     // CONSTRUCTION (the single source of truth lives in the _ovr twin below -
     // no duplicated body to drift).
-    return se_anim_value_at_ovr(tr, t, se_ovr_none())
+    // Part 22: the time axis rides an INACTIVE SeKeyOvr too - the committed
+    // read stays bit-for-bit the pre-part-22 sampler BY CONSTRUCTION.
+    return se_anim_value_at_ovr(tr, t, se_ovr_none(), se_key_ovr_none())
 }
 
 /// Override-aware twin of se_anim_value_at (Arc D deepening part 20): the
@@ -4630,18 +4684,33 @@ pub fn se_anim_value_at(tr: SiAnimTrack, t: f32) -> f32 {
 /// pre-part-20 body (se_ovr_dy returns `committed` untouched), so the play
 /// sampling chain's pins hold by construction. See se_anim_value_at's doc for
 /// the sampling semantics (unchanged).
-fn se_anim_value_at_ovr(tr: SiAnimTrack, t: f32, ovr: SeCurveOvr) -> f32 {
+///
+/// PART 22 (time axis): the `ktov` slot routes EVERY time read through
+/// se_ovr_kt - the end clamps, the segment search bounds, the span and the
+/// linear factor all evaluate at the PROVISIONAL key times, so a dragging
+/// key's value extends its clamp region and re-parameterizes its segments
+/// WITH the pointer mid-gesture. With the INACTIVE override se_ovr_kt returns
+/// the committed time untouched, so the expression sequence stays
+/// bit-for-bit the pre-part-22 one (the additive-witness contract). The
+/// dy-axis `ovr` slot is UNCHANGED from part 20. NOTE (documented corner):
+/// the preview substitutes the provisional time IN PLACE - it never re-sorts
+/// the key list - so a drag that CROSSES a sibling paints a degenerate
+/// segment pair mid-gesture; the END commit (se_anim_key_retime's rebuild-
+/// and-replace) restores the sorted structure and the curve lands committed.
+fn se_anim_value_at_ovr(tr: SiAnimTrack, t: f32, ovr: SeCurveOvr, ktov: SeKeyOvr) -> f32 {
     let n = tr.keys.len()
     if n == 0u64 { return 0.0f32 }
-    if t <= tr.keys[0].t { return tr.keys[0].v }
-    if t >= tr.keys[n - 1u64].t { return tr.keys[n - 1u64].v }
+    if t <= se_ovr_kt(tr.keys[0].t, ktov) { return tr.keys[0].v }
+    if t >= se_ovr_kt(tr.keys[n - 1u64].t, ktov) { return tr.keys[n - 1u64].v }
     let i = 0u64
     while i + 1u64 < n {
         let ka = tr.keys[i]
         let kb = tr.keys[i + 1u64]
-        if t >= ka.t && t <= kb.t {
-            let span = kb.t - ka.t
-            let f = if span > 0.0f32 { (t - ka.t) / span } else { 0.0f32 }
+        let kat = se_ovr_kt(ka.t, ktov)
+        let kbt = se_ovr_kt(kb.t, ktov)
+        if t >= kat && t <= kbt {
+            let span = kbt - kat
+            let f = if span > 0.0f32 { (t - kat) / span } else { 0.0f32 }
             if ka.handles is .Some(h) {
                 if span > 0.0f32 {
                     if f <= 0.0f32 { return ka.v }
@@ -4705,7 +4774,9 @@ pub fn se_anim_qvalue_at(tr: SiAnimTrack, t: f32) -> Quat {
     // Part 20 delegation: the committed read rides the INACTIVE override, so
     // this entry point stays bit-for-bit the pre-part-20 sampler BY
     // CONSTRUCTION (the single source of truth lives in the _ovr twin below).
-    return se_anim_qvalue_at_ovr(tr, t, se_ovr_none())
+    // Part 22: the time axis rides an INACTIVE SeKeyOvr too - the committed
+    // read stays bit-for-bit the pre-part-22 sampler BY CONSTRUCTION.
+    return se_anim_qvalue_at_ovr(tr, t, se_ovr_none(), se_key_ovr_none())
 }
 
 /// Override-aware twin of se_anim_qvalue_at (Arc D deepening part 20): the
@@ -4717,19 +4788,28 @@ pub fn se_anim_qvalue_at(tr: SiAnimTrack, t: f32) -> Quat {
 /// sequence is IDENTICAL to the pre-part-20 body (se_ovr_dy returns
 /// `committed` untouched), so the rotation lane's pins hold by construction.
 /// See se_anim_qvalue_at's doc for the sampling semantics (unchanged).
-fn se_anim_qvalue_at_ovr(tr: SiAnimTrack, t: f32, ovr: SeCurveOvr) -> Quat {
+///
+/// PART 22 (time axis): the `ktov` slot routes every time read through
+/// se_ovr_kt (the scalar lane's twin discipline, documented there - end
+/// clamps, segment bounds, span and the slerp parameter's u all evaluate at
+/// the PROVISIONAL qkey times; the in-place-substitution corner note applies
+/// verbatim). With the INACTIVE override the expression sequence stays
+/// bit-for-bit the pre-part-22 one.
+fn se_anim_qvalue_at_ovr(tr: SiAnimTrack, t: f32, ovr: SeCurveOvr, ktov: SeKeyOvr) -> Quat {
     let n = tr.qkeys.len()
     if n == 0u64 { return quat_identity() }
-    if t <= tr.qkeys[0].t { return se_qkey_quat(tr.qkeys[0]) }
-    if t >= tr.qkeys[n - 1u64].t { return se_qkey_quat(tr.qkeys[n - 1u64]) }
+    if t <= se_ovr_kt(tr.qkeys[0].t, ktov) { return se_qkey_quat(tr.qkeys[0]) }
+    if t >= se_ovr_kt(tr.qkeys[n - 1u64].t, ktov) { return se_qkey_quat(tr.qkeys[n - 1u64]) }
     let i = 0u64
     while i + 1u64 < n {
         let ka = tr.qkeys[i]
         let kb = tr.qkeys[i + 1u64]
-        if t >= ka.t && t <= kb.t {
-            let span = kb.t - ka.t
+        let kat = se_ovr_kt(ka.t, ktov)
+        let kbt = se_ovr_kt(kb.t, ktov)
+        if t >= kat && t <= kbt {
+            let span = kbt - kat
             if span <= 0.0f32 { return se_qkey_quat(ka) }
-            let u = (t - ka.t) / span
+            let u = (t - kat) / span
             if ka.handles is .Some(h) {
                 if u <= 0.0f32 { return se_qkey_quat(ka) }
                 if u >= 1.0f32 { return se_qkey_quat(kb) }
@@ -4754,7 +4834,23 @@ fn se_anim_qvalue_at_ovr(tr: SiAnimTrack, t: f32, ovr: SeCurveOvr) -> Quat {
 /// slerp interpolation. None when the (node, clip) pair or the "rot" track is
 /// absent, or when its qkeys are empty (the first-key-capture fallback signal
 /// for se_anim_key_at_q and the "-" readout form for the panel preview).
+///
+/// PART 22 delegation: the committed read rides the INACTIVE key override, so
+/// this entry point stays bit-for-bit the pre-part-22 sampler BY CONSTRUCTION
+/// (the single source of truth lives in se_anim_qsample_at_tov below - the
+/// scalar lane's part-22 precedent).
 pub fn se_anim_qsample_at(d: SceneDoc, node: str, clip: str, t: f32) -> Option<Quat> {
+    return se_anim_qsample_at_tov(d, node, clip, t, se_key_ovr_none())
+}
+
+/// Override-aware twin of se_anim_qsample_at (Arc D deepening part 22): the
+/// resolution above EXCEPT the slerp interpolator routes through its _ovr
+/// twin with the PROVISIONAL qkey times - while a key drag is live, the ROT
+/// readout evaluates at the dragged qkey's provisional time structure. The
+/// track-identity gate mirrors se_anim_sample_at_tov's discipline element-wise.
+/// With the INACTIVE override the whole expression sequence is IDENTICAL to
+/// se_anim_qsample_at. Pure over data.
+pub fn se_anim_qsample_at_tov(d: SceneDoc, node: str, clip: str, t: f32, ktov: SeKeyOvr) -> Option<Quat> {
     let hit = se_anim_find(d, node, clip)
     let have_hit = false
     if hit is .Some(_) { have_hit = true }
@@ -4771,8 +4867,14 @@ pub fn se_anim_qsample_at(d: SceneDoc, node: str, clip: str, t: f32) -> Option<Q
     if !found { return .None }
     let tr = a.tracks[found_ti]
     if tr.qkeys.len() == 0u64 { return .None }
+    // Track-identity gate (the multi-track isolation pin - the scalar lane's
+    // part-22 twin).
+    let efft = ktov
+    if !(ktov.active && ktov.clip_i == ai && ktov.trk_i == found_ti) {
+        efft = se_key_ovr_none()
+    }
     let lt = se_anim_time_at(a, t)
-    return .Some(se_anim_qvalue_at(tr, lt))
+    return .Some(se_anim_qvalue_at_ovr(tr, lt, se_ovr_none(), efft))
 }
 
 // ------------------------------------------------- Curve view sampling ---
@@ -4896,16 +4998,29 @@ pub fn se_anim_curve_range(d: SceneDoc, node: str, clip: str, channel: str) -> O
 /// adopts the first key's handles state under the same rule (it continues
 /// the boundary key's visual language).
 fn se_curve_ease_scalar(keys: Vec<SiAnimKey>, t: f32) -> u64 {
+    // Part 22 delegation: the committed attribution rides the INACTIVE key
+    // override (the single source of truth lives in the _ovr twin below).
+    return se_curve_ease_scalar_ovr(keys, t, se_key_ovr_none())
+}
+
+/// Override-aware twin of se_curve_ease_scalar (Arc D deepening part 22): the
+/// owning-key walk compares the PROVISIONAL key times (se_ovr_kt), so a
+/// dragging key's segment ownership follows its provisional position - the
+/// column COLORS stay consistent with the values the _ovr interpolator reads
+/// at the same provisional structure (display and sampling agree by
+/// construction, extended to the live-drag lane). With the INACTIVE override
+/// the expression sequence is IDENTICAL to se_curve_ease_scalar.
+fn se_curve_ease_scalar_ovr(keys: Vec<SiAnimKey>, t: f32, ktov: SeKeyOvr) -> u64 {
     let n = keys.len()
     if n == 0u64 { return SE_EASE_LINEAR }
-    if t < keys[0].t {
+    if t < se_ovr_kt(keys[0].t, ktov) {
         if keys[0].handles is .Some(_) { return SE_CURVE_BEZIER }
         return se_ease_mode_of(keys[0].ease)
     }
     let owner = 0u64
     let i = 0u64
     while i < n {
-        if keys[i].t <= t { owner = i }
+        if se_ovr_kt(keys[i].t, ktov) <= t { owner = i }
         i = i + 1u64
     }
     if keys[owner].handles is .Some(_) { return SE_CURVE_BEZIER }
@@ -4917,16 +5032,26 @@ fn se_curve_ease_scalar(keys: Vec<SiAnimKey>, t: f32) -> u64 {
 /// handles; the bezier sentinel fires on the owning qkey's handles exactly
 /// like the scalar lane).
 fn se_curve_ease_q(keys: Vec<SiAnimQKey>, t: f32) -> u64 {
+    // Part 22 delegation: the committed attribution rides the INACTIVE key
+    // override (the scalar lane's part-22 precedent).
+    return se_curve_ease_q_ovr(keys, t, se_key_ovr_none())
+}
+
+/// Override-aware twin of se_curve_ease_q (Arc D deepening part 22 - the
+/// scalar lane's twin discipline applied to the qkey lane: the owning-key
+/// walk compares the PROVISIONAL qkey times). With the INACTIVE override the
+/// expression sequence is IDENTICAL to se_curve_ease_q.
+fn se_curve_ease_q_ovr(keys: Vec<SiAnimQKey>, t: f32, ktov: SeKeyOvr) -> u64 {
     let n = keys.len()
     if n == 0u64 { return SE_EASE_LINEAR }
-    if t < keys[0].t {
+    if t < se_ovr_kt(keys[0].t, ktov) {
         if keys[0].handles is .Some(_) { return SE_CURVE_BEZIER }
         return se_ease_mode_of(keys[0].ease)
     }
     let owner = 0u64
     let i = 0u64
     while i < n {
-        if keys[i].t <= t { owner = i }
+        if se_ovr_kt(keys[i].t, ktov) <= t { owner = i }
         i = i + 1u64
     }
     if keys[owner].handles is .Some(_) { return SE_CURVE_BEZIER }
@@ -4962,7 +5087,43 @@ pub fn se_anim_curve_at(d: SceneDoc, node: str, clip: str, channel: str, u: f32)
 /// never handle presence - the SE_CURVE_BEZIER sentinel rides the committed
 /// handles state exactly as before). With the INACTIVE override the whole
 /// expression sequence is IDENTICAL to se_anim_curve_at. Pure over data.
+///
+/// PART 22: this entry keeps its pre-part-22 SIGNATURE and semantics (the dy
+/// axis alone); it now delegates to the both-axis twin below with an INACTIVE
+/// time override, so the committed + dy-only lanes stay bit-for-bit unchanged
+/// BY CONSTRUCTION (the single source of truth lives in the twin - no
+/// duplicated body to drift). The TIME axis rides the new
+/// se_anim_curve_at_tov entry (the KEY drag's lane).
 pub fn se_anim_curve_at_ovr(d: SceneDoc, node: str, clip: str, channel: str, u: f32, ovr: SeCurveOvr) -> Option<SeCurveCol> {
+    return se_anim_curve_at_both_ovr(d, node, clip, channel, u, ovr, se_key_ovr_none())
+}
+
+/// Time-axis override-aware twin of se_anim_curve_at (Arc D deepening part
+/// 22): the resolution above EXCEPT the interpolators AND the ease attribution
+/// route through their _ovr twins with the PROVISIONAL key times - while a key
+/// drag is live, the plotted polyline evaluates the cubic at the dragged key's
+/// provisional time structure (the clamp regions extend, the segments
+/// re-parameterize WITH the pointer), so the curve reshapes continuously with
+/// the moving marker instead of lagging until END. The track-identity gate
+/// mirrors the dy axis element-wise (only the named (clip, track) pair
+/// reshapes). It rides an INACTIVE dy override internally - the two axes are
+/// ORTHOGONAL per gesture kind (HANDLE drives dy, KEY drives time; they never
+/// fire together). With the INACTIVE override the whole expression sequence
+/// is IDENTICAL to se_anim_curve_at. Pure over data.
+pub fn se_anim_curve_at_tov(d: SceneDoc, node: str, clip: str, channel: str, u: f32, ktov: SeKeyOvr) -> Option<SeCurveCol> {
+    return se_anim_curve_at_both_ovr(d, node, clip, channel, u, se_ovr_none(), ktov)
+}
+
+/// The BOTH-AXIS sampler body (Arc D deepening part 22 - the single source of
+/// truth the two public override entries delegate to): the part-20 resolution
+/// with BOTH track-identity gates (the dy override zeroes on a mismatched
+/// pair, the time override zeroes on its own), the interpolators' _ovr twins
+/// carrying both slots, and the ease attribution riding the provisional times
+/// (the color stays consistent with the values at the same structure). With
+/// both overrides INACTIVE the whole expression sequence is IDENTICAL to
+/// se_anim_curve_at (the delegation chain's neutrality contract). Pure over
+/// data.
+fn se_anim_curve_at_both_ovr(d: SceneDoc, node: str, clip: str, channel: str, u: f32, ovr: SeCurveOvr, ktov: SeKeyOvr) -> Option<SeCurveCol> {
     let uu = u
     if uu < 0.0f32 { uu = 0.0f32 }
     if uu > 1.0f32 { uu = 1.0f32 }
@@ -4988,14 +5149,21 @@ pub fn se_anim_curve_at_ovr(d: SceneDoc, node: str, clip: str, channel: str, u: 
     if !(ovr.active && ovr.clip_i == ai && ovr.trk_i == found_ti) {
         eff = se_ovr_none()
     }
+    // Part 22: the SAME gate discipline on the time axis (element-wise, never
+    // folded) - a key drag on one track leaves every other track's curve
+    // committed-painted mid-gesture.
+    let efft = ktov
+    if !(ktov.active && ktov.clip_i == ai && ktov.trk_i == found_ti) {
+        efft = se_key_ovr_none()
+    }
     let lt = se_anim_time_at(a, uu * a.duration)
     if channel == "rot" {
         if tr.qkeys.len() == 0u64 { return .None }
-        let q = se_anim_qvalue_at_ovr(tr, lt, eff)
-        return .Some(SeCurveCol { v: q.w, ease: se_curve_ease_q(tr.qkeys, lt) })
+        let q = se_anim_qvalue_at_ovr(tr, lt, eff, efft)
+        return .Some(SeCurveCol { v: q.w, ease: se_curve_ease_q_ovr(tr.qkeys, lt, efft) })
     }
     if tr.keys.len() == 0u64 { return .None }
-    return .Some(SeCurveCol { v: se_anim_value_at_ovr(tr, lt, eff), ease: se_curve_ease_scalar(tr.keys, lt) })
+    return .Some(SeCurveCol { v: se_anim_value_at_ovr(tr, lt, eff, efft), ease: se_curve_ease_scalar_ovr(tr.keys, lt, efft) })
 }
 
 // ------------------------------------------------- Clip blending ---

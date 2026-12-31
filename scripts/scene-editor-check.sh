@@ -6188,3 +6188,468 @@ cmp "$WORK/runAs1/scene_editor.bmp" "$WORK/runAs1b/scene_editor.bmp" || { echo "
 echo "scenario AS green (multi-step chain tracks the pointer through intermediate columns 742 then 810, END band == last step band byte-identical (seamless), zero-move tap commits nothing (click-router fallback intact), deterministic)"
 
 echo "scene-editor check: all stages green (core oracles + 49 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario AT (Arc D deepening part 22): CURVE/GLYPH/READOUT LIVE PREVIEW under
+# a key-marker drag - the R141 gap list's item. Part 21 moved the marker DOT
+# mid-drag but the curve POLYLINE, the handle GLYPHS and the CUR VALUE READOUT
+# still sampled the COMMITTED doc (they lagged until END). The core now threads
+# the provisional key time (SeKeyOvr) through the samplers' time axis
+# (se_anim_curve_at_tov / se_anim_sample_at_tov / se_anim_qsample_at_tov + the
+# _ovr interpolators' ktov slot), and the renderer routes all three surfaces
+# through it while a KEY drag is live. Seed: Root + walk clip (dur 2.0), px
+# track t=0 key handled out(0.25,0.5)/in(-0.25,0.5) + t=2 key v=4 (the AQ
+# shape - the handled key witnesses the glyphs), py track [(0,1),(2,3)] (the
+# isolation sibling). Drag: the px t=0 marker (674,406) -> (810,406) parks
+# p_key_t=1 (dyadic-exact); cursor seeks to t=1 so the readout sits where the
+# clamp extension changes the value (committed V:2.1875 -> provisional V:0).
+# WITNESSES:
+#   - CONTINUITY (curve): the committed curve paints row 507 at x=877 and row
+#     549 at x=709 (f32-emulated pins, MEASURED then pinned); mid-drag the SAME
+#     columns paint the PROVISIONAL rows (524 / 553) and the committed rows go
+#     clean - the polyline reshapes WITH the marker, not at release.
+#   - GLYPHS: the IN glyph's blue footprint LEAVES the committed column
+#     ([674,677)x[545,548): 9 -> 0) and FILLS the provisional one
+#     ([775,778)x[545,548): 0 -> 9); the OUT glyph (hedit-selected -> pure
+#     white SEL) moves the same way ([708,711) -> [843,846)). At END the OUT
+#     glyph recolors white -> blue (the selection identity keys on the EXACT
+#     stored time - the retime breaks the match; documented interaction, the
+#     seamless pin accounts for it pixel-exactly below).
+#   - READOUT: the CUR line's ink count drops (V:2.1875 -> V:0) mid-drag and
+#     the post-END readout equals the mid-drag one byte-for-byte.
+#   - MARKER anchor (R141 regression): the dot previews exactly as before
+#     (committed column 16 -> 0, provisional 0 -> 16).
+#   - DOC UNTOUCHED mid-drag (JSON: times AND handles original); END commits
+#     [1,2] with v/handles riding verbatim; the py sibling stays committed in
+#     BOTH frames; the fine form matches element-wise.
+#   - SEAMLESS: the row band and the readout row are BYTE-IDENTICAL mid vs END;
+#     the curve band differs ONLY at the 9-pixel OUT-glyph footprint (the SEL->
+#     BZ recolor above) - every other pixel byte-equal.
+#   - NEUTRALITY: the no-drag control paints the committed curve/glyphs/readout
+#     at the hand-computed positions (the delegation path is the pre-part-22
+#     sampler). DETERMINISM: the mid-drag rerun byte-identical.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def node(name, parent, px, py, pz):
+    return {"name": name, "parent": parent, "px": px, "py": py, "pz": pz, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+doc = {
+    "version": 3,
+    "nodes": [node("Root", "", 0.0, 0.0, 0.0)],
+    "statics": [], "boxes": [], "name": "", "notes": "", "props": [],
+    "anims": [
+        {"node": "Root", "name": "walk", "duration": 2.0, "is_loop": False,
+         "tracks": [
+             {"channel": "px", "keys": [
+                 {"t": 0.0, "v": 0.0, "handles": {"in_dx": -0.25, "in_dy": 0.5, "out_dx": 0.25, "out_dy": 0.5}},
+                 {"t": 2.0, "v": 4.0}
+             ], "qkeys": []},
+             {"channel": "py", "keys": [{"t": 0.0, "v": 1.0}, {"t": 2.0, "v": 3.0}], "qkeys": []}
+         ]}
+    ]
+}
+with open(work + "/seed_at.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed_at.json written (Root + walk clip, px handled t=0, py sibling)")
+PYEOF
+cat > "$WORK/at_ctrl.script" <<'EOF'
+select 0
+animseek 1
+key 104
+EOF
+cat > "$WORK/at_mid.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 406
+dragmove 810 406
+save AT_MID
+EOF
+cat > "$WORK/at_end.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 406
+dragmove 810 406
+dragup 810 406
+save AT_END
+EOF
+cat > "$WORK/at_fine.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 406
+dragmove 810 406
+dragup 810 406
+save AT_FINE
+EOF
+sed -i '' "s|AT_MID|$WORK/runAtmid/AT_MID|" "$WORK/at_mid.script" 2>/dev/null || sed -i "s|AT_MID|$WORK/runAtmid/AT_MID|" "$WORK/at_mid.script"
+sed -i '' "s|AT_END|$WORK/runAtend/AT_END|" "$WORK/at_end.script" 2>/dev/null || sed -i "s|AT_END|$WORK/runAtend/AT_END|" "$WORK/at_end.script"
+sed -i '' "s|AT_FINE|$WORK/runAtfine/AT_FINE|" "$WORK/at_fine.script" 2>/dev/null || sed -i "s|AT_FINE|$WORK/runAtfine/AT_FINE|" "$WORK/at_fine.script"
+mkdir -p "$WORK/runAtctrl" "$WORK/runAtmid" "$WORK/runAtmid2" "$WORK/runAtend" "$WORK/runAtend2" "$WORK/runAtfine"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/at_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAtctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/atctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/at_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAtmid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/atmid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/at_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAtmid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/atmid2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/at_end.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAtend" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/atend.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/at_end.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAtend2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/atend2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/at_fine.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAtfine" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/arfine22.out" 2>&1
+for f in atctrl atmid atmid2 atend atend2 arfine22; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AT $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] drag start kind=key node=Root clip=walk ch=px t=0" "$WORK/atend.out" || { echo "FAIL: AT key-grab marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=key node=Root x=810 y=406 pending t=1" "$WORK/atmid.out" || { echo "FAIL: AT provisional-park marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=key node=Root clip=walk ch=px from=0 to=1" "$WORK/atend.out" || { echo "FAIL: AT retime-commit marker missing"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+m = json.load(open(work + "/runAtmid/AT_MID"))
+ts_m = [k["t"] for k in m["anims"][0]["tracks"][0]["keys"]]
+assert ts_m == [0.0, 2.0], "doc mutated mid-drag (neutrality broken): %s" % (ts_m,)
+hh = m["anims"][0]["tracks"][0]["keys"][0]["handles"]
+assert hh["out_dx"] == 0.25 and hh["out_dy"] == 0.5 and hh["in_dx"] == -0.25 and hh["in_dy"] == 0.5, "handles drifted mid-drag: %s" % (hh,)
+ts_py_m = [k["t"] for k in m["anims"][0]["tracks"][1]["keys"]]
+assert ts_py_m == [0.0, 2.0], "py track drifted mid-drag: %s" % (ts_py_m,)
+d = json.load(open(work + "/runAtend/AT_END"))
+ts = [k["t"] for k in d["anims"][0]["tracks"][0]["keys"]]
+vs = [k["v"] for k in d["anims"][0]["tracks"][0]["keys"]]
+assert ts == [1.0, 2.0], "END commit did not land the provisional time: %s" % (ts,)
+assert vs == [0.0, 4.0], "retimed values wrong (value must ride verbatim): %s" % (vs,)
+he = d["anims"][0]["tracks"][0]["keys"][0]["handles"]
+assert he["out_dx"] == 0.25 and he["out_dy"] == 0.5 and he["in_dx"] == -0.25 and he["in_dy"] == 0.5, "END handles must ride verbatim: %s" % (he,)
+ts2 = [k["t"] for k in d["anims"][0]["tracks"][1]["keys"]]
+assert ts2 == [0.0, 2.0], "py track drifted at END: %s" % (ts2,)
+f = json.load(open(work + "/runAtfine/AT_FINE"))
+tf = [k["t"] for k in f["anims"][0]["tracks"][0]["keys"]]
+vf = [k["v"] for k in f["anims"][0]["tracks"][0]["keys"]]
+assert tf == [1.0, 2.0] and vf == [0.0, 4.0], "fine-form retime differs: %s %s" % (tf, vf)
+print("at json witnesses ok (mid-untouched [0,2]+handles, END [1,2] v[0,4] handles verbatim, fine == end, py untouched)")
+PYEOF
+ATJ_RC=$?
+set -e
+[ "$ATJ_RC" = "0" ] || { echo "FAIL: scenario AT json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def at(tup, x, y):
+    data, off, w, h, row = tup
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+def count(tup, r, g, b, y0, y1, x0, x1):
+    n = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            if at(tup, x, y) == (r, g, b): n += 1
+    return n
+BZ = (30, 100, 255)    # bezier-attributed curve + unselected glyph blue
+SEL = (255, 255, 255)  # hedit-selected glyph pure white (distinct from CUR 250)
+INK = (225, 228, 235)
+WARN = (220, 120, 60)
+ctrl = read_bmp(work + "/runAtctrl/scene_editor.bmp")
+mid = read_bmp(work + "/runAtmid/scene_editor.bmp")
+end = read_bmp(work + "/runAtend/scene_editor.bmp")
+# CONTINUITY (the hand-computed f32-emulated cubic pins, MEASURED then pinned):
+# the committed curve paints x=877 at row 507 and x=709 at row 549; the
+# provisional curve (p_key_t=1: the clamp region extends to t=1, the segment
+# [1,2] re-parameterizes) paints the SAME columns at rows 524 / 553. Mid-drag
+# the curve pixels MOVED to the provisional rows and the committed rows went
+# clean - the polyline reshapes WITH the marker.
+assert at(ctrl, 877, 507) == BZ, "control curve row 507 @x=877 missing (committed sampling broken?)"
+assert at(mid, 877, 524) == BZ, "MID-DRAG curve row 524 @x=877 missing - curve NOT reshaping live (lag defect?)"
+assert at(mid, 877, 507) != BZ, "MID-DRAG kept the committed curve row 507 @x=877"
+assert at(ctrl, 877, 524) != BZ, "control painted the provisional curve row 524 @x=877"
+assert at(ctrl, 709, 549) == BZ, "control curve row 549 @x=709 missing"
+assert at(mid, 709, 553) == BZ, "MID-DRAG curve row 553 @x=709 missing (clamp extension?)"
+assert at(mid, 709, 549) != BZ, "MID-DRAG kept the committed curve row 549 @x=709"
+assert at(ctrl, 709, 553) != BZ, "control painted the provisional curve row 553 @x=709"
+# GLYPHS: the IN glyph's blue footprint leaves the committed column and fills
+# the provisional one (t_g = p_key_t + in_dx = 0.75 -> x 776); the OUT glyph
+# (hedit-selected -> SEL white) moves the same way (t_g = 1.25 -> x 844).
+assert count(ctrl, *BZ, 545, 548, 674, 677) == 9, "control IN glyph footprint incomplete"
+assert count(mid, *BZ, 545, 548, 674, 677) == 0, "MID-DRAG kept the committed IN glyph"
+assert count(mid, *BZ, 545, 548, 775, 778) == 9, "MID-DRAG provisional IN glyph footprint incomplete"
+assert count(end, *BZ, 545, 548, 775, 778) == 9, "END IN glyph lost the provisional position"
+assert count(ctrl, *SEL, 545, 548, 708, 711) == 9, "control OUT glyph (selected) footprint incomplete"
+assert count(mid, *SEL, 545, 548, 708, 711) == 0, "MID-DRAG kept the committed OUT glyph"
+assert count(mid, *SEL, 545, 548, 843, 846) == 9, "MID-DRAG provisional OUT glyph footprint incomplete"
+assert count(ctrl, *SEL, 545, 548, 843, 846) == 0, "control painted the provisional OUT glyph"
+# The END recolor: the selection identity keys on the EXACT stored time, so
+# the retime breaks the match - the OUT glyph paints BLUE at the SAME position
+# (the geometry landed; only the selection color follows the committed identity).
+assert count(end, *BZ, 545, 548, 843, 846) == 9, "END OUT glyph blue footprint incomplete"
+assert count(end, *SEL, 545, 548, 843, 846) == 0, "END kept the stale selection color"
+# READOUT: the CUR line's ink drops mid-drag (V:2.1875 -> V:0 - the clamp
+# extension at the cursor's t=1) and the post-END readout equals mid-drag.
+ink_c = count(ctrl, *INK, 378, 390, 680, 940)
+ink_m = count(mid, *INK, 378, 390, 680, 940)
+ink_e = count(end, *INK, 378, 390, 680, 940)
+assert ink_c == 167 and ink_m == 113 and ink_e == 113, "readout ink wrong (ctrl=%d mid=%d end=%d)" % (ink_c, ink_m, ink_e)
+# MARKER anchor (R141 regression): the dot previews exactly as before.
+assert count(ctrl, *WARN, 404, 408, 672, 676) == 16 and count(mid, *WARN, 404, 408, 672, 676) == 0, "marker committed column wrong"
+assert count(mid, *WARN, 404, 408, 808, 812) == 16 and count(end, *WARN, 404, 408, 808, 812) == 16, "marker provisional column wrong"
+# SEAMLESS: the row band and the readout row are BYTE-IDENTICAL mid vs END.
+def band(tup, y0, y1, x0, x1):
+    data, off, w, h, row = tup
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+assert band(mid, 396, 440, 672, 948) == band(end, 396, 440, 672, 948), "END row band differs from mid-drag (snap at release?)"
+assert band(mid, 378, 390, 674, 946) == band(end, 378, 390, 674, 946), "END readout row differs from mid-drag"
+# The curve band differs ONLY at the 9-pixel OUT-glyph footprint (the documented
+# SEL->BZ recolor): every OTHER pixel byte-equal, and the footprint itself holds
+# SEL mid / BZ at END (the geometry landed identically).
+bm = band(mid, 498, 555, 674, 947)
+be = band(end, 498, 555, 674, 947)
+diffs = [i for i in range(len(bm)) if bm[i] != be[i]]
+pts = set()
+for i in diffs:
+    px = i // 3
+    pts.add((674 + px % 273, 498 + px // 273))
+expected_pts = set((x, y) for x in range(843, 846) for y in range(545, 548))
+assert pts == expected_pts, "curve band mid/end diff outside the OUT-glyph footprint: %s" % (sorted(pts),)
+print("at continuity px ok (x=877: 507->524, x=709: 549->553; IN glyph 674->775; OUT SEL 708->843; readout 167->113; seamless bands exact)")
+PYEOF
+ATP_RC=$?
+set -e
+[ "$ATP_RC" = "0" ] || { echo "FAIL: scenario AT pixel probe"; exit 1; }
+# DETERMINISM: the mid-drag and END reruns byte-identical.
+cmp "$WORK/runAtmid/scene_editor.bmp" "$WORK/runAtmid2/scene_editor.bmp" || { echo "FAIL: scenario AT mid BMP not deterministic across runs"; exit 1; }
+cmp "$WORK/runAtend/scene_editor.bmp" "$WORK/runAtend2/scene_editor.bmp" || { echo "FAIL: scenario AT end BMP not deterministic across runs"; exit 1; }
+echo "scenario AT green (curve polyline + glyphs + CUR readout reshape live mid-drag at the hand-computed provisional positions, marker anchor intact, doc untouched mid-drag, END bands == mid bands byte-identical except the documented selection recolor (seamless), py sibling isolated, fine form identical, deterministic)"
+# ---------------------------------------------------------------
+# Scenario AU (Arc D deepening part 22): the time-override's ISOLATION, the
+# MULTI-STEP continuity chain, the TAP inertness and the START-only neutrality -
+# the part-21 AS shape extended to the sampled surfaces. Seed: seed_at.json
+# (the AT shape: px handled t=0 + t=2 v=4; py [(0,1),(2,3)]). Witnesses:
+#   - CHAIN: two dragmoves park t=0.5 then t=1; the curve at x=877 paints THREE
+#     distinct rows across ctrl / step1 / step2 (507 / 512 / 524 - the polyline
+#     tracks the pointer through the INTERMEDIATE provisional, not just the
+#     endpoint), and the docs stay untouched through both steps.
+#   - PY-LANE ISOLATION: cycling the active channel to py ('t' = 116 BEFORE the
+#     hedit arm - the hedit-mode binding switch leaves 't' unbound by design)
+#     and dragging the py t=0 marker reshapes the PY curve mid-drag (cyan rows
+#     513 -> 526 at x=877, 533 -> 553 at x=775 - position-pinned probes: the
+#     cyan COUNTS are identical ctrl vs mid because the spans shift, the R140
+#     measurement lesson), while the px track stays committed in the JSON
+#     (times AND handles) and the px row's marker keeps its committed footprint
+#     (the trk_i gate's pixel witness). The py readout ink changes too.
+#   - TAP INERTNESS: a zero-move tap on the marker commits nothing (the
+#     click-router fallback keeps its semantics with the preview present).
+#   - START-ONLY NEUTRALITY: a dragdown WITHOUT a MOVE paints frames BYTE-
+#     IDENTICAL to the control (START seeds p_key_t with the baseline - the
+#     first painted frame equals the committed one on every surface).
+#   - DETERMINISM: the step-2 rerun byte-identical.
+# ---------------------------------------------------------------
+cat > "$WORK/au_ctrl.script" <<'EOF'
+select 0
+animseek 1
+key 104
+EOF
+cat > "$WORK/au_s1.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 406
+dragmove 742 406
+save AU_S1
+EOF
+cat > "$WORK/au_s2.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 406
+dragmove 742 406
+dragmove 810 406
+save AU_S2
+EOF
+cat > "$WORK/au_py.script" <<'EOF'
+select 0
+animseek 1
+key 116
+key 104
+dragdown 674 428
+dragmove 810 428
+save AU_PY
+dragup 810 428
+save AU_PE
+EOF
+cat > "$WORK/au_pyctrl.script" <<'EOF'
+select 0
+animseek 1
+key 116
+key 104
+EOF
+# The MID-DRAG py frame: the script ENDS at the dragmove (no dragup), so the
+# final painted frame carries the LIVE gesture state (the AR idiom) - the
+# marker-isolation probe below witnesses the mid-drag instant, not the
+# post-commit one.
+cat > "$WORK/au_pymid.script" <<'EOF'
+select 0
+animseek 1
+key 116
+key 104
+dragdown 674 428
+dragmove 810 428
+EOF
+cat > "$WORK/au_tap.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 406
+dragup 674 406
+save AU_TAP
+EOF
+cat > "$WORK/au_start.script" <<'EOF'
+select 0
+animseek 1
+key 104
+dragdown 674 406
+EOF
+sed -i '' "s|AU_S1|$WORK/runAus1/AU_S1|" "$WORK/au_s1.script" 2>/dev/null || sed -i "s|AU_S1|$WORK/runAus1/AU_S1|" "$WORK/au_s1.script"
+sed -i '' "s|AU_S2|$WORK/runAus2/AU_S2|" "$WORK/au_s2.script" 2>/dev/null || sed -i "s|AU_S2|$WORK/runAus2/AU_S2|" "$WORK/au_s2.script"
+sed -i '' "s|AU_PY|$WORK/runAupy/AU_PY|" "$WORK/au_py.script" 2>/dev/null || sed -i "s|AU_PY|$WORK/runAupy/AU_PY|" "$WORK/au_py.script"
+sed -i '' "s|AU_PE|$WORK/runAupy/AU_PE|" "$WORK/au_py.script" 2>/dev/null || sed -i "s|AU_PE|$WORK/runAupy/AU_PE|" "$WORK/au_py.script"
+sed -i '' "s|AU_TAP|$WORK/runAutap/AU_TAP|" "$WORK/au_tap.script" 2>/dev/null || sed -i "s|AU_TAP|$WORK/runAutap/AU_TAP|" "$WORK/au_tap.script"
+mkdir -p "$WORK/runAuctrl" "$WORK/runAus1" "$WORK/runAus2" "$WORK/runAus2b" "$WORK/runAupy" "$WORK/runAupyctrl" "$WORK/runAupymid" "$WORK/runAutap" "$WORK/runAustart"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/au_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAuctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/auctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/au_s1.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAus1" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aus1.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/au_s2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAus2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aus2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/au_s2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAus2b" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aus2b.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/au_py.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAupy" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aupy.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/au_pyctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAupyctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aupyctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/au_pymid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAupymid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aupymid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/au_tap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAutap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/autap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/au_start.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAustart" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_at.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/austart.out" 2>&1
+for f in auctrl aus1 aus2 aus2b aupy aupyctrl aupymid autap austart; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AU $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] drag move kind=key node=Root x=742 y=406 pending t=0.5" "$WORK/aus2.out" || { echo "FAIL: AU intermediate-provisional marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=key node=Root x=810 y=406 pending t=1" "$WORK/aus2.out" || { echo "FAIL: AU final-provisional marker missing"; exit 1; }
+grep -q "^\[se] anim trackcycle from=px to=py" "$WORK/aupy.out" || { echo "FAIL: AU channel-cycle marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=key node=Root clip=walk ch=py from=0 to=1" "$WORK/aupy.out" || { echo "FAIL: AU py retime-commit marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=key tap node=Root t=0" "$WORK/autap.out" || { echo "FAIL: AU tap marker missing"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+s1 = json.load(open(work + "/runAus1/AU_S1"))
+s2 = json.load(open(work + "/runAus2/AU_S2"))
+ts1 = [k["t"] for k in s1["anims"][0]["tracks"][0]["keys"]]
+ts2 = [k["t"] for k in s2["anims"][0]["tracks"][0]["keys"]]
+assert ts1 == [0.0, 2.0] and ts2 == [0.0, 2.0], "chain mutated the doc mid-drag: %s %s" % (ts1, ts2)
+py = json.load(open(work + "/runAupy/AU_PY"))
+pe = json.load(open(work + "/runAupy/AU_PE"))
+px_mid = [k["t"] for k in py["anims"][0]["tracks"][0]["keys"]]
+hh = py["anims"][0]["tracks"][0]["keys"][0]["handles"]
+assert px_mid == [0.0, 2.0], "px track drifted during the py drag: %s" % (px_mid,)
+assert hh["out_dx"] == 0.25 and hh["out_dy"] == 0.5 and hh["in_dx"] == -0.25 and hh["in_dy"] == 0.5, "px handles drifted: %s" % (hh,)
+py_mid = [k["t"] for k in py["anims"][0]["tracks"][1]["keys"]]
+assert py_mid == [0.0, 2.0], "py doc mutated mid-drag: %s" % (py_mid,)
+px_end = [k["t"] for k in pe["anims"][0]["tracks"][0]["keys"]]
+py_end = [k["t"] for k in pe["anims"][0]["tracks"][1]["keys"]]
+pv_end = [k["v"] for k in pe["anims"][0]["tracks"][1]["keys"]]
+assert px_end == [0.0, 2.0], "px track drifted at END (isolation broken): %s" % (px_end,)
+assert py_end == [1.0, 2.0] and pv_end == [1.0, 3.0], "py END commit wrong: %s %s" % (py_end, pv_end)
+tap = json.load(open(work + "/runAutap/AU_TAP"))
+tt = [k["t"] for k in tap["anims"][0]["tracks"][0]["keys"]]
+assert tt == [0.0, 2.0], "TAP committed a retime (must fall back to the click router): %s" % (tt,)
+print("au json witnesses ok (chain untouched, py-drag px isolated +handles verbatim, py END [1,2] v[1,3], tap untouched)")
+PYEOF
+AUJ_RC=$?
+set -e
+[ "$AUJ_RC" = "0" ] || { echo "FAIL: scenario AU json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def at(tup, x, y):
+    data, off, w, h, row = tup
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+def count(tup, r, g, b, y0, y1, x0, x1):
+    n = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            if at(tup, x, y) == (r, g, b): n += 1
+    return n
+def band(tup, y0, y1, x0, x1):
+    data, off, w, h, row = tup
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+BZ = (30, 100, 255)
+CY = (70, 190, 230)   # LINEAR cyan (the py track's attribution hue)
+INK = (225, 228, 235)
+WARN = (220, 120, 60)
+ctrl = read_bmp(work + "/runAuctrl/scene_editor.bmp")
+s1 = read_bmp(work + "/runAus1/scene_editor.bmp")
+s2 = read_bmp(work + "/runAus2/scene_editor.bmp")
+pyc = read_bmp(work + "/runAupyctrl/scene_editor.bmp")
+pyf = read_bmp(work + "/runAupy/scene_editor.bmp")
+pymid = read_bmp(work + "/runAupymid/scene_editor.bmp")
+start = read_bmp(work + "/runAustart/scene_editor.bmp")
+# CHAIN: three distinct rows at x=877 across ctrl / step1 / step2 (507 / 512 /
+# 524 - the MEASURED pins): the polyline tracks the INTERMEDIATE provisional.
+assert at(ctrl, 877, 507) == BZ and at(s1, 877, 512) == BZ and at(s2, 877, 524) == BZ, "chain curve rows wrong"
+assert at(s1, 877, 507) != BZ and at(s1, 877, 524) != BZ, "step 1 kept a non-intermediate row"
+assert at(s2, 877, 512) != BZ, "step 2 kept the step-1 row"
+# PY-LANE: the committed py curve paints row 513 at x=877 and 533 at x=775;
+# mid-drag (p_key_t=1) the SAME columns paint 526 / 553. POSITION-PINNED probes
+# only - the cyan COUNTS are identical ctrl vs mid (the spans shift, the R140
+# measurement lesson: counts can lie, pinned rows cannot).
+assert at(pyc, 877, 513) == CY, "control py curve row 513 @x=877 missing"
+assert at(pyf, 877, 526) == CY, "MID-DRAG py curve row 526 @x=877 missing - py lane NOT reshaping?"
+assert at(pyf, 877, 513) != CY, "MID-DRAG kept the committed py curve row 513"
+assert at(pyc, 775, 533) == CY, "control py curve row 533 @x=775 missing"
+assert at(pyf, 775, 553) == CY, "MID-DRAG py curve row 553 @x=775 missing (clamp extension?)"
+assert at(pyf, 775, 533) != CY, "MID-DRAG kept the committed py curve row 533"
+# The py readout ink changes (V:2 -> V:1 - the clamp extension at the cursor).
+ink_c = count(pyc, *INK, 378, 390, 680, 940)
+ink_m = count(pyf, *INK, 378, 390, 680, 940)
+assert ink_c == 105 and ink_m == 101, "py readout ink wrong (ctrl=%d mid=%d)" % (ink_c, ink_m)
+# MARKER isolation: the py row's marker previews (committed column 16 -> 0,
+# provisional 0 -> 16) while the px row's marker KEEPS its committed footprint
+# (the trk_i gate's pixel witness - a drag on one track never touches another).
+assert count(pyc, *WARN, 426, 430, 672, 676) == 16 and count(pyf, *WARN, 426, 430, 672, 676) == 0, "py marker committed column wrong"
+assert count(pyc, *WARN, 426, 430, 808, 812) == 0 and count(pyf, *WARN, 426, 430, 808, 812) == 16, "py marker provisional column wrong"
+assert count(pyc, *WARN, 404, 408, 672, 676) == 16 and count(pyf, *WARN, 404, 408, 672, 676) == 16, "px marker drifted during the py drag (isolation broken)"
+# MID-DRAG marker isolation (the live-gesture frame - the script ends at the
+# dragmove): the py marker previews at the provisional column WHILE the px
+# marker keeps its committed footprint (the trk_i gate's mid-drag pixel
+# witness - the tooth-2 mutation target: dropping the gate drifts the px
+# marker here).
+assert count(pymid, *WARN, 426, 430, 808, 812) == 16, "MID-DRAG py marker not at the provisional column"
+assert count(pymid, *WARN, 404, 408, 672, 676) == 16, "MID-DRAG px marker drifted (isolation broken)"
+assert count(pymid, *WARN, 404, 408, 808, 812) == 0, "MID-DRAG px marker painted the provisional column"
+# START-ONLY NEUTRALITY: a dragdown without a MOVE paints frames BYTE-IDENTICAL
+# to the control on every sampled surface (the START baseline seed).
+assert band(start, 378, 390, 674, 946) == band(ctrl, 378, 390, 674, 946), "start-only readout differs from control"
+assert band(start, 396, 440, 672, 948) == band(ctrl, 396, 440, 672, 948), "start-only row band differs from control"
+assert band(start, 498, 555, 674, 947) == band(ctrl, 498, 555, 674, 947), "start-only curve band differs from control"
+print("au px ok (chain 507/512/524, py lane 513->526 + 533->553, readout 105->101, markers isolated, start-only byte-identical)")
+PYEOF
+AUP_RC=$?
+set -e
+[ "$AUP_RC" = "0" ] || { echo "FAIL: scenario AU pixel probe"; exit 1; }
+# DETERMINISM: the step-2 rerun byte-identical.
+cmp "$WORK/runAus2/scene_editor.bmp" "$WORK/runAus2b/scene_editor.bmp" || { echo "FAIL: scenario AU BMP not deterministic across runs"; exit 1; }
+echo "scenario AU green (multi-step chain tracks intermediate provisionals 507/512/524, py-lane drag isolates px element-wise (JSON + mid-drag AND post-commit markers), py curve/readout reshape live, tap commits nothing, start-only frames byte-identical to control, deterministic)"

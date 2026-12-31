@@ -282,9 +282,12 @@ namespace niubee.runtime
 //     the whole component in ONE step (the gradual one-hop-per-step class is
 //     closed); fall-asleep is ISLAND-gated for box-lane worlds (R132,
 //     w.island_sleep default true) with kind-0 islands keeping per-body
-//     semantics (the frozen-path boundary). Residual gaps: sleep/wake-cycle
-//     warmth (the preserve-drop sleeper policy) stays deferred, and purely
-//     jointed bodies (no contacts) never sleep (the gap-list item).
+//     semantics (the frozen-path boundary). Residual gap: sleep/wake-cycle
+//     warmth (the preserve-drop sleeper policy) stays deferred. The purely-
+//     jointed-body gap (contact-less bodies never slept) CLOSED AT R22 - the
+//     JOINT LANE extends sleep qualification to a contact-less body carrying
+//     >= 1 non-motored joint once its joint-constrained motion settles (the
+//     full record + measurements live at rb_sleep_bookkeeping's doc).
 //   - Removal (B9) does NOT wake former contact-neighbors: a body that was
 //     asleep against the removed body stays asleep (sticky-sleep semantics;
 //     a floating sleeper is the documented consequence - island-aware wake
@@ -3770,11 +3773,33 @@ fn rb_wake_source_active(p: RbBody, gravity: Vec3, dt: f32, awake_mask: u64, idx
     return (rb_speed_l1(persistent) > RIGID_WAKE_LIN) || (rb_speed_l1(p.ang_vel) > RIGID_WAKE_ANG)
 }
 
-/// Sleep bookkeeping (after the collision pass): awake bodies with a contact
-/// and sub-threshold speeds accumulate quiet ticks; RIGID_SLEEP_TICKS of them
-/// put the body to sleep with zeroed velocities. Any motion or contact-less
-/// step resets the counter. Sleeping bodies are skipped (they stay asleep
-/// until a wake source fires).
+/// Sleep bookkeeping (after the collision pass): awake SLEEP CANDIDATES with
+/// sub-threshold speeds accumulate quiet ticks; RIGID_SLEEP_TICKS of them put
+/// the body to sleep with zeroed velocities. Any motion or non-candidate step
+/// resets the counter. Sleeping bodies are skipped (they stay asleep until a
+/// wake source fires).
+///
+/// R22 - THE JOINT LANE (the gap-list #1 closure: purely-jointed bodies never
+/// slept): the candidate set was contact-gated (`had_contact`), so a body whose
+/// motion is constrained PURELY BY JOINTS - a pendulum bob, a hanging chain's
+/// links, a ragdoll limb - could never qualify (no contacts => timer reset =>
+/// never asleep, integrating forever). MEASURED characterization (pre-change):
+/// such bodies DO converge - a hanging chain / world-anchored bob reach EXACTLY
+/// zero velocity (max L1 < 1e-6) with rock-stable positions and constant
+/// stretch within ~5 ticks - so the only thing keeping them awake was the
+/// contact gate, not any residual jitter. The fix extends the candidate set:
+/// a contact-less body qualifies via the JOINT LANE iff it carries >= 1 joint
+/// AND none of its joints has an active motor (motor_force > 0 = a DRIVE,
+/// excluded exactly like kinematic - the B13 motor wake would otherwise fight
+/// the transition every step). Its speed criterion is then IDENTICAL to the
+/// contact lane's (same floors, same hysteresis), and the island gate's mate
+/// criterion admits joint-lane mates too (a purely-jointed island wait-for-all
+/// gates on the members' joint-settled states). REJECTED alternatives (measured
+/// reasoning recorded at the joint-lane mask below): an explicit joint-residual term is
+/// redundant (the residuals ARE zero at rest - the velocity floor already
+/// separates settled from moving); relative-motion sleep targets a co-motion
+/// class this gap does not exhibit. The free-float exclusion STANDS: a
+/// contact-less NON-jointed body still never sleeps (the fixed-suite pin).
 ///
 /// R132 - THE ISLAND-GATED FALL-ASLEEP RETRY (B12's rejected gate, rebuilt
 /// under the B15 block solver; `w.island_sleep` policy lane, default false =
@@ -3786,9 +3811,10 @@ fn rb_wake_source_active(p: RbBody, gravity: Vec3, dt: f32, awake_mask: u64, idx
 ///   body's own state - no cross-body interleaving exists to preserve).
 ///   ISLAND MODE (island_sleep = true): WAIT-FOR-ALL GATING - a qualified
 ///   body transitions only when EVERY dynamic non-kinematic island-mate also
-///   qualifies (had_contact + sub-threshold speeds + matured timer) OR is
-///   already asleep (a frozen mate feeds no jitter - the mixed states an
-///   impulse/removal wake creates pass trivially). Kinematic mates are
+///   qualifies (candidate - had_contact OR R22 joint lane - + sub-threshold
+///   speeds + matured timer) OR is already asleep (a frozen mate feeds no
+///   jitter - the mixed states an impulse/removal wake create pass trivially).
+///   Kinematic mates are
 ///   EXCLUDED from the criterion (the B12 wake-side exclusion rule extended
 ///   to the sleep side - the parked-platform rider pin stands). Islands
 ///   carrying sphere-sphere (kind 0) contact edges FALL BACK to per-body
@@ -3809,6 +3835,39 @@ fn rb_wake_source_active(p: RbBody, gravity: Vec3, dt: f32, awake_mask: u64, idx
 ///   function's doc carries the retry verdict (see the R132 stage block).
 fn rb_sleep_bookkeeping(mut w: RigidWorld, roots: Vec<u64>, contacts: Vec<RbContact>) {
     let n = w.bodies.len()
+    // R22 JOINT LANE - per-body joint-eligibility masks (the gap-list #1
+    // closure: purely-jointed bodies never slept because the qualification was
+    // contact-gated). jmask bit i = body i participates in >= 1 joint; mmask
+    // bit i = body i participates in a joint with an ACTIVE motor
+    // (motor_force > 0 - a DRIVE, excluded exactly like kinematic: the motor
+    // wake would otherwise fight the transition every step). A CONTACT-LESS
+    // body is a sleep candidate via the joint lane iff it is in jmask and NOT
+    // in mmask; its speed criterion is then IDENTICAL to the contact lane's
+    // (same floors, same hysteresis). Deterministic: joint insertion order,
+    // pure bit ops over indices < RIGID_MAX_BODIES. MEASURED motivation: a
+    // hanging chain / world-anchored bob converge to EXACTLY zero velocity
+    // (max L1 < 1e-6) with rock-stable positions and constant stretch, so the
+    // velocity floor alone separates settled from moving jointed states - no
+    // extra joint-residual term is needed (the residuals ARE zero at rest;
+    // the full R22 record - candidates, rejected schemes, measurements - lives
+    // in this function's doc above).
+    let jmask = 0u64
+    let mmask = 0u64
+    let jm = 0u64
+    while jm < w.joints.len() {
+        let jw = w.joints[jm]
+        jmask = jmask | (1u64 << jw.a)
+        if jw.b != RIGID_JOINT_WORLD {
+            jmask = jmask | (1u64 << jw.b)
+        }
+        if jw.motor_force > 0.0f32 {
+            mmask = mmask | (1u64 << jw.a)
+            if jw.b != RIGID_JOINT_WORLD {
+                mmask = mmask | (1u64 << jw.b)
+            }
+        }
+        jm = jm + 1u64
+    }
     // Phase 1: per-body quiet-timer bookkeeping - the criterion verbatim,
     // minus the transition (phase 2 owns it).
     let i = 0u64
@@ -3827,12 +3886,17 @@ fn rb_sleep_bookkeeping(mut w: RigidWorld, roots: Vec<u64>, contacts: Vec<RbCont
             i = i + 1u64
             continue
         }
-        if b.had_contact {
-            if (rb_speed_l1(b.lin_vel) < RIGID_LIN_SLEEP) && (rb_speed_l1(b.ang_vel) < RIGID_ANG_SLEEP) {
-                b.sleep_ticks = b.sleep_ticks + 1u64
-            } else {
-                b.sleep_ticks = 0u64
-            }
+        // R22 JOINT LANE: candidate = had_contact OR joint-lane eligible. For
+        // a contacted body this is byte-identical to the pre-R22 criterion
+        // (cand=true reduces to `if quiet`); a contact-less non-jointed body
+        // keeps cand=false -> timer reset (the free-float exclusion stands);
+        // a contact-less jointed body gains the lane. The speed test is the
+        // SAME pair of floors for every lane.
+        let qlane = (((jmask >> i) & 1u64) == 1u64) && (((mmask >> i) & 1u64) == 0u64)
+        let cand = b.had_contact || qlane
+        let qspeed = (rb_speed_l1(b.lin_vel) < RIGID_LIN_SLEEP) && (rb_speed_l1(b.ang_vel) < RIGID_ANG_SLEEP)
+        if cand && qspeed {
+            b.sleep_ticks = b.sleep_ticks + 1u64
         } else {
             b.sleep_ticks = 0u64
         }
@@ -3868,7 +3932,13 @@ fn rb_sleep_bookkeeping(mut w: RigidWorld, roots: Vec<u64>, contacts: Vec<RbCont
             i2 = i2 + 1u64
             continue
         }
-        if !b.had_contact {
+        // R22 JOINT LANE: the transition admits a contact-less body whose
+        // joint lane qualifies (the SAME predicate phase 1's timer used - a
+        // body only reaches here with a matured timer, which the joint lane
+        // could only have produced while quiet). Contact-less non-jointed
+        // bodies stay excluded (the free-float pin, fixed suite).
+        let qlane2 = (((jmask >> i2) & 1u64) == 1u64) && (((mmask >> i2) & 1u64) == 0u64)
+        if (!b.had_contact) && (!qlane2) {
             i2 = i2 + 1u64
             continue
         }
@@ -3894,7 +3964,14 @@ fn rb_sleep_bookkeeping(mut w: RigidWorld, roots: Vec<u64>, contacts: Vec<RbCont
                         // Kinematic mates are EXCLUDED (B10 drive-lane rule);
                         // asleep mates feed no jitter (trivial pass).
                         if (!mb.sleeping) && (!mb.kinematic) {
-                            let mq = mb.had_contact && (rb_speed_l1(mb.lin_vel) < RIGID_LIN_SLEEP) && (rb_speed_l1(mb.ang_vel) < RIGID_ANG_SLEEP) && (mb.sleep_ticks >= RIGID_SLEEP_TICKS)
+                            // R22 JOINT LANE: a contact-less mate qualifies via
+                            // the joint lane too (the same predicate), so a
+                            // purely-jointed island wait-for-all gates on the
+                            // members' JOINT-settled states, not their absence
+                            // of contacts. Kinematic/asleep mates keep their
+                            // existing exclusions above.
+                            let mql = (((jmask >> j) & 1u64) == 1u64) && (((mmask >> j) & 1u64) == 0u64)
+                            let mq = (mb.had_contact || mql) && (rb_speed_l1(mb.lin_vel) < RIGID_LIN_SLEEP) && (rb_speed_l1(mb.ang_vel) < RIGID_ANG_SLEEP) && (mb.sleep_ticks >= RIGID_SLEEP_TICKS)
                             if !mq {
                                 blocked = true
                                 done = true

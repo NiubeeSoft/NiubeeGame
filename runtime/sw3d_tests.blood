@@ -4201,3 +4201,114 @@ test "sw3d-slotsamp: per-slot sampler renders are byte-deterministic" {
     }
     assert painted > 100u64
 }
+
+// ---------------------------------------------------------------------------
+// SLOT KHR_texture_transform uv1 bake - END-TO-END consumption witness
+// (Arc A deepening part 18). The importer bakes a tex_coord == 1 slot's
+// transform onto the mesh's uv1 stream at import time; this witness proves
+// the bake is TRANSPARENT to consumption: the wired record + the sw3d
+// fragment stage consume baked-uv1 UNCHANGED, and the baked coordinates
+// select the texel the TRANSFORMED uv names (a discrimination face - the
+// unbaked/identity twin samples a DIFFERENT texel, so a dropped or
+// misrouted bake diverges instantly). The REPEAT wrap fold composes with
+// the bake deterministically (the asset's baked v = 1.375 folds under
+// REPEAT to 0.375 -> row 0; a CLAMP sampler would fold to row 1 instead -
+// the sampler choice is observable through the bake). Every byte is pinned
+// by the R139/R141 OCC mirror arithmetic (texel 128 -> 191, texel 0 ->
+// 127, INERT -> 255 under ambient 0.5 / light (0,0,1) / strength 1.0).
+// ---------------------------------------------------------------------------
+
+test "sw3d-stx: baked-uv1 slot samples the transformed texel end-to-end (discrimination)" {
+    // ---- Import + wire the SW asset (OCC texCoord:1, transform offset
+    // [0.5,1.125], constant uv1 (0.25,0.25), 2x2 gray PNG, REPEAT+NEAREST
+    // sampler). Baked uv1 = (0.75,1.375): px 1.5 -> col 1; py 2.75 folds
+    // under REPEAT to 0.75 -> row 0 -> texel(1,0) = gray128.
+    let imp = gltf_import(GTT_STX_SW_GLB)
+    assert imp.ok
+    let base = gltf_mat_to_sw3d(imp.mats[0])
+    let out = gltf_mat_slots_wire(base, imp, 0i64)
+    // Record shape: the slot wires through the UNCHANGED R139/R141 path
+    // (pixels + uv1 routing flag + its OWN sampler quad - the bake added
+    // no consumption-side state).
+    assert out.occ_on
+    assert out.occ_uv1
+    assert out.occ_strength == 1.0f32
+    assert out.occ_w == 2u64
+    assert out.occ_h == 2u64
+    assert out.occ_wrap_s == 10497u64
+    assert out.occ_wrap_t == 10497u64
+    assert out.occ_min_filter == 9728u64
+    assert out.occ_mag_filter == 9728u64
+    assert !out.base_tex_uv1
+    // The decoded 2x2 pixels match the authored pattern element-wise
+    // ((0,0)=0,(1,0)=128,(0,1)=255,(1,1)=64 - the swuv1_occ_tex layout;
+    // Pillow row 0 == UV v==0 == image TOP row, the R124 convention).
+    assert out.occ_rgba.len() == 16u64
+    assert out.occ_rgba[0u64] == 0u8
+    assert out.occ_rgba[4u64] == 128u8
+    assert out.occ_rgba[8u64] == 255u8
+    assert out.occ_rgba[12u64] == 64u8
+    // ---- Render the IMPORTED mesh (baked uv1 rides the chunker carry +
+    // the R139 routing). Legacy entry, white albedo, light (0,0,1) ->
+    // sl = 1.0 EXACT, ambient 0.5, strength 1.0 (the R139 mirror setup):
+    // texel 128 -> ao = 128/255 -> kk = 0.75098 -> byte 191 EVERYWHERE
+    // (constant uv1 per vertex -> uniform sampling; identity vp fills the
+    // framebuffer).
+    let ident = swmq_ident()
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let fb = fb_new(64u64, 64u64)
+    let depth = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let n = fb_draw_mesh_3d_sw_mat(mut fb, imp.meshes[0].mesh, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut depth, white.view_of(), 1u64, 1u64, out)
+    assert n == 2u64
+    let i = 0u64
+    while i < fb.px.len() {
+        assert fb.px[i] == 191u8
+        assert fb.px[i + 1u64] == 191u8
+        assert fb.px[i + 2u64] == 191u8
+        assert fb.px[i + 3u64] == 255u8
+        i = i + 4u64
+    }
+    // ---- DISCRIMINATION (the identity twin): the SAME scene with an
+    // EMPTY transform {} bakes to the AUTHORED uv1 (0.25,0.25) -> texel
+    // (0,0) = 0 -> ao = 0 -> kk = 0.5 -> byte 127 EVERYWHERE. 191 != 127:
+    // a dropped slot bake collapses the SW face onto this face instantly
+    // (and vice versa - the faces differ on every pixel).
+    let impd = gltf_import(GTT_STX_DEF_GLB)
+    assert impd.ok
+    let outd = gltf_mat_slots_wire(gltf_mat_to_sw3d(impd.mats[0]), impd, 0i64)
+    assert outd.occ_uv1
+    let fbd = fb_new(64u64, 64u64)
+    let depthd = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbd, impd.meshes[0].mesh, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut depthd, white.view_of(), 1u64, 1u64, outd)
+    let j = 0u64
+    while j < fbd.px.len() {
+        assert fbd.px[j] == 127u8
+        assert fbd.px[j + 3u64] == 255u8
+        j = j + 4u64
+    }
+    // ---- MESH GATE composition (R139): the SW-wired material over a mesh
+    // WITHOUT uv1 fails the slot INERT (ao = 1 -> kk = 1 -> byte 255) -
+    // the bake never leaks past the gate (a uv1-less mesh has no stream
+    // to have baked onto; the importer's bake was a no-op there too).
+    let mplain = swplain_quad(0.25f32, 0.25f32)
+    let fbg = fb_new(64u64, 64u64)
+    let depthg = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbg, mplain, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut depthg, white.view_of(), 1u64, 1u64, out)
+    let k = 0u64
+    while k < fbg.px.len() {
+        assert fbg.px[k] == 255u8
+        assert fbg.px[k + 3u64] == 255u8
+        k = k + 4u64
+    }
+    // ---- Determinism: double render byte-identical (the bake + wrap
+    // fold + filter composition is deterministic; same input -> same
+    // output bytes).
+    let fb2 = fb_new(64u64, 64u64)
+    let depth2 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb2, imp.meshes[0].mesh, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.5f32, mut depth2, white.view_of(), 1u64, 1u64, out)
+    let l = 0u64
+    while l < fb.px.len() {
+        assert fb.px[l] == fb2.px[l]
+        l = l + 1u64
+    }
+}

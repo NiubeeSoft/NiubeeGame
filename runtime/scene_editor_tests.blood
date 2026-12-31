@@ -7608,3 +7608,423 @@ test "scene-editor: key drag END-commit == provisional - seamless pin, sibling i
     assert s.hist.ops.len() == hist_now
     assert si_save(s.doc.clone()) == text_now
 }
+
+// ------------------------------------------------ Arc D deepening part 22 ---
+// Curve/glyph/readout TIME override during key-marker drag: the provisional
+// key-time payload (SeKeyOvr) threaded through the samplers' time axis. The
+// claims pinned here mirror the app-side witnesses (scenarios AT/AU): the
+// override reshapes ONLY the named track's sampled surface (hand-computed
+// clamp-extension + reparameterization pins), the committed read stays
+// bit-exact under an inactive override (the delegation neutrality), sibling
+// track/key/clip isolation holds element-wise, the ease attribution follows
+// the provisional structure (color agrees with value), the rotation lane rides
+// the same discipline, and the END-commit seamlessness is EXACT: the
+// provisional sample equals the post-retime committed sample bit-for-bit at
+// every pinned column (the seamless-transition pin extends to the whole
+// sampled surface). Doc purity mid-evaluation is pinned throughout (the
+// provisional state never touches the document).
+
+test "scene-editor: provisional time sampling - clamp extension, reparameterization, curve agreement, committed neutrality, doc purity" {
+    // Track: keys [(0, v=0), (2, v=4)] LINEAR over duration 2 - the scenario
+    // AT shape. Committed: value(t) = 2t (LINEAR lerp); pins at t=1 -> 2,
+    // t=1.5 -> 3. The override drags the t=0 key to t=1: the effective key
+    // structure becomes [(1, 0), (2, 4)] IN PLACE (the documented preview
+    // substitution - no re-sort mid-gesture), so the clamp region extends to
+    // t=1 (value 0) and the segment re-parameterizes over span 1.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, 4.0f32)
+    let d = s.doc.clone()
+    let text0 = si_save(d)
+    let hist0 = s.hist.ops.len()
+    let ovr = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 1.0f32 }
+    // COMMITTED pins (the pre-part-22 reads stay valid).
+    let c1 = se_anim_sample_at(d, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32)
+    if c1.is_none() { assert false }
+    assert (c1 ?? 0.0f32) == 2.0f32
+    let c15 = se_anim_sample_at(d, "Box".clone(), "ride".clone(), "px".clone(), 1.5f32)
+    if c15.is_none() { assert false }
+    assert (c15 ?? 0.0f32) == 3.0f32
+    // PROVISIONAL pins: the clamp region extends to the provisional position
+    // (t <= 1 reads keys[0].v = 0), and the segment [1, 2] re-parameterizes
+    // (f = (t - 1) / 1): t=1.5 -> f=0.5 -> 2.0; t=0.5 stays in the clamp.
+    let p1 = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, ovr)
+    if p1.is_none() { assert false }
+    assert (p1 ?? 0.0f32) == 0.0f32
+    let p15 = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), 1.5f32, ovr)
+    if p15.is_none() { assert false }
+    assert (p15 ?? 0.0f32) == 2.0f32
+    let p05 = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, ovr)
+    if p05.is_none() { assert false }
+    assert (p05 ?? 0.0f32) == 0.0f32
+    // CURVE-ENTRY AGREEMENT (the drawn curve IS the sampling chain, extended
+    // to the provisional lane): se_anim_curve_at_tov at u evaluates the SAME
+    // interpolator at lt = u * duration as se_anim_sample_at_tov at t = u *
+    // duration - bit-for-bit at every dyadic grid column.
+    let j = 0u64
+    while j <= 64u64 {
+        let u = j.to_f32() / 64.0f32
+        let cc = se_anim_curve_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), u, ovr)
+        if cc.is_none() { assert false }
+        let ss = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), u * 2.0f32, ovr)
+        if ss.is_none() { assert false }
+        assert (cc ?? SeCurveCol { v: 0.0f32, ease: 0u64 }).v == (ss ?? 0.0f32)
+        j = j + 1u64
+    }
+    // COMMITTED NEUTRALITY: the inactive override reads committed through the
+    // SAME expressions - the curve entry and the readout entry both stay
+    // bit-exact against their committed twins across the grid (element-wise,
+    // never folded).
+    let none = se_key_ovr_none()
+    let j2 = 0u64
+    while j2 <= 64u64 {
+        let u = j2.to_f32() / 64.0f32
+        let ca = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), u)
+        let cb = se_anim_curve_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), u, none)
+        if ca.is_none() || cb.is_none() { assert false }
+        let cav = ca ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        let cbv = cb ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        assert cav.v == cbv.v && cav.ease == cbv.ease
+        j2 = j2 + 1u64
+    }
+    let sa = se_anim_sample_at(d, "Box".clone(), "ride".clone(), "px".clone(), 1.25f32)
+    let sb = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), 1.25f32, none)
+    if sa.is_none() || sb.is_none() { assert false }
+    assert (sa ?? 0.0f32) == (sb ?? 0.0f32)
+    // DOC PURITY: every evaluation above left the document and the journal
+    // untouched (the provisional state is pure data riding in as fields).
+    assert si_save(s.doc.clone()) == text0
+    assert s.hist.ops.len() == hist0
+}
+
+test "scene-editor: time-override isolation - sibling track, sibling key, clip gate element-wise" {
+    // Two tracks carrying keys at the SAME times (the duplicate-time corner
+    // the gates exist for): px [(0,0),(2,4)] and py [(0,1),(2,3)], duration 2.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, 4.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "py".clone(), 0.0f32, 1.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "py".clone(), 2.0f32, 3.0f32)
+    let d = s.doc.clone()
+    let text0 = si_save(d)
+    let ai = se_t_clip_i(d, "Box".clone(), "ride".clone())
+    assert ai == 0i64
+    let ti_px = se_t_trk_i(d, 0u64, "px".clone())
+    let ti_py = se_t_trk_i(d, 0u64, "py".clone())
+    assert ti_px == 0i64 && ti_py == 1i64
+    // The three override shapes: name the px track, name the py track, name a
+    // phantom clip index.
+    let ovr_px = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 1.0f32 }
+    let ovr_py = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 1u64, key_t: 0.0f32, p_key_t: 1.0f32 }
+    let ovr_c7 = SeKeyOvr { active: true, clip_i: 7u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 1.0f32 }
+    // px FIRES under its own override: t=1.5 reads the re-parameterized 2.0
+    // (committed would be 3.0).
+    let fx = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), 1.5f32, ovr_px)
+    if fx.is_none() { assert false }
+    assert (fx ?? 0.0f32) == 2.0f32
+    // py STAYS COMMITTED under the px override (the trk_i gate): t=1.5 reads
+    // the committed 2.5 (1 + 2*0.75).
+    let iy = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "py".clone(), 1.5f32, ovr_px)
+    if iy.is_none() { assert false }
+    assert (iy ?? 0.0f32) == 2.5f32
+    // py FIRES under its own override (t=1.5 -> segment [1,2] f=0.5 -> 2.0)
+    // and px stays committed under it (isolation runs BOTH ways).
+    let fy = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "py".clone(), 1.5f32, ovr_py)
+    if fy.is_none() { assert false }
+    assert (fy ?? 0.0f32) == 2.0f32
+    let ix = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), 1.5f32, ovr_py)
+    if ix.is_none() { assert false }
+    assert (ix ?? 0.0f32) == 3.0f32
+    // The CLIP gate: a phantom clip index isolates every track (committed).
+    let ic = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), 1.5f32, ovr_c7)
+    if ic.is_none() { assert false }
+    assert (ic ?? 0.0f32) == 3.0f32
+    // The POLYLINE path carries the same isolation: py's curve under the px
+    // override equals py's committed curve at every grid column (element-wise).
+    let j = 0u64
+    while j <= 32u64 {
+        let u = j.to_f32() / 32.0f32
+        let ca = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "py".clone(), u)
+        let cb = se_anim_curve_at_tov(d, "Box".clone(), "ride".clone(), "py".clone(), u, ovr_px)
+        if ca.is_none() || cb.is_none() { assert false }
+        let cav = ca ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        let cbv = cb ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        assert cav.v == cbv.v && cav.ease == cbv.ease
+        j = j + 1u64
+    }
+    // SIBLING KEY on the fired track: the override names key_t=0 ONLY - the
+    // t=2 sibling's identity never matches, so a sample past the sibling's
+    // territory reads the committed tail (the key_t gate's doc-level twin:
+    // the sibling key itself is untouched by the resolver).
+    let sib = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, ovr_px)
+    if sib.is_none() { assert false }
+    assert (sib ?? 0.0f32) == 4.0f32
+    assert si_save(s.doc.clone()) == text0
+}
+
+test "scene-editor: time-override end clamps - first-key extension, last-key extension" {
+    // The clamp fast paths route through se_ovr_kt too: dragging the FIRST key
+    // right extends its constant-value region; dragging the LAST key left
+    // extends its tail region. Both pins are structural (the clamp returns the
+    // stored key value bit-exactly).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, 4.0f32)
+    let d = s.doc.clone()
+    // First key dragged right (0 -> 1): samples between the old and the new
+    // position read keys[0].v = 0 (committed would interpolate: 1.5 at t=0.75).
+    let ovr_first = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 1.0f32 }
+    let a = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32, ovr_first)
+    if a.is_none() { assert false }
+    assert (a ?? 0.0f32) == 0.0f32
+    let ac = se_anim_sample_at(d, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32)
+    if ac.is_none() { assert false }
+    assert (ac ?? 0.0f32) == 1.5f32
+    // Last key dragged left (2 -> 1): samples at/after the provisional position
+    // read the tail clamp keys[n-1].v = 4 (committed would interpolate: 3.0 at
+    // t=1.5). The provisional position itself hits the clamp exactly.
+    let ovr_last = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 2.0f32, p_key_t: 1.0f32 }
+    let b = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), 1.5f32, ovr_last)
+    if b.is_none() { assert false }
+    assert (b ?? 0.0f32) == 4.0f32
+    let b1 = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, ovr_last)
+    if b1.is_none() { assert false }
+    assert (b1 ?? 0.0f32) == 4.0f32
+    // Before the provisional position the segment still interpolates - but
+    // RE-PARAMETERIZED over the shrunken span: the effective structure is
+    // [(0, 0), (1, 4)], so t=0.5 reads f = 0.5/1 -> 2.0 (the committed read
+    // was 1.0 over the old span of 2) - the clamp extends one way, the
+    // parameterization follows the key everywhere.
+    let c = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, ovr_last)
+    if c.is_none() { assert false }
+    assert (c ?? 0.0f32) == 2.0f32
+}
+
+test "scene-editor: ease attribution follows provisional times - owner walk, leading branch" {
+    // The polyline's COLORS ride the same provisional structure as its values
+    // (display and sampling agree by construction, extended to the live-drag
+    // lane). Keys: k0 (t=0, v=0, LINEAR), k1 (t=2, v=4, EASE_IN), duration 2.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, 4.0f32)
+    assert se_anim_key_ease(mut s, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, SE_EASE_IN)
+    let d = s.doc.clone()
+    // COMMITTED at lt=1 (u=0.5): the owner walk lands on k0 (2 > 1) -> LINEAR;
+    // the value interpolates to 2.0.
+    let cc = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32)
+    if cc.is_none() { assert false }
+    let ccv = cc ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert ccv.ease == SE_EASE_LINEAR && ccv.v == 2.0f32
+    // Drag k1 LEFT (2 -> 1): the effective structure is [(0, 0), (1, 4)]. At
+    // lt=1 the tail clamp fires (t >= effective last time) -> value 4.0, and
+    // the owner walk lands on k1 (its effective time 1 <= 1) -> EASE_IN. The
+    // attribution WORD flips LINEAR -> IN with the provisional structure.
+    let ovr = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 2.0f32, p_key_t: 1.0f32 }
+    let pv = se_anim_curve_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, ovr)
+    if pv.is_none() { assert false }
+    let pvv = pv ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert pvv.ease == SE_EASE_IN && pvv.v == 4.0f32
+    // The value agrees with the readout entry at the same provisional structure.
+    let rs = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, ovr)
+    if rs.is_none() { assert false }
+    assert (rs ?? 0.0f32) == 4.0f32
+    // LEADING BRANCH: dragging k0 RIGHT (0 -> 1.5) puts lt=0.5 in the leading
+    // clamp region (t < effective first time) - the region adopts the boundary
+    // key's mode (k0 = STEP after the ease edit) and its stored value.
+    assert se_anim_key_ease(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, SE_EASE_STEP)
+    let d2 = s.doc.clone()
+    let ovr2 = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 1.5f32 }
+    let lv = se_anim_curve_at_tov(d2, "Box".clone(), "ride".clone(), "px".clone(), 0.25f32, ovr2)
+    if lv.is_none() { assert false }
+    let lvv = lv ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert lvv.ease == SE_EASE_STEP && lvv.v == 0.0f32
+}
+
+test "scene-editor: rotation lane time override - clamp exactness, value shift, neutrality" {
+    // The rot lane rides the SAME discipline: qkeys [(0, identity), (2, z=180deg)]
+    // over duration 2. Dragging the first qkey to t=1: the clamp fast path
+    // returns the stored quaternion BIT-EXACTLY at t=1 (structural), the
+    // slerp parameter re-parameterizes past it, and the inactive override stays
+    // bit-exact against the committed read.
+    let s = se_new()
+    assert se_add(mut s, "Door".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Door".clone(), "spin".clone(), 2.0f32, false)
+    assert se_anim_qkey(mut s, "Door".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s, "Door".clone(), "spin".clone(), 2.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32)
+    let d = s.doc.clone()
+    let text0 = si_save(d)
+    let ti = se_t_trk_i(d, 0u64, "rot".clone())
+    assert ti == 0i64
+    let ovr = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 1.0f32 }
+    // Clamp exactness: t=1 (the provisional first-key position) returns the
+    // stored identity quaternion component-wise (no slerp, no normalize).
+    let q1 = se_anim_qsample_at_tov(d, "Door".clone(), "spin".clone(), 1.0f32, ovr)
+    if q1.is_none() { assert false }
+    let q1v = q1 ?? quat_identity()
+    assert q1v.x == 0.0f32 && q1v.y == 0.0f32 && q1v.z == 0.0f32 && q1v.w == 1.0f32
+    // Value shift: t=1.5 samples a DIFFERENT slerp point than committed (the
+    // parameter moved from 0.75 to 0.5 of the arc) - component-wise distinct.
+    let qa = se_anim_qsample_at(d, "Door".clone(), "spin".clone(), 1.5f32)
+    let qb = se_anim_qsample_at_tov(d, "Door".clone(), "spin".clone(), 1.5f32, ovr)
+    if qa.is_none() || qb.is_none() { assert false }
+    let qav = qa ?? quat_identity()
+    let qbv = qb ?? quat_identity()
+    assert !se_t_qapprox(qav, qbv, 0.0001f32)
+    // Neutrality: the inactive override reads committed bit-for-bit.
+    let none = se_key_ovr_none()
+    let qc = se_anim_qsample_at_tov(d, "Door".clone(), "spin".clone(), 1.5f32, none)
+    if qc.is_none() { assert false }
+    let qcv = qc ?? quat_identity()
+    assert qcv.x == qav.x && qcv.y == qav.y && qcv.z == qav.z && qcv.w == qav.w
+    // Curve-lane agreement: the rot curve plots qw - the provisional qw equals
+    // the readout's w at the same structure.
+    let cvq = se_anim_curve_at_tov(d, "Door".clone(), "spin".clone(), "rot".clone(), 0.75f32, ovr)
+    if cvq.is_none() { assert false }
+    let cvqv = cvq ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    let rs = se_anim_qsample_at_tov(d, "Door".clone(), "spin".clone(), 1.5f32, ovr)
+    if rs.is_none() { assert false }
+    assert cvqv.v == (rs ?? quat_identity()).w
+    assert si_save(s.doc.clone()) == text0
+}
+
+test "scene-editor: time-override END-commit seamlessness - provisional == post-retime committed bit-for-bit" {
+    // The seamless-transition pin at the oracle level: sample the provisional
+    // curve across the grid, commit the STORED provisional through the core
+    // retime op, then sample the committed curve across the SAME grid - every
+    // column's value AND ease word must agree bit-for-bit (the frame painted
+    // mid-drag equals the post-commit frame BY CONSTRUCTION; the non-crossing
+    // drag the scenarios witness).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, 4.0f32)
+    let ovr = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 1.0f32 }
+    let hist0 = s.hist.ops.len()
+    let text0 = si_save(s.doc.clone())
+    // The MID-DRAG provisional grid: every column sampled through the override
+    // against the PRE-commit doc (the frame the app paints mid-gesture). The
+    // values/ease words stash for the post-commit comparison below.
+    let prov_v = Vec.new<f32>()
+    let prov_e = Vec.new<u64>()
+    let j = 0u64
+    while j <= 64u64 {
+        let u = j.to_f32() / 64.0f32
+        let pc = se_anim_curve_at_tov(s.doc.clone(), "Box".clone(), "ride".clone(), "px".clone(), u, ovr)
+        if pc.is_none() { assert false }
+        let pcv = pc ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        prov_v.push(pcv.v)
+        prov_e.push(pcv.ease)
+        j = j + 1u64
+    }
+    // The readout's MID-DRAG provisional value at the dragged key's new
+    // position (the cursor sitting at t=1 reads the extended clamp: 0.0) -
+    // captured BEFORE the commit, the frame's readout state mid-gesture.
+    let rs_mid = se_anim_sample_at_tov(s.doc.clone(), "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, ovr)
+    if rs_mid.is_none() { assert false }
+    assert (rs_mid ?? 0.0f32) == 0.0f32
+    // DOC PURITY: the whole provisional sweep left the document and the
+    // journal untouched (the reads are pure over data).
+    assert si_save(s.doc.clone()) == text0
+    assert s.hist.ops.len() == hist0
+    // Commit the STORED provisional (the END path).
+    assert se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 1.0f32)
+    assert s.hist.ops.len() == hist0 + 1u64 // ONE snapshot per gesture
+    // SEAMLESSNESS: the POST-commit committed grid equals the provisional grid
+    // BIT-FOR-BIT at every column - value AND ease word (the frame painted
+    // mid-drag equals the post-commit frame BY CONSTRUCTION; no snap at
+    // release, element-wise).
+    let j2 = 0u64
+    while j2 <= 64u64 {
+        let u = j2.to_f32() / 64.0f32
+        let cm = se_anim_curve_at(s.doc.clone(), "Box".clone(), "ride".clone(), "px".clone(), u)
+        if cm.is_none() { assert false }
+        let cmv = cm ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        assert cmv.v == prov_v[j2] && cmv.ease == prov_e[j2]
+        j2 = j2 + 1u64
+    }
+    // The readout twin is seamless too: the post-commit sample at the
+    // provisional position equals the mid-drag provisional read (rs_mid
+    // captured BEFORE the commit - t=1 hit the clamp at keys[0].v = 0
+    // pre-commit; post-commit it hits the committed clamp at the retimed key
+    // - the same value).
+    let rs_end = se_anim_sample_at(s.doc.clone(), "Box".clone(), "ride".clone(), "px".clone(), 1.0f32)
+    if rs_end.is_none() { assert false }
+    assert (rs_end ?? 0.0f32) == (rs_mid ?? 0.0f32)
+    // The STRUCTURAL seamlessness pin: with the key already at the provisional
+    // time, an override naming it (key_t == the new committed time, p_key_t ==
+    // the same value) reads IDENTICALLY to the inactive override - the
+    // provisional expression and the committed expression agree bit-for-bit at
+    // every column (the mid-drag frame == the post-commit frame).
+    let ovr_post = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 1.0f32, p_key_t: 1.0f32 }
+    let none = se_key_ovr_none()
+    let j3 = 0u64
+    while j3 <= 64u64 {
+        let u = j3.to_f32() / 64.0f32
+        let pa = se_anim_curve_at_tov(s.doc.clone(), "Box".clone(), "ride".clone(), "px".clone(), u, ovr_post)
+        let pb = se_anim_curve_at_tov(s.doc.clone(), "Box".clone(), "ride".clone(), "px".clone(), u, none)
+        if pa.is_none() || pb.is_none() { assert false }
+        let pav = pa ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        let pbv = pb ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        assert pav.v == pbv.v && pav.ease == pbv.ease
+        j3 = j3 + 1u64
+    }
+    // The readout twins agree post-commit too (the seamless readout).
+    let ra = se_anim_sample_at_tov(s.doc.clone(), "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, ovr_post)
+    let rb = se_anim_sample_at(s.doc.clone(), "Box".clone(), "ride".clone(), "px".clone(), 1.0f32)
+    if ra.is_none() || rb.is_none() { assert false }
+    assert (ra ?? 0.0f32) == (rb ?? 0.0f32)
+}
+
+test "scene-editor: time-override readout twins - delegation neutrality, lane split, missing forms" {
+    // The readout entries' contract surface: the inactive override delegates
+    // bit-for-bit, the rot lane split survives the override (scalar _tov
+    // refuses "rot"), and the missing forms propagate fail-closed under an
+    // ACTIVE override (no silent zeros).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, 4.0f32)
+    let d = s.doc.clone()
+    let ovr = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 1.0f32 }
+    // Lane split: the scalar entry refuses "rot" even under an active override.
+    let rr = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "rot".clone(), 1.0f32, ovr)
+    assert rr.is_none()
+    // Missing forms propagate under the active override.
+    let mc = se_anim_sample_at_tov(d, "Ghost".clone(), "ride".clone(), "px".clone(), 1.0f32, ovr)
+    assert mc.is_none()
+    let mk = se_anim_sample_at_tov(d, "Box".clone(), "ghost".clone(), "px".clone(), 1.0f32, ovr)
+    assert mk.is_none()
+    // Delegation neutrality at pinned times (element-wise exact).
+    let none = se_key_ovr_none()
+    let ts = Vec.new<f32>()
+    ts.push(0.0f32)
+    ts.push(0.5f32)
+    ts.push(1.0f32)
+    ts.push(1.5f32)
+    ts.push(2.0f32)
+    let i = 0u64
+    while i < ts.len() {
+        let t = ts[i]
+        let a = se_anim_sample_at(d, "Box".clone(), "ride".clone(), "px".clone(), t)
+        let b = se_anim_sample_at_tov(d, "Box".clone(), "ride".clone(), "px".clone(), t, none)
+        if a.is_none() || b.is_none() { assert false }
+        assert (a ?? 0.0f32) == (b ?? 0.0f32)
+        i = i + 1u64
+    }
+    // The qsample twin delegates identically (absent rot track -> None both).
+    let qa = se_anim_qsample_at(d, "Box".clone(), "ride".clone(), 1.0f32)
+    let qb = se_anim_qsample_at_tov(d, "Box".clone(), "ride".clone(), 1.0f32, none)
+    assert qa.is_none() && qb.is_none()
+    let qc = se_anim_qsample_at_tov(d, "Box".clone(), "ride".clone(), 1.0f32, ovr)
+    assert qc.is_none()
+}

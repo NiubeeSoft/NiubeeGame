@@ -95,6 +95,14 @@
 # a factor revert to 0.6 AND a depth-adaptive revert fire it; the dedicated
 # grep contract below pins the flat profile's exact printed values as the
 # gradient-closure face) -
+# PLUS the R22 joint-lane sleep witness (joint_sleep: the hanging chain is
+# PURELY JOINTED - no contacts - so pre-R22 the contact-gated sleep
+# qualification kept it awake forever despite converging to EXACTLY zero
+# velocity; the joint lane closes the gap-list #1 item. MEASURED: the whole
+# island falls asleep as a UNIT at tick 8 - first-sleeper == all-sleepers, the
+# wait-for-all gate passing together - and then freezes bit-stably over 30
+# further ticks; the ok band pins unit=true + frozen=true so a joint-lane
+# revert (chain never sleeps) fires it) -
 # NOTE the R134 motor_hold shape change: the terminal linear velocity is now
 # printed in MICRO units (vmic=) as a bounded residual - the merged block
 # lands the coincidence rows Tikhonov-regularized instead of the sequential
@@ -130,6 +138,7 @@ echo "$OUT" | grep -q "\[rigid\] block_tower_reduced settled_at=[1-9][0-9]* pen=
 echo "$OUT" | grep -q "\[rigid\] ccd_bullet v=500000 contained=true contacts=true nsub=[0-9]\+ final_x=[0-9]\+ ok=true" || { echo "FAIL: CCD bullet witness failed (tunneling not contained?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] hinge_swing period=[0-9]\+ anchor_err=[0-9]\+ e_gain=[0-9]\+ e_loss=[0-9]\+ ok=true" || { echo "FAIL: hinge swing witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] distance_chain stretch=[0-9]\+ bottom_y=[0-9]\+ ok=true" || { echo "FAIL: distance chain witness failed"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] joint_sleep first=[1-9][0-9]* unit=true all=[1-9][0-9]* frozen=true ok=true" || { echo "FAIL: R22 joint-lane sleep witness failed (purely-jointed island not unit-sleeping/frozen?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] merged_chain budget=8 settle=[1-9][0-9]* iters=[0-9]\+ stretch_m=[0-9]\+ ok=true" || { echo "FAIL: R133 merged-block reduced-budget chain witness failed (settle/iteration economics?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_roll vx=[0-9]\+ wz_abs=[0-9]\+ roll_res=[0-9]\+ drift=[0-9]\+ ok=true" || { echo "FAIL: capsule roll witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_drop settled_at=[1-9][0-9]* pen=[0-9]\+ frozen=true ok=true" || { echo "FAIL: capsule drop witness failed"; exit 1; }

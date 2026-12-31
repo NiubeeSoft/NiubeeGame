@@ -127,8 +127,11 @@ namespace niubee.runtime
 //   MeshVert carries uv1 and the sw3d fragment stage routes them through the
 //   interpolated uv1 stream); tex_coord >= 2 slots stay unwired (structural:
 //   the importer refuses TEXCOORD_2+ attributes); the GPU mesh lane still
-//   honors no slot). Slot KHR_texture_transform storage and
-//   scale/strength RANGE validation are also deferred (MATERIAL SLOTS notes).
+//   honors no slot). Slot KHR_texture_transform LANDED part 18 for
+//   tex_coord == 1 slots (the uv1 bake at import; transforms on
+//   tex_coord != 1 slots stay inert - MATERIAL SLOTS notes); the base
+//   lane's texCoord == 1 transform and the scale/strength RANGE validation
+//   remain deferred.
 // - Mipmaps: OUT (png_decode is single-level; the host lane samples level 0).
 // ---------------------------------------------------------------------------
 // KHR EXTENSIONS (curated set - Arc A deepening part 4)
@@ -147,9 +150,16 @@ namespace niubee.runtime
 //     c = cos(rotation); s = sin(rotation)
 //     u' = ((c*scale.x)*u + (s*scale.y)*v) + offset.x
 //     v' = ((-(s*scale.x))*u + (c*scale.y)*v) + offset.y
-//   Spec defaults: offset [0,0], rotation 0, scale [1,1]. texCoord MUST be 0
-//   (the mesh lane carries TEXCOORD_0 only; texCoord > 0 refuses
-//   GLTF_E_EXT_PAYLOAD). HISTORICAL CONVENTION NOTE (R128 landing, kept for
+//   Spec defaults: offset [0,0], rotation 0, scale [1,1]. The transform's
+//   OWN texCoord field selects the UV set it applies to and validates
+//   against the lane ceiling PER SITE (part 18): the BASE site requires 0
+//   (its bake targets TEXCOORD_0 only; > 0 refuses GLTF_E_EXT_PAYLOAD -
+//   unchanged); the SLOT site accepts 0-or-1 since R139 put TEXCOORD_1 on
+//   the lane (>= 2 refuses GLTF_E_EXT_PAYLOAD - the structural two-set
+//   capacity boundary). A tex_coord == 1 slot's transform BAKES onto the
+//   slot's uv1 stream at import (part 18 - gt_bake_uvtx, the same pinned
+//   kernel; see MATERIAL SLOTS below); transforms on tex_coord != 1 slots
+//   stay inert. HISTORICAL CONVENTION NOTE (R128 landing, kept for
 //   provenance - SUPERSEDED by the record below): the exact sign convention
 //   could not be web-verified at landing time; the R128 tree composed
 //   R(rotation) * scale + offset with standard math CCW-positive rotation
@@ -225,7 +235,9 @@ namespace niubee.runtime
 //   knob (the sw3d lane's Sw3DMat record does).
 // CURATED + REJECTED PAYLOADS: malformed curated-extension payloads refuse
 //   GLTF_E_EXT_PAYLOAD (semantic violations: negative emissiveStrength,
-//   texCoord > 0, unknown keys INSIDE a curated extension object); container/
+//   transform texCoord above the site's lane ceiling - base 0, slot 1 since
+//   part 18 -, two tex_coord == 1 slot transforms colliding on one uv1
+//   stream (part 18), unknown keys INSIDE a curated extension object); container/
 //   type errors inside extension payloads stay GLTF_E_FIELD (the house rule
 //   every other table follows). An EMPTY object-level extensions object {}
 //   is accepted (no semantic content - mirrors the top-level empty
@@ -301,10 +313,30 @@ namespace niubee.runtime
 // pure metadata; part 8's rationale, kept). Part 15 made the stored value
 // LOAD-BEARING for tex_coord == 1 (the wire routes it); tex_coord >= 2 stays
 // stored-but-unwired (the attribute side refuses TEXCOORD_2+, so the render
-// side has nothing to sample). This differs from KHR_texture_transform's
-// texCoord > 0 refusal (E_EXT_PAYLOAD) because that field parameterizes the
-// UV-BAKE MECHANISM the importer cannot run on a slot, whereas a bare slot
-// texCoord is pure reference metadata.
+// side has nothing to sample). This differed from KHR_texture_transform's
+// texCoord > 0 refusal (E_EXT_PAYLOAD) because that field parameterized the
+// UV-BAKE MECHANISM the importer could not run on a slot, whereas a bare
+// slot texCoord is pure reference metadata.
+// PART 18 UPDATE: the asymmetry above NARROWED but did not vanish. The
+// slot-side KHR_texture_transform refusal (transform texCoord > 0 ->
+// E_EXT_PAYLOAD) LIFTED for the lane's second set: a tex_coord == 1 slot's
+// transform now PARSES (ceiling 1; >= 2 still refuses - the structural
+// two-set boundary), stores onto the parallel mats_slots_uvtx table, and
+// BAKES onto the mesh's uv1 stream at build time (gt_bake_uvtx - the SAME
+// pinned kernel as the base bake, single source of truth). The bake is
+// IMPORT-SIDE TRANSPARENT: baked-uv1 samples identically to raw-uv1-through-
+// transform, so gltf_mat_slots_wire and the sw3d fragment stage consume it
+// UNCHANGED (the R139 routing + R141 per-slot samplers compose as-is - the
+// sampling site never learns the transform was baked). Transforms on
+// tex_coord != 1 slots stay INERT (tex_coord == 0: uv0 is the base lane's
+// stream - a second transform there would collide with the base bake;
+// tex_coord >= 2: unwired, no UV set exists to sample). COLLISION RULE:
+// TWO OR MORE tex_coord == 1 slots carrying present transforms on one
+// material REFUSE at parse (E_EXT_PAYLOAD - one uv1 stream cannot serve two
+// transforms; sequential application would compose them silently wrong and
+// last-wins would discard one silently; the per-texture GPU-matrix path is
+// the documented re-entry ticket). The bare slot texCoord remains
+// store-verbatim metadata either way.
 // PART 16 UPDATE: baseColorTexture's OWN texCoord is NO LONGER a silent-ignore
 // residual - it parses, validates and stores onto GltfMat.base_tex_coord (the
 // base-lane routing arm; see the MATERIALS section + gltf_mat_slots_wire).
@@ -330,11 +362,14 @@ namespace niubee.runtime
 // are not memoized (a later consumer retries + reports, the pre-part-8
 // per-material retry behavior preserved exactly).
 // EXTENSIONS on slots: the textureInfo gate (gt_parse_texinfo_exts) runs on
-// every present slot exactly like baseColorTexture (uncurated names refuse
-// GLTF_E_EXTENSION; malformed curated payloads GLTF_E_EXT_PAYLOAD; transform
-// texCoord > 0 GLTF_E_EXT_PAYLOAD). A WELL-FORMED KHR_texture_transform on a
-// non-baseColor slot is accepted but NOT stored/applied (the v1 UV bake lane
-// is baseColorTexture-only; storage is a renderer-seam follow-up candidate).
+// every present slot exactly like baseColorTexture EXCEPT the transform's
+// texCoord ceiling (uncurated names refuse GLTF_E_EXTENSION; malformed
+// curated payloads GLTF_E_EXT_PAYLOAD; transform texCoord above the site's
+// ceiling - base 0, SLOT 1 since part 18 - refuses GLTF_E_EXT_PAYLOAD). A
+// WELL-FORMED KHR_texture_transform on a tex_coord == 1 slot is stored
+// (parallel mats_slots_uvtx table) and BAKED onto uv1 at build time (part
+// 18); on tex_coord != 1 slots it parses but stays INERT (the uv0 collision
+// class - documented deferral).
 // ---------------------------------------------------------------------------
 // TANGENT ATTRIBUTE (Arc A deepening part 13 - CPU-only scope)
 // ---------------------------------------------------------------------------
@@ -688,10 +723,12 @@ namespace niubee.runtime
 //                         before it can run - measured on blood 0.0.28.)
 //  31  GLTF_E_EXT_PAYLOAD malformed CURATED-extension payload (the KHR arc's
 //                         domain class; container-type errors stay E_FIELD):
-//                         negative or non-finite emissiveStrength, texCoord >
-//                         0 on KHR_texture_transform (only TEXCOORD_0 is
-//                         carried), unknown keys INSIDE a curated extension
-//                         object (KHR_materials_emissive_strength /
+//                         negative or non-finite emissiveStrength, KHR_texture_transform
+//                         texCoord above the site's lane ceiling (base 0;
+//                         slot 1 since part 18 - >= 2 exceeds the two-set
+//                         lane), TWO tex_coord == 1 slot transforms colliding
+//                         on one uv1 stream (part 18), unknown keys INSIDE a
+//                         curated extension object (KHR_materials_emissive_strength /
 //                         KHR_materials_unlit / KHR_texture_transform).
 //                         UNCURATED extension names keep refusing GLTF_E_EXTENSION.
 //  32  GLTF_E_TANGENT     malformed TANGENT attribute (part 13, the tangent
@@ -1331,6 +1368,13 @@ struct GtParsed {
     /// gt_resolve_textures REWRITES it to the resolved GltfImport.texs index
     /// (-1 = absent/skipped) before the table reaches the output.
     pub mats_slots: Vec<GltfSlot>
+    /// Per-slot KHR_texture_transform (part 18), parallel to mats_slots at
+    /// stride 4 (identity + present=false when the slot declares none).
+    /// Consumed by the build-phase uv1 bake in gt_process_prim (tex_coord
+    /// == 1 slots only - the slot-side sibling of mats_uvtx; INTERNAL - the
+    /// bake is transparent to consumption, so GltfSlot's public schema is
+    /// unchanged).
+    pub mats_slots_uvtx: Vec<GtUvTx>
     /// Per-material KHR_texture_transform (parallel to mats; identity +
     /// present=false when the material declares none). Applied to the
     /// TEXCOORD_0 stream in gt_process_prim (CPU-side bake).
@@ -1711,13 +1755,17 @@ fn gt_parse_mat_exts(n: std.json.DocNode, mut err: u64) -> Option<(f64, bool)> {
     return .Some((strength, unlit))
 }
 
-/// Parse a textureInfo object's (the inline baseColorTexture object's)
-/// curated extensions (KHR_texture_transform). Returns the transform record
-/// with spec defaults applied; present=false when no transform is declared.
-/// Any OTHER extension name refuses GLTF_E_EXTENSION; extensionsRequired
-/// presence refuses too. texCoord > 0 refuses GLTF_E_EXT_PAYLOAD (the mesh
-/// lane carries TEXCOORD_0 only).
-fn gt_parse_texinfo_exts(n: std.json.DocNode, mut err: u64) -> Option<GtUvTx> {
+/// Parse a textureInfo object's curated extensions (KHR_texture_transform).
+/// Returns the transform record with spec defaults applied; present=false
+/// when no transform is declared. Any OTHER extension name refuses
+/// GLTF_E_EXTENSION; extensionsRequired presence refuses too. The
+/// transform's OWN texCoord field validates against `max_tc` - the caller's
+/// lane ceiling (part 18): the BASE site passes 0 (its bake targets
+/// TEXCOORD_0 only - the pre-part-18 refusal, unchanged) and the SLOT site
+/// passes 1 (the lane carries TEXCOORD_1 since R139; a tex_coord == 1
+/// slot's transform bakes onto uv1 at build time). Above the ceiling
+/// refuses GLTF_E_EXT_PAYLOAD (the structural two-set capacity boundary).
+fn gt_parse_texinfo_exts(n: std.json.DocNode, max_tc: u64, mut err: u64) -> Option<GtUvTx> {
     if n.get("extensionsRequired").is_some() {
         err = GLTF_E_EXTENSION
         return .None
@@ -1842,9 +1890,14 @@ fn gt_parse_texinfo_exts(n: std.json.DocNode, mut err: u64) -> Option<GtUvTx> {
                                 return .None
                             }
                             if tv is .Some(tx) {
-                                if tx > 0u64 {
-                                    // Only TEXCOORD_0 is carried by the mesh
-                                    // lane; other UV sets refuse (fail-closed).
+                                if tx > max_tc {
+                                    // Above the caller's lane ceiling: the
+                                    // base site's 0 (TEXCOORD_0-only bake,
+                                    // unchanged) or the slot site's 1 (part
+                                    // 18 - the lane carries TEXCOORD_1 since
+                                    // R139). >= 2 exceeds the two-set lane
+                                    // capacity - refuse (fail-closed, the
+                                    // exact E_EXT_PAYLOAD code retained).
                                     err = GLTF_E_EXT_PAYLOAD
                                     return .None
                                 }
@@ -1868,7 +1921,12 @@ fn gt_parse_texinfo_exts(n: std.json.DocNode, mut err: u64) -> Option<GtUvTx> {
 }
 
 /// Parse one non-baseColor textureInfo slot object (part 8): returns the raw
-/// slot record with `.tex` = the SOURCE textures[] index (-1 = absent). Code
+/// slot record (.0 - `.tex` = the SOURCE textures[] index, -1 = absent) AND
+/// its parsed KHR_texture_transform (.1 - identity when the slot declares
+/// none). PART 18: the transform is NO LONGER discarded - the material parse
+/// loop stores it parallel to mats_slots (mats_slots_uvtx) and the build-
+/// phase bake consumes it for tex_coord == 1 slots (baked onto uv1; inert
+/// on tex_coord != 1 slots - the uv0 collision class, documented). Code
 /// split mirrors the baseColorTexture site EXACTLY for the reference itself
 /// (non-object / missing / non-integer / negative index refuse GLTF_E_TEXTURE
 /// - the texture-reference class); wrong-typed optional params refuse
@@ -1883,68 +1941,75 @@ fn gt_parse_texinfo_exts(n: std.json.DocNode, mut err: u64) -> Option<GtUvTx> {
 /// finiteness) is DEFERRED pending spec-text verification (web unavailable
 /// this arc - documented in the MATERIAL SLOTS banner). The textureInfo
 /// extension gate (gt_parse_texinfo_exts) runs on every present slot exactly
-/// like baseColorTexture: uncurated names refuse GLTF_E_EXTENSION, malformed
-/// curated payloads GLTF_E_EXT_PAYLOAD, transform texCoord > 0
-/// GLTF_E_EXT_PAYLOAD. A WELL-FORMED KHR_texture_transform on a non-baseColor
-/// slot is accepted but NOT stored/applied (the v1 UV bake lane is
-/// baseColorTexture-only; storage is a renderer-seam follow-up candidate -
-/// documented deferral).
-fn gt_parse_slot(n: std.json.DocNode, key: str, kind: u64, mut err: u64) -> GltfSlot {
+/// like baseColorTexture EXCEPT the transform's texCoord ceiling (part 18:
+/// the slot site passes 1 - uncurated names refuse GLTF_E_EXTENSION,
+/// malformed curated payloads GLTF_E_EXT_PAYLOAD, transform texCoord >= 2
+/// refuses GLTF_E_EXT_PAYLOAD - the two-set lane capacity). A WELL-FORMED
+/// transform on a tex_coord == 1 slot bakes onto uv1 at build time; on
+/// tex_coord != 1 slots it stays INERT (documented deferral).
+fn gt_parse_slot(n: std.json.DocNode, key: str, kind: u64, mut err: u64) -> (GltfSlot, GtUvTx) {
     let absent = GltfSlot { kind: kind, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 }
+    let ident = GtUvTx { present: false, ox: 0.0f32, oy: 0.0f32, rot: 0.0f32, sx: 1.0f32, sy: 1.0f32 }
     let sn = n.get(key)
-    if sn.is_none() { return absent }
+    if sn.is_none() { return (absent, ident) }
     if sn is .Some(svn) {
         if !svn.is_object() {
             err = GLTF_E_TEXTURE
-            return absent
+            return (absent, ident)
         }
         // index: required integer >= 0 (mirrors baseColorTexture exactly).
         let ixo = svn.get("index")
         if ixo.is_none() {
             err = GLTF_E_TEXTURE
-            return absent
+            return (absent, ident)
         }
         let tex_ref = -1i64
         if ixo is .Some(ixn) {
             let ival = ixn.as_i64()
             if ival.is_none() {
                 err = GLTF_E_TEXTURE
-                return absent
+                return (absent, ident)
             }
             if ival is .Some(x) {
                 if x < 0i64 {
                     err = GLTF_E_TEXTURE
-                    return absent
+                    return (absent, ident)
                 }
                 tex_ref = x
             }
         }
         // texCoord: stored VERBATIM (data-first; see GltfSlot doc).
         let tc = gt_u64f(svn, "texCoord", 0u64, mut err)
-        if gt_fail(err) { return absent }
+        if gt_fail(err) { return (absent, ident) }
         // scale (NORMAL only) / strength (OCCLUSION only): spec default 1.0.
         let sc = 1.0f64
         let st = 1.0f64
         if kind == GLTF_SLOT_NRM {
             sc = gt_f64f(svn, "scale", 1.0f64, mut err)
-            if gt_fail(err) { return absent }
+            if gt_fail(err) { return (absent, ident) }
         }
         if kind == GLTF_SLOT_OCC {
             st = gt_f64f(svn, "strength", 1.0f64, mut err)
-            if gt_fail(err) { return absent }
+            if gt_fail(err) { return (absent, ident) }
         }
         if !gt_finite(sc) || !gt_finite(st) {
             err = GLTF_E_TEXTURE
-            return absent
+            return (absent, ident)
         }
         // Extension gate: identical semantics to the baseColorTexture site
-        // (the result is deliberately not stored for slots - see docstring;
-        // the _ prefix marks the intentional discard for the lint).
-        let _uvtx_o = gt_parse_texinfo_exts(svn, mut err)
-        if gt_fail(err) { return absent }
-        return GltfSlot { kind: kind, tex: tex_ref, tex_coord: tc, scale: sc.to_f32(), strength: st.to_f32() }
+        // EXCEPT the texCoord ceiling (part 18: max_tc 1 - the lane carries
+        // TEXCOORD_1 since R139). The parsed transform RIDES BACK to the
+        // caller (no longer discarded - the part-18 lift).
+        let uvtx_o = gt_parse_texinfo_exts(svn, 1u64, mut err)
+        if gt_fail(err) { return (absent, ident) }
+        if uvtx_o.is_none() { return (absent, ident) }
+        let slot_tx = ident
+        if uvtx_o is .Some(uvx) {
+            slot_tx = uvx
+        }
+        return (GltfSlot { kind: kind, tex: tex_ref, tex_coord: tc, scale: sc.to_f32(), strength: st.to_f32() }, slot_tx)
     }
-    return absent
+    return (absent, ident)
 }
 
 /// Report kind for slot position k (0..3) - no closures in this codebase.
@@ -3227,6 +3292,11 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
     // holds the SOURCE textures[] index at parse; gt_resolve_textures rewrites
     // it to the resolved texs index before output.
     let mats_slots = Vec.new<GltfSlot>()
+    // Per-slot KHR_texture_transform (part 18); parallel to mats_slots at
+    // stride 4 (identity + present=false when the slot declares none). The
+    // build-phase bake consumes it for tex_coord == 1 slots (uv1); INTERNAL
+    // - GltfSlot's public schema is unchanged (the bake is transparent).
+    let mats_slots_uvtx = Vec.new<GtUvTx>()
     let matn = root.get("materials")
     if matn.is_some() {
         if matn is .Some(marr) {
@@ -3285,6 +3355,13 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                     let slot_nrm = GltfSlot { kind: GLTF_SLOT_NRM, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 }
                     let slot_occ = GltfSlot { kind: GLTF_SLOT_OCC, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 }
                     let slot_emi = GltfSlot { kind: GLTF_SLOT_EMI, tex: -1i64, tex_coord: 0u64, scale: 1.0f32, strength: 1.0f32 }
+                    // Part 18: the four slots' parsed transforms (identity
+                    // defaults; gt_parse_slot returns them alongside the
+                    // records - no longer discarded).
+                    let slot_mr_tx = GtUvTx { present: false, ox: 0.0f32, oy: 0.0f32, rot: 0.0f32, sx: 1.0f32, sy: 1.0f32 }
+                    let slot_nrm_tx = GtUvTx { present: false, ox: 0.0f32, oy: 0.0f32, rot: 0.0f32, sx: 1.0f32, sy: 1.0f32 }
+                    let slot_occ_tx = GtUvTx { present: false, ox: 0.0f32, oy: 0.0f32, rot: 0.0f32, sx: 1.0f32, sy: 1.0f32 }
+                    let slot_emi_tx = GtUvTx { present: false, ox: 0.0f32, oy: 0.0f32, rot: 0.0f32, sx: 1.0f32, sy: 1.0f32 }
                     let pbr = entry.get("pbrMetallicRoughness")
                     if pbr.is_some() {
                         if pbr is .Some(pobj) {
@@ -3377,7 +3454,11 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                     // (this site previously ignored the key
                                     // silently - the KHR arc closes that hole
                                     // fail-closed).
-                                    let uvtx_o = gt_parse_texinfo_exts(bcn, mut err)
+                                    // PART 18: the BASE site keeps its texCoord
+                                    // ceiling at 0 (its bake targets TEXCOORD_0
+                                    // only; > 0 refuses E_EXT_PAYLOAD -
+                                    // unchanged); the SLOT site's ceiling is 1.
+                                    let uvtx_o = gt_parse_texinfo_exts(bcn, 0u64, mut err)
                                     if gt_fail(err) { return .None }
                                     if uvtx_o.is_none() { return .None }
                                     if uvtx_o is .Some(uvtx_v) {
@@ -3389,7 +3470,8 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                             // is INSIDE pbrMetallicRoughness (part 8).
                             let mr_o = gt_parse_slot(pobj, "metallicRoughnessTexture", GLTF_SLOT_MR, mut err)
                             if gt_fail(err) { return .None }
-                            slot_mr = mr_o
+                            slot_mr = mr_o.0
+                            slot_mr_tx = mr_o.1
                         }
                     }
                     // normalTexture / occlusionTexture / emissiveTexture:
@@ -3397,13 +3479,41 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                     // sit on the material object, NOT inside pbr).
                     let nrm_o = gt_parse_slot(entry, "normalTexture", GLTF_SLOT_NRM, mut err)
                     if gt_fail(err) { return .None }
-                    slot_nrm = nrm_o
+                    slot_nrm = nrm_o.0
+                    slot_nrm_tx = nrm_o.1
                     let occ_o = gt_parse_slot(entry, "occlusionTexture", GLTF_SLOT_OCC, mut err)
                     if gt_fail(err) { return .None }
-                    slot_occ = occ_o
+                    slot_occ = occ_o.0
+                    slot_occ_tx = occ_o.1
                     let emi_o = gt_parse_slot(entry, "emissiveTexture", GLTF_SLOT_EMI, mut err)
                     if gt_fail(err) { return .None }
-                    slot_emi = emi_o
+                    slot_emi = emi_o.0
+                    slot_emi_tx = emi_o.1
+                    // PART 18 (uv1 collision refusal): the slot-side
+                    // KHR_texture_transform bake targets the mesh's SINGLE
+                    // uv1 stream. A material whose tex_coord == 1 slots carry
+                    // present transforms on TWO OR MORE of them cannot be
+                    // served by the bake (one stream, two transforms -
+                    // sequential application would compose them silently
+                    // wrong; last-wins would discard one silently). Refuse
+                    // fail-closed at parse (the material-level semantic-
+                    // violation class - E_EXT_PAYLOAD, the curated-extension
+                    // payload code). The per-texture GPU-matrix path
+                    // (consumption-visible transforms, three.js-style) is the
+                    // documented re-entry ticket. At most ONE present
+                    // transform survives per material among tex_coord == 1
+                    // slots, so the build-phase bake loop below applies at
+                    // most one bake to uv1 (order-independent by
+                    // construction).
+                    let coll = 0u64
+                    if slot_mr.tex_coord == 1u64 && slot_mr_tx.present { coll = coll + 1u64 }
+                    if slot_nrm.tex_coord == 1u64 && slot_nrm_tx.present { coll = coll + 1u64 }
+                    if slot_occ.tex_coord == 1u64 && slot_occ_tx.present { coll = coll + 1u64 }
+                    if slot_emi.tex_coord == 1u64 && slot_emi_tx.present { coll = coll + 1u64 }
+                    if coll > 1u64 {
+                        err = GLTF_E_EXT_PAYLOAD
+                        return .None
+                    }
                     let ef = entry.get("emissiveFactor")
                     if ef.is_some() {
                         if ef is .Some(efn) {
@@ -3444,9 +3554,13 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                     // Part 8: fixed slot order MR, NRM, OCC, EMI (the flat
                     // table's stride-4 layout; GLTF_SLOT_* constants).
                     mats_slots.push(slot_mr)
+                    mats_slots_uvtx.push(slot_mr_tx)
                     mats_slots.push(slot_nrm)
+                    mats_slots_uvtx.push(slot_nrm_tx)
                     mats_slots.push(slot_occ)
+                    mats_slots_uvtx.push(slot_occ_tx)
                     mats_slots.push(slot_emi)
+                    mats_slots_uvtx.push(slot_emi_tx)
                 }
                 mi = mi + 1u64
             }
@@ -3904,7 +4018,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
             }
         }
     }
-    return .Some(GtParsed { bufs: bufs, bvs: bvs, accs: accs, sparses: sparses, meshes: meshes, nodes: nodes, mats: mats, samplers: samplers, texrefs: texrefs, imgrefs: imgrefs, mats_tex: mats_tex, mats_uvtx: mats_uvtx, mats_slots: mats_slots, skins: skins_raw, anims: anims_raw, roots: roots, reports: reports })
+    return .Some(GtParsed { bufs: bufs, bvs: bvs, accs: accs, sparses: sparses, meshes: meshes, nodes: nodes, mats: mats, samplers: samplers, texrefs: texrefs, imgrefs: imgrefs, mats_tex: mats_tex, mats_uvtx: mats_uvtx, mats_slots: mats_slots, mats_slots_uvtx: mats_slots_uvtx, skins: skins_raw, anims: anims_raw, roots: roots, reports: reports })
 }
 
 fn gt_type_ncomp(t: str) -> u64 {
@@ -4747,6 +4861,41 @@ fn gt_pad_zero(mut v: Vec<Vec3>, n: u64) {
     }
 }
 
+/// Apply a KHR_texture_transform to a UV stream IN PLACE (part 18: the R128
+/// pinned f32 tree factored out as the SINGLE SOURCE OF TRUTH - the base
+/// bake (TEXCOORD_0) and the slot-side bake (TEXCOORD_1, tex_coord == 1
+/// slots) share this kernel; the oracle side mirrors THIS tree through the
+/// generator's independent bake_uv reference, scripts/gen-test-gltf-tex.py):
+///   c = cos(rot); s = sin(rot)
+///   a = c*sx; b = s*sy; d = s*sx; e = c*sy
+///   u' = ((a*u) + (b*v)) + ox
+///   v' = ((e*v) - (d*u)) + oy
+/// (module banner CONVENTION RECORD, verified R131; IEEE addition
+/// commutativity makes the v' term order bit-identical to (-d*u + e*v) + oy).
+/// The identity transform (present but all-defaults) reduces EXACTLY
+/// (c=1, s=0 make every term exact). An EMPTY stream is a no-op (the
+/// TEXCOORD_1-absent face - the render-side mesh gate fails those slots
+/// INERT regardless). No post-bake finiteness re-check: the BASE lane never
+/// had one either (parameters are parse-validated finite; extreme-magnitude
+/// overflow to inf is a shared documented residual, not a slot-side
+/// regression).
+fn gt_bake_uvtx(tx: GtUvTx, mut uv: Vec<Vec3>) {
+    if tx.present {
+        let c = std.f32.cos(tx.rot)
+        let s = std.f32.sin(tx.rot)
+        let a = c * tx.sx
+        let b = s * tx.sy
+        let d = s * tx.sx
+        let e = c * tx.sy
+        let k = 0u64
+        while k < uv.len() {
+            let u0 = uv[k]
+            uv[k] = v3((a * u0.x + b * u0.y) + tx.ox, (e * u0.y - d * u0.x) + tx.oy, u0.z)
+            k = k + 1u64
+        }
+    }
+}
+
 /// Process one primitive: role/span validation, stream reads, chunking.
 /// Appends records to `recs` and reports to `reports` (both mut borrows);
 /// None signals refusal (err set; the whole import aborts fail-closed).
@@ -4951,28 +5100,40 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
     // textureInfo transform applies HERE - CPU-side, BEFORE chunking, so
     // boundary duplication carries transformed UVs verbatim (the chunk lane
     // copies attributes by global id untouched). Pinned f32 expression tree
-    // (module banner CONVENTION RECORD, verified R131): u' = ((c*sx)*u +
-    // (s*sy)*v) + ox; v' = ((e*v) - (d*u)) + oy with c = cos(rot), s =
-    // sin(rot), d = s*sx, e = c*sy (IEEE addition commutativity makes the
-    // v' term order bit-identical to (-d*u + e*v) + oy). prim.mat was
-    // range-checked against the mats table above, and mats_uvtx is parallel
-    // to mats, so this index is in bounds. The identity transform (present
-    // but all-defaults) reduces EXACTLY: c=1, s=0 make every term exact.
+    // in gt_bake_uvtx (module banner CONVENTION RECORD, verified R131) -
+    // the SAME kernel the part-18 slot-side uv1 bake runs below (single
+    // source of truth). prim.mat was range-checked against the mats table
+    // above, and mats_uvtx is parallel to mats, so this index is in bounds.
+    // PART 18: slot-side KHR_texture_transform bake (tex_coord == 1 slots).
+    // The slot's transform (parsed at gt_parse_slot, stored parallel to
+    // mats_slots) bakes onto the TEXCOORD_1 stream HERE - the same place,
+    // the same kernel as the base bake above. The baked uv1 then rides the
+    // R139 chunker carry + the R139/R141 slot routing NATURALLY: the wire
+    // and the sw3d sampling sites need NO knowledge of the bake (baked-uv1
+    // samples identically to raw-uv1-through-transform - transparency
+    // pinned by the sw3d end-to-end discrimination witness). The parse-time
+    // collision refusal guarantees at most ONE present transform among the
+    // material's tex_coord == 1 slots, so this loop applies at most one bake
+    // to the single uv1 stream (order-independent by construction; mats_slots
+    // is stride-4 parallel to mats, so m0+3 is in bounds for a range-checked
+    // prim.mat). Slots with tex_coord != 1 keep their transforms inert
+    // (tex_coord == 0: uv0 is the base lane's stream - baking there would
+    // collide with the base bake; tex_coord >= 2: unwired, no UV set exists
+    // to sample). An absent TEXCOORD_1 attribute leaves uv1 EMPTY - the bake
+    // is a no-op. Morph/skin bakes downstream carry uv1 VERBATIM (R139: UVs
+    // never ride the linear part), so baked values survive blending exactly
+    // like the base bake's uv0 values.
     if prim.mat >= 0i64 {
-        let tx = parsed.mats_uvtx[prim.mat.to_u64()]
-        if tx.present {
-            let c = std.f32.cos(tx.rot)
-            let s = std.f32.sin(tx.rot)
-            let a = c * tx.sx
-            let b = s * tx.sy
-            let d = s * tx.sx
-            let e = c * tx.sy
-            let k = 0u64
-            while k < uv.len() {
-                let u0 = uv[k]
-                uv[k] = v3((a * u0.x + b * u0.y) + tx.ox, (e * u0.y - d * u0.x) + tx.oy, u0.z)
-                k = k + 1u64
+        gt_bake_uvtx(parsed.mats_uvtx[prim.mat.to_u64()], mut uv)
+        let m0 = prim.mat.to_u64() * 4u64
+        let si = 0u64
+        while si < 4u64 {
+            let sl = parsed.mats_slots[m0 + si]
+            let stx = parsed.mats_slots_uvtx[m0 + si]
+            if sl.tex_coord == 1u64 && stx.present {
+                gt_bake_uvtx(stx, mut uv1)
             }
+            si = si + 1u64
         }
     }
     // Indices: explicit (validated) or implicit sequential.
@@ -6754,6 +6915,18 @@ pub fn gltf_mat_to_sw3d(m: GltfMat) -> Sw3DMat {
 /// gate composes unchanged: a uv1-routed slot samples uv1 through ITS OWN
 /// wrap/filter (the sw3d fragment stage routes coordinates and enums together;
 /// gate failure stays INERT regardless of sampler).
+///
+/// PART 18 (slot KHR_texture_transform bake - NO CHANGE HERE, documented):
+/// a tex_coord == 1 slot's transform bakes onto the mesh's uv1 stream at
+/// IMPORT time (gt_process_prim -> gt_bake_uvtx), so by the time this accessor
+/// runs the uv1 values ARE the transformed coordinates. The accessor and the
+/// sw3d fragment stage consume baked-uv1 UNCHANGED - baked-uv1 samples
+/// identically to raw-uv1-through-transform (transparency pinned by the
+/// importer-side oracle + the sw3d end-to-end discrimination witness), and
+/// the R141 per-slot samplers + the R139 mesh gate compose as-is (the bake
+/// happens before wrap-fold + filter, so the composition is deterministic
+/// and order-fixed). A slot transform on a tex_coord != 1 slot never reaches
+/// a record (inert at parse/build - the uv0 collision class).
 pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
     // Rebuild the record field-wise (the input is a read borrow; the Vec
     // fields clone) so every exit path returns an owned value.

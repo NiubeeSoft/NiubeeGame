@@ -847,6 +847,48 @@ fn rmd_run_chain(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Ve
     return (max_stretch, w.bodies[2].pos.y)
 }
 
+/// R22 joint-lane witness runner: the hanging chain is PURELY JOINTED (no
+/// contacts - the joints carry everything). Pre-R22 the contact-gated sleep
+/// qualification kept it awake forever despite converging to EXACTLY zero
+/// velocity; the joint lane closes the gap. Steps until the whole island
+/// sleeps, recording the first-sleeper and all-sleepers ticks (UNIT sleep <=>
+/// they are equal - the wait-for-all island gate passes together), then
+/// verifies a 30-tick bit-frozen window (the equilibrium holds, no drift or
+/// jitter). Returns (first_sleep, all_sleep, frozen).
+fn rmd_run_joint_sleep(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, u64, bool) {
+    let first_sleep = 0u64
+    let all_sleep = 0u64
+    let t = 0u64
+    while t < 200u64 {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let s0 = w.bodies[0].sleeping
+        let s1 = w.bodies[1].sleeping
+        let s2 = w.bodies[2].sleeping
+        if (s0 || s1 || s2) && first_sleep == 0u64 { first_sleep = t + 1u64 }
+        if s0 && s1 && s2 && all_sleep == 0u64 { all_sleep = t + 1u64 }
+        t = t + 1u64
+    }
+    // Freeze window: snapshot, 30 further ticks, require bit-stability (the
+    // sleeping island is a fixed point - the world-anchored/body-body joints
+    // are no-ops for sleepers and no wake source exists).
+    let snap = niubee.runtime.rigid_snapshot(w)
+    let q = 0u64
+    while q < 30u64 {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        q = q + 1u64
+    }
+    let frozen = true
+    let fi = 0u64
+    while fi < w.bodies.len() {
+        let a = w.bodies[fi]
+        let s = snap.bodies[fi]
+        if a.pos.x != s.pos.x || a.pos.y != s.pos.y || a.pos.z != s.pos.z { frozen = false }
+        if !a.sleeping { frozen = false }
+        fi = fi + 1u64
+    }
+    return (first_sleep, all_sleep, frozen)
+}
+
 /// R133 merged-block witness world: the loaded ground chain (3 boxes on the
 /// ground, 2 center distance joints, middle box kicked) at a REDUCED velocity
 /// budget - the canonical two-lane scene (every body contacts the ground AND
@@ -1840,6 +1882,20 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_chain = (cw_stretch < 0.02f32) && (cw_stretch > 0.001f32) && (cw_bottom > 6.9f32) && (cw_bottom < 7.05f32)
     say("[rigid] distance_chain stretch=${rmd_milli(cw_stretch)} bottom_y=${rmd_milli(cw_bottom)} ok=${ok_chain}\n")?
 
+    // 11a. R22 joint-lane sleep witness: the SAME hanging chain is PURELY
+    //     JOINTED (no contacts). Pre-R22 the contact-gated sleep qualification
+    //     kept it awake forever despite converging to EXACTLY zero velocity
+    //     (MEASURED max L1 < 1e-6, rock-stable positions) - the gap-list #1
+    //     item. The joint lane closes it: the whole island falls asleep as a
+    //     UNIT (first-sleeper tick == all-sleepers tick; the wait-for-all gate
+    //     passes together) and then freezes bit-stably over 30 further ticks.
+    //     MEASURED: unit sleep at tick 9. The twin below re-runs the identical
+    //     schedule (determinism makes the paths match).
+    let jsw = rmd_chain_world()
+    let (js_first, js_all, js_frozen) = rmd_run_joint_sleep(mut jsw, dt, g_down)
+    let ok_jsleep = (js_all > 0u64) && (js_first == js_all) && js_frozen
+    say("[rigid] joint_sleep first=${js_first} unit=${js_first == js_all} all=${js_all} frozen=${js_frozen} ok=${ok_jsleep}\n")?
+
     // 11b. R133 merged-block witness: the loaded ground chain at REDUCED
     //     velocity budget 8 - the two-lane economics removal's payoff face. The
     //     joint rows now solve INSIDE the block system, so the coupled
@@ -2151,6 +2207,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let (_hw2p, _hw2a, _hw2g, _hw2l) = rmd_run_hinge(mut hw2, dt, g_down)
     let cw2j2 = rmd_chain_world()
     let (_cw2s2, _cw2b2) = rmd_run_chain(mut cw2j2, dt, g_down)
+    // The R22 joint-sleep twin follows the identical schedule (same builder +
+    // runner - determinism makes the sleep/wake paths match bit-for-bit).
+    let jsw2 = rmd_chain_world()
+    let (_jsf2, _jsa2, _jsfr2) = rmd_run_joint_sleep(mut jsw2, dt, g_down)
     // The R133 merged-block twin follows the identical schedule (same builder +
     // budget, same settle-break runner - determinism makes the paths match).
     let mcw2 = rmd_merged_chain_world(RMD_MERGED_BUDGET)
@@ -2231,6 +2291,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(cbw, cbw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(hw, hw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw2j, cw2j2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(jsw, jsw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(mcw, mcw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(hcw, hcw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(crw, crw2) { dual = false }
@@ -2267,7 +2328,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj && ok_pld
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_jsleep && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj && ok_pld
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

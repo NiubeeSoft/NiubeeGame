@@ -2136,6 +2136,117 @@ test "rigid prop: zero-g jointed pairs conserve momentum and bound energy over s
 }
 
 // ============================================================================
+// R22 JOINT-LANE SLEEP PROPERTY SUITE: purely-jointed islands (NO contacts -
+// the joints carry everything) fall asleep once their joint-constrained motion
+// settles. The pre-R22 contact gate made this IMPOSSIBLE (a contact-less body
+// never qualified); the joint lane closes it. Seeded discipline mirrors the
+// loaded-chain suites: per-twin determinism element-wise EVERY step, joint-error
+// containment, full-sleep settling (the non-vacuity of the joint-lane sleep
+// path), and a post-settle bit-frozen window. Perturbations are kept SMALL on
+// purpose: the joint lane's numerical dissipation is weak (MEASURED: a 2 m/s
+// kick on a hanging chain swings ~1477 ticks before re-settling), so a large
+// kick would blow the tick window - the seeded jitter + a sub-0.15 m/s bottom
+// kick still load the joints (gravity + initial stretch + transient) while
+// settling well inside the window.
+// ============================================================================
+
+/// Seeded purely-jointed chain BUILDER: 3 boxes hung from a FIXED WORLD anchor
+/// by center distance joints (rest 1.0), NO ground - the R22 joint-lane regime.
+/// Seeded: per-link x/z jitter (off-equilibrium spawn => the joints LOAD),
+/// masses, and a small lateral kick on the bottom link (the settling transient).
+/// Called once per twin (independent constructions).
+fn rpt_joint_sleep_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    // No ground: the joints carry everything (purely jointed).
+    let i = 0u64
+    while i < 3u64 {
+        let (jx, r2) = rpt_range(r, -0.03f32, 0.03f32)
+        let (jz, r3) = rpt_range(r2, -0.03f32, 0.03f32)
+        let (mass, r4) = rpt_range(r3, 0.5f32, 2.0f32)
+        assert rigid_add_box(mut w, i, v3(jx, 9.0f32 - i.to_f32(), jz), v3(0.25f32, 0.25f32, 0.25f32), mass, 0.0f32, 0.5f32, 1.0f32)
+        r = r4
+        i = i + 1u64
+    }
+    assert rigid_add_distance_joint_center_world(mut w, 0u64, v3(0.0f32, 10.0f32, 0.0f32), 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 0u64, 1u64, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 1u64, 2u64, 1.0f32)
+    // Small lateral kick on the bottom link (loading + a bounded transient).
+    let (kick, r5) = rpt_range(r, 0.0f32, 0.15f32)
+    w.bodies[2].lin_vel = v3(kick, 0.0f32, 0.0f32)
+    return w
+}
+
+fn rpt_joint_sleep_run(seed: u64) -> bool {
+    let wa = rpt_joint_sleep_build(seed)
+    let wb = rpt_joint_sleep_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let settled_at = 0u64
+    let max_err = 0.0f32
+    let t = 0u64
+    while t < 800u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step (never folded hashes).
+        assert rigid_states_equal(wa, wb)
+        let e0 = rpt_joint_err(wa, 0u64)
+        let e1 = rpt_joint_err(wa, 1u64)
+        let e2 = rpt_joint_err(wa, 2u64)
+        if e0 > max_err { max_err = e0 }
+        if e1 > max_err { max_err = e1 }
+        if e2 > max_err { max_err = e2 }
+        if settled_at == 0u64 {
+            if rpt_all_sleeping(wa) { settled_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // NON-VACUITY of the joint-lane sleep path: the purely-jointed island fell
+    // ASLEEP (pre-R22 this was impossible - the contact gate never qualified a
+    // contact-less body). Settling within budget.
+    assert settled_at > 0u64
+    assert settled_at <= 700u64
+    // Containment: joint error bounded over the whole run (same oracle + bound
+    // as the proven loaded-chain suites).
+    assert max_err < RPT_TOL_JOINT_ERR
+    // Post-settle BIT-FROZEN window: record the bodies, run 30 more ticks
+    // (twins stay identical), and assert every body lane is untouched (the
+    // frozen state holds the equilibrium - no drift, no jitter).
+    let before = Vec.new<RbBody>()
+    let bi = 0u64
+    while bi < wa.bodies.len() {
+        before.push(wa.bodies[bi])
+        bi = bi + 1u64
+    }
+    let q = 0u64
+    while q < 30u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        q = q + 1u64
+    }
+    let fi = 0u64
+    while fi < wa.bodies.len() {
+        let b0 = before[fi]
+        let b1 = wa.bodies[fi]
+        assert b1.pos.x == b0.pos.x && b1.pos.y == b0.pos.y && b1.pos.z == b0.pos.z
+        assert b1.lin_vel.x == b0.lin_vel.x && b1.lin_vel.y == b0.lin_vel.y && b1.lin_vel.z == b0.lin_vel.z
+        assert b1.ang_vel.x == b0.ang_vel.x && b1.ang_vel.y == b0.ang_vel.y && b1.ang_vel.z == b0.ang_vel.z
+        assert b1.sleeping
+        fi = fi + 1u64
+    }
+    return true
+}
+
+test "rigid prop: R22 purely-jointed islands settle to sleep contained, deterministically, non-vacuous" {
+    // Seeds span the builder's jitter/mass/kick randomization.
+    assert rpt_joint_sleep_run(95001u64)
+    assert rpt_joint_sleep_run(96002u64)
+    assert rpt_joint_sleep_run(97003u64)
+    assert rpt_joint_sleep_run(98004u64)
+}
+
+// ============================================================================
 // B8/B9 PROPERTY SUITES: seeded capsule scenarios + seeded removal sequences.
 // Same discipline as the arc's earlier suites: seeded deterministic iteration
 // (rng_below for seed-derived integers), element-wise assertions, non-vacuity

@@ -1290,6 +1290,24 @@ int nh3d_set_slot_uv1_3d(int kind, int on) {
     return nh3d_set_slot_uv1(&h, kind, on);
 }
 
+// Arc C part 16: the base-color texCoord routing setter wrapper (the R102
+// field audit: win client_w/client_h ALREADY u32 - NO cast; the sibling shape
+// verbatim).
+int nh3d_set_material_base_tex_uv1_3d(int on) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_material_base_tex_uv1(&h, on);
+}
+
 // ---- U2 route B signed-off depth lane (round 96): Blood-facing wrappers ----
 // Same g_ctx fill shape as nh_draw_mesh_3d above; the sign-off contract lives
 // in render3d_common.h. ADDITIVE ONLY - no existing symbol changes. NOTE: the

@@ -2190,6 +2190,109 @@ int nh3d_set_slot_uv1(const Nh3dHost *h, int kind, int on);
 // ALREADY u32 - NO cast); they are NOT compiled on this macOS arm64 machine
 // (the standing cross-platform gap).
 
+// ---- ARC C PART 16: baseColor atlas texCoord routing, GPU-side ---------------
+// The shader arc's "real adjacent gap" post-R141 closed: "BaseColor atlas
+// texCoord routing GPU-side (CPU-wired since R140; GPU-unwired)". The R140
+// import arc wired baseColorTexture.texCoord == 1 on the CPU lane
+// (Sw3DMat.base_tex_uv1 routes the base color sampling to uv1 with the mesh
+// gate INERT-to-factors-only); the R140/R141 GPU arcs landed uv1 SLOT routing
+// (occ/mr/emi/nrm via select(i.uv, i.uv1, flag)) but the GPU BASE-COLOR lane
+// stayed unwired. This section mirrors the R140 CPU semantics GPU-side.
+//
+// THE P0 PROBE VERDICTS (macOS arm64 / vendored wgpu-native v29.0.1.1 / real
+// Metal; throwaway standalone probe, deleted after landing - the house
+// abort-trap discipline; the probe extracted the production module strings
+// VERBATIM from render3d_common.c and measured OLD-vs-NEW):
+//   (a) BASE-SAMPLING SITE MAP (the topology finding that scoped this arc):
+//       the atlas/base-color sample sites that read uv0 UNCONDITIONALLY are
+//       fs_mesh (kMesh3dWgsl), fs_mesh_alpha (kMesh3dAlphaWgsl - sample + the
+//       coverage composition), fs_mesh_pcf, fs_mesh_cascade, fs_mrt and the
+//       skinning lane (fs_skin / fs_skin_alpha, texon-gated) - ALL stride-32
+//       lanes with NO uv1 interpolant and NO UvcU binding. The PBR family
+//       (fs_mesh_pbr / _tbn / _uv1 / _tbn_uv1) does NOT sample the atlas for
+//       base color AT ALL (deviation W3 - albedo from MatU factors). The ONLY
+//       stages carrying BOTH a uv1 interpolant AND the binding-15 UvcU are the
+//       two stride-60 variants (fs_mesh_pbr_uv1 / fs_mesh_pbr_tbn_uv1) - so
+//       THIS arc lands the routing THERE (the first base-texture consumption
+//       those variants ever carry); routing the binary-family stages would
+//       require extending the stride-60 stream into the main pipeline
+//       (vertex-layout surgery against the split-when-inert design) - a
+//       documented remaining gap, not shipped here.
+//   (b) FLAG SHAPE: the base-uv1 signal rides the EXISTING UvcU uniform as a
+//       FIFTH plain f32 field (@16, base_uv1 - the struct grows 16B -> 20B;
+//       both variants' dedicated UvcU buffers + bind-group entries grow to 20
+//       in lockstep). INDEPENDENT of the four slot flags by construction:
+//       glTF's baseColorTexture.texCoord is its OWN field (it may differ from
+//       occlusionTexture.texCoord etc.), so the signal NEVER reuses an mr/
+//       occ/emi/nrm flag. The 20-byte uniform + entry VALIDATE cleanly on
+//       v29 (counter clean - the BiasU 8-byte precedent generalized).
+//   (c) SAMPLING SHAPE: `var btex = vec4f(1,1,1,1); if (uvc.base_uv1 > 0.5)
+//       { btex = textureSample(tex, samp, i.uv1); } let base = factor *
+//       btex.rgb` - the white-literal default IS the R140 CPU arm's
+//       gate-failure outcome (white implicit texel x albedo factor =
+//       factors-only, INERT). The branch is UNIFORM-dependent (textureSample
+//       inside it is legal - the cascade variant's guarded-sample precedent);
+//       naga v29 parses/codegens it. NEUTRALITY MEASURED: OLD-vs-NEW framediff
+//       = 0 at flag 0 on BOTH kernels (x * 1.0 IEEE-exact AND codegen-stable).
+//       DISCRIMINATION MEASURED: flag 1 samples the uv1 lane EXACTLY (uv1 =
+//       right-half -> BLUE texel; uv1 = left-half -> RED - the coordinate
+//       provably comes from the uv1 attribute); albedo x texel composition
+//       exact (0.5 x blue -> B = 128 UNORM round-to-nearest); determinism
+//       framediff = 0. The COMPOSED kernel carries the identical addition
+//       (under unlit the TBN block stays inert - frame-identical to the
+//       multi-UV variant at the same state).
+//   (d) ERROR CLASSES (recorded by the probe's own failures): (1) a
+//       queue-write target buffer needs COPY_DST usage alongside COPY_SRC
+//       (validation error, counter class); (2) bytesPerRow = 4 on a 1x1 copy
+//       is the FATAL Path-B abort - RE-CONFIRMED (the structural 256-alignment
+//       discipline holds even for single-texel uploads); (3) a non-comparison
+//       sampler bound into a Comparison entry fires the counter (the R117
+//       errbind class for samplers, the part-13 err-samp finding re-confirmed;
+//       the failed handle must never be used).
+//
+// THE LANDING: g_3d_base_tex_uv1 module state (DEFAULT 0 = byte-neutral - the
+// pre-part-16 W3 behavior) + the sibling setter nh3d_set_material_base_tex_uv1
+// (`on` must be 0/1; NULL host refused; pure module state - per-draw UvcU
+// upload contents, NO bind-group rebuild, NO invalidation clear). The draw
+// entry nh3d_draw_mesh_uv1's routing rule extends: the base state joins any
+// route; the gate discipline SPLITS BY REQUESTER - slot requests keep the
+// R140/R141 requested-but-failed REFUSAL verbatim, a base-only request with a
+// FAILED mesh gate PROCEEDS INERT (the UvcU base field rides 0.0 = no atlas
+// sampling = factors-only; pixel-identical to an explicit white texel, NEVER a
+// uv0 landing), PBR OFF refuses every requester. The inner draws take the
+// computed base field as a parameter (computed ONCE by the routing rule).
+// DOCUMENTED DIVERGENCES from the CPU arm: (i) the CPU renders INERT per
+// TRIANGLE; the GPU lane's gate runs at MESH granularity (the per-draw
+// element-wise scan - the R138/R140 precedent); (ii) the CPU samples the base
+// lane at uv0 when base_tex_uv1 = false AND use_tex; the GPU uv1 variants
+// NEVER sample the base lane at uv0 (flag 0 = no sampling - the W3 behavior
+// preserved; texCoord-0 base sampling on the uv1 variants stays unclosed);
+// (iii) the binary-family stages keep unconditional uv0 sampling (stride-32,
+// no uv1 data - the remaining gap above). Knob exclusion while uv1 consumption
+// runs: MRT/USER/cascade/PCF/alpha/TBN IGNORED (the part-14/15 contract
+// carried verbatim - the base addition rides INSIDE those variants).
+// Per-host replication: ONE _3d wrapper per host (the R102 field audit:
+// mac/linux ow/oh CAST to u32; win client_w/client_h ALREADY u32 - NO cast);
+// package.blood's ffi.symbols allowlist gains the one symbol (R104).
+/// Arc C part 16: the BASE-COLOR texCoord routing setter (module state; the
+/// glTF baseColorTexture.texCoord == 1 mirror - the R140 CPU arm's
+/// Sw3DMat.base_tex_uv1 semantics realized GPU-side; see the section note
+/// above for the full design record). INDEPENDENT of the slot uv1 flags
+/// (glTF's baseColorTexture.texCoord is its OWN field; the signal rides the
+/// UvcU uniform's FIFTH field @16). CONSUMPTION: nh3d_draw_mesh_uv1's routing
+/// rule reads the state - when set, a stride-60 draw activates iff the PBR
+/// knob is ON, and the multi-UV (or COMPOSED) variant samples the base-color
+/// atlas through uv1 WHEN the per-draw mesh gate passes; a base-only request
+/// with a FAILED gate PROCEEDS INERT (factors-only - the white implicit texel
+/// outcome, NEVER a uv0 landing), while a SLOT request with a failed gate
+/// still REFUSES (the R140/R141 discipline unchanged). `on` must be 0 or 1
+/// (anything else refuses). LIFECYCLE: pure module state (per-draw UvcU upload
+/// contents - NO bind-group rebuild, no invalidation concern). DEFAULT 0 =
+/// byte-neutral. FAIL-CLOSED: NULL host / bad `on` -> rc 1 with NO state
+/// mutation. Returns 0 on success, 1 on refusal. See render3d_common.h's
+/// ARC-C-PART-16 section.
+int nh3d_set_material_base_tex_uv1(const Nh3dHost *h, int on);
+
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // The shader-authoring gap closed: a user-provided FRAGMENT WGSL source runs
 // through a dedicated pipeline variant of the host mesh lane, with FIXED

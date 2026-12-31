@@ -670,6 +670,33 @@ grep -q "\[gdg\] tv-restore=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: G
 grep -q "\[gdg\] tv-k1-lift=true k1-rc=0 k1-clear-rc=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg composed kind-1 lift setter witness"; exit 1; }
 grep -q "\[gdg\] tv-refuse=true partial-rc=1 unbound-rc=1 pbroff-rc=1 no-mutation framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg composed refusal battery (partial / unbound / pbr-off / no-mutation)"; exit 1; }
 grep -q "\[gdg\] tv-det=true framediff=0 vs-frameB=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg composed determinism"; exit 1; }
+# ---- Arc C part 16 GPU-lane baseColor texCoord routing witnesses (native GPU leg) ----
+# The shader arc's "real adjacent gap" post-R141 closed GPU-side: the R140 CPU
+# arm's Sw3DMat.base_tex_uv1 semantics mirrored (the base-color atlas sample
+# routes to uv1 inside the stride-60 variants under the mesh gate, INERT-to-
+# factors-only on gate failure). Carrier: UNLIT under PBR ON, albedo WHITE +
+# emission ZERO -> out = btex EXACTLY. The GDG_BU asset (glb_bu_data.blood -
+# the resolver-budget split sibling; derived from GDG_U: material swap
+# emissiveTexture -> baseColorTexture {index 0, texCoord 1}) bridges its
+# imported pixels to the ATLAS. Oracles: bu-default (base OFF -> WHITE - the
+# pre-part-16 W3 absent-byte-identity anchor); bu-route (base ON + gate pass
+# -> the RIGHT half BLUE EXACTLY via uv1, framediff > 0 vs default - the
+# discrimination); bu-gate-inert (uv1-less twin + base ON -> WHITE BYTE-
+# IDENTICAL to the default frame - the R140 CPU arm's factors-only outcome,
+# NEVER a uv0 landing); bu-restore-det (flag-off restores the default frame
+# byte-identically + twin determinism + no drift). The refusal battery + the
+# binary-lane uv0 cross-lane pair are pinned by host-depth-check.sh's SECTION
+# BU (BU0b/BU4/BU6). The standing [gdg] lines above stay BYTE-IDENTICAL
+# (measured diff against the pre-change capture: 86/86 lines).
+grep -q "\[gdg\] bu-import=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg base-texcoord import shape"; exit 1; }
+grep -q "\[gdg\] bu-fields=true dims=64x64 btex=0 btc=1" "$WORK/gpu.out" || { echo "FAIL: GPU leg base-texcoord field oracle (base_tex resolved + base_tex_coord == 1 verbatim)"; exit 1; }
+grep -q "\[gdg\] bu-shape green" "$WORK/gpu.out" || { echo "FAIL: GPU leg base-texcoord shape suite"; exit 1; }
+grep -q "\[gdg\] bu-flatten=true verts=60 idxs=6" "$WORK/gpu.out" || { echo "FAIL: GPU leg base-texcoord flatten (stride-60 prefix identity / uv1 lanes / twin)"; exit 1; }
+grep -q "\[gdg\] bu-default=true px=(255,255,255)" "$WORK/gpu.out" || { echo "FAIL: GPU leg base-texcoord default frame (W3 white anchor)"; exit 1; }
+grep -q "\[gdg\] bu-route=true framediff=9248 px=(0,0,255)" "$WORK/gpu.out" || { echo "FAIL: GPU leg base-texcoord discrimination (uv1 BLUE oracle / consumption)"; exit 1; }
+grep -q "\[gdg\] bu-gate-inert=true vs-default=0 vs-routed=9248" "$WORK/gpu.out" || { echo "FAIL: GPU leg base-texcoord mesh-gate INERT (factors-only, never uv0)"; exit 1; }
+grep -q "\[gdg\] bu-restore-det=true restore-framediff=0 det-framediff=0 vs-route=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg base-texcoord restore identity + determinism"; exit 1; }
+grep -q "\[gdg\] bu-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg base-texcoord suite not green"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det)"

@@ -4345,7 +4345,7 @@ test "gltf: material slots - absent slots stay empty with no slot reports" {
     assert slot_reports == 0u64
 }
 
-test "gltf: material slots rejection battery (10 cases, codes + empty payloads)" {
+test "gltf: material slots rejection battery (9 cases, codes + empty payloads)" {
     // Non-object slot (container error stays the texture-reference class,
     // mirroring baseColorTexture's site).
     assert gtt8_rj_case(GTT_SRJ0_BYTES, GTT_SRJ0_CODE, GTT_SRJ0_NAME)
@@ -4365,9 +4365,18 @@ test "gltf: material slots rejection battery (10 cases, codes + empty payloads)"
     assert gtt8_rj_case(GTT_SRJ7_BYTES, GTT_SRJ7_CODE, GTT_SRJ7_NAME)
     // Uncurated extension on a slot: refuses EXACTLY like the baseColor site.
     assert gtt8_rj_case(GTT_SRJ8_BYTES, GTT_SRJ8_CODE, GTT_SRJ8_NAME)
-    // Well-formed-looking KHR_texture_transform with texCoord > 0 on a slot:
-    // the bake mechanism cannot run there, so it refuses (E_EXT_PAYLOAD).
-    assert gtt8_rj_case(GTT_SRJ9_BYTES, GTT_SRJ9_CODE, GTT_SRJ9_NAME)
+    // PIN FLIP (part 18, deliberate + justified - counted): case SRJ9
+    // (KHR_texture_transform texCoord 1 on a tex_coord==0 MR slot) LEFT this
+    // battery. Its refusal premise ("the mesh lane carries TEXCOORD_0 only;
+    // the bake mechanism cannot run on a slot") was retired by R139 (the lane
+    // carries TEXCOORD_1): the slot-site parser now validates the transform's
+    // texCoord against the LANE CEILING (1; >= 2 still refuses E_EXT_PAYLOAD -
+    // pinned by the part-18 STX_RJ2/RJ5 witnesses), and a transform on a
+    // tex_coord != 1 slot is INERT by the bake rule (uv0 is the base lane's
+    // stream - baking there would collide with the base bake). The asset is
+    // therefore servable: it imports cleanly with the transform ignored. The
+    // positive face (same asset, accept + uv lanes raw) is pinned in the
+    // part-18 section below ("slot transform on tex_coord==0 accepts inert").
 }
 
 test "gltf: material slots - double import element-wise identical (determinism)" {
@@ -5207,4 +5216,296 @@ test "gltf: per-slot sampler wire - GUVC_SLOT_GLB OCC sampler element-wise + bas
     assert out2.mag_filter == out.mag_filter
     assert out2.base_tex_uv1 == out.base_tex_uv1
     assert out2.occ_uv1 == out.occ_uv1
+}
+
+// ---------------------------------------------------------------------------
+// SLOT KHR_texture_transform uv1 bake (Arc A deepening part 18 - CPU-only
+// scope). The slot-side refusal (transform texCoord > 0 -> E_EXT_PAYLOAD)
+// LIFTED for the lane's second set: a tex_coord == 1 slot's transform now
+// PARSES (ceiling 1; >= 2 still refuses - the structural two-set boundary),
+// stores parallel to mat_slots (mats_slots_uvtx, internal), and BAKES onto
+// the mesh's uv1 stream at build time (gt_bake_uvtx - the SAME pinned kernel
+// as the base bake, single source of truth). The bake is IMPORT-SIDE
+// TRANSPARENT: baked-uv1 samples identically to raw-uv1-through-transform,
+// so the wire + sw3d consumption compose unchanged (the end-to-end
+// discrimination witness lives in sw3d_tests.blood). Oracle assets come from
+// the PART 18 ADDITION section of runtime/gltf_tex_test_data.blood (hand-
+// authored via /tmp/gen_part18_assets.py - imports the texture generator
+// module deterministically; same bake_uv independent reference as the base-
+// lane rotation pins). Oracles: dyadic corners hand-computed AND cross-
+// checked against bake_uv; rotation cases oracle-only (the trig-precondition
+// extension to the slot lane). Every comparison element-wise (never folded).
+// ---------------------------------------------------------------------------
+
+test "gltf: slot KHR_texture_transform texCoord==1 - uv1 bake dyadic exact" {
+    let imp = gltf_import(GTT_STX_DYN_GLB)
+    assert imp.ok
+    assert imp.err == GLTF_OK
+    // Reports: aggregate table-present diagnostic + OCC slot-stored.
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+    assert gt_count_kind(imp.reports, GLTF_R_SLOT_OCC_STORED) == 1u64
+    // The slot record stores verbatim (tex_coord 1, strength 1.0; the
+    // transform itself rides the INTERNAL parallel table - GltfSlot's
+    // public schema is unchanged by the arc).
+    assert imp.mat_slots.len() == 4u64
+    let so = imp.mat_slots[2u64]
+    assert so.kind == GLTF_SLOT_OCC
+    assert so.tex >= 0i64
+    assert so.tex_coord == 1u64
+    assert so.strength == 1.0f32
+    // THE BAKE: uv1 element-wise exact vs the dyadic oracle (offset
+    // [0.25,0.5] scale [0.5,2.0], EXPLICIT texCoord:1 - the acceptance
+    // face): u' = 0.5u + 0.25, v' = 2v + 0.5 over the source corners
+    // (0.25,0.25)/(0.75,0.25)/(0.75,0.75)/(0.25,0.75); output order
+    // TL,BL,BR,TR per the R128 chunker convention.
+    let r = imp.meshes[0]
+    assert r.mesh.vert_n == 4u64
+    let i = 0u64
+    while i < 4u64 {
+        let vt = r.mesh.verts[i]
+        assert vt.uv1_u == GTT_STX_DYN_UV1[i * 2u64]
+        assert vt.uv1_v == GTT_STX_DYN_UV1[i * 2u64 + 1u64]
+        assert vt.uv1_on
+        i = i + 1u64
+    }
+    // DISCRIMINATION (lane separation): uv0 stays RAW - the slot bake must
+    // not touch the base lane's stream (a misrouted bake diverges here
+    // instantly); positions untouched too (output order px/py).
+    let px: [f32; 4] = [-1.0f32, -1.0f32, 1.0f32, 1.0f32]
+    let py: [f32; 4] = [1.0f32, -1.0f32, -1.0f32, 1.0f32]
+    let j = 0u64
+    while j < 4u64 {
+        let vt = r.mesh.verts[j]
+        assert vt.u == GTT_QUAD_UV[j * 2u64]
+        assert vt.v == GTT_QUAD_UV[j * 2u64 + 1u64]
+        assert vt.pos.x == px[j]
+        assert vt.pos.y == py[j]
+        j = j + 1u64
+    }
+}
+
+test "gltf: slot KHR_texture_transform rotation - trig precondition extends to uv1" {
+    let imp = gltf_import(GTT_STX_ROT_GLB)
+    assert imp.ok
+    // rotation pi/2 through the SLOT lane: cos(f32(pi/2)) is NOT zero
+    // (-4.371139e-8) and sin IS exactly 1.0 - the same trig precondition
+    // the base-lane pins rest on (the R128 lesson), now exercised on uv1.
+    // Oracle literals come from the generator's independent bake_uv (R131
+    // provenance); the std.f32 cos/sin agreement was verified bit-exact
+    // across legs on these angles (the base-lane witnesses pin the same).
+    let r = imp.meshes[0]
+    assert r.mesh.vert_n == 4u64
+    let i = 0u64
+    while i < 4u64 {
+        let vt = r.mesh.verts[i]
+        assert vt.uv1_u == GTT_STX_ROT_UV1[i * 2u64]
+        assert vt.uv1_v == GTT_STX_ROT_UV1[i * 2u64 + 1u64]
+        assert vt.uv1_on
+        i = i + 1u64
+    }
+    // uv0 raw (lane separation - the rotation touched uv1 only).
+    let j = 0u64
+    while j < 4u64 {
+        let vt = r.mesh.verts[j]
+        assert vt.u == GTT_QUAD_UV[j * 2u64]
+        assert vt.v == GTT_QUAD_UV[j * 2u64 + 1u64]
+        j = j + 1u64
+    }
+}
+
+test "gltf: slot transform identity + absent faces - uv1 byte-neutral" {
+    // DEF (transform {}): the identity reduces EXACTLY (c=1, s=0 make every
+    // term exact) -> the baked stream equals the authored stream BIT-EXACTLY
+    // (the base-lane GTT_KHR_DEF precedent extended to the slot lane).
+    let impd = gltf_import(GTT_STX_DEF_GLB)
+    assert impd.ok
+    let rd = impd.meshes[0]
+    let i = 0u64
+    while i < 4u64 {
+        let vt = rd.mesh.verts[i]
+        assert vt.uv1_u == GTT_STX_RAW_UV1[i * 2u64]
+        assert vt.uv1_v == GTT_STX_RAW_UV1[i * 2u64 + 1u64]
+        assert vt.uv1_on
+        i = i + 1u64
+    }
+    // NOEXT (NO extensions key at all - the ABSENT-transform face): its
+    // import must be element-wise IDENTICAL to the identity twin (both
+    // equal the authored stream; adding an identity transform changes
+    // nothing - the byte-identity neutrality the defaulted-bake path
+    // promises). Compared field-wise across the whole mesh record.
+    let impn = gltf_import(GTT_STX_NOEXT_GLB)
+    assert impn.ok
+    let rn = impn.meshes[0]
+    assert rn.mesh.vert_n == rd.mesh.vert_n
+    let ni = 0u64
+    while ni < rn.mesh.vert_n {
+        let va = rn.mesh.verts[ni]
+        let vb = rd.mesh.verts[ni]
+        assert va.uv1_u == vb.uv1_u
+        assert va.uv1_v == vb.uv1_v
+        assert va.uv1_on == vb.uv1_on
+        assert va.u == vb.u
+        assert va.v == vb.v
+        assert va.pos.x == vb.pos.x
+        assert va.normal.z == vb.normal.z
+        ni = ni + 1u64
+    }
+    // The absent face also keeps the slot table + reports identical
+    // (the transform is pure build-time data - no record surface).
+    assert impn.mat_slots.len() == impd.mat_slots.len()
+    assert impn.reports.len() == impd.reports.len()
+    // SW (offset [0.5,1.125], NO texCoord key - the absent-default face):
+    // the transform STILL bakes (the slot's tex_coord is the authoritative
+    // texture->UV-set binding; the transform's own texCoord validates
+    // against the lane ceiling but does not select the target). Baked
+    // (0.75,1.375) constant - dyadic-exact (also the sw3d end-to-end asset:
+    // py 2.75 folds under REPEAT to 0.75 -> texel(1,0)).
+    let imps = gltf_import(GTT_STX_SW_GLB)
+    assert imps.ok
+    let rs = imps.meshes[0]
+    let j = 0u64
+    while j < 4u64 {
+        let vt = rs.mesh.verts[j]
+        assert vt.uv1_u == GTT_STX_SW_UV1[j * 2u64]
+        assert vt.uv1_v == GTT_STX_SW_UV1[j * 2u64 + 1u64]
+        assert vt.uv1_on
+        j = j + 1u64
+    }
+    // Both twins keep uv0 raw (lane separation).
+    let k = 0u64
+    while k < 4u64 {
+        assert rd.mesh.verts[k].u == GTT_QUAD_UV[k * 2u64]
+        assert rs.mesh.verts[k].v == GTT_QUAD_UV[k * 2u64 + 1u64]
+        k = k + 1u64
+    }
+}
+
+test "gltf: slot transform texCoord>=2 refuses - boundary retained (2 cases)" {
+    // THE STRUCTURAL BOUNDARY (R139 two-set capacity): the transform's
+    // texCoord above the SLOT site's ceiling (1) refuses GLTF_E_EXT_PAYLOAD
+    // - the EXACT code the pre-part-18 blanket refusal used (retained, not
+    // fragmented). Parse-time refusal -> empty payloads (gtt_rj_case shape).
+    assert gtt_rj_case(GTT_STX_RJ2_GLB, GLTF_E_EXT_PAYLOAD, "stx_texcoord_2")
+    assert gtt_rj_case(GTT_STX_RJ5_GLB, GLTF_E_EXT_PAYLOAD, "stx_texcoord_5")
+}
+
+test "gltf: slot uv1 transform collision refuses - single-stream boundary" {
+    // TWO tex_coord==1 slots (OCC + EMI) carrying present transforms on one
+    // material: the single uv1 stream cannot serve both (sequential
+    // application would compose them silently wrong; last-wins would
+    // discard one silently). Refuse fail-closed at parse (E_EXT_PAYLOAD -
+    // the curated-extension semantic class). The per-texture GPU-matrix
+    // path is the documented re-entry ticket.
+    assert gtt_rj_case(GTT_STX_COL_GLB, GLTF_E_EXT_PAYLOAD, "stx_uv1_collision")
+}
+
+test "gltf: slot tex_coord!=1 transform inert - uv lanes byte-neutral" {
+    // The INERT face: an OCC slot WITHOUT texCoord (tc==0) carrying a
+    // NON-IDENTITY transform {offset [0.5,0.5]} - the bake rule keys on the
+    // slot's tex_coord, so uv0 AND uv1 stay RAW (baking onto uv0 would
+    // collide with the base lane's stream; the slot samples uv0 anyway).
+    let imp = gltf_import(GTT_STX_INERT_GLB)
+    assert imp.ok
+    assert gt_count_kind(imp.reports, GLTF_R_SLOT_OCC_STORED) == 1u64
+    let so = imp.mat_slots[2u64]
+    assert so.tex_coord == 0u64
+    assert so.tex >= 0i64
+    let r = imp.meshes[0]
+    let i = 0u64
+    while i < 4u64 {
+        let vt = r.mesh.verts[i]
+        // uv1 raw (authored constant - the transform did NOT touch it).
+        assert vt.uv1_u == GTT_STX_RAW_UV1[i * 2u64]
+        assert vt.uv1_v == GTT_STX_RAW_UV1[i * 2u64 + 1u64]
+        assert vt.uv1_on
+        // uv0 raw too.
+        assert vt.u == GTT_QUAD_UV[i * 2u64]
+        assert vt.v == GTT_QUAD_UV[i * 2u64 + 1u64]
+        i = i + 1u64
+    }
+}
+
+test "gltf: slot transform on tex_coord==0 accepts inert (SRJ9 flip witness)" {
+    // The flipped battery case (part 18 pin-flip accounting, counted): the
+    // MR slot (tex_coord==0) carrying KHR_texture_transform {texCoord: 1}
+    // NOW IMPORTS - the refusal premise ("the mesh lane carries TEXCOORD_0
+    // only; the bake mechanism cannot run on a slot") was retired by R139.
+    // The slot-site parser validates the transform's texCoord against the
+    // LANE CEILING (1; >= 2 still refuses - pinned by the STX_RJ2/RJ5
+    // witnesses above), and the transform is INERT by the bake rule (the
+    // slot samples uv0; uv0 belongs to the base lane). Same asset as the
+    // former battery case SRJ9 - the accept face.
+    let imp = gltf_import(GTT_SRJ9_BYTES)
+    assert imp.ok
+    assert imp.err == GLTF_OK
+    // Slot table stores (MR tex resolved; tex_coord 0 verbatim).
+    assert imp.mat_slots.len() == 4u64
+    assert imp.mat_slots[0].kind == GLTF_SLOT_MR
+    assert imp.mat_slots[0].tex >= 0i64
+    assert imp.mat_slots[0].tex_coord == 0u64
+    // uv lanes RAW: the slot_scene asset has NO TEXCOORD_1 attribute -> uv1
+    // stays absent-flagged; uv0 stays the authored quad stream.
+    let r = imp.meshes[0]
+    let i = 0u64
+    while i < r.mesh.vert_n {
+        let vt = r.mesh.verts[i]
+        assert !vt.uv1_on
+        assert vt.uv1_u == 0.0f32
+        assert vt.uv1_v == 0.0f32
+        assert vt.u == GTT_QUAD_UV[i * 2u64]
+        assert vt.v == GTT_QUAD_UV[i * 2u64 + 1u64]
+        i = i + 1u64
+    }
+    // Reports: the slot_scene shape (aggregate + four SLOT_STORED).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+    assert gt_count_kind(imp.reports, GLTF_R_SLOT_MR_STORED) == 1u64
+    assert gt_count_kind(imp.reports, GLTF_R_SLOT_NRM_STORED) == 1u64
+    assert gt_count_kind(imp.reports, GLTF_R_SLOT_OCC_STORED) == 1u64
+    assert gt_count_kind(imp.reports, GLTF_R_SLOT_EMI_STORED) == 1u64
+}
+
+test "gltf: slot transform determinism - double import element-wise identical" {
+    // Same input -> identical output bytes, the baked uv1 fields included
+    // (the determinism guarantee extends to the slot bake; the trig
+    // precondition makes the rotation path reproducible bit-for-bit too -
+    // the DYN asset's dyadic tree exercises the additive/multiplicative
+    // paths, the ROT oracle pins the trig bits).
+    let a = gltf_import(GTT_STX_DYN_GLB)
+    let b = gltf_import(GTT_STX_DYN_GLB)
+    assert a.ok && b.ok
+    assert a.meshes.len() == b.meshes.len()
+    let i = 0u64
+    while i < a.meshes.len() {
+        assert a.meshes[i].mesh.vert_n == b.meshes[i].mesh.vert_n
+        let j = 0u64
+        while j < a.meshes[i].mesh.vert_n {
+            let va = a.meshes[i].mesh.verts[j]
+            let vb = b.meshes[i].mesh.verts[j]
+            assert va.uv1_u == vb.uv1_u
+            assert va.uv1_v == vb.uv1_v
+            assert va.uv1_on == vb.uv1_on
+            assert va.u == vb.u
+            assert va.v == vb.v
+            assert va.pos.x == vb.pos.x
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    assert a.reports.len() == b.reports.len()
+    let ri = 0u64
+    while ri < a.reports.len() {
+        assert a.reports[ri].kind == b.reports[ri].kind
+        assert a.reports[ri].index == b.reports[ri].index
+        ri = ri + 1u64
+    }
+    // The ROT asset double-imports identically too (trig reproducibility).
+    let ra = gltf_import(GTT_STX_ROT_GLB)
+    let rb = gltf_import(GTT_STX_ROT_GLB)
+    assert ra.ok && rb.ok
+    let ki = 0u64
+    while ki < 4u64 {
+        assert ra.meshes[0].mesh.verts[ki].uv1_u == rb.meshes[0].mesh.verts[ki].uv1_u
+        assert ra.meshes[0].mesh.verts[ki].uv1_v == rb.meshes[0].mesh.verts[ki].uv1_v
+        ki = ki + 1u64
+    }
 }

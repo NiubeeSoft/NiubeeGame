@@ -3118,13 +3118,22 @@ test "rigid: hinge allows exact free spin about its axis and suppresses off-axis
     assert max_ae2 < RBT_TOL_JOINT_LEN
 }
 
-test "rigid: hanging chain holds stretch containment dynamically and never sleeps without contact" {
+test "rigid: R22 hanging chain settles to unit sleep and freezes (joint lane)" {
     // World anchor + 3 boxes in a column (center-anchored distance joints,
     // rest 1.0, g=20). Pins: total stretch contained (measured 0.0109 over
     // 3 joints - slop + per-link compliance), the bottom box hangs at the
-    // expected height band, and the documented sleep semantics: a purely
-    // jointed body NEVER sleeps (the sleep gate stays contact-gated - joints
-    // do not mark had_contact).
+    // expected height band, AND the R22 JOINT LANE sleep semantics: a purely
+    // jointed island (no contacts) now falls asleep once its joint-constrained
+    // motion settles. PIN-CONFLICT ACCOUNTING (R22): the pre-R22 form of this
+    // test pinned "a purely jointed body NEVER sleeps (the sleep gate stays
+    // contact-gated)" - that policy is SUPERSEDED here. The MEASURED
+    // characterization that justified the change: the chain converges to
+    // EXACTLY zero velocity (max L1 < 1e-6) with rock-stable positions and
+    // constant stretch within ~5 ticks, so the contact gate - not any residual
+    // jitter - was the only thing keeping it awake. The physical measurements
+    // (stretch containment, height band) are UNCHANGED by the sleep transition
+    // (the frozen state holds the equilibrium); only the sleep assertion flips,
+    // extended with a unit-sleep + frozen-invariant witness.
     let w = rigid_world_new()
     let anchor = v3(0.0f32, 10.0f32, 0.0f32)
     let g = 20.0f32
@@ -3137,6 +3146,7 @@ test "rigid: hanging chain holds stretch containment dynamically and never sleep
     let dt = 1.0f32 / 60.0f32
     let gv = v3(0.0f32, -g, 0.0f32)
     let max_stretch = 0.0f32
+    let settled_at = 0u64
     let t = 0u64
     while t < 300u64 {
         rigid_step(mut w, dt, gv)
@@ -3148,6 +3158,10 @@ test "rigid: hanging chain holds stretch containment dynamically and never sleep
             ji = ji + 1u64
         }
         if st > max_stretch { max_stretch = st }
+        if settled_at == 0u64 {
+            let all_s = w.bodies[0].sleeping && w.bodies[1].sleeping && w.bodies[2].sleeping
+            if all_s { settled_at = t + 1u64 }
+        }
         t = t + 1u64
     }
     // Stretch contained (measured 0.0109; margin documented above).
@@ -3158,10 +3172,160 @@ test "rigid: hanging chain holds stretch containment dynamically and never sleep
     let bottom_y = w.bodies[2].pos.y
     assert bottom_y > 6.9f32
     assert bottom_y < 7.05f32
-    // Sleep semantics: no contacts in this world => nobody ever sleeps.
-    assert !w.bodies[0].sleeping
-    assert !w.bodies[1].sleeping
-    assert !w.bodies[2].sleeping
+    // R22 JOINT LANE: the purely-jointed island SLEEPS - unit sleep (all three
+    // members on ONE tick via the wait-for-all island gate) within budget.
+    // MEASURED settle tick 8 (the chain is quiet from spawn; the 8-tick
+    // hysteresis matures and the gate passes together). The band keeps margin
+    // for the spawned-at-equilibrium regime; a non-equilibrium spawn settles
+    // later (the loaded-chain witness below covers the kicked regime).
+    assert settled_at > 0u64
+    assert settled_at <= 20u64
+    // Frozen: 30 further ticks change NOTHING (all asleep, joints idle, no wake
+    // source) - element-wise body-lane comparison (the tick lane advances by
+    // design across the freeze window).
+    let snap = rigid_snapshot(w)
+    let q = 0u64
+    while q < 30u64 {
+        rigid_step(mut w, dt, gv)
+        q = q + 1u64
+    }
+    let fi = 0u64
+    while fi < w.bodies.len() {
+        assert rbt_body_frozen(w.bodies[fi], snap.bodies[fi])
+        fi = fi + 1u64
+    }
+}
+
+/// R22 joint-lane witness builder: a single box hung from a FIXED WORLD anchor
+/// by a center distance joint (a pendulum bob on a rod), spawned at rest
+/// directly below the anchor (the equilibrium). No ground, no contacts - the
+/// ONLY sleep path for this body is the R22 joint lane. Called once per twin
+/// (independent constructions).
+fn rbt_bob_world() -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 0u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut w, 0u64, v3(0.0f32, 10.0f32, 0.0f32), 2.0f32)
+    return w
+}
+
+test "rigid: R22 joint lane - purely-jointed bob sleeps, freezes, wakes on impulse, twin-deterministic" {
+    // The joint-lane analog of the contact-lane sleep/wake contract
+    // ("settled body sleeps, freezes, and wakes on impulse or contact"). A
+    // contact-less jointed bob: the pre-R22 contact gate kept it awake forever
+    // despite converging to EXACTLY zero velocity (MEASURED max L1 < 1e-6).
+    // Pins: sleep engagement within budget, a bit-stable freeze, wake-on-impulse
+    // from a real sleeper (velocity delivered exactly), constraint containment
+    // against the now-swinging bob, and twin determinism EVERY step through the
+    // sleep transition AND the wake (the qlane masks are deterministic).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let wa = rbt_bob_world()
+    let wb = rbt_bob_world()
+    // Sleep engagement + per-step twin determinism (LOCKSTEP - both twins run
+    // the identical sequence below so the determinism check spans the sleep
+    // transition, the freeze, AND the wake without desynchronizing).
+    let slept_at = 0u64
+    let t = 0u64
+    while t < 300u64 && slept_at == 0u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        if wa.bodies[0].sleeping { slept_at = t + 1u64 }
+        t = t + 1u64
+    }
+    assert slept_at > 0u64
+    // MEASURED: the equilibrium-spawned bob sleeps at tick 9 (quiet from spawn;
+    // the 8-tick hysteresis matures). Band keeps margin.
+    assert slept_at <= 20u64
+    // Freeze: 50 further ticks (both twins) leave the position untouched
+    // (sleeping skips integration; the world-anchored joint is a no-op for a
+    // lone sleeper) and keep the twins identical.
+    let p0 = wa.bodies[0].pos
+    let f = 0u64
+    while f < 50u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        f = f + 1u64
+    }
+    assert wa.bodies[0].pos.x == p0.x && wa.bodies[0].pos.y == p0.y && wa.bodies[0].pos.z == p0.z
+    assert wa.bodies[0].sleeping
+    // Wake-on-impulse from a real sleeper (BOTH twins): the impulse delivers
+    // EXACTLY its delta-v (mass 1 => inv_mass 1) and clears the sleep flag.
+    assert rigid_apply_impulse(mut wa, 0u64, v3(0.0f32, 3.0f32, 0.0f32))
+    assert rigid_apply_impulse(mut wb, 0u64, v3(0.0f32, 3.0f32, 0.0f32))
+    assert !wa.bodies[0].sleeping
+    assert wa.bodies[0].lin_vel.y == 3.0f32
+    // Continue both twins 120 ticks: constraint containment on wa (the distance
+    // rod holds the swinging bob; no stretch explosion) AND per-step twin
+    // determinism through the wake. MEASURED worst stretch stays far under the
+    // bound over the window.
+    let max_err = 0.0f32
+    let r = 0u64
+    while r < 120u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        let e = rbt_joint_err(wa, 0u64)
+        if e > max_err { max_err = e }
+        r = r + 1u64
+    }
+    assert max_err < 0.05f32
+}
+
+test "rigid: R22 joint lane - a swinging jointed body never sleeps prematurely (hysteresis)" {
+    // The safety face of the joint lane: a jointed body in MOTION must NOT fall
+    // asleep. A box pendulum on a world hinge, released from an x-offset, swings
+    // through its extremes (instantaneous velocity ~ 0 there) - the 8-tick
+    // hysteresis plus the speed floor must keep it awake for the whole swing.
+    // Non-vacuity: the swing genuinely exceeds the sleep floor (max speed
+    // tracked). MEASURED: no sleep over 400 ticks (~3 swing periods).
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(2.0f32, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let max_speed = 0.0f32
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut w, dt, g)
+        let sp = v3_len(w.bodies[0].lin_vel)
+        if sp > max_speed { max_speed = sp }
+        assert !w.bodies[0].sleeping
+        assert w.bodies[0].sleep_ticks < RIGID_SLEEP_TICKS
+        t = t + 1u64
+    }
+    // Non-vacuity: the pendulum genuinely moved (well above the sleep floor).
+    assert max_speed > RIGID_LIN_SLEEP
+}
+
+test "rigid: R22 joint lane - an active motor excludes its body from sleep (drive semantics)" {
+    // The motor-exclusion face: a hinge with an ACTIVE motor (motor_force > 0)
+    // is a DRIVE - exactly like kinematic - so its body is excluded from the
+    // joint lane (the mmask). A hold motor (target speed 0, positive force)
+    // with a contact-less jointed body: the body stays AWAKE every step (it
+    // never qualifies via the joint lane) AND holds its position (no drift).
+    // Without the exclusion the body would mature the joint-lane timer, sleep,
+    // and be re-woken by the B13 motor wake every step - the churn this pins
+    // away. MEASURED: !sleeping for 300 ticks, position drift exactly 0.
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 0u64, v3(1.0f32, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 0u64, v3(0.0f32, 5.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    assert rigid_set_hinge_motor(mut w, 0u64, 0.0f32, 50.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let p0 = w.bodies[0].pos
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, dt, g)
+        assert !w.bodies[0].sleeping
+        t = t + 1u64
+    }
+    // Position held exactly (the motor + hinge freeze the body against gravity).
+    let dx = std.f32.abs(w.bodies[0].pos.x - p0.x)
+    let dy = std.f32.abs(w.bodies[0].pos.y - p0.y)
+    let dz = std.f32.abs(w.bodies[0].pos.z - p0.z)
+    assert dx < 1.0e-3f32 && dy < 1.0e-3f32 && dz < 1.0e-3f32
 }
 
 test "rigid: loaded ground chain settles to frozen sleep with sub-slop stretch" {
