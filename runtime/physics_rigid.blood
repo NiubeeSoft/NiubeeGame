@@ -1101,6 +1101,14 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     // through the velocity phase, so one bias per substep is exact for the
     // whole GS loop). No-op for joint-less and spring-less worlds.
     rb_spring_bias_pass(mut w, dt)
+    // R30 CHAIN DIRECT-SOLVE SCRATCH (the per-substep skip map): one entry
+    // per body, filled by rb_chain_direct_solve at the phase-2a head each
+    // pass (1 = this body's radial rows took the exact tridiagonal solve;
+    // the per-body block descent skips them). Pure scratch - never persisted,
+    // never snapshotted (the R149 observability discipline: the lane adds no
+    // world state); joint-free worlds pay one filled-Vec allocation per
+    // substep, the same class as the R29 watch_lv scratch.
+    let chain_skip = Vec.filled<u64>(w.bodies.len(), 0u64)
     // B15 phase-split velocity iterations (fixed ceiling, fixed order) with
     // the deterministic early exit preserved: a full pass that applies no
     // impulse at all means every constraint is satisfied/separating, so
@@ -1187,7 +1195,14 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
         // MERGE: jointed bodies ENTER the block system and their DISTANCE-joint
         // radial rows join the same coupled assembly (the two-lane economics
         // removed - see the merge banner).
-        if rb_block_normal_sweep(mut w, mut contacts) { applied = true }
+        // R30 PHASE-2A HEAD: the pure-chain direct tridiagonal solve runs
+        // FIRST (gated; fail-closed) and marks its solved components in
+        // chain_skip - the block descent below skips those bodies (the lanes
+        // stay disjoint). After the first exact solve the later passes find
+        // sub-deadband residues and the existing no-op exit collects them
+        // (the R149 PART 2(d) lever: O(depth)-sweep diffusion -> O(1)).
+        if rb_chain_direct_solve(mut w, contacts, mut chain_skip) { applied = true }
+        if rb_block_normal_sweep(mut w, mut contacts, chain_skip) { applied = true }
         // Phase 2b REMOVED (R133): the legacy sequential lane for jointed-
         // endpoint contacts is gone - those contacts now take the block sweep
         // (phase 2a) exactly like joint-free ones. The B15 alternation
@@ -1220,7 +1235,7 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
         // system is converged (joint-free settled scenes stay bit-identical -
         // MEASURED: box_tower_warm/warm-tower/drawbridge witnesses unchanged).
         if friction_applied {
-            if rb_block_normal_sweep(mut w, mut contacts) { applied = true }
+            if rb_block_normal_sweep(mut w, mut contacts, chain_skip) { applied = true }
         }
         // Phase 4: joints (insertion order). R133/R134/R135 routing (ONE
         // predicate, rb_joint_route): the MERGED rows - box/capsule-bodied
@@ -2820,6 +2835,558 @@ fn rb_chol_solve(kmat: Vec<f32>, m: u64, rhs: Vec<f32>, mut lam: Vec<f32>) -> bo
     return ok
 }
 
+// ============================================================================
+// ARC B DEEPENING - STAGE R30: THE JOINT-LANE TRIDIAGONAL DIRECT SOLVER (the
+// physics gap-list #1 post-R149, PROMOTED on the R29 profile's quantified
+// prize). The R149 assessment measured the deep-chain transient's binding
+// mechanism: the velocity loop's sequential convergence runs genuine geometric
+// decay at ~0.96/pass (one hop per sweep - the coupled chain's constraint
+// information diffuses one link per pass), truncating at the 80-iteration
+// ceiling with the tail carrying the state's precision (MEASURED plateau
+// 1.47e-4 .. 6.98e-4 m/s on the d14 kick chain; 0.947/pass on the probe's
+// budget-scaling face). This stage lands the lever R149 PART 2(d) recorded:
+// a DIRECT SOLVE of the coupled chain's constraint rows, collapsing the
+// O(depth)-sweep diffusion to O(1) and letting the EXISTING no-op exit collect
+// the surplus (the early-exit economics question moots itself - the loop
+// converges inside any sane budget).
+//
+// PART 1 - THE COUPLING-STRUCTURE CHARACTERIZATION (measured, throwaway probe
+//   package deleted before landing; every figure reproducible from the pinned
+//   witnesses):
+//   (a) TRIDIAGONALITY: the chain's radial-row constraint system IS exactly
+//       tridiagonal. Each distance-joint row couples exactly two bodies
+//       (adjacent links); in a PATH-shaped chain component, rows couple only
+//       to their insertion-order neighbours (shared endpoint), so the global
+//       K = J M^-1 J^T carries zero entries beyond the first off-diagonal.
+//       MEASURED: off-band violation count EXACTLY 0 at depths 8/14/20/28
+//       (dense assembly from live state; the landing additionally VERIFIES
+//       the off-band zeros at assembly time and fail-closes on any hit -
+//       belt-and-braces against a structure this analysis did not anticipate,
+//       e.g. a ring component whose closing row would land border entries).
+//   (b) ONE-SHOT COLLAPSE: a single Thomas solve of K lam = rhs lands every
+//       row's constraint rate on its target in ONE pass (positions are
+//       constant through the velocity phase - K is frozen, the system is
+//       linear). MEASURED post-solve residuals (the Tikhonov floor): 32 micro
+//       at d14 mid-transient, 887 micro at d14 on the worst-case post-gravity-
+//       kick state at the 1e-4 block-lane regularization; the sequential GS
+//       comparison needs 60-307 sweeps to reach the same 1e-3 scale (the
+//       ~0.95/pass diffusion, matching R149). The large ROW impulse the solve
+//       delivers (MEASURED 4.66 at d14) is PHYSICAL, not amplification: the
+//       anchor row absorbs the whole chain's momentum (the discrete-Laplacian
+//       recurrence forces lam linear in the row index, lam_0 = n * g*dt); the
+//       per-BODY velocity deltas stay at the physical O(g*dt) scale.
+//   (c) THE POSITION LANE IS NOT THE BOUNDING TAIL (the assessment's honest
+//       negative face): with R144's RIGID_JOINT_POS_BETA_BOX=1.0 the joint
+//       POSITION lane already converges into the slop deadband in <= 10 passes
+//       at ANY budget (MEASURED: end-of-step total stretch FLAT at 6 milli
+//       across jpos_budget {1,2,4,8,16,32,52} on the kicked d14). A position-
+//       lane direct solve is therefore an economic no-op at shipped depths -
+//       REJECTED on measurement, recorded as the successor candidate with the
+//       probe's numbers as its starting point (the tridiagonal structure
+//       characterizes identically there: same chain, same JJ^T shape).
+//   (d) THE VELOCITY LANE CARRIES THE PRIZE (MEASURED truncation profile,
+//       one kicked d14 step at forced budgets): rate residual 111.2 milli ->
+//       78.2 -> 54.9 -> 39.8 -> 28.8 -> 15.2 -> 2.2 milli at budgets
+//       {1,2,4,8,16,32,80} - the 0.947/pass geometric decay R149 named.
+//
+// PART 2 - THE SCHEME (chosen against the candidates on the measurements):
+//   (a) THOMAS (tridiagonal) direct solve - LANDED: the structure is exactly
+//       tridiagonal (PART 1a), the solve is O(m) with a 1e-12 pivot guard
+//       mirroring rb_chol_solve's fail-closed contract, and the assembly
+//       reuses the R133-R135 block machinery's row/K/rhs/application shapes
+//       VERBATIM (cls-1 rows: same gradient extraction, same endpoint-sign
+//       K assembly, same accumulator + deadband application - the fixed-point
+//       UNCHANGED criterion holds by construction: the direct solve targets
+//       the SAME system the block descent iterates, landing its exact solution
+//       instead of its geometric approximation).
+//   (b) BANDED LDL^T/Cholesky (the rb_chol_solve template extended globally) -
+//       REJECTED as unnecessary: the band width is 1 (tridiagonal), so the
+//       general factorization buys nothing over Thomas at this structure; the
+//       block solver keeps Cholesky for the wider per-body blocks.
+//   (c) HYBRID direct-core + GS-rest - the LANDED shape IS the hybrid: the
+//       gated chain components take the direct lane; everything else (contacts,
+//       hinges, sphere-bodied joints, mixed islands) keeps the proven block
+//       sweep + phase-4 lanes BIT-IDENTICALLY (the skip map makes the two
+//       lanes disjoint - no double-solve, no dropped row).
+//   (d) PER-PASS RE-SOLVE of the Tikhonov residue - REJECTED ON MEASUREMENT:
+//       re-solving the eps-floor residual inverts the regularization along the
+//       chain's low-eigenvalue string modes (MEASURED pass-2 deltas up to
+//       298 milli at d28 riding the near-null mode - the contact-manifold
+//       null-direction pathology in bilateral clothing). The landed shape
+//       solves ONCE per pass and lets the deadband + no-op exit collect the
+//       sub-deadband surplus; the residue is never re-amplified.
+//
+// PART 3 - THE GATE (conservative by construction - the prize classes qualify,
+//   everything else stays verbatim):
+//   A component takes the direct lane ONLY when ALL hold:
+//   - it is a union-find component of BODY-BODY BLOCK_LIN distance joints
+//     (the R133 route predicate - sphere-bodied joints NEVER merge, the
+//     frozen-sphere mandate holds structurally: they stay phase-4);
+//   - ACYCLIC (the union flags a cycle; a ring's closing row would land
+//     border entries the Thomas bands ignore) AND path-shaped (every member
+//     carries <= 2 rows) AND off-band-verified at assembly (fail-closed);
+//   - >= RB_CHAIN_MIN_MEMBERS (3) members - the shallow class (1-2 body
+//     chains) converges exactly under the per-body block solve already and
+//     its pinned witnesses stay untouched;
+//   - every member AWAKE, non-kinematic, inv_mass > 0;
+//   - WORLD-ANCHORED (>= 1 world-anchor row): the free-floating chain's K
+//     carries the uniform-translation null mode (singular); the anchored
+//     chain's K is positive-definite (measured lowest eigenvalue ~ (pi/n)^2,
+//     condition number ~1e3 at the depth cap - trivial for f32 Thomas);
+//   - ISOLATED: no contact of ANY kind touches a member (a phase-1/2a contact
+//     impulse would re-violate the solved rows with no re-convergence left -
+//     the skip map owns the members), and no joint OUTSIDE the component's
+//     row set touches a member (a hinge/sphere-joint row would be dropped by
+//     the skip);
+//   - no degenerate row direction (dist <= RB_JOINT_DIST_EPS disqualifies the
+//     component - the block lane drops such rows silently; the direct lane
+//     refuses the whole component rather than solve a reduced system).
+//   Any gate miss or solve failure: fail-closed SKIP (chain_skip stays clear,
+//   the block sweep handles the bodies verbatim - the pre-R30 path).
+//
+// PART 4 - THE REGULARIZATION DEVIATION (documented, measured): the chain lane
+//   uses RB_CHAIN_REG_REL = 1e-4 / 100 = 1e-6 relative, NOT the block lane's
+//   1e-4. Ground: the block lane's Tikhonov term guards the CONTACT manifolds'
+//   intrinsic rank deficiency (near-coincident points - the R135 record); the
+//   chain's K has NO such class (tree-structured rows, PD when anchored -
+//   PART 3). The tighter term shrinks the post-solve residue floor ~100x
+//   (MEASURED: 9-19 micro at d14/d28 vs the 147-698 micro GS tail it replaces
+//   - a PRECISION WIN, not just an economic one) while the pivot guard (1e-12)
+//   and the off-band verification keep the fail-closed contract. The floating-
+//   chain singularity is excluded by the anchor gate, NOT by the eps term.
+//
+// PART 5 - THE ECONOMICS (measured post-landing, the pinned witnesses carry
+//   the figures): the d14 kick chain's velocity lane collapses from 80-pass
+//   capped transients (478/500 ticks, vel_total 38262) to the one-shot +
+//   no-op-exit regime; the R29 viability-boundary pin (min corr > 1e-4) FIRES
+//   by design - the tail collapsed toward the deadband, the EXPECTED outcome
+//   R149 PART 5 predicted ("a convergence-rate improvement that pushes the
+//   plateau floor toward the deadband ... forcing the re-evaluation"). The
+//   warm_econ baseline shifts consciously (the re-base discipline); the
+//   observer lane's recording semantics are UNTOUCHED (the plateau is now
+//   simply gone - the final pass applies nothing).
+//
+// NEUTRALITY FACES (the regression discipline): sphere CONTACT kinds 0/1/2
+//   byte-identical (the direct lane gathers only BLOCK_LIN distance rows -
+//   sphere kinds never enter); sphere-bodied joints byte-identical (phase-4
+//   routing unchanged); joint-free / contact-mixed / hinge / ground-chain
+//   scenes byte-identical (the gate misses them - the block sweep runs
+//   verbatim); settled states hold (the fixed point is the SAME system's
+//   exact solution); determinism twins bit-identical (fixed-order loops, no
+//   hash dependence); wasip1 byte-identical (pure computation).
+// ============================================================================
+
+/// R30 chain-lane Tikhonov term (relative to the K trace mean - the block
+/// lane's FORM, 100x tighter; the PART 4 grounds: the chain's K has no
+/// rank-deficient manifold class, the anchor gate excludes the translation
+/// null mode, and the measured residue floor improves ~100x over the block
+/// lane's 1e-4 at identical pivot-guard contracts).
+const RB_CHAIN_REG_REL: f32 = 1.0e-6f32
+
+/// R30 minimum member count for the direct lane: the shallow class (1-2 body
+/// chains) converges EXACTLY under the per-body block solve (its blocks are
+/// the whole system) and its pinned witnesses stay bit-identical; the prize
+/// class is the deep chain (depth >= 3).
+const RB_CHAIN_MIN_MEMBERS: u64 = 3u64
+
+/// Thomas solve of the tridiagonal system carried in the dense bands (the
+/// sub-diagonal a, diagonal b INCLUDING the caller's regularization, and the
+/// super-diagonal c): forward elimination + back substitution, deterministic
+/// fixed-order loops. FAIL-CLOSED: a pivot <= 1e-12 returns false WITHOUT
+/// touching x (the rb_chol_solve guard's twin - the caller skips the
+/// component, the block sweep handles the bodies verbatim).
+fn rb_chain_thomas(a: Vec<f32>, b: Vec<f32>, c: Vec<f32>, m: u64, rhs: Vec<f32>, mut x: Vec<f32>) -> bool {
+    if m == 0u64 { return false }
+    if b[0] <= 1.0e-12f32 { return false }
+    let cp = Vec.filled<f32>(m, 0.0f32)
+    let y = Vec.filled<f32>(m, 0.0f32)
+    cp[0] = c[0] / b[0]
+    y[0] = rhs[0] / b[0]
+    let i = 1u64
+    let done = false
+    while (i < m) && !done {
+        let mm = b[i] - a[i] * cp[i - 1u64]
+        if std.f32.abs(mm) <= 1.0e-12f32 {
+            done = true
+        } else {
+            if i + 1u64 < m { cp[i] = c[i] / mm }
+            y[i] = (rhs[i] - a[i] * y[i - 1u64]) / mm
+        }
+        i = i + 1u64
+    }
+    if done { return false }
+    x[m - 1u64] = y[m - 1u64]
+    let ii = m
+    while ii > 1u64 {
+        ii = ii - 1u64
+        x[ii - 1u64] = y[ii - 1u64] - cp[ii - 1u64] * x[ii]
+    }
+    return true
+}
+
+/// R30 ONE direct-solve attempt over this step's pure-chain components (the
+/// phase-2a head; called EVERY pass - the detection is O(n + joints +
+/// contacts) and the solve O(m) Thomas, cheaper than one body's block gather;
+/// after the first exact solve the later passes find sub-deadband residues
+/// and the no-op exit collects them). Fills chain_skip[body] = 1 for every
+/// member of every SOLVED component (the per-body block descent skips them -
+/// the two lanes stay disjoint: no double-solve, no dropped row). Returns
+/// true iff any row's delta passed the application deadband (the early-exit
+/// contract's input, the block sweep's return shape mirrored).
+/// Deterministic: components in min-member ascending order, rows in joint
+/// insertion order, applications in row order. Fail-closed at every gate
+/// miss / degenerate pivot / off-band hit: the component is skipped wholesale
+/// (chain_skip stays clear for its members - the pre-R30 block path handles
+/// them verbatim).
+fn rb_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut chain_skip: Vec<u64>) -> bool {
+    let applied = false
+    let nj = w.joints.len()
+    if nj < 2u64 { return applied }
+    let n = w.bodies.len()
+    // --- Detection: union-find over the BODY-BODY BLOCK_LIN distance joints
+    // (the R133 route predicate - sphere-bodied joints never merge). Cycle-
+    // flagging union (a ring disqualifies its component: the closing row's
+    // border entries the Thomas bands ignore). Union-by-min mirrors the
+    // island identity convention.
+    let parent = Vec.filled<u64>(n, 0u64)
+    let pi = 0u64
+    while pi < n {
+        parent[pi] = pi
+        pi = pi + 1u64
+    }
+    let cyclic = Vec.filled<u64>(n, 0u64)
+    let ji = 0u64
+    while ji < nj {
+        let j = w.joints[ji]
+        if (j.kind == RB_JOINT_DISTANCE) && ((rb_joint_route(w, ji) & RB_ROUTE_BLOCK_LIN) != 0u64) && (j.b != RIGID_JOINT_WORLD) {
+            let ra = rb_island_find(mut parent, j.a)
+            let rb2 = rb_island_find(mut parent, j.b)
+            if ra == rb2 {
+                cyclic[ra] = 1u64
+            } else {
+                let cy = cyclic[ra]
+                let cy2 = cyclic[rb2]
+                let cy_merge = if (cy > 0u64) || (cy2 > 0u64) { 1u64 } else { 0u64 }
+                if ra < rb2 {
+                    parent[rb2] = ra
+                    cyclic[ra] = cy_merge
+                } else {
+                    parent[ra] = rb2
+                    cyclic[rb2] = cy_merge
+                }
+            }
+        }
+        ji = ji + 1u64
+    }
+    // --- Component bucketing (counting sort by root - O(n), deterministic).
+    let root_of = Vec.filled<u64>(n, 0u64)
+    let ri = 0u64
+    while ri < n {
+        root_of[ri] = rb_island_find(mut parent, ri)
+        ri = ri + 1u64
+    }
+    let counts = Vec.filled<u64>(n, 0u64)
+    let ci = 0u64
+    while ci < n {
+        counts[root_of[ci]] = counts[root_of[ci]] + 1u64
+        ci = ci + 1u64
+    }
+    let offs = Vec.filled<u64>(n, 0u64)
+    let running = 0u64
+    let oi = 0u64
+    while oi < n {
+        offs[oi] = running
+        running = running + counts[oi]
+        oi = oi + 1u64
+    }
+    let members = Vec.filled<u64>(running, 0u64)
+    let fill = Vec.filled<u64>(n, 0u64)
+    let mi = 0u64
+    while mi < n {
+        let r = root_of[mi]
+        members[offs[r] + fill[r]] = mi
+        fill[r] = fill[r] + 1u64
+        mi = mi + 1u64
+    }
+    // --- Per-component processing (root ascending).
+    let in_comp = Vec.filled<u64>(n, 0u64)
+    let is_row = Vec.filled<u64>(nj, 0u64)
+    let degree = Vec.filled<u64>(n, 0u64)
+    let r2 = 0u64
+    while r2 < n {
+        if counts[r2] == 0u64 {
+            r2 = r2 + 1u64
+            continue
+        }
+        let lo = offs[r2]
+        let hi = offs[r2] + counts[r2]
+        // Gate: acyclic + member count + member responsiveness.
+        let eligible = (cyclic[r2] == 0u64) && (counts[r2] >= RB_CHAIN_MIN_MEMBERS)
+        let gi = lo
+        while eligible && (gi < hi) {
+            let mb = w.bodies[members[gi]]
+            if mb.sleeping || mb.kinematic || !(mb.inv_mass > 0.0f32) { eligible = false }
+            gi = gi + 1u64
+        }
+        if eligible {
+            // Gather the component's rows (joint insertion order): every
+            // BLOCK_LIN distance joint with a member endpoint. World-anchor
+            // rows of members join too (the frozen-endpoint anchor).
+            let mki = lo
+            while mki < hi {
+                in_comp[members[mki]] = 1u64
+                mki = mki + 1u64
+            }
+            let row_list = Vec.new<u64>()
+            let rji = 0u64
+            while rji < nj {
+                let j = w.joints[rji]
+                if (j.kind == RB_JOINT_DISTANCE) && ((rb_joint_route(w, rji) & RB_ROUTE_BLOCK_LIN) != 0u64) {
+                    let touches = in_comp[j.a] == 1u64
+                    let touches_b = (j.b != RIGID_JOINT_WORLD) && (in_comp[j.b] == 1u64)
+                    if touches || touches_b {
+                        is_row[rji] = 1u64
+                        row_list.push(rji)
+                        degree[j.a] = degree[j.a] + 1u64
+                        if j.b != RIGID_JOINT_WORLD { degree[j.b] = degree[j.b] + 1u64 }
+                    }
+                }
+                rji = rji + 1u64
+            }
+            // Anchor presence (recomputed from the row list - deterministic).
+            let has_anchor = false
+            let rli = 0u64
+            while rli < row_list.len() {
+                if w.joints[row_list[rli]].b == RIGID_JOINT_WORLD { has_anchor = true }
+                rli = rli + 1u64
+            }
+            // Gate: path shape (<= 2 rows per member) + anchored + isolation
+            // (no contact of ANY kind, no joint outside the row set).
+            let shape_ok = has_anchor
+            let di = lo
+            while shape_ok && (di < hi) {
+                if degree[members[di]] > 2u64 { shape_ok = false }
+                di = di + 1u64
+            }
+            let contact_free = true
+            let cti = 0u64
+            while shape_ok && (cti < contacts.len()) {
+                let cc = contacts[cti]
+                if (in_comp[cc.a] == 1u64) || (in_comp[cc.b] == 1u64) { contact_free = false }
+                cti = cti + 1u64
+            }
+            let joint_isolated = true
+            let oji = 0u64
+            while shape_ok && (oji < nj) {
+                if is_row[oji] == 0u64 {
+                    let oj = w.joints[oji]
+                    if (in_comp[oj.a] == 1u64) || ((oj.b != RIGID_JOINT_WORLD) && (in_comp[oj.b] == 1u64)) { joint_isolated = false }
+                }
+                oji = oji + 1u64
+            }
+            let go = shape_ok && contact_free && joint_isolated
+            if go {
+                // --- Assembly: mirror the block sweep's cls-1 machinery
+                // (gradient extraction, endpoint-sign K, relative Tikhonov,
+                // rhs from the current velocities). Dense m x m; the off-band
+                // verification fail-closes on any unexpected structure.
+                let m = row_list.len()
+                let Lg = Vec.new<niubee.runtime.Vec3>()
+                let Ag0 = Vec.new<niubee.runtime.Vec3>()
+                let Ag1 = Vec.new<niubee.runtime.Vec3>()
+                let degenerate = false
+                let gli = 0u64
+                while gli < m {
+                    let j = w.joints[row_list[gli]]
+                    let (pa, pb, r_a, r_b) = rb_joint_anchors(w, j)
+                    let dv = v3_sub(pa, pb)
+                    let dist = v3_len(dv)
+                    if dist <= RB_JOINT_DIST_EPS { degenerate = true }
+                    let nd = v3_scale(dv, 1.0f32 / dist)
+                    Lg.push(nd)
+                    Ag0.push(v3_cross(r_a, nd))
+                    Ag1.push(v3_cross(r_b, nd))
+                    gli = gli + 1u64
+                }
+                if !degenerate {
+                    let K = Vec.filled<f32>(m * m, 0.0f32)
+                    let kj = 0u64
+                    while kj < m {
+                        let kk = 0u64
+                        while kk < m {
+                            let rj = w.joints[row_list[kj]]
+                            let rk = w.joints[row_list[kk]]
+                            let dd = v3_dot(Lg[kj], Lg[kk])
+                            let kjk = 0.0f32
+                            if rj.a == rk.a {
+                                let bx = w.bodies[rj.a]
+                                if !bx.sleeping {
+                                    let ang = v3_dot(Ag0[kj], rb_inv_inertia_apply(bx.orient, bx.inv_inertia, Ag0[kk]))
+                                    kjk = kjk + bx.inv_mass * dd + ang
+                                }
+                            }
+                            if rj.a == rk.b {
+                                if rk.b != RIGID_JOINT_WORLD {
+                                    let bx = w.bodies[rj.a]
+                                    if !bx.sleeping {
+                                        let ang = v3_dot(Ag0[kj], rb_inv_inertia_apply(bx.orient, bx.inv_inertia, Ag1[kk]))
+                                        kjk = kjk - (bx.inv_mass * dd + ang)
+                                    }
+                                }
+                            }
+                            if (rj.b != RIGID_JOINT_WORLD) && (rj.b == rk.a) {
+                                let bx = w.bodies[rj.b]
+                                if !bx.sleeping {
+                                    let ang = v3_dot(Ag1[kj], rb_inv_inertia_apply(bx.orient, bx.inv_inertia, Ag0[kk]))
+                                    kjk = kjk - (bx.inv_mass * dd + ang)
+                                }
+                            }
+                            if (rj.b != RIGID_JOINT_WORLD) && (rj.b == rk.b) {
+                                let bx = w.bodies[rj.b]
+                                if !bx.sleeping {
+                                    let ang = v3_dot(Ag1[kj], rb_inv_inertia_apply(bx.orient, bx.inv_inertia, Ag1[kk]))
+                                    kjk = kjk + bx.inv_mass * dd + ang
+                                }
+                            }
+                            K[kj * m + kk] = kjk
+                            kk = kk + 1u64
+                        }
+                        kj = kj + 1u64
+                    }
+                    // Off-band verification (the PART 1a belt-and-braces):
+                    // any |kj-kk| > 1 entry non-zero = unexpected structure
+                    // (a ring the cycle gate missed, a shared endpoint the
+                    // analysis did not model) -> fail-closed skip.
+                    let offband_ok = true
+                    let vi = 0u64
+                    while offband_ok && (vi < m) {
+                        let vk = 0u64
+                        while offband_ok && (vk < m) {
+                            let span = if vi > vk { vi - vk } else { vk - vi }
+                            if (span > 1u64) && (K[vi * m + vk] != 0.0f32) { offband_ok = false }
+                            vk = vk + 1u64
+                        }
+                        vi = vi + 1u64
+                    }
+                    if offband_ok {
+                        // Relative Tikhonov (RB_CHAIN_REG_REL - the PART 4
+                        // deviation) + the bands + the rhs.
+                        let trace = 0.0f32
+                        let ti = 0u64
+                        while ti < m {
+                            trace = trace + K[ti * m + ti]
+                            ti = ti + 1u64
+                        }
+                        let eps = RB_CHAIN_REG_REL * trace / m.to_f32()
+                        let bb = Vec.filled<f32>(m, 0.0f32)
+                        let aa = Vec.filled<f32>(m, 0.0f32)
+                        let cc = Vec.filled<f32>(m, 0.0f32)
+                        let bi2 = 0u64
+                        while bi2 < m {
+                            bb[bi2] = K[bi2 * m + bi2] + eps
+                            if bi2 > 0u64 { aa[bi2] = K[bi2 * m + (bi2 - 1u64)] }
+                            if bi2 + 1u64 < m { cc[bi2] = K[bi2 * m + (bi2 + 1u64)] }
+                            bi2 = bi2 + 1u64
+                        }
+                        let rhs = Vec.filled<f32>(m, 0.0f32)
+                        let rhi = 0u64
+                        while rhi < m {
+                            let j = w.joints[row_list[rhi]]
+                            let spring_active = (j.spring_k > 0.0f32) || (j.spring_d > 0.0f32)
+                            let tgt = if spring_active { -j.spring_bias } else { 0.0f32 }
+                            let (_, _, ra2, rb2) = rb_joint_anchors(w, j)
+                            let nd = Lg[rhi]
+                            let b0 = w.bodies[j.a]
+                            let v0 = v3_add(b0.lin_vel, v3_cross(b0.ang_vel, ra2))
+                            let vn0 = v3_dot(v0, nd)
+                            if j.b != RIGID_JOINT_WORLD {
+                                let b1 = w.bodies[j.b]
+                                if !b1.sleeping {
+                                    let v1 = v3_add(b1.lin_vel, v3_cross(b1.ang_vel, rb2))
+                                    rhs[rhi] = tgt - (vn0 - v3_dot(v1, nd))
+                                } else {
+                                    rhs[rhi] = tgt - vn0
+                                }
+                            } else {
+                                rhs[rhi] = tgt - vn0
+                            }
+                            rhi = rhi + 1u64
+                        }
+                        let x = Vec.filled<f32>(m, 0.0f32)
+                        if rb_chain_thomas(aa, bb, cc, m, rhs, mut x) {
+                            // --- Application: mirror the block sweep's cls-1
+                            // shape EXACTLY (accumulator joints[jidx].lam[slot]
+                            // += delta under the RB_BLOCK_DELTA_EPS deadband;
+                            // jv = d * delta delivered +im at e0 / -im at e1
+                            // with the inv_inertia lever term; awake-gated).
+                            let app_i = 0u64
+                            while app_i < m {
+                                let jidx = row_list[app_i]
+                                let j = w.joints[jidx]
+                                let lam_old = j.lam[0]
+                                let lam_new = lam_old + x[app_i]
+                                let dlt = lam_new - lam_old
+                                if (dlt != 0.0f32) && (std.f32.abs(dlt) >= RB_BLOCK_DELTA_EPS) {
+                                    let jj = w.joints[jidx]
+                                    jj.lam[0] = lam_new
+                                    w.joints[jidx] = jj
+                                    let nd = Lg[app_i]
+                                    let jv = v3_scale(nd, dlt)
+                                    let b0 = w.bodies[j.a]
+                                    if !b0.sleeping {
+                                        let (_, _, ra2, _) = rb_joint_anchors(w, j)
+                                        let ba = w.bodies[j.a]
+                                        ba.lin_vel = v3_add(ba.lin_vel, v3_scale(jv, ba.inv_mass))
+                                        ba.ang_vel = v3_add(ba.ang_vel, rb_inv_inertia_apply(ba.orient, ba.inv_inertia, v3_cross(ra2, jv)))
+                                        w.bodies[j.a] = ba
+                                    }
+                                    if j.b != RIGID_JOINT_WORLD {
+                                        let b1 = w.bodies[j.b]
+                                        if !b1.sleeping {
+                                            let (_, _, _, rb2) = rb_joint_anchors(w, j)
+                                            let bb2 = w.bodies[j.b]
+                                            bb2.lin_vel = v3_sub(bb2.lin_vel, v3_scale(jv, bb2.inv_mass))
+                                            bb2.ang_vel = v3_sub(bb2.ang_vel, rb_inv_inertia_apply(bb2.orient, bb2.inv_inertia, v3_cross(rb2, jv)))
+                                            w.bodies[j.b] = bb2
+                                        }
+                                    }
+                                    applied = true
+                                }
+                                app_i = app_i + 1u64
+                            }
+                            // Solve succeeded: the component's rows are owned
+                            // by the direct lane for this substep (skip-mark
+                            // regardless of the deadband outcome - a converged
+                            // component's block descent would be a no-op too).
+                            let ski = lo
+                            while ski < hi {
+                                chain_skip[members[ski]] = 1u64
+                                ski = ski + 1u64
+                            }
+                        }
+                    }
+                }
+            }
+            // Clear the per-component scratch marks for the NEXT component.
+            let cli = lo
+            while cli < hi {
+                in_comp[members[cli]] = 0u64
+                cli = cli + 1u64
+            }
+            let clj = 0u64
+            while clj < row_list.len() {
+                is_row[row_list[clj]] = 0u64
+                let jcx = w.joints[row_list[clj]]
+                degree[jcx.a] = degree[jcx.a] - 1u64
+                if jcx.b != RIGID_JOINT_WORLD { degree[jcx.b] = degree[jcx.b] - 1u64 }
+                clj = clj + 1u64
+            }
+        }
+        r2 = r2 + 1u64
+    }
+    return applied
+}
+
 /// ONE block-normal sweep (phase 2 of the GS iteration): per body ascending
 /// index, solve that body's normal rows SIMULTANEOUSLY (the coupled K above).
 /// Deterministic order: bodies ascending, rows in contact-list x point order,
@@ -2828,7 +3395,7 @@ fn rb_chol_solve(kmat: Vec<f32>, m: u64, rhs: Vec<f32>, mut lam: Vec<f32>) -> bo
 /// early-exit contract). Sleeping bodies skip as owners; sleeping/static
 /// endpoints act as frozen obstacles (zero K share, zero velocity read, zero
 /// reaction); a degenerate Cholesky skips that body's block (fail-closed).
-fn rb_block_normal_sweep(mut w: RigidWorld, mut contacts: Vec<RbContact>) -> bool {
+fn rb_block_normal_sweep(mut w: RigidWorld, mut contacts: Vec<RbContact>, chain_skip: Vec<u64>) -> bool {
     let applied = false
     let i = 0u64
     while i < w.bodies.len() {
@@ -2836,8 +3403,13 @@ fn rb_block_normal_sweep(mut w: RigidWorld, mut contacts: Vec<RbContact>) -> boo
         // R133 MERGE: a jointed body ENTERS the block system (the B15 routing
         // gate is removed - with the joint rows gathered INTO the same coupled
         // assembly the block+joint alternation source disappears; see the merge
-        // banner). Sleeping bodies still skip as owners.
-        if !bi.sleeping {
+        // banner). Sleeping bodies still skip as owners. R30: a body the
+        // chain direct-solve owns this substep (chain_skip[i] == 1) skips too
+        // - its radial rows took the EXACT tridiagonal solve at the phase-2a
+        // head, so a per-body block descent on them would re-alternate an
+        // already-converged system (the two lanes stay disjoint by the skip
+        // map: no double-solve, no dropped row).
+        if (chain_skip[i] == 0u64) && !bi.sleeping {
             // Gather this body's normal rows (each dynamic-dynamic contact
             // appears ONCE per owner body - the a-side view when c.a == i,
             // the b-side view when c.b == i; the row carries both endpoints

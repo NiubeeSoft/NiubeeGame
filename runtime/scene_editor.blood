@@ -6604,6 +6604,111 @@ pub fn se_tree_row_at_scrolled(vis: u64, scroll: u64, y: u64) -> i64 {
     return a.to_i64()
 }
 
+// ------------------------------------------------- Tree scrollbar + reveal (part 30) ---
+
+/// Tree-pane scrollbar width (Arc D deepening part 30): the track/thumb
+/// column's pixel width inside the hierarchy pane - the visible position
+/// indicator for the wheel-only row window (the gap list's post-R149 item).
+/// The renderer paints it ONLY when the tree overflows the painted band
+/// (visible rows > SE_TREE_ROWS_CAP, equivalently se_tree_scroll_max > 0):
+/// small trees paint NOTHING (every pre-part-30 frame stays byte-identical -
+/// the additive-witness contract). Pure.
+pub const SE_TREE_SB_W: u64 = 6u64
+
+/// Scrollbar track height (pixels): the painted row band's height
+/// ([SE_TREE_ROWS_Y0, SE_LAYOUT_STATUS_Y)) - exactly SE_TREE_ROWS_CAP *
+/// SE_TREE_ROW_H (540), so the thumb's proportional math stays integer-exact
+/// against whole rows. Pure.
+pub fn se_tree_sb_track_h() -> u64 {
+    return SE_LAYOUT_STATUS_Y - SE_TREE_ROWS_Y0
+}
+
+/// Scrollbar x position: the pane's RIGHT edge minus the 2px margin every
+/// tree band already uses (the hover/selection/edit-field bands end at
+/// tree_x + tree_w - 2), so the track sits flush with the pane chrome. The
+/// caller gates on tree_w >= SE_TREE_SB_W + 2 before painting (a degenerate
+/// narrow pane never underflows). Layout-derived (the se_layout_tx0 family
+/// precedent: resizing the pane moves the bar with it). Pure.
+pub fn se_tree_sb_x(lay: SeLayout) -> u64 {
+    return lay.tree_x + lay.tree_w - 2u64 - SE_TREE_SB_W
+}
+
+/// Scrollbar thumb height (pixels) for `vis` visible rows: proportional to
+/// the visible/capacity ratio (track_h * CAP / vis, floor-divided) with a
+/// 1px fail-safe floor; 0 when the tree fits the band (vis <= CAP - the
+/// renderer's don't-paint signal, mirroring se_tree_scroll_max's 0). The
+/// floor division is deterministic and element-wise pinnable (the R138
+/// lesson: pin the TRUE invariant - thumb_h * vis lands within one row of
+/// track_h * CAP, never an exact float round trip). Pure.
+pub fn se_tree_thumb_h(vis: u64) -> u64 {
+    if vis <= SE_TREE_ROWS_CAP { return 0u64 }
+    let h = se_tree_sb_track_h() * SE_TREE_ROWS_CAP / vis
+    if h < 1u64 { return 1u64 }
+    return h
+}
+
+/// Scrollbar thumb y (pixels) for `vis` visible rows at `scroll`: position
+/// proportional to scroll/max_scroll across the free track span
+/// (track_h - thumb_h), floor-divided - scroll = 0 pins the thumb to the
+/// band top, scroll = smax pins its bottom flush with the status line
+/// (thumb_y + thumb_h == SE_LAYOUT_STATUS_Y exactly at the cap). A stale
+/// offset clamps defensively (the se_tree_scroll_max form). Returns the band
+/// top for smax = 0 (unreachable - the renderer gates on overflow). Pure.
+pub fn se_tree_thumb_y(vis: u64, scroll: u64) -> u64 {
+    let smax = se_tree_scroll_max(vis)
+    if smax == 0u64 { return SE_TREE_ROWS_Y0 }
+    let th = se_tree_thumb_h(vis)
+    let sc = if scroll > smax { smax } else { scroll }
+    return SE_TREE_ROWS_Y0 + (se_tree_sb_track_h() - th) * sc / smax
+}
+
+/// Minimal auto-scroll-to-reveal offset (Arc D deepening part 30): the
+/// smallest scroll in [0, smax] that makes the selected row `sel` (ABSOLUTE
+/// visible-row index) visible - rows ABOVE the window scroll up minimally
+/// (the row lands at the TOP display slot), rows BELOW scroll down
+/// minimally (the row lands at the BOTTOM display slot, CAP - 1), visible
+/// rows keep the current offset (defensively clamped). Fail-safe forms: sel
+/// < 0 (not found / hidden by an ancestor collapse) or vis == 0 return the
+/// clamped input unchanged (nothing to reveal). The selection vanishing
+/// off-window is the gap this closes (arrow-nav / pick setting a selection
+/// outside [scroll, scroll + CAP)); the app calls it after every successful
+/// selection change and mirrors the result into the wheel accumulator (a
+/// revealed offset must not snap back on the next wheel event). Pure.
+pub fn se_tree_reveal(vis: u64, sel: i64, scroll: u64) -> u64 {
+    let smax = se_tree_scroll_max(vis)
+    let soff = if scroll > smax { smax } else { scroll }
+    if vis == 0u64 || sel < 0i64 { return soff }
+    let s = sel.to_u64()
+    if s >= vis { return soff }
+    if s < soff { return s }
+    if s >= soff + SE_TREE_ROWS_CAP {
+        let below = s - SE_TREE_ROWS_CAP + 1u64
+        if below > smax { return smax }
+        return below
+    }
+    return soff
+}
+
+/// Doc-aware auto-scroll-to-reveal (Arc D deepening part 30): resolves the
+/// selected node's ABSOLUTE row in the visible-row list (se_visible_rows -
+/// the SAME list navigation, hover tint and click resolve against) and rides
+/// se_tree_reveal's minimal math. Fail-safe forms return `scroll` UNCHANGED
+/// (no selection / out-of-range node / hidden by an ancestor collapse /
+/// empty forest - nothing to reveal; the renderer's defensive clamp covers
+/// a stale offset until the next wheel event). Pure.
+pub fn se_tree_reveal_of(d: SceneDoc, collapsed: Vec<u64>, sel: u64, scroll: u64) -> u64 {
+    if sel == SE_NO_SEL || sel >= d.nodes.len() { return scroll }
+    let rows = se_visible_rows(d, collapsed)
+    let ri = -1i64
+    let i = 0u64
+    while i < rows.len() {
+        if rows[i].node == sel { ri = i.to_i64(); break }
+        i = i + 1u64
+    }
+    if ri < 0i64 { return scroll }
+    return se_tree_reveal(rows.len(), ri, scroll)
+}
+
 // ------------------------------------------------- Pointer buttons ---
 
 /// Pointer-button vocabulary (Arc D deepening part 26): the button identity

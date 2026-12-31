@@ -141,27 +141,29 @@
 # EVERY damping value - the lane touches no solver arithmetic). A lane revert
 # (undamped 3170 > 500) or a factor revert (94 milli) fires the contract) -
 # PLUS the R28 warm-start economic-baseline witness (warm_econ: the d14 kick
-# chain's COLD-START iteration economics - the scene class the joint warm-start
-# re-entry ticket targets. MEASURED over 500 ticks: velocity-lane total 38262
-# with 478 of 500 ticks capped at the full 80-iteration budget (95.6% - the
-# propagation-rate-limited deep-chain class), joint-position-lane total 22922
-# (the R143 depth-adaptive resolution). The R28 assessment measured a warm-
-# start lambda carry against this class and found ZERO economic payoff (the
-# accumulator is write-only within a step - the R17 falsification holds
-# post-R143/R145/R147). The exact values pin the baseline so any scheme
-# shifting the deep-chain economics fires the contract) -
-# PLUS the R29 velocity-loop early-exit economics witness (velcorr_probe: the
-# d14 kick chain's per-pass correction plateau under the gated observer lane -
-# the gap-list #1 post-R148. MEASURED over the SAME 500-tick schedule as
-# warm_econ: 478 capped ticks whose final-pass max linear corrections span
-# 1.47e-4 .. 6.98e-4 m/s - a geometric-convergence tail ~2 orders ABOVE the
-# RB_BLOCK_DELTA_EPS deadband, so the no-op fixed-point exit never fires mid-
-# transient. The R29 assessment measured residual-gated early exits against
-# this plateau and found them non-viable as a fixed-point-preserving lever:
-# every threshold that fires (eps >= 1e-3) shifts the per-step answer by a
-# systematic ~1e-2 m/s residual, and every non-shifting threshold (eps <= 1e-4)
-# never fires - the 95.6% capped figure is genuine convergence work. The ok
-# band pins capped=478 exactly + the plateau band so a convergence-rate change
+# chain's COLD-START iteration economics, R30 RE-BASED. The R28 baseline
+# pinned the PRE-direct-solve regime: velocity-lane total 38262 with 478 of
+# 500 ticks capped at the full 80-iteration budget (95.6% - the propagation-
+# rate-limited deep-chain class), joint-position-lane total 22922. R30's
+# tridiagonal direct solver collapsed the velocity lane: MEASURED over the
+# SAME 500 ticks - vel_total 1456 (26.3x), capped 0, jpos_total 22482 (the
+# position lane untouched - the shift is the trajectory feeding it). The exact
+# values pin the post-R30 baseline so any scheme shifting the deep-chain
+# economics fires the contract) -
+# PLUS the R30 velocity-loop convergence-collapse witness (velcorr_probe: the
+# d14 kick chain under the gated observer lane - the RE-BASE of the R29
+# early-exit economics probe, the gap-list #1 post-R149 landing). The R29
+# version pinned the PLATEAU: 478 capped ticks whose final-pass corrections
+# spanned 1.47e-4 .. 6.98e-4 m/s (the ~0.96/pass sequential-diffusion tail),
+# with the viability-boundary pin (min corr > 1e-4) documenting that no
+# residual-gated early exit could fire without shifting the answer. R30 landed
+# the lever R149 PART 2(d) recorded - the one-shot tridiagonal direct solve of
+# the pure-chain component's radial rows - and the viability pin FIRED BY
+# DESIGN. MEASURED over the SAME 500-tick schedule: capped=0, max_viters=3,
+# final-pass correction 0.0 on EVERY tick (the final pass is a pure no-op -
+# the plateau is gone; the early-exit question moots itself: the loop
+# converges inside any sane budget and the existing no-op exit collects the
+# surplus). The ok band pins the collapse so a revert to the geometric tail
 # fires the contract) -
 # NOTE the R134 motor_hold shape change: the terminal linear velocity is now
 # printed in MICRO units (vmic=) as a bounded residual - the merged block
@@ -199,16 +201,21 @@ echo "$OUT" | grep -q "\[rigid\] ccd_bullet v=500000 contained=true contacts=tru
 echo "$OUT" | grep -q "\[rigid\] hinge_swing period=[0-9]\+ anchor_err=[0-9]\+ e_gain=[0-9]\+ e_loss=[0-9]\+ ok=true" || { echo "FAIL: hinge swing witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] distance_chain stretch=[0-9]\+ bottom_y=[0-9]\+ ok=true" || { echo "FAIL: distance chain witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] joint_sleep first=[1-9][0-9]* unit=true all=[1-9][0-9]* frozen=true ok=true" || { echo "FAIL: R22 joint-lane sleep witness failed (purely-jointed island not unit-sleeping/frozen?)"; exit 1; }
-# R23/R24 gradient-closure contract: the depth-adaptive joint budget closes the
-# kicked deep chain's drift gradient, now under the R24 factor split - the exact
-# printed values are the witness. R23 (damped beta=0.2): 313 -> 94 milli at the
-# resolved 52-pass budget. R24 (RIGID_JOINT_POS_BETA_BOX=1.0): the FACTOR
-# tightens BOTH faces at the same budgets - forced-16 control 313 -> 31 milli,
-# adaptive 94 -> 11 milli, top joint 6 -> 0 (converged into the slop deadband),
-# jpass 52 -> 50 (the fixed point arrives within budget). A factor revert to 0.2
-# returns base_milli=313 adaptive_milli=94 and fails this; a budget-scheme revert
-# returns adaptive_milli=313; a floor/step/cap revert returns jpass=16.
-echo "$OUT" | grep -q "\[rigid\] jointdeep_kick base_milli=31 adaptive_milli=11 top_milli=0 jpass=50 ok=true" || { echo "FAIL: R23/R24 joint-deep witness failed (active deep-chain tightening not closing?)"; exit 1; }
+# R23/R24 gradient-closure contract (R30 RE-BASE of the exact figures): the
+# depth-adaptive joint budget closes the kicked deep chain's drift gradient,
+# under the R24 factor split - the exact printed values are the witness. R23
+# (damped beta=0.2): 313 -> 94 milli at the resolved 52-pass budget. R24
+# (RIGID_JOINT_POS_BETA_BOX=1.0): the FACTOR tightens BOTH faces - forced-16
+# control 313 -> 31 milli, adaptive 94 -> 11 milli, top joint 6 -> 0
+# (converged into the slop deadband), jpass 52 -> 50. R30 (the tridiagonal
+# direct solver converges the velocity lane exactly per substep): the
+# trajectory feeding the position lane shifts slightly - MEASURED forced-16
+# control 31 -> 29 milli, jpass 50 -> 49; adaptive_milli=11 and top_milli=0
+# UNCHANGED (the amplitude-independent containment face holds). A factor revert
+# to 0.2 returns base_milli=313 adaptive_milli=94 and fails this; a budget-
+# scheme revert returns adaptive_milli=313; a floor/step/cap revert returns
+# jpass=16; a direct-solve revert returns the pre-R30 31/50 pair and fails it.
+echo "$OUT" | grep -q "\[rigid\] jointdeep_kick base_milli=29 adaptive_milli=11 top_milli=0 jpass=49 ok=true" || { echo "FAIL: R23/R24 joint-deep witness failed (active deep-chain tightening not closing?)"; exit 1; }
 # R25 sphere-chain sleep contract: the depth-10 sphere-jointed chain now
 # UNIT-SLEEPS through the sphere-joint-gated depth-adaptive velocity budget
 # (pre-R25 it NEVER slept - the sequential phase-4 Gauss-Seidel lane left a
@@ -239,39 +246,37 @@ echo "$OUT" | grep -q "\[rigid\] boxchain_drift settled_at=[1-9][0-9]* peak_mill
 # and fails this; a sleep-criterion break or an energy injection that stalls
 # the decay returns settled_at=0 and fails it too.
 echo "$OUT" | grep -q "\[rigid\] boxchain_damped settled_at=[1-9][0-9]* peak_milli=[0-9]\+ final_milli=[0-9]\+ frozen=true ok=true" || { echo "FAIL: R27 box-chain damped witness failed (in-window re-sleep / containment not closing?)"; exit 1; }
-# R28 warm-start economic-baseline contract: the d14 kick chain's COLD-START
-# iteration economics - the scene class the joint warm-start re-entry ticket
-# targets. MEASURED over the 500-tick window: velocity-lane total 38262 with
-# the transient running the full 80-iteration budget on 478 of 500 ticks
-# (95.6% capped - the propagation-rate-limited deep-chain class), joint-
-# position-lane total 22922 (the R143 depth-adaptive resolution: 16 + 6*6 =
-# 52-pass ceiling). The R28 assessment measured a warm-start lambda carry
-# against these figures and found ZERO economic payoff (the accumulator is
-# write-only within a step - the R17 falsification holds post-R143/R145/R147;
-# the twin probe: velocity totals identical in every scene but two +/-2
-# rounding wobbles, position-lane deltas arbitrary-sign ~0.2% noise, fixed
-# point unchanged, divergence bounded micro-units). The exact values pin the
-# baseline: any scheme that shifts the deep-chain economics (a warm-start
-# landing, a budget-curve change) fires this contract and forces the
-# re-evaluation with the new mechanism.
-echo "$OUT" | grep -q "\[rigid\] warm_econ vel_total=38262 jpos_total=22922 capped=478 ok=true" || { echo "FAIL: R28 warm-start economic baseline witness failed (deep-chain iteration economics shifted?)"; exit 1; }
-# R29 velocity-loop early-exit economics contract: the d14 kick chain's per-
-# pass correction plateau under the gated observer lane - the gap-list #1
-# post-R148. MEASURED over the SAME 500-tick schedule as warm_econ: 478 capped
-# ticks (the baseline reproduced exactly) whose final-pass max linear
-# corrections span 1.47e-4 .. 6.98e-4 m/s - a geometric-convergence tail ~2
-# orders ABOVE the RB_BLOCK_DELTA_EPS deadband (1e-6), so the no-op fixed-point
-# exit never fires mid-transient. The R29 assessment measured residual-gated
-# early exits against this plateau: every threshold that fires (eps >= 1e-3,
-# first crossing at passes 31-71) shifts the per-step answer by a systematic
-# ~1e-2 m/s residual (budget-scaling + per-step-isolation evidence on the R29
-# banner), and every non-shifting threshold (eps <= 1e-4) never fires - the
-# 95.6% capped figure is genuine convergence work, not waste. The grep pins
-# capped=478 exactly (scene identity + non-vacuity); the corr figures are
-# value-agnostic (the in-binary ok band carries the measured 1e-4 viability
-# boundary + 2e-3 divergence guard), so a convergence-rate change that would
-# reopen the early-exit question fires the contract.
-echo "$OUT" | grep -q "\[rigid\] velcorr_probe capped=478 corr_min_micro=[0-9]\+ corr_max_micro=[0-9]\+ ok=true" || { echo "FAIL: R29 velocity-loop correction-observer witness failed (deep-chain correction plateau shifted?)"; exit 1; }
+# R28 warm-start economic-baseline contract (R30 RE-BASE): the d14 kick
+# chain's COLD-START iteration economics. The R28 baseline pinned the PRE-
+# direct-solve regime (vel_total=38262, jpos_total=22922, capped=478 - the
+# 95.6%-capped propagation-rate-limited deep-chain class). R30's tridiagonal
+# direct solver collapsed the velocity lane: MEASURED over the SAME 500-tick
+# window - vel_total=1456 (26.3x collapse), capped=0 (no tick runs the ceiling
+# anywhere - the one-shot solve converges inside any sane budget and the
+# existing no-op exit collects the surplus), jpos_total=22482 (the position
+# lane is UNTOUCHED - the -440 shift is the trajectory change feeding it). The
+# exact values pin the post-R30 baseline: any scheme that shifts the deep-
+# chain economics fires this contract and forces the re-evaluation with the
+# new mechanism (the R28 discipline carried forward); a direct-solve revert
+# returns 38262/22922/478 and fails it.
+echo "$OUT" | grep -q "\[rigid\] warm_econ vel_total=1456 jpos_total=22482 capped=0 ok=true" || { echo "FAIL: R28/R30 economic baseline witness failed (deep-chain iteration economics shifted?)"; exit 1; }
+# R30 velocity-loop convergence-collapse contract (the RE-BASE of the R29
+# early-exit economics probe): the d14 kick chain under the gated observer
+# lane. The R29 version pinned the PLATEAU (capped=478, final-pass corrections
+# 1.47e-4 .. 6.98e-4 m/s - the ~0.96/pass sequential-diffusion tail) with the
+# viability-boundary pin (min corr > 1e-4) documenting that no residual-gated
+# early exit could fire without shifting the answer. R30 landed the lever R149
+# PART 2(d) recorded - the one-shot tridiagonal direct solve of the pure-chain
+# component's radial rows (phase-2a head, gated, fail-closed) - and the
+# viability pin FIRED BY DESIGN (the expected re-evaluation event). MEASURED
+# over the SAME 500-tick schedule: capped=0 exactly, max_viters=3 (the exact
+# solve + the Tikhonov-residue collection + the no-op exit), final-pass
+# correction 0.0 on EVERY tick (the final pass is a pure no-op - the plateau
+# is gone; the early-exit question moots itself). The grep pins capped=0 +
+# the iteration ceiling + the deadband-scale correction bound (the in-binary
+# ok band carries them), so a revert to the geometric tail (478/80/1e-4-scale)
+# fires the contract.
+echo "$OUT" | grep -q "\[rigid\] velcorr_probe capped=0 max_viters=[0-9]\+ corr_max_micro=[0-9]\+ ok=true" || { echo "FAIL: R30 velocity-loop convergence-collapse witness failed (deep-chain correction tail returned?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] merged_chain budget=8 settle=[1-9][0-9]* iters=[0-9]\+ stretch_m=[0-9]\+ ok=true" || { echo "FAIL: R133 merged-block reduced-budget chain witness failed (settle/iteration economics?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_roll vx=[0-9]\+ wz_abs=[0-9]\+ roll_res=[0-9]\+ drift=[0-9]\+ ok=true" || { echo "FAIL: capsule roll witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_drop settled_at=[1-9][0-9]* pen=[0-9]\+ frozen=true ok=true" || { echo "FAIL: capsule drop witness failed"; exit 1; }

@@ -9149,3 +9149,323 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bf_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBfScroll2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bf.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bfscroll2.out" 2>&1
 cmp "$WORK/runBfScroll/scene_editor.bmp" "$WORK/runBfScroll2/scene_editor.bmp" || { echo "FAIL: scenario BF BMP not deterministic across runs"; exit 1; }
 echo "scenario BF green (tree-pane wheel scroll: one-row continuity pinned byte-exact (+12px band shift), clamp both ends (tree=15/floor=0 markers), pick-under-scroll resolves the absolute row (sel=6 row=6), small-tree byte-neutral (max=0, identical frames), mid-play exemption (zero refusals), doc-neutral on every run, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BG (Arc D deepening part 30): TREE-PANE SCROLLBAR AFFORDANCE -
+# the editor gap list's post-R149 item ("tree-pane scrollbar/thumb
+# affordance (wheel-only; no visible position indicator)"). THE DESIGN
+# (documented decisions): (a) OVERFLOW-GATED, not always-visible - the track
+# + thumb paint ONLY when the tree overflows the painted band (visible rows >
+# SE_TREE_ROWS_CAP = 45, equivalently se_tree_scroll_max > 0): an always-on
+# track would repaint EVERY small-tree frame (the additive-witness contract
+# forbids it; Godot's own docks show the bar when needed). (b) PASSIVE
+# indicator - the wheel stays the ONLY scroll input: a left-button thumb drag
+# would collide with the click router's tree-row select AND need the
+# visible-row count mirrored into the Copy State (the se_ptr_reply gate could
+# not carve the thumb band cheaply); the middle button stays preview-only per
+# R148. (c) Geometry: 6px-wide track at the pane's RIGHT edge minus the 2px
+# margin every tree band uses (x = tree_x + tree_w - 8 = 272 at the default
+# layout), spanning [SE_TREE_ROWS_Y0, SE_LAYOUT_STATUS_Y) = 540px = CAP *
+# ROW_H exactly; thumb height proportional to visible/capacity (floor
+# division, 1px fail-safe floor), thumb position proportional to
+# scroll/max_scroll (floor division; scroll = 0 pins the thumb to the band
+# top, scroll = smax pins its bottom flush with the status line). The core's
+# se_tree_sb_x / se_tree_thumb_h / se_tree_thumb_y getters carry the math
+# (oracle-pinned element-wise; the R138 lesson: integer floor math, never a
+# float round trip). The bar paints LAST inside the pane (countable on top,
+# covering the hover tint's right margin) and changes NO row mapping - paint
+# and pick ride the SAME se_tree_row_at_scrolled offset (the R148/R149
+# picker-threading invariant holds by construction). PLAY-LOCK: pure view
+# (renders from existing state). DOC NEUTRALITY: every run saves
+# byte-identically.
+# SEED: 60 flat roots (capacity 45 -> max_scroll 15; thumb_h = 540*45/60 =
+# 405 at every scroll). Small seed (5 roots) witnesses the overflow gate.
+# WITNESSES:
+#   - TOP POSITION (bg_base): at scroll = 0 the thumb occupies y 44..448
+#     (405px) and the track the rest (135px) - position-pinned column probes
+#     + exact pixel counts (the continuity witness's geometric half).
+#   - CONTINUITY (bg_scroll): one 5-row scroll (dy16=960) moves the thumb top
+#     from y=44 to y=89 EXACTLY (44 + 135*5/15) - the pinned pixel above the
+#     new top is TRACK, the one at the new top is THUMB, and the old top
+#     (y=44) is now TRACK (the thumb left it).
+#   - BOTTOM FLUSH (bg_cap): a single 15-row event (dy16=2880) pins the thumb
+#     bottom flush with the status line (y 179..583; px(275,583) = THUMB,
+#     px(275,178) = TRACK).
+#   - OVERFLOW GATE (bg_small_ctrl vs bg_small_scroll): the 5-node tree paints
+#     NO bar - the whole sb band (x 272..277, y 44..583) is PANEL fill in
+#     BOTH runs, and zero THUMB/TRACK pixels exist anywhere in the content
+#     band (the wheel events engage nothing: max = 0).
+#   - DOC NEUTRALITY + DETERMINISM: every run saves byte-identically; the
+#     bg_scroll rerun is byte-identical.
+# TEETH (mutation targets, verified red-then-reverted): (1) disable the
+#   scrollbar render gate in se_r_tree -> the bg_base/bg_scroll/bg_cap probes
+#   fire (no THUMB/TRACK pixels); (2) make se_tree_thumb_y ignore the scroll
+#   (return the band top) -> the continuity probe fires (the thumb never
+#   moves); (3) make se_tree_thumb_h return the full track height -> the
+#   bottom-flush + count probes fire (no track visible). Restore -> green.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def node(name, parent):
+    return {"name": name, "parent": parent, "px": 0.0, "py": 0.0, "pz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+large = {"version": 3, "nodes": [node("N%02d" % i, "") for i in range(60)], "statics": [], "boxes": [], "name": "", "notes": "", "props": [], "anims": []}
+with open(work + "/seed_bg.json", "w") as f:
+    json.dump(large, f, separators=(",", ":"))
+small = {"version": 3, "nodes": [node("N%02d" % i, "") for i in range(5)], "statics": [], "boxes": [], "name": "", "notes": "", "props": [], "anims": []}
+with open(work + "/seed_bgs30.json", "w") as f:
+    json.dump(small, f, separators=(",", ":"))
+print("seed_bg.json (60 roots) + seed_bgs30.json (5 roots) written")
+PYEOF
+{ echo "save $WORK/runBgBase/BG_BASE"; } > "$WORK/bg_base.script"
+{ echo "scroll 100 300 960"; echo "save $WORK/runBgScroll/BG_SCROLL"; } > "$WORK/bg_scroll.script"
+{ echo "scroll 100 300 2880"; echo "save $WORK/runBgCap/BG_CAP"; } > "$WORK/bg_cap.script"
+{ echo "save $WORK/runBgSmallCtrl/BG_SCTRL"; } > "$WORK/bg_small_ctrl.script"
+{ echo "scroll 100 300 192"; echo "scroll 100 300 192"; echo "save $WORK/runBgSmallScroll/BG_SSCROLL"; } > "$WORK/bg_small_scroll.script"
+mkdir -p "$WORK/runBgBase" "$WORK/runBgScroll" "$WORK/runBgCap" "$WORK/runBgSmallCtrl" "$WORK/runBgSmallScroll" "$WORK/runBgScroll2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bg_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBgBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bg.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bgbasE.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bg_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBgScroll" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bg.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bgscroll.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bg_cap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBgCap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bg.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bgcap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bg_small_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBgSmallCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bgs30.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bgsmallctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bg_small_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBgSmallScroll" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bgs30.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bgsmallscroll.out" 2>&1
+for f in bgbasE bgscroll bgcap bgsmallctrl bgsmallscroll; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BG $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# --- MARKER WITNESSES ---
+grep -q "^\[se] scroll tree=5 max=15" "$WORK/bgscroll.out" || { echo "FAIL: BG scroll marker missing"; exit 1; }
+grep -q "^\[se] scroll tree=15 max=15" "$WORK/bgcap.out" || { echo "FAIL: BG cap marker missing"; exit 1; }
+# --- DOC NEUTRALITY (the bar is a view op) ---
+cmp "$WORK/runBgBase/BG_BASE" "$WORK/runBgScroll/BG_SCROLL" || { echo "FAIL: BG scroll mutated the doc"; exit 1; }
+cmp "$WORK/runBgBase/BG_BASE" "$WORK/runBgCap/BG_CAP" || { echo "FAIL: BG cap run mutated the doc"; exit 1; }
+cmp "$WORK/runBgSmallCtrl/BG_SCTRL" "$WORK/runBgSmallScroll/BG_SSCROLL" || { echo "FAIL: BG small-scroll mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bg_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+PANEL = (30, 33, 42)
+base = read_bmp(work + "/runBgBase/scene_editor.bmp")
+scroll = read_bmp(work + "/runBgScroll/scene_editor.bmp")
+cap = read_bmp(work + "/runBgCap/scene_editor.bmp")
+sctrl = read_bmp(work + "/runBgSmallCtrl/scene_editor.bmp")
+sscroll = read_bmp(work + "/runBgSmallScroll/scene_editor.bmp")
+# TOP POSITION (scroll = 0): thumb y 44..448 (405px), track y 449..583 (135px).
+assert px(base, 275, 44) == THUMB, "BG: thumb missing at the band top (scroll=0)"
+assert px(base, 275, 449) == TRACK, "BG: track missing below the thumb (scroll=0)"
+assert px(base, 275, 583) == TRACK, "BG: track missing at the band bottom (scroll=0)"
+nthb = sum(1 for y in range(44, 584) if px(base, 275, y) == THUMB)
+ntrk = sum(1 for y in range(44, 584) if px(base, 275, y) == TRACK)
+assert nthb == 405, "BG: thumb height wrong at scroll=0 (%d != 405)" % nthb
+assert ntrk == 135, "BG: track height wrong at scroll=0 (%d != 135)" % ntrk
+# CONTINUITY (scroll = 5): the thumb top moves 44 -> 89 EXACTLY (44 + 135*5/15).
+assert px(scroll, 275, 89) == THUMB, "BG: thumb did not land at y=89 (scroll=5)"
+assert px(scroll, 275, 88) == TRACK, "BG: track missing above the moved thumb"
+assert px(scroll, 275, 44) == TRACK, "BG: the old thumb top did not become track"
+# BOTTOM FLUSH (scroll = 15): thumb y 179..583, bottom flush with the status line.
+assert px(cap, 275, 179) == THUMB, "BG: thumb did not land at y=179 (scroll=15)"
+assert px(cap, 275, 178) == TRACK, "BG: track missing above the bottom-flush thumb"
+assert px(cap, 275, 583) == THUMB, "BG: thumb not flush with the status line"
+# OVERFLOW GATE: the 5-node tree paints NO bar in either run - the whole sb
+# band is PANEL fill, and zero THUMB/TRACK pixels exist in the content band
+# (the wheel events engage nothing: max = 0, the offset never leaves 0).
+for tag, t in (("ctrl", sctrl), ("scroll", sscroll)):
+    for yy in range(44, 584):
+        for xx in range(272, 278):
+            assert px(t, xx, yy) == PANEL, "BG: small-tree %s painted the sb band at (%d,%d)" % (tag, xx, yy)
+    for yy in range(0, 588):
+        for xx in range(0, 960):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BG: small-tree %s painted bar colors at (%d,%d)" % (tag, xx, yy)
+print("bg px ok (thumb 405px top-pinned at scroll=0, moved to y=89 at scroll=5, bottom-flush at y=583 at scroll=15; small-tree bar-free in both runs)")
+PYEOF
+python3 "$WORK/bg_px.py" "$WORK"
+BGP_RC=$?
+set -e
+[ "$BGP_RC" = "0" ] || { echo "FAIL: scenario BG pixel probe"; exit 1; }
+# DETERMINISM: the bg_scroll rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bg_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBgScroll2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bg.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bgscroll2.out" 2>&1
+cmp "$WORK/runBgScroll/scene_editor.bmp" "$WORK/runBgScroll2/scene_editor.bmp" || { echo "FAIL: scenario BG BMP not deterministic across runs"; exit 1; }
+echo "scenario BG green (tree-pane scrollbar affordance: overflow-gated track+thumb, thumb 405px top-pinned at scroll=0, continuity to y=89 at scroll=5, bottom-flush at scroll=15, small-tree bar-free, doc-neutral, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BH (Arc D deepening part 30): AUTO-SCROLL-TO-REVEAL - the gap
+# list's companion item ("auto-scroll-to-reveal (arrow nav / pick off-
+# window)"). THE MECHANISM: ui_reveal_sel runs after every successful
+# selection change - arrow nav (vertical + child/parent jumps) and
+# SE_OP_SELECT (the CONVERGENCE POINT of tree clicks, preview raycast picks
+# and the `select` grammar) - and adjusts tree_scroll MINIMALLY so the
+# selected row is visible (the core's se_tree_reveal_of: rows above the
+# window scroll up to it; rows below scroll down minimally to the bottom
+# slot CAP-1; visible rows keep the offset; clamp [0, smax]). The wheel
+# accumulator MIRRORS the revealed offset (no snap-back on the next wheel
+# event). The marker prints ONLY on actual movement - small trees (max = 0)
+# never move -> zero extra markers -> every prior scenario's output stays
+# byte-identical (the neutrality contract). ARROW NAV EXISTS (stage 3: the
+# Up/Down bindings queue SE_OP_NAV_UP/DOWN over the visible rows) - the gap
+# note's "arrow nav can walk the selection off-window" is now witnessed
+# END-TO-END: 51 navdowns walk the selection from row 0 to row 50 with the
+# window tracking it (six reveal markers tree=1..6). PLAY-LOCK: reveal rides
+# the select/nav ops' EXISTING exemption structurally (view-only families;
+# mid-play select stays live and reveals). DOC NEUTRALITY: select + reveal
+# mutate NOTHING document-side.
+# SEED: 60 flat roots (capacity 45 -> max_scroll 15).
+# WITNESSES:
+#   - DOWNWARD REVEAL (bh_sel): `select 50` from scroll = 0 prints "reveal
+#     tree=6" (50 - 44, the minimal down-scroll landing the row at the
+#     bottom slot) and the selection accent (ACC) appears at the bottom
+#     display row (y 572..583) - position-pinned px(200,572) = ACC,
+#     px(200,571) != ACC, and the no-selection control paints ZERO accent
+#     pixels in the tree band.
+#   - UPWARD REVEAL (bh_up): scroll to 5, then `select 2` prints "reveal
+#     tree=2" (the row above the window scrolls UP minimally) and the accent
+#     lands at the TOP display row (y 44..55; px(200,44) = ACC).
+#   - NAV WALK (bh_nav): 51 navdowns print exactly SIX reveal markers
+#     (tree=1..6 - the window tracks the walking selection one row at a
+#     time) and the FINAL frame's content band (y < 588) is BYTE-IDENTICAL
+#     to bh_sel's (the two paths converge on the same view state: sel =
+#     row 50, scroll = 6).
+#   - SMALL-TREE SILENCE (bh_small): selecting the last row of a 5-node
+#     tree prints ZERO reveal markers (max = 0: the offset never moves).
+#   - PLAY-LOCK (bh_playlock): mid-play `select 50` reveals under the
+#     existing exemption (the reveal marker appears; zero "refused
+#     op=select" markers).
+#   - DOC NEUTRALITY: every run saves byte-identically to the no-selection
+#     baseline. DETERMINISM: the bh_sel rerun is byte-identical.
+# TEETH (mutation targets, verified red-then-reverted): (1) disable the
+#   SE_OP_SELECT fall-through reveal gate in se_run_cmd -> bh_sel fires (no
+#   "reveal tree=6" marker; the bottom-band accent probe fails - the
+#   selection stays off-window and paints NOTHING); (2) make se_tree_reveal
+#   return the input for the below-window branch -> bh_sel/bh_nav fire (the
+#   markers vanish; the accent never appears); (3) make ui_reveal_sel skip
+#   the accumulator mirror -> the post-reveal wheel snap-back returns (the
+#   BF-style continuity witness would catch it). Restore -> green.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def node(name, parent):
+    return {"name": name, "parent": parent, "px": 0.0, "py": 0.0, "pz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+large = {"version": 3, "nodes": [node("N%02d" % i, "") for i in range(60)], "statics": [], "boxes": [], "name": "", "notes": "", "props": [], "anims": []}
+with open(work + "/seed_bh.json", "w") as f:
+    json.dump(large, f, separators=(",", ":"))
+small = {"version": 3, "nodes": [node("N%02d" % i, "") for i in range(5)], "statics": [], "boxes": [], "name": "", "notes": "", "props": [], "anims": []}
+with open(work + "/seed_bhs30.json", "w") as f:
+    json.dump(small, f, separators=(",", ":"))
+print("seed_bh.json (60 roots) + seed_bhs30.json (5 roots) written")
+PYEOF
+{ echo "save $WORK/runBhBase/BH_BASE"; } > "$WORK/bh_base.script"
+{ echo "select 50"; echo "save $WORK/runBhSel/BH_SEL"; } > "$WORK/bh_sel.script"
+{ echo "scroll 100 300 960"; echo "select 2"; echo "save $WORK/runBhUp/BH_UP"; } > "$WORK/bh_up.script"
+{ for i in $(seq 1 51); do echo "navdown"; done; echo "save $WORK/runBhNav/BH_NAV"; } > "$WORK/bh_nav.script"
+{ echo "play"; echo "select 50"; echo "stop"; } > "$WORK/bh_playlock.script"
+{ echo "save $WORK/runBhSmallBase/BH_SBASE"; } > "$WORK/bh_small_base.script"
+{ echo "select 4"; echo "save $WORK/runBhSmall/BH_SMALL"; } > "$WORK/bh_small.script"
+mkdir -p "$WORK/runBhBase" "$WORK/runBhSel" "$WORK/runBhUp" "$WORK/runBhNav" "$WORK/runBhPlaylock" "$WORK/runBhSmallBase" "$WORK/runBhSmall" "$WORK/runBhSel2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bh_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBhBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bh.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bhbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bh_sel.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBhSel" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bh.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bhsel.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bh_up.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBhUp" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bh.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bhup.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bh_nav.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBhNav" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bh.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bhnav.out" 2>&1
+# The play-lock run is NON-STRICT (the J/BE/BF idiom): mid-play exemptions are
+# the witnesses; strict mode would fail any unexpected refusal by design.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bh_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBhPlaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bh.json" "$APP" > "$WORK/bhplaylock.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bh_small_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBhSmallBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bhs30.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bhsmallbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bh_small.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBhSmall" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bhs30.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bhsmall.out" 2>&1
+for f in bhbase bhsel bhup bhnav bhsmallbase bhsmall; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BH $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] checks green" "$WORK/bhplaylock.out" || { echo "FAIL: scenario BH playlock not green"; tail -5 "$WORK/bhplaylock.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# DOWNWARD REVEAL: the minimal down-scroll lands row 50 at the bottom slot.
+grep -q "^\[se] reveal tree=6" "$WORK/bhsel.out" || { echo "FAIL: BH downward reveal marker missing"; exit 1; }
+# UPWARD REVEAL: scroll to 5 first, then the row above the window scrolls up.
+grep -q "^\[se] scroll tree=5 max=15" "$WORK/bhup.out" || { echo "FAIL: BH up-run scroll marker missing"; exit 1; }
+grep -q "^\[se] reveal tree=2" "$WORK/bhup.out" || { echo "FAIL: BH upward reveal marker missing"; exit 1; }
+# NAV WALK: exactly six reveal markers (tree=1..6) over 51 navdowns.
+NRV=$(grep -c "^\[se] reveal tree=" "$WORK/bhnav.out")
+[ "$NRV" = "6" ] || { echo "FAIL: BH nav walk expected 6 reveal markers, got $NRV"; exit 1; }
+for k in 1 2 3 4 5 6; do
+    grep -q "^\[se] reveal tree=$k$" "$WORK/bhnav.out" || { echo "FAIL: BH nav walk missing reveal tree=$k"; exit 1; }
+done
+# SMALL-TREE SILENCE: zero reveal markers on the 5-node tree.
+grep -q "reveal tree=" "$WORK/bhsmall.out" && { echo "FAIL: BH small tree printed a reveal marker"; exit 1; }
+# PLAY-LOCK: mid-play select reveals under the existing exemption.
+grep -q "^\[se] reveal tree=6" "$WORK/bhplaylock.out" || { echo "FAIL: BH play-lock reveal marker missing"; exit 1; }
+grep -q "refused op=select" "$WORK/bhplaylock.out" && { echo "FAIL: BH play-lock run refused a select"; exit 1; }
+# --- DOC NEUTRALITY (select + reveal are view ops) ---
+cmp "$WORK/runBhBase/BH_BASE" "$WORK/runBhSel/BH_SEL" || { echo "FAIL: BH select mutated the doc"; exit 1; }
+cmp "$WORK/runBhBase/BH_BASE" "$WORK/runBhUp/BH_UP" || { echo "FAIL: BH up run mutated the doc"; exit 1; }
+cmp "$WORK/runBhBase/BH_BASE" "$WORK/runBhNav/BH_NAV" || { echo "FAIL: BH nav run mutated the doc"; exit 1; }
+# The small run compares against its OWN small-seed baseline (a different
+# scene document - the 60-root baseline would differ by construction).
+cmp "$WORK/runBhSmallBase/BH_SBASE" "$WORK/runBhSmall/BH_SMALL" || { echo "FAIL: BH small run mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bh_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+ACC = (60, 90, 160)
+base = read_bmp(work + "/runBhBase/scene_editor.bmp")
+sel = read_bmp(work + "/runBhSel/scene_editor.bmp")
+up = read_bmp(work + "/runBhUp/scene_editor.bmp")
+nav = read_bmp(work + "/runBhNav/scene_editor.bmp")
+def acc_count(t, y0, y1):
+    n = 0
+    for yy in range(y0, y1):
+        for xx in range(6, 272):
+            if px(t, xx, yy) == ACC:
+                n += 1
+    return n
+# CONTROL: the no-selection frame paints ZERO accent pixels in the tree band.
+assert acc_count(base, 44, 584) == 0, "BH: control frame carries accent pixels"
+# DOWNWARD REVEAL: row 50 visible at the BOTTOM display slot (y 572..583).
+assert px(sel, 200, 572) == ACC, "BH: selection accent missing at the bottom slot (reveal inert?)"
+assert px(sel, 200, 571) != ACC, "BH: accent leaked above the bottom slot"
+nb = acc_count(sel, 572, 584)
+assert nb > 2000, "BH: bottom-slot accent band too small (%d px)" % nb
+# UPWARD REVEAL: row 2 visible at the TOP display slot (y 44..55).
+assert px(up, 200, 44) == ACC, "BH: selection accent missing at the top slot (up-reveal inert?)"
+assert px(up, 200, 56) != ACC, "BH: accent leaked below the top slot"
+nt = acc_count(up, 44, 56)
+assert nt > 2000, "BH: top-slot accent band too small (%d px)" % nt
+# NAV WALK convergence: the 51-navdown final frame's CONTENT band (y < 588 -
+# the status band carries the path-dependent plabel per the BB note) is
+# BYTE-IDENTICAL to the direct-select frame (both paths converge on sel =
+# row 50, scroll = 6).
+for yy in range(0, 588):
+    for xx in range(0, 960):
+        assert px(nav, xx, yy) == px(sel, xx, yy), \
+            "BH: nav-walk and direct-select frames diverge at (%d,%d)" % (xx, yy)
+print("bh px ok (bottom-slot accent revealed by select 50 (+6), top-slot by the up-reveal (+2), nav walk converges byte-exact with the direct select, control clean)")
+PYEOF
+python3 "$WORK/bh_px.py" "$WORK"
+BHP_RC=$?
+set -e
+[ "$BHP_RC" = "0" ] || { echo "FAIL: scenario BH pixel probe"; exit 1; }
+# DETERMINISM: the bh_sel rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bh_sel.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBhSel2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bh.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bhsel2.out" 2>&1
+cmp "$WORK/runBhSel/scene_editor.bmp" "$WORK/runBhSel2/scene_editor.bmp" || { echo "FAIL: scenario BH BMP not deterministic across runs"; exit 1; }
+echo "scenario BH green (auto-scroll-to-reveal: select 50 reveals +6 minimal (bottom-slot accent pinned), up-reveal +2 (top-slot pinned), 51-navdown walk tracks with exactly 6 reveal markers and converges byte-exact with the direct select, small-tree silent, mid-play exemption, doc-neutral, deterministic)"

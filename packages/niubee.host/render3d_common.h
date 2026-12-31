@@ -4267,10 +4267,34 @@ int nh3d_compute_particles_step_indirect(const Nh3dHost *h, float dt, float gx, 
 /// nv > NH3D_SKIN_MAX_VERTS, ninv == 0 or ninv > NH3D_SKIN_MAX_JOINTS, ni == 0
 /// or ni > NH3D_SKIN_MAX_IDX, any index >= nv, or a latched/failed creation.
 /// REQUIRES an initialized host (device + queue) ONLY - render-independent
-/// (no cap bit). Prefer the hd_compute_skin_setup wrapper.
+/// (no cap bit). Prefer the hd_compute_skin_setup wrapper. Arc C part 24: a
+/// re-setup ALSO resets the uv1 PRESENCE latch (a fresh seed invalidates any
+/// previously uploaded uv1 stream).
 int nh3d_compute_skin_setup(const Nh3dHost *h, const float *verts, uint64_t nv,
                             const float *attrs, const float *invbind, uint64_t ninv,
                             const uint16_t *idx, uint64_t ni);
+
+/// Arc C deepening part 24 (skinning-lane base-uv1): upload the OPTIONAL uv1
+/// stream (nv * 2 f32, one (u,v) pair per seeded vertex, stride 2) into the
+/// compute lane's vin1 buffer and set the PRESENCE LATCH. The next pose's
+/// dispatch copies vin1 -> vout1 (the pure passthrough riding the LBS kernel);
+/// nh3d_compute_skin_render's routing (base_uv1_eff = the engine's SHARED
+/// g_3d_base_tex_uv1 material state ANDed with this latch) then selects the
+/// uv1 render variants (kSkinRenderUv1Wgsl / kSkinRenderAlphaUv1Wgsl), whose
+/// gated base-color atlas sample rides the uv1 interpolant via a SECOND
+/// stride-8 vertex buffer (the mesh lane's R142-R148 base_tex_uv1 semantics
+/// realized on the skinning lane; NO new setter symbol for the route flag -
+/// nh3d_set_material_base_tex_uv1 is the single source of truth). SIDE EFFECTS
+/// on success: writes the stream, sets the latch, RESETS the pose state (U2
+/// discipline - vout1 is stale until the next dispatch; a render between the
+/// upload and a re-pose refuses). NO dispatch and NO submit. FAIL-CLOSED
+/// REFUSALS (rc form: 0 = success, 1 = refusal/failure): NULL host/device/
+/// queue, NULL uv1, nv == 0 or > NH3D_SKIN_MAX_VERTS, the lane NOT LIVE (the
+/// pre-setup U2 form), nv != the seeded vertex count (THE LOAD-BEARING GUARD -
+/// a short/long stream would read zeros / leave vout1 stale against the wrong
+/// vertex span), or a non-finite uv1 entry. REQUIRES an initialized host
+/// (device + queue) ONLY. Prefer the hd_compute_skin_uv1 wrapper.
+int nh3d_compute_skin_uv1(const Nh3dHost *h, const float *uv1, uint64_t nv);
 
 /// Arc C part 5: advance the skeleton ONE frame - uploads njoints joint world
 /// matrices (column-major 16 f32 each; every entry must be finite) and runs

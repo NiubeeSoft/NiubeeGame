@@ -66,11 +66,11 @@ namespace niubee.runtime
 //      material entry consumes it per-pixel - see the MATERIAL SLOTS section
 //      below.
 // MORPH TARGETS (morph arc): primitive.targets[] parsed + validated
-//      (per-target POSITION/NORMAL delta accessors applied on demand;
-//      TANGENT deltas stay recognized-but-unapplied - GLTF_R_ATTR_IGNORED per
-//      key; frame blending is a documented deferral even though the BASE
-//      TANGENT attribute parses since part 13 - see the TANGENT ATTRIBUTE
-//      section); mesh.weights/node.weights
+//      (per-target POSITION/NORMAL/TANGENT delta accessors applied on demand -
+//      part 26 moved the TANGENT delta OUT of the ignored bucket into the
+//      applied lane: its DIRECTION xyz blends alongside position/normal, the
+//      handedness rides the base frame verbatim; see the TANGENT ATTRIBUTE and
+//      CPU MORPH APPLICATION sections); mesh.weights/node.weights
 //      default weights resolve per record (node.weights overrides
 //      mesh.weights, zeros when neither); "weights" animation channels
 //      ACCEPTED (the R125 refusal flipped) and sampled through the R125
@@ -79,8 +79,10 @@ namespace niubee.runtime
 // IGNORED-WITH-REPORT: extra vertex attributes (COLOR_0, ...; part 13:
 //      TANGENT MOVED OUT of this bucket into parse-and-store - the report
 //      count on a TANGENT-bearing primitive drops by one, the pin flip is
-//      accounted in the test file),
-//      TANGENT morph deltas (see above), extensionsUsed declarations,
+//      accounted in the test file; part 26: morph TANGENT DELTAS MOVED OUT of
+//      this bucket too - a target's TANGENT delta key no longer reports, the
+//      MRC witness's count flips 1 -> 0), unknown target keys still report,
+//      extensionsUsed declarations,
 //      textures/images/samplers (aggregate table-present report; a
 //      baseColorTexture whose PNG payload fails to decode falls back to
 //      factors WITH a per-material report - see GLTF_R_TEXTURE_SKIPPED
@@ -460,14 +462,16 @@ namespace niubee.runtime
 // sentinel). The streams ride chunking by GLOBAL id (boundary duplication
 // carries them verbatim - the skin_verts precedent) and morph/skin bakes carry
 // them through (tangents follow the linear part like normals, handedness
-// verbatim; morph TANGENT DELTAS stay unapplied - frame blending is a
-// documented deferral, the base frame rides verbatim). THE GPU MESH LANE IS
-// UNTOUCHED: mesh_flatten SKIPS tangents (stride-32 layout byte-identical);
-// GPU tangent consumption is a documented follow-up needing host vertex-state
-// work. CONSUMPTION: the sw3d PBR material entry builds a per-pixel TBN from
-// the perspective-correct interpolated frame (Gram-Schmidt renormalization +
-// handedness-folded bitangent) and perturbs the shading normal per the
-// normalTexture convention (sw3d.blood's part-13 banner).
+// verbatim). Part 26: morph TANGENT DELTAS LANDED too - a target's tangent
+// DIRECTION blends alongside position/normal (renormalize-when-nonzero, the
+// normal treatment) while the handedness rides the base frame verbatim; a
+// tangent-less base keeps its absent frame (the delta is inert). THE GPU MESH
+// LANE IS UNTOUCHED: mesh_flatten SKIPS tangents (stride-32 layout
+// byte-identical); GPU tangent consumption is a documented follow-up needing
+// host vertex-state work. CONSUMPTION: the sw3d PBR material entry builds a
+// per-pixel TBN from the perspective-correct interpolated frame (Gram-Schmidt
+// renormalization + handedness-folded bitangent) and perturbs the shading
+// normal per the normalTexture convention (sw3d.blood's part-13 banner).
 // ---------------------------------------------------------------------------
 // TEXCOORD_1 ATTRIBUTE (Arc A deepening part 15 - CPU-only scope)
 // ---------------------------------------------------------------------------
@@ -523,17 +527,15 @@ namespace niubee.runtime
 //   (gltf_pose_at /
 //   gltf_skinned_world_meshes / gltf_pose_world_meshes) with CPU
 //   linear-blend skinning baked into the mesh buffer path. Morph targets
-//   LANDED in the morph deepening (see the morph section below). STILL OUT:
-//   TANGENT morph deltas (recognized + reported, NOT applied - frame blending
-//   is a documented deferral; the BASE TANGENT attribute parses since part 13
-//   and rides morph/skin bakes verbatim, so a morphed or skinned record keeps
-//   its base tangent frame - see the TANGENT ATTRIBUTE section), GPU
-//   morphing/skinning (CPU bake only; a GPU path would need host changes -
+//   LANDED in the morph deepening (see the morph section below); part 26 added
+//   the TANGENT delta lane (see the Morph tangent treatment below). STILL OUT:
+//   GPU morphing/skinning (CPU bake only; a GPU path would need host changes -
 //   zero-host is this arc's contract), GPU TANGENT consumption (mesh_flatten
 //   skips tangents - stride-32 layout untouched; a follow-up needing host
 //   vertex-state work).
-// - Morph scope decisions (morph arc, documented): POSITION + NORMAL delta
-//   application only; target capacity cap GLTF_MORPH_MAX_TARGETS (64) with
+// - Morph scope decisions (morph arc, documented): POSITION + NORMAL + TANGENT
+//   delta application (part 26 added TANGENT); target capacity cap
+//   GLTF_MORPH_MAX_TARGETS (64) with
 //   fail-closed overflow (blend cost is O(verts x targets); 64 covers
 //   every practical rig - face shapes run ~30-60); ANIMATED weights are
 //   limited to 4 targets by the format itself (animation sampler outputs are
@@ -549,6 +551,19 @@ namespace niubee.runtime
 //   arc's linear-part-plus-renormalize convention; a true normal-matrix
 //   (inverse-transpose deformation gradient) treatment is out of scope for
 //   CPU delta blending.
+// - Morph tangent treatment (part 26, documented): the blended tangent DIRECTION
+//   is normalize(t + sum_j w_j * dt_j) - the SAME direction-vector treatment as
+//   the normal above (renormalize ONLY when the blended delta is nonzero; a zero
+//   delta sum emits the base tangent BIT-EXACTLY, so position-only / tangent-less
+//   targets keep base frames bit-faithful). HANDEDNESS (tan_w) is NOT blended: it
+//   is a discrete sign (+/-1) tied to the UV layout's orientation (UVs ride
+//   verbatim through morphs - they are not spatial vectors), so it stays the base
+//   value VERBATIM (mesh_transform + the skin bake pass it verbatim for the same
+//   reason; blending signs could corrupt the tan_w == 0 ABSENT sentinel). The
+//   delta's w component is read-but-unused for the same reason. A morph TANGENT
+//   delta over a TANGENT-LESS base (tan_w == 0) is INERT - there is no frame to
+//   apply a delta to, and the four-way construction selection routes tangent-less
+//   vertices to the non-tangent calls (the base stays absent).
 // - Skinning coordinate convention: skinned output is WORLD space per the
 //   canonical LBS equation p' = sum_j w_j (G_j B_j^-1 p) with G_j the joint's
 //   animated world transform and B_j^-1 the inverse bind matrix; the mesh-
@@ -783,7 +798,9 @@ namespace niubee.runtime
 //                         container-type errors stay E_FIELD): target delta
 //                         accessor refs OOR, bad delta roles (POSITION delta
 //                         must be FLOAT VEC3 non-normalized; NORMAL delta
-//                         mirrors the base NORMAL role), delta span/count
+//                         mirrors the base NORMAL role; TANGENT delta mirrors
+//                         the base TANGENT role - VEC4 FLOAT non-normalized,
+//                         part 26), delta span/count
 //                         violations, delta count != POSITION count, target
 //                         count over the GLTF_MORPH_MAX_TARGETS capacity cap,
 //                         non-finite node.weights/mesh.weights elements,
@@ -1168,13 +1185,21 @@ pub struct GltfMeshRec {
     pub skin_verts: Vec<GltfSkinVert>
     /// Morph delta streams (morph arc; empty when the primitive declares no
     /// targets). LAYOUT: target-major flat streams aligned 1:1 with
-    /// mesh.verts - morph_pos[j * vert_n + vi] / morph_nrm[j * vert_n + vi]
-    /// is vertex vi's POSITION/NORMAL delta for target j (chunk-local order;
-    /// boundary duplication carries them verbatim exactly like skin_verts).
-    /// A target without a NORMAL delta contributes a ZERO stream (so the
-    /// blend kernel's zero-delta fast path keeps base normals bit-exact).
+    /// mesh.verts - morph_pos[j * vert_n + vi] / morph_nrm[j * vert_n + vi] /
+    /// morph_tan[j * vert_n + vi] is vertex vi's POSITION/NORMAL/TANGENT delta
+    /// for target j (chunk-local order; boundary duplication carries them
+    /// verbatim exactly like skin_verts). A target without a NORMAL delta
+    /// contributes a ZERO stream (so the blend kernel's zero-delta fast path
+    /// keeps base normals bit-exact); a target without a TANGENT delta
+    /// contributes a ZERO stream the same way (part 26: the base tangent then
+    /// rides verbatim through the blend).
     pub morph_pos: Vec<Vec3>
     pub morph_nrm: Vec<Vec3>
+    /// Per-target TANGENT delta directions (part 26; xyz only - the delta's w
+    /// component is dropped at read time because handedness rides the base
+    /// frame verbatim). Target-major flat, aligned 1:1 with morph_pos/morph_nrm
+    /// and mesh.verts. Empty iff the record has no morph targets.
+    pub morph_tan: Vec<Vec3>
     /// Default morph weights (length == target count; resolved at import
     /// time: node.weights overrides mesh.weights, zeros when neither).
     /// Empty iff the record has no morph targets. ANIMATED weights (a
@@ -1263,17 +1288,24 @@ struct GtSpars {
     pub vo: u64
 }
 
-/// One parsed morph target delta reference (morph arc). POSITION/NORMAL are
-/// the applied delta roles (-1 = absent -> zero stream for that role); any
-/// other key in a target object (TANGENT deltas, unknown keys) counts toward
-/// `ignored` and reports GLTF_R_ATTR_IGNORED like unrecognized primitive
-/// attributes (TANGENT delta application is a documented deferral - frame
-/// blending; the BASE TANGENT attribute parses since part 13 and rides morph
-/// bakes verbatim, but per-target tangent DELTAS stay unapplied).
+/// One parsed morph target delta reference (morph arc). POSITION/NORMAL/TANGENT
+/// are the applied delta roles (-1 = absent -> zero stream for that role); any
+/// OTHER key in a target object (unknown keys) counts toward `ignored` and
+/// reports GLTF_R_ATTR_IGNORED like unrecognized primitive attributes. Part 26
+/// flipped the TANGENT delta out of the ignored bucket into the applied lane:
+/// a target's TANGENT delta (VEC4 FLOAT non-normalized, the base-TANGENT role)
+/// blends alongside position/normal in gt_morph_local (the direction xyz only -
+/// handedness rides the base frame verbatim). The BASE TANGENT attribute parses
+/// since part 13; a morph TANGENT delta over a tangent-less base is INERT (the
+/// base stays absent - there is no frame to apply a delta to).
 @derive(Copy)
 struct GtTargetRef {
     pub apos: i64
     pub anrm: i64
+    /// TANGENT delta accessor (part 26; -1 = absent). Role/span/count validated
+    /// in gt_process_prim (GLTF_E_MORPH class); the delta's w component is
+    /// read-but-unused (handedness is not blended).
+    pub atan: i64
     pub ignored: u64
 }
 
@@ -2926,7 +2958,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                                          return .None
                                                      }
                                                      if gt_obj_ext_refuse(tenv, mut err) { return .None }
-                                                     let tgt = GtTargetRef { apos: -1i64, anrm: -1i64, ignored: 0u64 }
+                                                     let tgt = GtTargetRef { apos: -1i64, anrm: -1i64, atan: -1i64, ignored: 0u64 }
                                                      let fs2 = tenv.fields()
                                                      let f2 = fs2.next(tenv)
                                                      while f2 is .Some(ff2) {
@@ -2948,10 +2980,16 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                                                      tgt.apos = ax2
                                                                  } else if key2 == "NORMAL" {
                                                                      tgt.anrm = ax2
+                                                                 } else if key2 == "TANGENT" {
+                                                                     // Part 26: the TANGENT delta moved OUT of the ignored-
+                                                                     // with-report bucket into the applied lane (the R137 base-
+                                                                     // TANGENT precedent). Role/span/count validate in
+                                                                     // gt_process_prim (GLTF_E_MORPH class); the blend applies
+                                                                     // it alongside position/normal.
+                                                                     tgt.atan = ax2
                                                                  } else {
-                                                                     // TANGENT deltas + unknown keys:
-                                                                     // recognized-but-unapplied (see
-                                                                     // GtTargetRef); reported per key.
+                                                                     // Unknown keys: recognized-but-unapplied (see GtTargetRef);
+                                                                     // reported per key.
                                                                      tgt.ignored = tgt.ignored + 1u64
                                                                  }
                                                              }
@@ -4554,7 +4592,7 @@ fn gt_read_indices(acc: GtAcc, bv: GtBv, buf: [u8], vert_n: u64, mut out: Vec<u6
 /// The TEXCOORD_1 stream (part 15: GLOBAL-vertex aligned, EMPTY when the
 /// primitive carries no TEXCOORD_1) rides the same way - boundary duplication
 /// carries it verbatim. Appends GltfMeshRec records to `out`.
-fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, uv1: Vec<Vec3>, tan: Vec<Vec3>, tanw: Vec<f32>, idx: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mpos: Vec<Vec3>, mnrm: Vec<Vec3>, mw: Vec<f32>, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
+fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, uv1: Vec<Vec3>, tan: Vec<Vec3>, tanw: Vec<f32>, idx: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mpos: Vec<Vec3>, mnrm: Vec<Vec3>, mtan: Vec<Vec3>, mw: Vec<f32>, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
     let vert_n = pos.len()
     let tri_n = idx.len() / 3u64
     let map = Vec.filled<i64>(vert_n, -1i64)
@@ -4572,7 +4610,7 @@ fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, uv1: Vec<Vec3>, 
         let new_n = na + nb + nc
         if cur_v.len() + new_n > MESH_MAX_VERTS || cur_i.len() + 3u64 > MESH_MAX_IDX {
             if cur_v.len() > 0u64 {
-                gt_emit_chunk(pos, nrm, uv, uv1, tan, tanw, cur_v, cur_i, node_i, mat_i, sv, skin_i, mpos, mnrm, mw, mut out, mut err)
+                gt_emit_chunk(pos, nrm, uv, uv1, tan, tanw, cur_v, cur_i, node_i, mat_i, sv, skin_i, mpos, mnrm, mtan, mw, mut out, mut err)
                 if gt_fail(err) { return .None }
             }
             cur_v = Vec.new<u64>()
@@ -4600,7 +4638,7 @@ fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, uv1: Vec<Vec3>, 
         t = t + 1u64
     }
     if cur_v.len() > 0u64 {
-        gt_emit_chunk(pos, nrm, uv, uv1, tan, tanw, cur_v, cur_i, node_i, mat_i, sv, skin_i, mpos, mnrm, mw, mut out, mut err)
+        gt_emit_chunk(pos, nrm, uv, uv1, tan, tanw, cur_v, cur_i, node_i, mat_i, sv, skin_i, mpos, mnrm, mtan, mw, mut out, mut err)
         if gt_fail(err) { return .None }
     }
     return .Some(())
@@ -4616,15 +4654,18 @@ fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, uv1: Vec<Vec3>, 
 /// The TEXCOORD_1 stream (part 15; EMPTY = no TEXCOORD_1 attribute) copies by
 /// global id the same way - a duplicated boundary vertex carries its source
 /// uv1 VERBATIM (the R137 tangent-chunking witness precedent extended).
-fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, uv1: Vec<Vec3>, tan: Vec<Vec3>, tanw: Vec<f32>, cur_v: Vec<u64>, cur_i: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mpos: Vec<Vec3>, mnrm: Vec<Vec3>, mw: Vec<f32>, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
+fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, uv1: Vec<Vec3>, tan: Vec<Vec3>, tanw: Vec<f32>, cur_v: Vec<u64>, cur_i: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mpos: Vec<Vec3>, mnrm: Vec<Vec3>, mtan: Vec<Vec3>, mw: Vec<f32>, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
     let m = mesh_new()
     let svs = Vec.new<GltfSkinVert>()
     // Morph streams: target-major flat, chunk-local vertex order (the record
-    // layout gltf_morph_local reads: [j * vert_n + vi]).
+    // layout gltf_morph_local reads: [j * vert_n + vi]). Part 26: the TANGENT
+    // delta stream (mtan) rides the SAME global-id copy as pos/nrm - a
+    // duplicated boundary vertex carries its source tangent delta VERBATIM.
     let vn_g = pos.len()
     let t_n = mw.len()
     let mps = Vec.new<Vec3>()
     let mns = Vec.new<Vec3>()
+    let mts = Vec.new<Vec3>()
     let mj = 0u64
     while mj < t_n {
         let mvi = 0u64
@@ -4632,6 +4673,7 @@ fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, uv1: Vec<Vec3>, 
             let g = cur_v[mvi]
             mps.push(mpos[mj * vn_g + g])
             mns.push(mnrm[mj * vn_g + g])
+            mts.push(mtan[mj * vn_g + g])
             mvi = mvi + 1u64
         }
         mj = mj + 1u64
@@ -4676,7 +4718,7 @@ fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, uv1: Vec<Vec3>, 
         }
         ii = ii + 1u64
     }
-    out.push(GltfMeshRec { mesh: m, material: mat_i, node: node_i, skin: skin_i, skin_verts: svs, morph_pos: mps, morph_nrm: mns, morph_w: mw.clone() })
+    out.push(GltfMeshRec { mesh: m, material: mat_i, node: node_i, skin: skin_i, skin_verts: svs, morph_pos: mps, morph_nrm: mns, morph_tan: mts, morph_w: mw.clone() })
     return .Some(())
 }
 
@@ -4910,6 +4952,30 @@ fn gt_check_morph_role(parsed: GtParsed, acc_i: i64, want_ncomp: u64, position: 
             err = GLTF_E_MORPH
             return false
         }
+    }
+    return true
+}
+
+/// ROLE validation for a MORPH TANGENT delta accessor (part 26): mirrors the
+/// BASE TANGENT role EXACTLY - spec 3.7.3.1 fixes TANGENT as VEC4 FLOAT
+/// non-normalized, and a morph target's TANGENT delta is the same attribute
+/// role (the R138 lesson: component-type values per the repo's base-TANGENT
+/// validator, not a brief table). Every violation refuses in the GLTF_E_MORPH
+/// class (the morph domain owns these accessors - the POSITION/NORMAL morph
+/// delta precedent; the shared OOR range check upstream keeps E_INDEX). The
+/// delta's w component is NOT gated here (nor at read time): handedness is a
+/// discrete sign tied to the invariant UV layout and never blends (it rides the
+/// base frame verbatim), so the delta's w is read-but-unused - gating it would
+/// refuse spec-legal assets over a component the blend ignores.
+fn gt_check_morph_tangent_role(parsed: GtParsed, acc_i: i64, mut err: u64) -> bool {
+    if acc_i < 0i64 || acc_i.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_MORPH
+        return false
+    }
+    let acc = parsed.accs[acc_i.to_u64()]
+    if acc.ncomp != 4u64 || acc.ct != 5126u64 || acc.norm {
+        err = GLTF_E_MORPH
+        return false
     }
     return true
 }
@@ -5361,15 +5427,17 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
             vi = vi + 1u64
         }
     }
-    // Morph target delta streams (morph arc): per-target POSITION/NORMAL
+    // Morph target delta streams (morph arc): per-target POSITION/NORMAL/TANGENT
     // delta accessors, role + span + count validated (GLTF_E_MORPH class
     // throughout - the morph domain owns these accessors, the skin-attribute
     // precedent). Streams align 1:1 with global vertex ids and ride through
     // chunking by global id (boundary duplication carries them verbatim).
-    // Ignored target keys (TANGENT deltas, unknown keys) report per key.
+    // Ignored target keys (unknown keys) report per key; part 26 moved the
+    // TANGENT delta OUT of that bucket into the applied lane below.
     let t_n = prim.tgts.len()
     let mpos = Vec.new<Vec3>()
     let mnrm = Vec.new<Vec3>()
+    let mtan = Vec.new<Vec3>()
     let tj = 0u64
     while tj < t_n {
         let tgt = prim.tgts[tj]
@@ -5410,10 +5478,38 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
             }
         }
         gt_pad_zero(mut dnrm, vert_n)
+        // TANGENT delta (part 26): role mirrors the BASE TANGENT attribute
+        // EXACTLY (VEC4 FLOAT non-normalized - gt_check_morph_tangent_role);
+        // absent -> zero stream, so tangent-less targets keep base tangents
+        // bit-exact through the blend kernel's zero-delta fast path. The span
+        // gate is the shared gt_check_morph_span (elem = 4 * 4 = 16 bytes for
+        // VEC4 FLOAT); the count must align 1:1 with POSITION like every other
+        // delta role. gt_read_stream decodes all four components but keeps only
+        // xyz - the delta's w is read-but-UNUSED (handedness rides the base
+        // frame verbatim; see gt_check_morph_tangent_role). No finiteness gate
+        // here: the morph POSITION/NORMAL delta lanes carry none either (the
+        // house status quo - the w=0 identity fast path shields adversarial
+        // bytes at zero weight); a non-finite delta byte at nonzero weight is
+        // the shared documented residual.
+        let dtan = Vec.new<Vec3>()
+        if tgt.atan >= 0i64 {
+            if !gt_check_morph_tangent_role(parsed, tgt.atan, mut err) { return .None }
+            if !gt_check_morph_span(parsed, tgt.atan, mut err) { return .None }
+            let at2 = parsed.accs[tgt.atan.to_u64()]
+            let bt2 = parsed.bvs[at2.bv.to_u64()]
+            gt_read_stream(at2, bt2, parsed.bufs[bt2.buf.to_u64()].data.view_of(), mut dtan, mut err)
+            if gt_fail(err) { return .None }
+            if dtan.len() != vert_n {
+                err = GLTF_E_MORPH
+                return .None
+            }
+        }
+        gt_pad_zero(mut dtan, vert_n)
         let k2 = 0u64
         while k2 < vert_n {
             mpos.push(dpos[k2])
             mnrm.push(dnrm[k2])
+            mtan.push(dtan[k2])
             k2 = k2 + 1u64
         }
         tj = tj + 1u64
@@ -5450,7 +5546,7 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
         }
     }
     // Chunk + emit records.
-    gt_chunk_prim(pos, nrm, uv, uv1, tans, tanw, idx, node_i, prim.mat, sverts, skin_i, mpos, mnrm, mw_def, mut recs, mut err)
+    gt_chunk_prim(pos, nrm, uv, uv1, tans, tanw, idx, node_i, prim.mat, sverts, skin_i, mpos, mnrm, mtan, mw_def, mut recs, mut err)
     if gt_fail(err) { return .None }
     return .Some(())
 }
@@ -13353,6 +13449,22 @@ fn gt_bake_skinned_mesh(src: Mesh, svs: Vec<GltfSkinVert>, bones: Vec<Mat4>, bon
 //                                     keep normals bit-faithful at every
 //                                     weight. Documented approximation vs
 //                                     true normal-matrix treatment.)
+//   t' = normalize(t + sum_j w_j * dt_j)   (TANGENT deltas, part 26; the SAME
+//                                     direction-vector treatment as normals -
+//                                     renormalize ONLY when the blended delta
+//                                     is nonzero, zero delta sum emits the base
+//                                     tangent BIT-EXACTLY. Only the DIRECTION
+//                                     xyz blends: HANDEDNESS (tan_w) is a
+//                                     discrete sign tied to the invariant UV
+//                                     layout (UVs ride verbatim through morphs),
+//                                     so it stays the base value VERBATIM -
+//                                     mesh_transform + the skin bake pass it
+//                                     verbatim for the same reason, and blending
+//                                     signs could corrupt the tan_w == 0 ABSENT
+//                                     sentinel. A morph TANGENT delta over a
+//                                     tangent-less base (tan_w == 0) is INERT -
+//                                     the four-way selection routes it to the
+//                                     non-tangent calls, base stays absent.)
 // IDENTITY FAST PATH: all weights exactly zero emit the base vertex
 // BIT-EXACTLY (the w=0 oracle witness; also shields the identity from
 // non-finite delta bytes in adversarial buffers - the base POSITION stream
@@ -13387,10 +13499,10 @@ fn gt_morph_local(rec: GltfMeshRec, w: Vec<f32>) -> Mesh {
             fj = fj + 1u64
         }
         if fz {
-            // Part 13: base tangents ride morph bakes VERBATIM (morph
-            // TANGENT deltas stay UNAPPLIED - frame blending is a documented
-            // deferral; the base frame survives so NRM keeps working through
-            // morphs). Gated on tan_w != 0 for byte-identity.
+            // Part 13: base tangents ride morph bakes VERBATIM at zero weight
+            // (the w=0 bit-identity oracle witness; part 26 keeps this - a
+            // zero-weight morph leaves the base tangent frame untouched). Gated
+            // on tan_w != 0 for byte-identity.
             // Part 15: uv1 rides the same verbatim treatment (UVs are not
             // spatial vectors); the four-way selection keeps every
             // pre-existing path byte-identical (uv1_on false => the exact
@@ -13431,15 +13543,47 @@ fn gt_morph_local(rec: GltfMeshRec, w: Vec<f32>) -> Mesh {
                 dnz = dnz + wj * d.z
                 nj = nj + 1u64
             }
+            // Tangent delta accumulation (part 26; same fixed target order and
+            // per-component acc = acc + w_j * dt_j expression tree as position/
+            // normal - the oracle mirrors ONE tree across all three roles). The
+            // stream carries xyz only (the delta's w was dropped at read time):
+            // handedness is a discrete sign tied to the invariant UV layout and
+            // NEVER blends (it rides the base frame verbatim below).
+            let dtx = 0.0f32
+            let dty = 0.0f32
+            let dtz = 0.0f32
+            let tj = 0u64
+            while tj < t_n {
+                let d = rec.morph_tan[tj * vn + vi]
+                let wj = w[tj]
+                dtx = dtx + wj * d.x
+                dty = dty + wj * d.y
+                dtz = dtz + wj * d.z
+                tj = tj + 1u64
+            }
             // Zero-delta fast paths keep the base components BIT-EXACT.
             let np = if dpx == 0.0f32 && dpy == 0.0f32 && dpz == 0.0f32 { vt.pos } else { v3(vt.pos.x + dpx, vt.pos.y + dpy, vt.pos.z + dpz) }
             let nn = if dnx == 0.0f32 && dny == 0.0f32 && dnz == 0.0f32 { vt.normal } else { v3_norm(v3(vt.normal.x + dnx, vt.normal.y + dny, vt.normal.z + dnz)) }
-            // Part 13: base tangents verbatim (see the fast-path note).
-            // Part 15: uv1 rides verbatim too (see the fast-path note).
+            // Tangent blend (part 26): direction-only, mirroring the normal
+            // treatment - renormalize ONLY when the blended delta is nonzero (a
+            // zero delta sum emits the base tangent BIT-EXACTLY, so position-
+            // only / tangent-less targets and the absent-sentinel ride keep base
+            // frames bit-faithful). Handedness (tan_w) is NOT blended: it is a
+            // sign (+/-1), not a direction, and stays the base value verbatim
+            // (mesh_transform + the skin bake pass it verbatim for the same
+            // reason; blending signs could corrupt the tan_w == 0 ABSENT
+            // sentinel). Base-absent vertices (tan_w == 0) route to the non-
+            // tangent calls below - a morph TANGENT delta over a tangent-less
+            // base is INERT (there is no frame to apply a delta to).
+            let nt = if dtx == 0.0f32 && dty == 0.0f32 && dtz == 0.0f32 { v3(vt.tan_x, vt.tan_y, vt.tan_z) } else { v3_norm(v3(vt.tan_x + dtx, vt.tan_y + dty, vt.tan_z + dtz)) }
+            // Part 15: uv1 rides verbatim too (UVs are not spatial vectors).
+            // The tangent branches carry the BLENDED frame nt (base frame when
+            // the delta sum is zero); the uv1-on-only / plain branches ignore nt
+            // (base tangent absent => byte-identical to the pre-part-26 calls).
             if vt.tan_w != 0.0f32 && vt.uv1_on {
-                mesh_add_vert_tan_uv1(mut m, np, nn, vt.u, vt.v, v3(vt.tan_x, vt.tan_y, vt.tan_z), vt.tan_w, vt.uv1_u, vt.uv1_v)
+                mesh_add_vert_tan_uv1(mut m, np, nn, vt.u, vt.v, nt, vt.tan_w, vt.uv1_u, vt.uv1_v)
             } else if vt.tan_w != 0.0f32 {
-                mesh_add_vert_tan(mut m, np, nn, vt.u, vt.v, v3(vt.tan_x, vt.tan_y, vt.tan_z), vt.tan_w)
+                mesh_add_vert_tan(mut m, np, nn, vt.u, vt.v, nt, vt.tan_w)
             } else if vt.uv1_on {
                 mesh_add_vert_uv1(mut m, np, nn, vt.u, vt.v, vt.uv1_u, vt.uv1_v)
             } else {

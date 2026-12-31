@@ -224,6 +224,24 @@ const HOV_R: u8 = 48u8
 const HOV_G: u8 = 58u8
 const HOV_B: u8 = 78u8
 
+/// Tree-pane scrollbar colors (Arc D deepening part 30): the track (darker
+/// than the panel fill) + thumb (slate-gray, lighter than the track) of the
+/// hierarchy pane's visible position indicator for the wheel-only row window
+/// (the gap list's post-R149 item). Both distinct from EVERY chrome color
+/// (BG, PANEL, INK, DIM, ACC, WARN, CUR, EASE, BLEND, ADDL, the five curve
+/// hues, CV_BZ handle blue, SEL white, RSZ rose, the slate HOV tint, HGH
+/// green, the edit-field dark, the indent guides, the expand markers) by
+/// exact RGB, so the pixel probes count them as their own regions. Painted
+/// ONLY when the tree overflows the painted band (visible rows >
+/// SE_TREE_ROWS_CAP): small trees paint NOTHING (every pre-part-30 frame
+/// stays byte-identical - the additive-witness contract).
+const SBTRK_R: u8 = 16u8
+const SBTRK_G: u8 = 17u8
+const SBTRK_B: u8 = 22u8
+const SBTHB_R: u8 = 95u8
+const SBTHB_G: u8 = 105u8
+const SBTHB_B: u8 = 125u8
+
 /// Preview-hover highlight stroke (Arc D deepening part 17): pure green -
 /// the wireframe edge overlay of the mesh node under the pointer in the 3D
 /// preview pane (the Godot viewport-hover idiom's edge-overlay treatment).
@@ -517,7 +535,8 @@ fn se_r_tree_label(mut fb: niubee.runtime.Framebuffer, text: str, x: u64, y: u64
     }
 }
 
-/// Node tree panel: header, selection accent, scroll-windowed row paint.
+/// Node tree panel: header, selection accent, scroll-windowed row paint,
+/// overflow-gated scrollbar affordance (Arc D deepening part 30).
 /// Scroll-aware (Arc D deepening part 29): `scroll` names the first visible
 /// tree row (the wheel-scroll row window - the tl_scroll/prop_scroll
 /// precedent). The pane fits SE_TREE_ROWS_CAP whole rows; content beyond
@@ -619,6 +638,37 @@ fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, sel
         let nname = d.nodes[row.node].name.clone()
         se_r_tree_label(mut fb, nname, tx, ry + 2u64)
         i = i + 1u64
+    }
+    // Scrollbar affordance (Arc D deepening part 30): the vertical track +
+    // thumb showing the wheel-scroll position - the visible position
+    // indicator the gap list asked for (R149 landed wheel-only scrolling
+    // with NO visible state). Painted LAST inside the pane (over the row
+    // glyphs, the hover tint and the selection accent's right margin), so
+    // the bar stays countable on top like every chrome overlay. Gated on
+    // OVERFLOW (visible rows > SE_TREE_ROWS_CAP, equivalently smax > 0):
+    // small trees paint NOTHING (every pre-part-30 frame stays byte-
+    // identical - the additive-witness contract; the BF small-tree probe
+    // pins it). Geometry rides the CORE getters (se_tree_sb_x /
+    // se_tree_thumb_h / se_tree_thumb_y - the oracle suite pins them
+    // element-wise): thumb height proportional to visible/capacity, thumb
+    // position proportional to scroll/max_scroll, both integer-exact (the
+    // R138 lesson: floor division, no float round trips). PASSIVE indicator
+    // (documented decision): the wheel remains the ONLY scroll input - a
+    // left-button thumb drag would collide with the click router's tree-row
+    // select AND need the visible-row count mirrored into the Copy State
+    // (it is not: the se_ptr_reply gate could not carve the thumb band
+    // cheaply); the middle button stays preview-only per R148. The row
+    // mapping is UNCHANGED by the bar (paint and pick ride the SAME
+    // se_tree_row_at_scrolled offset - the R148/R149 picker-threading
+    // invariant holds by construction; a press over the bar selects the row
+    // behind it exactly as before).
+    if vrows.len() > TREE_ROWS_CAP && lay.tree_w >= niubee.runtime.SE_TREE_SB_W + 2u64 {
+        let sbx = niubee.runtime.se_tree_sb_x(lay)
+        let sbh = niubee.runtime.se_tree_sb_track_h()
+        let thb = niubee.runtime.se_tree_thumb_h(vrows.len())
+        let thy = niubee.runtime.se_tree_thumb_y(vrows.len(), soff)
+        niubee.runtime.fb_fill_rect(mut fb, sbx, TREE_ROWS_Y0, niubee.runtime.SE_TREE_SB_W, sbh, SBTRK_R, SBTRK_G, SBTRK_B)
+        niubee.runtime.fb_fill_rect(mut fb, sbx, thy, niubee.runtime.SE_TREE_SB_W, thb, SBTHB_R, SBTHB_G, SBTHB_B)
     }
 }
 

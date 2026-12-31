@@ -5146,33 +5146,25 @@ test "rigid prop: R27 damped drift class seed 93155 - in-window re-sleep, contai
     assert rpt_r27_damped_drift_run(93155u64)
 }
 
-// ------------------------------------------------- R29 correction observer ---
+// ------------------------------------------------- R29/R30 correction observer ---
 
-/// R29 prop-lane containment band (MEASURED figures + margin): the capped-
-/// tick final-pass corrections span 2.22e-4 .. 1.244e-3 m/s across the two
-/// seeded depths (n=12 seed 97012: 222-286 micro; n=16 seed 97016: 1035-
-/// 1244 micro - depth RAISES the tail, the convergence-rate picture the
-/// fixed lane's d14 figure anchors). The lower edge keeps the fixed lane's
-/// viability boundary verbatim (an eps <= 1e-4 gate NEVER fires - every
-/// measured floor sits above it, 2.2x margin at the worst draw); the upper
-/// edge carries ~4x margin over the worst measured draw as the divergence
-/// guard. Deeper chains than 16 scale the tail up further (the honest
-/// boundary - recorded not claimed, the R23/R25 cap-saturation shape).
-const RPT_R29_CORR_MIN: f32 = 1.0e-4f32
-const RPT_R29_CORR_MAX: f32 = 5.0e-3f32
-
-/// R29 deep-chain correction-observer lane (the seeded extension of the fixed
-/// suite's R29 witness): the plateau pin at adaptive-budget depths on seeded
-/// kicks - the regime the early-exit ticket targets (the R28 firewall lane's
-/// scene class). The observer-ON twins step the R28 firewall schedule (kick at
-/// tick 5, seeded magnitude); asserts:
-///   - non-vacuity: capped ticks exist (the transient genuinely caps - the
-///     early-exit question's target regime is exercised),
-///   - containment: every capped tick's final-pass correction sits in the band
-///     (MEASURED figures + margin; wider than the fixed lane's because depth
-///     and kick magnitude vary),
-///   - determinism: element-wise every step (rigid_states_equal now covers
-///     the corr lane),
+/// R30 deep-chain correction-observer lane (the RE-BASE of the R29 plateau
+/// containment): the seeded extension of the fixed suite's R30 witness, on the
+/// R28 firewall scene class at adaptive-budget depths. The R29 version pinned
+/// the PLATEAU (capped > 0; final-pass corrections 2.22e-4 .. 1.244e-3 m/s -
+/// the early-exit non-viability face); R30's tridiagonal direct solver
+/// collapsed the tail and the pin FIRED BY DESIGN (the re-evaluation event
+/// R149 PART 5 predicted). This re-base pins the COLLAPSE at the same seeded
+/// depths:
+///   - capped == 0 exactly (no tick runs the 80-pass ceiling anywhere in the
+///     window - pre-R30 the transient ran the budget on both depths),
+///   - max viters <= 8 (MEASURED 3: the exact solve + the Tikhonov-residue
+///     collection + the no-op exit; a revert to the geometric tail returns 80
+///     and fires),
+///   - final-pass correction < 1e-6 on EVERY tick (the plateau is gone - the
+///     final pass is a pure no-op; MEASURED 0.0),
+///   - determinism: element-wise every step (rigid_states_equal covers the
+///     corr lane),
 ///   - neutrality: an observer-OFF world matches the body state element-wise
 ///     every step (rpt_bodies_same - the recording reads state only).
 fn rpt_corr_observer_run(n: u64, seed: u64) -> bool {
@@ -5186,7 +5178,7 @@ fn rpt_corr_observer_run(n: u64, seed: u64) -> bool {
     let r = rng_new(seed)
     let (kick_mag, _r2) = rpt_range(r, 3.0f32, 5.0f32)
     let capped = 0u64
-    let corr_min = 1.0e9f32
+    let max_viters = 0u64
     let corr_max = 0.0f32
     let t = 0u64
     while t < 250u64 {
@@ -5200,26 +5192,116 @@ fn rpt_corr_observer_run(n: u64, seed: u64) -> bool {
         rigid_step(mut wc, dt, g)
         assert rigid_states_equal(wa, wb)
         assert rpt_bodies_same(wa, wc)
-        if wa.last_vel_iters >= 80u64 {
-            capped = capped + 1u64
-            let c = wa.last_vel_corr
-            if c < corr_min { corr_min = c }
-            if c > corr_max { corr_max = c }
-        }
+        if wa.last_vel_iters >= 80u64 { capped = capped + 1u64 }
+        if wa.last_vel_iters > max_viters { max_viters = wa.last_vel_iters }
+        let c = wa.last_vel_corr
+        if c > corr_max { corr_max = c }
         t = t + 1u64
     }
-    // Non-vacuity: the transient genuinely caps (the deep chain's velocity
-    // lane runs its budget - the early-exit question's target regime).
-    assert capped > 0u64
-    // Containment band (the RPT_R29_CORR_MIN/MAX doc carries the measured
-    // figures + margin; the lower edge IS the fixed lane's viability
-    // boundary - an eps <= 1e-4 gate never fires on any capped tick).
-    assert corr_min > RPT_R29_CORR_MIN
-    assert corr_max < RPT_R29_CORR_MAX
+    // Collapse face 1: no capped tick anywhere (pre-R30: the deep chains'
+    // velocity lane ran the full budget on the transient - the plateau's
+    // target regime; post-R30: the one-shot solve converges inside any sane
+    // budget and the existing no-op exit collects the surplus).
+    assert capped == 0u64
+    // Collapse face 2: the iteration ceiling (the O(1) convergence face).
+    assert max_viters <= 8u64
+    // Collapse face 3: the plateau is gone (the final pass is a pure no-op -
+    // the old band's 1e-4 viability floor sat ~2 orders above the deadband).
+    assert corr_max < 1.0e-6f32
     return true
 }
 
-test "rigid prop: R29 deep-chain correction observer - the plateau holds across seeded depths (early-exit non-viability containment)" {
+test "rigid prop: R30 deep-chain correction observer - the direct-solve collapse holds across seeded depths (R29 plateau-pin re-base)" {
     assert rpt_corr_observer_run(12u64, 97012u64)
     assert rpt_corr_observer_run(16u64, 97016u64)
+}
+
+// ------------------------------------------------- R30 chain direct-solve ---
+
+/// R30 deep-chain direct-solve lane (the landing's property-suite face): the
+/// seeded deep chains (depths 12/16 - beyond the shipped depth class) under
+/// the tridiagonal direct solver, DAMPED (the R27 closure class) - convergence
+/// containment + determinism + non-vacuity + the FIXED-POINT-UNCHANGED guard
+/// in one place. Per-tick faces:
+///   - the per-joint error stays inside the R28-firewall-class band
+///     (RPT_TOL_JOINT_ERR): the fixed point is UNCHANGED - the direct solve
+///     targets the SAME system the block descent iterates (its exact solution
+///     instead of its geometric approximation), so the settled/deadband face
+///     holds at the seeded depths;
+///   - last_vel_iters <= 8 every tick (the O(1) collapse: the geometric tail
+///     never returns mid-window - the R29 plateau's death face);
+///   - determinism: element-wise twin every step through the re-sleep
+///     transition;
+///   - non-vacuity: the kick genuinely re-entered the transient (max L1 speed
+///     well above the sleep floor - real dynamics, not an artifact);
+///   - closure: the damped chain RE-SLEEPS inside the window (the disturbed
+///     class's physical-dissipation closure - the direct-solve lane changes
+///     neither the damping nor the sleep criterion; a stalled decay or a
+///     never-sleeping chain fires here).
+fn rpt_r30_direct_run(n: u64, seed: u64) -> bool {
+    let wa = rpt_deep_chain_build(n)
+    let wb = rpt_deep_chain_build(n)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let r = rng_new(seed)
+    let (kick_mag, _r2) = rpt_range(r, 3.0f32, 5.0f32)
+    // The R27 damped class: the typical value on every body.
+    let bi = 0u64
+    while bi < wa.bodies.len() {
+        wa.bodies[bi].lin_damp = RPT_LINDAMP_TYPICAL
+        wb.bodies[bi].lin_damp = RPT_LINDAMP_TYPICAL
+        bi = bi + 1u64
+    }
+    let nj = wa.joints.len()
+    let max_err = 0.0f32
+    let max_speed = 0.0f32
+    let max_viters = 0u64
+    let slept_at = 0u64
+    let t = 0u64
+    while t < 450u64 {
+        if t == 5u64 {
+            assert rigid_apply_impulse(mut wa, n - 1u64, v3(kick_mag, 0.0f32, 0.0f32))
+            assert rigid_apply_impulse(mut wb, n - 1u64, v3(kick_mag, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step through the re-sleep.
+        assert rigid_states_equal(wa, wb)
+        let ji = 0u64
+        while ji < nj {
+            let e = rpt_joint_err(wa, ji)
+            if e > max_err { max_err = e }
+            ji = ji + 1u64
+        }
+        if wa.last_vel_iters > max_viters { max_viters = wa.last_vel_iters }
+        let li = 0u64
+        while li < wa.bodies.len() {
+            let s = rb_speed_l1(wa.bodies[li].lin_vel)
+            if s > max_speed { max_speed = s }
+            li = li + 1u64
+        }
+        if (slept_at == 0u64) && (t > 40u64) {
+            if rpt_sleep_count(wa) == wa.bodies.len() { slept_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // Fixed-point-unchanged guard: the per-joint error stays inside the
+    // R28-firewall-class band at the seeded depths (the direct solve reaches
+    // the SAME fixed point - this is the containment face).
+    assert max_err < RPT_TOL_JOINT_ERR
+    // Convergence containment: the O(1) collapse holds every tick.
+    assert max_viters <= 8u64
+    // Non-vacuity: the kick genuinely re-entered the transient.
+    assert max_speed > 1.0f32
+    // Closure: the damped chain re-sleeps inside the window (the R27 class's
+    // measured ~345 at depth 14 undamped... the damped class's band; the
+    // seeded depths 12/16 land inside the legacy 500-tick consumer window).
+    assert slept_at > 30u64
+    assert slept_at <= 500u64
+    return true
+}
+
+test "rigid prop: R30 deep-chain direct-solve lane - damped seeded depths hold the fixed point, collapse the iterations, and re-sleep" {
+    assert rpt_r30_direct_run(12u64, 98012u64)
+    assert rpt_r30_direct_run(16u64, 98016u64)
 }

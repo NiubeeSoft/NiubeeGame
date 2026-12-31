@@ -1,6 +1,18 @@
 #!/usr/bin/env python3
 """Oracle generator for the glTF morph-target arc (Arc A deepening part 3).
 
+STALENESS WARNING (R150 integration, lead): THIS GENERATOR IS OUT OF SYNC with
+runtime/gltf_morph_test_data.blood as of Arc A part 26 (morph TANGENT deltas).
+The runtime file was regenerated with: MRC's morph TANGENT fixed to a real VEC4
+FLOAT delta (was VEC3 NORMAL - legal only under the old ignore path that never
+read/validated it), plus the new MRT asset (tangent-delta blend oracles, handedness
+rides verbatim). Running THIS script would CLOBBER those part-26 changes and break
+the MRT tests. The runtime file is currently SOURCE-OF-TRUTH; its provenance header
+documents the lineage. Do NOT run this generator until it is ported to the part-26
+logic (the part-26 generator lived in ephemeral /tmp - see the runtime file's
+carry-over note). The demo-side output (glb_morph_data.blood) is UNAFFECTED by
+part 26 (the morph-tangent blend is CPU-side; GPU/demo layouts unchanged).
+
 Emits TWO files:
   runtime/gltf_morph_test_data.blood     - unit-test assets + oracle constants
                                            (namespace niubee.runtime)

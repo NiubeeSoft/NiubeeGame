@@ -1995,24 +1995,337 @@ test "gltf: morph - byte-weights sampler decodes normalized + mesh.weights fallb
     }
 }
 
-test "gltf: morph - zeros defaults pass through + TANGENT delta ignore report" {
+test "gltf: morph - zeros defaults pass through + TANGENT delta report LIFTED" {
     let imp = gltf_import(MRC_GLB)
     assert imp.ok
-    // Exactly one ignored-attribute report: the TANGENT delta key on T0
-    // (recognized-but-unapplied; the delta accessor is never read).
+    // PART 26 PIN FLIP (morph TANGENT delta application): the ignore-report
+    // count dropped 1 -> 0. The TANGENT delta key on T0 moved OUT of the
+    // ignored-with-report bucket into the applied lane (the R137 base-TANGENT
+    // precedent): it is now recognized + parsed (a REAL VEC4 FLOAT accessor,
+    // acc 9) instead of being counted as ignored. MRC_REPORT_N pins the new
+    // count (0). The flip is justified by the spec role: a morph target's
+    // TANGENT delta is a first-class delta (spec 3.7.3.1 attribute role), and
+    // part 26 applies it alongside position/normal.
     assert gt_count_kind(imp.reports, GLTF_R_ATTR_IGNORED) == MRC_REPORT_N
     // No weights arrays anywhere -> zeros defaults.
     let r = imp.meshes[0]
     assert r.morph_w.len() == MOR_TARGET_N
     assert r.morph_w[0] == 0.0f32
     assert r.morph_w[1] == 0.0f32
+    // Part 26 acceptance side: the TANGENT delta WAS parsed into the record's
+    // morph_tan stream (target-major, 2 targets x 24 verts). T0 carries the
+    // delta (xyz (1,0,0) - non-zero, proving the accessor was READ, not just
+    // recognized); T1 has NO TANGENT key -> its zero stream rides (the
+    // absent-sentinel path). Element-wise, never folded.
+    assert r.morph_tan.len() == 2u64 * MOR_VERT_N
+    let i = 0u64
+    while i < MOR_VERT_N {
+        assert r.morph_tan[i].x == 1.0f32
+        assert r.morph_tan[i].y == 0.0f32
+        assert r.morph_tan[i].z == 0.0f32
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < MOR_VERT_N {
+        let d = r.morph_tan[MOR_VERT_N + j]
+        assert d.x == 0.0f32 && d.y == 0.0f32 && d.z == 0.0f32
+        j = j + 1u64
+    }
     // The static pose passes the base mesh through BIT-EXACTLY (the identity
-    // fast path fires at every vertex; equal to the flat lane).
+    // fast path fires at every vertex; equal to the flat lane). The base
+    // carries NO TANGENT, so the applied T0 delta is INERT here (zero weights).
     let st = gltf_pose_world_meshes(imp, -1i64, 0.0f32)
     assert st.is_some()
     let wm = gltf_world_meshes(imp)
     if st is .Some(sv) {
         assert gts_mesh_full_eq(sv[0], wm[0])
+    }
+    // Part 26 inertness witness: drive a NON-ZERO weight (T0 spire) and the
+    // output STILL carries NO tangent (tan_w == 0 everywhere). A morph TANGENT
+    // delta over a tangent-less base has no frame to apply to - the four-way
+    // selection routes tangent-less vertices to the non-tangent calls, so the
+    // delta cannot conjure a tangent frame out of nothing.
+    let mzo = gltf_morphed_world_meshes(imp, 0i64, gts_f32v([1.0f32, 0.0f32]))
+    assert mzo.is_some()
+    if mzo is .Some(mz) {
+        let q = 0u64
+        while q < mz.vert_n {
+            assert mz.verts[q].tan_w == 0.0f32
+            q = q + 1u64
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MORPH TANGENT DELTA witnesses (Arc A deepening part 26). The morph target's
+// TANGENT delta moved OUT of the ignored-with-report bucket into the applied
+// lane: gt_morph_local now blends a target's tangent DIRECTION alongside
+// position/normal (weight-scaled accumulation, zero-delta fast path keeps the
+// base tangent BIT-EXACT, renormalize-when-nonzero mirrors the normal
+// treatment), while HANDEDNESS (tan_w) rides the base frame VERBATIM (a sign
+// tied to the invariant UV layout - never blended). Oracles come from
+// runtime/gltf_morph_test_data.blood (MRT asset): the numpy-f32 mirror extends
+// morph_vert with the tangent lane AND the mesh_transform world stage's second
+// renormalization (double-normalization, the normal witness's stage pattern),
+// so every comparison is element-wise EXACT. THE GPU LANE IS UNTOUCHED
+// (mesh_flatten/mesh_flatten_tan skip tangents - the blend is CPU-side).
+// ---------------------------------------------------------------------------
+
+/// Tangent-direction stream element-wise exact comparison (flat [f32], stride
+/// 3): compares m.verts[i].tan_x/y/z against exp[i*3 ..].
+fn gtm_tan_eq(m: Mesh, exp: [f32], vert_n: u64) -> bool {
+    if m.vert_n != vert_n { return false }
+    let i = 0u64
+    while i < vert_n {
+        let vt = m.verts[i]
+        if vt.tan_x != exp[i * 3u64] { return false }
+        if vt.tan_y != exp[i * 3u64 + 1u64] { return false }
+        if vt.tan_z != exp[i * 3u64 + 2u64] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Handedness stream element-wise exact comparison (flat [f32], stride 1):
+/// compares m.verts[i].tan_w against exp[i] (the verbatim-ride pin).
+fn gtm_hw_eq(m: Mesh, exp: [f32], vert_n: u64) -> bool {
+    if m.vert_n != vert_n { return false }
+    let i = 0u64
+    while i < vert_n {
+        if m.verts[i].tan_w != exp[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+test "gltf: morph tangent - MRT import shape + base tangent + delta streams element-wise" {
+    let imp = gltf_import(MRT_GLB)
+    assert imp.ok
+    // No reports: every attribute key recognized (incl. the base TANGENT),
+    // NORMAL present (spec 3.7.3.1 demands it alongside tangents), no ignored
+    // keys, no animation on this asset.
+    assert imp.reports.len() == 0u64
+    assert imp.nodes.len() == 1u64
+    assert imp.meshes.len() == 1u64
+    assert imp.anims.len() == 0u64
+    let r = imp.meshes[0]
+    assert r.morph_w.len() == MRT_TARGET_N
+    assert r.mesh.vert_n == MRT_VERT_N
+    // Base TANGENT stored on EVERY vertex: (1,0,0) with handedness +1 (the
+    // R137 storage lane), element-wise; uv1 ABSENT (no TEXCOORD_1 on this
+    // asset - the tan-only construction path).
+    let i = 0u64
+    while i < r.mesh.vert_n {
+        let vt = r.mesh.verts[i]
+        assert vt.tan_x == 1.0f32
+        assert vt.tan_y == 0.0f32
+        assert vt.tan_z == 0.0f32
+        assert vt.tan_w == 1.0f32
+        assert !vt.uv1_on
+        i = i + 1u64
+    }
+    // Raw delta streams (target-major, chunk-permuted): 2 targets x 24 verts.
+    assert r.morph_pos.len() == 2u64 * MRT_VERT_N
+    assert r.morph_nrm.len() == 2u64 * MRT_VERT_N
+    assert r.morph_tan.len() == 2u64 * MRT_VERT_N
+    // The TANGENT delta streams ride VEC4 accessors but the record stores xyz
+    // only (the w component is dropped at read - handedness never blends).
+    // Compare the record's Vec<Vec3> against the generated stride-4 streams
+    // (witnesses BOTH the chunker permutation AND the w-drop), element-wise.
+    let j = 0u64
+    while j < MRT_VERT_N {
+        let d = r.morph_tan[j]
+        assert d.x == MRT_T0T[j * 4u64]
+        assert d.y == MRT_T0T[j * 4u64 + 1u64]
+        assert d.z == MRT_T0T[j * 4u64 + 2u64]
+        let e = r.morph_tan[MRT_VERT_N + j]
+        assert e.x == MRT_T1T[j * 4u64]
+        assert e.y == MRT_T1T[j * 4u64 + 1u64]
+        assert e.z == MRT_T1T[j * 4u64 + 2u64]
+        j = j + 1u64
+    }
+    // Position/normal delta streams (stride 3) match the generated tables.
+    assert gtm_v3_range(r.morph_pos, 0u64, MRT_VERT_N, MRT_T0P, 0u64)
+    assert gtm_v3_range(r.morph_pos, MRT_VERT_N, MRT_VERT_N, MRT_T1P, 0u64)
+    // T0 has NO NORMAL key -> its normal delta is a ZERO stream (the
+    // absent-sentinel path keeps base normals bit-exact through the blend);
+    // T1 carries the top-face normal delta. Element-wise.
+    let z = 0u64
+    while z < MRT_VERT_N {
+        let d = r.morph_nrm[z]
+        assert d.x == 0.0f32 && d.y == 0.0f32 && d.z == 0.0f32
+        z = z + 1u64
+    }
+    assert gtm_v3_range(r.morph_nrm, MRT_VERT_N, MRT_VERT_N, MRT_T1N, 0u64)
+}
+
+test "gltf: morph tangent - blend oracle w=0 identity + pinned-weight exact (pos/nrm/tan/handedness)" {
+    let imp = gltf_import(MRT_GLB)
+    assert imp.ok
+    // w=(0,0): the identity fast path reproduces the base vertex BIT-EXACTLY
+    // through the kernel AND the world stage - positions, normals, tangents and
+    // handedness all element-wise exact vs the numpy mirror (the w=0 oracle
+    // witness extended to the tangent lane).
+    let w0o = gltf_morphed_world_meshes(imp, 0i64, gts_f32v([0.0f32, 0.0f32]))
+    assert w0o.is_some()
+    let wm = gltf_world_meshes(imp)
+    if w0o is .Some(m0) {
+        assert gts_pos_eq(m0, MRT_WID_POS, MRT_VERT_N)
+        assert gts_nrm_eq(m0, MRT_WID_NRM, MRT_VERT_N)
+        assert gtm_tan_eq(m0, MRT_WID_TAN, MRT_VERT_N)
+        assert gtm_hw_eq(m0, MRT_WID_HW, MRT_VERT_N)
+        // The classic fields also equal the flat lane (morph identity == no morph).
+        assert gts_mesh_full_eq(m0, wm[0])
+    }
+    // w=(1,0) spire+tangent: the UPPER verts' tangent renormalizes toward
+    // normalize((1,0.5,0)); the LOWER verts keep the base tangent (zero delta
+    // sum); positions/normals follow the part-3 kernel. Element-wise exact.
+    let wso = gltf_morphed_world_meshes(imp, 0i64, gts_f32v([1.0f32, 0.0f32]))
+    assert wso.is_some()
+    if wso is .Some(ws) {
+        assert gts_pos_eq(ws, MRT_WS_POS, MRT_VERT_N)
+        assert gts_nrm_eq(ws, MRT_WS_NRM, MRT_VERT_N)
+        assert gtm_tan_eq(ws, MRT_WS_TAN, MRT_VERT_N)
+        assert gtm_hw_eq(ws, MRT_WS_HW, MRT_VERT_N)
+    }
+    // w=(0,1) tilt+tangent: the UPPER verts' tangent renormalizes toward
+    // normalize((1,0,0.5)); T1's normal delta renormalizes the top face.
+    let wto = gltf_morphed_world_meshes(imp, 0i64, gts_f32v([0.0f32, 1.0f32]))
+    assert wto.is_some()
+    if wto is .Some(wt) {
+        assert gts_pos_eq(wt, MRT_WT_POS, MRT_VERT_N)
+        assert gts_nrm_eq(wt, MRT_WT_NRM, MRT_VERT_N)
+        assert gtm_tan_eq(wt, MRT_WT_TAN, MRT_VERT_N)
+        assert gtm_hw_eq(wt, MRT_WT_HW, MRT_VERT_N)
+    }
+    // w=(0.5,0.5): dyadic mid-blend of BOTH tangent deltas.
+    let wmo = gltf_morphed_world_meshes(imp, 0i64, gts_f32v([0.5f32, 0.5f32]))
+    assert wmo.is_some()
+    if wmo is .Some(wmid) {
+        assert gts_pos_eq(wmid, MRT_WMID_POS, MRT_VERT_N)
+        assert gts_nrm_eq(wmid, MRT_WMID_NRM, MRT_VERT_N)
+        assert gtm_tan_eq(wmid, MRT_WMID_TAN, MRT_VERT_N)
+        assert gtm_hw_eq(wmid, MRT_WMID_HW, MRT_VERT_N)
+    }
+    // w=(1,1): FULL accumulation - the UPPER verts' tangent sums BOTH targets'
+    // deltas ((0,0.5,0)+(0,0,0.5)) then double-renormalizes; the LOWER verts
+    // ride the base tangent verbatim; handedness +1 everywhere.
+    let wfo = gltf_morphed_world_meshes(imp, 0i64, gts_f32v([1.0f32, 1.0f32]))
+    assert wfo.is_some()
+    if wfo is .Some(wf) {
+        assert gts_pos_eq(wf, MRT_WFULL_POS, MRT_VERT_N)
+        assert gts_nrm_eq(wf, MRT_WFULL_NRM, MRT_VERT_N)
+        assert gtm_tan_eq(wf, MRT_WFULL_TAN, MRT_VERT_N)
+        assert gtm_hw_eq(wf, MRT_WFULL_HW, MRT_VERT_N)
+    }
+}
+
+test "gltf: morph tangent - delta-free verts verbatim + accumulation discrimination + handedness" {
+    let imp = gltf_import(MRT_GLB)
+    assert imp.ok
+    // Targeted witnesses that complement the oracle table above (each fires on
+    // a distinct mutation class). FULL=(1,1):
+    let mfo = gltf_morphed_world_meshes(imp, 0i64, gts_f32v([1.0f32, 1.0f32]))
+    assert mfo.is_some()
+    if mfo is .Some(mf) {
+        // (1) Handedness rides VERBATIM: every vertex keeps the base +1 sign
+        // (a blended/corrupted sign - or a zeroed sentinel - fires here).
+        let i = 0u64
+        while i < mf.vert_n {
+            assert mf.verts[i].tan_w == 1.0f32
+            i = i + 1u64
+        }
+        // (2) Accumulation discrimination: the FULL blend must differ from BOTH
+        // single-target blends on the delta-bearing verts (neither target alone
+        // produces the summed direction). Count vertices whose tangent differs
+        // from the S=(1,0) result; the delta-bearing (UPPER) set must all move.
+        let mso = gltf_morphed_world_meshes(imp, 0i64, gts_f32v([1.0f32, 0.0f32]))
+        assert mso.is_some()
+        if mso is .Some(ms) {
+            let moved = 0u64
+            let k = 0u64
+            while k < mf.vert_n {
+                let a = mf.verts[k]
+                let b = ms.verts[k]
+                if a.tan_x != b.tan_x || a.tan_y != b.tan_y || a.tan_z != b.tan_z {
+                    moved = moved + 1u64
+                }
+                k = k + 1u64
+            }
+            // Exactly the 12 UPPER verts carry a tangent delta (the generator's
+            // table); the other 12 ride verbatim and must NOT move.
+            assert moved == 12u64
+        }
+        // (3) Delta-free verts ride the base tangent BIT-EXACTLY: at least one
+        // vertex keeps (1,0,0) (a LOWER vert - the zero-delta fast path). The
+        // world stage renormalizes a unit vector to itself, so the base survives.
+        let kept = 0u64
+        let n = 0u64
+        while n < mf.vert_n {
+            let vt = mf.verts[n]
+            if vt.tan_x == 1.0f32 && vt.tan_y == 0.0f32 && vt.tan_z == 0.0f32 {
+                kept = kept + 1u64
+            }
+            n = n + 1u64
+        }
+        assert kept == 12u64
+    }
+    // Determinism: double-bake at FULL is element-wise identical (fixed loop
+    // orders, no RNG/clock/hash - the morph determinism contract extended).
+    let d1 = gltf_morphed_world_meshes(imp, 0i64, gts_f32v([1.0f32, 1.0f32]))
+    let d2 = gltf_morphed_world_meshes(imp, 0i64, gts_f32v([1.0f32, 1.0f32]))
+    assert d1.is_some() && d2.is_some()
+    if d1 is .Some(v1) && d2 is .Some(v2) {
+        assert gtm_tan_eq(v1, MRT_WFULL_TAN, MRT_VERT_N)
+        assert gtm_tan_eq(v2, MRT_WFULL_TAN, MRT_VERT_N)
+    }
+}
+
+test "gltf: morph tangent - determinism double import + double bake element-wise identical" {
+    // Same input -> identical output bytes (the determinism contract extended
+    // to the tangent lane): two INDEPENDENT imports of MRT_GLB produce
+    // element-wise-identical base tangents AND morph_tan delta streams, and
+    // two bakes at the same weights are identical. No folded hash anywhere.
+    let a = gltf_import(MRT_GLB)
+    let b = gltf_import(MRT_GLB)
+    assert a.ok && b.ok
+    assert a.meshes.len() == b.meshes.len()
+    let i = 0u64
+    while i < a.meshes.len() {
+        let ra = a.meshes[i]
+        let rb = b.meshes[i]
+        assert ra.morph_tan.len() == rb.morph_tan.len()
+        let j = 0u64
+        while j < ra.morph_tan.len() {
+            assert ra.morph_tan[j].x == rb.morph_tan[j].x
+            assert ra.morph_tan[j].y == rb.morph_tan[j].y
+            assert ra.morph_tan[j].z == rb.morph_tan[j].z
+            j = j + 1u64
+        }
+        let k = 0u64
+        while k < ra.mesh.vert_n {
+            assert ra.mesh.verts[k].tan_x == rb.mesh.verts[k].tan_x
+            assert ra.mesh.verts[k].tan_y == rb.mesh.verts[k].tan_y
+            assert ra.mesh.verts[k].tan_z == rb.mesh.verts[k].tan_z
+            assert ra.mesh.verts[k].tan_w == rb.mesh.verts[k].tan_w
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+    // Double bake at a NON-dyadic weight set (0.3, 0.6): element-wise identical.
+    let w = gts_f32v([0.3f32, 0.6f32])
+    let p1 = gltf_morphed_world_meshes(a, 0i64, w)
+    let p2 = gltf_morphed_world_meshes(b, 0i64, w)
+    assert p1.is_some() && p2.is_some()
+    if p1 is .Some(v1) && p2 is .Some(v2) {
+        let q = 0u64
+        while q < v1.vert_n {
+            assert v1.verts[q].tan_x == v2.verts[q].tan_x
+            assert v1.verts[q].tan_y == v2.verts[q].tan_y
+            assert v1.verts[q].tan_z == v2.verts[q].tan_z
+            assert v1.verts[q].tan_w == v2.verts[q].tan_w
+            q = q + 1u64
+        }
     }
 }
 
@@ -2081,7 +2394,7 @@ test "gltf: sampling kernel - weights LINEAR/STEP/clamp/key exactness" {
     assert gltf_samp_sample_weights(bad, 0.0f32).len() == 0u64
 }
 
-test "gltf: morph rejection battery (11 cases, codes + empty payloads)" {
+test "gltf: morph rejection battery (14 cases, codes + empty payloads)" {
     assert gtm_rj_case(MRR0_BYTES, MRR0_CODE, MRR0_NAME)
     assert gtm_rj_case(MRR1_BYTES, MRR1_CODE, MRR1_NAME)
     assert gtm_rj_case(MRR2_BYTES, MRR2_CODE, MRR2_NAME)
@@ -2093,6 +2406,11 @@ test "gltf: morph rejection battery (11 cases, codes + empty payloads)" {
     assert gtm_rj_case(MRR8_BYTES, MRR8_CODE, MRR8_NAME)
     assert gtm_rj_case(MRR9_BYTES, MRR9_CODE, MRR9_NAME)
     assert gtm_rj_case(MRR10_BYTES, MRR10_CODE, MRR10_NAME)
+    // Part 26: morph TANGENT delta malformations (the role + count gates must
+    // refuse in the GLTF_E_MORPH class - the morph domain owns these accessors).
+    assert gtm_rj_case(MRR11_BYTES, MRR11_CODE, MRR11_NAME)
+    assert gtm_rj_case(MRR12_BYTES, MRR12_CODE, MRR12_NAME)
+    assert gtm_rj_case(MRR13_BYTES, MRR13_CODE, MRR13_NAME)
 }
 
 test "gltf: morph determinism - double import + double bake element-wise identical" {

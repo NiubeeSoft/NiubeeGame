@@ -9277,3 +9277,189 @@ test "scene-editor: se_tree_row_at_scrolled maps the scroll window (round trip)"
     assert se_tree_row_at_scrolled(60u64, 5u64, SE_TREE_ROWS_Y0 + 3u64) == 5i64
     assert se_tree_row_at_scrolled(60u64, 0u64, SE_TREE_ROWS_Y0 + 3u64) == 0i64
 }
+
+test "scene-editor: se_tree_reveal - minimal reveal both directions, clamp ends, fail-safe forms" {
+    // Arc D deepening part 30: the auto-scroll-to-reveal math - the smallest
+    // scroll in [0, smax] that makes the selected row visible. Element-wise
+    // exact pins at the capacity boundary (45), the overflow shape (60 roots,
+    // smax 15) and the stale-input clamp; then the two property loops pin the
+    // GENERAL law (every row reveals within bounds + idempotence; every
+    // (window, row) pair takes the MINIMAL offset - up lands the row at the
+    // top, down lands it at the bottom slot CAP - 1, visible keeps the
+    // window). The R138 lesson applies: integer floor math only, no float
+    // round trips.
+    // --- pinned values (vis = 60, smax = 15) ---
+    assert se_tree_reveal(60u64, 44i64, 0u64) == 0u64   // last visible slot from the top: no move
+    assert se_tree_reveal(60u64, 45i64, 0u64) == 1u64   // first off-window row below: minimal 1
+    assert se_tree_reveal(60u64, 50i64, 0u64) == 6u64   // lands at the bottom slot (50 - 44)
+    assert se_tree_reveal(60u64, 59i64, 0u64) == 15u64  // the cap end (59 - 44 = smax)
+    assert se_tree_reveal(60u64, 49i64, 6u64) == 6u64   // visible in [6, 51): unchanged
+    assert se_tree_reveal(60u64, 50i64, 6u64) == 6u64   // bottom slot of the window: unchanged
+    assert se_tree_reveal(60u64, 51i64, 6u64) == 7u64   // one past the bottom: minimal 1 down
+    assert se_tree_reveal(60u64, 6i64, 6u64) == 6u64    // top slot: unchanged
+    assert se_tree_reveal(60u64, 5i64, 6u64) == 5u64    // above the window: up to it
+    assert se_tree_reveal(60u64, 0i64, 6u64) == 0u64    // the very top row
+    // Fail-safe forms: not found / out of range / empty forest -> unchanged.
+    assert se_tree_reveal(60u64, -1i64, 6u64) == 6u64
+    assert se_tree_reveal(60u64, 60i64, 6u64) == 6u64
+    assert se_tree_reveal(0u64, 0i64, 0u64) == 0u64
+    // Stale-high input clamps defensively, THEN reveals (heals upward).
+    assert se_tree_reveal(60u64, 10i64, 20u64) == 10u64
+    // Capacity boundaries: exactly-full tree never scrolls; one past it does.
+    assert se_tree_reveal(45u64, 44i64, 0u64) == 0u64
+    assert se_tree_reveal(46u64, 45i64, 0u64) == 1u64
+    assert se_tree_reveal(30u64, 29i64, 0u64) == 0u64
+    // --- property loop A: every row reveals within bounds + idempotence ---
+    let sel = 0i64
+    while sel < 60i64 {
+        let r = se_tree_reveal(60u64, sel, 0u64)
+        assert r <= 15u64
+        assert sel.to_u64() >= r
+        assert sel.to_u64() < r + SE_TREE_ROWS_CAP
+        assert se_tree_reveal(60u64, sel, r) == r
+        sel = sel + 1i64
+    }
+    // --- property loop B: minimality over EVERY (window, row) pair ---
+    let soff = 0u64
+    while soff <= 15u64 {
+        let s2 = 0i64
+        while s2 < 60i64 {
+            let su = s2.to_u64()
+            let r = se_tree_reveal(60u64, s2, soff)
+            if su < soff {
+                // Above the window: the minimal up-scroll lands it at the top.
+                assert r == su
+            } else if su >= soff + SE_TREE_ROWS_CAP {
+                // Below the window: the minimal down-scroll lands it at the
+                // bottom display slot (CAP - 1) - strictly one row past the
+                // current window's bottom edge at most.
+                assert r == su - SE_TREE_ROWS_CAP + 1u64
+                assert r > soff
+            } else {
+                // Visible: the window stays put.
+                assert r == soff
+            }
+            s2 = s2 + 1i64
+        }
+        soff = soff + 1u64
+    }
+}
+
+test "scene-editor: se_tree_reveal_of - doc-aware resolution, collapse-hidden fail-safe, pure-form agreement" {
+    // The composite form resolves the selected node's row through the SAME
+    // visible-row list navigation/hover/click ride, then rides se_tree_reveal.
+    let d = si_doc_new()
+    let i = 0u64
+    while i < 60u64 {
+        let nm = "N".clone()
+        std.text.push_u64(mut nm, i)
+        d.nodes.push(se_t_node(nm, "".clone(), 0.0f32, 0.0f32, 0.0f32))
+        i = i + 1u64
+    }
+    let vis = Vec.new<u64>()
+    vis.push(0u64); vis.push(1u64); vis.push(5u64); vis.push(45u64); vis.push(60u64)
+    // Pure-form agreement, element-wise over the pinned rows AND scrolls
+    // (the composite adds ONLY the node -> row-index walk on top).
+    let sc = 0u64
+    while sc < vis.len() {
+        let scroll = vis[sc]
+        let n = 0u64
+        while n < 60u64 {
+            let expect = se_tree_reveal(60u64, n.to_i64(), scroll)
+            assert se_tree_reveal_of(d, Vec.new<u64>(), n, scroll) == expect
+            n = n + 1u64
+        }
+        sc = sc + 1u64
+    }
+    // Pinned composites: off-window below / above / at the cap.
+    assert se_tree_reveal_of(d, Vec.new<u64>(), 50u64, 0u64) == 6u64
+    assert se_tree_reveal_of(d, Vec.new<u64>(), 6u64, 0u64) == 0u64
+    assert se_tree_reveal_of(d, Vec.new<u64>(), 59u64, 0u64) == 15u64
+    assert se_tree_reveal_of(d, Vec.new<u64>(), 5u64, 6u64) == 5u64
+    // Stale-high input heals through the composite too.
+    assert se_tree_reveal_of(d, Vec.new<u64>(), 50u64, 20u64) == 15u64
+    // Fail-safe forms return the input UNCHANGED: no selection, out-of-range
+    // node, and a selection hidden by an ancestor collapse (nothing to
+    // reveal - the renderer's defensive clamp covers a stale offset).
+    assert se_tree_reveal_of(d, Vec.new<u64>(), SE_NO_SEL, 6u64) == 6u64
+    assert se_tree_reveal_of(d, Vec.new<u64>(), 60u64, 6u64) == 6u64
+    // Hierarchical doc: Root(0) with children A(1), B(2); collapsing Root
+    // hides both - selecting A reveals NOTHING (scroll unchanged).
+    let h = si_doc_new()
+    h.nodes.push(se_t_node("Root".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    h.nodes.push(se_t_node("A".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32))
+    h.nodes.push(se_t_node("B".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let collapsed = Vec.new<u64>()
+    collapsed.push(0u64)
+    assert se_tree_reveal_of(h, collapsed, 1u64, 3u64) == 3u64
+    // Expanded again, A is row 1: visible - and the 3-row tree's smax = 0
+    // clamps the stale input to 0 (the defensive clamp heals it; the row
+    // itself reveals nothing because it never left the window).
+    let open = Vec.new<u64>()
+    assert se_tree_reveal_of(h, open, 1u64, 3u64) == 0u64
+    assert se_tree_reveal_of(h, open, 1u64, 0u64) == 0u64
+    // Empty forest: unchanged.
+    let e = si_doc_new()
+    assert se_tree_reveal_of(e, Vec.new<u64>(), 0u64, 7u64) == 7u64
+}
+
+test "scene-editor: se_tree scrollbar geometry - thumb proportionality, bounds, endpoint flush, sb x position" {
+    // Arc D deepening part 30: the affordance's geometry - integer-exact
+    // floor division (the R138 lesson: pin the TRUE invariant, never a float
+    // round trip). Track height = STATUS_Y - ROWS_Y0 = 540 = CAP * ROW_H.
+    assert se_tree_sb_track_h() == 540u64
+    assert se_tree_sb_track_h() == SE_TREE_ROWS_CAP * SE_TREE_ROW_H
+    // Default-layout x: tree_x 4 + tree_w 276 - 2px margin - 6px width = 272
+    // (flush with the hover/selection bands' right edge).
+    let lay = se_layout_default()
+    assert se_tree_sb_x(lay) == 272u64
+    // Thumb heights: proportional to visible/capacity, 0 = don't paint.
+    assert se_tree_thumb_h(45u64) == 0u64    // fits the band: no bar
+    assert se_tree_thumb_h(44u64) == 0u64
+    assert se_tree_thumb_h(46u64) == 528u64  // floor(540*45/46)
+    assert se_tree_thumb_h(60u64) == 405u64  // 540*45/60 exactly
+    assert se_tree_thumb_h(120u64) == 202u64 // floor(24300/120)
+    assert se_tree_thumb_h(1000u64) == 24u64
+    assert se_tree_thumb_h(24300u64) == 1u64 // exact 1
+    assert se_tree_thumb_h(50000u64) == 1u64 // the 1px fail-safe floor
+    // Thumb positions: top at scroll 0, flush-bottom at smax, stale clamp.
+    assert se_tree_thumb_y(60u64, 0u64) == 44u64
+    assert se_tree_thumb_y(60u64, 15u64) == 179u64
+    assert se_tree_thumb_y(60u64, 5u64) == 89u64
+    assert se_tree_thumb_y(46u64, 1u64) == 56u64
+    assert se_tree_thumb_y(60u64, 20u64) == 179u64 // stale input clamps to smax
+    assert se_tree_thumb_y(45u64, 0u64) == 44u64   // smax = 0: band top (unreachable gate)
+    // Endpoint flush: thumb bottom lands EXACTLY on the status line at smax
+    // for every overflow shape (the continuity witness's geometric half).
+    let vs = Vec.new<u64>()
+    vs.push(46u64); vs.push(60u64); vs.push(120u64); vs.push(300u64)
+    let vi = 0u64
+    while vi < vs.len() {
+        let v = vs[vi]
+        let m = se_tree_scroll_max(v)
+        let th = se_tree_thumb_h(v)
+        assert se_tree_thumb_y(v, m) + th == SE_LAYOUT_STATUS_Y
+        assert se_tree_thumb_y(v, 0u64) == SE_TREE_ROWS_Y0
+        // Bounds + monotonicity across the whole scroll range.
+        let s = 0u64
+        let prev = SE_TREE_ROWS_Y0
+        while s <= m {
+            let ty = se_tree_thumb_y(v, s)
+            assert ty >= SE_TREE_ROWS_Y0
+            assert ty + th <= SE_LAYOUT_STATUS_Y
+            assert ty >= prev
+            prev = ty
+            s = s + 1u64
+        }
+        vi = vi + 1u64
+    }
+    // Proportionality law: floor error stays under one row (thumb_h * vis
+    // lands within [track*CAP - vis, track*CAP]).
+    let v2 = 46u64
+    while v2 <= 300u64 {
+        let th = se_tree_thumb_h(v2)
+        let diff = se_tree_sb_track_h() * SE_TREE_ROWS_CAP - th * v2
+        assert diff < v2
+        v2 = v2 + 1u64
+    }
+}

@@ -107,39 +107,36 @@ namespace rigid.demo
 //                        band pins settle in (30, 500] + the containment band
 //                        so a lane revert (undamped 3170) or a factor revert
 //                        (94 milli) fires it;
-//   11a6. warm_econ     - R28 warm-start economic-baseline witness: the d14
-//                        kick chain's COLD-START iteration economics (the scene
-//                        class the joint warm-start re-entry ticket targets).
-//                        MEASURED over 500 ticks: velocity-lane total 38262
-//                        with 478 of 500 ticks capped at the full 80-iteration
-//                        budget (95.6% - the propagation-rate-limited deep-
-//                        chain class), joint-position-lane total 22922 (the
-//                        R143 depth-adaptive resolution). The R28 assessment
-//                        measured a warm-start lambda carry against this class
-//                        and found ZERO economic payoff (the accumulator is
-//                        write-only within a step - the R17 falsification holds
-//                        post-R143/R145/R147). The exact values pin the
-//                        baseline so any scheme shifting the deep-chain
+//   11a6. warm_econ     - R28 warm-start economic-baseline witness (R30 RE-
+//                        BASE): the d14 kick chain's COLD-START iteration
+//                        economics. The R28 baseline pinned the PRE-direct-
+//                        solve regime (vel_total 38262, 478/500 capped,
+//                        jpos_total 22922); R30's tridiagonal direct solver
+//                        collapsed the velocity lane. MEASURED over the SAME
+//                        500 ticks: vel_total 1456 (26.3x), capped 0, jpos_total
+//                        22482 (the position lane untouched - the shift is the
+//                        trajectory feeding it). The exact values pin the post-
+//                        R30 baseline so any scheme shifting the deep-chain
 //                        economics fires the contract;
-//   11a7. velcorr_probe - R29 velocity-loop early-exit economics witness: the
-//                        d14 kick chain's per-pass correction plateau under the
-//                        gated observer lane (the scene class the early-exit
-//                        ticket targets). MEASURED over the SAME 500-tick
-//                        schedule as warm_econ: 478 capped ticks (the baseline
-//                        reproduced) whose final-pass max linear corrections
-//                        span 1.47e-4 .. 6.98e-4 m/s - a geometric-convergence
-//                        tail ~2 orders ABOVE the RB_BLOCK_DELTA_EPS deadband,
-//                        so the no-op fixed-point exit never fires mid-
-//                        transient. The R29 assessment measured residual-gated
-//                        early exits against this plateau: every threshold that
-//                        fires (eps >= 1e-3) shifts the per-step answer by a
-//                        systematic ~1e-2 m/s residual (budget-scaling + per-
-//                        step-isolation evidence on the R29 banner), and every
-//                        non-shifting threshold (eps <= 1e-4) never fires -
-//                        the 95.6% capped figure is genuine convergence work.
-//                        The ok band pins capped=478 exactly + the plateau band
-//                        so a convergence-rate change (which would reopen the
-//                        early-exit question) fires the contract;
+//   11a7. velcorr_probe - R30 velocity-loop convergence-collapse witness (the
+//                        RE-BASE of the R29 early-exit economics probe): the
+//                        d14 kick chain under the gated observer lane. The R29
+//                        version pinned the PLATEAU (478 capped ticks, final-
+//                        pass corrections 1.47e-4 .. 6.98e-4 m/s - the ~0.96/
+//                        pass sequential-diffusion tail) with the viability-
+//                        boundary pin (min corr > 1e-4) documenting that no
+//                        residual-gated early exit could fire without shifting
+//                        the answer. R30 landed the lever R149 PART 2(d)
+//                        recorded - the one-shot tridiagonal direct solve of
+//                        the pure-chain component's radial rows - and the
+//                        viability pin FIRED BY DESIGN. MEASURED over the SAME
+//                        500-tick schedule: capped=0, max_viters=3, final-pass
+//                        correction 0.0 on EVERY tick (the final pass is a pure
+//                        no-op - the plateau is gone; the early-exit question
+//                        moots itself: the loop converges inside any sane
+//                        budget and the existing no-op exit collects the
+//                        surplus). The ok band pins the collapse so a revert to
+//                        the geometric tail fires the contract;
 //   11b. merged_chain  - R133 merged-block witness: the loaded ground chain
 //                        (3 boxes on the ground + 2 distance joints, middle
 //                        kicked) at velocity budget 8 - the two-lane economics
@@ -1300,22 +1297,22 @@ fn rmd_run_warm_econ(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtim
     return (vel_total, jpos_total, capped)
 }
 
-/// R29 correction-observer probe runner: steps the d14 kick chain for 500
-/// ticks (the warm_econ schedule verbatim - kick at tick 30, body 13, 4 m/s
-/// class) with the gated observer lane ON, accumulating the per-pass
-/// correction plateau's face: the capped-tick count and the min/max final-
-/// pass max-linear-correction readings. The R29 early-exit economics
-/// assessment measured residual-gated early exits against exactly this
-/// plateau and found them non-viable as a fixed-point-preserving lever (every
-/// firing threshold shifts the per-step answer; every non-shifting threshold
-/// never fires - the full record lives on the R29 stage banner). This witness
-/// pins the plateau so a future convergence-rate change fires the contract
-/// and forces the re-evaluation with the new mechanism.
-/// Returns (capped_ticks, corr_min, corr_max).
-fn rmd_run_velcorr_probe(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, f32, f32) {
+/// R30 correction-observer probe runner (the RE-BASE of the R29 plateau
+/// probe): steps the d14 kick chain for 500 ticks (the warm_econ schedule
+/// verbatim - kick at tick 30, body 13, 4 m/s class) with the gated observer
+/// lane ON, accumulating the COLLAPSE face: the capped-tick count (pre-R30:
+/// 478 - the plateau's target regime), the per-tick iteration ceiling, and the
+/// max final-pass correction across EVERY tick (pre-R30: the 1.47e-4 .. 6.98e-4
+/// plateau on capped ticks only). R30's tridiagonal direct solver collapsed
+/// the tail and the R29 viability pin fired by design - this witness pins the
+/// collapse so a revert to the geometric tail fires the contract (the R29
+/// early-exit question moots itself: the loop converges inside any sane budget
+/// and the existing no-op exit collects the surplus).
+/// Returns (capped_ticks, max_viters, corr_max_all_ticks).
+fn rmd_run_velcorr_probe(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, u64, f32) {
     w.vel_corr_watch = true
     let capped = 0u64
-    let corr_min = 1.0e9f32
+    let max_viters = 0u64
     let corr_max = 0.0f32
     let t = 0u64
     while t < 500u64 {
@@ -1323,15 +1320,13 @@ fn rmd_run_velcorr_probe(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.ru
             let _k = niubee.runtime.rigid_apply_impulse(mut w, 13u64, v3d(4.0f32, 0.0f32, 0.0f32))
         }
         niubee.runtime.rigid_step(mut w, dt, g)
-        if w.last_vel_iters >= 80u64 {
-            capped = capped + 1u64
-            let c = w.last_vel_corr
-            if c < corr_min { corr_min = c }
-            if c > corr_max { corr_max = c }
-        }
+        if w.last_vel_iters >= 80u64 { capped = capped + 1u64 }
+        if w.last_vel_iters > max_viters { max_viters = w.last_vel_iters }
+        let c = w.last_vel_corr
+        if c > corr_max { corr_max = c }
         t = t + 1u64
     }
-    return (capped, corr_min, corr_max)
+    return (capped, max_viters, corr_max)
 }
 
 /// R133 merged-block witness world: the loaded ground chain (3 boxes on the
@@ -2352,6 +2347,13 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     //     converges INTO the slop deadband, <1 milli); the contrast narrows to
     //     2.6x because the control tightens too. The control world below carries
     //     the forced-16 behavior; the twin in the dual battery re-runs adaptive.
+    //     R30 SHIFT (justified): the velocity lane's tridiagonal direct solve
+    //     converges the chain exactly per substep, so the trajectory feeding
+    //     the position lane shifts slightly - MEASURED forced-16 control
+    //     31 -> 29 milli, jpass 50 -> 49 (the fixed point still arrives within
+    //     budget); adaptive_milli=11 and top_milli=0 are UNCHANGED (the
+    //     amplitude-independent stiff-rod containment face holds). The ok band
+    //     is untouched (it held through the shift).
     let jdw = rmd_jointdeep_world()
     let (jd_stretch, jd_top, jd_jpass, jd_woke) = rmd_run_jointdeep(mut jdw, dt, g_down)
     let jdw_c = rmd_jointdeep_world()
@@ -2394,7 +2396,12 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     //     over 30 further ticks. The characterization record (candidates
     //     measured-and-rejected: velocity-budget raise, sleep-criterion
     //     adjustment; the lin_damp re-entry ticket) lives on the R26 stage
-    //     banner. The twin below re-runs the identical schedule.
+    //     banner. R30 SHIFT (justified): the exact-solve velocity lane changes
+    //     the constraint solver's numerical-dissipation profile (the truncation
+    //     tail that carried the precision is gone) - MEASURED re-sleep 3170 ->
+    //     2639, INSIDE the (30, 4000] band; peak/final stretch UNCHANGED at 11
+    //     milli (the amplitude-independent containment face holds). The twin
+    //     below re-runs the identical schedule.
     let bdw = rmd_jointdeep_world()
     let (bd_settled, bd_peak, bd_final, bd_frozen) = rmd_run_boxchain_drift(mut bdw, dt, g_down)
     let ok_bdrift = (bd_settled > 30u64) && (bd_settled <= 4000u64) && (bd_peak > 0.001f32) && (bd_peak < 0.020f32) && (bd_final < 0.020f32) && bd_frozen
@@ -2410,58 +2417,59 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     //     is damping-INDEPENDENT - the lane touches no solver arithmetic),
     //     then bit-frozen over 30 further ticks. The ok band pins settle in
     //     (30, 500] + the containment band so a lane revert (undamped 3170)
-    //     or a factor revert (94 milli) fires it. The twin below re-runs the
-    //     identical schedule.
+    //     or a factor revert (94 milli) fires it. R30 SHIFT (justified): the
+    //     exact-solve velocity lane shifts the dissipation profile as in
+    //     boxchain_drift - MEASURED re-sleep 349 -> 345, INSIDE the (30, 500]
+    //     band; peak/final stretch UNCHANGED at 11 milli. The twin below re-
+    //     runs the identical schedule.
     let bddw = rmd_jointdeep_world()
     let (bdd_settled, bdd_peak, bdd_final, bdd_frozen) = rmd_run_boxchain_damped(mut bddw, dt, g_down)
     let ok_bdd = (bdd_settled > 30u64) && (bdd_settled <= 500u64) && (bdd_peak > 0.001f32) && (bdd_peak < 0.020f32) && (bdd_final < 0.020f32) && bdd_frozen
     say("[rigid] boxchain_damped settled_at=${bdd_settled} peak_milli=${rmd_milli(bdd_peak)} final_milli=${rmd_milli(bdd_final)} frozen=${bdd_frozen} ok=${ok_bdd}\n")?
 
-    // 11a6. R28 warm-start economic-baseline witness: the d14 kick chain's
-    //     COLD-START iteration economics - the scene class the joint warm-start
-    //     re-entry ticket targets. MEASURED over the 500-tick window: velocity-
-    //     lane total 38262 with the transient running the full 80-iteration
-    //     budget on 478 of 500 ticks (95.6% capped - the propagation-rate-
-    //     limited deep-chain class), joint-position-lane total 22922 (the R143
-    //     depth-adaptive resolution: 16 + 6*6 = 52-pass ceiling). The R28
-    //     assessment measured a warm-start lambda carry against these figures
-    //     and found ZERO economic payoff (the accumulator is write-only within
-    //     a step - the R17 falsification holds post-R143/R145/R147; the twin
-    //     probe: velocity totals identical in every scene but two +/-2 rounding
-    //     wobbles, position-lane deltas arbitrary-sign ~0.2% noise, fixed point
-    //     unchanged, divergence bounded micro-units). The exact values pin the
-    //     baseline: any scheme that shifts the deep-chain economics fires this
-    //     contract and forces the re-evaluation with the new mechanism.
+    // 11a6. R28 warm-start economic-baseline witness (R30 RE-BASE): the d14
+    //     kick chain's COLD-START iteration economics. The R28 baseline pinned
+    //     the PRE-direct-solve regime: velocity-lane total 38262 with the
+    //     transient running the full 80-iteration budget on 478 of 500 ticks
+    //     (95.6% capped - the propagation-rate-limited deep-chain class),
+    //     joint-position-lane total 22922. R30's tridiagonal direct solver
+    //     collapsed the velocity lane: MEASURED over the SAME 500-tick window -
+    //     vel_total 1456 (26.3x collapse), capped 0 (no tick runs the ceiling
+    //     anywhere - the one-shot solve converges inside any sane budget and
+    //     the existing no-op exit collects the surplus), jpos_total 22482 (the
+    //     position lane is UNTOUCHED; the -440 shift is the trajectory change
+    //     feeding it - its arithmetic is byte-identical). The exact values pin
+    //     the post-R30 baseline: any scheme that shifts the deep-chain
+    //     economics fires this contract and forces the re-evaluation with the
+    //     new mechanism (the R28 discipline, carried forward).
     let few = rmd_jointdeep_world()
     let (we_vel, we_jpos, we_capped) = rmd_run_warm_econ(mut few, dt, g_down)
-    let ok_we = (we_vel == 38262u64) && (we_jpos == 22922u64) && (we_capped == 478u64)
+    let ok_we = (we_vel == 1456u64) && (we_jpos == 22482u64) && (we_capped == 0u64)
     say("[rigid] warm_econ vel_total=${we_vel} jpos_total=${we_jpos} capped=${we_capped} ok=${ok_we}\n")?
 
-    // 11a7. R29 velocity-loop early-exit economics witness: the d14 kick
-    // chain's per-pass correction plateau under the gated observer lane - the
-    // scene class the early-exit ticket targets (the gap-list #1 post-R148).
-    // MEASURED over the SAME 500-tick schedule as warm_econ: 478 capped ticks
-    // (the baseline reproduced exactly) whose final-pass max linear corrections
-    // span 1.47e-4 .. 6.98e-4 m/s - a geometric-convergence tail ~2 orders
-    // ABOVE the RB_BLOCK_DELTA_EPS deadband (1e-6), so the no-op fixed-point
-    // exit never fires mid-transient and the 80-iteration ceiling consumes
-    // GENUINE work. The R29 assessment measured residual-gated early exits
-    // against this plateau: every threshold that fires (eps >= 1e-3, first
-    // crossing at passes 31-71) shifts the per-step answer by a systematic
-    // ~1e-2 m/s residual (the budget-scaling + per-step-isolation measurements
-    // on the R29 banner), and every non-shifting threshold (eps <= 1e-4) never
-    // fires - the 95.6% capped figure is genuine convergence work, not waste.
-    // The ok band pins capped=478 exactly (scene identity + non-vacuity) + the
-    // plateau band (lower edge 1e-4 = the viability boundary: an eps <= 1e-4
-    // gate would never fire; upper edge 2e-3 = the divergence guard, ~3x over
-    // the measured extreme) so a future convergence-rate change - which would
-    // reopen the early-exit question - fires the contract. The twin below
-    // re-runs the identical schedule (the observer lane rides the dual
-    // battery's state equality, corr lane included).
+    // 11a7. R30 velocity-loop convergence-collapse witness (the RE-BASE of the
+    // R29 early-exit economics probe): the d14 kick chain under the gated
+    // observer lane. The R29 version pinned the PLATEAU: 478 capped ticks
+    // whose final-pass corrections spanned 1.47e-4 .. 6.98e-4 m/s (~0.96/pass
+    // sequential diffusion), with the viability-boundary pin (min corr > 1e-4)
+    // documenting that no residual-gated early exit could fire without
+    // shifting the answer. R30 landed the lever R149 PART 2(d) recorded - the
+    // one-shot tridiagonal direct solve of the pure-chain component's radial
+    // rows - and the viability pin FIRED BY DESIGN (capped 478 -> 0): exactly
+    // the re-evaluation event R149 PART 5 predicted. MEASURED over the SAME
+    // 500-tick schedule: capped=0 exactly, max viters=3 (the exact solve +
+    // the Tikhonov-residue collection + the no-op exit), final-pass
+    // correction 0.0 on EVERY tick (the final pass is a pure no-op - the
+    // plateau is gone; the old band's 1e-4 floor sat ~2 orders above the
+    // deadband). The ok band pins the collapse (capped=0 + the iteration
+    // ceiling + the deadband-scale correction bound) so a revert to the
+    // geometric tail fires the contract. The twin below re-runs the identical
+    // schedule (the observer lane rides the dual battery's state equality,
+    // corr lane included).
     let vcw = rmd_jointdeep_world()
-    let (vcp_capped, vcp_min, vcp_max) = rmd_run_velcorr_probe(mut vcw, dt, g_down)
-    let ok_vcp = (vcp_capped == 478u64) && (vcp_min > 1.0e-4f32) && (vcp_max < 2.0e-3f32)
-    say("[rigid] velcorr_probe capped=${vcp_capped} corr_min_micro=${(vcp_min * 1.0e6f32).to_i64()} corr_max_micro=${(vcp_max * 1.0e6f32).to_i64()} ok=${ok_vcp}\n")?
+    let (vcp_capped, vcp_viters, vcp_corrmax) = rmd_run_velcorr_probe(mut vcw, dt, g_down)
+    let ok_vcp = (vcp_capped == 0u64) && (vcp_viters <= 8u64) && (vcp_corrmax < 1.0e-6f32)
+    say("[rigid] velcorr_probe capped=${vcp_capped} max_viters=${vcp_viters} corr_max_micro=${(vcp_corrmax * 1.0e6f32).to_i64()} ok=${ok_vcp}\n")?
 
     // 11b. R133 merged-block witness: the loaded ground chain at REDUCED
     //     velocity budget 8 - the two-lane economics removal's payoff face. The

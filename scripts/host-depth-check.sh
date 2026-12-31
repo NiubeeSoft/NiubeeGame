@@ -2487,6 +2487,53 @@
 #          from the shared source - PATTERN-VERIFIED against the file's own
 #          compiled siblings, NOT compiled on this macOS arm64 machine (the
 #          standing cross-platform gap).
+#          ARC C DEEPENING PART 24 (skinning-lane base-uv1): SECTION BE
+#          witnesses the SKINNING lane's base-uv1 - the compute lane's uv1
+#          provision (kSkinVertsWgsl bindings 5 vin1 / 6 vout1, the PURE
+#          passthrough riding the LBS kernel; the skin-vert bind group 5->7
+#          entries; g_3d_skin_vin1 Storage|CopyDst + g_3d_skin_vout1
+#          Storage|VERTEX - the load-bearing VERTEX flag, the compskin3 P0
+#          finding) + the render lane's consumption (TWO lazy variants
+#          kSkinRenderUv1Wgsl fs_skin_uv1 / kSkinRenderAlphaUv1Wgsl
+#          fs_skin_alpha_uv1, each = the skin stage + a uv1 vertex attribute
+#          @location(3) via a SECOND stride-8 buffer + the uv1 interpolant +
+#          the gated atlas base sample routed through uv1; the SkinU pad1@100
+#          RENAMED base_uv1, NO size change; the entry nh3d_compute_skin_uv1
+#          uploads the stream + sets the PRESENCE latch + RESETS the pose state
+#          (U2 discipline); the routing base_uv1_eff = the engine's SHARED
+#          g_3d_base_tex_uv1 material state ANDed with the presence latch - NO
+#          new setter symbol). THE PART-A FINDING (the compskin3 BE-defect,
+#          resolved): the mesh-lane uv1 sections (BU..BD) replace the global
+#          atlas with their 64x64 left-RED/right-BLUE witness atlas and never
+#          restore the standing tile atlas; the skin lane's bind group
+#          RE-CAPTURES the current view on every rebuild (the R104 design), so
+#          a skin witness placed after them samples the WRONG atlas - a
+#          HARNESS ORDERING/STATE artifact, NOT a bind-group/atlas bug (the
+#          mechanism probe proved the skin lane tracks the LIVE atlas:
+#          standing -> GRAY; BU-style upload + trigger -> RED; restore ->
+#          GRAY). The fix: BE0 RESTORES the standing tile atlas first (the SA3
+#          precedent) and BE3b PINS the tracking behavior as a witness. BE
+#          witnesses: BE0 hygiene + atlas restore; BE1 UV0 BASELINE (base OFF
+#          -> tile 2 GRAY both probes - the pre-part-24 neutrality anchor); BE2
+#          GATE INERTNESS (base ON + NO uv1 -> presence gate -> GRAY; TEETH:
+#          ignore presence -> zero vout1 -> uv(0,0) -> tile 0 RED); BE3
+#          DISCRIMINATION (uv1 uploaded -> the uv1 variant -> tile 1 BLUE both
+#          probes; TEETH: drop the compute copy -> RED; route via uv0 -> GRAY);
+#          BE3b ATLAS-TRACKING (a third atlas swap -> GREEN - the PART-A
+#          finding pinned); BE3c ALPHA-UV1 VARIANT (color.a=0.75 + base_uv1_eff
+#          -> the transparent uv1 variant -> closed-form src-over (1,1,193)
+#          EXACTLY; TEETH: a uv1-ignoring selection -> the alpha-binary
+#          variant -> ~(97,97,98)); BE4 DETERMINISM (re-render BYTE-IDENTICAL
+#          to BE3); BE4b SETUP-RESETS-PRESENCE (re-setup -> presence=0 ->
+#          binary variant -> GRAY; TEETH: no reset -> stale uv1 -> BLUE);
+#          BE5 refusal battery (NULL host/uv1, nv=0, nv mismatch; counter
+#          unchanged); BE6 terminal hygiene. WIN/LINUX STATUS: ONE new wrapper
+#          per host (nh3d_compute_skin_uv1_3d) PATTERN-VERIFIED against each
+#          file's own skin siblings incl. the round-102 field audit (mac/linux
+#          ow/oh CAST to u32; win client_w/client_h ALREADY u32 - NO cast) and
+#          the R104 package.blood ffi.symbols allowlist carries the new symbol;
+#          they are NOT compiled on this macOS arm64 machine (the standing
+#          cross-platform gap).
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -2795,6 +2842,8 @@ extern int nh3d_compute_skin_pose_3d(const float *poses, uint64_t njoints);
 extern int nh3d_compute_skin_readback_3d(float *out, uint64_t max_f32);
 extern int nh3d_compute_skin_render_3d(const float *vp, const float *color,
                                        const float *light, float ambient, int clear_first);
+// Arc C deepening part 24 (skinning-lane base-uv1): the uv1 upload entry.
+extern int nh3d_compute_skin_uv1_3d(const float *uv1, uint64_t nv);
 // CORE entries for the NULL-host refusal tests only (cast-compatible
 // declarations - the real parameters are const Nh3dHost*; NULL passes cleanly
 // at the ABI level and the core refuses BEFORE any dereference; the same
@@ -2806,6 +2855,7 @@ extern int nh3d_compute_skin_pose(const void *h, const float *poses, uint64_t nj
 extern int nh3d_compute_skin_readback(const void *h, float *out, uint64_t max_f32);
 extern int nh3d_compute_skin_render(const void *h, const float *vp, const float *color,
                                     const float *light, float ambient, int clear_first);
+extern int nh3d_compute_skin_uv1(const void *h, const float *uv1, uint64_t nv);
 // Mirrors NH3D_USER_SHADER_MAX (render3d_common.h) - the harness declares its
 // externs by hand (no header include), so the cap constant is mirrored here.
 #define NH3D_USER_SHADER_MAX_LOCAL 65536u
@@ -12896,6 +12946,324 @@ int main(int argc, char **argv) {
         CHECK(nh3d_clear_atlas_sampler_3d() == 0, "BD6 atlas-sampler clear rc");
         CHECK(nh3d_error_gen() == bdgen0, "BD6 error counter unchanged across the whole section");
     }
+    // ========================================================================
+    // SECTION BE (Arc C deepening part 24): SKINNING-LANE BASE-UV1. Runs LAST
+    // (R101-R135 neutrality convention). The R142-R148 arcs landed base-uv1
+    // routing on the STATIC-mesh uv1 variants; this section witnesses the
+    // SKINNING lane's base-uv1 - the compute lane's uv1 provision (vin1 ->
+    // vout1, the pure copy riding the LBS kernel) + the render lane's uv1
+    // consumption (the gated var-btex base sample routed through uv1 by the
+    // EFFECTIVE base_uv1 flag = the engine's SHARED base_tex_uv1 material
+    // state ANDed with the uv1 PRESENCE latch set by nh3d_compute_skin_uv1).
+    // SCENE: the standing 256x256 tile atlas (make_atlas: tile 0 RED, tile 1
+    // BLUE, rest mid-gray) - RESTORED at BE0 (see below) - and a two-quad
+    // strip (the SC geometry family: single bone0 w=1, identity pose, z=0.4)
+    // whose uv0 lands INSIDE tile 2 (GRAY, u[0.27,0.33] v[0.03,0.09]) and
+    // whose uv1 (the uploaded stream) lands INSIDE tile 1 (BLUE, u[0.15,0.21]
+    // v[0.03,0.09]) - both well inside the uniform-tile margins (the bilinear
+    // taps stay in-tile). The UNLIT bypass (matu.unlit=1) ISOLATES the uv0/
+    // uv1 routing from the lighting/shadow terms: fs_skin_uv1 returns alb +
+    // emv BEFORE the shadow sample, so with a WHITE albedo factor + ZERO
+    // emission the pixel IS the sampled texel EXACTLY (no ambient/shadow
+    // dependency - the exact-oracle design; the SL scale-only VP + the SC
+    // probe pixels (22,45)/(44,45) are reused verbatim).
+    // TILE CHOICE (the teeth design): uv0 -> tile 2 GRAY, uv1 -> tile 1 BLUE,
+    // and the zero-filled vout1 samples at uv (0,0) -> tile 0 RED - so EVERY
+    // failure mode lands on a DISTINCT color: (a) ignore the presence latch ->
+    // BE2 reads RED instead of GRAY; (b) drop the compute uv1 provision ->
+    // BE3 reads RED (zero vout1) instead of BLUE; (c) route the skin base-uv1
+    // to uv0 -> BE3 reads GRAY instead of BLUE.
+    // THE BE0 ATLAS RESTORE (the part-24 PART-A finding, probe-evidenced):
+    // the mesh-lane uv1 sections (BU/BV/BW/BPX/BCX/BUC/BD, R142-R148) EACH
+    // replace the global atlas with their OWN 64x64 left-RED/right-BLUE
+    // witness atlas and NEVER restore the standing tile atlas (only SA3
+    // restores, and SA3 precedes BU). The skin lane's bind group RE-CAPTURES
+    // the current atlas view on every rebuild (the R104 stale-handle-avoidance
+    // design - the BU->BD sections' sampler-set triggers legitimately rebuild
+    // g_3d_skinr_bg against the new view), so at BE time the LIVE atlas is the
+    // last mesh-lane witness atlas, NOT the standing tile atlas - a skin
+    // witness that assumed the standing atlas would sample the WRONG texels
+    // (the compskin3 BE-defect: RED at every probe). The part-24 mechanism
+    // probe (/tmp/compskin4/parta_probe.c) proved the skin lane TRACKS the
+    // live atlas faithfully (standing -> GRAY; after a BU-style 64x64 upload +
+    // rebuild trigger -> RED; after restore -> GRAY again) - the defect was a
+    // HARNESS ORDERING/STATE artifact, NOT a bind-group/atlas bug. The fix:
+    // BE0 restores the standing tile atlas FIRST (the SA3 RESTORE precedent
+    // verbatim: make_atlas re-upload + the rebuild-forcing CLAMP+LINEAR sampler
+    // set), and BE3b then PINS the tracking behavior as a witness (a third
+    // atlas swap moves the skin sample - the skin lane samples the LIVE atlas,
+    // by design). Production safety: real consumers own their atlas lifecycle;
+    // the engine samples the uploaded atlas faithfully (the harness artifact
+    // does not affect real rendering).
+    // Schedule: BE0 hygiene + atlas restore. BE1 UV0 BASELINE (base_tex_uv1=0
+    //    -> the pre-change uv0 path -> GRAY both probes). BE2 GATE INERTNESS
+    //    (base_tex_uv1=1 but NO uv1 uploaded -> the presence gate falls back to
+    //    uv0 -> GRAY; THE TEETH: ignore the presence latch -> the uv1 variant
+    //    samples the zero-filled vout1 -> RED). BE3 DISCRIMINATION (upload uv1
+    //    -> presence=1 -> the uv1 variant samples uv1 -> BLUE both probes).
+    //    BE3b ATLAS-TRACKING (a third atlas swap moves the skin sample ->
+    //    GREEN - the PART-A finding pinned as a witness). BE3c ALPHA-UV1
+    //    VARIANT (color.a=0.75 + base_uv1_eff -> the transparent uv1 variant
+    //    -> closed-form src-over (1,1,193) EXACTLY; TEETH: a uv1-ignoring
+    //    selection -> the alpha-binary variant -> ~(97,97,98)). BE4
+    //    determinism (re-render byte-identical). BE4b SETUP-RESETS-PRESENCE
+    //    (re-setup -> presence=0 -> binary variant -> GRAY; TEETH: no reset
+    //    -> stale uv1 -> BLUE). BE5 refusal battery + no-mutation. BE6
+    //    terminal hygiene (counter at baseline + defaults restored).
+    // ========================================================================
+
+    // BE0. hygiene: counter baseline + gi passthrough + the DEFAULT material
+    // state + the unlit bypass ON (the isolation mechanism) + the texture gate
+    // ON (the atlas sampling active) + base_tex_uv1 explicitly OFF (the default
+    // - earlier mesh-lane sections may have left it set; the witness starts from
+    // the documented default regardless).
+    int begen0 = nh3d_error_gen();
+    nh_set_gi(1.0f);
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BE0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BE0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "BE0 unlit ON rc (isolates the uv routing from lighting/shadow)");
+    CHECK(nh3d_set_skin_texture_3d(1) == 0, "BE0 texture gate ON rc");
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BE0 base_tex_uv1 OFF rc");
+    // THE ATLAS RESTORE (the PART-A fix; the SA3 RESTORE precedent verbatim):
+    // the mesh-lane uv1 sections left their 64x64 left-RED/right-BLUE witness
+    // atlas LIVE; re-upload the standing tile atlas + the rebuild-forcing
+    // CLAMP+LINEAR sampler set so every live group (the skin lane included)
+    // recaptures the standing view. The neutral enums express today's fixed
+    // convention (the BU/BD trigger shape).
+    static uint8_t beatl[256 * 256 * 4];
+    make_atlas(beatl);
+    CHECK(nh_upload_atlas(beatl, 256, 256) == 1, "BE0 atlas restore upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "BE0 atlas restore sampler rc");
+
+    // The strip geometry (built once; the SC family). uv0 -> tile 2 GRAY,
+    // uv1 -> tile 1 BLUE. Single bone0 (w=1 on every vertex), identity
+    // inverse-bind + identity pose.
+    enum { BEV_NV = 8, BEV_NI = 12, BEV_NJ = 1 };
+    static float beverts[BEV_NV * 8], beattrs[BEV_NV * 8];
+    static float beuv1[BEV_NV * 2];
+    static float beinvbind[BEV_NJ * 16];
+    static uint16_t beidx[BEV_NI];
+    static float bepose[BEV_NJ * 16];
+    {
+        static const float bevxs[2][2] = { { -1.4f, -0.6f }, { 0.6f, 1.4f } };
+        static const float beuv0u[2] = { 0.27f, 0.33f };   // uv0 u -> tile 2 (GRAY)
+        static const float beuv0v[2] = { 0.03f, 0.09f };   // uv0 v -> tile 2 row
+        static const float beuv1u[2] = { 0.15f, 0.21f };   // uv1 u -> tile 1 (BLUE)
+        static const float beuv1v[2] = { 0.03f, 0.09f };   // uv1 v -> tile 1 row
+        for (int q = 0; q < 2; q++) {
+            for (int p = 0; p < 4; p++) {   // PERIMETER order: BL,BR,TR,TL
+                int vi = q * 4 + p;
+                int cx = (p == 1 || p == 2) ? 1 : 0;
+                int ry = (p >= 2) ? 1 : 0;
+                beverts[vi * 8 + 0] = bevxs[q][cx];
+                beverts[vi * 8 + 1] = (float)ry;
+                beverts[vi * 8 + 2] = 0.4f;
+                beverts[vi * 8 + 3] = 0.0f;
+                beverts[vi * 8 + 4] = 0.0f;
+                beverts[vi * 8 + 5] = 1.0f;              // normal (0,0,1)
+                beverts[vi * 8 + 6] = beuv0u[cx];
+                beverts[vi * 8 + 7] = beuv0v[ry];
+                memset(beattrs + vi * 8, 0, 8 * sizeof(float));
+                beattrs[vi * 8] = 1.0f;                  // bone0 w=1
+                beuv1[vi * 2 + 0] = beuv1u[cx];
+                beuv1[vi * 2 + 1] = beuv1v[ry];
+            }
+        }
+        static const uint16_t bevsix[2][6] = { { 0, 1, 2, 0, 2, 3 }, { 4, 5, 6, 4, 6, 7 } };
+        for (int q = 0; q < 2; q++) memcpy(beidx + q * 6, bevsix[q], 6 * sizeof(uint16_t));
+        memset(beinvbind, 0, sizeof(beinvbind));
+        beinvbind[0] = beinvbind[5] = beinvbind[10] = beinvbind[15] = 1.0f;
+        memset(bepose, 0, sizeof(bepose));
+        bepose[0] = bepose[5] = bepose[10] = bepose[15] = 1.0f;   // identity
+    }
+
+    // The render params: the SL scale-only VP (clip.x = 0.4x, clip.y = 0.4y - 0.6)
+    // + the white albedo factor (the pixel = texel oracle under unlit + zero
+    // emission) + the light direction (irrelevant under unlit, set for form).
+    static float bevp[16];
+    memset(bevp, 0, sizeof(bevp));
+    bevp[0] = 0.4f; bevp[5] = 0.4f; bevp[10] = 1.0f; bevp[13] = -0.6f; bevp[15] = 1.0f;
+    static float belightZ[3] = { 0.0f, 0.0f, 1.0f };
+    static float bealbW[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+    static float beamb = 1.0f;
+
+    // BE-setup: seed the lane with the BE geometry + the identity pose.
+    CHECK(nh3d_compute_skin_setup_3d(beverts, BEV_NV, beattrs, beinvbind, BEV_NJ, beidx, BEV_NI) == 0, "BE setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(bepose, BEV_NJ) == 0, "BE pose rc");
+
+    // BE1. UV0 BASELINE: base_tex_uv1=0 (the default) -> base_uv1_eff=0 -> the
+    // binary variant -> the pre-change uv0 path -> tile 2 GRAY at BOTH probes.
+    // THE NEUTRALITY ANCHOR: this is exactly the pre-part-24 behavior (the uv1
+    // feature present but inert).
+    static uint8_t befr1[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(bevp, bealbW, belightZ, beamb, 1) == 0, "BE1 render rc");
+    CHECK(nh_composite() == 0, "BE1 composite");
+    CHECK(nh_copy_pixels(befr1, (size_t)(W * H * 4)) == 0, "BE1 copy");
+    printf("[hdcheck] BE1 left=(%u,%u,%u) right=(%u,%u,%u)\n",
+           UPXC(befr1, 22, 45, 2), UPXC(befr1, 22, 45, 1), UPXC(befr1, 22, 45, 0),
+           UPXC(befr1, 44, 45, 2), UPXC(befr1, 44, 45, 1), UPXC(befr1, 44, 45, 0));
+    CHECK(UPXC(befr1, 22, 45, 2) == 128 && UPXC(befr1, 22, 45, 1) == 128 && UPXC(befr1, 22, 45, 0) == 128 &&
+          UPXC(befr1, 44, 45, 2) == 128 && UPXC(befr1, 44, 45, 1) == 128 && UPXC(befr1, 44, 45, 0) == 128,
+          "BE1 uv0 baseline: base_tex_uv1=0 -> the pre-change uv0 path -> tile 2 GRAY both probes");
+
+    // BE2. GATE INERTNESS: base_tex_uv1=1 but NO uv1 uploaded (presence=0) ->
+    // base_uv1_eff=0 -> the binary variant -> uv0 -> tile 2 GRAY (the INERT
+    // outcome - NEVER a uv1 landing). THE TEETH: ignore the presence latch ->
+    // base_uv1_eff=1 -> the uv1 variant samples the ZERO-FILLED vout1 at uv
+    // (0,0) -> tile 0 RED (255,0,0), NOT gray - the check fires.
+    CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "BE2 base_tex_uv1 ON rc");
+    static uint8_t befr2[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(bevp, bealbW, belightZ, beamb, 1) == 0, "BE2 render rc");
+    CHECK(nh_composite() == 0, "BE2 composite");
+    CHECK(nh_copy_pixels(befr2, (size_t)(W * H * 4)) == 0, "BE2 copy");
+    printf("[hdcheck] BE2 left=(%u,%u,%u) right=(%u,%u,%u)\n",
+           UPXC(befr2, 22, 45, 2), UPXC(befr2, 22, 45, 1), UPXC(befr2, 22, 45, 0),
+           UPXC(befr2, 44, 45, 2), UPXC(befr2, 44, 45, 1), UPXC(befr2, 44, 45, 0));
+    CHECK(UPXC(befr2, 22, 45, 2) == 128 && UPXC(befr2, 22, 45, 1) == 128 && UPXC(befr2, 22, 45, 0) == 128 &&
+          UPXC(befr2, 44, 45, 2) == 128 && UPXC(befr2, 44, 45, 1) == 128 && UPXC(befr2, 44, 45, 0) == 128,
+          "BE2 gate inertness: base_tex_uv1=1 + NO uv1 uploaded -> presence gate -> uv0 -> GRAY (THE TEETH: ignore presence -> zero vout1 -> uv(0,0) -> tile 0 RED)");
+
+    // BE3. DISCRIMINATION: upload the uv1 stream (presence=1; the upload RESETS
+    // the pose state - U2 discipline) + re-pose, base_tex_uv1=1 -> base_uv1_eff=1
+    // -> the uv1 variant -> the gated sample routes through uv1 -> tile 1 BLUE at
+    // BOTH probes. THE TEETH vs BE1/BE2 (GRAY): the coordinate really moved to
+    // uv1. Mutation teeth: (a) drop the compute vin1->vout1 copy -> vout1 stays
+    // zero -> uv (0,0) -> tile 0 RED (fires); (b) route fs_skin_uv1's base sample
+    // to uv0 -> GRAY (fires).
+    CHECK(nh3d_compute_skin_uv1_3d(beuv1, BEV_NV) == 0, "BE3 uv1 upload rc");
+    CHECK(nh3d_compute_skin_pose_3d(bepose, BEV_NJ) == 0, "BE3 re-pose rc (the uv1 upload reset the pose state)");
+    static uint8_t befr3[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(bevp, bealbW, belightZ, beamb, 1) == 0, "BE3 render rc");
+    CHECK(nh_composite() == 0, "BE3 composite");
+    CHECK(nh_copy_pixels(befr3, (size_t)(W * H * 4)) == 0, "BE3 copy");
+    printf("[hdcheck] BE3 left=(%u,%u,%u) right=(%u,%u,%u)\n",
+           UPXC(befr3, 22, 45, 2), UPXC(befr3, 22, 45, 1), UPXC(befr3, 22, 45, 0),
+           UPXC(befr3, 44, 45, 2), UPXC(befr3, 44, 45, 1), UPXC(befr3, 44, 45, 0));
+    CHECK(UPXC(befr3, 22, 45, 2) == 0 && UPXC(befr3, 22, 45, 1) == 0 && UPXC(befr3, 22, 45, 0) == 255 &&
+          UPXC(befr3, 44, 45, 2) == 0 && UPXC(befr3, 44, 45, 1) == 0 && UPXC(befr3, 44, 45, 0) == 255,
+          "BE3 discrimination: uv1 uploaded + base_tex_uv1=1 -> the uv1 variant samples uv1 -> tile 1 BLUE both probes");
+
+    // BE3b. ATLAS-TRACKING (the PART-A finding pinned as a witness): the skin
+    // lane samples the LIVE atlas view (the bind-group rebuild re-captures the
+    // current view - the R104 stale-handle-avoidance design). Swap in a THIRD
+    // atlas (left GREEN / right RED - the uv1 coordinate lands in the LEFT half
+    // -> GREEN, distinct from GRAY/BLUE/RED) + the rebuild trigger -> re-render
+    // -> GREEN at both probes. Then RESTORE the standing atlas (the BE0 shape)
+    // so BE4's determinism comparison runs against the BE3 state.
+    static uint8_t betrak[64 * 64 * 4];
+    for (int y = 0; y < 64; y++) {
+        for (int x = 0; x < 64; x++) {
+            size_t i = ((size_t)y * 64 + (size_t)x) * 4;
+            if (x < 32) { betrak[i] = 0;   betrak[i+1] = 255; betrak[i+2] = 0; }
+            else        { betrak[i] = 255; betrak[i+1] = 0;   betrak[i+2] = 0; }
+            betrak[i+3] = 255;
+        }
+    }
+    CHECK(nh_upload_atlas(betrak, 64, 64) == 1, "BE3b tracking-atlas upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "BE3b tracking-atlas sampler rc");
+    static uint8_t befrt[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(bevp, bealbW, belightZ, beamb, 1) == 0, "BE3b render rc");
+    CHECK(nh_composite() == 0, "BE3b composite");
+    CHECK(nh_copy_pixels(befrt, (size_t)(W * H * 4)) == 0, "BE3b copy");
+    printf("[hdcheck] BE3b left=(%u,%u,%u) right=(%u,%u,%u)\n",
+           UPXC(befrt, 22, 45, 2), UPXC(befrt, 22, 45, 1), UPXC(befrt, 22, 45, 0),
+           UPXC(befrt, 44, 45, 2), UPXC(befrt, 44, 45, 1), UPXC(befrt, 44, 45, 0));
+    CHECK(UPXC(befrt, 22, 45, 1) == 255 && UPXC(befrt, 22, 45, 2) == 0 && UPXC(befrt, 22, 45, 0) == 0 &&
+          UPXC(befrt, 44, 45, 1) == 255 && UPXC(befrt, 44, 45, 2) == 0 && UPXC(befrt, 44, 45, 0) == 0,
+          "BE3b atlas-tracking: a third atlas swap moves the skin sample (the skin lane samples the LIVE atlas - the PART-A finding pinned)");
+    // Restore the standing atlas (the BE0 shape) for BE3c/BE4.
+    CHECK(nh_upload_atlas(beatl, 256, 256) == 1, "BE3b atlas restore upload rc");
+    CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "BE3b atlas restore sampler rc");
+
+    // BE3c. ALPHA-UV1 VARIANT (the second lazy variant's witness): albedo
+    // factor (1,1,1,0.75) -> color.a < 1.0 AND base_uv1_eff=1 -> the
+    // TRANSPARENT uv1 variant (fs_skin_alpha_uv1: blend SrcAlpha/
+    // OneMinusSrcAlpha/Add + depth WRITE off, test retained). CLOSED-FORM
+    // ORACLE (derived INDEPENDENTLY of the code - the R145 discipline): the
+    // fragment samples uv1 -> BLUE (0,0,1,1); cov = clamp(0.75 x 1.0) = 0.75;
+    // alb = (1,1,1) x (0,0,1) = (0,0,1); unlit -> out = ((0,0,1), 0.75).
+    // src-over over the standing clear (0.012,0.012,0.024): rgb = 0.75 x
+    // (0,0,1) + 0.25 x (0.012,0.012,0.024) = (0.003, 0.003, 0.756) -> UNORM
+    // RN bytes (1, 1, 193) [0.765 -> 1; 192.78 -> 193; the 0.75 coverage keeps
+    // BOTH the float-precision and the quantized-dst blend paths on the SAME
+    // side of every rounding boundary - no half-way cases]. fs_comp is a pure
+    // passthrough at gi=1.0 + the black light target (the BU/BD exact-oracle
+    // precedent). THE TEETH: a selection that ignored base_uv1_eff under
+    // alpha<1 (routing to the alpha-BINARY variant) would sample uv0 -> GRAY
+    // texel -> ~(97,97,98), NOT (1,1,193) - the check fires; likewise an
+    // fs_skin_alpha_uv1 body routing its base sample to uv0.
+    static float bealbH[4] = { 1.0f, 1.0f, 1.0f, 0.75f };
+    static uint8_t befr5[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(bevp, bealbH, belightZ, beamb, 1) == 0, "BE3c render rc");
+    CHECK(nh_composite() == 0, "BE3c composite");
+    CHECK(nh_copy_pixels(befr5, (size_t)(W * H * 4)) == 0, "BE3c copy");
+    printf("[hdcheck] BE3c left=(%u,%u,%u) right=(%u,%u,%u)\n",
+           UPXC(befr5, 22, 45, 2), UPXC(befr5, 22, 45, 1), UPXC(befr5, 22, 45, 0),
+           UPXC(befr5, 44, 45, 2), UPXC(befr5, 44, 45, 1), UPXC(befr5, 44, 45, 0));
+    CHECK(UPXC(befr5, 22, 45, 2) == 1 && UPXC(befr5, 22, 45, 1) == 1 && UPXC(befr5, 22, 45, 0) == 193 &&
+          UPXC(befr5, 44, 45, 2) == 1 && UPXC(befr5, 44, 45, 1) == 1 && UPXC(befr5, 44, 45, 0) == 193,
+          "BE3c alpha-uv1: color.a=0.75 + base_uv1_eff -> the transparent uv1 variant -> src-over (1,1,193) EXACTLY both probes (THE TEETH: uv1-ignoring selection -> alpha-binary -> ~(97,97,98))");
+
+    // BE4. DETERMINISM: re-render -> byte-identical to BE3 (the uv1 path is
+    // deterministic - one writer per element, fixed loop order, no atomics;
+    // the standing atlas is restored, so the state matches BE3's; BE3c's
+    // blended frame is cleared by BE4's clear_first=1).
+    static uint8_t befr4[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(bevp, bealbW, belightZ, beamb, 1) == 0, "BE4 re-render rc");
+    CHECK(nh_composite() == 0, "BE4 composite");
+    CHECK(nh_copy_pixels(befr4, (size_t)(W * H * 4)) == 0, "BE4 copy");
+    int be4diff = 0;
+    for (size_t k = 0; k < sizeof(befr4); k++) { if (befr4[k] != befr3[k]) be4diff++; }
+    printf("[hdcheck] BE4 determinism framediff=%d\n", be4diff);
+    CHECK(be4diff == 0, "BE4 determinism: re-render BYTE-IDENTICAL to BE3");
+
+    // BE4b. SETUP-RESETS-PRESENCE (the stale-stream guard's witness): a
+    // re-setup INVALIDATES any previously uploaded uv1 stream (the presence
+    // latch resets - a stale uv1 would bind to the WRONG vertices: vin1 still
+    // holds the old stream and the kernel re-copies it EVERY dispatch, so the
+    // uv1 variant would silently sample the OLD geometry's coordinates against
+    // the NEW seed). Re-setup the SAME geometry + re-pose (base_tex_uv1 still
+    // ON from BE2; unlit/texon still ON) -> presence=0 -> the BINARY variant
+    // -> uv0 -> tile 2 GRAY at both probes (NOT BLUE). THE TEETH: drop the
+    // reset in nh3d_compute_skin_setup -> presence stays 1 -> the uv1 variant
+    // samples the stale vout1 (BE3's stream) -> BLUE - the check fires.
+    CHECK(nh3d_compute_skin_setup_3d(beverts, BEV_NV, beattrs, beinvbind, BEV_NJ, beidx, BEV_NI) == 0, "BE4b re-setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(bepose, BEV_NJ) == 0, "BE4b re-pose rc");
+    static uint8_t befr6[W * H * 4];
+    CHECK(nh3d_compute_skin_render_3d(bevp, bealbW, belightZ, beamb, 1) == 0, "BE4b render rc");
+    CHECK(nh_composite() == 0, "BE4b composite");
+    CHECK(nh_copy_pixels(befr6, (size_t)(W * H * 4)) == 0, "BE4b copy");
+    printf("[hdcheck] BE4b left=(%u,%u,%u) right=(%u,%u,%u)\n",
+           UPXC(befr6, 22, 45, 2), UPXC(befr6, 22, 45, 1), UPXC(befr6, 22, 45, 0),
+           UPXC(befr6, 44, 45, 2), UPXC(befr6, 44, 45, 1), UPXC(befr6, 44, 45, 0));
+    CHECK(UPXC(befr6, 22, 45, 2) == 128 && UPXC(befr6, 22, 45, 1) == 128 && UPXC(befr6, 22, 45, 0) == 128 &&
+          UPXC(befr6, 44, 45, 2) == 128 && UPXC(befr6, 44, 45, 1) == 128 && UPXC(befr6, 44, 45, 0) == 128,
+          "BE4b setup-resets-presence: re-setup -> presence=0 -> the binary variant -> uv0 -> GRAY both probes (THE TEETH: no reset -> stale uv1 -> BLUE)");
+
+    // BE5. refusal battery + no-mutation: the NULL-host core form, the NULL uv1
+    // stream, nv=0, and the nv != seeded-count mismatch (the load-bearing guard -
+    // a short/long uv1 stream would read zeros / leave vout1 stale). The counter
+    // must not move (no GPU work).
+    int begen5 = nh3d_error_gen();
+    CHECK(nh3d_compute_skin_uv1(NULL, beuv1, BEV_NV) == 1, "BE5 NULL host uv1 refused (core)");
+    CHECK(nh3d_compute_skin_uv1_3d(NULL, BEV_NV) == 1, "BE5 NULL uv1 refused");
+    CHECK(nh3d_compute_skin_uv1_3d(beuv1, 0) == 1, "BE5 uv1 nv=0 refused");
+    CHECK(nh3d_compute_skin_uv1_3d(beuv1, (uint64_t)(BEV_NV + 1)) == 1, "BE5 uv1 nv mismatch refused");
+    CHECK(nh3d_error_gen() == begen5, "BE5 refusals left the counter unchanged");
+
+    // BE6. terminal hygiene: the defaults restored (base_tex_uv1 OFF - the mesh
+    // lane's standing state; unlit off; texture gate off; emission/material
+    // default; the atlas-sampler override cleared - the BD6 shape) + the counter
+    // still at the BE0 baseline (the whole section's creation windows left it
+    // untouched on the clean path).
+    CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BE6 base_tex_uv1 restore rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "BE6 unlit restore rc");
+    CHECK(nh3d_set_skin_texture_3d(0) == 0, "BE6 texture gate restore rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BE6 emission restore rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BE6 material restore rc");
+    CHECK(nh3d_clear_atlas_sampler_3d() == 0, "BE6 atlas-sampler clear rc");
+    CHECK(nh3d_error_gen() == begen0, "BE6 error counter unchanged across the whole section");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

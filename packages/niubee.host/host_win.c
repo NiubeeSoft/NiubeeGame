@@ -2452,6 +2452,34 @@ int nh3d_compute_skin_setup_3d(const float *verts, uint64_t nv, const float *att
     return nh3d_compute_skin_setup(&h, verts, nv, attrs, invbind, ninv, idx, ni);
 }
 
+/// Arc C deepening part 24 (skinning-lane base-uv1): upload the OPTIONAL uv1
+/// stream (nv * 2 f32, one (u,v) pair per seeded vertex, stride 2) into the
+/// compute lane and set the PRESENCE LATCH; the next pose's dispatch copies it
+/// to vout1 and nh3d_compute_skin_render_3d's routing (the engine's SHARED
+/// base_tex_uv1 state ANDed with the latch) selects the uv1 render variants.
+/// Resets the pose state on success (U2 discipline - re-pose before rendering).
+/// FAIL-CLOSED (rc form: 0 = success, 1 = refusal/failure): unready host, NULL
+/// uv1, nv out of domain or != the seeded count (the load-bearing guard), the
+/// lane NOT LIVE, a non-finite entry. REQUIRES an initialized host (device +
+/// queue) ONLY. Returns 0 on success, 1 on refusal. FIELD-NAME NOTE (the
+/// round-102 lesson): this host's context carries the client size as
+/// client_w/client_h (UINT32 fields - NO cast; the mac/linux hosts carry ow/oh
+/// as int and DO cast).
+int nh3d_compute_skin_uv1_3d(const float *uv1, uint64_t nv) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_compute_skin_uv1(&h, uv1, nv);
+}
+
 /// Arc C part 5: advance the skeleton ONE frame - uploads njoints joint world
 /// matrices (column-major 16 f32 each; every entry must be finite) and runs
 /// BOTH compute kernels in ONE submit (the palette pass THEN the vertex-skin

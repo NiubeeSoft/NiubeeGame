@@ -13297,6 +13297,15 @@ static const char kSkinVertsWgsl[] =
     "@group(0) @binding(2) var<storage, read_write> pal: array<mat4x4<f32>>;\n"
     "@group(0) @binding(3) var<storage, read_write> vout: array<f32>;\n"
     "@group(0) @binding(4) var<uniform> params: SParams;\n"
+    // Arc C deepening part 24 (skinning-lane base-uv1): the uv1 provision -
+    // bindings 5/6 carry the OPTIONAL uv1 stream (stride 2 f32 per vertex) and
+    // its passthrough output. PURE COPY riding the LBS kernel (one writer per
+    // element, fixed loop order, no atomics - the determinism contract); the
+    // copy runs UNCONDITIONALLY every dispatch (vin1 zero-filled -> vout1
+    // zero-filled - the BE2 teeth's landing zone), so a pose after a uv1
+    // upload always refreshes vout1.
+    "@group(0) @binding(5) var<storage, read_write> vin1: array<f32>;\n"
+    "@group(0) @binding(6) var<storage, read_write> vout1: array<f32>;\n"
     "@compute @workgroup_size(64)\n"
     "fn cs_main(@builtin(global_invocation_id) gid: vec3u) {\n"
     "    let i = gid.x;\n"
@@ -13323,6 +13332,9 @@ static const char kSkinVertsWgsl[] =
     "    vout[vb + 5u] = nacc.z;\n"
     "    vout[vb + 6u] = vin[vb + 6u];\n"
     "    vout[vb + 7u] = vin[vb + 7u];\n"
+    "    let ub = 2u * i;\n"
+    "    vout1[ub] = vin1[ub];\n"
+    "    vout1[ub + 1u] = vin1[ub + 1u];\n"
     "}\n";
 
 // The FIXED skinning render stage (documented conventions): vs_skin consumes
@@ -13456,7 +13468,7 @@ static const char kSkinRenderWgsl[] =
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
     "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
-    "  ambient: f32, pad1: f32, pad2: f32, pad3: f32,\n"
+    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> su: SkinU;\n"
@@ -13531,7 +13543,7 @@ static const char kSkinRenderAlphaWgsl[] =
     "  vp: mat4x4<f32>,\n"
     "  color: vec4f,\n"
     "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
-    "  ambient: f32, pad1: f32, pad2: f32, pad3: f32,\n"
+    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
     "  lvp: mat4x4<f32>,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> su: SkinU;\n"
@@ -13555,6 +13567,140 @@ static const char kSkinRenderAlphaWgsl[] =
     // never the color terms - the fs_mesh_alpha convention verbatim).
     "@fragment fn fs_skin_alpha(i: VOut) -> @location(0) vec4f {\n"
     "    let texc = textureSample(tex, samp, i.uv);\n"
+    "    var alb = su.color.rgb;\n"
+    "    var cov = su.color.a;\n"
+    "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; cov = clamp(su.color.a * texc.a, 0.0, 1.0); }\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (matu.unlit > 0.5) { return vec4f(alb + emv, cov); }\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
+    "    let suv = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let sh = textureSampleCompare(shadow_tex, csamp, suv, i.lsp.z - biasu.bias);\n"
+    "    let c = alb * (su.ambient + (1.0 - su.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, cov);\n"
+    "}\n";
+
+// Arc C deepening part 24 (skinning-lane base-uv1): the OPAQUE uv1-variant
+// WGSL - the kSkinRenderWgsl body with TWO additions: (i) the vertex stage
+// consumes a FOURTH attribute @location(3) uv1: vec2f (the SECOND stride-8
+// vertex buffer - the compute lane's vout1 passthrough output) and carries it
+// as the interpolant @location(3); (ii) the fragment stage's gated atlas
+// sample rides i.uv1 INSTEAD of i.uv (the mesh lane's R142-R148 base_tex_uv1
+// semantics realized on the skinning lane - the base-color texel routes
+// through uv1). Everything else is VERBATIM from the binary variant (the
+// material composition / unlit bypass / Lambert+shadow-slot vocabulary - one
+// shading vocabulary across all four skin pipelines). SELECTION (the render
+// entry): this variant draws ONLY when base_uv1_eff = (the engine's SHARED
+// g_3d_base_tex_uv1 material state) AND (the uv1 PRESENCE latch set by
+// nh3d_compute_skin_uv1) - so the in-shader coordinate is always real uv1
+// data (the structural-gate precedent verbatim: the mesh lane's routing rule
+// guarantees the flag rides 1.0 ONLY when every vertex carries the presence
+// flag). The variant wraps the SHARED g_3d_skinr_play layout + g_3d_skinr_bg
+// (ZERO new capture sites - the R135 alpha variant's shape verbatim; the
+// resize rebuild recaptures the shared group for ALL variants at once). The
+// DEFAULT module strings are NEVER touched by this lane (the round-103/R135
+// variant-isolation precedent): consumers without uv1 stay on the binary
+// pipeline BYTE-IDENTICALLY. NO failed latch (the nh3d_skinalpha_ensure
+// shape: a failed creation fails ONLY the uv1 draw closed - rc 1 - and retries
+// on the next call; the binary lane is never poisoned).
+static const char kSkinRenderUv1Wgsl[] =
+    "struct BiasU { bias: f32 };\n"
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) nrm: vec3f, @location(2) lsp: vec4f, @location(3) uv1: vec2f };\n"
+    "struct SkinU {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  color: vec4f,\n"
+    "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
+    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  lvp: mat4x4<f32>,\n"
+    "};\n"
+    "@group(0) @binding(0) var<uniform> su: SkinU;\n"
+    "@group(0) @binding(1) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(2) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(3) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(4) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(6) var samp: sampler;\n"
+    "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) uv1: vec2f) -> VOut {\n"
+    "    var o: VOut;\n"
+    "    o.pos = su.vp * vec4f(p, 1.0);\n"
+    "    o.uv = uv;\n"
+    "    o.nrm = n;\n"
+    "    o.lsp = su.lvp * vec4f(p, 1.0);\n"
+    "    o.uv1 = uv1;\n"
+    "    return o;\n"
+    "}\n"
+    // fs_skin_uv1: the fs_skin body with the gated atlas sample riding i.uv1
+    // (the ONE substitution - everything else VERBATIM, so a texon=0 draw is
+    // value-for-value identical to the binary variant's flat-factor path).
+    "@fragment fn fs_skin_uv1(i: VOut) -> @location(0) vec4f {\n"
+    "    let texc = textureSample(tex, samp, i.uv1);\n"
+    "    var alb = su.color.rgb;\n"
+    "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; }\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (matu.unlit > 0.5) { return vec4f(alb + emv, su.color.a); }\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vec3f(su.lr, su.lg, su.lb)), 0.0);\n"
+    "    let suv = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let sh = textureSampleCompare(shadow_tex, csamp, suv, i.lsp.z - biasu.bias);\n"
+    "    let c = alb * (su.ambient + (1.0 - su.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, su.color.a);\n"
+    "}\n";
+
+// Arc C deepening part 24: the TRANSPARENT uv1-variant WGSL - the
+// kSkinRenderAlphaWgsl body with the SAME two additions as the opaque uv1
+// variant (the @location(3) uv1 attribute + interpolant; the gated atlas
+// sample riding i.uv1). fs_skin_alpha_uv1 composes the coverage EXACTLY as
+// fs_skin_alpha does (texon ON -> clamp(color.a x texc.a, 0, 1) with texc
+// sampled at uv1; texon OFF -> color.a) - the coverage rides the output alpha,
+// never the color terms. The blend state on the variant's color target is the
+// binary alpha variant's STRAIGHT-alpha src-over pair (SrcAlpha /
+// OneMinusSrcAlpha / Add - the mesh lane's R135 convention verbatim; applied
+// at PIPELINE creation below, not in the shader). SELECTION: color.a < 1.0
+// AND base_uv1_eff. NO failed latch (retryable - the nh3d_skinalpha_ensure
+// shape).
+static const char kSkinRenderAlphaUv1Wgsl[] =
+    "struct BiasU { bias: f32 };\n"
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) nrm: vec3f, @location(2) lsp: vec4f, @location(3) uv1: vec2f };\n"
+    "struct SkinU {\n"
+    "  vp: mat4x4<f32>,\n"
+    "  color: vec4f,\n"
+    "  lr: f32, lg: f32, lb: f32, texon: f32,\n"
+    "  ambient: f32, base_uv1: f32, pad2: f32, pad3: f32,\n"
+    "  lvp: mat4x4<f32>,\n"
+    "};\n"
+    "@group(0) @binding(0) var<uniform> su: SkinU;\n"
+    "@group(0) @binding(1) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(2) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(3) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(4) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(5) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(6) var samp: sampler;\n"
+    "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f, @location(3) uv1: vec2f) -> VOut {\n"
+    "    var o: VOut;\n"
+    "    o.pos = su.vp * vec4f(p, 1.0);\n"
+    "    o.uv = uv;\n"
+    "    o.nrm = n;\n"
+    "    o.lsp = su.lvp * vec4f(p, 1.0);\n"
+    "    o.uv1 = uv1;\n"
+    "    return o;\n"
+    "}\n"
+    // fs_skin_alpha_uv1: the fs_skin_alpha body with the gated atlas sample
+    // riding i.uv1 (the ONE substitution - the coverage composition and both
+    // return paths VERBATIM).
+    "@fragment fn fs_skin_alpha_uv1(i: VOut) -> @location(0) vec4f {\n"
+    "    let texc = textureSample(tex, samp, i.uv1);\n"
     "    var alb = su.color.rgb;\n"
     "    var cov = su.color.a;\n"
     "    if (su.texon > 0.5) { alb = su.color.rgb * texc.rgb; cov = clamp(su.color.a * texc.a, 0.0, 1.0); }\n"
@@ -13601,13 +13747,18 @@ static WGPUBuffer g_3d_skin_palette = NULL; // bone-matrix palette (cap joints)
 static WGPUBuffer g_3d_skin_vin = NULL;     // bind-pose vertex stream (cap verts)
 static WGPUBuffer g_3d_skin_attrs = NULL;   // skin attributes (cap verts)
 static WGPUBuffer g_3d_skin_vout = NULL;    // skinned vertices (Storage|VERTEX|CopySrc - THE consumption path)
+static WGPUBuffer g_3d_skin_vin1 = NULL;    // Arc C part 24: uv1 input stream (Storage|CopyDst, stride 2 f32)
+static WGPUBuffer g_3d_skin_vout1 = NULL;   // Arc C part 24: uv1 passthrough output (Storage|VERTEX, stride 2 f32)
 static WGPUBuffer g_3d_skin_ib = NULL;      // index stream (INDEX|CopyDst)
 static WGPUBuffer g_3d_skin_ub = NULL;      // SParams uniform (16B)
 static WGPUBuffer g_3d_skin_stag = NULL;    // readback staging (CopyDst|MapRead)
+static int g_3d_skin_uv1_present = 0;       // Arc C part 24: uv1 presence latch (a successful uv1 upload sets it; a re-setup RESETS it - the seed invalidates the stream)
 static WGPURenderPipeline g_3d_pipe_skin = NULL;
 static WGPUBindGroupLayout g_3d_skinr_bgl = NULL;
 static WGPUPipelineLayout g_3d_skinr_play = NULL;
 static WGPUBindGroup g_3d_skinr_bg = NULL;
+static WGPURenderPipeline g_3d_pipe_skinuv1 = NULL;        // Arc C part 24: opaque base-uv1 variant (lazy; retryable - no latch, the nh3d_skinalpha_ensure shape)
+static WGPURenderPipeline g_3d_pipe_skinuv1alpha = NULL;   // Arc C part 24: transparent base-uv1 variant (lazy; retryable)
 static WGPUBuffer g_3d_skin_vpub = NULL;    // SkinU uniform (PART 8: 176B - vp@0, color@64, light@80..95, ambient@96..111, lvp@112..175)
 // PART 10 (Arc C deepening part 10): the skinning-lane material state. The
 // TEXTURE gate (DEFAULT OFF = byte-inert - the neutrality mechanism for the
@@ -13682,8 +13833,10 @@ static int nh3d_skin_ensure(const Nh3dHost *h) {
     }
     // Bind group layouts: the palette lane = the R126 three-entry shape +
     // uniform (storage/storage/storage/uniform); the skin lane = storage x4 +
-    // uniform. CPU-side descriptor validation (fixed valid entries, probe-
-    // verified GREEN): NULL = device-loss class, no gate, but LATCHED.
+    // uniform + Arc C part 24: storage x2 MORE (bindings 5/6 - the uv1 input
+    // stream + its passthrough output; the compute-lane extension of the
+    // part-24 design). CPU-side descriptor validation (fixed valid entries,
+    // probe-verified GREEN): NULL = device-loss class, no gate, but LATCHED.
     WGPUBindGroupLayoutEntry pe[4];
     pe[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Compute,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Storage } };
@@ -13696,12 +13849,14 @@ static int nh3d_skin_ensure(const Nh3dHost *h) {
     pbld.entryCount = 4;
     WGPUBindGroupLayout bglp = wgpuDeviceCreateBindGroupLayout(h->device, &pbld);
     if (bglp == NULL) { wgpuShaderModuleRelease(modpal); wgpuShaderModuleRelease(modvert); g_3d_skin_failed = 1; return 0; }
-    WGPUBindGroupLayoutEntry ve[5];
+    WGPUBindGroupLayoutEntry ve[7];
     for (uint32_t i = 0; i < 4u; i++) { ve[i] = pe[0]; ve[i].binding = i; }
     ve[4] = pe[3]; ve[4].binding = 4;
+    ve[5] = pe[0]; ve[5].binding = 5;
+    ve[6] = pe[0]; ve[6].binding = 6;
     WGPUBindGroupLayoutDescriptor vbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     vbld.entries = ve;
-    vbld.entryCount = 5;
+    vbld.entryCount = 7;
     WGPUBindGroupLayout bglv = wgpuDeviceCreateBindGroupLayout(h->device, &vbld);
     if (bglv == NULL) { wgpuShaderModuleRelease(modpal); wgpuShaderModuleRelease(modvert); wgpuBindGroupLayoutRelease(bglp); g_3d_skin_failed = 1; return 0; }
     // Pipeline layouts (CPU-side descriptor validation; NULL = device-loss
@@ -13754,6 +13909,9 @@ static int nh3d_skin_ensure(const Nh3dHost *h) {
     uint64_t vsz = (uint64_t)NH3D_COMPUTE_MAX_ELEMS * sizeof(float);       // 256KB at the cap
     uint64_t isz = (uint64_t)NH3D_SKIN_MAX_IDX * sizeof(uint16_t);         // 32KB at the cap
     uint64_t ssz = jsz + vsz;                                              // staging: [palette | verts]
+    // Arc C part 24: the uv1 buffers at the vertex cap, stride 2 f32 (8192*2*4
+    // = 64KB - a multiple of 256, the compute-stage binding-alignment class).
+    uint64_t uvsz = (uint64_t)NH3D_SKIN_MAX_VERTS * 2u * sizeof(float);
     WGPUBufferDescriptor jbd = WGPU_BUFFER_DESCRIPTOR_INIT;
     jbd.size = jsz;
     jbd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
@@ -13774,6 +13932,22 @@ static int nh3d_skin_ensure(const Nh3dHost *h) {
     obd.size = vsz;
     obd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_Vertex | WGPUBufferUsage_CopySrc;
     WGPUBuffer bvout = wgpuDeviceCreateBuffer(h->device, &obd);
+    // Arc C part 24: the uv1 pair. vin1 = the uploaded stream (Storage|CopyDst
+    // - the queueWriteBuffer target); vout1 = the kernel's passthrough output,
+    // bound as the SECOND vertex buffer of the uv1 render variants (the
+    // load-bearing VERTEX flag - the compskin3 P0 finding: a missing VERTEX
+    // usage on a vertex buffer is a CAPTURABLE Finish error with a NON-NULL
+    // cmd, the counter-gate load-bearing class). NO CopySrc (the readback
+    // oracle stays [palette | vout] BYTE-IDENTICAL - the separate-buffer
+    // decision keeps the pre-part-24 readback contract untouched).
+    WGPUBufferDescriptor u1bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    u1bd.size = uvsz;
+    u1bd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+    WGPUBuffer bvin1 = wgpuDeviceCreateBuffer(h->device, &u1bd);
+    WGPUBufferDescriptor u1od = WGPU_BUFFER_DESCRIPTOR_INIT;
+    u1od.size = uvsz;
+    u1od.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_Vertex;
+    WGPUBuffer bvout1 = wgpuDeviceCreateBuffer(h->device, &u1od);
     WGPUBufferDescriptor ibd = WGPU_BUFFER_DESCRIPTOR_INIT;
     ibd.size = isz;
     ibd.usage = WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst;
@@ -13787,13 +13961,15 @@ static int nh3d_skin_ensure(const Nh3dHost *h) {
     sdd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
     WGPUBuffer bstag = wgpuDeviceCreateBuffer(h->device, &sdd);
     if (bposes == NULL || binv == NULL || bpal == NULL || bvin == NULL || battrs == NULL ||
-        bvout == NULL || bib == NULL || bub == NULL || bstag == NULL) {
+        bvout == NULL || bvin1 == NULL || bvout1 == NULL || bib == NULL || bub == NULL || bstag == NULL) {
         if (bposes != NULL) wgpuBufferRelease(bposes);
         if (binv != NULL) wgpuBufferRelease(binv);
         if (bpal != NULL) wgpuBufferRelease(bpal);
         if (bvin != NULL) wgpuBufferRelease(bvin);
         if (battrs != NULL) wgpuBufferRelease(battrs);
         if (bvout != NULL) wgpuBufferRelease(bvout);
+        if (bvin1 != NULL) wgpuBufferRelease(bvin1);
+        if (bvout1 != NULL) wgpuBufferRelease(bvout1);
         if (bib != NULL) wgpuBufferRelease(bib);
         if (bub != NULL) wgpuBufferRelease(bub);
         if (bstag != NULL) wgpuBufferRelease(bstag);
@@ -13824,15 +14000,19 @@ static int nh3d_skin_ensure(const Nh3dHost *h) {
         if (bgp != NULL) wgpuBindGroupRelease(bgp);
         goto skin_compute_fail;
     }
-    WGPUBindGroupEntry vge[5];
+    WGPUBindGroupEntry vge[7];
     vge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = bvin, .offset = 0, .size = vsz };
     vge[1] = (WGPUBindGroupEntry){ .binding = 1, .buffer = battrs, .offset = 0, .size = vsz };
     vge[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = bpal, .offset = 0, .size = jsz };
     vge[3] = (WGPUBindGroupEntry){ .binding = 3, .buffer = bvout, .offset = 0, .size = vsz };
     vge[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = bub, .offset = 0, .size = 16 };
+    // Arc C part 24: the uv1 pair joins the stable bind group (entry ORDER
+    // mirrors the layout exactly - the R143 silent-wrong class).
+    vge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = bvin1, .offset = 0, .size = uvsz };
+    vge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = bvout1, .offset = 0, .size = uvsz };
     bgd.layout = bglv;
     bgd.entries = vge;
-    bgd.entryCount = 5;
+    bgd.entryCount = 7;
     int gen2b = nh3d_error_gen();
     WGPUBindGroup bgv = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (bgv == NULL || nh3d_error_gen() != gen2b) {
@@ -13856,6 +14036,8 @@ static int nh3d_skin_ensure(const Nh3dHost *h) {
     g_3d_skin_vin = bvin;
     g_3d_skin_attrs = battrs;
     g_3d_skin_vout = bvout;
+    g_3d_skin_vin1 = bvin1;
+    g_3d_skin_vout1 = bvout1;
     g_3d_skin_ib = bib;
     g_3d_skin_ub = bub;
     g_3d_skin_stag = bstag;
@@ -13871,6 +14053,8 @@ skin_compute_fail:
     if (bvin != NULL) wgpuBufferRelease(bvin);
     if (battrs != NULL) wgpuBufferRelease(battrs);
     if (bvout != NULL) wgpuBufferRelease(bvout);
+    if (bvin1 != NULL) wgpuBufferRelease(bvin1);
+    if (bvout1 != NULL) wgpuBufferRelease(bvout1);
     if (bib != NULL) wgpuBufferRelease(bib);
     if (bub != NULL) wgpuBufferRelease(bub);
     if (bstag != NULL) wgpuBufferRelease(bstag);
@@ -14216,6 +14400,222 @@ static int nh3d_skinalpha_ensure(const Nh3dHost *h) {
     return 1;
 }
 
+/// Arc C deepening part 24 (skinning-lane base-uv1): lazy one-time setup of
+/// the OPAQUE uv1-variant pipeline (INTERNAL). Shape: a SEPARATE shader module
+/// (kSkinRenderUv1Wgsl - the DEFAULT module string is NEVER touched by this
+/// lane, the kMesh3dAlphaWgsl isolation precedent), the fragment entry
+/// fs_skin_uv1 (the gated atlas sample riding the uv1 interpolant), the
+/// TWO-buffer vertex state (buffer 0: the standing stride-32 vout layout -
+/// pos Float32x3 @0 loc0, nrm Float32x3 @12 loc1, uv Float32x2 @24 loc2;
+/// buffer 1: the stride-8 vout1 layout - uv1 Float32x2 @0 loc3, the compute
+/// lane's passthrough output), ONE BGRA8Unorm target carrying NO blend state
+/// (the opaque convention), and the STANDING depth-stencil state (Depth32Float
+/// + write + Less + stencil disabled - the binary variant's shape verbatim).
+/// NO dedicated bind group or pipeline layout: the variant wraps the SHARED
+/// g_3d_skinr_play layout, so the draw path binds the binary variant's
+/// g_3d_skinr_bg directly (ZERO new capture sites - the R135 alpha variant's
+/// shape verbatim; the resize rebuild recaptures the shared group for ALL
+/// variants at once). Module + pipeline creation are GATED on the engine-wide
+/// error counter (the R117 Phase-0 contract). NO failed latch (the
+/// nh3d_skinalpha_ensure shape: a failed creation fails ONLY the uv1 draw
+/// closed - rc 1 - and retries on the next call; the binary lane is never
+/// poisoned). PRECONDITION: the binary render lane LIVE (g_3d_skinr_ready -
+/// the caller ensures it first; g_3d_skinr_play non-NULL follows from ready).
+/// Called ONLY from nh3d_compute_skin_render's base_uv1_eff selection - the
+/// default path never reaches it. Single-threaded-main assumption matches the
+/// module.
+static int nh3d_skinuv1_ensure(const Nh3dHost *h) {
+    if (g_3d_pipe_skinuv1 != NULL) return 1;
+    if (!g_3d_skinr_ready || g_3d_skinr_play == NULL) return 0;   // binary lane not live
+    if (h->device == NULL) return 0;
+    // GATED module creation (the naga parse window).
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kSkinRenderUv1Wgsl;
+    wsl.code.length = strlen(kSkinRenderUv1Wgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-skin-render-uv1-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (the nh3d_skinalpha_ensure shape - retryable)
+    }
+    // Vertex state: TWO buffers - buffer 0 IDENTICAL to the binary variant
+    // (stride 32, three standing attributes); buffer 1 = the stride-8 vout1
+    // layout (uv1 Float32x2 @0 -> shader location 3). The compskin3 P0 probe
+    // validated the two-vertex-buffer pipeline shape on real Metal/v29.
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexAttribute vb1[1];
+    vb1[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 3 };
+    WGPUVertexBufferLayout vbl[2];
+    vbl[0].arrayStride = 32;
+    vbl[0].stepMode = WGPUVertexStepMode_Vertex;
+    vbl[0].attributeCount = 3;
+    vbl[0].attributes = va;
+    vbl[1].arrayStride = 8;
+    vbl[1].stepMode = WGPUVertexStepMode_Vertex;
+    vbl[1].attributeCount = 1;
+    vbl[1].attributes = vb1;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod;
+    vstate.entryPoint = sv3("vs_skin");
+    vstate.bufferCount = 2;
+    vstate.buffers = vbl;
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod;
+    fstate.entryPoint = sv3("fs_skin_uv1");
+    fstate.targetCount = 1;
+    fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-compute-skin-render-uv1");
+    rpd.layout = g_3d_skinr_play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    // Clean window: commit + release our module handle (the pipeline holds its
+    // own reference).
+    g_3d_pipe_skinuv1 = pipe;
+    wgpuShaderModuleRelease(mod);
+    return 1;
+}
+
+/// Arc C deepening part 24: lazy one-time setup of the TRANSPARENT uv1-variant
+/// pipeline (INTERNAL). Shape: a SEPARATE shader module
+/// (kSkinRenderAlphaUv1Wgsl), the fragment entry fs_skin_alpha_uv1 (the
+/// coverage composition + the uv1-routed base sample), the SAME two-buffer
+/// vertex state as the opaque uv1 variant, ONE BGRA8Unorm target carrying the
+/// STRAIGHT-alpha src-over blend state (SrcAlpha / OneMinusSrcAlpha / Add -
+/// the binary alpha variant's shape verbatim), and the depth-stencil state
+/// with depth WRITE DISABLED + the Less test RETAINED (the sw3d
+/// transparent-does-not-write-depth convention). NO dedicated bind group or
+/// pipeline layout (the SHARED g_3d_skinr_play + g_3d_skinr_bg - ZERO new
+/// capture sites). Module + pipeline creation GATED; NO failed latch
+/// (retryable). PRECONDITION: the binary render lane LIVE. Called ONLY from
+/// nh3d_compute_skin_render's (color.a < 1.0 AND base_uv1_eff) selection.
+/// Single-threaded-main assumption matches the module.
+static int nh3d_skinuv1alpha_ensure(const Nh3dHost *h) {
+    if (g_3d_pipe_skinuv1alpha != NULL) return 1;
+    if (!g_3d_skinr_ready || g_3d_skinr_play == NULL) return 0;   // binary lane not live
+    if (h->device == NULL) return 0;
+    // GATED module creation (the naga parse window).
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kSkinRenderAlphaUv1Wgsl;
+    wsl.code.length = strlen(kSkinRenderAlphaUv1Wgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-skin-render-uv1-alpha-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    // Vertex state: IDENTICAL to the opaque uv1 variant (two buffers - the
+    // stride-32 standing layout + the stride-8 vout1 layout; vs_skin is
+    // verbatim from kSkinRenderAlphaUv1Wgsl).
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexAttribute vb1[1];
+    vb1[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 3 };
+    WGPUVertexBufferLayout vbl[2];
+    vbl[0].arrayStride = 32;
+    vbl[0].stepMode = WGPUVertexStepMode_Vertex;
+    vbl[0].attributeCount = 3;
+    vbl[0].attributes = va;
+    vbl[1].arrayStride = 8;
+    vbl[1].stepMode = WGPUVertexStepMode_Vertex;
+    vbl[1].attributeCount = 1;
+    vbl[1].attributes = vb1;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod;
+    vstate.entryPoint = sv3("vs_skin");
+    vstate.bufferCount = 2;
+    vstate.buffers = vbl;
+    // THE BLEND STATE (the binary alpha variant's shape verbatim): STRAIGHT-
+    // alpha src-over - src scales by the fragment's output alpha (the coverage
+    // cov), dst by one-minus-it (the mesh lane's R135 convention verbatim).
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUBlendComponent bc = WGPU_BLEND_COMPONENT_INIT;
+    bc.srcFactor = WGPUBlendFactor_SrcAlpha;
+    bc.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+    bc.operation = WGPUBlendOperation_Add;
+    WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
+    bs.color = bc;
+    bs.alpha = bc;
+    cts.blend = &bs;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod;
+    fstate.entryPoint = sv3("fs_skin_alpha_uv1");
+    fstate.targetCount = 1;
+    fstate.targets = &cts;
+    // GATED pipeline creation (the validation window). Depth-stencil state:
+    // the STANDING shape (Depth32Float, Less, stencil explicitly disabled)
+    // with ONE change - depth WRITE DISABLED (the TEST stays - the binary
+    // alpha variant's convention).
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-compute-skin-render-uv1-alpha");
+    rpd.layout = g_3d_skinr_play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_False;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        return 0;   // NO latch (retryable)
+    }
+    // Clean window: commit + release our module handle (the pipeline holds its
+    // own reference).
+    g_3d_pipe_skinuv1alpha = pipe;
+    wgpuShaderModuleRelease(mod);
+    return 1;
+}
+
 int nh3d_compute_skin_setup(const Nh3dHost *h, const float *verts, uint64_t nv,
                             const float *attrs, const float *invbind, uint64_t ninv,
                             const uint16_t *idx, uint64_t ni) {
@@ -14254,6 +14654,51 @@ int nh3d_compute_skin_setup(const Nh3dHost *h, const float *verts, uint64_t nv,
     g_3d_skin_ninv = ninv;
     g_3d_skin_ni = ni;
     g_3d_skin_nj = 0;   // re-setup resets the pose state (U2 discipline)
+    // Arc C part 24: a fresh seed INVALIDATES any previously uploaded uv1
+    // stream (the new geometry's vertex count may differ; a stale uv1 would
+    // bind to the wrong vertices). The presence latch resets with the seed -
+    // NEUTRAL for consumers that never upload uv1 (the latch stays 0).
+    g_3d_skin_uv1_present = 0;
+    return 0;
+}
+
+/// Arc C deepening part 24 (skinning-lane base-uv1): upload the OPTIONAL uv1
+/// stream (nv * 2 f32, one (u,v) pair per seeded vertex, stride 2) into the
+/// compute lane's vin1 buffer and set the PRESENCE LATCH. The next pose's
+/// dispatch copies vin1 -> vout1 (the pure passthrough riding the LBS kernel);
+/// the render entry's routing (base_uv1_eff = the engine's SHARED base_tex_uv1
+/// material state ANDed with this latch) then selects the uv1 render variants,
+/// whose base-color atlas sample rides the uv1 interpolant (the mesh lane's
+/// R142-R148 base_tex_uv1 semantics realized on the skinning lane). NO new
+/// setter symbol for the route flag itself - the mesh lane's
+/// nh3d_set_material_base_tex_uv1 is the SINGLE source of truth for the route
+/// (compSkin3's verified design: the engine's shared base_tex_uv1 state ANDed
+/// with the uv1 presence latch).
+/// FAIL-CLOSED (rc form: 0 = success, 1 = refusal/failure): NULL host/device/
+/// queue, NULL uv1, nv == 0 or > NH3D_SKIN_MAX_VERTS, the lane NOT LIVE (the
+/// pre-setup U2 form), nv != the seeded vertex count (THE LOAD-BEARING GUARD -
+/// a short/long uv1 stream would read zeros / leave vout1 stale against the
+/// wrong vertex span), or a non-finite uv1 entry -> rc 1 with NO GPU work.
+/// SIDE EFFECTS on success: writes the stream (queueWriteBuffer requires
+/// CopyDst - vin1 carries it), sets the presence latch, and RESETS the pose
+/// state (g_3d_skin_nj = 0 - U2 discipline: vout1 is STALE until the next
+/// dispatch, so a render between the upload and a re-pose must refuse rather
+/// than draw undefined uv1 coordinates). NO dispatch and NO submit (the seed
+/// precedent: the write lands before the next pose's dispatch via queue
+/// ordering). REQUIRES an initialized host (device + queue) ONLY. Single-
+/// threaded-main assumption matches the lane.
+int nh3d_compute_skin_uv1(const Nh3dHost *h, const float *uv1, uint64_t nv) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (uv1 == NULL) return 1;
+    if (nv == 0 || nv > (uint64_t)NH3D_SKIN_MAX_VERTS) return 1;
+    if (g_3d_skin_vin == NULL) return 1;   // lane not live (U2 precedent)
+    if (nv != g_3d_skin_nv) return 1;      // mismatch with the seeded count
+    for (uint64_t i = 0; i < nv * 2u; i++) {
+        if (!isfinite(uv1[i])) return 1;
+    }
+    wgpuQueueWriteBuffer(h->queue, g_3d_skin_vin1, 0, uv1, (size_t)nv * 2u * sizeof(float));
+    g_3d_skin_uv1_present = 1;
+    g_3d_skin_nj = 0;   // re-pose required before the next render (U2 discipline)
     return 0;
 }
 
@@ -14459,10 +14904,34 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     // OUTSIDE the mesh lane's MRT/USER/PBR/cascade/PCF precedence chain
     // entirely (a dedicated pipeline), so there are no higher-priority knobs
     // to exclude here - the selection is purely the alpha factor.
+    // Arc C deepening part 24 (skinning-lane base-uv1): the ROUTING rule -
+    // base_uv1_eff = the engine's SHARED g_3d_base_tex_uv1 material state (the
+    // mesh lane's R142-R148 setter family - ONE source of truth for the route,
+    // NO new setter symbol) ANDed with the uv1 PRESENCE latch (set by
+    // nh3d_compute_skin_uv1, reset by a re-setup). The four-way pipeline
+    // selection: (alpha < 1.0 ? transparent : opaque) x (base_uv1_eff ? uv1 :
+    // binary). NEUTRALITY: consumers that never upload uv1 keep presence=0 ->
+    // the binary pipelines BYTE-IDENTICALLY (the selection rule never routes
+    // them to the uv1 variants; the DEFAULT module strings are untouched -
+    // the round-103/R135 variant-isolation precedent). A device rejecting a
+    // uv1 variant fails THIS draw closed (rc 1; no latch - the
+    // nh3d_skinalpha_ensure shape).
+    int base_uv1_eff = (g_3d_base_tex_uv1 != 0) && g_3d_skin_uv1_present;
     WGPURenderPipeline pipe = g_3d_pipe_skin;
+    int use_uv1buf = 0;
     if (color[3] < 1.0f) {
-        if (!nh3d_skinalpha_ensure(h)) return 1;
-        pipe = g_3d_pipe_skinalpha;
+        if (base_uv1_eff) {
+            if (!nh3d_skinuv1alpha_ensure(h)) return 1;
+            pipe = g_3d_pipe_skinuv1alpha;
+            use_uv1buf = 1;
+        } else {
+            if (!nh3d_skinalpha_ensure(h)) return 1;
+            pipe = g_3d_pipe_skinalpha;
+        }
+    } else if (base_uv1_eff) {
+        if (!nh3d_skinuv1_ensure(h)) return 1;
+        pipe = g_3d_pipe_skinuv1;
+        use_uv1buf = 1;
     }
     // Write the SkinU uniform (PART 8: 176 bytes - vp column-major 16 floats
     // @0..63, color/albedo 4 floats @64..79, light 3 floats @80..91 + TEXON
@@ -14486,7 +14955,16 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     // record).
     vub[23] = (float)g_3d_skin_tex;
     vub[24] = ambient;
-    vub[25] = 0.0f;
+    // Arc C part 24: the pad1 slot @100 is now the EFFECTIVE base-uv1 route
+    // flag (the R134 pad4->unlit / R135 pad0->alpha / part-10 pad0->texon
+    // rename precedent - NO size change): uploaded from the routing rule above
+    // (the shared base_tex_uv1 state ANDed with the uv1 presence latch). The
+    // skin stages branch on the HOST-side selection (the pipeline matrix), not
+    // on this field - the upload keeps the uniform HONEST (a witness can read
+    // the effective route back) and future in-shader gating has one source of
+    // truth. DEFAULT state (no base_tex_uv1, no uv1) uploads 0.0 - byte-
+    // identical to the pre-part-24 pad write.
+    vub[25] = (float)base_uv1_eff;
     vub[26] = 0.0f;
     vub[27] = 0.0f;
     {
@@ -14591,6 +15069,14 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
     wgpuRenderPassEncoderSetPipeline(rp, pipe);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_skinr_bg, 0, NULL);
     wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_skin_vout, 0, (size_t)g_3d_skin_nv * 32u);
+    // Arc C part 24: the SECOND vertex buffer (the stride-8 vout1 passthrough
+    // output) rides ONLY the uv1 variants - the binary pipelines declare ONE
+    // buffer layout (bufferCount=1), so setting slot 1 under them would be a
+    // validation error; the conditional bind mirrors the pipeline selection
+    // exactly (use_uv1buf was set by the SAME selection above).
+    if (use_uv1buf) {
+        wgpuRenderPassEncoderSetVertexBuffer(rp, 1, g_3d_skin_vout1, 0, (size_t)g_3d_skin_nv * 8u);
+    }
     wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_skin_ib, WGPUIndexFormat_Uint16, 0, (size_t)g_3d_skin_ni * sizeof(uint16_t));
     wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)g_3d_skin_ni, 1, 0, 0, 0);
     wgpuRenderPassEncoderEnd(rp);
