@@ -25,8 +25,24 @@ static WGPUStringView sv3(const char *s) {
 // extraction (both defined in the round-107 section at the file's end);
 // nh3d_draw_mesh needs them for the PBR opt-in branch (precedence over PCF -
 // documented deviation W4 in render3d_common.h).
-static void nh3d_shadow_viewproj(float *out);
+// Round 108 (multi-light slots): the slot-parameterized view-proj builder, the
+// slot-1 resource ensure, the per-slot all-lit clear, the slot-aware single-mesh
+// draw, and the five resize rebind helpers (defined in the post-round-104
+// section) are forward-declared here because the draw path and the setters
+// reference them before their definitions.
+static void nh3d_shadow_viewproj_at(int slot, float *out);
 static int nh3d_shadow_ensure_core(const Nh3dHost *h);
+static int nh3d_shadow_ensure_slot1(const Nh3dHost *h);
+static int nh3d_shadow_clear_slot(const Nh3dHost *h, int slot);
+static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t nv,
+                               const uint16_t *idx, uint64_t ni, const float *view_proj,
+                               const float *light, float ambient, int clear_first,
+                               int slot);
+static WGPUBindGroup nh3d_rebind_main(const Nh3dHost *h, WGPUTextureView nview);
+static WGPUBindGroup nh3d_rebind_sviz(const Nh3dHost *h, WGPUTextureView nview);
+static WGPUBindGroup nh3d_rebind_pcf(const Nh3dHost *h, WGPUTextureView nview);
+static WGPUBindGroup nh3d_rebind_svizp(const Nh3dHost *h, WGPUTextureView nview);
+static WGPUBindGroup nh3d_rebind_pbr(const Nh3dHost *h, WGPUTextureView nview);
 static int nh3d_pcf_ensure(const Nh3dHost *h);
 static int nh3d_pbr_ensure(const Nh3dHost *h);
 static int nh3d_vp_cam(const float *vp, float *out);
@@ -173,6 +189,41 @@ static WGPUBuffer g_3d_shrb = NULL;   // MAP_READ|COPY_DST staging buffer
 static uint32_t g_3d_shr_bpr = 0;     // bytesPerRow used at creation time
 static uint64_t g_3d_shr_size = 0;    // staging buffer size in bytes
 
+// ---- Multi-light shadow slots (post-round-108 follow-up) ---------------------
+// Slot 1's DEDICATED resource set (the R98/R103 isolation precedent: created
+// LAZILY by nh3d_shadow_ensure_slot1 on first indexed use, failing closed
+// WITHIN the indexed entry; consumers that never touch slot 1 pay zero memory
+// and zero risk). The shadow-render PIPELINE (g_3d_shpipe), the Less comparison
+// sampler (g_3d_svsamp) and the render bind-group layout (g_3d_sh_rlay, stored
+// by nh3d_shadow_ensure_core since round 108) are SHARED - slot 1 adds no new
+// resource/usage/pipeline SHAPE (the cap-bit decision documented in the header).
+// g_3d_sh1_failed / g_3d_sh1_cfg_failed mirror the slot-0 sticky flags.
+static int g_3d_sh1_ready = 0;
+static int g_3d_sh1_failed = 0;
+static int g_3d_sh1_cfg_failed = 0;
+static WGPUTexture g_3d_shtex1 = NULL;     // res x res Depth32Float light-POV target (slot 1)
+static WGPUTextureView g_3d_shview1 = NULL;
+static WGPUBuffer g_3d_shub1 = NULL;       // 64B uniform: mat4x4f light view-proj (DEDICATED)
+static WGPUBindGroup g_3d_shbg1 = NULL;    // slot-1 shadow-render bind group
+// Slot-1 readback staging (DEDICATED buffer - the R103 cross-lane-reuse lesson).
+static int g_3d_shr1_ready = 0;
+static WGPUBuffer g_3d_shrb1 = NULL;
+static uint32_t g_3d_shr1_bpr = 0;
+static uint64_t g_3d_shr1_size = 0;
+// Slot-1 draw-path bind groups (LAZY per pipeline variant, created on first
+// indexed use via the resize rebind helpers with the slot-1 view passed
+// explicitly; NULL = not live -> the resize path skips them). They JOIN the
+// round-105 resize rebuild list (the exhaustive capture-site audit lives in
+// nh3d_shadow_set_resolution's step-2 comment).
+static WGPUBindGroup g_3d_bg1 = NULL;      // main binary variant, captures g_3d_shview1
+static WGPUBindGroup g_3d_svbg1 = NULL;    // binary viz, captures g_3d_shview1
+static WGPUBindGroup g_3d_pcfbg1 = NULL;   // PCF main variant, captures g_3d_shview1
+static WGPUBindGroup g_3d_svpbg1 = NULL;   // viz-PCF, captures g_3d_shview1
+static WGPUBindGroup g_3d_pbgb1 = NULL;    // PBR main variant, captures g_3d_shview1
+// The shadow-render bind-group layout (stored by nh3d_shadow_ensure_core so
+// slot 1's ensure can build its render bind group with the SAME layout).
+static WGPUBindGroupLayout g_3d_sh_rlay = NULL;
+
 // Shadow-viz state (round 100 Phase B): comparison sampler + full-screen-
 // quad-style probe pass mirroring nh3d_dsample_ensure's lazy pattern. The
 // quad buffer is max-sized once (NH3D_MAX_SHADOW_PROBES probes * 6 verts *
@@ -206,8 +257,11 @@ static float g_3d_pcf_r = NH3D_PCF_RADIUS_DEF;   // effective radius (rounded in
 // bound in multiple bind groups is legal WebGPU; every lane creates-or-fails
 // closed before referencing it, so the round-103 cross-lane NULL-buffer trap
 // class cannot reach it); the eye distance only feeds nh3d_shadow_viewproj.
-static float g_3d_bias = NH3D_SHADOW_BIAS_DEF;    // comparison bias (NDC-z, light-ward)
-static float g_3d_eye_dist = NH3D_SHADOW_EYE_DIST; // light eye distance along L
+// ROUND 108 (multi-light slots): both become PER-SLOT arrays (slot 0 = the
+// former singleton; every upload site reads the NAMED slot's value - the
+// default [0] entries keep existing consumers byte-identical).
+static float g_3d_shl_bias[NH3D_MAX_SHADOW_LIGHTS] = { NH3D_SHADOW_BIAS_DEF, NH3D_SHADOW_BIAS_DEF };
+static float g_3d_shl_eye[NH3D_MAX_SHADOW_LIGHTS] = { NH3D_SHADOW_EYE_DIST, NH3D_SHADOW_EYE_DIST };
 static WGPUBuffer g_3d_biasub = NULL;             // 8B uniform {bias f32, pad f32} (BiasU)
 // Main-pipeline PCF variant (lazy; the DEFAULT pipeline g_3d_pipe is untouched):
 static int g_3d_pcf_ready = 0;
@@ -521,17 +575,26 @@ static int nh3d_dsample_ensure(const Nh3dHost *h) {
     return 1;
 }
 
-/// Draw one indexed mesh with perspective + depth + Lambert into the scene
-/// target. `clear_first` = 1 clears color+depth (start of a frame's 3D pass);
-/// 0 preserves them so multiple meshes compose in one frame. view_proj is a
-/// column-major 16-float matrix; light a normalized 3-float direction;
-/// ambient the Lambert floor. Returns 0 on success.
-int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
-                   const uint16_t *idx, uint64_t ni, const float *view_proj,
-                   const float *light, float ambient, int clear_first) {
+/// Round 108 (multi-light slots): the slot-aware single-mesh draw (INTERNAL).
+/// Identical to the former nh3d_draw_mesh except the shadow-map selection: the
+/// NAMED slot's light view-proj rides the VP uniform, the NAMED slot's bias
+/// uploads into BiasU, and the draw binds the NAMED slot's view through the
+/// selected pipeline variant's bind group (slot 1's per-variant bind groups are
+/// created LAZILY on first indexed use via the resize rebind helpers with the
+/// slot-1 view passed explicitly - the R105 stale-handle discipline). Slot 0
+/// reproduces the former behavior byte-for-byte (the default g_3d_bg and the
+/// slot-0 state). Returns 0 on success.
+static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t nv,
+                               const uint16_t *idx, uint64_t ni, const float *view_proj,
+                               const float *light, float ambient, int clear_first,
+                               int slot) {
     if (verts == NULL || idx == NULL || view_proj == NULL || light == NULL) return 1;
     if (nv == 0 || ni == 0 || nv > MESH3D_MAX_VERTS || ni > MESH3D_MAX_IDX) return 1;
+    if (slot < 0 || slot >= NH3D_MAX_SHADOW_LIGHTS) return 1;
     if (!nh3d_ensure(h)) return 1;
+    // Round 108: slot 1's resources must exist before its bind groups can be
+    // built (lazy, isolated - a failure fails THIS draw closed).
+    if (slot == 1 && !nh3d_shadow_ensure_slot1(h)) return 1;
     wgpuQueueWriteBuffer(h->queue, g_3d_vbuf, 0, verts, (size_t)(nv * 32));
     wgpuQueueWriteBuffer(h->queue, g_3d_ibuf, 0, idx, (size_t)(ni * 2));
     // Round 100 Phase C uniform layout: {mat4x4f m @0, mat4x4f lvp @64,
@@ -544,7 +607,7 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
     float ub[36];
     memcpy(ub, view_proj, 64u);
     float lvp[16];
-    nh3d_shadow_viewproj(lvp);
+    nh3d_shadow_viewproj_at(slot, lvp);
     memcpy(ub + 16, lvp, 64u);
     ub[32] = light[0]; ub[33] = light[1]; ub[34] = light[2];
     ub[35] = ambient;
@@ -578,7 +641,16 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
     if (g_3d_mat_on) {
         if (!nh3d_pbr_ensure(h)) return 1;
         pipe = g_3d_pipe_pbr;
-        bg = g_3d_pbgb;
+        // Round 108: slot 1 selects the PBR variant's DEDICATED bind group
+        // (lazy creation via the rebind helper with the slot-1 view passed
+        // explicitly - never the stale global).
+        if (slot == 1) {
+            if (g_3d_pbgb1 == NULL) g_3d_pbgb1 = nh3d_rebind_pbr(h, g_3d_shview1);
+            bg = g_3d_pbgb1;
+            if (bg == NULL) return 1;
+        } else {
+            bg = g_3d_pbgb;
+        }
         float cam[3];
         if (!nh3d_vp_cam(view_proj, cam)) return 1;
         // MatU upload order matches the WGSL struct EXACTLY (twelve plain f32
@@ -593,11 +665,23 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
     } else if (g_3d_pcf_on) {
         if (!nh3d_pcf_ensure(h)) return 1;
         pipe = g_3d_pipe_pcf;
-        bg = g_3d_pcfbg;
+        // Round 108: slot 1 selects the PCF variant's DEDICATED bind group.
+        if (slot == 1) {
+            if (g_3d_pcfbg1 == NULL) g_3d_pcfbg1 = nh3d_rebind_pcf(h, g_3d_shview1);
+            bg = g_3d_pcfbg1;
+            if (bg == NULL) return 1;
+        } else {
+            bg = g_3d_pcfbg;
+        }
         float pub[2];
         pub[0] = g_3d_pcf_r;
         pub[1] = 1.0f / (float)g_3d_sh_res;
         wgpuQueueWriteBuffer(h->queue, g_3d_pcfub, 0, pub, 8u);
+    } else if (slot == 1) {
+        // Round 108: the BINARY variant's slot-1 dedicated bind group (lazy).
+        if (g_3d_bg1 == NULL) g_3d_bg1 = nh3d_rebind_main(h, g_3d_shview1);
+        bg = g_3d_bg1;
+        if (bg == NULL) return 1;
     }
     // Round-104: upload the CURRENT comparison bias into the shared BiasU
     // buffer (the PCFP per-draw upload pattern). ALL THREE main-pipeline
@@ -607,8 +691,10 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
     // nh3d_pbr_ensure each create-or-fail-closed before returning success. The
     // default module state IS the round-100 baked 0.002, so this is
     // byte-neutral for consumers that never call nh3d_shadow_set_bias.
+    // ROUND 108: the uploaded value is the NAMED slot's bias (slot 0 = the
+    // former singleton default - byte-neutral for existing consumers).
     float bu[2];
-    bu[0] = g_3d_bias;
+    bu[0] = g_3d_shl_bias[slot];
     bu[1] = 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
     if (clear_first) {
@@ -666,6 +752,20 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
     wgpuQueueSubmit(h->queue, 1, &cmd);
     return 0;
+}
+
+/// Draw one indexed mesh with perspective + depth + Lambert into the scene
+/// target. `clear_first` = 1 clears color+depth (start of a frame's 3D pass);
+/// 0 preserves them so multiple meshes compose in one frame. view_proj is a
+/// column-major 16-float matrix; light a normalized 3-float direction;
+/// ambient the Lambert floor. Returns 0 on success.
+/// ROUND 108: this entry is the SLOT-0 wrapper over nh3d_draw_mesh_slot (the
+/// former singleton behavior - byte-neutral for every existing consumer).
+int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
+                   const uint16_t *idx, uint64_t ni, const float *view_proj,
+                   const float *light, float ambient, int clear_first) {
+    return nh3d_draw_mesh_slot(h, verts, nv, idx, ni, view_proj, light, ambient,
+                               clear_first, 0);
 }
 
 // ---- U2 depth-readback sign-off (round 99): the readback entry ------------
@@ -801,11 +901,20 @@ int nh3d_depth_readback(const Nh3dHost *h, float *out, uint64_t max_samples) {
 // failure so later sets do not retry-spam (setters still apply their state
 // update and report rc 1 - documented caveat). Single-threaded-main
 // assumption matches the module.
-static float g_3d_sh_light[3] = { 0.25f, 0.25f, 1.0f };  // shadow light direction (raw; normalized at use)
-static float g_3d_sh_half = NH3D_SHADOW_ORTHO_HALF;      // ortho half-extent (light-space x/y)
-static float g_3d_sh_near = NH3D_SHADOW_NEAR;            // ortho near (view distance)
-static float g_3d_sh_far = NH3D_SHADOW_FAR;              // ortho far (view distance)
-static int g_3d_sh_cfg_failed = 0;                       // sticky clear-pass failure flag
+// ROUND 108 (multi-light slots): the singleton state becomes PER-SLOT arrays
+// indexed by slot; SLOT 0 IS THE FORMER SINGLETON (every un-indexed entry
+// operates on slot 0 -> byte-neutral for existing consumers). Slot 1's state
+// initializes to the SAME defaults (a valid, unused configuration until the
+// first indexed setter/render asks for it - the lazy-resource discipline means
+// no slot-1 GPU resource exists unless an indexed entry creates it).
+static float g_3d_shl_light[NH3D_MAX_SHADOW_LIGHTS][3] = {
+    { 0.25f, 0.25f, 1.0f },   // slot 0: the round-100 documented default (raw; normalized at use)
+    { 0.25f, 0.25f, 1.0f },   // slot 1: same defaults until configured (unused until first indexed use)
+};
+static float g_3d_shl_half[NH3D_MAX_SHADOW_LIGHTS] = { NH3D_SHADOW_ORTHO_HALF, NH3D_SHADOW_ORTHO_HALF };
+static float g_3d_shl_near[NH3D_MAX_SHADOW_LIGHTS] = { NH3D_SHADOW_NEAR, NH3D_SHADOW_NEAR };
+static float g_3d_shl_far[NH3D_MAX_SHADOW_LIGHTS] = { NH3D_SHADOW_FAR, NH3D_SHADOW_FAR };
+static int g_3d_sh_cfg_failed = 0;                       // sticky clear-pass failure flag (slot 0)
 
 // Minimal vec3/mat4 helpers for the light-convention builder (column-major
 // mat4 matching the module's existing uniform layout; vec3 math mirroring
@@ -844,20 +953,23 @@ static void nh3d_m4mul(const float *a, const float *b, float *out) {
 /// GL-style [-1,1] mapping of runtime/math3d.blood mat4_ortho (that would put
 /// half the covered volume at negative NDC-z, which the depth buffer clips).
 /// Post-round-100 configurability: L and the volume come from the module
-/// state (g_3d_sh_light / g_3d_sh_half / g_3d_sh_near / g_3d_sh_far), which
+/// state (g_3d_shl_light / g_3d_shl_half / g_3d_shl_near / g_3d_shl_far), which
 /// INITIALIZES to the round-100 constants - consumers that never call
 /// nh3d_shadow_set_light / nh3d_shadow_set_volume get the byte-identical
-/// matrix they had before (g_3d_sh_light initializes to the documented
+/// matrix they had before (g_3d_shl_light[0] initializes to the documented
 /// default direction).
-/// Round-104: the eye distance comes from g_3d_eye_dist (DEFAULT =
+/// Round-104: the eye distance comes from g_3d_shl_eye (DEFAULT =
 /// NH3D_SHADOW_EYE_DIST, byte-neutral for consumers that never call
 /// nh3d_shadow_set_eye_dist) - the same single-source-of-truth pattern.
-static void nh3d_shadow_viewproj(float *out) {
+/// ROUND 108 (multi-light slots): the builder is SLOT-PARAMETERIZED - it reads
+/// the NAMED slot's state (one source of truth per light). nh3d_shadow_viewproj
+/// remains the slot-0 wrapper (byte-neutral for every pre-existing consumer).
+static void nh3d_shadow_viewproj_at(int slot, float *out) {
     float L[3], f[3], s[3], u[3], eye[3], V[16], P[16];
-    nh3d_v3norm(g_3d_sh_light, L);
-    eye[0] = L[0] * g_3d_eye_dist;
-    eye[1] = L[1] * g_3d_eye_dist;
-    eye[2] = L[2] * g_3d_eye_dist;
+    nh3d_v3norm(g_3d_shl_light[slot], L);
+    eye[0] = L[0] * g_3d_shl_eye[slot];
+    eye[1] = L[1] * g_3d_shl_eye[slot];
+    eye[2] = L[2] * g_3d_shl_eye[slot];
     // View basis mirroring runtime/math3d.blood mat4_look_at: f points from
     // eye toward the target (origin), so f = -L; s = normalize(cross(f, up));
     // u = cross(s, f) (unit by construction: s and f are orthonormal).
@@ -871,15 +983,17 @@ static void nh3d_shadow_viewproj(float *out) {
     V[8] = s[2]; V[9] = u[2]; V[10] = -f[2]; V[11] = 0.0f;
     V[12] = -nh3d_v3dot(s, eye); V[13] = -nh3d_v3dot(u, eye); V[14] = nh3d_v3dot(f, eye); V[15] = 1.0f;
     // Ortho projection (WebGPU-style z): symmetric about the light axis.
-    // Volume from the configured state (defaults = the round-100 macros).
+    // Volume from the NAMED slot's configured state (defaults = the round-100 macros).
     memset(P, 0, 16 * sizeof(float));
-    P[0] = 1.0f / g_3d_sh_half;                       // 2/(r-l) with l=-R, r=R
-    P[5] = 1.0f / g_3d_sh_half;                       // 2/(t-b)
-    P[10] = -1.0f / (g_3d_sh_far - g_3d_sh_near);
-    P[14] = -g_3d_sh_near / (g_3d_sh_far - g_3d_sh_near);
+    P[0] = 1.0f / g_3d_shl_half[slot];                       // 2/(r-l) with l=-R, r=R
+    P[5] = 1.0f / g_3d_shl_half[slot];                       // 2/(t-b)
+    P[10] = -1.0f / (g_3d_shl_far[slot] - g_3d_shl_near[slot]);
+    P[14] = -g_3d_shl_near[slot] / (g_3d_shl_far[slot] - g_3d_shl_near[slot]);
     P[15] = 1.0f;
     nh3d_m4mul(P, V, out);
 }
+
+
 
 // Round-100 shadow-render vertex shader: transforms world positions by the
 // light view-proj. VERTEX-ONLY (no fragment stage) - the pass is depth-only.
@@ -963,6 +1077,10 @@ static int nh3d_shadow_ensure_core(const Nh3dHost *h) {
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     bld.entries = &be; bld.entryCount = 1;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+    // Round 108: store the layout so slot 1's ensure can build its render bind
+    // group with the SAME layout (the additive one-liner pattern of the
+    // round-104 layout stores).
+    g_3d_sh_rlay = blay;
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
     WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
@@ -1029,17 +1147,96 @@ static int nh3d_shadow_ensure(const Nh3dHost *h) {
     return nh3d_shadow_ensure_core(h);
 }
 
+/// Round 108 (multi-light slots): lazy one-time setup of SLOT 1's dedicated
+/// shadow resources (texture + view at the CURRENT shared resolution,
+/// creation-time all-lit clear, DEDICATED 64B lvp uniform, render bind group
+/// on the SHARED layout). ISOLATION (the R98/R103 precedent): called ONLY from
+/// the indexed entries (render_at / readback_at / viz_at / viz_pcf_at /
+/// draw_mesh_list_at with slot 1); a creation failure is remembered in
+/// g_3d_sh1_failed so repeated calls never retry-spam, and it fails closed
+/// WITHIN the calling indexed entry - the slot-0 lane and every un-indexed
+/// entry are untouched. PRECONDITION: the slot-0 core is live (g_3d_sh_ready -
+/// nh3d_ensure ran first in every caller), so the shared pipeline/sampler/
+/// layout exist; the core never re-enters this function (no recursion).
+static int nh3d_shadow_ensure_slot1(const Nh3dHost *h) {
+    if (g_3d_sh1_ready) return 1;
+    if (g_3d_sh1_failed) return 0;
+    if (!g_3d_sh_ready || g_3d_shpipe == NULL || g_3d_svsamp == NULL || g_3d_sh_rlay == NULL) return 0;
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    // Same extent source as slot 0 (the SHARED resolution state) and the SAME
+    // format+usage triple (the cap-bit decision: no new SHAPE).
+    td.size = (WGPUExtent3D){ .width = g_3d_sh_res, .height = g_3d_sh_res, .depthOrArrayLayers = 1 };
+    td.format = WGPUTextureFormat_Depth32Float;
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc;
+    g_3d_shtex1 = wgpuDeviceCreateTexture(h->device, &td);
+    if (g_3d_shtex1 == NULL) { g_3d_sh1_failed = 1; return 0; }
+    g_3d_shview1 = wgpuTextureCreateView(g_3d_shtex1, NULL);
+    if (g_3d_shview1 == NULL) { g_3d_sh1_failed = 1; return 0; }
+    // Creation-time all-lit clear (mirrors slot 0's policy exactly).
+    WGPUCommandEncoderDescriptor cedc = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder encc = wgpuDeviceCreateCommandEncoder(h->device, &cedc);
+    if (encc == NULL) { g_3d_sh1_failed = 1; return 0; }
+    WGPURenderPassDepthStencilAttachment dsac = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    dsac.view = g_3d_shview1;
+    dsac.depthLoadOp = WGPULoadOp_Clear;
+    dsac.depthStoreOp = WGPUStoreOp_Store;
+    dsac.depthClearValue = 1.0f;
+    WGPURenderPassDescriptor rpdc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpdc.colorAttachmentCount = 0;
+    rpdc.depthStencilAttachment = &dsac;
+    WGPURenderPassEncoder rpc = wgpuCommandEncoderBeginRenderPass(encc, &rpdc);
+    wgpuRenderPassEncoderEnd(rpc);
+    WGPUCommandBufferDescriptor cbdc = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmdc = wgpuCommandEncoderFinish(encc, &cbdc);
+    if (cmdc == NULL) { g_3d_sh1_failed = 1; return 0; }
+    wgpuQueueSubmit(h->queue, 1, &cmdc);
+    // DEDICATED uniform + render bind group (the R103 cross-lane-reuse lesson:
+    // slot 1 never shares slot 0's buffers).
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = 64;
+    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    g_3d_shub1 = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (g_3d_shub1 == NULL) { g_3d_sh1_failed = 1; return 0; }
+    WGPUBindGroupEntry ge = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_shub1, .offset = 0, .size = 64 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_3d_sh_rlay; bgd.entries = &ge; bgd.entryCount = 1;
+    g_3d_shbg1 = wgpuDeviceCreateBindGroup(h->device, &bgd);
+    if (g_3d_shbg1 == NULL) { g_3d_sh1_failed = 1; return 0; }
+    g_3d_sh1_ready = 1;
+    return 1;
+}
+
 int nh3d_shadow_render(const Nh3dHost *h, const float *verts, uint64_t nv,
                        const uint16_t *idx, uint64_t ni,
                        const uint64_t *vert_off, const uint64_t *vert_n,
                        const uint64_t *idx_off, const uint64_t *idx_n,
                        uint64_t nmesh, int clear_first) {
+    // Round 108: the slot-0 wrapper over nh3d_shadow_render_at (the former
+    // singleton behavior - byte-neutral for every existing consumer).
+    return nh3d_shadow_render_at(h, verts, nv, idx, ni, vert_off, vert_n,
+                                 idx_off, idx_n, nmesh, clear_first, 0);
+}
+
+/// Round 108 (multi-light slots): render the mesh-list streams into ONE slot's
+/// shadow target from THAT slot's light POV. Identical contract to
+/// nh3d_shadow_render except the slot parameter (out-of-range slot refused
+/// closed BEFORE any GPU work; slot 1's resources are created lazily here on
+/// first use, failing closed within this entry). The per-mesh sub-range copies
+/// land in the SAME core vertex/index buffers (queue-ordered reuse, documented
+/// on nh3d_shadow_render).
+int nh3d_shadow_render_at(const Nh3dHost *h, const float *verts, uint64_t nv,
+                          const uint16_t *idx, uint64_t ni,
+                          const uint64_t *vert_off, const uint64_t *vert_n,
+                          const uint64_t *idx_off, const uint64_t *idx_n,
+                          uint64_t nmesh, int clear_first, int slot) {
     // Fail-closed descriptor validation BEFORE any GPU work (identical checks
     // to nh3d_draw_mesh_list; subtraction guards run only after offset <=
     // length checks, so no underflow).
     if (h == NULL || verts == NULL || idx == NULL) return 1;
     if (vert_off == NULL || vert_n == NULL || idx_off == NULL || idx_n == NULL) return 1;
     if (nmesh == 0 || nmesh > NH3D_MAX_LIST_MESHES) return 1;
+    // Round 108: slot validation BEFORE any GPU work (fail closed).
+    if (slot < 0 || slot >= NH3D_MAX_SHADOW_LIGHTS) return 1;
     uint64_t i = 0;
     while (i < nmesh) {
         if (vert_n[i] == 0 || vert_n[i] > MESH3D_MAX_VERTS) return 1;
@@ -1049,12 +1246,20 @@ int nh3d_shadow_render(const Nh3dHost *h, const float *verts, uint64_t nv,
         i = i + 1;
     }
     if (!nh3d_ensure(h)) return 1;
-    if (!nh3d_shadow_ensure(h)) return 1;
-    // Light view-proj from the documented convention (callers never supply
-    // it). Written once per call; identical for every mesh.
+    if (slot == 0) {
+        if (!nh3d_shadow_ensure(h)) return 1;
+    } else {
+        if (!nh3d_shadow_ensure_slot1(h)) return 1;
+    }
+    // Light view-proj from the NAMED slot's state (callers never supply it).
+    // Written once per call; identical for every mesh. Round 108: the DEDICATED
+    // per-slot uniform buffer (the R103 cross-lane-reuse lesson).
     float vp[16];
-    nh3d_shadow_viewproj(vp);
-    wgpuQueueWriteBuffer(h->queue, g_3d_shub, 0, vp, 64u);
+    nh3d_shadow_viewproj_at(slot, vp);
+    WGPUBuffer sub = (slot == 0) ? g_3d_shub : g_3d_shub1;
+    WGPUBindGroup sbg = (slot == 0) ? g_3d_shbg : g_3d_shbg1;
+    WGPUTextureView sview = (slot == 0) ? g_3d_shview : g_3d_shview1;
+    wgpuQueueWriteBuffer(h->queue, sub, 0, vp, 64u);
     // One submit per mesh through the depth-only pass (queue-ordered, same
     // shape as nh3d_draw_mesh_list). The per-mesh sub-range copies land in
     // the SHARED core vertex/index buffers - safe under queue ordering for
@@ -1067,7 +1272,7 @@ int nh3d_shadow_render(const Nh3dHost *h, const float *verts, uint64_t nv,
         WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
         WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
         WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-        dsa.view = g_3d_shview;
+        dsa.view = sview;
         dsa.depthLoadOp = dlop;
         dsa.depthStoreOp = WGPUStoreOp_Store;
         dsa.depthClearValue = 1.0f;
@@ -1077,7 +1282,7 @@ int nh3d_shadow_render(const Nh3dHost *h, const float *verts, uint64_t nv,
         rpd.depthStencilAttachment = &dsa;
         WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
         wgpuRenderPassEncoderSetPipeline(rp, g_3d_shpipe);
-        wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_shbg, 0, NULL);
+        wgpuRenderPassEncoderSetBindGroup(rp, 0, sbg, 0, NULL);
         wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_ibuf, WGPUIndexFormat_Uint16, 0, (size_t)(idx_n[i] * 2));
         wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_vbuf, 0, (size_t)(vert_n[i] * 32));
         wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)idx_n[i], 1, 0, 0, 0);
@@ -1090,42 +1295,83 @@ int nh3d_shadow_render(const Nh3dHost *h, const float *verts, uint64_t nv,
     return 0;
 }
 
-/// Round 100: lazy one-time setup of the shadow-readback staging buffer
+/// Round 100: lazy one-time setup of a slot's shadow-readback staging buffer
 /// (MAP_READ|COPY_DST, sized from the SHADOW texture's dimensions with
 /// bytesPerRow rounded up to NH3D_COPY_BYTES_PER_ROW_ALIGN). Mirrors
-/// nh3d_dreadback_ensure exactly; idempotent; g_3d_shr_ready set LAST.
-static int nh3d_shr_ensure(const Nh3dHost *h) {
-    if (g_3d_shr_ready) return 1;
-    if (!nh3d_ensure(h)) return 0;
-    if (g_3d_shtex == NULL) return 0;
-    // Post-round-104: sized from g_3d_sh_res (the CURRENT resolution); the
-    // resize setter RESETS this lane so a later ensure always matches the
+/// nh3d_dreadback_ensure exactly; idempotent; the ready flag set LAST.
+/// ROUND 108 (multi-light slots): SLOT-AWARE - each slot gets a DEDICATED
+/// staging buffer (the R103 cross-lane-reuse lesson); the resolution is SHARED
+/// (g_3d_sh_res), so both lanes size identically, and the resize path resets
+/// BOTH lanes.
+static int nh3d_shr_ensure_at(const Nh3dHost *h, int slot) {
+    if (slot == 0) {
+        if (g_3d_shr_ready) return 1;
+        if (!nh3d_ensure(h)) return 0;
+        if (g_3d_shtex == NULL) return 0;
+    } else {
+        if (g_3d_shr1_ready) return 1;
+        if (!nh3d_shadow_ensure_slot1(h)) return 0;
+        if (g_3d_shtex1 == NULL) return 0;
+    }
+    // Post-round-104: sized from g_3d_sh_res (the CURRENT SHARED resolution);
+    // the resize setter RESETS this lane so a later ensure always matches the
     // live texture's extent.
     uint32_t bpr = ((g_3d_sh_res * 4u + NH3D_COPY_BYTES_PER_ROW_ALIGN - 1u) / NH3D_COPY_BYTES_PER_ROW_ALIGN) * NH3D_COPY_BYTES_PER_ROW_ALIGN;
     uint64_t size = (uint64_t)bpr * (uint64_t)g_3d_sh_res;
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
     bd.size = size;
     bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
-    g_3d_shrb = wgpuDeviceCreateBuffer(h->device, &bd);
-    if (g_3d_shrb == NULL) return 0;
-    g_3d_shr_bpr = bpr;
-    g_3d_shr_size = size;
-    g_3d_shr_ready = 1;
+    if (slot == 0) {
+        g_3d_shrb = wgpuDeviceCreateBuffer(h->device, &bd);
+        if (g_3d_shrb == NULL) return 0;
+        g_3d_shr_bpr = bpr;
+        g_3d_shr_size = size;
+        g_3d_shr_ready = 1;
+    } else {
+        g_3d_shrb1 = wgpuDeviceCreateBuffer(h->device, &bd);
+        if (g_3d_shrb1 == NULL) return 0;
+        g_3d_shr1_bpr = bpr;
+        g_3d_shr1_size = size;
+        g_3d_shr1_ready = 1;
+    }
     return 1;
 }
 
 int nh3d_shadow_readback(const Nh3dHost *h, float *out, uint64_t max_samples) {
+    // Round 108: the slot-0 wrapper over nh3d_shadow_readback_at (the former
+    // singleton behavior - byte-neutral for every existing consumer).
+    return nh3d_shadow_readback_at(h, out, max_samples, 0);
+}
+
+/// Round 108 (multi-light slots): copy ONE slot's shadow texture into ITS OWN
+/// staging buffer. Identical contract to nh3d_shadow_readback except the slot
+/// parameter (out-of-range slot refused closed with the readback form's failure
+/// code 0 - no mutation). Each slot's staging buffer is DEDICATED and sized
+/// from the SHARED resolution; the resize path resets BOTH lanes.
+int nh3d_shadow_readback_at(const Nh3dHost *h, float *out, uint64_t max_samples,
+                            int slot) {
     // Fail-closed refusals BEFORE any GPU work (same forms as
     // nh3d_depth_readback; return form: 0 = failure/refusal, positive =
     // samples written).
     if (h == NULL || h->device == NULL || h->queue == NULL) return 0;
     if (out == NULL || max_samples == 0) return 0;
+    // Round 108: slot validation BEFORE any GPU work (fail closed).
+    if (slot < 0 || slot >= NH3D_MAX_SHADOW_LIGHTS) return 0;
     // Post-round-104: the sample count derives from g_3d_sh_res (the CURRENT
-    // resolution), matching the staging buffer's ensure-time sizing.
+    // SHARED resolution), matching the staging buffer's ensure-time sizing.
     uint64_t total = (uint64_t)g_3d_sh_res * (uint64_t)g_3d_sh_res;
     if (total > 0x7FFFFFFFu) return 0;
-    if (!nh3d_shadow_ensure(h)) return 0;
-    if (!nh3d_shr_ensure(h)) return 0;
+    if (slot == 0) {
+        if (!nh3d_shadow_ensure(h)) return 0;
+    } else {
+        if (!nh3d_ensure(h)) return 0;
+        if (!nh3d_shadow_ensure_slot1(h)) return 0;
+    }
+    if (!nh3d_shr_ensure_at(h, slot)) return 0;
+    WGPUTexture stex = (slot == 0) ? g_3d_shtex : g_3d_shtex1;
+    WGPUBuffer srb = (slot == 0) ? g_3d_shrb : g_3d_shrb1;
+    uint32_t sbpr = (slot == 0) ? g_3d_shr_bpr : g_3d_shr1_bpr;
+    uint64_t ssize = (slot == 0) ? g_3d_shr_size : g_3d_shr1_size;
     uint64_t n = max_samples < total ? max_samples : total;
     // COPY GEOMETRY: always the FULL shadow texture (mip 0, origin 0, default
     // aspect, full extent), row-major into the staging buffer with the
@@ -1135,13 +1381,13 @@ int nh3d_shadow_readback(const Nh3dHost *h, float *out, uint64_t max_samples) {
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
     if (enc == NULL) return 0;
     WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
-    src.texture = g_3d_shtex;
+    src.texture = stex;
     src.mipLevel = 0;
     src.origin = (WGPUOrigin3D){ 0, 0, 0 };
     WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
-    dst.buffer = g_3d_shrb;
+    dst.buffer = srb;
     dst.layout.offset = 0;
-    dst.layout.bytesPerRow = g_3d_shr_bpr;
+    dst.layout.bytesPerRow = sbpr;
     dst.layout.rowsPerImage = g_3d_sh_res;
     WGPUExtent3D extent = { .width = g_3d_sh_res, .height = g_3d_sh_res, .depthOrArrayLayers = 1 };
     wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent);
@@ -1155,12 +1401,12 @@ int nh3d_shadow_readback(const Nh3dHost *h, float *out, uint64_t max_samples) {
     WGPUBufferMapCallbackInfo mi = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
     mi.mode = WGPUCallbackMode_AllowSpontaneous;
     mi.callback = nh3d_dmap_cb;
-    wgpuBufferMapAsync(g_3d_shrb, WGPUMapMode_Read, 0, (size_t)g_3d_shr_size, mi);
+    wgpuBufferMapAsync(srb, WGPUMapMode_Read, 0, (size_t)ssize, mi);
     wgpuDevicePoll(h->device, WGPU_TRUE, NULL);
-    const float *mapped = (const float *)wgpuBufferGetMappedRange(g_3d_shrb, 0, (size_t)g_3d_shr_size);
-    if (mapped == NULL) { wgpuBufferUnmap(g_3d_shrb); return 0; }
+    const float *mapped = (const float *)wgpuBufferGetMappedRange(srb, 0, (size_t)ssize);
+    if (mapped == NULL) { wgpuBufferUnmap(srb); return 0; }
     memcpy(out, mapped, (size_t)n * sizeof(float));
-    wgpuBufferUnmap(g_3d_shrb);
+    wgpuBufferUnmap(srb);
     return (int)n;
 }
 
@@ -1286,25 +1532,50 @@ static int nh3d_sviz_ensure(const Nh3dHost *h) {
 
 int nh3d_shadow_viz(const Nh3dHost *h, const float *probes, uint64_t nprobes,
                     const float *view_proj) {
+    // Round 108: the slot-0 wrapper over nh3d_shadow_viz_at (the former
+    // singleton behavior - byte-neutral for every existing consumer).
+    return nh3d_shadow_viz_at(h, probes, nprobes, view_proj, 0);
+}
+
+/// Round 108 (multi-light slots): comparison-sampling visualization of ONE
+/// slot's shadow map. Identical contract to nh3d_shadow_viz except the slot
+/// parameter (out-of-range slot refused closed BEFORE any GPU work; scene
+/// target untouched): probe transforms use the NAMED slot's view-proj, the
+/// comparison reference uses the NAMED slot's bias, and the pass draws through
+/// a DEDICATED per-slot bind group capturing the NAMED slot's view (lazily
+/// created on first indexed use via the resize rebind helper).
+int nh3d_shadow_viz_at(const Nh3dHost *h, const float *probes, uint64_t nprobes,
+                       const float *view_proj, int slot) {
     // Fail-closed refusals BEFORE any GPU work.
     if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
     if (h->scene_view == NULL) return 1;
     if (probes == NULL || view_proj == NULL) return 1;
     if (nprobes == 0 || nprobes > NH3D_MAX_SHADOW_PROBES) return 1;
+    // Round 108: slot validation BEFORE any GPU work (fail closed).
+    if (slot < 0 || slot >= NH3D_MAX_SHADOW_LIGHTS) return 1;
     if (!nh3d_sviz_ensure(h)) return 1;
+    // Round 108: slot 1's resources + dedicated viz bind group (lazy).
+    WGPUBindGroup sbg = g_3d_svbg;
+    if (slot == 1) {
+        if (!nh3d_shadow_ensure_slot1(h)) return 1;
+        if (g_3d_svbg1 == NULL) g_3d_svbg1 = nh3d_rebind_sviz(h, g_3d_shview1);
+        sbg = g_3d_svbg1;
+        if (sbg == NULL) return 1;
+    }
     // Round-104: upload the CURRENT comparison bias (the PCFP per-call pattern;
     // nh3d_sviz_ensure guarantees g_3d_biasub exists). Default = the round-100
     // baked 0.002 - byte-neutral for consumers that never call the setter.
+    // ROUND 108: the NAMED slot's bias (slot 0 = the former default).
     float bu[2];
-    bu[0] = g_3d_bias;
+    bu[0] = g_3d_shl_bias[slot];
     bu[1] = 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
     // Light view-proj (single source of truth: the SAME matrix the shadow
     // pass uploaded - uv/rz derive from it through the identical transform
     // path the rasterizer uses, so CPU-side expectations and GPU-side
-    // sampling agree up to float noise).
+    // sampling agree up to float noise). ROUND 108: the NAMED slot's matrix.
     float lvp[16];
-    nh3d_shadow_viewproj(lvp);
+    nh3d_shadow_viewproj_at(slot, lvp);
     // Per-probe vertex data: screen-space quad corners (clip coords, w=1) +
     // light-space uv + comparison reference. Probes projecting outside the
     // main-view clip volume or the viewport are SKIPPED (documented).
@@ -1374,7 +1645,8 @@ int nh3d_shadow_viz(const Nh3dHost *h, const float *probes, uint64_t nprobes,
     rpd.colorAttachments = &cad;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     wgpuRenderPassEncoderSetPipeline(rp, g_3d_svpipe);
-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_svbg, 0, NULL);
+    // Round 108: the NAMED slot's dedicated bind group (slot 0 = g_3d_svbg).
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, sbg, 0, NULL);
     if (drawn > 0) {
         // Bind + draw only when at least one probe survived (the pipeline
         // requires its vertex buffer; a zero-vertex draw with no buffer set
@@ -1399,24 +1671,38 @@ int nh3d_shadow_viz(const Nh3dHost *h, const float *probes, uint64_t nprobes,
 // new abort-trap exposure; the clear pass below is the same depth-only shape
 // nh3d_shadow_ensure_core already runs at creation, verified on real Metal).
 
-/// Post-round-100: clears the LIVE shadow target to 1.0 (all-lit) - the
-/// INVALIDATION step both setters share (documented policy: stale shadows
+/// Post-round-100: clears a slot's LIVE shadow target to 1.0 (all-lit) - the
+/// INVALIDATION step the setters share (documented policy: stale shadows
 /// under a new light/volume are worse than all-lit, and all-lit is exactly
 /// the documented pre-shadow-render state the round-100 creation-time clear
-/// establishes). NO-OP (rc 0) when the shadow resources are not live yet -
+/// establishes). NO-OP (rc 0) when THAT slot's resources are not live yet -
 /// the later creation-time clear covers that case. Kept separate from
 /// nh3d_shadow_ensure_core so the creation path stays untouched
-/// (additive-only discipline). g_3d_sh_cfg_failed makes a capturable clear
-/// failure sticky (no retry-spam); the setters still apply their state
-/// update and report rc 1 (documented caveat).
-static int nh3d_shadow_clear_all_lit(const Nh3dHost *h) {
-    if (!g_3d_sh_ready || g_3d_shview == NULL) return 0;
-    if (g_3d_sh_cfg_failed) return 1;
+/// (additive-only discipline). The sticky failure flags are PER SLOT
+/// (g_3d_sh_cfg_failed / g_3d_sh1_cfg_failed): a capturable clear failure
+/// makes that slot's later clears report rc 1 without retry-spam; the setters
+/// still apply their state update and report rc 1 (documented caveat).
+/// ROUND 108 (multi-light slots): SLOT-PARAMETERIZED - clearing one slot's
+/// target leaves every other slot's map bytes untouched (the per-slot
+/// independence the check script verifies element-wise).
+static int nh3d_shadow_clear_slot(const Nh3dHost *h, int slot) {
+    WGPUTextureView tview;
+    int *failed_flag;
+    if (slot == 0) {
+        if (!g_3d_sh_ready || g_3d_shview == NULL) return 0;
+        failed_flag = &g_3d_sh_cfg_failed;
+        tview = g_3d_shview;
+    } else {
+        if (!g_3d_sh1_ready || g_3d_shview1 == NULL) return 0;
+        failed_flag = &g_3d_sh1_cfg_failed;
+        tview = g_3d_shview1;
+    }
+    if (*failed_flag) return 1;
     WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
     WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
-    if (enc == NULL) { g_3d_sh_cfg_failed = 1; return 1; }
+    if (enc == NULL) { *failed_flag = 1; return 1; }
     WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
-    dsa.view = g_3d_shview;
+    dsa.view = tview;
     dsa.depthLoadOp = WGPULoadOp_Clear;
     dsa.depthStoreOp = WGPUStoreOp_Store;
     dsa.depthClearValue = 1.0f;
@@ -1428,17 +1714,31 @@ static int nh3d_shadow_clear_all_lit(const Nh3dHost *h) {
     wgpuRenderPassEncoderEnd(rp);
     WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
-    if (cmd == NULL) { g_3d_sh_cfg_failed = 1; return 1; }
+    if (cmd == NULL) { *failed_flag = 1; return 1; }
     wgpuQueueSubmit(h->queue, 1, &cmd);
     return 0;
 }
 
 int nh3d_shadow_set_light(const Nh3dHost *h, const float *dir) {
+    // Round 108: the slot-0 wrapper over nh3d_shadow_set_light_at (the former
+    // singleton behavior - byte-neutral for every existing consumer).
+    return nh3d_shadow_set_light_at(h, dir, 0);
+}
+
+/// Round 108 (multi-light slots): configure the SHADOW LIGHT direction of ONE
+/// slot. Identical contract to nh3d_shadow_set_light except the slot parameter:
+/// an out-of-range slot is refused closed BEFORE any state mutation or GPU work
+/// (rc 1, NO slot's state touched, no clear). On success the NAMED slot's
+/// target clears to all-lit when ITS resources are live (per-slot invalidation
+/// policy); every other slot's map is untouched.
+int nh3d_shadow_set_light_at(const Nh3dHost *h, const float *dir, int slot) {
     // Fail-closed validation BEFORE any state mutation or GPU work: a refusal
     // leaves the module state byte-identical (verified element-wise in
     // scripts/host-depth-check.sh) and touches no resource.
     if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
     if (dir == NULL) return 1;
+    // Round 108: slot validation BEFORE any mutation (fail closed).
+    if (slot < 0 || slot >= NH3D_MAX_SHADOW_LIGHTS) return 1;
     // Non-finite components would poison the normalization (inf/inf -> NaN;
     // huge finite components can overflow the sum-of-squares to inf); reject
     // them closed before dividing.
@@ -1447,33 +1747,48 @@ int nh3d_shadow_set_light(const Nh3dHost *h, const float *dir) {
     // Zero-length refuses closed; !(n > 0) also catches a NaN norm
     // defensively, and the isfinite guard catches sum-of-squares overflow.
     if (!(n > 0.0f) || !isfinite(n)) return 1;
-    g_3d_sh_light[0] = dir[0] / n;
-    g_3d_sh_light[1] = dir[1] / n;
-    g_3d_sh_light[2] = dir[2] / n;
-    // INVALIDATION POLICY (documented): a successful set clears the shadow
-    // target to all-lit when the resources are live; a pre-creation set needs
-    // no work (the creation-time clear covers it). Any successful set clears
-    // even when the value equals the current one (predictable full reset).
-    if (nh3d_shadow_clear_all_lit(h) != 0) return 1;
+    g_3d_shl_light[slot][0] = dir[0] / n;
+    g_3d_shl_light[slot][1] = dir[1] / n;
+    g_3d_shl_light[slot][2] = dir[2] / n;
+    // INVALIDATION POLICY (documented): a successful set clears the NAMED
+    // slot's target to all-lit when ITS resources are live; a pre-creation set
+    // needs no work (the creation-time clear covers it). Any successful set
+    // clears even when the value equals the current one (predictable full
+    // reset). ROUND 108: per-slot - other slots' maps are untouched.
+    if (nh3d_shadow_clear_slot(h, slot) != 0) return 1;
     return 0;
 }
 
 int nh3d_shadow_set_volume(const Nh3dHost *h, float half_extent,
                            float z_near, float z_far) {
+    // Round 108: the slot-0 wrapper over nh3d_shadow_set_volume_at (the former
+    // singleton behavior - byte-neutral for every existing consumer).
+    return nh3d_shadow_set_volume_at(h, half_extent, z_near, z_far, 0);
+}
+
+/// Round 108 (multi-light slots): configure the ORTHOGRAPHIC light volume of
+/// ONE slot. Identical contract to nh3d_shadow_set_volume except the slot
+/// parameter (out-of-range slot refused closed BEFORE any mutation). Per-slot
+/// invalidation: only the NAMED slot's target clears on success.
+int nh3d_shadow_set_volume_at(const Nh3dHost *h, float half_extent,
+                              float z_near, float z_far, int slot) {
     // Fail-closed validation BEFORE any state mutation or GPU work (same
     // no-mutation guarantee as nh3d_shadow_set_light). Ordering: half > 0,
     // near >= 0, far > near (a zero near is mathematically valid - the ortho
     // maps eye-z [-far, 0] to NDC-z [0, 1] - so it is accepted).
     if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    // Round 108: slot validation BEFORE any mutation (fail closed).
+    if (slot < 0 || slot >= NH3D_MAX_SHADOW_LIGHTS) return 1;
     if (!isfinite(half_extent) || !(half_extent > 0.0f)) return 1;
     if (!isfinite(z_near) || !(z_near >= 0.0f)) return 1;
     if (!isfinite(z_far) || !(z_far > z_near)) return 1;
-    g_3d_sh_half = half_extent;
-    g_3d_sh_near = z_near;
-    g_3d_sh_far = z_far;
+    g_3d_shl_half[slot] = half_extent;
+    g_3d_shl_near[slot] = z_near;
+    g_3d_shl_far[slot] = z_far;
     // Same invalidation policy as nh3d_shadow_set_light: a volume change
-    // invalidates recorded depths exactly like a light change.
-    if (nh3d_shadow_clear_all_lit(h) != 0) return 1;
+    // invalidates recorded depths exactly like a light change. ROUND 108:
+    // per-slot - only the NAMED slot's target clears.
+    if (nh3d_shadow_clear_slot(h, slot) != 0) return 1;
     return 0;
 }
 
@@ -1487,14 +1802,26 @@ int nh3d_shadow_set_volume(const Nh3dHost *h, float half_extent,
 /// mirroring the round-103 PCF-knob rationale): the bias changes how the
 /// shadow map is CONSUMED, not its contents - there is nothing stale to clear.
 int nh3d_shadow_set_bias(const Nh3dHost *h, float bias) {
+    // Round 108: the slot-0 wrapper over nh3d_shadow_set_bias_at (the former
+    // singleton behavior - byte-neutral for every existing consumer).
+    return nh3d_shadow_set_bias_at(h, bias, 0);
+}
+
+/// Round 108 (multi-light slots): configure the SHADOW COMPARISON BIAS of ONE
+/// slot. Identical contract to nh3d_shadow_set_bias except the slot parameter
+/// (out-of-range slot refused closed BEFORE any mutation). NO invalidation
+/// clear (consumption, not contents - per slot).
+int nh3d_shadow_set_bias_at(const Nh3dHost *h, float bias, int slot) {
     if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    // Round 108: slot validation BEFORE any mutation (fail closed).
+    if (slot < 0 || slot >= NH3D_MAX_SHADOW_LIGHTS) return 1;
     // Non-finite refused closed (the isfinite guard catches NaN/inf; the
     // domain comparisons then refuse outside [MIN, MAX] - NOT clamped, so a
     // bad caller value surfaces as rc 1 instead of a silently shifted
     // reference; house convention: predictability over cleverness).
     if (!isfinite(bias)) return 1;
     if (bias < NH3D_SHADOW_BIAS_MIN || bias > NH3D_SHADOW_BIAS_MAX) return 1;
-    g_3d_bias = bias;
+    g_3d_shl_bias[slot] = bias;
     return 0;
 }
 
@@ -1512,14 +1839,29 @@ int nh3d_shadow_set_bias(const Nh3dHost *h, float bias) {
 /// successful set clears the live shadow target to all-lit (stale shadows
 /// under a moved eye are worse than all-lit).
 int nh3d_shadow_set_eye_dist(const Nh3dHost *h, float dist) {
+    // Round 108: the slot-0 wrapper over nh3d_shadow_set_eye_dist_at (the
+    // former singleton behavior - byte-neutral for every existing consumer).
+    return nh3d_shadow_set_eye_dist_at(h, dist, 0);
+}
+
+/// Round 108 (multi-light slots): configure the SHADOW LIGHT EYE DISTANCE of
+/// ONE slot. Identical contract to nh3d_shadow_set_eye_dist except the slot
+/// parameter (out-of-range slot refused closed BEFORE any mutation). The
+/// origin-survives-clip check validates against the NAMED slot's CURRENT
+/// near/far (per-slot joint validity). Per-slot invalidation: only the NAMED
+/// slot's target clears on success.
+int nh3d_shadow_set_eye_dist_at(const Nh3dHost *h, float dist, int slot) {
     if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    // Round 108: slot validation BEFORE any mutation (fail closed).
+    if (slot < 0 || slot >= NH3D_MAX_SHADOW_LIGHTS) return 1;
     if (!isfinite(dist) || !(dist > 0.0f)) return 1;
-    // Strictly inside the current volume: !(dist > near) also catches a NaN
-    // near defensively (the volume setter guarantees a finite near itself),
-    // and !(dist < far) refuses an eye beyond the far plane (origin clipped).
-    if (!(dist > g_3d_sh_near) || !(dist < g_3d_sh_far)) return 1;
-    g_3d_eye_dist = dist;
-    if (nh3d_shadow_clear_all_lit(h) != 0) return 1;
+    // Strictly inside the NAMED slot's current volume: !(dist > near) also
+    // catches a NaN near defensively (the volume setter guarantees a finite
+    // near itself), and !(dist < far) refuses an eye beyond the far plane
+    // (origin clipped).
+    if (!(dist > g_3d_shl_near[slot]) || !(dist < g_3d_shl_far[slot])) return 1;
+    g_3d_shl_eye[slot] = dist;
+    if (nh3d_shadow_clear_slot(h, slot) != 0) return 1;
     return 0;
 }
 
@@ -1663,7 +2005,22 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
         return 0;
     }
     // --- LIVE resize path -------------------------------------------------
-    // Step 1: build the new texture + view at the new extent (the old ones
+    // ROUND 108 (multi-light slots): the lifecycle extends to BOTH slots -
+    // the resolution is SHARED, so a resize recreates every live slot texture
+    // and rebuilds every capturing bind group of every live slot. The
+    // EXHAUSTIVE capture-site audit (the R105 discipline, extended): exactly
+    // TEN bind groups can capture a shadow view -
+    //   slot 0: g_3d_bg (main binary), g_3d_svbg (binary viz), g_3d_pcfbg
+    //            (PCF main), g_3d_svp_bg (viz-PCF), g_3d_pbgb (PBR main);
+    //   slot 1: g_3d_bg1, g_3d_svbg1, g_3d_pcfbg1, g_3d_svpbg1, g_3d_pbgb1
+    //            (the same five lanes, dedicated per-slot groups created
+    //            lazily by the indexed draw/viz entries).
+    // Transient depth attachments (the shadow-render pass, the all-lit clears)
+    // read the view FRESH per call - no rebuild needed for them. Pipelines
+    // capture only resolution-INDEPENDENT layouts. A lane/slot that is not
+    // live is skipped (its bind group is NULL), so single-light consumers run
+    // the pre-round-108 five-site path byte-for-byte.
+    // Step 1: build the new texture + view(s) at the new extent (the old ones
     // stay live and valid until every rebuild succeeds).
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.size = (WGPUExtent3D){ .width = new_res, .height = new_res, .depthOrArrayLayers = 1 };
@@ -1680,36 +2037,72 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
         g_3d_sh_res = old_res;
         return 1;
     }
-    // Step 2: rebuild EVERY live bind group that captures the shadow view
-    // with the NEW view (stored layouts; mirrored entries). Any failure
-    // rolls back completely (old state untouched). Round 107: the PBR main
-    // variant's bind group joins the list (it captures the shadow view too -
-    // deviation W2); a lane that is not live is skipped via its ready flag.
-    WGPUBindGroup nb[5] = { NULL, NULL, NULL, NULL, NULL };
+    // Round 108: slot 1's replacement texture (only when slot 1 is live).
+    WGPUTexture ntex1 = NULL;
+    WGPUTextureView nview1 = NULL;
+    if (g_3d_sh1_ready) {
+        ntex1 = wgpuDeviceCreateTexture(h->device, &td);
+        if (ntex1 == NULL) {
+            wgpuTextureViewRelease(nview);
+            wgpuTextureDestroy(ntex);
+            wgpuTextureRelease(ntex);
+            g_3d_sh_res = old_res;
+            return 1;
+        }
+        nview1 = wgpuTextureCreateView(ntex1, NULL);
+        if (nview1 == NULL) {
+            wgpuTextureDestroy(ntex1);
+            wgpuTextureRelease(ntex1);
+            wgpuTextureViewRelease(nview);
+            wgpuTextureDestroy(ntex);
+            wgpuTextureRelease(ntex);
+            g_3d_sh_res = old_res;
+            return 1;
+        }
+    }
+    // Step 2: rebuild EVERY live bind group that captures a shadow view with
+    // the NEW view passed EXPLICITLY (stored layouts; mirrored entries; the
+    // R105 stale-handle discipline - never read the un-swapped global). Any
+    // failure rolls back completely (old state untouched). Round 107: the PBR
+    // main variant joined the list (deviation W2). Round 108: the five slot-1
+    // groups join alongside their slot-0 siblings (NULL = not live = skip).
+    WGPUBindGroup nb[10] = { NULL };
     int ok = 1;
-    if (g_3d_ready)     { nb[0] = nh3d_rebind_main(h, nview);  ok = ok && (nb[0] != NULL); }
-    if (ok && g_3d_sv_ready)   { nb[1] = nh3d_rebind_sviz(h, nview);  ok = ok && (nb[1] != NULL); }
-    if (ok && g_3d_pcf_ready)  { nb[2] = nh3d_rebind_pcf(h, nview);   ok = ok && (nb[2] != NULL); }
-    if (ok && g_3d_svp_ready)  { nb[3] = nh3d_rebind_svizp(h, nview); ok = ok && (nb[3] != NULL); }
-    if (ok && g_3d_pbr_ready)  { nb[4] = nh3d_rebind_pbr(h, nview);   ok = ok && (nb[4] != NULL); }
+    if (g_3d_ready)          { nb[0] = nh3d_rebind_main(h, nview);   ok = ok && (nb[0] != NULL); }
+    if (ok && g_3d_sv_ready) { nb[1] = nh3d_rebind_sviz(h, nview);   ok = ok && (nb[1] != NULL); }
+    if (ok && g_3d_pcf_ready){ nb[2] = nh3d_rebind_pcf(h, nview);    ok = ok && (nb[2] != NULL); }
+    if (ok && g_3d_svp_ready){ nb[3] = nh3d_rebind_svizp(h, nview);  ok = ok && (nb[3] != NULL); }
+    if (ok && g_3d_pbr_ready){ nb[4] = nh3d_rebind_pbr(h, nview);    ok = ok && (nb[4] != NULL); }
+    // Round 108: slot-1 groups (each rebuilt only when the slot-1 lane created
+    // it - a NULL slot-1 group means that lane never ran for slot 1).
+    if (ok && g_3d_bg1 != NULL)    { nb[5] = nh3d_rebind_main(h, nview1);  ok = ok && (nb[5] != NULL); }
+    if (ok && g_3d_svbg1 != NULL)  { nb[6] = nh3d_rebind_sviz(h, nview1);  ok = ok && (nb[6] != NULL); }
+    if (ok && g_3d_pcfbg1 != NULL) { nb[7] = nh3d_rebind_pcf(h, nview1);   ok = ok && (nb[7] != NULL); }
+    if (ok && g_3d_svpbg1 != NULL) { nb[8] = nh3d_rebind_svizp(h, nview1); ok = ok && (nb[8] != NULL); }
+    if (ok && g_3d_pbgb1 != NULL)  { nb[9] = nh3d_rebind_pbr(h, nview1);   ok = ok && (nb[9] != NULL); }
     if (!ok) {
         // Rollback: release everything built during this call; the old
         // texture / view / bind groups were never touched; restore the
         // recorded resolution (fail closed: NO mutation on failure).
-        for (int k = 0; k < 5; k++) {
+        for (int k = 0; k < 10; k++) {
             if (nb[k] != NULL) wgpuBindGroupRelease(nb[k]);
         }
+        if (nview1 != NULL) wgpuTextureViewRelease(nview1);
+        if (ntex1 != NULL) { wgpuTextureDestroy(ntex1); wgpuTextureRelease(ntex1); }
         wgpuTextureViewRelease(nview);
         wgpuTextureDestroy(ntex);
         wgpuTextureRelease(ntex);
         g_3d_sh_res = old_res;
         return 1;
     }
-    // Step 3: swap the globals (texture, view, resolution) and install the
+    // Step 3: swap the globals (textures, views, resolution) and install the
     // rebuilt bind groups. From here on every consumer reads the new state.
-    WGPUBindGroup olds[5] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg, g_3d_pbgb };
+    WGPUBindGroup olds[10] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg, g_3d_pbgb,
+                               g_3d_bg1, g_3d_svbg1, g_3d_pcfbg1, g_3d_svpbg1, g_3d_pbgb1 };
     WGPUTexture otex = g_3d_shtex;
     WGPUTextureView oview = g_3d_shview;
+    WGPUTexture otex1 = g_3d_shtex1;
+    WGPUTextureView oview1 = g_3d_shview1;
     g_3d_shtex = ntex;
     g_3d_shview = nview;
     g_3d_sh_res = new_res;
@@ -1718,22 +2111,34 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     if (g_3d_pcf_ready) g_3d_pcfbg = nb[2];
     if (g_3d_svp_ready) g_3d_svp_bg = nb[3];
     if (g_3d_pbr_ready) g_3d_pbgb = nb[4];
+    // Round 108: slot-1 groups swap in ONLY where they were live (the checks
+    // read the OLD globals - still un-swapped at this point - so the install
+    // mirrors step 2's skip conditions exactly; a NULL old group stays NULL).
+    if (g_3d_bg1 != NULL)    g_3d_bg1 = nb[5];
+    if (g_3d_svbg1 != NULL)  g_3d_svbg1 = nb[6];
+    if (g_3d_pcfbg1 != NULL) g_3d_pcfbg1 = nb[7];
+    if (g_3d_svpbg1 != NULL) g_3d_svpbg1 = nb[8];
+    if (g_3d_pbgb1 != NULL)  g_3d_pbgb1 = nb[9];
+    if (g_3d_sh1_ready) {
+        g_3d_shtex1 = ntex1;
+        g_3d_shview1 = nview1;
+    }
     // Step 4: release the replaced objects - bind groups FIRST (they reference
-    // the old view), then the old view, then destroy+release the old texture.
-    // wgpu refcounts keep any in-flight submitted work safe (command buffers
-    // hold their own references until execution completes); single-threaded-
-    // main guarantees no encoder is mid-build here.
-    if (olds[0] != NULL) wgpuBindGroupRelease(olds[0]);
-    if (olds[1] != NULL) wgpuBindGroupRelease(olds[1]);
-    if (olds[2] != NULL) wgpuBindGroupRelease(olds[2]);
-    if (olds[3] != NULL) wgpuBindGroupRelease(olds[3]);
-    if (olds[4] != NULL) wgpuBindGroupRelease(olds[4]);
+    // the old views), then the old views, then destroy+release the old
+    // textures. wgpu refcounts keep any in-flight submitted work safe (command
+    // buffers hold their own references until execution completes);
+    // single-threaded-main guarantees no encoder is mid-build here.
+    for (int k = 0; k < 10; k++) {
+        if (olds[k] != NULL) wgpuBindGroupRelease(olds[k]);
+    }
+    if (oview1 != NULL) wgpuTextureViewRelease(oview1);
+    if (otex1 != NULL) { wgpuTextureDestroy(otex1); wgpuTextureRelease(otex1); }
     if (oview != NULL) wgpuTextureViewRelease(oview);
     if (otex != NULL) { wgpuTextureDestroy(otex); wgpuTextureRelease(otex); }
-    // Step 5: reset the readback staging lane (its buffer was sized from the
-    // OLD resolution): destroy+release it and clear the ready flag so the next
-    // nh3d_shadow_readback recreates it from g_3d_sh_res (matching the live
-    // texture). No readback can be in flight (single-threaded-main; the
+    // Step 5: reset BOTH readback staging lanes (their buffers were sized from
+    // the OLD resolution): destroy+release them and clear the ready flags so
+    // the next readback recreates them from g_3d_sh_res (matching the live
+    // textures). No readback can be in flight (single-threaded-main; the
     // readback entry maps/unmaps synchronously within its own call).
     if (g_3d_shr_ready && g_3d_shrb != NULL) {
         wgpuBufferDestroy(g_3d_shrb);
@@ -1743,15 +2148,26 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     g_3d_shr_ready = 0;
     g_3d_shr_bpr = 0;
     g_3d_shr_size = 0;
-    // Step 6: INVALIDATION POLICY - clear the NEW target to all-lit (same
+    if (g_3d_shr1_ready && g_3d_shrb1 != NULL) {
+        wgpuBufferDestroy(g_3d_shrb1);
+        wgpuBufferRelease(g_3d_shrb1);
+    }
+    g_3d_shrb1 = NULL;
+    g_3d_shr1_ready = 0;
+    g_3d_shr1_bpr = 0;
+    g_3d_shr1_size = 0;
+    // Step 6: INVALIDATION POLICY - clear the NEW target(s) to all-lit (same
     // policy as the light/volume/eye-distance setters: stale shadows at a
-    // different texel density are worse than all-lit). The new texture's
-    // content is undefined until this clear lands; on failure the new
-    // resolution stays configured (state + resources consistently new) and
-    // the map content stays undefined until the next shadow render with
-    // clear_first=1 - mirrors the setters' post-update clear-failure caveat
-    // (g_3d_sh_cfg_failed makes the failure sticky, no retry-spam).
-    if (nh3d_shadow_clear_all_lit(h) != 0) return 1;
+    // different texel density are worse than all-lit). Round 108: BOTH live
+    // slots clear (clear_slot no-ops for a slot whose resources are not live).
+    // The new texture's content is undefined until this clear lands; on
+    // failure the new resolution stays configured (state + resources
+    // consistently new) and the map content stays undefined until the next
+    // shadow render with clear_first=1 - mirrors the setters' post-update
+    // clear-failure caveat (the sticky flags make the failure sticky, no
+    // retry-spam).
+    if (nh3d_shadow_clear_slot(h, 0) != 0) return 1;
+    if (nh3d_shadow_clear_slot(h, 1) != 0) return 1;
     return 0;
 }
 
@@ -1797,10 +2213,34 @@ int nh3d_draw_mesh_list(const Nh3dHost *h, const float *verts, uint64_t nv,
                         const uint64_t *idx_off, const uint64_t *idx_n,
                         uint64_t nmesh, const float *view_proj,
                         const float *light, float ambient, int clear_first) {
+    // Round 108: the slot-0 wrapper over nh3d_draw_mesh_list_at (the former
+    // singleton behavior - byte-neutral for every existing consumer).
+    return nh3d_draw_mesh_list_at(h, verts, nv, idx, ni, vert_off, vert_n,
+                                  idx_off, idx_n, nmesh, view_proj, light,
+                                  ambient, clear_first, 0);
+}
+
+/// Round 108 (multi-light slots): batched depth-tested draw whose fragment
+/// stage samples ONE slot's shadow map (`light_slot`). Identical contract to
+/// nh3d_draw_mesh_list except the slot parameter: an out-of-range slot is
+/// refused closed BEFORE any GPU work (rc 1, frame untouched); slot 1's
+/// per-variant bind groups are created lazily within the draws (failing closed
+/// per draw). See render3d_common.h's multi-light section for the consumption-
+/// model decision.
+int nh3d_draw_mesh_list_at(const Nh3dHost *h, const float *verts, uint64_t nv,
+                           const uint16_t *idx, uint64_t ni,
+                           const uint64_t *vert_off, const uint64_t *vert_n,
+                           const uint64_t *idx_off, const uint64_t *idx_n,
+                           uint64_t nmesh, const float *view_proj,
+                           const float *light, float ambient, int clear_first,
+                           int light_slot) {
     if (h == NULL || verts == NULL || idx == NULL) return 1;
     if (vert_off == NULL || vert_n == NULL || idx_off == NULL || idx_n == NULL) return 1;
     if (view_proj == NULL || light == NULL) return 1;
     if (nmesh == 0 || nmesh > NH3D_MAX_LIST_MESHES) return 1;
+    // Round 108: slot validation BEFORE any GPU work (fail closed: a bad slot
+    // leaves the frame untouched, like a bad descriptor).
+    if (light_slot < 0 || light_slot >= NH3D_MAX_SHADOW_LIGHTS) return 1;
     // Validate every descriptor before drawing anything: fail closed means a
     // bad range must not leave a half-drawn frame on screen. The subtraction
     // guards run only after the offset <= length checks, so no underflow.
@@ -1819,10 +2259,11 @@ int nh3d_draw_mesh_list(const Nh3dHost *h, const float *verts, uint64_t nv,
     // order over it.
     i = 0;
     while (i < nmesh) {
-        int rc = nh3d_draw_mesh(h, verts + vert_off[i] * 8, vert_n[i],
-                                idx + idx_off[i], idx_n[i],
-                                view_proj, light, ambient,
-                                (i == 0) ? clear_first : 0);
+        int rc = nh3d_draw_mesh_slot(h, verts + vert_off[i] * 8, vert_n[i],
+                                     idx + idx_off[i], idx_n[i],
+                                     view_proj, light, ambient,
+                                     (i == 0) ? clear_first : 0,
+                                     light_slot);
         if (rc != 0) return 1;
         i = i + 1;
     }
@@ -2466,6 +2907,17 @@ int nh3d_shadow_set_pcf(const Nh3dHost *h, int enabled, float radius) {
 
 int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes,
                         const float *view_proj, float radius) {
+    // Round 108: the slot-0 wrapper over nh3d_shadow_viz_pcf_at (the former
+    // singleton behavior - byte-neutral for every existing consumer).
+    return nh3d_shadow_viz_pcf_at(h, probes, nprobes, view_proj, radius, 0);
+}
+
+/// Round 108 (multi-light slots): PCF visualization of ONE slot's shadow map.
+/// Identical contract to nh3d_shadow_viz_pcf except the slot parameter (out-of-
+/// range slot refused closed BEFORE any GPU work; scene target untouched;
+/// per-slot dedicated bind group, lazy - the R103 dedicated-buffer lesson).
+int nh3d_shadow_viz_pcf_at(const Nh3dHost *h, const float *probes, uint64_t nprobes,
+                           const float *view_proj, float radius, int slot) {
     // Fail-closed refusals BEFORE any GPU work (same forms as nh3d_shadow_viz
     // plus the radius domain; a refusal leaves the scene target untouched -
     // not even the pass's clear runs).
@@ -2474,7 +2926,17 @@ int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes
     if (probes == NULL || view_proj == NULL) return 1;
     if (nprobes == 0 || nprobes > NH3D_MAX_SHADOW_PROBES) return 1;
     if (!isfinite(radius) || radius < NH3D_PCF_RADIUS_MIN || radius > NH3D_PCF_RADIUS_MAX) return 1;
+    // Round 108: slot validation BEFORE any GPU work (fail closed).
+    if (slot < 0 || slot >= NH3D_MAX_SHADOW_LIGHTS) return 1;
     if (!nh3d_svizp_ensure(h)) return 1;
+    // Round 108: slot 1's resources + dedicated viz-PCF bind group (lazy).
+    WGPUBindGroup sbg = g_3d_svp_bg;
+    if (slot == 1) {
+        if (!nh3d_shadow_ensure_slot1(h)) return 1;
+        if (g_3d_svpbg1 == NULL) g_3d_svpbg1 = nh3d_rebind_svizp(h, g_3d_shview1);
+        sbg = g_3d_svpbg1;
+        if (sbg == NULL) return 1;
+    }
     // Upload the PCF params (effective radius rounded half-up + the shadow
     // map's texel size from g_3d_sh_res - one source of truth; post-round-104
     // module state, NH3D_SHADOW_RES by default).
@@ -2485,17 +2947,18 @@ int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes
     // Round-104: upload the CURRENT comparison bias (the PCFP per-call pattern;
     // nh3d_svizp_ensure guarantees g_3d_biasub exists). Default = the round-100
     // baked 0.002 - byte-neutral for consumers that never call the setter.
+    // ROUND 108: the NAMED slot's bias (slot 0 = the former default).
     float bu[2];
-    bu[0] = g_3d_bias;
+    bu[0] = g_3d_shl_bias[slot];
     bu[1] = 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
     // Probe processing: IDENTICAL to nh3d_shadow_viz (light-space uv/rz via
     // the convention VP - the SAME matrix the shadow pass uploaded - main-view
     // screen placement, skip rules for out-of-frustum/viewport probes).
     // Duplicated rather than refactored (additive-only discipline: the
-    // round-100 viz entry stays untouched).
+    // round-100 viz entry stays untouched). ROUND 108: the NAMED slot's matrix.
     float lvp[16];
-    nh3d_shadow_viewproj(lvp);
+    nh3d_shadow_viewproj_at(slot, lvp);
     static float qv_pcf[NH3D_MAX_SHADOW_PROBES * 6 * 5];
     uint64_t drawn = 0;
     float Wf = (float)h->width;
@@ -2563,7 +3026,8 @@ int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes
     rpd.colorAttachments = &cad;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     wgpuRenderPassEncoderSetPipeline(rp, g_3d_svp_pipe);
-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_svp_bg, 0, NULL);
+    // Round 108: the NAMED slot's dedicated bind group (slot 0 = g_3d_svp_bg).
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, sbg, 0, NULL);
     if (drawn > 0) {
         wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_svpqb, 0, (size_t)(drawn * 30u * sizeof(float)));
         wgpuRenderPassEncoderDraw(rp, (uint32_t)(drawn * 6u), 1, 0, 0);

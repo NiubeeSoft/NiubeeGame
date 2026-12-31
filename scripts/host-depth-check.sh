@@ -178,6 +178,80 @@
 #          is bit0, the draw path). Per-host wrapper field audit: mac/linux
 #          width/height from NHCtx ow/oh (cast u32), win from client_w/client_h
 #          (native u32) - verified per file, NOT a mechanical copy (R102 lesson).
+#          ROUND 108 EXTENSION (MULTI-LIGHT SHADOW SLOTS): section R runs LAST
+#          (R101-R107 neutrality convention). The shadow channel generalizes from
+#          its singleton state model to NH3D_MAX_SHADOW_LIGHTS = 2 PER-LIGHT
+#          SLOTS: slot 0 IS the former singleton (every un-indexed entry operates
+#          on it - the standing baselines above prove neutrality byte-for-byte);
+#          slot 1 carries an independent direction / volume / eye / bias and its
+#          own shadow texture + view (LAZY, ISOLATED - created on first indexed
+#          use, failing closed within that entry); the RESOLUTION stays SHARED
+#          (per-slot resolution documented as follow-up). CAP-BIT DECISION: NO
+#          new capability bit (slot 1 adds no resource/usage/pipeline SHAPE -
+#          same format+usage triple, same pipeline/sampler/layouts; bit3 keeps
+#          its round-100 meaning). DRAW CONSUMPTION MODEL: per-draw light index
+#          via the additive sibling entry nh3d_draw_mesh_list_at (the shader is
+#          UNCHANGED - the selected slot's view binds in the draw's bind group
+#          and its light view-proj rides the VP uniform); chosen over factor
+#          composition (new WGSL + composition rule) and per-count pipeline
+#          variants. R0 TWO-LIGHT SCENE (receiver (0,0,-6) hs 2.5 + occluders
+#          (0.75,0,-3)/(2.25,0,-3) hs 0.5): both slots' maps rendered - slot 0
+#          under the DEFAULT light, slot 1 under L1 = normalize(1,0,1) - with
+#          per-slot closed-form oracles (light+resolution-parameterized
+#          sh_texel_lv / sh_expected_depth_v): each occluder's texel matches its
+#          OWN light's expected depth (occA L0 0.582900 vs 0.582864, occB L0
+#          0.571803 vs 0.571816, occA L1 0.550064 vs 0.549718, occB L1 0.516861
+#          vs 0.516573); STRUCTURAL IDENTITY x4 (each shadow center shares its
+#          occluder's light ray -> same texel, exact rational displacement: L0
+#          dz*(0.25,0.25), L1 dz*(1,0)); ordering (occluder depth strictly below
+#          receiver depth) x4; the two maps differ element-wise (36910/262144
+#          texels - independent lights record different geometry); per-slot
+#          cleared-background texels exactly 1.0. R1 PER-SLOT INDEPENDENCE:
+#          changing slot 1's light AND volume leaves slot 0's map BYTE-IDENTICAL
+#          (element-wise full compare, diff=0) while slot 1's map clears to
+#          all-lit (per-slot invalidation); the per-slot bias setters clear
+#          NOTHING (consumption, not contents). R2 INVALID-SLOT REFUSALS: slot
+#          >= cap and negative across ALL NINE indexed entries -> rc 1 (rc 0 for
+#          the readback COUNT form) with element-wise no-mutation proofs of BOTH
+#          maps and the scene target. R3 RESIZE REBUILD EXTENSION (Q7-style
+#          resize-while-live, per slot, ALL LANES LIVE): slot 1's binary/PCF/PBR
+#          draw bind groups AND both viz bind groups made live first, then
+#          set_resolution(256) recreates BOTH textures and rebuilds every
+#          capturing bind group (the TEN-site list: five lanes x two slots) with
+#          the new views passed explicitly; both maps read back at 256^2
+#          all-lit; both re-render at 256 with per-slot oracle ordering +
+#          structural identity (occA L0 0.582655, occA L1 0.549574) and per-slot
+#          draw witnesses through the REBUILT groups; restore 512 + re-render
+#          BYTE-IDENTICAL to the pre-resize snapshots (round-trip diff=0 per
+#          slot). R4 CONSUMPTION MODEL: the SAME scene drawn twice differing
+#          ONLY in light_slot - three receiver pixels each provably modulated by
+#          their OWN slot's map: (0,-0.75,-6) black under slot 0 / blue under
+#          slot 1; (-2.25,0,-6) and (-0.75,0,-6) blue under slot 0 / black under
+#          slot 1 (measured: slot0 (32,38)=0,0,0 (11,32)=255,0,0 (25,32)=255,0,0;
+#          slot1 inverted exactly). R5 restore hygiene. CASCADE STRETCH decision:
+#          NOT shipped - true cascades need per-fragment range selection (a
+#          multi-texture fragment stage = new WGSL + new bind-group shapes); the
+#          shipped model supports manual per-draw range selection cheaply (same
+#          direction, different volumes, slot picked per draw) - documented
+#          follow-up. ABORT-TRAP PRE-VERIFICATION (house discipline): the
+#          dual-slot lifecycle was probed on real Metal via a STANDALONE program
+#          BEFORE wiring - two 512 Depth32Float textures + views + creation-time
+#          clears, ONE shared fragment-less pipeline used by TWO bind groups
+#          (dedicated uniforms), renders from TWO light POVs, per-slot comparison
+#          sampling through per-slot bind groups, per-slot staging readbacks,
+#          the resize lifecycle (recreate + explicit-view rebuild + swap +
+#          dependency-order release + dual staging reset + dual clear), post-
+#          resize render/readback/viz per slot, churn 256->512->384 - ALL GREEN.
+#          The probe CAUGHT THREE data-misuse bugs before any wiring: (1) an
+#          index-buffer overflow from a conflated vertex/index base parameter in
+#          the probe's quad builder (mesh-1 vertices written past the 8-vertex
+#          stream, clobbering the index buffer with float bit patterns - the
+#          corrupted-index draw rendered EMPTY without aborting, proving the
+#          oracle-based readback witnesses are what catch such corruption);
+#          (2) a missing matrix z-term in a probe transform (a viz read came
+#          back lit where shadowed was provable); (3) undersized SetIndexBuffer/
+#          SetVertexBuffer ranges that ABORTED validation loudly ("Index 12
+#          extends beyond limit 6") - the trap family firing exactly as designed.
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -329,6 +403,27 @@
 #          hd_set_material_pbr(0) restore. The PBR albedo comes from the
 #          material knob (NOT the atlas - deviation W3), so the oracle's base
 #          color is the exact f32 material value with no u8 quantization layer.
+#          ROUND 108 EXTENSION (MULTI-LIGHT SHADOW SLOTS): the slot-1 witness
+#          through the hd_ wrapper chain, running LAST (every pre-existing
+#          leg-4 assert stays byte-identical): hd_shadow_set_light_at(slot 1,
+#          normalize(1,0,1)) + invalid-slot refusals (2 / -1 -> false), the
+#          cube scene rendered into slot 1's map via hd_shadow_render_at (lazy
+#          creation within the entry), hd_shadow_readback_at with the
+#          L1-parameterized oracle - SURFACE-POINT DISCIPLINE (the first run
+#          caught the naive version): the occ cube is VOLUMETRIC, the depth
+#          buffer records the NEAREST surface along each light ray, so the
+#          oracle probe sits ON the light-facing +z face (1.3,1.3,-2.7), not at
+#          the cube center (the center's ray exits through the +x/+z EDGE at
+#          depth ~0.5243 - the first run measured exactly that against a center
+#          oracle of 0.5376 and failed, correctly); the shadow center (0.5,1.3,
+#          -3.5) shares the probe's light ray (structural identity, measured
+#          occ=0.53094554 vs want=0.53093594), ordering + bounds + recorded-
+#          texel non-triviality (36160 texels). PER-SLOT INDEPENDENCE: changing
+#          slot 0's light leaves slot 1's recorded content untouched (texel
+#          count 36160->36160). Invalid-slot readback refusal (COUNT form 0).
+#          SHARED-RESOLUTION REBUILD through the wrapper: set_resolution(256)
+#          resets both staging lanes (slot 1 readback count 256^2), restore 512
+#          (count 512^2).
 #
 #   leg 5  ROUND 106 EXTENSION (GPU-FX integration verification via the
 #          demo3d opt-in stage): the R96-R105 host-lane features were each
@@ -696,6 +791,43 @@
 # immediately after the refactor (the abort trap fired loudly, as designed);
 # fixed by restoring the PCF-branch bind-group assignment; the N-section
 # witnesses are green again. No other defect surfaced.
+# Teeth record (round 108, multi-light shadow slots): two independent mutations,
+# each confirmed firing before reverting - (A) leg-3 R4 second-light shadow
+# expectation inverted (the slot-1 occA L1-shadow pixel expected LIT/blue where
+# the slot 1 map PROVABLY records the shadow - the R0 oracle proves the occluder
+# depth strictly below the receiver depth there): FAIL exit 1 at leg 3 ("MUTANT-A
+# R4 slot 1: occA L1-shadow pixel expected lit", "1 failure(s)") on CORRECT data
+# - fires alone, proving the per-draw consumption witness is load-bearing;
+# (B) leg-3 R2 invalid-slot refusal expectation inverted (slot 2 light expected
+# ACCEPTED: == 1 -> == 0): FAIL exit 1 at leg 3 ("MUTANT-B R2 slot 2 light
+# expected accepted", "1 failure(s)") on CORRECT data - fires alone, proving the
+# fail-closed slot validation is load-bearing. Neutrality evidence: every
+# pre-existing leg value stays BYTE-IDENTICAL to the documented baselines
+# (leg-3 caps=15, red=784 blue=1332, depth near=230 far=247 bg=255, readback
+# 0.901901901/0.968635321, witness 0.000058889/0.015015, shadow occ=0.558962941
+# cleared=238047, viz 0/255/255, phase-C (0,0,0)/(0,0,255)/selfR=255, K/L/M/N/O
+# values unchanged incl. pres occ=0.558970273, P band widths 0.1250/0.0600/
+# 0.0250 + round-trip diff=0, Q1 grid maxdiff=0 informative=34/36, Q9 neutrality
+# framediff=0 + pbr-vs-lambert framediff=1637; leg-4 near=221 far=241, readback
+# 0.8685352/0.944802, witness 0.001868546, shadow occ=0.5443425, viz 0/255/255,
+# newlight occ=0.5335768, counters red=1296 blue=2541, pcf framediff=105; leg-5
+# texels=52962 pcf-inter=14 fog-shift=345 + default BMP untouched) - the new
+# R/r108 legs run LAST so neutrality holds by construction. R-leg measured values
+# (first green run): R0 occA L0=0.582900 want=0.582864, occB L0=0.571803 want=
+# 0.571816, occA L1=0.550064 want=0.549718, occB L1=0.516861 want=0.516573, maps
+# differ 36910/262144; R1 slot 0 diff=0 across slot 1 changes; R2 refusals
+# slot0/slot1 diff=0; R3 @256 occA L0=0.582655 / occA L1=0.549574, round-trip
+# diff slot0=0 slot1=0; R4 slot0 (32,38)=0,0,0 (11,32)=255,0,0 (25,32)=255,0,0 /
+# slot1 (32,38)=255,0,0 (11,32)=0,0,0 (25,32)=0,0,0; leg-4 r108 occ=0.53094554
+# want=0.53093594, independence texels 36160->36160. DEFECT FOUND AND FIXED
+# DURING THE ROUND (mechanism + repro): the leg-4 r108 oracle first compared the
+# occ cube's CENTER depth (0.5376) against the readback - but the cube is
+# VOLUMETRIC and the depth buffer records the NEAREST surface along each light
+# ray (the center's ray exits through the +x/+z EDGE at ~0.5243, which the first
+# run measured exactly): the oracle probe must sit ON the light-facing surface
+# (+z-face point (1.3,1.3,-2.7), measured 0.53094554 vs oracle 0.53093594 after
+# the fix). The C-harness R0 witnesses were immune by construction (flat quad
+# occluders with probes ON the surface). No other defect surfaced.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -836,6 +968,24 @@ extern int nh3d_set_material_pbr_3d(int enabled);
 // never calls these with a real host pointer).
 extern int nh3d_set_material(const void *h, float ar, float ag, float ab, float metallic, float roughness);
 extern int nh3d_set_material_pbr(const void *h, int enabled);
+// Round 108 multi-light shadow slots: the indexed wrapper surface (slot 0 =
+// the former singleton; out-of-range slots refuse closed C-side).
+extern int nh3d_shadow_set_light_at_3d(const float *dir, int slot);
+extern int nh3d_shadow_set_volume_at_3d(float half_extent, float z_near, float z_far, int slot);
+extern int nh3d_shadow_set_bias_at_3d(float bias, int slot);
+extern int nh3d_shadow_set_eye_dist_at_3d(float dist, int slot);
+extern int nh3d_shadow_render_at_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                                    const uint64_t *vert_off, const uint64_t *vert_n,
+                                    const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
+                                    int clear_first, int slot);
+extern int nh3d_shadow_readback_at_3d(float *out, uint64_t max_samples, int slot);
+extern int nh3d_shadow_viz_at_3d(const float *probes, uint64_t nprobes, const float *view_proj, int slot);
+extern int nh3d_shadow_viz_pcf_at_3d(const float *probes, uint64_t nprobes, const float *view_proj, float radius, int slot);
+extern int nh3d_draw_mesh_list_at_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                                     const uint64_t *vert_off, const uint64_t *vert_n,
+                                     const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
+                                     const float *view_proj, const float *light, float ambient,
+                                     int clear_first, int light_slot);
 
 #define W 64
 #define H 64
@@ -1300,6 +1450,36 @@ static float pcf_band_scan(const float *sdr, int res, float *xlo, float *xhi) {
     if (!found) return 0.0f;
     *xlo = lo; *xhi = hi;
     return hi - lo;
+}
+
+// ---- Round-108 multi-light oracles (section R) --------------------------------
+// The fixed-light oracles above stay untouched for the pre-existing legs. The
+// TEXEL mapping parameterized by BOTH the light direction and the resolution:
+// same s/u light-space basis as sh_texel_v/sh_texel_r (s = normalize(cross(-L,
+// +Y)), u = cross(s, -L)), uv flip as above, texel = floor(uv * res). The
+// expected DEPTH is resolution-independent (sh_expected_depth_v serves it).
+static int sh_texel_lv(const float *L, int res, float px, float py, float pz) {
+    float Ln[3];
+    float ln = sqrtf(L[0] * L[0] + L[1] * L[1] + L[2] * L[2]);
+    Ln[0] = L[0] / ln; Ln[1] = L[1] / ln; Ln[2] = L[2] / ln;
+    float ex = Ln[0] * 24.0f, ey = Ln[1] * 24.0f, ez = Ln[2] * 24.0f;
+    float fx = -Ln[0], fy = -Ln[1], fz = -Ln[2];   // f = normalize(origin - eye) = -L
+    // s = normalize(cross(f, up)), up = (0,1,0): cross = (-fz, 0, fx).
+    float sx = -fz, sz = fx;
+    float sn = sqrtf(sx * sx + sz * sz);
+    sx /= sn; sz /= sn;
+    // u = cross(s, f) (unit by construction).
+    float ux = -sz * fy;
+    float uy = sz * fx - sx * fz;
+    float uz = sx * fy;
+    float dx = px - ex, dy = py - ey, dz = pz - ez;
+    float vx = dx * sx + dz * sz;
+    float vy = dx * ux + dy * uy + dz * uz;
+    float u = (vx / 8.0f) * 0.5f + 0.5f;
+    float v = 0.5f - (vy / 8.0f) * 0.5f;
+    int tx = (int)floorf(u * (float)res);
+    int ty = (int)floorf(v * (float)res);
+    return ty * res + tx;
 }
 
 // Screen pixel for a world point under the main vp (the SAME math the C core's
@@ -3298,6 +3478,377 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_pbr_3d(0) == 0, "Q9 restore knob rc");
     CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "Q9 restore material rc");
 
+    // R. Round 108: MULTI-LIGHT SHADOW SLOTS. Runs LAST (R101-R107 neutrality
+    // convention): every assert above stays byte-identical. The shadow channel
+    // generalizes from its singleton state model to NH3D_MAX_SHADOW_LIGHTS = 2
+    // PER-LIGHT SLOTS: slot 0 IS the former singleton (every un-indexed entry
+    // operates on it - the standing baselines above prove neutrality), slot 1
+    // carries an independent direction / volume / eye / bias and its own shadow
+    // texture + view (lazy, isolated). The RESOLUTION stays shared. Five parts:
+    //   R0 TWO-LIGHT SCENE: a dedicated scene (receiver quad (0,0,-6) hs 2.5
+    //      blue, occluders (0.75,0,-3) and (2.25,0,-3) hs 0.5 red) rendered
+    //      into BOTH slots' maps - slot 0 under the DEFAULT light, slot 1 under
+    //      the K-section rational tilt L1 = normalize(1,0,1). Per-slot closed-
+    //      form oracles (the R100/R101 technique, light-parameterized via
+    //      sh_expected_depth_v / sh_texel_lv): each occluder's texel matches
+    //      its OWN light's expected depth; each shadow center shares its
+    //      occluder's texel (STRUCTURAL IDENTITY x4 - the exact rational
+    //      displacement design: L0 displaces by dz*(0.25,0.25), L1 by dz*(1,0));
+    //      shadow-center depths below the receiver's own depths; the two maps
+    //      differ element-wise (independent lights record different geometry);
+    //      per-slot cleared-background texels read exactly 1.0.
+    //   R1 PER-SLOT SETTER INDEPENDENCE: changing slot 1's light AND volume
+    //      leaves slot 0's map BYTE-IDENTICAL (element-wise full compare) while
+    //      slot 1's map clears to all-lit (per-slot invalidation policy); the
+    //      bias setters (per slot) clear NOTHING (consumption, not contents).
+    //   R2 INVALID-SLOT REFUSALS: slot >= cap and negative slots across ALL
+    //      nine indexed entries -> rc 1 (rc 0 for the readback COUNT form) with
+    //      element-wise no-mutation proofs of BOTH maps and the scene target.
+    //   R3 RESIZE REBUILD EXTENSION (the Q7-style resize-while-live witness,
+    //      per slot, ALL LANES LIVE): slot 1's draw-path bind groups (binary /
+    //      PCF / PBR variants) and viz bind groups are made live FIRST, then
+    //      set_resolution(256) recreates BOTH textures and rebuilds every
+    //      capturing bind group (the ten-site list) with the new views passed
+    //      explicitly; both maps read back at 256^2 all-lit; both re-render and
+    //      draw correctly at 256 (per-slot oracle ordering + per-slot draw
+    //      witnesses through the REBUILT groups); restore 512 + re-render is
+    //      BYTE-IDENTICAL to the pre-resize snapshots (round-trip fidelity per
+    //      slot).
+    //   R4 CONSUMPTION MODEL (per-draw light index): the SAME scene drawn twice
+    //      differing ONLY in light_slot - three receiver pixels each provably
+    //      modulated by their OWN slot's map: (0,-0.75,-6) black under slot 0 /
+    //      blue under slot 1; (-2.25,0,-6) and (-0.75,0,-6) blue under slot 0 /
+    //      black under slot 1 (the exact rational-displacement predictions).
+    //   R5 restore hygiene (slot 0 light + bias back to defaults).
+    // The dual-slot lifecycle (two textures, shared pipeline, per-slot bind
+    // groups, dual staging, resize rebuild of both) was PRE-VERIFIED on real
+    // Metal via a standalone probe BEFORE wiring (abort-trap discipline; the
+    // probe caught three data-misuse bugs - an index-buffer overflow from a
+    // conflated vertex/index base parameter, a missing matrix z-term in a probe
+    // transform, and undersized buffer ranges that aborted validation - see the
+    // header record). CAP-BIT DECISION: NO new capability bit (slot 1 adds no
+    // resource/usage/pipeline SHAPE; bit3 keeps its round-100 meaning).
+    // R0 -------------------------------------------------------------------------
+    static float rverts[3 * 4 * 8];
+    static uint16_t ridx[3 * 6];
+    add_quad_at(rverts, ridx, 0, 0, 0.0f, 0.0f, -6.0f, 2.5f, 1);            // mesh 0: receiver, blue
+    add_quad_at(rverts + 32, ridx + 6, 0, 0, 0.75f, 0.0f, -3.0f, 0.5f, 0);  // mesh 1: occluder A, red
+    add_quad_at(rverts + 64, ridx + 12, 0, 0, 2.25f, 0.0f, -3.0f, 0.5f, 0); // mesh 2: occluder B, red
+    const uint64_t rvoff[3] = { 0, 4, 8 }, rvn[3] = { 4, 4, 4 };
+    const uint64_t rioff[3] = { 0, 6, 12 }, rin[3] = { 6, 6, 6 };
+    const float rL0[3] = { 0.25f, 0.25f, 1.0f };   // slot 0 light (the default convention)
+    const float rL1[3] = { 1.0f, 0.0f, 1.0f };     // slot 1 light (K-section rational tilt)
+    // Slot 1's light configured PRE-resource (state-only; the creation-time
+    // clear covers invalidation - the pre-creation semantics of the setters).
+    CHECK(nh3d_shadow_set_light_at_3d(rL1, 1) == 0, "R0 set slot 1 light rc");
+    CHECK(nh3d_shadow_render_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, 1) == 0, "R0 slot 0 render rc");
+    CHECK(nh3d_shadow_render_at_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, 1, 1) == 0, "R0 slot 1 render rc (lazy creation)");
+    static float rs0[512 * 512], rs1[512 * 512];
+    CHECK(nh3d_shadow_readback_at_3d(rs0, 512 * 512, 0) == 512 * 512, "R0 slot 0 readback count");
+    CHECK(nh3d_shadow_readback_at_3d(rs1, 512 * 512, 1) == 512 * 512, "R0 slot 1 readback count");
+    // Per-slot closed-form oracles: occluder depths + structural identity + ordering.
+    {
+        const float rLn0[3] = { 0.25f / sqrtf(1.125f), 0.25f / sqrtf(1.125f), 1.0f / sqrtf(1.125f) };
+        const float rLn1[3] = { 1.0f / sqrtf(2.0f), 0.0f, 1.0f / sqrtf(2.0f) };
+        // Occluder A center (0.75,0,-3): L0 -> ~0.582864, L1 -> ~0.549718.
+        // Occluder B center (2.25,0,-3): L0 -> ~0.571816, L1 -> ~0.516573.
+        int ta0 = sh_texel_lv(rLn0, 512, 0.75f, 0.0f, -3.0f);
+        int tb0 = sh_texel_lv(rLn0, 512, 2.25f, 0.0f, -3.0f);
+        int ta1 = sh_texel_lv(rLn1, 512, 0.75f, 0.0f, -3.0f);
+        int tb1 = sh_texel_lv(rLn1, 512, 2.25f, 0.0f, -3.0f);
+        float ea0 = sh_expected_depth_v(rLn0, 0.75f, 0.0f, -3.0f, 8.0f, 40.0f);
+        float eb0 = sh_expected_depth_v(rLn0, 2.25f, 0.0f, -3.0f, 8.0f, 40.0f);
+        float ea1 = sh_expected_depth_v(rLn1, 0.75f, 0.0f, -3.0f, 8.0f, 40.0f);
+        float eb1 = sh_expected_depth_v(rLn1, 2.25f, 0.0f, -3.0f, 8.0f, 40.0f);
+        printf("[hdcheck] R0 slot0 occA=%.6f want=%.6f occB=%.6f want=%.6f | slot1 occA=%.6f want=%.6f occB=%.6f want=%.6f\n",
+               (double)rs0[ta0], (double)ea0, (double)rs0[tb0], (double)eb0,
+               (double)rs1[ta1], (double)ea1, (double)rs1[tb1], (double)eb1);
+        CHECK(fabsf(rs0[ta0] - ea0) <= 0.002f, "R0 slot 0 occluder A depth matches L0 oracle");
+        CHECK(fabsf(rs0[tb0] - eb0) <= 0.002f, "R0 slot 0 occluder B depth matches L0 oracle");
+        CHECK(fabsf(rs1[ta1] - ea1) <= 0.002f, "R0 slot 1 occluder A depth matches L1 oracle");
+        CHECK(fabsf(rs1[tb1] - eb1) <= 0.002f, "R0 slot 1 occluder B depth matches L1 oracle");
+        // Structural identity x4: each shadow center shares its occluder's light
+        // ray -> the same texel (exact rational displacement: L0 dz*(0.25,0.25),
+        // L1 dz*(1,0), dz = -3 from occluder z=-3 to receiver z=-6).
+        int sa0 = sh_texel_lv(rLn0, 512, 0.0f, -0.75f, -6.0f);    // occA's L0 shadow center
+        int sb0 = sh_texel_lv(rLn0, 512, 1.5f, -0.75f, -6.0f);    // occB's L0 shadow center
+        int sa1 = sh_texel_lv(rLn1, 512, -2.25f, 0.0f, -6.0f);    // occA's L1 shadow center
+        int sb1 = sh_texel_lv(rLn1, 512, -0.75f, 0.0f, -6.0f);    // occB's L1 shadow center
+        CHECK(sa0 == ta0, "R0 slot 0 occA shadow-center texel == occluder texel (structural identity)");
+        CHECK(sb0 == tb0, "R0 slot 0 occB shadow-center texel == occluder texel (structural identity)");
+        CHECK(sa1 == ta1, "R0 slot 1 occA shadow-center texel == occluder texel (structural identity)");
+        CHECK(sb1 == tb1, "R0 slot 1 occB shadow-center texel == occluder texel (structural identity)");
+        // Ordering: the recorded occluder depth sits strictly below the
+        // receiver's own depth at the shadow center (the shadow is real).
+        float ra0 = sh_expected_depth_v(rLn0, 0.0f, -0.75f, -6.0f, 8.0f, 40.0f);
+        float rb0 = sh_expected_depth_v(rLn0, 1.5f, -0.75f, -6.0f, 8.0f, 40.0f);
+        float ra1 = sh_expected_depth_v(rLn1, -2.25f, 0.0f, -6.0f, 8.0f, 40.0f);
+        float rb1 = sh_expected_depth_v(rLn1, -0.75f, 0.0f, -6.0f, 8.0f, 40.0f);
+        CHECK(rs0[sa0] < ra0, "R0 slot 0 occA shadow-center depth below receiver depth");
+        CHECK(rs0[sb0] < rb0, "R0 slot 0 occB shadow-center depth below receiver depth");
+        CHECK(rs1[sa1] < ra1, "R0 slot 1 occA shadow-center depth below receiver depth");
+        CHECK(rs1[sb1] < rb1, "R0 slot 1 occB shadow-center depth below receiver depth");
+        // The two maps genuinely differ (independent lights record different geometry).
+        int rdiff = 0;
+        for (int k = 0; k < 512 * 512; k++) { if (rs0[k] != rs1[k]) rdiff++; }
+        printf("[hdcheck] R0 maps differ in %d/262144 texels\n", rdiff);
+        CHECK(rdiff > 0, "R0 the two slot maps are genuinely different (independent lights)");
+        // Per-slot cleared-background texels (inside the volume, outside every
+        // silhouette under BOTH lights): exactly 1.0.
+        int bg0 = sh_texel_lv(rLn0, 512, 0.0f, 6.0f, -6.0f);
+        int bg1 = sh_texel_lv(rLn1, 512, 0.0f, 6.0f, -6.0f);
+        CHECK(rs0[bg0] == 1.0f, "R0 slot 0 background cleared 1.0");
+        CHECK(rs1[bg1] == 1.0f, "R0 slot 1 background cleared 1.0");
+    }
+    // R1 -------------------------------------------------------------------------
+    // Snapshot slot 0's map, then change slot 1's light AND volume: slot 0 must
+    // stay BYTE-IDENTICAL while slot 1's map clears to all-lit (per-slot
+    // invalidation). The bias setters (per slot) must clear NOTHING.
+    static float rs0b[512 * 512], rs1b[512 * 512];
+    CHECK(nh3d_shadow_readback_at_3d(rs0b, 512 * 512, 0) == 512 * 512, "R1 slot 0 snapshot count");
+    const float rL1b[3] = { 0.0f, 1.0f, 1.0f };   // a DIFFERENT slot-1 direction
+    CHECK(nh3d_shadow_set_light_at_3d(rL1b, 1) == 0, "R1 change slot 1 light rc");
+    CHECK(nh3d_shadow_set_volume_at_3d(6.0f, 8.0f, 40.0f, 1) == 0, "R1 change slot 1 volume rc");
+    CHECK(nh3d_shadow_readback_at_3d(rs0b, 512 * 512, 0) == 512 * 512, "R1 slot 0 post-change count");
+    {
+        int rd0 = 0;
+        for (int k = 0; k < 512 * 512; k++) { if (rs0[k] != rs0b[k]) rd0++; }
+        printf("[hdcheck] R1 slot 0 diff across slot 1 changes=%d\n", rd0);
+        CHECK(rd0 == 0, "R1 slot 0 map BYTE-IDENTICAL across slot 1 light+volume changes (per-slot independence)");
+    }
+    CHECK(nh3d_shadow_readback_at_3d(rs1b, 512 * 512, 1) == 512 * 512, "R1 slot 1 post-change count");
+    {
+        int rnon = 0;
+        for (int k = 0; k < 512 * 512; k++) { if (rs1b[k] != 1.0f) rnon++; }
+        CHECK(rnon == 0, "R1 slot 1 change cleared ITS map all-lit (per-slot invalidation policy)");
+        int rtex = 0;
+        for (int k = 0; k < 512 * 512; k++) { if (rs0b[k] < 1.0f) rtex++; }
+        CHECK(rtex > 0, "R1 slot 0 map retained its recorded content (not cleared by slot 1 changes)");
+    }
+    // Bias setters: consumption, not contents - NO clear on either map.
+    CHECK(nh3d_shadow_set_bias_at_3d(0.05f, 0) == 0, "R1 set slot 0 bias rc");
+    CHECK(nh3d_shadow_set_bias_at_3d(0.05f, 1) == 0, "R1 set slot 1 bias rc");
+    CHECK(nh3d_shadow_readback_at_3d(rs1b, 512 * 512, 1) == 512 * 512, "R1 slot 1 post-bias count");
+    {
+        int rdb = 0;
+        for (int k = 0; k < 512 * 512; k++) { if (rs0b[k] != rs0[k]) rdb++; }
+        CHECK(rdb == 0, "R1 bias setters left slot 0 map byte-identical (no invalidation)");
+        int rdb1 = 0;
+        for (int k = 0; k < 512 * 512; k++) { if (rs1b[k] != 1.0f) rdb1++; }
+        CHECK(rdb1 == 0, "R1 bias setters left slot 1 map all-lit (no invalidation)");
+    }
+    CHECK(nh3d_shadow_set_bias_at_3d(0.002f, 0) == 0, "R1 restore slot 0 bias rc");
+    CHECK(nh3d_shadow_set_bias_at_3d(0.002f, 1) == 0, "R1 restore slot 1 bias rc");
+    // Restore slot 1's light + volume to the R0 configuration (each set clears
+    // slot 1's map - R3 re-renders anyway).
+    CHECK(nh3d_shadow_set_light_at_3d(rL1, 1) == 0, "R1 restore slot 1 light rc");
+    CHECK(nh3d_shadow_set_volume_at_3d(8.0f, 8.0f, 40.0f, 1) == 0, "R1 restore slot 1 volume rc");
+    // R2 -------------------------------------------------------------------------
+    // Invalid-slot refusals across ALL NINE indexed entries (slot >= cap and
+    // negative), with element-wise no-mutation proofs of BOTH maps and the
+    // scene target (the refusals do no GPU work - not even a viz clear).
+    CHECK(nh_composite() == 0, "R2 pre-snapshot composite rc");
+    static uint8_t rsa[W * H * 4], rsb[W * H * 4];
+    CHECK(nh_copy_pixels(rsa, (size_t)n) == 0, "R2 pre-snapshot copy");
+    static float rs20[512 * 512], rs21[512 * 512];
+    CHECK(nh3d_shadow_readback_at_3d(rs20, 512 * 512, 0) == 512 * 512, "R2 slot 0 snapshot count");
+    CHECK(nh3d_shadow_readback_at_3d(rs21, 512 * 512, 1) == 512 * 512, "R2 slot 1 snapshot count");
+    CHECK(nh3d_shadow_set_light_at_3d(rL1, 2) == 1, "R2 slot 2 light refused");
+    CHECK(nh3d_shadow_set_light_at_3d(rL1, -1) == 1, "R2 slot -1 light refused");
+    CHECK(nh3d_shadow_set_volume_at_3d(8.0f, 8.0f, 40.0f, 2) == 1, "R2 slot 2 volume refused");
+    CHECK(nh3d_shadow_set_volume_at_3d(8.0f, 8.0f, 40.0f, -1) == 1, "R2 slot -1 volume refused");
+    CHECK(nh3d_shadow_set_bias_at_3d(0.002f, 2) == 1, "R2 slot 2 bias refused");
+    CHECK(nh3d_shadow_set_eye_dist_at_3d(24.0f, -1) == 1, "R2 slot -1 eye refused");
+    CHECK(nh3d_shadow_render_at_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, 1, 2) == 1, "R2 slot 2 render refused");
+    {
+        float rtmp[16];
+        CHECK(nh3d_shadow_readback_at_3d(rtmp, 16, 3) == 0, "R2 slot 3 readback refused (COUNT form 0)");
+        CHECK(nh3d_shadow_readback_at_3d(rtmp, 16, -1) == 0, "R2 slot -1 readback refused (COUNT form 0)");
+    }
+    {
+        float rprobes[3] = { 0.0f, -0.75f, -6.0f };
+        CHECK(nh3d_shadow_viz_at_3d(rprobes, 1, vp, 2) == 1, "R2 slot 2 viz refused");
+        CHECK(nh3d_shadow_viz_pcf_at_3d(rprobes, 1, vp, 1.0f, 2) == 1, "R2 slot 2 viz_pcf refused");
+    }
+    CHECK(nh3d_draw_mesh_list_at_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, vp, light, 1.0f, 1, 2) == 1, "R2 slot 2 draw refused");
+    CHECK(nh3d_draw_mesh_list_at_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, vp, light, 1.0f, 1, -1) == 1, "R2 slot -1 draw refused");
+    // Element-wise no-mutation: both maps + the scene target.
+    {
+        static float rs20b[512 * 512], rs21b[512 * 512];
+        CHECK(nh3d_shadow_readback_at_3d(rs20b, 512 * 512, 0) == 512 * 512, "R2 slot 0 post-refusal count");
+        CHECK(nh3d_shadow_readback_at_3d(rs21b, 512 * 512, 1) == 512 * 512, "R2 slot 1 post-refusal count");
+        int rd20 = 0, rd21 = 0;
+        for (int k = 0; k < 512 * 512; k++) {
+            if (rs20[k] != rs20b[k]) rd20++;
+            if (rs21[k] != rs21b[k]) rd21++;
+        }
+        printf("[hdcheck] R2 refusals: slot0 diff=%d slot1 diff=%d\n", rd20, rd21);
+        CHECK(rd20 == 0, "R2 refusals left slot 0 map byte-identical (no mutation, no clear)");
+        CHECK(rd21 == 0, "R2 refusals left slot 1 map byte-identical (no mutation, no clear)");
+    }
+    CHECK(nh_composite() == 0, "R2 post-refusal composite rc");
+    CHECK(nh_copy_pixels(rsb, (size_t)n) == 0, "R2 post-refusal copy");
+    {
+        int rds = 0;
+        for (size_t k = 0; k < (size_t)W * H * 4; k++) { if (rsa[k] != rsb[k]) rds++; }
+        CHECK(rds == 0, "R2 refusals left the scene target byte-identical");
+    }
+    // R3 -------------------------------------------------------------------------
+    // Fresh 512 renders of both maps (the round-trip baseline), then make ALL
+    // slot-1 lanes live (binary/PCF/PBR draw bind groups + both viz bind
+    // groups), resize with everything live, and witness the rebuild per slot.
+    CHECK(nh3d_shadow_render_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, 1) == 0, "R3 slot 0 fresh render rc");
+    CHECK(nh3d_shadow_render_at_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, 1, 1) == 0, "R3 slot 1 fresh render rc");
+    static float rs0c[512 * 512], rs1c[512 * 512];
+    CHECK(nh3d_shadow_readback_at_3d(rs0c, 512 * 512, 0) == 512 * 512, "R3 slot 0 baseline count");
+    CHECK(nh3d_shadow_readback_at_3d(rs1c, 512 * 512, 1) == 512 * 512, "R3 slot 1 baseline count");
+    // Make slot 1's lanes live (each first use creates its dedicated bind group).
+    // Screen positions for the R4/R3 witness pixels (the SAME math the C core's
+    // viz entries use for quad placement).
+    int sxa, sya, sxb, syb, sxc, syc;
+    CHECK(screen_pixel(vp, 0.0f, -0.75f, -6.0f, &sxa, &sya) == 1, "R3 occA L0-shadow pixel on screen");
+    CHECK(screen_pixel(vp, -2.25f, 0.0f, -6.0f, &sxb, &syb) == 1, "R3 occA L1-shadow pixel on screen");
+    CHECK(screen_pixel(vp, -0.75f, 0.0f, -6.0f, &sxc, &syc) == 1, "R3 occB L1-shadow pixel on screen");
+    // Binary variant: slot 1 draw (creates g_3d_bg1); the occA L1-shadow pixel
+    // reads black through the freshly created group.
+    CHECK(nh3d_draw_mesh_list_at_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, vp, light, 1.0f, 1, 1) == 0, "R3 slot 1 binary draw rc (creates bg1)");
+    CHECK(nh_composite() == 0, "R3 binary draw composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "R3 binary draw copy rc");
+    CHECK(PXC(sxb, syb, 0) == 0 && PXC(sxb, syb, 1) == 0 && PXC(sxb, syb, 2) == 0, "R3 slot 1 binary draw: occA L1-shadow pixel black (new bg1)");
+    // PCF variant: knob ON + slot 1 draw (creates g_3d_pcfbg1); deep extreme
+    // converges to black.
+    CHECK(nh3d_shadow_set_pcf_3d(1, 1.0f) == 0, "R3 pcf on rc");
+    CHECK(nh3d_draw_mesh_list_at_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, vp, light, 1.0f, 1, 1) == 0, "R3 slot 1 pcf draw rc (creates pcfbg1)");
+    CHECK(nh_composite() == 0, "R3 pcf draw composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "R3 pcf draw copy rc");
+    CHECK(PXC(sxb, syb, 0) == 0, "R3 slot 1 PCF draw: deep extreme black (new pcfbg1)");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "R3 pcf off rc");
+    // PBR variant: knob ON + material + slot 1 draw (creates g_3d_pbgb1); the
+    // shadowed pixel is EXACTLY zero (the shadow factor multiplies everything).
+    CHECK(nh3d_set_material_pbr_3d(1) == 0, "R3 pbr on rc");
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 0.5f, 0.5f) == 0, "R3 material rc");
+    CHECK(nh3d_draw_mesh_list_at_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, vp, light, 0.25f, 1, 1) == 0, "R3 slot 1 pbr draw rc (creates pbgb1)");
+    CHECK(nh_composite() == 0, "R3 pbr draw composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "R3 pbr draw copy rc");
+    CHECK(PXC(sxb, syb, 0) == 0 && PXC(sxb, syb, 1) == 0 && PXC(sxb, syb, 2) == 0, "R3 slot 1 PBR draw: shadowed pixel exactly zero (new pbgb1)");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "R3 pbr off rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "R3 material restore rc");
+    // Viz lanes: slot 1 binary + PCF viz (create g_3d_svbg1 / g_3d_svpbg1); the
+    // occA L1-shadow probe reads 0 through each.
+    {
+        float rprobes[3] = { -2.25f, 0.0f, -6.0f };
+        CHECK(nh3d_shadow_viz_at_3d(rprobes, 1, vp, 1) == 0, "R3 slot 1 viz rc (creates svbg1)");
+        CHECK(nh_composite() == 0, "R3 viz composite rc");
+        CHECK(nh_copy_pixels(px, (size_t)n) == 0, "R3 viz copy rc");
+        CHECK(PXC(sxb, syb, 2) == 0, "R3 slot 1 viz: shadow probe reads 0 (new svbg1)");
+        CHECK(nh3d_shadow_viz_pcf_at_3d(rprobes, 1, vp, 1.0f, 1) == 0, "R3 slot 1 viz_pcf rc (creates svpbg1)");
+        CHECK(nh_composite() == 0, "R3 viz_pcf composite rc");
+        CHECK(nh_copy_pixels(px, (size_t)n) == 0, "R3 viz_pcf copy rc");
+        CHECK(PXC(sxb, syb, 2) == 0, "R3 slot 1 viz_pcf: deep extreme reads 0 (new svpbg1)");
+    }
+    // THE RESIZE with every lane live: both textures recreate, all capturing
+    // bind groups rebuild with the new views (the ten-site list), both staging
+    // lanes reset, both targets clear all-lit.
+    CHECK(nh3d_shadow_set_resolution_3d(256) == 0, "R3 resize 256 rc (all lanes live, both slots)");
+    static float rs0d[256 * 256], rs1d[256 * 256];
+    CHECK(nh3d_shadow_readback_at_3d(rs0d, 256 * 256, 0) == 256 * 256, "R3 slot 0 post-resize count 256^2 (staging reset)");
+    CHECK(nh3d_shadow_readback_at_3d(rs1d, 256 * 256, 1) == 256 * 256, "R3 slot 1 post-resize count 256^2 (staging reset)");
+    {
+        int rn0 = 0, rn1 = 0;
+        for (int k = 0; k < 256 * 256; k++) {
+            if (rs0d[k] != 1.0f) rn0++;
+            if (rs1d[k] != 1.0f) rn1++;
+        }
+        CHECK(rn0 == 0, "R3 resize cleared slot 0 map all-lit (invalidation policy)");
+        CHECK(rn1 == 0, "R3 resize cleared slot 1 map all-lit (invalidation policy)");
+    }
+    // Re-render both at 256; per-slot oracle ordering at 256 (the resolution-
+    // parameterized light texel oracle).
+    CHECK(nh3d_shadow_render_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, 1) == 0, "R3 slot 0 render@256 rc");
+    CHECK(nh3d_shadow_render_at_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, 1, 1) == 0, "R3 slot 1 render@256 rc");
+    CHECK(nh3d_shadow_readback_at_3d(rs0d, 256 * 256, 0) == 256 * 256, "R3 slot 0 render@256 count");
+    CHECK(nh3d_shadow_readback_at_3d(rs1d, 256 * 256, 1) == 256 * 256, "R3 slot 1 render@256 count");
+    {
+        const float rLn0[3] = { 0.25f / sqrtf(1.125f), 0.25f / sqrtf(1.125f), 1.0f / sqrtf(1.125f) };
+        const float rLn1[3] = { 1.0f / sqrtf(2.0f), 0.0f, 1.0f / sqrtf(2.0f) };
+        int ta0 = sh_texel_lv(rLn0, 256, 0.75f, 0.0f, -3.0f);
+        int ta1 = sh_texel_lv(rLn1, 256, 0.75f, 0.0f, -3.0f);
+        int sa0 = sh_texel_lv(rLn0, 256, 0.0f, -0.75f, -6.0f);
+        int sa1 = sh_texel_lv(rLn1, 256, -2.25f, 0.0f, -6.0f);
+        float ea0 = sh_expected_depth_v(rLn0, 0.75f, 0.0f, -3.0f, 8.0f, 40.0f);
+        float ea1 = sh_expected_depth_v(rLn1, 0.75f, 0.0f, -3.0f, 8.0f, 40.0f);
+        float ra0 = sh_expected_depth_v(rLn0, 0.0f, -0.75f, -6.0f, 8.0f, 40.0f);
+        float ra1 = sh_expected_depth_v(rLn1, -2.25f, 0.0f, -6.0f, 8.0f, 40.0f);
+        printf("[hdcheck] R3 @256 slot0 occA=%.6f want=%.6f | slot1 occA=%.6f want=%.6f\n",
+               (double)rs0d[ta0], (double)ea0, (double)rs1d[ta1], (double)ea1);
+        CHECK(fabsf(rs0d[ta0] - ea0) <= 0.002f, "R3 slot 0 oracle at 256 (rebuilt texture)");
+        CHECK(fabsf(rs1d[ta1] - ea1) <= 0.002f, "R3 slot 1 oracle at 256 (rebuilt texture)");
+        CHECK(sa0 == ta0, "R3 slot 0 structural identity at 256");
+        CHECK(sa1 == ta1, "R3 slot 1 structural identity at 256");
+        CHECK(rs0d[sa0] < ra0, "R3 slot 0 ordering at 256");
+        CHECK(rs1d[sa1] < ra1, "R3 slot 1 ordering at 256");
+    }
+    // Per-slot draw witnesses at 256 THROUGH THE REBUILT GROUPS (the Q7-style
+    // resize-while-live witness, per slot): slot 0 binary (rebuilt g_3d_bg) and
+    // slot 1 binary (rebuilt g_3d_bg1) each read their own shadow pixel black.
+    CHECK(nh3d_draw_mesh_list_at_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, vp, light, 1.0f, 1, 0) == 0, "R3 slot 0 draw@256 rc");
+    CHECK(nh_composite() == 0, "R3 slot 0 draw@256 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "R3 slot 0 draw@256 copy rc");
+    CHECK(PXC(sxa, sya, 0) == 0 && PXC(sxa, sya, 1) == 0 && PXC(sxa, sya, 2) == 0, "R3 slot 0 draw@256: occA L0-shadow pixel black (rebuilt g_3d_bg)");
+    CHECK(nh3d_draw_mesh_list_at_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, vp, light, 1.0f, 1, 1) == 0, "R3 slot 1 draw@256 rc");
+    CHECK(nh_composite() == 0, "R3 slot 1 draw@256 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "R3 slot 1 draw@256 copy rc");
+    CHECK(PXC(sxb, syb, 0) == 0 && PXC(sxb, syb, 1) == 0 && PXC(sxb, syb, 2) == 0, "R3 slot 1 draw@256: occA L1-shadow pixel black (rebuilt g_3d_bg1)");
+    // Restore 512 + re-render both: BYTE-IDENTICAL to the pre-resize snapshots
+    // (the round-trip fidelity witness, per slot - the P8 precedent extended).
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "R3 restore 512 rc");
+    CHECK(nh3d_shadow_render_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, 1) == 0, "R3 slot 0 restore render rc");
+    CHECK(nh3d_shadow_render_at_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, 1, 1) == 0, "R3 slot 1 restore render rc");
+    {
+        static float rs0e[512 * 512], rs1e[512 * 512];
+        CHECK(nh3d_shadow_readback_at_3d(rs0e, 512 * 512, 0) == 512 * 512, "R3 slot 0 restore count");
+        CHECK(nh3d_shadow_readback_at_3d(rs1e, 512 * 512, 1) == 512 * 512, "R3 slot 1 restore count");
+        int rd0 = 0, rd1 = 0;
+        for (int k = 0; k < 512 * 512; k++) {
+            if (rs0c[k] != rs0e[k]) rd0++;
+            if (rs1c[k] != rs1e[k]) rd1++;
+        }
+        printf("[hdcheck] R3 round-trip diff: slot0=%d slot1=%d (of 262144)\n", rd0, rd1);
+        CHECK(rd0 == 0, "R3 slot 0 restore-to-512 re-render BYTE-IDENTICAL (round-trip fidelity)");
+        CHECK(rd1 == 0, "R3 slot 1 restore-to-512 re-render BYTE-IDENTICAL (round-trip fidelity)");
+    }
+    // R4 -------------------------------------------------------------------------
+    // CONSUMPTION MODEL (per-draw light index): the SAME scene drawn twice
+    // differing ONLY in light_slot. Three receiver pixels, each provably
+    // modulated by its OWN slot's map (the exact rational-displacement
+    // predictions): (0,-0.75,-6) = occA's L0 shadow center; (-2.25,0,-6) =
+    // occA's L1 shadow center; (-0.75,0,-6) = occB's L1 shadow center. Under
+    // slot 0: the first reads black, the other two read the blue tile (lit -
+    // outside every L0 shadow region). Under slot 1: the inversion.
+    CHECK(nh3d_draw_mesh_list_at_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, vp, light, 1.0f, 1, 0) == 0, "R4 slot 0 draw rc");
+    CHECK(nh_composite() == 0, "R4 slot 0 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "R4 slot 0 copy rc");
+    printf("[hdcheck] R4 slot0: (%d,%d)=%u,%u,%u (%d,%d)=%u,%u,%u (%d,%d)=%u,%u,%u\n",
+           sxa, sya, (unsigned)PXC(sxa, sya, 0), (unsigned)PXC(sxa, sya, 1), (unsigned)PXC(sxa, sya, 2),
+           sxb, syb, (unsigned)PXC(sxb, syb, 0), (unsigned)PXC(sxb, syb, 1), (unsigned)PXC(sxb, syb, 2),
+           sxc, syc, (unsigned)PXC(sxc, syc, 0), (unsigned)PXC(sxc, syc, 1), (unsigned)PXC(sxc, syc, 2));
+    CHECK(PXC(sxa, sya, 0) == 0 && PXC(sxa, sya, 1) == 0 && PXC(sxa, sya, 2) == 0, "R4 slot 0: occA L0-shadow pixel black");
+    CHECK(PXC(sxb, syb, 0) == 255 && PXC(sxb, syb, 1) == 0 && PXC(sxb, syb, 2) == 0, "R4 slot 0: occA L1-shadow pixel lit (blue tile)");
+    CHECK(PXC(sxc, syc, 0) == 255 && PXC(sxc, syc, 1) == 0 && PXC(sxc, syc, 2) == 0, "R4 slot 0: occB L1-shadow pixel lit (blue tile)");
+    CHECK(nh3d_draw_mesh_list_at_3d(rverts, 24, ridx, 18, rvoff, rvn, rioff, rin, 3, vp, light, 1.0f, 1, 1) == 0, "R4 slot 1 draw rc");
+    CHECK(nh_composite() == 0, "R4 slot 1 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "R4 slot 1 copy rc");
+    printf("[hdcheck] R4 slot1: (%d,%d)=%u,%u,%u (%d,%d)=%u,%u,%u (%d,%d)=%u,%u,%u\n",
+           sxa, sya, (unsigned)PXC(sxa, sya, 0), (unsigned)PXC(sxa, sya, 1), (unsigned)PXC(sxa, sya, 2),
+           sxb, syb, (unsigned)PXC(sxb, syb, 0), (unsigned)PXC(sxb, syb, 1), (unsigned)PXC(sxb, syb, 2),
+           sxc, syc, (unsigned)PXC(sxc, syc, 0), (unsigned)PXC(sxc, syc, 1), (unsigned)PXC(sxc, syc, 2));
+    CHECK(PXC(sxa, sya, 0) == 255 && PXC(sxa, sya, 1) == 0 && PXC(sxa, sya, 2) == 0, "R4 slot 1: occA L0-shadow pixel lit (blue tile)");
+    CHECK(PXC(sxb, syb, 0) == 0 && PXC(sxb, syb, 1) == 0 && PXC(sxb, syb, 2) == 0, "R4 slot 1: occA L1-shadow pixel black");
+    CHECK(PXC(sxc, syc, 0) == 0 && PXC(sxc, syc, 1) == 0 && PXC(sxc, syc, 2) == 0, "R4 slot 1: occB L1-shadow pixel black");
+    // R5. restore hygiene: slot 0 light + bias back to the defaults. ----------
+    CHECK(nh3d_shadow_set_light_3d(rL0) == 0, "R5 restore slot 0 light rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "R5 restore bias rc");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
@@ -4761,6 +5312,156 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
         return 1u8
     }
     dbg("[hdcheck-blood] r107 cross-lane PBR parity green (engine-own pbr_shade oracle, informative=${r7inform}/3)")
+    // ---- Round 108 MULTI-LIGHT SHADOW SLOTS (runs LAST - neutrality) --------
+    // The slot-1 witness through the hd_ wrapper chain: configure slot 1's
+    // light (the K-section rational tilt L1 = normalize(1,0,1)), render the
+    // SAME cube scene into slot 1's map, read it back with the L1-parameterized
+    // oracle (the K-section basis pattern above), prove per-slot independence
+    // (changing slot 0 leaves slot 1's recorded content untouched), refuse
+    // invalid slots closed, and witness the shared-resolution rebuild count per
+    // slot. CAP-BIT DECISION: no new capability bit (slot 1 adds no resource/
+    // usage/pipeline SHAPE) - hd_shadow_available gates every entry here.
+    let mlL1 = niubee.runtime.v3_norm(niubee.runtime.v3(1.0f32, 0.0f32, 1.0f32))
+    let mld = Vec.new<f32>()
+    mld.push(mlL1.x)
+    mld.push(mlL1.y)
+    mld.push(mlL1.z)
+    if !niubee.host.hd_shadow_set_light_at(mld.view_of(), 1) {
+        dbg("hdcheck: r108 set slot 1 light refused")
+        return 1u8
+    }
+    // Invalid-slot refusals (local gate; the C-side authoritative check mirrors).
+    if niubee.host.hd_shadow_set_light_at(mld.view_of(), 2) {
+        dbg("hdcheck: r108 slot 2 light expected refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_set_light_at(mld.view_of(), -1) {
+        dbg("hdcheck: r108 slot -1 light expected refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_render_at(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, 1, 2) {
+        dbg("hdcheck: r108 slot 2 render expected refused")
+        return 1u8
+    }
+    // Render the scene into slot 1's map (lazy creation within the entry).
+    if !niubee.host.hd_shadow_render_at(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, 1, 1) {
+        dbg("hdcheck: r108 slot 1 shadow render refused")
+        return 1u8
+    }
+    let sdb = Vec.filled<f32>(sres2, 0.0f32)
+    let nsdb = niubee.host.hd_shadow_readback_at(mut sdb, sres2, 1)
+    if nsdb != sres2.to_i32() {
+        dbg("hdcheck: r108 slot 1 readback broken nsdb=${nsdb}")
+        return 1u8
+    }
+    // L1 oracle (the K-section basis pattern). SURFACE-POINT DISCIPLINE (the
+    // first run caught the naive version): the occ cube is VOLUMETRIC - the
+    // depth buffer records the NEAREST surface along each light ray, so the
+    // oracle probe must sit ON the light-facing surface, not at the cube
+    // center (the center's ray exits through the +x/+z EDGE at (1.6,1.3,-2.7),
+    // depth ~0.5243 - the first run measured exactly that against a center
+    // oracle of 0.5376 and failed, correctly). The probe here is the +z-face
+    // point (1.3,1.3,-2.7) (on the cube's z=-2.7 face, front-facing under L1:
+    // dot((0,0,1), L1) > 0), and the shadow center is the far cube's front-face
+    // point (0.5,1.3,-3.5) sharing the SAME light ray (the ray from (0.5,1.3,
+    // -3.5) toward L1 crosses z=-2.7 at x=1.3 - the probe point - EXACT by
+    // design); structural identity + ordering + bounds + recorded-texel
+    // non-triviality follow.
+    let mse = niubee.runtime.v3_scale(mlL1, 24.0f32)
+    let msf = niubee.runtime.v3_scale(mlL1, -1.0f32)
+    let mss = niubee.runtime.v3_norm(niubee.runtime.v3_cross(msf, niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32)))
+    let msu = niubee.runtime.v3_cross(mss, msf)
+    let mt_occ = sh_texel(mlL1, mse, mss, msu, niubee.runtime.v3(1.3f32, 1.3f32, -2.7f32))
+    let mt_shc = sh_texel(mlL1, mse, mss, msu, niubee.runtime.v3(0.5f32, 1.3f32, -3.5f32))
+    let me_occ = sh_depth(mlL1, niubee.runtime.v3(1.3f32, 1.3f32, -2.7f32))
+    let me_recv = sh_depth(mlL1, niubee.runtime.v3(0.5f32, 1.3f32, -3.5f32))
+    let mr_occ = sdb[mt_occ]
+    let mr_shc = sdb[mt_shc]
+    dbg("[hdcheck-blood] r108 slot1 occ=${mr_occ} want=${me_occ} recv=${mr_shc} want_recv_own=${me_recv}")
+    if mt_shc != mt_occ {
+        dbg("hdcheck: r108 texel identity broken t_shc=${mt_shc} t_occ=${mt_occ}")
+        return 1u8
+    }
+    let docc = if mr_occ > me_occ { mr_occ - me_occ } else { me_occ - mr_occ }
+    if docc > 0.002f32 {
+        dbg("hdcheck: r108 occluder depth off oracle r=${mr_occ} want=${me_occ}")
+        return 1u8
+    }
+    if mr_shc >= me_recv {
+        dbg("hdcheck: r108 shadow ordering broken r_shc=${mr_shc} recv_own=${me_recv}")
+        return 1u8
+    }
+    if mr_shc <= 0.0f32 || mr_shc >= 1.0f32 {
+        dbg("hdcheck: r108 shadow bounds broken r_shc=${mr_shc}")
+        return 1u8
+    }
+    let rtex = 0u64
+    let ri = 0u64
+    while ri < sres2 {
+        if sdb[ri] < 1.0f32 { rtex = rtex + 1u64 }
+        ri = ri + 1u64
+    }
+    if rtex == 0u64 {
+        dbg("hdcheck: r108 slot 1 map trivial (no recorded texels)")
+        return 1u8
+    }
+    // PER-SLOT INDEPENDENCE: changing slot 0's light clears slot 0's map but
+    // must leave slot 1's recorded content untouched (counter witness; the C
+    // harness proves the element-wise direction).
+    let mld0 = Vec.new<f32>()
+    mld0.push(0.25f32)
+    mld0.push(0.25f32)
+    mld0.push(1.0f32)
+    if !niubee.host.hd_shadow_set_light_at(mld0.view_of(), 0) {
+        dbg("hdcheck: r108 slot 0 light restore refused")
+        return 1u8
+    }
+    let sdc = Vec.filled<f32>(sres2, 0.0f32)
+    let nsdc = niubee.host.hd_shadow_readback_at(mut sdc, sres2, 1)
+    if nsdc != sres2.to_i32() {
+        dbg("hdcheck: r108 slot 1 post-independence readback broken nsdc=${nsdc}")
+        return 1u8
+    }
+    let rtexc = 0u64
+    let rc = 0u64
+    while rc < sres2 {
+        if sdc[rc] < 1.0f32 { rtexc = rtexc + 1u64 }
+        rc = rc + 1u64
+    }
+    if rtexc == 0u64 {
+        dbg("hdcheck: r108 slot 0 change wiped slot 1 content (independence broken)")
+        return 1u8
+    }
+    dbg("[hdcheck-blood] r108 per-slot independence ok (slot1 texels ${rtex}->${rtexc} across a slot 0 light change)")
+    // Invalid-slot readback refusal (COUNT form: 0 = closed).
+    let sdr2 = Vec.filled<f32>(16, 0.0f32)
+    let nsdr2 = niubee.host.hd_shadow_readback_at(mut sdr2, 16, 2)
+    if nsdr2 != 0 {
+        dbg("hdcheck: r108 slot 2 readback expected refused nsdr2=${nsdr2}")
+        return 1u8
+    }
+    // SHARED-RESOLUTION REBUILD through the wrapper: both slots' staging lanes
+    // reset; slot 1's readback count witnesses the new extent; restore 512.
+    if !niubee.host.hd_shadow_set_resolution(256) {
+        dbg("hdcheck: r108 set_resolution 256 refused")
+        return 1u8
+    }
+    let sres256b = 256u64 * 256u64
+    let nsd256 = niubee.host.hd_shadow_readback_at(mut sdb, sres256b, 1)
+    if nsd256 != sres256b.to_i32() {
+        dbg("hdcheck: r108 slot 1 readback@256 broken nsd256=${nsd256}")
+        return 1u8
+    }
+    if !niubee.host.hd_shadow_set_resolution(512) {
+        dbg("hdcheck: r108 restore resolution 512 refused")
+        return 1u8
+    }
+    let nsd512 = niubee.host.hd_shadow_readback_at(mut sdb, sres2, 1)
+    if nsd512 != sres2.to_i32() {
+        dbg("hdcheck: r108 slot 1 readback@512 restore broken nsd512=${nsd512}")
+        return 1u8
+    }
+    dbg("[hdcheck-blood] r108 multi-light slots green (slot1 oracle + independence + refusals + rebuild counts)")
     dbg("[hdcheck-blood] checks green caps red=${red_n} blue=${blue_n}")
     return 0u8
 }

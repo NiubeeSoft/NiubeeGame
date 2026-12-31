@@ -536,6 +536,180 @@ int nh3d_shadow_set_eye_dist(const Nh3dHost *h, float dist);
 /// main assumption matches the rest of the module.
 int nh3d_shadow_set_resolution(const Nh3dHost *h, int res);
 
+// ---- Multi-light shadow slots (post-round-108 follow-up) ---------------------
+// The shadow channel generalizes from its singleton state model to PER-LIGHT
+// SLOTS: multiple independent shadow-casting directional lights can coexist,
+// each with its own direction / ortho volume / eye distance / comparison bias
+// and its own shadow texture + view. The setter-composition pattern of the
+// R101-R105 knob family generalizes directly - this is a FEATURE (per-light
+// state + resource sets), not a knob gap.
+//
+// SLOT MODEL (documented decisions):
+//   - NH3D_MAX_SHADOW_LIGHTS = 2 slots. Slot 0 IS the former singleton state
+//     (every un-indexed entry operates on slot 0 -> ALL existing consumers are
+//     byte-neutral by construction). Slot 1's resources are LAZY and ISOLATED
+//     (the R98/R103 precedent): created on first indexed use, failing closed
+//     WITHIN the indexed entry; consumers that never touch slot 1 pay zero
+//     memory and zero risk. Each slot carries direction / half / near / far /
+//     eye / bias as per-slot state; the RESOLUTION stays SHARED (a per-slot
+//     resolution would double the R105 resize lifecycle again - per-texel PCF
+//     already flows through the PCFP uniform, so per-slot texel sizes are a
+//     uniform-side change, but per-slot texture EXTENTS mean per-slot staging
+//     sizing + per-slot rebuild lists + per-slot readback totals; documented
+//     follow-up, not shipped here).
+//   - CAP-BIT DECISION (round-101..104 precedent): NO new capability bit.
+//     Slot 1 adds no new resource/usage/pipeline SHAPE - its texture carries
+//     the SAME format+usage triple as slot 0's (verified on real Metal), its
+//     render pass reuses the SAME fragment-less pipeline and comparison
+//     sampler, and its bind groups use the SAME layouts. A device accepting
+//     slot 0 accepts slot 1; a device rejecting slot 1's resources fails the
+//     INDEXED entries closed (rc 1) and never touches the pre-existing lanes
+//     - the same isolation round 98's sampling pipeline has. Cap bit3 keeps
+//     meaning exactly what it meant in round 100 ("the shadow-map lane is
+//     live" = the slot-0 core); slot-1 liveness is caller-driven STATE, not a
+//     device capability (an eager bit would either force slot-1 creation for
+//     every consumer or make the bit's meaning time-dependent).
+//   - DRAW CONSUMPTION MODEL (documented choice among the three candidates):
+//     PER-DRAW LIGHT INDEX via additive sibling entries - nh3d_draw_mesh_list_at
+//     takes a `light_slot` parameter selecting WHICH slot's shadow map the draw
+//     samples (the shader is UNCHANGED: the selected slot's view is bound in
+//     the draw's bind group and its light view-proj rides the VP uniform).
+//     Chosen over (b) factor composition (min/multiply: needs a new WGSL
+//     variant + two-texture bind groups + a composition rule to justify, and
+//     neutrality would depend on slot 1 always existing all-lit) and (c)
+//     pipeline variants per light count (more pipelines for no gain). The
+//     "additive defaulted field" is expressed as a SIBLING ENTRY rather than a
+//     signature change (the house additive-only discipline: existing symbols
+//     and signatures stay untouched; nh3d_draw_mesh_list delegates to
+//     nh3d_draw_mesh_list_at(..., 0)). Per-draw selection also keeps the
+//     shading-light/slot pairing a CALLER contract (pass the matching `light`
+//     direction for consistent shading+shadows, exactly as the unification
+//     follow-up documents for slot 0).
+//   - INVALIDATION POLICY PER SLOT: a successful indexed setter clears THAT
+//     slot's target to all-lit when ITS resources are live (mirroring the
+//     singleton policy exactly); refusals mutate NOTHING and touch no GPU
+//     resource of any slot. Changing slot 1's state leaves slot 0's map bytes
+//     untouched (verified element-wise in scripts/host-depth-check.sh).
+//   - RESIZE: nh3d_shadow_set_resolution recreates BOTH slots' textures (when
+//     live) and rebuilds EVERY capturing bind group of BOTH slots with the new
+//     views passed explicitly (the R105 stale-handle discipline, extended from
+//     five to ten capture sites - the exhaustive list lives in the section's
+//     implementation notes); rollback remains complete (any failure leaves the
+//     old state of BOTH slots untouched).
+//   - CASCADE STRETCH (one light, multiple depth ranges): NOT SHIPPED -
+//     documented follow-up. True cascades need PER-FRAGMENT range selection
+//     (sample several maps, pick by the fragment's view distance), i.e. a
+//     multi-texture fragment stage = new WGSL + new bind-group shapes (the
+//     abort-trap pre-verification burden of a new shader lane). The shipped
+//     model DOES support manual per-draw range selection cheaply: configure
+//     several slots with the SAME direction but different volumes and pick the
+//     slot per draw by camera distance - coarse but exact, and it composes
+//     with the per-draw consumption model above without new resources.
+//   - NEUTRALITY IS ABSOLUTE: default state (slot 1 unused/off) reproduces the
+//     pre-change behavior byte-for-byte - every un-indexed entry delegates to
+//     slot 0, slot-0 state initializes to the former singleton values, and the
+//     slot-1 lanes are never created unless an indexed entry asks for them.
+#define NH3D_MAX_SHADOW_LIGHTS 2   // shadow light slots (slot 0 = the former singleton)
+
+/// Post-round-108: configure the SHADOW LIGHT direction of ONE slot (module
+/// state; see the section note). Identical contract to nh3d_shadow_set_light
+/// EXCEPT the slot parameter: `slot` must be within [0, NH3D_MAX_SHADOW_LIGHTS)
+/// - an out-of-range slot is REFUSED CLOSED (rc 1) with NO state mutation and
+/// NO GPU work of any slot (fail-closed, the house convention). On success the
+/// named slot's target clears to all-lit when ITS resources are live (per-slot
+/// invalidation policy); other slots' maps are untouched. nh3d_shadow_set_light
+/// remains = this entry with slot 0 (byte-neutral for existing consumers).
+/// Returns 0 on success, 1 on refusal (or post-update clear failure - the new
+/// direction stays configured then). Single-threaded-main assumption matches
+/// the rest of the module.
+int nh3d_shadow_set_light_at(const Nh3dHost *h, const float *dir, int slot);
+
+/// Post-round-108: configure the ORTHOGRAPHIC light volume of ONE slot.
+/// Identical contract to nh3d_shadow_set_volume EXCEPT the slot parameter
+/// (out-of-range slot refused closed, rc 1, no mutation). Per-slot invalidation:
+/// only the named slot's target clears on success. nh3d_shadow_set_volume
+/// remains = this entry with slot 0. Returns 0 on success, 1 on refusal.
+int nh3d_shadow_set_volume_at(const Nh3dHost *h, float half_extent,
+                              float z_near, float z_far, int slot);
+
+/// Post-round-108: configure the SHADOW COMPARISON BIAS of ONE slot. Identical
+/// contract to nh3d_shadow_set_bias EXCEPT the slot parameter (out-of-range
+/// slot refused closed, rc 1, no mutation). NO invalidation clear (consumption,
+/// not contents - the R103/R104 rationale, per slot). nh3d_shadow_set_bias
+/// remains = this entry with slot 0. Returns 0 on success, 1 on refusal.
+int nh3d_shadow_set_bias_at(const Nh3dHost *h, float bias, int slot);
+
+/// Post-round-108: configure the SHADOW LIGHT EYE DISTANCE of ONE slot.
+/// Identical contract to nh3d_shadow_set_eye_dist EXCEPT the slot parameter
+/// (out-of-range slot refused closed, rc 1, no mutation). The origin-survives-
+/// clip check validates against the NAMED slot's CURRENT near/far (per-slot
+/// joint validity). Per-slot invalidation: only the named slot's target clears
+/// on success. nh3d_shadow_set_eye_dist remains = this entry with slot 0.
+/// Returns 0 on success, 1 on refusal.
+int nh3d_shadow_set_eye_dist_at(const Nh3dHost *h, float dist, int slot);
+
+/// Post-round-108: render the mesh-list streams into ONE slot's shadow target
+/// from THAT slot's light POV. Identical contract to nh3d_shadow_render EXCEPT
+/// the slot parameter (out-of-range slot refused closed, rc 1, frame untouched;
+/// slot 1's resources are created lazily here on first use, failing closed
+/// within this entry). The light view-proj comes from the NAMED slot's state
+/// (nh3d_shadow_viewproj_at); the per-mesh sub-range copies land in the SAME
+/// core vertex/index buffers (queue-ordered reuse, documented there).
+/// nh3d_shadow_render remains = this entry with slot 0. Returns 0 when all
+/// meshes rendered, 1 on first failure or unready host.
+int nh3d_shadow_render_at(const Nh3dHost *h, const float *verts, uint64_t nv,
+                          const uint16_t *idx, uint64_t ni,
+                          const uint64_t *vert_off, const uint64_t *vert_n,
+                          const uint64_t *idx_off, const uint64_t *idx_n,
+                          uint64_t nmesh, int clear_first, int slot);
+
+/// Post-round-108: copy ONE slot's shadow texture into ITS OWN lazily created
+/// staging buffer. Identical contract to nh3d_shadow_readback EXCEPT the slot
+/// parameter (out-of-range slot refused closed, rc 0 - the readback form's
+/// failure code; no mutation). Each slot's staging buffer is DEDICATED (the
+/// R103 cross-lane-reuse lesson) and sized from the SHARED resolution; the
+/// resize path resets BOTH lanes. nh3d_shadow_readback remains = this entry
+/// with slot 0. Returns the sample count (>0) or 0 (refusal/failure).
+int nh3d_shadow_readback_at(const Nh3dHost *h, float *out, uint64_t max_samples,
+                            int slot);
+
+/// Post-round-108: comparison-sampling visualization of ONE slot's shadow map.
+/// Identical contract to nh3d_shadow_viz EXCEPT the slot parameter (out-of-range
+/// slot refused closed, rc 1, scene target untouched): probe transforms use the
+/// NAMED slot's view-proj, the comparison reference uses the NAMED slot's bias,
+/// and the pass draws through a DEDICATED per-slot bind group capturing the
+/// NAMED slot's view (lazily created on first indexed use). nh3d_shadow_viz
+/// remains = this entry with slot 0. Returns 0 on success, 1 on failure.
+int nh3d_shadow_viz_at(const Nh3dHost *h, const float *probes, uint64_t nprobes,
+                       const float *view_proj, int slot);
+
+/// Post-round-108: PCF visualization of ONE slot's shadow map. Identical
+/// contract to nh3d_shadow_viz_pcf EXCEPT the slot parameter (out-of-range slot
+/// refused closed, rc 1, scene target untouched; per-slot dedicated bind group,
+/// lazy). nh3d_shadow_viz_pcf remains = this entry with slot 0. Returns 0 on
+/// success, 1 on failure.
+int nh3d_shadow_viz_pcf_at(const Nh3dHost *h, const float *probes, uint64_t nprobes,
+                           const float *view_proj, float radius, int slot);
+
+/// Post-round-108: batched depth-tested draw whose fragment stage samples ONE
+/// slot's shadow map (`light_slot` selects it; the shader is unchanged - the
+/// selected slot's view binds in the draw's bind group and its light view-proj
+/// rides the VP uniform). Identical contract to nh3d_draw_mesh_list EXCEPT the
+/// light_slot parameter (out-of-range slot refused closed, rc 1, frame
+/// untouched; slot 1's draw-path bind groups are created lazily per pipeline
+/// variant - binary/PCF/PBR - on first indexed use, failing closed within the
+/// draw). The per-draw `light` parameter stays the SHADING light (caller
+/// contract: pass the matching direction for consistent shading+shadows).
+/// nh3d_draw_mesh_list remains = this entry with light_slot 0. Returns 0 when
+/// all meshes drew, 1 on first failure or unready host.
+int nh3d_draw_mesh_list_at(const Nh3dHost *h, const float *verts, uint64_t nv,
+                           const uint16_t *idx, uint64_t ni,
+                           const uint64_t *vert_off, const uint64_t *vert_n,
+                           const uint64_t *idx_off, const uint64_t *idx_n,
+                           uint64_t nmesh, const float *view_proj,
+                           const float *light, float ambient, int clear_first,
+                           int light_slot);
+
 // ---- U2 core-mediated depth-consuming post-FX (round 102): depth fog ------
 // The flagship consumer of the signed-off depth channel as a POST-FX input: a
 // full-screen-quad pass that consumes the SCENE depth texture INSIDE a second

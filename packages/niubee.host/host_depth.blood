@@ -675,3 +675,188 @@ pub fn hd_set_material_pbr(enabled: i32) -> bool needs { niubee.host.NiubeeDepth
     let rc = NiubeeDepth3d.nh3d_set_material_pbr_3d(enabled)
     hd_rc_ok(rc)
 }
+
+// ---- Multi-light shadow slots (post-round-108 follow-up) ---------------------
+// The shadow channel generalizes from its singleton state model to PER-LIGHT
+// SLOTS: multiple independent shadow-casting directional lights coexist, each
+// with direction / volume / eye distance / bias and its own shadow texture +
+// view (the resolution stays SHARED). Slot 0 IS the former singleton - every
+// un-indexed entry operates on it, so ALL existing consumers stay byte-neutral;
+// slot 1's resources are LAZY and ISOLATED (created on first indexed use,
+// failing closed within that entry). CAP-BIT DECISION (round-101..104
+// precedent): NO new capability bit - slot 1 adds no resource/usage/pipeline
+// SHAPE (same format+usage triple, same pipeline/sampler/layouts), so cap bit3
+// keeps meaning exactly what it meant in round 100 and gates every indexed
+// entry here before any FFI crossing. DRAW CONSUMPTION MODEL: per-draw light
+// index via the additive sibling entry hd_draw_mesh_list_at (the shader is
+// unchanged - the selected slot's view binds in the draw's bind group); see
+// render3d_common.h's multi-light section for the full design record. All
+// indexed entries refuse an out-of-range slot CLOSED (local gate mirrors the C
+// validation; the AUTHORITATIVE numeric validation lives C-side).
+
+/// Maximum shadow light slots; mirrors NH3D_MAX_SHADOW_LIGHTS in
+/// render3d_common.h. Slot indices outside 0..HD_MAX_SHADOW_LIGHTS are refused
+/// closed by every indexed entry (local gate + C-side authoritative check).
+pub const HD_MAX_SHADOW_LIGHTS: i32 = 2
+
+/// Post-round-108: configure the SHADOW LIGHT direction of ONE slot. Refuses
+/// closed BEFORE crossing FFI unless the shadow-map capability bit is set AND
+/// the slot is within 0..HD_MAX_SHADOW_LIGHTS AND `dir` holds at least 3
+/// entries (shape gate; the NUMERIC validation - zero-length / non-finite
+/// rejection - lives C-side as the single source of truth, rc 1 mapped to false
+/// here). On success the NAMED slot's target clears to all-lit when ITS
+/// resources are live (per-slot invalidation policy - other slots' maps are
+/// untouched). Pass slot 0 to reproduce hd_shadow_set_light's behavior exactly.
+/// Returns true only for the documented success rc.
+pub fn hd_shadow_set_light_at(dir: [f32], slot: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if slot < 0 || slot >= HD_MAX_SHADOW_LIGHTS { return false }
+    if dir.len() < 3u64 { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_set_light_at_3d(dir, slot)
+    hd_rc_ok(rc)
+}
+
+/// Post-round-108: configure the ORTHOGRAPHIC light volume of ONE slot. Refuses
+/// closed BEFORE crossing FFI unless the shadow-map capability bit is set, the
+/// slot is in range, AND the local domain gate passes (half_extent > 0, z_near
+/// >= 0, z_far > z_near - mirrors the C validation; NaN inputs fail the
+/// comparisons closed). Per-slot invalidation: only the named slot's target
+/// clears on success. Returns true only for the documented success rc.
+pub fn hd_shadow_set_volume_at(half_extent: f32, z_near: f32, z_far: f32, slot: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if slot < 0 || slot >= HD_MAX_SHADOW_LIGHTS { return false }
+    if !(half_extent > 0.0f32) || !(z_near >= 0.0f32) || !(z_far > z_near) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_set_volume_at_3d(half_extent, z_near, z_far, slot)
+    hd_rc_ok(rc)
+}
+
+/// Post-round-108: configure the SHADOW COMPARISON BIAS of ONE slot. Refuses
+/// closed BEFORE crossing FFI unless the shadow-map capability bit is set, the
+/// slot is in range, AND the local domain gate passes (bias finite within
+/// [HD_SHADOW_BIAS_MIN, HD_SHADOW_BIAS_MAX] - the AUTHORITATIVE validation
+/// lives C-side). NO invalidation clear (consumption, not contents - per slot).
+/// Returns true only for the documented success rc.
+pub fn hd_shadow_set_bias_at(bias: f32, slot: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if slot < 0 || slot >= HD_MAX_SHADOW_LIGHTS { return false }
+    if !(bias >= HD_SHADOW_BIAS_MIN) || !(bias <= HD_SHADOW_BIAS_MAX) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_set_bias_at_3d(bias, slot)
+    hd_rc_ok(rc)
+}
+
+/// Post-round-108: configure the SHADOW LIGHT EYE DISTANCE of ONE slot. Refuses
+/// closed BEFORE crossing FFI unless the shadow-map capability bit is set, the
+/// slot is in range, AND the local gate passes (dist > 0 - the near/far
+/// cross-check validates against the NAMED slot's CURRENT volume C-side, so the
+/// AUTHORITATIVE validation is the C entry's rc 1 mapped to false here). Per-
+/// slot invalidation: only the named slot's target clears on success. Returns
+/// true only for the documented success rc.
+pub fn hd_shadow_set_eye_dist_at(dist: f32, slot: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if slot < 0 || slot >= HD_MAX_SHADOW_LIGHTS { return false }
+    if !(dist > 0.0f32) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_set_eye_dist_at_3d(dist, slot)
+    hd_rc_ok(rc)
+}
+
+/// Post-round-108: render the mesh-list streams into ONE slot's shadow target
+/// from THAT slot's light POV. Refuses closed BEFORE crossing FFI unless the
+/// shadow-map capability bit is set, the slot is in range, AND the descriptors
+/// validate locally with the SAME hd_list_valid contract as hd_shadow_render
+/// (fail closed before FFI). Slot 1's resources are created lazily C-side
+/// within this entry (failing closed inside it). The light view-proj comes from
+/// the NAMED slot's state - callers never build it. Returns true only for the
+/// documented success rc.
+pub fn hd_shadow_render_at(verts: [f32], nv: u64, idx: [u16], ni: u64,
+                           vert_off: [u64], vert_n: [u64], idx_off: [u64], idx_n: [u64],
+                           nmesh: u64, clear_first: i32, slot: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if slot < 0 || slot >= HD_MAX_SHADOW_LIGHTS { return false }
+    if !hd_list_valid(nv, ni, nmesh, vert_off, vert_n, idx_off, idx_n) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_render_at_3d(verts, nv, idx, ni,
+                                                    vert_off, vert_n, idx_off, idx_n, nmesh, clear_first, slot)
+    hd_rc_ok(rc)
+}
+
+/// Post-round-108: exact f32 light-space depth readback of ONE slot's shadow
+/// texture. Refuses closed BEFORE crossing FFI unless the shadow-map capability
+/// bit is set, the slot is in range, AND max_samples is positive with `out`
+/// holding enough entries; returns the C entry's COUNT-form rc UNCHANGED:
+/// positive = samples written (min(max_samples, res*res where res is the
+/// SHARED configured resolution)); 0 = refusal/failure - callers MUST treat 0
+/// as closed. Do NOT route the result through hd_rc_ok (this entry's 0 means
+/// failure, not success). Each slot's staging buffer is DEDICATED; after a
+/// resolution change the C side resets BOTH lanes. PRECONDITION: call AFTER
+/// hd_shadow_render_at whose depths you want to read. Blocks until the copy
+/// completes (C-side device poll).
+pub fn hd_shadow_readback_at(mut out: Vec<f32>, max_samples: u64, slot: i32) -> i32 needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return 0 }
+    if slot < 0 || slot >= HD_MAX_SHADOW_LIGHTS { return 0 }
+    if max_samples == 0u64 || out.len() < max_samples { return 0 }
+    NiubeeDepth3d.nh3d_shadow_readback_at_3d(mut out.view_of_mut(), max_samples, slot)
+}
+
+/// Post-round-108: comparison-sampling visualization of ONE slot's shadow map.
+/// Refuses closed BEFORE crossing FFI unless the shadow-map capability bit is
+/// set, the slot is in range, AND the probe count is within
+/// 1..=HD_MAX_SHADOW_PROBES with the arrays holding enough entries (the SAME
+/// shape gates as hd_shadow_viz). Probe transforms use the NAMED slot's
+/// view-proj and bias; the pass draws through a DEDICATED per-slot bind group
+/// capturing the NAMED slot's view (lazily created C-side). PRECONDITION
+/// (mirrors hd_shadow_viz): call AFTER hd_shadow_render_at whose shadow state
+/// you want to visualize, with gi_amb=1 + a black light target for a pure
+/// passthrough through the composite; fetch via nh_composite + nh_copy_pixels.
+/// The pass OVERWRITES scene COLOR (shadow texture untouched). Returns true
+/// only for the documented success rc.
+pub fn hd_shadow_viz_at(probes: [f32], nprobes: u64, view_proj: [f32], slot: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if slot < 0 || slot >= HD_MAX_SHADOW_LIGHTS { return false }
+    if nprobes == 0u64 || nprobes > HD_MAX_SHADOW_PROBES { return false }
+    if probes.len() < nprobes * 3u64 || view_proj.len() < 16u64 { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_viz_at_3d(probes, nprobes, view_proj, slot)
+    hd_rc_ok(rc)
+}
+
+/// Post-round-108: PCF visualization of ONE slot's shadow map. Refuses closed
+/// BEFORE crossing FFI unless the shadow-map capability bit is set, the slot is
+/// in range, the probe count is within 1..=HD_MAX_SHADOW_PROBES with the arrays
+/// holding enough entries, AND the radius domain gate passes (finite,
+/// [HD_PCF_RADIUS_MIN, HD_PCF_RADIUS_MAX]; NaN fails closed). `radius` is
+/// PER-CALL and INDEPENDENT of the hd_shadow_set_pcf state. Per-slot dedicated
+/// bind group (lazy). PRECONDITION (mirrors hd_shadow_viz_pcf): call AFTER
+/// hd_shadow_render_at whose shadow state you want to visualize, with gi_amb=1
+/// + a black light target; fetch via nh_composite + nh_copy_pixels. The pass
+/// OVERWRITES scene COLOR (shadow texture untouched). Returns true only for the
+/// documented success rc.
+pub fn hd_shadow_viz_pcf_at(probes: [f32], nprobes: u64, view_proj: [f32], radius: f32, slot: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if slot < 0 || slot >= HD_MAX_SHADOW_LIGHTS { return false }
+    if nprobes == 0u64 || nprobes > HD_MAX_SHADOW_PROBES { return false }
+    if probes.len() < nprobes * 3u64 || view_proj.len() < 16u64 { return false }
+    if !(radius >= HD_PCF_RADIUS_MIN) || !(radius <= HD_PCF_RADIUS_MAX) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_viz_pcf_at_3d(probes, nprobes, view_proj, radius, slot)
+    hd_rc_ok(rc)
+}
+
+/// Post-round-108: batched depth-tested draw whose fragment stage samples ONE
+/// slot's shadow map (`light_slot`). Refuses closed BEFORE crossing FFI unless
+/// the depth-testing capability bit is set (bit0 - the draw path; NO new cap
+/// bit), the slot is in range, AND the descriptors validate locally with the
+/// SAME hd_list_valid contract as hd_draw_mesh_list. Slot 1's per-variant bind
+/// groups (binary/PCF/PBR) are created lazily C-side within the draws (failing
+/// closed per draw). The per-draw `light` parameter stays the SHADING light
+/// (caller contract: pass the matching direction for consistent
+/// shading+shadows). Pass light_slot 0 to reproduce hd_draw_mesh_list's
+/// behavior exactly. Returns true only for the documented success rc.
+pub fn hd_draw_mesh_list_at(verts: [f32], nv: u64, idx: [u16], ni: u64,
+                            vert_off: [u64], vert_n: [u64], idx_off: [u64], idx_n: [u64],
+                            nmesh: u64, view_proj: [f32], light: [f32], ambient: f32,
+                            clear_first: i32, light_slot: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if light_slot < 0 || light_slot >= HD_MAX_SHADOW_LIGHTS { return false }
+    if !hd_list_valid(nv, ni, nmesh, vert_off, vert_n, idx_off, idx_n) { return false }
+    let rc = NiubeeDepth3d.nh3d_draw_mesh_list_at_3d(verts, nv, idx, ni,
+                                                     vert_off, vert_n, idx_off, idx_n, nmesh,
+                                                     view_proj, light, ambient, clear_first, light_slot)
+    hd_rc_ok(rc)
+}

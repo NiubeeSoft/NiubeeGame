@@ -1298,6 +1298,195 @@ int nh3d_shadow_set_resolution_3d(int res) {
     return nh3d_shadow_set_resolution(&h, res);
 }
 
+// ---- Multi-light shadow slots (post-round-108 follow-up) ---------------------
+// Same g_ctx fill shape as the R96-R105 wrappers above (// round-102 lesson: this host's context carries the offscreen/window size as
+// ow/oh - verified against THIS file's LHCtx struct; the Windows context uses client_w/client_h instead and its copy reflects that).
+// ADDITIVE ONLY - no existing symbol changes. The sign-off contracts live in
+// render3d_common.h's multi-light section; parameter names avoid the windows.h
+// near/far macros (the z_near/z_far lesson) so the mirrored copies stay
+// textually identical. LINUX MIRROR UNVERIFIED.
+
+/// Round 108: configure the SHADOW LIGHT direction of ONE slot (slot 0 = the
+/// former singleton; an out-of-range slot refuses closed C-side with NO state
+/// mutation). A successful set clears THAT slot's target to all-lit when ITS
+/// resources are live (per-slot invalidation policy). Returns 0 on success,
+/// 1 on refusal (unready host, bad slot/dir) or post-update clear failure.
+int nh3d_shadow_set_light_at_3d(const float *dir, int slot) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_set_light_at(&h, dir, slot);
+}
+
+/// Round 108: configure the ORTHOGRAPHIC light volume of ONE slot (out-of-range
+/// slot refuses closed C-side). Per-slot invalidation: only the named slot's
+/// target clears on success. Returns 0 on success, 1 on refusal.
+int nh3d_shadow_set_volume_at_3d(float half_extent, float z_near, float z_far, int slot) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_set_volume_at(&h, half_extent, z_near, z_far, slot);
+}
+
+/// Round 108: configure the SHADOW COMPARISON BIAS of ONE slot (out-of-range
+/// slot refuses closed C-side). NO invalidation clear (consumption, not
+/// contents - per slot). Returns 0 on success, 1 on refusal.
+int nh3d_shadow_set_bias_at_3d(float bias, int slot) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_set_bias_at(&h, bias, slot);
+}
+
+/// Round 108: configure the SHADOW LIGHT EYE DISTANCE of ONE slot (out-of-range
+/// slot refuses closed C-side; the origin-survives-clip check validates against
+/// the NAMED slot's current near/far). Per-slot invalidation: only the named
+/// slot's target clears on success. Returns 0 on success, 1 on refusal.
+int nh3d_shadow_set_eye_dist_at_3d(float dist, int slot) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_set_eye_dist_at(&h, dist, slot);
+}
+
+/// Round 108: render the mesh-list streams into ONE slot's shadow target from
+/// THAT slot's light POV (out-of-range slot refuses closed C-side; slot 1's
+/// resources are created lazily within this entry, failing closed inside it).
+/// Returns 0 when all meshes rendered, 1 on first failure or unready host.
+int nh3d_shadow_render_at_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                             const uint64_t *vert_off, const uint64_t *vert_n,
+                             const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
+                             int clear_first, int slot) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_render_at(&h, verts, nv, idx, ni, vert_off, vert_n,
+                                 idx_off, idx_n, nmesh, clear_first, slot);
+}
+
+/// Round 108: exact f32 light-space depth readback of ONE slot's shadow texture
+/// (out-of-range slot refuses closed with the readback form's 0). Each slot's
+/// staging buffer is DEDICATED. Returns the number of samples written (>0) on
+/// success, 0 on failure/refusal (fail closed).
+int nh3d_shadow_readback_at_3d(float *out, uint64_t max_samples, int slot) {
+    if (!g_ctx.ready) return 0;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_readback_at(&h, out, max_samples, slot);
+}
+
+/// Round 108: comparison-sampling visualization of ONE slot's shadow map (out-
+/// of-range slot refuses closed C-side; per-slot dedicated bind group, lazy).
+/// Returns 0 on success, 1 on failure or unready host.
+int nh3d_shadow_viz_at_3d(const float *probes, uint64_t nprobes, const float *view_proj, int slot) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_viz_at(&h, probes, nprobes, view_proj, slot);
+}
+
+/// Round 108: PCF visualization of ONE slot's shadow map (out-of-range slot
+/// refuses closed C-side; per-slot dedicated bind group, lazy). Returns 0 on
+/// success, 1 on failure or unready host.
+int nh3d_shadow_viz_pcf_at_3d(const float *probes, uint64_t nprobes, const float *view_proj,
+                              float radius, int slot) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_viz_pcf_at(&h, probes, nprobes, view_proj, radius, slot);
+}
+
+/// Round 108: batched depth-tested draw whose fragment stage samples ONE slot's
+/// shadow map (`light_slot`; out-of-range refuses closed C-side; slot 1's
+/// per-variant bind groups are created lazily within the draws). The per-draw
+/// `light` parameter stays the SHADING light (caller contract: pass the matching
+/// direction for consistent shading+shadows). Returns 0 when all meshes drew,
+/// 1 on first failure or unready host.
+int nh3d_draw_mesh_list_at_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                              const uint64_t *vert_off, const uint64_t *vert_n,
+                              const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
+                              const float *view_proj, const float *light, float ambient,
+                              int clear_first, int light_slot) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_draw_mesh_list_at(&h, verts, nv, idx, ni, vert_off, vert_n,
+                                  idx_off, idx_n, nmesh, view_proj, light, ambient,
+                                  clear_first, light_slot);
+}
+
 // ---- Deferred-scope stubs (windowing / input / audio / gamepad) ----
 // Each returns "unavailable" so callers degrade explicitly instead of crashing.
 int nh_draw_offscreen(const float *v, uint64_t n) { (void)v; (void)n; return 1; }
