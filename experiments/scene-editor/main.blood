@@ -48,6 +48,23 @@ namespace scene.editor
 // '.' nudge X · '[' ']' nudge Y. Reparent and typed property edits still
 // live in the script grammar (documented gap); reparent reorder-on-move is
 // DEFERRED with the design recorded on se_reparent.
+// NUMERIC INLINE FIELDS (Arc D deepening part 3): 'p' (and Tab outside
+// editing) open the numeric inline field on the selected node's px; Tab
+// WHILE a numeric field is open cycles the whitelisted fields (the buffer
+// clears and prefills with each field's current value via se_fmt_num - plain
+// decimal, never exponent form). Enter commits through the strict se_parse_num
+// gate into the PLAIN SETFIELD command - byte-identical to the `setfield`
+// grammar path by construction (same parser, same rounding); garbage input
+// refuses fail-closed (reason=badnum, doc untouched). The field paints over
+// the PROPERTY panel row it edits. The scripted grammar twin is `editnum
+// <field>` (scenario K).
+// QUIT GRAMMAR CLOSURE (Arc D deepening part 3): `quit` parsed but dispatched
+// NOWHERE until now (the flagged dead opcode). It now exits cleanly through
+// the app dispatch: headless scripts stop at the quit line and complete the
+// normal shutdown tail (BMP witness + summary + exit 0 - scenario Q pins it);
+// the windowed loop would end exactly like ESC/cmds.quit() does. No partial
+// save ever happens (quit writes nothing; unsaved in-memory state is
+// discarded - Godot prompts, this MVP does not, documented).
 //
 // PLAY-IN-EDITOR (Arc D deepening part 2): F5 (and the Run menu / `play`,
 // `playstep N`, `stop` grammar) instantiates the edited scene into a LIVE
@@ -65,7 +82,7 @@ namespace scene.editor
 // re-instantiation refuses (already-playing) because the edit lock freezes
 // the doc, making it rebuild an identical instance (documented decision).
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -82,6 +99,14 @@ const SE_APP_EDIT_OPEN_RENAME: u64 = 102u64
 const SE_APP_EDIT_OPEN_ADD: u64 = 103u64
 const SE_APP_EDIT_TYPE_CH: u64 = 104u64
 const SE_APP_EDIT_BACKSPACE: u64 = 105u64
+// Numeric inline-field twins (Arc D deepening part 3): OPEN_NUM carries the
+// FIELD INDEX as payload (the packed queue only carries scalars; the loop
+// resolves the index through the canonical se_field_list); NUM_CYCLE advances
+// to the next whitelisted field while a numeric field is open (Tab). Both sit
+// in the pseudo-op range, so the play-mode edit lock covers them
+// automatically (op >= SE_APP_PSEUDO_BASE).
+const SE_APP_EDIT_OPEN_NUM: u64 = 106u64
+const SE_APP_EDIT_NUM_CYCLE: u64 = 107u64
 /// Base of the app pseudo-op range: EVERY pseudo-op (nudges + interactive
 /// edit twins) is edit-family, so the play-mode edit lock treats
 /// `op >= SE_APP_PSEUDO_BASE` as locked on top of the core predicate
@@ -91,6 +116,19 @@ const SE_APP_PSEUDO_BASE: u64 = 100u64
 /// Inline edit modes (EditState.mode).
 const SE_EDIT_MODE_RENAME: u64 = 0u64
 const SE_EDIT_MODE_ADD: u64 = 1u64
+// Numeric mode (Arc D deepening part 3): targets ONE whitelisted field of the
+// selected node; commit parses the buffer through the strict se_parse_num
+// gate and routes the result through the PLAIN SETFIELD command - the exact
+// grammar `setfield` uses - so the committed path is byte-identical to the
+// script grammar path by construction.
+const SE_EDIT_MODE_NUM: u64 = 2u64
+
+/// App-level dispatch result for the quit grammar opcode (Arc D deepening
+/// part 3): beyond the core result codes (SE_OK/SE_REFUSED/SE_BADLINE =
+/// 0/1/2). se_run_cmd returns it and BOTH callers take their clean loop-exit
+/// path (headless: stop + normal shutdown tail; windowed: the ESC/cmds.quit()
+/// loop-end path). No partial save: quit writes nothing.
+const SE_RC_QUIT: u64 = 3u64
 
 /// Packed-action queue encoding: act = opcode * 1000 + payload. Payloads stay
 /// below 1000 (ASCII scalars <= 126); opcodes never reach 1000.
@@ -159,12 +197,18 @@ struct EditState {
     buf: Vec<u8>
     cursor: u64
     /// Rename mode: the node being renamed. Add mode: the parent node index
-    /// the new node sits under (SE_NO_SEL = root).
+    /// the new node sits under (SE_NO_SEL = root). Numeric mode (Arc D part
+    /// 3): the node whose field is edited.
     target: u64
+    /// Numeric mode (Arc D deepening part 3): the whitelisted field key being
+    /// edited ("" in the string modes - cleared whenever a string-mode field
+    /// opens; the renderer branches its overlay on it). Loop-owned like the
+    /// buffer (the pkg/ui State stays Copy).
+    field: str
 }
 
 fn ed_new() -> EditState {
-    return EditState { active: false, mode: SE_EDIT_MODE_RENAME, buf: Vec.new<u8>(), cursor: 0u64, target: niubee.runtime.SE_NO_SEL }
+    return EditState { active: false, mode: SE_EDIT_MODE_RENAME, buf: Vec.new<u8>(), cursor: 0u64, target: niubee.runtime.SE_NO_SEL, field: "".clone() }
 }
 
 /// App-side UI state the dispatch needs beyond the session: the inline edit
@@ -189,6 +233,16 @@ fn ui_new() -> EditorUi {
 fn ed_text(ed: EditState) -> str {
     let r = try { std.text.from_utf8_slice(ed.buf.view_of())? } catch { _ => "" }
     return r
+}
+
+/// The renderer-facing edit field key (Arc D deepening part 3): non-empty ONLY
+/// while a NUMERIC field is open - the renderer branches its overlay on it
+/// (property-panel row vs tree row). String edits carry "" so their overlay
+/// stays on the tree row; a stale numeric field key from a previous edit never
+/// leaks into a string-mode frame.
+fn ed_render_field(eui: EditorUi) -> str {
+    if eui.ed.active && eui.ed.mode == SE_EDIT_MODE_NUM { return eui.ed.field.clone() }
+    return "".clone()
 }
 
 /// Sync the Copy mirror from the authoritative session.
@@ -233,6 +287,9 @@ fn se_op_name(op: u64) -> str {
     if op == SE_APP_EDIT_OPEN_ADD { return "editopen-add" }
     if op == SE_APP_EDIT_TYPE_CH { return "editchar" }
     if op == SE_APP_EDIT_BACKSPACE { return "editbackspace" }
+    if op == niubee.runtime.SE_OP_EDIT_OPEN_NUM { return "editnum" }
+    if op == SE_APP_EDIT_OPEN_NUM { return "editnum" }
+    if op == SE_APP_EDIT_NUM_CYCLE { return "editnumcycle" }
     return "?"
 }
 
@@ -335,6 +392,21 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         let opname = se_op_name(op)
         say("[se] refused op=${opname} reason=playing\n")?
         return niubee.runtime.SE_REFUSED
+    }
+    // ------------------------------------------------ Quit ---
+    // Quit grammar closure (Arc D deepening part 3): SE_OP_QUIT parsed but
+    // dispatched NOWHERE until now - the flagged dead opcode fell through to
+    // se_apply's catch-all refusal. Dispatch it HERE: print the canonical
+    // marker and return the SE_RC_QUIT sentinel; the CALLERS take their clean
+    // loop-exit path (headless: stop processing + normal shutdown tail;
+    // windowed drain: end the poll loop exactly like ESC/cmds.quit() does).
+    // Quit is NOT play-locked (session-lifecycle family), so quitting mid-play
+    // exits the process - instance teardown is structural. NO partial save:
+    // quit writes nothing and discards unsaved in-memory state (Godot prompts;
+    // this MVP does not - documented decision).
+    if op == niubee.runtime.SE_OP_QUIT {
+        say("[se] quit\n")?
+        return SE_RC_QUIT
     }
     // ------------------------------------------------ Play ops ---
     // Arc D play-in-editor: PLAY captures the session document BY CLONE into
@@ -493,6 +565,9 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
     // se_apply refuses all of them (UI ops), so this is the ONLY dispatch.
     if op == niubee.runtime.SE_OP_EDIT_OPEN || op == SE_APP_EDIT_OPEN_RENAME || op == SE_APP_EDIT_OPEN_ADD {
         let mode = if op == SE_APP_EDIT_OPEN_ADD || (op == niubee.runtime.SE_OP_EDIT_OPEN && cmd.a == "add") { SE_EDIT_MODE_ADD } else { SE_EDIT_MODE_RENAME }
+        // String modes never carry a field key: clear any stale numeric one
+        // (state hygiene; the renderer overlay branches on it - Arc D part 3).
+        eui.ed.field = "".clone()
         if mode == SE_EDIT_MODE_RENAME {
             if sess.selected == niubee.runtime.SE_NO_SEL || sess.selected >= sess.doc.nodes.len() {
                 say("[se] refused op=editopen reason=noselection\n")?
@@ -519,6 +594,68 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         eui.ed.buf = std.bytes.of_str(suggestion)
         eui.ed.cursor = eui.ed.buf.len()
         say("[se] edit open mode=add parent_sel=${sess.selected}\n")?
+        return niubee.runtime.SE_OK
+    }
+    // Numeric inline-field openers (Arc D deepening part 3): the grammar form
+    // `editnum <field>` carries the field KEY in cmd.a; the interactive twin
+    // (SE_APP_EDIT_OPEN_NUM, 'p'/Tab) carries the field INDEX as payload and
+    // resolves it through the canonical field list. Both prefill the buffer
+    // with the CURRENT value via se_fmt_num (plain decimal, never exponent
+    // form, so the prefill always parses back) and target the selection.
+    if op == niubee.runtime.SE_OP_EDIT_OPEN_NUM || op == SE_APP_EDIT_OPEN_NUM {
+        let fl = niubee.runtime.se_field_list()
+        let key = ""
+        if op == niubee.runtime.SE_OP_EDIT_OPEN_NUM {
+            key = cmd.a.clone()
+        } else {
+            let fi = cmd.num.to_u64()
+            if fi >= fl.len() {
+                say("[se] refused op=editnum reason=badfield\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            key = fl[fi].clone()
+        }
+        if sess.selected == niubee.runtime.SE_NO_SEL || sess.selected >= sess.doc.nodes.len() {
+            say("[se] refused op=editnum reason=noselection\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        eui.ed.active = true
+        eui.ed.mode = SE_EDIT_MODE_NUM
+        eui.ed.target = sess.selected
+        eui.ed.field = key.clone()
+        let cur = niubee.runtime.se_get_field(sess.doc, sess.selected, key.clone()) ?? 0.0f32
+        eui.ed.buf = std.bytes.of_str(niubee.runtime.se_fmt_num(cur))
+        eui.ed.cursor = eui.ed.buf.len()
+        say("[se] edit open mode=num node=${sess.selected} field=${key}\n")?
+        return niubee.runtime.SE_OK
+    }
+    // Numeric field cycling (Arc D deepening part 3, interactive Tab): advance
+    // to the next whitelisted field WHILE a numeric field is open; the buffer
+    // clears and prefills with the new field's current value. Refuses
+    // fail-closed outside a numeric field (reason=notnum).
+    if op == SE_APP_EDIT_NUM_CYCLE {
+        if !eui.ed.active || eui.ed.mode != SE_EDIT_MODE_NUM {
+            say("[se] refused op=editnumcycle reason=notnum\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let fl = niubee.runtime.se_field_list()
+        let cur_idx = fl.len()
+        let ci = 0u64
+        while ci < fl.len() {
+            if fl[ci] == eui.ed.field { cur_idx = ci }
+            ci = ci + 1u64
+        }
+        if cur_idx == fl.len() {
+            say("[se] refused op=editnumcycle reason=badfield\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let next = (cur_idx + 1u64) % fl.len()
+        let old = eui.ed.field.clone()
+        eui.ed.field = fl[next].clone()
+        let cur = niubee.runtime.se_get_field(sess.doc, eui.ed.target, eui.ed.field.clone()) ?? 0.0f32
+        eui.ed.buf = std.bytes.of_str(niubee.runtime.se_fmt_num(cur))
+        eui.ed.cursor = eui.ed.buf.len()
+        say("[se] edit numcycle from=${old} to=${eui.ed.field}\n")?
         return niubee.runtime.SE_OK
     }
     if op == niubee.runtime.SE_OP_EDIT_TYPE {
@@ -593,7 +730,28 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         let text = ed_text(eui.ed)
         let mode = eui.ed.mode
         let target = eui.ed.target
+        let field = eui.ed.field.clone()
         eui.ed.active = false
+        if mode == SE_EDIT_MODE_NUM {
+            // Numeric commit (Arc D deepening part 3): the STRICT se_parse_num
+            // gate runs FIRST - garbage (empty/"abc"/"1.2.3"/out-of-range)
+            // refuses with a diagnostic and leaves the document untouched. The
+            // accepted value routes through the PLAIN SETFIELD command - the
+            // exact grammar `setfield` uses, parsed by the SAME helper - so the
+            // committed path is byte-identical to the script grammar path by
+            // construction. The field closes regardless of the outcome (the
+            // string-commit precedent); refusals surface as the REFUSED form.
+            let v_opt = niubee.runtime.se_parse_num(text.clone())
+            if v_opt.is_none() {
+                say("[se] refused op=editcommit reason=badnum field=${field} text=${text}\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            let val = v_opt ?? 0.0f32
+            let ncommit = niubee.runtime.SeCommand { op: niubee.runtime.SE_OP_SETFIELD, a: field.clone(), b: "".clone(), num: target.to_f32(), py: val, pz: 0.0f32 }
+            let rc = niubee.runtime.se_apply(mut sess, ncommit)
+            say("[se] edit commit mode=${mode} rc=${rc} field=${field} text=${text}\n")?
+            return rc
+        }
         let commit = niubee.runtime.SeCommand { op: 0u64, a: "", b: "", num: 0.0f32, py: 0.0f32, pz: 0.0f32 }
         if mode == SE_EDIT_MODE_RENAME {
             commit.op = niubee.runtime.SE_OP_RENAME
@@ -693,6 +851,11 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Enter, ui.Mods {}, .EditCommit)
         v.key(ui.KeyIn.Escape, ui.Mods {}, .EditCancel)
         v.key(ui.KeyIn.Backspace, ui.Mods {}, .EditBackspace)
+        // Numeric field cycling (Arc D deepening part 3): Tab advances to the
+        // next whitelisted field WHILE a numeric field is open; the dispatch
+        // refuses fail-closed (reason=notnum) when a string field is open
+        // instead - no silent dead key.
+        v.key(ui.KeyIn.Tab, ui.Mods {}, .EditNumCycle)
     } else {
         v.key(ui.KeyIn.Escape, ui.Mods {}, .Quit)
         v.key(ui.KeyIn.Up, ui.Mods {}, .NavUp)
@@ -705,6 +868,12 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.F { n: 2 }, ui.Mods {}, .EditOpenRename) // F2: rename field
         v.key(ui.KeyIn.F { n: 5 }, ui.Mods {}, .PlayToggle)    // F5: play/stop toggle
         v.key(ui.KeyIn.Char { ch: 97 }, ui.Mods {}, .EditOpenAdd) // a: add-node field
+        // Numeric inline fields (Arc D deepening part 3): 'p' (free key - the
+        // existing bindings are a/z/y/s/n/o/f/e/r/,/./[/]) opens the numeric
+        // editor on px; Tab is the twin entry point. Tab WHILE open cycles
+        // fields (the editing-branch binding above).
+        v.key(ui.KeyIn.Char { ch: 112 }, ui.Mods {}, .EditOpenNum) // p: numeric field
+        v.key(ui.KeyIn.Tab, ui.Mods {}, .EditOpenNum)              // Tab: numeric field
         v.key(ui.KeyIn.Char { ch: 122 }, ui.Mods {}, .Undo)    // z
         v.key(ui.KeyIn.Char { ch: 121 }, ui.Mods {}, .Redo)    // y
         v.key(ui.KeyIn.Char { ch: 115 }, ui.Mods {}, .Save)    // s
@@ -832,6 +1001,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .EditCommit => { st_push_act(mut s, niubee.runtime.SE_OP_EDIT_COMMIT, 0u64) }
         .EditCancel => { st_push_act(mut s, niubee.runtime.SE_OP_EDIT_CANCEL, 0u64) }
         .EditBackspace => { st_push_act(mut s, SE_APP_EDIT_BACKSPACE, 0u64) }
+        // Numeric inline-field actions queue through the SAME packed FIFO into
+        // the same se_run_cmd dispatch (Arc D deepening part 3): OPEN_NUM
+        // carries field index 0 (px; Tab-while-open cycles from there),
+        // NUM_CYCLE advances the field.
+        .EditOpenNum => { st_push_act(mut s, SE_APP_EDIT_OPEN_NUM, 0u64) }
+        .EditNumCycle => { st_push_act(mut s, SE_APP_EDIT_NUM_CYCLE, 0u64) }
         .PlayToggle => {
             // F5 toggle: STOP when playing, PLAY otherwise - both queue
             // through the act queue into the same dispatch the scripted
@@ -910,15 +1085,27 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
             let apay = act % SE_ACT_MUL
             let acmd = niubee.runtime.SeCommand { op: aop, a: "", b: "", num: apay.to_f32(), py: 0.0f32, pz: 0.0f32 }
             let rc = se_run_cmd(mut sess, acmd, mut meshes, mut eui)?
-            // Commit messages name the UNDERLYING op (rename/add), not the
-            // edit wrapper - the status line should read like the document.
+            // Quit grammar (Arc D deepening part 3): SE_RC_QUIT ends the poll
+            // loop exactly like ESC/cmds.quit() does (loop end -> defer close
+            // -> frames marker -> exit 0); remaining queued actions drop with
+            // it. No partial save - quit writes nothing.
+            if rc == SE_RC_QUIT {
+                open = false
+                break
+            }
+            // Commit messages name the UNDERLYING op (rename/add/setfield),
+            // not the edit wrapper - the status line reads like the document.
             let opname = if aop == niubee.runtime.SE_OP_EDIT_COMMIT {
-                if eui.ed.mode == SE_EDIT_MODE_ADD { "add".clone() } else { "rename".clone() }
+                if eui.ed.mode == SE_EDIT_MODE_ADD { "add".clone() } else if eui.ed.mode == SE_EDIT_MODE_NUM { "setfield".clone() } else { "rename".clone() }
             } else { se_op_name(aop) }
             if rc == niubee.runtime.SE_OK { msg = "OK ${opname}".clone() } else { msg = "REFUSED ${opname}".clone() }
             qi = qi + 1u64
         }
         st.act_qn = 0u64
+        // Quit fired mid-drain: skip the rest of this iteration and let the
+        // loop condition end the run (the ESC path presents no final frame
+        // either - mirrored exactly).
+        if !open { continue }
         // Play mode: step the live instance one simulation frame per editor
         // frame (the headless hook steps explicitly through playstep; the
         // windowed cadence follows the present loop - documented
@@ -933,7 +1120,7 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
         st_sync(mut st, sess)
         // Render the editor frame and upload it through the external slot.
         let pv = se_play_view(eui.play)
-        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, pv, eui.play.last_plan)
+        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan)
         let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
         let kind = scene.step_with(st, mut sh, text, draw)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -988,6 +1175,14 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
         let parsed = niubee.runtime.se_parse_command(line)
         if parsed is .Some(cmd) {
             let rc = se_run_cmd(mut sess, cmd, mut meshes, mut eui)?
+            // Quit grammar (Arc D deepening part 3): clean exit witness - stop
+            // processing further commands (the dispatch already printed the
+            // canonical "[se] quit" marker) and complete the NORMAL shutdown
+            // tail: BMP witness + journal + summary + exit 0. Lines after quit
+            // never run.
+            if rc == SE_RC_QUIT {
+                break
+            }
             let opname = se_op_name(cmd.op)
             if rc == niubee.runtime.SE_OK {
                 say("[se] ok line=${i} op=${opname}\n")?
@@ -998,7 +1193,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st_sync(mut st, sess)
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, pv, eui.play.last_plan)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan)
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -1011,7 +1206,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
     }
     // BMP witness of the final frame.
     let pv = se_play_view(eui.play)
-    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, pv, eui.play.last_plan)
+    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan)
     let bmp = niubee.runtime.fb_to_bmp(fb)
     let bmp_path = std.path.join(out_dir, "scene_editor.bmp")
     std.sys.Fs.write(bmp_path, bmp)?

@@ -100,6 +100,16 @@ pub const SE_OP_STOP: u64 = 27u64
 /// Sanity cap on one playstep command (script-typo guard; scenarios step tens
 /// of frames, the windowed loop steps one frame per editor frame).
 pub const SE_PLAYSTEP_MAX: u64 = 100000u64
+// Numeric inline-edit opener (Arc D deepening part 3): the numeric twin of
+// the string edit family above (20-24). Same UI-operation contract: parsed
+// here for scripted scenarios (`editnum <field>`), REFUSED by se_apply, and
+// dispatched by the editor app which owns the edit buffer. The field word is
+// validated at parse time against the SAME whitelist se_set_field writes
+// (the editopen mode-word precedent). The committed operation reuses the
+// plain SETFIELD command through the SAME parser the `setfield` grammar uses,
+// so the inline commit path is byte-identical to the grammar path by
+// construction (pinned by the oracle suite and scenario K's cmp witness).
+pub const SE_OP_EDIT_OPEN_NUM: u64 = 28u64
 
 // se_apply result codes.
 pub const SE_OK: u64 = 0u64
@@ -195,6 +205,18 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         if toks.len() != 2u64 { return .None }
         if toks[1] != "rename" && toks[1] != "add" { return .None }
         c.op = SE_OP_EDIT_OPEN
+        c.a = toks[1].clone()
+        return .Some(c)
+    }
+    if op == "editnum" {
+        // Numeric inline field opener (Arc D deepening part 3): the field
+        // word is validated at parse time against the se_set_field whitelist
+        // (fail-closed, the editopen mode-word precedent). The targeted node
+        // is the session selection, resolved app-side at dispatch like every
+        // edit-family op.
+        if toks.len() != 2u64 { return .None }
+        if !se_field_whitelisted(toks[1]) { return .None }
+        c.op = SE_OP_EDIT_OPEN_NUM
         c.a = toks[1].clone()
         return .Some(c)
     }
@@ -639,6 +661,150 @@ fn se_write_field(mut n: SiNode, key: str, value: f32) {
     else if key == "mesh" { n.mesh = value.to_i64() }
     else if key == "has_body" { n.has_body = value != 0.0f32 }
     else if key == "body_trigger" { n.body_trigger = value != 0.0f32 }
+}
+
+// ------------------------------------------------- Numeric text ---
+
+// Arc D deepening part 3: the numeric inline fields' text surface. Two pure
+// helpers live here (oracle-tested directly) so the app's edit buffer has ONE
+// translation contract in each direction:
+//   se_parse_num  typed text -> f32   (commit direction; fail-closed)
+//   se_fmt_num    f32 -> text         (prefill direction; deterministic)
+// The commit direction DELEGATES its value computation to the exact helper
+// the `setfield` grammar uses (std.num.parse_f64().to_f32(), investigated:
+// parse_f64 exists but is too permissive for a field - it ACCEPTS "+1",
+// "1e5", "nan", "inf", "1.", ".5"), so a strict shape gate runs FIRST and the
+// value itself comes from the shared parser: inline commit == grammar path
+// byte-for-byte by construction. The prefill direction cannot use plain "${v}"
+// interpolation (investigated: it emits exponent notation like "1e-6"/"1e20"
+// at extreme magnitudes, which the strict gate would then refuse), so the
+// formatter below produces plain-decimal text guaranteed to pass the gate.
+
+/// Canonical whitelisted-field order (Arc D deepening part 3): the numeric
+/// inline editor's field sequence - the interactive twins index into it, the
+/// property panel paints it top-to-bottom, and `editnum <field>` validates
+/// against the same membership. Identical membership to se_field_whitelisted /
+/// se_get_field / se_write_field; px/py/pz lead because the transform family
+/// is the natural first editable set.
+pub fn se_field_list() -> Vec<str> {
+    let out = Vec.new<str>()
+    out.push("px".clone()); out.push("py".clone()); out.push("pz".clone())
+    out.push("qx".clone()); out.push("qy".clone()); out.push("qz".clone()); out.push("qw".clone())
+    out.push("body_half".clone()); out.push("body_grav".clone())
+    out.push("mesh".clone()); out.push("has_body".clone()); out.push("body_trigger".clone())
+    return out
+}
+
+/// Fail-closed numeric text parser for inline numeric fields: the strict
+/// grammar `'-'? digit+ ('.' digit+)?` and NOTHING else. Empty, garbage
+/// ("abc"), double dots ("1.2.3"), lone sign/dot, leading/trailing spaces,
+/// leading "+", exponent forms ("1e5"), and the words "nan"/"inf" ALL refuse
+/// (None); so do non-finite RESULTS (out-of-range overflow to infinity). On
+/// acceptance the value is computed through std.num.parse_f64().to_f32() -
+/// the exact computation the `setfield` grammar performs - so an accepted
+/// inline commit writes the same bits the grammar path writes (byte-identity
+/// by construction, pinned by the oracle suite). Never partially applies:
+/// any malformed input yields None before any document write.
+pub fn se_parse_num(text: str) -> Option<f32> {
+    let b = std.bytes.of_str(text)
+    let n = b.len()
+    if n == 0u64 { return .None }
+    // Shape gate: optional '-', then one or more digits...
+    let i = 0u64
+    let neg = false
+    if b[0] == 45u8 { neg = true; i = 1u64 }
+    let int_digits = 0u64
+    while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
+        int_digits = int_digits + 1u64
+        i = i + 1u64
+    }
+    if int_digits == 0u64 { return .None }
+    // ...then AT MOST one '.', followed by one or more digits...
+    if i < n && b[i] == 46u8 {
+        i = i + 1u64
+        let frac_digits = 0u64
+        while i < n && b[i] >= 48u8 && b[i] <= 57u8 {
+            frac_digits = frac_digits + 1u64
+            i = i + 1u64
+        }
+        if frac_digits == 0u64 { return .None }
+    }
+    // ...and nothing after it (trailing garbage refuses).
+    if i != n { return .None }
+    // Value via the SHARED grammar parser (byte-identity with `setfield`).
+    let d_opt: Option<f64> = try { .Some(std.num.parse_f64(text)?) } catch { _ => .None }
+    if d_opt.is_none() { return .None }
+    let d = d_opt ?? 0.0f64
+    // Out-of-range gate on the F32 RESULT (not the f64 intermediate): a value
+    // finite in f64 can still overflow f32 (e.g. 1e41 -> inf at to_f32; probed
+    // defect caught by the oracle suite before staging). (v - v) == 0.0 holds
+    // for finite values only - NaN and both infinities fail it; std carries no
+    // scalar is_finite.
+    let fv = d.to_f32()
+    if (fv - fv) != 0.0f32 { return .None }
+    return .Some(fv)
+}
+
+/// Deterministic plain-decimal f32 formatter for the numeric field PREFILL:
+/// every output passes se_parse_num's strict gate (no exponent form ever).
+///   - pathological inputs (NaN, infinity, |v| >= 1e18) format as "0" -
+///     deterministic and parseable; such values cannot arise from plain-
+///     decimal commits (the parser refuses them), so this guard only ever
+///     fires on hand-edited documents;
+///   - |v| >= 1e9 takes a signed-integer path (fractional digits carry no
+///     information at that magnitude);
+///   - otherwise: sign + integer part + up to six fractional digits with
+///     trailing zeros trimmed (dot dropped when the fraction is zero).
+/// Round-trip is EXACT for |v| < 2^24 with at most six decimal places (the
+/// oracle suite pins it); larger values are deterministic but may round -
+/// documented, never silent.
+pub fn se_fmt_num(v: f32) -> str {
+    if v != v { return "0".clone() }
+    let av = if v < 0.0f32 { -v } else { v }
+    if av >= 1000000000000000000.0f32 { return "0".clone() }
+    if av >= 1000000000.0f32 {
+        let iv = v.to_i64()
+        let out = ""
+        if iv < 0i64 {
+            out.push("-")
+            std.text.push_u64(mut out, (-iv).to_u64())
+        } else {
+            std.text.push_u64(mut out, iv.to_u64())
+        }
+        return out
+    }
+    let neg = v < 0.0f32
+    let a = if neg { -v } else { v }
+    let ip = a.to_i64()
+    let out = ""
+    if neg { out.push("-") }
+    std.text.push_u64(mut out, ip.to_u64())
+    let fr = ((a - ip.to_f32()) * 1000000.0f32).to_i64()
+    if fr > 0i64 {
+        // Six place-value digits, most significant first; trailing zeros trim.
+        let digs = Vec.new<i64>()
+        let p = 100000i64
+        let c = 0u64
+        while c < 6u64 {
+            digs.push((fr / p) % 10i64)
+            p = p / 10i64
+            c = c + 1u64
+        }
+        let last = 6u64
+        while last > 0u64 && digs[last - 1u64] == 0i64 { last = last - 1u64 }
+        if last > 0u64 {
+            out.push(".")
+            let db = std.bytes.Bytes.new()
+            let z = 0u64
+            while z < last {
+                db.push_byte(digs[z].to_u8() + 48u8)
+                z = z + 1u64
+            }
+            let fs = try { db.to_str()? } catch { _ => "" }
+            out.push(fs)
+        }
+    }
+    return out
 }
 
 // ------------------------------------------------- Mutating ops ---
@@ -1255,8 +1421,10 @@ pub fn se_play_bodies(p: SePlay) -> u64 {
 /// True when `op` MUST be refused while a play instance is running (the
 /// play-mode edit lock). Locked: every document/history-mutating op, the
 /// session-replacing I/O ops (OPEN/SAVE/IMPORT_GLB), and the inline-edit
-/// family (whose commits mutate the document). NOT locked (view-only or
-/// play control): SELECT, the NAV family, STATUS, QUIT, PLAY/PLAYSTEP/STOP.
+/// family - string AND numeric (whose commits mutate the document; the
+/// numeric opener SE_OP_EDIT_OPEN_NUM joins in Arc D deepening part 3).
+/// NOT locked (view-only or play control): SELECT, the NAV family, STATUS,
+/// QUIT, PLAY/PLAYSTEP/STOP.
 /// The app adds its own pseudo-op range (nudges + interactive edit twins,
 /// all edit-family) on top of this core predicate. Oracle-pinned directly;
 /// the witnessed refusal FORMS live in the app dispatch (reason=playing).
@@ -1279,4 +1447,5 @@ pub fn se_op_play_locked(op: u64) -> bool {
         || op == SE_OP_EDIT_CLEAR
         || op == SE_OP_EDIT_COMMIT
         || op == SE_OP_EDIT_CANCEL
+        || op == SE_OP_EDIT_OPEN_NUM
 }

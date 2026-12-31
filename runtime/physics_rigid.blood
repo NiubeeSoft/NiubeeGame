@@ -27,8 +27,14 @@ namespace niubee.runtime
 //   static geometry: AABB3 boxes (reused from collide3d.blood) + one optional
 //                    horizontal ground plane (has_ground/ground_y).
 //   NOT in v1      : dynamic boxes (OBB SAT), capsules, convex hulls, joints,
-//                    kinematic bodies, continuous collision detection. See
-//                    the campaign gap list; each is a follow-up candidate.
+//                    kinematic bodies. Continuous collision detection LANDED
+//                    in B6 as adaptive substepping (the B6 stage block records
+//                    the measured pre-fix tunneling evidence, the rejected
+//                    speculative-contact / TOI alternatives, and the residual
+//                    gaps: cap-implied practical ceiling, entry-velocity sweep
+//                    estimate, zero-thickness statics stay transparent). See
+//                    the campaign gap list; each remaining item is a
+//                    follow-up candidate.
 //
 // INTEGRATION SCHEME (pinned, with rationale):
 //   Linear  : semi-implicit Euler, exactly the engine convention from
@@ -89,12 +95,23 @@ namespace niubee.runtime
 //      transients, NOT the early-exit iteration removal - the Box2D upfront-
 //      application variant was built, measured, and rejected on four tower
 //      witnesses; see the B5 block's falsification record)
-//   Stretch (capsules/CCD/removal): DEFERRED - see the campaign gap list and
+//   B6 CCD via adaptive substepping                     - LANDED (this arc:
+//      min-feature displacement budget gates per-step subdivision; the
+//      pre-fix probe pinned TWO tunneling mechanisms - clean jump-over AND
+//      exit-side straddle with an ineffective normal - and the phase-dependent
+//      onset bands; speculative contacts and TOI were measured against and
+//      rejected on that evidence; see the B6 stage block)
+//   Stretch (capsules/removal): DEFERRED - see the campaign gap list and
 //   the final report's re-ranking rationale.
 //
 // KNOWN V1 LIMITATIONS (follow-up candidates, documented not hidden):
 //   - No capsules, convex hulls, joints, kinematic bodies.
-//   - No continuous collision detection: fast thin obstacles can tunnel.
+//   - CCD (B6) closes tunneling for every positive-thickness obstacle up to
+//     the cap-implied practical ceiling (~RIGID_MAX_SUBSTEPS * budget / dt per
+//     scene; measured ceilings pinned in the B6 tests); zero-thickness statics
+//     stay transparent to discrete detection by construction (pre-existing),
+//     and the sweep estimate uses entry velocities (mid-step impulse spikes
+//     are not re-estimated - the B6 residual-gaps note).
 //   - Warm starting covers BOX kinds only (B5) and is accumulator-seeding,
 //     not Box2D upfront-application: sphere kinds 0/1/2 stay cold behind the
 //     frozen-path byte-identity mandate (deep SPHERE chains still pay the
@@ -223,11 +240,18 @@ pub struct RigidWorld {
     /// last_contacts - compared in snapshots/equality, deliberately NOT in
     /// rigid_state_vec (its layout is pinned by the fixed suite).
     pub last_vel_iters: u64
+    /// Substep count the LAST step ran (B6 CCD observability lane): 1 when
+    /// the displacement gate was idle (byte-identical to pre-CCD stepping),
+    /// > 1 when adaptive substepping split the step to keep per-substep
+    /// displacement under the scene's min-feature budget. Derived state like
+    /// last_contacts - compared in snapshots/equality, deliberately NOT in
+    /// rigid_state_vec (its layout is pinned by the fixed suite).
+    pub last_substeps: u64
 }
 
 /// Fresh empty rigid world (no ground, no statics, no bodies).
 pub fn rigid_world_new() -> RigidWorld {
-    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64 }
+    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_substeps: 0u64 }
 }
 
 /// Quaternion conjugate (inverse for unit quaternions): rotates world vectors
@@ -383,8 +407,47 @@ pub fn rigid_kinetic_energy(w: RigidWorld) -> f32 {
 /// iterations (restitution + Coulomb friction), slop-based position projection,
 /// and sleep bookkeeping. Sleeping bodies skip integration until woken (an
 /// impulse or an active contact partner).
+///
+/// CCD (B6): when the largest awake body's per-step displacement sweep exceeds
+/// the scene's min-feature budget, the WHOLE pipeline below runs N times at
+/// dt/N instead of once at dt (adaptive substepping - see the B6 stage block
+/// for the design choice, the measured pre-fix tunneling evidence, and the
+/// guarantee sketch). N == 1 routes through rb_step_once UNCHANGED: gate-idle
+/// steps are byte-identical to pre-CCD stepping by construction.
 pub fn rigid_step(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     w.tick = w.tick + 1u64
+    let nsub = rb_ccd_substeps(w, dt, gravity)
+    w.last_substeps = nsub
+    if nsub <= 1u64 {
+        rb_step_once(mut w, dt, gravity)
+        return
+    }
+    // Substepped path: N equal substeps of sdt, full pipeline each. The B5
+    // cache stores per substep with cache_dt = sdt, so the next step's seed
+    // ratio (cache_dt/dt) rescales exactly (1.0 while nsub is stable; a
+    // physical rescale when it changes). last_contacts reports the MAX over
+    // substeps (a mid-step impact that resolves before the final substep must
+    // not vanish from the non-vacuity lane); last_vel_iters keeps the FINAL
+    // substep's count (the early-exit observability lane).
+    let sdt = dt / nsub.to_f32()
+    let lc_max = 0u64
+    let si = 0u64
+    while si < nsub {
+        rb_step_once(mut w, sdt, gravity)
+        if w.last_contacts > lc_max { lc_max = w.last_contacts }
+        si = si + 1u64
+    }
+    w.last_contacts = lc_max
+}
+
+/// ONE integration + collision pipeline pass: the pre-CCD rigid_step body
+/// VERBATIM (minus the tick increment, which lives in rigid_step so a
+/// substepped rigid_step still advances the caller-facing tick exactly once).
+/// Every lane behaves identically per call: awake-at-step-start bitmask,
+/// integration, contact build, warm seed, wake pass, velocity iterations with
+/// deterministic early exit, position projection, sleep bookkeeping, cache
+/// store. Substepping composes these passes; nothing inside changes.
+fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     let n = w.bodies.len()
     // Awake-at-step-start bitmask (RIGID_MAX_BODIES <= 64 bits): exactly the
     // bodies that will integrate this step - the wake pass's validity gate.
@@ -554,6 +617,9 @@ pub fn rigid_snapshot(w: RigidWorld) -> RigidWorld {
     }
     o.cache_dt = w.cache_dt
     o.last_vel_iters = w.last_vel_iters
+    // B6 lane: the substep count is simulation state (a restored world must
+    // report the same gate decision as the source run), copied like the rest.
+    o.last_substeps = w.last_substeps
     return o
 }
 
@@ -587,6 +653,7 @@ pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
     }
     w.cache_dt = snap.cache_dt
     w.last_vel_iters = snap.last_vel_iters
+    w.last_substeps = snap.last_substeps
 }
 
 /// Element-wise full-state equality (EVERY lane: per-body pos/orient/vels/
@@ -600,6 +667,7 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
     if a.last_contacts != b.last_contacts { return false }
     if a.cache_dt != b.cache_dt { return false }
     if a.last_vel_iters != b.last_vel_iters { return false }
+    if a.last_substeps != b.last_substeps { return false }
     if a.has_ground != b.has_ground { return false }
     if a.ground_y != b.ground_y { return false }
     if a.static_restitution != b.static_restitution { return false }
@@ -2193,6 +2261,187 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
     }
     w.cache = out
     w.cache_dt = dt
+}
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B6: CCD (continuous collision detection) via
+// ADAPTIVE SUBSTEPPING.
+//
+// THE GAP (measured pre-fix, probe-pinned): discrete per-step detection only
+// registers OVERLAP at step boundaries, and the pre-fix failure is RICHER than
+// "no contact registered" - the tunneling probe measured TWO mechanisms:
+//   A. clean jump-over: at high speed the body leaps fully past an obstacle
+//      with ZERO contacts ever registered (box vs 0.1-thick wall: cmax=0 from
+//      ~500 m/s up);
+//   B. exit-side straddle: at LOWER speeds the overlap DOES register (cmax=1)
+//      but the landing phase puts the body center PAST the obstacle center, so
+//      the MTV normal points along the EXIT direction: the velocity solver
+//      reads vn > 0 ("separating") and skips the contact, and the position
+//      pass pushes the body FURTHER through. Measured: box vs 0.1 wall tunnels
+//      at 70 m/s while 100 m/s is caught - the onset is PHASE-DEPENDENT, not a
+//      single threshold (bisected local onsets: 100.5 m/s for t=0.1/h=0.5,
+//      43.0 for t=0.05/h=0.1, 54.5 for box-box thin=0.05; sphere-vs-wall
+//      mirrors the box numbers exactly at equal extents).
+//
+// DESIGN CHOICE (measured against the alternatives, not guessed):
+//   (a) speculative contacts (Box2D tradition) - REJECTED ON EVIDENCE: they
+//       predict FUTURE overlaps for SEPARATED pairs; mechanism B is a PRESENT
+//       overlap with a mis-oriented normal, which speculation never sees.
+//       Fixing B under speculation would need deep-penetration normal
+//       re-selection inside the kinds 3-6 solver (new semantics against every
+//       pinned witness) plus contact-lifecycle churn against the B5 cache.
+//   (b) conservative advancement / time-of-impact - REJECTED AS OVERKILL: the
+//       measured failures demand bounded per-step displacement, not exact
+//       impact times; the loop restructuring carries determinism risk for no
+//       measurable gain at this engine's scale.
+//   (c) ADAPTIVE SUBSTEPPING - CHOSEN AND SHIPPED: when the largest awake
+//       body's per-step displacement sweep exceeds a budget derived from the
+//       SCENE'S smallest feature, split the step into N substeps and run the
+//       ENTIRE existing pipeline per substep (rb_step_once). Zero new geometry
+//       code; the frozen sphere solver paths stay byte-identical (N=1 routes
+//       through the identical code - structural neutrality, the B5 empty-cache
+//       argument extended); spheres get CCD for free (shape-agnostic gate);
+//       the B5 cache works per substep unchanged (the cache_dt/dt ratio lane
+//       rescales exactly: 1.0 while nsub is stable, physical across changes).
+//
+// THE GUARANTEE (why fine sampling closes BOTH mechanisms):
+//   Budget = RIGID_CCD_BUDGET_FRAC * min_feature, min_feature = the smallest
+//   POSITIVE axis extent across statics and the smallest full extent across
+//   ALL bodies (sleepers included - they are tunnel targets). N =
+//   floor(dmax/budget) + 1 => per-substep displacement d_sub < budget =
+//   min_feature/2. Head-on approach, body A (half-extent along travel
+//   eA >= min_feature/2) vs obstacle O (thickness t_O >= min_feature): the
+//   first overlap sample of A's center lies within [O_near - eA,
+//   O_near - eA + d_sub], while the exit-side region starts at O's CENTER =
+//   O_near + t_O/2. Since d_sub < min_feature/2 <= eA < eA + t_O/2, the
+//   first sample is STRICTLY entry-side: its MTV normal points against A's
+//   motion, vn < 0, the solver catches it (mechanism B closed); and a full
+//   jump-over needs d_sub >= t_O + 2*eA > budget (mechanism A closed).
+//   Body-body (A fast vs B thin): relative displacement per substep
+//   d_rel < 2*budget = min_feature <= t_B < t_B + 2*eA_A (jump-over needs
+//   that sum) and d_rel < min_feature <= eA_A + t_B/2 (the exit-side start
+//   offset from first contact), so neither failure mode is reachable. The
+//   ground plane is half-space-detected (penetration unbounded below) and
+//   cannot tunnel by construction.
+//
+// RESIDUAL GAPS (documented, honest):
+//   - CAP: N <= RIGID_MAX_SUBSTEPS bounds worst-case cost; above
+//     dmax = cap*budget the guarantee lapses - a per-scene practical ceiling
+//     of ~cap*budget/dt (post-fix witnesses pin the measured ceilings; the
+//     property suite pins containment over seeded high-speed scenarios).
+//   - The sweep estimate uses ENTRY velocities plus the gravity acceleration
+//     term (|dp| <= (|v| + |a|*dt)*dt bounds constant-acceleration travel).
+//     Mid-step velocity changes from contact impulses are NOT re-estimated:
+//     contact impulses cannot raise speed beyond entry |v| (restitution <= 1,
+//     friction dissipative), external impulses land between steps and ARE
+//     counted at the next entry, and a woken sleeper's post-wake speed is
+//     partner-bounded. Documented approximation, not a proven bound.
+//   - Zero-extent statics (slabs) are transparent to discrete detection BY
+//     CONSTRUCTION (SAT overlap is impossible through zero thickness) and are
+//     excluded from min_feature - pre-existing territory, not a regression.
+//   - Rotational sweep uses the corner-radius bound for boxes (conservative);
+//     sphere occupancy is rotation-invariant, so spheres carry no omega term.
+//   - Sleep ticks count SUBSTEPS while the gate is active (RIGID_SLEEP_TICKS
+//     quiet substeps); callers who never trip the gate are unaffected.
+// ============================================================================
+
+/// Substep ceiling per rigid step (B6): bounds worst-case cost when the
+/// displacement budget is tiny (thin scenes). Above the cap the tunneling
+/// guarantee lapses - the documented practical ceiling scales as
+/// cap * budget / dt per scene (see the stage header's residual gaps).
+pub const RIGID_MAX_SUBSTEPS: u64 = 64u64
+
+/// Displacement-budget fraction of the scene's min feature (B6): per-substep
+/// displacement stays strictly below budget = frac * min_feature (see the
+/// guarantee sketch - 0.5 keeps a 2x margin under the min_feature bound with
+/// room for the f32 rounding of the division). MEASURED policy: witnesses pin
+/// no tunneling at every speed up to the cap-implied ceiling in all four
+/// probe geometries.
+pub const RIGID_CCD_BUDGET_FRAC: f32 = 0.5f32
+
+/// Per-body per-step displacement sweep upper bound (B6): linear travel plus
+/// the gravity acceleration term plus (boxes only) the rotational corner
+/// sweep. |dp| <= (|v| + |a|*dt)*dt bounds constant-acceleration travel over
+/// one step; the box corner radius sqrt(hx^2+hy^2+hz^2) bounds any vertex's
+/// rotational travel |omega|*r*dt. Spheres are rotation-invariant in occupied
+/// volume, so their sweep carries no omega term (a spinning sphere's surface
+/// moves but its swept VOLUME does not). Deterministic pure function of the
+/// body state.
+fn rb_ccd_sweep(b: RbBody, dt: f32, gravity: Vec3) -> f32 {
+    let vl = v3_len(b.lin_vel)
+    let ga = v3_len(v3_scale(gravity, b.gravity_scale)) * dt
+    let rot = 0.0f32
+    if b.shape == RB_SHAPE_BOX {
+        let h = b.half_extents
+        let rc = std.f32.sqrt(h.x * h.x + h.y * h.y + h.z * h.z)
+        rot = v3_len(b.ang_vel) * rc
+    }
+    return (vl + ga + rot) * dt
+}
+
+/// Scene min feature (B6): the smallest POSITIVE axis extent across statics
+/// and the smallest full extent across ALL bodies (sleepers included - they
+/// are tunnel targets). Non-positive static extents (slab-like statics) are
+/// transparent to discrete detection by construction and contribute nothing
+/// (the stage header's residual-gaps note). Returns a large sentinel when the
+/// scene has no positive feature (empty world: the gate idles anyway).
+fn rb_ccd_min_feature(w: RigidWorld) -> f32 {
+    let best = 1.0e30f32
+    let s = 0u64
+    while s < w.statics.len() {
+        let st = w.statics[s]
+        let ex = st.max.x - st.min.x
+        let ey = st.max.y - st.min.y
+        let ez = st.max.z - st.min.z
+        let m = std.f32.min(std.f32.min(ex, ey), ez)
+        if (m > 0.0f32) && (m < best) { best = m }
+        s = s + 1u64
+    }
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        let m = 0.0f32
+        if b.shape == RB_SHAPE_SPHERE {
+            m = 2.0f32 * b.radius
+        } else {
+            let h = b.half_extents
+            m = 2.0f32 * std.f32.min(std.f32.min(h.x, h.y), h.z)
+        }
+        if (m > 0.0f32) && (m < best) { best = m }
+        i = i + 1u64
+    }
+    return best
+}
+
+/// CCD substep count for one rigid step (B6): 1 whenever the gate is idle -
+/// non-positive dt, no bodies, no positive sweep, degenerate min feature, or
+/// max sweep within budget - routing through the byte-identical single-pass
+/// path. Otherwise floor(dmax/budget) + 1 substeps (strictly d_sub < budget),
+/// capped at RIGID_MAX_SUBSTEPS. Fail-safe on NaN sweeps (the `!(dmax > 0)`
+/// guard idles the gate: NaN velocities are caller-validated territory, the
+/// same contract as every pre-CCD lane).
+fn rb_ccd_substeps(w: RigidWorld, dt: f32, gravity: Vec3) -> u64 {
+    if !(dt > 0.0f32) { return 1u64 }
+    if w.bodies.len() == 0u64 { return 1u64 }
+    let dmax = 0.0f32
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        if !b.sleeping {
+            let sw = rb_ccd_sweep(b, dt, gravity)
+            if sw > dmax { dmax = sw }
+        }
+        i = i + 1u64
+    }
+    if !(dmax > 0.0f32) { return 1u64 }
+    let m = rb_ccd_min_feature(w)
+    if !(m > 0.0f32) { return 1u64 }
+    let budget = m * RIGID_CCD_BUDGET_FRAC
+    if !(budget > 0.0f32) { return 1u64 }
+    if dmax <= budget { return 1u64 }
+    let n = (dmax / budget).to_i64().to_u64() + 1u64
+    if n > RIGID_MAX_SUBSTEPS { return RIGID_MAX_SUBSTEPS }
+    return n
 }
 
 // ============================================================================

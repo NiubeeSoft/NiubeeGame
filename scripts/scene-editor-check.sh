@@ -545,4 +545,195 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/j2a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/run
 cmp "$WORK/runJ2a/scene_editor.bmp" "$WORK/runJ2a2/scene_editor.bmp" || { echo "FAIL: scenario J-pixels BMP not deterministic across runs"; exit 1; }
 echo "scenario J-pixels green (markers present mid-play, absent in control, moving across ticks, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 10 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario K: numeric inline fields (Arc D deepening part 3) - the
+# scripted equivalent of the 'p'/Tab editing flow. K1 drives the FULL
+# cycle through the same se_run_cmd dispatch: editnum opens the field
+# prefilled with the CURRENT value (se_fmt_num plain decimal), the typed
+# buffer commits through the strict se_parse_num gate into the PLAIN
+# SETFIELD command. BYTE-IDENTITY WITNESS: the committed document cmps
+# against a control run that sets the SAME value through the `setfield`
+# grammar - inline path == grammar path by construction (same parser,
+# same rounding). As-is prefill commits (no typing) must leave the doc
+# unchanged (the formatter's output always parses back). K2 pins the
+# refusal forms: no-selection open, garbage ("abc"), double dot
+# ("1.2.3"), empty buffer - each refused with a diagnostic and the doc
+# proven untouched (pre == post cmp); a non-whitelisted field word fails
+# closed at PARSE (badline). Strict mode turns the refusals into a
+# failing exit code. K-pixels: the numeric overlay paints over the
+# PROPERTY panel row it edits (fill-color probe of the headless BMP
+# witness - present mid-edit, absent in control, deterministic rerun).
+# ---------------------------------------------------------------
+cat > "$WORK/k.script" <<'EOF'
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+editnum px
+editclear
+edittypes 2.25
+editcommit
+save SCENE_K1
+editnum px
+editcommit
+editnum py
+editcommit
+save SCENE_K1B
+EOF
+cat > "$WORK/kctrl.script" <<'EOF'
+new
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+setfield 1 px 2.25
+save SCENE_KCTRL
+EOF
+# NOTE: SCENE_K1B must be substituted BEFORE SCENE_K1 (the shorter token is a
+# prefix of the longer one - order matters, defect caught on first full run).
+sed -i '' -e "s|SCENE_K1B|$WORK/k1b.json|" -e "s|SCENE_K1|$WORK/k1.json|" "$WORK/k.script" 2>/dev/null || sed -i -e "s|SCENE_K1B|$WORK/k1b.json|" -e "s|SCENE_K1|$WORK/k1.json|" "$WORK/k.script"
+sed -i '' "s|SCENE_KCTRL|$WORK/kctrl.json|" "$WORK/kctrl.script" 2>/dev/null || sed -i "s|SCENE_KCTRL|$WORK/kctrl.json|" "$WORK/kctrl.script"
+mkdir -p "$WORK/runK" "$WORK/runKctrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/k.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runK" "$APP" > "$WORK/k.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/kctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runKctrl" "$APP" > "$WORK/kctrl.out" 2>&1
+grep -q "^\[se\] edit open mode=num node=1 field=px" "$WORK/k.out" || { echo "FAIL: scenario K numeric-open marker missing"; exit 1; }
+grep -q "^\[se\] edit commit mode=2 rc=0 field=px text=2.25" "$WORK/k.out" || { echo "FAIL: scenario K numeric-commit marker missing"; exit 1; }
+grep -q '"px":2.25' "$WORK/k1.json" || { echo "FAIL: numeric commit not persisted"; exit 1; }
+# As-is prefill commits: the formatter's output parses back (round-trip), and
+# committing unchanged values leaves the document byte-identical.
+grep -q "^\[se\] edit commit mode=2 rc=0 field=py text=0" "$WORK/k.out" || { echo "FAIL: scenario K prefill integer-form commit missing"; exit 1; }
+cmp "$WORK/k1.json" "$WORK/k1b.json" || { echo "FAIL: as-is prefill commits left a trace in the saved document"; exit 1; }
+# BYTE-IDENTITY (load-bearing): inline commit == grammar setfield path.
+cmp "$WORK/k1.json" "$WORK/kctrl.json" || { echo "FAIL: inline numeric commit != grammar setfield path (byte mismatch)"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/k.out" || { echo "FAIL: scenario K not green"; tail -5 "$WORK/k.out"; exit 1; }
+# K2: refusal forms - doc untouched, strict-mode exit.
+cat > "$WORK/k2.script" <<'EOF'
+new
+editnum px
+add Root _ 0 0 0
+add A Root 1 0 0
+select 1
+save SCENE_K2PRE
+editnum px
+editclear
+edittypes abc
+editcommit
+editnum py
+editclear
+edittypes 1.2.3
+editcommit
+editnum pz
+editclear
+editcommit
+editnum bogus
+save SCENE_K2
+EOF
+sed -i '' -e "s|SCENE_K2PRE|$WORK/k2_pre.json|" -e "s|SCENE_K2|$WORK/k2.json|" "$WORK/k2.script" 2>/dev/null || sed -i -e "s|SCENE_K2PRE|$WORK/k2_pre.json|" -e "s|SCENE_K2|$WORK/k2.json|" "$WORK/k2.script"
+mkdir -p "$WORK/runK2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/k2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runK2" "$APP" > "$WORK/k2.out" 2>&1
+grep -q "^\[se\] refused op=editnum reason=noselection" "$WORK/k2.out" || { echo "FAIL: scenario K noselection refusal missing"; exit 1; }
+grep -q "^\[se\] refused op=editcommit reason=badnum field=px text=abc" "$WORK/k2.out" || { echo "FAIL: scenario K garbage-input refusal missing"; exit 1; }
+grep -q "^\[se\] refused op=editcommit reason=badnum field=py text=1.2.3" "$WORK/k2.out" || { echo "FAIL: scenario K double-dot refusal missing"; exit 1; }
+grep -q "^\[se\] refused op=editcommit reason=badnum field=pz text=$" "$WORK/k2.out" || { echo "FAIL: scenario K empty-buffer refusal missing"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=editnum bogus" "$WORK/k2.out" || { echo "FAIL: scenario K non-whitelisted-field badline missing"; exit 1; }
+cmp "$WORK/k2_pre.json" "$WORK/k2.json" || { echo "FAIL: numeric refusals left a trace in the saved document"; exit 1; }
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/k2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runK2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/k2strict.out" 2>&1
+K2STRICT_RC=$?
+set -e
+[ "$K2STRICT_RC" = "1" ] || { echo "FAIL: scenario K strict mode exit=$K2STRICT_RC expected 1"; exit 1; }
+grep -q "^\[se\] checks failed" "$WORK/k2strict.out" || { echo "FAIL: scenario K strict summary missing"; exit 1; }
+# K-pixels: the numeric overlay's direct pixel probe (same substitute the play
+# pane uses - cua cannot screenshot the live window here, so the probe reads
+# the headless BMP witness, the SAME framebuffer the window uploads).
+cat > "$WORK/k3a.script" <<'EOF'
+new
+add A _ 0 0 0
+select 0
+editnum px
+editclear
+edittypes 1.5
+EOF
+cat > "$WORK/k3b.script" <<'EOF'
+new
+add A _ 0 0 0
+select 0
+EOF
+mkdir -p "$WORK/runK3a" "$WORK/runK3b"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/k3a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runK3a" "$APP" > "$WORK/k3a.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/k3b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runK3b" "$APP" > "$WORK/k3b.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/k3a.out" || { echo "FAIL: scenario K-pixels K3a not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/k3b.out" || { echo "FAIL: scenario K-pixels K3b not green"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def count_overlay(path):
+    """Count numeric-overlay fill pixels (RGB 40,52,84 -> BGR 84,52,40 in the
+    24-bit BMP) inside the property-panel px-row region (x 290..630,
+    y 92..109) - the box se_r_edit_field_num paints over the edited row."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    n = 0
+    for y in range(92, 110):
+        base = off + (h - 1 - y) * row
+        for x in range(290, 631):
+            i = base + x * 3
+            if data[i] == 84 and data[i + 1] == 52 and data[i + 2] == 40:
+                n += 1
+    return n
+a = count_overlay(work + "/runK3a/scene_editor.bmp")
+b = count_overlay(work + "/runK3b/scene_editor.bmp")
+print("numeric-overlay px: editing=%d control=%d" % (a, b))
+assert a > 100, "mid-edit BMP shows no numeric overlay box (>=100 px expected)"
+assert b == 0, "control BMP shows overlay pixels (panel leaked?)"
+PYEOF
+KP_RC=$?
+set -e
+[ "$KP_RC" = "0" ] || { echo "FAIL: scenario K-pixels overlay probe"; exit 1; }
+# Determinism: K3a rerun byte-identical.
+mkdir -p "$WORK/runK3a2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/k3a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runK3a2" "$APP" > "$WORK/k3a2.out" 2>&1
+cmp "$WORK/runK3a/scene_editor.bmp" "$WORK/runK3a2/scene_editor.bmp" || { echo "FAIL: scenario K BMP not deterministic across runs"; exit 1; }
+echo "scenario K green (numeric commit == grammar byte-exact, prefill round-trip, badnum/noselection/badline refusals doc-untouched, strict exit 1, overlay pixel probe, determinism)"
+
+# ---------------------------------------------------------------
+# Scenario Q: quit grammar closure (Arc D deepening part 3) - the flagged
+# dead opcode (SE_OP_QUIT parsed but dispatched nowhere) now exits cleanly:
+# the scripted run stops AT the quit line (commands after it NEVER execute -
+# the q2.json absence is the witness), the normal shutdown tail completes
+# (BMP witness + summary + exit 0), and no partial save happens (q1 holds
+# exactly the pre-quit document; quit itself wrote nothing). Strict mode also
+# exits 0: quit is a clean lifecycle exit, not a refusal.
+# ---------------------------------------------------------------
+cat > "$WORK/q.script" <<'EOF'
+new
+add X _ 0 0 0
+save SCENE_Q1
+quit
+add Y _ 0 0 0
+save SCENE_Q2
+EOF
+sed -i '' -e "s|SCENE_Q1|$WORK/q1.json|" -e "s|SCENE_Q2|$WORK/q2.json|" "$WORK/q.script" 2>/dev/null || sed -i -e "s|SCENE_Q1|$WORK/q1.json|" -e "s|SCENE_Q2|$WORK/q2.json|" "$WORK/q.script"
+mkdir -p "$WORK/runQ"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/q.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runQ" "$APP" > "$WORK/q.out" 2>&1
+Q_RC=$?
+[ "$Q_RC" = "0" ] || { echo "FAIL: scenario Q quit exit=$Q_RC expected 0"; exit 1; }
+grep -q "^\[se\] quit" "$WORK/q.out" || { echo "FAIL: scenario Q quit marker missing"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/q.out" || { echo "FAIL: scenario Q shutdown tail incomplete"; exit 1; }
+test -s "$WORK/q1.json" || { echo "FAIL: scenario Q pre-quit save missing"; exit 1; }
+grep -q '"name":"X"' "$WORK/q1.json" || { echo "FAIL: scenario Q pre-quit content wrong"; exit 1; }
+if grep -q '"name":"Y"' "$WORK/q1.json"; then echo "FAIL: scenario Q post-quit command leaked into the doc"; exit 1; fi
+if test -e "$WORK/q2.json"; then echo "FAIL: scenario Q ran commands after quit (q2.json written)"; exit 1; fi
+# Strict mode: quit is a clean lifecycle exit, not a refusal -> still 0.
+mkdir -p "$WORK/runQstrict"
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/q.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runQstrict" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/qstrict.out" 2>&1
+QSTRICT_RC=$?
+set -e
+[ "$QSTRICT_RC" = "0" ] || { echo "FAIL: scenario Q strict-mode quit exit=$QSTRICT_RC expected 0"; exit 1; }
+echo "scenario Q green (quit exits cleanly at its line, post-quit commands never run, no partial save, strict exit 0)"
+
+echo "scene-editor check: all stages green (core oracles + 12 headless scenarios)"

@@ -6,7 +6,10 @@
 # conservation drift bounds, element-wise double-run identity, snapshot
 # replay identity, AND the Arc B deepening box witnesses (box bounce apex
 # band, closed-form box-box collision, box-stack settle-to-frozen-sleep,
-# five-box warm-start tower settling economics + containment) -
+# five-box warm-start tower settling economics + containment) - PLUS the
+# B6 CCD witness (500 m/s box bullet into a 0.1-thick wall: pre-fix this sat
+# in the clean-jump-over tunneling region; post-fix contained, contact
+# registered, substep gate at cap) -
 # with the wasip1 leg BYTE-IDENTICAL to the native one
 # (pure computation: no clock, no filesystem, no argv; the minimal WASI shim
 # runner scripts/run-wasm.js imports only fd_write + proc_exit). Exits
@@ -31,6 +34,7 @@ echo "$OUT" | grep -q "\[rigid\] box_bounce apex=[0-9]\+ ok=true" || { echo "FAI
 echo "$OUT" | grep -q "\[rigid\] box_collision v1=[0-9]\+ v2=[0-9]\+ mom_drift=[0-9]\+ ok=true" || { echo "FAIL: closed-form box-box collision witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] box_stack settled_at=[1-9][0-9]* frozen=true ok=true" || { echo "FAIL: box stack did not settle to frozen sleep"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] box_tower_warm settled_at=[1-9][0-9]* pen=[0-9]\+ iters=[0-9]\+ frozen=true ok=true" || { echo "FAIL: warm-start tower witness failed"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] ccd_bullet v=500000 contained=true contacts=true nsub=[0-9]\+ final_x=[0-9]\+ ok=true" || { echo "FAIL: CCD bullet witness failed (tunneling not contained?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] dual=true" || { echo "FAIL: double-run identity failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] snapshot_replay=true" || { echo "FAIL: snapshot replay identity failed"; exit 1; }
 

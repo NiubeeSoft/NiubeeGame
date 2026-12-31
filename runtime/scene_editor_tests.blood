@@ -1247,3 +1247,150 @@ test "scene-editor: play lock predicate pins the locked / view-only split" {
     assert !se_op_play_locked(SE_OP_PLAYSTEP)
     assert !se_op_play_locked(SE_OP_STOP)
 }
+
+// ------------------------------------------------- Stage: numeric inline fields ---
+// Arc D deepening part 3: the numeric text surface (se_parse_num / se_fmt_num),
+// the editnum grammar, and the quit opcode's core-side contract (the app owns
+// the exit dispatch). All additive; the standing tests above are unchanged.
+
+test "scene-editor: se_parse_num accepts plain decimals and refuses everything else (fail-closed)" {
+    // Accepted: the strict grammar '-'? digit+ ('.' digit+)? and nothing else.
+    let v1 = se_parse_num("2.25")
+    if v1 is .Some(x) { assert x == 2.25f32 } else { assert false }
+    let v2 = se_parse_num("-1.5")
+    if v2 is .Some(x) { assert x == -1.5f32 } else { assert false }
+    let v3 = se_parse_num("0")
+    if v3 is .Some(x) { assert x == 0.0f32 } else { assert false }
+    let v4 = se_parse_num("007")
+    if v4 is .Some(x) { assert x == 7.0f32 } else { assert false }
+    // At the overflow boundary a huge digit string still parses finite -> accepted.
+    if se_parse_num("123456789").is_none() { assert false }
+    // Refused forms (each pinned; parse_f64 ALONE would accept several of these
+    // - "+1", "1e5", "nan", "inf", "1.", ".5" - the gate is what makes the
+    // field parser fail-closed where the shared helper is permissive).
+    if se_parse_num("").is_some() { assert false }
+    if se_parse_num("abc").is_some() { assert false }
+    if se_parse_num("1.2.3").is_some() { assert false }
+    if se_parse_num(".").is_some() { assert false }
+    if se_parse_num("-").is_some() { assert false }
+    if se_parse_num("+1").is_some() { assert false }
+    if se_parse_num("1e5").is_some() { assert false }
+    if se_parse_num("nan").is_some() { assert false }
+    if se_parse_num("inf").is_some() { assert false }
+    if se_parse_num("1.").is_some() { assert false }
+    if se_parse_num(".5").is_some() { assert false }
+    if se_parse_num(" 1").is_some() { assert false }
+    if se_parse_num("1 ").is_some() { assert false }
+    if se_parse_num("--1").is_some() { assert false }
+    if se_parse_num("1..2").is_some() { assert false }
+    // Out-of-range: overflow to infinity refuses (the finiteness gate).
+    if se_parse_num("999999999999999999999999999999999999999999").is_some() { assert false }
+}
+
+test "scene-editor: se_fmt_num deterministic plain-decimal forms and exact round-trips" {
+    // Fixed forms (the prefill must always pass se_parse_num's gate).
+    assert se_fmt_num(2.25f32) == "2.25"
+    assert se_fmt_num(-1.5f32) == "-1.5"
+    assert se_fmt_num(1.0f32) == "1"
+    assert se_fmt_num(0.0f32) == "0"
+    assert se_fmt_num(0.1f32) == "0.1"
+    assert se_fmt_num(-0.25f32) == "-0.25"
+    assert se_fmt_num(123456.75f32) == "123456.75"
+    assert se_fmt_num(1000000000.0f32) == "1000000000"
+    assert se_fmt_num(-1000000000.0f32) == "-1000000000"
+    // Pathological guards stay deterministic AND parseable ("0").
+    assert se_fmt_num(1.0e30f32) == "0"
+    let nan = 0.0f32 / 0.0f32
+    assert se_fmt_num(nan) == "0"
+    // Round-trip: EXACT for |v| < 2^24 with <= 6 decimal places (pinned set).
+    let rts: Vec<f32> = Vec.new<f32>()
+    rts.push(2.25f32); rts.push(-1.5f32); rts.push(0.5f32); rts.push(3.75f32)
+    rts.push(0.1f32); rts.push(-0.25f32); rts.push(123456.75f32); rts.push(100.0f32)
+    rts.push(16777216.0f32); rts.push(-123456.25f32)
+    let i = 0u64
+    while i < rts.len() {
+        let v = rts[i]
+        let t = se_fmt_num(v)
+        let back = se_parse_num(t)
+        if back is .None { assert false }
+        let bv = back ?? 0.0f32
+        assert bv == v
+        i = i + 1u64
+    }
+}
+
+test "scene-editor: editnum grammar parses, validates the field word, se_apply refuses (app dispatches)" {
+    let c1 = se_parse_command("editnum px")
+    if c1 is .Some(v) { assert v.op == SE_OP_EDIT_OPEN_NUM && v.a == "px" } else { assert false }
+    let c2 = se_parse_command("editnum body_trigger")
+    if c2 is .Some(v) { assert v.op == SE_OP_EDIT_OPEN_NUM && v.a == "body_trigger" } else { assert false }
+    // Malformed arity / non-whitelisted field words fail closed.
+    if se_parse_command("editnum").is_some() { assert false }
+    if se_parse_command("editnum bogus").is_some() { assert false }
+    if se_parse_command("editnum name").is_some() { assert false }
+    if se_parse_command("editnum px extra").is_some() { assert false }
+    // UI op: se_apply refuses it (the app owns the dispatch); doc untouched.
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let before = se_save_text(s)
+    assert se_apply(mut s, c1 ?? se_cmd_new()) == SE_REFUSED
+    assert se_save_text(s) == before
+    // Play lock: the numeric opener joins the locked edit family.
+    assert se_op_play_locked(SE_OP_EDIT_OPEN_NUM)
+    // The field list mirrors the whitelist exactly (order + membership).
+    let fl = se_field_list()
+    assert fl.len() == 12u64
+    assert fl[0] == "px" && fl[1] == "py" && fl[2] == "pz"
+    assert fl[11] == "body_trigger"
+    let i = 0u64
+    while i < fl.len() {
+        let gv = se_get_field(s.doc, 0u64, fl[i].clone())
+        if gv.is_none() { assert false }
+        i = i + 1u64
+    }
+}
+
+test "scene-editor: quit grammar parses and se_apply refuses it (the app dispatches the exit)" {
+    // The dead-opcode closure (Arc D deepening part 3): `quit` keeps its
+    // grammar form; the CORE side of the contract is unchanged - it parses
+    // to SE_OP_QUIT and se_apply refuses it (the app owns the exit path,
+    // like the OPEN/SAVE family). The exit wiring itself lives in the app
+    // dispatch and is witnessed by scenario Q.
+    let c = se_parse_command("quit")
+    if c is .Some(v) { assert v.op == SE_OP_QUIT } else { assert false }
+    if se_parse_command("quit x").is_some() { assert false }
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let before = se_save_text(s)
+    assert se_apply(mut s, c ?? se_cmd_new()) == SE_REFUSED
+    assert se_save_text(s) == before
+    // Quit stays OUT of the play lock (session-lifecycle family, the standing
+    // split): quitting mid-play exits the process - teardown is structural.
+    assert !se_op_play_locked(SE_OP_QUIT)
+}
+
+test "scene-editor: the numeric commit command shape matches the setfield grammar byte-for-byte" {
+    // The inline commit handler builds ONE SeCommand shape: SE_OP_SETFIELD
+    // with num=node index, a=field key, py=parsed value. This pins that the
+    // shape, fed through se_apply, produces the SAME document as the `setfield`
+    // grammar line carrying the same text (the byte-identity contract scenario
+    // K witnesses end-to-end at the app level).
+    let s1 = se_new()
+    assert se_add(mut s1, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s1, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut s1, 1u64)
+    let parsed = se_parse_num("2.25")
+    if parsed.is_none() { assert false }
+    let pv = parsed ?? 0.0f32
+    let commit = SeCommand { op: SE_OP_SETFIELD, a: "px".clone(), b: "".clone(), num: 1.0f32, py: pv, pz: 0.0f32 }
+    assert se_apply(mut s1, commit) == SE_OK
+    // The grammar path: same node, same field, same TEXT.
+    let s2 = se_new()
+    assert se_add(mut s2, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_select(mut s2, 1u64)
+    let g = se_parse_command("setfield 1 px 2.25")
+    if g.is_none() { assert false }
+    assert se_apply(mut s2, g ?? se_cmd_new()) == SE_OK
+    assert se_save_text(s1) == se_save_text(s2)
+}

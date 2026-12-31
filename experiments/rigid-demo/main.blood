@@ -29,6 +29,13 @@ namespace rigid.demo
 //                      height + bit-wise freeze (the consumer-facing payoff
 //                      witness; the full pairwise penetration oracle and the
 //                      tightened-vs-cold bounds live in the test suite);
+//   9. ccd_bullet     - B6 CCD witness: a box bullet at 500 m/s into a
+//                      0.1-thick static wall - a speed that sat in the
+//                      PRE-FIX clean-jump-over tunneling region (zero
+//                      contacts registered, the bullet flew through) - now
+//                      contained by adaptive substepping: per-step
+//                      fully-before->fully-past guard, contact registered,
+//                      gate fired at the substep cap;
 //   the dual battery (5) now covers the box worlds too (identical schedules).
 // Pure computation: no clock, no filesystem, no argv - the wasip1 leg is
 // byte-identical to the native one (the rb-demo precedent).
@@ -41,6 +48,8 @@ const RMD_BOX_BOUNCE_TICKS: u64 = 400u64
 const RMD_BOX_COLLISION_TICKS: u64 = 60u64
 const RMD_BOX_STACK_TICKS: u64 = 400u64
 const RMD_BOX_TOWER_WARM_TICKS: u64 = 400u64
+const RMD_CCD_TICKS: u64 = 120u64
+const RMD_CCD_SPEED: f32 = 500.0f32
 
 fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = std.bytes.of_str(s)
@@ -327,6 +336,41 @@ fn rmd_tower_ground_pen(w: niubee.runtime.RigidWorld) -> f32 {
     return worst
 }
 
+/// CCD bullet world (B6): thin static wall at x in [10, 10.1], box bullet
+/// (half 0.5) fired +x at RMD_CCD_SPEED - pre-fix this speed sat in the
+/// clean-jump-over tunneling region (zero contacts registered; the bullet
+/// flew through). Zero gravity, e=0, friction 0 - contained => rests against
+/// the near face; tunneled => flies past.
+fn rmd_ccd_bullet_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    assert niubee.runtime.rigid_add_static(mut w, niubee.runtime.AABB3 { min: v3d(10.0f32, -5.0f32, -5.0f32), max: v3d(10.1f32, 5.0f32, 5.0f32) })
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(0.0f32, 0.0f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    w.bodies[0].lin_vel = v3d(RMD_CCD_SPEED, 0.0f32, 0.0f32)
+    return w
+}
+
+/// CCD run: steps the bullet world; returns (contained, saw_contact,
+/// max_substeps, final_x). Containment is checked element-wise EVERY step:
+/// the fully-before -> fully-past transition (the tunneling event) and the
+/// center ever exceeding the wall's far face both fail it.
+fn rmd_run_ccd(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (bool, bool, u64, f32) {
+    let contained = true
+    let saw_contact = false
+    let max_nsub = 0u64
+    let s = 0u64
+    while s < RMD_CCD_TICKS {
+        let prev_x = w.bodies[0].pos.x
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let b = w.bodies[0]
+        if (prev_x + 0.5f32 < 10.0f32) && (b.pos.x - 0.5f32 > 10.1f32) { contained = false }
+        if b.pos.x > 10.1f32 { contained = false }
+        if w.last_contacts > 0u64 { saw_contact = true }
+        if w.last_substeps > max_nsub { max_nsub = w.last_substeps }
+        s = s + 1u64
+    }
+    return (contained, saw_contact, max_nsub, w.bodies[0].pos.x)
+}
+
 /// Conservation run: returns (momentum drift, KE drift) over the budget.
 fn rmd_run_conservation(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (f32, f32) {
     let px0 = w.bodies[0].mass * w.bodies[0].lin_vel.x + w.bodies[1].mass * w.bodies[1].lin_vel.x
@@ -471,6 +515,19 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_bt = (bt_settled >= 1u64) && (bt_settled <= 40u64) && (rmd_milli(bt_pen) <= 15i64) && (bt_iters <= 2000u64) && (bt_top > 4.35f32) && (bt_top <= 4.5f32) && bt_frozen
     say("[rigid] box_tower_warm settled_at=${bt_settled} pen=${rmd_milli(bt_pen)} iters=${bt_iters} frozen=${bt_frozen} ok=${ok_bt}\n")?
 
+    // 9. CCD bullet witness (B6): the 500 m/s box bullet into the 0.1-thick
+    //    wall - PRE-FIX this sat in the clean-jump-over tunneling region
+    //    (measured: zero contacts registered, the bullet flew through; the
+    //    probe also measured the lower-speed exit-side-straddle mechanism at
+    //    ~70 m/s). POST-FIX the adaptive substepping gate contains it: the
+    //    per-step fully-before->fully-past guard never fires, the impact
+    //    registers, and the gate runs at the substep cap during the impact
+    //    phase (v=500: dmax ~ 8.3 >> budget 0.05 => N = RIGID_MAX_SUBSTEPS).
+    let cbw = rmd_ccd_bullet_world()
+    let (cb_contained, cb_contact, cb_nsub, cb_fx) = rmd_run_ccd(mut cbw, dt, g_zero)
+    let ok_ccd = cb_contained && cb_contact && (cb_nsub == niubee.runtime.RIGID_MAX_SUBSTEPS)
+    say("[rigid] ccd_bullet v=${rmd_milli(RMD_CCD_SPEED)} contained=${cb_contained} contacts=${cb_contact} nsub=${cb_nsub} final_x=${rmd_milli(cb_fx)} ok=${ok_ccd}\n")?
+
     // 5. Double-run identity over the whole battery (element-wise, per world).
     //    Each twin follows the IDENTICAL schedule: bounce/collision/conservation
     //    twins run the same runners (same break/stop points by determinism);
@@ -510,6 +567,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         niubee.runtime.rigid_step(mut btw2, dt, g_down)
         bti2 = bti2 + 1u64
     }
+    let cbw2 = rmd_ccd_bullet_world()
+    let (_cb2c, _cb2s, _cb2n, _cb2x) = rmd_run_ccd(mut cbw2, dt, g_zero)
     if !niubee.runtime.rigid_states_equal(bw, bw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw, cw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(sw, sw2) { dual = false }
@@ -518,6 +577,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(bcx, bcx2) { dual = false }
     if !niubee.runtime.rigid_states_equal(bsx, bsx2) { dual = false }
     if !niubee.runtime.rigid_states_equal(btw, btw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(cbw, cbw2) { dual = false }
     say("[rigid] dual=${dual}\n")?
 
     // 6. Snapshot round-trip: restore the tick-400 stack state into a fresh
@@ -533,7 +593,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_ccd
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

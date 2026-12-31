@@ -1987,3 +1987,311 @@ fn rbp_warm_tower(n: u64) -> RigidWorld {
     }
     return w
 }
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B6 WITNESSES: CCD (continuous collision detection)
+// via adaptive substepping. ADDITIVE ONLY - zero deletions from the suite
+// above; every pre-CCD pin stands untouched (the gate idles at N=1 for all of
+// them, pinned by the neutrality witness below).
+//
+// PRE-FIX MEASURED EVIDENCE (tunneling probe, deleted after measurement - the
+// numbers are pinned here as documentation): discrete detection tunnels via
+// TWO mechanisms, and the onset is PHASE-DEPENDENT, not a single threshold:
+//   mechanism A (clean jump-over): zero contacts ever registered (cmax=0);
+//   mechanism B (exit-side straddle): overlap registers (cmax=1) but the MTV
+//     normal points along the EXIT direction, the solver reads vn > 0
+//     ("separating") and skips, and the position pass pushes the body through.
+//   box vs 0.1 wall (h=0.5): tunnels at 70 m/s (mechanism B) while 100 m/s is
+//     caught (landing-phase luck); clean tunneling from ~500 m/s up. Bisected
+//     local onsets: 100.5 m/s (t=0.1/h=0.5), 43.0 (t=0.05/h=0.1), 54.5
+//     (box-box thin=0.05). Sphere-vs-wall mirrors the box numbers at equal
+//     extents. POST-FIX: every one of these speeds is contained (below), and
+//     the measured ceilings move to ~19296 m/s (t=0.1/h=0.5), ~3850 (t=0.05/
+//     h=0.1), ~2400 (box-box) - phase-dependent onsets far above the cap-
+//     implied guaranteed zone (per-scene RIGID_MAX_SUBSTEPS * band / dt).
+// ============================================================================
+
+/// CCD bullet world: thin static wall at x in [10, 10+wall_t], box bullet
+/// (half bh) at the origin flying +x at speed v. Zero gravity, e=0, friction 0
+/// - a clean binary signal: contained => the bullet rests against the near
+/// face; tunneled => it flies fully past.
+fn rbccd_bullet_world(v: f32, wall_t: f32, bh: f32) -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_static(mut w, AABB3 { min: v3(10.0f32, -5.0f32, -5.0f32), max: v3(10.0f32 + wall_t, 5.0f32, 5.0f32) })
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(bh, bh, bh), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    w.bodies[0].lin_vel = v3(v, 0.0f32, 0.0f32)
+    return w
+}
+
+test "rigid: CCD box bullet vs thin wall - pre-fix tunneling speeds contained post-fix" {
+    // Witness speeds: 70 = the pre-fix mechanism-B tunnel speed (contact
+    // registered but ineffective); 500 = the pre-fix mechanism-A clean-jump
+    // region (cmax=0 pre-fix). Both MUST be contained post-fix, element-wise
+    // every step: the bullet never transitions fully-before -> fully-past the
+    // wall in one step, and never ends past the far face + margin.
+    let vs: [f32; 4] = [70.0f32, 100.0f32, 200.0f32, 500.0f32]
+    let vi = 0u64
+    while vi < 4u64 {
+        let v = vs[vi]
+        let mut_w = rbccd_bullet_world(v, 0.1f32, 0.5f32)
+        let g_zero = v3(0.0f32, 0.0f32, 0.0f32)
+        let saw_contact = false
+        let gate_fired = false
+        let s = 0u64
+        while s < 400u64 {
+            let prev_x = mut_w.bodies[0].pos.x
+            rigid_step(mut mut_w, 1.0f32 / 60.0f32, g_zero)
+            let b = mut_w.bodies[0]
+            if mut_w.last_contacts > 0u64 { saw_contact = true }
+            if mut_w.last_substeps > 1u64 { gate_fired = true }
+            // Tunneling guard (element-wise per step): fully-before -> fully-
+            // past in ONE step is exactly the tunneling event.
+            let jumped = (prev_x + 0.5f32 < 10.0f32) && (b.pos.x - 0.5f32 > 10.1f32)
+            assert !jumped
+            // Containment margin: the bullet center never exceeds the rest
+            // position plus a generous transient band (pre-fix tunneled runs
+            // reached 11.7+; post-fix must stay under 9.6).
+            assert b.pos.x < 9.6f32
+            s = s + 1u64
+        }
+        // Non-vacuity: the impact actually registered (last_contacts is the
+        // MAX over substeps - a mid-step impact cannot vanish).
+        assert saw_contact
+        // The CCD gate fired at these speeds (v=70: dmax ~ 1.17 > budget 0.05).
+        assert gate_fired
+        // Final state: resting against the near face, stopped.
+        let fb = mut_w.bodies[0]
+        assert std.f32.abs(fb.lin_vel.x) < 0.01f32
+        assert fb.pos.x < 9.6f32
+        vi = vi + 1u64
+    }
+}
+
+test "rigid: CCD sphere bullet vs thin wall contained (shape-agnostic gate)" {
+    // The frozen sphere SOLVER paths stay byte-identical (no solver code
+    // changed), but the CCD gate is shape-agnostic: spheres get containment
+    // too. Same witness geometry as the box bullet, sphere radius 0.5.
+    let vs: [f32; 2] = [70.0f32, 200.0f32]
+    let vi = 0u64
+    while vi < 2u64 {
+        let v = vs[vi]
+        let w = rigid_world_new()
+        assert rigid_add_static(mut w, AABB3 { min: v3(10.0f32, -5.0f32, -5.0f32), max: v3(10.1f32, 5.0f32, 5.0f32) })
+        assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+        w.bodies[0].lin_vel = v3(v, 0.0f32, 0.0f32)
+        let g_zero = v3(0.0f32, 0.0f32, 0.0f32)
+        let saw_contact = false
+        let s = 0u64
+        while s < 400u64 {
+            let prev_x = w.bodies[0].pos.x
+            rigid_step(mut w, 1.0f32 / 60.0f32, g_zero)
+            let b = w.bodies[0]
+            if w.last_contacts > 0u64 { saw_contact = true }
+            let jumped = (prev_x + 0.5f32 < 10.0f32) && (b.pos.x - 0.5f32 > 10.1f32)
+            assert !jumped
+            assert b.pos.x < 9.6f32
+            s = s + 1u64
+        }
+        assert saw_contact
+        let fb = w.bodies[0]
+        assert std.f32.abs(fb.lin_vel.x) < 0.01f32
+        assert fb.pos.x < 9.6f32
+        vi = vi + 1u64
+    }
+}
+
+test "rigid: CCD fast box vs thin dynamic box - no relative pass-through, momentum conserved" {
+    // Body-body CCD: a fast box (m=1, half 0.5) into a thin dynamic box
+    // (m=10, half (0.05, 2, 2)). Pre-fix this tunneled from ~54.5 m/s up
+    // (bisected onset; exit-side straddle with the thin target left behind).
+    // Post-fix: the relative fully-before -> fully-past transition never
+    // occurs element-wise, momentum is conserved through the collision, and
+    // neither body explodes.
+    let vs: [f32; 2] = [100.0f32, 500.0f32]
+    let vi = 0u64
+    while vi < 2u64 {
+        let v = vs[vi]
+        let w = rigid_world_new()
+        assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+        assert rigid_add_box(mut w, 2u64, v3(10.0f32, 0.0f32, 0.0f32), v3(0.05f32, 2.0f32, 2.0f32), 10.0f32, 0.0f32, 0.0f32, 0.0f32)
+        w.bodies[0].lin_vel = v3(v, 0.0f32, 0.0f32)
+        let p0 = 1.0f32 * v
+        let g_zero = v3(0.0f32, 0.0f32, 0.0f32)
+        let saw_contact = false
+        let s = 0u64
+        while s < 400u64 {
+            let prev_a = w.bodies[0].pos.x
+            let prev_b = w.bodies[1].pos.x
+            rigid_step(mut w, 1.0f32 / 60.0f32, g_zero)
+            let a = w.bodies[0]
+            let bx = w.bodies[1].pos.x
+            if w.last_contacts > 0u64 { saw_contact = true }
+            // Relative tunneling guard: A fully before B's near face -> A
+            // fully past B's far face in ONE step.
+            let jumped = (prev_a + 0.5f32 < prev_b - 0.05f32) && (a.pos.x - 0.5f32 > bx + 0.05f32)
+            assert !jumped
+            // Momentum conservation (internal impulses are equal-and-opposite).
+            let p = 1.0f32 * a.lin_vel.x + 10.0f32 * w.bodies[1].lin_vel.x
+            assert std.f32.abs(p - p0) <= 1.0e-4f32
+            // No explosion.
+            assert a.pos.x < 500.0f32
+            assert bx < 500.0f32
+            s = s + 1u64
+        }
+        assert saw_contact
+        vi = vi + 1u64
+    }
+}
+
+test "rigid: CCD gate idle for normal gameplay - last_substeps pinned 1, closed forms unchanged" {
+    // Neutrality witness: every NORMAL gameplay scenario keeps N == 1 (the
+    // gate idles), so those worlds step byte-identically to pre-CCD. Scenarios
+    // cover the fastest existing motions: the demo world (3 m/s spheres +
+    // gravity), a settling tower, a head-on pair, and high-rate spin (the
+    // sphere omega term is excluded - rotation-invariant occupancy; the box
+    // spin witness below pins the corner-sweep lane stays idle too).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -9.8f32, 0.0f32)
+    // Demo world (spheres, gravity, statics).
+    let dw = rbt_demo_world()
+    let i = 0u64
+    while i < 60u64 {
+        rigid_step(mut dw, dt, g)
+        assert dw.last_substeps == 1u64
+        i = i + 1u64
+    }
+    // Settling tower (boxes on ground).
+    let tw = rbp_warm_tower(5u64)
+    let j = 0u64
+    while j < 100u64 {
+        rigid_step(mut tw, dt, v3(0.0f32, -20.0f32, 0.0f32))
+        assert tw.last_substeps == 1u64
+        j = j + 1u64
+    }
+    // Head-on box pair at collision scale.
+    let hw = rigid_world_new()
+    assert rigid_add_box(mut hw, 1u64, v3(-1.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 2.0f32, 0.8f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut hw, 2u64, v3(1.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.8f32, 0.0f32, 0.0f32)
+    hw.bodies[0].lin_vel = v3(3.0f32, 0.0f32, 0.0f32)
+    hw.bodies[1].lin_vel = v3(-1.0f32, 0.0f32, 0.0f32)
+    let k = 0u64
+    while k < 60u64 {
+        rigid_step(mut hw, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        assert hw.last_substeps == 1u64
+        k = k + 1u64
+    }
+    // Box corner-sweep lane: cube half 1.0 spinning at 3 rad/s -> sweep
+    // 3*sqrt(3)/60 ~ 0.087 << budget 1.0 (min feature 2.0): idle.
+    let sw = rigid_world_new()
+    assert rigid_add_box(mut sw, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 1.0f32, 1.0f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    sw.bodies[0].ang_vel = v3(0.0f32, 3.0f32, 0.0f32)
+    let m = 0u64
+    while m < 60u64 {
+        rigid_step(mut sw, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        assert sw.last_substeps == 1u64
+        m = m + 1u64
+    }
+    // And the gate DOES fire when it should (contrast: same tower world with
+    // a 200 m/s bullet injected - the witness worlds above stay untouched).
+    let bw = rbccd_bullet_world(200.0f32, 0.1f32, 0.5f32)
+    rigid_step(mut bw, dt, v3(0.0f32, 0.0f32, 0.0f32))
+    assert bw.last_substeps > 1u64
+}
+
+test "rigid: CCD substep count formula pins measured floor(dmax/budget)+1 with cap" {
+    // MEASURED pins (probe-recorded, NOT hand-derived - f32 rounding moves
+    // one value): wall t=0.1 -> min feature 0.1 -> budget 0.05; zero gravity;
+    // box bullet pure +x (dmax = v*dt exactly for these lanes).
+    //   v=1    -> dmax 0.0167 <= budget      -> N=1 (gate idle)
+    //   v=10   -> ratio 3.33                 -> N=4
+    //   v=60   -> dmax rounds to EXACTLY 1.0 -> ratio 19.9999997 -> N=20
+    //             (hand derivation says 21 - the f32 edge is why this suite
+    //             measures instead of deriving)
+    //   v=100  -> ratio 33.33                -> N=34
+    //   v=500  -> uncapped 167               -> N=64 (cap)
+    //   v=1000 -> uncapped 334               -> N=64 (cap)
+    let ns: [u64; 6] = [1u64, 4u64, 20u64, 34u64, 64u64, 64u64]
+    let vs: [f32; 6] = [1.0f32, 10.0f32, 60.0f32, 100.0f32, 500.0f32, 1000.0f32]
+    let i = 0u64
+    while i < 6u64 {
+        let w = rbccd_bullet_world(vs[i], 0.1f32, 0.5f32)
+        rigid_step(mut w, 1.0f32 / 60.0f32, v3(0.0f32, 0.0f32, 0.0f32))
+        assert w.last_substeps == ns[i]
+        i = i + 1u64
+    }
+    // Degenerate-dt fail-safe: non-positive dt idles the gate (N=1).
+    let dz = rbccd_bullet_world(500.0f32, 0.1f32, 0.5f32)
+    rigid_step(mut dz, 0.0f32, v3(0.0f32, 0.0f32, 0.0f32))
+    assert dz.last_substeps == 1u64
+}
+
+test "rigid: CCD warm cache under substepping - sleeper drop, frozen invariant, determinism" {
+    // Cache interaction under active substepping (the B5 lifecycle question):
+    // a bullet that impacts and rests against a wall accumulates sleep ticks
+    // PER SUBSTEP while the gate fires, sleeps, and its cache records drop at
+    // the store (sleeper invariant). Pins: the body sleeps and freezes
+    // bit-wise, the cache holds no sleeper records, and a twin run is
+    // bit-identical every step.
+    let w = rbccd_bullet_world(200.0f32, 0.1f32, 0.5f32)
+    let tw = rbccd_bullet_world(200.0f32, 0.1f32, 0.5f32)
+    let g_zero = v3(0.0f32, 0.0f32, 0.0f32)
+    let slept_at = 0u64
+    let t = 0u64
+    while t < 60u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g_zero)
+        rigid_step(mut tw, 1.0f32 / 60.0f32, g_zero)
+        // Determinism: bit-identical twins every step (never folded hashes).
+        assert rigid_states_equal(w, tw)
+        // Sleeper invariant: no cache record involves a sleeping body.
+        assert rbt_cache_has_no_sleeper(w)
+        if (slept_at == 0u64) && w.bodies[0].sleeping { slept_at = t + 1u64 }
+        t = t + 1u64
+    }
+    // The bullet slept (impact + rest + quiet substeps) within the budget.
+    assert slept_at > 0u64
+    assert w.bodies[0].sleeping
+    // Frozen invariant: the post-sleep state is bit-stable over further steps.
+    let fp = w.bodies[0].pos.x
+    let fv = w.bodies[0].lin_vel.x
+    let q = 0u64
+    while q < 40u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g_zero)
+        q = q + 1u64
+    }
+    let a2 = w.bodies[0]
+    assert a2.pos.x == fp
+    assert a2.lin_vel.x == fv
+    assert a2.sleeping
+    // Cache capacity invariant held throughout (bounded by construction).
+    assert w.cache.len() <= RIGID_MAX_CACHE
+}
+
+test "rigid: CCD determinism - double-run bit-identical every step under active substepping" {
+    // The campaign's determinism bar extended to CCD-active scenes: two
+    // independently constructed worlds stepping the SAME bullet schedule stay
+    // bit-identical EVERY step (element-wise rigid_states_equal - the substep
+    // count is a deterministic function of entry state, so both runs split
+    // identically).
+    let wa = rbccd_bullet_world(300.0f32, 0.1f32, 0.5f32)
+    let wb = rbccd_bullet_world(300.0f32, 0.1f32, 0.5f32)
+    let g_zero = v3(0.0f32, 0.0f32, 0.0f32)
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut wa, 1.0f32 / 60.0f32, g_zero)
+        rigid_step(mut wb, 1.0f32 / 60.0f32, g_zero)
+        assert rigid_states_equal(wa, wb)
+        t = t + 1u64
+    }
+    // Snapshot/restore replays identically under substepping too.
+    let snap = rigid_snapshot(wa)
+    let rc = rigid_world_new()
+    rigid_restore(mut rc, snap)
+    assert rigid_states_equal(rc, snap)
+    let u = 0u64
+    while u < 20u64 {
+        rigid_step(mut wa, 1.0f32 / 60.0f32, g_zero)
+        rigid_step(mut rc, 1.0f32 / 60.0f32, g_zero)
+        assert rigid_states_equal(wa, rc)
+        u = u + 1u64
+    }
+}

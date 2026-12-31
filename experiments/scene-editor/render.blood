@@ -43,6 +43,12 @@ const PREV_H: u64 = 296u64
 const ROW_H: u64 = 12u64
 const INDENT: u64 = 10u64
 const STATUS_Y: u64 = 584u64
+// Property-panel row geometry (Arc D deepening part 3): the whitelisted-field
+// rows paint top-to-bottom from PROP_ROW_Y at PROP_ROW_H spacing - the numeric
+// inline-edit overlay boxes EXACTLY these rows (shared constants keep the
+// panel and its overlay aligned by construction).
+const PROP_ROW_Y: u64 = 96u64
+const PROP_ROW_H: u64 = 14u64
 
 // Palette (dark editor chrome).
 const BG_R: u8 = 22u8
@@ -156,7 +162,13 @@ fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, sel
 }
 
 /// Property panel: selected node's identity, whitelisted fields and its
-/// inspector properties (key: value lines - the font has no '=' glyph).
+/// inspector properties (key: value lines - the font has no '=' glyph). The
+/// field rows paint the FULL whitelist via the core's se_field_list (the
+/// single source of truth shared with the numeric inline editor; body_trigger
+/// joins the painted rows in Arc D deepening part 3 so the panel mirrors the
+/// whitelist exactly - the 12th row shifted the inspector header down 14px,
+/// which every existing BMP assertion tolerates: they are all self-referential
+/// determinism/diff probes, never golden bytes).
 fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64) {
     niubee.runtime.fb_fill_rect(mut fb, PROP_X, MENUBAR_H + 4u64, PROP_W, STATUS_Y - MENUBAR_H - 4u64, PANEL_R, PANEL_G, PANEL_B)
     se_text(mut fb, "PROPERTIES", 294.0f32, 28.0f32, 1.0f32, DIM_R, DIM_G, DIM_B)
@@ -170,24 +182,20 @@ fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, se
     se_text(mut fb, "NAME: ${nname}", 294.0f32, 60.0f32, 1.0f32, INK_R, INK_G, INK_B)
     let plabel = if nparent.len() == 0u64 { "-" } else { nparent }
     se_text(mut fb, "PARENT: ${plabel}", 294.0f32, 74.0f32, 1.0f32, INK_R, INK_G, INK_B)
-    // Transform + body fields (whitelisted editor-editable set).
-    let keys = Vec.new<str>()
-    keys.push("px".clone()); keys.push("py".clone()); keys.push("pz".clone())
-    keys.push("qx".clone()); keys.push("qy".clone()); keys.push("qz".clone()); keys.push("qw".clone())
-    keys.push("body_half".clone()); keys.push("body_grav".clone())
-    keys.push("mesh".clone()); keys.push("has_body".clone())
-    let y = 96.0f32
+    // Transform + body fields (the FULL whitelisted set, canonical order).
+    let keys = niubee.runtime.se_field_list()
+    let y = PROP_ROW_Y.to_f32()
     let k = 0u64
     while k < keys.len() {
         let kname = keys[k].clone()
         let v_opt = niubee.runtime.se_get_field(d, selected, kname.clone())
         let vtxt = ""
         if v_opt is .Some(v) { vtxt.push("${v}") } else { vtxt.push("-") }
-        se_text(mut fb, "${kname}: ${vtxt}", 294.0f32, y + (k.to_f32() * 14.0f32), 1.0f32, INK_R, INK_G, INK_B)
+        se_text(mut fb, "${kname}: ${vtxt}", 294.0f32, y + (k.to_f32() * PROP_ROW_H.to_f32()), 1.0f32, INK_R, INK_G, INK_B)
         k = k + 1u64
     }
     // Inspector properties.
-    let py = y + 11.0f32 * 14.0f32 + 8.0f32
+    let py = y + keys.len().to_f32() * PROP_ROW_H.to_f32() + 8.0f32
     se_text(mut fb, "INSPECTOR PROPS", 294.0f32, py, 1.0f32, DIM_R, DIM_G, DIM_B)
     let props = niubee.runtime.se_props_of(d, selected)
     if props.len() == 0u64 {
@@ -335,6 +343,38 @@ fn se_r_edit_field(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDo
     niubee.runtime.fb_fill_rect(mut fb, cx, ry + 2u64, 1u64, ROW_H - 4u64, 250u8, 250u8, 250u8)
 }
 
+/// Numeric inline-edit overlay (Arc D deepening part 3): the buffer painted
+/// over the PROPERTY panel row of the field being edited - Godot-inspector
+/// shape (the numeric twin of the string field edits a PROPERTY, so the box
+/// belongs on the property row, not the tree row). Same visual language as
+/// the tree-row overlay (dark fill + 1px accent borders + caret) so one visual
+/// grammar covers both inline editors; the label carries the field key with
+/// the ':' separator convention (the bitmap font has no '=' glyph). The row
+/// lookup walks the SAME canonical se_field_list the panel paints from, so
+/// box and row stay aligned by construction; an unknown field (unreachable
+/// through the whitelist path) falls back to the first row - on-screen, never
+/// off-panel.
+fn se_r_edit_field_num(mut fb: niubee.runtime.Framebuffer, field: str, text: str, cursor: u64) {
+    let fl = niubee.runtime.se_field_list()
+    let row = 0u64
+    let i = 0u64
+    while i < fl.len() {
+        if fl[i] == field { row = i }
+        i = i + 1u64
+    }
+    // Box the field's panel row: rows paint at PROP_ROW_Y + k * PROP_ROW_H
+    // with the text at the row top; the box spans the text line (-2px pad).
+    let ry = PROP_ROW_Y + row * PROP_ROW_H - 2u64
+    niubee.runtime.fb_fill_rect(mut fb, PROP_X + 2u64, ry, PROP_W - 4u64, ROW_H, 40u8, 52u8, 84u8)
+    niubee.runtime.fb_fill_rect(mut fb, PROP_X + 2u64, ry, PROP_W - 4u64, 1u64, ACC_R, ACC_G, ACC_B)
+    niubee.runtime.fb_fill_rect(mut fb, PROP_X + 2u64, ry + ROW_H - 1u64, PROP_W - 4u64, 1u64, ACC_R, ACC_G, ACC_B)
+    let tx = 294u64
+    se_text(mut fb, "${field}: ${text}", tx.to_f32(), (ry + 2u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
+    // Caret after the typed text (prefix = field key + ": ").
+    let cx = tx + (field.len() + 2u64 + cursor) * 6u64 + 1u64
+    niubee.runtime.fb_fill_rect(mut fb, cx, ry + 2u64, 1u64, ROW_H - 4u64, 250u8, 250u8, 250u8)
+}
+
 /// Renderer-facing snapshot of the play instance (Arc D play-in-editor): the
 /// loop owns the live SePlay and builds this view per frame; the renderer
 /// borrows it. body_pos carries each physics body's CURRENT simulated
@@ -384,14 +424,26 @@ fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: n
     se_text(mut fb, "PLAYING TICK:${pv.ticks} BODIES:${pv.bodies}", 648.0f32, (PREV_Y + PREV_H).to_f32() + 6.0f32, 1.0f32, WARN_R, WARN_G, WARN_B)
 }
 
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, pv: SePlayView, play_plan: niubee.runtime.RPlan) -> niubee.runtime.Framebuffer {
+/// edit_field (Arc D deepening part 3): non-empty ONLY while a NUMERIC inline
+/// field is open - it selects the overlay target (property-panel row of the
+/// named field). String edits pass "" and keep the tree-row overlay.
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
     se_r_tree(mut fb, d, selected, collapsed)
-    if edit_active {
+    if edit_active && edit_field.len() == 0u64 {
+        // String-edit overlay: the tree-row field (stage 2). Painted BEFORE
+        // the property panel - no overlap (tree vs property regions).
         se_r_edit_field(mut fb, d, selected, collapsed, edit_text, edit_cursor)
     }
     se_r_props(mut fb, d, selected)
+    if edit_active && edit_field.len() > 0u64 {
+        // Numeric-edit overlay (Arc D deepening part 3): painted AFTER the
+        // property panel - se_r_props repaints the whole panel rect, so an
+        // earlier pass would be erased (defect caught by the pixel probe
+        // before staging).
+        se_r_edit_field_num(mut fb, edit_field, edit_text, edit_cursor)
+    }
     if pv.active {
         se_r_preview_play(mut fb, pv, play_plan)
     } else {
