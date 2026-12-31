@@ -351,4 +351,116 @@ int nh3d_shadow_set_light(const Nh3dHost *h, const float *dir);
 int nh3d_shadow_set_volume(const Nh3dHost *h, float half_extent,
                            float z_near, float z_far);
 
+// ---- U2 core-mediated depth-consuming post-FX (round 102): depth fog ------
+// The flagship consumer of the signed-off depth channel as a POST-FX input: a
+// full-screen-quad pass that consumes the SCENE depth texture INSIDE a second
+// render pass and composites depth-based fog into the scene target. This is
+// the sanctioned alternative recorded in the gap analysis (item #1 after round
+// 101) for the module-internal depth textures: instead of exporting raw views
+// (no external pipeline can bind them today), the CORE mediates depth
+// consumption - callers drive the effect through this entry and the depth
+// channel stays module-internal. The flagship effect is depth-based FOG: a
+// port of the engine's CPU-lane fog model (rplan_rasterize_fog,
+// runtime/render_comp.blood - a linear ramp between a start and an end depth
+// mixing the shaded color toward a fog color) to the GPU depth channel, with
+// two extensions: (1) the depth input is the EXACT stored depth texel (not a
+// per-triangle mean NDC depth), linearized to view distance; (2) a caller-
+// supplied density multiplier. It ALSO closes the PBR/linearization gap item
+// (NDC-z -> linear view distance) as a documented byproduct: nh3d_linearize
+// below is the reusable helper.
+//
+// CAP-BIT DECISION (round 102; follows the round-101 precedent): NO new
+// capability bit. The fog pass adds no new resource/usage SHAPE on any pre-
+// existing resource - it SAMPLES the scene depth texture (TextureBinding
+// usage, live since round 98 / cap bit1) and renders into the scene color
+// target (RenderAttachment, already present); its pipeline/sampler/quad/uniform
+// resources are created LAZILY and fail closed within this entry, so a device
+// rejecting them fails ONLY this entry (rc 1) and never the pre-existing lanes
+// - the same isolation round 98's sampling pipeline has. The prerequisite
+// capability is therefore bit1 (HD_CAP_DEPTH_SAMPLED, depth texture sampleable),
+// checked by the hd_postfx_depth_fog wrapper before any FFI crossing. A new
+// bit would report nothing bit1 does not already certify.
+//
+// FOG MODEL (documented; LINEAR ramp - preferred for oracle-exactness over an
+// exponential): with `dist` the linearized view distance at the fragment,
+//     ramp   = clamp((dist - fog_z_near) / (fog_z_far - fog_z_near), 0, 1)
+//     factor = clamp(density * ramp, 0, 1)
+//     out    = scene * (1 - factor) + fog_rgb * factor        (per RGB channel)
+// density = 1 reduces the model EXACTLY to the CPU-lane rplan_rasterize_fog
+// ramp (fog_z_near/fog_z_far play fog_start/fog_end); density scales the ramp
+// (density > 1 saturates via the factor clamp; negative density is refused).
+// The blend is realized by PREMULTIPLIED output + fixed-function blend state
+// (the fragment writes (fog_rgb * factor, factor); color AND alpha blend
+// src=One, dst=OneMinusSrcAlpha, operation Add), so the hardware computes
+// exactly the mix above against the LOADED scene content - no scene-color
+// texture binding is needed (the pass LOADS the scene target and blends into
+// it). Alpha: the scene target is opaque (a=1) on every current host, so the
+// blended alpha stays 1.
+//
+// LINEARIZATION HELPER (nh3d_linearize; closes the PBR/linearization gap item
+// as a byproduct). The scene projection is runtime/math3d.blood
+// mat4_perspective (GL-style layout m10=(zf+zn)/(zn-zf), m14=2*zf*zn/(zn-zf));
+// per the round-99 readback finding (verified on real Metal), the depth texture
+// stores the raw clip_z/w value, treated as NDC-z in [0,1] (cleared background
+// exactly 1.0). Inverting z = -m10 + m14/d for the view distance d gives
+//     d(z) = 2*zn*zf / ((zn + zf) - z*(zf - zn))
+// which maps z=1 -> d=zf exactly and z=0 -> d = 2*zn*zf/(zn+zf) (the harmonic
+// mean; the GL-style NDC-z zero-crossing). VALID RANGE: z in [0,1] (the depth
+// buffer's stored range), i.e. d in [2*zn*zf/(zn+zf), zf]; the denominator is
+// >= 2*zn > 0 over that range, so there is no division by zero. NOTE this is
+// NOT the naive WebGPU-matrix form zn*zf/(zf - z*(zf-zn)): that inverts a
+// DIFFERENT (true [0,1]-mapping) projection matrix and would linearize this
+// engine's stored depths to wrong distances (e.g. z=0.9019019 -> ~1.0099
+// instead of the correct 2.0 for the verified occlusion scene). The formula
+// above is derived from THIS engine's actual matrix and matches the round-99
+// recorded probe values exactly (0.9019019 -> 2.0, 0.9686353 -> 6.0).
+//
+// PASS SHAPE (mirrors nh3d_depth_sample's lazy-ensure): a dedicated pipeline +
+// nearest/non-filtering sampler + full-screen quad buffer + uniform buffer, all
+// created lazily by nh3d_pfog_ensure on the first call - the existing init path
+// (nh3d_ensure) gains ZERO new failure modes. The pass has NO depth attachment
+// (the depth texture is READ-ONLY via the binding) and NO color-target format
+// change (BGRA8Unorm house convention). loadOp=Load preserves the rendered
+// scene as the blend destination. PRECONDITION (caller discipline, mirrors
+// nh3d_depth_sample): call AFTER the depth-tested draws whose depth you want to
+// fog - the pass reads the last-drawn frame's depth and composites over the
+// last-drawn scene color. The WGSL was pre-verified on macOS arm64 /
+// wgpu-native v29 BEFORE shipping (standalone probe: module parse + blend-state
+// pipeline + bind group + Load-blend pass + closed-form byte agreement all
+// validate on real Metal; the house abort trap makes pre-verification mandatory
+// for new WGSL).
+///
+/// Round 102 core-mediated depth-consuming post-FX: depth-based fog. Samples
+/// the scene depth texture, linearizes each fragment's stored depth to view
+/// distance (nh3d_linearize above), computes the documented linear-ramp fog
+/// factor, and blends the scene color toward `fog_rgb` by that factor into the
+/// scene target (premultiplied blend; see the section note). PARAMETERS:
+///   density       fog density multiplier; finite and >= 0 (negative / NaN /
+///                 inf refused). factor = clamp(density * ramp, 0, 1), so
+///                 density > 1 saturates and density = 1 is CPU-lane parity.
+///   fog_z_near    fog ramp START in linearized view distance; finite, >= 0.
+///   fog_z_far     fog ramp END in linearized view distance; finite, > fog_z_near.
+///   proj_z_near   the projection's near plane the scene was drawn with
+///                 (mat4_perspective znear); finite, > 0. Parameterizes the
+///                 linearization (callers never build it themselves).
+///   proj_z_far    the projection's far plane (mat4_perspective zfar); finite,
+///                 > proj_z_near.
+///   fog_rgb       pointer to 3 floats: the fog color the scene blends toward,
+///                 in the same [0,1]-ish space as the scene target (finite
+///                 components required; out-of-range components saturate on the
+///                 UNORM store - documented, not refused).
+/// FAIL-CLOSED REFUSALS (documented rc form; validated BEFORE any GPU work or
+/// state mutation - a refusal leaves the scene target byte-identical): NULL
+/// host/device/queue/scene_view/fog_rgb, any non-finite scalar or fog component,
+/// density < 0, fog_z_near < 0, fog_z_far <= fog_z_near, proj_z_near <= 0, or
+/// proj_z_far <= proj_z_near -> rc 1. REQUIRES caps bit1 (HD_CAP_DEPTH_SAMPLED;
+/// prefer the hd_postfx_depth_fog wrapper, which validates the bit + shape
+/// before FFI). Returns 0 on success, 1 on refusal or lazy-resource failure
+/// (fail closed). Single-threaded-main assumption matches the rest of the
+/// module.
+int nh3d_postfx_depth_fog(const Nh3dHost *h, float density,
+                          float fog_z_near, float fog_z_far,
+                          float proj_z_near, float proj_z_far,
+                          const float *fog_rgb);
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

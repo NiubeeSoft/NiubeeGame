@@ -345,3 +345,55 @@ pub fn hd_shadow_set_volume(half_extent: f32, z_near: f32, z_far: f32) -> bool n
     let rc = NiubeeDepth3d.nh3d_shadow_set_volume_3d(half_extent, z_near, z_far)
     hd_rc_ok(rc)
 }
+
+// ---- U2 core-mediated depth-consuming post-FX (round 102): depth fog -------
+// The flagship consumer of the signed-off depth channel as a post-FX input: a
+// full-screen-quad pass that SAMPLES the scene depth texture inside a second
+// render pass and composites depth-based fog into the scene target. This is the
+// sanctioned alternative (gap-analysis item #1 after round 101) for the
+// module-internal depth textures: the CORE mediates depth consumption instead of
+// exporting raw views. The fog MODEL ports the engine's CPU-lane fog
+// (rplan_rasterize_fog, runtime/render_comp.blood - linear ramp between a start
+// and end depth mixing toward a fog color) to the GPU depth channel, with the
+// exact stored depth texel linearized to view distance (nh3d_linearize) and a
+// density multiplier; density 1 is exact CPU-lane parity. It also closes the
+// PBR/linearization gap item (NDC-z -> linear view distance) as a byproduct.
+//
+// CAP-BIT DECISION (round 102; round-101 precedent): NO new capability bit. The
+// fog pass adds no new resource/usage SHAPE on any pre-existing resource - it
+// samples the depth texture (cap bit1, live since round 98) and renders into the
+// scene color target (RenderAttachment, already present); its pipeline/sampler/
+// quad/uniform resources are created lazily C-side and fail closed WITHIN the
+// entry. The prerequisite is therefore cap bit1 (HD_CAP_DEPTH_SAMPLED), gated
+// here before any FFI crossing. A new bit would report nothing bit1 does not
+// already certify.
+
+/// Round 102 core-mediated depth-consuming post-FX: depth-based fog. Refuses
+/// closed BEFORE crossing FFI unless the sampleable-depth capability bit (bit1)
+/// is set - the fog pass samples the scene depth texture, so bit1 is exactly its
+/// prerequisite (NO new cap bit; see the section note). Local gates: `fog_rgb`
+/// must hold at least 3 entries (shape), and the trivially-checkable numeric
+/// domain (density >= 0, 0 <= fog_z_near < fog_z_far, 0 < proj_z_near <
+/// proj_z_far) refuses bad scenes without an FFI crossing - NaN inputs fail the
+/// comparisons closed (the hd_shadow_set_volume pattern). The AUTHORITATIVE
+/// numeric validation lives C-side as the single source of truth
+/// (nh3d_postfx_depth_fog re-validates every parameter including finiteness;
+/// rc 1 maps to false here). PARAMETERS (all in the units documented on
+/// nh3d_postfx_depth_fog_3d): density (finite >= 0; factor = clamp(density*ramp,
+/// 0, 1), > 1 saturates, = 1 is CPU-lane parity), fog_z_near / fog_z_far (ramp
+/// range in linearized view distance), proj_z_near / proj_z_far (the projection
+/// clip range the scene was drawn with - parameterizes the linearization),
+/// fog_rgb (3 floats, the fog color). PRECONDITION: call AFTER the depth-tested
+/// draws whose depth you want to fog (the pass reads the last-drawn frame's
+/// depth and composites over the last-drawn scene color). Returns true only for
+/// the documented success rc.
+pub fn hd_postfx_depth_fog(density: f32, fog_z_near: f32, fog_z_far: f32,
+                           proj_z_near: f32, proj_z_far: f32,
+                           fog_rgb: [f32]) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_sampleable() { return false }
+    if fog_rgb.len() < 3u64 { return false }
+    if !(density >= 0.0f32) || !(fog_z_near >= 0.0f32) || !(fog_z_far > fog_z_near) || !(proj_z_near > 0.0f32) || !(proj_z_far > proj_z_near) { return false }
+    let rc = NiubeeDepth3d.nh3d_postfx_depth_fog_3d(density, fog_z_near, fog_z_far,
+                                                     proj_z_near, proj_z_far, fog_rgb)
+    hd_rc_ok(rc)
+}

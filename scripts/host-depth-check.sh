@@ -44,6 +44,33 @@
 #          the receiver's own depth there and below the lit-receiver texel;
 #          background texel reads cleared 1.0 exactly; bounds + cleared-
 #          fraction counter; refusal/truncation forms on both entries.
+#          ROUND 102 EXTENSION (core-mediated depth-consuming post-FX - depth
+#          fog): section M runs LAST (R101 neutrality convention). M1 re-renders
+#          the occlusion scene, snapshots the pre-fog frame, reads back the
+#          EXACT depths (R99 lane) and feeds them into an INDEPENDENT closed-form
+#          oracle (fog_linearize: d = 2*zn*zf/((zn+zf) - z*(zf-zn)), the inverse
+#          of the engine's GL-style mat4_perspective storing clip_z/w per the R99
+#          finding; then the LINEAR ramp + premultiplied blend, parity with the
+#          CPU-lane rplan_rasterize_fog model at density 1): the near probe
+#          (d=2.000000, factor 0) must stay BYTE-IDENTICAL, the far probe
+#          (d=6.000009, factor 0.750002) must shift toward the green fog color by
+#          the closed-form amount from the snapshot's own bytes (pre (0,0,255) ->
+#          post (0,191,64), tolerance 1 for UNORM rounding), and the cleared
+#          background (depth exactly 1.0 -> d=zfar -> factor clamped 1) must be
+#          PURE fog color exactly. M2 refusal battery (negative density /
+#          near>=far / NaN density / NaN fog color / NULL fog_rgb / proj
+#          near>=far / negative fog near -> rc 1) with an element-wise
+#          two-snapshot compare proving the scene target is byte-identical.
+#          M3 MONOTONICITY along a depth gradient: three concentric camera-facing
+#          quads at view distances 2/5/8 (disjoint visible bands, probes
+#          (32,32)/(47,32)/(50,32)), per-probe closed-form blend matches (f =
+#          0.125/0.500/0.875, alpha preserved) AND the L1 fog shift is
+#          non-decreasing with distance (measured 48/191/335, strictly
+#          increasing). The fog WGSL/pipeline/blend shape was pre-verified on
+#          real Metal via a standalone probe BEFORE shipping (abort-trap
+#          discipline): module parse + blend-state pipeline + bind group +
+#          loadOp=Load blend destination + f32 depth sample + closed-form byte
+#          agreement, all green.
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -97,6 +124,19 @@
 #          through the hd_ wrappers (shape-gate + zero-length refusals,
 #          element-wise no-mutation snapshot, invalidation, new-direction
 #          oracle, default-restore via HD_SHADOW_LIGHT_DEF_* constants).
+#          ROUND 102 EXTENSION (depth fog through the hd_ wrapper): a fog block
+#          runs LAST (neutrality by construction). It re-draws the cube scene
+#          fresh, snapshots the pre-fog frame, reads back the exact depths, and
+#          drives hd_postfx_depth_fog (green fog, ramp [2,4] view distance,
+#          density 1) - asserting the near cube's front-face pixel (distance 1.5,
+#          factor 0) stays within tolerance 1 of its pre-fog bytes, the far
+#          cube's front-face pixel (distance 3.5, factor 0.75) shifts toward the
+#          fog color by the closed-form amount (exact readback depth fed into
+#          fog_lin/fog_clamp01), the L1 shift ordering near <= far holds (two-
+#          point monotonicity mirror; the gradient monotonicity lives in leg 3),
+#          and the local refuse-before-FFI gates (negative density / near>=far /
+#          short fog_rgb) all refuse closed. NaN refusal coverage lives in leg 3
+#          (the authoritative numeric validation is C-side).
 #
 # WHY NATIVE-ONLY (documented gaps, do NOT fake these legs):
 #   - Windows: the win host lacks the offscreen readback family
@@ -198,6 +238,32 @@
 # 0/255/255, phase-C (0,0,0)/(0,0,255)/255; leg-4 near=221 far=241,
 # readback 0.8685352/0.944802, witness 0.001868546, shadow occ=0.5443425,
 # viz 0/255/255, counters red=1296 blue=2541).
+# Teeth record (round 102, core-mediated depth-consuming post-FX - depth fog):
+# three independent mutations, each confirmed firing before reverting - (A) leg-3
+# M1 near-pixel expectation inverted (byte-identical mndiff == 0 -> mndiff != 0,
+# i.e. EXPECT a fog shift where the factor is provably 0): FAIL exit 1 at leg 3
+# ("MUTANT-A near pixel expected fog-shifted") - fires on CORRECT data, proving
+# the near-invariance assert is load-bearing; (B) leg-3 M3 monotonicity direction
+# inverted (non-decreasing qsh[0] <= qsh[1] <= qsh[2] -> non-increasing >=): FAIL
+# exit 1 at leg 3 ("MUTANT-B monotonicity direction inverted") on the measured
+# strictly-increasing shifts 48/191/335 - fires on CORRECT data, proving the
+# gradient-monotonicity comparison direction is load-bearing; (C) leg-4 fog
+# near-pixel expectation inverted (ndiff != 0 -> ndiff == 0, expect a shift where
+# factor 0 holds): FAIL exit 1 at leg 4 ("MUTANT-C fog near pixel expected
+# fog-shifted (ndiff=0)") - fires on CORRECT data, proving the Blood-leg
+# near-invariance assert is load-bearing too. Neutrality evidence: every pre-
+# existing leg value stays BYTE-IDENTICAL to the pre-change baseline (leg-3
+# red=784 blue=1332, readback 0.901901901/0.968635321, witness 0.000058889,
+# shadow occ=0.558962941, cleared=238047, viz 0/255/255, phase-C (0,0,0)/
+# (0,0,255)/selfR=255, K/L texels+values unchanged; leg-4 near=221 far=241,
+# readback 0.8685352/0.944802, witness 0.001868546, shadow occ=0.5443425, viz
+# 0/255/255, counters red=1296 blue=2541) - the new fog legs run LAST so
+# neutrality holds by construction. Fog-leg measured values (first green run):
+# M1 near d=2.000000 f=0 (byte-identical), far d=6.000009 f=0.750002 pre
+# (0,0,255) -> post (0,191,64) (closed-form round(255*0.75)=191 / round(255*
+# 0.25)=64, tolerance 1), bg d=100.001526 f=1 pure fog exact; M3 gradient
+# f=0.125000/0.500000/0.875002 shift=48/191/335; leg-4 near d=1.5000006 f=0
+# shift=0, far d=3.500004 f=0.750002 shift=297.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -321,6 +387,8 @@ extern int nh3d_shadow_readback_3d(float *out, uint64_t max_samples);
 extern int nh3d_shadow_viz_3d(const float *probes, uint64_t nprobes, const float *view_proj);
 extern int nh3d_shadow_set_light_3d(const float *dir);
 extern int nh3d_shadow_set_volume_3d(float half_extent, float z_near, float z_far);
+extern int nh3d_postfx_depth_fog_3d(float density, float fog_z_near, float fog_z_far,
+                                    float proj_z_near, float proj_z_far, const float *fog_rgb);
 
 #define W 64
 #define H 64
@@ -476,6 +544,29 @@ static int sh_texel_v(const float *L, float px, float py, float pz, float half) 
     int tx = (int)floorf(u * 512.0f);
     int ty = (int)floorf(v * 512.0f);
     return ty * 512 + tx;
+}
+
+// ---- Round-102 fog oracles (section M) ---------------------------------------
+// INDEPENDENT closed-form implementation of the documented fog model
+// (render3d_common.h): linearize the stored depth (NDC-z [0,1], engine
+// projection convention) to view distance, then the LINEAR ramp + premultiplied
+// blend. fog_linearize inverts z = -m10 + m14/d (the engine's GL-style
+// mat4_perspective storing clip_z/w - the R99 convention): d = 2*zn*zf /
+// ((zn+zf) - z*(zf-zn)); anchors z=1 -> d=zf exactly, z=0 -> the harmonic mean
+// 2*zn*zf/(zn+zf). fog_expect_byte: the UNORM-stored blend result
+// round(fog_c*255*f + scene_byte*(1-f)) - lrintf's round-to-nearest-even
+// matches the hardware store (the standalone probe measured delta 0 with this
+// exact formula on real Metal).
+static float fog_linearize(float z, float zn, float zf) {
+    return 2.0f * zn * zf / ((zf + zn) - z * (zf - zn));
+}
+
+static float fog_clamp01(float v) {
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
+static int fog_expect_byte(float f, float fog_c, int scene_byte) {
+    return (int)lrintf(fog_c * 255.0f * f + (float)scene_byte * (1.0f - f));
 }
 
 int main(void) {
@@ -954,6 +1045,163 @@ int main(void) {
     // L4 restore the default volume (module state ends at the round-100
     // defaults - hygiene for any future legs).
     CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "L restore default volume rc");
+    // M. Round 102: core-mediated depth-consuming post-FX - DEPTH FOG. Runs
+    // LAST (R101 neutrality convention): every assert above stays byte-identical.
+    // The fog pass samples the scene depth texture, linearizes each fragment's
+    // stored depth to view distance (the engine-convention helper documented in
+    // render3d_common.h), computes the LINEAR-ramp factor (CPU-lane
+    // rplan_rasterize_fog parity at density 1), and premultiplied-blends the
+    // scene color toward the fog color into the scene target. Three parts:
+    //   M1 closed-form blend asserts on the occlusion scene: the EXACT R99
+    //      readback depths feed the linearization+ramp+blend formulas; the near
+    //      probe (factor 0) must stay BYTE-IDENTICAL, the far probe must shift
+    //      toward the fog color by the closed-form amount, and the cleared
+    //      background (depth exactly 1.0 -> d = zfar) must saturate to pure fog.
+    //   M2 refusal forms (negative density / near>=far / NaN / NULL / bad
+    //      projection range) -> rc 1 with an ELEMENT-WISE two-snapshot compare
+    //      proving the scene target is untouched.
+    //   M3 MONOTONICITY along a depth gradient: three concentric camera-facing
+    //      quads at view distances 2/5/8 (disjoint visible bands), per-probe
+    //      closed-form blend matches AND the L1 fog shift is non-decreasing
+    //      with distance.
+    // M1 -------------------------------------------------------------------------
+    CHECK(nh3d_draw_mesh_list_3d(verts, 16, idx, 12, voff, vn, ioff, inn, 2, vp, light, 1.0f, 1) == 0, "M occlusion re-draw rc");
+    static uint8_t mpa[W * H * 4], mpb[W * H * 4];
+    CHECK(nh_composite() == 0, "M pre-fog composite rc");
+    CHECK(nh_copy_pixels(mpa, (size_t)n) == 0, "M pre-fog snapshot");
+    static float mdr[W * H];
+    int mnr = nh3d_depth_readback_3d(mdr, (uint64_t)(W * H));
+    CHECK(mnr == W * H, "M depth readback count");
+    float mrn = mdr[32 * 64 + 32];   // near quad center (view distance ~2)
+    float mrf = mdr[32 * 64 + 50];   // far quad ring (view distance ~6)
+    float mrb = mdr[2 * 64 + 2];     // cleared background (exactly 1.0)
+    // Depth cross-checks against the scene projection (R99 tolerance).
+    float men2 = (m10 * -2.0f + m14) / 2.0f;
+    float mef6 = (m10 * -6.0f + m14) / 6.0f;
+    CHECK(fabsf(mrn - men2) <= 0.0002f, "M near depth matches projection");
+    CHECK(fabsf(mrf - mef6) <= 0.0002f, "M far depth matches projection");
+    CHECK(mrb == 1.0f, "M background depth exactly 1.0");
+    // Fog parameters: GREEN fog, ramp [3,7] in view distance, density 1 (exact
+    // CPU-lane parity). Expected factors: near d~2 -> 0 (below the ramp start);
+    // far d~6 -> 0.75; background d=zfar=100 -> clamped 1 (pure fog).
+    const float mfg[3] = { 0.0f, 1.0f, 0.0f };
+    CHECK(nh3d_postfx_depth_fog_3d(1.0f, 3.0f, 7.0f, 0.1f, 100.0f, mfg) == 0, "M fog pass rc");
+    CHECK(nh_composite() == 0, "M post-fog composite rc");
+    CHECK(nh_copy_pixels(mpb, (size_t)n) == 0, "M post-fog snapshot");
+    // Feed the EXACT readback depths into the independent oracle formulas
+    // (linearization -> ramp -> premultiplied blend), never hardcoded factors.
+    float mdn = fog_linearize(mrn, 0.1f, 100.0f);
+    float mdf = fog_linearize(mrf, 0.1f, 100.0f);
+    float mdb = fog_linearize(mrb, 0.1f, 100.0f);
+    float mfn = fog_clamp01((mdn - 3.0f) / 4.0f);
+    float mff = fog_clamp01((mdf - 3.0f) / 4.0f);
+    float mfb = fog_clamp01((mdb - 3.0f) / 4.0f);
+    printf("[hdcheck] M fog near d=%.6f f=%.6f far d=%.6f f=%.6f bg d=%.6f f=%.6f\n",
+           (double)mdn, (double)mfn, (double)mdf, (double)mff, (double)mdb, (double)mfb);
+    // (a1) NEAR: factor 0 -> the pixel must stay BYTE-IDENTICAL (all four
+    // channels; the blend with src=(0,0,0,0) is the identity on UNORM storage).
+    size_t mni = ((size_t)32 * 64 + 32) * 4;
+    int mndiff = 0;
+    for (int c = 0; c < 4; c++) { if (mpb[mni + c] != mpa[mni + c]) mndiff++; }
+    CHECK(mndiff == 0, "M near pixel byte-identical (fog factor 0)");
+    // (a2) FAR: shifted toward the fog color by the CLOSED-FORM amount computed
+    // from the snapshot's own scene bytes (self-calibrated, no tile table).
+    size_t mfi = ((size_t)32 * 64 + 50) * 4;
+    int mfdiff = 0;
+    for (int c = 0; c < 3; c++) {
+        float fc = (c == 1) ? 1.0f : 0.0f;   // green fog: G=1, R=B=0
+        int eb = fog_expect_byte(mff, fc, mpa[mfi + c]);
+        int db = (int)mpb[mfi + c] - eb; if (db < 0) db = -db;
+        if (db > 1) mfdiff++;
+    }
+    printf("[hdcheck] M far pre=(%u,%u,%u) post=(%u,%u,%u)\n",
+           (unsigned)mpa[mfi + 2], (unsigned)mpa[mfi + 1], (unsigned)mpa[mfi],
+           (unsigned)mpb[mfi + 2], (unsigned)mpb[mfi + 1], (unsigned)mpb[mfi]);
+    CHECK(mfdiff == 0, "M far pixel matches closed-form fog blend");
+    // (a3) BACKGROUND: depth exactly 1.0 linearizes to d = zfar = 100 -> the
+    // factor saturates to 1 -> the pixel is PURE fog color (exact bytes).
+    size_t mbi = ((size_t)2 * 64 + 2) * 4;
+    CHECK(mfb == 1.0f, "M background factor saturates to 1");
+    CHECK(mpb[mbi] == 0 && mpb[mbi + 1] == 255 && mpb[mbi + 2] == 0 && mpb[mbi + 3] == 255,
+          "M background pixel is pure fog color (exact)");
+    // M2 refusals: fail-closed validation BEFORE any GPU work; an element-wise
+    // two-snapshot compare proves the scene target is byte-identical across the
+    // whole refusal battery (no state mutation, no GPU work - not even a clear).
+    static uint8_t mca[W * H * 4], mcb[W * H * 4];
+    CHECK(nh_composite() == 0, "M refusal snapshot rc");
+    CHECK(nh_copy_pixels(mca, (size_t)n) == 0, "M refusal snapshot copy");
+    CHECK(nh3d_postfx_depth_fog_3d(-0.5f, 3.0f, 7.0f, 0.1f, 100.0f, mfg) == 1, "M negative density refused");
+    CHECK(nh3d_postfx_depth_fog_3d(1.0f, 7.0f, 3.0f, 0.1f, 100.0f, mfg) == 1, "M fog near>=far refused");
+    CHECK(nh3d_postfx_depth_fog_3d(NAN, 3.0f, 7.0f, 0.1f, 100.0f, mfg) == 1, "M NaN density refused");
+    const float mfgnan[3] = { 0.0f, NAN, 0.0f };
+    CHECK(nh3d_postfx_depth_fog_3d(1.0f, 3.0f, 7.0f, 0.1f, 100.0f, mfgnan) == 1, "M NaN fog color refused");
+    CHECK(nh3d_postfx_depth_fog_3d(1.0f, 3.0f, 7.0f, 0.1f, 100.0f, NULL) == 1, "M null fog_rgb refused");
+    CHECK(nh3d_postfx_depth_fog_3d(1.0f, 3.0f, 7.0f, 100.0f, 0.1f, mfg) == 1, "M proj near>=far refused");
+    CHECK(nh3d_postfx_depth_fog_3d(1.0f, -1.0f, 7.0f, 0.1f, 100.0f, mfg) == 1, "M negative fog near refused");
+    CHECK(nh_composite() == 0, "M post-refusal snapshot rc");
+    CHECK(nh_copy_pixels(mcb, (size_t)n) == 0, "M post-refusal snapshot copy");
+    int mdiff = 0;
+    for (size_t k = 0; k < (size_t)W * H * 4; k++) { if (mca[k] != mcb[k]) mdiff++; }
+    CHECK(mdiff == 0, "M refusals left the scene target byte-identical");
+    // M3 monotonicity along a depth gradient. Three CONCENTRIC camera-facing
+    // quads (all gray tile 2) at view distances 2/5/8 with half-sizes chosen so
+    // the screen extents are ~0.433/~0.533/~0.633 - strictly increasing, so the
+    // nearer quad never covers a farther quad's probe band: probes (32,32),
+    // (47,32), (50,32) sit in the Q0/Q1/Q2 visible bands with >= 0.04 NDC
+    // margin (extent = half * f / d, f = 1/tan(fovy/2) = 1.7320508). Each
+    // camera-facing face records its own constant depth (cross-checked against
+    // the projection below). Fog: green, ramp [1,9], density 1 -> expected
+    // factors (d-1)/8 ~ 0.125 / 0.5 / 0.875 (strictly increasing).
+    static float qverts[3 * 4 * 8];
+    static uint16_t qidx[3 * 6];
+    add_quad_at(qverts, qidx, 0, 0, 0.0f, 0.0f, -2.0f, 0.5f, 2);
+    add_quad_at(qverts + 32, qidx + 6, 0, 0, 0.0f, 0.0f, -5.0f, 1.5386f, 2);
+    add_quad_at(qverts + 64, qidx + 12, 0, 0, 0.0f, 0.0f, -8.0f, 2.9242f, 2);
+    const uint64_t qvoff[3] = { 0, 4, 8 }, qvn[3] = { 4, 4, 4 };
+    const uint64_t qioff[3] = { 0, 6, 12 }, qin[3] = { 6, 6, 6 };
+    CHECK(nh3d_draw_mesh_list_3d(qverts, 12, qidx, 18, qvoff, qvn, qioff, qin, 3, vp, light, 1.0f, 1) == 0, "M gradient draw rc");
+    CHECK(nh_composite() == 0, "M gradient pre-fog composite rc");
+    CHECK(nh_copy_pixels(mpa, (size_t)n) == 0, "M gradient pre-fog snapshot");
+    int mqr = nh3d_depth_readback_3d(mdr, (uint64_t)(W * H));
+    CHECK(mqr == W * H, "M gradient readback count");
+    float qe0 = (m10 * -2.0f + m14) / 2.0f;
+    float qe1 = (m10 * -5.0f + m14) / 5.0f;
+    float qe2 = (m10 * -8.0f + m14) / 8.0f;
+    float qd0 = mdr[32 * 64 + 32], qd1 = mdr[32 * 64 + 47], qd2 = mdr[32 * 64 + 50];
+    CHECK(fabsf(qd0 - qe0) <= 0.0002f, "M gradient d=2 depth matches projection");
+    CHECK(fabsf(qd1 - qe1) <= 0.0002f, "M gradient d=5 depth matches projection");
+    CHECK(fabsf(qd2 - qe2) <= 0.0002f, "M gradient d=8 depth matches projection");
+    CHECK(nh3d_postfx_depth_fog_3d(1.0f, 1.0f, 9.0f, 0.1f, 100.0f, mfg) == 0, "M gradient fog rc");
+    CHECK(nh_composite() == 0, "M gradient post-fog composite rc");
+    CHECK(nh_copy_pixels(mpb, (size_t)n) == 0, "M gradient post-fog snapshot");
+    // Per-probe closed-form blend (the EXACT readback depths fed into the
+    // oracle formulas) + alpha preservation + the L1-shift monotonicity scan.
+    const int qpx[3] = { 32, 47, 50 };
+    float qds[3];
+    qds[0] = qd0; qds[1] = qd1; qds[2] = qd2;
+    float qfs[3], qsh[3];
+    int qbad = 0;
+    for (int k = 0; k < 3; k++) {
+        float fd = fog_linearize(qds[k], 0.1f, 100.0f);
+        qfs[k] = fog_clamp01((fd - 1.0f) / 8.0f);
+        size_t pi = ((size_t)32 * 64 + (size_t)qpx[k]) * 4;
+        int sh = 0;
+        for (int c = 0; c < 3; c++) {
+            float fc = (c == 1) ? 1.0f : 0.0f;   // green fog: G=1, R=B=0
+            int eb = fog_expect_byte(qfs[k], fc, mpa[pi + c]);
+            int db = (int)mpb[pi + c] - eb; if (db < 0) db = -db;
+            if (db > 1) qbad++;
+            int dd = (int)mpb[pi + c] - (int)mpa[pi + c];
+            sh += (dd >= 0) ? dd : -dd;
+        }
+        if (mpb[pi + 3] != 255) qbad++;   // alpha preserved (opaque scene)
+        qsh[k] = (float)sh;
+    }
+    printf("[hdcheck] M gradient f=%.6f/%.6f/%.6f shift=%.0f/%.0f/%.0f\n",
+           (double)qfs[0], (double)qfs[1], (double)qfs[2],
+           (double)qsh[0], (double)qsh[1], (double)qsh[2]);
+    CHECK(qbad == 0, "M gradient probes match closed-form blend (alpha preserved)");
+    CHECK(qsh[0] <= qsh[1] && qsh[1] <= qsh[2], "M fog shift non-decreasing along depth gradient");
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
@@ -1703,6 +1951,137 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
         dbg("hdcheck: default volume restore refused")
         return 1u8
     }
+    // ---- ROUND-102: core-mediated depth-consuming post-FX - depth fog ----
+    // Runs AFTER every pre-existing assert above (neutrality by construction).
+    // The wrapper refuses closed without cap bit1 (the fog pass samples the
+    // scene depth texture - NO new cap bit, round-101 precedent: no new
+    // resource/usage shape). Flow: re-draw the cube scene fresh (clear_first=1;
+    // the shadow map is all-lit after the configurability restores above, so
+    // ambient 1.0 gives a clean albedo passthrough), snapshot the pre-fog frame,
+    // read back the EXACT depths (R99 lane), apply GREEN fog with ramp [2,4] in
+    // view distance (density 1 = CPU-lane parity), then assert:
+    //   (a1) the near cube's front-face pixel (view distance 1.5 < ramp start 2
+    //        -> factor 0) stays within a tight tolerance of its pre-fog bytes;
+    //   (a2) the far cube's front-face pixel (distance 3.5 -> factor 0.75)
+    //        shifts toward the fog color by the CLOSED-FORM amount - the exact
+    //        readback depth fed into the linearization+ramp formulas
+    //        (fog_lin/fog_clamp01 helpers at the bottom);
+    //   (a3) the L1 shift ordering near <= far holds (two-point monotonicity
+    //        mirror - the multi-distance gradient monotonicity lives in the C
+    //        harness leg, whose scene has three distinct probe depths);
+    //   (b)  the local refuse-before-FFI gates (negative density / near>=far /
+    //        short fog_rgb) all refuse closed. NaN refusal coverage lives in the
+    //        C harness leg (the authoritative numeric validation is C-side).
+    if !niubee.host.hd_depth_sampleable() {
+        dbg("hdcheck: sampleable bit missing (fog precondition)")
+        return 1u8
+    }
+    if !niubee.host.hd_draw_mesh_list(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, vpv.view_of(), lv.view_of(), 1.0f32, 1) {
+        dbg("hdcheck: fog scene re-draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("hdcheck: fog pre-composite failed")
+        return 1u8
+    }
+    let bufp = Vec.filled<u8>(n, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut bufp)
+    let drf = Vec.filled<f32>(4096u64, 0.0f32)
+    let nrf = niubee.host.hd_depth_readback(mut drf, 4096u64)
+    if nrf != 4096 {
+        dbg("hdcheck: fog depth readback broken nrf=${nrf}")
+        return 1u8
+    }
+    // Exact depths at the two probes: near cube front face z=-1.5 (view
+    // distance 1.5), far cube front face z=-3.5 (view distance 3.5) - the R99
+    // leg's probe pixels (center (32,32) / ring (8,32)).
+    let rn2 = drf[32u64 * 64u64 + 32u64]
+    let rf2 = drf[32u64 * 64u64 + 8u64]
+    let dn2 = fog_lin(rn2, 0.1f32, 100.0f32)
+    let df2 = fog_lin(rf2, 0.1f32, 100.0f32)
+    let fn2 = fog_clamp01((dn2 - 2.0f32) / 2.0f32)
+    let ff2 = fog_clamp01((df2 - 2.0f32) / 2.0f32)
+    dbg("[hdcheck-blood] fog near d=${dn2} f=${fn2} far d=${df2} f=${ff2}")
+    // Apply the fog through the wrapper (green, ramp [2,4], density 1).
+    let fgv = Vec.new<f32>()
+    fgv.push(0.0f32)
+    fgv.push(1.0f32)
+    fgv.push(0.0f32)
+    if !niubee.host.hd_postfx_depth_fog(1.0f32, 2.0f32, 4.0f32, 0.1f32, 100.0f32, fgv.view_of()) {
+        dbg("hdcheck: fog pass refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("hdcheck: fog post-composite failed")
+        return 1u8
+    }
+    let bufo = Vec.filled<u8>(n, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut bufo)
+    // (a1) NEAR pixel: factor 0 -> within tolerance 1 of the pre-fog bytes on
+    // all four channels (the blend identity; the tolerance absorbs any backend
+    // rounding noise - the C leg pins this BYTE-EXACT).
+    let cn = (32u64 * 64u64 + 32u64) * 4u64
+    let ndiff = 0u64
+    let cc = 0u64
+    while cc < 4u64 {
+        let dv = if bufo[cn + cc] > bufp[cn + cc] { bufo[cn + cc] - bufp[cn + cc] } else { bufp[cn + cc] - bufo[cn + cc] }
+        if dv > 1u8 { ndiff = ndiff + 1u64 }
+        cc = cc + 1u64
+    }
+    if ndiff != 0u64 {
+        dbg("hdcheck: fog near pixel not unchanged (ndiff=${ndiff})")
+        return 1u8
+    }
+    // (a2) FAR pixel: closed-form shift toward the fog color, computed from the
+    // snapshot's OWN pre-fog bytes (self-calibrated) and the exact-depth factor.
+    // Float expectations compared with tolerance 1.0 (the hardware stores
+    // round-to-nearest; |round(x) - x| <= 0.5). BGRA: byte0=B(fog 0), byte1=G
+    // (fog 1), byte2=R(fog 0).
+    let cf = (32u64 * 64u64 + 8u64) * 4u64
+    let efb = bufp[cf].to_f32() * (1.0f32 - ff2)
+    let efg = 255.0f32 * ff2 + bufp[cf + 1u64].to_f32() * (1.0f32 - ff2)
+    let efr = bufp[cf + 2u64].to_f32() * (1.0f32 - ff2)
+    let dfb = if bufo[cf].to_f32() > efb { bufo[cf].to_f32() - efb } else { efb - bufo[cf].to_f32() }
+    let dfg = if bufo[cf + 1u64].to_f32() > efg { bufo[cf + 1u64].to_f32() - efg } else { efg - bufo[cf + 1u64].to_f32() }
+    let dfr = if bufo[cf + 2u64].to_f32() > efr { bufo[cf + 2u64].to_f32() - efr } else { efr - bufo[cf + 2u64].to_f32() }
+    if dfb > 1.0f32 || dfg > 1.0f32 || dfr > 1.0f32 {
+        dbg("hdcheck: fog far pixel off closed-form blend (dfb=${dfb} dfg=${dfg} dfr=${dfr})")
+        return 1u8
+    }
+    // (a3) Two-point monotonicity mirror: the L1 shift at the near pixel
+    // (factor 0 -> zero shift) must be <= the shift at the far pixel.
+    let shn = 0u64
+    let shf = 0u64
+    let sc = 0u64
+    while sc < 3u64 {
+        let dvn = if bufo[cn + sc] > bufp[cn + sc] { bufo[cn + sc] - bufp[cn + sc] } else { bufp[cn + sc] - bufo[cn + sc] }
+        let dvf = if bufo[cf + sc] > bufp[cf + sc] { bufo[cf + sc] - bufp[cf + sc] } else { bufp[cf + sc] - bufo[cf + sc] }
+        shn = shn + dvn.to_u64()
+        shf = shf + dvf.to_u64()
+        sc = sc + 1u64
+    }
+    dbg("[hdcheck-blood] fog shift near=${shn} far=${shf}")
+    if shn > shf {
+        dbg("hdcheck: fog monotonicity broken shn=${shn} shf=${shf}")
+        return 1u8
+    }
+    // (b) Refuse-before-FFI gates (local; the authoritative numeric validation
+    // is C-side - exercised in the C harness leg incl. NaN forms).
+    if niubee.host.hd_postfx_depth_fog(-1.0f32, 2.0f32, 4.0f32, 0.1f32, 100.0f32, fgv.view_of()) {
+        dbg("hdcheck: fog negative density not refused")
+        return 1u8
+    }
+    if niubee.host.hd_postfx_depth_fog(1.0f32, 4.0f32, 2.0f32, 0.1f32, 100.0f32, fgv.view_of()) {
+        dbg("hdcheck: fog near>=far not refused")
+        return 1u8
+    }
+    let fgs = Vec.new<f32>()
+    fgs.push(0.0f32)
+    fgs.push(1.0f32)
+    if niubee.host.hd_postfx_depth_fog(1.0f32, 2.0f32, 4.0f32, 0.1f32, 100.0f32, fgs.view_of()) {
+        dbg("hdcheck: fog short array not refused")
+        return 1u8
+    }
     dbg("[hdcheck-blood] checks green caps red=${red_n} blue=${blue_n}")
     return 0u8
 }
@@ -1728,6 +2107,20 @@ fn sh_texel(l: niubee.runtime.Vec3, e: niubee.runtime.Vec3, s: niubee.runtime.Ve
     let tx = (nu * 512.0f32).to_u64()
     let ty = (nv * 512.0f32).to_u64()
     return ty * 512u64 + tx
+}
+
+// Round-102 fog oracle helpers (throwaway workspace-local): linearize the
+// stored depth (NDC-z [0,1], engine projection convention - derivation in
+// render3d_common.h) to view distance, and clamp a value into 0..1. Pure f32
+// arithmetic; mirrors the C harness's fog_linearize/fog_clamp01 oracles.
+fn fog_lin(z: f32, zn: f32, zf: f32) -> f32 {
+    return 2.0f32 * zn * zf / ((zn + zf) - z * (zf - zn))
+}
+
+fn fog_clamp01(v: f32) -> f32 {
+    if v < 0.0f32 { return 0.0f32 }
+    if v > 1.0f32 { return 1.0f32 }
+    return v
 }
 BEOF
 (

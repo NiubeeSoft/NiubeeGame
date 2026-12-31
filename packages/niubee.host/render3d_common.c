@@ -1347,3 +1347,227 @@ int nh3d_depth_sample(const Nh3dHost *h) {
     wgpuQueueSubmit(h->queue, 1, &cmd);
     return 0;
 }
+
+// ---- U2 core-mediated depth-consuming post-FX (round 102): depth fog -------
+// See render3d_common.h for the sign-off contract (fog model, linearization
+// derivation, cap-bit decision, pass shape, refusal forms). Additive: the fog
+// pass SAMPLES the scene depth texture read-only and composites into the scene
+// color target; no existing code path or resource usage changes. Single-threaded-
+// main assumption matches the rest of the module. The WGSL below was PRE-VERIFIED
+// on macOS arm64 / wgpu-native v29 BEFORE shipping via a standalone probe (the
+// house abort trap: wgpu-native panics the process on WGSL parse errors and on
+// native-layer validation errors - a fresh full-screen-quad + premultiplied-
+// blend + Load-blend-destination + texture_depth_2d sample shape must validate
+// on real Metal first; the probe confirmed module parse, the blend-state
+// pipeline, the bind group, loadOp=Load reading the attachment as the blend
+// destination, f32 depth-sample semantics, and closed-form byte agreement at
+// four gradient probes, all green).
+static int g_3d_pf_ready = 0;
+static WGPURenderPipeline g_3d_pfpipe = NULL;
+static WGPUBindGroup g_3d_pfbg = NULL;
+static WGPUSampler g_3d_pfsamp = NULL;   // nearest/non-filtering (exact texel depth)
+static WGPUBuffer g_3d_pfqb = NULL;      // full-screen quad (kDepthQuad shape)
+static WGPUBuffer g_3d_pfub = NULL;      // 32B uniform: eight f32 fields (FogP)
+
+// Round-102 fog WGSL. Samples the scene depth texture (raw textureSample -> f32
+// under naga v29 - the R98/R100-verified semantics), linearizes the stored depth
+// to view distance (nh3d_linearize; derivation + valid range in the header),
+// computes the documented linear-ramp fog factor, and writes PREMULTIPLIED fog
+// output (fog*factor, factor) for the One/OneMinusSrcAlpha blend state - the
+// hardware then computes scene*(1-factor) + fog*factor against the LOADED scene
+// content. The FogP struct is eight plain f32 fields (offsets 0..28, no vec3f
+// padding trap - the round-96 lesson); the C-side upload order matches exactly.
+static const char kPostFogWgsl[] =
+    "struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };\n"
+    "struct FogP {\n"
+    "  density: f32, fog_z_near: f32, fog_z_far: f32,\n"
+    "  proj_z_near: f32, proj_z_far: f32,\n"
+    "  fog_r: f32, fog_g: f32, fog_b: f32,\n"
+    "};\n"
+    "@group(0) @binding(0) var depth_tex: texture_depth_2d;\n"
+    "@group(0) @binding(1) var samp: sampler;\n"
+    "@group(0) @binding(2) var<uniform> fp: FogP;\n"
+    // Linearization helper (documented in the header): invert the engine's
+    // perspective projection (stored NDC-z [0,1], round-99 convention) to view
+    // distance. Valid for z in [0,1]; denominator >= 2*proj_z_near > 0 there.
+    "fn nh3d_linearize(z: f32, zn: f32, zf: f32) -> f32 {\n"
+    "    return 2.0 * zn * zf / ((zn + zf) - z * (zf - zn));\n"
+    "}\n"
+    "@vertex fn vs_fog(@location(0) corner: vec2f, @location(1) cuv: vec2f) -> VsOut {\n"
+    "    var o: VsOut;\n"
+    "    o.pos = vec4f(corner, 0.0, 1.0);\n"
+    "    o.uv = cuv;\n"
+    "    return o;\n"
+    "}\n"
+    "@fragment fn fs_fog(i: VsOut) -> @location(0) vec4f {\n"
+    "    let z = textureSample(depth_tex, samp, i.uv);\n"
+    "    let dist = nh3d_linearize(z, fp.proj_z_near, fp.proj_z_far);\n"
+    "    let ramp = clamp((dist - fp.fog_z_near) / (fp.fog_z_far - fp.fog_z_near), 0.0, 1.0);\n"
+    "    let f = clamp(fp.density * ramp, 0.0, 1.0);\n"
+    "    return vec4f(fp.fog_r * f, fp.fog_g * f, fp.fog_b * f, f);\n"
+    "}\n";
+
+/// Round 102: lazy one-time setup of the fog post-FX resources (full-screen
+/// quad buffer, nearest sampler, fog uniform buffer, bind group layout/pipeline/
+/// bind group). Mirrors nh3d_dsample_ensure's shape; idempotent; returns 0 only
+/// when a resource creation failed (caller fails closed). g_3d_pf_ready is set
+/// LAST so a partial failure can never expose a half-built state on a later
+/// call. PRECONDITION: nh3d_ensure(h) succeeded (the bind group binds the scene
+/// depth texture view g_3d_dview).
+static int nh3d_pfog_ensure(const Nh3dHost *h) {
+    if (g_3d_pf_ready) return 1;
+    if (!nh3d_ensure(h)) return 0;
+    if (h->scene_view == NULL || g_3d_dview == NULL) return 0;
+    // Quad buffer (kDepthQuad shape: clip corner + texel-center uv, stride 16 -
+    // the same vertex layout the R98 depth-sample pass consumes).
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = sizeof(kDepthQuad);
+    bd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+    g_3d_pfqb = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (g_3d_pfqb == NULL) return 0;
+    wgpuQueueWriteBuffer(h->queue, g_3d_pfqb, 0, kDepthQuad, sizeof(kDepthQuad));
+    // Nearest/non-filtering: exact-texel depth reads (the R98 rationale).
+    WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    sd.minFilter = WGPUFilterMode_Nearest;
+    sd.magFilter = WGPUFilterMode_Nearest;
+    g_3d_pfsamp = wgpuDeviceCreateSampler(h->device, &sd);
+    if (g_3d_pfsamp == NULL) return 0;
+    // Fog uniform buffer (32B: eight f32 fields, no padding - see FogP above).
+    WGPUBufferDescriptor ubd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    ubd.size = 32;
+    ubd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    g_3d_pfub = wgpuDeviceCreateBuffer(h->device, &ubd);
+    if (g_3d_pfub == NULL) return 0;
+    // Bind group layout: depth texture + non-filtering sampler + uniform.
+    WGPUBindGroupLayoutEntry be[3];
+    be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_NonFiltering } };
+    be[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    bld.entries = be; bld.entryCount = 3;
+    WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv3(kPostFogWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL) return 0;
+    // Vertex layout: corner vec2f @0, uv vec2f @8 - stride 16 (R98 shape).
+    WGPUVertexAttribute va[2];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 8, .shaderLocation = 1 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 16; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 2; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_fog");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    // Premultiplied fog composite: src=One, dst=OneMinusSrcAlpha, Add for BOTH
+    // color and alpha. The fragment writes (fog*factor, factor), so the blend
+    // unit computes fog*factor + scene*(1-factor) per RGB channel and keeps the
+    // opaque scene's alpha at 1. The same factor pair the standalone probe
+    // verified on real Metal (and the house light-glow pass already uses blend
+    // state, so the shape is proven on this device family).
+    WGPUBlendComponent bc = WGPU_BLEND_COMPONENT_INIT;
+    bc.srcFactor = WGPUBlendFactor_One;
+    bc.dstFactor = WGPUBlendFactor_OneMinusSrcAlpha;
+    bc.operation = WGPUBlendOperation_Add;
+    WGPUBlendState bs = WGPU_BLEND_STATE_INIT;
+    bs.color = bc;
+    bs.alpha = bc;
+    // BGRA8Unorm matches the scene target on all current hosts (same convention
+    // as the R98 depth-sample pipeline). NO color-target format change.
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    cts.blend = &bs;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3("fs_fog");
+    fstate.targetCount = 1; fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-postfx-fog-pipeline");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    // No depth-stencil state: the pass has NO depth attachment (it only SAMPLES
+    // the depth texture), and full-screen quads need no culling.
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    g_3d_pfpipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (g_3d_pfpipe == NULL) return 0;
+    WGPUBindGroupEntry ge[3];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .textureView = g_3d_dview };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .sampler = g_3d_pfsamp };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = g_3d_pfub, .offset = 0, .size = 32 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 3;
+    g_3d_pfbg = wgpuDeviceCreateBindGroup(h->device, &bgd);
+    if (g_3d_pfbg == NULL) return 0;
+    g_3d_pf_ready = 1;
+    return 1;
+}
+
+int nh3d_postfx_depth_fog(const Nh3dHost *h, float density,
+                          float fog_z_near, float fog_z_far,
+                          float proj_z_near, float proj_z_far,
+                          const float *fog_rgb) {
+    // Fail-closed validation BEFORE any GPU work (documented rc form: 0 =
+    // success, 1 = refusal/failure; a refusal mutates nothing and touches no
+    // resource - the scene target stays byte-identical). Numeric validation is
+    // the single source of truth HERE (the hd_ wrapper only gates capability +
+    // shape + trivial cases before FFI). Ordering note: !(x > y) also refuses
+    // NaN operands closed (a NaN comparison is false), and isfinite catches the
+    // rest defensively.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (h->scene_view == NULL) return 1;
+    if (fog_rgb == NULL) return 1;
+    if (!isfinite(density) || density < 0.0f) return 1;
+    if (!isfinite(fog_z_near) || fog_z_near < 0.0f) return 1;
+    if (!isfinite(fog_z_far) || !(fog_z_far > fog_z_near)) return 1;
+    if (!isfinite(proj_z_near) || !(proj_z_near > 0.0f)) return 1;
+    if (!isfinite(proj_z_far) || !(proj_z_far > proj_z_near)) return 1;
+    if (!isfinite(fog_rgb[0]) || !isfinite(fog_rgb[1]) || !isfinite(fog_rgb[2])) return 1;
+    if (!nh3d_pfog_ensure(h)) return 1;
+    // Upload the fog params (layout documented: eight f32 fields, offsets
+    // 0..28, no padding - matches the FogP struct field order exactly).
+    float ub[8];
+    ub[0] = density;
+    ub[1] = fog_z_near;
+    ub[2] = fog_z_far;
+    ub[3] = proj_z_near;
+    ub[4] = proj_z_far;
+    ub[5] = fog_rgb[0];
+    ub[6] = fog_rgb[1];
+    ub[7] = fog_rgb[2];
+    wgpuQueueWriteBuffer(h->queue, g_3d_pfub, 0, ub, 32u);
+    // Render pass: LOAD the scene target (the rendered scene = the blend
+    // destination), NO depth attachment (the depth texture is read-only via the
+    // binding), draw the full-screen quad. The premultiplied blend state mixes
+    // each fragment's fog output into the loaded scene content (documented
+    // model: out = scene*(1-factor) + fog*factor).
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad.view = h->scene_view;
+    cad.loadOp = WGPULoadOp_Load;
+    cad.storeOp = WGPUStoreOp_Store;
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &cad;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(rp, g_3d_pfpipe);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_pfbg, 0, NULL);
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_pfqb, 0, sizeof(kDepthQuad));
+    wgpuRenderPassEncoderDraw(rp, 6, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}

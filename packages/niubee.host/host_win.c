@@ -1412,6 +1412,32 @@ int nh3d_shadow_set_volume_3d(float half_extent, float z_near, float z_far) {
     return nh3d_shadow_set_volume(&h, half_extent, z_near, z_far);
 }
 
+/// Round 102 core-mediated depth-consuming post-FX: depth-based fog (see
+/// render3d_common.h nh3d_postfx_depth_fog). Samples the scene depth texture,
+/// linearizes each fragment's stored depth to view distance, and blends the
+/// scene color toward `fog_rgb` by the documented linear-ramp factor into the
+/// scene target (premultiplied blend; loadOp=Load). Returns 0 on success, 1 on
+/// refusal or unready host. Same g_ctx fill shape as the R96-R100 wrappers.
+/// Parameter names avoid the windows.h near/far macros so the mirrored win/linux
+/// copies stay textually identical. WINDOWS MIRROR UNVERIFIED.
+int nh3d_postfx_depth_fog_3d(float density, float fog_z_near, float fog_z_far,
+                             float proj_z_near, float proj_z_far,
+                             const float *fog_rgb) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_postfx_depth_fog(&h, density, fog_z_near, fog_z_far,
+                                 proj_z_near, proj_z_far, fog_rgb);
+}
+
 uint32_t nh_keys(void) { return g_ctx.keys; }
 int nh_should_quit(void) { return g_ctx.quit; }
 void nh_shutdown(void) { g_ctx.ready = 0; }

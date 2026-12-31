@@ -232,6 +232,32 @@ extern service NiubeeDepth3d {
     /// 1 on refusal or post-update clear failure. Single-threaded-main
     /// assumption matches the lane.
     fn nh3d_shadow_set_volume_3d(half_extent: f32, z_near: f32, z_far: f32) -> i32 = "nh3d_shadow_set_volume_3d"
+    /// Round 102 core-mediated depth-consuming post-FX: depth-based fog. A
+    /// full-screen-quad pass that SAMPLES the scene depth texture (cap bit1 -
+    /// TextureBinding usage since round 98), linearizes each fragment's stored
+    /// depth (NDC-z [0,1], round-99 convention) to view distance via the
+    /// documented nh3d_linearize helper, computes the documented LINEAR-ramp fog
+    /// factor (parity with the CPU-lane rplan_rasterize_fog model at density 1),
+    /// and blends the scene color toward `fog_rgb` by that factor into the scene
+    /// target (premultiplied blend; loadOp=Load preserves the rendered scene).
+    /// NO new capability bit (round-101 precedent: no new resource/usage shape -
+    /// the lazy pipeline reuses the verified quad-pass shape and fails closed
+    /// within the entry); the prerequisite is cap bit1 (HD_CAP_DEPTH_SAMPLED),
+    /// gated by the hd_postfx_depth_fog wrapper before FFI. PARAMETERS: density
+    /// (finite >= 0; factor = clamp(density*ramp,0,1), >1 saturates), fog_z_near
+    /// / fog_z_far (ramp range in linearized view distance, finite, 0 <= near <
+    /// far), proj_z_near / proj_z_far (the projection's clip range the scene was
+    /// drawn with, finite, 0 < near < far - parameterizes the linearization),
+    /// fog_rgb (3 floats, the fog color, finite components). FAIL-CLOSED: NULL /
+    /// non-finite / density < 0 / fog_z_near < 0 / fog_z_far <= fog_z_near /
+    /// proj_z_near <= 0 / proj_z_far <= proj_z_near -> rc 1 with NO GPU work
+    /// (scene target byte-identical). PRECONDITION: call AFTER the depth-tested
+    /// draws whose depth you want to fog. REQUIRES cap bit1; prefer the
+    /// hd_postfx_depth_fog wrapper. Returns 0 on success, 1 on refusal or
+    /// lazy-resource failure. Single-threaded-main assumption matches the lane.
+    fn nh3d_postfx_depth_fog_3d(density: f32, fog_z_near: f32, fog_z_far: f32,
+                                proj_z_near: f32, proj_z_far: f32,
+                                @ptr fog_rgb: [f32]) -> i32 = "nh3d_postfx_depth_fog_3d"
 }
 
 extern service NiubeePad {
