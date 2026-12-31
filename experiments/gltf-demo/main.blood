@@ -102,6 +102,19 @@ namespace gltf.demo
 //   X5 khr-unlit     - KHR_materials_unlit: the flag is STORED on the material
 //                      and REPORTED (GLTF_R_UNLIT_STORED); the render path
 //                      ignores it today (storage-vs-render honesty).
+//   X6 khr-rot-uvbake - R131 part 7: the rotation-only quad's baked corner
+//                      UVs are element-wise EXACT against the VERIFIED
+//                      convention oracle (gen-khr-glb.py bake_rot).
+//   X7 khr-rot-pix   - R131 part 7: ISOLATED-pass pixel witness - under
+//                      rotation pi/2 + offset [0,1] (the spec example's own
+//                      pairing; offset keeps the rotated content inside
+//                      [0,1] because the sw3d lane CLAMPS atlas uv) the
+//                      three probes sample atlas BL (BLUE), TL (RED) and BR
+//                      (YELLOW), while the untransformed control GLB renders
+//                      RED/GREEN/BLUE at the same probes and the two renders
+//                      byte-differ (the pre-verification transposed tree
+//                      clamps every probe to the atlas (0,1) corner: all
+//                      BLUE).
 //   The KHR scene's BMP travels as a fifth hex line ([gd] hex5=...) for the
 //   cross-leg byte-identity contract.
 //
@@ -726,6 +739,52 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) nee
         unlit_ok = m2.unlit && unlit_n == 1u64
         say("[gd] khr-unlit=${unlit_ok}\n")?
     }
+    // ---- R131 rotation-sign witness (X6/X7, GD5R_* scene from
+    // glb_khr_data.blood / gen-khr-glb.py): a rotation-only
+    // KHR_texture_transform quad rendered in an ISOLATED pass under its own
+    // camera (zero risk to the X1-X5 witnesses above: the GD5 scene itself
+    // is untouched), plus an UNTRANSFORMED control GLB of the identical
+    // quad. X6 pins baked corner UVs element-wise exact against the
+    // VERIFIED-convention oracle; X7 proves the rendered content ROTATED in
+    // pixels vs the control (and the control differs from it byte-wise).
+    let imp5r = niubee.runtime.gltf_import(GD5R_SCENE_GLB)
+    let impc5r = niubee.runtime.gltf_import(GD5R_CTRL_GLB)
+    let khr_rot_shape_ok = imp5r.ok && imp5r.nodes.len() == GD5R_NODE_N && imp5r.meshes.len() == GD5R_MESHREC_N && imp5r.mats.len() == GD5R_MAT_N && imp5r.texs.len() == GD5R_TEX_N && impc5r.ok && impc5r.texs.len() == GD5R_TEX_N
+    say("[gd] khr-rot-import=${khr_rot_shape_ok} nodes=${imp5r.nodes.len()}/${GD5R_NODE_N} meshes=${imp5r.meshes.len()}/${GD5R_MESHREC_N} mats=${imp5r.mats.len()}/${GD5R_MAT_N} texs=${imp5r.texs.len()}/${GD5R_TEX_N}\n")?
+    let rotuv_ok = false
+    let rotpix_ok = false
+    if khr_rot_shape_ok {
+        let wmr = niubee.runtime.gltf_world_meshes(imp5r)
+        // X6: baked corner UVs element-wise exact vs the generator oracle
+        // (both pinned corners differ from the authored stream, so the pin
+        // discriminates baked-vs-unbaked AND the rotation direction).
+        rotuv_ok = gd_vert_uv_at(wmr, GD5R_TR_CORNER[0], GD5R_TR_CORNER[1], GD5R_TR_CORNER[2], GD5R_TR_UV[0], GD5R_TR_UV[1]) && gd_vert_uv_at(wmr, GD5R_BL_CORNER[0], GD5R_BL_CORNER[1], GD5R_BL_CORNER[2], GD5R_BL_UV[0], GD5R_BL_UV[1])
+        say("[gd] khr-rot-uvbake=${rotuv_ok}\n")?
+        // X7: isolated render of the rotation quad + untransformed control.
+        let vpr = niubee.runtime.mat4_mul(niubee.runtime.mat4_perspective(1.0f32, 1.6f32, 0.1f32, 100.0f32), niubee.runtime.mat4_look_at(niubee.runtime.v3(0.0f32, 0.0f32, 4.0f32), niubee.runtime.v3(0.0f32, 0.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32)))
+        let fbr = niubee.runtime.fb_new(GD_W, GD_H)
+        let drr = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+        let trir = gd_draw_pass(mut fbr, mut drr, vpr, light, wmr, imp5r.texs[0].rgba.view_of())
+        let p1r = gd_project(vpr, niubee.runtime.v3(GD5R_PROBE_P1[0], GD5R_PROBE_P1[1], GD5R_PROBE_P1[2]), GD_W, GD_H)
+        let p2r = gd_project(vpr, niubee.runtime.v3(GD5R_PROBE_P2[0], GD5R_PROBE_P2[1], GD5R_PROBE_P2[2]), GD_W, GD_H)
+        let p3r = gd_project(vpr, niubee.runtime.v3(GD5R_PROBE_P3[0], GD5R_PROBE_P3[1], GD5R_PROBE_P3[2]), GD_W, GD_H)
+        let c1r = gd_pixel(fbr, p1r.0.to_i64(), p1r.1.to_i64())
+        let c2r = gd_pixel(fbr, p2r.0.to_i64(), p2r.1.to_i64())
+        let c3r = gd_pixel(fbr, p3r.0.to_i64(), p3r.1.to_i64())
+        let bmp_r = niubee.runtime.fb_to_bmp(fbr)
+        let wmc = niubee.runtime.gltf_world_meshes(impc5r)
+        let fbc = niubee.runtime.fb_new(GD_W, GD_H)
+        let drc = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+        gd_draw_pass(mut fbc, mut drc, vpr, light, wmc, impc5r.texs[0].rgba.view_of())
+        let bmp_c5 = niubee.runtime.fb_to_bmp(fbc)
+        let c1c = gd_pixel(fbc, p1r.0.to_i64(), p1r.1.to_i64())
+        let c2c = gd_pixel(fbc, p2r.0.to_i64(), p2r.1.to_i64())
+        // Verified convention: rotation pi/2 + offset [0,1] sends the probes
+        // to atlas BL (BLUE), TL (RED) and BR (YELLOW) - all clamp-clean;
+        // the untransformed control shows RED/GREEN/BLUE there.
+        rotpix_ok = trir > 0u64 && p1r.2 && p2r.2 && p3r.2 && gd_dominant(c1r, 2u64, 30u64) && gd_dominant(c2r, 0u64, 30u64) && gd_yellow(c3r, 30u64) && gd_dominant(c1c, 0u64, 30u64) && gd_dominant(c2c, 1u64, 30u64) && !gd_bytes_eq(bmp_r.view_of(), bmp_c5.view_of())
+        say("[gd] khr-rot-pix=${rotpix_ok} p1=(${c1r.0},${c1r.1},${c1r.2}) p2=(${c2r.0},${c2r.1},${c2r.2}) p3=(${c3r.0},${c3r.1},${c3r.2}) c1=(${c1c.0},${c1c.1},${c1c.2}) c2=(${c2c.0},${c2c.1},${c2c.2})\n")?
+    }
     // ---- CUBICSPLINE witnesses (C1-C4, GD6_* scene from
     // glb_cubic_data.blood / gen-cubic-oracle.py): the cube's root node
     // carries ONE CUBICSPLINE translation channel (asymmetric tangent pairs
@@ -803,7 +862,7 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) nee
     }
     say("[gd] cubic-det=${cubic_det}\n")?
     say("[gd] bmp6-bytes=${bmp_c6.len()}\n")?
-    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det && morph_ok_shape && weights_ok && bind_m && tip1_m && motion_m && morph_det && khr_shape_ok && uvbake_ok && shift_ok && emis_ok && unlit_ok && cubic_shape_ok && mid6_ok && motion6_ok && lindiff6_ok && cubic_det
+    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det && morph_ok_shape && weights_ok && bind_m && tip1_m && motion_m && morph_det && khr_shape_ok && uvbake_ok && shift_ok && emis_ok && unlit_ok && khr_rot_shape_ok && rotuv_ok && rotpix_ok && cubic_shape_ok && mid6_ok && motion6_ok && lindiff6_ok && cubic_det
     return (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6)
 }
 

@@ -969,6 +969,108 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
     }
     dbg("compute-demo: particles invalid input refused")
 
+    // ---- Oracle P7: TIGHT-LOOP cross-call persistence (the part-6 round's
+    // investigation witness) -----------------------------------------------------
+    // The hazard-class pattern this round investigated: N CONSECUTIVE step
+    // calls = N back-to-back UNFENCED submits with NO intervening observation
+    // (no readback, no bridge, no view between them) - the state persists
+    // across CALLS purely through queue ordering. The R128 baselines are
+    // byte-stable today; this witness pins WHY (structural safety under the
+    // engine's single-threaded-main call patterns - not luck): 16 tight steps
+    // from a fresh seed must match the CPU mirror (op-for-op semi-implicit
+    // Euler + reflect guard, integrated 16 frames WITHOUT any intermediate
+    // readback) EXACTLY element-wise, the state must have MOVED (the bounce
+    // branch fires at frame 4 - non-vacuous guard), and a second identical
+    // 16-step sequence must be BYTE-IDENTICAL (determinism). The full barrier-
+    // semantics verdict lives in render3d_common.h's part-6 section.
+    if !niubee.host.hd_compute_particles_seed(cpos.view_of(), cvel.view_of()) {
+        dbg("compute-demo: particles tight-loop reseed refused")
+        return 1u8
+    }
+    let tj2 = 0u64
+    while tj2 < 16u64 {
+        if !niubee.host.hd_compute_particles_step(CP_DT, CP_GX, CP_GY, CP_BOUNDS) {
+            dbg("compute-demo: particles tight-loop step refused")
+            return 1u8
+        }
+        tj2 = tj2 + 1u64
+    }
+    let cretT = Vec.filled<f32>(CP_RN, 0.0f32)
+    let crnT = niubee.host.hd_compute_particles_readback(mut cretT)
+    if crnT != CP_RNI {
+        dbg("compute-demo: particles tight-loop readback wrong=${crnT}")
+        return 1u8
+    }
+    // CPU mirror: integrate 16 frames op-for-op (the P2 mirror run WITHOUT
+    // intermediate readbacks - the GPU-side unfenced chain is what is pinned).
+    let tjy = CP_Y0
+    let tjvy = CP_VY0
+    let tjf = 0u64
+    while tjf < 16u64 {
+        tjvy = tjvy + CP_GY * CP_DT
+        tjy = tjy + tjvy * CP_DT
+        if tjy < 0.0f32 || tjy > CP_BOUNDS {
+            if tjy < 0.0f32 { tjy = 0.0f32 } else { tjy = CP_BOUNDS }
+            tjvy = 0.0f32 - tjvy
+        }
+        tjf = tjf + 1u64
+    }
+    let cpemisT = 0u64
+    let cpmotT = 0u64
+    let tpi = 0u64
+    while tpi < CP_N {
+        // Oracle: x unchanged (vx=0, gx=0); y matches the 16-frame mirror;
+        // vel mirrors. All 8 particles share the y/vy trajectory (same seed).
+        let expxT = (6.0f32 * tpi.to_f32() + 3.5f32) / 64.0f32
+        if cretT[2u64 * tpi] != expxT { cpemisT = cpemisT + 1u64 }
+        if cretT[2u64 * tpi + 1u64] != tjy { cpemisT = cpemisT + 1u64 }
+        if cretT[16u64 + 2u64 * tpi] != 0.0f32 { cpemisT = cpemisT + 1u64 }
+        if cretT[16u64 + 2u64 * tpi + 1u64] != tjvy { cpemisT = cpemisT + 1u64 }
+        // Motion vs the SEEDED frame-0 state (y AND vy differ for every
+        // particle: 2 samples x 8 = 16 - the state persisted AND advanced
+        // across 16 unfenced back-to-back submits).
+        if cretT[2u64 * tpi + 1u64] != CP_Y0 { cpmotT = cpmotT + 1u64 }
+        if cretT[16u64 + 2u64 * tpi + 1u64] != CP_VY0 { cpmotT = cpmotT + 1u64 }
+        tpi = tpi + 1u64
+    }
+    dbg("compute-demo: particles tight-loop oracle mismatches=${cpemisT}")
+    dbg("compute-demo: particles tight-loop motion=${cpmotT}")
+    if cpemisT != 0u64 || cpmotT != 16u64 {
+        dbg("compute-demo: particles tight-loop witness broken")
+        return 1u8
+    }
+    // Determinism: a second identical 16-step sequence (re-seed + re-run) is
+    // BYTE-IDENTICAL to the first (element-wise, never folded hashes).
+    if !niubee.host.hd_compute_particles_seed(cpos.view_of(), cvel.view_of()) {
+        dbg("compute-demo: particles tight-loop reseed2 refused")
+        return 1u8
+    }
+    let tj3 = 0u64
+    while tj3 < 16u64 {
+        if !niubee.host.hd_compute_particles_step(CP_DT, CP_GX, CP_GY, CP_BOUNDS) {
+            dbg("compute-demo: particles tight-loop step2 refused")
+            return 1u8
+        }
+        tj3 = tj3 + 1u64
+    }
+    let cretT2 = Vec.filled<f32>(CP_RN, 0.0f32)
+    let crnT2 = niubee.host.hd_compute_particles_readback(mut cretT2)
+    if crnT2 != CP_RNI {
+        dbg("compute-demo: particles tight-loop readback2 wrong=${crnT2}")
+        return 1u8
+    }
+    let cpddT = 0u64
+    let tdl = 0u64
+    while tdl < CP_RN {
+        if cretT2[tdl] != cretT[tdl] { cpddT = cpddT + 1u64 }
+        tdl = tdl + 1u64
+    }
+    dbg("compute-demo: particles tight-loop determinism diff=${cpddT}")
+    if cpddT != 0u64 {
+        dbg("compute-demo: particles tight-loop determinism broken")
+        return 1u8
+    }
+
     // ---- Part-4 section: TILED COVERAGE pass + INDIRECT dispatch -------------
     // The arc's headline: the R128 box-test view's O(count)-texture-loads-PER-
     // FRAGMENT cost (witness-scale only; measured ~27.8 ms/frame at the FULL

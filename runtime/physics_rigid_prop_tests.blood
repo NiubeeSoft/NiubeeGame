@@ -3081,3 +3081,84 @@ test "rigid prop: seeded hinge motors converge to target with bounded accelerati
     assert rpt_motor_run(98008u64)
     assert rpt_motor_run(99009u64)
 }
+
+// ------------------------------------------------- B15 multi-stack islands ---
+
+/// B15: seeded MULTI-STACK scene - 2-3 independent box stacks side by side
+/// (each 2-4 boxes, small random offsets + yaw). The block solver's island
+/// co-settling: several disjoint contact clusters converging together under
+/// the per-body block sweeps. Oracles mirror the warm-tower precedent:
+/// per-step twin determinism, transient-cap then equilibrium-reserve
+/// containment, full-sleep settling, contact non-vacuity.
+fn rpt_multistack_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let nstacks = 2u64 + rng_below(r, 2u64).0
+    let si = 0u64
+    while si < nstacks {
+        // Stack centers spaced 2.0 apart along x (edges 1.0 apart - the
+        // stacks stay independent islands for the whole run).
+        let cx = -2.0f32 + si.to_f32() * 2.0f32
+        let height = 2u64 + rng_below(r, 3u64).0
+        let hi = 0u64
+        while hi < height {
+            let (ox, r2) = rpt_range(r, -0.04f32, 0.04f32)
+            let (oz, r3) = rpt_range(r2, -0.04f32, 0.04f32)
+            let (yaw, r4) = rpt_range(r3, -0.02f32, 0.02f32)
+            let bid = si * 4u64 + hi
+            assert rigid_add_box(mut w, bid, v3(cx + ox, 0.5f32 + hi.to_f32(), oz), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+            // Positional index != caller id (stack heights vary): orient the
+            // body just added.
+            w.bodies[w.bodies.len() - 1u64].orient = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), yaw)
+            r = r4
+            hi = hi + 1u64
+        }
+        si = si + 1u64
+    }
+    return w
+}
+
+fn rpt_multistack_run(seed: u64) -> bool {
+    let wa = rpt_multistack_build(seed)
+    let wb = rpt_multistack_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let settled = 0u64
+    let saw_contact = false
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        if wa.last_contacts > 0u64 { saw_contact = true }
+        let pen = rpt_box_max_penetration(wa)
+        if t < 120u64 {
+            assert pen <= RPT_PEN_TRANSIENT
+        } else {
+            assert pen <= RIGID_SLOP + RPT_PEN_RESERVE
+        }
+        if settled == 0u64 {
+            let all_s = true
+            let j = 0u64
+            while j < wa.bodies.len() {
+                if !wa.bodies[j].sleeping { all_s = false }
+                j = j + 1u64
+            }
+            if all_s { settled = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // Settling criterion: every island reaches full sleep within budget.
+    assert settled > 0u64
+    assert saw_contact
+    return true
+}
+
+test "rigid prop: B15 seeded multi-stack islands settle contained and deterministically" {
+    assert rpt_multistack_run(81001u64)
+    assert rpt_multistack_run(82002u64)
+    assert rpt_multistack_run(83003u64)
+}

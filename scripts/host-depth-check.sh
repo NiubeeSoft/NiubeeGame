@@ -1243,6 +1243,48 @@
 #          experiments/compute-demo + scripts/compute-demo-check.sh (skinning
 #          section: three-frame animation, bit-exact oracles, census/motion
 #          pins, artifacts byte-identical across runs).
+#          ROUND-131 EXTENSION (Arc C deepening part 6 - CROSS-SUBMIT COMPUTE
+#          VISIBILITY SEMANTICS: the investigation round): NO new harness
+#          section - this round's deliverable is the VERDICT (the hazard class
+#          does not reproduce) + guard rails, landed as: (1) the full contract
+#          record in render3d_common.h's part-6 section (barrier-semantics map
+#          at source level - wgpu v29 computes cross-command-buffer barriers at
+#          submit time via a "(wgpu internal) Transit" pass, but the Metal HAL
+#          DISCARDS them in favor of driver hazard tracking + same-queue
+#          ordering, which proved robust for every dependency class tested;
+#          Vulkan/D3D12 implement real barriers - source-verified only, the
+#          win/linux compile gap stands); (2) the part-5 chaining note refined
+#          (the unfenced split shape stays CONTRACTUALLY UNSUPPORTED but is now
+#          EMPIRICALLY CLEARED on macOS arm64/v29; the single-encoder shape
+#          remains the verified-safe form, unchanged); (3) the demo P7
+#          tight-loop witness (experiments/compute-demo: 16 consecutive
+#          unfenced step submits from a fresh seed, element-wise mirror oracle
+#          mismatches=0, motion=16 with the bounce branch firing at frame 4,
+#          determinism diff=0) pinning the R128 cross-call-persistence verdict
+#          (STRUCTURAL safety - queue ordering + PendingWrites position-0
+#          write flush - not luck, not scheduling) in-repo. The REPRODUCTION
+#          PROBES ARE THE TEETH (verdict-only landing; throwaway /tmp harnesses
+#          deleted after the round per house discipline): their fire conditions
+#          are recorded in render3d_common.h's part-6 PHASE-0 PROBE RECORD -
+#          eight submit shapes x 64 frames + deep-queue 3072 consecutive
+#          submits at every poll cadence + 20-rep timing analysis: ALL EXACT;
+#          the POSITIVE CONTROL (reader-first ordering, srev) FIRES with the
+#          exact "previous frame's value" signature (frame 1: got 10 want
+#          10010), proving detection teeth - every EXACT verdict is meaningful.
+#          Engine-path harness (host.m + render3d_common.c compilation unit):
+#          particle lane 8x64 tight + 4x32 rb-every + 4x32 interleaved + 2x16
+#          FULL-CAP (32768) all bit-exact; skinning 4x24 pose+readback EXACT;
+#          compute->render across submits: census 338 + motion diff 849 +
+#          determinism diff=0; mixed-lane 48 frames EXACT; error counter never
+#          moved. Mitigation measurements: idle DevicePoll 0.06us; in-loop
+#          fence +~1.5ms/frame (1.9x the unfenced shape - "kills asynchrony"
+#          confirmed with numbers); single-encoder batching ~15-20us/pass
+#          LINEAR to 64 passes; OnSubmittedWorkDone fires only under manual
+#          event pumping (async notification, not a fence). NEUTRALITY: the
+#          header change is comment-only and the demo witness runs inside the
+#          existing compute-demo flow (its own section order preserved) - every
+#          leg of THIS script stays byte-identical (verified: full green run
+#          before and after the round; legs A-SK untouched).
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched

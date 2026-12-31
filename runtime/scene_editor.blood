@@ -241,6 +241,48 @@ pub const SE_OP_ANIM_ADD_LAYER_CLEAR: u64 = 38u64
 //           quaternion qkey lane. Component channel words stay refused
 //           everywhere (the unit-invariant defect class).
 pub const SE_OP_ANIM_KEY_EASE: u64 = 39u64
+// Animation-HANDLE opcodes (Arc D deepening part 11): the free-form Bezier
+// handle family - the curve-view arc's follow-up landed. Like the ease-edit
+// ops above these are PURE document ops - they dispatch through se_apply like
+// animease - and they join the play-mode edit lock (authoring during play
+// refuses fail-closed, reason=playing; the uniformity precedent R125/R127/
+// R128/R129/R130). Grammar:
+//   animhandle      <node> <clip> <chan> <t> <in_dx> <in_dy> <out_dx> <out_dy>
+//           Set the four handle offsets of the key at EXACT time t on
+//           (node, clip, chan): the OUT handle shapes the segment STARTING
+//           at that key (cubic-Bezier P1), the IN handle refines the segment
+//           ARRIVING at it (P2 - effective only when that segment's LEFT key
+//           also carries handles, the left-key-owns-the-segment rule). Exact-
+//           time targeting: the key whose stored time equals t (first match
+//           on duplicates - the equal-times-before insert policy); absent key
+//           refuses (the animease absent-target precedent). Channel words:
+//           "rot" routes to the quaternion qkey lane (the animease lane-
+//           routing precedent - BOTH lanes keep the SAME 9-token arity);
+//           position channels against the se_anim_channel_ok whitelist;
+//           component channel words stay refused everywhere. Numeric tokens
+//           take the STRICT se_parse_num gate (offsets MAY be negative - the
+//           grammar admits the shape; non-finite RESULTS refuse badline at
+//           parse, and the op gates finiteness again fail-closed for pure
+//           callers - three gates, one domain).
+//   animhandleclear <node> <clip> <chan> <t>
+//           Drop the handles of the key at exact time t (restores the
+//           ease-mode path for the segment it owned; the animblendclear
+//           absent-target refusal precedent). 5-token arity, same channel
+//           routing.
+pub const SE_OP_ANIM_HANDLE: u64 = 40u64
+pub const SE_OP_ANIM_HANDLE_CLEAR: u64 = 41u64
+/// Curve-view DISPLAY sentinel (Arc D deepening part 11): the owning key
+/// carries handles, so its segment samples through the cubic-Bezier lane and
+/// paints in the handle hue. DISPLAY-ONLY - never stored in documents:
+/// si_validate's code-4 gate still refuses stored ease values above
+/// SE_EASE_MAX, and se_ease_next's cycle domain stays the five-mode
+/// vocabulary (SE_EASE_COUNT). The renderer maps it to the sixth curve hue.
+pub const SE_CURVE_BEZIER: u64 = 5u64
+/// Handle nudge step (Arc D deepening part 11, the keyboard surface):
+/// dyadic-exact (0.125 = 1/8), so repeated nudging from any dyadic start
+/// accumulates without rounding drift (the SE_ANIM_SEEK_STEP witness
+/// contract). One nudge = one SNAP history entry (undo-friendly live editing).
+pub const SE_HANDLE_STEP: f32 = 0.125f32
 /// Ease-vocabulary size (Arc D deepening part 10): SE_EASE_MAX + 1 - the
 /// modulus of the keyboard mode-cycle (LINEAR -> STEP -> IN -> OUT -> IN_OUT
 /// -> LINEAR). Declared here (not derived from the schema constants at use
@@ -662,6 +704,56 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         c.c = toks[3].clone()
         c.num = t_opt ?? 0.0f32
         c.ease = m_opt ?? 0u64
+        return .Some(c)
+    }
+    // Animation-handle grammar (Arc D deepening part 11): animhandle takes
+    // the node + clip names, the target key time and the FOUR handle offsets
+    // - EXACTLY 9 tokens in BOTH lanes ("rot" occupies the channel slot
+    // itself; the animease uniform-arity precedent). The channel word
+    // validates HERE: "rot" routes to the quaternion qkey lane, position
+    // channels against the se_anim_channel_ok whitelist (fail-closed at
+    // parse); component channel words stay refused everywhere (the unit-
+    // invariant defect class). ALL FIVE numeric tokens take the STRICT
+    // se_parse_num gate (exponent forms, garbage and non-finite results are
+    // badline at PARSE; offsets MAY be negative - the grammar admits the
+    // shape, the op gates finiteness again for pure callers). Arity exact
+    // like every other opcode. Slot map: a=node b=clip c=chan num=t py=in_dx
+    // pz=in_dy rz=out_dx rw=out_dy (every slot pre-exists - no SeCommand
+    // change; the rz/rw slots were freed by the rot-arity refactor).
+    if op == "animhandle" {
+        if toks.len() != 9u64 { return .None }
+        if toks[3] != "rot" && !se_anim_channel_ok(toks[3]) { return .None }
+        let t_opt = se_parse_num(toks[4])
+        if t_opt.is_none() { return .None }
+        let ix_opt = se_parse_num(toks[5])
+        if ix_opt.is_none() { return .None }
+        let iy_opt = se_parse_num(toks[6])
+        if iy_opt.is_none() { return .None }
+        let ox_opt = se_parse_num(toks[7])
+        if ox_opt.is_none() { return .None }
+        let oy_opt = se_parse_num(toks[8])
+        if oy_opt.is_none() { return .None }
+        c.op = SE_OP_ANIM_HANDLE
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.c = toks[3].clone()
+        c.num = t_opt ?? 0.0f32
+        c.py = ix_opt ?? 0.0f32
+        c.pz = iy_opt ?? 0.0f32
+        c.rz = ox_opt ?? 0.0f32
+        c.rw = oy_opt ?? 0.0f32
+        return .Some(c)
+    }
+    if op == "animhandleclear" {
+        if toks.len() != 5u64 { return .None }
+        if toks[3] != "rot" && !se_anim_channel_ok(toks[3]) { return .None }
+        let t_opt = se_parse_num(toks[4])
+        if t_opt.is_none() { return .None }
+        c.op = SE_OP_ANIM_HANDLE_CLEAR
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.c = toks[3].clone()
+        c.num = t_opt ?? 0.0f32
         return .Some(c)
     }
     if op == "rename" {
@@ -1850,6 +1942,48 @@ pub fn se_ease_f(mode: u64, f: f32) -> f32 {
     return f
 }
 
+/// The cubic-Bezier basis evaluated on ONE axis (Arc D deepening part 11):
+///   B(u) = (1-u)^3 P0 + 3(1-u)^2 u P1 + 3(1-u) u^2 P2 + u^3 P3
+/// the standard basis the arc's design brief pins, evaluated for u in
+/// (0, 1) - callers fast-path the endpoints themselves (the bit-exact key-hit
+/// contract stays STRUCTURAL: the basis is never asked to reproduce an exact
+/// key hit). Dyadic-exact at u = 0.25 / 0.5 / 0.75 (the oracle pins): the
+/// basis coefficients are exact binary fractions there (0.125 / 0.375 /
+/// 0.375 / 0.125 at 0.5; 0.421875 / 0.421875 / 0.140625 / 0.015625 at 0.25),
+/// so hand-computed midpoints land bit-exactly with dyadic control points.
+/// ZERO-HANDLE IDENTITY (measured, documented): P1 = P0 and P2 = P3 collapse
+/// the basis to v(u) = P0 * (1 - smoothstep(u)) + P3 * smoothstep(u) in real
+/// arithmetic - all-zero handle offsets shape the segment exactly like the
+/// EASE_IN_OUT mode (a legitimate authored shape; the f32 evaluation order
+/// above is what the oracle pins, not the collapsed form). Pure over its
+/// inputs - deterministic by construction.
+pub fn se_bezier_value(p0: f32, p1: f32, p2: f32, p3: f32, u: f32) -> f32 {
+    let iu = 1.0f32 - u
+    let b0 = iu * iu * iu
+    let b1 = 3.0f32 * iu * iu * u
+    let b2 = 3.0f32 * iu * u * u
+    let b3 = u * u * u
+    return p0 * b0 + p1 * b1 + p2 * b2 + p3 * b3
+}
+
+/// The right key's IN-handle VALUE offset when it carries handles, else 0.0
+/// (Arc D deepening part 11): the cubic lane activates on the segment's LEFT
+/// (owning) key's handles; the RIGHT key's IN handle refines the arrival
+/// control point P2 when present, and a missing IN handle contributes the
+/// zero offset (P2 = the right key's own value - the documented missing-side
+/// fallback). Scalar-lane twin of se_qhandle_in_dy below.
+fn se_handle_in_dy(k: SiAnimKey) -> f32 {
+    if k.handles is .Some(h) { return h.in_dy }
+    return 0.0f32
+}
+
+/// Rotation-lane twin of se_handle_in_dy (qkey IN-handle value offset, else
+/// 0.0 - the same missing-side fallback).
+fn se_qhandle_in_dy(k: SiAnimQKey) -> f32 {
+    if k.handles is .Some(h) { return h.in_dy }
+    return 0.0f32
+}
+
 /// Clip lookup by (node name, clip name); None when absent. PUBLIC since Arc
 /// D deepening part 8: si_validate's code-5 blend gate resolves clip
 /// references through it (the same-namespace cross-file reference pattern
@@ -2083,10 +2217,24 @@ pub fn se_anim_qkey_e(mut s: EditorSession, move node: str, move clip: str, t: f
 /// domain), unknown clip/channel, NO KEY AT THE EXACT TIME (the fail-closed
 /// absent-target form, the animblendclear precedent), history capacity.
 ///
+/// FREE-FORM BEZIER LANDED (Arc D deepening part 11 - this round): the
+/// deferral's cost assessment below is RESOLVED by the schema decision
+/// recorded on SiHandle (option (a): Option-wrapped handle pair IN the key
+/// record - omit_empty byte-neutrality probed, lenient old-doc decode probed,
+/// Copy-compatible, and the lifetime story free because every existing cascade
+/// carries or drops handles with the key record). The interpolation lane
+/// (se_bezier_value + the se_anim_value_at / se_anim_qvalue_at integrations),
+/// the validation gate (code-4 handle finiteness, both lanes) and the editing
+/// surface (animhandle / animhandleclear grammar + se_anim_handle* ops + the
+/// app's 'h' handle-edit mode) all landed with their own oracle batteries.
+/// The fixed-mode vocabulary below remains the DEFAULT shape language; handles
+/// OVERRIDE it for the segment they own (the decided precedence).
+///
 /// FREE-FORM BEZIER DEFERRAL (Arc D deepening part 10's staging decision, the
-/// R128 additive-deferral pattern): true per-segment control points need a
-/// schema extension PLUS a new interpolation path PLUS handle-editing UI. The
-/// cost assessment that deferred them this round:
+/// R128 additive-deferral pattern - kept as the historical cost assessment):
+/// true per-segment control points need a schema extension PLUS a new
+/// interpolation path PLUS handle-editing UI. The cost assessment that
+/// deferred them this round:
 ///   1. Schema: handles are 4 f32 offsets per key (in/out x/y). SiAnimKey is
 ///      Copy + Json-derived; the R127 probe showed the encoder's omit_empty
 ///      refuses non-Option scalars ("no empty value to skip"), so every handle
@@ -2181,6 +2329,180 @@ pub fn se_anim_qkey_ease(mut s: EditorSession, move node: str, move clip: str, t
     let pre = s.doc.clone()
     let e_opt: Option<u64> = if ease == SE_EASE_LINEAR { .None } else { .Some(ease) }
     s.doc.anims[ai].tracks[found_ti].qkeys[found_ki].ease = e_opt
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Set the FREE-FORM BEZIER HANDLES of an existing scalar key (Arc D deepening
+/// part 11): the curve-view arc's free-form follow-up. Targets the key whose
+/// stored time EQUALS t (exact f32 equality - grammar-authored keys round-trip
+/// through the SAME se_parse_num gate, so identical decimals hit bit-
+/// identically; first match on duplicates, the equal-times-before insert
+/// policy - the animease targeting precedent). The four offsets land on the
+/// key as Some(SiHandle): the OUT handle then shapes the segment STARTING at
+/// the key through the cubic lane (se_anim_value_at), OVERRIDING the key's
+/// ease mode for that segment (the decided precedence); the IN handle refines
+/// the segment ARRIVING at the key when its LEFT key also carries handles.
+/// One SNAPSHOT history entry per accepted edit (undo restores the prior
+/// handle state byte-exactly - including .None). Refused on: non-whitelisted
+/// channel, NON-FINITE offset (fail-closed at the op level for pure callers -
+/// the parse-time strict gate and si_validate's code-4 gate complete the
+/// three-gates-one-domain chain), unknown clip/channel, NO KEY AT THE EXACT
+/// TIME (the animease absent-target form), history capacity. Every refusal
+/// leaves the document untouched (capacity checks run BEFORE any mutation).
+pub fn se_anim_handle(mut s: EditorSession, move node: str, move clip: str, move channel: str, t: f32, in_dx: f32, in_dy: f32, out_dx: f32, out_dy: f32) -> bool {
+    if !se_anim_channel_ok(channel) { return false }
+    if !se_anim_finite(in_dx) || !se_anim_finite(in_dy) || !se_anim_finite(out_dx) || !se_anim_finite(out_dy) { return false }
+    let hit = se_anim_find(s.doc, node.clone(), clip.clone())
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return false }
+    let ai = hit ?? 0u64
+    // Track lookup (found_ti captures the MATCHING slot - the walk-counter
+    // defect class the authoring ops pin).
+    let ti = 0u64
+    let found_t = false
+    let found_ti = 0u64
+    while ti < s.doc.anims[ai].tracks.len() {
+        if s.doc.anims[ai].tracks[ti].channel == channel { found_t = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found_t { return false }
+    // Exact-time key lookup (first match on duplicates).
+    let ki = 0u64
+    let found_k = false
+    let found_ki = 0u64
+    while ki < s.doc.anims[ai].tracks[found_ti].keys.len() {
+        if s.doc.anims[ai].tracks[found_ti].keys[ki].t == t { found_k = true; found_ki = ki }
+        ki = ki + 1u64
+    }
+    if !found_k { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    s.doc.anims[ai].tracks[found_ti].keys[found_ki].handles = .Some(SiHandle { in_dx: in_dx, in_dy: in_dy, out_dx: out_dx, out_dy: out_dy })
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Set the FREE-FORM BEZIER HANDLES of an existing ROTATION key (Arc D
+/// deepening part 11): the quaternion twin of se_anim_handle - identical
+/// semantics over the "rot" track's qkeys lane (exact-time targeting, first
+/// match on duplicates, finiteness gate on all four offsets, one SNAPSHOT
+/// entry, the same refusal forms). The handles warp the SLERP PARAMETER
+/// through the cubic basis (the rotation convention documented on
+/// se_anim_qvalue_at); quat_slerp itself is untouched.
+pub fn se_anim_qhandle(mut s: EditorSession, move node: str, move clip: str, t: f32, in_dx: f32, in_dy: f32, out_dx: f32, out_dy: f32) -> bool {
+    if !se_anim_finite(in_dx) || !se_anim_finite(in_dy) || !se_anim_finite(out_dx) || !se_anim_finite(out_dy) { return false }
+    let hit = se_anim_find(s.doc, node.clone(), clip.clone())
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return false }
+    let ai = hit ?? 0u64
+    let ti = 0u64
+    let found_t = false
+    let found_ti = 0u64
+    while ti < s.doc.anims[ai].tracks.len() {
+        if s.doc.anims[ai].tracks[ti].channel == "rot" { found_t = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found_t { return false }
+    let ki = 0u64
+    let found_k = false
+    let found_ki = 0u64
+    while ki < s.doc.anims[ai].tracks[found_ti].qkeys.len() {
+        if s.doc.anims[ai].tracks[found_ti].qkeys[ki].t == t { found_k = true; found_ki = ki }
+        ki = ki + 1u64
+    }
+    if !found_k { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    s.doc.anims[ai].tracks[found_ti].qkeys[found_ki].handles = .Some(SiHandle { in_dx: in_dx, in_dy: in_dy, out_dx: out_dx, out_dy: out_dy })
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Drop the handles of an existing scalar key (Arc D deepening part 11): the
+/// key returns to the ease-mode path for its outgoing segment (the handles
+/// .None form - byte-neutral authoring, the R127 discipline composed for
+/// handles: a cleared key serializes exactly as it did before this arc).
+/// Exact-time targeting, first match on duplicates; refused on unknown
+/// clip/channel, NO KEY AT THE EXACT TIME (the animease absent-target form),
+/// history capacity. One SNAPSHOT entry per accepted clear (undo restores
+/// the prior handles byte-exactly).
+pub fn se_anim_handle_clear(mut s: EditorSession, move node: str, move clip: str, move channel: str, t: f32) -> bool {
+    if !se_anim_channel_ok(channel) { return false }
+    let hit = se_anim_find(s.doc, node.clone(), clip.clone())
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return false }
+    let ai = hit ?? 0u64
+    let ti = 0u64
+    let found_t = false
+    let found_ti = 0u64
+    while ti < s.doc.anims[ai].tracks.len() {
+        if s.doc.anims[ai].tracks[ti].channel == channel { found_t = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found_t { return false }
+    let ki = 0u64
+    let found_k = false
+    let found_ki = 0u64
+    while ki < s.doc.anims[ai].tracks[found_ti].keys.len() {
+        if s.doc.anims[ai].tracks[found_ti].keys[ki].t == t { found_k = true; found_ki = ki }
+        ki = ki + 1u64
+    }
+    if !found_k { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    s.doc.anims[ai].tracks[found_ti].keys[found_ki].handles = .None
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Drop the handles of an existing ROTATION key (Arc D deepening part 11):
+/// the quaternion twin of se_anim_handle_clear - identical semantics over the
+/// "rot" track's qkeys lane.
+pub fn se_anim_qhandle_clear(mut s: EditorSession, move node: str, move clip: str, t: f32) -> bool {
+    let hit = se_anim_find(s.doc, node.clone(), clip.clone())
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return false }
+    let ai = hit ?? 0u64
+    let ti = 0u64
+    let found_t = false
+    let found_ti = 0u64
+    while ti < s.doc.anims[ai].tracks.len() {
+        if s.doc.anims[ai].tracks[ti].channel == "rot" { found_t = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found_t { return false }
+    let ki = 0u64
+    let found_k = false
+    let found_ki = 0u64
+    while ki < s.doc.anims[ai].tracks[found_ti].qkeys.len() {
+        if s.doc.anims[ai].tracks[found_ti].qkeys[ki].t == t { found_k = true; found_ki = ki }
+        ki = ki + 1u64
+    }
+    if !found_k { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    s.doc.anims[ai].tracks[found_ti].qkeys[found_ki].handles = .None
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
         return false
@@ -2901,6 +3223,28 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
         let ok = se_anim_key_ease(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone(), cmd.num, cmd.ease)
         return if ok { SE_OK } else { SE_REFUSED }
     }
+    // Animation-handle ops (Arc D deepening part 11): pure document ops like
+    // the ease-edit family above - dispatched here, generic rc=1 refusal forms
+    // (the oracle suite pins the exact bool semantics; the app's play lock
+    // adds the reason=playing form on top during play). The "rot" channel word
+    // routes to the quaternion qkey lane (the animease dispatch precedent).
+    // Slot map: a=node b=clip c=chan num=t py=in_dx pz=in_dy rz=out_dx rw=out_dy.
+    if cmd.op == SE_OP_ANIM_HANDLE {
+        if cmd.c == "rot" {
+            let ok = se_anim_qhandle(mut s, cmd.a.clone(), cmd.b.clone(), cmd.num, cmd.py, cmd.pz, cmd.rz, cmd.rw)
+            return if ok { SE_OK } else { SE_REFUSED }
+        }
+        let ok = se_anim_handle(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone(), cmd.num, cmd.py, cmd.pz, cmd.rz, cmd.rw)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_ANIM_HANDLE_CLEAR {
+        if cmd.c == "rot" {
+            let ok = se_anim_qhandle_clear(mut s, cmd.a.clone(), cmd.b.clone(), cmd.num)
+            return if ok { SE_OK } else { SE_REFUSED }
+        }
+        let ok = se_anim_handle_clear(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone(), cmd.num)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
     // The animation-timeline family (SE_OP_ANIM_SEEK / ANIM_KEYAT / CLIPSEL,
     // Arc D deepening part 5) has NO branch here on purpose: they are UI ops
     // (the cursor and the active clip/channel live app-side), so they fall
@@ -3056,6 +3400,20 @@ pub fn se_anim_time_at(a: SiAnim, t: f32) -> f32 {
 /// holds by construction. The end-clamp fast paths above are UNTOUCHED and
 /// keep returning stored values directly; se_ease_f's endpoint bypass keeps
 /// exact key hits inside the segment range identity too.
+///
+/// FREE-FORM BEZIER LANE (Arc D deepening part 11): the segment's LEFT key
+/// carries the handles that OWN the segment (the left-key-owns-the-segment
+/// rule the ease modes established). Handles present -> the cubic basis
+/// (se_bezier_value) shapes the value with P0 = ka.v, P3 = kb.v, P1 = ka.v +
+/// out_dy, P2 = kb.v + the right key's in_dy (zero when it carries none);
+/// the key's ease mode is OVERRIDDEN for this segment (handles win the
+/// precedence - decided + documented). u == 0 / u == 1 FAST PATHS return the
+/// stored key values DIRECTLY (bit-exact key hits structural - the
+/// R125/R127/R129/R130 discipline); span <= 0 (duplicate times) falls through
+/// to the ease path UNCHANGED (the legacy factor-0 expression preserved for
+/// the pathological corner). Handle-less keys (.None) never reach the new
+/// code: they sample through the ease path BIT-FOR-BIT unchanged - LINEAR
+/// neutrality is structural, not arithmetic.
 pub fn se_anim_value_at(tr: SiAnimTrack, t: f32) -> f32 {
     let n = tr.keys.len()
     if n == 0u64 { return 0.0f32 }
@@ -3068,6 +3426,15 @@ pub fn se_anim_value_at(tr: SiAnimTrack, t: f32) -> f32 {
         if t >= ka.t && t <= kb.t {
             let span = kb.t - ka.t
             let f = if span > 0.0f32 { (t - ka.t) / span } else { 0.0f32 }
+            if ka.handles is .Some(h) {
+                if span > 0.0f32 {
+                    if f <= 0.0f32 { return ka.v }
+                    if f >= 1.0f32 { return kb.v }
+                    let p1 = ka.v + h.out_dy
+                    let p2 = kb.v + se_handle_in_dy(kb)
+                    return se_bezier_value(ka.v, p1, p2, kb.v, f)
+                }
+            }
             let f2 = se_ease_f(se_ease_mode_of(ka.ease), f)
             return ka.v + (kb.v - ka.v) * f2
         }
@@ -3103,6 +3470,21 @@ fn se_qkey_quat(k: SiAnimQKey) -> Quat {
 /// LINEAR returns u untouched (bit-identical to the pre-ease path); the end
 /// clamps and the duplicate-left branch keep returning stored quaternions
 /// bit-exactly; se_ease_f's endpoint bypass keeps exact key hits identity.
+///
+/// FREE-FORM BEZIER LANE (Arc D deepening part 11, ROTATION CONVENTION):
+/// the segment's LEFT qkey's handles WARP THE SLERP PARAMETER through the
+/// same cubic basis (P0 = 0, P3 = 1, P1 = out_dy, P2 = 1 + the right qkey's
+/// in_dy - zero when it carries none), clamped to [0, 1] so overshooting
+/// handles can never drive the slerp outside its arc; quat_slerp +
+/// quat_normalize then run UNTOUCHED (the unit-invariant discipline rides
+/// through - component-wise-then-normalize cubic was rejected: SiHandle
+/// carries ONE dy pair per side, not four). Key-hit FAST PATHS FIRST: u <= 0
+/// / u >= 1 return the stored key quaternions DIRECTLY (no slerp, no
+/// normalize - structurally bit-exact, stronger than the ease path's
+/// slerp-at-zero composition). Handle-less qkeys (.None) sample through the
+/// ease path BIT-FOR-BIT unchanged (LINEAR neutrality structural). All-zero
+/// offsets warp u through smoothstep exactly (the scalar lane's zero-handle
+/// identity composed on the parameter axis).
 pub fn se_anim_qvalue_at(tr: SiAnimTrack, t: f32) -> Quat {
     let n = tr.qkeys.len()
     if n == 0u64 { return quat_identity() }
@@ -3116,6 +3498,16 @@ pub fn se_anim_qvalue_at(tr: SiAnimTrack, t: f32) -> Quat {
             let span = kb.t - ka.t
             if span <= 0.0f32 { return se_qkey_quat(ka) }
             let u = (t - ka.t) / span
+            if ka.handles is .Some(h) {
+                if u <= 0.0f32 { return se_qkey_quat(ka) }
+                if u >= 1.0f32 { return se_qkey_quat(kb) }
+                let p1 = h.out_dy
+                let p2 = 1.0f32 + se_qhandle_in_dy(kb)
+                let wu = se_bezier_value(0.0f32, p1, p2, 1.0f32, u)
+                if wu < 0.0f32 { wu = 0.0f32 }
+                if wu > 1.0f32 { wu = 1.0f32 }
+                return quat_normalize(quat_slerp(se_qkey_quat(ka), se_qkey_quat(kb), wu))
+            }
             let u2 = se_ease_f(se_ease_mode_of(ka.ease), u)
             return quat_normalize(quat_slerp(se_qkey_quat(ka), se_qkey_quat(kb), u2))
         }
@@ -3264,32 +3656,48 @@ pub fn se_anim_curve_range(d: SceneDoc, node: str, clip: str, channel: str) -> O
 /// LAST key with time <= t (display and the 'm' cycle agree by construction);
 /// the leading clamp region adopts the first key's mode; the defensive
 /// fallthrough returns LINEAR (unreachable for non-empty keys - the branches
-/// cover every t).
+/// cover every t). FREE-FORM BEZIER ATTRIBUTION (Arc D deepening part 11):
+/// when the OWNING key carries handles, its segment samples through the
+/// cubic lane, so the column reports the SE_CURVE_BEZIER display sentinel
+/// (the renderer's sixth hue) - display and edit agree BY CONSTRUCTION (the
+/// same predicate gates sampling and coloring). The leading clamp region
+/// adopts the first key's handles state under the same rule (it continues
+/// the boundary key's visual language).
 fn se_curve_ease_scalar(keys: Vec<SiAnimKey>, t: f32) -> u64 {
     let n = keys.len()
     if n == 0u64 { return SE_EASE_LINEAR }
-    if t < keys[0].t { return se_ease_mode_of(keys[0].ease) }
+    if t < keys[0].t {
+        if keys[0].handles is .Some(_) { return SE_CURVE_BEZIER }
+        return se_ease_mode_of(keys[0].ease)
+    }
     let owner = 0u64
     let i = 0u64
     while i < n {
         if keys[i].t <= t { owner = i }
         i = i + 1u64
     }
+    if keys[owner].handles is .Some(_) { return SE_CURVE_BEZIER }
     return se_ease_mode_of(keys[owner].ease)
 }
 
 /// Segment-ease attribution over the ROTATION qkey lane (the quaternion twin
-/// of se_curve_ease_scalar - identical owning-key rule, qkey times/modes).
+/// of se_curve_ease_scalar - identical owning-key rule, qkey times/modes/
+/// handles; the bezier sentinel fires on the owning qkey's handles exactly
+/// like the scalar lane).
 fn se_curve_ease_q(keys: Vec<SiAnimQKey>, t: f32) -> u64 {
     let n = keys.len()
     if n == 0u64 { return SE_EASE_LINEAR }
-    if t < keys[0].t { return se_ease_mode_of(keys[0].ease) }
+    if t < keys[0].t {
+        if keys[0].handles is .Some(_) { return SE_CURVE_BEZIER }
+        return se_ease_mode_of(keys[0].ease)
+    }
     let owner = 0u64
     let i = 0u64
     while i < n {
         if keys[i].t <= t { owner = i }
         i = i + 1u64
     }
+    if keys[owner].handles is .Some(_) { return SE_CURVE_BEZIER }
     return se_ease_mode_of(keys[owner].ease)
 }
 
@@ -3986,4 +4394,9 @@ pub fn se_op_play_locked(op: u64) -> bool {
         // uniformity precedent - reshaping a segment's ease mid-play would
         // mutate the frozen document.
         || op == SE_OP_ANIM_KEY_EASE
+        // Handle authoring joins the lock (Arc D deepening part 11): same
+        // uniformity precedent - setting or clearing free-form Bezier handles
+        // mid-play would mutate the frozen document.
+        || op == SE_OP_ANIM_HANDLE
+        || op == SE_OP_ANIM_HANDLE_CLEAR
 }

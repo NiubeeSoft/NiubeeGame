@@ -46,6 +46,18 @@
 #     determinism diff=0 + BOTH particle artifacts (/tmp/compute-demo-particles.
 #     bin 128 bytes LE f32; /tmp/compute-demo-pview.bin 16384 bytes BGRA) BYTE-
 #     IDENTICAL across runs, and the particle invalid-input fail-closed battery;
+#   - the TIGHT-LOOP cross-call persistence witness (the part-6 round's
+#     investigation pin): 16 CONSECUTIVE step calls = 16 back-to-back UNFENCED
+#     submits with NO intervening observation, from a fresh seed - the readback
+#     must match the CPU mirror (16 frames integrated op-for-op WITHOUT any
+#     intermediate readback) EXACTLY element-wise (mismatches=0), the state must
+#     have moved (motion=16 = 2 samples x 8 particles; the bounce branch fires
+#     at frame 4 - non-vacuous guard), and a second identical 16-step sequence
+#     must be BYTE-IDENTICAL (determinism diff=0). This pins the R128 lane's
+#     cross-call persistence as STRUCTURALLY safe under the engine's call
+#     patterns (queue ordering + Metal hazard tracking; the full barrier-
+#     semantics verdict lives in render3d_common.h's part-6 section) - not
+#     luck, not scheduling;
 #   - the SKINNING section (Arc C deepening part 5 - the GPU-skinning consumer:
 #     compute-written bone palette + skinned vertices consumed through the
 #     mesh lane's stride-32 vertex layout via a Storage|VERTEX buffer) holds:
@@ -170,6 +182,9 @@ for w in \
   "compute-demo: particles determinism diff=0" \
   "compute-demo: wrote /tmp/compute-demo-particles.bin" \
   "compute-demo: particles invalid input refused" \
+  "compute-demo: particles tight-loop oracle mismatches=0" \
+  "compute-demo: particles tight-loop motion=16" \
+  "compute-demo: particles tight-loop determinism diff=0" \
   "compute-demo: cover pre-lane refused" \
   "compute-demo: cover frame0 oracle mismatches=0" \
   "compute-demo: cover frame0 lit=393" \

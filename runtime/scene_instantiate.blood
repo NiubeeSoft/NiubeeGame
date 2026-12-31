@@ -70,7 +70,10 @@ namespace niubee.runtime
     /// 0 dangling parent, 1 duplicate name, 2 mesh out of range, 3 bad prop node.
     /// 4 bad anim (clip index), 5 bad blend (blend index - Arc D deepening
     /// part 8), 6 bad add-layer (add-layer index - Arc D deepening part 9;
-    /// the code-4/code-5 convention extended, never mixed).
+    /// the code-4/code-5 convention extended, never mixed). Code 4 ALSO
+    /// gates free-form Bezier handle finiteness (Arc D deepening part 11:
+    /// handles live IN the clip record, so the clip-index convention holds
+    /// and no separate code exists).
     pub code: u64
     pub node: u64
 }
@@ -93,14 +96,71 @@ namespace niubee.runtime
 //     authored orientation value).
 //   - LINEAR interpolation between sorted keys, clamped at both ends; per-key
 //     EASE modes (Arc D deepening part 7: linear/step/ease-in/ease-out/
-//     smoothstep on the `ease` field below) shape each segment's interior -
-//     full Bezier handle editing stays a documented follow-up.
+//     smoothstep on the `ease` field below) shape each segment's interior;
+//     FREE-FORM BEZIER HANDLES (Arc D deepening part 11: the `handles` field
+//     below) override the fixed vocabulary for the segment they own - a key
+//     with handles samples its outgoing segment through a cubic-Bezier lane,
+//     handle-less keys keep the ease-mode path bit-for-bit.
 //   - ADDITIVE SCENE-DOC FIELD with a declared default: probed empirically,
 //     std.json.decode FILLS MISSING DEFAULTED FIELDS (lenient), so old v3
 //     documents (no "anims" key) decode with empty animation UNCHANGED - no
 //     version bump, no new shadow struct, si_load_migrated untouched. Wrong-
 //     TYPE values still fail closed (decode throws), and malformed clips that
 //     DO decode are refused by si_validate's code-4 gate before play starts.
+
+/// One key's FREE-FORM BEZIER HANDLE PAIR (Arc D deepening part 11): four
+/// finite f32 offsets in (time, value) space from the OWNING key's position.
+/// The OUT handle shapes the segment STARTING at the owning key (P1 of that
+/// segment's cubic Bezier); the IN handle refines the segment ARRIVING at the
+/// owning key (P2 of that segment - it takes effect only when the segment's
+/// LEFT key also carries handles, the left-key-owns-the-segment rule the ease
+/// modes established). dx offsets position the handle glyph in TIME space for
+/// display/editing; dy offsets shape the VALUE curve through the cubic basis
+/// (the documented sampling role - see se_bezier_value). All-zero offsets are
+/// legal data: the cubic basis then evaluates to the smoothstep shape
+/// (measured identity: P1=P0/P2=P3 gives v(u) = va*(1-smoothstep(u)) +
+/// vb*smoothstep(u) exactly in real arithmetic).
+// Schema decision (option (a) of the arc's design brief, chosen with
+// evidence): handles live IN the key record as an Option-wrapped struct so
+//   - omit_empty drops .None from the serialized text (the R127 byte-
+//     neutrality mechanism extended from Option<u64> to Option<struct> -
+//     probed before staging: None emits NO field, Some emits the full
+//     four-float object), keeping every pre-handle saved document
+//     byte-for-byte stable on re-save;
+//   - the declared default .None makes old documents (keys WITHOUT a
+//     "handles" key) decode leniently UNCHANGED (the R124/R126/R127
+//     additive-field precedent - no version bump, si_load_migrated
+//     untouched);
+//   - Copy compatibility rides the SiHandle Copy derive (four f32s, the
+//     SiAnimKey precedent), so keys stay value-copyable everywhere the
+//     existing code clones them;
+//   - THE LIFETIME STORY IS FREE: handles are part of the key record, so
+//     every existing cascade carries or drops them automatically with ZERO
+//     new code - rename cascades the clip (handles ride), animclear drops
+//     the clip (handles go), node removal drops owned clips (handles go),
+//     sorted-insert rebuilds clone each key (handles ride). No side list
+//     means NO index-shift remap class (the R125 prop-table lesson the
+//     R130 sketch warned about) and NO dangling-reference class (a handle
+//     can never outlive its key). The name-keyed side-table alternative
+//     (option (b)) was rejected: it needs a new validation code path for
+//     dangling (node, clip, chan, t) references, cascade code for
+//     rename/clear/remove, and duplicate-time disambiguation - strictly
+//     more moving parts for zero sampling benefit.
+@derive(Copy, std.Json) pub struct SiHandle {
+    /// Time offset of the IN handle from the owning key (seconds; negative
+    /// = left of the key, the typical placement). Display/editing axis; the
+    /// sampling role is documented on the struct.
+    pub in_dx: f32 = 0.0f32
+    /// Value offset of the IN handle from the owning key's value (the P2
+    /// refinement of the segment ARRIVING at the key).
+    pub in_dy: f32 = 0.0f32
+    /// Time offset of the OUT handle from the owning key (seconds; positive
+    /// = right of the key, the typical placement).
+    pub out_dx: f32 = 0.0f32
+    /// Value offset of the OUT handle from the owning key's value (the P1
+    /// control point of the segment STARTING at the key).
+    pub out_dy: f32 = 0.0f32
+}
 
 /// One keyframe of an animation track: time (seconds, >= 0) + value.
 // Copy like the anim_player ApKey precedent (two scalars; the multi-derive
@@ -116,11 +176,23 @@ namespace niubee.runtime
 // encoder's omit_empty attribute refuses non-Option scalars (probed: "no
 // empty value to skip"), and the Option shape is what keeps ease=0 documents
 // serializing exactly as they did before this field existed.
+//
+// FREE-FORM BEZIER HANDLES (Arc D deepening part 11): the `handles` field
+// carries the key's in/out handle pair (SiHandle above). PRECEDENCE (decided
+// + documented): a key WITH handles samples its outgoing segment through the
+// cubic-Bezier lane REGARDLESS of its ease mode (handles override the fixed
+// vocabulary for the segment they own); a key WITHOUT handles samples
+// through the ease-mode path BIT-FOR-BIT unchanged (LINEAR neutrality is
+// structural - the .None check gates the new lane). Declared default .None +
+// omit_empty: the identical neutrality story as `ease` (old documents decode
+// unchanged; pre-handle saves stay byte-stable).
 @derive(Copy, std.Json) pub struct SiAnimKey {
     pub t: f32 = 0.0f32
     pub v: f32 = 0.0f32
     @std.Json(omit_empty)
     pub ease: Option<u64> = .None
+    @std.Json(omit_empty)
+    pub handles: Option<SiHandle> = .None
 }
 
 /// One ROTATION keyframe (Arc D deepening part 6): time (seconds, >= 0) +
@@ -145,6 +217,21 @@ namespace niubee.runtime
     /// as the scalar lane.
     @std.Json(omit_empty)
     pub ease: Option<u64> = .None
+    /// Free-form Bezier handles (Arc D deepening part 11): SAME shape and
+    /// precedence as SiAnimKey.handles, with the ROTATION convention decided
+    /// for this lane: the cubic basis WARP THE SLERP PARAMETER (P0 = 0,
+    /// P3 = 1, P1 = out_dy, P2 = 1 + in_dy - the same basis the scalar lane
+    /// evaluates on the value axis), then quat_slerp + quat_normalize run
+    /// UNTOUCHED (the unit-invariant discipline rides through; the warped
+    /// parameter clamps to [0, 1] so overshooting handles can never drive
+    /// the slerp outside its arc). Component-wise-then-normalize cubic was
+    /// investigated and rejected: SiHandle carries ONE dy pair per side, not
+    /// four (one per quaternion component), so a component-wise evaluation
+    /// has no per-component handle data to read. All-zero offsets warp u
+    /// through smoothstep exactly (the scalar lane's zero-handle identity,
+    /// composed on the parameter axis).
+    @std.Json(omit_empty)
+    pub handles: Option<SiHandle> = .None
 }
 
 // ------------------------------------------------- Ease modes (Arc D deepening part 7) ---
@@ -531,6 +618,17 @@ pub fn si_validate(d: SceneDoc) -> Vec<SiDiag> {
         // legal LINEAR data (hand-edited documents may spell the default
         // out; the authoring surface normalizes it away, so editor-saved
         // documents never carry it).
+        // FREE-FORM BEZIER HANDLES (Arc D deepening part 11) join the SAME
+        // code-4 domain in BOTH lanes: a key carrying Some(handle) gates all
+        // four offsets FINITE ((v-v)==0 convention); any non-finite offset
+        // (NaN / either infinity from a hand-edited document) is a code-4
+        // diagnostic, fail-closed - play never starts on a malformed handle.
+        // Extending code-4 (rather than a new code) is the documented choice:
+        // handles live IN the clip record (schema option (a)), so the
+        // offending record IS the clip and the SiDiag.node clip-index
+        // convention holds unchanged; no dangling-reference class exists (a
+        // handle can never outlive its key), so no separate side-table gate
+        // is needed.
         let ti = 0u64
         while ti < a.tracks.len() {
             let tr = a.tracks[ti]
@@ -546,6 +644,12 @@ pub fn si_validate(d: SceneDoc) -> Vec<SiDiag> {
                     if (k.z - k.z) != 0.0f32 { bad = true }
                     if (k.w - k.w) != 0.0f32 { bad = true }
                     if k.ease is .Some(ev) { if ev > SE_EASE_MAX { bad = true } }
+                    if k.handles is .Some(h) {
+                        if (h.in_dx - h.in_dx) != 0.0f32 { bad = true }
+                        if (h.in_dy - h.in_dy) != 0.0f32 { bad = true }
+                        if (h.out_dx - h.out_dx) != 0.0f32 { bad = true }
+                        if (h.out_dy - h.out_dy) != 0.0f32 { bad = true }
+                    }
                     if ki > 0u64 && k.t < tr.qkeys[ki - 1u64].t { bad = true }
                     ki = ki + 1u64
                 }
@@ -559,6 +663,12 @@ pub fn si_validate(d: SceneDoc) -> Vec<SiDiag> {
                     if k.t < 0.0f32 || (k.t - k.t) != 0.0f32 { bad = true }
                     if (k.v - k.v) != 0.0f32 { bad = true }
                     if k.ease is .Some(ev) { if ev > SE_EASE_MAX { bad = true } }
+                    if k.handles is .Some(h) {
+                        if (h.in_dx - h.in_dx) != 0.0f32 { bad = true }
+                        if (h.in_dy - h.in_dy) != 0.0f32 { bad = true }
+                        if (h.out_dx - h.out_dx) != 0.0f32 { bad = true }
+                        if (h.out_dy - h.out_dy) != 0.0f32 { bad = true }
+                    }
                     if ki > 0u64 && k.t < tr.keys[ki - 1u64].t { bad = true }
                     ki = ki + 1u64
                 }

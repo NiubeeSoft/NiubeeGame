@@ -49,6 +49,11 @@
 # (screen-TL GREEN / screen-BL YELLOW vs the control's RED/BLUE + the
 # untransformed GD2 control render byte-differs), X4 khr-emissive (factor x
 # strength exact, import-level), X5 khr-unlit (flag stored + reported) -
+# grepped on BOTH legs. R131 part 7 adds X6 khr-rot-uvbake (rotation-only
+# quad baked corner UVs element-wise exact vs the VERIFIED-convention oracle)
+# and X7 khr-rot-pix (isolated-pass pixel probe: rotation pi/2 + offset [0,1]
+# sends three probes to atlas BL/TL/BR while the untransformed control GLB
+# renders RED/GREEN/BLUE at the same probes; the two renders byte-differ) -
 # grepped on BOTH legs. The KHR scene's BMP travels as [gd] hex5=... for the
 # same cross-leg byte-identity contract.
 #
@@ -150,6 +155,13 @@ grep -q "\[gd\] khr-uvbake=true" "$WORK/native.out" || { echo "FAIL: baked corne
 grep -q "\[gd\] khr-shift=true" "$WORK/native.out" || { echo "FAIL: UV-transform content shift pixels"; exit 1; }
 grep -q "\[gd\] khr-emissive=true" "$WORK/native.out" || { echo "FAIL: emissive strength arithmetic"; exit 1; }
 grep -q "\[gd\] khr-unlit=true" "$WORK/native.out" || { echo "FAIL: unlit flag stored+reported"; exit 1; }
+# R131 part 7 rotation-sign witness (X6/X7): rotation-only quad + untransformed
+# control, isolated pass; X6 baked corner UVs element-wise exact vs the
+# VERIFIED-convention oracle, X7 pixel-proven rotation (BLUE/RED at the probes
+# vs the control's RED/GREEN) + rot-vs-control byte difference.
+grep -q "\[gd\] khr-rot-import=true nodes=1/1 meshes=1/1 mats=1/1 texs=1/1" "$WORK/native.out" || { echo "FAIL: rotation witness import shape"; exit 1; }
+grep -q "\[gd\] khr-rot-uvbake=true" "$WORK/native.out" || { echo "FAIL: rotation witness baked corner UVs"; exit 1; }
+grep -q "\[gd\] khr-rot-pix=true" "$WORK/native.out" || { echo "FAIL: rotation witness pixel direction probe"; exit 1; }
 grep -q "\[gd\] bmp5=written" "$WORK/native.out" || { echo "FAIL: KHR BMP export missing"; exit 1; }
 test -s "$WORK/gltf_demo_khr.bmp" || { echo "FAIL: gltf_demo_khr.bmp missing"; exit 1; }
 NB5=$(sed -n 's/^\[gd\] bmp5-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
@@ -218,6 +230,9 @@ grep -q "\[gd\] khr-uvbake=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 baked 
 grep -q "\[gd\] khr-shift=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 UV-transform content shift"; exit 1; }
 grep -q "\[gd\] khr-emissive=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 emissive strength arithmetic"; exit 1; }
 grep -q "\[gd\] khr-unlit=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 unlit flag stored+reported"; exit 1; }
+grep -q "\[gd\] khr-rot-import=true nodes=1/1 meshes=1/1 mats=1/1 texs=1/1" "$WORK/wasi.out" || { echo "FAIL: wasip1 rotation witness import shape"; exit 1; }
+grep -q "\[gd\] khr-rot-uvbake=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 rotation witness baked corner UVs"; exit 1; }
+grep -q "\[gd\] khr-rot-pix=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 rotation witness pixel direction probe"; exit 1; }
 grep -q "\[gd\] bmp6=memory" "$WORK/wasi.out" || { echo "FAIL: wasip1 in-memory cubic leg marker missing"; exit 1; }
 grep -q "\[gd\] cubic-import=true nodes=1/1 meshes=1/1 anims=1/1 cubic-flag=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic import shape"; exit 1; }
 grep -q "\[gd\] cubic-mid=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic mid-time corner oracle"; exit 1; }

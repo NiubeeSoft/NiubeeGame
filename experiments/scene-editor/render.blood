@@ -169,6 +169,24 @@ const CV_OUT_B: u8 = 100u8
 const CV_IO_R: u8 = 60u8
 const CV_IO_G: u8 = 230u8
 const CV_IO_B: u8 = 170u8
+/// Handle hue (Arc D deepening part 11): the SIXTH curve color - saturated
+/// blue, distinct from EVERY five-hue mode color AND every chrome color
+/// (WARN orange markers, cursor white, ease green pips, BLEND violet shade,
+/// ADDL amber pips, accent blue, dim gray axis, ink white) so the pixel
+/// probes count the handle language (handled-segment curve columns + control
+/// glyphs) as its own region. Handled segments paint this hue (the core's
+/// SE_CURVE_BEZIER attribution sentinel); handle glyphs paint it too.
+const CV_BZ_R: u8 = 30u8
+const CV_BZ_G: u8 = 100u8
+const CV_BZ_B: u8 = 255u8
+/// Selected-handle glyph color (Arc D deepening part 11): pure white while
+/// the 'h' handle-edit mode holds the handle selected - distinct from the
+/// cursor white (250,250,250) by exact RGB (the probes' distinctness rule)
+/// and from every other painted color. Only the hedit-selected glyph paints
+/// it; window-only state (no scripted form), so no prior frame witness moves.
+const SEL_R: u8 = 255u8
+const SEL_G: u8 = 255u8
+const SEL_B: u8 = 255u8
 
 /// One RGB triple (the curve palette's return shape - Copy POD).
 @derive(Copy) struct SeRgb {
@@ -180,12 +198,15 @@ const CV_IO_B: u8 = 170u8
 /// Curve-view paint color per ease mode (Arc D deepening part 10): the mode's
 /// hue from the palette above; unknown modes fall back to the LINEAR cyan
 /// (fail-safe, mirroring se_ease_f's fallback - validation gates refuse
-/// unknown modes upstream on every live path).
+/// unknown modes upstream on every live path). The SE_CURVE_BEZIER display
+/// sentinel (Arc D deepening part 11) maps to the handle blue - the owning
+/// key carries handles, so its segment samples through the cubic lane.
 fn se_cv_mode_rgb(ease: u64) -> SeRgb {
     if ease == niubee.runtime.SE_EASE_STEP { return SeRgb { r: CV_STP_R, g: CV_STP_G, b: CV_STP_B } }
     if ease == niubee.runtime.SE_EASE_IN { return SeRgb { r: CV_IN_R, g: CV_IN_G, b: CV_IN_B } }
     if ease == niubee.runtime.SE_EASE_OUT { return SeRgb { r: CV_OUT_R, g: CV_OUT_G, b: CV_OUT_B } }
     if ease == niubee.runtime.SE_EASE_IN_OUT { return SeRgb { r: CV_IO_R, g: CV_IO_G, b: CV_IO_B } }
+    if ease == niubee.runtime.SE_CURVE_BEZIER { return SeRgb { r: CV_BZ_R, g: CV_BZ_G, b: CV_BZ_B } }
     return SeRgb { r: CV_LIN_R, g: CV_LIN_G, b: CV_LIN_B }
 }
 
@@ -203,6 +224,44 @@ fn se_upper(text: str) -> str {
         i = i + 1u64
     }
     return try { out.to_str()? } catch { _ => text }
+}
+
+/// Paint ONE Bezier handle glyph (Arc D deepening part 11): a 3x3 square at
+/// the (time, value) position mapped through the curve view's OWN scaling -
+/// time onto the interior columns (the markers' rounded mapping family),
+/// value onto the interior rows (the curve columns' mapping). Off-frame
+/// offsets CLAMP to the frame edges (the documented MVP form - no edge
+/// arrows; the clamped dot still witnesses the handle's existence and its
+/// direction). `selected` paints the white selection color (the 'h' mode's
+/// held handle); otherwise the handle blue. Pure over its inputs.
+fn se_r_glyph(mut fb: niubee.runtime.Framebuffer, t_g: f32, v_g: f32, dur: f32, lo: f32, hi: f32, selected: bool) {
+    // Time -> column (clamped into the frame interior).
+    let tf = 0.0f32
+    if dur > 0.0f32 { tf = t_g / dur }
+    if tf < 0.0f32 { tf = 0.0f32 }
+    if tf > 1.0f32 { tf = 1.0f32 }
+    let gx = TL_TX0 + 1u64 + (tf * (CV_NC - 1u64).to_f32() + 0.5f32).to_u64()
+    if gx > TL_TX1 - 1u64 { gx = TL_TX1 - 1u64 }
+    // Value -> row (the curve columns' mapping; clamped like their frac).
+    let vspan = hi - lo
+    let frac = 0.0f32
+    if vspan > 0.0f32 { frac = (v_g - lo) / vspan }
+    if frac < 0.0f32 { frac = 0.0f32 }
+    if frac > 1.0f32 { frac = 1.0f32 }
+    let gy = (CV_Y1 - 1u64) - ((frac * (CV_Y1 - CV_Y0 - 2u64).to_f32()) + 0.5f32).to_u64()
+    // Color: white when selected, handle blue otherwise. The 3x3 footprint
+    // centered on (gx, gy) stays inside the frame by construction (gx in
+    // [TL_TX0+1, TL_TX1-1], gy in [CV_Y1-1-54, CV_Y1-1] - the -1/+1 offsets
+    // never underflow).
+    let gr = CV_BZ_R
+    let gg = CV_BZ_G
+    let gb = CV_BZ_B
+    if selected {
+        gr = SEL_R
+        gg = SEL_G
+        gb = SEL_B
+    }
+    niubee.runtime.fb_fill_rect(mut fb, gx - 1u64, gy - 1u64, 3u64, 3u64, gr, gg, gb)
 }
 
 fn se_text(mut fb: niubee.runtime.Framebuffer, text: str, x: f32, y: f32, sc: f32, r: u8, g: u8, b: u8) {
@@ -643,7 +702,20 @@ fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: n
 /// channels paint NOTHING (byte-identical-frame contract); documents with 5-7
 /// tracks see the frame overlap their lower rows (markers/cursor paint last
 /// and stay countable - the documented visual limitation).
-fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, anim_clip: str, anim_chan: str, anim_cursor: f32) {
+///
+/// HANDLE GLYPHS (Arc D deepening part 11): every key of the active track
+/// carrying Bezier handles paints its OUT and IN control-point glyphs (3x3
+/// squares, the handle blue CV_BZ_*) at their (time, value) positions through
+/// the curve view's own scaling (pass 1d - over the curve columns, under the
+/// cursor/markers). Handled segments paint the SIXTH hue automatically BY
+/// CONSTRUCTION: the core's attribution reports SE_CURVE_BEZIER for them, so
+/// the reshaped cubic curve and the glyphs share one visual language (blue =
+/// handle-shaped). Off-frame offsets clamp to the frame edges (documented -
+/// no edge arrows in this MVP). The 'h' mode's SELECTED handle paints white
+/// (SEL_* - window-only state; no scripted form, so no prior frame witness
+/// moves). Tracks WITHOUT handled keys paint NO glyphs: every pre-handle
+/// frame stays byte-identical (the additive-witness contract).
+fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64) {
     niubee.runtime.fb_fill_rect(mut fb, TL_X, TL_Y, TL_W, TL_H, PANEL_R, PANEL_G, PANEL_B)
     se_text(mut fb, "ANIM TIMELINE", (TL_X + 6u64).to_f32(), (TL_Y + 4u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
     if selected == niubee.runtime.SE_NO_SEL || selected >= d.nodes.len() {
@@ -846,6 +918,10 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // cursor and markers so those stay countable on top; nodes whose active
     // channel has NO keys paint NOTHING (the byte-identical-frame contract -
     // every keyless timeline stays exactly as before this arc).
+    // has_handles gates the footer hint AND witnesses the glyph pass below:
+    // tracks WITHOUT handled keys leave every pixel untouched (the
+    // pre-handle frame-neutrality contract).
+    let has_handles = false
     let cv_range = niubee.runtime.se_anim_curve_range(d, nname.clone(), active.clone(), chan.clone())
     if cv_range is .Some(rg) {
         // Frame: 1px DIM border around the plot rect.
@@ -891,6 +967,57 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
                 prev_y = yrow.to_i64()
             }
             j = j + 1u64
+        }
+        // Pass 1d - HANDLE GLYPHS (Arc D deepening part 11): every key of
+        // the active track carrying Bezier handles paints its OUT and IN
+        // control-point glyphs (3x3 squares via se_r_glyph) at their
+        // (time, value) positions through the curve view's own scaling. The
+        // ROTATION lane's glyph y uses the qkey's w component + dy as the
+        // DISPLAY proxy (dy's sampling role is the u-warp - documented on
+        // SiAnimQKey; the glyph still witnesses the handle's existence and
+        // offset). The 'h' mode's selected handle (matching key time + side)
+        // paints white; everything else paints the handle blue. Handled
+        // segments already paint blue automatically BY CONSTRUCTION (the
+        // core's SE_CURVE_BEZIER attribution rides the sampling chain), so
+        // curve and glyphs share one visual language. Off-frame offsets clamp
+        // to the frame edges (se_r_glyph's documented form). Tracks WITHOUT
+        // handled keys paint NOTHING here (byte-identical-frame contract).
+        let gti = 0u64
+        let found_gt = false
+        let found_gti = 0u64
+        while gti < a.tracks.len() {
+            if a.tracks[gti].channel == chan { found_gt = true; found_gti = gti }
+            gti = gti + 1u64
+        }
+        if found_gt {
+            let gtr = a.tracks[found_gti]
+            if chan == "rot" {
+                let ki = 0u64
+                while ki < gtr.qkeys.len() {
+                    let k = gtr.qkeys[ki]
+                    if k.handles is .Some(h) {
+                        has_handles = true
+                        let sel_out = hedit_active && k.t == hedit_key_t && hedit_side == 0u64
+                        let sel_in = hedit_active && k.t == hedit_key_t && hedit_side == 1u64
+                        se_r_glyph(mut fb, k.t + h.out_dx, k.w + h.out_dy, dur, rg.lo, rg.hi, sel_out)
+                        se_r_glyph(mut fb, k.t + h.in_dx, k.w + h.in_dy, dur, rg.lo, rg.hi, sel_in)
+                    }
+                    ki = ki + 1u64
+                }
+            } else {
+                let ki = 0u64
+                while ki < gtr.keys.len() {
+                    let k = gtr.keys[ki]
+                    if k.handles is .Some(h) {
+                        has_handles = true
+                        let sel_out = hedit_active && k.t == hedit_key_t && hedit_side == 0u64
+                        let sel_in = hedit_active && k.t == hedit_key_t && hedit_side == 1u64
+                        se_r_glyph(mut fb, k.t + h.out_dx, k.v + h.out_dy, dur, rg.lo, rg.hi, sel_out)
+                        se_r_glyph(mut fb, k.t + h.in_dx, k.v + h.in_dy, dur, rg.lo, rg.hi, sel_in)
+                    }
+                    ki = ki + 1u64
+                }
+            }
         }
     }
     // Pass 2 - the scrub cursor: 1px bright vertical line across the row band
@@ -956,13 +1083,18 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     let footer = "K:INSERT C:CLIP T:TRACK -= SEEK M:EASE HOME/END"
     if blends.len() > 0u64 { footer.push(" SHADED:BLENDS") }
     if addlayers.len() > 0u64 { footer.push(" ADD:LAYERS") }
+    // Handle hint (Arc D deepening part 11): joins ONLY when the active
+    // track carries handled keys - every pre-handle frame stays byte-
+    // identical (the conditional-append neutrality rule the legends above
+    // established).
+    if has_handles { footer.push(" H:HANDLES") }
     se_text(mut fb, footer, (TL_X + 6u64).to_f32(), (TL_Y + TL_H - 12u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
 }
 
 /// edit_field (Arc D deepening part 3): non-empty ONLY while a NUMERIC inline
 /// field is open - it selects the overlay target (property-panel row of the
 /// named field). String edits pass "" and keep the tree-row overlay.
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32) -> niubee.runtime.Framebuffer {
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
     se_r_tree(mut fb, d, selected, collapsed)
@@ -986,8 +1118,10 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
     }
     // Timeline panel (Arc D deepening part 5): painted after the preview -
     // the regions do not overlap (timeline y 340..576 vs preview y 24..320),
-    // but the paint order keeps the read-out layers independent.
-    se_r_timeline(mut fb, d, selected, anim_clip, anim_chan, anim_cursor)
+    // but the paint order keeps the read-out layers independent. The hedit
+    // parameters (Arc D deepening part 11) carry the window-only handle-edit
+    // selection state into the glyph pass (white selected glyph).
+    se_r_timeline(mut fb, d, selected, anim_clip, anim_chan, anim_cursor, hedit_active, hedit_key_t, hedit_side)
     se_r_menubar(mut fb, menu_open, menu_sel)
     se_r_status(mut fb, msg, d, dirty, can_undo, can_redo, path)
     return fb

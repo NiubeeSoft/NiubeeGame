@@ -428,11 +428,20 @@ pub struct RigidWorld {
     /// empty-cache neutrality argument extended). Joints never enter the
     /// warm-start cache (contacts only - see the B7 block).
     pub joints: Vec<RbJoint>
+    /// Velocity-phase iteration budget override (B15): 0 = the shipped
+    /// RIGID_VEL_ITERS ceiling; > 0 = the per-step ceiling the caller wants
+    /// (the reduced-budget settling witnesses pin the block solver's
+    /// convergence economics against it). Caller configuration like
+    /// static_friction - copied by snapshot/restore and compared by
+    /// rigid_states_equal (a restored or diverged world must run the same
+    /// budget or the replay would diverge). The CCD substep path applies it
+    /// per substep exactly like the ceiling.
+    pub vel_budget: u64
 }
 
 /// Fresh empty rigid world (no ground, no statics, no bodies).
 pub fn rigid_world_new() -> RigidWorld {
-    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_substeps: 0u64, joints: Vec.new<RbJoint>() }
+    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_substeps: 0u64, joints: Vec.new<RbJoint>(), vel_budget: 0u64 }
 }
 
 /// Quaternion conjugate (inverse for unit quaternions): rotates world vectors
@@ -914,37 +923,80 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     // through the velocity phase, so one bias per substep is exact for the
     // whole GS loop). No-op for joint-less and spring-less worlds.
     rb_spring_bias_pass(mut w, dt)
-    // Sequential Gauss-Seidel velocity iterations (fixed ceiling, fixed
-    // order) with a deterministic early exit: a full pass that applies no
-    // impulse at all means every contact is satisfied/separating, so further
-    // passes cannot change anything (same state -> same exit, bit-identical).
+    // B15 phase-split velocity iterations (fixed ceiling, fixed order) with
+    // the deterministic early exit preserved: a full pass that applies no
+    // impulse at all means every constraint is satisfied/separating, so
+    // further passes cannot change anything (same state -> same exit,
+    // bit-identical). Per pass:
+    //   Phase 1 - sphere kinds (0/1/2) via the FROZEN single-point solver,
+    //     contact-list order (byte-identity mandate: sphere-only worlds run
+    //     exactly the pre-B15 sequence - phases 2/3 gather nothing).
+    //   Phase 2a - box-lane per-body BLOCK NORMAL sweep (B15): the whole
+    //     island's normal support couples within one sweep (the chain-
+    //     propagation floor removal; see the block-solver banner). JOINT-FREE
+    //     pairs only (the B15 routing gate).
+    //   Phase 2b - the LEGACY sequential solver for jointed-endpoint contacts
+    //     (the measured block+joint alternation instability; see the legacy
+    //     lane's doc). Each box contact takes exactly one normal lane per
+    //     pass (2a xor 2b).
+    //   Phase 3 - box-lane friction pass for the block-solved contacts (the
+    //     pre-B15 tangent lanes verbatim, cone-clamped against the block-
+    //     solved pn); the legacy lane carries its own friction.
+    //   Phase 4 - joints (B7, unchanged): INSIDE the same iterations, after
+    //     the contact phases (jointed-and-contacted bodies co-converge; a
+    //     post-loop pass would re-violate converged contacts). Joint rows do
+    //     NOT join the block system this round (documented scoping decision:
+    //     the B13 spring/motor/limit lanes carry their own convergence story
+    //     and folding them in is scope+risk without measured benefit).
+    // The budget reads w.vel_budget (0 = the shipped RIGID_VEL_ITERS ceiling;
+    // the reduced-budget witnesses pin the block solver's economics against
+    // it - see the field doc). CCD substeps apply it per substep.
+    let budget = if w.vel_budget > 0u64 { w.vel_budget } else { RIGID_VEL_ITERS }
     let it = 0u64
     let vel_iters = 0u64
-    while it < RIGID_VEL_ITERS {
+    while it < budget {
         vel_iters = vel_iters + 1u64
         let applied = false
+        // Phase 1: sphere kinds (frozen path, list order).
         let ci = 0u64
         while ci < contacts.len() {
-            let ck = contacts[ci].kind
-            let did = false
-            if ck <= 2u64 {
-                did = rb_solve_contact_velocity(mut w, contacts[ci])
-            } else {
-                did = rb_solve_box_contact(mut w, mut contacts, ci)
+            if contacts[ci].kind <= 2u64 {
+                if rb_solve_contact_velocity(mut w, contacts[ci]) { applied = true }
             }
-            if did { applied = true }
             ci = ci + 1u64
         }
-        // Joint constraint pass (B7): INSIDE the same GS iterations, contacts
-        // first then joints in insertion order (jointed-and-contacted bodies
-        // co-converge; a post-loop pass would re-violate converged contacts).
-        // Joint-less worlds iterate an empty list - structural neutrality.
+        // Phase 2a: box-lane block-normal sweep (per body ascending;
+        // joint-free pairs only - the B15 routing gate).
+        if rb_block_normal_sweep(mut w, mut contacts) { applied = true }
+        // Phase 2b: the LEGACY sequential solver for jointed-endpoint
+        // contacts (list order) - the measured block+joint alternation
+        // instability excludes them from the block system (see the legacy
+        // lane's doc). Every box-lane contact takes EXACTLY ONE normal lane
+        // per pass (2a xor 2b), so no contact double-solves.
+        let li = 0u64
+        while li < contacts.len() {
+            if (contacts[li].kind > 2u64) && rb_contact_jointed(w, contacts[li]) {
+                if rb_solve_box_contact(mut w, mut contacts, li) { applied = true }
+            }
+            li = li + 1u64
+        }
+        // Phase 3: box-lane friction pass for the BLOCK-solved (joint-free)
+        // contacts only (list order); the legacy lane carries its own
+        // friction internally, so jointed contacts are excluded here.
+        let fi = 0u64
+        while fi < contacts.len() {
+            if (contacts[fi].kind > 2u64) && (!rb_contact_jointed(w, contacts[fi])) {
+                if rb_friction_lane(mut w, mut contacts, fi) { applied = true }
+            }
+            fi = fi + 1u64
+        }
+        // Phase 4: joints (insertion order).
         let jvi = 0u64
         while jvi < w.joints.len() {
             if rb_solve_joint_velocity(mut w, jvi, dt) { applied = true }
             jvi = jvi + 1u64
         }
-        if !applied { it = RIGID_VEL_ITERS }
+        if !applied { it = budget }
         it = it + 1u64
     }
     w.last_vel_iters = vel_iters
@@ -1081,6 +1133,9 @@ pub fn rigid_snapshot(w: RigidWorld) -> RigidWorld {
         o.joints.push(w.joints[ji])
         ji = ji + 1u64
     }
+    // B15 lane: the budget override is caller configuration that a restored
+    // world must keep (a replay under a different budget diverges by design).
+    o.vel_budget = w.vel_budget
     return o
 }
 
@@ -1121,6 +1176,7 @@ pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
         w.joints.push(snap.joints[ji])
         ji = ji + 1u64
     }
+    w.vel_budget = snap.vel_budget
 }
 
 /// Element-wise full-state equality (EVERY lane: per-body pos/orient/vels/
@@ -1139,6 +1195,7 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
     if a.ground_y != b.ground_y { return false }
     if a.static_restitution != b.static_restitution { return false }
     if a.static_friction != b.static_friction { return false }
+    if a.vel_budget != b.vel_budget { return false }
     if a.bodies.len() != b.bodies.len() { return false }
     if a.statics.len() != b.statics.len() { return false }
     if a.cache.len() != b.cache.len() { return false }
@@ -1236,13 +1293,21 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
 // manifolds (face/edge cases, warm starting) that deserve their own staged
 // arc - documented as the top follow-up candidate.
 //
-// SOLVER (pinned parameters, sequential Gauss-Seidel over a freshly built
-// contact list each step; box kinds warm-start their accumulators from the
-// B5 cache, sphere kinds stay cold):
-//   Normal impulse  : jn = -(1+e)*vn / k_n, k_n the effective inverse mass
-//                     including the angular term dot(n, I^-1(r x n) x r);
-//                     for sphere contacts r is parallel to n so the angular
-//                     term vanishes identically (kept general for boxes).
+// SOLVER (pinned parameters; B15 phase-split iterations over a freshly built
+// contact list each step - see the rb_step_once loop and the B15 banner:
+// sphere kinds via the frozen single-point solver, box kinds via the per-body
+// block-normal sweep + active-set clamp with the legacy sequential lane for
+// jointed-endpoint contacts, friction via the verbatim tangent lanes; box
+// kinds warm-start their accumulators from the B5 cache, sphere kinds stay
+// cold):
+//   Normal impulse  : sphere kinds jn = -(1+e)*vn / k_n (frozen path); box
+//                     kinds the coupled block solve K lam = bias - vn with
+//                     K[j][k] = g_j^T M^-1 g_k over shared endpoints (the
+//                     single-row case reduces algebraically to the old scalar
+//                     k_n = im_a + im_b + ang_a + ang_b, k_n the effective
+//                     inverse mass including the angular term
+//                     dot(n, I^-1(r x n) x r); for sphere contacts r is
+//                     parallel to n so the angular term vanishes identically).
 //   Restitution     : pair e = max(e_a, e_b) (bouncier surface wins); static
 //                     contacts use world static_restitution. Gated by
 //                     RIGID_REST_THRESH: approaches slower than the threshold
@@ -1294,11 +1359,19 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
 /// application variant that WOULD (pass 1 lands on vn ~ ulp, early exit fires)
 /// was built, measured, and REJECTED on four settling-tower witnesses (see the
 /// B5 stage header's falsification record: this engine rebuilds manifolds
-/// without feature attachment, so velocity injection tips/pumps/buzzes). The
-/// cold floor stands: a 5-box tower needs >= 64 iterations to settle cleanly
-/// at all (at <= 48 it crumbles); true removal needs persistent
-/// feature-attached manifolds or a block solver first (re-ranked follow-up).
-/// Sphere kinds keep the ceiling untouched (frozen path).
+/// without feature attachment, so velocity injection tips/pumps/buzzes).
+/// B15 STATUS (the block-solver round): the box-lane chain-propagation floor
+/// is REMOVED by the per-body block-normal sweep + active-set clamp (see the
+/// B15 stage banner for the full Probe 2 record): the 5-box tower settles at
+/// tick 12 under a REDUCED budget of 8 (vel_budget lane; the sequential
+/// solver needed 185 ticks there and the R130 sweep measured NEVER/RUBBLE at
+/// budgets <= 16), and the shipped-budget economics improve (settle tick
+/// 17 -> 11, settle-window iterations -56%). The ceiling itself stays 80 -
+/// harmless under the block solver's early exit; lowering it is a future
+/// economics round's decision. SPHERE KINDS KEEP THE CEILING UNTOUCHED
+/// (frozen path - sphere chains keep their sequential floor BY DESIGN, the
+/// documented structural exclusion); jointed-contact scenes keep the legacy
+/// lane's economics (phase 2b routing).
 pub const RIGID_VEL_ITERS: u64 = 80u64
 
 /// Position-projection iterations per step. MEASURED (beta=0.2, g=20, dt=1/60):
@@ -1322,6 +1395,40 @@ pub const RIGID_REST_THRESH: f32 = 1.0f32
 /// Tangential-relative-speed floor below which friction is skipped (direction
 /// noise guard for sub-ulp residuals; the rounds 77-78 lesson).
 pub const RIGID_TANG_EPS: f32 = 1.0e-4f32
+
+/// Tikhonov regularization for the block-normal effective-mass matrices
+/// (B15), RELATIVE to each block's mean diagonal. MEASURED sizing evidence
+/// (Probe 2): the 4-point planar face manifolds of aligned stacks are
+/// intrinsically rank-deficient (the four coplanar point gradients satisfy
+/// g4 = g1 + g3 - g2 - the pressure distribution is statically indeterminate,
+/// like a rigid table on four legs), so the assembled K carries rounding-level
+/// pivots (~1e-7 x scale) in its null directions; an unregularized Cholesky
+/// either fails closed (probe-measured: pivot 7e-7 on the aligned pose) or
+/// returns garbage row distributions that the pn clamp mangles (probe-measured:
+/// the ground contact never fires, alternating-point impulses). Adding
+/// eps = RB_BLOCK_REG_REL * mean_diag dominates the rounding pivots while
+/// biasing the well-conditioned (physical) directions by ~eps/scale = 1e-4 -
+/// negligible against the per-step gravity-kick impulse (~g*dt ~ 0.3). The
+/// regularized solve selects the minimum-norm (evenly distributed) response
+/// in the indeterminate directions - physically the right pick (any split
+/// satisfies the constraint; even is the zero-torque one). Fail-closed: a
+/// pivot still <= 1e-12 skips that body's block (no impulses).
+pub const RB_BLOCK_REG_REL: f32 = 1.0e-4f32
+
+/// Application deadband for the block-normal rows (B15): a row whose clamped
+/// delta is below this contributes NOTHING (no impulse, no accumulator write,
+/// no applied flag). MEASURED necessity (Probe 2): the regularized block solve
+/// converges to ~1e-7 residuals whose per-pass deltas never reach exact zero
+/// in f32 - without the deadband the early-exit contract can never fire and
+/// every step pays the full ceiling (and an un-deadbanded budget-8 run was
+/// MEASURED to launch the tower: ke_max 2.8e11, top box at y=19288). Sizing:
+/// five orders below the smallest real signal (a per-step support impulse
+/// ~0.3), six above the measured convergence-rounding deltas (~1e-7). The
+/// RB_JOINT_VEL_EPS precedent verbatim (same mechanism: canceling a velocity
+/// residual to ~ulp leaves an absolute application-rounding floor that never
+/// reaches exact zero). Sub-deadband accumulator precision is deliberately
+/// traded for early-exit stability (the increment store clamps >= 0 anyway).
+pub const RB_BLOCK_DELTA_EPS: f32 = 1.0e-6f32
 
 /// One detected contact for the step. kind: 0 = sphere-sphere (b indexes the
 /// partner body), 1 = sphere-ground, 2 = sphere-static (s indexes the AABB) -
@@ -1861,6 +1968,582 @@ fn rb_solve_contact_velocity(mut w: RigidWorld, c: RbContact) -> bool {
     return true
 }
 
+// ============================================================================
+// B15 BLOCK-NORMAL SOLVER (the block-solver round's landing; see the B15
+// stage banner for the Probe 2 record, the route choice, and the falsified
+// variants). The box-lane velocity solve splits into two passes per GS
+// iteration:
+//   Phase 2 - rb_block_normal_sweep: PER-BODY block coordinate descent over
+//     the NORMAL rows. Each sweep, per body ascending index, gathers ALL of
+//     the body's normal rows (every box-lane contact it touches, a-side AND
+//     b-side views), assembles the COUPLED effective-mass matrix
+//     K[j][k] = g_j^T M^-1 g_k over the shared endpoints (the global island
+//     system restricted to this body's rows - the partner's inverse mass rides
+//     the shared endpoint, which is what makes opposing rows against a frozen
+//     static ground CONSISTENT: probe-measured, the owner-local variant is
+//     inconsistent and diverges), Tikhonov-regularizes it (the 4-point planar
+//     manifolds are intrinsically rank-deficient - see RB_BLOCK_REG_REL),
+//     solves K lam = target - vn with hand-rolled Cholesky, clamps per row
+//     (pn >= 0 against the running accumulator, Box2D accumulated-clamp
+//     scheme preserved), applies the deltas with immediate equal-and-opposite
+//     reactions, and deadbands sub-RB_BLOCK_DELTA_EPS deltas (early-exit
+//     preservation). This is the mechanism that removes the chain-propagation
+//     floor for box kinds: the whole island's support couples WITHIN one
+//     sweep instead of propagating one contact per pass.
+//   Phase 3 - rb_friction_lane: the OLD rb_solve_box_contact tangent lanes
+//     VERBATIM (per point, per tangent, scalar k_t, cone-clamped against the
+//     CURRENT pn, RIGID_TANG_EPS gate) - friction is not the chain bottleneck
+//     and its cone semantics stay untouched.
+// The pre-B15 per-contact sequential normal solver (rb_solve_box_contact's
+// normal lane) is REMOVED: the block sweep subsumes it (a single-point kind's
+// block reduces ALGEBRAICALLY to the old scalar k_n formula - the endpoint
+// assembly sums to ima + imb + ang_a + ang_b - modulo f32 summation order).
+// SLEEPING BODIES ON EITHER SIDE ACT AS FULL FROZEN OBSTACLES (zero linear
+// AND angular inverse-mass share in K, zero velocity read, zero impulse
+// received) - the rb_solve_box_contact sleeper-leak fix extends verbatim to
+// the block assembly. KINEMATIC bodies carry zero inverse lanes (B10) and
+// absorb structurally. STATICS contribute zero partner state (no endpoint).
+// SPHERE KINDS 0/1/2 NEVER ENTER THIS PATH (phase 1 keeps the frozen solver;
+// sphere-only worlds are byte-identical by construction - the block sweep
+// gathers zero rows). Joints stay post-hoc (phase 4, unchanged).
+// ============================================================================
+
+/// No-partner sentinel for block rows (statics/ground endpoints).
+const RB_BLOCK_NO_PARTNER: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// True for the dynamic-dynamic box-lane kinds (a body partner exists):
+/// mirrors rb_build_islands' union-edge set minus sphere-sphere (kind 0 is
+/// the frozen path's, never block-assembled).
+fn rb_block_dyn_partner(kind: u64) -> bool {
+    return (kind == 3u64) || (kind == 6u64) || (kind == 9u64) || (kind == 10u64)
+}
+
+/// One block-normal row: the contact's point identity plus BOTH endpoint
+/// specs (the row is owner-independent - the same row serves either endpoint
+/// body's block). Size note (lint honesty): 72 bytes (three Vec3 + one f32
+/// payload = 40, plus the u64 pair/sentinel triple = 24, plus 8 bytes of
+/// u64-alignment padding - the large_copy_struct advice joins the
+/// pre-existing RbBody/RbCacheRec/RbContact/RbJoint class, documented not
+/// hidden) - private file-local scratch, never persisted; the endpoint
+/// duplication is what lets ONE assembled row serve both owners' blocks
+/// without re-derivation.
+@derive(Copy) struct RbBlockRow {
+    /// Contact index in this step's contact list.
+    ci: u64
+    /// Point slot within the contact's manifold.
+    pi: u64
+    /// Contact normal (FROM partner TOWARD the a-side; the row direction).
+    d: Vec3
+    /// Target relative normal velocity (the contact's build-time bias).
+    target: f32
+    /// Endpoint 0: the a-side body (sign +1 in the K assembly).
+    e0: u64
+    /// Lever of the contact point on endpoint 0 (world point - center).
+    r0: Vec3
+    /// Endpoint 1: the b-side body (sign -1) or RB_BLOCK_NO_PARTNER for
+    /// statics/ground (no contribution, no reaction).
+    e1: u64
+    /// Lever of the contact point on endpoint 1 (valid when e1 != sentinel).
+    r1: Vec3
+}
+
+/// Hand-rolled Cholesky solve of the symmetric positive-(semi)definite system
+/// K lam = rhs: K = L L^T factored into a FRESH lower-triangular L (the
+/// caller's K stays intact), then L y = rhs and L^T lam = y. Deterministic
+/// fixed-order loops, no hash dependence. FAIL-CLOSED: a pivot <= 1e-12
+/// returns false WITHOUT touching lam (the degenerate-direction guard that
+/// mirrors the old k_n > 0 lane - the caller skips the block, no impulses).
+fn rb_chol_solve(kmat: Vec<f32>, m: u64, rhs: Vec<f32>, mut lam: Vec<f32>) -> bool {
+    let L = Vec.filled<f32>(m * m, 0.0f32)
+    let ok = true
+    let failed = false
+    let done = false
+    let i = 0u64
+    while (i < m) && !done {
+        let j = 0u64
+        while j <= i {
+            let s = kmat[i * m + j]
+            let t = 0u64
+            while t < j {
+                s = s - L[i * m + t] * L[j * m + t]
+                t = t + 1u64
+            }
+            if j == i {
+                if s <= 1.0e-12f32 {
+                    done = true
+                } else {
+                    L[i * m + i] = std.f32.sqrt(s)
+                }
+            } else {
+                L[i * m + j] = s / L[j * m + j]
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    if done { return failed }
+    // Forward substitution: L y = rhs (y stored into lam).
+    let yi = 0u64
+    while yi < m {
+        let s = rhs[yi]
+        let t = 0u64
+        while t < yi {
+            s = s - L[yi * m + t] * lam[t]
+            t = t + 1u64
+        }
+        lam[yi] = s / L[yi * m + yi]
+        yi = yi + 1u64
+    }
+    // Back substitution: L^T lam = y (in place, descending).
+    let ii = m
+    while ii > 0u64 {
+        ii = ii - 1u64
+        let s = lam[ii]
+        let t = ii + 1u64
+        while t < m {
+            s = s - L[t * m + ii] * lam[t]
+            t = t + 1u64
+        }
+        lam[ii] = s / L[ii * m + ii]
+    }
+    return ok
+}
+
+/// ONE block-normal sweep (phase 2 of the GS iteration): per body ascending
+/// index, solve that body's normal rows SIMULTANEOUSLY (the coupled K above).
+/// Deterministic order: bodies ascending, rows in contact-list x point order,
+/// endpoint pairs in fixed (e0e0, e0e1, e1e0, e1e1) order, applications in
+/// row order. Returns true iff any row's delta passed the deadband (the
+/// early-exit contract). Sleeping bodies skip as owners; sleeping/static
+/// endpoints act as frozen obstacles (zero K share, zero velocity read, zero
+/// reaction); a degenerate Cholesky skips that body's block (fail-closed).
+fn rb_block_normal_sweep(mut w: RigidWorld, mut contacts: Vec<RbContact>) -> bool {
+    let applied = false
+    let i = 0u64
+    while i < w.bodies.len() {
+        let bi = w.bodies[i]
+        // B15 routing gate: a JOINTED body never enters the block system
+        // (the measured block+joint alternation instability - see the legacy
+        // lane's doc); its contacts route through phase 2b instead.
+        if (!bi.sleeping) && (!rb_body_jointed(w, i)) {
+            // Gather this body's normal rows (each dynamic-dynamic contact
+            // appears ONCE per owner body - the a-side view when c.a == i,
+            // the b-side view when c.b == i; the row carries both endpoints
+            // so the SAME assembly serves either owner).
+            let rows = Vec.new<RbBlockRow>()
+            let ci = 0u64
+            while ci < contacts.len() {
+                let c = contacts[ci]
+                if c.kind > 2u64 {
+                    let dynp = rb_block_dyn_partner(c.kind)
+                    let e1 = if dynp { c.b } else { RB_BLOCK_NO_PARTNER }
+                    // Routing gate: the contact must be joint-free on the
+                    // PARTNER side too (a jointed partner routes the whole
+                    // contact to the legacy lane - gathering it here would
+                    // double-solve it against phase 2b).
+                    let mine_a = (c.a == i)
+                    let mine_b = dynp && (c.b == i)
+                    let partner_free = if mine_a {
+                        (!dynp) || (!rb_body_jointed(w, c.b))
+                    } else {
+                        if mine_b { !rb_body_jointed(w, c.a) } else { false }
+                    }
+                    let pi = 0u64
+                    while pi < c.n_pts {
+                        if (mine_a || mine_b) && partner_free {
+                            let r1 = if dynp { v3_sub(c.pts[pi], w.bodies[c.b].pos) } else { v3(0.0f32, 0.0f32, 0.0f32) }
+                            rows.push(RbBlockRow { ci: ci, pi: pi, d: c.n, target: c.bias[pi], e0: c.a, r0: v3_sub(c.pts[pi], w.bodies[c.a].pos), e1: e1, r1: r1 })
+                        }
+                        pi = pi + 1u64
+                    }
+                }
+                ci = ci + 1u64
+            }
+            let m = rows.len()
+            if m > 0u64 {
+                // Assemble the coupled matrix K: K[j][k] = sum over shared
+                // endpoints of sign_j * sign_k * (im_x * d_j.d_k + angular
+                // cross term). Sleeping endpoints contribute ZERO (the
+                // frozen-obstacle parity). Positions/orientations are constant
+                // through the velocity phase, so K is re-derived identically
+                // every sweep (only vn/rhs change) - the assembly is cheap at
+                // realistic row counts and keeps the code single-path.
+                let K = Vec.filled<f32>(m * m, 0.0f32)
+                let j = 0u64
+                while j < m {
+                    let k = 0u64
+                    while k < m {
+                        let rj = rows[j]
+                        let rk = rows[k]
+                        let dd = v3_dot(rj.d, rk.d)
+                        let kjk = 0.0f32
+                        // (e0,+) x (e0,+): endpoint 0 shared, sign +1.
+                        if rj.e0 == rk.e0 {
+                            let bx = w.bodies[rj.e0]
+                            if !bx.sleeping {
+                                let lgj = v3_cross(rj.r0, rj.d)
+                                let lgk = v3_cross(rk.r0, rk.d)
+                                let ang = v3_dot(lgj, rb_inv_inertia_apply(bx.orient, bx.inv_inertia, lgk))
+                                kjk = kjk + bx.inv_mass * dd + ang
+                            }
+                        }
+                        // (e0,+) x (e1,-): endpoint 0 shared, sign -1.
+                        if rj.e0 == rk.e1 {
+                            let bx = w.bodies[rj.e0]
+                            if !bx.sleeping {
+                                let lgj = v3_cross(rj.r0, rj.d)
+                                let lgk = v3_cross(rk.r1, rk.d)
+                                let ang = v3_dot(lgj, rb_inv_inertia_apply(bx.orient, bx.inv_inertia, lgk))
+                                kjk = kjk - (bx.inv_mass * dd + ang)
+                            }
+                        }
+                        // (e1,-) x (e0,+): endpoint 1 shared, sign -1.
+                        if (rj.e1 != RB_BLOCK_NO_PARTNER) && (rj.e1 == rk.e0) {
+                            let bx = w.bodies[rj.e1]
+                            if !bx.sleeping {
+                                let lgj = v3_cross(rj.r1, rj.d)
+                                let lgk = v3_cross(rk.r0, rk.d)
+                                let ang = v3_dot(lgj, rb_inv_inertia_apply(bx.orient, bx.inv_inertia, lgk))
+                                kjk = kjk - (bx.inv_mass * dd + ang)
+                            }
+                        }
+                        // (e1,-) x (e1,-): endpoint 1 shared, sign +1.
+                        if (rj.e1 != RB_BLOCK_NO_PARTNER) && (rj.e1 == rk.e1) {
+                            let bx = w.bodies[rj.e1]
+                            if !bx.sleeping {
+                                let lgj = v3_cross(rj.r1, rj.d)
+                                let lgk = v3_cross(rk.r1, rk.d)
+                                let ang = v3_dot(lgj, rb_inv_inertia_apply(bx.orient, bx.inv_inertia, lgk))
+                                kjk = kjk + bx.inv_mass * dd + ang
+                            }
+                        }
+                        K[j * m + k] = kjk
+                        k = k + 1u64
+                    }
+                    j = j + 1u64
+                }
+                // Relative Tikhonov regularization (see RB_BLOCK_REG_REL).
+                let trace = 0.0f32
+                let tri = 0u64
+                while tri < m {
+                    trace = trace + K[tri * m + tri]
+                    tri = tri + 1u64
+                }
+                let eps = RB_BLOCK_REG_REL * trace / m.to_f32()
+                let reg_i = 0u64
+                while reg_i < m {
+                    K[reg_i * m + reg_i] = K[reg_i * m + reg_i] + eps
+                    reg_i = reg_i + 1u64
+                }
+                // Right-hand side from the CURRENT velocities (sleeping
+                // endpoints read as frozen zero-velocity obstacles).
+                let rhs = Vec.filled<f32>(m, 0.0f32)
+                let k2 = 0u64
+                while k2 < m {
+                    let row = rows[k2]
+                    let b0 = w.bodies[row.e0]
+                    let v0 = v3_add(b0.lin_vel, v3_cross(b0.ang_vel, row.r0))
+                    let vn = v3_dot(v0, row.d)
+                    if row.e1 != RB_BLOCK_NO_PARTNER {
+                        let b1 = w.bodies[row.e1]
+                        if !b1.sleeping {
+                            let v1 = v3_add(b1.lin_vel, v3_cross(b1.ang_vel, row.r1))
+                            rhs[k2] = row.target - (vn - v3_dot(v1, row.d))
+                        } else {
+                            rhs[k2] = row.target - vn
+                        }
+                    } else {
+                        rhs[k2] = row.target - vn
+                    }
+                    k2 = k2 + 1u64
+                }
+                let lam = Vec.filled<f32>(m, 0.0f32)
+                // ACTIVE-SET CLAMP LOOP (the blueprint's LCP machinery, now
+                // measurement-mandated): rows whose solution wants pn < 0 are
+                // PINNED at pn=0 (lambda = -pn_old) and the FREE subsystem is
+                // re-solved against their fixed contribution, iterating until
+                // no free row violates (cap 4 - the blueprint's typical range;
+                // each violating round strictly shrinks the free set, and a
+                // final pinning pass keeps the invariant if the cap truncates).
+                // WHY IT IS LOAD-BEARING (MEASURED): near-coincident manifold
+                // points make K near-rank-1 (the antisymmetric local-squeeze
+                // mode has a ~zero eigenvalue that the relative Tikhonov term
+                // does NOT dominate); the unconstrained solve answers with a
+                // large OPPOSITE-SIGN row pair riding that null direction, and
+                // the bare pn >= 0 clamp converts the harmless null garbage
+                // into a ONE-SIDED NET impulse - a measured energy pump
+                // (+169 KE in ONE pass on the seeded inelastic witness, seed
+                // 24004 step 46; the old sequential solver never coupled rows
+                // and never produced the pair). The re-solve gives the free
+                // rows their moderate physical lambda instead.
+                let pinned = Vec.filled<u64>(m, 0u64)
+                let iter = 0u64
+                let active = true
+                let mut_sol = false
+                while (iter < 4u64) && active {
+                    let free = Vec.new<u64>()
+                    let fi = 0u64
+                    while fi < m {
+                        if pinned[fi] == 0u64 { free.push(fi) }
+                        fi = fi + 1u64
+                    }
+                    let nf = free.len()
+                    if nf == 0u64 {
+                        // All rows pinned: every lambda is its relaxation delta.
+                        let ai = 0u64
+                        while ai < m {
+                            lam[ai] = -contacts[rows[ai].ci].pn[rows[ai].pi]
+                            ai = ai + 1u64
+                        }
+                        mut_sol = true
+                        active = false
+                    } else {
+                        // Free subsystem: K_ff lam_f = rhs_f - K_fp lam_p.
+                        let Kff = Vec.filled<f32>(nf * nf, 0.0f32)
+                        let rhsf = Vec.filled<f32>(nf, 0.0f32)
+                        let a = 0u64
+                        while a < nf {
+                            let fa = free[a]
+                            let s = rhs[fa]
+                            let p = 0u64
+                            while p < m {
+                                if pinned[p] != 0u64 {
+                                    s = s - K[fa * m + p] * lam[p]
+                                }
+                                p = p + 1u64
+                            }
+                            rhsf[a] = s
+                            let b = 0u64
+                            while b < nf {
+                                Kff[a * nf + b] = K[fa * m + free[b]]
+                                b = b + 1u64
+                            }
+                            a = a + 1u64
+                        }
+                        let lamf = Vec.filled<f32>(nf, 0.0f32)
+                        let okf = rb_chol_solve(Kff, nf, rhsf, mut lamf)
+                        if !okf {
+                            // Degenerate free subsystem: fail-closed, skip the
+                            // block this sweep (mut_sol stays false).
+                            active = false
+                        } else {
+                            let wri = 0u64
+                            while wri < nf {
+                                lam[free[wri]] = lamf[wri]
+                                wri = wri + 1u64
+                            }
+                            // Violation check: pin any free row wanting pn < 0.
+                            let mut_viol = false
+                            let vi = 0u64
+                            while vi < m {
+                                if pinned[vi] == 0u64 {
+                                    let pn_old_v = contacts[rows[vi].ci].pn[rows[vi].pi]
+                                    if pn_old_v + lam[vi] < 0.0f32 {
+                                        pinned[vi] = 1u64
+                                        lam[vi] = -pn_old_v
+                                        mut_viol = true
+                                    }
+                                }
+                                vi = vi + 1u64
+                            }
+                            if !mut_viol {
+                                mut_sol = true
+                                active = false
+                            }
+                        }
+                    }
+                    iter = iter + 1u64
+                }
+                // Cap-truncation safety: pin any remaining violators WITHOUT a
+                // re-solve (the free rows keep the last solve's lambdas - a
+                // bounded approximation; the pn >= 0 invariant holds because
+                // every row is now either pinned at 0 or verified >= 0).
+                if active {
+                    let vi2 = 0u64
+                    while vi2 < m {
+                        if pinned[vi2] == 0u64 {
+                            let pn_old_v2 = contacts[rows[vi2].ci].pn[rows[vi2].pi]
+                            if pn_old_v2 + lam[vi2] < 0.0f32 {
+                                lam[vi2] = -pn_old_v2
+                            }
+                        }
+                        vi2 = vi2 + 1u64
+                    }
+                    mut_sol = true
+                }
+                if mut_sol {
+                    let k3 = 0u64
+                    while k3 < m {
+                        let row = rows[k3]
+                        let pn_old = contacts[row.ci].pn[row.pi]
+                        let pn_new = std.f32.max(pn_old + lam[k3], 0.0f32)
+                        let delta = pn_new - pn_old
+                        // Deadband: sub-eps deltas contribute NOTHING (no
+                        // impulse, NO accumulator write - the increment store
+                        // must never claim an impulse that was not applied).
+                        if (delta != 0.0f32) && (std.f32.abs(delta) >= RB_BLOCK_DELTA_EPS) {
+                            contacts[row.ci].pn[row.pi] = pn_new
+                            let jv = v3_scale(row.d, delta)
+                            // Endpoint 0 (a-side): +jv (awake-gated; kinematic
+                            // bodies carry zero inverse lanes - structural no-op).
+                            let b0 = w.bodies[row.e0]
+                            if !b0.sleeping {
+                                b0.lin_vel = v3_add(b0.lin_vel, v3_scale(jv, b0.inv_mass))
+                                b0.ang_vel = v3_add(b0.ang_vel, rb_inv_inertia_apply(b0.orient, b0.inv_inertia, v3_cross(row.r0, jv)))
+                                w.bodies[row.e0] = b0
+                            }
+                            // Endpoint 1 (b-side): -jv reaction (awake-gated).
+                            if row.e1 != RB_BLOCK_NO_PARTNER {
+                                let b1 = w.bodies[row.e1]
+                                if !b1.sleeping {
+                                    b1.lin_vel = v3_sub(b1.lin_vel, v3_scale(jv, b1.inv_mass))
+                                    b1.ang_vel = v3_sub(b1.ang_vel, rb_inv_inertia_apply(b1.orient, b1.inv_inertia, v3_cross(row.r1, jv)))
+                                    w.bodies[row.e1] = b1
+                                }
+                            }
+                            applied = true
+                        }
+                        k3 = k3 + 1u64
+                    }
+                }
+                // Fail-closed paths: a degenerate pivot in ANY solve of the
+                // active-set loop (initial or free-subsystem) leaves mut_sol
+                // false - the body's block is skipped this sweep (the next
+                // sweep re-derives K identically; convergence continues).
+            }
+        }
+        i = i + 1u64
+    }
+    return applied
+}
+
+/// Box-lane FRICTION pass (phase 3 of the GS iteration): the pre-B15
+/// rb_solve_box_contact tangent lanes VERBATIM - per point, per tangent
+/// (t1/t2), scalar k_t effective mass, lambda_t = -vt/k_t accumulated and
+/// clamped to [-mu*pn, mu*pn] against the CURRENT (block-solved) pn,
+/// RIGID_TANG_EPS direction-noise gate, body state re-read per tangent.
+/// Runs AFTER the block-normal sweep so the cone bounds read the solved
+/// normals. The pre-B15 interleaving (normal-then-friction per point within
+/// one contact visit) is superseded by the phase split - documented semantic
+/// shift: friction now sees the WHOLE manifold's solved normals, not just the
+/// current point's. Sleeping bodies act as frozen obstacles (zero share, zero
+/// impulse); statics take the world static_friction lane. Returns true iff
+/// any tangent accumulator moved.
+fn rb_friction_lane(mut w: RigidWorld, mut contacts: Vec<RbContact>, ci: u64) -> bool {
+    let c = contacts[ci]
+    let awake_a = !w.bodies[c.a].sleeping
+    let ima_a = if awake_a { w.bodies[c.a].inv_mass } else { 0.0f32 }
+    let awake_b = false
+    let mu = 0.0f32
+    let imb = 0.0f32
+    if rb_block_dyn_partner(c.kind) {
+        let bb0 = w.bodies[c.b]
+        awake_b = !bb0.sleeping
+        if awake_b { imb = bb0.inv_mass }
+        mu = std.f32.sqrt(w.bodies[c.a].friction * bb0.friction)
+    } else {
+        mu = w.static_friction
+    }
+    let applied = false
+    let pi = 0u64
+    while pi < c.n_pts {
+        let ba_p = w.bodies[c.a]
+        let p = c.pts[pi]
+        let r_a = v3_sub(p, ba_p.pos)
+        let ti = 0u64
+        while ti < 2u64 {
+            let vt_dir = if ti == 0u64 { c.t1 } else { c.t2 }
+            // Re-read BOTH bodies: the block normals (and any earlier tangent
+            // impulse) moved their velocities.
+            let ba_t = w.bodies[c.a]
+            let vb_t = v3(0.0f32, 0.0f32, 0.0f32)
+            let wb_t = v3(0.0f32, 0.0f32, 0.0f32)
+            let orient_bt = quat_identity()
+            let invibt = v3(0.0f32, 0.0f32, 0.0f32)
+            let r_bt = v3(0.0f32, 0.0f32, 0.0f32)
+            if awake_b {
+                let bb_t = w.bodies[c.b]
+                vb_t = bb_t.lin_vel
+                wb_t = bb_t.ang_vel
+                orient_bt = bb_t.orient
+                invibt = bb_t.inv_inertia
+                r_bt = v3_sub(p, bb_t.pos)
+            }
+            let v_rel2 = v3_sub(v3_add(ba_t.lin_vel, v3_cross(ba_t.ang_vel, r_a)), v3_add(vb_t, v3_cross(wb_t, r_bt)))
+            let vt = v3_dot(v_rel2, vt_dir)
+            if std.f32.abs(vt) > RIGID_TANG_EPS {
+                let ang_a_t = if awake_a { rb_ang_term(ba_t.orient, ba_t.inv_inertia, r_a, vt_dir) } else { 0.0f32 }
+                let k_t = ima_a + imb + ang_a_t + rb_ang_term(orient_bt, invibt, r_bt, vt_dir)
+                if k_t > 0.0f32 {
+                    let lt = -vt / k_t
+                    let lim = mu * contacts[ci].pn[pi]
+                    let pt_old = if ti == 0u64 { c.pt1[pi] } else { c.pt2[pi] }
+                    let raw = pt_old + lt
+                    let pt_new = if raw < -lim { -lim } else { if raw > lim { lim } else { raw } }
+                    let dtf = pt_new - pt_old
+                    if dtf != 0.0f32 {
+                        let jv = v3_scale(vt_dir, dtf)
+                        if awake_a {
+                            ba_t.lin_vel = v3_add(ba_t.lin_vel, v3_scale(jv, ba_t.inv_mass))
+                            ba_t.ang_vel = v3_add(ba_t.ang_vel, rb_inv_inertia_apply(ba_t.orient, ba_t.inv_inertia, v3_cross(r_a, jv)))
+                            w.bodies[c.a] = ba_t
+                        }
+                        if ti == 0u64 { contacts[ci].pt1[pi] = pt_new } else { contacts[ci].pt2[pi] = pt_new }
+                        if awake_b {
+                            let bb = w.bodies[c.b]
+                            bb.lin_vel = v3_sub(bb.lin_vel, v3_scale(jv, bb.inv_mass))
+                            bb.ang_vel = v3_sub(bb.ang_vel, rb_inv_inertia_apply(bb.orient, bb.inv_inertia, v3_cross(r_bt, jv)))
+                            w.bodies[c.b] = bb
+                        }
+                        applied = true
+                    }
+                }
+            }
+            ti = ti + 1u64
+        }
+        pi = pi + 1u64
+    }
+    return applied
+}
+
+/// True when body index `i` participates in ANY joint (the B15 routing
+/// predicate - see the legacy lane's doc for the measured instability that
+/// motivates the jointed/contacted exclusion). Insertion-order scan, no
+/// allocation: deterministic and cheap at realistic joint counts.
+fn rb_body_jointed(w: RigidWorld, i: u64) -> bool {
+    let ji = 0u64
+    while ji < w.joints.len() {
+        let j = w.joints[ji]
+        if (j.a == i) || (j.b == i) { return true }
+        ji = ji + 1u64
+    }
+    return false
+}
+
+/// True when a box-lane contact shares a body with a joint (the B15 routing
+/// key: such contacts take the legacy sequential lane, phase 2b; joint-free
+/// contacts take the block-normal sweep + friction pass). c.a is ALWAYS a
+/// body (every kind indexes it); the b-side partner check applies to the
+/// dynamic kinds only (statics' b field is a dummy index).
+fn rb_contact_jointed(w: RigidWorld, c: RbContact) -> bool {
+    if rb_body_jointed(w, c.a) { return true }
+    if rb_block_dyn_partner(c.kind) && rb_body_jointed(w, c.b) { return true }
+    return false
+}
+
+/// B15 LEGACY LANE - the pre-B15 per-contact sequential solver, restored
+/// VERBATIM and routed to the JOINTED-ENDPOINT contacts only (the loop's
+/// phase 2b). MEASURED scoping evidence (Probe 2 / the mixed-world witness):
+/// full-strength block-normal convergence alternating with the post-hoc joint
+/// correction is EXPONENTIALLY UNSTABLE on jointed-and-contacted bodies (the
+/// joint accumulator doubles every pass; velocities reach 1e26 within one
+/// step) - the block solver lands the contact fully each pass, the joint then
+/// corrects its own row, and the next pass's block fully undoes the joint's
+/// work at growing amplitude. The pre-B15 sequential solver converged contacts
+/// weakly per pass, which damped the same alternation - hence the legacy lane
+/// keeps the old economics EXACTLY for every contact that shares a body with
+/// a joint. Joint rows joining the block system (one coupled assembly per
+/// body) is the principled fix and is deferred as scoped follow-up work.
 /// Box-path velocity solver (kinds 3/4/5/6): multi-point accumulated-impulse
 /// Gauss-Seidel over ONE contact's manifold. Per point per call:
 ///   normal   : lambda = (bias - vn)/k_n; pn = max(pn + lambda, 0); the delta
@@ -3786,6 +4469,185 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //     + property bound holds (the two count pins flipped honestly with
 //     documented justification - the churn-lifecycle test and the prop
 //     suite's count bound - the R127/R128 documented-flip precedent).
+// ============================================================================
+// ============================================================================
+// ARC B DEEPENING - STAGE B15: THE BLOCK SOLVER (the gap-list #1 item's
+// landing: "solve contact clusters simultaneously instead of one-contact-per-
+// pass propagation"). Probe 2 ran first per the blueprint's staging authority;
+// its verdict chose the route, and the round's two load-bearing mechanisms
+// (Tikhonov regularization, active-set clamp) were each MEASURED into
+// existence by a falsification - this block is the full record.
+//
+// PART 1 - WHAT LANDED (per-body block coordinate descent, B-blockGS form):
+//   The box-lane velocity solve splits into phases inside the existing GS
+//   iteration (rb_step_once): phase 1 sphere kinds via the FROZEN single-point
+//   solver (list order, byte-identity mandate untouched); phase 2a
+//   rb_block_normal_sweep - per body ASCENDING index, gather ALL of the body's
+//   normal rows (every joint-free box-lane contact it touches, a-side AND
+//   b-side views), assemble the COUPLED effective-mass matrix
+//   K[j][k] = g_j^T M^-1 g_k over the shared endpoints (the global island
+//   system restricted to this body's rows - the partner's inverse mass rides
+//   the shared endpoint), Tikhonov-regularize (RB_BLOCK_REG_REL relative to
+//   the mean diagonal), hand-rolled Cholesky (rb_chol_solve, fresh-L, fixed
+//   order, fail-closed pivot guard), ACTIVE-SET clamp loop (<= 4 rounds:
+//   rows wanting pn < 0 pin at 0, the free subsystem re-solves against their
+//   fixed contribution), per-row accumulated clamp (pn >= 0, Box2D scheme
+//   preserved), application deadband (RB_BLOCK_DELTA_EPS), immediate
+//   equal-and-opposite reactions to awake dynamic endpoints; phase 2b the
+//   LEGACY sequential solver (rb_solve_box_contact, restored verbatim) for
+//   jointed-endpoint contacts; phase 3 rb_friction_lane (the pre-B15 tangent
+//   lanes verbatim) for the block-solved contacts; phase 4 joints unchanged.
+//   Determinism: bodies ascending, rows in contact-list x point order,
+//   endpoint pairs in fixed (e0e0, e0e1, e1e0, e1e1) order, applications in
+//   row order, no hash dependence. Warm-start: the accumulators ARE the
+//   R130 persistent records' lanes (seed/store untouched - the carry rides
+//   through the block solve unchanged). vel_budget (new pub field, 0 = the
+//   shipped ceiling) makes reduced-budget economics caller-visible; it rides
+//   snapshot/restore/equality.
+//
+// PART 2 - PROBE 2 RECORD (the go/no-go; throwaway harness, deleted):
+//   Fixed-pose chain convergence (residual = max/sum of max(0, bias - vn)
+//   over normal rows) + dynamic settling, measured on: POSE-A (synthetic
+//   3-box progressive-compression stack), POSE-C (5-box tower @ tick 3),
+//   POSE-F (spin stress: face-flat parallelogram manifold + in-plane-axis
+//   spin - the near-singular-K + nonzero-null-residual regime).
+//   RESIDUAL @ 80 iterations (max):            POSE-A      POSE-C
+//     sequential GS (the shipped solver):      0.0067      0.0062
+//     per-body owner-local (F1):               DIVERGED (oscillated 1.0<->2.0)
+//     per-body partner-coupled (F2, unreg):    STALLED (ground contact never
+//                                              fired; alternating-point impulses)
+//     per-body F2 + Tikhonov:                  1.2e-7      0.047 (spin plateau)
+//     per-contact simultaneous + Tikhonov:     2.1e-7      0.00025
+//   DYNAMIC 5-box tower settling:              budget 8        budget 80
+//     sequential GS (reference):               185 ticks      17 ticks
+//     per-contact block:                       NEVER (limit  11 ticks
+//                                              cycle, pen 0.062)
+//     per-body block (final shape):            12 ticks       11 ticks
+//   ROUTE DECISION: B-blockGS PER-BODY (the blueprint's form) - the
+//   island-coupled sweep removes the common-mode velocity WITHIN a sweep
+//   (the per-contact variant cannot: its limit cycle IS the common mode
+//   surviving one contact per pass). B-direct (full-island Cholesky) is
+//   NUMERICALLY BLOCKED on aligned stacks - see PART 3's rank finding - and
+//   would additionally need the LCP/active-set machinery + degeneracy guards
+//   + early-exit redefinition the blueprint priced as "most expensive and
+//   riskiest in the module's history"; the per-body route reuses that same
+//   active-set machinery at a fraction of the surface.
+//
+// PART 3 - THE TWO MEASURED-INTO-EXISTENCE MECHANISMS (falsifications):
+//   (a) PARALLELOGRAM RANK DEFICIENCY -> TIKHONOV (RB_BLOCK_REG_REL). The
+//     4-point planar face manifolds of aligned stacks are intrinsically
+//     rank-deficient: the four coplanar point gradients satisfy
+//     g4 = g1 + g3 - g2 (the pressure distribution is statically
+//     indeterminate - a rigid table on four legs). MEASURED: the full-island
+//     assembly of the aligned 3-box pose factorizes to a 7e-7 pivot then
+//     fails closed; the per-body F2 assembly WITHOUT regularization returns
+//     garbage row distributions the pn clamp mangles (the ground contact
+//     never fires, alternating-point impulses, residual frozen at 2x
+//     initial). The regularized solve selects the minimum-norm (evenly
+//     distributed, zero-torque) response in the indeterminate directions -
+//     physically the right pick. This also BLOCKS the B-direct route on
+//     aligned stacks without pseudoinverse/deflation machinery (the healthy
+//     probe-D pivots were clip-asymmetry luck, not structural soundness).
+//   (b) NEAR-NULL CLAMP PUMP -> ACTIVE-SET CLAMP (the <= 4-round loop).
+//     Near-coincident manifold points (MEASURED: pens 0.008 vs 0.0004 on the
+//     seeded inelastic witness, seed 24004 step 46) make K near-rank-1 - the
+//     antisymmetric local-squeeze mode has a ~zero eigenvalue the relative
+//     Tikhonov term does NOT dominate. The unconstrained solve answers with
+//     a large OPPOSITE-SIGN row pair riding that null direction (MEASURED:
+//     lambda = [+6.91, -6.95]); the bare pn >= 0 clamp converts the harmless
+//     null garbage into a ONE-SIDED NET impulse - an energy pump (MEASURED:
+//     +169 KE in ONE pass; the momentum oracle stayed green while KE gained
+//     8.6x - the pump is silent to momentum checks). The active-set re-solve
+//     gives the free rows their moderate physical lambda instead (+1.0-class,
+//     MEASURED). The OLD sequential solver never coupled rows and never
+//     produced the pair - the coupling is the block solver's power AND its
+//     one structural vulnerability, and the active-set loop closes it.
+//
+// PART 4 - JOINTED-CONTACTED ROUTING (phase 2b) + TEETH RECORD:
+//   MEASURED instability (pre-active-set): full-strength block convergence
+//   alternating with the post-hoc joint correction on jointed-and-contacted
+//   bodies was exponentially unstable (the mixed-world witness: the joint
+//   accumulator doubled every pass, velocities reached 1e26 within one step,
+//   NaN by step 110). The routing gate excludes every contact sharing a body
+//   with a joint from the block system (legacy lane keeps the old economics
+//   EXACTLY there). POST-ACTIVE-SET refinement (recorded honestly): the
+//   active-set loop SUBSUMES much of routing's stability role - the joint-
+//   determinism twin passes even with routing removed - but FULL routing
+//   removal still fires THREE jointed witnesses (the seeded loaded joint
+//   chains, the jointed sleeper wake, the loaded ground chain settle), so
+//   routing stays as defense-in-depth + economic isolation. Joint rows
+//   joining the block system (one coupled assembly per body) is the
+//   principled fix - deferred as scoped follow-up work (the B13 spring/
+//   motor/limit lanes carry pinned convergence stories that folding in
+//   would re-validate at cost).
+//   TEETH (mutate-fire-revert, all uncached):
+//     1. active-set pinning disabled (violation check neutered) -> FIRES:
+//        the inelastic KE-dissipation prop test fails (the pump returns).
+//     2. FULL routing removal (sweep owner gate + partner gate + phase 2b)
+//        -> FIRES: three jointed witnesses fail (listed above).
+//     3. RB_BLOCK_DELTA_EPS = 0 -> INFORMATIVE NON-FIRING (R129 precedent):
+//        the full suite passes - the active-set loop subsumed the deadband's
+//        stability role (the original launch/pump mechanism was the null
+//        garbage the active-set now pins); the deadband stays as iteration
+//        economy + defense-in-depth against future null-regime regressions.
+//
+// PART 5 - SUCCESS CRITERIA (blueprint's, MEASURED on the final shape):
+//   - 5-box tower at budget 8 (vel_budget override): settles at tick 12
+//     (the sequential solver needed 185; the R130 sweep measured NEVER/
+//     RUBBLE at budgets <= 16). Per-step iterations during the transient
+//     use most of the budget (~8); post-settle early exit costs 1 pass.
+//     The blueprint's literal "1-3 sweeps" per-step count is NOT met during
+//     the transient (honest reading: the criterion's INTENT - viable
+//     reduced-budget settling - is met 15x over).
+//   - Settled penetration: budget-8 worst-point 0.0180 (inside the
+//     slop+0.025 equilibrium reserve); SHIPPED-budget-80 worst-point 0.0147
+//     - inside the <= 0.015 tightened-vs-cold band (the warm-tower pin's
+//     bound holds UNCHANGED).
+//   - Shipped-budget economics IMPROVE: settle tick 17 -> 11, settle-window
+//     iteration total 1205 -> 527 (-56%), demo witness box_tower_warm
+//     settled_at=11 pen=14m iters=238 ok=true.
+//   - Momentum-conservation oracles hold (the prop suite's element-wise
+//     momentum asserts pass; the pump defect was momentum-SILENT and is
+//     fixed at the energy level - PART 3(b)).
+//   - Sphere worlds byte-identical: kinds 0/1/2 never enter the block path
+//     (phase 1 frozen solver, list order); the sphere determinism/freeze/
+//     conservation tests pass unmodified. SPHERE CHAINS KEEP THEIR FLOOR
+//     (documented consequence: the frozen path's sequential economics are
+//     untouched by design).
+//   - Island-granular sleep: NOT attempted (the blueprint's one-lever-per-
+//     round culture; per-body sleep stays). Gated on this landing: the
+//     residual-floor removal makes the B12 wait-for-all deadlock class
+//     removable - a future round's lever, not this one's.
+//
+// PART 6 - PIN ACCOUNTING (the campaign's documented-flip procedure):
+//   ZERO existing pins flipped. All 159 pre-existing rigid tests pass
+//   UNMODIFIED (the settled STATES held: the tower/stack/bounce/churn/
+//   persistence/joint/capsule/kinematic/island/removal witnesses all stand
+//   at their pinned bounds - the trajectory shifts stayed inside every
+//   asserted band). New witnesses: the budget-8 settling fixed test (P2
+//   headline), the seeded multi-stack islands prop test (containment +
+//   determinism + non-vacuity over 3 seeds), the demo's block_tower_reduced
+//   contract (native + wasip1 byte-identical). The RIGID_VEL_ITERS doc is
+//   updated (the floor status changed); the constant itself stays 80 (the
+//   ceiling is harmless under the block solver's early exit - lowering it
+//   is a future economics round's decision, not this landing's).
+//
+// PART 7 - WHAT THIS DOES NOT DO (honest scope):
+//   - It does NOT touch the frozen sphere paths (kinds 0/1/2 keep the
+//     sequential floor - structural exclusion, documented consequence).
+//   - It does NOT fold joint rows into the block system (phase 2b legacy
+//     lane for jointed contacts; the principled merge is follow-up work).
+//   - It does NOT attempt island-granular sleep (per-body sleep stays;
+//     gated on this landing per the one-lever-per-round culture).
+//   - It does NOT remove the iteration-count dependence for SPHERE chains
+//     or jointed-contact scenes (both keep the legacy economics by design).
+//   - The Tikhonov bias is real but bounded (~1e-4 relative shrinkage in
+//     well-conditioned directions); the active-set cap (4 rounds) truncates
+//     pathological clamp cascades into a bounded approximation (the pn >= 0
+//     invariant holds via the final pinning pass).
+//   - Load-aware distribution (the chain-compliance ~0.0085 band) is NOT
+//     addressed by this round (the block solver changes the velocity-phase
+//     economics; the position-projection compliance is a separate lever).
 // ============================================================================
 // ============================================================================
 // ARC B DEEPENING - STAGE B6: CCD (continuous collision detection) via

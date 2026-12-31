@@ -6428,3 +6428,86 @@ test "rigid: B13 extensions ride snapshot/restore and the conditional state-vec 
         t2 = t2 + 1u64
     }
 }
+
+test "rigid: B15 block solver settles the five-box tower at reduced budget 8" {
+    // THE BLOCK-SOLVER HEADLINE WITNESS (P2 success criterion): the B15
+    // per-body block-normal sweep + active-set clamp settles the five-box
+    // tower at a REDUCED velocity budget of 8 - MEASURED settle tick 12
+    // (the pre-B15 sequential solver needed 185 ticks at the same budget,
+    // and NEVER settled at budgets <= 16 per the R130 budget sweep). The
+    // vel_budget override lane (B15) makes the reduced budget caller-visible.
+    // Settled quality at budget 8: worst pen MEASURED 0.0180 (inside the
+    // slop+0.025 equilibrium reserve; the shipped-budget-80 settle lands at
+    // 0.0147 - the tightened-vs-cold band pinned by the warm-tower test);
+    // post-settle early exit costs 1 pass (the RB_BLOCK_DELTA_EPS deadband
+    // keeps the early-exit contract alive - measured last_vel_iters = 1).
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    w.vel_budget = 8u64
+    let i = 0u64
+    while i < 5u64 {
+        // Exact-touching vertical column: centers at hy + i*2hy.
+        assert rigid_add_box(mut w, i, v3(0.0f32, 0.5f32 + i.to_f32(), 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let settled_at = 0u64
+    let iters_max = 0u64
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, dt, g)
+        if w.last_vel_iters > iters_max { iters_max = w.last_vel_iters }
+        if settled_at == 0u64 {
+            let all_s = true
+            let j = 0u64
+            while j < w.bodies.len() {
+                if !w.bodies[j].sleeping { all_s = false }
+                j = j + 1u64
+            }
+            if all_s { settled_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // MEASURED 12; the bound keeps 2.5x margin (the sequential solver's
+    // 185-tick reference is 15x outside it - the witness discriminates).
+    assert settled_at > 0u64
+    assert settled_at <= 30u64
+    // Non-vacuity: the transient genuinely engaged the reduced budget.
+    assert iters_max >= 2u64
+    // Equilibrium containment (same reserve as the full-budget tower test).
+    assert rbt_box_max_penetration(w) <= RIGID_SLOP + 0.025f32
+    // Column geometry sanity (same bounds as the full-budget precedent).
+    let top_y = w.bodies[4].pos.y
+    assert top_y > 4.35f32 && top_y <= 4.5f32
+    // Early exit at full rest: the deadband keeps the contract (MEASURED 1).
+    assert w.last_vel_iters <= 2u64
+    // Frozen phase: capture, advance 30 ticks, require bit-identical bodies.
+    let snap = rigid_snapshot(w)
+    let f = 0u64
+    while f < 30u64 {
+        rigid_step(mut w, dt, g)
+        f = f + 1u64
+    }
+    let bi = 0u64
+    while bi < w.bodies.len() {
+        let a = w.bodies[bi]
+        let s = snap.bodies[bi]
+        assert a.pos.x == s.pos.x && a.pos.y == s.pos.y && a.pos.z == s.pos.z
+        assert a.orient.x == s.orient.x && a.orient.y == s.orient.y && a.orient.z == s.orient.z && a.orient.w == s.orient.w
+        assert a.lin_vel.x == 0.0f32 && a.lin_vel.y == 0.0f32 && a.lin_vel.z == 0.0f32
+        assert a.ang_vel.x == 0.0f32 && a.ang_vel.y == 0.0f32 && a.ang_vel.z == 0.0f32
+        assert a.sleeping
+        bi = bi + 1u64
+    }
+    // The vel_budget lane rides snapshot/restore (configuration state):
+    // restore from a FRESH snapshot of the final state and verify full
+    // equality plus the budget lane.
+    let snap2 = rigid_snapshot(w)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap2)
+    assert wr.vel_budget == 8u64
+    assert rigid_states_equal(wr, w)
+}

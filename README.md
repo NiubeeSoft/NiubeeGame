@@ -21,7 +21,7 @@ Pronounced /ˈnjuː.biː/ — a pun on Chinese slang "牛逼" ("badass"). The be
 ## What's in the box
 
 A complete game core — 2D platformer plus 2.5D/3D layers — every piece deterministic
-and tested (**1587 tests**: unit, integration, and **property-based fuzz tests** driving the
+and tested (**1600 tests**: unit, integration, and **property-based fuzz tests** driving the
 simulation, flow-field pathfinding and 3D math with random inputs/seeds, asserting invariants
 like orb conservation, finite state, shortest-path optimality and bit-identical replays):
 
@@ -34,8 +34,9 @@ like orb conservation, finite state, shortest-path optimality and bit-identical 
   post-processing, opt-in PBR GGX with emission parity, user-editable fragment shaders
   (fixed conventions, fail-closed compilation), opt-in two-target MRT, and a GPU compute
   path with render interop, a stateful particle system, O(1)-per-fragment coverage
-  rendering with indirect dispatch, and GPU skinning — every stage oracle-verified
-  against the CPU-lane implementations. Bitmap text covers Latin/Latin-1 plus a CJK subset (top-2500-frequency
+  rendering with indirect dispatch, GPU skinning, and cross-submit visibility
+  semantics verified at source level — every stage oracle-verified against the
+  CPU-lane implementations. Bitmap text covers Latin/Latin-1 plus a CJK subset (top-2500-frequency
   hanzi at 16×16 — ~99.1% token coverage — with mixed-script layout).
 - **Audio** — chip-style synthesis, mixing, WAV encoding, and a note sequencer.
 - **Content** — seeded procedural level generation, a Scene↔World asset pipeline (JSON),
@@ -101,7 +102,7 @@ primitive families — set materialization (difference / intersection / union / 
 (ascending and descending sort, competition ranking), frequency (mode and mode count) and central
 tendency (median joining the existing average and mode). The gated families fold weighted checksum
 batches (through campaign-3 batch 78) into the cross-platform determinism gate, holding
-native==WASM byte identity throughout; the suite now stands at **1587 tests**.
+native==WASM byte identity throughout; the suite now stands at **1600 tests**.
 
 The pieces compose: `mini_engine` runs the full loop headlessly — a JSON scene
 document instantiates into nodes + physics + lifecycle + render bindings, steps
@@ -150,7 +151,7 @@ use them here either.
 sh scripts/fetch-wgpu.sh
 
 export PATH="$HOME/.blood/bin:$PATH"   # Blood toolchain: https://blood-lang.org
-blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (1587)
+blood pkg fetch && blood test          # deterministic sim + GPU-contract tests (1600)
 
 # macOS windowed demo (wgpu-native backend)
 blood build m2.window.main --dev -o m2-demo
@@ -164,7 +165,7 @@ attaches it to a GitHub Release), or build from source with `.\scripts\build-win
 (needs Blood for Windows + VS Build Tools). Controls: ← → move, Space jump, Esc quit.
 See [README-win.md](README-win.md).
 
-CI runs ten gates: `blood test` (1587 unit/integration tests); a WASM portability +
+CI runs ten gates: `blood test` (1600 unit/integration tests); a WASM portability +
 determinism job verifying **native == WASM byte-identity** across ECS / animation / audio /
 procgen / A* / raycast / particles / flow-field / web-pipeline / software-render; **web-game
 browser tests** (CDP functional + stress + mobile-emulation against headless Chrome, guarding

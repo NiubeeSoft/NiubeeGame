@@ -1288,6 +1288,40 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_persist = (pr_max_idle > 0u64) && (pr_carry > 0i64) && (pr_cycles >= 2u64)
     say("[rigid] persist_retention max_idle=${pr_max_idle} recontact_carry_milli=${pr_carry} cycles=${pr_cycles} ok=${ok_persist}\n")?
 
+    // 8c. B15 reduced-budget block-solver witness: the five-box tower at
+    //     vel_budget=8 - MEASURED settle tick 12 (the pre-B15 sequential
+    //     solver needed 185 ticks at this budget, and the R130 budget sweep
+    //     measured NEVER/RUBBLE at budgets <= 16). The per-body block-normal
+    //     sweep + active-set clamp + application deadband make the reduced
+    //     budget viable; the shipped ceiling stays 80 (this witness pins the
+    //     economics at 1/10 of it). Pen band: the budget-8 settle lands ~18
+    //     milli (inside the slop+0.025 reserve; the shipped-budget settle
+    //     tightens to ~15). Determinism of the block path rides the prop
+    //     suite's multi-stack twins (tower witnesses follow the box_tower_warm
+    //     precedent of staying out of the dual battery).
+    let btrw = rmd_box_tower_warm_world()
+    btrw.vel_budget = 8u64
+    let (btr_settled, btr_iters) = rmd_run_box_tower_warm(mut btrw, dt, g_down)
+    let btr_pen = rmd_tower_ground_pen(btrw)
+    let btr_top = btrw.bodies[4].pos.y
+    let btr_snap = niubee.runtime.rigid_snapshot(btrw)
+    let btri = 0u64
+    while btri < 30u64 {
+        niubee.runtime.rigid_step(mut btrw, dt, g_down)
+        btri = btri + 1u64
+    }
+    let btr_frozen = true
+    let btrb = 0u64
+    while btrb < btrw.bodies.len() {
+        let a = btrw.bodies[btrb]
+        let s = btr_snap.bodies[btrb]
+        if a.pos.x != s.pos.x || a.pos.y != s.pos.y || a.pos.z != s.pos.z { btr_frozen = false }
+        if a.lin_vel.y != 0.0f32 { btr_frozen = false }
+        btrb = btrb + 1u64
+    }
+    let ok_btr = (btr_settled >= 1u64) && (btr_settled <= 30u64) && (rmd_milli(btr_pen) <= 25i64) && (btr_top > 4.35f32) && (btr_top <= 4.5f32) && btr_frozen
+    say("[rigid] block_tower_reduced settled_at=${btr_settled} pen=${rmd_milli(btr_pen)} iters=${btr_iters} frozen=${btr_frozen} ok=${ok_btr}\n")?
+
     // 9. CCD bullet witness (B6): the 500 m/s box bullet into the 0.1-thick
     //    wall - PRE-FIX this sat in the clean-jump-over tunneling region
     //    (measured: zero contacts registered, the bullet flew through; the
@@ -1590,7 +1624,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_ccd && ok_hinge && ok_chain && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

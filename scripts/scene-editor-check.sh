@@ -119,6 +119,26 @@
 #      paints NOTHING (byte-identical-frame contract), and the animease edit
 #      FLIPS the painted pattern live (STEP -> LINEAR erases the magenta
 #      hold), with a determinism rerun.
+#   14. scenario Z (Arc D deepening part 11): FREE-FORM BEZIER HANDLES -
+#       the animhandle/animhandleclear grammar (strict parse gates, 9/5-token
+#       arity in BOTH lanes), the core handle ops (exact-time targeting,
+#       persistence with the "handles" object riding the text, refusals
+#       doc-untouched, undo/redo byte-exact), the play lock freezing the op
+#       mid-play (reason=playing), clear-all-handles restoring the NEVER-
+#       HANDLED document byte-for-byte (the omit_empty neutrality witness at
+#       its strongest), the never-handled control run saving byte-identically
+#       to the pre-edit save, and determinism.
+#   15. scenario Z-pixels (Arc D deepening part 11): the handle language's
+#       pixel witnesses - handled segments paint the SIXTH hue (handle blue,
+#       countable region), the cubic profile matches an INDEPENDENT python
+#       re-evaluation of the Bezier basis column-by-column (the painted curve
+#       IS the sampling chain, witnessed at the BMP level), the 3x3 control-
+#       point glyphs paint at their mapped positions (all 9 pixels each), the
+#       out_dy sign flip RESHAPE the painted profile (before/after probes
+#       differ at the predicted rows), the rotation lane paints glyphs too,
+#       the keyless/handle-less controls paint ZERO blue (byte-identity
+#       contract), the white selected-glyph path stays inert without hedit
+#       state, with a determinism rerun.
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -2903,4 +2923,337 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/yp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/ru
 cmp "$WORK/runYPa/scene_editor.bmp" "$WORK/runYPa2/scene_editor.bmp" || { echo "FAIL: scenario Y-pixels BMP not deterministic across runs"; exit 1; }
 echo "scenario Y-pixels green (STEP hold + LINEAR diagonal + five-mode countable regions + rot qw lane + keyless clean + live edit flip, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 27 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario Z: free-form Bezier handles (Arc D deepening part 11) -
+# the animhandle/animhandleclear grammar + core handle ops, headlessly.
+# Z drives the scalar and rotation lanes through the FULL pipeline
+# (se_parse_command -> se_run_cmd -> se_apply): exact-time targeting
+# persists the four offsets (element-wise JSON fragments), refusals
+# (no key at the exact time / unknown node / unknown clip) leave the
+# document untouched, badline forms fail closed at parse, the play lock
+# freezes the op mid-play (reason=playing), clearing ALL handles restores
+# the NEVER-HANDLED document byte-for-byte (the strongest omit_empty
+# neutrality witness), undo/redo round-trips byte-exactly, the never-
+# handled control run saves byte-identically to the pre-edit save (the
+# arc does not perturb non-handle authoring), and a full rerun pins
+# JSON + BMP determinism.
+# ---------------------------------------------------------------
+cat > "$WORK/z.script" <<EOF
+new
+add Box _ 0 0 0
+add Door _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 0.5 1
+animkey Box ride px 1 2
+animadd Door spin 1 0
+animkey Door spin rot 0 0 0 0 1
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+save $WORK/z_pre.json
+animhandle Box ride px 0 0 0 0 1
+animhandle Box ride px 0.5 -0.25 0.5 0.25 0
+animhandle Door spin rot 0 0 0 0 0.5
+save $WORK/z_post.json
+undo
+undo
+undo
+redo
+redo
+redo
+save $WORK/z_final.json
+animhandle Box ride px 0.6 0 0 0 1
+animhandle Ghost ride px 0 0 0 0 1
+animhandle Box ghost px 0 0 0 0 1
+save $WORK/z_ref.json
+animhandle Box ride bogus 0 0 0 0 1
+animhandle Box ride px 0 0 0 0 1e5
+animhandle Box ride px 0 0 0
+animhandleclear Box ride px
+play
+animhandle Box ride px 0 0 0 0 1
+stop
+animhandleclear Box ride px 0
+animhandleclear Box ride px 0.5
+animhandleclear Door spin rot 0
+save $WORK/z_done.json
+EOF
+cat > "$WORK/zctrl.script" <<EOF
+new
+add Box _ 0 0 0
+add Door _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 0.5 1
+animkey Box ride px 1 2
+animadd Door spin 1 0
+animkey Door spin rot 0 0 0 0 1
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+save $WORK/z_ctrl.json
+EOF
+mkdir -p "$WORK/runZ" "$WORK/runZctrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/z.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runZ" "$APP" > "$WORK/z.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/zctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runZctrl" "$APP" > "$WORK/zctrl.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/z.out" || { echo "FAIL: scenario Z not green"; tail -5 "$WORK/z.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/zctrl.out" || { echo "FAIL: scenario Z control not green"; exit 1; }
+# Accepted-edit markers (lines 12-14: the three animhandle commits; lines
+# 34-36: the three animhandleclear commits).
+grep -q "^\[se\] ok line=12 op=animhandle" "$WORK/z.out" || { echo "FAIL: scenario Z first animhandle ok marker missing"; exit 1; }
+grep -q "^\[se\] ok line=13 op=animhandle" "$WORK/z.out" || { echo "FAIL: scenario Z second animhandle ok marker missing"; exit 1; }
+grep -q "^\[se\] ok line=14 op=animhandle" "$WORK/z.out" || { echo "FAIL: scenario Z rot animhandle ok marker missing"; exit 1; }
+grep -q "^\[se\] ok line=34 op=animhandleclear" "$WORK/z.out" || { echo "FAIL: scenario Z first animhandleclear ok marker missing"; exit 1; }
+grep -q "^\[se\] ok line=35 op=animhandleclear" "$WORK/z.out" || { echo "FAIL: scenario Z second animhandleclear ok marker missing"; exit 1; }
+grep -q "^\[se\] ok line=36 op=animhandleclear" "$WORK/z.out" || { echo "FAIL: scenario Z rot animhandleclear ok marker missing"; exit 1; }
+# Refusal forms: no key at the exact time / unknown node / unknown clip.
+grep -q "^\[se\] refused line=23 op=animhandle rc=1" "$WORK/z.out" || { echo "FAIL: scenario Z no-key refusal missing"; exit 1; }
+grep -q "^\[se\] refused line=24 op=animhandle rc=1" "$WORK/z.out" || { echo "FAIL: scenario Z unknown-node refusal missing"; exit 1; }
+grep -q "^\[se\] refused line=25 op=animhandle rc=1" "$WORK/z.out" || { echo "FAIL: scenario Z unknown-clip refusal missing"; exit 1; }
+# Badline forms: bad channel word / exponent-form number / arity overflow
+# (both directions).
+grep -q "^\[se\] badline line=27 text=animhandle Box ride bogus 0 0 0 0 1" "$WORK/z.out" || { echo "FAIL: scenario Z bad-channel badline missing"; exit 1; }
+grep -q "^\[se\] badline line=28 text=animhandle Box ride px 0 0 0 0 1e5" "$WORK/z.out" || { echo "FAIL: scenario Z exponent badline missing"; exit 1; }
+grep -q "^\[se\] badline line=29 text=animhandle Box ride px 0 0 0" "$WORK/z.out" || { echo "FAIL: scenario Z arity-short badline missing"; exit 1; }
+grep -q "^\[se\] badline line=30 text=animhandleclear Box ride px" "$WORK/z.out" || { echo "FAIL: scenario Z clear-arity badline missing"; exit 1; }
+# Play lock: the op refuses mid-play with reason=playing.
+grep -q "^\[se\] refused op=animhandle reason=playing" "$WORK/z.out" || { echo "FAIL: scenario Z play-lock refusal missing"; exit 1; }
+# PERSISTENCE (element-wise): exactly THREE 'handles":' occurrences in the
+# post-edit document (scalar first key, scalar middle key, rot qkey); the
+# four-offset objects ride the text with the measured field order.
+python3 - "$WORK" <<'PYEOF'
+import sys
+work = sys.argv[1]
+text = open(work + "/z_post.json").read()
+n = text.count('handles":')
+assert n == 3, "expected exactly 3 handles fields in the post-edit doc, got %d" % n
+assert '"t":0.0,"v":0.0,"handles":{"in_dx":0.0,"in_dy":0.0,"out_dx":0.0,"out_dy":1.0}' in text, "first scalar key handles not persisted (measured fragment)"
+assert '"in_dx":-0.25,"in_dy":0.5,"out_dx":0.25,"out_dy":0.0' in text, "middle scalar key handles not persisted"
+assert '"w":1.0,"handles":{"in_dx":0.0,"in_dy":0.0,"out_dx":0.0,"out_dy":0.5}' in text, "rot qkey handles not persisted"
+print("scenario Z persistence fragments pinned (3 handles fields)")
+PYEOF
+Z_RC=$?
+set -e
+[ "$Z_RC" = "0" ] || { echo "FAIL: scenario Z persistence probe"; exit 1; }
+# NEUTRALITY x4: refusals leave no trace (z_ref == z_post); undo/redo
+# round-trips byte-exactly (z_final == z_post); CLEARING ALL HANDLES restores
+# the never-handled document byte-for-byte (z_done == z_pre - the omit_empty
+# mechanism at its strongest: a cleared key serializes exactly as it did
+# before this arc existed); the never-handled control run matches the pre-edit
+# save (z_ctrl == z_pre - the arc does not perturb non-handle authoring).
+cmp "$WORK/z_ref.json" "$WORK/z_post.json" || { echo "FAIL: scenario Z refusals left a trace in the saved document"; exit 1; }
+cmp "$WORK/z_final.json" "$WORK/z_post.json" || { echo "FAIL: scenario Z undo/redo did not round-trip byte-for-byte"; exit 1; }
+cmp "$WORK/z_done.json" "$WORK/z_pre.json" || { echo "FAIL: scenario Z clear-all was not byte-neutral vs the never-handled doc"; exit 1; }
+cmp "$WORK/z_ctrl.json" "$WORK/z_pre.json" || { echo "FAIL: scenario Z control run != pre-edit save (arc perturbed non-handle authoring?)"; exit 1; }
+# Determinism: full rerun; saved JSON + BMP byte-identical.
+cp "$WORK/z_post.json" "$WORK/z_post_run1.json"
+mkdir -p "$WORK/runZ2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/z.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runZ2" "$APP" > "$WORK/z2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/z2.out" || { echo "FAIL: scenario Z determinism rerun not green"; exit 1; }
+cmp "$WORK/z_post_run1.json" "$WORK/z_post.json" || { echo "FAIL: scenario Z saved JSON not deterministic across runs"; exit 1; }
+cmp "$WORK/runZ/scene_editor.bmp" "$WORK/runZ2/scene_editor.bmp" || { echo "FAIL: scenario Z BMP not deterministic across runs"; exit 1; }
+echo "scenario Z green (animhandle grammar + ops, persistence fragments, clear-all byte-neutral vs never-handled, refusals doc-untouched, badlines, play lock, undo/redo byte-exact, neutrality cmp x4, determinism)"
+
+# ---------------------------------------------------------------
+# Scenario Z-pixels: the handle language's pixel witnesses (Arc D
+# deepening part 11 - the honest visual-gap substitute, same as
+# Y-pixels: the probe reads the headless BMP witness, the SAME
+# framebuffer the window uploads). The curve view paints handled
+# segments in the SIXTH hue (handle blue 30,100,255) automatically BY
+# CONSTRUCTION (the core's SE_CURVE_BEZIER attribution rides the
+# sampling chain), plus 3x3 control-point glyphs at their mapped
+# positions. Witnesses:
+#   zp-a (out_dy=+1 handled): the cubic profile matches an INDEPENDENT
+#     python re-evaluation of the Bezier basis column-by-column (every
+#     interior column's predicted row paints blue), the two glyph blocks
+#     paint all 9 pixels each, blue region countable (> 100);
+#   zp-b (handle-less control): ZERO blue pixels (byte-identity contract);
+#   zp-d (out_dy=-1): the profile RESHAPES - the predicted-row probes
+#     differ from zp-a at the sign-flip rows (the painted curve follows
+#     the handle value), BMP differs from zp-a;
+#   zp-e (rotation lane): the rot qkey's glyphs paint blue too;
+#   zp-c (keyless clip): ZERO blue (neutrality contract);
+#   white selected-glyph color: ZERO everywhere without hedit state
+#     (the window-only path stays inert headlessly).
+# Determinism: zp-a rerun byte-identical.
+# ---------------------------------------------------------------
+cat > "$WORK/zp_a.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 1 2
+animhandle Box ride px 0 0 0 0 1
+EOF
+cat > "$WORK/zp_b.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 1 2
+EOF
+cat > "$WORK/zp_c.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+animadd Box ride 1 0
+EOF
+cat > "$WORK/zp_d.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 1 2
+animhandle Box ride px 0 0 0 0 -1
+EOF
+cat > "$WORK/zp_e.script" <<EOF
+new
+add Door _ 0 0 0
+select 0
+animadd Door spin 1 0
+animkey Door spin rot 0 0 0 0 1
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+animhandle Door spin rot 0 0 0 0 0.5
+EOF
+mkdir -p "$WORK/runZPa" "$WORK/runZPb" "$WORK/runZPc" "$WORK/runZPd" "$WORK/runZPe"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/zp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runZPa" "$APP" > "$WORK/zpa.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/zp_b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runZPb" "$APP" > "$WORK/zpb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/zp_c.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runZPc" "$APP" > "$WORK/zpc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/zp_d.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runZPd" "$APP" > "$WORK/zpd.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/zp_e.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runZPe" "$APP" > "$WORK/zpe.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/zpa.out" || { echo "FAIL: scenario Z-pixels zp-a not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/zpb.out" || { echo "FAIL: scenario Z-pixels zp-b not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/zpc.out" || { echo "FAIL: scenario Z-pixels zp-c not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/zpd.out" || { echo "FAIL: scenario Z-pixels zp-d not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/zpe.out" || { echo "FAIL: scenario Z-pixels zp-e not green"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-D capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(path, x, y):
+    """One pixel as (r, g, b) - the 24-bit BMP stores BGR."""
+    data, off, w, h, row = read_bmp(path)
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return data[i + 2], data[i + 1], data[i]
+def count_color(path, r, g, b, y0=498, y1=555, x0=674, x1=947):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+BLUE = (30, 100, 255)     # handle hue (sixth curve color)
+WHITE = (255, 255, 255)   # selected-glyph color (window-only)
+a = work + "/runZPa/scene_editor.bmp"
+b = work + "/runZPb/scene_editor.bmp"
+c = work + "/runZPc/scene_editor.bmp"
+d = work + "/runZPd/scene_editor.bmp"
+e = work + "/runZPe/scene_editor.bmp"
+# INDEPENDENT re-evaluation of the cubic basis (the oracle's hand-computed
+# pins, recomputed here in f64): keys (0,0)->(1,2), duration 1, left key's
+# OUT handle out_dy; the right key is handle-less (P2 = 2). Column j maps to
+# u = j/270; the curve view rounds frac*54 onto rows 499..553.
+TL_TX0 = 674
+CV_NC = 271
+def bezier_row(out_dy, j):
+    u = j / (CV_NC - 1.0)
+    iu = 1.0 - u
+    b0 = iu * iu * iu
+    b1 = 3.0 * iu * iu * u
+    b2 = 3.0 * iu * u * u
+    b3 = u * u * u
+    v = 0.0 * b0 + out_dy * b1 + 2.0 * b2 + 2.0 * b3
+    frac = v / 2.0
+    if frac < 0.0: frac = 0.0
+    if frac > 1.0: frac = 1.0
+    return 553 - int(frac * 54.0 + 0.5)
+ma = count_color(a, *BLUE)
+mb = count_color(b, *BLUE)
+mc = count_color(c, *BLUE)
+md = count_color(d, *BLUE)
+me = count_color(e, *BLUE)
+wa = count_color(a, *WHITE)
+wd = count_color(d, *WHITE)
+print("handle px: a(blue%d,white%d) b(blue%d) c(blue%d) d(blue%d,white%d) e(rot blue%d)" % (ma, wa, mb, mc, md, wd, me))
+assert ma > 100, "zp-a handled curve painted too few blue pixels (%d)" % ma
+assert mb == 0, "zp-b (handle-less control) painted blue pixels (neutrality broken?)"
+assert mc == 0, "zp-c (keyless clip) painted blue pixels (neutrality broken?)"
+assert wa == 0 and wd == 0, "selected-glyph white painted without hedit state"
+# COLUMN-BY-COLUMN profile witness: every INTERIOR column's predicted row
+# paints blue in zp-a (the painted curve IS the sampling chain). The trailing
+# edge column (u=1) is EXCLUDED on purpose: it sits past the last key, so the
+# core's attribution gives it the LAST key's state (handle-less -> LINEAR
+# cyan) - the R130 trailing rule, pinned here as a cyan probe below.
+bad_rows = 0
+for j in range(CV_NC - 1):
+    x = TL_TX0 + 1 + j
+    yrow = bezier_row(1.0, j)
+    if px(a, x, yrow) != BLUE:
+        bad_rows += 1
+assert bad_rows == 0, "zp-a cubic profile mismatched the independent basis at %d columns" % bad_rows
+CYAN = (70, 190, 230)  # LINEAR
+assert px(a, TL_TX0 + CV_NC, bezier_row(1.0, CV_NC - 1)) == CYAN, "zp-a trailing column not cyan (R130 trailing attribution?)"
+# GLYPH witness: the OUT glyph at (t=0, v=1) -> (675, 526) and the IN glyph
+# at (t=0, v=0) -> (675, 553): all 9 pixels of each 3x3 block paint blue.
+glyph_ok = True
+for gy in (525, 526, 527):
+    for gx in (674, 675, 676):
+        if px(a, gx, gy) != BLUE:
+            glyph_ok = False
+for gy in (552, 553, 554):
+    for gx in (674, 675, 676):
+        if px(a, gx, gy) != BLUE:
+            glyph_ok = False
+assert glyph_ok, "zp-a handle glyph blocks incomplete (9px each expected)"
+# SIGN-FLIP RESHAPE witness: zp-d (out_dy=-1) dips BELOW the linear chord
+# early - its predicted rows differ from zp-a's at the flip columns, and the
+# painted pixels follow zp-d's OWN prediction (column-by-column).
+bad_d = 0
+diff_cols = 0
+for j in range(CV_NC - 1):
+    x = TL_TX0 + 1 + j
+    ya = bezier_row(1.0, j)
+    yd = bezier_row(-1.0, j)
+    if ya != yd:
+        diff_cols += 1
+    if px(d, x, yd) != BLUE:
+        bad_d += 1
+assert bad_d == 0, "zp-d profile mismatched its own basis prediction at %d columns" % bad_d
+assert diff_cols > 50, "sign-flip handles did not reshape the profile (%d differing columns)" % diff_cols
+# The differential probes: zp-a's curve sits ABOVE zp-d's at the flip
+# columns - the pixel at zp-a's predicted row is blue there, and zp-d's
+# curve does NOT paint zp-a's row (the profiles genuinely differ).
+flip_x = TL_TX0 + 1 + 68   # j=68: u ~ 0.252, the early-pull region
+ya68 = bezier_row(1.0, 68)
+yd68 = bezier_row(-1.0, 68)
+assert px(a, flip_x, ya68) == BLUE, "zp-a flip-column probe missed its predicted row"
+assert px(d, flip_x, yd68) == BLUE, "zp-d flip-column probe missed its predicted row"
+assert px(d, flip_x, ya68) != BLUE, "zp-d painted zp-a's row (profiles identical?)"
+# ROTATION lane: the rot qkey's glyphs paint blue (the display proxy).
+assert me > 0, "zp-e rotation lane painted no blue glyphs"
+PYEOF
+ZP_RC=$?
+set -e
+[ "$ZP_RC" = "0" ] || { echo "FAIL: scenario Z-pixels handle probe"; exit 1; }
+# Determinism: zp-a rerun byte-identical.
+mkdir -p "$WORK/runZPa2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/zp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runZPa2" "$APP" > "$WORK/zpa2.out" 2>&1
+cmp "$WORK/runZPa/scene_editor.bmp" "$WORK/runZPa2/scene_editor.bmp" || { echo "FAIL: scenario Z-pixels BMP not deterministic across runs"; exit 1; }
+echo "scenario Z-pixels green (blue handled segments + column-exact cubic profile + 9px glyph blocks + sign-flip reshape + rot glyphs + keyless/handle-less zero-blue + inert white, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 29 headless scenarios)"

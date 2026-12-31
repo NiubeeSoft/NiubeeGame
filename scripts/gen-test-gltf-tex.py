@@ -10,11 +10,12 @@ codes).
 
 KHR extension assets (Arc A deepening part 4 - curated KHR extensions):
 KHR_texture_transform UV-bake oracles (offset/scale dyadic combos hand-
-computable; rotation cases MIRRORED through the importer's pinned f32
-expression tree - see bake_uv), KHR_materials_emissive_strength arithmetic
-oracles, KHR_materials_unlit flag assets, and the KHR rejection battery
-(GLTF_E_EXTENSION for uncurated names, GLTF_E_EXT_PAYLOAD for malformed
-curated payloads, GLTF_E_FIELD for container-type errors).
+computable; rotation cases come from bake_uv - an INDEPENDENT reference
+derived from the spec text + official test assets + tool exports, R131 part
+7), KHR_materials_emissive_strength arithmetic oracles, KHR_materials_unlit
+flag assets, and the KHR rejection battery (GLTF_E_EXTENSION for uncurated
+names, GLTF_E_EXT_PAYLOAD for malformed curated payloads, GLTF_E_FIELD for
+container-type errors).
 
 Regenerate (repo root):  python3 scripts/gen-test-gltf-tex.py
 """
@@ -58,14 +59,25 @@ def lit_f32(x):
 
 
 def bake_uv(u, v, ox, oy, rot, sx, sy):
-    """Mirror of the importer's KHR_texture_transform f32 expression tree.
+    """Independent reference for the importer's KHR_texture_transform bake.
 
+    PROVENANCE (Arc A deepening part 7 / R131): this is NOT a mirror of the
+    Blood tree - it was derived from the published spec text and tool exports
+    BEFORE the sign flip landed, per the R130 independent-reference method:
+      * spec README example ("lower left quadrant ... rotated clockwise
+        90deg" for offset [0,1], rotation pi/2, scale [0.5,0.5]) + the
+        top-left UV-origin implementation note;
+      * KhronosGroup/glTF-Sample-Assets TextureTransformMultiTest self-
+        consistency (the extension transform must map raw UVs onto the same
+        chart region as the asset's baked Sample control column);
+      * three.js GLTFLoader PR #34033 matrix rows (rx*c, ry*s / -rx*s, ry*c)
+        under flipY=false; Babylon.js wAng = -rotation with center 0.
     The importer converts every parameter JSON-f64 -> f32 at parse time, then
     bakes per vertex ENTIRELY in f32 with the pinned tree:
         c = cos(rot); s = sin(rot)          (std.f32, f32 input)
         a = c*sx; b = s*sy; d = s*sx; e = c*sy
-        u' = ((a*u) - (b*v)) + ox
-        v' = ((d*u) + (e*v)) + oy
+        u' = ((a*u) + (b*v)) + ox
+        v' = ((e*v) - (d*u)) + oy
     Each f32() below rounds one operation, mirroring IEEE f32 arithmetic
     exactly (f32xf32 products/sums/differences are exact in f64, so rounding
     the f64 result once == the correctly-rounded f32 operation). std.f32.cos/
@@ -73,6 +85,8 @@ def bake_uv(u, v, ox, oy, rot, sx, sy):
     VERIFIED BIT-EXACT across native arm64 + wasm32-wasip1 legs and against
     this oracle on the angles used here (and 12 probe angles); the emitted
     literals pin those exact bits, so any future libm drift fires loudly.
+    (The pre-R131 tree carried the transposed rotation - u' had -(b*v), v'
+    had +(d*u); see runtime/gltf_import.blood CONVENTION RECORD.)
     """
     ox, oy, rot, sx, sy = f32(ox), f32(oy), f32(rot), f32(sx), f32(sy)
     c = f32(math.cos(rot))
@@ -81,8 +95,8 @@ def bake_uv(u, v, ox, oy, rot, sx, sy):
     b = f32(s * sy)
     d = f32(s * sx)
     e = f32(c * sy)
-    up = f32(f32(f32(a * f32(u)) - f32(b * f32(v))) + ox)
-    vp = f32(f32(f32(d * f32(u)) + f32(e * f32(v))) + oy)
+    up = f32(f32(f32(a * f32(u)) + f32(b * f32(v))) + ox)
+    vp = f32(f32(f32(e * f32(v)) - f32(d * f32(u))) + oy)
     return up, vp
 
 
@@ -435,6 +449,17 @@ def main():
     khrrsc_glb = glb_pack(j, b)
     khrrsc_uv = bake_quad({"rot": 0.5, "sx": 2.0, "sy": 0.5, "ox": 0.125, "oy": -0.25})
 
+    # rotation -pi/2 (R131 part 7): negative-angle DIRECTION witness. The
+    # verification flipped the sign of the s terms, so a negative angle pins
+    # the rotation direction end-to-end (magnitude alone cannot: +theta and
+    # -theta agree under the transposed tree too). cos is even / sin odd at
+    # this angle on every leg (asserted by the trig-precondition test).
+    rotneg_t = {"rotation": -PI_2}
+    j, b = base_scene(png)
+    j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = khr_texinfo(rotneg_t)
+    khrrotneg_glb = glb_pack(j, b)
+    khrrotneg_uv = bake_quad({"rot": -PI_2})
+
     # empty transform object: spec defaults everywhere -> identity bake (the
     # baked UVs must equal the authored stream BIT-EXACTLY).
     j, b = base_scene(png)
@@ -566,8 +591,11 @@ def main():
         f.write("// Curated set: KHR_texture_transform (UV bake at import),\n")
         f.write("// KHR_materials_emissive_strength (factor scaling),\n")
         f.write("// KHR_materials_unlit (stored flag + report). Rotation oracles\n")
-        f.write("// MIRROR the importer's pinned f32 expression tree (bake_uv);\n")
-        f.write("// std.f32 cos/sin agreement was verified bit-exact across legs.\n")
+        f.write("// come from bake_uv - an INDEPENDENT reference derived from the\n")
+        f.write("// spec text + official test assets + tool exports (R131 part 7;\n")
+        f.write("// see its docstring), which the importer tree now matches after\n")
+        f.write("// the rotation-sign verification flip. std.f32 cos/sin agreement\n")
+        f.write("// was verified bit-exact across legs.\n")
         f.write("// UV streams are in the IMPORTER'S OUTPUT vertex order (the\n")
         f.write("// chunker remaps idx [0,3,2,0,2,1] to [src0,src3,src2,src1] =\n")
         f.write("// TL,BL,BR,TR - same convention as the cube oracle).\n")
@@ -581,6 +609,8 @@ def main():
         f.write("pub const GTT_KHR_ROT_UV: [f32; 8] = [" + ", ".join(lit_f32(x) for x in to_output_order(khrrot_uv)) + "]\n\n")
         emit_bytes(f, "GTT_KHR_ROTSC_GLB", khrrsc_glb)
         f.write("pub const GTT_KHR_ROTSC_UV: [f32; 8] = [" + ", ".join(lit_f32(x) for x in to_output_order(khrrsc_uv)) + "]\n\n")
+        emit_bytes(f, "GTT_KHR_ROTNEG_GLB", khrrotneg_glb)
+        f.write("pub const GTT_KHR_ROTNEG_UV: [f32; 8] = [" + ", ".join(lit_f32(x) for x in to_output_order(khrrotneg_uv)) + "]\n\n")
         emit_bytes(f, "GTT_KHR_DEF_GLB", khrdef_glb)
         emit_bytes(f, "GTT_KHR_ES_GLB", khr_es_glb)
         f.write("pub const GTT_KHR_ES0_EMISSION: [f32; 3] = [" + ", ".join(lit_f32(x) for x in es0_em) + "]\n")
@@ -605,6 +635,7 @@ def main():
     print(f"  KHR assets: off/ofs/rot/rotsc/def/es/unlit/all + {len(khr_rejects)} KHR rejects")
     print(f"    khrrot_uv={[repr(x) for x in khrrot_uv]}")
     print(f"    khrrsc_uv={[repr(x) for x in khrrsc_uv]}")
+    print(f"    khrrotneg_uv={[repr(x) for x in khrrotneg_uv]}")
     for name, _, code in khr_rejects:
         print(f"    KHRJ {name} -> {code}")
 

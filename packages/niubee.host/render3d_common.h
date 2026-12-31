@@ -2768,6 +2768,17 @@ int nh3d_compute_particles_step_indirect(const Nh3dHost *h, float dt, float gx, 
 //     "submit N writes buffer B, submit N+1 reads B, back-to-back with no CPU
 //     gap" - documented as a new gap-list item for wgpu-native barrier
 //     semantics investigation.
+//     PART-6 UPDATE (the investigation this note deferred): the stale-read
+//     observation did NOT reproduce under systematic probing (~5000 frames
+//     across two harnesses, every submit shape, every queue depth, every poll
+//     cadence, WITH a positive control proving detection teeth) - and the
+//     source-level verdict is that wgpu v29 DOES compute cross-command-buffer
+//     barriers at submit time while the Metal HAL discards them in favor of
+//     driver hazard tracking + same-queue ordering, which proved robust for
+//     every dependency class tested. The single-encoder shape REMAINS the
+//     verified-safe form (kept unchanged); the unfenced split shape stays
+//     CONTRACTUALLY UNSUPPORTED but is now empirically cleared on macOS
+//     arm64/v29. Full record: the part-6 section below.
 //   - ERROR MATRIX (each mode its own probe process where Path-B aborts kill
 //     it; all recorded counter deltas):
 //       * vertex buffer WITHOUT VERTEX usage bound via SetVertexBuffer:
@@ -2930,5 +2941,185 @@ int nh3d_compute_skin_readback(const Nh3dHost *h, float *out, uint64_t max_f32);
 /// bit0). Prefer the hd_compute_skin_render wrapper.
 int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *color,
                              int clear_first);
+
+// ---- Arc C deepening part 6: cross-submit compute visibility semantics ----------
+// The compute gap-list item post-GPU-skinning closes here ("investigate
+// wgpu-native barrier insertion; the unfenced back-to-back-submit stale-read
+// finding; determine whether the R128 particle lane's cross-call persistence is
+// timing-dependent"). This is an INVESTIGATION round: the deliverable is the
+// verdict below + guard rails (the demo's tight-loop witness), NOT new code
+// paths - the evidence supports no fix (the hazard class does not reproduce)
+// and forbids speculative machinery (house: predictability over knobs).
+// Additive: comment-only in this header; the demo witness lands in
+// experiments/compute-demo (P7) + scripts/compute-demo-check.sh; the check-
+// script header carries the round record. NEUTRALITY: absolute by construction
+// (no symbol/signature/state changes anywhere; every existing baseline stays
+// byte-identical).
+//
+// PHASE-0 PROBE RECORD (wgpu-native v29.0.1.1, macOS arm64 / real Metal; two
+// throwaway harnesses in /tmp - deleted after the round, per house discipline;
+// each mode its own process):
+//   - RAW-WGPU MIRROR HARNESS (the engine's conventions replicated exactly:
+//     storage-rw bindings via non-read_only Storage layouts, count uniforms,
+//     workgroup 64, R99 submit->map->poll->copy->unmap readback ordering;
+//     kernels K1: B = A+1, K2: C = B*10; N=256 f32; per-frame DISTINCT inputs
+//     A[f][i] = i + f*1000 so staleness is observable; ELEMENT-WISE oracle):
+//       * shape matrix, 64 frames each with per-frame blocking readback:
+//         s1 single-encoder two-pass (the shipping shape); s2 two separate
+//         unfenced back-to-back submits (the R130 hazard shape); s3 fenced
+//         (DevicePoll between); s4 CPU-gap variants (usleep 0/100/1000us,
+//         sched_yield, busy-work); s5 two command buffers in ONE submit call;
+//         s5b encode-both-then-submit-both; s6 compute->COPY boundary (submit2
+//         copies B instead of computing); s7 compute->copy->compute chained
+//         boundary. ALL EIGHT SHAPES EXACT (bad_frames=0, counter clean).
+//       * DEEP-QUEUE mode (the structural difference from every per-frame-
+//         readback shape: NO CPU observation during the run - a THIRD verify
+//         kernel checks C against (A+1)*10 GPU-side per frame and accumulates
+//         a per-element mismatch counter; one poll + one readback at the end):
+//         3 unfenced submits/frame x 1024 frames = 3072 consecutive submits,
+//         queue DEEP (submits issued while the GPU still executes earlier
+//         ones): EXACT at EVERY poll cadence (every 1/2/4/8/16/32 frames, and
+//         never) - bad_elems=0 throughout.
+//       * POSITIVE CONTROL (srev - the reader submit goes FIRST, violating the
+//         dependency BY CONSTRUCTION): reproduces the stale pattern EXACTLY -
+//         frame 0 reads zero-init (got 0 want 10), frame 1 reads frame 0's
+//         value (got 10 want 10010), every subsequent frame reads the previous
+//         frame's expected value. THE DETECTION MECHANISM HAS TEETH: every
+//         EXACT verdict above is meaningful, and the "previous frame's value"
+//         signature matches the R130 S3-B observation's description.
+//       * TIMING-DEPENDENCE ANALYSIS: s2 x 20 reps x 64 frames (1280 unfenced
+//         submit pairs with per-frame readback): worst_bad_frames=0 - no
+//         stochastic failure observed at any rep.
+//       * MITIGATION MEASUREMENTS (this machine): DevicePoll(wait=true) on an
+//         idle queue = 0.06us (the mechanism is cheap); IN-LOOP, fencing
+//         between the two submits costs +~1.5ms/frame (s3 = 3208us/frame vs
+//         s2 = 1670us/frame vs s1 = 1660us/frame - the fence is 1.9x the
+//         unfenced shape, confirming R130's "kills asynchrony" qualitatively
+//         with numbers: it serializes CPU and GPU per frame). Single-encoder
+//         batching ceiling: ~15-20us encode cost PER PASS, LINEAR to 64 passes
+//         (K=1: 48.8us total; K=32: 477us; K=64: 1343us), correctness preserved
+//         at every K - the shipping 2-pass shape has enormous headroom.
+//         wgpuQueueOnSubmittedWorkDone: FIRES but only under manual event
+//         pumping (measured 59k-102k pumps; never without them) - an async
+//         notification, NOT a synchronous ordering mechanism; unsuitable for
+//         the compute lane's single-threaded-main pattern. Submission-index
+//         fences (wgpuQueueSubmitForIndex + wgpuDevicePoll(&idx)) work
+//         (~1.5ms targeted wait in the microbench) - available if a future
+//         caller ever needs them.
+//   - ENGINE-PATH HARNESS (compiled against host.m + render3d_common.c - the
+//     SHIPPING entries, not a mirror):
+//       * particle lane (the R128 cross-call persistence question): seed ->
+//         64 TIGHT steps (fire-and-forget, zero intervening observation) x 8
+//         runs; readback-every-frame x 4 runs; interleave-with-transform x 4
+//         runs; FULL CAP 32768 particles x 16 steps x 2 runs: ALL bit-exact
+//         vs the CPU closed-form mirror (semi-implicit Euler + reflect guard);
+//         the error counter NEVER moved.
+//       * skinning lane: setup -> 24 poses (dyadic schedule identity/T/Ry90)
+//         x 4 runs with per-frame palette+vout readback oracles: EXACT.
+//       * COMPUTE->RENDER ACROSS SUBMITS (the VERTEX-usage consumption path):
+//         alternating poses A/B with render+composite+copy per frame - orange
+//         census 338 (== the SK-section footprint, geometry correct), MOTION
+//         diff 849 bytes (A != B: the render sees the CURRENT vout - no stale
+//         vertex buffer across submits), cycle-2 vs cycle-3 determinism
+//         diff=0 (no drift).
+//       * mixed-lane interference (particle step + skin pose + transform
+//         dispatch interleaved in one 48-frame loop, all three compute lanes
+//         live): EXACT.
+//
+// BARRIER-SEMANTICS VERDICT (source-level; gfx-rs/wgpu v29.0.1 fetched for
+// this round - wgpu-core/src/{device/queue.rs, device/resource.rs,
+// command/mod.rs, track/buffer.rs, track/mod.rs}, wgpu-hal/src/{metal,
+// vulkan,dx12}/...):
+//   - TRACKING MODEL: each command buffer owns a Tracker; storage bindings
+//     track STORAGE_READ_WRITE (an EXCLUSIVE bit) when the BINDING LAYOUT is
+//     non-read_only (device/resource.rs maps BufferBindingType::Storage{
+//     read_only:false} -> STORAGE_READ_WRITE - the engine's convention makes
+//     EVERY compute storage binding SRW); INCLUSIVE bits are the read-only
+//     uses (UNIFORM, STORAGE_READ_ONLY, VERTEX, INDEX, COPY_SRC, INDIRECT,
+//     MAP_READ, ...); EXCLUSIVE bits are MAP_WRITE, COPY_DST,
+//     STORAGE_READ_WRITE, AS_SCRATCH.
+//   - BARRIER INSERTION POINTS: (a) pass boundaries WITHIN an encoder
+//     (insert_barriers_from_tracker merges the pass scope into the encoder
+//     tracker and drains transitions); (b) AT SUBMIT TIME, per command buffer:
+//     Queue::submit opens a "(wgpu internal) Transit" pass, compares the
+//     command buffer's tracker against the DEVICE-GLOBAL tracker
+//     (insert_barriers_from_device_tracker - which accumulates each submitted
+//     command buffer's end state), and PREPENDS the computed barriers. So
+//     wgpu v29 DOES compute cross-command-buffer barriers - the mechanism the
+//     R130 probe could not have seen from the API surface.
+//   - skip_barrier: old_state == new_state && old_state subset of
+//     ordered_uses_mask -> NO barrier ("the hardware will guarantee the order
+//     of accesses"). The Metal AND Vulkan adapters report ordered usages =
+//     INCLUSIVE | MAP_WRITE (adapter.rs get_ordered_buffer_usages). An
+//     SRW->SRW transition (the compute-write -> compute-read class) computes a
+//     barrier (SRW is EXCLUSIVE, not in the ordered mask).
+//   - THE METAL HAL DISCARDS ALL BARRIERS: transition_buffers and
+//     transition_textures are EMPTY no-ops (wgpu-hal/src/metal/command.rs).
+//     Metal correctness rests entirely on (i) driver-level hazard tracking
+//     within a command buffer and (ii) same-queue commit ordering ACROSS
+//     command buffers (Queue::submit commits each MTLCommandBuffer in order on
+//     one MTLCommandQueue; wgpu keeps committed buffers alive via the fence's
+//     pending list until completion). Empirically robust for compute->compute,
+//     compute->copy, and compute->render across ~5000 probed frames on this
+//     machine at every queue depth and poll cadence.
+//   - VULKAN and D3D12 implement REAL barriers (vkCmdPipelineBarrier /
+//     ID3D12 resource barriers) - the Transit pass is load-bearing there. The
+//     win/linux legs cannot be compiled on this machine (standing gap), so
+//     those paths are SOURCE-verified only - documented honestly.
+//   - WRITE ORDERING: queueWriteBuffer records into PendingWrites (an internal
+//     encoder); at submit, pre_submit() inserts the write command buffer AT
+//     POSITION 0 - CPU writes land BEFORE the user's command buffers within
+//     the same submit call (the seed/write -> dispatch ordering is structural,
+//     not timing-dependent). wgpuQueueSubmit submits to the backend
+//     SYNCHRONOUSLY (no defer-to-poll). There is NO user-facing barrier or
+//     resource-usage-transition API in the C API; the fence surface is
+//     wgpuDevicePoll(wait) / submission-index polls / OnSubmittedWorkDone.
+//
+// HAZARD-CLASS VERDICT (the round's headline): the R130 S3-B stale-read
+// observation does NOT reproduce under ANY faithful reconstruction of the
+// described pattern - eight submit shapes, deep queues to 3072 consecutive
+// submits, every poll cadence, 20-rep timing analysis, both harnesses, with a
+// positive control proving detection teeth. The accurate statement replacing
+// the part-5 note's "NOT safe": the unfenced split-submit shape is
+// CONTRACTUALLY UNSUPPORTED (the single-encoder shape remains the verified-
+// safe form, kept unchanged) but is EMPIRICALLY CLEARED on macOS arm64/v29 for
+// every dependency class tested (compute->compute, compute->copy,
+// compute->copy->compute, compute->render-across-submits, cross-lane
+// interference). Most plausible explanation of the original observation: a
+// probe-side artifact (write-ordering or observation-window) rather than a
+// structural wgpu-native/Metal visibility failure - alternatively an extremely
+// rare timing window that this round's systematic probing did not hit. Either
+// way NO shipping code path exposes the hazard shape: nh3d_compute_skin_pose
+// is single-encoder by design, and the particle lane's cross-call RMW is the
+// only cross-submit stateful pattern in the engine - verified safe including
+// full capacity.
+//
+// R128 PARTICLE-LANE EXPOSURE VERDICT: STRUCTURAL SAFETY - not luck, not
+// scheduling. The cross-call persistence relies on same-queue ordering +
+// Metal hazard tracking for the compute->compute RMW across submits (the exact
+// mechanism verified robust above), and every step's uniform write flushes
+// BEFORE its dispatch (the PendingWrites position-0 ordering - structural).
+// Verified: 8x64 fire-and-forget + 4x32 readback-every-frame + 4x32
+// interleaved + 2x16 FULL-CAP (32768 particles) - all bit-exact, counter
+// clean. The demo's P7 tight-loop witness (experiments/compute-demo) now pins
+// the pattern in-repo: 16 consecutive unfenced step submits from a fresh seed,
+// element-wise mirror oracle (mismatches=0), motion=16 (the bounce branch
+// fires at frame 4 - non-vacuous), determinism diff=0.
+//
+// STAGING DECISION: verdict + guard rails; NO code-path change. Rationale: the
+// hazard does not reproduce, the shipping shapes are verified safe, and a
+// fence/knob would add surface with no demonstrated benefit (a measured
+// 1.9x per-frame cost buys nothing the queue ordering does not already
+// provide). Guard rails landed: (1) this contract record; (2) the part-5 note
+// refined above; (3) the demo P7 tight-loop witness + its check-script greps.
+//
+// GAP-LIST RE-RANK INPUT (for the lead): the "investigate wgpu-native barrier
+// insertion" item CLOSES with this verdict. Residual risk is backend-
+// portability only (the win/linux real-barrier paths are source-verified, not
+// compiled here - standing gap). The next compute items re-rank UNCHANGED in
+// relative order (skinning shading/depth integration, user compute WGSL,
+// reduction/atomics, GPU-side indirect writers, VertexWritableStorage
+// evaluation, typed views, limits exposure, threading, storage textures
+// future, animation-sampling seam) - none is gated by this investigation.
 
 #endif /* NIUBEE_RENDER3D_COMMON_H */

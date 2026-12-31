@@ -4989,3 +4989,656 @@ test "scene-editor: animease joins the play lock; curve helpers stay read-only a
     let just_before = se_anim_curve_at(s.doc, "Box".clone(), "ride".clone(), "px".clone(), 0.999f32) ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
     assert just_before.v > 1.0f32
 }
+
+test "scene-editor: handle schema compat - old docs decode None, handled keys round-trip byte-exact, omit_empty neutral" {
+    // OLD-SHAPE document (keys WITHOUT the handles field): lenient decode
+    // fills the declared default .None (the R124/R126/R127 precedent); the
+    // document validates clean and samples through the ease-mode path.
+    let old_key_doc = "{\"version\":3,\"nodes\":[{\"name\":\"Box\",\"parent\":\"\",\"px\":0.0,\"py\":0.0,\"pz\":0.0,\"qx\":0.0,\"qy\":0.0,\"qz\":0.0,\"qw\":1.0,\"has_body\":false,\"body_half\":0.5,\"body_grav\":1.0,\"body_trigger\":false,\"lc_flags\":0,\"mesh\":-1}],\"statics\":[],\"boxes\":[],\"name\":\"\",\"notes\":\"\",\"props\":[],\"anims\":[{\"node\":\"Box\",\"name\":\"ride\",\"duration\":1.0,\"is_loop\":false,\"tracks\":[{\"channel\":\"px\",\"keys\":[{\"t\":0.0,\"v\":0.0},{\"t\":1.0,\"v\":2.0}],\"qkeys\":[]}]}]}"
+    let loaded = si_load_migrated(old_key_doc)
+    if loaded.is_none() { assert false }
+    let ld = loaded ?? si_doc_new()
+    assert ld.anims.len() == 1u64
+    let tr0 = ld.anims[0].tracks[0]
+    assert tr0.keys[0].handles.is_none()
+    assert tr0.keys[1].handles.is_none()
+    assert si_validate(ld.clone()).len() == 0u64
+    // Lenient-decoded keys sample LINEAR (bit-identical to the pre-handle path).
+    assert se_anim_value_at(tr0, 0.25f32) == 0.5f32
+    assert se_anim_value_at(tr0, 0.5f32) == 1.0f32
+    // HAND-BUILT handled doc: save emits the "handles" object on the handled
+    // key ONLY (omit_empty drops .None - the byte-neutrality mechanism), and
+    // save -> open -> save round-trips byte-exactly with the handles riding.
+    let hd = si_doc_new()
+    hd.nodes.push(se_t_node("Box".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let hks = Vec.new<SiAnimKey>()
+    let hh = SiHandle { in_dx: -0.25f32, in_dy: 0.0f32, out_dx: 0.25f32, out_dy: 0.5f32 }
+    hks.push(SiAnimKey { t: 0.0f32, v: 0.0f32, handles: .Some(hh) })
+    hks.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    let htr = SiAnimTrack { channel: "px".clone(), keys: hks }
+    hd.anims.push(SiAnim { node: "Box".clone(), name: "ride".clone(), duration: 1.0f32, is_loop: false, tracks: Vec.new<SiAnimTrack>() })
+    hd.anims[0].tracks.push(htr)
+    let htext = si_save(hd.clone())
+    // Exactly ONE 'handles":' occurrence (the handled key); the unhandled key
+    // emits NO field (the omit_empty neutrality witness).
+    let hcount = 0u64
+    let scan = 0u64
+    while scan + 9u64 <= htext.len() {
+        if htext[scan..scan + 9u64] == "handles\":" { hcount = hcount + 1u64 }
+        scan = scan + 1u64
+    }
+    assert hcount == 1u64
+    // The four offsets ride the text (element-wise fragments, never folded).
+    assert htext.contains("-0.25") && htext.contains("0.5")
+    let hre = si_load_migrated(htext)
+    if hre.is_none() { assert false }
+    let rs = hre ?? si_doc_new()
+    assert si_save(rs.clone()) == htext
+    let rh = rs.anims[0].tracks[0].keys[0].handles
+    if rh.is_none() { assert false }
+    let rhv = rh ?? SiHandle { in_dx: 0.0f32, in_dy: 0.0f32, out_dx: 0.0f32, out_dy: 0.0f32 }
+    assert rhv.in_dx == -0.25f32 && rhv.out_dx == 0.25f32 && rhv.out_dy == 0.5f32 && rhv.in_dy == 0.0f32
+    assert rs.anims[0].tracks[0].keys[1].handles.is_none()
+    // NON-FINITE handles refuse fail-closed in BOTH lanes (code-4, clip index
+    // in the node slot - the code-4 convention extended, handles live IN the
+    // clip record so no new code exists). NaN via the (v-v)!=0 convention.
+    let nan_h = SiHandle { in_dx: 0.0f32, in_dy: 0.0f32, out_dx: 0.0f32, out_dy: 0.0f32 }
+    let bad = si_doc_new()
+    bad.nodes.push(se_t_node("Box".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let bks = Vec.new<SiAnimKey>()
+    // Build a NaN handle through arithmetic the grammar cannot produce
+    // (inf - inf): the hand-edited-document form the gate exists for.
+    let inf_v = 1.0f32 / 0.0f32
+    let nan_v = inf_v - inf_v
+    let bad_h = SiHandle { in_dx: nan_v, in_dy: 0.0f32, out_dx: 0.0f32, out_dy: 0.0f32 }
+    bks.push(SiAnimKey { t: 0.0f32, v: 0.0f32, handles: .Some(bad_h) })
+    bks.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    bad.anims.push(SiAnim { node: "Box".clone(), name: "ride".clone(), duration: 1.0f32, is_loop: false, tracks: Vec.new<SiAnimTrack>() })
+    bad.anims[0].tracks.push(SiAnimTrack { channel: "px".clone(), keys: bks })
+    let _ = nan_h
+    let db = si_validate(bad.clone())
+    assert db.len() == 1u64 && db[0].code == 4u64 && db[0].node == 0u64
+    // Play refuses a malformed-handle clip (the fail-closed chain).
+    let pb = se_play_begin(bad, Vec.new<Mesh>())
+    assert pb.is_none()
+    // Rotation lane: the SAME gate shape over qkeys.
+    let badq = si_doc_new()
+    badq.nodes.push(se_t_node("Door".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let bqs = Vec.new<SiAnimQKey>()
+    let bad_qh = SiHandle { in_dx: 0.0f32, in_dy: 0.0f32, out_dx: inf_v, out_dy: 0.0f32 }
+    bqs.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32, handles: .Some(bad_qh) })
+    bqs.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 })
+    badq.anims.push(SiAnim { node: "Door".clone(), name: "spin".clone(), duration: 1.0f32, is_loop: false, tracks: Vec.new<SiAnimTrack>() })
+    badq.anims[0].tracks.push(SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: bqs })
+    let dq = si_validate(badq.clone())
+    assert dq.len() == 1u64 && dq[0].code == 4u64
+    // LEGAL finite extremes validate clean (large but finite offsets).
+    let okd = si_doc_new()
+    okd.nodes.push(se_t_node("Box".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let oks = Vec.new<SiAnimKey>()
+    let ok_h = SiHandle { in_dx: -1000.0f32, in_dy: 1000.0f32, out_dx: 1000.0f32, out_dy: -1000.0f32 }
+    oks.push(SiAnimKey { t: 0.0f32, v: 0.0f32, handles: .Some(ok_h) })
+    oks.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    okd.anims.push(SiAnim { node: "Box".clone(), name: "ride".clone(), duration: 1.0f32, is_loop: false, tracks: Vec.new<SiAnimTrack>() })
+    okd.anims[0].tracks.push(SiAnimTrack { channel: "px".clone(), keys: oks })
+    assert si_validate(okd.clone()).len() == 0u64
+}
+
+// ------------------------------------------------- Free-form Bezier handles (Arc D deepening part 11) ---
+
+/// Scalar Bezier track fixture: px keys (0, 0) -> (1, 2) over [0, 1] with the
+/// LEFT key carrying `out_dy` as its OUT-handle value offset (P1 = 0 +
+/// out_dy); the RIGHT key optionally carries a handle whose in_dy refines P2
+/// (the missing-side fallback contributes the zero offset). Span 1 makes
+/// u == t, so every sample is the hand-computed cubic basis directly.
+fn se_t_bezier_track(out_dy: f32, right_handled: bool, right_in_dy: f32) -> SiAnimTrack {
+    let ks = Vec.new<SiAnimKey>()
+    let h = SiHandle { in_dx: 0.0f32, in_dy: 0.0f32, out_dx: 0.0f32, out_dy: out_dy }
+    ks.push(SiAnimKey { t: 0.0f32, v: 0.0f32, handles: .Some(h) })
+    if right_handled {
+        let rh = SiHandle { in_dx: 0.0f32, in_dy: right_in_dy, out_dx: 0.0f32, out_dy: 0.0f32 }
+        ks.push(SiAnimKey { t: 1.0f32, v: 2.0f32, handles: .Some(rh) })
+    } else {
+        ks.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    }
+    return SiAnimTrack { channel: "px".clone(), keys: ks }
+}
+
+/// Rotation Bezier track fixture: identity -> 90deg about Y over [0, 1] with
+/// the LEFT qkey carrying `out_dy` (the u-warp convention: P1 = out_dy,
+/// P2 = 1 + the right qkey's in_dy - zero when it carries none).
+fn se_t_bezier_rot_track(out_dy: f32) -> SiAnimTrack {
+    let qks = Vec.new<SiAnimQKey>()
+    let h = SiHandle { in_dx: 0.0f32, in_dy: 0.0f32, out_dx: 0.0f32, out_dy: out_dy }
+    qks.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32, handles: .Some(h) })
+    qks.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 })
+    return SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qks }
+}
+
+test "scene-editor: bezier kernel pins - dyadic basis values, zero-handle smoothstep identity" {
+    // HAND-COMPUTED BASIS PINS (all exact binary fractions in f32):
+    //   u      | b0       | b1       | b2       | b3
+    //   0.25   | 0.421875 | 0.421875 | 0.140625 | 0.015625
+    //   0.5    | 0.125    | 0.375    | 0.375    | 0.125
+    //   0.75   | 0.015625 | 0.140625 | 0.421875 | 0.421875
+    // Partition of unity: constant inputs reproduce themselves exactly.
+    assert se_bezier_value(1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.25f32) == 1.0f32
+    assert se_bezier_value(1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.5f32) == 1.0f32
+    assert se_bezier_value(1.0f32, 1.0f32, 1.0f32, 1.0f32, 0.75f32) == 1.0f32
+    // The out-handle pull pin (P0=0, P1=1, P2=2, P3=2): the handle lifts the
+    // interior ABOVE the linear chord (0.5 / 1.0 / 1.5 -> 0.734375 / 1.375 /
+    // 1.828125).
+    assert se_bezier_value(0.0f32, 1.0f32, 2.0f32, 2.0f32, 0.25f32) == 0.734375f32
+    assert se_bezier_value(0.0f32, 1.0f32, 2.0f32, 2.0f32, 0.5f32) == 1.375f32
+    assert se_bezier_value(0.0f32, 1.0f32, 2.0f32, 2.0f32, 0.75f32) == 1.828125f32
+    // ZERO-HANDLE IDENTITY (P1=P0, P2=P3): the basis collapses to the
+    // smoothstep shape - v(u) = P0 + (P3-P0)*smoothstep(u) EXACTLY at the
+    // dyadic points (the documented all-zero-offsets property; 0.3125 /
+    // 1.0 / 1.6875 = 2 * 0.15625 / 2 * 0.5 / 2 * 0.84375).
+    assert se_bezier_value(0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.25f32) == 0.3125f32
+    assert se_bezier_value(0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.5f32) == 1.0f32
+    assert se_bezier_value(0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.75f32) == 1.6875f32
+    assert se_bezier_value(0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.25f32) == 2.0f32 * num_smoothstep(0.0f32, 1.0f32, 0.25f32)
+    assert se_bezier_value(0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.5f32) == 2.0f32 * num_smoothstep(0.0f32, 1.0f32, 0.5f32)
+    assert se_bezier_value(0.0f32, 0.0f32, 2.0f32, 2.0f32, 0.75f32) == 2.0f32 * num_smoothstep(0.0f32, 1.0f32, 0.75f32)
+    // Parameter-axis pins (the rotation lane's warp basis, P0=0 P3=1):
+    // zero offsets give smoothstep; out_dy=0.25 leads the time at 0.25.
+    assert se_bezier_value(0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.25f32) == 0.15625f32
+    assert se_bezier_value(0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.5f32) == 0.5f32
+    assert se_bezier_value(0.0f32, 0.0f32, 1.0f32, 1.0f32, 0.75f32) == 0.84375f32
+    assert se_bezier_value(0.0f32, 0.25f32, 1.0f32, 1.0f32, 0.25f32) == 0.26171875f32
+    // Overshoot pin (P1=5): the raw basis exceeds 1 mid-segment (the
+    // rotation lane's clamp exists for exactly this shape).
+    assert se_bezier_value(0.0f32, 5.0f32, 1.0f32, 1.0f32, 0.5f32) == 2.375f32
+}
+
+test "scene-editor: cubic lane sampling - hand-computed midpoints, key-hit bit-exactness, ease override, in-handle refinement" {
+    // OUT-HANDLE PULL through the track (left key out_dy=1, right key
+    // handle-less): span 1 so u == t; the samples are the kernel pins.
+    let tr = se_t_bezier_track(1.0f32, false, 0.0f32)
+    assert se_anim_value_at(tr, 0.25f32) == 0.734375f32
+    assert se_anim_value_at(tr, 0.5f32) == 1.375f32
+    assert se_anim_value_at(tr, 0.75f32) == 1.828125f32
+    // BIT-EXACT KEY HITS WITH HANDLES PRESENT (the structural contract):
+    // the end clamps return stored values untouched.
+    assert se_anim_value_at(tr, 0.0f32) == 0.0f32
+    assert se_anim_value_at(tr, 1.0f32) == 2.0f32
+    // Interior hit: three-key track, sample exactly at the middle key - the
+    // u == 1 fast path returns the stored value (no basis arithmetic).
+    let ks3 = Vec.new<SiAnimKey>()
+    let h3 = SiHandle { in_dx: 0.0f32, in_dy: 0.0f32, out_dx: 0.0f32, out_dy: 1.0f32 }
+    ks3.push(SiAnimKey { t: 0.0f32, v: 0.0f32, handles: .Some(h3) })
+    ks3.push(SiAnimKey { t: 0.5f32, v: 1.0f32 })
+    ks3.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    let tr3 = SiAnimTrack { channel: "px".clone(), keys: ks3 }
+    assert se_anim_value_at(tr3, 0.5f32) == 1.0f32
+    // First-segment interior sample (u = 0.5 within [0, 0.5]): P0=0, P1=1,
+    // P2=1 (middle key handle-less), P3=1 -> 0.375 + 0.375 + 0.125 = 0.875.
+    assert se_anim_value_at(tr3, 0.25f32) == 0.875f32
+    // ZERO-HANDLES through the track: the smoothstep shape (0.3125 / 1.0 /
+    // 1.6875 - the documented all-zero-offsets property).
+    let tz = se_t_bezier_track(0.0f32, false, 0.0f32)
+    assert se_anim_value_at(tz, 0.25f32) == 0.3125f32
+    assert se_anim_value_at(tz, 0.5f32) == 1.0f32
+    assert se_anim_value_at(tz, 0.75f32) == 1.6875f32
+    // EASE OVERRIDE (the decided precedence): the same track shape with
+    // ease=STEP stores the mode but the handles WIN for the segment - the
+    // step hold (0.0 at t=0.25) does NOT fire; the handle-less control DOES
+    // hold (the mode stays the default vocabulary for handle-less keys).
+    let kst = Vec.new<SiAnimKey>()
+    let ht = SiHandle { in_dx: 0.0f32, in_dy: 0.0f32, out_dx: 0.0f32, out_dy: 1.0f32 }
+    kst.push(SiAnimKey { t: 0.0f32, v: 0.0f32, ease: .Some(SE_EASE_STEP), handles: .Some(ht) })
+    kst.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    let trt = SiAnimTrack { channel: "px".clone(), keys: kst }
+    assert se_anim_value_at(trt, 0.25f32) == 0.734375f32
+    let ctrl = se_t_ease_track(SE_EASE_STEP)
+    assert se_anim_value_at(ctrl, 0.25f32) == 0.0f32
+    // IN-HANDLE REFINEMENT: the right key's in_dy shifts P2 (the arrival
+    // control point) - out_dy=0 + in_dy=-0.5 pulls the midpoint BELOW the
+    // linear one (0.8125 < 1.0), the mirror image of the out-pull pin.
+    let tri = se_t_bezier_track(0.0f32, true, -0.5f32)
+    assert se_anim_value_at(tri, 0.5f32) == 0.8125f32
+    // DUPLICATE-TIME policy undisturbed: handles never perturb the
+    // equal-times-left-segment resolution (the first matching segment wins).
+    let ksd = Vec.new<SiAnimKey>()
+    let hd = SiHandle { in_dx: 0.0f32, in_dy: 0.0f32, out_dx: 0.0f32, out_dy: 1.0f32 }
+    ksd.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    ksd.push(SiAnimKey { t: 0.5f32, v: 0.0f32, handles: .Some(hd) })
+    ksd.push(SiAnimKey { t: 0.5f32, v: 2.0f32 })
+    ksd.push(SiAnimKey { t: 1.0f32, v: 4.0f32 })
+    let trd = SiAnimTrack { channel: "px".clone(), keys: ksd }
+    assert se_anim_value_at(trd, 0.5f32) == 0.0f32
+    // SIGN-BIT FIDELITY (the R128 identity-fast-path discipline composed for
+    // handles): the u >= 1 fast path returns the stored key value DIRECTLY,
+    // preserving a negative-zero key value that the basis expression would
+    // flip (+0.0: the IEEE sum ((0*p0 + p1*0) + p2*0) + p3*1 lands on +0.0
+    // when p3 carries the -0.0 sign through two zero-products). Witnessed
+    // through the reciprocal sign: 1/(-0.0) = -inf < 0, while the flipped
+    // +0.0 would yield +inf (never < 0) - the pin fires on a dropped fast
+    // path (the teeth-check mutation B witness).
+    let nz = 0.0f32 * -1.0f32
+    let ksn = Vec.new<SiAnimKey>()
+    let hsn = SiHandle { in_dx: 0.0f32, in_dy: 0.0f32, out_dx: 0.0f32, out_dy: 0.0f32 }
+    ksn.push(SiAnimKey { t: 0.0f32, v: 0.0f32, handles: .Some(hsn) })
+    ksn.push(SiAnimKey { t: 0.5f32, v: nz })
+    ksn.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    let trn = SiAnimTrack { channel: "px".clone(), keys: ksn }
+    let vn = se_anim_value_at(trn, 0.5f32)
+    assert (1.0f32 / vn) < 0.0f32
+}
+
+test "scene-editor: handle-less tracks sample byte-identically - LINEAR neutrality regression guard" {
+    // The neutrality claim is STRUCTURAL (.None never reaches the cubic code),
+    // but this test pins it ARITHMETICALLY too: a track built WITHOUT the
+    // handles field samples identically to the SAME track built with explicit
+    // .None handles fields, at every dyadic sample point.
+    let plain = se_t_ease_track(SE_EASE_LINEAR)
+    let ks = Vec.new<SiAnimKey>()
+    ks.push(SiAnimKey { t: 0.0f32, v: 0.0f32, handles: .None })
+    ks.push(SiAnimKey { t: 1.0f32, v: 2.0f32, handles: .None })
+    let explicit = SiAnimTrack { channel: "px".clone(), keys: ks }
+    let t = 0.0f32
+    let i = 0u64
+    while i <= 16u64 {
+        t = i.to_f32() / 16.0f32
+        assert se_anim_value_at(plain, t) == se_anim_value_at(explicit, t)
+        i = i + 1u64
+    }
+    // And the hand-computed LINEAR pins still hold (the pre-handle values).
+    assert se_anim_value_at(plain, 0.25f32) == 0.5f32
+    assert se_anim_value_at(plain, 0.5f32) == 1.0f32
+    // Rotation lane: the handle-less qkey samples the eased-slerp path
+    // unchanged (LINEAR u passes through; the zero-handle warp DIFFERS - the
+    // lane is live for handled keys, witnessed in the rotation test).
+    let rq = se_t_ease_rot_track(SE_EASE_LINEAR)
+    let qa = Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    let qb = Quat { x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 }
+    let q0 = se_anim_qvalue_at(rq, 0.25f32)
+    let expect = quat_normalize(quat_slerp(qa, qb, 0.25f32))
+    assert se_t_qapprox(q0, expect, 1e-6f32)
+    // GRAMMAR-level neutrality: a document authored WITHOUT animhandle saves
+    // byte-identically to the pre-handle form (the handles field simply never
+    // appears - the omit_empty mechanism).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    let text = se_save_text(s)
+    let hcount = 0u64
+    let scan = 0u64
+    while scan + 9u64 <= text.len() {
+        if text[scan..scan + 9u64] == "handles\":" { hcount = hcount + 1u64 }
+        scan = scan + 1u64
+    }
+    assert hcount == 0u64
+}
+
+test "scene-editor: rotation bezier lane - u-warp convention, key-hit bit-exact, unit-norm sweep, overshoot clamp" {
+    let tr = se_t_bezier_rot_track(0.0f32)
+    let qa = Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    let qb = Quat { x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 }
+    // ZERO-HANDLE WARP: the parameter-axis basis with all-zero offsets
+    // evaluates to smoothstep(u) EXACTLY (kernel pins above), so the t=0.25
+    // sample equals the slerp at 0.15625 (tolerance comparison - the slerp
+    // kernel carries transcendental math; the warp itself is pinned
+    // bit-exactly through se_bezier_value).
+    let q25 = se_anim_qvalue_at(tr, 0.25f32)
+    assert se_t_qapprox(q25, quat_normalize(quat_slerp(qa, qb, 0.15625f32)), 1e-5f32)
+    // NON-ZERO WARP (out_dy=0.25): the parameter runs AHEAD of u at 0.25
+    // (0.26171875 > 0.25 - the rotation leads the time).
+    let tr2 = se_t_bezier_rot_track(0.25f32)
+    let q25b = se_anim_qvalue_at(tr2, 0.25f32)
+    assert se_t_qapprox(q25b, quat_normalize(quat_slerp(qa, qb, 0.26171875f32)), 1e-5f32)
+    // The warp genuinely differs from the unwarped sample (the lane is live).
+    assert !se_t_qapprox(q25b, q25, 1e-6f32)
+    // BIT-EXACT KEY HITS (fast paths, no slerp/normalize touch): the end
+    // clamps return stored components untouched.
+    let q0 = se_anim_qvalue_at(tr, 0.0f32)
+    assert q0.x == 0.0f32 && q0.y == 0.0f32 && q0.z == 0.0f32 && q0.w == 1.0f32
+    let q1 = se_anim_qvalue_at(tr, 1.0f32)
+    assert q1.x == 0.0f32 && q1.y == 0.70710678f32 && q1.z == 0.0f32 && q1.w == 0.70710678f32
+    // Interior hit: three-qkey track, sample exactly at the middle qkey -
+    // the u >= 1 fast path returns the STORED quaternion (no normalize).
+    let qks3 = Vec.new<SiAnimQKey>()
+    let h3r = SiHandle { in_dx: 0.0f32, in_dy: 0.0f32, out_dx: 0.0f32, out_dy: 1.0f32 }
+    qks3.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32, handles: .Some(h3r) })
+    qks3.push(SiAnimQKey { t: 0.5f32, x: 0.0f32, y: 0.5f32, z: 0.0f32, w: 0.8660254f32 })
+    qks3.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 })
+    let tr3 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qks3 }
+    let qm = se_anim_qvalue_at(tr3, 0.5f32)
+    assert qm.x == 0.0f32 && qm.y == 0.5f32 && qm.z == 0.0f32 && qm.w == 0.8660254f32
+    // NON-UNIT interior key witness (legal data - the schema gates finiteness
+    // only): the fast path returns the STORED components untouched, while a
+    // dropped fast path would compose slerp-at-one + quat_normalize, which
+    // SCALES the non-unit key (w = 2.0 -> 1.0) - the pin fires on the
+    // mutation (the teeth-check witness for the rotation lane's fast paths).
+    let qks4 = Vec.new<SiAnimQKey>()
+    let h4r = SiHandle { in_dx: 0.0f32, in_dy: 0.0f32, out_dx: 0.0f32, out_dy: 0.0f32 }
+    qks4.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32, handles: .Some(h4r) })
+    qks4.push(SiAnimQKey { t: 0.5f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 2.0f32 })
+    qks4.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 })
+    let tr4 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qks4 }
+    let qn = se_anim_qvalue_at(tr4, 0.5f32)
+    assert qn.x == 0.0f32 && qn.y == 0.0f32 && qn.z == 0.0f32 && qn.w == 2.0f32
+    // UNIT-NORM SWEEP: overshooting handles (out_dy=5) clamp the warped
+    // parameter into [0, 1]; every sample stays unit-norm (the slerp arc's
+    // guarantee rides through the clamp - the unit-invariant discipline).
+    let tro = se_t_bezier_rot_track(5.0f32)
+    let u = 0.0f32
+    let i = 0u64
+    while i <= 8u64 {
+        u = i.to_f32() / 8.0f32
+        let q = se_anim_qvalue_at(tro, u)
+        let n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w
+        let d = n2 - 1.0f32
+        assert d <= 1e-5f32 && d >= -1e-5f32
+        i = i + 1u64
+    }
+    // OVERSHOOT CLAMP witness: out_dy=5 at u=0.5 warps to 2.375 raw -> the
+    // clamp pins it at 1 -> the sample lands on the RIGHT key (normalized).
+    let qh = se_anim_qvalue_at(tro, 0.5f32)
+    let qbn = quat_normalize(qb)
+    assert se_t_qapprox(qh, qbn, 1e-5f32)
+}
+
+test "scene-editor: curve view attribution - bezier sentinel on handled segments, plotted values match samplers element-wise" {
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    // Handle-less: the interior column reports the owning key's MODE (LINEAR)
+    // and the linear value.
+    let c0 = se_anim_curve_at(s.doc, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32)
+    if c0.is_none() { assert false }
+    let c0v = c0 ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert c0v.ease == SE_EASE_LINEAR
+    assert c0v.v == 1.0f32
+    // Author handles through the OP (the grammar path converges here).
+    assert se_anim_handle(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Handled: the interior column reports the BEZIER display sentinel and
+    // the CUBIC value (the drawn curve IS the sampling chain by construction).
+    let c1 = se_anim_curve_at(s.doc, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32)
+    if c1.is_none() { assert false }
+    let c1v = c1 ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert c1v.ease == SE_CURVE_BEZIER
+    assert c1v.v == 1.375f32
+    // ELEMENT-WISE sweep: every interior column's plotted value equals the
+    // direct se_anim_value_at at the independently computed clip-local time,
+    // and every interior column carries the bezier sentinel (the owning key
+    // has handles). The trailing edge column (u=1) takes the LAST key's state
+    // (it owns no segment) - the R130 attribution rule composed.
+    let tr = s.doc.anims[0].tracks[0]
+    let a = s.doc.anims[0]
+    let u = 0.0f32
+    let i = 0u64
+    while i <= 7u64 {
+        u = i.to_f32() / 8.0f32
+        let cc = se_anim_curve_at(s.doc, "Box".clone(), "ride".clone(), "px".clone(), u)
+        if cc.is_none() { assert false }
+        let cv = cc ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        let lt = se_anim_time_at(a, u * a.duration)
+        assert cv.v == se_anim_value_at(tr, lt)
+        assert cv.ease == SE_CURVE_BEZIER
+        i = i + 1u64
+    }
+    let ce = se_anim_curve_at(s.doc, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32)
+    if ce.is_none() { assert false }
+    let cev = ce ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert cev.v == 2.0f32
+    assert cev.ease == SE_EASE_LINEAR
+    // READ-ONLY: the attribution sweep never mutates the document.
+    let before = se_save_text(s)
+    let _j = 0u64
+    while _j <= 8u64 {
+        let _cc = se_anim_curve_at(s.doc, "Box".clone(), "ride".clone(), "px".clone(), _j.to_f32() / 8.0f32)
+        _j = _j + 1u64
+    }
+    assert se_save_text(s) == before
+}
+
+test "scene-editor: handle authoring ops - persistence, refusals doc-untouched, undo/redo byte-exact, clear byte-neutral" {
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    let base_text = se_save_text(s)
+    // ACCEPT: set handles on the first key; the save text carries the
+    // "handles" object; sampling reflects the cubic lane immediately.
+    assert se_anim_handle(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, -0.25f32, 0.0f32, 0.25f32, 1.0f32)
+    let post_text = se_save_text(s)
+    assert post_text != base_text
+    assert se_anim_value_at(s.doc.anims[0].tracks[0], 0.5f32) == 1.375f32
+    // ROUND TRIP: save -> open -> save byte-exact; the handles ride.
+    let reopened = se_open_text(post_text)
+    if reopened.is_none() { assert false }
+    let rs = reopened ?? se_new()
+    assert se_save_text(rs) == post_text
+    let rh = rs.doc.anims[0].tracks[0].keys[0].handles
+    if rh.is_none() { assert false }
+    let rhv = rh ?? SiHandle { in_dx: 0.0f32, in_dy: 0.0f32, out_dx: 0.0f32, out_dy: 0.0f32 }
+    assert rhv.in_dx == -0.25f32 && rhv.in_dy == 0.0f32 && rhv.out_dx == 0.25f32 && rhv.out_dy == 1.0f32
+    // UNDO/REDO byte-exact: undo restores the handle-less document exactly;
+    // redo restores the handled one.
+    assert se_undo(mut s)
+    assert se_save_text(s) == base_text
+    assert se_redo(mut s)
+    assert se_save_text(s) == post_text
+    // CLEAR byte-neutral: clearing returns the key to .None - the save text
+    // matches the ORIGINAL pre-handle text byte-for-byte (the R127
+    // discipline composed for handles: a cleared key serializes exactly as
+    // it did before this arc).
+    assert se_anim_handle_clear(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32)
+    assert se_save_text(s) == base_text
+    assert se_anim_value_at(s.doc.anims[0].tracks[0], 0.5f32) == 1.0f32
+    // REFUSALS leave the document untouched (save-text proof): unknown node /
+    // unknown clip / track-less channel / component channel word / no key at
+    // the exact time / non-finite offset / clear refusals.
+    let inf_v = 1.0f32 / 0.0f32
+    assert !se_anim_handle(mut s, "Ghost".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !se_anim_handle(mut s, "Box".clone(), "ghost".clone(), "px".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !se_anim_handle(mut s, "Box".clone(), "ride".clone(), "py".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !se_anim_handle(mut s, "Box".clone(), "ride".clone(), "qx".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !se_anim_handle(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.6f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !se_anim_handle(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, inf_v, 0.0f32, 0.0f32, 0.0f32)
+    assert !se_anim_handle_clear(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.6f32)
+    assert !se_anim_handle_clear(mut s, "Ghost".clone(), "ride".clone(), "px".clone(), 0.0f32)
+    assert se_save_text(s) == base_text
+    // ROTATION TWIN: the same semantics over the qkey lane (zero-offset
+    // handles warp u through smoothstep; refusals doc-untouched; clear
+    // byte-neutral back to the pre-handle text).
+    let s2 = se_new()
+    assert se_add(mut s2, "Door".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Door".clone(), "spin".clone(), 1.0f32, false)
+    assert se_anim_qkey(mut s2, "Door".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s2, "Door".clone(), "spin".clone(), 1.0f32, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32)
+    let rbase = se_save_text(s2)
+    assert se_anim_qhandle(mut s2, "Door".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let rpost = se_save_text(s2)
+    assert rpost != rbase
+    let qa = Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    let qb = Quat { x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 }
+    let qh = se_anim_qvalue_at(s2.doc.anims[0].tracks[0], 0.25f32)
+    assert se_t_qapprox(qh, quat_normalize(quat_slerp(qa, qb, 0.15625f32)), 1e-5f32)
+    assert !se_anim_qhandle(mut s2, "Door".clone(), "spin".clone(), 0.6f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !se_anim_qhandle_clear(mut s2, "Door".clone(), "spin".clone(), 0.6f32)
+    assert !se_anim_qhandle(mut s2, "Door".clone(), "spin".clone(), 0.0f32, inf_v, 0.0f32, 0.0f32, 0.0f32)
+    assert se_save_text(s2) == rpost
+    assert se_anim_qhandle_clear(mut s2, "Door".clone(), "spin".clone(), 0.0f32)
+    assert se_save_text(s2) == rbase
+}
+
+test "scene-editor: handle grammar - parse gates, arity branches, dispatch, play-lock membership" {
+    // Accepted scalar form: 9 tokens, slot map a=node b=clip c=chan num=t
+    // py=in_dx pz=in_dy rz=out_dx rw=out_dy.
+    let c1 = se_parse_command("animhandle Box ride px 0 -0.25 0 0.25 1")
+    if c1 is .Some(v) {
+        assert v.op == SE_OP_ANIM_HANDLE
+        assert v.a == "Box" && v.b == "ride" && v.c == "px"
+        assert v.num == 0.0f32 && v.py == -0.25f32 && v.pz == 0.0f32 && v.rz == 0.25f32 && v.rw == 1.0f32
+    } else { assert false }
+    // Rotation arity: "rot" occupies the channel slot at the SAME 9-token
+    // arity (the animease uniform-arity precedent).
+    let c2 = se_parse_command("animhandle Door spin rot 0 0 0 0 1")
+    if c2 is .Some(v) {
+        assert v.op == SE_OP_ANIM_HANDLE && v.c == "rot"
+        assert v.rz == 0.0f32 && v.rw == 1.0f32
+    } else { assert false }
+    // Clear form: 5 tokens.
+    let c3 = se_parse_command("animhandleclear Box ride px 0.5")
+    if c3 is .Some(v) {
+        assert v.op == SE_OP_ANIM_HANDLE_CLEAR && v.a == "Box" && v.b == "ride" && v.c == "px" && v.num == 0.5f32
+    } else { assert false }
+    // Badline forms: wrong arity (both directions), bad channel words,
+    // exponent-form numbers, garbage tokens.
+    assert se_parse_command("animhandle Box ride px 0 0 0 0").is_none()
+    assert se_parse_command("animhandle Box ride px 0 0 0 0 1 1").is_none()
+    assert se_parse_command("animhandleclear Box ride px").is_none()
+    assert se_parse_command("animhandleclear Box ride px 0.5 1").is_none()
+    assert se_parse_command("animhandle Box ride bogus 0 0 0 0 1").is_none()
+    assert se_parse_command("animhandle Box ride qx 0 0 0 0 1").is_none()
+    assert se_parse_command("animhandle Box ride px 0 0 0 0 1e5").is_none()
+    assert se_parse_command("animhandle Box ride px abc 0 0 0 1").is_none()
+    assert se_parse_command("animhandleclear Box ride bogus 0").is_none()
+    // Dispatch through se_apply: the accepted form lands on the document;
+    // the absent-target form comes back generic rc=1; the clear form restores.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    let cmd = se_parse_command("animhandle Box ride px 0 0 0 0 1")
+    if cmd.is_none() { assert false }
+    let cd = cmd ?? se_cmd_new_probe()
+    assert se_apply(mut s, cd) == SE_OK
+    assert se_anim_value_at(s.doc.anims[0].tracks[0], 0.5f32) == 1.375f32
+    let cmd2 = se_parse_command("animhandle Box ride px 0.6 0 0 0 1")
+    if cmd2.is_none() { assert false }
+    let cd2 = cmd2 ?? se_cmd_new_probe()
+    assert se_apply(mut s, cd2) == SE_REFUSED
+    let cmd3 = se_parse_command("animhandleclear Box ride px 0")
+    if cmd3.is_none() { assert false }
+    let cd3 = cmd3 ?? se_cmd_new_probe()
+    assert se_apply(mut s, cd3) == SE_OK
+    assert se_anim_value_at(s.doc.anims[0].tracks[0], 0.5f32) == 1.0f32
+    // Play-lock membership (the uniformity precedent R125/R127/R128/R129/
+    // R130): both opcodes join; view-only neighbors stay unlocked.
+    assert se_op_play_locked(SE_OP_ANIM_HANDLE)
+    assert se_op_play_locked(SE_OP_ANIM_HANDLE_CLEAR)
+    assert !se_op_play_locked(SE_OP_STATUS)
+    assert !se_op_play_locked(SE_OP_PLAY)
+}
+
+test "scene-editor: handle cascades and play application - rename carries, clear/remove drop, instance cubic witness, determinism" {
+    // RENAME CARRIES: handles live IN the key record, so the clip cascade
+    // carries them with zero new code - the renamed clip still samples cubic.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_handle(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_rename(mut s, 0u64, "Cube".clone())
+    assert s.doc.anims[0].node == "Cube"
+    let rh = s.doc.anims[0].tracks[0].keys[0].handles
+    if rh.is_none() { assert false }
+    assert se_anim_value_at(s.doc.anims[0].tracks[0], 0.5f32) == 1.375f32
+    // UNDO the rename: the whole snapshot restores (handles included).
+    assert se_undo(mut s)
+    assert s.doc.anims[0].node == "Box"
+    assert se_anim_value_at(s.doc.anims[0].tracks[0], 0.5f32) == 1.375f32
+    // ANIMCLEAR DROPS: clearing the clip drops its keys (handles with them).
+    assert se_anim_clear(mut s, "Box".clone(), "ride".clone())
+    assert s.doc.anims.len() == 0u64
+    // NODE REMOVAL DROPS: removesub drops owned clips (handles with them).
+    let s2 = se_new()
+    assert se_add(mut s2, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s2, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s2, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_handle(mut s2, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_remove_subtree(mut s2, 0u64)
+    assert s2.doc.anims.len() == 0u64
+    assert s2.doc.nodes.len() == 0u64
+    // PLAY APPLICATION: the instance samples the cubic lane - 15*TICK_DT is
+    // EXACTLY 0.25 in f32 (measured), so tick 15 lands the hand-computed
+    // 0.734375 BIT-EXACTLY (the out_dy=1 pull), while the handle-less control
+    // samples the LINEAR 0.5 at the same tick.
+    let meshes = Vec.new<Mesh>()
+    let s3 = se_new()
+    assert se_add(mut s3, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s3, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s3, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s3, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_handle(mut s3, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let before3 = se_save_text(s3)
+    let begun = se_play_begin(s3.doc.clone(), meshes)
+    if begun.is_none() { assert false }
+    let pf0 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf = pf0
+    if begun is .Some(v) { pf = v }
+    let i = 0u64
+    while i < 16u64 {
+        let _r = se_play_tick(mut pf)
+        i = i + 1u64
+    }
+    let o1 = nt_world_transform(pf.eng.nt, 0u64) ?? transform_identity()
+    assert o1.origin.x == 0.734375f32
+    // Session neutrality: play wrote the INSTANCE only.
+    assert se_save_text(s3) == before3
+    // LINEAR CONTROL: the same shape without handles samples 0.5 at the same
+    // tick - and differs from the cubic track (the motion delta, element-wise).
+    let s4 = se_new()
+    assert se_add(mut s4, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s4, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s4, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s4, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    let begun4 = se_play_begin(s4.doc.clone(), meshes)
+    if begun4.is_none() { assert false }
+    let pf40 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf4 = pf40
+    if begun4 is .Some(v) { pf4 = v }
+    let j = 0u64
+    while j < 16u64 {
+        let _r = se_play_tick(mut pf4)
+        j = j + 1u64
+    }
+    let o2 = nt_world_transform(pf4.eng.nt, 0u64) ?? transform_identity()
+    assert o2.origin.x == 0.5f32
+    assert o1.origin.x != o2.origin.x
+    // DETERMINISM: the same authored sequence run twice saves identical text
+    // and samples identically element-wise.
+    let lines = Vec.new<str>()
+    lines.push("new".clone())
+    lines.push("add Box _ 0 0 0".clone())
+    lines.push("animadd Box ride 1 0".clone())
+    lines.push("animkey Box ride px 0 0".clone())
+    lines.push("animkey Box ride px 1 2".clone())
+    lines.push("animhandle Box ride px 0 0 0 0 1".clone())
+    lines.push("animease Box ride px 0 easein".clone())
+    let sa = se_new()
+    let sb = se_new()
+    let li = 0u64
+    while li < lines.len() {
+        let ca = se_parse_command(lines[li].clone())
+        if ca.is_none() { assert false }
+        let cda = ca ?? se_cmd_new_probe()
+        assert se_apply(mut sa, cda) == SE_OK
+        let cb = se_parse_command(lines[li].clone())
+        if cb.is_none() { assert false }
+        let cdb = cb ?? se_cmd_new_probe()
+        assert se_apply(mut sb, cdb) == SE_OK
+        li = li + 1u64
+    }
+    assert se_save_text(sa) == se_save_text(sb)
+    let tra = sa.doc.anims[0].tracks[0]
+    let trb = sb.doc.anims[0].tracks[0]
+    let k = 0u64
+    while k <= 8u64 {
+        let tt = k.to_f32() / 8.0f32
+        assert se_anim_value_at(tra, tt) == se_anim_value_at(trb, tt)
+        k = k + 1u64
+    }
+}

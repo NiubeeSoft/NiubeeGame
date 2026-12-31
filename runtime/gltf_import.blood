@@ -101,19 +101,73 @@ namespace niubee.runtime
 //   baseColorTexture object, NOT the textures[] table): offset/rotation/
 //   scale bake into the TEXCOORD_0 stream at import time (CPU-side, before
 //   chunking - boundary duplication carries transformed UVs verbatim).
-//   Formula (pinned expression tree, f32 throughout, CCW-positive rotation):
+//   Formula (pinned expression tree, f32 throughout; rotation sign per the
+//   VERIFIED convention - see the CONVENTION RECORD below):
 //     c = cos(rotation); s = sin(rotation)
-//     u' = ((c*scale.x)*u - (s*scale.y)*v) + offset.x
-//     v' = ((s*scale.x)*u + (c*scale.y)*v) + offset.y
+//     u' = ((c*scale.x)*u + (s*scale.y)*v) + offset.x
+//     v' = ((-(s*scale.x))*u + (c*scale.y)*v) + offset.y
 //   Spec defaults: offset [0,0], rotation 0, scale [1,1]. texCoord MUST be 0
 //   (the mesh lane carries TEXCOORD_0 only; texCoord > 0 refuses
-//   GLTF_E_EXT_PAYLOAD). CONVENTION NOTE: the exact sign convention of the
-//   spec formula could not be web-verified in this environment (prior arcs'
-//   notes); this implementation composes R(rotation) * scale + offset with
-//   standard math CCW-positive rotation. Offset-only and scale-only assets
-//   (rotation 0 - the witnessed cases) are convention-invariant; under
+//   GLTF_E_EXT_PAYLOAD). HISTORICAL CONVENTION NOTE (R128 landing, kept for
+//   provenance - SUPERSEDED by the record below): the exact sign convention
+//   could not be web-verified at landing time; the R128 tree composed
+//   R(rotation) * scale + offset with standard math CCW-positive rotation
+//   (u' had -s*sy*v, v' had +s*sx*u). Offset-only and scale-only assets
+//   (rotation 0 - the then-witnessed cases) are convention-invariant; under
 //   uniform scale the alternatives differ ONLY in rotation direction.
-//   Flagged as an interop-verification item in the arc gap list.
+//   SUPERSEDED - see the CONVENTION RECORD below (R131 verification).
+// CONVENTION RECORD (Arc A deepening part 7 - CLOSED, was OPEN since R128):
+//   The rotation sign above was verified against the published spec text
+//   (registry.khronos.org route proven in R130; the extension README lives
+//   at KhronosGroup/glTF extensions/2.0/Khronos/KHR_texture_transform) and
+//   against tool exports. VERDICT: MISMATCH found in the R128 landing - the
+//   original tree carried the TRANSPOSED rotation (u' had -s*sy*v, v' had
+//   +s*sx*u); the verified convention is the one landed here (u' +s*sy*v,
+//   v' -s*sx*u). Evidence, term for term:
+//   (1) SPEC EXAMPLE (README "Example JSON", unchanged since the 2018 merge
+//       #1372): offset [0,1], rotation 1.57079632679, scale [0.5,0.5] is
+//       described as utilizing "only the lower left quadrant of the source
+//       image, rotated clockwise 90deg", with the normative implementation
+//       note "(0,0) corresponds to the upper left corner of a texture image".
+//       Under this engine's combined decode->UV-order convention (PNG row 0
+//       == UV v==0 == image TOP row, per the R124 png_decode note) only the
+//       landed tree reproduces that description: it samples the lower-left
+//       quadrant and rotates the sampled content clockwise on screen. The
+//       pre-verification tree sampled the UPPER-right quadrant rotating
+//       counter-clockwise - the exact opposite on both axes.
+//   (2) OFFICIAL TEST ASSET SELF-CONSISTENCY (KhronosGroup/glTF-Sample-Assets
+//       TextureTransformMultiTest): its Sample control column bakes the
+//       post-transform UVs into TEXCOORD_0 (the README's recommended exporter
+//       pattern). The asset's KHR_texture_transform (offset [0.705,0.285],
+//       rotation f32(pi/2), scale [0.35,0.35]) maps the raw UV0 quad onto
+//       chart region u'[0.771,0.989] x v'[0.001,0.219] under the landed tree
+//       - BIT-IDENTICAL (to f32 rounding) to the control column's baked range
+//       [0.7709,0.9891] x [0.0069,0.2251]. An independent numpy rasterizer
+//       (v=0 -> top row, REPEAT) renders the landed tree as the upright
+//       checkmark the asset's README defines as PASS; the pre-verification
+//       tree renders the crossed-out-circle center region (the README's
+//       "transform not applied" failure face).
+//   (3) TOOL EXPORTS / KNOWN IMPLEMENTATIONS: three.js GLTFLoader (PR
+//       #34033, merged 2026-07) overrides its UV matrix with rows
+//       (rx*c, ry*s, ox / -rx*s, ry*c, oy) under flipY=false - i.e. the
+//       landed tree - and renders the official asset correctly; Babylon.js
+//       sets wAng = -rotation with rotation-center 0 (its row-vector matrix
+//       convention absorbs the negation back to the landed tree) and renders
+//       correctly; PlayCanvas renders correctly (three.js issue #34032).
+//       Pre-fix three.js (transposed order) rendered the asset broken.
+//   (4) SPEC GLSL SNIPPET CAVEAT (documented residual): the README's
+//       illustrative GLSL block, read with STRICT GLSL column-major mat3
+//       semantics, yields the PRE-verification (transposed) tree - it
+//       contradicts the README's own example, the schema-era ecosystem and
+//       the official test assets, so it is treated as row-major-intuition
+//       illustration ("These properties would typically be implemented as"),
+//       not as the normative formula. The property table's normative wording
+//       ("Rotate the UVs ... counter-clockwise around the origin. This is
+//       equivalent to a similar rotation of the image clockwise") matches the
+//       landed tree's visual effect (image appears clockwise on screen for
+//       positive rotation under the top-left UV origin).
+//   Residual risk: none known for rotation-bearing assets; offset-only and
+//   scale-only assets remain convention-invariant (unchanged pins).
 // - KHR_materials_emissive_strength (material): emissiveStrength (default
 //   1.0, minimum 0.0) multiplies emissiveFactor component-wise IN f64 before
 //   the single f64->f32 rounding at material-store time (one rounding, same
@@ -866,7 +920,12 @@ struct GtUvTx {
     pub present: bool
     pub ox: f32
     pub oy: f32
-    /// rotation angle in radians (CCW-positive; see the module banner).
+    /// Rotation angle in radians. Positive values rotate the UVs about the
+    /// UV origin per the extension's normative wording ("counter-clockwise
+    /// around the origin ... equivalent to a similar rotation of the image
+    /// clockwise"); under this engine's top-left UV origin that is the
+    /// VERIFIED convention - see the module banner's CONVENTION RECORD
+    /// (Arc A deepening part 7) for the spec/asset/tool evidence.
     pub rot: f32
     pub sx: f32
     pub sy: f32
@@ -4074,11 +4133,13 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
     // textureInfo transform applies HERE - CPU-side, BEFORE chunking, so
     // boundary duplication carries transformed UVs verbatim (the chunk lane
     // copies attributes by global id untouched). Pinned f32 expression tree
-    // (module banner): u' = ((c*sx)*u - (s*sy)*v) + ox; v' = ((s*sx)*u +
-    // (c*sy)*v) + oy with c = cos(rot), s = sin(rot). prim.mat was range-
-    // checked against the mats table above, and mats_uvtx is parallel to
-    // mats, so this index is in bounds. The identity transform (present but
-    // all-defaults) reduces EXACTLY: c=1, s=0 make every term exact.
+    // (module banner CONVENTION RECORD, verified R131): u' = ((c*sx)*u +
+    // (s*sy)*v) + ox; v' = ((e*v) - (d*u)) + oy with c = cos(rot), s =
+    // sin(rot), d = s*sx, e = c*sy (IEEE addition commutativity makes the
+    // v' term order bit-identical to (-d*u + e*v) + oy). prim.mat was
+    // range-checked against the mats table above, and mats_uvtx is parallel
+    // to mats, so this index is in bounds. The identity transform (present
+    // but all-defaults) reduces EXACTLY: c=1, s=0 make every term exact.
     if prim.mat >= 0i64 {
         let tx = parsed.mats_uvtx[prim.mat.to_u64()]
         if tx.present {
@@ -4091,7 +4152,7 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
             let k = 0u64
             while k < uv.len() {
                 let u0 = uv[k]
-                uv[k] = v3((a * u0.x - b * u0.y) + tx.ox, (d * u0.x + e * u0.y) + tx.oy, u0.z)
+                uv[k] = v3((a * u0.x + b * u0.y) + tx.ox, (e * u0.y - d * u0.x) + tx.oy, u0.z)
                 k = k + 1u64
             }
         }
