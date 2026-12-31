@@ -194,9 +194,13 @@ int nh3d_depth_readback(const Nh3dHost *h, float *out, uint64_t max_samples);
 //     MAY replace the direction with nh3d_shadow_set_light (any nonzero
 //     direction; normalized C-side; the DEFAULT stays byte-neutral for
 //     consumers that never call it).
-//   - Light eye at E = L * NH3D_SHADOW_EYE_DIST (24 units), looking at the
-//     world origin, world +Y as the up hint (eye distance is NOT
-//     configurable - the fixed 24 keeps the default coverage claim intact).
+//   - Light eye at E = L * D where D is the eye distance along L, looking at
+//     the world origin, world +Y as the up hint. DEFAULT D =
+//     NH3D_SHADOW_EYE_DIST (24) - byte-neutral for consumers that never call
+//     the setter; CONFIGURABLE since the post-round-103 state-knob follow-up
+//     via nh3d_shadow_set_eye_dist (that entry documents the ortho-volume
+//     coverage interaction and the joint-validity contract of the three
+//     shadow-state setters).
 //   - ORTHOGRAPHIC light volume: DEFAULT half-extent NH3D_SHADOW_ORTHO_HALF
 //     (8) in both light-space axes, near NH3D_SHADOW_NEAR (8), far
 //     NH3D_SHADOW_FAR (40). COVERAGE CLAIM (defaults): any scene point P with
@@ -226,6 +230,18 @@ int nh3d_depth_readback(const Nh3dHost *h, float *out, uint64_t max_samples);
 #define NH3D_SHADOW_NEAR 8.0f         // ortho near (view distance)
 #define NH3D_SHADOW_FAR 40.0f         // ortho far (view distance)
 #define NH3D_MAX_SHADOW_PROBES 16     // max probes per nh3d_shadow_viz call
+/// Default comparison-reference bias (NDC-z units, light-ward; mirrors the
+/// round-100 baked constant 0.002 exactly - consumers that never call
+/// nh3d_shadow_set_bias are byte-identical).
+#define NH3D_SHADOW_BIAS_DEF 0.002f
+/// Bias domain lower bound (0 = unbiased comparison; self-shadow acne becomes
+/// possible - documented in nh3d_shadow_set_bias).
+#define NH3D_SHADOW_BIAS_MIN 0.0f
+/// Bias domain upper bound: above this the reference shifts toward the light
+/// by an amount comparable to typical occluder-receiver depth separations
+/// (~0.13 in the verified scenes), which would un-shadow real shadows -
+/// refused closed rather than clamped (see nh3d_shadow_set_bias).
+#define NH3D_SHADOW_BIAS_MAX 0.1f
 
 /// U2 GPU shadow map (round 100): renders up to NH3D_MAX_LIST_MESHES meshes
 /// - the SAME vertex/index streams and descriptor contract as
@@ -286,6 +302,10 @@ int nh3d_shadow_readback(const Nh3dHost *h, float *out, uint64_t max_samples);
 /// or the viewport are SKIPPED (documented; the pass still succeeds and clears
 /// the scene target); uv values outside the shadow map clamp-sample its edge
 /// (ClampToEdge addressing).
+/// CONFIGURABLE since the post-round-103 state-knob follow-up: the 0.002 is
+/// the DEFAULT of the nh3d_shadow_set_bias module state (byte-neutral for
+/// consumers that never call it); this pass reads the CURRENT bias from the
+/// BiasU uniform per call, so a configured bias applies here too.
 /// PRECONDITIONS (mirrors nh3d_depth_sample): call AFTER nh3d_shadow_render
 /// whose shadow state you want to visualize (the entry does not enforce
 /// ordering - caller discipline); pair with gi_amb=1 + a black light target
@@ -350,6 +370,86 @@ int nh3d_shadow_set_light(const Nh3dHost *h, const float *dir);
 /// of the module.
 int nh3d_shadow_set_volume(const Nh3dHost *h, float half_extent,
                            float z_near, float z_far);
+
+// ---- Shadow comparison-bias / eye-distance state knobs (post-round-103
+// follow-up, gap-analysis item #2 after PCF): the two remaining hardcoded
+// depth-state knobs become per-lane configuration. BOTH default to the
+// round-100 constants (bias 0.002, eye distance 24) - consumers that never
+// call these entries are BYTE-IDENTICAL (the check script's standing baseline
+// witnesses assume exactly those values). CAP-BIT DECISION (round-101/102/103
+// precedent): NO new capability bit - neither knob adds a resource/usage/
+// pipeline SHAPE: the bias rides a lazily created 8-byte BiasU uniform buffer
+// bound by the four shadow-consuming pipelines (created inside each lane's
+// lazy ensure, failing closed WITHIN that lane), and the eye distance only
+// changes CPU-side matrix inputs the view-proj builder already reads. The
+// bias uniform is uploaded per draw/viz call from module state (the PCFP
+// pattern), so no buffer lifecycle crosses lanes.
+
+/// Post-round-103: configure the SHADOW COMPARISON BIAS (module state; the
+/// value every textureSampleCompare reference subtracts - cref = rz - bias -
+/// in ALL FOUR shadow-consuming shaders: the binary main pipeline, the PCF
+/// main-pipeline variant, the binary viz pass and the viz-PCF pass; each
+/// reads it from the BiasU uniform instead of a baked constant). DEFAULT
+/// NH3D_SHADOW_BIAS_DEF (0.002) = the round-100 baked constant exactly -
+/// byte-neutral for consumers that never call this. SEMANTICS: the bias
+/// shifts the comparison REFERENCE per tap toward the light (a surface
+/// comparing against its OWN recorded depth reads LIT with more headroom as
+/// the bias grows); it does NOT shift tap positions and does NOT touch the
+/// shadow map. INVALIDATION: NONE (documented, mirroring the round-103 PCF
+/// knob rationale) - the bias changes how the shadow map is CONSUMED, not its
+/// contents; a successful set performs no GPU work and clears nothing.
+/// VALIDATION DOMAIN: finite and within [NH3D_SHADOW_BIAS_MIN,
+/// NH3D_SHADOW_BIAS_MAX] = [0, 0.1]. REFUSED OUTSIDE THE DOMAIN (not
+/// clamped - house convention: predictability over cleverness, matching
+/// nh3d_shadow_set_pcf's refusal of radius > 2; clamping would silently mask
+/// caller errors and make the knob's effect unpredictable). Domain rationale:
+/// the lower bound 0 is the unbiased comparison (self-shadow acne becomes
+/// possible - documented, not refused); the upper bound 0.1 keeps the
+/// reference shift below typical occluder-receiver depth separations (~0.13
+/// in the verified scenes) so real shadows stay shadowed at any accepted
+/// value. FAIL-CLOSED REFUSALS (documented rc form): NULL host/device/queue,
+/// non-finite bias, or bias outside [0, 0.1] -> rc 1 with NO state mutation
+/// and NO GPU work (verified element-wise in scripts/host-depth-check.sh).
+/// Returns 0 on success, 1 on refusal. Single-threaded-main assumption matches
+/// the rest of the module.
+int nh3d_shadow_set_bias(const Nh3dHost *h, float bias);
+
+/// Post-round-103: configure the SHADOW LIGHT EYE DISTANCE (module state; the
+/// eye sits at E = L * dist looking at the origin - the view-proj builder
+/// nh3d_shadow_viewproj reads this state, so every consumer of the matrix
+/// (the main-pipeline uniform, the shadow render pass, both viz passes) picks
+/// the change up with ONE source of truth). DEFAULT NH3D_SHADOW_EYE_DIST (24)
+/// = the round-100 fixed constant - byte-neutral for consumers that never
+/// call this. VOLUME-COVERAGE INTERACTION (documented): a scene point P has
+/// view distance dist - dot(P, L) from the eye; the ortho volume covers view
+/// distances [z_near, z_far], so full coverage of a scene bounded by radius r
+/// around the origin requires dist - r >= z_near AND dist + r <= z_far (the
+/// defaults satisfy this: 24 - 8 = 16 >= 8 and 24 + 8 = 32 <= 40). The eye
+/// moves along L, so it interacts with the volume's near/far planes but NOT
+/// with the half-extent (the s/u basis is orthogonal to L, so light-space
+/// x/y - and therefore texel positions - are independent of dist).
+/// SETTER COMPOSITION (documented answer to "does order matter"): the three
+/// shadow-state setters (light/volume/eye_dist) mutate INDEPENDENT state and
+/// the builder composes them at use time - they COMPOSE FREELY (any order
+/// yields the same matrix for the same final state). Validity, however, is a
+/// JOINT property: this entry refuses an eye that falls outside the CURRENT
+/// configured volume (dist must lie strictly between z_near and z_far, else
+/// even the world origin clips), but a LATER nh3d_shadow_set_volume can move
+/// the planes past the current eye without re-validation - callers changing
+/// any one setter must keep the trio consistent (the coverage inequality
+/// above is the contract). INVALIDATION POLICY: a successful set CLEARS the
+/// shadow target to all-lit when the resources are live (same policy as
+/// nh3d_shadow_set_light / nh3d_shadow_set_volume - moving the eye changes
+/// the projection, so recorded depths are stale; refusals mutate NOTHING).
+/// VALIDATION: finite, > 0, and strictly between the current g_3d_sh_near /
+/// g_3d_sh_far (the origin-survives-clip check; full scene coverage is the
+/// caller's contract above). FAIL-CLOSED REFUSALS: NULL host/device/queue,
+/// non-finite dist, dist <= 0, dist <= z_near, or dist >= z_far -> rc 1 with
+/// NO state mutation and NO GPU work. Returns 0 on success, 1 on refusal (or
+/// on a post-update clear failure - the new distance stays configured; the
+/// shadow map may hold stale content, so re-render it before trusting
+/// shadows). Single-threaded-main assumption matches the rest of the module.
+int nh3d_shadow_set_eye_dist(const Nh3dHost *h, float dist);
 
 // ---- U2 core-mediated depth-consuming post-FX (round 102): depth fog ------
 // The flagship consumer of the signed-off depth channel as a POST-FX input: a
@@ -505,6 +605,17 @@ int nh3d_postfx_depth_fog(const Nh3dHost *h, float density,
 // allow up to 1024^2 taps, far beyond any useful softness and the unrolled-
 // guard shader shape below). Fractional inputs round (0.4 -> 0, 0.5 -> 1,
 // 1.4 -> 1, 1.5 -> 2); out-of-domain / non-finite values are refused closed.
+// PCF TEXEL SIZE (post-round-103 state-knob follow-up - DEFERRED decision):
+// the tap offset unit (PCFP.texel = 1/NH3D_SHADOW_RES) is NOT exposed as a
+// knob. It derives from NH3D_SHADOW_RES, a creation-time constant baked into
+// the shadow texture's extent AND into every bind group that captures the
+// shadow view; exposing it would require runtime texture resizing plus
+// rebuilding all captured bind groups - lifecycle surgery beyond an additive
+// state knob (and squarely in the abort-trap family the round-103 dedicated-
+// buffer lesson warns about). The value already flows through the PCFP
+// uniform, so a future resize-capable refactor only changes the C-side source
+// of the texel field - no shader change. Deferred with documentation per the
+// gap-analysis instruction; do not attempt without that refactor.
 //
 // CAP-BIT DECISION (round 103; follows the round-101/102 precedent): NO new
 // capability bit. PCF adds no new resource/usage SHAPE on any pre-existing

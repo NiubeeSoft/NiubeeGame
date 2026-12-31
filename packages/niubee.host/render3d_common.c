@@ -33,28 +33,37 @@ static int nh3d_pcf_ensure(const Nh3dHost *h);
 // hosts (their nh_gi_ensure creates the scene/light targets that way).
 // ROUND 100 PHASE C (sanctioned behavior change): the fragment stage now
 // samples the light-POV shadow map (binding 3/4) via textureSampleCompare
-// (Less + documented 0.002 light-ward bias - a surface comparing against its
-// OWN recorded depth reads LIT) and multiplies the lit color by the shadow
-// factor (1.0 = lit, 0.0 = shadowed; binary this round). The main pipeline
-// therefore REQUIRES the shadow target (nh3d_ensure creates it on its critical
-// path - documented coupling). BEHAVIOR NEUTRALITY for existing consumers:
-// the shadow target is CLEARED TO 1.0 AT CREATION (all-lit), so a consumer
-// that draws meshes WITHOUT rendering a shadow map first sees factor 1.0
-// everywhere (ref <= 0.998 < stored 1.0 under Less) and byte-identical output
-// to pre-round-100; only scenes that explicitly render a shadow map (or rely
-// on the creation-time clear being overwritten) get modulation. Pre-verified
-// on macOS arm64 / wgpu-native v29 before shipping (standalone probe: module
-// + 5-binding pipeline + bind group + lit-path draw all validate on real
-// Metal; the house abort trap makes pre-verification mandatory).
+// (Less + light-ward comparison bias - a surface comparing against its OWN
+// recorded depth reads LIT; the bias was the round-100 baked 0.002 literal and
+// is the nh3d_shadow_set_bias module state since round 104, DEFAULT 0.002 =
+// byte-neutral) and multiplies the lit color by the shadow factor (1.0 = lit,
+// 0.0 = shadowed; binary this round). The main pipeline therefore REQUIRES the
+// shadow target (nh3d_ensure creates it on its critical path - documented
+// coupling). BEHAVIOR NEUTRALITY for existing consumers: the shadow target is
+// CLEARED TO 1.0 AT CREATION (all-lit), so a consumer that draws meshes
+// WITHOUT rendering a shadow map first sees factor 1.0 everywhere (ref <= 0.998
+// < stored 1.0 under Less at the default bias) and byte-identical output to
+// pre-round-100; only scenes that explicitly render a shadow map (or rely on
+// the creation-time clear being overwritten) get modulation. Pre-verified on
+// macOS arm64 / wgpu-native v29 before shipping (standalone probe: module +
+// 5-binding pipeline + bind group + lit-path draw all validate on real Metal;
+// the house abort trap makes pre-verification mandatory). Round-104 re-verified
+// the 6-binding variant (BiasU added) with the same standalone-probe discipline.
 static const char kMesh3dWgsl[] =
     "struct VsIn { @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) uv: vec2f };\n"
     "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f };\n"
     "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
+    // Round-104: the comparison bias is a UNIFORM field now (the round-100
+    // baked 0.002 literal moved into the shared BiasU buffer; the DEFAULT
+    // module state IS 0.002, so consumers that never call nh3d_shadow_set_bias
+    // get byte-identical output). Binding 5 (fragment-only uniform).
+    "struct BiasU { bias: f32 };\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var samp: sampler;\n"
     "@group(0) @binding(3) var shadow_tex: texture_depth_2d;\n"
     "@group(0) @binding(4) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(5) var<uniform> biasu: BiasU;\n"
     "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
     "    var o: VsOut;\n"
     "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
@@ -68,7 +77,7 @@ static const char kMesh3dWgsl[] =
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
-    "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - 0.002);\n"
+    "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
     "    let c = albedo.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
     "    return vec4f(c, 1.0);\n"
     "}\n";
@@ -163,6 +172,19 @@ static WGPUBuffer g_3d_svqb = NULL;
 // main assumption matches the module.
 static int g_3d_pcf_on = 0;                      // knob state (default OFF = binary)
 static float g_3d_pcf_r = NH3D_PCF_RADIUS_DEF;   // effective radius (rounded integer, [0,2])
+// Round-104 state knobs (post-round-103 gap-analysis item #2): the comparison
+// bias and the light eye distance. BOTH initialize to the round-100 constants
+// (0.002 / 24) - consumers that never call nh3d_shadow_set_bias /
+// nh3d_shadow_set_eye_dist are byte-identical (the check script's standing
+// baseline witnesses assume exactly those values). The bias rides a DEDICATED
+// 8-byte BiasU uniform buffer shared by all four shadow-consuming pipelines
+// (created lazily by nh3d_biasub_ensure inside each lane's ensure - a buffer
+// bound in multiple bind groups is legal WebGPU; every lane creates-or-fails
+// closed before referencing it, so the round-103 cross-lane NULL-buffer trap
+// class cannot reach it); the eye distance only feeds nh3d_shadow_viewproj.
+static float g_3d_bias = NH3D_SHADOW_BIAS_DEF;    // comparison bias (NDC-z, light-ward)
+static float g_3d_eye_dist = NH3D_SHADOW_EYE_DIST; // light eye distance along L
+static WGPUBuffer g_3d_biasub = NULL;             // 8B uniform {bias f32, pad f32} (BiasU)
 // Main-pipeline PCF variant (lazy; the DEFAULT pipeline g_3d_pipe is untouched):
 static int g_3d_pcf_ready = 0;
 static WGPURenderPipeline g_3d_pipe_pcf = NULL;
@@ -177,6 +199,25 @@ static WGPURenderPipeline g_3d_svp_pipe = NULL;
 static WGPUBindGroup g_3d_svp_bg = NULL;
 static WGPUBuffer g_3d_svp_ub = NULL;            // 8B uniform {radius, texel} (PCFP)
 static WGPUBuffer g_3d_svpqb = NULL;             // max-sized probe quad buffer
+
+/// Round-104: lazy one-time setup of the SHARED BiasU uniform buffer (8 bytes:
+/// {bias f32, pad f32} - the binding size exceeds the 4-byte WGSL struct on
+/// purpose, mirroring the PCFP buffers' plain-f32 shape with no padding trap;
+/// the C-side upload order matches exactly). Every shadow-consuming lane's
+/// ensure calls this BEFORE creating its bind group and fails closed when it
+/// returns 0, so no bind group ever references a NULL buffer (the round-103
+/// cross-lane reuse lesson). The SAME buffer object is bound in all four
+// lanes' bind groups - legal WebGPU (a buffer may appear in multiple bind
+// groups); each lane uploads the CURRENT module state per draw/call (the PCFP
+// pattern), so no setter needs to know which lanes are live.
+static int nh3d_biasub_ensure(const Nh3dHost *h) {
+    if (g_3d_biasub != NULL) return 1;
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = 8;
+    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    g_3d_biasub = wgpuDeviceCreateBuffer(h->device, &bd);
+    return (g_3d_biasub != NULL) ? 1 : 0;
+}
 
 // Full-screen quad for the depth-sampling pass: clip-space corner + texel-
 // center uv pairs, stride 16. The uv.y flip is baked in (framebuffer row 0 /
@@ -250,7 +291,9 @@ static int nh3d_ensure(const Nh3dHost *h) {
     if (g_3d_vbuf == NULL || g_3d_ibuf == NULL || g_3d_ubuf == NULL) return 0;
     // Round 100 Phase C: five entries - the two new ones bind the light-POV
     // shadow texture + its Less comparison sampler consumed by fs_mesh.
-    WGPUBindGroupLayoutEntry be[5];
+    // Round-104 adds a sixth entry: the shared BiasU uniform (binding 5) whose
+    // bias field replaces the baked 0.002 comparison literal in fs_mesh.
+    WGPUBindGroupLayoutEntry be[6];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
@@ -261,8 +304,10 @@ static int nh3d_ensure(const Nh3dHost *h) {
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
     be[4] = (WGPUBindGroupLayoutEntry){ .binding = 4, .visibility = WGPUShaderStage_Fragment,
         .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
+    be[5] = (WGPUBindGroupLayoutEntry){ .binding = 5, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 5;
+    bld.entries = be; bld.entryCount = 6;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
@@ -324,14 +369,21 @@ static int nh3d_ensure(const Nh3dHost *h) {
     // this one (verified on macOS arm64 / wgpu-native v29). nh3d_shadow_
     // ensure_core never re-enters nh3d_ensure, so there is no recursion.
     if (!nh3d_shadow_ensure_core(h)) return 0;
-    WGPUBindGroupEntry ge[5];
+    // Round-104: the BiasU uniform buffer must exist before the bind group
+    // references it (a creation failure fails core init closed here - the same
+    // creation-error class as any other resource above).
+    if (!nh3d_biasub_ensure(h)) return 0;
+    WGPUBindGroupEntry ge[6];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = g_3d_shview };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
+    // Round-104 binding 5: the shared BiasU uniform (fragment-only; fs_mesh
+    // reads biasu.bias for the comparison reference).
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 5;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 6;
     g_3d_bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_bg == NULL) return 0;
     g_3d_ready = 1;
@@ -462,6 +514,17 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
         pub[1] = 1.0f / (float)NH3D_SHADOW_RES;
         wgpuQueueWriteBuffer(h->queue, g_3d_pcfub, 0, pub, 8u);
     }
+    // Round-104: upload the CURRENT comparison bias into the shared BiasU
+    // buffer (the PCFP per-draw upload pattern). BOTH pipeline variants carry
+    // the BiasU binding (binary: binding 5; PCF: binding 6), so the upload is
+    // unconditional; g_3d_biasub is guaranteed non-NULL here because
+    // nh3d_ensure / nh3d_pcf_ensure each create-or-fail-closed before returning
+    // success. The default module state IS the round-100 baked 0.002, so this
+    // is byte-neutral for consumers that never call nh3d_shadow_set_bias.
+    float bu[2];
+    bu[0] = g_3d_bias;
+    bu[1] = 0.0f;
+    wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
     if (clear_first) {
         // fs_comp computes scene*(gi_amb+light_intensity) + light_rgb, so a
         // 3D-only flow must start from a BLACK light target (stale content
@@ -699,12 +762,15 @@ static void nh3d_m4mul(const float *a, const float *b, float *out) {
 /// nh3d_shadow_set_light / nh3d_shadow_set_volume get the byte-identical
 /// matrix they had before (g_3d_sh_light initializes to the documented
 /// default direction).
+/// Round-104: the eye distance comes from g_3d_eye_dist (DEFAULT =
+/// NH3D_SHADOW_EYE_DIST, byte-neutral for consumers that never call
+/// nh3d_shadow_set_eye_dist) - the same single-source-of-truth pattern.
 static void nh3d_shadow_viewproj(float *out) {
     float L[3], f[3], s[3], u[3], eye[3], V[16], P[16];
     nh3d_v3norm(g_3d_sh_light, L);
-    eye[0] = L[0] * NH3D_SHADOW_EYE_DIST;
-    eye[1] = L[1] * NH3D_SHADOW_EYE_DIST;
-    eye[2] = L[2] * NH3D_SHADOW_EYE_DIST;
+    eye[0] = L[0] * g_3d_eye_dist;
+    eye[1] = L[1] * g_3d_eye_dist;
+    eye[2] = L[2] * g_3d_eye_dist;
     // View basis mirroring runtime/math3d.blood mat4_look_at: f points from
     // eye toward the target (origin), so f = -L; s = normalize(cross(f, up));
     // u = cross(s, f) (unit by construction: s and f are orthonormal).
@@ -1015,8 +1081,13 @@ int nh3d_shadow_readback(const Nh3dHost *h, float *out, uint64_t max_samples) {
 static const char kShadowVizWgsl[] =
     "struct VsIn { @location(0) sp: vec2f, @location(1) uv: vec2f, @location(2) rz: f32 };\n"
     "struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) rz: f32 };\n"
+    // Round-104: the comparison bias reads from the shared BiasU uniform
+    // (binding 2) instead of the baked 0.002 literal - DEFAULT module state
+    // IS 0.002, byte-neutral for consumers that never call nh3d_shadow_set_bias.
+    "struct BiasU { bias: f32 };\n"
     "@group(0) @binding(0) var shadow_tex: texture_depth_2d;\n"
     "@group(0) @binding(1) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(2) var<uniform> biasu: BiasU;\n"
     "@vertex fn vs_sviz(i: VsIn) -> VsOut {\n"
     "    var o: VsOut;\n"
     "    o.pos = vec4f(i.sp, 0.0, 1.0);\n"
@@ -1029,7 +1100,7 @@ static const char kShadowVizWgsl[] =
     // self-shadow acne) while real shadows stay shadowed. f32 semantics
     // verified on real Metal (naga v29).
     "@fragment fn fs_sviz(i: VsOut) -> @location(0) vec4f {\n"
-    "    let f = textureSampleCompare(shadow_tex, csamp, i.uv, i.rz - 0.002);\n"
+    "    let f = textureSampleCompare(shadow_tex, csamp, i.uv, i.rz - biasu.bias);\n"
     "    return vec4f(f, f, f, 1.0);\n"
     "}\n";
 
@@ -1048,15 +1119,21 @@ static int nh3d_sviz_ensure(const Nh3dHost *h) {
     bd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
     g_3d_svqb = wgpuDeviceCreateBuffer(h->device, &bd);
     if (g_3d_svqb == NULL) return 0;
+    // Round-104: the shared BiasU buffer must exist before the bind group
+    // references it (fail closed on creation failure - same class as above).
+    if (!nh3d_biasub_ensure(h)) return 0;
     // The Less comparison sampler (g_3d_svsamp) is created by
     // nh3d_shadow_ensure_core and shared with the Phase-C main pipeline.
-    WGPUBindGroupLayoutEntry be[2];
+    WGPUBindGroupLayoutEntry be[3];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Fragment,
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
         .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
+    // Round-104 binding 2: the shared BiasU uniform (fragment-only).
+    be[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 2;
+    bld.entries = be; bld.entryCount = 3;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
@@ -1096,11 +1173,12 @@ static int nh3d_sviz_ensure(const Nh3dHost *h) {
     rpd.primitive.cullMode = WGPUCullMode_None;
     g_3d_svpipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
     if (g_3d_svpipe == NULL) return 0;
-    WGPUBindGroupEntry ge[2];
+    WGPUBindGroupEntry ge[3];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .textureView = g_3d_shview };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .sampler = g_3d_svsamp };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 2;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 3;
     g_3d_svbg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_svbg == NULL) return 0;
     g_3d_sv_ready = 1;
@@ -1115,6 +1193,13 @@ int nh3d_shadow_viz(const Nh3dHost *h, const float *probes, uint64_t nprobes,
     if (probes == NULL || view_proj == NULL) return 1;
     if (nprobes == 0 || nprobes > NH3D_MAX_SHADOW_PROBES) return 1;
     if (!nh3d_sviz_ensure(h)) return 1;
+    // Round-104: upload the CURRENT comparison bias (the PCFP per-call pattern;
+    // nh3d_sviz_ensure guarantees g_3d_biasub exists). Default = the round-100
+    // baked 0.002 - byte-neutral for consumers that never call the setter.
+    float bu[2];
+    bu[0] = g_3d_bias;
+    bu[1] = 0.0f;
+    wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
     // Light view-proj (single source of truth: the SAME matrix the shadow
     // pass uploaded - uv/rz derive from it through the identical transform
     // path the rasterizer uses, so CPU-side expectations and GPU-side
@@ -1289,6 +1374,52 @@ int nh3d_shadow_set_volume(const Nh3dHost *h, float half_extent,
     g_3d_sh_far = z_far;
     // Same invalidation policy as nh3d_shadow_set_light: a volume change
     // invalidates recorded depths exactly like a light change.
+    if (nh3d_shadow_clear_all_lit(h) != 0) return 1;
+    return 0;
+}
+
+/// Post-round-103 state knob: configure the SHADOW COMPARISON BIAS (module
+/// state; every textureSampleCompare reference in all four shadow-consuming
+/// shaders subtracts it - cref = rz - bias). See render3d_common.h for the
+/// full contract (semantics, validation domain, refusal forms). Fail-closed
+/// validation BEFORE any state mutation or GPU work: a refusal leaves the
+/// module state byte-identical and touches no resource (verified in
+/// scripts/host-depth-check.sh section O). NO invalidation clear (documented,
+/// mirroring the round-103 PCF-knob rationale): the bias changes how the
+/// shadow map is CONSUMED, not its contents - there is nothing stale to clear.
+int nh3d_shadow_set_bias(const Nh3dHost *h, float bias) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    // Non-finite refused closed (the isfinite guard catches NaN/inf; the
+    // domain comparisons then refuse outside [MIN, MAX] - NOT clamped, so a
+    // bad caller value surfaces as rc 1 instead of a silently shifted
+    // reference; house convention: predictability over cleverness).
+    if (!isfinite(bias)) return 1;
+    if (bias < NH3D_SHADOW_BIAS_MIN || bias > NH3D_SHADOW_BIAS_MAX) return 1;
+    g_3d_bias = bias;
+    return 0;
+}
+
+/// Post-round-103 state knob: configure the SHADOW LIGHT EYE DISTANCE (module
+/// state; the view-proj builder places the eye at L * dist). See
+/// render3d_common.h for the full contract (volume-coverage interaction,
+/// setter-composition answer, refusal forms). Fail-closed validation BEFORE
+/// any state mutation or GPU work: a refusal leaves the module state
+/// byte-identical and touches no resource. Domain: finite, > 0, AND strictly
+/// between the CURRENT configured near/far planes - the origin-survives-clip
+/// check (an eye at or beyond either plane puts even the world origin outside
+/// the ortho volume; full scene coverage is the caller's contract documented
+/// on the entry). INVALIDATION POLICY: same as nh3d_shadow_set_light /
+/// nh3d_shadow_set_volume - moving the eye changes the projection, so a
+/// successful set clears the live shadow target to all-lit (stale shadows
+/// under a moved eye are worse than all-lit).
+int nh3d_shadow_set_eye_dist(const Nh3dHost *h, float dist) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (!isfinite(dist) || !(dist > 0.0f)) return 1;
+    // Strictly inside the current volume: !(dist > near) also catches a NaN
+    // near defensively (the volume setter guarantees a finite near itself),
+    // and !(dist < far) refuses an eye beyond the far plane (origin clipped).
+    if (!(dist > g_3d_sh_near) || !(dist < g_3d_sh_far)) return 1;
+    g_3d_eye_dist = dist;
     if (nh3d_shadow_clear_all_lit(h) != 0) return 1;
     return 0;
 }
@@ -1648,12 +1779,17 @@ static const char kMesh3dPcfWgsl[] =
     "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f };\n"
     "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
     "struct PCFP { radius: f32, texel: f32 };\n"
+    // Round-104: the comparison bias reads from the shared BiasU uniform
+    // (binding 6) instead of the baked 0.002 literal - DEFAULT module state
+    // IS 0.002, byte-neutral for consumers that never call nh3d_shadow_set_bias.
+    "struct BiasU { bias: f32 };\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var samp: sampler;\n"
     "@group(0) @binding(3) var shadow_tex: texture_depth_2d;\n"
     "@group(0) @binding(4) var csamp: sampler_comparison;\n"
     "@group(0) @binding(5) var<uniform> pcf: PCFP;\n"
+    "@group(0) @binding(6) var<uniform> biasu: BiasU;\n"
     "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
     "    var o: VsOut;\n"
     "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
@@ -1667,15 +1803,17 @@ static const char kMesh3dPcfWgsl[] =
     // (2*round(radius)+1)^2 texel neighborhood (documented model in the
     // header). Bounded nested loops (constant 0..4 bounds, integer counters -
     // no dynamic-bound codegen), runtime radius guards, the SAME biased
-    // reference (lsp.z - 0.002) for EVERY tap (the bias shifts the comparison
-    // reference uniformly, never the tap positions). cnt >= 1 always (the
-    // center tap passes every guard for radius >= 0), so acc/cnt is safe.
+    // reference (lsp.z - biasu.bias; the round-104 configurable knob, DEFAULT
+    // 0.002 = the former baked literal) for EVERY tap (the bias shifts the
+    // comparison reference uniformly, never the tap positions). cnt >= 1
+    // always (the center tap passes every guard for radius >= 0), so acc/cnt
+    // is safe.
     "@fragment fn fs_mesh_pcf(i: VsOut) -> @location(0) vec4f {\n"
     "    let albedo = textureSample(tex, samp, i.uv);\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
-    "    let cref = i.lsp.z - 0.002;\n"
+    "    let cref = i.lsp.z - biasu.bias;\n"
     "    var acc = 0.0;\n"
     "    var cnt = 0.0;\n"
     "    for (var j = 0i; j < 5i; j = j + 1i) {\n"
@@ -1696,7 +1834,8 @@ static const char kMesh3dPcfWgsl[] =
 
 // Round-103 viz-PCF WGSL: the round-100 Phase-B viz module VERBATIM (same
 // VsIn/VsOut, same vs_sviz vertex entry, same bindings 0-1) PLUS binding 2
-// (the PCFP uniform) and the fs_sviz_pcf fragment variant. Separate source
+// (the PCFP uniform), round-104 binding 3 (the shared BiasU uniform) and the
+// fs_sviz_pcf fragment variant. Separate source
 // string for the same isolation reason as kMesh3dPcfWgsl. Pre-verified on
 // real Metal via the standalone probe (module parse, tap loops, the 3-binding
 // layout/pipeline/bind group reusing the round-100 viz vertex layout).
@@ -1704,9 +1843,14 @@ static const char kShadowVizPcfWgsl[] =
     "struct VsIn { @location(0) sp: vec2f, @location(1) uv: vec2f, @location(2) rz: f32 };\n"
     "struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) rz: f32 };\n"
     "struct PCFP { radius: f32, texel: f32 };\n"
+    // Round-104: the comparison bias reads from the shared BiasU uniform
+    // (binding 3) instead of the baked 0.002 literal - DEFAULT module state
+    // IS 0.002, byte-neutral for consumers that never call nh3d_shadow_set_bias.
+    "struct BiasU { bias: f32 };\n"
     "@group(0) @binding(0) var shadow_tex: texture_depth_2d;\n"
     "@group(0) @binding(1) var csamp: sampler_comparison;\n"
     "@group(0) @binding(2) var<uniform> pcf: PCFP;\n"
+    "@group(0) @binding(3) var<uniform> biasu: BiasU;\n"
     "@vertex fn vs_sviz(i: VsIn) -> VsOut {\n"
     "    var o: VsOut;\n"
     "    o.pos = vec4f(i.sp, 0.0, 1.0);\n"
@@ -1717,7 +1861,7 @@ static const char kShadowVizPcfWgsl[] =
     // PCF fragment: identical tap model to fs_mesh_pcf (same biased reference
     // per tap, same clamped box average); writes the soft factor as grayscale.
     "@fragment fn fs_sviz_pcf(i: VsOut) -> @location(0) vec4f {\n"
-    "    let cref = i.rz - 0.002;\n"
+    "    let cref = i.rz - biasu.bias;\n"
     "    var acc = 0.0;\n"
     "    var cnt = 0.0;\n"
     "    for (var j = 0i; j < 5i; j = j + 1i) {\n"
@@ -1736,8 +1880,9 @@ static const char kShadowVizPcfWgsl[] =
     "}\n";
 
 /// Round 103: lazy one-time setup of the MAIN-pipeline PCF variant (8-byte
-/// PCFP uniform buffer, 6-entry bind group layout - bindings 0-4 MIRROR the
-/// main pipeline's, binding 5 adds the PCFP uniform - plus pipeline layout,
+/// PCFP uniform buffer, bind group layout - bindings 0-4 MIRROR the
+/// main pipeline's, binding 5 adds the PCFP uniform, round-104 binding 6 adds
+/// the shared BiasU uniform - plus pipeline layout,
 /// shader module from kMesh3dPcfWgsl, render pipeline with the fs_mesh_pcf
 /// fragment entry, and a bind group reusing the core uniform/atlas/sampler/
 /// shadow-view/comparison-sampler resources). Mirrors nh3d_dsample_ensure's
@@ -1750,6 +1895,9 @@ static int nh3d_pcf_ensure(const Nh3dHost *h) {
     if (!nh3d_ensure(h)) return 0;
     if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
     if (g_3d_ubuf == NULL || g_3d_shview == NULL || g_3d_svsamp == NULL) return 0;
+    // Round-104: the shared BiasU buffer must exist before the bind group
+    // references it (fail closed on creation failure - same class as above).
+    if (!nh3d_biasub_ensure(h)) return 0;
     // PCFP uniform buffer (8B: radius + texel, two plain f32 fields - no
     // padding trap; the C-side upload order matches exactly).
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
@@ -1760,8 +1908,9 @@ static int nh3d_pcf_ensure(const Nh3dHost *h) {
     // Bind group layout: bindings 0-4 mirror the main pipeline's entries
     // (same types/visibility - binding 0 keeps Vertex|Fragment because vs_mesh
     // AND fs_mesh_pcf both read the VP uniform), binding 5 adds the PCFP
-    // uniform (fragment-only).
-    WGPUBindGroupLayoutEntry be[6];
+    // uniform (fragment-only), and round-104 binding 6 adds the shared BiasU
+    // uniform (fragment-only; fs_mesh_pcf reads biasu.bias for the reference).
+    WGPUBindGroupLayoutEntry be[7];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
@@ -1774,8 +1923,10 @@ static int nh3d_pcf_ensure(const Nh3dHost *h) {
         .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
     be[5] = (WGPUBindGroupLayoutEntry){ .binding = 5, .visibility = WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[6] = (WGPUBindGroupLayoutEntry){ .binding = 6, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 6;
+    bld.entries = be; bld.entryCount = 7;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
@@ -1835,15 +1986,17 @@ static int nh3d_pcf_ensure(const Nh3dHost *h) {
     if (g_3d_pipe_pcf == NULL) return 0;
     // Bind group: bindings 0-4 bind the SAME core resources as the main
     // pipeline's g_3d_bg (same offsets/sizes), binding 5 the PCFP uniform.
-    WGPUBindGroupEntry ge[6];
+    // Round-104: binding 6 binds the shared BiasU uniform.
+    WGPUBindGroupEntry ge[7];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = g_3d_shview };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_pcfub, .offset = 0, .size = 8 };
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 6;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 7;
     g_3d_pcfbg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_pcfbg == NULL) return 0;
     g_3d_pcf_ready = 1;
@@ -1851,9 +2004,10 @@ static int nh3d_pcf_ensure(const Nh3dHost *h) {
 }
 
 /// Round 103: lazy one-time setup of the VIZ-PCF pass (max-sized probe quad
-/// buffer, 8-byte PCFP uniform buffer, 3-entry bind group layout - depth
-/// texture + comparison sampler + PCFP uniform, the round-100 viz layout plus
-/// the uniform - pipeline with the fs_sviz_pcf fragment entry on the SAME
+/// buffer, 8-byte PCFP uniform buffer, bind group layout - depth texture +
+/// comparison sampler + PCFP uniform, the round-100 viz layout plus the
+/// uniform, plus round-104 binding 3 the shared BiasU uniform - pipeline with
+/// the fs_sviz_pcf fragment entry on the SAME
 /// vertex layout (stride 20), and a bind group binding the shadow view + the
 /// shared Less comparison sampler). The quad buffer is DEDICATED to this pass
 /// (NOT reused from the round-100 viz pass: the pre-verification probe caught
@@ -1868,6 +2022,9 @@ static int nh3d_svizp_ensure(const Nh3dHost *h) {
     if (!nh3d_ensure(h)) return 0;
     if (!nh3d_shadow_ensure(h)) return 0;
     if (h->scene_view == NULL || g_3d_shview == NULL) return 0;
+    // Round-104: the shared BiasU buffer must exist before the bind group
+    // references it (fail closed on creation failure - same class as above).
+    if (!nh3d_biasub_ensure(h)) return 0;
     // Probe quad buffer (max-sized once, NH3D_MAX_SHADOW_PROBES probes * 6
     // verts * 5 floats - the round-100 viz buffer's shape, dedicated copy).
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
@@ -1882,16 +2039,19 @@ static int nh3d_svizp_ensure(const Nh3dHost *h) {
     g_3d_svp_ub = wgpuDeviceCreateBuffer(h->device, &ubd);
     if (g_3d_svp_ub == NULL) return 0;
     // Bind group layout: the round-100 viz entries (depth texture + comparison
-    // sampler) plus the PCFP uniform.
-    WGPUBindGroupLayoutEntry be[3];
+    // sampler) plus the PCFP uniform, plus round-104 binding 3 (the shared
+    // BiasU uniform; fs_sviz_pcf reads biasu.bias for the reference).
+    WGPUBindGroupLayoutEntry be[4];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Fragment,
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
         .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
     be[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[3] = (WGPUBindGroupLayoutEntry){ .binding = 3, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 3;
+    bld.entries = be; bld.entryCount = 4;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
@@ -1934,12 +2094,14 @@ static int nh3d_svizp_ensure(const Nh3dHost *h) {
     g_3d_svp_pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
     if (g_3d_svp_pipe == NULL) return 0;
     // Bind group: shadow view + the shared Less comparison sampler + PCFP.
-    WGPUBindGroupEntry ge[3];
+    // Round-104: binding 3 binds the shared BiasU uniform.
+    WGPUBindGroupEntry ge[4];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .textureView = g_3d_shview };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .sampler = g_3d_svsamp };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = g_3d_svp_ub, .offset = 0, .size = 8 };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 3;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 4;
     g_3d_svp_bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_svp_bg == NULL) return 0;
     g_3d_svp_ready = 1;
@@ -1982,6 +2144,13 @@ int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes
     pub[0] = (float)(int)(radius + 0.5f);
     pub[1] = 1.0f / (float)NH3D_SHADOW_RES;
     wgpuQueueWriteBuffer(h->queue, g_3d_svp_ub, 0, pub, 8u);
+    // Round-104: upload the CURRENT comparison bias (the PCFP per-call pattern;
+    // nh3d_svizp_ensure guarantees g_3d_biasub exists). Default = the round-100
+    // baked 0.002 - byte-neutral for consumers that never call the setter.
+    float bu[2];
+    bu[0] = g_3d_bias;
+    bu[1] = 0.0f;
+    wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
     // Probe processing: IDENTICAL to nh3d_shadow_viz (light-space uv/rz via
     // the convention VP - the SAME matrix the shadow pass uploaded - main-view
     // screen placement, skip rules for out-of-frustum/viewport probes).
@@ -2067,4 +2236,3 @@ int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes
     wgpuQueueSubmit(h->queue, 1, &cmd);
     return 0;
 }
-

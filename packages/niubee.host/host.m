@@ -1564,6 +1564,59 @@ int nh3d_shadow_viz_pcf_3d(const float *probes, uint64_t nprobes, const float *v
     return nh3d_shadow_viz_pcf(&h, probes, nprobes, view_proj, radius);
 }
 
+// ---- Shadow comparison-bias / eye-distance state knobs (round 104) ---------
+// Same g_ctx fill shape as the R96-R103 wrappers above (FIELD-NAME NOTE, the
+// round-102 lesson: this host's context carries the offscreen/window size as
+// ow/oh (int) - verified against THIS file's NHCtx struct; the Windows context
+// uses client_w/client_h and its copy reflects that). ADDITIVE ONLY - no
+// existing symbol changes. The sign-off contracts live in render3d_common.h
+// (nh3d_shadow_set_bias / nh3d_shadow_set_eye_dist).
+
+/// Round 104: shadow comparison-bias state knob (module state; DEFAULT 0.002 =
+/// the round-100 baked constant, byte-identical). `bias`: NDC-z units, finite,
+/// within [0, 0.1] (out-of-domain / non-finite refused closed C-side, NOT
+/// clamped). A successful set needs NO GPU work and NO invalidation clear (the
+/// bias changes how the shadow map is CONSUMED, not its contents - the R103
+/// PCF-knob rationale). Returns 0 on success, 1 on refusal (unready host,
+/// invalid parameters).
+int nh3d_shadow_set_bias_3d(float bias) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_set_bias(&h, bias);
+}
+
+/// Round 104: shadow light eye-distance state knob (module state; DEFAULT 24 =
+/// the round-100 fixed constant, byte-identical). `dist`: world units along L,
+/// finite, > 0, AND strictly between the CURRENT configured ortho near/far
+/// (the origin-survives-clip check; see render3d_common.h for the volume-
+/// coverage interaction). A successful set CLEARS the shadow target to all-lit
+/// when the resources are live (same invalidation policy as the light/volume
+/// setters - moving the eye changes the projection). Returns 0 on success, 1 on
+/// refusal (unready host, invalid parameters) or post-update clear failure.
+int nh3d_shadow_set_eye_dist_3d(float dist) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_set_eye_dist(&h, dist);
+}
+
 /// Present the most recently composited pool frame into the window surface.
 /// Blocks only until a drawable is available (compositor pace); returns 1 when
 /// nothing can be presented (occluded window etc.) - callers ignore the rc.

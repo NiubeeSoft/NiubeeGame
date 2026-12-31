@@ -469,3 +469,72 @@ pub fn hd_shadow_viz_pcf(probes: [f32], nprobes: u64, view_proj: [f32], radius: 
     let rc = NiubeeDepth3d.nh3d_shadow_viz_pcf_3d(probes, nprobes, view_proj, radius)
     hd_rc_ok(rc)
 }
+
+// ---- Shadow comparison-bias / eye-distance state knobs (round 104) ----------
+// The two remaining hardcoded depth-state knobs become per-lane configuration
+// (gap-analysis item #2 after PCF). BOTH default to the round-100 constants
+// (bias 0.002, eye distance 24) - consumers that never call these entries are
+// BYTE-IDENTICAL. CAP-BIT DECISION (round-101/102/103 precedent): NO new
+// capability bit - neither knob adds a resource/usage/pipeline SHAPE (the bias
+// rides a lazily created 8-byte uniform bound by the existing shadow-consuming
+// pipelines; the eye distance only changes CPU-side matrix inputs), so cap
+// bit3 (HD_CAP_SHADOW_MAP) keeps meaning exactly what it meant in round 100
+// and gates both entries here before any FFI crossing.
+
+/// Default comparison bias (NDC-z units, light-ward; mirrors
+/// NH3D_SHADOW_BIAS_DEF in render3d_common.h - exactly the round-100 baked
+/// constant 0.002). Passing this to hd_shadow_set_bias restores the default
+/// state exactly.
+pub const HD_SHADOW_BIAS_DEF: f32 = 0.002f32
+/// Bias domain lower bound (mirrors NH3D_SHADOW_BIAS_MIN): 0 = unbiased
+/// comparison (self-shadow acne becomes possible - documented, not refused).
+pub const HD_SHADOW_BIAS_MIN: f32 = 0.0f32
+/// Bias domain upper bound (mirrors NH3D_SHADOW_BIAS_MAX): above this the
+/// reference shift approaches typical occluder-receiver depth separations
+/// (~0.13 in the verified scenes), which would un-shadow real shadows.
+pub const HD_SHADOW_BIAS_MAX: f32 = 0.1f32
+/// Default light eye distance along L (world units; mirrors
+/// NH3D_SHADOW_EYE_DIST in render3d_common.h - the round-100 fixed 24).
+/// Passing this to hd_shadow_set_eye_dist restores the default state exactly.
+pub const HD_SHADOW_EYE_DIST_DEF: f32 = 24.0f32
+
+/// Round 104: shadow comparison-bias state knob. Refuses closed BEFORE
+/// crossing FFI unless the shadow-map capability bit is set AND the local
+/// domain gate passes (bias finite within [HD_SHADOW_BIAS_MIN,
+/// HD_SHADOW_BIAS_MAX] - NaN inputs fail the comparisons closed, mirroring the
+/// hd_shadow_set_volume pattern; the AUTHORITATIVE numeric validation lives
+/// C-side as the single source of truth, rc 1 maps to false here). On success
+/// the CURRENT bias applies to every shadow-consuming shader on the next
+/// draw/viz call (uploaded per call from module state); DEFAULT state is the
+/// round-100 0.002 (byte-identical) until called. NO invalidation clear
+/// happens (the bias changes consumption, not shadow-map contents - the R103
+/// PCF-knob rationale). PRECONDITION: call AFTER host init + atlas upload (the
+/// capability gate probes). Returns true only for the documented success rc.
+pub fn hd_shadow_set_bias(bias: f32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if !(bias >= HD_SHADOW_BIAS_MIN) || !(bias <= HD_SHADOW_BIAS_MAX) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_set_bias_3d(bias)
+    hd_rc_ok(rc)
+}
+
+/// Round 104: shadow light eye-distance state knob. Refuses closed BEFORE
+/// crossing FFI unless the shadow-map capability bit is set AND the local
+/// domain gate passes (dist > 0 - the near/far cross-check needs the CURRENT
+/// volume state, which lives C-side, so the AUTHORITATIVE validation -
+/// finite, > 0, strictly between the configured z_near/z_far - is the C entry's
+/// rc 1 mapped to false here; NaN inputs fail the comparisons closed). On
+/// success the shadow target clears to all-lit when the resources are live
+/// (same invalidation policy as hd_shadow_set_light / hd_shadow_set_volume -
+/// moving the eye changes the projection). The setters COMPOSE FREELY
+/// (independent state, composed at matrix-build time) but validity is a JOINT
+/// property: keep eye distance and volume consistent (coverage inequality
+/// dist - r_scene >= z_near and dist + r_scene <= z_far - documented on
+/// nh3d_shadow_set_eye_dist in render3d_common.h). DEFAULT state is the
+/// round-100 24 (byte-identical) until called. PRECONDITION: call AFTER host
+/// init + atlas upload. Returns true only for the documented success rc.
+pub fn hd_shadow_set_eye_dist(dist: f32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if !(dist > 0.0f32) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(dist)
+    hd_rc_ok(rc)
+}

@@ -194,6 +194,53 @@
 #          binary and PCF frames, the frame DIFFERS somewhere (framediff=105
 #          bytes - the cube scene's shadow edges soften), and the knob-off
 #          redraw is BYTE-IDENTICAL to the binary baseline (neutrality witness).
+#          ROUND 104 EXTENSION (remaining hardcoded depth-state knobs - bias +
+#          eye distance): section O runs LAST (R101/R102/R103 neutrality
+#          convention). O1 BIAS BEHAVIOR on the J scene's MAIN binary pipeline:
+#          the default-bias baseline frame A pins the R100 Phase-C witnesses
+#          (shadowed black / lit blue tile / self-pixel lit); a LARGE bias
+#          0.05 keeps the self-pixel witness lit (self-comparison headroom
+#          GROWS) and the deep extremes exact, with the full-frame diff COUNTED
+#          and printed (measured framediff=0 on this scene - the occluder-
+#          receiver separation ~0.13 exceeds the 0.05 reference shift, so no
+#          texel flips; honest reporting, not an assertion); bias 0.0 (unbiased)
+#          MEASURABLY changes the self-comparison outcome - the self-calibrating
+#          acne counter (footprint = the baseline frame's own red-tile pixels)
+#          finds 181 of 342 footprint pixels darkened to black and the
+#          single self-pixel flips shadowed (acne IS observable at Depth32Float
+#          precision on this scene - the assertion requires oacne > 0 OR the
+#          self-pixel flipping, never a weak form); restoring the default bias
+#          redraws BYTE-IDENTICAL to frame A (neutrality witness). O2 bias
+#          refusals (negative / >0.1 / NaN / inf -> rc 1) with a behavioral
+#          no-mutation proof (post-refusal redraw byte-identical). O3 EYE
+#          DISTANCE: set_eye_dist(30) invalidates (all-lit witness) and the
+#          re-render matches an INDEPENDENT eye-parameterized closed-form oracle
+#          (sh_expected_depth_d: depth = (d - dot(P,L) - near)/(far-near)) at
+#          the SAME texels - texel positions are eye-distance INDEPENDENT (the
+#          s/u basis is orthogonal to L), pinned by shadow-center-texel ==
+#          occluder-texel; then the CLIP signature at d=9 (accepted: strictly
+#          between near 8 / far 40): a dedicated near-camera quad at z=+2 (view
+#          distance ~7.11 < near) clips - center texel reads cleared 1.0 exactly
+#          - while the in-range occluder records its d=9 oracle depth (the
+#          Z-signature like R101's volume leg; the d=24 baseline first proves
+#          the quad records when in-volume); refusals (0 / negative / ==near /
+#          ==far / >far / NaN / inf -> rc 1) with an ELEMENT-WISE two-snapshot
+#          no-mutation proof of the full 512x512 map; restore to 24. O4 VIZ-LANE
+#          bias plumbing: the binary viz self-probe reads 255 under BOTH the
+#          default bias and 0.05 (the viz shader reads the BiasU uniform per
+#          call - the knob reaches all four shadow-consuming shaders). All four
+#          edited WGSL sources (binary main / PCF main / binary viz / viz-PCF)
+#          were pre-verified on real Metal via a standalone probe BEFORE wiring
+#          (abort-trap discipline): module parse + the new 6/7/3/4-binding
+#          layouts + bind groups + draws + setter round-trips + default-restore
+#          byte-identity all validate on real Metal.
+#          Leg 4 mirrors the knobs through the hd_ wrappers LAST (neutrality by
+#          construction): local-gate refusals (negative / >0.1 bias; non-positive
+#          eye dist), the C-side joint-validity cross-check (eye dist == near
+#          refuses without a local gate), the BIAS NO-invalidation witness (a
+#          successful bias set leaves the live map ELEMENT-WISE EQUAL - contrast
+#          the light/volume setters' clear), and the EYE invalidation witness
+#          (d=30 clears the map to all-lit), then restores both defaults.
 #
 # WHY NATIVE-ONLY (documented gaps, do NOT fake these legs):
 #   - Windows: the win host lacks the offscreen readback family
@@ -347,6 +394,31 @@
 # deeplit bin==pcf==(0,0,255), pen bin=(0,0,255) vs pcf=(0,0,170); leg-4 pcf
 # pen x=0.23 f=1/3, viz sh/lit/pen = 0/255/85, framediff=105, knob-off restore
 # byte-identical.
+# Teeth record (round 104, bias + eye-distance state knobs): two independent
+# mutations, each confirmed firing before reverting - (A) leg-3 O1b large-bias
+# self-pixel expectation inverted (expect SHADOWED where the headroom provably
+# keeps it lit: oorB > 150 -> oorB < 150): FAIL exit 1 at leg 3 ("MUTANT-A
+# large-bias self-pixel expected shadowed") on the measured self=(255,0) -
+# fires on CORRECT data, proving the self-witness robustness assert is
+# load-bearing; (B) leg-3 O3b clip expectation inverted (expect the near-camera
+# quad's center texel != 1.0 where it provably clips at d=9): FAIL exit 1 at
+# leg 3 ("MUTANT-B d9 near-camera texel expected recorded") on the measured
+# exactly-1.0 cleared texel - fires on CORRECT data, proving the eye-distance
+# clip signature is load-bearing. Neutrality evidence: every pre-existing leg
+# value stays BYTE-IDENTICAL to the pre-change baseline (leg-3 red=784
+# blue=1332, readback 0.901901901/0.968635321, witness 0.000058889/0.015015,
+# shadow occ=0.558962941, cleared=238047, viz 0/255/255, phase-C (0,0,0)/
+# (0,0,255)/selfR=255, K/L texels+values unchanged, M fog values unchanged,
+# N gradient 255/204/153/102/51 + pen 85 + mainpix values unchanged; leg-4
+# near=221 far=241, readback 0.8685352/0.944802, witness 0.001868546, shadow
+# occ=0.5443425, viz 0/255/255, counters red=1296 blue=2541, pcf framediff=105)
+# - the new O legs run LAST so neutrality holds by construction. O-leg measured
+# values (first green run): bias 0.05 framediff=0 self=(255,0) deepsh=(0)
+# deeplit=(255); bias 0 acne footprint=342 darkened=181 selfpixel=(0,0)
+# (ACNE OBSERVABLE); d30 occ=0.768390298 want=0.768522620 texels 120630/120630
+# (shadow-center == occluder texel); d24 near=0.441037238 want=0.441074431;
+# d9 near_texel=1.000000000 (exact clip) occ=0.090212911 want=0.090175569;
+# viz self-probe 255/255 (default/0.05).
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -474,6 +546,8 @@ extern int nh3d_postfx_depth_fog_3d(float density, float fog_z_near, float fog_z
                                     float proj_z_near, float proj_z_far, const float *fog_rgb);
 extern int nh3d_shadow_set_pcf_3d(int enabled, float radius);
 extern int nh3d_shadow_viz_pcf_3d(const float *probes, uint64_t nprobes, const float *view_proj, float radius);
+extern int nh3d_shadow_set_bias_3d(float bias);
+extern int nh3d_shadow_set_eye_dist_3d(float dist);
 
 #define W 64
 #define H 64
@@ -702,6 +776,23 @@ static float pcf_oracle(const float *sdr, float u, float v, float rz, int r) {
         }
     }
     return (float)lit / (float)tot;
+}
+
+// ---- Round-104 eye-distance oracle (section O) --------------------------------
+// The documented convention parameterized by the EYE DISTANCE d (the R100/K/L
+// oracles above hardcode 24 and stay untouched for the pre-existing legs). A
+// world point P has view distance d - dot(P, L) from the eye at L*d; the ortho
+// maps view distances [z_near, z_far] to NDC-z [0, 1], so
+//     expected depth = (d - dot(P, L) - z_near) / (z_far - z_near).
+// TEXEL POSITIONS ARE EYE-DISTANCE INDEPENDENT: the s/u light-space basis is
+// ORTHOGONAL to L, and the eye moves ALONG L, so light-space x/y (and therefore
+// uv/texel indices) do not change with d - sh_texel_v stays valid at any d and
+// only the DEPTH values move. That is exactly what this section's oracle legs
+// pin (same texel, new depth under a moved eye).
+static float sh_expected_depth_d(const float *L, float px, float py, float pz,
+                                 float d, float znear, float zfar) {
+    float vd = d - (px * L[0] + py * L[1] + pz * L[2]);
+    return (vd - znear) / (zfar - znear);
 }
 
 // Screen pixel for a world point under the main vp (the SAME math the C core's
@@ -1664,6 +1755,235 @@ int main(void) {
     CHECK(nvbase == 0, "N refused viz scene still equals the pre-refusal frame");
     // N5 restore the default state (knob OFF) - hygiene for any future legs.
     CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "N restore default rc");
+    // O. Round 104: the remaining hardcoded depth-state knobs - COMPARISON
+    // BIAS + LIGHT EYE DISTANCE. Runs LAST (R101/R102/R103 neutrality
+    // convention): every assert above stays byte-identical. Both knobs
+    // initialize to the round-100 constants (bias 0.002 / eye 24) and nothing
+    // above calls the setters, so the standing baseline holds by construction;
+    // this section proves the knobs are LOAD-BEARING (behavior changes under
+    // non-default values) and that restoring the defaults is byte-identical.
+    //   O1 bias behavior on the MAIN binary pipeline (J scene):
+    //      O1a fresh shadow render + default-bias frame A (baseline);
+    //      O1b LARGE bias 0.05: the self-pixel witness stays lit (self-
+    //          comparison headroom GROWS), the deep extremes keep their exact
+    //          bytes, and the full-frame diff is COUNTED and printed (honest
+    //          reporting: silhouette-edge texels whose stored depth sits within
+    //          the bias delta of the receiver reference MAY flip shadowed->lit;
+    //          deep shadows cannot - the J scene's occluder-receiver separation
+    //          ~0.13 exceeds the 0.05 reference shift);
+    //      O1c bias 0.0 (unbiased): MEASURED self-comparison behavior - the
+    //          occluder-footprint acne count is computed self-calibratingly
+    //          (footprint = the baseline frame's own red-tile pixels) and the
+    //          observed value drives the assertion (see the measured-value
+    //          note in the script header);
+    //      O1d default restore: frame byte-identical to A (neutrality witness).
+    //   O2 bias refusals -> rc 1 + behavioral no-mutation (the post-refusal
+    //      redraw is byte-identical to the restored-default frame).
+    //   O3 eye distance: closed-form oracle at d=30 on the J scene (texel
+    //      positions are eye-INDEPENDENT - the s/u basis is orthogonal to L -
+    //      only depths move), invalidation witness (all-lit clear), then the
+    //      CLIP signature at d=9 on a dedicated scene (a near-camera quad at
+    //      z=+2 clips while the occluder records - the Z-signature like R101's
+    //      volume leg), refusals with an ELEMENT-WISE two-snapshot no-mutation
+    //      proof, restore.
+    //   O4 viz-lane bias plumbing: the binary viz self-probe stays 255 under a
+    //      large bias (the viz shader reads the BiasU uniform per call).
+    const float OL[3] = { 0.25f / sqrtf(1.125f), 0.25f / sqrtf(1.125f), 1.0f / sqrtf(1.125f) };
+    // O1a baseline -------------------------------------------------------------------------
+    CHECK(nh3d_shadow_render_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, 1) == 0, "O shadow render rc");
+    CHECK(nh3d_draw_mesh_list_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, vp, light, 1.0f, 1) == 0, "O bin draw A rc");
+    CHECK(nh_composite() == 0, "O composite A rc");
+    static uint8_t oba[W * H * 4];
+    CHECK(nh_copy_pixels(oba, (size_t)n) == 0, "O copy A rc");
+    #define OPXC(buf, x, y, c) ((buf)[(((size_t)(y) * W + (size_t)(x)) * 4) + (size_t)(c)])
+    uint8_t ojsA = OPXC(oba, 34, 38, 0), ojlA = OPXC(oba, 50, 18, 0);
+    uint8_t oorA = OPXC(oba, 50, 32, 2), oobA = OPXC(oba, 50, 32, 0);
+    CHECK(ojsA == 0, "O baseline shadowed receiver black");
+    CHECK(ojlA == 255, "O baseline lit receiver blue tile");
+    CHECK(oorA > 150 && (int)oorA - (int)oobA > 100, "O baseline self-pixel lit (default bias)");
+    // O1b LARGE bias 0.05 ------------------------------------------------------------------
+    CHECK(nh3d_shadow_set_bias_3d(0.05f) == 0, "O set bias 0.05 rc");
+    CHECK(nh3d_draw_mesh_list_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, vp, light, 1.0f, 1) == 0, "O bin draw B rc");
+    CHECK(nh_composite() == 0, "O composite B rc");
+    static uint8_t obb[W * H * 4];
+    CHECK(nh_copy_pixels(obb, (size_t)n) == 0, "O copy B rc");
+    uint8_t oorB = OPXC(obb, 50, 32, 2), oobB = OPXC(obb, 50, 32, 0);
+    // The self-pixel witness STAYS lit under the large bias (headroom grows:
+    // cref = rz - 0.05 sits further below the surface's own recorded depth).
+    CHECK(oorB > 150 && (int)oorB - (int)oobB > 100, "O large-bias self-pixel still lit (headroom grows)");
+    // Deep extremes keep their exact bytes (separation ~0.13 > 0.05 shift).
+    CHECK(OPXC(obb, 34, 38, 0) == 0 && OPXC(obb, 34, 38, 1) == 0 && OPXC(obb, 34, 38, 2) == 0,
+          "O large-bias deep-shadow pixel still black");
+    CHECK(OPXC(obb, 50, 18, 0) == 255, "O large-bias deep-lit pixel still blue tile");
+    // HONEST REPORTING: the full-frame diff counts the silhouette-edge texels
+    // whose stored depth sits within the bias delta of the reference (they may
+    // flip shadowed->lit); printed, never asserted away.
+    int obdiff = 0;
+    for (size_t k = 0; k < (size_t)W * H * 4; k++) { if (oba[k] != obb[k]) obdiff++; }
+    printf("[hdcheck] O bias 0.05 framediff=%d self=(%u,%u) deepsh=(%u) deeplit=(%u)\n",
+           obdiff, (unsigned)oorB, (unsigned)oobB, (unsigned)OPXC(obb, 34, 38, 0), (unsigned)OPXC(obb, 50, 18, 0));
+    // O1c bias 0.0 (unbiased) - MEASURED self-comparison behavior -------------------------
+    CHECK(nh3d_shadow_set_bias_3d(0.0f) == 0, "O set bias 0 rc");
+    CHECK(nh3d_draw_mesh_list_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, vp, light, 1.0f, 1) == 0, "O bin draw C rc");
+    CHECK(nh_composite() == 0, "O composite C rc");
+    static uint8_t obc[W * H * 4];
+    CHECK(nh_copy_pixels(obc, (size_t)n) == 0, "O copy C rc");
+    // Self-calibrating acne counter: the occluder's screen footprint is the
+    // BASELINE frame's own red-tile pixels (no hardcoded region); within that
+    // footprint, count pixels the unbiased frame darkened to black (factor 0 =
+    // the surface comparing against its own recorded depth and losing - THE
+    // acne signature). At the default bias the footprint has zero such pixels
+    // (the O1a witness); at bias 0 the measurement decides.
+    int ofp = 0, oacne = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            uint8_t br = OPXC(oba, x, y, 2), bb = OPXC(oba, x, y, 0);
+            if (br > 150 && (int)br - (int)bb > 100) {   // baseline: occluder visible
+                ofp++;
+                if (OPXC(obc, x, y, 0) == 0 && OPXC(obc, x, y, 1) == 0 && OPXC(obc, x, y, 2) == 0) oacne++;
+            }
+        }
+    }
+    printf("[hdcheck] O bias 0 acne: footprint=%d darkened=%d selfpixel=(%u,%u)\n",
+           ofp, oacne, (unsigned)OPXC(obc, 50, 32, 2), (unsigned)OPXC(obc, 50, 32, 0));
+    CHECK(ofp > 0, "O occluder footprint non-empty (baseline self-calibration)");
+    // Assertion per the MEASURED behavior (script header records the first-green
+    // value): the unbiased comparison must measurably change the self-comparison
+    // outcome SOMEWHERE on this scene - either acne appears inside the footprint
+    // (darkened > 0) or the single self-pixel flips shadowed. If NEITHER fires
+    // on real hardware the honest fallback is documented in the header instead
+    // of forcing a weak assertion.
+    CHECK(oacne > 0 || (OPXC(obc, 50, 32, 2) <= 150), "O bias 0 measurably changes self-comparison (acne observable)");
+    // O1d default restore -------------------------------------------------------------------
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "O restore bias rc");
+    CHECK(nh3d_draw_mesh_list_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, vp, light, 1.0f, 1) == 0, "O bin draw D rc");
+    CHECK(nh_composite() == 0, "O composite D rc");
+    static uint8_t obd[W * H * 4];
+    CHECK(nh_copy_pixels(obd, (size_t)n) == 0, "O copy D rc");
+    int oddiff = 0;
+    for (size_t k = 0; k < (size_t)W * H * 4; k++) { if (oba[k] != obd[k]) oddiff++; }
+    CHECK(oddiff == 0, "O default-bias restore byte-identical to baseline (neutrality witness)");
+    // O2 bias refusals ----------------------------------------------------------------------
+    CHECK(nh3d_shadow_set_bias_3d(-0.001f) == 1, "O set bias negative refused");
+    CHECK(nh3d_shadow_set_bias_3d(0.11f) == 1, "O set bias >0.1 refused");
+    CHECK(nh3d_shadow_set_bias_3d(NAN) == 1, "O set bias NaN refused");
+    CHECK(nh3d_shadow_set_bias_3d(INFINITY) == 1, "O set bias inf refused");
+    // Behavioral no-mutation: a refusal leaves the effective bias unchanged -
+    // the next draw is byte-identical to the restored-default frame (had a
+    // refusal mutated the bias, the frame would differ).
+    CHECK(nh3d_draw_mesh_list_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, vp, light, 1.0f, 1) == 0, "O nomut draw rc");
+    CHECK(nh_composite() == 0, "O nomut composite rc");
+    static uint8_t obe[W * H * 4];
+    CHECK(nh_copy_pixels(obe, (size_t)n) == 0, "O nomut copy rc");
+    int omdiff = 0;
+    for (size_t k = 0; k < (size_t)W * H * 4; k++) { if (obd[k] != obe[k]) omdiff++; }
+    CHECK(omdiff == 0, "O refused biases left effective state unchanged");
+    // O3 eye distance -----------------------------------------------------------------------
+    // O3a oracle at d=30 on the J scene: the setter invalidates (all-lit), the
+    // re-render records the NEW oracle depths at the SAME texels (eye-distance
+    // independence of the s/u basis).
+    CHECK(nh3d_shadow_set_eye_dist_3d(30.0f) == 0, "O set eye dist 30 rc");
+    int one1 = nh3d_shadow_readback_3d(kdr, (uint64_t)(512 * 512));
+    CHECK(one1 == 512 * 512, "O post-set readback count");
+    int onon = 0;
+    for (int k = 0; k < 512 * 512; k++) { if (kdr[k] != 1.0f) onon++; }
+    CHECK(onon == 0, "O eye change cleared the map to all-lit (invalidation policy)");
+    CHECK(nh3d_shadow_render_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, 1) == 0, "O d30 render rc");
+    int one2 = nh3d_shadow_readback_3d(kdr, (uint64_t)(512 * 512));
+    CHECK(one2 == 512 * 512, "O d30 readback count");
+    int ot_occ = sh_texel_v(OL, 1.0f, 0.0f, -3.0f, 8.0f);        // occluder center (eye-independent)
+    int ot_shc = sh_texel_v(OL, 0.25f, -0.75f, -6.0f, 8.0f);     // shadow center (same light ray)
+    float oe_occ30 = sh_expected_depth_d(OL, 1.0f, 0.0f, -3.0f, 30.0f, 8.0f, 40.0f);  // ~0.768523
+    float oe_recv30 = sh_expected_depth_d(OL, 0.25f, -0.75f, -6.0f, 30.0f, 8.0f, 40.0f); // ~0.867960
+    printf("[hdcheck] O d30 occ=%.9f want=%.9f recv_own=%.9f want=%.9f (texels %d/%d)\n",
+           (double)kdr[ot_occ], (double)oe_occ30, (double)kdr[ot_shc], (double)oe_recv30, ot_occ, ot_shc);
+    CHECK(fabsf(kdr[ot_occ] - oe_occ30) <= 0.002f, "O d30 occluder depth matches eye-parameterized oracle");
+    CHECK(ot_shc == ot_occ, "O shadow-center texel equals occluder texel (eye-distance independent)");
+    CHECK(kdr[ot_shc] < oe_recv30, "O d30 shadow-center depth below receiver depth (oracle)");
+    // O3b CLIP signature at d=9: dedicated scene - a near-camera quad at z=+2
+    // (view distance 9 - dot(P,L) ~ 7.11 < near 8 -> CLIPS) beside the standard
+    // occluder at (0,0,-2) (view distance ~10.89 -> RECORDS). Same technique as
+    // R101's volume leg: the clipped geometry's center texel reads cleared 1.0
+    // exactly while the in-range geometry records its oracle depth.
+    static float overts[2 * 4 * 8];
+    static uint16_t ovidx[2 * 6];
+    add_quad(overts, ovidx, 0, 0, 2.0f, 0.5f, 0);             // mesh 0: near-camera quad (z=+2)
+    add_quad(overts + 32, ovidx + 6, 0, 0, -2.0f, 0.5f, 1);   // mesh 1: occluder (z=-2)
+    const uint64_t ovoff[2] = { 0, 4 }, ovn[2] = { 4, 4 };
+    const uint64_t oioff[2] = { 0, 6 }, oin[2] = { 6, 6 };
+    // Baseline at the DEFAULT eye distance: BOTH record (the near-camera quad
+    // is in-volume at d=24: view distance ~22.11).
+    CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "O set eye dist 24 rc");
+    CHECK(nh3d_shadow_render_3d(overts, 16, ovidx, 12, ovoff, ovn, oioff, oin, 2, 1) == 0, "O d24 scene render rc");
+    int one3 = nh3d_shadow_readback_3d(kdr, (uint64_t)(512 * 512));
+    CHECK(one3 == 512 * 512, "O d24 readback count");
+    int ot_near = sh_texel_v(OL, 0.0f, 0.0f, 2.0f, 8.0f);
+    int ot_occ2 = sh_texel_v(OL, 0.0f, 0.0f, -2.0f, 8.0f);
+    float oe_near24 = sh_expected_depth_d(OL, 0.0f, 0.0f, 2.0f, 24.0f, 8.0f, 40.0f);  // ~0.441074
+    printf("[hdcheck] O d24 near=%.9f want=%.9f (texel %d)\n",
+           (double)kdr[ot_near], (double)oe_near24, ot_near);
+    CHECK(fabsf(kdr[ot_near] - oe_near24) <= 0.002f, "O d24 near-camera quad records (baseline coverage)");
+    // Now shrink the eye to d=9 (accepted: strictly between near 8 and far 40):
+    // the near-camera quad falls BEHIND the near plane and clips.
+    CHECK(nh3d_shadow_set_eye_dist_3d(9.0f) == 0, "O set eye dist 9 rc");
+    int one4 = nh3d_shadow_readback_3d(kdr, (uint64_t)(512 * 512));
+    CHECK(one4 == 512 * 512, "O d9 pre-render readback count");
+    int onon2 = 0;
+    for (int k = 0; k < 512 * 512; k++) { if (kdr[k] != 1.0f) onon2++; }
+    CHECK(onon2 == 0, "O d9 eye change cleared the map to all-lit (invalidation policy)");
+    CHECK(nh3d_shadow_render_3d(overts, 16, ovidx, 12, ovoff, ovn, oioff, oin, 2, 1) == 0, "O d9 scene render rc");
+    int one5 = nh3d_shadow_readback_3d(kdr, (uint64_t)(512 * 512));
+    CHECK(one5 == 512 * 512, "O d9 readback count");
+    float oe_occ9 = sh_expected_depth_d(OL, 0.0f, 0.0f, -2.0f, 9.0f, 8.0f, 40.0f);   // ~0.090176
+    printf("[hdcheck] O d9 near_texel=%.9f (want 1.0 clip) occ=%.9f want=%.9f\n",
+           (double)kdr[ot_near], (double)kdr[ot_occ2], (double)oe_occ9);
+    // CLIP SIGNATURE: the near-camera quad's center texel reads the cleared 1.0
+    // exactly (no fragment ever rasterized there - view distance ~7.11 < near 8).
+    CHECK(kdr[ot_near] == 1.0f, "O d9 near-camera quad clips (center texel cleared 1.0)");
+    // In-range geometry still records under the moved eye (the clip is
+    // eye-distance-specific, not a broken scene).
+    CHECK(fabsf(kdr[ot_occ2] - oe_occ9) <= 0.002f, "O d9 occluder records (eye-parameterized oracle match)");
+    // O3c refusals: element-wise two-snapshot no-mutation proof (the K-section
+    // technique - refusals touch no state and no GPU work, not even the clear).
+    static float odr2[512 * 512];
+    int one6 = nh3d_shadow_readback_3d(kdr, (uint64_t)(512 * 512));
+    CHECK(one6 == 512 * 512, "O refusal snapshot-1 count");
+    CHECK(nh3d_shadow_set_eye_dist_3d(0.0f) == 1, "O set eye dist 0 refused");
+    CHECK(nh3d_shadow_set_eye_dist_3d(-5.0f) == 1, "O set eye dist negative refused");
+    CHECK(nh3d_shadow_set_eye_dist_3d(8.0f) == 1, "O set eye dist ==near refused");
+    CHECK(nh3d_shadow_set_eye_dist_3d(40.0f) == 1, "O set eye dist ==far refused");
+    CHECK(nh3d_shadow_set_eye_dist_3d(50.0f) == 1, "O set eye dist >far refused");
+    CHECK(nh3d_shadow_set_eye_dist_3d(NAN) == 1, "O set eye dist NaN refused");
+    CHECK(nh3d_shadow_set_eye_dist_3d(INFINITY) == 1, "O set eye dist inf refused");
+    int one7 = nh3d_shadow_readback_3d(odr2, (uint64_t)(512 * 512));
+    CHECK(one7 == 512 * 512, "O refusal snapshot-2 count");
+    int oediff = 0;
+    for (int k = 0; k < 512 * 512; k++) { if (kdr[k] != odr2[k]) oediff++; }
+    CHECK(oediff == 0, "O refusals left the shadow map byte-identical (no mutation, no clear)");
+    // O3d restore the default eye distance (hygiene: module state ends at the
+    // round-100 defaults).
+    CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "O restore eye dist rc");
+    // O4 viz-lane bias plumbing: the binary viz self-probe (occluder center)
+    // reads 255 under the DEFAULT bias (the R100 Phase-B witness shape) AND
+    // under a large bias (headroom grows - the viz shader reads the BiasU
+    // uniform per call, proving the knob reaches the viz lane too).
+    CHECK(nh3d_shadow_render_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, 1) == 0, "O viz shadow render rc");
+    float oself[3] = { 1.0f, 0.0f, -3.0f };
+    int oox, ooy;
+    CHECK(screen_pixel(vp, oself[0], oself[1], oself[2], &oox, &ooy) == 1, "O self-probe on screen");
+    CHECK(nh3d_shadow_viz_3d(oself, 1, vp) == 0, "O viz default-bias rc");
+    CHECK(nh_composite() == 0, "O viz composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "O viz copy rc");
+    printf("[hdcheck] O viz self-probe default-bias byte=%u\n", (unsigned)PXC(oox, ooy, 2));
+    CHECK(PXC(oox, ooy, 2) == 255 && PXC(oox, ooy, 1) == 255 && PXC(oox, ooy, 0) == 255,
+          "O viz self-probe 255 under default bias (bias witness)");
+    CHECK(nh3d_shadow_set_bias_3d(0.05f) == 0, "O set bias 0.05 (viz) rc");
+    CHECK(nh3d_shadow_viz_3d(oself, 1, vp) == 0, "O viz large-bias rc");
+    CHECK(nh_composite() == 0, "O viz large-bias composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "O viz large-bias copy rc");
+    printf("[hdcheck] O viz self-probe bias-0.05 byte=%u\n", (unsigned)PXC(oox, ooy, 2));
+    CHECK(PXC(oox, ooy, 2) == 255, "O viz self-probe still 255 under large bias");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "O restore bias (viz) rc");
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
@@ -2827,6 +3147,107 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
     }
     if nrdiff != 0u64 {
         dbg("hdcheck: pcf knob-off restore not byte-identical (nrdiff=${nrdiff})")
+        return 1u8
+    }
+    // ROUND-104 EXTENSION: bias + eye-distance state knobs through the hd_
+    // wrappers. Runs LAST (neutrality by construction - every assert above
+    // stays byte-identical; both knobs default to the round-100 constants and
+    // nothing above calls these entries). Local gates refuse closed BEFORE
+    // FFI; the AUTHORITATIVE numeric validation lives C-side (rc 1 -> false).
+    // (1) Bias local-gate refusals (negative / above the 0.1 domain cap).
+    if niubee.host.hd_shadow_set_bias(-0.5f32) {
+        dbg("hdcheck: bias negative not refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_set_bias(0.5f32) {
+        dbg("hdcheck: bias >0.1 not refused")
+        return 1u8
+    }
+    // (2) Bias acceptance + the NO-invalidation witness: a fresh shadow render,
+    // snapshot, set bias 0.05, read back again - the map must be ELEMENT-WISE
+    // EQUAL (bias changes how the map is CONSUMED, not its contents; contrast
+    // the light/volume setters' clear-to-all-lit policy - the R103 PCF-knob
+    // rationale carried over).
+    if !niubee.host.hd_shadow_render(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, 1) {
+        dbg("hdcheck: r104 shadow render refused")
+        return 1u8
+    }
+    let sdrA = Vec.filled<f32>(sres, 0.0f32)
+    let snA = niubee.host.hd_shadow_readback(mut sdrA, sres)
+    if snA != sres.to_i32() {
+        dbg("hdcheck: r104 snapshot count broken snA=${snA}")
+        return 1u8
+    }
+    if !niubee.host.hd_shadow_set_bias(0.05f32) {
+        dbg("hdcheck: bias 0.05 refused")
+        return 1u8
+    }
+    let sdrB = Vec.filled<f32>(sres, 0.0f32)
+    let snB = niubee.host.hd_shadow_readback(mut sdrB, sres)
+    if snB != sres.to_i32() {
+        dbg("hdcheck: r104 post-set count broken snB=${snB}")
+        return 1u8
+    }
+    let bii = 0u64
+    let bdiff = 0u64
+    while bii < sres {
+        if sdrA[bii] != sdrB[bii] { bdiff = bdiff + 1u64 }
+        bii = bii + 1u64
+    }
+    if bdiff != 0u64 {
+        dbg("hdcheck: bias set invalidated the map (bdiff=${bdiff})")
+        return 1u8
+    }
+    // Restore the default bias (hygiene: module state ends at the defaults).
+    if !niubee.host.hd_shadow_set_bias(niubee.host.HD_SHADOW_BIAS_DEF) {
+        dbg("hdcheck: bias restore refused")
+        return 1u8
+    }
+    // (3) Eye-distance local-gate refusals (non-positive dist refuses WITHOUT
+    // an FFI crossing).
+    if niubee.host.hd_shadow_set_eye_dist(0.0f32) {
+        dbg("hdcheck: eye dist 0 not refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_set_eye_dist(-5.0f32) {
+        dbg("hdcheck: eye dist negative not refused")
+        return 1u8
+    }
+    // (4) The joint-validity cross-check lives C-side: dist == near (8) passes
+    // the local gate (> 0) but the C entry refuses it (the eye must sit
+    // strictly between the configured planes) -> rc 1 -> false here.
+    if niubee.host.hd_shadow_set_eye_dist(8.0f32) {
+        dbg("hdcheck: eye dist ==near not refused C-side")
+        return 1u8
+    }
+    // (5) Acceptance + invalidation witness: d=30 succeeds and CLEARS the live
+    // map to all-lit (moving the eye changes the projection - same policy as
+    // the light/volume setters).
+    if !niubee.host.hd_shadow_set_eye_dist(30.0f32) {
+        dbg("hdcheck: eye dist 30 refused")
+        return 1u8
+    }
+    let sdrC = Vec.filled<f32>(sres, 0.0f32)
+    let snC = niubee.host.hd_shadow_readback(mut sdrC, sres)
+    if snC != sres.to_i32() {
+        dbg("hdcheck: r104 post-eye count broken snC=${snC}")
+        return 1u8
+    }
+    let eii = 0u64
+    let enon = 0u64
+    while eii < sres {
+        if sdrC[eii] != 1.0f32 { enon = enon + 1u64 }
+        eii = eii + 1u64
+    }
+    if enon != 0u64 {
+        dbg("hdcheck: eye change did not clear the map (enon=${enon})")
+        return 1u8
+    }
+    dbg("[hdcheck-blood] r104 bias no-invalidation + eye invalidation witnesses green")
+    // Restore the default eye distance (hygiene: module state ends at the
+    // round-100 defaults for any future legs).
+    if !niubee.host.hd_shadow_set_eye_dist(niubee.host.HD_SHADOW_EYE_DIST_DEF) {
+        dbg("hdcheck: eye dist restore refused")
         return 1u8
     }
     dbg("[hdcheck-blood] checks green caps red=${red_n} blue=${blue_n}")

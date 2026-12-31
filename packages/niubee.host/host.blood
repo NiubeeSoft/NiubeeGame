@@ -295,6 +295,39 @@ extern service NiubeeDepth3d {
     /// on success, 1 on refusal or lazy-resource failure.
     fn nh3d_shadow_viz_pcf_3d(@ptr probes: [f32], nprobes: u64,
                               @ptr view_proj: [f32], radius: f32) -> i32 = "nh3d_shadow_viz_pcf_3d"
+    /// Round 104 shadow state knob: the SHADOW COMPARISON BIAS (module state;
+    /// DEFAULT 0.002 = the round-100 baked constant, byte-identical for
+    /// consumers that never call this). Every textureSampleCompare reference in
+    /// all four shadow-consuming shaders (binary main pipeline, PCF main
+    /// variant, binary viz, viz-PCF) subtracts it - cref = rz - bias - read
+    /// from the shared BiasU uniform per draw/call. `bias`: NDC-z units, finite,
+    /// within [0, 0.1] (out-of-domain / non-finite refused closed C-side, NOT
+    /// clamped - the upper bound keeps the reference shift below typical
+    /// occluder-receiver depth separations so real shadows stay shadowed). NO
+    /// invalidation clear happens here (the bias changes how the shadow map is
+    /// CONSUMED, not its contents - the R103 PCF-knob rationale). FAIL-CLOSED:
+    /// NULL host / non-finite / out-of-domain bias -> rc 1 with NO state
+    /// mutation and NO GPU work. REQUIRES cap bit3; prefer the hd_shadow_set_bias
+    /// wrapper (validates the bit + domain first). Returns 0 on success, 1 on
+    /// refusal. Single-threaded-main assumption matches the lane.
+    fn nh3d_shadow_set_bias_3d(bias: f32) -> i32 = "nh3d_shadow_set_bias_3d"
+    /// Round 104 shadow state knob: the SHADOW LIGHT EYE DISTANCE (module
+    /// state; DEFAULT 24 = the round-100 fixed constant, byte-identical). The
+    /// eye sits at L * dist looking at the origin; the C-side view-proj builder
+    /// reads this state (one source of truth for every consumer of the matrix).
+    /// `dist`: world units along L, finite, > 0, AND strictly between the
+    /// CURRENT configured ortho near/far planes (the origin-survives-clip
+    /// check; full scene coverage additionally requires dist - r_scene >=
+    /// z_near and dist + r_scene <= z_far - the caller's contract documented on
+    /// nh3d_shadow_set_eye_dist_3d's C header). A successful set CLEARS the
+    /// shadow target to all-lit when the resources are live (same invalidation
+    /// policy as the light/volume setters - moving the eye changes the
+    /// projection). FAIL-CLOSED: NULL host / non-finite / dist <= 0 / dist <=
+    /// z_near / dist >= z_far -> rc 1 with NO state mutation and NO GPU work.
+    /// REQUIRES cap bit3; prefer the hd_shadow_set_eye_dist wrapper. Returns 0
+    /// on success, 1 on refusal or post-update clear failure. Single-threaded-
+    /// main assumption matches the lane.
+    fn nh3d_shadow_set_eye_dist_3d(dist: f32) -> i32 = "nh3d_shadow_set_eye_dist_3d"
 }
 
 extern service NiubeePad {
