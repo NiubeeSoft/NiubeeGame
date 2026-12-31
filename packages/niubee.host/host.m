@@ -1802,6 +1802,74 @@ int nh3d_compute_transform_3d(const float *in, uint64_t n, float *out) {
     return nh3d_compute_transform(&h, in, n, out);
 }
 
+// ---- Arc C compute+render interop (deepening part 2) ----------------------------
+// Same g_ctx fill shape as the R96-R126 wrappers above (FIELD-NAME NOTE, the
+// round-102 lesson: this mac context carries ow/oh (int) - verified against
+// THIS file's NHCtx struct; the Windows context uses client_w/client_h and
+// its copy reflects that). ADDITIVE ONLY - no existing symbol changes. The
+// sign-off contracts live in render3d_common.h's interop section (the Phase-0
+// probe record + conventions table + failure contract). NOTE: the bridge CORE
+// (nh3d_compute_to_texture) requires ONLY device+queue - it is independent of
+// the render-lane resources like the R126 compute lane; these wrappers still
+// fill the full context (house pattern) so the lane rides the same init path
+// as every other lane.
+
+/// Arc C interop: run the FIXED transform kernel (the R126 lane, reused
+/// verbatim) over n input f32 samples and bridge the results into the
+/// module-owned modulation texture via CopyBufferToTexture (the raw f32 LE
+/// bytes become the texture's BGRA bytes). ONE submit carries the dispatch +
+/// copy (fire-and-forget GPU->GPU; queue ordering makes the texture visible to
+/// every LATER submit - no readback). N calls per frame = N dispatches (the
+/// later call's content wins). `in`/`n`: the input samples (n in [1,
+/// NH3D_COMPUTE_MAX_ELEMS = 65536]; texels >= n are NEVER written). FAIL-CLOSED
+/// (documented rc form: 0 = success, 1 = refusal/failure): unready host, NULL
+/// input, n == 0, n > cap, or a latched/failed creation (the R126 compute lane
+/// OR the interop texture). Creates the modulation texture LAZILY on the first
+/// call (counter-gated; see render3d_common.h). REQUIRES an initialized host
+/// (device + queue) ONLY - render-independent (no cap bit). Returns 0 on
+/// success, 1 on refusal.
+int nh3d_compute_to_texture_3d(const float *in, uint64_t n) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_to_texture(&h, in, n);
+}
+
+/// Arc C interop: render the modulation texture as a full-screen image into
+/// the scene target (the witnessed consumer of the interop path: a pixel
+/// readback of the scene target witnesses the compute output byte-for-byte).
+/// clear_first: 1 clears the scene attachment to the standing clear value AND
+/// the light target to black opaque (the fs_comp pure-passthrough precondition);
+/// 0 loads them. FAIL-CLOSED (rc form: 0 = success, 1 = refusal/failure):
+/// unready host, clear_first outside {0,1}, or the interop lane NOT LIVE
+/// (called BEFORE any successful nh3d_compute_to_texture_3d - the U2-precedent
+/// fail-closed form: the draw refuses before creating anything, never sampling
+/// undefined content). The view-lane resources are created LAZILY on the first
+/// live call (counter-gated). REQUIRES the standard draw-prerequisite class
+/// (cap bit0); returns 0 on success, 1 on refusal.
+int nh3d_compute_view_render_3d(int clear_first) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_view_render(&h, clear_first);
+}
+
 // ---- Shadow comparison-bias / eye-distance state knobs (round 104) ---------
 // Same g_ctx fill shape as the R96-R103 wrappers above (FIELD-NAME NOTE, the
 // round-102 lesson: this host's context carries the offscreen/window size as

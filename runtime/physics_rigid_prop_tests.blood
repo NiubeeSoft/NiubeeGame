@@ -2285,3 +2285,252 @@ test "rigid prop: seeded rotating platforms carry riders tangentially within ban
     assert rpt_kin_rotate_run(95005u64)
     assert rpt_kin_rotate_run(96006u64)
 }
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B11 PROPERTY WITNESSES: FEATURE-ATTACHED MANIFOLDS.
+// ADDITIVE ONLY. Three seeded scenario classes pin the feature lane's
+// contract over the scenario space: frame-independence (globally rotated
+// twins build IDENTICAL feature lanes - the ids encode body-local geometry,
+// not world-frame quantities), sub-slop spawn-jitter stability (ground-contact
+// feature identities survive jittered spawns), and post-removal lane validity
+// (active slots distinct/in-range, sentinels beyond, no stale references).
+// ============================================================================
+
+/// Worst box penetration vs the ground, test-side (the fixed suite's oracle
+/// shape, kept local so this suite stays self-contained).
+fn rpt_box_ground_pen(w: RigidWorld) -> f32 {
+    let worst = 0.0f32
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        if b.shape == RB_SHAPE_BOX {
+            let vi = 0u64
+            while vi < 8u64 {
+                let sx = if (vi & 1u64) == 0u64 { -b.half_extents.x } else { b.half_extents.x }
+                let sy = if (vi & 2u64) == 0u64 { -b.half_extents.y } else { b.half_extents.y }
+                let sz = if (vi & 4u64) == 0u64 { -b.half_extents.z } else { b.half_extents.z }
+                let v = v3_add(b.pos, quat_rotate(b.orient, v3(sx, sy, sz)))
+                let pen = w.ground_y - v.y
+                if pen > worst { worst = pen }
+                vi = vi + 1u64
+            }
+        }
+        i = i + 1u64
+    }
+    return worst
+}
+
+/// One seeded frame-independence scenario: a two-box penetrating pair built
+/// twice - once axis-aligned, once with the WHOLE configuration rotated by a
+/// seeded yaw about Y (gravity and the ground are Y-rotation invariant, and
+/// the pair's relative pose is rigidly preserved). One step each; every cache
+/// record must match its twin's (fid, kind) with an ELEMENT-WISE equal
+/// feature lane. Returns true when all invariants hold.
+fn rpt_feat_frame_run(seed: u64) -> bool {
+    let r = rng_new(seed)
+    let (theta, r1) = rpt_range(r, 0.0f32, 6.2831853f32)
+    let q_rot = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), theta)
+    let dt = 1.0f32 / 60.0f32
+    let g_zero = v3(0.0f32, 0.0f32, 0.0f32)
+    // Base configuration: B at the origin, A above with lateral offsets and
+    // 0.03 of penetration (margins >> f32 rounding: face-selection and clip
+    // decisions stay unambiguous under the rotation).
+    let wa = rigid_world_new()
+    assert rigid_add_box(mut wa, 0u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut wa, 1u64, v3(0.05f32, 0.97f32, 0.03f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    // Rotated twin: every position and orientation goes through the SAME
+    // world-frame rotation (quat_rotate for positions, left-delta for the
+    // orientation - the integrator's convention).
+    let wb = rigid_world_new()
+    assert rigid_add_box(mut wb, 0u64, quat_rotate(q_rot, v3(0.0f32, 0.0f32, 0.0f32)), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut wb, 1u64, quat_rotate(q_rot, v3(0.05f32, 0.97f32, 0.03f32)), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    wb.bodies[0].orient = quat_normalize(quat_mul(q_rot, wb.bodies[0].orient))
+    wb.bodies[1].orient = quat_normalize(quat_mul(q_rot, wb.bodies[1].orient))
+    rigid_step(mut wa, dt, g_zero)
+    rigid_step(mut wb, dt, g_zero)
+    // Non-vacuity: the penetrating pair registered a kind-3 record in both.
+    assert wa.cache.len() >= 1u64
+    assert wb.cache.len() == wa.cache.len()
+    let saw_kind3 = false
+    let ci = 0u64
+    while ci < wa.cache.len() {
+        let ra = wa.cache[ci]
+        let rb = wb.cache[ci]
+        if ra.fid != rb.fid { return false }
+        if ra.kind != rb.kind { return false }
+        if ra.kind == 3u64 { saw_kind3 = true }
+        // Element-wise feature-lane equality (house rule - never folded).
+        let fi = 0u64
+        while fi < 4u64 {
+            if ra.feat[fi] != rb.feat[fi] { return false }
+            fi = fi + 1u64
+        }
+        ci = ci + 1u64
+    }
+    assert saw_kind3
+    return true
+}
+
+test "rigid prop: feature ids are frame-independent - globally rotated twins build identical feature lanes" {
+    assert rpt_feat_frame_run(110001u64)
+    assert rpt_feat_frame_run(110002u64)
+    assert rpt_feat_frame_run(110003u64)
+    assert rpt_feat_frame_run(110004u64)
+    assert rpt_feat_frame_run(110005u64)
+    assert rpt_feat_frame_run(110006u64)
+}
+
+/// One seeded sub-slop jitter scenario: a flat box dropped onto the ground
+/// with x/z spawn jitter strictly inside the slop reserve. The FIRST ground
+/// contact's feature lane must be exactly the bottom-four vertex set
+/// {0, 1, 4, 5} (rb_box_vertex bit order) regardless of the jitter - the
+/// feature tracks the body-local penetrating geometry, not world positions.
+/// The box then settles within the campaign's containment bound.
+fn rpt_feat_jitter_run(seed: u64) -> bool {
+    let r = rng_new(seed)
+    let (jx, r1) = rpt_range(r, -0.005f32, 0.005f32)
+    let (jz, _) = rpt_range(r1, -0.005f32, 0.005f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 1u64, v3(jx, 3.0f32, jz), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let saw_feat = false
+    let settled = 0u64
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, dt, g)
+        let ci = 0u64
+        while ci < w.cache.len() {
+            let rec = w.cache[ci]
+            if rec.kind == 4u64 {
+                // Every ground record carries exactly the bottom-four set.
+                if (rec.feat[0] != 0u32) || (rec.feat[1] != 1u32) || (rec.feat[2] != 4u32) || (rec.feat[3] != 5u32) { return false }
+                saw_feat = true
+            }
+            ci = ci + 1u64
+        }
+        if settled == 0u64 && w.bodies[0].sleeping { settled = t + 1u64 }
+        t = t + 1u64
+    }
+    assert saw_feat
+    assert settled > 0u64
+    assert rpt_box_ground_pen(w) <= RIGID_SLOP + RPT_PEN_RESERVE
+    return true
+}
+
+test "rigid prop: sub-slop spawn jitter preserves ground-contact feature identities" {
+    assert rpt_feat_jitter_run(110101u64)
+    assert rpt_feat_jitter_run(110102u64)
+    assert rpt_feat_jitter_run(110103u64)
+    assert rpt_feat_jitter_run(110104u64)
+    assert rpt_feat_jitter_run(110105u64)
+    assert rpt_feat_jitter_run(110106u64)
+}
+
+/// Feature-lane validity of one cache record: active slots (feat != sentinel)
+/// are pairwise distinct and within the kind's id range; slots beyond the
+/// record's active count carry the sentinel; single-point kinds carry the
+/// trivial tag at slot 0 and nothing else.
+fn rpt_feat_rec_valid(rec: RbCacheRec) -> bool {
+    let seen: [u32; 4] = [RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE]
+    let n_active = 0u64
+    let i = 0u64
+    while i < 4u64 {
+        let f = rec.feat[i]
+        if f != RB_FEAT_NONE {
+            n_active = n_active + 1u64
+            // Kind-range gates (the B11 identity definitions).
+            if rec.kind == 4u64 {
+                if f >= 8u32 { return false }
+            } else {
+                if rec.kind == 7u64 {
+                    if f >= 2u32 { return false }
+                } else {
+                    if rec.kind == 8u64 {
+                        if f > 8u32 { return false }
+                    } else {
+                        if (rec.kind == 3u64) || (rec.kind == 5u64) {
+                            if f >= 2048u32 { return false }
+                        } else {
+                            // Kinds 6/9/10: trivial tag at slot 0 only.
+                            if i != 0u64 { return false }
+                            if f != RB_FEAT_TRIVIAL { return false }
+                        }
+                    }
+                }
+            }
+            // Distinctness among active slots (element-wise scan).
+            let j = 0u64
+            while j < i {
+                if seen[j] == f { return false }
+                j = j + 1u64
+            }
+            seen[i] = f
+        }
+        i = i + 1u64
+    }
+    // A cached contact always has at least one point.
+    return n_active >= 1u64
+}
+
+/// One seeded removal scenario: a box tower stepped, a seeded body removed
+/// mid-world, stepped again; every post-removal cache record must satisfy the
+/// feature-lane validity contract AND reference no removed index (the B9
+/// decode invariant extended to the feature lifecycle).
+fn rpt_feat_removal_run(seed: u64) -> bool {
+    let r = rng_new(seed)
+    let (rm_ix, _) = rng_below(r, 3u64)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < 3u64 {
+        assert rigid_add_box(mut w, i, v3(0.0f32, 0.5f32 + i.to_f32(), 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    let t = 0u64
+    while t < 4u64 {
+        rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    assert rigid_remove_body(mut w, rm_ix)
+    // PURGE BOUNDARY: every surviving record's feature lane must already
+    // satisfy the validity contract. (The stale-REFERENCE decode invariant -
+    // no record references the removed ENTITY - is the fixed suite's precise
+    // pin, including the remap arithmetic; a raw numeric check here would be
+    // wrong by construction because compaction reuses the removed slot's
+    // number for survivors by design.)
+    let ci = 0u64
+    while ci < w.cache.len() {
+        if !rpt_feat_rec_valid(w.cache[ci]) { return false }
+        ci = ci + 1u64
+    }
+    // Then step: REBUILT records must satisfy the same contract - the feature
+    // lane's validity survives the removal/rebuild cycle.
+    let t2 = 0u64
+    while t2 < 6u64 {
+        rigid_step(mut w, dt, g)
+        t2 = t2 + 1u64
+    }
+    let ci2 = 0u64
+    while ci2 < w.cache.len() {
+        if !rpt_feat_rec_valid(w.cache[ci2]) { return false }
+        ci2 = ci2 + 1u64
+    }
+    return true
+}
+
+test "rigid prop: feature lanes stay valid through seeded removal scenarios" {
+    assert rpt_feat_removal_run(110201u64)
+    assert rpt_feat_removal_run(110202u64)
+    assert rpt_feat_removal_run(110203u64)
+    assert rpt_feat_removal_run(110204u64)
+    assert rpt_feat_removal_run(110205u64)
+    assert rpt_feat_removal_run(110206u64)
+}

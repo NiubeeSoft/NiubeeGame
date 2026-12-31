@@ -1986,4 +1986,228 @@ int nh3d_mrt_readback(const Nh3dHost *h, uint8_t *out, uint64_t max_bytes);
 /// assumption matches the lane.
 int nh3d_compute_transform(const Nh3dHost *h, const float *in, uint64_t n, float *out);
 
+// ---- Arc C deepening part 2: compute+render interop ----------------------------
+// The compute arc's gap-list items 1 and 3 opened here ("multiple dispatches/
+// frame" + "compute+render interop (compute output -> render target/texture;
+// now standalone buffer->buffer)"): the R126 compute lane's output CONSUMED by
+// the render lane, witnessed end-to-end. The path: a compute dispatch writes
+// the FIXED transform kernel's f32 results into the R126 output storage buffer;
+// ONE CopyBufferToTexture copies the raw result bytes into a module-owned
+// BGRA8Unorm modulation texture; a dedicated full-screen render pipeline samples
+// that texture into the scene target - so a pixel readback of the scene target
+// witnesses the compute output byte-for-byte. Additive: no existing symbol/
+// signature changes; NEITHER entry creates anything unless first called (the
+// round-103 variant-isolation precedent taken further - neutrality by laziness,
+// like the R126 compute lane itself; there is NO knob and NO precedence
+// interaction: the view render is a DEDICATED entry, not a mesh-lane variant,
+// so the MRT > USER > PBR > cascade > PCF > binary chain is UNTOUCHED).
+//
+// PHASE-0 PROBE RECORD (wgpu-native v29.0.1, macOS arm64 / real Metal; the
+// throwaway probe preceded ALL shipping code - the house probe-first discipline;
+// each error mode its own process because Path-B aborts kill the process):
+//   - STORAGE-TEXTURE VERDICT (the architecture driver): DIRECT storage-texture
+//     writes from compute are NOT SUPPORTED by this naga v29 build. All three
+//     WGSL declaration forms failed at CreateShaderModule (each fires the device
+//     callback synchronously, counter+1, NON-NULL handle - the R117/R126
+//     finding re-confirmed for this class):
+//       * var<storage, read_write> t: texture_storage_2d<rgba8unorm, write>
+//         -> parses, then VALIDATION fails ("Global variable 'stex' is invalid
+//         ... TypeFlags(CREATION_RESOLVED | ARGUMENT) do not meet the required
+//         TypeFlags(DATA | HOST_SHAREABLE | ...)");
+//       * var<storage, texture_store<rgba8unorm, write, unknown>> t: ...
+//         -> PARSE error ("unexpected template ... expected identifier" - the
+//         texture_store address-space qualifier is not implemented);
+//       * var<storage, texture_store<rgba8unorm, write>> t: ... -> same parse
+//         error.
+//     The practical interop path is therefore compute-buffer ->
+//     CopyBufferToTexture -> texture upload (the fallback the arc brief
+//     anticipated), and THAT path is fully supported - see below.
+//   - INTEROP PATH VERDICT (the shipped architecture, all GREEN, counter clean
+//     across every window): a compute pass writes a Storage|CopySrc buffer;
+//     CopyBufferToTexture copies its raw bytes into a BGRA8Unorm texture
+//     (COPY_DST|TEXTURE_BINDING) - a PURE BYTE COPY (the texture-content
+//     readback matched the source f32 bits element-wise EXACT, 4096/4096);
+//     a render pass samples the texture through a nearest sampler. BOTH orderings
+//     work: (a) SAME-ENCODER - compute pass -> copy -> render pass in ONE
+//     command encoder (wgpu inserts the barriers automatically): the rendered
+//     frame matched the CPU oracle EXACT on every pixel (4096/4096, maxdiff 0);
+//     (b) CROSS-SUBMIT - submit1 = compute + copy, submit2 = render sampling:
+//     queue ordering provides the dependency, again 4096/4096 EXACT. The
+//     production entries use (b)-style ordering (one submit per entry call).
+//   - MULTIPLE DISPATCHES PER FRAME (gap item 1 feasibility): TWO dispatches in
+//     ONE compute pass (two bind groups, different output buffers + count
+//     uniforms) BOTH execute - the first dispatch's output buffer was verified
+//     element-wise (0/32 mismatches) AND the second's reached the rendered frame
+//     (4096/4096 exact). Counter clean. The production entries realize the
+//     capability at ENTRY level: N calls of nh3d_compute_to_texture per frame =
+//     N dispatches (each a self-contained submit; the later call's texture
+//     content wins via queue ordering - pinned by the X5 witness).
+//   - UNORM ROUND-TRIP EXACTNESS (the oracle strategy enabler): byte -> sample
+//     (normalize to [0,1]) -> fragment passthrough -> store (denormalize to
+//     BGRA8Unorm) is EXACT on this stack for the probed values (maxdiff 0 over
+//     4096 pixels x 4 channels), so the pixel oracle compares against the
+//     compute output's raw f32 bits with NO tolerance. The fragment FORCES
+//     alpha to 1.0 (output vec4f(tex.rgb, 1.0)), so the stored A byte is 255
+//     regardless of the texture's A channel - documented convention.
+//   - ORIENTATION CONVENTION (discovered by the probe): NDC y runs UP while
+//     texture v and the row-major readback buffer run TOP-DOWN. The production
+//     vertex stage flips v (uv = vec2f(0.5+0.5*p.x, 0.5-0.5*p.y)) so screen
+//     pixel (px,py) (py from the TOP) maps DIRECTLY row-major to the texture /
+//     compute-buffer layout: texel = (floor((px+0.5)*TW/W), floor((py+0.5)*TH/H))
+//     and i = ty*TW+tx with ty counted from the top, matching out[i]'s buffer
+//     order.
+//   - ERROR BEHAVIOR MATRIX (interop-specific classes; device callback
+//     installed; EVERY class PATH-A CAPTURABLE at its FIRST detection point -
+//     callback fires synchronously, monotonic counter increments, the failed
+//     handle comes back NON-NULL - the R117/R126 finding re-confirmed):
+//       * texture missing TEXTURE_BINDING bound into a RENDER bind group
+//         -> CreateBindGroup, counter+1, non-NULL;
+//       * CopyBufferToTexture into a texture missing COPY_DST
+//         -> CommandEncoderFinish (the copy CALL itself stays clean: delta 0
+//         at the call, +1 at Finish), non-NULL cmd;
+//       * CopyBufferToTexture with a non-multiple-of-256 bytesPerRow
+//         -> CommandEncoderFinish, counter+1, non-NULL;
+//       * CopyBufferToTexture whose SOURCE buffer lacks COPY_SRC
+//         -> CommandEncoderFinish, counter+1, non-NULL;
+//       * USING a caught-failed handle at wgpuQueueSubmit is PATH-B FATAL
+//         regardless of the callback (probe err5: panic + "fatal runtime
+//         error: failed to initiate panic, error 5, aborting") - the
+//         release-and-never-use contract is load-bearing for the interop lane
+//         exactly as for the compute/render lanes.
+//     NOTE for the gate design: the copy-encoding classes surface at FINISH,
+//     not at the copy call - the production encode window wraps the whole
+//     encode+finish (a dirty Finish fails the call closed before any submit).
+//
+// CONVENTIONS TABLE (fixed):
+//   - COMPUTE SIDE: the R126 FIXED transform kernel REUSED VERBATIM (no new
+//     kernel - the interop lane is a BRIDGE: out[i] = in[i]*2+1 over f32
+//     samples, count via the struct{count: u32} uniform, the stable cap-sized
+//     bind group, ceil(n/64) workgroups in X with the gid.x >= params.count
+//     guard). The dispatch reuses nh3d_cmp_ensure (the R126 lane's module/
+//     pipeline/buffers) - ZERO new compute resources.
+//   - BRIDGE COPY: CopyBufferToTexture from the R126 output storage buffer
+//     (Storage|CopySrc|CopyDst - already carries COPY_SRC) into the modulation
+//     texture. GEOMETRY (exact, no stale-texel leakage): bytesPerRow = DIM*4
+//     (1024, a multiple of 256); FULL rows copied as ONE box (DIM, n/DIM) when
+//     n/DIM > 0, then the remainder row as a SECOND box (n%DIM, 1) at buffer
+//     offset (n/DIM)*1024 and texture origin (0, n/DIM, 0) when n%DIM > 0 -
+//     texels >= n are NEVER written (they keep their prior content; a consumer
+//     must only sample the written region - the demo/harness pin the partial
+//     update element-wise). rowsPerImage = the box height in both cases (the
+//     probe-proven shape).
+//   - MODULATION TEXTURE (module-owned, g_3d_cvi_tex): BGRA8Unorm,
+//     NH3D_CMP_INTEROP_TEX_DIM^2 = 256x256 (= NH3D_COMPUTE_MAX_ELEMS pixels -
+//     the cap and the texture capacity coincide), usage COPY_DST|TEXTURE_BINDING,
+//     created LAZILY at the first successful nh3d_compute_to_texture (gated
+//     creation window + latch). INIT-INDEPENDENT and fixed-size: zero resize-
+//     rebuild sites (the round-104 twelve-site list UNTOUCHED - the texture is
+//     never resized/recreated, unlike the host-dimension-dependent targets).
+//     Byte mapping (documented): the f32 LE bytes b0..b3 of out[i] land at
+//     texture pixel i as B=b0, G=b1, R=b2, A=b3 (BGRA8Unorm memory order).
+//   - VIEW RENDER (dedicated entry, NOT a mesh-lane variant): a full-screen
+//     triangle (vertex_index-generated, NO vertex buffer - the probe-proven
+//     shape) through a dedicated pipeline (own bind-group layout: binding 0 =
+//     texture_2d<f32> Float/2D Fragment, binding 1 = Filtering sampler
+//     Fragment; NEAREST sampler for exact-texel reads - the dsample-lane
+//     precedent; own bind group capturing the modulation view + sampler).
+//     Fragment: fs_cview returns vec4f(textureSample(cvi_tex, cvi_samp, uv).rgb,
+//     1.0) - RAW texel passthrough with alpha forced to 1.0 (the documented
+//     convention above). Vertex: vs_cview with the v-flip (orientation
+//     convention above). Pass shape: the scene target attachment ONLY (clear/
+//     load per clear_first, the standing clear value (0.012,0.012,0.024,1));
+//     NO depth attachment (the dsample-lane precedent - full-screen content
+//     needs no depth); cullMode None. On clear_first=1 the LIGHT target also
+//     clears to black opaque (the mesh-lane enc0 precedent) so an fs_comp
+//     composite with gi_amb=1 is a PURE PASSTHROUGH for the exact-byte oracle.
+//   - PIXEL ORACLE (the witnessed consumer): screen pixel (px,py) (row-major
+//     from the TOP) <-> modulation texel (floor((px+0.5)*256/W), floor((py+0.5)
+//     *256/H)) <-> compute index i = ty*256+tx <-> scene-target bytes
+//     (B,G,R,A) = (b0,b1,b2,255) of out[i]'s LE f32 bits, EXACT (the round-trip
+//     finding above; no tolerance).
+//   - NO READBACK in the bridge entry: nh3d_compute_to_texture SUBMITS and
+//     returns (fire-and-forget GPU->GPU; queue ordering makes the texture
+//     visible to every LATER submit - the probe's cross-submit verdict). A
+//     consumer needing CPU-side confirmation uses the render lane (the pixel
+//     oracle) or nh3d_compute_transform's readback. No map/poll in the entry =
+//     no new Path-B surface.
+//
+// FAILURE CONTRACT (R117/R125/R126 inherited verbatim): the modulation-texture
+// creation window and the view-lane module/pipeline/bind-group windows are EACH
+// wrapped in the error-counter gate (nh3d_error_gen snapshot around the call):
+// ANY Path-A error inside a window FAILS THE CALL CLOSED (rc 1), the handles
+// (which v29 may return NON-NULL even on failure) are RELEASED and NEVER used
+// (using one aborts at submit via Path B - probe-verified err5), the diagnostic
+// is logged by the device callback, and the render lanes are untouched. The
+// lane LATCHES its first creation failure (g_3d_cvi_failed - no per-call retry
+// churn, one diagnostic per failure); there is no knob to reset it (the lane is
+// create-once-use-many; a latched lane stays closed for the process - the R126
+// deviation pattern, no MRT-style OFF->ON reset because there is no knob). The
+// encode+finish window of nh3d_compute_to_texture is checked too (the copy-
+// encoding classes surface at Finish - the matrix above): a dirty Finish fails
+// the call closed BEFORE any submit. Sampler/layout/pipeline-layout creations
+// are CPU-side descriptor validation (fixed valid entries): a NULL return is a
+// device-loss class failure, checked without a gate but still LATCHED (the
+// R126 create-once policy).
+//
+// CAP-BIT DECISION (round-101..109 precedent): NO new capability bit AND NO new
+// device-callback install site. nh3d_compute_to_texture keeps the R126
+// compute-lane prerequisite (an initialized host's device+queue ONLY - no cap
+// bit, render-independent). nh3d_compute_view_render rides the standard draw
+// prerequisite class (nh3d_ensure: scene/atlas/sampler views - the same class
+// as the mesh-lane draws; the hd_ wrapper checks cap bit0 like every other
+// render entry).
+//
+// NEUTRALITY IS ABSOLUTE (by laziness, stronger than a knob): NEITHER entry
+// creates anything unless first called; consumers that never call these entries
+// are byte-identical by construction (the interop section adds static state
+// that initializes to the neutral values + functions no existing path reaches;
+// the mesh-lane precedence chain is UNTOUCHED - the view render is a dedicated
+// entry). scripts/host-depth-check.sh's existing legs (A-W) never call these
+// entries, so their baselines stay byte-identical; the new interop section (X)
+// pins the lane's own oracles + the neutrality of the render lanes after the
+// interop lane ran (the W5-shape witness).
+
+/// The modulation texture's fixed dimension in pixels (documented above;
+/// NH3D_CMP_INTEROP_TEX_DIM^2 == NH3D_COMPUTE_MAX_ELEMS, so the cap and the
+/// texture capacity coincide). Init-independent; the texture is created once at
+/// this size and NEVER resized (zero resize-rebuild sites).
+#define NH3D_CMP_INTEROP_TEX_DIM 256u
+
+/// Arc C compute+render interop: run the FIXED transform kernel (the R126 lane,
+/// reused verbatim) over `n` input f32 samples and bridge the results into the
+/// module-owned modulation texture via CopyBufferToTexture (the raw f32 LE
+/// bytes become the texture's BGRA bytes - the conventions table). The dispatch
+/// + copy are ONE submit (fire-and-forget GPU->GPU; queue ordering makes the
+/// texture visible to every LATER submit - no readback, no map/poll). N calls
+/// per frame = N dispatches (the later call's content wins - gap item 1 at
+/// entry level). `in`/`n`: the input samples (n in [1, NH3D_COMPUTE_MAX_ELEMS];
+/// texels >= n are NEVER written - they keep their prior content). FAIL-CLOSED
+/// REFUSALS (documented rc form: 0 = success, 1 = refusal/failure): NULL host/
+/// device/queue, NULL in, n == 0, n > cap, or a latched/failed creation (the
+/// R126 compute lane OR the interop texture). Creates the modulation texture
+/// LAZILY on the first call (counter-gated; see the section note). REQUIRES an
+/// initialized host (device + queue) ONLY - render-independent like the R126
+/// compute lane; prefer the hd_compute_to_texture wrapper. Single-threaded-main
+/// assumption matches the lane.
+int nh3d_compute_to_texture(const Nh3dHost *h, const float *in, uint64_t n);
+
+/// Arc C compute+render interop: render the modulation texture as a full-screen
+/// image into the scene target (the witnessed consumer of the interop path: a
+/// pixel readback of the scene target witnesses the compute output byte-for-
+/// byte - the pixel-oracle convention above). `clear_first`: 1 clears the scene
+/// attachment to the standing clear value AND the light target to black opaque
+/// (the fs_comp pure-passthrough precondition, the mesh-lane precedent); 0
+/// loads them (multi-draw composition). FAIL-CLOSED REFUSALS (rc form: 0 =
+/// success, 1 = refusal/failure): NULL host/device/queue/scene_view, clear_first
+/// outside {0,1}, or the interop lane NOT LIVE (called BEFORE any successful
+/// nh3d_compute_to_texture - the U2-precedent fail-closed form: a draw before
+/// the producer refuses, never samples undefined content), or a latched/failed
+/// view-lane creation. The view-lane resources (sampler/pipeline/bind group)
+/// are created LAZILY on the first live call (counter-gated; see the section
+/// note). REQUIRES the standard draw-prerequisite class (nh3d_ensure: scene/
+/// atlas/sampler views; the hd_ wrapper checks cap bit0); prefer the
+/// hd_compute_view_render wrapper. Single-threaded-main assumption matches the
+/// lane.
+int nh3d_compute_view_render(const Nh3dHost *h, int clear_first);
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

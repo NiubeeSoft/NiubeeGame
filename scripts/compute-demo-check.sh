@@ -18,6 +18,19 @@
 #     mismatches=0 - the kernel computes, it does not copy);
 #   - the invalid-input fail-closed contract holds (undersized output /
 #     oversized input refuse closed at the local gates);
+#   - the INTEROP section (Arc C deepening part 2 - gap items 1+3: compute
+#     output CONSUMED by the render lane) holds: the pre-lane view-render
+#     refusal (U2 form), the FULL-FRAME exact pixel oracle (the bridge's BGRA
+#     bytes == the transform output's LE f32 bits, A forced 255 - the P0 probe
+#     proved the UNORM round-trip exact, so NO tolerance), the determinism
+#     diff=0 + the interop artifact (/tmp/compute-demo-interop.bin) BYTE-
+#     IDENTICAL across runs, the distinct-input frame witness (changed=4096 +
+#     closed-form oracle), the MULTIPLE-DISPATCHES-PER-FRAME ordering witness
+#     (two bridge calls in one frame; the later wins: changed=4096 + oracle
+#     mismatches=0), the PARTIAL-UPDATE CONTAINMENT witness (n=1540 = rows_full
+#     6 + rem 4 - the two-box copy path with a pixel-visible remainder:
+#     changed=65 / unchanged=4031 + oracle mismatches=0), and the interop
+#     invalid-input fail-closed battery;
 #   - the run is CAPTURE-DIAGNOSTIC-FREE (zero "nh3d: uncaptured device error"
 #     lines - the C-fixed compute creation windows are clean; the gate sanity).
 # LEG STATUS (standing gaps, documented honestly): mac (Darwin) + linux are
@@ -80,6 +93,22 @@ for w in \
   "compute-demo: distinct changed=200" \
   "compute-demo: distinct oracle mismatches=0" \
   "compute-demo: invalid input refused" \
+  "compute-demo: interop pre-lane refused" \
+  "compute-demo: interop oracle mismatches=0" \
+  "compute-demo: interop probe i2-00 got=(0,160,128,255) want=(0,160,128,255) ok=true" \
+  "compute-demo: interop probe i2-3232 got=(128,130,130,255) want=(128,130,130,255) ok=true" \
+  "compute-demo: interop probe i2-6363 got=(128,254,254,255) want=(128,254,254,255) ok=true" \
+  "compute-demo: interop frame non-vacuous" \
+  "compute-demo: wrote /tmp/compute-demo-interop.bin" \
+  "compute-demo: interop determinism diff=0" \
+  "compute-demo: interop distinct changed=4096" \
+  "compute-demo: interop distinct oracle mismatches=0" \
+  "compute-demo: interop multi-dispatch changed=4096" \
+  "compute-demo: interop multi-dispatch oracle mismatches=0" \
+  "compute-demo: interop partial changed=65" \
+  "compute-demo: interop partial unchanged=4031" \
+  "compute-demo: interop partial oracle mismatches=0" \
+  "compute-demo: interop invalid input refused" \
   "compute-demo: artifact bytes=1024"; do
   if ! grep -q "$w" "$WORK/run1.log"; then
     echo "FAIL: witness '$w' missing from run 1"
@@ -107,6 +136,16 @@ if [ ! -f /tmp/compute-demo-out.bin ]; then
   exit 1
 fi
 cp /tmp/compute-demo-out.bin "$WORK/demo1.bin"
+if [ ! -f /tmp/compute-demo-interop.bin ]; then
+  echo "FAIL: interop artifact missing"
+  exit 1
+fi
+# Size pin: the full-coverage frame is 64*64*4 = 16384 BGRA bytes.
+if [ "$(wc -c < /tmp/compute-demo-interop.bin | tr -d ' ')" != "16384" ]; then
+  echo "FAIL: interop artifact wrong size"
+  exit 1
+fi
+cp /tmp/compute-demo-interop.bin "$WORK/interop1.bin"
 
 echo "== compute-demo: run 2 (artifact-level determinism) =="
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/compute-demo" > "$WORK/run2.log" 2>&1
@@ -116,9 +155,14 @@ if ! grep -q "compute-demo: ALL GREEN" "$WORK/run2.log"; then
   exit 1
 fi
 cp /tmp/compute-demo-out.bin "$WORK/demo2.bin"
+cp /tmp/compute-demo-interop.bin "$WORK/interop2.bin"
 if ! cmp -s "$WORK/demo1.bin" "$WORK/demo2.bin"; then
   echo "FAIL: raw artifact differs across runs (non-deterministic output)"
   exit 1
 fi
+if ! cmp -s "$WORK/interop1.bin" "$WORK/interop2.bin"; then
+  echo "FAIL: interop artifact differs across runs (non-deterministic output)"
+  exit 1
+fi
 
-echo "compute-demo-check: ALL GREEN (native $OS; raw LE-f32 artifact byte-identical across runs)"
+echo "compute-demo-check: ALL GREEN (native $OS; raw LE-f32 + interop BGRA artifacts byte-identical across runs)"

@@ -594,6 +594,40 @@ extern service NiubeeDepth3d {
     /// initialized host (device + queue) ONLY - independent of the render-lane
     /// resources (no cap bit); prefer the hd_compute_transform wrapper.
     fn nh3d_compute_transform_3d(@ptr input: [f32], n: u64, @ptr mut out: [f32]) -> i32 = "nh3d_compute_transform_3d"
+    /// Arc C compute+render interop: run the FIXED transform kernel (the R126
+    /// lane, reused verbatim) over n input f32 samples and bridge the results
+    /// into the module-owned modulation texture via CopyBufferToTexture (the
+    /// raw f32 LE bytes become the texture's BGRA bytes). ONE submit carries
+    /// the dispatch + copy (fire-and-forget GPU->GPU; queue ordering makes the
+    /// texture visible to every LATER submit - no readback). N calls per frame
+    /// = N dispatches (the later call's content wins). `input`/`n`: the input
+    /// samples (n in [1, NH3D_COMPUTE_MAX_ELEMS = 65536]; texels >= n are
+    /// NEVER written). FAIL-CLOSED (documented rc form: 0 = success, 1 =
+    /// refusal/failure): unready host, NULL input, n == 0, n > cap, or a
+    /// latched/failed creation (the R126 compute lane OR the interop texture).
+    /// Creates the modulation texture LAZILY on the first call (counter-gated;
+    /// the R117 failure contract - any Path-A creation error fails the call
+    /// closed with rc 1, the diagnostic logged, the render lanes untouched).
+    /// REQUIRES an initialized host (device + queue) ONLY - render-independent
+    /// (no cap bit); prefer the hd_compute_to_texture wrapper. Returns 0 on
+    /// success, 1 on refusal. Single-threaded-main assumption matches the lane.
+    fn nh3d_compute_to_texture_3d(@ptr input: [f32], n: u64) -> i32 = "nh3d_compute_to_texture_3d"
+    /// Arc C compute+render interop: render the modulation texture as a
+    /// full-screen image into the scene target (the witnessed consumer of the
+    /// interop path: a pixel readback of the scene target witnesses the compute
+    /// output byte-for-byte). clear_first: 1 clears the scene attachment to the
+    /// standing clear value AND the light target to black opaque (the fs_comp
+    /// pure-passthrough precondition); 0 loads them. FAIL-CLOSED (rc form: 0 =
+    /// success, 1 = refusal/failure): unready host, clear_first outside {0,1},
+    /// or the interop lane NOT LIVE (called BEFORE any successful
+    /// nh3d_compute_to_texture_3d - the U2-precedent fail-closed form: the draw
+    /// refuses before creating anything, never sampling undefined content). The
+    /// view-lane resources are created LAZILY on the first live call
+    /// (counter-gated; the R117 failure contract). REQUIRES the standard
+    /// draw-prerequisite class (cap bit0); prefer the hd_compute_view_render
+    /// wrapper. Returns 0 on success, 1 on refusal. Single-threaded-main
+    /// assumption matches the lane.
+    fn nh3d_compute_view_render_3d(clear_first: i32) -> i32 = "nh3d_compute_view_render_3d"
 }
 
 extern service NiubeePad {

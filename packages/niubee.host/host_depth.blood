@@ -1196,3 +1196,74 @@ pub fn hd_compute_transform(input: [f32], mut out: Vec<f32>) -> bool needs { niu
     let rc = NiubeeDepth3d.nh3d_compute_transform_3d(input, n, mut out.view_of_mut())
     hd_rc_ok(rc)
 }
+
+// ---- Arc C compute+render interop (deepening part 2) ---------------------------
+// The compute arc's gap-list items 1 and 3 opened here: the R126 compute
+// lane's output CONSUMED by the render lane, witnessed end-to-end. The path:
+// a compute dispatch writes the FIXED transform kernel's results into the R126
+// output storage buffer; ONE CopyBufferToTexture copies the raw result bytes
+// into a module-owned BGRA8Unorm modulation texture; a dedicated full-screen
+// render pipeline samples that texture into the scene target - so a pixel
+// readback of the scene target witnesses the compute output byte-for-byte.
+// The full design record (Phase-0 probe verdicts - the storage-texture
+// rejection, the bridge + cross-pass dependency + multi-dispatch + UNORM-
+// round-trip evidence, the interop error matrix; conventions table; failure
+// contract; cap-bit decision; neutrality) lives in render3d_common.h's interop
+// section; this block is the thin refuse-before-FFI wrapper family (the house
+// hd_ discipline). CAP-BIT DECISION (round-101..109 precedent): NO new
+// capability bit. hd_compute_to_texture keeps the R126 compute-lane prerequisite
+// (an initialized host's device+queue ONLY - no cap bit check, render-
+// independent); hd_compute_view_render rides the standard draw-prerequisite
+// class (cap bit0 via hd_depth_available, like every other render entry). The
+// local gates here mirror the C validation so bad inputs refuse without an FFI
+// crossing.
+
+/// Arc C interop: the modulation texture's fixed dimension in pixels (mirrors
+/// NH3D_CMP_INTEROP_TEX_DIM in render3d_common.h - DIM^2 == HD_COMPUTE_MAX_ELEMS,
+/// so the cap and the texture capacity coincide). Consumers map a screen pixel
+/// (px,py) (row-major from the TOP) to the compute index
+/// i = floor((py+0.5)*DIM/H)*DIM + floor((px+0.5)*DIM/W) - the orientation
+/// convention the vertex stage's v-flip makes direct (render3d_common.h's
+/// interop section records the probe that discovered it).
+pub const HD_CMP_INTEROP_TEX_DIM: u64 = 256u64
+
+/// Arc C interop: run the FIXED transform kernel (the R126 lane, reused
+/// verbatim) over the input samples and bridge the results into the
+/// module-owned modulation texture via CopyBufferToTexture (ONE submit;
+/// fire-and-forget GPU->GPU - queue ordering makes the texture visible to every
+/// LATER submit; no readback). N calls per frame = N dispatches (the later
+/// call's content wins - gap item 1 at entry level). `input`: the input samples
+/// (n = input.len() in [1, HD_COMPUTE_MAX_ELEMS]; texels >= n are NEVER written
+/// - they keep their prior content, so a consumer samples only the written
+/// region). Refuses closed BEFORE crossing FFI on an empty/over-cap input, then
+/// returns true only for the documented success rc (the C entry uses the
+/// 0 = success / 1 = refusal form, mapped through hd_rc_ok). Creates the
+/// modulation texture LAZILY on the first call (counter-gated; the R117 failure
+/// contract - any Path-A creation error fails the call closed, the diagnostic
+/// logged, the render lanes untouched). REQUIRES an initialized host (device +
+/// queue) ONLY - render-independent (no cap bit check).
+pub fn hd_compute_to_texture(input: [f32]) -> bool needs { niubee.host.NiubeeDepth3d } {
+    let n = input.len()
+    if n == 0u64 || n > HD_COMPUTE_MAX_ELEMS { return false }
+    let rc = NiubeeDepth3d.nh3d_compute_to_texture_3d(input, n)
+    hd_rc_ok(rc)
+}
+
+/// Arc C interop: render the modulation texture as a full-screen image into
+/// the scene target (the witnessed consumer of the interop path: a pixel
+/// readback of the scene target witnesses the compute output byte-for-byte).
+/// clear_first: 1 clears the scene attachment to the standing clear value AND
+/// the light target to black opaque (the fs_comp pure-passthrough precondition);
+/// 0 loads them. Refuses closed BEFORE crossing FFI when the depth-3d lane is
+/// unavailable or clear_first is outside {0,1} (the C side refuses those too -
+/// the single source of truth is the C validation), then returns true only for
+/// the documented success rc. THE U2-PRECEDENT FAIL-CLOSED FORM lives C-side:
+/// called BEFORE any successful hd_compute_to_texture (the lane not live), the
+/// draw refuses (rc 1 -> false) before creating anything - it never samples
+/// undefined content. REQUIRES cap bit0 (the draw path).
+pub fn hd_compute_view_render(clear_first: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if clear_first != 0i32 && clear_first != 1i32 { return false }
+    let rc = NiubeeDepth3d.nh3d_compute_view_render_3d(clear_first)
+    hd_rc_ok(rc)
+}

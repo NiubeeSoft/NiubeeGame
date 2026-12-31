@@ -31,6 +31,17 @@
 # t=1) - grepped on BOTH legs. The skinned scene's BMP travels as
 # [gd] hex3=... for the same cross-leg byte-identity contract.
 #
+# MORPH-TARGET WITNESSES (Arc A deepening part 3): the GD4 morph cube GLB
+# imports with its two targets + weights-channel animation intact; M1
+# morph-import (shape), M2a morph-weights (sampled (0,0)->(1,1) at the
+# pinned times), M2b morph-bind/tip1-exact (t=0 base corner + t=1 spire
+# corner at oracle positions, element-wise exact), M3 morph-motion (tip
+# region CLEAR->INKED across frames AND base-region count change; the
+# shell below additionally asserts the arithmetic: tip@t0 == 0, tip@t1 > 0,
+# base@t0 > 0, base@t1 != base@t0), M4 morph-det (re-render byte-identical;
+# t=0 differs from t=1) - grepped on BOTH legs. The morphed scene's BMP
+# travels as [gd] hex4=... for the same cross-leg byte-identity contract.
+#
 # GPU LEG (third build, native-only): gltf.demo.gpu.main uploads the decoded
 # pixels through nh_upload_atlas, draws through the host 3D mesh lane (which
 # samples the uploaded texture per-fragment), composites and reads the
@@ -88,6 +99,29 @@ NB3=$(sed -n 's/^\[gd\] bmp3-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
 [ -n "$NB3" ] || { echo "FAIL: native bmp3-bytes line missing"; exit 1; }
 FS3=$(wc -c < "$WORK/gltf_demo_skin.bmp" | tr -d ' ')
 [ "$FS3" = "$NB3" ] || { echo "FAIL: skin bmp file size $FS3 != declared $NB3"; exit 1; }
+# ---- morph-target witnesses (M1-M4, native leg) ----
+grep -q "\[gd\] morph-import=true nodes=1/1 meshes=1/1 anims=1/1 targets=2/2" "$WORK/native.out" || { echo "FAIL: morph import shape"; exit 1; }
+grep -q "\[gd\] morph-weights=true" "$WORK/native.out" || { echo "FAIL: sampled weights-channel oracle"; exit 1; }
+grep -q "\[gd\] morph-bind=true tip1-exact=true" "$WORK/native.out" || { echo "FAIL: morph vertex-exact probes"; exit 1; }
+grep -q "\[gd\] morph-motion=true r-base=(\([0-9]\+\),0) r-tip=(0,\([0-9]\+\))" "$WORK/native.out" || { echo "FAIL: morph tip-region ink swap"; exit 1; }
+# Shell-side arithmetic on the region counts (the binary prints them; the
+# swap claims are re-derived here independently of the in-binary bool):
+# tip@t0 == 0, tip@t1 > 0, base@t0 > 0, base@t1 != base@t0.
+MM=$(sed -nE 's/^\[gd\] morph-motion=true r-base=\(([0-9]+),([0-9]+)\) r-tip=\(([0-9]+),([0-9]+)\).*$/\1 \2 \3 \4/p' "$WORK/native.out")
+[ -n "$MM" ] || { echo "FAIL: morph-motion counts line missing"; exit 1; }
+set -- $MM
+RB0=$1; RB1=$2; RT0=$3; RT1=$4
+[ "$RT0" = "0" ] || { echo "FAIL: morph tip region not clear at t=0 ($RT0)"; exit 1; }
+[ "$RT1" -gt 0 ] || { echo "FAIL: morph tip region not inked at t=1 ($RT1)"; exit 1; }
+[ "$RB0" -gt 0 ] || { echo "FAIL: morph base region not inked at t=0 ($RB0)"; exit 1; }
+[ "$RB1" != "$RB0" ] || { echo "FAIL: morph base region count unchanged across frames"; exit 1; }
+grep -q "\[gd\] morph-det=true" "$WORK/native.out" || { echo "FAIL: morph determinism"; exit 1; }
+grep -q "\[gd\] bmp4=written" "$WORK/native.out" || { echo "FAIL: morph BMP export missing"; exit 1; }
+test -s "$WORK/gltf_demo_morph.bmp" || { echo "FAIL: gltf_demo_morph.bmp missing"; exit 1; }
+NB4=$(sed -n 's/^\[gd\] bmp4-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
+[ -n "$NB4" ] || { echo "FAIL: native bmp4-bytes line missing"; exit 1; }
+FS4=$(wc -c < "$WORK/gltf_demo_morph.bmp" | tr -d ' ')
+[ "$FS4" = "$NB4" ] || { echo "FAIL: morph bmp file size $FS4 != declared $NB4"; exit 1; }
 
 # wasip1 dual-build leg (skin-demo template): the import+render pipeline is
 # timing-free and host-free - no std.perf/clock, no filesystem, no argv - and
@@ -118,6 +152,12 @@ grep -q "\[gd\] skin-bind=true tip1-exact=true" "$WORK/wasi.out" || { echo "FAIL
 grep -q "\[gd\] skin-motion=true r0=(\([0-9]\+\),0) r1=(0,\([0-9]\+\))" "$WORK/wasi.out" || { echo "FAIL: wasip1 tip-region ink swap"; exit 1; }
 grep -q "\[gd\] skin-mid=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 mid-time sweep"; exit 1; }
 grep -q "\[gd\] skin-det=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 skin determinism"; exit 1; }
+grep -q "\[gd\] bmp4=memory" "$WORK/wasi.out" || { echo "FAIL: wasip1 in-memory morph leg marker missing"; exit 1; }
+grep -q "\[gd\] morph-import=true nodes=1/1 meshes=1/1 anims=1/1 targets=2/2" "$WORK/wasi.out" || { echo "FAIL: wasip1 morph import shape"; exit 1; }
+grep -q "\[gd\] morph-weights=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 sampled weights oracle"; exit 1; }
+grep -q "\[gd\] morph-bind=true tip1-exact=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 morph vertex probes"; exit 1; }
+grep -q "\[gd\] morph-motion=true r-base=(\([0-9]\+\),0) r-tip=(0,\([0-9]\+\))" "$WORK/wasi.out" || { echo "FAIL: wasip1 morph tip-region ink swap"; exit 1; }
+grep -q "\[gd\] morph-det=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 morph determinism"; exit 1; }
 
 # Cross-leg byte identity: extract each leg's raw hex payload and compare
 # literally (a one-byte divergence anywhere fails loudly). Also pin the
@@ -143,6 +183,13 @@ WHEX3=$(sed -n "s/^\[gd\] hex3=\(.*\)$/\1/p" "$WORK/wasi.out")
 [ -n "$WHEX3" ] || { echo "FAIL: wasip1 hex3 payload missing"; exit 1; }
 [ "$NHEX3" = "$WHEX3" ] || { echo "FAIL: skin BMP bytes diverge across legs"; exit 1; }
 [ "${#NHEX3}" = "$((NB3 * 2))" ] || { echo "FAIL: hex3 payload length != 2x declared bmp3-bytes"; exit 1; }
+# Morphed-scene BMP: same cross-leg identity contract (hex4).
+NHEX4=$(sed -n "s/^\[gd\] hex4=\(.*\)$/\1/p" "$WORK/native.out")
+WHEX4=$(sed -n "s/^\[gd\] hex4=\(.*\)$/\1/p" "$WORK/wasi.out")
+[ -n "$NHEX4" ] || { echo "FAIL: native hex4 payload missing"; exit 1; }
+[ -n "$WHEX4" ] || { echo "FAIL: wasip1 hex4 payload missing"; exit 1; }
+[ "$NHEX4" = "$WHEX4" ] || { echo "FAIL: morph BMP bytes diverge across legs"; exit 1; }
+[ "${#NHEX4}" = "$((NB4 * 2))" ] || { echo "FAIL: hex4 payload length != 2x declared bmp4-bytes"; exit 1; }
 
 # ---- GPU leg (native-only): decoded pixels -> nh_upload_atlas -> GPU mesh
 # lane samples them -> composite -> readback proves the quadrant colors.

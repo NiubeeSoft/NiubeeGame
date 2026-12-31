@@ -28,17 +28,28 @@ namespace niubee.runtime
 //      texture -> source image -> bufferView (or data-URI) bytes, which are
 //      PNG-decoded via png_decode into GltfTex { w, h, RGBA8 pixels, raw
 //      sampler enums }. GltfMat.base_tex indexes GltfImport.texs (-1 none).
+// MORPH TARGETS (morph arc): primitive.targets[] parsed + validated
+//      (per-target POSITION/NORMAL delta accessors applied on demand;
+//      TANGENT deltas are recognized-but-unapplied like the base TANGENT
+//      attribute - GLTF_R_ATTR_IGNORED per key); mesh.weights/node.weights
+//      default weights resolve per record (node.weights overrides
+//      mesh.weights, zeros when neither); "weights" animation channels
+//      ACCEPTED (the R125 refusal flipped) and sampled through the R125
+//      sampler machinery; CPU delta blending bakes into the mesh buffer path
+//      (gltf_morphed_world_meshes / gltf_pose_world_meshes).
 // IGNORED-WITH-REPORT: extra vertex attributes (TANGENT, COLOR_0, ...),
-//      extensionsUsed declarations, textures/images/samplers
-//      (aggregate table-present report; a baseColorTexture whose PNG payload
-//      fails to decode falls back to factors WITH a per-material report -
-//      see GLTF_R_TEXTURE_SKIPPED semantics below), DEGENERATE animations
-//      (no samplers or no channels - GLTF_R_ANIMATION_SKIPPED per entry).
+//      TANGENT morph deltas (see above), extensionsUsed declarations,
+//      textures/images/samplers (aggregate table-present report; a
+//      baseColorTexture whose PNG payload fails to decode falls back to
+//      factors WITH a per-material report - see GLTF_R_TEXTURE_SKIPPED
+//      semantics below), DEGENERATE animations (no samplers or no channels -
+//      GLTF_R_ANIMATION_SKIPPED per entry).
 // FAIL-CLOSED (refusals): draco/object-level extensions, extensionsRequired,
-//      node.weights (morph targets OUT), sparse accessors, non-triangle
-//      primitive modes, oversized-index overflow classes, malformed skin
-//      references/structures, malformed animation structures, every
-//      structural error below.
+//      sparse accessors, non-triangle primitive modes, oversized-index
+//      overflow classes, malformed skin references/structures, malformed
+//      animation structures (incl. weights channels with no morph targets to
+//      drive), malformed morph structures (GLTF_E_MORPH), every structural
+//      error below.
 //
 // ---------------------------------------------------------------------------
 // DEFERRALS (v1, documented - follow-up candidates)
@@ -62,13 +73,33 @@ namespace niubee.runtime
 //   validate and resolve (joints remapped to OUTPUT-space node indices,
 //   inverseBindMatrices decoded - identity default when absent); animations
 //   parse into samplers (LINEAR + STEP) + channels (translation/rotation/
-//   scale) and are sampled on demand (gltf_pose_at / gltf_skinned_world_
-//   meshes) with CPU linear-blend skinning baked into the mesh buffer path.
-//   STILL OUT: CUBICSPLINE interpolation (refuses GLTF_E_ANIMATION - loud
-//   deferral mirroring the non-PNG texture refusal), morph targets (node.
-//   weights refuses GLTF_E_SKIN; a "weights" channel refuses
-//   GLTF_E_ANIMATION), GPU/skinning-matrix-palette skinning (CPU bake only;
-//   a GPU path would need host changes - zero-host is this arc's contract).
+//   scale/weights) and are sampled on demand (gltf_pose_at /
+//   gltf_skinned_world_meshes / gltf_pose_world_meshes) with CPU
+//   linear-blend skinning baked into the mesh buffer path. Morph targets
+//   LANDED in the morph deepening (see the morph section below). STILL OUT:
+//   CUBICSPLINE interpolation (refuses GLTF_E_ANIMATION - loud deferral
+//   mirroring the non-PNG texture refusal), TANGENT morph deltas (recognized
+//   + reported, NOT applied - the mesh lane carries no tangents at all, so
+//   the base TANGENT attribute is ignored-with-report too), GPU morphing/
+//   skinning (CPU bake only; a GPU path would need host changes - zero-host
+//   is this arc's contract).
+// - Morph scope decisions (morph arc, documented): POSITION + NORMAL delta
+//   application only; target capacity cap GLTF_MORPH_MAX_TARGETS (64) with
+//   fail-closed overflow (blend cost is O(verts x targets); 64 covers
+//   every practical rig - face shapes run ~30-60); ANIMATED weights are
+//   limited to 4 targets by the format itself (animation sampler outputs are
+//   SCALAR..VEC4), while STATIC defaults (mesh.weights/node.weights JSON
+//   arrays) reach the full cap; morph + skin on one primitive composes
+//   SEQUENTIALLY morph-first-then-skin (deltas are authored in rest space;
+//   the mainstream convention) - both paths bake through the same Mesh
+//   buffer path, so flatten/upload/draw stay untouched.
+// - Morph normal treatment (documented approximation): the blended normal
+//   is normalize(n + sum_j w_j * dn_j) - renormalized ONLY when its blended
+//   delta is nonzero (a zero delta sum emits the base normal BIT-EXACTLY,
+//   preserving position-only morphs bit-faithfully). This mirrors the skin
+//   arc's linear-part-plus-renormalize convention; a true normal-matrix
+//   (inverse-transpose deformation gradient) treatment is out of scope for
+//   CPU delta blending.
 // - Skinning coordinate convention: skinned output is WORLD space per the
 //   canonical LBS equation p' = sum_j w_j (G_j B_j^-1 p) with G_j the joint's
 //   animated world transform and B_j^-1 the inverse bind matrix; the mesh-
@@ -175,7 +206,10 @@ namespace niubee.runtime
 //                         OOR joint/skeleton node), skinned primitive missing
 //                         JOINTS_0/WEIGHTS_0, bad joint/weight attribute
 //                         roles, OOR joint index value, non-finite weight.
-//                         ALSO: node.weights present (morph targets OUT).
+//                         (History: node.weights once refused here while
+//                         morph targets were OUT; the morph arc flipped that
+//                         refusal - weights arrays now resolve in the
+//                         GLTF_E_MORPH class below.)
 //  19  GLTF_E_EXT_URI     .gltf external buffer uri (caller must inline)
 //  20  GLTF_E_DATA_URI    malformed data URI / base64 payload
 //  22  GLTF_E_CYCLE       node cycle / double parent / duplicate root
@@ -196,13 +230,37 @@ namespace niubee.runtime
 //                         factors (graceful degradation, oracle-pinned).
 //  29  GLTF_E_ANIMATION   malformed animation structure (the animation
 //                         DOMAIN class; container-type errors stay E_FIELD):
-//                         sampler input/output missing/OOR/wrong role (must
-//                         be FLOAT SCALAR / FLOAT VEC3|VEC4), count mismatch,
+//                         sampler input/output missing/OOR/wrong role (input
+//                         FLOAT SCALAR; output FLOAT or an integer weight-
+//                         stream type, dimension 1..4 - path-specific demands
+//                         resolve per channel: TRS paths demand FLOAT VEC3/
+//                         VEC4, weights paths demand componentCount == the
+//                         target node's morph target count), count mismatch,
 //                         non-monotonic or non-finite times, unknown or
 //                         CUBICSPLINE interpolation (deferred - loud),
 //                         channel sampler/target OOR, bad target path enum,
-//                         "weights" path (morph OUT), output dim vs path
+//                         weights channel with no morph targets to drive
+//                         (meshless target node / target-less mesh /
+//                         disagreeing target counts), output dim vs path
 //                         mismatch, unreachable channel target node.
+//                         (History: the "weights" path once refused here
+//                         outright while morph targets were OUT; the morph
+//                         arc flipped that refusal - weights channels now
+//                         parse and sample like any other path.)
+//  30  GLTF_E_MORPH       malformed morph structure (the morph DOMAIN class;
+//                         container-type errors stay E_FIELD): target delta
+//                         accessor refs OOR, bad delta roles (POSITION delta
+//                         must be FLOAT VEC3 non-normalized; NORMAL delta
+//                         mirrors the base NORMAL role), delta span/count
+//                         violations, delta count != POSITION count, target
+//                         count over the GLTF_MORPH_MAX_TARGETS capacity cap,
+//                         non-finite node.weights/mesh.weights elements,
+//                         present weights arrays whose length mismatches the
+//                         target count of every primitive they feed. (The
+//                         finiteness gate is defense-in-depth: today's JSON
+//                         layer refuses NaN/Infinity tokens at parse (E_JSON)
+//                         and overflowing literals fail as_f64 (E_FIELD)
+//                         before it can run - measured on blood 0.0.28.)
 
 pub const GLTF_OK: u64 = 0u64
 pub const GLTF_E_TRUNCATED: u64 = 1u64
@@ -232,6 +290,14 @@ pub const GLTF_E_INDICES: u64 = 26u64
 pub const GLTF_E_CHUNKFULL: u64 = 27u64
 pub const GLTF_E_TEXTURE: u64 = 28u64
 pub const GLTF_E_ANIMATION: u64 = 29u64
+pub const GLTF_E_MORPH: u64 = 30u64
+
+/// Morph target capacity cap (morph arc): a primitive declaring more targets
+/// than this refuses GLTF_E_MORPH (fail-closed overflow - the blend cost is
+/// O(verts x targets) and 64 covers every practical rig; face shape keys run
+/// ~30-60). STATIC defaults reach the full cap; ANIMATED weights are limited
+/// to 4 targets by the format itself (sampler outputs are SCALAR..VEC4).
+pub const GLTF_MORPH_MAX_TARGETS: u64 = 64u64
 
 /// Report kinds (skip-with-report entries; NOT refusals).
 pub const GLTF_R_ATTR_IGNORED: u64 = 0u64
@@ -330,8 +396,11 @@ pub struct GltfSamp {
     pub step: bool
 }
 
-/// One parsed animation channel. path: 0 translation, 1 rotation, 2 scale.
-/// node is an OUTPUT-space node index; sampler indexes GltfAnim.samplers.
+/// One parsed animation channel. path: 0 translation, 1 rotation, 2 scale,
+/// 3 weights (morph arc - the R125 refusal flipped; a weights channel's
+/// sampler output componentCount equals the target node's morph target
+/// count, validated in build). node is an OUTPUT-space node index; sampler
+/// indexes GltfAnim.samplers.
 @derive(Copy) pub struct GltfChan {
     pub sampler: u64
     pub node: i64
@@ -404,6 +473,21 @@ pub struct GltfMeshRec {
     /// skin < 0): joint slots + RAW decoded weights (normalization is the
     /// bake kernel's job, not the importer's).
     pub skin_verts: Vec<GltfSkinVert>
+    /// Morph delta streams (morph arc; empty when the primitive declares no
+    /// targets). LAYOUT: target-major flat streams aligned 1:1 with
+    /// mesh.verts - morph_pos[j * vert_n + vi] / morph_nrm[j * vert_n + vi]
+    /// is vertex vi's POSITION/NORMAL delta for target j (chunk-local order;
+    /// boundary duplication carries them verbatim exactly like skin_verts).
+    /// A target without a NORMAL delta contributes a ZERO stream (so the
+    /// blend kernel's zero-delta fast path keeps base normals bit-exact).
+    pub morph_pos: Vec<Vec3>
+    pub morph_nrm: Vec<Vec3>
+    /// Default morph weights (length == target count; resolved at import
+    /// time: node.weights overrides mesh.weights, zeros when neither).
+    /// Empty iff the record has no morph targets. ANIMATED weights (a
+    /// "weights" channel on the owning node) OVERRIDE these at sample time
+    /// (gltf_morph_weights_at / gltf_pose_world_meshes).
+    pub morph_w: Vec<f32>
 }
 
 /// The import result. ok=false carries err (GLTF_E_*) with EMPTY payload
@@ -452,7 +536,18 @@ struct GtAcc {
     pub norm: bool
 }
 
+/// One parsed morph target delta reference (morph arc). POSITION/NORMAL are
+/// the applied delta roles (-1 = absent -> zero stream for that role); any
+/// other key in a target object (TANGENT deltas, unknown keys) counts toward
+/// `ignored` and reports GLTF_R_ATTR_IGNORED like unrecognized primitive
+/// attributes (the mesh lane carries no tangents, so applying them is out).
 @derive(Copy)
+struct GtTargetRef {
+    pub apos: i64
+    pub anrm: i64
+    pub ignored: u64
+}
+
 struct GtPrim {
     /// Primitive mode enum; normalized to the spec default TRIANGLES (4)
     /// when the JSON field is ABSENT (glTF 2.0: mode defaults to 4).
@@ -472,10 +567,18 @@ struct GtPrim {
     pub idx: i64
     /// Material index (-1 = none).
     pub mat: i64
+    /// Morph target delta refs (morph arc; empty when the primitive declares
+    /// no targets). Target count is capped at GLTF_MORPH_MAX_TARGETS at
+    /// parse time (fail-closed overflow).
+    pub tgts: Vec<GtTargetRef>
 }
 
 struct GtMeshRaw {
     pub prims: Vec<GtPrim>
+    /// mesh.weights default weights (morph arc; empty = absent). Finiteness
+    /// checked at parse; length rules resolve in build against the fed
+    /// primitives' target counts (GLTF_E_MORPH class).
+    pub weights: Vec<f32>
 }
 
 struct GtNodeRaw {
@@ -490,6 +593,12 @@ struct GtNodeRaw {
     pub pt: Vec3
     pub pq: Quat
     pub ps: Vec3
+    /// node.weights default weights (morph arc; empty = absent). Overrides
+    /// the referenced mesh's weights when present; finiteness checked at
+    /// parse, length rules resolve in build (GLTF_E_MORPH class). A node
+    /// whose mesh exposes NO targeted primitives leaves these unused
+    /// (vacuous acceptance - the JOINTS_0-on-unskinned precedent).
+    pub weights: Vec<f32>
 }
 
 /// One parsed skins[] entry (SOURCE-space joint/skeleton indices; the ibm
@@ -1271,7 +1380,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                 }
                                 if pen is .Some(pentry) {
                                     if gt_obj_ext_refuse(pentry, mut err) { return .None }
-                                    let prim = GtPrim { mode: 4i64, apos: -1i64, anrm: -1i64, auv: -1i64, ajnt: -1i64, awgt: -1i64, ignored: 0u64, idx: -1i64, mat: -1i64 }
+                                    let prim = GtPrim { mode: 4i64, apos: -1i64, anrm: -1i64, auv: -1i64, ajnt: -1i64, awgt: -1i64, ignored: 0u64, idx: -1i64, mat: -1i64, tgts: Vec.new<GtTargetRef>() }
                                     let md = pentry.get("mode")
                                     if md.is_some() {
                                         if md is .Some(mv) {
@@ -1325,10 +1434,79 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                                     }
                                                 }
                                             }
-                                            f = fs.next(anode)
-                                        }
-                                    }
-                                    let ix = pentry.get("indices")
+                                             f = fs.next(anode)
+                                         }
+                                     }
+                                     // Morph targets (morph arc): parsed here
+                                     // as raw delta refs; roles/spans/counts
+                                     // validate in build (GLTF_E_MORPH class).
+                                     // Container-type errors stay GLTF_E_FIELD
+                                     // (the house rule); the capacity cap
+                                     // refuses fail-closed at parse time.
+                                     let tg = pentry.get("targets")
+                                     if tg.is_some() {
+                                         if tg is .Some(tgv) {
+                                             if !tgv.is_array() {
+                                                 err = GLTF_E_FIELD
+                                                 return .None
+                                             }
+                                             let ti = 0u64
+                                             while ti < tgv.len() {
+                                                 if gt_fail(err) { return .None }
+                                                 let ten = tgv.at(ti)
+                                                 if ten.is_none() {
+                                                     err = GLTF_E_FIELD
+                                                     return .None
+                                                 }
+                                                 if ten is .Some(tenv) {
+                                                     if !tenv.is_object() {
+                                                         err = GLTF_E_FIELD
+                                                         return .None
+                                                     }
+                                                     if gt_obj_ext_refuse(tenv, mut err) { return .None }
+                                                     let tgt = GtTargetRef { apos: -1i64, anrm: -1i64, ignored: 0u64 }
+                                                     let fs2 = tenv.fields()
+                                                     let f2 = fs2.next(tenv)
+                                                     while f2 is .Some(ff2) {
+                                                         if gt_fail(err) { return .None }
+                                                         let key2 = ff2.key_str()
+                                                         let av2 = tenv.get(key2)
+                                                         if av2.is_none() {
+                                                             err = GLTF_E_FIELD
+                                                             return .None
+                                                         }
+                                                         if av2 is .Some(av2n) {
+                                                             let aidx2 = av2n.as_i64()
+                                                             if aidx2.is_none() {
+                                                                 err = GLTF_E_FIELD
+                                                                 return .None
+                                                             }
+                                                             if aidx2 is .Some(ax2) {
+                                                                 if key2 == "POSITION" {
+                                                                     tgt.apos = ax2
+                                                                 } else if key2 == "NORMAL" {
+                                                                     tgt.anrm = ax2
+                                                                 } else {
+                                                                     // TANGENT deltas + unknown keys:
+                                                                     // recognized-but-unapplied (see
+                                                                     // GtTargetRef); reported per key.
+                                                                     tgt.ignored = tgt.ignored + 1u64
+                                                                 }
+                                                             }
+                                                         }
+                                                         f2 = fs2.next(tenv)
+                                                     }
+                                                     prim.tgts.push(tgt)
+                                                 }
+                                                 ti = ti + 1u64
+                                             }
+                                             if prim.tgts.len() > GLTF_MORPH_MAX_TARGETS {
+                                                 err = GLTF_E_MORPH
+                                                 return .None
+                                             }
+                                         }
+                                     }
+                                     let ix = pentry.get("indices")
                                     if ix.is_some() {
                                         if ix is .Some(ixn) {
                                             let ival = ixn.as_i64()
@@ -1354,9 +1532,48 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                 }
                                 pi = pi + 1u64
                             }
+                         }
+                     }
+                    // mesh.weights (morph arc): default weights for this
+                    // mesh's morph targets. Finiteness refuses here
+                    // (GLTF_E_MORPH); length rules resolve in build against
+                    // the fed primitives' target counts (a present array
+                    // must match EVERY targeted primitive it feeds;
+                    // target-less primitives leave it unused).
+                    let mweights = Vec.new<f32>()
+                    let mwn = entry.get("weights")
+                    if mwn.is_some() {
+                        if mwn is .Some(mwnv) {
+                            if !mwnv.is_array() {
+                                err = GLTF_E_FIELD
+                                return .None
+                            }
+                            let mwi = 0u64
+                            while mwi < mwnv.len() {
+                                let mwen = mwnv.at(mwi)
+                                if mwen.is_none() {
+                                    err = GLTF_E_FIELD
+                                    return .None
+                                }
+                                if mwen is .Some(mwvn) {
+                                    let mwv = mwvn.as_f64()
+                                    if mwv.is_none() {
+                                        err = GLTF_E_FIELD
+                                        return .None
+                                    }
+                                    if mwv is .Some(mwx) {
+                                        if !gt_finite(mwx) {
+                                            err = GLTF_E_MORPH
+                                            return .None
+                                        }
+                                        mweights.push(mwx.to_f32())
+                                    }
+                                }
+                                mwi = mwi + 1u64
+                            }
                         }
                     }
-                    meshes.push(GtMeshRaw { prims: prims })
+                    meshes.push(GtMeshRaw { prims: prims, weights: mweights })
                 }
                 mi = mi + 1u64
             }
@@ -1381,17 +1598,52 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                 }
                 if en is .Some(entry) {
                     if gt_obj_ext_refuse(entry, mut err) { return .None }
-                    // node.weights (morph targets): OUT - refuse (deferred
-                    // feature; the GLTF_E_SKIN code covers the weights class).
+                    // node.weights (morph targets): LANDED in the morph arc
+                    // (the R125 GLTF_E_SKIN refusal flipped - documented pin
+                    // change). Captured as a raw f32 stream: finiteness
+                    // refuses here (GLTF_E_MORPH); length rules resolve in
+                    // build against the node's mesh primitives' target
+                    // counts. A node whose mesh exposes NO targeted
+                    // primitives leaves these unused (vacuous acceptance -
+                    // the JOINTS_0-on-unskinned precedent).
+                    let node_w = Vec.new<f32>()
+                    let wn = entry.get("weights")
+                    if wn.is_some() {
+                        if wn is .Some(wnv) {
+                            if !wnv.is_array() {
+                                err = GLTF_E_FIELD
+                                return .None
+                            }
+                            let wi = 0u64
+                            while wi < wnv.len() {
+                                let wen = wnv.at(wi)
+                                if wen.is_none() {
+                                    err = GLTF_E_FIELD
+                                    return .None
+                                }
+                                if wen is .Some(wvn) {
+                                    let wv = wvn.as_f64()
+                                    if wv.is_none() {
+                                        err = GLTF_E_FIELD
+                                        return .None
+                                    }
+                                    if wv is .Some(wx) {
+                                        if !gt_finite(wx) {
+                                            err = GLTF_E_MORPH
+                                            return .None
+                                        }
+                                        node_w.push(wx.to_f32())
+                                    }
+                                }
+                                wi = wi + 1u64
+                            }
+                        }
+                    }
                     // node.skin: CAPTURED here as a SOURCE-space reference;
                     // table presence + structure + reachability validate in
                     // the build phase (GLTF_E_SKIN class - an absent-table or
                     // OOR reference refuses there, preserving the pre-arc
                     // rejection contract for malformed skin refs).
-                    if entry.get("weights").is_some() {
-                        err = GLTF_E_SKIN
-                        return .None
-                    }
                     let skin_ref = gt_i64f(entry, "skin", -1i64, mut err)
                     if gt_fail(err) { return .None }
                     if skin_ref < -1i64 {
@@ -1552,7 +1804,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                         node_pq = q
                         node_ps = v3(sx.to_f32(), sy.to_f32(), sz.to_f32())
                     }
-                    nodes.push(GtNodeRaw { name: name, mesh: mesh, children: children, local: local, skin: skin_ref, pt: node_pt, pq: node_pq, ps: node_ps })
+                    nodes.push(GtNodeRaw { name: name, mesh: mesh, children: children, local: local, skin: skin_ref, pt: node_pt, pq: node_pq, ps: node_ps, weights: node_w })
                 }
                 ni = ni + 1u64
             }
@@ -1774,7 +2026,9 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
     //   MALFORMED structure refuses GLTF_E_ANIMATION (the animation DOMAIN
     //     class; container-type errors stay GLTF_E_FIELD like every other
     //     table). CUBICSPLINE refuses here (loud deferral, mirroring the
-    //     non-PNG texture refusal); "weights" channels refuse (morph OUT).
+    //     non-PNG texture refusal). "weights" channels ACCEPT since the
+    //     morph arc (the R125 refusal flipped): build resolves their
+    //     componentCount against the target node's morph target count.
     //   Accessor SPAN/count/monotonicity/finiteness checks happen in build
     //   (where buffers are validated); roles/ranges/enums here.
     let anims_raw = Vec.new<GtAnimRaw>()
@@ -1869,7 +2123,23 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                             return .None
                                         }
                                         let oa = accs[output.to_u64()]
-                                        if (oa.ncomp != 3u64 && oa.ncomp != 4u64) || oa.ct != 5126u64 {
+                                        // Output role (morph arc relaxation): FLOAT or an integer
+                                        // weight-stream type (BYTE/UBYTE/SHORT/USHORT - normalized
+                                        // legal on integers, illegal on FLOAT), dimension 1..4.
+                                        // The PATH-SPECIFIC demands resolve in build where the
+                                        // channel path is known: TRS paths demand FLOAT VEC3/VEC4
+                                        // (the pre-relaxation contract, moved not dropped),
+                                        // weights paths demand componentCount == the target
+                                        // node's morph target count. MAT4/INT/UINT refuse here
+                                        // (unrepresentable as animation output).
+                                        if (oa.ncomp < 1u64 || oa.ncomp > 4u64)
+                                            || (oa.ct != 5126u64 && oa.ct != 5120u64 && oa.ct != 5121u64 && oa.ct != 5122u64 && oa.ct != 5123u64) {
+                                            err = GLTF_E_ANIMATION
+                                            return .None
+                                        }
+                                        if oa.norm && oa.ct == 5126u64 {
+                                            // normalized is meaningless on FLOAT (house rule,
+                                            // mirrors gt_check_attr_role's WEIGHTS_0 check).
                                             err = GLTF_E_ANIMATION
                                             return .None
                                         }
@@ -1980,20 +2250,25 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                                     return .None
                                                 }
                                                 if ps is .Some(psv) {
-                                                    if psv == "translation" {
-                                                        tpath = 0i64
-                                                    } else if psv == "rotation" {
-                                                        tpath = 1i64
-                                                    } else if psv == "scale" {
-                                                        tpath = 2i64
-                                                    } else if psv == "weights" {
-                                                        // Morph targets OUT: refuse loud.
-                                                        err = GLTF_E_ANIMATION
-                                                        return .None
-                                                    } else {
-                                                        err = GLTF_E_ANIMATION
-                                                        return .None
-                                                    }
+                                                     if psv == "translation" {
+                                                         tpath = 0i64
+                                                     } else if psv == "rotation" {
+                                                         tpath = 1i64
+                                                     } else if psv == "scale" {
+                                                         tpath = 2i64
+                                                     } else if psv == "weights" {
+                                                         // Morph arc: weights channels ACCEPTED
+                                                         // (the R125 refusal flipped - documented
+                                                         // pin change). Build validates the
+                                                         // sampler's componentCount against the
+                                                         // target node's morph target count and
+                                                         // refuses channels with nothing to
+                                                         // drive (GLTF_E_ANIMATION class).
+                                                         tpath = 3i64
+                                                     } else {
+                                                         err = GLTF_E_ANIMATION
+                                                         return .None
+                                                     }
                                                 }
                                             }
                                         }
@@ -2379,8 +2654,10 @@ fn gt_read_indices(acc: GtAcc, bv: GtBv, buf: [u8], vert_n: u64, mut out: Vec<u6
 
 /// Split one primitive's triangles into capacity-safe chunks (see module
 /// note): greedy accumulation, boundary vertex duplication, chunk-local index
-/// remap. Appends GltfMeshRec records to `out`.
-fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, idx: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
+/// remap. Morph delta streams (mpos/mnrm, target-major GLOBAL-vertex aligned)
+/// ride through by global id exactly like the skin-vert stream. Appends
+/// GltfMeshRec records to `out`.
+fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, idx: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mpos: Vec<Vec3>, mnrm: Vec<Vec3>, mw: Vec<f32>, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
     let vert_n = pos.len()
     let tri_n = idx.len() / 3u64
     let map = Vec.filled<i64>(vert_n, -1i64)
@@ -2398,7 +2675,7 @@ fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, idx: Vec<u64>, n
         let new_n = na + nb + nc
         if cur_v.len() + new_n > MESH_MAX_VERTS || cur_i.len() + 3u64 > MESH_MAX_IDX {
             if cur_v.len() > 0u64 {
-                gt_emit_chunk(pos, nrm, uv, cur_v, cur_i, node_i, mat_i, sv, skin_i, mut out, mut err)
+                gt_emit_chunk(pos, nrm, uv, cur_v, cur_i, node_i, mat_i, sv, skin_i, mpos, mnrm, mw, mut out, mut err)
                 if gt_fail(err) { return .None }
             }
             cur_v = Vec.new<u64>()
@@ -2426,7 +2703,7 @@ fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, idx: Vec<u64>, n
         t = t + 1u64
     }
     if cur_v.len() > 0u64 {
-        gt_emit_chunk(pos, nrm, uv, cur_v, cur_i, node_i, mat_i, sv, skin_i, mut out, mut err)
+        gt_emit_chunk(pos, nrm, uv, cur_v, cur_i, node_i, mat_i, sv, skin_i, mpos, mnrm, mw, mut out, mut err)
         if gt_fail(err) { return .None }
     }
     return .Some(())
@@ -2435,10 +2712,28 @@ fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, idx: Vec<u64>, n
 /// Build one Mesh record from a chunk's vertex list (global ids) + local
 /// index list; appends to `out`. Skin data (when the record is skinned) is
 /// copied per chunk-local vertex by GLOBAL id (boundary duplication carries
-/// joint/weight data verbatim, exactly like pos/nrm/uv).
-fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, cur_v: Vec<u64>, cur_i: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
+/// joint/weight data verbatim, exactly like pos/nrm/uv); morph delta streams
+/// copy the same way (target-major, chunk-local output layout).
+fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, cur_v: Vec<u64>, cur_i: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mpos: Vec<Vec3>, mnrm: Vec<Vec3>, mw: Vec<f32>, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
     let m = mesh_new()
     let svs = Vec.new<GltfSkinVert>()
+    // Morph streams: target-major flat, chunk-local vertex order (the record
+    // layout gltf_morph_local reads: [j * vert_n + vi]).
+    let vn_g = pos.len()
+    let t_n = mw.len()
+    let mps = Vec.new<Vec3>()
+    let mns = Vec.new<Vec3>()
+    let mj = 0u64
+    while mj < t_n {
+        let mvi = 0u64
+        while mvi < cur_v.len() {
+            let g = cur_v[mvi]
+            mps.push(mpos[mj * vn_g + g])
+            mns.push(mnrm[mj * vn_g + g])
+            mvi = mvi + 1u64
+        }
+        mj = mj + 1u64
+    }
     let vi = 0u64
     while vi < cur_v.len() {
         let g = cur_v[vi]
@@ -2462,7 +2757,7 @@ fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, cur_v: Vec<u64>,
         }
         ii = ii + 1u64
     }
-    out.push(GltfMeshRec { mesh: m, material: mat_i, node: node_i, skin: skin_i, skin_verts: svs })
+    out.push(GltfMeshRec { mesh: m, material: mat_i, node: node_i, skin: skin_i, skin_verts: svs, morph_pos: mps, morph_nrm: mns, morph_w: mw.clone() })
     return .Some(())
 }
 
@@ -2609,6 +2904,77 @@ fn gt_check_index_role(parsed: GtParsed, acc_i: i64, mut err: u64) -> bool {
     return true
 }
 
+/// ROLE validation for a MORPH delta accessor (morph arc): same shape as
+/// gt_check_attr_role but every violation refuses in the GLTF_E_MORPH class
+/// (the morph domain owns these accessors - the skin-attribute precedent).
+/// want_ncomp is 3 (POSITION/NORMAL deltas); position=true additionally
+/// demands FLOAT + non-normalized (a POSITION delta IS a position stream).
+fn gt_check_morph_role(parsed: GtParsed, acc_i: i64, want_ncomp: u64, position: bool, mut err: u64) -> bool {
+    if acc_i < 0i64 || acc_i.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_MORPH
+        return false
+    }
+    let acc = parsed.accs[acc_i.to_u64()]
+    if acc.ncomp != want_ncomp {
+        err = GLTF_E_MORPH
+        return false
+    }
+    if position {
+        if acc.ct != 5126u64 || acc.norm {
+            err = GLTF_E_MORPH
+            return false
+        }
+    } else {
+        if gt_comp_size(acc.ct) == 0u64 {
+            err = GLTF_E_MORPH
+            return false
+        }
+        if acc.norm && acc.ct == 5126u64 {
+            err = GLTF_E_MORPH
+            return false
+        }
+    }
+    return true
+}
+
+/// Span validation for a MORPH delta accessor: same shape as
+/// gt_check_skin_span but every violation refuses in the GLTF_E_MORPH class.
+fn gt_check_morph_span(parsed: GtParsed, acc_i: i64, mut err: u64) -> bool {
+    if acc_i < 0i64 || acc_i.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_MORPH
+        return false
+    }
+    let acc = parsed.accs[acc_i.to_u64()]
+    if acc.bv < 0i64 || acc.bv.to_u64() >= parsed.bvs.len() {
+        err = GLTF_E_MORPH
+        return false
+    }
+    let bv = parsed.bvs[acc.bv.to_u64()]
+    let cs = gt_comp_size(acc.ct)
+    if cs == 0u64 {
+        err = GLTF_E_MORPH
+        return false
+    }
+    if acc.count == 0u64 {
+        err = GLTF_E_MORPH
+        return false
+    }
+    let elem = cs * acc.ncomp
+    if bv.stride != 0u64 {
+        if bv.stride < elem || bv.stride % cs != 0u64 {
+            err = GLTF_E_MORPH
+            return false
+        }
+    }
+    let stride = if bv.stride == 0u64 { elem } else { bv.stride }
+    let last_end = bv.off + acc.off + (acc.count - 1u64) * stride + elem
+    if last_end > bv.off + bv.len {
+        err = GLTF_E_MORPH
+        return false
+    }
+    return true
+}
+
 /// Pad a short stream (missing NORMAL/UV) with zero vectors up to vert_n.
 fn gt_pad_zero(mut v: Vec<Vec3>, n: u64) {
     let z = v3(0.0f32, 0.0f32, 0.0f32)
@@ -2620,7 +2986,9 @@ fn gt_pad_zero(mut v: Vec<Vec3>, n: u64) {
 /// Process one primitive: role/span validation, stream reads, chunking.
 /// Appends records to `recs` and reports to `reports` (both mut borrows);
 /// None signals refusal (err set; the whole import aborts fail-closed).
-fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, skin_i: i64, joint_n: u64, mut recs: Vec<GltfMeshRec>, mut reports: Vec<GltfReport>, mut err: u64) -> Option<()> {
+/// nw/mw carry the OWNING NODE's node.weights and the referenced mesh's
+/// mesh.weights default-weight arrays (morph arc; empty = absent).
+fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, skin_i: i64, joint_n: u64, nw: Vec<f32>, mw: Vec<f32>, mut recs: Vec<GltfMeshRec>, mut reports: Vec<GltfReport>, mut err: u64) -> Option<()> {
     // Mode: only TRIANGLES (4) renders; every other enum value fails closed.
     // An absent mode is already normalized to the spec default 4 at parse.
     if prim.mode != 4i64 {
@@ -2815,8 +3183,96 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
             vi = vi + 1u64
         }
     }
+    // Morph target delta streams (morph arc): per-target POSITION/NORMAL
+    // delta accessors, role + span + count validated (GLTF_E_MORPH class
+    // throughout - the morph domain owns these accessors, the skin-attribute
+    // precedent). Streams align 1:1 with global vertex ids and ride through
+    // chunking by global id (boundary duplication carries them verbatim).
+    // Ignored target keys (TANGENT deltas, unknown keys) report per key.
+    let t_n = prim.tgts.len()
+    let mpos = Vec.new<Vec3>()
+    let mnrm = Vec.new<Vec3>()
+    let tj = 0u64
+    while tj < t_n {
+        let tgt = prim.tgts[tj]
+        let ig2 = 0u64
+        while ig2 < tgt.ignored {
+            reports.push(GltfReport { kind: GLTF_R_ATTR_IGNORED, index: prim_i })
+            ig2 = ig2 + 1u64
+        }
+        // POSITION delta (role mirrors the base POSITION attribute: FLOAT
+        // VEC3 non-normalized; a delta IS a position stream).
+        if !gt_check_morph_role(parsed, tgt.apos, 3u64, true, mut err) { return .None }
+        if !gt_check_morph_span(parsed, tgt.apos, mut err) { return .None }
+        let ad = parsed.accs[tgt.apos.to_u64()]
+        let bd = parsed.bvs[ad.bv.to_u64()]
+        let dpos = Vec.new<Vec3>()
+        gt_read_stream(ad, bd, parsed.bufs[bd.buf.to_u64()].data.view_of(), mut dpos, mut err)
+        if gt_fail(err) { return .None }
+        if dpos.len() != vert_n {
+            // Dimension mismatch: a delta stream must align 1:1 with the
+            // primitive's POSITION count.
+            err = GLTF_E_MORPH
+            return .None
+        }
+        // NORMAL delta (role mirrors the base NORMAL attribute; absent ->
+        // zero stream, so position-only targets keep base normals
+        // bit-exact through the blend kernel's zero-delta fast path).
+        let dnrm = Vec.new<Vec3>()
+        if tgt.anrm >= 0i64 {
+            if !gt_check_morph_role(parsed, tgt.anrm, 3u64, false, mut err) { return .None }
+            if !gt_check_morph_span(parsed, tgt.anrm, mut err) { return .None }
+            let an2 = parsed.accs[tgt.anrm.to_u64()]
+            let bn2 = parsed.bvs[an2.bv.to_u64()]
+            gt_read_stream(an2, bn2, parsed.bufs[bn2.buf.to_u64()].data.view_of(), mut dnrm, mut err)
+            if gt_fail(err) { return .None }
+            if dnrm.len() != vert_n {
+                err = GLTF_E_MORPH
+                return .None
+            }
+        }
+        gt_pad_zero(mut dnrm, vert_n)
+        let k2 = 0u64
+        while k2 < vert_n {
+            mpos.push(dpos[k2])
+            mnrm.push(dnrm[k2])
+            k2 = k2 + 1u64
+        }
+        tj = tj + 1u64
+    }
+    // Default-weight resolution (morph arc): node.weights OVERRIDES
+    // mesh.weights; zeros when neither is present. A present array must
+    // match THIS primitive's target count - which also catches multi-
+    // primitive meshes whose targeted primitives DISAGREE on the count (the
+    // mismatched primitive refuses); target-less primitives leave any
+    // weights unused (vacuous acceptance - the JOINTS_0-on-unskinned
+    // precedent). NOTE: an EMPTY weights array is indistinguishable from
+    // absent (both fall through to the next link / zeros).
+    let mw_def = Vec.new<f32>()
+    if t_n > 0u64 {
+        let has_nw = nw.len() > 0u64
+        if has_nw && nw.len() != t_n {
+            err = GLTF_E_MORPH
+            return .None
+        }
+        if !has_nw && mw.len() > 0u64 && mw.len() != t_n {
+            err = GLTF_E_MORPH
+            return .None
+        }
+        let k3 = 0u64
+        while k3 < t_n {
+            if has_nw {
+                mw_def.push(nw[k3])
+            } else if k3 < mw.len() {
+                mw_def.push(mw[k3])
+            } else {
+                mw_def.push(0.0f32)
+            }
+            k3 = k3 + 1u64
+        }
+    }
     // Chunk + emit records.
-    gt_chunk_prim(pos, nrm, uv, idx, node_i, prim.mat, sverts, skin_i, mut recs, mut err)
+    gt_chunk_prim(pos, nrm, uv, idx, node_i, prim.mat, sverts, skin_i, mpos, mnrm, mw_def, mut recs, mut err)
     if gt_fail(err) { return .None }
     return .Some(())
 }
@@ -3221,14 +3677,26 @@ fn gt_build(parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
             }
             let bv_o = parsed.bvs[ao_acc.bv.to_u64()]
             let odata = parsed.bufs[bv_o.buf.to_u64()].data.view_of()
-            let ostride = if bv_o.stride == 0u64 { 4u64 * ao_acc.ncomp } else { bv_o.stride }
+            // Output component size (morph arc): FLOAT keeps the pre-existing
+            // raw-f32 read BIT-EXACTLY (same offset expression); integer
+            // weight-stream types (BYTE/UBYTE/SHORT/USHORT, normalized legal)
+            // decode through gt_decode - the SAME expression tree every other
+            // integer role uses. The parse-time role check guarantees a known
+            // component type here; the zero-size guard is a defensive floor.
+            let ocs = gt_comp_size(ao_acc.ct)
+            if ocs == 0u64 {
+                err = GLTF_E_ANIMATION
+                return .None
+            }
+            let ostride = if bv_o.stride == 0u64 { ocs * ao_acc.ncomp } else { bv_o.stride }
             let vals = Vec.new<f32>()
             let vo = 0u64
             while vo < ao_acc.count {
                 let base = bv_o.off + ao_acc.off + vo * ostride
                 let ci = 0u64
                 while ci < ao_acc.ncomp {
-                    let cv = gt_f32le(odata, base + ci * 4u64)
+                    let at_o = base + ci * ocs
+                    let cv = if ao_acc.ct == 5126u64 { gt_f32le(odata, at_o) } else { gt_decode(ao_acc.ct, ao_acc.norm, odata, at_o) }
                     if cv.is_none() {
                         err = GLTF_E_ANIMATION
                         return .None
@@ -3256,10 +3724,54 @@ fn gt_build(parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
                 err = GLTF_E_ANIMATION
                 return .None
             }
-            let want = if chr.path == 1i64 { 4u64 } else { 3u64 }
-            if samp_out[chr.sampler].ncomp != want {
-                err = GLTF_E_ANIMATION
-                return .None
+            if chr.path == 3i64 {
+                // Weights channel (morph arc - the R125 refusal flipped): the
+                // target node's mesh must expose morph targets, every
+                // targeted primitive must agree on the count, and the
+                // sampler's componentCount must equal it (the R125
+                // output-dim-vs-path check extended to the weights path). A
+                // meshless target node or a target-less mesh leaves the
+                // channel with nothing to drive -> refuse (fail-closed).
+                let mref = parsed.nodes[chr.node.to_u64()].mesh
+                if mref < 0i64 || mref.to_u64() >= parsed.meshes.len() {
+                    err = GLTF_E_ANIMATION
+                    return .None
+                }
+                let t_count = -1i64
+                let wpn = parsed.meshes[mref.to_u64()].prims.len()
+                let wpi = 0u64
+                while wpi < wpn {
+                    let tc = parsed.meshes[mref.to_u64()].prims[wpi].tgts.len()
+                    if tc > 0u64 {
+                        if t_count < 0i64 {
+                            t_count = tc.to_i64()
+                        } else if t_count != tc.to_i64() {
+                            err = GLTF_E_ANIMATION
+                            return .None
+                        }
+                    }
+                    wpi = wpi + 1u64
+                }
+                if t_count <= 0i64 || samp_out[chr.sampler].ncomp != t_count.to_u64() {
+                    err = GLTF_E_ANIMATION
+                    return .None
+                }
+            } else {
+                // TRS paths: the pre-relaxation contract (FLOAT VEC3/VEC4
+                // outputs). The FLOAT demand moved from parse time to here:
+                // the relaxed parse check admits integer weight-stream types
+                // for weights channels, so each channel now enforces its own
+                // path's role (same GLTF_E_ANIMATION code, same refusals).
+                let want = if chr.path == 1i64 { 4u64 } else { 3u64 }
+                if samp_out[chr.sampler].ncomp != want {
+                    err = GLTF_E_ANIMATION
+                    return .None
+                }
+                let oacc = parsed.accs[ar.samplers[chr.sampler].output.to_u64()]
+                if oacc.ct != 5126u64 {
+                    err = GLTF_E_ANIMATION
+                    return .None
+                }
             }
             chan_out.push(GltfChan { sampler: chr.sampler, node: out_idx[chr.node.to_u64()].to_i64(), path: chr.path })
             chi = chi + 1u64
@@ -3305,7 +3817,11 @@ fn gt_build(parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
             let pi = 0u64
             while pi < pn {
                 let prim = parsed.meshes[mi].prims[pi]
-                let handled = gt_process_prim(prim, pi, parsed, out_idx[n].to_i64(), skin_out, joint_n, mut recs, mut reports, mut err)
+                // Default-weight arrays ride through (morph arc): the node's
+                // node.weights + the referenced mesh's mesh.weights; the
+                // per-primitive resolution (override chain + length rules)
+                // lives in gt_process_prim.
+                let handled = gt_process_prim(prim, pi, parsed, out_idx[n].to_i64(), skin_out, joint_n, nr.weights, parsed.meshes[mi].weights, mut recs, mut reports, mut err)
                 if handled.is_none() { return .None }
                 pi = pi + 1u64
             }
@@ -3516,14 +4032,23 @@ pub fn gltf_pose_at(imp: GltfImport, anim_i: i64, t: f32) -> Option<Vec<GltfPose
             while c < imp.anims[ai_u].channels.len() {
                 let ch = imp.anims[ai_u].channels[c]
                 if ch.node == n.to_i64() {
-                    animated = true
                     if ch.path == 0i64 {
+                        animated = true
                         pt = gltf_samp_sample_vec3(imp.anims[ai_u].samplers[ch.sampler], t)
                     } else if ch.path == 1i64 {
+                        animated = true
                         pq = gltf_samp_sample_quat(imp.anims[ai_u].samplers[ch.sampler], t)
-                    } else {
+                    } else if ch.path == 2i64 {
+                        animated = true
                         ps = gltf_samp_sample_vec3(imp.anims[ai_u].samplers[ch.sampler], t)
                     }
+                    // path 3 (weights, morph arc): TRS-NEUTRAL - it does not
+                    // mark the node animated, so the unanimated-pose
+                    // bit-identity pin holds for weights-only channels too
+                    // (matrix-defined nodes included: their static local is
+                    // reused verbatim, never recomposed from an approximate
+                    // decomposition). Weights sampling lives in
+                    // gltf_morph_weights_at.
                 }
                 c = c + 1u64
             }
@@ -3569,11 +4094,20 @@ fn gt_blend_weights(w0: f32, w1: f32, w2: f32, w3: f32, bones: Vec<Mat4>, bone_b
 /// refusals are unreachable by invariant (unchecked by design - there is no
 /// error channel in a Mesh-returning pure function).
 fn gt_bake_skinned(rec: GltfMeshRec, bones: Vec<Mat4>, bone_base: u64) -> Mesh {
+    return gt_bake_skinned_mesh(rec.mesh, rec.skin_verts, bones, bone_base)
+}
+
+/// The LBS bake kernel over an arbitrary source Mesh + skin-vert stream
+/// (morph arc refactor: the morph+skin sequential composition feeds the
+/// MORPHED local mesh through the exact same kernel - the expression tree
+/// is byte-identical to the pre-refactor gt_bake_skinned body, so
+/// gltf_skinned_world_meshes stays bit-exact). See the section banner.
+fn gt_bake_skinned_mesh(src: Mesh, svs: Vec<GltfSkinVert>, bones: Vec<Mat4>, bone_base: u64) -> Mesh {
     let m = mesh_new()
     let vi = 0u64
-    while vi < rec.mesh.vert_n {
-        let vt = rec.mesh.verts[vi]
-        let sv = rec.skin_verts[vi]
+    while vi < src.vert_n {
+        let vt = src.verts[vi]
+        let sv = svs[vi]
         let w0 = sv.weights[0]
         let w1 = sv.weights[1]
         let w2 = sv.weights[2]
@@ -3592,11 +4126,189 @@ fn gt_bake_skinned(rec: GltfMeshRec, bones: Vec<Mat4>, bone_base: u64) -> Mesh {
         vi = vi + 1u64
     }
     let ii = 0u64
+    while ii < src.idx_n {
+        mesh_add_idx(mut m, src.idx[ii])
+        ii = ii + 1u64
+    }
+    return m
+}
+
+// ---------------------------------------------------------------------------
+// CPU MORPH APPLICATION (morph arc).
+// ---------------------------------------------------------------------------
+//
+// BLEND MATH (glTF 2.0 morph semantics, pinned by oracle tests):
+//   p' = p + sum_j w_j * dp_j        (POSITION deltas are ADDITIVE; fixed
+//                                     target order 0..T-1, per-component
+//                                     accumulation acc = acc + w_j * dp_j -
+//                                     the oracle mirrors ONE expression tree)
+//   n' = normalize(n + sum_j w_j * dn_j)   (NORMAL deltas; renormalized ONLY
+//                                     when the blended delta is nonzero - a
+//                                     zero delta sum emits the base normal
+//                                     BIT-EXACTLY, so position-only morphs
+//                                     keep normals bit-faithful at every
+//                                     weight. Documented approximation vs
+//                                     true normal-matrix treatment.)
+// IDENTITY FAST PATH: all weights exactly zero emit the base vertex
+// BIT-EXACTLY (the w=0 oracle witness; also shields the identity from
+// non-finite delta bytes in adversarial buffers - the base POSITION stream
+// is not finiteness-checked, house status quo). Zero positional-delta sums
+// likewise emit the base position verbatim (no -0.0 + 0.0 sign flips).
+// WEIGHTS ARE NOT NORMALIZED (unlike the skin arc): morph weights are
+// direct blend coefficients per spec - no sum guard, no fallback (negative
+// or >1 weights are legal numbers; the blend is linear either way).
+// COMBINATION: morph + skin on one primitive composes SEQUENTIALLY
+// morph-first-then-skin (deltas are authored in rest space; the mainstream
+// convention) via gt_bake_skinned_mesh over the morphed local mesh.
+// Determinism: fixed loop orders, no RNG/clock/hash - same input + same
+// weights -> identical vertex bytes; double-run bit-identical.
+// ---------------------------------------------------------------------------
+
+/// Blend morph deltas into a record's LOCAL-space mesh (topology preserved).
+/// w must have length == target count (caller-guaranteed: the public entries
+/// validate; an internal mismatch would be an OOB read - the guards live at
+/// the API boundary). See the section banner for the math.
+fn gt_morph_local(rec: GltfMeshRec, w: Vec<f32>) -> Mesh {
+    let m = mesh_new()
+    let t_n = rec.morph_w.len()
+    let vn = rec.mesh.vert_n
+    let vi = 0u64
+    while vi < vn {
+        let vt = rec.mesh.verts[vi]
+        // Identity fast path: every weight exactly zero -> base vertex.
+        let fz = true
+        let fj = 0u64
+        while fj < t_n {
+            if w[fj] != 0.0f32 { fz = false }
+            fj = fj + 1u64
+        }
+        if fz {
+            mesh_add_vert(mut m, vt.pos, vt.normal, vt.u, vt.v)
+        } else {
+            // Positional delta accumulation (fixed target order).
+            let dpx = 0.0f32
+            let dpy = 0.0f32
+            let dpz = 0.0f32
+            let dj = 0u64
+            while dj < t_n {
+                let d = rec.morph_pos[dj * vn + vi]
+                let wj = w[dj]
+                dpx = dpx + wj * d.x
+                dpy = dpy + wj * d.y
+                dpz = dpz + wj * d.z
+                dj = dj + 1u64
+            }
+            // Normal delta accumulation (same order/expression tree).
+            let dnx = 0.0f32
+            let dny = 0.0f32
+            let dnz = 0.0f32
+            let nj = 0u64
+            while nj < t_n {
+                let d = rec.morph_nrm[nj * vn + vi]
+                let wj = w[nj]
+                dnx = dnx + wj * d.x
+                dny = dny + wj * d.y
+                dnz = dnz + wj * d.z
+                nj = nj + 1u64
+            }
+            // Zero-delta fast paths keep the base components BIT-EXACT.
+            let np = if dpx == 0.0f32 && dpy == 0.0f32 && dpz == 0.0f32 { vt.pos } else { v3(vt.pos.x + dpx, vt.pos.y + dpy, vt.pos.z + dpz) }
+            let nn = if dnx == 0.0f32 && dny == 0.0f32 && dnz == 0.0f32 { vt.normal } else { v3_norm(v3(vt.normal.x + dnx, vt.normal.y + dny, vt.normal.z + dnz)) }
+            mesh_add_vert(mut m, np, nn, vt.u, vt.v)
+        }
+        vi = vi + 1u64
+    }
+    let ii = 0u64
     while ii < rec.mesh.idx_n {
         mesh_add_idx(mut m, rec.mesh.idx[ii])
         ii = ii + 1u64
     }
     return m
+}
+
+/// Sample one LINEAR or STEP morph-weight stream at time t (morph arc;
+/// clamped ends; STEP holds left; the u == 0 fast path returns key values
+/// BIT-EXACTLY). Generic component count: weights channels carry
+/// componentCount == the target node's morph target count (<= 4 by the
+/// format's accessor types). Degenerate roles (empty stream / zero ncomp)
+/// yield an EMPTY vector - unreachable from validated imports (build
+/// guarantees count >= 1 and ncomp == target count >= 1); fail-safe only.
+/// LINEAR formula pinned: a + (b - a) * u (mirrors gltf_samp_sample_vec3).
+pub fn gltf_samp_sample_weights(s: GltfSamp, t: f32) -> Vec<f32> {
+    let n = s.ncomp
+    if n == 0u64 || s.times.len() == 0u64 { return Vec.new<f32>() }
+    let br = gt_bracket(s.times.view_of(), t)
+    let i0 = br.0
+    let o0 = i0 * n
+    let out = Vec.new<f32>()
+    let c = 0u64
+    while c < n {
+        if s.step || br.2 == 0.0f32 {
+            out.push(s.vals[o0 + c])
+        } else {
+            let o1 = br.1 * n
+            out.push(s.vals[o0 + c] + (s.vals[o1 + c] - s.vals[o0 + c]) * br.2)
+        }
+        c = c + 1u64
+    }
+    return out
+}
+
+/// Sampled morph weights per OUTPUT-space node at time t (morph arc;
+/// mirrors gltf_pose_at's shape). Entry j of a node's vector is the weight
+/// of morph target j; an EMPTY vector means no "weights" channel targets
+/// the node (the record's DEFAULT weights apply - gltf_pose_world_meshes
+/// composes sampled-over-default). anim_i == -1 samples the static pose
+/// (every entry empty). An OOR anim_i returns None. Multiple weights
+/// channels on one node: LAST wins (documented; mirrors the TRS channel
+/// overwrite semantics of gltf_pose_at).
+pub fn gltf_morph_weights_at(imp: GltfImport, anim_i: i64, t: f32) -> Option<Vec<Vec<f32>>> {
+    if anim_i < -1i64 { return .None }
+    if anim_i >= 0i64 && anim_i.to_u64() >= imp.anims.len() { return .None }
+    let out = Vec.new<Vec<f32>>()
+    let n = 0u64
+    while n < imp.nodes.len() {
+        let last_samp = -1i64
+        if anim_i >= 0i64 {
+            let ai_u = anim_i.to_u64()
+            let c = 0u64
+            while c < imp.anims[ai_u].channels.len() {
+                let ch = imp.anims[ai_u].channels[c]
+                if ch.path == 3i64 && ch.node == n.to_i64() {
+                    // Last-wins: keep scanning (later channels overwrite).
+                    last_samp = ch.sampler.to_i64()
+                }
+                c = c + 1u64
+            }
+        }
+        let wv = Vec.new<f32>()
+        if last_samp >= 0i64 {
+            let sw = gltf_samp_sample_weights(imp.anims[anim_i.to_u64()].samplers[last_samp.to_u64()], t)
+            let k = 0u64
+            while k < sw.len() {
+                wv.push(sw[k])
+                k = k + 1u64
+            }
+        }
+        out.push(wv)
+        n = n + 1u64
+    }
+    return .Some(out)
+}
+
+/// Render-ready morph extraction for ONE record (morph arc; the oracle/
+/// verification entry, sibling to gltf_world_meshes): blend the deltas in
+/// LOCAL space, then apply the owning node's world transform (mesh_transform
+/// convention). weights length must equal the record's target count (an OOR
+/// mesh_i or a length mismatch returns None). w=0 reproduces the unmorphed
+/// record BIT-EXACTLY through the identity fast path (pinned); a target-less
+/// record with an empty weights vector likewise passes through unchanged.
+pub fn gltf_morphed_world_meshes(imp: GltfImport, mesh_i: i64, weights: Vec<f32>) -> Option<Mesh> {
+    if mesh_i < 0i64 || mesh_i.to_u64() >= imp.meshes.len() { return .None }
+    let rec = imp.meshes[mesh_i.to_u64()]
+    if weights.len() != rec.morph_w.len() { return .None }
+    let ml = gt_morph_local(rec, weights)
+    return .Some(mesh_transform(ml, imp.nodes[rec.node.to_u64()].world))
 }
 
 /// Render-ready extraction WITH animation + skinning (the play/step entry
@@ -3652,6 +4364,97 @@ pub fn gltf_skinned_world_meshes(imp: GltfImport, anim_i: i64, t: f32) -> Option
                 out.push(mesh_transform(rec.mesh, wp[rec.node.to_u64()]))
             } else {
                 out.push(gt_bake_skinned(rec, bones, bone_base[rec.skin.to_u64()]))
+            }
+            r = r + 1u64
+        }
+        return .Some(out)
+    }
+    return .None
+}
+
+/// Render-ready extraction WITH animation + morphing + skinning (the play
+/// entry point; sibling to gltf_skinned_world_meshes): each record becomes
+/// a WORLD-space Mesh. Morph records bake CPU delta blending at the
+/// EFFECTIVE weights (a sampled "weights" channel on the owning node
+/// OVERRIDES the record's defaults - gltf_morph_weights_at); skinned
+/// records bake CPU LBS (unchanged math); records with BOTH compose
+/// SEQUENTIALLY morph-first-then-skin (deltas are authored in rest space;
+/// the mainstream convention - documented). anim_i == -1 samples the static
+/// pose, in which case this is BIT-IDENTICAL to gltf_skinned_world_meshes
+/// for morph-free imports (pinned) and applies default-weight morphs
+/// otherwise. An OOR anim_i returns None. Draw with vp = proj*view (no
+/// model matrix); material indices stay in imp.meshes[i].material.
+pub fn gltf_pose_world_meshes(imp: GltfImport, anim_i: i64, t: f32) -> Option<Vec<Mesh>> {
+    let poses = gltf_pose_at(imp, anim_i, t)
+    if poses.is_none() { return .None }
+    let wts = gltf_morph_weights_at(imp, anim_i, t)
+    if wts.is_none() { return .None }
+    if poses is .Some(pv) && wts is .Some(wvv) {
+        // Animated world transforms (identical construction to
+        // gltf_skinned_world_meshes: BFS order parents-precede-children;
+        // unanimated nodes reuse their static local verbatim, so the
+        // anim_i == -1 path reproduces the flat lane bit-exactly).
+        let wp = Vec.new<Mat4>()
+        let n = 0u64
+        while n < pv.len() {
+            let nd = imp.nodes[n]
+            let pn = pv[n]
+            let lm = if pn.animated {
+                mat4_mul(mat4_mul(mat4_translate(pn.t), quat_to_mat4(pn.q)), mat4_scale(pn.s))
+            } else {
+                nd.local
+            }
+            let w = if nd.parent < 0i64 { lm } else { mat4_mul(wp[nd.parent.to_u64()], lm) }
+            wp.push(w)
+            n = n + 1u64
+        }
+        // Bone matrices per skin (flat: skin-major, joint-slot minor) with
+        // per-skin base offsets for the bake.
+        let bone_base = Vec.new<u64>()
+        let bones = Vec.new<Mat4>()
+        let sk = 0u64
+        while sk < imp.skins.len() {
+            let skin = imp.skins[sk]
+            bone_base.push(bones.len())
+            let j = 0u64
+            while j < skin.joints.len() {
+                let gw = wp[skin.joints[j]]
+                bones.push(mat4_mul(gw, skin.ibm[j]))
+                j = j + 1u64
+            }
+            sk = sk + 1u64
+        }
+        let out = Vec.new<Mesh>()
+        let r = 0u64
+        while r < imp.meshes.len() {
+            let rec = imp.meshes[r]
+            let has_morph = rec.morph_w.len() > 0u64
+            let has_skin = rec.skin >= 0i64
+            if has_morph {
+                // Effective weights: a sampled (non-empty) vector overrides
+                // the record's defaults. Length guard: by construction the
+                // sampled componentCount == target count (build validates
+                // against every targeted primitive of the node's mesh) and
+                // the defaults len == target count (import-time resolution);
+                // the guard is a loud fail-safe (None rather than an OOB
+                // read), not a live path.
+                let nw = wvv[rec.node.to_u64()]
+                let ew = if nw.len() > 0u64 { nw.clone() } else { rec.morph_w.clone() }
+                if ew.len() != rec.morph_w.len() { return .None }
+                if has_skin {
+                    // Sequential composition: morph FIRST (local/rest
+                    // space), then LBS over the morphed mesh (documented
+                    // convention; the kernel is the bit-exact refactor).
+                    let ml = gt_morph_local(rec, ew)
+                    out.push(gt_bake_skinned_mesh(ml, rec.skin_verts, bones, bone_base[rec.skin.to_u64()]))
+                } else {
+                    let ml = gt_morph_local(rec, ew)
+                    out.push(mesh_transform(ml, wp[rec.node.to_u64()]))
+                }
+            } else if has_skin {
+                out.push(gt_bake_skinned(rec, bones, bone_base[rec.skin.to_u64()]))
+            } else {
+                out.push(mesh_transform(rec.mesh, wp[rec.node.to_u64()]))
             }
             r = r + 1u64
         }

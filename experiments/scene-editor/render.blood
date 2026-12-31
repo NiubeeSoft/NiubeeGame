@@ -98,6 +98,14 @@ const WARN_B: u8 = 60u8
 const CUR_R: u8 = 250u8
 const CUR_G: u8 = 250u8
 const CUR_B: u8 = 250u8
+/// Ease pip color (Arc D deepening part 7): the 2x2 hint square painted over
+/// NON-LINEAR key markers. Distinct from every chrome color (WARN orange,
+/// cursor white, dim gray, accent blue, ink white, row highlight) so the
+/// pixel probes can count it as its own region; LINEAR keys paint NO pip,
+/// keeping every pre-ease frame byte-identical.
+const EASE_R: u8 = 90u8
+const EASE_G: u8 = 210u8
+const EASE_B: u8 = 130u8
 
 /// Uppercase ASCII for the case-insensitive bitmap font (font.blood's
 /// charset has no folding; lowercase would paint as blanks). Fail-closed:
@@ -507,6 +515,17 @@ fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: n
 /// mode's job); an explicit undoable "preview pose" op is a documented
 /// follow-up. Markers past the duration clamp to the right edge (fail-safe;
 /// keys beyond the duration are legal data but off-scale here).
+///
+/// PER-KEY EASE PIPS (Arc D deepening part 7): a key whose stored ease mode
+/// is NON-LINEAR additionally paints a 2x2 green pip (EASE_* palette) at the
+/// marker's upper right (mx+3, ry+5 - clear of the 4x4 marker body, the axis
+/// line and the row chrome, so the pip stays a countable distinct region).
+/// LINEAR keys (the declared default, .None) paint NO pip: every pre-ease
+/// frame stays byte-identical, and the T-pixels WARN-count probes keep their
+/// exact numbers. The CUR readout shows eased values automatically (it samples
+/// through the eased kernels). Rotation-lane keys carry NO markers yet (the
+/// scalar-lane-only marker walk predates this arc) - extending markers to the
+/// rot lane is a documented follow-up alongside handle editing.
 fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, anim_clip: str, anim_chan: str, anim_cursor: f32) {
     niubee.runtime.fb_fill_rect(mut fb, TL_X, TL_Y, TL_W, TL_H, PANEL_R, PANEL_G, PANEL_B)
     se_text(mut fb, "ANIM TIMELINE", (TL_X + 6u64).to_f32(), (TL_Y + 4u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
@@ -603,6 +622,8 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     niubee.runtime.fb_fill_rect(mut fb, cx, TL_ROW_Y, 1u64, band_h, CUR_R, CUR_G, CUR_B)
     // Pass 3 - key markers: 4x4 WARN squares centred on each row's axis at
     // the time-proportional x (rounded, clamped into [TL_TX0, TL_TX1]).
+    // Non-LINEAR keys add the 2x2 ease pip (Arc D deepening part 7) AFTER
+    // the square - same last-paint pass, so pips stay countable like markers.
     let r = 0u64
     while r < rmax {
         let tr = a.tracks[r]
@@ -615,6 +636,12 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
             if frac > 1.0f32 { frac = 1.0f32 }
             let mx = TL_TX0 + (frac * span + 0.5f32).to_u64()
             niubee.runtime.fb_fill_rect(mut fb, mx - 2u64, ry + 8u64, 4u64, 4u64, WARN_R, WARN_G, WARN_B)
+            let kev = tr.keys[k].ease
+            if kev is .Some(em) {
+                if em != niubee.runtime.SE_EASE_LINEAR {
+                    niubee.runtime.fb_fill_rect(mut fb, mx + 3u64, ry + 5u64, 2u64, 2u64, EASE_R, EASE_G, EASE_B)
+                }
+            }
             k = k + 1u64
         }
         r = r + 1u64

@@ -5060,3 +5060,454 @@ test "rigid: kinematic sphere platform rides the FROZEN solver - infinite-mass b
     assert rbt_close(ball.lin_vel.x, 7.0f32, 1.0e-3f32)
     assert ball.lin_vel.x > 0.0f32
 }
+
+/// B11 shared builders (named fns - the house rule bans local closures):
+/// a three-box exact-touching tower and the 30-deg tilted drop scene.
+fn rbt_b11_tower3() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < 3u64 {
+        assert rigid_add_box(mut w, i, v3(0.0f32, 0.5f32 + i.to_f32(), 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    return w
+}
+
+fn rbt_b11_tilted() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    w.bodies[0].orient = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 0.5235988f32)
+    return w
+}
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B11 WITNESSES: FEATURE-ATTACHED CONTACT MANIFOLDS.
+// ADDITIVE ONLY - zero deletions from the suite above; every pre-B11 pin
+// stands untouched (verified: the full suite passes unchanged under feature-
+// matched seeding - trajectories shift within the established bounds exactly
+// as the B5 arc's settle-tick shifts did).
+//
+// The witnesses pin: (1) the feature-ID pack values against hand-derived
+// expectations + measured clip-provenance transitions (the tie-break rules);
+// (2) the feature-matched seeding semantics at unit level (the matching key's
+// teeth - a slot-forcing mutation fires test 2 directly); (3) the feature
+// lane's removal-lifecycle integrity; (4) determinism with the feature lane
+// compared every step on a churn-heavy scene.
+// ============================================================================
+
+test "rigid: feature ids pin the clip pipeline's provenance with deterministic tie-breaks" {
+    // UNIT-LEVEL pins on rb_manifold_box_pair (namespace-visible kernel).
+    // MEASURED + HAND-DERIVED values (the pack: ref_b*1024 + ref_face*128 +
+    // inc_face*16 + prov, prov = incident-vertex index 0..3 or 4 + side*2 +
+    // ord for clip intersections):
+    let id = quat_identity()
+    let h = v3(0.5f32, 0.5f32, 0.5f32)
+    // --- Canonical stack: A (half 0.5) resting on B with pen 0.02, exact
+    // overlap. Parallel-face separations TIE (-pen each) -> RB_REF_FACE_TOL
+    // sends the reference to A; A's best face is -y (slot 3), B's most
+    // anti-parallel face is +y (slot 2); all four incident vertices survive
+    // (exact overlap -> no clipping) -> prov 0..3.
+    // Expected: 0*1024 + 3*128 + 2*16 + {0,1,2,3} = {416,417,418,419}.
+    let m1 = rb_manifold_box_pair(v3(0.0f32, 0.98f32, 0.0f32), h, id, v3(0.0f32, 0.0f32, 0.0f32), h, id)
+    assert m1.0 == 4u64
+    assert m1.6[0] == 416u32 && m1.6[1] == 417u32 && m1.6[2] == 418u32 && m1.6[3] == 419u32
+    // Normal FROM B TOWARD A = +Y (A sits on top).
+    assert m1.3.x == 0.0f32 && m1.3.y == 1.0f32 && m1.3.z == 0.0f32
+    // --- Clip-provenance transition: A shifted +0.004 in x (sub-slop) puts
+    // B's -x vertices outside A's -x reference side plane (slot k=2 of the
+    // reference face's edge cycle): those two incident vertices are replaced
+    // by side-plane intersections tagged 4 + 2*2 + {0,1} = {8,9}. The all-
+    // inside passes rotate the polygon and the clipping pass reorders it -
+    // MEASURED output order [t0, t1, X9, X8] = {416, 417, 425, 424}. This
+    // pin records the rotation sensitivity that makes slot-index matching
+    // churn (the B11 block's mechanism) AND the determinism of the result.
+    let m2 = rb_manifold_box_pair(v3(0.004f32, 0.98f32, 0.0f32), h, id, v3(0.0f32, 0.0f32, 0.0f32), h, id)
+    assert m2.0 == 4u64
+    assert m2.6[0] == 416u32 && m2.6[1] == 417u32 && m2.6[2] == 425u32 && m2.6[3] == 424u32
+    // --- Combinatorics-preserving shift: A shifted +0.3 (a REAL overhang,
+    // still only the -x side clipping) builds the SAME feature set - features
+    // track clip combinatorics, not shift magnitude.
+    let m3 = rb_manifold_box_pair(v3(0.3f32, 0.98f32, 0.0f32), h, id, v3(0.0f32, 0.0f32, 0.0f32), h, id)
+    assert m3.0 == 4u64
+    assert m3.6[0] == 416u32 && m3.6[1] == 417u32 && m3.6[2] == 425u32 && m3.6[3] == 424u32
+    // --- Reference-side FLIP: A yawed 10 deg about Z breaks the parallel-
+    // face tie and B's +y face wins the reference (MEASURED: ref_b bit set,
+    // ref_face 2, incident A's -y face 3, two penetrating incident vertices
+    // prov {2,3}): 1*1024 + 2*128 + 3*16 + {2,3} = {1330, 1331}. The flip
+    // changes the feature identity BY DESIGN (the carry drops - safe
+    // direction), and the bit layout records which side referenced.
+    let q10 = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 0.1745329f32)
+    let m4 = rb_manifold_box_pair(v3(0.0f32, 0.98f32, 0.0f32), h, q10, v3(0.0f32, 0.0f32, 0.0f32), h, id)
+    assert m4.0 == 2u64
+    assert m4.6[0] == 1330u32 && m4.6[1] == 1331u32
+    assert m4.6[2] == RB_FEAT_NONE && m4.6[3] == RB_FEAT_NONE
+    // --- Pack invariants over all four configurations: distinct active ids,
+    // all within the 11-bit pack range, sentinel beyond n_pts.
+    let ci = 0u64
+    while ci < 4u64 {
+        let m = if ci == 0u64 { m1 } else { if ci == 1u64 { m2 } else { if ci == 2u64 { m3 } else { m4 } } }
+        let np = m.0
+        let a = 0u64
+        while a < np {
+            assert m.6[a] < 2048u32
+            let b = a + 1u64
+            while b < np {
+                assert m.6[a] != m.6[b]
+                b = b + 1u64
+            }
+            a = a + 1u64
+        }
+        let z = np
+        while z < 4u64 {
+            assert m.6[z] == RB_FEAT_NONE
+            z = z + 1u64
+        }
+        ci = ci + 1u64
+    }
+}
+
+test "rigid: feature-matched seeding delivers carries by feature, not slot index" {
+    // UNIT-LEVEL pin of the matching key (the B11 teeth anchor): a hand-built
+    // cache record + contact list through rb_warm_seed directly. The record
+    // parks features 5 and 7 at slots 1 and 3; the contact asks for features
+    // [5, 7, 9] at slots [0, 1, 2] - feature matching must seed slot 0 from
+    // the record's slot 1, slot 1 from slot 3, and leave slot 2 cold (feature
+    // 9 absent). A slot-forcing mutation lands the values at the wrong slots
+    // and fails these assertions directly.
+    let dt = 1.0f32 / 60.0f32
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    w.cache = Vec.new<RbCacheRec>()
+    w.cache.push(RbCacheRec { fid: 7u64, kind: 4u64, pn: [10.0f32, 20.0f32, 30.0f32, 40.0f32], pt1: [1.0f32, 2.0f32, 3.0f32, 4.0f32], pt2: [-1.0f32, -2.0f32, -3.0f32, -4.0f32], feat: [RB_FEAT_NONE, 5u32, RB_FEAT_NONE, 7u32] })
+    w.cache_dt = dt
+    let contacts = Vec.new<RbContact>()
+    contacts.push(RbContact { a: 0u64, b: 0u64, s: 0u64, kind: 4u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: 0.01f32, n_pts: 3u64, fid: 7u64, feat: [5u32, 7u32, 9u32, RB_FEAT_NONE] })
+    rb_warm_seed(w, dt, mut contacts)
+    // Feature 5 lives at record slot 1 -> contact slot 0 seeds from it.
+    assert contacts[0].pn[0] == 20.0f32
+    assert contacts[0].pt1[0] == 2.0f32
+    assert contacts[0].pt2[0] == -2.0f32
+    // Feature 7 lives at record slot 3 -> contact slot 1 seeds from it.
+    assert contacts[0].pn[1] == 40.0f32
+    assert contacts[0].pt1[1] == 4.0f32
+    assert contacts[0].pt2[1] == -4.0f32
+    // Feature 9 absent -> contact slot 2 stays cold (zero).
+    assert contacts[0].pn[2] == 0.0f32
+    assert contacts[0].pt1[2] == 0.0f32
+    assert contacts[0].pt2[2] == 0.0f32
+    // Slots the solver never reads keep their zeros (no resurrection).
+    assert contacts[0].pn[3] == 0.0f32
+    // --- DT scaling rides the feature path: cache_dt = 2*dt doubles the
+    // ratio-scaled seeds (the B5 lane extended unchanged).
+    let w2 = rigid_world_new()
+    assert rigid_add_box(mut w2, 1u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    w2.cache = Vec.new<RbCacheRec>()
+    w2.cache.push(RbCacheRec { fid: 7u64, kind: 4u64, pn: [10.0f32, 20.0f32, 30.0f32, 40.0f32], pt1: [0.0f32, 0.0f32, 0.0f32, 0.0f32], pt2: [0.0f32, 0.0f32, 0.0f32, 0.0f32], feat: [RB_FEAT_NONE, 5u32, RB_FEAT_NONE, 7u32] })
+    w2.cache_dt = 2.0f32 * dt
+    let contacts2 = Vec.new<RbContact>()
+    contacts2.push(RbContact { a: 0u64, b: 0u64, s: 0u64, kind: 4u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: 0.01f32, n_pts: 1u64, fid: 7u64, feat: [5u32, RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE] })
+    rb_warm_seed(w2, dt, mut contacts2)
+    assert contacts2[0].pn[0] == 40.0f32
+    // --- LEGACY FALLBACK: an all-sentinel record lane (defensive - this
+    // arc's writer never produces one) routes through the B5 index matching:
+    // contact slot pi seeds from record slot pi regardless of features.
+    let w3 = rigid_world_new()
+    assert rigid_add_box(mut w3, 1u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    w3.cache = Vec.new<RbCacheRec>()
+    w3.cache.push(RbCacheRec { fid: 7u64, kind: 4u64, pn: [10.0f32, 20.0f32, 30.0f32, 40.0f32], pt1: [0.0f32, 0.0f32, 0.0f32, 0.0f32], pt2: [0.0f32, 0.0f32, 0.0f32, 0.0f32], feat: [RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE] })
+    w3.cache_dt = dt
+    let contacts3 = Vec.new<RbContact>()
+    contacts3.push(RbContact { a: 0u64, b: 0u64, s: 0u64, kind: 4u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: 0.01f32, n_pts: 2u64, fid: 7u64, feat: [9u32, RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE] })
+    rb_warm_seed(w3, dt, mut contacts3)
+    assert contacts3[0].pn[0] == 10.0f32
+    assert contacts3[0].pn[1] == 20.0f32
+    // --- Sentinel CURRENT feature seeds cold against a LIVE (non-legacy)
+    // record (fail-safe: the feature path never matches the sentinel against
+    // itself; the legacy path above keeps pure B5 index semantics instead).
+    let w4 = rigid_world_new()
+    assert rigid_add_box(mut w4, 1u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    w4.cache = Vec.new<RbCacheRec>()
+    w4.cache.push(RbCacheRec { fid: 7u64, kind: 4u64, pn: [10.0f32, 20.0f32, 30.0f32, 40.0f32], pt1: [0.0f32, 0.0f32, 0.0f32, 0.0f32], pt2: [0.0f32, 0.0f32, 0.0f32, 0.0f32], feat: [5u32, RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE] })
+    w4.cache_dt = dt
+    let contacts4 = Vec.new<RbContact>()
+    contacts4.push(RbContact { a: 0u64, b: 0u64, s: 0u64, kind: 4u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: 0.01f32, n_pts: 1u64, fid: 7u64, feat: [RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE] })
+    rb_warm_seed(w4, dt, mut contacts4)
+    assert contacts4[0].pn[0] == 0.0f32
+}
+
+test "rigid: ground and capsule-ground features pin the penetrating-element indices" {
+    // Kind 4 (box-ground): a flat-resting box penetrates with its bottom four
+    // vertices - rb_box_vertex's bit order (x=bit0, y=bit1, z=bit2) puts them
+    // at {0, 1, 4, 5}, scanned in fixed order -> the record's feature lane is
+    // exactly [0, 1, 4, 5] (MEASURED via the tower probe: pn0 = 83 milli =
+    // the single-body support impulse 20/60 split over 4 points - the step-1
+    // rounding caveat of the B5 cache test applies to RECORD COUNTS, not to
+    // the feature values of a registered contact).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let saw_ground_feat = false
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, dt, g)
+        let ci = 0u64
+        while ci < w.cache.len() {
+            let rec = w.cache[ci]
+            if rec.kind == 4u64 {
+                assert rbt_cache_a_idx(rec.fid) == 0u64
+                assert rbt_cache_partner_code(rec.fid) == 254u64
+                assert rec.feat[0] == 0u32 && rec.feat[1] == 1u32 && rec.feat[2] == 4u32 && rec.feat[3] == 5u32
+                saw_ground_feat = true
+            }
+            ci = ci + 1u64
+        }
+        t = t + 1u64
+    }
+    assert saw_ground_feat
+    // Kind 7 (capsule-ground): a standing capsule (axis +Y) rests on its
+    // LOWER endpoint - rb_capsule_ends orders ends.0 = pos - R*half (below)
+    // -> the feature lane is exactly [0] (MEASURED).
+    let wc = rigid_world_new()
+    rigid_set_ground(mut wc, 0.0f32)
+    wc.static_restitution = 0.0f32
+    wc.static_friction = 0.5f32
+    assert rigid_add_capsule(mut wc, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.0f32, 0.5f32, 0.0f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let saw_cap_feat = false
+    let t2 = 0u64
+    while t2 < 120u64 {
+        rigid_step(mut wc, dt, g)
+        let ci = 0u64
+        while ci < wc.cache.len() {
+            let rec = wc.cache[ci]
+            if rec.kind == 7u64 {
+                assert rec.feat[0] == 0u32
+                assert rec.feat[1] == RB_FEAT_NONE && rec.feat[2] == RB_FEAT_NONE && rec.feat[3] == RB_FEAT_NONE
+                saw_cap_feat = true
+            }
+            ci = ci + 1u64
+        }
+        t2 = t2 + 1u64
+    }
+    assert saw_cap_feat
+    // Single-point kinds carry the trivial tag (cardinality makes their slot
+    // identity exact; the B5 seeding semantics persist bit-for-bit there).
+    let ws = rigid_world_new()
+    assert rigid_add_sphere(mut ws, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut ws, 2u64, v3(0.9f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    rigid_step(mut ws, dt, v3(0.0f32, 0.0f32, 0.0f32))
+    let saw_trivial = false
+    let ci3 = 0u64
+    while ci3 < ws.cache.len() {
+        let rec = ws.cache[ci3]
+        if rec.kind == 6u64 {
+            assert rec.feat[0] == RB_FEAT_TRIVIAL
+            assert rec.feat[1] == RB_FEAT_NONE && rec.feat[2] == RB_FEAT_NONE && rec.feat[3] == RB_FEAT_NONE
+            saw_trivial = true
+        }
+        ci3 = ci3 + 1u64
+    }
+    assert saw_trivial
+}
+
+test "rigid: cache feature lanes ride the removal purge/remap intact" {
+    // B9 lifecycle extended: feature ids are body-local geometric tags, so
+    // compaction cannot invalidate them - surviving records carry their lanes
+    // UNCHANGED while dropped records die with the removed body. Two removal
+    // shapes on a three-box tower: the MIDDLE box (records on both sides drop)
+    // and the TOP box (one record drops, the survivors' fids AND feat lanes
+    // stay put).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // --- Middle-box removal: every record referencing body index 1 drops;
+    // the ground record of body 0 survives with its lane intact.
+    let wa = rbt_b11_tower3()
+    let t = 0u64
+    while t < 3u64 {
+        rigid_step(mut wa, dt, g)
+        t = t + 1u64
+    }
+    assert wa.cache.len() >= 1u64
+    // Capture the pre-removal ground record's lane (fid 254, kind 4).
+    let ground_feat_pre: [u32; 4] = [0u32, 0u32, 0u32, 0u32]
+    let saw_pre = false
+    let ci = 0u64
+    while ci < wa.cache.len() {
+        let rec = wa.cache[ci]
+        if (rec.kind == 4u64) && (rbt_cache_a_idx(rec.fid) == 0u64) {
+            ground_feat_pre = rec.feat
+            saw_pre = true
+        }
+        ci = ci + 1u64
+    }
+    assert saw_pre
+    assert rigid_remove_body(mut wa, 1u64)
+    // Post-removal: no record references the removed index (the B9 decode
+    // invariant - valid as a NUMERIC check for THIS scenario: a three-box
+    // tower's middle removal leaves only sub-index-0 survivors, so no
+    // compaction shift can land a surviving record on the removed slot's
+    // number; the general trace-based form lives in the property suite's
+    // validity contract), and the surviving ground record's feat lane is
+    // UNCHANGED.
+    let ci2 = 0u64
+    let saw_post_ground = false
+    while ci2 < wa.cache.len() {
+        let rec = wa.cache[ci2]
+        let ai = rbt_cache_a_idx(rec.fid)
+        let pc = rbt_cache_partner_code(rec.fid)
+        assert ai != 1u64
+        if (rec.kind == 3u64) || (rec.kind == 6u64) || (rec.kind == 9u64) || (rec.kind == 10u64) { assert pc != 1u64 }
+        if rec.kind == 4u64 {
+            assert ai == 0u64 && pc == 254u64
+            assert rec.feat[0] == ground_feat_pre[0] && rec.feat[1] == ground_feat_pre[1] && rec.feat[2] == ground_feat_pre[2] && rec.feat[3] == ground_feat_pre[3]
+            saw_post_ground = true
+        }
+        ci2 = ci2 + 1u64
+    }
+    assert saw_post_ground
+    // Stepping after the removal stays deterministic with the purged cache.
+    let wb = rbt_b11_tower3()
+    let t2 = 0u64
+    while t2 < 3u64 {
+        rigid_step(mut wb, dt, g)
+        t2 = t2 + 1u64
+    }
+    assert rigid_remove_body(mut wb, 1u64)
+    let t3 = 0u64
+    while t3 < 60u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        t3 = t3 + 1u64
+    }
+    // --- Top-box removal: the (1,2) pair record drops; the ground record and
+    // the (0,1) pair record survive with fids AND feat lanes unchanged (both
+    // indices sit below the removed slot - no remap shift needed).
+    let wt = rbt_b11_tower3()
+    let t4 = 0u64
+    while t4 < 4u64 {
+        rigid_step(mut wt, dt, g)
+        t4 = t4 + 1u64
+    }
+    let n_pre = wt.cache.len()
+    assert n_pre >= 2u64
+    // Snapshot every pre-removal lane keyed by (fid, kind).
+    let fids: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let kinds: [u64; 8] = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64]
+    let feats0: [u32; 8] = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let ci3 = 0u64
+    while ci3 < wt.cache.len() {
+        assert ci3 < 8u64
+        fids[ci3] = wt.cache[ci3].fid
+        kinds[ci3] = wt.cache[ci3].kind
+        feats0[ci3] = wt.cache[ci3].feat[0]
+        ci3 = ci3 + 1u64
+    }
+    assert rigid_remove_body(mut wt, 2u64)
+    let ci4 = 0u64
+    let n_post = 0u64
+    while ci4 < wt.cache.len() {
+        let rec = wt.cache[ci4]
+        // No record references the removed index 2.
+        assert rbt_cache_a_idx(rec.fid) != 2u64
+        if (rec.kind == 3u64) || (rec.kind == 6u64) || (rec.kind == 9u64) || (rec.kind == 10u64) { assert rbt_cache_partner_code(rec.fid) != 2u64 }
+        // Every surviving record existed pre-removal with the SAME fid/kind
+        // and its slot-0 feature unchanged (lanes ride the remap).
+        let kj = 0u64
+        let found = false
+        while kj < n_pre {
+            if (fids[kj] == rec.fid) && (kinds[kj] == rec.kind) {
+                found = true
+                assert rec.feat[0] == feats0[kj]
+            }
+            kj = kj + 1u64
+        }
+        assert found
+        n_post = n_post + 1u64
+        ci4 = ci4 + 1u64
+    }
+    assert n_post >= 1u64
+    assert n_post < n_pre
+}
+
+test "rigid: tilted-drop twins stay bit-identical with feature lanes compared every step" {
+    // The churn-heavy transient (a 30-deg tilted box rocking onto the ground -
+    // reference faces and clip provenance flip mid-transient, MEASURED: 11 of
+    // 64 contact points churned) stepped on two independently constructed
+    // twins: rigid_states_equal EVERY step (it now compares the cache feature
+    // lanes element-wise) plus an explicit lane comparison documenting the
+    // intent. Settle + containment hold as everywhere.
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let wa = rbt_b11_tilted()
+    let wb = rbt_b11_tilted()
+    let settled = 0u64
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        // Explicit feature-lane comparison (element-wise, never folded).
+        assert wa.cache.len() == wb.cache.len()
+        let ci = 0u64
+        while ci < wa.cache.len() {
+            assert wa.cache[ci].fid == wb.cache[ci].fid
+            assert wa.cache[ci].kind == wb.cache[ci].kind
+            let fi = 0u64
+            while fi < 4u64 {
+                assert wa.cache[ci].feat[fi] == wb.cache[ci].feat[fi]
+                fi = fi + 1u64
+            }
+            ci = ci + 1u64
+        }
+        if settled == 0u64 && wa.bodies[0].sleeping { settled = t + 1u64 }
+        t = t + 1u64
+    }
+    assert settled > 0u64
+    assert rbt_box_max_penetration(wa) <= RIGID_SLOP + 0.025f32
+}
+
+test "rigid: feature ids are approach-invariant - translated twins build identical lanes" {
+    // The brief's spawn-order/approach stability dimension, pinned at the
+    // form that is robust by construction: the SAME relative geometry built
+    // at a different world location (a pure translation of the whole pair -
+    // insertion order and fids unchanged, so the comparison is lane-for-lane)
+    // must produce IDENTICAL feature ids. Features encode relative/body-local
+    // geometry only - no world position, no hash order. (The naive
+    // spawn-ORDER permutation form is flaky by construction on exact-touching
+    // scenes: sub-ulp phantom overlaps make record COUNTS rounding-dependent -
+    // the B5 cache test's documented caveat - so this witness uses the
+    // unambiguous penetrating-pair form with 0.03 of depth.)
+    let dt = 1.0f32 / 60.0f32
+    let g_zero = v3(0.0f32, 0.0f32, 0.0f32)
+    let wa = rigid_world_new()
+    assert rigid_add_box(mut wa, 0u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut wa, 1u64, v3(0.05f32, 0.97f32, 0.03f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let wb = rigid_world_new()
+    assert rigid_add_box(mut wb, 0u64, v3(100.0f32, 50.0f32, -75.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut wb, 1u64, v3(100.05f32, 50.97f32, -74.97f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    rigid_step(mut wa, dt, g_zero)
+    rigid_step(mut wb, dt, g_zero)
+    assert wa.cache.len() >= 1u64
+    assert wb.cache.len() == wa.cache.len()
+    let ci = 0u64
+    while ci < wa.cache.len() {
+        assert wa.cache[ci].fid == wb.cache[ci].fid
+        assert wa.cache[ci].kind == wb.cache[ci].kind
+        let fi = 0u64
+        while fi < 4u64 {
+            assert wa.cache[ci].feat[fi] == wb.cache[ci].feat[fi]
+            fi = fi + 1u64
+        }
+        ci = ci + 1u64
+    }
+}

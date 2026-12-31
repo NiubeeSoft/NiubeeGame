@@ -56,6 +56,17 @@
 #      rendered geometry ORIENTS differently across sample times (pane-region
 #      pixel probes: rotated vs t=0 vs no-animation control) with a
 #      determinism rerun.
+#   8. scenarios V / V-pixels (Arc D deepening part 7): per-key EASING -
+#      the optional trailing animkey ease word (linear/step/easein/easeout/
+#      easeinout), the se_ease_f shape kernel's hand-computed dyadic pins at
+#      t=0.25 (EXACT: 15*TICK_DT is 0.25 in f32 - measured), the eased-slerp
+#      state witness, explicit-"linear" normalization staying byte-neutral in
+#      the saved document, fail-closed parse gates (unknown word / arity
+#      overflow badline), neutrality (PRE == POST == never-played control)
+#      and determinism; V-pixels is the MOTION-QUALITY witness - the imported
+#      mesh node under an EASE_IN clip renders DIFFERENTLY from the same node
+#      under a LINEAR clip at the SAME tick (pane-region pixel probes) plus
+#      the no-animation control, with a determinism rerun.
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -1486,4 +1497,329 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/up_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/ru
 cmp "$WORK/runUPa/scene_editor.bmp" "$WORK/runUPa2/scene_editor.bmp" || { echo "FAIL: scenario U-pixels BMP not deterministic across runs"; exit 1; }
 echo "scenario U-pixels green (mesh orients differently across sample times, differs from control, quaternion witnesses, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 19 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario V: per-key easing (Arc D deepening part 7) - the authored
+# clip stops looking robotic. V drives the FULL cycle through the same
+# se_run_cmd dispatch: five position clips over the SAME 0 -> 2 range,
+# one per ease mode (explicit "linear" word included - it must NORMALIZE
+# to the declared default and stay byte-neutral in the saved doc), plus
+# one eased-slerp rotation clip; PLAY samples them all at tick 15, where
+# t = 15*TICK_DT is EXACTLY 0.25 in f32 (measured), so every witness is
+# the hand-computed dyadic value: LINEAR px=500, STEP px=0 (hold-left),
+# EASE_IN px=125 (2*0.0625), EASE_OUT px=875 (2*0.4375), EASE_IN_OUT
+# px=312 (truncated 312.5 = 2*0.15625), and the eased slerp at
+# u'=smoothstep(0.25)=0.15625 -> 14.0625deg about Y. Fail-closed parse
+# gates: unknown ease word and arity overflow are badline. NEUTRALITY
+# (load-bearing, extends R/T/U): PRE == POST byte-exact AND POST == a
+# control run that never plays. Determinism: full rerun, JSON + anim
+# markers + BMP byte-identical.
+# ---------------------------------------------------------------
+cat > "$WORK/v.script" <<EOF
+new
+add Root _ 0 0 0
+add Lin Root 0 0 0
+add Ein Root 0 0 0
+add Est Root 0 0 0
+add Eou Root 0 0 0
+add Eio Root 0 0 0
+add Rot Root 0 0 0
+animkey Lin c px 0 0 bogus
+animkey Lin c px 0 0 easein extra
+animadd Lin c 1 0
+animkey Lin c px 0 0 linear
+animkey Lin c px 1 2
+animadd Ein c 1 0
+animkey Ein c px 0 0 easein
+animkey Ein c px 1 2
+animadd Est c 1 0
+animkey Est c px 0 0 step
+animkey Est c px 1 2
+animadd Eou c 1 0
+animkey Eou c px 0 0 easeout
+animkey Eou c px 1 2
+animadd Eio c 1 0
+animkey Eio c px 0 0 easeinout
+animkey Eio c px 1 2
+animadd Rot c 1 0
+animkey Rot c rot 0 0 0 0 1 easeinout
+animkey Rot c rot 1 0 0.70710678 0 0.70710678
+save $WORK/v_pre.json
+play
+playstep 15
+stop
+save $WORK/v_post.json
+EOF
+# Control run: the SAME authored scene, no play commands at all - the
+# neutrality comparison target (post-play doc vs never-played control).
+cat > "$WORK/vctrl.script" <<EOF
+new
+add Root _ 0 0 0
+add Lin Root 0 0 0
+add Ein Root 0 0 0
+add Est Root 0 0 0
+add Eou Root 0 0 0
+add Eio Root 0 0 0
+add Rot Root 0 0 0
+animadd Lin c 1 0
+animkey Lin c px 0 0 linear
+animkey Lin c px 1 2
+animadd Ein c 1 0
+animkey Ein c px 0 0 easein
+animkey Ein c px 1 2
+animadd Est c 1 0
+animkey Est c px 0 0 step
+animkey Est c px 1 2
+animadd Eou c 1 0
+animkey Eou c px 0 0 easeout
+animkey Eou c px 1 2
+animadd Eio c 1 0
+animkey Eio c px 0 0 easeinout
+animkey Eio c px 1 2
+animadd Rot c 1 0
+animkey Rot c rot 0 0 0 0 1 easeinout
+animkey Rot c rot 1 0 0.70710678 0 0.70710678
+save $WORK/v_ctrl.json
+EOF
+mkdir -p "$WORK/runV" "$WORK/runVctrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/v.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runV" "$APP" > "$WORK/v.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/vctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runVctrl" "$APP" > "$WORK/vctrl.out" 2>&1
+# Fail-closed parse gates (badline at PARSE: doc untouched - proven by the
+# PRE==POST cmp below).
+grep -q "^\[se\] badline line=[0-9]* text=animkey Lin c px 0 0 bogus" "$WORK/v.out" || { echo "FAIL: scenario V unknown-ease-word badline missing"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animkey Lin c px 0 0 easein extra" "$WORK/v.out" || { echo "FAIL: scenario V ease-arity-overflow badline missing"; exit 1; }
+# Frame-0 witnesses (t=0: easing identity - every clip at its authored start).
+grep -q "^\[se\] anim clip=c node=1 px=0 py=0 pz=0" "$WORK/v.out" || { echo "FAIL: scenario V frame-0 lin witness missing"; grep "\[se\] anim" "$WORK/v.out"; exit 1; }
+grep -q "clip=c node=6 px=0 py=0 pz=0 qw=100000 qx=0 qy=0 qz=0" "$WORK/v.out" || { echo "FAIL: scenario V frame-0 rot identity witness missing"; grep "\[se\] anim" "$WORK/v.out"; exit 1; }
+# Tick-15 witnesses (t=0.25 EXACT: hand-computed dyadic pins, element-wise
+# milli-units; the eased slerp at u'=0.15625 -> 14.0625deg about Y).
+grep -q "^\[se\] anim clip=c node=1 px=500 py=0 pz=0" "$WORK/v.out" || { echo "FAIL: scenario V LINEAR witness missing (px=500)"; grep "\[se\] anim" "$WORK/v.out"; exit 1; }
+grep -q "clip=c node=2 px=125 py=0 pz=0" "$WORK/v.out" || { echo "FAIL: scenario V EASE_IN witness missing (px=125 = 2*0.0625)"; grep "\[se\] anim" "$WORK/v.out"; exit 1; }
+grep -q "clip=c node=3 px=0 py=0 pz=0" "$WORK/v.out" || { echo "FAIL: scenario V STEP witness missing (px=0 hold-left)"; grep "\[se\] anim" "$WORK/v.out"; exit 1; }
+grep -q "clip=c node=4 px=875 py=0 pz=0" "$WORK/v.out" || { echo "FAIL: scenario V EASE_OUT witness missing (px=875 = 2*0.4375)"; grep "\[se\] anim" "$WORK/v.out"; exit 1; }
+grep -q "clip=c node=5 px=312 py=0 pz=0" "$WORK/v.out" || { echo "FAIL: scenario V EASE_IN_OUT witness missing (px=312 truncated from 312.5 = 2*0.15625)"; grep "\[se\] anim" "$WORK/v.out"; exit 1; }
+grep -q "clip=c node=6 px=0 py=0 pz=0 qw=99247 qx=0 qy=12241 qz=0" "$WORK/v.out" || { echo "FAIL: scenario V eased-slerp witness missing (14.0625deg about Y)"; grep "\[se\] anim" "$WORK/v.out"; exit 1; }
+grep -q "^\[se\] stopped ticks=16$" "$WORK/v.out" || { echo "FAIL: scenario V stop marker missing"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/v.out" || { echo "FAIL: scenario V not green"; tail -5 "$WORK/v.out"; exit 1; }
+# Explicit-"linear" normalization is BYTE-NEUTRAL in the saved document: the
+# Lin t=0 key encodes WITHOUT an ease field (the closing-brace fragment
+# matches ONLY that key - every other t=0 v=0 key carries an explicit mode),
+# while the eased keys DO carry theirs (element-wise fragments).
+grep -q '"t":0.0,"v":0.0}' "$WORK/v_pre.json" || { echo "FAIL: scenario V explicit-linear key not byte-neutral (missing bare t=0 key form)"; exit 1; }
+grep -q '"t":0.0,"v":0.0,"ease":2' "$WORK/v_pre.json" || { echo "FAIL: scenario V easein key field not persisted"; exit 1; }
+grep -q '"t":0.0,"v":0.0,"ease":1' "$WORK/v_pre.json" || { echo "FAIL: scenario V step key field not persisted"; exit 1; }
+grep -q '"t":0.0,"v":0.0,"ease":3' "$WORK/v_pre.json" || { echo "FAIL: scenario V easeout key field not persisted"; exit 1; }
+grep -q '"t":0.0,"v":0.0,"ease":4' "$WORK/v_pre.json" || { echo "FAIL: scenario V easeinout key field not persisted"; exit 1; }
+grep -q '"w":1.0,"ease":4' "$WORK/v_pre.json" || { echo "FAIL: scenario V eased rot qkey field not persisted"; exit 1; }
+# NEUTRALITY (load-bearing): post-play doc == pre-play save, byte-exact;
+# and == the control run that never played. The two badline forms left NO
+# trace (they would have changed the doc).
+cmp "$WORK/v_pre.json" "$WORK/v_post.json" || { echo "FAIL: eased play mutated the session document (PRE != POST)"; exit 1; }
+cmp "$WORK/v_post.json" "$WORK/v_ctrl.json" || { echo "FAIL: post-eased-play doc != never-played control run"; exit 1; }
+# Determinism: full rerun; saved JSON + anim markers + BMP byte-identical.
+cp "$WORK/v_post.json" "$WORK/v_post_run1.json"
+mkdir -p "$WORK/runV2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/v.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runV2" "$APP" > "$WORK/v2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/v2.out" || { echo "FAIL: scenario V determinism rerun not green"; exit 1; }
+cmp "$WORK/v_post_run1.json" "$WORK/v_post.json" || { echo "FAIL: scenario V saved JSON not deterministic across runs"; exit 1; }
+grep "\[se\] anim" "$WORK/v.out" > "$WORK/v_anim1.txt"
+grep "\[se\] anim" "$WORK/v2.out" > "$WORK/v_anim2.txt"
+cmp "$WORK/v_anim1.txt" "$WORK/v_anim2.txt" || { echo "FAIL: scenario V anim markers not deterministic across runs"; exit 1; }
+cmp "$WORK/runV/scene_editor.bmp" "$WORK/runV2/scene_editor.bmp" || { echo "FAIL: scenario V BMP not deterministic across runs"; exit 1; }
+# Timeline DISPLAY leg (the ease-pip witness, the T-pixels precedent): the
+# timeline pane paints a 2x2 green pip (RGB 90,210,130 -> BGR 130,210,90)
+# over every NON-LINEAR key marker. v-tl-a authors ONE easein key (t=0) plus
+# a linear key (t=1): exactly ONE pip (4 px) in the track band. v-tl-b is
+# the all-linear control: ZERO pip pixels (and the WARN marker squares still
+# paint - the pre-ease marker body is untouched). Determinism: v-tl-a rerun.
+cat > "$WORK/vtl_a.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0 easein
+animkey Box ride px 1 2
+EOF
+cat > "$WORK/vtl_b.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 1 2
+EOF
+mkdir -p "$WORK/runVTLA" "$WORK/runVTLB"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/vtl_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runVTLA" "$APP" > "$WORK/vtla.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/vtl_b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runVTLB" "$APP" > "$WORK/vtlb.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/vtla.out" || { echo "FAIL: scenario V timeline leg vtla not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/vtlb.out" || { echo "FAIL: scenario V timeline leg vtlb not green"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_pips(path):
+    """Count ease-pip pixels (BGR 130,210,90 = RGB 90,210,130) inside the
+    timeline track band (x 670..950, y 394..552)."""
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(394, 553):
+        base = off + (h - 1 - y) * row
+        for x in range(670, 951):
+            i = base + x * 3
+            if data[i] == 130 and data[i + 1] == 210 and data[i + 2] == 90:
+                n += 1
+    return n
+def count_warn(path):
+    """Count key-marker pixels (BGR 60,120,220 = RGB 220,120,60) in the band
+    - the pre-ease marker body must survive unchanged."""
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(394, 553):
+        base = off + (h - 1 - y) * row
+        for x in range(670, 951):
+            i = base + x * 3
+            if data[i] == 60 and data[i + 1] == 120 and data[i + 2] == 220:
+                n += 1
+    return n
+a_path = work + "/runVTLA/scene_editor.bmp"
+b_path = work + "/runVTLB/scene_editor.bmp"
+pa = count_pips(a_path)
+pb = count_pips(b_path)
+wa = count_warn(a_path)
+wb = count_warn(b_path)
+print("timeline pips: eased=%d linear=%d" % (pa, pb))
+print("timeline warn px: eased=%d linear=%d" % (wa, wb))
+assert pa == 4, "expected exactly one 2x2 ease pip for the single eased key (got %d)" % pa
+assert pb == 0, "all-linear control shows pip pixels (leak?)" % pb
+assert wa >= 32, "eased run lost key marker bodies (>=32 px expected for two 4x4 markers)"
+assert wa == wb, "marker body footprint differs between eased and linear runs (%d vs %d)" % (wa, wb)
+PYEOF
+VTL_RC=$?
+set -e
+[ "$VTL_RC" = "0" ] || { echo "FAIL: scenario V timeline pip probe"; exit 1; }
+mkdir -p "$WORK/runVTLA2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/vtl_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runVTLA2" "$APP" > "$WORK/vtla2.out" 2>&1
+cmp "$WORK/runVTLA/scene_editor.bmp" "$WORK/runVTLA2/scene_editor.bmp" || { echo "FAIL: scenario V timeline leg BMP not deterministic across runs"; exit 1; }
+echo "scenario V green (five ease modes + eased slerp at t=0.25 exact, linear-normalization byte-neutral, badline gates, neutrality cmp x2, determinism)"
+
+# ---------------------------------------------------------------
+# Scenario V-pixels: the MOTION-QUALITY pixel witness (the honest
+# visual-gap substitute - cua cannot screenshot the live window here, so
+# the probe reads the headless BMP witness, the SAME framebuffer the
+# window uploads). A glTF-imported mesh node (Side) carries a px clip
+# 0 -> 16 over 1s under EASE_IN (vp-a) versus the SAME clip under LINEAR
+# (vp-b): at tick 15 (t=0.25 exact) the eased mesh sits at px=1.0 world
+# units while the linear one sits at 4.0 - the pane-region pixels must
+# DIFFER between the two runs at the SAME tick (the ease function genuinely
+# reshapes the rendered motion, not just the numbers), and both must differ
+# from the no-animation control (vp-c). Range 0 -> 16 keeps the eased-vs-
+# linear delta at 3.0 world units and the eased-vs-control delta at 1.0 -
+# the R-pixels-proven-visible scale band (its 1.0-unit delta produced
+# different pane bytes; the authored Side px is 0, parsed from the asset
+# before staging). Element-wise milli witnesses pin the sampled positions
+# (px=1000 vs px=4000; pz=3000 proves untouched channels keep their
+# authored values). Determinism: vp-a rerun byte-identical.
+# ---------------------------------------------------------------
+GLB_EASE="experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_EASE" || { echo "FAIL: $GLB_EASE missing"; exit 1; }
+cat > "$WORK/vp_a.script" <<EOF
+new
+importglb $PWD/$GLB_EASE
+animadd Side move 1 0
+animkey Side move px 0 0 easein
+animkey Side move px 1 16
+play
+playstep 15
+EOF
+cat > "$WORK/vp_b.script" <<EOF
+new
+importglb $PWD/$GLB_EASE
+animadd Side move 1 0
+animkey Side move px 0 0
+animkey Side move px 1 16
+play
+playstep 15
+EOF
+cat > "$WORK/vp_c.script" <<EOF
+new
+importglb $PWD/$GLB_EASE
+play
+playstep 15
+EOF
+mkdir -p "$WORK/runVPa" "$WORK/runVPb" "$WORK/runVPc"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/vp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runVPa" "$APP" > "$WORK/vpa.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/vp_b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runVPb" "$APP" > "$WORK/vpb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/vp_c.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runVPc" "$APP" > "$WORK/vpc.out" 2>&1
+grep -q "^\[se\] anim clip=move node=1 px=1000 py=0 pz=3000" "$WORK/vpa.out" || { echo "FAIL: scenario V-pixels eased witness missing (px=1000 = 16*0.0625; pz=3000 proves untouched channels)"; grep "\[se\] anim" "$WORK/vpa.out"; exit 1; }
+grep -q "^\[se\] anim clip=move node=1 px=4000 py=0 pz=3000" "$WORK/vpb.out" || { echo "FAIL: scenario V-pixels linear witness missing (px=4000 = 16*0.25)"; grep "\[se\] anim" "$WORK/vpb.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/vpa.out" || { echo "FAIL: scenario V-pixels vp-a not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/vpb.out" || { echo "FAIL: scenario V-pixels vp-b not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/vpc.out" || { echo "FAIL: scenario V-pixels vp-c not green"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-D capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def pane_bytes(path):
+    """Extract the preview-pane region (x 644..951, y 28..315) as raw BGR
+    bytes - the region ABOVE the PLAYING label row, so the comparison sees
+    rasterized content only (never the tick-count label text)."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    out = bytearray()
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        out += data[base + 644*3 : base + 952*3]
+    return bytes(out)
+def count_nonbg(path):
+    """Count pixels inside the pane differing from the pane bg color
+    (RGB 12,13,18 -> BGR 18,13,12 in the 24-bit BMP)."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    n = 0
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        for x in range(644, 952):
+            i = base + x * 3
+            if not (data[i] == 18 and data[i + 1] == 13 and data[i + 2] == 12):
+                n += 1
+    return n
+a_path = work + "/runVPa/scene_editor.bmp"
+b_path = work + "/runVPb/scene_editor.bmp"
+c_path = work + "/runVPc/scene_editor.bmp"
+na = count_nonbg(a_path)
+nb = count_nonbg(b_path)
+nc = count_nonbg(c_path)
+print("ease pane non-bg px: easein=%d linear=%d noplay=%d" % (na, nb, nc))
+assert na > 500, "ease-in play pane shows no rasterized mesh content"
+assert nb > 500, "linear play pane shows no rasterized mesh content"
+assert nc > 500, "no-animation control pane shows no rasterized mesh content"
+a = pane_bytes(a_path)
+b = pane_bytes(b_path)
+c = pane_bytes(c_path)
+assert a != b, "ease-in and linear panes identical at the SAME tick (easing inert? sampling not reaching the draw plan?)"
+assert a != c, "ease-in pane identical to no-animation control (animation did not change the render?)"
+PYEOF
+VP_RC=$?
+set -e
+[ "$VP_RC" = "0" ] || { echo "FAIL: scenario V-pixels pane probe"; exit 1; }
+# Determinism: vp-a rerun byte-identical.
+mkdir -p "$WORK/runVPa2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/vp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runVPa2" "$APP" > "$WORK/vpa2.out" 2>&1
+cmp "$WORK/runVPa/scene_editor.bmp" "$WORK/runVPa2/scene_editor.bmp" || { echo "FAIL: scenario V-pixels BMP not deterministic across runs"; exit 1; }
+echo "scenario V-pixels green (eased vs linear mesh pixels differ at the same tick, differ from control, milli witnesses, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 21 headless scenarios)"

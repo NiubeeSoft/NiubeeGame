@@ -989,6 +989,88 @@
 #          Both mutations fully reverted -> green. This is the strongest compute
 #          teeth: it proves the R117 counter-gate is load-bearing for the
 #          compute lane exactly as it is for the render lanes.
+#          ROUND-X EXTENSION (Arc C deepening part 2 - compute+render interop):
+#          the compute arc's gap-list items 1+3 opened ("multiple dispatches/
+#          frame" + "compute+render interop (compute output -> render target/
+#          texture)"): the R126 compute lane's output CONSUMED by the render
+#          lane, witnessed end-to-end. SECTION X runs LAST (R101-R117 neutrality
+#          convention). The P0 probe (throwaway, preceded ALL shipping code)
+#          REJECTED the direct storage-texture path on naga v29 (all three WGSL
+#          declaration forms failed at CreateShaderModule - parse error for the
+#          texture_store qualifier, type-flag validation failure for the
+#          read_write form; each Path-A capturable with a NON-NULL handle) and
+#          VERIFIED the shipped bridge architecture: compute storage buffer ->
+#          CopyBufferToTexture (a PURE BYTE COPY - the texture-content readback
+#          matched the source f32 bits element-wise EXACT) -> module-owned
+#          BGRA8Unorm modulation texture -> dedicated full-screen render
+#          pipeline sampling it, BOTH orderings (same-encoder with wgpu's
+#          automatic barriers AND cross-submit via queue ordering) rendering the
+#          CPU oracle EXACT on every pixel (4096/4096, maxdiff 0 - the UNORM
+#          round-trip is exact on this stack, so the pixel oracle needs NO
+#          tolerance); TWO dispatches in ONE compute pass BOTH execute (the
+#          first dispatch's output verified element-wise). The interop error
+#          matrix (one process per mode - Path-B aborts kill it): texture
+#          missing TEXTURE_BINDING in a render bind group -> CreateBindGroup
+#          fires (+1, non-NULL); CopyBufferToTexture into a texture missing
+#          COPY_DST / with a non-multiple-of-256 bytesPerRow / with a source
+#          missing COPY_SRC -> CommandEncoderFinish fires (+1, non-NULL - the
+#          copy CALL itself stays clean, which is why the production encode
+#          window wraps encode+finish); using a caught-failed handle at submit
+#          -> Path-B panic + abort (release-and-never-use load-bearing).
+#          SECTION X WITNESSES: X0 hygiene (error-counter baseline; gi
+#          passthrough re-asserted). X1 PRE-LANE refusals (U2 precedent): the
+#          view render BEFORE any bridge call refuses closed (rc 1, counter
+#          unchanged - it never samples undefined content) + NULL-host +
+#          clear_first-out-of-domain forms. X2 first interop (the lazy gated
+#          creations happen HERE - modulation texture + view lane): n=65536
+#          (full texture coverage -> every pixel deterministic); the FULL-FRAME
+#          oracle is element-wise EXACT (pixel (px,py) <-> texel (4px+2, 4py+2)
+#          <-> out[ti]=2*ti+1's LE f32 bits as BGRA bytes, A=255 forced - the
+#          orientation convention the vertex stage's v-flip makes direct; probes
+#          (0,0)=(0,160,128,255), (32,32)=(128,130,130,255), (63,63)=(128,254,
+#          254,255)) + non-vacuity + the counter UNCHANGED across creation +
+#          dispatch + copy (gate sanity). X3 determinism (double-run framediff=
+#          0). X4 distinct input -> distinct frame + closed-form oracle
+#          (changed=4096, mismatches=0 - teeth). X5 MULTIPLE DISPATCHES PER
+#          FRAME (gap item 1 at entry level): TWO bridge calls in ONE frame, ONE
+#          view render - the LATER dispatch wins via queue ordering (changed-vs-
+#          X4=4096, winbig-oracle mismatches=0). X6 PARTIAL-UPDATE CONTAINMENT
+#          (the copy-geometry teeth): n=1540 = rows_full 6 + rem 4 - the TWO-BOX
+#          copy path with a PIXEL-VISIBLE remainder (probed ti=1538 at (0,1)):
+#          changed=65 / unchanged=4031 pinned element-wise (a wrong row count OR
+#          a missing remainder box fires the oracle). X7 refusal battery (NULL
+#          host/in, n=0, n>cap -> rc 1, counter unchanged). X8 NEUTRALITY (the
+#          W5 shape): mesh frame A, interop ops, mesh frame B - A == B
+#          BYTE-IDENTICAL (framediff=0) + non-vacuity. X9 terminal hygiene (the
+#          final error counter STILL equals the X0 baseline - the WHOLE interop
+#          section fired ZERO Path-A errors on the clean path). First green run:
+#          ALL sections A-X green, exactly 1 captured diagnostic (the U2 invalid-
+#          shader compile - the interop lane adds ZERO diagnostics: its creation
+#          windows are clean by construction). All pre-existing baselines
+#          BYTE-IDENTICAL (leg-3 caps=15 red=784 blue=1332; leg-4 near=221
+#          far=241; leg-5 texels=52962 pcf-inter=14 fog-shift=345; leg-6 pbr-
+#          dmax=441 inf=3 casc-r0=r1=37455 diff=52962 ml-s0=52962 s1=5760
+#          stable=yes). PER-HOST WRAPPER FIELD AUDIT (R102 lesson, verified per
+#          file NOT a mechanical copy): mac/linux nh3d_compute_to_texture_3d /
+#          nh3d_compute_view_render_3d fill h.width/h.height from NHCtx/LHCtx
+#          ow/oh (cast u32); win from client_w/client_h (native u32, NO cast) -
+#          each copied from ITS OWN file's Arc C compute wrapper. Win/linux
+#          status: pattern-verified against each file's own wrappers + context
+#          struct; NOT compiled here (the standing header note). No new device-
+#          callback install sites. package.blood ffi.symbols allowlist extended
+#          with nh3d_compute_to_texture_3d + nh3d_compute_view_render_3d (the
+#          R104 lesson). Demo consumer: experiments/compute-demo + scripts/
+#          compute-demo-check.sh (interop section: pre-lane refusal, full-frame
+#          exact oracle, determinism artifact byte-identity, distinct-input,
+#          multi-dispatch, partial containment, refusal battery). DEFECT FOUND
+#          DURING THE ROUND (mechanism + repro, fixed before staging): the view
+#          lane's nearest sampler was first built with a bare compound-literal
+#          descriptor - the zeroed enum sentinels made it an INVALID sampler
+#          that only surfaced at CreateBindGroup ("Sampler with '' label is
+#          invalid"); the gated bind-group window caught it + failed closed +
+#          latched (the R117 contract proving its worth on real code), and the
+#          smoke test reproduced it deterministically. Fixed to the house
+#          WGPU_SAMPLER_DESCRIPTOR_INIT form (the dsample-lane pattern).
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -1911,6 +1993,16 @@ extern int nh3d_compute_transform_3d(const float *in, uint64_t n, float *out);
 // and the core refuses BEFORE any dereference; the harness never calls this with
 // a real host pointer - the same discipline as the round-107 material externs).
 extern int nh3d_compute_transform(const void *h, const float *in, uint64_t n, float *out);
+// Arc C compute+render interop (deepening part 2): the bridge entry (dispatch +
+// CopyBufferToTexture into the modulation texture; 0 = success, 1 =
+// refusal/failure) + the full-screen view-render consumer. Hand-declared like
+// every other host extern in this harness (no header include).
+extern int nh3d_compute_to_texture_3d(const float *in, uint64_t n);
+extern int nh3d_compute_view_render_3d(int clear_first);
+// CORE entry for the NULL-host refusal test only (same cast-compatible
+// discipline as nh3d_compute_transform above).
+extern int nh3d_compute_to_texture(const void *h, const float *in, uint64_t n);
+extern int nh3d_compute_view_render(const void *h, int clear_first);
 // Mirrors NH3D_USER_SHADER_MAX (render3d_common.h) - the harness declares its
 // externs by hand (no header include), so the cap constant is mirrored here.
 #define NH3D_USER_SHADER_MAX_LOCAL 65536u
@@ -6100,6 +6192,290 @@ int main(int argc, char **argv) {
     // W0 baseline (the WHOLE compute section - creation + every dispatch + every
     // refusal - fired ZERO Path-A errors on the clean path).
     CHECK(nh3d_error_gen() == wgen0, "W6 error counter STILL at the W0 baseline (whole-section gate sanity)");
+
+    // X. Arc C compute+render interop (deepening part 2). Runs LAST (R101-R117
+    // neutrality convention). The compute arc's gap-list items 1+3 opened: the
+    // R126 compute lane's output CONSUMED by the render lane - the FIXED
+    // transform kernel's results bridged into a module-owned BGRA8Unorm
+    // modulation texture via CopyBufferToTexture and sampled by a dedicated
+    // full-screen render pipeline into the scene target, witnessed byte-for-
+    // byte by the pixel oracle (the P0 probe proved the UNORM round-trip exact
+    // on this stack, so NO tolerance is needed). The storage-texture direct
+    // path was REJECTED by naga v29 (all three WGSL forms failed at module
+    // creation - render3d_common.h's interop section records the probe matrix);
+    // the buffer -> copy -> texture bridge is the shipped architecture.
+    // Witnesses:
+    // X0 hygiene (error-counter baseline; gi passthrough re-asserted).
+    // X1 PRE-LANE refusals (U2 precedent): the view render BEFORE any bridge
+    //    call refuses closed (rc 1, counter unchanged) - it never samples
+    //    undefined content; plus the NULL-host and clear_first-out-of-domain
+    //    forms.
+    // X2 first interop (the lazy gated creations happen HERE - the modulation
+    //    texture + the view lane): n = NH3D_COMPUTE_MAX_ELEMS (full texture
+    //    coverage -> every pixel deterministic); the FULL-FRAME oracle is
+    //    element-wise EXACT (pixel (px,py) <-> texel (4px+2, 4py+2) <->
+    //    out[ti]=2*ti+1's LE f32 bits as BGRA bytes, A=255 forced - the
+    //    orientation convention the vertex stage's v-flip makes direct) + probe
+    //    witnesses + non-vacuity + the counter UNCHANGED across creation +
+    //    dispatch + copy (the gate sanity).
+    // X3 determinism (double-run byte-identity, framediff=0).
+    // X4 distinct input -> distinct frame + its own closed-form oracle (the
+    //    kernel computes, it does not copy - teeth; every pixel differs).
+    // X5 MULTIPLE DISPATCHES PER FRAME (gap item 1 at entry level): TWO bridge
+    //    calls in ONE frame (win3big then winbig), ONE view render - the LATER
+    //    dispatch's content wins via queue ordering (frame == winbig oracle,
+    //    framediff vs X4 == W*H).
+    // X6 PARTIAL-UPDATE CONTAINMENT (the copy-geometry teeth): n=1540 (rows_full
+    //    = 6 + rem = 4 - the TWO-BOX copy path with a PIXEL-VISIBLE remainder)
+    //    rewrites texels [0,1540) only: changed=65 / unchanged=4031 pinned
+    //    element-wise (a wrong row count OR a missing remainder box fires the
+    //    oracle).
+    // X7 refusal battery (NULL host/in, n=0, n>cap -> rc 1, counter unchanged).
+    // X8 NEUTRALITY (the W5 shape): mesh frame A, interop ops, mesh frame B -
+    //    A == B BYTE-IDENTICAL (the interop lane leaves the render lane
+    //    untouched).
+    // X9 terminal hygiene (the counter still at the X0 baseline).
+    //
+    // X0. hygiene: snapshot the error counter (the interop creation windows must
+    // leave it untouched on the clean path) and re-assert the gi passthrough
+    // (fs_comp: scene*(gi_amb+light_intensity) + light_rgb; gi=1 + the black
+    // light target the bridge entry's clear establishes = pure passthrough).
+    int xgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f);
+    enum { XN_BIG = NH3D_COMPUTE_MAX_ELEMS_LOCAL, XN_SMALL = 1540 };
+    static float winbig[XN_BIG], win3big[XN_BIG], wsmall[XN_SMALL];
+    for (int i = 0; i < XN_BIG; i++) { winbig[i] = (float)i; win3big[i] = 3.0f * (float)i + 1.0f; }
+    for (int i = 0; i < XN_SMALL; i++) wsmall[i] = (float)i + 1000.0f;
+
+    // X1. PRE-LANE refusals (the U2-precedent fail-closed form): the view render
+    // before ANY bridge call refuses closed (the modulation texture is NULL -
+    // the lane is not live); it must NEVER sample undefined content. Plus the
+    // NULL-host and clear_first-out-of-domain forms. The counter stays put.
+    int xgen1 = nh3d_error_gen();
+    CHECK(nh3d_compute_view_render_3d(1) == 1, "X1 view render pre-lane refused (U2 form)");
+    CHECK(nh3d_compute_view_render(NULL, 1) == 1, "X1 NULL host refused (core)");
+    CHECK(nh3d_compute_view_render_3d(2) == 1, "X1 clear_first=2 refused");
+    CHECK(nh3d_compute_view_render_3d(-1) == 1, "X1 clear_first=-1 refused");
+    CHECK(nh3d_error_gen() == xgen1, "X1 refusals left the counter unchanged");
+
+    // X2. first interop: the lazy gated creations (modulation texture + view
+    // lane) happen inside this bridge call + the view render. The oracle is
+    // EXACT on EVERY pixel (no tolerance - the probe's round-trip verdict).
+    CHECK(nh3d_compute_to_texture_3d(winbig, XN_BIG) == 0, "X2 bridge rc");
+    CHECK(nh3d_error_gen() == xgen1, "X2 bridge error counter UNCHANGED (clean creation+dispatch+copy - gate sanity)");
+    CHECK(nh3d_compute_view_render_3d(1) == 0, "X2 view render rc");
+    CHECK(nh_composite() == 0, "X2 composite");
+    static uint8_t xfr[W * H * 4];
+    CHECK(nh_copy_pixels(xfr, (size_t)(W * H * 4)) == 0, "X2 copy");
+    int xof = 0;
+    for (int py = 0; py < H; py++) {
+        for (int px = 0; px < W; px++) {
+            // Orientation convention (probe-discovered, v-flipped in the vertex
+            // stage): pixel (px,py) <-> texel (floor((px+0.5)*256/W), floor((py+0.5)*256/H))
+            // = (4px+2, 4py+2) at W=H=64; index i = ty*256+tx; out[i]=2i+1.
+            int tx = ((2 * px + 1) * 256) / (2 * W);   // floor((px+0.5)*256/W) exact-int (= 4px+2 at W=64)
+            int ty = ((2 * py + 1) * 256) / (2 * H);
+            uint64_t ti = (uint64_t)ty * 256u + (uint64_t)tx;
+            float ov = 2.0f * (float)ti + 1.0f;
+            uint32_t bits; memcpy(&bits, &ov, 4);
+            const uint8_t *p = xfr + ((size_t)py * W + px) * 4;
+            if (p[0] != (uint8_t)(bits & 255u)) xof++;
+            else if (p[1] != (uint8_t)((bits >> 8) & 255u)) xof++;
+            else if (p[2] != (uint8_t)((bits >> 16) & 255u)) xof++;
+            else if (p[3] != 255u) xof++;
+        }
+    }
+    printf("[hdcheck] X2 oracle mismatches=%d\n", xof);
+    CHECK(xof == 0, "X2 full-frame oracle EXACT (compute output reaches the render side byte-for-byte)");
+    // Probe witnesses (greppable exact values; the bytes are the LE f32 bits of
+    // 2*ti+1 as BGRA, A forced 255): (0,0) ti=514 -> 1029.0; (32,32) ti=33410
+    // -> 66821.0; (63,63) ti=65278 -> 130557.0.
+    printf("[hdcheck] X2 probes (0,0)=(%d,%d,%d,%d) (32,32)=(%d,%d,%d,%d) (63,63)=(%d,%d,%d,%d)\n",
+           UPXC(xfr, 0, 0, 0), UPXC(xfr, 0, 0, 1), UPXC(xfr, 0, 0, 2), UPXC(xfr, 0, 0, 3),
+           UPXC(xfr, 32, 32, 0), UPXC(xfr, 32, 32, 1), UPXC(xfr, 32, 32, 2), UPXC(xfr, 32, 32, 3),
+           UPXC(xfr, 63, 63, 0), UPXC(xfr, 63, 63, 1), UPXC(xfr, 63, 63, 2), UPXC(xfr, 63, 63, 3));
+    CHECK(UPXC(xfr, 0, 0, 0) == 0 && UPXC(xfr, 0, 0, 1) == 160 && UPXC(xfr, 0, 0, 2) == 128 && UPXC(xfr, 0, 0, 3) == 255,
+          "X2 probe (0,0) EXACT (0,160,128,255)");
+    CHECK(UPXC(xfr, 32, 32, 0) == 128 && UPXC(xfr, 32, 32, 1) == 130 && UPXC(xfr, 32, 32, 2) == 130 && UPXC(xfr, 32, 32, 3) == 255,
+          "X2 probe (32,32) EXACT (128,130,130,255)");
+    CHECK(UPXC(xfr, 63, 63, 0) == 128 && UPXC(xfr, 63, 63, 1) == 254 && UPXC(xfr, 63, 63, 2) == 254 && UPXC(xfr, 63, 63, 3) == 255,
+          "X2 probe (63,63) EXACT (128,254,254,255)");
+    // Non-vacuity: the center must carry compute-view content, NOT the clear
+    // color (0.012,0.012,0.024 -> BGRA bytes (6,3,3)) - an all-clear frame would
+    // make the oracle vacuous (the W5 sanity-check discipline).
+    CHECK(!(UPXC(xfr, 32, 32, 0) == 6 && UPXC(xfr, 32, 32, 1) == 3 && UPXC(xfr, 32, 32, 2) == 3),
+          "X2 frame center is compute-view content (non-vacuity)");
+
+    // X3. determinism: the same bridge + render twice is BYTE-IDENTICAL (no
+    // clock/state drift in the lane; the double-run discipline).
+    CHECK(nh3d_compute_to_texture_3d(winbig, XN_BIG) == 0, "X3 bridge2 rc");
+    CHECK(nh3d_compute_view_render_3d(1) == 0, "X3 view render2 rc");
+    CHECK(nh_composite() == 0, "X3 composite2");
+    static uint8_t xfr2[W * H * 4];
+    CHECK(nh_copy_pixels(xfr2, (size_t)(W * H * 4)) == 0, "X3 copy2");
+    int xdf = 0;
+    for (size_t k = 0; k < sizeof(xfr); k++) { if (xfr[k] != xfr2[k]) xdf++; }
+    printf("[hdcheck] X3 determinism framediff=%d\n", xdf);
+    CHECK(xdf == 0, "X3 double-run BYTE-IDENTICAL (determinism)");
+
+    // X4. distinct input -> distinct frame + its own closed-form oracle (THE
+    // TEETH: a bridge that copied stale texture content, or a kernel that did
+    // not compute, would fail both the changed-count AND the distinct-oracle
+    // asserts). in3[i]=3i+1 -> out3[i]=6i+3 (every probed value differs from
+    // X2's 2i+1).
+    CHECK(nh3d_compute_to_texture_3d(win3big, XN_BIG) == 0, "X4 distinct bridge rc");
+    CHECK(nh3d_compute_view_render_3d(1) == 0, "X4 distinct view render rc");
+    CHECK(nh_composite() == 0, "X4 distinct composite");
+    static uint8_t xfr3[W * H * 4];
+    CHECK(nh_copy_pixels(xfr3, (size_t)(W * H * 4)) == 0, "X4 distinct copy");
+    int xch = 0, xdm = 0;
+    for (int py = 0; py < H; py++) {
+        for (int px = 0; px < W; px++) {
+            int tx = ((2 * px + 1) * 256) / (2 * W);   // floor((px+0.5)*256/W) exact-int
+            int ty = ((2 * py + 1) * 256) / (2 * H);
+            uint64_t ti = (uint64_t)ty * 256u + (uint64_t)tx;
+            float ov = 6.0f * (float)ti + 3.0f;
+            uint32_t bits; memcpy(&bits, &ov, 4);
+            const uint8_t *p = xfr3 + ((size_t)py * W + px) * 4;
+            const uint8_t *q = xfr + ((size_t)py * W + px) * 4;
+            if (p[0] != q[0] || p[1] != q[1] || p[2] != q[2] || p[3] != q[3]) xch++;
+            if (p[0] != (uint8_t)(bits & 255u)) xdm++;
+            else if (p[1] != (uint8_t)((bits >> 8) & 255u)) xdm++;
+            else if (p[2] != (uint8_t)((bits >> 16) & 255u)) xdm++;
+            else if (p[3] != 255u) xdm++;
+        }
+    }
+    printf("[hdcheck] X4 distinct changed=%d oracle mismatches=%d\n", xch, xdm);
+    CHECK(xch == W * H, "X4 every pixel differs from X2 (kernel computes - teeth)");
+    CHECK(xdm == 0, "X4 distinct oracle EXACT (out3[i] == 6*ti+3)");
+    // Probe witnesses (greppable): (0,0) -> 3.0 = (0,240,64,255); (32,32) ->
+    // 200463.0 = (192,195,67,255); (63,63) -> 391671.0 = (224,62,191,255).
+    CHECK(UPXC(xfr3, 0, 0, 0) == 0 && UPXC(xfr3, 0, 0, 1) == 240 && UPXC(xfr3, 0, 0, 2) == 64,
+          "X4 probe (0,0) EXACT (0,240,64)");
+    CHECK(UPXC(xfr3, 32, 32, 0) == 192 && UPXC(xfr3, 32, 32, 1) == 195 && UPXC(xfr3, 32, 32, 2) == 67,
+          "X4 probe (32,32) EXACT (192,195,67)");
+    CHECK(UPXC(xfr3, 63, 63, 0) == 224 && UPXC(xfr3, 63, 63, 1) == 62 && UPXC(xfr3, 63, 63, 2) == 191,
+          "X4 probe (63,63) EXACT (224,62,191)");
+
+    // X5. MULTIPLE DISPATCHES PER FRAME (gap item 1 at entry level): TWO bridge
+    // calls in ONE frame (win3big then winbig), ONE view render - the LATER
+    // dispatch's content wins via queue ordering (the probe's cross-submit
+    // verdict at entry level). The frame must equal the winbig oracle (mismatches
+    // 0) AND differ from X4's frame on EVERY pixel (the later dispatch fully
+    // replaced the earlier one's content).
+    CHECK(nh3d_compute_to_texture_3d(win3big, XN_BIG) == 0, "X5 dispatch1 rc");
+    CHECK(nh3d_compute_to_texture_3d(winbig, XN_BIG) == 0, "X5 dispatch2 rc");
+    CHECK(nh3d_compute_view_render_3d(1) == 0, "X5 view render rc");
+    CHECK(nh_composite() == 0, "X5 composite");
+    static uint8_t xfr4[W * H * 4];
+    CHECK(nh_copy_pixels(xfr4, (size_t)(W * H * 4)) == 0, "X5 copy");
+    int xmd = 0, xmw = 0;
+    for (int py = 0; py < H; py++) {
+        for (int px = 0; px < W; px++) {
+            int tx = ((2 * px + 1) * 256) / (2 * W);   // floor((px+0.5)*256/W) exact-int
+            int ty = ((2 * py + 1) * 256) / (2 * H);
+            uint64_t ti = (uint64_t)ty * 256u + (uint64_t)tx;
+            float ov = 2.0f * (float)ti + 1.0f;
+            uint32_t bits; memcpy(&bits, &ov, 4);
+            const uint8_t *p = xfr4 + ((size_t)py * W + px) * 4;
+            const uint8_t *q = xfr3 + ((size_t)py * W + px) * 4;
+            if (p[0] != q[0] || p[1] != q[1] || p[2] != q[2] || p[3] != q[3]) xmd++;
+            if (p[0] != (uint8_t)(bits & 255u)) xmw++;
+            else if (p[1] != (uint8_t)((bits >> 8) & 255u)) xmw++;
+            else if (p[2] != (uint8_t)((bits >> 16) & 255u)) xmw++;
+            else if (p[3] != 255u) xmw++;
+        }
+    }
+    printf("[hdcheck] X5 multi-dispatch changed-vs-X4=%d winbig-oracle mismatches=%d\n", xmd, xmw);
+    CHECK(xmd == W * H, "X5 later dispatch fully replaced the earlier one (queue ordering)");
+    CHECK(xmw == 0, "X5 frame == winbig oracle EXACT (later dispatch wins)");
+
+    // X6. PARTIAL-UPDATE CONTAINMENT (the copy-geometry teeth): n=1540 =
+    // rows_full 6 + rem 4 - the TWO-BOX copy path (full rows as one box + the
+    // remainder row as a second box at offset 6*1024 / origin (0,6,0)) with a
+    // PIXEL-VISIBLE remainder (probed ti=1538 at (0,1) lands in the remainder).
+    // Texels [0,1540) take 2*(ti+1000)+1; texels >= 1540 keep X5's 2*ti+1.
+    // Expected: changed=65 (row py=0's 64 pixels + (0,1)), unchanged=4031 - a
+    // wrong row count OR a missing remainder box fires the oracle.
+    CHECK(nh3d_compute_to_texture_3d(wsmall, XN_SMALL) == 0, "X6 partial bridge rc");
+    CHECK(nh3d_compute_view_render_3d(1) == 0, "X6 partial view render rc");
+    CHECK(nh_composite() == 0, "X6 partial composite");
+    static uint8_t xfr5[W * H * 4];
+    CHECK(nh_copy_pixels(xfr5, (size_t)(W * H * 4)) == 0, "X6 partial copy");
+    int xpc = 0, xpu = 0, xpo = 0;
+    for (int py = 0; py < H; py++) {
+        for (int px = 0; px < W; px++) {
+            int tx = ((2 * px + 1) * 256) / (2 * W);   // floor((px+0.5)*256/W) exact-int
+            int ty = ((2 * py + 1) * 256) / (2 * H);
+            uint64_t ti = (uint64_t)ty * 256u + (uint64_t)tx;
+            float ov = (ti < (uint64_t)XN_SMALL) ? (2.0f * ((float)ti + 1000.0f) + 1.0f)
+                                                 : (2.0f * (float)ti + 1.0f);
+            uint32_t bits; memcpy(&bits, &ov, 4);
+            const uint8_t *p = xfr5 + ((size_t)py * W + px) * 4;
+            const uint8_t *q = xfr4 + ((size_t)py * W + px) * 4;
+            if (p[0] != q[0] || p[1] != q[1] || p[2] != q[2] || p[3] != q[3]) xpc++;
+            else xpu++;
+            if (p[0] != (uint8_t)(bits & 255u)) xpo++;
+            else if (p[1] != (uint8_t)((bits >> 8) & 255u)) xpo++;
+            else if (p[2] != (uint8_t)((bits >> 16) & 255u)) xpo++;
+            else if (p[3] != 255u) xpo++;
+        }
+    }
+    printf("[hdcheck] X6 partial changed=%d unchanged=%d oracle mismatches=%d\n", xpc, xpu, xpo);
+    CHECK(xpc == 65, "X6 changed=65 EXACT (row py=0 + the pixel-visible remainder texel)");
+    CHECK(xpu == W * H - 65, "X6 unchanged=4031 EXACT (texels >= n keep their prior content)");
+    CHECK(xpo == 0, "X6 partial oracle EXACT (two-box copy geometry correct)");
+    // Probe witnesses (greppable): (0,0) ti=514 < 1540 -> 3029.0 = (0,80,61,255)
+    // NEW; (0,1) ti=1538 < 1540 -> 5077.0 = (0,168,158,255) NEW (the remainder
+    // box made itself visible); (1,1) ti=1542 >= 1540 -> 3085.0 = (0,208,64,255)
+    // OLD (containment).
+    CHECK(UPXC(xfr5, 0, 0, 0) == 0 && UPXC(xfr5, 0, 0, 1) == 80 && UPXC(xfr5, 0, 0, 2) == 61,
+          "X6 probe (0,0) EXACT new (0,80,61)");
+    CHECK(UPXC(xfr5, 0, 1, 0) == 0 && UPXC(xfr5, 0, 1, 1) == 168 && UPXC(xfr5, 0, 1, 2) == 158,
+          "X6 probe (0,1) EXACT new-remainder (0,168,158)");
+    CHECK(UPXC(xfr5, 1, 1, 0) == 0 && UPXC(xfr5, 1, 1, 1) == 208 && UPXC(xfr5, 1, 1, 2) == 64,
+          "X6 probe (1,1) EXACT old-containment (0,208,64)");
+
+    // X7. refusal battery (fail-closed, no GPU work, no counter movement):
+    // NULL host (core), NULL in, n=0, n>cap -> rc 1. The n>cap case passes the
+    // WN-sized `win` buffer: the core refuses on the COUNT before any read, so
+    // no out-of-bounds access occurs (the W4 discipline).
+    int xgenR = nh3d_error_gen();
+    CHECK(nh3d_compute_to_texture(NULL, winbig, XN_BIG) == 1, "X7 NULL host refused (core)");
+    CHECK(nh3d_compute_to_texture_3d(NULL, XN_BIG) == 1, "X7 NULL in refused");
+    CHECK(nh3d_compute_to_texture_3d(winbig, 0) == 1, "X7 n=0 refused");
+    CHECK(nh3d_compute_to_texture_3d(win, NH3D_COMPUTE_MAX_ELEMS_LOCAL + 1u) == 1, "X7 n>cap refused");
+    CHECK(nh3d_error_gen() == xgenR, "X7 refusals left the counter unchanged");
+
+    // X8. NEUTRALITY (the W5 shape): render the standing quad scene (frame A),
+    // run interop ops (a small bridge + a view render - exercising the lane
+    // BETWEEN the renders), render the SAME scene again (frame B) - A must be
+    // BYTE-IDENTICAL to B (the interop lane leaves the render lane untouched;
+    // the render lane's own determinism was pinned by V4/W5, so a divergence
+    // here indicts the interop lane specifically).
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "X8 frameA draw rc");
+    CHECK(nh_composite() == 0, "X8 frameA composite");
+    static uint8_t xfrA[W * H * 4];
+    CHECK(nh_copy_pixels(xfrA, (size_t)(W * H * 4)) == 0, "X8 frameA copy");
+    // Non-vacuity: frame A's center must carry quad content, not the clear
+    // color (the W5 sanity-check discipline).
+    CHECK(!(UPXC(xfrA, 32, 32, 0) == 6 && UPXC(xfrA, 32, 32, 1) == 3 && UPXC(xfrA, 32, 32, 2) == 3),
+          "X8 frameA center is quad content (non-vacuity)");
+    CHECK(nh3d_compute_to_texture_3d(win, WN) == 0, "X8 interop bridge rc");
+    CHECK(nh3d_compute_view_render_3d(1) == 0, "X8 interop view render rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "X8 frameB draw rc");
+    CHECK(nh_composite() == 0, "X8 frameB composite");
+    static uint8_t xfrB[W * H * 4];
+    CHECK(nh_copy_pixels(xfrB, (size_t)(W * H * 4)) == 0, "X8 frameB copy");
+    int xnd = 0;
+    for (size_t k = 0; k < sizeof(xfrA); k++) { if (xfrA[k] != xfrB[k]) xnd++; }
+    printf("[hdcheck] X8 neutrality framediff=%d\n", xnd);
+    CHECK(xnd == 0, "X8 render lane BYTE-IDENTICAL across interop (neutrality)");
+
+    // X9. terminal hygiene: the final error-counter snapshot must still equal the
+    // X0 baseline (the WHOLE interop section - creation + every dispatch + every
+    // copy + every refusal - fired ZERO Path-A errors on the clean path).
+    CHECK(nh3d_error_gen() == xgen0, "X9 error counter STILL at the X0 baseline (whole-section gate sanity)");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

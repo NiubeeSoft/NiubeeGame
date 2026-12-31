@@ -88,8 +88,10 @@ namespace niubee.runtime
 //     channels (the unit-invariant defect class; they remain editable node
 //     FIELDS through se_set_field, which is the right surface for a single
 //     authored orientation value).
-//   - LINEAR interpolation between sorted keys, clamped at both ends; cubic/
-//     spline and step interpolation are follow-ups.
+//   - LINEAR interpolation between sorted keys, clamped at both ends; per-key
+//     EASE modes (Arc D deepening part 7: linear/step/ease-in/ease-out/
+//     smoothstep on the `ease` field below) shape each segment's interior -
+//     full Bezier handle editing stays a documented follow-up.
 //   - ADDITIVE SCENE-DOC FIELD with a declared default: probed empirically,
 //     std.json.decode FILLS MISSING DEFAULTED FIELDS (lenient), so old v3
 //     documents (no "anims" key) decode with empty animation UNCHANGED - no
@@ -100,9 +102,22 @@ namespace niubee.runtime
 /// One keyframe of an animation track: time (seconds, >= 0) + value.
 // Copy like the anim_player ApKey precedent (two scalars; the multi-derive
 // syntax is probe-confirmed in the repo history).
+//
+// Per-key EASE mode (Arc D deepening part 7): the `ease` field shapes the
+// SEGMENT STARTING at this key (the standard per-key transition convention -
+// how a mainstream engine's keyframe transition types work). Domain: the
+// SE_EASE_* constants below; .None (the declared default) IS linear - old
+// documents decode unchanged (the R124/R126 lenient-decode precedent) and
+// every pre-ease saved document stays byte-for-byte stable - probed before
+// staging). Option<u64> rather than a plain defaulted u64 because the JSON
+// encoder's omit_empty attribute refuses non-Option scalars (probed: "no
+// empty value to skip"), and the Option shape is what keeps ease=0 documents
+// serializing exactly as they did before this field existed.
 @derive(Copy, std.Json) pub struct SiAnimKey {
     pub t: f32 = 0.0f32
     pub v: f32 = 0.0f32
+    @std.Json(omit_empty)
+    pub ease: Option<u64> = .None
 }
 
 /// One ROTATION keyframe (Arc D deepening part 6): time (seconds, >= 0) +
@@ -119,7 +134,41 @@ namespace niubee.runtime
     pub y: f32 = 0.0f32
     pub z: f32 = 0.0f32
     pub w: f32 = 1.0f32
+    /// Per-key ease mode (Arc D deepening part 7): SAME domain and semantics
+    /// as SiAnimKey.ease - the mode shapes the rotation segment starting at
+    /// this key; the sampler eases the slerp parameter u BEFORE quat_slerp
+    /// (the slerp kernel itself is untouched, unit-norm output guarantee
+    /// unchanged). Declared default + omit_empty: identical neutrality story
+    /// as the scalar lane.
+    @std.Json(omit_empty)
+    pub ease: Option<u64> = .None
 }
+
+// ------------------------------------------------- Ease modes (Arc D deepening part 7) ---
+
+// The per-key interpolation-shaping enum. The mode on a key applies to the
+// SEGMENT STARTING at that key (keys sort by time; the left key of each
+// segment owns its shaping). Values are pinned here (the schema layer owns
+// the data-format contract); the editor layer's grammar words, authoring
+// gates and sampler consume them. LINEAR is the declared default (.None on
+// the key structs) so every pre-ease document decodes AND encodes unchanged.
+pub const SE_EASE_LINEAR: u64 = 0u64
+/// Hold the LEFT key's value across the whole segment interior, jumping at
+/// the next key (the glTF STEP sampler semantics from the skin arc).
+pub const SE_EASE_STEP: u64 = 1u64
+/// Slow out of the key: u' = u*u (quadratic; dyadic-exact at 0.25/0.5/0.75).
+pub const SE_EASE_IN: u64 = 2u64
+/// Slow into the next key: u' = u*(2-u) == 1-(1-u)*(1-u) (the mirrored
+/// quadratic; dyadic-exact at the same points).
+pub const SE_EASE_OUT: u64 = 3u64
+/// Smoothstep: u' = u*u*(3-2*u), the classic C1-continuous S-curve (reuses
+/// the public num_smoothstep kernel at the sampler; dyadic-exact pins).
+pub const SE_EASE_IN_OUT: u64 = 4u64
+/// Highest legal ease value (the count minus one): si_validate's code-4 gate
+/// refuses any hand-edited Some(v) above this, fail-closed (play never starts
+/// on a malformed clip). Unknown values are unreachable through the grammar
+/// (the parse-time word whitelist) - the gate exists for hand-edited docs.
+pub const SE_EASE_MAX: u64 = 4u64
 
 /// One transform-channel track: a whitelisted channel word ("px"/"py"/"pz")
 /// plus keyframes sorted by ascending t (equal times allowed; sampling
@@ -353,6 +402,13 @@ pub fn si_validate(d: SceneDoc) -> Vec<SiDiag> {
         // like every other malformed form. Quaternion components gate
         // FINITENESS only; unit norm is NOT enforced (near-unit hand-authored
         // values are legal data - the sampler normalizes its output).
+        // Per-key EASE modes (Arc D deepening part 7) join the gate in BOTH
+        // lanes: .None (absent) and Some(0..=SE_EASE_MAX) are legal; any
+        // Some(v) ABOVE SE_EASE_MAX is a code-4 diagnostic (fail-closed -
+        // play never starts on an unknown ease value). Explicit Some(0) is
+        // legal LINEAR data (hand-edited documents may spell the default
+        // out; the authoring surface normalizes it away, so editor-saved
+        // documents never carry it).
         let ti = 0u64
         while ti < a.tracks.len() {
             let tr = a.tracks[ti]
@@ -367,6 +423,7 @@ pub fn si_validate(d: SceneDoc) -> Vec<SiDiag> {
                     if (k.y - k.y) != 0.0f32 { bad = true }
                     if (k.z - k.z) != 0.0f32 { bad = true }
                     if (k.w - k.w) != 0.0f32 { bad = true }
+                    if k.ease is .Some(ev) { if ev > SE_EASE_MAX { bad = true } }
                     if ki > 0u64 && k.t < tr.qkeys[ki - 1u64].t { bad = true }
                     ki = ki + 1u64
                 }
@@ -379,6 +436,7 @@ pub fn si_validate(d: SceneDoc) -> Vec<SiDiag> {
                     let k = tr.keys[ki]
                     if k.t < 0.0f32 || (k.t - k.t) != 0.0f32 { bad = true }
                     if (k.v - k.v) != 0.0f32 { bad = true }
+                    if k.ease is .Some(ev) { if ev > SE_EASE_MAX { bad = true } }
                     if ki > 0u64 && k.t < tr.keys[ki - 1u64].t { bad = true }
                     ki = ki + 1u64
                 }

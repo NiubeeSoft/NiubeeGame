@@ -55,6 +55,28 @@ namespace gltf.demo
 //   The skinned scene's BMP travels as a third hex line ([gd] hex3=...) for
 //   the cross-leg byte-identity contract.
 //
+// Morph-target witnesses (Arc A deepening part 3, GD4_* scene from
+// glb_morph_data.blood / gen-morph-oracle.py): a flat-shaded cube GLB with
+// two morph targets (spire lift + tilt shift) and ONE weights-channel
+// animation ((0,0) -> (1,1) over t in [0,1]) sampled through
+// gltf_pose_world_meshes (the combined morph+skin play entry):
+//   M1 morph-import  - the morph GLB imports with its targets + weights
+//                      channel intact (shape witness).
+//   M2 morph-bind    - t=0 samples weights (0,0): the identity fast path
+//                      reproduces the base cube EXACTLY (corner vertex
+//                      search); t=1 samples (1,1): the spire corner lands
+//                      at the numpy-f32 oracle position EXACTLY.
+//   M3 morph-motion  - rendered frames t=0/t=1: the tip region (displaced
+//                      top-face center) is CLEAR at t=0 and INKED at t=1;
+//                      the base-top region's ink count CHANGES across the
+//                      frames (the morph moved geometry). Region counts
+//                      travel on the contract line for the shell-side
+//                      arithmetic assertions.
+//   M4 morph-det     - re-rendering t=1 is byte-identical; t=0 differs from
+//                      t=1 (the sampled weights changed the bytes).
+//   The morphed scene's BMP travels as a fourth hex line ([gd] hex4=...)
+//   for the cross-leg byte-identity contract.
+//
 // Dual-leg contract (skin-demo precedent): BMP byte GENERATION is pure
 // computation shared by both legs; DISK WRITING is native-only (the wasip1
 // libc lacks openat/unlinkat); the wasip1 leg transports its bytes as hex
@@ -303,8 +325,8 @@ fn gd_draw_pass(mut fb: niubee.runtime.Framebuffer, mut depth: Vec<f32>, vp: niu
 /// import shape, extract render-ready meshes, render, run every pixel
 /// witness, and print the greppable contract lines. Pure runtime kernels +
 /// Stdio only - no clock, no filesystem, no host services. Returns (good,
-/// scene BMP, textured-scene BMP, skinned-scene BMP).
-fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// scene BMP, textured-scene BMP, skinned-scene BMP, morphed-scene BMP).
+fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     // ---- import ----
     let imp = niubee.runtime.gltf_import(GD_SCENE_GLB)
     let import_ok = imp.ok && imp.err == niubee.runtime.GLTF_OK
@@ -498,8 +520,80 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails 
     say("[gd] skin-mid=${mid_ok}\n")?
     say("[gd] skin-det=${skin_det}\n")?
     say("[gd] bmp3-bytes=${bmp_s.len()}\n")?
-    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det
-    return (good, bmp, bmp_t, bmp_s)
+    // ---- Morph-target witnesses (M1-M4, GD4_* scene from
+    // glb_morph_data.blood / gen-morph-oracle.py): the cube's two targets
+    // (spire lift + tilt shift) driven by a weights-channel animation
+    // ((0,0) -> (1,1)); pixel probes prove the morph and the pinned-time
+    // vertex positions prove the blend math. ----
+    let impm = niubee.runtime.gltf_import(GD4_SCENE_GLB)
+    let morph_shape_ok = impm.ok && impm.nodes.len() == GD4_NODE_N && impm.meshes.len() == GD4_MESHREC_N && impm.anims.len() == GD4_ANIM_N
+    let tgt_n = if impm.meshes.len() > 0u64 { impm.meshes[0].morph_w.len() } else { 0u64 }
+    let morph_ok_shape = morph_shape_ok && tgt_n == GD4_TARGET_N
+    say("[gd] morph-import=${morph_ok_shape} nodes=${impm.nodes.len()}/${GD4_NODE_N} meshes=${impm.meshes.len()}/${GD4_MESHREC_N} anims=${impm.anims.len()}/${GD4_ANIM_N} targets=${tgt_n}/${GD4_TARGET_N}\n")?
+    let weights_ok = false
+    let bind_m = false
+    let tip1_m = false
+    let motion_m = false
+    let morph_det = false
+    let bmp_m = Vec.new<u8>()
+    if morph_ok_shape {
+        // M2a: sampled weights at the pinned times: t=0 -> (0,0); t=1 ->
+        // (1,1) (the animation overrides the node's default weights).
+        let w0o = niubee.runtime.gltf_morph_weights_at(impm, 0i64, 0.0f32)
+        let w1o = niubee.runtime.gltf_morph_weights_at(impm, 0i64, GD4_DUR)
+        if w0o.is_some() && w1o.is_some() {
+            if w0o is .Some(w0v) && w1o is .Some(w1v) {
+                weights_ok = w0v[0].len() == GD4_TARGET_N && w0v[0][0] == 0.0f32 && w0v[0][1] == 0.0f32 && w1v[0].len() == GD4_TARGET_N && w1v[0][0] == 1.0f32 && w1v[0][1] == 1.0f32
+            }
+        }
+        say("[gd] morph-weights=${weights_ok}\n")?
+        let pw0o = niubee.runtime.gltf_pose_world_meshes(impm, 0i64, 0.0f32)
+        let pw1o = niubee.runtime.gltf_pose_world_meshes(impm, 0i64, GD4_DUR)
+        if pw0o.is_some() && pw1o.is_some() {
+            if pw0o is .Some(pw0) && pw1o is .Some(pw1) {
+                // M2b: vertex-exact probes - t=0 keeps the base corner
+                // (identity fast path); t=1 lands the spire corner at the
+                // numpy-f32 oracle position EXACTLY.
+                bind_m = gd_has_world_vert(pw0, GD4_BASE_CORNER[0], GD4_BASE_CORNER[1], GD4_BASE_CORNER[2])
+                tip1_m = gd_has_world_vert(pw1, GD4_TIP_CORNER[0], GD4_TIP_CORNER[1], GD4_TIP_CORNER[2])
+                // Render both frames through the proven sw3d lane.
+                let vp_m = niubee.runtime.mat4_mul(niubee.runtime.mat4_perspective(1.0f32, 1.6f32, 0.1f32, 100.0f32), niubee.runtime.mat4_look_at(niubee.runtime.v3(0.5f32, 0.75f32, 5.0f32), niubee.runtime.v3(0.5f32, 0.5f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32)))
+                let f0m = niubee.runtime.fb_new(GD_W, GD_H)
+                let d0m = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+                gd_draw_pass(mut f0m, mut d0m, vp_m, light, pw0, atlas.view_of())
+                let f1m = niubee.runtime.fb_new(GD_W, GD_H)
+                let d1m = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+                gd_draw_pass(mut f1m, mut d1m, vp_m, light, pw1, atlas.view_of())
+                // M3: region ink counts - the TIP region (displaced top-face
+                // center) is CLEAR at t=0 (nothing exists up there) and INKED
+                // at t=1; the BASE-top region is inked at t=0 and its count
+                // CHANGES at t=1 (the morph moved geometry).
+                let pbase = gd_project(vp_m, niubee.runtime.v3(GD4_BASE_PROBE[0], GD4_BASE_PROBE[1], GD4_BASE_PROBE[2]), GD_W, GD_H)
+                let ptip = gd_project(vp_m, niubee.runtime.v3(GD4_TIP_CENTER[0], GD4_TIP_CENTER[1], GD4_TIP_CENTER[2]), GD_W, GD_H)
+                let rb0 = gd_region_ink(f0m, pbase.0, pbase.1, 5i64)
+                let rb1 = gd_region_ink(f1m, pbase.0, pbase.1, 5i64)
+                let rt0 = gd_region_ink(f0m, ptip.0, ptip.1, 6i64)
+                let rt1 = gd_region_ink(f1m, ptip.0, ptip.1, 6i64)
+                motion_m = pbase.2 && ptip.2 && rb0 > 0u64 && rb1 != rb0 && rt0 == 0u64 && rt1 > 0u64
+                say("[gd] morph-motion=${motion_m} r-base=(${rb0},${rb1}) r-tip=(${rt0},${rt1})\n")?
+                // M4: determinism - re-rendering t=1 is byte-identical; t=0
+                // differs from t=1 (the sampled weights changed the bytes).
+                let fdm = niubee.runtime.fb_new(GD_W, GD_H)
+                let ddm = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+                gd_draw_pass(mut fdm, mut ddm, vp_m, light, pw1, atlas.view_of())
+                let bmp_am = niubee.runtime.fb_to_bmp(f1m)
+                let bmp_bm = niubee.runtime.fb_to_bmp(fdm)
+                let bmp_0m = niubee.runtime.fb_to_bmp(f0m)
+                morph_det = gd_bytes_eq(bmp_am.view_of(), bmp_bm.view_of()) && !gd_bytes_eq(bmp_0m.view_of(), bmp_am.view_of())
+                bmp_m = bmp_am
+            }
+        }
+    }
+    say("[gd] morph-bind=${bind_m} tip1-exact=${tip1_m}\n")?
+    say("[gd] morph-det=${morph_det}\n")?
+    say("[gd] bmp4-bytes=${bmp_m.len()}\n")?
+    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det && morph_ok_shape && weights_ok && bind_m && tip1_m && motion_m && morph_det
+    return (good, bmp, bmp_t, bmp_s, bmp_m)
 }
 
 /// Native leg entry: the shared pure pipeline, then the native-only disk
@@ -507,16 +601,19 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let out_dir = if args.len() > 0u64 { args[0] } else { "/tmp" }
-    let (good, bmp, bmp_t, bmp_s) = gd_core()?
+    let (good, bmp, bmp_t, bmp_s, bmp_m) = gd_core()?
     gd_say_hex("hex", bmp.view_of())?
     gd_say_hex("hex2", bmp_t.view_of())?
     gd_say_hex("hex3", bmp_s.view_of())?
+    gd_say_hex("hex4", bmp_m.view_of())?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo.bmp"), bmp)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_tex.bmp"), bmp_t)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_skin.bmp"), bmp_s)?
+    std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_morph.bmp"), bmp_m)?
     say("[gd] bmp=written\n")?
     say("[gd] bmp2=written\n")?
     say("[gd] bmp3=written\n")?
+    say("[gd] bmp4=written\n")?
     if !good {
         say("[gd] FAIL checks\n")?
         return 1u8
@@ -532,13 +629,15 @@ namespace gltf.demo.wasi
 /// fd_write + proc_exit). Prints the same contract lines and transports the
 /// bytes as the same hex line; "[gd] bmp=memory" marks the no-disk-write leg.
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (good, bmp, bmp_t, bmp_s) = gltf.demo.gd_core()?
+    let (good, bmp, bmp_t, bmp_s, bmp_m) = gltf.demo.gd_core()?
     gltf.demo.gd_say_hex("hex", bmp.view_of())?
     gltf.demo.gd_say_hex("hex2", bmp_t.view_of())?
     gltf.demo.gd_say_hex("hex3", bmp_s.view_of())?
+    gltf.demo.gd_say_hex("hex4", bmp_m.view_of())?
     gltf.demo.say("[gd] bmp=memory\n")?
     gltf.demo.say("[gd] bmp2=memory\n")?
     gltf.demo.say("[gd] bmp3=memory\n")?
+    gltf.demo.say("[gd] bmp4=memory\n")?
     if !good {
         gltf.demo.say("[gd] FAIL checks\n")?
         return 1u8

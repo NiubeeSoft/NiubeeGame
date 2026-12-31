@@ -2596,3 +2596,535 @@ test "scene-editor: key-insertion-at-cursor for rotation - sampled slerp, captur
     assert se_save_text(s) == cap_pre_text
     let _ = pre_text
 }
+
+// ------------------------------------------------- Per-key easing (Arc D deepening part 7) ---
+
+/// Empty-command probe for the grammar tests (the core's se_cmd_new is
+/// private; the declared-default slots c/rz/rw/ease fill themselves).
+fn se_cmd_new_probe() -> SeCommand {
+    return SeCommand { op: 0u64, a: "".clone(), b: "".clone(), num: 0.0f32, py: 0.0f32, pz: 0.0f32 }
+}
+
+/// Scalar track fixture for the ease pins: px keys (0, 0) -> (1, 2) over
+/// [0, 1] with the LEFT key carrying mode `ease` (the second key's mode is
+/// irrelevant - it owns no segment). Span 1 makes u == t, so every sample is
+/// the hand-computed 0 + 2 * f'(mode, t) directly.
+fn se_t_ease_track(ease: u64) -> SiAnimTrack {
+    let ks = Vec.new<SiAnimKey>()
+    let e_opt: Option<u64> = if ease == SE_EASE_LINEAR { .None } else { .Some(ease) }
+    ks.push(SiAnimKey { t: 0.0f32, v: 0.0f32, ease: e_opt })
+    ks.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    return SiAnimTrack { channel: "px".clone(), keys: ks }
+}
+
+/// Rotation track fixture: identity -> 90deg about Y over [0, 1] with the
+/// LEFT key carrying mode `ease` (the se_t_rot_track shape plus the field).
+fn se_t_ease_rot_track(ease: u64) -> SiAnimTrack {
+    let qks = Vec.new<SiAnimQKey>()
+    let e_opt: Option<u64> = if ease == SE_EASE_LINEAR { .None } else { .Some(ease) }
+    qks.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32, ease: e_opt })
+    qks.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 })
+    return SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qks }
+}
+
+test "scene-editor: ease kernel pins - dyadic hand-computed values per mode, endpoint identity, unknown fallback" {
+    // HAND-COMPUTED PINS (all dyadic-exact in f32; measured constants):
+    //   f      | LINEAR | STEP | IN     | OUT    | IN_OUT
+    //   0.25   | 0.25   | 0    | 0.0625 | 0.4375 | 0.15625
+    //   0.5    | 0.5    | 0    | 0.25   | 0.75   | 0.5
+    //   0.75   | 0.75   | 0    | 0.5625 | 0.9375 | 0.84375
+    // Endpoints (0 and 1) are IDENTITY for every mode (the bypass fires
+    // before any formula; every curve would pin them anyway).
+    assert se_ease_f(SE_EASE_LINEAR, 0.0f32) == 0.0f32
+    assert se_ease_f(SE_EASE_LINEAR, 0.25f32) == 0.25f32
+    assert se_ease_f(SE_EASE_LINEAR, 0.5f32) == 0.5f32
+    assert se_ease_f(SE_EASE_LINEAR, 0.75f32) == 0.75f32
+    assert se_ease_f(SE_EASE_LINEAR, 1.0f32) == 1.0f32
+    assert se_ease_f(SE_EASE_STEP, 0.0f32) == 0.0f32
+    assert se_ease_f(SE_EASE_STEP, 0.25f32) == 0.0f32
+    assert se_ease_f(SE_EASE_STEP, 0.5f32) == 0.0f32
+    assert se_ease_f(SE_EASE_STEP, 0.75f32) == 0.0f32
+    assert se_ease_f(SE_EASE_STEP, 1.0f32) == 1.0f32
+    assert se_ease_f(SE_EASE_IN, 0.0f32) == 0.0f32
+    assert se_ease_f(SE_EASE_IN, 0.25f32) == 0.0625f32
+    assert se_ease_f(SE_EASE_IN, 0.5f32) == 0.25f32
+    assert se_ease_f(SE_EASE_IN, 0.75f32) == 0.5625f32
+    assert se_ease_f(SE_EASE_IN, 1.0f32) == 1.0f32
+    assert se_ease_f(SE_EASE_OUT, 0.0f32) == 0.0f32
+    assert se_ease_f(SE_EASE_OUT, 0.25f32) == 0.4375f32
+    assert se_ease_f(SE_EASE_OUT, 0.5f32) == 0.75f32
+    assert se_ease_f(SE_EASE_OUT, 0.75f32) == 0.9375f32
+    assert se_ease_f(SE_EASE_OUT, 1.0f32) == 1.0f32
+    assert se_ease_f(SE_EASE_IN_OUT, 0.0f32) == 0.0f32
+    assert se_ease_f(SE_EASE_IN_OUT, 0.25f32) == 0.15625f32
+    assert se_ease_f(SE_EASE_IN_OUT, 0.5f32) == 0.5f32
+    assert se_ease_f(SE_EASE_IN_OUT, 0.75f32) == 0.84375f32
+    assert se_ease_f(SE_EASE_IN_OUT, 1.0f32) == 1.0f32
+    // Smoothstep symmetry (the C1 S-curve's structural pin): f'(0.25) +
+    // f'(0.75) == 1 exactly (dyadic: 0.15625 + 0.84375).
+    assert se_ease_f(SE_EASE_IN_OUT, 0.25f32) + se_ease_f(SE_EASE_IN_OUT, 0.75f32) == 1.0f32
+    // Unknown mode: fail-safe LINEAR fallback (validation gates refuse
+    // unknown values upstream on every live path - this is the defensive form).
+    assert se_ease_f(7u64, 0.25f32) == 0.25f32
+    assert se_ease_f(7u64, 0.5f32) == 0.5f32
+    assert se_ease_f(7u64, 0.0f32) == 0.0f32
+    assert se_ease_f(7u64, 1.0f32) == 1.0f32
+    // Mode resolution: .None IS linear; Some passes through.
+    assert se_ease_mode_of(.None) == SE_EASE_LINEAR
+    assert se_ease_mode_of(.Some(0u64)) == SE_EASE_LINEAR
+    assert se_ease_mode_of(.Some(4u64)) == SE_EASE_IN_OUT
+}
+
+test "scene-editor: per-key ease sampling exactness - scalar lane hand-computed pins, per-segment application" {
+    // Value == 0 + 2 * f'(mode, t) at t = 0.25/0.5/0.75 (span-1 track, u==t).
+    // LINEAR keeps the pre-ease values BIT-EXACTLY (the neutrality claim).
+    let lin = se_t_ease_track(SE_EASE_LINEAR)
+    assert se_anim_value_at(lin, 0.25f32) == 0.5f32
+    assert se_anim_value_at(lin, 0.5f32) == 1.0f32
+    assert se_anim_value_at(lin, 0.75f32) == 1.5f32
+    let stp = se_t_ease_track(SE_EASE_STEP)
+    assert se_anim_value_at(stp, 0.25f32) == 0.0f32
+    assert se_anim_value_at(stp, 0.5f32) == 0.0f32
+    assert se_anim_value_at(stp, 0.75f32) == 0.0f32
+    let ein = se_t_ease_track(SE_EASE_IN)
+    assert se_anim_value_at(ein, 0.25f32) == 0.125f32
+    assert se_anim_value_at(ein, 0.5f32) == 0.5f32
+    assert se_anim_value_at(ein, 0.75f32) == 1.125f32
+    let eou = se_t_ease_track(SE_EASE_OUT)
+    assert se_anim_value_at(eou, 0.25f32) == 0.875f32
+    assert se_anim_value_at(eou, 0.5f32) == 1.5f32
+    assert se_anim_value_at(eou, 0.75f32) == 1.875f32
+    let eio = se_t_ease_track(SE_EASE_IN_OUT)
+    assert se_anim_value_at(eio, 0.25f32) == 0.3125f32
+    assert se_anim_value_at(eio, 0.5f32) == 1.0f32
+    assert se_anim_value_at(eio, 0.75f32) == 1.6875f32
+    // PER-SEGMENT application (the mode rides the LEFT key of EACH segment,
+    // not the track): three keys, mixed modes - segment 1 eased IN, segment 2
+    // linear. At t=0.25 (segment 1, f=0.5 -> f'=0.25): v = 0 + 1*0.25.
+    // At t=0.75 (segment 2, f=0.5, LINEAR): v = 1 + 1*0.5.
+    let mix = Vec.new<SiAnimKey>()
+    mix.push(SiAnimKey { t: 0.0f32, v: 0.0f32, ease: .Some(SE_EASE_IN) })
+    mix.push(SiAnimKey { t: 0.5f32, v: 1.0f32 })
+    mix.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    let mix_tr = SiAnimTrack { channel: "px".clone(), keys: mix }
+    assert se_anim_value_at(mix_tr, 0.25f32) == 0.25f32
+    assert se_anim_value_at(mix_tr, 0.75f32) == 1.5f32
+    // Mirror case: segment 1 LINEAR, segment 2 eased OUT - at t=0.75
+    // (f=0.5 -> f'=0.75): v = 1 + 1*0.75.
+    let mix2 = Vec.new<SiAnimKey>()
+    mix2.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    mix2.push(SiAnimKey { t: 0.5f32, v: 1.0f32, ease: .Some(SE_EASE_OUT) })
+    mix2.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    let mix2_tr = SiAnimTrack { channel: "px".clone(), keys: mix2 }
+    assert se_anim_value_at(mix2_tr, 0.25f32) == 0.5f32
+    assert se_anim_value_at(mix2_tr, 0.75f32) == 1.75f32
+    // Quality-direction witness (element-wise, never folded): at the same
+    // interior time the eased tracks sit strictly BELOW / ABOVE the linear
+    // one for IN / OUT respectively - the motion actually reshapes.
+    assert se_anim_value_at(ein, 0.25f32) < se_anim_value_at(lin, 0.25f32)
+    assert se_anim_value_at(eou, 0.25f32) > se_anim_value_at(lin, 0.25f32)
+    // Determinism: two independently-built copies of the SAME eased data
+    // sample identically element-wise (pure function of (track, time)).
+    let ein_copy = se_t_ease_track(SE_EASE_IN)
+    let j = 0u64
+    while j < 4u64 {
+        let t = j.to_f32() * 0.25f32
+        assert se_anim_value_at(ein, t) == se_anim_value_at(ein_copy, t)
+        j = j + 1u64
+    }
+}
+
+test "scene-editor: ease endpoint identity regression guard - key hits bit-exact across all modes" {
+    // THE bit-exactness regression guard: easing NEVER changes values at key
+    // times or clamped ends, whatever the modes. Three-key track with mixed
+    // modes; probes at both end keys, the MIDDLE key hit (exact-hit via the
+    // left segment's f==1 bypass), and both clamps.
+    let mk = Vec.new<SiAnimKey>()
+    mk.push(SiAnimKey { t: 0.0f32, v: 0.0f32, ease: .Some(SE_EASE_IN) })
+    mk.push(SiAnimKey { t: 0.5f32, v: 1.0f32 })
+    mk.push(SiAnimKey { t: 1.0f32, v: 2.0f32, ease: .Some(SE_EASE_OUT) })
+    let tr = SiAnimTrack { channel: "px".clone(), keys: mk }
+    assert se_anim_value_at(tr, -5.0f32) == 0.0f32
+    assert se_anim_value_at(tr, 0.0f32) == 0.0f32
+    assert se_anim_value_at(tr, 0.5f32) == 1.0f32
+    assert se_anim_value_at(tr, 1.0f32) == 2.0f32
+    assert se_anim_value_at(tr, 100.0f32) == 2.0f32
+    // Same probes on tracks whose keys carry EVERY other mode: identical
+    // values at every key hit / clamp (mode-independent there by contract).
+    let modes = Vec.new<u64>()
+    modes.push(SE_EASE_LINEAR); modes.push(SE_EASE_STEP)
+    modes.push(SE_EASE_IN_OUT); modes.push(7u64)
+    let mi = 0u64
+    while mi < modes.len() {
+        let m = modes[mi]
+        let e_opt: Option<u64> = if m == SE_EASE_LINEAR { .None } else { .Some(m) }
+        let ks = Vec.new<SiAnimKey>()
+        ks.push(SiAnimKey { t: 0.0f32, v: 0.0f32, ease: e_opt })
+        ks.push(SiAnimKey { t: 0.5f32, v: 1.0f32, ease: e_opt })
+        ks.push(SiAnimKey { t: 1.0f32, v: 2.0f32, ease: e_opt })
+        let trm = SiAnimTrack { channel: "px".clone(), keys: ks }
+        assert se_anim_value_at(trm, -5.0f32) == 0.0f32
+        assert se_anim_value_at(trm, 0.0f32) == 0.0f32
+        assert se_anim_value_at(trm, 0.5f32) == 1.0f32
+        assert se_anim_value_at(trm, 1.0f32) == 2.0f32
+        assert se_anim_value_at(trm, 100.0f32) == 2.0f32
+        mi = mi + 1u64
+    }
+    // Duplicate-time policy under easing (mirrors R124): equal times resolve
+    // to the LEFT segment; the clamp still returns the first key exactly.
+    let dup = Vec.new<SiAnimKey>()
+    dup.push(SiAnimKey { t: 0.0f32, v: 0.0f32, ease: .Some(SE_EASE_STEP) })
+    dup.push(SiAnimKey { t: 0.0f32, v: 1.0f32 })
+    dup.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    let dup_tr = SiAnimTrack { channel: "px".clone(), keys: dup }
+    assert se_anim_value_at(dup_tr, 0.0f32) == 0.0f32
+    // Quaternion lane endpoint identity: exact key hits and clamps return the
+    // STORED quaternions bit-exactly for every mode (no normalization touches
+    // them; the slerp arc's pinning precedent extended to eased tracks).
+    let modes_q = Vec.new<u64>()
+    modes_q.push(SE_EASE_LINEAR); modes_q.push(SE_EASE_STEP)
+    modes_q.push(SE_EASE_IN); modes_q.push(SE_EASE_OUT); modes_q.push(SE_EASE_IN_OUT)
+    let qi = 0u64
+    while qi < modes_q.len() {
+        let m = modes_q[qi]
+        let trq = se_t_ease_rot_track(m)
+        let q0 = se_anim_qvalue_at(trq, 0.0f32)
+        assert q0.x == 0.0f32 && q0.y == 0.0f32 && q0.z == 0.0f32 && q0.w == 1.0f32
+        let q1 = se_anim_qvalue_at(trq, 1.0f32)
+        assert q1.y == 0.70710678f32 && q1.w == 0.70710678f32
+        let qb = se_anim_qvalue_at(trq, -5.0f32)
+        assert qb.w == 1.0f32 && qb.y == 0.0f32
+        let qe = se_anim_qvalue_at(trq, 100.0f32)
+        assert qe.y == 0.70710678f32 && qe.w == 0.70710678f32
+        qi = qi + 1u64
+    }
+}
+
+test "scene-editor: eased slerp - unit-norm sweep, hand-computed smoothstep quarter pin, quality direction" {
+    // Identity -> 90deg-Y with EASE_IN_OUT on the left key. At t=0.25:
+    // u' = smoothstep(0.25) = 0.15625 (hand-computed, dyadic-exact), so the
+    // rotation angle is 90 * 0.15625 = 14.0625deg; the 4D half-angle is
+    // 7.03125deg -> (0, sin, 0, cos) = (0, 0.12241068, 0, 0.99247953)
+    // (f32 tolerance 1e-5, the slerp suite's convention).
+    let tr = se_t_ease_rot_track(SE_EASE_IN_OUT)
+    let m25 = se_anim_qvalue_at(tr, 0.25f32)
+    assert se_t_qapprox(m25, Quat { x: 0.0f32, y: 0.12241068f32, z: 0.0f32, w: 0.99247953f32 }, 1.0e-5)
+    // Quality-direction witness (element-wise): eased IN sits BEHIND linear
+    // at the same time (slow out of the key), eased OUT AHEAD of it.
+    let lin = se_t_ease_rot_track(SE_EASE_LINEAR)
+    let lin25 = se_anim_qvalue_at(lin, 0.25f32)
+    let ein = se_t_ease_rot_track(SE_EASE_IN)
+    let ein25 = se_anim_qvalue_at(ein, 0.25f32)
+    let eou = se_t_ease_rot_track(SE_EASE_OUT)
+    let eou25 = se_anim_qvalue_at(eou, 0.25f32)
+    assert ein25.y > 0.0f32 && ein25.y < lin25.y
+    assert eou25.y > lin25.y && eou25.y < lin25.y + 0.3f32
+    // Unit-norm invariant across a dyadic sweep on the EASED track (the eased
+    // slerp composes naturally; quat_normalize rides underneath unchanged).
+    let us = Vec.new<f32>()
+    us.push(0.1f32); us.push(0.25f32); us.push(0.375f32); us.push(0.5f32)
+    us.push(0.625f32); us.push(0.75f32); us.push(0.9f32)
+    let i = 0u64
+    while i < us.len() {
+        let q = se_anim_qvalue_at(tr, us[i])
+        let l = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+        assert se_t_qclose(l, 1.0f32, 1.0e-6)
+        i = i + 1u64
+    }
+    // Midpoint symmetry survives easing for the symmetric smoothstep:
+    // f'(0.25) and f'(0.75) mirror around 0.5, so the eased quarter and
+    // three-quarter samples mirror around the half sample (angle-wise).
+    let m75 = se_anim_qvalue_at(tr, 0.75f32)
+    let m50 = se_anim_qvalue_at(tr, 0.5f32)
+    assert m50.w > 0.0f32 && m50.y > m25.y && m75.y > m50.y
+    // Determinism: two independent copies of the eased track sample
+    // identically element-wise.
+    let tr_copy = se_t_ease_rot_track(SE_EASE_IN_OUT)
+    let j = 0u64
+    while j < us.len() {
+        let q1 = se_anim_qvalue_at(tr, us[j])
+        let q2 = se_anim_qvalue_at(tr_copy, us[j])
+        assert q1.x == q2.x && q1.y == q2.y && q1.z == q2.z && q1.w == q2.w
+        j = j + 1u64
+    }
+}
+
+test "scene-editor: ease grammar - optional trailing word, arity branches, unknown word badline" {
+    // Position arity grows 6 -> 6|7: absent word = LINEAR (the declared
+    // default, bit-identical to the pre-ease grammar); each whitelisted word
+    // maps 1:1 onto the schema enum.
+    let c0 = se_parse_command("animkey Box ride px 0 0")
+    if c0.is_none() { assert false }
+    let cmd0 = c0 ?? se_cmd_new_probe()
+    assert cmd0.op == SE_OP_ANIM_KEY && cmd0.ease == SE_EASE_LINEAR
+    let words = Vec.new<str>()
+    words.push("linear".clone()); words.push("step".clone())
+    words.push("easein".clone()); words.push("easeout".clone()); words.push("easeinout".clone())
+    let modes = Vec.new<u64>()
+    modes.push(SE_EASE_LINEAR); modes.push(SE_EASE_STEP)
+    modes.push(SE_EASE_IN); modes.push(SE_EASE_OUT); modes.push(SE_EASE_IN_OUT)
+    let wi = 0u64
+    while wi < words.len() {
+        let line = "animkey Box ride px 0.5 1.5 "
+        line.push(words[wi].clone())
+        let c = se_parse_command(line)
+        if c.is_none() { assert false }
+        let cmd = c ?? se_cmd_new_probe()
+        assert cmd.op == SE_OP_ANIM_KEY
+        assert cmd.ease == modes[wi]
+        assert cmd.c == "px" && cmd.num == 0.5f32 && cmd.py == 1.5f32
+        wi = wi + 1u64
+    }
+    // Rotation arity grows 9 -> 9|10; the payload slots stay in sync with the
+    // word present (the tuple production-side sync discipline).
+    let r0 = se_parse_command("animkey Door spin rot 0.5 0 0.70710678 0 0.70710678")
+    if r0.is_none() { assert false }
+    let rcmd0 = r0 ?? se_cmd_new_probe()
+    assert rcmd0.op == SE_OP_ANIM_KEY && rcmd0.c == "rot" && rcmd0.ease == SE_EASE_LINEAR
+    assert rcmd0.num == 0.5f32 && rcmd0.pz == 0.70710678f32 && rcmd0.rw == 0.70710678f32
+    let r1 = se_parse_command("animkey Door spin rot 0.5 0 0.70710678 0 0.70710678 easeinout")
+    if r1.is_none() { assert false }
+    let rcmd1 = r1 ?? se_cmd_new_probe()
+    assert rcmd1.op == SE_OP_ANIM_KEY && rcmd1.ease == SE_EASE_IN_OUT
+    assert rcmd1.num == 0.5f32 && rcmd1.py == 0.0f32 && rcmd1.pz == 0.70710678f32
+    assert rcmd1.rz == 0.0f32 && rcmd1.rw == 0.70710678f32
+    // FAIL-CLOSED forms: unknown word (any casing - the tokenizer does not
+    // fold), wrong arities around the new token, and the animkeyat arity
+    // stays UNCHANGED (no ease word there - documented deferral).
+    assert se_parse_command("animkey Box ride px 0 0 bogus").is_none()
+    assert se_parse_command("animkey Box ride px 0 0 EASEIN").is_none()
+    assert se_parse_command("animkey Box ride px 0 0 easein extra").is_none()
+    assert se_parse_command("animkey Box ride px 0 0 easein 1").is_none()
+    assert se_parse_command("animkey Door spin rot 0 0 0 0 1 easein 1").is_none()
+    assert se_parse_command("animkey Door spin rot 0 0 0 0").is_none()
+    assert se_parse_command("animkeyat Box ride px easein").is_none()
+    // The word whitelist predicate pins directly too.
+    assert (se_ease_word("step") ?? 99u64) == SE_EASE_STEP
+    assert se_ease_word("bogus").is_none()
+}
+
+test "scene-editor: ease authoring ops - _e variants persist mode, refuse unknown, delegate defaults" {
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    // Accepted modes persist on the inserted key (LINEAR normalizes to .None -
+    // byte-neutral authoring: an explicit "linear" word writes NO field).
+    assert se_anim_key_e(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, SE_EASE_IN_OUT)
+    assert se_anim_key_e(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32, SE_EASE_LINEAR)
+    let k0 = s.doc.anims[0].tracks[0].keys[0]
+    assert (k0.ease ?? 99u64) == SE_EASE_IN_OUT
+    let k1 = s.doc.anims[0].tracks[0].keys[1]
+    assert k1.ease.is_none()
+    // The thin delegate stores LINEAR (.None) exactly like the pre-ease op.
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "py".clone(), 0.5f32, 1.0f32)
+    let kpy = s.doc.anims[0].tracks[1].keys[0]
+    assert kpy.ease.is_none()
+    // REFUSAL forms leave the document untouched (text equality): ease above
+    // SE_EASE_MAX in either lane.
+    let before = se_save_text(s)
+    assert !se_anim_key_e(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.25f32, 0.5f32, 5u64)
+    assert !se_anim_key_e(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.25f32, 0.5f32, 99u64)
+    assert se_save_text(s) == before
+    // Rotation lane: the _e twin persists the mode; unknown refuses.
+    let pre_rot = se_save_text(s)
+    assert se_anim_qkey_e(mut s, "Box".clone(), "ride".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, SE_EASE_STEP)
+    let qk = s.doc.anims[0].tracks[2].qkeys[0]
+    assert (qk.ease ?? 99u64) == SE_EASE_STEP
+    let before_q = se_save_text(s)
+    assert !se_anim_qkey_e(mut s, "Box".clone(), "ride".clone(), 0.5f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 7u64)
+    assert se_save_text(s) == before_q
+    // UNDO fidelity over eased keys: the SNAP entry records the ease field -
+    // undoing the rotation insert restores the PRE-INSERT text byte-for-byte.
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre_rot
+    // Redo re-applies the eased key byte-exactly (the SNAP post side carries
+    // the ease field too).
+    assert se_redo(mut s)
+    assert se_save_text(s) == before_q
+    // The key-at-cursor composite samples the EASED value (the timeline 'k'
+    // op inherits easing automatically through se_anim_sample_at): at t=0.25
+    // on the IN-shaped 0->2 track the inserted value is 0.125, NOT 0.5.
+    let s2 = se_new()
+    assert se_add(mut s2, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key_e(mut s2, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, SE_EASE_IN)
+    assert se_anim_key(mut s2, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    let ins = se_anim_key_at(mut s2, "Box".clone(), "ride".clone(), "px".clone(), 0.25f32)
+    if ins.is_none() { assert false }
+    let iv = ins ?? 99.0f32
+    assert iv == 0.125f32
+    // The inserted key itself carries the DEFAULT mode (the composite keeps
+    // its pre-ease signature; interactive ease-cycling is a documented
+    // follow-up).
+    let ins_k = s2.doc.anims[0].tracks[0].keys[1]
+    assert ins_k.t == 0.25f32 && ins_k.v == 0.125f32 && ins_k.ease.is_none()
+}
+
+test "scene-editor: ease schema compat - old docs decode None, explicit zero legal, unknown refused code-4, round-trip byte-exact" {
+    // OLD-SHAPE document (keys WITHOUT the ease field): lenient decode fills
+    // the declared default .None (the R124/R126 precedent); the document
+    // validates clean and samples LINEAR.
+    let old_key_doc = "{\"version\":3,\"nodes\":[{\"name\":\"Box\",\"parent\":\"\",\"px\":0.0,\"py\":0.0,\"pz\":0.0,\"qx\":0.0,\"qy\":0.0,\"qz\":0.0,\"qw\":1.0,\"has_body\":false,\"body_half\":0.5,\"body_grav\":1.0,\"body_trigger\":false,\"lc_flags\":0,\"mesh\":-1}],\"statics\":[],\"boxes\":[],\"name\":\"\",\"notes\":\"\",\"props\":[],\"anims\":[{\"node\":\"Box\",\"name\":\"ride\",\"duration\":1.0,\"is_loop\":false,\"tracks\":[{\"channel\":\"px\",\"keys\":[{\"t\":0.0,\"v\":0.0},{\"t\":1.0,\"v\":2.0}],\"qkeys\":[]}]}]}"
+    let loaded = si_load_migrated(old_key_doc)
+    if loaded.is_none() { assert false }
+    let ld = loaded ?? si_doc_new()
+    assert ld.anims.len() == 1u64
+    let tr0 = ld.anims[0].tracks[0]
+    assert tr0.keys[0].ease.is_none()
+    assert tr0.keys[1].ease.is_none()
+    let diags_old = si_validate(ld.clone())
+    assert diags_old.len() == 0u64
+    // Lenient-decoded keys sample LINEAR (bit-identical to the pre-ease path).
+    assert se_anim_value_at(tr0, 0.25f32) == 0.5f32
+    assert se_anim_value_at(tr0, 0.5f32) == 1.0f32
+    // EXPLICIT ZERO is legal LINEAR data (hand-edited docs may spell the
+    // default out): decodes Some(0), validates clean, samples linear.
+    let zero_doc = "{\"version\":3,\"nodes\":[{\"name\":\"Box\",\"parent\":\"\",\"px\":0.0,\"py\":0.0,\"pz\":0.0,\"qx\":0.0,\"qy\":0.0,\"qz\":0.0,\"qw\":1.0,\"has_body\":false,\"body_half\":0.5,\"body_grav\":1.0,\"body_trigger\":false,\"lc_flags\":0,\"mesh\":-1}],\"statics\":[],\"boxes\":[],\"name\":\"\",\"notes\":\"\",\"props\":[],\"anims\":[{\"node\":\"Box\",\"name\":\"ride\",\"duration\":1.0,\"is_loop\":false,\"tracks\":[{\"channel\":\"px\",\"keys\":[{\"t\":0.0,\"v\":0.0,\"ease\":0},{\"t\":1.0,\"v\":2.0}],\"qkeys\":[]}]}]}"
+    let loaded_z = si_load_migrated(zero_doc)
+    if loaded_z.is_none() { assert false }
+    let lz = loaded_z ?? si_doc_new()
+    let trz = lz.anims[0].tracks[0]
+    assert (trz.keys[0].ease ?? 99u64) == 0u64
+    assert si_validate(lz.clone()).len() == 0u64
+    assert se_anim_value_at(trz, 0.25f32) == 0.5f32
+    // UNKNOWN ease values refuse fail-closed in BOTH lanes (code-4, the clip
+    // index in the node slot): hand-built docs with Some(5) / Some(9).
+    let bad = si_doc_new()
+    bad.nodes.push(se_t_node("Box".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let bks = Vec.new<SiAnimKey>()
+    bks.push(SiAnimKey { t: 0.0f32, v: 0.0f32, ease: .Some(5u64) })
+    bks.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    let btr = SiAnimTrack { channel: "px".clone(), keys: bks }
+    bad.anims.push(SiAnim { node: "Box".clone(), name: "ride".clone(), duration: 1.0f32, is_loop: false, tracks: Vec.new<SiAnimTrack>() })
+    bad.anims[0].tracks.push(btr)
+    let db = si_validate(bad.clone())
+    assert db.len() == 1u64 && db[0].code == 4u64 && db[0].node == 0u64
+    // Play refuses a malformed-ease clip (the fail-closed chain).
+    let pb = se_play_begin(bad, Vec.new<Mesh>())
+    assert pb.is_none()
+    let badq = si_doc_new()
+    badq.nodes.push(se_t_node("Door".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let bqs = Vec.new<SiAnimQKey>()
+    bqs.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32, ease: .Some(9u64) })
+    bqs.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 })
+    let bqtr = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: bqs }
+    badq.anims.push(SiAnim { node: "Door".clone(), name: "spin".clone(), duration: 1.0f32, is_loop: false, tracks: Vec.new<SiAnimTrack>() })
+    badq.anims[0].tracks.push(bqtr)
+    let dq = si_validate(badq.clone())
+    assert dq.len() == 1u64 && dq[0].code == 4u64
+    // Legal extremes validate clean: Some(0) and Some(SE_EASE_MAX).
+    let okd = si_doc_new()
+    okd.nodes.push(se_t_node("Box".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let oks = Vec.new<SiAnimKey>()
+    oks.push(SiAnimKey { t: 0.0f32, v: 0.0f32, ease: .Some(0u64) })
+    oks.push(SiAnimKey { t: 1.0f32, v: 2.0f32, ease: .Some(SE_EASE_MAX) })
+    let otr = SiAnimTrack { channel: "px".clone(), keys: oks }
+    okd.anims.push(SiAnim { node: "Box".clone(), name: "ride".clone(), duration: 1.0f32, is_loop: false, tracks: Vec.new<SiAnimTrack>() })
+    okd.anims[0].tracks.push(otr)
+    assert si_validate(okd.clone()).len() == 0u64
+    // NEW-DOC ROUND TRIP (byte-exact): author eased keys through the ops,
+    // save -> open -> save is byte-identical; the "ease":4 field rides the
+    // text; LINEAR keys emit NO field (omit_empty - the byte-neutrality
+    // mechanism that keeps every pre-ease saved document stable).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key_e(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, SE_EASE_IN_OUT)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    let text1 = se_save_text(s)
+    // The eased key emitted "ease":4; the LINEAR key emitted NO ease field
+    // (omit_empty - the byte-neutrality mechanism that keeps every pre-ease
+    // saved document stable): exactly ONE 'ease":' occurrence in the text
+    // (the JSON key form - quote before the colon; probed before staging).
+    let ease_count = 0u64
+    let scan = 0u64
+    while scan + 6u64 <= text1.len() {
+        if text1[scan..scan + 6u64] == "ease\":" { ease_count = ease_count + 1u64 }
+        scan = scan + 1u64
+    }
+    assert ease_count == 1u64
+    let reopened = se_open_text(text1)
+    if reopened.is_none() { assert false }
+    let rs = reopened ?? se_new()
+    assert se_save_text(rs) == text1
+    let rk = rs.doc.anims[0].tracks[0].keys[0]
+    assert (rk.ease ?? 99u64) == SE_EASE_IN_OUT
+    // And the reopened eased track SAMPLES identically to the original.
+    assert se_anim_value_at(rs.doc.anims[0].tracks[0], 0.25f32) == 0.3125f32
+}
+
+test "scene-editor: play samples EASED clips into the INSTANCE - bit-exact dyadic witnesses, linear control" {
+    // 15*TICK_DT is EXACTLY 0.25 in f32 (measured), so after 16 ticks (the
+    // first samples t=0, the 16th samples ticks=15) the EASE_IN track's
+    // instance origin is 2 * 0.25^2 = 0.125 BIT-EXACTLY, and the LINEAR
+    // control is 0.5 BIT-EXACTLY - the eased-vs-linear motion delta witnessed
+    // at the core level with zero tolerance games.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "Other".clone(), "_".clone(), 7.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "slide".clone(), 1.0f32, false)
+    assert se_anim_key_e(mut s, "Box".clone(), "slide".clone(), "px".clone(), 0.0f32, 0.0f32, SE_EASE_IN)
+    assert se_anim_key(mut s, "Box".clone(), "slide".clone(), "px".clone(), 1.0f32, 2.0f32)
+    let meshes = Vec.new<Mesh>()
+    let before = se_save_text(s)
+    let begun = se_play_begin(s.doc.clone(), meshes)
+    if begun.is_none() { assert false }
+    let pf0 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf = pf0
+    if begun is .Some(v) { pf = v }
+    // Frame 0 samples t=0: the authored initial state (px=0, easing identity).
+    let _r0 = se_play_tick(mut pf)
+    let o0 = nt_world_transform(pf.eng.nt, 0u64) ?? transform_identity()
+    assert o0.origin.x == 0.0f32
+    // 15 more ticks: the LAST sample lands at ticks=15 -> t=0.25 exactly.
+    let i = 0u64
+    while i < 15u64 {
+        let _r = se_play_tick(mut pf)
+        i = i + 1u64
+    }
+    let o1 = nt_world_transform(pf.eng.nt, 0u64) ?? transform_identity()
+    assert o1.origin.x == 0.125f32
+    // The unanimated sibling kept its authored transform EXACTLY.
+    let oo = nt_world_transform(pf.eng.nt, 1u64) ?? transform_identity()
+    assert oo.origin.x == 7.0f32
+    // LINEAR CONTROL: the same shape authored through the pre-ease delegate
+    // samples 0.5 at the same tick - and differs from the eased track (the
+    // motion-quality delta, element-wise).
+    let s2 = se_new()
+    assert se_add(mut s2, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Box".clone(), "slide".clone(), 1.0f32, false)
+    assert se_anim_key(mut s2, "Box".clone(), "slide".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s2, "Box".clone(), "slide".clone(), "px".clone(), 1.0f32, 2.0f32)
+    let begun2 = se_play_begin(s2.doc.clone(), meshes)
+    if begun2.is_none() { assert false }
+    let pf20 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf2 = pf20
+    if begun2 is .Some(v) { pf2 = v }
+    let j = 0u64
+    while j < 16u64 {
+        let _r = se_play_tick(mut pf2)
+        j = j + 1u64
+    }
+    let o2 = nt_world_transform(pf2.eng.nt, 0u64) ?? transform_identity()
+    assert o2.origin.x == 0.5f32
+    assert o1.origin.x != o2.origin.x
+    // DETERMINISM: a second instance from the SAME eased doc lands
+    // bit-identically after the same tick count.
+    let begun3 = se_play_begin(s.doc.clone(), meshes)
+    if begun3.is_none() { assert false }
+    let pf30 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf3 = pf30
+    if begun3 is .Some(v) { pf3 = v }
+    let k = 0u64
+    while k < 16u64 {
+        let _r = se_play_tick(mut pf3)
+        k = k + 1u64
+    }
+    let o3 = nt_world_transform(pf3.eng.nt, 0u64) ?? transform_identity()
+    assert o3.origin.x == o1.origin.x
+    assert o3.origin.y == o1.origin.y
+    assert o3.origin.z == o1.origin.z
+    // NEUTRALITY: the session document survived the eased play cycle
+    // byte-identical (play wrote the INSTANCE only).
+    assert se_save_text(s) == before
+}

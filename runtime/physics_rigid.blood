@@ -160,6 +160,15 @@ namespace niubee.runtime
 //      zero-share contact response, friction-honest carried-body coupling,
 //      never-sleep semantics, CCD/cache/joint/removal integration; see the
 //      B10 block)
+//   B11 feature-attached contact manifolds              - LANDED (this arc:
+//      every cached manifold point carries a geometric feature id packed from
+//      the clipping pipeline's own provenance (reference side/face, incident
+//      face, clip side + ordinal) or the penetrating-geometry element index;
+//      the warm cache's matching key extends to (fid, kind, feature) with the
+//      B5 index scheme as the legacy fallback - the prerequisite the B5
+//      falsification record names for warm-start safety; see the B11 block
+//      for the identity definitions, tie-break rules, and the measured
+//      carry-churn evidence)
 //
 // KNOWN V1 LIMITATIONS (follow-up candidates, documented not hidden):
 //   - No convex hulls. Kinematic bodies LANDED in B10 (their limits: no
@@ -175,9 +184,10 @@ namespace niubee.runtime
 //     bodies (island-aware joint wake is the follow-up).
 //   - Capsules (B8): axis-aligned local segments only (off-axis segments need
 //     a full 3x3 inertia lane - follow-up); capsule-capsule is single-point
-//     (side-side rests are not tip-stable - multi-point capsule manifolds
-//     defer with feature-attached manifolds); capsule-vs-OBB (rotated static
-//     boxes) is not a pairing (statics stay AABBs).
+//     (side-side rests are not tip-stable - the multi-point variant defers,
+//     RIDING the B11 feature infrastructure: its endpoint-pair feature design
+//     is sketched in the B11 block); capsule-vs-OBB (rotated static boxes) is
+//     not a pairing (statics stay AABBs).
 //   - CCD (B6) closes tunneling for every positive-thickness obstacle up to
 //     the cap-implied practical ceiling (~RIGID_MAX_SUBSTEPS * budget / dt per
 //     scene; measured ceilings pinned in the B6 tests); zero-thickness statics
@@ -188,11 +198,17 @@ namespace niubee.runtime
 //     not Box2D upfront-application: sphere kinds 0/1/2 stay cold behind the
 //     frozen-path byte-identity mandate (deep SPHERE chains still pay the
 //     iteration ceiling - measured: sph5 settles at tick 18 with >= 30
-//     iterations, never at 8-16), and even for boxes the iteration-count
-//     dependence is NOT removed (the injection variant that would remove it
-//     tips/pumps/buzzes on rebuilt feature-unattached manifolds - the B5
-//     block records all four rejected variants). True removal needs persistent
-//     feature-attached manifolds or a block solver first (re-ranked follow-up).
+//     iterations, never at 8-16). B11 attached geometric FEATURES to every
+//     cached manifold point and extended the cache key to (fid, kind,
+//     feature) - carries now follow their physical feature across clip-order
+//     permutations instead of misattaching by slot index (the B5
+//     falsification record's named prerequisite) - but the iteration-count
+//     dependence is STILL NOT removed: the manifolds rebuild from scratch each
+//     step, so feature transitions (reference-face flips, vertex-to-clip
+//     provenance changes) still drop carries, and the injection variants that
+//     would buy early exit remain rejected until PERSISTENT manifolds land
+//     (the B11 block's churn measurements quantify what feature attachment
+//     does and does not fix; a block solver remains the other route).
 //   - Sleep wake propagation is contact-local (no island solver): a struck
 //     stack wakes gradually, one real-motion hop per step.
 //   - Removal (B9) does NOT wake former contact-neighbors: a body that was
@@ -237,6 +253,24 @@ pub const RB_SHAPE_BOX: u64 = 1u64
 /// that (the quaternion then aims the capsule arbitrarily in the world).
 /// Off-axis segments would need a full 3x3 tensor lane - follow-up candidate.
 pub const RB_SHAPE_CAPSULE: u64 = 2u64
+
+/// Feature-identity sentinel (B11): a cache/contact slot carrying this value
+/// holds NO geometric feature (inactive manifold slots; legacy records). The
+/// feature matcher never matches against it - an all-sentinel record lane
+/// triggers the documented index-matching fallback instead. Chosen as the u32
+/// maximum so no real feature id (all <= 11 bits packed, see the B11 block)
+/// can ever collide with it.
+pub const RB_FEAT_NONE: u32 = 0xFFFFFFFFu32
+
+/// Trivial feature tag for STRUCTURALLY single-point contact kinds (6 sphere-
+/// box, 9 capsule-sphere, 10 capsule-capsule): their manifolds hold exactly
+/// one point, so slot identity IS feature identity by cardinality - the tag
+/// makes feature matching degenerate to exact slot-0 matching, preserving the
+/// B5 seeding semantics bit-for-bit on those kinds without kernel surgery.
+/// Real closest-feature tags (endpoint-region / face pairing) ride with the
+/// multi-point capsule-capsule variant when it lands (the B11 block's
+/// investigation note records what the kernels offer).
+pub const RB_FEAT_TRIVIAL: u32 = 0u32
 
 /// One rigid body: SPHERE or BOX shape, full 6-DoF state, material response.
 /// Bodies must come from rigid_add_sphere / rigid_add_box - the derived
@@ -1093,6 +1127,14 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
             if ra.pt2[pi] != rb.pt2[pi] { return false }
             pi = pi + 1u64
         }
+        // B11 lane: feature ids compared element-wise (house rule - never
+        // folded hashes); a divergence here means the two runs built different
+        // geometric identities, which determinism proofs must catch.
+        let fi = 0u64
+        while fi < 4u64 {
+            if ra.feat[fi] != rb.feat[fi] { return false }
+            fi = fi + 1u64
+        }
         ci = ci + 1u64
     }
     // B7 lanes: joints compared element-wise (every lane incl. the lam
@@ -1239,6 +1281,17 @@ pub const RIGID_TANG_EPS: f32 = 1.0e-4f32
 /// compacts indices, so rigid_remove_body/rigid_remove_static purge/remap the
 /// cache's fids explicitly (the B9 block) - post-removal caches hold no stale
 /// keys (pinned test-side by fid decoding).
+///
+/// FEATURE ATTACHMENT (B11): each manifold point ALSO carries a geometric
+/// feature id (`feat`, slot-indexed like every point lane). The warm cache's
+/// matching key extends to (fid, kind, feature): a carry seeds the accumulator
+/// of the point with the SAME physical feature next step, not merely the same
+/// slot index - the prerequisite the B5 falsification record names for true
+/// warm-start safety (see the B11 stage block for the identity definitions,
+/// the tie-break rules, and the measured carry-churn evidence). Sphere kinds
+/// 0/1/2 keep the lane at the sentinel (frozen paths never read it); single-
+/// point kinds 6/9/10 carry RB_FEAT_TRIVIAL (cardinality makes their slot
+/// identity exact already).
 @derive(Copy) pub struct RbContact {
     pub a: u64
     pub b: u64
@@ -1274,6 +1327,14 @@ pub const RIGID_TANG_EPS: f32 = 1.0e-4f32
     /// Cross-step contact identity (see the struct doc; unused by this arc's
     /// solver - the warm-start follow-up's matching key).
     pub fid: u64 = 0u64
+    /// Per-point geometric feature ids (B11; slot-indexed like pts/pens).
+    /// Deterministic functions of the build-time geometry: clip kinds pack
+    /// (reference side, reference face, incident face, clip provenance),
+    /// ground kinds carry the penetrating-geometry element index, single-
+    /// point kinds carry RB_FEAT_TRIVIAL, inactive slots RB_FEAT_NONE. The
+    /// warm cache matches carries on (fid, kind, feature) with the B5 index
+    /// scheme as the documented legacy fallback (the B11 block).
+    pub feat: [u32; 4] = [RB_FEAT_NONE; 4]
 }
 
 /// Sphere vs static AABB: (normal from box toward sphere center, penetration)
@@ -1427,8 +1488,11 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
             } else if b.shape == RB_SHAPE_BOX {
                 // Kind 4 (box-ground): penetrating vertices in fixed order,
                 // capped at 4 (documented; aligned rests never reach the cap).
+                // B11 feature: the penetrating VERTEX INDEX (body-local, stable
+                // under rotation/translation - the strongest feature class).
                 let gp_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
                 let gp_pens: [f32; 4] = [0.0f32; 4]
+                let gp_feats: [u32; 4] = [RB_FEAT_NONE; 4]
                 let gp_n = 0u64
                 let vi = 0u64
                 while (vi < 8u64) && (gp_n < 4u64) {
@@ -1437,6 +1501,7 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     if pen > 0.0f32 {
                         gp_pts[gp_n] = v
                         gp_pens[gp_n] = pen
+                        gp_feats[gp_n] = vi.to_u32()
                         gp_n = gp_n + 1u64
                     }
                     vi = vi + 1u64
@@ -1445,7 +1510,7 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     w.bodies[i].had_contact = true
                     let gnd_c = v3(0.0f32, w.ground_y, 0.0f32)
                     let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), gnd_c, v3(0.0f32, 1.0f32, 0.0f32), gp_pts, gp_n, w.static_restitution)
-                    out.push(RbContact { a: i, b: 0u64, s: 0u64, kind: 4u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: rb_max_pen4(gp_pens, gp_n), n_pts: gp_n, pts: gp_pts, pens: gp_pens, bias: bias, t1: v3(1.0f32, 0.0f32, 0.0f32), t2: v3(0.0f32, 0.0f32, 1.0f32), pa0: b.pos, pb0: gnd_c, fid: i * 1024u64 + 254u64 })
+                    out.push(RbContact { a: i, b: 0u64, s: 0u64, kind: 4u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: rb_max_pen4(gp_pens, gp_n), n_pts: gp_n, pts: gp_pts, pens: gp_pens, bias: bias, t1: v3(1.0f32, 0.0f32, 0.0f32), t2: v3(0.0f32, 0.0f32, 1.0f32), pa0: b.pos, pb0: gnd_c, fid: i * 1024u64 + 254u64, feat: gp_feats })
                 }
             } else if b.shape == RB_SHAPE_CAPSULE {
                 // Kind 7 (capsule-ground): per-endpoint cap penetration in
@@ -1453,9 +1518,11 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                 // cap surface points (kind-4 parity: body-a penetrating
                 // geometry points; the impulse-along-n offset makes the anchor
                 // choice torque-neutral for this normal).
+                // B11 feature: the ENDPOINT INDEX (body-local segment end).
                 let ends = rb_capsule_ends(b)
                 let gp_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
                 let gp_pens: [f32; 4] = [0.0f32; 4]
+                let gp_feats: [u32; 4] = [RB_FEAT_NONE; 4]
                 let gp_n = 0u64
                 let ei = 0u64
                 while ei < 2u64 {
@@ -1464,6 +1531,7 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     if pen > 0.0f32 {
                         gp_pts[gp_n] = v3(ep.x, ep.y - b.radius, ep.z)
                         gp_pens[gp_n] = pen
+                        gp_feats[gp_n] = ei.to_u32()
                         gp_n = gp_n + 1u64
                     }
                     ei = ei + 1u64
@@ -1472,7 +1540,7 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     w.bodies[i].had_contact = true
                     let gnd_c = v3(0.0f32, w.ground_y, 0.0f32)
                     let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), gnd_c, v3(0.0f32, 1.0f32, 0.0f32), gp_pts, gp_n, w.static_restitution)
-                    out.push(RbContact { a: i, b: 0u64, s: 0u64, kind: 7u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: rb_max_pen4(gp_pens, gp_n), n_pts: gp_n, pts: gp_pts, pens: gp_pens, bias: bias, t1: v3(1.0f32, 0.0f32, 0.0f32), t2: v3(0.0f32, 0.0f32, 1.0f32), pa0: b.pos, pb0: gnd_c, fid: i * 1024u64 + 254u64 })
+                    out.push(RbContact { a: i, b: 0u64, s: 0u64, kind: 7u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: rb_max_pen4(gp_pens, gp_n), n_pts: gp_n, pts: gp_pts, pens: gp_pens, bias: bias, t1: v3(1.0f32, 0.0f32, 0.0f32), t2: v3(0.0f32, 0.0f32, 1.0f32), pa0: b.pos, pb0: gnd_c, fid: i * 1024u64 + 254u64, feat: gp_feats })
                 }
             }
         }
@@ -1487,17 +1555,19 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
             } else if b.shape == RB_SHAPE_BOX {
                 // Kind 5 (box-static): the AABB converts to an identity-rotation
                 // OBB and the shared manifold kernel runs (reuse, documented).
+                // B11 features ride the kernel's clip-provenance lane (m.6).
                 let (sc, sh) = rb_aabb_to_obb(w.statics[s])
                 let m = rb_manifold_box_pair(b.pos, b.half_extents, b.orient, sc, sh, quat_identity())
                 if m.0 > 0u64 {
                     w.bodies[i].had_contact = true
                     let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), sc, m.3, m.1, m.0, w.static_restitution)
-                    out.push(RbContact { a: i, b: 0u64, s: s, kind: 5u64, n: m.3, pen: rb_max_pen4(m.2, m.0), n_pts: m.0, pts: m.1, pens: m.2, bias: bias, t1: m.4, t2: m.5, pa0: b.pos, pb0: sc, fid: i * 1024u64 + 128u64 + s })
+                    out.push(RbContact { a: i, b: 0u64, s: s, kind: 5u64, n: m.3, pen: rb_max_pen4(m.2, m.0), n_pts: m.0, pts: m.1, pens: m.2, bias: bias, t1: m.4, t2: m.5, pa0: b.pos, pb0: sc, fid: i * 1024u64 + 128u64 + s, feat: m.6 })
                 }
             } else if b.shape == RB_SHAPE_CAPSULE {
                 // Kind 8 (capsule-static): exact segment-AABB minimum distance
                 // + endpoint plane-projection (or deep-case escape); n FROM the
                 // box TOWARD the capsule.
+                // B11 features ride the kernel's endpoint/escape lane (m.6).
                 let ends = rb_capsule_ends(b)
                 let m = rb_capsule_aabb_pen(ends.0, ends.1, b.radius, w.statics[s])
                 if !m.0 {
@@ -1505,7 +1575,7 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     let (sc, _) = rb_aabb_to_obb(w.statics[s])
                     let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), sc, m.1, m.4, m.3, w.static_restitution)
                     let tb = rb_tangent_basis(m.1)
-                    out.push(RbContact { a: i, b: 0u64, s: s, kind: 8u64, n: m.1, pen: m.2, n_pts: m.3, pts: m.4, pens: m.5, bias: bias, t1: tb.0, t2: tb.1, pa0: b.pos, pb0: sc, fid: i * 1024u64 + 128u64 + s })
+                    out.push(RbContact { a: i, b: 0u64, s: s, kind: 8u64, n: m.1, pen: m.2, n_pts: m.3, pts: m.4, pens: m.5, bias: bias, t1: tb.0, t2: tb.1, pa0: b.pos, pb0: sc, fid: i * 1024u64 + 128u64 + s, feat: m.6 })
                 }
             }
             s = s + 1u64
@@ -1536,13 +1606,14 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                 }
             } else if (bj.shape == RB_SHAPE_BOX) && (bk.shape == RB_SHAPE_BOX) {
                 // Kind 3 (box-box): shared manifold kernel; n FROM bk TOWARD bj.
+                // B11 features ride the kernel's clip-provenance lane (m.6).
                 let m = rb_manifold_box_pair(bj.pos, bj.half_extents, bj.orient, bk.pos, bk.half_extents, bk.orient)
                 if m.0 > 0u64 {
                     w.bodies[j].had_contact = true
                     w.bodies[k].had_contact = true
                     let e_pair = std.f32.max(bj.restitution, bk.restitution)
                     let bias = rb_fill_bias(bj.lin_vel, bj.ang_vel, bj.pos, bk.lin_vel, bk.ang_vel, bk.pos, m.3, m.1, m.0, e_pair)
-                    out.push(RbContact { a: j, b: k, s: 0u64, kind: 3u64, n: m.3, pen: rb_max_pen4(m.2, m.0), n_pts: m.0, pts: m.1, pens: m.2, bias: bias, t1: m.4, t2: m.5, pa0: bj.pos, pb0: bk.pos, fid: j * 1024u64 + k })
+                    out.push(RbContact { a: j, b: k, s: 0u64, kind: 3u64, n: m.3, pen: rb_max_pen4(m.2, m.0), n_pts: m.0, pts: m.1, pens: m.2, bias: bias, t1: m.4, t2: m.5, pa0: bj.pos, pb0: bk.pos, fid: j * 1024u64 + k, feat: m.6 })
                 }
             } else if (bj.shape == RB_SHAPE_CAPSULE) && (bk.shape == RB_SHAPE_CAPSULE) {
                 // Kind 10 (capsule-capsule): single-point approximation
@@ -1559,8 +1630,11 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     let e_pair = std.f32.max(bj.restitution, bk.restitution)
                     let one_pt: [Vec3; 4] = [q.3, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
                     let one_pen: [f32; 4] = [q.2, 0.0f32, 0.0f32, 0.0f32]
+                    // B11: single-point kind - trivial feature (cardinality makes
+                    // slot identity exact; see RB_FEAT_TRIVIAL).
+                    let one_feat: [u32; 4] = [RB_FEAT_TRIVIAL, RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE]
                     let bias = rb_fill_bias(bj.lin_vel, bj.ang_vel, bj.pos, bk.lin_vel, bk.ang_vel, bk.pos, cn, one_pt, 1u64, e_pair)
-                    out.push(RbContact { a: j, b: k, s: 0u64, kind: 10u64, n: cn, pen: q.2, n_pts: 1u64, pts: one_pt, pens: one_pen, bias: bias, t1: tb.0, t2: tb.1, pa0: bj.pos, pb0: bk.pos, fid: j * 1024u64 + k })
+                    out.push(RbContact { a: j, b: k, s: 0u64, kind: 10u64, n: cn, pen: q.2, n_pts: 1u64, pts: one_pt, pens: one_pen, bias: bias, t1: tb.0, t2: tb.1, pa0: bj.pos, pb0: bk.pos, fid: j * 1024u64 + k, feat: one_feat })
                 }
             } else if (bj.shape == RB_SHAPE_CAPSULE) || (bk.shape == RB_SHAPE_CAPSULE) {
                 // Kind 9 (capsule-sphere): single-point closest-feature
@@ -1579,6 +1653,8 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     let e_pair = std.f32.max(cpb.restitution, spb.restitution)
                     let one_pt: [Vec3; 4] = [q.3, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
                     let one_pen: [f32; 4] = [q.2, 0.0f32, 0.0f32, 0.0f32]
+                    // B11: single-point kind - trivial feature (see kind 10).
+                    let one_feat: [u32; 4] = [RB_FEAT_TRIVIAL, RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE]
                     // Bias ordering must match the solver's v_rel = (a - partner)
                     // convention (a = body j, which may be EITHER shape).
                     let a_is_capsule = j == cp_idx
@@ -1589,7 +1665,7 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     let wb0 = if a_is_capsule { spb.ang_vel } else { cpb.ang_vel }
                     let cb0 = if a_is_capsule { spb.pos } else { cpb.pos }
                     let bias = rb_fill_bias(va0, wa0, ca0, vb0, wb0, cb0, cn, one_pt, 1u64, e_pair)
-                    out.push(RbContact { a: j, b: k, s: 0u64, kind: 9u64, n: cn, pen: q.2, n_pts: 1u64, pts: one_pt, pens: one_pen, bias: bias, t1: tb.0, t2: tb.1, pa0: bj.pos, pb0: bk.pos, fid: j * 1024u64 + k })
+                    out.push(RbContact { a: j, b: k, s: 0u64, kind: 9u64, n: cn, pen: q.2, n_pts: 1u64, pts: one_pt, pens: one_pen, bias: bias, t1: tb.0, t2: tb.1, pa0: bj.pos, pb0: bk.pos, fid: j * 1024u64 + k, feat: one_feat })
                 }
             } else {
                 // Kind 6 (mixed sphere-box): single-point closest-feature
@@ -1606,6 +1682,8 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     let e_pair = std.f32.max(sb.restitution, bb.restitution)
                     let one_pt: [Vec3; 4] = [q.3, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
                     let one_pen: [f32; 4] = [q.2, 0.0f32, 0.0f32, 0.0f32]
+                    // B11: single-point kind - trivial feature (see kind 10).
+                    let one_feat: [u32; 4] = [RB_FEAT_TRIVIAL, RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE]
                     // Bias ordering must match the solver's v_rel = (a - partner)
                     // convention (a = body j, which may be EITHER shape).
                     let a_is_sphere = j == sb_idx
@@ -1616,7 +1694,7 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     let wb0 = if a_is_sphere { bb.ang_vel } else { sb.ang_vel }
                     let cb0 = if a_is_sphere { bb.pos } else { sb.pos }
                     let bias = rb_fill_bias(va0, wa0, ca0, vb0, wb0, cb0, cn, one_pt, 1u64, e_pair)
-                    out.push(RbContact { a: j, b: k, s: 0u64, kind: 6u64, n: cn, pen: q.2, n_pts: 1u64, pts: one_pt, pens: one_pen, bias: bias, t1: tb.0, t2: tb.1, pa0: bj.pos, pb0: bk.pos, fid: j * 1024u64 + k })
+                    out.push(RbContact { a: j, b: k, s: 0u64, kind: 6u64, n: cn, pen: q.2, n_pts: 1u64, pts: one_pt, pens: one_pen, bias: bias, t1: tb.0, t2: tb.1, pa0: bj.pos, pb0: bk.pos, fid: j * 1024u64 + k, feat: one_feat })
                 }
             }
             k = k + 1u64
@@ -2335,12 +2413,25 @@ fn rb_face_verts(c: Vec3, h: Vec3, ex: Vec3, ey: Vec3, ez: Vec3, fi: u64) -> [Ve
 /// face normal; the kept half-space points from the edge midpoint toward the
 /// face center `fc`). Returns (count <= 8, polygon) - convex-in/convex-out,
 /// each pass adds at most one vertex (4 seeds + 4 passes <= 8, array-sized).
-fn rb_clip_incident(iv: [Vec3; 4], rv: [Vec3; 4], fc: Vec3) -> (u64, [Vec3; 8]) {
+///
+/// B11 PROVENANCE LANE: a parallel tag array tracks WHERE each output point
+/// came from, deterministically: surviving incident vertices keep their
+/// cyclic-order index (0..3); clip intersections take 4 + k*2 + ord, where k
+/// is the side-plane pass that emitted them and ord in {0, 1} is the emission
+/// ordinal within that pass. The ordinal disambiguates the COMMON overhang
+/// case where one side plane clips two incident edges (a convex polygon
+/// crosses a half-plane boundary at most twice per pass, so ord never exceeds
+/// 1 - the convexity argument is pinned by the distinctness invariant the
+/// B11 tests check). Tags are pure functions of the geometry and the fixed
+/// traversal order - no hash-order dependence, no state.
+fn rb_clip_incident(iv: [Vec3; 4], rv: [Vec3; 4], fc: Vec3) -> (u64, [Vec3; 8], [u32; 8]) {
     let poly: [Vec3; 8] = [v3(0.0f32, 0.0f32, 0.0f32); 8]
+    let tags: [u32; 8] = [RB_FEAT_NONE; 8]
     let n = 4u64
     let i = 0u64
     while i < 4u64 {
         poly[i] = iv[i]
+        tags[i] = i.to_u32()
         i = i + 1u64
     }
     let k = 0u64
@@ -2351,7 +2442,10 @@ fn rb_clip_incident(iv: [Vec3; 4], rv: [Vec3; 4], fc: Vec3) -> (u64, [Vec3; 8]) 
         let mid = v3_scale(v3_add(e0, e1), 0.5f32)
         let inward = v3_norm(v3_sub(fc, mid))
         let tmp: [Vec3; 8] = [v3(0.0f32, 0.0f32, 0.0f32); 8]
+        let tmp_tags: [u32; 8] = [RB_FEAT_NONE; 8]
         let m = 0u64
+        // Intersections emitted THIS pass (ord counter; <= 2 by convexity).
+        let ord = 0u64
         let j = 0u64
         while j < n {
             let cur = poly[j]
@@ -2363,6 +2457,7 @@ fn rb_clip_incident(iv: [Vec3; 4], rv: [Vec3; 4], fc: Vec3) -> (u64, [Vec3; 8]) 
             let nxt_in = wn >= 0.0f32
             if cur_in && nxt_in {
                 tmp[m] = nxt
+                tmp_tags[m] = tags[jn]
                 m = m + 1u64
             } else {
                 if cur_in {
@@ -2370,6 +2465,8 @@ fn rb_clip_incident(iv: [Vec3; 4], rv: [Vec3; 4], fc: Vec3) -> (u64, [Vec3; 8]) 
                     let den = wc - wn
                     let tt = if den != 0.0f32 { wc / den } else { 0.0f32 }
                     tmp[m] = v3_add(cur, v3_scale(v3_sub(nxt, cur), tt))
+                    tmp_tags[m] = (4u64 + k * 2u64 + ord).to_u32()
+                    ord = ord + 1u64
                     m = m + 1u64
                 } else {
                     if nxt_in {
@@ -2377,8 +2474,11 @@ fn rb_clip_incident(iv: [Vec3; 4], rv: [Vec3; 4], fc: Vec3) -> (u64, [Vec3; 8]) 
                         let den = wc - wn
                         let tt = if den != 0.0f32 { wc / den } else { 0.0f32 }
                         tmp[m] = v3_add(cur, v3_scale(v3_sub(nxt, cur), tt))
+                        tmp_tags[m] = (4u64 + k * 2u64 + ord).to_u32()
+                        ord = ord + 1u64
                         m = m + 1u64
                         tmp[m] = nxt
+                        tmp_tags[m] = tags[jn]
                         m = m + 1u64
                     }
                     // both outside: emit nothing.
@@ -2389,12 +2489,13 @@ fn rb_clip_incident(iv: [Vec3; 4], rv: [Vec3; 4], fc: Vec3) -> (u64, [Vec3; 8]) 
         let j2 = 0u64
         while j2 < m {
             poly[j2] = tmp[j2]
+            tags[j2] = tmp_tags[j2]
             j2 = j2 + 1u64
         }
         n = m
         k = k + 1u64
     }
-    return (n, poly)
+    return (n, poly, tags)
 }
 
 /// Core box-pair manifold (reference-face selection + incident-face
@@ -2403,11 +2504,25 @@ fn rb_clip_incident(iv: [Vec3; 4], rv: [Vec3; 4], fc: Vec3) -> (u64, [Vec3; 8]) 
 /// strict gate drops it). n points FROM box B TOWARD box A (module
 /// convention); t1/t2 are the reference face's in-plane axes. Stateless pure
 // geometry - shared by the box-box (kind 3) and box-static (kind 5) builders.
-fn rb_manifold_box_pair(ca: Vec3, ha: Vec3, qa: Quat, cb: Vec3, hb: Vec3, qb: Quat) -> (u64, [Vec3; 4], [f32; 4], Vec3, Vec3, Vec3) {
+///
+/// B11 FEATURE LANE (m.6, slot-indexed like pts): each retained point packs
+/// its geometric identity as
+///   feat = (ref_b << 10) | (ref_face << 7) | (inc_face << 4) | prov
+/// with ref_b the reference-side bit (0 = A-reference, 1 = B-reference),
+/// ref_face/inc_face the 0..5 face slots of the reference/incident faces,
+/// and prov the clip provenance from rb_clip_incident (0..3 surviving
+/// incident-vertex index; 4..11 side-plane intersection with its emission
+/// ordinal). Every component is a deterministic function of the build-time
+/// geometry and the fixed tie-break order (first-minimum wins everywhere;
+/// RB_REF_FACE_TOL ties go to A) - no hash-order dependence. The pack is
+/// injective over distinct (side, face, incident, provenance) combinations,
+/// so distinct physical clip outputs never share a feature id.
+fn rb_manifold_box_pair(ca: Vec3, ha: Vec3, qa: Quat, cb: Vec3, hb: Vec3, qb: Quat) -> (u64, [Vec3; 4], [f32; 4], Vec3, Vec3, Vec3, [u32; 4]) {
     let zero_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
     let zero_f: [f32; 4] = [0.0f32; 4]
+    let zero_feat: [u32; 4] = [RB_FEAT_NONE; 4]
     let sat = rigid_obb_sat(ca, ha, qa, cb, hb, qb)
-    if sat.0 { return (0u64, zero_pts, zero_f, v3(0.0f32, 1.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32)) }
+    if sat.0 { return (0u64, zero_pts, zero_f, v3(0.0f32, 1.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), zero_feat) }
     let axa = quat_rotate(qa, v3(1.0f32, 0.0f32, 0.0f32))
     let aya = quat_rotate(qa, v3(0.0f32, 1.0f32, 0.0f32))
     let aza = quat_rotate(qa, v3(0.0f32, 0.0f32, 1.0f32))
@@ -2467,11 +2582,12 @@ fn rb_manifold_box_pair(ca: Vec3, ha: Vec3, qa: Quat, cb: Vec3, hb: Vec3, qb: Qu
         iii = iii + 1u64
     }
     let iv: [Vec3; 4] = if ref_a { rb_face_verts(cb, hb, axb, ayb, azb, inc_fi) } else { rb_face_verts(ca, ha, axa, aya, aza, inc_fi) }
-    let (clip_n, clipped) = rb_clip_incident(iv, rv, fc)
+    let (clip_n, clipped, clip_tags) = rb_clip_incident(iv, rv, fc)
     // Keep strictly-penetrating clipped points (depth below the reference
     // face plane), capped at 4 in clip order.
     let out_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
     let out_pens: [f32; 4] = [0.0f32; 4]
+    let out_feats: [u32; 4] = [RB_FEAT_NONE; 4]
     let cnt = 0u64
     let pi = 0u64
     while (pi < clip_n) && (cnt < 4u64) {
@@ -2480,6 +2596,12 @@ fn rb_manifold_box_pair(ca: Vec3, ha: Vec3, qa: Quat, cb: Vec3, hb: Vec3, qb: Qu
         if pen > 0.0f32 {
             out_pts[cnt] = p
             out_pens[cnt] = pen
+            // B11 pack: reference side (B-reference sets the top bit), the
+            // reference face slot, the incident face slot, clip provenance.
+            // All-u32 arithmetic (the pack's max is 1755 < 2^32 - overflow-
+            // free by the bit layout's construction).
+            let ref_b = if ref_a { 0u32 } else { 1u32 }
+            out_feats[cnt] = ref_b * 1024u32 + rfi.to_u32() * 128u32 + inc_fi.to_u32() * 16u32 + clip_tags[pi]
             cnt = cnt + 1u64
         }
         pi = pi + 1u64
@@ -2487,7 +2609,7 @@ fn rb_manifold_box_pair(ca: Vec3, ha: Vec3, qa: Quat, cb: Vec3, hb: Vec3, qb: Qu
     let rs = rfi >> 1u64
     let t1 = if ref_a { rb_face_tangent1(axa, aya, aza, rs) } else { rb_face_tangent1(axb, ayb, azb, rs) }
     let t2 = if ref_a { rb_face_tangent2(axa, aya, aza, rs) } else { rb_face_tangent2(axb, ayb, azb, rs) }
-    return (cnt, out_pts, out_pens, cn, t1, t2)
+    return (cnt, out_pts, out_pens, cn, t1, t2, out_feats)
 }
 
 /// Per-point restitution biases from build-time states: bias_i =
@@ -2578,6 +2700,11 @@ fn rb_fill_bias(va: Vec3, wa: Vec3, ca: Vec3, vb: Vec3, wb: Vec3, cb: Vec3, cn: 
 //     misaligned/mis-signed carry - fail-safe by construction (the accumulated
 //     clamp absorbs the error within iterations; worst case degrades to a
 //     cold start plus a few wasted passes), never unsafe.
+//     [SUPERSEDED IN PART BY B11: the slot-index half of this key is now the
+//     LEGACY fallback; the primary key extends to (fid, kind, feature) so
+//     carries attach to physical features instead of slot positions - see the
+//     B11 block. The historical index-matching text above stays as the record
+//     of what shipped at B5.]
 //   LIFECYCLE: rb_warm_seed runs right after contact build (seeding injects
 //     NO velocity - it writes accumulator lanes only - so its position
 //     relative to the wake pass is immaterial); rb_cache_store runs LAST
@@ -2631,9 +2758,21 @@ pub const RIGID_MAX_CACHE: u64 = 2048u64
 /// matching key) plus the solved impulse lanes carried into the next step.
 /// All four point slots are stored (zero beyond the old n_pts), so a growing
 /// manifold seeds its new points cold while its old points keep their carry.
-/// Size note (lint honesty): 64 bytes - the u64 key pair costs what it costs;
-/// the array lanes mirror RbContact's accumulator shape exactly so the seed/
-/// store loops stay index-aligned with the solver's.
+///
+/// B11 FEATURE LANE: `feat` carries each slot's geometric feature id (the
+/// RbContact.feat lane of the step that wrote the record). The matching key
+/// extends to (fid, kind, feature): a carry seeds the accumulator of the
+/// point with the SAME physical feature next step (see rb_warm_seed and the
+/// B11 stage block). Inactive slots (pi >= n_pts at write time) hold
+/// RB_FEAT_NONE and never match; an ALL-sentinel lane marks a LEGACY record
+/// (this arc's writer never produces one - the lane is defensive for
+/// hand-built/snapshot-imported records) and routes through the B5 index
+/// matching instead, preserving transition determinism.
+/// Size note (lint honesty): 80 bytes after the feature lane (was 64 at B5 -
+/// the u64 key pair costs what it costs); the array lanes mirror RbContact's
+/// accumulator shape exactly so the seed/store loops stay index-aligned with
+/// the solver's. The +16 bytes buy carry attachment to physical features -
+/// the prerequisite the B5 falsification record names for warm-start safety.
 @derive(Copy) pub struct RbCacheRec {
     /// Contact identity: a_idx*1024 + partner_code (RbContact.fid, OBB arc).
     pub fid: u64
@@ -2646,6 +2785,9 @@ pub const RIGID_MAX_CACHE: u64 = 2048u64
     pub pt1: [f32; 4] = [0.0f32; 4]
     /// Accumulated second-tangent impulses carried from the previous step.
     pub pt2: [f32; 4] = [0.0f32; 4]
+    /// Per-slot geometric feature ids (B11; slot-indexed like the impulse
+    /// lanes). RB_FEAT_NONE marks an inactive/legacy slot (never matched).
+    pub feat: [u32; 4] = [RB_FEAT_NONE; 4]
 }
 
 /// First cache record matching (fid, kind); None when absent. Linear scan in
@@ -2660,6 +2802,31 @@ fn rb_cache_find(cache: Vec<RbCacheRec>, fid: u64, kind: u64) -> Option<u64> {
     return .None
 }
 
+/// First slot of a record's feature lane equal to `f`; 4 when absent (the
+/// sentinel beats an Option here: the seed/store loops branch on `< 4`
+/// without fail-closed plumbing, and 4 is unreachable as a real slot index).
+/// RB_FEAT_NONE never matches a real feature (all packed ids are <= 11 bits)
+/// EXCEPT when `f` itself is the sentinel - callers gate that out first (a
+/// NONE-feature current point seeds cold by construction).
+fn rb_feat_slot(feat: [u32; 4], f: u32) -> u64 {
+    let i = 0u64
+    while i < 4u64 {
+        if feat[i] == f { return i }
+        i = i + 1u64
+    }
+    return 4u64
+}
+
+/// True when a record's feature lane is entirely the sentinel - the LEGACY
+/// marker (B11): pre-feature records route through index matching instead of
+/// feature matching. This arc's writer never emits an all-sentinel lane for
+/// a cached contact (every kind > 2 writes at least one real feature at
+/// slot 0), so the predicate is purely defensive - hand-built records and
+/// foreign snapshots keep the B5 semantics deterministically.
+fn rb_rec_legacy(rec: RbCacheRec) -> bool {
+    return (rec.feat[0] == RB_FEAT_NONE) && (rec.feat[1] == RB_FEAT_NONE) && (rec.feat[2] == RB_FEAT_NONE) && (rec.feat[3] == RB_FEAT_NONE)
+}
+
 /// Seed this step's box-contact accumulators from the previous step's cache.
 /// Box kinds only (3/4/5/6); sphere kinds 0/1/2 stay cold (frozen path).
 /// Unmatched contacts seed nothing (cold start); matched contacts carry the
@@ -2670,6 +2837,19 @@ fn rb_cache_find(cache: Vec<RbCacheRec>, fid: u64, kind: u64) -> Option<u64> {
 /// untouched; only the trajectory shifts (measured: stability-neutral, see
 /// the stage header's payoff + rejected-variants record). Runs right after
 /// contact build; its position relative to the wake pass is immaterial.
+///
+/// B11 FEATURE MATCHING: within a matched (fid, kind) record, each current
+/// point seeds from the record slot carrying the SAME geometric feature
+/// (rb_feat_slot), NOT the same slot index - a carry follows its physical
+/// feature across clip-order permutations and reference-side flips instead
+/// of misattaching (the B5 falsification record's named prerequisite). A
+/// point whose feature is absent from the record seeds COLD (the carry dies
+/// with the feature transition - safe direction: less warmth, never wrong
+/// warmth). The LEGACY fallback (all-sentinel record lane) restores the B5
+/// index matching exactly, keeping hand-built/snapshot-imported records
+/// deterministic through the transition. Single-point kinds 6/9/10 carry
+/// RB_FEAT_TRIVIAL, under which feature matching degenerates to exact slot-0
+/// matching - their seeding stays bit-identical to B5's.
 fn rb_warm_seed(w: RigidWorld, dt: f32, mut contacts: Vec<RbContact>) {
     if w.cache.len() == 0u64 { return }
     let ratio = if (w.cache_dt > 0.0f32) && (dt > 0.0f32) { w.cache_dt / dt } else { 0.0f32 }
@@ -2680,11 +2860,27 @@ fn rb_warm_seed(w: RigidWorld, dt: f32, mut contacts: Vec<RbContact>) {
             let hit = rb_cache_find(w.cache, contacts[ci].fid, ck)
             if hit is .Some(hi) {
                 let rec = w.cache[hi]
+                let legacy = rb_rec_legacy(rec)
                 let pi = 0u64
                 while pi < contacts[ci].n_pts {
-                    contacts[ci].pn[pi] = rec.pn[pi] * ratio
-                    contacts[ci].pt1[pi] = rec.pt1[pi] * ratio
-                    contacts[ci].pt2[pi] = rec.pt2[pi] * ratio
+                    // Source slot: legacy -> index match (B5 semantics);
+                    // otherwise feature match; sentinel feature or absent
+                    // feature -> 4 (invalid: seed cold, leave the zero).
+                    let src = pi
+                    if !legacy {
+                        let f = contacts[ci].feat[pi]
+                        if f == RB_FEAT_NONE {
+                            src = 4u64
+                        } else {
+                            let sj = rb_feat_slot(rec.feat, f)
+                            if sj < 4u64 { src = sj } else { src = 4u64 }
+                        }
+                    }
+                    if src < 4u64 {
+                        contacts[ci].pn[pi] = rec.pn[src] * ratio
+                        contacts[ci].pt1[pi] = rec.pt1[src] * ratio
+                        contacts[ci].pt2[pi] = rec.pt2[src] * ratio
+                    }
                     pi = pi + 1u64
                 }
             }
@@ -2728,20 +2924,64 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
                 // step's applied impulse), and a relaxing contact stores zero
                 // (clamp) so it re-seeds cold. Unmatched contacts store their
                 // full pn (seed was zero).
+                //
+                // B11 FEATURE LANE: the seed source for each active slot is the
+                // record slot carrying the SAME feature (legacy records: index),
+                // and the record stores this step's per-slot features so the
+                // NEXT step's seed can re-match them. Inactive slots store the
+                // sentinel (never matched) + zero increments - the B5 inactive-
+                // slot invariants extended verbatim.
                 let hit = rb_cache_find(w.cache, c.fid, c.kind)
+                // Hoist the matched record's lanes: the per-slot feature lookup
+                // reads the whole lane, and hoisting keeps the Option binding
+                // out of the slot loop (fail-closed discipline: no .Some access
+                // outside the gate).
+                let rec_pn: [f32; 4] = [0.0f32; 4]
+                let rec_pt1: [f32; 4] = [0.0f32; 4]
+                let rec_pt2: [f32; 4] = [0.0f32; 4]
+                let rec_feat: [u32; 4] = [RB_FEAT_NONE; 4]
+                let has_rec = false
+                let legacy = false
+                if hit is .Some(hi) {
+                    let rec = w.cache[hi]
+                    rec_pn = rec.pn
+                    rec_pt1 = rec.pt1
+                    rec_pt2 = rec.pt2
+                    rec_feat = rec.feat
+                    has_rec = true
+                    legacy = rb_rec_legacy(rec)
+                }
                 let pi = 0u64
                 let inc: [f32; 4] = [0.0f32; 4]
                 let it1: [f32; 4] = [0.0f32; 4]
                 let it2: [f32; 4] = [0.0f32; 4]
+                let outf: [u32; 4] = [RB_FEAT_NONE; 4]
                 while pi < 4u64 {
                     let seed_n = 0.0f32
                     let seed_1 = 0.0f32
                     let seed_2 = 0.0f32
-                    if hit is .Some(hi) {
-                        let rec = w.cache[hi]
-                        seed_n = rec.pn[pi] * ratio
-                        seed_1 = rec.pt1[pi] * ratio
-                        seed_2 = rec.pt2[pi] * ratio
+                    if pi < c.n_pts {
+                        // Source slot: legacy -> index match (B5 semantics);
+                        // otherwise feature match; absent/sentinel -> invalid
+                        // (seed zero: this step's pn IS the increment).
+                        let src = 4u64
+                        if has_rec {
+                            if legacy {
+                                src = pi
+                            } else {
+                                let f = c.feat[pi]
+                                if f != RB_FEAT_NONE {
+                                    let sj = rb_feat_slot(rec_feat, f)
+                                    if sj < 4u64 { src = sj }
+                                }
+                            }
+                        }
+                        if src < 4u64 {
+                            seed_n = rec_pn[src] * ratio
+                            seed_1 = rec_pt1[src] * ratio
+                            seed_2 = rec_pt2[src] * ratio
+                        }
+                        outf[pi] = c.feat[pi]
                     }
                     // Normal: clamp at zero (a relaxing contact re-seeds cold;
                     // inactive slots - pi >= n_pts - hold zero finals, so the
@@ -2760,7 +3000,7 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
                     }
                     pi = pi + 1u64
                 }
-                out.push(RbCacheRec { fid: c.fid, kind: c.kind, pn: inc, pt1: it1, pt2: it2 })
+                out.push(RbCacheRec { fid: c.fid, kind: c.kind, pn: inc, pt1: it1, pt2: it2, feat: outf })
             }
         }
         ci = ci + 1u64
@@ -2769,6 +3009,200 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
     w.cache_dt = dt
 }
 
+// ============================================================================
+// ARC B DEEPENING - STAGE B11: FEATURE-ATTACHED CONTACT MANIFOLDS.
+//
+// THE GAP (the campaign's #1 item): the B5 falsification record pinned WHY
+// injection-based warm starting failed catastrophically on four variants -
+// this engine rebuilds manifolds from scratch each step and matches carries
+// by (fid, slot-index) WITHOUT feature attachment, while Box2D's safety rests
+// on persistent manifolds whose carries stay attached to the same physical
+// features. Slot-index matching is only correct while the clip pipeline emits
+// points in a stable order; the moment a manifold's clip order permutes or
+// its reference face flips mid-transient, a carry seeds the accumulator of a
+// DIFFERENT physical point - misaligned normal/tangent state that the
+// accumulated clamp absorbs slowly (wasted passes) or, under velocity
+// injection, violently (the B5 tip/pump/buzz failures). This stage attaches a
+// geometric FEATURE identity to every cached manifold point so cross-step
+// carries match by feature instead of slot order - the prerequisite the
+// falsification record names for true warm-start early exit, multi-point
+// capsule-capsule rests, and load-aware distribution.
+//
+// FEATURE IDENTITY DEFINITIONS (pinned; all deterministic functions of the
+// build-time geometry - no hash-order dependence, no state):
+//   CLIP kinds 3/5 (box-box, box-static): the clipping pipeline already knows
+//     which (reference face, incident face, clip side) produced each point;
+//     that knowledge IS the feature. Packed into a u32 as
+//       feat = (ref_b << 10) | (ref_face << 7) | (inc_face << 4) | prov
+//     with ref_b the reference-side bit (0 = A-reference, 1 = B-reference),
+//     ref_face/inc_face the 0..5 face slots, and prov the clip provenance:
+//     0..3 = surviving incident-vertex index (cyclic order), 4..11 =
+//     4 + clip_side*2 + ord for a side-plane intersection (ord in {0,1} is
+//     the emission ordinal within the pass - a convex polygon crosses a
+//     half-plane boundary at most twice, so the ordinal disambiguates the
+//     COMMON overhang case where one side plane clips two incident edges
+//     without ever colliding with a neighbouring side's range). The pack is
+//     injective over distinct physical clip outputs.
+//   GROUND kind 4 (box-ground): the penetrating VERTEX INDEX (0..7, body-
+//     local) - the strongest feature class (stable under rotation AND
+//     translation; rb_box_vertex's fixed enumeration order).
+//   GROUND kind 7 (capsule-ground): the ENDPOINT INDEX (0/1, body-local).
+//   STATIC kind 8 (capsule-static): endpoint index 0/1 for the outside-
+//     overlap plane-projection points, 2 for the interior-closest fallback,
+//     3 + face_slot (rb_face_normal numbering) for the deep-case escape -
+//     every tag 0..8 distinct, the escape tie order the kernel's fixed
+//     x-lo/x-hi/y-lo/y-hi/z-lo/z-hi strict-< sequence.
+//   SINGLE-POINT kinds 6/9/10 (sphere-box, capsule-sphere, capsule-capsule):
+//     RB_FEAT_TRIVIAL. Their manifolds hold exactly one point, so slot
+//     identity IS feature identity by cardinality - the trivial tag makes
+//     feature matching degenerate to exact slot-0 matching, preserving the
+//     B5 seeding semantics bit-for-bit on those kinds without kernel surgery.
+//     INVESTIGATION NOTE (what the closest-point kernels offer if the
+//     multi-point capsule-capsule variant lands): rb_seg_point_closest /
+//     rb_seg_seg_closest return clamped parameters (t / s0,t0) whose boundary
+//     values identify the contacting endpoint region (t==0 -> endpoint 0,
+//     t==1 -> endpoint 1, interior -> side); an endpoint-pair feature
+//     (endpoint_a_region * 4 + endpoint_b_region, plus a side-side class) is
+//     the natural multi-point extension - deferred WITH the multi-point
+//     variant, riding this infrastructure.
+//   SPHERE kinds 0/1/2: OUT (frozen-path byte-identity mandate; single-point
+//     contacts have trivial identity anyway - documented, per the brief).
+//
+// TIE-BREAK RULES (pinned; the stability contract):
+//   - Reference-face selection: first-maximum wins over the six faces in
+//     fixed order (strict >), RB_REF_FACE_TOL ties go to A - unchanged from
+//     B3; the feature inherits the winner deterministically.
+//   - Incident-face selection: first-minimum dot wins (strict <) - unchanged.
+//   - Clip provenance: emission order = incoming-vertex traversal order;
+//     intersections take (side, ordinal) tags. Under exact symmetry two
+//     crossings can coincide to f32 rounding and swap ordinals - the carry
+//     then drops for one step (safe direction: less warmth, never wrong
+//     warmth). No cross-step ordinal guarantee is claimed under degeneracy.
+//   - Feature transitions (a point's identity changing between steps -
+//     reference flip, vertex-to-clip provenance change, cap-boundary crossing)
+//     DROP the carry: the new feature finds no record slot and seeds cold.
+//     This is the deliberate asymmetry - feature matching trades a little
+//     warmth for never attaching a carry to the wrong physical point.
+//
+// CACHE EVOLUTION (shape + lifecycle):
+//   RbCacheRec gains `feat: [u32; 4]` (slot-indexed like the impulse lanes;
+//   64 -> 80 bytes - the size rationale is documented on the struct). The
+//   matching key becomes (fid, kind, feature): rb_warm_seed looks up each
+//   current point's feature in the matched record's lane (rb_feat_slot) and
+//   seeds from THAT slot; an absent feature seeds cold. The LEGACY fallback
+//   (an all-RB_FEAT_NONE record lane - which this arc's writer never produces,
+//   the predicate being defensive for hand-built/snapshot-imported records)
+//   restores the B5 index matching exactly, preserving transition
+//   determinism. Increment storage, sleeper drop, dt-ratio scaling, inactive-
+//   slot zeroing, and the capacity cap extend UNCHANGED (the store writes
+//   this step's per-slot features alongside the increments; inactive slots
+//   store the sentinel so they never match).
+//   LIFECYCLE INTEGRATION: the feature lane rides the B9 removal purge/remap
+//   UNCHANGED (feature ids are body-local geometric tags, not world indices -
+//   compaction cannot invalidate them; rb_purge_cache carries them through);
+//   kinematic zero-share contacts carry features identically (the feature is
+//   geometry, not mass); joint rows are untouched (joints never enter the
+//   cache); rigid_states_equal compares the lane element-wise (house rule -
+//   never folded hashes), strengthening every existing determinism witness.
+//
+// MEASURED CARRY-STABILITY EVIDENCE (the arc's payoff; probe-measured on the
+// three pathological scene classes the brief names, numbers pinned here as
+// documentation - the falsification-as-deliverable culture extends to
+// positive AND negative results). Method: consecutive warm-cache snapshots
+// (public lane, zero production instrumentation) classified every active
+// point of every step transition against what SLOT matching would have
+// delivered: aligned (feature at the same slot - both modes identical),
+// retargeted (feature moved slots - feature matching re-targets the carry,
+// slot matching misdelivers the old slot's impulse), dropped (feature gone -
+// feature matching seeds cold, slot matching misdelivers when the old slot
+// held a different feature). The misdelivery magnitudes below are the
+// impulses slot matching would have attached to the WRONG physical point.
+//
+//   SCENE                  points  aligned  retargeted  dropped-mis  mis_sum  mis_max
+//   5-box tower (90t)        160     110         10          16       10.46     1.20
+//   corner-first slide(240t)  32      21          4           2        0.84     0.84
+//   tilted drop (300t)        64      53          5           2        1.53     1.29
+//   rotating platform(600t)  2400    2396         0           0        0.00     0.00
+//   (the tower's 10 retargeted = 10 misdeliveries prevented; its 16
+//   dropped-mis likewise; the corner slide adds 1 retarget-RECOVERY - warmth
+//   feature matching delivers that slot matching lacks; the tilted drop adds
+//   2 recoveries + 2 harmless drops.)
+//
+//   FINDING 1 (the tower churns even at rest-settle): the campaign's standard
+//   settling scene commits 26 misdelivered carries (sum 10.46, max 1.20 -
+//   multiples of the ~0.33 single-body support impulse) during its settle
+//   transient under slot matching. Feature attachment prevents all 26. This
+//   is the mechanism the B5 injection failures rode, measured WITHOUT the
+//   injection: slot-index matching misdelivers on 19% of the tower's carried
+//   points (26 of the 136 classified; the remaining 24 are fresh contacts
+//   with no prior record), not the rare exception the R122 result suggested.
+//   FINDING 2 (identity flips on transients, as predicted): the corner-first
+//   slide and the tilted drop churn 18.75% (6/32) / 10.9% (7/64) of points -
+//   reference-face flips and vertex-to-clip provenance changes mid-transient.
+//   The features make these transitions VISIBLE (a dropped carry) instead of
+//   silent (a misattached one). (The harmless-drop class - feature gone, old
+//   slot inactive - behaves identically in both modes and is excluded.)
+//   FINDING 3 (NEGATIVE RESULT, documented like the CCD/warm-start arcs'):
+//   the rotating platform's rider contact is PERFECTLY stable - 2396/2396
+//   points aligned across 600 ticks, zero misdeliveries, zero drops. The R126
+//   outward-spiral drift artifact (~0.00072/tick measured here, matching the
+//   documented ~0.00075) is NOT a carry-identity problem: it is the
+//   friction-couple residual slip of a single-contact manifold under sustained
+//   omega-cross-r drive. Feature attachment changes NOTHING measurable there
+//   (the trajectory is identical at milli print); that artifact needs the
+//   multi-point capsule/platform manifold or a load-aware solver, not better
+//   carries.
+//
+//   TRAJECTORY BEFORE/AFTER (HEAD slot-matched vs this arc, same scenes):
+//   tower:      settle tick 17 -> 17 (identical); settle-window velocity
+//               iterations 1204 -> 1205 (+1, noise); worst pen 14 -> 14 milli.
+//   corner:     contact steps 19 -> 19; iterations 289 -> 279 (-10); final
+//               positions shift ~30 milli (transient-path change, momentum
+//               conserved 3999 milli both).
+//   tilted:     settle tick 52 -> 52; iterations 1045 -> 973 (-72, -6.9% -
+//               correct carries converge FASTER than misdelivered ones);
+//               worst pen 11 -> 11 milli; rest height 493 -> 495 milli.
+//   platform:   r_fin 1432 -> 1432 milli, omega_r 2000 -> 2000 milli
+//               (identical - Finding 3's neutrality, end to end).
+//   Every shipped bound holds unchanged; the full fixed + property suites
+//   pass with ZERO test modifications (the B5 settle-tick-shift precedent
+//   extended: trajectories shift within bounds, pins stand).
+//
+//   REDUCED-BUDGET PARITY SWEEP (the stretch; probe builds lowering
+//   RIGID_VEL_ITERS, five-box tower, settle = all-asleep within 300 ticks +
+//   30 frozen ticks + pen containment):
+//     budget   feature-mode            slot-mode
+//     8        settle@191 pen 17m      settle@156 pen 18m
+//     16       settle@289 pen 13m      settle@258 pen 14m
+//     32       settle@119 pen 31m      settle@164 pen 26m
+//     48       settle@18  pen 14m      settle@113 pen 19m
+//     64       settle@21  pen 14m      settle@21  pen 14m
+//   Reading (honest): the HARD crumble floor did NOT move - with warm seeding
+//   BOTH modes settle within 300 ticks at every budget >= 8 (the B5 cold-run
+//   floor of >= 64 was a cache-less measurement; warm seeding already lifted
+//   it). What moved is the CONVERGENCE CURVE where the budget binds: at 48
+//   iterations the feature-matched tower settles in 18 ticks at full-quality
+//   penetration (14 milli) while the slot-matched run takes 113 ticks at
+//   19 milli - a 6.3x settling-speed gain from carry correctness alone. At
+//   the shipped budget (80) the difference vanishes (the budget is not
+//   binding). Early exit remains unreachable (Finding: the iteration-count
+//   dependence stands - see below), but the sweep pins feature attachment as
+//   a real convergence lever at constrained budgets, not a no-op.
+//
+// WHAT THIS DOES NOT DO (honest scope):
+//   - It does NOT remove the iteration-count dependence. The manifolds still
+//     rebuild from scratch each step; feature attachment makes the REBUILT
+//     carries correct, but a feature transition still drops the carry, and
+//     the injection variants that would buy early exit remain rejected until
+//     PERSISTENT manifolds land (Box2D's actual safety mechanism) or a block
+//     solver replaces the per-contact GS loop. The B5 falsification record's
+//     conclusion stands, refined: feature attachment is the PREREQUISITE,
+//     not the sufficient condition.
+//   - It does NOT make capsule-capsule multi-point (that geometry work defers,
+//     riding this infrastructure - see the investigation note above).
+//   - It does NOT touch the frozen sphere paths (kinds 0/1/2 keep an empty
+//     cache and byte-identical stepping - structural neutrality preserved).
+// ============================================================================
 // ============================================================================
 // ARC B DEEPENING - STAGE B6: CCD (continuous collision detection) via
 // ADAPTIVE SUBSTEPPING.
@@ -3909,12 +4343,21 @@ fn rb_seg_aabb_min_dist(p0: Vec3, p1: Vec3, box: AABB3) -> (f32, f32, Vec3, Vec3
 /// shallowest-face escape over inside endpoints (+r, sphere-static parity)
 /// and p_star itself (always on/in the box when d_min == 0), single point,
 /// documented spawn-overlap territory.
-fn rb_capsule_aabb_pen(p0: Vec3, p1: Vec3, r: f32, box: AABB3) -> (bool, Vec3, f32, u64, [Vec3; 4], [f32; 4]) {
+///
+/// B11 FEATURE LANE (m.6, slot-indexed): outside-overlap points carry the
+/// ENDPOINT INDEX (0/1 - the body-local segment end that produced them); the
+/// interior-closest fallback carries 2; the deep-case escape carries
+/// 3 + face_slot with the module's face numbering (0=+x, 1=-x, 2=+y, 3=-y,
+/// 4=+z, 5=-z - rb_face_normal parity), so every tag in 0..8 is distinct and
+/// deterministic (the escape tie order is the fixed x-lo/x-hi/y-lo/y-hi/
+/// z-lo/z-hi sequence with strict <, first-minimum wins).
+fn rb_capsule_aabb_pen(p0: Vec3, p1: Vec3, r: f32, box: AABB3) -> (bool, Vec3, f32, u64, [Vec3; 4], [f32; 4], [u32; 4]) {
     let zero_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
     let zero_f: [f32; 4] = [0.0f32; 4]
+    let zero_feat: [u32; 4] = [RB_FEAT_NONE; 4]
     let md = rb_seg_aabb_min_dist(p0, p1, box)
     let dmin = md.0
-    if dmin > r { return (true, v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0u64, zero_pts, zero_f) }
+    if dmin > r { return (true, v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0u64, zero_pts, zero_f, zero_feat) }
     let pstar = md.2
     let qstar = md.3
     if dmin > 0.0f32 {
@@ -3922,31 +4365,38 @@ fn rb_capsule_aabb_pen(p0: Vec3, p1: Vec3, r: f32, box: AABB3) -> (bool, Vec3, f
         let pen = r - dmin
         let out_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
         let out_pens: [f32; 4] = [0.0f32; 4]
+        let out_feats: [u32; 4] = [RB_FEAT_NONE; 4]
         let cnt = 0u64
         let pen0 = r - v3_dot(v3_sub(p0, qstar), n)
         if pen0 > 0.0f32 {
             out_pts[0] = v3_sub(p0, v3_scale(n, r))
             out_pens[0] = pen0
+            out_feats[0] = 0u32
             cnt = 1u64
         }
         let pen1 = r - v3_dot(v3_sub(p1, qstar), n)
         if pen1 > 0.0f32 {
             out_pts[cnt] = v3_sub(p1, v3_scale(n, r))
             out_pens[cnt] = pen1
+            out_feats[cnt] = 1u32
             cnt = cnt + 1u64
         }
         if cnt == 0u64 {
             out_pts[0] = v3_sub(pstar, v3_scale(n, r))
             out_pens[0] = pen
+            out_feats[0] = 2u32
             cnt = 1u64
         }
-        return (false, n, pen, cnt, out_pts, out_pens)
+        return (false, n, pen, cnt, out_pts, out_pens, out_feats)
     }
     // Deep case: shallowest-face escape (fixed tie order x-lo, x-hi, y-lo,
     // y-hi, z-lo, z-hi with strict < - sphere-static degenerate parity).
     let best = 1.0e30f32
     let mut_n = v3(-1.0f32, 0.0f32, 0.0f32)
     let mut_anchor = p0
+    // B11 escape-face feature tag (3 + face_slot; updated in lockstep with
+    // mut_n through the SAME fixed tie order - deterministic by construction).
+    let mut_feat = 4u32
     let ei = 0u64
     while ei < 2u64 {
         let ep = if ei == 0u64 { p0 } else { p1 }
@@ -3958,12 +4408,12 @@ fn rb_capsule_aabb_pen(p0: Vec3, p1: Vec3, r: f32, box: AABB3) -> (bool, Vec3, f
             let ey_hi = r + (box.max.y - ep.y)
             let ez_lo = r + (ep.z - box.min.z)
             let ez_hi = r + (box.max.z - ep.z)
-            if ex_lo < best { best = ex_lo; mut_n = v3(-1.0f32, 0.0f32, 0.0f32); mut_anchor = ep }
-            if ex_hi < best { best = ex_hi; mut_n = v3(1.0f32, 0.0f32, 0.0f32); mut_anchor = ep }
-            if ey_lo < best { best = ey_lo; mut_n = v3(0.0f32, -1.0f32, 0.0f32); mut_anchor = ep }
-            if ey_hi < best { best = ey_hi; mut_n = v3(0.0f32, 1.0f32, 0.0f32); mut_anchor = ep }
-            if ez_lo < best { best = ez_lo; mut_n = v3(0.0f32, 0.0f32, -1.0f32); mut_anchor = ep }
-            if ez_hi < best { best = ez_hi; mut_n = v3(0.0f32, 0.0f32, 1.0f32); mut_anchor = ep }
+            if ex_lo < best { best = ex_lo; mut_n = v3(-1.0f32, 0.0f32, 0.0f32); mut_anchor = ep; mut_feat = 4u32 }
+            if ex_hi < best { best = ex_hi; mut_n = v3(1.0f32, 0.0f32, 0.0f32); mut_anchor = ep; mut_feat = 3u32 }
+            if ey_lo < best { best = ey_lo; mut_n = v3(0.0f32, -1.0f32, 0.0f32); mut_anchor = ep; mut_feat = 6u32 }
+            if ey_hi < best { best = ey_hi; mut_n = v3(0.0f32, 1.0f32, 0.0f32); mut_anchor = ep; mut_feat = 5u32 }
+            if ez_lo < best { best = ez_lo; mut_n = v3(0.0f32, 0.0f32, -1.0f32); mut_anchor = ep; mut_feat = 8u32 }
+            if ez_hi < best { best = ez_hi; mut_n = v3(0.0f32, 0.0f32, 1.0f32); mut_anchor = ep; mut_feat = 7u32 }
         }
         ei = ei + 1u64
     }
@@ -3975,15 +4425,16 @@ fn rb_capsule_aabb_pen(p0: Vec3, p1: Vec3, r: f32, box: AABB3) -> (bool, Vec3, f
     let py_hi = r + (box.max.y - pstar.y)
     let pz_lo = r + (pstar.z - box.min.z)
     let pz_hi = r + (box.max.z - pstar.z)
-    if px_lo < best { best = px_lo; mut_n = v3(-1.0f32, 0.0f32, 0.0f32); mut_anchor = pstar }
-    if px_hi < best { best = px_hi; mut_n = v3(1.0f32, 0.0f32, 0.0f32); mut_anchor = pstar }
-    if py_lo < best { best = py_lo; mut_n = v3(0.0f32, -1.0f32, 0.0f32); mut_anchor = pstar }
-    if py_hi < best { best = py_hi; mut_n = v3(0.0f32, 1.0f32, 0.0f32); mut_anchor = pstar }
-    if pz_lo < best { best = pz_lo; mut_n = v3(0.0f32, 0.0f32, -1.0f32); mut_anchor = pstar }
-    if pz_hi < best { best = pz_hi; mut_n = v3(0.0f32, 0.0f32, 1.0f32); mut_anchor = pstar }
+    if px_lo < best { best = px_lo; mut_n = v3(-1.0f32, 0.0f32, 0.0f32); mut_anchor = pstar; mut_feat = 4u32 }
+    if px_hi < best { best = px_hi; mut_n = v3(1.0f32, 0.0f32, 0.0f32); mut_anchor = pstar; mut_feat = 3u32 }
+    if py_lo < best { best = py_lo; mut_n = v3(0.0f32, -1.0f32, 0.0f32); mut_anchor = pstar; mut_feat = 6u32 }
+    if py_hi < best { best = py_hi; mut_n = v3(0.0f32, 1.0f32, 0.0f32); mut_anchor = pstar; mut_feat = 5u32 }
+    if pz_lo < best { best = pz_lo; mut_n = v3(0.0f32, 0.0f32, -1.0f32); mut_anchor = pstar; mut_feat = 8u32 }
+    if pz_hi < best { best = pz_hi; mut_n = v3(0.0f32, 0.0f32, 1.0f32); mut_anchor = pstar; mut_feat = 7u32 }
     let one_pts: [Vec3; 4] = [mut_anchor, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
     let one_pens: [f32; 4] = [best, 0.0f32, 0.0f32, 0.0f32]
-    return (false, mut_n, best, 1u64, one_pts, one_pens)
+    let one_feats: [u32; 4] = [mut_feat, RB_FEAT_NONE, RB_FEAT_NONE, RB_FEAT_NONE]
+    return (false, mut_n, best, 1u64, one_pts, one_pens, one_feats)
 }
 
 // ============================================================================
@@ -4123,7 +4574,12 @@ priv fn rb_purge_cache(mut w: RigidWorld, has_body: bool, ri: u64, has_static: b
                     if si > rs { pc2 = pc2 - 1u64 }
                 }
             }
-            out.push(RbCacheRec { fid: ai2 * 1024u64 + pc2, kind: rec.kind, pn: rec.pn, pt1: rec.pt1, pt2: rec.pt2 })
+            // B11: the feature lane rides the remap UNCHANGED - feature ids are
+            // body-local geometric tags (vertex/face/endpoint indices, clip
+            // provenance), not world indices, so compaction cannot invalidate
+            // them; carrying them keeps surviving contacts' carries attached to
+            // their physical features across the removal boundary.
+            out.push(RbCacheRec { fid: ai2 * 1024u64 + pc2, kind: rec.kind, pn: rec.pn, pt1: rec.pt1, pt2: rec.pt2, feat: rec.feat })
         }
         i = i + 1u64
     }

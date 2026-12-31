@@ -117,10 +117,13 @@ pub const SE_OP_EDIT_OPEN_NUM: u64 = 28u64
 // play refuses fail-closed, reason=playing; the play-side sampling itself is
 // internal to se_play_tick, never a user opcode). Grammar:
 //   animadd   <node> <clip> <duration> <loop>     loop is 0 or 1
-//   animkey   <node> <clip> <channel> <time> <value>
+//   animkey   <node> <clip> <channel> <time> <value> [ease]
 //   animkey   <node> <clip> rot <time> <x> <y> <z> <w>   (rotation arity,
 //             Arc D deepening part 6: full quaternion key; component channel
 //             words qx/qy/qz/qw stay REFUSED - the unit-invariant defect class)
+//             [ease] = Arc D deepening part 7: OPTIONAL trailing ease word
+//             (linear/step/easein/easeout/easeinout), shapes the segment
+//             STARTING at this key; absent = linear (the declared default).
 //   animclear <node> <clip>
 // Numeric tokens go through the STRICT se_parse_num gate at PARSE time (the
 // editnum field-word precedent pushed further: exponent forms, "nan"/"inf"
@@ -194,10 +197,16 @@ pub const SE_BADLINE: u64 = 2u64
     /// dispatch record, never persisted.
     pub rz: f32 = 0.0f32
     pub rw: f32 = 0.0f32
+    /// Ease mode payload (Arc D deepening part 7): the SE_EASE_* value the
+    /// trailing animkey ease word mapped to (0 = LINEAR when the word is
+    /// absent - the declared default keeps every existing literal compiling
+    /// unchanged, the rz/rw slot precedent). Read ONLY by the SE_OP_ANIM_KEY
+    /// dispatch; transient dispatch record, never persisted.
+    pub ease: u64 = 0u64
 }
 
 fn se_cmd_new() -> SeCommand {
-    SeCommand { op: 0u64, a: "", b: "", num: 0.0f32, py: 0.0f32, pz: 0.0f32, c: "", rz: 0.0f32, rw: 0.0f32 }
+    SeCommand { op: 0u64, a: "", b: "", num: 0.0f32, py: 0.0f32, pz: 0.0f32, c: "", rz: 0.0f32, rw: 0.0f32, ease: 0u64 }
 }
 
 /// Split a line on spaces into owned tokens (empty tokens skipped); same
@@ -354,9 +363,19 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         // strict se_parse_num gate; arity is exact like every other opcode.
         // The length guard runs BEFORE the toks[3] probe (fail-closed on
         // short lines; no out-of-bounds index).
+        //
+        // OPTIONAL TRAILING EASE WORD (Arc D deepening part 7): both arities
+        // grow by ONE token - position 6|7 (<node> <clip> <chan> <t> <v>
+        // [ease]), rotation 9|10 (<node> <clip> rot <t> <x> <y> <z> <w>
+        // [ease]). The word validates against the se_ease_word whitelist at
+        // PARSE time (unknown word = badline, fail-closed like every other
+        // token gate); absent word = SE_EASE_LINEAR (the declared default,
+        // bit-identical to the pre-ease grammar). The R126 rot arity branch
+        // is the precedent this extends - one command, arity branches, no
+        // new opcode (play-lock membership stays uniform by construction).
         if toks.len() < 4u64 { return .None }
         if toks[3] == "rot" {
-            if toks.len() != 9u64 { return .None }
+            if toks.len() != 9u64 && toks.len() != 10u64 { return .None }
             let t_opt = se_parse_num(toks[4])
             if t_opt.is_none() { return .None }
             let x_opt = se_parse_num(toks[5])
@@ -367,6 +386,12 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
             if z_opt.is_none() { return .None }
             let w_opt = se_parse_num(toks[8])
             if w_opt.is_none() { return .None }
+            let ease = 0u64
+            if toks.len() == 10u64 {
+                let e_opt = se_ease_word(toks[9])
+                if e_opt.is_none() { return .None }
+                ease = e_opt ?? 0u64
+            }
             c.op = SE_OP_ANIM_KEY
             c.a = toks[1].clone()
             c.b = toks[2].clone()
@@ -376,20 +401,28 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
             c.pz = y_opt ?? 0.0f32
             c.rz = z_opt ?? 0.0f32
             c.rw = w_opt ?? 0.0f32
+            c.ease = ease
             return .Some(c)
         }
-        if toks.len() != 6u64 { return .None }
+        if toks.len() != 6u64 && toks.len() != 7u64 { return .None }
         if !se_anim_channel_ok(toks[3]) { return .None }
         let t_opt = se_parse_num(toks[4])
         if t_opt.is_none() { return .None }
         let v_opt = se_parse_num(toks[5])
         if v_opt.is_none() { return .None }
+        let ease = 0u64
+        if toks.len() == 7u64 {
+            let e_opt = se_ease_word(toks[6])
+            if e_opt.is_none() { return .None }
+            ease = e_opt ?? 0u64
+        }
         c.op = SE_OP_ANIM_KEY
         c.a = toks[1].clone()
         c.b = toks[2].clone()
         c.c = toks[3].clone()
         c.num = t_opt ?? 0.0f32
         c.py = v_opt ?? 0.0f32
+        c.ease = ease
         return .Some(c)
     }
     if op == "animclear" {
@@ -1468,6 +1501,68 @@ pub fn se_anim_channel_ok(key: str) -> bool {
     return key == "px" || key == "py" || key == "pz"
 }
 
+/// Ease-word whitelist for the animkey trailing word (Arc D deepening part
+/// 7): the space-free tokenizer admits single words only, so the mode names
+/// are compact unspaced forms mapping 1:1 onto the SE_EASE_* schema enum.
+/// Unknown words refuse at PARSE time (None = badline, fail-closed like the
+/// channel-word and field-word gates); "linear" maps to the declared default
+/// (the authoring surface stores it as .None, keeping editor-saved documents
+/// byte-neutral - see the SiAnimKey.ease schema note).
+pub fn se_ease_word(word: str) -> Option<u64> {
+    if word == "linear" { return .Some(SE_EASE_LINEAR) }
+    if word == "step" { return .Some(SE_EASE_STEP) }
+    if word == "easein" { return .Some(SE_EASE_IN) }
+    if word == "easeout" { return .Some(SE_EASE_OUT) }
+    if word == "easeinout" { return .Some(SE_EASE_IN_OUT) }
+    return .None
+}
+
+/// Resolve a key's stored ease option to its mode value (Arc D deepening
+/// part 7): .None IS linear (the declared default). Some(v) passes through -
+/// si_validate's code-4 gate refuses unknown values before play starts, and
+/// the authoring ops refuse them at the door, so the sampler only ever sees
+/// legal modes on validated documents; an unknown mode on a hand-built track
+/// falls through se_ease_f's chain to the linear fallback (fail-safe, never
+/// panic - documented).
+pub fn se_ease_mode_of(e: Option<u64>) -> u64 {
+    if e is .Some(v) { return v }
+    return SE_EASE_LINEAR
+}
+
+/// The per-key ease SHAPE kernel (Arc D deepening part 7): maps segment
+/// progress f in [0,1] to the eased progress f' the interpolator blends with.
+/// The mode applies to the segment STARTING at the owning key (the standard
+/// per-key transition convention). Endpoint bypass FIRST: f <= 0 gives 0.0
+/// and f >= 1 gives 1.0 - every curve below is identity at those points
+/// anyway, but the bypass keeps the bit-exact key-hit contract STRUCTURAL
+/// (an easing formula can never touch an exact key hit even if a future
+/// curve forgets its endpoints). LINEAR returns f untouched BEFORE anything
+/// else evaluates, so ease=0 sampling is the pre-ease expression BIT-FOR-BIT
+/// (the neutrality claim is structural, not arithmetic). Formulas, all
+/// dyadic-exact at f = 0.25/0.5/0.75 (the oracle pins):
+///   STEP      f' = 0 inside the segment (hold-left; the glTF STEP sampler
+///             semantics - the jump lands on the next key's own sample)
+///   EASE_IN   f' = f*f                    (0.0625 / 0.25 / 0.5625)
+///   EASE_OUT  f' = f*(2-f)                (0.4375 / 0.75 / 0.9375)
+///   EASE_IN_OUT f' = smoothstep(f)        (0.15625 / 0.5 / 0.84375) - the
+///             classic C1-continuous S-curve, REUSED from the public
+///             num_smoothstep kernel (math3d) rather than reimplemented.
+/// The quadratic IN/OUT shapes mirror the private tw_ease_k family in
+/// tween.blood (k*k and k*(2-k)); that kernel is private and its module is
+/// outside this arc's file scope, so the formulas are restated here and
+/// pinned directly. Unknown modes fall through to f (linear fallback; the
+/// validation gates refuse them upstream on every live path).
+pub fn se_ease_f(mode: u64, f: f32) -> f32 {
+    if mode == SE_EASE_LINEAR { return f }
+    if f <= 0.0f32 { return 0.0f32 }
+    if f >= 1.0f32 { return 1.0f32 }
+    if mode == SE_EASE_STEP { return 0.0f32 }
+    if mode == SE_EASE_IN { return f * f }
+    if mode == SE_EASE_OUT { return f * (2.0f32 - f) }
+    if mode == SE_EASE_IN_OUT { return num_smoothstep(0.0f32, 1.0f32, f) }
+    return f
+}
+
 /// Clip lookup by (node name, clip name); None when absent.
 fn se_anim_find(d: SceneDoc, node: str, clip: str) -> Option<u64> {
     let i = 0u64
@@ -1510,9 +1605,25 @@ pub fn se_anim_add(mut s: EditorSession, move node: str, move clip: str, duratio
 /// duplicates deterministically to the left segment). Refused on: unknown
 /// clip, non-whitelisted channel, negative or non-finite time/value, track
 /// or key capacity, history capacity. Records a snapshot entry.
+/// Thin LINEAR-default delegate of se_anim_key_e (Arc D deepening part 7):
+/// every pre-ease call site keeps its exact signature and semantics (the
+/// additive-surface contract - the oracle suite's existing anim tests are
+/// untouched by the easing arc).
 pub fn se_anim_key(mut s: EditorSession, move node: str, move clip: str, move channel: str, t: f32, v: f32) -> bool {
+    return se_anim_key_e(mut s, node, clip, channel, t, v, SE_EASE_LINEAR)
+}
+
+/// Full per-key EASE form (Arc D deepening part 7): identical semantics to
+/// se_anim_key plus the `ease` mode stored on the inserted key (the mode
+/// shapes the segment STARTING at this key). Refusal adds ONE form: ease
+/// above SE_EASE_MAX (fail-closed at the op level, mirroring the parse-time
+/// word whitelist and si_validate's code-4 gate - three gates, one domain).
+/// LINEAR stores .None (the declared default), so an explicit "linear" word
+/// never writes a field into the saved document (byte-neutral authoring).
+pub fn se_anim_key_e(mut s: EditorSession, move node: str, move clip: str, move channel: str, t: f32, v: f32, ease: u64) -> bool {
     if !se_anim_channel_ok(channel) { return false }
     if t < 0.0f32 || !se_anim_finite(t) || !se_anim_finite(v) { return false }
+    if ease > SE_EASE_MAX { return false }
     let hit = se_anim_find(s.doc, node.clone(), clip.clone())
     let have_hit = false
     if hit is .Some(_) { have_hit = true }
@@ -1544,17 +1655,18 @@ pub fn se_anim_key(mut s: EditorSession, move node: str, move clip: str, move ch
     let n = keys.len()
     let out_keys = Vec.new<SiAnimKey>()
     let inserted = false
+    let e_opt: Option<u64> = if ease == SE_EASE_LINEAR { .None } else { .Some(ease) }
     let i = 0u64
     while i < n {
         if !inserted && t <= keys[i].t {
-            out_keys.push(SiAnimKey { t: t, v: v })
+            out_keys.push(SiAnimKey { t: t, v: v, ease: e_opt })
             inserted = true
         }
         out_keys.push(keys[i].clone())
         i = i + 1u64
     }
     if !inserted {
-        out_keys.push(SiAnimKey { t: t, v: v })
+        out_keys.push(SiAnimKey { t: t, v: v, ease: e_opt })
     }
     s.doc.anims[ai].tracks[found_ti].keys = out_keys
     if !se_snap(mut s, pre.clone()) {
@@ -1576,9 +1688,22 @@ pub fn se_anim_key(mut s: EditorSession, move node: str, move clip: str, move ch
 /// time (the strict decimal grammar admits near-unit hand-authored values
 /// like 0.70710678); the sampler normalizes its output, and si_validate
 /// gates finiteness only.
+/// Thin LINEAR-default delegate of se_anim_qkey_e (Arc D deepening part 7):
+/// every pre-ease call site keeps its exact signature and semantics.
 pub fn se_anim_qkey(mut s: EditorSession, move node: str, move clip: str, t: f32, qx: f32, qy: f32, qz: f32, qw: f32) -> bool {
+    return se_anim_qkey_e(mut s, node, clip, t, qx, qy, qz, qw, SE_EASE_LINEAR)
+}
+
+/// Full per-key EASE form for rotation keys (Arc D deepening part 7): the
+/// quaternion twin of se_anim_key_e - identical semantics plus the `ease`
+/// mode stored on the inserted qkey (the eased slerp parameter shapes the
+/// segment STARTING at this key; quat_slerp itself is untouched). Same
+/// single added refusal: ease above SE_EASE_MAX (fail-closed). LINEAR stores
+/// .None (byte-neutral authoring, the scalar-lane precedent).
+pub fn se_anim_qkey_e(mut s: EditorSession, move node: str, move clip: str, t: f32, qx: f32, qy: f32, qz: f32, qw: f32, ease: u64) -> bool {
     if t < 0.0f32 || !se_anim_finite(t) { return false }
     if !se_anim_finite(qx) || !se_anim_finite(qy) || !se_anim_finite(qz) || !se_anim_finite(qw) { return false }
+    if ease > SE_EASE_MAX { return false }
     let hit = se_anim_find(s.doc, node.clone(), clip.clone())
     let have_hit = false
     if hit is .Some(_) { have_hit = true }
@@ -1609,17 +1734,18 @@ pub fn se_anim_qkey(mut s: EditorSession, move node: str, move clip: str, t: f32
     let n = qks.len()
     let out_keys = Vec.new<SiAnimQKey>()
     let inserted = false
+    let e_opt: Option<u64> = if ease == SE_EASE_LINEAR { .None } else { .Some(ease) }
     let i = 0u64
     while i < n {
         if !inserted && t <= qks[i].t {
-            out_keys.push(SiAnimQKey { t: t, x: qx, y: qy, z: qz, w: qw })
+            out_keys.push(SiAnimQKey { t: t, x: qx, y: qy, z: qz, w: qw, ease: e_opt })
             inserted = true
         }
         out_keys.push(qks[i].clone())
         i = i + 1u64
     }
     if !inserted {
-        out_keys.push(SiAnimQKey { t: t, x: qx, y: qy, z: qz, w: qw })
+        out_keys.push(SiAnimQKey { t: t, x: qx, y: qy, z: qz, w: qw, ease: e_opt })
     }
     s.doc.anims[ai].tracks[found_ti].qkeys = out_keys
     if !se_snap(mut s, pre.clone()) {
@@ -2021,11 +2147,14 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
         // Rotation arity (Arc D deepening part 6): the "rot" channel word
         // routes to the quaternion authoring op; the scalar surface never
         // accepts it (se_anim_key refuses - one track shape per lane).
+        // The ease payload (Arc D deepening part 7) rides through to the
+        // full _e forms; an absent trailing word parsed as SE_EASE_LINEAR,
+        // which stores .None - byte-identical authoring to the pre-ease path.
         if cmd.c == "rot" {
-            let ok = se_anim_qkey(mut s, cmd.a.clone(), cmd.b.clone(), cmd.num, cmd.py, cmd.pz, cmd.rz, cmd.rw)
+            let ok = se_anim_qkey_e(mut s, cmd.a.clone(), cmd.b.clone(), cmd.num, cmd.py, cmd.pz, cmd.rz, cmd.rw, cmd.ease)
             return if ok { SE_OK } else { SE_REFUSED }
         }
-        let ok = se_anim_key(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone(), cmd.num, cmd.py)
+        let ok = se_anim_key_e(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone(), cmd.num, cmd.py, cmd.ease)
         return if ok { SE_OK } else { SE_REFUSED }
     }
     if cmd.op == SE_OP_ANIM_CLEAR {
@@ -2168,6 +2297,15 @@ pub fn se_anim_time_at(a: SiAnim, t: f32) -> f32 {
 /// the LEFT segment (span==0 -> factor 0, the ap_value_at precedent). Empty
 /// keys return 0.0 defensively - validation refuses empty tracks before play
 /// starts, so the path is unreachable for live instances.
+///
+/// Per-key EASING (Arc D deepening part 7): the segment's LEFT key carries
+/// the ease mode; se_ease_f shapes the interior factor f BEFORE the lerp
+/// blend. LINEAR (the declared default, .None) returns f untouched, so the
+/// blend expression stays BIT-FOR-BIT the pre-ease one - every existing pin
+/// (exact key hits, clamps, duplicate-left segments, hand-computed midpoints)
+/// holds by construction. The end-clamp fast paths above are UNTOUCHED and
+/// keep returning stored values directly; se_ease_f's endpoint bypass keeps
+/// exact key hits inside the segment range identity too.
 pub fn se_anim_value_at(tr: SiAnimTrack, t: f32) -> f32 {
     let n = tr.keys.len()
     if n == 0u64 { return 0.0f32 }
@@ -2180,7 +2318,8 @@ pub fn se_anim_value_at(tr: SiAnimTrack, t: f32) -> f32 {
         if t >= ka.t && t <= kb.t {
             let span = kb.t - ka.t
             let f = if span > 0.0f32 { (t - ka.t) / span } else { 0.0f32 }
-            return ka.v + (kb.v - ka.v) * f
+            let f2 = se_ease_f(se_ease_mode_of(ka.ease), f)
+            return ka.v + (kb.v - ka.v) * f2
         }
         i = i + 1u64
     }
@@ -2206,6 +2345,14 @@ fn se_qkey_quat(k: SiAnimQKey) -> Quat {
 /// pass through quat_normalize, so the output is unit-norm even for hand-
 /// edited non-unit keys. Empty qkeys return identity defensively - validation
 /// refuses empty rotation tracks before play starts.
+///
+/// Per-key EASING (Arc D deepening part 7): the segment's LEFT qkey carries
+/// the ease mode; se_ease_f shapes the slerp parameter u BEFORE quat_slerp
+/// (the kernel itself is untouched - eased slerp composes naturally, and the
+/// unit-norm output guarantee rides through quat_normalize unchanged).
+/// LINEAR returns u untouched (bit-identical to the pre-ease path); the end
+/// clamps and the duplicate-left branch keep returning stored quaternions
+/// bit-exactly; se_ease_f's endpoint bypass keeps exact key hits identity.
 pub fn se_anim_qvalue_at(tr: SiAnimTrack, t: f32) -> Quat {
     let n = tr.qkeys.len()
     if n == 0u64 { return quat_identity() }
@@ -2219,7 +2366,8 @@ pub fn se_anim_qvalue_at(tr: SiAnimTrack, t: f32) -> Quat {
             let span = kb.t - ka.t
             if span <= 0.0f32 { return se_qkey_quat(ka) }
             let u = (t - ka.t) / span
-            return quat_normalize(quat_slerp(se_qkey_quat(ka), se_qkey_quat(kb), u))
+            let u2 = se_ease_f(se_ease_mode_of(ka.ease), u)
+            return quat_normalize(quat_slerp(se_qkey_quat(ka), se_qkey_quat(kb), u2))
         }
         i = i + 1u64
     }

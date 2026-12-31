@@ -1,4 +1,4 @@
-# compute-demo — Arc C GPU compute pipelines (consumer demo)
+# compute-demo — Arc C GPU compute pipelines + compute/render interop (consumer demo)
 
 Headless proof of the host lane's FIRST GPU-COMPUTE surface: an input f32
 buffer runs through the fixed per-element transform kernel (`out[i] = in[i]*2+1`)
@@ -6,6 +6,16 @@ via ONE compute dispatch and reads back through a dedicated `CopyDst|MapRead`
 staging buffer. This is the witnessed capability that opens the engine's
 GPU-compute era (particle systems / GPU skinning / image processing / reduction
 build on this path later).
+
+The INTEROP section (Arc C deepening part 2 — gap items 1+3) proves the compute
+output CONSUMED by the render lane end-to-end: the fixed kernel's results are
+bridged into a module-owned BGRA8Unorm modulation texture via
+`CopyBufferToTexture` (the P0 probe REJECTED direct storage textures on naga v29;
+the buffer→copy→texture bridge is the shipped architecture) and sampled by a
+dedicated full-screen view pipeline into the scene target — a pixel readback
+witnesses the compute output byte-for-byte with NO tolerance (the probe proved
+the UNORM round-trip exact). N bridge calls per frame = N dispatches (the later
+call wins via queue ordering — gap item 1 at entry level).
 
 Run the check: `sh scripts/compute-demo-check.sh` (mac/linux GPU legs; other
 OSes skip with exit 0 — standing gaps).
@@ -21,6 +31,19 @@ OSes skip with exit 0 — standing gaps).
 | `distinct changed=200` + `distinct oracle mismatches=0` | `in2[i]=3i+1 -> out3[i]=6i+3`: every element differs from run 1 AND matches its own closed form (the kernel computes, it does not copy) |
 | `invalid input refused` | undersized output / oversized input (> HD_COMPUTE_MAX_ELEMS) refuse closed at the local gates |
 | raw-artifact byte-identity | `/tmp/compute-demo-out.bin` (LE f32 bits) identical across two independent process runs |
+
+## Interop witnesses (all element-wise EXACT bytes; no tolerance needed)
+
+| witness | claim |
+|---------|-------|
+| `interop pre-lane refused` | the view render BEFORE any bridge call refuses closed (U2 form — it never samples undefined content) |
+| `interop oracle mismatches=0` + `interop probe i2-00/i2-3232/i2-6363 ... ok=true` | FULL-FRAME exact pixel oracle: the frame's BGRA bytes at (px,py) equal `out[ti]`'s LE f32 bits as (B,G,R) with A forced 255, `ti = ty*256+tx`, texel `(4px+2, 4py+2)` (the orientation convention the vertex stage's v-flip makes direct); probes 1029.0 / 66821.0 / 130557.0 |
+| `interop frame non-vacuous` | the center carries compute-view content, not the clear color |
+| `interop determinism diff=0` + interop-artifact byte-identity | double-run frame identity AND `/tmp/compute-demo-interop.bin` (16384 BGRA bytes) identical across two independent process runs |
+| `interop distinct changed=4096` + `interop distinct oracle mismatches=0` | `in2[i]=3i+1 -> out2[ti]=6*ti+3`: every pixel differs from the first frame AND matches its own closed form (the kernel computes, it does not copy) |
+| `interop multi-dispatch changed=4096` + `interop multi-dispatch oracle mismatches=0` | TWO bridge calls in ONE frame (in2 then in), ONE view render — the LATER dispatch wins via queue ordering (gap item 1 at entry level) |
+| `interop partial changed=65` + `interop partial unchanged=4031` + `interop partial oracle mismatches=0` | partial-update containment (the copy-geometry teeth): n=1540 = rows_full 6 + rem 4 — the TWO-BOX copy path with a PIXEL-VISIBLE remainder (probed ti=1538 at (0,1)); texels ≥ n keep their prior content |
+| `interop invalid input refused` | empty input / oversized input (> HD_COMPUTE_MAX_ELEMS) / clear_first outside {0,1} refuse closed at the local gates |
 
 ## Conventions exercised
 
@@ -57,5 +80,41 @@ Phase-0 probe findings + conventions table + failure contract). Summary:
   unless a compute entry is first called — consumers that never call it are
   byte-identical by construction.
 
+## Interop conventions (deepening part 2)
+
+Full record in `packages/niubee.host/render3d_common.h`, interop section (the
+Phase-0 probe verdicts + conventions table + failure contract). Summary:
+
+- **Bridge**: `nh3d_compute_to_texture` reuses the R126 compute lane VERBATIM
+  (ZERO new compute resources) and bridges the output storage buffer into the
+  module-owned modulation texture (BGRA8Unorm, 256×256 = NH3D_COMPUTE_MAX_ELEMS
+  pixels, `COPY_DST|TEXTURE_BINDING`) via `CopyBufferToTexture` — a PURE BYTE
+  COPY (the f32 LE bytes b0..b3 land at pixel i as B=b0, G=b1, R=b2, A=b3).
+  Copy geometry is EXACT (no stale-texel leakage): full rows as one box + the
+  remainder row as a second box; texels ≥ n are NEVER written. ONE submit per
+  call (fire-and-forget GPU→GPU; queue ordering makes the texture visible to
+  every LATER submit — no readback, no map/poll).
+- **Consumer**: `nh3d_compute_view_render` draws a full-screen triangle
+  (vertex_index-generated, NO vertex buffer) through a dedicated pipeline
+  (own two-binding layout: texture + nearest sampler) sampling the modulation
+  texture RAW with alpha forced to 1.0. The vertex stage flips v so screen
+  pixel (px,py) maps DIRECTLY row-major to texel/buffer index. No depth
+  attachment (the dsample-lane precedent); on clear_first=1 the light target
+  also clears to black (the fs_comp pure-passthrough precondition).
+- **Pre-lane refusal (U2 form)**: the view render BEFORE any bridge call
+  refuses closed (rc 1) before creating anything — it never samples undefined
+  content.
+- **Failure contract**: the modulation-texture + view-lane creation windows are
+  counter-gated (the R117 contract inherited verbatim); any Path-A error fails
+  the call closed (rc 1), the diagnostic is logged, the render lanes untouched;
+  the lane latches its first creation failure. The encode+finish window is
+  checked too (the copy-encoding error classes surface at Finish — the probe
+  matrix).
+- **Neutrality**: NEITHER entry creates anything unless first called; there is
+  NO knob and NO precedence interaction (the view render is a DEDICATED entry,
+  not a mesh-lane variant — the MRT > USER > PBR > cascade > PCF > binary chain
+  is UNTOUCHED). Consumers that never call them are byte-identical by
+  construction.
+
 The authoritative numeric validation lives in `scripts/host-depth-check.sh`
-section W; this demo carries the consumer-facing chain.
+sections W (compute) + X (interop); this demo carries the consumer-facing chain.
