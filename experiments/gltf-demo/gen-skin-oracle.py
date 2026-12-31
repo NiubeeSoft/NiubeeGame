@@ -754,7 +754,7 @@ def main():
     rt = []
     rt.append("// --------------------------------------------------------------------")
     rt.append("// GENERATED FILE - DO NOT EDIT BY HAND.")
-    rt.append("// Regenerate (repo root):  python3 experiments/gltf-demo/gen-skin-oracle.py")
+    rt.append("// Regenerate: gen-skin-oracle.py from the gltf-demo experiment package (run from repo root)")
     rt.append("//")
     rt.append("// Oracle constants for the glTF skin+animation tests in")
     rt.append("// runtime/gltf_import_tests.blood (Arc A deepening part 2). The arm")
