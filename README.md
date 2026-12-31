@@ -32,8 +32,8 @@ like orb conservation, finite state, shortest-path optimality and bit-identical 
   atlas texture sampling) *and* a wgpu-native GPU path (Direct3D12 / Metal) carrying the full
   effects lane: shadow maps with PCF soft shadows, cascades, multi-light slots, depth-fog
   post-processing, and opt-in PBR GGX — every stage oracle-verified against the CPU-lane
-  implementations. Bitmap text covers Latin/Latin-1 plus a CJK subset (top-1000-frequency
-  hanzi at 16×16 with mixed-script layout).
+  implementations. Bitmap text covers Latin/Latin-1 plus a CJK subset (top-2500-frequency
+  hanzi at 16×16 — ~99.1% token coverage — with mixed-script layout).
 - **Audio** — chip-style synthesis, mixing, WAV encoding, and a note sequencer.
 - **Content** — seeded procedural level generation, a Scene↔World asset pipeline (JSON),
   deterministic replay, and an xorshift64 RNG.
