@@ -4631,3 +4631,361 @@ test "scene-editor: additive play application - INSTANCE composition witnesses, 
     // by value into SePlay at begin).
     assert se_save_text(s) == before
 }
+
+// ------------------------------------------------- Curve view + ease edit ---
+// Arc D deepening part 10: the Bezier/ease-curve editing arc's oracle layer -
+// the animease grammar/op surface (exact-time targeting, persistence, refusals)
+// and the curve-view sampling layer (plotted values match the play samplers
+// ELEMENT-WISE at pinned columns; segment-ease attribution; range scaling).
+
+test "scene-editor: animease grammar parses with exact arity, gates channels/numbers/ease words, se_apply dispatches" {
+    // Scalar lane: 6 tokens exactly; the channel word validates against the
+    // position whitelist at parse; the mode word against the R127 whitelist.
+    let c0 = se_parse_command("animease Box ride px 0 step")
+    if c0.is_none() { assert false }
+    let cmd0 = c0 ?? se_cmd_new_probe()
+    assert cmd0.op == SE_OP_ANIM_KEY_EASE
+    assert cmd0.a == "Box" && cmd0.b == "ride" && cmd0.c == "px"
+    assert cmd0.num == 0.0f32 && cmd0.ease == SE_EASE_STEP
+    // Every whitelisted word maps 1:1 onto the schema enum.
+    let words = Vec.new<str>()
+    words.push("linear".clone()); words.push("step".clone())
+    words.push("easein".clone()); words.push("easeout".clone()); words.push("easeinout".clone())
+    let modes = Vec.new<u64>()
+    modes.push(SE_EASE_LINEAR); modes.push(SE_EASE_STEP)
+    modes.push(SE_EASE_IN); modes.push(SE_EASE_OUT); modes.push(SE_EASE_IN_OUT)
+    let wi = 0u64
+    while wi < words.len() {
+        // animease carries NO value token (unlike animkey): <node> <clip>
+        // <chan> <t> <mode> - six tokens exactly.
+        let line = "animease Box ride pz 0.5 "
+        line.push(words[wi].clone())
+        let c = se_parse_command(line)
+        if c.is_none() { assert false }
+        let cmd = c ?? se_cmd_new_probe()
+        assert cmd.op == SE_OP_ANIM_KEY_EASE
+        assert cmd.ease == modes[wi]
+        assert cmd.c == "pz" && cmd.num == 0.5f32
+        wi = wi + 1u64
+    }
+    // Rotation lane: SAME 6-token arity ("rot" occupies the channel slot - the
+    // R126 lane-routing precedent without animkey's component-count split).
+    let r0 = se_parse_command("animease Door spin rot 0.25 easeout")
+    if r0.is_none() { assert false }
+    let rcmd0 = r0 ?? se_cmd_new_probe()
+    assert rcmd0.op == SE_OP_ANIM_KEY_EASE && rcmd0.c == "rot"
+    assert rcmd0.ease == SE_EASE_OUT && rcmd0.num == 0.25f32
+    // FAIL-CLOSED forms: wrong arities around the command, non-whitelisted
+    // channel words (component channels included), unknown/cased mode words,
+    // garbage and exponent-form numbers (the strict gate).
+    assert se_parse_command("animease").is_none()
+    assert se_parse_command("animease Box ride px 0").is_none()
+    assert se_parse_command("animease Box ride px 0 step extra").is_none()
+    assert se_parse_command("animease Box ride bogus 0 step").is_none()
+    assert se_parse_command("animease Box ride qx 0 step").is_none()
+    assert se_parse_command("animease Box ride px 0 bogus").is_none()
+    assert se_parse_command("animease Box ride px 0 EASEIN").is_none()
+    assert se_parse_command("animease Box ride px abc step").is_none()
+    assert se_parse_command("animease Box ride px 1e5 step").is_none()
+    assert se_parse_command("animease Door spin rot 0").is_none()
+    assert se_parse_command("animease Door spin rot 0 easeout extra").is_none()
+    // Dispatch through se_apply: accepted on a seeded session (rc=SE_OK),
+    // refused fail-closed on an unknown node (rc=SE_REFUSED).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    let ok_cmd = se_parse_command("animease Box ride px 0 step") ?? se_cmd_new_probe()
+    assert se_apply(mut s, ok_cmd) == SE_OK
+    let bad_cmd = se_parse_command("animease Ghost ride px 0 step") ?? se_cmd_new_probe()
+    assert se_apply(mut s, bad_cmd) == SE_REFUSED
+}
+
+test "scene-editor: animease op semantics - exact-time targeting, byte-neutral linear, refusals doc-untouched, undo/redo byte-exact" {
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    // Three keys: t=0 (v=0), t=0.5 (v=1), t=1 (v=2) - all LINEAR (.None).
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, 1.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    // EXACT-TIME targeting: the middle key takes STEP; the ends keep .None.
+    assert se_anim_key_ease(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, SE_EASE_STEP)
+    let km = s.doc.anims[0].tracks[0].keys[1]
+    assert (km.ease ?? 99u64) == SE_EASE_STEP
+    // The edit reshapes the OUTGOING segment: sampling at 0.75 (segment
+    // [0.5, 1], f=0.5, STEP holds left) returns the LEFT key's value.
+    let trm = s.doc.anims[0].tracks[0]
+    assert se_anim_value_at(trm, 0.75f32) == 1.0f32
+    // LINEAR stores .None (byte-neutral authoring): setting the middle key back
+    // to LINEAR removes the field - the saved text gains NO 'ease":' occurrence.
+    assert se_anim_key_ease(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, SE_EASE_LINEAR)
+    let text_lin = se_save_text(s)
+    let ec = 0u64
+    let scan = 0u64
+    while scan + 6u64 <= text_lin.len() {
+        if text_lin[scan..scan + 6u64] == "ease\":" { ec = ec + 1u64 }
+        scan = scan + 1u64
+    }
+    assert ec == 0u64
+    // PERSISTENCE: an eased key rides the saved text ("ease":1 for STEP) and
+    // round-trips byte-exactly through open/save.
+    assert se_anim_key_ease(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, SE_EASE_STEP)
+    let text_e = se_save_text(s)
+    let ec2 = 0u64
+    let scan2 = 0u64
+    while scan2 + 6u64 <= text_e.len() {
+        if text_e[scan2..scan2 + 6u64] == "ease\":" { ec2 = ec2 + 1u64 }
+        scan2 = scan2 + 1u64
+    }
+    assert ec2 == 1u64
+    let reopened = se_open_text(text_e)
+    if reopened.is_none() { assert false }
+    let rs = reopened ?? se_new()
+    assert se_save_text(rs) == text_e
+    assert (rs.doc.anims[0].tracks[0].keys[1].ease ?? 99u64) == SE_EASE_STEP
+    // REFUSAL forms leave the document untouched (text equality): no key at
+    // the exact time (0.6 lives between keys), unknown clip, unknown channel,
+    // ease above SE_EASE_MAX.
+    let before = se_save_text(s)
+    assert !se_anim_key_ease(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.6f32, SE_EASE_STEP)
+    assert !se_anim_key_ease(mut s, "Box".clone(), "ghost".clone(), "px".clone(), 0.5f32, SE_EASE_STEP)
+    assert !se_anim_key_ease(mut s, "Box".clone(), "ride".clone(), "bogus".clone(), 0.5f32, SE_EASE_STEP)
+    assert !se_anim_key_ease(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, 5u64)
+    assert se_save_text(s) == before
+    // UNDO/REDO byte-exactness: undo restores the pre-edit document exactly;
+    // redo re-applies the edit.
+    let pre_edit = se_save_text(s)
+    // (the refusal sweep above recorded nothing; snapshot the CURRENT state by
+    // performing one more accepted edit and undoing it.)
+    assert se_anim_key_ease(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, SE_EASE_IN_OUT)
+    let post_edit = se_save_text(s)
+    assert post_edit != pre_edit
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre_edit
+    assert se_redo(mut s)
+    assert se_save_text(s) == post_edit
+    // ROTATION twin: the qkey lane targets qkeys' times with identical
+    // semantics (accepted edit persists; absent time refuses).
+    let s2 = se_new()
+    assert se_add(mut s2, "Door".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Door".clone(), "spin".clone(), 1.0f32, false)
+    assert se_anim_qkey(mut s2, "Door".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s2, "Door".clone(), "spin".clone(), 1.0f32, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32)
+    assert se_anim_qkey_ease(mut s2, "Door".clone(), "spin".clone(), 0.0f32, SE_EASE_IN_OUT)
+    assert (s2.doc.anims[0].tracks[0].qkeys[0].ease ?? 99u64) == SE_EASE_IN_OUT
+    let before2 = se_save_text(s2)
+    assert !se_anim_qkey_ease(mut s2, "Door".clone(), "spin".clone(), 0.5f32, SE_EASE_STEP)
+    assert se_save_text(s2) == before2
+    // The eased rotation track samples through the eased slerp: IN_OUT shapes
+    // u BEFORE slerp; at t=0.5 smoothstep(0.5) == 0.5 (dyadic), so the sample
+    // equals the DIRECT slerp at u=0.5 bit-for-bit (the eased-slerp composition
+    // rides the untouched kernel - the R127 discipline made visible).
+    let trq = s2.doc.anims[0].tracks[0]
+    let qm = se_anim_qvalue_at(trq, 0.5f32)
+    let qa = Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }
+    let qb = Quat { x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 }
+    let qdirect = quat_normalize(quat_slerp(qa, qb, se_ease_f(SE_EASE_IN_OUT, 0.5f32)))
+    assert qm.w == qdirect.w && qm.x == qdirect.x
+    assert se_ease_f(SE_EASE_IN_OUT, 0.5f32) == 0.5f32
+}
+
+test "scene-editor: curve sampling exactness - plotted values match se_anim_value_at element-wise, segment ease attribution, clamp regions, rot qw lane" {
+    // Seeded track: keys [(0, v=0, IN), (0.5, v=1, None), (1, v=2, None)] over
+    // duration 1 (non-loop). Segment 1 ([0, 0.5]) carries EASE_IN; segment 2
+    // ([0.5, 1]) is LINEAR.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key_e(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, SE_EASE_IN)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, 1.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    let d = s.doc.clone()
+    let tr = d.anims[0].tracks[0]
+    // ELEMENT-WISE EXACTNESS against the play samplers at pinned normalized
+    // times: the curve's v equals se_anim_value_at(tr, se_anim_time_at(a,
+    // u * dur)) AND se_anim_sample_at's raw-time sample - the drawn pixels
+    // cannot drift from what play renders (same kernels by construction).
+    let us = Vec.new<f32>()
+    us.push(0.0f32); us.push(0.125f32); us.push(0.25f32); us.push(0.5f32)
+    us.push(0.75f32); us.push(1.0f32)
+    let ui = 0u64
+    while ui < us.len() {
+        let u = us[ui]
+        let col_opt = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), u)
+        if col_opt.is_none() { assert false }
+        let col = col_opt ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+        let t_raw = u * 1.0f32
+        let direct = se_anim_value_at(tr, se_anim_time_at(d.anims[0], t_raw))
+        assert col.v == direct
+        let samp = se_anim_sample_at(d, "Box".clone(), "ride".clone(), "px".clone(), t_raw)
+        if samp.is_none() { assert false }
+        assert col.v == (samp ?? 0.0f32)
+        ui = ui + 1u64
+    }
+    // HAND-COMPUTED pins (segment 1 eased IN: v = 0 + 1 * f*f at f = u*2):
+    //   u=0.125 -> f=0.25 -> f'=0.0625 -> v=0.0625
+    //   u=0.25  -> f=0.5  -> f'=0.25   -> v=0.25
+    //   u=0.5   -> key hit -> v=1 (endpoint bypass, bit-exact)
+    // Segment 2 LINEAR: u=0.75 -> f=0.5 -> v=1.5; u=1 -> last key -> v=2.
+    let c1 = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), 0.125f32) ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert c1.v == 0.0625f32
+    let c2 = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), 0.25f32) ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert c2.v == 0.25f32
+    let c3 = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32) ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert c3.v == 1.0f32
+    let c4 = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), 0.75f32) ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert c4.v == 1.5f32
+    let c5 = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32) ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert c5.v == 2.0f32
+    // SEGMENT-EASE ATTRIBUTION (the owning-key paint-color rule): segment 1's
+    // interior carries EASE_IN (its left key's mode); segment 2's interior
+    // carries LINEAR (its left key's mode); the exact key hits take the key's
+    // OWN mode - the outgoing segment it starts (u=0 -> key0's EASE_IN;
+    // u=0.5 -> key1's LINEAR; u=1 -> key2's LINEAR) - which is exactly the
+    // key the 'm' cycle edits at that column (display/edit agreement).
+    assert c1.ease == SE_EASE_IN
+    assert c2.ease == SE_EASE_IN
+    assert c3.ease == SE_EASE_LINEAR
+    assert c4.ease == SE_EASE_LINEAR
+    assert c5.ease == SE_EASE_LINEAR
+    // CLAMP REGIONS: keys beyond the authored range adopt the boundary key's
+    // mode (the leading region takes the FIRST key's EASE_IN; the trailing
+    // region past the last key takes the LAST key's mode). Duration-1 clip:
+    // u clamps into [0, 1], so the leading/trailing branches fire only for
+    // out-of-range u (defensive clamp) - probe them directly.
+    let clo = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), -0.5f32) ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert clo.v == 0.0f32 && clo.ease == SE_EASE_IN
+    let chi = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), 1.5f32) ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert chi.v == 2.0f32 && chi.ease == SE_EASE_LINEAR
+    // MISSING forms: unknown clip, unknown channel, empty-key track -> None
+    // (the se_anim_sample_at missing-form discipline).
+    assert se_anim_curve_at(d, "Box".clone(), "ghost".clone(), "px".clone(), 0.5f32).is_none()
+    assert se_anim_curve_at(d, "Box".clone(), "ride".clone(), "py".clone(), 0.5f32).is_none()
+    // ROTATION LANE: qw readout of the sampled slerp (the documented
+    // representative component), matching se_anim_qvalue_at element-wise.
+    let s2 = se_new()
+    assert se_add(mut s2, "Door".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Door".clone(), "spin".clone(), 1.0f32, false)
+    assert se_anim_qkey_e(mut s2, "Door".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, SE_EASE_IN)
+    assert se_anim_qkey(mut s2, "Door".clone(), "spin".clone(), 1.0f32, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32)
+    let d2 = s2.doc.clone()
+    let trq = d2.anims[0].tracks[0]
+    let qc = se_anim_curve_at(d2, "Door".clone(), "spin".clone(), "rot".clone(), 0.5f32)
+    if qc.is_none() { assert false }
+    let qcol = qc ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    let qdirect = se_anim_qvalue_at(trq, 0.5f32)
+    assert qcol.v == qdirect.w
+    // Eased slerp: IN shapes u BEFORE slerp (u=0.5 -> f'=0.25), so the curve
+    // sample differs from the plain-linear midpoint (the easing is visible in
+    // the rot lane too) and matches the eased computation exactly.
+    let qlin_u = se_ease_f(SE_EASE_LINEAR, 0.5f32)
+    let ein_u = se_ease_f(SE_EASE_IN, 0.5f32)
+    assert ein_u == 0.25f32
+    let q_eased_direct = quat_normalize(quat_slerp(Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }, Quat { x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 }, ein_u))
+    assert qcol.v == q_eased_direct.w
+    assert qcol.ease == SE_EASE_IN
+    assert qlin_u != ein_u
+    // DETERMINISM: two independent calls sample identically element-wise.
+    let r1 = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), 0.375f32) ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    let r2 = se_anim_curve_at(d, "Box".clone(), "ride".clone(), "px".clone(), 0.375f32) ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert r1.v == r2.v && r1.ease == r2.ease
+}
+
+test "scene-editor: curve range scaling - hand-computed lo/hi, flat expansion, rot qw range, missing forms" {
+    // Scalar lane: [0, 2] over the key values (no padding - key extremes touch
+    // the plot edges exactly).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    let rg = se_anim_curve_range(s.doc, "Box".clone(), "ride".clone(), "px".clone())
+    if rg.is_none() { assert false }
+    let r = rg ?? SeCurveRange { lo: 0.0f32, hi: 0.0f32 }
+    assert r.lo == 0.0f32 && r.hi == 2.0f32
+    // Negative range: [-3, -1].
+    let s2 = se_new()
+    assert se_add(mut s2, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Box".clone(), "drop".clone(), 1.0f32, false)
+    assert se_anim_key(mut s2, "Box".clone(), "drop".clone(), "py".clone(), 0.0f32, -3.0f32)
+    assert se_anim_key(mut s2, "Box".clone(), "drop".clone(), "py".clone(), 1.0f32, -1.0f32)
+    let r2 = se_anim_curve_range(s2.doc, "Box".clone(), "drop".clone(), "py".clone()) ?? SeCurveRange { lo: 0.0f32, hi: 0.0f32 }
+    assert r2.lo == -3.0f32 && r2.hi == -1.0f32
+    // FLAT track: expands to [lo - 1, lo + 1] (the flat line paints at the
+    // plot's mid-height; the zero-span division never fires).
+    let s3 = se_new()
+    assert se_add(mut s3, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s3, "Box".clone(), "hold".clone(), 1.0f32, false)
+    assert se_anim_key(mut s3, "Box".clone(), "hold".clone(), "px".clone(), 0.0f32, 1.0f32)
+    assert se_anim_key(mut s3, "Box".clone(), "hold".clone(), "px".clone(), 1.0f32, 1.0f32)
+    let r3 = se_anim_curve_range(s3.doc, "Box".clone(), "hold".clone(), "px".clone()) ?? SeCurveRange { lo: 0.0f32, hi: 0.0f32 }
+    assert r3.lo == 0.0f32 && r3.hi == 2.0f32
+    // ROTATION lane: the range reads the qkeys' w components.
+    let s4 = se_new()
+    assert se_add(mut s4, "Door".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s4, "Door".clone(), "spin".clone(), 1.0f32, false)
+    assert se_anim_qkey(mut s4, "Door".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s4, "Door".clone(), "spin".clone(), 1.0f32, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32)
+    let r4 = se_anim_curve_range(s4.doc, "Door".clone(), "spin".clone(), "rot".clone()) ?? SeCurveRange { lo: 0.0f32, hi: 0.0f32 }
+    assert r4.lo == 0.70710678f32 && r4.hi == 1.0f32
+    // MISSING forms: unknown clip, unknown channel -> None.
+    assert se_anim_curve_range(s.doc, "Box".clone(), "ghost".clone(), "px".clone()).is_none()
+    assert se_anim_curve_range(s.doc, "Box".clone(), "ride".clone(), "py".clone()).is_none()
+}
+
+test "scene-editor: ease cycle helper - full vocabulary round trip, unknown fail-safe" {
+    // The keyboard cycle walks the whole vocabulary and returns home.
+    assert se_ease_next(SE_EASE_LINEAR) == SE_EASE_STEP
+    assert se_ease_next(SE_EASE_STEP) == SE_EASE_IN
+    assert se_ease_next(SE_EASE_IN) == SE_EASE_OUT
+    assert se_ease_next(SE_EASE_OUT) == SE_EASE_IN_OUT
+    assert se_ease_next(SE_EASE_IN_OUT) == SE_EASE_LINEAR
+    let m = SE_EASE_LINEAR
+    let i = 0u64
+    while i < SE_EASE_COUNT {
+        m = se_ease_next(m)
+        i = i + 1u64
+    }
+    assert m == SE_EASE_LINEAR
+    // Unknown modes RESET to LINEAR (hand-built tracks can carry garbage past
+    // the validation gates; the cycle never propagates it - pressing the key
+    // on a garbage mode lands on the vocabulary's head).
+    assert se_ease_next(5u64) == SE_EASE_LINEAR
+    assert se_ease_next(7u64) == SE_EASE_LINEAR
+    assert se_ease_next(99u64) == SE_EASE_LINEAR
+}
+
+test "scene-editor: animease joins the play lock; curve helpers stay read-only and deterministic" {
+    // Play-lock membership (the uniformity precedent R125/R127/R128/R129):
+    // editing a segment's ease mid-play would mutate the frozen document.
+    assert se_op_play_locked(SE_OP_ANIM_KEY_EASE)
+    // View-only neighbors stay UNLOCKED (the split predicate's other half).
+    assert !se_op_play_locked(SE_OP_STATUS)
+    assert !se_op_play_locked(SE_OP_PLAY)
+    // READ-ONLY: curve sampling never mutates the session document - the save
+    // text is byte-identical before and after a full sweep of samples (the
+    // se_anim_sample_at neutrality discipline composed for the curve view).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, true)
+    assert se_anim_key_e(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32, SE_EASE_IN)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    let before = se_save_text(s)
+    let u = 0.0f32
+    let i = 0u64
+    while i <= 16u64 {
+        u = i.to_f32() / 16.0f32
+        let _c = se_anim_curve_at(s.doc, "Box".clone(), "ride".clone(), "px".clone(), u)
+        let _r = se_anim_curve_range(s.doc, "Box".clone(), "ride".clone(), "px".clone())
+        i = i + 1u64
+    }
+    assert se_save_text(s) == before
+    // LOOPING clips wrap at the right edge exactly as play does: u=1 samples
+    // t=duration which wraps to 0 (the first key's value) - the honest
+    // visualization of the wrap (documented convention).
+    let wrap = se_anim_curve_at(s.doc, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32) ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert wrap.v == 0.0f32
+    let just_before = se_anim_curve_at(s.doc, "Box".clone(), "ride".clone(), "px".clone(), 0.999f32) ?? SeCurveCol { v: 0.0f32, ease: 0u64 }
+    assert just_before.v > 1.0f32
+}

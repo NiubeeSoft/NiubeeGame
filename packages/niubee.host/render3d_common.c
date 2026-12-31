@@ -6987,3 +6987,810 @@ int nh3d_compute_particles_step_indirect(const Nh3dHost *h, float dt, float gx, 
     wgpuQueueSubmit(h->queue, 1, &cmd);
     return 0;
 }
+// ---- Arc C deepening part 5: GPU skinning consumer -------------------------------
+// See render3d_common.h's part-5 section for the FULL contract record (the
+// Phase-0 probe verdicts - the compute-written bone-matrix SUPPORT verdict +
+// capacity math, the four consumption-path verdicts + the choice rationale,
+// the intra-frame chaining verdict (single-encoder two-pass EXACT; unfenced
+// back-to-back submits STALE), the error matrix; conventions table; failure
+// contract; cap-bit decision; neutrality). The mechanism underpinning the
+// fail-closed creation is the R117/R125/R126/R127/R128/R129 dual-path surface
+// verbatim: the device error callback captures Path-A errors; every creation
+// window below is gated on the nh3d_error_gen() counter delta; handles from a
+// dirty window are released + NEVER used (using one aborts at submit via Path
+// B - re-proven in this arc's missing-VERTEX/INDEX-usage probes). The over-
+// limit DIRECT dispatch class is CAPTURABLE at Finish (unlike the R129
+// INDIRECT args class, which is SILENT), so the CPU count guards plus the
+// encode-window gate cover it.
+
+// The FIXED palette kernel (documented conventions): ONE thread per joint;
+// palette[j] = poses[j] * invbind[j] (WGSL column-major mat4 multiply - the
+// CPU mirror must use element(row r, col c) = m[4*c + r] and
+// (A*B)[r][c] = sum_k A[r][k]*B[k][c]). Guarded j >= params.njoints. The
+// dyadic-exact schedule (identity / 90-deg rotY / power-of-two translations)
+// keeps every product/sum exact, so the readback oracle is BIT-EXACT (no FMA
+// exposure reaches it - the P0 probe proved this on real Metal). Entry point
+// "cs_main" (the house conventional name; ONE module per kernel - the P0 probe
+// caught that a single module hosting two entry points over the SAME @group(0)
+// binding space with different types TRAPS at dispatch despite clean parse +
+// pipeline creation).
+static const char kSkinPaletteWgsl[] =
+    "struct SParams { njoints: u32, nverts: u32, pad0: u32, pad1: u32 };\n"
+    "@group(0) @binding(0) var<storage, read_write> poses: array<mat4x4<f32>>;\n"
+    "@group(0) @binding(1) var<storage, read_write> invbind: array<mat4x4<f32>>;\n"
+    "@group(0) @binding(2) var<storage, read_write> palette: array<mat4x4<f32>>;\n"
+    "@group(0) @binding(3) var<uniform> params: SParams;\n"
+    "@compute @workgroup_size(64)\n"
+    "fn cs_main(@builtin(global_invocation_id) gid: vec3u) {\n"
+    "    let j = gid.x;\n"
+    "    if (j >= params.njoints) { return; }\n"
+    "    palette[j] = poses[j] * invbind[j];\n"
+    "}\n";
+
+// The FIXED vertex-skin kernel (documented conventions): ONE thread per vertex;
+// p' = sum_k w_k * (palette[b_k] * vec4(p,1)).xyz over k in [0,4) (attrs stride
+// 8 f32: w0..w3 then b0..b3 as f32); a contribution is SKIPPED when w == 0.0 OR
+// b >= njoints (structural hygiene - the setup-time idx < nv validation is the
+// load-bearing CPU guard for the INDEX stream; the caller supplies valid bone
+// indices for correct skinning). Normals follow the linear part WITHOUT
+// renormalization (documented deviation from the CPU mesh_transform lane - sqrt
+// has no exact oracle; renormalization deferred as a gap item); uv passes
+// through. Guarded i >= params.nverts. DETERMINISTIC: one writer per element,
+// fixed loop order, NO atomics.
+static const char kSkinVertsWgsl[] =
+    "struct SParams { njoints: u32, nverts: u32, pad0: u32, pad1: u32 };\n"
+    "@group(0) @binding(0) var<storage, read_write> vin: array<f32>;\n"
+    "@group(0) @binding(1) var<storage, read_write> attrs: array<f32>;\n"
+    "@group(0) @binding(2) var<storage, read_write> pal: array<mat4x4<f32>>;\n"
+    "@group(0) @binding(3) var<storage, read_write> vout: array<f32>;\n"
+    "@group(0) @binding(4) var<uniform> params: SParams;\n"
+    "@compute @workgroup_size(64)\n"
+    "fn cs_main(@builtin(global_invocation_id) gid: vec3u) {\n"
+    "    let i = gid.x;\n"
+    "    if (i >= params.nverts) { return; }\n"
+    "    let vb = 8u * i;\n"
+    "    let p = vec3f(vin[vb], vin[vb + 1u], vin[vb + 2u]);\n"
+    "    let n = vec3f(vin[vb + 3u], vin[vb + 4u], vin[vb + 5u]);\n"
+    "    var acc = vec3f(0.0);\n"
+    "    var nacc = vec3f(0.0);\n"
+    "    for (var k = 0u; k < 4u; k = k + 1u) {\n"
+    "        let w = attrs[vb + k];\n"
+    "        let b = u32(attrs[vb + 4u + k]);\n"
+    "        if (w != 0.0 && b < params.njoints) {\n"
+    "            let m = pal[b];\n"
+    "            acc = acc + w * (m * vec4f(p, 1.0)).xyz;\n"
+    "            nacc = nacc + w * (m * vec4f(n, 0.0)).xyz;\n"
+    "        }\n"
+    "    }\n"
+    "    vout[vb] = acc.x;\n"
+    "    vout[vb + 1u] = acc.y;\n"
+    "    vout[vb + 2u] = acc.z;\n"
+    "    vout[vb + 3u] = nacc.x;\n"
+    "    vout[vb + 4u] = nacc.y;\n"
+    "    vout[vb + 5u] = nacc.z;\n"
+    "    vout[vb + 6u] = vin[vb + 6u];\n"
+    "    vout[vb + 7u] = vin[vb + 7u];\n"
+    "}\n";
+
+// The FIXED skinning render stage (documented conventions): vs_skin consumes
+// the mesh lane's stride-32 vertex layout (pos @location(0) vec3f @0, nrm
+// @location(1) vec3f @12, uv @location(2) vec2f @24 - the mesh_flatten output
+// format; the nrm/uv slots ride the stream but the witness fragment stage is
+// unshaded flat color - shading integration is a documented gap item) and maps
+// clip = vp * vec4(pos,1) (vp rides the uniform, column-major - the view_proj
+// convention). fs_skin passes the uniform's color through. Probe-verified
+// GREEN end-to-end (a deforming quad strip renders through the compute-written
+// vertex buffer; the deformation is pixel-visible across frames).
+static const char kSkinRenderWgsl[] =
+    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };\n"
+    "struct SkinU { vp: mat4x4<f32>, color: vec4f };\n"
+    "@group(0) @binding(0) var<uniform> su: SkinU;\n"
+    "@vertex fn vs_skin(@location(0) p: vec3f, @location(1) n: vec3f, @location(2) uv: vec2f) -> VOut {\n"
+    "    var o: VOut;\n"
+    "    o.pos = su.vp * vec4f(p, 1.0);\n"
+    "    o.uv = uv;\n"
+    "    return o;\n"
+    "}\n"
+    "@fragment fn fs_skin(i: VOut) -> @location(0) vec4f {\n"
+    "    return su.color;\n"
+    "}\n";
+
+// Skinning-lane module state (all DEFAULT to the byte-neutral values: nothing
+// compiled, no buffers - consumers that never call the part-5 entries are
+// byte-identical by construction; the lane has NO draw-path interaction until
+// the render entry, which is a DEDICATED pipeline over module-owned buffers).
+// TWO latches with DISJOINT failure domains (the R128/R129 precedent): the
+// compute lane (g_3d_skin_failed - modules/pipelines/buffers/bind groups) and
+// the render lane (g_3d_skinr_failed - module/pipeline/bind group/uniform).
+// g_3d_skin_nv/ninv/ni are the seeded counts (0 = not seeded - the U2 live-
+// check signal); g_3d_skin_nj is the last pose's joint count (0 = no pose yet
+// - the readback/render U2 live-check signal; a re-setup RESETS it). Single-
+// threaded-main assumption matches the module.
+static int g_3d_skin_ready = 0;         // compute-lane resources built (set LAST)
+static int g_3d_skin_failed = 0;        // latch: first compute-lane creation failed
+static int g_3d_skinr_ready = 0;        // render-lane resources built (set LAST)
+static int g_3d_skinr_failed = 0;       // latch: first render-lane creation failed
+static uint64_t g_3d_skin_nv = 0;       // seeded vertex count (0 = not seeded)
+static uint64_t g_3d_skin_ninv = 0;     // seeded inverse-bind count
+static uint64_t g_3d_skin_ni = 0;       // seeded index count
+static uint64_t g_3d_skin_nj = 0;       // last pose's joint count (0 = no pose)
+static WGPUComputePipeline g_3d_pipe_skinpal = NULL;
+static WGPUBindGroupLayout g_3d_skin_pal_bgl = NULL;
+static WGPUPipelineLayout g_3d_skin_pal_play = NULL;
+static WGPUBindGroup g_3d_skin_pal_bg = NULL;
+static WGPUComputePipeline g_3d_pipe_skinvert = NULL;
+static WGPUBindGroupLayout g_3d_skin_vert_bgl = NULL;
+static WGPUPipelineLayout g_3d_skin_vert_play = NULL;
+static WGPUBindGroup g_3d_skin_vert_bg = NULL;
+static WGPUBuffer g_3d_skin_poses = NULL;   // joint world matrices (cap joints)
+static WGPUBuffer g_3d_skin_invbind = NULL; // inverse-bind matrices (cap joints)
+static WGPUBuffer g_3d_skin_palette = NULL; // bone-matrix palette (cap joints)
+static WGPUBuffer g_3d_skin_vin = NULL;     // bind-pose vertex stream (cap verts)
+static WGPUBuffer g_3d_skin_attrs = NULL;   // skin attributes (cap verts)
+static WGPUBuffer g_3d_skin_vout = NULL;    // skinned vertices (Storage|VERTEX|CopySrc - THE consumption path)
+static WGPUBuffer g_3d_skin_ib = NULL;      // index stream (INDEX|CopyDst)
+static WGPUBuffer g_3d_skin_ub = NULL;      // SParams uniform (16B)
+static WGPUBuffer g_3d_skin_stag = NULL;    // readback staging (CopyDst|MapRead)
+static WGPURenderPipeline g_3d_pipe_skin = NULL;
+static WGPUBindGroupLayout g_3d_skinr_bgl = NULL;
+static WGPUPipelineLayout g_3d_skinr_play = NULL;
+static WGPUBindGroup g_3d_skinr_bg = NULL;
+static WGPUBuffer g_3d_skin_vpub = NULL;    // SkinU uniform (80B: vp@0, color@64)
+
+/// Arc C part 5: the gated lazy creation of the COMPUTE lane (INTERNAL).
+/// Creates the two shader modules (kSkinPaletteWgsl / kSkinVertsWgsl - ONE
+/// module per kernel, the P0 trap finding), the two bind group layouts (the
+/// R126 shapes: storage/storage/storage/uniform and storage x4/uniform), the
+/// two pipeline layouts, the two compute pipelines, the module-owned buffers
+/// (poses/invbind/palette at the joint cap; vin/attrs/vout at the vertex cap -
+/// vout ADDITIONALLY carries VERTEX (the consumption path) and COPY_SRC (the
+/// oracle readback); ib at the index cap; the 16B SParams uniform; the staging
+/// buffer), and the two stable bind groups. The shader-sensitive creations
+/// (modules / pipelines / bind groups) are EACH wrapped in the error-counter
+/// gate (the R117 contract: v29 may return NON-NULL handles even on failure; a
+/// dirty window releases the handle - probe-verified safe - and fails closed).
+/// The layout/buffer creations are CPU-side descriptor validation (fixed valid
+/// entries, probe-verified): a NULL return is a device-loss class failure,
+/// checked without a gate but still LATCHED (the R126 create-once policy).
+/// Every handle is created into a LOCAL and committed to the globals only on
+/// full success, so a failed ensure leaks nothing and leaves the globals NULL.
+/// g_3d_skin_ready is set LAST so a partial failure can never expose a half-
+/// built state on a later call. Idempotent; returns 0 on refusal/failure
+/// (caller fails closed - rc 1) or when the lane is latched-failed.
+/// PRECONDITION: h->device/h->queue non-NULL (the lane is INDEPENDENT of the
+/// render-lane resources - it needs no scene/atlas/depth dependency).
+static int nh3d_skin_ensure(const Nh3dHost *h) {
+    if (g_3d_skin_ready) return 1;
+    if (g_3d_skin_failed) return 0;   // latch: one diagnostic per failure
+    if (h->device == NULL || h->queue == NULL) return 0;
+    // GATED shader-module creation x2 (the naga parse windows).
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kSkinPaletteWgsl;
+    wsl.code.length = strlen(kSkinPaletteWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-skin-palette-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule modpal = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (modpal == NULL || nh3d_error_gen() != gen0) {
+        if (modpal != NULL) wgpuShaderModuleRelease(modpal);
+        g_3d_skin_failed = 1;   // LATCH (one diagnostic per failure)
+        return 0;
+    }
+    int gen0b = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl2 = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl2.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl2.code.data = kSkinVertsWgsl;
+    wsl2.code.length = strlen(kSkinVertsWgsl);
+    WGPUShaderModuleDescriptor smd2 = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd2.label = sv3("nh-3d-compute-skin-verts-shader");
+    smd2.nextInChain = (WGPUChainedStruct *)&wsl2;
+    WGPUShaderModule modvert = wgpuDeviceCreateShaderModule(h->device, &smd2);
+    if (modvert == NULL || nh3d_error_gen() != gen0b) {
+        if (modvert != NULL) wgpuShaderModuleRelease(modvert);
+        wgpuShaderModuleRelease(modpal);
+        g_3d_skin_failed = 1;   // LATCH
+        return 0;
+    }
+    // Bind group layouts: the palette lane = the R126 three-entry shape +
+    // uniform (storage/storage/storage/uniform); the skin lane = storage x4 +
+    // uniform. CPU-side descriptor validation (fixed valid entries, probe-
+    // verified GREEN): NULL = device-loss class, no gate, but LATCHED.
+    WGPUBindGroupLayoutEntry pe[4];
+    pe[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Compute,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Storage } };
+    pe[1] = pe[0]; pe[1].binding = 1;
+    pe[2] = pe[0]; pe[2].binding = 2;
+    pe[3] = (WGPUBindGroupLayoutEntry){ .binding = 3, .visibility = WGPUShaderStage_Compute,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    WGPUBindGroupLayoutDescriptor pbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    pbld.entries = pe;
+    pbld.entryCount = 4;
+    WGPUBindGroupLayout bglp = wgpuDeviceCreateBindGroupLayout(h->device, &pbld);
+    if (bglp == NULL) { wgpuShaderModuleRelease(modpal); wgpuShaderModuleRelease(modvert); g_3d_skin_failed = 1; return 0; }
+    WGPUBindGroupLayoutEntry ve[5];
+    for (uint32_t i = 0; i < 4u; i++) { ve[i] = pe[0]; ve[i].binding = i; }
+    ve[4] = pe[3]; ve[4].binding = 4;
+    WGPUBindGroupLayoutDescriptor vbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    vbld.entries = ve;
+    vbld.entryCount = 5;
+    WGPUBindGroupLayout bglv = wgpuDeviceCreateBindGroupLayout(h->device, &vbld);
+    if (bglv == NULL) { wgpuShaderModuleRelease(modpal); wgpuShaderModuleRelease(modvert); wgpuBindGroupLayoutRelease(bglp); g_3d_skin_failed = 1; return 0; }
+    // Pipeline layouts (CPU-side descriptor validation; NULL = device-loss
+    // class, no gate, but LATCHED).
+    WGPUPipelineLayoutDescriptor plld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    plld.bindGroupLayoutCount = 1;
+    plld.bindGroupLayouts = &bglp;
+    WGPUPipelineLayout playp = wgpuDeviceCreatePipelineLayout(h->device, &plld);
+    if (playp == NULL) { wgpuShaderModuleRelease(modpal); wgpuShaderModuleRelease(modvert); wgpuBindGroupLayoutRelease(bglp); wgpuBindGroupLayoutRelease(bglv); g_3d_skin_failed = 1; return 0; }
+    plld.bindGroupLayouts = &bglv;
+    WGPUPipelineLayout playv = wgpuDeviceCreatePipelineLayout(h->device, &plld);
+    if (playv == NULL) { wgpuShaderModuleRelease(modpal); wgpuShaderModuleRelease(modvert); wgpuBindGroupLayoutRelease(bglp); wgpuBindGroupLayoutRelease(bglv); wgpuPipelineLayoutRelease(playp); g_3d_skin_failed = 1; return 0; }
+    // GATED compute-pipeline creation x2 (the validation windows; each module's
+    // cs_main - the house conventional entry name).
+    int gen1 = nh3d_error_gen();
+    WGPUComputePipelineDescriptor cmpd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    cmpd.label = sv3("nh-3d-pipeline-compute-skin-palette");
+    cmpd.layout = playp;
+    cmpd.compute.module = modpal;
+    cmpd.compute.entryPoint = sv3(NH3D_COMPUTE_ENTRY);
+    WGPUComputePipeline pipep = wgpuDeviceCreateComputePipeline(h->device, &cmpd);
+    if (pipep == NULL || nh3d_error_gen() != gen1) {
+        if (pipep != NULL) wgpuComputePipelineRelease(pipep);
+        wgpuShaderModuleRelease(modpal); wgpuShaderModuleRelease(modvert);
+        wgpuBindGroupLayoutRelease(bglp); wgpuBindGroupLayoutRelease(bglv);
+        wgpuPipelineLayoutRelease(playp); wgpuPipelineLayoutRelease(playv);
+        g_3d_skin_failed = 1;   // LATCH
+        return 0;
+    }
+    int gen1b = nh3d_error_gen();
+    cmpd.label = sv3("nh-3d-pipeline-compute-skin-verts");
+    cmpd.layout = playv;
+    cmpd.compute.module = modvert;
+    WGPUComputePipeline pipev = wgpuDeviceCreateComputePipeline(h->device, &cmpd);
+    if (pipev == NULL || nh3d_error_gen() != gen1b) {
+        if (pipev != NULL) wgpuComputePipelineRelease(pipev);
+        wgpuComputePipelineRelease(pipep);
+        wgpuShaderModuleRelease(modpal); wgpuShaderModuleRelease(modvert);
+        wgpuBindGroupLayoutRelease(bglp); wgpuBindGroupLayoutRelease(bglv);
+        wgpuPipelineLayoutRelease(playp); wgpuPipelineLayoutRelease(playv);
+        g_3d_skin_failed = 1;   // LATCH
+        return 0;
+    }
+    // Module-owned buffers (lazily created at the caps; the usage pairs probe-
+    // verified GREEN - INCLUDING the multi-usage vout shape Storage|VERTEX|
+    // COPY_SRC, the consumption path's load-bearing flag set). CPU-side
+    // descriptor validation (fixed valid entries): NULL = device-loss class,
+    // no gate, but LATCHED (create-once policy).
+    uint64_t jsz = (uint64_t)NH3D_SKIN_MAX_JOINTS * 16u * sizeof(float);   // 16KB at the cap
+    uint64_t vsz = (uint64_t)NH3D_COMPUTE_MAX_ELEMS * sizeof(float);       // 256KB at the cap
+    uint64_t isz = (uint64_t)NH3D_SKIN_MAX_IDX * sizeof(uint16_t);         // 32KB at the cap
+    uint64_t ssz = jsz + vsz;                                              // staging: [palette | verts]
+    WGPUBufferDescriptor jbd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    jbd.size = jsz;
+    jbd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+    WGPUBuffer bposes = wgpuDeviceCreateBuffer(h->device, &jbd);
+    WGPUBuffer binv = wgpuDeviceCreateBuffer(h->device, &jbd);
+    WGPUBufferDescriptor pbfd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    pbfd.size = jsz;
+    pbfd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+    WGPUBuffer bpal = wgpuDeviceCreateBuffer(h->device, &pbfd);
+    WGPUBufferDescriptor vbd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    vbd.size = vsz;
+    vbd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopyDst;
+    WGPUBuffer bvin = wgpuDeviceCreateBuffer(h->device, &vbd);
+    WGPUBuffer battrs = wgpuDeviceCreateBuffer(h->device, &vbd);
+    // THE consumption-path buffer: compute writes it (Storage), the render
+    // pipeline binds it as a VERTEX BUFFER, the oracle reads it back (CopySrc).
+    WGPUBufferDescriptor obd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    obd.size = vsz;
+    obd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_Vertex | WGPUBufferUsage_CopySrc;
+    WGPUBuffer bvout = wgpuDeviceCreateBuffer(h->device, &obd);
+    WGPUBufferDescriptor ibd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    ibd.size = isz;
+    ibd.usage = WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst;
+    WGPUBuffer bib = wgpuDeviceCreateBuffer(h->device, &ibd);
+    WGPUBufferDescriptor ubd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    ubd.size = 16;
+    ubd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    WGPUBuffer bub = wgpuDeviceCreateBuffer(h->device, &ubd);
+    WGPUBufferDescriptor sdd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    sdd.size = ssz;
+    sdd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    WGPUBuffer bstag = wgpuDeviceCreateBuffer(h->device, &sdd);
+    if (bposes == NULL || binv == NULL || bpal == NULL || bvin == NULL || battrs == NULL ||
+        bvout == NULL || bib == NULL || bub == NULL || bstag == NULL) {
+        if (bposes != NULL) wgpuBufferRelease(bposes);
+        if (binv != NULL) wgpuBufferRelease(binv);
+        if (bpal != NULL) wgpuBufferRelease(bpal);
+        if (bvin != NULL) wgpuBufferRelease(bvin);
+        if (battrs != NULL) wgpuBufferRelease(battrs);
+        if (bvout != NULL) wgpuBufferRelease(bvout);
+        if (bib != NULL) wgpuBufferRelease(bib);
+        if (bub != NULL) wgpuBufferRelease(bub);
+        if (bstag != NULL) wgpuBufferRelease(bstag);
+        wgpuComputePipelineRelease(pipep); wgpuComputePipelineRelease(pipev);
+        wgpuShaderModuleRelease(modpal); wgpuShaderModuleRelease(modvert);
+        wgpuBindGroupLayoutRelease(bglp); wgpuBindGroupLayoutRelease(bglv);
+        wgpuPipelineLayoutRelease(playp); wgpuPipelineLayoutRelease(playv);
+        g_3d_skin_failed = 1;   // LATCH
+        return 0;
+    }
+    // Stable bind groups (created ONCE at the cap size - the house stable-
+    // resource pattern; the per-pose counts go through the uniform, NOT a
+    // per-call bind group - the R126 count-passing decision). GATED:
+    // CreateBindGroup validates usage + fires the callback (a dirty window
+    // releases + latches).
+    WGPUBindGroupEntry pge[4];
+    pge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = bposes, .offset = 0, .size = jsz };
+    pge[1] = (WGPUBindGroupEntry){ .binding = 1, .buffer = binv, .offset = 0, .size = jsz };
+    pge[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = bpal, .offset = 0, .size = jsz };
+    pge[3] = (WGPUBindGroupEntry){ .binding = 3, .buffer = bub, .offset = 0, .size = 16 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = bglp;
+    bgd.entries = pge;
+    bgd.entryCount = 4;
+    int gen2 = nh3d_error_gen();
+    WGPUBindGroup bgp = wgpuDeviceCreateBindGroup(h->device, &bgd);
+    if (bgp == NULL || nh3d_error_gen() != gen2) {
+        if (bgp != NULL) wgpuBindGroupRelease(bgp);
+        goto skin_compute_fail;
+    }
+    WGPUBindGroupEntry vge[5];
+    vge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = bvin, .offset = 0, .size = vsz };
+    vge[1] = (WGPUBindGroupEntry){ .binding = 1, .buffer = battrs, .offset = 0, .size = vsz };
+    vge[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = bpal, .offset = 0, .size = jsz };
+    vge[3] = (WGPUBindGroupEntry){ .binding = 3, .buffer = bvout, .offset = 0, .size = vsz };
+    vge[4] = (WGPUBindGroupEntry){ .binding = 4, .buffer = bub, .offset = 0, .size = 16 };
+    bgd.layout = bglv;
+    bgd.entries = vge;
+    bgd.entryCount = 5;
+    int gen2b = nh3d_error_gen();
+    WGPUBindGroup bgv = wgpuDeviceCreateBindGroup(h->device, &bgd);
+    if (bgv == NULL || nh3d_error_gen() != gen2b) {
+        if (bgv != NULL) wgpuBindGroupRelease(bgv);
+        wgpuBindGroupRelease(bgp);
+        goto skin_compute_fail;
+    }
+    // Clean window: commit the locals to the globals (the pipelines hold their
+    // own module references - release our handles). g_3d_skin_ready is set LAST.
+    g_3d_skin_pal_bgl = bglp;
+    g_3d_skin_pal_play = playp;
+    g_3d_pipe_skinpal = pipep;
+    g_3d_skin_pal_bg = bgp;
+    g_3d_skin_vert_bgl = bglv;
+    g_3d_skin_vert_play = playv;
+    g_3d_pipe_skinvert = pipev;
+    g_3d_skin_vert_bg = bgv;
+    g_3d_skin_poses = bposes;
+    g_3d_skin_invbind = binv;
+    g_3d_skin_palette = bpal;
+    g_3d_skin_vin = bvin;
+    g_3d_skin_attrs = battrs;
+    g_3d_skin_vout = bvout;
+    g_3d_skin_ib = bib;
+    g_3d_skin_ub = bub;
+    g_3d_skin_stag = bstag;
+    wgpuShaderModuleRelease(modpal);
+    wgpuShaderModuleRelease(modvert);
+    g_3d_skin_ready = 1;
+    return 1;
+skin_compute_fail:
+    // Shared failure unwind (the bind-group windows above).
+    if (bposes != NULL) wgpuBufferRelease(bposes);
+    if (binv != NULL) wgpuBufferRelease(binv);
+    if (bpal != NULL) wgpuBufferRelease(bpal);
+    if (bvin != NULL) wgpuBufferRelease(bvin);
+    if (battrs != NULL) wgpuBufferRelease(battrs);
+    if (bvout != NULL) wgpuBufferRelease(bvout);
+    if (bib != NULL) wgpuBufferRelease(bib);
+    if (bub != NULL) wgpuBufferRelease(bub);
+    if (bstag != NULL) wgpuBufferRelease(bstag);
+    wgpuComputePipelineRelease(pipep); wgpuComputePipelineRelease(pipev);
+    wgpuShaderModuleRelease(modpal); wgpuShaderModuleRelease(modvert);
+    wgpuBindGroupLayoutRelease(bglp); wgpuBindGroupLayoutRelease(bglv);
+    wgpuPipelineLayoutRelease(playp); wgpuPipelineLayoutRelease(playv);
+    g_3d_skin_failed = 1;   // LATCH
+    return 0;
+}
+
+/// Arc C part 5: the gated lazy creation of the RENDER lane (INTERNAL).
+/// Creates the shader module (kSkinRenderWgsl), the one-entry bind group
+/// layout (uniform, Vertex+Fragment visible), the pipeline layout, the render
+/// pipeline (vs_skin/fs_skin; the stride-32 vertex state - pos Float32x3 @0
+/// loc0, nrm Float32x3 @12 loc1, uv Float32x2 @24 loc2, the mesh_flatten
+/// layout; ONE BGRA8Unorm target; TriangleList; cull None; NO depth-stencil -
+/// the documented no-depth-interaction convention), the 80B SkinU uniform,
+/// and the stable bind group. The shader-sensitive creations (module /
+/// pipeline / bind group) are EACH wrapped in the error-counter gate; the
+/// layout/uniform-buffer creations are CPU-side descriptor validation (fixed
+/// valid entries): a NULL return is a device-loss class failure, checked
+/// without a gate but still LATCHED (the render-lane latch - DISJOINT from
+/// the compute lane's). Every handle is created into a LOCAL and committed to
+/// the globals only on full success. g_3d_skinr_ready is set LAST. Idempotent;
+/// returns 0 on refusal/failure (caller fails closed) or when the lane is
+/// latched-failed. PRECONDITION: the compute lane LIVE (the caller pre-checks
+/// g_3d_skin_vin) and nh3d_ensure(h) succeeded. Called ONLY from
+/// nh3d_compute_skin_render - the default path never reaches it.
+static int nh3d_skinr_ensure(const Nh3dHost *h) {
+    if (g_3d_skinr_ready) return 1;
+    if (g_3d_skinr_failed) return 0;   // latch: one diagnostic per failure
+    if (g_3d_skin_vin == NULL) return 0;   // compute lane not live (caller pre-checks too)
+    if (h->scene_view == NULL) return 0;
+    // GATED shader-module creation (the naga parse window).
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kSkinRenderWgsl;
+    wsl.code.length = strlen(kSkinRenderWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-skin-render-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        g_3d_skinr_failed = 1;   // LATCH
+        return 0;
+    }
+    // Bind group layout: ONE uniform binding, Vertex+Fragment visible (the
+    // vp rides the vertex stage, the color the fragment stage). CPU-side
+    // descriptor validation (fixed valid entries, probe-verified GREEN):
+    // NULL = device-loss class, no gate, but LATCHED.
+    WGPUBindGroupLayoutEntry re = (WGPUBindGroupLayoutEntry){ .binding = 0,
+        .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    WGPUBindGroupLayoutDescriptor rbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    rbld.entries = &re;
+    rbld.entryCount = 1;
+    WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(h->device, &rbld);
+    if (bgl == NULL) { wgpuShaderModuleRelease(mod); g_3d_skinr_failed = 1; return 0; }
+    // Pipeline layout (CPU-side descriptor validation; NULL = device-loss
+    // class, no gate, but LATCHED).
+    WGPUPipelineLayoutDescriptor plld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    plld.bindGroupLayoutCount = 1;
+    plld.bindGroupLayouts = &bgl;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &plld);
+    if (play == NULL) { wgpuShaderModuleRelease(mod); wgpuBindGroupLayoutRelease(bgl); g_3d_skinr_failed = 1; return 0; }
+    // SkinU uniform buffer (80 bytes: vp mat4@0, color vec4@64; written per
+    // render call). CPU-side creation; NULL = device-loss class, no gate, but
+    // LATCHED.
+    WGPUBufferDescriptor ubd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    ubd.size = 80;
+    ubd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    WGPUBuffer bub = wgpuDeviceCreateBuffer(h->device, &ubd);
+    if (bub == NULL) { wgpuShaderModuleRelease(mod); wgpuBindGroupLayoutRelease(bgl); wgpuPipelineLayoutRelease(play); g_3d_skinr_failed = 1; return 0; }
+    // GATED render-pipeline creation (the validation window). Shape: vs_skin
+    // with ONE vertex buffer layout (stride 32, three attributes - the
+    // mesh_flatten layout), fs_skin, ONE BGRA8Unorm target, TriangleList, cull
+    // None (the witness strip may flip winding under rotation), NO depth-
+    // stencil state (the documented no-depth-interaction convention).
+    int gen1 = nh3d_error_gen();
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 32;
+    vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3;
+    vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod;
+    vstate.entryPoint = sv3("vs_skin");
+    vstate.bufferCount = 1;
+    vstate.buffers = &vbl;
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod;
+    fstate.entryPoint = sv3("fs_skin");
+    fstate.targetCount = 1;
+    fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-compute-skin-render");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuBufferRelease(bub);
+        wgpuShaderModuleRelease(mod); wgpuBindGroupLayoutRelease(bgl); wgpuPipelineLayoutRelease(play);
+        g_3d_skinr_failed = 1;   // LATCH
+        return 0;
+    }
+    // GATED bind-group creation (the usage-validation window - the R126/R127
+    // bad-usage finding: CreateBindGroup validates usage + fires the callback;
+    // a dirty window releases + latches).
+    WGPUBindGroupEntry rge = (WGPUBindGroupEntry){ .binding = 0, .buffer = bub, .offset = 0, .size = 80 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = bgl;
+    bgd.entries = &rge;
+    bgd.entryCount = 1;
+    int gen2 = nh3d_error_gen();
+    WGPUBindGroup bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
+    if (bg == NULL || nh3d_error_gen() != gen2) {
+        if (bg != NULL) wgpuBindGroupRelease(bg);
+        wgpuRenderPipelineRelease(pipe);
+        wgpuBufferRelease(bub);
+        wgpuShaderModuleRelease(mod); wgpuBindGroupLayoutRelease(bgl); wgpuPipelineLayoutRelease(play);
+        g_3d_skinr_failed = 1;   // LATCH
+        return 0;
+    }
+    // Clean window: commit the locals to the globals (the pipeline holds its
+    // own module reference - release our handle). g_3d_skinr_ready is set LAST.
+    g_3d_skinr_bgl = bgl;
+    g_3d_skinr_play = play;
+    g_3d_pipe_skin = pipe;
+    g_3d_skin_vpub = bub;
+    g_3d_skinr_bg = bg;
+    wgpuShaderModuleRelease(mod);
+    g_3d_skinr_ready = 1;
+    return 1;
+}
+
+int nh3d_compute_skin_setup(const Nh3dHost *h, const float *verts, uint64_t nv,
+                            const float *attrs, const float *invbind, uint64_t ninv,
+                            const uint16_t *idx, uint64_t ni) {
+    // Fail-closed argument validation BEFORE any state mutation or GPU work
+    // (house setter/draw convention): NULL host/device/queue, NULL
+    // verts/attrs/invbind/idx, nv == 0 or > NH3D_SKIN_MAX_VERTS, ninv == 0 or
+    // > NH3D_SKIN_MAX_JOINTS, ni == 0 or > NH3D_SKIN_MAX_IDX, or ANY index
+    // >= nv -> rc 1 with NO GPU work. The index validation is LOAD-BEARING: an
+    // out-of-range index is a SILENT GPU-side OOB read otherwise (the over-
+    // capacity class is silent GPU-side - the R128/R129 probe matrix).
+    // Documented rc form: 0 = success, 1 = refusal/failure. Writes the seed
+    // streams into the module-owned buffers (created LAZILY at the caps on the
+    // first call - counter-gated + latched) and records the counts; RESETS the
+    // pose state (g_3d_skin_nj = 0 - a fresh pose must precede any
+    // readback/render after a re-setup). NO dispatch and NO submit (the seed
+    // precedent: the queueWriteBuffer writes land before the next pose's
+    // dispatch via queue ordering). REQUIRES an initialized host (device +
+    // queue) ONLY - the lane is independent of the render resources.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (verts == NULL || attrs == NULL || invbind == NULL || idx == NULL) return 1;
+    if (nv == 0 || nv > (uint64_t)NH3D_SKIN_MAX_VERTS) return 1;
+    if (ninv == 0 || ninv > (uint64_t)NH3D_SKIN_MAX_JOINTS) return 1;
+    if (ni == 0 || ni > (uint64_t)NH3D_SKIN_MAX_IDX) return 1;
+    for (uint64_t i = 0; i < ni; i++) {
+        if ((uint64_t)idx[i] >= nv) return 1;   // OOB index refused closed
+    }
+    if (!nh3d_skin_ensure(h)) return 1;   // lane latched/failed -> fail closed
+    // Upload the seed streams (the in-place write - a re-setup overwrites the
+    // persisted state; queueWriteBuffer requires CopyDst, which all four
+    // buffers carry).
+    wgpuQueueWriteBuffer(h->queue, g_3d_skin_vin, 0, verts, (size_t)nv * NH3D_SKIN_ATTR_F32 * sizeof(float));
+    wgpuQueueWriteBuffer(h->queue, g_3d_skin_attrs, 0, attrs, (size_t)nv * NH3D_SKIN_ATTR_F32 * sizeof(float));
+    wgpuQueueWriteBuffer(h->queue, g_3d_skin_invbind, 0, invbind, (size_t)ninv * 16u * sizeof(float));
+    wgpuQueueWriteBuffer(h->queue, g_3d_skin_ib, 0, idx, (size_t)ni * sizeof(uint16_t));
+    g_3d_skin_nv = nv;
+    g_3d_skin_ninv = ninv;
+    g_3d_skin_ni = ni;
+    g_3d_skin_nj = 0;   // re-setup resets the pose state (U2 discipline)
+    return 0;
+}
+
+int nh3d_compute_skin_pose(const Nh3dHost *h, const float *poses, uint64_t njoints) {
+    // Fail-closed argument validation BEFORE any state mutation or GPU work:
+    // NULL host/device/queue/poses, the lane NOT LIVE (the pre-setup U2 form:
+    // called BEFORE any successful setup -> refuse, never pose undefined
+    // geometry), njoints == 0 or > NH3D_SKIN_MAX_JOINTS, njoints > the seeded
+    // ninv (a pose past the inverse-bind set would read unseeded palette
+    // slots), or a non-finite pose entry -> rc 1 with NO GPU work. Documented
+    // rc form: 0 = success, 1 = refusal/failure. Advances the skeleton ONE
+    // frame: uploads the joint world matrices + the SParams uniform (njoints,
+    // nverts) and runs BOTH kernels in ONE submit - the palette pass THEN the
+    // vertex-skin pass, as TWO compute passes in ONE command encoder (the
+    // probe's chaining verdict: the pass boundary synchronizes the palette
+    // write before the skin read; back-to-back unfenced submits are NOT safe
+    // for this dependency class - the stale-read finding). Fire-and-forget (no
+    // readback - consumers use the readback entry or the render entry). The
+    // over-limit DIRECT dispatch class is CAPTURABLE at Finish (the part-5
+    // matrix), so the encode-window gate covers it; the kernels' own count
+    // guards bound the workgroup-round-up tails. REQUIRES an initialized host
+    // (device + queue) ONLY.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (g_3d_skin_vin == NULL) return 1;   // lane not live (U2 precedent)
+    if (poses == NULL) return 1;
+    if (njoints == 0 || njoints > (uint64_t)NH3D_SKIN_MAX_JOINTS) return 1;
+    if (njoints > g_3d_skin_ninv) return 1;   // pose past the inverse-bind set
+    for (uint64_t i = 0; i < njoints * 16u; i++) {
+        if (!isfinite(poses[i])) return 1;
+    }
+    // Write the poses + the params uniform (the in-place update - the R126
+    // count-uniform pattern; SParams field offsets: njoints@0, nverts@4).
+    wgpuQueueWriteBuffer(h->queue, g_3d_skin_poses, 0, poses, (size_t)njoints * 16u * sizeof(float));
+    float ub[4];
+    ub[0] = 0.0f; ub[1] = 0.0f; ub[2] = 0.0f; ub[3] = 0.0f;
+    uint32_t nj32 = (uint32_t)njoints;
+    uint32_t nv32 = (uint32_t)g_3d_skin_nv;
+    memcpy(&ub[0], &nj32, sizeof(nj32));
+    memcpy(&ub[1], &nv32, sizeof(nv32));
+    wgpuQueueWriteBuffer(h->queue, g_3d_skin_ub, 0, ub, sizeof(ub));
+    // Encode (the probe-verified chaining shape): ONE command encoder carries
+    // TWO compute passes. Pass 1 (palette): dispatch ceil(njoints/64)
+    // workgroups in X (Y=Z=1). Pass 2 (skin): dispatch ceil(nv/64) workgroups.
+    // Each kernel guards its own count (gid.x >= params.njoints / nverts), so
+    // the round-up tails are inert.
+    int genE = nh3d_error_gen();
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) return 1;
+    WGPUComputePassDescriptor cpd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+    WGPUComputePassEncoder cp1 = wgpuCommandEncoderBeginComputePass(enc, &cpd);
+    if (cp1 == NULL) { wgpuCommandEncoderRelease(enc); return 1; }
+    wgpuComputePassEncoderSetPipeline(cp1, g_3d_pipe_skinpal);
+    wgpuComputePassEncoderSetBindGroup(cp1, 0, g_3d_skin_pal_bg, 0, NULL);
+    uint32_t wgp = (uint32_t)((njoints + (uint64_t)NH3D_COMPUTE_WORKGROUP - 1u) / (uint64_t)NH3D_COMPUTE_WORKGROUP);
+    wgpuComputePassEncoderDispatchWorkgroups(cp1, wgp, 1, 1);
+    wgpuComputePassEncoderEnd(cp1);
+    WGPUComputePassEncoder cp2 = wgpuCommandEncoderBeginComputePass(enc, &cpd);
+    if (cp2 == NULL) { wgpuCommandEncoderRelease(enc); return 1; }
+    wgpuComputePassEncoderSetPipeline(cp2, g_3d_pipe_skinvert);
+    wgpuComputePassEncoderSetBindGroup(cp2, 0, g_3d_skin_vert_bg, 0, NULL);
+    uint32_t wgv = (uint32_t)((g_3d_skin_nv + (uint64_t)NH3D_COMPUTE_WORKGROUP - 1u) / (uint64_t)NH3D_COMPUTE_WORKGROUP);
+    wgpuComputePassEncoderDispatchWorkgroups(cp2, wgv, 1, 1);
+    wgpuComputePassEncoderEnd(cp2);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    // ENCODE-WINDOW GATE (the R127 discipline: a dirty Finish releases the
+    // handle and NEVER submits it - the part-5 matrix shows the missing-
+    // VERTEX/INDEX-usage and over-limit-direct-dispatch classes all fire HERE
+    // with a NON-NULL cmd; submitting one aborts via Path B).
+    if (cmd == NULL || nh3d_error_gen() != genE) {
+        if (cmd != NULL) wgpuCommandBufferRelease(cmd);
+        return 1;
+    }
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    g_3d_skin_nj = njoints;
+    return 0;
+}
+
+int nh3d_compute_skin_readback(const Nh3dHost *h, float *out, uint64_t max_f32) {
+    // Fail-closed refusals BEFORE any GPU work (documented COUNT form: f32
+    // count written >0, or 0 = refusal/failure): NULL host/device/queue/out,
+    // max_f32 == 0, the lane NOT LIVE (the pre-setup U2 form), the PRE-POSE U2
+    // form (no successful pose yet - never hand back undefined state), max_f32
+    // < the total ([palette njoints*16 | skinned verts nv*8] f32), or a
+    // latched/failed creation. Hands back the last pose's outputs through the
+    // dedicated staging buffer (the R99 submit->map->poll->copy->unmap
+    // ordering; the staging is dedicated to this lane). Blocks until the
+    // copies complete (C-side device poll).
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 0;
+    if (out == NULL || max_f32 == 0) return 0;
+    if (g_3d_skin_vin == NULL) return 0;   // lane not live (U2 precedent)
+    if (g_3d_skin_nj == 0) return 0;       // pre-pose (U2 precedent)
+    uint64_t total = g_3d_skin_nj * 16u + g_3d_skin_nv * NH3D_SKIN_ATTR_F32;
+    if (max_f32 < total) return 0;
+    uint64_t pbytes = g_3d_skin_nj * 16u * sizeof(float);   // palette bytes
+    // Encode the two copies (palette -> stag[0], vout -> stag[pbytes]) in ONE
+    // encoder (the R128 readback's two-copy shape).
+    int genE = nh3d_error_gen();
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) return 0;
+    wgpuCommandEncoderCopyBufferToBuffer(enc, g_3d_skin_palette, 0, g_3d_skin_stag, 0, pbytes);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, g_3d_skin_vout, 0, g_3d_skin_stag, pbytes, (size_t)g_3d_skin_nv * NH3D_SKIN_ATTR_F32 * sizeof(float));
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    // ENCODE-WINDOW GATE (the R127 discipline).
+    if (cmd == NULL || nh3d_error_gen() != genE) {
+        if (cmd != NULL) wgpuCommandBufferRelease(cmd);
+        return 0;
+    }
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    // HOUSE ORDERING (the R99 abort-trap discipline, verbatim): MAP AFTER
+    // SUBMIT, then the blocking DevicePoll resolves BOTH the copies and the
+    // map (the AllowSpontaneous no-op callback fires spontaneously inside the
+    // poll), so GetMappedRange never sees an unmapped buffer (Path B).
+    WGPUBufferMapCallbackInfo mi = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mi.mode = WGPUCallbackMode_AllowSpontaneous;
+    mi.callback = nh3d_dmap_cb;
+    wgpuBufferMapAsync(g_3d_skin_stag, WGPUMapMode_Read, 0, total * sizeof(float), mi);
+    wgpuDevicePoll(h->device, WGPU_TRUE, NULL);
+    const float *mapped = (const float *)wgpuBufferGetMappedRange(g_3d_skin_stag, 0, total * sizeof(float));
+    if (mapped == NULL) { wgpuBufferUnmap(g_3d_skin_stag); return 0; }
+    memcpy(out, mapped, (size_t)total * sizeof(float));
+    wgpuBufferUnmap(g_3d_skin_stag);
+    return (int)total;
+}
+
+int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *color,
+                             int clear_first) {
+    // Fail-closed argument validation BEFORE any state mutation or GPU work:
+    // NULL host/device/queue/scene_view/vp/color, clear_first outside {0,1},
+    // the lane NOT LIVE (the pre-setup U2 form), the PRE-POSE U2 form (no
+    // successful pose yet - never draws undefined skinned content), or a
+    // non-finite vp/color entry -> rc 1 with NO GPU work. Documented rc form:
+    // 0 = success, 1 = refusal/failure. Renders the skinned vertex stream
+    // through the DEDICATED skinning pipeline - the compute-written vout
+    // buffer (Storage|VERTEX|COPY_SRC) binds as a VERTEX BUFFER at the
+    // stride-32 mesh layout, indexed by DrawIndexed from the dedicated index
+    // buffer (the mesh-lane integration: zero readback, zero host-side
+    // blending per frame). THE clear_first convention is the R127-R129 view-
+    // render precedent (1 clears the scene attachment to the standing clear
+    // value AND the light target to black opaque for the fs_comp pure
+    // passthrough; 0 loads them). NO depth attachment (documented: the
+    // skinning lane draws without depth interaction - depth integration is a
+    // gap item). REQUIRES the standard draw-prerequisite class (nh3d_ensure).
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (h->scene_view == NULL) return 1;
+    if (vp == NULL || color == NULL) return 1;
+    if (clear_first != 0 && clear_first != 1) return 1;
+    if (g_3d_skin_vin == NULL) return 1;   // lane not live (U2 precedent)
+    if (g_3d_skin_nj == 0) return 1;   // pre-pose (U2 precedent)
+    for (int i = 0; i < 16; i++) { if (!isfinite(vp[i])) return 1; }
+    for (int i = 0; i < 4; i++) { if (!isfinite(color[i])) return 1; }
+    if (!nh3d_ensure(h)) return 1;         // standard draw-prerequisite class
+    if (!nh3d_skinr_ensure(h)) return 1;   // render lane (gated+latched)
+    // Write the SkinU uniform (vp column-major 16 floats @0..63, color 4
+    // floats @64..79 - the WGSL struct offsets; the view_proj convention).
+    float vub[20];
+    for (int i = 0; i < 16; i++) vub[i] = vp[i];
+    for (int i = 0; i < 4; i++) vub[16 + i] = color[i];
+    wgpuQueueWriteBuffer(h->queue, g_3d_skin_vpub, 0, vub, sizeof(vub));
+    if (clear_first) {
+        // Clear the LIGHT target to black opaque (the R127-R129 view-render
+        // precedent verbatim): fs_comp composites light onto scene, so a
+        // 3D-only flow must start from a BLACK light target (stale content
+        // would tint the view) and pair it with gi_amb=1 for a pure
+        // passthrough - the exact-byte oracle precondition.
+        WGPUCommandEncoderDescriptor ced0 = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+        WGPUCommandEncoder enc0 = wgpuDeviceCreateCommandEncoder(h->device, &ced0);
+        if (enc0 == NULL) return 1;
+        WGPURenderPassColorAttachment cad0 = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        cad0.view = h->light_view;
+        cad0.loadOp = WGPULoadOp_Clear;
+        cad0.storeOp = WGPUStoreOp_Store;
+        cad0.clearValue = (WGPUColor){ 0.0f, 0.0f, 0.0f, 1.0f };
+        WGPURenderPassDescriptor rpd0 = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd0.colorAttachmentCount = 1;
+        rpd0.colorAttachments = &cad0;
+        WGPURenderPassEncoder rp0 = wgpuCommandEncoderBeginRenderPass(enc0, &rpd0);
+        wgpuRenderPassEncoderEnd(rp0);
+        WGPUCommandBufferDescriptor cbd0 = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd0 = wgpuCommandEncoderFinish(enc0, &cbd0);
+        if (cmd0 == NULL) { wgpuCommandEncoderRelease(enc0); return 1; }
+        wgpuQueueSubmit(h->queue, 1, &cmd0);
+    }
+    // Encode (the probe-verified pass shape): the scene target attachment
+    // ONLY (clear/load per clear_first, the standing clear value); NO depth
+    // attachment (the documented no-depth-interaction convention); the skinned
+    // strip draws through the compute-written vertex buffer + the dedicated
+    // index buffer.
+    int genE = nh3d_error_gen();
+    WGPULoadOp lop = clear_first ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) return 1;
+    WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad.view = h->scene_view;
+    cad.loadOp = lop;
+    cad.storeOp = WGPUStoreOp_Store;
+    cad.clearValue = (WGPUColor){ 0.012f, 0.012f, 0.024f, 1.0f };
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &cad;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    if (rp == NULL) { wgpuCommandEncoderRelease(enc); return 1; }
+    wgpuRenderPassEncoderSetPipeline(rp, g_3d_pipe_skin);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_skinr_bg, 0, NULL);
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_skin_vout, 0, (size_t)g_3d_skin_nv * 32u);
+    wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_skin_ib, WGPUIndexFormat_Uint16, 0, (size_t)g_3d_skin_ni * sizeof(uint16_t));
+    wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)g_3d_skin_ni, 1, 0, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    // ENCODE-WINDOW GATE (the R127 discipline: a dirty Finish releases the
+    // handle and NEVER submits it - the part-5 matrix shows the missing-
+    // VERTEX/INDEX-usage classes fire HERE with a NON-NULL cmd).
+    if (cmd == NULL || nh3d_error_gen() != genE) {
+        if (cmd != NULL) wgpuCommandBufferRelease(cmd);
+        return 1;
+    }
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}

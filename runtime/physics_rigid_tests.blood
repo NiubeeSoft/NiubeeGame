@@ -1840,12 +1840,20 @@ test "rigid: warm-started towers settle tighter than the cold baseline with earl
     assert w3.cache.len() == 0u64
 }
 
-test "rigid: contact churn drops vanished records and re-collides cold, deterministically" {
-    // e=0.8 box bounce: the cache must track the contact lifecycle exactly -
-    // records present while contacting, DROPPED when the contact vanishes
-    // (airborne), re-created cold on re-collision. MEASURED: 8 full
-    // contact/airborne cycles within 200 ticks; reclen == last_contacts
-    // throughout every contact phase (the box is awake while contacting).
+test "rigid: contact churn retains records through the bounce gap and re-delivers the carry, deterministically" {
+    // DOCUMENTED FLIP (R127/R128 precedent): the pre-B14 pin asserted the
+    // cache EMPTY whenever the contact vanished (records died with the one-
+    // step contact list; re-collision re-created cold). B14's persistent
+    // records invert that by design: Probe 1 measured the bounce scene's
+    // drops as 100% separation-class and 100% FEATURE-RECOVERABLE at re-
+    // contact (the box lands on the same penetrating vertices), with gaps
+    // spanning 5-45 steps - all inside RIGID_CACHE_IDLE_MAX = 48, so NO
+    // record evicts within this scene and every flight retains its record.
+    // The eviction path (idle > K drops the record) is pinned by the
+    // dedicated launch-scene witness below; this test pins the RETENTION
+    // path: records survive the gap, the carry is AVAILABLE at re-contact
+    // (pre-cache pn > 0), the match resets idle, and the twins stay bit-
+    // identical through the whole churn.
     let w = rigid_world_new()
     rigid_set_ground(mut w, 0.0f32)
     w.static_restitution = 0.8f32
@@ -1854,26 +1862,70 @@ test "rigid: contact churn drops vanished records and re-collides cold, determin
     let g = v3(0.0f32, -20.0f32, 0.0f32)
     let saw_airborne = false
     let saw_contact_after_air = false
+    let saw_retained_flight = false
+    let saw_warm_recontact = false
     let was_air = false
+    let saw_first_contact = false
     let t = 0u64
     while t < 200u64 {
+        // Pre-step cache observation: does the ground pair's record hold a
+        // carry RIGHT NOW (what the next step's seed would deliver)?
+        let pre_has_carry = false
+        let pci = 0u64
+        while pci < w.cache.len() {
+            let rec = w.cache[pci]
+            if (rec.fid == 254u64) && (rec.kind == 4u64) {
+                let pi = 0u64
+                while pi < 4u64 {
+                    if rec.pn[pi] > 0.0f32 { pre_has_carry = true }
+                    pi = pi + 1u64
+                }
+            }
+            pci = pci + 1u64
+        }
         rigid_step(mut w, dt, g)
         if w.last_contacts == 0u64 {
-            // Airborne: every record must be gone (churn drop).
-            assert w.cache.len() == 0u64
+            // Airborne: once a record EXISTS, it RETAINS through the gap (B14
+            // hysteresis - the pre-B14 pin demanded emptiness here; see the
+            // flip note). The initial drop (before first contact) has no
+            // record yet - nothing to retain - so the retention assertions
+            // gate on saw_first_contact.
+            if saw_first_contact {
+                assert w.cache.len() >= 1u64
+                assert w.cache[0].idle >= 1u64
+                saw_retained_flight = true
+            }
             was_air = true
             saw_airborne = true
         } else {
-            if was_air { saw_contact_after_air = true }
-            // Contacting + awake: one record per contact (kind-4 only here).
-            assert w.cache.len() == w.last_contacts
+            saw_first_contact = true
+            if was_air {
+                saw_contact_after_air = true
+                // RE-CONTACT within the hysteresis window: the retained carry
+                // was available at the moment of re-contact (vs the pre-B14
+                // empty cache - the bounce-cycle warmth witness).
+                if pre_has_carry { saw_warm_recontact = true }
+            }
+            // Contacting + awake: every contact has a record; idle records
+            // from vanished pairs may coexist (>= - the pre-B14 == held only
+            // because records died with contacts; this scene's single pair
+            // keeps the count exact, the bound is the honest invariant).
+            assert w.cache.len() >= w.last_contacts
             assert rbt_cache_has_no_sleeper(w)
+            // The matched record is live again: idle reset.
+            let ri = 0u64
+            while ri < w.cache.len() {
+                if w.cache[ri].fid == 254u64 { assert w.cache[ri].idle == 0u64 }
+                ri = ri + 1u64
+            }
         }
         t = t + 1u64
     }
-    // Non-vacuity: both phases actually occurred.
+    // Non-vacuity: all three phases actually occurred.
     assert saw_airborne
     assert saw_contact_after_air
+    assert saw_retained_flight
+    assert saw_warm_recontact
     // Determinism through the churn: two INDEPENDENTLY constructed twins
     // stepped in lockstep stay bit-identical EVERY step (rigid_states_equal
     // now compares the cache lanes too).
@@ -1892,6 +1944,91 @@ test "rigid: contact churn drops vanished records and re-collides cold, determin
         assert rigid_states_equal(w3, w4)
         t2 = t2 + 1u64
     }
+}
+
+test "rigid: persistent records evict after the hysteresis window and re-collide cold, deterministically" {
+    // The eviction path's teeth (the retention path is pinned by the bounce
+    // witness above): a box launched upward at 12 m/s flies ~72 steps
+    // (>> RIGID_CACHE_IDLE_MAX = 48; below the CCD substep gate - every step
+    // single-substep, asserted), so its ground record idles out and evicts
+    // at EXACTLY idle > K, with the boundary semantics pinned to the store:
+    // idle == K retains, idle == K + 1 evicts. The landing then re-creates
+    // the record COLD with a fresh impact impulse (~m*v_landing = 12) - not
+    // the ~0.6 impact carry that evicted (no resurrection). Twins stay bit-
+    // identical through the whole launch/evict/re-collide cycle.
+    let wa = rigid_world_new()
+    rigid_set_ground(mut wa, 0.0f32)
+    wa.static_restitution = 0.0f32
+    wa.static_friction = 0.5f32
+    assert rigid_add_box(mut wa, 1u64, v3(0.0f32, 0.52f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let wb = rigid_world_new()
+    rigid_set_ground(mut wb, 0.0f32)
+    wb.static_restitution = 0.0f32
+    wb.static_friction = 0.5f32
+    assert rigid_add_box(mut wb, 1u64, v3(0.0f32, 0.52f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Phase 1 (lockstep): settle onto the ground until the record exists.
+    let t_impact = 0u64
+    let t = 0u64
+    while (t < 60u64) && (t_impact == 0u64) {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        assert wa.last_substeps == 1u64
+        if wa.cache.len() >= 1u64 { t_impact = t + 1u64 }
+        t = t + 1u64
+    }
+    assert t_impact > 0u64
+    assert wa.cache[0].pn[0] > 0.0f32
+    assert wa.cache[0].idle == 0u64
+    // Launch both twins (the drive lane is legal on dynamic bodies).
+    wa.bodies[0].lin_vel = v3(0.0f32, 12.0f32, 0.0f32)
+    wb.bodies[0].lin_vel = v3(0.0f32, 12.0f32, 0.0f32)
+    // Phase 2 + 3 (lockstep): flight -> boundary-exact eviction -> empty-cache
+    // flight -> cold re-creation at landing.
+    let k = 0u64
+    let saw_eviction = false
+    let saw_recold = false
+    let t2 = 0u64
+    while (t2 < 120u64) && !saw_recold {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        assert wa.last_substeps == 1u64
+        k = k + 1u64
+        if (!saw_eviction) && (k <= RIGID_CACHE_IDLE_MAX) {
+            assert wa.cache.len() == 1u64
+            assert wa.cache[0].idle == k
+        }
+        if (!saw_eviction) && (k > RIGID_CACHE_IDLE_MAX) {
+            assert wa.cache.len() == 0u64
+            saw_eviction = true
+        }
+        if saw_eviction {
+            if wa.last_contacts > 0u64 {
+                assert wa.cache.len() >= 1u64
+                assert wa.cache[0].idle == 0u64
+                // Fresh impact impulse (total ~m*v_landing = 12, distributed
+                // over the flat landing's manifold points - the SLOT SUM is
+                // the total), NOT the evicted ~0.6 carry - cold re-creation,
+                // not resurrection.
+                let pn_sum = 0.0f32
+                let psi = 0u64
+                while psi < 4u64 {
+                    pn_sum = pn_sum + wa.cache[0].pn[psi]
+                    psi = psi + 1u64
+                }
+                assert pn_sum > 5.0f32
+                saw_recold = true
+            } else {
+                assert wa.cache.len() == 0u64
+            }
+        }
+        t2 = t2 + 1u64
+    }
+    assert saw_eviction
+    assert saw_recold
 }
 
 test "rigid: sleep/wake cycles with cached contacts preserve the frozen invariant and determinism" {

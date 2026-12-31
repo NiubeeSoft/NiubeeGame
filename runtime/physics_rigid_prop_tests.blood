@@ -1017,7 +1017,7 @@ test "rigid prop: box settling scenarios engage sleep, freeze, and wake on impul
 // The cache is observable state, so the property lane pins its STRUCTURAL
 // invariants over seeded scenario space (uniqueness of the matching key, box-
 // only scope, non-negative normal accumulators, the sleeper-drop rule decoded
-// from fids, record-count bounds) alongside double-run determinism - the
+// from fids, the capacity bound) alongside double-run determinism - the
 // cache evolves from identical states identically, element-wise every step.
 // The settling lane re-proves containment + quiescence for SEEDED towers
 // (offsets induce manifold churn mid-settle - exactly the regime where a
@@ -1078,7 +1078,15 @@ fn rpt_warm_cache_run(seed: u64) -> bool {
         assert rigid_states_equal(wa, wb)
         // Structural cache invariants.
         assert rpt_cache_invariants(wa)
-        assert wa.cache.len() <= wa.last_contacts
+        // DOCUMENTED FLIP (B14): the pre-persistence pin bounded the cache by
+        // the step's contact count (records died with contacts). Persistent
+        // records outlive contacts by design (hysteresis window), so the
+        // honest count bound is the capacity contract; the load-bearing pins
+        // are the structural invariants above (unique keys, box-kind scope,
+        // non-negative normals, the sleeper rule decoded from fids - all of
+        // which the carry-forward phase preserves) plus element-wise
+        // determinism every step.
+        assert wa.cache.len() <= RIGID_MAX_CACHE
         if wa.last_contacts > 0u64 { saw_contact = true }
         t = t + 1u64
     }
@@ -1154,6 +1162,179 @@ test "rigid prop: warm-started seeded box towers settle contained and determinis
     assert rpt_warm_tower_run(74004u64)
     assert rpt_warm_tower_run(75005u64)
     assert rpt_warm_tower_run(76006u64)
+}
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B14 WITNESSES: PERSISTENT RECORD LIFECYCLE over
+// seeded scenario space. The B14 persistence layer (records outlive one
+// step's contact list via the idle/hysteresis counter) adds a lifecycle
+// dimension the pre-B14 structural lane did not have: every record's idle
+// counter must obey the carry-forward contract relative to the PREVIOUS
+// step's cache (matched -> reset 0; unmatched -> prev + 1 within the window;
+// new -> 0), the counter must never exceed RIGID_CACHE_IDLE_MAX (the
+// eviction boundary), and the retention path must actually FIRE (a record
+// re-matching after an idle gap - the bounce-cycle warmth mechanism) while
+// the churn path actually CHURNS (records dropping via eviction or the
+// sleeper invariant). Determinism stays paramount: twins bit-identical
+// EVERY step (rigid_states_equal now compares the idle lane too). Seeds are
+// run-unique per campaign convention.
+// ============================================================================
+
+/// Deep-copy a world's cache lanes (RbCacheRec is Copy; element-wise push).
+fn rpt_cache_snap(w: RigidWorld) -> Vec<RbCacheRec> {
+    let out = Vec.new<RbCacheRec>()
+    let i = 0u64
+    while i < w.cache.len() {
+        out.push(w.cache[i])
+        i = i + 1u64
+    }
+    return out
+}
+
+/// The idle-counter lifecycle contract, decoded test-side from (fid, kind)
+/// keys: every CURRENT record either (a) is new (no prior-step record with
+/// its key -> idle must be 0), (b) matched (prior record existed -> idle 0),
+/// or (c) carried forward unmatched (idle == prior.idle + 1). The window
+/// bound (idle <= RIGID_CACHE_IDLE_MAX) holds for every record.
+fn rpt_idle_lifecycle_ok(prev: Vec<RbCacheRec>, cur: Vec<RbCacheRec>) -> bool {
+    let i = 0u64
+    while i < cur.len() {
+        let rec = cur[i]
+        if rec.idle > RIGID_CACHE_IDLE_MAX { return false }
+        let j = 0u64
+        let prior_idle = 0u64
+        let found_prev = false
+        while j < prev.len() {
+            if (prev[j].fid == rec.fid) && (prev[j].kind == rec.kind) {
+                found_prev = true
+                prior_idle = prev[j].idle
+            }
+            j = j + 1u64
+        }
+        if !found_prev {
+            if rec.idle != 0u64 { return false }
+        } else {
+            if (rec.idle != 0u64) && (rec.idle != prior_idle + 1u64) { return false }
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Seeded bounce-scene BUILDER: e=0.8 box, seeded drop height / x-offset /
+/// yaw - the bounce cycles GUARANTEE separation/re-contact gaps (the idle-
+// record regime) and the eventual dead landing engages the sleeper path.
+fn rpt_persist_bounce_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.8f32
+    w.static_friction = 0.0f32
+    let (y, r2) = rpt_range(r, 2.5f32, 3.5f32)
+    let (ox, r3) = rpt_range(r2, -0.3f32, 0.3f32)
+    let (yaw, _r4) = rpt_range(r3, -0.1f32, 0.1f32)
+    assert rigid_add_box(mut w, 1u64, v3(ox, y, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.8f32, 0.0f32, 1.0f32)
+    w.bodies[0].orient = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), yaw)
+    return w
+}
+
+fn rpt_persist_bounce_run(seed: u64) -> bool {
+    let wa = rpt_persist_bounce_build(seed)
+    let wb = rpt_persist_bounce_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let prev = rpt_cache_snap(wa)
+    let saw_idle = false
+    let saw_rematch_after_gap = false
+    let saw_shrink = false
+    let saw_contact = false
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount (the idle lane rides the comparison).
+        assert rigid_states_equal(wa, wb)
+        // Structural invariants (unique keys, box-kind scope, pn >= 0, the
+        // sleeper rule - the carry-forward phase preserves all of them).
+        assert rpt_cache_invariants(wa)
+        assert wa.cache.len() <= RIGID_MAX_CACHE
+        // The idle-counter lifecycle contract, step over step.
+        assert rpt_idle_lifecycle_ok(prev, wa.cache)
+        // Retention-path non-vacuity: an idle record RE-MATCHING after its
+        // gap (the bounce-cycle warmth mechanism firing).
+        let ci = 0u64
+        while ci < wa.cache.len() {
+            if wa.cache[ci].idle > 0u64 { saw_idle = true }
+            let cj = 0u64
+            while cj < prev.len() {
+                if (prev[cj].fid == wa.cache[ci].fid) && (prev[cj].kind == wa.cache[ci].kind) {
+                    if (prev[cj].idle > 0u64) && (wa.cache[ci].idle == 0u64) { saw_rematch_after_gap = true }
+                }
+                cj = cj + 1u64
+            }
+            ci = ci + 1u64
+        }
+        // Churn-path non-vacuity: records dropping (eviction or the sleeper
+        // invariant at the dead landing).
+        if wa.cache.len() < prev.len() { saw_shrink = true }
+        if wa.last_contacts > 0u64 { saw_contact = true }
+        prev = rpt_cache_snap(wa)
+        t = t + 1u64
+    }
+    // Non-vacuity: the scene actually exercised the lifecycle.
+    assert saw_contact
+    assert saw_idle
+    assert saw_rematch_after_gap
+    assert saw_shrink
+    return true
+}
+
+fn rpt_persist_tower_run(seed: u64) -> bool {
+    let wa = rpt_warm_tower_build(seed)
+    let wb = rpt_warm_tower_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let prev = rpt_cache_snap(wa)
+    let settled = 0u64
+    let saw_empty_after_contact = false
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        assert rpt_cache_invariants(wa)
+        assert wa.cache.len() <= RIGID_MAX_CACHE
+        assert rpt_idle_lifecycle_ok(prev, wa.cache)
+        // The sleeper path's non-vacuity: after contacts happened, the full
+        // sleep empties the cache (the preserve-drop policy at work).
+        if (wa.last_contacts > 0u64) && (wa.cache.len() == 0u64) { saw_empty_after_contact = true }
+        if settled == 0u64 {
+            let all_s = true
+            let j = 0u64
+            while j < wa.bodies.len() {
+                if !wa.bodies[j].sleeping { all_s = false }
+                j = j + 1u64
+            }
+            if all_s { settled = t + 1u64 }
+        }
+        prev = rpt_cache_snap(wa)
+        t = t + 1u64
+    }
+    assert settled > 0u64
+    assert saw_empty_after_contact
+    return true
+}
+
+test "rigid prop: persistent record lifecycle - idle contract, retention, churn, determinism over seeded bounces" {
+    assert rpt_persist_bounce_run(78001u64)
+    assert rpt_persist_bounce_run(78002u64)
+    assert rpt_persist_bounce_run(78003u64)
+}
+
+test "rigid prop: persistent record lifecycle holds through seeded tower settling (sleeper path)" {
+    assert rpt_persist_tower_run(78004u64)
+    assert rpt_persist_tower_run(78005u64)
+    assert rpt_persist_tower_run(78006u64)
 }
 
 // ============================================================================
@@ -2027,9 +2208,12 @@ fn rpt_removal_run(seed: u64) -> bool {
                 assert rigid_remove_body(mut w, bid)
                 assert rigid_remove_body(mut wb, bid)
                 removals_done = removals_done + 1u64
-                // IMMEDIATE post-removal cache check (BEFORE the step): the
-                // cache store rebuilds from scratch every step, so stale keys
-                // self-heal within one step - checking here catches the
+                // IMMEDIATE post-removal cache check (BEFORE the step): B9's
+                // purge/remap walks the WHOLE cache - including B14's carried
+                // idle records - so no stale key survives the removal call
+                // itself (pre-B14 the store's from-scratch rebuild also
+                // self-healed within one step; with persistent records the
+                // purge IS the mechanism). Checking here catches the
                 // detectable stale pattern (a removed LAST index leaves
                 // ai >= bodies.len()). Identity-level staleness (a stale
                 // index that lands on a valid slot after compaction) is

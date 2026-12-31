@@ -113,6 +113,28 @@ const CP4_RNI: i32 = 520i32
 const CP4_ARTIFACT: str = "/tmp/compute-demo-indirect.bin"
 const CP4_VIEW_ARTIFACT: str = "/tmp/compute-demo-coview.bin"
 
+/// Skinning section (Arc C deepening part 5): the GPU-skinning consumer witness
+/// - a two-bone chain deforming a quad strip ANIMATED ACROSS FRAMES through the
+/// compute path (palette kernel + vertex-skin kernel in ONE submit; the skinned
+/// vertices consumed by the mesh lane through a Storage|VERTEX buffer). The
+/// schedule is DYADIC-EXACT (identity / T(0.5,0.25,0) / Ry(90-deg) poses -
+/// {0,+-1} and power-of-two entries keep every product/sum exact), so the CPU
+/// mirror oracle is BIT-EXACT (zero FMA exposure - the P0 probe proved this on
+/// real Metal). SK_NJ=2 joints, SK_NV=6 strip verts (seam verts blend 0.5/0.5),
+/// SK_NI=12 indices. Readback size: SK_RN = SK_NJ*16 + SK_NV*8 = 80 f32
+/// ([palette | skinned verts]).
+const SK_NJ: u64 = 2u64
+const SK_NV: u64 = 6u64
+const SK_NI: u64 = 12u64
+const SK_RN: u64 = 80u64
+const SK_RNI: i32 = 80i32
+const SK_PALN: u64 = 32u64
+/// Raw artifact paths (LE f32 bits of the final-frame state; BGRA bytes of the
+/// frame-0 view); the check script compares byte-identity across two
+/// independent process runs.
+const SK_ARTIFACT: str = "/tmp/compute-demo-skin.bin"
+const SK_VIEW_ARTIFACT: str = "/tmp/compute-demo-skinview.bin"
+
 pub fn main() -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
     // Entry points cannot list extern host services in needs; provide them
     // here (the mrt-demo precedent). The compute lane needs the host (init)
@@ -1335,6 +1357,273 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
     }
     std.sys.Fs.write(CP4_ARTIFACT, cp4bytes)?
     dbg("compute-demo: wrote ${CP4_ARTIFACT}")
+
+    // ---- Skinning section: GPU-skinning consumer (Arc C deepening part 5) -----
+    // The two-bone chain witness: setup (strip geometry + attrs + inverse-binds
+    // + indices) -> pose F0 (identity) -> readback oracle EXACT -> render frame
+    // 0 (the compute-written vertex buffer consumed through the mesh-lane
+    // stride-32 layout) -> pose F1 (T(0.5,0.25,0)) -> oracle + PIXEL MOTION ->
+    // pose F2 (Ry(90-deg), the matrix-multiply witness) -> determinism re-run.
+    // The P0 probe record lives in render3d_common.h's part-5 section.
+    // Render-core prerequisites: already established by the interop section
+    // (atlas upload + gi passthrough); the skin render rides the standard draw
+    // class (cap bit0 via the hd_ wrapper).
+
+    // ---- SK-1: pre-lane refusals (U2 forms) -----------------------------------
+    // render / pose / readback BEFORE any successful setup refuse closed (the
+    // lane is not live - they never expose undefined skinned content). The
+    // witness VP (scale-only ortho: clip.x = 0.4*x, clip.y = 0.4*y - 0.6) and
+    // the flat orange color are built once and reused by every frame.
+    let skvp = Vec.new<f32>()
+    let svk = 0u64
+    while svk < 16u64 {
+        let val = if svk == 0u64 || svk == 5u64 { 0.4f32 } else if svk == 10u64 || svk == 15u64 { 1.0f32 } else if svk == 13u64 { -0.6f32 } else { 0.0f32 }
+        skvp.push(val)
+        svk = svk + 1u64
+    }
+    let skcol = Vec.new<f32>()
+    skcol.push(1.0f32)
+    skcol.push(0.5f32)
+    skcol.push(0.0f32)
+    skcol.push(1.0f32)
+    let poseF0 = sk_ident2()
+    if niubee.host.hd_compute_skin_render(skvp.view_of(), skcol.view_of(), 1) {
+        dbg("compute-demo: skin pre-lane render LEAKED (contract broken)")
+        return 1u8
+    }
+    if niubee.host.hd_compute_skin_pose(poseF0.view_of()) {
+        dbg("compute-demo: skin pre-lane pose LEAKED (contract broken)")
+        return 1u8
+    }
+    let skpre = Vec.filled<f32>(SK_RN, 0.0f32)
+    if niubee.host.hd_compute_skin_readback(mut skpre) != 0i32 {
+        dbg("compute-demo: skin pre-lane readback LEAKED (contract broken)")
+        return 1u8
+    }
+    dbg("compute-demo: skin pre-lane refused")
+
+    // ---- SK-2: seed the lane (strip geometry, dyadic-exact schedule) ----------
+    let skverts = Vec.new<f32>()
+    let skattrs = Vec.new<f32>()
+    let skxs: [f32; 3] = [-1.0f32, 0.0f32, 1.0f32]
+    let svi = 0u64
+    while svi < SK_NV {
+        let x = skxs[svi % 3u64]
+        let y = if svi < 3u64 { 0.0f32 } else { 1.0f32 }
+        skverts.push(x)
+        skverts.push(y)
+        skverts.push(0.0f32)
+        skverts.push(0.0f32)
+        skverts.push(0.0f32)
+        skverts.push(1.0f32)
+        skverts.push(0.0f32)
+        skverts.push(0.0f32)
+        // attrs: w0..w3 then b0..b3 (f32). v0/v3 -> bone0 w=1; v2/v5 -> bone1
+        // w=1; v1/v4 (the seam) -> 0.5/0.5 blend across bones 0/1.
+        if svi == 0u64 || svi == 3u64 {
+            skattrs.push(1.0f32); skattrs.push(0.0f32); skattrs.push(0.0f32); skattrs.push(0.0f32)
+            skattrs.push(0.0f32); skattrs.push(0.0f32); skattrs.push(0.0f32); skattrs.push(0.0f32)
+        } else if svi == 2u64 || svi == 5u64 {
+            // weights w1=1 pairs with bone slot 1 (the kernel pairs
+            // attrs[vb+k] with attrs[vb+4+k]): bones [0,1,0,0].
+            skattrs.push(0.0f32); skattrs.push(1.0f32); skattrs.push(0.0f32); skattrs.push(0.0f32)
+            skattrs.push(0.0f32); skattrs.push(1.0f32); skattrs.push(0.0f32); skattrs.push(0.0f32)
+        } else {
+            skattrs.push(0.5f32); skattrs.push(0.5f32); skattrs.push(0.0f32); skattrs.push(0.0f32)
+            skattrs.push(0.0f32); skattrs.push(1.0f32); skattrs.push(0.0f32); skattrs.push(0.0f32)
+        }
+        svi = svi + 1u64
+    }
+    let skidx = Vec.new<u16>()
+    let six: [u16; 12] = [0u16, 1u16, 4u16, 0u16, 4u16, 3u16, 1u16, 2u16, 5u16, 1u16, 5u16, 4u16]
+    let sii = 0u64
+    while sii < SK_NI {
+        skidx.push(six[sii % 12u64])
+        sii = sii + 1u64
+    }
+    let skinvbind = sk_ident2()
+    if !niubee.host.hd_compute_skin_setup(skverts.view_of(), skattrs.view_of(), skinvbind.view_of(), skidx.view_of()) {
+        dbg("compute-demo: skin setup refused")
+        return 1u8
+    }
+
+    // ---- SK-2b: invalid-input battery (local gates refuse before FFI) ---------
+    let skempty = Vec.new<f32>()
+    if niubee.host.hd_compute_skin_setup(skempty.view_of(), skempty.view_of(), skinvbind.view_of(), skidx.view_of()) {
+        dbg("compute-demo: skin empty-verts setup LEAKED (contract broken)")
+        return 1u8
+    }
+    let skodd = Vec.filled<f32>(7u64, 0.0f32)
+    if niubee.host.hd_compute_skin_setup(skodd.view_of(), skodd.view_of(), skinvbind.view_of(), skidx.view_of()) {
+        dbg("compute-demo: skin odd-length setup LEAKED (contract broken)")
+        return 1u8
+    }
+    let skoi = Vec.new<u16>()
+    skoi.push(99u16)   // out-of-range index (>= SK_NV): the load-bearing guard
+    if niubee.host.hd_compute_skin_setup(skverts.view_of(), skattrs.view_of(), skinvbind.view_of(), skoi.view_of()) {
+        dbg("compute-demo: skin OOB-index setup LEAKED (contract broken)")
+        return 1u8
+    }
+    let skvpbad = Vec.filled<f32>(15u64, 0.0f32)
+    if niubee.host.hd_compute_skin_render(skvpbad.view_of(), skcol.view_of(), 1) {
+        dbg("compute-demo: skin bad-vp render LEAKED (contract broken)")
+        return 1u8
+    }
+    dbg("compute-demo: skin invalid input refused")
+
+    // ---- SK-3: pose F0 (identity) + EXACT readback oracle + frame-0 render ----
+    if !niubee.host.hd_compute_skin_pose(poseF0.view_of()) {
+        dbg("compute-demo: skin pose F0 refused")
+        return 1u8
+    }
+    let skret0 = Vec.filled<f32>(SK_RN, 0.0f32)
+    let skrn0 = niubee.host.hd_compute_skin_readback(mut skret0)
+    if skrn0 != SK_RNI {
+        dbg("compute-demo: skin frame0 readback wrong=${skrn0}")
+        return 1u8
+    }
+    let skmis0 = sk_oracle_mismatches(poseF0.view_of(), skinvbind.view_of(), skverts.view_of(), skattrs.view_of(), skret0.view_of())
+    dbg("compute-demo: skin frame0 oracle mismatches=${skmis0}")
+    if skmis0 != 0u64 {
+        dbg("compute-demo: skin frame0 oracle broken")
+        return 1u8
+    }
+    if !check_elem(skret0.view_of(), 0u64, 1.0f32, "skin-pal0-0") { return 1u8 }
+    if !check_elem(skret0.view_of(), 12u64, 0.0f32, "skin-pal0-12") { return 1u8 }
+    if !check_elem(skret0.view_of(), SK_PALN, -1.0f32, "skin-vert0-x") { return 1u8 }
+    if !check_elem(skret0.view_of(), SK_PALN + 1u64, 0.0f32, "skin-vert0-y") { return 1u8 }
+    // Frame-0 render + census (the compute-written vertex buffer consumed
+    // through the mesh lane; orange flat color on the standing clear).
+    if !niubee.host.hd_compute_skin_render(skvp.view_of(), skcol.view_of(), 1) {
+        dbg("compute-demo: skin frame0 render refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: skin frame0 composite failed")
+        return 1u8
+    }
+    let npxs = niubee.host.NiubeeHost.nh_pixel_bytes()
+    let skfrm0 = Vec.filled<u8>(npxs, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut skfrm0)
+    let skl0 = sk_lit_count(skfrm0.view_of(), npxs)
+    dbg("compute-demo: skin frame0 lit=${skl0}")
+    if skl0 <= 100u64 {
+        dbg("compute-demo: skin frame0 census vacuous=${skl0}")
+        return 1u8
+    }
+    // Census pin (measured-then-pinned): the identity-pose strip projects to
+    // exactly 338 lit pixels on the 64x64 frame under the scale-only VP
+    // (clip.x = 0.4*x, clip.y = 0.4*y - 0.6) - the rasterization census of the
+    // compute-written vertex stream consumed through the mesh-lane layout.
+    if skl0 != 338u64 {
+        dbg("compute-demo: skin frame0 census broken=${skl0}")
+        return 1u8
+    }
+    dbg("compute-demo: skin frame0 non-vacuous")
+    std.sys.Fs.write(SK_VIEW_ARTIFACT, skfrm0)?
+    dbg("compute-demo: wrote ${SK_VIEW_ARTIFACT}")
+
+    // ---- SK-4: pose F1 (T(0.5,0.25,0)) + oracle + PIXEL MOTION ---------------
+    let poseF1 = sk_trans2()
+    if !niubee.host.hd_compute_skin_pose(poseF1.view_of()) {
+        dbg("compute-demo: skin pose F1 refused")
+        return 1u8
+    }
+    let skret1 = Vec.filled<f32>(SK_RN, 0.0f32)
+    let skrn1 = niubee.host.hd_compute_skin_readback(mut skret1)
+    if skrn1 != SK_RNI {
+        dbg("compute-demo: skin frame1 readback wrong=${skrn1}")
+        return 1u8
+    }
+    let skmis1 = sk_oracle_mismatches(poseF1.view_of(), skinvbind.view_of(), skverts.view_of(), skattrs.view_of(), skret1.view_of())
+    dbg("compute-demo: skin frame1 oracle mismatches=${skmis1}")
+    if skmis1 != 0u64 {
+        dbg("compute-demo: skin frame1 oracle broken")
+        return 1u8
+    }
+    if !niubee.host.hd_compute_skin_render(skvp.view_of(), skcol.view_of(), 1) {
+        dbg("compute-demo: skin frame1 render refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: skin frame1 composite failed")
+        return 1u8
+    }
+    let skfrm1 = Vec.filled<u8>(npxs, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut skfrm1)
+    let skmd = sk_frame_diff(skfrm0.view_of(), skfrm1.view_of(), npxs)
+    dbg("compute-demo: skin pixel motion changed=${skmd}")
+    if skmd == 0u64 {
+        dbg("compute-demo: skin pixel motion vacuous (deformation invisible?)")
+        return 1u8
+    }
+    // Motion pin (measured-then-pinned): the T(0.5,0.25,0) pose shifts the
+    // left half + seam verts (the right half rides bone 1 = identity and stays
+    // put) -> exactly 417 differing bytes between the two frames (the
+    // deformation is pixel-visible through the consumption path; EQUALS the
+    // host-depth-check SK4 pin - the first measurement of 723 was caught by
+    // this pin against an attr-slot construction bug: weight slot 1 paired
+    // with bone slot 0 sent v2/v5 riding the translated bone).
+    if skmd != 417u64 {
+        dbg("compute-demo: skin pixel motion broken=${skmd}")
+        return 1u8
+    }
+
+    // ---- SK-5: pose F2 (Ry(90-deg)) + oracle (the MATRIX-MULTIPLY witness) ----
+    let poseF2 = sk_roty90_2()
+    if !niubee.host.hd_compute_skin_pose(poseF2.view_of()) {
+        dbg("compute-demo: skin pose F2 refused")
+        return 1u8
+    }
+    let skret2 = Vec.filled<f32>(SK_RN, 0.0f32)
+    let skrn2 = niubee.host.hd_compute_skin_readback(mut skret2)
+    if skrn2 != SK_RNI {
+        dbg("compute-demo: skin frame2 readback wrong=${skrn2}")
+        return 1u8
+    }
+    let skmis2 = sk_oracle_mismatches(poseF2.view_of(), skinvbind.view_of(), skverts.view_of(), skattrs.view_of(), skret2.view_of())
+    dbg("compute-demo: skin frame2 oracle mismatches=${skmis2}")
+    if skmis2 != 0u64 {
+        dbg("compute-demo: skin frame2 oracle broken")
+        return 1u8
+    }
+
+    // ---- SK-6: determinism (re-setup + re-pose F2 -> readback diff=0) + the
+    // raw state artifact (LE f32 bits of the final state; cross-run identity).
+    if !niubee.host.hd_compute_skin_setup(skverts.view_of(), skattrs.view_of(), skinvbind.view_of(), skidx.view_of()) {
+        dbg("compute-demo: skin determinism re-setup refused")
+        return 1u8
+    }
+    if !niubee.host.hd_compute_skin_pose(poseF2.view_of()) {
+        dbg("compute-demo: skin determinism pose refused")
+        return 1u8
+    }
+    let skretd = Vec.filled<f32>(SK_RN, 0.0f32)
+    let skrnda = niubee.host.hd_compute_skin_readback(mut skretd)
+    if skrnda != SK_RNI {
+        dbg("compute-demo: skin determinism readback wrong=${skrnda}")
+        return 1u8
+    }
+    let skdd = 0u64
+    let dks = 0u64
+    while dks < SK_RN {
+        if skretd[dks] != skret2[dks] { skdd = skdd + 1u64 }
+        dks = dks + 1u64
+    }
+    dbg("compute-demo: skin determinism diff=${skdd}")
+    if skdd != 0u64 {
+        dbg("compute-demo: skin determinism broken")
+        return 1u8
+    }
+    let skbytes = Vec.new<u8>()
+    let dks2 = 0u64
+    while dks2 < SK_RN {
+        skbytes.push_u32_le(skret2[dks2].to_bits())
+        dks2 = dks2 + 1u64
+    }
+    std.sys.Fs.write(SK_ARTIFACT, skbytes)?
+    dbg("compute-demo: wrote ${SK_ARTIFACT}")
+
     // ---- Raw artifact (LE f32 bits of the output buffer; cross-run identity).
     let bytes = Vec.new<u8>()
     let yi = 0u64
@@ -1487,4 +1776,180 @@ fn cover_oracle_scan(frame: [u8], pos: [f32], n: u64) -> u64 {
         py = py + 1u64
     }
     return mism
+}
+
+// ---- Skinning-section helpers (Arc C deepening part 5; throwaway
+// workspace-local): the dyadic-exact pose builders + the BIT-EXACT CPU mirror
+// oracle (palette = pose*invbind column-major mat4 multiply; LBS blend over
+// k<4 with the w!=0 && b<njoints skip; normals linear-part-only; uv passthrough)
+// + the pixel census/diff counters. Pure f32 arithmetic, insertion-order
+// iteration, no clock => wasip1-safe. The schedule's {0,+-1} and power-of-two
+// entries keep every product/sum exact, so NO tolerance is needed (the P0
+// probe proved the GPU side bit-exact against this shape on real Metal).
+
+/// Two identity bone matrices (column-major, 32 f32): element(row r, col c)
+/// = m[4*c + r].
+fn sk_ident2() -> Vec<f32> {
+    let v = Vec.new<f32>()
+    let i = 0u64
+    while i < 32u64 {
+        let r = i % 16u64
+        let val = if r == 0u64 || r == 5u64 || r == 10u64 || r == 15u64 { 1.0f32 } else { 0.0f32 }
+        v.push(val)
+        i = i + 1u64
+    }
+    return v
+}
+
+/// Pose F1: bone0 = T(0.5,0.25,0) (column-major translation: [12]=0.5 is
+/// row0/col3, [13]=0.25 is row1/col3), bone1 identity.
+fn sk_trans2() -> Vec<f32> {
+    let v = Vec.new<f32>()
+    let i = 0u64
+    while i < 16u64 {
+        let r = i
+        let val = if i == 12u64 { 0.5f32 } else if i == 13u64 { 0.25f32 } else if r == 0u64 || r == 5u64 || r == 10u64 || r == 15u64 { 1.0f32 } else { 0.0f32 }
+        v.push(val)
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < 16u64 {
+        let val = if j == 0u64 || j == 5u64 || j == 10u64 || j == 15u64 { 1.0f32 } else { 0.0f32 }
+        v.push(val)
+        j = j + 1u64
+    }
+    return v
+}
+
+/// Pose F2: bone0 = Ry(90-deg) (x'=z, z'=-x: col0=(0,0,-1) at indices 0..2,
+/// col2=(1,0,0) at indices 8..10, m33=1 at index 15 - ALL entries {0,+-1},
+/// exact), bone1 identity.
+fn sk_roty90_2() -> Vec<f32> {
+    let v = Vec.new<f32>()
+    let i = 0u64
+    while i < 16u64 {
+        let val = if i == 2u64 { -1.0f32 } else if i == 5u64 || i == 8u64 || i == 15u64 { 1.0f32 } else { 0.0f32 }
+        v.push(val)
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < 16u64 {
+        let val = if j == 0u64 || j == 5u64 || j == 10u64 || j == 15u64 { 1.0f32 } else { 0.0f32 }
+        v.push(val)
+        j = j + 1u64
+    }
+    return v
+}
+
+/// The BIT-EXACT oracle mismatch count for one frame's readback
+/// ([palette SK_NJ*16 | skinned verts SK_NV*8]): palette[j] = pose[j]*
+/// invbind[j] (column-major mat4 multiply, (A*B)[r][c] = sum_k A[r][k]*B[k][c]);
+/// each vertex blends p' = sum_k w_k*(pal[b_k]*vec4(p,1)).xyz and n' = sum_k
+/// w_k*(pal[b_k]*vec4(n,0)).xyz over k<4 (skip w==0 or b>=SK_NJ), uv passes
+/// through. Element-wise comparison (never a folded hash).
+fn sk_oracle_mismatches(pose: [f32], invbind: [f32], verts: [f32], attrs: [f32], ret: [f32]) -> u64 {
+    let mism = 0u64
+    // Palette oracle.
+    let sj = 0u64
+    while sj < SK_NJ {
+        let base = sj * 16u64
+        let rr = 0u64
+        while rr < 4u64 {
+            let cc = 0u64
+            while cc < 4u64 {
+                let accv = 0.0f32
+                let kk = 0u64
+                while kk < 4u64 {
+                    accv = accv + pose[base + 4u64 * kk + rr] * invbind[base + 4u64 * cc + kk]
+                    kk = kk + 1u64
+                }
+                if ret[base + 4u64 * cc + rr] != accv { mism = mism + 1u64 }
+                cc = cc + 1u64
+            }
+            rr = rr + 1u64
+        }
+        sj = sj + 1u64
+    }
+    // Vertex oracle.
+    let sv = 0u64
+    while sv < SK_NV {
+        let vb = sv * 8u64
+        let px = verts[vb]
+        let py = verts[vb + 1u64]
+        let pz = verts[vb + 2u64]
+        let nx = verts[vb + 3u64]
+        let ny = verts[vb + 4u64]
+        let nz = verts[vb + 5u64]
+        let ax = 0.0f32
+        let ay = 0.0f32
+        let az = 0.0f32
+        let bx = 0.0f32
+        let by = 0.0f32
+        let bz = 0.0f32
+        let k = 0u64
+        while k < 4u64 {
+            let w = attrs[vb + k]
+            let b = attrs[vb + 4u64 + k].to_u64()
+            if w != 0.0f32 && b < SK_NJ {
+                let mb = b * 16u64
+                // pal[b] = pose*invbind computed inline (rows 0-2 x cols 0-2 +
+                // the translation column; m[r][c] = sum_k pose[4k+r]*invbind[4c+k]):
+                let m0 = pose[mb + 0u64] * invbind[mb + 0u64] + pose[mb + 4u64] * invbind[mb + 1u64] + pose[mb + 8u64] * invbind[mb + 2u64] + pose[mb + 12u64] * invbind[mb + 3u64]
+                let m1 = pose[mb + 1u64] * invbind[mb + 0u64] + pose[mb + 5u64] * invbind[mb + 1u64] + pose[mb + 9u64] * invbind[mb + 2u64] + pose[mb + 13u64] * invbind[mb + 3u64]
+                let m2 = pose[mb + 2u64] * invbind[mb + 0u64] + pose[mb + 6u64] * invbind[mb + 1u64] + pose[mb + 10u64] * invbind[mb + 2u64] + pose[mb + 14u64] * invbind[mb + 3u64]
+                let m4 = pose[mb + 0u64] * invbind[mb + 4u64] + pose[mb + 4u64] * invbind[mb + 5u64] + pose[mb + 8u64] * invbind[mb + 6u64] + pose[mb + 12u64] * invbind[mb + 7u64]
+                let m5 = pose[mb + 1u64] * invbind[mb + 4u64] + pose[mb + 5u64] * invbind[mb + 5u64] + pose[mb + 9u64] * invbind[mb + 6u64] + pose[mb + 13u64] * invbind[mb + 7u64]
+                let m6 = pose[mb + 2u64] * invbind[mb + 4u64] + pose[mb + 6u64] * invbind[mb + 5u64] + pose[mb + 10u64] * invbind[mb + 6u64] + pose[mb + 14u64] * invbind[mb + 7u64]
+                let m8 = pose[mb + 0u64] * invbind[mb + 8u64] + pose[mb + 4u64] * invbind[mb + 9u64] + pose[mb + 8u64] * invbind[mb + 10u64] + pose[mb + 12u64] * invbind[mb + 11u64]
+                let m9 = pose[mb + 1u64] * invbind[mb + 8u64] + pose[mb + 5u64] * invbind[mb + 9u64] + pose[mb + 9u64] * invbind[mb + 10u64] + pose[mb + 13u64] * invbind[mb + 11u64]
+                let m10 = pose[mb + 2u64] * invbind[mb + 8u64] + pose[mb + 6u64] * invbind[mb + 9u64] + pose[mb + 10u64] * invbind[mb + 10u64] + pose[mb + 14u64] * invbind[mb + 11u64]
+                let m12 = pose[mb + 0u64] * invbind[mb + 12u64] + pose[mb + 4u64] * invbind[mb + 13u64] + pose[mb + 8u64] * invbind[mb + 14u64] + pose[mb + 12u64] * invbind[mb + 15u64]
+                let m13 = pose[mb + 1u64] * invbind[mb + 12u64] + pose[mb + 5u64] * invbind[mb + 13u64] + pose[mb + 9u64] * invbind[mb + 14u64] + pose[mb + 13u64] * invbind[mb + 15u64]
+                let m14 = pose[mb + 2u64] * invbind[mb + 12u64] + pose[mb + 6u64] * invbind[mb + 13u64] + pose[mb + 10u64] * invbind[mb + 14u64] + pose[mb + 14u64] * invbind[mb + 15u64]
+                ax = ax + w * (m0 * px + m4 * py + m8 * pz + m12)
+                ay = ay + w * (m1 * px + m5 * py + m9 * pz + m13)
+                az = az + w * (m2 * px + m6 * py + m10 * pz + m14)
+                bx = bx + w * (m0 * nx + m4 * ny + m8 * nz)
+                by = by + w * (m1 * nx + m5 * ny + m9 * nz)
+                bz = bz + w * (m2 * nx + m6 * ny + m10 * nz)
+            }
+            k = k + 1u64
+        }
+        let ob = SK_PALN + vb
+        if ret[ob] != ax { mism = mism + 1u64 }
+        if ret[ob + 1u64] != ay { mism = mism + 1u64 }
+        if ret[ob + 2u64] != az { mism = mism + 1u64 }
+        if ret[ob + 3u64] != bx { mism = mism + 1u64 }
+        if ret[ob + 4u64] != by { mism = mism + 1u64 }
+        if ret[ob + 5u64] != bz { mism = mism + 1u64 }
+        if ret[ob + 6u64] != verts[vb + 6u64] { mism = mism + 1u64 }
+        if ret[ob + 7u64] != verts[vb + 7u64] { mism = mism + 1u64 }
+        sv = sv + 1u64
+    }
+    return mism
+}
+
+/// Lit-pixel census for the skinning witness frame: BGRA byte order (the copy
+/// path is texture-native), orange = B<60, 100<G<160, R>200, A>200.
+fn sk_lit_count(frame: [u8], nbytes: u64) -> u64 {
+    let lit = 0u64
+    let off = 0u64
+    while off + 4u64 <= nbytes {
+        if frame[off + 2u64] > 200u8 && frame[off + 1u64] > 100u8 && frame[off + 1u64] < 160u8 && frame[off] < 60u8 && frame[off + 3u64] > 200u8 {
+            lit = lit + 1u64
+        }
+        off = off + 4u64
+    }
+    return lit
+}
+
+/// Element-wise byte-diff counter between two frames (the deformation witness).
+fn sk_frame_diff(a: [u8], b: [u8], npx: u64) -> u64 {
+    let d = 0u64
+    let i = 0u64
+    while i < npx {
+        if a[i] != b[i] { d = d + 1u64 }
+        i = i + 1u64
+    }
+    return d
 }

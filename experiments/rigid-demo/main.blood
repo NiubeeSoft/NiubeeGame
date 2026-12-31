@@ -29,6 +29,13 @@ namespace rigid.demo
 //                      height + bit-wise freeze (the consumer-facing payoff
 //                      witness; the full pairwise penetration oracle and the
 //                      tightened-vs-cold bounds live in the test suite);
+//   8b. persist_retention - B14 persistent-record witness: the bounce
+//                      scene's cache records outlive the contact gaps (the
+//                      idle counter climbs through flight; recontacts within
+//                      the hysteresis window find the carry AVAILABLE -
+//                      pre-B14 the cache was empty at every recontact); the
+//                      scene's first flights exceed the window, so eviction
+//                      is exercised too;
 //   9. ccd_bullet     - B6 CCD witness: a box bullet at 500 m/s into a
 //                      0.1-thick static wall - a speed that sat in the
 //                      PRE-FIX clean-jump-over tunneling region (zero
@@ -379,6 +386,52 @@ fn rmd_run_box_tower_warm(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.r
         t = t + 1u64
     }
     return (settled_at, total_iters)
+}
+
+/// B14 persistence witness runner: the e=0.8 box bounce - tracks the MAX
+/// idle counter seen in the cache (retention through flight), the BEST
+/// carry available at a recontact (the pre-cache ground record's pn sum at
+/// each airborne->contact transition), and the bounce-cycle count. The
+/// scene's early flights exceed RIGID_CACHE_IDLE_MAX (eviction exercised);
+/// later flights retain within the window (the carry re-delivers).
+fn rmd_run_persist(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, i64, u64) {
+    let max_idle = 0u64
+    let best_carry_milli = 0i64
+    let cycles = 0u64
+    let was_air = false
+    let t = 0u64
+    while t < RMD_BOX_BOUNCE_TICKS {
+        // Pre-step cache: the carry this step's seed would deliver.
+        let pre_carry = 0.0f32
+        let ci = 0u64
+        while ci < w.cache.len() {
+            if (w.cache[ci].fid == 254u64) && (w.cache[ci].kind == 4u64) {
+                let pi = 0u64
+                while pi < 4u64 {
+                    pre_carry = pre_carry + w.cache[ci].pn[pi]
+                    pi = pi + 1u64
+                }
+            }
+            ci = ci + 1u64
+        }
+        niubee.runtime.rigid_step(mut w, dt, g)
+        // Post-step: the idle counter's reach.
+        let ri = 0u64
+        while ri < w.cache.len() {
+            if w.cache[ri].idle > max_idle { max_idle = w.cache[ri].idle }
+            ri = ri + 1u64
+        }
+        // Recontact: the first contact after a flight - the pre-cache carry
+        // was what the recontact step seeded (pre-B14: always zero).
+        if (w.last_contacts > 0u64) && was_air {
+            cycles = cycles + 1u64
+            let cm = rmd_milli(pre_carry)
+            if cm > best_carry_milli { best_carry_milli = cm }
+        }
+        if w.last_contacts == 0u64 { was_air = true } else { was_air = false }
+        t = t + 1u64
+    }
+    return (max_idle, best_carry_milli, cycles)
 }
 
 /// Worst GROUND-contact penetration of the column (per-vertex depths -
@@ -1221,6 +1274,20 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_bt = (bt_settled >= 1u64) && (bt_settled <= 40u64) && (rmd_milli(bt_pen) <= 15i64) && (bt_iters <= 2000u64) && (bt_top > 4.35f32) && (bt_top <= 4.5f32) && bt_frozen
     say("[rigid] box_tower_warm settled_at=${bt_settled} pen=${rmd_milli(bt_pen)} iters=${bt_iters} frozen=${bt_frozen} ok=${ok_bt}\n")?
 
+    // 8b. Persistence retention witness (B14): the bounce scene's records
+    //     outlive the contact gaps - the idle counter climbs through flight
+    //     (max_idle pins the hysteresis window's reach), and recontacts
+    //     within the window find the carry AVAILABLE (recontact_carry > 0;
+    //     pre-B14 the cache was EMPTY at every recontact - the churn pin's
+    //     old demand). The scene's first flights exceed the window, so the
+    //     eviction path runs too. MEASURED bands: max_idle reaches the
+    //     window cap (48), the best recontact carry lands in the hundreds
+    //     of milli (the impact impulse's per-point shares), cycles >= 2.
+    let pw = rmd_box_bounce_world()
+    let (pr_max_idle, pr_carry, pr_cycles) = rmd_run_persist(mut pw, dt, g_down)
+    let ok_persist = (pr_max_idle > 0u64) && (pr_carry > 0i64) && (pr_cycles >= 2u64)
+    say("[rigid] persist_retention max_idle=${pr_max_idle} recontact_carry_milli=${pr_carry} cycles=${pr_cycles} ok=${ok_persist}\n")?
+
     // 9. CCD bullet witness (B6): the 500 m/s box bullet into the 0.1-thick
     //    wall - PRE-FIX this sat in the clean-jump-over tunneling region
     //    (measured: zero contacts registered, the bullet flew through; the
@@ -1433,6 +1500,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         niubee.runtime.rigid_step(mut btw2, dt, g_down)
         bti2 = bti2 + 1u64
     }
+    let pw2 = rmd_box_bounce_world()
+    let (_pr2a, _pr2b, _pr2c) = rmd_run_persist(mut pw2, dt, g_down)
     let cbw2 = rmd_ccd_bullet_world()
     let (_cb2c, _cb2s, _cb2n, _cb2x) = rmd_run_ccd(mut cbw2, dt, g_zero)
     let hw2 = rmd_hinge_world()
@@ -1487,6 +1556,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(bcx, bcx2) { dual = false }
     if !niubee.runtime.rigid_states_equal(bsx, bsx2) { dual = false }
     if !niubee.runtime.rigid_states_equal(btw, btw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(pw, pw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cbw, cbw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(hw, hw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw2j, cw2j2) { dual = false }
@@ -1520,7 +1590,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_ccd && ok_hinge && ok_chain && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_ccd && ok_hinge && ok_chain && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

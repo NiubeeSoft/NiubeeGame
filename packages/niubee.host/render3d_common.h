@@ -2711,4 +2711,224 @@ int nh3d_compute_particles_cover_view_render(const Nh3dHost *h, int clear_first)
 /// hd_compute_particles_step_indirect wrapper. Single-threaded-main assumption.
 int nh3d_compute_particles_step_indirect(const Nh3dHost *h, float dt, float gx, float gy, float bounds);
 
+// ---- Arc C deepening part 5: GPU skinning consumer -----------------------------
+// The compute gap-list item post-tiled ("GPU skinning consumer - next flagship
+// compute consumer; mesh-lane integration") closes here: the R125 import-arc
+// skinning bakes bone matrices and blends vertices on the CPU (O(verts x
+// joints) per frame, host-side); this arc moves BOTH stages to the GPU compute
+// lane and CONSUMES the result through the mesh lane's own vertex format -
+// compute writes skinned vertices into a buffer that ALSO carries VERTEX usage,
+// and a dedicated render pipeline binds it as a vertex buffer (stride-32
+// pos3/nrm3/uv2 - the mesh_flatten layout) with DrawIndexed. Zero readback and
+// zero host-side blending per frame: the performance path for large skinned
+// crowds. Additive: no existing symbol/signature changes; NOTHING is created
+// unless a part-5 entry is first called (neutrality by laziness, the R126-R129
+// precedent). Single-threaded-main assumption matches the module.
+//
+// PHASE-0 PROBE RECORD (wgpu-native v29, macOS arm64 / real Metal; the
+// throwaway probe preceded ALL shipping code - the house probe-first discipline):
+//   - COMPUTE-WRITTEN BONE MATRICES: SUPPORTED end-to-end. A compute kernel
+//     reading joint pose matrices + inverse-bind matrices from STORAGE and
+//     writing a bone-matrix palette (mat4x4<f32> storage, 64B/joint) parses,
+//     validates, dispatches, and reads back BIT-EXACT against a CPU mirror on
+//     a dyadic-exact schedule (identity / 90-deg rotY / dyadic translations -
+//     {0,+-1} and power-of-two-denominator entries keep every product/sum
+//     exact, so NO FMA exposure reaches the oracle). CAPACITY MATH: the
+//     NH3D_COMPUTE_MAX_ELEMS = 65536-f32 cap holds 65536/16 = 4096 mat4
+//     joints; the module cap NH3D_SKIN_MAX_JOINTS = 256 keeps the witness-scale
+//     buffers small with 16x headroom (the adapter's
+//     maxStorageBufferBindingSize measured ~4GB, so the cap is a design choice,
+//     not a limit). A full-cap 256KB palette buffer creates GREEN.
+//   - CONSUMPTION-PATH VERDICTS (the four options probed):
+//       (i)   readback -> CPU re-upload to the mesh vertex buffer: WORKS but
+//             defeats the purpose (a device->host transfer + host re-upload per
+//             frame); retained ONLY as the oracle witness (the readback entry).
+//       (ii)  compute -> texture -> procedural view: already exists (the R127-
+//             R129 pattern); no real mesh integration - rejected as the flagship.
+//       (iii) vertex-stage storage reads (VertexWritableStorage): native-only
+//             feature class, portability risk - NOT taken (option iv works).
+//       (iv)  CHOSEN: compute writes skinned vertices into a buffer with
+//             Storage|VERTEX|COPY_SRC usage; a dedicated render pipeline binds
+//             it as a VERTEX BUFFER (stride-32 mesh-lane layout) + DrawIndexed
+//             from a dedicated INDEX buffer. Probe-verified: the multi-usage
+//             buffer creates, the render pipeline validates, the draw is
+//             non-vacuous (a deforming quad strip renders through it), and the
+//             deformation is pixel-visible across frames.
+//   - INTRA-FRAME CHAINING VERDICT (the load-bearing finding): ONE command
+//     encoder carrying TWO compute passes (palette pass, then vertex-skin
+//     pass) is BIT-EXACT across frames - the pass boundary synchronizes the
+//     palette write before the skin read. Back-to-back SEPARATE submits WITHOUT
+//     a fence are NOT safe for a same-frame compute->compute buffer dependency
+//     (the probe observed a STALE palette read: the second dispatch ran against
+//     the previous frame's palette); a blocking DevicePoll fence between the
+//     submits restores exactness but kills asynchrony. The landing therefore
+//     uses the single-encoder two-pass shape (one submit per frame). NOTE: this
+//     does NOT indict the R128 particle lane's cross-call state persistence
+//     (its baselines stay byte-identical); the hazard class is specifically
+//     "submit N writes buffer B, submit N+1 reads B, back-to-back with no CPU
+//     gap" - documented as a new gap-list item for wgpu-native barrier
+//     semantics investigation.
+//   - ERROR MATRIX (each mode its own probe process where Path-B aborts kill
+//     it; all recorded counter deltas):
+//       * vertex buffer WITHOUT VERTEX usage bound via SetVertexBuffer:
+//         CAPTURABLE validation error at wgpuCommandEncoderFinish (counter+1,
+//         NON-NULL cmd) - the R127 encode-window gate class; submitting the
+//         dirty cmd anyway PANICS via Path B ("Error in wgpuQueueSubmit" ->
+//         abort trap). The landing gates Finish on the counter delta.
+//       * index buffer WITHOUT INDEX usage: the SAME class (fires at Finish on
+//         the set_index_buffer command).
+//       * DIRECT over-limit dispatch (x > maxComputeWorkgroupsPerDimension):
+//         CAPTURABLE at Finish ("must be less or equal to 65535") - unlike the
+//         R129 INDIRECT over-limit args class, which is a SILENT no-op. CPU
+//         count guards remain the only defense for the indirect class.
+//       * ONE shader module hosting TWO entry points over the SAME @group(0)
+//         binding space with DIFFERENT types: naga ACCEPTS the parse AND both
+//         pipeline creations, then the dispatch TRAPS (Trace/BPT trap 5, no
+//         capturable error). The landing therefore uses the house convention:
+//         ONE module per kernel, each with its own cs_main (NH3D_COMPUTE_ENTRY).
+//   - MEASURED LIMITS (this adapter): maxStorageBufferBindingSize = 4294967292,
+//     maxUniformBufferBindingSize = 4294967295, maxComputeWorkgroupsPerDimension
+//     = 65535, maxComputeInvocationsPerWorkgroup = 1024, maxBindGroups = 8.
+//
+// CONVENTIONS TABLE (documented, fixed):
+//   - KERNELS: TWO fixed modules, each entry "cs_main" (NH3D_COMPUTE_ENTRY),
+//     workgroup_size(NH3D_COMPUTE_WORKGROUP = 64):
+//       * kSkinPaletteWgsl: palette[j] = poses[j] * invbind[j] (WGSL column-
+//         major mat4 multiply; the CPU mirror must use the SAME convention:
+//         element(row r, col c) = m[4*c + r], (A*B)[r][c] = sum_k A[r][k]*
+//         B[k][c]); guarded j >= params.njoints.
+//       * kSkinVertsWgsl: per-vertex LBS blend p' = sum_k w_k * (palette[b_k]
+//         * vec4(p,1)).xyz over k in [0,4) (attrs stride 8 f32: w0..w3 then
+//         b0..b3 as f32); a contribution is SKIPPED when w == 0.0 OR b >=
+//         njoints (the caller supplies valid indices for correct skinning; the
+//         guard is structural hygiene, the setup-time idx < nv validation is
+//         the load-bearing CPU guard for the INDEX stream); normals follow the
+//         linear part WITHOUT renormalization (documented deviation from the
+//         CPU mesh_transform lane, which renormalizes - sqrt has no exact
+//         oracle; renormalization deferred as a gap item); uv passes through.
+//         Guarded i >= params.nverts. DETERMINISTIC: one writer per element,
+//         fixed loop order, NO atomics.
+//       * kSkinRenderWgsl: vs_skin (pos @location(0) vec3f, nrm @location(1)
+//         vec3f, uv @location(2) vec2f; clip = vp * vec4(pos,1)) + fs_skin
+//         (flat color from the same uniform). The vertex stream is the mesh
+//         lane's stride-32 layout (mesh_flatten's output format) - the
+//         mesh-lane integration point.
+//   - BUFFERS (module-owned, created lazily at the caps on the first setup):
+//     poses/invbind/palette = Storage (+CopySrc on palette) at
+//     NH3D_SKIN_MAX_JOINTS*16 f32; vin/attrs/vout = NH3D_COMPUTE_MAX_ELEMS f32
+//     (= NH3D_SKIN_MAX_VERTS * 8); vout ADDITIONALLY carries VERTEX (the
+//     consumption path) and COPY_SRC (the oracle readback); ib = INDEX|CopyDst
+//     at NH3D_SKIN_MAX_IDX u16; ub = Uniform|CopyDst 16B (SParams {njoints
+//     u32@0, nverts u32@4}); vpub = Uniform|CopyDst 80B (SkinU {vp mat4@0,
+//     color vec4@64} - column-major vp, the view_proj convention); stag =
+//     CopyDst|MapRead (the R99 staging pattern - a Storage buffer CANNOT be
+//     mapped directly).
+//   - DISPATCH: pose runs ceil(njoints/64) + ceil(nv/64) workgroups (X-axis,
+//     Y=Z=1) as TWO compute passes in ONE command encoder (the chaining
+//     verdict above); the kernels' own count guards make the round-up tails
+//     inert. Over-limit DIRECT dispatch is CAPTURABLE at Finish (the matrix
+//     above), so the encode-window gate covers it.
+//   - UNIFORM COUNT PASSING: the R126 decision verbatim (arrayLength returns
+//     the FULL bound size; the counts ride the uniform, written per pose call).
+//
+// FAILURE CONTRACT (house form): rc 0 = success, 1 = refusal/failure for the
+// setup/pose/render entries; the readback entry uses the COUNT form (>0 = f32
+// count written, 0 = refusal/failure). Fail-closed argument validation BEFORE
+// any state mutation or GPU work; the U2-precedent live-checks: pose/readback/
+// render refuse BEFORE any successful setup (the lane not live) and readback/
+// render refuse BEFORE any successful pose (g_3d_skin_nj == 0 - never expose
+// undefined skinned content). TWO disjoint latches (the R128/R129 precedent):
+// g_3d_skin_failed (compute lane) and g_3d_skinr_failed (render lane); every
+// shader-sensitive creation window is counter-gated (the R117 contract); a
+// dirty Finish releases the handle and NEVER submits it (the R127 discipline).
+//
+// CAP-BIT DECISION: NO new capability bit. setup/pose/readback keep the R126
+// compute-lane prerequisite (an initialized host's device+queue ONLY -
+// render-independent); render rides the standard draw-prerequisite class
+// (nh3d_ensure; the hd_ wrapper checks cap bit0, like every other render
+// entry).
+//
+// NEUTRALITY: consumers that never call the part-5 entries are byte-identical
+// by construction (nothing created; the lane has NO draw-path interaction with
+// the mesh lane - the render pipeline is DEDICATED, the vertex/index buffers
+// are module-owned, and the scene target is touched ONLY by an explicit
+// nh3d_compute_skin_render call).
+#define NH3D_SKIN_MAX_JOINTS 256u    // palette cap: 256*16 = 4096 f32 (the 65536-f32 cap holds 4096 joints - 16x headroom)
+#define NH3D_SKIN_MAX_VERTS 8192u    // NH3D_COMPUTE_MAX_ELEMS / NH3D_SKIN_ATTR_F32 = 65536/8 (8192*8 = 65536 f32)
+#define NH3D_SKIN_MAX_IDX 16384u     // u16 index count cap
+#define NH3D_SKIN_ATTR_F32 8u        // per-vertex skin attributes: w0..w3, b0..b3 (f32)
+
+/// Arc C part 5: seed the skinning lane - uploads the bind-pose vertex stream
+/// (nv verts at the stride-8-f32 mesh layout: pos3+nrm3+uv2, the mesh_flatten
+/// format), the per-vertex skin attributes (8 f32 each: w0..w3 then b0..b3 as
+/// f32), the inverse-bind matrices (ninv mat4, column-major 16 f32 each), and
+/// the u16 index stream, into the module-owned buffers (created LAZILY at the
+/// caps on the first call - counter-gated + latched) and records the counts.
+/// Every index MUST be < nv (CPU-side validation - the load-bearing guard: an
+/// out-of-range index is a SILENT GPU-side OOB read otherwise). A re-setup
+/// RESETS the pose state (g_3d_skin_nj = 0 - a fresh pose must precede any
+/// readback/render). NO dispatch and NO submit (the seed precedent: the
+/// queueWriteBuffer writes land before the next pose's dispatch via queue
+/// ordering). FAIL-CLOSED REFUSALS (rc form: 0 = success, 1 = refusal/
+/// failure): NULL host/device/queue, NULL verts/attrs/invbind/idx, nv == 0 or
+/// nv > NH3D_SKIN_MAX_VERTS, ninv == 0 or ninv > NH3D_SKIN_MAX_JOINTS, ni == 0
+/// or ni > NH3D_SKIN_MAX_IDX, any index >= nv, or a latched/failed creation.
+/// REQUIRES an initialized host (device + queue) ONLY - render-independent
+/// (no cap bit). Prefer the hd_compute_skin_setup wrapper.
+int nh3d_compute_skin_setup(const Nh3dHost *h, const float *verts, uint64_t nv,
+                            const float *attrs, const float *invbind, uint64_t ninv,
+                            const uint16_t *idx, uint64_t ni);
+
+/// Arc C part 5: advance the skeleton ONE frame - uploads njoints joint world
+/// matrices (column-major 16 f32 each; every entry must be finite) and runs
+/// BOTH compute kernels in ONE submit: the palette pass (palette[j] =
+/// poses[j]*invbind[j], j < njoints) THEN the vertex-skin pass (the LBS blend
+/// over the seeded vertex stream), as TWO compute passes in ONE command
+/// encoder (the probe's chaining verdict: the pass boundary synchronizes the
+/// palette write before the skin read; back-to-back unfenced submits are NOT
+/// safe for this dependency class). Fire-and-forget (no readback - consumers
+/// use the readback entry or the render entry). FAIL-CLOSED REFUSALS (rc
+/// form): NULL host/device/queue/poses, the lane NOT LIVE (the pre-setup U2
+/// form), njoints == 0 or > NH3D_SKIN_MAX_JOINTS, njoints > the seeded ninv
+/// (a pose past the inverse-bind set would read unseeded palette slots), a
+/// non-finite pose entry, or a latched/failed creation. REQUIRES an initialized
+/// host (device + queue) ONLY. Prefer the hd_compute_skin_pose wrapper.
+int nh3d_compute_skin_pose(const Nh3dHost *h, const float *poses, uint64_t njoints);
+
+/// Arc C part 5: read back the current GPU state as [palette(njoints*16 f32) |
+/// skinned verts(nv*8 f32)] (the last pose's outputs) through the dedicated
+/// staging buffer (the R99 submit->map->poll->copy->unmap ordering; the
+/// staging is dedicated to this lane). COUNT FORM: returns the f32 count
+/// written (>0) or 0 (refusal/failure - NULL host/device/queue/out, max_f32 ==
+/// 0, the lane NOT LIVE, the PRE-POSE U2 form (no successful pose yet), max_
+/// f32 < the total, or a latched/failed creation). `out` must hold at least
+/// max_f32 floats. Blocks until the copies complete (C-side device poll).
+/// REQUIRES an initialized host (device + queue) ONLY. Prefer the
+/// hd_compute_skin_readback wrapper.
+int nh3d_compute_skin_readback(const Nh3dHost *h, float *out, uint64_t max_f32);
+
+/// Arc C part 5: render the skinned vertex stream into the scene target
+/// through the DEDICATED skinning pipeline - the mesh-lane consumer: the
+/// compute-written vout buffer (Storage|VERTEX|COPY_SRC) binds as a VERTEX
+/// BUFFER at the stride-32 mesh layout, indexed by DrawIndexed from the
+/// dedicated index buffer. `vp`: the column-major 16-float view-projection
+/// (the view_proj convention); `color`: the flat 4-float output color (the
+/// fragment stage passes it through - unshaded; shading integration is a
+/// documented gap item). The render lane's resources (module/pipeline/bind
+/// group/uniform) are created LAZILY on the first live call (counter-gated;
+/// the render-lane latch is DISJOINT from the compute lane's). THE clear_first
+/// convention is the R127-R129 view-render precedent (1 clears the scene
+/// attachment to the standing clear value AND the light target to black opaque
+/// for the fs_comp pure passthrough; 0 loads them). NO depth attachment
+/// (documented: the skinning lane draws without depth interaction - depth
+/// integration is a gap item). FAIL-CLOSED REFUSALS (rc form: 0 = success, 1 =
+/// refusal/failure): NULL host/device/queue/scene_view/vp/color, clear_first
+/// outside {0,1}, the lane NOT LIVE (the pre-setup U2 form), the PRE-POSE U2
+/// form (no successful pose yet - never draws undefined skinned content), a
+/// non-finite vp/color entry, or a latched/failed creation. REQUIRES the
+/// standard draw-prerequisite class (nh3d_ensure; the hd_ wrapper checks cap
+/// bit0). Prefer the hd_compute_skin_render wrapper.
+int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *color,
+                             int clear_first);
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

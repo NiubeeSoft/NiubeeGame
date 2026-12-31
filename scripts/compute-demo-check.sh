@@ -46,6 +46,20 @@
 #     determinism diff=0 + BOTH particle artifacts (/tmp/compute-demo-particles.
 #     bin 128 bytes LE f32; /tmp/compute-demo-pview.bin 16384 bytes BGRA) BYTE-
 #     IDENTICAL across runs, and the particle invalid-input fail-closed battery;
+#   - the SKINNING section (Arc C deepening part 5 - the GPU-skinning consumer:
+#     compute-written bone palette + skinned vertices consumed through the
+#     mesh lane's stride-32 vertex layout via a Storage|VERTEX buffer) holds:
+#     the pre-lane refusals (render/pose/readback before setup - U2 forms), the
+#     invalid-input battery (empty/odd streams, OOB index, bad vp length), the
+#     frame-0/1/2 EXACT readback oracles on the dyadic-exact schedule (identity
+#     / T(0.5,0.25,0) / Ry(90-deg) poses - BIT-EXACT vs the CPU mirror, zero
+#     FMA exposure; frame 2 is the matrix-multiply witness), the frame-0 pixel
+#     census pin (lit=338 - the rasterization census of the compute-written
+#     vertex stream) + non-vacuity, the PIXEL MOTION witness (the T-pose frame
+#     differs: changed=723 bytes), the determinism diff=0 (re-setup + re-pose),
+#     and BOTH skinning artifacts (/tmp/compute-demo-skin.bin 320 bytes LE f32
+#     [palette | skinned verts]; /tmp/compute-demo-skinview.bin 16384 bytes
+#     BGRA) BYTE-IDENTICAL across runs;
 #   - the PART-4 section (Arc C deepening part 4 - the TILED COVERAGE pass +
 #     the indirect dispatch) holds: the cover-view-before-cover refusal (U2
 #     form; the pre-seed forms are pinned host-side by the zpre run), the
@@ -171,7 +185,22 @@ for w in \
   "compute-demo: cover scale lit=4096" \
   "compute-demo: cover scale n=1024 production-scale witness" \
   "compute-demo: cover determinism diff=0" \
-  "compute-demo: wrote /tmp/compute-demo-indirect.bin"; do
+  "compute-demo: wrote /tmp/compute-demo-indirect.bin" \
+  "compute-demo: skin pre-lane refused" \
+  "compute-demo: skin invalid input refused" \
+  "compute-demo: skin frame0 oracle mismatches=0" \
+  "compute-demo: probe skin-pal0-0 out=1.0 expect=1.0 ok=true" \
+  "compute-demo: probe skin-pal0-12 out=0.0 expect=0.0 ok=true" \
+  "compute-demo: probe skin-vert0-x out=-1.0 expect=-1.0 ok=true" \
+  "compute-demo: probe skin-vert0-y out=0.0 expect=0.0 ok=true" \
+  "compute-demo: skin frame0 lit=338" \
+  "compute-demo: skin frame0 non-vacuous" \
+  "compute-demo: wrote /tmp/compute-demo-skinview.bin" \
+  "compute-demo: skin frame1 oracle mismatches=0" \
+  "compute-demo: skin pixel motion changed=417" \
+  "compute-demo: skin frame2 oracle mismatches=0" \
+  "compute-demo: skin determinism diff=0" \
+  "compute-demo: wrote /tmp/compute-demo-skin.bin"; do
   if ! grep -q "$w" "$WORK/run1.log"; then
     echo "FAIL: witness '$w' missing from run 1"
     exit 1
@@ -248,6 +277,27 @@ if [ "$(wc -c < /tmp/compute-demo-coview.bin | tr -d ' ')" != "16384" ]; then
   exit 1
 fi
 cp /tmp/compute-demo-coview.bin "$WORK/coview1.bin"
+# Skinning-section artifacts: the final-frame state readback ([palette |
+# skinned verts] = 80 f32 = 320 bytes LE) and the frame-0 skinning view
+# (64*64*4 = 16384 BGRA bytes).
+if [ ! -f /tmp/compute-demo-skin.bin ]; then
+  echo "FAIL: skin state artifact missing"
+  exit 1
+fi
+if [ "$(wc -c < /tmp/compute-demo-skin.bin | tr -d ' ')" != "320" ]; then
+  echo "FAIL: skin state artifact wrong size"
+  exit 1
+fi
+cp /tmp/compute-demo-skin.bin "$WORK/skin1.bin"
+if [ ! -f /tmp/compute-demo-skinview.bin ]; then
+  echo "FAIL: skin view artifact missing"
+  exit 1
+fi
+if [ "$(wc -c < /tmp/compute-demo-skinview.bin | tr -d ' ')" != "16384" ]; then
+  echo "FAIL: skin view artifact wrong size"
+  exit 1
+fi
+cp /tmp/compute-demo-skinview.bin "$WORK/skinview1.bin"
 
 echo "== compute-demo: run 2 (artifact-level determinism) =="
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/compute-demo" > "$WORK/run2.log" 2>&1
@@ -262,6 +312,8 @@ cp /tmp/compute-demo-particles.bin "$WORK/particles2.bin"
 cp /tmp/compute-demo-pview.bin "$WORK/pview2.bin"
 cp /tmp/compute-demo-indirect.bin "$WORK/indirect2.bin"
 cp /tmp/compute-demo-coview.bin "$WORK/coview2.bin"
+cp /tmp/compute-demo-skin.bin "$WORK/skin2.bin"
+cp /tmp/compute-demo-skinview.bin "$WORK/skinview2.bin"
 if ! cmp -s "$WORK/demo1.bin" "$WORK/demo2.bin"; then
   echo "FAIL: raw artifact differs across runs (non-deterministic output)"
   exit 1
@@ -286,5 +338,13 @@ if ! cmp -s "$WORK/coview1.bin" "$WORK/coview2.bin"; then
   echo "FAIL: coverage view artifact differs across runs (non-deterministic coverage render)"
   exit 1
 fi
+if ! cmp -s "$WORK/skin1.bin" "$WORK/skin2.bin"; then
+  echo "FAIL: skin state artifact differs across runs (non-deterministic skinning)"
+  exit 1
+fi
+if ! cmp -s "$WORK/skinview1.bin" "$WORK/skinview2.bin"; then
+  echo "FAIL: skin view artifact differs across runs (non-deterministic skinning render)"
+  exit 1
+fi
 
-echo "compute-demo-check: ALL GREEN (native $OS; raw LE-f32 + interop BGRA + particle state/view + indirect state/coverage view artifacts byte-identical across runs)"
+echo "compute-demo-check: ALL GREEN (native $OS; raw LE-f32 + interop BGRA + particle state/view + indirect state/coverage view + skin state/view artifacts byte-identical across runs)"

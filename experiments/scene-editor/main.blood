@@ -162,8 +162,35 @@ namespace scene.editor
 // the selected node owns add-layers). Windowed additive fades (weight ramps),
 // captured-pose references and preview-pose application remain documented
 // follow-ups.
+//
+// BEZIER/EASE CURVE VIEW + MODE EDITING (Arc D deepening part 10): the
+// timeline pane grows a CURVE VIEW - the active channel's interpolated-value
+// profile over the active clip's duration, plotted as a per-column polyline
+// sampled through the CORE curve functions (se_anim_curve_at /
+// se_anim_curve_range: the same se_anim_time_at / se_anim_value_at /
+// se_anim_qvalue_at kernels play samples through, so the painted curve IS the
+// sampling chain by construction). Each column paints in its OWNING segment's
+// ease-mode color (five-hue palette: LINEAR cyan / STEP magenta / EASE_IN
+// yellow / EASE_OUT red / EASE_IN_OUT teal - countable per mode by the pixel
+// probes); rotation channels plot the sampled quaternion's qw component (the
+// documented representative - qw = cos(theta/2) mirrors the angle profile for
+// shortest-arc slerp; the label says ROT:QW). Editing: 'm' cycles the ease
+// mode of the key UNDER the scrub cursor (the owning key - last key with time
+// <= cursor, the same rule the color attribution uses, so display and edit
+// agree); the grammar twin is `animease <node> <clip> <chan> <t> <mode>` (and
+// the rot lane `<node> <clip> rot <t> <mode>` - both lanes keep the SAME
+// 6-token arity, "rot" occupying the channel slot). Both forms converge on
+// the core ease-edit ops (se_anim_key_ease / se_anim_qkey_ease: exact-time
+// targeting, LINEAR stores .None byte-neutrally, SNAP history, refusals
+// doc-untouched) and join the play lock (the uniformity precedent). FREE-FORM
+// Bezier control points are DEFERRED with the design sketch recorded on
+// se_anim_key_ease's schema-cost assessment (per-key handle offsets need an
+// omit_empty Option surface or a sparse name-keyed list - the index-keyed
+// variant is the campaign's recurring defect class - plus a new interpolation
+// path preserving the bit-exact key-hit contract; the fixed-mode vocabulary
+// ships first as the editor-gap item's visualization + mode-edit MVP).
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -200,6 +227,14 @@ const SE_APP_ANIM_KEYAT: u64 = 108u64
 const SE_APP_ANIM_CLIP_CYCLE: u64 = 109u64
 const SE_APP_ANIM_TRACK_CYCLE: u64 = 110u64
 const SE_APP_ANIM_SEEK: u64 = 111u64
+// Ease-cycle twin (Arc D deepening part 10): 'm' cycles the ease mode of the
+// key under the scrub cursor (the curve-view arc's editing surface). Carries
+// no payload (the loop resolves node/clip/channel from the session selection
+// and the loop-owned UI state, and the target key from the cursor time). Sits
+// in the pseudo-op range, so the play-mode edit lock covers it automatically
+// - matching the grammar family's explicit lock membership (se_op_play_locked),
+// so keyboard and script agree mid-play.
+const SE_APP_ANIM_EASE_CYCLE: u64 = 112u64
 /// Base of the app pseudo-op range: EVERY pseudo-op (nudges + interactive
 /// edit twins) is edit-family, so the play-mode edit lock treats
 /// `op >= SE_APP_PSEUDO_BASE` as locked on top of the core predicate
@@ -392,10 +427,12 @@ fn se_op_name(op: u64) -> str {
     if op == niubee.runtime.SE_OP_ANIM_BLEND_CLEAR { return "animblendclear" }
     if op == niubee.runtime.SE_OP_ANIM_ADD_LAYER { return "animaddlayer" }
     if op == niubee.runtime.SE_OP_ANIM_ADD_LAYER_CLEAR { return "animaddlayerclear" }
+    if op == niubee.runtime.SE_OP_ANIM_KEY_EASE { return "animease" }
     if op == SE_APP_ANIM_KEYAT { return "animkeyat" }
     if op == SE_APP_ANIM_CLIP_CYCLE { return "animclipcycle" }
     if op == SE_APP_ANIM_TRACK_CYCLE { return "animtrackcycle" }
     if op == SE_APP_ANIM_SEEK { return "animseek" }
+    if op == SE_APP_ANIM_EASE_CYCLE { return "animease" }
     if op == SE_APP_NUDGE_X { return "nudge-x" }
     if op == SE_APP_NUDGE_Y { return "nudge-y" }
     if op == SE_APP_EDIT_OPEN_RENAME { return "editopen-rename" }
@@ -1246,6 +1283,105 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         say("[se] refused op=animkeyat node=${node} clip=${clip} ch=${chan} reason=refused\n")?
         return niubee.runtime.SE_REFUSED
     }
+    // ------------------------------------------------ Ease-cycle twin ---
+    // Arc D deepening part 10 ('m'): cycle the ease mode of the key UNDER the
+    // scrub cursor - the curve-view arc's keyboard editing surface. Target
+    // resolution: node from the selection, clip from the loop-owned active
+    // clip (core recovery form), channel from the loop-owned active channel;
+    // the TARGET KEY is the LAST key whose time is <= the cursor (the owning
+    // key - the same rule the curve view's color attribution uses, so display
+    // and edit agree by construction). The new mode walks the vocabulary via
+    // se_ease_next (LINEAR -> STEP -> IN -> OUT -> IN_OUT -> LINEAR) and the
+    // commit delegates to the core op (se_anim_key_ease / se_anim_qkey_ease),
+    // so persistence, sorted-key discipline, SNAP history and every refusal
+    // form match the grammar path BY CONSTRUCTION. The marker prints the mode
+    // WORDS (deterministic, grep-friendly witnesses).
+    if op == SE_APP_ANIM_EASE_CYCLE {
+        if sess.selected == niubee.runtime.SE_NO_SEL || sess.selected >= sess.doc.nodes.len() {
+            say("[se] refused op=animease reason=noselection\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let node = sess.doc.nodes[sess.selected].name.clone()
+        let clip = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
+        if clip.len() == 0u64 {
+            say("[se] refused op=animease node=${node} reason=noclip\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let ci = se_clip_index_of(sess, node.clone(), clip.clone())
+        let a = sess.doc.anims[ci.to_u64()]
+        let chan = niubee.runtime.se_anim_active_chan(a, eui.anim_chan.clone())
+        let t = eui.anim_cursor
+        if chan == "rot" {
+            // Rotation lane: the owning qkey under the cursor (last qkey with
+            // time <= cursor); the commit routes to the qkey-ease op.
+            let ti = 0u64
+            let found_t = false
+            let found_ti = 0u64
+            while ti < a.tracks.len() {
+                if a.tracks[ti].channel == "rot" { found_t = true; found_ti = ti }
+                ti = ti + 1u64
+            }
+            if !found_t {
+                say("[se] refused op=animease node=${node} clip=${clip} ch=rot reason=notrack\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            let ki = 0u64
+            let found_k = false
+            let found_ki = 0u64
+            while ki < a.tracks[found_ti].qkeys.len() {
+                if a.tracks[found_ti].qkeys[ki].t <= t { found_k = true; found_ki = ki }
+                ki = ki + 1u64
+            }
+            if !found_k {
+                say("[se] refused op=animease node=${node} clip=${clip} ch=rot t=${niubee.runtime.se_fmt_num(t)} reason=nokey\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            let cur_mode = niubee.runtime.se_ease_mode_of(a.tracks[found_ti].qkeys[found_ki].ease)
+            let next_mode = niubee.runtime.se_ease_next(cur_mode)
+            let kt = a.tracks[found_ti].qkeys[found_ki].t
+            let ok = niubee.runtime.se_anim_qkey_ease(mut sess, node.clone(), clip.clone(), kt, next_mode)
+            if ok {
+                say("[se] anim ease node=${node} clip=${clip} ch=rot t=${niubee.runtime.se_fmt_num(kt)} from=${se_ease_label(cur_mode)} to=${se_ease_label(next_mode)}\n")?
+                return niubee.runtime.SE_OK
+            }
+            say("[se] refused op=animease node=${node} clip=${clip} ch=rot reason=refused\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        // Scalar lane: the owning key under the cursor (last key with time <=
+        // cursor); the commit routes to the scalar-ease op.
+        let ti = 0u64
+        let found_t = false
+        let found_ti = 0u64
+        while ti < a.tracks.len() {
+            if a.tracks[ti].channel == chan { found_t = true; found_ti = ti }
+            ti = ti + 1u64
+        }
+        if !found_t {
+            say("[se] refused op=animease node=${node} clip=${clip} ch=${chan} reason=notrack\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let ki = 0u64
+        let found_k = false
+        let found_ki = 0u64
+        while ki < a.tracks[found_ti].keys.len() {
+            if a.tracks[found_ti].keys[ki].t <= t { found_k = true; found_ki = ki }
+            ki = ki + 1u64
+        }
+        if !found_k {
+            say("[se] refused op=animease node=${node} clip=${clip} ch=${chan} t=${niubee.runtime.se_fmt_num(t)} reason=nokey\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let cur_mode = niubee.runtime.se_ease_mode_of(a.tracks[found_ti].keys[found_ki].ease)
+        let next_mode = niubee.runtime.se_ease_next(cur_mode)
+        let kt = a.tracks[found_ti].keys[found_ki].t
+        let ok = niubee.runtime.se_anim_key_ease(mut sess, node.clone(), clip.clone(), chan.clone(), kt, next_mode)
+        if ok {
+            say("[se] anim ease node=${node} clip=${clip} ch=${chan} t=${niubee.runtime.se_fmt_num(kt)} from=${se_ease_label(cur_mode)} to=${se_ease_label(next_mode)}\n")?
+            return niubee.runtime.SE_OK
+        }
+        say("[se] refused op=animease node=${node} clip=${clip} ch=${chan} reason=refused\n")?
+        return niubee.runtime.SE_REFUSED
+    }
     // Pure document ops: core dispatch.
     return niubee.runtime.se_apply(mut sess, cmd)
 }
@@ -1319,6 +1455,13 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 43 }, ui.Mods {}, .AnimSeekR)      // + (shift-=): cursor forward
         v.key(ui.KeyIn.Home, ui.Mods {}, .AnimSeekHome)              // Home: cursor to 0
         v.key(ui.KeyIn.End, ui.Mods {}, .AnimSeekEnd)                // End: cursor to duration
+        // Ease-cycle (Arc D deepening part 10): 'm' cycles the ease mode of
+        // the key under the scrub cursor (the curve-view arc's editing key -
+        // free: the standing bindings are a/z/y/s/n/o/f/e/r/p/k/c/t/,/./[/]/-
+        // /=/+ plus arrows/F2/F5/Tab/Del/Enter/Esc/Backspace/Home/End; 109 is
+        // unbound). The grammar twin is `animease <node> <clip> <chan> <t>
+        // <mode>`; both converge on the core ease-edit op.
+        v.key(ui.KeyIn.Char { ch: 109 }, ui.Mods {}, .AnimEaseCycle) // m: cycle ease mode at cursor
     }
     let root = v.style(ui.Style { bg: .Some(ui.Color.srgb(16u8, 18u8, 28u8, 1.0)), pad: ui.Insets.all(0.0) })
     v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
@@ -1355,6 +1498,19 @@ fn se_sel_label(v: u64) -> str {
     let s = ""
     std.text.push_u64(mut s, v)
     return s
+}
+
+/// Ease-mode word for the 'm' cycle markers (Arc D deepening part 10): the
+/// inverse of the se_ease_word whitelist's readable side - the marker witnesses
+/// print mode WORDS (linear/step/easein/easeout/easeinout), never bare numbers.
+/// Unknown modes fall back to "linear" (the fail-safe label; validation gates
+/// refuse unknown values upstream on every live path).
+fn se_ease_label(mode: u64) -> str {
+    if mode == niubee.runtime.SE_EASE_STEP { return "step".clone() }
+    if mode == niubee.runtime.SE_EASE_IN { return "easein".clone() }
+    if mode == niubee.runtime.SE_EASE_OUT { return "easeout".clone() }
+    if mode == niubee.runtime.SE_EASE_IN_OUT { return "easeinout".clone() }
+    return "linear".clone()
 }
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
@@ -1459,6 +1615,9 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .AnimSeekR => { st_push_act(mut s, SE_APP_ANIM_SEEK, 1u64) }
         .AnimSeekHome => { st_push_act(mut s, SE_APP_ANIM_SEEK, 2u64) }
         .AnimSeekEnd => { st_push_act(mut s, SE_APP_ANIM_SEEK, 3u64) }
+        // Ease-cycle queues through the SAME packed FIFO into the same
+        // se_run_cmd dispatch (Arc D deepening part 10).
+        .AnimEaseCycle => { st_push_act(mut s, SE_APP_ANIM_EASE_CYCLE, 0u64) }
     }
     move cmds
 }

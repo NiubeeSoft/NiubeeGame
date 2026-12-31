@@ -73,6 +73,22 @@ const TL_TX1: u64 = 946u64
 const TL_ROW_Y: u64 = 396u64
 const TL_ROW_H: u64 = 22u64
 const TL_MAX_ROWS: u64 = 7u64
+// Curve-view geometry (Arc D deepening part 10): the value-profile graph in
+// the timeline pane's LOWER band - the SAME time axis as the track rows
+// (x = TL_TX0..TL_TX1), framed at y CV_Y0..CV_Y1. Chosen below the 4-row
+// common case (rows end at y 482 for four tracks) so NO existing probe region
+// collides with the painted curve; documents carrying 5-7 tracks see the
+// curve frame overlap their lower rows (markers and cursor paint LAST and
+// stay countable - the documented visual limitation; a dedicated resizable
+// pane is the Godot-class follow-up). Interior plot columns span
+// TL_TX0+1..TL_TX1-1 (CV_NC = 271 columns, u = j / (CV_NC - 1)); interior
+// plot rows span CV_Y0+1..CV_Y1-1 (55 rows; frac maps onto 54 steps).
+const CV_Y0: u64 = 498u64
+const CV_Y1: u64 = 554u64
+const CV_NC: u64 = 271u64
+/// Curve label row (the channel the curve plots; sits in the pane's slack
+/// band above the frame for <= 4-track documents).
+const CV_LABEL_Y: u64 = 486u64
 
 // Palette (dark editor chrome).
 const BG_R: u8 = 22u8
@@ -126,6 +142,52 @@ const BLEND_B: u8 = 200u8
 const ADDL_R: u8 = 230u8
 const ADDL_G: u8 = 180u8
 const ADDL_B: u8 = 60u8
+// Curve-view MODE palette (Arc D deepening part 10): one hue per ease mode,
+// each distinct from EVERY chrome color (WARN orange markers, cursor white,
+// ease green pips, BLEND violet shade, ADDL amber pips, accent blue, dim
+// gray axis, ink white) AND from the other four, so the pixel probes count
+// each mode's painted region as its own witness:
+//   LINEAR     (70, 190, 230)  sky cyan   - the default shape, the calmest hue
+//   STEP       (235, 95, 210)  magenta    - the hold-left jump, the loudest hue
+//   EASE_IN    (245, 225, 95)  yellow     - the slow-start curve
+//   EASE_OUT   (245, 100, 100) red        - the slow-finish curve
+//   EASE_IN_OUT (60, 230, 170) teal       - the S-curve
+// Hue family spread keeps human readability (cyan/magenta/yellow/red/teal
+// occupy disjoint sectors); exact-RGB distinctness is what the probes pin.
+const CV_LIN_R: u8 = 70u8
+const CV_LIN_G: u8 = 190u8
+const CV_LIN_B: u8 = 230u8
+const CV_STP_R: u8 = 235u8
+const CV_STP_G: u8 = 95u8
+const CV_STP_B: u8 = 210u8
+const CV_IN_R: u8 = 245u8
+const CV_IN_G: u8 = 225u8
+const CV_IN_B: u8 = 95u8
+const CV_OUT_R: u8 = 245u8
+const CV_OUT_G: u8 = 100u8
+const CV_OUT_B: u8 = 100u8
+const CV_IO_R: u8 = 60u8
+const CV_IO_G: u8 = 230u8
+const CV_IO_B: u8 = 170u8
+
+/// One RGB triple (the curve palette's return shape - Copy POD).
+@derive(Copy) struct SeRgb {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+}
+
+/// Curve-view paint color per ease mode (Arc D deepening part 10): the mode's
+/// hue from the palette above; unknown modes fall back to the LINEAR cyan
+/// (fail-safe, mirroring se_ease_f's fallback - validation gates refuse
+/// unknown modes upstream on every live path).
+fn se_cv_mode_rgb(ease: u64) -> SeRgb {
+    if ease == niubee.runtime.SE_EASE_STEP { return SeRgb { r: CV_STP_R, g: CV_STP_G, b: CV_STP_B } }
+    if ease == niubee.runtime.SE_EASE_IN { return SeRgb { r: CV_IN_R, g: CV_IN_G, b: CV_IN_B } }
+    if ease == niubee.runtime.SE_EASE_OUT { return SeRgb { r: CV_OUT_R, g: CV_OUT_G, b: CV_OUT_B } }
+    if ease == niubee.runtime.SE_EASE_IN_OUT { return SeRgb { r: CV_IO_R, g: CV_IO_G, b: CV_IO_B } }
+    return SeRgb { r: CV_LIN_R, g: CV_LIN_G, b: CV_LIN_B }
+}
 
 /// Uppercase ASCII for the case-insensitive bitmap font (font.blood's
 /// charset has no folding; lowercase would paint as blanks). Fail-closed:
@@ -568,6 +630,19 @@ fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: n
 /// the play composition order base -> blend -> additive). Nodes without
 /// add-layers paint nothing extra: every pre-additive frame stays byte-
 /// identical (the additive-witness contract).
+///
+/// CURVE VIEW (Arc D deepening part 10): the active channel's interpolated-
+/// value profile over the active clip's duration plots as a per-column
+/// polyline in the pane's lower band (pass 1c - between the blend shading and
+/// the cursor), sampled through the CORE curve functions (se_anim_curve_at /
+/// se_anim_curve_range) so the painted curve IS the play sampling chain by
+/// construction. Each column paints in its OWNING segment's ease-mode color
+/// (the five-hue CV_* palette - countable per mode by the pixel probes); the
+/// 1px DIM frame + label row name the plotted channel (rot plots the sampled
+/// quaternion's qw - the documented representative component). Keyless active
+/// channels paint NOTHING (byte-identical-frame contract); documents with 5-7
+/// tracks see the frame overlap their lower rows (markers/cursor paint last
+/// and stay countable - the documented visual limitation).
 fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, anim_clip: str, anim_chan: str, anim_cursor: f32) {
     niubee.runtime.fb_fill_rect(mut fb, TL_X, TL_Y, TL_W, TL_H, PANEL_R, PANEL_G, PANEL_B)
     se_text(mut fb, "ANIM TIMELINE", (TL_X + 6u64).to_f32(), (TL_Y + 4u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
@@ -750,6 +825,74 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         }
         shi = shi + 1u64
     }
+    // Pass 1c - CURVE VIEW (Arc D deepening part 10): the active channel's
+    // interpolated-value profile over the active clip's duration, plotted as
+    // a per-column polyline through the CORE curve sampler (se_anim_curve_at /
+    // se_anim_curve_range - the SAME se_anim_time_at / se_anim_value_at /
+    // se_anim_qvalue_at kernels play samples through, so the painted curve IS
+    // the sampling chain by construction). Layout: a 1px DIM frame around the
+    // plot rect (x TL_TX0..TL_TX1, y CV_Y0..CV_Y1 - the shared time axis), a
+    // label row naming the plotted channel above it, and one sample per
+    // interior column (u = j / (CV_NC - 1)); each column paints a vertical
+    // span to its neighbor's row (no gaps on steep segments) in its OWNING
+    // segment's mode color (the core's attribution rule - display and the 'm'
+    // cycle agree by construction). VALUE scaling (documented, deterministic):
+    // the track's KEY range [lo, hi] maps onto the interior rows exactly (key
+    // extremes touch the edges; no padding); a FLAT track expands to [lo-1,
+    // lo+1] so its line paints at mid-height (se_anim_curve_range's rule).
+    // ROTATION channels plot the sampled quaternion's qw component (the
+    // documented representative - qw = cos(theta/2) mirrors the angle profile
+    // for shortest-arc slerp; the label says ROT:QW). Painted BEFORE the
+    // cursor and markers so those stay countable on top; nodes whose active
+    // channel has NO keys paint NOTHING (the byte-identical-frame contract -
+    // every keyless timeline stays exactly as before this arc).
+    let cv_range = niubee.runtime.se_anim_curve_range(d, nname.clone(), active.clone(), chan.clone())
+    if cv_range is .Some(rg) {
+        // Frame: 1px DIM border around the plot rect.
+        let fw = TL_TX1 - TL_TX0 + 1u64
+        let fh = CV_Y1 - CV_Y0 + 1u64
+        niubee.runtime.fb_fill_rect(mut fb, TL_TX0, CV_Y0, fw, 1u64, DIM_R, DIM_G, DIM_B)
+        niubee.runtime.fb_fill_rect(mut fb, TL_TX0, CV_Y1, fw, 1u64, DIM_R, DIM_G, DIM_B)
+        niubee.runtime.fb_fill_rect(mut fb, TL_TX0, CV_Y0, 1u64, fh, DIM_R, DIM_G, DIM_B)
+        niubee.runtime.fb_fill_rect(mut fb, TL_TX1, CV_Y0, 1u64, fh, DIM_R, DIM_G, DIM_B)
+        // Label row: which channel the curve plots (rot names the qw convention).
+        let clabel = "CURVE CH:".clone()
+        if chan == "rot" {
+            clabel = "CURVE ROT:QW".clone()
+        } else {
+            clabel.push(chan)
+        }
+        se_text(mut fb, clabel, (TL_X + 6u64).to_f32(), CV_LABEL_Y.to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
+        // Sample + plot: one column per interior pixel; vertical spans keep
+        // the polyline continuous. The value -> row mapping rounds like the
+        // markers ((x + 0.5).to_u64(), the house convention); frac clamps into
+        // [0, 1] defensively (the range comes from the same keys, so samples
+        // stay inside it except for hand-edited out-of-range data).
+        let vspan = rg.hi - rg.lo
+        let prev_y = -1i64
+        let j = 0u64
+        while j < CV_NC {
+            let u = j.to_f32() / (CV_NC - 1u64).to_f32()
+            let col_opt = niubee.runtime.se_anim_curve_at(d, nname.clone(), active.clone(), chan.clone(), u)
+            if col_opt is .Some(cc) {
+                let frac = (cc.v - rg.lo) / vspan
+                if frac < 0.0f32 { frac = 0.0f32 }
+                if frac > 1.0f32 { frac = 1.0f32 }
+                let yrow = (CV_Y1 - 1u64) - ((frac * (CV_Y1 - CV_Y0 - 2u64).to_f32()) + 0.5f32).to_u64()
+                let rgb = se_cv_mode_rgb(cc.ease)
+                let cx = TL_TX0 + 1u64 + j
+                if prev_y >= 0i64 {
+                    let ylo = if prev_y <= yrow.to_i64() { prev_y } else { yrow.to_i64() }
+                    let yhi = if prev_y <= yrow.to_i64() { yrow.to_i64() } else { prev_y }
+                    niubee.runtime.fb_fill_rect(mut fb, cx, ylo.to_u64(), 1u64, (yhi - ylo + 1i64).to_u64(), rgb.r, rgb.g, rgb.b)
+                } else {
+                    niubee.runtime.fb_set_pixel(mut fb, cx, yrow, rgb.r, rgb.g, rgb.b)
+                }
+                prev_y = yrow.to_i64()
+            }
+            j = j + 1u64
+        }
+    }
     // Pass 2 - the scrub cursor: 1px bright vertical line across the row band
     // (one row minimum so an empty clip still shows the playhead). Time -> x
     // uses the SAME rounded mapping as the markers (consistency by
@@ -803,11 +946,14 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         ay = ay + 6u64
     }
     // Footer: the binding hint (all glyphs present in the bitmap charset).
+    // The ease-cycle hint joins the base line (Arc D deepening part 10 - the
+    // curve view's editing key; the footer band is outside every existing
+    // probe region, so the extra hint changes no prior pixel witness).
     // Blend nodes append the shade legend (Arc D deepening part 8) - ONLY
     // when the node owns blends, so no-blend frames stay byte-identical.
     // Additive nodes append the layer legend (Arc D deepening part 9) under
     // the same rule (no-addlayer frames stay byte-identical).
-    let footer = "K:INSERT C:CLIP T:TRACK -= SEEK HOME/END"
+    let footer = "K:INSERT C:CLIP T:TRACK -= SEEK M:EASE HOME/END"
     if blends.len() > 0u64 { footer.push(" SHADED:BLENDS") }
     if addlayers.len() > 0u64 { footer.push(" ADD:LAYERS") }
     se_text(mut fb, footer, (TL_X + 6u64).to_f32(), (TL_Y + TL_H - 12u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)

@@ -214,6 +214,38 @@ pub const SE_OP_ANIM_BLEND_CLEAR: u64 = 36u64
 //                   animblendclear precedent).
 pub const SE_OP_ANIM_ADD_LAYER: u64 = 37u64
 pub const SE_OP_ANIM_ADD_LAYER_CLEAR: u64 = 38u64
+// Animation-EASE-EDIT opcodes (Arc D deepening part 10): the per-key ease-mode
+// EDITOR family - the curve-view arc's authoring surface. Like the authoring
+// ops above these are PURE document ops - they dispatch through se_apply like
+// animblend - and they join the play-mode edit lock (authoring during play
+// refuses fail-closed, reason=playing; the uniformity precedent R125/R127/
+// R128/R129). Grammar:
+//   animease <node> <clip> <chan> <t> <mode>
+//           Set the ease mode of the key at EXACT time t on (node, clip,
+//           chan): the mode shapes the segment STARTING at that key (the
+//           R127 convention), so editing a key's mode reshapes its outgoing
+//           segment - the curve view repaints the new shape immediately.
+//           Exact-time targeting: the key whose stored time equals t (first
+//           match on duplicates - the equal-times-before insert policy);
+//           absent key refuses (reason=refused at the app layer; the op
+//           returns false). The mode word takes the SAME se_ease_word
+//           whitelist at parse time (unknown word = badline); LINEAR stores
+//           .None (byte-neutral authoring, the R127 discipline). Numeric
+//           tokens take the STRICT se_parse_num gate (negative t parses as
+//           legal SHAPE but refuses - no key lives at negative time; the
+//           animseek responsibility split).
+//   animease <node> <clip> rot <t> <mode>
+//           Rotation lane (the R126 lane-routing precedent): "rot" occupies
+//           the channel slot itself, so BOTH lanes keep the SAME 6-token
+//           arity (unlike animkey's component-count split) and route to the
+//           quaternion qkey lane. Component channel words stay refused
+//           everywhere (the unit-invariant defect class).
+pub const SE_OP_ANIM_KEY_EASE: u64 = 39u64
+/// Ease-vocabulary size (Arc D deepening part 10): SE_EASE_MAX + 1 - the
+/// modulus of the keyboard mode-cycle (LINEAR -> STEP -> IN -> OUT -> IN_OUT
+/// -> LINEAR). Declared here (not derived from the schema constants at use
+/// sites) so the cycle arithmetic has ONE named domain.
+pub const SE_EASE_COUNT: u64 = 5u64
 /// Scrub-cursor step (seconds): dyadic-exact (0.25), so repeated stepping from
 /// any dyadic start accumulates without rounding drift (the hand-computed
 /// witness contract; TICK_DT's non-dyadic 1/60 would not guarantee it).
@@ -600,6 +632,36 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         c.a = toks[1].clone()
         c.b = toks[2].clone()
         c.c = toks[3].clone()
+        return .Some(c)
+    }
+    // Animation-ease-edit grammar (Arc D deepening part 10): animease takes
+    // the node + clip names, the target key time and the new ease mode word -
+    // EXACTLY 6 tokens in BOTH lanes (unlike animkey's arity split, "rot"
+    // occupies the channel slot itself, so the token count never changes; the
+    // R126 lane-routing precedent rides the channel WORD instead of the arity).
+    // The channel word validates HERE: "rot" routes to the quaternion qkey
+    // lane, position channels against the se_anim_channel_ok whitelist
+    // (fail-closed at parse); component channel words stay refused everywhere
+    // (the unit-invariant defect class). The time token takes the STRICT
+    // se_parse_num gate (exponent forms, garbage and non-finite results are
+    // badline at PARSE; negative t parses as legal SHAPE but the OP refuses
+    // it - no key lives at negative time, the animseek responsibility split).
+    // The mode word validates against the se_ease_word whitelist at PARSE time
+    // (unknown word = badline, the R127 trailing-word precedent). Arity exact
+    // like every other opcode.
+    if op == "animease" {
+        if toks.len() != 6u64 { return .None }
+        if toks[3] != "rot" && !se_anim_channel_ok(toks[3]) { return .None }
+        let t_opt = se_parse_num(toks[4])
+        if t_opt.is_none() { return .None }
+        let m_opt = se_ease_word(toks[5])
+        if m_opt.is_none() { return .None }
+        c.op = SE_OP_ANIM_KEY_EASE
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.c = toks[3].clone()
+        c.num = t_opt ?? 0.0f32
+        c.ease = m_opt ?? 0u64
         return .Some(c)
     }
     if op == "rename" {
@@ -1742,6 +1804,18 @@ pub fn se_ease_mode_of(e: Option<u64>) -> u64 {
     return SE_EASE_LINEAR
 }
 
+/// Advance one step through the ease vocabulary (Arc D deepening part 10):
+/// LINEAR -> STEP -> EASE_IN -> EASE_OUT -> EASE_IN_OUT -> LINEAR (the
+/// keyboard mode-cycle's arithmetic). Fail-safe on unknown modes: anything at
+/// or above SE_EASE_COUNT RESETS to LINEAR (hand-built tracks can carry
+/// unknown values past the validation gates; the cycle never propagates
+/// garbage - pressing the key on a garbage mode lands on the vocabulary's
+/// head, the se_ease_f fail-safe discipline composed for editing).
+pub fn se_ease_next(mode: u64) -> u64 {
+    if mode >= SE_EASE_COUNT { return SE_EASE_LINEAR }
+    return (mode + 1u64) % SE_EASE_COUNT
+}
+
 /// The per-key ease SHAPE kernel (Arc D deepening part 7): maps segment
 /// progress f in [0,1] to the eased progress f' the interpolator blends with.
 /// The mode applies to the segment STARTING at the owning key (the standard
@@ -1986,6 +2060,127 @@ pub fn se_anim_qkey_e(mut s: EditorSession, move node: str, move clip: str, t: f
         out_keys.push(SiAnimQKey { t: t, x: qx, y: qy, z: qz, w: qw, ease: e_opt })
     }
     s.doc.anims[ai].tracks[found_ti].qkeys = out_keys
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Set the EASE MODE of an existing scalar key (Arc D deepening part 10): the
+/// curve-view arc's authoring surface. Targets the key whose stored time EQUALS
+/// t (exact f32 equality - grammar-authored keys round-trip through the SAME
+/// se_parse_num gate, so identical decimals hit bit-identically; first match on
+/// duplicates, the equal-times-before insert policy). The new mode shapes the
+/// segment STARTING at the key (the R127 convention), so editing reshapes its
+/// outgoing segment - the curve view repaints immediately. LINEAR stores .None
+/// (byte-neutral authoring, the R127 discipline: an explicit "linear" word never
+/// writes a field into the saved document). One SNAPSHOT history entry per
+/// accepted edit (undo restores the prior mode byte-exactly). Refused on:
+/// non-whitelisted channel, ease above SE_EASE_MAX (fail-closed, mirroring the
+/// parse-time word whitelist and si_validate's code-4 gate - three gates, one
+/// domain), unknown clip/channel, NO KEY AT THE EXACT TIME (the fail-closed
+/// absent-target form, the animblendclear precedent), history capacity.
+///
+/// FREE-FORM BEZIER DEFERRAL (Arc D deepening part 10's staging decision, the
+/// R128 additive-deferral pattern): true per-segment control points need a
+/// schema extension PLUS a new interpolation path PLUS handle-editing UI. The
+/// cost assessment that deferred them this round:
+///   1. Schema: handles are 4 f32 offsets per key (in/out x/y). SiAnimKey is
+///      Copy + Json-derived; the R127 probe showed the encoder's omit_empty
+///      refuses non-Option scalars ("no empty value to skip"), so every handle
+///      field must be Option-wrapped (or live in a SPARSE side list). A sparse
+///      list keyed by KEY INDEX reintroduces the campaign's recurring
+///      index-keyed defect class (R125's prop-table lesson: inserts/removals
+///      need remap sweeps); a name/time-keyed list avoids remap but complicates
+///      lookup and duplicate-time disambiguation. Either shape is a real
+///      schema change with old-doc lenient-decode proofs owed.
+///   2. Interpolation: a cubic-Bezier path in the se_ease_f family must keep
+///      the bit-exact key-hit contract STRUCTURAL (endpoint bypass) and LINEAR
+///      neutrality bit-for-bit (handle-less keys sample through the existing
+///      kernels unchanged) - a new sampler lane with its own oracle battery.
+///   3. Validation: handle finiteness gates join si_validate's code-4 domain
+///      (hand-edited NaN handles must refuse play fail-closed).
+///   4. UI: keyboard-driven handle nudging needs app-side handle-selection
+///      state (which key, which side, which component) plus rendering of
+///      handle points and control arms - a second interaction layer on top of
+///      the cursor model.
+/// The fixed-mode vocabulary (this op + the curve view) ships first as the
+/// editor-gap item's visualization + mode-edit MVP; free-form handles are the
+/// documented follow-up once the schema shape is chosen deliberately.
+pub fn se_anim_key_ease(mut s: EditorSession, move node: str, move clip: str, move channel: str, t: f32, ease: u64) -> bool {
+    if !se_anim_channel_ok(channel) { return false }
+    if ease > SE_EASE_MAX { return false }
+    let hit = se_anim_find(s.doc, node.clone(), clip.clone())
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return false }
+    let ai = hit ?? 0u64
+    // Track lookup (found_ti captures the MATCHING slot - the walk-counter
+    // defect class the authoring ops pin).
+    let ti = 0u64
+    let found_t = false
+    let found_ti = 0u64
+    while ti < s.doc.anims[ai].tracks.len() {
+        if s.doc.anims[ai].tracks[ti].channel == channel { found_t = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found_t { return false }
+    // Exact-time key lookup (first match on duplicates).
+    let ki = 0u64
+    let found_k = false
+    let found_ki = 0u64
+    while ki < s.doc.anims[ai].tracks[found_ti].keys.len() {
+        if s.doc.anims[ai].tracks[found_ti].keys[ki].t == t { found_k = true; found_ki = ki }
+        ki = ki + 1u64
+    }
+    if !found_k { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    let e_opt: Option<u64> = if ease == SE_EASE_LINEAR { .None } else { .Some(ease) }
+    s.doc.anims[ai].tracks[found_ti].keys[found_ki].ease = e_opt
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Set the EASE MODE of an existing ROTATION key (Arc D deepening part 10):
+/// the quaternion twin of se_anim_key_ease - identical semantics over the
+/// "rot" track's qkeys lane (exact-time targeting, first match on duplicates,
+/// LINEAR stores .None, one SNAPSHOT entry, the same refusal forms). The eased
+/// slerp parameter composes through the untouched quat_slerp (the R127
+/// discipline), so the edit reshapes the rotation segment's timing only.
+pub fn se_anim_qkey_ease(mut s: EditorSession, move node: str, move clip: str, t: f32, ease: u64) -> bool {
+    if ease > SE_EASE_MAX { return false }
+    let hit = se_anim_find(s.doc, node.clone(), clip.clone())
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return false }
+    let ai = hit ?? 0u64
+    let ti = 0u64
+    let found_t = false
+    let found_ti = 0u64
+    while ti < s.doc.anims[ai].tracks.len() {
+        if s.doc.anims[ai].tracks[ti].channel == "rot" { found_t = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found_t { return false }
+    let ki = 0u64
+    let found_k = false
+    let found_ki = 0u64
+    while ki < s.doc.anims[ai].tracks[found_ti].qkeys.len() {
+        if s.doc.anims[ai].tracks[found_ti].qkeys[ki].t == t { found_k = true; found_ki = ki }
+        ki = ki + 1u64
+    }
+    if !found_k { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    let e_opt: Option<u64> = if ease == SE_EASE_LINEAR { .None } else { .Some(ease) }
+    s.doc.anims[ai].tracks[found_ti].qkeys[found_ki].ease = e_opt
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
         return false
@@ -2693,6 +2888,19 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
         let ok = se_anim_addlayer_clear(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone())
         return if ok { SE_OK } else { SE_REFUSED }
     }
+    // Animation-ease-edit ops (Arc D deepening part 10): pure document ops
+    // like the authoring family above - dispatched here, generic rc=1 refusal
+    // forms (the oracle suite pins the exact bool semantics; the app's play
+    // lock adds the reason=playing form on top during play). The "rot" channel
+    // word routes to the quaternion qkey lane (the animkey dispatch precedent).
+    if cmd.op == SE_OP_ANIM_KEY_EASE {
+        if cmd.c == "rot" {
+            let ok = se_anim_qkey_ease(mut s, cmd.a.clone(), cmd.b.clone(), cmd.num, cmd.ease)
+            return if ok { SE_OK } else { SE_REFUSED }
+        }
+        let ok = se_anim_key_ease(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone(), cmd.num, cmd.ease)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
     // The animation-timeline family (SE_OP_ANIM_SEEK / ANIM_KEYAT / CLIPSEL,
     // Arc D deepening part 5) has NO branch here on purpose: they are UI ops
     // (the cursor and the active clip/channel live app-side), so they fall
@@ -2941,6 +3149,187 @@ pub fn se_anim_qsample_at(d: SceneDoc, node: str, clip: str, t: f32) -> Option<Q
     if tr.qkeys.len() == 0u64 { return .None }
     let lt = se_anim_time_at(a, t)
     return .Some(se_anim_qvalue_at(tr, lt))
+}
+
+// ------------------------------------------------- Curve view sampling ---
+
+// Arc D deepening part 10: the CURVE VIEW's pure sampling layer - the timeline
+// pane's value-profile graph reads THROUGH these functions, so the painted
+// curve IS the play sampling chain by construction (the drawn pixels cannot
+// drift from what play renders: same se_anim_time_at time kernel, same
+// se_anim_value_at / se_anim_qvalue_at interpolators, same per-key ease modes).
+// READ-ONLY by design (the se_anim_sample_at discipline): the curve view never
+// writes anything; applying sampled poses to the EDIT session would violate
+// session neutrality (play mode's job).
+//
+// NORMALIZED TIME: callers pass u in [0, 1] (the renderer maps pixel columns
+// onto it); the raw clip-local time is u * duration through the clip's OWN
+// se_anim_time_at kernel - so LOOPING clips wrap at the right edge exactly as
+// play does (the last column samples t = 0 again: an honest visualization of
+// the wrap, documented), and non-looping clips hold their last value. Out-of-
+// range u clamps defensively (the renderer stays in [0, 1] by construction).
+//
+// SEGMENT EASE ATTRIBUTION (the color rule, decided + pinned): every sample
+// carries the ease mode of its OWNING key - the LAST key whose time is <= the
+// sample time (keys sort ascending). Interior columns thus take their
+// segment's LEFT key's mode (the shape owner, the R127 convention), and exact
+// key hits take the key's OWN mode - the outgoing segment it starts - which is
+// exactly the key the keyboard cycle ('m') edits at that column, so display
+// and edit agree BY CONSTRUCTION. Duplicate times resolve to the LEFTMOST
+// matching key position (the equal-times-before insert policy). The leading
+// clamp region (before the first key) adopts the first key's mode; the
+// trailing region past the last key takes the last key's mode - both are
+// constant-value regions, colored by their boundary key so EVERY column gets
+// a color (the values there never change, so the color only continues the
+// boundary segment's visual language).
+
+/// One plotted curve-view sample: the sampled value plus the ease mode owning
+/// the segment it sits in (the paint color source). Copy POD - the renderer
+/// consumes it per column.
+@derive(Copy) pub struct SeCurveCol {
+    /// Scalar lane: the track's interpolated value. ROTATION lane: the qw
+    /// component of the sampled slerp quaternion (the documented representative
+    /// component - qw = cos(theta/2) mirrors the rotation-angle profile for
+    /// shortest-arc slerp with |theta| <= pi; component plots of qx/qy/qz are
+    /// misleading for quaternions, the axis-mixing defect class).
+    pub v: f32
+    /// SE_EASE_* mode of the segment's LEFT key (the shape owner).
+    pub ease: u64
+}
+
+/// The curve view's value-range scaling box for one track: [lo, hi] over the
+/// track's KEY values (scalar lane: key values; rotation lane: qkey w
+/// components - the range comes from the KEYS, never from samples, so the
+/// mapping is deterministic and independent of column count). A FLAT track
+/// (hi == lo) expands to [lo - 1, lo + 1]: the flat line then paints at the
+/// plot's mid-height instead of degenerating to a zero-span division (the
+/// documented padding rule - no other padding: key extremes touch the plot
+/// edges exactly). None when the clip/track/keys are absent (the same missing
+/// forms as se_anim_sample_at).
+@derive(Copy) pub struct SeCurveRange {
+    pub lo: f32
+    pub hi: f32
+}
+
+/// Value-range resolver for the curve view (see SeCurveRange above). Pure over
+/// data - deterministic by construction.
+pub fn se_anim_curve_range(d: SceneDoc, node: str, clip: str, channel: str) -> Option<SeCurveRange> {
+    let hit = se_anim_find(d, node, clip)
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return .None }
+    let ai = hit ?? 0u64
+    let a = d.anims[ai]
+    let ti = 0u64
+    let found = false
+    let found_ti = 0u64
+    while ti < a.tracks.len() {
+        if a.tracks[ti].channel == channel { found = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found { return .None }
+    let tr = a.tracks[found_ti]
+    // Lane selection: the rotation lane reads qkeys' w components; every other
+    // channel reads scalar keys' values (the se_anim_sample_at lane split).
+    if channel == "rot" {
+        if tr.qkeys.len() == 0u64 { return .None }
+        let lo = tr.qkeys[0].w
+        let hi = tr.qkeys[0].w
+        let i = 1u64
+        while i < tr.qkeys.len() {
+            let w = tr.qkeys[i].w
+            if w < lo { lo = w }
+            if w > hi { hi = w }
+            i = i + 1u64
+        }
+        if hi == lo { return .Some(SeCurveRange { lo: lo - 1.0f32, hi: lo + 1.0f32 }) }
+        return .Some(SeCurveRange { lo: lo, hi: hi })
+    }
+    if tr.keys.len() == 0u64 { return .None }
+    let lo = tr.keys[0].v
+    let hi = tr.keys[0].v
+    let i = 1u64
+    while i < tr.keys.len() {
+        let v = tr.keys[i].v
+        if v < lo { lo = v }
+        if v > hi { hi = v }
+        i = i + 1u64
+    }
+    if hi == lo { return .Some(SeCurveRange { lo: lo - 1.0f32, hi: lo + 1.0f32 }) }
+    return .Some(SeCurveRange { lo: lo, hi: hi })
+}
+
+/// Segment-ease attribution over the SCALAR key lane (the private half of the
+/// curve sampler's color rule; see the section note). Owning-key walk: the
+/// LAST key with time <= t (display and the 'm' cycle agree by construction);
+/// the leading clamp region adopts the first key's mode; the defensive
+/// fallthrough returns LINEAR (unreachable for non-empty keys - the branches
+/// cover every t).
+fn se_curve_ease_scalar(keys: Vec<SiAnimKey>, t: f32) -> u64 {
+    let n = keys.len()
+    if n == 0u64 { return SE_EASE_LINEAR }
+    if t < keys[0].t { return se_ease_mode_of(keys[0].ease) }
+    let owner = 0u64
+    let i = 0u64
+    while i < n {
+        if keys[i].t <= t { owner = i }
+        i = i + 1u64
+    }
+    return se_ease_mode_of(keys[owner].ease)
+}
+
+/// Segment-ease attribution over the ROTATION qkey lane (the quaternion twin
+/// of se_curve_ease_scalar - identical owning-key rule, qkey times/modes).
+fn se_curve_ease_q(keys: Vec<SiAnimQKey>, t: f32) -> u64 {
+    let n = keys.len()
+    if n == 0u64 { return SE_EASE_LINEAR }
+    if t < keys[0].t { return se_ease_mode_of(keys[0].ease) }
+    let owner = 0u64
+    let i = 0u64
+    while i < n {
+        if keys[i].t <= t { owner = i }
+        i = i + 1u64
+    }
+    return se_ease_mode_of(keys[owner].ease)
+}
+
+/// Curve-view sample at normalized time u (Arc D deepening part 10): the
+/// painter-facing twin of se_anim_sample_at - same clip/track resolution, same
+/// se_anim_time_at loop-wrap/clamp-hold kernel over u * duration, then the
+/// SAME interpolator (se_anim_value_at scalar / se_anim_qvalue_at slerp with
+/// its qw readout). None on the same missing forms (clip/track/empty keys).
+/// The returned SeCurveCol.v is the scalar value (scalar lane) or the sampled
+/// quaternion's qw (rotation lane); SeCurveCol.ease is the segment's shape
+/// owner (the section note's attribution rule). Pure over data - the drawn
+/// curve matches the sampling kernel element-wise BY CONSTRUCTION (the oracle
+/// suite pins plotted values against direct sampler calls at pinned columns).
+pub fn se_anim_curve_at(d: SceneDoc, node: str, clip: str, channel: str, u: f32) -> Option<SeCurveCol> {
+    let uu = u
+    if uu < 0.0f32 { uu = 0.0f32 }
+    if uu > 1.0f32 { uu = 1.0f32 }
+    let hit = se_anim_find(d, node, clip)
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return .None }
+    let ai = hit ?? 0u64
+    let a = d.anims[ai]
+    let ti = 0u64
+    let found = false
+    let found_ti = 0u64
+    while ti < a.tracks.len() {
+        if a.tracks[ti].channel == channel { found = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found { return .None }
+    let tr = a.tracks[found_ti]
+    let lt = se_anim_time_at(a, uu * a.duration)
+    if channel == "rot" {
+        if tr.qkeys.len() == 0u64 { return .None }
+        let q = se_anim_qvalue_at(tr, lt)
+        return .Some(SeCurveCol { v: q.w, ease: se_curve_ease_q(tr.qkeys, lt) })
+    }
+    if tr.keys.len() == 0u64 { return .None }
+    return .Some(SeCurveCol { v: se_anim_value_at(tr, lt), ease: se_curve_ease_scalar(tr.keys, lt) })
 }
 
 // ------------------------------------------------- Clip blending ---
@@ -3549,6 +3938,9 @@ pub fn se_play_bodies(p: SePlay) -> u64 {
 /// The animation-BLEND family (ANIM_BLEND/ANIM_BLEND_CLEAR, Arc D deepening
 /// part 8) joins as pure document authoring ops (the ANIM_ADD/KEY/CLEAR
 /// precedent): frozen uniformly until STOP.
+/// The animation-EASE-EDIT family (ANIM_KEY_EASE, Arc D deepening part 10)
+/// joins as a pure document authoring op (the same precedent): reshaping a
+/// segment's ease mid-play would mutate the frozen document.
 /// NOT locked (view-only or play control): SELECT, the NAV family, STATUS,
 /// QUIT, PLAY/PLAYSTEP/STOP.
 /// The app adds its own pseudo-op range (nudges + interactive edit twins,
@@ -3590,4 +3982,8 @@ pub fn se_op_play_locked(op: u64) -> bool {
         // mid-play would mutate the frozen document.
         || op == SE_OP_ANIM_ADD_LAYER
         || op == SE_OP_ANIM_ADD_LAYER_CLEAR
+        // Ease-mode editing joins the lock (Arc D deepening part 10): same
+        // uniformity precedent - reshaping a segment's ease mid-play would
+        // mutate the frozen document.
+        || op == SE_OP_ANIM_KEY_EASE
 }

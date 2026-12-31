@@ -189,6 +189,20 @@ namespace niubee.runtime
 //      (Box2D velocity convention, pivot-axis effective mass + anchor-
 //      preserving template - the churn falsification record, island wake);
 //      fixed/prismatic/ball + warm-start deferred; see the B13 block)
+//   B14 persistent feature-attached manifolds            - LANDED (this arc:
+//      the cache IS the manifold store - records outlive one step's contact
+//      list via the idle/hysteresis counter (K = RIGID_CACHE_IDLE_MAX, sized
+//      by the Probe 1 drop-cause-split classifier: bounce separation gaps
+//      5-45 steps, ALL feature-recoverable), the sleeper invariant extended
+//      to idle records (preserve-drop), geometry fresh-from-kernel (88B
+//      records); PLUS the injection re-trial's decisive NEGATIVE result -
+//      V1 per-point combined injection keeps every witness clean and speeds
+//      transients (settle 16->10, 17->16; iters -12/-22%) but FAILS the
+//      pre-registered early-exit criterion: the at-rest iteration floor is
+//      solver RESIDUAL (mode-independent, ~16-17 passes), the increment
+//      store STARVES the injected carry, and the sleeper invariant empties
+//      the cache near rest - REVERTED with the full record, routing the next
+//      round to the block solver; see the B14 block)
 //
 // KNOWN V1 LIMITATIONS (follow-up candidates, documented not hidden):
 //   - No convex hulls. Kinematic bodies LANDED in B10 (their limits: no
@@ -223,15 +237,19 @@ namespace niubee.runtime
 //     iteration ceiling - measured: sph5 settles at tick 18 with >= 30
 //     iterations, never at 8-16). B11 attached geometric FEATURES to every
 //     cached manifold point and extended the cache key to (fid, kind,
-//     feature) - carries now follow their physical feature across clip-order
-//     permutations instead of misattaching by slot index (the B5
-//     falsification record's named prerequisite) - but the iteration-count
-//     dependence is STILL NOT removed: the manifolds rebuild from scratch each
-//     step, so feature transitions (reference-face flips, vertex-to-clip
-//     provenance changes) still drop carries, and the injection variants that
-//     would buy early exit remain rejected until PERSISTENT manifolds land
-//     (the B11 block's churn measurements quantify what feature attachment
-//     does and does not fix; a block solver remains the other route).
+//     feature); B14 made the records PERSISTENT (the cache IS the manifold
+//     store - carries survive contact gaps within the hysteresis window and
+//     re-deliver at re-contact when the feature matches). The iteration-count
+//     dependence is STILL NOT removed, now with the mechanism PINNED (the B14
+//     injection re-trial's negative result): the at-rest iteration floor is
+//     solver RESIDUAL jitter (mode-independent ~16-17 passes - no warm-start
+//     scheme touches it), the increment store starves injected carries, and
+//     the sleeper invariant empties the cache near rest. Feature transitions
+//     (reference-face flips, vertex-to-clip provenance changes) still drop
+//     carries (the B11 asymmetry - less warmth, never wrong warmth; the
+//     union-manifold variant defers). A BLOCK SOLVER (exact/near-exact solve)
+//     is the pinned route for the floor: it removes the residual that blocks
+//     both early exit and B12's island-sleep qualification.
 //   - Sleep wake propagation is contact-local (no island solver): a struck
 //     stack wakes gradually, one real-motion hop per step.
 //   - Removal (B9) does NOT wake former contact-neighbors: a body that was
@@ -1171,6 +1189,10 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
             if ra.feat[fi] != rb.feat[fi] { return false }
             fi = fi + 1u64
         }
+        // B14 lane: the hysteresis counter is simulation state (a restored or
+        // diverged record would deliver carries on a different schedule) -
+        // compared like every other lane.
+        if ra.idle != rb.idle { return false }
         ci = ci + 1u64
     }
     // B7 lanes: joints compared element-wise (every lane incl. the lam
@@ -3027,6 +3049,22 @@ fn rb_fill_bias(va: Vec3, wa: Vec3, ca: Vec3, vb: Vec3, wb: Vec3, cb: Vec3, cn: 
 /// Warm-start cache capacity ceiling (see the stage header's capacity note).
 pub const RIGID_MAX_CACHE: u64 = 2048u64
 
+/// Hysteresis window for cache records (B14): an UNMATCHED record survives
+/// this many consecutive stores before eviction (the bounce-cycle warmth
+/// window). MEASURED sizing evidence (Probe 1, the drop-cause-split churn
+/// classifier): the e=0.8 bounce-cycle scene's separation-class drops span
+/// 5-45 absent steps (max 45, EVERY one feature-recoverable at re-contact -
+/// the box lands on the same penetrating vertices), while the settling
+/// tower's drops are within-record feature flips (16 - persistence-inert,
+/// Box2D-inert too) plus sleeper-class drops (the Q2 preserve-drop policy
+/// keeps those dropped by design). K = 48 covers 100% of the measured
+/// recoverable separations across all four probe scenes (bounce/tower/
+/// tilted/corner) with headroom above the observed maximum gap. Churn cost
+/// is bounded by the pre-existing RIGID_MAX_CACHE contract: overflow degrades
+/// to cold starts (fail-safe, never a trap); realistic scenes hold tens of
+/// active records and the idle tail only lengthens their lifetime.
+pub const RIGID_CACHE_IDLE_MAX: u64 = 48u64
+
 /// One persisted contact record: the cross-step identity (fid + kind, the
 /// matching key) plus the solved impulse lanes carried into the next step.
 /// All four point slots are stored (zero beyond the old n_pts), so a growing
@@ -3046,6 +3084,10 @@ pub const RIGID_MAX_CACHE: u64 = 2048u64
 /// accumulator shape exactly so the seed/store loops stay index-aligned with
 /// the solver's. The +16 bytes buy carry attachment to physical features -
 /// the prerequisite the B5 falsification record names for warm-start safety.
+/// B14 SIZE NOTE: 88 bytes after the hysteresis lane (was 80 at B11) - the
+/// u64 idle counter is the record LIFETIME the persistent-manifold blueprint
+/// names as the missing half; geometry deliberately stays OUT of the record
+/// (fresh-from-kernel, the ~88B identity/impulse class - no staleness lanes).
 @derive(Copy) pub struct RbCacheRec {
     /// Contact identity: a_idx*1024 + partner_code (RbContact.fid, OBB arc).
     pub fid: u64
@@ -3061,6 +3103,15 @@ pub const RIGID_MAX_CACHE: u64 = 2048u64
     /// Per-slot geometric feature ids (B11; slot-indexed like the impulse
     /// lanes). RB_FEAT_NONE marks an inactive/legacy slot (never matched).
     pub feat: [u32; 4] = [RB_FEAT_NONE; 4]
+    /// Hysteresis lifetime counter (B14): consecutive stores since this
+    /// record last matched a live contact. rb_cache_store carries unmatched
+    /// records forward while idle <= RIGID_CACHE_IDLE_MAX and resets the
+    /// counter on every match; exceeding the cap evicts the record. This is
+    /// the record LIFETIME beyond one step's contact list - the cache IS the
+    /// manifold record (merged, not complementary), per the persistent-
+    /// manifold blueprint. Step-count semantics (CCD substeps and variable-dt
+    /// callers count stores, the lifecycle the dt-ratio lane already uses).
+    pub idle: u64 = 0u64
 }
 
 /// First cache record matching (fid, kind); None when absent. Linear scan in
@@ -3162,6 +3213,25 @@ fn rb_warm_seed(w: RigidWorld, dt: f32, mut contacts: Vec<RbContact>) {
     }
 }
 
+/// True when a cache record's (fid, kind) pair involves a sleeping body at
+/// the CURRENT (post-sleep-bookkeeping) state - the sleeper invariant's
+/// record-side decode. Mirrors the builder's pairing exactly: dynamic kinds
+/// 3/6/9/10 carry a body partner code (< 64); statics (128+s) and the ground
+/// (254) never sleep. B14: the store's carry-forward phase uses this so IDLE
+/// records obey the sleeper invariant exactly like matched ones - a body that
+/// fell asleep drops its records whether or not the contact still exists
+/// (the Q2 preserve-drop policy: persistence never resurrects a sleeper's
+/// impulse; a later wake seeds cold, no stale resurrection).
+fn rb_rec_sleeper(w: RigidWorld, fid: u64, kind: u64) -> bool {
+    let ai = fid / 1024u64
+    if (ai < w.bodies.len()) && w.bodies[ai].sleeping { return true }
+    if (kind == 3u64) || (kind == 6u64) || (kind == 9u64) || (kind == 10u64) {
+        let pc = fid % 1024u64
+        if (pc < 64u64) && (pc < w.bodies.len()) && w.bodies[pc].sleeping { return true }
+    }
+    return false
+}
+
 /// Rebuild the cache from this step's SOLVED contacts (call AFTER the sleep
 /// bookkeeping): INCREMENT semantics (the bounded-carry fix - see the stage
 /// header): each record stores the impulse THIS step applied (pn_final -
@@ -3169,12 +3239,42 @@ fn rb_warm_seed(w: RigidWorld, dt: f32, mut contacts: Vec<RbContact>) {
 /// MEASURED to grow pn without bound, loosening the friction cone forever).
 /// Records for contacts with a sleeping body DROP here (the sleeper
 /// invariant: frozen obstacles carry no stored impulse across the step
-/// boundary; a later wake seeds cold - no stale resurrection). Vanished
-/// contacts drop implicitly (the cache rebuilds from scratch); the cap
+/// boundary; a later wake seeds cold - no stale resurrection). The cap
 /// degrades overflow to cold starts.
+///
+/// B14 PERSISTENT RECORDS (the missing half the B11 block names): the cache
+/// is no longer rebuilt from scratch - it is the manifold store. PHASE 1
+/// carries every prior record whose pair is NOT among this step's contacts
+/// forward as an IDLE record (idle + 1) while the counter stays within
+/// RIGID_CACHE_IDLE_MAX; PHASE 2 updates matched records IN PLACE (fresh
+/// increments + features, idle reset) and pushes new records for unmatched
+/// contacts. A vanished contact's record therefore survives the gap and
+/// re-delivers its carry at re-contact WHENEVER the feature matches (Probe
+/// 1: the bounce-cycle separation class is 100% feature-recoverable) and
+/// evicts after the hysteresis window. Geometry stays fresh-from-kernel (the
+/// kernels are stateless and cheap; persisting n/pts/pens would add ~176B/
+/// record of staleness risk for nothing - the blueprint's ~88B class).
 fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
     let ratio = if (w.cache_dt > 0.0f32) && (dt > 0.0f32) { w.cache_dt / dt } else { 0.0f32 }
+    // PHASE 1 - carry-forward (the persistence layer). Deterministic order:
+    // insertion order preserved, so rb_cache_find's linear scan keeps its
+    // first-match semantics; the sleeper invariant drops idle records of
+    // now-sleeping bodies EXACTLY like matched ones (Q2 preserve-drop).
     let out = Vec.new<RbCacheRec>()
+    let pi = 0u64
+    while pi < w.cache.len() {
+        let rec = w.cache[pi]
+        if !rb_rec_sleeper(w, rec.fid, rec.kind) {
+            let idle2 = rec.idle + 1u64
+            if idle2 <= RIGID_CACHE_IDLE_MAX {
+                out.push(RbCacheRec { fid: rec.fid, kind: rec.kind, pn: rec.pn, pt1: rec.pt1, pt2: rec.pt2, feat: rec.feat, idle: idle2 })
+            }
+        }
+        pi = pi + 1u64
+    }
+    // PHASE 2 - update from this step's solved contacts. (fid, kind) is
+    // unique per contact by construction, so a carried record matches at most
+    // one contact and the in-place update cannot double-fire.
     let ci = 0u64
     while (ci < contacts.len()) && (out.len() < RIGID_MAX_CACHE) {
         let c = contacts[ci]
@@ -3196,7 +3296,9 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
                 // step's support impulse), stays physically meaningful (the
                 // step's applied impulse), and a relaxing contact stores zero
                 // (clamp) so it re-seeds cold. Unmatched contacts store their
-                // full pn (seed was zero).
+                // full pn (seed was zero). An IDLE record's carry is K steps
+                // old at worst - bounded by the hysteresis window, replaced
+                // wholesale on the match (no accumulation across the gap).
                 //
                 // B11 FEATURE LANE: the seed source for each active slot is the
                 // record slot carrying the SAME feature (legacy records: index),
@@ -3204,7 +3306,7 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
                 // NEXT step's seed can re-match them. Inactive slots store the
                 // sentinel (never matched) + zero increments - the B5 inactive-
                 // slot invariants extended verbatim.
-                let hit = rb_cache_find(w.cache, c.fid, c.kind)
+                let hit = rb_cache_find(out, c.fid, c.kind)
                 // Hoist the matched record's lanes: the per-slot feature lookup
                 // reads the whole lane, and hoisting keeps the Option binding
                 // out of the slot loop (fail-closed discipline: no .Some access
@@ -3216,7 +3318,7 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
                 let has_rec = false
                 let legacy = false
                 if hit is .Some(hi) {
-                    let rec = w.cache[hi]
+                    let rec = out[hi]
                     rec_pn = rec.pn
                     rec_pt1 = rec.pt1
                     rec_pt2 = rec.pt2
@@ -3224,25 +3326,25 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
                     has_rec = true
                     legacy = rb_rec_legacy(rec)
                 }
-                let pi = 0u64
+                let si = 0u64
                 let inc: [f32; 4] = [0.0f32; 4]
                 let it1: [f32; 4] = [0.0f32; 4]
                 let it2: [f32; 4] = [0.0f32; 4]
                 let outf: [u32; 4] = [RB_FEAT_NONE; 4]
-                while pi < 4u64 {
+                while si < 4u64 {
                     let seed_n = 0.0f32
                     let seed_1 = 0.0f32
                     let seed_2 = 0.0f32
-                    if pi < c.n_pts {
+                    if si < c.n_pts {
                         // Source slot: legacy -> index match (B5 semantics);
                         // otherwise feature match; absent/sentinel -> invalid
                         // (seed zero: this step's pn IS the increment).
                         let src = 4u64
                         if has_rec {
                             if legacy {
-                                src = pi
+                                src = si
                             } else {
-                                let f = c.feat[pi]
+                                let f = c.feat[si]
                                 if f != RB_FEAT_NONE {
                                     let sj = rb_feat_slot(rec_feat, f)
                                     if sj < 4u64 { src = sj }
@@ -3254,26 +3356,32 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
                             seed_1 = rec_pt1[src] * ratio
                             seed_2 = rec_pt2[src] * ratio
                         }
-                        outf[pi] = c.feat[pi]
+                        outf[si] = c.feat[si]
                     }
                     // Normal: clamp at zero (a relaxing contact re-seeds cold;
-                    // inactive slots - pi >= n_pts - hold zero finals, so the
+                    // inactive slots - si >= n_pts - hold zero finals, so the
                     // clamp lands them at zero too).
-                    let dn = c.pn[pi] - seed_n
-                    inc[pi] = if dn > 0.0f32 { dn } else { 0.0f32 }
+                    let dn = c.pn[si] - seed_n
+                    inc[si] = if dn > 0.0f32 { dn } else { 0.0f32 }
                     // Tangents: SIGNED raw increments (friction direction lives
                     // in the sign; clamping would erase decay/reversal state).
                     // ACTIVE SLOTS ONLY: a shrunken manifold's inactive slots
                     // would otherwise store the NEGATIVE of their old carry
                     // (0 - carry), seeding a mis-signed friction state if the
                     // manifold grows back - inactive slots store zero (cold).
-                    if pi < c.n_pts {
-                        it1[pi] = c.pt1[pi] - seed_1
-                        it2[pi] = c.pt2[pi] - seed_2
+                    if si < c.n_pts {
+                        it1[si] = c.pt1[si] - seed_1
+                        it2[si] = c.pt2[si] - seed_2
                     }
-                    pi = pi + 1u64
+                    si = si + 1u64
                 }
-                out.push(RbCacheRec { fid: c.fid, kind: c.kind, pn: inc, pt1: it1, pt2: it2, feat: outf })
+                if hit is .Some(hi) {
+                    // Matched: update IN PLACE (fresh increments + features,
+                    // idle reset - the record is live again).
+                    out[hi] = RbCacheRec { fid: c.fid, kind: c.kind, pn: inc, pt1: it1, pt2: it2, feat: outf, idle: 0u64 }
+                } else {
+                    out.push(RbCacheRec { fid: c.fid, kind: c.kind, pn: inc, pt1: it1, pt2: it2, feat: outf, idle: 0u64 })
+                }
             }
         }
         ci = ci + 1u64
@@ -3475,6 +3583,209 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //     riding this infrastructure - see the investigation note above).
 //   - It does NOT touch the frozen sphere paths (kinds 0/1/2 keep an empty
 //     cache and byte-identical stepping - structural neutrality preserved).
+// ============================================================================
+// ============================================================================
+// ARC B DEEPENING - STAGE B14: PERSISTENT FEATURE-ATTACHED MANIFOLDS +
+// THE INJECTION RE-TRIAL (the campaign's repeatedly-hit ceiling: B5
+// falsified injection WITHOUT feature attachment; B11 landed feature
+// attachment and named "persistent manifolds remain the missing half";
+// B12's island-sleep deadlock reinforced the solver-residual root cause).
+// This stage lands the missing half AND runs the blueprint's decisive
+// pre-registered experiment - the injection re-trial - whose verdict
+// (FAIL, reverted, documented below) ends the three-round ambiguity.
+//
+// PART 1 - WHAT LANDED (A-minimal, per the research blueprint):
+//   RbCacheRec gains the record LIFETIME beyond one step's contact list:
+//   the `idle` counter (80 -> 88 bytes; geometry deliberately stays OUT of
+//   the record - fresh-from-kernel, the ~88B identity/impulse class, no
+//   staleness lanes) + rb_cache_store's two-phase carry-forward. The cache
+//   IS the manifold record (merged, not complementary): phase 1 carries
+//   every unmatched prior record forward while idle <= RIGID_CACHE_IDLE_MAX
+//   (the sleeper invariant extended to idle records EXACTLY via
+//   rb_rec_sleeper); phase 2 updates matched records IN PLACE (fresh
+//   increments + features, idle reset) and pushes new ones. rb_feat_slot IS
+//   the point-matcher (unchanged); rb_warm_seed is unchanged (an idle
+//   record matches exactly like a live one - the carry re-delivers at
+//   re-contact WHENEVER the feature matches). The purge/remap and the
+//   state-equality comparison carry the counter through (simulation state).
+//
+//   HYSTERESIS POLICY (open question #1): FIXED-K step count, NOT an
+//   AABB-overlap gate - the gate would need stored geometry (the rejected
+//   ~176B staleness class) or per-step kernel re-runs for every idle
+//   record; K counts stores (CCD substeps and variable dt included - the
+//   lifecycle the dt-ratio lane already uses). K = RIGID_CACHE_IDLE_MAX =
+//   48, sized by MEASURED evidence (Probe 1, the drop-cause-split churn
+//   classifier below): the bounce scene's separation-class gaps span 5-45
+//   absent steps (max 45, ALL feature-recoverable at re-contact), so K=48
+//   covers 100% of the measured recoverable separations across all four
+//   probe scenes with headroom. Churn cost is bounded by the pre-existing
+//   cap contract (overflow degrades to cold - fail-safe).
+//
+//   SLEEPER POLICY (open question #2): PRESERVE-DROP - the B5 sleeper
+//   invariant extends verbatim to idle records (a body that fell asleep
+//   drops its records whether or not the contact still exists; a later
+//   wake seeds cold - no stale resurrection). Rationale: (a) the invariant
+//   is a documented SAFETY property (frozen-obstacle parity), and the
+//   re-trial below independently confirms sleep/wake warmth is the regime
+//   where stale carries hurt most; (b) zero test modifications - the
+//   sleep/wake pin (:1897) and rbt_cache_has_no_sleeper stand unchanged;
+//   (c) B12's lesson: island sleep/wake semantics belong to the block-
+//   solver round (exact/near-exact solve removes the sustained residual
+//   that makes sleeper-persist dangerous). Sleep/wake-cycle warmth is
+//   therefore OUT OF SCOPE this round BY DESIGN (documented deferral).
+//
+//   MIGRATION SHAPE (open question #8): extend RbCacheRec IN PLACE (the
+//   cache lifecycle IS the persistence layer - a parallel RbManifold store
+//   would duplicate the matcher, the purge, and the equality lanes for no
+//   gain). Geometry (open question #6): fresh-from-kernel (the blueprint's
+//   recommendation, confirmed: kernels are stateless and cheap; persisting
+//   n/pts/pens adds staleness risk for nothing). Reference-flip handling
+//   (open question #5): DEFER-WITH-DOCUMENTATION - feature transitions
+//   still drop the carry (the B11 asymmetry: less warmth, never wrong
+//   warmth); the union-manifold variant rides a future round. Capsule-
+//   capsule multi-point (open question #7): separate round (the endpoint-
+//   pair feature design sketched in the B11 block is real work, not
+//   trivial).
+//
+// PART 2 - PROBE 1 (the routing evidence; throwaway classifier, deleted):
+//   Method: consecutive warm-cache snapshots (the B11 method) extended to
+//   SPLIT every dropped carry into (a) RECORD-VANISHED - the (fid, kind)
+//   pair left the cache (separation, or sleeper-drop at store): persistence
+//   WOULD fix - vs (b) WITHIN-RECORD - the pair survived but the point's
+//   feature left its lane (flip/shrink): persistence would NOT fix. Vanished-
+//   separation entries additionally tracked RECOVERABILITY (did the same
+//   feature reappear, after how many absent steps - the K-sizing evidence).
+//   PRE-A-minimal classification (the routing table):
+//     SCENE            carries  aligned retgt  flip shrink van_sep van_sleep  notes
+//     bounce (200t)       28        0      0      0      0      28         0  100% sep,
+//                                                                                   ALL recovered,
+//                                                                                   gaps 5-45
+//     tower5 (90t)       148      110     10     16      0       4        20  B11-parity
+//                                                                                   (16 flips);
+//                                                                                   settle@17
+//     tilted (300t)       64       53      5      0      2       0         4  settle@52
+//     corner (240t)       26       21      4      1      4       2         0  sep never
+//                                                                                   re-contacted
+//   ROUTING DECISION (the blueprint's rule): separation-class DOMINANT in
+//   the bounce scene (28/28, all recoverable) + flip-class dominant in the
+//   settling tower (16 flips, 0 recoverable separations) = the exact split
+//   the blueprint predicted ("B11 tower numbers suggest flips dominate
+//   within-settle but bounce/sleep-cycle scenes UNMEASURED - precisely A's
+//   benefit territory"). A-minimal's hysteresis pays directly in the
+//   bounce/sleep regime; the injection trial is worth the round; B remains
+//   the floor route (flips are persistence-inert - Box2D-inert too).
+//   POST-A-minimal verification (same classifier, persistent engine):
+//   bounce drops ZEROED (680/680 aligned - every flight retains its record,
+//   no eviction within the scene since max gap 45 < K=48); tower flips
+//   16->19 (trajectory shift within bounds, settle@17 unchanged); the
+//   corner's clean separation now evicts after K as designed.
+//
+// PART 3 - THE INJECTION RE-TRIAL (the decisive pre-registered experiment;
+//   VERDICT: FAIL against the pre-registered criteria - REVERTED, and this
+//   record is the deliverable, B5-record parity):
+//
+//   PRE-REGISTRATION: V1 per-point combined injection (the B5 record's
+//   variant 1, rebuilt on the B11 feature infrastructure + B14 persistent
+//   records): each matched carry - normal AND both tangents, per point -
+//   applied to the bodies' velocities UP FRONT (Box2D-faithful), placed
+//   after rb_wake_pass (post-wake sleeping state; no B12 island-wake
+//   ordering interaction) and after the spring-bias pass (joint biases see
+//   pre-injection velocities), before the GS loop. The B5 failure mechanism
+//   - carries SHIFTING between steps under slot-index matching - is
+//   structurally closed here (carries follow features or drop, never shift).
+//   PASS CRITERIA (pre-registered): (1) no tip/pump/buzz/limit-cycle on the
+//   witness scenes; (2) early exit observed (last_vel_iters 1-2 through
+//   settle). Budget sweep {8,16,32,48} target: settle <= 20t at budgets
+//   8-16 vs the no-persistence reference 191/289t.
+//
+//   WITNESS MATRIX (budget 80, inject ON vs the A-minimal baseline OFF;
+//   every scene determinism-twin bit-identical EVERY step in BOTH modes):
+//     SCENE     metric          OFF (A-min)   ON (inject)    reading
+//     tower3    settle          16            10             faster (matches the COLD
+//                                                              baseline's natural 10)
+//               iters_tot       763           673            -12%
+//               spin_max        41m           8m             no tip (spin collapsed)
+//     tower5    settle          17            16             faster
+//               iters_tot       1205          945            -22%
+//               spin_max        24m           17m            clean
+//               launch/wakes    0/0           0/0            no pump, no limit cycle
+//     bounce    apexes (m)      2021/1379/    IDENTICAL      no pump (apex-monotone
+//                               1001/802                   in both modes)
+//     tilted    settle/iters    52/725        53/1204        +66% iters on the chaotic
+//                                                              rocking transient (cost)
+//     corner    mom_drift       1192n         238n           conserved better
+//     sphere    cache_clean     true          true           frozen path intact
+//     kinematic plat_dev        0             0              zero-write exact
+//     EARLY EXIT (the criterion): early_milli = 0 in BOTH tower windows
+//     (no settle-window step ran <= 2 iterations; iters_max = 80 throughout)
+//     -> CRITERION (2) FAILS. Criteria (1) passes (all witnesses clean).
+//
+//   MECHANISM DIAGNOSIS (three independent measurements, all probe-pinned):
+//   (a) RESIDUAL FLOOR: the isolated resting box runs ~16-17 velocity
+//       passes PER STEP in BOTH modes (OFF: carry stable at 83m = the
+//       4-point manifold's per-point support share; ON: carry oscillates
+//       79m<->0). The at-rest iteration floor is solver RESIDUAL jitter
+//       (B12's sustained-residual root cause, now a third independent
+//       manifestation) - NOT carry quality. No warm-start scheme can remove
+//       it; only an exact/near-exact solve can.
+//   (b) CARRY STARVATION (the increment-delta channel): with injection, a
+//       successful kick shrinks the step's applied delta, and the INCREMENT
+//       store keeps pn_final - pn_seeded - so the stored carry converges to
+//       the solver's residual correction (~79m), not the support impulse
+//       (~333m total): the more injection works, the weaker the next kick.
+//       Box2D escapes this by persisting RUNNING TOTALS on the manifold -
+//       but this engine's increment storage exists because seeding-without-
+//       injection + full totals was MEASURED unbounded (B5's 166->333->500
+//       defect). The two mechanisms are structurally coupled: Box2D-faithful
+//       injection wants Box2D-faithful storage, which reopens the cone-loosening
+//       defect class unless the residual itself is gone.
+//   (c) CACHE EMPTYING NEAR REST: the approach-to-rest runs through B12's
+//       residual-jitter regime (bodies doze/wake repeatedly); the sleeper
+//       invariant drops every record on each doze, so the cache is EMPTY
+//       exactly when the carry would matter (measured: tower diag ticks
+//       10-15 run with cache=0 while contacts exist). Early exit can never
+//       establish under this regime - the same pathology that deadlocked
+//       B12's wait-for-all gate.
+//
+//   BUDGET SWEEP (tower5 settle tick; ON vs OFF/A-min vs the no-persistence
+//   reference):  8: 257 / 185 / 191   16: NEVER / 289 / 289   32: 33 / 123 / 119
+//   48: 25 / 18 / 18.  Reading: injection does NOT move the reduced-budget
+//   floor toward the <= 20t target (it misses at every budget), and under
+//   budget pressure it is a DOUBLE-EDGED sword: faster at some budgets
+//   (t3@16: 98->13; t5@32: 123->33) but RUBBLE/limit-cycle at others
+//   (t5@16: NEVER settles, wakes_post=2; t3@8: wakes_post=4; t5@8: 257 vs
+//   185) - the B5 failure signatures resurface whenever the budget is too
+//   small to correct mis-scaled kicks. A-minimal (OFF) holds the reference
+//   floor at every budget (no persistence regression).
+//
+//   VERDICT + ROUTING (the blueprint's fallback (b)): FAIL against the
+//   pre-registered criteria -> injection REVERTED (code removed; this block
+//   is the record, B5-parity), A-minimal's warmth witnesses SHIP (the
+//   bounce-cycle retention is real value regardless: Probe 1's 28/28
+//   recoverable separations now re-deliver their carries), and the next
+//   round pivots to B (block solver) carrying this churn + trial data:
+//   the residual floor (a), the storage-coupling (b), and the near-rest
+//   cache emptying (c) are ALL block-solver arguments - an exact/near-exact
+//   solve removes the residual (closing (a) and (c)), which also dissolves
+//   (b)'s coupling (with the residual gone, the carry converges to the
+//   support impulse and injection's economy can establish). The transient
+//   gains injection showed at budget 80 (settle 16->10, 17->16; iters
+//   -12/-22%; spin collapse) size B's value proposition: transient
+//   convergence is where the remaining leverage lives.
+//
+//   WHAT THIS DOES NOT DO (honest scope):
+//   - It does NOT remove the iteration-count dependence (the trial's
+//     negative result above - now with the mechanism pinned).
+//   - It does NOT make sleep/wake-cycle warmth work (Q2 preserve-drop;
+//     deferred to the block-solver round with the residual fix).
+//   - It does NOT change the frozen sphere paths (structural neutrality:
+//     kinds 0/1/2 never enter the cache; verified byte-identical stepping
+//     and the demo's sphere witnesses bit-stable).
+//   - Trajectory shifts are real but bounded: the demo's full witness set
+//     is BYTE-IDENTICAL to the pre-B14 baseline (measured), and every fixed
+//     + property bound holds (the two count pins flipped honestly with
+//     documented justification - the churn-lifecycle test and the prop
+//     suite's count bound - the R127/R128 documented-flip precedent).
 // ============================================================================
 // ============================================================================
 // ARC B DEEPENING - STAGE B6: CCD (continuous collision detection) via
@@ -5530,7 +5841,9 @@ priv fn rb_purge_cache(mut w: RigidWorld, has_body: bool, ri: u64, has_static: b
             // provenance), not world indices, so compaction cannot invalidate
             // them; carrying them keeps surviving contacts' carries attached to
             // their physical features across the removal boundary.
-            out.push(RbCacheRec { fid: ai2 * 1024u64 + pc2, kind: rec.kind, pn: rec.pn, pt1: rec.pt1, pt2: rec.pt2, feat: rec.feat })
+            // B14: the hysteresis counter rides the remap too - an idle record's
+            // remaining lifetime is a property of the RECORD, not the index.
+            out.push(RbCacheRec { fid: ai2 * 1024u64 + pc2, kind: rec.kind, pn: rec.pn, pt1: rec.pt1, pt2: rec.pt2, feat: rec.feat, idle: rec.idle })
         }
         i = i + 1u64
     }

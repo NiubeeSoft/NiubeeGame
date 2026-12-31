@@ -13,9 +13,22 @@ namespace niubee.runtime
 //      chunk) as PRIMARY; .gltf JSON with embedded data-URI buffers as
 //      SECONDARY. Format is SNIFFED by the leading 'glTF' magic; the forced
 //      entry (gltf_import_forced) pins one format and refuses the other with
-//      GLTF_E_MAGIC. External buffer files are OUT: the caller reads Fs and
-//      passes bytes (or inlines a data URI first) - a .gltf with a non-data
-//      buffer uri fails closed with GLTF_E_EXT_URI.
+//      GLTF_E_MAGIC. EXTERNAL BUFFER FILES ARE THE CALLER'S JOB (documented
+//      contract, part 6 re-affirmation): spec 5.10.1 makes buffer.uri a
+//      caller-resolved reference ("relative paths are relative to the current
+//      glTF asset"; a data:-URI is the inline alternative), and this importer
+//      is PURE by design (no filesystem - see above), so resolution cannot
+//      live here. The caller reads Fs, resolves the uri against the asset's
+//      location, and either passes the bytes directly or rewrites the uri to
+//      a data: URI before importing; a .gltf reaching the importer with a
+//      non-data buffer uri fails closed with GLTF_E_EXT_URI (image uris
+//      mirror buffers exactly). DESIGN SKETCH for a future resolver API
+//      (deferred - schema cost assessed in part 6): a two-pass entry that
+//      returns the unresolved uri list alongside the refusal would break the
+//      zero-partial-state discipline every rejection battery pins (ok=false +
+//      exact code + EMPTY payload vectors), so any resolver lives OUTSIDE
+//      this module (a caller-side helper that pre-inlines data URIs is the
+//      v1 shape and stays the recommended one).
 // PARSED: scenes (default scene selection), nodes (hierarchy + TRS/matrix),
 //      meshes -> primitives -> attributes POSITION/NORMAL/TEXCOORD_0,
 //      indices (u8/u16/u32 + implicit sequential when absent), accessors
@@ -49,11 +62,14 @@ namespace niubee.runtime
 //      KHR EXTENSIONS section below for the storage-vs-render honesty note).
 // FAIL-CLOSED (refusals): draco/UNCURATED object-level extensions (the
 //      curated KHR set below is accepted; everything else refuses exactly as
-//      before), extensionsRequired, sparse accessors, non-triangle primitive
+//      before), extensionsRequired, UNCURATED TOP-LEVEL "extensions" OBJECT
+//      CONTENT (part 6: an empty {} is accepted; any key refuses - the root
+//      site honors nothing), sparse accessors, non-triangle primitive
 //      modes, oversized-index overflow classes, malformed skin references/
 //      structures, malformed animation structures (incl. weights channels
-//      with no morph targets to drive), malformed morph structures
-//      (GLTF_E_MORPH), malformed curated-extension payloads
+//      with no morph targets to drive; part 6: CUBICSPLINE samplers with
+//      FEWER THAN TWO KEYFRAMES refuse - spec 5.8.2/C.5 MUST), malformed
+//      morph structures (GLTF_E_MORPH), malformed curated-extension payloads
 //      (GLTF_E_EXT_PAYLOAD), every structural error below.
 //      (Part 5 update: MALFORMED sparse accessors refuse - well-formed ones
 //      materialize dense at build time; CUBICSPLINE samplers are ACCEPTED -
@@ -123,10 +139,18 @@ namespace niubee.runtime
 //   KHR_draco_mesh_compression (decoder dependency), KHR_materials_sheen /
 //   _sheenColor etc (same class), animation/skin extensions, and every
 //   vendor extension. Decorative extensionsUsed declarations remain reported
-//   (GLTF_R_EXT_DECLARED). OBSERVED PRE-EXISTING HOLE (out of scope, left
-//   untouched): a TOP-LEVEL "extensions" object is neither parsed nor
-//   refused here (only extensionsUsed/extensionsRequired are handled at root
-//   level) - object-level sites are the arc's scope.
+//   (GLTF_R_EXT_DECLARED). THE ROOT-SITE HOLE IS CLOSED (part 6): the
+//   TOP-LEVEL "extensions" object was once neither parsed nor refused
+//   (silently ignored - an asset declaring root-level extensions imported
+//   as if they were honored). Spec 5.17.18 defines it as a legitimate
+//   container and 3.12 allows extensions on ANY glTF object, but this
+//   importer honors NO root-level extension (the curated KHR set attaches
+//   to material/textureInfo objects only), so the gate refuses any NON-EMPTY
+//   content with GLTF_E_EXTENSION (uncurated, exactly like the object-level
+//   sites) and accepts an EMPTY {} (no semantic content - mirrors the
+//   object-level empty-extensions precedent and the top-level empty
+//   extensionsRequired-array precedent). Non-object types refuse
+//   GLTF_E_FIELD (the house container/type rule).
 // - Skins/animations (LANDED in the skin+animation deepening): skins parse,
 //   validate and resolve (joints remapped to OUTPUT-space node indices,
 //   inverseBindMatrices decoded - identity default when absent); animations
@@ -165,19 +189,43 @@ namespace niubee.runtime
 //   setup absorbs it). Assets whose mesh node carries a non-identity bind-
 //   time world transform render displaced unless the exporter bakes it into
 //   the ibm (documented constraint; the witnessed assets use identity).
-// - Sparse accessors (LANDED part 5): {count, indices, values} parse +
-//   validate (indices SCALAR unsigned-int type, values componentType matches
-//   the parent, index values in range, count consistency, spans checked) and
-//   MATERIALIZE DENSE at build time (gt_materialize_sparse expands the
-//   sparse payload into a fresh owned buffer + bufferView BEFORE any
-//   consumer reads it - every downstream path stays byte-for-byte the plain
-//   dense path, zero consumer changes). Malformed sparse payloads refuse
-//   GLTF_E_SPARSE (the code's meaning evolved from "sparse present" to
-//   "malformed sparse"; well-formed sparse imports intact). Deliberate
-//   strictnesses (documented): sparse.count <= accessor count enforced;
-//   indices bufferView must be tightly packed (byteStride illegal on index
-//   streams - the primitive-indices rule); unknown keys inside the sparse/
-//   indices/values objects refuse (curated-payload discipline).
+// - Sparse accessors (LANDED part 5; part 6 spec review): {count, indices,
+//   values} parse + validate (indices SCALAR unsigned-int type, values
+//   componentType matches the parent, index values in range, count
+//   consistency, spans checked) and MATERIALIZE DENSE at build time
+//   (gt_materialize_sparse expands the sparse payload into a fresh owned
+//   buffer + bufferView BEFORE any consumer reads it - every downstream path
+//   stays byte-for-byte the plain dense path, zero consumer changes).
+//   Malformed sparse payloads refuse GLTF_E_SPARSE (the code's meaning
+//   evolved from "sparse present" to "malformed sparse"; well-formed sparse
+//   imports intact). STRICTNESS REVIEW (part 6, against the fetched spec
+//   text - each verdict cited):
+//   * sparse.count <= accessor count: SPEC-MANDATED, not stricter - 3.6.2.3
+//     "This number MUST NOT be greater than the number of the base accessor
+//     elements." RETAINED with citation.
+//   * indices bufferView tightly packed (byteStride illegal): SPEC-MANDATED -
+//     the official JSON schema A.3 states the referenced buffer view "MUST
+//     NOT have its target or byteStride properties defined" (byteStride is a
+//     vertex-attribute concept per 5.11.4). RETAINED with citation.
+//   * unknown keys inside the sparse/indices/values objects refuse: HOUSE
+//     DISCIPLINE, deliberately stricter than the bare JSON schema (which does
+//     not set additionalProperties:false) - catches authoring typos
+//     fail-closed instead of misrouting them; pinned by the battery.
+//     RETAINED (relaxing would flip a pinned test for no interop gain).
+//   LENIENCY GAPS (documented, NOT enforced - review findings):
+//   * sparse.count == 0 accepted as a no-op; schema A.2 sets minimum 1 (the
+//     no-op is well-defined and deterministic; refusing would be schema-
+//     strict but buys nothing).
+//   * indices NOT required to form a strictly increasing sequence (spec
+//     3.6.2.3 + schema A.2/A.3 descriptions: "Indices MUST strictly
+//     increase"); non-monotonic/duplicate indices patch deterministically
+//     (later application wins) rather than refusing. Enforcement deferred:
+//     it would reject currently-importable files and needs its own battery;
+//     re-ranked in the arc gap list.
+//   * bufferView/byteOffset alignment to the componentType size (schema A.3
+//     "MUST be aligned") is not enforced - the module-wide documented
+//     alignment leniency ("out-of-spec-but-span-valid files import rather
+//     than refuse").
 // - Primitive modes other than TRIANGLES (4) refuse (GLTF_E_MODE): the mesh
 //   lane renders triangles only, so POINTS (0), LINES (1), LINE_LOOP (2),
 //   LINE_STRIP (3), TRIANGLE_STRIP (5), TRIANGLE_FAN (6) and unknown enums
@@ -277,7 +325,11 @@ namespace niubee.runtime
 //  14  GLTF_E_EMPTY_PRIM  zero-count accessor in a primitive
 //  15  GLTF_E_INDEX       node/mesh/material/scene/child index out of range
 //  16  GLTF_E_TRS         non-finite TRS/matrix component
-//  17  GLTF_E_EXTENSION   required or object-level extension usage
+//  17  GLTF_E_EXTENSION   required or object-level extension usage; part 6:
+//                         also NON-EMPTY content of the TOP-LEVEL
+//                         "extensions" object (the root site honors nothing;
+//                         an empty {} is accepted - see the KHR EXTENSIONS
+//                         section's hole-closure note)
 //  18  GLTF_E_SKIN        skin reference/structure invalid: node.skin index
 //                         out of range, skin entry malformed (empty joints,
 //                         bad IBMT accessor role/span/count, unreachable or
@@ -319,7 +371,11 @@ namespace niubee.runtime
 //                         (part 5: the enum itself is ACCEPTED - cubic
 //                         Hermite sampling landed; what refuses here is an
 //                         output count that is not 3x the input count and
-//                         non-finite tangent bytes),
+//                         non-finite tangent bytes; part 6: also FEWER THAN
+//                         TWO KEYFRAMES - spec 5.8.2/C.5 "There MUST be at
+//                         least two keyframes when using this
+//                         interpolation"; the subsumed zero-key case passed
+//                         the old count rule),
 //                         channel sampler/target OOR, bad target path enum,
 //                         weights channel with no morph targets to drive
 //                         (meshless target node / target-less mesh /
@@ -1673,6 +1729,40 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                 }
             } else {
                 err = GLTF_E_FIELD
+                return .None
+            }
+        }
+    }
+    // Top-level "extensions" object (part 6 - closes the hole the KHR arc
+    // documented: this root site was NEITHER parsed NOR refused, so an asset
+    // declaring root-level extensions imported as if they were honored).
+    // Spec evidence: 5.17.18 defines glTF.extensions as a legitimate
+    // container ("JSON object with extension-specific objects") and 3.12
+    // allows extensions on ANY glTF object - the content is real, not junk.
+    // House decision (evidence-based): the importer honors NO root-level
+    // extension - the curated KHR set attaches to material/textureInfo
+    // objects, never the root - so any NON-EMPTY content here is uncurated
+    // and refuses GLTF_E_EXTENSION exactly like the object-level uncurated
+    // sites (an empty {} carries no semantic content: accepted, mirroring
+    // the object-level empty-extensions precedent AND the empty
+    // extensionsRequired-array precedent above). Non-object types refuse
+    // GLTF_E_FIELD (the house container/type rule every table follows).
+    let exto = root.get("extensions")
+    if exto.is_some() {
+        if exto is .Some(eon) {
+            if !eon.is_object() {
+                err = GLTF_E_FIELD
+                return .None
+            }
+            // "Has at least one field?" is exactly what fields().next asks:
+            // any key at the root site is uncurated content (the name does
+            // not change the verdict - the root is not a site this importer
+            // honors for anything), so the first key refuses.
+            let efs = eon.fields()
+            let ef = efs.next(eon)
+            if ef is .Some(eff) {
+                let _ek = eff.key_str()
+                err = GLTF_E_EXTENSION
                 return .None
             }
         }
@@ -3301,11 +3391,19 @@ fn gt_validate_bvs(parsed: GtParsed, mut err: u64) -> bool {
 // bv OOR and the accessor-span overflow surface HERE (eagerly, for every
 // sparse accessor) rather than at a consumer's use-site check - fail-closed
 // either way, and the sparse feature keeps ONE coherent failure code.
-// Deliberate strictnesses (parse side): sparse.count <= accessor count;
-// indices bufferView tightly packed (byteStride illegal on index streams -
-// the primitive-indices rule); unknown keys inside the sparse/indices/values
-// objects refuse (curated-payload discipline). A zero sparse count is
-// accepted as a no-op (structure still validates).
+// Strictnesses (parse side; part 6 spec review cited each): sparse.count <=
+// accessor count is SPEC-MANDATED (3.6.2.3 "MUST NOT be greater than the
+// number of the base accessor elements"); the indices bufferView must be
+// tightly packed because schema A.3 says the referenced buffer view "MUST
+// NOT have its target or byteStride properties defined" (byteStride is a
+// vertex-attribute concept per 5.11.4); unknown keys inside the sparse/
+// indices/values objects refuse as curated-payload HOUSE DISCIPLINE
+// (deliberately stricter than the bare schema - typo detection, pinned).
+// Leniency gaps (documented, not enforced - see the module banner's sparse
+// entry): a zero sparse count is accepted as a no-op (schema A.2 minimum
+// is 1); indices are NOT required to strictly increase (spec 3.6.2.3 MUST -
+// non-monotonic indices patch deterministically, later application wins);
+// componentType alignment is not enforced (module-wide alignment leniency).
 //
 // Determinism: fixed loop orders, no RNG/clock/hash - same input -> identical
 // dense bytes -> identical import output.
@@ -4553,10 +4651,24 @@ fn gt_build(mut parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
             if spr.cubic {
                 // CUBICSPLINE (part 5): the output accessor carries THREE
                 // entries per key per component ([inTangent, value,
-                // outTangent] interleaved per key), so its count MUST be
-                // 3x the input count. Expressed via division/modulo (no
-                // multiplication overflow path on adversarial counts).
-                // Any other relation is malformed (fail-closed, this class).
+                // outTangent] interleaved per key - the storage order the
+                // spec 5.8.2 pins: "the output stores three elements, an
+                // in-tangent, a spline vertex, and an out-tangent"), so its
+                // count MUST be 3x the input count. Expressed via
+                // division/modulo (no multiplication overflow path on
+                // adversarial counts). Any other relation is malformed
+                // (fail-closed, this class).
+                // Part 6 (spec verification): spec 5.8.2 AND Appendix C.5
+                // REQUIRE at least two keyframes ("There MUST be at least
+                // two keyframes when using this interpolation"); fewer keys
+                // refuse here. This also subsumes the zero-key case (0 % 3
+                // == 0 && 0 / 3 == 0 passed the count rule before). The
+                // part-5 single-key acceptance flipped with this gate - see
+                // the test-file pin accounting.
+                if ai_acc.count < 2u64 {
+                    err = GLTF_E_ANIMATION
+                    return .None
+                }
                 if ao_acc.count % 3u64 != 0u64 || ao_acc.count / 3u64 != ai_acc.count {
                     err = GLTF_E_ANIMATION
                     return .None
@@ -4826,22 +4938,46 @@ pub fn gltf_world_meshes(imp: GltfImport) -> Vec<Mesh> {
 //   the segment duration dt = t_{i+1} - t_i:
 //     p(u) = h00*v_i + h10*(dt*outTangent_i) + h01*v_{i+1} + h11*(dt*inTangent_{i+1})
 //   (gt_hermite_comp pins the expression tree; the numpy-f32 oracle mirrors
-//   it operation-for-operation). CONVENTION SOURCE: the task arc brief's
-//   spec-table restatement (interleave order + duration-scaled tangents);
-//   the exact spec wording could not be web-verified in this environment
-//   (prior arcs' notes) - flagged as an interop-verification item exactly
-//   like the KHR_texture_transform sign convention above. Key hits return
-//   the stored value BIT-EXACTLY via the u == 0 fast path (the bracket
+//   it operation-for-operation). CONVENTION STATUS: SPEC-VERIFIED (part 6 -
+//   the part-5 interop-verification flag is CLOSED). The glTF 2.0 spec
+//   v2.0.1 text (registry.khronos.org, fetched verbatim) pins this
+//   convention NORMATIVEly in two places: 5.8.2 fixes the per-key storage
+//   order ("the output stores three elements, an in-tangent, a spline
+//   vertex, and an out-tangent"), the 3x output-count rule, and the >=2-
+//   keyframe MUST; Appendix C.5 (normative) gives the formula
+//     v_t = (2t^3-3t^2+1)*v_k + t_d*(t^3-2t^2+t)*b_k + (-2t^3+3t^2)*v_{k+1}
+//           + t_d*(t^3-t^2)*a_{k+1}
+//   (a=in-tangent, b=out-tangent, t_d=segment duration) - term-for-term the
+//   expression above: duration-scaled endpoint tangents in VALUE-per-TIME
+//   units, the identical basis polynomials. Empirical backing: an
+//   independent f64 reference implementation of the C.5 formula (written
+//   from the spec text, NOT mirroring this expression tree) reproduces a
+//   polynomial-derived channel element-wise against this sampler - bit-exact
+//   at clamped ends, key hits, and the interior dyadic grid (the gltf.demo
+//   package's gen-cubic-interop.py generator + the CUI test battery pin it;
+//   the wrong conventions - dropped dt scaling, swapped tangent slots -
+//   deviate O(1) and fire the pins). Key hits return the stored value
+//   BIT-EXACTLY via the u == 0 fast path (spec C.1's as-is rule; the bracket
 //   invariant keeps interior dt strictly positive; clamped ends never
-//   evaluate a segment). ROTATION channels: the cubic applies PER COMPONENT
-//   (the spec's quaternion handling is component-wise, NOT slerp between
-//   evaluated quaternions); the consumer's existing normalization discipline
-//   then applies (keys normalize on read; interpolated components do not
-//   preserve unit norm, so the result renormalizes). WEIGHTS channels:
-//   component-wise cubic, no normalization (direct blend coefficients).
-//   Key 0's in-tangent and the last key's out-tangent are UNREAD by any
-//   segment (no adjacent segment exists); exporters may fill them with
-//   anything (the generators write zeros).
+//   evaluate a segment). SAMPLER VALIDATION (part 6): fewer than two
+//   keyframes refuses GLTF_E_ANIMATION (spec 5.8.2/C.5 MUST; the part-5
+//   single-key acceptance flipped - see the test-file pin accounting).
+//   ROTATION channels: the cubic applies PER COMPONENT (the spec's
+//   quaternion handling is component-wise, NOT slerp between evaluated
+//   quaternions); C.5 REQUIRES normalizing the interpolated quaternion -
+//   the consumer's existing normalization discipline then applies (keys
+//   normalize on read; interpolated components do not preserve unit norm, so
+//   the result renormalizes). WEIGHTS channels: component-wise cubic, no
+//   normalization (direct blend coefficients). Key 0's in-tangent and the
+//   last key's out-tangent are UNREAD by any segment (no adjacent segment
+//   exists; C.5: they "SHOULD be zeros" - the generators write zeros).
+//   SIDE NOTE (part 6, documented non-issue): the LINEAR lane below uses
+//   a + (b - a) * u while spec C.3 writes (1-t)*v_k + t*v_{k+1} - algebraically
+//   identical, differing only in f32 rounding at non-dyadic inputs (a few
+//   ulps, far below render precision); the a + (b-a)*u form is the standard
+//   engine lerp shape and stays EXACT at key hits through the u == 0 fast
+//   path, which C.1's as-is rule demands. STEP hold-left agrees with C.1
+//   (exact hits take the key's own value; interior holds the lower key).
 // - Ends CLAMP (the format has no loop concept): t before the first key
 //   holds key 0, t at/after the last key holds the last key. Looping is a
 //   PLAYER policy: gltf_time_loop wraps t into [0, duration) first.

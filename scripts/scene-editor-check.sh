@@ -102,6 +102,23 @@
 #      probes: the composed motion is neither base-only nor crossfade-
 #      reparameterized), plus the no-animation control and the amber pip
 #      region, with a determinism rerun.
+#   12. scenario Y (Arc D deepening part 10): BEZIER/EASE CURVE EDITING -
+#      the animease grammar (exact 6-token arity in BOTH lanes, strict parse
+#      gates on channel/number/mode words), the core ease-edit ops (exact-time
+#      targeting, persistence with LINEAR storing .None byte-neutrally,
+#      refusal forms doc-untouched, undo/redo byte-exact), the play lock
+#      freezing the op mid-play (reason=playing), neutrality (the never-edited
+#      control run saves byte-identically to the pre-edit save; refusals leave
+#      no trace; explicit-linear editing is byte-neutral) and determinism.
+#   13. scenario Y-pixels (Arc D deepening part 10): the curve view's pixel
+#      witnesses - the timeline pane's lower band paints the active channel's
+#      value profile through the CORE samplers: the STEP hold segment counts
+#      magenta pixels, the LINEAR diagonal counts cyan, the five-mode clip
+#      counts EVERY mode color (countable per-mode regions), the rotation lane
+#      plots the qw profile (yellow EASE_IN descent), the keyless control
+#      paints NOTHING (byte-identical-frame contract), and the animease edit
+#      FLIPS the painted pattern live (STEP -> LINEAR erases the magenta
+#      hold), with a determinism rerun.
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -2614,4 +2631,276 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/xpa.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/run
 cmp "$WORK/runXPa/scene_editor.bmp" "$WORK/runXPa2/scene_editor.bmp" || { echo "FAIL: scenario X-pixels BMP not deterministic across runs"; exit 1; }
 echo "scenario X-pixels green (composed mesh pixels differ from base-only AND naive at the same tick, no-animation control, amber pip region, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 25 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario Y: Bezier/ease curve editing (Arc D deepening part 10) -
+# the animease grammar + core ease-edit ops, headlessly. Y drives the
+# scalar and rotation lanes through the FULL pipeline (se_parse_command
+# -> se_run_cmd -> se_apply): exact-time targeting persists the mode
+# (element-wise JSON fragments), LINEAR stores .None (byte-neutral),
+# refusals (no key at the exact time / unknown node / unknown clip)
+# leave the document untouched, badline forms fail closed at parse,
+# the play lock freezes the op mid-play (reason=playing), explicit-
+# linear editing is byte-neutral, undo/redo round-trips byte-exactly,
+# the never-edited control run saves byte-identically to the pre-edit
+# save (the arc does not perturb non-ease authoring), and a full
+# rerun pins JSON + BMP determinism.
+# ---------------------------------------------------------------
+cat > "$WORK/y.script" <<EOF
+new
+add Box _ 0 0 0
+add Door _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 0.5 1
+animkey Box ride px 1 2
+animadd Door spin 1 0
+animkey Door spin rot 0 0 0 0 1
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+save $WORK/y_pre.json
+animease Box ride px 0.5 step
+animease Box ride px 0 easeinout
+animease Door spin rot 0 easein
+save $WORK/y_post.json
+undo
+undo
+undo
+redo
+redo
+redo
+save $WORK/y_final.json
+animease Box ride px 0.6 step
+animease Ghost ride px 0 step
+animease Box ghost px 0 step
+save $WORK/y_ref.json
+animease Box ride bogus 0 step
+animease Box ride px 0 bogus
+animease Box ride px 1e5 step
+play
+animease Box ride px 0 linear
+stop
+animease Box ride px 1 linear
+save $WORK/y_done.json
+EOF
+cat > "$WORK/yctrl.script" <<EOF
+new
+add Box _ 0 0 0
+add Door _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 0.5 1
+animkey Box ride px 1 2
+animadd Door spin 1 0
+animkey Door spin rot 0 0 0 0 1
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+save $WORK/y_ctrl.json
+EOF
+mkdir -p "$WORK/runY" "$WORK/runYctrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/y.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runY" "$APP" > "$WORK/y.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/yctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runYctrl" "$APP" > "$WORK/yctrl.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/y.out" || { echo "FAIL: scenario Y not green"; tail -5 "$WORK/y.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/yctrl.out" || { echo "FAIL: scenario Y control not green"; exit 1; }
+# Accepted-edit markers (lines 12-14: the three animease commits).
+grep -q "^\[se\] ok line=12 op=animease" "$WORK/y.out" || { echo "FAIL: scenario Y first animease ok marker missing"; exit 1; }
+grep -q "^\[se\] ok line=13 op=animease" "$WORK/y.out" || { echo "FAIL: scenario Y second animease ok marker missing"; exit 1; }
+grep -q "^\[se\] ok line=14 op=animease" "$WORK/y.out" || { echo "FAIL: scenario Y rot animease ok marker missing"; exit 1; }
+# Refusal forms: no key at the exact time / unknown node / unknown clip.
+grep -q "^\[se\] refused line=23 op=animease rc=1" "$WORK/y.out" || { echo "FAIL: scenario Y no-key refusal missing"; exit 1; }
+grep -q "^\[se\] refused line=24 op=animease rc=1" "$WORK/y.out" || { echo "FAIL: scenario Y unknown-node refusal missing"; exit 1; }
+grep -q "^\[se\] refused line=25 op=animease rc=1" "$WORK/y.out" || { echo "FAIL: scenario Y unknown-clip refusal missing"; exit 1; }
+# Badline forms: bad channel word / bad mode word / exponent-form number.
+grep -q "^\[se\] badline line=27 text=animease Box ride bogus 0 step" "$WORK/y.out" || { echo "FAIL: scenario Y bad-channel badline missing"; exit 1; }
+grep -q "^\[se\] badline line=28 text=animease Box ride px 0 bogus" "$WORK/y.out" || { echo "FAIL: scenario Y bad-mode badline missing"; exit 1; }
+grep -q "^\[se\] badline line=29 text=animease Box ride px 1e5 step" "$WORK/y.out" || { echo "FAIL: scenario Y exponent badline missing"; exit 1; }
+# Play lock: the op refuses mid-play with reason=playing.
+grep -q "^\[se\] refused op=animease reason=playing" "$WORK/y.out" || { echo "FAIL: scenario Y play-lock refusal missing"; exit 1; }
+# PERSISTENCE (element-wise): the scalar middle key carries "ease":1 (STEP),
+# the scalar first key "ease":4 (EASE_IN_OUT), the rot qkey "ease":2 (EASE_IN)
+# - exactly THREE 'ease":' occurrences in the post-edit document.
+python3 - "$WORK" <<'PYEOF'
+import sys
+work = sys.argv[1]
+text = open(work + "/y_post.json").read()
+n = text.count('ease":')
+assert n == 3, "expected exactly 3 ease fields in the post-edit doc, got %d" % n
+assert '"t":0.0,"v":0.0,"ease":4' in text, "first scalar key ease=4 (EASE_IN_OUT) not persisted"
+assert '"t":0.5,"v":1.0,"ease":1' in text, "middle scalar key ease=1 (STEP) not persisted"
+assert '"ease":2' in text, "rot qkey ease=2 (EASE_IN) not persisted"
+print("scenario Y persistence fragments pinned (3 ease fields)")
+PYEOF
+Y_RC=$?
+set -e
+[ "$Y_RC" = "0" ] || { echo "FAIL: scenario Y persistence probe"; exit 1; }
+# NEUTRALITY x3: refusals leave no trace (y_ref == y_post); undo/redo
+# round-trips byte-exactly (y_final == y_post); explicit-linear editing is
+# byte-neutral (y_done == y_post); the never-edited control run matches the
+# pre-edit save (y_ctrl == y_pre - the arc does not perturb non-ease docs).
+cmp "$WORK/y_ref.json" "$WORK/y_post.json" || { echo "FAIL: scenario Y refusals left a trace in the saved document"; exit 1; }
+cmp "$WORK/y_final.json" "$WORK/y_post.json" || { echo "FAIL: scenario Y undo/redo did not round-trip byte-for-byte"; exit 1; }
+cmp "$WORK/y_done.json" "$WORK/y_post.json" || { echo "FAIL: scenario Y explicit-linear edit was not byte-neutral"; exit 1; }
+cmp "$WORK/y_ctrl.json" "$WORK/y_pre.json" || { echo "FAIL: scenario Y control run != pre-edit save (arc perturbed non-ease authoring?)"; exit 1; }
+# Determinism: full rerun; saved JSON + BMP byte-identical.
+cp "$WORK/y_post.json" "$WORK/y_post_run1.json"
+mkdir -p "$WORK/runY2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/y.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runY2" "$APP" > "$WORK/y2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/y2.out" || { echo "FAIL: scenario Y determinism rerun not green"; exit 1; }
+cmp "$WORK/y_post_run1.json" "$WORK/y_post.json" || { echo "FAIL: scenario Y saved JSON not deterministic across runs"; exit 1; }
+cmp "$WORK/runY/scene_editor.bmp" "$WORK/runY2/scene_editor.bmp" || { echo "FAIL: scenario Y BMP not deterministic across runs"; exit 1; }
+echo "scenario Y green (animease grammar + ops, persistence fragments, LINEAR byte-neutral, refusals doc-untouched, badlines, play lock, undo/redo byte-exact, neutrality cmp x3, determinism)"
+
+# ---------------------------------------------------------------
+# Scenario Y-pixels: the curve view's pixel witnesses (Arc D deepening
+# part 10 - the honest visual-gap substitute - cua cannot screenshot the
+# live window here, so the probe reads the headless BMP witness, the SAME
+# framebuffer the window uploads). The curve view paints the timeline
+# pane's LOWER band (x 674..946, y 498..554): one sample per interior
+# column through the CORE samplers, each column in its owning segment's
+# ease-mode color. Witnesses:
+#   yp-a (STEP + LINEAR): the step hold segment paints ~270 magenta pixels
+#     along the plot's bottom row; the linear end-column paints cyan;
+#   yp-b (LINEAR only): the diagonal paints cyan; ZERO magenta (the
+#     before/after differential vs yp-a - the mode genuinely reshapes);
+#   yp-c (keyless clip): the whole curve band stays panel background
+#     (byte-identical-frame contract - no keys, nothing painted);
+#   yp-d (five-mode clip via the animkey ease words): EVERY mode color
+#     counts (> 0) - the per-mode countable-region witness;
+#   yp-e (rotation lane, EASE_IN): the qw profile paints yellow (the rot
+#     convention's visual witness);
+#   yp-f (yp-a + animease STEP->LINEAR): the magenta hold ERASES (cyan
+#     diagonal replaces it) - the grammar twin reshapes the painted curve
+#     live.
+# Determinism: yp-a rerun byte-identical.
+# ---------------------------------------------------------------
+cat > "$WORK/yp_a.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 1 2
+animease Box ride px 0 step
+EOF
+cat > "$WORK/yp_b.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 1 2
+EOF
+cat > "$WORK/yp_c.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+animadd Box ride 1 0
+EOF
+cat > "$WORK/yp_d.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+animadd Box mix 1 0
+animkey Box mix px 0 0 step
+animkey Box mix px 0.25 0.5 easein
+animkey Box mix px 0.5 1 easeout
+animkey Box mix px 0.75 1.25 easeinout
+animkey Box mix px 1 2
+EOF
+cat > "$WORK/yp_e.script" <<EOF
+new
+add Door _ 0 0 0
+select 0
+animadd Door spin 1 0
+animkey Door spin rot 0 0 0 0 1
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+animease Door spin rot 0 easein
+EOF
+cat > "$WORK/yp_f.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 1 2
+animease Box ride px 0 step
+animease Box ride px 0 linear
+EOF
+mkdir -p "$WORK/runYPa" "$WORK/runYPb" "$WORK/runYPc" "$WORK/runYPd" "$WORK/runYPe" "$WORK/runYPf"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/yp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runYPa" "$APP" > "$WORK/ypa.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/yp_b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runYPb" "$APP" > "$WORK/ypb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/yp_c.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runYPc" "$APP" > "$WORK/ypc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/yp_d.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runYPd" "$APP" > "$WORK/ypd.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/yp_e.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runYPe" "$APP" > "$WORK/ype.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/yp_f.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runYPf" "$APP" > "$WORK/ypf.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/ypa.out" || { echo "FAIL: scenario Y-pixels yp-a not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/ypb.out" || { echo "FAIL: scenario Y-pixels yp-b not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/ypc.out" || { echo "FAIL: scenario Y-pixels yp-c not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/ypd.out" || { echo "FAIL: scenario Y-pixels yp-d not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/ype.out" || { echo "FAIL: scenario Y-pixels yp-e not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/ypf.out" || { echo "FAIL: scenario Y-pixels yp-f not green"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-D capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0=498, y1=555, x0=674, x1=947):
+    """Count pixels of the given RGB inside the curve band (the 24-bit BMP
+    stores BGR; the comparison flips the channels accordingly)."""
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+CYAN = (70, 190, 230)     # LINEAR
+MAGENTA = (235, 95, 210)  # STEP
+YELLOW = (245, 225, 95)   # EASE_IN
+RED = (245, 100, 100)     # EASE_OUT
+TEAL = (60, 230, 170)     # EASE_IN_OUT
+a = work + "/runYPa/scene_editor.bmp"
+b = work + "/runYPb/scene_editor.bmp"
+c = work + "/runYPc/scene_editor.bmp"
+d = work + "/runYPd/scene_editor.bmp"
+e = work + "/runYPe/scene_editor.bmp"
+f = work + "/runYPf/scene_editor.bmp"
+ma = count_color(a, *MAGENTA)
+ca = count_color(a, *CYAN)
+mb = count_color(b, *MAGENTA)
+cb = count_color(b, *CYAN)
+mc = count_color(c, *MAGENTA) + count_color(c, *CYAN) + count_color(c, *YELLOW) + count_color(c, *RED) + count_color(c, *TEAL)
+md = [count_color(d, *CYAN), count_color(d, *MAGENTA), count_color(d, *YELLOW), count_color(d, *RED), count_color(d, *TEAL)]
+ye = count_color(e, *YELLOW)
+mf = count_color(f, *MAGENTA)
+cf = count_color(f, *CYAN)
+print("curve px: a=(mag%d,cyan%d) b=(mag%d,cyan%d) c(all modes)=%d d=(cy%d,mg%d,ye%d,re%d,te%d) e(yellow)=%d f=(mag%d,cyan%d)" % (ma, ca, mb, cb, mc, md[0], md[1], md[2], md[3], md[4], ye, mf, cf))
+assert ma > 100, "yp-a STEP hold segment painted too few magenta pixels (%d)" % ma
+assert ca > 5, "yp-a linear end-column painted no cyan pixels"
+assert mb == 0, "yp-b (all-linear) painted magenta pixels (mode leak?)"
+assert cb > 100, "yp-b LINEAR diagonal painted too few cyan pixels (%d)" % cb
+assert mc == 0, "yp-c (keyless clip) painted curve pixels (neutrality broken?)"
+assert md[0] > 0 and md[1] > 0 and md[2] > 0 and md[3] > 0 and md[4] > 0, "yp-d five-mode clip missing a mode color (%s)" % str(md)
+assert ye > 50, "yp-e rotation lane painted too few yellow pixels (%d)" % ye
+assert mf == 0, "yp-f (STEP switched to LINEAR) still paints magenta (edit inert?)"
+assert cf > 100, "yp-f switched-to-LINEAR diagonal painted too few cyan pixels (%d)" % cf
+PYEOF
+YP_RC=$?
+set -e
+[ "$YP_RC" = "0" ] || { echo "FAIL: scenario Y-pixels curve probe"; exit 1; }
+# Determinism: yp-a rerun byte-identical.
+mkdir -p "$WORK/runYPa2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/yp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runYPa2" "$APP" > "$WORK/ypa2.out" 2>&1
+cmp "$WORK/runYPa/scene_editor.bmp" "$WORK/runYPa2/scene_editor.bmp" || { echo "FAIL: scenario Y-pixels BMP not deterministic across runs"; exit 1; }
+echo "scenario Y-pixels green (STEP hold + LINEAR diagonal + five-mode countable regions + rot qw lane + keyless clean + live edit flip, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 27 headless scenarios)"

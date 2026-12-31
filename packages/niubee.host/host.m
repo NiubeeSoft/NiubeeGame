@@ -2095,6 +2095,123 @@ int nh3d_compute_particles_step_indirect_3d(float dt, float gx, float gy, float 
     return nh3d_compute_particles_step_indirect(&h, dt, gx, gy, bounds);
 }
 
+// ---- Arc C deepening part 5: GPU skinning consumer -------------------------------
+// Same g_ctx fill shape as the R96-R129 wrappers above (FIELD-NAME NOTE, the
+// round-102 lesson: this mac context carries ow/oh (int) - verified against
+// THIS file's NHCtx struct; the Windows context uses client_w/client_h and
+// its copy reflects that). ADDITIVE ONLY - no existing symbol changes. The
+// sign-off contracts live in render3d_common.h's part-5 section (the Phase-0
+// probe verdicts - the compute-written bone-matrix SUPPORT verdict + capacity
+// math, the consumption-path choice, the intra-frame chaining verdict, the
+// error matrix; conventions table; failure contract). NOTE: setup/pose/
+// readback keep the R126 compute-lane prerequisite (device+queue ONLY -
+// render-independent); render rides the standard draw class. These wrappers
+// still fill the full context (house pattern) so the lane rides the same init
+// path as every other lane.
+
+/// Arc C part 5: seed the skinning lane - uploads the bind-pose vertex stream
+/// (nv verts at the stride-8-f32 mesh layout: pos3+nrm3+uv2, the mesh_flatten
+/// format), the per-vertex skin attributes (8 f32 each: w0..w3 then b0..b3 as
+/// f32), the inverse-bind matrices (ninv mat4, column-major 16 f32 each), and
+/// the u16 index stream into the module-owned buffers (created LAZILY at the
+/// caps on the first call - counter-gated + latched) and records the counts;
+/// RESETS the pose state. Every index MUST be < nv (CPU-side validation - the
+/// load-bearing guard). NO dispatch and NO submit. FAIL-CLOSED (rc form: 0 =
+/// success, 1 = refusal/failure): unready host, NULL streams, nv/ninv/ni out
+/// of domain (NH3D_SKIN_MAX_VERTS = 8192 / NH3D_SKIN_MAX_JOINTS = 256 /
+/// NH3D_SKIN_MAX_IDX = 16384), any index >= nv, or a latched/failed creation.
+/// REQUIRES an initialized host (device + queue) ONLY - independent of the
+/// render-lane resources (no cap bit). Returns 0 on success, 1 on refusal.
+int nh3d_compute_skin_setup_3d(const float *verts, uint64_t nv, const float *attrs,
+                               const float *invbind, uint64_t ninv,
+                               const uint16_t *idx, uint64_t ni) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_skin_setup(&h, verts, nv, attrs, invbind, ninv, idx, ni);
+}
+
+/// Arc C part 5: advance the skeleton ONE frame - uploads njoints joint world
+/// matrices (column-major 16 f32 each; every entry must be finite) and runs
+/// BOTH compute kernels in ONE submit (the palette pass THEN the vertex-skin
+/// pass, as TWO compute passes in ONE command encoder - the probe's chaining
+/// verdict). Fire-and-forget (no readback). FAIL-CLOSED (rc form: 0 = success,
+/// 1 = refusal/failure): unready host, the lane NOT LIVE (the pre-setup U2
+/// form), njoints out of domain or > the seeded ninv, a non-finite pose entry,
+/// or a latched/failed creation. REQUIRES an initialized host (device + queue)
+/// ONLY. Returns 0 on success, 1 on refusal.
+int nh3d_compute_skin_pose_3d(const float *poses, uint64_t njoints) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_skin_pose(&h, poses, njoints);
+}
+
+/// Arc C part 5: read back the current GPU state as [palette(njoints*16 f32) |
+/// skinned verts(nv*8 f32)] (the last pose's outputs) through the dedicated
+/// staging buffer (the R99 ordering). COUNT FORM: returns the f32 count written
+/// (>0) or 0 (refusal/failure - including an undersized out, the pre-setup and
+/// pre-pose U2 forms). Blocks until the copies complete (C-side device poll).
+/// REQUIRES an initialized host (device + queue) ONLY.
+int nh3d_compute_skin_readback_3d(float *out, uint64_t max_f32) {
+    if (!g_ctx.ready) return 0;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_skin_readback(&h, out, max_f32);
+}
+
+/// Arc C part 5: render the skinned vertex stream into the scene target
+/// through the DEDICATED skinning pipeline - the mesh-lane consumer: the
+/// compute-written vout buffer (Storage|VERTEX|COPY_SRC) binds as a VERTEX
+/// BUFFER at the stride-32 mesh layout, indexed by DrawIndexed. `vp`: the
+/// column-major 16-float view-projection; `color`: the flat 4-float output
+/// color (unshaded witness stage). `clear_first`: the R127-R129 view-render
+/// convention (1 clears the scene attachment to the standing clear value AND
+/// the light target to black opaque; 0 loads them). FAIL-CLOSED (rc form: 0 =
+/// success, 1 = refusal/failure): unready host, NULL vp/color, clear_first
+/// outside {0,1}, the lane NOT LIVE (the pre-setup U2 form), the PRE-POSE U2
+/// form, a non-finite vp/color entry, or a latched/failed creation. REQUIRES
+/// the standard draw-prerequisite class (cap bit0); returns 0 on success, 1 on
+/// refusal.
+int nh3d_compute_skin_render_3d(const float *vp, const float *color, int clear_first) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_skin_render(&h, vp, color, clear_first);
+}
+
 // ---- Shadow comparison-bias / eye-distance state knobs (round 104) ---------
 // Same g_ctx fill shape as the R96-R103 wrappers above (FIELD-NAME NOTE, the
 // round-102 lesson: this host's context carries the offscreen/window size as

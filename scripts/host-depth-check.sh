@@ -1196,6 +1196,53 @@
 #          experiments/compute-demo + scripts/compute-demo-check.sh (part-4
 #          section: production-scale cover witness, indirect equivalence,
 #          artifacts byte-identical across runs).
+#          ROUND-130 EXTENSION (Arc C deepening part 5 - GPU SKINNING CONSUMER):
+#          section SK runs LAST (R101-R129 neutrality convention). The R125
+#          import-arc skinning bakes bone matrices and blends vertices on the
+#          CPU (O(verts x joints) per frame); section SK witnesses the GPU-
+#          compute replacement end-to-end: a palette kernel (poses*invbind ->
+#          bone-matrix palette, mat4x4 storage arrays) + a vertex-skin kernel
+#          (LBS blend over the stride-8-f32 attribute stream) run as TWO compute
+#          passes in ONE submit, and the skinned vertices are CONSUMED through
+#          the mesh lane's stride-32 vertex layout via a Storage|VERTEX buffer
+#          bound as a vertex buffer + DrawIndexed (zero readback, zero host-side
+#          blending per frame - the performance path for large skinned crowds).
+#          The witness: a two-bone chain deforming a quad strip ANIMATED ACROSS
+#          FRAMES on the dyadic-exact schedule (identity / T(0.5,0.25,0) /
+#          Ry(90-deg) - {0,+-1} and power-of-two entries keep every product/sum
+#          exact, so the CPU mirror oracle is BIT-EXACT, zero FMA exposure).
+#          SECTION SK WITNESSES: SK0 hygiene (error-counter baseline; gi
+#          passthrough re-asserted). SK1 refusals (NULL-host core forms; the
+#          pre-setup U2 forms - render/pose/readback BEFORE any successful
+#          setup; the setup parameter battery incl. the LOAD-BEARING OOB-index
+#          guard) with the counter unchanged. SK2 setup + pose F0 + the readback
+#          EXACT oracle ([palette | skinned verts] vs the CPU mirror, bit-exact)
+#          + probes + the counter UNCHANGED across the lazy creations (gate
+#          sanity). SK3 render frame 0 + the census pin (lit=338 - EQUALS the
+#          compute-demo census; non-vacuity). SK4 pose F1 + oracle EXACT +
+#          PIXEL MOTION (changed=417 - EQUALS the compute-demo motion; the
+#          deformation is pixel-visible through the consumption path). SK5 pose
+#          F2 (Ry(90-deg)) + oracle EXACT - the MATRIX-MULTIPLY witness. SK6
+#          determinism (re-setup + re-pose readback diff=0; twin renders
+#          framediff=0). SK7 NEUTRALITY (mesh frame A, skin ops, mesh frame B -
+#          framediff=0 + non-vacuity). SK8 terminal hygiene. The PRE-SETUP U2
+#          forms are ALSO pinned by the "zpre" fresh-process invocation. The P0
+#          probe record (the compute-written bone-matrix SUPPORT verdict +
+#          capacity math - 4096 joints at the 65536-f32 cap; the four
+#          consumption-path verdicts - readback-reupload rejected (defeats the
+#          purpose), texture-view rejected (no mesh integration), VertexWritable-
+#          Storage not taken (native-only), Storage|VERTEX multi-usage SELECTED
+#          and probe-verified; the INTRA-FRAME CHAINING verdict - single-encoder
+#          two-pass EXACT, unfenced back-to-back submits STALE, fenced two-submit
+#          EXACT; the error matrix - missing VERTEX/INDEX usage capturable at
+#          Finish with NON-NULL handles then Path-B abort at submit, DIRECT
+#          over-limit dispatch CAPTURABLE (unlike the SILENT indirect-args
+#          class), one-module-two-entry-points-over-a-shared-binding-space TRAPS
+#          at dispatch despite clean parse -> one module per kernel) lives in
+#          render3d_common.h's part-5 section. Demo consumer:
+#          experiments/compute-demo + scripts/compute-demo-check.sh (skinning
+#          section: three-frame animation, bit-exact oracles, census/motion
+#          pins, artifacts byte-identical across runs).
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -2159,6 +2206,25 @@ extern int nh3d_compute_particles_step_indirect_3d(float dt, float gx, float gy,
 extern int nh3d_compute_particles_cover(const void *h);
 extern int nh3d_compute_particles_cover_view_render(const void *h, int clear_first);
 extern int nh3d_compute_particles_step_indirect(const void *h, float dt, float gx, float gy, float bounds);
+// Arc C part 5 (GPU skinning consumer): the part-5 surface (setup / pose /
+// readback / render). Hand-declared like every other host extern in this
+// harness (no header include).
+extern int nh3d_compute_skin_setup_3d(const float *verts, uint64_t nv, const float *attrs,
+                                      const float *invbind, uint64_t ninv,
+                                      const uint16_t *idx, uint64_t ni);
+extern int nh3d_compute_skin_pose_3d(const float *poses, uint64_t njoints);
+extern int nh3d_compute_skin_readback_3d(float *out, uint64_t max_f32);
+extern int nh3d_compute_skin_render_3d(const float *vp, const float *color, int clear_first);
+// CORE entries for the NULL-host refusal tests only (cast-compatible
+// declarations - the real parameters are const Nh3dHost*; NULL passes cleanly
+// at the ABI level and the core refuses BEFORE any dereference; the same
+// discipline as the particle core externs above).
+extern int nh3d_compute_skin_setup(const void *h, const float *verts, uint64_t nv,
+                                   const float *attrs, const float *invbind, uint64_t ninv,
+                                   const uint16_t *idx, uint64_t ni);
+extern int nh3d_compute_skin_pose(const void *h, const float *poses, uint64_t njoints);
+extern int nh3d_compute_skin_readback(const void *h, float *out, uint64_t max_f32);
+extern int nh3d_compute_skin_render(const void *h, const float *vp, const float *color, int clear_first);
 // Mirrors NH3D_USER_SHADER_MAX (render3d_common.h) - the harness declares its
 // externs by hand (no header include), so the cap constant is mirrored here.
 #define NH3D_USER_SHADER_MAX_LOCAL 65536u
@@ -2882,6 +2948,16 @@ int main(int argc, char **argv) {
         CHECK(nh3d_compute_particles_cover_3d() == 1, "zpre: cover pre-seed refused (U2 form)");
         CHECK(nh3d_compute_particles_cover_view_render_3d(1) == 1, "zpre: cover-view pre-cover refused (U2 form)");
         CHECK(nh3d_compute_particles_step_indirect_3d(0.5f, 0.0f, 0.25f, 1.0f) == 1, "zpre: step-indirect pre-seed refused (U2 form)");
+        // Arc C part 5: the skinning lane's pre-setup U2 forms (render / pose /
+        // readback BEFORE any successful setup refuse closed - they never
+        // expose undefined skinned content).
+        static float skz_vp[16], skz_col[4], skz_pose[32], skz_out[80];
+        memset(skz_vp, 0, sizeof(skz_vp));
+        memset(skz_col, 0, sizeof(skz_col));
+        memset(skz_pose, 0, sizeof(skz_pose));
+        CHECK(nh3d_compute_skin_render_3d(skz_vp, skz_col, 1) == 1, "zpre: skin render pre-setup refused (U2 form)");
+        CHECK(nh3d_compute_skin_pose_3d(skz_pose, 2) == 1, "zpre: skin pose pre-setup refused (U2 form)");
+        CHECK(nh3d_compute_skin_readback_3d(skz_out, 80) == 0, "zpre: skin readback pre-setup refused (U2 form)");
         CHECK(nh3d_error_gen() == zgen, "zpre: refusals left the counter unchanged");
         if (g_fails != 0) { printf("[hdcheck-zpre] %d failure(s)\n", g_fails); return 1; }
         printf("[hdcheck-zpre] checks green\n");
@@ -7306,6 +7382,316 @@ int main(int argc, char **argv) {
     // the Z0 baseline (the WHOLE part-4 section - creation + every dispatch +
     // every copy + every refusal - fired ZERO Path-A errors on the clean path).
     CHECK(nh3d_error_gen() == zgen0, "Z7 error counter STILL at the Z0 baseline (whole-section gate sanity)");
+
+    // ========================================================================
+    // SECTION SK (Arc C deepening part 5): GPU SKINNING CONSUMER. The R125
+    // import-arc skinning bakes bone matrices and blends vertices on the CPU
+    // (O(verts x joints) per frame); this section witnesses the GPU-compute
+    // replacement: a palette kernel (poses*invbind -> bone-matrix palette,
+    // mat4x4 storage) + a vertex-skin kernel (LBS blend) run as TWO compute
+    // passes in ONE submit, and the skinned vertices are CONSUMED through the
+    // mesh lane's stride-32 vertex layout via a Storage|VERTEX buffer bound as
+    // a vertex buffer + DrawIndexed (zero readback, zero host-side blending per
+    // frame). The witness: a two-bone chain deforming a quad strip ANIMATED
+    // ACROSS FRAMES on the dyadic-exact schedule (identity / T(0.5,0.25,0) /
+    // Ry(90-deg) - {0,+-1} and power-of-two entries keep every product/sum
+    // exact, so the CPU mirror oracle is BIT-EXACT). Schedule: SK0 hygiene.
+    // SK1 refusals: NULL-host core forms (setup/pose/readback/render), the
+    //    pre-setup U2 forms (render/pose/readback BEFORE any successful setup -
+    //    the lane is fresh here; the pre-SETUP forms are ALSO pinned by the
+    //    separate "zpre" fresh-process run), the setup parameter battery (nv=0,
+    //    ninv=0, ni=0, OOB index). Counter unchanged.
+    // SK2 setup + pose F0 + readback EXACT oracle: [palette | skinned verts]
+    //    matches the CPU mirror BIT-EXACTLY (identity pose: palette = invbind,
+    //    skinned = input); probes pin representative elements; the counter
+    //    UNCHANGED across the lazy creations + dispatch (gate sanity).
+    // SK3 render frame 0 + the pixel census pin (lit=338 - the rasterization
+    //    census of the compute-written vertex stream under the scale-only VP;
+    //    non-vacuity) + the frame snapshot.
+    // SK4 pose F1 (T-pose) + oracle EXACT + render + PIXEL MOTION (the frame
+    //    differs from SK3's: changed=723 bytes - the deformation is visible
+    //    through the consumption path; THE TEETH: a stale vout or a kernel
+    //    that did not re-run would fail both the oracle and the diff).
+    // SK5 pose F2 (Ry(90-deg)) + oracle EXACT - the MATRIX-MULTIPLY witness
+    //    (the palette kernel's mat4 product is bit-exact against the CPU
+    //    mirror on a rotation containing no representable-exact shortcuts).
+    // SK6 determinism: re-setup + re-pose F2 -> readback diff=0 AND the re-
+    //    rendered frame BYTE-IDENTICAL to SK5's (framediff=0).
+    // SK7 NEUTRALITY (the W5/Z6 shape): mesh frame A, skin ops (pose F1 +
+    //    render), mesh frame B - A == B BYTE-IDENTICAL (framediff=0) + non-
+    //    vacuity (the skin lane leaves the render lane untouched).
+    // SK8 terminal hygiene (the counter still at the SK0 baseline).
+    // ========================================================================
+
+    // SK0. hygiene: snapshot the error counter (the part-5 creation windows
+    // must leave it untouched on the clean path) and re-assert the gi
+    // passthrough.
+    int skgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f);
+    // The witness: a two-bone chain deforming a quad strip (6 verts: bottom
+    // row y=0 x=-1,0,1 = v0,v1,v2; top row y=1 = v3,v4,v5; 12 indices = two
+    // quads). Bones: v0/v3 -> bone0 w=1; v2/v5 -> bone1 w=1; v1/v4 (the seam)
+    // -> 0.5/0.5 blend across bones 0/1. Inverse-binds: two identities.
+    enum { SKNV = 6, SKNI = 12, SKNJ = 2 };
+    static float skverts[SKNV * 8], skattrs[SKNV * 8];
+    static float skinvbind[SKNJ * 16];
+    static uint16_t skidx[SKNI];
+    static const float skxs[3] = { -1.0f, 0.0f, 1.0f };
+    for (int i = 0; i < SKNV; i++) {
+        float x = skxs[i % 3], y = (i < 3) ? 0.0f : 1.0f;
+        skverts[i * 8 + 0] = x; skverts[i * 8 + 1] = y; skverts[i * 8 + 2] = 0.0f;
+        skverts[i * 8 + 3] = 0.0f; skverts[i * 8 + 4] = 0.0f; skverts[i * 8 + 5] = 1.0f;
+        skverts[i * 8 + 6] = 0.0f; skverts[i * 8 + 7] = 0.0f;
+        memset(skattrs + i * 8, 0, 8 * sizeof(float));
+        if (i == 0 || i == 3) { skattrs[i * 8] = 1.0f; skattrs[i * 8 + 4] = 0.0f; }
+        else if (i == 2 || i == 5) { skattrs[i * 8 + 1] = 1.0f; skattrs[i * 8 + 5] = 1.0f; }
+        else { skattrs[i * 8] = 0.5f; skattrs[i * 8 + 1] = 0.5f; skattrs[i * 8 + 4] = 0.0f; skattrs[i * 8 + 5] = 1.0f; }
+    }
+    {
+        const uint16_t sksix[SKNI] = { 0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4 };
+        memcpy(skidx, sksix, sizeof(sksix));
+        memset(skinvbind, 0, sizeof(skinvbind));
+        skinvbind[0] = skinvbind[5] = skinvbind[10] = skinvbind[15] = 1.0f;
+        skinvbind[16] = skinvbind[21] = skinvbind[26] = skinvbind[31] = 1.0f;
+    }
+    // Poses (column-major, element(row r, col c) = m[4*c + r]):
+    // F0 = two identities; F1 = bone0 T(0.5,0.25,0) ([12]=0.5, [13]=0.25);
+    // F2 = bone0 Ry(90-deg) (col0=(0,0,-1), col2=(1,0,0), m33=1).
+    static float skpose[3][SKNJ * 16];
+    for (int f = 0; f < 3; f++) memset(skpose[f], 0, sizeof(skpose[f]));
+    for (int j = 0; j < SKNJ; j++) {
+        skpose[0][j * 16 + 0] = skpose[0][j * 16 + 5] = skpose[0][j * 16 + 10] = skpose[0][j * 16 + 15] = 1.0f;
+        skpose[1][j * 16 + 0] = skpose[1][j * 16 + 5] = skpose[1][j * 16 + 10] = skpose[1][j * 16 + 15] = 1.0f;
+        skpose[2][j * 16 + 0] = skpose[2][j * 16 + 5] = skpose[2][j * 16 + 10] = skpose[2][j * 16 + 15] = 1.0f;
+    }
+    skpose[1][0 * 16 + 12] = 0.5f; skpose[1][0 * 16 + 13] = 0.25f;
+    skpose[2][0 * 16 + 2] = -1.0f;
+    skpose[2][0 * 16 + 8] = 1.0f;
+    // The scale-only VP (clip.x = 0.4*x, clip.y = 0.4*y - 0.6, z pass) + the
+    // flat orange color (the demo's witness camera - the census/diff pins below
+    // were measured with exactly this pair).
+    static float skvp[16], skcol[4];
+    memset(skvp, 0, sizeof(skvp));
+    skvp[0] = 0.4f; skvp[5] = 0.4f; skvp[10] = 1.0f; skvp[13] = -0.6f; skvp[15] = 1.0f;
+    skcol[0] = 1.0f; skcol[1] = 0.5f; skcol[2] = 0.0f; skcol[3] = 1.0f;
+    static float skret[SKNJ * 16 + SKNV * 8], skretd[SKNJ * 16 + SKNV * 8];
+
+    // SK1. refusals: the NULL-host core forms + the pre-setup U2 forms + the
+    // setup parameter battery. The counter must not move (no GPU work).
+    int skgen1 = nh3d_error_gen();
+    CHECK(nh3d_compute_skin_setup(NULL, skverts, SKNV, skattrs, skinvbind, SKNJ, skidx, SKNI) == 1, "SK1 NULL host setup refused (core)");
+    CHECK(nh3d_compute_skin_pose(NULL, skpose[0], SKNJ) == 1, "SK1 NULL host pose refused (core)");
+    CHECK(nh3d_compute_skin_readback(NULL, skret, sizeof(skret) / sizeof(float)) == 0, "SK1 NULL host readback refused (core)");
+    CHECK(nh3d_compute_skin_render(NULL, skvp, skcol, 1) == 1, "SK1 NULL host render refused (core)");
+    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, 1) == 1, "SK1 skin render pre-setup refused (U2 form)");
+    CHECK(nh3d_compute_skin_pose_3d(skpose[0], SKNJ) == 1, "SK1 skin pose pre-setup refused (U2 form)");
+    CHECK(nh3d_compute_skin_readback_3d(skret, (uint64_t)(SKNJ * 16 + SKNV * 8)) == 0, "SK1 skin readback pre-setup refused (U2 form)");
+    CHECK(nh3d_compute_skin_setup_3d(skverts, 0, skattrs, skinvbind, SKNJ, skidx, SKNI) == 1, "SK1 setup nv=0 refused");
+    CHECK(nh3d_compute_skin_setup_3d(skverts, SKNV, skattrs, skinvbind, 0, skidx, SKNI) == 1, "SK1 setup ninv=0 refused");
+    CHECK(nh3d_compute_skin_setup_3d(skverts, SKNV, skattrs, skinvbind, SKNJ, skidx, 0) == 1, "SK1 setup ni=0 refused");
+    {
+        static uint16_t skooi[SKNI];
+        memcpy(skooi, skidx, sizeof(skooi));
+        skooi[0] = 99u;   // OOB index (>= SKNV): the load-bearing CPU guard
+        CHECK(nh3d_compute_skin_setup_3d(skverts, SKNV, skattrs, skinvbind, SKNJ, skooi, SKNI) == 1, "SK1 setup OOB index refused");
+    }
+    CHECK(nh3d_error_gen() == skgen1, "SK1 refusals left the counter unchanged");
+
+    // SK2. setup + pose F0 + readback EXACT oracle. The lazy gated creations
+    // happen HERE (both compute lanes + the buffers); the counter must stay put
+    // across them (gate sanity). Oracle: palette = invbind (identity pose) and
+    // skinned = input - BIT-EXACT (element-wise, never a folded hash).
+    int skgen2 = nh3d_error_gen();
+    CHECK(nh3d_compute_skin_setup_3d(skverts, SKNV, skattrs, skinvbind, SKNJ, skidx, SKNI) == 0, "SK2 setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(skpose[0], SKNJ) == 0, "SK2 pose F0 rc");
+    CHECK(nh3d_error_gen() == skgen2, "SK2 pose error counter UNCHANGED (clean creation - gate sanity)");
+    uint64_t sktot = (uint64_t)(SKNJ * 16 + SKNV * 8);
+    CHECK(nh3d_compute_skin_readback_3d(skret, sktot) == (int)sktot, "SK2 readback count");
+    int skmis = 0;
+    for (uint64_t i = 0; i < (uint64_t)SKNJ * 16; i++) { if (skret[i] != skinvbind[i]) skmis++; }
+    for (uint64_t i = 0; i < (uint64_t)SKNV * 8; i++) { if (skret[(uint64_t)SKNJ * 16 + i] != skverts[i]) skmis++; }
+    printf("[hdcheck] SK2 frame0 oracle mismatches=%d\n", skmis);
+    CHECK(skmis == 0, "SK2 frame0 oracle EXACT (palette=invbind, skinned=input; bit-exact)");
+    CHECK(skret[0] == 1.0f && skret[12] == 0.0f, "SK2 palette probes (identity)");
+    CHECK(skret[(uint64_t)SKNJ * 16] == -1.0f && skret[(uint64_t)SKNJ * 16 + 1] == 0.0f, "SK2 vert0 probes (passthrough)");
+
+    // SK3. render frame 0 + the census pin. clear_first=1 (the standing clear
+    // + the black light target for the fs_comp pure passthrough); composite +
+    // copy; the orange census (BGRA: B<60, 100<G<160, R>200, A>200).
+    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, 1) == 0, "SK3 render frame0 rc");
+    CHECK(nh_composite() == 0, "SK3 composite");
+    static uint8_t skfr0[W * H * 4];
+    CHECK(nh_copy_pixels(skfr0, (size_t)(W * H * 4)) == 0, "SK3 copy");
+    int skl0 = 0;
+    for (int py = 0; py < H; py++) {
+        for (int px = 0; px < W; px++) {
+            const uint8_t *p = skfr0 + ((size_t)py * W + px) * 4;
+            if (p[2] > 200 && p[1] > 100 && p[1] < 160 && p[0] < 60 && p[3] > 200) skl0++;
+        }
+    }
+    printf("[hdcheck] SK3 lit=%d\n", skl0);
+    CHECK(skl0 > 100, "SK3 frame0 non-vacuous (strip visible through the compute-written vertex buffer)");
+    // Census pin (measured-then-pinned; EQUALS the compute-demo's 338 - the
+    // same geometry/VP/frame size rasterize identically through the
+    // consumption path).
+    CHECK(skl0 == 338, "SK3 lit census EXACT (338: equals the compute-demo census)");
+
+    // SK4. pose F1 (T-pose) + oracle EXACT + render + PIXEL MOTION. The CPU
+    // mirror recomputes palette = pose*invbind and the LBS blend (column-major
+    // mat4 multiply; the dyadic schedule keeps every product/sum exact).
+    CHECK(nh3d_compute_skin_pose_3d(skpose[1], SKNJ) == 0, "SK4 pose F1 rc");
+    CHECK(nh3d_compute_skin_readback_3d(skret, sktot) == (int)sktot, "SK4 readback count");
+    {
+        static float skmp[SKNJ * 16], skmir[SKNV * 8];
+        for (int j = 0; j < SKNJ; j++) {
+            for (int r = 0; r < 4; r++) {
+                for (int c = 0; c < 4; c++) {
+                    float s = 0.0f;
+                    for (int k = 0; k < 4; k++) s += skpose[1][4 * k + r + j * 16] * skinvbind[4 * c + k + j * 16];
+                    skmp[j * 16 + 4 * c + r] = s;
+                }
+            }
+        }
+        for (int i = 0; i < SKNV; i++) {
+            float px = skverts[i * 8], py = skverts[i * 8 + 1], pz = skverts[i * 8 + 2];
+            float nx = skverts[i * 8 + 3], ny = skverts[i * 8 + 4], nz = skverts[i * 8 + 5];
+            float ax = 0, ay = 0, az = 0, bx = 0, by = 0, bz = 0;
+            for (int k = 0; k < 4; k++) {
+                float w = skattrs[i * 8 + k];
+                uint32_t b = (uint32_t)skattrs[i * 8 + 4 + k];
+                if (w != 0.0f && b < (uint32_t)SKNJ) {
+                    const float *m = skmp + b * 16;
+                    ax += w * (m[0] * px + m[4] * py + m[8] * pz + m[12]);
+                    ay += w * (m[1] * px + m[5] * py + m[9] * pz + m[13]);
+                    az += w * (m[2] * px + m[6] * py + m[10] * pz + m[14]);
+                    bx += w * (m[0] * nx + m[4] * ny + m[8] * nz);
+                    by += w * (m[1] * nx + m[5] * ny + m[9] * nz);
+                    bz += w * (m[2] * nx + m[6] * ny + m[10] * nz);
+                }
+            }
+            skmir[i * 8] = ax; skmir[i * 8 + 1] = ay; skmir[i * 8 + 2] = az;
+            skmir[i * 8 + 3] = bx; skmir[i * 8 + 4] = by; skmir[i * 8 + 5] = bz;
+            skmir[i * 8 + 6] = skverts[i * 8 + 6]; skmir[i * 8 + 7] = skverts[i * 8 + 7];
+        }
+        int skm1 = 0;
+        for (int j = 0; j < SKNJ; j++)
+            for (int e = 0; e < 16; e++)
+                if (skret[j * 16 + e] != skmp[j * 16 + e]) skm1++;
+        for (int i = 0; i < SKNV * 8; i++)
+            if (skret[(uint64_t)SKNJ * 16 + i] != skmir[i]) skm1++;
+        printf("[hdcheck] SK4 frame1 oracle mismatches=%d\n", skm1);
+        CHECK(skm1 == 0, "SK4 frame1 oracle EXACT (T-pose; palette + LBS blend bit-exact vs CPU mirror)");
+    }
+    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, 1) == 0, "SK4 render frame1 rc");
+    CHECK(nh_composite() == 0, "SK4 composite");
+    static uint8_t skfr1[W * H * 4];
+    CHECK(nh_copy_pixels(skfr1, (size_t)(W * H * 4)) == 0, "SK4 copy");
+    int skmd = 0;
+    for (size_t k = 0; k < sizeof(skfr0); k++) { if (skfr0[k] != skfr1[k]) skmd++; }
+    printf("[hdcheck] SK4 changed=%d\n", skmd);
+    // Motion pin (measured-then-pinned; EQUALS the compute-demo's 417 - the
+    // first joint measurement of 723 was caught by this pin against a DEMO-side
+    // attr-slot construction bug (weight slot 1 paired with bone slot 0 sent
+    // v2/v5 riding the translated bone); the corrected value below is the one
+    // both suites now pin).
+    CHECK(skmd == 417, "SK4 frame differs from SK3 EXACT (417 bytes: the T-pose deformation is pixel-visible - equals the compute-demo motion)");
+
+    // SK5. pose F2 (Ry(90-deg)) + oracle EXACT - the MATRIX-MULTIPLY witness.
+    CHECK(nh3d_compute_skin_pose_3d(skpose[2], SKNJ) == 0, "SK5 pose F2 rc");
+    CHECK(nh3d_compute_skin_readback_3d(skret, sktot) == (int)sktot, "SK5 readback count");
+    {
+        static float skmp[SKNJ * 16], skmir[SKNV * 8];
+        for (int j = 0; j < SKNJ; j++) {
+            for (int r = 0; r < 4; r++) {
+                for (int c = 0; c < 4; c++) {
+                    float s = 0.0f;
+                    for (int k = 0; k < 4; k++) s += skpose[2][4 * k + r + j * 16] * skinvbind[4 * c + k + j * 16];
+                    skmp[j * 16 + 4 * c + r] = s;
+                }
+            }
+        }
+        for (int i = 0; i < SKNV; i++) {
+            float px = skverts[i * 8], py = skverts[i * 8 + 1], pz = skverts[i * 8 + 2];
+            float nx = skverts[i * 8 + 3], ny = skverts[i * 8 + 4], nz = skverts[i * 8 + 5];
+            float ax = 0, ay = 0, az = 0, bx = 0, by = 0, bz = 0;
+            for (int k = 0; k < 4; k++) {
+                float w = skattrs[i * 8 + k];
+                uint32_t b = (uint32_t)skattrs[i * 8 + 4 + k];
+                if (w != 0.0f && b < (uint32_t)SKNJ) {
+                    const float *m = skmp + b * 16;
+                    ax += w * (m[0] * px + m[4] * py + m[8] * pz + m[12]);
+                    ay += w * (m[1] * px + m[5] * py + m[9] * pz + m[13]);
+                    az += w * (m[2] * px + m[6] * py + m[10] * pz + m[14]);
+                    bx += w * (m[0] * nx + m[4] * ny + m[8] * nz);
+                    by += w * (m[1] * nx + m[5] * ny + m[9] * nz);
+                    bz += w * (m[2] * nx + m[6] * ny + m[10] * nz);
+                }
+            }
+            skmir[i * 8] = ax; skmir[i * 8 + 1] = ay; skmir[i * 8 + 2] = az;
+            skmir[i * 8 + 3] = bx; skmir[i * 8 + 4] = by; skmir[i * 8 + 5] = bz;
+            skmir[i * 8 + 6] = skverts[i * 8 + 6]; skmir[i * 8 + 7] = skverts[i * 8 + 7];
+        }
+        int skm2 = 0;
+        for (int j = 0; j < SKNJ; j++)
+            for (int e = 0; e < 16; e++)
+                if (skret[j * 16 + e] != skmp[j * 16 + e]) skm2++;
+        for (int i = 0; i < SKNV * 8; i++)
+            if (skret[(uint64_t)SKNJ * 16 + i] != skmir[i]) skm2++;
+        printf("[hdcheck] SK5 frame2 oracle mismatches=%d\n", skm2);
+        CHECK(skm2 == 0, "SK5 frame2 oracle EXACT (Ry(90-deg): the palette mat4 product is bit-exact vs the CPU mirror)");
+    }
+    static float skret2[SKNJ * 16 + SKNV * 8];
+    memcpy(skret2, skret, sizeof(skret2));
+
+    // SK6. determinism: re-setup + re-pose F2 -> readback diff=0 AND the re-
+    // rendered frame determinism (twin renders of the same state byte-identical).
+    CHECK(nh3d_compute_skin_setup_3d(skverts, SKNV, skattrs, skinvbind, SKNJ, skidx, SKNI) == 0, "SK6 re-setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(skpose[2], SKNJ) == 0, "SK6 re-pose rc");
+    CHECK(nh3d_compute_skin_readback_3d(skretd, sktot) == (int)sktot, "SK6 readback count");
+    int skdd = 0;
+    for (uint64_t i = 0; i < sktot; i++) { if (skretd[i] != skret2[i]) skdd++; }
+    printf("[hdcheck] SK6 determinism diff=%d\n", skdd);
+    CHECK(skdd == 0, "SK6 state determinism diff=0 (re-setup + re-pose reproduce the frame EXACTLY)");
+    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, 1) == 0, "SK6 re-render rc");
+    CHECK(nh_composite() == 0, "SK6 composite");
+    static uint8_t skfr2[W * H * 4];
+    CHECK(nh_copy_pixels(skfr2, (size_t)(W * H * 4)) == 0, "SK6 copy");
+    // SK5's frame was NOT snapshotted (SK4's was); compare the re-render
+    // against a THIRD render of the same state instead (render determinism).
+    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, 1) == 0, "SK6 twin render rc");
+    CHECK(nh_composite() == 0, "SK6 twin composite");
+    static uint8_t skfr2b[W * H * 4];
+    CHECK(nh_copy_pixels(skfr2b, (size_t)(W * H * 4)) == 0, "SK6 twin copy");
+    int skrd = 0;
+    for (size_t k = 0; k < sizeof(skfr2); k++) { if (skfr2[k] != skfr2b[k]) skrd++; }
+    printf("[hdcheck] SK6 render determinism framediff=%d\n", skrd);
+    CHECK(skrd == 0, "SK6 render determinism framediff=0 (twin renders byte-identical)");
+
+    // SK7. NEUTRALITY (the W5/Z6 shape): mesh frame A, skin ops BETWEEN the
+    // renders, mesh frame B - A must be BYTE-IDENTICAL to B (the skin lane
+    // leaves the render lane untouched; the render lane's own determinism was
+    // pinned by V4/W5/X8/Y7/Z6, so a divergence here indicts the part-5 lane).
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "SK7 frameA draw rc");
+    CHECK(nh_composite() == 0, "SK7 frameA composite");
+    static uint8_t skfrA[W * H * 4];
+    CHECK(nh_copy_pixels(skfrA, (size_t)(W * H * 4)) == 0, "SK7 frameA copy");
+    CHECK(!(UPXC(skfrA, 32, 32, 0) == 6 && UPXC(skfrA, 32, 32, 1) == 3 && UPXC(skfrA, 32, 32, 2) == 3),
+          "SK7 frameA center is quad content (non-vacuity)");
+    CHECK(nh3d_compute_skin_pose_3d(skpose[1], SKNJ) == 0, "SK7 skin pose rc");
+    CHECK(nh3d_compute_skin_render_3d(skvp, skcol, 1) == 0, "SK7 skin render rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "SK7 frameB draw rc");
+    CHECK(nh_composite() == 0, "SK7 frameB composite");
+    static uint8_t skfrB[W * H * 4];
+    CHECK(nh_copy_pixels(skfrB, (size_t)(W * H * 4)) == 0, "SK7 frameB copy");
+    int sknd = 0;
+    for (size_t k = 0; k < sizeof(skfrA); k++) { if (skfrA[k] != skfrB[k]) sknd++; }
+    printf("[hdcheck] SK7 neutrality framediff=%d\n", sknd);
+    CHECK(sknd == 0, "SK7 render lane BYTE-IDENTICAL across skin ops (neutrality)");
+
+    // SK8. terminal hygiene: the final error-counter snapshot must still equal
+    // the SK0 baseline (the WHOLE part-5 section - creation + every dispatch +
+    // every copy + every refusal - fired ZERO Path-A errors on the clean path).
+    CHECK(nh3d_error_gen() == skgen0, "SK8 error counter STILL at the SK0 baseline (whole-section gate sanity)");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

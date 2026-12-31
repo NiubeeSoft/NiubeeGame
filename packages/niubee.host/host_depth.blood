@@ -1461,3 +1461,129 @@ pub fn hd_compute_particles_step_indirect(dt: f32, gx: f32, gy: f32, bounds: f32
     let rc = NiubeeDepth3d.nh3d_compute_particles_step_indirect_3d(dt, gx, gy, bounds)
     hd_rc_ok(rc)
 }
+
+// ---- Arc C deepening part 5: GPU skinning consumer -------------------------------
+// The compute gap-list item post-tiled ("GPU skinning consumer - next flagship
+// compute consumer; mesh-lane integration") closes here: the R125 import-arc
+// skinning bakes bone matrices and blends vertices on the CPU (O(verts x
+// joints) per frame); this lane moves BOTH stages to the GPU compute kernels
+// and CONSUMES the result through the mesh lane's own vertex format (compute
+// writes skinned vertices into a Storage|VERTEX buffer; a dedicated pipeline
+// binds it as a vertex buffer + DrawIndexed). The full design record (Phase-0
+// probe verdicts - the compute-written bone-matrix SUPPORT verdict + capacity
+// math, the four consumption-path verdicts + the choice rationale, the
+// intra-frame chaining verdict, the error matrix; conventions table; failure
+// contract; cap-bit decision; neutrality) lives in render3d_common.h's part-5
+// section; this block is the thin refuse-before-FFI wrapper family (the house
+// hd_ discipline). CAP-BIT DECISION (round-101..109 precedent): NO new
+// capability bit. setup/pose/readback keep the R126 compute-lane prerequisite
+// (an initialized host's device+queue ONLY - no cap bit check, render-
+// independent); render rides the standard draw-prerequisite class (cap bit0
+// via hd_depth_available, like every other render entry). The local gates here
+// mirror the C validation so bad inputs refuse without an FFI crossing.
+
+/// Arc C part 5: maximum joints / verts / indices per skinning system (mirrors
+/// NH3D_SKIN_MAX_JOINTS / NH3D_SKIN_MAX_VERTS / NH3D_SKIN_MAX_IDX in
+/// render3d_common.h). The local gates in hd_compute_skin_setup refuse over-cap
+/// counts before the FFI crossing (the C side refuses them closed too - the
+/// single source of truth is the C validation).
+pub const HD_SKIN_MAX_JOINTS: u64 = 256u64
+pub const HD_SKIN_MAX_VERTS: u64 = 8192u64
+pub const HD_SKIN_MAX_IDX: u64 = 16384u64
+
+/// Arc C part 5: seed the GPU-skinning lane - uploads the bind-pose vertex
+/// stream (stride-8-f32 mesh layout: pos3+nrm3+uv2, the mesh_flatten format),
+/// the per-vertex skin attributes (8 f32 each: w0..w3 then b0..b3 as f32), the
+/// inverse-bind matrices (column-major 16 f32 each), and the u16 index stream
+/// into the module-owned buffers (created LAZILY on the first call - counter-
+/// gated + latched); RESETS the pose state. Every index MUST be < nv (the
+/// local gate mirrors the C-side validation - an out-of-range index is a
+/// SILENT GPU-side OOB read otherwise, so the guard is load-bearing). Refuses
+/// closed BEFORE crossing FFI on empty/odd/over-cap streams, a length mismatch
+/// (attrs vs verts), or an out-of-range index, then returns true only for the
+/// documented success rc (the C entry uses the 0 = success / 1 = refusal form,
+/// mapped through hd_rc_ok). REQUIRES an initialized host (device + queue)
+/// ONLY - independent of the render-lane resources (no cap bit check).
+pub fn hd_compute_skin_setup(verts: [f32], attrs: [f32], invbind: [f32], idx: [u16]) -> bool needs { niubee.host.NiubeeDepth3d } {
+    let nv8 = verts.len()
+    if nv8 == 0u64 || nv8 % 8u64 != 0u64 { return false }
+    let nv = nv8 / 8u64
+    if nv > HD_SKIN_MAX_VERTS { return false }
+    if attrs.len() != nv8 { return false }
+    let ninv16 = invbind.len()
+    if ninv16 == 0u64 || ninv16 % 16u64 != 0u64 { return false }
+    let ninv = ninv16 / 16u64
+    if ninv > HD_SKIN_MAX_JOINTS { return false }
+    let ni = idx.len()
+    if ni == 0u64 || ni > HD_SKIN_MAX_IDX { return false }
+    // Index-bounds mirror (the C side validates identically - refuse before FFI).
+    let i = 0u64
+    while i < ni {
+        if idx[i].to_u64() >= nv { return false }
+        i = i + 1u64
+    }
+    let rc = NiubeeDepth3d.nh3d_compute_skin_setup_3d(verts, nv, attrs, invbind, ninv, idx, ni)
+    hd_rc_ok(rc)
+}
+
+/// Arc C part 5: advance the skeleton ONE frame - uploads njoints joint world
+/// matrices (column-major 16 f32 each) and runs BOTH compute kernels in ONE
+/// submit (the palette pass THEN the vertex-skin pass, as TWO compute passes
+/// in ONE command encoder - the probe's chaining verdict). `poses`: 16*njoints
+/// floats (njoints = poses.len()/16 in [1, HD_SKIN_MAX_JOINTS]; the length
+/// must be a nonzero multiple of 16; FINITENESS is validated C-side - the fog-
+/// wrapper precedent, where deep NaN coverage lives in the C harness). Refuses
+/// closed BEFORE crossing FFI on an empty/odd/over-cap input, then returns
+/// true only for the documented success rc. THE U2-PRECEDENT FAIL-CLOSED FORM
+/// lives C-side: called BEFORE any successful hd_compute_skin_setup (the lane
+/// not live) or with njoints over the seeded ninv, the pose refuses (rc 1 ->
+/// false) before any GPU work. REQUIRES an initialized host (device + queue)
+/// ONLY (no cap bit check).
+pub fn hd_compute_skin_pose(poses: [f32]) -> bool needs { niubee.host.NiubeeDepth3d } {
+    let n16 = poses.len()
+    if n16 == 0u64 || n16 % 16u64 != 0u64 { return false }
+    let nj = n16 / 16u64
+    if nj > HD_SKIN_MAX_JOINTS { return false }
+    let rc = NiubeeDepth3d.nh3d_compute_skin_pose_3d(poses, nj)
+    hd_rc_ok(rc)
+}
+
+/// Arc C part 5: read back the current GPU state as [palette(njoints*16 f32) |
+/// skinned verts(nv*8 f32)] (the last pose's outputs) through the dedicated
+/// staging buffer (the R99 ordering). COUNT FORM: returns the f32 count written
+/// (>0) or 0 (refusal/failure - including an undersized `out`, the pre-setup
+/// and pre-pose U2 forms, and the unready-host form). Do NOT route the result
+/// through hd_rc_ok (this entry's 0 means failure, not success - the
+/// hd_mrt_readback precedent). REQUIRES an initialized host (device + queue)
+/// ONLY (no cap bit check).
+pub fn hd_compute_skin_readback(mut out: Vec<f32>) -> i32 needs { niubee.host.NiubeeDepth3d } {
+    let n = out.len()
+    if n == 0u64 { return 0 }
+    NiubeeDepth3d.nh3d_compute_skin_readback_3d(mut out.view_of_mut(), n)
+}
+
+/// Arc C part 5: render the skinned vertex stream into the scene target
+/// through the DEDICATED skinning pipeline - the mesh-lane consumer (the
+/// compute-written vout buffer binds as a VERTEX BUFFER at the stride-32 mesh
+/// layout + DrawIndexed). `vp`: the column-major 16-float view-projection (the
+/// local gate checks the length; FINITENESS is validated C-side); `color`: the
+/// flat 4-float output color (length-checked; finiteness C-side);
+/// `clear_first`: the R127-R129 view-render convention (1 clears the scene
+/// attachment to the standing clear value AND the light target to black
+/// opaque; 0 loads them). Refuses closed BEFORE crossing FFI when the depth-3d
+/// lane is unavailable, vp/color are the wrong lengths, or clear_first is
+/// outside {0,1} (the C side refuses those too - the single source of truth is
+/// the C validation), then returns true only for the documented success rc.
+/// THE U2-PRECEDENT FAIL-CLOSED FORM lives C-side: called BEFORE any successful
+/// hd_compute_skin_setup (the lane not live) or BEFORE any successful
+/// hd_compute_skin_pose (the pre-pose form), the draw refuses (rc 1 -> false)
+/// before creating anything - it never draws undefined skinned content.
+/// REQUIRES cap bit0 (the draw path).
+pub fn hd_compute_skin_render(vp: [f32], color: [f32], clear_first: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if vp.len() != 16u64 { return false }
+    if color.len() != 4u64 { return false }
+    if clear_first != 0i32 && clear_first != 1i32 { return false }
+    let rc = NiubeeDepth3d.nh3d_compute_skin_render_3d(vp, color, clear_first)
+    hd_rc_ok(rc)
+}

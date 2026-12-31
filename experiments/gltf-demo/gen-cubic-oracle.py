@@ -31,8 +31,15 @@ generation time against the face normals - CCW-from-outside):
                  PER-COMPONENT cubic evaluation + the consumer's normalize
                  discipline (the t=0.5 sample (0,0,0.5,0.5) renormalizes via
                  a correctly-rounded sqrt - bit-reproducible, unlike trig).
-  CUO "one"    - single-key CUBICSPLINE (output count 3 = 3x1): every sample
-                 clamps to the key value.
+  CUO "one"    - single-key CUBICSPLINE (output count 3 = 3x1). PART-6 FLIP:
+                 this asset is now a REJECTION case (code 29) - the fetched
+                 glTF 2.0 spec text pins "There MUST be at least two
+                 keyframes when using this interpolation" (5.8.2, repeated
+                 in Appendix C.5), and the importer grew the matching gate.
+                 Part 5 had pinned it as an acceptance witness (every sample
+                 clamping to the key value); the test keeps its slot with
+                 corrected intent (R126 GT_RJ13 precedent). The bytes are
+                 unchanged - only the expected verdict flipped.
   LIN twin     - the CUA geometry with a LINEAR sampler (same keys/times):
                  the demo's "cubic motion differs from LINEAR at the pinned
                  midtime" render witness needs a same-shape control.
@@ -46,7 +53,9 @@ generation time against the face normals - CCW-from-outside):
 
 Rejection batteries (fail-closed codes):
   cubic (E_ANIMATION = 29): output count % 3 != 0; output count / 3 != input
-    count; NaN tangent bytes (the finiteness gate).
+    count; NaN tangent bytes (the finiteness gate); single-key sampler (the
+    part-6 spec gate - CUO_GLB below carries the bytes, the test expects the
+    refusal).
   sparse (E_SPARSE = 11): indices componentType FLOAT; OOR index value;
     sparse.count > accessor count; values bufferView span overflow; values
     componentType mismatch; unknown key inside the sparse object.
@@ -61,13 +70,21 @@ per IEEE-754, so the normalize mirror is bit-safe where trig would not be).
 Pinned expectations are emitted via lit_f32 (pack->unpack->repr), the same
 byte-copy-fidelity pattern as gen-test-glb.py / gen-skin-oracle.py.
 
-CUBICSPLINE CONVENTION (documented, interop-verification item): per-key
-[inTangent, value, outTangent] interleaving + duration-scaled endpoint
-tangents + the standard Hermite basis h00=2u^3-3u^2+1, h10=u^3-2u^2+u,
-h01=-2u^3+3u^2, h11=u^3-u^2 - sourced from the task arc brief's spec-table
-restatement (web verification unavailable in this environment, prior arcs'
-notes); the exact spec wording could not be independently confirmed here.
-The implementation mirrors THIS convention operation-for-operation.
+CUBICSPLINE CONVENTION (SPEC-VERIFIED, part 6 - the part-5 interop-
+verification flag is CLOSED): per-key [inTangent, value, outTangent]
+interleaving + duration-scaled endpoint tangents + the standard Hermite
+basis h00=2u^3-3u^2+1, h10=u^3-2u^2+u, h01=-2u^3+3u^2, h11=u^3-u^2. The
+convention was originally sourced from the task arc brief's spec-table
+restatement; part 6 fetched the glTF 2.0 spec v2.0.1 text verbatim
+(registry.khronos.org) and confirmed it NORMATIVEly: 5.8.2 pins the per-key
+storage order ("an in-tangent, a spline vertex, and an out-tangent"), the
+3x output-count rule, and the >=2-keyframe MUST; Appendix C.5 gives the
+formula v_t = (2t^3-3t^2+1)*v_k + t_d*(t^3-2t^2+t)*b_k + (-2t^3+3t^2)*
+v_{k+1} + t_d*(t^3-t^2)*a_{k+1} - term-for-term this generator's mirror.
+The independent-reference empirical backing lives in the sibling
+gen-cubic-interop.py generator (polynomial-reproduction asset + f64 spec-
+formula reference + element-wise pins). The implementation mirrors THIS
+convention operation-for-operation.
 
 Regenerate (repo root):
   <bundled python> experiments/gltf-demo/gen-cubic-oracle.py [--emit-unit PATH]
@@ -818,6 +835,11 @@ def main():
     ut.append("")
     ut.append(emit_bytes("CUB_GLB", cub_glb))
     ut.append("")
+    # Part 6: CUO_GLB is the single-key REJECTION asset (spec 5.8.2/C.5
+    # "MUST be at least two keyframes"); the test expects code 29. Bytes
+    # unchanged from part 5 - only the expected verdict flipped.
+    ut.append("// case: cubic_one_key -> code 29 (part-6 spec gate; the part-5")
+    ut.append("// acceptance pin flipped with corrected intent - see the docstring).")
     ut.append(emit_bytes("CUO_GLB", cuo_glb))
     ut.append("")
     ut.append(emit_bytes("SPRD_GLB", spd_glb))
