@@ -403,11 +403,13 @@ int nh3d_shadow_set_volume(const Nh3dHost *h, float half_extent,
 // witnesses assume exactly those values). CAP-BIT DECISION (round-101/102/103
 // precedent): NO new capability bit - neither knob adds a resource/usage/
 // pipeline SHAPE: the bias rides a lazily created 8-byte BiasU uniform buffer
-// bound by the four shadow-consuming pipelines (created inside each lane's
+// bound by the shadow-consuming pipelines (created inside each lane's
 // lazy ensure, failing closed WITHIN that lane), and the eye distance only
 // changes CPU-side matrix inputs the view-proj builder already reads. The
 // bias uniform is uploaded per draw/viz call from module state (the PCFP
-// pattern), so no buffer lifecycle crosses lanes.
+// pattern), so no buffer lifecycle crosses lanes. Round 107: the PBR main
+// variant joined the BiasU-binding set (binding 6) - five shadow-consuming
+// pipelines now.
 
 /// Post-round-103: configure the SHADOW COMPARISON BIAS (module state; the
 /// value every textureSampleCompare reference subtracts - cref = rz - bias -
@@ -483,7 +485,8 @@ int nh3d_shadow_set_eye_dist(const Nh3dHost *h, float dist);
 // configurable AT RUNTIME with the campaign's safety discipline: the resize
 // path recreates the texture + view, REBUILDS every captured bind group
 // (main pipeline g_3d_bg, binary viz g_3d_svbg, PCF main g_3d_pcfbg, viz-PCF
-// g_3d_svp_bg) BEFORE any draw can observe the new state, releases the old
+// g_3d_svp_bg; round 107 added the PBR main variant g_3d_pbgb) BEFORE any
+// draw can observe the new state, releases the old
 // resources only after every rebuild succeeded, resets the readback staging
 // lane, and clears the new target all-lit (invalidation policy). Any failure
 // mid-resize rolls back COMPLETELY (old texture/view/bind groups untouched,
@@ -787,5 +790,204 @@ int nh3d_shadow_set_pcf(const Nh3dHost *h, int enabled, float radius);
 /// closed).
 int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes,
                         const float *view_proj, float radius);
+
+// ---- U2 GPU-lane PBR (round 107): Cook-Torrance GGX on the host mesh lane --
+// The U2 vision triad's last member: physically-based shading on the GPU lane,
+// verified against the engine's OWN CPU-lane PBR kernel (runtime/material.blood
+// pbr_shade - the cross-lane parity oracle; R102 fog precedent: the GPU lane
+// matched the CPU-lane formula for formula). The fragment stage is a LINE-BY-
+// LINE WGSL port of pbr_shade (material.blood:119-185), wrapped in the host
+// lane's documented composition (ambient floor + shadow modulation below).
+//
+// MATERIAL INPUT PATH (documented decision): a GLOBAL MATERIAL STATE KNOB
+// family (nh3d_set_material / nh3d_set_material_pbr below) following the
+// R101-R105 setter conventions - NOT a per-draw mesh-list-descriptor extension.
+// Rationale: (1) the descriptor contract carries no material concept today and
+// an additive defaulted field would restructure every call site for a state
+// that is naturally per-scene (one material at a time matches MaterialDef's
+// lib-index model and the sw3d lane's per-draw-parameter precedent only when
+// the scene HAS one material); (2) module-state setters compose with the
+// existing knob family (setters mutate INDEPENDENT state, consumed at draw
+// time - free composition, documented setter semantics); (3) verification
+// stays simple (one state source for the parity oracle). Per-draw materials
+// remain a clean additive follow-up if a multi-material scene ever needs them.
+//
+// WGSL GGX FORMULA MAPPING (fs_mesh_pbr mirrors pbr_shade EXACTLY; the engine's
+// own convention wins over textbook variants - every line reference is
+// material.blood):
+//   coefficient clamp   :121-122  m,r -> [0,1]        -> WGSL clamp(m,0,1)
+//   degenerate guard    :126-128  len(n/v/l) <= 0     -> dot(v,v) <= 0 checks,
+//                                                       BEFORE normalize, -> base
+//   normalize           :129-131                           (same fallback color)
+//   facing guard        :136      nol/nov <= 0 -> zero
+//   H = norm(V+L)       :137      + the :140-143 V==-L defense (diffuse-only)
+//   cosine clamps       :148-151  nohc/vohc/nolc/novc -> clamp(.,0,1)
+//   D GGX               :152-158  a=r*r, a2=a*a, den = nohc^2*(a2-1)+1,
+//                                 den <= 0 -> base (mirror delta), else
+//                                 D = a2/(pi*den^2), pi = 3.14159265 (:88/:158)
+//   G separable Smith   :161-163  G1(x) = 2x/(x+sqrt(a2+(1-a2)x^2)), G = Gl*Gv
+//   F Schlick           :165-172  u = 1-vohc, u5 = u^5, F0 = 0.04*(1-m)+alb*m,
+//                                 F = F0+(1-F0)*u5 (per channel)
+//   diffuse             :174-177  kd = (1-m)*nolc, d = alb*kd*light_color
+//   specular            :180-183  inv = 1/(4*nolc*novc), s = D*G*F*inv*light_color
+//   return              :184      d + s (per channel, SAME op order - IEEE
+//                                 rounding commutes only with identical order)
+// DOCUMENTED DEVIATIONS (none in the kernel body; the deviations live in the
+// WRAPPING composition and the setter layer, each pinned below):
+//   (W1) ambient: ADDITIVE floor on albedo (out = base*ambient + lit*shadow),
+//        mirroring the sw3d lane's fb_draw_mesh_3d_sw_pbr precedent
+//        (runtime/sw3d.blood: "out = base*ambient + pbr_shade(...)"). The
+//        multiplicative Lambert floor (ambient + (1-ambient)*lam) has NO
+//        Cook-Torrance analog; pbr_shade itself excludes ambient ("callers add
+//        them", material.blood:108-109) and the two precedents split between
+//        additive-ambient (sw3d) and +emission (mat_shade_pbr) - the GPU draw
+//        API carries ambient but no emission field, so the additive-ambient
+//        sibling wins. ambient = 0 reduces to the bare kernel (parity points).
+//   (W2) shadow: the PBR output MULTIPLIES by the same shadow factor as fs_mesh
+//        (binding 3/4, same biased textureSampleCompare) - shadows compose with
+//        PBR exactly as they compose with Lambert. The witness scenes keep the
+//        map all-lit (factor 1.0) so parity sees the bare kernel.
+//   (W3) atlas: fs_mesh_pbr reads the material albedo from the MatU uniform
+//        INSTEAD of sampling the atlas texture (exact cross-lane parity - no
+//        u8 quantization layer between oracle and render; MaterialDef's albedo
+//        IS a material field). Bindings 1/2 (atlas/sampler) stay declared and
+//        bound for layout symmetry with the main/PCF pipelines (unused bind
+//        group entries are legal WebGPU; pre-verified on real Metal).
+//   (W4) PBR vs PCF precedence: when BOTH knobs are ON the main draw uses the
+//        PBR variant (binary shadow sampling); the PCF knob is ignored while
+//        PBR is on. A composed PBR+PCF variant is additive future work (both
+//        knobs default OFF; no existing behavior changes).
+//   (W6) light bundling: the GPU lane uses the per-draw `light` uniform for
+//        BOTH kernel roles - light_dir = normalize(light) AND light_color =
+//        light RAW - mirroring the sw3d lane's fb_draw_mesh_3d_sw_pbr call
+//        shape (runtime/sw3d.blood: pbr_shade(..., vd, ln, light, ...):
+//        normalized direction + raw radiance from ONE vector). pbr_shade keeps
+//        the two roles as separate parameters (more general); the GPU lane's
+//        single-uniform bundle is physically sound (a directional light's
+//        radiance vector encodes direction AND chroma/intensity; colored
+//        lights work - e.g. light (1, 0.2, 0.2) tints red) at the cost of
+//        independent dir/color variation (physically meaningless anyway). The
+//        house Lambert path likewise treats vp.light as direction-only with
+//        white radiance, so the bundle adds no new concept. PARITY ORACLES
+//        MUST pass the same bundling to pbr_shade (light_color = the raw light
+//        vector, NOT white) - pinned by the check script's witnesses.
+//   (W5) view direction: PER-PIXEL reconstruction V = normalize(cam - pos_obj)
+//        (the task's "from the VP matrix + fragment position" derivation), NOT
+//        the sw3d lane's constant per-draw view_dir. Math (documented): for
+//        vp = P * A with A affine and P the engine's GL-style perspective
+//        layout (mat4_perspective: m[3] = m[7] = m[15] = 0), the shading-space
+//        camera position C satisfies rows {0,1,3} of vp dotted with [C,1] = 0
+//        (rows 0/1 are scaled rows 0/1 of A, row 3 = -A[2,:]; [C,1] annihilates
+//        all three because A*[C,1] = [0,0,0,1]). nh3d_vp_cam solves that 3x4
+//        homogeneous system by the 3x3-minor expansion n[k] = (-1)^k
+//        det(minor_k), C = n.xyz/n.w, FAILING CLOSED (rc 1) on a rank-deficient
+//        or w-degenerate system (singular model/view, non-perspective vp).
+//        C is in the SAME space as the vertex positions/normals (object space -
+//        vp includes the model matrix), consistent with the lane's existing
+//        object-space-normal convention (sw3d.blood: "rotate meshes with
+//        mesh_transform before drawing for correct shading").
+//
+// DEGENERATE TABLE (mirrors pbr_tests.blood's pinned classes; GPU behavior
+// PINNED, divergences DOCUMENTED rather than hidden):
+//   zero-length normal   -> base-color fallback (kernel :126-128 mirrored;
+//                           witness draws a zero-normal quad)
+//   zero-length light    -> base-color fallback (witness passes light (0,0,0))
+//   zero-length view     -> UNREACHABLE on the GPU lane (V = cam - pos is zero
+//                           only for a fragment exactly AT the camera position;
+//                           the guard exists as defense). The CPU table entry
+//                           stays pinned CPU-side only (pbr_tests :87-88).
+//   facing guard         -> zero (witness: light below the surface)
+//   mirror delta (r=0,   -> SUB-ULP DIVERGENCE, documented: the CPU lane at
+//     N==H exact)           mathematically exact N.H == 1 returns base (den = 0,
+//                           :156-157); the GPU lane's interpolated N.H is 1-delta
+//                           (delta ~ 1e-7 from pixel-center offset), so den > 0
+//                           and D = a2/(pi*den^2) = 0 (a2 = 0) -> DIFFUSE-ONLY
+//                           result base*(1-m)*nol*lc. At m = 0 the two lanes AGREE
+//                           exactly (both reduce to base*nol*lc = base at facing
+//                           geometry); at m > 0 the GPU returns (1-m)*base where
+//                           the CPU exact-vector fallback returns base. Both
+//                           behaviors are finite, deterministic and pinned by
+//                           witnesses (scripts/host-depth-check.sh section Q).
+//   out-of-range m/r     -> CLAMPED to [0,1] in the shader EXACTLY like the CPU
+//                           kernel (:121-122); the equivalence witnesses pin
+//                           out(m=2,r=-1) == out(m=1,r=0) and out(m=-1,r=2) ==
+//                           out(m=0,r=1) BYTE-IDENTICALLY (R87 suite 2d mirror).
+//
+// CAP-BIT DECISION (round-101/102/103/104 precedent): NO new capability bit.
+// The PBR variant adds no new resource/usage SHAPE on any pre-existing
+// resource - it SAMPLES the shadow texture (TextureBinding usage, live since
+// round 100 / cap bit3) and writes scene COLOR (RenderAttachment, already
+// present); its pipeline/uniform/bind-group are created LAZILY by
+// nh3d_pbr_ensure and fail closed within the draw (a device rejecting them
+// fails ONLY that draw, rc 1, never the pre-existing lanes - the same isolation
+// round 98's sampling pipeline, round 102's fog pass and round 103's PCF
+// variant have). The prerequisite capability is bit0 (HD_CAP_DEPTH_TESTING -
+// the draw path), checked by the hd_set_material_pbr wrapper before FFI.
+//
+// DELIVERY DESIGN (documented decision): PBR ships as an OPT-IN STATE KNOB
+// (nh3d_set_material_pbr, DEFAULT OFF) PLUS a parameter setter
+// (nh3d_set_material). Default state = OFF = the round-100..104 Lambert+shadow
+// pipeline everywhere, BYTE-IDENTICAL BY CONSTRUCTION: the knob selects between
+// pipeline variants at draw time (the default variant is untouched and its
+// shader module is NEVER recompiled - the round-103 PCF precedent for variant
+// isolation; a uniform-flag branch inside fs_mesh would recompile the default
+// module and risk last-ulp codegen drift). NO invalidation clears on either
+// setter (material affects CONSUMPTION, not contents - the R103/R104 rationale).
+// The PBR bind group captures g_3d_shview and therefore JOINS the round-104
+// resize rebuild list (nh3d_rebind_pbr; stale-handle trap family covered).
+//
+// WGSL ABORT-TRAP NOTE: the new WGSL source (kMesh3dPbrWgsl) was PRE-VERIFIED
+// on macOS arm64 / wgpu-native v29 via a standalone real-Metal probe BEFORE
+// shipping (the house trap: wgpu-native panics the process on WGSL parse errors
+// and native-layer validation errors): module parse, the 7-binding layout
+// (incl. the unused-but-bound atlas entries), the depth-stencil pipeline shape,
+// the bind group, a draw through the real entries, and closed-form parity bytes
+// all validate on real Metal (probe record: scripts/host-depth-check.sh header).
+
+/// Default material state (module state INITIALIZES to these - consumers that
+/// never call nh3d_set_material are byte-identical; with the PBR knob OFF the
+/// values are invisible anyway). Documented defaults: white fully-rough
+/// dielectric - the closest PBR configuration to the legacy Lambert appearance.
+#define NH3D_MAT_ALB_DEF_R 1.0f
+#define NH3D_MAT_ALB_DEF_G 1.0f
+#define NH3D_MAT_ALB_DEF_B 1.0f
+#define NH3D_MAT_METALLIC_DEF 0.0f
+#define NH3D_MAT_ROUGHNESS_DEF 1.0f
+
+/// Round 107: configure the GPU-lane MATERIAL parameters (module state;
+/// DEFAULTS above - byte-identical for consumers that never call this).
+/// Consumed by the PBR pipeline variant ONLY (knob OFF = invisible). ARGB
+/// DOMAIN: albedo components accept ANY FINITE value (pass-through, mirroring
+/// mat_set_albedo's no-range-validation contract, R87 suite 5 - negative/>1
+/// components shade verbatim on both lanes); metallic/roughness accept any
+/// FINITE value and are CLAMPED to [0,1] IN THE SHADER exactly like pbr_shade
+/// (:121-122) - DOCUMENTED DEVIATION from the refuse-out-of-domain setter
+/// convention (nh3d_shadow_set_bias): the parity target's contract IS the
+/// clamp (pinned by R87 suite 2d equivalences), so refusing here would make
+/// the GPU lane unable to reproduce the CPU lane's documented behavior for
+/// those inputs; the equivalence witnesses pin out(m=2,r=-1)==out(m=1,r=0)
+/// byte-identically. FAIL-CLOSED REFUSALS (documented rc form): NULL
+/// host/device/queue, or any NON-FINITE component (NaN/inf - the kernel's own
+/// NaN pass-through is unreachable because the setter refuses first; the CPU
+/// lane's NaN behavior stays CPU-side only) -> rc 1 with NO state mutation and
+/// NO GPU work. NO invalidation clear (consumption, not contents). Returns 0
+/// on success, 1 on refusal. Single-threaded-main assumption matches the lane.
+int nh3d_set_material(const Nh3dHost *h, float ar, float ag, float ab,
+                      float metallic, float roughness);
+
+/// Round 107: the GPU-lane PBR opt-in knob (module state; DEFAULT OFF = the
+/// round-100..104 Lambert+shadow pipeline everywhere, byte-identical). When
+/// ON, the next main-pipeline draw (nh3d_draw_mesh / nh3d_draw_mesh_list,
+/// hence nh_draw_mesh_3d too) uses the lazily created PBR pipeline variant
+/// (fs_mesh_pbr - the pbr_shade port; see the section note). `enabled`: 0 =
+/// off, 1 = on; any other value refused (the nh3d_shadow_set_pcf convention).
+/// PRECEDENCE: while ON, the PBR variant supersedes the PCF variant (binary
+/// shadow sampling - documented deviation W4). A device rejecting the lazy PBR
+/// resources FAILS THE DRAW CLOSED (rc 1 - the same creation-error class as any
+/// other; the default pipeline is never touched by the opt-in). NO invalidation
+/// clear (consumption, not contents - the R103/R104 rationale). REQUIRES cap
+/// bit0 (the draw path); prefer the hd_set_material_pbr wrapper. Returns 0 on
+/// success, 1 on refusal. Single-threaded-main assumption matches the lane.
+int nh3d_set_material_pbr(const Nh3dHost *h, int enabled);
 
 #endif /* NIUBEE_RENDER3D_COMMON_H */

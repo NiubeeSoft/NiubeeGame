@@ -593,3 +593,85 @@ pub fn hd_shadow_set_resolution(res: i32) -> bool needs { niubee.host.NiubeeDept
     let rc = NiubeeDepth3d.nh3d_shadow_set_resolution_3d(res)
     hd_rc_ok(rc)
 }
+
+// ---- U2 GPU-lane PBR (round 107): Cook-Torrance GGX knobs -------------------
+// The U2 vision triad's last member on the host lane: physically-based GGX
+// shading as an OPT-IN state knob, verified against the engine's OWN CPU-lane
+// PBR kernel (runtime/material.blood pbr_shade - cross-lane parity oracle; the
+// R102 fog precedent: formula-for-formula agreement within UNORM rounding).
+// CAP-BIT DECISION (round-101/102/103/104 precedent): NO new capability bit -
+// the PBR variant adds no new resource/usage SHAPE (it samples the shadow
+// texture through the SAME Less comparison sampler and writes scene color);
+// its pipeline/uniform/bind-group are created lazily C-side and fail closed
+// within the draw. The prerequisite is cap bit0 (HD_CAP_DEPTH_TESTING - the
+// draw path), gated here before any FFI crossing. DELIVERY DESIGN: opt-in
+// state knob (hd_set_material_pbr, DEFAULT OFF = the round-100..104 Lambert+
+// shadow pipeline everywhere, BYTE-IDENTICAL by construction - the default
+// shader module is never recompiled) + a parameter setter (hd_set_material).
+// Both setters need NO invalidation clear (material affects CONSUMPTION, not
+// contents - the R103/R104 rationale). While PBR is ON it supersedes the PCF
+// variant (documented precedence; composition is additive future work).
+
+/// Default material albedo component (module state initializes to white -
+/// mirrors NH3D_MAT_ALB_DEF_R/G/B in render3d_common.h; byte-identical until
+/// hd_set_material is called).
+pub const HD_MAT_ALB_DEF: f32 = 1.0f32
+/// Default metallic coefficient (mirrors NH3D_MAT_METALLIC_DEF).
+pub const HD_MAT_METALLIC_DEF: f32 = 0.0f32
+/// Default roughness coefficient (mirrors NH3D_MAT_ROUGHNESS_DEF).
+pub const HD_MAT_ROUGHNESS_DEF: f32 = 1.0f32
+/// Finiteness discriminator bound for the local setter gates: safely finite
+/// when parsed (well below the f32 max 3.4028e38, whose decimal literal risks
+/// rounding to inf - the material_prop_tests.blood MTP_FMAX pattern). A value
+/// is finite iff both range comparisons hold (NaN fails every comparison, so
+/// the negated form rejects NaN AND +-inf closed).
+pub const HD_MAT_FIN_MAX: f32 = 3.0e38f32
+
+/// Round 107: configure the GPU-lane MATERIAL parameters (module state;
+/// DEFAULTS HD_MAT_ALB_DEF / HD_MAT_METALLIC_DEF / HD_MAT_ROUGHNESS_DEF -
+/// byte-identical until called; consumed by the lazily created PBR pipeline
+/// variant ONLY - with the PBR knob OFF the values are invisible). Refuses
+/// closed BEFORE crossing FFI unless the depth-testing capability bit is set
+/// (bit0 - the draw path; NO new cap bit) AND the local finiteness gate passes
+/// (all five components finite - NaN inputs fail the comparisons closed, the
+/// hd_shadow_set_volume pattern). DOMAIN NOTE (documented deviation from the
+/// refuse-out-of-domain convention): metallic/roughness accept ANY FINITE
+/// value here - out-of-domain values are CLAMPED to [0,1] IN THE SHADER
+/// exactly like the CPU kernel pbr_shade (material.blood:121-122), because the
+/// parity target's contract IS the clamp (R87 suite 2d equivalences pinned by
+/// the check script's witnesses); albedo accepts any finite value too
+/// (pass-through, mirroring mat_set_albedo). The AUTHORITATIVE numeric
+/// validation lives C-side as the single source of truth (nh3d_set_material
+/// re-validates finiteness; rc 1 maps to false here). NO invalidation clear
+/// (consumption, not contents). PRECONDITION: call AFTER host init + atlas
+/// upload (the capability gate probes). Returns true only for the documented
+/// success rc.
+pub fn hd_set_material(ar: f32, ag: f32, ab: f32, metallic: f32, roughness: f32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if !(ar >= -HD_MAT_FIN_MAX) || !(ar <= HD_MAT_FIN_MAX) { return false }
+    if !(ag >= -HD_MAT_FIN_MAX) || !(ag <= HD_MAT_FIN_MAX) { return false }
+    if !(ab >= -HD_MAT_FIN_MAX) || !(ab <= HD_MAT_FIN_MAX) { return false }
+    if !(metallic >= -HD_MAT_FIN_MAX) || !(metallic <= HD_MAT_FIN_MAX) { return false }
+    if !(roughness >= -HD_MAT_FIN_MAX) || !(roughness <= HD_MAT_FIN_MAX) { return false }
+    let rc = NiubeeDepth3d.nh3d_set_material_3d(ar, ag, ab, metallic, roughness)
+    hd_rc_ok(rc)
+}
+
+/// Round 107: the GPU-lane PBR opt-in knob (module state; DEFAULT OFF = the
+/// round-100..104 Lambert+shadow pipeline everywhere, BYTE-IDENTICAL). Refuses
+/// closed BEFORE crossing FFI unless the depth-testing capability bit is set
+/// (bit0 - the draw path; NO new cap bit - see the section note). `enabled`:
+/// 0 = off, 1 = on; the enabled-domain validation ({0,1}) lives C-side as the
+/// single source of truth (rc 1 maps to false here - the hd_shadow_set_pcf
+/// pattern). On success the NEXT main-pipeline draw uses the PBR pipeline
+/// variant (a line-by-line WGSL port of the CPU lane's pbr_shade wrapped in
+/// the documented composition: additive ambient floor + shadow factor
+/// multiplication); while ON it supersedes the PCF variant (documented
+/// precedence). NO invalidation clear (consumption, not contents). PRECONDITION:
+/// call AFTER host init + atlas upload. Returns true only for the documented
+/// success rc.
+pub fn hd_set_material_pbr(enabled: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    let rc = NiubeeDepth3d.nh3d_set_material_pbr_3d(enabled)
+    hd_rc_ok(rc)
+}

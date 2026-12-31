@@ -1495,6 +1495,58 @@ int nh3d_shadow_viz_pcf_3d(const float *probes, uint64_t nprobes, const float *v
     return nh3d_shadow_viz_pcf(&h, probes, nprobes, view_proj, radius);
 }
 
+// ---- U2 GPU-lane PBR (round 107): Blood-facing wrappers ---------------------
+// Same g_ctx fill shape as the R96-R104 wrappers - width/height from THIS
+// file's NHCtx client_w/client_h (verified against the struct, NOT a
+// mechanical copy: the mac/linux contexts use ow/oh instead, cast to u32);
+// the sign-off contract lives in render3d_common.h's PBR section. ADDITIVE
+// ONLY - no existing symbol changes.
+
+/// Round 107: configure the GPU-lane MATERIAL parameters (module state;
+/// defaults white/m=0/r=1 - byte-identical until called; consumed by the PBR
+/// pipeline variant only). albedo accepts ANY finite value (pass-through,
+/// mirroring mat_set_albedo); metallic/roughness accept any FINITE value and
+/// are CLAMPED to [0,1] in the shader exactly like pbr_shade (:121-122 -
+/// documented deviation from the refuse-out-of-domain convention: the parity
+/// target's contract IS the clamp). NO invalidation clear (consumption, not
+/// contents). Returns 0 on success, 1 on refusal (unready host, non-finite
+/// component).
+int nh3d_set_material_3d(float ar, float ag, float ab, float metallic, float roughness) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_material(&h, ar, ag, ab, metallic, roughness);
+}
+
+/// Round 107: the GPU-lane PBR opt-in knob (module state; DEFAULT OFF = the
+/// round-100..104 Lambert+shadow pipeline everywhere, byte-identical). enabled:
+/// 0 = off, 1 = on (other values refused); while ON the PBR pipeline variant
+/// supersedes the PCF variant (documented precedence). A successful set needs
+/// NO GPU work and NO invalidation clear. Returns 0 on success, 1 on refusal
+/// (unready host, enabled outside {0,1}).
+int nh3d_set_material_pbr_3d(int enabled) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_set_material_pbr(&h, enabled);
+}
+
 // ---- Shadow comparison-bias / eye-distance state knobs (round 104) ---------
 // Same g_ctx fill shape as the R96-R103 wrappers above (FIELD-NAME NOTE, the
 // round-102 lesson - THE Windows build failure of that round was a fog wrapper

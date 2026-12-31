@@ -21,9 +21,15 @@ static WGPUStringView sv3(const char *s) {
 // the Phase-C coupling (the core never re-enters nh3d_ensure - no recursion).
 // Round 103 adds the PCF pipeline lazy-ensure (defined in the round-103
 // section at the file's end); nh3d_draw_mesh needs it for the opt-in branch.
+// Round 107 adds the PBR pipeline lazy-ensure + the view-proj camera-position
+// extraction (both defined in the round-107 section at the file's end);
+// nh3d_draw_mesh needs them for the PBR opt-in branch (precedence over PCF -
+// documented deviation W4 in render3d_common.h).
 static void nh3d_shadow_viewproj(float *out);
 static int nh3d_shadow_ensure_core(const Nh3dHost *h);
 static int nh3d_pcf_ensure(const Nh3dHost *h);
+static int nh3d_pbr_ensure(const Nh3dHost *h);
+static int nh3d_vp_cam(const float *vp, float *out);
 
 // ---- Shared 3D mesh core: perspective + depth buffer + Lambert ----
 // Host-independent wgpu C API shared by every native host (mac .m, win .c);
@@ -217,6 +223,32 @@ static WGPURenderPipeline g_3d_svp_pipe = NULL;
 static WGPUBindGroup g_3d_svp_bg = NULL;
 static WGPUBuffer g_3d_svp_ub = NULL;            // 8B uniform {radius, texel} (PCFP)
 static WGPUBuffer g_3d_svpqb = NULL;             // max-sized probe quad buffer
+
+// ---- U2 GPU-lane PBR (round 107) module state -------------------------------
+// See render3d_common.h's PBR section for the full sign-off contract (formula
+// mapping, view-direction derivation, degenerate table, cap-bit decision,
+// delivery design). The knob state INITIALIZES to OFF + the documented default
+// material (white fully-rough dielectric), so consumers that never call
+// nh3d_set_material / nh3d_set_material_pbr run the byte-identical round-100..
+// 104 Lambert+shadow pipeline. The PBR pipeline variant creates its resources
+// LAZILY (nh3d_pbr_ensure, defined in the round-107 section at the file's end)
+// and fails closed within the draw - the default init path gains zero new
+// failure modes. Single-threaded-main assumption matches the module.
+static int g_3d_mat_on = 0;                                    // PBR knob (default OFF = Lambert)
+static float g_3d_mat_alb[3] = { NH3D_MAT_ALB_DEF_R, NH3D_MAT_ALB_DEF_G, NH3D_MAT_ALB_DEF_B };
+static float g_3d_mat_m = NH3D_MAT_METALLIC_DEF;               // metallic (shader-clamped [0,1])
+static float g_3d_mat_r = NH3D_MAT_ROUGHNESS_DEF;              // roughness (shader-clamped [0,1])
+// Main-pipeline PBR variant (lazy; the DEFAULT pipeline g_3d_pipe is untouched
+// and its shader module is never recompiled - the round-103 variant-isolation
+// precedent):
+static int g_3d_pbr_ready = 0;
+static WGPURenderPipeline g_3d_pipe_pbr = NULL;
+static WGPUBindGroup g_3d_pbgb = NULL;
+static WGPUBuffer g_3d_matub = NULL;             // 48B uniform: twelve plain f32 fields (MatU)
+// Post-round-104 discipline: the PBR bind group CAPTURES g_3d_shview (binding
+// 3 - the shadow factor composes with PBR, deviation W2), so its layout is
+// stored here and its bind group joins the resize rebuild list (nh3d_rebind_pbr).
+static WGPUBindGroupLayout g_3d_pbr_blay = NULL;
 
 /// Round-104: lazy one-time setup of the SHARED BiasU uniform buffer (8 bytes:
 /// {bias f32, pad f32} - the binding size exceeds the 4-byte WGSL struct on
@@ -528,22 +560,53 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
     // size (one source of truth: g_3d_sh_res - post-round-104 module state,
     // NH3D_SHADOW_RES by default, so consumers that never call
     // nh3d_shadow_set_resolution are byte-identical).
+    // Round 107 PBR opt-in (PRECEDENCE over PCF - documented deviation W4):
+    // when the material knob is ON, draw through the lazily created PBR pipeline
+    // variant (fs_mesh_pbr - the pbr_shade port); the DEFAULT path (knob OFF)
+    // uses g_3d_pipe unchanged, so consumers that never enable PBR are
+    // byte-identical by construction (the default shader module is never
+    // recompiled - the round-103 variant-isolation precedent). A device
+    // rejecting the PBR resources fails THIS draw closed (rc 1; the lazy
+    // pipeline never touches the default path). The MatU uniform upload carries
+    // the CURRENT material state plus the per-draw camera position extracted
+    // from view_proj (nh3d_vp_cam - the documented null-space solve; a
+    // rank-deficient / non-perspective vp fails THIS draw closed). While PBR is
+    // ON the PCF knob is ignored (binary shadow sampling inside the PBR
+    // variant); the PCF branch below runs only when PBR is OFF.
     WGPURenderPipeline pipe = g_3d_pipe;
-    if (g_3d_pcf_on) {
+    WGPUBindGroup bg = g_3d_bg;
+    if (g_3d_mat_on) {
+        if (!nh3d_pbr_ensure(h)) return 1;
+        pipe = g_3d_pipe_pbr;
+        bg = g_3d_pbgb;
+        float cam[3];
+        if (!nh3d_vp_cam(view_proj, cam)) return 1;
+        // MatU upload order matches the WGSL struct EXACTLY (twelve plain f32
+        // fields - the FogP no-padding-trap pattern): ar@0 ag@4 ab@8 pad@12,
+        // metallic@16 roughness@20 pad@24 pad@28, camx@32 camy@36 camz@40
+        // pad@44 (48 bytes total).
+        float mu[12];
+        mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = 0.0f;
+        mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = 0.0f;             mu[7] = 0.0f;
+        mu[8] = cam[0];          mu[9] = cam[1];          mu[10] = cam[2];           mu[11] = 0.0f;
+        wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 48u);
+    } else if (g_3d_pcf_on) {
         if (!nh3d_pcf_ensure(h)) return 1;
         pipe = g_3d_pipe_pcf;
+        bg = g_3d_pcfbg;
         float pub[2];
         pub[0] = g_3d_pcf_r;
         pub[1] = 1.0f / (float)g_3d_sh_res;
         wgpuQueueWriteBuffer(h->queue, g_3d_pcfub, 0, pub, 8u);
     }
     // Round-104: upload the CURRENT comparison bias into the shared BiasU
-    // buffer (the PCFP per-draw upload pattern). BOTH pipeline variants carry
-    // the BiasU binding (binary: binding 5; PCF: binding 6), so the upload is
-    // unconditional; g_3d_biasub is guaranteed non-NULL here because
-    // nh3d_ensure / nh3d_pcf_ensure each create-or-fail-closed before returning
-    // success. The default module state IS the round-100 baked 0.002, so this
-    // is byte-neutral for consumers that never call nh3d_shadow_set_bias.
+    // buffer (the PCFP per-draw upload pattern). ALL THREE main-pipeline
+    // variants carry the BiasU binding (binary: binding 5; PCF: binding 6;
+    // round-107 PBR: binding 6), so the upload is unconditional; g_3d_biasub
+    // is guaranteed non-NULL here because nh3d_ensure / nh3d_pcf_ensure /
+    // nh3d_pbr_ensure each create-or-fail-closed before returning success. The
+    // default module state IS the round-100 baked 0.002, so this is
+    // byte-neutral for consumers that never call nh3d_shadow_set_bias.
     float bu[2];
     bu[0] = g_3d_bias;
     bu[1] = 0.0f;
@@ -587,13 +650,14 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
     rpd.colorAttachments = &cad;
     rpd.depthStencilAttachment = &dsa;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
-    // Round 103: `pipe` is g_3d_pipe unless the PCF knob selected the lazy
-    // PCF variant above (default path byte-identical by construction). The
-    // bind group switches WITH the pipeline - the PCF variant's layout adds
-    // binding 5 (the PCFP uniform), so it carries its own 6-entry bind group
-    // (bindings 0-4 bind the SAME core resources as g_3d_bg).
+    // Round 103/107: `pipe` is g_3d_pipe unless the PBR or PCF knob selected a
+    // lazy variant above (default path byte-identical by construction). The
+    // bind group switches WITH the pipeline - each variant's layout adds its
+    // own uniforms (PCF: binding 5 PCFP + binding 6 BiasU; PBR: binding 5 MatU
+    // + binding 6 BiasU), so each carries its own bind group (bindings 0-4
+    // bind the SAME core resources as g_3d_bg).
     wgpuRenderPassEncoderSetPipeline(rp, pipe);
-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_pcf_on ? g_3d_pcfbg : g_3d_bg, 0, NULL);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, bg, 0, NULL);
     wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_ibuf, WGPUIndexFormat_Uint16, 0, (size_t)(ni * 2));
     wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_vbuf, 0, (size_t)(nv * 32));
     wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)ni, 1, 0, 0, 0);
@@ -1461,8 +1525,9 @@ int nh3d_shadow_set_eye_dist(const Nh3dHost *h, float dist) {
 
 // ---- Shadow-map RESOLUTION configurability (post-round-104 follow-up) -------
 // See render3d_common.h for the full contract (domain, pre-creation vs live
-// semantics, rollback discipline, invalidation policy). The four rebind
-// helpers below mirror their lanes' ensure-time bind group entries EXACTLY
+// semantics, rollback discipline, invalidation policy). The FIVE rebind
+// helpers below (round 107 added the PBR main variant) mirror their lanes'
+// ensure-time bind group entries EXACTLY
 // (same bindings/resources/sizes) but read the CURRENT g_3d_shview - the
 // duplication is the house additive-only pattern (the round-103 viz/viz-PCF
 // probe-processing duplication precedent): the ensure functions stay untouched
@@ -1546,6 +1611,28 @@ static WGPUBindGroup nh3d_rebind_svizp(const Nh3dHost *h, WGPUTextureView nview)
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
+/// Round 107: rebuild the PBR main pipeline's bind group (g_3d_pbgb) capturing
+/// `nview` (explicit - see nh3d_rebind_main's note). Mirrors nh3d_pbr_ensure's
+/// ge[7] exactly. The PBR bind group captures the shadow view (binding 3 - the
+/// shadow factor composes with PBR, deviation W2), so it JOINS the resize
+/// rebuild list (the round-104 stale-handle trap family covers it).
+static WGPUBindGroup nh3d_rebind_pbr(const Nh3dHost *h, WGPUTextureView nview) {
+    if (!g_3d_pbr_ready || g_3d_pbr_blay == NULL) return NULL;
+    if (g_3d_ubuf == NULL || h->atlas_view == NULL || h->sampler == NULL) return NULL;
+    if (nview == NULL || g_3d_svsamp == NULL || g_3d_matub == NULL || g_3d_biasub == NULL) return NULL;
+    WGPUBindGroupEntry ge[7];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = nview };
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_matub, .offset = 0, .size = 48 };
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_3d_pbr_blay; bgd.entries = ge; bgd.entryCount = 7;
+    return wgpuDeviceCreateBindGroup(h->device, &bgd);
+}
+
 /// Post-round-104: configure the SHADOW MAP RESOLUTION (module state; square
 /// extent in texels per side). See render3d_common.h for the full contract.
 /// Fail-closed validation BEFORE any state mutation or GPU work: a refusal
@@ -1595,18 +1682,21 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     }
     // Step 2: rebuild EVERY live bind group that captures the shadow view
     // with the NEW view (stored layouts; mirrored entries). Any failure
-    // rolls back completely (old state untouched).
-    WGPUBindGroup nb[4] = { NULL, NULL, NULL, NULL };
+    // rolls back completely (old state untouched). Round 107: the PBR main
+    // variant's bind group joins the list (it captures the shadow view too -
+    // deviation W2); a lane that is not live is skipped via its ready flag.
+    WGPUBindGroup nb[5] = { NULL, NULL, NULL, NULL, NULL };
     int ok = 1;
     if (g_3d_ready)     { nb[0] = nh3d_rebind_main(h, nview);  ok = ok && (nb[0] != NULL); }
     if (ok && g_3d_sv_ready)   { nb[1] = nh3d_rebind_sviz(h, nview);  ok = ok && (nb[1] != NULL); }
     if (ok && g_3d_pcf_ready)  { nb[2] = nh3d_rebind_pcf(h, nview);   ok = ok && (nb[2] != NULL); }
     if (ok && g_3d_svp_ready)  { nb[3] = nh3d_rebind_svizp(h, nview); ok = ok && (nb[3] != NULL); }
+    if (ok && g_3d_pbr_ready)  { nb[4] = nh3d_rebind_pbr(h, nview);   ok = ok && (nb[4] != NULL); }
     if (!ok) {
         // Rollback: release everything built during this call; the old
         // texture / view / bind groups were never touched; restore the
         // recorded resolution (fail closed: NO mutation on failure).
-        for (int k = 0; k < 4; k++) {
+        for (int k = 0; k < 5; k++) {
             if (nb[k] != NULL) wgpuBindGroupRelease(nb[k]);
         }
         wgpuTextureViewRelease(nview);
@@ -1617,7 +1707,7 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     }
     // Step 3: swap the globals (texture, view, resolution) and install the
     // rebuilt bind groups. From here on every consumer reads the new state.
-    WGPUBindGroup olds[4] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg };
+    WGPUBindGroup olds[5] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg, g_3d_pbgb };
     WGPUTexture otex = g_3d_shtex;
     WGPUTextureView oview = g_3d_shview;
     g_3d_shtex = ntex;
@@ -1627,6 +1717,7 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     if (g_3d_sv_ready) g_3d_svbg = nb[1];
     if (g_3d_pcf_ready) g_3d_pcfbg = nb[2];
     if (g_3d_svp_ready) g_3d_svp_bg = nb[3];
+    if (g_3d_pbr_ready) g_3d_pbgb = nb[4];
     // Step 4: release the replaced objects - bind groups FIRST (they reference
     // the old view), then the old view, then destroy+release the old texture.
     // wgpu refcounts keep any in-flight submitted work safe (command buffers
@@ -1636,6 +1727,7 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     if (olds[1] != NULL) wgpuBindGroupRelease(olds[1]);
     if (olds[2] != NULL) wgpuBindGroupRelease(olds[2]);
     if (olds[3] != NULL) wgpuBindGroupRelease(olds[3]);
+    if (olds[4] != NULL) wgpuBindGroupRelease(olds[4]);
     if (oview != NULL) wgpuTextureViewRelease(oview);
     if (otex != NULL) { wgpuTextureDestroy(otex); wgpuTextureRelease(otex); }
     // Step 5: reset the readback staging lane (its buffer was sized from the
@@ -2480,5 +2572,378 @@ int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes
     WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
     wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}
+
+// ---- U2 GPU-lane PBR (round 107): Cook-Torrance GGX -------------------------
+// See render3d_common.h's PBR section for the full sign-off contract (formula
+// mapping table with material.blood line references, view-direction derivation
+// math, degenerate table with documented divergences, cap-bit decision,
+// delivery design, abort-trap note). Additive: the default pipeline and every
+// existing entry are untouched; the PBR variant is created lazily and fails
+// closed within the draw. Single-threaded-main assumption matches the module.
+// The WGSL below was PRE-VERIFIED on macOS arm64 / wgpu-native v29 via a
+// standalone real-Metal probe BEFORE shipping (the house abort trap: wgpu-native
+// panics the process on WGSL parse errors and native-layer validation errors -
+// probe record: scripts/host-depth-check.sh header).
+
+// Round-107 PBR WGSL: the round-100 Phase-C mesh module VERBATIM (same VsIn,
+// same VP/BiasU structs, same bindings 0-4, same vs_mesh vertex entry PLUS one
+// new interpolant - the object-space position @location(3), needed for the
+// per-pixel view-direction reconstruction) plus binding 5 (the MatU material
+// uniform) and the fs_mesh_pbr fragment entry - a LINE-BY-LINE port of
+// runtime/material.blood pbr_shade (:119-185; every comment cites the mirrored
+// line). Separate source string for the same isolation reason as
+// kMesh3dPcfWgsl: the default module is never recompiled by the opt-in.
+static const char kMesh3dPbrWgsl[] =
+    "struct VsIn { @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) uv: vec2f };\n"
+    // Round 107: @location(3) pos carries the fragment's OBJECT-SPACE position
+    // (the vertex stream's own coordinate - vp maps object -> clip, so the
+    // reconstructed view direction lives in the SAME space as the normals).
+    "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f, @location(3) pos: vec3f };\n"
+    "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
+    "struct BiasU { bias: f32 };\n"
+    // MatU: twelve plain f32 fields (the FogP no-padding-trap pattern; offsets
+    // 0..44, size 48 - the C-side upload order matches exactly): material
+    // albedo/metallic/roughness + the extracted camera position (deviation W5).
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, pad0: f32,\n"
+    "  metallic: f32, roughness: f32, pad1: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "};\n"
+    "@group(0) @binding(0) var<uniform> vp: VP;\n"
+    // Bindings 1/2 (atlas/sampler) stay declared and bound for layout symmetry
+    // with the main/PCF pipelines; fs_mesh_pbr reads the material albedo from
+    // MatU INSTEAD (deviation W3 - exact cross-lane parity, no u8 quantization
+    // layer). Unused bind group entries are legal WebGPU (pre-verified).
+    "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(2) var samp: sampler;\n"
+    "@group(0) @binding(3) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(4) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(5) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(6) var<uniform> biasu: BiasU;\n"
+    "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
+    "    var o: VsOut;\n"
+    "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
+    "    o.nrm = i.nrm;\n"
+    "    o.uv = i.uv;\n"
+    "    o.lsp = vp.lvp * vec4f(i.pos, 1.0);\n"
+    "    o.pos = i.pos;\n"
+    "    return o;\n"
+    "}\n"
+    // fs_mesh_pbr: the pbr_shade port. Kernel body mirrors material.blood
+    // :119-185 EXACTLY (op order included - IEEE rounding commutes only with
+    // identical order); the host-lane composition wraps it (deviations W1/W2:
+    // additive ambient floor on albedo - sw3d precedent - and the SAME shadow
+    // factor multiplication as fs_mesh).
+    "@fragment fn fs_mesh_pbr(i: VsOut) -> @location(0) vec4f {\n"
+    // Coefficient clamp - material.blood:121-122 (m<0 -> 0, m>1 -> 1, else m;
+    // WGSL clamp is identical for finite inputs; the C-side setter refuses
+    // non-finite values, so NaN never reaches this shader).
+    "    let m = clamp(matu.metallic, 0.0, 1.0);\n"
+    "    let r = clamp(matu.roughness, 0.0, 1.0);\n"
+    "    let base = vec3f(matu.ar, matu.ag, matu.ab);\n"
+    // View direction (deviation W5): per-pixel reconstruction from the extracted
+    // camera position (MatU.cam*) minus the fragment's object-space position.
+    // Light (deviation W6, sw3d precedent): the per-draw uniform serves BOTH
+    // kernel roles - light_dir = normalize(lraw) below, light_color = lraw RAW
+    // in the diffuse/specular multipliers (fb_draw_mesh_3d_sw_pbr's call shape:
+    // pbr_shade(..., vd, ln, light, ...)).
+    "    let vraw = vec3f(matu.camx, matu.camy, matu.camz) - i.pos;\n"
+    "    let lraw = vp.light;\n"
+    // Degenerate-input guard BEFORE normalizing - material.blood:126-128 (zero-
+    // length normal/view/light -> base color; len <= 0 <=> dot(v,v) <= 0 for
+    // finite vectors). Zero-view is unreachable in a rendered fragment (it
+    // would sit exactly AT the camera position); kept as defense mirroring the
+    // CPU degenerate table.
+    "    if (dot(i.nrm, i.nrm) <= 0.0 || dot(vraw, vraw) <= 0.0 || dot(lraw, lraw) <= 0.0) {\n"
+    "        return vec4f(base, 1.0);\n"
+    "    }\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let v = normalize(vraw);\n"
+    "    let l = normalize(lraw);\n"
+    "    let nol = dot(n, l);\n"
+    "    let nov = dot(n, v);\n"
+    // Facing guard - material.blood:136 (backface or edge-on -> zero; the spec
+    // denominator 4*N.L*N.V would divide by zero without it).
+    "    if (nol <= 0.0 || nov <= 0.0) {\n"
+    "        return vec4f(0.0, 0.0, 0.0, 1.0);\n"
+    "    }\n"
+    "    let hraw = v + l;\n"
+    // H-degenerate defense - material.blood:140-143 (V == -L forces N.V = -N.L,
+    // unreachable after the facing guard; kept with a diffuse-only result).
+    "    if (dot(hraw, hraw) == 0.0) {\n"
+    "        let d = base * ((1.0 - m) * nol);\n"
+    "        return vec4f(d * vp.light, 1.0);\n"
+    "    }\n"
+    "    let h = normalize(hraw);\n"
+    "    let noh = dot(n, h);\n"
+    "    let voh = dot(v, h);\n"
+    // Cosine clamps for formula stability - material.blood:148-151.
+    "    let nohc = clamp(noh, 0.0, 1.0);\n"
+    "    let vohc = clamp(voh, 0.0, 1.0);\n"
+    "    let nolc = clamp(nol, 0.0, 1.0);\n"
+    "    let novc = clamp(nov, 0.0, 1.0);\n"
+    "    let a = r * r;\n"
+    "    let a2 = a * a;\n"
+    // D: GGX/Trowbridge-Reitz - material.blood:152-158 (pi = 3.14159265, the
+    // engine constant; den <= 0 only for the perfect-mirror delta (a == 0 and
+    // N.H == 1) -> documented base-color fallback, pinned).
+    "    let den = nohc * nohc * (a2 - 1.0) + 1.0;\n"
+    "    if (den <= 0.0) {\n"
+    "        return vec4f(base, 1.0);\n"
+    "    }\n"
+    "    let PI: f32 = 3.14159265;\n"
+    "    let d_ggx = a2 / (PI * den * den);\n"
+    // G: separable exact Smith-GGX masking - material.blood:161-163 (x > 0 is
+    // guaranteed by the facing guard, so both denominators are positive).
+    "    let gl = (2.0 * nolc) / (nolc + sqrt(a2 + (1.0 - a2) * nolc * nolc));\n"
+    "    let gv = (2.0 * novc) / (novc + sqrt(a2 + (1.0 - a2) * novc * novc));\n"
+    "    let g = gl * gv;\n"
+    // F: Schlick Fresnel, per channel, F0 = mix(0.04, albedo, metallic) -
+    // material.blood:165-172.
+    "    let u = 1.0 - vohc;\n"
+    "    let u5 = u * u * u * u * u;\n"
+    "    let f0r = 0.04 * (1.0 - m) + base.r * m;\n"
+    "    let f0g = 0.04 * (1.0 - m) + base.g * m;\n"
+    "    let f0b = 0.04 * (1.0 - m) + base.b * m;\n"
+    "    let fr = f0r + (1.0 - f0r) * u5;\n"
+    "    let fg = f0g + (1.0 - f0g) * u5;\n"
+    "    let fb = f0b + (1.0 - f0b) * u5;\n"
+    // Diffuse: house Lambert convention scaled by (1 - metallic) -
+    // material.blood:174-177 (SAME left-to-right multiplication order).
+    "    let kd = (1.0 - m) * nolc;\n"
+    "    let dr = base.r * kd * vp.light.x;\n"
+    "    let dg = base.g * kd * vp.light.y;\n"
+    "    let db = base.b * kd * vp.light.z;\n"
+    // Specular: D * G * F / (4 N.L N.V) - material.blood:180-183 (all factors
+    // positive after the guards, so the division is safe).
+    "    let inv = 1.0 / (4.0 * nolc * novc);\n"
+    "    let sr = d_ggx * g * fr * inv * vp.light.x;\n"
+    "    let sg = d_ggx * g * fg * inv * vp.light.y;\n"
+    "    let sb = d_ggx * g * fb * inv * vp.light.z;\n"
+    "    let lit = vec3f(dr + sr, dg + sg, db + sb);\n"
+    // Host-lane composition (deviations W1/W2): the SAME shadow factor as
+    // fs_mesh (biased textureSampleCompare, Less) MULTIPLIES the final shading
+    // exactly like the Lambert path, and the ambient floor is ADDITIVE on
+    // albedo (sw3d precedent: out = base*ambient + pbr_shade(...)). With the
+    // witness scenes' all-lit map (factor exactly 1.0) the output reduces to
+    // base*ambient + lit - the bare kernel plus the documented floor.
+    "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
+    "    let c = (base * vp.ambient + lit) * sh;\n"
+    "    return vec4f(c, 1.0);\n"
+    "}\n";
+
+/// Round 107: extract the CAMERA POSITION from a view-proj matrix (column-major
+/// 16 floats) into out[3]. Math (documented in render3d_common.h, deviation
+/// W5): for vp = P * A with A affine (the engine's mat4_perspective *
+/// mat4_look_at * mat4_rot_y family; P's GL-style layout has m[3] = m[7] =
+/// m[15] = 0), the shading-space camera position C satisfies A*[C,1] =
+/// [0,0,0,1], hence rows {0,1,3} of vp dotted with [C,1] are ALL zero (rows
+/// 0/1 of vp are scaled rows 0/1 of A; row 3 of vp = -A[2,:]). The solution is
+/// the null vector of the 3x4 matrix [row0; row1; row3], computed by the
+/// 3x3-minor expansion n[k] = (-1)^k det(minor_k) (the generalized cross
+/// product: n is orthogonal to every row, so [C,1] proportional to n whenever
+/// the system has a 1-dimensional null space); C = n.xyz / n.w. FAIL-CLOSED
+/// (returns 0, caller refuses the draw): a rank-deficient system (every minor
+/// ~0 - singular model/view) or a w-degenerate null vector (|n.w| negligible -
+/// e.g. an ORTHOGRAPHIC vp, whose camera sits at infinity; the PBR lane
+/// documents perspective cameras only). The extraction is exact f32 arithmetic
+/// for well-formed vp; near-degenerate inputs produce garbage cam and are the
+/// caller's error territory (fail-closed covers exact degeneracy).
+static int nh3d_vp_cam(const float *vp, float *out) {
+    float r0[4] = { vp[0],  vp[4],  vp[8],  vp[12] };
+    float r1[4] = { vp[1],  vp[5],  vp[9],  vp[13] };
+    float r3[4] = { vp[3],  vp[7],  vp[11], vp[15] };
+    float n[4];
+    float mx = 0.0f;
+    for (int k = 0; k < 4; k++) {
+        int c[3];
+        int nc = 0;
+        for (int j = 0; j < 4; j++) { if (j != k) { c[nc] = j; nc = nc + 1; } }
+        float a00 = r0[c[0]], a01 = r0[c[1]], a02 = r0[c[2]];
+        float a10 = r1[c[0]], a11 = r1[c[1]], a12 = r1[c[2]];
+        float a20 = r3[c[0]], a21 = r3[c[1]], a22 = r3[c[2]];
+        float det = a00 * (a11 * a22 - a12 * a21)
+                  - a01 * (a10 * a22 - a12 * a20)
+                  + a02 * (a10 * a21 - a11 * a20);
+        n[k] = (k & 1) ? -det : det;
+        float ak = fabsf(n[k]);
+        if (ak > mx) mx = ak;
+    }
+    // Rank-deficient system: every minor vanishes (no unique null direction).
+    if (mx < 1e-12f) return 0;
+    // w-degenerate null vector: the camera sits at infinity (ortho vp family).
+    if (fabsf(n[3]) < mx * 1e-9f) return 0;
+    out[0] = n[0] / n[3];
+    out[1] = n[1] / n[3];
+    out[2] = n[2] / n[3];
+    return 1;
+}
+
+/// Round 107: lazy one-time setup of the MAIN-pipeline PBR variant (48-byte
+/// MatU uniform buffer, bind group layout - bindings 0-4 MIRROR the main
+/// pipeline's, binding 5 adds the MatU uniform, binding 6 the shared BiasU
+/// uniform - plus pipeline layout, shader module from kMesh3dPbrWgsl, render
+/// pipeline with the fs_mesh_pbr fragment entry, and a bind group reusing the
+/// core uniform/atlas/sampler/shadow-view/comparison-sampler resources).
+/// Mirrors nh3d_pcf_ensure's shape; idempotent; g_3d_pbr_ready is set LAST so
+/// a partial failure can never expose a half-built state. PRECONDITION:
+/// nh3d_ensure(h) succeeded (the bind group binds the core resources
+/// nh3d_ensure created). Called ONLY from nh3d_draw_mesh when the material
+/// knob is ON - the default path never reaches it.
+static int nh3d_pbr_ensure(const Nh3dHost *h) {
+    if (g_3d_pbr_ready) return 1;
+    if (!nh3d_ensure(h)) return 0;
+    if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
+    if (g_3d_ubuf == NULL || g_3d_shview == NULL || g_3d_svsamp == NULL) return 0;
+    // The shared BiasU buffer must exist before the bind group references it
+    // (fail closed on creation failure - same class as above; the round-103
+    // cross-lane NULL-buffer trap cannot reach it).
+    if (!nh3d_biasub_ensure(h)) return 0;
+    // MatU uniform buffer (48B: twelve plain f32 fields - the FogP
+    // no-padding-trap pattern; the C-side upload order matches exactly).
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = 48;
+    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    g_3d_matub = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (g_3d_matub == NULL) return 0;
+    // Bind group layout: bindings 0-4 mirror the main pipeline's entries
+    // (same types/visibility - binding 0 keeps Vertex|Fragment because vs_mesh
+    // AND fs_mesh_pbr both read the VP uniform), binding 5 adds the MatU
+    // uniform (fragment-only), binding 6 adds the shared BiasU uniform
+    // (fragment-only; fs_mesh_pbr reads biasu.bias for the comparison
+    // reference). Identical in SHAPE to the PCF variant's layout (both swap
+    // one 8B uniform for another at binding 5).
+    WGPUBindGroupLayoutEntry be[7];
+    be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[3] = (WGPUBindGroupLayoutEntry){ .binding = 3, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[4] = (WGPUBindGroupLayoutEntry){ .binding = 4, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
+    be[5] = (WGPUBindGroupLayoutEntry){ .binding = 5, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[6] = (WGPUBindGroupLayoutEntry){ .binding = 6, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    bld.entries = be; bld.entryCount = 7;
+    WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+    // Store the layout for the resize path's bind-group rebuild (g_3d_pbgb
+    // captures g_3d_shview at binding 3 - the round-104 discipline).
+    g_3d_pbr_blay = blay;
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv3(kMesh3dPbrWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL) return 0;
+    // Vertex state: IDENTICAL to the main pipeline (stride 32, three
+    // attributes - vs_mesh is verbatim from kMesh3dPbrWgsl plus the pos
+    // interpolant, which reads the SAME location-0 attribute).
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 32; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_mesh");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    // BGRA8Unorm matches the scene target on all current hosts (same
+    // convention as the main pipeline's color target state).
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3("fs_mesh_pbr");
+    fstate.targetCount = 1; fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-pbr");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_Back;
+    rpd.primitive.frontFace = WGPUFrontFace_CCW;
+    // Depth-stencil state: IDENTICAL to the main pipeline (the PBR variant
+    // draws through the SAME pass shape with the SAME depth attachment).
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    g_3d_pipe_pbr = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (g_3d_pipe_pbr == NULL) return 0;
+    // Bind group: bindings 0-4 bind the SAME core resources as the main
+    // pipeline's g_3d_bg (same offsets/sizes), binding 5 the MatU uniform,
+    // binding 6 the shared BiasU uniform.
+    WGPUBindGroupEntry ge[7];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = g_3d_shview };
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_matub, .offset = 0, .size = 48 };
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 7;
+    g_3d_pbgb = wgpuDeviceCreateBindGroup(h->device, &bgd);
+    if (g_3d_pbgb == NULL) return 0;
+    g_3d_pbr_ready = 1;
+    return 1;
+}
+
+int nh3d_set_material(const Nh3dHost *h, float ar, float ag, float ab,
+                      float metallic, float roughness) {
+    // Fail-closed validation BEFORE any state mutation or GPU work (a refusal
+    // leaves the module state byte-identical and touches no resource - the
+    // behavioral no-mutation proof lives in scripts/host-depth-check.sh
+    // section Q). NON-FINITE values refuse closed (the isfinite guards catch
+    // NaN/inf). OUT-OF-DOMAIN finite metallic/roughness are ACCEPTED and
+    // CLAMPED in the shader EXACTLY like pbr_shade (:121-122) - documented
+    // deviation from the refuse-out-of-domain setter convention (see the
+    // header): the parity target's contract IS the clamp (R87 suite 2d pins
+    // the equivalences), so refusing here would make the GPU lane unable to
+    // reproduce the CPU lane's documented behavior. Albedo accepts ANY finite
+    // value (pass-through, mirroring mat_set_albedo's no-range-validation
+    // contract, R87 suite 5). NO invalidation clear (consumption, not
+    // contents - the R103/R104 rationale).
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (!isfinite(ar) || !isfinite(ag) || !isfinite(ab)) return 1;
+    if (!isfinite(metallic) || !isfinite(roughness)) return 1;
+    g_3d_mat_alb[0] = ar;
+    g_3d_mat_alb[1] = ag;
+    g_3d_mat_alb[2] = ab;
+    g_3d_mat_m = metallic;
+    g_3d_mat_r = roughness;
+    return 0;
+}
+
+int nh3d_set_material_pbr(const Nh3dHost *h, int enabled) {
+    // Fail-closed validation BEFORE any state mutation or GPU work (the
+    // nh3d_shadow_set_pcf convention: enabled outside {0,1} refused; the
+    // behavioral no-mutation proof lives in scripts/host-depth-check.sh
+    // section Q). NO invalidation clear (PBR changes how the scene is
+    // SHADED, not any recorded contents - the R103/R104 rationale).
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (enabled != 0 && enabled != 1) return 1;
+    g_3d_mat_on = enabled;
     return 0;
 }

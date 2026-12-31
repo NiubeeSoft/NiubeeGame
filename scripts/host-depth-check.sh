@@ -109,6 +109,75 @@
 #          standalone probe BEFORE shipping (abort-trap discipline); the probe
 #          ALSO caught the dedicated-quad-buffer fix (reusing the round-100 viz
 #          buffer would write NULL when the binary viz pass had not run first).
+#          ROUND 107 EXTENSION (GPU-lane PBR - Cook-Torrance GGX): section Q
+#          runs LAST (R101-R105 neutrality convention). The host lane's mesh
+#          pipeline gains an OPT-IN PBR fragment variant (fs_mesh_pbr - a
+#          line-by-line WGSL port of runtime/material.blood pbr_shade :119-185,
+#          wrapped in the documented composition: additive ambient floor +
+#          shadow-factor multiplication; per-pixel view direction reconstructed
+#          from a C-side null-space camera-position extraction out of the draw's
+#          view_proj). Q0 restores the shadow state defaults + clears the map
+#          all-lit and SELF-PINS the harness's C oracle port against
+#          pbr_tests.blood's hand-computed constants (D-peak 4/pi, Schlick
+#          0.5509296, degenerate fallbacks, clamp equivalence) BEFORE any GPU
+#          comparison trusts it. Q1 CROSS-LANE PARITY (the core witness): a
+#          3x3 metallic x roughness grid ({0,0.5,1} x {0.1,0.5,1}) under TWO
+#          light configurations (frontal (0.1,0.15,1) + oblique (0.5,0.8,0.3),
+#          both RAW/unnormalized - the GPU lane normalizes internally like the
+#          CPU kernel), albedo (0.7,0.2,0.4), ambient 0: every probe pixel's
+#          readback byte must match the C-oracle's UNORM byte within +-1
+#          (R102 fog oracle technique), with a non-vacuity guard (informative
+#          probes exist) and a max-diff report. LIGHT BUNDLING (deviation W6,
+#          discovered by the pre-verification probe): the GPU lane uses the
+#          per-draw light uniform for BOTH kernel roles (direction normalized,
+#          color RAW - mirroring fb_draw_mesh_3d_sw_pbr's pbr_shade(..., vd,
+#          ln, light, ...) call shape), so the oracles pass light_color = the
+#          raw light vector, NOT white - the first probe run mismatched exactly
+#          this way (gpu (18,9,6) vs white-color oracle (36,11,21)) and the
+#          bundled-color oracle reproduced the GPU bytes EXACTLY. Q2 DEGENERATE
+#          battery: zero-normal quad -> base color; zero light -> base color;
+#          facing guard (light below the surface) -> exact zero; the mirror-
+#          delta SUB-ULP divergence PINNED (r=0 near-frontal: the CPU lane at
+#          mathematically exact N.H==1 returns base per material.blood:156-157,
+#          the GPU lane's interpolated N.H is 1-delta so den>0 and D=a2/(pi*
+#          den^2)=0 -> DIFFUSE-ONLY result - documented divergence, both lanes'
+#          behaviors pinned, pbr_tests keeps the CPU side). Q3 CLAMP
+#          EQUIVALENCES (R87 suite 2d mirror): frames at (m=2,r=-1) and
+#          (m=1,r=0) BYTE-IDENTICAL, and (m=-1,r=2) == (m=0,r=1) BYTE-IDENTICAL
+#          (the setter accepts finite out-of-domain values; the shader clamps
+#          exactly like pbr_shade :121-122 - documented deviation from the
+#          refuse-out-of-domain convention). Q4 ambient composition witness
+#          (additive floor, sw3d precedent). Q5 saturation + bounds: the D-peak
+#          configuration (white metal r=0.5 frontal) outputs ~1.27 -> UNORM
+#          clamps to EXACTLY 255 (documented super-unit behavior); frame scans
+#          stay inside [0,255] with content present. Q6 setter refusals (NaN/
+#          inf components, enabled outside {0,1}, NULL host via the core
+#          entries) -> rc 1 with BEHAVIORAL no-mutation proofs (a refused set
+#          leaves the next redraw byte-identical). Q7 RESIZE REBUILD with the
+#          PBR bind group live (the round-104 stale-handle trap family): the
+#          PBR variant's bind group captures the shadow view, so it joins the
+#          resolution-resize rebuild list - a resize while PBR is ON must keep
+#          drawing (frame identical: the rebuilt bind group samples the new
+#          all-lit view). Q8 ROTATED-MODEL view-direction witness: vp =
+#          P*V*rot_y(30deg) with an OFF-AXIS eye (3,2,5) - the extraction must
+#          return R^-1*E (model-aware), witnessed through parity at the
+#          projected-quad-center pixel with a ray-plane object-position oracle;
+#          plus the cam-sensitivity non-vacuity witness (a perturbed-cam oracle
+#          diverges measurably at a sharp point where the GPU matches the
+#          known-eye oracle - the V-reconstruction path has teeth). Q9
+#          NEUTRALITY: knob OFF redraws BYTE-IDENTICAL to the Q0 baseline
+#          (standing-baseline convention) and the PBR frame DIFFERS from it
+#          (additive, not inert). The new WGSL (kMesh3dPbrWgsl) was pre-verified
+#          on real Metal via a standalone probe BEFORE wiring (abort-trap
+#          discipline): module parse + 7-binding layout (incl. the unused-but-
+#          bound atlas entries) + depth-stencil pipeline + bind group + draws +
+#          resize rebuild + knob-off neutrality, all green on macOS arm64 /
+#          wgpu-native v29; the probe ALSO caught the light-bundling convention
+#          (W6 above). CAP-BIT DECISION: NO new capability bit (round-101..104
+#          precedent - the PBR variant adds no resource/usage SHAPE; prerequisite
+#          is bit0, the draw path). Per-host wrapper field audit: mac/linux
+#          width/height from NHCtx ow/oh (cast u32), win from client_w/client_h
+#          (native u32) - verified per file, NOT a mechanical copy (R102 lesson).
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -241,6 +310,25 @@
 #          successful bias set leaves the live map ELEMENT-WISE EQUAL - contrast
 #          the light/volume setters' clear), and the EYE invalidation witness
 #          (d=30 clears the map to all-lit), then restores both defaults.
+#          ROUND 107 EXTENSION (GPU-lane PBR - the FLAGSHIP cross-lane witness):
+#          the TRUE engine-own oracle runs here - niubee.runtime.pbr_shade (the
+#          CPU lane's actual kernel, NOT a port) computes the expected shade for
+#          the SAME inputs as a GPU PBR draw (material albedo/metallic/roughness,
+#          front-face normal, per-pixel view direction from the known eye, the
+#          bundled light vector), and the readback byte must match its UNORM
+#          clamp within +-1. Runs LAST in run() (every pre-existing leg-4 assert
+#          stays byte-identical). Sequence: reset the shadow map all-lit
+#          (hd_shadow_set_light default - the scene's earlier shadow render
+#          would otherwise modulate the parity draws), hd_set_material +
+#          hd_set_material_pbr(1), three parity points ((m,r) = (0,0.5),
+#          (0.5,0.5), (1,0.3)) drawn through hd_draw_mesh_list on the near
+#          cube's front face (ambient 0 - bare-kernel isolation), composite +
+#          copy_pixels, element-wise compare at the center pixel with an
+#          informative-probe guard (at least one point's expected byte strictly
+#          between 0 and 255 - no vacuous all-saturated parity), then
+#          hd_set_material_pbr(0) restore. The PBR albedo comes from the
+#          material knob (NOT the atlas - deviation W3), so the oracle's base
+#          color is the exact f32 material value with no u8 quantization layer.
 #
 #   leg 5  ROUND 106 EXTENSION (GPU-FX integration verification via the
 #          demo3d opt-in stage): the R96-R105 host-lane features were each
@@ -558,6 +646,56 @@
 # reuse and R105 stale-handle trap families did NOT reproduce under per-frame
 # repetition of shadow-render -> PCF draws -> viz -> redraw -> fog ->
 # composite -> copy across 14 frames with interleaved readbacks).
+# Teeth record (round 107, GPU-lane PBR): two independent mutations, each
+# confirmed firing before reverting - (A) leg-3 Q1 parity oracle light-color
+# convention inverted (the bundled raw light L[0],L[1],L[2] replaced by white
+# 1.0f,1.0f,1.0f - the W6 convention bug the pre-verification probe caught
+# during development): the mutant run FAILed (exit 1, "Q1 parity L0 m=0.0
+# r=0.1 probe(32,32) gpu=(18,8,102) cpu=(177,51,102)" plus 35 further parity
+# failures) on CORRECT data - fires alone, proving the bundled-light parity
+# witness is load-bearing; (B) leg-3 Q6 refusal expectation inverted (NaN
+# albedo expected ACCEPTED: == 1 -> == 0): FAIL exit 1 at leg 3 ("Q6 NaN
+# albedo refused", "1 failure(s)") on CORRECT data, proving the fail-closed
+# setter witness is load-bearing. Neutrality evidence: the default-mode BMP
+# stays BYTE-IDENTICAL to the pre-change baseline (md5
+# 9fe84cdbeebd3900f6b79a00e0355834 - re-verified after the round-107 change),
+# every pre-existing leg value stays byte-identical to the documented
+# baselines (leg-3 caps=15, red=784 blue=1332, depth near=230 far=247 bg=255,
+# readback 0.901901901/0.968635321, witness 0.000058889/0.015015, shadow
+# occ=0.558962941 cleared=238047, viz 0/255/255, phase-C (0,0,0)/(0,0,255)/
+# selfR=255, K/L/M/N/O/P values unchanged incl. pres occ=0.558970273;
+# leg-4 near=221 far=241, readback 0.8685352/0.944802, witness
+# 0.001868546, shadow occ=0.5443425, viz 0/255/255, counters red=1296
+# blue=2541; leg-5 texels=52962 pcf-inter=14 fog-shift=345) - the new Q/r107
+# legs run LAST so neutrality holds by construction. Q-leg measured values
+# (first green run): Q1 grid maxdiff=0 over ALL 36 probes (EXACT byte
+# agreement, 34/36 informative - the strongest parity result the lane has
+# produced; per-point table in the run log), Q2a/b base bytes (178,51,102)
+# (Metal stores 0.7 as 178 - round-to-even at the .5 boundary vs lroundf's
+# 179 - within the +-1 tolerance, empirically confirming its necessity),
+# Q2c (0,0,0) exact, Q2d (0,0,51) / Q2e (0,0,102) exact (mirror-delta
+# diffuse-only pins), Q3 framediff=0 x2, Q4 gpu=(72,26,35)==cpu exact,
+# Q5 oracle B=1.271788 super-unit -> gpu (0,0,255) exact, Q6 framediff=0,
+# Q7 resize-256 framediff=0 + restore (the PBR bind group joins the rebuild
+# list cleanly), Q8 rotated-model gpu=(16,8,6)==cpu exact with cam_obj=
+# (0.0981,2.0000,5.8301) = R^-1*(3,2,5) (model-aware extraction proven),
+# cam-sensitivity max divergence=765 @(37,21) / informative-known best=277
+# @(37,28), Q8b gpu=(39,17,221)==known-eye exact at the informative pixel,
+# Q9 neutrality framediff=0 + pbr-vs-lambert framediff=1637 (additive, not
+# inert). Leg-4 r107 (engine-own pbr_shade oracle): m=0,r=0.5 gpu=(28,13,10)
+# cpu=(27.81,13.28,9.66); m=0.5,r=0.5 gpu=(18,9,6) cpu=(18.18,8.59,6.30) -
+# EXACTLY the C-harness Q1 L1 point's bytes (cross-oracle triangulation);
+# m=1,r=0.3 gpu=(1,1,1) cpu=(1.49,0.68,0.51); all diffs <= 1, informative=
+# 3/3. DEFECT FOUND AND FIXED DURING THE ROUND (mechanism + repro): the draw
+# -path refactor that introduced the pipeline/bind-group pair variables
+# initially dropped `bg = g_3d_pcfbg` from the PCF branch - a PCF-on draw
+# then assigned the 6-entry DEFAULT bind group to the 7-entry PCF pipeline
+# and wgpu-native ABORTED the process ("Expected entry with binding 6 not
+# found in assigned bind group layout" at wgpuCommandEncoderFinish, the
+# section-N main-pipeline opt-in draw). Caught by the first full harness run
+# immediately after the refactor (the abort trap fired loudly, as designed);
+# fixed by restoring the PCF-branch bind-group assignment; the N-section
+# witnesses are green again. No other defect surfaced.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -657,6 +795,7 @@ cat > "$WORK/hd_check.c" << 'CEOF'
 //      asserted pixels stay byte-identical under Phase C).
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
@@ -688,6 +827,15 @@ extern int nh3d_shadow_viz_pcf_3d(const float *probes, uint64_t nprobes, const f
 extern int nh3d_shadow_set_bias_3d(float bias);
 extern int nh3d_shadow_set_eye_dist_3d(float dist);
 extern int nh3d_shadow_set_resolution_3d(int res);
+// Round 107 GPU-lane PBR wrappers.
+extern int nh3d_set_material_3d(float ar, float ag, float ab, float metallic, float roughness);
+extern int nh3d_set_material_pbr_3d(int enabled);
+// Round 107: CORE entries for the NULL-host refusal test only (cast-compatible
+// declarations - the real parameters are const Nh3dHost*; NULL passes cleanly
+// at the ABI level and the core refuses BEFORE any dereference; the harness
+// never calls these with a real host pointer).
+extern int nh3d_set_material(const void *h, float ar, float ag, float ab, float metallic, float roughness);
+extern int nh3d_set_material_pbr(const void *h, int enabled);
 
 #define W 64
 #define H 64
@@ -766,6 +914,145 @@ static void perspective(float *m, float fovy, float aspect, float znear, float z
     m[10] = (zfar + znear) / (znear - zfar);
     m[11] = -1.0f;
     m[14] = (2.0f * zfar * znear) / (znear - zfar);
+}
+
+// ---- Round-107 GPU-lane PBR helpers (section Q) -----------------------------
+// Matrix ports mirroring runtime/math3d.blood (column-major), the pbr_shade
+// oracle port, and UNORM byte helpers for the cross-lane parity battery.
+
+/// Port of runtime/math3d.blood mat4_look_at (same column-major layout: rows
+/// s, u, -f with the documented translation).
+static void q_look_at(float *o, float ex, float ey, float ez,
+                      float tx, float ty, float tz,
+                      float ux, float uy, float uz) {
+    float fx = tx - ex, fy = ty - ey, fz = tz - ez;
+    float fl = sqrtf(fx * fx + fy * fy + fz * fz);
+    fx /= fl; fy /= fl; fz /= fl;
+    float sx = fy * uz - fz * uy, sy = fz * ux - fx * uz, sz = fx * uy - fy * ux;
+    float sl = sqrtf(sx * sx + sy * sy + sz * sz);
+    sx /= sl; sy /= sl; sz /= sl;
+    float vx = sy * fz - sz * fy, vy = sz * fx - sx * fz, vz = sx * fy - sy * fx;
+    o[0] = sx;  o[4] = sy;  o[8] = sz;   o[12] = -(sx * ex + sy * ey + sz * ez);
+    o[1] = vx;  o[5] = vy;  o[9] = vz;   o[13] = -(vx * ex + vy * ey + vz * ez);
+    o[2] = -fx; o[6] = -fy; o[10] = -fz; o[14] = (fx * ex + fy * ey + fz * ez);
+    o[3] = 0;   o[7] = 0;   o[11] = 0;   o[15] = 1;
+}
+
+/// Port of runtime/math3d.blood mat4_mul (out = a * b, b applied first).
+static void q_m4mul(float *o, const float *a, const float *b) {
+    for (int c = 0; c < 4; c++)
+        for (int r = 0; r < 4; r++) {
+            float s = 0;
+            for (int k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+            o[c * 4 + r] = s;
+        }
+}
+
+/// Port of runtime/math3d.blood mat4_rot_y (column-major rotation about +Y;
+/// layout VERBATIM from the engine: [c,0,-s,0, 0,1,0,0, s,0,c,0, 0,0,0,1]).
+static void q_rot_y(float *o, float rad) {
+    float c = cosf(rad), s = sinf(rad);
+    memset(o, 0, 16 * sizeof(float));
+    o[0] = c;   o[2] = -s;
+    o[5] = 1;
+    o[8] = s;   o[10] = c;
+    o[15] = 1;
+}
+
+/// Clamp a value into [0,1] (the UNORM store domain).
+static float q_clamp01(float v) {
+    return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v);
+}
+
+/// Expected UNORM8 byte for an f32 shading output (round-half-away; Metal's
+/// unorm conversion may differ by one at exact .5 boundaries - every comparison
+/// carries the +-1 tolerance, the R102 fog oracle technique).
+static int q_unorm_byte(float v) {
+    return (int)lroundf(q_clamp01(v) * 255.0f);
+}
+
+/// INDEPENDENT closed-form port of runtime/material.blood pbr_shade (:119-185)
+/// - the cross-lane parity oracle (R100/R102/R103 precedent: the harness
+/// carries an independent port of the CPU-lane model). SELF-PINNED in section
+/// Q0 against pbr_tests.blood's hand-computed constants BEFORE any GPU
+/// comparison trusts it. LIGHT BUNDLING (deviation W6): the GPU lane uses the
+/// per-draw light uniform for BOTH kernel roles (light_dir = normalize(light),
+/// light_color = light RAW - mirroring fb_draw_mesh_3d_sw_pbr's
+/// pbr_shade(..., vd, ln, light, ...) call shape), so parity calls pass
+/// light_color = the raw light vector, NOT white. The kernel body mirrors
+/// material.blood line-for-line (guards, clamp order, op order included).
+static void pbr_oracle(float br, float bg, float bb,
+                       float nx, float ny, float nz,
+                       float vx, float vy, float vz,
+                       float lx, float ly, float lz,
+                       float lcr, float lcgc, float lcb,
+                       float metallic, float roughness,
+                       float out[3]) {
+    // Coefficient clamp - material.blood:121-122.
+    float m = metallic < 0.0f ? 0.0f : (metallic > 1.0f ? 1.0f : metallic);
+    float r = roughness < 0.0f ? 0.0f : (roughness > 1.0f ? 1.0f : roughness);
+    // Degenerate-input guard BEFORE normalizing - :126-128.
+    float nl = sqrtf(nx * nx + ny * ny + nz * nz);
+    float vl = sqrtf(vx * vx + vy * vy + vz * vz);
+    float ll = sqrtf(lx * lx + ly * ly + lz * lz);
+    if (nl <= 0.0f || vl <= 0.0f || ll <= 0.0f) {
+        out[0] = br; out[1] = bg; out[2] = bb; return;
+    }
+    nx /= nl; ny /= nl; nz /= nl;
+    vx /= vl; vy /= vl; vz /= vl;
+    lx /= ll; ly /= ll; lz /= ll;
+    float nol = nx * lx + ny * ly + nz * lz;
+    float nov = nx * vx + ny * vy + nz * vz;
+    // Facing guard - :136.
+    if (nol <= 0.0f || nov <= 0.0f) { out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; return; }
+    // H = normalize(V+L) + the V==-L defense - :137-143.
+    float hx = vx + lx, hy = vy + ly, hz = vz + lz;
+    float hl = sqrtf(hx * hx + hy * hy + hz * hz);
+    if (hl == 0.0f) {
+        float d0 = br * ((1.0f - m) * nol);
+        float d1 = bg * ((1.0f - m) * nol);
+        float d2 = bb * ((1.0f - m) * nol);
+        out[0] = d0 * lcr; out[1] = d1 * lcgc; out[2] = d2 * lcb; return;
+    }
+    hx /= hl; hy /= hl; hz /= hl;
+    float noh = nx * hx + ny * hy + nz * hz;
+    float voh = vx * hx + vy * hy + vz * hz;
+    // Cosine clamps - :148-151.
+    float nohc = noh < 0.0f ? 0.0f : (noh > 1.0f ? 1.0f : noh);
+    float vohc = voh < 0.0f ? 0.0f : (voh > 1.0f ? 1.0f : voh);
+    float nolc = nol < 0.0f ? 0.0f : (nol > 1.0f ? 1.0f : nol);
+    float novc = nov < 0.0f ? 0.0f : (nov > 1.0f ? 1.0f : nov);
+    float a = r * r;
+    float a2 = a * a;
+    // D: GGX/Trowbridge-Reitz + mirror-delta fallback - :152-158.
+    float den = nohc * nohc * (a2 - 1.0f) + 1.0f;
+    if (den <= 0.0f) { out[0] = br; out[1] = bg; out[2] = bb; return; }
+    float PI = 3.14159265f;
+    float d_ggx = a2 / (PI * den * den);
+    // G: separable exact Smith-GGX masking - :161-163.
+    float gl = (2.0f * nolc) / (nolc + sqrtf(a2 + (1.0f - a2) * nolc * nolc));
+    float gv = (2.0f * novc) / (novc + sqrtf(a2 + (1.0f - a2) * novc * novc));
+    float g = gl * gv;
+    // F: Schlick Fresnel, F0 = mix(0.04, albedo, metallic) - :165-172.
+    float u = 1.0f - vohc;
+    float u5 = u * u * u * u * u;
+    float f0r = 0.04f * (1.0f - m) + br * m;
+    float f0g = 0.04f * (1.0f - m) + bg * m;
+    float f0b = 0.04f * (1.0f - m) + bb * m;
+    float fr = f0r + (1.0f - f0r) * u5;
+    float fg = f0g + (1.0f - f0g) * u5;
+    float fb = f0b + (1.0f - f0b) * u5;
+    // Diffuse (house Lambert convention) - :174-177.
+    float kd = (1.0f - m) * nolc;
+    float dr = br * kd * lcr;
+    float dg = bg * kd * lcgc;
+    float db = bb * kd * lcb;
+    // Specular: D*G*F/(4 N.L N.V) - :180-183.
+    float inv = 1.0f / (4.0f * nolc * novc);
+    float sr = d_ggx * g * fr * inv * lcr;
+    float sg = d_ggx * g * fg * inv * lcgc;
+    float sb = d_ggx * g * fb * inv * lcb;
+    out[0] = dr + sr; out[1] = dg + sg; out[2] = db + sb;
 }
 
 // ---- Round-100 light-convention oracle (section H) --------------------------
@@ -2474,6 +2761,543 @@ int main(int argc, char **argv) {
     for (int k = 0; k < 512 * 512; k++) { if (psnap[k] != pbig[k]) prtdiff++; }
     printf("[hdcheck] P round-trip diff=%d (of 262144)\n", prtdiff);
     CHECK(prtdiff == 0, "P restore-to-512 re-render BYTE-IDENTICAL to the P0 snapshot (round-trip fidelity)");
+
+    // Q. Round 107: GPU-lane PBR - CROSS-LANE PARITY battery. Runs LAST
+    // (R101-R105 neutrality convention). The host lane's mesh pipeline gains an
+    // OPT-IN PBR fragment variant (fs_mesh_pbr - a line-by-line WGSL port of
+    // runtime/material.blood pbr_shade :119-185 wrapped in the documented
+    // composition: additive ambient floor + shadow-factor multiplication). The
+    // parity oracle is the INDEPENDENT C port above (pbr_oracle), SELF-PINNED
+    // against pbr_tests.blood's hand-computed constants before any GPU
+    // comparison trusts it; leg 4 carries the FLAGSHIP witness with the
+    // engine's OWN pbr_shade. LIGHT BUNDLING (deviation W6): the GPU lane uses
+    // the per-draw light uniform for BOTH kernel roles (direction normalized,
+    // color RAW - fb_draw_mesh_3d_sw_pbr's call shape), so every oracle call
+    // here passes light_color = the raw light vector, NOT white.
+    //
+    // Q0. state hygiene + oracle self-pins + baseline frame -------------------
+    // Restore the shadow-light default (a successful set CLEARS the live map
+    // all-lit - the documented invalidation policy - so Q's draws see factor
+    // 1.0 regardless of the J/P sections' recorded content) + the bias default
+    // (hygiene). Eye distance is irrelevant here (the map is all-lit).
+    float qdL[3] = { 0.25f, 0.25f, 1.0f };
+    CHECK(nh3d_shadow_set_light_3d(qdL) == 0, "Q0 set_light default rc (all-lit clear)");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "Q0 set_bias default rc");
+    // Oracle self-pins (pbr_tests.blood hand-computed constants - the oracle
+    // must reproduce the CPU lane's PINNED values before it judges the GPU).
+    float qo[3], qo2[3];
+    pbr_oracle(1.0f, 1.0f, 1.0f, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1.0f, 0.5f, qo);
+    CHECK(fabsf(qo[0] - 1.2732395f) < 1e-6f, "Q0 oracle pin: D-peak 4/pi (pbr_tests:16)");
+    pbr_oracle(0.5f, 0.5f, 0.5f, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0.0f, 0.5f, qo);
+    CHECK(fabsf(qo[0] - 0.5509296f) < 1e-6f, "Q0 oracle pin: Schlick F0=0.04 (pbr_tests:39)");
+    pbr_oracle(0.2f, 0.3f, 0.4f, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0.5f, 0.5f, qo);
+    CHECK(qo[0] == 0.2f && qo[1] == 0.3f && qo[2] == 0.4f, "Q0 oracle pin: zero-normal -> base (pbr_tests:81)");
+    pbr_oracle(0.2f, 0.3f, 0.4f, 0, 0, 1, 0, 0, 1, 0, 0, 1, 1, 1, 1, 0.5f, 0.0f, qo);
+    CHECK(qo[0] == 0.2f && qo[1] == 0.3f && qo[2] == 0.4f, "Q0 oracle pin: mirror delta -> base (pbr_tests:91)");
+    pbr_oracle(0.7f, 0.2f, 0.4f, 0.3f, 0.6f, 0.7f, -0.2f, 0.4f, 0.9f, 0.5f, -0.3f, 0.8f, 1.2f, 1.1f, 0.9f, 2.0f, -1.0f, qo);
+    pbr_oracle(0.7f, 0.2f, 0.4f, 0.3f, 0.6f, 0.7f, -0.2f, 0.4f, 0.9f, 0.5f, -0.3f, 0.8f, 1.2f, 1.1f, 0.9f, 1.0f, 0.0f, qo2);
+    CHECK(qo[0] == qo2[0] && qo[1] == qo2[1] && qo[2] == qo2[2], "Q0 oracle pin: clamp equivalence (pbr_tests:95)");
+    // Witness scene: fronto-parallel quad at z=0 spanning [-1.5,1.5]^2, normal
+    // +Z (add_quad tile 4 = mid-gray atlas cell; the PBR path ignores the
+    // atlas - deviation W3 - the Lambert baseline samples it). Camera on-axis
+    // E=(0,0,7) looking at the origin: vp = P*V, V a pure z-translation, so
+    // the analytic pixel->world mapping x = ndc_x*d*a/f holds EXACTLY and the
+    // camera-position extraction has the closed form C=(0,0,7).
+    static float qwv[4 * 8];
+    static uint16_t qwi[6];
+    add_quad(qwv, qwi, 0, 0, 0.0f, 1.5f, 4);
+    const uint64_t qvo[1] = { 0 }, qwvn[1] = { 4 }, qio[1] = { 0 }, qwin[1] = { 6 };
+    float qP[16], qV[16], qvp[16];
+    perspective(qP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+    q_look_at(qV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+    q_m4mul(qvp, qP, qV);
+    const float qL1[3] = { 0.1f, 0.15f, 1.0f };   // frontal RAW (spec lands near the probe at every r)
+    const float qL2[3] = { 0.5f, 0.8f, 0.3f };    // oblique RAW (demo3d-style)
+    const float qf = 1.0f / tanf(1.0471976f * 0.5f);
+    // Baseline Lambert frame (knob OFF - the default path; neutrality target).
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "Q0 baseline draw rc");
+    CHECK(nh_composite() == 0, "Q0 baseline composite");
+    static uint8_t qbase[W * H * 4];
+    CHECK(nh_copy_pixels(qbase, (size_t)(W * H * 4)) == 0, "Q0 baseline copy");
+    // Scene sanity: the center pixel carries quad content, not the clear color
+    // (0.012,0.012,0.024 -> bytes (3,3,6)).
+    CHECK(!(qbase[(32 * 64 + 32) * 4 + 2] == 3 && qbase[(32 * 64 + 32) * 4 + 1] == 3 && qbase[(32 * 64 + 32) * 4] == 6),
+          "Q0 baseline center is quad content");
+    // Analytic oracle helper for the on-axis scene: world position of pixel
+    // (qx,qy) on the z=0 plane, then the bundled-color oracle evaluation.
+    // (Defined as a macro-free local function via a small static helper.)
+
+    // Q1. CROSS-LANE PARITY grid: metallic {0,0.5,1} x roughness {0.1,0.5,1}
+    // under TWO light configurations; albedo (0.7,0.2,0.4), ambient 0 (bare
+    // kernel). Every probe byte must match the oracle's UNORM byte within +-1
+    // (R102 fog oracle technique). --------------------------------------------
+    CHECK(nh3d_set_material_pbr_3d(1) == 0, "Q1 enable PBR rc");
+    static uint8_t qwp[W * H * 4];
+    int qmaxdiff = 0;
+    int qinform = 0;
+    int qnp = 0;
+    const float qms[3] = { 0.0f, 0.5f, 1.0f };
+    const float qrs[3] = { 0.1f, 0.5f, 1.0f };
+    const int qprx[2] = { 32, 28 };
+    const int qpry[2] = { 32, 36 };
+    for (int li = 0; li < 2; li++) {
+        const float *L = (li == 0) ? qL1 : qL2;
+        for (int mi = 0; mi < 3; mi++) {
+            for (int ri = 0; ri < 3; ri++) {
+                float m = qms[mi], r = qrs[ri];
+                char qmsg[128];
+                CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, m, r) == 0, "Q1 set_material rc");
+                snprintf(qmsg, sizeof(qmsg), "Q1 draw rc L%d m=%.1f r=%.1f", li, m, r);
+                CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, L, 0.0f, 1) == 0, qmsg);
+                CHECK(nh_composite() == 0, "Q1 composite");
+                CHECK(nh_copy_pixels(qwp, (size_t)(W * H * 4)) == 0, "Q1 copy");
+                for (int pi = 0; pi < 2; pi++) {
+                    int qx = qprx[pi], qy = qpry[pi];
+                    float ndcx = 2.0f * ((float)qx + 0.5f) / 64.0f - 1.0f;
+                    float ndcy = 1.0f - 2.0f * ((float)qy + 0.5f) / 64.0f;
+                    float pxw = ndcx * 7.0f / qf;
+                    float pyw = ndcy * 7.0f / qf;
+                    float qorc[3];
+                    pbr_oracle(0.7f, 0.2f, 0.4f, 0, 0, 1, -pxw, -pyw, 7.0f,
+                               L[0], L[1], L[2], L[0], L[1], L[2], m, r, qorc);
+                    int gi = (qy * 64 + qx) * 4;
+                    int gr = qwp[gi + 2], gg = qwp[gi + 1], gb = qwp[gi];
+                    int wr = q_unorm_byte(qorc[0]), wg = q_unorm_byte(qorc[1]), wb = q_unorm_byte(qorc[2]);
+                    int dr = abs(gr - wr), dg = abs(gg - wg), db = abs(gb - wb);
+                    if (dr > qmaxdiff) qmaxdiff = dr;
+                    if (dg > qmaxdiff) qmaxdiff = dg;
+                    if (db > qmaxdiff) qmaxdiff = db;
+                    snprintf(qmsg, sizeof(qmsg), "Q1 parity L%d m=%.1f r=%.1f probe(%d,%d) gpu=(%d,%d,%d) cpu=(%d,%d,%d)",
+                             li, m, r, qx, qy, gr, gg, gb, wr, wg, wb);
+                    CHECK(dr <= 1 && dg <= 1 && db <= 1, qmsg);
+                    if ((gr != 0 && gr != 255) || (gg != 0 && gg != 255) || (gb != 0 && gb != 255)) qinform++;
+                    qnp++;
+                    if (pi == 0) {
+                        printf("[hdcheck] Q1 L%d m=%.1f r=%.1f gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n",
+                               li, m, r, gr, gg, gb, wr, wg, wb);
+                    }
+                }
+            }
+        }
+    }
+    CHECK(qmaxdiff <= 1, "Q1 grid max diff <= 1 UNORM");
+    CHECK(qinform > 0, "Q1 informative probes exist (non-vacuous parity)");
+    printf("[hdcheck] Q1 grid maxdiff=%d informative=%d/%d\n", qmaxdiff, qinform, qnp);
+
+    // Q2. DEGENERATE battery (the CPU lane's pinned table mirrored; divergences
+    // documented, never hidden). ------------------------------------------------
+    static uint8_t qdg[W * H * 4];
+    // (a) Zero-length normals -> base-color fallback (kernel :126-128 mirrored;
+    //     out = base*ambient + base*sh = base at ambient 0, sh 1).
+    static float qzv[4 * 8];
+    memcpy(qzv, qwv, sizeof(qzv));
+    for (int k = 0; k < 4; k++) { qzv[k * 8 + 3] = 0.0f; qzv[k * 8 + 4] = 0.0f; qzv[k * 8 + 5] = 0.0f; }
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 0.5f, 0.5f) == 0, "Q2a set rc");
+    CHECK(nh3d_draw_mesh_list_3d(qzv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.0f, 1) == 0, "Q2a draw rc");
+    CHECK(nh_composite() == 0, "Q2a composite");
+    CHECK(nh_copy_pixels(qdg, (size_t)(W * H * 4)) == 0, "Q2a copy");
+    {
+        int gi = (32 * 64 + 32) * 4;
+        int dr = abs((int)qdg[gi + 2] - q_unorm_byte(0.7f));
+        int dg = abs((int)qdg[gi + 1] - q_unorm_byte(0.2f));
+        int db = abs((int)qdg[gi] - q_unorm_byte(0.4f));
+        printf("[hdcheck] Q2a zero-normal gpu=(%d,%d,%d) want_base=(%d,%d,%d)\n",
+               (int)qdg[gi + 2], (int)qdg[gi + 1], (int)qdg[gi],
+               q_unorm_byte(0.7f), q_unorm_byte(0.2f), q_unorm_byte(0.4f));
+        CHECK(dr <= 1 && dg <= 1 && db <= 1, "Q2a zero-normal -> base color");
+    }
+    // (b) Zero-length light -> base-color fallback (light uniform unvalidated;
+    //     the kernel guards vector lengths before normalizing).
+    float qzl[3] = { 0.0f, 0.0f, 0.0f };
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qzl, 0.0f, 1) == 0, "Q2b draw rc");
+    CHECK(nh_composite() == 0, "Q2b composite");
+    CHECK(nh_copy_pixels(qdg, (size_t)(W * H * 4)) == 0, "Q2b copy");
+    {
+        int gi = (32 * 64 + 32) * 4;
+        int dr = abs((int)qdg[gi + 2] - q_unorm_byte(0.7f));
+        int dg = abs((int)qdg[gi + 1] - q_unorm_byte(0.2f));
+        int db = abs((int)qdg[gi] - q_unorm_byte(0.4f));
+        printf("[hdcheck] Q2b zero-light gpu=(%d,%d,%d) want_base=(%d,%d,%d)\n",
+               (int)qdg[gi + 2], (int)qdg[gi + 1], (int)qdg[gi],
+               q_unorm_byte(0.7f), q_unorm_byte(0.2f), q_unorm_byte(0.4f));
+        CHECK(dr <= 1 && dg <= 1 && db <= 1, "Q2b zero-light -> base color");
+    }
+    // (c) Facing guard: light BELOW the surface (nol < 0) -> exact zero.
+    float qfl[3] = { 0.0f, 0.0f, -1.0f };
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qfl, 0.0f, 1) == 0, "Q2c draw rc");
+    CHECK(nh_composite() == 0, "Q2c composite");
+    CHECK(nh_copy_pixels(qdg, (size_t)(W * H * 4)) == 0, "Q2c copy");
+    {
+        int gi = (32 * 64 + 32) * 4;
+        printf("[hdcheck] Q2c facing-guard gpu=(%d,%d,%d) want=(0,0,0)\n",
+               (int)qdg[gi + 2], (int)qdg[gi + 1], (int)qdg[gi]);
+        CHECK(qdg[gi + 2] == 0 && qdg[gi + 1] == 0 && qdg[gi] == 0, "Q2c facing guard -> exact zero");
+    }
+    // (d) Mirror-delta SUB-ULP divergence PINNED (documented, not hidden): at
+    //     r=0 near-frontal geometry the CPU lane at mathematically exact N.H==1
+    //     returns base (den = 0, material.blood:156-157; pbr_tests:91-94 pins
+    //     the CPU side), while the GPU lane's INTERPOLATED N.H is 1-delta
+    //     (delta ~ 1e-7 from the pixel-center offset), so den > 0 and
+    //     D = a2/(pi*den^2) = 0 (a2 = 0) -> DIFFUSE-ONLY result
+    //     base*(1-m)*nol*lc. Pinned here for m=0.5 (expect (0,0,0.2) -> bytes
+    //     (0,0,51) with light (0,0,1)) and m=0 (expect (0,0,0.4) -> (0,0,102)).
+    float qml[3] = { 0.0f, 0.0f, 1.0f };
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 0.5f, 0.0f) == 0, "Q2d set rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qml, 0.0f, 1) == 0, "Q2d draw rc");
+    CHECK(nh_composite() == 0, "Q2d composite");
+    CHECK(nh_copy_pixels(qdg, (size_t)(W * H * 4)) == 0, "Q2d copy");
+    {
+        int gi = (32 * 64 + 32) * 4;
+        int dr = abs((int)qdg[gi + 2] - 0), dg = abs((int)qdg[gi + 1] - 0), db = abs((int)qdg[gi] - q_unorm_byte(0.2f));
+        printf("[hdcheck] Q2d mirror-delta m=0.5 gpu=(%d,%d,%d) want_diffuse_only=(0,0,%d)\n",
+               (int)qdg[gi + 2], (int)qdg[gi + 1], (int)qdg[gi], q_unorm_byte(0.2f));
+        CHECK(dr <= 1 && dg <= 1 && db <= 1, "Q2d mirror-delta m=0.5 -> diffuse-only (documented GPU divergence)");
+    }
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 0.0f, 0.0f) == 0, "Q2e set rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qml, 0.0f, 1) == 0, "Q2e draw rc");
+    CHECK(nh_composite() == 0, "Q2e composite");
+    CHECK(nh_copy_pixels(qdg, (size_t)(W * H * 4)) == 0, "Q2e copy");
+    {
+        int gi = (32 * 64 + 32) * 4;
+        int db = abs((int)qdg[gi] - q_unorm_byte(0.4f));
+        printf("[hdcheck] Q2e mirror-delta m=0 gpu=(%d,%d,%d) want_diffuse_only=(0,0,%d)\n",
+               (int)qdg[gi + 2], (int)qdg[gi + 1], (int)qdg[gi], q_unorm_byte(0.4f));
+        CHECK((int)qdg[gi + 2] == 0 && (int)qdg[gi + 1] == 0 && db <= 1, "Q2e mirror-delta m=0 -> diffuse-only");
+    }
+    // Zero-view is UNREACHABLE on the GPU lane (V = cam - pos is zero only for
+    // a fragment exactly AT the camera position); the guard exists as defense
+    // mirroring the CPU table - documented, not witnessed (pbr_tests:87-88
+    // keeps the CPU side pinned).
+
+    // Q3. CLAMP EQUIVALENCES (R87 suite 2d mirror): the setter accepts finite
+    // out-of-domain metallic/roughness; the shader clamps EXACTLY like
+    // pbr_shade :121-122, so the frames must be BYTE-IDENTICAL. ---------------
+    static uint8_t qa[W * H * 4], qb[W * H * 4];
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 2.0f, -1.0f) == 0, "Q3 set (2,-1) rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "Q3 draw (2,-1) rc");
+    CHECK(nh_composite() == 0, "Q3 composite (2,-1)");
+    CHECK(nh_copy_pixels(qa, (size_t)(W * H * 4)) == 0, "Q3 copy (2,-1)");
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 1.0f, 0.0f) == 0, "Q3 set (1,0) rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "Q3 draw (1,0) rc");
+    CHECK(nh_composite() == 0, "Q3 composite (1,0)");
+    CHECK(nh_copy_pixels(qb, (size_t)(W * H * 4)) == 0, "Q3 copy (1,0)");
+    {
+        int qd3 = 0;
+        for (int k = 0; k < W * H * 4; k++) { if (qa[k] != qb[k]) qd3++; }
+        printf("[hdcheck] Q3 clamp-equiv (2,-1)==(1,0) framediff=%d\n", qd3);
+        CHECK(qd3 == 0, "Q3 clamp equivalence (m=2,r=-1) == (m=1,r=0) byte-identical");
+    }
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, -1.0f, 2.0f) == 0, "Q3 set (-1,2) rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "Q3 draw (-1,2) rc");
+    CHECK(nh_composite() == 0, "Q3 composite (-1,2)");
+    CHECK(nh_copy_pixels(qa, (size_t)(W * H * 4)) == 0, "Q3 copy (-1,2)");
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 0.0f, 1.0f) == 0, "Q3 set (0,1) rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "Q3 draw (0,1) rc");
+    CHECK(nh_composite() == 0, "Q3 composite (0,1)");
+    CHECK(nh_copy_pixels(qb, (size_t)(W * H * 4)) == 0, "Q3 copy (0,1)");
+    {
+        int qd3b = 0;
+        for (int k = 0; k < W * H * 4; k++) { if (qa[k] != qb[k]) qd3b++; }
+        printf("[hdcheck] Q3 clamp-equiv (-1,2)==(0,1) framediff=%d\n", qd3b);
+        CHECK(qd3b == 0, "Q3 clamp equivalence (m=-1,r=2) == (m=0,r=1) byte-identical");
+    }
+
+    // Q4. AMBIENT composition witness (deviation W1, sw3d precedent):
+    //     out = base*ambient + lit (shadow factor 1). ---------------------------
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 0.0f, 1.0f) == 0, "Q4 set rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "Q4 draw rc");
+    CHECK(nh_composite() == 0, "Q4 composite");
+    CHECK(nh_copy_pixels(qdg, (size_t)(W * H * 4)) == 0, "Q4 copy");
+    {
+        float ndcx = 2.0f * 32.5f / 64.0f - 1.0f;
+        float ndcy = 1.0f - 2.0f * 32.5f / 64.0f;
+        float pxw = ndcx * 7.0f / qf, pyw = ndcy * 7.0f / qf;
+        float qorc[3];
+        pbr_oracle(0.7f, 0.2f, 0.4f, 0, 0, 1, -pxw, -pyw, 7.0f,
+                   qL2[0], qL2[1], qL2[2], qL2[0], qL2[1], qL2[2], 0.0f, 1.0f, qorc);
+        int gi = (32 * 64 + 32) * 4;
+        int gr = qdg[gi + 2], gg = qdg[gi + 1], gb = qdg[gi];
+        int wr = q_unorm_byte(0.7f * 0.25f + qorc[0]);
+        int wg = q_unorm_byte(0.2f * 0.25f + qorc[1]);
+        int wb = q_unorm_byte(0.4f * 0.25f + qorc[2]);
+        printf("[hdcheck] Q4 ambient gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n", gr, gg, gb, wr, wg, wb);
+        CHECK(abs(gr - wr) <= 1 && abs(gg - wg) <= 1 && abs(gb - wb) <= 1, "Q4 ambient composition within +-1");
+    }
+
+    // Q5. SATURATION + bounds/finiteness witnesses. The pre-clamp PBR output is
+    //     unbounded near the mirror delta (D ~ 1/(pi*r^4) as r -> 0 at facing
+    //     geometry) - the UNORM8 store clamps to [0,1], which is the documented
+    //     bound; every kernel division is guarded positive (facing guard,
+    //     den > 0, G denominators > 0), so no NaN/inf path exists. Witnesses:
+    //     the D-peak configuration outputs ~1.27 -> EXACTLY 255 (super-unit
+    //     clamp), and the frame carries content (non-vacuous). ------------------
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 1.0f, 0.5f) == 0, "Q5 set rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qml, 0.0f, 1) == 0, "Q5 draw rc");
+    CHECK(nh_composite() == 0, "Q5 composite");
+    CHECK(nh_copy_pixels(qdg, (size_t)(W * H * 4)) == 0, "Q5 copy");
+    {
+        float qorc[3];
+        float pxw5 = (2.0f * 32.5f / 64.0f - 1.0f) * 7.0f / qf;
+        float pyw5 = (1.0f - 2.0f * 32.5f / 64.0f) * 7.0f / qf;
+        pbr_oracle(1.0f, 1.0f, 1.0f, 0, 0, 1, -pxw5, -pyw5, 7.0f,
+                   qml[0], qml[1], qml[2], qml[0], qml[1], qml[2], 1.0f, 0.5f, qorc);
+        int gi = (32 * 64 + 32) * 4;
+        printf("[hdcheck] Q5 saturation oracle=(%.6f,%.6f,%.6f) gpu=(%d,%d,%d)\n",
+               (double)qorc[0], (double)qorc[1], (double)qorc[2],
+               (int)qdg[gi + 2], (int)qdg[gi + 1], (int)qdg[gi]);
+        // Light (0,0,1) bundles light_color (0,0,1): ONLY the B channel carries
+        // content (R/G multiply by lc.r/lc.g = 0); the B channel's pre-clamp
+        // output is super-unit (~1.27 at the D peak) -> UNORM clamps to 255.
+        CHECK(qorc[2] > 1.0f, "Q5 oracle B output super-unit (pre-clamp)");
+        CHECK(q_unorm_byte(qorc[2]) == 255, "Q5 oracle clamps B to 255");
+        CHECK(qdg[gi] == 255 && qdg[gi + 1] == 0 && qdg[gi + 2] == 0,
+              "Q5 UNORM saturation EXACTLY 255 (B; R/G zero under light (0,0,1))");
+        int qcontent = 0;
+        for (int k = 0; k < W * H * 4; k += 4) {
+            if (qdg[k] != 6 || qdg[k + 1] != 3 || qdg[k + 2] != 3) qcontent++;
+        }
+        CHECK(qcontent > 0, "Q5 frame carries content (non-vacuous)");
+    }
+
+    // Q6. SETTER refusals + behavioral no-mutation proofs. ----------------------
+    // Capture the good frame first (the post-refusal redraw target).
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 0.5f, 0.5f) == 0, "Q6 good set rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "Q6 good draw rc");
+    CHECK(nh_composite() == 0, "Q6 good composite");
+    static uint8_t qgood[W * H * 4];
+    CHECK(nh_copy_pixels(qgood, (size_t)(W * H * 4)) == 0, "Q6 good copy");
+    CHECK(nh3d_set_material_3d(NAN, 0.0f, 0.0f, 0.5f, 0.5f) == 1, "Q6 NaN albedo refused");
+    CHECK(nh3d_set_material_3d(0.0f, INFINITY, 0.0f, 0.5f, 0.5f) == 1, "Q6 inf albedo refused");
+    CHECK(nh3d_set_material_3d(0.0f, 0.0f, NAN, 0.5f, 0.5f) == 1, "Q6 NaN albedo b refused");
+    CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, NAN, 0.5f) == 1, "Q6 NaN metallic refused");
+    CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.5f, INFINITY) == 1, "Q6 inf roughness refused");
+    CHECK(nh3d_set_material_3d(0.0f, 0.0f, 0.0f, 0.5f, -INFINITY) == 1, "Q6 -inf roughness refused");
+    CHECK(nh3d_set_material_pbr_3d(2) == 1, "Q6 enabled=2 refused");
+    CHECK(nh3d_set_material_pbr_3d(-1) == 1, "Q6 enabled=-1 refused");
+    CHECK(nh3d_set_material(NULL, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f) == 1, "Q6 NULL host core refused");
+    CHECK(nh3d_set_material_pbr(NULL, 1) == 1, "Q6 NULL host core refused (pbr)");
+    // Out-of-domain FINITE values are accepted (the shader clamps - documented
+    // deviation from the refuse-out-of-domain convention).
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 5.0f, -3.0f) == 0, "Q6 out-of-domain finite accepted");
+    // Behavioral no-mutation: restore the good state explicitly and redraw -
+    // the frame must be BYTE-IDENTICAL to the pre-refusal capture (a refusal
+    // mutated nothing, and the knob stayed ON through the refusals).
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 0.5f, 0.5f) == 0, "Q6 restore set rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "Q6 redraw rc");
+    CHECK(nh_composite() == 0, "Q6 redraw composite");
+    CHECK(nh_copy_pixels(qdg, (size_t)(W * H * 4)) == 0, "Q6 redraw copy");
+    {
+        int qd6 = 0;
+        for (int k = 0; k < W * H * 4; k++) { if (qgood[k] != qdg[k]) qd6++; }
+        printf("[hdcheck] Q6 refusal no-mutation framediff=%d\n", qd6);
+        CHECK(qd6 == 0, "Q6 refusals left the render byte-identical (no mutation)");
+    }
+
+    // Q7. RESIZE rebuild with the PBR bind group live (the round-104 stale-
+    //     handle trap family): the PBR variant's bind group CAPTURES the shadow
+    //     view, so it joins the resolution-resize rebuild list. A resize while
+    //     PBR is ON must keep drawing, and the frame stays identical (the map
+    //     is all-lit at every resolution - the resize's invalidation clear). ---
+    CHECK(nh3d_shadow_set_resolution_3d(256) == 0, "Q7 resize 256 rc (PBR bg live)");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "Q7 draw@256 rc");
+    CHECK(nh_composite() == 0, "Q7 composite@256");
+    CHECK(nh_copy_pixels(qdg, (size_t)(W * H * 4)) == 0, "Q7 copy@256");
+    {
+        int qd7 = 0;
+        for (int k = 0; k < W * H * 4; k++) { if (qgood[k] != qdg[k]) qd7++; }
+        printf("[hdcheck] Q7 resize-256 framediff=%d\n", qd7);
+        CHECK(qd7 == 0, "Q7 post-resize PBR frame identical (rebuilt bg samples the new all-lit view)");
+    }
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "Q7 restore 512 rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "Q7 draw@512 rc");
+    CHECK(nh_composite() == 0, "Q7 composite@512");
+    CHECK(nh_copy_pixels(qdg, (size_t)(W * H * 4)) == 0, "Q7 copy@512");
+    {
+        int qd7b = 0;
+        for (int k = 0; k < W * H * 4; k++) { if (qgood[k] != qdg[k]) qd7b++; }
+        CHECK(qd7b == 0, "Q7 restore-512 PBR frame identical");
+    }
+
+    // Q8. ROTATED-MODEL view-direction witness: vp = P*V*rot_y(30deg) with an
+    //     OFF-AXIS eye (3,2,5) - the C-side null-space extraction must return
+    //     R^-1*E (model-aware), NOT E. The quad stays axis-aligned in object
+    //     space (normals +Z_obj); the oracle reconstructs the probe pixel's
+    //     object-space position by ray-plane intersection in OBJECT space:
+    //     P_obj = R^-1*(E + t*d) with the z-component constraint P_obj.z = 0
+    //     solving for t (one linear solve). Plus the cam-sensitivity
+    //     non-vacuity witness: a heavily perturbed camera oracle MUST diverge
+    //     measurably where the GPU matches the known-eye oracle (the V-
+    //     reconstruction path has teeth against extraction bugs). -------------
+    {
+        float qR[16], qRi[16], qV2[16], qtmp[16], qvp2[16];
+        q_rot_y(qR, 0.5235988f);                      // 30 degrees
+        q_rot_y(qRi, -0.5235988f);                    // inverse
+        q_look_at(qV2, 3.0f, 2.0f, 5.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        q_m4mul(qtmp, qP, qV2);
+        q_m4mul(qvp2, qtmp, qR);                      // vp = P*V*R
+        // Probe pixel: the projection of the object-space quad center (origin).
+        float cw = qvp2[15];
+        CHECK(cw > 0.0f, "Q8 origin w positive");
+        float cnx = qvp2[12] / cw, cny = qvp2[13] / cw;
+        int qpx8 = (int)((cnx * 0.5f + 0.5f) * 64.0f);
+        int qpy8 = (int)((0.5f - cny * 0.5f) * 64.0f);
+        // Quad projected-extent sanity: the probe pixel must sit inside the
+        // quad's screen bounding box (the witness is on the quad, not background).
+        float lo_x = 1e9f, hi_x = -1e9f, lo_y = 1e9f, hi_y = -1e9f;
+        float corners[4][3] = { {-1.5f, -1.5f, 0.0f}, {1.5f, -1.5f, 0.0f}, {1.5f, 1.5f, 0.0f}, {-1.5f, 1.5f, 0.0f} };
+        for (int k = 0; k < 4; k++) {
+            // The vertex stream carries OBJECT-space positions and vp2 ALREADY
+            // includes R (vp = P*V*R) - project the object-space corner through
+            // vp2 DIRECTLY (pre-multiplying by R here would apply it twice).
+            float cx2 = qvp2[0] * corners[k][0] + qvp2[4] * corners[k][1] + qvp2[8] * corners[k][2] + qvp2[12];
+            float cy2 = qvp2[1] * corners[k][0] + qvp2[5] * corners[k][1] + qvp2[9] * corners[k][2] + qvp2[13];
+            float cw2 = qvp2[3] * corners[k][0] + qvp2[7] * corners[k][1] + qvp2[11] * corners[k][2] + qvp2[15];
+            CHECK(cw2 > 0.0f, "Q8 corner w positive");
+            float nx2 = cx2 / cw2, ny2 = cy2 / cw2;
+            float pxf = (nx2 * 0.5f + 0.5f) * 64.0f;
+            float pyf = (0.5f - ny2 * 0.5f) * 64.0f;
+            if (pxf < lo_x) lo_x = pxf;
+            if (pxf > hi_x) hi_x = pxf;
+            if (pyf < lo_y) lo_y = pyf;
+            if (pyf > hi_y) hi_y = pyf;
+        }
+        CHECK((float)qpx8 >= lo_x - 1.0f && (float)qpx8 <= hi_x + 1.0f &&
+              (float)qpy8 >= lo_y - 1.0f && (float)qpy8 <= hi_y + 1.0f, "Q8 probe pixel inside quad bbox");
+        // Object-space ray-plane solve for the probe pixel's position.
+        float ndx = 2.0f * ((float)qpx8 + 0.5f) / 64.0f - 1.0f;
+        float ndy = 1.0f - 2.0f * ((float)qpy8 + 0.5f) / 64.0f;
+        float dvx = ndx / qf, dvy = ndy / qf, dvz = -1.0f;   // view-space ray dir
+        // World direction = V2^-1 rotation * dv (columns of V2^-1 = rows of V2:
+        // s2, u2, -f2 - recomputed from the eye/target/up).
+        float fx2 = -3.0f, fy2 = -2.0f, fz2 = -5.0f;
+        float fl2 = sqrtf(fx2 * fx2 + fy2 * fy2 + fz2 * fz2);
+        fx2 /= fl2; fy2 /= fl2; fz2 /= fl2;
+        float sx2 = fy2 * 0.0f - fz2 * 1.0f, sy2 = fz2 * 0.0f - fx2 * 0.0f, sz2 = fx2 * 1.0f - fy2 * 0.0f;
+        float sl2 = sqrtf(sx2 * sx2 + sy2 * sy2 + sz2 * sz2);
+        sx2 /= sl2; sy2 /= sl2; sz2 /= sl2;
+        float ux2 = sy2 * fz2 - sz2 * fy2, uy2 = sz2 * fx2 - sx2 * fz2, uz2 = sx2 * fy2 - sy2 * fx2;
+        float dwx = dvx * sx2 + dvy * ux2 + dvz * (-fx2);
+        float dwy = dvx * sy2 + dvy * uy2 + dvz * (-fy2);
+        float dwz = dvx * sz2 + dvy * uz2 + dvz * (-fz2);
+        // R^-1*E and R^-1*d (column-major apply).
+        float riE[3], rid[3];
+        riE[0] = qRi[0] * 3.0f + qRi[4] * 2.0f + qRi[8] * 5.0f;
+        riE[1] = qRi[1] * 3.0f + qRi[5] * 2.0f + qRi[9] * 5.0f;
+        riE[2] = qRi[2] * 3.0f + qRi[6] * 2.0f + qRi[10] * 5.0f;
+        rid[0] = qRi[0] * dwx + qRi[4] * dwy + qRi[8] * dwz;
+        rid[1] = qRi[1] * dwx + qRi[5] * dwy + qRi[9] * dwz;
+        rid[2] = qRi[2] * dwx + qRi[6] * dwy + qRi[10] * dwz;
+        CHECK(fabsf(rid[2]) > 1e-6f, "Q8 ray not parallel to the quad plane");
+        float t8 = -riE[2] / rid[2];
+        CHECK(t8 > 0.0f, "Q8 hit in front of the camera");
+        float pobj[3], vobj[3];
+        pobj[0] = riE[0] + t8 * rid[0];
+        pobj[1] = riE[1] + t8 * rid[1];
+        pobj[2] = riE[2] + t8 * rid[2];
+        vobj[0] = riE[0] - pobj[0];
+        vobj[1] = riE[1] - pobj[1];
+        vobj[2] = riE[2] - pobj[2];
+        float qorc8[3];
+        pbr_oracle(0.7f, 0.2f, 0.4f, 0, 0, 1, vobj[0], vobj[1], vobj[2],
+                   qL2[0], qL2[1], qL2[2], qL2[0], qL2[1], qL2[2], 0.5f, 0.5f, qorc8);
+        CHECK(vobj[2] > 0.0f, "Q8 facing (N.V > 0 - witness not vacuous)");
+        CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 0.5f, 0.5f) == 0, "Q8 set rc");
+        CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp2, qL2, 0.0f, 1) == 0, "Q8 draw rc");
+        CHECK(nh_composite() == 0, "Q8 composite");
+        CHECK(nh_copy_pixels(qdg, (size_t)(W * H * 4)) == 0, "Q8 copy");
+        int gi8 = (qpy8 * 64 + qpx8) * 4;
+        int gr8 = qdg[gi8 + 2], gg8 = qdg[gi8 + 1], gb8 = qdg[gi8];
+        int wr8 = q_unorm_byte(qorc8[0]), wg8 = q_unorm_byte(qorc8[1]), wb8 = q_unorm_byte(qorc8[2]);
+        printf("[hdcheck] Q8 rotated-model gpu=(%d,%d,%d) cpu=(%d,%d,%d) probe=(%d,%d) cam_obj=(%.4f,%.4f,%.4f)\n",
+               gr8, gg8, gb8, wr8, wg8, wb8, qpx8, qpy8, (double)riE[0], (double)riE[1], (double)riE[2]);
+        CHECK(abs(gr8 - wr8) <= 1 && abs(gg8 - wg8) <= 1 && abs(gb8 - wb8) <= 1,
+              "Q8 rotated-model parity (model-aware camera extraction)");
+        // Cam-sensitivity non-vacuity: the perturbed-camera oracle (cam +
+        // (5,3,0) - a ~40-degree V rotation) MUST diverge from the known-eye
+        // oracle measurably at a sharp point, where the GPU matches the
+        // known-eye oracle. Sharp point: m=1, r=0.1 under the frontal light
+        // (the D denominator is smallest there). Scan the quad's pixel region,
+        // preferring a pixel whose KNOWN-eye byte is INFORMATIVE (strictly
+        // between 0 and 255 on every channel - a saturated match would be a
+        // weak witness); the overall max divergence is reported regardless.
+        float qorcK[3], qorcP[3];
+        int best_dx = -1, best_dy = -1, best_div = 0;
+        int bi_dx = -1, bi_dy = -1, bi_div = 0;
+        for (int yy = 20; yy <= 44; yy++) {
+            for (int xx = 20; xx <= 44; xx++) {
+                float ndx2 = 2.0f * ((float)xx + 0.5f) / 64.0f - 1.0f;
+                float ndy2 = 1.0f - 2.0f * ((float)yy + 0.5f) / 64.0f;
+                float px2 = ndx2 * 7.0f / qf, py2 = ndy2 * 7.0f / qf;
+                pbr_oracle(0.7f, 0.2f, 0.4f, 0, 0, 1, -px2, -py2, 7.0f,
+                           qL1[0], qL1[1], qL1[2], qL1[0], qL1[1], qL1[2], 1.0f, 0.1f, qorcK);
+                pbr_oracle(0.7f, 0.2f, 0.4f, 0, 0, 1, -(px2 - 5.0f), -(py2 - 3.0f), 7.0f,
+                           qL1[0], qL1[1], qL1[2], qL1[0], qL1[1], qL1[2], 1.0f, 0.1f, qorcP);
+                int bk0 = q_unorm_byte(qorcK[0]), bk1 = q_unorm_byte(qorcK[1]), bk2 = q_unorm_byte(qorcK[2]);
+                int dvv = abs(bk0 - q_unorm_byte(qorcP[0]))
+                        + abs(bk1 - q_unorm_byte(qorcP[1]))
+                        + abs(bk2 - q_unorm_byte(qorcP[2]));
+                if (dvv > best_div) { best_div = dvv; best_dx = xx; best_dy = yy; }
+                int info = (bk0 > 0 && bk0 < 255 && bk1 > 0 && bk1 < 255 && bk2 > 0 && bk2 < 255);
+                if (info && dvv > bi_div) { bi_div = dvv; bi_dx = xx; bi_dy = yy; }
+            }
+        }
+        printf("[hdcheck] Q8 cam-sensitivity max oracle divergence=%d at (%d,%d); informative-known best=%d at (%d,%d)\n",
+               best_div, best_dx, best_dy, bi_div, bi_dx, bi_dy);
+        CHECK(best_div >= 2, "Q8 perturbed-cam oracle diverges (V-path witness has teeth)");
+        CHECK(bi_div >= 2, "Q8 informative-known divergence pixel exists (non-vacuous match target)");
+        // Draw the sharp point and verify the GPU matches the KNOWN-eye oracle
+        // at the informative divergence pixel (not the perturbed one).
+        CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 1.0f, 0.1f) == 0, "Q8b set rc");
+        CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL1, 0.0f, 1) == 0, "Q8b draw rc");
+        CHECK(nh_composite() == 0, "Q8b composite");
+        CHECK(nh_copy_pixels(qdg, (size_t)(W * H * 4)) == 0, "Q8b copy");
+        {
+            float ndx3 = 2.0f * ((float)bi_dx + 0.5f) / 64.0f - 1.0f;
+            float ndy3 = 1.0f - 2.0f * ((float)bi_dy + 0.5f) / 64.0f;
+            float px3 = ndx3 * 7.0f / qf, py3 = ndy3 * 7.0f / qf;
+            pbr_oracle(0.7f, 0.2f, 0.4f, 0, 0, 1, -px3, -py3, 7.0f,
+                       qL1[0], qL1[1], qL1[2], qL1[0], qL1[1], qL1[2], 1.0f, 0.1f, qorcK);
+            int giK = (bi_dy * 64 + bi_dx) * 4;
+            int grK = qdg[giK + 2], ggK = qdg[giK + 1], gbK = qdg[giK];
+            int wrK = q_unorm_byte(qorcK[0]), wgK = q_unorm_byte(qorcK[1]), wbK = q_unorm_byte(qorcK[2]);
+            printf("[hdcheck] Q8b sharp-point gpu=(%d,%d,%d) known-eye=(%d,%d,%d) at (%d,%d)\n",
+                   grK, ggK, gbK, wrK, wgK, wbK, bi_dx, bi_dy);
+            CHECK(abs(grK - wrK) <= 1 && abs(ggK - wgK) <= 1 && abs(gbK - wbK) <= 1,
+                  "Q8b GPU matches known-eye oracle at the divergence pixel");
+        }
+    }
+
+    // Q9. NEUTRALITY + restore. Knob OFF redraws BYTE-IDENTICAL to the Q0
+    //     baseline (the standing-baseline convention), and the PBR frame
+    //     DIFFERS from it (additive, not inert). --------------------------------
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "Q9 disable PBR rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "Q9 neutrality draw rc");
+    CHECK(nh_composite() == 0, "Q9 neutrality composite");
+    static uint8_t qneu[W * H * 4];
+    CHECK(nh_copy_pixels(qneu, (size_t)(W * H * 4)) == 0, "Q9 neutrality copy");
+    {
+        int qd9 = 0;
+        for (int k = 0; k < W * H * 4; k++) { if (qbase[k] != qneu[k]) qd9++; }
+        printf("[hdcheck] Q9 neutrality framediff=%d\n", qd9);
+        CHECK(qd9 == 0, "Q9 knob-off redraw BYTE-IDENTICAL to baseline");
+    }
+    // Non-inert: a PBR frame at the same vp/light/ambient differs from the
+    // Lambert baseline (different albedo source + shading model).
+    CHECK(nh3d_set_material_pbr_3d(1) == 0, "Q9 re-enable PBR rc");
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 0.5f, 0.5f) == 0, "Q9 set rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "Q9 pbr draw rc");
+    CHECK(nh_composite() == 0, "Q9 pbr composite");
+    CHECK(nh_copy_pixels(qdg, (size_t)(W * H * 4)) == 0, "Q9 pbr copy");
+    {
+        int qd9b = 0;
+        for (int k = 0; k < W * H * 4; k++) { if (qbase[k] != qdg[k]) qd9b++; }
+        printf("[hdcheck] Q9 pbr-vs-lambert framediff=%d\n", qd9b);
+        CHECK(qd9b > 0, "Q9 PBR frame differs from Lambert baseline (additive, not inert)");
+    }
+    // Restore hygiene: knob OFF + default material state.
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "Q9 restore knob rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "Q9 restore material rc");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
@@ -3835,6 +4659,108 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
         return 1u8
     }
     dbg("[hdcheck-blood] r105 restore 512 green")
+    // ---- ROUND 107: cross-lane PBR parity - the FLAGSHIP witness -----------
+    // The TRUE engine-own oracle runs HERE: niubee.runtime.pbr_shade (the CPU
+    // lane's actual kernel, NOT a port) computes the expected shade for the
+    // SAME inputs as a GPU PBR draw, and the readback byte must match its UNORM
+    // clamp within +-1 (R102 fog oracle technique). Runs LAST in run() - every
+    // pre-existing leg-4 assert above stays byte-identical. LIGHT BUNDLING
+    // (deviation W6): the GPU lane uses the per-draw light uniform for BOTH
+    // kernel roles (direction normalized, color RAW - fb_draw_mesh_3d_sw_pbr's
+    // call shape), so the oracle passes light_color = the same light vector.
+    // The PBR albedo comes from the material knob (NOT the atlas - deviation
+    // W3), so the oracle's base color is the exact f32 value with no u8
+    // quantization layer. Scene: the near cube's FRONT face at the center pixel
+    // (normal +Z, camera at the origin looking -Z, view = identity so the
+    // analytic pixel->world mapping x = ndc_x*d*a/f holds with d = 1.5, the
+    // front face's view distance).
+    if !niubee.host.hd_shadow_available() {
+        dbg("hdcheck: r107 shadow bit missing (all-lit reset)")
+        return 1u8
+    }
+    // Reset the shadow map all-lit (the scene's earlier shadow render would
+    // otherwise modulate the parity draws): a successful set clears the live
+    // target to 1.0 - the documented invalidation policy.
+    let r7dl = Vec.new<f32>()
+    r7dl.push(niubee.host.HD_SHADOW_LIGHT_DEF_X)
+    r7dl.push(niubee.host.HD_SHADOW_LIGHT_DEF_Y)
+    r7dl.push(niubee.host.HD_SHADOW_LIGHT_DEF_Z)
+    if !niubee.host.hd_shadow_set_light(r7dl.view_of()) {
+        dbg("hdcheck: r107 all-lit reset refused")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_pbr(1) {
+        dbg("hdcheck: r107 PBR enable refused")
+        return 1u8
+    }
+    let r7npx = niubee.host.NiubeeHost.nh_pixel_bytes()
+    let r7f = 1.0f32 / std.f32.tan(1.0471976f32 * 0.5f32)
+    // Probe pixel (32,32): NDC (1/64, -1/64); front face plane z = -1.5, so
+    // w = 1.5 and the world position is (ndc_x*1.5*a/f, ndc_y*1.5*a/f, -1.5)
+    // with a = 1.0 (the scene's aspect). V = normalize(eye - P), eye = origin.
+    let r7ndx = 2.0f32 * 32.5f32 / 64.0f32 - 1.0f32
+    let r7ndy = 1.0f32 - 2.0f32 * 32.5f32 / 64.0f32
+    let r7pxw = r7ndx * 1.5f32 * 1.0f32 / r7f
+    let r7pyw = r7ndy * 1.5f32 * 1.0f32 / r7f
+    let r7v = niubee.runtime.v3_norm(niubee.runtime.v3(0.0f32 - r7pxw, 0.0f32 - r7pyw, 1.5f32))
+    let r7n = niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32)
+    let r7alb = niubee.runtime.v3(0.7f32, 0.2f32, 0.4f32)
+    let r7ld = niubee.runtime.v3_norm(niubee.runtime.v3(0.5f32, 0.8f32, 0.3f32))
+    let r7ms: [f32; 3] = [0.0f32, 0.5f32, 1.0f32]
+    let r7rs: [f32; 3] = [0.5f32, 0.5f32, 0.3f32]
+    let r7inform = 0u64
+    let r7i = 0u64
+    while r7i < 3u64 {
+        let r7m = r7ms[r7i]
+        let r7r = r7rs[r7i]
+        if !niubee.host.hd_set_material(0.7f32, 0.2f32, 0.4f32, r7m, r7r) {
+            dbg("hdcheck: r107 set_material refused at point ${r7i}")
+            return 1u8
+        }
+        // Single-mesh draw: the near cube (stream sub-range 0), ambient 0
+        // (bare-kernel isolation), clear_first = 1.
+        if !niubee.host.hd_draw_mesh_list(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 1u64, vpv.view_of(), lv.view_of(), 0.0f32, 1) {
+            dbg("hdcheck: r107 draw refused at point ${r7i}")
+            return 1u8
+        }
+        if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+            dbg("hdcheck: r107 composite failed at point ${r7i}")
+            return 1u8
+        }
+        let r7buf = Vec.filled<u8>(r7npx, 0u8)
+        niubee.host.NiubeeHost.nh_copy_pixels(mut r7buf)
+        let r7gi = (32u64 * 64u64 + 32u64) * 4u64
+        let r7gr = r7buf[r7gi + 2u64]
+        let r7gg = r7buf[r7gi + 1u64]
+        let r7gb = r7buf[r7gi]
+        // The engine's OWN kernel: bundled light (dir = color = the same
+        // normalized vector the draw passed), ambient 0 -> expected = clamp01(lit).
+        let r7lit = niubee.runtime.pbr_shade(r7alb, r7n, r7v, r7ld, r7ld, r7m, r7r)
+        let r7er = r107_clamp01(r7lit.x) * 255.0f32
+        let r7eg = r107_clamp01(r7lit.y) * 255.0f32
+        let r7eb = r107_clamp01(r7lit.z) * 255.0f32
+        let r7dr = if r7gr.to_f32() > r7er { r7gr.to_f32() - r7er } else { r7er - r7gr.to_f32() }
+        let r7dg = if r7gg.to_f32() > r7eg { r7gg.to_f32() - r7eg } else { r7eg - r7gg.to_f32() }
+        let r7db = if r7gb.to_f32() > r7eb { r7gb.to_f32() - r7eb } else { r7eb - r7gb.to_f32() }
+        dbg("[hdcheck-blood] r107 parity m=${r7m} r=${r7r} gpu=(${r7gr},${r7gg},${r7gb}) cpu=(${r7er},${r7eg},${r7eb})")
+        if r7dr > 1.0f32 || r7dg > 1.0f32 || r7db > 1.0f32 {
+            dbg("hdcheck: r107 parity broken at m=${r7m} r=${r7r} (d=${r7dr},${r7dg},${r7db})")
+            return 1u8
+        }
+        if (r7gr != 0u8 && r7gr != 255u8) || (r7gg != 0u8 && r7gg != 255u8) || (r7gb != 0u8 && r7gb != 255u8) {
+            r7inform = r7inform + 1u64
+        }
+        r7i = r7i + 1u64
+    }
+    if r7inform == 0u64 {
+        dbg("hdcheck: r107 parity vacuous (no informative probes)")
+        return 1u8
+    }
+    if !niubee.host.hd_set_material_pbr(0) {
+        dbg("hdcheck: r107 PBR restore refused")
+        return 1u8
+    }
+    dbg("[hdcheck-blood] r107 cross-lane PBR parity green (engine-own pbr_shade oracle, informative=${r7inform}/3)")
     dbg("[hdcheck-blood] checks green caps red=${red_n} blue=${blue_n}")
     return 0u8
 }
@@ -3871,6 +4797,15 @@ fn fog_lin(z: f32, zn: f32, zf: f32) -> f32 {
 }
 
 fn fog_clamp01(v: f32) -> f32 {
+    if v < 0.0f32 { return 0.0f32 }
+    if v > 1.0f32 { return 1.0f32 }
+    return v
+}
+
+// Round-107 PBR parity helper (throwaway workspace-local): clamp into 0..1
+// (the UNORM store domain) - mirrors the C harness's q_clamp01. Pure f32;
+// insertion-order evaluation, no clock => wasip1-safe.
+fn r107_clamp01(v: f32) -> f32 {
     if v < 0.0f32 { return 0.0f32 }
     if v > 1.0f32 { return 1.0f32 }
     return v
