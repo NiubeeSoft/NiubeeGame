@@ -6440,9 +6440,11 @@ test "rigid: hinge motor holds position against gravity - frozen at the release 
     // Horizontal release (arm 2, g=-20), motor target 0, force 100 (cap 1.667
     // N*m*s > the gravity impulse 0.667). The brake cancels the angular kick
     // and the coincidence POSITION lane closes the per-step positional gap:
-    // the body HOLDS BIT-FROZEN (measured: angle drift < 0.0005 rad over 600
-    // ticks, wz/vx/vy end EXACTLY 0). The elevator/door idiom works WITHOUT
-    // limits.
+    // the body HOLDS FROZEN (measured: angle drift < 0.0005 rad over 600
+    // ticks; wz ends EXACTLY 0 - the angular/motor rows keep their sequential
+    // exact landing; vx/vy end within the bounded block-landing residual,
+    // R134 pin flip documented at the assert below). The elevator/door
+    // idiom works WITHOUT limits.
     let w = rigid_world_new()
     assert rigid_add_box(mut w, 1u64, v3(2.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
     assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
@@ -6462,9 +6464,23 @@ test "rigid: hinge motor holds position against gravity - frozen at the release 
     }
     let b = w.bodies[0]
     // Hold: the angle never drifted beyond the reserve; velocities end at rest.
+    // R134 PIN FLIP (documented economics shift, counted in the stage banner):
+    // the EXACT-zero terminal lin_vel asserted here pre-R134 was the
+    // SEQUENTIAL point-to-point lane's landing arithmetic (lambda = -c_dot/k
+    // against the TRUE effective mass lands the coincidence row bit-exactly
+    // for this scene's numbers). The merged block solves the same rows
+    // Tikhonov-regularized (the B15 machinery, unchanged) and lands with a
+    // BOUNDED residual instead: MEASURED 2.23e-5 m/s - the mechanism is the
+    // relative regularization bias (kick 1/3 x eps/k ~ 6.7e-5), not noise.
+    // The PHYSICAL hold property is unchanged and still pinned: the angle
+    // drift stays under the reserve (below), and the ANGULAR velocity still
+    // ends BIT-EXACT zero (the angular/motor rows keep their sequential exact
+    // landing - only the block-landed linear lane shifted). The residual is
+    // sub-milli and the position-projection lane neutralizes it every step
+    // (no creep: drift measured 0 milli-rad over 600 ticks).
     assert max_drift < RBT_TOL_MOTOR_HOLD
     assert b.ang_vel.z == 0.0f32
-    assert b.lin_vel.x == 0.0f32 && b.lin_vel.y == 0.0f32
+    assert std.f32.abs(b.lin_vel.x) < 1.0e-4f32 && std.f32.abs(b.lin_vel.y) < 1.0e-4f32
     // Determinism: fresh twins of the hold scenario stepped in parallel stay
     // bit-identical every step.
     let ta = rbt_motor_hold_world()
@@ -6527,6 +6543,148 @@ test "rigid: motor wakes its island - a settled jointed body rouses when its mot
     // The control (no motor) stays asleep through the same step.
     rigid_step(mut wc, dt, g)
     assert wc.bodies[0].sleeping
+}
+
+// ------------------------------------------------- R134 hinge-with-contact ---
+
+/// R134 drawbridge-on-post world: a horizontal plank hinged to the world at
+/// its near end (axis +Z through (0,1,0)), its far end resting on a static
+/// post whose top sits 0.01 below the plank's bottom face. Gravity presses
+/// the plank onto the post while the hinge holds the near end - the
+/// hinge-with-contact squeeze scene where the coincidence rows and the
+/// contact normal rows act on ONE body (pre-R134: contacts in the block,
+/// coincidence in phase 4 - two-lane alternation within the body).
+fn rbt_bridge_world(budget: u64, drop: f32) -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 1u64, v3(1.0f32, 1.0f32 + drop, 0.0f32), v3(1.0f32, 0.05f32, 0.4f32), 2.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_static(mut w, AABB3 { min: v3(1.7f32, 0.0f32, -0.3f32), max: v3(2.1f32, 0.94f32, 0.3f32) })
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 1.0f32 + drop, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    w.vel_budget = budget
+    return w
+}
+
+/// Run the bridge scene; returns (settle_tick, iterations-to-settle, max
+/// anchor error over the run, final center y). Settles = body 1 sleeps.
+fn rbt_run_bridge(mut w: RigidWorld, dt: f32, g: Vec3) -> (u64, u64, f32, f32) {
+    let settle = 0u64
+    let iters_settle = 0u64
+    let max_ae = 0.0f32
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, dt, g)
+        if settle == 0u64 { iters_settle = iters_settle + w.last_vel_iters }
+        let ae = rbt_joint_err(w, 0u64)
+        if ae > max_ae { max_ae = ae }
+        if (settle == 0u64) && w.bodies[0].sleeping { settle = t + 1u64 }
+        t = t + 1u64
+    }
+    return (settle, iters_settle, max_ae, w.bodies[0].pos.y)
+}
+
+test "rigid: hinge-with-contact drawbridge settles under the merged block with reduced-budget economics" {
+    // R134 PAYOFF WITNESS (measured, probe-pinned): the hinge point-to-point
+    // rows join the block system, so the coincidence and contact constraints
+    // co-converge in ONE coupled assembly per body instead of alternating
+    // across lanes. MEASURED iterations-to-settle (identical scenes):
+    //   shipped budget 80:  77 -> 27 (-65%)      budget 8: 66 -> 27 (-59%)
+    //   impact variant (0.5 drop onto the post): 80: 145 -> 54 (-63%),
+    //                                            8: 101 -> 54 (-47%)
+    // Settle ticks UNCHANGED (9 / 18), settled pose class identical (theta
+    // -782/-909 milli-rad), anchor error 0 throughout. The iteration bounds
+    // DISCRIMINATE: reverting the hinge rows to phase-4 restores the 66+/
+    // 101+ two-lane class and fails them (teeth-pinned by mutation).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let w = rbt_bridge_world(0u64, 0.0f32)
+    let (settle, iters_settle, max_ae, final_y) = rbt_run_bridge(mut w, dt, g)
+    assert settle > 0u64
+    assert settle <= 12u64
+    assert iters_settle <= 40u64
+    assert max_ae < RBT_TOL_JOINT_LEN
+    // Containment: the plank rests ON the post (center stays in the rest band,
+    // no tunneling through the static).
+    assert (final_y > 0.9f32) && (final_y < 1.05f32)
+    // Budget-8 variant: the same economics hold at the reduced ceiling.
+    let w8 = rbt_bridge_world(8u64, 0.0f32)
+    let (settle8, iters8, _ae8, _fy8) = rbt_run_bridge(mut w8, dt, g)
+    assert settle8 <= 12u64
+    assert iters8 <= 40u64
+    // Impact variant (dynamic collision into the supported state).
+    let wi = rbt_bridge_world(0u64, 0.5f32)
+    let (settle_i, iters_i, ae_i, fy_i) = rbt_run_bridge(mut wi, dt, g)
+    assert settle_i <= 24u64
+    assert iters_i <= 80u64
+    assert ae_i < RBT_TOL_JOINT_LEN
+    // Containment: the impact plank settles LEANING on the post's corner
+    // (MEASURED: rotated ~0.26 rad about the hinge, center y 1.2395 - the
+    // far corner rests on the post's top-near corner, NOT the flat rest pose
+    // of the static scene). The band pins "supported by the hinge+post
+    // system": above the flat-rest band (no collapse to the ground) and
+    // below the release height (no rebound past the start).
+    assert (fy_i > 1.1f32) && (fy_i < 1.45f32)
+    // Determinism: fresh twins of BOTH scenes stay bit-identical every step.
+    let ta = rbt_bridge_world(8u64, 0.5f32)
+    let tb = rbt_bridge_world(8u64, 0.5f32)
+    let t2 = 0u64
+    while t2 < 300u64 {
+        rigid_step(mut ta, dt, g)
+        rigid_step(mut tb, dt, g)
+        assert rigid_states_equal(ta, tb)
+        t2 = t2 + 1u64
+    }
+}
+
+test "rigid: kinematic world-hinge corner - degenerate joint rows never poison the block (R134 gather gate)" {
+    // R134 DEFECT CLASS PIN (found during the merge's design review): a joint
+    // row whose BOTH endpoints are non-responsive (here: a kinematic body
+    // carrying a world hinge - zero inverse lanes on the owner, frozen world
+    // anchor on the partner) has a zero-share K diagonal. Gathered WITHOUT
+    // the responsiveness gate it either (a) fails the Cholesky pivot guard -
+    // fail-closed, which SKIPS THE BODY'S WHOLE BLOCK and starves its healthy
+    // contact rows with it - or (b) rides the Tikhonov eps as a huge no-op
+    // delta (the application is gated by the zero inverse lanes, but the
+    // early-exit contract sees "applied" forever AND the observability
+    // accumulator lam[0..2] fills with garbage). The gate drops such rows at
+    // gather; phase 4's k > 0 gates do nothing there either, so no constraint
+    // is lost. Scene: a kinematic platform sliding under a world hinge shoves
+    // a dynamic box - the platform's block carries the healthy contact row
+    // PLUS the (gated-out) degenerate hinge rows. Pins: the kinematic drive
+    // lane stays EXACT, the iteration count stays at the early-exit floor
+    // (the churn face), and the hinge accumulator stays clean (the garbage
+    // face). TEETH: removing the gate fires this witness (both faces).
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut w, 1u64, true)
+    rigid_set_kinematic_velocity(mut w, 1u64, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32))
+    assert rigid_add_box(mut w, 2u64, v3(0.68f32, 5.0f32, 0.0f32), v3(0.2f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, 0.0f32, 0.0f32)
+    let x0 = w.bodies[0].pos.x
+    let t = 0u64
+    let max_iters = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, dt, g)
+        if w.last_vel_iters > max_iters { max_iters = w.last_vel_iters }
+        t = t + 1u64
+    }
+    // The kinematic drive lane is EXACT (prescribed motion, no solver input).
+    let b = w.bodies[0]
+    assert rbt_close(b.pos.x, x0 + 1.0f32 * 120.0f32 * dt, 1.0e-5f32)
+    // Early-exit floor: the degenerate rows never churn the contract (the
+    // ungated class reports "applied" every pass - the full budget).
+    assert max_iters <= 4u64
+    // The hinge accumulator stays clean (no huge no-op garbage writes).
+    let j = w.joints[0]
+    assert j.lam[0] == 0.0f32 && j.lam[1] == 0.0f32 && j.lam[2] == 0.0f32
+    // Containment: the shoved box stays ahead of the platform face, bounded.
+    let d = w.bodies[1]
+    assert d.pos.x > 0.5f32
+    assert d.lin_vel.x >= -1.0e-4f32
+    assert d.lin_vel.x < 5.0f32
 }
 
 test "rigid: B13 extensions ride snapshot/restore and the conditional state-vec lanes intact" {

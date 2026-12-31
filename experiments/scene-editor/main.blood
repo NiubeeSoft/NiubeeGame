@@ -249,8 +249,61 @@ namespace scene.editor
 // separate from the scene document). Multi-window/dock-to-edges is DEFERRED
 // (the single-window framebuffer architecture is the host pattern; this
 // per-pane state IS the prerequisite - documented).
+//
+// POINTER DRAG OPERATIONS (Arc D deepening part 14): the editor's first
+// continuous-pointer interaction layer, consuming pkg/ui's View.on_drag
+// surface (DragEvent Start/Move/End/Cancel) on the whole-editor image node
+// beside R133's on_input_masked click handler. THE LOAD-BEARING FINDING:
+// pkg/ui's input routing STASHES a Down that reaches an input handler and
+// resumes it into normal routing (drag-grip creation included) ONLY on a
+// .Pass reply - a .Send/.Take reply CONSUMES the event and no grip ever
+// forms (the engine's accept_input_down clears the drag state). So the
+// se_ptr_reply handler gained a Pass GATE: a press belonging to a drag
+// gesture passes through (the engine's drag-grip machinery owns it and
+// on_drag delivers the lifecycle), everything else queues ClickAt exactly
+// as R133 landed it. The gate reads ONLY Copy State mirrors (the layout
+// mirror + lmode/hedit flags); the fine semantic resolution (which splitter
+// zone, which key) lives in the dispatch where the session is reachable.
+// TWO TARGET FAMILIES, each armed by its established mode (the additive-
+// witness contract: outside the modes every press behaves EXACTLY as R133):
+//   SPLITTERS ('g' resize mode): se_splitter_at names the gap zone under the
+//     press (tree|props, props|right, preview|timeline); the drag resizes the
+//     zone's (pane, dim) pair LIVE from the press-time baseline through the
+//     SAME core applier as the grammar/keyboard forms (one clamping path; the
+//     linked preview/timeline split keeps prev_h + tl_h = VSUM on every
+//     applied value - the invariant the pixel witnesses pin). Chrome state -
+//     not undoable (the layout policy).
+//   TIMELINE KEYS ('h' handle-edit mode): the painted 4x4 marker footprint
+//     under the press (se_tl_marker_x/se_tl_marker_hit - the PAINT's own
+//     mapping restated as pure getters) grabs that exact key; MOVE parks (no
+//     doc churn per frame), END COMMITS the retime through the core
+//     se_anim_key_retime op (exact-time targeting, sorted discipline with the
+//     equal-times-before policy, v/ease/handles ride verbatim, ONE snapshot
+//     entry per gesture - the undo granularity is the whole drag). A zero-move
+//     tap falls back to the CLICK router (timeline clicks keep seeking inside
+//     hedit); a moved drag that grabbed nothing refuses reason=nokey.
+// Play lock: all four drag acts (SE_APP_DRAG_START/MOVE/END/CANCEL, pseudo
+// range 120-123) sit under the BLANKET lock without a router exemption (every
+// drag act is authoring intent - mid-play they refuse reason=playing
+// uniformly, the layoutset/animseek precedent). Headless hooks: `drag <sx>
+// <sy> <ex> <ey>` (full gesture: EV_DOWN+EV_MOVE+EV_UP through the REAL
+// routing, one drain) plus the fine-grained `dragdown`/`dragmove`/`dragup`
+// forms (one event per line - mid-gesture state stays witnessable; the
+// engine's grip survives the between-line invalidate because the node identity
+// is stable across rebuilds). DEFERRED with sketches: BLEND-WINDOW edge
+// dragging (the SiBlend start/duration edges have no painted grab geometry
+// yet - a shade-region edge hit-test + a blend-edit core op or a clear/re-add
+// composition would land it); BEZIER HANDLE direct dragging (the glyphs paint
+// at curve-view-mapped positions but the handle offsets live in TIME/VALUE
+// units - the pixel->offset mapping needs the curve view's scaling inverted,
+// a richer coordinate bridge than this round's window-space acts); rotation-
+// lane key markers (the scalar-only marker walk predates this arc - markers
+// and drags extend together when the rot-lane marker walk lands); drag
+// indicator rendering (mid-drag grab highlight - the live geometry IS the
+// feedback this round; a rose-tinted splitter band / ghost marker is the
+// follow-up shape); multi-segment scripted drags beyond the fine forms.
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 } }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 } }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -332,6 +385,36 @@ const SE_APP_LAYOUT_RESIZE: u64 = 118u64
 // recursion) - hence its documented exemption from the blanket pseudo-range
 // lock below.
 const SE_APP_CLICK: u64 = 119u64
+// Pointer drag twins (Arc D deepening part 14): the image node's on_drag
+// handler delivers the engine's DragEvent lifecycle (Start/Move/End/Cancel -
+// pkg/ui's View.on_drag surface, view.blood:1704) as ONE packed act per
+// event; the payload carries the WINDOW-SPACE point as x * 1000 + y (the
+// ClickAt encoding - the drain decodes with integer division). The KIND rides
+// the opcode (four ops, one payload shape), so the packed queue needs no
+// widening beyond the R133 slot. All four sit in the pseudo-op range WITHOUT
+// a router exemption (unlike CLICK): every drag act is authoring intent, so
+// the blanket play lock refuses them mid-play uniformly (reason=playing -
+// the layoutset/animseek uniformity precedent).
+//   START  records the gesture target (splitter zone or timeline key) and its
+//          baseline; MOVE applies live geometry (splitters) or parks the
+//          pointer for the end commit (keys); END commits the retime through
+//          the core op (or falls back to the click router on a zero-move tap);
+//          CANCEL aborts without committing (window blur / capture loss).
+const SE_APP_DRAG_START: u64 = 120u64
+const SE_APP_DRAG_MOVE: u64 = 121u64
+const SE_APP_DRAG_END: u64 = 122u64
+const SE_APP_DRAG_CANCEL: u64 = 123u64
+/// Drag gesture kinds (DragState.kind - the marker witnesses print WORDS via
+/// se_drag_kind_label, never bare numbers).
+const SE_DRAG_KIND_NONE: u64 = 0u64
+const SE_DRAG_KIND_SPLITTER: u64 = 1u64
+const SE_DRAG_KIND_KEY: u64 = 2u64
+/// DragEvent kind words (the on_drag handler's mapping input; mirrors
+/// pkg/ui's DragKind Start/Move/End/Cancel order).
+const SE_DRAG_EV_START: u64 = 0u64
+const SE_DRAG_EV_MOVE: u64 = 1u64
+const SE_DRAG_EV_END: u64 = 2u64
+const SE_DRAG_EV_CANCEL: u64 = 3u64
 /// Handle-edit side words (the marker witnesses print WORDS, never bare
 /// numbers - the se_ease_label precedent).
 const SE_HEDIT_SIDE_OUT: u64 = 0u64
@@ -405,6 +488,12 @@ const SE_SLOT: u32 = 1u32
     /// active, the arrows resize the selected pane and Tab cycles panes
     /// (the hedit-flag binding-switch precedent).
     lmode: bool
+    /// Mirror of the loop-owned layout state (Arc D deepening part 14): the
+    /// se_ptr_reply handler reads it to decide splitter-zone presses (the
+    /// drag surface's Pass gate). SeLayout is Copy (96 bytes) - the mirror
+    /// stays small; synced from eui.layout after every drain that can mutate
+    /// it (layoutset / splitter drags).
+    lay: niubee.runtime.SeLayout
     /// Packed UI action queue (nav + edit), FIFO within a frame; the loop
     /// drains it through se_run_cmd in order after each poll batch.
     act_q: [u64; 16]
@@ -417,7 +506,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 fn st_new() -> State {
-    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, act_q: [0u64; 16], act_qn: 0u64 }
+    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, lay: niubee.runtime.se_layout_default(), act_q: [0u64; 16], act_qn: 0u64 }
 }
 
 /// Push one packed action onto the State queue (drop on overflow).
@@ -498,6 +587,64 @@ fn rsz_new() -> ResizeState {
     return ResizeState { active: false, pane: niubee.runtime.SE_PANE_TIMELINE }
 }
 
+/// Loop-owned drag-gesture state (Arc D deepening part 14): the engine's
+/// on_drag surface delivers the gesture lifecycle (Start/Move/End/Cancel) but
+/// carries NO editor semantics - THIS struct is the app-side resolution of
+/// what the gesture grabbed. Loop-owned like the edit buffer and the handle
+/// selection (the pkg/ui State stays Copy - m2 lesson; the Copy mirror carries
+/// only the active flag for the handler's Move/End gating). Splitter drags
+/// resolve at START (zone -> pane/dim + baseline dimension); key drags resolve
+/// at START (the marker footprint under the press -> node/clip/chan/key time)
+/// and COMMIT at END through the core retime op (one SNAP entry per gesture -
+/// the undo granularity of a drag is the whole drag, not its moves).
+struct DragState {
+    active: bool
+    /// SE_DRAG_KIND_SPLITTER / SE_DRAG_KIND_KEY (SE_DRAG_KIND_NONE between
+    /// gestures - fail-safe).
+    kind: u64
+    /// Splitter: SE_SPLIT_* zone identifier (the se_splitter_at result).
+    zone: u64
+    /// Splitter: the resolved resize target (pane, dim) - the zone's fixed
+    /// mapping (tree|props -> TREE/W, props|right -> PROPS/W,
+    /// preview|timeline -> TIMELINE/H with the VSUM complement).
+    pane: u64
+    dim: u64
+    /// Splitter: the baseline dimension value at press time (the live update
+    /// computes base + pointer-delta - absolute positioning, no drift).
+    base: u64
+    /// Key: the grabbed key's identity (node name, clip name, channel word,
+    /// EXACT stored time - the exact-time targeting rule the ease/handle ops
+    /// use). Empty/0 when the gesture grabbed nothing (fail-safe).
+    node: str
+    clip: str
+    chan: str
+    key_t: f32
+    /// The press point (window space) - the zero-move tap test compares the
+    /// End point against it.
+    start_x: u64
+    start_y: u64
+}
+
+fn drg_new() -> DragState {
+    return DragState { active: false, kind: SE_DRAG_KIND_NONE, zone: niubee.runtime.SE_SPLIT_NONE, pane: niubee.runtime.SE_PANE_COUNT, dim: niubee.runtime.SE_DIM_W, base: 0u64, node: "".clone(), clip: "".clone(), chan: "".clone(), key_t: 0.0f32, start_x: 0u64, start_y: 0u64 }
+}
+
+/// Clear a gesture back to its idle shape (End/Cancel commit paths).
+fn drg_reset(mut d: DragState) {
+    d.active = false
+    d.kind = SE_DRAG_KIND_NONE
+    d.zone = niubee.runtime.SE_SPLIT_NONE
+    d.pane = niubee.runtime.SE_PANE_COUNT
+    d.dim = niubee.runtime.SE_DIM_W
+    d.base = 0u64
+    d.node = "".clone()
+    d.clip = "".clone()
+    d.chan = "".clone()
+    d.key_t = 0.0f32
+    d.start_x = 0u64
+    d.start_y = 0u64
+}
+
 struct EditorUi {
     ed: EditState
     collapsed: Vec<u64>
@@ -520,10 +667,15 @@ struct EditorUi {
     layout: niubee.runtime.SeLayout
     /// Resize-mode selection state (Arc D deepening part 12).
     rsz: ResizeState
+    /// Drag-gesture state (Arc D deepening part 14): the app-side resolution
+    /// of the engine's on_drag lifecycle (which splitter zone or timeline key
+    /// the gesture grabbed + its baseline). Loop-owned; the Copy mirror
+    /// carries only the active flag.
+    drg: DragState
 }
 
 fn ui_new() -> EditorUi {
-    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>(), play: pl_new(), anim_cursor: 0.0f32, anim_clip: "".clone(), anim_chan: "".clone(), hnd: hnd_new(), layout: niubee.runtime.se_layout_default(), rsz: rsz_new() }
+    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>(), play: pl_new(), anim_cursor: 0.0f32, anim_clip: "".clone(), anim_chan: "".clone(), hnd: hnd_new(), layout: niubee.runtime.se_layout_default(), rsz: rsz_new(), drg: drg_new() }
 }
 
 /// Buffer contents as display text; fail-closed to "" on invalid UTF-8 (the
@@ -602,6 +754,10 @@ fn se_op_name(op: u64) -> str {
     if op == SE_APP_ANIM_HANDLE_SIDE { return "animhandleside" }
     if op == SE_APP_ANIM_HANDLE_NUDGE { return "animhandlenudge" }
     if op == niubee.runtime.SE_OP_LAYOUT_SET { return "layoutset" }
+    if op == SE_APP_DRAG_START { return "dragstart" }
+    if op == SE_APP_DRAG_MOVE { return "dragmove" }
+    if op == SE_APP_DRAG_END { return "dragend" }
+    if op == SE_APP_DRAG_CANCEL { return "dragcancel" }
     if op == SE_APP_LAYOUT_TOGGLE { return "layouttoggle" }
     if op == SE_APP_LAYOUT_PANE_CYCLE { return "layoutpanecycle" }
     if op == SE_APP_LAYOUT_RESIZE { return "layoutresize" }
@@ -1914,31 +2070,331 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         say("[se] refused op=click x=${x} y=${y} reason=nopane\n")?
         return niubee.runtime.SE_REFUSED
     }
+    // ------------------------------------------------ Drag routing ---
+    // Pointer drag operations (Arc D deepening part 14): the image node's
+    // on_drag surface delivers the engine's DragEvent lifecycle as packed acts
+    // (SE_APP_DRAG_START/MOVE/END/CANCEL, payload = x * 1000 + y decoded by
+    // drain_acts). The gesture TARGET resolves HERE, where the session is
+    // reachable - the handler-level Pass gate (se_ptr_reply) only decides
+    // "this press belongs to a drag", never WHAT it grabs. Two target
+    // families, each gated by its armed mode (the additive-witness contract:
+    // outside the modes every press behaves exactly as R133 landed it):
+    //   splitter (lmode 'g'): se_splitter_at names the zone; the drag resizes
+    //     the zone's (pane, dim) pair LIVE from the press-time baseline
+    //     (absolute positioning through se_layout_apply - ONE clamping path
+    //     with the grammar/keyboard forms; the linked preview/timeline split
+    //     keeps prev_h + tl_h = VSUM by construction on every applied value).
+    //   key (hedit 'h'): the painted marker footprint under the press
+    //     (se_tl_marker_x/se_tl_marker_hit - the PAINT's own mapping) grabs
+    //     that exact key; MOVE parks (no doc churn per frame), END COMMITS
+    //     the retime through se_anim_key_retime (ONE SNAP entry per gesture -
+    //     the undo granularity is the whole drag). A zero-move tap falls back
+    //     to the CLICK router (timeline clicks keep seeking inside hedit); a
+    //     moved drag that grabbed nothing refuses reason=nokey.
+    // Play lock: all four ops sit in the blanket-locked pseudo range WITHOUT
+    // a router exemption (unlike CLICK) - every drag act is authoring intent,
+    // so mid-play they refuse reason=playing uniformly at the top of this
+    // function (the layoutset/animseek uniformity precedent).
+    if op == SE_APP_DRAG_START || op == SE_APP_DRAG_MOVE || op == SE_APP_DRAG_END || op == SE_APP_DRAG_CANCEL {
+        let x = cmd.num.to_u64()
+        let y = cmd.py.to_u64()
+        if op == SE_APP_DRAG_START {
+            // Splitter family: lmode + a live zone under the press.
+            if eui.rsz.active {
+                let zone = niubee.runtime.se_splitter_at(eui.layout, x, y)
+                if zone != niubee.runtime.SE_SPLIT_NONE {
+                    let pane = niubee.runtime.SE_PANE_TREE
+                    let dim = niubee.runtime.SE_DIM_W
+                    if zone == niubee.runtime.SE_SPLIT_PROPS_RIGHT {
+                        pane = niubee.runtime.SE_PANE_PROPS
+                    }
+                    if zone == niubee.runtime.SE_SPLIT_PREVIEW_TL {
+                        // The linked pair: the TIMELINE side takes the pointer
+                        // (dragging down grows it, the preview takes the VSUM
+                        // complement - the applier maintains the invariant).
+                        pane = niubee.runtime.SE_PANE_TIMELINE
+                        dim = niubee.runtime.SE_DIM_H
+                    }
+                    let base = niubee.runtime.se_layout_dim_of(eui.layout, pane, dim)
+                    drg_reset(mut eui.drg)
+                    eui.drg.active = true
+                    eui.drg.kind = SE_DRAG_KIND_SPLITTER
+                    eui.drg.zone = zone
+                    eui.drg.pane = pane
+                    eui.drg.dim = dim
+                    eui.drg.base = base
+                    eui.drg.start_x = x
+                    eui.drg.start_y = y
+                    say("[se] drag start kind=splitter zone=${se_split_label(zone)} pane=${se_pane_label(pane)} dim=${se_dim_label(dim)} base=${base}\n")?
+                    return niubee.runtime.SE_OK
+                }
+            }
+            // Key family: hedit + the timeline pane; resolve the painted
+            // marker footprint under the press (the row walk mirrors the
+            // renderer's pass 3 exactly - same rmax cap, same mapping).
+            if eui.hnd.active && niubee.runtime.se_layout_hit_test(eui.layout, x, y) == niubee.runtime.SE_PANE_TIMELINE {
+                let nrows = 0u64
+                let ci = -1i64
+                if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
+                    let nname = sess.doc.nodes[sess.selected].name.clone()
+                    let active = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
+                    if active.len() > 0u64 {
+                        let c2 = se_clip_index_of(sess, nname, active)
+                        if c2 >= 0i64 {
+                            ci = c2
+                            let tr = sess.doc.anims[c2.to_u64()].tracks.len()
+                            nrows = if tr < TL_MAX_ROWS { tr } else { TL_MAX_ROWS }
+                        }
+                    }
+                }
+                let dur = se_active_dur(sess, eui)
+                let g_node = "".clone()
+                let g_clip = "".clone()
+                let g_chan = "".clone()
+                let g_t = 0.0f32
+                let grabbed = false
+                let r = 0u64
+                while r < nrows && !grabbed {
+                    if ci >= 0i64 {
+                        let tr = sess.doc.anims[ci.to_u64()].tracks[r]
+                        let k = 0u64
+                        while k < tr.keys.len() && !grabbed {
+                            let mx = niubee.runtime.se_tl_marker_x(eui.layout, tr.keys[k].t, dur)
+                            if niubee.runtime.se_tl_marker_hit(eui.layout, r, mx, x, y) {
+                                grabbed = true
+                                g_node = sess.doc.nodes[sess.selected].name.clone()
+                                g_clip = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
+                                g_chan = tr.channel.clone()
+                                g_t = tr.keys[k].t
+                            }
+                            k = k + 1u64
+                        }
+                    }
+                    r = r + 1u64
+                }
+                drg_reset(mut eui.drg)
+                eui.drg.active = true
+                eui.drg.kind = SE_DRAG_KIND_KEY
+                eui.drg.node = g_node.clone()
+                eui.drg.clip = g_clip.clone()
+                eui.drg.chan = g_chan.clone()
+                eui.drg.key_t = g_t
+                eui.drg.start_x = x
+                eui.drg.start_y = y
+                if grabbed {
+                    say("[se] drag start kind=key node=${g_node} clip=${g_clip} ch=${g_chan} t=${niubee.runtime.se_fmt_num(g_t)}\n")?
+                } else {
+                    // Nothing grabbed (empty row space / header / curve band):
+                    // the gesture stays armed so a zero-move tap still falls
+                    // back to the click router; a moved drag refuses nokey.
+                    say("[se] drag start kind=key x=${x} y=${y} grabbed=0\n")?
+                }
+                return niubee.runtime.SE_OK
+            }
+            // Fail-safe: the Pass gate and this resolver read the same State
+            // mirrors within one draw, so this arm is unreachable on live
+            // paths - defense for direct dispatch callers.
+            say("[se] refused op=dragstart x=${x} y=${y} reason=nograb\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        if op == SE_APP_DRAG_CANCEL {
+            if !eui.drg.active { return niubee.runtime.SE_OK }
+            let kind = se_drag_kind_label(eui.drg.kind)
+            drg_reset(mut eui.drg)
+            say("[se] drag cancel kind=${kind}\n")?
+            return niubee.runtime.SE_OK
+        }
+        if !eui.drg.active {
+            // Fail-safe no-op: Move/End deliver unconditionally (batch-shape
+            // safety - see se_drag_reply); without a live gesture there is
+            // nothing to do. Not a refusal (the engine may legitimately emit
+            // lifecycle events for gestures the app never adopted).
+            return niubee.runtime.SE_OK
+        }
+        if op == SE_APP_DRAG_MOVE {
+            if eui.drg.kind == SE_DRAG_KIND_SPLITTER {
+                // Live geometry: absolute positioning from the press-time
+                // baseline (no drift), funneled through the SAME applier as
+                // the grammar/keyboard forms (one clamping path). The vertical
+                // splitters project onto x, the horizontal one onto y.
+                let delta = 0i64
+                if eui.drg.dim == niubee.runtime.SE_DIM_W {
+                    delta = x.to_i64() - eui.drg.start_x.to_i64()
+                } else {
+                    delta = y.to_i64() - eui.drg.start_y.to_i64()
+                }
+                let target = eui.drg.base.to_i64() + delta
+                let uv = if target < 0i64 { 0u64 } else { target.to_u64() }
+                let from = niubee.runtime.se_layout_dim_of(eui.layout, eui.drg.pane, eui.drg.dim)
+                eui.layout = niubee.runtime.se_layout_apply(eui.layout, eui.drg.pane, eui.drg.dim, uv)
+                let to = niubee.runtime.se_layout_dim_of(eui.layout, eui.drg.pane, eui.drg.dim)
+                say("[se] drag move kind=splitter zone=${se_split_label(eui.drg.zone)} pane=${se_pane_label(eui.drg.pane)} dim=${se_dim_label(eui.drg.dim)} from=${from} to=${to}\n")?
+                return niubee.runtime.SE_OK
+            }
+            // Key family: MOVE parks (the retime commits at END - one SNAP
+            // entry per gesture, not per frame).
+            say("[se] drag move kind=key node=${eui.drg.node} x=${x} y=${y}\n")?
+            return niubee.runtime.SE_OK
+        }
+        // SE_APP_DRAG_END.
+        let kind = eui.drg.kind
+        if kind == SE_DRAG_KIND_SPLITTER {
+            // The geometry is already live (every MOVE applied); END just
+            // closes the gesture (chrome state - not undoable, the layout
+            // policy's documented decision).
+            let fin = niubee.runtime.se_layout_dim_of(eui.layout, eui.drg.pane, eui.drg.dim)
+            let zone = se_split_label(eui.drg.zone)
+            drg_reset(mut eui.drg)
+            say("[se] drag end kind=splitter zone=${zone} final=${fin}\n")?
+            return niubee.runtime.SE_OK
+        }
+        // Key family END: grab identity + movement decide the outcome.
+        let g_node = eui.drg.node.clone()
+        let g_clip = eui.drg.clip.clone()
+        let g_chan = eui.drg.chan.clone()
+        let g_t = eui.drg.key_t
+        let s_x = eui.drg.start_x
+        let s_y = eui.drg.start_y
+        let moved = x != s_x || y != s_y
+        drg_reset(mut eui.drg)
+        if g_node.len() == 0u64 {
+            // Nothing grabbed at START: a tap falls back to the click router
+            // (timeline clicks keep seeking inside hedit); a moved drag
+            // refuses (no key to retime).
+            if moved {
+                say("[se] refused op=dragend kind=key x=${x} y=${y} reason=nokey\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            say("[se] drag end kind=key tap x=${x} y=${y}\n")?
+            let cc = niubee.runtime.SeCommand { op: SE_APP_CLICK, a: "".clone(), b: "".clone(), num: x.to_f32(), py: y.to_f32(), pz: 0.0f32 }
+            return se_run_cmd(mut sess, cc, mut meshes, mut eui)?
+        }
+        if !moved {
+            // Zero-move tap ON a marker: the click router resolves the point
+            // (a timeline seek at the marker's x - the established timeline-
+            // click semantics, refined so marker taps land on the key time).
+            say("[se] drag end kind=key tap node=${g_node} t=${niubee.runtime.se_fmt_num(g_t)}\n")?
+            let cc = niubee.runtime.SeCommand { op: SE_APP_CLICK, a: "".clone(), b: "".clone(), num: x.to_f32(), py: y.to_f32(), pz: 0.0f32 }
+            return se_run_cmd(mut sess, cc, mut meshes, mut eui)?
+        }
+        // The retime commit: pointer x -> absolute clip time through the
+        // SAME linear map the click seeks use (se_timeline_time_at, clamped
+        // into [0, dur]), then the core retime op (exact-time targeting,
+        // sorted discipline, ONE snapshot entry - undo restores the old time).
+        let dur = se_active_dur(sess, eui)
+        let new_t = niubee.runtime.se_timeline_time_at(eui.layout, x, dur)
+        let ok = niubee.runtime.se_anim_key_retime(mut sess, g_node.clone(), g_clip.clone(), g_chan.clone(), g_t, new_t)
+        if ok {
+            say("[se] drag end kind=key node=${g_node} clip=${g_clip} ch=${g_chan} from=${niubee.runtime.se_fmt_num(g_t)} to=${niubee.runtime.se_fmt_num(new_t)}\n")?
+            return niubee.runtime.SE_OK
+        }
+        say("[se] refused op=dragend kind=key node=${g_node} clip=${g_clip} ch=${g_chan} reason=refused\n")?
+        return niubee.runtime.SE_REFUSED
+    }
     // Pure document ops: core dispatch.
     return niubee.runtime.se_apply(mut sess, cmd)
 }
 
 // ------------------------------------------------- pkg/ui wiring ---
 
-/// Pointer reply for the editor image node (Arc D deepening part 13): PURE
-/// event inspection - a Down inside the window queues ClickAt (the dispatch
-/// hit-tests the point); everything else passes through. The mask attached at
-/// the call site filters to Down already; the `_ => .Pass` arm keeps future
-/// InputKind variants source-compatible (the package's own contract). The
-/// bounds check fails closed: negative/huge coordinates from synthetic
-/// injection never enter the queue (a stray EV_DOWN outside the window is
-/// dropped, not wrapped into a bogus click).
-fn se_ptr_reply(ev: ui.InputEvent) -> ui.Reply<Msg> {
+/// Clamp a DragEvent coordinate into the window band before packing (Arc D
+/// deepening part 14): captured pointer moves may leave the window while the
+/// gesture is live; the packed payload slot holds x * 1000 + y with x < 1000,
+/// so out-of-band values clamp to the edge (the geometry follows the clamped
+/// point - pinned at the edge until the pointer returns; documented MVP
+/// behavior). Non-finite coordinates fail closed to 0. Pure.
+fn se_clamp_coord(v: f32, hi: u64) -> u64 {
+    if !std.f32.is_finite(v) { return 0u64 }
+    if v < 0.0f32 { return 0u64 }
+    if v >= hi.to_f32() { return hi - 1u64 }
+    return v.to_u64()
+}
+
+/// Pointer reply for the editor image node (Arc D deepening part 13, extended
+/// by part 14): PURE event inspection. A Down inside the window queues ClickAt
+/// (the dispatch hit-tests the point) UNLESS the press belongs to a drag
+/// gesture - then it PASSES through so the engine's drag-grip machinery owns
+/// it. The Pass gate is the load-bearing detail of this arc: pkg/ui's input
+/// routing STASHES a Down that reaches an input handler and only resumes it
+/// into normal routing (drag-grip creation included) when the handler replies
+/// .Pass - a .Send/.Take reply CONSUMES the event and no grip ever forms
+/// (the engine's accept_input_down clears the drag state; the resume path is
+/// the stashed-input branch of the DownLeft probe arm). So:
+///   lmode + splitter-zone press  -> Pass (the resize-mode splitter drag)
+///   hedit  + timeline-pane press -> Pass (the handle-mode key drag; the
+///                                   dispatch resolves marker-or-seek-fallback)
+///   everything else              -> Send(.ClickAt) (R133 behavior, byte-exact)
+/// The gate reads ONLY Copy State mirrors (lay/lmode/hedit) - the fine
+/// semantic resolution (which zone, which key) lives in the dispatch, where
+/// the session is reachable. Outside the armed modes the handler behaves
+/// EXACTLY as R133 landed it (the additive-witness contract: every pre-drag
+/// frame and click witness stays untouched). The bounds check fails closed as
+/// before; the `_ => .Pass` arm keeps future InputKind variants source-
+/// compatible (the package's own contract).
+fn se_ptr_reply(ev: ui.InputEvent, lay: niubee.runtime.SeLayout, lmode: bool, hedit: bool) -> ui.Reply<Msg> {
     match ev.kind {
         .Down => {
             if ev.x >= 0.0f32 && ev.x < SE_WIN_W.to_f32() && ev.y >= 0.0f32 && ev.y < SE_WIN_H.to_f32() {
                 let xi = ev.x.to_u64()
                 let yi = ev.y.to_u64()
+                if lmode && niubee.runtime.se_splitter_at(lay, xi, yi) != niubee.runtime.SE_SPLIT_NONE {
+                    return ui.Reply.Pass
+                }
+                if hedit && niubee.runtime.se_layout_hit_test(lay, xi, yi) == niubee.runtime.SE_PANE_TIMELINE {
+                    return ui.Reply.Pass
+                }
                 return ui.Reply.Send(.ClickAt { x: xi, y: yi })
             }
             return ui.Reply.Pass
         }
         _ => ui.Reply.Pass
+    }
+}
+
+/// Drag reply for the editor image node's on_drag surface (Arc D deepening
+/// part 14): maps the engine's DragEvent lifecycle onto ONE packed act per
+/// event (the kind rides the opcode; the point rides the ClickAt-style
+/// x * 1000 + y payload). Start delivers ONLY when the press is grabbable -
+/// the SAME predicate the se_ptr_reply Pass gate used (the two read the same
+/// State mirrors within one draw, so a Passed press always finds its Start
+/// acceptable; the guard is fail-safe defense, not a live path). Move/End/
+/// Cancel deliver UNCONDITIONALLY (the dispatch no-ops them when no gesture
+/// is active) - a deliberate choice with teeth: the app-side gesture flag
+/// lives in the LOOP-OWNED DragState and reaches the handler only through the
+/// Copy mirror AFTER the drain, so a Down+Move+Up batch routed inside ONE
+/// poll/route call would see a stale (false) mirror and silently drop its
+/// whole lifecycle past Start. Unconditional delivery keeps the FIFO order
+/// Start -> Move -> End intact for every batch shape; the dispatch's
+/// inactive-gesture no-op arms cover the fail-safe paths. Coordinates clamp
+/// into the window band (se_clamp_coord - captured moves may leave it).
+fn se_drag_reply(ev: ui.DragEvent, lay: niubee.runtime.SeLayout, lmode: bool, hedit: bool) -> Option<Msg> {
+    match ev.kind {
+        .Start => {
+            if !(ev.x >= 0.0f32 && ev.x < SE_WIN_W.to_f32() && ev.y >= 0.0f32 && ev.y < SE_WIN_H.to_f32()) {
+                return Option<Msg>.None
+            }
+            let xi = ev.x.to_u64()
+            let yi = ev.y.to_u64()
+            let grab = (lmode && niubee.runtime.se_splitter_at(lay, xi, yi) != niubee.runtime.SE_SPLIT_NONE)
+                || (hedit && niubee.runtime.se_layout_hit_test(lay, xi, yi) == niubee.runtime.SE_PANE_TIMELINE)
+            if !grab { return Option<Msg>.None }
+            return Option<Msg>.Some(.DragEv { kind: SE_DRAG_EV_START, x: xi, y: yi })
+        }
+        .Move => {
+            let xi = se_clamp_coord(ev.x, SE_WIN_W)
+            let yi = se_clamp_coord(ev.y, SE_WIN_H)
+            return Option<Msg>.Some(.DragEv { kind: SE_DRAG_EV_MOVE, x: xi, y: yi })
+        }
+        .End => {
+            let xi = se_clamp_coord(ev.x, SE_WIN_W)
+            let yi = se_clamp_coord(ev.y, SE_WIN_H)
+            return Option<Msg>.Some(.DragEv { kind: SE_DRAG_EV_END, x: xi, y: yi })
+        }
+        .Cancel => {
+            let xi = se_clamp_coord(ev.x, SE_WIN_W)
+            let yi = se_clamp_coord(ev.y, SE_WIN_H)
+            return Option<Msg>.Some(.DragEv { kind: SE_DRAG_EV_CANCEL, x: xi, y: yi })
+        }
     }
 }
 
@@ -2068,7 +2524,17 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         // hit-tests against the SeLayout state (the layout makes every pane
         // region derivable). Down-only mask: scratch probes run for pointer
         // presses only; the capture latch rides the engine's Down bookkeeping.
-        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down), |move e| se_ptr_reply(e))
+        // Drag surface (Arc D deepening part 14): on_drag joins on the SAME
+        // node - the engine's drag-grip machinery owns Passed presses (the
+        // se_ptr_reply Pass gate) and delivers the Start/Move/End/Cancel
+        // lifecycle here. Both handlers read the SAME Copy State mirrors
+        // (captured below), so the Pass gate and the Start grabbability check
+        // can never disagree within one draw.
+        let lay0 = s.lay
+        let lmode0 = s.lmode
+        let hedit0 = s.hedit
+        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down), |move e| se_ptr_reply(e, lay0, lmode0, hedit0))
+        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { se_drag_reply(ev, lay0, lmode0, hedit0) })
     }
 }
 
@@ -2156,6 +2622,22 @@ fn se_pane_label(pane: u64) -> str {
 fn se_dim_label(dim: u64) -> str {
     if dim == niubee.runtime.SE_DIM_H { return "h".clone() }
     return "w".clone()
+}
+
+/// Splitter zone identifier -> marker WORD (Arc D deepening part 14): the
+/// witnesses print words, never bare numbers (the se_pane_label precedent).
+fn se_split_label(zone: u64) -> str {
+    if zone == niubee.runtime.SE_SPLIT_TREE_PROPS { return "treeprops".clone() }
+    if zone == niubee.runtime.SE_SPLIT_PROPS_RIGHT { return "propsright".clone() }
+    if zone == niubee.runtime.SE_SPLIT_PREVIEW_TL { return "previewtl".clone() }
+    return "none".clone()
+}
+
+/// Drag gesture kind -> marker WORD (Arc D deepening part 14).
+fn se_drag_kind_label(kind: u64) -> str {
+    if kind == SE_DRAG_KIND_SPLITTER { return "splitter".clone() }
+    if kind == SE_DRAG_KIND_KEY { return "key".clone() }
+    return "none".clone()
 }
 
 fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
@@ -2290,6 +2772,14 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         // SE_ACT_MUL = 1_000_000, so the pair fits exactly). The loop drain
         // decodes with integer division before building the SeCommand.
         .ClickAt { x, y } => { st_push_act(mut s, SE_APP_CLICK, x * 1000u64 + y) }
+        // Pointer drag (Arc D deepening part 14): the image node's on_drag
+        // handler delivers the engine's DragEvent lifecycle; the kind maps to
+        // its pseudo-op and the window-space point rides the ClickAt-style
+        // x * 1000 + y payload (the drain decodes with integer division).
+        .DragEv { kind, x, y } => {
+            let dop = if kind == SE_DRAG_EV_START { SE_APP_DRAG_START } else { if kind == SE_DRAG_EV_MOVE { SE_APP_DRAG_MOVE } else { if kind == SE_DRAG_EV_END { SE_APP_DRAG_END } else { SE_APP_DRAG_CANCEL } } }
+            st_push_act(mut s, dop, x * 1000u64 + y)
+        }
     }
     move cmds
 }
@@ -2315,13 +2805,13 @@ struct DrainOut {
 /// Drain the packed UI action queue IN ORDER through the SAME dispatch the
 /// script hook uses (Arc D deepening part 13: the window loop's inline drain
 /// moved here so the headless pointer/key injection runs the IDENTICAL
-/// handler set - the shared-handler-set culture). The CLICK coordinate pair
-/// (x * 1000 + y) decodes HERE with INTEGER division into num=x / py=y before
-/// the SeCommand is built (exact integers < 2^24 ride f32); every other op's
-/// payload keeps its exact value under the widened SE_ACT_MUL slot. Commit
-/// messages still name the UNDERLYING op (rename/add/setfield), not the edit
-/// wrapper; quit ends the drain and drops the remaining actions (mirrored
-/// exactly from the old inline form).
+/// handler set - the shared-handler-set culture). The CLICK and DRAG
+/// coordinate pairs (x * 1000 + y) decode HERE with INTEGER division into
+/// num=x / py=y before the SeCommand is built (exact integers < 2^24 ride
+/// f32); every other op's payload keeps its exact value under the widened
+/// SE_ACT_MUL slot. Commit messages still name the UNDERLYING op (rename/add/
+/// setfield), not the edit wrapper; quit ends the drain and drops the
+/// remaining actions (mirrored exactly from the old inline form).
 fn drain_acts(mut sess: niubee.runtime.EditorSession, mut meshes: Vec<niubee.runtime.Mesh>, mut eui: EditorUi, mut st: State, mut msg: str) -> DrainOut needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let out = DrainOut { quit: false, refuses: 0u64 }
     let qi = 0u64
@@ -2331,7 +2821,7 @@ fn drain_acts(mut sess: niubee.runtime.EditorSession, mut meshes: Vec<niubee.run
         let apay = act % SE_ACT_MUL
         let anum = apay.to_f32()
         let apy = 0.0f32
-        if aop == SE_APP_CLICK {
+        if aop == SE_APP_CLICK || (aop >= SE_APP_DRAG_START && aop <= SE_APP_DRAG_CANCEL) {
             anum = (apay / 1000u64).to_f32()
             apy = (apay % 1000u64).to_f32()
         }
@@ -2458,6 +2948,10 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
         // switch routes the arrows to pane resizing and Tab to pane cycling
         // while the mode is active.
         st.lmode = eui.rsz.active
+        // Layout mirror (Arc D deepening part 14): the se_ptr_reply Pass gate
+        // reads it for splitter-zone presses; synced after every drain that
+        // can mutate the layout (layoutset / splitter drags).
+        st.lay = eui.layout
         st_sync(mut st, sess)
         // Render the editor frame and upload it through the external slot.
         let pv = se_play_view(eui.play)
@@ -2575,6 +3069,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st.playing = eui.play.active
             st.hedit = eui.hnd.active
             st.lmode = eui.rsz.active
+            st.lay = eui.layout
             st_sync(mut st, sess)
             // The drain mutated app state OUTSIDE App.on (the act queue is
             // app-level); Scene.invalidate is the documented remedy for
@@ -2623,6 +3118,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st.playing = eui.play.active
             st.hedit = eui.hnd.active
             st.lmode = eui.rsz.active
+            st.lay = eui.layout
             st_sync(mut st, sess)
             // Same external-mutation remedy as the pointer hook above.
             scene.invalidate()
@@ -2634,6 +3130,127 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             }
             let pv = se_play_view(eui.play)
             let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT key".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane)
+            let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
+            let kind = scene.step_with(st, mut sh, text, draw)
+            let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
+            st.frames += 1u64
+            i = i + 1u64
+            continue
+        }
+        // Arc D deepening part 14: the DRAG injection hooks - the window
+        // path's drag plumbing exercised headlessly through the REAL routing
+        // (the R133 pointer-hook mechanism extended):
+        //   drag <sx> <sy> <ex> <ey>          full gesture: synthetic
+        //                     EV_DOWN(sx,sy) + EV_MOVE(ex,ey) + EV_UP(ex,ey)
+        //                     routed back-to-back; the engine's drag-grip
+        //                     machinery owns the Passed press (the se_ptr_reply
+        //                     Pass gate) and delivers Start/Move/End to the
+        //                     image node's on_drag handler; ONE drain runs the
+        //                     whole lifecycle in FIFO order (Start -> Move ->
+        //                     End - the dispatch sees the same act sequence the
+        //                     windowed cadence produces).
+        //   dragdown / dragmove / dragup <x> <y>   fine-grained single-event
+        //                     forms: each routes ONE event, drains, and renders
+        //                     - mid-gesture state stays witnessable by ending
+        //                     the script between events (the BMP tail shows the
+        //                     live geometry / parked gesture).
+        // All four fail closed on malformed or out-of-window coordinates
+        // (badline - the payload slot holds x * 1000 + y, so the window bounds
+        // gate the parse); refusals from the drain count into strict-mode fails
+        // exactly like the pointer/key hooks do.
+        if se_has_prefix(line, "drag ") || se_has_prefix(line, "dragdown ") || se_has_prefix(line, "dragmove ") || se_has_prefix(line, "dragup ") {
+            let toks = se_inject_split(line)
+            // The FORM is decided by PREFIX + arity together (a bare "drag"
+            // line with fine-form arity is a badline, not a silent fallback -
+            // the fail-closed discipline): the full gesture takes EXACTLY 5
+            // tokens, each fine form EXACTLY 3.
+            let is_full = se_has_prefix(line, "drag ") && toks.len() == 5u64
+            let is_fine = (se_has_prefix(line, "dragdown ") || se_has_prefix(line, "dragmove ") || se_has_prefix(line, "dragup ")) && toks.len() == 3u64
+            if !(is_full || is_fine) {
+                say("[se] badline line=${i} text=${line}\n")?
+                fails = fails + 1u64
+                i = i + 1u64
+                continue
+            }
+            // Parse + bounds-gate every coordinate (fail-closed).
+            let c0_opt: Option<u64> = if is_full || is_fine { try { .Some(std.num.parse_u64(toks[1])?) } catch { _ => .None } } else { .None }
+            let c1_opt: Option<u64> = if is_full || is_fine { try { .Some(std.num.parse_u64(toks[2])?) } catch { _ => .None } } else { .None }
+            let c2_opt: Option<u64> = if is_full { try { .Some(std.num.parse_u64(toks[3])?) } catch { _ => .None } } else { .None }
+            let c3_opt: Option<u64> = if is_full { try { .Some(std.num.parse_u64(toks[4])?) } catch { _ => .None } } else { .None }
+            let bad = false
+            if c0_opt.is_none() || c1_opt.is_none() || (is_full && (c2_opt.is_none() || c3_opt.is_none())) { bad = true }
+            let cx0 = c0_opt ?? 0u64
+            let cy0 = c1_opt ?? 0u64
+            let cx1 = c2_opt ?? 0u64
+            let cy1 = c3_opt ?? 0u64
+            if !bad && (cx0 >= SE_WIN_W || cy0 >= SE_WIN_H) { bad = true }
+            if is_full && (cx1 >= SE_WIN_W || cy1 >= SE_WIN_H) { bad = true }
+            if bad {
+                say("[se] badline line=${i} text=${line}\n")?
+                fails = fails + 1u64
+                i = i + 1u64
+                continue
+            }
+            // Present once so the positional events target PRESENTED geometry
+            // (route_event freezes pointer hit-testing on the last presented
+            // layout - the engine's contract; the pointer hook's cadence).
+            let kind0 = scene.step_with(st, mut sh, text, draw)
+            let _p0 = sh.present_offscreen(mut scene, kind0, scene.wants_frame())
+            st.frames += 1u64
+            if is_full {
+                let evd = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: (cx0 * 16u64).to_i32(), b: (cy0 * 16u64).to_i32(), t_ns: inject_t }
+                let evm = ui.engine.HostEvent { kind: ui.engine.EV_MOVE, mods: 0u32, a: (cx1 * 16u64).to_i32(), b: (cy1 * 16u64).to_i32(), t_ns: inject_t + 1u64 }
+                let evu = ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: (cx1 * 16u64).to_i32(), b: (cy1 * 16u64).to_i32(), t_ns: inject_t + 2u64 }
+                inject_t = inject_t + 3u64
+                let _ad = sh.route_event_with(evd, mut scene, mut st, draw, on)
+                let _am = sh.route_event_with(evm, mut scene, mut st, draw, on)
+                let _au = sh.route_event_with(evu, mut scene, mut st, draw, on)
+                let msgd = "SCRIPT drag".clone()
+                let dout = drain_acts(mut sess, mut meshes, mut eui, mut st, mut msgd)?
+                st.editing = eui.ed.active
+                st.playing = eui.play.active
+                st.hedit = eui.hnd.active
+                st.lmode = eui.rsz.active
+                st.lay = eui.layout
+                st_sync(mut st, sess)
+                scene.invalidate()
+                if dout.refuses > 0u64 {
+                    say("[se] refused line=${i} op=drag rc=1\n")?
+                    fails = fails + 1u64
+                } else {
+                    say("[se] ok line=${i} op=drag\n")?
+                }
+                let pv = se_play_view(eui.play)
+                let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane)
+                let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
+                let kind = scene.step_with(st, mut sh, text, draw)
+                let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
+                st.frames += 1u64
+                i = i + 1u64
+                continue
+            }
+            // Fine-grained form: one event per line.
+            let evkind = if se_has_prefix(line, "dragdown ") { ui.engine.EV_DOWN } else { if se_has_prefix(line, "dragmove ") { ui.engine.EV_MOVE } else { ui.engine.EV_UP } }
+            let evk = ui.engine.HostEvent { kind: evkind, mods: 0u32, a: (cx0 * 16u64).to_i32(), b: (cy0 * 16u64).to_i32(), t_ns: inject_t }
+            inject_t = inject_t + 1u64
+            let _ae = sh.route_event_with(evk, mut scene, mut st, draw, on)
+            let msgf = "SCRIPT drag".clone()
+            let dout = drain_acts(mut sess, mut meshes, mut eui, mut st, mut msgf)?
+            st.editing = eui.ed.active
+            st.playing = eui.play.active
+            st.hedit = eui.hnd.active
+            st.lmode = eui.rsz.active
+            st.lay = eui.layout
+            st_sync(mut st, sess)
+            scene.invalidate()
+            if dout.refuses > 0u64 {
+                say("[se] refused line=${i} op=drag rc=1\n")?
+                fails = fails + 1u64
+            } else {
+                say("[se] ok line=${i} op=drag\n")?
+            }
+            let pv = se_play_view(eui.play)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane)
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -2659,6 +3276,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] refused line=${i} op=${opname} rc=${rc}\n")?
                 fails = fails + 1u64
             }
+            st.lay = eui.layout
             st_sync(mut st, sess)
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)

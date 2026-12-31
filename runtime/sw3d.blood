@@ -8,10 +8,34 @@ namespace niubee.runtime
 // v1 limitations (documented, deliberate):
 // - No back-face culling: both sides rasterize and the depth test resolves
 //   closed meshes correctly (open meshes show their interior).
-// - Affine (screen-space) interpolation of depth, uv and Lambert factor
-//   instead of perspective-correct (exact enough at demo scales); albedo is
-//   sampled per pixel like the GPU path.
-//   perspective-correct; exact enough at demo scales, cheaper and simpler.
+// - Interpolation is PERSPECTIVE-CORRECT (Arc A deepening part 10): every
+//   vertex carries 1/clip.w and the fragment stage divides the interpolated
+//   premultiplied attribute by the interpolated 1/w (the classic uv/w
+//   construction), so uv, the baked Lambert factor and the interpolated
+//   normals no longer warp on perspective-projected geometry. DEPTH stays
+//   screen-affine ON PURPOSE: NDC z is the ratio of two clip-space affine
+//   functions whose w-parts cancel exactly under screen-space barycentrics
+//   (z_ndc(P) = sum(lambda_i * z_ndc_i) - the probe record of this arc
+//   verifies it against ray-unprojection ground truth to 2e-16), so the
+//   affine NDC-z interpolation IS the perspective-correct surface depth and
+//   depth consumers (the shadow-map lane) are untouched. The degenerate
+//   clip-w guard mirrors mat4_xform_ndc (cw <= 0 or >= 1e30 -> iw = 1):
+//   behind-camera vertices fall back to unit weight instead of NaN, the
+//   same garbage-in class as the pre-existing no-clipping limitation.
+// - Albedo ALPHA is consumed by the two material entries (part 10): src-over
+//   blending onto the framebuffer content (out = src*a + dst*(1-a), float
+//   domain against the quantized dst bytes). Convention (documented MVP):
+//   transparent fragments blend but do NOT write depth (they never occlude);
+//   the lane draws in submission order, so callers draw transparent surfaces
+//   AFTER opaque ones (painter's-order caveat - no z-sort in this lane).
+//   Effective coverage = albedo factor alpha x texel alpha / 255 (glTF's
+//   baseColorFactor.a * baseColorTexture.a), clamped fail-safe to [0,1].
+//   Each draw call blends each pixel AT MOST ONCE (a fresh per-call coverage
+//   marker): without it, mesh-internal seams - triangle pairs sharing edge
+//   pixels - would double-blend because nothing else stops a second covering
+//   triangle while no depth was written; transparency stacking ACROSS draw
+//   calls stays supported (the marker is per call).
+//   The legacy (non-material) entries stay opaque: they carry no alpha input.
 // - Normals stay in object space (same convention as the GPU path's shader),
 //   so rotate meshes with mesh_transform before drawing for correct shading.
 // - Caller supplies the depth buffer: a Vec<f32> of fb.w*fb.h cleared to 1.0
@@ -21,6 +45,17 @@ namespace niubee.runtime
 fn sw_byte(v: f32) -> u8 {
     let b = v * 255.0f32
     if b < 0.0f32 { 0u8 } else { if b > 255.0f32 { 255u8 } else { b.to_u8() } }
+}
+
+/// Clip-space w reciprocal for perspective-correct interpolation (part 10).
+/// Mirrors mat4_xform_ndc's degenerate guard EXACTLY (math3d.blood: cw <= 0
+/// or cw >= 1e30 returns the input unchanged): behind/degenerate-w vertices
+/// get iw = 1.0 (unit weight, affine fallback) instead of a NaN/inf that
+/// would poison the whole triangle's interpolation. Same f32 expression
+/// order as mat4_xform_ndc's cw dot, so the two can never disagree.
+fn sw_inv_clip_w(m: Mat4, p: Vec3) -> f32 {
+    let cw = m.m[3] * p.x + m.m[7] * p.y + m.m[11] * p.z + m.m[15]
+    if cw <= 0.0f32 || cw >= 1.0e30f32 { 1.0f32 } else { 1.0f32 / cw }
 }
 
 /// Sample the atlas at ABSOLUTE uv (0..1 across the whole atlas), unlike
@@ -50,9 +85,10 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
     let sx = Vec.new<f32>()
     let sy = Vec.new<f32>()
     let sz = Vec.new<f32>()
-    let vu = Vec.new<f32>()
-    let vv = Vec.new<f32>()
-    let vl = Vec.new<f32>()
+    let viw = Vec.new<f32>()
+    let vuw = Vec.new<f32>()
+    let vvw = Vec.new<f32>()
+    let vlw = Vec.new<f32>()
     let i = 0u64
     while i < n {
         let vt = m.verts[i]
@@ -60,14 +96,20 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
         sx.push((p.x * 0.5f32 + 0.5f32) * fb.w.to_f32())
         sy.push((0.5f32 - p.y * 0.5f32) * fb.h.to_f32())
         sz.push(p.z)
-        // Per-vertex: uv + Lambert factor. Albedo is sampled PER PIXEL below
-        // (matching the GPU path's semantics): baking color per vertex leaks
-        // atlas-cell boundary colors across whole faces, because uv_cell maps
-        // local 1.0 onto the NEXT cell's edge.
-        vu.push(vt.u)
-        vv.push(vt.v)
+        // Per-vertex: uv + Lambert factor, each PREMULTIPLIED by 1/clip.w
+        // (part 10 perspective-correct interpolation: the fragment stage
+        // divides the interpolated premultiplied value by the interpolated
+        // 1/w). Albedo is sampled PER PIXEL below (matching the GPU path's
+        // semantics): baking color per vertex leaks atlas-cell boundary
+        // colors across whole faces, because uv_cell maps local 1.0 onto
+        // the NEXT cell's edge.
+        let iw = sw_inv_clip_w(vp, vt.pos)
+        viw.push(iw)
+        vuw.push(vt.u * iw)
+        vvw.push(vt.v * iw)
         let lam = v3_dot(vt.normal, ln)
-        vl.push(if lam < 0.0f32 { 0.0f32 } else { lam })
+        let lamc = if lam < 0.0f32 { 0.0f32 } else { lam }
+        vlw.push(lamc * iw)
         i = i + 1u64
     }
     let drawn = 0u64
@@ -117,13 +159,24 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
                     let wa = d1 * inv
                     let wb = d2 * inv
                     let wc = d0 * inv
+                    // Depth stays SCREEN-AFFINE on purpose (part 10 header):
+                    // NDC z is the ratio of two clip-affine functions whose
+                    // w-parts cancel under screen-space barycentrics, so this
+                    // interpolation IS the perspective-correct surface depth.
                     let z = wa * sz[i0] + wb * sz[i1] + wc * sz[i2]
                     let di = py * fb.w + pxx
                     if z < depth[di] {
                         depth[di] = z
-                        let su = wa * vu[i0] + wb * vu[i1] + wc * vu[i2]
-                        let sv = wa * vv[i0] + wb * vv[i1] + wc * vv[i2]
-                        let sl = wa * vl[i0] + wb * vl[i1] + wc * vl[i2]
+                        // Perspective-correct interpolation (part 10): divide
+                        // the interpolated premultiplied attributes by the
+                        // interpolated 1/w. Constant clip-w triangles reduce
+                        // to the historical affine form up to the barycentric-
+                        // sum ulps this lane has always carried (iw = 1 makes
+                        // the premultiplication exact).
+                        let iwc = wa * viw[i0] + wb * viw[i1] + wc * viw[i2]
+                        let su = (wa * vuw[i0] + wb * vuw[i1] + wc * vuw[i2]) / iwc
+                        let sv = (wa * vvw[i0] + wb * vvw[i1] + wc * vvw[i2]) / iwc
+                        let sl = (wa * vlw[i0] + wb * vlw[i1] + wc * vlw[i2]) / iwc
                         let k = ambient + (1.0f32 - ambient) * sl
                         let alb = sw_atlas_rgb(atlas, aw, su, sv)
                         let pi = di * 4u64
@@ -171,23 +224,35 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
 //   albedo-term + emission, with no Lambert factor, no ambient floor and no
 //   GGX contribution (KHR_materials_unlit: the material is unaffected by
 //   lights; emission stays because it is not a light).
+// - CONSUMED (part 10): albedo ALPHA - the effective coverage
+//   albedo_a x texel_alpha/255 (glTF's baseColorFactor.a *
+//   baseColorTexture.a composition) drives src-over blending onto the
+//   framebuffer content (out = src*a + dst*(1-a) in the float domain
+//   against the quantized dst bytes); transparent fragments blend but do
+//   NOT write depth (the documented MVP convention: they never occlude;
+//   callers draw transparent surfaces after opaque ones - submission order
+//   is painter's order in this lane, no z-sort). a >= 1 takes the opaque
+//   path (depth write + full overwrite), byte-identical to the pre-part-10
+//   behavior; the dst alpha channel is left untouched (lane buffers carry
+//   255).
 // - CONSUMED (opt-in PBR entry only): metallic/roughness feed the GGX
 //   kernel pbr_shade; the legacy material entry NEVER reads them (the
 //   MaterialDef placeholder-field precedent), so metallic/roughness edits
 //   cannot move legacy-material bytes.
 // - STORED-NOT-CONSUMED (documented): the NRM/OCC slots (the CPU lane has no
-//   normal mapping and no indirect-light term for occlusion), the MR/EMI
+//   normal mapping and no indirect-light term for occlusion) and the MR/EMI
 //   slot TEXTURES (per-slot sampler application is the documented host-side
 //   follow-up; a slot texture would need a second texture input the lane's
-//   draw signature does not carry), and albedo ALPHA (the lane writes opaque
-//   255 - no blending stage exists here).
+//   draw signature does not carry).
 //
 // SAMPLING: nearest-texel with CLAMP-to-edge on both axes (the R131 lane
 // convention: no REPEAT - sampler application stays a documented deferral);
 // UV origin top-left, v-down, matching the decode order (PNG row order ==
-// engine UV v order, no flip). Affine (screen-space) interpolation of uv
-// like both legacy entries - perspective correction stays out of scope for
-// this deterministic CPU lane.
+// engine UV v order, no flip). UV interpolation is PERSPECTIVE-CORRECT
+// (part 10, all four entries): 1/clip.w rides per vertex and the fragment
+// stage divides the interpolated uv/w by the interpolated 1/w, removing
+// the affine warp on perspective-projected geometry (the file-header
+// banner documents the construction and the depth exception).
 // ---------------------------------------------------------------------------
 
 /// The sw3d lane's material input surface (part 9). All fields are consumed
@@ -201,6 +266,13 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
     pub albedo_r: f32
     pub albedo_g: f32
     pub albedo_b: f32
+    /// Linear albedo factor alpha (glTF baseColorFactor[3]). Part 10: drives
+    /// src-over blending in the two material entries - effective coverage =
+    /// albedo_a x texel_alpha/255 clamped fail-safe to [0,1]; a >= 1 takes
+    /// the opaque path (byte-identical to the pre-part-10 lane). Default
+    /// 1.0 keeps every pre-existing literal opaque (the MaterialDef
+    /// .pbr_enabled default-field precedent).
+    pub albedo_a: f32 = 1.0f32
     /// GGX inputs (pbr entry only; the legacy entry never reads them).
     pub metallic: f32
     pub roughness: f32
@@ -219,10 +291,12 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
 /// Sample an RGBA8 texture at absolute uv with EXPLICIT dimensions (unlike
 /// sw_atlas_rgb, whose pixel domain is the fixed atlas constant). Nearest
 /// texel, CLAMP-to-edge both axes (the lane's R131 convention), top-left uv
-/// origin. Caller contract: atlas.len() >= tw*th*4 (same shape as the legacy
-/// lane's aw contract). Zero dimensions defend to 1 (fail-safe, never a
-/// u64 underflow on tw-1).
-fn sw_tex_rgb(atlas: [u8], tw: u64, th: u64, u: f32, v: f32) -> (u8, u8, u8) {
+/// origin. Returns the full RGBA quad - the alpha channel feeds the part-10
+/// blend composition (effective coverage = albedo_a x texel_alpha/255).
+/// Caller contract: atlas.len() >= tw*th*4 (same shape as the legacy lane's
+/// aw contract). Zero dimensions defend to 1 (fail-safe, never a u64
+/// underflow on tw-1).
+fn sw_tex_rgba(atlas: [u8], tw: u64, th: u64, u: f32, v: f32) -> (u8, u8, u8, u8) {
     let tws = if tw == 0u64 { 1u64 } else { tw }
     let ths = if th == 0u64 { 1u64 } else { th }
     let px = u * tws.to_f32()
@@ -234,27 +308,39 @@ fn sw_tex_rgb(atlas: [u8], tw: u64, th: u64, u: f32, v: f32) -> (u8, u8, u8) {
     if ix >= tws { ix = tws - 1u64 }
     if iy >= ths { iy = ths - 1u64 }
     let i = (iy * tws + ix) * 4u64
-    (atlas[i], atlas[i + 1u64], atlas[i + 2u64])
+    (atlas[i], atlas[i + 1u64], atlas[i + 2u64], atlas[i + 3u64])
 }
 
 /// Material-aware Lambert rasterizer (part 9): IDENTICAL projection, depth
-/// test, affine interpolation and per-vertex Lambert bake as
-/// fb_draw_mesh_3d_sw, but each fragment shades with the material record:
+/// test and per-vertex Lambert bake as fb_draw_mesh_3d_sw (part 10 upgrades
+/// BOTH lanes to perspective-correct uv/Lambert interpolation), but each
+/// fragment shades with the material record:
 ///   base   = (texel/255) * albedo_factor   (texel = white when !use_tex)
 ///   k      = unlit ? 1 : ambient + (1 - ambient) * lambert
 ///   out    = base * k + emission           (emission ADDITIVE, clamped)
+///   ea     = albedo_a x texel_alpha / 255  (clamped [0,1]; part 10 blend)
+///            ea >= 1 -> opaque write (depth + overwrite, pre-part-10 bytes)
+///            ea <  1 -> src-over blend onto fb content, NO depth write
 /// `tw`/`th` are the atlas texture's real dimensions (ignored when
 /// !use_tex). Returns triangles drawn.
 pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, ambient: f32, mut depth: Vec<f32>, atlas: [u8], tw: u64, th: u64, mat: Sw3DMat) -> u64 {
     let ln = v3_norm(light)
+    // Per-draw-call coverage marker (part 10): the transparent lane writes
+    // NO depth, so nothing else stops a SECOND triangle covering the same
+    // pixel from blending again - internal mesh seams (triangle pairs
+    // sharing edge pixels) would double-blend into a visible artifact. Each
+    // draw call blends each pixel AT MOST ONCE; the marker is fresh per
+    // call, so transparency stacking ACROSS draw calls stays supported.
+    let cov = Vec.filled<u8>(fb.w * fb.h, 0u8)
     // Transform every vertex once: screen xy (pixels, y down) + ndc z.
     let n = m.vert_n
     let sx = Vec.new<f32>()
     let sy = Vec.new<f32>()
     let sz = Vec.new<f32>()
-    let vu = Vec.new<f32>()
-    let vv = Vec.new<f32>()
-    let vl = Vec.new<f32>()
+    let viw = Vec.new<f32>()
+    let vuw = Vec.new<f32>()
+    let vvw = Vec.new<f32>()
+    let vlw = Vec.new<f32>()
     let i = 0u64
     while i < n {
         let vt = m.verts[i]
@@ -262,11 +348,16 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
         sx.push((p.x * 0.5f32 + 0.5f32) * fb.w.to_f32())
         sy.push((0.5f32 - p.y * 0.5f32) * fb.h.to_f32())
         sz.push(p.z)
-        // Per-vertex: uv + Lambert factor (same bake as the legacy lane).
-        vu.push(vt.u)
-        vv.push(vt.v)
+        // Per-vertex: uv + Lambert factor (same bake as the legacy lane),
+        // each PREMULTIPLIED by 1/clip.w for the part-10 perspective-correct
+        // interpolation (fragment stage divides by the interpolated 1/w).
+        let iw = sw_inv_clip_w(vp, vt.pos)
+        viw.push(iw)
+        vuw.push(vt.u * iw)
+        vvw.push(vt.v * iw)
         let lam = v3_dot(vt.normal, ln)
-        vl.push(if lam < 0.0f32 { 0.0f32 } else { lam })
+        let lamc = if lam < 0.0f32 { 0.0f32 } else { lam }
+        vlw.push(lamc * iw)
         i = i + 1u64
     }
     let drawn = 0u64
@@ -315,26 +406,55 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
                     let wa = d1 * inv
                     let wb = d2 * inv
                     let wc = d0 * inv
+                    // Depth stays screen-affine (part 10 header proof); the
+                    // attribute interpolation below is perspective-correct.
                     let z = wa * sz[i0] + wb * sz[i1] + wc * sz[i2]
                     let di = py * fb.w + pxx
                     if z < depth[di] {
-                        depth[di] = z
-                        let su = wa * vu[i0] + wb * vu[i1] + wc * vu[i2]
-                        let sv = wa * vv[i0] + wb * vv[i1] + wc * vv[i2]
-                        let sl = wa * vl[i0] + wb * vl[i1] + wc * vl[i2]
+                        let iwc = wa * viw[i0] + wb * viw[i1] + wc * viw[i2]
+                        let su = (wa * vuw[i0] + wb * vuw[i1] + wc * vuw[i2]) / iwc
+                        let sv = (wa * vvw[i0] + wb * vvw[i1] + wc * vvw[i2]) / iwc
+                        let sl = (wa * vlw[i0] + wb * vlw[i1] + wc * vlw[i2]) / iwc
                         // Material shading: albedo factor x texture (white
                         // implicit texture when !use_tex), lighting bypassed
                         // entirely for unlit materials, emission ADDED last.
-                        let alb = if mat.use_tex { sw_tex_rgb(atlas, tw, th, su, sv) } else { (255u8, 255u8, 255u8) }
+                        let alb = if mat.use_tex { sw_tex_rgba(atlas, tw, th, su, sv) } else { (255u8, 255u8, 255u8, 255u8) }
                         let br = alb.0.to_f32() / 255.0f32 * mat.albedo_r
                         let bg = alb.1.to_f32() / 255.0f32 * mat.albedo_g
                         let bb = alb.2.to_f32() / 255.0f32 * mat.albedo_b
                         let kk = if mat.unlit { 1.0f32 } else { ambient + (1.0f32 - ambient) * sl }
+                        let sr = br * kk + mat.emission_r
+                        let sg = bg * kk + mat.emission_g
+                        let sb = bb * kk + mat.emission_b
+                        // Effective coverage (part 10): glTF's
+                        // baseColorFactor.a x baseColorTexture.a composition,
+                        // clamped fail-safe into [0,1] (a convex combination
+                        // outside that range is meaningless).
+                        let ea_raw = mat.albedo_a * (alb.3.to_f32() / 255.0f32)
+                        let ea = if ea_raw < 0.0f32 { 0.0f32 } else { if ea_raw > 1.0f32 { 1.0f32 } else { ea_raw } }
                         let pi = di * 4u64
-                        fb.px[pi] = sw_byte(br * kk + mat.emission_r)
-                        fb.px[pi + 1u64] = sw_byte(bg * kk + mat.emission_g)
-                        fb.px[pi + 2u64] = sw_byte(bb * kk + mat.emission_b)
-                        fb.px[pi + 3u64] = 255u8
+                        if ea >= 1.0f32 {
+                            // Opaque path: byte-identical to the pre-part-10
+                            // lane (depth write + full overwrite).
+                            depth[di] = z
+                            fb.px[pi] = sw_byte(sr)
+                            fb.px[pi + 1u64] = sw_byte(sg)
+                            fb.px[pi + 2u64] = sw_byte(sb)
+                            fb.px[pi + 3u64] = 255u8
+                        } else {
+                            // Transparent path (part 10): src-over onto the
+                            // framebuffer content, NO depth write (the
+                            // documented convention: transparent fragments
+                            // never occlude). The dst alpha channel is left
+                            // untouched (lane buffers carry 255).
+                            if cov[di] == 0u8 {
+                                cov[di] = 1u8
+                                let ia = 1.0f32 - ea
+                                fb.px[pi] = sw_byte(sr * ea + (fb.px[pi].to_f32() / 255.0f32) * ia)
+                                fb.px[pi + 1u64] = sw_byte(sg * ea + (fb.px[pi + 1u64].to_f32() / 255.0f32) * ia)
+                                fb.px[pi + 2u64] = sw_byte(sb * ea + (fb.px[pi + 2u64].to_f32() / 255.0f32) * ia)
+                            }
+                        }
                     }
                 }
                 pxx = pxx + 1u64
@@ -348,12 +468,16 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
 }
 
 /// Material-aware PBR rasterizer (part 9): IDENTICAL projection, depth test,
-/// per-pixel normal interpolation and atlas sampling as fb_draw_mesh_3d_sw_pbr,
-/// but the fragment shade consumes the material record:
+/// per-pixel normal interpolation and atlas sampling as fb_draw_mesh_3d_sw_pbr
+/// (part 10 upgrades BOTH lanes to perspective-correct uv/normal
+/// interpolation), but the fragment shade consumes the material record:
 ///   base   = (texel/255) * albedo_factor   (texel = white when !use_tex)
 ///   unlit  => out = base + emission        (no ambient floor, no GGX)
 ///   lit    => out = base * ambient + pbr_shade(base, ..., metallic,
 ///            roughness) + emission
+///   ea     = albedo_a x texel_alpha / 255  (clamped [0,1]; part 10 blend -
+///            same src-over convention and depth rule as the Lambert
+///            material entry above)
 /// The ambient ADDITIVE-floor convention and the emission-after-shade order
 /// match the PBR lane's documented rules (material.blood module note:
 /// "callers add emission"); metallic/roughness come from the material
@@ -361,16 +485,21 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
 pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, ambient: f32, mut depth: Vec<f32>, atlas: [u8], tw: u64, th: u64, view_dir: Vec3, mat: Sw3DMat) -> u64 {
     let ln = v3_norm(light)
     let vd = v3_norm(view_dir)
+    // Per-draw-call coverage marker (part 10, same seam-dedup convention as
+    // the Lambert material entry above): one blend per pixel per draw call,
+    // fresh per call (cross-call transparency stacking stays supported).
+    let cov = Vec.filled<u8>(fb.w * fb.h, 0u8)
     // Transform every vertex once: screen xy (pixels, y down) + ndc z.
     let n = m.vert_n
     let sx = Vec.new<f32>()
     let sy = Vec.new<f32>()
     let sz = Vec.new<f32>()
-    let vu = Vec.new<f32>()
-    let vv = Vec.new<f32>()
-    let nx = Vec.new<f32>()
-    let ny = Vec.new<f32>()
-    let nz = Vec.new<f32>()
+    let viw = Vec.new<f32>()
+    let vuw = Vec.new<f32>()
+    let vvw = Vec.new<f32>()
+    let nxw = Vec.new<f32>()
+    let nyw = Vec.new<f32>()
+    let nzw = Vec.new<f32>()
     let i = 0u64
     while i < n {
         let vt = m.verts[i]
@@ -379,12 +508,15 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
         sy.push((0.5f32 - p.y * 0.5f32) * fb.h.to_f32())
         sz.push(p.z)
         // Per-vertex: uv + object-space normal (interpolated per pixel below,
-        // exactly like the legacy PBR entry).
-        vu.push(vt.u)
-        vv.push(vt.v)
-        nx.push(vt.normal.x)
-        ny.push(vt.normal.y)
-        nz.push(vt.normal.z)
+        // exactly like the legacy PBR entry), each PREMULTIPLIED by 1/clip.w
+        // for the part-10 perspective-correct interpolation.
+        let iw = sw_inv_clip_w(vp, vt.pos)
+        viw.push(iw)
+        vuw.push(vt.u * iw)
+        vvw.push(vt.v * iw)
+        nxw.push(vt.normal.x * iw)
+        nyw.push(vt.normal.y * iw)
+        nzw.push(vt.normal.z * iw)
         i = i + 1u64
     }
     let drawn = 0u64
@@ -433,35 +565,64 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                     let wa = d1 * inv
                     let wb = d2 * inv
                     let wc = d0 * inv
+                    // Depth stays screen-affine (part 10 header proof); the
+                    // attribute interpolation below is perspective-correct.
                     let z = wa * sz[i0] + wb * sz[i1] + wc * sz[i2]
                     let di = py * fb.w + pxx
                     if z < depth[di] {
-                        depth[di] = z
-                        let su = wa * vu[i0] + wb * vu[i1] + wc * vu[i2]
-                        let sv = wa * vv[i0] + wb * vv[i1] + wc * vv[i2]
-                        let snx = wa * nx[i0] + wb * nx[i1] + wc * nx[i2]
-                        let sny = wa * ny[i0] + wb * ny[i1] + wc * ny[i2]
-                        let snz = wa * nz[i0] + wb * nz[i1] + wc * nz[i2]
+                        let iwc = wa * viw[i0] + wb * viw[i1] + wc * viw[i2]
+                        let su = (wa * vuw[i0] + wb * vuw[i1] + wc * vuw[i2]) / iwc
+                        let sv = (wa * vvw[i0] + wb * vvw[i1] + wc * vvw[i2]) / iwc
+                        let snx = (wa * nxw[i0] + wb * nxw[i1] + wc * nxw[i2]) / iwc
+                        let sny = (wa * nyw[i0] + wb * nyw[i1] + wc * nyw[i2]) / iwc
+                        let snz = (wa * nzw[i0] + wb * nzw[i1] + wc * nzw[i2]) / iwc
                         // Material shading: albedo factor x texture (white
                         // implicit texture when !use_tex).
-                        let alb = if mat.use_tex { sw_tex_rgb(atlas, tw, th, su, sv) } else { (255u8, 255u8, 255u8) }
+                        let alb = if mat.use_tex { sw_tex_rgba(atlas, tw, th, su, sv) } else { (255u8, 255u8, 255u8, 255u8) }
                         let br = alb.0.to_f32() / 255.0f32 * mat.albedo_r
                         let bg = alb.1.to_f32() / 255.0f32 * mat.albedo_g
                         let bb = alb.2.to_f32() / 255.0f32 * mat.albedo_b
                         let pi = di * 4u64
+                        let sr = 0.0f32
+                        let sg = 0.0f32
+                        let sb = 0.0f32
                         if mat.unlit {
                             // Unlit bypass: no ambient floor, no GGX - the
                             // albedo term plus emission, directly.
-                            fb.px[pi] = sw_byte(br + mat.emission_r)
-                            fb.px[pi + 1u64] = sw_byte(bg + mat.emission_g)
-                            fb.px[pi + 2u64] = sw_byte(bb + mat.emission_b)
+                            sr = br + mat.emission_r
+                            sg = bg + mat.emission_g
+                            sb = bb + mat.emission_b
                         } else {
                             let lit = pbr_shade(v3(br, bg, bb), v3(snx, sny, snz), vd, ln, light, mat.metallic, mat.roughness)
-                            fb.px[pi] = sw_byte(br * ambient + lit.x + mat.emission_r)
-                            fb.px[pi + 1u64] = sw_byte(bg * ambient + lit.y + mat.emission_g)
-                            fb.px[pi + 2u64] = sw_byte(bb * ambient + lit.z + mat.emission_b)
+                            sr = br * ambient + lit.x + mat.emission_r
+                            sg = bg * ambient + lit.y + mat.emission_g
+                            sb = bb * ambient + lit.z + mat.emission_b
                         }
-                        fb.px[pi + 3u64] = 255u8
+                        // Effective coverage (part 10): glTF's
+                        // baseColorFactor.a x baseColorTexture.a composition,
+                        // clamped fail-safe into [0,1].
+                        let ea_raw = mat.albedo_a * (alb.3.to_f32() / 255.0f32)
+                        let ea = if ea_raw < 0.0f32 { 0.0f32 } else { if ea_raw > 1.0f32 { 1.0f32 } else { ea_raw } }
+                        if ea >= 1.0f32 {
+                            // Opaque path: byte-identical to the pre-part-10
+                            // lane (depth write + full overwrite).
+                            depth[di] = z
+                            fb.px[pi] = sw_byte(sr)
+                            fb.px[pi + 1u64] = sw_byte(sg)
+                            fb.px[pi + 2u64] = sw_byte(sb)
+                            fb.px[pi + 3u64] = 255u8
+                        } else {
+                            // Transparent path (part 10): src-over onto the
+                            // framebuffer content, NO depth write; dst alpha
+                            // untouched (lane buffers carry 255).
+                            if cov[di] == 0u8 {
+                                cov[di] = 1u8
+                                let ia = 1.0f32 - ea
+                                fb.px[pi] = sw_byte(sr * ea + (fb.px[pi].to_f32() / 255.0f32) * ia)
+                                fb.px[pi + 1u64] = sw_byte(sg * ea + (fb.px[pi + 1u64].to_f32() / 255.0f32) * ia)
+                                fb.px[pi + 2u64] = sw_byte(sb * ea + (fb.px[pi + 2u64].to_f32() / 255.0f32) * ia)
+                            }
+                        }
                     }
                 }
                 pxx = pxx + 1u64
@@ -489,8 +650,9 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
 /// - view_dir is CONSTANT per draw (like light): the direction FROM the
 ///   surface TOWARD the eye, world space, any length (normalized internally).
 ///   Per-pixel eye reconstruction would need the inverse vp matrix - out of
-///   scope for this deterministic CPU lane (same limitation class as the
-///   affine-interpolation note at the top of this file).
+///   scope for this deterministic CPU lane (part 10 made the interpolation
+///   perspective-correct, but the constant-view-dir convention stands: the
+///   lane carries no per-fragment eye vector).
 /// - Normals stay in object space (same convention as the legacy lane):
 ///   rotate meshes with mesh_transform before drawing for correct shading.
 /// - Ambient is an ADDITIVE floor on albedo here: out = base*ambient +
@@ -500,6 +662,10 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
 ///   feeds them.
 /// - Degenerate per-pixel normals (interpolated to zero length) hit
 ///   pbr_shade's base-color fallback: out = base*(1 + ambient).
+/// Part 10 upgrades this entry's uv/normal interpolation to
+/// PERSPECTIVE-CORRECT (1/clip.w rides per vertex; the fragment stage
+/// divides by the interpolated 1/w) - the same construction as the other
+/// three entries. Stays OPAQUE (no alpha input exists on this entry).
 pub fn fb_draw_mesh_3d_sw_pbr(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, ambient: f32, mut depth: Vec<f32>, atlas: [u8], aw: u64, view_dir: Vec3, metallic: f32, roughness: f32) -> u64 {
     let ln = v3_norm(light)
     let vd = v3_norm(view_dir)
@@ -508,11 +674,12 @@ pub fn fb_draw_mesh_3d_sw_pbr(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
     let sx = Vec.new<f32>()
     let sy = Vec.new<f32>()
     let sz = Vec.new<f32>()
-    let vu = Vec.new<f32>()
-    let vv = Vec.new<f32>()
-    let nx = Vec.new<f32>()
-    let ny = Vec.new<f32>()
-    let nz = Vec.new<f32>()
+    let viw = Vec.new<f32>()
+    let vuw = Vec.new<f32>()
+    let vvw = Vec.new<f32>()
+    let nxw = Vec.new<f32>()
+    let nyw = Vec.new<f32>()
+    let nzw = Vec.new<f32>()
     let i = 0u64
     while i < n {
         let vt = m.verts[i]
@@ -521,13 +688,16 @@ pub fn fb_draw_mesh_3d_sw_pbr(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
         sy.push((0.5f32 - p.y * 0.5f32) * fb.h.to_f32())
         sz.push(p.z)
         // Per-vertex: uv + object-space normal (interpolated per pixel below,
-        // unlike the legacy lane's baked Lambert factor). Albedo is sampled
-        // PER PIXEL exactly like the legacy path.
-        vu.push(vt.u)
-        vv.push(vt.v)
-        nx.push(vt.normal.x)
-        ny.push(vt.normal.y)
-        nz.push(vt.normal.z)
+        // unlike the legacy lane's baked Lambert factor), each PREMULTIPLIED
+        // by 1/clip.w for the part-10 perspective-correct interpolation.
+        // Albedo is sampled PER PIXEL exactly like the legacy path.
+        let iw = sw_inv_clip_w(vp, vt.pos)
+        viw.push(iw)
+        vuw.push(vt.u * iw)
+        vvw.push(vt.v * iw)
+        nxw.push(vt.normal.x * iw)
+        nyw.push(vt.normal.y * iw)
+        nzw.push(vt.normal.z * iw)
         i = i + 1u64
     }
     let drawn = 0u64
@@ -576,15 +746,17 @@ pub fn fb_draw_mesh_3d_sw_pbr(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
                     let wa = d1 * inv
                     let wb = d2 * inv
                     let wc = d0 * inv
+                    // Depth stays screen-affine (part 10 header proof); the
+                    // attribute interpolation below is perspective-correct.
                     let z = wa * sz[i0] + wb * sz[i1] + wc * sz[i2]
                     let di = py * fb.w + pxx
                     if z < depth[di] {
-                        depth[di] = z
-                        let su = wa * vu[i0] + wb * vu[i1] + wc * vu[i2]
-                        let sv = wa * vv[i0] + wb * vv[i1] + wc * vv[i2]
-                        let snx = wa * nx[i0] + wb * nx[i1] + wc * nx[i2]
-                        let sny = wa * ny[i0] + wb * ny[i1] + wc * ny[i2]
-                        let snz = wa * nz[i0] + wb * nz[i1] + wc * nz[i2]
+                        let iwc = wa * viw[i0] + wb * viw[i1] + wc * viw[i2]
+                        let su = (wa * vuw[i0] + wb * vuw[i1] + wc * vuw[i2]) / iwc
+                        let sv = (wa * vvw[i0] + wb * vvw[i1] + wc * vvw[i2]) / iwc
+                        let snx = (wa * nxw[i0] + wb * nxw[i1] + wc * nxw[i2]) / iwc
+                        let sny = (wa * nyw[i0] + wb * nyw[i1] + wc * nyw[i2]) / iwc
+                        let snz = (wa * nzw[i0] + wb * nzw[i1] + wc * nzw[i2]) / iwc
                         let alb = sw_atlas_rgb(atlas, aw, su, sv)
                         let br = alb.0.to_f32() / 255.0f32
                         let bg = alb.1.to_f32() / 255.0f32

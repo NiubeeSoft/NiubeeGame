@@ -972,12 +972,15 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     //   Phase 3 - box-lane friction pass for the block-solved contacts (the
     //     pre-B15 tangent lanes verbatim, cone-clamped against the block-
     //     solved pn); the legacy lane carries its own friction.
-    //   Phase 4 - joints (B7, unchanged): INSIDE the same iterations, after
+    //   Phase 4 - joints (B7): INSIDE the same iterations, after
     //     the contact phases (jointed-and-contacted bodies co-converge; a
-    //     post-loop pass would re-violate converged contacts). Joint rows do
-    //     NOT join the block system this round (documented scoping decision:
-    //     the B13 spring/motor/limit lanes carry their own convergence story
-    //     and folding them in is scope+risk without measured benefit).
+    //     post-loop pass would re-violate converged contacts). R133/R134:
+    //     the MERGED linear-at-lever rows - box/capsule distance radial rows
+    //     AND hinge point-to-point coincidence rows - solve inside the block
+    //     system (phase 2a); this pass keeps only the PHASE4-bit work: the
+    //     hinge angular/motor/limit template rows and sphere-bodied joints
+    //     entirely (the frozen-sphere mandate). One predicate (rb_joint_route)
+    //     gates both lanes - no double-solve, no dropped row.
     // The budget reads w.vel_budget (0 = the shipped RIGID_VEL_ITERS ceiling;
     // the reduced-budget witnesses pin the block solver's economics against
     // it - see the field doc). CCD substeps apply it per substep.
@@ -1016,14 +1019,17 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
             }
             fi = fi + 1u64
         }
-        // Phase 4: joints (insertion order). R133: the MERGED distance joints
-        // (rb_joint_merged - box-bodied rods) are solved INSIDE the block
-        // system (phase 2a) and are SKIPPED here; sphere-bodied distance joints
-        // keep this pass (the frozen-sphere mandate) and every hinge keeps it
-        // (its angular / motor / limit rows stay on the proven template lane).
+        // Phase 4: joints (insertion order). R133/R134 routing (ONE predicate,
+        // rb_joint_route): the MERGED linear-at-lever rows - box/capsule-bodied
+        // distance radial rows AND hinge point-to-point coincidence rows - are
+        // solved INSIDE the block system (phase 2a); this pass solves only the
+        // PHASE4-bit work: the hinge angular/motor/limit template rows (every
+        // merged hinge keeps them), sphere-bodied distance joints ENTIRELY (the
+        // frozen-sphere mandate), and nothing else. No double-solve, no dropped
+        // row: the same route bits gate the block gather above and this skip.
         let jvi = 0u64
         while jvi < w.joints.len() {
-            if !rb_joint_merged(w, jvi) {
+            if (rb_joint_route(w, jvi) & RB_ROUTE_PHASE4) != 0u64 {
                 if rb_solve_joint_velocity(mut w, jvi, dt) { applied = true }
             }
             jvi = jvi + 1u64
@@ -2077,12 +2083,32 @@ fn rb_block_dyn_partner(kind: u64) -> bool {
 /// block's linear-at-lever rows). This single predicate gates BOTH the block
 /// gather and the phase-4 skip, so the two lanes can never disagree about a
 /// joint's routing (no double-solve, no dropped row).
-fn rb_joint_merged(w: RigidWorld, ji: u64) -> bool {
+/// R134 ROUTING SPLIT (the R133 single-predicate discipline extended to the
+/// hinge row classes): ONE classifier decides EVERY joint's row routing, and
+/// BOTH lanes read this one source - the block gather checks RB_ROUTE_BLOCK_LIN,
+/// phase 4 checks RB_ROUTE_PHASE4, so the lanes can never disagree (no
+/// double-solve, no dropped row). Bits:
+///   RB_ROUTE_BLOCK_LIN - the joint's LINEAR-AT-LEVER rows (distance radial /
+///     hinge point-to-point x/y/z) join the block system's coupled assembly.
+///   RB_ROUTE_PHASE4    - the joint's remaining rows solve in phase 4: the
+///     hinge angular/motor/limit template lane ALWAYS (the anchor-preserving
+///     motor + pivot-axis masses + inelastic limit kill are orthogonal to the
+///     block's linear assembly), and a sphere-bodied joint ENTIRELY (the
+///     frozen-sphere mandate: kinds 0/1/2 worlds keep bit-identical routing).
+/// Distance joints (non-sphere): BLOCK_LIN only (R133 shape). Hinge joints
+/// (non-sphere): BLOCK_LIN | PHASE4 (R134 - the coincidence rows ARE
+/// linear-at-lever shaped, identical to contact rows; the angular/motor/limit
+/// rows stay on the template lane). Sphere-bodied anything: PHASE4 only. A
+/// world anchor is a frozen point, never a routing input.
+const RB_ROUTE_BLOCK_LIN: u64 = 1u64
+const RB_ROUTE_PHASE4: u64 = 2u64
+
+fn rb_joint_route(w: RigidWorld, ji: u64) -> u64 {
     let j = w.joints[ji]
-    if j.kind != RB_JOINT_DISTANCE { return false }
-    if w.bodies[j.a].shape == RB_SHAPE_SPHERE { return false }
-    if (j.b != RIGID_JOINT_WORLD) && (w.bodies[j.b].shape == RB_SHAPE_SPHERE) { return false }
-    return true
+    if w.bodies[j.a].shape == RB_SHAPE_SPHERE { return RB_ROUTE_PHASE4 }
+    if (j.b != RIGID_JOINT_WORLD) && (w.bodies[j.b].shape == RB_SHAPE_SPHERE) { return RB_ROUTE_PHASE4 }
+    if j.kind == RB_JOINT_DISTANCE { return RB_ROUTE_BLOCK_LIN }
+    return RB_ROUTE_BLOCK_LIN | RB_ROUTE_PHASE4
 }
 
 /// One block-normal row: the contact's point identity plus BOTH endpoint
@@ -2114,16 +2140,18 @@ fn rb_joint_merged(w: RigidWorld, ji: u64) -> bool {
     e1: u64
     /// Lever of the constraint point on endpoint 1 (valid when e1 != sentinel).
     r1: Vec3
-    /// R133 row class: 0 = CONTACT row (accumulator contacts[ci].pn[pi],
-    /// one-sided accumulated clamp pn >= 0); 1 = DISTANCE-JOINT row (accumulator
-    /// joints[jidx].lam[slot], BILATERAL - no clamp). The joint row joins the
-    /// SAME coupled assembly (the linear-at-lever gradient is identical to a
-    /// contact's); only the accumulator location and the clamp differ.
+    /// R133/R134 row class: 0 = CONTACT row (accumulator contacts[ci].pn[pi],
+    /// one-sided accumulated clamp pn >= 0); 1 = JOINT row (accumulator
+    /// joints[jidx].lam[slot], BILATERAL - no clamp): the distance-joint
+    /// radial row (R133) or a hinge point-to-point coincidence row (R134).
+    /// The joint row joins the SAME coupled assembly (the linear-at-lever
+    /// gradient is identical to a contact's); only the accumulator location
+    /// and the clamp differ.
     cls: u64
     /// Joint index (cls == 1 only; sentinel otherwise).
     jidx: u64
     /// Accumulator slot within joints[jidx].lam (cls == 1 only; the distance
-    /// row is slot 0).
+    /// row is slot 0, a hinge's point-to-point rows are slots 0/1/2).
     slot: u64
 }
 
@@ -2232,34 +2260,71 @@ fn rb_block_normal_sweep(mut w: RigidWorld, mut contacts: Vec<RbContact>) -> boo
                 }
                 ci = ci + 1u64
             }
-            // R133 MERGE: gather this body's DISTANCE-joint radial rows into the
-            // SAME block. A body-body distance joint's row is owner-independent
-            // (both sides gather the identical row, like a dynamic-dynamic
-            // contact); a world anchor is a frozen endpoint (e1 sentinel, zero
-            // share). The row's gradient is linear-at-lever (n at the anchor
-            // lever arms) - IDENTICAL in shape to a contact row - so it joins
-            // the K assembly unchanged; only the accumulator (joints[jidx].lam
+            // R133 MERGE + R134 SPLIT: gather this body's LINEAR-AT-LEVER joint
+            // rows into the SAME block (the route predicate's BLOCK_LIN bit -
+            // ONE source shared with phase 4's skip). Distance joints contribute
+            // their radial row (R133 shape); HINGE joints contribute their THREE
+            // point-to-point coincidence rows (world axes x/y/z, R134 - the
+            // coincidence constraints ARE linear-at-lever shaped, gradients
+            // IDENTICAL to contact rows, so they join the K assembly / Tikhonov /
+            // Cholesky / active-set machinery UNCHANGED; the angular/motor/limit
+            // rows stay in phase 4 via the PHASE4 bit). A body-body row is
+            // owner-independent (both sides gather the identical row, like a
+            // dynamic-dynamic contact); a world anchor is a frozen endpoint (e1
+            // sentinel, zero share). Only the accumulator (joints[jidx].lam
             // [slot]) and the bilateral clamp differ (handled at the active-set
             // and application sites). The spring bias rides the target column
-            // (-spring_bias; 0 for a rigid rod) exactly as the legacy row's
-            // residual did. Deterministic order: joints in insertion order.
+            // (-spring_bias; 0 for a rigid rod; 0 for every hinge row) exactly
+            // as the legacy row's residual did. Deterministic order: joints in
+            // insertion order, hinge rows x/y/z.
             let ji = 0u64
             while ji < w.joints.len() {
                 let j = w.joints[ji]
-                if rb_joint_merged(w, ji) {
+                if (rb_joint_route(w, ji) & RB_ROUTE_BLOCK_LIN) != 0u64 {
                     let is_a = (j.a == i)
                     let is_b = (j.b != RIGID_JOINT_WORLD) && (j.b == i)
                     if is_a || is_b {
                         let (pa, pb, r_a, r_b) = rb_joint_anchors(w, j)
-                        let dv = v3_sub(pa, pb)
-                        let dist = v3_len(dv)
-                        if dist > RB_JOINT_DIST_EPS {
-                            let n = v3_scale(dv, 1.0f32 / dist)
-                            let spring_active = (j.spring_k > 0.0f32) || (j.spring_d > 0.0f32)
-                            let tgt = if spring_active { -j.spring_bias } else { 0.0f32 }
-                            let e1 = if j.b != RIGID_JOINT_WORLD { j.b } else { RB_BLOCK_NO_PARTNER }
-                            let r1 = if j.b != RIGID_JOINT_WORLD { r_b } else { v3(0.0f32, 0.0f32, 0.0f32) }
-                            rows.push(RbBlockRow { ci: 0u64, pi: 0u64, d: n, target: tgt, e0: j.a, r0: r_a, e1: e1, r1: r1, cls: 1u64, jidx: ji, slot: 0u64 })
+                        let e1 = if j.b != RIGID_JOINT_WORLD { j.b } else { RB_BLOCK_NO_PARTNER }
+                        let r1 = if j.b != RIGID_JOINT_WORLD { r_b } else { v3(0.0f32, 0.0f32, 0.0f32) }
+                        // Responsiveness gate (R134): a row whose BOTH endpoints
+                        // are non-responsive (kinematic/sleeping/world-only) has
+                        // a zero-share K diagonal - gathering it would fail the
+                        // Cholesky pivot guard and fail-closed SKIP THE BODY'S
+                        // WHOLE BLOCK (healthy contact rows starved with it).
+                        // Such a row is unresolvable by construction (phase 4's
+                        // k > 0 gates do nothing there either), so dropping it
+                        // at gather loses no constraint. The owner is awake by
+                        // the sweep's owner gate, so a DYNAMIC owner always
+                        // keeps its rows.
+                        let e0_resp = w.bodies[j.a].inv_mass > 0.0f32
+                        let e1_resp = (e1 != RB_BLOCK_NO_PARTNER) && (!w.bodies[e1].sleeping) && (w.bodies[e1].inv_mass > 0.0f32)
+                        if e0_resp || e1_resp {
+                            if j.kind == RB_JOINT_DISTANCE {
+                                let dv = v3_sub(pa, pb)
+                                let dist = v3_len(dv)
+                                if dist > RB_JOINT_DIST_EPS {
+                                    let n = v3_scale(dv, 1.0f32 / dist)
+                                    let spring_active = (j.spring_k > 0.0f32) || (j.spring_d > 0.0f32)
+                                    let tgt = if spring_active { -j.spring_bias } else { 0.0f32 }
+                                    rows.push(RbBlockRow { ci: 0u64, pi: 0u64, d: n, target: tgt, e0: j.a, r0: r_a, e1: e1, r1: r1, cls: 1u64, jidx: ji, slot: 0u64 })
+                                }
+                            } else {
+                                // R134 hinge point-to-point rows: three bilateral
+                                // rows along the fixed world axes (slots 0/1/2 of
+                                // joints[jidx].lam - the documented row order),
+                                // target 0 (pure coincidence). The impulse lands
+                                // at the anchor lever arms exactly like the legacy
+                                // phase-4 rows did (the block's application
+                                // branches give the identical +jv/-jv delivery
+                                // through lin_vel + inv_inertia*(r x jv)).
+                                let ri = 0u64
+                                while ri < 3u64 {
+                                    let dir = if ri == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { if ri == 1u64 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
+                                    rows.push(RbBlockRow { ci: 0u64, pi: 0u64, d: dir, target: 0.0f32, e0: j.a, r0: r_a, e1: e1, r1: r1, cls: 1u64, jidx: ji, slot: ri })
+                                    ri = ri + 1u64
+                                }
+                            }
                         }
                     }
                 }
@@ -5127,6 +5192,204 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //      applies, momentum is not conserved). Restored green.
 // ============================================================================
 // ============================================================================
+// ARC B DEEPENING - STAGE R134: HINGE POINT-TO-POINT ROWS INTO THE BLOCK
+// SYSTEM (the gap-list #1 item post-R133: "HINGE-ROW MERGE ... fold hinge
+// point-to-point (+possibly angular) rows into the block for hinge-with-contact
+// scenes; needs a rb_solve_joint_velocity split so phase-4 solves only
+// motor/limit"). This round EXECUTES the point-to-point half of the merge and
+// lands the angular half as an ASSESSED DEFERRAL (PART 4): the coincidence
+// constraints - the part that IS linear-at-lever shaped - join the block's
+// coupled assembly, and rb_solve_joint_velocity SPLITS so phase 4 keeps only
+// the angular/motor/limit template rows for merged hinges.
+//
+// PART 1 - WHAT LANDED (the split shape):
+//   ONE routing predicate replaces rb_joint_merged: rb_joint_route returns a
+//   BITMASK (RB_ROUTE_BLOCK_LIN | RB_ROUTE_PHASE4) from the joint kind + the
+//   side shapes - the R133 single-predicate discipline extended, not broken:
+//   the block gather reads the BLOCK_LIN bit, phase 4 reads the PHASE4 bit,
+//   and no joint can be double-solved or dropped (the bits are complementary
+//   BY CONSTRUCTION per kind: distance = LIN only, hinge = LIN|PHASE4,
+//   sphere-bodied = PHASE4 only). The block gather gains the hinge's THREE
+//   point-to-point coincidence rows (world axes x/y/z, accumulator slots
+//   0/1/2 of joints[jidx].lam, cls 1 BILATERAL, target 0) - owner-independent
+//   like the distance rows (both sides gather the identical row; a world
+//   anchor is the frozen e1 sentinel). Their gradient is linear-at-lever
+//   (axis dir at the anchor lever arms) IDENTICAL in shape to a contact row,
+//   so the K assembly / Tikhonov / Cholesky / active-set machinery is
+//   UNCHANGED. rb_solve_joint_velocity splits at the row level: the hinge
+//   point-to-point loop is skipped when the route carries BLOCK_LIN (the same
+//   predicate the gather read); rows 3-4 (angular), row 5 (motor) and the
+//   limit velocity kill keep their proven template lane verbatim. NEW gather
+//   gate (PART 8's defect class): a joint row whose BOTH endpoints are
+//   non-responsive (zero inverse-mass lanes: kinematic/sleeping/world-only)
+//   is dropped at gather - an unresolvable row would otherwise fail the
+//   Cholesky pivot guard (fail-closed skips the body's WHOLE block, starving
+//   healthy rows) or ride the Tikhonov eps as huge no-op deltas that churn
+//   the early-exit contract and garbage the observability accumulator.
+//   Determinism: bodies ascending, rows contact-list-then-joint-insertion
+//   order, hinge rows x/y/z consecutive, fixed endpoint-pair order,
+//   applications in row order; the double-run twins stay bit-identical every
+//   step (native + wasip1 byte-identical).
+//
+// PART 2 - THE MEASURED PAYOFF (throwaway probe, deleted; identical scenes
+//   pre/post; iters = total velocity iterations until settle):
+//   SCENE                        budget   two-lane (pre)   merged (post)
+//   drawbridge-on-post (static)    80          77               27   (-65%)
+//   drawbridge-on-post (static)     8          66               27   (-59%)
+//   drawbridge impact (0.5 drop)   80         145               54   (-63%)
+//   drawbridge impact (0.5 drop)    8         101               54   (-47%)
+//   pure pendulum (60-tick swing)  80        3551              234   (-93%)
+//   pure pendulum (60-tick swing)   8         453              234   (-48%)
+//   Settle ticks UNCHANGED (bridge 9, impact 18); settled poses class-
+//   identical (theta -782/-909 milli-rad pre AND post); anchor error 0
+//   throughout. The hinge-with-contact squeeze is the merge's target regime
+//   and it pays 47-65%; the PURE-hinge scenes pay too (the block converges
+//   the coincidence system ~15x faster than the sequential five-row visit -
+//   the pendulum's 3551 -> 234 is the largest single economics shift the
+//   merge produced). Demo witness diff (full battery, pre vs post): FOUR
+//   lines move - hinge_swing e_loss 22482 -> 21716 milli-J (-3.4%, period
+//   2266 and anchor_err 0 IDENTICAL), hinge_limits at_bound 6 -> 8 + e_loss
+//   8243 -> 7852 (-4.7%, max_theta 700 EXACT both), motor_hold (the
+//   documented pin flip, PART 6), + the new hinge_contact line. EVERY OTHER
+//   witness is BIT-IDENTICAL (the contact/box/capsule/kinematic/island/
+//   persistence/CCD classes never enter the hinge path).
+//
+// PART 3 - MOTOR/LIMIT COMPOSITION UNDER THE BLOCK (the task's verification
+//   items, measured):
+//   - ANCHOR PRESERVATION: the motor template's compensating linear terms
+//     hold delta_v_anchor = 0 EXACTLY against ANY pre-state (the identity is
+//     algebraic in the template, not tuned to the old lane), so a block-
+//     converged coincidence state is invariant under the motor - the motor
+//     never re-violates what the block solved, and the block never fights
+//     the motor. MEASURED: motor_spin converges at the SAME tick (conv=15
+//     pre AND post) with final_wz=-2999 bit-identical; motor_hold's angular
+//     velocity still ends BIT-EXACT zero (the angular/motor rows keep their
+//     sequential exact landing).
+//   - LIMITS: the inelastic limit kill operates on the hinge rate about the
+//     axis through the same template - orthogonal to the point-to-point rows
+//     by construction (it reads/writes ANGULAR velocity only). MEASURED: the
+//     limit containment witness holds element-wise (max_theta 700 EXACT at
+//     the bound, both legs), the fixed suite's per-step containment passes
+//     unmodified.
+//   - THE ANGULAR-ROW ALTERNATION (honest residual): the angular rows are NOT
+//     anchor-preserving (a pure torque impulse changes anchor velocities by
+//     domega x r), so they perturb the block's coincidence solution at the
+//     velocity level and the next sweep re-converges them - the same
+//     alternation the sequential lane had WITHIN one visit (p2p then angular),
+//     now across phases within one pass, with the re-convergence COUPLED to
+//     the contacts instead of sequential. Measured cost: settled scenes
+//     early-exit at 1-2 passes/tick; transients run ~3 passes/tick. Bounded,
+//     convergent, and strictly better-coupled than the pre-split form.
+//
+// PART 4 - THE ANGULAR-ROW ASSESSMENT (the optional stretch: ASSESSED,
+//   DEFERRED - the decision and its evidence):
+//   CAN they join? Only via a REAL K-assembly extension, not a routing
+//   change: the angular rows' gradient is angular-velocity-only (no linear
+//   component), so the current K term (im*dd + (r x d)_j . I^-1 (r x d)_k)
+//   contributes NOTHING for them (d = 0). Joining would need: a new row
+//   field (a tangent direction; RbBlockRow grows 96 -> 120 bytes), angular-
+//   angular coupling terms over shared endpoints (dot(tdir_j, I^-1 tdir_k)),
+//   an angular rhs branch (c_dot from domega . tdir), a pure-torque
+//   application branch, and the row-level skip in phase 4.
+//   SHOULD they join? NO this round, on three measured/structural grounds:
+//   (a) the merge would NOT complete the hinge's exit from phase 4 - the
+//       motor/limit rows stay on the template lane regardless (the
+//       anchor-preserving delivery + pivot-axis effective masses + the
+//       +/-force*dt clamp are genuinely outside the linear assembly's model;
+//       the R133 note's objection stands and sharpens here), so the prize is
+//       2 of the hinge's 5+ rows;
+//   (b) the headroom is small: the p2p merge already captured the
+//       coincidence-vs-contact tension (PART 2's 47-93% wins) and the
+//       residual angular alternation costs <= ~2 extra passes/tick in every
+//       measured scene (PART 3);
+//   (c) the pin-flip cost is real and ONE-DIRECTIONAL: a regularized angular
+//       landing kills the BIT-EXACT wz class (motor_spin's final_wz=-2999,
+//       the free-spin test's exact-axis assertion, the out-of-plane ~0 pin)
+//       exactly as the linear residual did in PART 6 - more witnesses moved
+//       for unproven benefit. The deferral stands with the K-extension
+//       requirement spelled out above as the follow-up's entry ticket.
+//
+// PART 5 - THE FROZEN SPHERE MANDATE (honored structurally):
+//   kinds 0/1/2 CONTACT solver code UNTOUCHED (phase 1 frozen path). Sphere-
+//   BODIED hinges AND distance joints keep FULL phase-4 routing (rb_joint_route
+//   refuses any sphere side - the same gate shape as R133), so sphere-world
+//   semantics stay bit-identical across the split. The single predicate gates
+//   BOTH lanes (PART 1) - no double-solve, no dropped row.
+//
+// PART 6 - PIN ACCOUNTING (the documented-flip procedure, counted precisely):
+//   ONE existing pin flipped, in ONE fixed test + its demo mirror:
+//   "hinge motor holds position against gravity" asserted the terminal
+//   lin_vel EXACTLY 0.0 - the SEQUENTIAL point-to-point lane's landing
+//   arithmetic (lambda = -c_dot/k against the true effective mass lands the
+//   coincidence bit-exactly for the scene's numbers). The merged block lands
+//   the same rows Tikhonov-regularized (the B15 machinery, unchanged) with a
+//   BOUNDED residual instead: MEASURED 2.23e-5 m/s = the per-step gravity
+//   kick (1/3) times the relative regularization bias (eps/k ~ 6.7e-5) -
+//   the mechanism, not noise. The PHYSICAL hold property is unchanged and
+//   still pinned: angle drift < 0.002 rad over 600 ticks (measured 0 milli-
+//   rad) and ang_vel.z BIT-EXACT zero (the angular/motor rows keep their
+//   sequential landing). The assert becomes a 1e-4 band (~4.5x margin); the
+//   demo witness prints the residual in MICRO units (vmic=22 - the one
+//   witness outside the milli idiom, visibility over uniformity) and its
+//   grep contract follows. EVERYTHING ELSE holds: the other 130 pre-R134
+//   fixed tests pass UNMODIFIED (settled STATES held - the pendulum/limits/
+//   motors/free-spin/chain witnesses all stand at their pinned bounds; the
+//   convergence-economics shifts stayed inside every asserted band), and the
+//   prop suite's 37 pre-R134 tests pass unmodified. Additions: the bridge
+//   payoff fixed test (the iteration bounds DISCRIMINATE - teeth-1 fires
+//   them), the kinematic-corner gate fixed test (teeth-3 fires it), the
+//   seeded hinge-with-contact prop suite (3 seeds: determinism + anchor
+//   containment + contact non-vacuity + settling + boundedness), and the
+//   demo's hinge_contact witness (native + wasip1 byte-identical). Fixed
+//   suite 130 -> 132, property suite 37 -> 38.
+//
+// PART 7 - TEETH RECORD (mutate-fire-revert, all uncached):
+//   1. Hinge rows reverted to phase-4-only (route drops the BLOCK_LIN bit):
+//      FIRES - the bridge payoff witness fails (iters_settle 27 -> 77 > 40,
+//      the exact pre-merge value: the witness discriminates the merge).
+//   2. Split predicate broken (phase-4 p2p skip removed - DOUBLE-SOLVE):
+//      INFORMATIVE NON-FIRING (R129 precedent) - the full suite passes: the
+//      second solve is an extra GS visit on an already-converged residual
+//      (deadband-suppressed, stable, merely wasteful). Recorded not hidden.
+//   2b. Hinge PHASE4 bit dropped (angular/motor/limit rows DROPPED): FIRES
+//      three witnesses - free-spin, motor hold (drift 3.03 rad >> 0.002),
+//      motor spin (no convergence): the routing discipline's drop-face is
+//      pinned from the other side.
+//   3. Gather responsiveness gate removed: FIRES - the kinematic-corner
+//      witness fails (early-exit churn: 80 > 4 iterations/step, the full
+//      budget every step - PART 8's mechanism (b) made permanent).
+//   All restored green (full suite re-run, 132/132).
+//
+// PART 8 - DEFECT FOUND + FIXED (mechanism + repro, found during the merge's
+//   design review): a joint row with BOTH endpoints non-responsive (kinematic
+//   owner + kinematic/sleeping/world partner) has a ZERO-share K diagonal.
+//   Gathered ungated it either (a) fails the Cholesky pivot guard - fail-
+//   closed skips the body's WHOLE block, starving its healthy contact rows
+//   (the R133 distance-row path carried this hazard since launch; the new
+//   gate closes it for BOTH row classes symmetrically) - or (b) rides the
+//   Tikhonov eps as a huge no-op delta: the application is gated by the zero
+//   inverse lanes (no velocity moves), but the early-exit contract sees
+//   "applied" forever (MEASURED: full 80-iteration budget EVERY step on the
+//   kinematic-corner scene) and the observability accumulator lam[0..2] fills
+//   with garbage (MEASURED: the corner witness's lam==0 assert is the pin).
+//   Repro: kinematic box + world hinge through it + a dynamic box shoved by
+//   its face (the fixed suite's corner test). Phase 4's k > 0 gates do
+//   nothing on such rows either, so the gather-time drop loses NO constraint.
+//
+// PART 9 - WHAT THIS DOES NOT DO (honest scope):
+//   - It does NOT merge the hinge ANGULAR rows (PART 4's assessed deferral -
+//     the K-extension entry ticket is spelled out there).
+//   - It does NOT touch the frozen sphere paths (kinds 0/1/2 contacts AND
+//     sphere-bodied joints keep their routing - structural exclusion).
+//   - It does NOT remove the legacy rb_solve_box_contact dead code (R133's
+//     cleanup candidate, still open) or the dead rb_body_jointed/rb_contact_
+//     jointed helpers.
+//   - Load-aware distribution, joint warm-start carry, sleep/wake-cycle
+//     warmth, Euler gyroscopic terms, CCD sweep re-estimation, convex hulls,
+//     capsule pairings, motor disable API, purely-jointed-body sleep, the
+//     sphere-chain floor: all still open (the gap list's remaining items).
+// ============================================================================
+// ============================================================================
 // ARC B DEEPENING - STAGE B6: CCD (continuous collision detection) via
 // ADAPTIVE SUBSTEPPING.
 //
@@ -5560,7 +5823,10 @@ const RB_JOINT_VEL_EPS: f32 = 1.0e-5f32
 // within-step accumulated constraint impulses in the documented row order
 // (distance: row 0 radial; hinge: rows 0-2 point-to-point x/y/z, rows 3-4
 // angular t1/t2, row 5 the B13 motor); reset per substep, surviving the
-// step as the last substep's solved value (observability).
+// step as the last substep's solved value (observability). R134: for a
+// MERGED hinge the point-to-point slots 0-2 are written by the BLOCK sweep
+// (phase 2a) and slots 3-5 by phase 4 - the accumulator layout is unchanged,
+// only the writer of each slot moved with the routing.
 // B13 EXTENSION LANES (springs/limits/motors - all default-INERT, so every
 // legacy construction and every pre-B13 joint stays bit-identical; see the
 // B13 stage block): `spring_k`/`spring_d` (distance-joint softness, both
@@ -5982,7 +6248,11 @@ fn rb_spring_bias_pass(mut w: RigidWorld, dt: f32) {
 // bit-identical), or the B13 SOFT row when either spring lane is positive
 // (augmented-mass bias row; see the B13 block). Hinge: rows 0-2 point-to-
 // point along world axes x/y/z (impulse at the anchor, affecting both
-// bodies' linear AND angular velocity through the lever arms), rows 3-4
+// bodies' linear AND angular velocity through the lever arms) - R134 SPLIT:
+// these rows are SKIPPED here when the route predicate sends them to the
+// block system (every non-sphere hinge; the block gather solves them coupled
+// with the body's contacts), so phase 4 keeps only the rows below for merged
+// hinges; rows 3-4
 // angular about the tangent basis perpendicular to the axis (pure torque
 // impulses, equal and opposite => angular momentum conserved when both
 // sides are awake), row 5 the B13 motor (velocity-driven, accumulator
@@ -6080,10 +6350,23 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32) -> bool {
         return true
     }
     // --- Hinge rows 0..2: point-to-point along the fixed world axes ---
+    // R134 SPLIT: when the route predicate sends this hinge's point-to-point
+    // rows to the block system (the BLOCK_LIN bit - the SAME single source the
+    // block gather reads), phase 4 solves ONLY the angular/motor/limit rows:
+    // the coincidence rows ARE the block's now, and re-solving them here would
+    // double-solve. The motor template composes with block-solved coincidence
+    // EXACTLY (its compensating linear terms hold delta_v_anchor = 0 against
+    // ANY pre-state, so the motor never re-violates what the block converged);
+    // the angular rows may perturb anchor velocities at the velocity level (a
+    // pure torque impulse is not anchor-preserving) - the block's next sweep
+    // re-converges them coupled with the contacts, the same alternation the
+    // sequential lane had WITHIN one visit, now across phases within one pass.
+    // Sphere-bodied hinges keep the full five-row visit here (route = PHASE4).
+    let p2p_in_block = (rb_joint_route(w, ji) & RB_ROUTE_BLOCK_LIN) != 0u64
     let (t1, t2) = rb_tangent_basis(j.axis)
     let applied = false
     let ri = 0u64
-    while ri < 3u64 {
+    while (ri < 3u64) && !p2p_in_block {
         let dir = if ri == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { if ri == 1u64 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
         // Re-read live velocities (earlier rows moved them).
         let ba = w.bodies[j.a]

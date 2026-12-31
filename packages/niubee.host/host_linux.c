@@ -1243,6 +1243,34 @@ int nh3d_set_material_pbr_3d(int enabled) {
     return nh3d_set_material_pbr(&h, enabled);
 }
 
+/// Round-134: the KHR_materials_unlit flag setter (module state; DEFAULT OFF =
+/// byte-inert). Sibling entry (additive-only discipline - the R112 emission-
+/// setter precedent). CONSUMED BY BOTH main-pipeline fragment stages: fs_mesh
+/// bypasses the lighting term AND the shadow modulation when ON (out =
+/// albedo-factor x texel + emission - the sw3d lane's unlit semantics);
+/// fs_mesh_pbr returns base + emission directly. enabled: 0 = off, 1 = on
+/// (other values refused - the nh3d_set_material_pbr convention). NO
+/// invalidation clear (consumption, not contents). Returns 0 on success, 1 on
+/// refusal (unready host, out-of-domain enabled). Same g_ctx fill shape as the
+/// round-107 wrappers above (FIELD-NAME NOTE, the round-102 lesson: this linux
+/// context carries ow/oh, cast to u32 - the Windows context uses client_w/
+/// client_h instead); the sign-off contract lives in render3d_common.h's
+/// ROUND-134 section. ADDITIVE ONLY - no existing symbol changes.
+int nh3d_set_material_unlit_3d(int enabled) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_set_material_unlit(&h, enabled);
+}
+
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // Same g_ctx fill shape as the R96-R112 wrappers above (FIELD-NAME NOTE, the
 // round-102 lesson: this linux context carries ow/oh (int) - verified against

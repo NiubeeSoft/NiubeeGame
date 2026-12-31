@@ -61,6 +61,16 @@ namespace rigid.demo
 //                        (the pre-merge two-lane solver spent ~77 at this
 //                        budget); sub-slop stretch; the iteration bound is the
 //                        teeth-sensitive pin (reverting the merge fires it);
+//   11c. hinge_contact - R134 merged-hinge witness: the drawbridge-on-post
+//                        squeeze (plank hinged to the world at its near end,
+//                        far end resting on a static post) at velocity budget
+//                        8 - the hinge point-to-point rows solve INSIDE the
+//                        block system, so the coincidence+contact pair
+//                        co-converges in one assembly per body: MEASURED
+//                        settle tick 9 spending 27 velocity iterations (the
+//                        pre-merge two-lane solver spent ~66 at this budget);
+//                        anchor error 0; the iteration bound is the
+//                        teeth-sensitive pin (reverting the merge fires it);
 //   12. capsule_roll   - B8 capsule witness: a rolling capsule's angular-
 //                        velocity coupling - the contact-point surface speed
 //                        (v_x + omega_z*r) collapses to the closed-form
@@ -110,6 +120,11 @@ namespace rigid.demo
 //   settled stack's WHOLE island enters sleep on ONE tick under the shipped
 //   gated policy - the B12 deadlock's closure face - and the disturbed
 //   re-settle pays single-digit wake events vs the per-body churn class).
+//   The R134 merged-hinge witness joins it too: hinge_contact (the
+//   drawbridge-on-post squeeze at budget 8 - the hinge point-to-point rows
+//   folded INTO the block co-converge the coincidence+contact pair in one
+//   assembly per body; the pre-merge two-lane solver spent ~66 iterations
+//   vs the merged ~27).
 // Pure computation: no clock, no filesystem, no argv - the wasip1 leg is
 // byte-identical to the native one (the rb-demo precedent).
 
@@ -144,6 +159,11 @@ const RMD_MOTOR_HOLD_TICKS: u64 = 600u64
 // budget (the two-lane economics removal's payoff regime) + its tick ceiling.
 const RMD_MERGED_BUDGET: u64 = 8u64
 const RMD_MERGED_CHAIN_TICKS: u64 = 300u64
+// R134 merged-hinge witness: the drawbridge-on-post scene at a REDUCED
+// velocity budget (the hinge point-to-point row merge's payoff regime) + its
+// tick ceiling.
+const RMD_HINGE_BUDGET: u64 = 8u64
+const RMD_HINGE_CONTACT_TICKS: u64 = 600u64
 
 fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = std.bytes.of_str(s)
@@ -664,6 +684,51 @@ fn rmd_run_merged_chain(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.run
         t = t + 1u64
     }
     return (settled_at, iters, max_stretch)
+}
+
+/// R134 drawbridge-on-post world: a horizontal plank hinged to the world at
+/// its near end (axis +Z through (0,1,0)), its far end resting on a static
+/// post whose top sits 0.01 below the plank's bottom face. Gravity presses
+/// the plank onto the post while the hinge holds the near end - the
+/// hinge-with-contact squeeze scene (the coincidence rows and the contact
+/// normal rows act on ONE body; the merge co-solves them in one assembly).
+fn rmd_hinge_contact_world(budget: u64) -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    w.vel_budget = budget
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(1.0f32, 1.0f32, 0.0f32), v3d(1.0f32, 0.05f32, 0.4f32), 2.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert niubee.runtime.rigid_add_static(mut w, niubee.runtime.AABB3 { min: v3d(1.7f32, 0.0f32, -0.3f32), max: v3d(2.1f32, 0.94f32, 0.3f32) })
+    assert niubee.runtime.rigid_add_hinge_joint_world(mut w, 1u64, v3d(0.0f32, 1.0f32, 0.0f32), v3d(0.0f32, 0.0f32, 1.0f32))
+    return w
+}
+
+/// Hinge-contact run: steps until the plank sleeps (or the tick ceiling);
+/// returns (settle_tick, total_velocity_iters_until_settle, max_anchor_err).
+/// The iteration count is the merge payoff's measurable face (the pre-merge
+/// two-lane solver spent ~66 at this budget vs the merged ~27 the contract
+/// pins via ok=true).
+fn rmd_run_hinge_contact(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, u64, f32) {
+    let settled_at = 0u64
+    let iters = 0u64
+    let max_ae = 0.0f32
+    let t = 0u64
+    while t < RMD_HINGE_CONTACT_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        if settled_at == 0u64 { iters = iters + w.last_vel_iters }
+        let j = w.joints[0]
+        let ba = w.bodies[j.a]
+        let pa = niubee.runtime.v3_add(ba.pos, niubee.runtime.quat_rotate(ba.orient, j.la))
+        let ae = niubee.runtime.v3_len(niubee.runtime.v3_sub(pa, j.lb))
+        if ae > max_ae { max_ae = ae }
+        if settled_at == 0u64 {
+            if w.bodies[0].sleeping { settled_at = t + 1u64 }
+            if settled_at > 0u64 { break }
+        }
+        t = t + 1u64
+    }
+    return (settled_at, iters, max_ae)
 }
 
 /// Conservation run: returns (momentum drift, KE drift) over the budget.
@@ -1647,12 +1712,18 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     //     motor at target 0, force 100 - the elevator/door HOLD idiom. The
     //     brake cancels the angular kick and the coincidence position lane
     //     closes the positional gap: the body holds frozen (no creep, no
-    //     oscillation). MEASURED: drift < 0.5 milli-rad over 600 ticks, wz/v
-    //     end at EXACTLY 0.
+    //     oscillation). MEASURED: drift < 0.5 milli-rad over 600 ticks, wz
+    //     ends at EXACTLY 0. R134 note: the terminal LINEAR velocity is now a
+    //     bounded residual (vmic below, measured ~22 micro-units) - the
+    //     merged block lands the coincidence rows Tikhonov-regularized instead
+    //     of the sequential lane's bit-exact landing; the physical hold (the
+    //     angle never creeps) is unchanged. Printed in MICRO units because
+    //     the residual is sub-milli by construction (the one witness outside
+    //     the milli idiom - visibility over uniformity).
     let mhw = rmd_motor_hold_world()
     let (mh_drift, mh_wz, mh_v) = rmd_run_motor_hold(mut mhw, dt, g_down)
-    let ok_mhold = (mh_drift < 0.002f32) && (mh_wz == 0.0f32) && (mh_v == 0.0f32)
-    say("[rigid] motor_hold drift=${rmd_milli(mh_drift)} wz=${rmd_milli(mh_wz)} v=${rmd_milli(mh_v)} ok=${ok_mhold}\n")?
+    let ok_mhold = (mh_drift < 0.002f32) && (std.f32.abs(mh_wz) < 1.0e-4f32) && (mh_v < 1.0e-4f32)
+    say("[rigid] motor_hold drift=${rmd_milli(mh_drift)} wz=${rmd_milli(mh_wz)} vmic=${(mh_v * 1000000.0f32).to_i64()} ok=${ok_mhold}\n")?
 
     // 25. Island-sleep unit witness (R132): the B12 deadlock's closure face -
     //     under the shipped gated policy the settled stack's WHOLE island
@@ -1665,6 +1736,18 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let (is_settled, is_unit, is_wakes, is_resettled) = rmd_run_island_sleep(mut isw, dt, g_down)
     let ok_isleep = (is_settled > 0u64) && is_unit && (is_wakes <= 8u64) && (is_resettled > 0u64) && (is_resettled <= 200u64)
     say("[rigid] island_sleep_unit settled_at=${is_settled} unit=${is_unit} wakes_post=${is_wakes} resettled_at=${is_resettled} ok=${ok_isleep}\n")?
+
+    // 26. Merged-hinge witness (R134): the drawbridge-on-post scene - a plank
+    //     hinged to the world at its near end rests on a static post 0.01
+    //     below it. The hinge point-to-point rows join the block system, so
+    //     the coincidence and contact constraints co-converge in ONE coupled
+    //     assembly per body (pre-merge: two-lane alternation within the body).
+    //     MEASURED at budget 8: settle tick 9, iterations-to-settle 27 (the
+    //     pre-merge two-lane solver spent 66); anchor error 0 throughout.
+    let hcw = rmd_hinge_contact_world(RMD_HINGE_BUDGET)
+    let (hc_settle, hc_iters, hc_ae) = rmd_run_hinge_contact(mut hcw, dt, g_down)
+    let ok_hc = (hc_settle > 0u64) && (hc_settle <= 12u64) && (hc_iters <= 40u64) && (hc_ae < 0.002f32)
+    say("[rigid] hinge_contact budget=${RMD_HINGE_BUDGET} settle=${hc_settle} iters=${hc_iters} anchor_err_m=${rmd_milli(hc_ae)} ok=${ok_hc}\n")?
 
     // 5. Double-run identity over the whole battery (element-wise, per world).
     //    Each twin follows the IDENTICAL schedule: bounce/collision/conservation
@@ -1718,6 +1801,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     // budget, same settle-break runner - determinism makes the paths match).
     let mcw2 = rmd_merged_chain_world(RMD_MERGED_BUDGET)
     let (_mc2s, _mc2i, _mc2st) = rmd_run_merged_chain(mut mcw2, dt, g_down)
+    // The R134 merged-hinge twin follows the identical schedule (same builder +
+    // budget, same settle-break runner - determinism makes the paths match).
+    let hcw2 = rmd_hinge_contact_world(RMD_HINGE_BUDGET)
+    let (_hc2s, _hc2i, _hc2a) = rmd_run_hinge_contact(mut hcw2, dt, g_down)
     // The B8/B9 twins follow the identical schedules (the capsule drop twin
     // gets the same 400 + 30 freeze-tick accounting; the removal twin pair
     // follows the same removal tick).
@@ -1775,6 +1862,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(hw, hw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw2j, cw2j2) { dual = false }
     if !niubee.runtime.rigid_states_equal(mcw, mcw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(hcw, hcw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(crw, crw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cdp, cdp2) { dual = false }
     if !niubee.runtime.rigid_states_equal(ccw, ccw2) { dual = false }

@@ -1468,6 +1468,134 @@ int nh3d_set_material_emission(const Nh3dHost *h, float er, float eg, float eb);
 /// success, 1 on refusal. Single-threaded-main assumption matches the lane.
 int nh3d_set_material_pbr(const Nh3dHost *h, int enabled);
 
+// ---- Round-134: GPU-lane material honoring (the import arc's crossover) -----
+// THE UMBRELLA GAP'S OTHER HALF CLOSED: the sw3d CPU lane became
+// material-aware in R133 (albedo x texture + additive emission + unlit
+// bypass + PBR metallic/roughness in the opt-in entry), but the GPU mesh
+// lane STILL rendered materials as flat/absent - imported glTF factors never
+// reached the GPU render, and the R107/R112 module-state setter family was
+// consumed by the PBR variant ONLY (which reads albedo from MatU INSTEAD of
+// the atlas - deviation W3 - so even PBR-on did not carry the texture path).
+// This round makes the DEFAULT Lambert stage material-aware and bridges the
+// import records to it.
+//
+// COLOR-PATH TRACE (the P0 investigation record - how the mesh lane got its
+// color BEFORE this round): Blood-side mesh records (interleaved pos/nrm/uv,
+// 32B stride - runtime/mesh3d.blood builders via mesh_flatten) -> host
+// wrappers (nh_draw_mesh_3d / nh3d_draw_mesh_list_3d per-host g_ctx fill) ->
+// nh3d_draw_mesh_slot (render3d_common.c) -> g_3d_vbuf/g_3d_ibuf queue writes
+// + the 144B VP uniform (m @0, lvp @64, light @128, ambient @140 - written
+// EVERY draw) -> fs_mesh: color = textureSample(atlas, uv).rgb *
+// (ambient + (1-ambient)*lam) * shadow. NO per-draw material uniform existed
+// in the default lane - color came SOLELY from the atlas texture (binding 1);
+// the only material surface was the R107/R112 module-state knob family
+// (nh3d_set_material / _emission / _pbr), invisible unless the PBR opt-in
+// knob was ON. The import->GPU bridge therefore had TWO missing halves: the
+// consumption side (this round) and the setter plumbing (below).
+//
+// INTEGRATION-SHAPE DECISION (probed, three shapes priced):
+//   (1) CHOSEN - extend the R107/R112 module-state setter family: a new
+//       sibling unlit setter (the R112 additive-only precedent) + MatU bound
+//       at binding 6 of the main layout + fs_mesh consuming it + the MatU
+//       upload made UNCONDITIONAL (the BiasU per-draw pattern). Rationale:
+//       the R107 documented decision ("a GLOBAL MATERIAL STATE KNOB family
+//       ... NOT a per-draw mesh-list-descriptor extension"; "per-draw
+//       materials remain a clean additive follow-up if a multi-material scene
+//       ever needs them") already chose this shape for the PBR variant; the
+//       default lane joining it keeps ONE material vocabulary across both
+//       stages; zero draw-signature changes (no per-host replication of the
+//       draw path, no descriptor restructure); the USER/MRT lanes inherit the
+//       entry automatically through their SHARED main layout (their pipelines
+//       wrap g_3d_main_blay; an unused-by-shader layout entry is legal
+//       WebGPU - probed on real Metal).
+//   (2) REJECTED - per-draw material via draw-descriptor extension: the
+//       R107 decision explicitly deferred it; it would restructure every call
+//       site + replicate signatures across three hosts for a state that is
+//       naturally per-scene today. Multi-material scenes draw per-mesh with
+//       the setters between draws (the demo's shape).
+//   (3) REJECTED - vertex-color baking (CPU-side factor multiply): defeats
+//       the purpose (unlit needs a FRAGMENT-stage lighting bypass; emission
+//       adds AFTER lighting) and would restructure the vertex format + every
+//       builder for zero architectural gain.
+//
+// MVP CONSUMPTION SCOPE (decided with evidence): albedo factor + unlit +
+// emission on the DEFAULT lane - exactly the sw3d-consumed set (the task's
+// proposal). Metallic/roughness STAY PBR-variant-only: the Lambert stage has
+// no GGX kernel to feed (adding one is a separate arc), and the PBR variant
+// already consumes them through the SAME MatU buffer (R107/R112) - the bridge
+// passes them through for PBR users at zero extra cost.
+//
+// FRAGMENT COMPOSITION (the sw3d fb_draw_mesh_3d_sw_mat semantics mirrored
+// GPU-side, fs_mesh): alb = vec3f(ar,ag,ab) * texel; emv = vec3f(er,eg,eb);
+//   unlit ON  -> out = alb + emv (early return BEFORE the shadow sample -
+//                lighting AND shadow both bypassed; DOCUMENTED DEVIATION from
+//                the CPU lane, which carries no shadow term at all; KHR
+//                intent = immunity from scene lighting effects);
+//   unlit OFF -> out = alb * (ambient + (1-ambient)*lam) * sh + emv (the
+//                standing composition + the additive emission term).
+// fs_mesh_pbr gains the matching unlit early return (base + emv directly -
+// the sw3d PBR material entry's semantics): ONE unlit vocabulary spans both
+// GPU fragment stages (the R133 shadow-slot principle).
+//
+// NEUTRALITY (two levels, both MEASURED):
+//   (a) DEFAULT-STATE DEGENERATION: white albedo (the NH3D_MAT_ALB_DEF_*
+//       defaults) / zero emission / unlit off reduces the new fs_mesh body to
+//       the old one VALUE-FOR-VALUE (vec3f(1,1,1)*tex == tex IEEE-exactly;
+//       c + vec3f(0,0,0) == c IEEE-exactly; the unlit branch never taken);
+//       the standalone real-Metal probe measured the OLD vs NEW fragment
+//       stages BYTE-IDENTICAL on the same scene (framediff=0 - no codegen
+//       drift from the module recompile; the R132 empirical-degeneration
+//       precedent), and the full host-depth-check baseline diff pins it
+//       suite-wide.
+//   (b) PBR-ON WITH UNLIT AT ITS DEFAULT OFF: byte-identical to the
+//       pre-change PBR output (the early return never taken - the standing Q
+//       section values are the witness).
+//
+// UNIFORM LAYOUT: MatU stays 64B (the former pad4 slot @60 renamed unlit -
+// NO size change in ANY bind-group creation site); binding 6 is NEW on the
+// main layout (biasu stays binding 5); the PBR variant's binding 5 is
+// UNCHANGED (same buffer object - nh3d_matub_ensure now serves BOTH stages
+// eagerly through nh3d_ensure, the BiasU critical-path precedent; a device
+// rejecting the 64B uniform fails core init closed - the same creation-error
+// class as the VP/BiasU buffers, no counter-gate needed: plain wgpuDevice-
+// CreateBuffer NULL-check, not a lazy variant window).
+//
+// CAP-BIT DECISION (round-101..109 precedent): NO new capability bit. The
+// change adds no new resource/usage SHAPE beyond one 64B uniform buffer on
+// the core-init critical path (the BiasU precedent verbatim).
+//
+// DEFERRED COMPOSITIONS (documented gaps, the W4 deferral pattern): the PCF
+// and cascade variants keep their own layouts WITHOUT MatU - while those
+// knobs are ON, material state is inert (the precedence chain USER > MRT >
+// PBR > cascade > PCF > binary means at most one stage runs; the import-arc
+// witnesses run the default lane). Composed material+PCF/cascade variants
+// are additive future work. The skinning lane (fs_skin) also does not consume
+// materials yet (separate pipeline outside the precedence chain).
+//
+// PRE-VERIFICATION (abort-trap discipline): the new kMesh3dWgsl + 7-entry
+// layout + subset-layout pipeline (the USER/MRT shape) were validated on
+// macOS arm64 / wgpu-native v29 via a standalone real-Metal probe BEFORE
+// wiring (module parse, pipeline creation, bind group, draws through the
+// real entries, the old-vs-new framediff=0 neutrality measurement, and the
+// per-knob exact-byte oracles - albedo x texture, emission addition, unlit
+// light-invariance + flat oracle + flag-consumed). The probe ALSO caught a
+// live validation class (a Depth32Float target used as a COLOR attachment in
+// the probe's own shadow-clear pass - fixed to the engine's depth-stencil-
+// only clear shape) and exercised the counter-gate guard (CB-fired window ->
+// never submit). Probe record: scripts/host-depth-check.sh header.
+/// Round-134: the KHR_materials_unlit flag setter (module state; DEFAULT OFF =
+/// byte-inert). SIBLING ENTRY (additive-only discipline - the R112 emission-
+/// setter precedent: no existing signature changes). CONSUMED BY BOTH
+/// main-pipeline fragment stages: fs_mesh bypasses the lighting term AND the
+/// shadow modulation when ON (out = albedo-factor x texel + emission);
+/// fs_mesh_pbr returns base + emission directly. `enabled`: 0 = off, 1 = on;
+/// any other value refused (the nh3d_set_material_pbr convention). FAIL-CLOSED:
+/// NULL host/device/queue or out-of-domain enabled -> rc 1 with NO state
+/// mutation and NO GPU work. NO invalidation clear (consumption, not contents).
+/// Prefer the hd_set_material_unlit wrapper. Returns 0 on success, 1 on
+/// refusal. Single-threaded-main assumption matches the lane.
+int nh3d_set_material_unlit(const Nh3dHost *h, int enabled);
+
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // The shader-authoring gap closed: a user-provided FRAGMENT WGSL source runs
 // through a dedicated pipeline variant of the host mesh lane, with FIXED

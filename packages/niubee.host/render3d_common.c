@@ -150,6 +150,23 @@ static int nh3d_mrt_ensure(const Nh3dHost *h);
 // 5-binding pipeline + bind group + lit-path draw all validate on real Metal;
 // the house abort trap makes pre-verification mandatory). Round-104 re-verified
 // the 6-binding variant (BiasU added) with the same standalone-probe discipline.
+// ROUND 134 (GPU-lane material honoring): fs_mesh now consumes the MatU
+// material uniform at BINDING 6 (the shared g_3d_matub buffer - the R107/R112
+// module-state family made REAL for the default lane): albedo factor x atlas
+// texel, emission ADDED last (the mat_shade_pbr:199 convention), and the
+// KHR_materials_unlit flag bypassing the lighting term AND the shadow
+// modulation entirely (the sw3d lane's unlit semantics - out = albedo-term +
+// emission, nothing else; the GPU lane additionally skips the shadow factor,
+// documented deviation - the CPU lane carries no shadow term). NEUTRALITY
+// (measured, not argued): the DEFAULT material state (white albedo / zero
+// emission / unlit off) reduces the new body to the old one VALUE-FOR-VALUE
+// (1.0x is IEEE-exact; x+0.0 is IEEE-exact) AND the probe measured the two
+// fragment stages BYTE-IDENTICAL on real Metal (framediff=0 - no codegen
+// drift; probe record: scripts/host-depth-check.sh header). The 7-entry
+// layout joins the USER/MRT lanes' SHARED main layout automatically (their
+// pipelines wrap g_3d_main_blay; the extra entry is unused-by-shader legal
+// WebGPU - probed). See render3d_common.h's ROUND-134 section for the full
+// design record.
 static const char kMesh3dWgsl[] =
     "struct VsIn { @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) uv: vec2f };\n"
     "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f };\n"
@@ -159,12 +176,26 @@ static const char kMesh3dWgsl[] =
     // module state IS 0.002, so consumers that never call nh3d_shadow_set_bias
     // get byte-identical output). Binding 5 (fragment-only uniform).
     "struct BiasU { bias: f32 };\n"
+    // Round-134: the MatU material uniform (binding 6) - the SAME 64B buffer
+    // object the PBR variant binds (g_3d_matub); sixteen plain f32 fields
+    // (the FogP no-padding-trap pattern; the C-side upload order matches
+    // exactly). fs_mesh reads ar/ag/ab (the albedo factor), er/eg/eb (the
+    // emission triplet) and unlit (the KHR flag, stored as 0.0/1.0 in the
+    // former pad4 slot - NO size change anywhere); metallic/roughness/cam*
+    // are PBR-variant fields this stage ignores.
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, pad0: f32,\n"
+    "  metallic: f32, roughness: f32, pad1: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var samp: sampler;\n"
     "@group(0) @binding(3) var shadow_tex: texture_depth_2d;\n"
     "@group(0) @binding(4) var csamp: sampler_comparison;\n"
     "@group(0) @binding(5) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(6) var<uniform> matu: MatU;\n"
     "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
     "    var o: VsOut;\n"
     "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
@@ -174,12 +205,28 @@ static const char kMesh3dWgsl[] =
     "    return o;\n"
     "}\n"
     "@fragment fn fs_mesh(i: VsOut) -> @location(0) vec4f {\n"
-    "    let albedo = textureSample(tex, samp, i.uv);\n"
+    // Round-134 material composition (the sw3d lane's fb_draw_mesh_3d_sw_mat
+    // semantics mirrored GPU-side): albedo factor x atlas texel; emission
+    // ADDED LAST (never multiplied); unlit bypasses the lighting term AND
+    // the shadow modulation (early return BEFORE the shadow sample - the
+    // CPU lane's unlit result is albedo-term + emission with nothing else,
+    // and KHR_materials_unlit means immunity from scene lighting effects).
+    // DEFAULT-STATE DEGENERATION (the neutrality mechanism): white albedo /
+    // zero emission / unlit off reduces the body to the pre-round-134
+    // computation VALUE-FOR-VALUE (vec3f(1,1,1)*tex == tex IEEE-exactly;
+    // c + vec3f(0,0,0) == c IEEE-exactly) - and the standalone probe measured
+    // the two stages BYTE-IDENTICAL on real Metal (framediff=0).
+    "    let texc = textureSample(tex, samp, i.uv);\n"
+    "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * texc.rgb;\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    "    if (matu.unlit > 0.5) {\n"
+    "        return vec4f(alb + emv, 1.0);\n"
+    "    }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
     "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
-    "    let c = albedo.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
+    "    let c = alb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
     "    return vec4f(c, 1.0);\n"
     "}\n";
 
@@ -429,6 +476,15 @@ static float g_3d_mat_r = NH3D_MAT_ROUGHNESS_DEF;              // roughness (sha
 // kernel adds the raw f32 fields verbatim - no clamp exists to mirror); the
 // setter refuses non-finite values first (the nh3d_set_material convention).
 static float g_3d_mat_em[3] = { 0.0f, 0.0f, 0.0f };
+// Round-134: the KHR_materials_unlit flag state. DEFAULT OFF (0) - byte-inert
+// until a consumer calls nh3d_set_material_unlit (the neutrality mechanism:
+// the default-state degeneration is MEASURED byte-identical, not argued).
+// Consumed by BOTH main-pipeline fragment stages now: fs_mesh (the default
+// Lambert stage, binding 6) bypasses the lighting term AND the shadow
+// modulation when ON; fs_mesh_pbr (the opt-in PBR variant) returns base +
+// emission directly (the sw3d lane's fb_draw_mesh_3d_sw_pbr_mat unlit
+// semantics mirrored). Stored as int; uploaded to MatU.unlit as 0.0/1.0 f32.
+static int g_3d_mat_unlit = 0;
 // Main-pipeline PBR variant (lazy; the DEFAULT pipeline g_3d_pipe is untouched
 // and its shader module is never recompiled - the round-103 variant-isolation
 // precedent):
@@ -501,6 +557,28 @@ static int nh3d_biasub_ensure(const Nh3dHost *h) {
     bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g_3d_biasub = wgpuDeviceCreateBuffer(h->device, &bd);
     return (g_3d_biasub != NULL) ? 1 : 0;
+}
+
+/// Round-134: the SHARED MatU material uniform buffer (64B: sixteen plain f32
+/// fields - the FogP no-padding-trap pattern; the C-side upload order matches
+/// exactly). Idempotent create-or-reuse, mirroring nh3d_biasub_ensure's shape
+/// EXACTLY (a plain creation-error class: NULL fails closed; NO counter-gate -
+/// the R117 counter-gate discipline covers LAZY VARIANT creation windows where
+/// v29 may return NON-NULL handles on failure, not core-init buffer creation -
+/// the round-104 BiasU precedent this mirrors). ROUND-134 LIFECYCLE CHANGE:
+/// the buffer is now created EAGERLY by nh3d_ensure (the DEFAULT pipeline's
+/// bind group references it at binding 6 - a bind-group entry cannot be
+/// optional), and nh3d_pbr_ensure reuses it through this helper instead of
+/// creating its own copy. One buffer object serves BOTH the default Lambert
+/// stage and the PBR variant (the same module-state family, one source of
+/// truth - the R107 setter semantics).
+static int nh3d_matub_ensure(const Nh3dHost *h) {
+    if (g_3d_matub != NULL) return 1;
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = 64;
+    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    g_3d_matub = wgpuDeviceCreateBuffer(h->device, &bd);
+    return (g_3d_matub != NULL) ? 1 : 0;
 }
 
 // Full-screen quad for the depth-sampling pass: clip-space corner + texel-
@@ -577,7 +655,10 @@ static int nh3d_ensure(const Nh3dHost *h) {
     // shadow texture + its Less comparison sampler consumed by fs_mesh.
     // Round-104 adds a sixth entry: the shared BiasU uniform (binding 5) whose
     // bias field replaces the baked 0.002 comparison literal in fs_mesh.
-    WGPUBindGroupLayoutEntry be[6];
+    // Round-134 adds a seventh entry: the shared MatU material uniform
+    // (binding 6) consumed by fs_mesh's material composition (the default
+    // lane honors the R107/R112 module-state family now).
+    WGPUBindGroupLayoutEntry be[7];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
@@ -590,8 +671,10 @@ static int nh3d_ensure(const Nh3dHost *h) {
         .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
     be[5] = (WGPUBindGroupLayoutEntry){ .binding = 5, .visibility = WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[6] = (WGPUBindGroupLayoutEntry){ .binding = 6, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 6;
+    bld.entries = be; bld.entryCount = 7;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     // Post-round-104: store the layout for the resize path's bind-group
     // rebuild (g_3d_bg captures g_3d_shview at binding 3).
@@ -660,7 +743,11 @@ static int nh3d_ensure(const Nh3dHost *h) {
     // references it (a creation failure fails core init closed here - the same
     // creation-error class as any other resource above).
     if (!nh3d_biasub_ensure(h)) return 0;
-    WGPUBindGroupEntry ge[6];
+    // Round-134: the MatU uniform buffer joins the core-init critical path for
+    // the SAME reason (the main bind group references it at binding 6; a
+    // creation failure fails core init closed - the BiasU precedent verbatim).
+    if (!nh3d_matub_ensure(h)) return 0;
+    WGPUBindGroupEntry ge[7];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
@@ -669,8 +756,11 @@ static int nh3d_ensure(const Nh3dHost *h) {
     // Round-104 binding 5: the shared BiasU uniform (fragment-only; fs_mesh
     // reads biasu.bias for the comparison reference).
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    // Round-134 binding 6: the shared MatU material uniform (fragment-only;
+    // fs_mesh reads ar/ag/ab + er/eg/eb + unlit for the material composition).
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_matub, .offset = 0, .size = 64 };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 6;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 7;
     g_3d_bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_bg == NULL) return 0;
     g_3d_ready = 1;
@@ -819,6 +909,12 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     WGPURenderPipeline pipe = g_3d_pipe;
     WGPUBindGroup bg = g_3d_bg;
     int mrt_draw = 0;   // MRT branch flag: the pass gains a second attachment
+    // Round-134: the camera position for the MatU upload - VALID ONLY on the
+    // PBR branch (nh3d_vp_cam fills it there, fail-closed as before); every
+    // other variant leaves it zero (the default Lambert stage ignores cam*).
+    // The MatU upload itself is UNCONDITIONAL below (the BiasU per-draw upload
+    // pattern) so the default lane's binding 6 always carries fresh state.
+    float mcam[3] = { 0.0f, 0.0f, 0.0f };
     if (g_3d_mrt_on) {
         // Arc C MRT deepening (TOP PRECEDENCE over USER/PBR/cascade/PCF - the
         // MRT variant replaces the fragment stage AND adds the auxiliary color
@@ -880,18 +976,14 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
         } else {
             bg = g_3d_pbgb;
         }
-        float cam[3];
-        if (!nh3d_vp_cam(view_proj, cam)) return 1;
-        // MatU upload order matches the WGSL struct EXACTLY (sixteen plain f32
-        // fields - the FogP no-padding-trap pattern): ar@0 ag@4 ab@8 pad@12,
-        // metallic@16 roughness@20 pad@24 pad@28, camx@32 camy@36 camz@40
-        // pad@44, er@48 eg@52 eb@56 pad@60 (64 bytes total - the R112 growth).
-        float mu[16];
-        mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = 0.0f;
-        mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = 0.0f;             mu[7] = 0.0f;
-        mu[8] = cam[0];          mu[9] = cam[1];          mu[10] = cam[2];           mu[11] = 0.0f;
-        mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = 0.0f;
-        wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
+        // Round-134: the camera extraction stays HERE (a rank-deficient /
+        // non-perspective vp fails THIS draw closed - the PBR variant's
+        // documented precondition) but writes the shared mcam local; the
+        // MatU UPLOAD moved to the unconditional site below (one upload per
+        // draw for every variant - the BiasU pattern). The PBR path receives
+        // BYTE-IDENTICAL uniform contents (same values, same order, same
+        // buffer) - only the code location changed.
+        if (!nh3d_vp_cam(view_proj, mcam)) return 1;
     } else if (g_3d_shl_casc_on[slot]) {
         // Round 109 cascade opt-in (PRECEDENCE over PCF - documented in
         // render3d_common.h): when the NAMED slot's cascade knob is ON, draw
@@ -967,6 +1059,26 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     bu[0] = g_3d_shl_bias[slot];
     bu[1] = 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
+    // Round-134: upload the CURRENT material state into the shared MatU
+    // buffer UNCONDITIONALLY (the BiasU per-draw upload pattern above) - the
+    // DEFAULT Lambert stage consumes ar/ag/ab + er/eg/eb + unlit at binding
+    // 6, the PBR variant additionally reads metallic/roughness/cam*. Upload
+    // order matches the WGSL struct EXACTLY (sixteen plain f32 fields - the
+    // FogP no-padding-trap pattern): ar@0 ag@4 ab@8 pad@12, metallic@16
+    // roughness@20 pad@24 pad@28, camx@32 camy@36 camz@40 pad@44, er@48
+    // eg@52 eb@56 unlit@60 (64 bytes total - the R112 layout; the R134 change
+    // RENAMED pad4 to unlit, NO size change). g_3d_matub is guaranteed
+    // non-NULL here because nh3d_ensure creates it on its critical path
+    // (nh3d_matub_ensure, fail-closed - the BiasU precedent). The DEFAULT
+    // module state (white albedo / zero emission / unlit off) makes this
+    // upload byte-inert for consumers that never call the material setters
+    // (the measured old-vs-new framediff=0 probe result).
+    float mu[16];
+    mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = 0.0f;
+    mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = 0.0f;             mu[7] = 0.0f;
+    mu[8] = mcam[0];          mu[9] = mcam[1];          mu[10] = mcam[2];         mu[11] = 0.0f;
+    mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
+    wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
     if (clear_first) {
         // fs_comp computes scene*(gi_amb+light_intensity) + light_rgb, so a
         // 3D-only flow must start from a BLACK light target (stale content
@@ -2218,21 +2330,25 @@ int nh3d_shadow_set_eye_dist_at(const Nh3dHost *h, float dist, int slot) {
 /// the global here would capture the OLD view - the stale-handle trap family
 /// this design exists to avoid; the first wiring had exactly that bug and the
 /// check script's post-resize draw witness caught it as a real-Metal
-/// "Texture has been destroyed" submit abort). Mirrors nh3d_ensure's ge[6]
-/// exactly.
+/// "Texture has been destroyed" submit abort). Mirrors nh3d_ensure's ge[7]
+/// exactly (round-134: binding 6 = the shared MatU uniform).
 static WGPUBindGroup nh3d_rebind_main(const Nh3dHost *h, WGPUTextureView nview) {
     if (!g_3d_ready || g_3d_main_blay == NULL) return NULL;
     if (g_3d_ubuf == NULL || h->atlas_view == NULL || h->sampler == NULL) return NULL;
-    if (nview == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL) return NULL;
-    WGPUBindGroupEntry ge[6];
+    if (nview == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL || g_3d_matub == NULL) return NULL;
+    WGPUBindGroupEntry ge[7];
     ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = nview };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    // Round-134 binding 6: the shared MatU material uniform (the resize path
+    // rebuilds this group through the SAME helper - slot 1's dedicated main
+    // group and every resize rebuild inherit the entry automatically).
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_matub, .offset = 0, .size = 64 };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = g_3d_main_blay; bgd.entries = ge; bgd.entryCount = 6;
+    bgd.layout = g_3d_main_blay; bgd.entries = ge; bgd.entryCount = 7;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
 }
 
@@ -3552,11 +3668,13 @@ static const char kMesh3dPbrWgsl[] =
     // 0..60, size 64 - the C-side upload order matches exactly): material
     // albedo/metallic/roughness + the extracted camera position (deviation W5)
     // + the R112 emission triplet (er/eg/eb - the mat_shade_pbr:199 parity term).
+    // Round-134: the former pad4 slot (@60) is now the KHR_materials_unlit
+    // flag (0.0/1.0 f32) - NO size change; fs_mesh_pbr consumes it below.
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, pad0: f32,\n"
     "  metallic: f32, roughness: f32, pad1: f32, pad2: f32,\n"
     "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
-    "  er: f32, eg: f32, eb: f32, pad4: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     // Bindings 1/2 (atlas/sampler) stay declared and bound for layout symmetry
@@ -3596,6 +3714,17 @@ static const char kMesh3dPbrWgsl[] =
     // negative/>1 values shade verbatim and the UNORM store clamps, the Q5
     // documented class); the C-side setter refuses non-finite values first.
     "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
+    // Round-134 (KHR_materials_unlit on the PBR variant): the flag returns
+    // base + emission DIRECTLY - no kernel, no ambient floor, no shadow
+    // modulation (the sw3d lane's fb_draw_mesh_3d_sw_pbr_mat unlit semantics
+    // mirrored: "albedo term plus emission, directly"). ONE unlit vocabulary
+    // spans both GPU fragment stages (the R133 shadow-slot principle). The
+    // DEFAULT state (unlit off) never reaches this branch - the standing Q/T
+    // parity baselines are untouched by construction; the early return sits
+    // BEFORE every guard so the degenerate table stays kernel-only.
+    "    if (matu.unlit > 0.5) {\n"
+    "        return vec4f(base + emv, 1.0);\n"
+    "    }\n"
     // View direction (deviation W5): per-pixel reconstruction from the extracted
     // camera position (MatU.cam*) minus the fragment's object-space position.
     // Light (deviation W6, sw3d precedent): the per-draw uniform serves BOTH
@@ -3771,15 +3900,16 @@ static int nh3d_pbr_ensure(const Nh3dHost *h) {
     // (fail closed on creation failure - same class as above; the round-103
     // cross-lane NULL-buffer trap cannot reach it).
     if (!nh3d_biasub_ensure(h)) return 0;
-    // MatU uniform buffer (64B: sixteen plain f32 fields - the FogP
-    // no-padding-trap pattern; the C-side upload order matches exactly; the
-    // R112 growth appended er/eg/eb/pad at offsets 48..60 - the binding-5
-    // entry size follows in BOTH bind-group creation sites below).
-    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
-    bd.size = 64;
-    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
-    g_3d_matub = wgpuDeviceCreateBuffer(h->device, &bd);
-    if (g_3d_matub == NULL) return 0;
+    // Round-134: the MatU uniform buffer comes from the SHARED helper now
+    // (nh3d_ensure creates it eagerly on its critical path; this call is the
+    // idempotent create-or-reuse - ONE buffer object serves the default
+    // Lambert stage AND the PBR variant, the single-source-of-truth shape the
+    // R107 setter family always implied). 64B: sixteen plain f32 fields - the
+    // FogP no-padding-trap pattern; the C-side upload order matches exactly;
+    // the R112 growth appended er/eg/eb/pad at offsets 48..60 (R134 renamed
+    // pad4 to unlit - NO size change; the binding-5 entry size follows in
+    // BOTH bind-group creation sites below).
+    if (!nh3d_matub_ensure(h)) return 0;
     // Bind group layout: bindings 0-4 mirror the main pipeline's entries
     // (same types/visibility - binding 0 keeps Vertex|Fragment because vs_mesh
     // AND fs_mesh_pbr both read the VP uniform), binding 5 adds the MatU
@@ -3943,6 +4073,27 @@ int nh3d_set_material_pbr(const Nh3dHost *h, int enabled) {
     if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
     if (enabled != 0 && enabled != 1) return 1;
     g_3d_mat_on = enabled;
+    return 0;
+}
+
+int nh3d_set_material_unlit(const Nh3dHost *h, int enabled) {
+    // Round-134: the KHR_materials_unlit flag setter (module state; DEFAULT
+    // OFF = byte-inert). SIBLING ENTRY (additive-only discipline - the R112
+    // emission-setter precedent: a NEW symbol rather than growing an existing
+    // signature; no call site or ABI changes). CONSUMPTION (both main-pipeline
+    // fragment stages): ON bypasses the lighting term AND the shadow
+    // modulation in fs_mesh (out = albedo-factor x texel + emission - the
+    // sw3d lane's fb_draw_mesh_3d_sw_mat unlit semantics, plus the GPU lane's
+    // documented shadow-bypass deviation), and returns base + emission
+    // directly in fs_mesh_pbr (the sw3d PBR material entry's unlit semantics).
+    // FAIL-CLOSED REFUSALS (documented rc form): NULL host/device/queue, or
+    // `enabled` outside {0, 1} (the nh3d_set_material_pbr convention) -> rc 1
+    // with NO state mutation and NO GPU work. NO invalidation clear
+    // (consumption, not contents - the R103/R104 rationale). Returns 0 on
+    // success, 1 on refusal. Single-threaded-main assumption matches the lane.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (enabled != 0 && enabled != 1) return 1;
+    g_3d_mat_unlit = enabled;
     return 0;
 }
 

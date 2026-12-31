@@ -199,6 +199,32 @@ namespace gltf.demo
 //   The material scene's BMP travels as a seventh hex line ([gd] hex7=...)
 //   for the cross-leg byte-identity contract.
 //
+// Rendering-fidelity witnesses (Arc A deepening part 10, GD9_* scene from
+// glb_fid_data.blood / gen-fid-glb.py): the sw3d lane's two fundamental
+// fidelity gaps closed - PERSPECTIVE-CORRECT interpolation (the affine warp
+// fix) and ALPHA BLENDING (src-over onto the framebuffer content):
+//   F-a fid-distort - the tilted stripe quad rendered in an ISOLATED pass
+//                      under a hand-crafted DYADIC vp (no tan/sqrt: the
+//                      generator's numpy-f32 oracle mirror is BIT-EXACT).
+//                      Two pinned pixels are where the AFFINE tree (pre-
+//                      part-10) and the PERSPECTIVE-CORRECT tree land on
+//                      DIFFERENT stripe texels (certified margins); the
+//                      rendered byte must equal the perspective oracle and
+//                      the affine-would tuple travels on the contract line
+//                      for the check script's shell-side inequality
+//                      re-derivation (dropping the w-correction fires this).
+//   F-b fid-alpha   - the translucent gray quad (baseColorFactor alpha 0.5,
+//                      unlit) blends src-over onto the clear color to the
+//                      generator oracle ((71,72,76) over (16,18,26)); the
+//                      OPAQUE TWIN (identical factors, alpha 1.0) renders
+//                      (127,127,127) - the pair proves albedo_a is CONSUMED
+//                      (an alpha-ignoring lane renders them identically).
+//                      The oracle is INTERPOLATION-INDEPENDENT (unlit kk = 1
+//                      exact, no texture -> no uv consumption).
+//   F-c fid-det     - double render byte-identical (BMP hex8 contract).
+//   The fidelity scene's BMP travels as an eighth hex line ([gd] hex8=...)
+//   for the cross-leg byte-identity contract.
+//
 // Dual-leg contract (skin-demo precedent): BMP byte GENERATION is pure
 // computation shared by both legs; DISK WRITING is native-only (the wasip1
 // libc lacks openat/unlinkat); the wasip1 leg transports its bytes as hex
@@ -549,13 +575,22 @@ fn gd_draw_pass(mut fb: niubee.runtime.Framebuffer, mut depth: Vec<f32>, vp: niu
     return tri
 }
 
+/// Read one pixel's RGB triple from a framebuffer at literal pixel coords
+/// (the part-10 pixel-space pin vocabulary: the distortion oracle pins
+/// PIXELS, not world points - the isolated pass has no projection witness).
+fn gd_pixel_at(fb: niubee.runtime.Framebuffer, x: u64, y: u64) -> (u8, u8, u8) {
+    if x >= fb.w || y >= fb.h { return (0u8, 0u8, 0u8) }
+    let i = (y * fb.w + x) * 4u64
+    return (fb.px[i], fb.px[i + 1u64], fb.px[i + 2u64])
+}
+
 /// The shared contract core (both legs): import the embedded GLB, verify the
 /// import shape, extract render-ready meshes, render, run every pixel
 /// witness, and print the greppable contract lines. Pure runtime kernels +
 /// Stdio only - no clock, no filesystem, no host services. Returns (good,
 /// scene BMP, textured-scene BMP, skinned-scene BMP, morphed-scene BMP,
-/// KHR-scene BMP, cubic-scene BMP, material-lane BMP).
-fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// KHR-scene BMP, cubic-scene BMP, material-lane BMP, fidelity-scene BMP).
+fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     // ---- import ----
     let imp = niubee.runtime.gltf_import(GD_SCENE_GLB)
     let import_ok = imp.ok && imp.err == niubee.runtime.GLTF_OK
@@ -1195,8 +1230,96 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec
     }
     say("[gd] mat-det=${mat8_det}\n")?
     say("[gd] bmp7-bytes=${bmp8.len()}\n")?
-    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det && morph_ok_shape && weights_ok && bind_m && tip1_m && motion_m && morph_det && khr_shape_ok && uvbake_ok && shift_ok && emis_ok && unlit_ok && khr_rot_shape_ok && rotuv_ok && rotpix_ok && cubic_shape_ok && mid6_ok && motion6_ok && lindiff6_ok && cubic_det && slot_shape_ok && slot_fields_ok && slot_dedup_ok && slot_reports_ok && slot_reject_ok && sparse_mono_ok && mat_shape_ok && matmap_ok && tex8_ok && factor8_ok && emis8_px_ok && emis8_store_ok && adds8_ok && unlit8_px_ok && flag8_ok && linv8_ok && ldiff8_ok && pbr8_ok && mat8_det
-    return (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6, bmp8)
+    // ---- PART 10 witnesses (F series, GD9_* scene from glb_fid_data.blood /
+    // gen-fid-glb.py): perspective-correct interpolation + alpha blending in
+    // the sw3d lane. F-a pins the distortion oracle at pixels where the
+    // affine tree would sample a DIFFERENT stripe texel (the check script
+    // re-derives the affine-vs-perspective inequality shell-side); F-b pins
+    // the src-over blend oracle + the opaque-twin contrast (albedo_a
+    // consumed); F-c is the double-render determinism (hex8 contract). ----
+    let imp9 = niubee.runtime.gltf_import(GD9_SCENE_GLB)
+    let fid_shape_ok = imp9.ok && imp9.nodes.len() == GD9_NODE_N && imp9.meshes.len() == GD9_MESHREC_N && imp9.mats.len() == GD9_MAT_N && imp9.texs.len() == GD9_TEX_N
+    // matmap: mesh record i carries material i (the generator's primitive
+    // order; the per-record material feed depends on it).
+    let fid_matmap_ok = false
+    if fid_shape_ok {
+        let okk = true
+        let mi = 0u64
+        while mi < imp9.meshes.len() {
+            if imp9.meshes[mi].material != mi.to_i64() { okk = false }
+            mi = mi + 1u64
+        }
+        fid_matmap_ok = okk
+    }
+    say("[gd] fid-import=${fid_shape_ok} nodes=${imp9.nodes.len()}/${GD9_NODE_N} meshes=${imp9.meshes.len()}/${GD9_MESHREC_N} mats=${imp9.mats.len()}/${GD9_MAT_N} texs=${imp9.texs.len()}/${GD9_TEX_N} matmap=${fid_matmap_ok}\n")?
+    let distort_ok = false
+    let alpha_ok = false
+    let fid_det = false
+    let bmp9 = Vec.new<u8>()
+    if fid_shape_ok && fid_matmap_ok {
+        let wm9 = niubee.runtime.gltf_world_meshes(imp9)
+        // F-a: the ISOLATED distortion pass (the X7 precedent): the tilted
+        // stripe quad under the hand-crafted DYADIC vp (clip w in {1, 2};
+        // NO tan/sqrt - the generator's oracle mirror is bit-exact). Ambient
+        // 1.0 + unlit keep the shade tree trivial; the oracle pins PURE
+        // texel selection (the perspective-correction mechanism itself).
+        let vp_fid = niubee.runtime.Mat4 { m: GD9_FID_VP_M }
+        let fbd = niubee.runtime.fb_new(GD9_FID_FB_W, GD9_FID_FB_H)
+        let ddf = Vec.filled<f32>(GD9_FID_FB_W * GD9_FID_FB_H, 1.0f32)
+        let gm0 = imp9.mats[0]
+        let mat0 = niubee.runtime.gltf_mat_to_sw3d(gm0)
+        let trid = 0u64
+        if gm0.base_tex >= 0i64 {
+            let t0 = imp9.texs[gm0.base_tex.to_u64()]
+            trid = niubee.runtime.fb_draw_mesh_3d_sw_mat(mut fbd, wm9[0], vp_fid, niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut ddf, t0.rgba.view_of(), t0.w, t0.h, mat0)
+        }
+        // Probe loop: every pinned pixel must carry the PERSPECTIVE oracle
+        // byte; the affine-would tuple prints for the shell-side inequality.
+        distort_ok = trid == 2u64
+        let pi = 0u64
+        while pi < GD9_DISTORT_N {
+            let qx = GD9_DISTORT_PX[pi * 2u64]
+            let qy = GD9_DISTORT_PX[pi * 2u64 + 1u64]
+            let got = gd_pixel_at(fbd, qx, qy)
+            let wr = GD9_DISTORT_PX_PC[pi * 3u64]
+            let wg = GD9_DISTORT_PX_PC[pi * 3u64 + 1u64]
+            let wb = GD9_DISTORT_PX_PC[pi * 3u64 + 2u64]
+            if got.0 != wr || got.1 != wg || got.2 != wb { distort_ok = false }
+            let ar = GD9_DISTORT_PX_AFF[pi * 3u64]
+            let ag = GD9_DISTORT_PX_AFF[pi * 3u64 + 1u64]
+            let ab = GD9_DISTORT_PX_AFF[pi * 3u64 + 2u64]
+            say("[gd] fid-distort-probe${pi}=(${got.0},${got.1},${got.2}) want=(${wr},${wg},${wb}) aff=(${ar},${ag},${ab})\n")?
+            pi = pi + 1u64
+        }
+        say("[gd] fid-distort=${distort_ok} tris=${trid}\n")?
+        // F-b: the alpha-blend pass through the SHARED material draw path
+        // (pbr_from = 99: every record takes the Lambert material entry;
+        // all three GD9 materials are unlit anyway). The translucent quad's
+        // center must blend to the oracle over the clear color; the opaque
+        // twin must render its own oracle; the pair MUST differ (albedo_a
+        // consumed - an alpha-ignoring lane renders them identically).
+        let fb9 = niubee.runtime.fb_new(GD_W, GD_H)
+        let d9 = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+        let tri9 = gd_mat_draw_pass(mut fb9, mut d9, vp, light, imp9, wm9, -1i64, -1i64, -1i64, 99i64)
+        let pal = gd_project(vp, niubee.runtime.v3(GD9_PROBE_ALPHA[0], GD9_PROBE_ALPHA[1], GD9_PROBE_ALPHA[2]), GD_W, GD_H)
+        let pop = gd_project(vp, niubee.runtime.v3(GD9_PROBE_OPAQUE[0], GD9_PROBE_OPAQUE[1], GD9_PROBE_OPAQUE[2]), GD_W, GD_H)
+        let ca = gd_pixel(fb9, pal.0.to_i64(), pal.1.to_i64())
+        let co = gd_pixel(fb9, pop.0.to_i64(), pop.1.to_i64())
+        alpha_ok = tri9 > 0u64 && pal.2 && pop.2 && ca.0 == GD9_ALPHA_PX[0] && ca.1 == GD9_ALPHA_PX[1] && ca.2 == GD9_ALPHA_PX[2] && co.0 == GD9_OPAQUE_PX[0] && co.1 == GD9_OPAQUE_PX[1] && co.2 == GD9_OPAQUE_PX[2] && ca.0 != co.0
+        say("[gd] fid-alpha=${alpha_ok} tris=${tri9} transp=(${ca.0},${ca.1},${ca.2}) want=(${GD9_ALPHA_PX[0]},${GD9_ALPHA_PX[1]},${GD9_ALPHA_PX[2]}) opaque=(${co.0},${co.1},${co.2}) want-opq=(${GD9_OPAQUE_PX[0]},${GD9_OPAQUE_PX[1]},${GD9_OPAQUE_PX[2]})\n")?
+        // F-c: determinism - re-rendering the alpha pass is byte-identical.
+        let fb9d = niubee.runtime.fb_new(GD_W, GD_H)
+        let d9d = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+        gd_mat_draw_pass(mut fb9d, mut d9d, vp, light, imp9, wm9, -1i64, -1i64, -1i64, 99i64)
+        let bmp9a = niubee.runtime.fb_to_bmp(fb9)
+        let bmp9b = niubee.runtime.fb_to_bmp(fb9d)
+        fid_det = gd_bytes_eq(bmp9a.view_of(), bmp9b.view_of())
+        bmp9 = bmp9a
+    }
+    say("[gd] fid-det=${fid_det}\n")?
+    say("[gd] bmp8-bytes=${bmp9.len()}\n")?
+    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det && morph_ok_shape && weights_ok && bind_m && tip1_m && motion_m && morph_det && khr_shape_ok && uvbake_ok && shift_ok && emis_ok && unlit_ok && khr_rot_shape_ok && rotuv_ok && rotpix_ok && cubic_shape_ok && mid6_ok && motion6_ok && lindiff6_ok && cubic_det && slot_shape_ok && slot_fields_ok && slot_dedup_ok && slot_reports_ok && slot_reject_ok && sparse_mono_ok && mat_shape_ok && matmap_ok && tex8_ok && factor8_ok && emis8_px_ok && emis8_store_ok && adds8_ok && unlit8_px_ok && flag8_ok && linv8_ok && ldiff8_ok && pbr8_ok && mat8_det && fid_shape_ok && fid_matmap_ok && distort_ok && alpha_ok && fid_det
+    return (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6, bmp8, bmp9)
 }
 
 /// Native leg entry: the shared pure pipeline, then the native-only disk
@@ -1204,7 +1327,7 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let out_dir = if args.len() > 0u64 { args[0] } else { "/tmp" }
-    let (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6, bmp8) = gd_core()?
+    let (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6, bmp8, bmp9) = gd_core()?
     gd_say_hex("hex", bmp.view_of())?
     gd_say_hex("hex2", bmp_t.view_of())?
     gd_say_hex("hex3", bmp_s.view_of())?
@@ -1212,6 +1335,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std
     gd_say_hex("hex5", bmp_k.view_of())?
     gd_say_hex("hex6", bmp_c6.view_of())?
     gd_say_hex("hex7", bmp8.view_of())?
+    gd_say_hex("hex8", bmp9.view_of())?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo.bmp"), bmp)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_tex.bmp"), bmp_t)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_skin.bmp"), bmp_s)?
@@ -1219,6 +1343,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_khr.bmp"), bmp_k)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_cubic.bmp"), bmp_c6)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_mat.bmp"), bmp8)?
+    std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_fid.bmp"), bmp9)?
     say("[gd] bmp=written\n")?
     say("[gd] bmp2=written\n")?
     say("[gd] bmp3=written\n")?
@@ -1226,6 +1351,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std
     say("[gd] bmp5=written\n")?
     say("[gd] bmp6=written\n")?
     say("[gd] bmp7=written\n")?
+    say("[gd] bmp8=written\n")?
     if !good {
         say("[gd] FAIL checks\n")?
         return 1u8
@@ -1241,7 +1367,7 @@ namespace gltf.demo.wasi
 /// fd_write + proc_exit). Prints the same contract lines and transports the
 /// bytes as the same hex line; "[gd] bmp=memory" marks the no-disk-write leg.
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6, bmp8) = gltf.demo.gd_core()?
+    let (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6, bmp8, bmp9) = gltf.demo.gd_core()?
     gltf.demo.gd_say_hex("hex", bmp.view_of())?
     gltf.demo.gd_say_hex("hex2", bmp_t.view_of())?
     gltf.demo.gd_say_hex("hex3", bmp_s.view_of())?
@@ -1249,6 +1375,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     gltf.demo.gd_say_hex("hex5", bmp_k.view_of())?
     gltf.demo.gd_say_hex("hex6", bmp_c6.view_of())?
     gltf.demo.gd_say_hex("hex7", bmp8.view_of())?
+    gltf.demo.gd_say_hex("hex8", bmp9.view_of())?
     gltf.demo.say("[gd] bmp=memory\n")?
     gltf.demo.say("[gd] bmp2=memory\n")?
     gltf.demo.say("[gd] bmp3=memory\n")?
@@ -1256,6 +1383,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     gltf.demo.say("[gd] bmp5=memory\n")?
     gltf.demo.say("[gd] bmp6=memory\n")?
     gltf.demo.say("[gd] bmp7=memory\n")?
+    gltf.demo.say("[gd] bmp8=memory\n")?
     if !good {
         gltf.demo.say("[gd] FAIL checks\n")?
         return 1u8

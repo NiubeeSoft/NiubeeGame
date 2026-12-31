@@ -33,6 +33,20 @@ namespace gltf.demo.gpu
 // CPU-leg-predicted (139,27,27) lands at (31,6,6)). The witness sets
 // nh_set_gi(1.0) so the readback carries the mesh-lane output UNSCALED and
 // the dominance margins compare 1:1 with the CPU leg's numbers.
+//
+// ROUND-134 MATERIAL WITNESSES (the import arc's GPU-lane crossover): after
+// the standing quadrant witness, the same imported quad re-renders through
+// the material-aware default fragment stage (fs_mesh binding 6 MatU) under
+// EXACT-ORACLE lighting (light (0,0,1) + ambient 0.5 -> k = 1.0 EXACT; no
+// shadow map -> sh = 1.0; every expected byte an integer product - see the
+// in-line design note): mat-degenerate (default-state raw-texel bytes),
+// mat-bridge (the IMPORTED material record crosses the setter family and
+// renders byte-identically - GD2's factors are white/zero/off), mat-albedo
+// (factor x texture, four exact quadrant probes), mat-emissive (addition
+// oracle + zero-inert override), mat-unlit (flat oracle + light-direction
+// invariance + flag-consumed control at k = 0.5), mat-det (twin-render byte
+// identity). The check script greps the [gdg] mat-* lines; the standing
+// [gdg] import/dims/upload/draw/quads lines stay BYTE-IDENTICAL (measured).
 
 const GDG_W: u64 = 448u64
 const GDG_H: u64 = 280u64
@@ -77,14 +91,16 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         provide { niubee.host.NiubeeRenderTex } {
             provide { niubee.host.NiubeeRenderLight } {
                 provide { niubee.host.NiubeeRender3d } {
-                    run()?
+                    provide { niubee.host.NiubeeDepth3d } {
+                        run()?
+                    }
                 }
             }
         }
     }
 }
 
-fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d } fails { std.sys.IoError } {
+fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
     // ---- import + decode (the pure pipeline, identical to the CPU leg) ----
     let imp = niubee.runtime.gltf_import(gltf.demo.GD2_SCENE_GLB)
     let ok_import = imp.ok && imp.nodes.len() == gltf.demo.GD2_NODE_N && imp.meshes.len() == gltf.demo.GD2_MESHREC_N && imp.texs.len() == gltf.demo.GD2_TEX_N
@@ -166,6 +182,329 @@ fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.Niubee
         gdg_say("[gdg] FAIL quads\n")?
         return 1u8
     }
+    // ---- Round-134 GPU-lane material witnesses (the import arc's crossover) ----
+    // The umbrella gap's other half: the GPU mesh lane's DEFAULT fragment stage
+    // now consumes the material state (fs_mesh binding 6 MatU: albedo factor x
+    // atlas texel + additive emission + unlit bypass), and the import records
+    // bridge to it through the setter family. EXACT-ORACLE DESIGN (the
+    // generator-free variant of gen-mat-glb.py's numpy discipline): the witness
+    // lighting makes every term EXACT - light (0,0,1) on the +Z-normal quad
+    // gives lam = 1.0 exact, ambient 0.5 gives k = 0.5 + (1-0.5)*1.0 = 1.0
+    // exact; no shadow map is rendered -> sh = 1.0; emission-zero overrides are
+    // IEEE-inert (x + 0.0 == x). Every expected byte below is an INTEGER result
+    // (factor x texel or texel + em*255 with integer products) - the UNORM
+    // store's round-to-nearest sees ideal values >= 0.5 away from any boundary
+    // (ulp exposure ~1e-4), so the oracles are EXACT bytes, not tolerance bands.
+    // Quadrant texels (the GD2 atlas): TL (200,40,40) TR (40,160,60)
+    // BL (40,80,200) BR (200,180,40); the four probes sit 64 texels inside each
+    // quadrant (uv 0.25/0.75 on the 256-wide atlas) - bilinear taps never mix
+    // quadrants, so the sampled texel IS the quadrant color exactly.
+    let npb_u = niubee.host.NiubeeHost.nh_pixel_bytes()
+    // The exact-design lights: L1 = (0,0,1) (lam = 1.0 on the +Z normal);
+    // L2 = (0.6,0.8,0) (unit; z = 0 EXACT -> lam = 0 under any normalization -
+    // the unlit invariance witness needs only L2 != L1, and the lit control's
+    // k = 0.5 oracle needs lam = 0 exact).
+    let lv1 = Vec.new<f32>()
+    lv1.push(0.0f32)
+    lv1.push(0.0f32)
+    lv1.push(1.0f32)
+    let lv2 = Vec.new<f32>()
+    lv2.push(0.6f32)
+    lv2.push(0.8f32)
+    lv2.push(0.0f32)
+    let ambx = 0.5f32
+    // M-g BRIDGE NEUTRALITY + DEGENERATE ORACLE: draw with the DEFAULT material
+    // state first (rb_a doubles as the raw-texel degenerate oracle: white
+    // albedo x texel x k=1 x sh=1 + 0 = texel EXACTLY), then bridge the
+    // IMPORTED material record (imp.mats[0] - GD2's white/zero/off factors)
+    // through the setter family and redraw: the two frames must be
+    // BYTE-IDENTICAL (the bridge plumbing proven end-to-end through the import
+    // records + the default-state degeneration witnessed live).
+    let rc_a = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    gdg_say("[gdg] mat-degenerate-draw=${rc_a}\n")?
+    if rc_a != 0i32 {
+        gdg_say("[gdg] FAIL mat-degenerate draw\n")?
+        return 1u8
+    }
+    let rb_a = gdm_readback(npb_u)
+    if rb_a.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-degenerate readback\n")?
+        return 1u8
+    }
+    let deg_tl = gdg_bgra(rb_a.view_of(), ptl.0.to_i64(), ptl.1.to_i64())
+    let deg_tr = gdg_bgra(rb_a.view_of(), ptr.0.to_i64(), ptr.1.to_i64())
+    let deg_bl = gdg_bgra(rb_a.view_of(), pbl.0.to_i64(), pbl.1.to_i64())
+    let deg_br = gdg_bgra(rb_a.view_of(), pbr.0.to_i64(), pbr.1.to_i64())
+    let deg_ok = deg_tl == (200u8, 40u8, 40u8) && deg_tr == (40u8, 160u8, 60u8) && deg_bl == (40u8, 80u8, 200u8) && deg_br == (200u8, 180u8, 40u8)
+    gdg_say("[gdg] mat-degenerate=${deg_ok} tl=(${deg_tl.0},${deg_tl.1},${deg_tl.2}) tr=(${deg_tr.0},${deg_tr.1},${deg_tr.2}) bl=(${deg_bl.0},${deg_bl.1},${deg_bl.2}) br=(${deg_br.0},${deg_br.1},${deg_br.2})\n")?
+    if !deg_ok {
+        gdg_say("[gdg] FAIL mat-degenerate (default-state raw-texel oracle)\n")?
+        return 1u8
+    }
+    let m0 = imp.mats[0]
+    let u0: i32 = if m0.unlit { 1i32 } else { 0i32 }
+    let mrc = gdm_set_mat(m0.albedo_r, m0.albedo_g, m0.albedo_b, m0.metallic, m0.roughness, m0.emission_r, m0.emission_g, m0.emission_b, u0)
+    gdg_say("[gdg] mat-bridge-rc=${mrc}\n")?
+    if mrc != 0i32 {
+        gdg_say("[gdg] FAIL mat-bridge setters\n")?
+        return 1u8
+    }
+    let rc_b = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    if rc_b != 0i32 {
+        gdg_say("[gdg] FAIL mat-bridge draw\n")?
+        return 1u8
+    }
+    let rb_b = gdm_readback(npb_u)
+    if rb_b.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-bridge readback\n")?
+        return 1u8
+    }
+    let bd = gdm_framediff(rb_a.view_of(), rb_b.view_of(), npb_u)
+    gdg_say("[gdg] mat-bridge=${bd == 0u64} framediff=${bd}\n")?
+    if bd != 0u64 {
+        gdg_say("[gdg] FAIL mat-bridge (imported white material != default state?)\n")?
+        return 1u8
+    }
+    // M-h ALBEDO x TEXTURE: factor (0.5, 1.0, 0.25) over the quadrant atlas -
+    // the exact integer products (100,40,10)/(20,160,15)/(20,80,50)/(100,180,10).
+    let mrc_h = gdm_set_mat(0.5f32, 1.0f32, 0.25f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32)
+    if mrc_h != 0i32 {
+        gdg_say("[gdg] FAIL mat-albedo setters\n")?
+        return 1u8
+    }
+    let rc_h = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    if rc_h != 0i32 {
+        gdg_say("[gdg] FAIL mat-albedo draw\n")?
+        return 1u8
+    }
+    let rb_h = gdm_readback(npb_u)
+    if rb_h.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-albedo readback\n")?
+        return 1u8
+    }
+    let alb_tl = gdg_bgra(rb_h.view_of(), ptl.0.to_i64(), ptl.1.to_i64())
+    let alb_tr = gdg_bgra(rb_h.view_of(), ptr.0.to_i64(), ptr.1.to_i64())
+    let alb_bl = gdg_bgra(rb_h.view_of(), pbl.0.to_i64(), pbl.1.to_i64())
+    let alb_br = gdg_bgra(rb_h.view_of(), pbr.0.to_i64(), pbr.1.to_i64())
+    let alb_ok = alb_tl == (100u8, 40u8, 10u8) && alb_tr == (20u8, 160u8, 15u8) && alb_bl == (20u8, 80u8, 50u8) && alb_br == (100u8, 180u8, 10u8)
+    gdg_say("[gdg] mat-albedo=${alb_ok} tl=(${alb_tl.0},${alb_tl.1},${alb_tl.2}) tr=(${alb_tr.0},${alb_tr.1},${alb_tr.2}) bl=(${alb_bl.0},${alb_bl.1},${alb_bl.2}) br=(${alb_br.0},${alb_br.1},${alb_br.2})\n")?
+    if !alb_ok {
+        gdg_say("[gdg] FAIL mat-albedo (factor x texture oracle)\n")?
+        return 1u8
+    }
+    // M-i EMISSION ADDITION: white albedo + emission (51/255, 63/255, 51/255)
+    // - integer byte additions over the lit (= texel at k=1) result:
+    // (251,103,91)/(91,223,111)/(91,143,251)/(251,243,91), all in-domain (no
+    // UNORM clamp). Then the ZERO-EMISSION override: the frame must equal the
+    // degenerate raw-texel frame BYTE-IDENTICALLY (additive inertness, the
+    // R112 level-(b) pattern - emission x 0 changes nothing).
+    let em_r = 51.0f32 / 255.0f32
+    let em_g = 63.0f32 / 255.0f32
+    let em_b = 51.0f32 / 255.0f32
+    let mrc_i = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, em_r, em_g, em_b, 0i32)
+    if mrc_i != 0i32 {
+        gdg_say("[gdg] FAIL mat-emissive setters\n")?
+        return 1u8
+    }
+    let rc_i = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    if rc_i != 0i32 {
+        gdg_say("[gdg] FAIL mat-emissive draw\n")?
+        return 1u8
+    }
+    let rb_i = gdm_readback(npb_u)
+    if rb_i.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-emissive readback\n")?
+        return 1u8
+    }
+    let em_tl = gdg_bgra(rb_i.view_of(), ptl.0.to_i64(), ptl.1.to_i64())
+    let em_tr = gdg_bgra(rb_i.view_of(), ptr.0.to_i64(), ptr.1.to_i64())
+    let em_bl = gdg_bgra(rb_i.view_of(), pbl.0.to_i64(), pbl.1.to_i64())
+    let em_br = gdg_bgra(rb_i.view_of(), pbr.0.to_i64(), pbr.1.to_i64())
+    let em_ok = em_tl == (251u8, 103u8, 91u8) && em_tr == (91u8, 223u8, 111u8) && em_bl == (91u8, 143u8, 251u8) && em_br == (251u8, 243u8, 91u8)
+    gdg_say("[gdg] mat-emissive-oracle=${em_ok} tl=(${em_tl.0},${em_tl.1},${em_tl.2}) tr=(${em_tr.0},${em_tr.1},${em_tr.2}) bl=(${em_bl.0},${em_bl.1},${em_bl.2}) br=(${em_br.0},${em_br.1},${em_br.2})\n")?
+    if !em_ok {
+        gdg_say("[gdg] FAIL mat-emissive (addition oracle)\n")?
+        return 1u8
+    }
+    let mrc_i0 = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32)
+    if mrc_i0 != 0i32 {
+        gdg_say("[gdg] FAIL mat-emissive zero-override setters\n")?
+        return 1u8
+    }
+    let rc_i0 = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    if rc_i0 != 0i32 {
+        gdg_say("[gdg] FAIL mat-emissive zero-override draw\n")?
+        return 1u8
+    }
+    let rb_i0 = gdm_readback(npb_u)
+    if rb_i0.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-emissive zero-override readback\n")?
+        return 1u8
+    }
+    let eid = gdm_framediff(rb_a.view_of(), rb_i0.view_of(), npb_u)
+    gdg_say("[gdg] mat-emissive=true adds=true zero-inert=${eid == 0u64} framediff=${eid}\n")?
+    if eid != 0u64 {
+        gdg_say("[gdg] FAIL mat-emissive zero-inert (emission x 0 not inert?)\n")?
+        return 1u8
+    }
+    // M-j UNLIT BYPASS: albedo (0.4, 0.8, 0.2), unlit ON - the flat factor x
+    // texel oracle (80,32,8)/(16,128,12)/(16,64,40)/(80,144,8) under BOTH
+    // lights (LIGHT-DIRECTION INVARIANCE: framediff 0 - the lighting term AND
+    // the shadow modulation are bypassed), then the flag-OFF control under L2
+    // (k = 0.5 exact: lam = 0 -> (40,16,4)/(8,64,6)/(8,32,20)/(40,72,4)) which
+    // must DIFFER from the unlit frame (the flag is CONSUMED, not inert).
+    let mrc_j = gdm_set_mat(0.4f32, 0.8f32, 0.2f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1i32)
+    if mrc_j != 0i32 {
+        gdg_say("[gdg] FAIL mat-unlit setters\n")?
+        return 1u8
+    }
+    let rc_j1 = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    if rc_j1 != 0i32 {
+        gdg_say("[gdg] FAIL mat-unlit draw 1\n")?
+        return 1u8
+    }
+    let rb_j1 = gdm_readback(npb_u)
+    if rb_j1.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-unlit readback 1\n")?
+        return 1u8
+    }
+    let rc_j2 = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv2.view_of(), ambx, 1)
+    if rc_j2 != 0i32 {
+        gdg_say("[gdg] FAIL mat-unlit draw 2\n")?
+        return 1u8
+    }
+    let rb_j2 = gdm_readback(npb_u)
+    if rb_j2.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-unlit readback 2\n")?
+        return 1u8
+    }
+    let jinv = gdm_framediff(rb_j1.view_of(), rb_j2.view_of(), npb_u)
+    let un_tl = gdg_bgra(rb_j1.view_of(), ptl.0.to_i64(), ptl.1.to_i64())
+    let un_tr = gdg_bgra(rb_j1.view_of(), ptr.0.to_i64(), ptr.1.to_i64())
+    let un_bl = gdg_bgra(rb_j1.view_of(), pbl.0.to_i64(), pbl.1.to_i64())
+    let un_br = gdg_bgra(rb_j1.view_of(), pbr.0.to_i64(), pbr.1.to_i64())
+    let un_ok = un_tl == (80u8, 32u8, 8u8) && un_tr == (16u8, 128u8, 12u8) && un_bl == (16u8, 64u8, 40u8) && un_br == (80u8, 144u8, 8u8)
+    gdg_say("[gdg] mat-unlit-oracle=${un_ok} light-inv=${jinv == 0u64} tl=(${un_tl.0},${un_tl.1},${un_tl.2}) tr=(${un_tr.0},${un_tr.1},${un_tr.2}) bl=(${un_bl.0},${un_bl.1},${un_bl.2}) br=(${un_br.0},${un_br.1},${un_br.2})\n")?
+    if !un_ok || jinv != 0u64 {
+        gdg_say("[gdg] FAIL mat-unlit (flat oracle / light invariance)\n")?
+        return 1u8
+    }
+    // Flag-OFF control under L2: k = 0.5 exact (lam = 0) -> the halved oracle.
+    let mrc_j0 = gdm_set_mat(0.4f32, 0.8f32, 0.2f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32)
+    if mrc_j0 != 0i32 {
+        gdg_say("[gdg] FAIL mat-unlit control setters\n")?
+        return 1u8
+    }
+    let rc_j3 = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv2.view_of(), ambx, 1)
+    if rc_j3 != 0i32 {
+        gdg_say("[gdg] FAIL mat-unlit control draw\n")?
+        return 1u8
+    }
+    let rb_j3 = gdm_readback(npb_u)
+    if rb_j3.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-unlit control readback\n")?
+        return 1u8
+    }
+    let ct_tl = gdg_bgra(rb_j3.view_of(), ptl.0.to_i64(), ptl.1.to_i64())
+    let ct_tr = gdg_bgra(rb_j3.view_of(), ptr.0.to_i64(), ptr.1.to_i64())
+    let ct_bl = gdg_bgra(rb_j3.view_of(), pbl.0.to_i64(), pbl.1.to_i64())
+    let ct_br = gdg_bgra(rb_j3.view_of(), pbr.0.to_i64(), pbr.1.to_i64())
+    let ct_ok = ct_tl == (40u8, 16u8, 4u8) && ct_tr == (8u8, 64u8, 6u8) && ct_bl == (8u8, 32u8, 20u8) && ct_br == (40u8, 72u8, 4u8)
+    let jdiff = gdm_framediff(rb_j1.view_of(), rb_j3.view_of(), npb_u)
+    gdg_say("[gdg] mat-unlit-control=${ct_ok} flag-consumed=${jdiff > 0u64} framediff=${jdiff} tl=(${ct_tl.0},${ct_tl.1},${ct_tl.2})\n")?
+    if !ct_ok || jdiff == 0u64 {
+        gdg_say("[gdg] FAIL mat-unlit control (k=0.5 oracle / flag consumption)\n")?
+        return 1u8
+    }
+    // M-k DETERMINISM: the unlit pass re-rendered byte-identical.
+    let mrc_k = gdm_set_mat(0.4f32, 0.8f32, 0.2f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1i32)
+    if mrc_k != 0i32 {
+        gdg_say("[gdg] FAIL mat-det setters\n")?
+        return 1u8
+    }
+    let rc_k1 = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    if rc_k1 != 0i32 {
+        gdg_say("[gdg] FAIL mat-det draw 1\n")?
+        return 1u8
+    }
+    let rb_k1 = gdm_readback(npb_u)
+    let rc_k2 = gdm_draw(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv1.view_of(), ambx, 1)
+    if rc_k2 != 0i32 {
+        gdg_say("[gdg] FAIL mat-det draw 2\n")?
+        return 1u8
+    }
+    let rb_k2 = gdm_readback(npb_u)
+    if rb_k1.len() != npb_u || rb_k2.len() != npb_u {
+        gdg_say("[gdg] FAIL mat-det readback\n")?
+        return 1u8
+    }
+    let kd = gdm_framediff(rb_k1.view_of(), rb_k2.view_of(), npb_u)
+    gdg_say("[gdg] mat-det=${kd == 0u64} framediff=${kd}\n")?
+    if kd != 0u64 {
+        gdg_say("[gdg] FAIL mat-det (twin renders differ)\n")?
+        return 1u8
+    }
+    // Terminal hygiene: restore the default material state (white / zero / off)
+    // so the process ends clean (the house convention).
+    let _ = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32)
+    gdg_say("[gdg] mat-witnesses green\n")?
     gdg_say("[gdg] checks green\n")?
     return 0u8
+}
+
+// ---- Round-134 material-witness helpers -------------------------------------
+// Fail-closed by EMPTY-VEC / rc propagation: a composite/copy failure returns
+// an empty Vec (the caller's len check fires); the setter helper propagates the
+// first non-zero rc. No local closures (house rule); element-wise compares only
+// (no folded hashes).
+
+/// One mesh-lane draw through the existing FFI entry (clear_first passed
+/// through; the witness passes 1 for every independent frame).
+fn gdm_draw(verts: [f32], nv: u64, idxs: [u16], ni: u64, vpv: [f32], lv: [f32], amb: f32, clear: i32) -> i32 needs { niubee.host.NiubeeRender3d } {
+    return niubee.host.NiubeeRender3d.nh_draw_mesh_3d(verts, nv, idxs, ni, vpv, lv, amb, clear)
+}
+
+/// Composite + readback into a fresh BGRA buffer (the demo3d default-path
+/// sequence). Returns an EMPTY Vec on any failure (the caller's length check
+/// fires fail-closed).
+fn gdm_readback(npb: u64) -> Vec<u8> needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderLight } {
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        return Vec.new<u8>()
+    }
+    let buf = Vec.filled<u8>(npb, 0u8)
+    if niubee.host.NiubeeHost.nh_copy_pixels(mut buf) != 0 {
+        return Vec.new<u8>()
+    }
+    return buf
+}
+
+/// Element-wise frame difference count (the repo's comparison vocabulary -
+/// NEVER a folded hash).
+fn gdm_framediff(a: [u8], b: [u8], n: u64) -> u64 {
+    let d = 0u64
+    let i = 0u64
+    while i < n {
+        if a[i] != b[i] {
+            d = d + 1u64
+        }
+        i = i + 1u64
+    }
+    return d
+}
+
+/// The three material setters as ONE unit (albedo/metallic/roughness + the
+/// emission triplet + the unlit flag - the import bridge's consumption
+/// surface). Propagates the first non-zero rc (fail-closed); 0 when all three
+/// accepted.
+fn gdm_set_mat(ar: f32, ag: f32, ab: f32, met: f32, rgh: f32, er: f32, eg: f32, eb: f32, unlit: i32) -> i32 needs { niubee.host.NiubeeDepth3d } {
+    let r1 = niubee.host.NiubeeDepth3d.nh3d_set_material_3d(ar, ag, ab, met, rgh)
+    if r1 != 0i32 {
+        return r1
+    }
+    let r2 = niubee.host.NiubeeDepth3d.nh3d_set_material_emission_3d(er, eg, eb)
+    if r2 != 0i32 {
+        return r2
+    }
+    let r3 = niubee.host.NiubeeDepth3d.nh3d_set_material_unlit_3d(unlit)
+    return r3
 }

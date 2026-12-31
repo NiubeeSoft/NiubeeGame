@@ -2551,6 +2551,91 @@ pub fn se_anim_qhandle_clear(mut s: EditorSession, move node: str, move clip: st
     return true
 }
 
+/// RETIME one existing scalar key (Arc D deepening part 14 - drag operations):
+/// move the key at EXACT time `old_t` to `new_t`, keeping its value, ease mode
+/// and Bezier handles attached (the R131 schema decision pays off here: the
+/// handles live IN the key record, so remove-and-reinsert carries them with
+/// zero extra code - the same cascade-free property the handle arc pinned).
+/// The timeline key-drag surface (the app's SE_APP_DRAG_* dispatch) is the
+/// primary consumer; there is NO grammar opcode for this round (the drag hook
+/// witnesses it end-to-end - a scripted `animretime` twin is a documented
+/// follow-up alongside a keyboard retime surface).
+///
+/// Targeting mirrors the ease/handle ops' exact-time rule: the key whose
+/// stored time equals `old_t` (FIRST match on duplicates - the equal-times-
+/// before insert policy). Sorted discipline is preserved by rebuild-and-
+/// replace with the SAME insert rule as se_anim_key_e (`new_t <= keys[i].t`
+/// places the retimed key BEFORE existing keys at an equal time - sampling
+/// resolves duplicates to the left segment deterministically).
+///
+/// Idempotence: `new_t == old_t` returns true WITHOUT mutating or recording
+/// history (a no-op retime is not an undo step - the marker witnesses print
+/// the applied transition, and a zero-length one adds journal noise).
+/// Refuses (false): non-whitelisted channel, non-finite/negative `old_t` or
+/// `new_t`, unknown clip, missing track, missing key at `old_t`, history
+/// capacity. Records ONE snapshot entry per applied retime (undo restores the
+/// prior time exactly - the cascade witness). Pure over data otherwise.
+pub fn se_anim_key_retime(mut s: EditorSession, move node: str, move clip: str, move channel: str, old_t: f32, new_t: f32) -> bool {
+    if !se_anim_channel_ok(channel) { return false }
+    if old_t < 0.0f32 || !se_anim_finite(old_t) { return false }
+    if new_t < 0.0f32 || !se_anim_finite(new_t) { return false }
+    let hit = se_anim_find(s.doc, node.clone(), clip.clone())
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return false }
+    let ai = hit ?? 0u64
+    // Track lookup (insertion order); no creation - retime never makes tracks.
+    let ti = 0u64
+    let found_t = false
+    let found_ti = 0u64
+    while ti < s.doc.anims[ai].tracks.len() {
+        if s.doc.anims[ai].tracks[ti].channel == channel { found_t = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found_t { return false }
+    // Exact-time key lookup (FIRST match on duplicates - the established rule).
+    let keys = s.doc.anims[ai].tracks[found_ti].keys.clone()
+    let n = keys.len()
+    let ki = 0u64
+    let found_k = false
+    let found_ki = 0u64
+    while ki < n {
+        if !found_k && keys[ki].t == old_t { found_k = true; found_ki = ki }
+        ki = ki + 1u64
+    }
+    if !found_k { return false }
+    // Idempotent no-op: same time -> true, no mutation, no history entry.
+    if keys[found_ki].t == new_t { return true }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    // Rebuild-and-replace: drop the target slot, re-insert the retimed key
+    // with the se_anim_key_e sorted rule (equal times place it BEFORE the
+    // existing ones). The moved SiAnimKey keeps v/ease/handles verbatim.
+    let out_keys = Vec.new<SiAnimKey>()
+    let inserted = false
+    let i = 0u64
+    while i < n {
+        if i != found_ki {
+            if !inserted && new_t <= keys[i].t {
+                out_keys.push(SiAnimKey { t: new_t, v: keys[found_ki].v, ease: keys[found_ki].ease, handles: keys[found_ki].handles })
+                inserted = true
+            }
+            out_keys.push(keys[i].clone())
+        }
+        i = i + 1u64
+    }
+    if !inserted {
+        out_keys.push(SiAnimKey { t: new_t, v: keys[found_ki].v, ease: keys[found_ki].ease, handles: keys[found_ki].handles })
+    }
+    s.doc.anims[ai].tracks[found_ti].keys = out_keys
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
 /// Remove a clip (and its tracks) from the document. Refused on unknown
 /// (node, clip). Records a snapshot entry (undo restores the clip exactly).
 /// BLEND CASCADE (Arc D deepening part 8): every blend descriptor referencing
@@ -3404,6 +3489,105 @@ pub fn se_timeline_time_at(l: SeLayout, x: u64, dur: f32) -> f32 {
     }
     let u = (x - tx0).to_f32() / span.to_f32()
     return u * dur
+}
+
+// ------------------------------------------------- Drag targets (part 14) ---
+
+// Drag operations (Arc D deepening part 14): the PURE geometry layer the
+// pointer-drag gestures route through, beside the click hit-test above. Two
+// target families live here:
+//   1. SPLITTER ZONES - the gap bands between panes (the se_layout_hit_test
+//      SE_PANE_COUNT regions INSIDE the column band). A press inside a zone
+//      belongs to the splitter, never to pane selection; the zone names the
+//      (pane, dim) pair the drag resizes. The zones derive from the CURRENT
+//      layout state, so a live-resized layout hit-tests correctly by
+//      construction (the linked preview/timeline split needs no special case -
+//      se_layout_apply keeps prev_h + tl_h = VSUM on every applied value).
+//   2. KEY-MARKER FOOTPRINTS - the painted 4x4 WARN square of each timeline
+//      key (render.blood's pass-3 mapping restated here as pure getters:
+//      se_tl_marker_x mirrors the paint's rounded/clamped time->x map EXACTLY,
+//      se_tl_marker_y0 the row-band offset). The grab footprint IS the painted
+//      footprint (half-open, [mx-2, mx+2) x [my0, my0+4)) - the R133
+//      hit-test-matches-the-paint discipline extended to drags.
+//
+// Boundary convention: identical to the click layer - HALF-OPEN rectangles,
+// gaps/margins/menu/status hit NOTHING (SE_SPLIT_NONE / -1 fail-closed forms).
+
+/// Splitter zone identifiers (the drag dispatch maps them to pane/dim pairs;
+/// the marker witnesses print the WORDS via the app's label helper).
+pub const SE_SPLIT_NONE: u64 = 0u64
+/// Vertical splitter in the tree|props gap (resizes TREE width; prop_x and
+/// the right column cascade).
+pub const SE_SPLIT_TREE_PROPS: u64 = 1u64
+/// Vertical splitter in the props|right-column gap (resizes PROPS width; the
+/// right column cascades).
+pub const SE_SPLIT_PROPS_RIGHT: u64 = 2u64
+/// Horizontal splitter in the preview|timeline gap (resizes the LINKED height
+/// pair: the timeline takes the pointer side, the preview the VSUM complement
+/// - the invariant se_layout_apply maintains on every applied value).
+pub const SE_SPLIT_PREVIEW_TL: u64 = 3u64
+
+/// Which splitter zone contains the window-space point (x, y), or SE_SPLIT_NONE
+/// when none does. The zones are the INTER-PANE GAP bands restricted to the
+/// painted column band (COL_TOP..STATUS_Y for the vertical splitters, the
+/// right column's x span for the horizontal one) - the menu bar, status band,
+/// margins and out-of-window points all miss (fail-closed). Pure.
+pub fn se_splitter_at(l: SeLayout, x: u64, y: u64) -> u64 {
+    // Tree|props: the gap between the tree's right edge and props' left edge.
+    if x >= l.tree_x + l.tree_w && x < l.prop_x && y >= SE_LAYOUT_COL_TOP && y < SE_LAYOUT_STATUS_Y {
+        return SE_SPLIT_TREE_PROPS
+    }
+    // Props|right column: the gap between props' right edge and the right
+    // column's left edge (prev_x == tl_x by the cascade).
+    if x >= l.prop_x + l.prop_w && x < l.prev_x && y >= SE_LAYOUT_COL_TOP && y < SE_LAYOUT_STATUS_Y {
+        return SE_SPLIT_PROPS_RIGHT
+    }
+    // Preview|timeline: the gap band inside the right column's x span.
+    if x >= l.prev_x && x < l.prev_x + l.prev_w && y >= l.prev_y + l.prev_h && y < l.tl_y {
+        return SE_SPLIT_PREVIEW_TL
+    }
+    return SE_SPLIT_NONE
+}
+
+/// Key-marker footprint constants (the PAINT's exact numbers - render.blood
+/// aliases nothing new; these restate the pass-3 fill_rect geometry so the
+/// grab region and the painted region can never diverge). Pure.
+/// Marker half-width: the 4px square spans [mx-2, mx+2).
+pub const SE_TL_MARKER_HALF: u64 = 2u64
+/// Marker top offset inside its row band (ry + 8).
+pub const SE_TL_MARKER_DY: u64 = 8u64
+/// Marker height (4px).
+pub const SE_TL_MARKER_H: u64 = 4u64
+
+/// The painted x of the key at time `t` on the timeline's time axis: the
+/// render.blood pass-3 mapping restated EXACTLY - frac = clamp(t/dur, 0, 1),
+/// mx = tx0 + round(frac * span) (the +0.5 floor-round), clamped into the
+/// axis. dur <= 0 pins tx0 (the degenerate no-duration form; keys beyond the
+/// duration clamp to the right edge like the paint). Pure.
+pub fn se_tl_marker_x(l: SeLayout, t: f32, dur: f32) -> u64 {
+    let tx0 = se_layout_tx0(l)
+    let tx1 = se_layout_tx1(l)
+    let span = (tx1 - tx0).to_f32()
+    let frac = 0.0f32
+    if dur > 0.0f32 { frac = t / dur }
+    if frac < 0.0f32 { frac = 0.0f32 }
+    if frac > 1.0f32 { frac = 1.0f32 }
+    return tx0 + (frac * span + 0.5f32).to_u64()
+}
+
+/// The painted y TOP of track row `row`'s marker band: row_y + row*ROW_H + 8
+/// (the marker occupies [y0, y0+4) inside the 22px row). Pure.
+pub fn se_tl_marker_y0(l: SeLayout, row: u64) -> u64 {
+    return se_layout_row_y(l) + row * SE_TL_ROW_H + SE_TL_MARKER_DY
+}
+
+/// True when the window-space point (x, y) lands on the marker footprint of
+/// the key drawn at `mx` in row `row`'s band: the half-open painted square
+/// [mx-2, mx+2) x [y0, y0+4). Pure.
+pub fn se_tl_marker_hit(l: SeLayout, row: u64, mx: u64, x: u64, y: u64) -> bool {
+    let y0 = se_tl_marker_y0(l, row)
+    if mx < SE_TL_MARKER_HALF { return false }
+    return x >= mx - SE_TL_MARKER_HALF && x < mx + SE_TL_MARKER_HALF && y >= y0 && y < y0 + SE_TL_MARKER_H
 }
 
 // ------------------------------------------------- Orientation extraction ---

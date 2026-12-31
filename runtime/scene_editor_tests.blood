@@ -6041,3 +6041,213 @@ test "scene-editor: timeline time mapping clamps into [0, dur] dyadic-exactly" {
     let t3 = se_timeline_time_at(l, 900u64, 2.0f32)
     assert t1 < t2 && t2 < t3
 }
+
+// ------------------------------------------------ Arc D deepening part 14 ---
+// Drag operations: the splitter-zone resolver, the key-marker grab geometry,
+// and the retime op the timeline key-drag commits through. Same discipline as
+// the layers above: pure window-free geometry pinned region-by-region and
+// boundary-by-boundary (half-open, matching the paint), the retime op pinned
+// element-wise with its refusal forms leaving the document untouched and the
+// undo cascade restoring the prior time exactly.
+
+test "scene-editor: splitter zones cover the inter-pane gaps half-open at default" {
+    // The three zones are the GAP bands inside the painted column band:
+    //   tree|props   x [280, 288)  y [24, 584)
+    //   props|right  x [632, 640)  y [24, 584)
+    //   preview|tl   x [640, 956)  y [320, 340)
+    let l = se_layout_default()
+    assert se_splitter_at(l, 284u64, 300u64) == SE_SPLIT_TREE_PROPS
+    assert se_splitter_at(l, 636u64, 300u64) == SE_SPLIT_PROPS_RIGHT
+    assert se_splitter_at(l, 800u64, 330u64) == SE_SPLIT_PREVIEW_TL
+    // Half-open boundaries on every zone edge: the first column inside, the
+    // far edge belongs to the NEXT region (the pane or the miss form).
+    assert se_splitter_at(l, 280u64, 300u64) == SE_SPLIT_TREE_PROPS // left edge in
+    assert se_splitter_at(l, 288u64, 300u64) == SE_SPLIT_NONE       // props pane side
+    assert se_splitter_at(l, 279u64, 300u64) == SE_SPLIT_NONE       // tree pane side
+    assert se_splitter_at(l, 632u64, 300u64) == SE_SPLIT_PROPS_RIGHT
+    assert se_splitter_at(l, 640u64, 300u64) == SE_SPLIT_NONE       // right column side
+    assert se_splitter_at(l, 800u64, 320u64) == SE_SPLIT_PREVIEW_TL // top edge in
+    assert se_splitter_at(l, 800u64, 340u64) == SE_SPLIT_NONE       // timeline pane side
+    assert se_splitter_at(l, 800u64, 319u64) == SE_SPLIT_NONE       // preview pane side
+    // The column band bounds: the menu bar and the status band hit NOTHING
+    // (the fail-closed form - chrome never becomes a splitter).
+    assert se_splitter_at(l, 284u64, 23u64) == SE_SPLIT_NONE  // menubar
+    assert se_splitter_at(l, 284u64, 24u64) == SE_SPLIT_TREE_PROPS // COL_TOP in
+    assert se_splitter_at(l, 284u64, 583u64) == SE_SPLIT_TREE_PROPS
+    assert se_splitter_at(l, 284u64, 584u64) == SE_SPLIT_NONE // STATUS_Y out
+    // Margins and out-of-window points miss (fail-closed).
+    assert se_splitter_at(l, 2u64, 300u64) == SE_SPLIT_NONE   // left margin
+    assert se_splitter_at(l, 958u64, 300u64) == SE_SPLIT_NONE // right margin
+    assert se_splitter_at(l, 0u64, 0u64) == SE_SPLIT_NONE
+    // Pane interiors never hit a zone (the click layer owns them).
+    assert se_splitter_at(l, 100u64, 300u64) == SE_SPLIT_NONE // tree interior
+    assert se_splitter_at(l, 400u64, 300u64) == SE_SPLIT_NONE // props interior
+    assert se_splitter_at(l, 800u64, 100u64) == SE_SPLIT_NONE // preview interior
+    assert se_splitter_at(l, 800u64, 450u64) == SE_SPLIT_NONE // timeline interior
+}
+
+test "scene-editor: splitter zones follow the layout state after resizes" {
+    // The zones derive from the CURRENT layout: shrinking the tree moves the
+    // tree|props gap left with it (the live-resize hit-test contract).
+    let l0 = se_layout_default()
+    let l1 = se_layout_apply(l0, SE_PANE_TREE, SE_DIM_W, 252u64)
+    // prop_x cascaded to 4 + 252 + 8 = 264; the gap is now [256, 264).
+    assert se_splitter_at(l1, 260u64, 300u64) == SE_SPLIT_TREE_PROPS
+    assert se_splitter_at(l1, 284u64, 300u64) == SE_SPLIT_NONE // old gap spot: props pane now
+    assert se_splitter_at(l1, 256u64, 300u64) == SE_SPLIT_TREE_PROPS
+    assert se_splitter_at(l1, 264u64, 300u64) == SE_SPLIT_NONE
+    // The LINKED vertical split moves the preview|tl gap with prev_h:
+    // tl_h 300 -> prev_h 232 -> tl_y 276; the gap is [256, 276).
+    let l2 = se_layout_apply(l0, SE_PANE_TIMELINE, SE_DIM_H, 300u64)
+    assert l2.prev_h + l2.tl_h == SE_LAYOUT_VSUM // the invariant holds
+    assert se_splitter_at(l2, 800u64, 266u64) == SE_SPLIT_PREVIEW_TL
+    assert se_splitter_at(l2, 800u64, 256u64) == SE_SPLIT_PREVIEW_TL // top edge in
+    assert se_splitter_at(l2, 800u64, 276u64) == SE_SPLIT_NONE       // timeline side
+    assert se_splitter_at(l2, 800u64, 330u64) == SE_SPLIT_NONE       // old gap spot: timeline now
+    // The props|right zone follows the props width cascade too.
+    let l3 = se_layout_apply(l0, SE_PANE_PROPS, SE_DIM_W, 320u64)
+    // prev_x = 288 + 320 + 8 = 616; the gap is [608, 616).
+    assert se_splitter_at(l3, 612u64, 300u64) == SE_SPLIT_PROPS_RIGHT
+    assert se_splitter_at(l3, 636u64, 300u64) == SE_SPLIT_NONE // old gap spot: right column now
+}
+
+test "scene-editor: marker x mapping mirrors the paint dyadic-exactly" {
+    // se_tl_marker_x restates render.blood's pass-3 mapping EXACTLY:
+    // frac = clamp(t/dur, 0, 1); mx = tx0 + round(frac * span). Default
+    // geometry: tx0 674, tx1 946, span 272 - the dyadic probes land exactly.
+    let l = se_layout_default()
+    assert se_tl_marker_x(l, 0.0f32, 2.0f32) == 674u64  // axis origin
+    assert se_tl_marker_x(l, 2.0f32, 2.0f32) == 946u64  // axis end
+    assert se_tl_marker_x(l, 1.0f32, 2.0f32) == 810u64  // half-span (136px)
+    assert se_tl_marker_x(l, 0.5f32, 2.0f32) == 742u64  // quarter (68px)
+    // Clamping: negative times pin the origin, past-duration pins the end
+    // (keys beyond the duration are legal data but off-scale - the paint's
+    // fail-safe shape), degenerate durations pin the origin.
+    assert se_tl_marker_x(l, -1.0f32, 2.0f32) == 674u64
+    assert se_tl_marker_x(l, 3.0f32, 2.0f32) == 946u64
+    assert se_tl_marker_x(l, 1.0f32, 0.0f32) == 674u64
+    // Round-trip against the seek map: the retimed key lands where the
+    // pointer maps (dyadic-exact at the half-span probe).
+    let t = se_timeline_time_at(l, se_tl_marker_x(l, 1.0f32, 2.0f32), 2.0f32)
+    assert t == 1.0f32
+    // The mapping follows the layout (a resized timeline moves the axis).
+    let l1 = se_layout_apply(l, SE_PANE_TIMELINE, SE_DIM_W, 300u64)
+    let mx0 = se_tl_marker_x(l1, 0.0f32, 2.0f32)
+    assert mx0 == se_layout_tx0(l1)
+}
+
+test "scene-editor: marker grab footprints match the painted 4x4 squares" {
+    // Row 0's marker band: row_y 396 + 8 = 404, height 4 -> [404, 408).
+    let l = se_layout_default()
+    assert se_tl_marker_y0(l, 0u64) == 404u64
+    assert se_tl_marker_y0(l, 1u64) == 426u64 // 396 + 22 + 8
+    let mx = se_tl_marker_x(l, 1.0f32, 2.0f32) // 810
+    assert mx == 810u64
+    // The footprint is the PAINT's square [mx-2, mx+2) x [y0, y0+4):
+    // interior hits, every boundary half-open.
+    assert se_tl_marker_hit(l, 0u64, mx, 810u64, 406u64)  // center
+    assert se_tl_marker_hit(l, 0u64, mx, 808u64, 404u64)  // top-left corner
+    assert se_tl_marker_hit(l, 0u64, mx, 811u64, 407u64)  // bottom-right interior
+    assert !se_tl_marker_hit(l, 0u64, mx, 807u64, 406u64) // left of the square
+    assert !se_tl_marker_hit(l, 0u64, mx, 812u64, 406u64) // right of it (half-open)
+    assert !se_tl_marker_hit(l, 0u64, mx, 810u64, 403u64) // above
+    assert !se_tl_marker_hit(l, 0u64, mx, 810u64, 408u64) // below (half-open)
+    // Row 1's markers sit 22px lower (the row pitch).
+    assert se_tl_marker_hit(l, 1u64, mx, 810u64, 428u64)
+    assert !se_tl_marker_hit(l, 1u64, mx, 810u64, 406u64) // row 0's band misses row 1
+    // The footprints follow the layout (a resized timeline moves the bands).
+    let l1 = se_layout_apply(l, SE_PANE_TIMELINE, SE_DIM_H, 300u64)
+    let mx1 = se_tl_marker_x(l1, 1.0f32, 2.0f32)
+    assert se_tl_marker_hit(l1, 0u64, mx1, mx1, se_tl_marker_y0(l1, 0u64))
+}
+
+test "scene-editor: key retime moves the key sorted, carrying v/ease/handles" {
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 2.0f32, false)
+    assert se_anim_key_e(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 5.0f32, SE_EASE_STEP)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, 9.0f32)
+    // Handles ride the key record (the R131 schema decision): attach them to
+    // the t=0 key BEFORE the retime and verify they survive the move.
+    assert se_anim_handle(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, -0.25f32, 0.0f32, 0.25f32, 1.0f32)
+    let hist0 = s.hist.ops.len()
+    // The happy path: t=0 -> t=1. Sorted order preserved, value/ease/handles
+    // carried verbatim, ONE snapshot entry recorded.
+    assert se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 1.0f32)
+    let tr = s.doc.anims[0].tracks[0]
+    assert tr.keys.len() == 2u64
+    assert tr.keys[0].t == 1.0f32 && tr.keys[0].v == 5.0f32
+    assert tr.keys[1].t == 2.0f32 && tr.keys[1].v == 9.0f32
+    let ke = tr.keys[0].ease
+    assert ke.is_some()
+    let kh = tr.keys[0].handles
+    assert kh.is_some()
+    if kh is .Some(h) {
+        assert h.in_dx == -0.25f32 && h.out_dy == 1.0f32
+    }
+    assert s.hist.ops.len() == hist0 + 1u64
+    assert s.dirty
+    // Sorted discipline across the middle: retime the t=2 key to 1.5 - it
+    // lands BETWEEN the two existing keys.
+    assert se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, 1.5f32)
+    let tr2 = s.doc.anims[0].tracks[0]
+    assert tr2.keys.len() == 2u64
+    assert tr2.keys[0].t == 1.0f32 && tr2.keys[1].t == 1.5f32
+    // Equal-times-before policy: retiming onto an existing time places the
+    // moved key BEFORE the incumbent (the insert rule's established shape).
+    assert se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.5f32, 1.0f32)
+    let tr3 = s.doc.anims[0].tracks[0]
+    assert tr3.keys.len() == 2u64
+    assert tr3.keys[0].t == 1.0f32 && tr3.keys[0].v == 9.0f32 // the MOVED key first
+    assert tr3.keys[1].t == 1.0f32 && tr3.keys[1].v == 5.0f32 // the incumbent
+    // Idempotent no-op: same time -> true, NO mutation, NO history entry.
+    let hist_now = s.hist.ops.len()
+    let pre_text = si_save(s.doc.clone())
+    assert se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 1.0f32)
+    assert s.hist.ops.len() == hist_now
+    assert si_save(s.doc.clone()) == pre_text
+}
+
+test "scene-editor: key retime refusals leave the document untouched" {
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 5.0f32)
+    let pre_text = si_save(s.doc.clone())
+    let hist_pre = s.hist.ops.len()
+    let nan = 0.0f32 / 0.0f32
+    // Unknown node / clip / channel.
+    assert !se_anim_key_retime(mut s, "Ghost".clone(), "ride".clone(), "px".clone(), 0.0f32, 1.0f32)
+    assert !se_anim_key_retime(mut s, "Box".clone(), "nope".clone(), "px".clone(), 0.0f32, 1.0f32)
+    assert !se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "ghostchan".clone(), 0.0f32, 1.0f32)
+    // Missing track (the clip exists but has no px track yet).
+    assert !se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "py".clone(), 0.0f32, 1.0f32)
+    // Missing key at the exact old time (inexact targeting refuses).
+    assert !se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32, 1.0f32)
+    // Domain gates: negative / non-finite old or new time.
+    assert !se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), -1.0f32, 1.0f32)
+    assert !se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), nan, 1.0f32)
+    assert !se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, -1.0f32)
+    assert !se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, nan)
+    // Every refusal left the document byte-untouched and the journal intact.
+    assert si_save(s.doc.clone()) == pre_text
+    assert s.hist.ops.len() == hist_pre
+}
+
+test "scene-editor: key retime undo restores the prior time exactly" {
+    // The cascade witness: one drag-shaped retime records ONE snapshot; undo
+    // restores the pre-retime document byte-for-byte, redo re-applies it.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 5.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, 9.0f32)
+    let pre_text = si_save(s.doc.clone())
+    assert se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 1.0f32)
+    let post_text = si_save(s.doc.clone())
+    assert post_text != pre_text // the retime really changed the document
+    assert se_undo(mut s)
+    assert si_save(s.doc.clone()) == pre_text // exact restoration
+    assert se_redo(mut s)
+    assert si_save(s.doc.clone()) == post_text // exact re-application
+}

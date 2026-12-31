@@ -3156,6 +3156,82 @@ test "rigid prop: seeded hinge motors converge to target with bounded accelerati
     assert rpt_motor_run(99009u64)
 }
 
+// ------------------------------------------------- R134 hinge-with-contact ---
+
+/// Seeded hinge-with-contact BUILDER: a plank hinged to the world at its near
+/// end (axis +Z) drops onto / rests on a static post - the merged block's
+/// target scene class (the coincidence rows and the contact normal rows act
+/// on ONE body, co-solved in one coupled assembly). SEEDED: post top height,
+/// drop height, initial downward spin (spin <= 0 GUARANTEES post engagement:
+/// gravity alone closes any positive drop gap, negative spin accelerates it;
+/// the plank's far reach x <= 2.0 keeps every contact on the post span
+/// [1.7, 2.1] - no slip-off channel).
+fn rpt_hinge_contact_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let (post_top, r2) = rpt_range(r, 0.8f32, 0.93f32)
+    let (drop, r3) = rpt_range(r2, 0.02f32, 0.4f32)
+    let (spin, r4) = rpt_range(r3, -1.5f32, 0.0f32)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 1u64, v3(1.0f32, 1.0f32 + drop, 0.0f32), v3(1.0f32, 0.05f32, 0.4f32), 2.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_static(mut w, AABB3 { min: v3(1.7f32, 0.0f32, -0.3f32), max: v3(2.1f32, post_top, 0.3f32) })
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 1.0f32 + drop, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    w.bodies[0].ang_vel = v3(0.0f32, 0.0f32, spin)
+    return w
+}
+
+/// Anchor-coincidence containment tolerance for the merged hinge lane.
+/// MEASURED: the fixed suite's pendulum anchor error sits at 0.000999 under
+/// the sequential lane; the merged block lands the same rows with the B15
+/// deadband class - 0.005 keeps ~5x margin over the measured sequential value
+/// while still failing loudly on any coincidence-lane regression (those
+/// deviate by O(dt) ~ 1e-2+).
+const RPT_TOL_HINGE_ANCHOR: f32 = 0.005f32
+
+fn rpt_hinge_contact_run(seed: u64) -> bool {
+    let wa = rpt_hinge_contact_build(seed)
+    let wb = rpt_hinge_contact_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let saw_contact = false
+    let settled = false
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism: twins bit-identical EVERY step (element-wise).
+        assert rigid_states_equal(wa, wb)
+        // Anchor coincidence contained every step (the merged lane's core
+        // invariant - element-wise, never folded).
+        let ae = rpt_joint_err(wa, 0u64)
+        assert ae < RPT_TOL_HINGE_ANCHOR
+        // Non-vacuity: the contact lane actually engaged (the merge's target
+        // regime - a hinge-only run would prove nothing about the block).
+        if wa.last_contacts > 0u64 { saw_contact = true }
+        // No explosion: velocities stay bounded through the impact transient.
+        let b = wa.bodies[0]
+        let v2 = b.lin_vel.x * b.lin_vel.x + b.lin_vel.y * b.lin_vel.y + b.lin_vel.z * b.lin_vel.z
+        let w2 = b.ang_vel.x * b.ang_vel.x + b.ang_vel.y * b.ang_vel.y + b.ang_vel.z * b.ang_vel.z
+        assert (v2 < 2500.0f32) && (w2 < 2500.0f32)
+        if (!settled) && b.sleeping { settled = true }
+        t = t + 1u64
+    }
+    // Settling: the squeezed scene reaches sleep inside the window (no churn
+    // class - the two-lane alternation the merge removes is exactly what kept
+    // pre-merge scenes jittering).
+    assert settled
+    assert saw_contact
+    return true
+}
+
+test "rigid prop: seeded hinge-with-contact scenes settle contained, deterministic, non-vacuous" {
+    assert rpt_hinge_contact_run(104017u64)
+    assert rpt_hinge_contact_run(105018u64)
+    assert rpt_hinge_contact_run(106019u64)
+}
+
 // ------------------------------------------------- B15 multi-stack islands ---
 
 /// B15: seeded MULTI-STACK scene - 2-3 independent box stacks side by side

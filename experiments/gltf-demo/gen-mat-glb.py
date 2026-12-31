@@ -53,11 +53,15 @@ ORACLE DISCIPLINE: every emitted pixel oracle is computed with numpy
 float32 mirroring the rasterizer's f32 tree operation-for-operation
 (v3_norm = a * (1/l) reciprocal-scale shape; left-assoc dots; ambient
 floor k = ambient + (1-ambient)*sl; out = base*k + emission; sw_byte =
-trunc(clamp(out*255))). The sl term carries an affine-interpolation ulp
-exposure (~2e-7 absolute on sl), so the generator ASSERTS each
-interpolation-dependent oracle byte lands >= 1e-3 away from a quantization
-boundary (measured margins: 0.017..0.42); the unlit oracle depends on NO
-interpolation (kk = 1 exact) and needs no margin.
+trunc(clamp(out*255))). The sl term carries a PERSPECTIVE-CORRECT-
+interpolation ulp exposure (part 10 superseded the lane's affine
+interpolation; the exposure class is unchanged - every GD8 quad vertex
+shares one lambert value, so the interpolated sl varies by <= a few ulps
+around it), so the generator ASSERTS each interpolation-dependent oracle
+byte lands >= 1e-3 away from a quantization boundary (measured margins:
+0.017..0.42; re-verified against the part-10 lane with zero constant
+regeneration); the unlit oracle depends on NO interpolation (kk = 1 exact)
+and needs no margin.
 
 Regenerate (repo root):  python3 experiments/gltf-demo/gen-mat-glb.py
 """
@@ -192,8 +196,8 @@ def lambert_k():
     """The demo light's sl on a +Z-normal quad and the ambient floor k.
     sl = v3_dot((0,0,1), ln) = ln.z EXACTLY (zero terms vanish); every
     vertex of every witness quad shares it (translation-only transforms),
-    so the affine interpolation varies it by <= a few ulps - the margin
-    assertion below prices that exposure."""
+    so the (part-10 perspective-correct) interpolation varies it by <= a
+    few ulps - the margin assertion below prices that exposure."""
     ln = v3_norm_tree(*LIGHT)
     sl = ln[2]
     t1 = f32(f32(1.0) - f32(AMBIENT))

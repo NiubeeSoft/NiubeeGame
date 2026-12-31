@@ -185,6 +185,33 @@
 #       default), Tab cycles it to the tree (the border MOVES), mode OFF
 #       restores the control frame BYTE-IDENTICALLY; the inactive state paints
 #       zero rose pixels (the additive-witness contract); determinism rerun.
+#   21. scenario AE (Arc D deepening part 14): PANE-RESIZE SPLITTER DRAGGING -
+#       the `drag <sx> <sy> <ex> <ey>` hook synthesizes EV_DOWN+EV_MOVE+EV_UP
+#       through the REAL pkg/ui routing; the resize mode ('g') arms the
+#       splitter surface (the se_ptr_reply Pass gate hands splitter-zone
+#       presses to the engine's drag-grip machinery, View.on_drag delivers the
+#       lifecycle): dragging the tree|props gap shrinks the tree LIVE (the
+#       pane boundary moves mid-gesture - probe regions flip PANEL<->BG on
+#       BOTH sides of the moved edge), dragging the preview|timeline gap grows
+#       the timeline through the LINKED split (prev_h + tl_h = VSUM holds -
+#       the bottom-anchored curve frame stays put while the header text and
+#       the pane top move); markers pin base/from/to/final element-wise;
+#       determinism rerun.
+#   22. scenario AF (Arc D deepening part 14): TIMELINE KEY DRAGGING - the
+#       handle-edit mode ('h') arms the key surface; dragging a painted 4x4
+#       key marker RETIMES it (the grab footprint IS the painted square; the
+#       commit routes through the core retime op - ONE snapshot per gesture):
+#       the saved document carries the retimed key element-wise, UNDO restores
+#       the prior time byte-exactly, the marker MOVES in the BMP (WARN-count
+#       probes at the old/new footprints, the untouched py-row markers stay
+#       neutral), determinism rerun.
+#   23. scenario AG (Arc D deepening part 14): the drag surface's refusal
+#       forms - malformed hook lines fail closed (badline: arity, out-of-window
+#       coordinates, negative tokens), UNARMED drags degrade to the EXACT R133
+#       click behavior (a splitter-zone press still refuses nopane; a timeline
+#       press still seeks), the play lock refuses every drag act mid-play
+#       (reason=playing - the uniformity precedent, armed BEFORE play so the
+#       Pass gate still fires), and a clean drag run passes STRICT mode.
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -3800,4 +3827,318 @@ set -e
 [ "$ADP_RC" = "0" ] || { echo "FAIL: scenario AD pixel probe"; exit 1; }
 echo "scenario AD green (rose border paints around the selected pane, Tab moves it, OFF reverts byte-identically, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 34 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario AE (Arc D deepening part 14): PANE-RESIZE SPLITTER DRAGGING.
+# The `drag` hook synthesizes EV_DOWN+EV_MOVE+EV_UP through the REAL pkg/ui
+# routing; the resize mode ('g') arms the splitter surface (the se_ptr_reply
+# Pass gate hands splitter-zone presses to the engine's drag-grip machinery;
+# View.on_drag delivers the Start/Move/End lifecycle). Witnesses: the tree|props
+# drag shrinks the tree LIVE (the boundary moves - probes flip on BOTH sides),
+# the preview|timeline drag grows the timeline through the LINKED split (the
+# bottom-anchored curve frame stays put while the pane top moves), markers pin
+# base/from/to/final, determinism rerun.
+# ---------------------------------------------------------------
+cat > "$WORK/ae_ctrl.script" <<'EOF'
+select 0
+key 103
+EOF
+cat > "$WORK/ae_h.script" <<'EOF'
+select 0
+key 103
+drag 284 300 260 300
+EOF
+cat > "$WORK/ae_v.script" <<'EOF'
+select 0
+key 103
+drag 800 330 800 350
+EOF
+mkdir -p "$WORK/runAEctrl" "$WORK/runAEh" "$WORK/runAEv" "$WORK/runAEh2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ae_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAEctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aectrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ae_h.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAEh" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aeh.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ae_v.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAEv" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aev.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ae_h.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAEh2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aeh2.out" 2>&1
+for f in aectrl aeh aev aeh2; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AE $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# The horizontal-splitter drag: base 276 -> to 252 (delta -24), final committed.
+grep -q "^\[se] drag start kind=splitter zone=treeprops pane=tree dim=w base=276" "$WORK/aeh.out" || { echo "FAIL: AE splitter-start marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=splitter zone=treeprops pane=tree dim=w from=276 to=252" "$WORK/aeh.out" || { echo "FAIL: AE splitter-move marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=splitter zone=treeprops final=252" "$WORK/aeh.out" || { echo "FAIL: AE splitter-end marker missing"; exit 1; }
+# The vertical linked-split drag: tl_h 236 -> 256 (delta +20); the marker pins
+# the TIMELINE side (the preview takes the VSUM complement - the applier's
+# invariant, oracle-pinned at core level).
+grep -q "^\[se] drag start kind=splitter zone=previewtl pane=timeline dim=h base=236" "$WORK/aev.out" || { echo "FAIL: AE v-splitter-start marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=splitter zone=previewtl pane=timeline dim=h from=236 to=256" "$WORK/aev.out" || { echo "FAIL: AE v-splitter-move marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=splitter zone=previewtl final=256" "$WORK/aev.out" || { echo "FAIL: AE v-splitter-end marker missing"; exit 1; }
+# FINE-GRAINED FORMS: dragdown/dragmove/dragup run the SAME lifecycle one event
+# per line (the grip survives the between-line invalidate - the engine's node
+# identity is stable across rebuilds); the absolute-positioning math lands the
+# same final geometry as the full form.
+cat > "$WORK/ae_fine.script" <<'EOF'
+select 0
+key 103
+dragdown 284 300
+dragmove 272 300
+dragmove 260 300
+dragup 260 300
+EOF
+mkdir -p "$WORK/runAEfine"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ae_fine.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAEfine" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/aefine.out" 2>&1
+grep -q "^\[se] checks green" "$WORK/aefine.out" || { echo "FAIL: scenario AE fine not green"; tail -5 "$WORK/aefine.out"; exit 1; }
+grep -q "^\[se] drag move kind=splitter zone=treeprops pane=tree dim=w from=276 to=264" "$WORK/aefine.out" || { echo "FAIL: AE fine-move-1 marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=splitter zone=treeprops pane=tree dim=w from=264 to=252" "$WORK/aefine.out" || { echo "FAIL: AE fine-move-2 marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=splitter zone=treeprops final=252" "$WORK/aefine.out" || { echo "FAIL: AE fine-end marker missing"; exit 1; }
+cmp "$WORK/runAEfine/scene_editor.bmp" "$WORK/runAEh/scene_editor.bmp" || { echo "FAIL: AE fine-form geometry differs from full-form"; exit 1; }
+# DETERMINISM: the horizontal-drag rerun byte-identical.
+cmp "$WORK/runAEh/scene_editor.bmp" "$WORK/runAEh2/scene_editor.bmp" || { echo "FAIL: scenario AE BMP not deterministic across runs"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(path, x, y):
+    data, off, w, h, row = read_bmp(path)
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return data[i + 2], data[i + 1], data[i]
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+BG = (22, 24, 30)      # frame background (the gaps paint it)
+PANEL = (30, 33, 42)   # pane panel fill
+DIM = (130, 136, 150)  # header/axis text
+ctrl = work + "/runAEctrl/scene_editor.bmp"
+hh = work + "/runAEh/scene_editor.bmp"
+vv = work + "/runAEv/scene_editor.bmp"
+# HORIZONTAL SPLITTER WITNESS: the tree|props gap moved from [280,288) to
+# [256,264) (tree_w 276 -> 252). x=260 was TREE PANEL, now GAP BG; x=284 was
+# GAP BG, now PROPS PANEL - the boundary moved and both sides flipped.
+assert px(ctrl, 260, 300) == PANEL, "ctrl tree-side probe missed (got %s)" % (px(ctrl, 260, 300),)
+assert px(hh, 260, 300) == BG, "dragged tree-side probe did not flip to BG (got %s)" % (px(hh, 260, 300),)
+assert px(ctrl, 284, 300) == BG, "ctrl gap-side probe missed (got %s)" % (px(ctrl, 284, 300),)
+assert px(hh, 284, 300) == PANEL, "dragged gap-side probe did not flip to PANEL (got %s)" % (px(hh, 284, 300),)
+# VERTICAL LINKED-SPLIT WITNESS: tl_h 236 -> 256 lifts the timeline top from
+# 340 to 320 (the bottom edge stays anchored at COL_BOTTOM). y=330 was GAP BG,
+# now TIMELINE PANEL; the header text ("ANIM TIMELINE" at tl_y+4) moved with
+# the pane top into the y [320,336) band (DIM-countable there, zero in ctrl).
+assert px(ctrl, 800, 330) == BG, "ctrl v-gap probe missed (got %s)" % (px(ctrl, 800, 330),)
+assert px(vv, 800, 330) == PANEL, "dragged v-gap probe did not flip to PANEL (got %s)" % (px(vv, 800, 330),)
+d_ctrl = count_color(ctrl, *DIM, y0=320, y1=336, x0=642, x1=760)
+d_v = count_color(vv, *DIM, y0=320, y1=336, x0=642, x1=760)
+print("ae dim px: ctrl=%d v=%d" % (d_ctrl, d_v))
+assert d_ctrl == 0, "ctrl painted DIM in the lifted-header band (%d)" % d_ctrl
+assert d_v > 0, "dragged frame has no DIM header pixels in the lifted band (%d)" % d_v
+# LINKED-SPLIT INVARIANT WITNESS (pixel face): the curve frame anchors to the
+# pane BOTTOM band (cv_y0 = tl_y + tl_h - 78 = 498 in BOTH runs) - the frame
+# top edge stays put while everything above it moved.
+assert px(ctrl, 700, 498) == DIM, "ctrl curve-frame-top probe missed (got %s)" % (px(ctrl, 700, 498),)
+assert px(vv, 700, 498) == DIM, "dragged curve-frame-top moved (invariant broken? got %s)" % (px(vv, 700, 498),)
+PYEOF
+AEP_RC=$?
+set -e
+[ "$AEP_RC" = "0" ] || { echo "FAIL: scenario AE pixel probe"; exit 1; }
+echo "scenario AE green (splitter drags resize panes live, linked split holds, fine forms match, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario AF (Arc D deepening part 14): TIMELINE KEY DRAGGING. The handle-
+# edit mode ('h') arms the key surface; dragging a painted 4x4 key marker
+# RETIMES it through the core retime op (ONE snapshot per gesture). Witnesses:
+# the saved document carries the retimed key element-wise, undo restores the
+# prior time byte-exactly, the marker MOVES in the BMP (WARN-count probes at
+# the old/new footprints; the untouched py-row markers stay neutral), the
+# fine-grained multi-line form retimes identically, determinism rerun.
+# ---------------------------------------------------------------
+cat > "$WORK/af_ctrl.script" <<'EOF'
+select 0
+animseek 0
+key 104
+EOF
+cat > "$WORK/af_drag.script" <<'EOF'
+select 0
+animseek 0
+key 104
+drag 674 406 810 406
+save AF_RETIMED
+EOF
+cat > "$WORK/af_undo.script" <<'EOF'
+select 0
+animseek 0
+key 104
+drag 674 406 810 406
+undo
+save AF_UNDONE
+EOF
+cat > "$WORK/af_fine.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 674 406
+dragmove 810 406
+dragup 810 406
+save AF_FINE
+EOF
+# Placeholder -> absolute path substitution (the scenario A idiom).
+sed -i '' "s|AF_RETIMED|$WORK/runAFdrag/AF_RETIMED|" "$WORK/af_drag.script" 2>/dev/null || sed -i "s|AF_RETIMED|$WORK/runAFdrag/AF_RETIMED|" "$WORK/af_drag.script"
+sed -i '' "s|AF_UNDONE|$WORK/runAFundo/AF_UNDONE|" "$WORK/af_undo.script" 2>/dev/null || sed -i "s|AF_UNDONE|$WORK/runAFundo/AF_UNDONE|" "$WORK/af_undo.script"
+sed -i '' "s|AF_FINE|$WORK/runAFfine/AF_FINE|" "$WORK/af_fine.script" 2>/dev/null || sed -i "s|AF_FINE|$WORK/runAFfine/AF_FINE|" "$WORK/af_fine.script"
+mkdir -p "$WORK/runAFctrl" "$WORK/runAFdrag" "$WORK/runAFundo" "$WORK/runAFdrag2" "$WORK/runAFfine"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/af_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAFctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/afctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/af_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAFdrag" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/afdrag.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/af_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAFundo" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/afundo.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/af_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAFdrag2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/afdrag2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/af_fine.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAFfine" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/affine.out" 2>&1
+for f in afctrl afdrag afundo afdrag2 affine; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AF $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# The grab resolved the PAINTED marker under the press (row 0 / px track / t=0)
+# and the commit retimed it to the pointer-mapped time (dyadic-exact t=1).
+grep -q "^\[se] drag start kind=key node=Root clip=walk ch=px t=0" "$WORK/afdrag.out" || { echo "FAIL: AF key-grab marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=key node=Root clip=walk ch=px from=0 to=1" "$WORK/afdrag.out" || { echo "FAIL: AF retime-commit marker missing"; exit 1; }
+# The retimed key persists ELEMENT-WISE in the saved document (t 0 -> 1; the
+# value rides verbatim).
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+d = json.load(open(work + "/runAFdrag/AF_RETIMED"))
+ts = [k["t"] for k in d["anims"][0]["tracks"][0]["keys"]]
+vs = [k["v"] for k in d["anims"][0]["tracks"][0]["keys"]]
+assert ts == [1.0, 2.0], "retimed keys wrong: %s" % (ts,)
+assert vs == [0.0, 4.0], "retimed values wrong (value must ride verbatim): %s" % (vs,)
+# The py track (row 1) stayed untouched - the drag targeted the px marker only.
+ts2 = [k["t"] for k in d["anims"][0]["tracks"][1]["keys"]]
+assert ts2 == [0.0, 2.0], "py track drifted: %s" % (ts2,)
+# UNDO CASCADE: the pre-retime document restores byte-for-byte.
+u = json.load(open(work + "/runAFundo/AF_UNDONE"))
+tu = [k["t"] for k in u["anims"][0]["tracks"][0]["keys"]]
+assert tu == [0.0, 2.0], "undo did not restore the prior time: %s" % (tu,)
+# The fine-grained multi-line form retimes IDENTICALLY (same document shape).
+f = json.load(open(work + "/runAFfine/AF_FINE"))
+tf = [k["t"] for k in f["anims"][0]["tracks"][0]["keys"]]
+assert tf == [1.0, 2.0], "fine-form retime differs: %s" % (tf,)
+print("af json witnesses ok (retime [1,2], undo [0,2], fine [1,2], py untouched)")
+PYEOF
+AFP_RC=$?
+set -e
+[ "$AFP_RC" = "0" ] || { echo "FAIL: scenario AF json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+WARN = (220, 120, 60)  # key-marker orange (render.blood WARN_*)
+ctrl = work + "/runAFctrl/scene_editor.bmp"
+dr = work + "/runAFdrag/scene_editor.bmp"
+# MARKER-MOVE WITNESS: the t=0 px marker's 4x4 footprint at x [672,676) y
+# [404,408) is FULL in the control and EMPTY after the retime; the new
+# footprint at x [808,812) is the mirror image. (The white scrub cursor at
+# x=674 paints OVER nothing in the dragged run - the marker left; the cursor
+# pixel column itself is CUR white, never WARN, so the counts stay clean.)
+c_old = count_color(ctrl, *WARN, y0=404, y1=408, x0=672, x1=676)
+d_old = count_color(dr, *WARN, y0=404, y1=408, x0=672, x1=676)
+c_new = count_color(ctrl, *WARN, y0=404, y1=408, x0=808, x1=812)
+d_new = count_color(dr, *WARN, y0=404, y1=408, x0=808, x1=812)
+print("af warn px: old ctrl=%d drag=%d | new ctrl=%d drag=%d" % (c_old, d_old, c_new, d_new))
+assert c_old == 16, "ctrl marker footprint incomplete (%d)" % c_old
+assert d_old == 0, "dragged run kept the old marker (%d)" % d_old
+assert c_new == 0, "ctrl painted the new footprint (%d)" % c_new
+assert d_new == 16, "dragged run's new marker footprint incomplete (%d)" % d_new
+# NEUTRALITY SUB-WITNESS: the py-row (row 1) markers - untouched by the px
+# retime - keep their full footprints in BOTH runs.
+c_py = count_color(ctrl, *WARN, y0=426, y1=430, x0=672, x1=676)
+d_py = count_color(dr, *WARN, y0=426, y1=430, x0=672, x1=676)
+assert c_py == 16 and d_py == 16, "py-row markers drifted (ctrl=%d drag=%d)" % (c_py, d_py)
+PYEOF
+AFQ_RC=$?
+set -e
+[ "$AFQ_RC" = "0" ] || { echo "FAIL: scenario AF pixel probe"; exit 1; }
+# DETERMINISM: the retime rerun byte-identical.
+cmp "$WORK/runAFdrag/scene_editor.bmp" "$WORK/runAFdrag2/scene_editor.bmp" || { echo "FAIL: scenario AF BMP not deterministic across runs"; exit 1; }
+echo "scenario AF green (key drag retimes via the core op, undo cascade exact, marker moves in BMP, py row neutral, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario AG (Arc D deepening part 14): the drag surface's refusal forms.
+# Malformed hook lines fail closed (badline); UNARMED drags degrade to the
+# EXACT R133 click behavior (the additive-witness contract at the interaction
+# layer); the play lock refuses every drag act mid-play (armed BEFORE play so
+# the Pass gate still fires - the uniformity precedent); a clean drag run
+# passes STRICT mode (pinned by AE/AF above).
+# ---------------------------------------------------------------
+cat > "$WORK/ag_bad.script" <<'EOF'
+select 0
+drag 10 20
+drag 1000 300 200 300
+drag -5 300 200 300
+dragdown 10
+EOF
+mkdir -p "$WORK/runAGbad"
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ag_bad.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAGbad" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/agbad.out" 2>&1
+AGBAD_RC=$?
+set -e
+[ "$AGBAD_RC" = "1" ] || { echo "FAIL: scenario AG bad-line run should exit 1 under strict"; tail -5 "$WORK/agbad.out"; exit 1; }
+grep -q "^\[se] badline line=1 text=drag 10 20" "$WORK/agbad.out" || { echo "FAIL: AG arity badline missing"; exit 1; }
+grep -q "^\[se] badline line=2 text=drag 1000 300 200 300" "$WORK/agbad.out" || { echo "FAIL: AG out-of-window badline missing"; exit 1; }
+grep -q "^\[se] badline line=3 text=drag -5 300 200 300" "$WORK/agbad.out" || { echo "FAIL: AG negative-token badline missing"; exit 1; }
+grep -q "^\[se] badline line=4 text=dragdown 10" "$WORK/agbad.out" || { echo "FAIL: AG fine-form arity badline missing"; exit 1; }
+# UNARMED DEGRADATION: without 'g'/'h' armed, a drag injection behaves exactly
+# like the R133 pointer hook - the splitter-zone press refuses nopane (the
+# click router owns it), and a timeline press SEEKS (the click resolution).
+cat > "$WORK/ag_unarm.script" <<'EOF'
+select 0
+drag 284 300 260 300
+drag 810 420 820 420
+EOF
+mkdir -p "$WORK/runAGunarm"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ag_unarm.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAGunarm" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/agunarm.out" 2>&1
+grep -q "^\[se] checks green" "$WORK/agunarm.out" || { echo "FAIL: scenario AG unarm not green"; tail -5 "$WORK/agunarm.out"; exit 1; }
+grep -q "^\[se] refused op=click x=284 y=300 reason=nopane" "$WORK/agunarm.out" || { echo "FAIL: AG unarm splitter-zone click refusal missing"; exit 1; }
+grep -q "^\[se] refused line=1 op=drag rc=1" "$WORK/agunarm.out" || { echo "FAIL: AG unarm drag-line refusal count missing"; exit 1; }
+grep -q "^\[se] click timeline x=810 y=420 t=1" "$WORK/agunarm.out" || { echo "FAIL: AG unarm timeline seek missing"; exit 1; }
+grep -q "^\[se] anim seek t=1 from=0" "$WORK/agunarm.out" || { echo "FAIL: AG unarm inner seek marker missing"; exit 1; }
+# PLAY LOCK: arm the splitter surface BEFORE play, then drag mid-play - the
+# drag act refuses reason=playing (the blanket pseudo-range lock; the layout
+# stays frozen exactly like every other authoring family).
+cat > "$WORK/ag_play.script" <<'EOF'
+select 0
+key 103
+play
+drag 284 300 260 300
+stop
+EOF
+mkdir -p "$WORK/runAGplay"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ag_play.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAGplay" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/agplay.out" 2>&1
+grep -q "^\[se] play started" "$WORK/agplay.out" || { echo "FAIL: AG play-started marker missing"; tail -5 "$WORK/agplay.out"; exit 1; }
+grep -q "^\[se] refused op=dragstart reason=playing" "$WORK/agplay.out" || { echo "FAIL: AG play-lock drag refusal missing"; exit 1; }
+grep -q "^\[se] refused line=3 op=drag rc=1" "$WORK/agplay.out" || { echo "FAIL: AG play-lock drag-line refusal count missing"; exit 1; }
+echo "scenario AG green (badline gates fail closed, unarmed drags degrade to R133 clicks, play lock refuses drag acts)"
+
+echo "scene-editor check: all stages green (core oracles + 37 headless scenarios)"

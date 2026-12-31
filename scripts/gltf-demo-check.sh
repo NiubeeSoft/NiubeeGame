@@ -98,6 +98,21 @@
 # - grepped on BOTH legs. The material scene's BMP travels as [gd] hex7=... for
 # the same cross-leg byte-identity contract.
 #
+# PART-10 RENDERING-FIDELITY WITNESSES (Arc A deepening part 10): the GD9
+# fidelity scene witnesses the sw3d lane's two closed gaps. F-a fid-distort:
+# the tilted stripe quad renders in an ISOLATED pass under a hand-crafted
+# DYADIC vp (bit-exact generator oracle); two pinned pixels are where the
+# AFFINE tree (pre-part-10) lands on a DIFFERENT stripe texel than the
+# PERSPECTIVE-CORRECT tree - the binary pins the perspective oracle bytes and
+# prints the affine-would tuple; THIS SCRIPT re-derives the inequality
+# shell-side (want != aff per probe - dropping the w-correction fires it).
+# F-b fid-alpha: the translucent gray quad (baseColorFactor alpha 0.5, unlit)
+# blends src-over onto the clear color to the oracle (71,72,76 over (16,18,26))
+# while the OPAQUE TWIN (identical factors, alpha 1.0) renders (127,127,127) -
+# the pair proves albedo_a is CONSUMED. F-c fid-det: double render byte-
+# identical - grepped on BOTH legs. The fidelity scene's BMP travels as
+# [gd] hex8=... for the same cross-leg byte-identity contract.
+#
 # GPU LEG (third build, native-only): gltf.demo.gpu.main uploads the decoded
 # pixels through nh_upload_atlas, draws through the host 3D mesh lane (which
 # samples the uploaded texture per-fragment), composites and reads the
@@ -105,6 +120,15 @@
 # reached the GPU-sampled render. Host verification lives HERE (check script),
 # never in Blood tests (dyld/GPU-less CI rule); the leg runs through
 # scripts/with-wgpu.sh (the package now links wgpu-native via niubee.host).
+# ROUND-134 EXTENSION (the import arc's GPU-lane crossover): the same leg
+# re-renders the imported quad through the material-aware DEFAULT fragment
+# stage (fs_mesh binding 6 MatU) under exact-oracle lighting - mat-degenerate
+# (default-state raw-texel bytes), mat-bridge (the IMPORTED material record
+# crosses the setter family, byte-identical), mat-albedo (factor x texture,
+# four exact quadrant probes), mat-emissive (addition oracle + zero-inert
+# override), mat-unlit (flat oracle + light-direction invariance +
+# flag-consumed control), mat-det (twin-render identity). The standing [gdg]
+# lines stay BYTE-IDENTICAL (measured diff against the pre-change capture).
 # Exits non-zero on any mismatch.
 set -eu
 cd "$(dirname "$0")/.."
@@ -234,6 +258,33 @@ NB7=$(sed -n 's/^\[gd\] bmp7-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
 [ -n "$NB7" ] || { echo "FAIL: native bmp7-bytes line missing"; exit 1; }
 FS7=$(wc -c < "$WORK/gltf_demo_mat.bmp" | tr -d ' ')
 [ "$FS7" = "$NB7" ] || { echo "FAIL: mat bmp file size $FS7 != declared $NB7"; exit 1; }
+# ---- PART-10 rendering-fidelity witnesses (F series, native leg) ----
+# RENDER-LEVEL: perspective-correct interpolation (the distortion oracle at
+# pixels where the affine tree would sample a different stripe texel) +
+# alpha blending (src-over oracle + opaque-twin contrast).
+grep -q "\[gd\] fid-import=true nodes=1/1 meshes=3/3 mats=3/3 texs=1/1 matmap=true" "$WORK/native.out" || { echo "FAIL: fidelity scene import shape + record-material map"; exit 1; }
+grep -q "\[gd\] fid-distort=true" "$WORK/native.out" || { echo "FAIL: perspective-correct distortion oracle pixels"; exit 1; }
+# Shell-side re-derivation of the discrimination proof: at EVERY pinned
+# distortion probe the affine-would tuple must DIFFER from the perspective
+# oracle (a lane that dropped the w-correction renders the affine bytes and
+# the binary's own assert fires; this independently pins that the probes are
+# discriminating at all - a non-discriminating probe pair would make the
+# binary's assert vacuous).
+for PRB in 0 1; do
+    WNT=$(sed -nE "s/^\\[gd\\] fid-distort-probe${PRB}=\\([0-9]+,[0-9]+,[0-9]+\\) want=\\(([0-9]+),([0-9]+),([0-9]+)\\) aff=\\(.*$/\\1,\\2,\\3/p" "$WORK/native.out")
+    AFF=$(sed -nE "s/^\\[gd\\] fid-distort-probe${PRB}=\\([0-9]+,[0-9]+,[0-9]+\\) want=\\([0-9]+,[0-9]+,[0-9]+\\) aff=\\(([0-9]+),([0-9]+),([0-9]+)\\)$/\\1,\\2,\\3/p" "$WORK/native.out")
+    [ -n "$WNT" ] || { echo "FAIL: fid-distort-probe${PRB} want tuple missing"; exit 1; }
+    [ -n "$AFF" ] || { echo "FAIL: fid-distort-probe${PRB} aff tuple missing"; exit 1; }
+    [ "$WNT" != "$AFF" ] || { echo "FAIL: fid-distort-probe${PRB} not discriminating (want == aff)"; exit 1; }
+done
+grep -q "\[gd\] fid-alpha=true" "$WORK/native.out" || { echo "FAIL: alpha src-over blend oracle + opaque-twin contrast"; exit 1; }
+grep -q "\[gd\] fid-det=true" "$WORK/native.out" || { echo "FAIL: fidelity render determinism"; exit 1; }
+grep -q "\[gd\] bmp8=written" "$WORK/native.out" || { echo "FAIL: fidelity BMP export missing"; exit 1; }
+test -s "$WORK/gltf_demo_fid.bmp" || { echo "FAIL: gltf_demo_fid.bmp missing"; exit 1; }
+NB8=$(sed -n 's/^\[gd\] bmp8-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
+[ -n "$NB8" ] || { echo "FAIL: native bmp8-bytes line missing"; exit 1; }
+FS8=$(wc -c < "$WORK/gltf_demo_fid.bmp" | tr -d ' ')
+[ "$FS8" = "$NB8" ] || { echo "FAIL: fid bmp file size $FS8 != declared $NB8"; exit 1; }
 
 # wasip1 dual-build leg (skin-demo template): the import+render pipeline is
 # timing-free and host-free - no std.perf/clock, no filesystem, no argv - and
@@ -295,6 +346,20 @@ grep -q "\[gd\] mat-unlit=true flag-consumed=true light-inv=true lit-differs=tru
 grep -q "\[gd\] mat-pbr=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 metallic/roughness consumption"; exit 1; }
 grep -q "\[gd\] mat-det=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 material render determinism"; exit 1; }
 grep -q "\[gd\] bmp7=memory" "$WORK/wasi.out" || { echo "FAIL: wasip1 in-memory material leg marker missing"; exit 1; }
+
+# ---- part-10 rendering-fidelity witnesses (F series, wasip1 leg) ----
+grep -q "\[gd\] fid-import=true nodes=1/1 meshes=3/3 mats=3/3 texs=1/1 matmap=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 fidelity scene import shape"; exit 1; }
+grep -q "\[gd\] fid-distort=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 perspective-correct distortion oracle"; exit 1; }
+for PRB in 0 1; do
+    WNT=$(sed -nE "s/^\\[gd\\] fid-distort-probe${PRB}=\\([0-9]+,[0-9]+,[0-9]+\\) want=\\(([0-9]+),([0-9]+),([0-9]+)\\) aff=\\(.*$/\\1,\\2,\\3/p" "$WORK/wasi.out")
+    AFF=$(sed -nE "s/^\\[gd\\] fid-distort-probe${PRB}=\\([0-9]+,[0-9]+,[0-9]+\\) want=\\([0-9]+,[0-9]+,[0-9]+\\) aff=\\(([0-9]+),([0-9]+),([0-9]+)\\)$/\\1,\\2,\\3/p" "$WORK/wasi.out")
+    [ -n "$WNT" ] || { echo "FAIL: wasip1 fid-distort-probe${PRB} want tuple missing"; exit 1; }
+    [ -n "$AFF" ] || { echo "FAIL: wasip1 fid-distort-probe${PRB} aff tuple missing"; exit 1; }
+    [ "$WNT" != "$AFF" ] || { echo "FAIL: wasip1 fid-distort-probe${PRB} not discriminating"; exit 1; }
+done
+grep -q "\[gd\] fid-alpha=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 alpha blend oracle"; exit 1; }
+grep -q "\[gd\] fid-det=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 fidelity determinism"; exit 1; }
+grep -q "\[gd\] bmp8=memory" "$WORK/wasi.out" || { echo "FAIL: wasip1 in-memory fidelity leg marker missing"; exit 1; }
 
 # ---- part-8 witnesses (V series, native + wasip1 legs) ----
 # IMPORT-LEVEL ONLY (no render path honors a slot yet - the unlit precedent:
@@ -364,6 +429,13 @@ WHEX7=$(sed -n "s/^\[gd\] hex7=\(.*\)$/\1/p" "$WORK/wasi.out")
 [ -n "$WHEX7" ] || { echo "FAIL: wasip1 hex7 payload missing"; exit 1; }
 [ "$NHEX7" = "$WHEX7" ] || { echo "FAIL: material BMP bytes diverge across legs"; exit 1; }
 [ "${#NHEX7}" = "$((NB7 * 2))" ] || { echo "FAIL: hex7 payload length != 2x declared bmp7-bytes"; exit 1; }
+# Fidelity-scene BMP: same cross-leg identity contract (hex8).
+NHEX8=$(sed -n "s/^\[gd\] hex8=\(.*\)$/\1/p" "$WORK/native.out")
+WHEX8=$(sed -n "s/^\[gd\] hex8=\(.*\)$/\1/p" "$WORK/wasi.out")
+[ -n "$NHEX8" ] || { echo "FAIL: native hex8 payload missing"; exit 1; }
+[ -n "$WHEX8" ] || { echo "FAIL: wasip1 hex8 payload missing"; exit 1; }
+[ "$NHEX8" = "$WHEX8" ] || { echo "FAIL: fidelity BMP bytes diverge across legs"; exit 1; }
+[ "${#NHEX8}" = "$((NB8 * 2))" ] || { echo "FAIL: hex8 payload length != 2x declared bmp8-bytes"; exit 1; }
 
 # ---- GPU leg (native-only): decoded pixels -> nh_upload_atlas -> GPU mesh
 # lane samples them -> composite -> readback proves the quadrant colors.
@@ -380,6 +452,20 @@ grep -q "\[gdg\] dims=256x256 dims-ok=true" "$WORK/gpu.out" || { echo "FAIL: GPU
 grep -q "\[gdg\] upload=1" "$WORK/gpu.out" || { echo "FAIL: GPU leg atlas upload"; exit 1; }
 grep -q "\[gdg\] draw=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg mesh draw"; exit 1; }
 grep -q "\[gdg\] quads=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg sampled-texture pixels"; exit 1; }
+# ---- Round-134 GPU-lane material witnesses (native GPU leg) ----
+# The import arc's crossover: the GPU mesh lane's DEFAULT fragment stage now
+# consumes the material state (albedo x texture + additive emission + unlit
+# bypass) and the import records bridge to it. EXACT-BYTE oracles (the
+# in-binary design note documents the k=1.0-exact lighting + integer-product
+# derivations); the standing [gdg] lines above stay byte-identical.
+grep -q "\[gdg\] mat-degenerate=true tl=(200,40,40) tr=(40,160,60) bl=(40,80,200) br=(200,180,40)" "$WORK/gpu.out" || { echo "FAIL: GPU leg material degenerate oracle (default-state raw texels)"; exit 1; }
+grep -q "\[gdg\] mat-bridge=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg material bridge neutrality (imported record == default state)"; exit 1; }
+grep -q "\[gdg\] mat-albedo=true tl=(100,40,10) tr=(20,160,15) bl=(20,80,50) br=(100,180,10)" "$WORK/gpu.out" || { echo "FAIL: GPU leg albedo x texture exact oracle"; exit 1; }
+grep -q "\[gdg\] mat-emissive-oracle=true tl=(251,103,91) tr=(91,223,111) bl=(91,143,251) br=(251,243,91)" "$WORK/gpu.out" || { echo "FAIL: GPU leg emission addition exact oracle"; exit 1; }
+grep -q "\[gdg\] mat-emissive=true adds=true zero-inert=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg emission zero-inert override"; exit 1; }
+grep -q "\[gdg\] mat-unlit-oracle=true light-inv=true tl=(80,32,8) tr=(16,128,12) bl=(16,64,40) br=(80,144,8)" "$WORK/gpu.out" || { echo "FAIL: GPU leg unlit flat oracle + light invariance"; exit 1; }
+grep -q "\[gdg\] mat-unlit-control=true flag-consumed=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg unlit flag consumption (k=0.5 control differs)"; exit 1; }
+grep -q "\[gdg\] mat-det=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg material determinism"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE and MATERIAL-LANE scenes) + GPU leg green (upload -> sampled render)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism)"

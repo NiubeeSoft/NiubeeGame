@@ -315,6 +315,7 @@ test "sw3d-mat: gltf_mat_to_sw3d maps every knob (use_tex from base_tex)" {
     assert sm.albedo_r == 0.25f32
     assert sm.albedo_g == 0.5f32
     assert sm.albedo_b == 0.75f32
+    assert sm.albedo_a == 1.0f32
     assert sm.metallic == 0.3f32
     assert sm.roughness == 0.7f32
     assert sm.emission_r == 0.125f32
@@ -327,6 +328,7 @@ test "sw3d-mat: gltf_mat_to_sw3d maps every knob (use_tex from base_tex)" {
     assert !sm2.use_tex
     assert !sm2.unlit
     assert sm2.albedo_r == 1.0f32
+    assert sm2.albedo_a == 0.5f32
     assert sm2.roughness == 0.5f32
 }
 
@@ -389,6 +391,346 @@ test "sw3d-mat: material renders are byte-deterministic" {
     let da = Vec.filled<f32>(48u64 * 48u64, 1.0f32)
     fb_draw_mesh_3d_sw_mat(mut fa, m, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.3f32, mut da, atlas.view_of(), 8u64, 8u64, mat)
     let fb2 = fb_new(48u64, 48u64)
+    let db = Vec.filled<f32>(48u64 * 48u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb2, m, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.3f32, mut db, atlas.view_of(), 8u64, 8u64, mat)
+    let i = 0u64
+    while i < fa.px.len() {
+        assert fa.px[i] == fb2.px[i]
+        i = i + 1u64
+    }
+    let painted = 0u64
+    let j = 0u64
+    while j < fa.px.len() {
+        if fa.px[j + 3u64] == 255u8 && (fa.px[j] != 0u8 || fa.px[j + 1u64] != 0u8 || fa.px[j + 2u64] != 0u8) {
+            painted = painted + 1u64
+        }
+        j = j + 4u64
+    }
+    assert painted > 100u64
+}
+
+// ---------------------------------------------------------------------------
+// RENDERING-FIDELITY witnesses (Arc A deepening part 10): perspective-correct
+// interpolation + alpha blending. The distortion oracle is HAND-COMPUTED with
+// exact rationals (every input dyadic: screen coords half-integers, edge
+// functions integer multiples, clip w in {1, 2}); the blend oracles are
+// dyadic-exact f32 trees over a white (255/255 = 1.0 exact) background.
+// Every comparison is element-wise; nothing here touches the pre-existing
+// witnesses (additive slice - the part-9 suite above is untouched).
+// ---------------------------------------------------------------------------
+
+/// The part-10 distortion witness vp (hand-crafted, column-major):
+/// cx = 0.5x, cy = 0.5y, cz = 0, cw = 2 + 0.5z. Clip w lands EXACTLY on
+/// 1.0 (z = -2) or 2.0 (z = 0), so 1/w is dyadic (1.0 / 0.5) and the whole
+/// interpolation tree reduces to exact rational arithmetic. cz = 0 puts every
+/// fragment at ndc z = 0 (depth-free uv test; first-drawn triangle wins
+/// shared-edge pixels deterministically).
+fn swfid_vp_tilt() -> Mat4 {
+    return Mat4 { m: [0.5f32, 0.0f32, 0.0f32, 0.0f32,
+                      0.0f32, 0.5f32, 0.0f32, 0.0f32,
+                      0.0f32, 0.0f32, 0.0f32, 0.5f32,
+                      0.0f32, 0.0f32, 0.0f32, 2.0f32] }
+}
+
+/// The tilted quad: corners V0(-1,-1,-2) V1(1,-1,-2) V2(1,1,0) V3(-1,1,0)
+/// (plane z = y - 1), uv u along x / v along y spanning [0,1]^2, CCW winding
+/// like swmq_full. Screen projection (fb 64x64): V0 (16,48) V1 (48,48)
+/// V2 (40,24) V3 (24,24) - the near (w=1) bottom edge spans 32px, the far
+/// (w=2) top edge only 16px: the classic perspective trapezoid.
+fn swfid_tilt_quad() -> Mesh {
+    let m = mesh_new()
+    mesh_add_vert(mut m, v3(-1.0f32, -1.0f32, -2.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    mesh_add_vert(mut m, v3(1.0f32, -1.0f32, -2.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32)
+    mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 1.0f32)
+    mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 3u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 1u16)
+    return m
+}
+
+/// 2x1 atlas [RED, GREEN] (the material-lane sampler's explicit-dimension
+/// domain: texel = floor(su * 2), CLAMP-to-edge).
+fn swfid_rg_atlas() -> Vec<u8> {
+    let a = Vec.filled<u8>(8u64, 0u8)
+    a[0u64] = 255u8
+    a[3u64] = 255u8
+    a[5u64] = 255u8
+    a[7u64] = 255u8
+    return a
+}
+
+/// Full 256x256 atlas for the LEGACY entry's fixed-domain sampler
+/// (sw_atlas_rgb: BOTH axes scale by ATLAS_N*ATLAS_TILE = 256 and clamp to
+/// aw - the caller contract is a SQUARE-domain atlas): every row is left
+/// half RED / right half GREEN, boundary at ix = 128. The quad's v in [0,1]
+/// routes into any row; rows are identical so v never matters.
+fn swfid_legacy_rg_atlas() -> Vec<u8> {
+    let a = Vec.filled<u8>(256u64 * 256u64 * 4u64, 0u8)
+    let y = 0u64
+    while y < 256u64 {
+        let x = 0u64
+        while x < 256u64 {
+            let i = (y * 256u64 + x) * 4u64
+            if x < 128u64 { a[i] = 255u8 } else { a[i + 1u64] = 255u8 }
+            a[i + 3u64] = 255u8
+            x = x + 1u64
+        }
+        y = y + 1u64
+    }
+    return a
+}
+
+/// Uniform RGBA atlas (per-texel alpha control for the blend composition).
+fn swfid_atlas_a(w: u64, h: u64, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let t = Vec.filled<u8>(w * h * 4u64, 0u8)
+    let i = 0u64
+    while i < t.len() {
+        t[i] = r
+        t[i + 1u64] = g
+        t[i + 2u64] = b
+        t[i + 3u64] = a
+        i = i + 4u64
+    }
+    return t
+}
+
+test "sw3d-fid: perspective-correct uv removes the affine warp (hand-computed exact)" {
+    // THE distortion witness, hand-computed with exact rationals. Pixel
+    // (30,35), center (30.5, 35.5), covered by triangle V0,V2,V1 = screen
+    // (16,48),(40,24),(48,48): area = 768, edge functions (d0,d1,d2) =
+    // (48, 320, 400) -> barycentrics wa = 5/12, wb = 25/48, wc = 1/16
+    // (sum exactly 1). Vertex 1/w: V0 = 1 (w=1), V2 = 1/2 (w=2), V1 = 1.
+    //   AFFINE u      = 25/48 + 1/16 = 7/12  ~= 0.5833 -> texel 1 (GREEN)
+    //   PERSPECTIVE u = (25/96 + 1/16) / (71/96) = 31/71 ~= 0.4366 -> texel 0 (RED)
+    // The two trees land on DIFFERENT texels here (margins 0.167 / 0.127 in
+    // u*2 space - >> the ~1e-7 f32 noise): the pinned RED byte is the
+    // perspective-correct answer; dropping the w-correction flips it to
+    // GREEN (the mutation teeth). Agreeing pixels (44,44) GREEN and (20,45)
+    // RED hold under BOTH trees (sanity against a wholesale uv break).
+    // Ambient 1.0 pins k = 1 exactly, so out = texel bytes verbatim.
+    let m = swfid_tilt_quad()
+    let mat = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: true }
+    let atlas = swfid_rg_atlas()
+    let fb = fb_new(64u64, 64u64)
+    let depth = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let n = fb_draw_mesh_3d_sw_mat(mut fb, m, swfid_vp_tilt(), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut depth, atlas.view_of(), 2u64, 1u64, mat)
+    assert n == 2u64
+    // Straddling pixel: perspective-correct RED (affine would paint GREEN).
+    assert swpix(fb, 30u64, 35u64, 0u64) == 255u8
+    assert swpix(fb, 30u64, 35u64, 1u64) == 0u8
+    assert swpix(fb, 30u64, 35u64, 2u64) == 0u8
+    assert swpix(fb, 30u64, 35u64, 3u64) == 255u8
+    // Agreeing pixels (both trees): right GREEN, left RED.
+    assert swpix(fb, 44u64, 44u64, 0u64) == 0u8
+    assert swpix(fb, 44u64, 44u64, 1u64) == 255u8
+    assert swpix(fb, 20u64, 45u64, 0u64) == 255u8
+    assert swpix(fb, 20u64, 45u64, 1u64) == 0u8
+    // The LEGACY entry carries the same fix: its fixed-domain sampler maps
+    // su_pc = 31/71 to ix = floor(31/71*256) = 111 < 128 (RED) while the
+    // affine tree would land ix = floor(7/12*256) = 149 >= 128 (GREEN).
+    let lmat_atlas = swfid_legacy_rg_atlas()
+    let fb2 = fb_new(64u64, 64u64)
+    let depth2 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let n2 = fb_draw_mesh_3d_sw(mut fb2, m, swfid_vp_tilt(), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut depth2, lmat_atlas.view_of(), 256u64)
+    assert n2 == 2u64
+    assert swpix(fb2, 30u64, 35u64, 0u64) == 255u8
+    assert swpix(fb2, 30u64, 35u64, 1u64) == 0u8
+    assert swpix(fb2, 44u64, 44u64, 1u64) == 255u8
+    assert swpix(fb2, 20u64, 45u64, 0u64) == 255u8
+}
+
+test "sw3d-fid: alpha src-over blend exact over white (dyadic hand-computed)" {
+    // Unlit flat albedo (0.25, 0.5, 0.75) at coverage 0.5 over a WHITE
+    // background: every f32 op in the tree is exact (255/255 = 1.0; 0.25/
+    // 0.5/0.75 dyadic; 0.5 coverage dyadic), so
+    //   out = src*0.5 + 1.0*0.5 = (0.625, 0.75, 0.875)
+    //   bytes = trunc(*255) = (159, 191, 223)  (159.375 / 191.25 / 223.125)
+    // The dst alpha channel is untouched (lane buffers carry 255).
+    let m = swmq_full()
+    let mat = Sw3DMat { albedo_r: 0.25f32, albedo_g: 0.5f32, albedo_b: 0.75f32, albedo_a: 0.5f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: false }
+    let fb = fb_new(64u64, 64u64)
+    fb_clear(mut fb, 255u8, 255u8, 255u8)
+    let depth = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let n = fb_draw_mesh_3d_sw_mat(mut fb, m, swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut depth, Vec.filled<u8>(4u64, 255u8).view_of(), 1u64, 1u64, mat)
+    assert n == 2u64
+    assert swpix(fb, 32u64, 32u64, 0u64) == 159u8
+    assert swpix(fb, 32u64, 32u64, 1u64) == 191u8
+    assert swpix(fb, 32u64, 32u64, 2u64) == 223u8
+    assert swpix(fb, 32u64, 32u64, 3u64) == 255u8
+    assert swpix(fb, 1u64, 62u64, 0u64) == 159u8
+    assert swpix(fb, 62u64, 1u64, 2u64) == 223u8
+    // Coverage 1.0 takes the OPAQUE path (pre-part-10 bytes): (0.25, 0.5,
+    // 0.75)*255 truncated = (63, 127, 191); the background is gone.
+    let mat_o = Sw3DMat { albedo_r: 0.25f32, albedo_g: 0.5f32, albedo_b: 0.75f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: false }
+    let fbo = fb_new(64u64, 64u64)
+    fb_clear(mut fbo, 255u8, 255u8, 255u8)
+    let doo = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbo, m, swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut doo, Vec.filled<u8>(4u64, 255u8).view_of(), 1u64, 1u64, mat_o)
+    assert swpix(fbo, 32u64, 32u64, 0u64) == 63u8
+    assert swpix(fbo, 32u64, 32u64, 1u64) == 127u8
+    assert swpix(fbo, 32u64, 32u64, 2u64) == 191u8
+    // Coverage 0.0: out = src*0 + dst*1 = dst EXACTLY - the white background
+    // survives byte-for-byte (the fragment is fully transparent).
+    let mat_z = Sw3DMat { albedo_r: 0.25f32, albedo_g: 0.5f32, albedo_b: 0.75f32, albedo_a: 0.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: false }
+    let fbz = fb_new(64u64, 64u64)
+    fb_clear(mut fbz, 255u8, 255u8, 255u8)
+    let dz = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbz, m, swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut dz, Vec.filled<u8>(4u64, 255u8).view_of(), 1u64, 1u64, mat_z)
+    assert swpix(fbz, 32u64, 32u64, 0u64) == 255u8
+    assert swpix(fbz, 32u64, 32u64, 1u64) == 255u8
+    assert swpix(fbz, 32u64, 32u64, 2u64) == 255u8
+    // Negative coverage clamps fail-safe to 0 (a convex combination outside
+    // [0,1] is meaningless): the background survives identically.
+    let mat_neg = Sw3DMat { albedo_r: 0.25f32, albedo_g: 0.5f32, albedo_b: 0.75f32, albedo_a: -0.5f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: false }
+    let fbn = fb_new(64u64, 64u64)
+    fb_clear(mut fbn, 255u8, 255u8, 255u8)
+    let dn = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbn, m, swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut dn, Vec.filled<u8>(4u64, 255u8).view_of(), 1u64, 1u64, mat_neg)
+    assert swpix(fbn, 32u64, 32u64, 0u64) == 255u8
+    assert swpix(fbn, 32u64, 32u64, 1u64) == 255u8
+    assert swpix(fbn, 32u64, 32u64, 2u64) == 255u8
+    // The PBR entry SHARES the unlit bypass rule (out = base + emission), so
+    // the SAME scene through fb_draw_mesh_3d_sw_pbr_mat blends to the SAME
+    // exact bytes - the blend integration is proven for both material entries.
+    let fbp = fb_new(64u64, 64u64)
+    fb_clear(mut fbp, 255u8, 255u8, 255u8)
+    let dp = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbp, m, swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut dp, Vec.filled<u8>(4u64, 255u8).view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat)
+    assert swpix(fbp, 32u64, 32u64, 0u64) == 159u8
+    assert swpix(fbp, 32u64, 32u64, 1u64) == 191u8
+    assert swpix(fbp, 32u64, 32u64, 2u64) == 223u8
+}
+
+test "sw3d-fid: transparent blends without depth write; opaque occludes (convention)" {
+    // The documented MVP convention, pinned in three passes (identity vp:
+    // ndc z = world z; billboards at z = -0.5 / -0.75 / -0.6 / +0.5 / -0.25).
+    // Pass 1: opaque RED (z=-0.5) writes depth; transparent BLUE (z=-0.75,
+    // coverage 0.5) passes the test and blends src-over: out = 0.5*(0,0,1) +
+    // 0.5*(1,0,0) = (0.5, 0, 0.5) -> (127, 0, 127) exact (255/255 = 1.0).
+    // Then opaque GREEN (z=-0.6) STILL passes against the stored -0.5 - proof
+    // the transparent fragment did NOT write depth (had it written -0.75,
+    // GREEN's -0.6 would fail and the pixel would stay (127,0,127): the
+    // mutation teeth).
+    let ident = swmq_ident()
+    let red = Sw3DMat { albedo_r: 1.0f32, albedo_g: 0.0f32, albedo_b: 0.0f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: false }
+    let blue_t = Sw3DMat { albedo_r: 0.0f32, albedo_g: 0.0f32, albedo_b: 1.0f32, albedo_a: 0.5f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: false }
+    let green = Sw3DMat { albedo_r: 0.0f32, albedo_g: 1.0f32, albedo_b: 0.0f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: false }
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let qa = billboard_quad(v3(0.0f32, 0.0f32, -0.5f32), v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 2.0f32, 4u64)
+    let qb = billboard_quad(v3(0.0f32, 0.0f32, -0.75f32), v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 2.0f32, 4u64)
+    let qc = billboard_quad(v3(0.0f32, 0.0f32, -0.6f32), v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 2.0f32, 4u64)
+    let fb1 = fb_new(32u64, 32u64)
+    let d1 = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb1, qa, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut d1, white.view_of(), 1u64, 1u64, red)
+    fb_draw_mesh_3d_sw_mat(mut fb1, qb, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut d1, white.view_of(), 1u64, 1u64, blue_t)
+    assert swpix(fb1, 16u64, 16u64, 0u64) == 127u8
+    assert swpix(fb1, 16u64, 16u64, 1u64) == 0u8
+    assert swpix(fb1, 16u64, 16u64, 2u64) == 127u8
+    fb_draw_mesh_3d_sw_mat(mut fb1, qc, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut d1, white.view_of(), 1u64, 1u64, green)
+    assert swpix(fb1, 16u64, 16u64, 0u64) == 0u8
+    assert swpix(fb1, 16u64, 16u64, 1u64) == 255u8
+    assert swpix(fb1, 16u64, 16u64, 2u64) == 0u8
+    // Pass 2: a transparent surface BEHIND an opaque one never bleeds
+    // through - the depth test rejects it (z=+0.5 vs stored -0.5).
+    let qd = billboard_quad(v3(0.0f32, 0.0f32, 0.5f32), v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 2.0f32, 4u64)
+    let green_t = Sw3DMat { albedo_r: 0.0f32, albedo_g: 1.0f32, albedo_b: 0.0f32, albedo_a: 0.5f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: false }
+    let fb2 = fb_new(32u64, 32u64)
+    let d2 = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb2, qa, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut d2, white.view_of(), 1u64, 1u64, red)
+    fb_draw_mesh_3d_sw_mat(mut fb2, qd, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut d2, white.view_of(), 1u64, 1u64, green_t)
+    assert swpix(fb2, 16u64, 16u64, 0u64) == 255u8
+    assert swpix(fb2, 16u64, 16u64, 1u64) == 0u8
+    assert swpix(fb2, 16u64, 16u64, 2u64) == 0u8
+    // Pass 3 (the documented painter's-order caveat): a transparent surface
+    // drawn FIRST blends onto the fresh buffer ((0, 0.5, 0) over black ->
+    // (0, 127, 0)), but because it wrote NO depth, a LATER opaque surface at
+    // greater z still passes and overwrites it. Callers draw transparent
+    // surfaces AFTER opaque ones; this pass pins the caveat itself (were the
+    // transparent draw writing depth, the later opaque at +0.5 would fail
+    // and the pixel would stay (0,127,0)).
+    let qe = billboard_quad(v3(0.0f32, 0.0f32, -0.25f32), v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 2.0f32, 4u64)
+    let fb3 = fb_new(32u64, 32u64)
+    let d3 = Vec.filled<f32>(32u64 * 32u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb3, qe, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut d3, white.view_of(), 1u64, 1u64, green_t)
+    assert swpix(fb3, 16u64, 16u64, 1u64) == 127u8
+    fb_draw_mesh_3d_sw_mat(mut fb3, qd, ident, v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut d3, white.view_of(), 1u64, 1u64, red)
+    assert swpix(fb3, 16u64, 16u64, 0u64) == 255u8
+    assert swpix(fb3, 16u64, 16u64, 1u64) == 0u8
+    assert swpix(fb3, 16u64, 16u64, 2u64) == 0u8
+}
+
+test "sw3d-fid: texture alpha composes into coverage (glTF factor x texel)" {
+    // glTF's baseColorFactor.a * baseColorTexture.a composition, pinned at
+    // its two EXACT faces plus a differs-contrast (the intermediate texel
+    // alpha 128 lands within 8e-6 of a quantization boundary in f32 - too
+    // thin for a byte pin, so it witnesses by CONTRAST instead).
+    // Face 1: uniform white texel alpha 255 x factor alpha 0.5 -> effective
+    // coverage 0.5 EXACTLY (255/255 = 1.0): the same (159, 191, 223) blend
+    // as the no-texture oracle - the textured path composes like the factor.
+    let m = swmq_full()
+    let mat_t = Sw3DMat { albedo_r: 0.25f32, albedo_g: 0.5f32, albedo_b: 0.75f32, albedo_a: 0.5f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true }
+    let at255 = swfid_atlas_a(2u64, 2u64, 255u8, 255u8, 255u8, 255u8)
+    let fb1 = fb_new(64u64, 64u64)
+    fb_clear(mut fb1, 255u8, 255u8, 255u8)
+    let d1 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb1, m, swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut d1, at255.view_of(), 2u64, 2u64, mat_t)
+    assert swpix(fb1, 32u64, 32u64, 0u64) == 159u8
+    assert swpix(fb1, 32u64, 32u64, 1u64) == 191u8
+    assert swpix(fb1, 32u64, 32u64, 2u64) == 223u8
+    // Face 2: texel alpha 0 x factor alpha 1.0 -> effective coverage 0.0:
+    // the fragment is fully transparent even with an opaque factor - the
+    // white background survives byte-for-byte.
+    let mat_z = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true }
+    let at0 = swfid_atlas_a(2u64, 2u64, 255u8, 255u8, 255u8, 0u8)
+    let fb2 = fb_new(64u64, 64u64)
+    fb_clear(mut fb2, 255u8, 255u8, 255u8)
+    let d2 = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb2, m, swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut d2, at0.view_of(), 2u64, 2u64, mat_z)
+    assert swpix(fb2, 32u64, 32u64, 0u64) == 255u8
+    assert swpix(fb2, 32u64, 32u64, 1u64) == 255u8
+    assert swpix(fb2, 32u64, 32u64, 2u64) == 255u8
+    // Contrast: texel alpha 128 (blended gray, coverage 128/255) vs texel
+    // alpha 255 (opaque overwrite) with EVERYTHING ELSE IDENTICAL must render
+    // BYTE-DIFFERENTLY. A sampler that dropped the texel alpha would make
+    // both renders take the opaque path and agree byte-for-byte - this fires.
+    let mat_c = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.5f32, albedo_b: 0.5f32, albedo_a: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: true }
+    let at128 = swfid_atlas_a(2u64, 2u64, 255u8, 255u8, 255u8, 128u8)
+    let fba = fb_new(64u64, 64u64)
+    fb_clear(mut fba, 16u8, 18u8, 26u8)
+    let da = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fba, m, swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut da, at128.view_of(), 2u64, 2u64, mat_c)
+    let fbb = fb_new(64u64, 64u64)
+    fb_clear(mut fbb, 16u8, 18u8, 26u8)
+    let db = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fbb, m, swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut db, at255.view_of(), 2u64, 2u64, mat_c)
+    let diff = 0u64
+    let i = 0u64
+    while i < fba.px.len() {
+        if fba.px[i] != fbb.px[i] { diff = diff + 1u64 }
+        i = i + 1u64
+    }
+    assert diff > 100u64
+}
+
+test "sw3d-fid: blended renders are byte-deterministic" {
+    // Double-render of a textured + lit + translucent mix (coverage 0.5 over
+    // a cleared buffer): element-wise identical framebuffer bytes - the
+    // determinism guarantee extends to the blend path (read-modify-write of
+    // the framebuffer content is itself deterministic).
+    let m = swmq_full()
+    let atlas = swfid_atlas_a(8u64, 8u64, 180u8, 90u8, 220u8, 255u8)
+    let mat = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.75f32, albedo_b: 1.0f32, albedo_a: 0.5f32, metallic: 0.25f32, roughness: 0.5f32, emission_r: 0.125f32, emission_g: 0.0f32, emission_b: 0.0625f32, unlit: false, use_tex: true }
+    let fa = fb_new(48u64, 48u64)
+    fb_clear(mut fa, 0u8, 0u8, 0u8)
+    let da = Vec.filled<f32>(48u64 * 48u64, 1.0f32)
+    let n = fb_draw_mesh_3d_sw_mat(mut fa, m, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.3f32, mut da, atlas.view_of(), 8u64, 8u64, mat)
+    assert n == 2u64
+    let fb2 = fb_new(48u64, 48u64)
+    fb_clear(mut fb2, 0u8, 0u8, 0u8)
     let db = Vec.filled<f32>(48u64 * 48u64, 1.0f32)
     fb_draw_mesh_3d_sw_mat(mut fb2, m, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.3f32, mut db, atlas.view_of(), 8u64, 8u64, mat)
     let i = 0u64

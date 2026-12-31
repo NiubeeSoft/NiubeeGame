@@ -52,6 +52,17 @@
 # folded INTO the block system co-converge the contact+joint island; the
 # pre-merge two-lane solver spent ~77 iterations at this budget vs the merged
 # ~44 the contract pins via ok=true) -
+# PLUS the R134 merged-hinge witness (hinge_contact: the drawbridge-on-post
+# scene at velocity budget 8 settling with bounded iteration economics - the
+# hinge point-to-point rows folded INTO the block system co-converge the
+# coincidence+contact squeeze in one assembly per body; the pre-merge two-lane
+# solver spent ~66 iterations at this budget vs the merged ~27 the contract
+# pins via ok=true) -
+# NOTE the R134 motor_hold shape change: the terminal linear velocity is now
+# printed in MICRO units (vmic=) as a bounded residual - the merged block
+# lands the coincidence rows Tikhonov-regularized instead of the sequential
+# lane's bit-exact landing (the physical no-creep hold is unchanged: drift
+# band + wz=0 exact) -
 # with the wasip1 leg BYTE-IDENTICAL to the native one
 # (pure computation: no clock, no filesystem, no argv; the minimal WASI shim
 # runner scripts/run-wasm.js imports only fd_write + proc_exit). Exits
@@ -94,8 +105,9 @@ echo "$OUT" | grep -q "\[rigid\] removal_floater fell=true dy=-[0-9]\+ unrel_fro
 echo "$OUT" | grep -q "\[rigid\] spring_stretch stretch=[0-9]\+ expect=[0-9]\+ e_gain=[0-9]\+ ok=true" || { echo "FAIL: spring witness failed (equilibrium/bounded-energy?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] hinge_limits max_theta=7[0-9]\+ at_bound=[1-9][0-9]* e_loss=[0-9]\+ ok=true" || { echo "FAIL: hinge limit witness failed (containment/non-vacuity?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] motor_spin conv=15 min_wz=-3000 final_wz=-2999 ok=true" || { echo "FAIL: motor spin-up witness failed (convergence/convention?)"; exit 1; }
-echo "$OUT" | grep -q "\[rigid\] motor_hold drift=[0-9]\+ wz=0 v=0 ok=true" || { echo "FAIL: motor hold witness failed (frozen-against-gravity?)"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] motor_hold drift=[0-9]\+ wz=0 vmic=[0-9]\+ ok=true" || { echo "FAIL: motor hold witness failed (frozen-against-gravity?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] island_sleep_unit settled_at=[1-9][0-9]* unit=true wakes_post=[0-9]\+ resettled_at=[1-9][0-9]* ok=true" || { echo "FAIL: island-sleep unit witness failed (unit sleep / wake payoff?)"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] hinge_contact budget=8 settle=[1-9][0-9]* iters=[0-9]\+ anchor_err_m=[0-9]\+ ok=true" || { echo "FAIL: R134 merged-hinge reduced-budget witness failed (settle/iteration economics?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] dual=true" || { echo "FAIL: double-run identity failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] snapshot_replay=true" || { echo "FAIL: snapshot replay identity failed"; exit 1; }
 

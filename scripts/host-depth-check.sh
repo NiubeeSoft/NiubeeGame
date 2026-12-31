@@ -2059,6 +2059,74 @@
 # covers the silent-corruption class while the fail-closed rc gates make the
 # abort family fire loudly; the fx-stage run IS the real-Metal sustained
 # execution - first run green on the FIRST attempt.
+#
+#          ROUND 134 EXTENSION (GPU-lane material honoring - the import arc's
+#          crossover): the DEFAULT mesh-lane fragment stage now consumes the
+#          MatU material uniform at binding 6 (albedo factor x atlas texel +
+#          additive emission + unlit bypassing lighting AND shadow), the
+#          R107/R112 module-state setter family gains the unlit sibling
+#          (nh3d_set_material_unlit_3d), and the MatU upload is UNCONDITIONAL
+#          (the BiasU per-draw pattern; the PBR branch keeps its camera
+#          extraction fail-closed). SECTION MA witnesses the default-lane
+#          contract on the standing tile atlas (NO second upload - the bind
+#          group captured the atlas view at creation): MA1 default-state
+#          degeneration (raw texels EXACT - the neutrality mechanism measured
+#          at the harness level), MA2 albedo x texture (factor (0.4,0.8,0.2):
+#          red (102,0,0) / blue (0,0,51) integer-exact; gray (51,102,26) with
+#          margins 0.2/0.4/0.4 from the .5 boundaries), MA3 emission addition
+#          (gray (179,191,179) unclamped EXACT - the per-channel proof; red/
+#          blue clamp documented) + zero-inertness (byte-identical to MA1),
+#          MA4 unlit bypass (flat oracle under BOTH lights + LIGHT-DIRECTION
+#          INVARIANCE framediff=0 + flag-off control k=0.5 EXACT + consumed),
+#          MA5 refusal battery (enabled outside {0,1} / NULL host -> rc 1 +
+#          behavioral no-mutation framediff=0), MA6 determinism (twin renders
+#          framediff=0), MA7 terminal hygiene (error counter at baseline).
+#          Q9/T4 PIN-FLIP (honest accounting, the R126 precedent): those two
+#          standing neutrality witnesses compared knob-off redraws against the
+#          Q0 baseline while the Q/T sections' dirty material state was in
+#          place - invisible pre-round-134 (only the PBR variant consumed it),
+#          visible now (the default lane consumes it too - the arc's feature;
+#          the dirty-state redraw measures framediff 1728). They now restore
+#          the DEFAULT material state before the comparison; their INTENT
+#          (knob-off path == baseline) is preserved under the refined
+#          contract, and EVERY other standing line stays byte-identical
+#          (measured diff against the pre-change capture: the 183 baseline
+#          [hdcheck] lines reproduce EXACTLY; only the four new MA framediff
+#          diagnostics append).
+#          P0 PROBE RECORD (standalone real-Metal probe, macOS arm64 /
+#          wgpu-native v29, BEFORE wiring - the house abort-trap discipline):
+#          (1) the NEW fs_mesh source (MatU binding 6) parses/validates/draws;
+#          (2) NEUTRALITY MEASURED: old-vs-new fs_mesh on the same scene at
+#          the default material state = framediff 0 BYTE-IDENTICAL (no codegen
+#          drift from the module recompile); (3) per-knob exact-byte oracles:
+#          albedo x texture (100,40,10), emission addition (251,142,193),
+#          unlit light-invariance framediff 0 + flat oracle (80,32,8) +
+#          flag-consumed vs the k=0.5 lit control (40,16,4) EXACT; (4) the
+#          SUBSET-layout question resolved: a pipeline whose layout is the NEW
+#          7-entry main layout runs a shader declaring ONLY bindings 0-5 (the
+#          USER/MRT lanes wrap g_3d_main_blay and inherit the entry
+#          automatically - unused-by-shader layout entries are legal);
+#          (5) Q5: the shipping kMesh3dPbrWgsl (pad4->unlit rename + the
+#          base+emission early return) parses and the PBR unlit path draws
+#          (102,153,204) EXACT + flag-consumed vs the kernel path; (6) the
+#          probe CAUGHT a live validation class (a Depth32Float target used as
+#          a COLOR attachment in the probe's own shadow-clear pass - fixed to
+#          the engine's depth-stencil-only clear shape) and exercised the
+#          counter-gate guard (CB-fired window -> never submit; the R117
+#          contract). TEETH (mutate-fire-revert, recorded): M1 dropped the
+#          albedo factor from fs_mesh -> MA2 + MA4 flat/control oracles FIRED
+#          (3 failures); M2 gutted the unlit early return -> MA4
+#          light-invariance FIRED (the precise teeth for that mutation: under
+#          malA the lit path degenerates to the unlit result, so only the
+#          cross-light comparison catches it); both reverted, green restored.
+#          WIN/LINUX STATUS (honest standing gap): the three per-host wrappers
+#          (host.m / host_linux.c / host_win.c - nh3d_set_material_unlit_3d)
+#          are PATTERN-VERIFIED against each file's own nh3d_set_material_pbr_3d
+#          sibling incl. the round-102 field audit (mac/linux ow/oh CAST to
+#          u32; win client_w/client_h ALREADY u32 - NO cast) and the R104
+#          package.blood ffi.symbols allowlist carries the new symbol; they are
+#          NOT compiled on this macOS arm64 machine (the standing cross-platform
+#          gap - the lead's integration loop owns the win/linux legs).
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -2196,6 +2264,9 @@ extern int nh3d_set_material_pbr_3d(int enabled);
 // Round 112 GPU-lane EMISSION (closes the R108 PBR-arc residual - the
 // mat_shade_pbr:199 "+emission convention" made reachable GPU-side).
 extern int nh3d_set_material_emission_3d(float er, float eg, float eb);
+// Round 134 GPU-lane UNLIT flag (the import arc's crossover - the KHR
+// material flag consumed by BOTH main-pipeline fragment stages).
+extern int nh3d_set_material_unlit_3d(int enabled);
 // Round 107: CORE entries for the NULL-host refusal test only (cast-compatible
 // declarations - the real parameters are const Nh3dHost*; NULL passes cleanly
 // at the ABI level and the core refuses BEFORE any dereference; the harness
@@ -2203,6 +2274,7 @@ extern int nh3d_set_material_emission_3d(float er, float eg, float eb);
 extern int nh3d_set_material(const void *h, float ar, float ag, float ab, float metallic, float roughness);
 extern int nh3d_set_material_pbr(const void *h, int enabled);
 extern int nh3d_set_material_emission(const void *h, float er, float eg, float eb);
+extern int nh3d_set_material_unlit(const void *h, int enabled);
 // Round 108 multi-light shadow slots: the indexed wrapper surface (slot 0 =
 // the former singleton; out-of-range slots refuse closed C-side).
 extern int nh3d_shadow_set_light_at_3d(const float *dir, int slot);
@@ -4956,6 +5028,20 @@ int main(int argc, char **argv) {
     //     baseline (the standing-baseline convention), and the PBR frame
     //     DIFFERS from it (additive, not inert). --------------------------------
     CHECK(nh3d_set_material_pbr_3d(0) == 0, "Q9 disable PBR rc");
+    // Round-134 CONTRACT REFINEMENT (honest pin-flip accounting, the R126
+    // precedent): the DEFAULT lane now CONSUMES the material state (the arc's
+    // feature - imported glTF factors reach the GPU render), so the knob-off
+    // neutrality redraw requires the material state at its DEFAULTS. The
+    // pre-round-134 witness left the Q-section's dirty parity state in place
+    // (then invisible: only the PBR variant consumed it - the dirty-state
+    // redraw measures framediff 1728; the defaults measure 0). The witness's
+    // INTENT (knob-off path == Q0 baseline) is preserved under the refined
+    // contract: consumers that never call the setters (default state) stay
+    // byte-identical - the measured old-vs-new probe result + every standing
+    // section below.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "Q9 restore material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "Q9 restore emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "Q9 restore unlit off rc");
     CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "Q9 neutrality draw rc");
     CHECK(nh_composite() == 0, "Q9 neutrality composite");
     static uint8_t qneu[W * H * 4];
@@ -6005,6 +6091,14 @@ int main(int argc, char **argv) {
     // T4 -------------------------------------------------------------------------
     // Neutrality (level a) + restore: knob OFF redraws BYTE-IDENTICAL to the
     // standing Q0 Lambert baseline (qbase).
+    // Round-134 CONTRACT REFINEMENT (the Q9 note verbatim): the default lane
+    // consumes the material state now, so the T3 section's leftover emission
+    // (0.1, 0.2, 0.1 - T3's own no-mutation witness needs it) + the Q-section
+    // albedo must be restored to DEFAULTS before the knob-off comparison. The
+    // witness's intent is preserved under the refined contract.
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "T4 restore material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "T4 restore emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "T4 restore unlit off rc");
     CHECK(nh3d_set_material_pbr_3d(0) == 0, "T4 disable PBR rc");
     CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "T4 neutrality draw rc");
     CHECK(nh_composite() == 0, "T4 neutrality composite");
@@ -8283,6 +8377,208 @@ int main(int argc, char **argv) {
     // module's clean-state invariant.
     static float smdeflight[3] = { 0.25f, 0.25f, 1.0f };
     CHECK(nh3d_shadow_set_light_3d(smdeflight) == 0, "SM6 restore default light rc");
+
+    // SECTION MA (Round-134): GPU-lane material honoring on the DEFAULT
+    // fragment stage - the import arc's crossover. fs_mesh now consumes the
+    // MatU material uniform at binding 6 (albedo factor x atlas texel +
+    // additive emission + unlit bypassing lighting AND shadow), and the
+    // R107/R112 module-state setter family is REAL for the default lane.
+    // SCENE: the standing 256x256 tile atlas (make_atlas: tile 0 RED
+    // (255,0,0), tile 1 BLUE (0,0,255), the rest GRAY (128,128,128)) - NO
+    // second upload (the mesh lane's bind group captured the atlas view at
+    // creation; the standing atlas IS the witness surface). A full-screen
+    // clip-space quad (vertices +-1, z = 0.5, identity m, normals (0,0,1)
+    // EXACT, UVs [0,1]^2 spanning the whole atlas, indices CCW-from-+Z) maps
+    // framebuffer pixels to atlas texels 1:1/4; the three probes sit 14+
+    // texels inside their tiles (bilinear taps never mix tiles):
+    //   (4,4)  -> texel (18,18)  -> tile 0 RED
+    //   (12,4) -> texel (50,18)  -> tile 1 BLUE
+    //   (20,4) -> texel (82,18)  -> tile 2 GRAY
+    // EXACT-ORACLE DESIGN: light (0,0,1) on the +Z-normal quad -> lam = 1.0
+    // EXACT; ambient 0.5 -> k = 0.5 + (1-0.5)*1.0 = 1.0 EXACT; the shadow map
+    // reset all-lit (MA0) -> sh = 1.0. Expected bytes are round-to-nearest of
+    // the ideal products; every asserted value sits >= 0.2 from a .5
+    // quantization boundary (margins documented per check; ulp exposure
+    // ~1e-4), so the oracles are deterministic EXACT bytes, not bands. The
+    // PBR variant's matching unlit path (fs_mesh_pbr base+emission early
+    // return) is pre-verified by the standalone probe's Q5 mode on real Metal
+    // (module parse + exact (102,153,204) oracle + flag-consumed); the
+    // standing Q suite pins the kernel parity - this section stays
+    // Lambert-lane (the arc's deliverable).
+    // Q9/T4 PIN-FLIP NOTE (honest accounting, the R126 precedent): those two
+    // standing witnesses compared knob-off redraws against the Q0 baseline
+    // while the Q/T sections' dirty material state was in place - invisible
+    // pre-round-134 (only the PBR variant consumed it), visible now (the
+    // default lane consumes it too - the arc's feature). They now restore the
+    // DEFAULT material state before the comparison; their INTENT (knob-off
+    // path == baseline) is preserved under the refined contract, and every
+    // other standing section's output stays byte-identical (measured diff).
+    int magen0 = nh3d_error_gen();
+    nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+    static float madeflight[3] = { 0.25f, 0.25f, 1.0f };
+    CHECK(nh3d_shadow_set_light_3d(madeflight) == 0, "MA0 shadow all-lit reset rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MA0 material defaults rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MA0 emission zero rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MA0 unlit off rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "MA0 PBR off rc");
+    // The quad scene + the exact-design lights.
+    static const float maquad[4 * 8] = {
+        -1.0f,  1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  0.0f, 0.0f,
+         1.0f,  1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  1.0f, 0.0f,
+         1.0f, -1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  1.0f, 1.0f,
+        -1.0f, -1.0f, 0.5f,  0.0f, 0.0f, 1.0f,  0.0f, 1.0f,
+    };
+    static const uint16_t maiidx[6] = { 0, 3, 2, 0, 2, 1 };
+    static const uint64_t mavo[1] = { 0u };
+    static const uint64_t mavn[1] = { 4u };
+    static const uint64_t maioff[1] = { 0u };
+    static const uint64_t macnt[1] = { 6u };
+    static float mavid[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+    static float malA[3] = { 0.0f, 0.0f, 1.0f };   // lam = 1.0 EXACT on +Z normals
+    static float malB[3] = { 0.6f, 0.8f, 0.0f };   // unit; lam = 0 EXACT (z = 0)
+    #define MA_DRAW(light3, amb) \
+        nh3d_draw_mesh_list_3d(maquad, 4, maiidx, 6, mavo, mavn, maioff, macnt, 1, \
+                               mavid, light3, amb, 1)
+    // MA1. DEGENERATE (the neutrality mechanism at the harness level): the
+    // DEFAULT material state renders the raw texels EXACTLY (white albedo x
+    // texel x k=1 x sh=1 + 0 - the UNORM round-trip is the identity).
+    // The frame lives at SECTION scope (MA3's zero-inertness comparison reads
+    // it after this block closes).
+    static uint8_t mafrD[W * H * 4];
+    {
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "MA1 draw rc");
+        CHECK(nh_composite() == 0, "MA1 composite");
+        CHECK(nh_copy_pixels(mafrD, (size_t)(W * H * 4)) == 0, "MA1 copy");
+        CHECK(UPXC(mafrD, 4, 4, 2) == 255 && UPXC(mafrD, 4, 4, 1) == 0 && UPXC(mafrD, 4, 4, 0) == 0 &&
+              UPXC(mafrD, 12, 4, 2) == 0 && UPXC(mafrD, 12, 4, 1) == 0 && UPXC(mafrD, 12, 4, 0) == 255 &&
+              UPXC(mafrD, 20, 4, 2) == 128 && UPXC(mafrD, 20, 4, 1) == 128 && UPXC(mafrD, 20, 4, 0) == 128,
+              "MA1 default-state degeneration: raw texels EXACT (red/blue/gray tiles; white/zero/off inert)");
+    }
+    // MA2. ALBEDO x TEXTURE: factor (0.4, 0.8, 0.2). Ideal products:
+    // red (102,0,0) EXACT-integer; blue (0,0,51) EXACT-integer; gray
+    // (51.2, 102.4, 25.6) -> (51,102,26) with margins 0.2/0.4/0.4 from the
+    // .5 boundaries (round-to-nearest; ulp exposure ~1e-4 cannot cross).
+    CHECK(nh3d_set_material_3d(0.4f, 0.8f, 0.2f, 0.0f, 1.0f) == 0, "MA2 albedo set rc");
+    {
+        static uint8_t mafrA[W * H * 4];
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "MA2 draw rc");
+        CHECK(nh_composite() == 0, "MA2 composite");
+        CHECK(nh_copy_pixels(mafrA, (size_t)(W * H * 4)) == 0, "MA2 copy");
+        CHECK(UPXC(mafrA, 4, 4, 2) == 102 && UPXC(mafrA, 4, 4, 1) == 0 && UPXC(mafrA, 4, 4, 0) == 0 &&
+              UPXC(mafrA, 12, 4, 2) == 0 && UPXC(mafrA, 12, 4, 1) == 0 && UPXC(mafrA, 12, 4, 0) == 51 &&
+              UPXC(mafrA, 20, 4, 2) == 51 && UPXC(mafrA, 20, 4, 1) == 102 && UPXC(mafrA, 20, 4, 0) == 26,
+              "MA2 albedo factor x texture (102,0,0)/(0,0,51)/(51,102,26) - margins 0.2/0.4/0.4");
+    }
+    // MA3. EMISSION ADDITION: white albedo + (51/255, 63/255, 51/255) ->
+    // integer byte additions over the lit (= texel at k=1) result. The GRAY
+    // probe is fully unclamped (179,191,179 - the per-channel addition proof);
+    // red/blue clamp on their 255 channel (the documented UNORM clamp class -
+    // the unclamped channels still pin the addition). Then the ZERO override
+    // must equal the MA1 frame BYTE-IDENTICALLY (additive inertness, the R112
+    // level-(b) pattern).
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MA3 albedo white rc");
+    CHECK(nh3d_set_material_emission_3d(51.0f / 255.0f, 63.0f / 255.0f, 51.0f / 255.0f) == 0, "MA3 emission set rc");
+    {
+        static uint8_t mafrE[W * H * 4];
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "MA3 draw rc");
+        CHECK(nh_composite() == 0, "MA3 composite");
+        CHECK(nh_copy_pixels(mafrE, (size_t)(W * H * 4)) == 0, "MA3 copy");
+        CHECK(UPXC(mafrE, 20, 4, 2) == 179 && UPXC(mafrE, 20, 4, 1) == 191 && UPXC(mafrE, 20, 4, 0) == 179 &&
+              UPXC(mafrE, 4, 4, 2) == 255 && UPXC(mafrE, 4, 4, 1) == 63 && UPXC(mafrE, 4, 4, 0) == 51 &&
+              UPXC(mafrE, 12, 4, 2) == 51 && UPXC(mafrE, 12, 4, 1) == 63 && UPXC(mafrE, 12, 4, 0) == 255,
+              "MA3 emission ADDS per channel (gray 179,191,179 unclamped EXACT; red/blue clamp documented)");
+    }
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MA3 emission zero rc");
+    {
+        static uint8_t mafrE0[W * H * 4];
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "MA3 zero-override draw rc");
+        CHECK(nh_composite() == 0, "MA3 zero-override composite");
+        CHECK(nh_copy_pixels(mafrE0, (size_t)(W * H * 4)) == 0, "MA3 zero-override copy");
+        int mae0 = 0;
+        for (size_t k = 0; k < sizeof(mafrE0); k++) { if (mafrD[k] != mafrE0[k]) mae0++; }
+        printf("[hdcheck] MA3 zero-emission framediff=%d\n", mae0);
+        CHECK(mae0 == 0, "MA3 zero-emission override BYTE-IDENTICAL to the degenerate frame (additive inertness)");
+    }
+    // MA4. UNLIT BYPASS: albedo (0.4, 0.4, 0.4) monochrome + unlit ON -> the
+    // flat factor x texel oracle under BOTH lights (LIGHT-DIRECTION
+    // INVARIANCE: lighting AND shadow bypassed - framediff 0), then the
+    // flag-OFF control under L2 (k = 0.5 EXACT: lam = 0 -> halved products:
+    // red (51,0,0), blue (0,0,51), gray (25.6 -> 26, margin 0.4)) which must
+    // DIFFER from the unlit frame (the flag is CONSUMED, not inert).
+    CHECK(nh3d_set_material_3d(0.4f, 0.4f, 0.4f, 0.0f, 1.0f) == 0, "MA4 albedo set rc");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "MA4 unlit on rc");
+    // The unlit frames live at SECTION scope (MA5's no-mutation comparison
+    // reads mafrU1 after this block closes).
+    static uint8_t mafrU1[W * H * 4], mafrU2[W * H * 4];
+    {
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "MA4 unlit draw 1 rc");
+        CHECK(nh_composite() == 0, "MA4 unlit composite 1");
+        CHECK(nh_copy_pixels(mafrU1, (size_t)(W * H * 4)) == 0, "MA4 unlit copy 1");
+        CHECK(nh3d_draw_mesh_list_3d(maquad, 4, maiidx, 6, mavo, mavn, maioff, macnt, 1,
+                                     mavid, malB, 0.5f, 1) == 0, "MA4 unlit draw 2 rc");
+        CHECK(nh_composite() == 0, "MA4 unlit composite 2");
+        CHECK(nh_copy_pixels(mafrU2, (size_t)(W * H * 4)) == 0, "MA4 unlit copy 2");
+        int mau = 0;
+        for (size_t k = 0; k < sizeof(mafrU1); k++) { if (mafrU1[k] != mafrU2[k]) mau++; }
+        printf("[hdcheck] MA4 unlit light-invariance framediff=%d\n", mau);
+        CHECK(mau == 0, "MA4 unlit LIGHT-DIRECTION INVARIANCE (byte-identical across lights)");
+        CHECK(UPXC(mafrU1, 4, 4, 2) == 102 && UPXC(mafrU1, 4, 4, 1) == 0 && UPXC(mafrU1, 4, 4, 0) == 0 &&
+              UPXC(mafrU1, 12, 4, 2) == 0 && UPXC(mafrU1, 12, 4, 1) == 0 && UPXC(mafrU1, 12, 4, 0) == 102 &&
+              UPXC(mafrU1, 20, 4, 2) == 51 && UPXC(mafrU1, 20, 4, 1) == 51 && UPXC(mafrU1, 20, 4, 0) == 51,
+              "MA4 unlit flat albedo x texture EXACT (102,0,0)/(0,0,102)/(51,51,51; gray margin 0.2)");
+    }
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MA4 unlit off rc");
+    {
+        static uint8_t mafrC[W * H * 4];
+        CHECK(nh3d_draw_mesh_list_3d(maquad, 4, maiidx, 6, mavo, mavn, maioff, macnt, 1,
+                                     mavid, malB, 0.5f, 1) == 0, "MA4 control draw rc");
+        CHECK(nh_composite() == 0, "MA4 control composite");
+        CHECK(nh_copy_pixels(mafrC, (size_t)(W * H * 4)) == 0, "MA4 control copy");
+        CHECK(UPXC(mafrC, 4, 4, 2) == 51 && UPXC(mafrC, 4, 4, 1) == 0 && UPXC(mafrC, 4, 4, 0) == 0 &&
+              UPXC(mafrC, 12, 4, 2) == 0 && UPXC(mafrC, 12, 4, 1) == 0 && UPXC(mafrC, 12, 4, 0) == 51 &&
+              UPXC(mafrC, 20, 4, 2) == 26 && UPXC(mafrC, 20, 4, 1) == 26 && UPXC(mafrC, 20, 4, 0) == 26,
+              "MA4 flag-off control k=0.5 EXACT (51,0,0)/(0,0,51)/(26,26,26; margin 0.4)");
+        int mcd = 0;
+        for (size_t k = 0; k < sizeof(mafrC); k++) { if (mafrU1[k] != mafrC[k]) mcd++; }
+        CHECK(mcd > 0, "MA4 FLAG CONSUMED: unlit-on differs from unlit-off under the same light");
+    }
+    // MA5. REFUSAL BATTERY + behavioral no-mutation: enabled outside {0,1} /
+    // NULL host refuse closed; a refusal mutates nothing (the next draw with
+    // the standing unlit-ON state is byte-identical to the MA4 unlit frame).
+    CHECK(nh3d_set_material_unlit_3d(2) == 1, "MA5 enabled=2 REFUSED");
+    CHECK(nh3d_set_material_unlit_3d(-1) == 1, "MA5 enabled=-1 REFUSED");
+    CHECK(nh3d_set_material_unlit(NULL, 1) == 1, "MA5 NULL host core REFUSED");
+    CHECK(nh3d_set_material_unlit_3d(1) == 0, "MA5 re-arm unlit rc");
+    {
+        static uint8_t mafrR[W * H * 4];
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "MA5 post-refusal draw rc");
+        CHECK(nh_composite() == 0, "MA5 post-refusal composite");
+        CHECK(nh_copy_pixels(mafrR, (size_t)(W * H * 4)) == 0, "MA5 post-refusal copy");
+        int mar = 0;
+        for (size_t k = 0; k < sizeof(mafrR); k++) { if (mafrR[k] != mafrU1[k]) mar++; }
+        printf("[hdcheck] MA5 refusal no-mutation framediff=%d\n", mar);
+        CHECK(mar == 0, "MA5 refusals left the render byte-identical (no mutation)");
+    }
+    // MA6. DETERMINISM: twin renders of the same state byte-identical.
+    {
+        static uint8_t mafrT1[W * H * 4], mafrT2[W * H * 4];
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "MA6 twin 1 rc");
+        CHECK(nh_composite() == 0, "MA6 twin 1 composite");
+        CHECK(nh_copy_pixels(mafrT1, (size_t)(W * H * 4)) == 0, "MA6 twin 1 copy");
+        CHECK(MA_DRAW(malA, 0.5f) == 0, "MA6 twin 2 rc");
+        CHECK(nh_composite() == 0, "MA6 twin 2 composite");
+        CHECK(nh_copy_pixels(mafrT2, (size_t)(W * H * 4)) == 0, "MA6 twin 2 copy");
+        int mat = 0;
+        for (size_t k = 0; k < sizeof(mafrT1); k++) { if (mafrT1[k] != mafrT2[k]) mat++; }
+        printf("[hdcheck] MA6 determinism framediff=%d\n", mat);
+        CHECK(mat == 0, "MA6 twin renders byte-identical (determinism)");
+    }
+    // MA7. terminal hygiene: the counter still at the MA0 baseline (the whole
+    // section fired ZERO Path-A errors) + the default material state restored.
+    CHECK(nh3d_error_gen() == magen0, "MA7 error counter STILL at the MA0 baseline");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "MA7 restore material rc");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "MA7 restore emission rc");
+    CHECK(nh3d_set_material_unlit_3d(0) == 0, "MA7 restore unlit rc");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
