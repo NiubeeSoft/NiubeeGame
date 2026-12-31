@@ -52,6 +52,18 @@ namespace rigid.demo
 //                       3 boxes, center-anchored distance joints): total
 //                       stretch containment every step + bottom-box height
 //                       band (the chain/rope idiom);
+//   11a. jointdeep_kick - R23 joint-deep witness: a depth-14 hanging chain
+//                        impulse-kicked after its R22 sleep - the active deep
+//                        chain whose awake drift equilibrium the joint-lane
+//                        budget governs. MEASURED: the forced-16 control
+//                        reproduces R21's table EXACTLY (313 milli total
+//                        stretch, top joint 23); the depth-adaptive default
+//                        (component depth 14 -> 52 passes) closes the gradient
+//                        to 94 milli (3.3x tighter, top joint 6) and spends
+//                        the full resolved budget (jpass=52 - the fixed-point
+//                        exit never fires mid-transient); the ok band pins the
+//                        tightening (adaptive*2 < base, base > 250 milli) so a
+//                        budget-scheme revert fires it;
 //   11b. merged_chain  - R133 merged-block witness: the loaded ground chain
 //                        (3 boxes on the ground + 2 distance joints, middle
 //                        kicked) at velocity budget 8 - the two-lane economics
@@ -887,6 +899,72 @@ fn rmd_run_joint_sleep(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runt
         fi = fi + 1u64
     }
     return (first_sleep, all_sleep, frozen)
+}
+
+/// R23 jointdeep witness world: a depth-14 hanging chain (world anchor + 14
+/// boxes at exact rest spacing - the equilibrium spawn), center distance
+/// joints rest 1.0. The runner impulse-kicks the bottom box AFTER the R22
+/// sleep transition - the gameplay-realistic disturbance that re-enters the
+/// awake drift regime the joint-lane budget governs (R21's 313-vs-76 table
+/// reproduced EXACTLY at the forced-16 ceiling; MEASURED).
+fn rmd_jointdeep_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    let i = 0u64
+    while i < 14u64 {
+        assert niubee.runtime.rigid_add_box(mut w, i, v3d(0.0f32, 14.0f32 - i.to_f32(), 0.0f32), v3d(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert niubee.runtime.rigid_add_distance_joint_center_world(mut w, 0u64, v3d(0.0f32, 15.0f32, 0.0f32), 1.0f32)
+    let j = 0u64
+    while j + 1u64 < 14u64 {
+        assert niubee.runtime.rigid_add_distance_joint_center(mut w, j, j + 1u64, 1.0f32)
+        j = j + 1u64
+    }
+    return w
+}
+
+/// R23 jointdeep runner: steps the kicked deep chain for 500 ticks; returns
+/// (max_total_stretch, peak top-joint error, max joint-lane pass count, woke
+/// flag). The kick rides at tick 30 via rigid_apply_impulse (the B10 wake
+/// contract - a direct lin_vel write on a sleeper is a no-op). The pass count
+/// is the budget-resolution face: the adaptive default resolves the chain's
+/// component (depth 14) to 16 + 6*6 = 52 passes and the transient spends them
+/// all (the fixed-point exit never fires mid-transient - MEASURED).
+fn rmd_run_jointdeep(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (f32, f32, u64, bool) {
+    let max_stretch = 0.0f32
+    let peak_top = 0.0f32
+    let max_jpass = 0u64
+    let woke = false
+    let t = 0u64
+    while t < 500u64 {
+        if t == 30u64 {
+            let _k = niubee.runtime.rigid_apply_impulse(mut w, 13u64, v3d(4.0f32, 0.0f32, 0.0f32))
+        }
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let st = 0.0f32
+        let ji = 0u64
+        while ji < w.joints.len() {
+            let j = w.joints[ji]
+            let ba = w.bodies[j.a]
+            let pa = niubee.runtime.v3_add(ba.pos, niubee.runtime.quat_rotate(ba.orient, j.la))
+            let var_pb = v3d(0.0f32, 0.0f32, 0.0f32)
+            if j.b == niubee.runtime.RIGID_JOINT_WORLD {
+                var_pb = j.lb
+            } else {
+                let bb = w.bodies[j.b]
+                var_pb = niubee.runtime.v3_add(bb.pos, niubee.runtime.quat_rotate(bb.orient, j.lb))
+            }
+            let e = niubee.runtime.v3_len(niubee.runtime.v3_sub(pa, var_pb)) - j.rest
+            st = st + e
+            if (ji == 0u64) && (e > peak_top) { peak_top = e }
+            ji = ji + 1u64
+        }
+        if st > max_stretch { max_stretch = st }
+        if w.last_jpos_iters > max_jpass { max_jpass = w.last_jpos_iters }
+        if (t == 35u64) && !(w.bodies[0].sleeping && w.bodies[13].sleeping) { woke = true }
+        t = t + 1u64
+    }
+    return (max_stretch, peak_top, max_jpass, woke)
 }
 
 /// R133 merged-block witness world: the loaded ground chain (3 boxes on the
@@ -1896,6 +1974,23 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_jsleep = (js_all > 0u64) && (js_first == js_all) && js_frozen
     say("[rigid] joint_sleep first=${js_first} unit=${js_first == js_all} all=${js_all} frozen=${js_frozen} ok=${ok_jsleep}\n")?
 
+    // 11a2. R23 joint-deep witness: the depth-adaptive joint-lane budget's
+    //     headline face. A depth-14 chain impulse-kicked after its R22 sleep
+    //     drifts toward the awake dynamic equilibrium the joint-lane budget
+    //     governs - MEASURED at the forced-16 ceiling: 313 milli total stretch
+    //     (top joint 23 - R21's table reproduced EXACTLY); the adaptive default
+    //     resolves the component (depth 14) to 16 + 6*6 = 52 passes and closes
+    //     the gradient to 94 milli (3.3x tighter, top joint 6). The control
+    //     world below carries the pre-R23 behavior; the twin in the dual
+    //     battery re-runs the adaptive schedule.
+    let jdw = rmd_jointdeep_world()
+    let (jd_stretch, jd_top, jd_jpass, jd_woke) = rmd_run_jointdeep(mut jdw, dt, g_down)
+    let jdw_c = rmd_jointdeep_world()
+    jdw_c.jpos_budget = 16u64
+    let (jd_cstretch, _jd_ctop, _jd_cjpass, _jd_cwoke) = rmd_run_jointdeep(mut jdw_c, dt, g_down)
+    let ok_jointdeep = (jd_stretch < 0.15f32) && (jd_stretch * 2.0f32 < jd_cstretch) && (jd_cstretch > 0.25f32) && (jd_top < 0.012f32) && (jd_jpass >= 32u64) && jd_woke
+    say("[rigid] jointdeep_kick base_milli=${rmd_milli(jd_cstretch)} adaptive_milli=${rmd_milli(jd_stretch)} top_milli=${rmd_milli(jd_top)} jpass=${jd_jpass} ok=${ok_jointdeep}\n")?
+
     // 11b. R133 merged-block witness: the loaded ground chain at REDUCED
     //     velocity budget 8 - the two-lane economics removal's payoff face. The
     //     joint rows now solve INSIDE the block system, so the coupled
@@ -2211,6 +2306,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     // runner - determinism makes the sleep/wake paths match bit-for-bit).
     let jsw2 = rmd_chain_world()
     let (_jsf2, _jsa2, _jsfr2) = rmd_run_joint_sleep(mut jsw2, dt, g_down)
+    // The R23 jointdeep twin follows the identical schedule (same builder +
+    // kick tick - determinism makes the drift paths match bit-for-bit).
+    let jdw2 = rmd_jointdeep_world()
+    let (_jd2s, _jd2t, _jd2j, _jd2w) = rmd_run_jointdeep(mut jdw2, dt, g_down)
     // The R133 merged-block twin follows the identical schedule (same builder +
     // budget, same settle-break runner - determinism makes the paths match).
     let mcw2 = rmd_merged_chain_world(RMD_MERGED_BUDGET)
@@ -2292,6 +2391,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(hw, hw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw2j, cw2j2) { dual = false }
     if !niubee.runtime.rigid_states_equal(jsw, jsw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(jdw, jdw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(mcw, mcw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(hcw, hcw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(crw, crw2) { dual = false }
@@ -2328,7 +2428,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_jsleep && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj && ok_pld
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_jsleep && ok_jointdeep && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj && ok_pld
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

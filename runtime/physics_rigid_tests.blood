@@ -3328,6 +3328,299 @@ test "rigid: R22 joint lane - an active motor excludes its body from sleep (driv
     assert dx < 1.0e-3f32 && dy < 1.0e-3f32 && dz < 1.0e-3f32
 }
 
+/// R23 body-lane-only element-wise equality (EXCLUDES the caller-configuration
+/// lanes - jpos_budget/last_jpos_iters - so a gated world can be compared
+/// against a forced-budget twin whose budget lanes differ BY DESIGN; the
+/// physical-state question is what the sphere-neutrality witness asks).
+fn rbt_bodies_same(a: RigidWorld, b: RigidWorld) -> bool {
+    if a.bodies.len() != b.bodies.len() { return false }
+    let i = 0u64
+    while i < a.bodies.len() {
+        let ba = a.bodies[i]
+        let bb = b.bodies[i]
+        if ba.pos.x != bb.pos.x || ba.pos.y != bb.pos.y || ba.pos.z != bb.pos.z { return false }
+        if ba.orient.x != bb.orient.x || ba.orient.y != bb.orient.y || ba.orient.z != bb.orient.z || ba.orient.w != bb.orient.w { return false }
+        if ba.lin_vel.x != bb.lin_vel.x || ba.lin_vel.y != bb.lin_vel.y || ba.lin_vel.z != bb.lin_vel.z { return false }
+        if ba.ang_vel.x != bb.ang_vel.x || ba.ang_vel.y != bb.ang_vel.y || ba.ang_vel.z != bb.ang_vel.z { return false }
+        if ba.sleeping != bb.sleeping || ba.sleep_ticks != bb.sleep_ticks { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// R23 witness builder: the kicked deep chain - world anchor + 14 boxes in an
+/// exact-rest column (equilibrium spawn), center distance joints rest 1.0. The
+/// runner impulse-kicks the bottom box AFTER the R22 sleep transition (the
+/// gameplay-realistic disturbance: a settled chain struck mid-life). Called
+/// once per twin (independent constructions).
+fn rbt_kick_chain_world() -> RigidWorld {
+    let w = rigid_world_new()
+    let i = 0u64
+    while i < 14u64 {
+        assert rigid_add_box(mut w, i, v3(0.0f32, 14.0f32 - i.to_f32(), 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_distance_joint_center_world(mut w, 0u64, v3(0.0f32, 15.0f32, 0.0f32), 1.0f32)
+    let j = 0u64
+    while j + 1u64 < 14u64 {
+        assert rigid_add_distance_joint_center(mut w, j, j + 1u64, 1.0f32)
+        j = j + 1u64
+    }
+    return w
+}
+
+/// R23 total-stretch helper: sum of signed joint errors over the whole list.
+fn rbt_total_stretch(w: RigidWorld) -> f32 {
+    let st = 0.0f32
+    let ji = 0u64
+    while ji < w.joints.len() {
+        st = st + rbt_joint_err(w, ji)
+        ji = ji + 1u64
+    }
+    return st
+}
+
+/// R23 sphere-chain witness builder: world anchor + 10 spheres spaced 1.2
+/// apart (rest 1.2, radius 0.5 - the spacing exceeds the touch diameter, so
+/// NO contacts ever register), center distance joints. The component depth 10
+/// resolves the joint budget ABOVE the shipped ceiling (16 + 6*2 = 28), but
+/// every joint is SPHERE-bodied - the gate caps their visits verbatim. Called
+/// once per twin (independent constructions).
+fn rbt_sphere_chain_world() -> RigidWorld {
+    let w = rigid_world_new()
+    let i = 0u64
+    while i < 10u64 {
+        assert rigid_add_sphere(mut w, i, v3(0.0f32, 12.0f32 - 1.2f32 * (i.to_f32() + 1.0f32), 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_distance_joint_center_world(mut w, 0u64, v3(0.0f32, 12.0f32, 0.0f32), 1.2f32)
+    let j = 0u64
+    while j + 1u64 < 10u64 {
+        assert rigid_add_distance_joint_center(mut w, j, j + 1u64, 1.2f32)
+        j = j + 1u64
+    }
+    return w
+}
+
+test "rigid: R23 depth-adaptive joint budget tightens the kicked deep chain (active-gradient closure)" {
+    // THE RE-ENTRY WITNESS (R21 named it, R23 measured it into existence): a
+    // depth-14 hanging chain impulse-kicked after its R22 sleep drifts toward
+    // an awake dynamic equilibrium whose looseness the joint-lane budget
+    // governs - MEASURED 313 milli total stretch at the shipped 16 passes vs
+    // 76 at 64 (top joint 23 -> 5, bottom 2 -> 0: R21's table reproduced
+    // EXACTLY in the active regime). The depth-adaptive budget resolves the
+    // chain's component (depth 14) to 16 + 6*6 = 52 passes and closes most of
+    // the gap: MEASURED 94 milli (3.3x tighter than the forced-16 twin).
+    // Twins: A = the adaptive default, A2 = its determinism twin, B = the
+    // forced jpos_budget=16 pre-R23 behavior (the contrast face).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let wa = rbt_kick_chain_world()
+    let wa2 = rbt_kick_chain_world()
+    let wb = rbt_kick_chain_world()
+    wb.jpos_budget = 16u64
+    let max_a = 0.0f32
+    let max_a2 = 0.0f32
+    let max_b = 0.0f32
+    let top_a = 0.0f32
+    let top_b = 0.0f32
+    let jp_max_a = 0u64
+    let jp_max_b = 0u64
+    let slept_pre = 0u64
+    let jpass_slept = 0u64
+    let woke_post = false
+    let t = 0u64
+    while t < 500u64 {
+        if t == 30u64 {
+            // The kick: an explicit impulse wakes the sleeper (B10 contract -
+            // a direct lin_vel write on a sleeping body is a no-op).
+            assert rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            assert rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            assert rigid_apply_impulse(mut wb, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism: the two adaptive twins stay bit-identical EVERY step
+        // (element-wise, never folded hashes; both carry the same budget
+        // lanes, so the full-state comparison is valid here).
+        assert rigid_states_equal(wa, wa2)
+        let sa = rbt_total_stretch(wa)
+        let sb = rbt_total_stretch(wb)
+        if sa > max_a { max_a = sa }
+        if sb > max_b { max_b = sb }
+        let ta = rbt_joint_err(wa, 0u64)
+        let tb = rbt_joint_err(wb, 0u64)
+        if ta > top_a { top_a = ta }
+        if tb > top_b { top_b = tb }
+        if wa.last_jpos_iters > jp_max_a { jp_max_a = wa.last_jpos_iters }
+        if wb.last_jpos_iters > jp_max_b { jp_max_b = wb.last_jpos_iters }
+        // The R22 sleep face PRE-kick: the purely-jointed island unit-sleeps
+        // (measured tick 8) and the fixed-point exit collapses the sleeping
+        // lane's empty passes to ONE sweep (MEASURED last_jpos_iters = 1 vs
+        // the pre-R23 unconditional 16).
+        if t < 28u64 {
+            if (slept_pre == 0u64) && wa.bodies[0].sleeping && wa.bodies[13].sleeping { slept_pre = t + 1u64 }
+            if t == 20u64 { jpass_slept = wa.last_jpos_iters }
+        }
+        // Non-vacuity POST-kick: the island is genuinely active again (the
+        // impulse woke it; the drift transient runs).
+        if t == 40u64 { woke_post = !(wa.bodies[0].sleeping && wa.bodies[13].sleeping) }
+        t = t + 1u64
+    }
+    // The R22 sleep holds under the adaptive budget (measured tick 8; band
+    // keeps margin - the kick has not happened yet at this point).
+    assert slept_pre > 0u64
+    assert slept_pre <= 20u64
+    // The fixed-point exit's economy: the sleeping chain pays ONE pass.
+    assert jpass_slept == 1u64
+    // The wake face: the kicked chain is active post-impulse.
+    assert woke_post
+    // THE TIGHTENING FACE (the landing's headline): the adaptive default is
+    // at least 2x tighter than the forced-16 pre-R23 behavior (MEASURED 94 vs
+    // 313 - a 3.3x closure), and the forced twin reproduces the R21 gradient
+    // (non-vacuity: the gradient is real at 16, >= 250 milli measured 313).
+    assert max_a * 2.0f32 < max_b
+    assert max_b > 0.25f32
+    assert max_a < 0.15f32
+    // The top-joint face (the propagation signature: the anchor joint carries
+    // the most stretch; MEASURED 6 adaptive vs 23 forced).
+    assert top_a * 2.0f32 < top_b
+    assert top_b > 0.018f32
+    assert top_a < 0.012f32
+    // THE BUDGET-RESOLUTION FACE: the adaptive twin's passes reach the
+    // resolved budget (MEASURED 52 = 16 + 6*(14-8); threshold 32 sits halfway
+    // - a floor/step revert that kills the bonus fires this), while the
+    // forced twin stays at its 16-pass ceiling (MEASURED exactly 16).
+    assert jp_max_a >= 32u64
+    assert jp_max_b == 16u64
+}
+
+test "rigid: R23 shallow cost guard - the floor keeps shipped joint scenes bit-identical in every lane" {
+    // THE ECONOMIC FACE (the R141 discipline extended to the joint lane): a
+    // joint component at or below RB_JPOS_DEPTH_FLOOR resolves to the shipped
+    // RIGID_JOINT_POS_ITERS budget VERBATIM - so every shallow scene runs the
+    // IDENTICAL loop (same budget, same gates, same exit) and is BIT-IDENTICAL
+    // IN EVERY LANE against a forced-16 twin (counters included - the
+    // strongest form of the floor's promise: shallow scenes pay NOTHING for
+    // the deep-stack payoff). Scenes: the swinging single bob (active, world
+    // distance joint), the 3-link equilibrium chain (the demo witness shape),
+    // and a world-hinge pendulum (the hinge-kind face). MEASURED: all three
+    // pairs identical every step (the bob additionally proves the single-joint
+    // budget-invariance face - it converges inside 16 at ANY budget).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Bob (active swing).
+    let ba = rigid_world_new()
+    assert rigid_add_box(mut ba, 0u64, v3(2.0f32, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut ba, 0u64, v3(0.0f32, 5.0f32, 0.0f32), 2.0f32)
+    let bb = rigid_world_new()
+    assert rigid_add_box(mut bb, 0u64, v3(2.0f32, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut bb, 0u64, v3(0.0f32, 5.0f32, 0.0f32), 2.0f32)
+    bb.jpos_budget = 16u64
+    // 3-link equilibrium chain.
+    let ca = rigid_world_new()
+    assert rigid_add_box(mut ca, 0u64, v3(0.0f32, 9.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut ca, 1u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut ca, 2u64, v3(0.0f32, 7.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut ca, 0u64, v3(0.0f32, 10.0f32, 0.0f32), 1.0f32)
+    assert rigid_add_distance_joint_center(mut ca, 0u64, 1u64, 1.0f32)
+    assert rigid_add_distance_joint_center(mut ca, 1u64, 2u64, 1.0f32)
+    let cb = rigid_world_new()
+    assert rigid_add_box(mut cb, 0u64, v3(0.0f32, 9.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut cb, 1u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut cb, 2u64, v3(0.0f32, 7.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut cb, 0u64, v3(0.0f32, 10.0f32, 0.0f32), 1.0f32)
+    assert rigid_add_distance_joint_center(mut cb, 0u64, 1u64, 1.0f32)
+    assert rigid_add_distance_joint_center(mut cb, 1u64, 2u64, 1.0f32)
+    cb.jpos_budget = 16u64
+    // World-hinge pendulum (hinge kind).
+    let pa = rigid_world_new()
+    assert rigid_add_box(mut pa, 0u64, v3(2.0f32, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut pa, 0u64, v3(0.0f32, 5.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let pb = rigid_world_new()
+    assert rigid_add_box(mut pb, 0u64, v3(2.0f32, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut pb, 0u64, v3(0.0f32, 5.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    pb.jpos_budget = 16u64
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut ba, dt, g)
+        rigid_step(mut bb, dt, g)
+        rigid_step(mut ca, dt, g)
+        rigid_step(mut cb, dt, g)
+        rigid_step(mut pa, dt, g)
+        rigid_step(mut pb, dt, g)
+        // THE FLOOR'S PROMISE, IN ITS STRONGEST FORM: every lane identical
+        // (the adaptive default resolved the SAME 16-pass budget as the
+        // forced twin - the loops are indistinguishable). The BODY lanes ride
+        // the element-wise helper (the jpos_budget CONFIG lane differs by
+        // design - 0 = adaptive vs 16 = forced - so the full-state comparison
+        // would refuse on configuration, not physics); the counter lanes are
+        // compared directly below (they are structurally equal: same budget,
+        // same gates, same exit).
+        assert rbt_bodies_same(ba, bb)
+        assert rbt_bodies_same(ca, cb)
+        assert rbt_bodies_same(pa, pb)
+        assert ba.last_jpos_iters == bb.last_jpos_iters
+        assert ca.last_jpos_iters == cb.last_jpos_iters
+        assert pa.last_jpos_iters == pb.last_jpos_iters
+        // The counter face for the record: the shallow lanes never exceed the
+        // shipped ceiling at any tick.
+        assert ba.last_jpos_iters <= RIGID_JOINT_POS_ITERS
+        assert ca.last_jpos_iters <= RIGID_JOINT_POS_ITERS
+        assert pa.last_jpos_iters <= RIGID_JOINT_POS_ITERS
+        t = t + 1u64
+    }
+    // Non-vacuity: the bob genuinely swung (its position moved off spawn).
+    assert ba.bodies[0].pos.x != 2.0f32 || ba.bodies[0].pos.y != 5.0f32
+}
+
+test "rigid: R23 sphere-bodied joints keep the visit ceiling verbatim under a deep resolved budget (gate)" {
+    // THE FROZEN-PATH MANDATE, JOINT-LANE FACE (structural, not scene-
+    // dependent): a 10-sphere hanging chain (component depth 10 > the floor -
+    // the joint budget RESOLVES to 16 + 6*2 = 28) carries SPHERE-bodied joints
+    // exclusively; rb_joint_sphere_gated caps their visits at the shipped
+    // RIGID_JOINT_POS_ITERS ceiling verbatim, so the adaptive twin's BODY lanes
+    // stay bit-identical to a forced-16 twin at every step (MEASURED: identical
+    // over 300 ticks). The counter face records the structural behavior: the
+    // adaptive loop runs one extra EMPTY pass (pj=16: sphere_live=false,
+    // box_live=true, no box joints to visit -> no move -> the fixed-point exit
+    // fires) before stopping - MEASURED 17 vs the forced twin's 16. Removing
+    // the gate lets the sphere joints receive the extra visits and diverges
+    // this witness (the teeth mutation record).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let wa = rbt_sphere_chain_world()
+    let wb = rbt_sphere_chain_world()
+    wb.jpos_budget = 16u64
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Body-lane identity (the budget lanes differ by design - the
+        // configuration face, not the physics face).
+        assert rbt_bodies_same(wa, wb)
+        t = t + 1u64
+    }
+    // THE COUNTER FACE: the adaptive twin stopped at 17 (16 gated sphere
+    // visits + 1 empty pass before the exit); the forced twin at exactly 16.
+    assert wa.last_jpos_iters == 17u64
+    assert wb.last_jpos_iters == 16u64
+    // Non-vacuity: the scene is purely jointed (the 1.2 spacing exceeds the
+    // 1.0 touch diameter - no contacts ever register) and the chain genuinely
+    // loaded (the worst joint error exceeds the deadband).
+    assert wa.last_contacts == 0u64
+    let max_err = 0.0f32
+    let ji = 0u64
+    while ji < wa.joints.len() {
+        let e = std.f32.abs(rbt_joint_err(wa, ji))
+        if e > max_err { max_err = e }
+        ji = ji + 1u64
+    }
+    assert max_err > RIGID_JOINT_SLOP
+    assert max_err < 0.05f32
+}
+
 test "rigid: loaded ground chain settles to frozen sleep with sub-slop stretch" {
     // Three boxes resting on the ground in a row (half 0.4, centers 1.0
     // apart), adjacent center-anchored distance joints (rest 1.0), middle box

@@ -1,0 +1,286 @@
+// --------------------------------------------------------------------
+// Arc C part 17 (binary-family base-uv1 routing): the GPU-leg witness
+// suite for experiments/gltf-demo - the shader arc's TOP post-R142 item
+// ("Binary-family base-uv1 routing ... top shader-arc item for full
+// baseColor texCoord parity"). R142 routed baseColorTexture.texCoord == 1 to
+// uv1 on the TWO stride-60 PBR variants; THIS suite mirrors those semantics
+// onto the BINARY family's DEFAULT stage (PBR OFF) via the lazy stride-60
+// binary uv1 pipeline variant (g_3d_pipe_binuv1 - the R140/R141 lazy-variant
+// pattern, NOT main-pipeline vertex-state surgery). The witness FUNCTIONS
+// live in this sibling file under the resolver's cumulative depth budget (the
+// R142 glb_bu_data.blood precedent: gpu_main.blood's tail budget is thin; the
+// split gives the suite its own resolution unit). Namespace gltf.demo.gpu
+// VERBATIM (run()'s unqualified calls resolve unchanged). The witness GLB is
+// the R142 GDG_BU asset REUSED (SAME quad geometry: uv0=(0.25,0.5) -> the
+// texture's LEFT half RED, uv1=(0.75,0.5) -> its RIGHT half BLUE; SAME 64x64
+// half-split PNG; material carries baseColorTexture {index 0, texCoord 1}) -
+// no new asset; the import/flatten oracles for this GLB are pinned by the BU
+// suite (bu-import/bu-fields/bu-flatten), so this suite carries the RENDER
+// core only. SUITE SCOPE NOTE: the setter battery (bad `on` values) + the
+// slot-routing refusal + the uv0-vs-uv1 cross-lane pair + the PBR-on parity
+// are pinned by scripts/host-depth-check.sh's SECTION BV + BU6 - the demo leg
+// carries the binary-lane consumption core (default / discrimination /
+// gate-inertness / restore / determinism) within the budget.
+// --------------------------------------------------------------------
+
+namespace gltf.demo.gpu
+
+/// Arc C part 17: the BINARY-FAMILY base-uv1 witness suite entry (ONE call
+/// statement from gpu_main.blood's run() tail - the resolver-budget split; the
+/// gdm_samp_witnesses / gdm_basetex_suite extraction established the pattern).
+/// Returns 0 when every witness passed; 1 on the first failure (fail-closed).
+fn gdm_bintex_suite(vp: niubee.runtime.Mat4, vpv: [f32], lv: [f32], npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    return gdm_bintex_render_witnesses(vp, vpv, lv, npb_u)?
+}
+
+/// Arc C part 17: the BINARY-FAMILY base-uv1 RENDER witnesses. CARRIER: UNLIT
+/// under PBR OFF with albedo WHITE + emission ZERO - out = base + emv =
+/// factor x btex + 0 = btex EXACTLY (x * 1.0 IEEE-exact; the unlit early
+/// return skips the shadow/ambient terms on BOTH the standard binary chain and
+/// the binary uv1 variant). The GDG_BU asset's imported pixels bridge to the
+/// ATLAS (binding 1; nh_upload_atlas + the sampler-set rebuild trigger, the BU
+/// witness's ordering-safe shape). THE BINARY-LANE DISCRIMINATION: base OFF ->
+/// the stride-60 stream SPLITS down (split-when-inert) to the standard binary
+/// chain, which samples uv0 -> the LEFT half RED EXACTLY (the UNCHANGED default
+/// - the absent-byte-identity anchor); base ON + gate pass -> the binary uv1
+/// variant samples uv1 -> the RIGHT half BLUE EXACTLY (the routing consumed;
+/// RED != BLUE proves the base texture samples DIFFERENTLY under the two UV
+/// sets on the BINARY lane); base ON + gate FAIL (the uv1-less twin) -> WHITE
+/// (INERT-to-factors-only - NEVER a uv0 landing). STYLE NOTE: every boolean
+/// aggregate STAGES through intermediate lets at <= 2 clauses per expression
+/// (the resolver-depth precedent).
+fn gdm_bintex_render_witnesses(vp: niubee.runtime.Mat4, vpv: [f32], lv: [f32], npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    // Data prep (self-contained re-import of the R142 GDG_BU asset; the
+    // shape/flatten oracles live in the BU suite): the stride-60 stream + the
+    // uv1-less GATE-failure twin (the five-argument form -> flag 0.0).
+    let imp_v = niubee.runtime.gltf_import(gltf.demo.gpu.GDG_BU_SCENE_GLB)
+    if !imp_v.ok {
+        gdg_say("[gdg] FAIL bv import\n")?
+        return 1u8
+    }
+    let wmv = niubee.runtime.gltf_world_meshes(imp_v)
+    if wmv.len() != 1u64 {
+        gdg_say("[gdg] FAIL bv mesh-count=${wmv.len()}\n")?
+        return 1u8
+    }
+    let mv = wmv[0]
+    if mv.vert_n != 4u64 {
+        gdg_say("[gdg] FAIL bv vert-n=${mv.vert_n}\n")?
+        return 1u8
+    }
+    let tv = imp_v.texs[0]
+    let vsv = Vec.new<f32>()
+    let inn_v = Vec.new<u16>()
+    niubee.runtime.mesh_flatten_uv1(mv, mut vsv)
+    niubee.runtime.mesh_indices_u16(mv, mut inn_v)
+    let len_v_a = vsv.len() == 60u64 && inn_v.len() == 6u64
+    let len_v_b = tv.w == 64u64 && tv.h == 64u64
+    let len_ok = len_v_a && len_v_b
+    if !len_ok {
+        gdg_say("[gdg] FAIL bv flatten (verts=${vsv.len()} idxs=${inn_v.len()})\n")?
+        return 1u8
+    }
+    // The uv1-less GATE-failure twin (every presence flag 0.0).
+    let mvn = niubee.runtime.mesh_new()
+    let mi = 0u64
+    while mi < mv.vert_n {
+        let vt = mv.verts[mi]
+        let ok_add = niubee.runtime.mesh_add_vert(mut mvn, vt.pos, vt.normal, vt.u, vt.v)
+        if !ok_add {
+            gdg_say("[gdg] FAIL bv twin add\n")?
+            return 1u8
+        }
+        mi = mi + 1u64
+    }
+    let vsn = Vec.new<f32>()
+    niubee.runtime.mesh_flatten_uv1(mvn, mut vsn)
+    let twin_ok = vsn.len() == 60u64
+    let ti = 0u64
+    while ti < 4u64 {
+        let fl_a = vsn[ti * 15u64 + 14] == 0.0f32
+        twin_ok = twin_ok && fl_a
+        ti = ti + 1u64
+    }
+    if !twin_ok {
+        gdg_say("[gdg] FAIL bv twin (presence flags)\n")?
+        return 1u8
+    }
+    // CARRIER STATE: PBR OFF (the binary lane) + UNLIT ON + albedo WHITE +
+    // emission ZERO (out = btex EXACTLY); every slot route CLEAR; the base
+    // route OFF (the default - set explicitly for clarity).
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(1i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(2i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(3i32)
+    let mrc_v = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1i32, 1.0f32)
+    if mrc_v != 0i32 {
+        gdg_say("[gdg] FAIL bv material reset\n")?
+        return 1u8
+    }
+    let rpc_v = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+    if rpc_v != 0i32 {
+        gdg_say("[gdg] FAIL bv pbr knob\n")?
+        return 1u8
+    }
+    let src_v0 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(0i32, 0i32)
+    let src_v1 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(1i32, 0i32)
+    let src_v2 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(2i32, 0i32)
+    let src_v3 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(3i32, 0i32)
+    let src_vo = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    let clr_v_a = src_v0 == 0i32 && src_v1 == 0i32
+    let clr_v_b = src_v2 == 0i32 && src_v3 == 0i32
+    let clr_v_c = src_vo == 0i32
+    let clr_v_ab = clr_v_a && clr_v_b
+    let clr_ok = clr_v_ab && clr_v_c
+    if !clr_ok {
+        gdg_say("[gdg] FAIL bv route clears\n")?
+        return 1u8
+    }
+    // ATLAS BRIDGE: the imported half-split pixels bridge to the ATLAS (binding
+    // 1; 64*4 = 256 bpr structurally aligned); the sampler set forces the
+    // rebuild recapturing the NEW atlas view in every live group (the neutral
+    // CLAMP+LINEAR enums == today's fixed convention).
+    let up_v = niubee.host.NiubeeRenderTex.nh_upload_atlas(tv.rgba.view_of(), tv.w.to_i32(), tv.h.to_i32())
+    if up_v != 1 {
+        gdg_say("[gdg] FAIL bv atlas upload\n")?
+        return 1u8
+    }
+    let crc_v = niubee.host.NiubeeDepth3d.nh3d_set_atlas_sampler_3d(33071i32, 33071i32, 9985i32, 9985i32)
+    if crc_v != 0i32 {
+        gdg_say("[gdg] FAIL bv sampler rebuild\n")?
+        return 1u8
+    }
+    // DEFAULT frame (base OFF): the stride-60 stream SPLITS down
+    // (split-when-inert) to the standard binary chain, which samples uv0 ->
+    // the LEFT half RED EXACTLY (the UNCHANGED default - the absent-byte-
+    // identity anchor: the default state reproduces the pre-part-17 bytes).
+    let ambv = 0.0f32
+    let pc_v = gdg_project(vp, niubee.runtime.v3(0.0f32, 0.8f32, 0.0f32), GDG_W, GDG_H)
+    if !pc_v.2 {
+        gdg_say("[gdg] FAIL bv projection\n")?
+        return 1u8
+    }
+    let rc_ve = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsv.view_of(), mv.vert_n, inn_v.view_of(), inn_v.len(), vpv, lv, ambv, 1)
+    if rc_ve != 0i32 {
+        gdg_say("[gdg] FAIL bv-default draw\n")?
+        return 1u8
+    }
+    let rb_ve = gdm_readback(npb_u)
+    if rb_ve.len() != npb_u {
+        gdg_say("[gdg] FAIL bv-default readback\n")?
+        return 1u8
+    }
+    let px_ve = gdg_bgra(rb_ve.view_of(), pc_v.0.to_i64(), pc_v.1.to_i64())
+    let rd_a = px_ve.0 == 255u8 && px_ve.1 == 0u8
+    let red_ok = rd_a && px_ve.2 == 0u8
+    gdg_say("[gdg] bv-default=${red_ok} px=(${px_ve.0},${px_ve.1},${px_ve.2})\n")?
+    if !red_ok {
+        gdg_say("[gdg] FAIL bv-default (base OFF not rendering the uv0 RED?)\n")?
+        return 1u8
+    }
+    // DISCRIMINATION (base ON + gate pass): the binary uv1 variant samples the
+    // atlas through uv1 -> the RIGHT half BLUE EXACTLY; the frame DIFFERS from
+    // the default frame (the routing is consumed on the BINARY lane).
+    let src_vf = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(1i32)
+    if src_vf != 0i32 {
+        gdg_say("[gdg] FAIL bv route setter\n")?
+        return 1u8
+    }
+    let rc_vf = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsv.view_of(), mv.vert_n, inn_v.view_of(), inn_v.len(), vpv, lv, ambv, 1)
+    if rc_vf != 0i32 {
+        gdg_say("[gdg] FAIL bv-route draw\n")?
+        return 1u8
+    }
+    let rb_vf = gdm_readback(npb_u)
+    if rb_vf.len() != npb_u {
+        gdg_say("[gdg] FAIL bv-route readback\n")?
+        return 1u8
+    }
+    let px_vf = gdg_bgra(rb_vf.view_of(), pc_v.0.to_i64(), pc_v.1.to_i64())
+    let bl_v_a = px_vf.0 == 0u8 && px_vf.1 == 0u8
+    let blue_ok = bl_v_a && px_vf.2 == 255u8
+    let bfd_v = gdm_framediff(rb_ve.view_of(), rb_vf.view_of(), npb_u)
+    let disc_v_ok = blue_ok && bfd_v > 0u64
+    gdg_say("[gdg] bv-route=${disc_v_ok} framediff=${bfd_v} px=(${px_vf.0},${px_vf.1},${px_vf.2})\n")?
+    if !disc_v_ok {
+        gdg_say("[gdg] FAIL bv-route (oracle / consumption)\n")?
+        return 1u8
+    }
+    // MESH-GATE INERT (the R142 parity): the uv1-less twin + base ON -> the
+    // gate fails -> INERT-to-factors-only -> WHITE (NEVER a uv0 landing - the
+    // red half would show if the gate leaked onto uv0).
+    let rc_vg = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsn.view_of(), mv.vert_n, inn_v.view_of(), inn_v.len(), vpv, lv, ambv, 1)
+    if rc_vg != 0i32 {
+        gdg_say("[gdg] FAIL bv-gate draw\n")?
+        return 1u8
+    }
+    let rb_vg = gdm_readback(npb_u)
+    if rb_vg.len() != npb_u {
+        gdg_say("[gdg] FAIL bv-gate readback\n")?
+        return 1u8
+    }
+    let px_vg = gdg_bgra(rb_vg.view_of(), pc_v.0.to_i64(), pc_v.1.to_i64())
+    let wh_v_a = px_vg.0 == 255u8 && px_vg.1 == 255u8
+    let inert_v_ok = wh_v_a && px_vg.2 == 255u8
+    let bgd_v_def = gdm_framediff(rb_ve.view_of(), rb_vg.view_of(), npb_u)
+    let bgd_v_rt = gdm_framediff(rb_vf.view_of(), rb_vg.view_of(), npb_u)
+    let inert_v_full = inert_v_ok && bgd_v_rt > 0u64
+    gdg_say("[gdg] bv-gate-inert=${inert_v_full} px=(${px_vg.0},${px_vg.1},${px_vg.2}) vs-default=${bgd_v_def} vs-routed=${bgd_v_rt}\n")?
+    if !inert_v_full {
+        gdg_say("[gdg] FAIL bv-gate-inert (gate failure not INERT-to-factors-only?)\n")?
+        return 1u8
+    }
+    // RESTORE + DETERMINISM: base OFF restores the default frame BYTE-
+    // IDENTICALLY (bidirectional); base ON twice renders byte-identical AND
+    // equal to the discrimination frame (no state drift across the suite).
+    let src_vi0 = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    if src_vi0 != 0i32 {
+        gdg_say("[gdg] FAIL bv-restore setter\n")?
+        return 1u8
+    }
+    let rc_vi1 = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsv.view_of(), mv.vert_n, inn_v.view_of(), inn_v.len(), vpv, lv, ambv, 1)
+    if rc_vi1 != 0i32 {
+        gdg_say("[gdg] FAIL bv-restore draw\n")?
+        return 1u8
+    }
+    let rb_vi1 = gdm_readback(npb_u)
+    if rb_vi1.len() != npb_u {
+        gdg_say("[gdg] FAIL bv-restore readback\n")?
+        return 1u8
+    }
+    let bid_r_v = gdm_framediff(rb_ve.view_of(), rb_vi1.view_of(), npb_u)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(1i32)
+    let rc_vi2 = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsv.view_of(), mv.vert_n, inn_v.view_of(), inn_v.len(), vpv, lv, ambv, 1)
+    let rc_vi3 = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vsv.view_of(), mv.vert_n, inn_v.view_of(), inn_v.len(), vpv, lv, ambv, 1)
+    let bidraw_v_ok = rc_vi2 == 0i32 && rc_vi3 == 0i32
+    if !bidraw_v_ok {
+        gdg_say("[gdg] FAIL bv-det draws\n")?
+        return 1u8
+    }
+    let rb_vi2 = gdm_readback(npb_u)
+    let rb_vi3 = gdm_readback(npb_u)
+    let bidrb_v_ok = rb_vi2.len() == npb_u && rb_vi3.len() == npb_u
+    if !bidrb_v_ok {
+        gdg_say("[gdg] FAIL bv-det readbacks\n")?
+        return 1u8
+    }
+    let bid_d_v = gdm_framediff(rb_vi2.view_of(), rb_vi3.view_of(), npb_u)
+    let bid_vs_v = gdm_framediff(rb_vf.view_of(), rb_vi2.view_of(), npb_u)
+    let rid_v_a = bid_r_v == 0u64 && bid_d_v == 0u64
+    let rest_v_ok = rid_v_a && bid_vs_v == 0u64
+    gdg_say("[gdg] bv-restore-det=${rest_v_ok} restore-framediff=${bid_r_v} det-framediff=${bid_d_v} vs-route=${bid_vs_v}\n")?
+    if !rest_v_ok {
+        gdg_say("[gdg] FAIL bv-restore-det (restore identity / determinism / drift)\n")?
+        return 1u8
+    }
+    // Terminal hygiene: the base route clear + the carrier state restored +
+    // the atlas-sampler override cleared (the house convention - the process
+    // ends clean).
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_unlit_3d(0i32)
+    let _ = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_atlas_sampler_3d()
+    gdg_say("[gdg] bv-witnesses green\n")?
+    return 0u8
+}

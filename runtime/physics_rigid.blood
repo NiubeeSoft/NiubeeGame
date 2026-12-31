@@ -310,7 +310,11 @@ namespace niubee.runtime
 //     column still freezes at ~slop + 0.0085 - the documented structural
 //     exclusion. Deep box stacks beyond the shipped class (16-box probe: an
 //     18 -> 10 milli residual gradient at the 16-iteration budget, closing
-//     to 10 at 64) are the per-lane iteration-split follow-up candidate.
+//     to 10 at 64) are the per-lane iteration-split follow-up candidate -
+//     LANDED at R21 for the box lane; the JOINT face of the same split LANDED
+//     at R23 (depth-adaptive joint iterations + the fixed-point exit on the
+//     kicked-chain drift gradient - 313 -> 76 milli reproduced in the active
+//     regime; see the R23 banner at RB_JPOS_DEPTH_FLOOR).
 //   - Angular integration prescribes omega between impulses (exponential map):
 //     torque-free free spin is EXACT about a local principal axis (the sphere
 //     case, isotropic => every axis), but non-principal-axis box spin is
@@ -472,6 +476,14 @@ pub struct RigidWorld {
     /// is pinned by the fixed suite). Under CCD substepping it reports the
     /// LAST substep's count exactly like last_vel_iters.
     pub last_pos_iters: u64
+    /// Joint-position-projection passes the LAST step ran (R23 observability
+    /// lane: the joint-lane budget split makes the pass count the deep-chain
+    /// convergence lever, and the economic witnesses pin the shallow-scene
+    /// cost against it). Derived state like last_pos_iters - compared in
+    /// snapshots/equality, deliberately NOT in rigid_state_vec (its layout is
+    /// pinned by the fixed suite). Under CCD substepping it reports the LAST
+    /// substep's count exactly like last_pos_iters.
+    pub last_jpos_iters: u64
     /// Substep count the LAST step ran (B6 CCD observability lane): 1 when
     /// the displacement gate was idle (byte-identical to pre-CCD stepping),
     /// > 1 when adaptive substepping split the step to keep per-substep
@@ -507,6 +519,21 @@ pub struct RigidWorld {
     /// budget or the replay would diverge). The CCD substep path applies it
     /// per substep exactly like the ceiling.
     pub pos_budget: u64
+    /// Joint-lane position-projection iteration budget override (R23): 0 =
+    /// the shipped joint-lane scheme (the RIGID_JOINT_POS_ITERS base until
+    /// the depth-adaptive resolution lands); > 0 = the joint lane's per-step
+    /// pass ceiling the caller wants, bypassing the adaptive resolution AND
+    /// its cap (the measurement probes swept it across the chain battery
+    /// before the landing; the economic witnesses pin the shallow-scene cost
+    /// against it). SPHERE-BODIED JOINTS NEVER READ THIS FIELD - their
+    /// participation stays capped at the RIGID_JOINT_POS_ITERS ceiling
+    /// verbatim (the frozen-path mandate extended to the joint lane, the
+    /// pos_budget precedent); the override splits the box/capsule-bodied
+    /// joints only. Caller configuration like pos_budget - copied by
+    /// snapshot/restore and compared by rigid_states_equal (a restored or
+    /// diverged world must run the same budget or the replay would diverge).
+    /// The CCD substep path applies it per substep exactly like the ceiling.
+    pub jpos_budget: u64
     /// Island-granular fall-asleep policy (R132): false = the proven per-body
     /// sleep semantics (each body falls asleep individually once its own quiet
     /// timer matures - the pre-R132 default); true = WAIT-FOR-ALL island gating
@@ -521,7 +548,7 @@ pub struct RigidWorld {
 
 /// Fresh empty rigid world (no ground, no statics, no bodies).
 pub fn rigid_world_new() -> RigidWorld {
-    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_pos_iters: 0u64, last_substeps: 0u64, joints: Vec.new<RbJoint>(), vel_budget: 0u64, pos_budget: 0u64, island_sleep: true }
+    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_pos_iters: 0u64, last_jpos_iters: 0u64, last_substeps: 0u64, joints: Vec.new<RbJoint>(), vel_budget: 0u64, pos_budget: 0u64, jpos_budget: 0u64, island_sleep: true }
 }
 
 /// Quaternion conjugate (inverse for unit quaternions): rotates world vectors
@@ -1169,15 +1196,56 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     // Joint position projection (B7): separate budget beside the contact
     // projection, same no-energy-injection shape (direct position correction,
     // beta-split, deadband; see the B7 block's bias-algebra note).
+    // R23 DEPTH-ADAPTIVE JOINT-LANE BUDGET SPLIT (the joint face of R21's
+    // per-lane scheme - the full characterization record lives on the
+    // RB_JPOS_DEPTH_FLOOR banner): the caller's jpos_budget (> 0) wins
+    // outright (cap included - the pos_budget precedent); otherwise the
+    // budget follows the joint-component-depth curve. TWO participation
+    // gates shape the loop (the R21 contact-lane shape, per-joint):
+    //   - SPHERE-BODIED JOINTS stay under the shipped RIGID_JOINT_POS_ITERS
+    //     ceiling VERBATIM at ANY budget (the frozen-path mandate extended to
+    //     the joint lane: their visit sequence is bit-identical to pre-R23
+    //     stepping at any depth);
+    //   - box/capsule-bodied joints read the adaptive budget.
+    // R23 FIXED-POINT EXIT (the R138 contact-lane induction, joint face): a
+    // full pass that moves NOTHING is a fixed point - positions are unchanged
+    // between passes, every joint re-reads the same state, and every later
+    // pass is a no-op too (deterministic: same state -> same exit). Settled/
+    // sleeping scenes pay ONE wasted pass instead of the full budget (R142's
+    // sleep makes each visit an early-return no-op, so the exit collapses the
+    // empty-pass overhead to one sweep); ACTIVE deep chains keep paying up to
+    // their resolved budget - their constraint error regenerates every step,
+    // so the exit never fires mid-transient (MEASURED: the kicked/swinging
+    // batteries run the full budget). State-neutral by induction: the exit
+    // skips only provable no-ops, so every witness's trajectory is unchanged.
+    let jb = w.jpos_budget
+    if jb == 0u64 {
+        let jdepth = rb_max_joint_component(w)
+        jb = RIGID_JOINT_POS_ITERS
+        if jdepth > RB_JPOS_DEPTH_FLOOR {
+            jb = RIGID_JOINT_POS_ITERS + RB_JPOS_DEPTH_STEP * (jdepth - RB_JPOS_DEPTH_FLOOR)
+        }
+        if jb > RB_JPOS_BUDGET_MAX {
+            jb = RB_JPOS_BUDGET_MAX
+        }
+    }
     let pj = 0u64
-    while pj < RIGID_JOINT_POS_ITERS {
+    let jpos_moved = true
+    while jpos_moved && (pj < RIGID_JOINT_POS_ITERS || pj < jb) {
+        let sphere_live = pj < RIGID_JOINT_POS_ITERS
+        let box_live = pj < jb
+        jpos_moved = false
         let pji = 0u64
         while pji < w.joints.len() {
-            rb_project_joint_position(mut w, pji)
+            let live = if rb_joint_sphere_gated(w, pji) { sphere_live } else { box_live }
+            if live {
+                if rb_project_joint_position(mut w, pji) { jpos_moved = true }
+            }
             pji = pji + 1u64
         }
         pj = pj + 1u64
     }
+    w.last_jpos_iters = pj
     // Sleep bookkeeping (stage 3): quiet contacted bodies fall asleep.
     // R132: the sleep TRANSITION is policy-gated (w.island_sleep) - per-body
     // (the pre-R132 default, byte-identical) or wait-for-all island gating
@@ -1277,6 +1345,10 @@ pub fn rigid_snapshot(w: RigidWorld) -> RigidWorld {
     // world must report the same convergence economics as the source run),
     // copied like the rest.
     o.last_pos_iters = w.last_pos_iters
+    // R23 lane: the joint-position pass count is simulation state (a restored
+    // world must report the same convergence economics as the source run),
+    // copied like the rest.
+    o.last_jpos_iters = w.last_jpos_iters
     // B6 lane: the substep count is simulation state (a restored world must
     // report the same gate decision as the source run), copied like the rest.
     o.last_substeps = w.last_substeps
@@ -1298,6 +1370,10 @@ pub fn rigid_snapshot(w: RigidWorld) -> RigidWorld {
     // that a restored world must keep (a replay under a different budget
     // diverges by design).
     o.pos_budget = w.pos_budget
+    // R23 lane: the joint-lane position budget override is caller
+    // configuration that a restored world must keep (a replay under a
+    // different budget diverges by design).
+    o.jpos_budget = w.jpos_budget
     // R132 lane: the sleep policy is caller configuration that a restored
     // world must keep (a replay under a different policy diverges by design).
     o.island_sleep = w.island_sleep
@@ -1335,6 +1411,7 @@ pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
     w.cache_dt = snap.cache_dt
     w.last_vel_iters = snap.last_vel_iters
     w.last_pos_iters = snap.last_pos_iters
+    w.last_jpos_iters = snap.last_jpos_iters
     w.last_substeps = snap.last_substeps
     w.joints = Vec.new<RbJoint>()
     let ji = 0u64
@@ -1344,6 +1421,7 @@ pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
     }
     w.vel_budget = snap.vel_budget
     w.pos_budget = snap.pos_budget
+    w.jpos_budget = snap.jpos_budget
     w.island_sleep = snap.island_sleep
 }
 
@@ -1359,6 +1437,7 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
     if a.cache_dt != b.cache_dt { return false }
     if a.last_vel_iters != b.last_vel_iters { return false }
     if a.last_pos_iters != b.last_pos_iters { return false }
+    if a.last_jpos_iters != b.last_jpos_iters { return false }
     if a.last_substeps != b.last_substeps { return false }
     if a.has_ground != b.has_ground { return false }
     if a.ground_y != b.ground_y { return false }
@@ -1366,6 +1445,7 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
     if a.static_friction != b.static_friction { return false }
     if a.vel_budget != b.vel_budget { return false }
     if a.pos_budget != b.pos_budget { return false }
+    if a.jpos_budget != b.jpos_budget { return false }
     if a.island_sleep != b.island_sleep { return false }
     if a.bodies.len() != b.bodies.len() { return false }
     if a.statics.len() != b.statics.len() { return false }
@@ -2437,6 +2517,21 @@ fn rb_joint_route(w: RigidWorld, ji: u64) -> u64 {
     if (j.b != RIGID_JOINT_WORLD) && (w.bodies[j.b].shape == RB_SHAPE_SPHERE) { return RB_ROUTE_PHASE4 }
     if j.kind == RB_JOINT_DISTANCE { return RB_ROUTE_BLOCK_LIN }
     return RB_ROUTE_BLOCK_LIN | RB_ROUTE_BLOCK_ANG | RB_ROUTE_PHASE4
+}
+
+/// R23: the sphere-body gate for the joint POSITION lane (the frozen-path
+/// mandate extended to joints - the pos_budget field doc's "SPHERE KINDS
+/// NEVER READ THIS FIELD" rule applied per-joint): true when either endpoint
+/// body is a SPHERE kind. Such joints keep the shipped RIGID_JOINT_POS_ITERS
+/// visit ceiling verbatim at ANY joint budget - their visit sequence is
+/// bit-identical to pre-R23 stepping at any depth (the R21 contact-lane
+/// participation gate's joint-lane twin). Mirrors rb_joint_route's sphere
+/// predicate exactly (same shape reads, same world-anchor exclusion).
+fn rb_joint_sphere_gated(w: RigidWorld, ji: u64) -> bool {
+    let j = w.joints[ji]
+    if w.bodies[j.a].shape == RB_SHAPE_SPHERE { return true }
+    if (j.b != RIGID_JOINT_WORLD) && (w.bodies[j.b].shape == RB_SHAPE_SPHERE) { return true }
+    return false
 }
 
 /// One block-normal row: the contact's point identity plus BOTH endpoint
@@ -3650,6 +3745,50 @@ fn rb_max_island_size(w: RigidWorld, roots: Vec<u64>) -> u64 {
     while i < n {
         if counts[i] > mx { mx = counts[i] }
         i = i + 1u64
+    }
+    return mx
+}
+
+/// R23: the largest JOINT-CONNECTED component's member count this step - the
+/// joint-lane depth-adaptive budget's depth metric (the rb_max_island_size
+/// twin for the joint lane). Unlike rb_build_islands' roots (contacts AND
+/// joints unioned), this unions BODY-BODY joints ONLY: a contact island must
+/// not inflate the joint budget (the stretch gradient lives in the joint
+/// chain's propagation path, not the contact graph), and a world-anchored
+/// body is its own component of one (the anchor is not a body). O(n)
+/// union-find over n <= RIGID_MAX_BODIES reusing the R128 helpers - no new
+/// topology machinery; deterministic (joint insertion order, union-by-min).
+/// A joint-less world resolves every body to a component of one -> the floor's
+/// budget (the empty-lane neutrality argument extended).
+fn rb_max_joint_component(w: RigidWorld) -> u64 {
+    let n = w.bodies.len()
+    if n == 0u64 { return 0u64 }
+    let parent = Vec.filled<u64>(n, 0u64)
+    let i = 0u64
+    while i < n {
+        parent[i] = i
+        i = i + 1u64
+    }
+    let ji = 0u64
+    while ji < w.joints.len() {
+        let j = w.joints[ji]
+        if j.b != RIGID_JOINT_WORLD {
+            rb_island_union(mut parent, j.a, j.b)
+        }
+        ji = ji + 1u64
+    }
+    let counts = Vec.filled<u64>(n, 0u64)
+    let ri = 0u64
+    while ri < n {
+        let r = rb_island_find(mut parent, ri)
+        counts[r] = counts[r] + 1u64
+        ri = ri + 1u64
+    }
+    let mx = 0u64
+    ri = 0u64
+    while ri < n {
+        if counts[ri] > mx { mx = counts[ri] }
+        ri = ri + 1u64
     }
     return mx
 }
@@ -6609,7 +6748,11 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //       caps their visits regardless).
 //
 // PART 5 - THE JOINT POSITION LANE (the third face): ASSESSED, DOCUMENTED
-//   NON-NEED. MEASURED on a 14-joint hanging chain (anchor + 14 boxes, rest
+//   NON-NEED (SUPERSEDED BY R23 - the split LANDED on this very measurement:
+//   the re-entry condition's deep-joint class was measured into existence in
+//   the ACTIVE regime - the kicked depth-14 chain reproduces this table
+//   EXACTLY, 313 @ 16 vs 76 @ 64; see the R23 banner at RB_JPOS_DEPTH_FLOOR).
+//   MEASURED on a 14-joint hanging chain (anchor + 14 boxes, rest
 //   1.0): total settled stretch 313 milli at the shipped 16 joint iterations
 //   vs 76 at 64 (top joint 23 -> 5, bottom 2 -> 0) - the SAME propagation
 //   mechanism as the contact lane pre-R21 (damped beta=0.2 Gauss-Seidel, one
@@ -7716,21 +7859,150 @@ pub const RIGID_MAX_JOINTS: u64 = 64u64
 /// WORLD anchor point directly (the world frame is its own frame).
 pub const RIGID_JOINT_WORLD: u64 = 0xFFFFFFFFFFFFFFFFu64
 
-/// Joint position-projection iterations per step (separate budget beside
-/// RIGID_POS_ITERS; mirrors its value - joint chains may want tuning later,
-/// measured by the hanging-chain witnesses). R21 ASSESSMENT (the third budget
-/// face - evaluated, NOT landed): the deep joint chain carries the SAME
-/// propagation-rate gradient as the contact lane did pre-R21 - MEASURED on a
-/// 14-joint hanging chain (anchor + 14 boxes, rest 1.0): total settled stretch
-/// 313 milli at this budget vs 76 at 64 (top joint 23 -> 5, bottom 2 -> 0).
-/// But NO witness in the battery fails on it (every joint scene is shallow -
-/// the demo chain is 3 links) and splitting the lane needs the same per-kind
-/// participation gating the contact lane uses (sphere-bodied joints must keep
-/// this ceiling verbatim - the frozen-path mandate), i.e., real machinery for
-/// an unmeasured need. RE-ENTRY CONDITION: a deep-joint scene class that
-/// exhibits a failing stretch/containment band (e.g., a long rope/chain
-/// feature); the measurement above is the starting table.
+/// Joint position-projection iterations per step - the SPHERE-BODIED joint's
+/// visit ceiling (verbatim at any budget, the frozen-path mandate's joint-lane
+/// face) AND the depth-adaptive curve's BASE + floor value (the box/capsule-
+/// bodied joints read the RB_JPOS_DEPTH_* curve below; see the R23 banner).
+/// R21 ASSESSMENT (the third budget face - evaluated, NOT landed at R21):
+/// the deep joint chain carries the SAME propagation-rate gradient as the
+/// contact lane did pre-R21 - MEASURED on a 14-joint hanging chain (anchor +
+/// 14 boxes, rest 1.0): total settled stretch 313 milli at this budget vs 76
+/// at 64 (top joint 23 -> 5, bottom 2 -> 0). R23 LANDED THE SPLIT on the
+/// re-entry condition's own measurement: the ACTIVE-regime reproduction of
+/// that table (an impulse-kicked depth-14 chain drifts to EXACTLY 313 @ 16 /
+/// 76 @ 64 with the same 23 -> 5 / 2 -> 0 profile - the R21 "settled" figure
+/// was the awake chain's drift equilibrium, which R142's sleep now preempts
+/// for undisturbed chains but every disturbance re-enters; the full
+/// characterization record lives on the RB_JPOS_DEPTH_FLOOR banner).
 pub const RIGID_JOINT_POS_ITERS: u64 = 16u64
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R23: THE JOINT POSITION-LANE BUDGET SPLIT -
+// DEPTH-ADAPTIVE JOINT ITERATIONS (the joint face of R21's per-lane scheme).
+// R21 assessed this face and documented the non-need (no witness failed; the
+// re-entry condition named "a deep-joint scene class that exhibits a failing
+// stretch/containment band"). R23 MEASURED that class into existence and
+// landed the split. THE CHARACTERIZATION (probe-swept budgets {16,24,32,48,
+// 64} x scene batteries, g=20 dt=1/60, all figures milli-units):
+//
+// PART 1 - THE ACTIVE GRADIENT IS REAL AND LARGE (the re-entry evidence).
+//   KICKED (equilibrium depth-14 chain, impulse-kicked post-sleep - the
+//   gameplay-realistic disturbance): the chain drifts toward an awake dynamic
+//   equilibrium whose looseness the budget governs - MEASURED 313 @ 16 vs 76
+//   @ 64 (top joint 23 -> 5, bottom 2 -> 0: EXACTLY R21's table, reproducing
+//   it in the active regime and pinning its mechanism - R21's "settled"
+//   figure was this drift equilibrium; the drift is still rising at tick
+//   ~450, asymptotic). SWINGING (horizontally-spawned chains, never sleep):
+//   depth 8 max-run 97 @ 16 -> 24 @ 64; depth 14 189 -> 60 (3-4x); the t300
+//   profile is TOP-HEAVY like the contact lane's (depth 14: 114 total, top 7
+//   / bottom 1 @ 16 -> 19 total, top 1 / bottom 0 @ 64 - 6x). MOTORED (zero-g
+//   hinge chain, drives excluded from sleep by R142's mmask): coincidence
+//   error 29 @ 16 -> 15 @ 64 max, 8 -> 2 final. MECHANISM: propagation-rate
+//   limited - monotone tightening with budget, no allocation artifact (the
+//   pre-R21 contact signature): damped beta=0.2 Gauss-Seidel removes one
+//   fraction of local excess per sweep while coupled re-violations propagate
+//   one hop per sweep down the chain.
+// PART 2 - THE R142 SLEEP INTERACTION (the mitigation, quantified). A purely
+//   jointed chain sleeps at tick 8 at EVERY depth (R142's lane holds), freezing
+//   the tight spawn-side state BEFORE the drift develops (depth 14: 46 frozen
+//   vs the 313 awake equilibrium). The SETTLED gradient is therefore modest
+//   (46 -> 39 @ 16 -> 64) and lives entirely in the pre-sleep awake window;
+//   the sustained gradient lives in ACTIVE scenes (Part 1), where the budget
+//   applies every step forever. R142's "sleep makes the projection a no-op"
+//   holds at every budget (sleeping visits early-return; the fixed-point exit
+//   below collapses their empty-pass overhead to ONE sweep).
+// PART 3 - THE SCHEME (the R21 shape, per-joint):
+//     joint_budget(depth) = RIGID_JOINT_POS_ITERS                    depth <= FLOOR
+//                         = min(RIGID_JOINT_POS_ITERS + STEP*(depth - FLOOR),
+//                               RB_JPOS_BUDGET_MAX)                  depth >  FLOOR
+//   with depth = the largest JOINT-CONNECTED component's member count (rb_
+//   max_joint_component: body-body joints ONLY unioned - a contact island must
+//   not inflate the joint budget; world anchors are not bodies). FLOOR = 8:
+//   every shipped joint scene is depth <= 3 (the demo chain, the prop joint
+//   lanes, the R22 witnesses - a margin of five), so the floor keeps ALL of
+//   them BIT-IDENTICAL (the R21 floor's promise, extended). STEP = 6: sized so
+//   the deepest measured class (depth 16) reaches the 64-pass closure
+//   reference (16 + 6*8 = 64 - the R21 sizing rule verbatim). CAP = 64: the
+//   measured reference; beyond it the returns are unmeasured and the cap keeps
+//   the worst-case transient bounded - islands deeper than 24 saturate and
+//   retain a gradient (the honest boundary, recorded not claimed - the kicked
+//   depth-14 chain still holds 60 @ 64; same shape as R141's depth>24 contact
+//   saturation and R139's residual boundary).
+// PART 4 - THE PER-KIND GATE (the frozen-path mandate, joint-lane face).
+//   Sphere-bodied joints (either endpoint a sphere - rb_joint_sphere_gated,
+//   mirroring rb_joint_route's predicate) stay under the RIGID_JOINT_POS_ITERS
+//   ceiling VERBATIM at ANY budget: their visit sequence is bit-identical to
+//   pre-R23 stepping at any depth (MEASURED: the sphere pendulum is budget-
+//   invariant even PRE-gate - a single world-anchored joint converges inside
+//   16 - but the gate makes the neutrality STRUCTURAL, not scene-dependent;
+//   the pos_budget field doc's "SPHERE KINDS NEVER READ THIS FIELD" rule,
+//   applied per-joint). Box/capsule-bodied joints read the adaptive budget.
+//   Mixed worlds: sphere joints receive exactly their pre-R23 visits (at most
+//   RIGID_JOINT_POS_ITERS); the R21 contact-lane mixed-world argument extends
+//   (a shared body's later box corrections can re-violate a capped sphere
+//   joint's error - the same exposure class exists pre-R23 via pass-internal
+//   ordering; only the magnitude differs).
+// PART 5 - THE FIXED-POINT EXIT (candidate (b), assessed + landed as the
+//   ECONOMIC complement, NOT the gradient closer). A full pass that moves
+//   NOTHING is a fixed point (the R138 contact-lane induction, joint face:
+//   same state -> same no-ops forever; deterministic). It does NOT close the
+//   active gradient - active chains are never at a fixed point (their error
+//   regenerates every step; MEASURED: the kicked/swinging batteries run the
+//   FULL resolved budget, the exit never fires mid-transient) - but it is
+//   state-neutral economics: sleeping scenes collapse from the full budget of
+//   empty no-op passes to ONE wasted sweep (R142 made each visit an early-
+//   return; the exit collects the loop overhead), and converged tails stop
+//   paying the cap. rb_project_joint_position returns the moved flag (set at
+//   every write site; false on every early-return path).
+// PART 6 - THE REJECTED CANDIDATES (measured, falsification culture).
+//   (c) FLAT RAISED CONSTANT (16 -> 24/32/64 everywhere): REJECTED - it taxes
+//   every scene including the shallow ones (the R141 economic discipline: a
+//   flat raise pays where it is not needed), forfeits the bit-identity of
+//   every shipped joint scene (the floor's guarantee), and buys nothing the
+//   adaptive form does not: the MEASURED shallow benefit of a raise is the
+//   3-link chain's frozen stretch 10 -> 2 milli (cosmetic - both sit far
+//   inside the pinned bands) while the single-joint bob is BUDGET-INVARIANT
+//   (identical state at 24/32/48/64 - it converges inside 16; extra passes are
+//   provable no-ops there). The adaptive form dominates on both axes: shallow
+//   scenes keep the shipped behavior EXACTLY, deep scenes get the curve.
+//   (b-as-gradient-closer) RESIDUAL-GATED EARLY EXIT ALONE: REJECTED as the
+//   gradient closer (Part 5 - active chains never reach the fixed point); the
+//   exit lands only as the economics complement.
+//   CONTACT-ISLAND DEPTH METRIC (reusing rb_max_island_size for the joint
+//   budget): REJECTED - a 16-box contact tower with one distant joint would
+//   resolve the joint budget to 64 for a length-1 chain (the gradient lives in
+//   the joint chain's propagation path, not the contact graph); the dedicated
+//   body-body-joint component metric is the honest one (O(n) union-find, no
+//   new topology machinery).
+// PART 7 - THE ECONOMIC VERDICT. Shallow scenes (depth <= 8): ZERO change
+//   (bit-identical - the floor's promise; the economic witness pins it). Deep
+//   ACTIVE scenes: up to the resolved budget (28-64 passes x the chain's
+//   joints - the prize's cost; joint visits are ~50 flops, the cheap lane).
+//   Sleeping scenes: CHEAPER than pre-R23 (one wasted sweep instead of the
+//   full budget of empty passes). Joint-less worlds: structurally untouched
+//   (the empty-lane argument; the exit fires after one empty pass).
+// ============================================================================
+
+/// R23 joint-lane depth floor: joint components at or below this member count
+/// keep the shipped RIGID_JOINT_POS_ITERS budget verbatim (MEASURED: every
+/// shipped joint scene is depth <= 3 - the floor's bit-identity promise has a
+/// margin of five; the 3-link chain's frozen stretch tightens 10 -> 2 milli
+/// under a raise, a cosmetic benefit declined in favor of exact neutrality -
+/// Part 6(c)).
+pub const RB_JPOS_DEPTH_FLOOR: u64 = 8u64
+
+/// R23 joint-lane depth step: passes added per joint-component member above
+/// the floor (MEASURED sizing: STEP=6 lands the deepest measured class, the
+/// depth-16 chain, on the 64-pass closure reference - the R21 sizing rule
+/// verbatim; intermediate depths 10/12/14 resolve 28/40/52).
+pub const RB_JPOS_DEPTH_STEP: u64 = 6u64
+
+/// R23 joint-lane budget cap: the measured closure reference (64 passes take
+/// the kicked depth-14 chain's drift equilibrium 313 -> 76 milli); beyond it
+/// the returns are unmeasured and the cap keeps the worst-case transient
+/// bounded. Components deeper than 24 saturate here and retain a gradient -
+/// the honest boundary, recorded not claimed.
+pub const RB_JPOS_BUDGET_MAX: u64 = 64u64
 
 /// Joint position-projection factor per iteration (RIGID_POS_BETA parity:
 // direct position correction, no velocity injected, no overshoot at beta<=1).
@@ -8574,7 +8846,15 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32) -> bool {
 // split philosophy, rotation form); frozen/kinematic sides take zero
 // share. Sleeping sides take zero share in both lanes; both-asleep is a
 // no-op. Deadband RIGID_JOINT_SLOP: sub-deadband error counts as satisfied.
-fn rb_project_joint_position(mut w: RigidWorld, ji: u64) {
+// R23 MOVED CONTRACT (the fixed-point exit's input): returns true iff THIS
+// visit wrote at least one body lane. Every write site sets the flag (no
+// reliance on "a reached write implies motion" reasoning - the flag tracks
+// the writes themselves); every early-return path (both-asleep, spring skip,
+// degenerate direction, sub-deadband error, satisfied limit) returns false.
+// A full pass over the gated joint set in which NO visit returns true is the
+// lane's fixed point - the caller's exit induction (see the rb_step_once
+// joint-lane block).
+fn rb_project_joint_position(mut w: RigidWorld, ji: u64) -> bool {
     let j = w.joints[ji]
     let ba0 = w.bodies[j.a]
     let ima = if ba0.sleeping { 0.0f32 } else { ba0.inv_mass }
@@ -8584,28 +8864,36 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) {
         if !bb0.sleeping { imb = bb0.inv_mass }
     }
     let total = ima + imb
-    if !(total > 0.0f32) { return }
+    if !(total > 0.0f32) { return false }
+    // R23 moved flag (the fixed-point exit's input): set at EVERY body-lane
+    // write site below; false on every early-return path and whenever no
+    // visit's gates engage. Declared once so both kind branches and the
+    // shared tail return read ONE variable.
+    let moved = false
     let (pa, pb, _, _) = rb_joint_anchors(w, j)
     if j.kind == RB_JOINT_DISTANCE {
         // B13 spring skip: a soft joint's separation error IS its physics.
-        if (j.spring_k > 0.0f32) || (j.spring_d > 0.0f32) { return }
+        if (j.spring_k > 0.0f32) || (j.spring_d > 0.0f32) { return false }
         let d = v3_sub(pa, pb)
         let dist = v3_len(d)
-        if !(dist > RB_JOINT_DIST_EPS) { return }
+        if !(dist > RB_JOINT_DIST_EPS) { return false }
         let err = dist - j.rest
-        if !(std.f32.abs(err) > RIGID_JOINT_SLOP) { return }
+        if !(std.f32.abs(err) > RIGID_JOINT_SLOP) { return false }
         let n = v3_scale(d, 1.0f32 / dist)
         let corr = err * RIGID_JOINT_POS_BETA
         if ima > 0.0f32 {
             let ba = w.bodies[j.a]
             ba.pos = v3_sub(ba.pos, v3_scale(n, corr * ima / total))
             w.bodies[j.a] = ba
+            moved = true
         }
         if imb > 0.0f32 {
             let bb = w.bodies[j.b]
             bb.pos = v3_add(bb.pos, v3_scale(n, corr * imb / total))
             w.bodies[j.b] = bb
+            moved = true
         }
+        return moved
     } else {
         let e = v3_sub(pa, pb)
         let elen = v3_len(e)
@@ -8615,11 +8903,13 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) {
                 let ba = w.bodies[j.a]
                 ba.pos = v3_sub(ba.pos, v3_scale(e, corr * ima / total))
                 w.bodies[j.a] = ba
+                moved = true
             }
             if imb > 0.0f32 {
                 let bb = w.bodies[j.b]
                 bb.pos = v3_add(bb.pos, v3_scale(e, corr * imb / total))
                 w.bodies[j.b] = bb
+                moved = true
             }
         }
         // --- B13 limit-angle lane (independent of the translation lane
@@ -8654,6 +8944,7 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) {
                         ba2.pos = v3_add(pa, quat_rotate(qrot, v3_sub(ba2.pos, pa)))
                         ba2.orient = quat_normalize(quat_mul(qrot, ba2.orient))
                         w.bodies[j.a] = ba2
+                        moved = true
                     }
                     // Body b: -corr*share about its own anchor line (net
                     // angle change = -corr, the excess removed).
@@ -8664,11 +8955,13 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) {
                         bb.pos = v3_add(pb, quat_rotate(qrot, v3_sub(bb.pos, pb)))
                         bb.orient = quat_normalize(quat_mul(qrot, bb.orient))
                         w.bodies[j.b] = bb
+                        moved = true
                     }
                 }
             }
         }
     }
+    return moved
 }
 
 // ============================================================================

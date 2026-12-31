@@ -5509,3 +5509,255 @@ test "gltf: slot transform determinism - double import element-wise identical" {
         ki = ki + 1u64
     }
 }
+
+// ---------------------------------------------------------------------------
+// BASE texCoord==1 + KHR_texture_transform cross-lane semantics fix (Arc A
+// deepening part 19 - CPU-only scope). The R140 latent inconsistency: a
+// baseColorTexture {texCoord:1} + KHR_texture_transform (transform texCoord
+// <= 0/absent - the base ceiling accepts tc=0) parsed fine but the bake
+// landed on UV0 - the SHARED stream every other uv0 consumer reads - while
+// the wire routed the base lane onto UV1 (base_tex_uv1, R140), so the
+// transform never reached the texture that declared it. The fix applies the
+// SAME textureInfo-authoritative decision the slot side made in R142: the
+// textureInfo's texCoord is the single authoritative selector - a present
+// transform on a texCoord==1 base BAKES ONTO UV1 (gt_process_prim's bake-
+// target shift; gt_bake_uvtx stays the single shared kernel). IMPORT-SIDE
+// TRANSPARENT: the base lane already routes to uv1 via base_tex_uv1, so
+// baked-uv1 samples identically through the UNCHANGED sw3d routing (zero
+// consumption-side change - the R142 slot precedent extended to the base
+// lane; the discrimination story composes: these importer oracles pin the
+// baked uv1 values + the uv0-unmutated lane separation, the part-16 wire
+// pin sets base_tex_uv1, and the sw3d-basetex routing witnesses pin that
+// base_tex_uv1 samples uv1 under the mesh gate). Oracle assets come from
+// the PART 19 ADDITION section of runtime/gltf_tex_test_data.blood (hand-
+// authored via /tmp/gen_part19_assets.py - imports scripts/gen-test-gltf-
+// tex.py deterministically; same bake_uv independent reference as the
+// R128/R142 pins). Every comparison element-wise (never folded).
+// ---------------------------------------------------------------------------
+
+test "gltf: base texCoord==1 + transform - bake lands on uv1 dyadic exact" {
+    let imp = gltf_import(GTT_BTX_DYN_GLB)
+    assert imp.ok
+    assert imp.err == GLTF_OK
+    // The selector + reference store verbatim (the R140 parse/store face).
+    assert imp.mats.len() == 1u64
+    assert imp.mats[0].base_tex_coord == 1u64
+    assert imp.mats[0].base_tex == 0i64
+    assert imp.texs.len() == 1u64
+    assert gtt_rgba_eq(imp.texs[0].rgba.view_of(), GTT_QUAD_TEX_RGBA)
+    // Reports: the aggregate table-present diagnostic ONLY (payload decoded
+    // - the same shape as the GTT_TC1_GLB witness).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+    // THE FIX: the bake lands on UV1 (the set the textureInfo names), NOT
+    // the shared uv0. Oracle: offset [0.25,0.5] scale [0.5,2.0] over the
+    // authored uv1 corners (0.25,0.25)/(0.75,0.25)/(0.75,0.75)/(0.25,0.75)
+    // -> u' = 0.5u + 0.25, v' = 2v + 0.5 (dyadic-exact); output order
+    // TL,BL,BR,TR per the R128 chunker convention.
+    let r = imp.meshes[0]
+    assert r.mesh.vert_n == 4u64
+    let i = 0u64
+    while i < 4u64 {
+        let vt = r.mesh.verts[i]
+        assert vt.uv1_u == GTT_BTX_DYN_UV1[i * 2u64]
+        assert vt.uv1_v == GTT_BTX_DYN_UV1[i * 2u64 + 1u64]
+        assert vt.uv1_on
+        i = i + 1u64
+    }
+    // LANE SEPARATION (the defect's core): uv0 stays RAW - the shared stream
+    // every other uv0 consumer reads is UNMUTATED (pre-fix the bake mutated
+    // it here); positions untouched too (output order px/py).
+    let px: [f32; 4] = [-1.0f32, -1.0f32, 1.0f32, 1.0f32]
+    let py: [f32; 4] = [1.0f32, -1.0f32, -1.0f32, 1.0f32]
+    let j = 0u64
+    while j < 4u64 {
+        let vt = r.mesh.verts[j]
+        assert vt.u == GTT_QUAD_UV[j * 2u64]
+        assert vt.v == GTT_QUAD_UV[j * 2u64 + 1u64]
+        assert vt.pos.x == px[j]
+        assert vt.pos.y == py[j]
+        j = j + 1u64
+    }
+    // WIRE COMPOSITION: the same asset's material wires base_tex_uv1 (the
+    // part-16 routing flag - the seam that makes the baked uv1 the sampled
+    // stream; the sw3d-basetex witnesses pin that flag samples uv1).
+    let base = gltf_mat_to_sw3d(imp.mats[0])
+    let out = gltf_mat_slots_wire(base, imp, 0i64)
+    assert out.base_tex_uv1
+    assert out.use_tex
+    // DETERMINISM: double import element-wise identical (uv0 + uv1 + pos).
+    let imp2 = gltf_import(GTT_BTX_DYN_GLB)
+    assert imp2.ok
+    let r2 = imp2.meshes[0]
+    assert r2.mesh.vert_n == r.mesh.vert_n
+    let k = 0u64
+    while k < 4u64 {
+        let va = r.mesh.verts[k]
+        let vb = r2.mesh.verts[k]
+        assert va.uv1_u == vb.uv1_u
+        assert va.uv1_v == vb.uv1_v
+        assert va.uv1_on == vb.uv1_on
+        assert va.u == vb.u
+        assert va.v == vb.v
+        assert va.pos.x == vb.pos.x
+        k = k + 1u64
+    }
+    assert imp2.reports.len() == imp.reports.len()
+    let ri = 0u64
+    while ri < imp.reports.len() {
+        assert imp2.reports[ri].kind == imp.reports[ri].kind
+        assert imp2.reports[ri].index == imp.reports[ri].index
+        ri = ri + 1u64
+    }
+}
+
+test "gltf: base texCoord==1 + rotation - trig precondition extends to base-on-uv1" {
+    let imp = gltf_import(GTT_BTX_ROT_GLB)
+    assert imp.ok
+    // rotation pi/2 through the BASE-ON-UV1 lane: cos(f32(pi/2)) is NOT zero
+    // (-4.371139e-8) and sin IS exactly 1.0 - the same trig precondition the
+    // R128 base-lane pins rest on, now exercised on the shifted target. The
+    // oracle literals come from the generator's independent bake_uv (R131
+    // provenance) over the SAME authored uv1 corners as the part-18 slot ROT
+    // asset - GTT_BTX_ROT_UV1 equals GTT_STX_ROT_UV1 element-wise (the
+    // single-source-of-truth kernel produces identical bits on both lanes;
+    // the std.f32 cos/sin agreement was verified bit-exact across legs on
+    // these angles - the base-lane witnesses pin the same).
+    let r = imp.meshes[0]
+    assert r.mesh.vert_n == 4u64
+    let i = 0u64
+    while i < 4u64 {
+        let vt = r.mesh.verts[i]
+        assert vt.uv1_u == GTT_BTX_ROT_UV1[i * 2u64]
+        assert vt.uv1_v == GTT_BTX_ROT_UV1[i * 2u64 + 1u64]
+        assert vt.uv1_on
+        i = i + 1u64
+    }
+    // Cross-lane kernel equivalence pinned at the oracle level (same input
+    // corners + same transform -> identical bits on the slot lane too).
+    let c = 0u64
+    while c < 8u64 {
+        assert GTT_BTX_ROT_UV1[c] == GTT_STX_ROT_UV1[c]
+        c = c + 1u64
+    }
+    // uv0 raw (lane separation - the rotation touched uv1 only).
+    let j = 0u64
+    while j < 4u64 {
+        let vt = r.mesh.verts[j]
+        assert vt.u == GTT_QUAD_UV[j * 2u64]
+        assert vt.v == GTT_QUAD_UV[j * 2u64 + 1u64]
+        j = j + 1u64
+    }
+}
+
+test "gltf: base texCoord==1 identity + absent faces - uv1 byte-neutral" {
+    // DEF (transform {}): the identity reduces EXACTLY (c=1, s=0 make every
+    // term exact) -> the baked uv1 equals the AUTHORED stream BIT-EXACTLY
+    // (the R128 GTT_KHR_DEF / R142 slot-lane precedents extended to the
+    // shifted base target).
+    let impd = gltf_import(GTT_BTX_DEF_GLB)
+    assert impd.ok
+    let rd = impd.meshes[0]
+    let i = 0u64
+    while i < 4u64 {
+        let vt = rd.mesh.verts[i]
+        assert vt.uv1_u == GTT_BTX_RAW_UV1[i * 2u64]
+        assert vt.uv1_v == GTT_BTX_RAW_UV1[i * 2u64 + 1u64]
+        assert vt.uv1_on
+        i = i + 1u64
+    }
+    // NOEXT (NO extensions key at all - the ABSENT-transform face): its
+    // import must be element-wise IDENTICAL to the identity twin (both equal
+    // the authored stream; adding an identity transform changes nothing -
+    // the byte-identity neutrality the defaulted-bake path promises, now on
+    // the shifted target). Compared field-wise across the whole mesh record.
+    let impn = gltf_import(GTT_BTX_NOEXT_GLB)
+    assert impn.ok
+    let rn = impn.meshes[0]
+    assert rn.mesh.vert_n == rd.mesh.vert_n
+    let ni = 0u64
+    while ni < rn.mesh.vert_n {
+        let va = rn.mesh.verts[ni]
+        let vb = rd.mesh.verts[ni]
+        assert va.uv1_u == vb.uv1_u
+        assert va.uv1_v == vb.uv1_v
+        assert va.uv1_on == vb.uv1_on
+        assert va.u == vb.u
+        assert va.v == vb.v
+        assert va.pos.x == vb.pos.x
+        assert va.normal.z == vb.normal.z
+        ni = ni + 1u64
+    }
+    // Both faces keep uv0 raw (lane separation) and the material table +
+    // reports identical (the transform is pure build-time data).
+    let k = 0u64
+    while k < 4u64 {
+        assert rd.mesh.verts[k].u == GTT_QUAD_UV[k * 2u64]
+        assert rd.mesh.verts[k].v == GTT_QUAD_UV[k * 2u64 + 1u64]
+        k = k + 1u64
+    }
+    assert impn.mats[0].base_tex_coord == impd.mats[0].base_tex_coord
+    assert impn.mats[0].base_tex == impd.mats[0].base_tex
+    assert impn.reports.len() == impd.reports.len()
+    // The absent face also keeps the wire verdict identical (base_tex_uv1
+    // derives from base_tex_coord ALONE - the transform is invisible to it).
+    let outd = gltf_mat_slots_wire(gltf_mat_to_sw3d(impd.mats[0]), impd, 0i64)
+    let outn = gltf_mat_slots_wire(gltf_mat_to_sw3d(impn.mats[0]), impn, 0i64)
+    assert outd.base_tex_uv1 && outn.base_tex_uv1
+}
+
+test "gltf: base texCoord==1 + transform over uv1-less mesh - uv0 raw, bake no-op" {
+    // The DEGENERATE face (exotic reachability's worst case): texCoord==1 +
+    // a present transform, but the primitive carries NO TEXCOORD_1 attribute.
+    // Post-fix the bake targets the EMPTY uv1 stream - a safe no-op (the
+    // kernel checks present first; the empty-stream loop body never runs) -
+    // and uv0 stays RAW: the pre-fix side-effect-mutation face is retired.
+    // Import succeeds; the render-side mesh gate degrades the base lane
+    // INERT to factors-only (the R140 discipline - pinned by the sw3d-basetex
+    // Face D witness), never onto uv0.
+    let imp = gltf_import(GTT_BTX_NOUV1_GLB)
+    assert imp.ok
+    assert imp.err == GLTF_OK
+    assert imp.mats[0].base_tex_coord == 1u64
+    let r = imp.meshes[0]
+    let i = 0u64
+    while i < r.mesh.vert_n {
+        let vt = r.mesh.verts[i]
+        // uv1 ABSENT (the flag, not a value sentinel - mesh3d.blood header).
+        assert !vt.uv1_on
+        assert vt.uv1_u == 0.0f32
+        assert vt.uv1_v == 0.0f32
+        // uv0 RAW - the shared stream unmutated (the lane-separation proof
+        // on the degenerate face).
+        assert vt.u == GTT_QUAD_UV[i * 2u64]
+        assert vt.v == GTT_QUAD_UV[i * 2u64 + 1u64]
+        i = i + 1u64
+    }
+    // The wire verdict is unchanged by the absent stream (base_tex_uv1
+    // derives from base_tex_coord alone; the mesh gate decides at render).
+    let out = gltf_mat_slots_wire(gltf_mat_to_sw3d(imp.mats[0]), imp, 0i64)
+    assert out.base_tex_uv1
+}
+
+test "gltf: base+slot uv1 transform collision refuses - cross-lane single-stream boundary" {
+    // The CROSS-LANE collision face (part 19): a baseColorTexture texCoord:1
+    // + transform AND an occlusionTexture texCoord:1 + transform on ONE
+    // material - TWO present transforms targeting the SINGLE uv1 stream
+    // (sequential application would compose them silently wrong; last-wins
+    // would discard one silently). Refuse fail-closed at parse (E_EXT_PAYLOAD
+    // - the EXACT code the R142 slot-side collision refusal uses, retained
+    // not fragmented; the check counts base + slots together). Parse-time
+    // refusal -> empty payloads (gtt_rj_case shape). The per-texture GPU-
+    // matrix path is the documented re-entry ticket.
+    assert gtt_rj_case(GTT_BTX_COL_GLB, GLTF_E_EXT_PAYLOAD, "btx_uv1_collision")
+}
+
+test "gltf: base textureInfo texCoord:1 + transform texCoord:1 refuses - ceiling retained" {
+    // The BOUNDARY-RETENTION face (R142 precedent): the base site's
+    // TRANSFORM texCoord ceiling stays 0 even when the textureInfo ITSELF
+    // names uv1 (texCoord:1) - the transform's own texCoord validates against
+    // the ceiling but does NOT select the target (the textureInfo's texCoord
+    // is the single authoritative selector, part 19). texCoord:1 > ceiling 0
+    // -> GLTF_E_EXT_PAYLOAD (the pre-part-19 blanket-refusal code retained).
+    // Parse-time refusal -> empty payloads.
+    assert gtt_rj_case(GTT_BTX_TC1RTX_GLB, GLTF_E_EXT_PAYLOAD, "btx_texcoord_ceiling")
+}

@@ -185,6 +185,26 @@ static int nh3d_draw_mesh_tbn_uv1(const Nh3dHost *h, const float *verts, uint64_
                                   const float *light, float ambient, int clear_first, int base_on);
 static int g_3d_tbnuv1_ready;
 static WGPUBindGroup g_3d_tbn_uvbg;
+// Arc C part 17 (binary-family base-uv1 routing): the BINARY uv1 pipeline
+// variant's lazy creation + draw helper (defined in the part-17 section after
+// the part-16 base_tex_uv1 setter). The variant SHARES the part-14 multi-UV
+// variant's resources - the 16-entry bind-group layout (g_3d_uv1_blay), the
+// bind group (g_3d_uvbg), the stride-60 vertex buffer (g_3d_uvbuf) and the
+// UvcU uniform (g_3d_uvcub) - so it JOINS the resize rebuild via site 15 with
+// ZERO new capture sites (nh3d_binuv1_ensure routes through nh3d_uv1_ensure,
+// which sets g_3d_uv1_ready and lands the site-15 rebuild). Its OWN pipeline
+// object (g_3d_pipe_binuv1) carries the binary/Lambert fragment stage with the
+// uv1 interpolant + the gated white-literal base sample (the R142 semantics
+// mirrored onto the binary family). TENTATIVE defs of the part-17 globals the
+// draw path references before the section's real definitions (the skinning-
+// lane tentative-def pattern above; the ready flag merges with its zero-
+// initializer exactly).
+static int nh3d_binuv1_ensure(const Nh3dHost *h);
+static int nh3d_draw_mesh_binuv1(const Nh3dHost *h, const float *verts, uint64_t nv,
+                                 const uint16_t *idx, uint64_t ni, const float *view_proj,
+                                 const float *light, float ambient, int clear_first, int base_on);
+static int g_3d_binuv1_ready;
+static WGPURenderPipeline g_3d_pipe_binuv1;
 
 // ---- Shared 3D mesh core: perspective + depth buffer + Lambert ----
 // Host-independent wgpu C API shared by every native host (mac .m, win .c);
@@ -6789,18 +6809,35 @@ int nh3d_draw_mesh_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
     // gate PROCEEDS INERT (the R140 CPU arm's INERT-to-factors-only outcome:
     // the UvcU base field rides 0.0 = no atlas sampling = the white implicit
     // texel x albedo factor - pixel-identical to an explicit white texel, x *
-    // 1.0 IEEE-exact; NEVER a uv0 landing). PBR OFF refuses EVERY requester
-    // (the uv1 entry serves the PBR material family - the standard chain
-    // cannot honor base-uv1 either: the base-sampling stages are stride-32
-    // lanes with no uv1 data and no UvcU binding).
+    // 1.0 IEEE-exact; NEVER a uv0 landing). Arc C PART 17 LIFTS the old "PBR
+    // OFF refuses EVERY requester" rule for BASE-ONLY requests: the binary uv1
+    // variant (g_3d_pipe_binuv1) now carries them (the binary/Lambert fs_mesh
+    // stage with the uv1 interpolant + the gated white-literal base sample).
+    // SLOT requests with PBR OFF STILL refuse (the slot select() routing lives
+    // in the PBR variants - the requested-but-failed discipline verbatim).
     int route_base = (g_3d_base_tex_uv1 != 0);
     int slot_route = route_a || route_b;
     int any_route = slot_route || route_base;
     if (any_route) {
         // Routing requested: the multi-UV / COMPOSED variants are the ONLY
-        // stages that honor it (the standard chain would sample routed slots
-        // onto uv0 - the silent-wrong class). Gate/PBR failure REFUSES the draw.
-        if (!g_3d_mat_on) return 1;
+        // stages that honor SLOT routing (the standard chain would sample routed
+        // slots onto uv0 - the silent-wrong class). Gate failure REFUSES slot
+        // requesters. Arc C part 17: PBR OFF carries a BASE-ONLY request through
+        // the BINARY uv1 variant instead of refusing every requester.
+        if (!g_3d_mat_on) {
+            // Slot routing cannot be honored without PBR (the select() routing
+            // lives in the PBR variants) -> refuse slot requesters (the R140
+            // requested-but-failed discipline verbatim, even when a base signal
+            // also rides - an un-honorable request refuses the whole draw).
+            if (slot_route) return 1;
+            // The per-draw base field value: 1 iff the mesh gate passed (EVERY
+            // vertex carries the presence flag); 0 otherwise (the INERT-to-
+            // factors-only outcome - the R142 semantics mirrored, NEVER a uv0
+            // landing). The binary uv1 variant samples the base-color atlas
+            // through uv1 when this rides 1 (the gated var-btex shape).
+            int bin_base_on = all_uv1 ? 1 : 0;
+            return nh3d_draw_mesh_binuv1(h, verts, nv, idx, ni, view_proj, light, ambient, clear_first, bin_base_on);
+        }
         if (slot_route && !all_uv1) return 1;
         // The per-draw base field value (computed ONCE here - the inner draws
         // take it as a parameter): 1 iff the base state is set AND the mesh
@@ -6914,6 +6951,325 @@ int nh3d_set_material_base_tex_uv1(const Nh3dHost *h, int on) {
     if (on != 0 && on != 1) return 1;
     if (!nh3d_ensure(h)) return 1;
     g_3d_base_tex_uv1 = on;
+    return 0;
+}
+
+// ---- Arc C part 17: BINARY-FAMILY base-uv1 routing (the shader arc's TOP
+// post-R142 item: "Binary-family base-uv1 routing ... top shader-arc item for
+// full baseColor texCoord parity") -------------------------------------------
+// See render3d_common.h's ARC-C-PART-17 section for the full sign-off record.
+// The design in one paragraph: R142 routed baseColorTexture.texCoord == 1 to
+// uv1 on the TWO stride-60 PBR variants (fs_mesh_pbr_uv1 / fs_mesh_pbr_tbn_uv1)
+// - the only stages carrying BOTH a uv1 interpolant AND the binding-15 UvcU.
+// The BINARY-family stages (fs_mesh default et al.) sample the base-color atlas
+// at uv0 UNCONDITIONALLY and lack the uv1 vertex data entirely (stride-32).
+// This part lands base-uv1 routing on the binary family's DEFAULT stage via a
+// LAZY stride-60 binary pipeline variant (the R140/R141 lazy-variant pattern,
+// NOT main-pipeline vertex-state surgery - the P0 probe's verdict: surgery
+// would change the stride-32 vertex state for EVERY consumer and break the
+// byte-identity mandate; the lazy variant leaves the main pipeline untouched).
+// The variant SHARES the part-14 multi-UV variant's resources (the 16-entry
+// bind-group layout g_3d_uv1_blay, the bind group g_3d_uvbg, the stride-60
+// vertex buffer g_3d_uvbuf, the UvcU uniform g_3d_uvcub) - so it JOINS the
+// resize rebuild via site 15 with ZERO new capture sites. Its fragment stage is
+// the kMesh3dWgsl fs_mesh body VERBATIM (op order included - IEEE rounding
+// commutes only with identical order) with ONE substitution: the base-color
+// atlas sample becomes the R142 gated var-btex shape (white-literal INERT
+// default; uniform-dependent branch). SEPARATE source string (the
+// kMesh3dPcfWgsl/kMesh3dAlphaWgsl/kMesh3dUv1Wgsl isolation precedent): the
+// DEFAULT module string is NEVER touched, so every opaque consumer is
+// byte-identical by construction. SPLIT-WHEN-INERT is preserved STRUCTURALLY:
+// the inert path (no routing requested) splits the stride-60 stream back down
+// to the standard chain BEFORE the routing rule runs, so a uv1-bearing mesh
+// renders identically to its uv1-less twin whenever no routing is requested.
+// The P0 probe pre-verified this exact shape on real Metal / wgpu-native v29
+// (the house abort-trap discipline): WGSL parse + the stride-60 six-attribute
+// vertex state + the 16-binding layout + the depth-stated pipeline all validate,
+// headroom re-confirmed (maxInterStageShaderVariables 16 >= the binary shape's
+// 11 components; maxVertexAttributes 16 >= 6; maxBindGroups 4 >= 1;
+// maxVertexBufferArrayStride 2048 >= 60).
+static const char kMesh3dBinUv1Wgsl[] =
+    "struct VsIn { @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) uv: vec2f, @location(3) tan: vec4f, @location(4) uv1: vec2f, @location(5) uv1f: f32 };\n"
+    "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f, @location(3) uv1: vec2f };\n"
+    "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
+    "struct BiasU { bias: f32 };\n"
+    // MatU: the SAME 64B layout as every other variant (sixteen plain f32
+    // fields; the C-side upload order matches exactly). This stage IGNORES
+    // metallic/roughness/cam*/alpha/pad2 (the binary Lambert vocabulary); the
+    // upload site mirrors the uv1 path verbatim (one source of truth).
+    "struct MatU {\n"
+    "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+    "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+    "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+    "};\n"
+    // UvcU: the SAME 20B five-field layout as the part-14/16 variants. This
+    // stage consumes ONLY the FIFTH field base_uv1 (@16) - the slot flags ride
+    // unused (the binary variant has NO slot select() routing; slot requests
+    // are refused upstream when PBR is OFF).
+    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, pad: f32, base_uv1: f32 };\n"
+    "@group(0) @binding(0) var<uniform> vp: VP;\n"
+    "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(2) var samp: sampler;\n"
+    "@group(0) @binding(3) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(4) var csamp: sampler_comparison;\n"
+    // Arc C part 17: the BINDING ORDER MIRRORS THE SHARED PART-14 UV1 BIND GROUP
+    // (g_3d_uvbg) EXACTLY - MatU rides binding 5 and BiasU binding 6 (NOT the
+    // main pipeline's 5=BiasU/6=MatU swap). The shared bind group fixes this
+    // mapping; a mismatch would read the wrong uniform (the P0 probe + the BV
+    // section's pixel witnesses are the defense). Bindings 7/10/11/14 (the MR/
+    // NRM slot textures + samplers) stay DECLARED-UNUSED (the binary stage has
+    // no metallic/roughness/TBN; the entries ride for layout symmetry across
+    // the shared-layout variants - the R134 unused-entry precedent).
+    "@group(0) @binding(5) var<uniform> matu: MatU;\n"
+    "@group(0) @binding(6) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(7) var mr_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(8) var occ_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(9) var emi_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(10) var nrm_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(11) var mr_samp: sampler;\n"
+    "@group(0) @binding(12) var occ_samp: sampler;\n"
+    "@group(0) @binding(13) var emi_samp: sampler;\n"
+    "@group(0) @binding(14) var nrm_samp: sampler;\n"
+    "@group(0) @binding(15) var<uniform> uvc: UvcU;\n"
+    // vs_mesh_binuv1: the stride-60 vertex stage. The tangent (@location(3)) and
+    // the presence flag (@location(5)) are DECLARED but NOT forwarded (the
+    // variant has no TBN; the gate runs C-SIDE at mesh granularity - the part-14
+    // precedent verbatim, so the vertex state mirrors the stride-60 stream
+    // exactly). uv1 rides @location(4) -> VsOut @location(3).
+    "@vertex fn vs_mesh_binuv1(i: VsIn) -> VsOut {\n"
+    "    var o: VsOut;\n"
+    "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
+    "    o.nrm = i.nrm;\n"
+    "    o.uv = i.uv;\n"
+    "    o.lsp = vp.lvp * vec4f(i.pos, 1.0);\n"
+    "    o.uv1 = i.uv1;\n"
+    "    return o;\n"
+    "}\n"
+    // fs_mesh_binuv1: the kMesh3dWgsl fs_mesh body VERBATIM with ONE
+    // substitution - the base-color atlas sample becomes the R142 gated
+    // var-btex shape. The white-literal default IS the INERT outcome (the R140
+    // CPU arm's gate-failure result: factors-only, x * 1.0 IEEE-exact, NEVER a
+    // uv0 landing); the branch is UNIFORM-dependent (uvc is a uniform buffer) -
+    // textureSample inside it is legal (the R142 cascade guarded-sample
+    // precedent). The EMI/OCC samples STAY on uv0 (this arc routes ONLY
+    // baseColorTexture.texCoord; the slot-coordinate routing is the PBR
+    // variants' select() feature). Everything else is op-order-identical.
+    "@fragment fn fs_mesh_binuv1(i: VsOut) -> @location(0) vec4f {\n"
+    "    var btex = vec4f(1.0, 1.0, 1.0, 1.0);\n"
+    "    if (uvc.base_uv1 > 0.5) {\n"
+    "        btex = textureSample(tex, samp, i.uv1);\n"
+    "    }\n"
+    "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * btex.rgb;\n"
+    "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb) * emt.rgb;\n"
+    "    if (matu.unlit > 0.5) {\n"
+    "        return vec4f(alb + emv, 1.0);\n"
+    "    }\n"
+    "    let oct = textureSample(occ_tex, occ_samp, i.uv);\n"
+    "    let ao = 1.0 + (oct.r - 1.0) * matu.occ_strength;\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vp.light), 0.0);\n"
+    "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
+    "    let c = alb * (ao * vp.ambient + (1.0 - vp.ambient) * lam) * sh + emv;\n"
+    "    return vec4f(c, 1.0);\n"
+    "}\n";
+
+/// Arc C part 17: lazy creation of the BINARY uv1 pipeline variant. SHARES the
+/// part-14 multi-UV variant's resources by routing through nh3d_uv1_ensure (the
+/// 16-entry layout g_3d_uv1_blay, the bind group g_3d_uvbg, the stride-60 vertex
+/// buffer g_3d_uvbuf, the UvcU uniform g_3d_uvcub) - so the variant JOINS the
+/// resize rebuild via site 15 with ZERO new capture sites, and this helper adds
+/// NO new bind-group lifecycle. The side effect of routing through
+/// nh3d_uv1_ensure is that the PBR uv1 pipeline (g_3d_pipe_uv1) is ALSO created
+/// on the binary-only path - a one-time lazy waste accepted to keep the shared
+/// resource creation single-sourced (the round-103 variant-isolation precedent
+/// weighs the isolation against the duplication; the DRY choice wins here
+/// because the resources are genuinely shared, not merely similar). Every
+/// creation gated on the engine-wide error counter (the R117 Phase-0 contract:
+/// v29 may return NON-NULL handles even on failure - any Path-A error inside a
+/// creation window fails THIS draw closed; the failed handle is never used).
+/// Idempotent; g_3d_binuv1_ready is set LAST so a partial failure can never
+/// expose a half-built state. PRECONDITION: nh3d_ensure(h) succeeded (via the
+/// nh3d_uv1_ensure route). Called ONLY from nh3d_draw_mesh_binuv1.
+static int nh3d_binuv1_ensure(const Nh3dHost *h) {
+    if (g_3d_binuv1_ready) return 1;
+    // The shared resources (layout + bind group + stride-60 vbuf + UvcU buffer)
+    // - nh3d_uv1_ensure creates-or-fails-closed and sets g_3d_uv1_ready (which
+    // lands the site-15 resize rebuild for the shared bind group).
+    if (!nh3d_uv1_ensure(h)) return 0;
+    if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
+    if (g_3d_uv1_blay == NULL || g_3d_uvbg == NULL) return 0;
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv3(kMesh3dBinUv1Wgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    // The WGSL parse class panics natively on invalid source (the house abort
+    // trap); the P0 probe pre-verified this module's shape on real Metal/v29.
+    if (mod == NULL || nh3d_error_gen() != gen0) return 0;
+    // A pipeline layout over the SHARED bind-group layout (the part-14 variant's
+    // own play is a local - not stored - so a fresh layout object wraps the same
+    // layout; multiple pipeline layouts over one bind-group layout are legal).
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g_3d_uv1_blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    if (play == NULL || nh3d_error_gen() != gen0) return 0;
+    // Stride-60 vertex state: SIX attributes (the mesh_flatten_uv1 layout -
+    // IDENTICAL to the part-14 uv1 variant's; the P0-probe-validated shape;
+    // every declared location covered by the vertex state, the uncovered-
+    // location refusal class honored).
+    WGPUVertexAttribute va[6];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0,  .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    va[3] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x4, .offset = 32, .shaderLocation = 3 };
+    va[4] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 48, .shaderLocation = 4 };
+    va[5] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32,   .offset = 56, .shaderLocation = 5 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 60; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 6; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_mesh_binuv1");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3("fs_mesh_binuv1");
+    fstate.targetCount = 1; fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-binuv1");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_Back;
+    rpd.primitive.frontFace = WGPUFrontFace_CCW;
+    // Depth-stencil state: IDENTICAL to the part-14 uv1 variant (the same pass
+    // shape with the SAME depth attachment - the probe's panic class: a
+    // depth-stated pipeline REQUIRES the matching pass attachment; this lane's
+    // pass carries it).
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    g_3d_pipe_binuv1 = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (g_3d_pipe_binuv1 == NULL || nh3d_error_gen() != gen1) return 0;
+    g_3d_binuv1_ready = 1;
+    return 1;
+}
+
+/// Arc C part 17: the BINARY uv1 draw helper (internal; reached ONLY from
+/// nh3d_draw_mesh_uv1's routing rule when PBR is OFF and a BASE-ONLY request
+/// rides). Mirrors nh3d_draw_mesh_uv1_pbr's shapes EXACTLY (the VP/BiasU/MatU
+/// uploads, the clear_first light-target black clear, the depth-carrying pass)
+/// with THREE deltas: (1) the pipeline is g_3d_pipe_binuv1 (the binary/Lambert
+/// fragment stage); (2) NO camera extraction (nh3d_vp_cam is the PBR family's
+/// precondition - the binary stage ignores cam*, so the MatU cam* fields ride
+/// ZERO); (3) the UvcU slot flags ride 0 (the binary variant has NO slot
+/// select() routing - slot requests are refused upstream; the FIFTH field
+/// carries the base signal). `verts` is the stride-60 stream; `base_on` is the
+/// per-draw base-uv1 field value (computed ONCE by the routing rule). Returns
+/// 0 on success, 1 on refusal/failure. Single-threaded-main assumption matches
+/// the lane.
+static int nh3d_draw_mesh_binuv1(const Nh3dHost *h, const float *verts, uint64_t nv,
+                                 const uint16_t *idx, uint64_t ni, const float *view_proj,
+                                 const float *light, float ambient, int clear_first, int base_on) {
+    if (!nh3d_binuv1_ensure(h)) return 1;
+    wgpuQueueWriteBuffer(h->queue, g_3d_uvbuf, 0, verts, (size_t)(nv * 60));
+    wgpuQueueWriteBuffer(h->queue, g_3d_ibuf, 0, idx, (size_t)(ni * 2));
+    // VP uniform (the 144B lane layout - identical to nh3d_draw_mesh_uv1_pbr).
+    float ub[36];
+    memcpy(ub, view_proj, 64u);
+    float lvp[16];
+    nh3d_shadow_viewproj_at(0, lvp);
+    memcpy(ub + 16, lvp, 64u);
+    ub[32] = light[0]; ub[33] = light[1]; ub[34] = light[2];
+    ub[35] = ambient;
+    wgpuQueueWriteBuffer(h->queue, g_3d_ubuf, 0, ub, 144u);
+    // BiasU (slot 0's bias - the uv1 entry is slot-0 only).
+    float bu[2];
+    bu[0] = g_3d_shl_bias[0];
+    bu[1] = 0.0f;
+    wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
+    // MatU (the shared 64B upload - the SAME order as every other variant; the
+    // cam* fields ride ZERO - the binary stage ignores them, no vp_cam solve).
+    float mu[16];
+    mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = g_3d_mat_alpha;
+    mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = g_3d_mat_occ_strength; mu[7] = g_3d_mat_nrm_scale;
+    mu[8] = 0.0f;            mu[9] = 0.0f;            mu[10] = 0.0f;          mu[11] = 0.0f;
+    mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
+    wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
+    // UvcU (the routing flags - uploaded PER DRAW; the 0.0/1.0 encoding matches
+    // the WGSL's > 0.5 test exactly). The FOUR slot flags + pad ride 0 (the
+    // binary variant consumes ONLY the fifth field; slot routing is refused
+    // upstream when PBR is OFF); the FIFTH field (@16) carries the base signal.
+    float uvc[5];
+    uvc[0] = 0.0f;
+    uvc[1] = 0.0f;
+    uvc[2] = 0.0f;
+    uvc[3] = 0.0f;
+    uvc[4] = (base_on != 0) ? 1.0f : 0.0f;
+    wgpuQueueWriteBuffer(h->queue, g_3d_uvcub, 0, uvc, 20u);
+    if (clear_first) {
+        // The light-target black clear (the nh3d_draw_mesh_uv1_pbr shape verbatim).
+        WGPUCommandEncoderDescriptor ced0 = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+        WGPUCommandEncoder enc0 = wgpuDeviceCreateCommandEncoder(h->device, &ced0);
+        WGPURenderPassColorAttachment cad0 = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        cad0.view = h->light_view;
+        cad0.loadOp = WGPULoadOp_Clear;
+        cad0.storeOp = WGPUStoreOp_Store;
+        cad0.clearValue = (WGPUColor){ 0.0f, 0.0f, 0.0f, 1.0f };
+        WGPURenderPassDescriptor rpd0 = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd0.colorAttachmentCount = 1;
+        rpd0.colorAttachments = &cad0;
+        WGPURenderPassEncoder rp0 = wgpuCommandEncoderBeginRenderPass(enc0, &rpd0);
+        wgpuRenderPassEncoderEnd(rp0);
+        WGPUCommandBufferDescriptor cbd0 = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd0 = wgpuCommandEncoderFinish(enc0, &cbd0);
+        wgpuQueueSubmit(h->queue, 1, &cmd0);
+    }
+    WGPULoadOp lop = clear_first ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad.view = h->scene_view;
+    cad.loadOp = lop;
+    cad.storeOp = WGPUStoreOp_Store;
+    cad.clearValue = (WGPUColor){ 0.012f, 0.012f, 0.024f, 1.0f };
+    WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    dsa.view = g_3d_dview;
+    dsa.depthLoadOp = clear_first ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    dsa.depthStoreOp = WGPUStoreOp_Store;
+    dsa.depthClearValue = 1.0f;
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &cad;
+    // THE PASS CARRIES THE DEPTH ATTACHMENT (the probe's panic class: a
+    // depth-stated pipeline without the matching attachment aborts at submit).
+    rpd.depthStencilAttachment = &dsa;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(rp, g_3d_pipe_binuv1);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_uvbg, 0, NULL);
+    wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_ibuf, WGPUIndexFormat_Uint16, 0, (size_t)(ni * 2));
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_uvbuf, 0, (size_t)(nv * 60));
+    wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)ni, 1, 0, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(h->queue, 1, &cmd);
     return 0;
 }
 

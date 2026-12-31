@@ -5249,6 +5249,65 @@ pub fn se_blend_quat(qa: Quat, qb: Quat, bl: SiBlend, t: f32) -> Quat {
     return quat_normalize(quat_slerp(qa, qb, w))
 }
 
+// ------------------------------------------- Blend-window override (part 23) ---
+
+/// Provisional blend-window override (Arc D deepening part 23): the live-drag
+/// preview state the BLEND READOUT surfaces read WHILE a blend-edge/body drag
+/// is live. When `active` AND the sampled blend's document-order index matches
+/// `blend_idx`, the readout evaluates the crossfade at the PROVISIONAL window
+/// (p_start/p_dur - the DragState state the MOVE parked) instead of the
+/// committed descriptor's window - the blended value reshapes WITH the dragged
+/// window mid-gesture instead of lagging until END (the R139 shade-preview /
+/// R142 SeKeyOvr readout-preview story extended to the blend's WEIGHT axis).
+/// Pure data - no document mutation; the provisional values live app-side and
+/// ride in as plain fields. Copy POD (the SeCurveOvr/SeKeyOvr precedent - u64
+/// indices, never names: str never copies, the invalid_copy contract).
+///
+/// IDENTITY GATE (element-wise, never folded): `blend_idx` names the grabbed
+/// blend's index in doc.blends - stable because the document is untouched
+/// until END. Sibling blends keep their committed windows mid-drag (the
+/// sibling-isolation pin), and every non-blend gesture builds the INACTIVE
+/// form (se_blend_ovr_none) so the committed read flows through the SAME
+/// expressions (the additive-witness contract). The KIND gate (BLENDEDGE /
+/// BLENDBODY vs any other drag kind) runs UPSTREAM in the renderer (the R142
+/// kovr precedent); this resolver only ever sees active + payload.
+@derive(Copy) pub struct SeBlendOvr {
+    pub active: bool
+    pub blend_idx: u64
+    pub p_start: f32
+    pub p_dur: f32
+}
+
+/// The INACTIVE override (the committed-document read). Every non-blend-drag
+/// frame builds this form, so the readout returns the committed window through
+/// the SAME expression - every pre-part-23 frame stays byte-identical BY
+/// CONSTRUCTION (the se_key_ovr_none precedent).
+pub fn se_blend_ovr_none() -> SeBlendOvr {
+    return SeBlendOvr { active: false, blend_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32 }
+}
+
+/// True when the override fires for THIS blend: the element-wise identity
+/// gate every part-23 consumer rides (the win resolver, both sampler twins) -
+/// ONE gate condition, no per-consumer drift. Active AND the document-order
+/// index match; nothing else.
+pub fn se_blend_ovr_hits(bl_idx: u64, ovr: SeBlendOvr) -> bool {
+    return ovr.active && ovr.blend_idx == bl_idx
+}
+
+/// Resolve the EFFECTIVE blend window [start, start+duration] under the
+/// provisional override: the GRABBED blend (se_blend_ovr_hits) reads
+/// (ovr.p_start, ovr.p_dur); everything else (inactive override, any
+/// mismatched index) reads the committed window untouched. Element-wise - no
+/// folding, no hash. Pure. The readout's INSIDE test rides this resolver, so
+/// the cursor-in-window decision follows the provisional window exactly like
+/// the weight does (single source of truth: one gate, both consumers) - a
+/// window sliding under the stationary cursor enters/exits the readout exactly
+/// like play would render it.
+pub fn se_blend_ovr_win(bl: SiBlend, bl_idx: u64, ovr: SeBlendOvr) -> (f32, f32) {
+    if se_blend_ovr_hits(bl_idx, ovr) { return (ovr.p_start, ovr.p_dur) }
+    return (bl.start, bl.duration)
+}
+
 /// Document-level SCALAR blend sampler: sample (node, clip_a) and (node,
 /// clip_b) at RAW time t and compose per the channel policy. None when
 /// either clip is absent or NEITHER side carries a usable track for the
@@ -5308,6 +5367,39 @@ pub fn se_anim_qsample_blend_at(d: SceneDoc, bl: SiBlend, t: f32) -> Option<Quat
     if a_ok { return se_anim_qsample_at(d, bl.node.clone(), bl.clip_a.clone(), t) }
     if b_ok { return se_anim_qsample_at(d, bl.node.clone(), bl.clip_b.clone(), t) }
     return .None
+}
+
+/// Document-level SCALAR blend sampler with the provisional-window override
+/// (Arc D deepening part 23): while a blend drag is live AND `bl_idx` names
+/// the GRABBED blend (se_blend_ovr_hits), the composition evaluates at the
+/// PROVISIONAL window - the descriptor's clip/ease fields ride verbatim, only
+/// start/duration swap. The provisional path constructs the swapped descriptor
+/// and DELEGATES to se_anim_sample_blend_at: zero duplicated composition
+/// logic, the identity fast paths / ease shaping / pass-through policy ride
+/// unchanged (the se_anim_sample_at_tov delegation precedent). Every other
+/// case (inactive override, mismatched index - the sibling-isolation gate)
+/// delegates with the committed descriptor through the SAME expression, so
+/// the pre-part-23 read stays bit-for-bit (the additive-witness contract).
+/// Pure over its inputs - deterministic by construction.
+pub fn se_anim_sample_blend_at_ovr(d: SceneDoc, bl: SiBlend, bl_idx: u64, channel: str, t: f32, ovr: SeBlendOvr) -> Option<f32> {
+    if se_blend_ovr_hits(bl_idx, ovr) {
+        let bp = SiBlend { node: bl.node.clone(), clip_a: bl.clip_a.clone(), clip_b: bl.clip_b.clone(), start: ovr.p_start, duration: ovr.p_dur, ease: bl.ease }
+        return se_anim_sample_blend_at(d, bp, channel, t)
+    }
+    return se_anim_sample_blend_at(d, bl, channel, t)
+}
+
+/// Rotation-lane twin of se_anim_sample_blend_at_ovr (Arc D deepening part
+/// 23): same provisional-window swap + delegation shape, quaternion lane -
+/// the slerp composition rides se_anim_qsample_blend_at unchanged, so the
+/// unit-sphere guarantee and the identity fast paths hold at the provisional
+/// window exactly like the committed one.
+pub fn se_anim_qsample_blend_at_ovr(d: SceneDoc, bl: SiBlend, bl_idx: u64, t: f32, ovr: SeBlendOvr) -> Option<Quat> {
+    if se_blend_ovr_hits(bl_idx, ovr) {
+        let bp = SiBlend { node: bl.node.clone(), clip_a: bl.clip_a.clone(), clip_b: bl.clip_b.clone(), start: ovr.p_start, duration: ovr.p_dur, ease: bl.ease }
+        return se_anim_qsample_blend_at(d, bp, t)
+    }
+    return se_anim_qsample_blend_at(d, bl, t)
 }
 
 // ------------------------------------------------- Additive layering ---

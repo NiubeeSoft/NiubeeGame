@@ -3932,6 +3932,264 @@ fn se_t_add_doc() -> SceneDoc {
     return d
 }
 
+// --------------------------------------- Blend-window override (part 23) ---
+
+test "scene-editor: part-23 blend-window override - gate predicate + effective-window resolver (committed neutrality, sibling isolation)" {
+    // The gate: active AND the element-wise index match, nothing else.
+    let ovr = SeBlendOvr { active: true, blend_idx: 1u64, p_start: 0.25f32, p_dur: 0.5f32 }
+    assert se_blend_ovr_hits(1u64, ovr)
+    assert !se_blend_ovr_hits(0u64, ovr)
+    assert !se_blend_ovr_hits(2u64, ovr)
+    let inact = se_blend_ovr_none()
+    assert !inact.active
+    assert !se_blend_ovr_hits(0u64, inact)
+    assert !se_blend_ovr_hits(1u64, inact)
+    // An inactive-form payload with stale fields still never fires (the flag
+    // gates alone - the reset-clear lifecycle cannot leak a provisional).
+    let stale = SeBlendOvr { active: false, blend_idx: 0u64, p_start: 9.0f32, p_dur: 9.0f32 }
+    assert !se_blend_ovr_hits(0u64, stale)
+    // The win resolver: the GRABBED blend reads the provisional window; a
+    // sibling (mismatched index) and the inactive form read the committed
+    // window through the SAME tuple (neutrality + isolation, element-wise).
+    let bl = se_t_blend(0.5f32, 1.0f32, SE_EASE_LINEAR)
+    let w0 = se_blend_ovr_win(bl, 0u64, ovr)
+    assert w0.0 == 0.5f32 && w0.1 == 1.0f32
+    let w1 = se_blend_ovr_win(bl, 1u64, ovr)
+    assert w1.0 == 0.25f32 && w1.1 == 0.5f32
+    let wi = se_blend_ovr_win(bl, 1u64, inact)
+    assert wi.0 == 0.5f32 && wi.1 == 1.0f32
+    let ws = se_blend_ovr_win(bl, 0u64, stale)
+    assert ws.0 == 0.5f32 && ws.1 == 1.0f32
+    // Determinism: two independently-built overrides resolve identically.
+    let ovr2 = SeBlendOvr { active: true, blend_idx: 1u64, p_start: 0.25f32, p_dur: 0.5f32 }
+    let wa = se_blend_ovr_win(bl, 1u64, ovr)
+    let wb = se_blend_ovr_win(bl, 1u64, ovr2)
+    assert wa.0 == wb.0 && wa.1 == wb.1
+}
+
+test "scene-editor: part-23 provisional blend readout exactness - scalar twin at the provisional window, hand-computed pins" {
+    // Fixture: alpha px 0 -> 2 over [0, 1], beta px 0 -> 4 (se_t_blend_doc).
+    // Committed window [0.25, 0.75]; the dragged blend's PROVISIONAL window
+    // [0.5, 1.5] (the DragState p_start/p_dur shape). The readout's value at
+    // each t is the lerp at the window weight - hand-computed dyadic pins:
+    //   t      : committed w / value   | provisional w / value
+    //   0.0    : 0     / 0.0           | 0     / 0.0
+    //   0.25   : 0     / 0.5           | 0     / 0.5
+    //   0.5    : 0.5   / 1.5           | 0     / 1.0   <- DIVERGES
+    //   0.75   : 1.0   / 3.0           | 0.25  / 1.875 <- DIVERGES
+    //   1.0    : 1.0   / 4.0           | 0.5   / 3.0   <- DIVERGES
+    //   1.5    : 1.0   / 4.0           | 1.0   / 4.0   (both pure-B)
+    let d = se_t_blend_doc()
+    let bl = se_t_blend(0.25f32, 0.5f32, SE_EASE_LINEAR)
+    let ovr = SeBlendOvr { active: true, blend_idx: 0u64, p_start: 0.5f32, p_dur: 1.0f32 }
+    let v0 = se_anim_sample_blend_at_ovr(d, bl, 0u64, "px".clone(), 0.0f32, ovr) ?? -1.0f32
+    assert v0 == 0.0f32
+    let v1 = se_anim_sample_blend_at_ovr(d, bl, 0u64, "px".clone(), 0.25f32, ovr) ?? -1.0f32
+    assert v1 == 0.5f32
+    let v2 = se_anim_sample_blend_at_ovr(d, bl, 0u64, "px".clone(), 0.5f32, ovr) ?? -1.0f32
+    assert v2 == 1.0f32
+    let v3 = se_anim_sample_blend_at_ovr(d, bl, 0u64, "px".clone(), 0.75f32, ovr) ?? -1.0f32
+    assert v3 == 1.875f32
+    let v4 = se_anim_sample_blend_at_ovr(d, bl, 0u64, "px".clone(), 1.0f32, ovr) ?? -1.0f32
+    assert v4 == 3.0f32
+    let v5 = se_anim_sample_blend_at_ovr(d, bl, 0u64, "px".clone(), 1.5f32, ovr) ?? -1.0f32
+    assert v5 == 4.0f32
+    // The committed reads at the SAME times (the pre-part-23 expression -
+    // the divergence pins above are only meaningful against them).
+    let c2 = se_anim_sample_blend_at(d, bl, "px".clone(), 0.5f32) ?? -1.0f32
+    assert c2 == 1.5f32
+    let c3 = se_anim_sample_blend_at(d, bl, "px".clone(), 0.75f32) ?? -1.0f32
+    assert c3 == 3.0f32
+    let c4 = se_anim_sample_blend_at(d, bl, "px".clone(), 1.0f32) ?? -1.0f32
+    assert c4 == 4.0f32
+    // IDENTITY FAST-PATH FIDELITY: the w = 0 output equals the single-clip A
+    // sample COMPONENT-BIT-EXACTLY (the fast-path delegation rides through
+    // the provisional descriptor unchanged); same for w = 1 vs clip B.
+    let fa = se_anim_sample_blend_at_ovr(d, bl, 0u64, "px".clone(), 0.5f32, ovr) ?? -1.0f32
+    let da = se_anim_sample_at(d, "N".clone(), "alpha".clone(), "px".clone(), 0.5f32) ?? -1.0f32
+    assert fa == da
+    let fb = se_anim_sample_blend_at_ovr(d, bl, 0u64, "px".clone(), 1.5f32, ovr) ?? -1.0f32
+    let db = se_anim_sample_at(d, "N".clone(), "beta".clone(), "px".clone(), 1.5f32) ?? -1.0f32
+    assert fb == db
+    // PASS-THROUGH channels stay window-independent under the override (the
+    // owning clip drives them; the provisional window never touches them).
+    let pyo = se_anim_sample_blend_at_ovr(d, bl, 0u64, "py".clone(), 0.5f32, ovr) ?? -1.0f32
+    let pyd = se_anim_sample_at(d, "N".clone(), "alpha".clone(), "py".clone(), 0.5f32) ?? -1.0f32
+    assert pyo == pyd
+    let pzo = se_anim_sample_blend_at_ovr(d, bl, 0u64, "pz".clone(), 0.5f32, ovr) ?? -1.0f32
+    let pzd = se_anim_sample_at(d, "N".clone(), "beta".clone(), "pz".clone(), 0.5f32) ?? -1.0f32
+    assert pzo == pzd
+    // SIBLING ISOLATION at the sampler: an ACTIVE override sampling a
+    // mismatched index reads the committed window (the blend_idx gate).
+    let iso = se_anim_sample_blend_at_ovr(d, bl, 1u64, "px".clone(), 0.5f32, ovr) ?? -1.0f32
+    assert iso == 1.5f32
+    // DEFENSIVE: a degenerate provisional duration (p_dur = 0 - the mid-drag
+    // shape a pathological pointer could park) hits se_blend_weight's guard
+    // and reads pure-A instead of dividing by zero.
+    let dov = SeBlendOvr { active: true, blend_idx: 0u64, p_start: 0.5f32, p_dur: 0.0f32 }
+    let dv = se_anim_sample_blend_at_ovr(d, bl, 0u64, "px".clone(), 0.5f32, dov) ?? -1.0f32
+    assert dv == 1.0f32
+    // EASE SHAPING rides the provisional descriptor verbatim: the EASE_IN_OUT
+    // window [0.5, 1.5] at t = 0.75 shapes f = 0.25 through smoothstep ->
+    // 0.15625: 1.5 + 1.5 * 0.15625 = 1.734375 (hand-computed).
+    let eio = se_t_blend(0.25f32, 0.5f32, SE_EASE_IN_OUT)
+    let eovr = SeBlendOvr { active: true, blend_idx: 0u64, p_start: 0.5f32, p_dur: 1.0f32 }
+    let ev = se_anim_sample_blend_at_ovr(d, eio, 0u64, "px".clone(), 0.75f32, eovr) ?? -1.0f32
+    assert ev == 1.734375f32
+}
+
+test "scene-editor: part-23 committed neutrality - inactive and mismatched overrides delegate bit-for-bit across lanes" {
+    // Every non-blend-drag frame builds the INACTIVE form; the twin must
+    // return the committed read through the SAME expression - including the
+    // None forms (ghost channel, rot lane) and the pass-through legs. A
+    // mismatched-index ACTIVE override behaves identically (isolation).
+    let d = se_t_blend_doc()
+    let bl = se_t_blend(0.25f32, 0.5f32, SE_EASE_LINEAR)
+    let ovr_mis = SeBlendOvr { active: true, blend_idx: 1u64, p_start: 0.0f32, p_dur: 1.0f32 }
+    let chans: Vec<str> = Vec.new<str>()
+    chans.push("px".clone())
+    chans.push("py".clone())
+    chans.push("pz".clone())
+    chans.push("ghost".clone())
+    chans.push("rot".clone())
+    let ci = 0u64
+    while ci < chans.len() {
+        let ch = chans[ci].clone()
+        let ti = 0u64
+        while ti <= 6u64 {
+            let t = ti.to_f32() * 0.25f32
+            let ca = se_anim_sample_blend_at(d, bl, ch.clone(), t)
+            let cn = se_anim_sample_blend_at_ovr(d, bl, 0u64, ch.clone(), t, se_blend_ovr_none())
+            let cm = se_anim_sample_blend_at_ovr(d, bl, 0u64, ch.clone(), t, ovr_mis)
+            assert ca.is_none() == cn.is_none()
+            assert ca.is_none() == cm.is_none()
+            if ca.is_some() {
+                assert (ca ?? 0.0f32) == (cn ?? 0.0f32)
+                assert (ca ?? 0.0f32) == (cm ?? 0.0f32)
+            }
+            ti = ti + 1u64
+        }
+        ci = ci + 1u64
+    }
+    // The rot LANE's scalar convention holds under the override too (None).
+    assert se_anim_sample_blend_at_ovr(d, bl, 0u64, "rot".clone(), 0.5f32, SeBlendOvr { active: true, blend_idx: 0u64, p_start: 0.0f32, p_dur: 1.0f32 }).is_none()
+}
+
+test "scene-editor: part-23 END-commit seamlessness - post-commit committed read == mid-drag provisional read (session-level applier pin)" {
+    // The seamless-transition contract at the CORE level: END commits the
+    // STORED provisional window through se_blend_edit (the app's real commit
+    // path), so the post-commit committed read must equal the mid-drag
+    // provisional read element-wise - and the preview must have been
+    // OBSERVABLE mid-drag (the committed read differed at some t), else the
+    // pin would be vacuous.
+    let s = se_new()
+    s.doc = se_t_blend_doc()
+    s.doc.blends.push(se_t_blend(0.25f32, 0.5f32, SE_EASE_LINEAR))
+    assert s.doc.blends.len() == 1u64
+    let ovr = SeBlendOvr { active: true, blend_idx: 0u64, p_start: 0.0f32, p_dur: 1.0f32 }
+    // MID-DRAG provisional reads (window [0, 1], w = t): hand-computed pins
+    //   t=0 -> 0.0 | t=0.25 -> 0.625 | t=0.5 -> 1.5 | t=0.75 -> 2.625 | t=1 -> 4.0
+    let vm0 = se_anim_sample_blend_at_ovr(s.doc, s.doc.blends[0], 0u64, "px".clone(), 0.0f32, ovr) ?? -1.0f32
+    assert vm0 == 0.0f32
+    let vm1 = se_anim_sample_blend_at_ovr(s.doc, s.doc.blends[0], 0u64, "px".clone(), 0.25f32, ovr) ?? -1.0f32
+    assert vm1 == 0.625f32
+    let vm2 = se_anim_sample_blend_at_ovr(s.doc, s.doc.blends[0], 0u64, "px".clone(), 0.5f32, ovr) ?? -1.0f32
+    assert vm2 == 1.5f32
+    let vm3 = se_anim_sample_blend_at_ovr(s.doc, s.doc.blends[0], 0u64, "px".clone(), 0.75f32, ovr) ?? -1.0f32
+    assert vm3 == 2.625f32
+    let vm4 = se_anim_sample_blend_at_ovr(s.doc, s.doc.blends[0], 0u64, "px".clone(), 1.0f32, ovr) ?? -1.0f32
+    assert vm4 == 4.0f32
+    // The OBSERVABILITY guard: the pre-commit committed read at t=0.75
+    // (window [0.25, 0.75] -> w = 1 -> pure-B 3.0) differs from the
+    // provisional read (2.625) - the preview moved the value mid-drag, so
+    // the seamlessness pin below is not vacuous.
+    let v_pre = se_anim_sample_blend_at(s.doc, s.doc.blends[0], "px".clone(), 0.75f32) ?? -1.0f32
+    assert v_pre == 3.0f32
+    // END: the applier writes EXACTLY the provisional window.
+    assert se_blend_edit(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.0f32, 1.0f32)
+    assert s.doc.blends[0].start == 0.0f32 && s.doc.blends[0].duration == 1.0f32
+    // SEAMLESS: the post-commit committed reads land on the SAME hand-
+    // computed pins as the mid-drag provisional reads (the readout
+    // transitions without a snap at release - element-wise, independent
+    // oracles on both sides).
+    let vp0 = se_anim_sample_blend_at(s.doc, s.doc.blends[0], "px".clone(), 0.0f32) ?? -1.0f32
+    assert vp0 == 0.0f32
+    let vp1 = se_anim_sample_blend_at(s.doc, s.doc.blends[0], "px".clone(), 0.25f32) ?? -1.0f32
+    assert vp1 == 0.625f32
+    let vp2 = se_anim_sample_blend_at(s.doc, s.doc.blends[0], "px".clone(), 0.5f32) ?? -1.0f32
+    assert vp2 == 1.5f32
+    let vp3 = se_anim_sample_blend_at(s.doc, s.doc.blends[0], "px".clone(), 0.75f32) ?? -1.0f32
+    assert vp3 == 2.625f32
+    let vp4 = se_anim_sample_blend_at(s.doc, s.doc.blends[0], "px".clone(), 1.0f32) ?? -1.0f32
+    assert vp4 == 4.0f32
+    // Doc-neutrality counterpart: the MID-drag document (before the edit)
+    // still reads the committed window - the provisional lived in the
+    // override, never in the doc.
+    let s2 = se_new()
+    s2.doc = se_t_blend_doc()
+    s2.doc.blends.push(se_t_blend(0.25f32, 0.5f32, SE_EASE_LINEAR))
+    let v_untouched = se_anim_sample_blend_at(s2.doc, s2.doc.blends[0], "px".clone(), 0.75f32) ?? -1.0f32
+    assert v_untouched == 3.0f32
+}
+
+test "scene-editor: part-23 rotation twin - slerp at the provisional window, edge identity, isolation" {
+    // Fixture geometry (the rot-blend sampler test's, restated locally):
+    // alpha rot CONSTANT identity over [0, 1]; beta rot identity -> 90deg Y
+    // over [0, 1]. Committed window [0.25, 0.75]; PROVISIONAL [0.25, 1.25].
+    // At t = 0.5: provisional w = 0.25 -> slerp(identity, 45deg Y, 0.25) =
+    // 11.25deg Y = (0, sin(pi/32), 0, cos(pi/32)); the committed read (w =
+    // 0.5 -> 22.5deg Y) differs - the preview moved the value.
+    let rd = si_doc_new()
+    rd.nodes.push(se_t_node("N".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let qk1 = Vec.new<SiAnimQKey>()
+    qk1.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qk1.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    let tr_r1 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qk1 }
+    let trs1 = Vec.new<SiAnimTrack>()
+    trs1.push(tr_r1)
+    rd.anims.push(SiAnim { node: "N".clone(), name: "alpha".clone(), duration: 1.0f32, is_loop: false, tracks: trs1 })
+    let qk2 = Vec.new<SiAnimQKey>()
+    qk2.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qk2.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 })
+    let tr_r2 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qk2 }
+    let trs2 = Vec.new<SiAnimTrack>()
+    trs2.push(tr_r2)
+    rd.anims.push(SiAnim { node: "N".clone(), name: "beta".clone(), duration: 1.0f32, is_loop: false, tracks: trs2 })
+    let rbl = se_t_blend(0.25f32, 0.5f32, SE_EASE_LINEAR)
+    let rovr = SeBlendOvr { active: true, blend_idx: 0u64, p_start: 0.25f32, p_dur: 1.0f32 }
+    let qm = se_anim_qsample_blend_at_ovr(rd, rbl, 0u64, 0.5f32, rovr)
+    if qm.is_none() { assert false }
+    let q11 = Quat { x: 0.0f32, y: 0.09801714f32, z: 0.0f32, w: 0.99518473f32 }
+    assert se_t_qapprox(qm ?? quat_identity(), q11, 0.00001f32)
+    // The committed read at the SAME t (22.5deg Y) differs - and the
+    // provisional is NOT the committed quaternion (the preview moved it).
+    let qc = se_anim_qsample_blend_at(rd, rbl, 0.5f32)
+    if qc.is_none() { assert false }
+    let q22 = Quat { x: 0.0f32, y: 0.19509032f32, z: 0.0f32, w: 0.98078528f32 }
+    assert se_t_qapprox(qc ?? quat_identity(), q22, 0.00001f32)
+    assert !se_t_qapprox(qm ?? quat_identity(), qc ?? quat_identity(), 0.00001f32)
+    // WINDOW-EDGE IDENTITY: t = 0.25 == the provisional start -> w = 0 ->
+    // clip A's sample COMPONENT-BIT-EXACTLY (the fast-path delegation).
+    let qe = se_anim_qsample_blend_at_ovr(rd, rbl, 0u64, 0.25f32, rovr)
+    let qd = se_anim_qsample_at(rd, "N".clone(), "alpha".clone(), 0.25f32)
+    if qe.is_none() || qd.is_none() { assert false }
+    let ea = qe ?? quat_identity()
+    let ed = qd ?? quat_identity()
+    assert ea.x == ed.x && ea.y == ed.y && ea.z == ed.z && ea.w == ed.w
+    // SIBLING ISOLATION: a mismatched index reads the committed quaternion
+    // through the SAME expression (component-wise).
+    let qi = se_anim_qsample_blend_at_ovr(rd, rbl, 1u64, 0.5f32, rovr)
+    if qi.is_none() { assert false }
+    let qic = qi ?? quat_identity()
+    let qcc = qc ?? quat_identity()
+    assert qic.x == qcc.x && qic.y == qcc.y && qic.z == qcc.z && qic.w == qcc.w
+    // INACTIVE NEUTRALITY: the none-form reads committed component-wise.
+    let qn = se_anim_qsample_blend_at_ovr(rd, rbl, 0u64, 0.5f32, se_blend_ovr_none())
+    if qn.is_none() { assert false }
+    let qnc = qn ?? quat_identity()
+    assert qnc.x == qcc.x && qnc.y == qcc.y && qnc.z == qcc.z && qnc.w == qcc.w
+}
+
 test "scene-editor: additive scalar composition - hand-computed pins, identity fast paths bit-exact, reference-distinctness" {
     // Interior midpoint: w = 1, base 1.0, layer 2.0, ref 1.0 -> 1.0 + 1*1.0.
     assert se_add_scalar(1.0f32, 2.0f32, 1.0f32, 1.0f32) == 2.0f32

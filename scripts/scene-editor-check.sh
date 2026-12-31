@@ -6653,3 +6653,475 @@ set -e
 # DETERMINISM: the step-2 rerun byte-identical.
 cmp "$WORK/runAus2/scene_editor.bmp" "$WORK/runAus2b/scene_editor.bmp" || { echo "FAIL: scenario AU BMP not deterministic across runs"; exit 1; }
 echo "scenario AU green (multi-step chain tracks intermediate provisionals 507/512/524, py-lane drag isolates px element-wise (JSON + mid-drag AND post-commit markers), py curve/readout reshape live, tap commits nothing, start-only frames byte-identical to control, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario AV (Arc D deepening part 23): BLEND-WEIGHT READOUT LIVE PREVIEW -
+# the R142 gap-list item ("blend-weight readout preview (blend/additive
+# readout overrides stay committed mid-drag)"). Part 22 moved the CUR VALUE
+# readout under a KEY drag, but the BLEND-AWARE readout override kept its
+# COMMITTED window mid-drag: while a blend-edge/body drag slid the window,
+# the blended value lagged until END. The core now carries a SeBlendOvr POD
+# (active + blend_idx + p_start/p_dur) whose element-wise identity gate rides
+# inside se_blend_ovr_win + the se_anim_*_blend_at_ovr twins; the renderer
+# hoists ONE bovr construction (the kind gate, the R142 kovr precedent) and
+# routes the grabbed blend's INSIDE test + weight through it. Seed: Root +
+# alpha (px 0->4) + beta (px 8->0, the AO shape with the endpoints swapped so
+# the two clips DIVERGE at the cursor: alpha(1)=2, beta(1)=4) + blend
+# alpha->beta [0.5, 1.0]. Cursor seeks to t=1 (INSIDE the committed window:
+# w=0.5 -> V:3). Drag: the body interior (780,400) -> (814,400) parks
+# p_start=0.75 (dyadic-exact: the f32 pixel-time round trip lands on 0.25 at
+# THIS press position - MEASURED) -> provisional window [0.75, 1.75], w=0.25
+# -> V:2.5. WITNESSES:
+#   - CONTINUITY (position-pinned, the R140/R142 lesson - counts can lie):
+#     the digit cell [742,747) swaps its "3" pattern for the "2" pattern
+#     (pinned pixels (742,380) ctrl-ink/mid-clean and (742,386) mid-ink/
+#     ctrl-clean - MEASURED then pinned); the NEW text cells light up (the
+#     "." dot [749,751): 0 -> 4 ink; the "5" [754,759): 0 -> 17); the readout
+#     ink count moves 108 -> 129 (secondary - the pinned cells are
+#     load-bearing). The shade continuity anchor holds (R139: left band
+#     [742,776) 1428 -> 0, right band [878,912) 0 -> 1428).
+#   - SEAMLESS: the readout row band, the row/shade band and the curve band
+#     are BYTE-IDENTICAL mid vs END (the post-END committed window == the
+#     provisional window by construction - no snap at release). The FULL-FRAME
+#     diff is pinned to the STATUS BAND ONLY (y >= 588): the dirty/undo flag
+#     chrome ([*] UNDO:U vs [-] UNDO:-) is the expected commit-state change,
+#     nothing else moves.
+#   - DOC UNTOUCHED mid-drag (the fine-form save before dragup keeps [0.5,
+#     1.0]); END commits [0.75, 1.0] EXACTLY (duration fixed); undo restores
+#     byte-exactly; the fine multi-line form edits identically.
+#   - NEUTRALITY: the no-drag control paints the committed readout (V:3) at
+#     the hand-computed position; the pre-part-23 frames stay byte-identical
+#     (the full suite re-proves it - every prior scenario pins exact ink
+#     counts/positions). DETERMINISM: the mid-drag and END reruns
+#     byte-identical. PLAY-LOCK: the body drag refuses mid-play uniformly.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def skey(t, v):
+    return {"t": t, "v": v}
+def node(name, parent, px, py, pz):
+    return {"name": name, "parent": parent, "px": px, "py": py, "pz": pz, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+doc = {
+    "version": 3,
+    "nodes": [node("Root", "", 0.0, 0.0, 0.0)],
+    "statics": [], "boxes": [], "name": "", "notes": "", "props": [],
+    "anims": [
+        {"node": "Root", "name": "alpha", "duration": 2.0, "is_loop": False,
+         "tracks": [{"channel": "px", "keys": [skey(0.0, 0.0), skey(2.0, 4.0)], "qkeys": []},
+                    {"channel": "py", "keys": [skey(0.0, 1.0), skey(2.0, 1.0)], "qkeys": []}]},
+        {"node": "Root", "name": "beta", "duration": 2.0, "is_loop": False,
+         "tracks": [{"channel": "px", "keys": [skey(0.0, 8.0), skey(2.0, 0.0)], "qkeys": []},
+                    {"channel": "py", "keys": [skey(0.0, 1.0), skey(2.0, 1.0)], "qkeys": []}]}
+    ],
+    "blends": [{"node": "Root", "clip_a": "alpha", "clip_b": "beta", "start": 0.5, "duration": 1.0}]
+}
+with open(work + "/seed_av.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed_av.json written (Root + alpha/beta diverging px + blend window [0.5, 1.5])")
+PYEOF
+cat > "$WORK/av_ctrl.script" <<'EOF'
+select 0
+key 104
+animseek 1
+EOF
+# Mid-drag: the fine form stops BEFORE dragup, so the final BMP is the LIVE
+# PREVIEW frame (the readout at V:2.5, the shade at the provisional window)
+# and the save witnesses the doc-untouched neutrality ([0.5, 1.0] persists).
+cat > "$WORK/av_mid.script" <<'EOF'
+select 0
+key 104
+animseek 1
+dragdown 780 400
+dragmove 814 400
+save AV_MID
+EOF
+cat > "$WORK/av_mid2.script" <<'EOF'
+select 0
+key 104
+animseek 1
+dragdown 780 400
+dragmove 814 400
+save AV_MID2
+EOF
+cat > "$WORK/av_drag.script" <<'EOF'
+select 0
+key 104
+animseek 1
+drag 780 400 814 400
+save AV_EDITED
+EOF
+cat > "$WORK/av_drag2.script" <<'EOF'
+select 0
+key 104
+animseek 1
+drag 780 400 814 400
+save AV_EDITED2
+EOF
+cat > "$WORK/av_undo.script" <<'EOF'
+select 0
+key 104
+animseek 1
+drag 780 400 814 400
+undo
+save AV_UNDONE
+EOF
+cat > "$WORK/av_fine.script" <<'EOF'
+select 0
+key 104
+animseek 1
+dragdown 780 400
+dragmove 814 400
+dragup 814 400
+save AV_FINE
+EOF
+# Placeholder -> absolute path substitution (the scenario A idiom).
+sed -i '' "s|AV_MID|$WORK/runAvmid/AV_MID|" "$WORK/av_mid.script" 2>/dev/null || sed -i "s|AV_MID|$WORK/runAvmid/AV_MID|" "$WORK/av_mid.script"
+sed -i '' "s|AV_MID2|$WORK/runAvmid2/AV_MID2|" "$WORK/av_mid2.script" 2>/dev/null || sed -i "s|AV_MID2|$WORK/runAvmid2/AV_MID2|" "$WORK/av_mid2.script"
+sed -i '' "s|AV_EDITED|$WORK/runAvdrag/AV_EDITED|" "$WORK/av_drag.script" 2>/dev/null || sed -i "s|AV_EDITED|$WORK/runAvdrag/AV_EDITED|" "$WORK/av_drag.script"
+sed -i '' "s|AV_EDITED2|$WORK/runAvdrag2/AV_EDITED2|" "$WORK/av_drag2.script" 2>/dev/null || sed -i "s|AV_EDITED2|$WORK/runAvdrag2/AV_EDITED2|" "$WORK/av_drag2.script"
+sed -i '' "s|AV_UNDONE|$WORK/runAvundo/AV_UNDONE|" "$WORK/av_undo.script" 2>/dev/null || sed -i "s|AV_UNDONE|$WORK/runAvundo/AV_UNDONE|" "$WORK/av_undo.script"
+sed -i '' "s|AV_FINE|$WORK/runAvfine/AV_FINE|" "$WORK/av_fine.script" 2>/dev/null || sed -i "s|AV_FINE|$WORK/runAvfine/AV_FINE|" "$WORK/av_fine.script"
+mkdir -p "$WORK/runAvctrl" "$WORK/runAvmid" "$WORK/runAvmid2" "$WORK/runAvdrag" "$WORK/runAvdrag2" "$WORK/runAvundo" "$WORK/runAvfine"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvmid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avmid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_mid2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvmid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avmid2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvdrag" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avdrag.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_drag2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvdrag2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avdrag2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvundo" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avundo.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_fine.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvfine" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avfine.out" 2>&1
+for f in avctrl avmid avmid2 avdrag avdrag2 avundo avfine; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AV $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# The grab resolved the PAINTED shade INTERIOR (the body kind) and the MOVE
+# parked the translated window (start 0.5 -> 0.75, duration FIXED at 1).
+grep -q "^\[se] drag start kind=blendbody node=Root clips=alpha/beta edge=none start=0.5 dur=1" "$WORK/avdrag.out" || { echo "FAIL: AV body-grab marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=blendbody node=Root clips=alpha/beta x=814 y=400 pending start=0.75 dur=1" "$WORK/avmid.out" || { echo "FAIL: AV body-move pending marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=blendbody node=Root clips=alpha/beta edge=none from start=0.5 dur=1 to start=0.75 dur=1" "$WORK/avdrag.out" || { echo "FAIL: AV body-commit marker missing"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+# DOC-UNTOUCHED-MID-DRAG: the save before dragup carries the ORIGINAL window.
+m = json.load(open(work + "/runAvmid/AV_MID"))
+bm = m["blends"][0]
+assert bm["node"] == "Root" and bm["clip_a"] == "alpha" and bm["clip_b"] == "beta", "blend triple drifted: %s" % (bm,)
+assert bm["start"] == 0.5 and bm["duration"] == 1.0, "doc mutated mid-drag (neutrality broken): %s" % (bm,)
+# END commits the STORED provisional EXACTLY (start 0.75 - the f32 pixel-time
+# round trip at THIS press position is dyadic-exact, MEASURED; duration fixed).
+d = json.load(open(work + "/runAvdrag/AV_EDITED"))
+bd = d["blends"][0]
+assert bd["start"] == 0.75, "END commit did not land the provisional start exactly: %s" % (bd["start"],)
+assert bd["duration"] == 1.0, "BODY drag changed the duration (must stay FIXED at 1.0): %s" % (bd["duration"],)
+assert "ease" not in bd, "linear blend emitted an ease field (omit_empty broken): %s" % (bd,)
+# UNDO cascade: the pre-drag window restores byte-for-byte.
+u = json.load(open(work + "/runAvundo/AV_UNDONE"))
+bu = u["blends"][0]
+assert bu["start"] == 0.5 and bu["duration"] == 1.0, "undo did not restore the prior window: %s" % (bu,)
+# The fine-grained multi-line form edits IDENTICALLY.
+f = json.load(open(work + "/runAvfine/AV_FINE"))
+bf = f["blends"][0]
+assert bf["start"] == 0.75 and bf["duration"] == 1.0, "fine-form body drag differs: %s" % (bf,)
+print("av json witnesses ok (mid-untouched [0.5,1], END [0.75,1] exact, undo [0.5,1], fine [0.75,1])")
+PYEOF
+AVJ_RC=$?
+set -e
+[ "$AVJ_RC" = "0" ] || { echo "FAIL: scenario AV json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def at(tup, x, y):
+    data, off, w, h, row = tup
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+def count(tup, r, g, b, y0, y1, x0, x1):
+    n = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            if at(tup, x, y) == (r, g, b): n += 1
+    return n
+def band(tup, y0, y1, x0, x1):
+    data, off, w, h, row = tup
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+INK = (225, 228, 235)
+BLEND = (120, 70, 200)
+ctrl = read_bmp(work + "/runAvctrl/scene_editor.bmp")
+mid = read_bmp(work + "/runAvmid/scene_editor.bmp")
+end = read_bmp(work + "/runAvdrag/scene_editor.bmp")
+# SHADE CONTINUITY ANCHOR (R139): the committed shade [742, 878) slides to
+# the provisional [776, 912) mid-drag.
+c_left = count(ctrl, *BLEND, 396, 438, 742, 776)
+m_left = count(mid, *BLEND, 396, 438, 742, 776)
+c_right = count(ctrl, *BLEND, 396, 438, 878, 912)
+m_right = count(mid, *BLEND, 396, 438, 878, 912)
+assert c_left == 1428 and m_left == 0, "shade left band wrong (ctrl=%d mid=%d)" % (c_left, m_left)
+assert c_right == 0 and m_right == 1428, "shade right band wrong (ctrl=%d mid=%d)" % (c_right, m_right)
+assert count(mid, *BLEND, 396, 438, 776, 912) == 5670, "provisional shade band incomplete"
+assert count(end, *BLEND, 396, 438, 776, 912) == 5670, "END shade band lost the provisional position"
+# READOUT CONTINUITY (POSITION-PINNED - the R140/R142 lesson: the ink COUNTS
+# can be identical ctrl vs mid when digits shift; the pinned cells cannot
+# lie). The digit cell [742,747) swaps the "3" pattern (committed V:3) for
+# the "2" pattern (provisional V:2.5) at the SAME cell: (742,380) carries
+# ctrl-only ink, (742,386) carries mid-only ink (MEASURED then pinned).
+assert at(ctrl, 742, 380) == INK, "control digit-cell top-left ink missing (committed V:3 broken?)"
+assert at(mid, 742, 380) != INK, "MID-DRAG kept the committed digit pattern at (742,380) - readout NOT previewing (lag defect?)"
+assert at(mid, 742, 386) == INK, "MID-DRAG provisional digit-cell bottom ink missing at (742,386)"
+assert at(ctrl, 742, 386) != INK, "control painted the provisional digit pattern at (742,386)"
+# The NEW text cells light up: the "." dot and the "5" of V:2.5.
+assert count(ctrl, *INK, 378, 390, 749, 751) == 0, "control painted the provisional dot"
+assert count(mid, *INK, 378, 390, 749, 751) == 4, "MID-DRAG provisional dot cell incomplete"
+assert count(ctrl, *INK, 378, 390, 754, 759) == 0, "control painted the provisional five"
+assert count(mid, *INK, 378, 390, 754, 759) == 17, "MID-DRAG provisional five cell incomplete"
+# The END readout lands at the committed value == the provisional text
+# (seamless): the readout row band is BYTE-IDENTICAL mid vs END.
+assert band(mid, 378, 390, 674, 946) == band(end, 378, 390, 674, 946), "END readout row differs from mid-drag (snap at release?)"
+assert band(mid, 396, 440, 672, 948) == band(end, 396, 440, 672, 948), "END row band differs from mid-drag"
+assert band(mid, 498, 555, 674, 947) == band(end, 498, 555, 674, 947), "END curve band differs from mid-drag"
+# The FULL-FRAME mid/end diff is pinned to the STATUS BAND ONLY (y >= 588):
+# the dirty/undo flag chrome is the expected commit-state change; no preview
+# surface moves at release.
+w = mid[2]
+h = mid[3]
+diff_pts = [(x, y) for y in range(h) for x in range(w) if at(mid, x, y) != at(end, x, y)]
+bad = [p for p in diff_pts if p[1] < 588]
+assert len(diff_pts) > 0, "expected the commit chrome (dirty/undo flags) to differ"
+assert len(bad) == 0, "mid/end diff outside the status band: %s" % (bad[:8],)
+# Secondary: the readout ink count moves (V:3 -> V:2.5 lengthens the line).
+ink_c = count(ctrl, *INK, 378, 390, 674, 946)
+ink_m = count(mid, *INK, 378, 390, 674, 946)
+ink_e = count(end, *INK, 378, 390, 674, 946)
+assert ink_c == 108 and ink_m == 129 and ink_e == 129, "readout ink wrong (ctrl=%d mid=%d end=%d)" % (ink_c, ink_m, ink_e)
+print("av px ok (shade 1428/0 + 0/1428, digit cell 3->2 pinned, dot 0->4, five 0->17, ink 108->129, mid==end bands, diff confined to status chrome)")
+PYEOF
+AVP_RC=$?
+set -e
+[ "$AVP_RC" = "0" ] || { echo "FAIL: scenario AV pixel probe"; exit 1; }
+# DETERMINISM: the mid-drag and END reruns byte-identical.
+cmp "$WORK/runAvmid/scene_editor.bmp" "$WORK/runAvmid2/scene_editor.bmp" || { echo "FAIL: scenario AV mid BMP not deterministic across runs"; exit 1; }
+cmp "$WORK/runAvdrag/scene_editor.bmp" "$WORK/runAvdrag2/scene_editor.bmp" || { echo "FAIL: scenario AV end BMP not deterministic across runs"; exit 1; }
+# PLAY LOCK: the body drag is authoring intent - mid-play it refuses
+# reason=playing uniformly at the top of the dispatch (the kind-agnostic
+# locked acts cover the family; part 23 adds NO act or payload). Armed
+# BEFORE play so the lock still fires; STRICT counts the refusal as a fail
+# (exit 1 expected, the AO pattern).
+cat > "$WORK/av_playlock.script" <<'EOF'
+select 0
+key 104
+animseek 1
+play
+drag 780 400 814 400
+stop
+EOF
+mkdir -p "$WORK/runAvplaylock"
+set +e
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/av_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAvplaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_av.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/avplay.out" 2>&1
+AVP_L_RC=$?
+set -e
+[ "$AVP_L_RC" = "1" ] || { echo "FAIL: AV play-lock strict run exit=$AVP_L_RC expected 1"; exit 1; }
+grep -q "^\[se] refused op=dragstart reason=playing" "$WORK/avplay.out" || { echo "FAIL: AV play-lock refusal missing"; exit 1; }
+echo "scenario AV green (blend-weight readout previews the provisional window mid-drag - digit cell 3->2 position-pinned, dot/five cells light, shade continuity intact, doc untouched mid-drag, END [0.75,1] exact with mid==end bands (seamless), full-frame diff confined to the status chrome, undo cascade exact, fine form identical, play-lock refuses, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario AW (Arc D deepening part 23): the readout override's ISOLATION -
+# the sibling-blend discipline on the readout axis. Same diverging-px clips
+# as AV, PLUS a SECOND blend descriptor (beta->alpha [1.75, 2.25] - the
+# reversed triple stays legal: the duplicate gate compares (clip_a, clip_b)
+# element-wise). The cursor seeks to t=2: the DRAGGED blend [0.5, 1.5] does
+# NOT contain the cursor even before the drag, so the readout displays the
+# SIBLING at its committed window (w=0.5 -> V:2) in EVERY frame. Dragging
+# the first blend's body (+0.25 -> provisional [0.75, 1.75], still not
+# containing t=2) must leave the readout BYTE-IDENTICAL: the grabbed blend's
+# provisional window never leaks into the sibling's display (the element-wise
+# blend_idx gate inside se_blend_ovr_win + the _ovr twins - dropping either
+# gate flips the mid-drag readout to V:4, the teeth-mutation target).
+# WITNESSES: the readout row band ctrl == mid == END byte-identical (the
+# isolation pin); the dragged shade MOVES (left band [742,776) 1428 -> 0,
+# middle band [878,912) 0 -> 1428 - the continuity anchor) WHILE the
+# sibling's shade band [912,946) stays violet in all three frames (1412 -
+# position-pinned); the doc witnesses (mid: BOTH blends untouched; END:
+# blend0 [0.75, 1.0] exact, blend1 byte-unchanged; undo restores); the
+# determinism rerun. The ADDITIVE readout's committed scope is documented
+# in render.blood (constant weight, no window, no drag kind targets it).
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def skey(t, v):
+    return {"t": t, "v": v}
+def node(name, parent, px, py, pz):
+    return {"name": name, "parent": parent, "px": px, "py": py, "pz": pz, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+doc = {
+    "version": 3,
+    "nodes": [node("Root", "", 0.0, 0.0, 0.0)],
+    "statics": [], "boxes": [], "name": "", "notes": "", "props": [],
+    "anims": [
+        {"node": "Root", "name": "alpha", "duration": 2.0, "is_loop": False,
+         "tracks": [{"channel": "px", "keys": [skey(0.0, 0.0), skey(2.0, 4.0)], "qkeys": []},
+                    {"channel": "py", "keys": [skey(0.0, 1.0), skey(2.0, 1.0)], "qkeys": []}]},
+        {"node": "Root", "name": "beta", "duration": 2.0, "is_loop": False,
+         "tracks": [{"channel": "px", "keys": [skey(0.0, 8.0), skey(2.0, 0.0)], "qkeys": []},
+                    {"channel": "py", "keys": [skey(0.0, 1.0), skey(2.0, 1.0)], "qkeys": []}]}
+    ],
+    "blends": [
+        {"node": "Root", "clip_a": "alpha", "clip_b": "beta", "start": 0.5, "duration": 1.0},
+        {"node": "Root", "clip_a": "beta", "clip_b": "alpha", "start": 1.75, "duration": 0.5}
+    ]
+}
+with open(work + "/seed_aw.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed_aw.json written (two blends: dragged alpha->beta [0.5,1.5] + sibling beta->alpha [1.75,2.25])")
+PYEOF
+cat > "$WORK/aw_ctrl.script" <<'EOF'
+select 0
+key 104
+animseek 2
+EOF
+cat > "$WORK/aw_mid.script" <<'EOF'
+select 0
+key 104
+animseek 2
+dragdown 780 400
+dragmove 814 400
+save AW_MID
+EOF
+cat > "$WORK/aw_mid2.script" <<'EOF'
+select 0
+key 104
+animseek 2
+dragdown 780 400
+dragmove 814 400
+save AW_MID2
+EOF
+cat > "$WORK/aw_drag.script" <<'EOF'
+select 0
+key 104
+animseek 2
+drag 780 400 814 400
+save AW_EDITED
+EOF
+cat > "$WORK/aw_undo.script" <<'EOF'
+select 0
+key 104
+animseek 2
+drag 780 400 814 400
+undo
+save AW_UNDONE
+EOF
+sed -i '' "s|AW_MID|$WORK/runAwmid/AW_MID|" "$WORK/aw_mid.script" 2>/dev/null || sed -i "s|AW_MID|$WORK/runAwmid/AW_MID|" "$WORK/aw_mid.script"
+sed -i '' "s|AW_MID2|$WORK/runAwmid2/AW_MID2|" "$WORK/aw_mid2.script" 2>/dev/null || sed -i "s|AW_MID2|$WORK/runAwmid2/AW_MID2|" "$WORK/aw_mid2.script"
+sed -i '' "s|AW_EDITED|$WORK/runAwdrag/AW_EDITED|" "$WORK/aw_drag.script" 2>/dev/null || sed -i "s|AW_EDITED|$WORK/runAwdrag/AW_EDITED|" "$WORK/aw_drag.script"
+sed -i '' "s|AW_UNDONE|$WORK/runAwundo/AW_UNDONE|" "$WORK/aw_undo.script" 2>/dev/null || sed -i "s|AW_UNDONE|$WORK/runAwundo/AW_UNDONE|" "$WORK/aw_undo.script"
+mkdir -p "$WORK/runAwctrl" "$WORK/runAwmid" "$WORK/runAwmid2" "$WORK/runAwdrag" "$WORK/runAwundo"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aw_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAwctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aw.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/awctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aw_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAwmid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aw.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/awmid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aw_mid2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAwmid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aw.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/awmid2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aw_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAwdrag" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aw.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/awdrag.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aw_undo.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAwundo" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_aw.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/awundo.out" 2>&1
+for f in awctrl awmid awmid2 awdrag awundo; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AW $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] drag start kind=blendbody node=Root clips=alpha/beta edge=none start=0.5 dur=1" "$WORK/awdrag.out" || { echo "FAIL: AW body-grab marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=blendbody node=Root clips=alpha/beta x=814 y=400 pending start=0.75 dur=1" "$WORK/awmid.out" || { echo "FAIL: AW body-move pending marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=blendbody node=Root clips=alpha/beta edge=none from start=0.5 dur=1 to start=0.75 dur=1" "$WORK/awdrag.out" || { echo "FAIL: AW body-commit marker missing"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+# DOC-UNTOUCHED-MID-DRAG: BOTH blends keep their committed windows.
+m = json.load(open(work + "/runAwmid/AW_MID"))
+assert len(m["blends"]) == 2, "blend count drifted: %s" % (m["blends"],)
+b0 = m["blends"][0]
+b1 = m["blends"][1]
+assert b0["clip_a"] == "alpha" and b0["clip_b"] == "beta" and b0["start"] == 0.5 and b0["duration"] == 1.0, "dragged blend drifted mid-drag: %s" % (b0,)
+assert b1["clip_a"] == "beta" and b1["clip_b"] == "alpha" and b1["start"] == 1.75 and b1["duration"] == 0.5, "sibling blend drifted mid-drag: %s" % (b1,)
+# END: blend0 lands the provisional window EXACTLY; blend1 stays byte-unchanged.
+d = json.load(open(work + "/runAwdrag/AW_EDITED"))
+d0 = d["blends"][0]
+d1 = d["blends"][1]
+assert d0["start"] == 0.75 and d0["duration"] == 1.0, "AW END commit wrong: %s" % (d0,)
+assert d1["clip_a"] == "beta" and d1["clip_b"] == "alpha" and d1["start"] == 1.75 and d1["duration"] == 0.5, "sibling blend changed at END: %s" % (d1,)
+# UNDO cascade: the pre-drag window restores byte-for-byte.
+u = json.load(open(work + "/runAwundo/AW_UNDONE"))
+u0 = u["blends"][0]
+assert u0["start"] == 0.5 and u0["duration"] == 1.0, "undo did not restore the prior window: %s" % (u0,)
+print("aw json witnesses ok (mid both untouched, END [0.75,1]+sibling verbatim, undo [0.5,1])")
+PYEOF
+AWJ_RC=$?
+set -e
+[ "$AWJ_RC" = "0" ] || { echo "FAIL: scenario AW json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def at(tup, x, y):
+    data, off, w, h, row = tup
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+def count(tup, r, g, b, y0, y1, x0, x1):
+    n = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            if at(tup, x, y) == (r, g, b): n += 1
+    return n
+def band(tup, y0, y1, x0, x1):
+    data, off, w, h, row = tup
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+BLEND = (120, 70, 200)
+ctrl = read_bmp(work + "/runAwctrl/scene_editor.bmp")
+mid = read_bmp(work + "/runAwmid/scene_editor.bmp")
+end = read_bmp(work + "/runAwdrag/scene_editor.bmp")
+# ISOLATION PIN: the readout row band is BYTE-IDENTICAL in all three frames -
+# the dragged blend's provisional window never leaks into the sibling's
+# displayed value (the readout shows the sibling at its committed window in
+# every frame: V:2). Dropping either gate (the win resolver's or the sampler
+# twin's) flips the mid-drag readout to V:4 - the teeth-mutation target.
+rc = band(ctrl, 378, 390, 674, 946)
+rm = band(mid, 378, 390, 674, 946)
+re = band(end, 378, 390, 674, 946)
+assert rc == rm, "MID-DRAG readout differs from control - the provisional window LEAKED into the sibling display (isolation broken?)"
+assert rm == re, "END readout differs from mid-drag"
+# The row/shade band mid == END (the seamless commit of blend0).
+assert band(mid, 396, 440, 672, 948) == band(end, 396, 440, 672, 948), "END row band differs from mid-drag"
+# SHADE: the dragged blend's shade MOVES (continuity anchor) WHILE the
+# sibling's band stays violet in all three frames (position-pinned isolation).
+c_left = count(ctrl, *BLEND, 396, 438, 742, 776)
+m_left = count(mid, *BLEND, 396, 438, 742, 776)
+c_mid = count(ctrl, *BLEND, 396, 438, 878, 912)
+m_mid = count(mid, *BLEND, 396, 438, 878, 912)
+c_right = count(ctrl, *BLEND, 396, 438, 912, 946)
+m_right = count(mid, *BLEND, 396, 438, 912, 946)
+e_right = count(end, *BLEND, 396, 438, 912, 946)
+assert c_left == 1428 and m_left == 0, "AW shade left band wrong (ctrl=%d mid=%d)" % (c_left, m_left)
+assert c_mid == 0 and m_mid == 1428, "AW shade middle band wrong (ctrl=%d mid=%d)" % (c_mid, m_mid)
+assert c_right == 1412 and m_right == 1412 and e_right == 1412, "AW sibling shade band drifted (ctrl=%d mid=%d end=%d)" % (c_right, m_right, e_right)
+print("aw px ok (readout ctrl==mid==end byte-identical (isolation), shade 1428->0 + 0->1428, sibling band 1412 pinned x3)")
+PYEOF
+AWP_RC=$?
+set -e
+[ "$AWP_RC" = "0" ] || { echo "FAIL: scenario AW pixel probe"; exit 1; }
+# DETERMINISM: the mid-drag rerun byte-identical.
+cmp "$WORK/runAwmid/scene_editor.bmp" "$WORK/runAwmid2/scene_editor.bmp" || { echo "FAIL: scenario AW BMP not deterministic across runs"; exit 1; }
+echo "scenario AW green (sibling-blend readout isolation: dragged blend's provisional window never leaks (readout band byte-identical ctrl==mid==end), dragged shade moves while sibling band stays pinned, doc untouched mid-drag, END [0.75,1] exact + sibling verbatim, undo cascade exact, deterministic)"

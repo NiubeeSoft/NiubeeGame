@@ -102,7 +102,17 @@
 # island falls asleep as a UNIT at tick 8 - first-sleeper == all-sleepers, the
 # wait-for-all gate passing together - and then freezes bit-stably over 30
 # further ticks; the ok band pins unit=true + frozen=true so a joint-lane
-# revert (chain never sleeps) fires it) -
+# revert (chain never sleeps) fires it).
+# PLUS the R23 joint-deep witness (jointdeep_kick: a depth-14 hanging chain
+# impulse-kicked after its R22 sleep - the active deep chain whose awake drift
+# equilibrium the joint-lane budget governs. The forced-16 control reproduces
+# R21's table EXACTLY (base_milli=313, top joint 23); the depth-adaptive
+# default resolves the component (depth 14) to 52 passes and closes the drift
+# gradient to adaptive_milli=94 (3.3x tighter, top joint 6 milli) while
+# spending the full resolved budget (jpass=52 - the fixed-point exit never
+# fires mid-transient). The exact-value contract below pins both printed
+# figures so a budget-scheme revert (adaptive back to 313) AND a
+# floor/step/cap revert (jpass back to 16) fire it) -
 # NOTE the R134 motor_hold shape change: the terminal linear velocity is now
 # printed in MICRO units (vmic=) as a bounded residual - the merged block
 # lands the coincidence rows Tikhonov-regularized instead of the sequential
@@ -139,6 +149,12 @@ echo "$OUT" | grep -q "\[rigid\] ccd_bullet v=500000 contained=true contacts=tru
 echo "$OUT" | grep -q "\[rigid\] hinge_swing period=[0-9]\+ anchor_err=[0-9]\+ e_gain=[0-9]\+ e_loss=[0-9]\+ ok=true" || { echo "FAIL: hinge swing witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] distance_chain stretch=[0-9]\+ bottom_y=[0-9]\+ ok=true" || { echo "FAIL: distance chain witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] joint_sleep first=[1-9][0-9]* unit=true all=[1-9][0-9]* frozen=true ok=true" || { echo "FAIL: R22 joint-lane sleep witness failed (purely-jointed island not unit-sleeping/frozen?)"; exit 1; }
+# R23 gradient-closure contract: the depth-adaptive joint budget closes the
+# kicked deep chain's drift gradient (313 -> 94 milli) at the resolved 52-pass
+# budget - the exact printed values are the witness (a budget-scheme revert
+# returns adaptive_milli=313 and fails this; a floor/step/cap revert returns
+# jpass=16 and fails it too).
+echo "$OUT" | grep -q "\[rigid\] jointdeep_kick base_milli=313 adaptive_milli=94 top_milli=6 jpass=52 ok=true" || { echo "FAIL: R23 joint-deep witness failed (active deep-chain tightening not closing?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] merged_chain budget=8 settle=[1-9][0-9]* iters=[0-9]\+ stretch_m=[0-9]\+ ok=true" || { echo "FAIL: R133 merged-block reduced-budget chain witness failed (settle/iteration economics?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_roll vx=[0-9]\+ wz_abs=[0-9]\+ roll_res=[0-9]\+ drift=[0-9]\+ ok=true" || { echo "FAIL: capsule roll witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_drop settled_at=[1-9][0-9]* pen=[0-9]\+ frozen=true ok=true" || { echo "FAIL: capsule drop witness failed"; exit 1; }

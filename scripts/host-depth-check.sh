@@ -11251,25 +11251,32 @@ int main(int argc, char **argv) {
         printf("[hdcheck] BU5 determinism framediff=%d vs-bu2 framediff=%d\n", bu5c, bu5d);
         CHECK(bu5c == 0, "BU5 twin renders byte-identical (determinism)");
         CHECK(bu5d == 0, "BU5 frame matches the BU2 frame (no state drift)");
-        // BU6. REFUSAL (fail-closed; frame untouched): base ON + PBR OFF ->
-        // rc 1 (the uv1 entry serves the PBR material family - the standard
-        // chain cannot honor base-uv1 either: the base-sampling stages are
-        // stride-32 lanes with no uv1 data). The post-refusal redraw equals
-        // the pre-refusal frame byte-identically (no GPU work submitted).
+        // BU6. REFUSAL LIFTED (Arc C part 17): base ON + PBR OFF now ROUTES
+        // through the BINARY uv1 variant (rc 0 - the part-17 landing; the old
+        // "PBR OFF refuses EVERY requester" rule is gone for BASE-ONLY requests).
+        // Under the REDUCING carrier (UNLIT + white albedo + zero emission) BOTH
+        // the PBR uv1 variant and the binary uv1 variant reduce to out = btex =
+        // atlas-via-uv1 = BLUE EXACTLY (they SHARE the g_3d_uvbg bind group, so
+        // the atlas sample is bit-identical; x * 1.0 and + 0.0 are IEEE-exact),
+        // hence the PBR-OFF frame is BYTE-IDENTICAL to the PBR-ON frame - the
+        // binary family carries the base-uv1 routing to PARITY with the PBR
+        // family. The probe reads BLUE (the routing is consumed on the binary
+        // lane too).
         static uint8_t bufr6a[W * H * 4], bufr6b[W * H * 4];
         CHECK(BU_DRAW(buv, malA, 0.0f, 1) == 0, "BU6 pre-draw rc");
         CHECK(nh_composite() == 0, "BU6 pre composite");
         CHECK(nh_copy_pixels(bufr6a, (size_t)(W * H * 4)) == 0, "BU6 pre copy");
         CHECK(nh3d_set_material_pbr_3d(0) == 0, "BU6 PBR off rc");
-        CHECK(BU_DRAW(buv, malA, 0.0f, 1) == 1, "BU6 PBR-off + base ON REFUSED");
-        CHECK(nh3d_set_material_pbr_3d(1) == 0, "BU6 PBR on restore rc");
-        CHECK(BU_DRAW(buv, malA, 0.0f, 1) == 0, "BU6 post-draw rc");
+        CHECK(BU_DRAW(buv, malA, 0.0f, 1) == 0, "BU6 PBR-off + base ON ROUTES (refusal lifted, rc 0)");
         CHECK(nh_composite() == 0, "BU6 composite");
         CHECK(nh_copy_pixels(bufr6b, (size_t)(W * H * 4)) == 0, "BU6 copy");
         int bu6d = 0;
         for (size_t k = 0; k < sizeof(bufr6a); k++) { if (bufr6a[k] != bufr6b[k]) bu6d++; }
-        printf("[hdcheck] BU6 refusal no-mutation framediff=%d\n", bu6d);
-        CHECK(bu6d == 0, "BU6 refusal left the render byte-identical (no mutation)");
+        printf("[hdcheck] BU6 refusal-lifted parity framediff=%d\n", bu6d);
+        CHECK(bu6d == 0, "BU6 PBR-off binary-uv1 frame == PBR-on frame (reducing-carrier parity)");
+        CHECK(bufr6b[bu1_i + 0] == 255 && bufr6b[bu1_i + 1] == 0 && bufr6b[bu1_i + 2] == 0 && bufr6b[bu1_i + 3] == 255,
+              "BU6 PBR-off + base ON -> BLUE texel via uv1 (binary-family routing consumed)");
+        CHECK(nh3d_set_material_pbr_3d(1) == 0, "BU6 PBR on restore rc");
         // BU8. COMPOSED-VARIANT CARRY (the part-15 composition x part-16 base
         // routing integration): a TANGENT-bearing stream + a bound non-white
         // NRM selects the COMPOSED variant even for a base-only request (the
@@ -11323,6 +11330,180 @@ int main(int argc, char **argv) {
         CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BU7 emission restore rc");
         CHECK(nh3d_set_material_pbr_3d(0) == 0, "BU7 PBR off rc");
         CHECK(nh3d_clear_atlas_sampler_3d() == 0, "BU7 atlas-sampler clear rc");
+    }
+
+    // SECTION BV (Arc C part 17): BINARY-FAMILY base-uv1 routing - the shader
+    // arc's TOP post-R142 item closed ("Binary-family base-uv1 routing ... top
+    // shader-arc item for full baseColor texCoord parity"). R142 routed
+    // baseColorTexture.texCoord == 1 to uv1 on the TWO stride-60 PBR variants;
+    // this section mirrors those semantics onto the BINARY family's DEFAULT
+    // stage via the LAZY stride-60 binary uv1 variant (g_3d_pipe_binuv1 - the
+    // R140/R141 lazy-variant pattern, NOT main-pipeline vertex-state surgery).
+    // WITNESS CARRIER: UNLIT under PBR OFF with albedo WHITE + emission ZERO -
+    // out = base + emv = (1,1,1) x btex + 0 = btex EXACTLY (the unlit early
+    // return skips the shadow/ambient terms; x * 1.0 and + 0.0 are IEEE-exact).
+    // SCENE: the BU on-axis quad (center origin, z=0, half-size 1.5, +Z normals,
+    // CCW; camera E=(0,0,7); light malA; ambient 0) with uv0=(0.25,0.5) -> the
+    // ATLAS's LEFT half (RED) and uv1=(0.75,0.5) -> its RIGHT half (BLUE).
+    // ORACLES: base OFF -> the stride-60 stream SPLITS down (split-when-inert)
+    // to the standard binary chain, which samples uv0 -> RED EXACTLY (the
+    // UNCHANGED default - byte-identical to the pre-part-17 behavior); base ON +
+    // gate pass -> the binary uv1 variant samples uv1 -> BLUE EXACTLY (the
+    // routing consumed; RED != BLUE is the uv0-vs-uv1 discrimination); base ON +
+    // gate FAIL (uv1-less twin) -> INERT-to-factors-only -> WHITE (NEVER a uv0
+    // landing - the red half would show if the gate leaked); a SLOT request +
+    // PBR OFF -> STILL REFUSED (rc 1, the R140 requested-but-failed discipline -
+    // the slot select() routing lives in the PBR variants). BGRA read order:
+    // [+0]=B [+1]=G [+2]=R [+3]=A.
+    {
+        int bgen0 = nh3d_error_gen();
+        nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+        // ---- scene streams (stride-60 + the uv1-less twin) ----
+        static float bvv[4 * 15];
+        static float bvn[4 * 15];
+        static uint16_t bvidx[6];
+        {
+            static const float xs[4] = { -1.5f, 1.5f, 1.5f, -1.5f };
+            static const float ys[4] = { -1.5f, -1.5f, 1.5f, 1.5f };
+            for (int k = 0; k < 4; k++) {
+                float *p = bvv + k * 15;
+                p[0] = xs[k]; p[1] = ys[k]; p[2] = 0.0f;
+                p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;
+                p[6] = 0.25f; p[7] = 0.5f;                           // uv0 -> RED half
+                p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f; // tan ABSENT
+                p[12] = 0.75f; p[13] = 0.5f;                         // uv1 -> BLUE half
+                p[14] = 1.0f;                                        // presence flag
+            }
+            bvidx[0] = 0; bvidx[1] = 1; bvidx[2] = 2; bvidx[3] = 0; bvidx[4] = 2; bvidx[5] = 3;
+        }
+        memcpy(bvn, bvv, sizeof(bvv));
+        for (int k = 0; k < 4; k++) bvn[k * 15 + 14] = 0.0f;   // uv1-less twin (gate fails)
+        // ---- vp (the BU on-axis shape) ----
+        static float bvP[16], bvV[16], bvp[16];
+        perspective(bvP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+        q_look_at(bvV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        q_m4mul(bvp, bvP, bvV);
+        // ---- carrier state: PBR OFF + UNLIT ON + albedo WHITE + emission ZERO
+        // (out = btex EXACTLY); every routing flag CLEAR; base flag OFF (the
+        // default - set explicitly for clarity).
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BV0 material (white albedo) rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BV0 emission zero rc");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "BV0 unlit ON (the witness carrier) rc");
+        CHECK(nh3d_set_material_pbr_3d(0) == 0, "BV0 PBR OFF (the binary lane) rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BV0 alpha default rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "BV0 occ strength default rc");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "BV0 nrm scale default rc");
+        CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "BV0 MR route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "BV0 NRM route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "BV0 OCC route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "BV0 EMI route clear rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BV0 base route clear rc");
+        // ---- the witness atlas: left RED / right BLUE (the BU carrier verbatim).
+        // The upload replaces the atlas view WITHOUT a bind-group rebuild; the
+        // sampler set below forces the recapture.
+        static uint8_t bvka[64 * 64 * 4];
+        for (int y = 0; y < 64; y++) {
+            for (int x = 0; x < 64; x++) {
+                size_t i = ((size_t)y * 64 + (size_t)x) * 4;
+                if (x < 32) { bvka[i] = 255; bvka[i+1] = 0;   bvka[i+2] = 0; }
+                else        { bvka[i] = 0;   bvka[i+1] = 0;   bvka[i+2] = 255; }
+                bvka[i+3] = 255;
+            }
+        }
+        CHECK(nh_upload_atlas(bvka, 64, 64) == 1, "BV0 atlas upload rc");
+        // The rebuild trigger (the BU witness's ordering-safe shape): the neutral
+        // CLAMP+LINEAR enums == today's fixed convention expressed as enums; the
+        // set recaptures the NEW atlas view in every live group.
+        CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "BV0 atlas-sampler rebuild trigger rc");
+        #define BV_DRAW(stream, light3, amb, clear) \
+            nh_draw_mesh_uv1_3d((stream), 4, bvidx, 6, bvp, (light3), (amb), (clear))
+        int bv_i = (32 * W + 32) * 4;
+        // BV1. DEFAULT frame (base OFF): the stride-60 stream SPLITS down
+        // (split-when-inert) to the standard binary chain, which samples uv0 ->
+        // the LEFT half RED EXACTLY (the UNCHANGED default - byte-identical to
+        // the pre-part-17 behavior; the binary uv1 variant is never reached).
+        static uint8_t bvfr1[W * H * 4];
+        CHECK(BV_DRAW(bvv, malA, 0.0f, 1) == 0, "BV1 default draw rc");
+        CHECK(nh_composite() == 0, "BV1 composite");
+        CHECK(nh_copy_pixels(bvfr1, (size_t)(W * H * 4)) == 0, "BV1 copy");
+        CHECK(bvfr1[bv_i + 0] == 0 && bvfr1[bv_i + 1] == 0 && bvfr1[bv_i + 2] == 255 && bvfr1[bv_i + 3] == 255,
+              "BV1 base OFF -> RED texel via uv0 (the unchanged binary default)");
+        // BV2. DISCRIMINATION (base ON + gate pass): the binary uv1 variant
+        // samples the atlas through uv1 -> the RIGHT half BLUE EXACTLY; the
+        // frame DIFFERS from the default frame (the routing is consumed). This
+        // is the part-17 landing witnessed: the BINARY family now routes base
+        // color to uv1 (RED != BLUE proves the base texture samples DIFFERENTLY
+        // under the two UV sets on the binary lane).
+        CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "BV2 base route ON rc");
+        static uint8_t bvfr2[W * H * 4];
+        CHECK(BV_DRAW(bvv, malA, 0.0f, 1) == 0, "BV2 routed draw rc");
+        CHECK(nh_composite() == 0, "BV2 composite");
+        CHECK(nh_copy_pixels(bvfr2, (size_t)(W * H * 4)) == 0, "BV2 copy");
+        CHECK(bvfr2[bv_i + 0] == 255 && bvfr2[bv_i + 1] == 0 && bvfr2[bv_i + 2] == 0 && bvfr2[bv_i + 3] == 255,
+              "BV2 base ON -> BLUE texel via uv1 (binary-family routing consumed, exact)");
+        int bv2d = 0;
+        for (size_t k = 0; k < sizeof(bvfr1); k++) { if (bvfr1[k] != bvfr2[k]) bv2d++; }
+        printf("[hdcheck] BV2 discrimination framediff=%d\n", bv2d);
+        CHECK(bv2d > 0, "BV2 routed frame differs from the default frame (consumption)");
+        // BV3. MESH-GATE INERT (the R142 parity): the uv1-less twin + base ON ->
+        // the gate fails -> INERT-to-factors-only -> WHITE EXACTLY (NEVER a uv0
+        // landing - the red half would show if the gate leaked onto uv0). The
+        // frame DIFFERS from the routed frame (the gate is load-bearing).
+        static uint8_t bvfr3[W * H * 4];
+        CHECK(BV_DRAW(bvn, malA, 0.0f, 1) == 0, "BV3 gate-twin draw rc");
+        CHECK(nh_composite() == 0, "BV3 composite");
+        CHECK(nh_copy_pixels(bvfr3, (size_t)(W * H * 4)) == 0, "BV3 copy");
+        CHECK(bvfr3[bv_i + 0] == 255 && bvfr3[bv_i + 1] == 255 && bvfr3[bv_i + 2] == 255 && bvfr3[bv_i + 3] == 255,
+              "BV3 gate failure -> INERT factors-only -> WHITE (never a uv0 landing)");
+        int bv3d = 0;
+        for (size_t k = 0; k < sizeof(bvfr2); k++) { if (bvfr2[k] != bvfr3[k]) bv3d++; }
+        printf("[hdcheck] BV3 gate-inert vs-routed framediff=%d\n", bv3d);
+        CHECK(bv3d > 0, "BV3 gate-inert frame differs from the routed frame (the gate is load-bearing)");
+        // BV4. SLOT-ROUTING REFUSAL STILL HOLDS: a slot request (MR uv1) + PBR
+        // OFF -> rc 1 (the slot select() routing lives in the PBR variants; the
+        // R140 requested-but-failed discipline verbatim - even though a base
+        // signal could ride, an un-honorable slot request refuses the draw). The
+        // post-refusal redraw equals the pre-refusal frame byte-identically (no
+        // GPU work submitted).
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BV4 base OFF rc");
+        static uint8_t bvfr4a[W * H * 4], bvfr4b[W * H * 4];
+        CHECK(BV_DRAW(bvv, malA, 0.0f, 1) == 0, "BV4 pre-draw rc");
+        CHECK(nh_composite() == 0, "BV4 pre composite");
+        CHECK(nh_copy_pixels(bvfr4a, (size_t)(W * H * 4)) == 0, "BV4 pre copy");
+        CHECK(nh3d_set_slot_uv1_3d(0, 1) == 0, "BV4 MR route ON rc");
+        CHECK(BV_DRAW(bvv, malA, 0.0f, 1) == 1, "BV4 slot-route + PBR OFF REFUSED");
+        CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "BV4 MR route clear rc");
+        CHECK(BV_DRAW(bvv, malA, 0.0f, 1) == 0, "BV4 post-draw rc");
+        CHECK(nh_composite() == 0, "BV4 composite");
+        CHECK(nh_copy_pixels(bvfr4b, (size_t)(W * H * 4)) == 0, "BV4 copy");
+        int bv4d = 0;
+        for (size_t k = 0; k < sizeof(bvfr4a); k++) { if (bvfr4a[k] != bvfr4b[k]) bv4d++; }
+        printf("[hdcheck] BV4 refusal no-mutation framediff=%d\n", bv4d);
+        CHECK(bv4d == 0, "BV4 refusal left the render byte-identical (no mutation)");
+        // BV5. RESTORE + DETERMINISM: base ON twice renders byte-identical AND
+        // equal to BV2's frame (no state drift across the section - the BU5
+        // shape).
+        CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "BV5 base route ON rc");
+        static uint8_t bvfr5a[W * H * 4], bvfr5b[W * H * 4];
+        CHECK(BV_DRAW(bvv, malA, 0.0f, 1) == 0, "BV5 twin 1 rc");
+        CHECK(nh_composite() == 0, "BV5 twin 1 composite");
+        CHECK(nh_copy_pixels(bvfr5a, (size_t)(W * H * 4)) == 0, "BV5 twin 1 copy");
+        CHECK(BV_DRAW(bvv, malA, 0.0f, 1) == 0, "BV5 twin 2 rc");
+        CHECK(nh_composite() == 0, "BV5 twin 2 composite");
+        CHECK(nh_copy_pixels(bvfr5b, (size_t)(W * H * 4)) == 0, "BV5 twin 2 copy");
+        int bv5d = 0, bv5c = 0;
+        for (size_t k = 0; k < sizeof(bvfr5b); k++) { if (bvfr2[k] != bvfr5b[k]) bv5d++; }
+        for (size_t k = 0; k < sizeof(bvfr5a); k++) { if (bvfr5a[k] != bvfr5b[k]) bv5c++; }
+        printf("[hdcheck] BV5 determinism framediff=%d vs-bv2 framediff=%d\n", bv5c, bv5d);
+        CHECK(bv5c == 0, "BV5 twin renders byte-identical (determinism)");
+        CHECK(bv5d == 0, "BV5 frame matches the BV2 frame (no state drift)");
+        // BV6. error counter STILL at the section baseline + terminal hygiene.
+        CHECK(nh3d_error_gen() == bgen0, "BV6 error counter unchanged across the whole section");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BV6 base route clear rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "BV6 unlit off rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BV6 material restore rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BV6 emission restore rc");
+        CHECK(nh3d_clear_atlas_sampler_3d() == 0, "BV6 atlas-sampler clear rc");
     }
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }

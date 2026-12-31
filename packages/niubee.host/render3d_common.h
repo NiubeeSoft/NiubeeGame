@@ -2259,7 +2259,9 @@ int nh3d_set_slot_uv1(const Nh3dHost *h, int kind, int on);
 // R140/R141 requested-but-failed REFUSAL verbatim, a base-only request with a
 // FAILED mesh gate PROCEEDS INERT (the UvcU base field rides 0.0 = no atlas
 // sampling = factors-only; pixel-identical to an explicit white texel, NEVER a
-// uv0 landing), PBR OFF refuses every requester. The inner draws take the
+// uv0 landing). [PART 17 SUPERSEDES the old "PBR OFF refuses every requester"
+// rule for BASE-ONLY requests - see the ARC-C-PART-17 section below; SLOT
+// requests with PBR OFF still refuse.] The inner draws take the
 // computed base field as a parameter (computed ONCE by the routing rule).
 // DOCUMENTED DIVERGENCES from the CPU arm: (i) the CPU renders INERT per
 // TRIANGLE; the GPU lane's gate runs at MESH granularity (the per-draw
@@ -2268,7 +2270,8 @@ int nh3d_set_slot_uv1(const Nh3dHost *h, int kind, int on);
 // NEVER sample the base lane at uv0 (flag 0 = no sampling - the W3 behavior
 // preserved; texCoord-0 base sampling on the uv1 variants stays unclosed);
 // (iii) the binary-family stages keep unconditional uv0 sampling (stride-32,
-// no uv1 data - the remaining gap above). Knob exclusion while uv1 consumption
+// no uv1 data - the remaining gap above; PART 17 CLOSES this for the DEFAULT
+// fs_mesh stage via the lazy stride-60 binary uv1 variant - see below). Knob exclusion while uv1 consumption
 // runs: MRT/USER/cascade/PCF/alpha/TBN IGNORED (the part-14/15 contract
 // carried verbatim - the base addition rides INSIDE those variants).
 // Per-host replication: ONE _3d wrapper per host (the R102 field audit:
@@ -2292,6 +2295,92 @@ int nh3d_set_slot_uv1(const Nh3dHost *h, int kind, int on);
 /// mutation. Returns 0 on success, 1 on refusal. See render3d_common.h's
 /// ARC-C-PART-16 section.
 int nh3d_set_material_base_tex_uv1(const Nh3dHost *h, int on);
+
+// ---- ARC C PART 17: binary-family base-uv1 routing (the shader arc's TOP
+// post-R142 item) --------------------------------------------------------------
+// R142 routed baseColorTexture.texCoord == 1 to uv1 on the TWO stride-60 PBR
+// variants (fs_mesh_pbr_uv1 / fs_mesh_pbr_tbn_uv1) - the only stages carrying
+// BOTH a uv1 interpolant AND the binding-15 UvcU. The BINARY-family stages
+// (fs_mesh default, fs_mesh_alpha, fs_mesh_pcf, fs_mesh_cascade, fs_mrt, the
+// skinning lane) sample the base-color atlas at uv0 UNCONDITIONALLY and lack
+// the uv1 vertex data entirely (stride-32). This part brings base-uv1 routing
+// to the binary family's DEFAULT stage, completing baseColor texCoord parity
+// for the mesh-lane family's primary stage.
+//
+// THE P0 PROBE VERDICTS (macOS arm64 / vendored wgpu-native v29 / real Metal;
+// throwaway standalone probe, deleted after landing - the house abort-trap
+// discipline):
+//   (a) FEASIBILITY VERDICT - LAZY STRIDE-60 BINARY VARIANT, NOT MAIN-PIPELINE
+//       SURGERY. The crux the brief posed: the main pipeline uses stride-32;
+//       extending IT to stride-60 would change the vertex state for EVERY
+//       consumer and break the byte-identity mandate (and fight the
+//       split-when-inert design). The lazy-variant alternative (the R140/R141
+//       pattern) leaves the main pipeline's stride-32 vertex state UNTOUCHED:
+//       a NEW pipeline object (g_3d_pipe_binuv1) carries the stride-60 six-
+//       attribute vertex state + the binary/Lambert fragment stage with the
+//       gated base sample. Split-when-inert is preserved STRUCTURALLY - the
+//       inert path (no routing requested) splits the stride-60 stream back down
+//       to the standard chain BEFORE the routing rule runs, so a uv1-bearing
+//       mesh renders identically to its uv1-less twin whenever no routing is
+//       requested (witnessed: host-depth section BV1). VERDICT: feasible via
+//       the lazy variant; surgery rejected on byte-identity grounds.
+//   (b) HEADROOM RE-CONFIRMED PER THE BINARY SHAPE: maxVertexAttributes 16 >=
+//       6 (the stride-60 six-attribute layout); maxInterStageShaderVariables 16
+//       >= the binary VsOut's 11 user-defined components (nrm3 + uv2 + lsp4 +
+//       uv1_2 - the binary stage drops the PBR variant's pos interpolant, so
+//       MORE headroom than the part-14 variant's 14); maxBindGroups 4 >= 1;
+//       maxVertexBufferArrayStride 2048 >= 60. The R141/R142 large-headroom
+//       finding holds for the binary shape.
+//   (c) ERROR CLASSES: the WGSL parse class (native panic on bad source) and
+//       the pipeline-validation class (uncovered location / format mismatch /
+//       attribute count / stride) all validate CLEAN on real Metal for this
+//       shape (module + stride-60 vertex state + 16-binding layout +
+//       depth-stated pipeline). The R117 counter-gate discipline stays
+//       load-bearing (v29 may return NON-NULL handles on failure).
+//
+// THE LANDING: a SEPARATE WGSL source string (kMesh3dBinUv1Wgsl - the
+// kMesh3dWgsl isolation precedent: the DEFAULT module string is NEVER touched,
+// so every opaque consumer is byte-identical by construction) carrying the
+// fs_mesh body VERBATIM (op order included - IEEE rounding commutes only with
+// identical order) with ONE substitution: the base-color atlas sample becomes
+// the R142 gated var-btex shape (white-literal INERT default; uniform-dependent
+// branch; the EMI/OCC samples STAY on uv0 - this part routes ONLY
+// baseColorTexture.texCoord, the slot-coordinate routing is the PBR variants'
+// select() feature). The BINDING ORDER MIRRORS THE SHARED PART-14 UV1 BIND GROUP
+// EXACTLY (MatU @5, BiasU @6 - NOT the main pipeline's 5=BiasU/6=MatU swap; the
+// shared g_3d_uvbg bind group fixes the mapping). The variant SHARES the part-14
+// multi-UV variant's resources (the 16-entry layout g_3d_uv1_blay, the bind
+// group g_3d_uvbg, the stride-60 vertex buffer g_3d_uvbuf, the UvcU uniform
+// g_3d_uvcub) via nh3d_uv1_ensure - so it JOINS the resize rebuild via site 15
+// with ZERO new capture sites and NO new bind-group lifecycle. The routing rule
+// in nh3d_draw_mesh_uv1 lifts the old "PBR OFF refuses EVERY requester" rule
+// for BASE-ONLY requests: a base-only request with PBR OFF routes through the
+// binary uv1 variant (base field rides 1 iff the mesh gate passed, else 0 =
+// INERT-to-factors-only - the R142 semantics mirrored, NEVER a uv0 landing);
+// SLOT requests with PBR OFF STILL refuse (the slot select() routing lives in
+// the PBR variants - the R140 requested-but-failed discipline verbatim).
+//
+// WITNESSES (scripts/host-depth-check.sh section BV + the BU6 parity update):
+// the reducing carrier (UNLIT + white albedo + zero emission) reduces BOTH the
+// PBR uv1 variant and the binary uv1 variant to out = btex = atlas-via-uv1, so
+// (i) BU6's PBR-OFF frame is BYTE-IDENTICAL to its PBR-ON frame (framediff 0 -
+// the binary family carries the routing to PARITY); (ii) BV1 base OFF -> the
+// stream splits down -> the standard binary chain samples uv0 -> RED (the
+// UNCHANGED default); (iii) BV2 base ON + gate pass -> BLUE via uv1 (RED != BLUE
+// discrimination, framediff > 0); (iv) BV3 gate failure -> WHITE (never a uv0
+// landing); (v) BV4 slot routing + PBR OFF still refuses (frame untouched);
+// (vi) BV5 determinism framediff 0.
+//
+// DOCUMENTED REMAINING GAPS (re-ranked post-part-17): the alpha/PCF/cascade/
+// MRT/USER binary stages composed with uv1 (each needs its own fragment-body
+// variant - mechanically reachable via the SAME lazy-variant pattern, deferred
+// as labor not limits); the skinning lane's base-uv1 (its compute lane produces
+// no uv1 data - a deeper seam); per-draw routing granularity (the gate runs at
+// MESH granularity - the R138/R140 precedent); texCoord-0 base sampling on the
+// uv1 variants (W3 - flag 0 = no sampling, unchanged). No public symbol or
+// signature changes (the routing is internal to nh3d_draw_mesh_uv1; the new
+// functions are static) - NO per-host replication and NO ffi.symbols allowlist
+// change (the R102/R104 audits are vacuous here).
 
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // The shader-authoring gap closed: a user-provided FRAGMENT WGSL source runs

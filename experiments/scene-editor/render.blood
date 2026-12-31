@@ -283,6 +283,14 @@ const HGH_B: u8 = 0u8
 ///   axis; KEY drives p_key_t through the time axis - they never fire
 ///   together), and every surface gates element-wise on the SAME
 ///   (clip_i, trk_i, key_t) triple (one identity discipline, no drift).
+///   PART 23 extends the BLENDEDGE/BLEND bodies' reach: the SAME p_start/
+///   p_dur payload now also feeds the BLEND-AWARE CUR READOUT (the core's
+///   SeBlendOvr + se_blend_ovr_win + the se_anim_*_blend_at_ovr twins): the
+///   grabbed blend's readout evaluates at its provisional window mid-gesture
+///   (the weight axis - the R142 gap-list item), sibling blends keep their
+///   committed reads through the element-wise blend_idx gate, and the ADDITIVE
+///   readout stays committed by construction (constant weight, no window, no
+///   drag kind targets it).
 @derive(Copy) pub struct SeDragPreview {
     pub active: bool
     pub kind: u64
@@ -1066,8 +1074,11 @@ fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: n
 /// (pass 1b - before the cursor and markers so those stay countable on top);
 /// the footer grows a " SHADED:BLENDS" legend ONLY when blends exist. The CUR
 /// readout shows the BLENDED value while the cursor sits inside a window on a
-/// shared channel (se_anim_sample_blend_at / se_anim_qsample_blend_at). Nodes
-/// without blends paint nothing extra: every pre-blend frame stays byte-
+/// shared channel (se_anim_sample_blend_at / se_anim_qsample_blend_at; part
+/// 23: while a blend-edge/body drag is live the GRABBED blend's readout
+/// evaluates at its PROVISIONAL window - se_blend_ovr_win drives the INSIDE
+/// test and the _ovr sampler twins drive the weight, siblings stay committed).
+/// Nodes without blends paint nothing extra: every pre-blend frame stays byte-
 /// identical (the additive-witness contract).
 ///
 /// ADDITIVE-LAYER PIPS (Arc D deepening part 9): each add-layer descriptor
@@ -1161,6 +1172,24 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     let kovr_active = false
     if dprev.active && dprev.kind == SE_DRAG_KIND_KEY { kovr_active = true }
     let kovr = niubee.runtime.SeKeyOvr { active: kovr_active, clip_i: dprev.clip_i, trk_i: dprev.trk_i, key_t: dprev.key_t, p_key_t: dprev.p_key_t }
+    // PART 23 - the provisional blend-window override rides ONE construction
+    // for the BLEND READOUT surface: while a blend-edge/body drag is live, the
+    // GRABBED blend's readout evaluates at its PROVISIONAL window (the DragState
+    // state the MOVE parked in p_start/p_dur - the same payload pass 1b paints
+    // the shade from) instead of the committed descriptor's window, so the
+    // blended VALUE reshapes WITH the dragged window mid-gesture (the R139
+    // shade-preview / R142 readout-preview story completed on the weight axis).
+    // The KIND gate runs HERE (the R142 kovr precedent); the blend-identity
+    // gate (blend_idx) rides inside the core's resolvers/samplers (the
+    // se_key_ovr_t precedent), so sibling blends keep their committed reads.
+    // Inactive bovr (no drag / any other kind) samples committed through the
+    // SAME expressions (the delegation neutrality). ADDITIVE scope (documented,
+    // the R142 decision extended): the additive readout below has NO window to
+    // preview - add-layers carry a CONSTANT weight and no time window - and no
+    // drag kind ever targets them, so it stays committed by construction.
+    let bovr_active = false
+    if dprev.active && (dprev.kind == SE_DRAG_KIND_BLENDEDGE || dprev.kind == SE_DRAG_KIND_BLENDBODY) { bovr_active = true }
+    let bovr = niubee.runtime.SeBlendOvr { active: bovr_active, blend_idx: dprev.blend_idx, p_start: dprev.p_start, p_dur: dprev.p_dur }
     // Blend descriptors owned by this node (Arc D deepening part 8): the
     // window-shading source and the readout-override candidate list. Empty
     // for every pre-blend document (the byte-identical-frame contract).
@@ -1204,10 +1233,12 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // dragged key's clamp regions extend / segments re-parameterize WITH the
     // pointer) instead of lagging until END. Inactive kovr (no drag / any
     // other kind) samples committed through the SAME expressions (the
-    // delegation neutrality). SCOPE (documented): the BLEND / ADDITIVE
-    // readout overrides below keep their committed reads mid-drag - they
-    // compose two/three clips' tracks and stay out of this arc's single-clip
-    // surface (a follow-up if the lead wants them too).
+    // delegation neutrality). SCOPE (part 23 update): the BLEND readout
+    // override below NOW previews its provisional window mid-drag (the R142
+    // gap-list item this arc closes); the ADDITIVE readout override stays
+    // committed - add-layers carry a constant weight with no time window and
+    // no drag kind targets them, so there is nothing provisional to preview
+    // (an additive-under-KEY-drag staleness remains a documented follow-up).
     let chan = niubee.runtime.se_anim_active_chan(a, anim_chan)
     let v_opt = niubee.runtime.se_anim_sample_at_tov(d, nname, active, chan, anim_cursor, kovr)
     let vtxt = "-".clone()
@@ -1227,21 +1258,33 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // document order wins; deterministic). Outside windows and single-clip
     // channels keep the existing readout: the blend never touches them, so
     // the display mirrors the play policy exactly.
+    // LIVE PREVIEW (Arc D deepening part 23): while a blend-edge/body drag is
+    // live, the GRABBED blend's readout evaluates at its PROVISIONAL window -
+    // the INSIDE test rides se_blend_ovr_win (a window sliding under the
+    // stationary cursor enters/exits the readout exactly like play would
+    // render it) and the sampling routes through the _ovr twins (the weight
+    // ramps with p_start/p_dur mid-gesture). The blend_idx gate rides inside
+    // the core resolvers, so SIBLING blends keep their committed windows and
+    // reads (the R139-R142 isolation discipline). Inactive bovr (no drag /
+    // any other kind) reads committed through the SAME expressions (the
+    // delegation neutrality); the covers-chan predicate is window-independent
+    // and keeps the committed descriptor verbatim.
     let bsi = 0u64
     let shown_blend = false
     while bsi < blends.len() && !shown_blend {
         let bl = d.blends[blends[bsi]]
-        let inside = anim_cursor >= bl.start && anim_cursor <= bl.start + bl.duration
+        let bw = niubee.runtime.se_blend_ovr_win(bl, blends[bsi], bovr)
+        let inside = anim_cursor >= bw.0 && anim_cursor <= bw.0 + bw.1
         if inside && niubee.runtime.se_blend_covers_chan(d, bl, chan.clone()) {
             if chan == "rot" {
-                let bq = niubee.runtime.se_anim_qsample_blend_at(d, bl, anim_cursor)
+                let bq = niubee.runtime.se_anim_qsample_blend_at_ovr(d, bl, blends[bsi], anim_cursor, bovr)
                 if bq is .Some(q) {
                     let qq = q
                     vtxt = "${se_fmt_q3(qq.w)} ${se_fmt_q3(qq.x)} ${se_fmt_q3(qq.y)} ${se_fmt_q3(qq.z)}"
                     shown_blend = true
                 }
             } else {
-                let bv = niubee.runtime.se_anim_sample_blend_at(d, bl, chan.clone(), anim_cursor)
+                let bv = niubee.runtime.se_anim_sample_blend_at_ovr(d, bl, blends[bsi], chan.clone(), anim_cursor, bovr)
                 if bv is .Some(v) {
                     vtxt = niubee.runtime.se_fmt_num(v)
                     shown_blend = true

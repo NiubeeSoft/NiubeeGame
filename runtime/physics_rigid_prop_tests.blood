@@ -4189,3 +4189,269 @@ fn rpt_cost_guard_run() -> bool {
 test "rigid prop: R21 shallow cost guard holds and the depth bonus fires on deep islands" {
     assert rpt_cost_guard_run()
 }
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R23: THE JOINT POSITION-LANE BUDGET SPLIT -
+// PROP LANES (the fixed suite carries the headline witnesses; these lanes
+// generalize them over seeded scenarios). LANE A - the deep-chain tightening
+// containment: seeded kicked chains at depths 10-16 (the adaptive budget's
+// prize class) must settle tighter than the forced-16 pre-R23 behavior, stay
+// contained, resolve EXACTLY their curve budget, and stay deterministic.
+// MEASURED across seeds 93101-93109: adaptive max-run stretch 78-151 milli vs
+// the forced-16 control's 168-608 (ratios 1.77-4.0x); the resolved pass count
+// equals the curve budget at EVERY seed (28/34/46/52/64 for depths
+// 10/11/13/14/16 - the floor/step/cap arithmetic verbatim). LANE B - the
+// shallow cost guard, seeded: depths 2-5 jittered kicked chains are BIT-
+// IDENTICAL IN THE BODY LANES (and the pass-count lanes) against a forced-16
+// twin at every tick - the floor's promise generalized beyond the fixed
+// suite's three fixed scenes. Seeds 93101-93109 (lane A) / 93111-93119 (lane
+// B) - run-unique per campaign convention (the R21 lanes' 92001-92009 stay
+// untouched).
+// ============================================================================
+
+/// R23 deep-chain containment band (milli -> units): MEASURED adaptive max-run
+/// stretch 78-151 milli across the nine seeded kicks (worst seed 93107, the
+/// depth-16 heavy draw); the band carries a 32% margin over the extreme. The
+/// forced-16 control's spread (168-608) sits far above it - the bands separate
+/// the two regimes by construction.
+const RPT_R23_STRETCH_BAND: f32 = 0.20f32
+
+/// R23 body-lane-only element-wise equality (EXCLUDES the caller-configuration
+/// lanes - jpos_budget/last_jpos_iters - so an adaptive twin can be compared
+/// against a forced-budget twin whose budget lanes differ BY DESIGN; the
+/// fixed suite's rbt_bodies_same twin for the prop lanes).
+fn rpt_bodies_same(a: RigidWorld, b: RigidWorld) -> bool {
+    if a.bodies.len() != b.bodies.len() { return false }
+    let i = 0u64
+    while i < a.bodies.len() {
+        let ba = a.bodies[i]
+        let bb = b.bodies[i]
+        if ba.pos.x != bb.pos.x || ba.pos.y != bb.pos.y || ba.pos.z != bb.pos.z { return false }
+        if ba.orient.x != bb.orient.x || ba.orient.y != bb.orient.y || ba.orient.z != bb.orient.z || ba.orient.w != bb.orient.w { return false }
+        if ba.lin_vel.x != bb.lin_vel.x || ba.lin_vel.y != bb.lin_vel.y || ba.lin_vel.z != bb.lin_vel.z { return false }
+        if ba.ang_vel.x != bb.ang_vel.x || ba.ang_vel.y != bb.ang_vel.y || ba.ang_vel.z != bb.ang_vel.z { return false }
+        if ba.sleeping != bb.sleeping || ba.sleep_ticks != bb.sleep_ticks { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// R23 signed total-stretch helper (sum of len - rest over the joint list -
+/// the demo chain idiom; rpt_joint_err takes the ABSOLUTE value, which would
+/// hide compression-side cancellation).
+fn rpt_total_stretch(w: RigidWorld) -> f32 {
+    let st = 0.0f32
+    let ji = 0u64
+    while ji < w.joints.len() {
+        let j = w.joints[ji]
+        let ba = w.bodies[j.a]
+        let pa = v3_add(ba.pos, quat_rotate(ba.orient, j.la))
+        let var_pb = v3(0.0f32, 0.0f32, 0.0f32)
+        if j.b == RIGID_JOINT_WORLD {
+            var_pb = j.lb
+        } else {
+            let bb = w.bodies[j.b]
+            var_pb = v3_add(bb.pos, quat_rotate(bb.orient, j.lb))
+        }
+        st = st + v3_len(v3_sub(pa, var_pb)) - j.rest
+        ji = ji + 1u64
+    }
+    return st
+}
+
+/// R23 all-sleeping helper.
+fn rpt_all_asleep(w: RigidWorld) -> bool {
+    let i = 0u64
+    while i < w.bodies.len() {
+        if !w.bodies[i].sleeping { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// R23 deep-chain builder (lane A): world anchor + n boxes (n = 10-16) in a
+/// jittered column (x/z offsets +-0.03, masses 0.5-2.0 - the initial-load
+/// mechanism alongside the kick), center distance joints rest 1.0. Returns
+/// (world, depth, kick_speed) - the kick rides as an impulse scaled by the
+/// bottom body's mass (uniform delta-v across the mass draw). Called once per
+/// twin (independent constructions).
+fn rpt_r23_deep_build(seed: u64) -> (RigidWorld, u64, f32) {
+    let r = rng_new(seed)
+    let n = 10u64 + rng_below(r, 7u64).0
+    let w = rigid_world_new()
+    let anchor_y = n.to_f32() + 1.0f32
+    let i = 0u64
+    while i < n {
+        let (jx, r2) = rpt_range(r, -0.03f32, 0.03f32)
+        let (jz, r3) = rpt_range(r2, -0.03f32, 0.03f32)
+        let (mass, r4) = rpt_range(r3, 0.5f32, 2.0f32)
+        assert rigid_add_box(mut w, i, v3(jx, anchor_y - 1.0f32 - i.to_f32(), jz), v3(0.25f32, 0.25f32, 0.25f32), mass, 0.0f32, 0.5f32, 1.0f32)
+        r = r4
+        i = i + 1u64
+    }
+    assert rigid_add_distance_joint_center_world(mut w, 0u64, v3(0.0f32, anchor_y, 0.0f32), 1.0f32)
+    let j = 0u64
+    while j + 1u64 < n {
+        assert rigid_add_distance_joint_center(mut w, j, j + 1u64, 1.0f32)
+        j = j + 1u64
+    }
+    let (kick, _r5) = rpt_range(r, 2.0f32, 5.0f32)
+    return (w, n, kick)
+}
+
+/// R23 lane A run: the adaptive default vs its determinism twin (bit-identical
+/// EVERY step - full-state, both carry the same budget lanes) and the forced-16
+/// pre-R23 control (the contrast face). Pins: the containment band, the
+/// tightening ratio (>= 1.5x - MEASURED 1.77-4.0x), the control's gradient
+/// non-vacuity (>= 0.12 - MEASURED 0.168-0.608), the EXACT curve-budget
+/// resolution (the floor/step/cap arithmetic verbatim at every seed), the
+/// post-kick wake, and the loaded-joint non-vacuity.
+fn rpt_r23_deep_run(seed: u64) -> bool {
+    let (built, depth, kick) = rpt_r23_deep_build(seed)
+    let wa = built
+    let (wa2, _d2, _k2) = rpt_r23_deep_build(seed)
+    let (wb, _d3, _k3) = rpt_r23_deep_build(seed)
+    wb.jpos_budget = 16u64
+    let imp = v3(kick * wa.bodies[depth - 1u64].mass, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let max_a = 0.0f32
+    let max_b = 0.0f32
+    let jp_max = 0u64
+    let woke = false
+    let t = 0u64
+    while t < 400u64 {
+        if t == 30u64 {
+            // The kick: an explicit impulse wakes the sleeper (B10 contract).
+            assert rigid_apply_impulse(mut wa, (depth - 1u64), imp)
+            assert rigid_apply_impulse(mut wa2, (depth - 1u64), imp)
+            assert rigid_apply_impulse(mut wb, (depth - 1u64), imp)
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism: the adaptive twins bit-identical EVERY step (element-
+        // wise, never folded hashes).
+        assert rigid_states_equal(wa, wa2)
+        let sa = rpt_total_stretch(wa)
+        let sb = rpt_total_stretch(wb)
+        if sa > max_a { max_a = sa }
+        if sb > max_b { max_b = sb }
+        if wa.last_jpos_iters > jp_max { jp_max = wa.last_jpos_iters }
+        if (t == 35u64) && !rpt_all_asleep(wa) { woke = true }
+        t = t + 1u64
+    }
+    // CONTAINMENT: the adaptive default stays inside the band (MEASURED worst
+    // 151 milli; the band carries 32% margin).
+    assert max_a <= RPT_R23_STRETCH_BAND
+    // TIGHTENING: at least 1.5x tighter than the forced-16 control (MEASURED
+    // ratios 1.77-4.0x) - and the control genuinely carries the gradient
+    // (non-vacuity: MEASURED >= 168 milli, the band sits at 120).
+    assert max_a * 1.5f32 < max_b
+    assert max_b >= 0.12f32
+    // THE RESOLUTION FACE: the adaptive twin's passes reach EXACTLY the curve
+    // budget for this depth (MEASURED at every seed: 28/34/46/52/64) - a
+    // floor/step/cap revert fires this.
+    let exp_jb = RIGID_JOINT_POS_ITERS
+    if depth > RB_JPOS_DEPTH_FLOOR {
+        exp_jb = RIGID_JOINT_POS_ITERS + RB_JPOS_DEPTH_STEP * (depth - RB_JPOS_DEPTH_FLOOR)
+        if exp_jb > RB_JPOS_BUDGET_MAX { exp_jb = RB_JPOS_BUDGET_MAX }
+    }
+    assert jp_max == exp_jb
+    // NON-VACUITY: the kick woke the island (the scene is genuinely active
+    // post-kick) and the joints genuinely loaded (the stretch exceeds the
+    // deadband by an order of magnitude at the run's peak).
+    assert woke
+    assert max_a > RIGID_JOINT_SLOP
+    return true
+}
+
+// The nine-seed battery runs three worlds per seed x 400 ticks (MEASURED ~33s
+// wall including harness load - over the 30s default case ceiling); the
+// attribute raises THIS case's ceiling only (the suite's other lanes stay at
+// the default).
+@timeout(ms: 120000)
+test "rigid prop: R23 depth-adaptive joint budget tightens seeded deep kicked chains, contained and deterministic" {
+    assert rpt_r23_deep_run(93101u64)
+    assert rpt_r23_deep_run(93102u64)
+    assert rpt_r23_deep_run(93103u64)
+    assert rpt_r23_deep_run(93104u64)
+    assert rpt_r23_deep_run(93105u64)
+    assert rpt_r23_deep_run(93106u64)
+    assert rpt_r23_deep_run(93107u64)
+    assert rpt_r23_deep_run(93108u64)
+    assert rpt_r23_deep_run(93109u64)
+}
+
+/// R23 shallow-chain builder (lane B): world anchor + n boxes (n = 2-5 - the
+/// floor's protected class) in a jittered column with seeded masses and a
+/// seeded lateral kick written at build time (the rpt_joint_chain_build
+/// idiom - the body is awake at step one). Called once per twin.
+fn rpt_r23_shallow_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let n = 2u64 + rng_below(r, 4u64).0
+    let w = rigid_world_new()
+    let anchor_y = n.to_f32() + 1.0f32
+    let i = 0u64
+    while i < n {
+        let (jx, r2) = rpt_range(r, -0.03f32, 0.03f32)
+        let (jz, r3) = rpt_range(r2, -0.03f32, 0.03f32)
+        let (mass, r4) = rpt_range(r3, 0.5f32, 2.0f32)
+        assert rigid_add_box(mut w, i, v3(jx, anchor_y - 1.0f32 - i.to_f32(), jz), v3(0.25f32, 0.25f32, 0.25f32), mass, 0.0f32, 0.5f32, 1.0f32)
+        r = r4
+        i = i + 1u64
+    }
+    assert rigid_add_distance_joint_center_world(mut w, 0u64, v3(0.0f32, anchor_y, 0.0f32), 1.0f32)
+    let j = 0u64
+    while j + 1u64 < n {
+        assert rigid_add_distance_joint_center(mut w, j, j + 1u64, 1.0f32)
+        j = j + 1u64
+    }
+    let (kick, _r5) = rpt_range(r, 1.0f32, 3.0f32)
+    w.bodies[n - 1u64].lin_vel = v3(kick, 0.0f32, 0.0f32)
+    return w
+}
+
+/// R23 lane B run: the seeded shallow chain under the adaptive default vs a
+/// forced-16 twin - the floor's promise generalized: the BODY lanes AND the
+/// pass-count lanes are identical at every tick (the adaptive default resolves
+/// the SAME 16-pass budget for any component at or below the floor, so the two
+/// loops are indistinguishable), and neither ever exceeds the shipped ceiling.
+/// Non-vacuity: the scene genuinely loads (the peak stretch exceeds the
+/// deadband).
+fn rpt_r23_shallow_run(seed: u64) -> bool {
+    let wa = rpt_r23_shallow_build(seed)
+    let wb = rpt_r23_shallow_build(seed)
+    wb.jpos_budget = 16u64
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let max_err = 0.0f32
+    let t = 0u64
+    while t < 200u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // THE FLOOR'S PROMISE (seeded face): body lanes identical AND the
+        // pass-count lanes identical (same resolved budget -> same loop).
+        assert rpt_bodies_same(wa, wb)
+        assert wa.last_jpos_iters == wb.last_jpos_iters
+        assert wa.last_jpos_iters <= RIGID_JOINT_POS_ITERS
+        let st = std.f32.abs(rpt_total_stretch(wa))
+        if st > max_err { max_err = st }
+        t = t + 1u64
+    }
+    // Non-vacuity: the kick + jitter genuinely loaded the joints.
+    assert max_err > RIGID_JOINT_SLOP
+    return true
+}
+
+test "rigid prop: R23 shallow cost guard holds over seeded shallow chains (floor bit-identity)" {
+    assert rpt_r23_shallow_run(93111u64)
+    assert rpt_r23_shallow_run(93112u64)
+    assert rpt_r23_shallow_run(93113u64)
+    assert rpt_r23_shallow_run(93114u64)
+    assert rpt_r23_shallow_run(93115u64)
+    assert rpt_r23_shallow_run(93116u64)
+    assert rpt_r23_shallow_run(93117u64)
+    assert rpt_r23_shallow_run(93118u64)
+    assert rpt_r23_shallow_run(93119u64)
+}
