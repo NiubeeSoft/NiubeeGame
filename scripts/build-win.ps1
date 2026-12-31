@@ -45,7 +45,7 @@ if (-not (Test-Path "packages\niubee.host\vendor-win\lib\wgpu_native.dll")) {
 # --- Blood compiler ---------------------------------------------------------
 if (-not (Get-Command blood -ErrorAction SilentlyContinue)) {
     Write-Host "blood not on PATH; installing to a temp dir for this session ..."
-    $BloodVersion = "0.0.25"
+    $BloodVersion = "0.0.28"
     $btmp = Join-Path $env:TEMP "niubee-blood"
     if (Test-Path $btmp) { Remove-Item -Recurse -Force $btmp }
     New-Item -ItemType Directory -Force -Path $btmp | Out-Null

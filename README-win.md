@@ -7,7 +7,7 @@ wgpu-native / Direct3D12 窗口渲染。本包随 CI 产出，附预编译 `win-
 
 环境清单（与 CI build-win 完全同款）：
 
-1. **Blood 工具链 0.0.25**（ci.yml 钉住版本）：下载
+1. **Blood 工具链 0.0.28**（ci.yml 钉住版本）：下载
    `https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-windows-x86_64.zip`
    解压后把含 `blood.exe` 的目录加入 PATH；
 2. **wgpu-native v29.0.1.1（windows msvc 包）**：
