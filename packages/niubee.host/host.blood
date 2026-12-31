@@ -71,6 +71,10 @@ extern service NiubeeRender3d {
     /// Draw one indexed mesh with perspective + depth + Lambert into the scene
     /// target; clear_first=1 starts a frame's 3D pass (clears color+depth), 0
     /// preserves so multiple meshes compose. Returns 0 on success, 1 unsupported.
+    /// ROUND 100 PHASE C: the fragment stage also samples the light-POV shadow
+    /// map (Less comparison + documented 0.002 bias) and multiplies the lit
+    /// color by the shadow factor; consumers that never render a shadow map
+    /// see byte-identical output (the target is cleared all-lit at creation).
     fn nh_draw_mesh_3d(@ptr verts: [f32], nv: u64, @ptr idx: [u16], ni: u64,
                        @ptr view_proj: [f32], @ptr light: [f32], ambient: f32,
                        clear_first: i32) -> i32 = "nh_draw_mesh_3d"
@@ -92,11 +96,17 @@ extern service NiubeeDepth3d {
     /// nh3d_depth_sample_3d and fails closed there), bit2 (4) = depth
     /// copy-readback live (round 99 U2 sign-off: the texture carries CopySrc
     /// usage; the staging buffer is created lazily by nh3d_depth_readback_3d
-    /// and fails closed there). 0 = unavailable on this host/device - callers
-    /// MUST fail closed. PRECONDITION: call after host init AND atlas upload
-    /// (the depth-tested pipeline binds the atlas; pre-atlas it correctly
-    /// reports 0). First successful call creates the depth resources (init
-    /// side effect); 0 before host init.
+    /// and fails closed there), bit3 (8) = GPU shadow map live (round 100 U2
+    /// sign-off: the independent 512x512 light-POV target exists; round 100
+    /// Phase C made it CORE - core init creates it because the main mesh
+    /// pipeline samples it - so bit3 flips together with bits 0-2, and a
+    /// device rejecting the shadow resources fails core init closed for the
+    /// whole 3D lane). 0 =
+    /// unavailable on this host/device - callers MUST fail closed.
+    /// PRECONDITION: call after host init AND atlas upload (the depth-tested
+    /// pipeline binds the atlas; pre-atlas it correctly reports 0). First
+    /// successful call creates the depth resources (init side effect); 0
+    /// before host init.
     fn nh3d_depth_probe() -> i32 = "nh3d_depth_probe"
     /// Signed-off batched depth-tested mesh-list draw: `nmesh` (1..=8) meshes
     /// as sub-ranges of the concatenated vertex/index streams (offsets/counts
@@ -140,6 +150,54 @@ extern service NiubeeDepth3d {
     /// Requires cap bit2; prefer the hd_depth_readback wrapper (validates the
     /// bit first). Single-threaded-main assumption matches the host lane.
     fn nh3d_depth_readback_3d(@ptr mut out: [f32], max_samples: u64) -> i32 = "nh3d_depth_readback_3d"
+    /// U2 GPU shadow map (round 100): renders the SAME mesh-list streams
+    /// (identical descriptor + 0-based-relative index contract as
+    /// nh3d_draw_mesh_list_3d) from the documented light POV - directional
+    /// light L = normalize(0.25, 0.25, 1.0) toward the light, eye at L*24
+    /// looking at the origin, ortho half-extent 8 / near 8 / far 40 (all
+    /// C-fixed; callers never build the light view-proj) - into an
+    /// independent 512x512 Depth32Float target through a dedicated depth-only
+    /// pipeline. `clear_first` applies to the FIRST mesh only (clears the
+    /// shadow depth to 1.0). All descriptors validated before any draw (fail
+    /// closed). REQUIRES cap bit3 (HD_CAP_SHADOW_MAP); prefer the
+    /// hd_shadow_render wrapper (validates the bit first). Returns 0 when all
+    /// meshes rendered, 1 on first failure or unready host.
+    fn nh3d_shadow_render_3d(@ptr verts: [f32], nv: u64, @ptr idx: [u16], ni: u64,
+                             @ptr vert_off: [u64], @ptr vert_n: [u64],
+                             @ptr idx_off: [u64], @ptr idx_n: [u64], nmesh: u64,
+                             clear_first: i32) -> i32 = "nh3d_shadow_render_3d"
+    /// U2 GPU shadow map (round 100): copies the SHADOW texture into a
+    /// staging buffer and writes EXACT f32 light-space depths (NDC-z [0,1]
+    /// under the documented ortho convention; cleared background exactly 1.0)
+    /// into `out`. COPY GEOMETRY: always the FULL 512x512 texture row-major
+    /// (mip 0, origin 0); `max_samples` only limits how many samples are
+    /// exposed (`out` must hold at least that many floats). Blocks until the
+    /// copy completes (device poll), then maps/reads/unmaps. RETURN FORM:
+    /// positive = samples written (min(max_samples, 262144)); 0 =
+    /// failure/refusal - callers MUST treat 0 as closed (fail closed).
+    /// Requires cap bit3; prefer the hd_shadow_readback wrapper (validates
+    /// the bit first). Single-threaded-main assumption matches the host lane.
+    fn nh3d_shadow_readback_3d(@ptr mut out: [f32], max_samples: u64) -> i32 = "nh3d_shadow_readback_3d"
+    /// U2 GPU shadow map (round 100 Phase B) debug visualization: renders one
+    /// small screen-space quad per probe at the probe's MAIN-VIEW screen
+    /// position; each fragment samples the shadow texture via
+    /// textureSampleCompare with a Comparison sampler (Less + documented
+    /// light-ward bias of 0.002 NDC-z units so surfaces comparing against
+    /// their own depth read LIT) and writes the shadow factor (1.0 = lit,
+    /// 0.0 = shadowed - binary this round) as grayscale into the scene
+    /// target. `probes` holds nprobes (1..16) * 3 floats of WORLD positions;
+    /// `view_proj` is the SAME column-major main-camera matrix the scene was
+    /// drawn with (the C side projects each probe into screen AND light
+    /// space). Probes outside the main-view clip volume or viewport are
+    /// skipped (documented). PRECONDITION: call AFTER nh3d_shadow_render_3d
+    /// whose shadow state you want to visualize, with gi_amb=1 + a black
+    /// light target (any clear_first=1 draw establishes that) for a pure
+    /// passthrough through the composite; fetch via nh_composite +
+    /// nh_copy_pixels (BGRA bytes: R=G=B=255 lit / 0 shadowed). The pass
+    /// OVERWRITES scene COLOR (shadow texture untouched). REQUIRES cap bit3;
+    /// prefer the hd_shadow_viz wrapper (validates the bit first). Returns 0
+    /// on success, 1 on failure or unready host.
+    fn nh3d_shadow_viz_3d(@ptr probes: [f32], nprobes: u64, @ptr view_proj: [f32]) -> i32 = "nh3d_shadow_viz_3d"
 }
 
 extern service NiubeePad {

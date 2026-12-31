@@ -23,6 +23,18 @@ typedef struct Nh3dHost {
 /// frame's 3D pass) and resets the light target to black; 0 preserves them so
 /// multiple meshes compose. view_proj: column-major 16 floats; light:
 /// normalized 3-float direction; ambient: Lambert floor. Returns 0 on success.
+/// ROUND 100 PHASE C (sanctioned behavior change): the fragment stage also
+/// samples the light-POV shadow map (textureSampleCompare, Less + documented
+/// 0.002 light-ward bias) and multiplies the lit color by the shadow factor
+/// (1.0 = lit, 0.0 = shadowed). The main pipeline therefore REQUIRES the
+/// shadow target - nh3d_ensure creates it on its critical path (documented
+/// coupling; same format+usage triple as the scene depth texture). BEHAVIOR
+/// NEUTRALITY: the shadow target is cleared to 1.0 at creation (all-lit), so
+/// consumers that never render a shadow map see factor 1.0 everywhere and
+/// byte-identical pre-round-100 output; only scenes that explicitly render a
+/// shadow map (nh3d_shadow_render) get modulation. NOTE: the shading light
+/// (the `light` parameter) and the shadow light (C-fixed convention below)
+/// can differ this round - unifying them is a documented follow-up.
 int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
                    const uint16_t *idx, uint64_t ni, const float *view_proj,
                    const float *light, float ambient, int clear_first);
@@ -58,7 +70,19 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
 ///              so nh3d_depth_readback can copy it into a staging buffer and
 ///              hand the caller exact f32 depths - no 8-bit quantization; the
 ///              staging buffer is created lazily by nh3d_depth_readback and
-///              fails closed THERE if a device rejects it).
+///              fails closed THERE if a device rejects it);
+///   bit3 (8) = GPU shadow map live (round 100 U2 sign-off: a SECOND,
+///              independent 512x512 Depth32Float light-POV target exists with
+///              its own depth-only pipeline; nh3d_shadow_render draws scene
+///              geometry from the documented light convention into it and
+///              nh3d_shadow_readback hands back exact f32 light-space depths.
+///              Round 100 Phase C made the target CORE: nh3d_ensure creates
+///              it on its critical path (the main mesh pipeline's fragment
+///              stage samples it), so bit3 flips together with bits 0-2 on
+///              any device accepting the lane; a device rejecting the shadow
+///              resources fails core init closed for the whole 3D lane -
+///              documented coupling, same failure class as any creation
+///              error).
 /// PRECONDITION: call AFTER host init and atlas upload - the depth-tested
 /// pipeline binds the atlas texture, so before an atlas exists this returns
 /// 0 (fail closed) exactly like a draw would refuse.
@@ -144,5 +168,112 @@ int nh3d_depth_sample(const Nh3dHost *h);
 /// REQUIRES caps bit2 (HD_CAP_DEPTH_READBACK). Single-threaded-main
 /// assumption matches the rest of the module.
 int nh3d_depth_readback(const Nh3dHost *h, float *out, uint64_t max_samples);
+
+// ---- U2 GPU shadow map (round 100) -----------------------------------------
+// The flagship consumer of the signed-off depth channel: a SECOND depth
+// target rendered from the LIGHT's point of view, plus comparison-sampling
+// visualization. Additive: the shared scene depth texture and every existing
+// entry are untouched; all round-100 resources are lazily created and fail
+// closed within their own lane.
+//
+// DOCUMENTED LIGHT-POV CONVENTION (minimal this round - no dynamic light
+// management):
+//   - A single DIRECTIONAL light with direction L = normalize(0.25, 0.25, 1.0)
+//     pointing FROM the scene TOWARD the light (the same "direction to the
+//     light" convention as the fs_mesh Lambert `light` parameter). The
+//     direction is C-fixed here (not caller-supplied) because this round has
+//     no light-management surface; the chosen tilt makes axis-aligned scenes'
+//     shadows displace by EXACT rational offsets (a plane step of dz along
+//     the light axis shifts shadows by dz*(L.x/L.z, L.y/L.z)), which is what
+//     lets scripts/host-depth-check.sh calibrate exact expected values.
+//   - Light eye at E = L * NH3D_SHADOW_EYE_DIST (24 units), looking at the
+//     world origin, world +Y as the up hint.
+//   - ORTHOGRAPHIC light volume: half-extent NH3D_SHADOW_ORTHO_HALF (8) in
+//     both light-space axes, near NH3D_SHADOW_NEAR (8), far NH3D_SHADOW_FAR
+//     (40). COVERAGE CLAIM: any scene point P with |P| <= 8 (distance from
+//     the world origin) is fully covered - its view distance is
+//     24 - dot(P, L) in [16, 32] inside [8, 40], and its light-space x/y
+//     magnitudes are bounded by |P| <= 8. Points outside the volume clip
+//     (documented limitation; scene-fit volumes are a follow-up).
+//   - The light view-proj matrix is computed C-side from these constants
+//     (look_at view * WebGPU-style ortho projection mapping eye-z in
+//     [-far, -near] to NDC-z in [0, 1], matching the depth format's stored
+//     range); callers never build it themselves.
+#define NH3D_SHADOW_RES 512u          // shadow map resolution (square, independent of the scene target)
+#define NH3D_SHADOW_EYE_DIST 24.0f    // light eye distance along L from the origin
+#define NH3D_SHADOW_ORTHO_HALF 8.0f   // ortho half-extent (light-space x/y)
+#define NH3D_SHADOW_NEAR 8.0f         // ortho near (view distance)
+#define NH3D_SHADOW_FAR 40.0f         // ortho far (view distance)
+#define NH3D_MAX_SHADOW_PROBES 16     // max probes per nh3d_shadow_viz call
+
+/// U2 GPU shadow map (round 100): renders up to NH3D_MAX_LIST_MESHES meshes
+/// - the SAME vertex/index streams and descriptor contract as
+/// nh3d_draw_mesh_list (including the 0-based-relative index contract) - from
+/// the documented light POV into the independent 512x512 shadow depth target,
+/// through a dedicated depth-only pipeline (Depth32Float, Less compare,
+/// stencil disabled, Back cull / CCW front face matching the main pass so
+/// shadow casters keep their facing convention). The light view-proj matrix
+/// is computed C-side from the convention above (callers do NOT supply it).
+/// VERTEX/INDEX BUFFER REUSE (documented): the per-mesh sub-range copies land
+/// in the SAME core buffers as the main pipeline; queue-ordered submits make
+/// the reuse safe for any interleave of main draws and shadow renders.
+/// `clear_first` applies to the FIRST mesh only (clears the shadow depth to
+/// 1.0; there is no color attachment - the pass is depth-only). Every
+/// descriptor is validated BEFORE any draw (fail closed: a bad range leaves
+/// the shadow map untouched). REQUIRES caps bit3 (HD_CAP_SHADOW_MAP).
+/// Returns 0 when all meshes rendered, 1 on the first failure (remaining
+/// meshes skipped) or unready host.
+int nh3d_shadow_render(const Nh3dHost *h, const float *verts, uint64_t nv,
+                       const uint16_t *idx, uint64_t ni,
+                       const uint64_t *vert_off, const uint64_t *vert_n,
+                       const uint64_t *idx_off, const uint64_t *idx_n,
+                       uint64_t nmesh, int clear_first);
+
+/// U2 GPU shadow map (round 100): copies the SHADOW depth texture into a
+/// lazily created MAP_READ staging buffer and hands the caller EXACT f32
+/// light-space depths (NDC-z in [0,1] under the documented ortho convention;
+/// cleared background reads exactly 1.0). Mirrors nh3d_depth_readback's
+/// contract exactly - full-texture copy geometry, 256-aligned bytesPerRow,
+/// submit-then-map-then-poll fence ordering (both abort-trap classes avoided),
+/// COUNT-form return (positive = samples written min(max_samples,
+/// NH3D_SHADOW_RES*NH3D_SHADOW_RES); 0 = failure/refusal, callers MUST treat
+/// 0 as closed), INT32_MAX guard - but sized from the SHADOW texture's own
+/// dimensions, never the host's. REQUIRES caps bit3. Single-threaded-main
+/// assumption matches the rest of the module.
+int nh3d_shadow_readback(const Nh3dHost *h, float *out, uint64_t max_samples);
+
+/// U2 GPU shadow map (round 100) debug visualization: renders one small
+/// screen-space quad per probe at the probe's MAIN-VIEW screen position; each
+/// fragment samples the shadow texture via textureSampleCompare with a
+/// Comparison sampler (Less) and writes the shadow factor (1.0 = lit, 0.0 =
+/// shadowed - binary this round; PCF weights are a follow-up consumer) as
+/// grayscale into the scene target. PROBE INPUT: `probes` holds nprobes * 3
+/// floats of WORLD positions (1..NH3D_MAX_SHADOW_PROBES); `view_proj` is the
+/// SAME column-major main-camera matrix the scene was drawn with - the C side
+/// projects each probe into screen space (quad placement) AND into light
+/// space via the documented convention (uv + comparison reference), so
+/// callers never build light-space data themselves.
+/// COMPARISON REFERENCE BIAS (documented calibration): the shader compares
+/// `rz - 0.002` (a light-ward constant bias in NDC-z units) with Less. The
+/// bias exceeds this lane's half-texel depth-gradient bound (~0.00023 for the
+/// verified scenes) so a surface comparing against its OWN recorded depth
+/// reads LIT (no self-shadow acne), while staying orders below the verified
+/// scenes' occluder-receiver depth separation (~0.13), so real shadows stay
+/// shadowed. Probes whose main-view projection falls outside the clip volume
+/// or the viewport are SKIPPED (documented; the pass still succeeds and clears
+/// the scene target); uv values outside the shadow map clamp-sample its edge
+/// (ClampToEdge addressing).
+/// PRECONDITIONS (mirrors nh3d_depth_sample): call AFTER nh3d_shadow_render
+/// whose shadow state you want to visualize (the entry does not enforce
+/// ordering - caller discipline); pair with gi_amb=1 + a black light target
+/// (any clear_first=1 draw establishes that) for a pure passthrough through
+/// the composite; fetch via nh_composite + nh_copy_pixels (BGRA bytes:
+/// R=G=B=round(factor*255) - exactly 255 lit / 0 shadowed for the binary
+/// factor). The pass OVERWRITES scene COLOR (shadow texture untouched).
+/// REQUIRES caps bit3. The comparison sampler/pipeline/quad buffer are created
+/// lazily on the first call - the existing init path gains no new failure
+/// modes. Returns 0 on success, 1 on failure or unready host (fail closed).
+int nh3d_shadow_viz(const Nh3dHost *h, const float *probes, uint64_t nprobes,
+                    const float *view_proj);
 
 #endif /* NIUBEE_RENDER3D_COMMON_H */

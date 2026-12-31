@@ -31,9 +31,11 @@ namespace niubee.host
 // RenderAttachment, consumed by hd_depth_sample); bit2 (HD_CAP_DEPTH_READBACK)
 // = depth copy-readback live (round 99 U2 sign-off: the texture carries
 // CopySrc usage alongside RenderAttachment|TextureBinding, consumed by
-// hd_depth_readback). NOTE: the READBACK entry uses a COUNT-form rc (see
-// hd_depth_readback), not the 0/1 form above - do not route its result
-// through hd_rc_ok.
+// hd_depth_readback); bit3 (HD_CAP_SHADOW_MAP) = GPU shadow map live (round
+// 100 U2 sign-off: the independent 512x512 light-POV target exists, consumed
+// by hd_shadow_render / hd_shadow_readback). NOTE: the READBACK entries use a
+// COUNT-form rc (see hd_depth_readback / hd_shadow_readback), not the 0/1 form
+// above - do not route their results through hd_rc_ok.
 //
 // THREADING: single-threaded-main assumption, matching the rest of the host
 // lane (the C core keeps module-internal static state; one renderer per
@@ -55,6 +57,20 @@ pub const HD_CAP_DEPTH_SAMPLED: i32 = 2
 /// staging buffer is created lazily C-side and fails closed there if a
 /// device rejects it.
 pub const HD_CAP_DEPTH_READBACK: i32 = 4
+/// Capability bit: GPU shadow map live (round 100 U2 sign-off): the
+/// independent 512x512 Depth32Float light-POV target (documented light
+/// convention in render3d_common.h: directional light L = normalize(0.25,
+/// 0.25, 1.0) toward the light, eye at L*24 looking at the origin, ortho
+/// half-extent 8 / near 8 / far 40, all C-fixed) exists with its own
+/// depth-only pipeline; hd_shadow_render draws scene geometry from the light
+/// POV into it and hd_shadow_readback hands back exact f32 light-space
+/// depths. Round 100 Phase C made the target CORE: core init creates it
+/// (the main mesh pipeline's fragment stage samples it - consumers that never
+/// render a shadow map see byte-identical output because the target is
+/// cleared all-lit at creation), so this bit flips together with bits 0-2 on
+/// any device accepting the lane; a device rejecting the shadow resources
+/// fails core init closed for the whole 3D lane (documented coupling).
+pub const HD_CAP_SHADOW_MAP: i32 = 8
 
 /// Documented rc form: success.
 pub const HD_RC_OK: i32 = 0
@@ -181,4 +197,88 @@ pub fn hd_depth_readback(mut out: Vec<f32>, max_samples: u64) -> i32 needs { niu
     if !hd_depth_readback_available() { return 0 }
     if max_samples == 0u64 || out.len() < max_samples { return 0 }
     NiubeeDepth3d.nh3d_depth_readback_3d(mut out.view_of_mut(), max_samples)
+}
+
+/// Shadow-map resolution (square; mirrors NH3D_SHADOW_RES in
+/// render3d_common.h). The shadow readback always copies this FULL texture.
+pub const HD_SHADOW_RES: u64 = 512u64
+
+/// Live signed-off shadow-map probe (round 100): true when the host reports
+/// the shadow-map capability bit. Fail closed - 0 (unavailable host/device,
+/// pre-init) and bits 0-2-only results are both false. Same PRECONDITION as
+/// hd_depth_available (after init + atlas upload). Round 100 Phase C made
+/// the target CORE: it flips together with bits 0-2 on any device accepting
+/// the lane (a rejecting device fails core init closed for the whole 3D
+/// lane - documented coupling).
+pub fn hd_shadow_available() -> bool needs { niubee.host.NiubeeDepth3d } {
+    let caps = NiubeeDepth3d.nh3d_depth_probe()
+    (caps & HD_CAP_SHADOW_MAP) != 0
+}
+
+/// Live signed-off light-POV shadow render (round 100): refuses closed
+/// BEFORE crossing FFI unless the shadow-map capability bit is set, validates
+/// descriptors locally with the SAME hd_list_valid contract as
+/// hd_draw_mesh_list (fail closed before FFI), submits through the service,
+/// and maps the rc to bool. The light view-proj is computed C-side from the
+/// documented convention (render3d_common.h) - callers never build it.
+/// `clear_first` applies to the FIRST mesh only (clears the shadow depth to
+/// 1.0). PRECONDITION: pass the SAME vertex/index streams as the main draw
+/// whose shadows you want (the 0-based-relative index contract applies).
+/// Returns true only for the documented success rc.
+pub fn hd_shadow_render(verts: [f32], nv: u64, idx: [u16], ni: u64,
+                        vert_off: [u64], vert_n: [u64], idx_off: [u64], idx_n: [u64],
+                        nmesh: u64, clear_first: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if !hd_list_valid(nv, ni, nmesh, vert_off, vert_n, idx_off, idx_n) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_render_3d(verts, nv, idx, ni,
+                                                 vert_off, vert_n, idx_off, idx_n, nmesh, clear_first)
+    hd_rc_ok(rc)
+}
+
+/// Live signed-off shadow-depth readback (round 100): refuses closed BEFORE
+/// crossing FFI unless the shadow-map capability bit is set, submits through
+/// the service, and returns the C entry's COUNT-form rc UNCHANGED: positive =
+/// number of exact f32 light-space depth samples written (min(max_samples,
+/// HD_SHADOW_RES*HD_SHADOW_RES), row-major over the full 512x512 texture,
+/// NDC-z [0,1] under the documented ortho convention, cleared background
+/// exactly 1.0); 0 = refusal/failure - callers MUST treat 0 as closed. Do NOT
+/// route the result through hd_rc_ok (this entry's 0 means failure, not
+/// success). COPY GEOMETRY (mirrors nh3d_shadow_readback): always the FULL
+/// shadow texture; max_samples only truncates what is exposed - `out` must
+/// hold at least max_samples floats. PRECONDITION: call AFTER
+/// hd_shadow_render whose depths you want to read. Blocks until the copy
+/// completes (C-side device poll).
+pub fn hd_shadow_readback(mut out: Vec<f32>, max_samples: u64) -> i32 needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return 0 }
+    if max_samples == 0u64 || out.len() < max_samples { return 0 }
+    NiubeeDepth3d.nh3d_shadow_readback_3d(mut out.view_of_mut(), max_samples)
+}
+
+/// Maximum probes per hd_shadow_viz call; mirrors NH3D_MAX_SHADOW_PROBES in
+/// render3d_common.h. Probe counts beyond this are refused closed.
+pub const HD_MAX_SHADOW_PROBES: u64 = 16u64
+
+/// Live signed-off shadow-visualization pass (round 100 Phase B): refuses
+/// closed BEFORE crossing FFI unless the shadow-map capability bit is set and
+/// the probe count is within 1..=HD_MAX_SHADOW_PROBES with the arrays holding
+/// enough entries (fail closed before FFI), submits through the service, and
+/// maps the rc to bool. Renders one screen-space quad per WORLD-space probe
+/// at the probe's main-view screen position; each fragment samples the shadow
+/// texture via textureSampleCompare (Less + documented light-ward bias) and
+/// writes the shadow factor (1.0 = lit, 0.0 = shadowed - binary this round)
+/// as grayscale into the scene target. `view_proj` is the SAME column-major
+/// main-camera matrix the scene was drawn with. PRECONDITION (mirrors
+/// hd_depth_sample): call AFTER hd_shadow_render whose shadow state you want
+/// to visualize, with gi_amb=1 + a black light target (any clear_first=1 draw
+/// establishes that) for a pure passthrough through the composite; fetch via
+/// nh_composite + nh_copy_pixels (BGRA bytes: R=G=B=255 lit / 0 shadowed).
+/// The pass OVERWRITES scene COLOR (shadow texture untouched). Probes outside
+/// the main-view clip volume or viewport are skipped C-side (documented).
+/// Returns true only for the documented success rc.
+pub fn hd_shadow_viz(probes: [f32], nprobes: u64, view_proj: [f32]) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if nprobes == 0u64 || nprobes > HD_MAX_SHADOW_PROBES { return false }
+    if probes.len() < nprobes * 3u64 || view_proj.len() < 16u64 { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_viz_3d(probes, nprobes, view_proj)
+    hd_rc_ok(rc)
 }

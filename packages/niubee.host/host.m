@@ -1364,6 +1364,76 @@ int nh3d_depth_readback_3d(float *out, uint64_t max_samples) {
     return nh3d_depth_readback(&h, out, max_samples);
 }
 
+// ---- U2 GPU shadow map (round 100): Blood-facing wrappers ------------------
+// Same g_ctx fill shape as the R96-R99 wrappers; the sign-off contract lives
+// in render3d_common.h. ADDITIVE ONLY - no existing symbol changes.
+
+/// Round 100 shadow-map capability rides on nh3d_depth_probe's bit3 (the
+/// probe lazily creates the light-POV target best-effort); there is no
+/// separate probe entry. Renders the SAME mesh-list streams from the
+/// documented light POV into the independent 512x512 shadow depth target
+/// (see render3d_common.h nh3d_shadow_render). Returns 0 when all meshes
+/// rendered, 1 on first failure or unready host.
+int nh3d_shadow_render_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                          const uint64_t *vert_off, const uint64_t *vert_n,
+                          const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
+                          int clear_first) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_render(&h, verts, nv, idx, ni, vert_off, vert_n,
+                              idx_off, idx_n, nmesh, clear_first);
+}
+
+/// Round 100: exact f32 light-space depth readback of the SHADOW texture (see
+/// render3d_common.h nh3d_shadow_readback). Returns the number of samples
+/// written (>0) on success, 0 on failure/refusal (fail closed). Same g_ctx
+/// fill shape as the R96-R99 wrappers.
+int nh3d_shadow_readback_3d(float *out, uint64_t max_samples) {
+    if (!g_ctx.ready) return 0;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_readback(&h, out, max_samples);
+}
+
+/// Round 100 Phase B: comparison-sampling shadow visualization pass (see
+/// render3d_common.h nh3d_shadow_viz). Renders one screen-space quad per
+/// world-space probe at the probe's main-view screen position; each fragment
+/// samples the shadow texture via textureSampleCompare (Less + documented
+/// light-ward bias) and writes the shadow factor as grayscale into the scene
+/// target. Returns 0 on success, 1 on failure or unready host. Same g_ctx
+/// fill shape as the R96-R99 wrappers.
+int nh3d_shadow_viz_3d(const float *probes, uint64_t nprobes, const float *view_proj) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_viz(&h, probes, nprobes, view_proj);
+}
+
 /// Present the most recently composited pool frame into the window surface.
 /// Blocks only until a drawable is available (compositor pace); returns 1 when
 /// nothing can be presented (occluded window etc.) - callers ignore the rc.

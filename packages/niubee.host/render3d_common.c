@@ -5,6 +5,7 @@
 #include <webgpu/wgpu.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>   // sqrtf - round-100 light-convention normalization
 
 // Local string-view helper (same shape as the hosts' internal sv()).
 static WGPUStringView sv3(const char *s) {
@@ -14,31 +15,58 @@ static WGPUStringView sv3(const char *s) {
     return v;
 }
 
+// Forward declarations: the round-100 light-convention builder and the shadow
+// resource core (both defined in the round-100 section below); nh3d_draw_mesh
+// needs the former for the Phase-C uniform, nh3d_ensure needs the latter for
+// the Phase-C coupling (the core never re-enters nh3d_ensure - no recursion).
+static void nh3d_shadow_viewproj(float *out);
+static int nh3d_shadow_ensure_core(const Nh3dHost *h);
+
 // ---- Shared 3D mesh core: perspective + depth buffer + Lambert ----
 // Host-independent wgpu C API shared by every native host (mac .m, win .c);
 // see render3d_common.h for the interface. Draws indexed meshes into the
 // host-provided scene target so each host's composite/present flow shows 3D
 // scenes unchanged. The color-target format is BGRA8Unorm on all current
 // hosts (their nh_gi_ensure creates the scene/light targets that way).
+// ROUND 100 PHASE C (sanctioned behavior change): the fragment stage now
+// samples the light-POV shadow map (binding 3/4) via textureSampleCompare
+// (Less + documented 0.002 light-ward bias - a surface comparing against its
+// OWN recorded depth reads LIT) and multiplies the lit color by the shadow
+// factor (1.0 = lit, 0.0 = shadowed; binary this round). The main pipeline
+// therefore REQUIRES the shadow target (nh3d_ensure creates it on its critical
+// path - documented coupling). BEHAVIOR NEUTRALITY for existing consumers:
+// the shadow target is CLEARED TO 1.0 AT CREATION (all-lit), so a consumer
+// that draws meshes WITHOUT rendering a shadow map first sees factor 1.0
+// everywhere (ref <= 0.998 < stored 1.0 under Less) and byte-identical output
+// to pre-round-100; only scenes that explicitly render a shadow map (or rely
+// on the creation-time clear being overwritten) get modulation. Pre-verified
+// on macOS arm64 / wgpu-native v29 before shipping (standalone probe: module
+// + 5-binding pipeline + bind group + lit-path draw all validate on real
+// Metal; the house abort trap makes pre-verification mandatory).
 static const char kMesh3dWgsl[] =
     "struct VsIn { @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) uv: vec2f };\n"
-    "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f };\n"
-    "struct VP { m: mat4x4f, light: vec3f, ambient: f32 };\n"
+    "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f };\n"
+    "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var samp: sampler;\n"
+    "@group(0) @binding(3) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(4) var csamp: sampler_comparison;\n"
     "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
     "    var o: VsOut;\n"
     "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
     "    o.nrm = i.nrm;\n"
     "    o.uv = i.uv;\n"
+    "    o.lsp = vp.lvp * vec4f(i.pos, 1.0);\n"
     "    return o;\n"
     "}\n"
     "@fragment fn fs_mesh(i: VsOut) -> @location(0) vec4f {\n"
     "    let albedo = textureSample(tex, samp, i.uv);\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
-    "    let c = albedo.rgb * (vp.ambient + (1.0 - vp.ambient) * lam);\n"
+    "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - 0.002);\n"
+    "    let c = albedo.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
     "    return vec4f(c, 1.0);\n"
     "}\n";
 
@@ -83,6 +111,42 @@ static WGPURenderPipeline g_3d_dspipe = NULL;
 static WGPUBindGroup g_3d_dsbg = NULL;
 static WGPUSampler g_3d_dsamp = NULL;
 static WGPUBuffer g_3d_dsvb = NULL;
+
+// ---- U2 GPU shadow map (round 100) module state ----------------------------
+// Created by nh3d_shadow_ensure_core on the first caps probe / shadow render /
+// main-pipeline init. ROUND 100 PHASE C COUPLING: nh3d_ensure calls the core
+// on its critical path (the main mesh pipeline's fragment stage samples the
+// shadow target), so a device rejecting these resources fails core init
+// closed for the whole 3D lane - the same failure class as any other creation
+// error; the shadow texture carries the SAME format+usage triple as the scene
+// depth texture, so devices accepting the pre-round-100 lane accept this one.
+// g_3d_sh_failed remembers a creation failure so repeated probes never
+// retry-spam wgpuDeviceCreate* calls.
+static int g_3d_sh_ready = 0;
+static int g_3d_sh_failed = 0;
+static WGPUTexture g_3d_shtex = NULL;      // 512x512 Depth32Float light-POV target
+static WGPUTextureView g_3d_shview = NULL;
+static WGPURenderPipeline g_3d_shpipe = NULL; // depth-only (fragment-less) pipeline
+static WGPUBuffer g_3d_shub = NULL;        // 64B uniform: mat4x4f light view-proj
+static WGPUBindGroup g_3d_shbg = NULL;
+
+// Shadow-readback staging (round 100): mirrors the R99 readback state shape,
+// sized from the SHADOW texture's own dimensions (never the host's).
+static int g_3d_shr_ready = 0;
+static WGPUBuffer g_3d_shrb = NULL;   // MAP_READ|COPY_DST staging buffer
+static uint32_t g_3d_shr_bpr = 0;     // bytesPerRow used at creation time
+static uint64_t g_3d_shr_size = 0;    // staging buffer size in bytes
+
+// Shadow-viz state (round 100 Phase B): comparison sampler + full-screen-
+// quad-style probe pass mirroring nh3d_dsample_ensure's lazy pattern. The
+// quad buffer is max-sized once (NH3D_MAX_SHADOW_PROBES probes * 6 verts *
+// 5 floats) and rewritten per call via queue-ordered writes - safe under the
+// module's single-threaded-main assumption.
+static int g_3d_sv_ready = 0;
+static WGPURenderPipeline g_3d_svpipe = NULL;
+static WGPUBindGroup g_3d_svbg = NULL;
+static WGPUSampler g_3d_svsamp = NULL;  // comparison sampler (Less)
+static WGPUBuffer g_3d_svqb = NULL;
 
 // Full-screen quad for the depth-sampling pass: clip-space corner + texel-
 // center uv pairs, stride 16. The uv.y flip is baked in (framebuffer row 0 /
@@ -147,19 +211,28 @@ static int nh3d_ensure(const Nh3dHost *h) {
     bd.size = MESH3D_MAX_IDX * 2;
     bd.usage = WGPUBufferUsage_Index | WGPUBufferUsage_CopyDst;
     g_3d_ibuf = wgpuDeviceCreateBuffer(h->device, &bd);
-    bd.size = 96;
+    // Round 100 Phase C uniform layout: {mat4x4f m @0, mat4x4f lvp @64,
+    // vec3f light @128, f32 ambient @140} = 144 bytes (WGSL aligns vec3f to
+    // 16, so light occupies 128..139 padded and ambient sits at 140).
+    bd.size = 144;
     bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g_3d_ubuf = wgpuDeviceCreateBuffer(h->device, &bd);
     if (g_3d_vbuf == NULL || g_3d_ibuf == NULL || g_3d_ubuf == NULL) return 0;
-    WGPUBindGroupLayoutEntry be[3];
+    // Round 100 Phase C: five entries - the two new ones bind the light-POV
+    // shadow texture + its Less comparison sampler consumed by fs_mesh.
+    WGPUBindGroupLayoutEntry be[5];
     be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
         .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
     be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
         .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
     be[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
         .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[3] = (WGPUBindGroupLayoutEntry){ .binding = 3, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[4] = (WGPUBindGroupLayoutEntry){ .binding = 4, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
-    bld.entries = be; bld.entryCount = 3;
+    bld.entries = be; bld.entryCount = 5;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
@@ -212,12 +285,23 @@ static int nh3d_ensure(const Nh3dHost *h) {
     rpd.depthStencil = &dss;
     g_3d_pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
     if (g_3d_pipe == NULL) return 0;
-    WGPUBindGroupEntry ge[3];
-    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 96 };
+    // Round 100 Phase C DOCUMENTED COUPLING: the main pipeline's fragment
+    // stage samples the light-POV shadow target, so core init now REQUIRES
+    // the shadow resources - a device rejecting them fails the whole 3D lane
+    // closed here (the same failure class as any other creation error). The
+    // shadow texture carries the SAME format+usage triple as the scene depth
+    // texture above, so a device accepting the pre-round-100 lane accepts
+    // this one (verified on macOS arm64 / wgpu-native v29). nh3d_shadow_
+    // ensure_core never re-enters nh3d_ensure, so there is no recursion.
+    if (!nh3d_shadow_ensure_core(h)) return 0;
+    WGPUBindGroupEntry ge[5];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
     ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = g_3d_shview };
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
-    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 3;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 5;
     g_3d_bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
     if (g_3d_bg == NULL) return 0;
     g_3d_ready = 1;
@@ -315,14 +399,21 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
     if (!nh3d_ensure(h)) return 1;
     wgpuQueueWriteBuffer(h->queue, g_3d_vbuf, 0, verts, (size_t)(nv * 32));
     wgpuQueueWriteBuffer(h->queue, g_3d_ibuf, 0, idx, (size_t)(ni * 2));
-    float ub[24];
+    // Round 100 Phase C uniform layout: {mat4x4f m @0, mat4x4f lvp @64,
+    // vec3f light @128, f32 ambient @140} = 144 bytes. WGSL aligns vec3f to
+    // 16, so light occupies bytes 128..139 (padded) and ambient sits at byte
+    // 140 = ub[35] - writing ambient anywhere else makes the shader read the
+    // padding (the round-96 lesson, still applies inside the new layout).
+    // The light view-proj comes from the documented convention (same builder
+    // the shadow pass uploads - one source of truth for both lanes).
+    float ub[36];
     memcpy(ub, view_proj, 64u);
-    ub[16] = light[0]; ub[17] = light[1]; ub[18] = light[2]; ub[19] = 0.0f;
-    // WGSL packs vec3f at 12 bytes (component alignment), so light sits at
-    // bytes 64..75 and ambient belongs at byte 76 = ub[19]. Writing it at
-    // ub[20] (byte 80) made the shader read our zero padding => ambient 0.
-    ub[19] = ambient; ub[20] = 0.0f; ub[21] = 0.0f; ub[22] = 0.0f; ub[23] = 0.0f;
-    wgpuQueueWriteBuffer(h->queue, g_3d_ubuf, 0, ub, 96u);
+    float lvp[16];
+    nh3d_shadow_viewproj(lvp);
+    memcpy(ub + 16, lvp, 64u);
+    ub[32] = light[0]; ub[33] = light[1]; ub[34] = light[2];
+    ub[35] = ambient;
+    wgpuQueueWriteBuffer(h->queue, g_3d_ubuf, 0, ub, 144u);
     if (clear_first) {
         // fs_comp computes scene*(gi_amb+light_intensity) + light_rgb, so a
         // 3D-only flow must start from a BLACK light target (stale content
@@ -482,6 +573,564 @@ int nh3d_depth_readback(const Nh3dHost *h, float *out, uint64_t max_samples) {
     return (int)n;
 }
 
+// ---- U2 GPU shadow map (round 100): light convention + entries -------------
+// See render3d_common.h for the documented light-POV convention and the
+// sign-off contracts. Additive: a SECOND independent depth target plus its own
+// depth-only pipeline; the shared scene depth texture and every existing entry
+// are untouched. Single-threaded-main assumption matches the rest of the
+// module. The WGSL below was pre-verified on macOS arm64 / wgpu-native v29
+// BEFORE shipping (the house abort trap: wgpu-native panics the process on
+// WGSL parse errors - a standalone probe confirmed this vertex-only source,
+// the fragment-less pipeline, the colorAttachmentCount=0 depth-only pass, and
+// the compare=Less comparison sampler all validate on real Metal).
+
+// Documented light direction (render3d_common.h): L = normalize(0.25, 0.25,
+// 1.0) pointing FROM the scene TOWARD the light. Normalized at build time so
+// the raw rational form stays visible in the source.
+static const float kShadowLightRaw[3] = { 0.25f, 0.25f, 1.0f };
+
+// Minimal vec3/mat4 helpers for the light-convention builder (column-major
+// mat4 matching the module's existing uniform layout; vec3 math mirroring
+// runtime/math3d.blood's conventions).
+static void nh3d_v3norm(const float *v, float *out) {
+    float n = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if (n == 0.0f) { out[0] = 0.0f; out[1] = 0.0f; out[2] = 0.0f; return; }
+    out[0] = v[0] / n; out[1] = v[1] / n; out[2] = v[2] / n;
+}
+
+static float nh3d_v3dot(const float *a, const float *b) {
+    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+
+static void nh3d_v3cross(const float *a, const float *b, float *out) {
+    out[0] = a[1] * b[2] - a[2] * b[1];
+    out[1] = a[2] * b[0] - a[0] * b[2];
+    out[2] = a[0] * b[1] - a[1] * b[0];
+}
+
+/// Column-major 4x4 multiply: out = a * b (b applied first, then a).
+static void nh3d_m4mul(const float *a, const float *b, float *out) {
+    for (int c = 0; c < 4; c++) {
+        for (int r = 0; r < 4; r++) {
+            float s = 0.0f;
+            for (int k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k];
+            out[c * 4 + r] = s;
+        }
+    }
+}
+
+/// Builds the documented light view-proj into out[16] (column-major):
+/// look_at(eye = L*D, origin, +Y up) * WebGPU-style ortho projection. The
+/// ortho maps eye-z in [-far, -near] to NDC-z in [0, 1] (m[10] = -1/(far-near),
+/// m[14] = -near/(far-near)), matching the Depth32Float stored range - NOT the
+/// GL-style [-1,1] mapping of runtime/math3d.blood mat4_ortho (that would put
+/// half the covered volume at negative NDC-z, which the depth buffer clips).
+static void nh3d_shadow_viewproj(float *out) {
+    float L[3], f[3], s[3], u[3], eye[3], V[16], P[16];
+    nh3d_v3norm(kShadowLightRaw, L);
+    eye[0] = L[0] * NH3D_SHADOW_EYE_DIST;
+    eye[1] = L[1] * NH3D_SHADOW_EYE_DIST;
+    eye[2] = L[2] * NH3D_SHADOW_EYE_DIST;
+    // View basis mirroring runtime/math3d.blood mat4_look_at: f points from
+    // eye toward the target (origin), so f = -L; s = normalize(cross(f, up));
+    // u = cross(s, f) (unit by construction: s and f are orthonormal).
+    f[0] = -L[0]; f[1] = -L[1]; f[2] = -L[2];
+    float up[3] = { 0.0f, 1.0f, 0.0f };
+    nh3d_v3cross(f, up, s);
+    nh3d_v3norm(s, s);
+    nh3d_v3cross(s, f, u);
+    V[0] = s[0]; V[1] = u[0]; V[2] = -f[0]; V[3] = 0.0f;
+    V[4] = s[1]; V[5] = u[1]; V[6] = -f[1]; V[7] = 0.0f;
+    V[8] = s[2]; V[9] = u[2]; V[10] = -f[2]; V[11] = 0.0f;
+    V[12] = -nh3d_v3dot(s, eye); V[13] = -nh3d_v3dot(u, eye); V[14] = nh3d_v3dot(f, eye); V[15] = 1.0f;
+    // Ortho projection (WebGPU-style z): symmetric about the light axis.
+    memset(P, 0, 16 * sizeof(float));
+    P[0] = 1.0f / NH3D_SHADOW_ORTHO_HALF;             // 2/(r-l) with l=-R, r=R
+    P[5] = 1.0f / NH3D_SHADOW_ORTHO_HALF;             // 2/(t-b)
+    P[10] = -1.0f / (NH3D_SHADOW_FAR - NH3D_SHADOW_NEAR);
+    P[14] = -NH3D_SHADOW_NEAR / (NH3D_SHADOW_FAR - NH3D_SHADOW_NEAR);
+    P[15] = 1.0f;
+    nh3d_m4mul(P, V, out);
+}
+
+// Round-100 shadow-render vertex shader: transforms world positions by the
+// light view-proj. VERTEX-ONLY (no fragment stage) - the pass is depth-only.
+// Pre-verified on real Metal (see the section note above).
+static const char kShadowWgsl[] =
+    "struct VsIn { @location(0) pos: vec3f };\n"
+    "struct LVP { m: mat4x4f };\n"
+    "@group(0) @binding(0) var<uniform> lvp: LVP;\n"
+    "@vertex fn vs_shadow(i: VsIn) -> @builtin(position) vec4f {\n"
+    "    return lvp.m * vec4f(i.pos, 1.0);\n"
+    "}\n";
+
+/// Round 100: lazy one-time setup of the light-POV shadow resources (texture,
+/// view, Less comparison sampler, uniform buffer, bind group layout/pipeline/
+/// bind group). CORE variant: assumes the nh3d_ensure preconditions hold and
+/// NEVER re-enters nh3d_ensure (nh3d_ensure calls this on its critical path
+/// for the Phase-C coupling - no recursion). Idempotent; returns 0 only when
+/// a resource creation failed (g_3d_sh_failed then remembers it so repeated
+/// probes never retry-spam wgpuDeviceCreate* calls). g_3d_sh_ready is set
+/// LAST so a partial failure can never expose a half-built state.
+/// PRECONDITION: nh3d_ensure(h) succeeded (same host dimensions/conventions
+/// as the core init; one renderer per process). The shadow lane does NOT
+/// depend on the scene color target's CONTENT - only on the host being
+/// initialized.
+static int nh3d_shadow_ensure_core(const Nh3dHost *h) {
+    if (g_3d_sh_ready) return 1;
+    if (g_3d_sh_failed) return 0;
+    if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.size = (WGPUExtent3D){ .width = NH3D_SHADOW_RES, .height = NH3D_SHADOW_RES, .depthOrArrayLayers = 1 };
+    td.format = WGPUTextureFormat_Depth32Float;
+    // Same usage triple as the scene depth texture (R98/R99 sanctioned bits):
+    // RenderAttachment for the depth-only pass, TextureBinding for the
+    // round-100 Phase-B comparison sampling, CopySrc for nh3d_shadow_readback.
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc;
+    g_3d_shtex = wgpuDeviceCreateTexture(h->device, &td);
+    if (g_3d_shtex == NULL) { g_3d_sh_failed = 1; return 0; }
+    g_3d_shview = wgpuTextureCreateView(g_3d_shtex, NULL);
+    // CREATION-TIME CLEAR TO 1.0 (all-lit): a shadow map that has never been
+    // rendered reads fully LIT, so consumers that draw meshes WITHOUT
+    // rendering a shadow map first see factor 1.0 everywhere (ref <= 0.998 <
+    // stored 1.0 under Less) and byte-identical pre-round-100 output - the
+    // Phase-C modulation is behavior-neutral until a shadow map is rendered.
+    WGPUCommandEncoderDescriptor cedc = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder encc = wgpuDeviceCreateCommandEncoder(h->device, &cedc);
+    WGPURenderPassDepthStencilAttachment dsac = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    dsac.view = g_3d_shview;
+    dsac.depthLoadOp = WGPULoadOp_Clear;
+    dsac.depthStoreOp = WGPUStoreOp_Store;
+    dsac.depthClearValue = 1.0f;
+    WGPURenderPassDescriptor rpdc = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpdc.colorAttachmentCount = 0;
+    rpdc.depthStencilAttachment = &dsac;
+    WGPURenderPassEncoder rpc = wgpuCommandEncoderBeginRenderPass(encc, &rpdc);
+    wgpuRenderPassEncoderEnd(rpc);
+    WGPUCommandBufferDescriptor cbdc = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmdc = wgpuCommandEncoderFinish(encc, &cbdc);
+    wgpuQueueSubmit(h->queue, 1, &cmdc);
+    // Less comparison sampler (shared by the Phase-B viz pass AND the Phase-C
+    // main pipeline's bind group). NOTE: the vendored v29 WGPUSamplerDescriptor
+    // carries NO `comparison` bool field - the comparison-ness derives from
+    // compare != Undefined (probed on real Metal: this creates a working
+    // sampler_comparison binding).
+    WGPUSamplerDescriptor sdp = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    sdp.minFilter = WGPUFilterMode_Nearest;
+    sdp.magFilter = WGPUFilterMode_Nearest;
+    sdp.compare = WGPUCompareFunction_Less;
+    g_3d_svsamp = wgpuDeviceCreateSampler(h->device, &sdp);
+    if (g_3d_svsamp == NULL) { g_3d_sh_failed = 1; return 0; }
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = 64;   // mat4x4f only (no light/ambient fields - shadows are unlit)
+    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    g_3d_shub = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (g_3d_shub == NULL) { g_3d_sh_failed = 1; return 0; }
+    WGPUBindGroupLayoutEntry be = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    bld.entries = &be; bld.entryCount = 1;
+    WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv3(kShadowWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL) { g_3d_sh_failed = 1; return 0; }
+    // Vertex layout: position only (location 0) from the 32-byte mesh stride -
+    // the SAME vertex streams the main pipeline consumes (nrm/uv slots simply
+    // go unread by this shader).
+    WGPUVertexAttribute va = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 32; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 1; vbl.attributes = &va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_shadow");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    // Stencil explicitly disabled (same pattern as the main pipeline: the
+    // INIT defaults can conflict with depth-only formats).
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-shadow-pipeline");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = NULL;   // depth-only pipeline (fragment-less; verified on real Metal)
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    // Cull/facing match the main pass so shadow casters keep their facing
+    // convention (front faces visible from the light are the casters).
+    rpd.primitive.cullMode = WGPUCullMode_Back;
+    rpd.primitive.frontFace = WGPUFrontFace_CCW;
+    rpd.depthStencil = &dss;
+    g_3d_shpipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (g_3d_shpipe == NULL) { g_3d_sh_failed = 1; return 0; }
+    WGPUBindGroupEntry ge = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_shub, .offset = 0, .size = 64 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = blay; bgd.entries = &ge; bgd.entryCount = 1;
+    g_3d_shbg = wgpuDeviceCreateBindGroup(h->device, &bgd);
+    if (g_3d_shbg == NULL) { g_3d_sh_failed = 1; return 0; }
+    g_3d_sh_ready = 1;
+    return 1;
+}
+
+/// Round 100: external-entry wrapper around nh3d_shadow_ensure_core (the caps
+/// probe / shadow render / readback / viz paths). Ensures the core first,
+/// then builds the shadow resources; the core itself never re-enters this
+/// function (no recursion with nh3d_ensure).
+static int nh3d_shadow_ensure(const Nh3dHost *h) {
+    if (g_3d_sh_ready) return 1;
+    if (g_3d_sh_failed) return 0;
+    if (!nh3d_ensure(h)) return 0;
+    return nh3d_shadow_ensure_core(h);
+}
+
+int nh3d_shadow_render(const Nh3dHost *h, const float *verts, uint64_t nv,
+                       const uint16_t *idx, uint64_t ni,
+                       const uint64_t *vert_off, const uint64_t *vert_n,
+                       const uint64_t *idx_off, const uint64_t *idx_n,
+                       uint64_t nmesh, int clear_first) {
+    // Fail-closed descriptor validation BEFORE any GPU work (identical checks
+    // to nh3d_draw_mesh_list; subtraction guards run only after offset <=
+    // length checks, so no underflow).
+    if (h == NULL || verts == NULL || idx == NULL) return 1;
+    if (vert_off == NULL || vert_n == NULL || idx_off == NULL || idx_n == NULL) return 1;
+    if (nmesh == 0 || nmesh > NH3D_MAX_LIST_MESHES) return 1;
+    uint64_t i = 0;
+    while (i < nmesh) {
+        if (vert_n[i] == 0 || vert_n[i] > MESH3D_MAX_VERTS) return 1;
+        if (vert_off[i] > nv || vert_n[i] > nv - vert_off[i]) return 1;
+        if (idx_n[i] == 0 || idx_n[i] > MESH3D_MAX_IDX) return 1;
+        if (idx_off[i] > ni || idx_n[i] > ni - idx_off[i]) return 1;
+        i = i + 1;
+    }
+    if (!nh3d_ensure(h)) return 1;
+    if (!nh3d_shadow_ensure(h)) return 1;
+    // Light view-proj from the documented convention (callers never supply
+    // it). Written once per call; identical for every mesh.
+    float vp[16];
+    nh3d_shadow_viewproj(vp);
+    wgpuQueueWriteBuffer(h->queue, g_3d_shub, 0, vp, 64u);
+    // One submit per mesh through the depth-only pass (queue-ordered, same
+    // shape as nh3d_draw_mesh_list). The per-mesh sub-range copies land in
+    // the SHARED core vertex/index buffers - safe under queue ordering for
+    // any interleave with main-pipeline draws (documented in the header).
+    i = 0;
+    while (i < nmesh) {
+        wgpuQueueWriteBuffer(h->queue, g_3d_vbuf, 0, verts + vert_off[i] * 8, (size_t)(vert_n[i] * 32));
+        wgpuQueueWriteBuffer(h->queue, g_3d_ibuf, 0, idx + idx_off[i], (size_t)(idx_n[i] * 2));
+        WGPULoadOp dlop = (i == 0 && clear_first) ? WGPULoadOp_Clear : WGPULoadOp_Load;
+        WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+        WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        dsa.view = g_3d_shview;
+        dsa.depthLoadOp = dlop;
+        dsa.depthStoreOp = WGPUStoreOp_Store;
+        dsa.depthClearValue = 1.0f;
+        WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd.colorAttachmentCount = 0;      // depth-only pass (verified on real Metal)
+        rpd.colorAttachments = NULL;
+        rpd.depthStencilAttachment = &dsa;
+        WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+        wgpuRenderPassEncoderSetPipeline(rp, g_3d_shpipe);
+        wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_shbg, 0, NULL);
+        wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_ibuf, WGPUIndexFormat_Uint16, 0, (size_t)(idx_n[i] * 2));
+        wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_vbuf, 0, (size_t)(vert_n[i] * 32));
+        wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)idx_n[i], 1, 0, 0, 0);
+        wgpuRenderPassEncoderEnd(rp);
+        WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+        wgpuQueueSubmit(h->queue, 1, &cmd);
+        i = i + 1;
+    }
+    return 0;
+}
+
+/// Round 100: lazy one-time setup of the shadow-readback staging buffer
+/// (MAP_READ|COPY_DST, sized from the SHADOW texture's dimensions with
+/// bytesPerRow rounded up to NH3D_COPY_BYTES_PER_ROW_ALIGN). Mirrors
+/// nh3d_dreadback_ensure exactly; idempotent; g_3d_shr_ready set LAST.
+static int nh3d_shr_ensure(const Nh3dHost *h) {
+    if (g_3d_shr_ready) return 1;
+    if (!nh3d_ensure(h)) return 0;
+    if (g_3d_shtex == NULL) return 0;
+    uint32_t bpr = ((NH3D_SHADOW_RES * 4u + NH3D_COPY_BYTES_PER_ROW_ALIGN - 1u) / NH3D_COPY_BYTES_PER_ROW_ALIGN) * NH3D_COPY_BYTES_PER_ROW_ALIGN;
+    uint64_t size = (uint64_t)bpr * (uint64_t)NH3D_SHADOW_RES;
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = size;
+    bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    g_3d_shrb = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (g_3d_shrb == NULL) return 0;
+    g_3d_shr_bpr = bpr;
+    g_3d_shr_size = size;
+    g_3d_shr_ready = 1;
+    return 1;
+}
+
+int nh3d_shadow_readback(const Nh3dHost *h, float *out, uint64_t max_samples) {
+    // Fail-closed refusals BEFORE any GPU work (same forms as
+    // nh3d_depth_readback; return form: 0 = failure/refusal, positive =
+    // samples written).
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 0;
+    if (out == NULL || max_samples == 0) return 0;
+    uint64_t total = (uint64_t)NH3D_SHADOW_RES * (uint64_t)NH3D_SHADOW_RES;
+    if (total > 0x7FFFFFFFu) return 0;
+    if (!nh3d_shadow_ensure(h)) return 0;
+    if (!nh3d_shr_ensure(h)) return 0;
+    uint64_t n = max_samples < total ? max_samples : total;
+    // COPY GEOMETRY: always the FULL shadow texture (mip 0, origin 0, default
+    // aspect, full extent), row-major into the staging buffer with the
+    // 256-aligned bytesPerRow computed at ensure time. max_samples only
+    // truncates what is exposed below.
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) return 0;
+    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    src.texture = g_3d_shtex;
+    src.mipLevel = 0;
+    src.origin = (WGPUOrigin3D){ 0, 0, 0 };
+    WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    dst.buffer = g_3d_shrb;
+    dst.layout.offset = 0;
+    dst.layout.bytesPerRow = g_3d_shr_bpr;
+    dst.layout.rowsPerImage = NH3D_SHADOW_RES;
+    WGPUExtent3D extent = { .width = NH3D_SHADOW_RES, .height = NH3D_SHADOW_RES, .depthOrArrayLayers = 1 };
+    wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    if (cmd == NULL) return 0;
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    // MAP AFTER SUBMIT + one blocking DevicePoll resolving copy AND map (the
+    // R99 ordering; both abort-trap classes - unmapped-buffer reads and
+    // submit-over-mapped - are avoided by construction, documented there).
+    WGPUBufferMapCallbackInfo mi = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mi.mode = WGPUCallbackMode_AllowSpontaneous;
+    mi.callback = nh3d_dmap_cb;
+    wgpuBufferMapAsync(g_3d_shrb, WGPUMapMode_Read, 0, (size_t)g_3d_shr_size, mi);
+    wgpuDevicePoll(h->device, WGPU_TRUE, NULL);
+    const float *mapped = (const float *)wgpuBufferGetMappedRange(g_3d_shrb, 0, (size_t)g_3d_shr_size);
+    if (mapped == NULL) { wgpuBufferUnmap(g_3d_shrb); return 0; }
+    memcpy(out, mapped, (size_t)n * sizeof(float));
+    wgpuBufferUnmap(g_3d_shrb);
+    return (int)n;
+}
+
+// ---- U2 GPU shadow map (round 100 Phase B): comparison-sampling viz --------
+// See render3d_common.h nh3d_shadow_viz for the sign-off contract. The WGSL
+// was pre-verified on macOS arm64 / wgpu-native v29 BEFORE shipping (the
+// house abort trap): textureSampleCompare on texture_depth_2d returns f32
+// under naga v29 - NOT the legacy vec4f(d,d,d,1) (a vec4-form variant fails
+// to compile with "invalid field accessor 'x'", probed directly) - and the
+// light-ward bias form below compiles and behaves identically to the unbiased
+// form on real Metal. Additive: samples the shadow texture read-only and
+// writes scene COLOR only.
+
+static const char kShadowVizWgsl[] =
+    "struct VsIn { @location(0) sp: vec2f, @location(1) uv: vec2f, @location(2) rz: f32 };\n"
+    "struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) rz: f32 };\n"
+    "@group(0) @binding(0) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(1) var csamp: sampler_comparison;\n"
+    "@vertex fn vs_sviz(i: VsIn) -> VsOut {\n"
+    "    var o: VsOut;\n"
+    "    o.pos = vec4f(i.sp, 0.0, 1.0);\n"
+    "    o.uv = i.uv;\n"
+    "    o.rz = i.rz;\n"
+    "    return o;\n"
+    "}\n"
+    // Light-ward constant bias (documented calibration in the header): a
+    // surface comparing against its OWN recorded depth reads LIT (no
+    // self-shadow acne) while real shadows stay shadowed. f32 semantics
+    // verified on real Metal (naga v29).
+    "@fragment fn fs_sviz(i: VsOut) -> @location(0) vec4f {\n"
+    "    let f = textureSampleCompare(shadow_tex, csamp, i.uv, i.rz - 0.002);\n"
+    "    return vec4f(f, f, f, 1.0);\n"
+    "}\n";
+
+/// Round 100 Phase B: lazy one-time setup of the viz resources (max-sized
+/// quad buffer, Less comparison sampler, bind group layout/pipeline/bind
+/// group). Idempotent; g_3d_sv_ready set LAST so a partial failure can never
+/// expose a half-built state. PRECONDITION: nh3d_ensure + nh3d_shadow_ensure
+/// succeeded (the bind group binds the shadow texture view).
+static int nh3d_sviz_ensure(const Nh3dHost *h) {
+    if (g_3d_sv_ready) return 1;
+    if (!nh3d_ensure(h)) return 0;
+    if (!nh3d_shadow_ensure(h)) return 0;
+    if (h->scene_view == NULL || g_3d_shview == NULL) return 0;
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = (uint64_t)NH3D_MAX_SHADOW_PROBES * 6u * 5u * sizeof(float);
+    bd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+    g_3d_svqb = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (g_3d_svqb == NULL) return 0;
+    // The Less comparison sampler (g_3d_svsamp) is created by
+    // nh3d_shadow_ensure_core and shared with the Phase-C main pipeline.
+    WGPUBindGroupLayoutEntry be[2];
+    be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
+    WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    bld.entries = be; bld.entryCount = 2;
+    WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv3(kShadowVizWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL) return 0;
+    // Vertex layout: sp vec2f @0, uv vec2f @8, rz f32 @16 - stride 20.
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 8, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32, .offset = 16, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 20; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_sviz");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    // BGRA8Unorm matches the scene target on all current hosts (same
+    // convention as the R98 depth-sample pipeline).
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3("fs_sviz");
+    fstate.targetCount = 1; fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-shadow-viz-pipeline");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    // No depth-stencil state (samples only) and no culling (screen-space quads).
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    g_3d_svpipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (g_3d_svpipe == NULL) return 0;
+    WGPUBindGroupEntry ge[2];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .textureView = g_3d_shview };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .sampler = g_3d_svsamp };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 2;
+    g_3d_svbg = wgpuDeviceCreateBindGroup(h->device, &bgd);
+    if (g_3d_svbg == NULL) return 0;
+    g_3d_sv_ready = 1;
+    return 1;
+}
+
+int nh3d_shadow_viz(const Nh3dHost *h, const float *probes, uint64_t nprobes,
+                    const float *view_proj) {
+    // Fail-closed refusals BEFORE any GPU work.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (h->scene_view == NULL) return 1;
+    if (probes == NULL || view_proj == NULL) return 1;
+    if (nprobes == 0 || nprobes > NH3D_MAX_SHADOW_PROBES) return 1;
+    if (!nh3d_sviz_ensure(h)) return 1;
+    // Light view-proj (single source of truth: the SAME matrix the shadow
+    // pass uploaded - uv/rz derive from it through the identical transform
+    // path the rasterizer uses, so CPU-side expectations and GPU-side
+    // sampling agree up to float noise).
+    float lvp[16];
+    nh3d_shadow_viewproj(lvp);
+    // Per-probe vertex data: screen-space quad corners (clip coords, w=1) +
+    // light-space uv + comparison reference. Probes projecting outside the
+    // main-view clip volume or the viewport are SKIPPED (documented).
+    static float qv[NH3D_MAX_SHADOW_PROBES * 6 * 5];
+    uint64_t drawn = 0;
+    float Wf = (float)h->width;
+    float Hf = (float)h->height;
+    for (uint64_t i = 0; i < nprobes; i++) {
+        float p[3] = { probes[i * 3u], probes[i * 3u + 1u], probes[i * 3u + 2u] };
+        // Light-space sample data via the convention VP (ortho: w = 1).
+        float lc[4];
+        lc[0] = lvp[0] * p[0] + lvp[4] * p[1] + lvp[8] * p[2] + lvp[12];
+        lc[1] = lvp[1] * p[0] + lvp[5] * p[1] + lvp[9] * p[2] + lvp[13];
+        lc[2] = lvp[2] * p[0] + lvp[6] * p[1] + lvp[10] * p[2] + lvp[14];
+        float u = lc[0] * 0.5f + 0.5f;
+        float v = 0.5f - lc[1] * 0.5f;   // framebuffer row 0 / texture v 0 = TOP row
+        float rz = lc[2];
+        // Main-view screen position via the caller's view_proj.
+        float sc[4];
+        sc[0] = view_proj[0] * p[0] + view_proj[4] * p[1] + view_proj[8] * p[2] + view_proj[12];
+        sc[1] = view_proj[1] * p[0] + view_proj[5] * p[1] + view_proj[9] * p[2] + view_proj[13];
+        sc[2] = view_proj[2] * p[0] + view_proj[6] * p[1] + view_proj[10] * p[2] + view_proj[14];
+        sc[3] = view_proj[3] * p[0] + view_proj[7] * p[1] + view_proj[11] * p[2] + view_proj[15];
+        if (sc[3] <= 0.0f) continue;   // behind the camera / degenerate w
+        float nx = sc[0] / sc[3];
+        float ny = sc[1] / sc[3];
+        if (nx < -1.0f || nx > 1.0f || ny < -1.0f || ny > 1.0f) continue;   // outside the frustum
+        float pxf = (nx * 0.5f + 0.5f) * Wf;
+        float pyf = (0.5f - ny * 0.5f) * Hf;
+        if (pxf < 0.0f || pxf >= Wf || pyf < 0.0f || pyf >= Hf) continue;   // outside the viewport
+        // 5x5-pixel quad centered on the probe's pixel (corners at pixel
+        // boundaries floor-2 .. floor+3), converted to clip coords.
+        int fx = (int)pxf;
+        int fy = (int)pyf;
+        float x0 = ((float)(fx - 2) / Wf) * 2.0f - 1.0f;
+        float x1 = ((float)(fx + 3) / Wf) * 2.0f - 1.0f;
+        float y0 = 1.0f - ((float)(fy - 2) / Hf) * 2.0f;
+        float y1 = 1.0f - ((float)(fy + 3) / Hf) * 2.0f;
+        float *q = qv + drawn * 30u;
+        // Two CCW triangles covering [x0,x1] x [y1,y0] (y0 > y1: top edge).
+        float verts6[6][5] = {
+            { x0, y1, u, v, rz }, { x1, y1, u, v, rz }, { x1, y0, u, v, rz },
+            { x0, y1, u, v, rz }, { x1, y0, u, v, rz }, { x0, y0, u, v, rz },
+        };
+        for (int k = 0; k < 6; k++) {
+            for (int c = 0; c < 5; c++) q[k * 5u + (uint64_t)c] = verts6[k][c];
+        }
+        drawn = drawn + 1u;
+    }
+    // Skip the write entirely when every probe was skipped (a zero-byte
+    // queue write is not worth risking on a validation edge); the draw below
+    // then issues 0 vertices (a valid no-op).
+    if (drawn > 0) {
+        wgpuQueueWriteBuffer(h->queue, g_3d_svqb, 0, qv, (size_t)(drawn * 30u * sizeof(float)));
+    }
+    // Render pass: clear the scene target to black, draw the probe quads
+    // (grayscale factor). No depth attachment - samples only.
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad.view = h->scene_view;
+    cad.loadOp = WGPULoadOp_Clear;
+    cad.storeOp = WGPUStoreOp_Store;
+    cad.clearValue = (WGPUColor){ 0.0f, 0.0f, 0.0f, 1.0f };
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &cad;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(rp, g_3d_svpipe);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_svbg, 0, NULL);
+    if (drawn > 0) {
+        // Bind + draw only when at least one probe survived (the pipeline
+        // requires its vertex buffer; a zero-vertex draw with no buffer set
+        // would sit on a validation edge - the clear above already did the
+        // pass's job for the all-skipped case).
+        wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_svqb, 0, (size_t)(drawn * 30u * sizeof(float)));
+        wgpuRenderPassEncoderDraw(rp, (uint32_t)(drawn * 6u), 1, 0, 0);
+    }
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}
+
 // ---- U2 route B signed-off depth API (round 96) ---------------------------
 // See render3d_common.h for the sign-off contract. Both entries are purely
 // additive: they reuse the module's existing static state (depth texture,
@@ -505,7 +1154,16 @@ int nh3d_depth_caps(const Nh3dHost *h) {
     // fails closed inside the readback entry, not here - caps reports the
     // texture-side capability only, mirroring how bit1 reports the
     // sampleable texture regardless of the lazy sampling pipeline).
-    if (g_3d_depth != NULL && g_3d_dview != NULL && g_3d_pipe != NULL) return 7;
+    // bit3 (round 100): the light-POV shadow target is live. Round 100 Phase
+    // C made the shadow resources CORE: nh3d_ensure creates them on its
+    // critical path (the main mesh pipeline samples the shadow map), so this
+    // call is an idempotent no-op after a successful ensure - kept for
+    // robustness. The separate-call form remains for hosts/paths that reach
+    // the probe without a prior draw.
+    nh3d_shadow_ensure(h);
+    if (g_3d_depth != NULL && g_3d_dview != NULL && g_3d_pipe != NULL) {
+        return (g_3d_sh_ready) ? 15 : 7;
+    }
     return 0;
 }
 

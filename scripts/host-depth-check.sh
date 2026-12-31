@@ -30,6 +30,20 @@
 #          grid (rn*255 fractional), (c) every sample within [0,1],
 #          background exactly 1.0, (d) refusal forms (max_samples=0 / NULL
 #          out -> 0) and the truncation count form.
+#          ROUND 100 EXTENSION (U2 GPU shadow map sign-off): cap bit3 must
+#          report the light-POV shadow target live, nh3d_shadow_render_3d
+#          must render the SAME occlusion scene from the documented light
+#          convention (render3d_common.h: directional light L =
+#          normalize(0.25,0.25,1) toward the light, eye L*24 -> origin,
+#          ortho half 8 / near 8 / far 40, all C-fixed) into the independent
+#          512x512 shadow target, and nh3d_shadow_readback_3d must hand back
+#          exact f32 light-space depths against an INDEPENDENT closed-form
+#          harness oracle: occluder texel matches its expected depth; the
+#          shadow-center texel (-1,-1,-6 on the far plane - exact rational
+#          displacement design) records the OCCLUDER's depth strictly below
+#          the receiver's own depth there and below the lit-receiver texel;
+#          background texel reads cleared 1.0 exactly; bounds + cleared-
+#          fraction counter; refusal/truncation forms on both entries.
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -44,6 +58,25 @@
 #          hd_depth_readback_available / hd_depth_readback with ordering,
 #          bounds, projection-matched value and precision-witness asserts
 #          (f32 readback vs the 8-bit round-trip byte).
+#          ROUND 100 EXTENSION: the shadow chain through
+#          hd_shadow_available / hd_shadow_render / hd_shadow_readback with
+#          an independent closed-form light-convention oracle: texel identity
+#          (shadow-center probe shares the occluder's light ray), occluder
+#          depth matches the oracle, shadow-center depth strictly below the
+#          receiver's own depth, lit-receiver depth matches the oracle,
+#          cross-texel ordering, cleared background exactly 1.0, and the
+#          max_samples=0 refusal form. PHASE B: the viz chain through
+#          hd_shadow_viz - three cube-scene probes (shadow center / lit point
+#          / near-cube self) with exact expected bytes 0 / 255 / 255 (the
+#          self-probe is the bias witness), grayscale channels equal, and the
+#          shadowed probe STRICTLY darker than the lit one. PHASE C: a gray
+#          occluder cube joins the scene and the shadow map is rendered BEFORE
+#          the main draw - dedicated pixels then pin the MAIN-PIPELINE
+#          modulation: shadowed receiver pixel exact black, lit receiver pixel
+#          the far tile's color, occluder self-pixel the slate tile's color
+#          (bias witness), shadowed strictly darker than lit; every asserted
+#          pixel of the R96-R99 sections stays byte-identical (the occluder's
+#          shadow never touches them - verified by calibration).
 #
 # WHY NATIVE-ONLY (documented gaps, do NOT fake these legs):
 #   - Windows: the win host lacks the offscreen readback family
@@ -93,6 +126,39 @@
 # (D) leg-4 precision witness flipped (dqn <= 1e-6 -> dqn > 1e-6): FAIL
 # exit 1 at leg 4 (dqn=0.001868546). Both the ordering and the precision
 # witness have teeth on BOTH legs.
+# Teeth record (round 100, U2 GPU shadow map): three independent mutations,
+# each confirmed firing before reverting - (A) leg-3 shadow ordering inverted
+# (r_shc < e_recv -> r_shc > e_recv): FAIL exit 1 at leg 3 ("shadow-center
+# depth below receiver depth (occluder closer to light)"); (B) leg-3 oracle
+# v-flip (sh_texel's v = 0.5 - ny/2 -> 0.5 + ny/2, mis-calibrating the
+# texel mapping): FAIL exit 1 at leg 3 with THREE failures ("occluder shadow
+# depth matches oracle", "shadow-center depth below receiver depth", "lit
+# receiver shadow depth matches oracle") - the oracle-agreement asserts have
+# teeth against a mis-calibrated convention; (C) leg-4 shadow ordering
+# inverted (r_shc >= e_recv -> r_shc <= e_recv): FAIL exit 1 at leg 4
+# ("shadow ordering broken r_shc=0.5443425 recv_own=0.61048543") - fires on
+# CORRECT data, proving the comparison direction is load-bearing.
+# Teeth record (round 100 Phase B, U2 shadow viz): two independent mutations,
+# each confirmed firing before reverting - (D) leg-3 shadowed-probe
+# expectation inverted (v1 == 0 -> v1 == 255): FAIL exit 1 at leg 3
+# ("shadowed probe reads factor 0 (grayscale)"); (E) leg-4 lit-probe
+# expectation inverted (f_lit != 255 -> f_lit != 0): FAIL exit 1 at leg 4
+# ("lit probe not 255 (255)") - fires on CORRECT data, proving the exact
+# lit/shadowed byte expectations are load-bearing on both legs.
+# Teeth record (round 100 Phase C, U2 main-pipeline integration): two
+# independent mutations, each confirmed firing before reverting - (F) leg-3
+# J-section shadowed-receiver expectation inverted (js == 0 -> js == 255):
+# FAIL exit 1 at leg 3 ("phase C shadowed receiver reads black (factor 0)");
+# (G) leg-4 shadowed-pixel condition inverted (ssr != 0 || ... -> ssr == 0 &&
+# ...): FAIL exit 1 at leg 4 ("phase C shadowed pixel not black (0,0,0)") -
+# fires on CORRECT data, proving the main-pipeline modulation asserts are
+# load-bearing on both legs. Phase C regression note: the Blood leg's red
+# counter stays BYTE-IDENTICAL to the R96-R99 baseline (1296 - the occluder
+# uses counter-neutral slate tile 1); the blue counter drops 2800 -> 2541
+# SOLELY through the intended effect (259 far-cube pixels fall into the
+# occluder's shadow via the main pipeline's modulation) - every asserted
+# pixel COLOR stays byte-identical (all center/ring/self-calibrated asserts
+# pass unmodified).
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -156,6 +222,40 @@ cat > "$WORK/hd_check.c" << 'CEOF'
 //      matching the scene projection, PRECISION WITNESS vs the 8-bit
 //      round-trip (differs from dn/255 AND off the 8-bit grid), all samples
 //      within [0,1], background exactly 1.0, refusal/truncation forms.
+//   H. U2 GPU shadow map sign-off (round 100): cap bit3 live, the SAME
+//      occlusion scene rendered from the documented light POV into the
+//      independent 512x512 shadow target via nh3d_shadow_render_3d, and
+//      exact f32 light-space depths via nh3d_shadow_readback_3d. The
+//      harness carries an INDEPENDENT closed-form oracle of the documented
+//      convention (render3d_common.h: L = normalize(0.25,0.25,1) toward the
+//      light, eye L*24 -> origin, ortho half 8 / near 8 / far 40); the C
+//      core builds the same mapping through a matrix product, so agreement
+//      validates both. Asserts: occluder texel matches its expected light
+//      depth; the shadow-center texel (-1,-1,-6 on the far plane - the near
+//      quad's shadow lands there by EXACT rational displacement design)
+//      records the OCCLUDER's depth, strictly below the receiver's own depth
+//      there and below the lit-receiver texel (1.5,0,-6); background texel
+//      (6,6,-6) reads cleared 1.0 exactly; every sample within [0,1]; a
+//      cleared-fraction counter; refusal/truncation forms on both entries.
+//   I. U2 GPU shadow map Phase B (round 100): comparison-sampling shadow
+//      visualization via nh3d_shadow_viz_3d - three world-space probes
+//      (shadow center / lit point / occluder self) rendered as screen-space
+//      quads at their main-view positions, each fragment comparing against
+//      the shadow map (textureSampleCompare, Less + documented 0.002 bias);
+//      exact expected bytes: shadowed probe 0, lit probe 255, occluder
+//      self-probe 255 (bias witness), grayscale channels equal, and the
+//      shadowed probe STRICTLY darker than the lit one.
+//   J. U2 GPU shadow map Phase C (round 100): MAIN-PIPELINE shadow
+//      integration on a dedicated off-axis scene (occluder quad (1,0,-3),
+//      receiver quad (0,0,-6)): shadow-render first, then the main draw -
+//      the fragment stage's textureSampleCompare modulation must make the
+//      shadowed receiver pixel read EXACT black (blue tile x factor 0), the
+//      lit receiver pixel read the exact blue tile (factor 1), and the
+//      occluder's own pixel stay un-shadowed (bias witness); shadowed
+//      strictly darker than lit through the MAIN pipeline. All sections
+//      above are undisturbed (J draws last; the centered R96-R99 scenes keep
+//      their shadows hidden behind the occluder from the camera, so their
+//      asserted pixels stay byte-identical under Phase C).
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -174,6 +274,12 @@ extern int nh3d_draw_mesh_list_3d(const float *verts, uint64_t nv, const uint16_
                                   const float *view_proj, const float *light, float ambient, int clear_first);
 extern int nh3d_depth_sample_3d(void);
 extern int nh3d_depth_readback_3d(float *out, uint64_t max_samples);
+extern int nh3d_shadow_render_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                                 const uint64_t *vert_off, const uint64_t *vert_n,
+                                 const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
+                                 int clear_first);
+extern int nh3d_shadow_readback_3d(float *out, uint64_t max_samples);
+extern int nh3d_shadow_viz_3d(const float *probes, uint64_t nprobes, const float *view_proj);
 
 #define W 64
 #define H 64
@@ -219,6 +325,29 @@ static void add_quad(float *v, uint16_t *idx, int base_v, int base_i,
     idx[base_i + 3] = (uint16_t)base_v; idx[base_i + 4] = (uint16_t)(base_v + 2); idx[base_i + 5] = (uint16_t)(base_v + 3);
 }
 
+// Round-100 Phase C variant: quad centered at (cx, cy, zc) - the J-section
+// occluder sits OFF the camera axis so its shadow lands on a receiver pixel
+// that is NOT hidden behind the occluder's own screen footprint. Same
+// winding/UV contract as add_quad.
+static void add_quad_at(float *v, uint16_t *idx, int base_v, int base_i,
+                        float cx, float cy, float zc, float hs, int tile) {
+    float tu = (float)((tile % 8) / 8.0f);
+    float tv = (float)((tile / 8) / 8.0f);
+    float du = 1.0f / 8.0f;
+    float xs[4] = { -hs, hs, hs, -hs };
+    float ys[4] = { -hs, -hs, hs, hs };
+    float us[4] = { tu, tu + du, tu + du, tu };
+    float vs[4] = { tv, tv, tv + du, tv + du };
+    for (int k = 0; k < 4; k++) {
+        float *p = v + (base_v + k) * 8;
+        p[0] = cx + xs[k]; p[1] = cy + ys[k]; p[2] = zc;
+        p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;
+        p[6] = us[k]; p[7] = vs[k];
+    }
+    idx[base_i + 0] = (uint16_t)base_v; idx[base_i + 1] = (uint16_t)(base_v + 1); idx[base_i + 2] = (uint16_t)(base_v + 2);
+    idx[base_i + 3] = (uint16_t)base_v; idx[base_i + 4] = (uint16_t)(base_v + 2); idx[base_i + 5] = (uint16_t)(base_v + 3);
+}
+
 // Perspective projection mirroring runtime/math3d.blood mat4_perspective
 // (column-major GL/WebGPU layout; view = identity for the origin camera).
 static void perspective(float *m, float fovy, float aspect, float znear, float zfar) {
@@ -229,6 +358,48 @@ static void perspective(float *m, float fovy, float aspect, float znear, float z
     m[10] = (zfar + znear) / (znear - zfar);
     m[11] = -1.0f;
     m[14] = (2.0f * zfar * znear) / (znear - zfar);
+}
+
+// ---- Round-100 light-convention oracle (section H) --------------------------
+// INDEPENDENT closed-form implementation of the documented shadow convention
+// (render3d_common.h): directional light L = normalize(0.25, 0.25, 1.0)
+// TOWARD the light; eye at L*24 looking at the origin, up +Y; ortho half-
+// extent 8, near 8, far 40. The C core builds the same mapping through a
+// look_at * ortho matrix product, so oracle-vs-readback agreement validates
+// both paths. Expected depth of world point P: d = 24 - dot(P, L),
+// depth = (d - 8) / 32 (WebGPU-style ortho, NDC-z [0,1]). Texel: light-space
+// x/y via the s/u basis (s = normalize(cross(-L, +Y)), u = cross(s, -L)),
+// ndc = view/8, u_tex = ndc_x/2 + 0.5, v_tex = 0.5 - ndc_y/2 (framebuffer
+// row 0 / texture v 0 is the TOP row; clip y is up - same convention as the
+// R98 depth quad), texel = floor(uv * 512).
+#define SH_LX (0.25f / sqrtf(1.125f))
+#define SH_LY SH_LX
+#define SH_LZ (1.0f / sqrtf(1.125f))
+
+static float sh_expected_depth(float px, float py, float pz) {
+    float d = 24.0f - (px * SH_LX + py * SH_LY + pz * SH_LZ);
+    return (d - 8.0f) / 32.0f;
+}
+
+static int sh_texel(float px, float py, float pz) {
+    float ex = SH_LX * 24.0f, ey = SH_LY * 24.0f, ez = SH_LZ * 24.0f;
+    float fx = -SH_LX, fy = -SH_LY, fz = -SH_LZ;   // f = normalize(origin - eye) = -L
+    // s = normalize(cross(f, up)), up = (0,1,0): cross = (-fz, 0, fx).
+    float sx = -fz, sz = fx;
+    float sn = sqrtf(sx * sx + sz * sz);
+    sx /= sn; sz /= sn;
+    // u = cross(s, f) (unit by construction).
+    float ux = -sz * fy;
+    float uy = sz * fx - sx * fz;
+    float uz = sx * fy;
+    float dx = px - ex, dy = py - ey, dz = pz - ez;
+    float vx = dx * sx + dz * sz;
+    float vy = dx * ux + dy * uy + dz * uz;
+    float u = (vx / 8.0f) * 0.5f + 0.5f;
+    float v = 0.5f - (vy / 8.0f) * 0.5f;
+    int tx = (int)floorf(u * 512.0f);
+    int ty = (int)floorf(v * 512.0f);
+    return ty * 512 + tx;
 }
 
 int main(void) {
@@ -376,6 +547,152 @@ int main(void) {
     for (int k = 0; k < W * H; k++) { if (dr[k] < 0.0f || dr[k] > 1.0f) oob++; }
     CHECK(oob == 0, "all readback depths within [0,1]");
     CHECK(rb == 1.0f, "background readback exactly 1.0");
+    // H. U2 GPU shadow map sign-off (round 100): cap bit3 must report the
+    // light-POV target live; nh3d_shadow_render_3d draws the SAME occlusion
+    // scene from the documented light POV into the independent 512x512 shadow
+    // target; nh3d_shadow_readback_3d hands back exact f32 light-space depths.
+    // CALIBRATION (convention + oracle documented above): near quad (occluder)
+    // center (0,0,-2); its shadow lands on the far plane at (-1,-1,-6) -
+    // displacement dz*(L.x/L.z, L.y/L.z) = -4*(0.25,0.25) = (-1,-1), EXACT by
+    // design; lit receiver point (1.5,0,-6) (outside the occluder's light-
+    // space silhouette, inside the far quad); background probe (6,6,-6)
+    // (inside the ortho volume, outside both silhouettes). Tolerance 0.002:
+    // half-texel sampling bound ~0.0003 for this scene's depth gradient plus
+    // float noise, with margin (the R99 leg's 0.0002 applied to camera-facing
+    // quads at constant view-z - not available under a tilted light POV).
+    CHECK((nh3d_depth_probe() & 8) != 0, "shadow-map bit set (round 100)");
+    CHECK(nh3d_shadow_render_3d(verts, 16, idx, 12, voff, vn, ioff, inn, 2, 1) == 0, "shadow render rc");
+    // Refusal forms on the shadow render (fail closed; same contract as the
+    // main batched draw).
+    CHECK(nh3d_shadow_render_3d(verts, 16, idx, 12, voff, vn, ioff, inn, 0, 1) == 1, "shadow nmesh=0 refused");
+    CHECK(nh3d_shadow_render_3d(verts, 16, idx, 12, voff, vn, ioff, inn, 9, 1) == 1, "shadow nmesh=9 refused");
+    const uint64_t vbo2[2] = { 0, 12 }, vbn2[2] = { 8, 8 };
+    CHECK(nh3d_shadow_render_3d(verts, 16, idx, 12, vbo2, vbn2, ioff, inn, 2, 1) == 1, "shadow vert overflow refused");
+    CHECK(nh3d_shadow_render_3d(NULL, 16, idx, 12, voff, vn, ioff, inn, 2, 1) == 1, "shadow null verts refused");
+    static float sdr[512 * 512];
+    int snr = nh3d_shadow_readback_3d(sdr, (uint64_t)(512 * 512));
+    CHECK(snr == 512 * 512, "shadow readback sample count");
+    // Refusal forms (fail closed: 0 = closed, never partial garbage).
+    CHECK(nh3d_shadow_readback_3d(sdr, 0) == 0, "shadow max_samples=0 refused");
+    CHECK(nh3d_shadow_readback_3d(NULL, (uint64_t)(512 * 512)) == 0, "shadow null out refused");
+    CHECK(nh3d_shadow_readback_3d(sdr, 16) == 16, "shadow truncated readback count");
+    int t_occ = sh_texel(0.0f, 0.0f, -2.0f);      // occluder texel
+    int t_shc = sh_texel(-1.0f, -1.0f, -6.0f);    // shadow-center texel (far plane)
+    int t_lit = sh_texel(1.5f, 0.0f, -6.0f);      // lit receiver texel
+    int t_bg = sh_texel(6.0f, 6.0f, -6.0f);       // cleared background texel
+    float e_occ = sh_expected_depth(0.0f, 0.0f, -2.0f);     // ~0.558926
+    float e_recv = sh_expected_depth(-1.0f, -1.0f, -6.0f);  // ~0.691508 (receiver's OWN depth at the shadow center)
+    float e_lit = sh_expected_depth(1.5f, 0.0f, -6.0f);     // ~0.665728
+    float r_occ = sdr[t_occ], r_shc = sdr[t_shc], r_lit = sdr[t_lit], r_bg = sdr[t_bg];
+    printf("[hdcheck] shadow occ=%.9f want=%.9f recv=%.9f want=%.9f lit=%.9f want=%.9f bg=%.9f (texels %d/%d/%d/%d)\n",
+           (double)r_occ, (double)e_occ, (double)r_shc, (double)e_recv, (double)r_lit, (double)e_lit,
+           (double)r_bg, t_occ, t_shc, t_lit, t_bg);
+    // Structural identity: the shadow-center probe lies on the SAME light ray
+    // as the occluder center, so both must land on the SAME texel.
+    CHECK(t_shc == t_occ, "shadow-center texel equals occluder texel (same light ray)");
+    // Occluder texel matches its expected light depth (the occluder IS the
+    // nearest surface there - it wins the Less depth test against the far
+    // quad behind it along the same ray).
+    CHECK(fabsf(r_occ - e_occ) <= 0.002f, "occluder shadow depth matches oracle");
+    // THE SHADOW ASSERT: at the shadow-center texel the map records the
+    // OCCLUDER's depth - strictly below the receiver's own depth there (the
+    // occluder is CLOSER TO THE LIGHT than the receiver surface where it
+    // casts its shadow) and strictly inside (0,1).
+    CHECK(r_shc < e_recv, "shadow-center depth below receiver depth (occluder closer to light)");
+    CHECK(r_shc > 0.0f && r_shc < 1.0f, "shadow-center depth inside (0,1)");
+    // Lit receiver texel matches its expected depth, and the ordering holds
+    // across texels: occluder depth < lit-receiver depth.
+    CHECK(fabsf(r_lit - e_lit) <= 0.002f, "lit receiver shadow depth matches oracle");
+    CHECK(r_occ < r_lit, "occluder depth strictly below lit receiver depth");
+    // Cleared background reads exactly 1.0.
+    CHECK(r_bg == 1.0f, "shadow background exactly 1.0");
+    // BOUNDS + cleared-fraction counter (element-wise scan, never a folded
+    // hash). Threshold 200000/262144 (~76%): the two quads' light-space
+    // footprints cover ~10% of the map (measured on first green run: see
+    // teeth record), so the cleared majority is large with wide margin.
+    int soob = 0, sbg = 0;
+    for (int k = 0; k < 512 * 512; k++) {
+        if (sdr[k] < 0.0f || sdr[k] > 1.0f) soob++;
+        if (sdr[k] == 1.0f) sbg++;
+    }
+    CHECK(soob == 0, "all shadow depths within [0,1]");
+    CHECK(sbg > 200000, "shadow cleared-fraction counter");
+    printf("[hdcheck] shadow cleared=%d/262144\n", sbg);
+    // I. U2 GPU shadow map Phase B (round 100): comparison-sampling shadow
+    // visualization. nh3d_shadow_viz_3d renders one screen-space quad per
+    // WORLD-space probe at the probe's main-view screen position; each
+    // fragment samples the shadow texture via textureSampleCompare (Less +
+    // documented light-ward bias 0.002 NDC-z) and writes the factor as
+    // grayscale. Probes (world) + expected pixels (calibrated from the scene
+    // projection: pixel = floor((ndc*0.5+0.5)*64) / floor((0.5-ndc.y*0.5)*64)):
+    //   V1 (-1,-1,-6)  shadow center on the far quad -> pixel (22,41), factor
+    //                   0.0 (occluder recorded: ref 0.6895 > stored 0.5589).
+    //   V2 ( 1.5,0,-6) lit point on the far quad     -> pixel (45,32), factor
+    //                   1.0 (bias keeps the surface's own depth LIT: ref
+    //                   0.6637 < stored ~0.6657).
+    //   V3 ( 0,0,-2)   OCCLUDER's own front-face center -> pixel (32,32),
+    //                   factor 1.0 - THE BIAS WITNESS (without the bias this
+    //                   self-comparison would read 0 or flip with sub-texel
+    //                   rounding; with it, ref 0.5569 < stored 0.5589 always).
+    // gi=1 + black light target already established (section D's clear_first
+    // draw), so composite is a pure passthrough; bytes are EXACT (binary
+    // factor: 255 lit / 0 shadowed, no quantization ambiguity).
+    float vprobes[9] = { -1.0f, -1.0f, -6.0f,   1.5f, 0.0f, -6.0f,   0.0f, 0.0f, -2.0f };
+    CHECK(nh3d_shadow_viz_3d(vprobes, 3, vp) == 0, "shadow viz rc");
+    CHECK(nh_composite() == 0, "composite rc (shadow viz)");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "copy pixels (shadow viz)");
+    uint8_t v1 = PXC(22, 41, 2);   // shadowed probe (R channel)
+    uint8_t v2 = PXC(45, 32, 2);   // lit probe
+    uint8_t v3 = PXC(32, 32, 2);   // occluder self-probe (bias witness)
+    uint8_t v1g = PXC(22, 41, 1), v2g = PXC(45, 32, 1), v3g = PXC(32, 32, 1);
+    uint8_t v1b = PXC(22, 41, 0), v2b = PXC(45, 32, 0), v3b = PXC(32, 32, 0);
+    printf("[hdcheck] shadowviz shadowed=%u lit=%u self=%u\n", (unsigned)v1, (unsigned)v2, (unsigned)v3);
+    CHECK(v1 == 0 && v1g == 0 && v1b == 0, "shadowed probe reads factor 0 (grayscale)");
+    CHECK(v2 == 255 && v2g == 255 && v2b == 255, "lit probe reads factor 255 (grayscale)");
+    CHECK(v3 == 255 && v3g == 255 && v3b == 255, "occluder self-probe reads 255 (bias witness)");
+    // STRICT DARKNESS: the shadowed probe is strictly darker than the lit one.
+    CHECK((int)v1 < (int)v2, "shadowed probe strictly darker than lit probe");
+    // J. U2 GPU shadow map Phase C (round 100): MAIN-PIPELINE shadow
+    // integration. A dedicated off-axis scene (its own streams, drawn AFTER
+    // every other section so nothing above is disturbed): occluder quad at
+    // (1.0, 0, -3) half-size 0.5 (red tile 0), receiver quad at (0,0,-6)
+    // half-size 2.5 (blue tile 1). The convention light casts the occluder's
+    // shadow onto the receiver centered at (0.25, -0.75) (displacement
+    // dz*(L.x/L.z, L.y/L.z) = -3*(0.25,0.25) = (-0.75,-0.75) from the
+    // occluder center - EXACT by design), and the occluder's screen footprint
+    // (px 39..62) leaves the shadow strip's pixel (34,38) VISIBLE (the
+    // centered R96-R99 scenes hide their shadows behind the occluder from the
+    // camera - this section exists precisely to exercise the modulation).
+    // Flow: shadow-render the J scene FIRST (so the main draw samples a fresh
+    // map), then the main draw (ambient 1.0 passthrough), composite, readback.
+    // Expected bytes are EXACT (binary factor, ambient=1 albedo passthrough):
+    //   shadowed receiver pixel (34,38): blue tile x 0 = (0,0,0)
+    //   lit receiver pixel (50,18):      blue tile x 1 = (0,0,255)
+    //   occluder self pixel (50,32):     red tile, NOT self-shadowed (bias
+    //                                    witness): R > 150, R-B > 100
+    static float jverts[2 * 4 * 8];
+    static uint16_t jidx[2 * 6];
+    add_quad_at(jverts, jidx, 0, 0, 1.0f, 0.0f, -3.0f, 0.5f, 0);       // mesh 0: occluder, red
+    add_quad_at(jverts + 32, jidx + 6, 0, 0, 0.0f, 0.0f, -6.0f, 2.5f, 1); // mesh 1: receiver, blue
+    const uint64_t jvoff[2] = { 0, 4 }, jvn[2] = { 4, 4 };
+    const uint64_t jioff[2] = { 0, 6 }, jin[2] = { 6, 6 };
+    CHECK(nh3d_shadow_render_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, 1) == 0, "J shadow render rc");
+    CHECK(nh3d_draw_mesh_list_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, vp, light, 1.0f, 1) == 0, "J main draw rc");
+    CHECK(nh_composite() == 0, "composite rc (phase C)");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "copy pixels (phase C)");
+    uint8_t js = PXC(34, 38, 0);   // shadowed receiver: B channel (blue tile)
+    uint8_t jsl_g = PXC(34, 38, 1), jsl_r = PXC(34, 38, 2);
+    uint8_t jl = PXC(50, 18, 0);   // lit receiver: B channel
+    uint8_t jll_g = PXC(50, 18, 1), jll_r = PXC(50, 18, 2);
+    uint8_t jo_r = PXC(50, 32, 2), jo_b = PXC(50, 32, 0);   // occluder self
+    printf("[hdcheck] phaseC shadowed=(%u,%u,%u) lit=(%u,%u,%u) selfR=%u selfB=%u\n",
+           (unsigned)jsl_r, (unsigned)jsl_g, (unsigned)js,
+           (unsigned)jll_r, (unsigned)jll_g, (unsigned)jl,
+           (unsigned)jo_r, (unsigned)jo_b);
+    CHECK(js == 0 && jsl_g == 0 && jsl_r == 0, "phase C shadowed receiver reads black (factor 0)");
+    CHECK(jl == 255 && jll_g == 0 && jll_r == 0, "phase C lit receiver reads blue tile (factor 1)");
+    CHECK(jo_r > 150 && (int)jo_r - (int)jo_b > 100, "phase C occluder self-pixel not shadowed (bias witness)");
+    CHECK((int)js < (int)jl, "phase C shadowed strictly darker than lit (main pipeline)");
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
@@ -462,26 +779,42 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
     // Pure 3D passthrough through fs_comp: black light target + ambient 1.
     niubee.host.NiubeeRenderLight.nh_set_gi(1.0f32)
 
-    // Scene: near red cube (tile 6) at z=-2, far blue cube (tile 3) at z=-6.
+    // Scene: near red cube (tile 6) at z=-2, far blue cube (tile 3) at z=-6,
+    // plus the ROUND-100 PHASE C occluder: a slate cube (tile 1 - counter-
+    // NEUTRAL: neither the red nor the blue whole-frame counter claims it) at
+    // (1.3,1.3,-3) half-size 0.3. The convention light casts its shadow onto the far
+    // cube's front face (z=-3.5) centered at (1.175,1.175) (displacement
+    // dz*(L.x/L.z, L.y/L.z) = -0.5*(0.25,0.25) = (-0.125,-0.125) - EXACT by
+    // design); the occluder's screen footprint (px 50..62, py 2..14) touches
+    // NO asserted probe above (center (32,32), rings (8,32)/(56,32)) - the
+    // Phase-C modulation is verified on dedicated pixels below while every
+    // existing assert stays byte-identical.
     let near = niubee.runtime.mesh_cube_tile(niubee.runtime.v3(0.0f32, 0.0f32, -2.0f32), 0.5f32, 6u64)
     let far = niubee.runtime.mesh_cube_tile(niubee.runtime.v3(0.0f32, 0.0f32, -6.0f32), 2.5f32, 3u64)
+    let occ = niubee.runtime.mesh_cube_tile(niubee.runtime.v3(1.3f32, 1.3f32, -3.0f32), 0.3f32, 1u64)
     let vv = Vec.new<f32>()
     niubee.runtime.mesh_flatten(near, mut vv)
     niubee.runtime.mesh_flatten(far, mut vv)
+    niubee.runtime.mesh_flatten(occ, mut vv)
     let ii = Vec.new<u16>()
     niubee.runtime.mesh_indices_u16(near, mut ii)
     niubee.runtime.mesh_indices_u16(far, mut ii)
-    // Mesh-list descriptors: two 24-vert / 36-idx sub-ranges of the streams.
+    niubee.runtime.mesh_indices_u16(occ, mut ii)
+    // Mesh-list descriptors: three 24-vert / 36-idx sub-ranges of the streams.
     let vo = Vec.new<u64>()
     vo.push(0u64)
     vo.push(24u64)
+    vo.push(48u64)
     let vn = Vec.new<u64>()
+    vn.push(24u64)
     vn.push(24u64)
     vn.push(24u64)
     let io = Vec.new<u64>()
     io.push(0u64)
     io.push(36u64)
+    io.push(72u64)
     let inn = Vec.new<u64>()
+    inn.push(36u64)
     inn.push(36u64)
     inn.push(36u64)
     let proj = niubee.runtime.mat4_perspective(1.0471976f32, 1.0f32, 0.1f32, 100.0f32)
@@ -499,8 +832,21 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
     lv.push(ld.y)
     lv.push(ld.z)
 
-    // The signed-off batched draw: near FIRST (clear_first=1), far SECOND.
-    if !niubee.host.hd_draw_mesh_list(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 2u64, vpv.view_of(), lv.view_of(), 1.0f32, 1) {
+    // ROUND-100 PHASE C: render the shadow map FIRST so the main draw below
+    // samples a fresh map (the creation-time clear alone would leave every
+    // fragment LIT - factor 1.0 - and the modulation asserts below would see
+    // no shadow). Same streams/descriptors as the main draw.
+    if !niubee.host.hd_shadow_available() {
+        dbg("hdcheck: shadow-map bit missing (phase C pre-render)")
+        return 1u8
+    }
+    if !niubee.host.hd_shadow_render(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, 1) {
+        dbg("hdcheck: phase C pre-draw shadow render refused")
+        return 1u8
+    }
+    // The signed-off batched draw: near FIRST (clear_first=1), far SECOND,
+    // occluder THIRD - now shadow-modulated through the main pipeline.
+    if !niubee.host.hd_draw_mesh_list(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, vpv.view_of(), lv.view_of(), 1.0f32, 1) {
         dbg("hdcheck: batched depth draw refused")
         return 1u8
     }
@@ -579,6 +925,58 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
     }
     if red_n < 100u64 || blue_n < 100u64 {
         dbg("hdcheck: occlusion pattern broken red=${red_n} blue=${blue_n}")
+        return 1u8
+    }
+    // ---- ROUND-100 PHASE C: main-pipeline shadow modulation ----
+    // The main draw above now samples the shadow map rendered just before it.
+    // Dedicated probes (every asserted pixel ABOVE stays byte-identical - the
+    // occluder's shadow never touches them, verified by calibration):
+    //   shadowed receiver pixel (53,16): far cube's front face inside the
+    //     occluder's shadow -> factor 0 -> exact black;
+    //   lit receiver pixel (20,55): far cube's front face outside every
+    //     shadow -> factor 1 -> the far tile's color (delta <= 6, house
+    //     pattern for self-calibrated tile colors);
+    //   occluder self pixel (56,7): the occluder's own front face -> factor 1
+    //     (the documented 0.002 bias keeps self-comparison LIT) -> the slate
+    //     tile's color.
+    let ps = (16u64 * 64u64 + 53u64) * 4u64
+    let pl = (55u64 * 64u64 + 20u64) * 4u64
+    let po = (7u64 * 64u64 + 56u64) * 4u64
+    let ssr = buf[ps + 2u64]
+    let ssg = buf[ps + 1u64]
+    let ssb = buf[ps]
+    if ssr != 0u8 || ssg != 0u8 || ssb != 0u8 {
+        dbg("hdcheck: phase C shadowed pixel not black (${ssr},${ssg},${ssb})")
+        return 1u8
+    }
+    let lr = buf[pl + 2u64]
+    let lg = buf[pl + 1u64]
+    let lb = buf[pl]
+    let elr = if lr > fr { lr - fr } else { fr - lr }
+    let elg = if lg > fg { lg - fg } else { fg - lg }
+    let elb = if lb > fb { lb - fb } else { fb - lb }
+    if elr > 6u8 || elg > 6u8 || elb > 6u8 {
+        dbg("hdcheck: phase C lit pixel off far tile (${lr},${lg},${lb}) want (${fr},${fg},${fb})")
+        return 1u8
+    }
+    // Self-calibrated slate tile (tile 1 cell center) for the occluder probe.
+    let occ_i = (16u64 * 256u64 + 48u64) * 4u64
+    let ogr = av[occ_i]
+    let ogg = av[occ_i + 1u64]
+    let ogb = av[occ_i + 2u64]
+    let orr = buf[po + 2u64]
+    let org = buf[po + 1u64]
+    let orb = buf[po]
+    let eor = if orr > ogr { orr - ogr } else { ogr - orr }
+    let eog = if org > ogg { org - ogg } else { ogg - org }
+    let eob = if orb > ogb { orb - ogb } else { ogb - orb }
+    if eor > 6u8 || eog > 6u8 || eob > 6u8 {
+        dbg("hdcheck: phase C occluder self-pixel off slate tile (${orr},${org},${orb}) want (${ogr},${ogg},${ogb})")
+        return 1u8
+    }
+    // STRICT DARKNESS through the MAIN pipeline (B channel: blue tile).
+    if ssb >= lb {
+        dbg("hdcheck: phase C darkness ordering broken sh=${ssb} lit=${lb}")
         return 1u8
     }
     // ---- U2 sampleable-depth sign-off leg (round 98) ----
@@ -685,8 +1083,184 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
         dbg("hdcheck: precision witness broken (readback looks quantized) dqn=${dqn}")
         return 1u8
     }
+    // ---- U2 GPU shadow map sign-off leg (round 100) ----
+    // The wrapper refuses closed without cap bit3; hd_shadow_render draws the
+    // SAME cube scene from the documented light POV (C-fixed convention in
+    // render3d_common.h: L = normalize(0.25,0.25,1) toward the light, eye
+    // L*24 -> origin, up +Y, ortho half 8 / near 8 / far 40) into the
+    // independent 512x512 target, and hd_shadow_readback hands back exact
+    // f32 light-space depths. Calibration (independent closed-form oracle
+    // below; the C core builds the same mapping through a matrix product):
+    // the near cube (center (0,0,-2), half 0.5) shadows the far cube's front
+    // face (z=-3.5) centered at (-0.5,-0.5,-3.5) - displacement
+    // dz*(L.x/L.z, L.y/L.z) with dz=-2 gives (-0.5,-0.5), EXACT by design;
+    // its shadow ray passes through the near cube's front-face center
+    // (0,0,-1.5), so the occluder probe and the shadow-center probe share
+    // one texel (structural identity assert). (1.5,0,-3.5) on the far front
+    // face is LIT (outside the occluder's light-space silhouette); (6,6,-6)
+    // is cleared background (inside the ortho volume, outside both cubes).
+    if !niubee.host.hd_shadow_available() {
+        dbg("hdcheck: shadow-map bit missing")
+        return 1u8
+    }
+    if !niubee.host.hd_shadow_render(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, 1) {
+        dbg("hdcheck: shadow render refused")
+        return 1u8
+    }
+    let sres = niubee.host.HD_SHADOW_RES * niubee.host.HD_SHADOW_RES
+    let sdr = Vec.filled<f32>(sres, 0.0f32)
+    let snr = niubee.host.hd_shadow_readback(mut sdr, sres)
+    if snr != sres.to_i32() {
+        dbg("hdcheck: shadow readback count broken snr=${snr}")
+        return 1u8
+    }
+    // Refusal form: max_samples=0 refuses closed BEFORE FFI (rc 0).
+    let sr0 = niubee.host.hd_shadow_readback(mut sdr, 0u64)
+    if sr0 != 0 {
+        dbg("hdcheck: shadow max_samples=0 not refused sr0=${sr0}")
+        return 1u8
+    }
+    // Independent light-convention oracle (closed form; mirrors the
+    // documented convention in the host package's render3d_common.h).
+    let sl = niubee.runtime.v3_norm(niubee.runtime.v3(0.25f32, 0.25f32, 1.0f32))
+    let se = niubee.runtime.v3_scale(sl, 24.0f32)
+    let sf = niubee.runtime.v3_scale(sl, -1.0f32)
+    let ss = niubee.runtime.v3_norm(niubee.runtime.v3_cross(sf, niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32)))
+    let su = niubee.runtime.v3_cross(ss, sf)
+    let t_occ = sh_texel(sl, se, ss, su, niubee.runtime.v3(0.0f32, 0.0f32, -1.5f32))
+    let t_shc = sh_texel(sl, se, ss, su, niubee.runtime.v3(-0.5f32, -0.5f32, -3.5f32))
+    let t_lit = sh_texel(sl, se, ss, su, niubee.runtime.v3(1.5f32, 0.0f32, -3.5f32))
+    let t_bg = sh_texel(sl, se, ss, su, niubee.runtime.v3(6.0f32, 6.0f32, -6.0f32))
+    let e_occ = sh_depth(sl, niubee.runtime.v3(0.0f32, 0.0f32, -1.5f32))
+    let e_recv = sh_depth(sl, niubee.runtime.v3(-0.5f32, -0.5f32, -3.5f32))
+    let e_lit = sh_depth(sl, niubee.runtime.v3(1.5f32, 0.0f32, -3.5f32))
+    let r_occ = sdr[t_occ]
+    let r_shc = sdr[t_shc]
+    let r_lit = sdr[t_lit]
+    let r_bg = sdr[t_bg]
+    dbg("[hdcheck-blood] shadow occ=${r_occ} recv=${r_shc} want_recv_own=${e_recv} lit=${r_lit} bg=${r_bg}")
+    // Structural identity: the shadow-center probe lies on the SAME light
+    // ray as the occluder front-face center, so both land on one texel.
+    if t_shc != t_occ {
+        dbg("hdcheck: shadow texel identity broken t_shc=${t_shc} t_occ=${t_occ}")
+        return 1u8
+    }
+    // Occluder texel matches its expected light depth (tolerance 0.002:
+    // half-texel sampling bound plus float noise - see the C leg's note).
+    let docc = if r_occ > e_occ { r_occ - e_occ } else { e_occ - r_occ }
+    if docc > 0.002f32 {
+        dbg("hdcheck: occluder shadow depth off oracle r=${r_occ} want=${e_occ}")
+        return 1u8
+    }
+    // THE SHADOW ASSERT: the shadow-center texel records the OCCLUDER's
+    // depth - strictly below the receiver's own depth there (occluder closer
+    // to the light than the receiver surface where it casts its shadow).
+    if r_shc >= e_recv {
+        dbg("hdcheck: shadow ordering broken r_shc=${r_shc} recv_own=${e_recv}")
+        return 1u8
+    }
+    if r_shc <= 0.0f32 || r_shc >= 1.0f32 {
+        dbg("hdcheck: shadow bounds broken r_shc=${r_shc}")
+        return 1u8
+    }
+    // Lit receiver texel matches its expected depth; cross-texel ordering
+    // holds: occluder depth strictly below lit-receiver depth.
+    let dlit = if r_lit > e_lit { r_lit - e_lit } else { e_lit - r_lit }
+    if dlit > 0.002f32 {
+        dbg("hdcheck: lit receiver shadow depth off oracle r=${r_lit} want=${e_lit}")
+        return 1u8
+    }
+    if r_occ >= r_lit {
+        dbg("hdcheck: cross-texel ordering broken r_occ=${r_occ} r_lit=${r_lit}")
+        return 1u8
+    }
+    // Cleared background reads exactly 1.0.
+    if r_bg != 1.0f32 {
+        dbg("hdcheck: shadow background not 1.0 r_bg=${r_bg}")
+        return 1u8
+    }
+    // ---- U2 GPU shadow map Phase B viz leg (round 100) ----
+    // hd_shadow_viz renders one screen-space quad per WORLD-space probe at
+    // the probe's main-view position; each fragment compares against the
+    // shadow map (textureSampleCompare, Less + documented 0.002 light-ward
+    // bias) and writes the factor as grayscale. Cube-scene probes + expected
+    // pixels (calibrated from the scene projection): V1 (-0.5,-0.5,-3.5)
+    // shadow center on the far cube's front face -> pixel (24,39), factor 0;
+    // V2 (1.5,0,-3.5) lit point -> pixel (55,32), factor 255; V3 (0,0,-1.5)
+    // the NEAR CUBE's own front-face center -> pixel (32,32), factor 255 -
+    // THE BIAS WITNESS (a surface comparing against its own recorded depth
+    // reads LIT with the bias). gi=1 + black light target already established
+    // (the clear_first=1 draw above), so composite is a pure passthrough;
+    // bytes are EXACT (binary factor: 255 lit / 0 shadowed).
+    let pv = Vec.new<f32>()
+    pv.push(-0.5f32)
+    pv.push(-0.5f32)
+    pv.push(-3.5f32)
+    pv.push(1.5f32)
+    pv.push(0.0f32)
+    pv.push(-3.5f32)
+    pv.push(0.0f32)
+    pv.push(0.0f32)
+    pv.push(-1.5f32)
+    if !niubee.host.hd_shadow_viz(pv.view_of(), 3u64, vpv.view_of()) {
+        dbg("hdcheck: shadow viz refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("hdcheck: composite (shadow viz) failed")
+        return 1u8
+    }
+    let buf3 = Vec.filled<u8>(n, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut buf3)
+    let w1 = (39u64 * 64u64 + 24u64) * 4u64
+    let w2 = (32u64 * 64u64 + 55u64) * 4u64
+    let w3 = (32u64 * 64u64 + 32u64) * 4u64
+    let f_sh = buf3[w1 + 2u64]
+    let f_lit = buf3[w2 + 2u64]
+    let f_self = buf3[w3 + 2u64]
+    dbg("[hdcheck-blood] shadowviz shadowed=${f_sh} lit=${f_lit} self=${f_self}")
+    if f_sh != 0u8 || buf3[w1 + 1u64] != 0u8 || buf3[w1] != 0u8 {
+        dbg("hdcheck: shadowed probe not 0 (${f_sh})")
+        return 1u8
+    }
+    if f_lit != 255u8 || buf3[w2 + 1u64] != 255u8 || buf3[w2] != 255u8 {
+        dbg("hdcheck: lit probe not 255 (${f_lit})")
+        return 1u8
+    }
+    if f_self != 255u8 || buf3[w3 + 1u64] != 255u8 || buf3[w3] != 255u8 {
+        dbg("hdcheck: bias witness broken (self-probe not 255: ${f_self})")
+        return 1u8
+    }
+    // STRICT DARKNESS: the shadowed probe is strictly darker than the lit one.
+    if f_sh >= f_lit {
+        dbg("hdcheck: shadow darkness ordering broken sh=${f_sh} lit=${f_lit}")
+        return 1u8
+    }
     dbg("[hdcheck-blood] checks green caps red=${red_n} blue=${blue_n}")
     return 0u8
+}
+
+// Round-100 shadow-leg oracle helpers (throwaway workspace-local): expected
+// light-space depth and texel index under the documented convention
+// (render3d_common.h): L normalized toward the light, eye L*24, ortho half
+// 8 / near 8 / far 40; depth = (24 - dot(L, P) - 8) / 32; texel from the
+// s/u light-space basis with the framebuffer v-flip (v 0 = TOP row). f32
+// .to_u64() truncates toward zero; every uv here is positive, so truncation
+// equals floor.
+fn sh_depth(l: niubee.runtime.Vec3, p: niubee.runtime.Vec3) -> f32 {
+    let d = 24.0f32 - niubee.runtime.v3_dot(l, p)
+    return (d - 8.0f32) / 32.0f32
+}
+
+fn sh_texel(l: niubee.runtime.Vec3, e: niubee.runtime.Vec3, s: niubee.runtime.Vec3, u: niubee.runtime.Vec3, p: niubee.runtime.Vec3) -> u64 {
+    let dv = niubee.runtime.v3_sub(p, e)
+    let vx = niubee.runtime.v3_dot(dv, s)
+    let vy = niubee.runtime.v3_dot(dv, u)
+    let nu = (vx / 8.0f32) * 0.5f32 + 0.5f32
+    let nv = 0.5f32 - (vy / 8.0f32) * 0.5f32
+    let tx = (nu * 512.0f32).to_u64()
+    let ty = (nv * 512.0f32).to_u64()
+    return ty * 512u64 + tx
 }
 BEOF
 (
