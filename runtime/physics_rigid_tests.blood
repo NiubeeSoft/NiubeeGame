@@ -2295,3 +2295,929 @@ test "rigid: CCD determinism - double-run bit-identical every step under active 
         u = u + 1u64
     }
 }
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B7 WITNESS: JOINTS (distance + hinge). ADDITIVE
+// ONLY - zero deletions from the suite above; every pre-existing witness runs
+// unchanged against the joint-integrated solver (the joint-less paths are
+// structurally neutral: empty joint list per iteration, empty cache lanes).
+//
+// VERIFICATION SHAPE (campaign discipline): closed-form witnesses FIRST-CLASS
+// (the two-mass rotating pair vs the analytic Rodrigues solution, the
+// world-anchor circular orbit, the hinge free-spin steady rotation), gameplay
+// witnesses second (hanging chain, loaded ground chain, impact-through-joint,
+// frozen-anchor sleep semantics), determinism paramount (double-run every
+// step + snapshot replay). Tolerances are MEASURED residuals times a margin
+// (R87/R102 precedent); each constant records its measured evidence.
+//
+// THE DEVIATION-SOURCE RECORD (why trajectory bands are loose where they are):
+// the joint scheme is a discrete chord-shot integrator - positions advance by
+// straight-line flight, the velocity rows cancel the resulting spurious radial
+// components, and the position projection pulls anchors back within the slop
+// deadband. Against the CONTINUOUS closed form that is a first-order scheme
+// error (amplified by lever arm and speed on the hinge witnesses), and the
+// constraint solve is numerically DISSIPATIVE (the removed chord-flight radial
+// KE has no continuous counterpart; measured: the pendulum loses ~2.2%/s of
+// total energy, monotonically bounded, no gain anywhere). The EXACT pins are
+// the constraint invariants (anchor coincidence <= slop, linear momentum
+// exact, constraint error contained); the trajectory comparisons are sanity
+// bands at measured margins. A frictionless-purity / energy-exact joint
+// variant is a follow-up candidate (it needs implicit discrete constraint
+// handling, not a tuning knob).
+// ============================================================================
+
+/// Two-mass trajectory band (MEASURED: max pos drift 0.0353, max vel drift
+/// 0.0286 over 240 steps at dt=1/60 - first-order chord-shot scheme error;
+/// 0.15 keeps ~4x margin while still failing loudly on any solver-level bug,
+/// which deviate by O(1) - the broken world-anchor probe measured 4.0).
+const RBT_TOL_JOINT_TRAJ: f32 = 0.15f32
+
+/// Constraint-error containment for the two-mass/orbit witnesses (MEASURED:
+/// 0.000999 = the position-projection deadband RIGID_JOINT_SLOP; 0.002 keeps
+/// 2x margin).
+const RBT_TOL_JOINT_LEN: f32 = 0.002f32
+
+/// Pendulum energy-loss reserve (MEASURED: -22.48 total over 600 ticks,
+/// monotonic, rate settling ~1.5/s; E0 = 100 at g=20, arm=2. 30.0 keeps
+/// ~1.3x margin on the measured loss while pinning "bounded, no explosion";
+/// the no-gain side pins E <= E0 + 1.0 - the scheme never injects).
+const RBT_TOL_PEND_ENERGY: f32 = 30.0f32
+
+/// Hanging-chain stretch reserve (MEASURED: 0.0109 total over 3 joints at
+/// g=20, dt=1/60 - slop + per-link compliance; 0.02 keeps ~2x margin).
+const RBT_TOL_CHAIN_STRETCH: f32 = 0.02f32
+
+/// Loaded ground-chain stretch reserve (MEASURED: 0.000909 worst single-joint
+/// error with a 2 m/s lateral kick - sub-slop; 0.005 keeps ~5x margin).
+const RBT_TOL_GCHAIN_STRETCH: f32 = 0.005f32
+
+/// Impact-through-joint stretch reserve (MEASURED: 0.00142 worst over the
+/// whole impact+swing window with a 2 kg box at 10 m/s into the chain; 0.01
+/// keeps ~7x margin - the pin is "no stretch explosion through impact").
+const RBT_TOL_IMPACT_STRETCH: f32 = 0.01f32
+
+/// Fast-joint CCD containment (MEASURED: 0.0031 worst per-step error at
+/// v=60 orbit with N=3 substeps; 0.01 keeps ~3x margin).
+const RBT_TOL_CCD_JOINT: f32 = 0.01f32
+
+/// Hinge free-spin trajectory band (MEASURED: pos drift 0.695, w_z drift
+/// 0.376 over 120 steps at omega=3, r=2 - first-order scheme error amplified
+/// by the lever arm and the orientation-integration feedback; the anchor-
+/// coincidence lane stays at the slop deadband. Bands keep ~3x/~2.6x margin).
+const RBT_TOL_HINGE_SPIN_POS: f32 = 2.0f32
+const RBT_TOL_HINGE_SPIN_W: f32 = 1.0f32
+
+/// World-anchor orbit trajectory band (MEASURED: 0.098 over 240 steps at
+/// v=2, r=2; 0.4 keeps ~4x margin).
+const RBT_TOL_ORBIT_POS: f32 = 0.4f32
+
+/// Test-side joint constraint error (INDEPENDENT of the kernel: recomputes
+/// the world anchor points from the stored local anchors and compares against
+/// rest/coincidence per kind). Distance: ||pa - pb| - rest|; hinge: |pa - pb|.
+fn rbt_joint_err(w: RigidWorld, ji: u64) -> f32 {
+    let j = w.joints[ji]
+    let ba = w.bodies[j.a]
+    let pa = v3_add(ba.pos, quat_rotate(ba.orient, j.la))
+    let var_pb = v3(0.0f32, 0.0f32, 0.0f32)
+    if j.b == RIGID_JOINT_WORLD {
+        var_pb = j.lb
+    } else {
+        let bb = w.bodies[j.b]
+        var_pb = v3_add(bb.pos, quat_rotate(bb.orient, j.lb))
+    }
+    let d = v3_len(v3_sub(pa, var_pb))
+    if j.kind == RB_JOINT_DISTANCE {
+        return std.f32.abs(d - j.rest)
+    }
+    return d
+}
+
+/// Element-wise full-body-lane equality (the frozen-invariant check shape
+/// the existing settle tests use: pos/orient/vels/material/sleep lanes ALL
+/// compared - NOT rigid_states_equal, which also compares the tick lane that
+/// advances by design across the freeze window).
+fn rbt_body_frozen(x: RbBody, y: RbBody) -> bool {
+    if x.id != y.id { return false }
+    if x.pos.x != y.pos.x || x.pos.y != y.pos.y || x.pos.z != y.pos.z { return false }
+    if x.orient.x != y.orient.x || x.orient.y != y.orient.y || x.orient.z != y.orient.z || x.orient.w != y.orient.w { return false }
+    if x.lin_vel.x != y.lin_vel.x || x.lin_vel.y != y.lin_vel.y || x.lin_vel.z != y.lin_vel.z { return false }
+    if x.ang_vel.x != y.ang_vel.x || x.ang_vel.y != y.ang_vel.y || x.ang_vel.z != y.ang_vel.z { return false }
+    if x.radius != y.radius || x.mass != y.mass || x.inv_mass != y.inv_mass { return false }
+    if x.shape != y.shape { return false }
+    if x.half_extents.x != y.half_extents.x || x.half_extents.y != y.half_extents.y || x.half_extents.z != y.half_extents.z { return false }
+    if x.inv_inertia.x != y.inv_inertia.x || x.inv_inertia.y != y.inv_inertia.y || x.inv_inertia.z != y.inv_inertia.z { return false }
+    if x.restitution != y.restitution || x.friction != y.friction || x.gravity_scale != y.gravity_scale || x.ang_damp != y.ang_damp { return false }
+    if x.sleeping != y.sleeping || x.sleep_ticks != y.sleep_ticks || x.had_contact != y.had_contact { return false }
+    return true
+}
+
+/// Test-side angular momentum about the origin (sum m * r x v).
+fn rbt_ang_mom(w: RigidWorld) -> Vec3 {
+    let l_acc = v3(0.0f32, 0.0f32, 0.0f32)
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        l_acc = v3_add(l_acc, v3_scale(v3_cross(b.pos, b.lin_vel), b.mass))
+        i = i + 1u64
+    }
+    return l_acc
+}
+
+/// Test-side Rodrigues rotation about unit axis k by angle th (the shadow
+/// oracle math - written independently of the kernel's quaternion path).
+fn rbt_rodrigues(k: Vec3, th: f32, v: Vec3) -> Vec3 {
+    let ct = std.f32.cos(th)
+    let st = std.f32.sin(th)
+    let kv = v3_cross(k, v)
+    let kdv = v3_dot(k, v)
+    return v3_add(v3_add(v3_scale(v, ct), v3_scale(kv, st)), v3_scale(k, kdv * (1.0f32 - ct)))
+}
+
+test "rigid: joint add APIs derive local anchors and refuse degenerate inputs fail-closed" {
+    let w = rigid_world_new()
+    assert rigid_add_sphere(mut w, 1u64, v3(1.0f32, 2.0f32, 3.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(-1.0f32, 2.0f32, 3.0f32), 0.5f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Missing ids, self-joint, non-positive/NaN rest: all refused fail-closed.
+    assert !rigid_add_distance_joint(mut w, 1u64, 9u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    assert !rigid_add_distance_joint(mut w, 1u64, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    assert !rigid_add_distance_joint(mut w, 1u64, 2u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), 0.0f32)
+    assert !rigid_add_distance_joint(mut w, 1u64, 2u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), -1.0f32)
+    assert !rigid_add_distance_joint(mut w, 1u64, 2u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), 0.0f32 / 0.0f32)
+    assert w.joints.len() == 0u64
+    // Identity-orientation anchor conversion: la = anchor - pos (exact lanes).
+    assert rigid_add_distance_joint(mut w, 1u64, 2u64, v3(1.0f32, 3.0f32, 3.0f32), v3(-1.0f32, 3.0f32, 3.0f32), 2.0f32)
+    assert w.joints.len() == 1u64
+    let j0 = w.joints[0]
+    assert j0.kind == RB_JOINT_DISTANCE && j0.a == 0u64 && j0.b == 1u64
+    assert j0.la.x == 0.0f32 && j0.la.y == 1.0f32 && j0.la.z == 0.0f32
+    assert j0.lb.x == 0.0f32 && j0.lb.y == 1.0f32 && j0.lb.z == 0.0f32
+    assert j0.rest == 2.0f32
+    assert j0.axis.x == 0.0f32 && j0.axis.y == 0.0f32 && j0.axis.z == 0.0f32
+    // Rotated-orientation conversion: la/lb = R^-1(anchor - pos). Yaw body
+    // id 2 (side b, index 1) by 180 degrees about z: its (0,1,0) offset maps
+    // to (0,-1,0) (sin(pi) ~ ulp, checked at 1e-5); side a (identity
+    // orientation) keeps the exact (0,1,0).
+    w.bodies[1].orient = quat_from_axis_angle(v3(0.0f32, 0.0f32, 1.0f32), 3.14159265358979f32)
+    assert rigid_add_distance_joint(mut w, 1u64, 2u64, v3(1.0f32, 3.0f32, 3.0f32), v3(-1.0f32, 3.0f32, 3.0f32), 2.0f32)
+    let j1 = w.joints[1]
+    assert rbt_close(j1.la.x, 0.0f32, 1.0e-5f32) && rbt_close(j1.la.y, 1.0f32, 1.0e-5f32) && rbt_close(j1.la.z, 0.0f32, 1.0e-5f32)
+    assert rbt_close(j1.lb.x, 0.0f32, 1.0e-5f32) && rbt_close(j1.lb.y, -1.0f32, 1.0e-5f32) && rbt_close(j1.lb.z, 0.0f32, 1.0e-5f32)
+    // Round trip: pos + R*lb must reproduce the world anchor point (rotated body).
+    let bb1 = w.bodies[1]
+    let pb_check = v3_add(bb1.pos, quat_rotate(bb1.orient, j1.lb))
+    assert rbt_close(pb_check.x, -1.0f32, 1.0e-5f32) && rbt_close(pb_check.y, 3.0f32, 1.0e-5f32) && rbt_close(pb_check.z, 3.0f32, 1.0e-5f32)
+    // Hinge refusals: zero and NaN axes.
+    assert !rigid_add_hinge_joint(mut w, 1u64, 2u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32))
+    assert !rigid_add_hinge_joint(mut w, 1u64, 2u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32 / 0.0f32, 0.0f32, 0.0f32))
+    assert !rigid_add_hinge_joint(mut w, 1u64, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    // World variants: sentinel side + world-point lb lane + normalized axis.
+    assert rigid_add_distance_joint_center_world(mut w, 1u64, v3(5.0f32, 5.0f32, 5.0f32), 3.0f32)
+    let jw = w.joints[2]
+    assert jw.b == RIGID_JOINT_WORLD && jw.lb.x == 5.0f32 && jw.lb.y == 5.0f32 && jw.lb.z == 5.0f32
+    assert jw.la.x == 0.0f32 && jw.la.y == 0.0f32 && jw.la.z == 0.0f32
+    assert rigid_add_distance_joint_world(mut w, 2u64, v3(-1.0f32, 2.0f32, 3.0f32), v3(1.0f32, 2.0f32, 3.0f32), 2.0f32)
+    let jww = w.joints[3]
+    assert jww.b == RIGID_JOINT_WORLD && jww.la.x == 0.0f32 && jww.la.y == 0.0f32 && jww.la.z == 0.0f32
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 2.0f32))
+    let jh = w.joints[4]
+    assert jh.kind == RB_JOINT_HINGE && jh.b == RIGID_JOINT_WORLD
+    assert jh.axis.x == 0.0f32 && jh.axis.y == 0.0f32 && jh.axis.z == 1.0f32
+    assert jh.rest == 0.0f32
+    // Capacity: RIGID_MAX_JOINTS bounds the list (overflow refused).
+    let big = rigid_world_new()
+    let i = 0u64
+    while i < RIGID_MAX_BODIES {
+        assert rigid_add_sphere(mut big, i, v3(i.to_f32(), 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        i = i + 1u64
+    }
+    let ji = 0u64
+    while ji < RIGID_MAX_JOINTS {
+        // Pair (ji, ji+1) for the first 63, then (0, 2) as the 64th - multiple
+        // joints between a pair are allowed (over-constrained but valid).
+        let a_id = if ji < 63u64 { ji } else { 0u64 }
+        let b_id = if ji < 63u64 { ji + 1u64 } else { 2u64 }
+        assert rigid_add_distance_joint_center(mut big, a_id, b_id, 1.0f32)
+        ji = ji + 1u64
+    }
+    assert big.joints.len() == RIGID_MAX_JOINTS
+    assert !rigid_add_distance_joint_center(mut big, 0u64, 1u64, 1.0f32)
+    assert !rigid_add_hinge_joint_world(mut big, 0u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32))
+}
+
+test "rigid: two-mass distance joint matches the analytic rotating pair with conserved momentum and bounded drift" {
+    // Closed-form witness: two masses, zero gravity, center-anchored distance
+    // joint, purely tangential relative velocity => uniform rotation about the
+    // COM. p_a(t) = (m_b/M) R(w t) d0 ; v_a(t) = (m_b/M)(w x d(t)). The
+    // discrete scheme deviates at first order (chord shot - documented above);
+    // the EXACT pins are the invariants: linear momentum (central impulses +
+    // inverse-mass-weighted projection), constraint containment at the slop
+    // deadband, bounded KE/angular-momentum drift.
+    let w = rigid_world_new()
+    let ma = 2.0f32
+    let mb = 1.0f32
+    let m = ma + mb
+    assert rigid_add_sphere(mut w, 1u64, v3(-0.5f32, 0.0f32, 0.0f32), 0.25f32, ma, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(1.0f32, 0.0f32, 0.0f32), 0.25f32, mb, 0.0f32, 0.0f32, 0.0f32)
+    // d0 = (-1.5, 0, 0); omega = (0,0,0.8); v_rel = omega x d0 = (0,-1.2,0);
+    // V_com = 0: v_a = (mb/m) v_rel = (0,-0.4,0); v_b = -(ma/m) v_rel = (0,0.8,0).
+    w.bodies[0].lin_vel = v3(0.0f32, -0.4f32, 0.0f32)
+    w.bodies[1].lin_vel = v3(0.0f32, 0.8f32, 0.0f32)
+    assert rigid_add_distance_joint_center(mut w, 1u64, 2u64, 1.5f32)
+    let dt = 1.0f32 / 60.0f32
+    let wz = 0.8f32
+    let k = v3(0.0f32, 0.0f32, 1.0f32)
+    let d0 = v3(-1.5f32, 0.0f32, 0.0f32)
+    let ke0 = rigid_kinetic_energy(w)
+    let l0 = rbt_ang_mom(w)
+    let max_dp = 0.0f32
+    let max_dv = 0.0f32
+    let max_len_err = 0.0f32
+    let max_dke = 0.0f32
+    let max_dl = 0.0f32
+    let max_lam = 0.0f32
+    let t = 0u64
+    while t < 240u64 {
+        rigid_step(mut w, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        let nf = (t + 1u64).to_f32() * dt
+        let d_an = rbt_rodrigues(k, wz * nf, d0)
+        let pa_an = v3_scale(d_an, mb / m)
+        let pb_an = v3_scale(d_an, -ma / m)
+        let va_an = v3_scale(v3_cross(k, d_an), wz * mb / m)
+        let vb_an = v3_scale(v3_cross(k, d_an), -wz * ma / m)
+        let ba = w.bodies[0]
+        let bb = w.bodies[1]
+        let dp = std.f32.max(std.f32.abs(ba.pos.x - pa_an.x), std.f32.max(std.f32.abs(ba.pos.y - pa_an.y), std.f32.max(std.f32.abs(ba.pos.z - pa_an.z), std.f32.max(std.f32.abs(bb.pos.x - pb_an.x), std.f32.max(std.f32.abs(bb.pos.y - pb_an.y), std.f32.abs(bb.pos.z - pb_an.z))))))
+        if dp > max_dp { max_dp = dp }
+        let dv = std.f32.max(std.f32.abs(ba.lin_vel.x - va_an.x), std.f32.max(std.f32.abs(ba.lin_vel.y - va_an.y), std.f32.max(std.f32.abs(ba.lin_vel.z - va_an.z), std.f32.max(std.f32.abs(bb.lin_vel.x - vb_an.x), std.f32.max(std.f32.abs(bb.lin_vel.y - vb_an.y), std.f32.abs(bb.lin_vel.z - vb_an.z))))))
+        if dv > max_dv { max_dv = dv }
+        let le = rbt_joint_err(w, 0u64)
+        if le > max_len_err { max_len_err = le }
+        let dke = std.f32.abs(rigid_kinetic_energy(w) - ke0)
+        if dke > max_dke { max_dke = dke }
+        let l1 = rbt_ang_mom(w)
+        let dl = std.f32.max(std.f32.abs(l1.x - l0.x), std.f32.max(std.f32.abs(l1.y - l0.y), std.f32.abs(l1.z - l0.z)))
+        if dl > max_dl { max_dl = dl }
+        let al = std.f32.abs(w.joints[0].lam[0])
+        if al > max_lam { max_lam = al }
+        t = t + 1u64
+    }
+    // Linear momentum: exact lane (central impulses + inverse-mass-weighted
+    // projection both conserve it; MEASURED 0.0).
+    let px = ma * w.bodies[0].lin_vel.x + mb * w.bodies[1].lin_vel.x
+    let py = ma * w.bodies[0].lin_vel.y + mb * w.bodies[1].lin_vel.y
+    let pz = ma * w.bodies[0].lin_vel.z + mb * w.bodies[1].lin_vel.z
+    let mom = std.f32.max(std.f32.abs(px), std.f32.max(std.f32.abs(py), std.f32.abs(pz)))
+    assert mom < 1.0e-5f32
+    // Trajectory bands (measured 0.0353 / 0.0286; margin documented above).
+    assert max_dp < RBT_TOL_JOINT_TRAJ
+    assert max_dv < RBT_TOL_JOINT_TRAJ
+    // Constraint containment at the deadband (measured 0.000999).
+    assert max_len_err < RBT_TOL_JOINT_LEN
+    // Bounded dissipative drift (measured dke 0.0196, dL 0.0241 - the
+    // position projection shifts L at the slop level; the velocity impulses
+    // conserve it exactly).
+    assert max_dke < 0.08f32
+    assert max_dl < 0.10f32
+    // Non-vacuity: the constraint actually fired (chord-flight cancellation;
+    // measured max |lam| ~ 0.011 per step scale).
+    assert max_lam > 1.0e-3f32
+}
+
+test "rigid: world-anchored distance joint - zero-g circular orbit matches the closed form" {
+    // Static anchor + dynamic body: the body orbits the fixed world point at
+    // radius rest - analytic uniform circular motion p(t) = R(w t) d0.
+    let w = rigid_world_new()
+    let anchor = v3(0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_sphere(mut w, 1u64, v3(2.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    // Tangential launch: v = omega x d0 = (0,0,1) x (2,0,0) = (0,2,0).
+    w.bodies[0].lin_vel = v3(0.0f32, 2.0f32, 0.0f32)
+    assert rigid_add_distance_joint_center_world(mut w, 1u64, anchor, 2.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let k = v3(0.0f32, 0.0f32, 1.0f32)
+    let d0 = v3(2.0f32, 0.0f32, 0.0f32)
+    let max_dp = 0.0f32
+    let max_len_err = 0.0f32
+    let max_lam = 0.0f32
+    let t = 0u64
+    while t < 240u64 {
+        rigid_step(mut w, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        let nf = (t + 1u64).to_f32() * dt
+        let p_an = rbt_rodrigues(k, 1.0f32 * nf, d0)
+        let b = w.bodies[0]
+        let dp = std.f32.max(std.f32.abs(b.pos.x - p_an.x), std.f32.max(std.f32.abs(b.pos.y - p_an.y), std.f32.abs(b.pos.z - p_an.z)))
+        if dp > max_dp { max_dp = dp }
+        let le = rbt_joint_err(w, 0u64)
+        if le > max_len_err { max_len_err = le }
+        let al = std.f32.abs(w.joints[0].lam[0])
+        if al > max_lam { max_lam = al }
+        t = t + 1u64
+    }
+    // Trajectory band (measured 0.098; margin documented above).
+    assert max_dp < RBT_TOL_ORBIT_POS
+    // Constraint containment (measured 0.000999).
+    assert max_len_err < RBT_TOL_JOINT_LEN
+    // Non-vacuity: centripetal impulses fired every step (measured ~0.033/step).
+    assert max_lam > 1.0e-3f32
+}
+
+test "rigid: hinge pendulum - energy bounded, anchor held, in-plane, period sanity" {
+    // Box pendulum on a world hinge (axis +Z), released from horizontal at
+    // arm=2, g=20. Pins: total energy bounded (monotonic numerical dissipation
+    // - measured -22.5% over 600 ticks, NO gain), anchor coincidence at the
+    // deadband, out-of-plane deviation ~0 (velocity-level angular enforcement
+    // + exponential-map integration leave no drift channel), period within the
+    // large-amplitude band around the small-angle reference.
+    let w = rigid_world_new()
+    let anchor = v3(0.0f32, 5.0f32, 0.0f32)
+    let g = 20.0f32
+    let arm = 2.0f32
+    assert rigid_add_box(mut w, 1u64, v3(arm, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, anchor, v3(0.0f32, 0.0f32, 1.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -g, 0.0f32)
+    let m = 1.0f32
+    let e0 = rigid_kinetic_energy(w) + m * g * w.bodies[0].pos.y
+    let max_gain = 0.0f32
+    let max_loss = 0.0f32
+    let max_anchor_err = 0.0f32
+    let max_oop = 0.0f32
+    let prev_vx = w.bodies[0].lin_vel.x
+    let flip0 = -1.0f32
+    let flip1 = -1.0f32
+    let n_flips = 0u64
+    let t = 0u64
+    let ticks = 600u64
+    while t < ticks {
+        rigid_step(mut w, dt, gv)
+        let b = w.bodies[0]
+        let e = rigid_kinetic_energy(w) + m * g * b.pos.y
+        let de = e - e0
+        if de > max_gain { max_gain = de }
+        if -de > max_loss { max_loss = -de }
+        let ae = rbt_joint_err(w, 0u64)
+        if ae > max_anchor_err { max_anchor_err = ae }
+        let oop = std.f32.abs(b.pos.z - anchor.z)
+        if oop > max_oop { max_oop = oop }
+        let vx = b.lin_vel.x
+        if (prev_vx < 0.0f32) && (vx >= 0.0f32) {
+            if n_flips == 0u64 {
+                flip0 = t.to_f32() * dt
+            } else { if n_flips == 1u64 { flip1 = t.to_f32() * dt } }
+            n_flips = n_flips + 1u64
+        }
+        prev_vx = vx
+        t = t + 1u64
+    }
+    // Energy: no gain beyond rounding; loss bounded (measured 22.48).
+    assert max_gain < 1.0f32
+    assert max_loss < RBT_TOL_PEND_ENERGY
+    // Anchor coincidence at the deadband (measured 0.000999).
+    assert max_anchor_err < RBT_TOL_JOINT_LEN
+    // In-plane: the hinge axis is z; out-of-plane deviation measured 0.0.
+    assert max_oop < 1.0e-4f32
+    // Period: measured 2.266 s. The small-angle reference is 2*pi*sqrt(arm/g)
+    // = 1.986 s - a LOWER reference: the 90-degree amplitude pushes the true
+    // continuum period up ~18% (elliptic-integral correction), while the
+    // discrete chord-shot scheme partially offsets it; the measured value sits
+    // +14% above the small-angle reference. Band [2.1, 2.5] pins the sanity.
+    assert n_flips >= 3u64
+    let t_period = flip1 - flip0
+    assert t_period > 2.1f32
+    assert t_period < 2.5f32
+}
+
+test "rigid: hinge allows exact free spin about its axis and suppresses off-axis spin" {
+    // Scenario A (closed form): world-hinged box given PURE spin about the
+    // hinge axis PLUS the matching orbital velocity => steady rotation about
+    // the anchor: p(t) = anchor + R(w t) d0. The angular rows must stay inert
+    // (w is axis-aligned) and the point-to-point rows hold the anchor.
+    let w = rigid_world_new()
+    let anchor = v3(0.0f32, 5.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 1u64, v3(2.0f32, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, anchor, v3(0.0f32, 0.0f32, 1.0f32))
+    w.bodies[0].ang_vel = v3(0.0f32, 0.0f32, 3.0f32)
+    // Steady rotation needs the ORBITAL velocity too: v = omega x (center -
+    // anchor) = (0,0,3) x (2,0,0) = (0,6,0). Spin-only launch makes the
+    // constraint legitimately convert spin into orbit (a transient) - not the
+    // steady-state witness.
+    w.bodies[0].lin_vel = v3(0.0f32, 6.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let kz = v3(0.0f32, 0.0f32, 1.0f32)
+    let d0 = v3(2.0f32, 0.0f32, 0.0f32)
+    let max_dp = 0.0f32
+    let max_dw = 0.0f32
+    let max_ae = 0.0f32
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        let nf = (t + 1u64).to_f32() * dt
+        let p_an = v3_add(anchor, rbt_rodrigues(kz, 3.0f32 * nf, d0))
+        let b = w.bodies[0]
+        let dp = std.f32.max(std.f32.abs(b.pos.x - p_an.x), std.f32.max(std.f32.abs(b.pos.y - p_an.y), std.f32.abs(b.pos.z - p_an.z)))
+        if dp > max_dp { max_dp = dp }
+        let dw = std.f32.abs(b.ang_vel.z - 3.0f32)
+        if dw > max_dw { max_dw = dw }
+        let ae = rbt_joint_err(w, 0u64)
+        if ae > max_ae { max_ae = ae }
+        t = t + 1u64
+    }
+    // Bands (measured 0.695 / 0.376 / 0.000998; lever-arm amplification
+    // documented in the suite header).
+    assert max_dp < RBT_TOL_HINGE_SPIN_POS
+    assert max_dw < RBT_TOL_HINGE_SPIN_W
+    assert max_ae < RBT_TOL_JOINT_LEN
+    // Scenario B: spin kick PERPENDICULAR to the axis (w = (3,0,0) along -t2)
+    // must be suppressed by the angular rows - measured EXACTLY 0 residual
+    // (single-row convergence + deadband), anchor untouched (the perpendicular
+    // spin axis passes through the anchor point: w x r_a = 0, linear rows
+    // inert).
+    let w2 = rigid_world_new()
+    assert rigid_add_box(mut w2, 1u64, v3(2.0f32, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w2, 1u64, anchor, v3(0.0f32, 0.0f32, 1.0f32))
+    w2.bodies[0].ang_vel = v3(3.0f32, 0.0f32, 0.0f32)
+    let max_perp = 0.0f32
+    let max_ae2 = 0.0f32
+    let t2 = 0u64
+    while t2 < 60u64 {
+        rigid_step(mut w2, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        let b2 = w2.bodies[0]
+        // Perp components about t1=(0,1,0) / t2=(-1,0,0) (the basis for axis z).
+        let p1 = std.f32.abs(b2.ang_vel.y)
+        let p2 = std.f32.abs(b2.ang_vel.x)
+        if p1 > max_perp { max_perp = p1 }
+        if p2 > max_perp { max_perp = p2 }
+        let ae2 = rbt_joint_err(w2, 0u64)
+        if ae2 > max_ae2 { max_ae2 = ae2 }
+        t2 = t2 + 1u64
+    }
+    assert max_perp < 1.0e-6f32
+    assert max_ae2 < RBT_TOL_JOINT_LEN
+}
+
+test "rigid: hanging chain holds stretch containment dynamically and never sleeps without contact" {
+    // World anchor + 3 boxes in a column (center-anchored distance joints,
+    // rest 1.0, g=20). Pins: total stretch contained (measured 0.0109 over
+    // 3 joints - slop + per-link compliance), the bottom box hangs at the
+    // expected height band, and the documented sleep semantics: a purely
+    // jointed body NEVER sleeps (the sleep gate stays contact-gated - joints
+    // do not mark had_contact).
+    let w = rigid_world_new()
+    let anchor = v3(0.0f32, 10.0f32, 0.0f32)
+    let g = 20.0f32
+    assert rigid_add_box(mut w, 0u64, v3(0.0f32, 9.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 7.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut w, 0u64, anchor, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 0u64, 1u64, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 1u64, 2u64, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -g, 0.0f32)
+    let max_stretch = 0.0f32
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, dt, gv)
+        let st = 0.0f32
+        let ji = 0u64
+        while ji < w.joints.len() {
+            let e = rbt_joint_err(w, ji)
+            st = st + e
+            ji = ji + 1u64
+        }
+        if st > max_stretch { max_stretch = st }
+        t = t + 1u64
+    }
+    // Stretch contained (measured 0.0109; margin documented above).
+    assert max_stretch < RBT_TOL_CHAIN_STRETCH
+    // Non-vacuity: the joints actually loaded (measured max > slop).
+    assert max_stretch > RIGID_JOINT_SLOP
+    // Bottom box hangs at the equilibrium band (measured 6.989 = 7.0 - stretch).
+    let bottom_y = w.bodies[2].pos.y
+    assert bottom_y > 6.9f32
+    assert bottom_y < 7.05f32
+    // Sleep semantics: no contacts in this world => nobody ever sleeps.
+    assert !w.bodies[0].sleeping
+    assert !w.bodies[1].sleeping
+    assert !w.bodies[2].sleeping
+}
+
+test "rigid: loaded ground chain settles to frozen sleep with sub-slop stretch" {
+    // Three boxes resting on the ground in a row (half 0.4, centers 1.0
+    // apart), adjacent center-anchored distance joints (rest 1.0), middle box
+    // kicked laterally at 2 m/s so the joints LOAD. Pins: settle to full
+    // sleep (measured tick 13), worst stretch sub-slop (measured 0.000909),
+    // final span held (measured 1.999), frozen afterwards.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let g = 20.0f32
+    let i = 0u64
+    while i < 3u64 {
+        assert rigid_add_box(mut w, i, v3(i.to_f32(), 0.5f32, 0.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_distance_joint_center(mut w, 0u64, 1u64, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 1u64, 2u64, 1.0f32)
+    w.bodies[1].lin_vel = v3(2.0f32, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -g, 0.0f32)
+    let settled_at = 0u64
+    let max_stretch = 0.0f32
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut w, dt, gv)
+        let e0 = rbt_joint_err(w, 0u64)
+        let e1 = rbt_joint_err(w, 1u64)
+        if e0 > max_stretch { max_stretch = e0 }
+        if e1 > max_stretch { max_stretch = e1 }
+        if settled_at == 0u64 {
+            let all_s = w.bodies[0].sleeping && w.bodies[1].sleeping && w.bodies[2].sleeping
+            if all_s { settled_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // Settled within budget (measured 13).
+    assert settled_at > 0u64
+    assert settled_at < 60u64
+    // Sub-slop stretch under load (measured 0.000909).
+    assert max_stretch < RBT_TOL_GCHAIN_STRETCH
+    // Span held (measured 1.999).
+    let span = v3_len(v3_sub(w.bodies[2].pos, w.bodies[0].pos))
+    assert span > 1.9f32
+    assert span < 2.1f32
+    // Frozen: 30 further ticks change NOTHING (all asleep, joint idle) -
+    // element-wise body-lane comparison (the tick lane advances by design).
+    let snap = rigid_snapshot(w)
+    let q = 0u64
+    while q < 30u64 {
+        rigid_step(mut w, dt, gv)
+        q = q + 1u64
+    }
+    let fi = 0u64
+    while fi < w.bodies.len() {
+        assert rbt_body_frozen(w.bodies[fi], snap.bodies[fi])
+        fi = fi + 1u64
+    }
+    assert w.cache.len() == snap.cache.len()
+}
+
+test "rigid: jointed body knocked by a free body holds the constraint through impact" {
+    // A hanging chain (world anchor + 2 boxes) struck by a free 2 kg box at
+    // 10 m/s: the joints must hold through the impact (no stretch explosion),
+    // the chain swings (the impact transferred), and speeds stay contained.
+    let w = rigid_world_new()
+    let anchor = v3(0.0f32, 6.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 0u64, v3(0.0f32, 5.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 4.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_distance_joint_center_world(mut w, 0u64, anchor, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 0u64, 1u64, 1.0f32)
+    // Bullet at z-offset 0.1: hits the bottom box off the swing plane's
+    // centerline, transferring momentum into a swing.
+    assert rigid_add_box(mut w, 2u64, v3(-3.0f32, 4.0f32, 0.1f32), v3(0.25f32, 0.25f32, 0.25f32), 2.0f32, 0.0f32, 0.0f32, 0.0f32)
+    w.bodies[2].lin_vel = v3(10.0f32, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let max_stretch = 0.0f32
+    let max_speed = 0.0f32
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        let e0 = rbt_joint_err(w, 0u64)
+        let e1 = rbt_joint_err(w, 1u64)
+        if e0 > max_stretch { max_stretch = e0 }
+        if e1 > max_stretch { max_stretch = e1 }
+        let sp = v3_len(w.bodies[0].lin_vel)
+        if sp > max_speed { max_speed = sp }
+        t = t + 1u64
+    }
+    // Constraint held through impact (measured 0.00142; margin documented).
+    assert max_stretch < RBT_TOL_IMPACT_STRETCH
+    // Non-vacuity: the joints loaded beyond the deadband during the impact.
+    assert max_stretch > 5.0e-4f32
+    // No energy explosion (measured peak chain speed 5.47 m/s from a 10 m/s
+    // 2 kg bullet into a 1 kg chain link - momentum-sharing scale).
+    assert max_speed < 10.0f32
+    // The chain actually swung (measured x displacement 0.244).
+    assert std.f32.abs(w.bodies[0].pos.x) > 0.1f32
+}
+
+test "rigid: jointed sleeper acts as a frozen anchor (pinned sleep semantics)" {
+    // The B7 sleep decision, pinned: a sleeping body attached by a joint is a
+    // FULL FROZEN ANCHOR (zero share, zero impulse received - the sleeper-
+    // leak-fix philosophy extended to joints); joints do NOT wake anyone.
+    // Phase 1: two grounded boxes joined at rest 1.0 both fall asleep.
+    // Phase 2: both sleepers = joint no-op, state bit-stable.
+    // Phase 3: wake ONE partner with an explicit impulse; it moves against
+    // the frozen anchor while the sleeper's state stays BIT-identical and the
+    // constraint stays contained.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 0u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 1u64, v3(1.0f32, 0.5f32, 0.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 0u64, 1u64, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -20.0f32, 0.0f32)
+    let t = 0u64
+    while t < 40u64 {
+        rigid_step(mut w, dt, gv)
+        t = t + 1u64
+    }
+    // Phase 1: both asleep (grounded + quiet).
+    assert w.bodies[0].sleeping
+    assert w.bodies[1].sleeping
+    // Phase 2: both sleepers = no-op; 30 further ticks change NOTHING
+    // (element-wise body lanes; the tick lane advances by design).
+    let snap2 = rigid_snapshot(w)
+    let q = 0u64
+    while q < 30u64 {
+        rigid_step(mut w, dt, gv)
+        q = q + 1u64
+    }
+    let s2i = 0u64
+    while s2i < w.bodies.len() {
+        assert rbt_body_frozen(w.bodies[s2i], snap2.bodies[s2i])
+        s2i = s2i + 1u64
+    }
+    assert w.cache.len() == snap2.cache.len()
+    // Phase 3: wake body 1 with an explicit impulse (the sanctioned wake
+    // source); body 0 must stay BIT-frozen while body 1 moves against it.
+    let a_before = w.bodies[0]
+    assert rigid_apply_impulse(mut w, 1u64, v3(2.0f32, 0.0f32, 0.0f32))
+    assert !w.bodies[1].sleeping
+    let max_err = 0.0f32
+    let max_speed = 0.0f32
+    let r = 0u64
+    while r < 120u64 {
+        rigid_step(mut w, dt, gv)
+        let e = rbt_joint_err(w, 0u64)
+        if e > max_err { max_err = e }
+        let sp = v3_len(w.bodies[1].lin_vel)
+        if sp > max_speed { max_speed = sp }
+        // The sleeper's state is BIT-identical every step (frozen anchor:
+        // zero share in the velocity solve AND the position projection; no
+        // wake path - joints never wake, ground/static contacts never wake).
+        let a_now = w.bodies[0]
+        assert a_now.pos.x == a_before.pos.x && a_now.pos.y == a_before.pos.y && a_now.pos.z == a_before.pos.z
+        assert a_now.lin_vel.x == 0.0f32 && a_now.lin_vel.y == 0.0f32 && a_now.lin_vel.z == 0.0f32
+        assert a_now.sleeping
+        r = r + 1u64
+    }
+    // Constraint contained against the frozen anchor (the awake partner
+    // absorbs the full correction share).
+    assert max_err < 0.05f32
+    // The woken partner stayed contained (no explosion from the anchor fight).
+    assert max_speed < 5.0f32
+}
+
+test "rigid: joint determinism - double-run bit-identical every step and snapshot replay" {
+    // Determinism paramount: a mixed joint world (hanging chain + hinged
+    // pendulum + grounded chain - contacts AND joints AND sleep together)
+    // stepped by two independently constructed twins stays bit-identical
+    // EVERY step (element-wise rigid_states_equal - never folded hashes), and
+    // a mid-run snapshot restores and replays identically.
+    let wa = rbt_mixed_world()
+    let wb = rbt_mixed_world()
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -20.0f32, 0.0f32)
+    let t = 0u64
+    while t < 200u64 {
+        rigid_step(mut wa, dt, gv)
+        rigid_step(mut wb, dt, gv)
+        assert rigid_states_equal(wa, wb)
+        t = t + 1u64
+    }
+    // Snapshot/restore replays identically under joints.
+    let snap = rigid_snapshot(wa)
+    let rc = rigid_world_new()
+    rigid_restore(mut rc, snap)
+    assert rigid_states_equal(rc, snap)
+    let u = 0u64
+    while u < 40u64 {
+        rigid_step(mut wa, dt, gv)
+        rigid_step(mut rc, dt, gv)
+        assert rigid_states_equal(wa, rc)
+        u = u + 1u64
+    }
+}
+
+/// Mixed joint world builder (called once per twin - independent
+/// constructions): hanging chain (3 boxes, world anchor, no ground contact)
+/// + hinged pendulum box + grounded chain (3 boxes, 2 joints, ground).
+fn rbt_mixed_world() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    // Hanging chain (bodies 0-2, high up - no ground interaction).
+    assert rigid_add_box(mut w, 0u64, v3(0.0f32, 9.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 7.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut w, 0u64, v3(0.0f32, 10.0f32, 0.0f32), 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 0u64, 1u64, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 1u64, 2u64, 1.0f32)
+    // Pendulum (body 3, world hinge, offset in x so it swings).
+    assert rigid_add_box(mut w, 3u64, v3(2.0f32, 9.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 3u64, v3(0.0f32, 9.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    // Grounded chain (bodies 4-6).
+    assert rigid_add_box(mut w, 4u64, v3(0.0f32, 0.5f32, 3.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 5u64, v3(1.0f32, 0.5f32, 3.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 6u64, v3(2.0f32, 0.5f32, 3.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 4u64, 5u64, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 5u64, 6u64, 1.0f32)
+    return w
+}
+
+test "rigid: joint CCD interaction - substeps > 1 with the constraint held per substep" {
+    // The critical CCD interaction: joint impulses apply PER SUBSTEP (the
+    // solve lives inside rb_step_once, accumulators reset per substep). A
+    // fast orbiting body fires the displacement gate (N > 1); the constraint
+    // must stay contained element-wise EVERY step under subdivision.
+    let w = rigid_world_new()
+    assert rigid_add_sphere(mut w, 1u64, v3(1.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    // v=60 tangential at r=1: sweep 1.0 > budget 0.5 => N = 3.
+    w.bodies[0].lin_vel = v3(0.0f32, 60.0f32, 0.0f32)
+    assert rigid_add_distance_joint_center_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let max_len_err = 0.0f32
+    let max_nsub = 0u64
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        let le = rbt_joint_err(w, 0u64)
+        if le > max_len_err { max_len_err = le }
+        if w.last_substeps > max_nsub { max_nsub = w.last_substeps }
+        t = t + 1u64
+    }
+    // Non-vacuity: the gate FIRED (measured N=3).
+    assert max_nsub > 1u64
+    // Containment under subdivision (measured 0.0031; margin documented).
+    assert max_len_err < RBT_TOL_CCD_JOINT
+}
+
+test "rigid: joints do not touch the warm cache - lifecycle invariants hold with joints active" {
+    // Structural non-interference, pinned two ways:
+    // (a) a joint-only world (no contacts possible) keeps an EMPTY cache for
+    //     its whole life - the joint code paths never write cache lanes;
+    // (b) a mixed world (contacts + joints) keeps the full cache lifecycle:
+    //     box-kind records only, non-negative normal accumulators, no sleeper
+    //     records, unique (fid, kind) keys - every step.
+    // Phase (a): hanging chain.
+    let wa = rigid_world_new()
+    assert rigid_add_box(mut wa, 0u64, v3(0.0f32, 9.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut wa, 1u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut wa, 0u64, v3(0.0f32, 10.0f32, 0.0f32), 1.0f32)
+    assert rigid_add_distance_joint_center(mut wa, 0u64, 1u64, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -20.0f32, 0.0f32)
+    let t = 0u64
+    while t < 100u64 {
+        rigid_step(mut wa, dt, gv)
+        // No contacts exist in this world => the cache stays empty.
+        assert wa.cache.len() == 0u64
+        assert wa.last_contacts == 0u64
+        t = t + 1u64
+    }
+    // Phase (b): grounded chain (kind-4 ground contacts + joints).
+    let wb = rigid_world_new()
+    rigid_set_ground(mut wb, 0.0f32)
+    wb.static_restitution = 0.0f32
+    wb.static_friction = 0.5f32
+    let i = 0u64
+    while i < 3u64 {
+        assert rigid_add_box(mut wb, i, v3(i.to_f32(), 0.5f32, 0.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_distance_joint_center(mut wb, 0u64, 1u64, 1.0f32)
+    assert rigid_add_distance_joint_center(mut wb, 1u64, 2u64, 1.0f32)
+    wb.bodies[1].lin_vel = v3(2.0f32, 0.0f32, 0.0f32)
+    let saw_contact = false
+    let t2 = 0u64
+    while t2 < 150u64 {
+        rigid_step(mut wb, dt, gv)
+        // Cache invariants (mirroring the prop suite's structural checks).
+        let ci = 0u64
+        while ci < wb.cache.len() {
+            let rec = wb.cache[ci]
+            assert rec.kind >= 3u64 && rec.kind <= 6u64
+            let pi = 0u64
+            while pi < 4u64 {
+                assert rec.pn[pi] >= 0.0f32
+                pi = pi + 1u64
+            }
+            let ai = rec.fid / 1024u64
+            assert !(ai < wb.bodies.len()) || !wb.bodies[ai].sleeping
+            let cj = 0u64
+            while cj < ci {
+                assert !(wb.cache[cj].fid == rec.fid && wb.cache[cj].kind == rec.kind)
+                cj = cj + 1u64
+            }
+            ci = ci + 1u64
+        }
+        if wb.last_contacts > 0u64 { saw_contact = true }
+        t2 = t2 + 1u64
+    }
+    // Non-vacuity: contacts actually happened alongside the joints.
+    assert saw_contact
+}
+
+/// State-vec witness base world: ground + one box (identical construction
+/// for the plain and jointed twins).
+fn rbt_statevec_base_world() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    return w
+}
+
+test "rigid: joint state-vec lanes append without disturbing the pinned joint-less layout" {
+    // The conditional-append pattern (box shape lanes precedent): joint-less
+    // worlds keep the pinned layout exactly; each joint appends 13 lanes
+    // (kind, a, b, milli(la.xyz), milli(lb.xyz), milli(rest), milli(axis.xyz))
+    // AFTER the statics.
+    let wp = rbt_statevec_base_world()
+    let wj = rbt_statevec_base_world()
+    assert rigid_add_distance_joint_center_world(mut wj, 1u64, v3(0.0f32, 2.5f32, 0.0f32), 2.0f32)
+    let vp = rigid_state_vec(wp)
+    let vj = rigid_state_vec(wj)
+    // Delta: exactly 13 lanes per joint, appended at the tail.
+    assert vj.len() == vp.len() + 13u64
+    let base = vp.len()
+    assert vj[base] == RB_JOINT_DISTANCE
+    assert vj[base + 1u64] == 0u64
+    assert vj[base + 2u64] == RIGID_JOINT_WORLD
+    // milli lanes carry the rb_state_milli +1e7 bias: milli(0) = 10000000,
+    // milli(2.5) = 10002500, milli(2.0) = 10002000. la = 0 (center anchor),
+    // lb = the world anchor point (0, 2.5, 0), rest = 2.0, axis = 0.
+    assert vj[base + 3u64] == 10000000u64
+    assert vj[base + 4u64] == 10000000u64
+    assert vj[base + 5u64] == 10000000u64
+    assert vj[base + 6u64] == 10000000u64
+    assert vj[base + 7u64] == 10002500u64
+    assert vj[base + 8u64] == 10000000u64
+    assert vj[base + 9u64] == 10002000u64
+    assert vj[base + 10u64] == 10000000u64
+    assert vj[base + 11u64] == 10000000u64
+    assert vj[base + 12u64] == 10000000u64
+    // The joint-less prefix is UNCHANGED (element-wise).
+    let i = 0u64
+    while i < base {
+        assert vj[i] == vp[i]
+        i = i + 1u64
+    }
+}
+
+test "rigid: sphere-bodied joints use the joint pass beside the frozen contact solver" {
+    // The frozen-path boundary, pinned: joints attaching to SPHERE bodies run
+    // through the NEW joint pass only - the kinds 0/1/2 contact solver stays
+    // byte-identical. Witness (a): a sphere pendulum (world hinge on a
+    // sphere) swings with the anchor held and energy bounded. Witness (b): a
+    // head-on sphere collision reproduces the closed-form 1D restitution
+    // solution EXACTLY (within the existing suite's tolerance) in a world
+    // where OTHER spheres carry joints - the joint pass cannot perturb the
+    // frozen solver.
+    // (a) Sphere pendulum.
+    let w = rigid_world_new()
+    let anchor = v3(0.0f32, 5.0f32, 0.0f32)
+    assert rigid_add_sphere(mut w, 1u64, v3(2.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, anchor, v3(0.0f32, 0.0f32, 1.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -20.0f32, 0.0f32)
+    let m = 1.0f32
+    let e0 = rigid_kinetic_energy(w) + m * 20.0f32 * w.bodies[0].pos.y
+    let max_gain = 0.0f32
+    let max_anchor_err = 0.0f32
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, dt, gv)
+        let b = w.bodies[0]
+        let e = rigid_kinetic_energy(w) + m * 20.0f32 * b.pos.y
+        let de = e - e0
+        if de > max_gain { max_gain = de }
+        let ae = rbt_joint_err(w, 0u64)
+        if ae > max_anchor_err { max_anchor_err = ae }
+        t = t + 1u64
+    }
+    assert max_gain < 1.0f32
+    assert max_anchor_err < RBT_TOL_JOINT_LEN
+    // (b) Frozen-solver neutrality: head-on pair (m1=2 v1=+3; m2=1 v2=-1;
+    // e=0.8 => 0.6 / 3.8) with TWO extra jointed spheres far away.
+    let wc = rigid_world_new()
+    assert rigid_add_sphere(mut wc, 1u64, v3(-0.6f32, 0.0f32, 0.0f32), 0.5f32, 2.0f32, 0.8f32, 0.0f32, 0.0f32)
+    assert rigid_add_sphere(mut wc, 2u64, v3(0.6f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.8f32, 0.0f32, 0.0f32)
+    wc.bodies[0].lin_vel = v3(3.0f32, 0.0f32, 0.0f32)
+    wc.bodies[1].lin_vel = v3(-1.0f32, 0.0f32, 0.0f32)
+    // Distant jointed pair (never interacts with the collision pair).
+    assert rigid_add_sphere(mut wc, 3u64, v3(50.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_sphere(mut wc, 4u64, v3(52.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_distance_joint_center(mut wc, 3u64, 4u64, 2.0f32)
+    let t2 = 0u64
+    while t2 < 60u64 && wc.last_contacts == 0u64 {
+        rigid_step(mut wc, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        t2 = t2 + 1u64
+    }
+    let v1 = wc.bodies[0].lin_vel.x
+    let v2 = wc.bodies[1].lin_vel.x
+    assert rbt_close(v1, 0.6f32, 1.0e-4f32)
+    assert rbt_close(v2, 3.8f32, 1.0e-4f32)
+}

@@ -23,9 +23,16 @@ namespace niubee.runtime
 //      flag, byteStride bufferViews), materials (pbrMetallicRoughness
 //      baseColorFactor/metallicFactor/roughnessFactor + emissiveFactor ->
 //      GltfMat; gltf_mat_to_def maps onto MaterialDef with pbr_enabled).
+//      TEXTURES (texture pipeline arc): samplers/textures/images tables
+//      parsed + validated; a material's baseColorTexture resolves through
+//      texture -> source image -> bufferView (or data-URI) bytes, which are
+//      PNG-decoded via png_decode into GltfTex { w, h, RGBA8 pixels, raw
+//      sampler enums }. GltfMat.base_tex indexes GltfImport.texs (-1 none).
 // IGNORED-WITH-REPORT: extra vertex attributes (TANGENT, COLOR_0, ...),
 //      extensionsUsed declarations, animations, textures/images/samplers
-//      (baseColorTexture factors-only fallback).
+//      (aggregate table-present report; a baseColorTexture whose PNG payload
+//      fails to decode falls back to factors WITH a per-material report -
+//      see GLTF_R_TEXTURE_SKIPPED semantics below).
 // FAIL-CLOSED (refusals): draco/object-level extensions, extensionsRequired,
 //      node.skin/weights, sparse accessors, non-triangle primitive modes,
 //      oversized-index overflow classes, every structural error below.
@@ -33,9 +40,17 @@ namespace niubee.runtime
 // ---------------------------------------------------------------------------
 // DEFERRALS (v1, documented - follow-up candidates)
 // ---------------------------------------------------------------------------
-// - Textures/images/samplers: factors-only material mapping; texture data is
-//   reported (GLTF_R_TEXTURE_SKIPPED) and dropped. No UV remap beyond
-//   passthrough.
+// - Texture FORMATS beyond PNG: image/jpeg, image/webp and unknown mimeTypes
+//   refuse (GLTF_E_TEXTURE) rather than silently dropping - v1 decodes PNG
+//   only (see png_decode.blood for the JPEG deferral rationale). No UV remap
+//   beyond passthrough. Sampler state is EXTRACTED + VALIDATED (raw glTF
+//   enums on GltfTex) but the host upload lane samples with its fixed
+//   LINEAR/LINEAR + repeat sampler today; per-texture sampler APPLICATION is
+//   a documented follow-up (would need a host-side sampler parameter).
+// - Texture slots other than baseColorTexture (metallicRoughnessTexture,
+//   normalTexture, occlusionTexture, emissiveTexture): still ignored WITHOUT
+//   report (status quo; baseColorTexture is the witnessed v1 slot).
+// - Mipmaps: OUT (png_decode is single-level; the host lane samples level 0).
 // - Extensions: KHR_materials_* (unlit/emissive_strength/etc), KHR_draco_
 //   mesh_compression, animation/skin extensions. extensionsRequired or any
 //   object-level "extensions" usage refuses (GLTF_E_EXTENSION); decorative
@@ -135,6 +150,17 @@ namespace niubee.runtime
 //  25  GLTF_E_QUAT        zero-length rotation quaternion
 //  26  GLTF_E_INDICES     index count not a multiple of 3 / index value OOR
 //  27  GLTF_E_CHUNKFULL   defensive: chunk exceeded Mesh capacity (unreachable)
+//  28  GLTF_E_TEXTURE     malformed texture reference chain or table:
+//                         baseColorTexture object/index invalid, texture/
+//                         source/sampler/image/bufferView index out of
+//                         range, image without bufferView-or-uri, missing
+//                         or non-PNG mimeType, invalid sampler enum values.
+//                         (Image URI handling mirrors buffers exactly: an
+//                         external uri refuses GLTF_E_EXT_URI, a malformed
+//                         data URI refuses GLTF_E_DATA_URI.) A texture whose
+//                         PNG PAYLOAD fails to decode is NOT a refusal: it
+//                         reports GLTF_R_TEXTURE_SKIPPED and falls back to
+//                         factors (graceful degradation, oracle-pinned).
 
 pub const GLTF_OK: u64 = 0u64
 pub const GLTF_E_TRUNCATED: u64 = 1u64
@@ -162,10 +188,16 @@ pub const GLTF_E_STRIDE: u64 = 23u64
 pub const GLTF_E_QUAT: u64 = 25u64
 pub const GLTF_E_INDICES: u64 = 26u64
 pub const GLTF_E_CHUNKFULL: u64 = 27u64
+pub const GLTF_E_TEXTURE: u64 = 28u64
 
 /// Report kinds (skip-with-report entries; NOT refusals).
 pub const GLTF_R_ATTR_IGNORED: u64 = 0u64
 pub const GLTF_R_EXT_DECLARED: u64 = 1u64
+/// Texture data skipped, factors fallback in effect. Fires (a) per material
+/// when its baseColorTexture's PNG payload fails to decode, and (b) as an
+/// aggregate diagnostic whenever the top-level textures/images/samplers
+/// tables are non-empty (status-quo condition, kept stable across the
+/// texture-pipeline arc).
 pub const GLTF_R_TEXTURE_SKIPPED: u64 = 2u64
 pub const GLTF_R_ANIMATION_SKIPPED: u64 = 3u64
 pub const GLTF_R_EMPTY_MESH: u64 = 4u64
@@ -203,6 +235,31 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
     pub emission_r: f32
     pub emission_g: f32
     pub emission_b: f32
+    /// Index into GltfImport.texs of the resolved baseColorTexture (-1 = no
+    /// baseColorTexture, or its PNG payload failed to decode -> factors
+    /// fallback with a GLTF_R_TEXTURE_SKIPPED report).
+    pub base_tex: i64
+}
+
+/// One extracted texture image: decoded RGBA8 pixels (w*h*4 bytes, row-major,
+/// top row first - PNG row order == engine UV v order, no flip) plus the raw
+/// glTF sampler enums (spec defaults applied when the texture references no
+/// sampler). Consumers: the sw3d lane takes `rgba` as its atlas directly; the
+/// host upload lane takes it as nh_upload_atlas pixel bytes (RGBA8). Sampler
+/// APPLICATION on the host is a documented follow-up (the host sampler is
+/// fixed LINEAR/LINEAR + repeat today).
+pub struct GltfTex {
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+    /// Raw glTF wrap enum: 10497 repeat (spec default), 33071 clamp-to-edge,
+    /// 33648 mirrored repeat.
+    pub wrap_s: i64
+    pub wrap_t: i64
+    /// Raw glTF filter enums: mag in {9728 nearest, 9985 linear}; min in
+    /// {9728, 9984, 9985, 9986, 9987}.
+    pub min_filter: i64
+    pub mag_filter: i64
 }
 
 /// One reachable glTF node. parent is an index into THIS import's nodes list
@@ -237,6 +294,9 @@ pub struct GltfImport {
     pub meshes: Vec<GltfMeshRec>
     pub mats: Vec<GltfMat>
     pub reports: Vec<GltfReport>
+    /// Extracted baseColorTexture images (decoded PNG pixels + sampler state),
+    /// indexed by GltfMat.base_tex. Empty when no material resolved a texture.
+    pub texs: Vec<GltfTex>
 }
 
 // ---------------------------------------------------------------------------
@@ -293,6 +353,35 @@ struct GtNodeRaw {
     pub local: Mat4
 }
 
+/// One parsed samplers[] entry (validated raw enums; spec defaults applied
+/// for absent fields at resolve time).
+@derive(Copy)
+struct GtSampler {
+    pub wrap_s: i64
+    pub wrap_t: i64
+    pub min_filter: i64
+    pub mag_filter: i64
+}
+
+/// One parsed textures[] entry.
+@derive(Copy)
+struct GtTexRef {
+    /// Source image index (-1 = absent: legal-but-empty texture).
+    pub source: i64
+    /// Sampler index (-1 = absent: spec-default sampler).
+    pub sampler: i64
+}
+
+/// One parsed images[] entry (bytes resolved in the build phase).
+struct GtImgRef {
+    /// bufferView index (-1 = uri form).
+    pub bv: i64
+    /// data URI string ("" = bufferView form).
+    pub uri: str
+    /// mimeType as declared ("" = absent).
+    pub mime: str
+}
+
 struct GtParsed {
     pub bufs: Vec<GtBuf>
     pub bvs: Vec<GtBv>
@@ -300,6 +389,11 @@ struct GtParsed {
     pub meshes: Vec<GtMeshRaw>
     pub nodes: Vec<GtNodeRaw>
     pub mats: Vec<GltfMat>
+    pub samplers: Vec<GtSampler>
+    pub texrefs: Vec<GtTexRef>
+    pub imgrefs: Vec<GtImgRef>
+    /// Per-material baseColorTexture texture index (-1 = none).
+    pub mats_tex: Vec<i64>
     pub roots: Vec<u64>
     pub reports: Vec<GltfReport>
 }
@@ -650,6 +744,71 @@ fn gt_arr(n: std.json.DocNode, key: str, mut err: u64) -> Option<std.json.DocNod
 
 fn gt_finite(x: f64) -> bool {
     return std.f32.is_finite(x.to_f32())
+}
+
+// ---- texture-table field adapters (texture pipeline arc) ----
+// Wrong-typed values refuse GLTF_E_FIELD (structural class, consistent with
+// the other adapters); present-but-invalid ENUM values refuse GLTF_E_TEXTURE
+// (the texture-reference class). Spec defaults apply for absent fields.
+
+/// wrapS/wrapT: 10497 repeat (spec default), 33071 clamp-to-edge,
+/// 33648 mirrored repeat.
+fn gt_wrapf(n: std.json.DocNode, key: str, def: i64, mut err: u64) -> i64 {
+    let f = n.get(key)
+    if f.is_none() { return def }
+    if f is .Some(fn_) {
+        let v = fn_.as_i64()
+        if v.is_none() {
+            err = GLTF_E_FIELD
+            return def
+        }
+        if v is .Some(x) {
+            if x == 10497i64 || x == 33071i64 || x == 33648i64 { return x }
+            err = GLTF_E_TEXTURE
+            return def
+        }
+    }
+    return def
+}
+
+/// minFilter: 9728 nearest, 9984 nearest-mip-nearest, 9985 linear,
+/// 9986 linear-mip-nearest, 9987 nearest-mip-linear (spec default).
+fn gt_minf(n: std.json.DocNode, key: str, def: i64, mut err: u64) -> i64 {
+    let f = n.get(key)
+    if f.is_none() { return def }
+    if f is .Some(fn_) {
+        let v = fn_.as_i64()
+        if v.is_none() {
+            err = GLTF_E_FIELD
+            return def
+        }
+        if v is .Some(x) {
+            if x == 9728i64 || x == 9984i64 || x == 9985i64 || x == 9986i64 || x == 9987i64 { return x }
+            err = GLTF_E_TEXTURE
+            return def
+        }
+    }
+    return def
+}
+
+/// magFilter: 9728 nearest or 9985 linear ONLY (spec default 9985); mipmap
+/// filters are illegal for magnification.
+fn gt_magf(n: std.json.DocNode, key: str, def: i64, mut err: u64) -> i64 {
+    let f = n.get(key)
+    if f.is_none() { return def }
+    if f is .Some(fn_) {
+        let v = fn_.as_i64()
+        if v.is_none() {
+            err = GLTF_E_FIELD
+            return def
+        }
+        if v is .Some(x) {
+            if x == 9728i64 || x == 9985i64 { return x }
+            err = GLTF_E_TEXTURE
+            return def
+        }
+    }
+    return def
 }
 
 // ---------------------------------------------------------------------------
@@ -1189,6 +1348,10 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
     }
     // ---- materials ----
     let mats = Vec.new<GltfMat>()
+    // Per-material baseColorTexture texture index (-1 = none); parallel to
+    // mats. Resolution (pixels) happens in the build phase once buffers are
+    // validated.
+    let mats_tex = Vec.new<i64>()
     let matn = root.get("materials")
     if matn.is_some() {
         if matn is .Some(marr) {
@@ -1215,6 +1378,8 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                     let er = 0.0f64
                     let eg = 0.0f64
                     let eb = 0.0f64
+                    let bct_present = false
+                    let bct_idx = 0i64
                     let pbr = entry.get("pbrMetallicRoughness")
                     if pbr.is_some() {
                         if pbr is .Some(pobj) {
@@ -1243,9 +1408,37 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                             }
                             metallic = mf
                             roughness = rf
-                            // baseColorTexture: factors-only fallback + report.
-                            if pobj.get("baseColorTexture").is_some() {
-                                reports.push(GltfReport { kind: GLTF_R_TEXTURE_SKIPPED, index: mi })
+                            // baseColorTexture: store the texture REFERENCE
+                            // (the build phase resolves + decodes it; a payload
+                            // that fails to decode reports + falls back there).
+                            let bct = pobj.get("baseColorTexture")
+                            if bct.is_some() {
+                                if bct is .Some(bcn) {
+                                    if !bcn.is_object() {
+                                        err = GLTF_E_TEXTURE
+                                        return .None
+                                    }
+                                    let ixo = bcn.get("index")
+                                    if ixo.is_none() {
+                                        err = GLTF_E_TEXTURE
+                                        return .None
+                                    }
+                                    if ixo is .Some(ixn) {
+                                        let ival = ixn.as_i64()
+                                        if ival.is_none() {
+                                            err = GLTF_E_TEXTURE
+                                            return .None
+                                        }
+                                        if ival is .Some(x) {
+                                            if x < 0i64 {
+                                                err = GLTF_E_TEXTURE
+                                                return .None
+                                            }
+                                            bct_present = true
+                                            bct_idx = x
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1265,7 +1458,13 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                         albedo_r: ar.to_f32(), albedo_g: ag.to_f32(), albedo_b: ab.to_f32(), albedo_a: aa.to_f32(),
                         metallic: metallic.to_f32(), roughness: roughness.to_f32(),
                         emission_r: er.to_f32(), emission_g: eg.to_f32(), emission_b: eb.to_f32(),
+                        base_tex: -1i64,
                     })
+                    if bct_present {
+                        mats_tex.push(bct_idx)
+                    } else {
+                        mats_tex.push(-1i64)
+                    }
                 }
                 mi = mi + 1u64
             }
@@ -1286,7 +1485,115 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
             }
         }
     }
-    // ---- textures/images/samplers (aggregate report-only) ----
+    // ---- samplers (texture pipeline: parsed + validated) ----
+    let samplers = Vec.new<GtSampler>()
+    let spn = root.get("samplers")
+    if spn.is_some() {
+        if spn is .Some(sarr) {
+            if !sarr.is_array() {
+                err = GLTF_E_FIELD
+                return .None
+            }
+            let i = 0u64
+            while i < sarr.len() {
+                if gt_fail(err) { return .None }
+                let en = sarr.at(i)
+                if en.is_none() {
+                    err = GLTF_E_FIELD
+                    return .None
+                }
+                if en is .Some(entry) {
+                    if gt_obj_ext_refuse(entry, mut err) { return .None }
+                    let ws = gt_wrapf(entry, "wrapS", 10497i64, mut err)
+                    let wt = gt_wrapf(entry, "wrapT", 10497i64, mut err)
+                    let mnf = gt_minf(entry, "minFilter", 9987i64, mut err)
+                    let mgf = gt_magf(entry, "magFilter", 9985i64, mut err)
+                    if gt_fail(err) { return .None }
+                    samplers.push(GtSampler { wrap_s: ws, wrap_t: wt, min_filter: mnf, mag_filter: mgf })
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    // ---- textures (texture pipeline: refs; source OOR resolves in build) ----
+    let texrefs = Vec.new<GtTexRef>()
+    let txn = root.get("textures")
+    if txn.is_some() {
+        if txn is .Some(tarr) {
+            if !tarr.is_array() {
+                err = GLTF_E_FIELD
+                return .None
+            }
+            let i = 0u64
+            while i < tarr.len() {
+                if gt_fail(err) { return .None }
+                let en = tarr.at(i)
+                if en.is_none() {
+                    err = GLTF_E_FIELD
+                    return .None
+                }
+                if en is .Some(entry) {
+                    if gt_obj_ext_refuse(entry, mut err) { return .None }
+                    let source = gt_i64f(entry, "source", -1i64, mut err)
+                    let sampler = gt_i64f(entry, "sampler", -1i64, mut err)
+                    if gt_fail(err) { return .None }
+                    if sampler >= 0i64 && sampler.to_u64() >= samplers.len() {
+                        err = GLTF_E_TEXTURE
+                        return .None
+                    }
+                    texrefs.push(GtTexRef { source: source, sampler: sampler })
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    // ---- images (texture pipeline: refs; bytes resolve in build) ----
+    let imgrefs = Vec.new<GtImgRef>()
+    let imn = root.get("images")
+    if imn.is_some() {
+        if imn is .Some(iarr) {
+            if !iarr.is_array() {
+                err = GLTF_E_FIELD
+                return .None
+            }
+            let i = 0u64
+            while i < iarr.len() {
+                if gt_fail(err) { return .None }
+                let en = iarr.at(i)
+                if en.is_none() {
+                    err = GLTF_E_FIELD
+                    return .None
+                }
+                if en is .Some(entry) {
+                    if gt_obj_ext_refuse(entry, mut err) { return .None }
+                    let bv = gt_i64f(entry, "bufferView", -1i64, mut err)
+                    if gt_fail(err) { return .None }
+                    let uri = ""
+                    let un = entry.get("uri")
+                    if un.is_some() {
+                        if un is .Some(uvn) {
+                            let uv = uvn.as_str()
+                            if uv.is_none() {
+                                err = GLTF_E_FIELD
+                                return .None
+                            }
+                            if uv is .Some(us) { uri = us }
+                        }
+                    }
+                    let mime = gt_strf(entry, "mimeType", "", mut err)
+                    if gt_fail(err) { return .None }
+                    if bv < 0i64 && uri.len() == 0u64 {
+                        err = GLTF_E_TEXTURE
+                        return .None
+                    }
+                    imgrefs.push(GtImgRef { bv: bv, uri: uri, mime: mime })
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    // ---- textures/images/samplers (aggregate report-only; the condition is
+    // kept EXACTLY as pre-texture-pipeline so report counts stay stable) ----
     let has_tex = false
     let tx = root.get("textures")
     let im = root.get("images")
@@ -1353,7 +1660,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
             }
         }
     }
-    return .Some(GtParsed { bufs: bufs, bvs: bvs, accs: accs, meshes: meshes, nodes: nodes, mats: mats, roots: roots, reports: reports })
+    return .Some(GtParsed { bufs: bufs, bvs: bvs, accs: accs, meshes: meshes, nodes: nodes, mats: mats, samplers: samplers, texrefs: texrefs, imgrefs: imgrefs, mats_tex: mats_tex, roots: roots, reports: reports })
 }
 
 fn gt_type_ncomp(t: str) -> u64 {
@@ -1850,8 +2157,136 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, mut
     return .Some(())
 }
 
+/// Resolve every material's baseColorTexture reference chain into decoded
+/// GltfTex records (texture pipeline arc). Pixels come from png_decode over
+/// the image's bufferView span or data-URI payload; source images are
+/// deduplicated (one GltfTex per image, shared across materials). A payload
+/// that fails to decode is NOT a refusal: it reports GLTF_R_TEXTURE_SKIPPED
+/// and leaves base_tex at -1 (factors fallback - graceful degradation,
+/// oracle-pinned). Malformed references refuse: GLTF_E_TEXTURE (chain/table),
+/// GLTF_E_EXT_URI / GLTF_E_DATA_URI (uri forms, mirroring buffers exactly).
+fn gt_resolve_textures(parsed: GtParsed, mut mats: Vec<GltfMat>, mut texs: Vec<GltfTex>, mut reports: Vec<GltfReport>, mut err: u64) -> Option<()> {
+    let img2tex = Vec.filled<i64>(parsed.imgrefs.len(), -1i64)
+    let m = 0u64
+    while m < mats.len() {
+        if gt_fail(err) { return .None }
+        let ti = parsed.mats_tex[m]
+        if ti >= 0i64 {
+            if ti.to_u64() >= parsed.texrefs.len() {
+                err = GLTF_E_TEXTURE
+                return .None
+            }
+            let tr = parsed.texrefs[ti.to_u64()]
+            if tr.source < 0i64 {
+                // Legal-but-empty texture (no source image): factors fallback.
+                reports.push(GltfReport { kind: GLTF_R_TEXTURE_SKIPPED, index: m })
+                mats[m].base_tex = -1i64
+            } else {
+                if tr.source.to_u64() >= parsed.imgrefs.len() {
+                    err = GLTF_E_TEXTURE
+                    return .None
+                }
+                let si = tr.source.to_u64()
+                if img2tex[si] >= 0i64 {
+                    // Already decoded for an earlier material: share the record.
+                    mats[m].base_tex = img2tex[si]
+                } else {
+                    let ir = parsed.imgrefs[si]
+                    // ---- gather the image bytes (owned copy) ----
+                    let img_bytes = Vec.new<u8>()
+                    if ir.uri.len() > 0u64 {
+                        // data-URI form: mirrors buffer rules exactly (external
+                        // uri -> E_EXT_URI; malformed payload -> E_DATA_URI via
+                        // gt_data_uri). v1 accepts PNG media types only.
+                        if !ir.uri.starts_with("data:image/png") {
+                            if ir.uri.starts_with("data:") {
+                                err = GLTF_E_TEXTURE
+                                return .None
+                            }
+                            err = GLTF_E_EXT_URI
+                            return .None
+                        }
+                        let decoded = gt_data_uri(ir.uri, mut err)
+                        if gt_fail(err) { return .None }
+                        if decoded.is_none() { return .None }
+                        if decoded is .Some(dv) {
+                            let j = 0u64
+                            while j < dv.len() {
+                                img_bytes.push(dv[j])
+                                j = j + 1u64
+                            }
+                        }
+                    } else {
+                        // bufferView form: v1 decodes PNG payloads only.
+                        if ir.mime != "image/png" {
+                            err = GLTF_E_TEXTURE
+                            return .None
+                        }
+                        if ir.bv.to_u64() >= parsed.bvs.len() {
+                            err = GLTF_E_TEXTURE
+                            return .None
+                        }
+                        let bv = parsed.bvs[ir.bv.to_u64()]
+                        if bv.buf < 0i64 || bv.buf.to_u64() >= parsed.bufs.len() {
+                            err = GLTF_E_TEXTURE
+                            return .None
+                        }
+                        let buf = parsed.bufs[bv.buf.to_u64()]
+                        if bv.off + bv.len > buf.len {
+                            err = GLTF_E_TEXTURE
+                            return .None
+                        }
+                        let bdata = buf.data.view_of()
+                        let j = 0u64
+                        while j < bv.len {
+                            img_bytes.push(bdata[bv.off + j])
+                            j = j + 1u64
+                        }
+                    }
+                    // ---- decode + record ----
+                    let img = png_decode(img_bytes.view_of())
+                    if !img.ok {
+                        // Payload-level failure: graceful factors fallback.
+                        reports.push(GltfReport { kind: GLTF_R_TEXTURE_SKIPPED, index: m })
+                        mats[m].base_tex = -1i64
+                    } else {
+                        // Sampler state: spec defaults when the texture
+                        // references no sampler (sampler OOR was refused at
+                        // parse time).
+                        let ws = 10497i64
+                        let wt = 10497i64
+                        let mnf = 9987i64
+                        let mgf = 9985i64
+                        if tr.sampler >= 0i64 {
+                            let sp = parsed.samplers[tr.sampler.to_u64()]
+                            ws = sp.wrap_s
+                            wt = sp.wrap_t
+                            mnf = sp.min_filter
+                            mgf = sp.mag_filter
+                        }
+                        texs.push(GltfTex { w: img.w, h: img.h, rgba: img.rgba, wrap_s: ws, wrap_t: wt, min_filter: mnf, mag_filter: mgf })
+                        let tix = (texs.len() - 1u64).to_i64()
+                        img2tex[si] = tix
+                        mats[m].base_tex = tix
+                    }
+                }
+            }
+        }
+        m = m + 1u64
+    }
+    return .Some(())
+}
+
 fn gt_build(parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
     if !gt_validate_bvs(parsed, mut err) { return .None }
+    // Texture resolution (needs validated buffers): each material's
+    // baseColorTexture chain decodes here; payload failures degrade to
+    // factors WITH a report, malformed references refuse fail-closed.
+    let mats_out = parsed.mats.clone()
+    let texs = Vec.new<GltfTex>()
+    let reports = parsed.reports.clone()
+    gt_resolve_textures(parsed, mut mats_out, mut texs, mut reports, mut err)
+    if gt_fail(err) { return .None }
     // BFS world transforms from the scene roots (visited marking doubles as
     // cycle / double-parent / duplicate-root detection).
     let node_n = parsed.nodes.len()
@@ -1920,7 +2355,6 @@ fn gt_build(parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
     }
     let nodes_out = Vec.new<GltfNodeRec>()
     let recs = Vec.new<GltfMeshRec>()
-    let reports = parsed.reports.clone()
     let oi = 0u64
     while oi < order.len() {
         let n = order[oi]
@@ -1944,7 +2378,7 @@ fn gt_build(parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
         }
         oi = oi + 1u64
     }
-    return .Some(GltfImport { ok: true, err: GLTF_OK, nodes: nodes_out, meshes: recs, mats: parsed.mats.clone(), reports: reports })
+    return .Some(GltfImport { ok: true, err: GLTF_OK, nodes: nodes_out, meshes: recs, mats: mats_out, reports: reports, texs: texs })
 }
 
 
@@ -1958,7 +2392,7 @@ pub fn gltf_import_forced(bytes: [u8], force: i64) -> GltfImport {
     let err = GLTF_OK
     let cont = gt_container(bytes, force, mut err)
     if cont.is_none() {
-        return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>() }
+        return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>() }
     }
     if cont is .Some(c) {
         let json_v = c.0
@@ -1966,17 +2400,17 @@ pub fn gltf_import_forced(bytes: [u8], force: i64) -> GltfImport {
         let have_bin = c.2
         let parsed = gt_parse_doc(json_v.view_of(), bin_v.view_of(), have_bin, mut err)
         if parsed.is_none() {
-            return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>() }
+            return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>() }
         }
         if parsed is .Some(p) {
             let built = gt_build(p, mut err)
             if built.is_none() {
-                return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>() }
+                return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>() }
             }
             if built is .Some(b) { return b }
         }
     }
-    return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>() }
+    return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>() }
 }
 
 /// Import with automatic format sniffing ('glTF' magic => GLB, else .gltf).

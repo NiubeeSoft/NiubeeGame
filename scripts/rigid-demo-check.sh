@@ -10,6 +10,9 @@
 # B6 CCD witness (500 m/s box bullet into a 0.1-thick wall: pre-fix this sat
 # in the clean-jump-over tunneling region; post-fix contained, contact
 # registered, substep gate at cap) -
+# PLUS the B7 joint witnesses (hinge swing: period band vs the small-angle
+# reference + anchor containment + energy-never-gains; distance chain: total
+# stretch containment + bottom-box height band) -
 # with the wasip1 leg BYTE-IDENTICAL to the native one
 # (pure computation: no clock, no filesystem, no argv; the minimal WASI shim
 # runner scripts/run-wasm.js imports only fd_write + proc_exit). Exits
@@ -35,6 +38,8 @@ echo "$OUT" | grep -q "\[rigid\] box_collision v1=[0-9]\+ v2=[0-9]\+ mom_drift=[
 echo "$OUT" | grep -q "\[rigid\] box_stack settled_at=[1-9][0-9]* frozen=true ok=true" || { echo "FAIL: box stack did not settle to frozen sleep"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] box_tower_warm settled_at=[1-9][0-9]* pen=[0-9]\+ iters=[0-9]\+ frozen=true ok=true" || { echo "FAIL: warm-start tower witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] ccd_bullet v=500000 contained=true contacts=true nsub=[0-9]\+ final_x=[0-9]\+ ok=true" || { echo "FAIL: CCD bullet witness failed (tunneling not contained?)"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] hinge_swing period=[0-9]\+ anchor_err=[0-9]\+ e_gain=[0-9]\+ e_loss=[0-9]\+ ok=true" || { echo "FAIL: hinge swing witness failed"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] distance_chain stretch=[0-9]\+ bottom_y=[0-9]\+ ok=true" || { echo "FAIL: distance chain witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] dual=true" || { echo "FAIL: double-run identity failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] snapshot_replay=true" || { echo "FAIL: snapshot replay identity failed"; exit 1; }
 

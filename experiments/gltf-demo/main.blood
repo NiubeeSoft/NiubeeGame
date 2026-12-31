@@ -23,6 +23,21 @@ namespace gltf.demo
 //   W6 determinism    - double import element-wise identical; double render
 //                       byte-identical (BMP).
 //
+// Texture-pipeline witnesses (Arc A deepening, GD2_* scene from
+// glb_tex_data.blood / gen-textured-glb.py):
+//   T1 tex-import     - the textured GLB imports with its baseColorTexture
+//                       DECODED at import time (1 node / 1 mesh record /
+//                       1 material / 1 texture record).
+//   T2 texels         - decoded texels match the analytic quadrant ground
+//                       truth element-wise at four known offsets.
+//   T3 tex-quads      - rendering through the sw3d lane with the DECODED
+//                       pixels as atlas paints red/green/blue/yellow at the
+//                       projected quadrant centers (UV routing + sampling).
+//   T4 tex-differs    - the same scene with a uniform-gray atlas renders
+//                       BYTE-DIFFERENTLY (content differs from untextured).
+//   The textured scene's BMP travels as a second hex line ([gd] hex2=...)
+//   for the cross-leg byte-identity contract.
+//
 // Dual-leg contract (skin-demo precedent): BMP byte GENERATION is pure
 // computation shared by both legs; DISK WRITING is native-only (the wasip1
 // libc lacks openat/unlinkat); the wasip1 leg transports its bytes as hex
@@ -197,6 +212,41 @@ fn gd_bytes_eq(a: [u8], b: [u8]) -> bool {
     return true
 }
 
+/// Channel dominance probe: `which` 0=R 1=G 2=B must exceed BOTH other
+/// channels by `margin` (the W5 witness vocabulary, extended per-channel).
+fn gd_dominant(c: (u8, u8, u8), which: u64, margin: u64) -> bool {
+    if which == 0u64 { return c.0.to_u64() > c.1.to_u64() + margin && c.0.to_u64() > c.2.to_u64() + margin }
+    if which == 1u64 { return c.1.to_u64() > c.0.to_u64() + margin && c.1.to_u64() > c.2.to_u64() + margin }
+    return c.2.to_u64() > c.0.to_u64() + margin && c.2.to_u64() > c.1.to_u64() + margin
+}
+
+/// Yellow probe: R AND G each exceed B by `margin` (blue-low pair-high).
+fn gd_yellow(c: (u8, u8, u8), margin: u64) -> bool {
+    return c.0.to_u64() > c.2.to_u64() + margin && c.1.to_u64() > c.2.to_u64() + margin
+}
+
+/// Element-wise texel agreement at one byte offset against expected RGBA.
+fn gd_texel_at(rgba: [u8], at: u64, want: [u8; 4]) -> bool {
+    if at + 4u64 > rgba.len() { return false }
+    return rgba[at] == want[0] && rgba[at + 1u64] == want[1] && rgba[at + 2u64] == want[2] && rgba[at + 3u64] == want[3]
+}
+
+/// Uniform mid-gray atlas (the T4 untextured contrast render).
+fn gd_gray_atlas() -> Vec<u8> {
+    let a = Vec.filled<u8>(GD_ATLAS_PX * GD_ATLAS_PX * 4u64, 0u8)
+    let i = 0u64
+    while i < a.len() {
+        a[i] = 128u8
+        i = i + 4u64
+    }
+    let j = 3u64
+    while j < a.len() {
+        a[j] = 255u8
+        j = j + 4u64
+    }
+    return a
+}
+
 /// One draw pass: clear, reset depth, rasterize every world mesh. Returns
 /// triangles drawn; the framebuffer stays owned by the caller (pixel
 /// witnesses read it before BMP encoding consumes it).
@@ -216,8 +266,9 @@ fn gd_draw_pass(mut fb: niubee.runtime.Framebuffer, mut depth: Vec<f32>, vp: niu
 /// The shared contract core (both legs): import the embedded GLB, verify the
 /// import shape, extract render-ready meshes, render, run every pixel
 /// witness, and print the greppable contract lines. Pure runtime kernels +
-/// Stdio only - no clock, no filesystem, no host services.
-fn gd_core() -> (bool, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// Stdio only - no clock, no filesystem, no host services. Returns (good,
+/// scene BMP, textured-scene BMP).
+fn gd_core() -> (bool, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     // ---- import ----
     let imp = niubee.runtime.gltf_import(GD_SCENE_GLB)
     let import_ok = imp.ok && imp.err == niubee.runtime.GLTF_OK
@@ -300,8 +351,51 @@ fn gd_core() -> (bool, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError 
     say("[gd] determinism=${det}\n")?
     say("[gd] bmp-determinism=${bmp_det}\n")?
     say("[gd] bmp-bytes=${bmp.len()}\n")?
-    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det
-    return (good, bmp)
+    // ---- Texture-pipeline witnesses (T1-T4, GD2_* scene) ----
+    let impt = niubee.runtime.gltf_import(GD2_SCENE_GLB)
+    let tex_shape_ok = impt.ok && impt.nodes.len() == GD2_NODE_N && impt.meshes.len() == GD2_MESHREC_N && impt.mats.len() == GD2_MAT_N && impt.texs.len() == GD2_TEX_N
+    say("[gd] tex-import=${tex_shape_ok} nodes=${impt.nodes.len()}/${GD2_NODE_N} meshes=${impt.meshes.len()}/${GD2_MESHREC_N} mats=${impt.mats.len()}/${GD2_MAT_N} texs=${impt.texs.len()}/${GD2_TEX_N}\n")?
+    let texel_ok = false
+    let quads_ok = false
+    let diff_ok = false
+    let bmp_t = Vec.new<u8>()
+    if tex_shape_ok {
+        let t = impt.texs[0]
+        // T2: dimensions + element-wise texel probes vs analytic truth.
+        let dims_ok = t.w == GD2_TEX_W && t.h == GD2_TEX_H
+        texel_ok = dims_ok && gd_texel_at(t.rgba.view_of(), GD2_TEXEL_TL_AT, GD2_COL_TL) && gd_texel_at(t.rgba.view_of(), GD2_TEXEL_TR_AT, GD2_COL_TR) && gd_texel_at(t.rgba.view_of(), GD2_TEXEL_BL_AT, GD2_COL_BL) && gd_texel_at(t.rgba.view_of(), GD2_TEXEL_BR_AT, GD2_COL_BR)
+        say("[gd] texels=${texel_ok} dims=${t.w}x${t.h}\n")?
+        // T3: render through the sw3d lane with the DECODED pixels as atlas
+        // (256x256 == the lane's absolute-uv sampling domain).
+        let wmt = niubee.runtime.gltf_world_meshes(impt)
+        let fbt = niubee.runtime.fb_new(GD_W, GD_H)
+        let deptht = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+        let trit = gd_draw_pass(mut fbt, mut deptht, vp, light, wmt, t.rgba.view_of())
+        let ptl = gd_project(vp, niubee.runtime.v3(GD2_PROBE_TL[0], GD2_PROBE_TL[1], GD2_PROBE_TL[2]), GD_W, GD_H)
+        let ptr = gd_project(vp, niubee.runtime.v3(GD2_PROBE_TR[0], GD2_PROBE_TR[1], GD2_PROBE_TR[2]), GD_W, GD_H)
+        let pbl = gd_project(vp, niubee.runtime.v3(GD2_PROBE_BL[0], GD2_PROBE_BL[1], GD2_PROBE_BL[2]), GD_W, GD_H)
+        let pbr = gd_project(vp, niubee.runtime.v3(GD2_PROBE_BR[0], GD2_PROBE_BR[1], GD2_PROBE_BR[2]), GD_W, GD_H)
+        let ctl = gd_pixel(fbt, ptl.0.to_i64(), ptl.1.to_i64())
+        let ctr = gd_pixel(fbt, ptr.0.to_i64(), ptr.1.to_i64())
+        let cbl = gd_pixel(fbt, pbl.0.to_i64(), pbl.1.to_i64())
+        let cbr = gd_pixel(fbt, pbr.0.to_i64(), pbr.1.to_i64())
+        quads_ok = trit > 0u64 && ptl.2 && ptr.2 && pbl.2 && pbr.2 && gd_dominant(ctl, 0u64, 30u64) && gd_dominant(ctr, 1u64, 30u64) && gd_dominant(cbl, 2u64, 30u64) && gd_yellow(cbr, 30u64)
+        say("[gd] tex-quads=${quads_ok} tris=${trit} tl=(${ctl.0},${ctl.1},${ctl.2}) tr=(${ctr.0},${ctr.1},${ctr.2}) bl=(${cbl.0},${cbl.1},${cbl.2}) br=(${cbr.0},${cbr.1},${cbr.2})\n")?
+        // T4: the SAME scene with a uniform-gray atlas must render
+        // byte-differently (content differs from untextured).
+        let gray = gd_gray_atlas()
+        let fbgray = niubee.runtime.fb_new(GD_W, GD_H)
+        let depthg = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+        gd_draw_pass(mut fbgray, mut depthg, vp, light, wmt, gray.view_of())
+        let bmpt_local = niubee.runtime.fb_to_bmp(fbt)
+        let bmpg = niubee.runtime.fb_to_bmp(fbgray)
+        diff_ok = !gd_bytes_eq(bmpt_local.view_of(), bmpg.view_of())
+        say("[gd] tex-differs=${diff_ok}\n")?
+        say("[gd] bmp2-bytes=${bmpt_local.len()}\n")?
+        bmp_t = bmpt_local
+    }
+    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok
+    return (good, bmp, bmp_t)
 }
 
 /// Native leg entry: the shared pure pipeline, then the native-only disk
@@ -309,10 +403,13 @@ fn gd_core() -> (bool, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let out_dir = if args.len() > 0u64 { args[0] } else { "/tmp" }
-    let (good, bmp) = gd_core()?
+    let (good, bmp, bmp_t) = gd_core()?
     gd_say_hex("hex", bmp.view_of())?
+    gd_say_hex("hex2", bmp_t.view_of())?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo.bmp"), bmp)?
+    std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_tex.bmp"), bmp_t)?
     say("[gd] bmp=written\n")?
+    say("[gd] bmp2=written\n")?
     if !good {
         say("[gd] FAIL checks\n")?
         return 1u8
@@ -328,9 +425,11 @@ namespace gltf.demo.wasi
 /// fd_write + proc_exit). Prints the same contract lines and transports the
 /// bytes as the same hex line; "[gd] bmp=memory" marks the no-disk-write leg.
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (good, bmp) = gltf.demo.gd_core()?
+    let (good, bmp, bmp_t) = gltf.demo.gd_core()?
     gltf.demo.gd_say_hex("hex", bmp.view_of())?
+    gltf.demo.gd_say_hex("hex2", bmp_t.view_of())?
     gltf.demo.say("[gd] bmp=memory\n")?
+    gltf.demo.say("[gd] bmp2=memory\n")?
     if !good {
         gltf.demo.say("[gd] FAIL checks\n")?
         return 1u8

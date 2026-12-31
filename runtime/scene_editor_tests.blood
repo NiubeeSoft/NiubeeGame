@@ -1394,3 +1394,485 @@ test "scene-editor: the numeric commit command shape matches the setfield gramma
     assert se_apply(mut s2, g ?? se_cmd_new()) == SE_OK
     assert se_save_text(s1) == se_save_text(s2)
 }
+
+// ------------------------------------------------- Stage: animation tracks ---
+// Arc D deepening part 4: the keyframe-clip authoring surface (grammar +
+// pure ops), the play-side sampling kernels, the code-4 validation gate and
+// the JSON compat contract (old docs load with empty animation; new docs
+// round-trip). All additive; the standing tests above are unchanged.
+
+test "scene-editor: anim grammar parses, gates channels/numbers, se_apply dispatches" {
+    // Accepted forms.
+    let c1 = se_parse_command("animadd Box ride 1 0")
+    if c1 is .Some(v) {
+        assert v.op == SE_OP_ANIM_ADD && v.a == "Box" && v.b == "ride"
+        assert v.num == 1.0f32 && v.py == 0.0f32
+    } else { assert false }
+    let c2 = se_parse_command("animkey Box ride px 0.5 2")
+    if c2 is .Some(v) {
+        assert v.op == SE_OP_ANIM_KEY && v.a == "Box" && v.b == "ride" && v.c == "px"
+        assert v.num == 0.5f32 && v.py == 2.0f32
+    } else { assert false }
+    let c3 = se_parse_command("animclear Box ride")
+    if c3 is .Some(v) { assert v.op == SE_OP_ANIM_CLEAR && v.a == "Box" && v.b == "ride" } else { assert false }
+    // Malformed arity fails closed.
+    if se_parse_command("animadd").is_some() { assert false }
+    if se_parse_command("animadd Box ride 1").is_some() { assert false }
+    if se_parse_command("animadd Box ride 1 0 extra").is_some() { assert false }
+    if se_parse_command("animkey Box ride px 0.5").is_some() { assert false }
+    if se_parse_command("animclear Box").is_some() { assert false }
+    // Non-whitelisted channel words fail closed AT PARSE (the editnum
+    // field-word precedent): quaternion channels are not in the MVP whitelist.
+    if se_parse_command("animkey Box ride qx 0 0").is_some() { assert false }
+    if se_parse_command("animkey Box ride bogus 0 0").is_some() { assert false }
+    // The STRICT numeric gate rejects exponent forms, nan/inf words and
+    // leading "+" as badline (stricter than the setfield grammar by design -
+    // a malformed clip never enters the document through the grammar).
+    if se_parse_command("animadd Box ride 1e5 0").is_some() { assert false }
+    if se_parse_command("animadd Box ride nan 0").is_some() { assert false }
+    if se_parse_command("animadd Box ride 1 2").is_some() { assert false }
+    // Negative time PARSES (se_parse_num's strict grammar admits the sign)
+    // but the OP refuses it - the parse/op responsibility split is pinned
+    // below (grammar fail-closed on SHAPE, ops fail-closed on SEMANTICS).
+    let cneg = se_parse_command("animkey Box ride px -1 0")
+    if cneg.is_none() { assert false }
+    // se_apply dispatches the pure ops (unlike the I/O/UI families).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_apply(mut s, c1 ?? se_cmd_new()) == SE_OK
+    assert s.doc.anims.len() == 1u64
+    assert se_apply(mut s, c2 ?? se_cmd_new()) == SE_OK
+    assert s.doc.anims[0].tracks.len() == 1u64
+    assert se_apply(mut s, c3 ?? se_cmd_new()) == SE_OK
+    assert s.doc.anims.len() == 0u64
+    // Refusal forms through se_apply: unknown node, duplicate clip, unknown
+    // clip - each leaves the document byte-untouched.
+    let cg = se_parse_command("animadd Ghost x 1 0")
+    assert se_apply(mut s, cg ?? se_cmd_new()) == SE_REFUSED
+    assert se_apply(mut s, c1 ?? se_cmd_new()) == SE_OK
+    assert se_apply(mut s, c1 ?? se_cmd_new()) == SE_REFUSED // duplicate (node, clip)
+    let ck = se_parse_command("animkey Box nope px 0 0")
+    assert se_apply(mut s, ck ?? se_cmd_new()) == SE_REFUSED // unknown clip
+    let cc = se_parse_command("animclear Box ghost")
+    assert se_apply(mut s, cc ?? se_cmd_new()) == SE_REFUSED // unknown clip
+    // The refusals themselves added NOTHING: exactly the one accepted clip
+    // stands between pre-refusal and post-refusal states.
+    assert s.doc.anims.len() == 1u64
+    // Negative-time key refused by the OP (parse accepted the token).
+    let s2 = se_new()
+    assert se_add(mut s2, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s2, "Box".clone(), "ride".clone(), "px".clone(), -1.0f32, 0.0f32) == false
+    assert s2.doc.anims[0].tracks.len() == 0u64
+}
+
+test "scene-editor: anim authoring semantics - sorted keys, capacities, refusals leave no trace" {
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    // Refusals BEFORE any mutation (document stays untouched).
+    assert se_anim_add(mut s, "Ghost".clone(), "x".clone(), 1.0f32, false) == false
+    assert se_anim_add(mut s, "".clone(), "x".clone(), 1.0f32, false) == false
+    assert se_anim_add(mut s, "Box".clone(), "".clone(), 1.0f32, false) == false
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 0.0f32, false) == false
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), -1.0f32, false) == false
+    let nan = 0.0f32 / 0.0f32
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), nan, false) == false
+    assert s.doc.anims.len() == 0u64
+    // Accepted clip + out-of-order key inserts land SORTED (insertion sort).
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, 4.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 9.0f32)
+    let tr = s.doc.anims[0].tracks[0]
+    assert tr.channel == "px"
+    assert tr.keys.len() == 3u64
+    assert tr.keys[0].t == 0.0f32 && tr.keys[0].v == 0.0f32
+    assert tr.keys[1].t == 1.0f32 && tr.keys[1].v == 9.0f32
+    assert tr.keys[2].t == 2.0f32 && tr.keys[2].v == 4.0f32
+    // Equal times: the new key lands BEFORE the existing one (ap_set_key
+    // precedent; sampling resolves duplicates to the left segment).
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 7.0f32)
+    let tr2 = s.doc.anims[0].tracks[0]
+    assert tr2.keys.len() == 4u64
+    assert tr2.keys[1].v == 7.0f32 && tr2.keys[2].v == 9.0f32
+    // A second channel appends a track (insertion order preserved).
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "py".clone(), 0.0f32, 5.0f32)
+    assert s.doc.anims[0].tracks.len() == 2u64
+    assert s.doc.anims[0].tracks[1].channel == "py"
+    // Channel/time/value refusals.
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "qw".clone(), 0.0f32, 1.0f32) == false
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), nan, 1.0f32) == false
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, nan) == false
+    // Key capacity guard: SE_ANIM_MAX_KEYS keys on one track, then refuse
+    // with the document untouched.
+    let s2 = se_new()
+    assert se_add(mut s2, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "N".clone(), "c".clone(), 10.0f32, false)
+    let k = 0u64
+    while k < SE_ANIM_MAX_KEYS {
+        assert se_anim_key(mut s2, "N".clone(), "c".clone(), "px".clone(), k.to_f32(), k.to_f32())
+        k = k + 1u64
+    }
+    let before2 = se_save_text(s2)
+    assert se_anim_key(mut s2, "N".clone(), "c".clone(), "px".clone(), 99.0f32, 1.0f32) == false
+    assert se_save_text(s2) == before2
+    // Clip capacity guard.
+    let s3 = se_new()
+    assert se_add(mut s3, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let ci = 0u64
+    while ci < SE_ANIM_MAX_CLIPS {
+        let nm = "c".clone()
+        std.text.push_u64(mut nm, ci)
+        assert se_anim_add(mut s3, "N".clone(), nm, 1.0f32, false)
+        ci = ci + 1u64
+    }
+    let before3 = se_save_text(s3)
+    assert se_anim_add(mut s3, "N".clone(), "overflow".clone(), 1.0f32, false) == false
+    assert se_save_text(s3) == before3
+}
+
+test "scene-editor: anim clips survive structural edits - rename cascade, remove/removesub drop, undo restores" {
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "A".clone(), "Root".clone(), 1.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "B".clone(), "Root".clone(), 2.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "A".clone(), "ca".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "B".clone(), "cb".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "A".clone(), "ca".clone(), "px".clone(), 0.0f32, 0.0f32)
+    // RENAME cascades the clip reference (name-keyed targeting).
+    assert se_rename(mut s, 1u64, "Alpha".clone())
+    assert s.doc.anims[0].node == "Alpha"
+    assert se_valid(s.doc)
+    let renamed_text = se_save_text(s)
+    // LEAF REMOVE drops the owned clip; the other clip survives.
+    assert se_remove(mut s, 1u64)
+    assert s.doc.anims.len() == 1u64
+    assert s.doc.anims[0].node == "B"
+    // UNDO restores the removed clip AND the rename together (SNAP path):
+    // byte-exact witness against the pre-removal text.
+    assert se_undo(mut s)
+    assert s.doc.anims.len() == 2u64
+    assert se_save_text(s) == renamed_text
+    // SUBTREE removal on a fresh forest R>K + Lone: R's subtree (R and K)
+    // takes BOTH their clips; Lone's clip survives; undo/redo round-trips.
+    let s2 = se_new()
+    assert se_add(mut s2, "R".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "K".clone(), "R".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "Lone".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "R".clone(), "cr".clone(), 1.0f32, false)
+    assert se_anim_add(mut s2, "K".clone(), "ck".clone(), 1.0f32, false)
+    assert se_anim_add(mut s2, "Lone".clone(), "cl".clone(), 1.0f32, false)
+    assert se_remove_subtree(mut s2, 0u64)
+    // R(0) + K(1) gone -> their clips drop; Lone's clip survives.
+    assert s2.doc.anims.len() == 1u64
+    assert s2.doc.anims[0].node == "Lone"
+    assert se_valid(s2.doc)
+    // UNDO restores all three clips; REDO reproduces the post-removal state
+    // byte-for-byte (SNAP path both directions).
+    let post_remove_text = se_save_text(s2)
+    assert se_undo(mut s2)
+    assert s2.doc.anims.len() == 3u64
+    assert se_valid(s2.doc)
+    assert se_redo(mut s2)
+    assert se_save_text(s2) == post_remove_text
+}
+
+/// Base doc for the code-4 validation suite: one node "N" to target (a real
+/// function - no local closures, the house rule).
+fn se_anim_code4_base() -> SceneDoc {
+    let d = si_doc_new()
+    d.nodes.push(se_t_node("N".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    return d
+}
+
+test "scene-editor: si_validate code 4 gates every malformed-clip form fail-closed" {
+    // Clean doc with a VALID clip: zero diagnostics (the code-4 loop is a
+    // no-op for well-formed data).
+    let ok = se_anim_code4_base()
+    ok.anims.push(SiAnim { node: "N".clone(), name: "ride".clone(), duration: 1.0f32, is_loop: false, tracks: Vec.new<SiAnimTrack>() })
+    assert se_valid(ok)
+    // Unknown target node.
+    let d1 = se_anim_code4_base()
+    d1.anims.push(SiAnim { node: "Ghost".clone(), name: "x".clone(), duration: 1.0f32, is_loop: false, tracks: Vec.new<SiAnimTrack>() })
+    let v1 = si_validate(d1)
+    assert v1.len() == 1u64 && v1[0].code == 4u64 && v1[0].node == 0u64
+    // Duplicate (node, clip) pair.
+    let d2 = se_anim_code4_base()
+    let clip_a = SiAnim { node: "N".clone(), name: "dup".clone(), duration: 1.0f32, is_loop: false, tracks: Vec.new<SiAnimTrack>() }
+    d2.anims.push(clip_a.clone())
+    d2.anims.push(clip_a)
+    let v2 = si_validate(d2)
+    assert v2.len() == 1u64 && v2[0].code == 4u64 && v2[0].node == 1u64
+    // Non-positive / non-finite duration.
+    let d3 = se_anim_code4_base()
+    d3.anims.push(SiAnim { node: "N".clone(), name: "z".clone(), duration: 0.0f32, is_loop: false, tracks: Vec.new<SiAnimTrack>() })
+    assert si_validate(d3).len() == 1u64
+    let nan = 0.0f32 / 0.0f32
+    let d3b = se_anim_code4_base()
+    d3b.anims.push(SiAnim { node: "N".clone(), name: "z".clone(), duration: nan, is_loop: false, tracks: Vec.new<SiAnimTrack>() })
+    assert si_validate(d3b).len() == 1u64
+    // Bad channel word (qx: not in the MVP position whitelist).
+    let d4 = se_anim_code4_base()
+    let kb = Vec.new<SiAnimKey>()
+    kb.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    let trs = Vec.new<SiAnimTrack>()
+    trs.push(SiAnimTrack { channel: "qx".clone(), keys: kb })
+    d4.anims.push(SiAnim { node: "N".clone(), name: "c".clone(), duration: 1.0f32, is_loop: false, tracks: trs })
+    assert si_validate(d4).len() == 1u64
+    // Empty track keys.
+    let d5 = se_anim_code4_base()
+    let trs5 = Vec.new<SiAnimTrack>()
+    trs5.push(SiAnimTrack { channel: "px".clone(), keys: Vec.new<SiAnimKey>() })
+    d5.anims.push(SiAnim { node: "N".clone(), name: "c".clone(), duration: 1.0f32, is_loop: false, tracks: trs5 })
+    assert si_validate(d5).len() == 1u64
+    // Descending key times.
+    let d6 = se_anim_code4_base()
+    let ks6 = Vec.new<SiAnimKey>()
+    ks6.push(SiAnimKey { t: 1.0f32, v: 0.0f32 })
+    ks6.push(SiAnimKey { t: 0.0f32, v: 1.0f32 })
+    let trs6 = Vec.new<SiAnimTrack>()
+    trs6.push(SiAnimTrack { channel: "px".clone(), keys: ks6 })
+    d6.anims.push(SiAnim { node: "N".clone(), name: "c".clone(), duration: 2.0f32, is_loop: false, tracks: trs6 })
+    assert si_validate(d6).len() == 1u64
+    // Negative key time + non-finite value.
+    let d7 = se_anim_code4_base()
+    let ks7 = Vec.new<SiAnimKey>()
+    ks7.push(SiAnimKey { t: -1.0f32, v: 0.0f32 })
+    ks7.push(SiAnimKey { t: 0.0f32, v: 1.0f32 })
+    let trs7 = Vec.new<SiAnimTrack>()
+    trs7.push(SiAnimTrack { channel: "px".clone(), keys: ks7 })
+    d7.anims.push(SiAnim { node: "N".clone(), name: "c".clone(), duration: 2.0f32, is_loop: false, tracks: trs7 })
+    assert si_validate(d7).len() == 1u64
+    // The diag text mapping: code 4 renders "bad-anim" with the CLIP index.
+    let report = se_diag_text(d6)
+    assert report == "bad-anim node=0\n"
+    // PLAY refuses on malformed clips (the fail-closed chain: se_play_begin
+    // gates on se_valid).
+    let meshes = Vec.new<Mesh>()
+    if se_play_begin(d6, meshes).is_some() { assert false }
+    // And ACCEPTS the valid-clip doc.
+    if se_play_begin(ok, meshes).is_none() { assert false }
+}
+
+test "scene-editor: animation JSON compat - old v3 loads empty, new docs round-trip byte-exact" {
+    // OLD v3 document (no "anims" key at all): the declared field default
+    // makes decode lenient - it loads with EMPTY animation, version intact.
+    let old_v3 = "{\"version\":3,\"nodes\":[{\"name\":\"Old\",\"parent\":\"\",\"px\":0.0,\"py\":0.0,\"pz\":0.0,\"qx\":0.0,\"qy\":0.0,\"qz\":0.0,\"qw\":1.0,\"has_body\":false,\"body_half\":0.5,\"body_grav\":1.0,\"body_trigger\":false,\"lc_flags\":0,\"mesh\":-1}],\"statics\":[],\"boxes\":[],\"name\":\"\",\"notes\":\"\",\"props\":[]}"
+    let loaded = si_load_migrated(old_v3)
+    if loaded.is_none() { assert false }
+    let ld = loaded ?? si_doc_new()
+    assert ld.version == 3u64
+    assert ld.anims.len() == 0u64
+    assert ld.nodes.len() == 1u64
+    // NEW document with clips round-trips BYTE-EXACTLY (save -> load -> save).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, true)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "py".clone(), 0.5f32, 1.0f32)
+    let text1 = se_save_text(s)
+    let reopened = se_open_text(text1)
+    if reopened.is_none() { assert false }
+    let rs = reopened ?? se_new()
+    assert se_save_text(rs) == text1
+    assert rs.doc.anims.len() == 1u64
+    assert rs.doc.anims[0].is_loop
+    assert rs.doc.anims[0].tracks.len() == 2u64
+    // Element-wise content witness (never a folded hash): the clip survives
+    // the round trip field-by-field.
+    let a0 = rs.doc.anims[0]
+    assert a0.node == "Box" && a0.name == "ride" && a0.duration == 1.0f32
+    let t0 = a0.tracks[0]
+    assert t0.channel == "px" && t0.keys.len() == 2u64
+    assert t0.keys[0].t == 0.0f32 && t0.keys[0].v == 0.0f32
+    assert t0.keys[1].t == 1.0f32 && t0.keys[1].v == 2.0f32
+    // Legacy v1/v2 seeds STILL migrate (regression guard: the additive field
+    // did not disturb the shadow-struct paths).
+    let v2 = "{\"version\":2,\"nodes\":[],\"statics\":[],\"boxes\":[]}"
+    let m2 = si_load_migrated(v2)
+    if m2.is_none() { assert false }
+    let m2d = m2 ?? si_doc_new()
+    assert m2d.version == SI_VER_CURRENT && m2d.anims.len() == 0u64
+    let v1 = "{\"version\":1,\"nodes\":[],\"statics\":[]}"
+    let m1 = si_load_migrated(v1)
+    if m1.is_none() { assert false }
+    let m1d = m1 ?? si_doc_new()
+    assert m1d.version == SI_VER_CURRENT && m1d.anims.len() == 0u64
+}
+
+test "scene-editor: clip sampling determinism + hand-computed interpolation exactness" {
+    // Track: keys (0,0) (2,4) - linear, hand-computable midpoints.
+    let ks = Vec.new<SiAnimKey>()
+    ks.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    ks.push(SiAnimKey { t: 2.0f32, v: 4.0f32 })
+    let tr = SiAnimTrack { channel: "px".clone(), keys: ks }
+    // Exact midpoint: t=1 -> 0 + (4-0)*0.5 = 2.0 (exact in f32).
+    assert se_anim_value_at(tr, 1.0f32) == 2.0f32
+    // Quarter points: t=0.5 -> 1.0; t=1.5 -> 3.0 (exact).
+    assert se_anim_value_at(tr, 0.5f32) == 1.0f32
+    assert se_anim_value_at(tr, 1.5f32) == 3.0f32
+    // Exact key times hit the key values.
+    assert se_anim_value_at(tr, 0.0f32) == 0.0f32
+    assert se_anim_value_at(tr, 2.0f32) == 4.0f32
+    // Clamped ends: before first / after last hold the end values.
+    assert se_anim_value_at(tr, -5.0f32) == 0.0f32
+    assert se_anim_value_at(tr, 100.0f32) == 4.0f32
+    // A second track with different keys: same-time samples agree ELEMENT-WISE
+    // across two independently-built copies of the SAME data (determinism:
+    // pure function of (track, time), no hidden state).
+    let ks2 = Vec.new<SiAnimKey>()
+    ks2.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    ks2.push(SiAnimKey { t: 2.0f32, v: 4.0f32 })
+    let tr_copy = SiAnimTrack { channel: "px".clone(), keys: ks2 }
+    let probe_times = Vec.new<f32>()
+    probe_times.push(0.0f32); probe_times.push(0.375f32); probe_times.push(1.0f32)
+    probe_times.push(1.75f32); probe_times.push(2.0f32); probe_times.push(3.5f32)
+    let i = 0u64
+    while i < probe_times.len() {
+        let t = probe_times[i]
+        let v1 = se_anim_value_at(tr, t)
+        let v2 = se_anim_value_at(tr_copy, t)
+        assert v1 == v2
+        i = i + 1u64
+    }
+    // Time kernel: looping wraps, non-looping holds, defensive zero-duration.
+    let loop_anim = SiAnim { node: "N".clone(), name: "l".clone(), duration: 1.0f32, is_loop: true, tracks: Vec.new<SiAnimTrack>() }
+    assert se_anim_time_at(loop_anim, 0.0f32) == 0.0f32
+    assert se_anim_time_at(loop_anim, 1.0f32) == 0.0f32
+    assert se_anim_time_at(loop_anim, 2.5f32) == 0.5f32
+    assert se_anim_time_at(loop_anim, -1.0f32) == 0.0f32
+    let once_anim = SiAnim { node: "N".clone(), name: "o".clone(), duration: 1.0f32, is_loop: false, tracks: Vec.new<SiAnimTrack>() }
+    assert se_anim_time_at(once_anim, 0.5f32) == 0.5f32
+    assert se_anim_time_at(once_anim, 1.0f32) == 1.0f32
+    assert se_anim_time_at(once_anim, 9.0f32) == 1.0f32
+    let zero_anim = SiAnim { node: "N".clone(), name: "z".clone(), duration: 0.0f32, is_loop: false, tracks: Vec.new<SiAnimTrack>() }
+    assert se_anim_time_at(zero_anim, 5.0f32) == 0.0f32
+    // Empty-track defensive sample (unreachable for validated docs).
+    let empty_tr = SiAnimTrack { channel: "px".clone(), keys: Vec.new<SiAnimKey>() }
+    assert se_anim_value_at(empty_tr, 0.5f32) == 0.0f32
+}
+
+test "scene-editor: play samples clips into the INSTANCE; session byte-untouched; bodies unaffected" {
+    // Animated node WITH a physics body: the load-bearing boundary witness -
+    // animation drives the RENDERED node transform; the body keeps its own
+    // physics life (spawned at instantiate-time world transforms, never
+    // synced back - the standing body-to-node gap, documented loudly).
+    let s = se_new()
+    assert se_add(mut s, "Crate".clone(), "_".clone(), 0.0f32, 4.0f32, 0.0f32)
+    assert se_set_field(mut s, 0u64, "has_body".clone(), 1.0f32)
+    assert se_anim_add(mut s, "Crate".clone(), "slide".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Crate".clone(), "slide".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Crate".clone(), "slide".clone(), "px".clone(), 1.0f32, 2.0f32)
+    // A plain sibling AFTER the animated target: the name-resolution walk
+    // must land on the TARGET, not the last record (the defect class the
+    // multi-node scenario witness caught - single-node runs mask it because
+    // target == last node).
+    assert se_add(mut s, "Other".clone(), "_".clone(), 7.0f32, 7.0f32, 0.0f32)
+    let meshes = Vec.new<Mesh>()
+    // Pre-play witnesses (neutrality inputs).
+    let before = se_save_text(s)
+    let hist_before = s.hist.pos
+    let sel_before = s.selected
+    let dirty_before = s.dirty
+    let begun = se_play_begin(s.doc.clone(), meshes)
+    if begun.is_none() { assert false }
+    let p = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf = p
+    if begun is .Some(v) { pf = v }
+    // The instance carries the clip COPY (not a reference into the session).
+    assert pf.anims.len() == 1u64
+    // Frame 0 samples t=0: the authored initial state (px=0).
+    let _r0 = se_play_tick(mut pf)
+    let org0 = nt_world_transform(pf.eng.nt, 0u64)
+    let have0 = false
+    if org0 is .Some(_) { have0 = true }
+    assert have0
+    let o0 = org0 ?? transform_identity()
+    assert o0.origin.x == 0.0f32
+    // 60 more frames: the LAST sample lands at t=60*TICK_DT >= duration ->
+    // clamped to the final key value: px == 2.0 EXACTLY (f32-exact witness).
+    let i = 0u64
+    while i < 60u64 {
+        let _r = se_play_tick(mut pf)
+        i = i + 1u64
+    }
+    let org1 = nt_world_transform(pf.eng.nt, 0u64)
+    let have1 = false
+    if org1 is .Some(_) { have1 = true }
+    assert have1
+    let o1 = org1 ?? transform_identity()
+    assert o1.origin.x == 2.0f32
+    // The unanimated sibling kept its authored transform EXACTLY (the
+    // resolution witness: animation wrote the target, nobody else).
+    let org_other = nt_world_transform(pf.eng.nt, 1u64) ?? transform_identity()
+    assert org_other.origin.x == 7.0f32
+    assert org_other.origin.y == 7.0f32
+    // PHYSICS BOUNDARY: the body fell under gravity (dynamic layer alive) but
+    // its X stayed at the spawn position - animation did NOT move the body.
+    let body = pf.eng.phy.bodies[0]
+    assert body.pos.y < 4.0f32
+    assert body.pos.x == 0.0f32
+    // DETERMINISM: a second instance from the SAME doc lands bit-identically
+    // after the same tick count (element-wise exact).
+    let begun2 = se_play_begin(s.doc.clone(), meshes)
+    if begun2.is_none() { assert false }
+    let p2 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf2 = p2
+    if begun2 is .Some(v) { pf2 = v }
+    let j = 0u64
+    while j < 61u64 {
+        let _r = se_play_tick(mut pf2)
+        j = j + 1u64
+    }
+    let o2 = nt_world_transform(pf2.eng.nt, 0u64) ?? transform_identity()
+    assert o2.origin.x == o1.origin.x
+    assert o2.origin.y == o1.origin.y
+    assert o2.origin.z == o1.origin.z
+    // NEUTRALITY (load-bearing): session doc/history/selection/dirty are
+    // byte/state identical after the animated play cycle - play wrote the
+    // INSTANCE's node tree, never the session.
+    assert se_save_text(s) == before
+    assert s.hist.pos == hist_before
+    assert s.selected == sel_before
+    assert s.dirty == dirty_before
+}
+
+test "scene-editor: anim opcodes join the play lock; undo/redo restores clips byte-exactly" {
+    // Play lock: authoring during play refuses (the app dispatch surfaces
+    // reason=playing; the core predicate pins membership).
+    assert se_op_play_locked(SE_OP_ANIM_ADD)
+    assert se_op_play_locked(SE_OP_ANIM_KEY)
+    assert se_op_play_locked(SE_OP_ANIM_CLEAR)
+    // Undo/redo fidelity over the authoring sequence (SNAP entries): undo-all
+    // restores the pre-authoring document byte-for-byte; redo-all restores
+    // the final one.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let pre_text = se_save_text(s)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "py".clone(), 0.0f32, 1.0f32)
+    let final_text = se_save_text(s)
+    // Four SNAP entries (anim_add + three anim_key) undo down to the
+    // post-add state; the ADD itself is a fifth (CMD) entry - undoing it
+    // lands on the EMPTY document (the prop-aware removal path).
+    assert se_undo(mut s)
+    assert se_undo(mut s)
+    assert se_undo(mut s)
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre_text
+    assert se_can_undo(s)
+    assert se_undo(mut s)
+    assert s.doc.nodes.len() == 0u64
+    assert s.doc.anims.len() == 0u64
+    assert !se_can_undo(s)
+    assert se_redo(mut s)
+    assert se_redo(mut s)
+    assert se_redo(mut s)
+    assert se_redo(mut s)
+    assert se_redo(mut s)
+    assert se_save_text(s) == final_text
+    assert !se_can_redo(s)
+}

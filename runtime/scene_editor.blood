@@ -110,6 +110,27 @@ pub const SE_PLAYSTEP_MAX: u64 = 100000u64
 // so the inline commit path is byte-identical to the grammar path by
 // construction (pinned by the oracle suite and scenario K's cmp witness).
 pub const SE_OP_EDIT_OPEN_NUM: u64 = 28u64
+// Animation-authoring opcodes (Arc D deepening part 4): the keyframe-clip
+// family. Unlike the I/O and UI families above these are PURE document ops -
+// they dispatch through se_apply like add/rename/setfield (no filesystem or
+// window needed) - and they join the play-mode edit lock (authoring during
+// play refuses fail-closed, reason=playing; the play-side sampling itself is
+// internal to se_play_tick, never a user opcode). Grammar:
+//   animadd   <node> <clip> <duration> <loop>     loop is 0 or 1
+//   animkey   <node> <clip> <channel> <time> <value>
+//   animclear <node> <clip>
+// Numeric tokens go through the STRICT se_parse_num gate at PARSE time (the
+// editnum field-word precedent pushed further: exponent forms, "nan"/"inf"
+// and leading "+" all fail closed as badline), and the animkey channel word
+// validates against the position-channel whitelist at parse time too.
+pub const SE_OP_ANIM_ADD: u64 = 29u64
+pub const SE_OP_ANIM_KEY: u64 = 30u64
+pub const SE_OP_ANIM_CLEAR: u64 = 31u64
+/// Authoring capacities (pathological-document guards; scenarios author tens
+/// of clips/keys, far below these).
+pub const SE_ANIM_MAX_CLIPS: u64 = 64u64
+pub const SE_ANIM_MAX_TRACKS: u64 = 16u64
+pub const SE_ANIM_MAX_KEYS: u64 = 64u64
 
 // se_apply result codes.
 pub const SE_OK: u64 = 0u64
@@ -126,10 +147,15 @@ pub const SE_BADLINE: u64 = 2u64
     pub num: f32
     pub py: f32
     pub pz: f32
+    /// Third string slot (Arc D deepening part 4): the animkey CHANNEL word.
+    /// Declared default keeps every existing literal compiling unchanged
+    /// (partial literals take the default); transient dispatch record, never
+    /// persisted.
+    pub c: str = ""
 }
 
 fn se_cmd_new() -> SeCommand {
-    SeCommand { op: 0u64, a: "", b: "", num: 0.0f32, py: 0.0f32, pz: 0.0f32 }
+    SeCommand { op: 0u64, a: "", b: "", num: 0.0f32, py: 0.0f32, pz: 0.0f32, c: "" }
 }
 
 /// Split a line on spaces into owned tokens (empty tokens skipped); same
@@ -250,6 +276,51 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         let n = try { std.num.parse_u64(toks[1])? } catch { _ => return .None }
         c.op = SE_OP_PLAYSTEP
         c.num = n.to_f32()
+        return .Some(c)
+    }
+    // Animation-authoring grammar (Arc D deepening part 4). Numeric tokens
+    // take the STRICT se_parse_num gate (fail-closed at parse: garbage,
+    // exponent forms and non-finite results are badline, never a half-parsed
+    // command); the animkey channel word validates against the position-
+    // channel whitelist here too (the editnum field-word precedent). The
+    // loop flag accepts exactly 0 or 1 (anything else refuses - no silent
+    // truthiness). Arity is exact like every other opcode.
+    if op == "animadd" {
+        if toks.len() != 5u64 { return .None }
+        let dur_opt = se_parse_num(toks[3])
+        if dur_opt.is_none() { return .None }
+        let lp_opt = se_parse_num(toks[4])
+        if lp_opt.is_none() { return .None }
+        let dur = dur_opt ?? 0.0f32
+        let lp = lp_opt ?? 0.0f32
+        if lp != 0.0f32 && lp != 1.0f32 { return .None }
+        c.op = SE_OP_ANIM_ADD
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.num = dur
+        c.py = lp
+        return .Some(c)
+    }
+    if op == "animkey" {
+        if toks.len() != 6u64 { return .None }
+        if !se_anim_channel_ok(toks[3]) { return .None }
+        let t_opt = se_parse_num(toks[4])
+        if t_opt.is_none() { return .None }
+        let v_opt = se_parse_num(toks[5])
+        if v_opt.is_none() { return .None }
+        c.op = SE_OP_ANIM_KEY
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.c = toks[3].clone()
+        c.num = t_opt ?? 0.0f32
+        c.py = v_opt ?? 0.0f32
+        return .Some(c)
+    }
+    if op == "animclear" {
+        if toks.len() != 3u64 { return .None }
+        c.op = SE_OP_ANIM_CLEAR
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
         return .Some(c)
     }
     if op == "rename" {
@@ -890,6 +961,8 @@ pub fn se_add(mut s: EditorSession, move name: str, move parent: str, px: f32, p
 /// shift down by one. This closes the ud_remove_node prop-blindness gap
 /// (which leaves stale indices that silently misattribute properties).
 fn se_drop_node_at(mut d: SceneDoc, idx: u64) {
+    // The removed node's NAME (clips are name-keyed; read before the rebuild).
+    let gone_name = d.nodes[idx].name.clone()
     let kept = Vec.new<SiNode>()
     let i = 0u64
     while i < d.nodes.len() {
@@ -911,6 +984,18 @@ fn se_drop_node_at(mut d: SceneDoc, idx: u64) {
         p = p + 1u64
     }
     d.props = repaired
+    // Animation-clip repair (Arc D deepening part 4): clips owned by the
+    // removed node drop with it. Name-keyed targeting means NO index remap
+    // is needed (the prop table's index-blindness gap does not exist here).
+    let kept_anims = Vec.new<SiAnim>()
+    let ai = 0u64
+    while ai < d.anims.len() {
+        if d.anims[ai].node != gone_name {
+            kept_anims.push(d.anims[ai].clone())
+        }
+        ai = ai + 1u64
+    }
+    d.anims = kept_anims
 }
 
 /// Remove a LEAF node (refused while it still has children - the explicit
@@ -1030,6 +1115,32 @@ pub fn se_remove_subtree(mut s: EditorSession, idx: u64) -> bool {
         p = p + 1u64
     }
     s.doc.props = repaired
+    // Animation-clip repair (Arc D deepening part 4): every clip owned by a
+    // removed node drops with the subtree. Names are collected from the PRE
+    // document (the node table is already rebuilt); name-keyed targeting
+    // needs no index remap.
+    let gone_names = Vec.new<str>()
+    let gni = 0u64
+    while gni < gone.len() {
+        gone_names.push(pre.nodes[gone[gni]].name.clone())
+        gni = gni + 1u64
+    }
+    let kept_anims = Vec.new<SiAnim>()
+    let ai = 0u64
+    while ai < s.doc.anims.len() {
+        let aname = s.doc.anims[ai].node.clone()
+        let owned = false
+        let gi = 0u64
+        while gi < gone_names.len() {
+            if gone_names[gi] == aname { owned = true }
+            gi = gi + 1u64
+        }
+        if !owned {
+            kept_anims.push(s.doc.anims[ai].clone())
+        }
+        ai = ai + 1u64
+    }
+    s.doc.anims = kept_anims
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
         return false
@@ -1064,6 +1175,18 @@ pub fn se_rename(mut s: EditorSession, idx: u64, move new_name: str) -> bool {
             s.doc.nodes[c].parent = new_name.clone()
         }
         c = c + 1u64
+    }
+    // Animation-clip cascade (Arc D deepening part 4): clips target nodes BY
+    // NAME, so a rename must carry their references exactly like the parent
+    // cascade above - otherwise the clip would silently orphan (and its
+    // code-4 validation gate would then refuse play). Before the snapshot so
+    // the recorded post-state includes the cascade.
+    let ai = 0u64
+    while ai < s.doc.anims.len() {
+        if s.doc.anims[ai].node == old_name {
+            s.doc.anims[ai].node = new_name.clone()
+        }
+        ai = ai + 1u64
     }
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
@@ -1210,6 +1333,149 @@ pub fn se_deselect(mut s: EditorSession) {
     s.selected = SE_NO_SEL
 }
 
+// ------------------------------------------------- Animation authoring ---
+
+// Arc D deepening part 4: the keyframe-clip authoring surface (grammar-first;
+// the inline timeline UI is a documented follow-up). Clips live IN the scene
+// document (SiAnim, name-keyed targeting), every mutation records a SNAPSHOT
+// history entry (exact undo, the se_set_field precedent), and every refusal
+// leaves the document untouched (capacity checks run BEFORE any mutation, so
+// no rollback path is needed). The play-side consumer (se_anim_apply_play)
+// samples these clips into the INSTANCE's node tree - never back here.
+
+/// Position-channel whitelist for animation tracks (MVP): px/py/pz only.
+/// Quaternion channels are DEFERRED (component-wise lerp yields non-unit
+/// quats without slerp; rotation animation is a follow-up owning that
+/// kernel). The grammar parser, the authoring ops and si_validate's code-4
+/// gate all agree on this membership by construction.
+pub fn se_anim_channel_ok(key: str) -> bool {
+    return key == "px" || key == "py" || key == "pz"
+}
+
+/// Clip lookup by (node name, clip name); None when absent.
+fn se_anim_find(d: SceneDoc, node: str, clip: str) -> Option<u64> {
+    let i = 0u64
+    while i < d.anims.len() {
+        if d.anims[i].node == node && d.anims[i].name == clip { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Finiteness gate ((v-v)==0 holds for finite values only - the se_parse_num
+/// convention; std carries no scalar is_finite).
+fn se_anim_finite(v: f32) -> bool {
+    return (v - v) == 0.0f32
+}
+
+/// Create a keyframe clip on a node. Refused on: empty names, unknown node,
+/// duplicate (node, clip) pair, non-positive or non-finite duration, clip
+/// capacity, history capacity. Records a snapshot entry.
+pub fn se_anim_add(mut s: EditorSession, move node: str, move clip: str, duration: f32, is_loop: bool) -> bool {
+    if node.len() == 0u64 || clip.len() == 0u64 { return false }
+    if se_find(s.doc, node.clone()).is_none() { return false }
+    if se_anim_find(s.doc, node.clone(), clip.clone()) is .Some(_) { return false }
+    if !(duration > 0.0f32) || !se_anim_finite(duration) { return false }
+    if s.doc.anims.len() >= SE_ANIM_MAX_CLIPS { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    s.doc.anims.push(SiAnim { node: node, name: clip, duration: duration, is_loop: is_loop, tracks: Vec.new<SiAnimTrack>() })
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Add one keyframe to a clip's track (creating the track on first use,
+/// insertion order). Keys insert sorted by time; equal times place the new
+/// key BEFORE existing ones (the ap_set_key precedent - sampling resolves
+/// duplicates deterministically to the left segment). Refused on: unknown
+/// clip, non-whitelisted channel, negative or non-finite time/value, track
+/// or key capacity, history capacity. Records a snapshot entry.
+pub fn se_anim_key(mut s: EditorSession, move node: str, move clip: str, move channel: str, t: f32, v: f32) -> bool {
+    if !se_anim_channel_ok(channel) { return false }
+    if t < 0.0f32 || !se_anim_finite(t) || !se_anim_finite(v) { return false }
+    let hit = se_anim_find(s.doc, node.clone(), clip.clone())
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return false }
+    let ai = hit ?? 0u64
+    // Track lookup (insertion order); creation appends a fresh track.
+    // found_ti captures the MATCHING slot - the walk counter ti runs past the
+    // end, so indexing with it after the loop would overflow (defect caught
+    // by the smoke run before staging).
+    let ti = 0u64
+    let found_t = false
+    let found_ti = 0u64
+    while ti < s.doc.anims[ai].tracks.len() {
+        if s.doc.anims[ai].tracks[ti].channel == channel { found_t = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found_t && s.doc.anims[ai].tracks.len() >= SE_ANIM_MAX_TRACKS { return false }
+    // Capacity guards BEFORE any mutation (no rollback path needed).
+    if found_t && s.doc.anims[ai].tracks[found_ti].keys.len() >= SE_ANIM_MAX_KEYS { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    if !found_t {
+        s.doc.anims[ai].tracks.push(SiAnimTrack { channel: channel.clone(), keys: Vec.new<SiAnimKey>() })
+        found_ti = s.doc.anims[ai].tracks.len() - 1u64
+    }
+    // Sorted insert via rebuild-and-replace (the codebase's dominant Vec
+    // idiom; clone-from-index per the house rule).
+    let keys = s.doc.anims[ai].tracks[found_ti].keys.clone()
+    let n = keys.len()
+    let out_keys = Vec.new<SiAnimKey>()
+    let inserted = false
+    let i = 0u64
+    while i < n {
+        if !inserted && t <= keys[i].t {
+            out_keys.push(SiAnimKey { t: t, v: v })
+            inserted = true
+        }
+        out_keys.push(keys[i].clone())
+        i = i + 1u64
+    }
+    if !inserted {
+        out_keys.push(SiAnimKey { t: t, v: v })
+    }
+    s.doc.anims[ai].tracks[found_ti].keys = out_keys
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Remove a clip (and its tracks) from the document. Refused on unknown
+/// (node, clip). Records a snapshot entry (undo restores the clip exactly).
+pub fn se_anim_clear(mut s: EditorSession, move node: str, move clip: str) -> bool {
+    let hit = se_anim_find(s.doc, node.clone(), clip.clone())
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    let kept = Vec.new<SiAnim>()
+    let i = 0u64
+    while i < s.doc.anims.len() {
+        let same = s.doc.anims[i].node == node && s.doc.anims[i].name == clip
+        if !same {
+            kept.push(s.doc.anims[i].clone())
+        }
+        i = i + 1u64
+    }
+    s.doc.anims = kept
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
 // ------------------------------------------------- Undo / redo ---
 
 pub fn se_can_undo(s: EditorSession) -> bool {
@@ -1286,7 +1552,10 @@ pub fn se_diag_text(d: SceneDoc) -> str {
     let out = ""
     let i = 0u64
     while i < diags.len() {
-        let code = if diags[i].code == 0u64 { "dangling-parent" } else { if diags[i].code == 1u64 { "duplicate-name" } else { if diags[i].code == 2u64 { "bad-mesh" } else { "bad-prop-ref" } } }
+        // Code 4 (bad-anim, Arc D deepening part 4) joins the mapping; the
+        // SiDiag.node slot carries the CLIP index for that code (documented
+        // on si_validate). Existing codes 0-3 keep their exact text.
+        let code = if diags[i].code == 0u64 { "dangling-parent" } else { if diags[i].code == 1u64 { "duplicate-name" } else { if diags[i].code == 2u64 { "bad-mesh" } else { if diags[i].code == 3u64 { "bad-prop-ref" } else { if diags[i].code == 4u64 { "bad-anim" } else { "bad-prop-ref" } } } } }
         out.push(code)
         out.push(" node=")
         std.text.push_u64(mut out, diags[i].node)
@@ -1346,6 +1615,22 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
         let ok = se_select(mut s, cmd.num.to_u64())
         return if ok { SE_OK } else { SE_REFUSED }
     }
+    // Animation-authoring ops (Arc D deepening part 4): pure document ops,
+    // dispatched here like add/rename/setfield. Refusal forms are the generic
+    // rc=1 (the oracle suite pins the exact bool semantics; the app's play
+    // lock adds the reason=playing form on top during play).
+    if cmd.op == SE_OP_ANIM_ADD {
+        let ok = se_anim_add(mut s, cmd.a.clone(), cmd.b.clone(), cmd.num, cmd.py != 0.0f32)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_ANIM_KEY {
+        let ok = se_anim_key(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone(), cmd.num, cmd.py)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_ANIM_CLEAR {
+        let ok = se_anim_clear(mut s, cmd.a.clone(), cmd.b.clone())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
     if cmd.op == SE_OP_UNDO {
         return if se_undo(mut s) { SE_OK } else { SE_REFUSED }
     }
@@ -1384,9 +1669,14 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
 /// A live play run: the instantiated engine plus its tick counter. STOP does
 /// not reset the counter (the app discards the whole SePlay on stop); it
 /// witnesses the run length in the dispatch markers.
+/// The clip list (Arc D deepening part 4) rides ALONGSIDE the engine: a copy
+/// taken at begin from the session document, so sampling never reaches back
+/// into the session (neutrality stays structural). Declared default keeps
+/// every existing SePlay literal compiling unchanged.
 pub struct SePlay {
     pub eng: MiniEngine
     pub ticks: u64
+    pub anims: Vec<SiAnim> = Vec.new<SiAnim>()
 }
 
 /// Begin a play run: validate the document, then instantiate it into a
@@ -1395,21 +1685,164 @@ pub struct SePlay {
 /// table, capacity overflow) - play never half-starts. The document is
 /// borrowed, never mutated. An EMPTY document is legal (Godot parity: an
 /// empty scene runs).
+/// Malformed animation clips are refused here too: si_validate's code-4 gate
+/// makes them diagnostics, so play NEVER starts on a broken clip (the
+/// fail-closed chain: hand-edited garbage decodes leniently but validates
+/// loudly). The clip list is copied INTO the instance (by value) - the
+/// session document stays untouched for the whole run.
 pub fn se_play_begin(d: SceneDoc, meshes: Vec<Mesh>) -> Option<SePlay> {
     if !se_valid(d) { return .None }
     let e_opt = si_instantiate(d, meshes, TICK_DT)
     if e_opt is .None { return .None }
     let eng = me_new(TICK_DT)
     if e_opt is .Some(v) { eng = v }
-    return .Some(SePlay { eng: eng, ticks: 0u64 })
+    return .Some(SePlay { eng: eng, ticks: 0u64, anims: d.anims.clone() })
 }
 
 /// Step the live instance one simulation frame: the fixed-step accumulator,
 /// lifecycle FIXED calls, physics integration and trigger hits inside
 /// me_frame, plus the compiled draw plan returned for the renderer.
+/// Animation sampling (Arc D deepening part 4) rides BEFORE the physics
+/// frame: every clip samples at the instance time ticks * TICK_DT and writes
+/// the sampled values into the INSTANCE's node-tree local transforms. The
+/// mesh layer follows automatically - me_frame compiles the draw plan from
+/// nt_world_transform EVERY frame (investigated: no cache anywhere between
+/// the node tree and the compiled plan), so animated bindings render at the
+/// sampled position with zero extra wiring. First tick samples t=0 (the
+/// authored initial state); later ticks advance by TICK_DT per call.
 pub fn se_play_tick(mut p: SePlay) -> MeReport {
+    se_anim_apply_play(mut p)
     p.ticks = p.ticks + 1u64
     return me_frame(mut p.eng, TICK_DT)
+}
+
+// ------------------------------------------------- Animation sampling ---
+
+// The play-mode consumer of the clip data (Arc D deepening part 4). PURE over
+// the instance: se_anim_apply_play reads the SePlay's OWN clip copy and
+// writes the INSTANCE's node tree - the session document is unreachable from
+// here by construction (it was cloned at begin; SiAnim values are owned by
+// the SePlay). Deterministic: the same (clip, tick count) always yields the
+// same sampled transforms - no clock, no wall time, no randomness.
+//
+// PHYSICS BOUNDARY (documented loudly): bodies spawn at their node's WORLD
+// transform AT INSTANTIATE TIME and then live their own physics life; the
+// established semantics never sync body positions back into node-tree
+// transforms (the play arc's standing body-to-node gap). Animation therefore
+// drives RENDERED transforms ONLY - a body on an animated node stays where
+// physics put it while the mesh moves under it. Kinematic-body treatment for
+// animated nodes is a physics-domain follow-up (parallel-agent territory),
+// explicitly NOT landed here.
+
+/// Clip-local playhead at raw time `t`: looping clips wrap by whole periods
+/// (bounded walk - a pathological duration smaller than the f32 ulp of t
+/// would stall the subtraction, so the guard clamps instead of spinning);
+/// non-looping clips pin at the end (hold-last). duration > 0 is guaranteed
+/// by si_validate's code-4 gate before play starts; the <= 0 branch is a
+/// defensive zero-return for direct callers.
+pub fn se_anim_time_at(a: SiAnim, t: f32) -> f32 {
+    if a.duration <= 0.0f32 { return 0.0f32 }
+    if t <= 0.0f32 { return 0.0f32 }
+    if !a.is_loop {
+        if t >= a.duration { return a.duration }
+        return t
+    }
+    let tt = t
+    let guard = 0u64
+    while tt >= a.duration && guard < 65536u64 {
+        tt = tt - a.duration
+        guard = guard + 1u64
+    }
+    if tt >= a.duration { return a.duration }
+    return tt
+}
+
+/// Linear sample of one track at clip-local time `t`: clamped at both ends
+/// (first/last key values outside the key range); equal-time keys resolve to
+/// the LEFT segment (span==0 -> factor 0, the ap_value_at precedent). Empty
+/// keys return 0.0 defensively - validation refuses empty tracks before play
+/// starts, so the path is unreachable for live instances.
+pub fn se_anim_value_at(tr: SiAnimTrack, t: f32) -> f32 {
+    let n = tr.keys.len()
+    if n == 0u64 { return 0.0f32 }
+    if t <= tr.keys[0].t { return tr.keys[0].v }
+    if t >= tr.keys[n - 1u64].t { return tr.keys[n - 1u64].v }
+    let i = 0u64
+    while i + 1u64 < n {
+        let ka = tr.keys[i]
+        let kb = tr.keys[i + 1u64]
+        if t >= ka.t && t <= kb.t {
+            let span = kb.t - ka.t
+            let f = if span > 0.0f32 { (t - ka.t) / span } else { 0.0f32 }
+            return ka.v + (kb.v - ka.v) * f
+        }
+        i = i + 1u64
+    }
+    return tr.keys[n - 1u64].v
+}
+
+/// Sample every clip of the play instance at its current time and WRITE the
+/// sampled values into the INSTANCE's node-tree local transforms (position
+/// channels only - the MVP whitelist). Target resolution walks the instance's
+/// PackedScene record table (node ids = record indices, ps_to_tree order) and
+/// then the nt table by id (robustness over the id==index assumption); an
+/// unresolvable target is SKIPPED (unreachable for validated docs - the
+/// code-4 gate refuses play on orphaned clips - but fail-safe, never panic).
+/// Two clips driving the same channel of the same node resolve LAST-WRITE-
+/// WINS in document order (deterministic; documented MVP semantics).
+fn se_anim_apply_play(mut p: SePlay) {
+    if p.anims.len() == 0u64 { return }
+    let raw_t = p.ticks.to_f32() * TICK_DT
+    let ai = 0u64
+    while ai < p.anims.len() {
+        let a = p.anims[ai].clone()
+        // Resolve the target node NAME through the record table.
+        // found_j CAPTURES the matching slot - the walk counter runs to the
+        // end, so indexing with it afterwards would silently target the LAST
+        // node (defect caught by the multi-node scenario witness before
+        // staging: single-node runs mask it because target == last node).
+        let j = 0u64
+        let found_rec = false
+        let found_j = 0u64
+        while j < p.eng.doc.nodes.len() {
+            if p.eng.doc.nodes[j].name == a.node { found_rec = true; found_j = j }
+            j = j + 1u64
+        }
+        if !found_rec {
+            ai = ai + 1u64
+            continue
+        }
+        let rec_idx = found_j
+        // Resolve the record index to its nt table slot by id.
+        // found_k captures the matching slot (same walk-counter class).
+        let k = 0u64
+        let found_nt = false
+        let found_k = 0u64
+        while k < p.eng.nt.nodes.len() {
+            if p.eng.nt.nodes[k].id == rec_idx { found_nt = true; found_k = k }
+            k = k + 1u64
+        }
+        if !found_nt {
+            ai = ai + 1u64
+            continue
+        }
+        let nt_idx = found_k
+        let t = se_anim_time_at(a, raw_t)
+        let ti = 0u64
+        while ti < a.tracks.len() {
+            let tr = a.tracks[ti].clone()
+            let v = se_anim_value_at(tr, t)
+            if tr.channel == "px" {
+                p.eng.nt.nodes[nt_idx].t.origin.x = v
+            } else if tr.channel == "py" {
+                p.eng.nt.nodes[nt_idx].t.origin.y = v
+            } else if tr.channel == "pz" {
+                p.eng.nt.nodes[nt_idx].t.origin.z = v
+            }
+            ti = ti + 1u64
+        }
+        ai = ai + 1u64
+    }
 }
 
 /// Physics-body count of the live instance (witnesses the has_body wiring
@@ -1423,6 +1856,10 @@ pub fn se_play_bodies(p: SePlay) -> u64 {
 /// session-replacing I/O ops (OPEN/SAVE/IMPORT_GLB), and the inline-edit
 /// family - string AND numeric (whose commits mutate the document; the
 /// numeric opener SE_OP_EDIT_OPEN_NUM joins in Arc D deepening part 3).
+/// The animation-authoring family (ANIM_ADD/ANIM_KEY/ANIM_CLEAR) joins the
+/// lock in Arc D deepening part 4: authoring keyframes mid-play would mutate
+/// the frozen document. The play-side SAMPLING is internal to se_play_tick -
+/// never a user opcode, never lockable.
 /// NOT locked (view-only or play control): SELECT, the NAV family, STATUS,
 /// QUIT, PLAY/PLAYSTEP/STOP.
 /// The app adds its own pseudo-op range (nudges + interactive edit twins,
@@ -1448,4 +1885,7 @@ pub fn se_op_play_locked(op: u64) -> bool {
         || op == SE_OP_EDIT_COMMIT
         || op == SE_OP_EDIT_CANCEL
         || op == SE_OP_EDIT_OPEN_NUM
+        || op == SE_OP_ANIM_ADD
+        || op == SE_OP_ANIM_KEY
+        || op == SE_OP_ANIM_CLEAR
 }

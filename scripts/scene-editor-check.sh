@@ -27,6 +27,14 @@
 #      gets a direct pixel probe of the headless BMP witness (orange body
 #      markers inside the preview pane - present mid-play, absent in the
 #      no-play control, MOVING between tick counts: the instance is alive).
+#   5. scenarios R / R-pixels (Arc D deepening part 4): animation tracks
+#      wired into scene docs + play - author keyframe clips through the
+#      animadd/animkey grammar, PLAY samples them into the INSTANCE's node
+#      tree (element-wise milli-unit witnesses: midpoint exactness, loop
+#      wrap, clamp-hold), the edit lock refuses mid-play authoring, and the
+#      neutrality cmp extends to animated scenes (PRE == POST == control);
+#      R-pixels probes the play pane's pixels directly (the imported mesh
+#      MOVES across ticks and differs from a no-animation control).
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -736,4 +744,210 @@ set -e
 [ "$QSTRICT_RC" = "0" ] || { echo "FAIL: scenario Q strict-mode quit exit=$QSTRICT_RC expected 0"; exit 1; }
 echo "scenario Q green (quit exits cleanly at its line, post-quit commands never run, no partial save, strict exit 0)"
 
-echo "scene-editor check: all stages green (core oracles + 12 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario R: animation tracks wired into play mode (Arc D deepening
+# part 4) - the author -> save -> play -> watch-it-move loop, headlessly.
+# R1 drives the FULL cycle through the same se_run_cmd dispatch: author a
+# keyframe clip (animadd/animkey grammar), refuse malformed forms fail-closed
+# (unknown node / duplicate clip rc=1; bad channel word / exponent-form
+# duration badline at PARSE), PLAY samples the clip into the INSTANCE's node
+# tree (element-wise milli-unit anim witnesses: frame 0 at t=0 shows the
+# authored start, playstep 30 lands the hand-computed midpoint px=1000),
+# the edit lock refuses mid-play authoring (reason=playing), STOP releases
+# it, and a SECOND cycle witnesses the loop-wrap kernel (bounce clip wraps
+# by whole periods: 2000 -> 0 -> 1999 f32-accumulation) AND the clamp-hold
+# kernel (non-loop ride pins at its final key: px=2000 past duration).
+# NEUTRALITY (load-bearing, extends scenario J): PRE == POST byte-exact AND
+# POST == a control run that never plays - even with clips authored AND
+# played. Determinism: full rerun, JSON + anim markers + BMP byte-identical.
+# ---------------------------------------------------------------
+cat > "$WORK/r.script" <<EOF
+new
+add Root _ 0 0 0
+add Box Root 0 0 0
+add Mover Root 0 0 0
+animadd Ghost x 1 0
+animadd Box ride 1 0
+animadd Box ride 1 0
+animkey Box ride bogus 0 0
+animadd Box nan 1e5 0
+animkey Box ride px 0 0
+animkey Box ride px 1 2
+save $WORK/r_pre.json
+play
+animadd Box mid 1 0
+playstep 30
+stop
+save $WORK/r_post.json
+animadd Mover bounce 0.5 1
+animkey Mover bounce px 0 0
+animkey Mover bounce px 0.25 2
+animkey Mover bounce px 0.5 0
+play
+playstep 15
+playstep 15
+playstep 15
+playstep 15
+stop
+EOF
+# Control run: the SAME authored scene, no play commands at all - the
+# neutrality comparison target (post-play doc vs never-played control).
+cat > "$WORK/rctrl.script" <<EOF
+new
+add Root _ 0 0 0
+add Box Root 0 0 0
+add Mover Root 0 0 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 1 2
+save $WORK/r_ctrl.json
+EOF
+mkdir -p "$WORK/runR" "$WORK/runRctrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/r.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runR" "$APP" > "$WORK/r.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/rctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runRctrl" "$APP" > "$WORK/rctrl.out" 2>&1
+# Authoring refusal forms (fail-closed, doc untouched - proven by the
+# PRE==POST cmp below: none of these refusals left a trace).
+grep -q "^\[se\] refused line=[0-9]* op=animadd rc=1" "$WORK/r.out" || { echo "FAIL: scenario R unknown-node animadd refusal missing"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animkey Box ride bogus 0 0" "$WORK/r.out" || { echo "FAIL: scenario R bad-channel badline missing"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animadd Box nan 1e5 0" "$WORK/r.out" || { echo "FAIL: scenario R exponent-form badline missing"; exit 1; }
+# Play-side sampling witnesses (element-wise milli-units, hand-computed).
+grep -q "^\[se\] anim clip=ride node=1 px=0 py=0 pz=0$" "$WORK/r.out" || { echo "FAIL: scenario R frame-0 anim witness missing"; grep "\[se\] anim" "$WORK/r.out"; exit 1; }
+grep -q "^\[se\] refused op=animadd reason=playing" "$WORK/r.out" || { echo "FAIL: scenario R anim edit-lock refusal missing"; exit 1; }
+grep -q "^\[se\] anim clip=ride node=1 px=1000 py=0 pz=0$" "$WORK/r.out" || { echo "FAIL: scenario R midpoint anim witness missing (px=1000 at t~0.5)"; grep "\[se\] anim" "$WORK/r.out"; exit 1; }
+grep -q "^\[se\] stopped ticks=31" "$WORK/r.out" || { echo "FAIL: scenario R first-cycle stop marker missing"; exit 1; }
+# Second cycle: loop-wrap + clamp-hold kernels (both clips sample every tick;
+# separate target nodes keep the per-clip witnesses unambiguous).
+grep -q "^\[se\] anim clip=ride node=1 px=0 py=0 pz=0 clip=bounce node=2 px=0 py=0 pz=0$" "$WORK/r.out" || { echo "FAIL: scenario R second-cycle frame-0 witnesses missing"; exit 1; }
+grep -q "^\[se\] anim clip=ride node=1 px=500 py=0 pz=0 clip=bounce node=2 px=2000 py=0 pz=0$" "$WORK/r.out" || { echo "FAIL: scenario R quarter-period witnesses missing (ride=500, bounce peak=2000)"; exit 1; }
+grep -q "^\[se\] anim clip=ride node=1 px=1000 py=0 pz=0 clip=bounce node=2 px=0 py=0 pz=0$" "$WORK/r.out" || { echo "FAIL: scenario R loop-wrap witness missing (bounce wrapped to 0)"; exit 1; }
+grep -q "^\[se\] anim clip=ride node=1 px=1500 py=0 pz=0 clip=bounce node=2 px=1999 py=0 pz=0$" "$WORK/r.out" || { echo "FAIL: scenario R three-quarter witnesses missing (bounce 1999 = f32 accumulation)"; exit 1; }
+grep -q "^\[se\] anim clip=ride node=1 px=2000 py=0 pz=0 clip=bounce node=2 px=0 py=0 pz=0$" "$WORK/r.out" || { echo "FAIL: scenario R clamp-hold witness missing (ride pinned at final key past duration)"; exit 1; }
+grep -q "^\[se\] stopped ticks=61" "$WORK/r.out" || { echo "FAIL: scenario R second-cycle stop marker missing"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/r.out" || { echo "FAIL: scenario R not green"; tail -5 "$WORK/r.out"; exit 1; }
+# NEUTRALITY (load-bearing): post-play doc == pre-play save, byte-exact;
+# and == the control run that never played. The mid-play refused animadd
+# left NO trace (it would have changed the doc).
+cmp "$WORK/r_pre.json" "$WORK/r_post.json" || { echo "FAIL: animated play mutated the session document (PRE != POST)"; exit 1; }
+cmp "$WORK/r_post.json" "$WORK/r_ctrl.json" || { echo "FAIL: post-animated-play doc != never-played control run"; exit 1; }
+# Determinism: full rerun; saved JSON + anim markers + BMP byte-identical.
+cp "$WORK/r_post.json" "$WORK/r_post_run1.json"
+mkdir -p "$WORK/runR2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/r.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runR2" "$APP" > "$WORK/r2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/r2.out" || { echo "FAIL: scenario R determinism rerun not green"; exit 1; }
+cmp "$WORK/r_post_run1.json" "$WORK/r_post.json" || { echo "FAIL: scenario R saved JSON not deterministic across runs"; exit 1; }
+grep "\[se\] anim" "$WORK/r.out" > "$WORK/r_anim1.txt"
+grep "\[se\] anim" "$WORK/r2.out" > "$WORK/r_anim2.txt"
+cmp "$WORK/r_anim1.txt" "$WORK/r_anim2.txt" || { echo "FAIL: scenario R anim markers not deterministic across runs"; exit 1; }
+cmp "$WORK/runR/scene_editor.bmp" "$WORK/runR2/scene_editor.bmp" || { echo "FAIL: scenario R BMP not deterministic across runs"; exit 1; }
+echo "scenario R green (author->play->move loop, loop-wrap + clamp kernels, edit lock, neutrality cmp x2, determinism)"
+
+# ---------------------------------------------------------------
+# Scenario R-pixels: the animation's direct pixel probe (the honest
+# visual-gap substitute - cua cannot screenshot the live window here, so
+# the probe reads the headless BMP witness, the SAME framebuffer the
+# window uploads). A glTF-imported mesh node (Side, mesh-bound at the
+# root level) carries a px clip 0 -> 2 over 1s: the play pane's pane-region
+# pixels must DIFFER between two tick counts (the mesh MOVED - the sampled
+# transform reached me_frame's per-frame plan compilation) and DIFFER from
+# a no-animation control at the same tick (animation changed the render).
+# Non-bg pixel counts prove the mesh really rasterizes in the play pane.
+# The pz=3000 witness leg proves UNANIMATED channels keep their authored
+# values (the clip writes px only). Determinism: rp-a rerun byte-identical.
+# ---------------------------------------------------------------
+GLB_ANIM="experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_ANIM" || { echo "FAIL: $GLB_ANIM missing"; exit 1; }
+cat > "$WORK/rp_a.script" <<EOF
+new
+importglb $PWD/$GLB_ANIM
+animadd Side move 1 0
+animkey Side move px 0 0
+animkey Side move px 1 2
+play
+playstep 30
+EOF
+cat > "$WORK/rp_b.script" <<EOF
+new
+importglb $PWD/$GLB_ANIM
+animadd Side move 1 0
+animkey Side move px 0 0
+animkey Side move px 1 2
+play
+playstep 60
+EOF
+cat > "$WORK/rp_c.script" <<EOF
+new
+importglb $PWD/$GLB_ANIM
+play
+playstep 30
+EOF
+mkdir -p "$WORK/runRPa" "$WORK/runRPb" "$WORK/runRPC"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/rp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runRPa" "$APP" > "$WORK/rpa.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/rp_b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runRPb" "$APP" > "$WORK/rpb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/rp_c.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runRPC" "$APP" > "$WORK/rpc.out" 2>&1
+grep -q "^\[se\] anim clip=move node=1 px=1000 py=0 pz=3000" "$WORK/rpa.out" || { echo "FAIL: scenario R-pixels tick-30 witness missing (pz=3000 proves untouched channels)"; grep "\[se\] anim" "$WORK/rpa.out"; exit 1; }
+grep -q "^\[se\] anim clip=move node=1 px=2000 py=0 pz=3000" "$WORK/rpb.out" || { echo "FAIL: scenario R-pixels tick-60 witness missing"; grep "\[se\] anim" "$WORK/rpb.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/rpa.out" || { echo "FAIL: scenario R-pixels rp-a not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/rpb.out" || { echo "FAIL: scenario R-pixels rp-b not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/rpc.out" || { echo "FAIL: scenario R-pixels rp-c not green"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-D capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def pane_bytes(path):
+    """Extract the preview-pane region (x 644..951, y 28..315) as raw BGR
+    bytes - the region ABOVE the PLAYING label row, so the comparison sees
+    rasterized content only (never the tick-count label text)."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    out = bytearray()
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        out += data[base + 644*3 : base + 952*3]
+    return bytes(out)
+def count_nonbg(path):
+    """Count pixels inside the pane differing from the pane bg color
+    (RGB 12,13,18 -> BGR 18,13,12 in the 24-bit BMP)."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    n = 0
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        for x in range(644, 952):
+            i = base + x * 3
+            if not (data[i] == 18 and data[i + 1] == 13 and data[i + 2] == 12):
+                n += 1
+    return n
+a_path = work + "/runRPa/scene_editor.bmp"
+b_path = work + "/runRPb/scene_editor.bmp"
+c_path = work + "/runRPC/scene_editor.bmp"
+na = count_nonbg(a_path)
+nb = count_nonbg(b_path)
+nc = count_nonbg(c_path)
+print("pane non-bg px: tick30=%d tick60=%d noplay=%d" % (na, nb, nc))
+assert na > 500, "tick-30 play pane shows no rasterized mesh content"
+assert nb > 500, "tick-60 play pane shows no rasterized mesh content"
+assert nc > 500, "no-animation control pane shows no rasterized mesh content"
+a = pane_bytes(a_path)
+b = pane_bytes(b_path)
+c = pane_bytes(c_path)
+assert a != b, "tick-30 and tick-60 panes identical (animated mesh inert? sampling not reaching the draw plan?)"
+assert a != c, "animated pane identical to no-animation control (animation did not change the render?)"
+PYEOF
+RP_RC=$?
+set -e
+[ "$RP_RC" = "0" ] || { echo "FAIL: scenario R-pixels pane probe"; exit 1; }
+# Determinism: rp-a rerun byte-identical.
+mkdir -p "$WORK/runRPa2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/rp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runRPa2" "$APP" > "$WORK/rpa2.out" 2>&1
+cmp "$WORK/runRPa/scene_editor.bmp" "$WORK/runRPa2/scene_editor.bmp" || { echo "FAIL: scenario R-pixels BMP not deterministic across runs"; exit 1; }
+echo "scenario R-pixels green (mesh pixels move across ticks, differ from control, pz witness, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 14 headless scenarios)"

@@ -36,6 +36,15 @@ namespace rigid.demo
 //                      contained by adaptive substepping: per-step
 //                      fully-before->fully-past guard, contact registered,
 //                      gate fired at the substep cap;
+//   10. hinge_swing   - B7 joint witness: a box pendulum on a world hinge
+//                       (swinging-platform/door idiom): measured period vs
+//                       the small-angle reference band, anchor-coincidence
+//                       containment, energy never gains (the scheme is
+//                       numerically dissipative - bounded loss pinned);
+//   11. distance_chain - B7 joint witness: a hanging chain (world anchor +
+//                       3 boxes, center-anchored distance joints): total
+//                       stretch containment every step + bottom-box height
+//                       band (the chain/rope idiom);
 //   the dual battery (5) now covers the box worlds too (identical schedules).
 // Pure computation: no clock, no filesystem, no argv - the wasip1 leg is
 // byte-identical to the native one (the rb-demo precedent).
@@ -50,6 +59,8 @@ const RMD_BOX_STACK_TICKS: u64 = 400u64
 const RMD_BOX_TOWER_WARM_TICKS: u64 = 400u64
 const RMD_CCD_TICKS: u64 = 120u64
 const RMD_CCD_SPEED: f32 = 500.0f32
+const RMD_HINGE_TICKS: u64 = 600u64
+const RMD_CHAIN_TICKS: u64 = 300u64
 
 fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = std.bytes.of_str(s)
@@ -371,6 +382,103 @@ fn rmd_run_ccd(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3
     return (contained, saw_contact, max_nsub, w.bodies[0].pos.x)
 }
 
+/// Hinge swing world (B7): a box pendulum on a world hinge (axis +Z through
+/// (0,5,0)), released from horizontal at arm=2 under g=20 - the swinging-
+/// platform/door idiom. No ground: the hinge carries everything.
+fn rmd_hinge_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(2.0f32, 5.0f32, 0.0f32), v3d(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert niubee.runtime.rigid_add_hinge_joint_world(mut w, 1u64, v3d(0.0f32, 5.0f32, 0.0f32), v3d(0.0f32, 0.0f32, 1.0f32))
+    return w
+}
+
+/// Hinge run: steps the pendulum; returns (period_sim, max_anchor_err,
+/// max_energy_gain, max_energy_loss). Period = time between successive v_x
+/// - -> + flips (x-minimum events, spaced one full period). Anchor error =
+/// the body anchor point's deviation from the world pivot (the coincidence
+/// constraint lane). Energy = KE + m*g*y against the release value.
+fn rmd_run_hinge(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (f32, f32, f32, f32) {
+    let m = w.bodies[0].mass
+    let e0 = niubee.runtime.rigid_kinetic_energy(w) + m * (-g.y) * w.bodies[0].pos.y
+    let max_ae = 0.0f32
+    let max_gain = 0.0f32
+    let max_loss = 0.0f32
+    let prev_vx = w.bodies[0].lin_vel.x
+    let flip0 = -1.0f32
+    let flip1 = -1.0f32
+    let n_flips = 0u64
+    let t = 0u64
+    while t < RMD_HINGE_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let b = w.bodies[0]
+        let e = niubee.runtime.rigid_kinetic_energy(w) + m * (-g.y) * b.pos.y
+        let de = e - e0
+        if de > max_gain { max_gain = de }
+        if -de > max_loss { max_loss = -de }
+        // Anchor coincidence: pos + R*la vs the world pivot.
+        let la = w.joints[0].la
+        let pa = niubee.runtime.v3_add(b.pos, niubee.runtime.quat_rotate(b.orient, la))
+        let ae = niubee.runtime.v3_len(niubee.runtime.v3_sub(pa, v3d(0.0f32, 5.0f32, 0.0f32)))
+        if ae > max_ae { max_ae = ae }
+        let vx = b.lin_vel.x
+        if (prev_vx < 0.0f32) && (vx >= 0.0f32) {
+            if n_flips == 0u64 {
+                flip0 = t.to_f32() * dt
+            } else { if n_flips == 1u64 { flip1 = t.to_f32() * dt } }
+            n_flips = n_flips + 1u64
+        }
+        prev_vx = vx
+        t = t + 1u64
+    }
+    let period = if n_flips >= 2u64 { flip1 - flip0 } else { 0.0f32 }
+    return (period, max_ae, max_gain, max_loss)
+}
+
+/// Distance chain world (B7): world anchor + 3 boxes hanging in a column
+/// (center-anchored distance joints, rest 1.0) under g=20 - the chain/rope
+/// idiom. No ground: the joints carry everything.
+fn rmd_chain_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    assert niubee.runtime.rigid_add_box(mut w, 0u64, v3d(0.0f32, 9.0f32, 0.0f32), v3d(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(0.0f32, 8.0f32, 0.0f32), v3d(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert niubee.runtime.rigid_add_box(mut w, 2u64, v3d(0.0f32, 7.0f32, 0.0f32), v3d(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert niubee.runtime.rigid_add_distance_joint_center_world(mut w, 0u64, v3d(0.0f32, 10.0f32, 0.0f32), 1.0f32)
+    assert niubee.runtime.rigid_add_distance_joint_center(mut w, 0u64, 1u64, 1.0f32)
+    assert niubee.runtime.rigid_add_distance_joint_center(mut w, 1u64, 2u64, 1.0f32)
+    return w
+}
+
+/// Chain run: steps the hanging chain; returns (max_total_stretch, bottom_y).
+/// Stretch = sum over joints of (anchor separation - rest), checked EVERY step
+/// (the no-stretch-explosion containment lane).
+fn rmd_run_chain(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (f32, f32) {
+    let max_stretch = 0.0f32
+    let t = 0u64
+    while t < RMD_CHAIN_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let st = 0.0f32
+        let ji = 0u64
+        while ji < w.joints.len() {
+            let j = w.joints[ji]
+            let ba = w.bodies[j.a]
+            let pa = niubee.runtime.v3_add(ba.pos, niubee.runtime.quat_rotate(ba.orient, j.la))
+            let var_pb = v3d(0.0f32, 0.0f32, 0.0f32)
+            if j.b == niubee.runtime.RIGID_JOINT_WORLD {
+                var_pb = j.lb
+            } else {
+                let bb = w.bodies[j.b]
+                var_pb = niubee.runtime.v3_add(bb.pos, niubee.runtime.quat_rotate(bb.orient, j.lb))
+            }
+            let e = niubee.runtime.v3_len(niubee.runtime.v3_sub(pa, var_pb)) - j.rest
+            st = st + e
+            ji = ji + 1u64
+        }
+        if st > max_stretch { max_stretch = st }
+        t = t + 1u64
+    }
+    return (max_stretch, w.bodies[2].pos.y)
+}
+
 /// Conservation run: returns (momentum drift, KE drift) over the budget.
 fn rmd_run_conservation(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (f32, f32) {
     let px0 = w.bodies[0].mass * w.bodies[0].lin_vel.x + w.bodies[1].mass * w.bodies[1].lin_vel.x
@@ -528,6 +636,28 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_ccd = cb_contained && cb_contact && (cb_nsub == niubee.runtime.RIGID_MAX_SUBSTEPS)
     say("[rigid] ccd_bullet v=${rmd_milli(RMD_CCD_SPEED)} contained=${cb_contained} contacts=${cb_contact} nsub=${cb_nsub} final_x=${rmd_milli(cb_fx)} ok=${ok_ccd}\n")?
 
+    // 10. Hinge swing witness (B7): the box pendulum on a world hinge. The
+    //     period band brackets the measured 2266 ms (the small-angle reference
+    //     2*pi*sqrt(L/g) = 1986 ms is a LOWER bound - the 90-degree amplitude
+    //     pushes the continuum period up ~18%, the discrete chord-shot scheme
+    //     partially offsets; the suite pins the full derivation). Anchor
+    //     containment at the milli level; energy never gains (the scheme is
+    //     numerically dissipative - measured loss ~22% over 600 ticks, pinned
+    //     in the suite at 30%).
+    let hw = rmd_hinge_world()
+    let (hw_period, hw_ae, hw_gain, hw_loss) = rmd_run_hinge(mut hw, dt, g_down)
+    let ok_hinge = (hw_period > 2.1f32) && (hw_period < 2.5f32) && (hw_ae < 0.002f32) && (hw_gain < 1.0f32) && (hw_loss < 30.0f32)
+    say("[rigid] hinge_swing period=${rmd_milli(hw_period)} anchor_err=${rmd_milli(hw_ae)} e_gain=${rmd_milli(hw_gain)} e_loss=${rmd_milli(hw_loss)} ok=${ok_hinge}\n")?
+
+    // 11. Distance chain witness (B7): the hanging chain (world anchor + 3
+    //     boxes). Stretch containment every step (measured max 10.948 milli
+    //     total over 3 joints - slop + per-link compliance); the bottom box
+    //     hangs in the expected band (measured 6989 milli = 7.0 - stretch).
+    let cw2j = rmd_chain_world()
+    let (cw_stretch, cw_bottom) = rmd_run_chain(mut cw2j, dt, g_down)
+    let ok_chain = (cw_stretch < 0.02f32) && (cw_stretch > 0.001f32) && (cw_bottom > 6.9f32) && (cw_bottom < 7.05f32)
+    say("[rigid] distance_chain stretch=${rmd_milli(cw_stretch)} bottom_y=${rmd_milli(cw_bottom)} ok=${ok_chain}\n")?
+
     // 5. Double-run identity over the whole battery (element-wise, per world).
     //    Each twin follows the IDENTICAL schedule: bounce/collision/conservation
     //    twins run the same runners (same break/stop points by determinism);
@@ -535,6 +665,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     //    (430 total, matching sw's pinned accounting). The freeze ticks are
     //    sleep-frozen no-ops, which is itself part of what this pins.
     //    The BOX twins (sections 5-7) follow the same identical-schedule rule.
+    //    The B7 joint twins (sections 10-11) follow it too.
     let dual = true
     let bw2 = rmd_bounce_world()
     let _a2 = rmd_run_bounce(mut bw2, dt, g_down)
@@ -569,6 +700,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     }
     let cbw2 = rmd_ccd_bullet_world()
     let (_cb2c, _cb2s, _cb2n, _cb2x) = rmd_run_ccd(mut cbw2, dt, g_zero)
+    let hw2 = rmd_hinge_world()
+    let (_hw2p, _hw2a, _hw2g, _hw2l) = rmd_run_hinge(mut hw2, dt, g_down)
+    let cw2j2 = rmd_chain_world()
+    let (_cw2s2, _cw2b2) = rmd_run_chain(mut cw2j2, dt, g_down)
     if !niubee.runtime.rigid_states_equal(bw, bw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw, cw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(sw, sw2) { dual = false }
@@ -578,6 +713,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(bsx, bsx2) { dual = false }
     if !niubee.runtime.rigid_states_equal(btw, btw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cbw, cbw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(hw, hw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(cw2j, cw2j2) { dual = false }
     say("[rigid] dual=${dual}\n")?
 
     // 6. Snapshot round-trip: restore the tick-400 stack state into a fresh
@@ -593,7 +730,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_ccd
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_ccd && ok_hinge && ok_chain
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

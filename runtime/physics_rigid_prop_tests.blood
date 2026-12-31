@@ -1307,3 +1307,274 @@ test "rigid prop: CCD containment holds over seeded high-speed bullet scenarios 
     assert rpt_ccd_run(55005u64)
     assert rpt_ccd_run(66006u64)
 }
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B7 WITNESS: JOINTS over seeded scenario space.
+// ADDITIVE ONLY - zero deletions. Three seeded suites mirroring the campaign
+// invariant shape (element-wise every step, double-run determinism, explicit
+// non-vacuity guards):
+//   1. loaded ground chains: seeded positions/masses/kicks settle contained
+//      with bounded constraint error;
+//   2. CCD-gate joint worlds: fast orbits fire the substep gate AND hold the
+//      constraint per substep (the critical B6/B7 interaction);
+//   3. zero-g jointed pairs: momentum exact, energy bounded, constraint
+//      contained (tangential launches - a radial component would be cancelled
+//      inelastic-style by the bilateral rod, which is physical but measured
+//      and excluded here for a clean conservation pin).
+// Tolerances are MEASURED residuals times a margin (R87/R102 precedent); the
+// measured evidence is recorded at each constant.
+// ============================================================================
+
+/// Seeded ground-chain constraint-error cap (MEASURED: the fixed-suite loaded
+/// chain holds 0.000909 worst under a 2 m/s kick; seeded kicks reach 3 m/s
+/// with heavier masses - 0.05 keeps a wide transient margin while failing
+/// loudly on any stretch explosion, which deviate by O(1)).
+const RPT_TOL_JOINT_ERR: f32 = 0.05f32
+
+/// Seeded CCD-orbit constraint-error cap (MEASURED: 0.0033 at v=80/r=0.3 with
+/// N=5; the seeded space reaches v=120 with r=0.2 - error scales ~linearly
+/// with speed, 0.02 keeps ~3x margin over the scaled worst).
+const RPT_TOL_CCD_JOINT_ERR: f32 = 0.02f32
+
+/// Zero-g jointed-pair KE bound (MEASURED: 0.008 drift over 150 steps at
+/// tangential launch ~1.5 m/s; the scheme is numerically dissipative, never
+/// injecting - 0.1 keeps ~12x margin while pinning "no gain, no explosion").
+const RPT_TOL_ZEROG_KE: f32 = 0.1f32
+
+/// Test-side joint constraint error (INDEPENDENT of the kernel; mirrors the
+/// fixed suite's rbt_joint_err).
+fn rpt_joint_err(w: RigidWorld, ji: u64) -> f32 {
+    let j = w.joints[ji]
+    let ba = w.bodies[j.a]
+    let pa = v3_add(ba.pos, quat_rotate(ba.orient, j.la))
+    let var_pb = v3(0.0f32, 0.0f32, 0.0f32)
+    if j.b == RIGID_JOINT_WORLD {
+        var_pb = j.lb
+    } else {
+        let bb = w.bodies[j.b]
+        var_pb = v3_add(bb.pos, quat_rotate(bb.orient, j.lb))
+    }
+    let d = v3_len(v3_sub(pa, var_pb))
+    if j.kind == RB_JOINT_DISTANCE {
+        return std.f32.abs(d - j.rest)
+    }
+    return d
+}
+
+/// Seeded ground-chain BUILDER: 3 boxes in a row on the ground with seeded
+/// x/z jitter, drop heights, masses, and a seeded lateral kick on the middle
+/// box (the joint-loading mechanism). Called once per twin.
+fn rpt_joint_chain_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < 3u64 {
+        let (jx, r2) = rpt_range(r, -0.05f32, 0.05f32)
+        let (jz, r3) = rpt_range(r2, -0.05f32, 0.05f32)
+        let (drop, r4) = rpt_range(r3, 0.0f32, 0.1f32)
+        let (mass, r5) = rpt_range(r4, 0.5f32, 2.0f32)
+        assert rigid_add_box(mut w, i, v3(i.to_f32() + jx, 0.5f32 + drop, jz), v3(0.4f32, 0.4f32, 0.4f32), mass, 0.0f32, 0.5f32, 1.0f32)
+        r = r5
+        i = i + 1u64
+    }
+    // Chain joints at the nominal spacing (the jitter creates a small initial
+    // load - the non-vacuity mechanism alongside the kick).
+    assert rigid_add_distance_joint_center(mut w, 0u64, 1u64, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 1u64, 2u64, 1.0f32)
+    let (kick, r6) = rpt_range(r, 1.0f32, 3.0f32)
+    w.bodies[1].lin_vel = v3(kick, 0.0f32, 0.0f32)
+    return w
+}
+
+fn rpt_joint_chain_run(seed: u64) -> bool {
+    let wa = rpt_joint_chain_build(seed)
+    let wb = rpt_joint_chain_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let settled_at = 0u64
+    let max_err = 0.0f32
+    let max_lam = 0.0f32
+    let t = 0u64
+    while t < 250u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step.
+        assert rigid_states_equal(wa, wb)
+        let e0 = rpt_joint_err(wa, 0u64)
+        let e1 = rpt_joint_err(wa, 1u64)
+        if e0 > max_err { max_err = e0 }
+        if e1 > max_err { max_err = e1 }
+        let li = 0u64
+        while li < 5u64 {
+            let al = std.f32.abs(wa.joints[0].lam[li])
+            if al > max_lam { max_lam = al }
+            let al2 = std.f32.abs(wa.joints[1].lam[li])
+            if al2 > max_lam { max_lam = al2 }
+            li = li + 1u64
+        }
+        if settled_at == 0u64 {
+            let all_s = wa.bodies[0].sleeping && wa.bodies[1].sleeping && wa.bodies[2].sleeping
+            if all_s { settled_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // Constraint contained element-wise every step (bound documented above).
+    assert max_err < RPT_TOL_JOINT_ERR
+    // Settling criterion: the seeded chain reaches full sleep within budget.
+    assert settled_at > 0u64
+    // Non-vacuity: the joints actually loaded (impulse lane moved; the kick +
+    // jitter guarantee it - a vacuous run would show max_lam ~ 0).
+    assert max_lam > 0.05f32
+    return true
+}
+
+test "rigid prop: seeded loaded joint chains settle contained, deterministically, non-vacuous" {
+    assert rpt_joint_chain_run(81001u64)
+    assert rpt_joint_chain_run(82002u64)
+    assert rpt_joint_chain_run(83003u64)
+}
+
+/// Seeded CCD-orbit BUILDER: sphere or box orbiting a world anchor at seeded
+/// radius/speed. Every seed stays inside the gate-firing zone by construction:
+/// v >= 40 => sweep >= 0.67 > budget (budget <= min_extent <= 1.0 for these
+/// sizes... the smallest budget here is 0.2 at r=0.1 spheres - still far below
+/// 0.67), so the non-vacuity guard (nsub > 1) can never fire vacuously.
+fn rpt_joint_ccd_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    let (is_box, r2) = rpt_unit(r)
+    let (size, r3) = rpt_range(r2, 0.2f32, 0.5f32)
+    let (orbit_r, r4) = rpt_range(r3, 0.5f32, 1.5f32)
+    let (speed, r5) = rpt_range(r4, 40.0f32, 120.0f32)
+    let (mass, r6) = rpt_range(r5, 0.5f32, 2.0f32)
+    if is_box < 0.5f32 {
+        assert rigid_add_box(mut w, 1u64, v3(orbit_r, 0.0f32, 0.0f32), v3(size, size, size), mass, 0.0f32, 0.0f32, 0.0f32)
+    } else {
+        assert rigid_add_sphere(mut w, 1u64, v3(orbit_r, 0.0f32, 0.0f32), size, mass, 0.0f32, 0.0f32, 0.0f32)
+    }
+    // Tangential launch (+y): perpendicular to the radial x offset.
+    w.bodies[0].lin_vel = v3(0.0f32, speed, 0.0f32)
+    assert rigid_add_distance_joint_center_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), orbit_r)
+    return w
+}
+
+fn rpt_joint_ccd_run(seed: u64) -> bool {
+    let wa = rpt_joint_ccd_build(seed)
+    let wb = rpt_joint_ccd_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g_zero = v3(0.0f32, 0.0f32, 0.0f32)
+    let max_err = 0.0f32
+    let max_nsub = 0u64
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut wa, dt, g_zero)
+        rigid_step(mut wb, dt, g_zero)
+        assert rigid_states_equal(wa, wb)
+        let e = rpt_joint_err(wa, 0u64)
+        if e > max_err { max_err = e }
+        if wa.last_substeps > max_nsub { max_nsub = wa.last_substeps }
+        t = t + 1u64
+    }
+    // Non-vacuity: the CCD gate FIRED (per-substep joint application exercised).
+    assert max_nsub > 1u64
+    // Containment under subdivision, element-wise every step (bound documented).
+    assert max_err < RPT_TOL_CCD_JOINT_ERR
+    return true
+}
+
+test "rigid prop: seeded CCD-gate joint worlds hold constraints under active substepping" {
+    assert rpt_joint_ccd_run(84004u64)
+    assert rpt_joint_ccd_run(85005u64)
+    assert rpt_joint_ccd_run(86006u64)
+}
+
+/// Seeded zero-g jointed-pair BUILDER: 2 spheres, seeded masses/radii/
+/// separation, TANGENTIAL relative velocity (perpendicular to the center
+/// offset - a radial component would be cancelled inelastic-style by the
+/// bilateral rod; measured and excluded for a clean conservation pin). COM
+/// at rest by the mass-ratio split. Joint rest = the actual separation (no
+/// spawn violation).
+fn rpt_joint_zerog_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    let (ma, r2) = rpt_range(r, 0.5f32, 3.0f32)
+    let (mb, r3) = rpt_range(r2, 0.5f32, 3.0f32)
+    let (ra, r4) = rpt_range(r3, 0.2f32, 0.5f32)
+    let (rb, r5) = rpt_range(r4, 0.2f32, 0.5f32)
+    let (sep, r6) = rpt_range(r5, 1.5f32, 3.0f32)
+    let (speed, r7) = rpt_range(r6, 0.5f32, 2.0f32)
+    let (ax_y, r8) = rpt_range(r7, -1.0f32, 1.0f32)
+    let (ax_z, r9) = rpt_range(r8, -1.0f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 1u64, v3(-sep * 0.5f32, 0.0f32, 0.0f32), ra, ma, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(sep * 0.5f32, 0.0f32, 0.0f32), rb, mb, 0.0f32, 0.0f32, 0.0f32)
+    let d0 = v3(-sep, 0.0f32, 0.0f32)
+    let dh = v3_scale(d0, 1.0f32 / sep)
+    let ax_raw = v3(0.0f32, ax_y, ax_z)
+    let cross0 = v3_cross(dh, ax_raw)
+    let ax = if v3_len(cross0) > 1.0e-6f32 { v3_norm(cross0) } else { v3(0.0f32, 0.0f32, 1.0f32) }
+    let vrel = v3_scale(ax, speed)
+    let mm = ma + mb
+    w.bodies[0].lin_vel = v3_scale(vrel, mb / mm)
+    w.bodies[1].lin_vel = v3_scale(vrel, -ma / mm)
+    assert rigid_add_distance_joint_center(mut w, 1u64, 2u64, sep)
+    return w
+}
+
+fn rpt_joint_zerog_run(seed: u64) -> bool {
+    let wa = rpt_joint_zerog_build(seed)
+    let wb = rpt_joint_zerog_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g_zero = v3(0.0f32, 0.0f32, 0.0f32)
+    let ma = wa.bodies[0].mass
+    let mb = wa.bodies[1].mass
+    let px0 = ma * wa.bodies[0].lin_vel.x + mb * wa.bodies[1].lin_vel.x
+    let py0 = ma * wa.bodies[0].lin_vel.y + mb * wa.bodies[1].lin_vel.y
+    let pz0 = ma * wa.bodies[0].lin_vel.z + mb * wa.bodies[1].lin_vel.z
+    let ke0 = rigid_kinetic_energy(wa)
+    let max_dp = 0.0f32
+    let max_dke = 0.0f32
+    let max_err = 0.0f32
+    let max_move = 0.0f32
+    let p0x = wa.bodies[0].pos.x
+    let p0y = wa.bodies[0].pos.y
+    let p0z = wa.bodies[0].pos.z
+    let t = 0u64
+    while t < 150u64 {
+        rigid_step(mut wa, dt, g_zero)
+        rigid_step(mut wb, dt, g_zero)
+        assert rigid_states_equal(wa, wb)
+        // Momentum drift from the INITIAL state (element-wise, cumulative).
+        let px = ma * wa.bodies[0].lin_vel.x + mb * wa.bodies[1].lin_vel.x
+        let py = ma * wa.bodies[0].lin_vel.y + mb * wa.bodies[1].lin_vel.y
+        let pz = ma * wa.bodies[0].lin_vel.z + mb * wa.bodies[1].lin_vel.z
+        let dp = std.f32.max(std.f32.abs(px - px0), std.f32.max(std.f32.abs(py - py0), std.f32.abs(pz - pz0)))
+        if dp > max_dp { max_dp = dp }
+        let dke = std.f32.abs(rigid_kinetic_energy(wa) - ke0)
+        if dke > max_dke { max_dke = dke }
+        let e = rpt_joint_err(wa, 0u64)
+        if e > max_err { max_err = e }
+        let mv = std.f32.max(std.f32.abs(wa.bodies[0].pos.x - p0x), std.f32.max(std.f32.abs(wa.bodies[0].pos.y - p0y), std.f32.abs(wa.bodies[0].pos.z - p0z)))
+        if mv > max_move { max_move = mv }
+        t = t + 1u64
+    }
+    // Momentum: exact lane (central impulses + inverse-mass-weighted
+    // projection; impulse rounding only).
+    assert max_dp < 1.0e-4f32
+    // Energy: bounded, no gain beyond rounding (dissipative scheme; bound
+    // documented above).
+    assert max_dke < RPT_TOL_ZEROG_KE
+    // Constraint contained (measured ~0.001 at the deadband).
+    assert max_err < RPT_TOL_JOINT_ERR
+    // Non-vacuity: the pair actually moved (orbital motion happened).
+    assert max_move > 0.1f32
+    return true
+}
+
+test "rigid prop: zero-g jointed pairs conserve momentum and bound energy over seeded scenarios" {
+    assert rpt_joint_zerog_run(87007u64)
+    assert rpt_joint_zerog_run(88008u64)
+    assert rpt_joint_zerog_run(89009u64)
+}

@@ -26,15 +26,23 @@ namespace niubee.runtime
 //                    manifold + accumulated-impulse solver (stage blocks below).
 //   static geometry: AABB3 boxes (reused from collide3d.blood) + one optional
 //                    horizontal ground plane (has_ground/ground_y).
-//   NOT in v1      : dynamic boxes (OBB SAT), capsules, convex hulls, joints,
-//                    kinematic bodies. Continuous collision detection LANDED
-//                    in B6 as adaptive substepping (the B6 stage block records
-//                    the measured pre-fix tunneling evidence, the rejected
-//                    speculative-contact / TOI alternatives, and the residual
-//                    gaps: cap-implied practical ceiling, entry-velocity sweep
-//                    estimate, zero-thickness statics stay transparent). See
-//                    the campaign gap list; each remaining item is a
-//                    follow-up candidate.
+//   JOINTS (B7)  : DISTANCE (bilateral rod: holds anchor separation at rest
+//                    exactly) and HINGE (anchor coincidence + rotation about
+//                    one world axis only), both body-body and world-anchored
+//                    variants; solved inside the GS velocity loop with a
+//                    separate position-projection pass, per-substep under the
+//                    CCD gate, frozen-anchor sleep semantics (the B7 stage
+//                    block records every pinned decision). Springs/limits/
+//                    motors/fixed/prismatic = follow-up candidates.
+//   NOT in v1    : capsules, convex hulls, kinematic bodies. Continuous
+//                    collision detection LANDED in B6 as adaptive substepping
+//                    (the B6 stage block records the measured pre-fix
+//                    tunneling evidence, the rejected speculative-contact /
+//                    TOI alternatives, and the residual gaps: cap-implied
+//                    practical ceiling, entry-velocity sweep estimate,
+//                    zero-thickness statics stay transparent). See the
+//                    campaign gap list; each remaining item is a follow-up
+//                    candidate.
 //
 // INTEGRATION SCHEME (pinned, with rationale):
 //   Linear  : semi-implicit Euler, exactly the engine convention from
@@ -101,11 +109,22 @@ namespace niubee.runtime
 //      exit-side straddle with an ineffective normal - and the phase-dependent
 //      onset bands; speculative contacts and TOI were measured against and
 //      rejected on that evidence; see the B6 stage block)
+//   B7 joints (distance + hinge)                        - LANDED (this arc:
+//      bilateral distance rods + one-axis hinges, body-body and world-
+//      anchored; GS-loop integration with contacts-first ordering, no-
+//      Baumgarte bias algebra mirroring the contact projection, per-substep
+//      CCD lifecycle, frozen-anchor sleep semantics, cache non-interference;
+//      see the B7 stage block)
 //   Stretch (capsules/removal): DEFERRED - see the campaign gap list and
 //   the final report's re-ranking rationale.
 //
 // KNOWN V1 LIMITATIONS (follow-up candidates, documented not hidden):
-//   - No capsules, convex hulls, joints, kinematic bodies.
+//   - No capsules, convex hulls, kinematic bodies. Joints LANDED in B7
+//     (distance + hinge); their limits: no spring/stretch compliance lane,
+//     no joint limits/motors, no fixed/prismatic/ball types, no cross-step
+//     joint warm-start carry, world-fixed hinge axes only, and the frozen-
+//     anchor sleep semantics absorb joint forces that should drag sleeping
+//     bodies (island-aware joint wake is the follow-up).
 //   - CCD (B6) closes tunneling for every positive-thickness obstacle up to
 //     the cap-implied practical ceiling (~RIGID_MAX_SUBSTEPS * budget / dt per
 //     scene; measured ceilings pinned in the B6 tests); zero-thickness statics
@@ -247,11 +266,17 @@ pub struct RigidWorld {
     /// last_contacts - compared in snapshots/equality, deliberately NOT in
     /// rigid_state_vec (its layout is pinned by the fixed suite).
     pub last_substeps: u64
+    /// Joints in insertion order (B7; solve order == determinism order).
+    /// Empty for every pre-joint world - the joint pass iterates an empty
+    /// list, so joint-less stepping is structurally byte-identical (the B5
+    /// empty-cache neutrality argument extended). Joints never enter the
+    /// warm-start cache (contacts only - see the B7 block).
+    pub joints: Vec<RbJoint>
 }
 
 /// Fresh empty rigid world (no ground, no statics, no bodies).
 pub fn rigid_world_new() -> RigidWorld {
-    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_substeps: 0u64 }
+    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_substeps: 0u64, joints: Vec.new<RbJoint>() }
 }
 
 /// Quaternion conjugate (inverse for unit quaternions): rotates world vectors
@@ -449,6 +474,12 @@ pub fn rigid_step(mut w: RigidWorld, dt: f32, gravity: Vec3) {
 /// store. Substepping composes these passes; nothing inside changes.
 fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     let n = w.bodies.len()
+    // Joint accumulator reset (B7): the lam lanes are per-substep scratch -
+    // contacts rebuild per substep, joints reset per substep (the CCD
+    // per-substep application lifecycle; see the B7 block). Runs BEFORE any
+    // solve; the lanes survive the step as the last substep's solved values
+    // (observability).
+    rb_reset_joint_accumulators(mut w)
     // Awake-at-step-start bitmask (RIGID_MAX_BODIES <= 64 bits): exactly the
     // bodies that will integrate this step - the wake pass's validity gate.
     let awake_mask = 0u64
@@ -516,6 +547,15 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
             if did { applied = true }
             ci = ci + 1u64
         }
+        // Joint constraint pass (B7): INSIDE the same GS iterations, contacts
+        // first then joints in insertion order (jointed-and-contacted bodies
+        // co-converge; a post-loop pass would re-violate converged contacts).
+        // Joint-less worlds iterate an empty list - structural neutrality.
+        let jvi = 0u64
+        while jvi < w.joints.len() {
+            if rb_solve_joint_velocity(mut w, jvi) { applied = true }
+            jvi = jvi + 1u64
+        }
         if !applied { it = RIGID_VEL_ITERS }
         it = it + 1u64
     }
@@ -533,6 +573,18 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
             ci = ci + 1u64
         }
         pi = pi + 1u64
+    }
+    // Joint position projection (B7): separate budget beside the contact
+    // projection, same no-energy-injection shape (direct position correction,
+    // beta-split, deadband; see the B7 block's bias-algebra note).
+    let pj = 0u64
+    while pj < RIGID_JOINT_POS_ITERS {
+        let pji = 0u64
+        while pji < w.joints.len() {
+            rb_project_joint_position(mut w, pji)
+            pji = pji + 1u64
+        }
+        pj = pj + 1u64
     }
     // Sleep bookkeeping (stage 3): quiet contacted bodies fall asleep.
     rb_sleep_bookkeeping(mut w)
@@ -620,6 +672,17 @@ pub fn rigid_snapshot(w: RigidWorld) -> RigidWorld {
     // B6 lane: the substep count is simulation state (a restored world must
     // report the same gate decision as the source run), copied like the rest.
     o.last_substeps = w.last_substeps
+    // B7 lane: joints are simulation state (a restored world must continue
+    // with the SAME joint set - replay would diverge otherwise), copied
+    // element-wise like every other lane (the lam accumulators ride along:
+    // they are deterministic last-substep values, re-zeroed at the next
+    // step's start).
+    o.joints = Vec.new<RbJoint>()
+    let ji = 0u64
+    while ji < w.joints.len() {
+        o.joints.push(w.joints[ji])
+        ji = ji + 1u64
+    }
     return o
 }
 
@@ -654,6 +717,12 @@ pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
     w.cache_dt = snap.cache_dt
     w.last_vel_iters = snap.last_vel_iters
     w.last_substeps = snap.last_substeps
+    w.joints = Vec.new<RbJoint>()
+    let ji = 0u64
+    while ji < snap.joints.len() {
+        w.joints.push(snap.joints[ji])
+        ji = ji + 1u64
+    }
 }
 
 /// Element-wise full-state equality (EVERY lane: per-body pos/orient/vels/
@@ -714,6 +783,25 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
             pi = pi + 1u64
         }
         ci = ci + 1u64
+    }
+    // B7 lanes: joints compared element-wise (every lane incl. the lam
+    // accumulators - deterministic last-substep values; never folded hashes).
+    if a.joints.len() != b.joints.len() { return false }
+    let ji = 0u64
+    while ji < a.joints.len() {
+        let ja = a.joints[ji]
+        let jb = b.joints[ji]
+        if ja.kind != jb.kind || ja.a != jb.a || ja.b != jb.b { return false }
+        if ja.la.x != jb.la.x || ja.la.y != jb.la.y || ja.la.z != jb.la.z { return false }
+        if ja.lb.x != jb.lb.x || ja.lb.y != jb.lb.y || ja.lb.z != jb.lb.z { return false }
+        if ja.rest != jb.rest { return false }
+        if ja.axis.x != jb.axis.x || ja.axis.y != jb.axis.y || ja.axis.z != jb.axis.z { return false }
+        let li = 0u64
+        while li < 5u64 {
+            if ja.lam[li] != jb.lam[li] { return false }
+            li = li + 1u64
+        }
+        ji = ji + 1u64
     }
     return true
 }
@@ -2445,6 +2533,658 @@ fn rb_ccd_substeps(w: RigidWorld, dt: f32, gravity: Vec3) -> u64 {
 }
 
 // ============================================================================
+// ARC B DEEPENING - STAGE B7: JOINTS (distance + hinge).
+//
+// THE GAP: doors, swinging platforms, ragdoll-ish chains and vehicle axles
+// all need constraints BETWEEN bodies (or to the world); v1-B6 had none.
+// This stage lands the two highest-value joint types on top of the
+// accumulated-impulse machinery, with the campaign's oracle/determinism
+// discipline: closed-form witnesses first-class, determinism paramount.
+//
+// JOINT TYPES (landed vs deferred):
+//   LANDED  distance : bilateral rod - holds |pa - pb| == rest EXACTLY (push
+//                      AND pull). One scalar constraint row (radial velocity
+//                      = 0). Bilateral => NO accumulated clamp (documented:
+//                      one-sided rope/limit variants would need pn >= 0
+//                      clamping + conditional bias - follow-up candidates).
+//   LANDED  hinge    : anchor coincidence + rotation about ONE world axis
+//                      only. Five scalar rows: 3 point-to-point (world axes
+//                      x/y/z, fixed order) + 2 angular (an orthonormal basis
+//                      perpendicular to the axis via the existing
+//                      rb_tangent_basis - the sphere-box tangent kernel,
+//                      reused whole: deterministic, well-conditioned by
+//                      construction). The axis is stored NORMALIZED and
+//                      FIXED IN THE WORLD FRAME at add time (a hinge whose
+//                      axis should follow a body's rotation is a follow-up
+//                      composition). Velocity-level enforcement of the
+//                      angular rows is sufficient for the angular sector:
+//                      omega_rel parallel to a FIXED world axis integrates
+//                      (exponential map) to a pure rotation about that axis
+//                      composed with a constant offset - no angular position
+//                      drift channel exists (pinned by the pendulum
+//                      witness's out-of-plane deviation bound).
+//   DEFERRED: spring/stretch (needs a compliance lane + energy accounting),
+//             fixed/prismatic/multi-axis (ball) joints, joint LIMITS and
+//             MOTORS (angular/linear drives), cross-step joint warm-start
+//             carry (the contact cache stays contact-only - see below).
+//
+// SOLVER PLACEMENT (pinned decision): joint rows solve INSIDE the existing
+// Gauss-Seidel velocity loop (rb_step_once), CONTACTS FIRST then joints in
+// insertion order per iteration. Rationale: jointed-and-contacted bodies
+// (a hinged door resting on a floor) need contact+joint co-convergence -
+// a dedicated pass AFTER the GS loop would re-violate converged contacts
+// with nothing left to re-solve them. The early-exit contract extends
+// unchanged: a joint contributes "applied" iff any row's accumulator moved
+// (delta != 0), so settled jointed scenes still exit early. Joint-less
+// worlds iterate an empty joint list every iteration - STRUCTURAL neutrality
+// (the B5 empty-cache argument extended): pre-joint stepping is untouched
+// by construction, not tested-away.
+//
+// BIAS ALGEBRA (pinned; mirrors the contact solver's convention): NO
+// Baumgarte velocity bias. The contact solver deliberately chose slop-based
+// POSITION projection over velocity-bias Baumgarte because it injects NO
+// energy (the KE-dissipation and conservation oracles stay clean); joints
+// mirror that shape exactly:
+//   velocity level : target relative constraint velocity = 0 (lambda =
+//                    -c_dot/k for the linear rows, +c_dot/k for the angular
+//                    rows - signs derived per row below), WITHIN-STEP
+//                    ACCUMULATED (lam_new = lam_old + lambda, delta applied)
+//                    exactly like the box contact path. The accumulator is
+//                    the step's total constraint impulse - observability
+//                    (w.joints[i].lam survives the step as the last substep's
+//                    solved value) and the future warm-start hook.
+//   position level : a separate projection pass (RIGID_JOINT_POS_ITERS)
+//                    corrects positional error directly (beta * error split
+//                    by inverse mass), no velocity injected, deadband
+//                    RIGID_JOINT_SLOP (sub-deadband error is satisfied -
+//                    the rounds 77-78 MOVE_RESOLVE_EPS lesson applied to
+//                    joints). This keeps the hanging-mass equilibrium at
+//                    ~slop + compliance, the SAME shape as resting contacts.
+// Effective masses reuse the contact kernel's structure verbatim: linear
+// rows use rb_ang_term (the dot(dir, I^-1(r x dir) x r) angular term) with
+// the anchor lever arms; angular rows use dot(dir, I^-1 dir) summed over the
+// awake bodies (rb_inv_inertia_apply - the diagonal-local tensor path).
+//
+// CCD PER-SUBSTEP INTEGRATION (the critical interaction): joint impulses
+// apply PER SUBSTEP by construction - the joint solve lives inside
+// rb_step_once, and the B6 gate runs the WHOLE pipeline N times at dt/N.
+// Constraints are stiff: applying them once per step while positions advance
+// N times would break them (the N-fold positional error would accumulate
+// uncorrected between applications). Contacts rebuild per substep; joints
+// reset their accumulators per substep (rb_reset_joint_accumulators at the
+// top of rb_step_once) and re-solve per substep - the same lifecycle. Pinned
+// by the fast-joint witness: a high-speed jointed world where last_substeps
+// > 1 AND the constraint error stays contained element-wise every step.
+//
+// SLEEP/WAKE SEMANTICS (pinned choice: FROZEN ANCHORS - option b): a
+// sleeping body attached by a joint acts as a FULL FROZEN ANCHOR - zero
+// inverse-mass share in both the velocity solve and the position projection,
+// zero impulse received (the exact sleeper-leak-fix philosophy of
+// rb_solve_box_contact extended to joints). The awake partner absorbs the
+// full correction; a joint with BOTH sides asleep is a documented no-op
+// (spawn-side responsibility, same contract as two-sleeper contacts).
+// Rationale: option (a) (joint tension wakes sleeping partners) opens a new
+// wake path with limit-cycle risk - the campaign burned repeatedly on
+// sleep/wake oscillation - and buys nothing the contact wake pass does not
+// already provide for contacted bodies. Consequence (documented for the
+// removal-API follow-up): a joint force that physically should DRAG a
+// sleeping body is absorbed by the anchor instead - waking such a body
+// requires an external source (impulse/contact), and island-aware joint
+// wake thresholds are a follow-up candidate. Joints do NOT mark had_contact
+// (the sleep gate stays contact-gated exactly as pinned): a purely jointed
+// body never sleeps; jointed bodies that ALSO contact can sleep and then
+// act as anchors.
+//
+// WARM-CACHE NON-INTERFERENCE (structural + pinned): joints are NOT
+// contacts - the joint code paths never read or write w.cache / cache_dt,
+// rb_warm_seed / rb_cache_store never see the joint list, and the cache's
+// matching-key space (fid packing) is untouched. A joint-only world (no
+// contacts) keeps an EMPTY cache for its whole life; mixed worlds keep the
+// full cache lifecycle (increment storage, sleeper drop, key uniqueness)
+// with joints active - pinned by the cache-interference test.
+//
+// FROZEN SPHERE PATH BOUNDARY (mandate honored): kinds 0/1/2 contact solver
+// code is UNTOUCHED (byte-identity). Joints attaching to sphere bodies use
+// the NEW joint pass only - the joint solver reads body state generically
+// (works for spheres and boxes alike) and never routes through the contact
+// solver. Sphere bodies with joints keep their frozen contact behavior for
+// their contacts; the joint pass is additive beside it.
+//
+// DETERMINISM (paramount): joint list order = insertion order (fixed solve
+// order); per-joint row order fixed (distance: row 0 radial; hinge: rows
+// 0-2 world axes x/y/z, rows 3-4 tangent basis t1/t2); accumulators reset
+// per substep; every operation is pure f32 arithmetic in a fixed order -
+// double-run bit-identity every step, wasip1 leg byte-identical (pinned by
+// the fixed suite's determinism witness + the demo dual battery).
+//
+// MEASURED BEHAVIOR RECORD (probe-pinned before staging; the fixed/prop
+// suites carry the tolerances with margins):
+//   - Constraint containment: every witness holds its constraint at the slop
+//     deadband (measured worst 0.000999 = RIGID_JOINT_SLOP) or, under the
+//     CCD gate at v=60-120, within 0.003-0.005 (per-substep injection outpaces
+//     the projection slightly at high speed - contained, not zero).
+//   - Iteration economics: quiet joints exit in 2-6 passes (the deadband
+//     kills the residual floor); LOADED chains pay tens of passes (measured:
+//     36/step for a 3-link hanging chain, 80 for a fast pendulum - GS coupling
+//     through shared bodies + ill-conditioned lever-arm rows), and sleeping
+//     jointed scenes exit in 1-2 (zeroed velocities make every c_dot exactly
+//     zero). The early-exit contract holds; the counts are observability, not
+//     a stiffness lever here (joint visits are ~50 flops each).
+//   - Numerical DISSIPATION: the scheme removes the chord-flight spurious
+//     radial KE each step with no continuous counterpart - measured: the
+//     pendulum loses ~2.2%/s of total energy monotonically (bounded, never
+//     gains; the two-mass zero-g pair drifts 4% KE over 240 steps). Gameplay
+//     consequence: swinging platforms/pendulums slowly come to rest (stability
+//     over frictionless purity). An energy-exact variant needs implicit
+//     discrete constraint handling - follow-up candidate, NOT a tuning knob.
+//   - Trajectory deviation from the CONTINUOUS closed forms is first-order
+//     (chord-shot scheme error, amplified by lever arm/speed on hinges:
+//     measured 0.035 two-mass, 0.098 orbit, 0.695 hinge free-spin at their
+//     witness budgets). The EXACT pins are the invariants (anchor coincidence
+//     <= deadband, linear momentum exact, constraint error contained); the
+//     trajectory comparisons are sanity bands at measured margins.
+//   - Angular momentum: the velocity impulses conserve it exactly (central
+//     impulses: torque = d x J = 0); the POSITION projection shifts it at the
+//     slop level (measured 0.024 over 240 steps on the two-mass witness) -
+//     documented, bounded.
+//   - A radial component of the initial relative velocity across a distance
+//     joint is cancelled INELASTIC-STYLE by the bilateral rod (measured:
+//     dKE = 0.5*mu*v_rad^2 exactly) - physical for a rigid rod, excluded from
+//     the conservation property suites by tangential launches.
+//
+// PRE-STAGING DEFECT (found by the probe, fixed before landing): the first
+// world-anchor distance-joint form stored the world anchor point AS the
+// body-local anchor - putting the body's attachment point AT the world
+// anchor (d = 0 at add time), so the row skipped as degenerate and bodies
+// flew free (measured: orbit len_err 2.0, hanging chain dropped a full link).
+// The shipped form takes TWO world points (body attachment + world anchor);
+// the hinge world form keeps the single-point API because coincidence (not
+// fixed separation) is its semantics - the pendulum witness proved it correct.
+//
+// CAPACITY / FAIL-CLOSED: RIGID_MAX_JOINTS bounds the list (overflow refused
+// at add time). Add-time refusals: missing body ids, a == b (self-joint is
+// degenerate), non-positive/NaN rest (distance), zero/NaN axis (hinge).
+// Runtime degeneracies: coincident distance anchors (|d| <= RB_JOINT_DIST_EPS)
+// skip the row fail-safe (the constraint direction is noise-dominated there;
+// spawn-overlap territory, same contract as the concentric-sphere degenerate).
+// ============================================================================
+
+/// Joint discriminator: distance (bilateral rod, one radial row).
+pub const RB_JOINT_DISTANCE: u64 = 0u64
+
+/// Joint discriminator: hinge (anchor coincidence + one-axis rotation, five
+/// rows: 3 point-to-point + 2 angular).
+pub const RB_JOINT_HINGE: u64 = 1u64
+
+/// Capacity ceiling for joints (mirrors RIGID_MAX_BODIES discipline).
+pub const RIGID_MAX_JOINTS: u64 = 64u64
+
+/// World-anchor sentinel for RbJoint.b: the u64 maximum can never collide
+/// with a body index (RIGID_MAX_BODIES <= 64). The sentinel side is a frozen
+/// infinite-mass anchor (zero velocity share); its `lb` lane carries the
+/// WORLD anchor point directly (the world frame is its own frame).
+pub const RIGID_JOINT_WORLD: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// Joint position-projection iterations per step (separate budget beside
+/// RIGID_POS_ITERS; mirrors its value - joint chains may want tuning later,
+// measured by the hanging-chain witnesses).
+pub const RIGID_JOINT_POS_ITERS: u64 = 16u64
+
+/// Joint position-projection factor per iteration (RIGID_POS_BETA parity:
+// direct position correction, no velocity injected, no overshoot at beta<=1).
+pub const RIGID_JOINT_POS_BETA: f32 = 0.2f32
+
+/// Joint position deadband: |constraint error| <= this counts as satisfied
+// (sub-deadband residuals never register - the MOVE_RESOLVE_EPS lesson).
+pub const RIGID_JOINT_SLOP: f32 = 0.001f32
+
+/// Degenerate-distance gate: distance-joint rows skip when the anchor
+/// separation is at or below this (the constraint direction is
+/// noise-dominated; fail-safe skip, documented above).
+const RB_JOINT_DIST_EPS: f32 = 1.0e-6f32
+
+/// Velocity-row deadband: a constraint row whose violation rate |c_dot| is
+/// at or below this is treated as SATISFIED (skipped: no lambda computed,
+/// no accumulator moved). MEASURED policy (the residual-floor fix): without
+/// the deadband, an awake jointed scene pays the FULL velocity-iteration
+/// ceiling every step - the solver chases f32 residuals forever (measured:
+/// a settled hanging chain ran 56 iterations/step, a two-mass orbit the full
+/// 80), because canceling c_dot to ~ulp leaves an absolute application-
+/// rounding floor (~1e-8 scale) that never reaches exact zero. The deadband
+/// sits far above that floor and far below the smallest real signal (a
+/// per-step gravity kick is ~g*dt ~ 0.3; chord-flight radial components in
+/// the orbit witnesses are >= 1e-2), so satisfied joints go quiet (early
+/// exit fires) while real dynamics engage at full strength. Precedent:
+/// RIGID_TANG_EPS's direction-noise gate.
+const RB_JOINT_VEL_EPS: f32 = 1.0e-5f32
+
+/// One joint: kind + body/world sides + local anchors + material lanes +
+/// within-step accumulators. Anchor convention: `la`/`lb` are BODY-LOCAL
+/// offsets converted at add time from the caller's world anchor points (they
+/// ride the bodies' orientations); when `b == RIGID_JOINT_WORLD`, `lb`
+/// carries the fixed WORLD anchor point instead. `axis` is the hinge's
+/// normalized world-fixed axis (zero for distance joints - the unused-lane
+// parity with RbBody's radius/half_extents pair). `lam` holds the
+// within-step accumulated constraint impulses in the documented row order
+// (distance: row 0 radial; hinge: rows 0-2 point-to-point x/y/z, rows 3-4
+// angular t1/t2); reset per substep, surviving the step as the last
+// substep's solved value (observability). Size note (lint honesty): 88 bytes
+// (the linter's large_copy_struct advice joins the pre-existing RbBody/RbContact
+// advisories - same class, documented not hidden): the u64 index pair + the
+// 5-slot accumulator lane mirror RbContact's shape - index-aligned solver loops
+// beat byte-tight packing here.
+@derive(Copy) pub struct RbJoint {
+    /// Joint kind (RB_JOINT_DISTANCE / RB_JOINT_HINGE).
+    pub kind: u64
+    /// Body index of side a (always a dynamic body; insertion-stable).
+    pub a: u64
+    /// Body index of side b, or RIGID_JOINT_WORLD for a fixed world anchor.
+    pub b: u64
+    /// Local anchor on body a (body-local frame; rides a's orientation).
+    pub la: Vec3
+    /// Local anchor on body b; WORLD anchor point when b is the sentinel.
+    pub lb: Vec3
+    /// Rest length (distance joints; hinges keep 0).
+    pub rest: f32
+    /// Normalized world-fixed hinge axis (distance joints keep zero).
+    pub axis: Vec3
+    /// Within-step accumulated constraint impulses (row order documented
+    /// above; reset per substep by rb_reset_joint_accumulators).
+    pub lam: [f32; 5] = [0.0f32; 5]
+}
+
+/// Add a DISTANCE joint between two dynamic bodies (bilateral rod: holds the
+/// anchor separation at `rest` exactly - push AND pull). Anchor points are
+/// WORLD points at add time, converted to body-local offsets (they ride the
+/// bodies' orientations afterwards). Fail-closed refusals: capacity overflow,
+/// missing ids, a == b, non-positive/NaN rest.
+pub fn rigid_add_distance_joint(mut w: RigidWorld, a_id: u64, b_id: u64, anchor_a: Vec3, anchor_b: Vec3, rest: f32) -> bool {
+    if w.joints.len() >= RIGID_MAX_JOINTS { return false }
+    if !(rest > 0.0f32) { return false }
+    let ia = rigid_index_of(w, a_id)
+    if ia is .None { return false }
+    let ib = rigid_index_of(w, b_id)
+    if ib is .None { return false }
+    if ia is .Some(ai) {
+        if ib is .Some(bi) {
+            if ai == bi { return false }
+            let ba = w.bodies[ai]
+            let bb = w.bodies[bi]
+            let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor_a, ba.pos))
+            let lb = quat_rotate(rb_conj(bb.orient), v3_sub(anchor_b, bb.pos))
+            w.joints.push(RbJoint { kind: RB_JOINT_DISTANCE, a: ai, b: bi, la: la, lb: lb, rest: rest, axis: v3(0.0f32, 0.0f32, 0.0f32), lam: [0.0f32; 5] })
+            return true
+        }
+    }
+    return false
+}
+
+/// Distance joint with anchors at both body CENTERS (the chain/link idiom):
+/// `rest` is the center-to-center distance held. Same refusals as the
+/// general form (plus the shared a == b / rest gates).
+pub fn rigid_add_distance_joint_center(mut w: RigidWorld, a_id: u64, b_id: u64, rest: f32) -> bool {
+    let ia = rigid_index_of(w, a_id)
+    if ia is .None { return false }
+    let ib = rigid_index_of(w, b_id)
+    if ib is .None { return false }
+    if ia is .Some(ai) {
+        if ib is .Some(bi) {
+            if ai == bi { return false }
+            let pa = w.bodies[ai].pos
+            let pb = w.bodies[bi].pos
+            return rigid_add_distance_joint(mut w, a_id, b_id, pa, pb, rest)
+        }
+    }
+    return false
+}
+
+/// Distance joint to a FIXED WORLD anchor point (pendulum/rod idiom): side b
+/// is the world sentinel (frozen infinite-mass anchor). TWO world points:
+/// `body_anchor` is where the rod attaches ON THE BODY (world point at add
+/// time, converted to a local offset), `world_anchor` is the fixed point in
+/// the world. The constraint holds |body_anchor_point - world_anchor| ==
+/// rest. (The earlier single-point form was DEFECTIVE and fixed before
+/// staging: storing the world point AS the local anchor put the body's
+/// attachment point AT the world anchor - d = 0 at add time - so the row
+/// skipped as degenerate and the body flew free; measured on the probe.)
+/// Same refusals as the general form.
+pub fn rigid_add_distance_joint_world(mut w: RigidWorld, a_id: u64, body_anchor: Vec3, world_anchor: Vec3, rest: f32) -> bool {
+    if w.joints.len() >= RIGID_MAX_JOINTS { return false }
+    if !(rest > 0.0f32) { return false }
+    let ia = rigid_index_of(w, a_id)
+    if ia is .None { return false }
+    if ia is .Some(ai) {
+        let ba = w.bodies[ai]
+        let la = quat_rotate(rb_conj(ba.orient), v3_sub(body_anchor, ba.pos))
+        w.joints.push(RbJoint { kind: RB_JOINT_DISTANCE, a: ai, b: RIGID_JOINT_WORLD, la: la, lb: world_anchor, rest: rest, axis: v3(0.0f32, 0.0f32, 0.0f32), lam: [0.0f32; 5] })
+        return true
+    }
+    return false
+}
+
+/// Distance joint from a body CENTER to a fixed world anchor (the pendulum/
+/// orbit/swinging-platform idiom): the center orbits the world point at
+/// radius `rest` (la = 0). Same refusals as the general form.
+pub fn rigid_add_distance_joint_center_world(mut w: RigidWorld, a_id: u64, world_anchor: Vec3, rest: f32) -> bool {
+    if w.joints.len() >= RIGID_MAX_JOINTS { return false }
+    if !(rest > 0.0f32) { return false }
+    let ia = rigid_index_of(w, a_id)
+    if ia is .None { return false }
+    if ia is .Some(ai) {
+        w.joints.push(RbJoint { kind: RB_JOINT_DISTANCE, a: ai, b: RIGID_JOINT_WORLD, la: v3(0.0f32, 0.0f32, 0.0f32), lb: world_anchor, rest: rest, axis: v3(0.0f32, 0.0f32, 0.0f32), lam: [0.0f32; 5] })
+        return true
+    }
+    return false
+}
+
+/// Hinge joint between two dynamic bodies: both share the world anchor point
+/// (converted to per-body local offsets) and rotate RELATIVE about the given
+/// world axis only. The axis is stored normalized and FIXED in the world
+/// frame at add time. Fail-closed refusals: capacity overflow, missing ids,
+/// a == b, zero/NaN axis.
+pub fn rigid_add_hinge_joint(mut w: RigidWorld, a_id: u64, b_id: u64, anchor: Vec3, axis: Vec3) -> bool {
+    if w.joints.len() >= RIGID_MAX_JOINTS { return false }
+    let al = v3_len(axis)
+    if !(al > 0.0f32) { return false }
+    let ia = rigid_index_of(w, a_id)
+    if ia is .None { return false }
+    let ib = rigid_index_of(w, b_id)
+    if ib is .None { return false }
+    if ia is .Some(ai) {
+        if ib is .Some(bi) {
+            if ai == bi { return false }
+            let na = v3_scale(axis, 1.0f32 / al)
+            let ba = w.bodies[ai]
+            let bb = w.bodies[bi]
+            let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
+            let lb = quat_rotate(rb_conj(bb.orient), v3_sub(anchor, bb.pos))
+            w.joints.push(RbJoint { kind: RB_JOINT_HINGE, a: ai, b: bi, la: la, lb: lb, rest: 0.0f32, axis: na, lam: [0.0f32; 5] })
+            return true
+        }
+    }
+    return false
+}
+
+/// Hinge to a fixed WORLD anchor (door/pendulum idiom): body a rotates about
+/// the fixed world axis through the fixed world anchor point. Same refusals
+/// as the two-body form.
+pub fn rigid_add_hinge_joint_world(mut w: RigidWorld, a_id: u64, anchor: Vec3, axis: Vec3) -> bool {
+    if w.joints.len() >= RIGID_MAX_JOINTS { return false }
+    let al = v3_len(axis)
+    if !(al > 0.0f32) { return false }
+    let ia = rigid_index_of(w, a_id)
+    if ia is .None { return false }
+    if ia is .Some(ai) {
+        let na = v3_scale(axis, 1.0f32 / al)
+        let ba = w.bodies[ai]
+        let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
+        w.joints.push(RbJoint { kind: RB_JOINT_HINGE, a: ai, b: RIGID_JOINT_WORLD, la: la, lb: anchor, rest: 0.0f32, axis: na, lam: [0.0f32; 5] })
+        return true
+    }
+    return false
+}
+
+/// World-space anchor points and lever arms of a joint (LIVE geometry,
+/// re-read per call - positions are constant through the velocity phase, so
+/// the repeated reads are cheap and keep the solver stateless). Returns
+/// (pa, pb, r_a, r_b): the world anchor points and the lever arms from each
+/// body center (zero for a world-anchor side; pb IS the stored world point).
+fn rb_joint_anchors(w: RigidWorld, j: RbJoint) -> (Vec3, Vec3, Vec3, Vec3) {
+    let ba = w.bodies[j.a]
+    let r_a = quat_rotate(ba.orient, j.la)
+    let pa = v3_add(ba.pos, r_a)
+    if j.b == RIGID_JOINT_WORLD {
+        return (pa, j.lb, r_a, v3(0.0f32, 0.0f32, 0.0f32))
+    }
+    let bb = w.bodies[j.b]
+    let r_b = quat_rotate(bb.orient, j.lb)
+    let pb = v3_add(bb.pos, r_b)
+    return (pa, pb, r_a, r_b)
+}
+
+/// Reset every joint's accumulators (the per-substep scratch lifecycle:
+// contacts rebuild per substep, joints reset per substep - see the B7
+// header's CCD note). Runs at the top of rb_step_once.
+fn rb_reset_joint_accumulators(mut w: RigidWorld) {
+    let i = 0u64
+    while i < w.joints.len() {
+        w.joints[i].lam = [0.0f32; 5]
+        i = i + 1u64
+    }
+}
+
+/// One Gauss-Seidel visit to one joint (INSIDE the velocity iteration loop,
+// contacts first). Sleeping sides are FULL FROZEN ANCHORS (zero share, zero
+// impulse received - the sleeper-leak-fix philosophy); both-asleep is a
+// no-op. Distance: one radial row (bilateral, unclamped accumulation).
+// Hinge: rows 0-2 point-to-point along world axes x/y/z (impulse at the
+// anchor, affecting both bodies' linear AND angular velocity through the
+// lever arms), rows 3-4 angular about the tangent basis perpendicular to the
+// axis (pure torque impulses, equal and opposite => angular momentum
+// conserved when both sides are awake). Row derivation (signs): linear row
+// lambda = -c_dot/k drives c_dot_new = c_dot + k*lambda = 0; angular row
+// C = dot(w_a - w_b, dir) with torque impulse -lambda*dir on a and
+// +lambda*dir on b gives C_new = C - lambda*k_ang, lambda = C/k_ang.
+// Returns true iff any accumulator moved (the early-exit contract).
+fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64) -> bool {
+    let j = w.joints[ji]
+    let ba0 = w.bodies[j.a]
+    let awake_a = !ba0.sleeping
+    let ima = if awake_a { ba0.inv_mass } else { 0.0f32 }
+    let imb = 0.0f32
+    let awake_b = false
+    let orient_b = quat_identity()
+    let inv_ib = v3(0.0f32, 0.0f32, 0.0f32)
+    if j.b != RIGID_JOINT_WORLD {
+        let bb0 = w.bodies[j.b]
+        awake_b = !bb0.sleeping
+        if awake_b {
+            imb = bb0.inv_mass
+            orient_b = bb0.orient
+            inv_ib = bb0.inv_inertia
+        }
+    }
+    // Both sides frozen: nothing can move, nothing to solve (no-op).
+    if (!awake_a) && (!awake_b) { return false }
+    let (pa, pb, r_a, r_b) = rb_joint_anchors(w, j)
+    if j.kind == RB_JOINT_DISTANCE {
+        let d = v3_sub(pa, pb)
+        let dist = v3_len(d)
+        if !(dist > RB_JOINT_DIST_EPS) { return false }
+        let n = v3_scale(d, 1.0f32 / dist)
+        // Relative velocity at the anchors (a minus b); sleeping sides frozen.
+        let va = v3(0.0f32, 0.0f32, 0.0f32)
+        let vb = v3(0.0f32, 0.0f32, 0.0f32)
+        if awake_a {
+            va = v3_add(ba0.lin_vel, v3_cross(ba0.ang_vel, r_a))
+        }
+        if awake_b {
+            let bb = w.bodies[j.b]
+            vb = v3_add(bb.lin_vel, v3_cross(bb.ang_vel, r_b))
+        }
+        let c_dot = v3_dot(v3_sub(va, vb), n)
+        // Deadband (RB_JOINT_VEL_EPS): satisfied rows go quiet so the early
+        // exit fires instead of chasing the application-rounding floor.
+        if !(std.f32.abs(c_dot) > RB_JOINT_VEL_EPS) { return false }
+        let ang_a = if awake_a { rb_ang_term(ba0.orient, ba0.inv_inertia, r_a, n) } else { 0.0f32 }
+        let ang_b = if awake_b { rb_ang_term(orient_b, inv_ib, r_b, n) } else { 0.0f32 }
+        let k = ima + imb + ang_a + ang_b
+        if !(k > 0.0f32) { return false }
+        let lambda = -c_dot / k
+        let lam_old = w.joints[ji].lam[0]
+        let lam_new = lam_old + lambda
+        w.joints[ji].lam[0] = lam_new
+        let delta = lam_new - lam_old
+        if delta == 0.0f32 { return false }
+        let jv = v3_scale(n, delta)
+        if awake_a {
+            let ba = w.bodies[j.a]
+            ba.lin_vel = v3_add(ba.lin_vel, v3_scale(jv, ima))
+            ba.ang_vel = v3_add(ba.ang_vel, rb_inv_inertia_apply(ba.orient, ba.inv_inertia, v3_cross(r_a, jv)))
+            w.bodies[j.a] = ba
+        }
+        if awake_b {
+            let bb = w.bodies[j.b]
+            bb.lin_vel = v3_sub(bb.lin_vel, v3_scale(jv, imb))
+            bb.ang_vel = v3_sub(bb.ang_vel, rb_inv_inertia_apply(bb.orient, bb.inv_inertia, v3_cross(r_b, jv)))
+            w.bodies[j.b] = bb
+        }
+        return true
+    }
+    // --- Hinge rows 0..2: point-to-point along the fixed world axes ---
+    let (t1, t2) = rb_tangent_basis(j.axis)
+    let applied = false
+    let ri = 0u64
+    while ri < 3u64 {
+        let dir = if ri == 0u64 { v3(1.0f32, 0.0f32, 0.0f32) } else { if ri == 1u64 { v3(0.0f32, 1.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) } }
+        // Re-read live velocities (earlier rows moved them).
+        let ba = w.bodies[j.a]
+        let va = v3(0.0f32, 0.0f32, 0.0f32)
+        let vb = v3(0.0f32, 0.0f32, 0.0f32)
+        if awake_a {
+            va = v3_add(ba.lin_vel, v3_cross(ba.ang_vel, r_a))
+        }
+        if awake_b {
+            let bb = w.bodies[j.b]
+            vb = v3_add(bb.lin_vel, v3_cross(bb.ang_vel, r_b))
+        }
+        let c_dot = v3_dot(v3_sub(va, vb), dir)
+        // Deadband (RB_JOINT_VEL_EPS): satisfied rows go quiet so the early
+        // exit fires instead of chasing the application-rounding floor.
+        if std.f32.abs(c_dot) > RB_JOINT_VEL_EPS {
+            let ang_a = if awake_a { rb_ang_term(ba.orient, ba.inv_inertia, r_a, dir) } else { 0.0f32 }
+            let ang_b = if awake_b { rb_ang_term(orient_b, inv_ib, r_b, dir) } else { 0.0f32 }
+            let k = ima + imb + ang_a + ang_b
+            if k > 0.0f32 {
+                let lambda = -c_dot / k
+                let lam_old = w.joints[ji].lam[ri]
+                let lam_new = lam_old + lambda
+                w.joints[ji].lam[ri] = lam_new
+                let delta = lam_new - lam_old
+                if delta != 0.0f32 {
+                    let jv = v3_scale(dir, delta)
+                    if awake_a {
+                        let ba2 = w.bodies[j.a]
+                        ba2.lin_vel = v3_add(ba2.lin_vel, v3_scale(jv, ima))
+                        ba2.ang_vel = v3_add(ba2.ang_vel, rb_inv_inertia_apply(ba2.orient, ba2.inv_inertia, v3_cross(r_a, jv)))
+                        w.bodies[j.a] = ba2
+                    }
+                    if awake_b {
+                        let bb2 = w.bodies[j.b]
+                        bb2.lin_vel = v3_sub(bb2.lin_vel, v3_scale(jv, imb))
+                        bb2.ang_vel = v3_sub(bb2.ang_vel, rb_inv_inertia_apply(bb2.orient, bb2.inv_inertia, v3_cross(r_b, jv)))
+                        w.bodies[j.b] = bb2
+                    }
+                    applied = true
+                }
+            }
+        }
+        ri = ri + 1u64
+    }
+    // --- Hinge rows 3..4: angular about the tangent basis (perpendicular
+    // to the axis): pure torque impulses, equal and opposite. ---
+    let ai = 0u64
+    while ai < 2u64 {
+        let dir = if ai == 0u64 { t1 } else { t2 }
+        let ba = w.bodies[j.a]
+        let wa = v3(0.0f32, 0.0f32, 0.0f32)
+        let wb = v3(0.0f32, 0.0f32, 0.0f32)
+        if awake_a {
+            wa = ba.ang_vel
+        }
+        if awake_b {
+            let bb = w.bodies[j.b]
+            wb = bb.ang_vel
+        }
+        let c_dot = v3_dot(v3_sub(wa, wb), dir)
+        if std.f32.abs(c_dot) > RB_JOINT_VEL_EPS {
+            let k_a = if awake_a { v3_dot(dir, rb_inv_inertia_apply(ba.orient, ba.inv_inertia, dir)) } else { 0.0f32 }
+            let k_b = if awake_b { v3_dot(dir, rb_inv_inertia_apply(orient_b, inv_ib, dir)) } else { 0.0f32 }
+            let k = k_a + k_b
+            if k > 0.0f32 {
+                let lambda = c_dot / k
+                let lam_old = w.joints[ji].lam[3u64 + ai]
+                let lam_new = lam_old + lambda
+                w.joints[ji].lam[3u64 + ai] = lam_new
+                let delta = lam_new - lam_old
+                if delta != 0.0f32 {
+                    // -delta*dir on a, +delta*dir on b (derivation above).
+                    if awake_a {
+                        let ba2 = w.bodies[j.a]
+                        ba2.ang_vel = v3_sub(ba2.ang_vel, rb_inv_inertia_apply(ba2.orient, ba2.inv_inertia, v3_scale(dir, delta)))
+                        w.bodies[j.a] = ba2
+                    }
+                    if awake_b {
+                        let bb2 = w.bodies[j.b]
+                        bb2.ang_vel = v3_add(bb2.ang_vel, rb_inv_inertia_apply(bb2.orient, bb2.inv_inertia, v3_scale(dir, delta)))
+                        w.bodies[j.b] = bb2
+                    }
+                    applied = true
+                }
+            }
+        }
+        ai = ai + 1u64
+    }
+    return applied
+}
+
+/// One joint position-projection iteration: recompute live anchor geometry,
+// correct the positional error directly (beta * error split by inverse
+// mass), NO velocity injected (the contact projection's no-energy-injection
+// shape). Distance: correct |d| toward rest along the anchor direction;
+// hinge: correct the anchor-coincidence error vector (translation-only -
+// the angular sector has no position-drift channel, see the B7 header).
+// Sleeping sides take zero share (frozen anchors); both-asleep is a no-op.
+// Deadband RIGID_JOINT_SLOP: sub-deadband error counts as satisfied.
+fn rb_project_joint_position(mut w: RigidWorld, ji: u64) {
+    let j = w.joints[ji]
+    let ba0 = w.bodies[j.a]
+    let ima = if ba0.sleeping { 0.0f32 } else { ba0.inv_mass }
+    let imb = 0.0f32
+    if j.b != RIGID_JOINT_WORLD {
+        let bb0 = w.bodies[j.b]
+        if !bb0.sleeping { imb = bb0.inv_mass }
+    }
+    let total = ima + imb
+    if !(total > 0.0f32) { return }
+    let (pa, pb, _, _) = rb_joint_anchors(w, j)
+    if j.kind == RB_JOINT_DISTANCE {
+        let d = v3_sub(pa, pb)
+        let dist = v3_len(d)
+        if !(dist > RB_JOINT_DIST_EPS) { return }
+        let err = dist - j.rest
+        if !(std.f32.abs(err) > RIGID_JOINT_SLOP) { return }
+        let n = v3_scale(d, 1.0f32 / dist)
+        let corr = err * RIGID_JOINT_POS_BETA
+        if ima > 0.0f32 {
+            let ba = w.bodies[j.a]
+            ba.pos = v3_sub(ba.pos, v3_scale(n, corr * ima / total))
+            w.bodies[j.a] = ba
+        }
+        if imb > 0.0f32 {
+            let bb = w.bodies[j.b]
+            bb.pos = v3_add(bb.pos, v3_scale(n, corr * imb / total))
+            w.bodies[j.b] = bb
+        }
+    } else {
+        let e = v3_sub(pa, pb)
+        let elen = v3_len(e)
+        if !(elen > RIGID_JOINT_SLOP) { return }
+        let corr = RIGID_JOINT_POS_BETA
+        if ima > 0.0f32 {
+            let ba = w.bodies[j.a]
+            ba.pos = v3_sub(ba.pos, v3_scale(e, corr * ima / total))
+            w.bodies[j.a] = ba
+        }
+        if imb > 0.0f32 {
+            let bb = w.bodies[j.b]
+            bb.pos = v3_add(bb.pos, v3_scale(e, corr * imb / total))
+            w.bodies[j.b] = bb
+        }
+    }
+}
+
+// ============================================================================
 // STAGE 5 - state serialization surface (complete).
 //
 // PRIMARY path (landed with stage 1): rigid_snapshot/rigid_restore - exact
@@ -2484,6 +3224,10 @@ fn rb_state_flag(b: bool) -> u64 {
 ///                  milli(half_extents.xyz) - sphere-only worlds keep the
 ///                  pinned 27-lane layout exactly (the fixed suite pins it).
 ///   per static (6): milli(min.xyz), milli(max.xyz)
+///   per joint (13, B7 - appended AFTER statics; joint-less worlds keep the
+///                  pinned layout): kind, a, b, milli(la.xyz), milli(lb.xyz),
+///                  milli(rest), milli(axis.xyz). The within-step lam
+///                  accumulators are NOT lanes (transient scratch).
 /// Insertion order throughout. LOSSY (milli grid) - desync diagnosis and
 /// fingerprint comparison only; never use for bit-identity proofs.
 pub fn rigid_state_vec(w: RigidWorld) -> Vec<u64> {
@@ -2544,6 +3288,30 @@ pub fn rigid_state_vec(w: RigidWorld) -> Vec<u64> {
         out.push(rb_state_milli(st.max.y))
         out.push(rb_state_milli(st.max.z))
         s = s + 1u64
+    }
+    // B7 joint lanes (appended AFTER statics; joint-less worlds keep the
+    // pinned layout exactly - the established conditional-append pattern the
+    // box shape lanes use): per joint (13): kind, a, b, milli(la.xyz),
+    // milli(lb.xyz), milli(rest), milli(axis.xyz). The within-step lam
+    // accumulators are deliberately NOT lanes (transient scratch; the last
+    // step's values stay observable via w.joints[i].lam directly).
+    let ji = 0u64
+    while ji < w.joints.len() {
+        let j = w.joints[ji]
+        out.push(j.kind)
+        out.push(j.a)
+        out.push(j.b)
+        out.push(rb_state_milli(j.la.x))
+        out.push(rb_state_milli(j.la.y))
+        out.push(rb_state_milli(j.la.z))
+        out.push(rb_state_milli(j.lb.x))
+        out.push(rb_state_milli(j.lb.y))
+        out.push(rb_state_milli(j.lb.z))
+        out.push(rb_state_milli(j.rest))
+        out.push(rb_state_milli(j.axis.x))
+        out.push(rb_state_milli(j.axis.y))
+        out.push(rb_state_milli(j.axis.z))
+        ji = ji + 1u64
     }
     return out
 }

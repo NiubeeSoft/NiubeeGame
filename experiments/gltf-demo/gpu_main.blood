@@ -1,0 +1,171 @@
+namespace gltf.demo.gpu
+
+// GPU-leg witness for the glTF texture pipeline (Arc A deepening): the
+// DECODED PNG pixels cross the FFI boundary as nh_upload_atlas pixel bytes,
+// the host's 3D mesh lane samples them through the fragment stage (binding
+// 1 tex / binding 2 samp), and an offscreen readback proves the quadrant
+// colors reached the framebuffer. This closes the arc's two-dependency loop
+// INSIDE the gltf demo: image decode (png_decode via gltf_import) -> host
+// texture upload -> GPU-sampled render -> pixel evidence.
+//
+// Native-only leg (the wasip1 target has no host): scripts/gltf-demo-check.sh
+// builds this entry separately and runs it through scripts/with-wgpu.sh.
+// Fail-closed discipline: every host rc is checked; init/upload/draw/copy
+// failures print a witness line and exit non-zero (host verification lives
+// in the check script, never in a Blood test - dyld/GPU-less CI rule).
+//
+// Scene: the SAME GD2 textured quad as the CPU leg (glb_tex_data.blood),
+// same camera/light/ambient as the demo's main scene. The scene is a SINGLE
+// mesh record by construction, so one flatten + one nh_draw_mesh_3d suffices
+// (multi-mesh batching would use nh3d_draw_mesh_list_3d - out of witness
+// scope; the count is asserted below).
+//
+// Readback layout: nh_copy_pixels returns BGRA (the demo3d precedent); the
+// probe converts to (r,g,b) before the dominance checks. Lighting matches
+// the CPU leg (ambient 0.25, light norm(0.4,0.7,0.6), shadow factor 1.0 -
+// no shadow map rendered), so the expected magnitudes mirror the CPU leg's
+// measured tl=(139,27,27)-style values; the witnesses assert DOMINANCE
+// relationships (margin 30), robust to any sRGB encode/decode monotonicity.
+//
+// Composite floor: nh_composite outputs scene * clamp(gi_amb + light_inten)
+// + light; with no light pass the light texture is black, so the DEFAULT
+// gi_amb (0.22) would scale every readback pixel by ~0.22 (measured: the
+// CPU-leg-predicted (139,27,27) lands at (31,6,6)). The witness sets
+// nh_set_gi(1.0) so the readback carries the mesh-lane output UNSCALED and
+// the dominance margins compare 1:1 with the CPU leg's numbers.
+
+const GDG_W: u64 = 448u64
+const GDG_H: u64 = 280u64
+
+fn gdg_say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s).view_of())?
+}
+
+/// Project a world point through vp (column-major) to framebuffer pixels.
+fn gdg_project(vp: niubee.runtime.Mat4, p: niubee.runtime.Vec3, w: u64, h: u64) -> (f32, f32, bool) {
+    let cw = vp.m[3] * p.x + vp.m[7] * p.y + vp.m[11] * p.z + vp.m[15]
+    if cw <= 0.0f32 { return (0.0f32, 0.0f32, false) }
+    let cx = vp.m[0] * p.x + vp.m[4] * p.y + vp.m[8] * p.z + vp.m[12]
+    let cy = vp.m[1] * p.x + vp.m[5] * p.y + vp.m[9] * p.z + vp.m[13]
+    let sx = (cx / cw * 0.5f32 + 0.5f32) * w.to_f32()
+    let sy = (0.5f32 - cy / cw * 0.5f32) * h.to_f32()
+    return (sx, sy, true)
+}
+
+/// Read one readback pixel as (r,g,b) from BGRA storage, bounds-checked.
+fn gdg_bgra(buf: [u8], x: i64, y: i64) -> (u8, u8, u8) {
+    if x < 0i64 || y < 0i64 || x.to_u64() >= GDG_W || y.to_u64() >= GDG_H {
+        return (0u8, 0u8, 0u8)
+    }
+    let i = (y.to_u64() * GDG_W + x.to_u64()) * 4u64
+    return (buf[i + 2u64], buf[i + 1u64], buf[i])
+}
+
+/// Channel dominance probe (same vocabulary as the CPU leg).
+fn gdg_dominant(c: (u8, u8, u8), which: u64, margin: u64) -> bool {
+    if which == 0u64 { return c.0.to_u64() > c.1.to_u64() + margin && c.0.to_u64() > c.2.to_u64() + margin }
+    if which == 1u64 { return c.1.to_u64() > c.0.to_u64() + margin && c.1.to_u64() > c.2.to_u64() + margin }
+    return c.2.to_u64() > c.0.to_u64() + margin && c.2.to_u64() > c.1.to_u64() + margin
+}
+
+fn gdg_yellow(c: (u8, u8, u8), margin: u64) -> bool {
+    return c.0.to_u64() > c.2.to_u64() + margin && c.1.to_u64() > c.2.to_u64() + margin
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { niubee.host.NiubeeHost } {
+        provide { niubee.host.NiubeeRenderTex } {
+            provide { niubee.host.NiubeeRenderLight } {
+                provide { niubee.host.NiubeeRender3d } {
+                    run()?
+                }
+            }
+        }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d } fails { std.sys.IoError } {
+    // ---- import + decode (the pure pipeline, identical to the CPU leg) ----
+    let imp = niubee.runtime.gltf_import(gltf.demo.GD2_SCENE_GLB)
+    let ok_import = imp.ok && imp.nodes.len() == gltf.demo.GD2_NODE_N && imp.meshes.len() == gltf.demo.GD2_MESHREC_N && imp.texs.len() == gltf.demo.GD2_TEX_N
+    gdg_say("[gdg] import=${ok_import}\n")?
+    if !ok_import {
+        gdg_say("[gdg] FAIL import\n")?
+        return 1u8
+    }
+    let t = imp.texs[0]
+    let dims_ok = t.w == gltf.demo.GD2_TEX_W && t.h == gltf.demo.GD2_TEX_H
+    gdg_say("[gdg] dims=${t.w}x${t.h} dims-ok=${dims_ok}\n")?
+    if !dims_ok {
+        gdg_say("[gdg] FAIL dims\n")?
+        return 1u8
+    }
+    // ---- headless GPU init + atlas upload (pixel bytes -> GPU texture) ----
+    if niubee.host.NiubeeHost.nh_init_offscreen(GDG_W.to_i32(), GDG_H.to_i32()) <= 0 {
+        gdg_say("[gdg] FAIL init (no GPU/device?)\n")?
+        return 1u8
+    }
+    // Neutralize the composite ambient floor (see the header note).
+    niubee.host.NiubeeRenderLight.nh_set_gi(1.0f32)
+    let up = niubee.host.NiubeeRenderTex.nh_upload_atlas(t.rgba.view_of(), t.w.to_i32(), t.h.to_i32())
+    gdg_say("[gdg] upload=${up}\n")?
+    if up <= 0 {
+        gdg_say("[gdg] FAIL upload\n")?
+        return 1u8
+    }
+    // ---- draw the imported quad through the GPU mesh lane ----
+    let wm = niubee.runtime.gltf_world_meshes(imp)
+    if wm.len() != 1u64 {
+        gdg_say("[gdg] FAIL mesh-count=${wm.len()} (witness scene is single-record)\n")?
+        return 1u8
+    }
+    let verts = Vec.new<f32>()
+    let idxs = Vec.new<u16>()
+    niubee.runtime.mesh_flatten(wm[0], mut verts)
+    niubee.runtime.mesh_indices_u16(wm[0], mut idxs)
+    let view = niubee.runtime.mat4_look_at(niubee.runtime.v3(0.0f32, 0.8f32, 7.5f32), niubee.runtime.v3(0.0f32, 0.8f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32))
+    let proj = niubee.runtime.mat4_perspective(1.0f32, 1.6f32, 0.1f32, 100.0f32)
+    let vp = niubee.runtime.mat4_mul(proj, view)
+    let vpv = Vec.new<f32>()
+    let k = 0u64
+    while k < 16u64 {
+        vpv.push(vp.m[k])
+        k = k + 1u64
+    }
+    let ld = niubee.runtime.v3_norm(niubee.runtime.v3(0.4f32, 0.7f32, 0.6f32))
+    let lv = Vec.new<f32>()
+    lv.push(ld.x); lv.push(ld.y); lv.push(ld.z)
+    let rc = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(verts.view_of(), verts.len(), idxs.view_of(), idxs.len(), vpv.view_of(), lv.view_of(), 0.25f32, 1)
+    gdg_say("[gdg] draw=${rc} verts=${verts.len()} idxs=${idxs.len()}\n")?
+    if rc != 0i32 {
+        gdg_say("[gdg] FAIL draw\n")?
+        return 1u8
+    }
+    // ---- composite into the presentation target, then read back ----
+    // (the demo3d default-path sequence: the 3D lane renders into the scene
+    // target; nh_composite routes it to the pool nh_copy_pixels reads.)
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        gdg_say("[gdg] FAIL composite\n")?
+        return 1u8
+    }
+    let npb = niubee.host.NiubeeHost.nh_pixel_bytes()
+    let buf = Vec.filled<u8>(npb, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut buf)
+    gdg_say("[gdg] copy-bytes=${npb}\n")?
+    let ptl = gdg_project(vp, niubee.runtime.v3(gltf.demo.GD2_PROBE_TL[0], gltf.demo.GD2_PROBE_TL[1], gltf.demo.GD2_PROBE_TL[2]), GDG_W, GDG_H)
+    let ptr = gdg_project(vp, niubee.runtime.v3(gltf.demo.GD2_PROBE_TR[0], gltf.demo.GD2_PROBE_TR[1], gltf.demo.GD2_PROBE_TR[2]), GDG_W, GDG_H)
+    let pbl = gdg_project(vp, niubee.runtime.v3(gltf.demo.GD2_PROBE_BL[0], gltf.demo.GD2_PROBE_BL[1], gltf.demo.GD2_PROBE_BL[2]), GDG_W, GDG_H)
+    let pbr = gdg_project(vp, niubee.runtime.v3(gltf.demo.GD2_PROBE_BR[0], gltf.demo.GD2_PROBE_BR[1], gltf.demo.GD2_PROBE_BR[2]), GDG_W, GDG_H)
+    let ctl = gdg_bgra(buf.view_of(), ptl.0.to_i64(), ptl.1.to_i64())
+    let ctr = gdg_bgra(buf.view_of(), ptr.0.to_i64(), ptr.1.to_i64())
+    let cbl = gdg_bgra(buf.view_of(), pbl.0.to_i64(), pbl.1.to_i64())
+    let cbr = gdg_bgra(buf.view_of(), pbr.0.to_i64(), pbr.1.to_i64())
+    let quads_ok = ptl.2 && ptr.2 && pbl.2 && pbr.2 && gdg_dominant(ctl, 0u64, 30u64) && gdg_dominant(ctr, 1u64, 30u64) && gdg_dominant(cbl, 2u64, 30u64) && gdg_yellow(cbr, 30u64)
+    gdg_say("[gdg] quads=${quads_ok} tl=(${ctl.0},${ctl.1},${ctl.2}) tr=(${ctr.0},${ctr.1},${ctr.2}) bl=(${cbl.0},${cbl.1},${cbl.2}) br=(${cbr.0},${cbr.1},${cbr.2})\n")?
+    if !quads_ok {
+        gdg_say("[gdg] FAIL quads\n")?
+        return 1u8
+    }
+    gdg_say("[gdg] checks green\n")?
+    return 0u8
+}

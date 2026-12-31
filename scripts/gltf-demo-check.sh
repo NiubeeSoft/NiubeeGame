@@ -14,6 +14,22 @@
 # count. Leg outputs land in files under $WORK (the ~750 KB hex payload would
 # SIGPIPE-noise the greps through a command-substitution pipe).
 # Exits non-zero on any mismatch.
+#
+# TEXTURE-PIPELINE WITNESSES (Arc A deepening): the GD2 textured scene's
+# baseColorTexture PNG decodes at import time; T1 tex-import (shape), T2
+# texels (analytic texel agreement), T3 tex-quads (rendered quadrant colors
+# at projected UV positions), T4 tex-differs (textured vs uniform-gray atlas
+# render byte-differ) - grepped on BOTH legs. The textured scene's BMP
+# travels as [gd] hex2=... for the same cross-leg byte-identity contract.
+#
+# GPU LEG (third build, native-only): gltf.demo.gpu.main uploads the decoded
+# pixels through nh_upload_atlas, draws through the host 3D mesh lane (which
+# samples the uploaded texture per-fragment), composites and reads the
+# framebuffer back - [gdg] quads=true proves pixel bytes crossed the FFI and
+# reached the GPU-sampled render. Host verification lives HERE (check script),
+# never in Blood tests (dyld/GPU-less CI rule); the leg runs through
+# scripts/with-wgpu.sh (the package now links wgpu-native via niubee.host).
+# Exits non-zero on any mismatch.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -23,7 +39,7 @@ trap 'rm -rf "$WORK"' EXIT
 echo "building gltf.demo ..."
 blood build gltf.demo.main --dev -o "$WORK/gltf-demo"
 
-"$WORK/gltf-demo" "$WORK" > "$WORK/native.out"
+sh scripts/with-wgpu.sh "$WORK/gltf-demo" "$WORK" > "$WORK/native.out"
 grep -v "^\[gd\] hex" "$WORK/native.out" || true
 grep -q "\[gd\] checks green" "$WORK/native.out" || { echo "FAIL: gltf-demo checks not green"; exit 1; }
 grep -q "\[gd\] bmp=written" "$WORK/native.out" || { echo "FAIL: BMP export missing"; exit 1; }
@@ -40,6 +56,17 @@ NB=$(sed -n 's/^\[gd\] bmp-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
 [ -n "$NB" ] || { echo "FAIL: native bmp-bytes line missing"; exit 1; }
 FS=$(wc -c < "$WORK/gltf_demo.bmp" | tr -d ' ')
 [ "$FS" = "$NB" ] || { echo "FAIL: bmp file size $FS != declared $NB"; exit 1; }
+# ---- texture-pipeline witnesses (T1-T4, native leg) ----
+grep -q "\[gd\] tex-import=true nodes=1/1 meshes=1/1 mats=1/1 texs=1/1" "$WORK/native.out" || { echo "FAIL: texture import shape"; exit 1; }
+grep -q "\[gd\] texels=true dims=256x256" "$WORK/native.out" || { echo "FAIL: decoded texel oracle"; exit 1; }
+grep -q "\[gd\] tex-quads=true" "$WORK/native.out" || { echo "FAIL: rendered quadrant colors"; exit 1; }
+grep -q "\[gd\] tex-differs=true" "$WORK/native.out" || { echo "FAIL: textured-vs-untextured difference"; exit 1; }
+grep -q "\[gd\] bmp2=written" "$WORK/native.out" || { echo "FAIL: textured BMP export missing"; exit 1; }
+test -s "$WORK/gltf_demo_tex.bmp" || { echo "FAIL: gltf_demo_tex.bmp missing"; exit 1; }
+NB2=$(sed -n 's/^\[gd\] bmp2-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
+[ -n "$NB2" ] || { echo "FAIL: native bmp2-bytes line missing"; exit 1; }
+FS2=$(wc -c < "$WORK/gltf_demo_tex.bmp" | tr -d ' ')
+[ "$FS2" = "$NB2" ] || { echo "FAIL: tex bmp file size $FS2 != declared $NB2"; exit 1; }
 
 # wasip1 dual-build leg (skin-demo template): the import+render pipeline is
 # timing-free and host-free - no std.perf/clock, no filesystem, no argv - and
@@ -59,6 +86,11 @@ grep -q "\[gd\] bright-dark=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 shadi
 grep -q "\[gd\] red-green=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 color regions"; exit 1; }
 grep -q "\[gd\] determinism=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 determinism"; exit 1; }
 grep -q "\[gd\] bmp-determinism=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 BMP determinism"; exit 1; }
+grep -q "\[gd\] bmp2=memory" "$WORK/wasi.out" || { echo "FAIL: wasip1 in-memory textured leg marker missing"; exit 1; }
+grep -q "\[gd\] tex-import=true nodes=1/1 meshes=1/1 mats=1/1 texs=1/1" "$WORK/wasi.out" || { echo "FAIL: wasip1 texture import shape"; exit 1; }
+grep -q "\[gd\] texels=true dims=256x256" "$WORK/wasi.out" || { echo "FAIL: wasip1 decoded texel oracle"; exit 1; }
+grep -q "\[gd\] tex-quads=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 rendered quadrant colors"; exit 1; }
+grep -q "\[gd\] tex-differs=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 textured-vs-untextured difference"; exit 1; }
 
 # Cross-leg byte identity: extract each leg's raw hex payload and compare
 # literally (a one-byte divergence anywhere fails loudly). Also pin the
@@ -70,5 +102,29 @@ WHEX=$(sed -n "s/^\[gd\] hex=\(.*\)$/\1/p" "$WORK/wasi.out")
 [ -n "$WHEX" ] || { echo "FAIL: wasip1 hex payload missing"; exit 1; }
 [ "$NHEX" = "$WHEX" ] || { echo "FAIL: BMP bytes diverge across legs"; exit 1; }
 [ "${#NHEX}" = "$((NB * 2))" ] || { echo "FAIL: hex payload length != 2x declared bmp-bytes"; exit 1; }
+# Textured-scene BMP: same cross-leg identity contract (hex2).
+NHEX2=$(sed -n "s/^\[gd\] hex2=\(.*\)$/\1/p" "$WORK/native.out")
+WHEX2=$(sed -n "s/^\[gd\] hex2=\(.*\)$/\1/p" "$WORK/wasi.out")
+[ -n "$NHEX2" ] || { echo "FAIL: native hex2 payload missing"; exit 1; }
+[ -n "$WHEX2" ] || { echo "FAIL: wasip1 hex2 payload missing"; exit 1; }
+[ "$NHEX2" = "$WHEX2" ] || { echo "FAIL: textured BMP bytes diverge across legs"; exit 1; }
+[ "${#NHEX2}" = "$((NB2 * 2))" ] || { echo "FAIL: hex2 payload length != 2x declared bmp2-bytes"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs)"
+# ---- GPU leg (native-only): decoded pixels -> nh_upload_atlas -> GPU mesh
+# lane samples them -> composite -> readback proves the quadrant colors.
+echo "building gltf.demo.gpu (GPU leg) ..."
+blood build gltf.demo.gpu.main --dev -o "$WORK/gltf-demo-gpu"
+sh scripts/with-wgpu.sh "$WORK/gltf-demo-gpu" > "$WORK/gpu.out" 2>&1 || {
+    cat "$WORK/gpu.out"
+    echo "FAIL: GPU leg exited non-zero"
+    exit 1
+}
+cat "$WORK/gpu.out"
+grep -q "\[gdg\] import=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg import"; exit 1; }
+grep -q "\[gdg\] dims=256x256 dims-ok=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg texture dims"; exit 1; }
+grep -q "\[gdg\] upload=1" "$WORK/gpu.out" || { echo "FAIL: GPU leg atlas upload"; exit 1; }
+grep -q "\[gdg\] draw=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg mesh draw"; exit 1; }
+grep -q "\[gdg\] quads=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg sampled-texture pixels"; exit 1; }
+grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
+
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs) + GPU leg green (upload -> sampled render)"

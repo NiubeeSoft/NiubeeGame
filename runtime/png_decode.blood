@@ -1,0 +1,574 @@
+namespace niubee.runtime
+
+// PNG decode (Arc A texture pipeline - the glTF import arc's image dependency):
+// a PURE function set decoding 8-bit PNG files into canonical RGBA8 pixels.
+// No filesystem, no host services, no clock, no RNG - wasip1-friendly like
+// the rest of the core; determinism extends to decoded pixels (same input ->
+// element-wise identical output, pinned by the oracle tests).
+//
+// ---------------------------------------------------------------------------
+// WHY THIS IS CHEAP (P0 probe finding, recorded)
+// ---------------------------------------------------------------------------
+// The feared cost center - a hand-written zlib/deflate inflate (~300-500
+// lines) - turned out to be UNNECESSARY: the std library ships a complete
+// RFC1951 inflater (std.compress.deflate.inflate_zlib) plus adler32. The
+// probe (throwaway package, decoded a Pillow-generated battery element-wise
+// vs Pillow ground truth BEFORE this module landed) proved:
+//   - inflate_zlib decodes Pillow/zlib-produced streams exactly;
+//   - inflate_zlib VALIDATES the adler32 trailer internally (a corrupted
+//     trailer fails the call); this module additionally re-verifies the
+//     trailer itself (defense in depth, never load-bearing alone);
+//   - Options.default() inflates >= 64 MB outputs without a visible ceiling
+//     (production-scale textures need no tuning).
+// What remains hand-written here is the PNG container: signature, chunk
+// walk with CRC-32 verification, IDAT assembly, the five scanline filters
+// (None/Sub/Up/Average/Paeth) and color-type expansion - ~350 lines.
+//
+// ---------------------------------------------------------------------------
+// FORMAT COVERAGE (v1)
+// ---------------------------------------------------------------------------
+// IN:  a complete PNG file (signature + IHDR + ancillary/critical chunks +
+//      IDAT* + IEND). Caller supplies bytes (Fs read is the caller's job -
+//      same boundary as gltf_import).
+// DECODED: 8-bit depth; color types 0 (gray), 2 (RGB), 3 (palette),
+//      4 (gray+alpha), 6 (RGBA); non-interlaced; tRNS honored for all three
+//      legal color families (palette per-index alpha prefix; gray one 16-bit
+//      value; RGB three 16-bit components compared on their LOW BYTE - both
+//      the zero-extended and v*257 encodings of an 8-bit value match) ->
+//      alpha 0 on key match. Output is ALWAYS canonical RGBA8, row-major,
+//      top row first (PNG row order == engine UV v order: both top-left
+//      origin, v increasing downward - no flip anywhere in the pipeline).
+// IGNORED-WITH-SKIP: unknown ANCILLARY chunks (gAMA, pHYs, sRGB, iCCP,
+//      tEXt, ...) - CRC-verified then skipped.
+// FAIL-CLOSED (refusals): see the PNG_E_* code table below.
+//
+// ---------------------------------------------------------------------------
+// DEFERRALS (v1, documented - follow-up candidates)
+// ---------------------------------------------------------------------------
+// - JPEG: OUT (DCT + Huffman + colorspace - a much larger body of work; the
+//   glTF importer refuses image/jpeg references with GLTF_E_TEXTURE rather
+//   than silently dropping them). WebP/AVIF likewise out.
+// - 16-bit depth: OUT (PNG_E_FORMAT refusal; would need 16-bit sample
+//   handling through every stage + a downconvert policy).
+// - Interlaced (Adam7): OUT (PNG_E_FORMAT refusal; seven-pass deinterlace
+//   is additive follow-up work).
+// - 1/2/4-bit depths: OUT (sub-byte pixel unpacking; PNG_E_FORMAT refusal).
+// - CRC-32 is BITWISE (no 256-entry table): ample for demo-scale textures;
+//   a table-driven CRC is a documented optimization, not a correctness gap.
+// - Mipmaps/anisotropy/sRGB transfer: OUT (the host upload lane samples a
+//   single RGBA8 level with its fixed sampler; see gltf_import's texture
+//   notes for the sampler-state story).
+//
+// ---------------------------------------------------------------------------
+// FAILURE MODEL
+// ---------------------------------------------------------------------------
+// Every refusal is fail-closed: png_decode returns PngImage { ok: false,
+// err: <PNG_E_* code> } with EMPTY payload (zero partial-state leakage).
+// png_decode_option gives the Option-shaped convenience view. Error codes:
+//   1  PNG_E_SIG       signature missing/wrong (also: file shorter than 8B)
+//   2  PNG_E_TRUNC     truncated chunk header/data/CRC; missing IEND; no IDAT
+//   3  PNG_E_CRC       chunk CRC mismatch (checked BEFORE consuming content)
+//   4  PNG_E_IHDR      IHDR absent/not-first/wrong-length/duplicated
+//   5  PNG_E_FORMAT    unsupported bit depth/color type/interlace/compression/
+//                      filter method; zero dimensions; PLTE structural errors;
+//                      palette index out of range; tRNS structural errors
+//   6  PNG_E_INFLATE   zlib stream invalid (inflate failure; adler mismatch)
+//   7  PNG_E_SIZE      inflated length != h * (1 + w*bpp) scanline layout
+//   8  PNG_E_CHUNK     chunk-order violations (PLTE/tRNS after IDAT, tRNS
+//                      before PLTE, duplicate PLTE/tRNS), nonzero-length IEND,
+//                      data after IEND, unknown CRITICAL chunk
+//   9  PNG_E_TOOLARGE  w*h beyond PNG_MAX_PIXELS (checked at IHDR parse,
+//                      before any allocation)
+// Code-priority notes (deterministic classification for ambiguous inputs):
+// chunk CRC is verified before the chunk's content is consumed (a corrupt
+// chunk reports CRC, not its content class); tRNS-after-IDAT reports CHUNK
+// before its color-family validity; dimension cap precedes all later stages.
+
+pub const PNG_OK: u64 = 0u64
+pub const PNG_E_SIG: u64 = 1u64
+pub const PNG_E_TRUNC: u64 = 2u64
+pub const PNG_E_CRC: u64 = 3u64
+pub const PNG_E_IHDR: u64 = 4u64
+pub const PNG_E_FORMAT: u64 = 5u64
+pub const PNG_E_INFLATE: u64 = 6u64
+pub const PNG_E_SIZE: u64 = 7u64
+pub const PNG_E_CHUNK: u64 = 8u64
+pub const PNG_E_TOOLARGE: u64 = 9u64
+
+/// Pixel-count cap for one image (4096x4096 = 16,777,216 px = 64 MiB RGBA).
+/// Generous for game textures; bounds worst-case allocation fail-closed.
+pub const PNG_MAX_PIXELS: u64 = 16777216u64
+
+const PNG_CT_IHDR: u64 = 0x49484452u64
+const PNG_CT_PLTE: u64 = 0x504C5445u64
+const PNG_CT_IDAT: u64 = 0x49444154u64
+const PNG_CT_IEND: u64 = 0x49454E44u64
+const PNG_CT_TRNS: u64 = 0x74524E53u64
+
+/// One decoded image. ok=false carries err (PNG_E_*) with an EMPTY rgba
+/// vector (fail-closed, zero partial-state leakage). On success rgba holds
+/// w*h*4 bytes (RGBA8, row-major, top row first).
+pub struct PngImage {
+    pub ok: bool
+    pub err: u64
+    pub w: u64
+    pub h: u64
+    pub rgba: Vec<u8>
+}
+
+// ---------------------------------------------------------------------------
+// Bounds-checked big-endian readers + CRC-32.
+// ---------------------------------------------------------------------------
+
+fn png_u32be(b: [u8], at: u64) -> Option<u64> {
+    if at + 4u64 > b.len() { return .None }
+    let v = b[at].to_u64() * 16777216u64 + b[at + 1u64].to_u64() * 65536u64 + b[at + 2u64].to_u64() * 256u64 + b[at + 3u64].to_u64()
+    return .Some(v)
+}
+
+/// Four big-endian bytes at `at` as one u64 (chunk type tag).
+fn png_tag(b: [u8], at: u64) -> Option<u64> {
+    png_u32be(b, at)
+}
+
+/// zlib/PNG CRC-32 (reflected polynomial 0xEDB88320), bitwise. See the
+/// module deferral note: table-driven is a documented optimization.
+fn png_crc32(data: [u8]) -> u32 {
+    let c = 0xFFFFFFFFu32
+    let i = 0u64
+    while i < data.len() {
+        c = c ^ data[i].to_u32()
+        let k = 0u64
+        while k < 8u64 {
+            if c & 1u32 == 1u32 {
+                c = (c >> 1u32) ^ 0xEDB88320u32
+            } else {
+                c = c >> 1u32
+            }
+            k = k + 1u64
+        }
+        i = i + 1u64
+    }
+    return c ^ 0xFFFFFFFFu32
+}
+
+/// Bytes per pixel for the FILTER stage (palette indexes are 1 byte each).
+fn png_bpp(ct: u64) -> u64 {
+    if ct == 0u64 || ct == 3u64 { return 1u64 }
+    if ct == 4u64 { return 2u64 }
+    if ct == 2u64 { return 3u64 }
+    if ct == 6u64 { return 4u64 }
+    return 0u64
+}
+
+fn png_fail(err: u64) -> bool {
+    return err != PNG_OK
+}
+
+fn png_abs(x: i64) -> i64 {
+    if x < 0i64 { return -x }
+    return x
+}
+
+// ---------------------------------------------------------------------------
+// Decode.
+// ---------------------------------------------------------------------------
+
+/// Internal decode: .None signals refusal (err set). Builds the full
+/// PngImage on success.
+fn png_decode_inner(bytes: [u8], mut err: u64) -> Option<PngImage> {
+    // ---- signature ----
+    if bytes.len() < 8u64 {
+        err = PNG_E_SIG
+        return .None
+    }
+    let sig: [u8; 8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8]
+    let i = 0u64
+    while i < 8u64 {
+        if bytes[i] != sig[i] {
+            err = PNG_E_SIG
+            return .None
+        }
+        i = i + 1u64
+    }
+    // ---- IHDR (must be the FIRST chunk; CRC verified before consumption) ----
+    if bytes.len() < 8u64 + 25u64 {
+        err = PNG_E_TRUNC
+        return .None
+    }
+    let ilen = png_u32be(bytes, 8u64)
+    let itype = png_tag(bytes, 12u64)
+    if ilen.is_none() || itype.is_none() {
+        err = PNG_E_TRUNC
+        return .None
+    }
+    if ilen is .Some(il) && il != 13u64 {
+        err = PNG_E_IHDR
+        return .None
+    }
+    if itype is .Some(it) && it != PNG_CT_IHDR {
+        err = PNG_E_IHDR
+        return .None
+    }
+    let icrc_at = 8u64 + 4u64 + 4u64 + 13u64
+    let icrc = png_u32be(bytes, icrc_at)
+    if icrc.is_none() {
+        err = PNG_E_TRUNC
+        return .None
+    }
+    if icrc is .Some(ic) && ic != png_crc32(bytes[12u64..icrc_at]).to_u64() {
+        err = PNG_E_CRC
+        return .None
+    }
+    let iw = png_u32be(bytes, 16u64)
+    let ih = png_u32be(bytes, 20u64)
+    if iw.is_none() || ih.is_none() {
+        err = PNG_E_TRUNC
+        return .None
+    }
+    let w = 0u64
+    let h = 0u64
+    if iw is .Some(x) { w = x }
+    if ih is .Some(x) { h = x }
+    if w == 0u64 || h == 0u64 {
+        err = PNG_E_FORMAT
+        return .None
+    }
+    // Dimension cap BEFORE any allocation (division form: no w*h overflow).
+    if w > PNG_MAX_PIXELS / h {
+        err = PNG_E_TOOLARGE
+        return .None
+    }
+    let bitdepth = bytes[24u64].to_u64()
+    let colortype = bytes[25u64].to_u64()
+    let compression = bytes[26u64].to_u64()
+    let filterm = bytes[27u64].to_u64()
+    let interlace = bytes[28u64].to_u64()
+    if bitdepth != 8u64 || compression != 0u64 || filterm != 0u64 || interlace != 0u64 {
+        err = PNG_E_FORMAT
+        return .None
+    }
+    if colortype != 0u64 && colortype != 2u64 && colortype != 3u64 && colortype != 4u64 && colortype != 6u64 {
+        err = PNG_E_FORMAT
+        return .None
+    }
+    let bpp = png_bpp(colortype)
+    // ---- chunk walk ----
+    let plte = Vec.new<u8>()
+    let trns = Vec.new<u8>()
+    let idat = Vec.new<u8>()
+    let plte_seen = false
+    let trns_seen = false
+    let saw_idat = false
+    let have_iend = false
+    // First chunk (IHDR) occupies [8, 33): len(4) + type(4) + data(13) + crc(4).
+    let at = 8u64 + 25u64
+    while at < bytes.len() {
+        if have_iend {
+            // Data after IEND: fail-closed v1 (the spec would ignore it).
+            err = PNG_E_CHUNK
+            return .None
+        }
+        if at + 8u64 > bytes.len() {
+            err = PNG_E_TRUNC
+            return .None
+        }
+        let clen = png_u32be(bytes, at)
+        let ctype = png_tag(bytes, at + 4u64)
+        if clen.is_none() || ctype.is_none() {
+            err = PNG_E_TRUNC
+            return .None
+        }
+        let cl = 0u64
+        let ct = 0u64
+        if clen is .Some(x) { cl = x }
+        if ctype is .Some(x) { ct = x }
+        // Length sanity: the chunk frame (8 + cl + 4) must fit the file.
+        if cl > 18446744073709551615u64 - 12u64 {
+            err = PNG_E_TRUNC
+            return .None
+        }
+        if at + 8u64 + cl + 4u64 > bytes.len() {
+            err = PNG_E_TRUNC
+            return .None
+        }
+        let crc_at = at + 8u64 + cl
+        let stored = png_u32be(bytes, crc_at)
+        if stored.is_none() {
+            err = PNG_E_TRUNC
+            return .None
+        }
+        // CRC BEFORE content consumption (classification priority, above).
+        if stored is .Some(sv) && sv != png_crc32(bytes[at + 4u64..crc_at]).to_u64() {
+            err = PNG_E_CRC
+            return .None
+        }
+        if ct == PNG_CT_IHDR {
+            // A second IHDR (the first was already consumed above).
+            err = PNG_E_IHDR
+            return .None
+        }
+        if ct == PNG_CT_PLTE {
+            if saw_idat || plte_seen {
+                err = PNG_E_CHUNK
+                return .None
+            }
+            if cl % 3u64 != 0u64 || cl == 0u64 || cl > 768u64 {
+                err = PNG_E_FORMAT
+                return .None
+            }
+            plte_seen = true
+            let j = 0u64
+            while j < cl {
+                plte.push(bytes[at + 8u64 + j])
+                j = j + 1u64
+            }
+        }
+        if ct == PNG_CT_TRNS {
+            // Priority: after-IDAT (CHUNK) beats color-family validity (FORMAT).
+            if saw_idat {
+                err = PNG_E_CHUNK
+                return .None
+            }
+            if colortype == 4u64 || colortype == 6u64 {
+                err = PNG_E_FORMAT
+                return .None
+            }
+            if colortype == 3u64 && !plte_seen {
+                err = PNG_E_CHUNK
+                return .None
+            }
+            if trns_seen {
+                err = PNG_E_CHUNK
+                return .None
+            }
+            trns_seen = true
+            let j = 0u64
+            while j < cl {
+                trns.push(bytes[at + 8u64 + j])
+                j = j + 1u64
+            }
+        }
+        if ct == PNG_CT_IDAT {
+            saw_idat = true
+            let j = 0u64
+            while j < cl {
+                idat.push(bytes[at + 8u64 + j])
+                j = j + 1u64
+            }
+        }
+        if ct == PNG_CT_IEND {
+            if cl != 0u64 {
+                err = PNG_E_CHUNK
+                return .None
+            }
+            have_iend = true
+        }
+        // Unknown chunk classes: ancillary (bit 0x20 of the first type byte)
+        // -> CRC-verified skip; critical -> refuse (fail-closed v1).
+        if ct != PNG_CT_IHDR && ct != PNG_CT_PLTE && ct != PNG_CT_TRNS && ct != PNG_CT_IDAT && ct != PNG_CT_IEND {
+            if ct & 0x20u64 == 0u64 {
+                err = PNG_E_CHUNK
+                return .None
+            }
+        }
+        at = crc_at + 4u64
+    }
+    if !have_iend {
+        err = PNG_E_TRUNC
+        return .None
+    }
+    if colortype == 3u64 && !plte_seen {
+        err = PNG_E_FORMAT
+        return .None
+    }
+    if idat.len() == 0u64 {
+        err = PNG_E_TRUNC
+        return .None
+    }
+    // ---- tRNS structural validation (needs the full PLTE + tRNS) ----
+    if trns_seen {
+        if colortype == 0u64 && trns.len() != 2u64 {
+            err = PNG_E_FORMAT
+            return .None
+        }
+        if colortype == 2u64 && trns.len() != 6u64 {
+            err = PNG_E_FORMAT
+            return .None
+        }
+        if colortype == 3u64 && trns.len() > plte.len() / 3u64 {
+            err = PNG_E_FORMAT
+            return .None
+        }
+    }
+    // ---- inflate (zlib wrapper: CMF/FLG + deflate + adler32) ----
+    let opts = std.compress.deflate.Options.default()
+    let raw_o = try { std.compress.deflate.inflate_zlib(idat.view_of(), opts)? } catch { _ => Vec.new<u8>() }
+    if raw_o.len() == 0u64 {
+        err = PNG_E_INFLATE
+        return .None
+    }
+    // Defense-in-depth adler verification (inflate_zlib validates the trailer
+    // internally - probe-verified; this check must NEVER be the only gate).
+    if idat.len() < 4u64 {
+        err = PNG_E_INFLATE
+        return .None
+    }
+    let want_adler = png_u32be(idat.view_of(), idat.len() - 4u64)
+    if want_adler.is_none() {
+        err = PNG_E_INFLATE
+        return .None
+    }
+    let got_adler = std.compress.deflate.adler32(raw_o.view_of()).to_u64()
+    if want_adler is .Some(wa) && wa != got_adler {
+        err = PNG_E_INFLATE
+        return .None
+    }
+    // ---- exact raw size: h rows of (1 filter byte + w*bpp data bytes) ----
+    let rowlen = 1u64 + w * bpp
+    if raw_o.len() != h * rowlen {
+        err = PNG_E_SIZE
+        return .None
+    }
+    // ---- filter reconstruction + color expansion (one pass) ----
+    let out = Vec.filled<u8>(w * h * 4u64, 0u8)
+    let prev = Vec.filled<u8>(w * bpp, 0u8)
+    // tRNS scalars (validated above).
+    let trns_gray = -1i64
+    if trns_seen && colortype == 0u64 {
+        trns_gray = (trns[0].to_u64() * 256u64 + trns[1].to_u64()).to_i64()
+    }
+    let trns_r = 0u64
+    let trns_g = 0u64
+    let trns_b = 0u64
+    let trns_rgb = false
+    if trns_seen && colortype == 2u64 {
+        // Truecolor tRNS components are TWO-BYTE (16-bit) values per the PNG
+        // spec even at 8-bit depth. Compare on the LOW BYTE: both common
+        // encodings of an 8-bit value (zero-extended, as Pillow writes, and
+        // v*257) then match; the high byte carries no extra information at
+        // 8-bit depth (documented deviation-class note, oracle-pinned).
+        trns_r = (trns[0].to_u64() * 256u64 + trns[1].to_u64()) & 255u64
+        trns_g = (trns[2].to_u64() * 256u64 + trns[3].to_u64()) & 255u64
+        trns_b = (trns[4].to_u64() * 256u64 + trns[5].to_u64()) & 255u64
+        trns_rgb = true
+    }
+    let y = 0u64
+    while y < h {
+        let f = raw_o[y * rowlen]
+        let sbase = y * rowlen + 1u64
+        let cur = Vec.filled<u8>(w * bpp, 0u8)
+        let i = 0u64
+        while i < w * bpp {
+            let x = raw_o[sbase + i].to_u32()
+            let left = if i >= bpp { cur[i - bpp].to_u32() } else { 0u32 }
+            let up = prev[i].to_u32()
+            let ul = if i >= bpp { prev[i - bpp].to_u32() } else { 0u32 }
+            let v = 0u32
+            if f == 0u8 {
+                v = x
+            } else if f == 1u8 {
+                v = (x + left) & 255u32
+            } else if f == 2u8 {
+                v = (x + up) & 255u32
+            } else if f == 3u8 {
+                v = (x + (left + up) / 2u32) & 255u32
+            } else if f == 4u8 {
+                let la = left.to_i64()
+                let ua = up.to_i64()
+                let ula = ul.to_i64()
+                let p = la + ua - ula
+                let pa = png_abs(p - la)
+                let pb = png_abs(p - ua)
+                let pc = png_abs(p - ula)
+                let pred = if pa <= pb && pa <= pc { la } else { if pb <= pc { ua } else { ula } }
+                v = ((x.to_i64() + pred) & 255i64).to_u32()
+            } else {
+                // Filter-method byte was validated at IHDR; a stray value here
+                // means the scanline stream disagrees with the header.
+                err = PNG_E_FORMAT
+                return .None
+            }
+            cur[i] = v.to_u8()
+            i = i + 1u64
+        }
+        // Expand this row into canonical RGBA8.
+        let obase = y * w * 4u64
+        let px = 0u64
+        while px < w {
+            let o = obase + px * 4u64
+            if colortype == 0u64 {
+                let g = cur[px]
+                out[o] = g
+                out[o + 1u64] = g
+                out[o + 2u64] = g
+                out[o + 3u64] = if trns_seen && g.to_u64() == trns_gray.to_u64() { 0u8 } else { 255u8 }
+            } else if colortype == 2u64 {
+                let r = cur[px * 3u64]
+                let g = cur[px * 3u64 + 1u64]
+                let b = cur[px * 3u64 + 2u64]
+                out[o] = r
+                out[o + 1u64] = g
+                out[o + 2u64] = b
+                let keyed = trns_rgb && r.to_u64() == trns_r && g.to_u64() == trns_g && b.to_u64() == trns_b
+                out[o + 3u64] = if keyed { 0u8 } else { 255u8 }
+            } else if colortype == 3u64 {
+                let idx = cur[px].to_u64()
+                if idx * 3u64 + 2u64 >= plte.len() {
+                    err = PNG_E_FORMAT
+                    return .None
+                }
+                out[o] = plte[idx * 3u64]
+                out[o + 1u64] = plte[idx * 3u64 + 1u64]
+                out[o + 2u64] = plte[idx * 3u64 + 2u64]
+                out[o + 3u64] = if trns_seen && idx < trns.len() { trns[idx] } else { 255u8 }
+            } else if colortype == 4u64 {
+                let g = cur[px * 2u64]
+                let a = cur[px * 2u64 + 1u64]
+                out[o] = g
+                out[o + 1u64] = g
+                out[o + 2u64] = g
+                out[o + 3u64] = a
+            } else {
+                out[o] = cur[px * 4u64]
+                out[o + 1u64] = cur[px * 4u64 + 1u64]
+                out[o + 2u64] = cur[px * 4u64 + 2u64]
+                out[o + 3u64] = cur[px * 4u64 + 3u64]
+            }
+            px = px + 1u64
+        }
+        // prev <- cur (row-to-row filter dependencies).
+        let j = 0u64
+        while j < w * bpp {
+            prev[j] = cur[j]
+            j = j + 1u64
+        }
+        y = y + 1u64
+    }
+    return .Some(PngImage { ok: true, err: PNG_OK, w: w, h: h, rgba: out })
+}
+
+// ---------------------------------------------------------------------------
+// Public API.
+// ---------------------------------------------------------------------------
+
+/// Decode a PNG file's bytes into canonical RGBA8. Fail-closed: ok=false +
+/// err code + empty rgba on any refusal (see the module code table).
+pub fn png_decode(bytes: [u8]) -> PngImage {
+    let err = PNG_OK
+    let d = png_decode_inner(bytes, mut err)
+    if d.is_none() {
+        return PngImage { ok: false, err: err, w: 0u64, h: 0u64, rgba: Vec.new<u8>() }
+    }
+    if d is .Some(img) {
+        return img
+    }
+    return PngImage { ok: false, err: err, w: 0u64, h: 0u64, rgba: Vec.new<u8>() }
+}
+
+/// Option-shaped convenience view: None on any refusal.
+pub fn png_decode_option(bytes: [u8]) -> Option<PngImage> {
+    let img = png_decode(bytes)
+    if img.ok { return .Some(img) }
+    return .None
+}

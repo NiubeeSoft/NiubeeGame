@@ -281,6 +281,9 @@ fn se_op_name(op: u64) -> str {
     if op == niubee.runtime.SE_OP_PLAY { return "play" }
     if op == niubee.runtime.SE_OP_PLAYSTEP { return "playstep" }
     if op == niubee.runtime.SE_OP_STOP { return "stop" }
+    if op == niubee.runtime.SE_OP_ANIM_ADD { return "animadd" }
+    if op == niubee.runtime.SE_OP_ANIM_KEY { return "animkey" }
+    if op == niubee.runtime.SE_OP_ANIM_CLEAR { return "animclear" }
     if op == SE_APP_NUDGE_X { return "nudge-x" }
     if op == SE_APP_NUDGE_Y { return "nudge-y" }
     if op == SE_APP_EDIT_OPEN_RENAME { return "editopen-rename" }
@@ -348,6 +351,61 @@ fn pl_body_witness(pl: niubee.runtime.SePlay) -> str {
         out.push("=")
         se_push_i64(mut out, milli)
         i = i + 1u64
+    }
+    return out
+}
+
+/// Element-wise ANIMATION witness for the play markers (Arc D deepening part
+/// 4): each clip's target node's CURRENT sampled local position in truncated
+/// milli-units (the pl_body_witness convention - exact integers, never folded
+/// floats). The values are read straight from the instance's node tree AFTER
+/// the tick's sampling pass wrote them - the same transforms me_frame compiled
+/// the draw plan from, so the marker witnesses what the preview pane rendered.
+/// Empty when the instance carries no clips: scenarios without animation stay
+/// byte-identical (the additive-witness contract).
+fn pl_anim_witness(pl: niubee.runtime.SePlay) -> str {
+    let out = ""
+    let ai = 0u64
+    while ai < pl.anims.len() {
+        let a = pl.anims[ai]
+        // Resolve the clip's target node NAME through the record table
+        // (node ids = record indices, ps_to_tree order), then read the
+        // sampled local origin from the nt slot with that id.
+        // found_j CAPTURES the matching slot (the walk counter runs to the
+        // end - indexing with it would report the LAST node; the same defect
+        // class the runtime sampling pass pins).
+        let j = 0u64
+        let found = false
+        let found_j = 0u64
+        while j < pl.eng.doc.nodes.len() {
+            if pl.eng.doc.nodes[j].name == a.node { found = true; found_j = j }
+            j = j + 1u64
+        }
+        if found {
+            let rec_idx = found_j
+            let k = 0u64
+            let hit = false
+            let hit_k = 0u64
+            while k < pl.eng.nt.nodes.len() {
+                if pl.eng.nt.nodes[k].id == rec_idx { hit = true; hit_k = k }
+                k = k + 1u64
+            }
+            if hit {
+                let nt_idx = hit_k
+                let org = pl.eng.nt.nodes[nt_idx].t.origin
+                out.push(" clip=")
+                out.push(a.name.clone())
+                out.push(" node=")
+                std.text.push_u64(mut out, rec_idx)
+                out.push(" px=")
+                se_push_i64(mut out, (org.x * 1000.0f32).to_i64())
+                out.push(" py=")
+                se_push_i64(mut out, (org.y * 1000.0f32).to_i64())
+                out.push(" pz=")
+                se_push_i64(mut out, (org.z * 1000.0f32).to_i64())
+            }
+        }
+        ai = ai + 1u64
     }
     return out
 }
@@ -437,6 +495,13 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         let rep = niubee.runtime.se_play_tick(mut eui.play.pl)
         eui.play.last_plan = rep.plan.clone()
         say("[se] play started nodes=${sess.doc.nodes.len()} bodies=${niubee.runtime.se_play_bodies(eui.play.pl)}\n")?
+        // Animation witness (Arc D deepening part 4): a SEPARATE marker line,
+        // emitted only when the instance carries clips - scenarios without
+        // animation keep byte-identical output. Frame 0 samples t=0 (the
+        // authored initial state).
+        if eui.play.pl.anims.len() > 0u64 {
+            say("[se] anim${pl_anim_witness(eui.play.pl)}\n")?
+        }
         return niubee.runtime.SE_OK
     }
     if op == niubee.runtime.SE_OP_PLAYSTEP {
@@ -456,6 +521,11 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             i = i + 1u64
         }
         say("[se] playstep n=${n} ticks=${eui.play.pl.ticks} bodies=${niubee.runtime.se_play_bodies(eui.play.pl)} ${pl_body_witness(eui.play.pl)}\n")?
+        // Animation witness after the step batch: shows the LAST tick's sampled
+        // transforms (the state the preview pane just rendered).
+        if eui.play.pl.anims.len() > 0u64 {
+            say("[se] anim${pl_anim_witness(eui.play.pl)}\n")?
+        }
         return niubee.runtime.SE_OK
     }
     if op == niubee.runtime.SE_OP_STOP {
