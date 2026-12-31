@@ -1709,6 +1709,61 @@ int nh3d_use_user_shader_3d(int enabled) {
     return nh3d_use_user_shader(&h, enabled);
 }
 
+// ---- Arc C MRT deepening: multiple render targets ---------------------------
+// Same g_ctx fill shape as the R96-R112 wrappers above (FIELD-NAME NOTE, the
+// round-102 lesson: this mac context carries ow/oh (int) - verified against
+// THIS file's NHCtx struct; the Windows context uses client_w/client_h and
+// its copy reflects that). ADDITIVE ONLY - no existing symbol changes. The
+// sign-off contracts live in render3d_common.h's MRT section (conventions
+// table + the Phase-0 probe record + the failure contract).
+
+/// Arc C MRT: the two-target opt-in knob (module state; DEFAULT OFF = the
+/// single-target variants everywhere, byte-identical). enabled: 0 = off, 1 =
+/// on (other values refused); while ON the next main-pipeline draw uses the
+/// lazily created two-target pipeline variant (TOP PRECEDENCE over
+/// USER/PBR/cascade/PCF - those knobs are ignored while MRT is ON; the user
+/// WGSL contract is single-output, so composing it with MRT would rely on
+/// undocumented leniency - documented decision). An OFF->ON transition clears
+/// the failure latch (the recovery path). A rejected creation fails the DRAW
+/// closed (rc 1), never the default path. Returns 0 on success, 1 on refusal
+/// (unready host, enabled outside {0,1}).
+int nh3d_use_mrt_3d(int enabled) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_use_mrt(&h, enabled);
+}
+
+/// Arc C MRT: readback of the AUXILIARY target (target 1) as raw BGRA bytes
+/// (COUNT form: bytes written >0, or 0 = refusal/failure - including the MRT
+/// lane not live yet, i.e. called BEFORE the first successful MRT draw).
+/// COPY GEOMETRY mirrors nh3d_depth_readback_3d: always the FULL auxiliary
+/// texture; max_bytes only truncates what is exposed. Blocks until the copy
+/// completes (the R99 submit->map->poll->copy->unmap ordering). Returns the
+/// byte count (>0) or 0.
+int nh3d_mrt_readback_3d(uint8_t *out, uint64_t max_bytes) {
+    if (!g_ctx.ready) return 0;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_mrt_readback(&h, out, max_bytes);
+}
+
 // ---- Shadow comparison-bias / eye-distance state knobs (round 104) ---------
 // Same g_ctx fill shape as the R96-R103 wrappers above (FIELD-NAME NOTE, the
 // round-102 lesson: this host's context carries the offscreen/window size as

@@ -3221,3 +3221,952 @@ test "rigid: sphere-bodied joints use the joint pass beside the frozen contact s
     assert rbt_close(v1, 0.6f32, 1.0e-4f32)
     assert rbt_close(v2, 3.8f32, 1.0e-4f32)
 }
+
+// ============================================================================
+// ARC B DEEPENING - B8/B9 WITNESSES: capsule shape + removal API.
+// Every tolerance below is a MEASURED residual times a margin (the campaign
+// discipline): the probe ran each scenario first, then the pins were set from
+// the measured values. Closed-form witnesses (inertia, rolling, capsule-sphere
+// collision, CCD formulas) pin hand-derived expectations; behavioral witnesses
+// pin measured bands.
+// ============================================================================
+
+/// Capsule inertia hand computation (m=1, r=1, h=1, axis Y): lam_c = 3/5,
+/// lam_s = 2/5; I_axis = 0.6*0.5 + 0.4*0.4 = 0.46; I_perp = 0.6*(1/4+1/3) +
+/// 0.4*0.4 = 0.51. MEASURED: inv_perp = 1.960784, inv_axis = 2.173912 (f32).
+test "rigid: add_capsule derives inverse mass and closed-form cylinder+cap-pair inertia" {
+    let w = rigid_world_new()
+    assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let b = w.bodies[0]
+    assert b.inv_mass == 1.0f32
+    assert b.shape == RB_SHAPE_CAPSULE && b.radius == 1.0f32
+    // Axis slot = Y (the non-zero half-extent component): inv_Iyy = 1/0.46.
+    assert rbt_close(b.inv_inertia.y, 1.0f32 / 0.46f32, 1.0e-5f32)
+    // Perp slots: inv_Ixx = inv_Izz = 1/0.51.
+    assert rbt_close(b.inv_inertia.x, 1.0f32 / 0.51f32, 1.0e-5f32)
+    assert rbt_close(b.inv_inertia.z, 1.0f32 / 0.51f32, 1.0e-5f32)
+    // Axis selection follows the segment: X-axis capsule swaps the slots.
+    let w2 = rigid_world_new()
+    assert rigid_add_capsule(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.0f32, 0.0f32), 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let b2 = w2.bodies[0]
+    assert rbt_close(b2.inv_inertia.x, 1.0f32 / 0.46f32, 1.0e-5f32)
+    assert rbt_close(b2.inv_inertia.y, 1.0f32 / 0.51f32, 1.0e-5f32)
+    assert rbt_close(b2.inv_inertia.z, 1.0f32 / 0.51f32, 1.0e-5f32)
+    // LIMIT CHECKS (the brief's cylinder-limit sanity, pinned): h=10, r=0.1,
+    // m=1 => I_axis ~ r^2/2 = 0.005 (cylinder limit; measured 0.004993,
+    // 0.14% below) and I_perp ~ h^2/3 = 33.333 (rod limit; measured 33.115,
+    // 0.66% below - the lam_c mass-fraction correction). Sphere limit
+    // (h -> 0) recovers (2/5)mr^2 on BOTH moments by the formula's structure.
+    let w3 = rigid_world_new()
+    assert rigid_add_capsule(mut w3, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 10.0f32, 0.0f32), 0.1f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let b3 = w3.bodies[0]
+    let i_axis3 = 1.0f32 / b3.inv_inertia.y
+    let i_perp3 = 1.0f32 / b3.inv_inertia.x
+    assert rbt_close(i_axis3, 0.005f32, 0.00002f32)
+    assert rbt_close(i_perp3, 100.0f32 / 3.0f32, 0.25f32)
+    // Refusals fail-closed: off-axis segment, zero segment, NaN radius,
+    // negative component, duplicate id, capacity.
+    let w4 = rigid_world_new()
+    assert !rigid_add_capsule(mut w4, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(1.0f32, 1.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_capsule(mut w4, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_capsule(mut w4, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.0f32 / 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_capsule(mut w4, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(-1.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_capsule(mut w4, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.5f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert w4.bodies.len() == 0u64
+    assert rigid_add_capsule(mut w4, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_capsule(mut w4, 1u64, v3(9.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+}
+
+test "rigid: capsule angular impulse uses the diagonal tensor exactly" {
+    // m=1, r=1, h=1 (axis Y): inv_I = (1/0.51, 1/0.46, 1/0.51). Identity
+    // orientation => world = local: L=(0, 0.46, 0) gives delta_omega_y ~ 1.
+    let w = rigid_world_new()
+    assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_apply_ang_impulse(mut w, 1u64, v3(0.0f32, 0.46f32, 0.0f32))
+    let b = w.bodies[0]
+    assert rbt_close(b.ang_vel.y, 1.0f32, 1.0e-6f32)
+    assert b.ang_vel.x == 0.0f32 && b.ang_vel.z == 0.0f32
+    // Perp slot: L=(0.51, 0, 0) => delta_omega_x ~ 1.
+    let w2 = rigid_world_new()
+    assert rigid_add_capsule(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_apply_ang_impulse(mut w2, 1u64, v3(0.51f32, 0.0f32, 0.0f32))
+    let b2 = w2.bodies[0]
+    assert rbt_close(b2.ang_vel.x, 1.0f32, 1.0e-6f32)
+    assert rbt_close(b2.ang_vel.y, 0.0f32, 1.0e-6f32)
+    // Rotated body exercises rotate-to-local/scale/rotate-back: yaw 90deg
+    // about Y maps world X onto a perp slot (either sign lands the same).
+    let w3 = rigid_world_new()
+    assert rigid_add_capsule(mut w3, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    w3.bodies[0].orient = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 1.5707963f32)
+    assert rigid_apply_ang_impulse(mut w3, 1u64, v3(0.51f32, 0.0f32, 0.0f32))
+    let b3 = w3.bodies[0]
+    assert rbt_close(b3.ang_vel.x, 1.0f32, 1.0e-6f32)
+    assert rbt_close(b3.ang_vel.y, 0.0f32, 1.0e-6f32)
+    assert rbt_close(b3.ang_vel.z, 0.0f32, 1.0e-6f32)
+}
+
+/// Rolling witness world (measured): capsule axis Z, h=0.5, r=0.3, m=1 on
+/// the ground (mu=0.5, e=0, g=-20), launched at v_x=4 with zero spin. The
+/// friction transition converts translation into spin until the rolling
+/// condition v_x + omega_z*r = 0 holds; the ideal end state (angular momentum
+/// about the contact line conserved) is v_f = v0/(1 + I_axis/(m r^2)) =
+/// 4/(1+0.4714286) = 2.71844 and omega_f = -v_f/r = -9.06147. MEASURED at
+/// 1200 ticks: v_x = 2.718, omega_z = -9.06135, rolling residual 3.2e-5,
+/// KE = 5.4368 (ideal 5.436) - the closed form lands to four digits.
+fn rbt_rolling_world() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 0.3f32, 0.0f32), v3(0.0f32, 0.0f32, 0.5f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    w.bodies[0].lin_vel = v3(4.0f32, 0.0f32, 0.0f32)
+    return w
+}
+
+test "rigid: rolling capsule couples angular velocity to the closed-form rolling state" {
+    let w = rbt_rolling_world()
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let x0 = w.bodies[0].pos.x
+    let ke0 = rigid_kinetic_energy(w)
+    let t = 0u64
+    while t < 1200u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g)
+        t = t + 1u64
+    }
+    let b = w.bodies[0]
+    // Rolling condition: the contact-point surface speed v_x + omega_z*r
+    // collapses to ~zero (MEASURED 3.2e-5; 1e-3 keeps 30x margin).
+    let roll_res = b.lin_vel.x + b.ang_vel.z * 0.3f32
+    assert rbt_close(roll_res, 0.0f32, 1.0e-3f32)
+    // Closed-form end state (MEASURED v_x=2.718, ideal 2.71844).
+    assert rbt_close(b.lin_vel.x, 2.71844f32, 0.02f32)
+    assert rbt_close(b.ang_vel.z, -9.06147f32, 0.05f32)
+    // Friction dissipation: KE strictly below the launch value and inside
+    // the ideal rolling band (MEASURED 5.4368 vs ideal 5.436).
+    let ke1 = rigid_kinetic_energy(w)
+    assert ke1 < ke0
+    assert rbt_close(ke1, 5.436f32, 0.05f32)
+    // Non-vacuity: the capsule actually rolled (MEASURED 54.46 m drift).
+    assert (b.pos.x - x0) > 50.0f32
+}
+
+test "rigid: capsule drop rests within the slop band and sleeps" {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    // Standing capsule (axis Y, h=0.5, r=0.3) dropped from y=3: rest center
+    // y = h + r = 0.8. MEASURED: settled at tick 35, cy = 0.789, worst cap
+    // penetration 0.01016 (slop 0.01 + compliance), sleeps, KE = 0.
+    assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.0f32, 0.5f32, 0.0f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let settled_at = 0u64
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g)
+        if settled_at == 0u64 && w.bodies[0].sleeping { settled_at = t + 1u64 }
+        t = t + 1u64
+    }
+    assert settled_at > 0u64 && settled_at <= 60u64
+    let b = w.bodies[0]
+    assert b.sleeping
+    assert rigid_kinetic_energy(w) < 1.0e-6f32
+    // Rest height band (MEASURED 0.789; slop + compliance below 0.8).
+    assert rbt_close(b.pos.y, 0.8f32, 0.02f32)
+    // Worst cap penetration vs the ground, written test-side (endpoint cap
+    // surfaces): MEASURED 0.01016 - inside the slop + compliance band.
+    let rh = quat_rotate(b.orient, b.half_extents)
+    let e0 = v3_sub(b.pos, rh)
+    let e1 = v3_add(b.pos, rh)
+    let pen0 = 0.0f32 - (e0.y - b.radius)
+    let pen1 = 0.0f32 - (e1.y - b.radius)
+    let worst = if pen0 > pen1 { pen0 } else { pen1 }
+    assert worst > 0.0f32
+    assert worst <= 0.015f32
+}
+
+test "rigid: capsule rests on a static box face with a contained manifold" {
+    let w = rigid_world_new()
+    assert rigid_add_static(mut w, AABB3 { min: v3(-2.0f32, 0.0f32, -2.0f32), max: v3(2.0f32, 1.0f32, 2.0f32) })
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    // Capsule axis X lying across the box top (top at y=1): rest center
+    // y = 1 + r = 1.3. MEASURED: settled at tick 11, cy = 1.289, worst
+    // penetration 0.01016, sleeps.
+    assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 1.35f32, 0.0f32), v3(0.5f32, 0.0f32, 0.0f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let settled_at = 0u64
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g)
+        if settled_at == 0u64 && w.bodies[0].sleeping { settled_at = t + 1u64 }
+        t = t + 1u64
+    }
+    assert settled_at > 0u64 && settled_at <= 60u64
+    let b = w.bodies[0]
+    assert b.sleeping
+    assert rbt_close(b.pos.y, 1.3f32, 0.02f32)
+    let rh = quat_rotate(b.orient, b.half_extents)
+    let e0 = v3_sub(b.pos, rh)
+    let e1 = v3_add(b.pos, rh)
+    let pen0 = 1.0f32 - (e0.y - b.radius)
+    let pen1 = 1.0f32 - (e1.y - b.radius)
+    let worst = if pen0 > pen1 { pen0 } else { pen1 }
+    assert worst > 0.0f32 && worst <= 0.015f32
+}
+
+test "rigid: capsule bridges a narrow static box stably" {
+    let w = rigid_world_new()
+    // Narrow box (x width 0.4, long in z); capsule axis Z bridging across it.
+    assert rigid_add_static(mut w, AABB3 { min: v3(-0.2f32, 0.0f32, -2.0f32), max: v3(0.2f32, 1.0f32, 2.0f32) })
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 1.35f32, 0.0f32), v3(0.0f32, 0.0f32, 0.5f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g)
+        t = t + 1u64
+    }
+    // MEASURED: settles centered (cx=cz=0), cy=1.289, sleeps - the bridge is
+    // stable (no tipping off the narrow support).
+    let b = w.bodies[0]
+    assert b.sleeping
+    assert rbt_close(b.pos.x, 0.0f32, 0.05f32)
+    assert rbt_close(b.pos.z, 0.0f32, 0.05f32)
+    assert rbt_close(b.pos.y, 1.3f32, 0.02f32)
+}
+
+test "rigid: capsule fired at a static wall is contained at the cap reach" {
+    let w = rigid_world_new()
+    assert rigid_add_static(mut w, AABB3 { min: v3(2.0f32, -5.0f32, -2.0f32), max: v3(2.5f32, 3.0f32, 2.0f32) })
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    // Vertical capsule fired +x at 5 m/s, zero gravity (so it cannot fall
+    // below the wall before impact). MEASURED: rests at cx = 1.71 = the wall
+    // near face 2.0 minus the cap reach 0.3, sleeps.
+    assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 0.8f32, 0.0f32), v3(0.0f32, 0.5f32, 0.0f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 0.0f32)
+    w.bodies[0].lin_vel = v3(5.0f32, 0.0f32, 0.0f32)
+    let g0 = v3(0.0f32, 0.0f32, 0.0f32)
+    let tunneled = false
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g0)
+        if w.bodies[0].pos.x > 2.5f32 { tunneled = true }
+        t = t + 1u64
+    }
+    assert !tunneled
+    let b = w.bodies[0]
+    assert b.sleeping
+    assert rbt_close(b.pos.x, 1.7f32, 0.02f32)
+}
+
+test "rigid: capsule fired into a corner stays contained" {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    // Corner: ground + two walls (z=-2.5..-3 back wall, x=-2.5..-3 side wall).
+    assert rigid_add_static(mut w, AABB3 { min: v3(-3.0f32, 0.0f32, -3.0f32), max: v3(3.0f32, 3.0f32, -2.5f32) })
+    assert rigid_add_static(mut w, AABB3 { min: v3(-3.0f32, 0.0f32, -3.0f32), max: v3(-2.5f32, 3.0f32, 3.0f32) })
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_capsule(mut w, 1u64, v3(1.5f32, 0.3f32, 1.5f32), v3(0.0f32, 0.0f32, 0.4f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    w.bodies[0].lin_vel = v3(-6.0f32, 0.0f32, -6.0f32)
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let escaped = false
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g)
+        let b = w.bodies[0]
+        if (b.pos.x > 3.0f32) || (b.pos.x < -3.0f32) || (b.pos.z > 3.0f32) || (b.pos.z < -3.0f32) || (b.pos.y > 3.5f32) { escaped = true }
+        t = t + 1u64
+    }
+    // MEASURED: never escapes the corner region over 600 ticks.
+    assert !escaped
+    let b = w.bodies[0]
+    assert b.pos.y > 0.0f32 && b.pos.y < 1.0f32
+}
+
+test "rigid: capsule-sphere head-on collision matches the closed-form 1D solution" {
+    // m1=2 v1=+3 (capsule), m2=1 v2=-1 (sphere), e=1, frictionless, zero g:
+    // v1' = ((m1-m2)v1 + 2 m2 v2)/(m1+m2) = 1/3; v2' = 13/3. MEASURED: the
+    // kind-9 lane reproduces both to milli precision, momentum and KE drift
+    // zero at micro level.
+    let w = rigid_world_new()
+    assert rigid_add_capsule(mut w, 1u64, v3(-2.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.5f32), 0.3f32, 2.0f32, 1.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(0.6f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    w.bodies[0].lin_vel = v3(3.0f32, 0.0f32, 0.0f32)
+    w.bodies[1].lin_vel = v3(-1.0f32, 0.0f32, 0.0f32)
+    let g0 = v3(0.0f32, 0.0f32, 0.0f32)
+    let p0 = 2.0f32 * 3.0f32 + 1.0f32 * (-1.0f32)
+    let ke0 = rigid_kinetic_energy(w)
+    let saw_contact = false
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g0)
+        if w.last_contacts > 0u64 { saw_contact = true }
+        t = t + 1u64
+    }
+    assert saw_contact
+    let v1 = w.bodies[0].lin_vel.x
+    let v2 = w.bodies[1].lin_vel.x
+    assert rbt_close(v1, 1.0f32 / 3.0f32, 1.0e-3f32)
+    assert rbt_close(v2, 13.0f32 / 3.0f32, 1.0e-3f32)
+    let p1 = 2.0f32 * v1 + 1.0f32 * v2
+    assert rbt_close(p1, p0, 1.0e-4f32)
+    let ke1 = rigid_kinetic_energy(w)
+    assert rbt_close(ke1, ke0, 1.0e-3f32)
+}
+
+test "rigid: capsule-capsule head-on collision conserves momentum and bounds KE" {
+    // Single-point approximation witness: the interface midpoint anchor sits
+    // off the centers for parallel-axis capsules, so a documented torque
+    // artifact moves energy between translation and rotation (MEASURED:
+    // v1=-0.962 vs the 1D closed form -1, v2=4.924 vs 5). The PINNED
+    // invariants are the ones the approximation must preserve exactly:
+    // momentum, total KE (elastic), and separation after impact.
+    let w = rigid_world_new()
+    assert rigid_add_capsule(mut w, 1u64, v3(-2.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.5f32), 0.3f32, 2.0f32, 1.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_capsule(mut w, 2u64, v3(2.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.5f32), 0.3f32, 1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    w.bodies[0].lin_vel = v3(3.0f32, 0.0f32, 0.0f32)
+    w.bodies[1].lin_vel = v3(-3.0f32, 0.0f32, 0.0f32)
+    let g0 = v3(0.0f32, 0.0f32, 0.0f32)
+    let p0 = 2.0f32 * 3.0f32 + 1.0f32 * (-3.0f32)
+    let ke0 = rigid_kinetic_energy(w)
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g0)
+        t = t + 1u64
+    }
+    let v1 = w.bodies[0].lin_vel.x
+    let v2 = w.bodies[1].lin_vel.x
+    let p1 = 2.0f32 * v1 + 1.0f32 * v2
+    assert rbt_close(p1, p0, 1.0e-4f32)
+    let ke1 = rigid_kinetic_energy(w)
+    assert rbt_close(ke1, ke0, 1.0e-3f32)
+    // Separated after impact (MEASURED: v1 < 0 < v2).
+    assert v1 < 0.0f32 && v2 > 0.0f32
+    // No overlap explosion: centers farther apart than at impact start.
+    let gap = w.bodies[1].pos.x - w.bodies[0].pos.x
+    assert gap > 3.0f32
+}
+
+test "rigid: parallel capsules on the ground hold contact and sleep" {
+    // Two parallel capsules (axis Z) side by side, touching (dx = 0.6 =
+    // r1+r2). MEASURED over 400 ticks: dx stays at 0.600 exactly, both sleep,
+    // rest heights in the slop band - the single-point kind-10 lane holds a
+    // side-by-side rest in this configuration (the tip-stability gap for
+    // general capsule-capsule rests is documented in the B8 block).
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_capsule(mut w, 1u64, v3(-0.29f32, 0.3f32, 0.0f32), v3(0.0f32, 0.0f32, 0.5f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_capsule(mut w, 2u64, v3(0.31f32, 0.3f32, 0.0f32), v3(0.0f32, 0.0f32, 0.5f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g)
+        t = t + 1u64
+    }
+    let dx = w.bodies[1].pos.x - w.bodies[0].pos.x
+    assert rbt_close(dx, 0.6f32, 0.01f32)
+    assert w.bodies[0].sleeping && w.bodies[1].sleeping
+    assert rbt_close(w.bodies[0].pos.y, 0.3f32, 0.02f32)
+}
+
+test "rigid: capsule joints attach and hold (shape-agnostic rows)" {
+    // Capsule + sphere on a center distance joint, zero g, tangential launch:
+    // they orbit each other. MEASURED: constraint error stays inside the
+    // RIGID_JOINT_SLOP deadband (worst 0.000999) over 300 ticks - the joint
+    // rows read body state generically and need no capsule-specific machinery.
+    let w = rigid_world_new()
+    assert rigid_add_capsule(mut w, 1u64, v3(-1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.5f32, 0.0f32), 0.3f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(1.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_distance_joint_center(mut w, 1u64, 2u64, 2.0f32)
+    w.bodies[0].lin_vel = v3(0.0f32, 2.0f32, 0.0f32)
+    w.bodies[1].lin_vel = v3(0.0f32, -2.0f32, 0.0f32)
+    let g0 = v3(0.0f32, 0.0f32, 0.0f32)
+    let max_err = 0.0f32
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g0)
+        let e = rbt_joint_err(w, 0u64)
+        if e > max_err { max_err = e }
+        t = t + 1u64
+    }
+    assert max_err <= RIGID_JOINT_SLOP + 1.0e-6f32
+    let sep = v3_len(v3_sub(w.bodies[0].pos, w.bodies[1].pos))
+    assert rbt_close(sep, 2.0f32, 0.002f32)
+}
+
+test "rigid: capsule CCD - fast capsule vs thin wall contained, gate fires" {
+    // Capsule (r=0.3, axis Z) at 100 m/s into a 0.1-thick wall: the gate must
+    // fire (min feature 0.1 => budget 0.05; dmax ~ 1.7 => N ~ 34) and the
+    // capsule must rest against the near face at the cap reach (MEASURED:
+    // contained, contacts registered, max substeps 34, final x = 9.705 =
+    // 10.0 - 0.3).
+    let w = rigid_world_new()
+    assert rigid_add_static(mut w, AABB3 { min: v3(10.0f32, -5.0f32, -5.0f32), max: v3(10.1f32, 5.0f32, 5.0f32) })
+    assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.5f32), 0.3f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    w.bodies[0].lin_vel = v3(100.0f32, 0.0f32, 0.0f32)
+    let g0 = v3(0.0f32, 0.0f32, 0.0f32)
+    let contained = true
+    let saw_contact = false
+    let max_nsub = 0u64
+    let t = 0u64
+    while t < 120u64 {
+        let prev_x = w.bodies[0].pos.x
+        rigid_step(mut w, 1.0f32 / 60.0f32, g0)
+        let b = w.bodies[0]
+        if (prev_x + 0.3f32 < 10.0f32) && (b.pos.x - 0.3f32 > 10.1f32) { contained = false }
+        if b.pos.x > 10.1f32 { contained = false }
+        if w.last_contacts > 0u64 { saw_contact = true }
+        if w.last_substeps > max_nsub { max_nsub = w.last_substeps }
+        t = t + 1u64
+    }
+    assert contained && saw_contact
+    assert max_nsub > 1u64
+    assert rbt_close(w.bodies[0].pos.x, 9.705f32, 0.02f32)
+}
+
+test "rigid: CCD min-feature and sweep formulas include capsules" {
+    // Formula pins (priv kernels, same namespace): the capsule's min feature
+    // is its diameter 2r; the rotational sweep uses the bounding radius h+r.
+    let w = rigid_world_new()
+    assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.25f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    // Capsule-only scene: min feature = 2*0.25 = 0.5 exactly.
+    assert rbt_close(rb_ccd_min_feature(w), 0.5f32, 1.0e-7f32)
+    // Mixed scene with a 0.2-thick static: the static wins (0.2 < 0.5).
+    assert rigid_add_static(mut w, AABB3 { min: v3(-5.0f32, -0.1f32, -5.0f32), max: v3(5.0f32, 0.1f32, 5.0f32) })
+    assert rbt_close(rb_ccd_min_feature(w), 0.2f32, 1.0e-7f32)
+    // Sweep: spinning capsule (omega_z=2, h=1, r=0.25), dt=0.1, no travel:
+    // sweep = |omega|*(h+r)*dt = 2*1.25*0.1 = 0.25.
+    w.bodies[0].ang_vel = v3(0.0f32, 0.0f32, 2.0f32)
+    let sw = rb_ccd_sweep(w.bodies[0], 0.1f32, v3(0.0f32, 0.0f32, 0.0f32))
+    assert rbt_close(sw, 0.25f32, 1.0e-7f32)
+    // A sphere keeps the rotation-invariant zero-omega sweep (frozen path).
+    let w2 = rigid_world_new()
+    assert rigid_add_sphere(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    w2.bodies[0].ang_vel = v3(0.0f32, 0.0f32, 10.0f32)
+    let sw2 = rb_ccd_sweep(w2.bodies[0], 0.1f32, v3(0.0f32, 0.0f32, 0.0f32))
+    assert sw2 == 0.0f32
+}
+
+test "rigid: capsule warm-cache records use packed fids and the sleeper lifecycle" {
+    // Kind-7 (capsule-ground) records enter the cache with the established
+    // fid packing (a_idx*1024 + 254) - decoded test-side (R122 pattern) - and
+    // the sleeper-drop invariant extends to them: a sleeping capsule's ground
+    // record drops at store.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 0.35f32, 0.0f32), v3(0.0f32, 0.0f32, 0.5f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Step until the capsule first touches the ground (starts 0.05 above:
+    // contact lands around tick 4), then inspect the cache.
+    let t0 = 0u64
+    while t0 < 20u64 && w.last_contacts == 0u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g)
+        t0 = t0 + 1u64
+    }
+    assert w.last_contacts > 0u64
+    // One step: the capsule penetrates slightly => kind-7 record, fid 254.
+    assert w.cache.len() >= 1u64
+    let rec0 = w.cache[0]
+    assert rec0.kind == 7u64
+    assert rbt_cache_a_idx(rec0.fid) == 0u64 && rbt_cache_partner_code(rec0.fid) == 254u64
+    // Settle to sleep: the sleeper invariant drops the record at store.
+    let t = 0u64
+    while t < 300u64 && !w.bodies[0].sleeping {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g)
+        t = t + 1u64
+    }
+    assert w.bodies[0].sleeping
+    assert w.cache.len() == 0u64
+    // Kind-9 sleeper drop: spawn-overlapped capsule + sphere with the sphere
+    // asleep and the capsule at rest (below the wake thresholds): the kind-9
+    // record must NOT survive the store (dynamic-partner sleeper check).
+    let w2 = rigid_world_new()
+    assert rigid_add_capsule(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.5f32), 0.3f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_sphere(mut w2, 2u64, v3(0.5f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    w2.bodies[1].sleeping = true
+    let g0 = v3(0.0f32, 0.0f32, 0.0f32)
+    rigid_step(mut w2, 1.0f32 / 60.0f32, g0)
+    let i = 0u64
+    let saw_kind9 = false
+    while i < w2.cache.len() {
+        if w2.cache[i].kind == 9u64 { saw_kind9 = true }
+        i = i + 1u64
+    }
+    assert !saw_kind9
+}
+
+/// Mixed-shape determinism world (capsule + sphere + box + statics + ground,
+/// fixed literal velocities - no randomness in the witness itself).
+fn rbt_capsule_det_world() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.2f32
+    w.static_friction = 0.4f32
+    assert rigid_add_static(mut w, AABB3 { min: v3(-4.0f32, 0.0f32, -4.0f32), max: v3(4.0f32, 0.5f32, 4.0f32) })
+    assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 2.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.4f32), 0.3f32, 1.5f32, 0.3f32, 0.4f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(2.0f32, 3.0f32, 1.0f32), 0.4f32, 1.0f32, 0.5f32, 0.3f32, 1.0f32)
+    assert rigid_add_box(mut w, 3u64, v3(-2.0f32, 2.5f32, -1.0f32), v3(0.4f32, 0.4f32, 0.4f32), 2.0f32, 0.2f32, 0.5f32, 1.0f32)
+    w.bodies[0].lin_vel = v3(1.5f32, 0.0f32, -1.0f32)
+    w.bodies[0].ang_vel = v3(0.0f32, 0.0f32, 2.0f32)
+    w.bodies[1].lin_vel = v3(-1.0f32, 1.0f32, 0.5f32)
+    w.bodies[2].lin_vel = v3(0.5f32, -2.0f32, 1.0f32)
+    return w
+}
+
+test "rigid: capsule-world determinism - double runs bit-identical every step" {
+    let wa = rbt_capsule_det_world()
+    let wb = rbt_capsule_det_world()
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let t = 0u64
+    while t < 240u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        t = t + 1u64
+    }
+    // Snapshot replay across the capsule world: restore + replay identical.
+    let snap = rigid_snapshot(wa)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap)
+    let t2 = 0u64
+    while t2 < 30u64 {
+        rigid_step(mut wr, dt, g)
+        rigid_step(mut wa, dt, g)
+        t2 = t2 + 1u64
+    }
+    assert rigid_states_equal(wr, wa)
+}
+
+// ============================================================================
+// B9 REMOVAL WITNESSES. Strategy pinned by measurement: compaction + joint
+// fail-closed refusal + cache purge/remap (decoded test-side, the R122
+// pattern) + sticky sleep (no wake propagation). The trajectory-identity
+// witness designs the removed body to touch ONLY statics, so every other
+// body's path must match a control world where it never existed - element-
+// wise, by stable id (never folded hashes).
+// ============================================================================
+
+test "rigid: remove_body compacts indices, purges/remaps cache, refuses jointed bodies" {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    // Three boxes falling onto the ground (ids 1/2/3 => indices 0/1/2).
+    assert rigid_add_box(mut w, 1u64, v3(-3.0f32, 1.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 1.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 3u64, v3(3.0f32, 1.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Step until all three have ground contacts (cache records exist).
+    let t = 0u64
+    while t < 60u64 && w.cache.len() < 3u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g)
+        t = t + 1u64
+    }
+    assert w.cache.len() >= 3u64
+    // Capture body 3's record impulses BEFORE removal (remap must preserve
+    // them - not drop, not re-seed cold).
+    let rec3_fid_before = 0u64
+    let rec3_pn0 = 0.0f32
+    let ci = 0u64
+    while ci < w.cache.len() {
+        if rbt_cache_a_idx(w.cache[ci].fid) == 2u64 {
+            rec3_fid_before = w.cache[ci].fid
+            rec3_pn0 = w.cache[ci].pn[0]
+        }
+        ci = ci + 1u64
+    }
+    assert rec3_fid_before == 2u64 * 1024u64 + 254u64
+    // Remove the MIDDLE body (id 2 => index 1).
+    assert rigid_remove_body(mut w, 2u64)
+    assert w.bodies.len() == 2u64
+    // Compaction: id 3 shifts from index 2 to index 1; id 1 stays at 0.
+    assert rigid_index_of(w, 1u64) is .Some(0u64)
+    assert rigid_index_of(w, 3u64) is .Some(1u64)
+    assert rigid_index_of(w, 2u64) is .None
+    // Cache: the removed body's record drops; body 3's record remaps
+    // ai 2 -> 1 (fid 2502 -> 1278) with its impulses PRESERVED.
+    assert w.cache.len() == 2u64
+    let found_remapped = false
+    let cj = 0u64
+    while cj < w.cache.len() {
+        let rec = w.cache[cj]
+        // No stale keys: every decoded a-index is a live body index.
+        assert rbt_cache_a_idx(rec.fid) < w.bodies.len()
+        if rec.fid == 1u64 * 1024u64 + 254u64 {
+            found_remapped = true
+            assert rec.kind == 4u64
+            assert rbt_close(rec.pn[0], rec3_pn0, 1.0e-6f32)
+        }
+        cj = cj + 1u64
+    }
+    assert found_remapped
+    // Absent id refuses (no state change).
+    assert !rigid_remove_body(mut w, 99u64)
+    assert w.bodies.len() == 2u64
+    // Joint fail-closed: a joint on EITHER side refuses the whole removal.
+    let wj = rigid_world_new()
+    rigid_set_ground(mut wj, 0.0f32)
+    assert rigid_add_box(mut wj, 1u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut wj, 2u64, v3(2.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_distance_joint_center(mut wj, 1u64, 2u64, 2.0f32)
+    // Side-a refusal.
+    assert !rigid_remove_body(mut wj, 1u64)
+    assert wj.bodies.len() == 2u64
+    // Side-b refusal.
+    assert !rigid_remove_body(mut wj, 2u64)
+    assert wj.bodies.len() == 2u64
+    // World-anchored joints block their own side-a body too.
+    let ww = rigid_world_new()
+    assert rigid_add_box(mut ww, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_distance_joint_center_world(mut ww, 1u64, v3(0.0f32, 2.0f32, 0.0f32), 2.0f32)
+    assert !rigid_remove_body(mut ww, 1u64)
+    assert ww.bodies.len() == 1u64
+}
+
+test "rigid: remove_static compacts and purges/remaps static cache keys" {
+    let w = rigid_world_new()
+    // Two statics; one box resting on each (kind-5 records, fids 128/129).
+    assert rigid_add_static(mut w, AABB3 { min: v3(-5.0f32, -1.0f32, -5.0f32), max: v3(-1.0f32, 0.0f32, 5.0f32) })
+    assert rigid_add_static(mut w, AABB3 { min: v3(1.0f32, -1.0f32, -5.0f32), max: v3(5.0f32, 0.0f32, 5.0f32) })
+    assert rigid_add_box(mut w, 1u64, v3(-3.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(3.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let t = 0u64
+    while t < 60u64 && w.cache.len() < 2u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g)
+        t = t + 1u64
+    }
+    assert w.cache.len() >= 2u64
+    // Capture the static-1 record (fid 129) impulses before removal.
+    let rec1_pn0 = 0.0f32
+    let ci = 0u64
+    while ci < w.cache.len() {
+        if rbt_cache_partner_code(w.cache[ci].fid) == 129u64 { rec1_pn0 = w.cache[ci].pn[0] }
+        ci = ci + 1u64
+    }
+    // Remove static 0: its record (pc 128) drops; static 1's remaps 129->128
+    // with impulses preserved.
+    assert rigid_remove_static(mut w, 0u64)
+    assert w.statics.len() == 1u64
+    // The surviving static is the former static 1 (compaction).
+    let st = w.statics[0]
+    assert st.min.x == 1.0f32 && st.max.x == 5.0f32
+    assert w.cache.len() == 1u64
+    let rec = w.cache[0]
+    assert rec.kind == 5u64
+    assert rbt_cache_partner_code(rec.fid) == 128u64
+    assert rbt_close(rec.pn[0], rec1_pn0, 1.0e-6f32)
+    // Out-of-range index refuses.
+    assert !rigid_remove_static(mut w, 5u64)
+    assert w.statics.len() == 1u64
+    // Ground records (pc 254) are untouched by static removal.
+    let wg = rigid_world_new()
+    rigid_set_ground(mut wg, 0.0f32)
+    wg.static_restitution = 0.0f32
+    wg.static_friction = 0.5f32
+    assert rigid_add_static(mut wg, AABB3 { min: v3(-5.0f32, -1.0f32, -5.0f32), max: v3(-1.0f32, 0.0f32, 5.0f32) })
+    assert rigid_add_box(mut wg, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let t2 = 0u64
+    while t2 < 60u64 && wg.cache.len() < 1u64 {
+        rigid_step(mut wg, 1.0f32 / 60.0f32, g)
+        t2 = t2 + 1u64
+    }
+    assert rigid_remove_static(mut wg, 0u64)
+    // The box now free-falls (its static vanished); stepping stays sane and
+    // deterministic, and no stale static keys survive.
+    let t3 = 0u64
+    while t3 < 30u64 {
+        rigid_step(mut wg, 1.0f32 / 60.0f32, g)
+        t3 = t3 + 1u64
+    }
+    let gi = 0u64
+    while gi < wg.cache.len() {
+        let r2 = wg.cache[gi]
+        if (r2.kind == 5u64) || (r2.kind == 8u64) {
+            assert rbt_cache_partner_code(r2.fid) >= 128u64
+            assert rbt_cache_partner_code(r2.fid) - 128u64 < wg.statics.len()
+        }
+        gi = gi + 1u64
+    }
+}
+
+/// Removal-trajectory-identity world A: X (a box far away at x=50, ground-only
+/// contacts) + a two-box tower + a bouncing sphere near the origin. X lands
+/// and rests BEFORE the removal tick, so the witness is non-vacuous (X had
+/// real contacts); removing it must leave Y/Z element-wise identical to the
+/// control world B where X never existed.
+fn rbt_removal_witness_a() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 0u64, v3(50.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 1.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 3u64, v3(3.0f32, 2.0f32, 0.0f32), 0.4f32, 1.0f32, 0.3f32, 0.4f32, 1.0f32)
+    return w
+}
+
+fn rbt_removal_witness_b() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 1.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 3u64, v3(3.0f32, 2.0f32, 0.0f32), 0.4f32, 1.0f32, 0.3f32, 0.4f32, 1.0f32)
+    return w
+}
+
+test "rigid: mid-world removal leaves unrelated trajectories element-wise identical" {
+    let wa = rbt_removal_witness_a()
+    let wb = rbt_removal_witness_b()
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let x_had_contact = false
+    let t = 0u64
+    let removed = false
+    while t < 200u64 {
+        if t == 40u64 {
+            // X landed around tick ~30 (falls 2.5 m under g=20); by tick 40
+            // it has REAL ground contacts - the removal is non-vacuous.
+            removed = rigid_remove_body(mut wa, 0u64)
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        if t < 40u64 && wa.bodies[0].had_contact { x_had_contact = true }
+        t = t + 1u64
+    }
+    assert removed && x_had_contact
+    // Compare the survivors BY STABLE ID (indices shifted in wa post-removal;
+    // element-wise lanes, never folded hashes).
+    let ya = rigid_get(wa, 1u64)
+    let yb = rigid_get(wb, 1u64)
+    let za = rigid_get(wa, 3u64)
+    let zb = rigid_get(wb, 3u64)
+    assert ya is .Some(_) && yb is .Some(_) && za is .Some(_) && zb is .Some(_)
+    if (ya is .Some(ya2)) && (yb is .Some(yb2)) {
+        assert ya2.pos.x == yb2.pos.x && ya2.pos.y == yb2.pos.y && ya2.pos.z == yb2.pos.z
+        assert ya2.lin_vel.x == yb2.lin_vel.x && ya2.lin_vel.y == yb2.lin_vel.y && ya2.lin_vel.z == yb2.lin_vel.z
+        assert ya2.ang_vel.x == yb2.ang_vel.x && ya2.ang_vel.y == yb2.ang_vel.y && ya2.ang_vel.z == yb2.ang_vel.z
+        assert ya2.sleeping == yb2.sleeping
+    }
+    if (za is .Some(za2)) && (zb is .Some(zb2)) {
+        assert za2.pos.x == zb2.pos.x && za2.pos.y == zb2.pos.y && za2.pos.z == zb2.pos.z
+        assert za2.lin_vel.x == zb2.lin_vel.x && za2.lin_vel.y == zb2.lin_vel.y && za2.lin_vel.z == zb2.lin_vel.z
+    }
+    // The tower actually settled (non-vacuity of the compared dynamics).
+    if ya is .Some(ya3) { assert ya3.sleeping }
+}
+
+test "rigid: removal + re-add idempotence and empty-world stepping" {
+    // Remove a body, re-add it with the same id/pos/params: the derived
+    // fields match a fresh add exactly (the id-uniqueness scan no longer sees
+    // the removed body, so the freed id re-adds cleanly).
+    let w = rigid_world_new()
+    assert rigid_add_capsule(mut w, 1u64, v3(1.0f32, 2.0f32, 3.0f32), v3(0.0f32, 0.5f32, 0.0f32), 0.3f32, 2.0f32, 0.4f32, 0.5f32, 1.0f32)
+    let before = w.bodies[0]
+    assert rigid_remove_body(mut w, 1u64)
+    assert w.bodies.len() == 0u64
+    assert rigid_add_capsule(mut w, 1u64, v3(1.0f32, 2.0f32, 3.0f32), v3(0.0f32, 0.5f32, 0.0f32), 0.3f32, 2.0f32, 0.4f32, 0.5f32, 1.0f32)
+    let after = w.bodies[0]
+    assert after.id == before.id && after.mass == before.mass && after.inv_mass == before.inv_mass
+    assert after.radius == before.radius && after.shape == before.shape
+    assert after.half_extents.x == before.half_extents.x && after.half_extents.y == before.half_extents.y && after.half_extents.z == before.half_extents.z
+    assert after.inv_inertia.x == before.inv_inertia.x && after.inv_inertia.y == before.inv_inertia.y && after.inv_inertia.z == before.inv_inertia.z
+    assert after.restitution == before.restitution && after.friction == before.friction
+    // Empty-world stepping is sane (tick advances, no contacts, no trap).
+    let w2 = rigid_world_new()
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let t = 0u64
+    while t < 10u64 {
+        rigid_step(mut w2, 1.0f32 / 60.0f32, g)
+        t = t + 1u64
+    }
+    assert w2.tick == 10u64 && w2.last_contacts == 0u64
+    // Remove-down-to-empty then step: also sane.
+    let w3 = rigid_world_new()
+    rigid_set_ground(mut w3, 0.0f32)
+    assert rigid_add_sphere(mut w3, 1u64, v3(0.0f32, 1.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_remove_body(mut w3, 1u64)
+    assert w3.bodies.len() == 0u64
+    let t2 = 0u64
+    while t2 < 10u64 {
+        rigid_step(mut w3, 1.0f32 / 60.0f32, g)
+        t2 = t2 + 1u64
+    }
+    assert w3.tick == 10u64
+}
+
+/// Removal-determinism twin world (boxes + capsule, ground).
+fn rbt_removal_det_world() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 0u64, v3(-2.0f32, 1.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_capsule(mut w, 2u64, v3(2.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.4f32), 0.3f32, 1.5f32, 0.0f32, 0.5f32, 1.0f32)
+    return w
+}
+
+test "rigid: removal determinism - same sequence same state, snapshot replay across removal" {
+    // Two twins run the IDENTICAL removal schedule; states stay bit-identical
+    // every step. A snapshot taken MID-schedule (tick 20, right after removal
+    // #1) restores and replays the remaining 140 steps - removal #2 landing
+    // at the same relative offset - and must end bit-identical to the primary
+    // run (removal is simulation state; replay would diverge otherwise).
+    let wa = rbt_removal_det_world()
+    let wb = rbt_removal_det_world()
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let t = 0u64
+    let mut_snap = rigid_world_new()
+    while t < 160u64 {
+        if t == 20u64 {
+            assert rigid_remove_body(mut wa, 1u64)
+            assert rigid_remove_body(mut wb, 1u64)
+            mut_snap = rigid_snapshot(wa)
+        }
+        if t == 50u64 {
+            assert rigid_remove_body(mut wa, 0u64)
+            assert rigid_remove_body(mut wb, 0u64)
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        t = t + 1u64
+    }
+    // Phase 2: restore the mid-schedule snapshot and replay the remaining
+    // 140 steps (tick 20 -> 160); removal #2 at relative offset 30 == wa's
+    // absolute tick 50.
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, mut_snap)
+    let t2 = 0u64
+    while t2 < 140u64 {
+        if t2 == 30u64 {
+            assert rigid_remove_body(mut wr, 0u64)
+        }
+        rigid_step(mut wr, dt, g)
+        t2 = t2 + 1u64
+    }
+    assert rigid_states_equal(wr, wa)
+}
+
+test "rigid: sleep semantics on removal - sticky sleep, no wake propagation" {
+    // PINNED DECISION (B9): removal wakes NOTHING. A settled stack's bottom
+    // box is removed; the top box was asleep against it and STAYS asleep -
+    // the documented floating-sleeper consequence (island-aware wake is the
+    // follow-up that closes this class). MEASURED: dy = 0 exactly over 60
+    // further ticks (bit-frozen).
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 0u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 1.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let settled_at = 0u64
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut w, dt, g)
+        if settled_at == 0u64 && w.bodies[0].sleeping && w.bodies[1].sleeping { settled_at = t + 1u64 }
+        t = t + 1u64
+    }
+    assert settled_at > 0u64
+    let y_before = w.bodies[1].pos.y
+    assert rigid_remove_body(mut w, 0u64)
+    // The survivor shifted to index 0 (compaction) and keeps its id.
+    assert rigid_index_of(w, 1u64) is .Some(0u64)
+    let t2 = 0u64
+    while t2 < 60u64 {
+        rigid_step(mut w, dt, g)
+        t2 = t2 + 1u64
+    }
+    let top = w.bodies[0]
+    assert top.sleeping
+    assert top.pos.y == y_before
+    assert top.lin_vel.y == 0.0f32
+}
+
+test "rigid: CCD scans see the shrunk scene after removal" {
+    // The min-feature scan iterates the live lists only (compaction leaves no
+    // dead entries to skip): removing the thin static raises the scene's min
+    // feature from the static thickness to the capsule diameter.
+    let w = rigid_world_new()
+    assert rigid_add_capsule(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.25f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_static(mut w, AABB3 { min: v3(-5.0f32, -0.1f32, -5.0f32), max: v3(5.0f32, 0.1f32, 5.0f32) })
+    assert rbt_close(rb_ccd_min_feature(w), 0.2f32, 1.0e-7f32)
+    assert rigid_remove_static(mut w, 0u64)
+    assert rbt_close(rb_ccd_min_feature(w), 0.5f32, 1.0e-7f32)
+    // Body removal shrinks the body scan the same way.
+    let w2 = rigid_world_new()
+    assert rigid_add_capsule(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 0.25f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_sphere(mut w2, 2u64, v3(5.0f32, 0.0f32, 0.0f32), 0.1f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    // Sphere diameter 0.2 wins over the capsule's 0.5.
+    assert rbt_close(rb_ccd_min_feature(w2), 0.2f32, 1.0e-7f32)
+    assert rigid_remove_body(mut w2, 2u64)
+    assert rbt_close(rb_ccd_min_feature(w2), 0.5f32, 1.0e-7f32)
+}
+
+test "rigid: remove_body remaps surviving joint indices (no dangling references)" {
+    // Bodies 0/1/2 with a joint between 0 and 2 (skipping 1). Removing body
+    // 1 (index 1) leaves the joint ALIVE with its b index remapped 2 -> 1 -
+    // the compaction must not leave dangling references, and the constraint
+    // must keep holding through the remap (anchors ride the bodies).
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 0u64, v3(-2.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(2.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 0u64, 2u64, 4.0f32)
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    // Settle first (both jointed bodies rest on the ground).
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    // Remove the UNJOINTED middle body: the joint must survive remapped.
+    assert rigid_remove_body(mut w, 1u64)
+    assert w.bodies.len() == 2u64
+    assert w.joints.len() == 1u64
+    let j = w.joints[0]
+    assert j.a == 0u64 && j.b == 1u64
+    // The remapped joint still identifies the right bodies by position:
+    // side b is the former body 2 (now index 1).
+    assert rigid_index_of(w, 2u64) is .Some(1u64)
+    // Step on: the constraint keeps holding through the remap (error stays
+    // inside the deadband - the anchors ride the remapped bodies).
+    let t2 = 0u64
+    let max_err = 0.0f32
+    while t2 < 120u64 {
+        rigid_step(mut w, dt, g)
+        let e = rbt_joint_err(w, 0u64)
+        if e > max_err { max_err = e }
+        t2 = t2 + 1u64
+    }
+    assert max_err <= RIGID_JOINT_SLOP + 0.01f32
+    // And the system stays deterministic across the remap boundary.
+    let wb = rigid_world_new()
+    rigid_restore(mut wb, rigid_snapshot(w))
+    let t3 = 0u64
+    while t3 < 30u64 {
+        rigid_step(mut wb, dt, g)
+        rigid_step(mut w, dt, g)
+        t3 = t3 + 1u64
+    }
+    assert rigid_states_equal(wb, w)
+}

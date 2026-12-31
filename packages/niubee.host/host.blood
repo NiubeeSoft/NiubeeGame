@@ -550,6 +550,34 @@ extern service NiubeeDepth3d {
     /// REQUIRES cap bit0; prefer the hd_use_user_shader wrapper. Returns 0 on
     /// success, 1 on refusal. Single-threaded-main assumption matches the lane.
     fn nh3d_use_user_shader_3d(enabled: i32) -> i32 = "nh3d_use_user_shader_3d"
+    /// Arc C MRT deepening: the two-target opt-in knob (module state; DEFAULT
+    /// OFF = the single-target variants everywhere, byte-identical). enabled:
+    /// 0 = off, 1 = on (other values refused); while ON the next main-pipeline
+    /// draw uses the lazily created TWO-TARGET pipeline variant (TOP
+    /// PRECEDENCE over USER/PBR/cascade/PCF - those knobs are ignored while
+    /// MRT is ON; the user WGSL contract is single-output, so composing it
+    /// with MRT would rely on undocumented leniency and yield a meaningless
+    /// auxiliary view - documented decision in render3d_common.h's MRT
+    /// section). Target 0 = the scene color (BGRA8Unorm, fs_mesh computation
+    /// replicated verbatim - byte-identical to the binary variant's output);
+    /// target 1 = the module-owned auxiliary view (BGRA8Unorm, normal-debug
+    /// content). An OFF->ON transition clears the failure latch (the recovery
+    /// path). The creation is LAZY at the first enabled draw and GATED on the
+    /// engine-wide error counter (the R117 failure contract: any Path-A error
+    /// fails that DRAW closed with rc 1, the diagnostic logged, the default
+    /// lanes untouched). REQUIRES cap bit0; prefer the hd_use_mrt wrapper.
+    /// Returns 0 on success, 1 on refusal. Single-threaded-main assumption
+    /// matches the lane.
+    fn nh3d_use_mrt_3d(enabled: i32) -> i32 = "nh3d_use_mrt_3d"
+    /// Arc C MRT: readback of the AUXILIARY target (target 1) as raw BGRA
+    /// bytes. COPY GEOMETRY mirrors nh3d_depth_readback_3d: always the FULL
+    /// auxiliary texture; max_bytes only truncates what is exposed - `out`
+    /// must hold at least max_bytes bytes. COUNT FORM: returns the byte count
+    /// written (>0) or 0 (refusal/failure - including the MRT lane not live
+    /// yet, i.e. called BEFORE the first successful MRT draw). Blocks until
+    /// the copy completes (C-side device poll). REQUIRES the MRT lane live;
+    /// prefer the hd_mrt_readback wrapper.
+    fn nh3d_mrt_readback_3d(@ptr mut out: [u8], max_bytes: u64) -> i32 = "nh3d_mrt_readback_3d"
 }
 
 extern service NiubeePad {

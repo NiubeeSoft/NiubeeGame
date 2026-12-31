@@ -1102,3 +1102,50 @@ pub fn hd_use_user_shader(enabled: i32) -> bool needs { niubee.host.NiubeeDepth3
     let rc = NiubeeDepth3d.nh3d_use_user_shader_3d(enabled)
     hd_rc_ok(rc)
 }
+
+// ---- Arc C MRT deepening: multiple render targets ---------------------------
+// The shader arc's documented gap item 3 closed on the GPU lane: ONE draw
+// writes the scene color into target 0 AND an auxiliary debug view into target
+// 1 through a dedicated two-target pipeline variant, with FIXED conventions and
+// the R117 fail-closed failure contract inherited verbatim. The full design
+// record (Phase-0 probe findings, conventions table, precedence, failure
+// contract, cap-bit decision) lives in render3d_common.h's MRT section; this
+// block is the thin refuse-before-FFI wrapper family (the house hd_ discipline).
+// CAP-BIT DECISION (round-101..109 precedent): NO new capability bit - the MRT
+// variant adds no new resource/usage SHAPE on any pre-existing resource; its
+// auxiliary texture is created lazily and fails closed within the draw. The
+// prerequisite remains cap bit0 (HD_CAP_DEPTH_TESTING - the draw path).
+
+/// Arc C MRT: the two-target opt-in knob (DEFAULT OFF = the single-target
+/// variants everywhere, byte-identical). enabled: 0 = off, 1 = on (other values
+/// refused locally - mirrors the C validation). While ON the next main-pipeline
+/// draw uses the lazily created TWO-TARGET pipeline variant (TOP PRECEDENCE over
+/// USER/PBR/cascade/PCF - those knobs are ignored while MRT is ON; the user WGSL
+/// contract is single-output, so composing it with MRT would rely on undocumented
+/// leniency and yield a meaningless auxiliary view - documented decision). An
+/// OFF->ON transition clears the failure latch (the recovery path). A rejected
+/// creation fails the DRAW closed (rc 1), never the default path. REQUIRES cap
+/// bit0 (the draw path). Returns true only for the documented success rc.
+pub fn hd_use_mrt(enabled: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if enabled != 0i32 && enabled != 1i32 { return false }
+    let rc = NiubeeDepth3d.nh3d_use_mrt_3d(enabled)
+    hd_rc_ok(rc)
+}
+
+/// Arc C MRT: readback of the AUXILIARY target (target 1) as raw BGRA bytes.
+/// Refuses closed BEFORE crossing FFI on an empty output or zero count, then
+/// returns the C entry's COUNT-form rc UNCHANGED: positive = number of bytes
+/// written (min(max_bytes, width*height*4), row-major BGRA); 0 = refusal/failure
+/// (unready host, empty output, the MRT lane not live yet - i.e. called BEFORE
+/// the first successful MRT draw - or a C-side copy/map failure). Callers MUST
+/// treat 0 as closed. Do NOT route the result through hd_rc_ok (this entry's 0
+/// means failure, not success). COPY GEOMETRY (mirrors hd_depth_readback):
+/// always the FULL auxiliary texture; max_bytes only truncates what is exposed -
+/// `out` must hold at least max_bytes bytes. Blocks until the copy completes
+/// (C-side device poll).
+pub fn hd_mrt_readback(mut out: Vec<u8>, max_bytes: u64) -> i32 needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return 0 }
+    if max_bytes == 0u64 || out.len() < max_bytes { return 0 }
+    NiubeeDepth3d.nh3d_mrt_readback_3d(mut out.view_of_mut(), max_bytes)
+}

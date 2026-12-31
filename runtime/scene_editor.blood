@@ -126,6 +126,32 @@ pub const SE_OP_EDIT_OPEN_NUM: u64 = 28u64
 pub const SE_OP_ANIM_ADD: u64 = 29u64
 pub const SE_OP_ANIM_KEY: u64 = 30u64
 pub const SE_OP_ANIM_CLEAR: u64 = 31u64
+// Animation-timeline opcodes (Arc D deepening part 5): the inline timeline UI
+// family. Unlike the authoring ops above these are UI operations - the scrub
+// cursor and the active clip/channel live APP-SIDE (the pkg/ui State must stay
+// Copy, m2 lesson), so se_parse_command accepts them for scripted scenarios
+// but se_apply REFUSES them through its catch-all (the edit/nav family
+// precedent) - the editor app dispatches them through se_run_cmd, resolving
+// the session selection and its own UI state. The PURE resolvers/samplers
+// they compose (se_anim_clips_of / se_anim_active_clip / se_anim_active_chan /
+// se_anim_seek_clamp / se_anim_sample_at / se_anim_key_at) live in the
+// timeline-support section below and are oracle-tested directly. Grammar:
+//   animseek  <t>                     move the scrub cursor to absolute time t
+//   animkeyat <node> <clip> <channel> insert a key at the CURSOR time with the
+//                                     sampled value (first-key capture fallback)
+//   animclip  <node> <clip>           pick the active clip by name
+// All three join the play lock: timeline targeting IS authoring intent, and
+// the lock freezes it uniformly until STOP (one consistent rule, no per-op
+// exceptions - otherwise the grammar form and the keyboard twin, which sits in
+// the auto-locked pseudo range, would disagree mid-play). The keyboard twins
+// (SE_APP_ANIM_*) join automatically via the app's pseudo-range rule.
+pub const SE_OP_ANIM_SEEK: u64 = 32u64
+pub const SE_OP_ANIM_KEYAT: u64 = 33u64
+pub const SE_OP_ANIM_CLIPSEL: u64 = 34u64
+/// Scrub-cursor step (seconds): dyadic-exact (0.25), so repeated stepping from
+/// any dyadic start accumulates without rounding drift (the hand-computed
+/// witness contract; TICK_DT's non-dyadic 1/60 would not guarantee it).
+pub const SE_ANIM_SEEK_STEP: f32 = 0.25f32
 /// Authoring capacities (pathological-document guards; scenarios author tens
 /// of clips/keys, far below these).
 pub const SE_ANIM_MAX_CLIPS: u64 = 64u64
@@ -319,6 +345,37 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
     if op == "animclear" {
         if toks.len() != 3u64 { return .None }
         c.op = SE_OP_ANIM_CLEAR
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        return .Some(c)
+    }
+    // Animation-timeline grammar (Arc D deepening part 5). animseek takes the
+    // STRICT se_parse_num gate (negative parses - shape-legal under the strict
+    // grammar - but the OP refuses it reason=negtime, the animkey negative-time
+    // responsibility split: grammar fail-closed on SHAPE, ops fail-closed on
+    // SEMANTICS); animkeyat validates the channel word against the position
+    // whitelist at parse (the animkey precedent); animclip carries two names.
+    // Arity exact like every other opcode.
+    if op == "animseek" {
+        if toks.len() != 2u64 { return .None }
+        let t_opt = se_parse_num(toks[1])
+        if t_opt.is_none() { return .None }
+        c.op = SE_OP_ANIM_SEEK
+        c.num = t_opt ?? 0.0f32
+        return .Some(c)
+    }
+    if op == "animkeyat" {
+        if toks.len() != 4u64 { return .None }
+        if !se_anim_channel_ok(toks[3]) { return .None }
+        c.op = SE_OP_ANIM_KEYAT
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.c = toks[3].clone()
+        return .Some(c)
+    }
+    if op == "animclip" {
+        if toks.len() != 3u64 { return .None }
+        c.op = SE_OP_ANIM_CLIPSEL
         c.a = toks[1].clone()
         c.b = toks[2].clone()
         return .Some(c)
@@ -1476,6 +1533,136 @@ pub fn se_anim_clear(mut s: EditorSession, move node: str, move clip: str) -> bo
     return true
 }
 
+// ------------------------------------------------- Timeline UI support ---
+
+// Arc D deepening part 5: the inline timeline UI's pure support layer. The
+// scrub cursor and the active clip/channel are APP-SIDE UI state (like
+// selection and the collapse set - deliberately NOT undoable document state),
+// but every computation they need is pure over data and lives here, oracle-
+// tested directly: clip resolution with recovery forms, the cursor clamp, the
+// R124-semantics sampler, and the key-insertion-at-cursor composite. The
+// composite delegates its insert to se_anim_key, so persistence, sorted
+// placement, the equal-times-before policy, SNAP history entries and every
+// refusal form are identical to the grammar path BY CONSTRUCTION.
+
+/// Indices of the clips owned by node NAME (insertion order); empty when the
+/// node owns none or does not exist. The timeline panel's clip list and the
+/// clip-cycle resolver's source list.
+pub fn se_anim_clips_of(d: SceneDoc, node: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < d.anims.len() {
+        if d.anims[i].node == node { out.push(i) }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Active-clip resolution for the selected node: `want` when the node owns it,
+/// else the node's FIRST clip (the recovery form - a stale or empty want snaps
+/// to the first clip exactly like se_nav_vertical snaps to the first visible
+/// row), else "" (the node owns no clips; unknown selection included). Returns
+/// an OWNED name (never borrows into the document).
+pub fn se_anim_active_clip(d: SceneDoc, sel: u64, want: str) -> str {
+    if sel >= d.nodes.len() { return "".clone() }
+    let nname = d.nodes[sel].name.clone()
+    let clips = se_anim_clips_of(d, nname)
+    if clips.len() == 0u64 { return "".clone() }
+    let i = 0u64
+    while i < clips.len() {
+        if d.anims[clips[i]].name == want { return want.clone() }
+        i = i + 1u64
+    }
+    return d.anims[clips[0]].name.clone()
+}
+
+/// Active-channel resolution within a clip: `want` when the clip carries a
+/// track for it, else the FIRST track's channel (the recovery form), else "px"
+/// (the first-key-capture default for track-less clips - px leads the channel
+/// whitelist, the se_field_list ordering precedent).
+pub fn se_anim_active_chan(a: SiAnim, want: str) -> str {
+    let i = 0u64
+    while i < a.tracks.len() {
+        if a.tracks[i].channel == want { return want.clone() }
+        i = i + 1u64
+    }
+    if a.tracks.len() > 0u64 { return a.tracks[0].channel.clone() }
+    return "px".clone()
+}
+
+/// Scrub-cursor clamp: [0, duration]; a non-positive or non-finite duration
+/// collapses to 0 (a degenerate clip keeps the cursor pinned at the origin -
+/// the fail-closed form). The cursor always stays on the visible strip, so
+/// the painted playhead and the sampled preview never disagree.
+pub fn se_anim_seek_clamp(t: f32, dur: f32) -> f32 {
+    if !(dur > 0.0f32) || (dur - dur) != 0.0f32 { return 0.0f32 }
+    if t <= 0.0f32 { return 0.0f32 }
+    if t >= dur { return dur }
+    return t
+}
+
+/// Sample the clip's channel track at RAW time t with the exact R124 play
+/// semantics (se_anim_time_at loop-wrap/clamp-hold, then se_anim_value_at
+/// linear interp - the SAME kernels play mode samples through). None when the
+/// (node, clip) pair, the channel track, or the track's keys are absent - the
+/// first-key-capture fallback signal for se_anim_key_at and the "-" readout
+/// form for the panel preview. READ-ONLY by design: the timeline preview never
+/// writes anything - applying sampled poses to the EDIT session would violate
+/// session neutrality (play mode's job); a future "preview pose" op would need
+/// to be an explicit undoable command, documented as a follow-up.
+pub fn se_anim_sample_at(d: SceneDoc, node: str, clip: str, channel: str, t: f32) -> Option<f32> {
+    let hit = se_anim_find(d, node, clip)
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return .None }
+    let ai = hit ?? 0u64
+    let a = d.anims[ai]
+    // found_ti CAPTURES the matching slot - the walk counter runs to the end
+    // (the se_anim_key defect-class guard).
+    let ti = 0u64
+    let found = false
+    let found_ti = 0u64
+    while ti < a.tracks.len() {
+        if a.tracks[ti].channel == channel { found = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found { return .None }
+    let tr = a.tracks[found_ti]
+    if tr.keys.len() == 0u64 { return .None }
+    let lt = se_anim_time_at(a, t)
+    return .Some(se_anim_value_at(tr, lt))
+}
+
+/// Insert a keyframe AT TIME t on (node, clip, channel) - the timeline's 'k'
+/// op. Value: the SAMPLED value when the track has keys (the interpolated
+/// value at t, R124 semantics), else the node's CURRENT field value for the
+/// channel (the first-key CAPTURE form - px/py/pz map 1:1 onto the whitelisted
+/// node fields, so 'k' works from a totally empty clip without a prompted
+/// value; the line-edit-kernel alternative was investigated and rejected: it
+/// would drag the string-edit buffer into the animation flow for one scalar).
+/// The insert delegates to se_anim_key: sorted placement, equal-times-before
+/// policy, SNAP history entry and every refusal form identical by construction.
+/// Returns the INSERTED value (None = refused; the document stays untouched).
+pub fn se_anim_key_at(mut s: EditorSession, move node: str, move clip: str, move channel: str, t: f32) -> Option<f32> {
+    let samp = se_anim_sample_at(s.doc, node.clone(), clip.clone(), channel.clone(), t)
+    if samp is .Some(v) {
+        let vv = v
+        let ok = se_anim_key(mut s, node, clip, channel, t, vv)
+        if !ok { return .None }
+        return .Some(vv)
+    }
+    // First-key capture: the node's current authored field value.
+    let nidx = se_find(s.doc, node.clone())
+    if nidx.is_none() { return .None }
+    let ni = nidx ?? 0u64
+    let cap = se_get_field(s.doc, ni, channel.clone())
+    if cap.is_none() { return .None }
+    let cv = cap ?? 0.0f32
+    let ok = se_anim_key(mut s, node, clip, channel, t, cv)
+    if !ok { return .None }
+    return .Some(cv)
+}
+
 // ------------------------------------------------- Undo / redo ---
 
 pub fn se_can_undo(s: EditorSession) -> bool {
@@ -1631,6 +1818,11 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
         let ok = se_anim_clear(mut s, cmd.a.clone(), cmd.b.clone())
         return if ok { SE_OK } else { SE_REFUSED }
     }
+    // The animation-timeline family (SE_OP_ANIM_SEEK / ANIM_KEYAT / CLIPSEL,
+    // Arc D deepening part 5) has NO branch here on purpose: they are UI ops
+    // (the cursor and the active clip/channel live app-side), so they fall
+    // through to the catch-all refusal below - the edit/nav family precedent.
+    // The editor app dispatches them through se_run_cmd.
     if cmd.op == SE_OP_UNDO {
         return if se_undo(mut s) { SE_OK } else { SE_REFUSED }
     }
@@ -1860,6 +2052,10 @@ pub fn se_play_bodies(p: SePlay) -> u64 {
 /// lock in Arc D deepening part 4: authoring keyframes mid-play would mutate
 /// the frozen document. The play-side SAMPLING is internal to se_play_tick -
 /// never a user opcode, never lockable.
+/// The animation-TIMELINE family (ANIM_SEEK/ANIM_KEYAT/ANIM_CLIPSEL, Arc D
+/// deepening part 5) joins too: timeline targeting is authoring intent, and
+/// freezing it uniformly keeps the grammar form and the keyboard twin (auto-
+/// locked via the app pseudo-range) in agreement mid-play.
 /// NOT locked (view-only or play control): SELECT, the NAV family, STATUS,
 /// QUIT, PLAY/PLAYSTEP/STOP.
 /// The app adds its own pseudo-op range (nudges + interactive edit twins,
@@ -1888,4 +2084,7 @@ pub fn se_op_play_locked(op: u64) -> bool {
         || op == SE_OP_ANIM_ADD
         || op == SE_OP_ANIM_KEY
         || op == SE_OP_ANIM_CLEAR
+        || op == SE_OP_ANIM_SEEK
+        || op == SE_OP_ANIM_KEYAT
+        || op == SE_OP_ANIM_CLIPSEL
 }

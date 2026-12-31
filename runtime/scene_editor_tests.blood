@@ -1876,3 +1876,188 @@ test "scene-editor: anim opcodes join the play lock; undo/redo restores clips by
     assert se_save_text(s) == final_text
     assert !se_can_redo(s)
 }
+
+// ------------------------------------------------- Stage: inline timeline UI ---
+// Arc D deepening part 5: the animation timeline's grammar family (animseek /
+// animkeyat / animclip), its pure support layer (clip resolution with recovery
+// forms, the cursor clamp, the R124-semantics sampler, the key-insertion
+// composite) and the play-lock membership. All additive; the standing tests
+// above are unchanged.
+
+test "scene-editor: timeline grammar parses, gates numbers/channels, se_apply refuses (app dispatches)" {
+    // Accepted forms.
+    let c1 = se_parse_command("animseek 0.5")
+    if c1 is .Some(v) {
+        assert v.op == SE_OP_ANIM_SEEK && v.num == 0.5f32
+    } else { assert false }
+    let c2 = se_parse_command("animkeyat Box ride px")
+    if c2 is .Some(v) {
+        assert v.op == SE_OP_ANIM_KEYAT && v.a == "Box" && v.b == "ride" && v.c == "px"
+    } else { assert false }
+    let c3 = se_parse_command("animclip Box walk")
+    if c3 is .Some(v) { assert v.op == SE_OP_ANIM_CLIPSEL && v.a == "Box" && v.b == "walk" } else { assert false }
+    // Malformed arity fails closed.
+    if se_parse_command("animseek").is_some() { assert false }
+    if se_parse_command("animseek 1 2").is_some() { assert false }
+    if se_parse_command("animkeyat Box ride").is_some() { assert false }
+    if se_parse_command("animkeyat Box ride px 0").is_some() { assert false }
+    if se_parse_command("animclip Box").is_some() { assert false }
+    if se_parse_command("animclip Box ride extra").is_some() { assert false }
+    // The STRICT numeric gate rejects exponent forms and nan words on animseek.
+    if se_parse_command("animseek 1e5").is_some() { assert false }
+    if se_parse_command("animseek nan").is_some() { assert false }
+    // Negative time PARSES (the strict grammar admits the sign) but the OP
+    // refuses it - the parse/op responsibility split (the animkey precedent).
+    let cneg = se_parse_command("animseek -1")
+    if cneg.is_none() { assert false }
+    // Non-whitelisted channel words fail closed AT PARSE (animkey precedent).
+    if se_parse_command("animkeyat Box ride qx").is_some() { assert false }
+    if se_parse_command("animkeyat Box ride bogus").is_some() { assert false }
+    // se_apply REFUSES all three (UI ops - the app dispatches them through
+    // se_run_cmd; the catch-all refusal is the contract).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_apply(mut s, c1 ?? se_cmd_new()) == SE_REFUSED
+    assert se_apply(mut s, c2 ?? se_cmd_new()) == SE_REFUSED
+    assert se_apply(mut s, c3 ?? se_cmd_new()) == SE_REFUSED
+    // The refusals left the document untouched.
+    assert s.doc.anims.len() == 0u64
+    assert s.doc.nodes.len() == 1u64
+    // Play lock: the whole timeline family joins (authoring intent frozen
+    // uniformly mid-play; the keyboard twins sit in the auto-locked pseudo
+    // range, so grammar form and keys agree).
+    assert se_op_play_locked(SE_OP_ANIM_SEEK)
+    assert se_op_play_locked(SE_OP_ANIM_KEYAT)
+    assert se_op_play_locked(SE_OP_ANIM_CLIPSEL)
+}
+
+test "scene-editor: timeline pure helpers - clip resolution recovery, cursor clamp, sample exactness" {
+    // Fixture: Root(0) with Box(1) and Mover(2); Box owns ride (dur 2,
+    // non-loop - the duration SPANS the (0,0)-(2,4) keys so the raw-time
+    // mapping is identity and the hand-computed midpoints stay exact) and
+    // walk (dur 2, LOOP); Mover owns none.
+    let s = se_new()
+    assert se_add(mut s, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "Box".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s, "Mover".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 2.0f32, false)
+    assert se_anim_add(mut s, "Box".clone(), "walk".clone(), 2.0f32, true)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, 4.0f32)
+    let d = s.doc.clone()
+    // se_anim_clips_of: insertion order + membership.
+    let box_clips = se_anim_clips_of(d, "Box".clone())
+    assert box_clips.len() == 2u64
+    assert d.anims[box_clips[0]].name == "ride"
+    assert d.anims[box_clips[1]].name == "walk"
+    assert se_anim_clips_of(d, "Mover".clone()).len() == 0u64
+    assert se_anim_clips_of(d, "Ghost".clone()).len() == 0u64
+    // se_anim_active_clip: want-hit, stale -> first (recovery form), node
+    // without clips / unknown selection -> "".
+    assert se_anim_active_clip(d, 1u64, "walk".clone()) == "walk"
+    assert se_anim_active_clip(d, 1u64, "ghost".clone()) == "ride"
+    assert se_anim_active_clip(d, 1u64, "".clone()) == "ride"
+    assert se_anim_active_clip(d, 2u64, "walk".clone()) == ""
+    assert se_anim_active_clip(d, 99u64, "walk".clone()) == ""
+    // se_anim_active_chan: want-hit, stale -> first track, no tracks -> "px".
+    let ride = d.anims[box_clips[0]]
+    assert se_anim_active_chan(ride, "px".clone()) == "px"
+    assert se_anim_active_chan(ride, "pz".clone()) == "px"
+    let empty_clip = SiAnim { node: "Box".clone(), name: "e".clone(), duration: 1.0f32, is_loop: false, tracks: Vec.new<SiAnimTrack>() }
+    assert se_anim_active_chan(empty_clip, "py".clone()) == "px"
+    // se_anim_seek_clamp: [0, dur] window exactness + degenerate durations.
+    assert se_anim_seek_clamp(-1.0f32, 2.0f32) == 0.0f32
+    assert se_anim_seek_clamp(0.5f32, 2.0f32) == 0.5f32
+    assert se_anim_seek_clamp(5.0f32, 2.0f32) == 2.0f32
+    assert se_anim_seek_clamp(2.0f32, 2.0f32) == 2.0f32
+    assert se_anim_seek_clamp(1.0f32, 0.0f32) == 0.0f32
+    let nan = 0.0f32 / 0.0f32
+    assert se_anim_seek_clamp(1.0f32, nan) == 0.0f32
+    // se_anim_sample_at: R124 semantics - hand-computed midpoints on the
+    // (0,0)-(2,4) ride track (the exact fixture the R124 sampling suite pins).
+    let v1 = se_anim_sample_at(d, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32)
+    if v1 is .Some(x) { assert x == 2.0f32 } else { assert false }
+    let v2 = se_anim_sample_at(d, "Box".clone(), "ride".clone(), "px".clone(), 0.5f32)
+    if v2 is .Some(x) { assert x == 1.0f32 } else { assert false }
+    let v3 = se_anim_sample_at(d, "Box".clone(), "ride".clone(), "px".clone(), 1.5f32)
+    if v3 is .Some(x) { assert x == 3.0f32 } else { assert false }
+    // Clamp-hold past the last key (non-loop ride).
+    let v4 = se_anim_sample_at(d, "Box".clone(), "ride".clone(), "px".clone(), 9.0f32)
+    if v4 is .Some(x) { assert x == 4.0f32 } else { assert false }
+    // Loop-wrap: walk is LOOPING; give it a py track (0,0)-(2,4) and sample
+    // raw t=2.5 -> wraps to 0.5 -> value 1.0 (the R124 time kernel composed).
+    assert se_anim_key(mut s, "Box".clone(), "walk".clone(), "py".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "walk".clone(), "py".clone(), 2.0f32, 4.0f32)
+    let d2 = s.doc.clone()
+    let v5 = se_anim_sample_at(d2, "Box".clone(), "walk".clone(), "py".clone(), 2.5f32)
+    if v5 is .Some(x) { assert x == 1.0f32 } else { assert false }
+    // None forms: unknown node / clip / channel / empty-track clip.
+    if se_anim_sample_at(d2, "Ghost".clone(), "ride".clone(), "px".clone(), 0.5f32).is_some() { assert false }
+    if se_anim_sample_at(d2, "Box".clone(), "ghost".clone(), "px".clone(), 0.5f32).is_some() { assert false }
+    if se_anim_sample_at(d2, "Box".clone(), "ride".clone(), "py".clone(), 0.5f32).is_some() { assert false }
+    let d3 = si_doc_new()
+    d3.nodes.push(se_t_node("N".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let trs_e = Vec.new<SiAnimTrack>()
+    trs_e.push(SiAnimTrack { channel: "pz".clone(), keys: Vec.new<SiAnimKey>() })
+    d3.anims.push(SiAnim { node: "N".clone(), name: "c".clone(), duration: 1.0f32, is_loop: false, tracks: trs_e })
+    if se_anim_sample_at(d3, "N".clone(), "c".clone(), "pz".clone(), 0.5f32).is_some() { assert false }
+}
+
+test "scene-editor: key-insertion-at-cursor - sampled value, first-key capture, duplicate-time policy, refusal no-trace" {
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 3.0f32, 0.0f32, 7.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, 4.0f32)
+    let pre_text = se_save_text(s)
+    // SAMPLED insert: midpoint t=1 -> v=2.0 exactly (hand-computed, the R124
+    // fixture values).
+    let v1 = se_anim_key_at(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32)
+    if v1 is .Some(x) { assert x == 2.0f32 } else { assert false }
+    let tr = s.doc.anims[0].tracks[0]
+    assert tr.keys.len() == 3u64
+    assert tr.keys[1].t == 1.0f32 && tr.keys[1].v == 2.0f32
+    // PERSISTENCE: the inserted key survives save -> load byte-exactly
+    // (element-wise: the key lands at the sorted position with the sampled
+    // value - never a folded hash).
+    let text1 = se_save_text(s)
+    let reopened = se_open_text(text1)
+    if reopened.is_none() { assert false }
+    let rs = reopened ?? se_new()
+    assert se_save_text(rs) == text1
+    let rtr = rs.doc.anims[0].tracks[0]
+    assert rtr.keys.len() == 3u64
+    assert rtr.keys[1].t == 1.0f32 && rtr.keys[1].v == 2.0f32
+    // FIRST-KEY CAPTURE: the pz track is absent -> the insert captures the
+    // node's CURRENT authored pz (7.0) - 'k' works from an empty clip.
+    let v2 = se_anim_key_at(mut s, "Box".clone(), "ride".clone(), "pz".clone(), 0.5f32)
+    if v2 is .Some(x) { assert x == 7.0f32 } else { assert false }
+    assert s.doc.anims[0].tracks.len() == 2u64
+    assert s.doc.anims[0].tracks[1].channel == "pz"
+    assert s.doc.anims[0].tracks[1].keys[0].t == 0.5f32
+    assert s.doc.anims[0].tracks[1].keys[0].v == 7.0f32
+    // DUPLICATE-TIME POLICY (mirrors se_anim_key by delegation): inserting at
+    // an existing key time GROWS the track and places the new key BEFORE the
+    // existing one (sampling resolves duplicates to the left segment).
+    let v3 = se_anim_key_at(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32)
+    if v3 is .Some(x) { assert x == 0.0f32 } else { assert false }
+    let tr2 = s.doc.anims[0].tracks[0]
+    assert tr2.keys.len() == 4u64
+    assert tr2.keys[0].t == 0.0f32 && tr2.keys[0].v == 0.0f32
+    assert tr2.keys[1].t == 0.0f32
+    // REFUSAL FORMS leave the document untouched (text equality): unknown
+    // node, unknown clip, non-whitelisted channel, negative time.
+    let before = se_save_text(s)
+    assert se_anim_key_at(mut s, "Ghost".clone(), "ride".clone(), "px".clone(), 0.5f32).is_none()
+    assert se_anim_key_at(mut s, "Box".clone(), "ghost".clone(), "px".clone(), 0.5f32).is_none()
+    assert se_anim_key_at(mut s, "Box".clone(), "ride".clone(), "qw".clone(), 0.5f32).is_none()
+    assert se_anim_key_at(mut s, "Box".clone(), "ride".clone(), "px".clone(), -1.0f32).is_none()
+    assert se_save_text(s) == before
+    // UNDO restores the pre-authoring state byte-for-byte (the three
+    // successful inserts recorded three SNAP entries; the refusals recorded
+    // NOTHING).
+    assert se_undo(mut s)
+    assert se_undo(mut s)
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre_text
+}

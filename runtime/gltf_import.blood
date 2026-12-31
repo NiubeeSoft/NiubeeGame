@@ -29,13 +29,16 @@ namespace niubee.runtime
 //      PNG-decoded via png_decode into GltfTex { w, h, RGBA8 pixels, raw
 //      sampler enums }. GltfMat.base_tex indexes GltfImport.texs (-1 none).
 // IGNORED-WITH-REPORT: extra vertex attributes (TANGENT, COLOR_0, ...),
-//      extensionsUsed declarations, animations, textures/images/samplers
+//      extensionsUsed declarations, textures/images/samplers
 //      (aggregate table-present report; a baseColorTexture whose PNG payload
 //      fails to decode falls back to factors WITH a per-material report -
-//      see GLTF_R_TEXTURE_SKIPPED semantics below).
+//      see GLTF_R_TEXTURE_SKIPPED semantics below), DEGENERATE animations
+//      (no samplers or no channels - GLTF_R_ANIMATION_SKIPPED per entry).
 // FAIL-CLOSED (refusals): draco/object-level extensions, extensionsRequired,
-//      node.skin/weights, sparse accessors, non-triangle primitive modes,
-//      oversized-index overflow classes, every structural error below.
+//      node.weights (morph targets OUT), sparse accessors, non-triangle
+//      primitive modes, oversized-index overflow classes, malformed skin
+//      references/structures, malformed animation structures, every
+//      structural error below.
 //
 // ---------------------------------------------------------------------------
 // DEFERRALS (v1, documented - follow-up candidates)
@@ -55,8 +58,24 @@ namespace niubee.runtime
 //   mesh_compression, animation/skin extensions. extensionsRequired or any
 //   object-level "extensions" usage refuses (GLTF_E_EXTENSION); decorative
 //   extensionsUsed declarations are reported (GLTF_R_EXT_DECLARED).
-// - Skins/animations: node.skin or node.weights refuse (GLTF_E_SKIN);
-//   top-level animations are reported (GLTF_R_ANIMATION_SKIPPED).
+// - Skins/animations (LANDED in the skin+animation deepening): skins parse,
+//   validate and resolve (joints remapped to OUTPUT-space node indices,
+//   inverseBindMatrices decoded - identity default when absent); animations
+//   parse into samplers (LINEAR + STEP) + channels (translation/rotation/
+//   scale) and are sampled on demand (gltf_pose_at / gltf_skinned_world_
+//   meshes) with CPU linear-blend skinning baked into the mesh buffer path.
+//   STILL OUT: CUBICSPLINE interpolation (refuses GLTF_E_ANIMATION - loud
+//   deferral mirroring the non-PNG texture refusal), morph targets (node.
+//   weights refuses GLTF_E_SKIN; a "weights" channel refuses
+//   GLTF_E_ANIMATION), GPU/skinning-matrix-palette skinning (CPU bake only;
+//   a GPU path would need host changes - zero-host is this arc's contract).
+// - Skinning coordinate convention: skinned output is WORLD space per the
+//   canonical LBS equation p' = sum_j w_j (G_j B_j^-1 p) with G_j the joint's
+//   animated world transform and B_j^-1 the inverse bind matrix; the mesh-
+//   owning node's transform is NOT reapplied (exporter convention: the bind
+//   setup absorbs it). Assets whose mesh node carries a non-identity bind-
+//   time world transform render displaced unless the exporter bakes it into
+//   the ibm (documented constraint; the witnessed assets use identity).
 // - Sparse accessors refuse (GLTF_E_SPARSE).
 // - Primitive modes other than TRIANGLES (0) refuse (GLTF_E_MODE). NOTE the
 //   spec default: an ABSENT mode means POINTS (4), which therefore also
@@ -142,7 +161,13 @@ namespace niubee.runtime
 //  15  GLTF_E_INDEX       node/mesh/material/scene/child index out of range
 //  16  GLTF_E_TRS         non-finite TRS/matrix component
 //  17  GLTF_E_EXTENSION   required or object-level extension usage
-//  18  GLTF_E_SKIN        node.skin / node.weights present (OUT v1)
+//  18  GLTF_E_SKIN        skin reference/structure invalid: node.skin index
+//                         out of range, skin entry malformed (empty joints,
+//                         bad IBMT accessor role/span/count, unreachable or
+//                         OOR joint/skeleton node), skinned primitive missing
+//                         JOINTS_0/WEIGHTS_0, bad joint/weight attribute
+//                         roles, OOR joint index value, non-finite weight.
+//                         ALSO: node.weights present (morph targets OUT).
 //  19  GLTF_E_EXT_URI     .gltf external buffer uri (caller must inline)
 //  20  GLTF_E_DATA_URI    malformed data URI / base64 payload
 //  22  GLTF_E_CYCLE       node cycle / double parent / duplicate root
@@ -161,6 +186,15 @@ namespace niubee.runtime
 //                         PNG PAYLOAD fails to decode is NOT a refusal: it
 //                         reports GLTF_R_TEXTURE_SKIPPED and falls back to
 //                         factors (graceful degradation, oracle-pinned).
+//  29  GLTF_E_ANIMATION   malformed animation structure (the animation
+//                         DOMAIN class; container-type errors stay E_FIELD):
+//                         sampler input/output missing/OOR/wrong role (must
+//                         be FLOAT SCALAR / FLOAT VEC3|VEC4), count mismatch,
+//                         non-monotonic or non-finite times, unknown or
+//                         CUBICSPLINE interpolation (deferred - loud),
+//                         channel sampler/target OOR, bad target path enum,
+//                         "weights" path (morph OUT), output dim vs path
+//                         mismatch, unreachable channel target node.
 
 pub const GLTF_OK: u64 = 0u64
 pub const GLTF_E_TRUNCATED: u64 = 1u64
@@ -189,6 +223,7 @@ pub const GLTF_E_QUAT: u64 = 25u64
 pub const GLTF_E_INDICES: u64 = 26u64
 pub const GLTF_E_CHUNKFULL: u64 = 27u64
 pub const GLTF_E_TEXTURE: u64 = 28u64
+pub const GLTF_E_ANIMATION: u64 = 29u64
 
 /// Report kinds (skip-with-report entries; NOT refusals).
 pub const GLTF_R_ATTR_IGNORED: u64 = 0u64
@@ -199,6 +234,10 @@ pub const GLTF_R_EXT_DECLARED: u64 = 1u64
 /// tables are non-empty (status-quo condition, kept stable across the
 /// texture-pipeline arc).
 pub const GLTF_R_TEXTURE_SKIPPED: u64 = 2u64
+/// Animation skipped (NOT applied). Fires ONLY for degenerate animation
+/// entries (no samplers or no channels - nothing to sample); every stored
+/// animation is fully playable. Kept stable across the skin+animation arc
+/// so the pre-existing report contract stays byte-identical.
 pub const GLTF_R_ANIMATION_SKIPPED: u64 = 3u64
 pub const GLTF_R_EMPTY_MESH: u64 = 4u64
 pub const GLTF_R_NO_NORMAL: u64 = 5u64
@@ -262,6 +301,65 @@ pub struct GltfTex {
     pub mag_filter: i64
 }
 
+/// One parsed skin. joints are OUTPUT-space node indices (indices into
+/// GltfImport.nodes); ibm[j] is joint j's inverse bind matrix (column-major
+/// engine layout; identity when the skin declares no inverseBindMatrices).
+/// skeleton is an OUTPUT-space node index (-1 = absent).
+pub struct GltfSkin {
+    pub joints: Vec<u64>
+    pub ibm: Vec<Mat4>
+    pub skeleton: i64
+}
+
+/// One parsed animation sampler: key times (non-decreasing, validated) +
+/// interleaved output values (times.len() * ncomp, stride ncomp). step=true
+/// => STEP interpolation (hold-left); false => LINEAR. CUBICSPLINE never
+/// reaches this record (refused at parse time - documented deferral).
+pub struct GltfSamp {
+    pub times: Vec<f32>
+    pub vals: Vec<f32>
+    pub ncomp: u64
+    pub step: bool
+}
+
+/// One parsed animation channel. path: 0 translation, 1 rotation, 2 scale.
+/// node is an OUTPUT-space node index; sampler indexes GltfAnim.samplers.
+@derive(Copy) pub struct GltfChan {
+    pub sampler: u64
+    pub node: i64
+    pub path: i64
+}
+
+/// One parsed animation. duration = max input time across samplers (times
+/// are non-decreasing, so the last key of each sampler is its max). Only
+/// FULLY PLAYABLE animations are stored (degenerate entries report-skip at
+/// parse time and never appear here).
+pub struct GltfAnim {
+    pub name: str
+    pub samplers: Vec<GltfSamp>
+    pub channels: Vec<GltfChan>
+    pub duration: f32
+}
+
+/// Per-vertex skinning data aligned 1:1 with a GltfMeshRec's verts.
+@derive(Copy) pub struct GltfSkinVert {
+    /// Joint slots (indices into GltfSkin.joints); unused slots hold 0.
+    pub joints: [u64; 4]
+    /// Raw decoded weights (NOT normalized; the bake kernel normalizes with
+    /// a fixed accumulation order - see gltf_skinned_world_meshes).
+    pub weights: [f32; 4]
+}
+
+/// Animated local TRS of one node at sample time t (gltf_pose_at output,
+/// indexed by OUTPUT-space node). animated=false means no channel targeted
+/// the node (t/q/s are the static pose base from GltfNodeRec).
+@derive(Copy) pub struct GltfPoseNode {
+    pub t: Vec3
+    pub q: Quat
+    pub s: Vec3
+    pub animated: bool
+}
+
 /// One reachable glTF node. parent is an index into THIS import's nodes list
 /// (-1 = root); mesh is an index into GltfImport.meshes (-1 = none). Both
 /// are OUTPUT-space indices (self-consistent: nodes[nodes[i].parent] always
@@ -273,6 +371,15 @@ pub struct GltfNodeRec {
     pub mesh: i64
     pub local: Mat4
     pub world: Mat4
+    /// Static TRS decomposition of `local` - the pose base for animation
+    /// sampling (gltf_pose_at). EXACT for TRS-defined nodes (the same f32
+    /// components that built `local`, so recomposing T*R*S is bit-identical);
+    /// an APPROXIMATE decomposition for matrix-defined nodes (translation
+    /// exact, rotation via basis extraction, scale via column lengths - see
+    /// the deferral note; only matters when such a node is animated/skinned).
+    pub pt: Vec3
+    pub pq: Quat
+    pub ps: Vec3
 }
 
 /// One renderable chunk: a LOCAL-space Mesh (pre-world-transform), its
@@ -283,6 +390,12 @@ pub struct GltfMeshRec {
     pub mesh: Mesh
     pub material: i64
     pub node: i64
+    /// Index into GltfImport.skins of the owning node's skin (-1 = unskinned).
+    pub skin: i64
+    /// Per-vertex skinning data aligned 1:1 with mesh.verts (empty when
+    /// skin < 0): joint slots + RAW decoded weights (normalization is the
+    /// bake kernel's job, not the importer's).
+    pub skin_verts: Vec<GltfSkinVert>
 }
 
 /// The import result. ok=false carries err (GLTF_E_*) with EMPTY payload
@@ -297,6 +410,11 @@ pub struct GltfImport {
     /// Extracted baseColorTexture images (decoded PNG pixels + sampler state),
     /// indexed by GltfMat.base_tex. Empty when no material resolved a texture.
     pub texs: Vec<GltfTex>
+    /// Parsed skins (OUTPUT-space joints), indexed by GltfMeshRec.skin.
+    pub skins: Vec<GltfSkin>
+    /// Parsed animations (samplers + channels), indexed by consumers passing
+    /// an animation index to gltf_pose_at / gltf_skinned_world_meshes.
+    pub anims: Vec<GltfAnim>
 }
 
 // ---------------------------------------------------------------------------
@@ -334,6 +452,11 @@ struct GtPrim {
     pub apos: i64
     pub anrm: i64
     pub auv: i64
+    /// Skin attribute accessor indices (-1 = absent; recognized keys since
+    /// the skin+animation arc - validated only when the owning node is
+    /// skinned, GLTF_E_SKIN class otherwise).
+    pub ajnt: i64
+    pub awgt: i64
     /// Number of unrecognized attribute keys (reported per primitive).
     pub ignored: u64
     /// Index accessor (-1 = implicit sequential).
@@ -351,6 +474,46 @@ struct GtNodeRaw {
     pub mesh: i64
     pub children: Vec<u64>
     pub local: Mat4
+    /// SOURCE-space skin index (-1 = none; range-validated in build).
+    pub skin: i64
+    /// Static TRS components (exact for TRS-defined nodes; approximate
+    /// decomposition for matrix-defined - see GltfNodeRec.pt).
+    pub pt: Vec3
+    pub pq: Quat
+    pub ps: Vec3
+}
+
+/// One parsed skins[] entry (SOURCE-space joint/skeleton indices; the ibm
+/// accessor role is checked at parse, its span + data read in build).
+struct GtSkinRaw {
+    pub joints: Vec<u64>
+    /// inverseBindMatrices accessor index (-1 = absent -> identity binds).
+    pub ibm: i64
+    /// skeleton node index (-1 = absent).
+    pub skeleton: i64
+}
+
+/// One parsed animation sampler REFERENCE (data resolved in build).
+@derive(Copy)
+struct GtSampRef {
+    pub input: i64
+    pub output: i64
+    pub step: bool
+}
+
+/// One parsed animation channel (SOURCE-space target node).
+@derive(Copy)
+struct GtChanRaw {
+    pub sampler: u64
+    pub node: i64
+    pub path: i64
+}
+
+/// One parsed animations[] entry (raw refs; build resolves accessors).
+struct GtAnimRaw {
+    pub name: str
+    pub samplers: Vec<GtSampRef>
+    pub channels: Vec<GtChanRaw>
 }
 
 /// One parsed samplers[] entry (validated raw enums; spec defaults applied
@@ -394,6 +557,8 @@ struct GtParsed {
     pub imgrefs: Vec<GtImgRef>
     /// Per-material baseColorTexture texture index (-1 = none).
     pub mats_tex: Vec<i64>
+    pub skins: Vec<GtSkinRaw>
+    pub anims: Vec<GtAnimRaw>
     pub roots: Vec<u64>
     pub reports: Vec<GltfReport>
 }
@@ -1097,7 +1262,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                 }
                                 if pen is .Some(pentry) {
                                     if gt_obj_ext_refuse(pentry, mut err) { return .None }
-                                    let prim = GtPrim { mode: -1i64, apos: -1i64, anrm: -1i64, auv: -1i64, ignored: 0u64, idx: -1i64, mat: -1i64 }
+                                    let prim = GtPrim { mode: -1i64, apos: -1i64, anrm: -1i64, auv: -1i64, ajnt: -1i64, awgt: -1i64, ignored: 0u64, idx: -1i64, mat: -1i64 }
                                     let md = pentry.get("mode")
                                     if md.is_some() {
                                         if md is .Some(mv) {
@@ -1142,6 +1307,10 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                                         prim.anrm = ax
                                                     } else if key == "TEXCOORD_0" {
                                                         prim.auv = ax
+                                                    } else if key == "JOINTS_0" {
+                                                        prim.ajnt = ax
+                                                    } else if key == "WEIGHTS_0" {
+                                                        prim.awgt = ax
                                                     } else {
                                                         prim.ignored = prim.ignored + 1u64
                                                     }
@@ -1203,8 +1372,20 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                 }
                 if en is .Some(entry) {
                     if gt_obj_ext_refuse(entry, mut err) { return .None }
-                    // Skins/weights: OUT v1 (fail-closed).
-                    if entry.get("skin").is_some() || entry.get("weights").is_some() {
+                    // node.weights (morph targets): OUT - refuse (deferred
+                    // feature; the GLTF_E_SKIN code covers the weights class).
+                    // node.skin: CAPTURED here as a SOURCE-space reference;
+                    // table presence + structure + reachability validate in
+                    // the build phase (GLTF_E_SKIN class - an absent-table or
+                    // OOR reference refuses there, preserving the pre-arc
+                    // rejection contract for malformed skin refs).
+                    if entry.get("weights").is_some() {
+                        err = GLTF_E_SKIN
+                        return .None
+                    }
+                    let skin_ref = gt_i64f(entry, "skin", -1i64, mut err)
+                    if gt_fail(err) { return .None }
+                    if skin_ref < -1i64 {
                         err = GLTF_E_SKIN
                         return .None
                     }
@@ -1243,7 +1424,13 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                         }
                     }
                     // Local matrix: matrix OR TRS (matrix wins when present).
+                    // node_pt/pq/ps carry the STATIC TRS pose base (exact for
+                    // TRS-defined nodes; approximate decomposition for
+                    // matrix-defined - see GltfNodeRec.pt).
                     let local = mat4_identity()
+                    let node_pt = v3(0.0f32, 0.0f32, 0.0f32)
+                    let node_pq = quat_identity()
+                    let node_ps = v3(1.0f32, 1.0f32, 1.0f32)
                     let mtx = entry.get("matrix")
                     if mtx.is_some() {
                         if mtx is .Some(marr) {
@@ -1277,6 +1464,16 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                 k = k + 1u64
                             }
                             local = Mat4 { m: mvals }
+                            // Approximate TRS decomposition for the pose base:
+                            // translation exact; rotation via basis extraction;
+                            // scale via column lengths (matters only when this
+                            // node is animated/skinned - documented deferral).
+                            node_pt = v3(mvals[12], mvals[13], mvals[14])
+                            node_pq = gt_basis_to_quat(local)
+                            node_ps = v3(
+                                v3_len(v3(mvals[0], mvals[1], mvals[2])),
+                                v3_len(v3(mvals[4], mvals[5], mvals[6])),
+                                v3_len(v3(mvals[8], mvals[9], mvals[10])))
                         }
                     } else {
                         let tx = 0.0f64
@@ -1339,10 +1536,101 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                         let r_m = quat_to_mat4(q)
                         let s_m = mat4_scale(v3(sx.to_f32(), sy.to_f32(), sz.to_f32()))
                         local = mat4_mul(mat4_mul(t_m, r_m), s_m)
+                        // EXACT pose-base components: the same f32 values that
+                        // built `local`, so recomposing T*R*S reproduces it
+                        // bit-identically (pinned by the unanimated-pose test).
+                        node_pt = v3(tx.to_f32(), ty.to_f32(), tz.to_f32())
+                        node_pq = q
+                        node_ps = v3(sx.to_f32(), sy.to_f32(), sz.to_f32())
                     }
-                    nodes.push(GtNodeRaw { name: name, mesh: mesh, children: children, local: local })
+                    nodes.push(GtNodeRaw { name: name, mesh: mesh, children: children, local: local, skin: skin_ref, pt: node_pt, pq: node_pq, ps: node_ps })
                 }
                 ni = ni + 1u64
+            }
+        }
+    }
+    // ---- skins (skin+animation arc: parsed + structurally validated;
+    // joint/skeleton ranges checked here against the nodes table, IBMT span
+    // + data read in build - GLTF_E_SKIN class throughout) ----
+    let skins_raw = Vec.new<GtSkinRaw>()
+    let skn = root.get("skins")
+    if skn.is_some() {
+        if skn is .Some(sarr) {
+            if !sarr.is_array() {
+                err = GLTF_E_FIELD
+                return .None
+            }
+            let si = 0u64
+            while si < sarr.len() {
+                if gt_fail(err) { return .None }
+                let en = sarr.at(si)
+                if en.is_none() {
+                    err = GLTF_E_FIELD
+                    return .None
+                }
+                if en is .Some(entry) {
+                    if gt_obj_ext_refuse(entry, mut err) { return .None }
+                    // joints: required, non-empty, each a valid node index.
+                    let jn = gt_arr(entry, "joints", mut err)
+                    if gt_fail(err) { return .None }
+                    let joints = Vec.new<u64>()
+                    if jn.is_some() {
+                        if jn is .Some(jarr) {
+                            if jarr.len() == 0u64 {
+                                err = GLTF_E_SKIN
+                                return .None
+                            }
+                            let ji = 0u64
+                            while ji < jarr.len() {
+                                let jen = jarr.at(ji)
+                                if jen.is_none() {
+                                    err = GLTF_E_FIELD
+                                    return .None
+                                }
+                                if jen is .Some(jvn) {
+                                    let jv = jvn.as_i64()
+                                    if jv.is_none() {
+                                        err = GLTF_E_FIELD
+                                        return .None
+                                    }
+                                    if jv is .Some(x) {
+                                        if x < 0i64 || x.to_u64() >= nodes.len() {
+                                            err = GLTF_E_SKIN
+                                            return .None
+                                        }
+                                        joints.push(x.to_u64())
+                                    }
+                                }
+                                ji = ji + 1u64
+                            }
+                        }
+                    }
+                    // inverseBindMatrices: optional accessor index; role
+                    // validated here (span + data in build).
+                    let ibm = gt_i64f(entry, "inverseBindMatrices", -1i64, mut err)
+                    if gt_fail(err) { return .None }
+                    if ibm >= 0i64 {
+                        if ibm.to_u64() >= accs.len() {
+                            err = GLTF_E_SKIN
+                            return .None
+                        }
+                        let ia = accs[ibm.to_u64()]
+                        if ia.ncomp != 16u64 || ia.ct != 5126u64 || ia.norm {
+                            err = GLTF_E_SKIN
+                            return .None
+                        }
+                    }
+                    // skeleton: optional node index (range-checked here;
+                    // reachability checked in build for referenced skins).
+                    let skeleton = gt_i64f(entry, "skeleton", -1i64, mut err)
+                    if gt_fail(err) { return .None }
+                    if skeleton >= 0i64 && skeleton.to_u64() >= nodes.len() {
+                        err = GLTF_E_SKIN
+                        return .None
+                    }
+                    skins_raw.push(GtSkinRaw { joints: joints, ibm: ibm, skeleton: skeleton })
+                }
+                si = si + 1u64
             }
         }
     }
@@ -1470,7 +1758,17 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
             }
         }
     }
-    // ---- animations (report-only) ----
+    // ---- animations (skin+animation arc: FULLY PARSED). Semantics split:
+    //   DEGENERATE entries (no samplers or no channels - nothing to sample)
+    //     report GLTF_R_ANIMATION_SKIPPED and are NOT stored (the R124
+    //     graceful lane; keeps the pre-arc report contract byte-identical).
+    //   MALFORMED structure refuses GLTF_E_ANIMATION (the animation DOMAIN
+    //     class; container-type errors stay GLTF_E_FIELD like every other
+    //     table). CUBICSPLINE refuses here (loud deferral, mirroring the
+    //     non-PNG texture refusal); "weights" channels refuse (morph OUT).
+    //   Accessor SPAN/count/monotonicity/finiteness checks happen in build
+    //   (where buffers are validated); roles/ranges/enums here.
+    let anims_raw = Vec.new<GtAnimRaw>()
     let an = root.get("animations")
     if an.is_some() {
         if an is .Some(aarr) {
@@ -1480,7 +1778,225 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
             }
             let ai = 0u64
             while ai < aarr.len() {
-                reports.push(GltfReport { kind: GLTF_R_ANIMATION_SKIPPED, index: ai })
+                if gt_fail(err) { return .None }
+                let en = aarr.at(ai)
+                if en.is_none() {
+                    err = GLTF_E_FIELD
+                    return .None
+                }
+                if en is .Some(entry) {
+                    if gt_obj_ext_refuse(entry, mut err) { return .None }
+                    let name = gt_strf(entry, "name", "", mut err)
+                    if gt_fail(err) { return .None }
+                    // Degeneracy detection: samplers/channels absent or empty.
+                    let sn = entry.get("samplers")
+                    let cn = entry.get("channels")
+                    let sn_empty = sn.is_none() || (sn is .Some(snv) && snv.is_array() && snv.len() == 0u64)
+                    let cn_empty = cn.is_none() || (cn is .Some(cnv) && cnv.is_array() && cnv.len() == 0u64)
+                    let degenerate = sn_empty || cn_empty
+                    if degenerate {
+                        reports.push(GltfReport { kind: GLTF_R_ANIMATION_SKIPPED, index: ai })
+                    }
+                    if !degenerate {
+                        let samp_refs = Vec.new<GtSampRef>()
+                        let chan_refs = Vec.new<GtChanRaw>()
+                        if sn.is_some() {
+                            if sn is .Some(snv) {
+                                if !snv.is_array() {
+                                    err = GLTF_E_FIELD
+                                    return .None
+                                }
+                                let si = 0u64
+                                while si < snv.len() {
+                                    if gt_fail(err) { return .None }
+                                    let sen = snv.at(si)
+                                    if sen.is_none() {
+                                        err = GLTF_E_FIELD
+                                        return .None
+                                    }
+                                    if sen is .Some(sentry) {
+                                        if gt_obj_ext_refuse(sentry, mut err) { return .None }
+                                        // input: required FLOAT SCALAR accessor ref.
+                                        let iv = sentry.get("input")
+                                        if iv.is_none() {
+                                            err = GLTF_E_ANIMATION
+                                            return .None
+                                        }
+                                        let input = 0i64
+                                        if iv is .Some(ivn) {
+                                            let ival = ivn.as_i64()
+                                            if ival.is_none() {
+                                                err = GLTF_E_ANIMATION
+                                                return .None
+                                            }
+                                            if ival is .Some(x) { input = x }
+                                        }
+                                        if input < 0i64 || input.to_u64() >= accs.len() {
+                                            err = GLTF_E_ANIMATION
+                                            return .None
+                                        }
+                                        let ia = accs[input.to_u64()]
+                                        if ia.ncomp != 1u64 || ia.ct != 5126u64 {
+                                            err = GLTF_E_ANIMATION
+                                            return .None
+                                        }
+                                        // output: required FLOAT VEC3/VEC4 accessor ref.
+                                        let ov = sentry.get("output")
+                                        if ov.is_none() {
+                                            err = GLTF_E_ANIMATION
+                                            return .None
+                                        }
+                                        let output = 0i64
+                                        if ov is .Some(ovn) {
+                                            let oval = ovn.as_i64()
+                                            if oval.is_none() {
+                                                err = GLTF_E_ANIMATION
+                                                return .None
+                                            }
+                                            if oval is .Some(x) { output = x }
+                                        }
+                                        if output < 0i64 || output.to_u64() >= accs.len() {
+                                            err = GLTF_E_ANIMATION
+                                            return .None
+                                        }
+                                        let oa = accs[output.to_u64()]
+                                        if (oa.ncomp != 3u64 && oa.ncomp != 4u64) || oa.ct != 5126u64 {
+                                            err = GLTF_E_ANIMATION
+                                            return .None
+                                        }
+                                        // interpolation: LINEAR (default) or STEP.
+                                        // CUBICSPLINE and unknown strings refuse
+                                        // (documented deferral / bad enum).
+                                        let mut_step = false
+                                        let ipn = sentry.get("interpolation")
+                                        if ipn.is_some() {
+                                            if ipn is .Some(ipvn) {
+                                                let ips = ipvn.as_str()
+                                                if ips.is_none() {
+                                                    err = GLTF_E_ANIMATION
+                                                    return .None
+                                                }
+                                                if ips is .Some(ipsv) {
+                                                    if ipsv == "LINEAR" {
+                                                        mut_step = false
+                                                    } else if ipsv == "STEP" {
+                                                        mut_step = true
+                                                    } else {
+                                                        err = GLTF_E_ANIMATION
+                                                        return .None
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        samp_refs.push(GtSampRef { input: input, output: output, step: mut_step })
+                                    }
+                                    si = si + 1u64
+                                }
+                            }
+                        }
+                        if cn.is_some() {
+                            if cn is .Some(cnv) {
+                                if !cnv.is_array() {
+                                    err = GLTF_E_FIELD
+                                    return .None
+                                }
+                                let ci = 0u64
+                                while ci < cnv.len() {
+                                    if gt_fail(err) { return .None }
+                                    let cen = cnv.at(ci)
+                                    if cen.is_none() {
+                                        err = GLTF_E_FIELD
+                                        return .None
+                                    }
+                                    if cen is .Some(centry) {
+                                        if gt_obj_ext_refuse(centry, mut err) { return .None }
+                                        // sampler: required, in-range for THIS animation.
+                                        let sv = centry.get("sampler")
+                                        if sv.is_none() {
+                                            err = GLTF_E_ANIMATION
+                                            return .None
+                                        }
+                                        let csamp = 0i64
+                                        if sv is .Some(svn) {
+                                            let sval = svn.as_i64()
+                                            if sval.is_none() {
+                                                err = GLTF_E_ANIMATION
+                                                return .None
+                                            }
+                                            if sval is .Some(x) { csamp = x }
+                                        }
+                                        if csamp < 0i64 || csamp.to_u64() >= samp_refs.len() {
+                                            err = GLTF_E_ANIMATION
+                                            return .None
+                                        }
+                                        // target: required object {node, path}.
+                                        let tv = centry.get("target")
+                                        if tv.is_none() {
+                                            err = GLTF_E_ANIMATION
+                                            return .None
+                                        }
+                                        let tnode = 0i64
+                                        let tpath = 0i64
+                                        if tv is .Some(tvn) {
+                                            if !tvn.is_object() {
+                                                err = GLTF_E_ANIMATION
+                                                return .None
+                                            }
+                                            let nv = tvn.get("node")
+                                            if nv.is_none() {
+                                                err = GLTF_E_ANIMATION
+                                                return .None
+                                            }
+                                            if nv is .Some(nvn) {
+                                                let nval = nvn.as_i64()
+                                                if nval.is_none() {
+                                                    err = GLTF_E_ANIMATION
+                                                    return .None
+                                                }
+                                                if nval is .Some(x) { tnode = x }
+                                            }
+                                            if tnode < 0i64 || tnode.to_u64() >= nodes.len() {
+                                                err = GLTF_E_ANIMATION
+                                                return .None
+                                            }
+                                            let pv = tvn.get("path")
+                                            if pv.is_none() {
+                                                err = GLTF_E_ANIMATION
+                                                return .None
+                                            }
+                                            if pv is .Some(pvn) {
+                                                let ps = pvn.as_str()
+                                                if ps.is_none() {
+                                                    err = GLTF_E_ANIMATION
+                                                    return .None
+                                                }
+                                                if ps is .Some(psv) {
+                                                    if psv == "translation" {
+                                                        tpath = 0i64
+                                                    } else if psv == "rotation" {
+                                                        tpath = 1i64
+                                                    } else if psv == "scale" {
+                                                        tpath = 2i64
+                                                    } else if psv == "weights" {
+                                                        // Morph targets OUT: refuse loud.
+                                                        err = GLTF_E_ANIMATION
+                                                        return .None
+                                                    } else {
+                                                        err = GLTF_E_ANIMATION
+                                                        return .None
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        chan_refs.push(GtChanRaw { sampler: csamp.to_u64(), node: tnode, path: tpath })
+                                    }
+                                    ci = ci + 1u64
+                                }
+                            }
+                        }
+                        anims_raw.push(GtAnimRaw { name: name, samplers: samp_refs, channels: chan_refs })
+                    }
+                }
                 ai = ai + 1u64
             }
         }
@@ -1660,7 +2176,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
             }
         }
     }
-    return .Some(GtParsed { bufs: bufs, bvs: bvs, accs: accs, meshes: meshes, nodes: nodes, mats: mats, samplers: samplers, texrefs: texrefs, imgrefs: imgrefs, mats_tex: mats_tex, roots: roots, reports: reports })
+    return .Some(GtParsed { bufs: bufs, bvs: bvs, accs: accs, meshes: meshes, nodes: nodes, mats: mats, samplers: samplers, texrefs: texrefs, imgrefs: imgrefs, mats_tex: mats_tex, skins: skins_raw, anims: anims_raw, roots: roots, reports: reports })
 }
 
 fn gt_type_ncomp(t: str) -> u64 {
@@ -1668,6 +2184,11 @@ fn gt_type_ncomp(t: str) -> u64 {
     if t == "VEC2" { return 2u64 }
     if t == "VEC3" { return 3u64 }
     if t == "VEC4" { return 4u64 }
+    // MAT4: 16-component sentinel, legal ONLY for the skin's
+    // inverseBindMatrices role (gt_resolve_ibm). Every other accessor role
+    // check demands an exact dimension, so a MAT4 accessor used elsewhere
+    // refuses (E_ATYPE/E_COMPONENT) - fail-closed by construction.
+    if t == "MAT4" { return 16u64 }
     return 0u64
 }
 
@@ -1850,7 +2371,7 @@ fn gt_read_indices(acc: GtAcc, bv: GtBv, buf: [u8], vert_n: u64, mut out: Vec<u6
 /// Split one primitive's triangles into capacity-safe chunks (see module
 /// note): greedy accumulation, boundary vertex duplication, chunk-local index
 /// remap. Appends GltfMeshRec records to `out`.
-fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, idx: Vec<u64>, node_i: i64, mat_i: i64, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
+fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, idx: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
     let vert_n = pos.len()
     let tri_n = idx.len() / 3u64
     let map = Vec.filled<i64>(vert_n, -1i64)
@@ -1868,7 +2389,7 @@ fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, idx: Vec<u64>, n
         let new_n = na + nb + nc
         if cur_v.len() + new_n > MESH_MAX_VERTS || cur_i.len() + 3u64 > MESH_MAX_IDX {
             if cur_v.len() > 0u64 {
-                gt_emit_chunk(pos, nrm, uv, cur_v, cur_i, node_i, mat_i, mut out, mut err)
+                gt_emit_chunk(pos, nrm, uv, cur_v, cur_i, node_i, mat_i, sv, skin_i, mut out, mut err)
                 if gt_fail(err) { return .None }
             }
             cur_v = Vec.new<u64>()
@@ -1896,16 +2417,19 @@ fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, idx: Vec<u64>, n
         t = t + 1u64
     }
     if cur_v.len() > 0u64 {
-        gt_emit_chunk(pos, nrm, uv, cur_v, cur_i, node_i, mat_i, mut out, mut err)
+        gt_emit_chunk(pos, nrm, uv, cur_v, cur_i, node_i, mat_i, sv, skin_i, mut out, mut err)
         if gt_fail(err) { return .None }
     }
     return .Some(())
 }
 
 /// Build one Mesh record from a chunk's vertex list (global ids) + local
-/// index list; appends to `out`.
-fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, cur_v: Vec<u64>, cur_i: Vec<u64>, node_i: i64, mat_i: i64, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
+/// index list; appends to `out`. Skin data (when the record is skinned) is
+/// copied per chunk-local vertex by GLOBAL id (boundary duplication carries
+/// joint/weight data verbatim, exactly like pos/nrm/uv).
+fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, cur_v: Vec<u64>, cur_i: Vec<u64>, node_i: i64, mat_i: i64, sv: Vec<GltfSkinVert>, skin_i: i64, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
     let m = mesh_new()
+    let svs = Vec.new<GltfSkinVert>()
     let vi = 0u64
     while vi < cur_v.len() {
         let g = cur_v[vi]
@@ -1913,6 +2437,9 @@ fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, cur_v: Vec<u64>,
         if !ok {
             err = GLTF_E_CHUNKFULL
             return .None
+        }
+        if skin_i >= 0i64 {
+            svs.push(sv[g])
         }
         vi = vi + 1u64
     }
@@ -1926,7 +2453,7 @@ fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, cur_v: Vec<u64>,
         }
         ii = ii + 1u64
     }
-    out.push(GltfMeshRec { mesh: m, material: mat_i, node: node_i })
+    out.push(GltfMeshRec { mesh: m, material: mat_i, node: node_i, skin: skin_i, skin_verts: svs })
     return .Some(())
 }
 
@@ -2002,6 +2529,50 @@ fn gt_check_acc_span(parsed: GtParsed, acc_i: i64, mut err: u64) -> bool {
     return true
 }
 
+/// Span validation for a SKIN attribute accessor (JOINTS_0/WEIGHTS_0): same
+/// shape as gt_check_acc_span but every violation refuses in the GLTF_E_SKIN
+/// class (the skin domain owns these accessors; roles are pre-checked by the
+/// caller). count != 0, stride rules, full element span inside the bufferView.
+fn gt_check_skin_span(parsed: GtParsed, acc_i: i64, mut err: u64) -> bool {
+    if acc_i < 0i64 {
+        err = GLTF_E_SKIN
+        return false
+    }
+    if acc_i.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_SKIN
+        return false
+    }
+    let acc = parsed.accs[acc_i.to_u64()]
+    if acc.bv < 0i64 || acc.bv.to_u64() >= parsed.bvs.len() {
+        err = GLTF_E_SKIN
+        return false
+    }
+    let bv = parsed.bvs[acc.bv.to_u64()]
+    let cs = gt_comp_size(acc.ct)
+    if cs == 0u64 {
+        err = GLTF_E_SKIN
+        return false
+    }
+    if acc.count == 0u64 {
+        err = GLTF_E_SKIN
+        return false
+    }
+    let elem = cs * acc.ncomp
+    if bv.stride != 0u64 {
+        if bv.stride < elem || bv.stride % cs != 0u64 {
+            err = GLTF_E_SKIN
+            return false
+        }
+    }
+    let stride = if bv.stride == 0u64 { elem } else { bv.stride }
+    let last_end = bv.off + acc.off + (acc.count - 1u64) * stride + elem
+    if last_end > bv.off + bv.len {
+        err = GLTF_E_SKIN
+        return false
+    }
+    return true
+}
+
 /// ROLE validation for an index accessor: SCALAR + unsigned index type +
 /// tightly packed (no byteStride).
 fn gt_check_index_role(parsed: GtParsed, acc_i: i64, mut err: u64) -> bool {
@@ -2040,7 +2611,7 @@ fn gt_pad_zero(mut v: Vec<Vec3>, n: u64) {
 /// Process one primitive: role/span validation, stream reads, chunking.
 /// Appends records to `recs` and reports to `reports` (both mut borrows);
 /// None signals refusal (err set; the whole import aborts fail-closed).
-fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, mut recs: Vec<GltfMeshRec>, mut reports: Vec<GltfReport>, mut err: u64) -> Option<()> {
+fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, skin_i: i64, joint_n: u64, mut recs: Vec<GltfMeshRec>, mut reports: Vec<GltfReport>, mut err: u64) -> Option<()> {
     // Mode: absent means POINTS per spec -> refuses (documented).
     if prim.mode != 0i64 {
         err = GLTF_E_MODE
@@ -2070,6 +2641,33 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, mut
     if prim.mat >= 0i64 && prim.mat.to_u64() >= parsed.mats.len() {
         err = GLTF_E_INDEX
         return .None
+    }
+    // Skinned primitives REQUIRE JOINTS_0 + WEIGHTS_0 (spec); roles:
+    // joints VEC4 of UNSIGNED_BYTE/SHORT non-normalized, weights VEC4 of
+    // BYTE/SHORT/FLOAT (normalized illegal on FLOAT). All GLTF_E_SKIN class.
+    // Unskinned primitives carrying these keys leave them unparsed-unused
+    // (recognized since the skin arc; no validation demanded).
+    if skin_i >= 0i64 {
+        if prim.ajnt < 0i64 || prim.awgt < 0i64 {
+            err = GLTF_E_SKIN
+            return .None
+        }
+        if prim.ajnt.to_u64() >= parsed.accs.len() || prim.awgt.to_u64() >= parsed.accs.len() {
+            err = GLTF_E_SKIN
+            return .None
+        }
+        let aj = parsed.accs[prim.ajnt.to_u64()]
+        if aj.ncomp != 4u64 || (aj.ct != 5121u64 && aj.ct != 5123u64) || aj.norm {
+            err = GLTF_E_SKIN
+            return .None
+        }
+        let aw = parsed.accs[prim.awgt.to_u64()]
+        if aw.ncomp != 4u64 || (aw.ct != 5121u64 && aw.ct != 5122u64 && aw.ct != 5126u64) || (aw.norm && aw.ct == 5126u64) {
+            err = GLTF_E_SKIN
+            return .None
+        }
+        if !gt_check_skin_span(parsed, prim.ajnt, mut err) { return .None }
+        if !gt_check_skin_span(parsed, prim.awgt, mut err) { return .None }
     }
     // Role + span validation.
     if !gt_check_attr_role(parsed, prim.apos, 3u64, true, mut err) { return .None }
@@ -2151,8 +2749,64 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, mut
             return .None
         }
     }
+    // Skin attribute streams (skinned records only): JOINTS_0 as integer
+    // slots (each validated < joint_n - an OOR joint value refuses), WEIGHTS_0
+    // as raw f32 (finite-checked; normalization is the bake kernel's job).
+    // Streams align 1:1 with global vertex ids and ride through chunking by
+    // global id (boundary duplication carries them verbatim).
+    let sverts = Vec.new<GltfSkinVert>()
+    if skin_i >= 0i64 {
+        let aj = parsed.accs[prim.ajnt.to_u64()]
+        let aw = parsed.accs[prim.awgt.to_u64()]
+        if aj.count != vert_n || aw.count != vert_n {
+            err = GLTF_E_SKIN
+            return .None
+        }
+        let bv_j = parsed.bvs[aj.bv.to_u64()]
+        let bv_w = parsed.bvs[aw.bv.to_u64()]
+        let jdata = parsed.bufs[bv_j.buf.to_u64()].data.view_of()
+        let wdata = parsed.bufs[bv_w.buf.to_u64()].data.view_of()
+        let jcs = gt_comp_size(aj.ct)
+        let wcs = gt_comp_size(aw.ct)
+        let jstride = if bv_j.stride == 0u64 { jcs * 4u64 } else { bv_j.stride }
+        let wstride = if bv_w.stride == 0u64 { wcs * 4u64 } else { bv_w.stride }
+        let vi = 0u64
+        while vi < vert_n {
+            let jb = bv_j.off + aj.off + vi * jstride
+            let wb = bv_w.off + aw.off + vi * wstride
+            let j0o = gt_read_index_raw(aj.ct, jdata, jb)
+            let j1o = gt_read_index_raw(aj.ct, jdata, jb + jcs)
+            let j2o = gt_read_index_raw(aj.ct, jdata, jb + 2u64 * jcs)
+            let j3o = gt_read_index_raw(aj.ct, jdata, jb + 3u64 * jcs)
+            if j0o.is_none() || j1o.is_none() || j2o.is_none() || j3o.is_none() {
+                err = GLTF_E_SKIN
+                return .None
+            }
+            let w0o = gt_decode(aw.ct, aw.norm, wdata, wb)
+            let w1o = gt_decode(aw.ct, aw.norm, wdata, wb + wcs)
+            let w2o = gt_decode(aw.ct, aw.norm, wdata, wb + 2u64 * wcs)
+            let w3o = gt_decode(aw.ct, aw.norm, wdata, wb + 3u64 * wcs)
+            if w0o.is_none() || w1o.is_none() || w2o.is_none() || w3o.is_none() {
+                err = GLTF_E_SKIN
+                return .None
+            }
+            if j0o is .Some(j0v) && j1o is .Some(j1v) && j2o is .Some(j2v) && j3o is .Some(j3v)
+                && w0o is .Some(w0v) && w1o is .Some(w1v) && w2o is .Some(w2v) && w3o is .Some(w3v) {
+                if j0v >= joint_n || j1v >= joint_n || j2v >= joint_n || j3v >= joint_n {
+                    err = GLTF_E_SKIN
+                    return .None
+                }
+                if !gt_finite(w0v.to_f64()) || !gt_finite(w1v.to_f64()) || !gt_finite(w2v.to_f64()) || !gt_finite(w3v.to_f64()) {
+                    err = GLTF_E_SKIN
+                    return .None
+                }
+                sverts.push(GltfSkinVert { joints: [j0v, j1v, j2v, j3v], weights: [w0v, w1v, w2v, w3v] })
+            }
+            vi = vi + 1u64
+        }
+    }
     // Chunk + emit records.
-    gt_chunk_prim(pos, nrm, uv, idx, node_i, prim.mat, mut recs, mut err)
+    gt_chunk_prim(pos, nrm, uv, idx, node_i, prim.mat, sverts, skin_i, mut recs, mut err)
     if gt_fail(err) { return .None }
     return .Some(())
 }
@@ -2277,6 +2931,113 @@ fn gt_resolve_textures(parsed: GtParsed, mut mats: Vec<GltfMat>, mut texs: Vec<G
     return .Some(())
 }
 
+/// Span validation for an animation accessor (sampler input/output): same
+/// shape as gt_check_acc_span but every violation refuses in the
+/// GLTF_E_ANIMATION class (roles/ranges were pre-checked at parse time).
+fn gt_check_anim_span(parsed: GtParsed, acc_i: i64, mut err: u64) -> bool {
+    if acc_i < 0i64 || acc_i.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_ANIMATION
+        return false
+    }
+    let acc = parsed.accs[acc_i.to_u64()]
+    if acc.bv < 0i64 || acc.bv.to_u64() >= parsed.bvs.len() {
+        err = GLTF_E_ANIMATION
+        return false
+    }
+    let bv = parsed.bvs[acc.bv.to_u64()]
+    let cs = gt_comp_size(acc.ct)
+    if cs == 0u64 {
+        err = GLTF_E_ANIMATION
+        return false
+    }
+    if acc.count == 0u64 {
+        err = GLTF_E_ANIMATION
+        return false
+    }
+    let elem = cs * acc.ncomp
+    if bv.stride != 0u64 {
+        if bv.stride < elem || bv.stride % cs != 0u64 {
+            err = GLTF_E_ANIMATION
+            return false
+        }
+    }
+    let stride = if bv.stride == 0u64 { elem } else { bv.stride }
+    let last_end = bv.off + acc.off + (acc.count - 1u64) * stride + elem
+    if last_end > bv.off + bv.len {
+        err = GLTF_E_ANIMATION
+        return false
+    }
+    return true
+}
+
+/// Resolve one skin's inverseBindMatrices accessor into `jnt_n` column-major
+/// Mat4s (appended to `out`). Role (MAT4/FLOAT/non-normalized) was checked at
+/// parse time; span + count are validated here - every violation refuses in
+/// the GLTF_E_SKIN class. glTF matrices are column-major and the engine
+/// Mat4 layout matches (element(row r, col c) = m[c*4+r]), so the stored
+/// floats load directly.
+fn gt_resolve_ibm(parsed: GtParsed, acc_i: i64, jnt_n: u64, mut out: Vec<Mat4>, mut err: u64) -> bool {
+    if acc_i < 0i64 || acc_i.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_SKIN
+        return false
+    }
+    let acc = parsed.accs[acc_i.to_u64()]
+    if acc.ncomp != 16u64 || acc.ct != 5126u64 || acc.norm {
+        err = GLTF_E_SKIN
+        return false
+    }
+    if acc.count != jnt_n {
+        err = GLTF_E_SKIN
+        return false
+    }
+    if acc.bv < 0i64 || acc.bv.to_u64() >= parsed.bvs.len() {
+        err = GLTF_E_SKIN
+        return false
+    }
+    let bv = parsed.bvs[acc.bv.to_u64()]
+    if bv.buf < 0i64 || bv.buf.to_u64() >= parsed.bufs.len() {
+        err = GLTF_E_SKIN
+        return false
+    }
+    let buf = parsed.bufs[bv.buf.to_u64()]
+    // Stride rules + span (GLTF_E_SKIN class throughout).
+    let elem = 64u64
+    if bv.stride != 0u64 {
+        if bv.stride < elem || bv.stride % 4u64 != 0u64 {
+            err = GLTF_E_SKIN
+            return false
+        }
+    }
+    let stride = if bv.stride == 0u64 { elem } else { bv.stride }
+    let last_end = bv.off + acc.off + (acc.count - 1u64) * stride + elem
+    if last_end > bv.off + bv.len || last_end > buf.len {
+        err = GLTF_E_SKIN
+        return false
+    }
+    let bdata = buf.data.view_of()
+    let k = 0u64
+    while k < acc.count {
+        let base = bv.off + acc.off + k * stride
+        let mm = [0.0f32; 16]
+        let mvals = mm
+        let ci = 0u64
+        while ci < 16u64 {
+            let fv = gt_f32le(bdata, base + ci * 4u64)
+            if fv.is_none() {
+                err = GLTF_E_SKIN
+                return false
+            }
+            if fv is .Some(x) {
+                mvals[ci] = x
+            }
+            ci = ci + 1u64
+        }
+        out.push(Mat4 { m: mvals })
+        k = k + 1u64
+    }
+    return true
+}
+
 fn gt_build(parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
     if !gt_validate_bvs(parsed, mut err) { return .None }
     // Texture resolution (needs validated buffers): each material's
@@ -2353,6 +3114,157 @@ fn gt_build(parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
         out_idx[order[oi0]] = oi0
         oi0 = oi0 + 1u64
     }
+    // ---- skins (skin+animation arc): resolve every table entry into
+    // OUTPUT space. ALL skins demand reachable joints/skeleton nodes (a pose
+    // exists only for visited nodes; an unreachable joint cannot be posed -
+    // GLTF_E_SKIN class; fail-closed for orphan skins too, since their
+    // output-space joint list would otherwise be unrepresentable). IBMT:
+    // identity default when absent; role checked at parse, span/count/data
+    // here. ----
+    let skins_out = Vec.new<GltfSkin>()
+    let ski = 0u64
+    while ski < parsed.skins.len() {
+        let skr = parsed.skins[ski]
+        if skr.joints.len() == 0u64 {
+            err = GLTF_E_SKIN
+            return .None
+        }
+        let ji = 0u64
+        while ji < skr.joints.len() {
+            if !visited[skr.joints[ji]] {
+                err = GLTF_E_SKIN
+                return .None
+            }
+            ji = ji + 1u64
+        }
+        if skr.skeleton >= 0i64 && !visited[skr.skeleton.to_u64()] {
+            err = GLTF_E_SKIN
+            return .None
+        }
+        let ibm_mats = Vec.new<Mat4>()
+        if skr.ibm < 0i64 {
+            let idm = mat4_identity()
+            let jj = 0u64
+            while jj < skr.joints.len() {
+                ibm_mats.push(idm)
+                jj = jj + 1u64
+            }
+        } else {
+            if !gt_resolve_ibm(parsed, skr.ibm, skr.joints.len(), mut ibm_mats, mut err) { return .None }
+        }
+        let joints_out = Vec.new<u64>()
+        let jo = 0u64
+        while jo < skr.joints.len() {
+            joints_out.push(out_idx[skr.joints[jo]])
+            jo = jo + 1u64
+        }
+        let skel_out = -1i64
+        if skr.skeleton >= 0i64 {
+            skel_out = out_idx[skr.skeleton.to_u64()].to_i64()
+        }
+        skins_out.push(GltfSkin { joints: joints_out, ibm: ibm_mats, skeleton: skel_out })
+        ski = ski + 1u64
+    }
+    // ---- animations (skin+animation arc): read sampler data (stride-aware
+    // FLOAT streams), validate spans/counts/monotonicity/finiteness
+    // (GLTF_E_ANIMATION class), remap channel targets to OUTPUT space with
+    // output-dim vs path compatibility, compute duration (max last key). ----
+    let anims_out = Vec.new<GltfAnim>()
+    let ani = 0u64
+    while ani < parsed.anims.len() {
+        let ar = parsed.anims[ani]
+        let samp_out = Vec.new<GltfSamp>()
+        let spi = 0u64
+        while spi < ar.samplers.len() {
+            let spr = ar.samplers[spi]
+            if !gt_check_anim_span(parsed, spr.input, mut err) { return .None }
+            if !gt_check_anim_span(parsed, spr.output, mut err) { return .None }
+            let ai_acc = parsed.accs[spr.input.to_u64()]
+            let ao_acc = parsed.accs[spr.output.to_u64()]
+            if ai_acc.count != ao_acc.count {
+                err = GLTF_E_ANIMATION
+                return .None
+            }
+            let bv_i = parsed.bvs[ai_acc.bv.to_u64()]
+            let tdata = parsed.bufs[bv_i.buf.to_u64()].data.view_of()
+            let tstride = if bv_i.stride == 0u64 { 4u64 } else { bv_i.stride }
+            let times = Vec.new<f32>()
+            let ti = 0u64
+            while ti < ai_acc.count {
+                let tv = gt_f32le(tdata, bv_i.off + ai_acc.off + ti * tstride)
+                if tv.is_none() {
+                    err = GLTF_E_ANIMATION
+                    return .None
+                }
+                if tv is .Some(x) {
+                    if !gt_finite(x.to_f64()) {
+                        err = GLTF_E_ANIMATION
+                        return .None
+                    }
+                    if ti > 0u64 && x < times[ti - 1u64] {
+                        err = GLTF_E_ANIMATION
+                        return .None
+                    }
+                    times.push(x)
+                }
+                ti = ti + 1u64
+            }
+            let bv_o = parsed.bvs[ao_acc.bv.to_u64()]
+            let odata = parsed.bufs[bv_o.buf.to_u64()].data.view_of()
+            let ostride = if bv_o.stride == 0u64 { 4u64 * ao_acc.ncomp } else { bv_o.stride }
+            let vals = Vec.new<f32>()
+            let vo = 0u64
+            while vo < ao_acc.count {
+                let base = bv_o.off + ao_acc.off + vo * ostride
+                let ci = 0u64
+                while ci < ao_acc.ncomp {
+                    let cv = gt_f32le(odata, base + ci * 4u64)
+                    if cv.is_none() {
+                        err = GLTF_E_ANIMATION
+                        return .None
+                    }
+                    if cv is .Some(x) {
+                        if !gt_finite(x.to_f64()) {
+                            err = GLTF_E_ANIMATION
+                            return .None
+                        }
+                        vals.push(x)
+                    }
+                    ci = ci + 1u64
+                }
+                vo = vo + 1u64
+            }
+            samp_out.push(GltfSamp { times: times, vals: vals, ncomp: ao_acc.ncomp, step: spr.step })
+            spi = spi + 1u64
+        }
+        let chan_out = Vec.new<GltfChan>()
+        let chi = 0u64
+        while chi < ar.channels.len() {
+            let chr = ar.channels[chi]
+            if chr.node < 0i64 || !visited[chr.node.to_u64()] {
+                // Unreachable target: no output-space pose exists for it.
+                err = GLTF_E_ANIMATION
+                return .None
+            }
+            let want = if chr.path == 1i64 { 4u64 } else { 3u64 }
+            if samp_out[chr.sampler].ncomp != want {
+                err = GLTF_E_ANIMATION
+                return .None
+            }
+            chan_out.push(GltfChan { sampler: chr.sampler, node: out_idx[chr.node.to_u64()].to_i64(), path: chr.path })
+            chi = chi + 1u64
+        }
+        let dur = 0.0f32
+        let di = 0u64
+        while di < samp_out.len() {
+            let tn = samp_out[di].times.len()
+            let last = samp_out[di].times[tn - 1u64]
+            if last > dur { dur = last }
+            di = di + 1u64
+        }
+        anims_out.push(GltfAnim { name: ar.name.clone(), samplers: samp_out, channels: chan_out, duration: dur })
+        ani = ani + 1u64
+    }
     let nodes_out = Vec.new<GltfNodeRec>()
     let recs = Vec.new<GltfMeshRec>()
     let oi = 0u64
@@ -2360,7 +3272,19 @@ fn gt_build(parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
         let n = order[oi]
         let nr = parsed.nodes[n]
         let pout = if parent_of[n] < 0i64 { -1i64 } else { out_idx[parent_of[n].to_u64()].to_i64() }
-        nodes_out.push(GltfNodeRec { name: nr.name.clone(), parent: pout, mesh: nr.mesh, local: nr.local, world: world_of[n] })
+        nodes_out.push(GltfNodeRec { name: nr.name.clone(), parent: pout, mesh: nr.mesh, local: nr.local, world: world_of[n], pt: nr.pt, pq: nr.pq, ps: nr.ps })
+        // Skin reference resolution (SOURCE -> table index; the table itself
+        // was fully validated above - an OOR reference refuses here).
+        let skin_out = -1i64
+        let joint_n = 0u64
+        if nr.skin >= 0i64 {
+            if nr.skin.to_u64() >= skins_out.len() {
+                err = GLTF_E_SKIN
+                return .None
+            }
+            skin_out = nr.skin
+            joint_n = skins_out[nr.skin.to_u64()].joints.len()
+        }
         if nr.mesh >= 0i64 {
             if nr.mesh.to_u64() >= parsed.meshes.len() {
                 err = GLTF_E_INDEX
@@ -2371,14 +3295,14 @@ fn gt_build(parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
             let pi = 0u64
             while pi < pn {
                 let prim = parsed.meshes[mi].prims[pi]
-                let handled = gt_process_prim(prim, pi, parsed, out_idx[n].to_i64(), mut recs, mut reports, mut err)
+                let handled = gt_process_prim(prim, pi, parsed, out_idx[n].to_i64(), skin_out, joint_n, mut recs, mut reports, mut err)
                 if handled.is_none() { return .None }
                 pi = pi + 1u64
             }
         }
         oi = oi + 1u64
     }
-    return .Some(GltfImport { ok: true, err: GLTF_OK, nodes: nodes_out, meshes: recs, mats: mats_out, reports: reports, texs: texs })
+    return .Some(GltfImport { ok: true, err: GLTF_OK, nodes: nodes_out, meshes: recs, mats: mats_out, reports: reports, texs: texs, skins: skins_out, anims: anims_out })
 }
 
 
@@ -2392,7 +3316,7 @@ pub fn gltf_import_forced(bytes: [u8], force: i64) -> GltfImport {
     let err = GLTF_OK
     let cont = gt_container(bytes, force, mut err)
     if cont.is_none() {
-        return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>() }
+        return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
     }
     if cont is .Some(c) {
         let json_v = c.0
@@ -2400,17 +3324,17 @@ pub fn gltf_import_forced(bytes: [u8], force: i64) -> GltfImport {
         let have_bin = c.2
         let parsed = gt_parse_doc(json_v.view_of(), bin_v.view_of(), have_bin, mut err)
         if parsed.is_none() {
-            return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>() }
+            return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
         }
         if parsed is .Some(p) {
             let built = gt_build(p, mut err)
             if built.is_none() {
-                return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>() }
+                return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
             }
             if built is .Some(b) { return b }
         }
     }
-    return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>() }
+    return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
 }
 
 /// Import with automatic format sniffing ('glTF' magic => GLB, else .gltf).
@@ -2439,6 +3363,291 @@ pub fn gltf_world_meshes(imp: GltfImport) -> Vec<Mesh> {
         i = i + 1u64
     }
     return out
+}
+
+// ---------------------------------------------------------------------------
+// Animation sampling + CPU skinning (skin+animation arc).
+// ---------------------------------------------------------------------------
+//
+// SAMPLING SEMANTICS (glTF 2.0 spec, pinned by oracle tests):
+// - LINEAR: bracket the sample time between keys; component-wise lerp with
+//   the PINNED formula a + (b - a) * u (the oracle mirrors it element-wise;
+//   exact key values at u == 0 via fast path).
+// - STEP: hold-left - the value of the key at the largest time <= t (the
+//   bracket's i0; clamped ends hold the first/last key).
+// - Ends CLAMP (the format has no loop concept): t before the first key
+//   holds key 0, t at/after the last key holds the last key. Looping is a
+//   PLAYER policy: gltf_time_loop wraps t into [0, duration) first.
+// - Rotation channels interpolate with quat_slerp (the existing quaternion
+//   module: shortest arc via sign flip, near-parallel linear fallback) and
+//   renormalize; keys normalize on read.
+// - Duplicate key times never divide by zero: the bracket invariant keeps
+//   times[i0] <= t < times[i1] STRICT for interior brackets (duplicates
+//   collapse into hold-left/clamp behavior).
+//
+// SKINNING MATH (canonical LBS, world-space output):
+//   bone_j      = G_j * B_j^-1     (animated joint world x inverse bind)
+//   blended     = sum_j w_j * bone_j   (weights normalized, fixed slot order
+//                                       0..3, zero slots skipped; sum <= 0
+//                                       falls back to identity = bind pose)
+//   p'          = blended * p           (positions: affine part)
+//   n'          = normalize(blended_upper3x3 * n)  (normals: linear part,
+//                                       renormalized - mesh_transform
+//                                       convention; exact for rotations)
+// Single-joint weights (1,0,0,0) come out BIT-EXACT (normalization divides
+// by 1.0 exactly; zero slots skip; 0.0 + 1.0*x == x). Bind-pose identity is
+// EXACT for dyadic weights/normals (pinned). The mesh-owning node's
+// transform is NOT reapplied to skinned records (module-banner convention
+// note). Determinism: fixed loop orders, no RNG/clock/hash - same input +
+// same t -> identical vertex bytes.
+// ---------------------------------------------------------------------------
+
+/// Binary-search bracket for one sample time in a non-decreasing key stream.
+/// Returns (i0, i1, u): i0 = largest index with times[i0] <= t (clamped to
+/// the first key), i1 = the following key (== i0 at the clamped ends), u =
+/// linear weight in [0,1). Interior brackets satisfy times[i0] <= t <
+/// times[i1] STRICTLY, so times[i1] - times[i0] > 0 always (the u guard is
+/// a defensive floor, not a live path).
+fn gt_bracket(times: [f32], t: f32) -> (u64, u64, f32) {
+    let n = times.len()
+    if n == 0u64 { return (0u64, 0u64, 0.0f32) }
+    if t <= times[0] { return (0u64, 0u64, 0.0f32) }
+    if t >= times[n - 1u64] { return (n - 1u64, n - 1u64, 0.0f32) }
+    let lo = 0u64
+    let hi = n - 1u64
+    while lo + 1u64 < hi {
+        let mid = (lo + hi) / 2u64
+        if times[mid] <= t {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let denom = times[hi] - times[lo]
+    let u = if denom > 0.0f32 { (t - times[lo]) / denom } else { 0.0f32 }
+    return (lo, hi, u)
+}
+
+/// Loop-wrap a sample time into [0, duration) for repeating playback. The
+/// glTF format itself has NO loop concept (sampling clamps at the ends);
+/// looping is a player policy and this is the documented wrap helper.
+/// Rounding edges land within one ulp of the range and are absorbed by the
+/// sampler's end-clamping. duration <= 0 (degenerate: all keys at/below
+/// zero) maps every time to 0.
+pub fn gltf_time_loop(t: f32, duration: f32) -> f32 {
+    if duration <= 0.0f32 { return 0.0f32 }
+    let k = std.f32.floor(t / duration)
+    let wrapped = t - duration * k
+    if wrapped < 0.0f32 { return wrapped + duration }
+    if wrapped >= duration { return wrapped - duration }
+    return wrapped
+}
+
+/// Sample one LINEAR or STEP channel stream as a 3-component value at time
+/// t (clamped ends; STEP holds left). ncomp != 3 or an empty stream yields
+/// the zero vector (fail-safe; the role checks guarantee ncomp == 3 for
+/// translation/scale channels). LINEAR formula pinned: a + (b - a) * u.
+pub fn gltf_samp_sample_vec3(s: GltfSamp, t: f32) -> Vec3 {
+    if s.ncomp != 3u64 || s.times.len() == 0u64 { return v3(0.0f32, 0.0f32, 0.0f32) }
+    let br = gt_bracket(s.times.view_of(), t)
+    let i0 = br.0
+    let o0 = i0 * 3u64
+    if s.step || br.2 == 0.0f32 {
+        return v3(s.vals[o0], s.vals[o0 + 1u64], s.vals[o0 + 2u64])
+    }
+    let i1 = br.1
+    let o1 = i1 * 3u64
+    let u = br.2
+    return v3(
+        s.vals[o0] + (s.vals[o1] - s.vals[o0]) * u,
+        s.vals[o0 + 1u64] + (s.vals[o1 + 1u64] - s.vals[o0 + 1u64]) * u,
+        s.vals[o0 + 2u64] + (s.vals[o1 + 2u64] - s.vals[o0 + 2u64]) * u)
+}
+
+/// Sample one LINEAR or STEP channel stream as a rotation at time t. Keys
+/// normalize on read; LINEAR interpolates with quat_slerp (shortest arc,
+/// near-parallel linear fallback) and renormalizes the result; STEP holds
+/// left. ncomp != 4 or an empty stream yields identity (fail-safe).
+pub fn gltf_samp_sample_quat(s: GltfSamp, t: f32) -> Quat {
+    if s.ncomp != 4u64 || s.times.len() == 0u64 { return quat_identity() }
+    let br = gt_bracket(s.times.view_of(), t)
+    let i0 = br.0
+    let o0 = i0 * 4u64
+    let qa = quat_normalize(Quat { x: s.vals[o0], y: s.vals[o0 + 1u64], z: s.vals[o0 + 2u64], w: s.vals[o0 + 3u64] })
+    if s.step || br.2 == 0.0f32 {
+        return qa
+    }
+    let i1 = br.1
+    let o1 = i1 * 4u64
+    let qb = quat_normalize(Quat { x: s.vals[o1], y: s.vals[o1 + 1u64], z: s.vals[o1 + 2u64], w: s.vals[o1 + 3u64] })
+    return quat_normalize(quat_slerp(qa, qb, br.2))
+}
+
+/// Animated LOCAL TRS of every node at sample time t (OUTPUT-space indexed).
+/// anim_i == -1 samples the STATIC pose (no animation overlay - the result
+/// reproduces the unanimated world transforms bit-identically through the
+/// bake path); an OOR anim_i returns None. Channels apply in order (a later
+/// channel on the same node+path overwrites an earlier one - documented).
+pub fn gltf_pose_at(imp: GltfImport, anim_i: i64, t: f32) -> Option<Vec<GltfPoseNode>> {
+    if anim_i < -1i64 { return .None }
+    if anim_i >= 0i64 && anim_i.to_u64() >= imp.anims.len() { return .None }
+    let out = Vec.new<GltfPoseNode>()
+    let n = 0u64
+    while n < imp.nodes.len() {
+        let nd = imp.nodes[n]
+        let pt = nd.pt
+        let pq = nd.pq
+        let ps = nd.ps
+        let animated = false
+        if anim_i >= 0i64 {
+            // anim_i >= 0 guaranteed by the entry guards above.
+            let ai_u = anim_i.to_u64()
+            let c = 0u64
+            while c < imp.anims[ai_u].channels.len() {
+                let ch = imp.anims[ai_u].channels[c]
+                if ch.node == n.to_i64() {
+                    animated = true
+                    if ch.path == 0i64 {
+                        pt = gltf_samp_sample_vec3(imp.anims[ai_u].samplers[ch.sampler], t)
+                    } else if ch.path == 1i64 {
+                        pq = gltf_samp_sample_quat(imp.anims[ai_u].samplers[ch.sampler], t)
+                    } else {
+                        ps = gltf_samp_sample_vec3(imp.anims[ai_u].samplers[ch.sampler], t)
+                    }
+                }
+                c = c + 1u64
+            }
+        }
+        out.push(GltfPoseNode { t: pt, q: pq, s: ps, animated: animated })
+        n = n + 1u64
+    }
+    return .Some(out)
+}
+
+/// acc += w * b, element-wise (fixed 0..15 order).
+fn gt_mat4_axpy(mut acc: Mat4, w: f32, b: Mat4) -> Mat4 {
+    let k = 0u64
+    while k < 16u64 {
+        acc.m[k] = acc.m[k] + w * b.m[k]
+        k = k + 1u64
+    }
+    return acc
+}
+
+/// Blend up to four bone matrices by NORMALIZED weights: fixed slot order
+/// 0..3, zero-weight slots skipped (single-joint weights come out bit-exact:
+/// w/w == 1.0 exactly, 0.0 + 1.0*x == x). The caller guarantees sum > 0;
+/// the sum formula is repeated here so the oracle mirrors ONE expression.
+fn gt_blend_weights(w0: f32, w1: f32, w2: f32, w3: f32, bones: Vec<Mat4>, bone_base: u64, joints: [u64; 4]) -> Mat4 {
+    let sum = (w0 + w1) + w2 + w3
+    let n0 = w0 / sum
+    let n1 = w1 / sum
+    let n2 = w2 / sum
+    let n3 = w3 / sum
+    let z = [0.0f32; 16]
+    let acc = Mat4 { m: z }
+    if n0 != 0.0f32 { acc = gt_mat4_axpy(mut acc, n0, bones[bone_base + joints[0]]) }
+    if n1 != 0.0f32 { acc = gt_mat4_axpy(mut acc, n1, bones[bone_base + joints[1]]) }
+    if n2 != 0.0f32 { acc = gt_mat4_axpy(mut acc, n2, bones[bone_base + joints[2]]) }
+    if n3 != 0.0f32 { acc = gt_mat4_axpy(mut acc, n3, bones[bone_base + joints[3]]) }
+    return acc
+}
+
+/// Bake one skinned record into a world-space Mesh (see the section banner
+/// for the math). Capacity: source records are chunk-capacity-bound (<= 256
+/// verts/idx) and the bake emits exactly the same counts, so the mesh_add
+/// refusals are unreachable by invariant (unchecked by design - there is no
+/// error channel in a Mesh-returning pure function).
+fn gt_bake_skinned(rec: GltfMeshRec, bones: Vec<Mat4>, bone_base: u64) -> Mesh {
+    let m = mesh_new()
+    let vi = 0u64
+    while vi < rec.mesh.vert_n {
+        let vt = rec.mesh.verts[vi]
+        let sv = rec.skin_verts[vi]
+        let w0 = sv.weights[0]
+        let w1 = sv.weights[1]
+        let w2 = sv.weights[2]
+        let w3 = sv.weights[3]
+        // Fixed accumulation order for determinism: ((w0 + w1) + w2) + w3.
+        let sum = (w0 + w1) + w2 + w3
+        // sum <= 0 (zero/negative-sum weights): identity fallback = bind
+        // pose (a zero blend would collapse the vertex to the origin).
+        let blend = if sum > 0.0f32 { gt_blend_weights(w0, w1, w2, w3, bones, bone_base, sv.joints) } else { mat4_identity() }
+        let np = mat4_xform_affine(blend, vt.pos)
+        let nn = v3_norm(v3(
+            blend.m[0] * vt.normal.x + blend.m[4] * vt.normal.y + blend.m[8] * vt.normal.z,
+            blend.m[1] * vt.normal.x + blend.m[5] * vt.normal.y + blend.m[9] * vt.normal.z,
+            blend.m[2] * vt.normal.x + blend.m[6] * vt.normal.y + blend.m[10] * vt.normal.z))
+        mesh_add_vert(mut m, np, nn, vt.u, vt.v)
+        vi = vi + 1u64
+    }
+    let ii = 0u64
+    while ii < rec.mesh.idx_n {
+        mesh_add_idx(mut m, rec.mesh.idx[ii])
+        ii = ii + 1u64
+    }
+    return m
+}
+
+/// Render-ready extraction WITH animation + skinning (the play/step entry
+/// point): each record becomes a WORLD-space Mesh. Skinned records bake CPU
+/// linear-blend skinning at time t (section banner above for the math);
+/// unskinned records take the node's ANIMATED world transform. anim_i == -1
+/// samples the static pose, in which case this is BIT-IDENTICAL to
+/// gltf_world_meshes (pinned by the unanimated-pose test). An OOR anim_i
+/// returns None. Draw with vp = proj*view (no model matrix); material
+/// indices stay in imp.meshes[i].material.
+pub fn gltf_skinned_world_meshes(imp: GltfImport, anim_i: i64, t: f32) -> Option<Vec<Mesh>> {
+    let poses = gltf_pose_at(imp, anim_i, t)
+    if poses.is_none() { return .None }
+    if poses is .Some(pv) {
+        // Animated world transforms (BFS order: parents precede children;
+        // unanimated nodes reuse their static local verbatim, so the
+        // anim_i == -1 path reproduces gltf_world_meshes bit-exactly).
+        let wp = Vec.new<Mat4>()
+        let n = 0u64
+        while n < pv.len() {
+            let nd = imp.nodes[n]
+            let pn = pv[n]
+            let lm = if pn.animated {
+                mat4_mul(mat4_mul(mat4_translate(pn.t), quat_to_mat4(pn.q)), mat4_scale(pn.s))
+            } else {
+                nd.local
+            }
+            let w = if nd.parent < 0i64 { lm } else { mat4_mul(wp[nd.parent.to_u64()], lm) }
+            wp.push(w)
+            n = n + 1u64
+        }
+        // Bone matrices per skin (flat: skin-major, joint-slot minor) with
+        // per-skin base offsets for the bake.
+        let bone_base = Vec.new<u64>()
+        let bones = Vec.new<Mat4>()
+        let sk = 0u64
+        while sk < imp.skins.len() {
+            let skin = imp.skins[sk]
+            bone_base.push(bones.len())
+            let j = 0u64
+            while j < skin.joints.len() {
+                let gw = wp[skin.joints[j]]
+                bones.push(mat4_mul(gw, skin.ibm[j]))
+                j = j + 1u64
+            }
+            sk = sk + 1u64
+        }
+        let out = Vec.new<Mesh>()
+        let r = 0u64
+        while r < imp.meshes.len() {
+            let rec = imp.meshes[r]
+            if rec.skin < 0i64 {
+                out.push(mesh_transform(rec.mesh, wp[rec.node.to_u64()]))
+            } else {
+                out.push(gt_bake_skinned(rec, bones, bone_base[rec.skin.to_u64()]))
+            }
+            r = r + 1u64
+        }
+        return .Some(out)
+    }
+    return .None
 }
 
 /// Map a glTF material factor record onto the engine MaterialDef (linear

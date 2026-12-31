@@ -24,6 +24,17 @@ namespace niubee.runtime
 //                    Shape dispatch: sphere contact/solver paths are FROZEN
 //                    (byte-identical guarantee); box kinds get their own
 //                    manifold + accumulated-impulse solver (stage blocks below).
+//                    The CAPSULE shape (B8) stores the segment as +/-half_extents
+//                    in the body-local frame (the segment passes through the
+//                    body center; the axis MUST be axis-aligned in the local
+//                    frame - exactly one non-zero half-extent component,
+//                    fail-closed at add time - so the diagonal-local inverse
+//                    inertia stays EXACT; callers orient arbitrarily via the
+//                    quaternion) plus `radius` for the cap radius. Inertia =
+//                    cylinder + spherical-cap-pair mass split (closed forms,
+//                    see rigid_add_capsule; sphere/cylinder limits verified).
+//                    Capsule contact kinds 7/8/9/10 continue the numbering and
+//                    route through the box-style multi-point solver lanes.
 //   static geometry: AABB3 boxes (reused from collide3d.blood) + one optional
 //                    horizontal ground plane (has_ground/ground_y).
 //   JOINTS (B7)  : DISTANCE (bilateral rod: holds anchor separation at rest
@@ -34,7 +45,16 @@ namespace niubee.runtime
 //                    CCD gate, frozen-anchor sleep semantics (the B7 stage
 //                    block records every pinned decision). Springs/limits/
 //                    motors/fixed/prismatic = follow-up candidates.
-//   NOT in v1    : capsules, convex hulls, kinematic bodies. Continuous
+//                    Joint rows are shape-agnostic (they read body state
+//                    generically): capsules attach to joints with no extra
+//                    machinery (pinned by the capsule-joint witness).
+//   REMOVAL (B9) : rigid_remove_body (by stable id) + rigid_remove_static (by
+//                    index). Compaction semantics (indices shift), fail-closed
+//                    joint-refusal when a joint references the removed body,
+//                    explicit warm-cache purge/remap, no wake propagation
+//                    (sleepers stay sticky - the B9 stage block records every
+//                    pinned decision and its consequences).
+//   NOT in v1    : convex hulls, kinematic bodies. Continuous
 //                    collision detection LANDED in B6 as adaptive substepping
 //                    (the B6 stage block records the measured pre-fix
 //                    tunneling evidence, the rejected speculative-contact /
@@ -115,16 +135,27 @@ namespace niubee.runtime
 //      Baumgarte bias algebra mirroring the contact projection, per-substep
 //      CCD lifecycle, frozen-anchor sleep semantics, cache non-interference;
 //      see the B7 stage block)
-//   Stretch (capsules/removal): DEFERRED - see the campaign gap list and
-//   the final report's re-ranking rationale.
+//   B8 capsule shape                                   - LANDED (this arc:
+//      axis-aligned-segment capsules, closed-form cylinder+cap-pair inertia,
+//      kinds 7/8/9/10 on the multi-point solver lanes, CCD/cache/joint
+//      integration; capsule-capsule lands single-point - the multi-point
+//      variant defers with feature-attached manifolds; see the B8 block)
+//   B9 body/static removal API                          - LANDED (this arc:
+//      compaction + fail-closed joint refusal + cache purge/remap + no-wake
+//      sleep semantics; see the B9 block)
 //
 // KNOWN V1 LIMITATIONS (follow-up candidates, documented not hidden):
-//   - No capsules, convex hulls, kinematic bodies. Joints LANDED in B7
+//   - No convex hulls, kinematic bodies. Joints LANDED in B7
 //     (distance + hinge); their limits: no spring/stretch compliance lane,
 //     no joint limits/motors, no fixed/prismatic/ball types, no cross-step
 //     joint warm-start carry, world-fixed hinge axes only, and the frozen-
 //     anchor sleep semantics absorb joint forces that should drag sleeping
 //     bodies (island-aware joint wake is the follow-up).
+//   - Capsules (B8): axis-aligned local segments only (off-axis segments need
+//     a full 3x3 inertia lane - follow-up); capsule-capsule is single-point
+//     (side-side rests are not tip-stable - multi-point capsule manifolds
+//     defer with feature-attached manifolds); capsule-vs-OBB (rotated static
+//     boxes) is not a pairing (statics stay AABBs).
 //   - CCD (B6) closes tunneling for every positive-thickness obstacle up to
 //     the cap-implied practical ceiling (~RIGID_MAX_SUBSTEPS * budget / dt per
 //     scene; measured ceilings pinned in the B6 tests); zero-thickness statics
@@ -142,9 +173,13 @@ namespace niubee.runtime
 //     feature-attached manifolds or a block solver first (re-ranked follow-up).
 //   - Sleep wake propagation is contact-local (no island solver): a struck
 //     stack wakes gradually, one real-motion hop per step.
-//   - No body/static REMOVAL API yet (contacts rebuild every step, so removal
-//     itself invalidates nothing, but the sleep/frozen-obstacle semantics
-//     need a decision).
+//   - Removal (B9) does NOT wake former contact-neighbors: a body that was
+//     asleep against the removed body stays asleep (sticky-sleep semantics;
+//     a floating sleeper is the documented consequence - island-aware wake
+//     is the follow-up that closes this class). Removal is index-compacting:
+//     callers holding raw indices across a removal must re-resolve ids (the
+//     prop-table defect class - joints and cache records are remapped/purged
+//     internally, pinned by the B9 witnesses).
 //   - Resting penetration settles at slop + compliance (measured: +0.0011
 //     isolated, ~+0.0085 along a 5-chain at POS_ITERS=16) - pairwise position
 //     projection is load-unaware by design in v1.
@@ -169,6 +204,17 @@ pub const RB_SHAPE_SPHERE: u64 = 0u64
 /// the local-frame half-extents; `radius` stays zero). Box contact kinds get
 /// their own manifold + accumulated-impulse solver (stage blocks below).
 pub const RB_SHAPE_BOX: u64 = 1u64
+
+/// Dynamic shape discriminator: capsule (B8). The segment runs from
+/// pos - R*half_extents to pos + R*half_extents in the BODY-LOCAL frame (the
+/// segment passes through the body center), and `radius` carries the cap
+/// radius. The segment axis MUST be axis-aligned in the local frame (exactly
+/// one non-zero half-extent component, enforced fail-closed at add time):
+/// the diagonal-local inverse-inertia storage is exact ONLY when the body
+/// frame aligns with a principal axis, and an axis-aligned segment guarantees
+/// that (the quaternion then aims the capsule arbitrarily in the world).
+/// Off-axis segments would need a full 3x3 tensor lane - follow-up candidate.
+pub const RB_SHAPE_CAPSULE: u64 = 2u64
 
 /// One rigid body: SPHERE or BOX shape, full 6-DoF state, material response.
 /// Bodies must come from rigid_add_sphere / rigid_add_box - the derived
@@ -367,6 +413,70 @@ pub fn rigid_add_box(mut w: RigidWorld, id: u64, pos: Vec3, half: Vec3, mass: f3
     let inv_iyy = 3.0f32 / (mass * (hx2 + hz2))
     let inv_izz = 3.0f32 / (mass * (hx2 + hy2))
     w.bodies.push(RbBody { id: id, pos: pos, orient: quat_identity(), lin_vel: v3(0.0f32, 0.0f32, 0.0f32), ang_vel: v3(0.0f32, 0.0f32, 0.0f32), radius: 0.0f32, shape: RB_SHAPE_BOX, half_extents: half, mass: mass, inv_mass: 1.0f32 / mass, inv_inertia: v3(inv_ixx, inv_iyy, inv_izz), restitution: restitution, friction: friction, gravity_scale: gravity_scale, ang_damp: 0.0f32 })
+    return true
+}
+
+/// Add a dynamic CAPSULE body (B8): segment +/- `half` in the body-local frame
+/// plus cap `radius`. Fails on capacity, duplicate id, non-positive mass or
+/// radius, a zero/NaN segment, or a NON-axis-aligned segment (more than one
+/// non-zero half-extent component - see RB_SHAPE_CAPSULE for the rationale;
+/// the `!(x > 0)` gate also refuses NaN, mirroring the box discipline). Zero
+/// velocities; identity orientation.
+///
+/// INERTIA FORMULA (pinned; derivation documented): a solid capsule = cylinder
+/// (radius r, length 2h where h = |half|) + two hemispherical caps (= one
+/// sphere of radius r). Volume split: V_cyl = 2*pi*r^2*h, V_sph = (4/3)*pi*r^3,
+/// so the mass fractions are lam_c = 3h/(3h+2r) and lam_s = 2r/(3h+2r) (the
+/// pi factors cancel - no transcendentals, pure f32 arithmetic). Principal
+/// moments about the center (the geometric center IS the mass center by
+/// symmetry):
+///   AXIS (along the segment):      I_axis = m * (lam_c * r^2/2 + lam_s * (2/5) r^2)
+///   PERP (any axis through center perpendicular to the segment):
+///                                  I_perp = m * (lam_c * (r^2/4 + h^2/3) + lam_s * (2/5) r^2)
+/// Derivations: the cylinder's transverse moment is M(3r^2 + L^2)/12 with
+/// L = 2h => M(r^2/4 + h^2/3); the cap PAIR behaves exactly like a full sphere
+/// for BOTH principal directions (the dividing plane passes through the center
+/// and the inertia integrand is even under that reflection for axes along or
+/// perpendicular to the capsule axis) => (2/5)M_s r^2 each. LIMIT CHECKS
+/// (pinned by the fixed suite): h -> 0 recovers the sphere (both moments
+/// (2/5)mr^2); h >> r recovers the rod/cylinder (I_perp -> m h^2/3 = mL^2/12,
+/// I_axis -> mr^2/2). The longitudinal moment is exact mr^2/2 ONLY in the
+/// cylinder limit - the cap pair's (2/5) coefficient pulls it below at finite
+/// h (documented, not a defect). Storage: the non-zero half-extent component
+/// picks the axis slot (axis X => inv_Ixx = 1/I_axis, inv_Iyy = inv_Izz =
+/// 1/I_perp, cyclic); rb_inv_inertia_apply consumes it unchanged (the isotropic
+/// fast path never fires for capsules unless the degenerate lam mix makes the
+/// slots equal - mathematically impossible for r, h > 0 since I_axis < I_perp
+/// whenever h > 0 ... verified: I_perp - I_axis = m*lam_c*h^2/3 > 0).
+pub fn rigid_add_capsule(mut w: RigidWorld, id: u64, pos: Vec3, half: Vec3, radius: f32, mass: f32, restitution: f32, friction: f32, gravity_scale: f32) -> bool {
+    if w.bodies.len() >= RIGID_MAX_BODIES { return false }
+    if !(mass > 0.0f32) { return false }
+    if !(radius > 0.0f32) { return false }
+    // Axis-aligned segment gate: exactly one non-zero component, positive.
+    let nz = 0u64
+    if half.x != 0.0f32 { nz = nz + 1u64 }
+    if half.y != 0.0f32 { nz = nz + 1u64 }
+    if half.z != 0.0f32 { nz = nz + 1u64 }
+    if nz != 1u64 { return false }
+    if !(half.x > 0.0f32) && !(half.y > 0.0f32) && !(half.z > 0.0f32) { return false }
+    let i = 0u64
+    while i < w.bodies.len() {
+        if w.bodies[i].id == id { return false }
+        i = i + 1u64
+    }
+    let h = std.f32.sqrt(half.x * half.x + half.y * half.y + half.z * half.z)
+    let r2 = radius * radius
+    let denom = 3.0f32 * h + 2.0f32 * radius
+    if !(denom > 0.0f32) { return false }
+    let lam_c = 3.0f32 * h / denom
+    let lam_s = 2.0f32 * radius / denom
+    let i_axis = mass * (lam_c * 0.5f32 * r2 + lam_s * 0.4f32 * r2)
+    let i_perp = mass * (lam_c * (0.25f32 * r2 + h * h / 3.0f32) + lam_s * 0.4f32 * r2)
+    if !(i_axis > 0.0f32) || !(i_perp > 0.0f32) { return false }
+    let inv_axis = 1.0f32 / i_axis
+    let inv_perp = 1.0f32 / i_perp
+    let inv_i = if half.x != 0.0f32 { v3(inv_axis, inv_perp, inv_perp) } else { if half.y != 0.0f32 { v3(inv_perp, inv_axis, inv_perp) } else { v3(inv_perp, inv_perp, inv_axis) } }
+    w.bodies.push(RbBody { id: id, pos: pos, orient: quat_identity(), lin_vel: v3(0.0f32, 0.0f32, 0.0f32), ang_vel: v3(0.0f32, 0.0f32, 0.0f32), radius: radius, shape: RB_SHAPE_CAPSULE, half_extents: half, mass: mass, inv_mass: 1.0f32 / mass, inv_inertia: inv_i, restitution: restitution, friction: friction, gravity_scale: gravity_scale, ang_damp: 0.0f32 })
     return true
 }
 
@@ -909,19 +1019,25 @@ pub const RIGID_TANG_EPS: f32 = 1.0e-4f32
 /// 4 = box-ground, 5 = box-static, 6 = sphere-box carry an explicit manifold:
 /// n_pts in 1..4 points (world anchors at build time), per-point penetration
 /// depths and restitution biases, and within-step impulse accumulators.
-/// n points FROM the partner TOWARD body a in EVERY kind; pen is the
-/// build-time maximum point depth (diagnostic lane).
+/// Kinds 7 = capsule-ground, 8 = capsule-static, 9 = capsule-sphere,
+/// 10 = capsule-capsule (B8) continue the scheme on the same multi-point
+/// lanes (kinds > 2 route through rb_solve_box_contact / rb_position_pass_box;
+/// the dynamic-partner sleeper checks extend to 9/10; kinds 7/8 take the
+/// static-friction lane). n points FROM the partner TOWARD body a in EVERY
+/// kind; pen is the build-time maximum point depth (diagnostic lane).
 ///
 /// CONTACT IDENTITY (CONSUMED by the B5 warm-start cache): fid + the point's
-/// index identify a contact point ACROSS STEPS (bodies are never removed in
-/// v1, so indices are insertion-stable; fid packs the pair as
+/// index identify a contact point ACROSS STEPS (fid packs the pair as
 /// a_idx*1024 + partner_code with partner_code = b_idx for dynamic pairs,
 /// 128 + s_idx for statics, 254 for the ground - all < 1024, overflow-free).
-/// Box kinds (3/4/5/6) seed their accumulators from the prior step's records
-/// matched on (fid, kind) - the kind half disambiguates the ground/static-126
-/// collision (see the B5 block). Sphere kinds keep the ids unused: the frozen
-/// solver never reads the accumulator lanes, so sphere worlds stay cold and
-/// byte-identical.
+/// Box kinds (3/4/5/6) and capsule kinds (7/8/9/10) seed their accumulators
+/// from the prior step's records matched on (fid, kind) - the kind half
+/// disambiguates the ground/static-126 collision (see the B5 block). Sphere
+/// kinds keep the ids unused: the frozen solver never reads the accumulator
+/// lanes, so sphere worlds stay cold and byte-identical. B9 REMOVAL: removal
+/// compacts indices, so rigid_remove_body/rigid_remove_static purge/remap the
+/// cache's fids explicitly (the B9 block) - post-removal caches hold no stale
+/// keys (pinned test-side by fid decoding).
 @derive(Copy) pub struct RbContact {
     pub a: u64
     pub b: u64
@@ -1107,7 +1223,7 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     w.bodies[i].had_contact = true
                     out.push(RbContact { a: i, b: 0u64, s: 0u64, kind: 1u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: pen })
                 }
-            } else {
+            } else if b.shape == RB_SHAPE_BOX {
                 // Kind 4 (box-ground): penetrating vertices in fixed order,
                 // capped at 4 (documented; aligned rests never reach the cap).
                 let gp_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
@@ -1130,6 +1246,33 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), gnd_c, v3(0.0f32, 1.0f32, 0.0f32), gp_pts, gp_n, w.static_restitution)
                     out.push(RbContact { a: i, b: 0u64, s: 0u64, kind: 4u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: rb_max_pen4(gp_pens, gp_n), n_pts: gp_n, pts: gp_pts, pens: gp_pens, bias: bias, t1: v3(1.0f32, 0.0f32, 0.0f32), t2: v3(0.0f32, 0.0f32, 1.0f32), pa0: b.pos, pb0: gnd_c, fid: i * 1024u64 + 254u64 })
                 }
+            } else if b.shape == RB_SHAPE_CAPSULE {
+                // Kind 7 (capsule-ground): per-endpoint cap penetration in
+                // fixed endpoint order, up to 2 points; anchors = the lowest
+                // cap surface points (kind-4 parity: body-a penetrating
+                // geometry points; the impulse-along-n offset makes the anchor
+                // choice torque-neutral for this normal).
+                let ends = rb_capsule_ends(b)
+                let gp_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+                let gp_pens: [f32; 4] = [0.0f32; 4]
+                let gp_n = 0u64
+                let ei = 0u64
+                while ei < 2u64 {
+                    let ep = if ei == 0u64 { ends.0 } else { ends.1 }
+                    let pen = w.ground_y - (ep.y - b.radius)
+                    if pen > 0.0f32 {
+                        gp_pts[gp_n] = v3(ep.x, ep.y - b.radius, ep.z)
+                        gp_pens[gp_n] = pen
+                        gp_n = gp_n + 1u64
+                    }
+                    ei = ei + 1u64
+                }
+                if gp_n > 0u64 {
+                    w.bodies[i].had_contact = true
+                    let gnd_c = v3(0.0f32, w.ground_y, 0.0f32)
+                    let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), gnd_c, v3(0.0f32, 1.0f32, 0.0f32), gp_pts, gp_n, w.static_restitution)
+                    out.push(RbContact { a: i, b: 0u64, s: 0u64, kind: 7u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: rb_max_pen4(gp_pens, gp_n), n_pts: gp_n, pts: gp_pts, pens: gp_pens, bias: bias, t1: v3(1.0f32, 0.0f32, 0.0f32), t2: v3(0.0f32, 0.0f32, 1.0f32), pa0: b.pos, pb0: gnd_c, fid: i * 1024u64 + 254u64 })
+                }
             }
         }
         let s = 0u64
@@ -1140,7 +1283,7 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     w.bodies[i].had_contact = true
                     out.push(RbContact { a: i, b: 0u64, s: s, kind: 2u64, n: np.0, pen: np.1 })
                 }
-            } else {
+            } else if b.shape == RB_SHAPE_BOX {
                 // Kind 5 (box-static): the AABB converts to an identity-rotation
                 // OBB and the shared manifold kernel runs (reuse, documented).
                 let (sc, sh) = rb_aabb_to_obb(w.statics[s])
@@ -1149,6 +1292,19 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     w.bodies[i].had_contact = true
                     let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), sc, m.3, m.1, m.0, w.static_restitution)
                     out.push(RbContact { a: i, b: 0u64, s: s, kind: 5u64, n: m.3, pen: rb_max_pen4(m.2, m.0), n_pts: m.0, pts: m.1, pens: m.2, bias: bias, t1: m.4, t2: m.5, pa0: b.pos, pb0: sc, fid: i * 1024u64 + 128u64 + s })
+                }
+            } else if b.shape == RB_SHAPE_CAPSULE {
+                // Kind 8 (capsule-static): exact segment-AABB minimum distance
+                // + endpoint plane-projection (or deep-case escape); n FROM the
+                // box TOWARD the capsule.
+                let ends = rb_capsule_ends(b)
+                let m = rb_capsule_aabb_pen(ends.0, ends.1, b.radius, w.statics[s])
+                if !m.0 {
+                    w.bodies[i].had_contact = true
+                    let (sc, _) = rb_aabb_to_obb(w.statics[s])
+                    let bias = rb_fill_bias(b.lin_vel, b.ang_vel, b.pos, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), sc, m.1, m.4, m.3, w.static_restitution)
+                    let tb = rb_tangent_basis(m.1)
+                    out.push(RbContact { a: i, b: 0u64, s: s, kind: 8u64, n: m.1, pen: m.2, n_pts: m.3, pts: m.4, pens: m.5, bias: bias, t1: tb.0, t2: tb.1, pa0: b.pos, pb0: sc, fid: i * 1024u64 + 128u64 + s })
                 }
             }
             s = s + 1u64
@@ -1186,6 +1342,53 @@ fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
                     let e_pair = std.f32.max(bj.restitution, bk.restitution)
                     let bias = rb_fill_bias(bj.lin_vel, bj.ang_vel, bj.pos, bk.lin_vel, bk.ang_vel, bk.pos, m.3, m.1, m.0, e_pair)
                     out.push(RbContact { a: j, b: k, s: 0u64, kind: 3u64, n: m.3, pen: rb_max_pen4(m.2, m.0), n_pts: m.0, pts: m.1, pens: m.2, bias: bias, t1: m.4, t2: m.5, pa0: bj.pos, pb0: bk.pos, fid: j * 1024u64 + k })
+                }
+            } else if (bj.shape == RB_SHAPE_CAPSULE) && (bk.shape == RB_SHAPE_CAPSULE) {
+                // Kind 10 (capsule-capsule): single-point approximation
+                // (documented deferral); kernel n already runs FROM B TOWARD A
+                // (a = j is the first capsule argument).
+                let ea = rb_capsule_ends(bj)
+                let eb = rb_capsule_ends(bk)
+                let q = rb_capsule_capsule_pen(ea.0, ea.1, bj.radius, eb.0, eb.1, bk.radius)
+                if !q.0 {
+                    w.bodies[j].had_contact = true
+                    w.bodies[k].had_contact = true
+                    let cn = q.1
+                    let tb = rb_tangent_basis(cn)
+                    let e_pair = std.f32.max(bj.restitution, bk.restitution)
+                    let one_pt: [Vec3; 4] = [q.3, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
+                    let one_pen: [f32; 4] = [q.2, 0.0f32, 0.0f32, 0.0f32]
+                    let bias = rb_fill_bias(bj.lin_vel, bj.ang_vel, bj.pos, bk.lin_vel, bk.ang_vel, bk.pos, cn, one_pt, 1u64, e_pair)
+                    out.push(RbContact { a: j, b: k, s: 0u64, kind: 10u64, n: cn, pen: q.2, n_pts: 1u64, pts: one_pt, pens: one_pen, bias: bias, t1: tb.0, t2: tb.1, pa0: bj.pos, pb0: bk.pos, fid: j * 1024u64 + k })
+                }
+            } else if (bj.shape == RB_SHAPE_CAPSULE) || (bk.shape == RB_SHAPE_CAPSULE) {
+                // Kind 9 (capsule-sphere): single-point closest-feature
+                // contact; n always oriented FROM the partner TOWARD a (the
+                // remaining non-capsule shape in this branch is a sphere).
+                let (cp_idx, sp_idx) = if bj.shape == RB_SHAPE_CAPSULE { (j, k) } else { (k, j) }
+                let cpb = w.bodies[cp_idx]
+                let spb = w.bodies[sp_idx]
+                let cends = rb_capsule_ends(cpb)
+                let q = rb_capsule_sphere_pen(cends.0, cends.1, cpb.radius, spb.pos, spb.radius)
+                if !q.0 {
+                    w.bodies[j].had_contact = true
+                    w.bodies[k].had_contact = true
+                    let cn = if j == cp_idx { q.1 } else { v3_scale(q.1, -1.0f32) }
+                    let tb = rb_tangent_basis(cn)
+                    let e_pair = std.f32.max(cpb.restitution, spb.restitution)
+                    let one_pt: [Vec3; 4] = [q.3, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
+                    let one_pen: [f32; 4] = [q.2, 0.0f32, 0.0f32, 0.0f32]
+                    // Bias ordering must match the solver's v_rel = (a - partner)
+                    // convention (a = body j, which may be EITHER shape).
+                    let a_is_capsule = j == cp_idx
+                    let va0 = if a_is_capsule { cpb.lin_vel } else { spb.lin_vel }
+                    let wa0 = if a_is_capsule { cpb.ang_vel } else { spb.ang_vel }
+                    let ca0 = if a_is_capsule { cpb.pos } else { spb.pos }
+                    let vb0 = if a_is_capsule { spb.lin_vel } else { cpb.lin_vel }
+                    let wb0 = if a_is_capsule { spb.ang_vel } else { cpb.ang_vel }
+                    let cb0 = if a_is_capsule { spb.pos } else { cpb.pos }
+                    let bias = rb_fill_bias(va0, wa0, ca0, vb0, wb0, cb0, cn, one_pt, 1u64, e_pair)
+                    out.push(RbContact { a: j, b: k, s: 0u64, kind: 9u64, n: cn, pen: q.2, n_pts: 1u64, pts: one_pt, pens: one_pen, bias: bias, t1: tb.0, t2: tb.1, pa0: bj.pos, pb0: bk.pos, fid: j * 1024u64 + k })
                 }
             } else {
                 // Kind 6 (mixed sphere-box): single-point closest-feature
@@ -1340,7 +1543,7 @@ fn rb_solve_box_contact(mut w: RigidWorld, mut contacts: Vec<RbContact>, ci: u64
     let awake_b = false
     let mu = 0.0f32
     let imb = 0.0f32
-    if (c.kind == 3u64) || (c.kind == 6u64) {
+    if (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) {
         let bb0 = w.bodies[c.b]
         awake_b = !bb0.sleeping
         if awake_b { imb = bb0.inv_mass }
@@ -1493,7 +1696,7 @@ fn rb_position_pass_box(mut w: RigidWorld, c: RbContact) {
     let ima = if ba.sleeping { 0.0f32 } else { ba.inv_mass }
     let mut_imb = 0.0f32
     let dyn_partner = false
-    if (c.kind == 3u64) || (c.kind == 6u64) {
+    if (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) {
         dyn_partner = true
         let bb = w.bodies[c.b]
         mut_imb = if bb.sleeping { 0.0f32 } else { bb.inv_mass }
@@ -1603,7 +1806,7 @@ fn rb_wake_pass(mut w: RigidWorld, contacts: Vec<RbContact>, gravity: Vec3, dt: 
         let c = contacts[i]
         // Dynamic-dynamic kinds only (sphere-sphere, box-box, mixed): statics
         // and the ground never sleep and never wake anyone.
-        if (c.kind == 0u64) || (c.kind == 3u64) || (c.kind == 6u64) {
+        if (c.kind == 0u64) || (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) {
             let ba = w.bodies[c.a]
             let bb = w.bodies[c.b]
             if ba.sleeping && rb_wake_source_active(w.bodies[c.b], gravity, dt, awake_mask, c.b) {
@@ -2296,7 +2499,7 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
             // drop here (the frozen-obstacle parity across the step boundary;
             // a later wake seeds cold - no stale impulse resurrection).
             let sleeper = w.bodies[c.a].sleeping
-            if (c.kind == 3u64) || (c.kind == 6u64) {
+            if (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) {
                 if w.bodies[c.b].sleeping { sleeper = true }
             }
             if !sleeper {
@@ -2463,6 +2666,13 @@ fn rb_ccd_sweep(b: RbBody, dt: f32, gravity: Vec3) -> f32 {
         let h = b.half_extents
         let rc = std.f32.sqrt(h.x * h.x + h.y * h.y + h.z * h.z)
         rot = v3_len(b.ang_vel) * rc
+    } else if b.shape == RB_SHAPE_CAPSULE {
+        // B8: the bounding radius h + r bounds any surface point's rotational
+        // travel |omega|*r_surface*dt (conservative; the capsule's occupied
+        // volume is NOT rotation-invariant like a sphere's, so the omega term
+        // is required here where spheres carry none).
+        let hl = v3_len(b.half_extents)
+        rot = v3_len(b.ang_vel) * (hl + b.radius)
     }
     return (vl + ga + rot) * dt
 }
@@ -2491,9 +2701,14 @@ fn rb_ccd_min_feature(w: RigidWorld) -> f32 {
         let m = 0.0f32
         if b.shape == RB_SHAPE_SPHERE {
             m = 2.0f32 * b.radius
-        } else {
+        } else if b.shape == RB_SHAPE_BOX {
             let h = b.half_extents
             m = 2.0f32 * std.f32.min(std.f32.min(h.x, h.y), h.z)
+        } else if b.shape == RB_SHAPE_CAPSULE {
+            // B8: the capsule's smallest width is its diameter 2r (any
+            // cross-section through the spine); the segment length never
+            // narrows it. Sleepers included - they are tunnel targets.
+            m = 2.0f32 * b.radius
         }
         if (m > 0.0f32) && (m < best) { best = m }
         i = i + 1u64
@@ -3185,6 +3400,578 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) {
 }
 
 // ============================================================================
+// ARC B DEEPENING - STAGE B8: CAPSULE SHAPE (segment + radius).
+//
+// SHAPE REPRESENTATION (pinned): the capsule segment runs +/- half_extents in
+// the BODY-LOCAL frame through the body center; `radius` carries the cap
+// radius. The segment axis MUST be axis-aligned in the local frame (exactly
+// one non-zero half-extent component, fail-closed at add time): the diagonal-
+// local inverse-inertia storage is exact ONLY in a principal frame, and an
+// axis-aligned segment guarantees the body frame IS the principal frame (the
+// quaternion then aims the capsule arbitrarily in the world - every gameplay
+// orientation stays reachable). Off-axis segments would need a full 3x3
+// tensor lane - follow-up candidate, documented not hidden.
+//
+// CONTACT KINDS (continuing the numbering; all route through the MULTI-POINT
+// solver lanes - kinds > 2 - so the frozen sphere paths stay untouched):
+//   7 = capsule-ground   : per-endpoint cap penetration vs the infinite plane
+//                          (up to 2 points, anchors = lowest cap surface
+//                          points; kind-4 parity, X/Z tangents).
+//   8 = capsule-static   : EXACT segment-vs-AABB minimum distance via slab
+//                          decomposition (see the kernel's proof sketch), then
+//                          endpoint plane-projection against the minimum-
+//                          distance reference plane (up to 2 points, anchors =
+//                          penetrating cap surface points; interior-closest
+//                          fallback = 1 point). Deep case (segment touches/
+//                          enters the box): shallowest-face escape (documented
+//                          spawn-overlap territory, sphere-static parity).
+//   9 = capsule-sphere   : segment-point closest distance + radii; single
+//                          point at the interface midpoint (kind-6 parity for
+//                          mixed pairs, explicit point instead of implicit).
+//   10 = capsule-capsule : segment-segment closest distance (Ericson); SINGLE
+//                          POINT at the interface midpoint - the multi-point
+//                          variant (side-side tip-stable rests) defers with
+//                          feature-attached manifolds (documented gap; head-on
+//                          collisions and momentum witnesses pin the landed
+//                          behavior). MEASURED artifact record (property
+//                          suite, seed 52002-class geometry): when the two
+//                          segments' endpoint z-offsets differ (hl1 != hl2),
+//                          the closest-direction normal tilts out of the
+//                          approach axis and the endpoint anchor torques both
+//                          capsules into spin; a rare persistent tilted
+//                          contact then keeps sub-threshold re-approaches
+//                          (which take e=0 per the pinned restitution
+//                          threshold) alive for ~12 steps and dissipates up
+//                          to 0.067 J of an ~11 J system (8 of 12 seeded runs
+//                          measure ~0 drift; momentum stays EXACT in all).
+//                          Documented single-point-approximation cost, not a
+//                          solver regression; the tight elastic KE band stays
+//                          on the capsule-sphere lane.
+// The warm cache consumes kinds 7-10 through the SAME (fid, kind) lifecycle
+// (kinds > 2 seed/store automatically; the dynamic-partner sleeper-drop check
+// extends to 9/10; the ground/static-126 fid collision stays disambiguated by
+// the kind half exactly as the B5 block documents). CCD: capsules enter the
+// min-feature scan with their diameter 2r (the capsule's smallest width) and
+// the rotational sweep uses the bounding radius h + r (conservative). Joints
+// attach to capsules with NO extra machinery (the joint rows read body state
+// generically - pinned by witness).
+//
+// DETERMINISM: every kernel is pure f32 arithmetic in a fixed evaluation
+// order with strict-< tie-breaks (first minimum wins); manifold point order is
+// fixed (endpoint order p0 then p1); no randomness, no wall clock. Double-run
+// bit-identity holds by construction (pinned by the fixed + property suites).
+// ============================================================================
+
+/// World-frame capsule segment endpoints (p0 = pos - R*half, p1 = pos + R*half).
+fn rb_capsule_ends(b: RbBody) -> (Vec3, Vec3) {
+    let rh = quat_rotate(b.orient, b.half_extents)
+    return (v3_sub(b.pos, rh), v3_add(b.pos, rh))
+}
+
+/// Clamp a scalar into [0, 1] (local helper; std.num.clamp moves, this reads).
+fn rb_clamp01(t: f32) -> f32 {
+    return if t < 0.0f32 { 0.0f32 } else { if t > 1.0f32 { 1.0f32 } else { t } }
+}
+
+/// Closest point on segment [a, b] to point q, plus the SQUARED distance
+/// (Ericson's segment-point query; the dd == 0 degenerate - impossible for
+/// validated capsules, guarded anyway - treats the segment as its start point).
+fn rb_seg_point_closest(a: Vec3, b: Vec3, q: Vec3) -> (Vec3, f32) {
+    let d = v3_sub(b, a)
+    let dd = v3_dot(d, d)
+    let t = if dd > 0.0f32 { rb_clamp01(v3_dot(v3_sub(q, a), d) / dd) } else { 0.0f32 }
+    let p = v3_add(a, v3_scale(d, t))
+    let diff = v3_sub(q, p)
+    return (p, v3_dot(diff, diff))
+}
+
+/// Closest points between segments [p0a, p1a] and [p0b, p1b] plus the SQUARED
+/// distance (Ericson, Real-Time Collision Detection ch. 5 - the general case
+/// with the two endpoint-clamp corrections; degenerate zero-length segments
+/// handled per the reference). Deterministic: fixed branch order, no epsilon
+/// beyond the reference's exact-zero degeneracy tests (validated capsules
+/// never produce zero-length segments; the guards keep the kernel pure).
+fn rb_seg_seg_closest(p0a: Vec3, p1a: Vec3, p0b: Vec3, p1b: Vec3) -> (Vec3, Vec3, f32) {
+    let d1 = v3_sub(p1a, p0a)
+    let d2 = v3_sub(p1b, p0b)
+    let r = v3_sub(p0a, p0b)
+    let a = v3_dot(d1, d1)
+    let e = v3_dot(d2, d2)
+    let f = v3_dot(d2, r)
+    if (a <= 0.0f32) && (e <= 0.0f32) {
+        return (p0a, p0b, v3_dot(r, r))
+    }
+    if a <= 0.0f32 {
+        let tc = if e > 0.0f32 { rb_clamp01(f / e) } else { 0.0f32 }
+        let pb = v3_add(p0b, v3_scale(d2, tc))
+        let diff = v3_sub(p0a, pb)
+        return (p0a, pb, v3_dot(diff, diff))
+    }
+    let c = v3_dot(d1, r)
+    if e <= 0.0f32 {
+        let sc = rb_clamp01(-c / a)
+        let pa = v3_add(p0a, v3_scale(d1, sc))
+        let diff = v3_sub(pa, p0b)
+        return (pa, p0b, v3_dot(diff, diff))
+    }
+    let b = v3_dot(d1, d2)
+    let den = a * e - b * b
+    let s0 = if den != 0.0f32 { rb_clamp01((b * f - c * e) / den) } else { 0.0f32 }
+    let t0 = (b * s0 + f) / e
+    if t0 < 0.0f32 {
+        let sc = rb_clamp01(-c / a)
+        let pa = v3_add(p0a, v3_scale(d1, sc))
+        let diff = v3_sub(pa, p0b)
+        return (pa, p0b, v3_dot(diff, diff))
+    }
+    if t0 > 1.0f32 {
+        let sc = rb_clamp01((b - c) / a)
+        let pa = v3_add(p0a, v3_scale(d1, sc))
+        let pb = p1b
+        let diff = v3_sub(pa, pb)
+        return (pa, pb, v3_dot(diff, diff))
+    }
+    let pa = v3_add(p0a, v3_scale(d1, s0))
+    let pb = v3_add(p0b, v3_scale(d2, t0))
+    let diff = v3_sub(pa, pb)
+    return (pa, pb, v3_dot(diff, diff))
+}
+
+/// Capsule-vs-dynamic-sphere contact query (kind 9). Returns
+/// (separated, n, pen, pt): n points FROM the sphere center TOWARD the
+/// capsule's closest spine point (the call site flips per the a/b assignment
+/// to honor the FROM-partner-TOWARD-a convention); pt the interface midpoint
+/// between the capsule surface point (spine - cr*u) and the sphere surface
+/// point (center + sr*u). Degenerate (sphere center exactly ON the segment):
+/// fixed +Y normal, full radius-sum pen, anchor at the sphere center
+/// (concentric-sphere degenerate parity).
+fn rb_capsule_sphere_pen(p0: Vec3, p1: Vec3, cr: f32, sc: Vec3, sr: f32) -> (bool, Vec3, f32, Vec3) {
+    let cp = rb_seg_point_closest(p0, p1, sc)
+    let d2 = cp.1
+    let rsum = cr + sr
+    if d2 >= rsum * rsum { return (true, v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, sc) }
+    let dist = std.f32.sqrt(d2)
+    if dist <= 0.0f32 { return (false, v3(0.0f32, 1.0f32, 0.0f32), rsum, sc) }
+    let u = v3_scale(v3_sub(cp.0, sc), 1.0f32 / dist)
+    let cap_surf = v3_sub(cp.0, v3_scale(u, cr))
+    let sph_surf = v3_add(sc, v3_scale(u, sr))
+    let mid = v3_scale(v3_add(cap_surf, sph_surf), 0.5f32)
+    return (false, u, rsum - dist, mid)
+}
+
+/// Capsule-vs-capsule contact query (kind 10): SINGLE-POINT approximation
+/// (documented deferral of the multi-point variant). Returns
+/// (separated, n, pen, pt): n points FROM capsule B TOWARD capsule A along
+/// the segment-segment closest direction; pt the closest-point midpoint.
+/// Touching/intersecting degenerate (dist == 0): the axis cross product seeds
+/// the normal when well-conditioned (|cross| > 1e-6), fixed +Y otherwise
+/// (parallel-axis degeneracy), pen = full radius sum (spawn-overlap parity).
+fn rb_capsule_capsule_pen(p0a: Vec3, p1a: Vec3, ra: f32, p0b: Vec3, p1b: Vec3, rb2: f32) -> (bool, Vec3, f32, Vec3) {
+    let cp = rb_seg_seg_closest(p0a, p1a, p0b, p1b)
+    let pa = cp.0
+    let pb = cp.1
+    let diff = v3_sub(pa, pb)
+    let d2 = v3_dot(diff, diff)
+    let rsum = ra + rb2
+    if d2 >= rsum * rsum { return (true, v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, pa) }
+    let mid = v3_scale(v3_add(pa, pb), 0.5f32)
+    let dist = std.f32.sqrt(d2)
+    if dist > 0.0f32 {
+        return (false, v3_scale(diff, 1.0f32 / dist), rsum - dist, mid)
+    }
+    let ua = v3_norm(v3_sub(p1a, p0a))
+    let ub = v3_norm(v3_sub(p1b, p0b))
+    let cx = v3_cross(ua, ub)
+    let cl = v3_len(cx)
+    let n = if cl > 1.0e-6f32 { v3_scale(cx, 1.0f32 / cl) } else { v3(0.0f32, 1.0f32, 0.0f32) }
+    return (false, n, rsum, mid)
+}
+
+/// Exact minimum distance between a segment and an AABB via SLAB DECOMPOSITION
+/// (kind 8's detection truth). Returns (d_min, t_star, p_star, q_star).
+/// PROOF SKETCH (why the 1D minimization is exact): f(t)^2 = sum_axis
+/// g_axis(t)^2 where g_axis(t) = p_axis(t) - clamp(p_axis(t), min, max) is
+/// piecewise linear with slope d_axis OUTSIDE the slab and identically zero
+/// INSIDE it; each square is C^1 with second derivative 2*d_axis^2 or 0, hence
+/// CONVEX, so f^2 is convex on [0, 1]. The slab boundaries (at most 6 interior
+/// crossings) split [0, 1] into sub-intervals of constant clamp pattern; on
+/// each, g_axis(t) = g_axis(t_mid) + slope*(t - t_mid), and the minimizer of
+/// the resulting quadratic is its clamped stationary point. Tie-breaks:
+/// ascending interval order + strict < (first minimum wins) - deterministic.
+/// Zero-extent slabs stay valid (the axis is never "inside"; the g/slope math
+/// degrades gracefully - the statics' caller-validated contract).
+fn rb_seg_aabb_min_dist(p0: Vec3, p1: Vec3, box: AABB3) -> (f32, f32, Vec3, Vec3) {
+    let d = v3_sub(p1, p0)
+    // Breakpoints: t in (0, 1) where p(t).axis crosses a slab bound (<= 6).
+    let ts: [f32; 8] = [0.0f32; 8]
+    ts[0] = 0.0f32
+    ts[1] = 1.0f32
+    let nt = 2u64
+    let ax_i = 0u64
+    while ax_i < 3u64 {
+        let p0a = if ax_i == 0u64 { p0.x } else { if ax_i == 1u64 { p0.y } else { p0.z } }
+        let da = if ax_i == 0u64 { d.x } else { if ax_i == 1u64 { d.y } else { d.z } }
+        let lo = if ax_i == 0u64 { box.min.x } else { if ax_i == 1u64 { box.min.y } else { box.min.z } }
+        let hi = if ax_i == 0u64 { box.max.x } else { if ax_i == 1u64 { box.max.y } else { box.max.z } }
+        if da != 0.0f32 {
+            let tlo_b = (lo - p0a) / da
+            if (tlo_b > 0.0f32) && (tlo_b < 1.0f32) && (nt < 8u64) { ts[nt] = tlo_b; nt = nt + 1u64 }
+            let thi_b = (hi - p0a) / da
+            if (thi_b > 0.0f32) && (thi_b < 1.0f32) && (nt < 8u64) { ts[nt] = thi_b; nt = nt + 1u64 }
+        }
+        ax_i = ax_i + 1u64
+    }
+    // Insertion sort (nt <= 8; deterministic, stable under duplicates).
+    let si = 1u64
+    while si < nt {
+        let key = ts[si]
+        let kj = si
+        while (kj > 0u64) && (ts[kj - 1u64] > key) {
+            ts[kj] = ts[kj - 1u64]
+            kj = kj - 1u64
+        }
+        ts[kj] = key
+        si = si + 1u64
+    }
+    let best_d2 = 1.0e30f32
+    let best_t = 0.0f32
+    let ki = 0u64
+    while ki + 1u64 < nt {
+        let tlo = ts[ki]
+        let thi = ts[ki + 1u64]
+        let tmid = (tlo + thi) * 0.5f32
+        let pm = v3_add(p0, v3_scale(d, tmid))
+        // Per-axis (g, slope) at tmid: outside => g = p - bound, slope = d;
+        // inside => g = 0, slope = 0 (constant clamp pattern on the interval).
+        let gx = if pm.x < box.min.x { pm.x - box.min.x } else { if pm.x > box.max.x { pm.x - box.max.x } else { 0.0f32 } }
+        let sx = if (pm.x < box.min.x) || (pm.x > box.max.x) { d.x } else { 0.0f32 }
+        let gy = if pm.y < box.min.y { pm.y - box.min.y } else { if pm.y > box.max.y { pm.y - box.max.y } else { 0.0f32 } }
+        let sy = if (pm.y < box.min.y) || (pm.y > box.max.y) { d.y } else { 0.0f32 }
+        let gz = if pm.z < box.min.z { pm.z - box.min.z } else { if pm.z > box.max.z { pm.z - box.max.z } else { 0.0f32 } }
+        let sz = if (pm.z < box.min.z) || (pm.z > box.max.z) { d.z } else { 0.0f32 }
+        // Minimize (gx + sx*s)^2 + (gy + sy*s)^2 + (gz + sz*s)^2 over
+        // s in [-(thi-tlo)/2, +(thi-tlo)/2]: clamped stationary point.
+        let wHalf = (thi - tlo) * 0.5f32
+        let num = sx * gx + sy * gy + sz * gz
+        let den = sx * sx + sy * sy + sz * sz
+        let sstar = if den > 0.0f32 {
+            let raw = -num / den
+            if raw < -wHalf { -wHalf } else { if raw > wHalf { wHalf } else { raw } }
+        } else { 0.0f32 }
+        let fx = gx + sx * sstar
+        let fy = gy + sy * sstar
+        let fz = gz + sz * sstar
+        let fd2 = fx * fx + fy * fy + fz * fz
+        if fd2 < best_d2 {
+            best_d2 = fd2
+            best_t = tmid + sstar
+        }
+        ki = ki + 1u64
+    }
+    let pstar = v3_add(p0, v3_scale(d, best_t))
+    let cx = if pstar.x < box.min.x { box.min.x } else { if pstar.x > box.max.x { box.max.x } else { pstar.x } }
+    let cy = if pstar.y < box.min.y { box.min.y } else { if pstar.y > box.max.y { box.max.y } else { pstar.y } }
+    let cz = if pstar.z < box.min.z { box.min.z } else { if pstar.z > box.max.z { box.max.z } else { pstar.z } }
+    return (std.f32.sqrt(best_d2), best_t, pstar, v3(cx, cy, cz))
+}
+
+/// Capsule-vs-static-AABB contact query (kind 8). Returns
+/// (separated, n, pen, n_pts, pts, pens): n points FROM the box TOWARD the
+/// capsule. Outside-overlap case (0 < d_min <= r): the exact minimum-distance
+/// normal, then endpoint plane-projection against the reference plane through
+/// q_star with normal n - an endpoint contributes when its cap surface
+/// penetrates that plane (pen_i = r - dot(e - q_star, n)), anchored at the
+/// penetrating cap surface point e - r*n (distinct anchors => tip-stable
+/// two-point rests; kind-4's "body-a penetrating geometry point" convention).
+/// No endpoint qualifies (interior closest feature - draped over an edge):
+/// single fallback point at the capsule surface point p_star - r*n with the
+/// full pen. Deep case (d_min == 0, segment touches/enters the box):
+/// shallowest-face escape over inside endpoints (+r, sphere-static parity)
+/// and p_star itself (always on/in the box when d_min == 0), single point,
+/// documented spawn-overlap territory.
+fn rb_capsule_aabb_pen(p0: Vec3, p1: Vec3, r: f32, box: AABB3) -> (bool, Vec3, f32, u64, [Vec3; 4], [f32; 4]) {
+    let zero_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+    let zero_f: [f32; 4] = [0.0f32; 4]
+    let md = rb_seg_aabb_min_dist(p0, p1, box)
+    let dmin = md.0
+    if dmin > r { return (true, v3(0.0f32, 1.0f32, 0.0f32), 0.0f32, 0u64, zero_pts, zero_f) }
+    let pstar = md.2
+    let qstar = md.3
+    if dmin > 0.0f32 {
+        let n = v3_norm(v3_sub(pstar, qstar))
+        let pen = r - dmin
+        let out_pts: [Vec3; 4] = [v3(0.0f32, 0.0f32, 0.0f32); 4]
+        let out_pens: [f32; 4] = [0.0f32; 4]
+        let cnt = 0u64
+        let pen0 = r - v3_dot(v3_sub(p0, qstar), n)
+        if pen0 > 0.0f32 {
+            out_pts[0] = v3_sub(p0, v3_scale(n, r))
+            out_pens[0] = pen0
+            cnt = 1u64
+        }
+        let pen1 = r - v3_dot(v3_sub(p1, qstar), n)
+        if pen1 > 0.0f32 {
+            out_pts[cnt] = v3_sub(p1, v3_scale(n, r))
+            out_pens[cnt] = pen1
+            cnt = cnt + 1u64
+        }
+        if cnt == 0u64 {
+            out_pts[0] = v3_sub(pstar, v3_scale(n, r))
+            out_pens[0] = pen
+            cnt = 1u64
+        }
+        return (false, n, pen, cnt, out_pts, out_pens)
+    }
+    // Deep case: shallowest-face escape (fixed tie order x-lo, x-hi, y-lo,
+    // y-hi, z-lo, z-hi with strict < - sphere-static degenerate parity).
+    let best = 1.0e30f32
+    let mut_n = v3(-1.0f32, 0.0f32, 0.0f32)
+    let mut_anchor = p0
+    let ei = 0u64
+    while ei < 2u64 {
+        let ep = if ei == 0u64 { p0 } else { p1 }
+        let inside = (ep.x >= box.min.x) && (ep.x <= box.max.x) && (ep.y >= box.min.y) && (ep.y <= box.max.y) && (ep.z >= box.min.z) && (ep.z <= box.max.z)
+        if inside {
+            let ex_lo = r + (ep.x - box.min.x)
+            let ex_hi = r + (box.max.x - ep.x)
+            let ey_lo = r + (ep.y - box.min.y)
+            let ey_hi = r + (box.max.y - ep.y)
+            let ez_lo = r + (ep.z - box.min.z)
+            let ez_hi = r + (box.max.z - ep.z)
+            if ex_lo < best { best = ex_lo; mut_n = v3(-1.0f32, 0.0f32, 0.0f32); mut_anchor = ep }
+            if ex_hi < best { best = ex_hi; mut_n = v3(1.0f32, 0.0f32, 0.0f32); mut_anchor = ep }
+            if ey_lo < best { best = ey_lo; mut_n = v3(0.0f32, -1.0f32, 0.0f32); mut_anchor = ep }
+            if ey_hi < best { best = ey_hi; mut_n = v3(0.0f32, 1.0f32, 0.0f32); mut_anchor = ep }
+            if ez_lo < best { best = ez_lo; mut_n = v3(0.0f32, 0.0f32, -1.0f32); mut_anchor = ep }
+            if ez_hi < best { best = ez_hi; mut_n = v3(0.0f32, 0.0f32, 1.0f32); mut_anchor = ep }
+        }
+        ei = ei + 1u64
+    }
+    // p_star escape (p_star is on/in the box when d_min == 0): r + nearest
+    // face distance, same tie order.
+    let px_lo = r + (pstar.x - box.min.x)
+    let px_hi = r + (box.max.x - pstar.x)
+    let py_lo = r + (pstar.y - box.min.y)
+    let py_hi = r + (box.max.y - pstar.y)
+    let pz_lo = r + (pstar.z - box.min.z)
+    let pz_hi = r + (box.max.z - pstar.z)
+    if px_lo < best { best = px_lo; mut_n = v3(-1.0f32, 0.0f32, 0.0f32); mut_anchor = pstar }
+    if px_hi < best { best = px_hi; mut_n = v3(1.0f32, 0.0f32, 0.0f32); mut_anchor = pstar }
+    if py_lo < best { best = py_lo; mut_n = v3(0.0f32, -1.0f32, 0.0f32); mut_anchor = pstar }
+    if py_hi < best { best = py_hi; mut_n = v3(0.0f32, 1.0f32, 0.0f32); mut_anchor = pstar }
+    if pz_lo < best { best = pz_lo; mut_n = v3(0.0f32, 0.0f32, -1.0f32); mut_anchor = pstar }
+    if pz_hi < best { best = pz_hi; mut_n = v3(0.0f32, 0.0f32, 1.0f32); mut_anchor = pstar }
+    let one_pts: [Vec3; 4] = [mut_anchor, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32)]
+    let one_pens: [f32; 4] = [best, 0.0f32, 0.0f32, 0.0f32]
+    return (false, mut_n, best, 1u64, one_pts, one_pens)
+}
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B9: BODY/STATIC REMOVAL API.
+//
+// THE GAP: worlds need to delete bodies/statics at runtime (destroyed props,
+// one-shot platforms, cleanup); v1-B8 had none, and the gap list left the
+// sleep/frozen-obstacle semantics open. This stage lands rigid_remove_body
+// (by stable id) + rigid_remove_static (by index) with every interaction
+// decided, pinned, and documented:
+//
+// INDEX STRATEGY (pinned: COMPACTION, not tombstones). Removal shifts every
+// later index down by one (rebuild-without-slot). Rationale vs the
+// alternatives, measured against this engine's actual index-keyed lanes:
+//   - Tombstones preserve indices but leak capacity (RIGID_MAX_BODIES is the
+//     hard ceiling - a churn-heavy world would fill it with dead slots) AND
+//     complicate EVERY consumer loop (contact build, solver, sleep, cache
+//     matching, CCD scans all would need dead-entry skips - a wide blast
+//     radius against the frozen-path mandate).
+//   - Compaction keeps every loop untouched (the lists simply shrink) at the
+//     cost of index stability. The prop-table defect class (index-keyed
+//     records silently re-attributing after a shift) is neutralized by
+//     EXPLICITLY remapping/purging every index-keyed lane at removal time -
+//     joints and warm-cache fids (below) - and pinning the result with
+//     test-side fid decoding (the R122 sleep-test pattern). Callers holding
+//     RAW INDICES across a removal must re-resolve ids (rigid_index_of) -
+//     the documented contract; callers holding STABLE IDS are unaffected
+//     (ids survive removal; re-add with a freed id works - the id-uniqueness
+//     scan simply no longer sees the removed body).
+//
+// JOINT INTERACTION (pinned: FAIL-CLOSED REFUSAL). Removing a body that any
+// joint references (either side) refuses the WHOLE operation (returns false,
+// zero state change). Rationale: a dangling joint index would corrupt the
+// solver (reads of w.bodies[j.a/j.b] would hit the wrong body post-
+// compaction - exactly the silent-re-attribution class); cascade removal
+// would silently delete caller-owned constraints (a two-body system losing
+// its joint on one side's removal is a semantic surprise). Refusal forces
+// the caller to remove joints explicitly first - there is no joint-removal
+// API yet (joints are add-only in B7), so the practical contract is: joints
+// outlive their bodies OR the body is never removed while jointed. This is
+// the conservative half of the decision space and it is fail-safe by
+// construction.
+// Joint index remap: surviving joints' a/b indices shift down when above the
+// removed index (pure index arithmetic, no semantic change). World-anchored
+// joints (b == RIGID_JOINT_WORLD = 2^64-1) reference no body index on side b;
+// they still block removal of their OWN side-a body (the same rule - a world
+// anchor does not make the joint removable-around).
+//
+// WARM-CACHE INTERACTION (pinned: PURGE + REMAP, never stale). Cache records
+// key on fids that pack body indices; a removed body's index either matches
+// a record's a-index or (dynamic kinds) its partner code - those records DROP
+// (the removed body's impulses die with it; a re-added body starts cold).
+// Records of SURVIVING bodies shift their packed indices down (decode
+// a_idx = fid/1024, partner_code = fid%1024; remap both halves; static codes
+// 128+s and ground 254 are untouched by BODY removal). Static removal drops
+// records keyed 128+s_removed and shifts 128+s' for s' > s_removed; the
+// ground/static-126 fid collision (B5 note) stays disambiguated by the
+// record's KIND during the remap (kinds 4/7 = ground keep code 254; kinds
+// 5/8 decode 128+s). Post-condition (pinned test-side): the post-removal
+// cache contains NO record whose decoded indices reference the removed
+// entities, and every surviving record's fid decodes to the same physical
+// pair as before the removal.
+//
+// SLEEP/FROZEN SEMANTICS (pinned: NO WAKE PROPAGATION - sticky sleep). The
+// gap list left this open; the decision: removing a body wakes NOTHING.
+// Consequences, documented: (a) a body that was asleep against the removed
+// body stays asleep - a "floating sleeper" if it was resting on the removed
+// support (physically odd, but consistent with the sticky-sleep contract:
+// sleep ends only via the existing wake sources - impulses or an active
+// contact partner; contacts rebuild every step so the removed body's
+// contacts simply vanish); (b) removing an AWAKE body changes nothing for
+// its former neighbors' sleep state beyond the ordinary loss of contact
+// (sleep bookkeeping resets their quiet-tick counters naturally next step -
+// no special lane); (c) removing a SLEEPING body is identical to removing
+// an awake one (the frozen-obstacle role dies with the body). Rationale for
+// NOT waking neighbors: contact history is not persisted across steps
+// (contacts rebuild), so "who touched the removed body" is unknowable at
+// removal time without a new last-step-contact lane; waking ALL bodies would
+// be over-broad (it would shatter settled scenes for a removal that touched
+// nothing near them); island-aware wake is the follow-up that closes this
+// class properly (already ranked in the gap list for joint wake).
+//
+// CCD INTERACTION: removed/tombstoned entries cannot appear in the min-
+// feature or sweep scans BY CONSTRUCTION - compaction shrinks the lists the
+// scans iterate (there are no dead entries to skip). The next step's gate
+// decision recomputes from the shrunk scene.
+//
+// DETERMINISM (paramount): removal is a pure function of (world, argument) -
+// same call sequence => same state, element-wise (pinned by the fixed suite's
+// removal-determinism witness and the property suite's seeded removal-order
+// runs). No randomness, no clock, no iteration-order dependence (the rebuild
+// walks insertion order).
+// ============================================================================
+
+/// Purge/remap the warm cache for a removal (B9): `has_body`/`has_static`
+/// flag which entity vanished (the other lane passes -1-equivalent via the
+/// flag). Records referencing the removed entities DROP; surviving records'
+/// packed fids shift down for the compaction. Kind-dispatched exactly like
+/// the builder's pairing (dynamic pairs 3/6/9/10 carry a body partner code;
+/// grounds 4/7 carry 254; statics 5/8 carry 128+s - the kind half resolves
+/// the ground/static-126 fid collision during the remap). priv: the lint's
+/// bool_param_flag advice on a public two-flag helper - file-internal by
+/// construction (only the two removal APIs call it).
+priv fn rb_purge_cache(mut w: RigidWorld, has_body: bool, ri: u64, has_static: bool, rs: u64) {
+    if w.cache.len() == 0u64 { return }
+    let out = Vec.new<RbCacheRec>()
+    let i = 0u64
+    while i < w.cache.len() {
+        let rec = w.cache[i]
+        let ai = rec.fid / 1024u64
+        let pc = rec.fid % 1024u64
+        let drop = false
+        if has_body {
+            if ai == ri { drop = true }
+            if (rec.kind == 3u64) || (rec.kind == 6u64) || (rec.kind == 9u64) || (rec.kind == 10u64) {
+                if pc == ri { drop = true }
+            }
+        }
+        if (!drop) && has_static {
+            if (rec.kind == 5u64) || (rec.kind == 8u64) {
+                let si = pc - 128u64
+                if si == rs { drop = true }
+            }
+        }
+        if !drop {
+            let ai2 = ai
+            let pc2 = pc
+            if has_body {
+                if ai2 > ri { ai2 = ai2 - 1u64 }
+                if (rec.kind == 3u64) || (rec.kind == 6u64) || (rec.kind == 9u64) || (rec.kind == 10u64) {
+                    if pc2 > ri { pc2 = pc2 - 1u64 }
+                }
+            }
+            if has_static {
+                if (rec.kind == 5u64) || (rec.kind == 8u64) {
+                    let si = pc2 - 128u64
+                    if si > rs { pc2 = pc2 - 1u64 }
+                }
+            }
+            out.push(RbCacheRec { fid: ai2 * 1024u64 + pc2, kind: rec.kind, pn: rec.pn, pt1: rec.pt1, pt2: rec.pt2 })
+        }
+        i = i + 1u64
+    }
+    w.cache = out
+}
+
+/// Remove a dynamic body by stable id (B9). SEMANTICS (all pinned in the
+/// stage header): compaction (later indices shift down); FAIL-CLOSED refusal
+/// when any joint references the body (zero state change on refusal);
+/// warm-cache purge/remap (no stale keys); NO wake propagation (sleepers stay
+/// sticky). Returns false on an absent id (and on the joint-refusal path);
+/// true on a successful removal. Deterministic pure function of the inputs.
+pub fn rigid_remove_body(mut w: RigidWorld, id: u64) -> bool {
+    let ix = rigid_index_of(w, id)
+    if ix is .None { return false }
+    if ix is .Some(ri) {
+        // Joint fail-closed gate: ANY joint on EITHER side of the body refuses
+        // the whole removal (no dangling joint references survive compaction).
+        let ji = 0u64
+        while ji < w.joints.len() {
+            let j = w.joints[ji]
+            if (j.a == ri) || (j.b == ri) { return false }
+            ji = ji + 1u64
+        }
+        // Compaction: rebuild without the removed slot (insertion order kept).
+        let nb = Vec.new<RbBody>()
+        let i = 0u64
+        while i < w.bodies.len() {
+            if i != ri { nb.push(w.bodies[i]) }
+            i = i + 1u64
+        }
+        w.bodies = nb
+        // Joint index remap: surviving joints shift indices above the removed
+        // slot (the world sentinel RIGID_JOINT_WORLD = 2^64-1 is never a body
+        // index, and the != guard keeps it out of the comparison).
+        let j = 0u64
+        while j < w.joints.len() {
+            if w.joints[j].a > ri { w.joints[j].a = w.joints[j].a - 1u64 }
+            if (w.joints[j].b != RIGID_JOINT_WORLD) && (w.joints[j].b > ri) { w.joints[j].b = w.joints[j].b - 1u64 }
+            j = j + 1u64
+        }
+        rb_purge_cache(mut w, true, ri, false, 0u64)
+        return true
+    }
+    return false
+}
+
+/// Remove a static AABB collider by INDEX (B9; statics have no id space -
+/// index-keyed by construction, the documented contract). Compaction shifts
+/// later static indices down; warm-cache records keyed 128+s_removed DROP and
+/// 128+s' for s' > s_removed shift (kind-dispatched, the ground/static-126
+/// fid collision resolved by the record kind). Joints never reference statics
+/// (world anchors are points), so no joint interaction exists. Returns false
+/// on an out-of-range index. Deterministic pure function of the inputs.
+pub fn rigid_remove_static(mut w: RigidWorld, s: u64) -> bool {
+    if s >= w.statics.len() { return false }
+    let ns = Vec.new<AABB3>()
+    let i = 0u64
+    while i < w.statics.len() {
+        if i != s { ns.push(w.statics[i]) }
+        i = i + 1u64
+    }
+    w.statics = ns
+    rb_purge_cache(mut w, false, 0u64, true, s)
+    return true
+}
+
+// ============================================================================
 // STAGE 5 - state serialization surface (complete).
 //
 // PRIMARY path (landed with stage 1): rigid_snapshot/rigid_restore - exact
@@ -3270,7 +4057,11 @@ pub fn rigid_state_vec(w: RigidWorld) -> Vec<u64> {
         out.push(rb_state_flag(b.sleeping))
         out.push(b.sleep_ticks)
         out.push(rb_state_flag(b.had_contact))
-        if b.shape == RB_SHAPE_BOX {
+        if (b.shape == RB_SHAPE_BOX) || (b.shape == RB_SHAPE_CAPSULE) {
+            // B8: capsules append the SAME 4 shape lanes as boxes (shape flag
+            // + milli(half_extents.xyz) - the segment half-vector; the radius
+            // already rides the pinned 27-lane base). Sphere-only worlds keep
+            // the pinned 27-lane layout exactly (the fixed suite pins it).
             out.push(b.shape)
             out.push(rb_state_milli(b.half_extents.x))
             out.push(rb_state_milli(b.half_extents.y))

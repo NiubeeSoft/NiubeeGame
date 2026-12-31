@@ -671,6 +671,153 @@
 #          machine - the standing header note). The callback install follows
 #          the same per-file pattern (host.m x2 sites: windowed + offscreen
 #          init; host_linux.c x1; host_win.c x1).
+#          ARC C MRT DEEPENING EXTENSION (MULTIPLE RENDER TARGETS - the
+#          shader arc's documented gap item 3): section V runs LAST (R101-
+#          R117 neutrality convention). The host mesh lane gains an OPT-IN
+#          TWO-TARGET pipeline variant: ONE draw writes the scene color into
+#          target 0 AND an auxiliary debug view into target 1. CONVENTIONS
+#          (render3d_common.h's MRT section authoritative): target 0 = scene
+#          BGRA8Unorm UNCHANGED (the MRT fragment stage REPLICATES fs_mesh's
+#          shading verbatim - albedo + Lambert + shadow factor - so target 0's
+#          content is byte-identical to the binary variant's output for the
+#          same scene: the neutrality-within-MRT oracle); target 1 = the
+#          module-owned auxiliary BGRA8Unorm (g_3d_mrt_aux, created lazily
+#          from the init-fixed dimensions - the g_3d_depth lifecycle pattern;
+#          content = the normal-debug view vec4f(i.nrm, 1.0), raw components,
+#          UNORM clamping negatives - every witness uses non-negative axis
+#          normals so the oracle bytes are exact). FORMAT CHOICE (BGRA8Unorm
+#          over R32Float): house-format consistency; the existing copy/
+#          readback machinery replicates 1:1 (4 bytes/px, 256-aligned bpr,
+#          CopyDst|MapRead staging, the R99 submit->map->poll->copy->unmap
+#          ordering) - ZERO new readback shapes; exact integral byte oracles
+#          (the palette-probe precedent). Fragment entry "fs_mrt" (NH3D_MRT_
+#          FS_ENTRY) in the naga v29-verified STRUCT-RETURN shape:
+#          @fragment fn fs_mrt(i: VsOut) -> FragOut with FragOut { @location(0)
+#          c0: vec4f, @location(1) c1: vec4f } - the comma-separated multi-
+#          value return syntax is NOT implemented in naga v29 (Phase-0 probe
+#          finding). Vertex stage + bindings: FIXED - the MRT source REUSES
+#          kUserShaderPrelude VERBATIM (vs_mesh + the six-binding table; the
+#          content is lane-agnostic despite the name - single source of truth
+#          across the user + MRT lanes). Clear values: on clear_first=1 the
+#          aux attachment clears to (0,0,0,1) (the cleared-background witness);
+#          depth: the standing Depth32Float attachment UNCHANGED (probe-
+#          verified coexisting with two color attachments).
+#          PHASE-0 PROBE RECORD (wgpu-native v29.0.1, macOS arm64 / real
+#          Metal; the throwaway probe preceded ALL shipping code - the house
+#          probe-first discipline; each mode its own process): (1) WGSL SHAPE:
+#          naga v29 REJECTS the comma-separated multi-value return ("expected
+#          `{`, found `,`"); the STRUCT RETURN with @location fields validates
+#          clean (module creation leaves the error counter untouched). (2)
+#          PIPELINE/PASS SHAPE: targetCount=2 + colorAttachmentCount=2 + the
+#          Depth32Float attachment ALL VALIDATE on real Metal; a dual
+#          copyTextureToBuffer readback (BOTH targets in ONE encoder) returns
+#          exact bytes (T0=(255,102,51,255), T1=(0,255,0,255)); the counter
+#          stays clean across every creation window (the gate sanity). (3)
+#          PER-ATTACHMENT BLEND STATE: each WGPUColorTargetState.blend applies
+#          to EXACTLY its own attachment (additive on t0: clear 0.2 + write
+#          0.2 = 0.4 -> byte 102 EXACT; none on t1: direct store 0.2 -> 51; a
+#          leaked blend would give 153). The MRT variant ships NO blend state
+#          (store-only, like every existing variant). (4) FORMAT FLEXIBILITY:
+#          an R32Float target 1 validates + reads back exact f32 (0.5) - the
+#          future scalar-view refinement is feasible (gap list). (5)
+#          COMPOSITION EVIDENCE (the user-lane decision driver): a SINGLE-
+#          output fragment against a 2-target pipeline validates CLEAN at
+#          every stage in v29 (pipeline/draw/submit/poll - wgpu does NOT
+#          validate the output count), and the readback shows target 0
+#          receiving the fragment output while target 1 holds ONLY the clear
+#          value (0,0,0,255) - composition is technically possible but yields
+#          a MEANINGLESS auxiliary view and relies on undocumented leniency -
+#          REJECTED in favor of the fixed-convention decision. (6) BIND-GROUP
+#          REQUIREMENT: wgpu requires the layout-declared bind group bound at
+#          draw time even for subset-binding shaders ("expects a BindGroup to
+#          be set at index 0" - a capturable Finish-time error, then a Path-B
+#          submit panic if used anyway); the MRT lane binds the SHARED groups
+#          (g_3d_bg / g_3d_bg1) like every main-pipeline variant, so this is
+#          moot for it. (7) DUAL-PATH MECHANISM RE-CONFIRMED (the R117 Phase-0
+#          finding held): Path-A validation errors fire the device callback
+#          SYNCHRONOUSLY inside the failing call (capturable; e.g. at
+#          wgpuCommandEncoderFinish) and failed creations return NON-NULL
+#          handles; Path-B panics (wgpuQueueSubmit) abort regardless of any
+#          callback.
+#          PRECEDENCE (documented decision): MRT > USER > PBR > cascade > PCF >
+#          binary. When the MRT knob is ON, the MRT variant supersedes ALL
+#          other fragment variants AND changes the pass shape (two color
+#          attachments); the user/PBR/cascade/PCF knobs are IGNORED for main-
+#          mesh draws while MRT is ON (the established knob-exclusion pattern:
+#          "While PBR is ON the PCF knob is ignored"). Rationale: (a) the user
+#          WGSL contract is SINGLE-output - composing it with MRT would rely on
+#          wgpu's undocumented output-count leniency and yield a meaningless
+#          (clear-valued) auxiliary view (probe finding 5); (b) fixed
+#          conventions are the house core - MRT needs a deterministic built-in
+#          stage that writes BOTH outputs; (c) target 0 replicates fs_mesh
+#          byte-exactly, so the MRT frame's scene channel stays comparable to
+#          every non-MRT frame. Both knobs may sit ON simultaneously (MRT wins)
+#          - no refusal needed, no hidden interaction.
+#          FAILURE CONTRACT (inherited from Arc C verbatim): the MRT aux-
+#          texture/module/pipeline creation windows are EACH wrapped in the
+#          error-counter gate (nh3d_error_gen snapshot around the call): ANY
+#          Path-A error inside a window FAILS THE DRAW CLOSED (rc 1), the
+#          handles (even non-NULL) are RELEASED and NEVER used, the diagnostic
+#          is logged, the default lanes untouched. The lane LATCHES its first
+#          creation failure (g_3d_mrt_failed - no per-frame retry churn); an
+#          OFF->ON knob transition clears the latch (the recovery path - a
+#          failed ensure never stored a pipeline, so there is nothing to
+#          release). Residual Path-B classes remain abort-by-design and
+#          unreachable from this lane (no map/submit operations of its own
+#          beyond the proven readback ordering; draws reuse the proven pass
+#          shape). CAP-BIT DECISION: NO new capability bit (round-101..109
+#          precedent - no new resource/usage SHAPE on any pre-existing
+#          resource; the aux texture is a NEW module-owned resource created
+#          lazily, failing closed within the draw). Prerequisite: cap bit0.
+#          RESIZE: the aux view is a render-pass ATTACHMENT read fresh per
+#          pass - never captured in a bind group - so the round-104 twelve-site
+#          resize rebuild list is UNTOUCHED and the MRT lane adds ZERO new
+#          capture sites (like the user lane). The aux texture follows the
+#          g_3d_depth lifecycle (created once from the init-fixed dimensions;
+#          runtime-resize support is a gap-list refinement).
+#          SECTION V WITNESSES: V0 PRE-LANE refusal (readback BEFORE the first
+#          MRT draw returns 0 - the aux texture is NULL, the U2-precedent
+#          fail-closed form; sections A-U never enable MRT, so the lane is
+#          genuinely not live at V's start) + hygiene. V1 MRT-ON draw: target
+#          0 via composite == the U0 baseline BYTE-IDENTICAL (framediff=0
+#          element-wise - neutrality-within-MRT, the fs_mesh replication
+#          proven); aux readback: center pixel EXACT (255,0,0,255) [quad
+#          normal (0,0,1) -> vec4f(0,0,1,1) -> BGRA] + cleared-background
+#          corner EXACT (0,0,0,255) + the error counter UNCHANGED across the
+#          whole creation+draw window (the clean-lane gate sanity - no Path-A
+#          error fires in normal operation). V2 DUAL-READBACK INDEPENDENCE:
+#          the aux frame DIFFERS from the scene frame (framediff>0 - the aux
+#          is a distinct texture, not an alias; teeth) + the aux double-read
+#          is identity (framediff=0 - readback stability). V3 PRECEDENCE: user
+#          ON (constant shader re-registered) + PBR ON (distinctive material)
+#          + MRT ON -> the MRT variant WINS: frame == the U0 baseline
+#          (framediff=0) and DIFFERS from U3's user-wins frame (framediff>0 -
+#          teeth); the aux keeps the normal-debug content (the user constant
+#          color appears nowhere). V4 DETERMINISM: double-run framediff=0 on
+#          BOTH targets. V5 NEUTRALITY: knob-off redraw == the U0 baseline
+#          (framediff=0 - the MRT variant exists but the default path is
+#          untouched). V6 REFUSALS: enabled outside {0,1} -> rc 1; readback
+#          NULL out / max_bytes=0 -> 0; behavioral no-mutation (the post-
+#          refusal MRT draw still renders the oracle frame). First green run:
+#          ALL sections A-V green, exactly 1 captured diagnostic (the U2
+#          invalid-shader compile - the MRT lane adds ZERO diagnostics: its
+#          creation windows are clean by construction). TEETH (mutation
+#          checks, fired + reverted during the round - recorded in the arc
+#          report): see the MRT teeth records below. PER-HOST WRAPPER FIELD
+#          AUDIT (R102 lesson, verified per file NOT a mechanical copy): mac/
+#          linux nh3d_use_mrt_3d / nh3d_mrt_readback_3d fill h.width/h.height
+#          from NHCtx/LHCtx ow/oh (cast u32); win from client_w/client_h
+#          (native u32, NO cast) - each copied from ITS OWN file's Arc C
+#          user-shader wrapper. Win/linux status: pattern-verified against
+#          each file's own wrappers + context struct; NOT compiled here (the
+#          mac leg is the primary verification platform; win-offscreen
+#          readback gap + no linux toolchain on this machine - the standing
+#          header note). No new device-callback install sites (the MRT lane
+#          rides the R117 engine-wide callback). package.blood ffi.symbols
+#          allowlist extended with nh3d_use_mrt_3d + nh3d_mrt_readback_3d
+#          (the R104 lesson). Demo consumer: experiments/mrt-demo +
+#          scripts/mrt-demo-check.sh (palette probes, neutrality framediff=0,
+#          precedence, determinism, invalid-knob refusal, BMP byte-identity).
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -1577,6 +1724,11 @@ extern int nh3d_shadow_cascade_readback_at_3d(float *out, uint64_t max_samples, 
 // latch froze it).
 extern int nh3d_set_user_shader_3d(const uint8_t *src, uint64_t len);
 extern int nh3d_use_user_shader_3d(int enabled);
+// Arc C MRT deepening: the two-target knob + the auxiliary-target readback
+// (COUNT form: bytes written >0, or 0 = refusal/failure). Hand-declared like
+// every other host extern in this harness (no header include).
+extern int nh3d_use_mrt_3d(int enabled);
+extern int nh3d_mrt_readback_3d(uint8_t *out, uint64_t max_bytes);
 extern int nh3d_error_gen(void);
 // Mirrors NH3D_USER_SHADER_MAX (render3d_common.h) - the harness declares its
 // externs by hand (no header include), so the cap constant is mirrored here.
@@ -5488,6 +5640,172 @@ int main(int argc, char **argv) {
     // Terminal hygiene: knob off + no registered source dependency (the
     // registration itself is harmless CPU state; the knob goes OFF).
     CHECK(nh3d_use_user_shader_3d(0) == 0, "U6 disable rc");
+
+    // V. Arc C MRT deepening: multiple render targets. Runs LAST (R101-R117
+    // neutrality convention). The shader arc's documented gap item 3 closed:
+    // ONE draw writes the scene color into target 0 AND an auxiliary debug
+    // view into target 1 through a dedicated two-target pipeline variant -
+    // with the R117 fail-closed contract inherited verbatim (counter-gated
+    // creation windows + latch) and dual-readback oracle verification.
+    // Witnesses:
+    // V0 pre-lane refusal (readback BEFORE the first MRT draw -> 0: the aux
+    // texture is NULL; sections A-U never enable MRT, so the lane is genuinely
+    // not live here - the U2-precedent fail-closed form); V1 MRT-ON draw:
+    // target 0 via composite == the U0 baseline BYTE-IDENTICAL (framediff=0 -
+    // neutrality-within-MRT, the fs_mesh replication proven) + aux readback
+    // center EXACT (255,0,0,255) [normal (0,0,1) -> vec4f(0,0,1,1) -> BGRA] +
+    // cleared-background corner EXACT (0,0,0,255) + the error counter
+    // UNCHANGED across the creation+draw window (clean-lane gate sanity);
+    // V2 dual-readback independence (aux != scene, framediff>0 - teeth; aux
+    // double-read identity); V3 precedence (user+PBR+MRT all ON -> MRT wins:
+    // frame == baseline, differs from U3's user-wins frame - teeth); V4
+    // determinism (double-run framediff=0 on BOTH targets); V5 neutrality
+    // (knob-off redraw == baseline); V6 refusals (enabled outside {0,1} ->
+    // rc 1; readback NULL/max=0 -> 0; behavioral no-mutation).
+    //
+    // V0. PRE-LANE refusal: the MRT lane is not live yet (no MRT-enabled draw
+    // has run in this process), so the aux texture is NULL and the readback
+    // must refuse closed with 0 (never garbage).
+    static uint8_t vpre[W * H * 4];
+    memset(vpre, 0xA5, sizeof(vpre));
+    CHECK(nh3d_mrt_readback_3d(vpre, sizeof(vpre)) == 0, "V0 pre-lane readback refused (0)");
+
+    // V1. MRT-ON draw: the lazy two-target creation happens HERE (gated). The
+    // scene channel (target 0, via composite) must be BYTE-IDENTICAL to the
+    // U0 baseline (the fs_mesh computation replicated verbatim), and the aux
+    // target must carry the normal-debug content at the probed pixels. The
+    // error counter must stay UNCHANGED across the whole window (the clean-
+    // lane gate sanity: no Path-A error fires in normal operation).
+    int vgen0 = nh3d_error_gen();
+    CHECK(nh3d_use_mrt_3d(1) == 0, "V1 MRT enable rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "V1 MRT draw rc");
+    CHECK(nh_composite() == 0, "V1 MRT composite");
+    static uint8_t vmrt[W * H * 4];
+    CHECK(nh_copy_pixels(vmrt, (size_t)(W * H * 4)) == 0, "V1 MRT copy");
+    static uint8_t vaux[W * H * 4];
+    CHECK(nh3d_mrt_readback_3d(vaux, sizeof(vaux)) == (int)sizeof(vaux), "V1 aux readback count");
+    CHECK(nh3d_error_gen() == vgen0, "V1 error counter UNCHANGED (clean creation+draw - gate sanity)");
+    // Neutrality-within-MRT: target 0 == the U0 baseline (element-wise).
+    int vdiff1 = 0;
+    for (size_t k = 0; k < sizeof(ubase); k++) { if (ubase[k] != vmrt[k]) vdiff1++; }
+    printf("[hdcheck] V1 neutrality framediff=%d\n", vdiff1);
+    CHECK(vdiff1 == 0, "V1 target 0 BYTE-IDENTICAL to the U0 baseline (neutrality-within-MRT)");
+    // Aux center: the quad's normal is EXACTLY (0,0,1) everywhere (constant
+    // interpolant) -> vec4f(0,0,1,1) -> BGRA (255,0,0,255) EXACTLY.
+    CHECK(UPXC(vaux, 32, 32, 0) == 255 && UPXC(vaux, 32, 32, 1) == 0 &&
+          UPXC(vaux, 32, 32, 2) == 0 && UPXC(vaux, 32, 32, 3) == 255,
+          "V1 aux center normal-debug oracle EXACT (255,0,0,255)");
+    // Cleared background: the corner (outside the quad) reads the aux clear
+    // value (0,0,0,1) -> BGRA (0,0,0,255) EXACTLY.
+    CHECK(UPXC(vaux, 2, 2, 0) == 0 && UPXC(vaux, 2, 2, 1) == 0 &&
+          UPXC(vaux, 2, 2, 2) == 0 && UPXC(vaux, 2, 2, 3) == 255,
+          "V1 aux cleared-background oracle EXACT (0,0,0,255)");
+
+    // V2. DUAL-READBACK INDEPENDENCE: the aux frame must DIFFER from the
+    // scene frame (the aux is a distinct texture, not an alias of the scene
+    // target - THE TEETH: an aliased readback would make every aux oracle
+    // vacuous), and the aux double-read must be identity (readback stability).
+    int vdiff2 = 0;
+    for (size_t k = 0; k < sizeof(ubase); k++) { if (ubase[k] != vaux[k]) vdiff2++; }
+    printf("[hdcheck] V2 aux-vs-scene framediff=%d\n", vdiff2);
+    CHECK(vdiff2 > 0, "V2 aux frame differs from the scene frame (distinct texture - teeth)");
+    static uint8_t vaux2[W * H * 4];
+    CHECK(nh3d_mrt_readback_3d(vaux2, sizeof(vaux2)) == (int)sizeof(vaux2), "V2 aux re-read count");
+    int vdiff2b = 0;
+    for (size_t k = 0; k < sizeof(vaux); k++) { if (vaux[k] != vaux2[k]) vdiff2b++; }
+    printf("[hdcheck] V2 aux double-read framediff=%d\n", vdiff2b);
+    CHECK(vdiff2b == 0, "V2 aux double-read BYTE-IDENTICAL (readback stability)");
+
+    // V3. PRECEDENCE (MRT > USER > PBR > cascade > PCF > binary): with the
+    // USER knob ON (the constant shader re-registered over U1c's source) and
+    // PBR ON (distinctive material), the MRT variant STILL WINS - the frame
+    // stays byte-identical to the U0 baseline and DIFFERS from U3's user-wins
+    // frame (THE TEETH: the precedence assert has a distinguishable contrast
+    // reference). The aux keeps the normal-debug content (the user constant
+    // color appears nowhere).
+    CHECK(nh3d_set_user_shader_3d((const uint8_t *)uWgslConst, strlen(uWgslConst)) == 0, "V3 user re-set rc");
+    CHECK(nh3d_use_user_shader_3d(1) == 0, "V3 user enable rc");
+    CHECK(nh3d_set_material_3d(0.9f, 0.1f, 0.1f, 1.0f, 0.1f) == 0, "V3 material rc");
+    CHECK(nh3d_set_material_pbr_3d(1) == 0, "V3 PBR on rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "V3 precedence draw rc");
+    CHECK(nh_composite() == 0, "V3 precedence composite");
+    static uint8_t vprec[W * H * 4];
+    CHECK(nh_copy_pixels(vprec, (size_t)(W * H * 4)) == 0, "V3 precedence copy");
+    static uint8_t vaux3[W * H * 4];
+    CHECK(nh3d_mrt_readback_3d(vaux3, sizeof(vaux3)) == (int)sizeof(vaux3), "V3 aux readback count");
+    int vdiff3 = 0;
+    for (size_t k = 0; k < sizeof(ubase); k++) { if (ubase[k] != vprec[k]) vdiff3++; }
+    printf("[hdcheck] V3 precedence-vs-baseline framediff=%d\n", vdiff3);
+    CHECK(vdiff3 == 0, "V3 MRT wins with user+PBR also ON (frame == baseline)");
+    int vdiff3b = 0;
+    for (size_t k = 0; k < sizeof(uboth); k++) { if (uboth[k] != vprec[k]) vdiff3b++; }
+    printf("[hdcheck] V3 precedence-vs-user-wins framediff=%d\n", vdiff3b);
+    CHECK(vdiff3b > 0, "V3 precedence frame differs from U3's user-wins frame (teeth)");
+    // The user constant color (BGRA 255,102,51,255) must NOT appear at the
+    // center of the aux target (the user stage was bypassed entirely).
+    CHECK(!(UPXC(vaux3, 32, 32, 0) == 255 && UPXC(vaux3, 32, 32, 1) == 102 &&
+            UPXC(vaux3, 32, 32, 2) == 51),
+          "V3 user bytes absent from the aux target (MRT stage bypassed the user lane)");
+    // Restore hygiene: user off + PBR off + material defaults.
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "V3 user disable rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "V3 PBR off rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "V3 material restore rc");
+
+    // V4. DETERMINISM: the same MRT frame twice is byte-identical on BOTH
+    // targets (no clock/state drift in the lane; the double-run discipline).
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "V4 run1 rc");
+    CHECK(nh_composite() == 0, "V4 run1 composite");
+    static uint8_t vd1[W * H * 4];
+    CHECK(nh_copy_pixels(vd1, (size_t)(W * H * 4)) == 0, "V4 run1 copy");
+    static uint8_t vauxd[W * H * 4];
+    CHECK(nh3d_mrt_readback_3d(vauxd, sizeof(vauxd)) == (int)sizeof(vauxd), "V4 aux readback count");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "V4 run2 rc");
+    CHECK(nh_composite() == 0, "V4 run2 composite");
+    static uint8_t vd2[W * H * 4];
+    CHECK(nh_copy_pixels(vd2, (size_t)(W * H * 4)) == 0, "V4 run2 copy");
+    static uint8_t vauxd2[W * H * 4];
+    CHECK(nh3d_mrt_readback_3d(vauxd2, sizeof(vauxd2)) == (int)sizeof(vauxd2), "V4 aux readback count 2");
+    int vdiff4 = 0, vdiff4b = 0;
+    for (size_t k = 0; k < sizeof(vd1); k++) { if (vd1[k] != vd2[k]) vdiff4++; if (vauxd[k] != vauxd2[k]) vdiff4b++; }
+    printf("[hdcheck] V4 determinism scene framediff=%d aux framediff=%d\n", vdiff4, vdiff4b);
+    CHECK(vdiff4 == 0 && vdiff4b == 0, "V4 double-run BYTE-IDENTICAL on BOTH targets (determinism)");
+
+    // V5. NEUTRALITY: knob OFF redraws BYTE-IDENTICAL to the U0 baseline (the
+    // standing-baseline convention; the MRT variant exists but the default
+    // path is untouched - the round-103 variant-isolation precedent, pinned
+    // empirically here AFTER the MRT lane has been exercised).
+    CHECK(nh3d_use_mrt_3d(0) == 0, "V5 MRT disable rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "V5 neutrality draw rc");
+    CHECK(nh_composite() == 0, "V5 neutrality composite");
+    static uint8_t vneu[W * H * 4];
+    CHECK(nh_copy_pixels(vneu, (size_t)(W * H * 4)) == 0, "V5 neutrality copy");
+    int vdiff5 = 0;
+    for (size_t k = 0; k < sizeof(ubase); k++) { if (ubase[k] != vneu[k]) vdiff5++; }
+    printf("[hdcheck] V5 neutrality framediff=%d\n", vdiff5);
+    CHECK(vdiff5 == 0, "V5 knob-off redraw BYTE-IDENTICAL to the U0 baseline");
+
+    // V6. REFUSAL battery (fail-closed, no mutation): enabled outside {0,1}
+    // -> rc 1; readback NULL out / max_bytes=0 -> 0. Behavioral no-mutation:
+    // after the refusals, re-enabling the MRT knob draws the oracle frame
+    // again (every refusal changed nothing).
+    CHECK(nh3d_use_mrt_3d(2) == 1, "V6 enabled=2 refused");
+    CHECK(nh3d_use_mrt_3d(-1) == 1, "V6 enabled=-1 refused");
+    CHECK(nh3d_mrt_readback_3d(NULL, 10) == 0, "V6 readback NULL out refused");
+    CHECK(nh3d_mrt_readback_3d(vpre, 0) == 0, "V6 readback max=0 refused");
+    CHECK(nh3d_use_mrt_3d(1) == 0, "V6 re-enable rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "V6 post-refusal draw rc");
+    CHECK(nh_composite() == 0, "V6 post-refusal composite");
+    static uint8_t vref[W * H * 4];
+    CHECK(nh_copy_pixels(vref, (size_t)(W * H * 4)) == 0, "V6 post-refusal copy");
+    static uint8_t vauxr[W * H * 4];
+    CHECK(nh3d_mrt_readback_3d(vauxr, sizeof(vauxr)) == (int)sizeof(vauxr), "V6 aux readback count");
+    int vdiff6 = 0, vdiff6b = 0;
+    for (size_t k = 0; k < sizeof(vd1); k++) { if (vd1[k] != vref[k]) vdiff6++; if (vauxd[k] != vauxr[k]) vdiff6b++; }
+    printf("[hdcheck] V6 refusal no-mutation scene framediff=%d aux framediff=%d\n", vdiff6, vdiff6b);
+    CHECK(vdiff6 == 0 && vdiff6b == 0, "V6 refusals changed nothing (both targets intact)");
+    // Terminal hygiene: the MRT knob goes OFF (the lane's resources are
+    // harmless module state; the knob goes OFF like every other lane).
+    CHECK(nh3d_use_mrt_3d(0) == 0, "V6 MRT disable rc");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

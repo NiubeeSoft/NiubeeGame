@@ -1627,4 +1627,181 @@ int nh3d_set_user_shader(const Nh3dHost *h, const char *src, uint64_t len);
 /// Single-threaded-main assumption matches the lane.
 int nh3d_use_user_shader(const Nh3dHost *h, int enabled);
 
+// ---- Arc C deepening: multiple render targets (MRT) --------------------------
+// The shader arc's documented gap item 3 closed ("MRT: single BGRA8Unorm target
+// only (house convention); MRT needs new pipeline shapes + conventions"). The
+// host mesh lane gains an OPT-IN two-target pipeline variant: ONE draw writes
+// the scene color into target 0 AND an auxiliary debug view into target 1,
+// with FIXED conventions, the R117 fail-closed failure contract inherited
+// verbatim (device error callback + counter-gated creation windows + latch),
+// and dual-readback oracle verification (scripts/host-depth-check.sh section
+// V). Additive: no existing symbol/signature changes; the MRT module is NEVER
+// compiled unless the knob is first enabled (the round-103 variant-isolation
+// precedent).
+//
+// PHASE-0 PROBE RECORD (wgpu-native v29.0.1, macOS arm64 / real Metal; the
+// throwaway probe preceded ALL shipping code - the house probe-first
+// discipline):
+//   - WGSL SHAPE: naga v29 REJECTS the comma-separated multi-value return
+//     (`-> @location(0) vec4f, @location(1) vec4f` -> parse error "expected
+//     `{`, found `,`"). The VERIFIED MRT shape is a STRUCT RETURN whose fields
+//     carry the @location attributes:
+//         struct FragOut { @location(0) c0: vec4f, @location(1) c1: vec4f };
+//         @fragment fn fs_mrt(i: VsOut) -> FragOut { ... return o; }
+//     (module creation clean - the error counter untouched).
+//   - PIPELINE/PASS SHAPE: WGPUFragmentState.targetCount=2 with two
+//     WGPUColorTargetState entries + WGPURenderPassDescriptor.colorAttachment
+//     Count=2 + the standing Depth32Float attachment: ALL VALIDATE on real
+//     Metal; a dual copyTextureToBuffer readback (BOTH targets in ONE encoder)
+//     returns exact bytes; the error counter stays clean across every creation
+//     window (the gate sanity).
+//   - PER-ATTACHMENT BLEND STATE: each WGPUColorTargetState.blend applies to
+//     EXACTLY its own attachment (additive on target 0 + none on target 1:
+//     t0 = clear+write sum EXACT, t1 = direct store EXACT - a leaked blend
+//     would have produced a third value). The MRT variant ships NO blend state
+//     on either target (store-only, like every existing variant).
+//   - FORMAT FLEXIBILITY: an R32Float target 1 validates + reads back exact
+//     f32 (the future scalar-view refinement is feasible; see the gap list).
+//   - COMPOSITION EVIDENCE (the user-lane decision driver): a SINGLE-output
+//     fragment against a 2-target pipeline validates CLEAN at every stage in
+//     v29 (pipeline/draw/submit/poll - wgpu does NOT validate the output
+//     count), and the readback shows target 0 receiving the fragment output
+//     while target 1 holds ONLY the clear value. Composition is therefore
+//     technically possible but yields a MEANINGLESS auxiliary view and relies
+//     on undocumented leniency - rejected in favor of the fixed-convention
+//     decision below.
+//   - BIND-GROUP REQUIREMENT: wgpu requires the layout-declared bind group to
+//     be bound at draw time even when the shader uses a binding SUBSET ("the
+//     current set RenderPipeline expects a BindGroup to be set at index 0" -
+//     a capturable Finish-time error, then a Path-B submit panic if used
+//     anyway). The MRT lane binds the SHARED groups (g_3d_bg / g_3d_bg1) like
+//     every main-pipeline variant, so this is moot for it.
+//   - DUAL-PATH MECHANISM RE-CONFIRMED (the R117 Phase-0 finding held): Path-A
+//     validation errors fire the device callback SYNCHRONOUSLY inside the
+//     failing call (capturable; e.g. at wgpuCommandEncoderFinish) and failed
+//     creations return NON-NULL handles; Path-B panics (wgpuQueueSubmit) abort
+//     regardless of any callback.
+//
+// CONVENTIONS TABLE (fixed; extends the Arc C table above):
+//   - TARGET 0: the SCENE COLOR - BGRA8Unorm, UNCHANGED (h->scene_view; every
+//     existing lane keeps drawing into exactly this target). The MRT fragment
+//     stage REPLICATES fs_mesh's shading computation VERBATIM (albedo sample +
+//     Lambert + shadow-factor multiply with the shared BiasU), so target 0's
+//     content is byte-identical to the binary variant's output for the same
+//     scene (the neutrality-within-MRT oracle, section V).
+//   - TARGET 1: the AUXILIARY view - BGRA8Unorm, MODULE-OWNED (g_3d_mrt_aux,
+//     created lazily at the first MRT draw from h->width/h->height, usage
+//     RenderAttachment|CopySrc - the g_3d_depth lifecycle pattern: hosts in
+//     this repo never resize the scene target, ow/oh are init-fixed). Content:
+//     the NORMAL-DEBUG view vec4f(i.nrm, 1.0) (raw normal components; the
+//     UNORM domain clamps negative components to 0 - every current witness
+//     uses non-negative axis normals so the oracle bytes are exact; the full
+//     [-1,1] mapped debug view is a documented gap-list refinement). FORMAT
+//     CHOICE RATIONALE (BGRA8Unorm over R32Float): house-format consistency;
+//     the existing copy/readback machinery replicates 1:1 (4 bytes/px,
+//     256-aligned bytesPerRow, CopyDst|MapRead staging, the R99 submit->map->
+//     poll->copy->unmap ordering) - ZERO new readback shapes; exact integral
+//     byte oracles (the palette-probe precedent, no UNORM rounding ambiguity).
+//     What it enables today: debug views (normal/velocity visualization),
+//     overlay composition; deferred G-buffers can start from a color-typed
+//     auxiliary. The R32Float scalar view is probe-verified feasible (gap
+//     list).
+//   - FRAGMENT ENTRY POINT: the conventional name "fs_mrt" (NH3D_MRT_FS_ENTRY),
+//     struct-return shape (the naga v29-verified MRT shape above):
+//         @fragment fn fs_mrt(i: VsOut) -> FragOut
+//     where FragOut = { @location(0) c0: vec4f, @location(1) c1: vec4f }.
+//   - VERTEX STAGE + BINDINGS: FIXED - the module supplies them; the MRT
+//     source REUSES kUserShaderPrelude VERBATIM (the main pipeline's vs_mesh +
+//     the six-binding table - the content is lane-agnostic despite the name),
+//     so the stride-32 vertex convention and bindings 0-5 are IDENTICAL to
+//     every other main-pipeline variant (fs_mrt consumes all six: the target-0
+//     replication needs the full fs_mesh computation).
+//   - CLEAR VALUES: on clear_first=1 the scene attachment clears to the
+//     standing (0.012, 0.012, 0.024, 1) and the AUX attachment clears to
+//     (0, 0, 0, 1) (black opaque - the documented cleared-background witness);
+//     on clear_first=0 both LOAD (multi-mesh composition, like the scene).
+//   - DEPTH: the standing Depth32Float depth-stencil attachment (Less, write
+//     enabled, stencil disabled) - UNCHANGED (probe-verified coexisting with
+//     the two color attachments).
+//
+// PRECEDENCE (documented decision): MRT > USER > PBR > cascade > PCF > binary.
+// When the MRT knob is ON, the MRT variant supersedes ALL other fragment
+// variants AND changes the pass shape (two color attachments); the user/PBR/
+// cascade/PCF knobs are IGNORED for main-mesh draws while MRT is ON (the
+// established knob-exclusion pattern: "While PBR is ON the PCF knob is
+// ignored"). Rationale: (a) the user WGSL contract is SINGLE-output - composing
+// it with MRT would rely on wgpu's undocumented output-count leniency and
+// yield a meaningless (clear-valued) auxiliary view (the probe evidence
+// above); (b) fixed conventions are the house core - MRT needs a deterministic
+// built-in stage that writes BOTH outputs; (c) target 0 replicates fs_mesh
+// byte-exactly, so the MRT frame's scene channel stays comparable to every
+// non-MRT frame (the neutrality-within-MRT oracle). Both knobs may sit ON
+// simultaneously (MRT wins) - no refusal needed, no hidden interaction.
+//
+// FAILURE CONTRACT (inherited from the Arc C section verbatim): the MRT
+// module/pipeline/aux-texture creation windows are EACH wrapped in the
+// error-counter gate (nh3d_error_gen snapshot around the call): ANY Path-A
+// error inside a window FAILS THE DRAW CLOSED (rc 1), the handles (which v29
+// may return NON-NULL even on failure) are RELEASED and NEVER used, the
+// diagnostic is logged by the device callback, and the default lanes are
+// untouched. The lane LATCHES its first creation failure (g_3d_mrt_failed -
+// no per-frame retry churn, one diagnostic per failure); an OFF->ON knob
+// transition clears the latch (the recovery path - a failed ensure never
+// stored a pipeline, so there is nothing to release). Residual Path-B classes
+// remain abort-by-design and unreachable from this lane (the MRT surface adds
+// no map/submit operations of its own beyond the proven readback ordering,
+// and its draws reuse the proven pass shape).
+//
+// CAP-BIT DECISION (round-101..109 precedent): NO new capability bit. The MRT
+// variant adds no new resource/usage SHAPE on any PRE-EXISTING resource (it
+// binds the SAME six core resources and writes the SAME scene target); its
+// auxiliary texture is a NEW module-owned resource created LAZILY and fails
+// closed within the draw (the isolation precedent). Prerequisite: cap bit0
+// (HD_CAP_DEPTH_TESTING - the draw path), checked by the hd_ wrapper.
+//
+// RESIZE: the auxiliary texture follows the g_3d_depth lifecycle (created
+// once from the init-fixed dimensions; the aux view is a render-pass
+// ATTACHMENT read fresh per pass - never captured in a bind group - so the
+// round-104 twelve-site resize rebuild list is UNTOUCHED and the MRT lane
+// adds ZERO new capture sites, like the user lane). Runtime-resize support
+// for module-owned textures is a documented gap-list refinement.
+//
+// NEUTRALITY IS ABSOLUTE: the knob DEFAULTS OFF; the MRT module is NEVER
+// compiled unless the knob is first enabled; consumers that never call these
+// entries are byte-identical (section V pins the knob-off redraw against the
+// standing baselines AND the knob-on target-0 channel against the binary
+// frame - framediff=0 element-wise).
+
+/// The conventional MRT fragment entry point name (documented above; the C
+/// side references the pipeline at this entry; the struct-return shape is the
+/// naga v29-verified MRT form).
+#define NH3D_MRT_FS_ENTRY "fs_mrt"
+
+/// Arc C MRT: the two-target opt-in knob (module state; DEFAULT OFF = the
+/// single-target variants everywhere, byte-identical). `enabled`: 0 = off,
+/// 1 = on; any other value refused (the nh3d_shadow_set_pcf convention). When
+/// ON, the next main-pipeline draw uses the lazily created MRT pipeline
+/// variant with TWO color attachments (PRECEDENCE over USER/PBR/cascade/PCF -
+/// those knobs are ignored while MRT is ON; see the section note). An OFF->ON
+/// transition clears the failure latch (the recovery path). NO GPU work here
+/// (the creation is lazy at the first enabled draw, counter-gated). A
+/// rejected creation FAILS THE DRAW CLOSED (rc 1), never the default path.
+/// REQUIRES cap bit0 (the draw path); prefer the hd_use_mrt wrapper. Returns
+/// 0 on success, 1 on refusal. Single-threaded-main assumption matches the
+/// lane.
+int nh3d_use_mrt(const Nh3dHost *h, int enabled);
+
+/// Arc C MRT: readback of the AUXILIARY target (target 1) as raw BGRA bytes.
+/// COPY GEOMETRY (mirrors nh3d_depth_readback): always the FULL auxiliary
+/// texture; `max_bytes` only truncates what is exposed - `out` must hold at
+/// least max_bytes bytes. COUNT FORM: returns the byte count written (>0) or
+/// 0 (refusal/failure - treat 0 as closed; refusals: NULL host/device/queue,
+/// NULL out, max_bytes == 0, zero dimensions, count overflow, or the MRT lane
+/// not live yet - i.e. called BEFORE the first successful MRT draw). Blocks
+/// until the copy completes (the R99 submit->map->poll->copy->unmap ordering;
+/// the staging buffer is dedicated to this lane). REQUIRES the MRT lane live
+/// (a prior successful MRT draw); prefer the hd_mrt_readback wrapper.
+/// Single-threaded-main assumption matches the lane.
+int nh3d_mrt_readback(const Nh3dHost *h, uint8_t *out, uint64_t max_bytes);
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

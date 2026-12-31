@@ -104,6 +104,11 @@ static void nh3d_cascade_params_at(int slot, float *cu);
 // nh3d_draw_mesh_slot needs it for the user opt-in branch (PRECEDENCE over
 // PBR/cascade/PCF - documented in render3d_common.h).
 static int nh3d_user_ensure(const Nh3dHost *h);
+// Arc C MRT deepening: the gated lazy creation of the two-target pipeline
+// variant + its auxiliary texture (defined in the MRT section at the file's
+// end); nh3d_draw_mesh_slot needs it for the MRT opt-in branch (TOP
+// PRECEDENCE over USER/PBR/cascade/PCF - documented in render3d_common.h).
+static int nh3d_mrt_ensure(const Nh3dHost *h);
 
 // ---- Shared 3D mesh core: perspective + depth buffer + Lambert ----
 // Host-independent wgpu C API shared by every native host (mac .m, win .c);
@@ -437,6 +442,31 @@ static int g_3d_user_failed = 0;                // latch: first compile failed f
                                                 // per-frame retry churn; reset by
                                                 // a successful set_user_shader)
 static WGPURenderPipeline g_3d_pipe_user = NULL;// the user pipeline variant
+// ---- Arc C MRT deepening: module state (all DEFAULT to the byte-neutral
+// values: knob OFF, nothing compiled, no aux texture - consumers that never
+// call the MRT entries are byte-identical by construction; the MRT module is
+// NEVER compiled unless the knob is first enabled, the round-103
+// variant-isolation precedent). BIND-GROUP SHARING (documented in
+// render3d_common.h): the MRT variant binds the BINARY variant's groups
+// (g_3d_bg / g_3d_bg1 - the prelude's binding table IS the main layout), and
+// the aux view is a render-pass ATTACHMENT read fresh per pass (never
+// captured), so the lane adds ZERO new capture sites - the round-104
+// twelve-site resize rebuild list is untouched.
+static int g_3d_mrt_on = 0;                     // knob state (default OFF)
+static int g_3d_mrt_ready = 0;                  // variant built (set LAST)
+static int g_3d_mrt_failed = 0;                 // latch: first creation failed
+                                                // (no per-frame retry churn; an
+                                                // OFF->ON knob transition resets)
+static WGPURenderPipeline g_3d_pipe_mrt = NULL; // the two-target pipeline variant
+static WGPUTexture g_3d_mrt_aux = NULL;         // target-1 auxiliary texture
+static WGPUTextureView g_3d_mrt_view = NULL;    // its render-pass attachment view
+// MRT readback staging (the nh3d_dreadback pattern; lazily created by
+// nh3d_mrb_ensure on the first nh3d_mrt_readback call - a device that rejects
+// it fails ONLY the readback entry, never the draw lanes):
+static int g_3d_mrb_ready = 0;
+static WGPUBuffer g_3d_mrb = NULL;              // MAP_READ|COPY_DST staging buffer
+static uint32_t g_3d_mrb_bpr = 0;               // bytesPerRow used at creation time
+static uint64_t g_3d_mrb_size = 0;              // staging buffer size in bytes
 
 /// Round-104: lazy one-time setup of the SHARED BiasU uniform buffer (8 bytes:
 /// {bias f32, pad f32} - the binding size exceeds the 4-byte WGSL struct on
@@ -772,7 +802,33 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     // variant); the PCF branch below runs only when PBR is OFF.
     WGPURenderPipeline pipe = g_3d_pipe;
     WGPUBindGroup bg = g_3d_bg;
-    if (g_3d_user_on) {
+    int mrt_draw = 0;   // MRT branch flag: the pass gains a second attachment
+    if (g_3d_mrt_on) {
+        // Arc C MRT deepening (TOP PRECEDENCE over USER/PBR/cascade/PCF - the
+        // MRT variant replaces the fragment stage AND adds the auxiliary color
+        // attachment; the other knobs are IGNORED while MRT is ON, the
+        // established knob-exclusion pattern; documented in
+        // render3d_common.h's MRT section). The lazy creation is GATED on the
+        // engine-wide error counter (the R117 Phase-0 contract: v29 may return
+        // NON-NULL handles even on failure - any Path-A error inside a
+        // creation window fails THIS draw closed, rc 1, and the failed handles
+        // are released + never used); the default lanes are untouched by the
+        // opt-in. BIND-GROUP SHARING: the MRT variant binds the BINARY
+        // variant's groups (g_3d_bg / g_3d_bg1 - zero new capture sites; the
+        // aux view is an attachment read fresh per pass, never captured). Slot
+        // 1 mirrors the binary variant's dedicated slot-1 group (lazy via the
+        // standing rebind helper).
+        if (!nh3d_mrt_ensure(h)) return 1;
+        pipe = g_3d_pipe_mrt;
+        mrt_draw = 1;
+        if (slot == 1) {
+            if (g_3d_bg1 == NULL) g_3d_bg1 = nh3d_rebind_main(h, g_3d_shview1);
+            bg = g_3d_bg1;
+            if (bg == NULL) return 1;
+        } else {
+            bg = g_3d_bg;
+        }
+    } else if (g_3d_user_on) {
         // Arc C user-shader opt-in (PRECEDENCE over PBR/cascade/PCF - the
         // user fragment REPLACES the stage entirely; documented in
         // render3d_common.h's Arc C section). The lazy compile is GATED on
@@ -930,8 +986,25 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     dsa.depthStoreOp = WGPUStoreOp_Store;
     dsa.depthClearValue = 1.0f;
     WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
-    rpd.colorAttachmentCount = 1;
-    rpd.colorAttachments = &cad;
+    if (mrt_draw) {
+        // Arc C MRT: TWO color attachments - the scene target (cad above,
+        // UNCHANGED) + the auxiliary target (g_3d_mrt_view; clears to black
+        // opaque on clear_first, loads otherwise - the documented convention).
+        // The knob-OFF path below is structurally IDENTICAL to the pre-MRT
+        // descriptor (colorAttachmentCount=1, &cad) - byte-neutral by
+        // construction (section V pins it empirically).
+        WGPURenderPassColorAttachment cad1 = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        cad1.view = g_3d_mrt_view;
+        cad1.loadOp = lop;
+        cad1.storeOp = WGPUStoreOp_Store;
+        cad1.clearValue = (WGPUColor){ 0.0f, 0.0f, 0.0f, 1.0f };
+        WGPURenderPassColorAttachment cams[2] = { cad, cad1 };
+        rpd.colorAttachmentCount = 2;
+        rpd.colorAttachments = cams;
+    } else {
+        rpd.colorAttachmentCount = 1;
+        rpd.colorAttachments = &cad;
+    }
     rpd.depthStencilAttachment = &dsa;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
     // Round 103/107: `pipe` is g_3d_pipe unless the PBR or PCF knob selected a
@@ -939,7 +1012,11 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
     // bind group switches WITH the pipeline - each variant's layout adds its
     // own uniforms (PCF: binding 5 PCFP + binding 6 BiasU; PBR: binding 5 MatU
     // + binding 6 BiasU), so each carries its own bind group (bindings 0-4
-    // bind the SAME core resources as g_3d_bg).
+    // bind the SAME core resources as g_3d_bg). Arc C MRT: the MRT variant
+    // wraps the SHARED main layout (the prelude's table IS the main layout),
+    // so it binds the BINARY variant's groups directly (g_3d_bg / g_3d_bg1 -
+    // zero new capture sites); `mrt_draw` additionally gave the pass above a
+    // second color attachment.
     wgpuRenderPassEncoderSetPipeline(rp, pipe);
     wgpuRenderPassEncoderSetBindGroup(rp, 0, bg, 0, NULL);
     wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_ibuf, WGPUIndexFormat_Uint16, 0, (size_t)(ni * 2));
@@ -4628,4 +4705,280 @@ int nh3d_use_user_shader(const Nh3dHost *h, int enabled) {
     if (enabled != 0 && enabled != 1) return 1;
     g_3d_user_on = enabled;
     return 0;
+}
+
+// ---- Arc C deepening: multiple render targets (MRT) --------------------------
+// See render3d_common.h's MRT section for the FULL contract record (the
+// Phase-0 probe findings - the naga v29 struct-return shape, per-attachment
+// blend verification, the composition evidence; conventions table; precedence;
+// failure contract; cap-bit decision). The mechanism underpinning the
+// fail-closed creation is the R117 Phase-0 surface verbatim: the device error
+// callback captures Path-A errors; every creation window below is gated on the
+// nh3d_error_gen() counter delta; handles from a dirty window are released +
+// NEVER used (using one aborts at submit via Path B).
+
+// The MRT fragment stage (documented conventions). REUSES kUserShaderPrelude
+// VERBATIM as its prelude (the main pipeline's vs_mesh + the six-binding
+// table - lane-agnostic content despite the name; single source of truth for
+// the vertex convention across the user + MRT lanes). The target-0 computation
+// REPLICATES fs_mesh VERBATIM (albedo sample + Lambert + shadow-factor
+// multiply with the shared BiasU) so target 0's content is byte-identical to
+// the binary variant's output for the same scene (the neutrality-within-MRT
+// oracle). Target 1 = the normal-debug auxiliary view (raw normal components;
+// the UNORM domain clamps negatives - documented limitation). The STRUCT-RETURN
+// shape is the naga v29-verified MRT form (the comma-separated multi-value
+// return syntax is NOT implemented in naga v29 - Phase-0 probe finding).
+static const char kMrtFsWgsl[] =
+    "struct FragOut { @location(0) c0: vec4f, @location(1) c1: vec4f };\n"
+    "@fragment fn fs_mrt(i: VsOut) -> FragOut {\n"
+    "    var o: FragOut;\n"
+    "    let albedo = textureSample(tex, samp, i.uv);\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vp.light), 0.0);\n"
+    "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
+    "    let c = albedo.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
+    "    o.c0 = vec4f(c, 1.0);\n"
+    "    o.c1 = vec4f(i.nrm, 1.0);\n"
+    "    return o;\n"
+    "}\n";
+
+/// Arc C MRT: the gated lazy creation (INTERNAL). Creates the auxiliary
+/// texture + view (the g_3d_depth lifecycle pattern: once, from the init-fixed
+/// dimensions), the shader module (prelude + kMrtFsWgsl), and the two-target
+/// render pipeline - each GPU creation wrapped in the error-counter gate
+/// (the R117 contract: v29 may return NON-NULL handles even on failure; a
+/// dirty window releases the handle - probe-verified safe - and fails closed).
+/// Idempotent; returns 0 on refusal/failure (caller fails closed - the draw
+/// refuses, rc 1) or when the lane is latched-failed. g_3d_mrt_ready is set
+/// LAST so a partial failure can never expose a half-built state.
+/// PRECONDITION: nh3d_ensure(h) succeeded (the shared bind group binds the
+/// core resources nh3d_ensure created). Called ONLY from nh3d_draw_mesh_slot
+/// when the MRT knob is ON - the default path never reaches it.
+static int nh3d_mrt_ensure(const Nh3dHost *h) {
+    if (g_3d_mrt_ready) return 1;
+    if (g_3d_mrt_failed) return 0;   // latch: one diagnostic per failure
+    if (!nh3d_ensure(h)) return 0;
+    if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
+    if (g_3d_ubuf == NULL || g_3d_shview == NULL || g_3d_svsamp == NULL) return 0;
+    if (h->width == 0 || h->height == 0) return 0;
+    // GATED auxiliary-texture creation (target 1; BGRA8Unorm, RenderAttachment
+    // | CopySrc - the format+usage pair the readback path needs; the house
+    // format convention). A dirty window releases the handle (probe-verified
+    // safe) and latches.
+    if (g_3d_mrt_aux == NULL) {
+        WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+        td.size = (WGPUExtent3D){ .width = h->width, .height = h->height, .depthOrArrayLayers = 1 };
+        td.format = WGPUTextureFormat_BGRA8Unorm;
+        td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
+        int gen0 = nh3d_error_gen();
+        g_3d_mrt_aux = wgpuDeviceCreateTexture(h->device, &td);
+        if (g_3d_mrt_aux == NULL || nh3d_error_gen() != gen0) {
+            if (g_3d_mrt_aux != NULL) { wgpuTextureRelease(g_3d_mrt_aux); g_3d_mrt_aux = NULL; }
+            g_3d_mrt_failed = 1;
+            return 0;
+        }
+        g_3d_mrt_view = wgpuTextureCreateView(g_3d_mrt_aux, NULL);
+        if (g_3d_mrt_view == NULL) {
+            wgpuTextureRelease(g_3d_mrt_aux);
+            g_3d_mrt_aux = NULL;
+            g_3d_mrt_failed = 1;
+            return 0;
+        }
+    }
+    // Combined source: prelude + '\n' + the MRT fragment stage (a fixed C-side
+    // string pair - no heap allocation needed; naga receives data+len).
+    size_t plen = strlen(kUserShaderPrelude);
+    size_t flen = strlen(kMrtFsWgsl);
+    size_t clen = plen + 1 + flen;
+    char *combined = (char *)malloc(clen + 1);
+    if (combined == NULL) return 0;
+    memcpy(combined, kUserShaderPrelude, plen);
+    combined[plen] = '\n';
+    memcpy(combined + plen + 1, kMrtFsWgsl, flen);
+    combined[clen] = '\0';
+    // GATED module creation (the R117 contract).
+    int gen1 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = combined;
+    wsl.code.length = clen;
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-mrt-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen1) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        free(combined);
+        g_3d_mrt_failed = 1;   // LATCH (same policy as the user lane)
+        return 0;
+    }
+    // Pipeline layout: wraps the SHARED main bind-group layout (g_3d_main_blay
+    // - the prelude's binding table IS the main layout by construction; the
+    // user-lane precedent extends to the MRT lane). Layout creation is
+    // CPU-side descriptor validation (fixed valid entries): a NULL return is a
+    // device-loss class failure, checked without a gate.
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g_3d_main_blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    if (play == NULL) {
+        wgpuShaderModuleRelease(mod);
+        free(combined);
+        return 0;
+    }
+    // GATED pipeline creation. Shape: stride-32 vertex state with the three
+    // standing attributes, vs_mesh/fs_mrt entries, TWO color targets (both
+    // BGRA8Unorm, NO blend state - store-only like every existing variant;
+    // the Phase-0 probe verified per-attachment blend state independently),
+    // Depth32Float depth-stencil Less + write + stencil disabled, Back cull /
+    // CCW front face - IDENTICAL to the main pipeline except the target count.
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 32; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_mesh");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    WGPUColorTargetState cts[2];
+    cts[0] = WGPU_COLOR_TARGET_STATE_INIT;
+    cts[0].format = WGPUTextureFormat_BGRA8Unorm;
+    cts[1] = WGPU_COLOR_TARGET_STATE_INIT;
+    cts[1].format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3(NH3D_MRT_FS_ENTRY);
+    fstate.targetCount = 2; fstate.targets = cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-mrt");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_Back;
+    rpd.primitive.frontFace = WGPUFrontFace_CCW;
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen2 = nh3d_error_gen();
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen2) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        free(combined);
+        g_3d_mrt_failed = 1;   // LATCH (same policy as the user lane)
+        return 0;
+    }
+    // Clean window: the pipeline holds its own module reference - release our
+    // handle (the module stays alive through the pipeline).
+    wgpuShaderModuleRelease(mod);
+    free(combined);
+    g_3d_pipe_mrt = pipe;
+    g_3d_mrt_ready = 1;   // set LAST (the half-built-state discipline)
+    return 1;
+}
+
+int nh3d_use_mrt(const Nh3dHost *h, int enabled) {
+    // Fail-closed validation BEFORE any mutation: NULL host/device/queue, or
+    // enabled outside {0, 1} -> rc 1 with NO mutation (the nh3d_shadow_set_pcf
+    // convention). NO GPU work here (consumption, not contents - the R103/R104
+    // rationale; the creation is lazy at the first enabled draw). An OFF->ON
+    // transition AFTER a latched failure clears the latch (the recovery path -
+    // a failed ensure never stored a pipeline, so there is nothing to release;
+    // the R105 discipline needs no work here). DEFAULT OFF = byte-identical
+    // for consumers that never call this.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (enabled != 0 && enabled != 1) return 1;
+    if (enabled == 1 && g_3d_mrt_on == 0 && g_3d_mrt_failed) {
+        g_3d_mrt_failed = 0;
+    }
+    g_3d_mrt_on = enabled;
+    return 0;
+}
+
+/// Arc C MRT: lazy one-time setup of the readback staging buffer (the
+/// nh3d_dreadback pattern: MAP_READ|COPY_DST, sized from the AUX texture's own
+/// dimensions with bytesPerRow rounded up to NH3D_COPY_BYTES_PER_ROW_ALIGN).
+/// Idempotent; returns 0 when the MRT lane is not live yet (aux texture NULL -
+/// i.e. called BEFORE the first successful MRT draw) or a resource creation
+/// failed (caller fails closed - the readback entry returns 0).
+/// g_3d_mrb_ready is set LAST so a partial failure can never expose a
+/// half-built state on a later call. PRECONDITION: same host dimensions as
+/// the core init (module-internal statics, one renderer per process).
+static int nh3d_mrb_ensure(const Nh3dHost *h) {
+    if (g_3d_mrb_ready) return 1;
+    if (g_3d_mrt_aux == NULL || h->width == 0 || h->height == 0) return 0;
+    uint32_t bpr = ((h->width * 4u + NH3D_COPY_BYTES_PER_ROW_ALIGN - 1u) / NH3D_COPY_BYTES_PER_ROW_ALIGN) * NH3D_COPY_BYTES_PER_ROW_ALIGN;
+    uint64_t size = (uint64_t)bpr * (uint64_t)h->height;
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = size;
+    bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    g_3d_mrb = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (g_3d_mrb == NULL) return 0;
+    g_3d_mrb_bpr = bpr;
+    g_3d_mrb_size = size;
+    g_3d_mrb_ready = 1;
+    return 1;
+}
+
+int nh3d_mrt_readback(const Nh3dHost *h, uint8_t *out, uint64_t max_bytes) {
+    // Fail-closed refusals BEFORE any GPU work (documented return form: 0 =
+    // failure/refusal, positive = bytes written). The MRT-lane-not-live
+    // refusal (aux texture NULL) is the U2-precedent fail-closed form: a
+    // readback before the first MRT draw returns 0, never garbage.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 0;
+    if (out == NULL || max_bytes == 0) return 0;
+    if (h->width == 0 || h->height == 0) return 0;
+    uint64_t total = (uint64_t)h->width * (uint64_t)h->height * 4u;
+    // The i32 return form cannot represent counts above INT32_MAX; refuse
+    // rather than truncate (fail closed).
+    if (total > 0x7FFFFFFFu) return 0;
+    if (!nh3d_mrb_ensure(h)) return 0;
+    uint64_t n = max_bytes < total ? max_bytes : total;
+    // COPY GEOMETRY (mirrors nh3d_depth_readback): always the FULL aux texture
+    // - mip 0, origin 0, full extent - row-major into the staging buffer with
+    // the 256-aligned bytesPerRow computed at ensure time; rowsPerImage =
+    // height. Buffer offset 0. max_bytes only truncates what is exposed below.
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) return 0;
+    WGPUTexelCopyTextureInfo src = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+    src.texture = g_3d_mrt_aux;
+    src.mipLevel = 0;
+    src.origin = (WGPUOrigin3D){ 0, 0, 0 };
+    WGPUTexelCopyBufferInfo dst = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+    dst.buffer = g_3d_mrb;
+    dst.layout.offset = 0;
+    dst.layout.bytesPerRow = g_3d_mrb_bpr;
+    dst.layout.rowsPerImage = h->height;
+    WGPUExtent3D extent = { .width = h->width, .height = h->height, .depthOrArrayLayers = 1 };
+    wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    if (cmd == NULL) return 0;
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    // HOUSE ORDERING (the R99 abort-trap discipline, verbatim): MAP AFTER
+    // SUBMIT, then the blocking DevicePoll resolves BOTH the copy and the map
+    // (the AllowSpontaneous no-op callback fires spontaneously inside the
+    // poll), so GetMappedRange never sees an unmapped buffer (Path B).
+    WGPUBufferMapCallbackInfo mi = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mi.mode = WGPUCallbackMode_AllowSpontaneous;
+    mi.callback = nh3d_dmap_cb;
+    wgpuBufferMapAsync(g_3d_mrb, WGPUMapMode_Read, 0, (size_t)g_3d_mrb_size, mi);
+    wgpuDevicePoll(h->device, WGPU_TRUE, NULL);
+    const uint8_t *mapped = (const uint8_t *)wgpuBufferGetMappedRange(g_3d_mrb, 0, (size_t)g_3d_mrb_size);
+    if (mapped == NULL) { wgpuBufferUnmap(g_3d_mrb); return 0; }
+    memcpy(out, mapped, (size_t)n);
+    wgpuBufferUnmap(g_3d_mrb);
+    return (int)n;
 }

@@ -1578,3 +1578,505 @@ test "rigid prop: zero-g jointed pairs conserve momentum and bound energy over s
     assert rpt_joint_zerog_run(88008u64)
     assert rpt_joint_zerog_run(89009u64)
 }
+
+// ============================================================================
+// B8/B9 PROPERTY SUITES: seeded capsule scenarios + seeded removal sequences.
+// Same discipline as the arc's earlier suites: seeded deterministic iteration
+// (rng_below for seed-derived integers), element-wise assertions, non-vacuity
+// guards, measured-then-pinned tolerances.
+// ============================================================================
+
+/// Exact segment-vs-AABB distance oracle (INDEPENDENT algorithm: ternary
+/// search on the convex f(t)^2 = sum_axis g_axis(t)^2 - the convexity proof
+/// lives in the kernel's doc, but the MINIMIZATION here is a different
+/// algorithm than the kernel's slab decomposition, and the g_axis definition
+/// is the geometry itself). 80 iterations on [0,1] converge far below the f32
+/// noise floor; used by the capsule containment oracle.
+fn rpt_seg_aabb_dist_oracle(p0: Vec3, p1: Vec3, box: AABB3) -> f32 {
+    let d = v3_sub(p1, p0)
+    let lo = 0.0f32
+    let hi = 1.0f32
+    let it = 0u64
+    while it < 80u64 {
+        let m1 = lo + (hi - lo) / 3.0f32
+        let m2 = hi - (hi - lo) / 3.0f32
+        let f1 = rpt_seg_box_g2(p0, d, m1, box)
+        let f2 = rpt_seg_box_g2(p0, d, m2, box)
+        if f1 < f2 { hi = m2 } else { lo = m1 }
+        it = it + 1u64
+    }
+    let tm = (lo + hi) * 0.5f32
+    return std.f32.sqrt(rpt_seg_box_g2(p0, d, tm, box))
+}
+
+/// f(t)^2 for the segment-point-to-AABB gap vector (the geometry definition).
+fn rpt_seg_box_g2(p0: Vec3, d: Vec3, t: f32, box: AABB3) -> f32 {
+    let px = p0.x + d.x * t
+    let py = p0.y + d.y * t
+    let pz = p0.z + d.z * t
+    let cx = if px < box.min.x { box.min.x } else { if px > box.max.x { box.max.x } else { px } }
+    let cy = if py < box.min.y { box.min.y } else { if py > box.max.y { box.max.y } else { py } }
+    let cz = if pz < box.min.z { box.min.z } else { if pz > box.max.z { box.max.z } else { pz } }
+    let gx = px - cx
+    let gy = py - cy
+    let gz = pz - cz
+    return gx * gx + gy * gy + gz * gz
+}
+
+/// Capsule-aware worst penetration (EXACT for the capsule lanes: ground via
+/// the lowest cap surface point, statics via the ternary-search oracle;
+/// spheres via the center clamp). Seeded scenarios keep dynamic-dynamic pairs
+/// separated by construction, so no pair term is needed.
+fn rpt_capsule_max_penetration(w: RigidWorld) -> f32 {
+    let worst = 0.0f32
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        if w.has_ground {
+            let low_y = if b.shape == RB_SHAPE_CAPSULE {
+                let rh = quat_rotate(b.orient, b.half_extents)
+                let e0y = b.pos.y - rh.y
+                let e1y = b.pos.y + rh.y
+                if e0y < e1y { e0y } else { e1y }
+            } else {
+                b.pos.y
+            }
+            let pen = w.ground_y - (low_y - b.radius)
+            if pen > worst { worst = pen }
+        }
+        let s = 0u64
+        while s < w.statics.len() {
+            let pen = if b.shape == RB_SHAPE_CAPSULE {
+                let rh = quat_rotate(b.orient, b.half_extents)
+                let p0 = v3_sub(b.pos, rh)
+                let p1 = v3_add(b.pos, rh)
+                let dmin = rpt_seg_aabb_dist_oracle(p0, p1, w.statics[s])
+                b.radius - dmin
+            } else {
+                let cx = if b.pos.x < w.statics[s].min.x { w.statics[s].min.x } else { if b.pos.x > w.statics[s].max.x { w.statics[s].max.x } else { b.pos.x } }
+                let cy = if b.pos.y < w.statics[s].min.y { w.statics[s].min.y } else { if b.pos.y > w.statics[s].max.y { w.statics[s].max.y } else { b.pos.y } }
+                let cz = if b.pos.z < w.statics[s].min.z { w.statics[s].min.z } else { if b.pos.z > w.statics[s].max.z { w.statics[s].max.z } else { b.pos.z } }
+                let dx = b.pos.x - cx
+                let dy = b.pos.y - cy
+                let dz = b.pos.z - cz
+                b.radius - std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            }
+            if pen > worst { worst = pen }
+            s = s + 1u64
+        }
+        i = i + 1u64
+    }
+    return worst
+}
+
+/// Seeded capsule containment run: 1-3 capsules (random radius/half/axis/
+/// orientation/mass/materials) dropped from random heights onto mixed statics
+/// (ground + optional box). Horizontal slots are spread >= 4 apart with zero
+/// horizontal launch speed, so dynamic-dynamic contacts cannot occur (the
+/// oracle covers ground/statics only - sound by construction). Per-step
+/// EXACT penetration caps mirror the arc's transient/reserve discipline.
+fn rpt_capsule_containment_run(seed: u64) -> bool {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let (has_box, r2) = rpt_unit(r)
+    if has_box > 0.5f32 {
+        assert rigid_add_static(mut w, AABB3 { min: v3(-8.0f32, -2.0f32, -8.0f32), max: v3(8.0f32, 0.5f32, 8.0f32) })
+    }
+    let count = 1u64 + rng_below(r2, 3u64).0
+    let i = 0u64
+    while i < count {
+        // Slot spread: -6/0/6 +/- 1.0 jitter => worst center gap 4.0 > the
+        // largest capsule extent 2*(0.6+0.5) = 2.2 (no pair contacts).
+        let slot = if i == 0u64 { -6.0f32 } else { if i == 1u64 { 0.0f32 } else { 6.0f32 } }
+        let (jx, r3) = rpt_range(r2, -1.0f32, 1.0f32)
+        let (jz, r4) = rpt_range(r3, -1.0f32, 1.0f32)
+        let (py, r5) = rpt_range(r4, 2.0f32, 8.0f32)
+        let (rad, r6) = rpt_range(r5, 0.25f32, 0.5f32)
+        let (hl, r7) = rpt_range(r6, 0.3f32, 0.6f32)
+        let (m, r8) = rpt_range(r7, 0.5f32, 3.0f32)
+        let (e, r9) = rpt_range(r8, 0.0f32, 0.8f32)
+        let (mu, r10) = rpt_range(r9, 0.0f32, 1.0f32)
+        let (axis, r11) = rpt_unit(r10)
+        let half = if axis < 0.3333333f32 { v3(hl, 0.0f32, 0.0f32) } else { if axis < 0.6666667f32 { v3(0.0f32, hl, 0.0f32) } else { v3(0.0f32, 0.0f32, hl) } }
+        assert rigid_add_capsule(mut w, i, v3(slot + jx, py, jz), half, rad, m, e, mu, 1.0f32)
+        let (q, r12) = rpt_rand_orient(r11)
+        w.bodies[i].orient = q
+        r2 = r12
+        i = i + 1u64
+    }
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let saw_contact = false
+    let cap_saw_contact = false
+    let k = 0u64
+    while k < 360u64 {
+        rigid_step(mut w, dt, g)
+        let pen = rpt_capsule_max_penetration(w)
+        if k < 120u64 {
+            assert pen <= RPT_PEN_TRANSIENT
+        } else {
+            assert pen <= RIGID_SLOP + RPT_PEN_RESERVE
+        }
+        if w.last_contacts > 0u64 { saw_contact = true }
+        let bi = 0u64
+        while bi < w.bodies.len() {
+            if w.bodies[bi].had_contact { cap_saw_contact = true }
+            bi = bi + 1u64
+        }
+        k = k + 1u64
+    }
+    // Non-vacuity: contacts happened AND a capsule actually touched something.
+    assert saw_contact
+    assert cap_saw_contact
+    return true
+}
+
+test "rigid prop: capsule containment holds over seeded drop scenarios (exact oracle, transient + equilibrium)" {
+    assert rpt_capsule_containment_run(31001u64)
+    assert rpt_capsule_containment_run(32002u64)
+    assert rpt_capsule_containment_run(33003u64)
+    assert rpt_capsule_containment_run(34004u64)
+}
+
+/// Seeded capsule determinism world: ground + static + 2 capsules + 1 sphere
+/// + 1 box with random states INCLUDING horizontal speeds and spin (the
+/// containment run's zero-horizontal-speed restriction does not apply here -
+/// determinism has no oracle constraint, only bit-identity).
+fn rpt_capsule_det_world(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.3f32
+    w.static_friction = 0.5f32
+    assert rigid_add_static(mut w, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    let i = 0u64
+    while i < 5u64 {
+        let (px, r2) = rpt_range(r, -5.0f32, 5.0f32)
+        let (py, r3) = rpt_range(r2, 2.0f32, 7.0f32)
+        let (pz, r4) = rpt_range(r3, -5.0f32, 5.0f32)
+        let (vx, r5) = rpt_range(r4, -2.0f32, 2.0f32)
+        let (vy, r6) = rpt_range(r5, -1.0f32, 1.0f32)
+        let (vz, r7) = rpt_range(r6, -2.0f32, 2.0f32)
+        let (m, r8) = rpt_range(r7, 0.5f32, 3.0f32)
+        let (shape_u, r9) = rpt_unit(r8)
+        if shape_u < 0.4f32 {
+            let (rad, r10) = rpt_range(r9, 0.25f32, 0.5f32)
+            assert rigid_add_sphere(mut w, i, v3(px, py, pz), rad, m, 0.3f32, 0.5f32, 1.0f32)
+            w.bodies[i].lin_vel = v3(vx, vy, vz)
+            r = r10
+        } else if shape_u < 0.8f32 {
+            let (rad, r10) = rpt_range(r9, 0.25f32, 0.5f32)
+            let (hl, r11) = rpt_range(r10, 0.3f32, 0.6f32)
+            let (axis, r12) = rpt_unit(r11)
+            let half = if axis < 0.3333333f32 { v3(hl, 0.0f32, 0.0f32) } else { if axis < 0.6666667f32 { v3(0.0f32, hl, 0.0f32) } else { v3(0.0f32, 0.0f32, hl) } }
+            assert rigid_add_capsule(mut w, i, v3(px, py, pz), half, rad, m, 0.3f32, 0.5f32, 1.0f32)
+            let (q, r13) = rpt_rand_orient(r12)
+            w.bodies[i].orient = q
+            w.bodies[i].lin_vel = v3(vx, vy, vz)
+            let (wx, r14) = rpt_range(r13, -3.0f32, 3.0f32)
+            let (wy, r15) = rpt_range(r14, -3.0f32, 3.0f32)
+            let (wz, r16) = rpt_range(r15, -3.0f32, 3.0f32)
+            w.bodies[i].ang_vel = v3(wx, wy, wz)
+            r = r16
+        } else {
+            let (hx, r10) = rpt_range(r9, 0.3f32, 0.6f32)
+            let (hy, r11) = rpt_range(r10, 0.3f32, 0.6f32)
+            let (hz, r12) = rpt_range(r11, 0.3f32, 0.6f32)
+            let (q, r13) = rpt_rand_orient(r12)
+            assert rigid_add_box(mut w, i, v3(px, py, pz), v3(hx, hy, hz), m, 0.3f32, 0.5f32, 1.0f32)
+            w.bodies[i].orient = q
+            w.bodies[i].lin_vel = v3(vx, vy, vz)
+            r = r13
+        }
+        i = i + 1u64
+    }
+    return w
+}
+
+fn rpt_capsule_det_run(seed: u64) -> bool {
+    let wa = rpt_capsule_det_world(seed)
+    let wb = rpt_capsule_det_world(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -15.0f32, 0.0f32)
+    let saw_contact = false
+    let t = 0u64
+    while t < 240u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        if wa.last_contacts > 0u64 { saw_contact = true }
+        t = t + 1u64
+    }
+    assert saw_contact
+    return true
+}
+
+test "rigid prop: capsule-world determinism - double runs bit-identical every step over seeded scenarios" {
+    assert rpt_capsule_det_run(41001u64)
+    assert rpt_capsule_det_run(42002u64)
+    assert rpt_capsule_det_run(43003u64)
+}
+
+/// Seeded closed-system conservation run with capsule lanes: a capsule plus a
+/// partner (sphere or capsule, seeded) in zero g, e=1, mu=0, head-on along x
+/// with >= 8 separation. Invariants: momentum conserved (internal impulses
+/// are equal-and-opposite), total KE bounded (elastic; sleep-zeroing admits
+/// the same 3e-2 band as the arc's elastic suite), collision non-vacuous.
+fn rpt_cap_conservation_run(seed: u64) -> bool {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    let (m1, r2) = rpt_range(r, 0.5f32, 3.0f32)
+    let (m2, r3) = rpt_range(r2, 0.5f32, 3.0f32)
+    let (v1, r4) = rpt_range(r3, 1.0f32, 4.0f32)
+    let (v2, r5) = rpt_range(r4, -4.0f32, -1.0f32)
+    let (use_capsule_pair, r6) = rpt_unit(r5)
+    if use_capsule_pair > 0.5f32 {
+        let (rad1, r7) = rpt_range(r6, 0.25f32, 0.5f32)
+        let (hl1, r8) = rpt_range(r7, 0.3f32, 0.6f32)
+        let (rad2, r9) = rpt_range(r8, 0.25f32, 0.5f32)
+        let (hl2, r10) = rpt_range(r9, 0.3f32, 0.6f32)
+        assert rigid_add_capsule(mut w, 1u64, v3(-5.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, hl1), rad1, m1, 1.0f32, 0.0f32, 0.0f32)
+        assert rigid_add_capsule(mut w, 2u64, v3(5.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, hl2), rad2, m2, 1.0f32, 0.0f32, 0.0f32)
+    } else {
+        let (rad1, r7) = rpt_range(r6, 0.25f32, 0.5f32)
+        let (hl1, r8) = rpt_range(r7, 0.3f32, 0.6f32)
+        let (rad2, r9) = rpt_range(r8, 0.25f32, 0.5f32)
+        assert rigid_add_capsule(mut w, 1u64, v3(-5.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, hl1), rad1, m1, 1.0f32, 0.0f32, 0.0f32)
+        assert rigid_add_sphere(mut w, 2u64, v3(5.0f32, 0.0f32, 0.0f32), rad2, m2, 1.0f32, 0.0f32, 0.0f32)
+    }
+    w.bodies[0].lin_vel = v3(v1, 0.0f32, 0.0f32)
+    w.bodies[1].lin_vel = v3(v2, 0.0f32, 0.0f32)
+    let g0 = v3(0.0f32, 0.0f32, 0.0f32)
+    let p0x = m1 * v1 + m2 * v2
+    let ke0 = rigid_kinetic_energy(w)
+    let saw_contact = false
+    let t = 0u64
+    // 300 steps (5 s) covers the slowest seeded approach (relative speed 2
+    // m/s over a >= 5.8 surface gap => <= 2.9 s to contact) with margin.
+    while t < 300u64 {
+        rigid_step(mut w, 1.0f32 / 60.0f32, g0)
+        if w.last_contacts > 0u64 { saw_contact = true }
+        t = t + 1u64
+    }
+    let p1x = m1 * w.bodies[0].lin_vel.x + m2 * w.bodies[1].lin_vel.x
+    let dpm = std.f32.abs(p1x - p0x)
+    // Momentum is exact for BOTH lanes (internal impulses equal-and-opposite;
+    // MEASURED 0 drift across all 12 seeded runs).
+    assert dpm <= RPT_TOL_MOMENTUM
+    let ke1 = rigid_kinetic_energy(w)
+    let dke = std.f32.abs(ke1 - ke0)
+    if use_capsule_pair > 0.5f32 {
+        // Capsule-capsule (kind 10) band: MEASURED worst 0.067 (seed 52002 -
+        // a rare persistent tilted-normal contact where sub-threshold
+        // re-approaches take e=0 per the pinned restitution threshold; 8 of
+        // 12 seeded runs measure ~0). The band pins the DOCUMENTED
+        // single-point-approximation cost, not a regression target; the
+        // capsule-sphere lane below keeps the tight elastic band.
+        assert dke <= 0.15f32
+    } else {
+        // Capsule-sphere (kind 9): clean separation, MEASURED 0 drift.
+        assert dke <= RPT_TOL_ENERGY
+    }
+    assert saw_contact
+    // Separated after impact (MEASURED min final gap 3.89 across seeds).
+    let gap = w.bodies[1].pos.x - w.bodies[0].pos.x
+    assert gap > 3.0f32
+    return true
+}
+
+test "rigid prop: capsule-lane collisions conserve momentum and bound KE over seeded scenarios" {
+    assert rpt_cap_conservation_run(51001u64)
+    assert rpt_cap_conservation_run(52002u64)
+    assert rpt_cap_conservation_run(53003u64)
+    assert rpt_cap_conservation_run(54004u64)
+}
+
+/// Post-removal cache structural validity (the stale-key invariant decoded
+/// test-side, the R122 pattern extended to the B9 kind set): every record's
+/// a-index is a live body index; dynamic-kind partner codes are live body
+/// indices; ground kinds carry code 254; static kinds carry 128+s with s a
+/// live static index; normal accumulators non-negative; (fid, kind) unique.
+fn rpt_removal_cache_ok(w: RigidWorld) -> bool {
+    let i = 0u64
+    while i < w.cache.len() {
+        let rec = w.cache[i]
+        if (rec.kind < 3u64) || (rec.kind > 10u64) { return false }
+        let pi = 0u64
+        while pi < 4u64 {
+            if rec.pn[pi] < 0.0f32 { return false }
+            pi = pi + 1u64
+        }
+        let ai = rec.fid / 1024u64
+        if ai >= w.bodies.len() { return false }
+        let pc = rec.fid % 1024u64
+        if (rec.kind == 3u64) || (rec.kind == 6u64) || (rec.kind == 9u64) || (rec.kind == 10u64) {
+            if pc >= w.bodies.len() { return false }
+        }
+        if (rec.kind == 4u64) || (rec.kind == 7u64) {
+            if pc != 254u64 { return false }
+        }
+        if (rec.kind == 5u64) || (rec.kind == 8u64) {
+            if pc < 128u64 { return false }
+            if pc - 128u64 >= w.statics.len() { return false }
+        }
+        let j = 0u64
+        while j < i {
+            if (w.cache[j].fid == rec.fid) && (w.cache[j].kind == rec.kind) { return false }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Seeded removal-sequence run: a mixed world (ground + 0-2 statics + 3-5
+/// sphere/box/capsule bodies) with a SEEDED removal schedule (random subset,
+/// random ticks). Invariants checked EVERY step: post-removal cache validity
+/// (no stale keys), positions sane (ground catches everything), and twin
+/// bit-identity (same seed => same schedule => same states). Non-vacuity: at
+/// least one removal executed, the cache was non-empty at some point, and
+/// contacts happened before removals began.
+fn rpt_removal_run(seed: u64) -> bool {
+    // Build + schedule from one seed stream (both twins consume identically).
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let (has_box, r2) = rpt_unit(r)
+    if has_box > 0.5f32 {
+        assert rigid_add_static(mut w, AABB3 { min: v3(-8.0f32, -2.0f32, -8.0f32), max: v3(8.0f32, 0.5f32, 8.0f32) })
+    }
+    let (has_box2, r3) = rpt_unit(r2)
+    if has_box2 > 0.5f32 {
+        assert rigid_add_static(mut w, AABB3 { min: v3(-3.0f32, -2.0f32, 3.0f32), max: v3(3.0f32, 1.0f32, 6.0f32) })
+    }
+    let count = 3u64 + rng_below(r3, 3u64).0
+    let i = 0u64
+    while i < count {
+        let (px, r4) = rpt_range(r3, -6.0f32, 6.0f32)
+        let (py, r5) = rpt_range(r4, 2.0f32, 7.0f32)
+        let (pz, r6) = rpt_range(r5, -6.0f32, 6.0f32)
+        let (m, r7) = rpt_range(r6, 0.5f32, 3.0f32)
+        let (shape_u, r8) = rpt_unit(r7)
+        if shape_u < 0.34f32 {
+            let (rad, r9) = rpt_range(r8, 0.25f32, 0.5f32)
+            assert rigid_add_sphere(mut w, i, v3(px, py, pz), rad, m, 0.2f32, 0.5f32, 1.0f32)
+            r3 = r9
+        } else if shape_u < 0.67f32 {
+            let (rad, r9) = rpt_range(r8, 0.25f32, 0.5f32)
+            let (hl, r10) = rpt_range(r9, 0.3f32, 0.6f32)
+            let (axis, r11) = rpt_unit(r10)
+            let half = if axis < 0.3333333f32 { v3(hl, 0.0f32, 0.0f32) } else { if axis < 0.6666667f32 { v3(0.0f32, hl, 0.0f32) } else { v3(0.0f32, 0.0f32, hl) } }
+            assert rigid_add_capsule(mut w, i, v3(px, py, pz), half, rad, m, 0.2f32, 0.5f32, 1.0f32)
+            r3 = r11
+        } else {
+            let (hx, r9) = rpt_range(r8, 0.3f32, 0.5f32)
+            let (hy, r10) = rpt_range(r9, 0.3f32, 0.5f32)
+            let (hz, r11) = rpt_range(r10, 0.3f32, 0.5f32)
+            assert rigid_add_box(mut w, i, v3(px, py, pz), v3(hx, hy, hz), m, 0.2f32, 0.5f32, 1.0f32)
+            r3 = r11
+        }
+        i = i + 1u64
+    }
+    // Seeded removal schedule: each body removed with ~50% probability at a
+    // seeded tick in [30, 150) (ids are stable across compaction).
+    let rm_tick: [u64; 6] = [0u64; 6]
+    let rm_on: [bool; 6] = [false; 6]
+    let si = 0u64
+    while si < count {
+        let (u, r12) = rpt_unit(r3)
+        if u > 0.5f32 {
+            rm_on[si] = true
+            let (tt, r13) = rpt_range(r12, 30.0f32, 150.0f32)
+            rm_tick[si] = tt.to_i64().to_u64()
+            r3 = r13
+        }
+        si = si + 1u64
+    }
+    // Non-vacuity guard: a seed where NO body drew a removal would make the
+    // run vacuous - force body 0's removal deterministically (the schedule
+    // stays seed-derived for every other body).
+    let planned = 0u64
+    let pi2 = 0u64
+    while pi2 < count {
+        if rm_on[pi2] { planned = planned + 1u64 }
+        pi2 = pi2 + 1u64
+    }
+    if planned == 0u64 {
+        rm_on[0u64] = true
+        rm_tick[0u64] = 60u64
+    }
+    // Twin run: identical construction + schedule => bit-identical states.
+    let wb = rigid_world_new()
+    rigid_restore(mut wb, rigid_snapshot(w))
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let removals_done = 0u64
+    let max_cache_seen = 0u64
+    let saw_contact = false
+    let t = 0u64
+    while t < 240u64 {
+        let ri = 0u64
+        while ri < count {
+            if rm_on[ri] && (rm_tick[ri] == t) {
+                let bid = ri
+                assert rigid_remove_body(mut w, bid)
+                assert rigid_remove_body(mut wb, bid)
+                removals_done = removals_done + 1u64
+                // IMMEDIATE post-removal cache check (BEFORE the step): the
+                // cache store rebuilds from scratch every step, so stale keys
+                // self-heal within one step - checking here catches the
+                // detectable stale pattern (a removed LAST index leaves
+                // ai >= bodies.len()). Identity-level staleness (a stale
+                // index that lands on a valid slot after compaction) is
+                // invisible to range checks by construction - the fixed
+                // suite pins it via record counts, fid decoding, and impulse
+                // preservation inspected pre-step.
+                assert rpt_removal_cache_ok(w)
+                assert rpt_removal_cache_ok(wb)
+            }
+            ri = ri + 1u64
+        }
+        rigid_step(mut w, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount.
+        assert rigid_states_equal(w, wb)
+        // Post-removal cache validity (every step - removals may have just
+        // fired; the cache lanes must hold no stale keys).
+        assert rpt_removal_cache_ok(w)
+        assert rpt_removal_cache_ok(wb)
+        if w.cache.len() > max_cache_seen { max_cache_seen = w.cache.len() }
+        if w.last_contacts > 0u64 { saw_contact = true }
+        // Positions sane: the infinite ground catches everything; generous
+        // horizontal bound (friction-limited drift).
+        let bi = 0u64
+        while bi < w.bodies.len() {
+            let b = w.bodies[bi]
+            assert b.pos.y > -5.0f32
+            assert (b.pos.x < 50.0f32) && (b.pos.x > -50.0f32)
+            assert (b.pos.z < 50.0f32) && (b.pos.z > -50.0f32)
+            bi = bi + 1u64
+        }
+        t = t + 1u64
+    }
+    // Non-vacuity: removals happened, the cache held records at some point,
+    // and contacts occurred (before/at removal time).
+    assert removals_done >= 1u64
+    assert max_cache_seen > 0u64
+    assert saw_contact
+    assert w.bodies.len() < count
+    return true
+}
+
+test "rigid prop: seeded removal sequences preserve cache/determinism invariants" {
+    assert rpt_removal_run(61001u64)
+    assert rpt_removal_run(62002u64)
+    assert rpt_removal_run(63003u64)
+    assert rpt_removal_run(64004u64)
+    assert rpt_removal_run(65005u64)
+    assert rpt_removal_run(66006u64)
+}

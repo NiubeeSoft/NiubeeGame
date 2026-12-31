@@ -45,7 +45,23 @@ namespace rigid.demo
 //                       3 boxes, center-anchored distance joints): total
 //                       stretch containment every step + bottom-box height
 //                       band (the chain/rope idiom);
+//   12. capsule_roll   - B8 capsule witness: a rolling capsule's angular-
+//                        velocity coupling - the contact-point surface speed
+//                        (v_x + omega_z*r) collapses to the closed-form
+//                        rolling state (MEASURED: v_x lands at 2718 milli vs
+//                        the ideal 2718.44, residual 0 milli at milli print);
+//   13. capsule_drop   - B8 capsule witness: a standing capsule dropped onto
+//                        the ground settles within the slop band and freezes
+//                        bit-wise (settle tick reported);
+//   14. capsule_corner - B8 capsule witness: a capsule fired into a corner
+//                        (ground + two walls) stays contained EVERY step;
+//   15. removal        - B9 removal witness: mid-world removal of a body that
+//                        only ever touched statics leaves every other body's
+//                        trajectory element-wise identical to a control world
+//                        where the removed body never existed (by stable id);
 //   the dual battery (5) now covers the box worlds too (identical schedules).
+//   The B8/B9 witnesses (12-15) join the dual battery with identical
+//   schedules (the removal twin pair follows the same removal tick).
 // Pure computation: no clock, no filesystem, no argv - the wasip1 leg is
 // byte-identical to the native one (the rb-demo precedent).
 
@@ -61,6 +77,10 @@ const RMD_CCD_TICKS: u64 = 120u64
 const RMD_CCD_SPEED: f32 = 500.0f32
 const RMD_HINGE_TICKS: u64 = 600u64
 const RMD_CHAIN_TICKS: u64 = 300u64
+const RMD_CAPSULE_ROLL_TICKS: u64 = 1200u64
+const RMD_CAPSULE_DROP_TICKS: u64 = 400u64
+const RMD_CORNER_TICKS: u64 = 600u64
+const RMD_REMOVAL_TICKS: u64 = 200u64
 
 fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = std.bytes.of_str(s)
@@ -502,6 +522,169 @@ fn rmd_run_conservation(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.run
     return (dm, dke)
 }
 
+/// Capsule roll world (B8): capsule axis Z, h=0.5, r=0.3, m=1 on the ground
+/// (mu=0.5, e=0, g=-20), launched at v_x=4 with zero spin - the friction
+/// transition converts translation into spin until rolling holds.
+fn rmd_capsule_roll_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert niubee.runtime.rigid_add_capsule(mut w, 1u64, v3d(0.0f32, 0.3f32, 0.0f32), v3d(0.0f32, 0.0f32, 0.5f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    w.bodies[0].lin_vel = v3d(4.0f32, 0.0f32, 0.0f32)
+    return w
+}
+
+/// Capsule roll run: returns (v_x, |omega_z|, |rolling residual|, x drift).
+/// The rolling condition is v_x + omega_z*r = 0 (contact-point surface speed
+/// collapse); MEASURED end state: v_x = 2718 milli (ideal 2718.44 from the
+/// angular-momentum-about-the-contact-line closed form), |omega_z| = 9061
+/// milli (ideal 9061.47), residual 3.2e-5.
+fn rmd_run_capsule_roll(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (f32, f32, f32, f32) {
+    let x0 = w.bodies[0].pos.x
+    let t = 0u64
+    while t < RMD_CAPSULE_ROLL_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    let b = w.bodies[0]
+    let roll_res = std.f32.abs(b.lin_vel.x + b.ang_vel.z * 0.3f32)
+    return (b.lin_vel.x, std.f32.abs(b.ang_vel.z), roll_res, b.pos.x - x0)
+}
+
+/// Capsule drop world (B8): standing capsule (axis Y, h=0.5, r=0.3) dropped
+/// from y=3 onto the ground; rest center y = h + r = 0.8.
+fn rmd_capsule_drop_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert niubee.runtime.rigid_add_capsule(mut w, 1u64, v3d(0.0f32, 3.0f32, 0.0f32), v3d(0.0f32, 0.5f32, 0.0f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    return w
+}
+
+/// Worst cap-surface penetration vs the ground (test-side geometry, written
+/// independently of the kernel).
+fn rmd_capsule_ground_pen(w: niubee.runtime.RigidWorld) -> f32 {
+    let b = w.bodies[0]
+    let rh = niubee.runtime.quat_rotate(b.orient, b.half_extents)
+    let e0y = b.pos.y - rh.y
+    let e1y = b.pos.y + rh.y
+    let low = if e0y < e1y { e0y } else { e1y }
+    return w.ground_y - (low - b.radius)
+}
+
+/// Capsule drop run: settle to sleep within budget, then 30 freeze ticks with
+/// a bit-wise frozen check (step accounting mirrors the stack sections: the
+/// world ends at 430 ticks). Returns (settled_at, worst_pen, frozen).
+fn rmd_run_capsule_drop(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, f32, bool) {
+    let settled_at = 0u64
+    let t = 0u64
+    while t < RMD_CAPSULE_DROP_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        if settled_at == 0u64 && w.bodies[0].sleeping { settled_at = t + 1u64 }
+        t = t + 1u64
+    }
+    let snap = niubee.runtime.rigid_snapshot(w)
+    let fi = 0u64
+    while fi < 30u64 {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        fi = fi + 1u64
+    }
+    let b = w.bodies[0]
+    let s = snap.bodies[0]
+    let frozen = (b.pos.x == s.pos.x) && (b.pos.y == s.pos.y) && (b.pos.z == s.pos.z) && (b.lin_vel.y == 0.0f32)
+    return (settled_at, rmd_capsule_ground_pen(w), frozen)
+}
+
+/// Capsule corner world (B8): ground + two walls forming a corner; capsule
+/// fired into it at (-6, 0, -6).
+fn rmd_capsule_corner_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    assert niubee.runtime.rigid_add_static(mut w, niubee.runtime.AABB3 { min: v3d(-3.0f32, 0.0f32, -3.0f32), max: v3d(3.0f32, 3.0f32, -2.5f32) })
+    assert niubee.runtime.rigid_add_static(mut w, niubee.runtime.AABB3 { min: v3d(-3.0f32, 0.0f32, -3.0f32), max: v3d(-2.5f32, 3.0f32, 3.0f32) })
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert niubee.runtime.rigid_add_capsule(mut w, 1u64, v3d(1.5f32, 0.3f32, 1.5f32), v3d(0.0f32, 0.0f32, 0.4f32), 0.3f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    w.bodies[0].lin_vel = v3d(-6.0f32, 0.0f32, -6.0f32)
+    return w
+}
+
+/// Capsule corner run: per-step escape guard; returns (escaped, final_y).
+fn rmd_run_capsule_corner(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (bool, f32) {
+    let escaped = false
+    let t = 0u64
+    while t < RMD_CORNER_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let b = w.bodies[0]
+        if (b.pos.x > 3.0f32) || (b.pos.x < -3.0f32) || (b.pos.z > 3.0f32) || (b.pos.z < -3.0f32) || (b.pos.y > 3.5f32) { escaped = true }
+        t = t + 1u64
+    }
+    return (escaped, w.bodies[0].pos.y)
+}
+
+/// Removal witness worlds (B9): A carries X (a box far away at x=50 whose
+/// ONLY contacts are with the ground/statics) plus a two-box tower and a
+/// bouncing sphere near the origin; B is the control where X never existed.
+/// X lands around tick ~30 and the removal fires at tick 40, so the witness
+/// is non-vacuous (X had real contacts before removal).
+fn rmd_removal_world_a() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert niubee.runtime.rigid_add_box(mut w, 0u64, v3d(50.0f32, 3.0f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(0.0f32, 0.5f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert niubee.runtime.rigid_add_box(mut w, 2u64, v3d(0.0f32, 1.5f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert niubee.runtime.rigid_add_sphere(mut w, 3u64, v3d(3.0f32, 2.0f32, 0.0f32), 0.4f32, 1.0f32, 0.3f32, 0.4f32, 1.0f32)
+    return w
+}
+
+fn rmd_removal_world_b() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(0.0f32, 0.5f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert niubee.runtime.rigid_add_box(mut w, 2u64, v3d(0.0f32, 1.5f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert niubee.runtime.rigid_add_sphere(mut w, 3u64, v3d(3.0f32, 2.0f32, 0.0f32), 0.4f32, 1.0f32, 0.3f32, 0.4f32, 1.0f32)
+    return w
+}
+
+/// Body-element equality by stable id (never folded hashes).
+fn rmd_body_same(a: niubee.runtime.RbBody, b: niubee.runtime.RbBody) -> bool {
+    return (a.pos.x == b.pos.x) && (a.pos.y == b.pos.y) && (a.pos.z == b.pos.z) && (a.lin_vel.x == b.lin_vel.x) && (a.lin_vel.y == b.lin_vel.y) && (a.lin_vel.z == b.lin_vel.z) && (a.ang_vel.x == b.ang_vel.x) && (a.ang_vel.y == b.ang_vel.y) && (a.ang_vel.z == b.ang_vel.z) && (a.sleeping == b.sleeping)
+}
+
+/// Removal run: steps both worlds on the identical schedule, removes X (id 0)
+/// from A at tick 40, tracks X's pre-removal contact history, and compares
+/// the survivors BY STABLE ID at the end. Returns (removed, x_contacted,
+/// y_identical, z_identical).
+fn rmd_run_removal(mut wa: niubee.runtime.RigidWorld, mut wb: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (bool, bool, bool, bool) {
+    let x_contacted = false
+    let removed = false
+    let t = 0u64
+    while t < RMD_REMOVAL_TICKS {
+        if t == 40u64 {
+            removed = niubee.runtime.rigid_remove_body(mut wa, 0u64)
+        }
+        niubee.runtime.rigid_step(mut wa, dt, g)
+        niubee.runtime.rigid_step(mut wb, dt, g)
+        if t < 40u64 && wa.bodies[0].had_contact { x_contacted = true }
+        t = t + 1u64
+    }
+    let ya = niubee.runtime.rigid_get(wa, 1u64)
+    let yb = niubee.runtime.rigid_get(wb, 1u64)
+    let za = niubee.runtime.rigid_get(wa, 3u64)
+    let zb = niubee.runtime.rigid_get(wb, 3u64)
+    let y_same = false
+    let z_same = false
+    if (ya is .Some(ya2)) && (yb is .Some(yb2)) { y_same = rmd_body_same(ya2, yb2) }
+    if (za is .Some(za2)) && (zb is .Some(zb2)) { z_same = rmd_body_same(za2, zb2) }
+    return (removed, x_contacted, y_same, z_same)
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let dt = 1.0f32 / 60.0f32
     let g_down = v3d(0.0f32, -20.0f32, 0.0f32)
@@ -658,6 +841,44 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_chain = (cw_stretch < 0.02f32) && (cw_stretch > 0.001f32) && (cw_bottom > 6.9f32) && (cw_bottom < 7.05f32)
     say("[rigid] distance_chain stretch=${rmd_milli(cw_stretch)} bottom_y=${rmd_milli(cw_bottom)} ok=${ok_chain}\n")?
 
+    // 12. Capsule roll witness (B8): the rolling capsule's angular-velocity
+    //     coupling. MEASURED end state after 1200 ticks: v_x = 2718 milli
+    //     (the ideal closed form from angular momentum about the contact line
+    //     is 2718.44), |omega_z| = 9061 milli (ideal 9061.47), rolling
+    //     residual 3.2e-5 (0 at milli print), drift 54461 milli. The band
+    //     keeps ~30x margin on the residual and a tight velocity band.
+    let crw = rmd_capsule_roll_world()
+    let (cr_vx, cr_wz, cr_res, cr_drift) = rmd_run_capsule_roll(mut crw, dt, g_down)
+    let ok_croll = rmd_close(cr_vx, 2.718f32, 0.03f32) && (cr_res < 1.0e-3f32) && (cr_drift > 50.0f32)
+    say("[rigid] capsule_roll vx=${rmd_milli(cr_vx)} wz_abs=${rmd_milli(cr_wz)} roll_res=${rmd_milli(cr_res)} drift=${rmd_milli(cr_drift)} ok=${ok_croll}\n")?
+
+    // 13. Capsule drop witness (B8): settle-to-sleep + slop-band penetration
+    //     + bit-wise freeze over 30 further ticks (step accounting mirrors the
+    //     stack sections: cdp ends at 430 ticks). MEASURED: settled_at=35,
+    //     worst cap penetration 10 milli (slop 10 + compliance), frozen.
+    let cdp = rmd_capsule_drop_world()
+    let (cdp_settled, cdp_pen, cdp_frozen) = rmd_run_capsule_drop(mut cdp, dt, g_down)
+    let ok_cdrop = (cdp_settled > 0u64) && (cdp_settled <= 60u64) && (rmd_milli(cdp_pen) <= 15i64) && cdp_frozen
+    say("[rigid] capsule_drop settled_at=${cdp_settled} pen=${rmd_milli(cdp_pen)} frozen=${cdp_frozen} ok=${ok_cdrop}\n")?
+
+    // 14. Capsule corner witness (B8): per-step containment guard - the
+    //     capsule fired into the corner never escapes the region (MEASURED:
+    //     escaped=false over 600 ticks, final y in the rest band).
+    let ccw = rmd_capsule_corner_world()
+    let (cc_escaped, cc_y) = rmd_run_capsule_corner(mut ccw, dt, g_down)
+    let ok_ccorner = (!cc_escaped) && (cc_y > 0.0f32) && (cc_y < 1.0f32)
+    say("[rigid] capsule_corner escaped=${cc_escaped} final_y=${rmd_milli(cc_y)} ok=${ok_ccorner}\n")?
+
+    // 15. Removal witness (B9): mid-world removal of X (which only ever
+    //     touched the ground) leaves the tower + sphere element-wise
+    //     identical to the control world where X never existed. MEASURED:
+    //     removed=true, X contacted before removal, both survivors identical.
+    let raw = rmd_removal_world_a()
+    let rbw = rmd_removal_world_b()
+    let (rm_removed, rm_contacted, rm_y, rm_z) = rmd_run_removal(mut raw, mut rbw, dt, g_down)
+    let ok_removal = rm_removed && rm_contacted && rm_y && rm_z
+    say("[rigid] removal removed=${rm_removed} contacted=${rm_contacted} untouched=${rm_y && rm_z} ok=${ok_removal}\n")?
+
     // 5. Double-run identity over the whole battery (element-wise, per world).
     //    Each twin follows the IDENTICAL schedule: bounce/collision/conservation
     //    twins run the same runners (same break/stop points by determinism);
@@ -704,6 +925,18 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let (_hw2p, _hw2a, _hw2g, _hw2l) = rmd_run_hinge(mut hw2, dt, g_down)
     let cw2j2 = rmd_chain_world()
     let (_cw2s2, _cw2b2) = rmd_run_chain(mut cw2j2, dt, g_down)
+    // The B8/B9 twins follow the identical schedules (the capsule drop twin
+    // gets the same 400 + 30 freeze-tick accounting; the removal twin pair
+    // follows the same removal tick).
+    let crw2 = rmd_capsule_roll_world()
+    let (_cr2v, _cr2w, _cr2r, _cr2d) = rmd_run_capsule_roll(mut crw2, dt, g_down)
+    let cdp2 = rmd_capsule_drop_world()
+    let (_cd2s, _cd2p, _cd2f) = rmd_run_capsule_drop(mut cdp2, dt, g_down)
+    let ccw2 = rmd_capsule_corner_world()
+    let (_cc2e, _cc2y) = rmd_run_capsule_corner(mut ccw2, dt, g_down)
+    let raw2 = rmd_removal_world_a()
+    let rbw2 = rmd_removal_world_b()
+    let (_rm2r, _rm2c, _rm2y, _rm2z) = rmd_run_removal(mut raw2, mut rbw2, dt, g_down)
     if !niubee.runtime.rigid_states_equal(bw, bw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw, cw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(sw, sw2) { dual = false }
@@ -715,6 +948,11 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(cbw, cbw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(hw, hw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw2j, cw2j2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(crw, crw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(cdp, cdp2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(ccw, ccw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(raw, raw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(rbw, rbw2) { dual = false }
     say("[rigid] dual=${dual}\n")?
 
     // 6. Snapshot round-trip: restore the tick-400 stack state into a fresh
@@ -730,7 +968,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_ccd && ok_hinge && ok_chain
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_ccd && ok_hinge && ok_chain && ok_croll && ok_cdrop && ok_ccorner && ok_removal
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

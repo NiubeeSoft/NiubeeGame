@@ -38,6 +38,23 @@ namespace gltf.demo
 //   The textured scene's BMP travels as a second hex line ([gd] hex2=...)
 //   for the cross-leg byte-identity contract.
 //
+// Skin+animation witnesses (Arc A deepening part 2, GD3_* scene from
+// glb_skin_data.blood / gen-skin-oracle.py): a two-bone arm GLB (rigid
+// single-joint weights, one rotation channel swinging JointA identity ->
+// Rz(+90deg) over t in [0,1]) sampled through gltf_skinned_world_meshes:
+//   S1 skin-bind     - bind-pose identity at t=0: the tip corners exist at
+//                      their EXACT bind positions (element-wise search).
+//   S2 tip1-exact    - the t=1 endpoint oracle: swung tip corners at the
+//                      numpy-f32 oracle positions EXACTLY (trig-free path).
+//   S3 skin-motion   - rendered frames t=0/t=1: the tip regions swap ink
+//                      (ink/clear pairs) AND their pixel-region counts
+//                      DIFFER across frames; skin-mid probes the 45-degree
+//                      mid-time sweep (tolerance ink probe).
+//   S4 skin-det      - re-rendering t=1 is byte-identical; t=0 differs from
+//                      t=1 (the animation produced different bytes).
+//   The skinned scene's BMP travels as a third hex line ([gd] hex3=...) for
+//   the cross-leg byte-identity contract.
+//
 // Dual-leg contract (skin-demo precedent): BMP byte GENERATION is pure
 // computation shared by both legs; DISK WRITING is native-only (the wasip1
 // libc lacks openat/unlinkat); the wasip1 leg transports its bytes as hex
@@ -166,6 +183,25 @@ fn gd_ink_near(fb: niubee.runtime.Framebuffer, sx: f32, sy: f32) -> bool {
     return false
 }
 
+/// Count non-background pixels in the FULL square [-rad, +rad]^2 around a
+/// projected pixel (the skin-motion witness vocabulary: region counts must
+/// DIFFER across animation frames - deterministic fixed-order scan).
+fn gd_region_ink(fb: niubee.runtime.Framebuffer, sx: f32, sy: f32, rad: i64) -> u64 {
+    let px = sx.to_i64()
+    let py = sy.to_i64()
+    let n = 0u64
+    let dy = -rad
+    while dy <= rad {
+        let dx = -rad
+        while dx <= rad {
+            if !gd_is_bg(gd_pixel(fb, px + dx, py + dy)) { n = n + 1u64 }
+            dx = dx + 1i64
+        }
+        dy = dy + 1i64
+    }
+    return n
+}
+
 /// Search the world meshes for a vertex at the exact expected position.
 fn gd_has_world_vert(wm: Vec<niubee.runtime.Mesh>, x: f32, y: f32, z: f32) -> bool {
     let i = 0u64
@@ -267,8 +303,8 @@ fn gd_draw_pass(mut fb: niubee.runtime.Framebuffer, mut depth: Vec<f32>, vp: niu
 /// import shape, extract render-ready meshes, render, run every pixel
 /// witness, and print the greppable contract lines. Pure runtime kernels +
 /// Stdio only - no clock, no filesystem, no host services. Returns (good,
-/// scene BMP, textured-scene BMP).
-fn gd_core() -> (bool, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// scene BMP, textured-scene BMP, skinned-scene BMP).
+fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     // ---- import ----
     let imp = niubee.runtime.gltf_import(GD_SCENE_GLB)
     let import_ok = imp.ok && imp.err == niubee.runtime.GLTF_OK
@@ -394,8 +430,76 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys
         say("[gd] bmp2-bytes=${bmpt_local.len()}\n")?
         bmp_t = bmpt_local
     }
-    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok
-    return (good, bmp, bmp_t)
+    // ---- Skin+animation witnesses (S1-S4, GD3_* scene from
+    // glb_skin_data.blood / gen-skin-oracle.py): the two-bone arm swings
+    // from +X to +Y over t in [0, 1]; pixel probes prove the motion and the
+    // pinned-time vertex positions prove the skinning math. ----
+    let imps = niubee.runtime.gltf_import(GD3_SCENE_GLB)
+    let skin_shape_ok = imps.ok && imps.nodes.len() == GD3_NODE_N && imps.meshes.len() == GD3_MESHREC_N && imps.skins.len() == GD3_SKIN_N && imps.anims.len() == GD3_ANIM_N
+    say("[gd] skin-import=${skin_shape_ok} nodes=${imps.nodes.len()}/${GD3_NODE_N} meshes=${imps.meshes.len()}/${GD3_MESHREC_N} skins=${imps.skins.len()}/${GD3_SKIN_N} anims=${imps.anims.len()}/${GD3_ANIM_N}\n")?
+    let bind_ok = false
+    let tip1_ok = false
+    let motion_ok = false
+    let mid_ok = false
+    let skin_det = false
+    let bmp_s = Vec.new<u8>()
+    if skin_shape_ok {
+        let sw0o = niubee.runtime.gltf_skinned_world_meshes(imps, 0i64, 0.0f32)
+        let sw1o = niubee.runtime.gltf_skinned_world_meshes(imps, 0i64, GD3_DUR)
+        let swoo = niubee.runtime.gltf_skinned_world_meshes(imps, 0i64, 0.5f32)
+        if sw0o.is_some() && sw1o.is_some() && swoo.is_some() {
+            if sw0o is .Some(sw0) && sw1o is .Some(sw1) && swoo is .Some(swm) {
+                // S1: bind-pose identity at t=0 - the tip corners exist at
+                // their EXACT bind positions (element-wise vertex search).
+                bind_ok = gd_has_world_vert(sw0, GD3_TIP0_LO[0], GD3_TIP0_LO[1], GD3_TIP0_LO[2]) && gd_has_world_vert(sw0, GD3_TIP0_HI[0], GD3_TIP0_HI[1], GD3_TIP0_HI[2])
+                // S2: t=1 endpoint oracle - the swung tip corners exist at
+                // the numpy-f32 oracle positions EXACTLY.
+                tip1_ok = gd_has_world_vert(sw1, GD3_TIP1_LO[0], GD3_TIP1_LO[1], GD3_TIP1_LO[2]) && gd_has_world_vert(sw1, GD3_TIP1_HI[0], GD3_TIP1_HI[1], GD3_TIP1_HI[2])
+                // Render frames t=0 / t=1 / t=0.5 through the proven sw3d lane.
+                let vp_s = niubee.runtime.mat4_mul(niubee.runtime.mat4_perspective(1.0f32, 1.6f32, 0.1f32, 100.0f32), niubee.runtime.mat4_look_at(niubee.runtime.v3(1.0f32, 1.0f32, 6.0f32), niubee.runtime.v3(1.0f32, 1.0f32, 0.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32)))
+                let f0 = niubee.runtime.fb_new(GD_W, GD_H)
+                let d0 = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+                gd_draw_pass(mut f0, mut d0, vp_s, light, sw0, atlas.view_of())
+                let f1 = niubee.runtime.fb_new(GD_W, GD_H)
+                let d1 = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+                gd_draw_pass(mut f1, mut d1, vp_s, light, sw1, atlas.view_of())
+                let fm = niubee.runtime.fb_new(GD_W, GD_H)
+                let dm = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+                gd_draw_pass(mut fm, mut dm, vp_s, light, swm, atlas.view_of())
+                // S3a: ink swap - the t=0 tip region is inked at t=0 and
+                // clear at t=1 (and vice versa); region counts DIFFER.
+                let tp0 = gd_project(vp_s, niubee.runtime.v3(2.0f32, 0.0f32, 0.0f32), GD_W, GD_H)
+                let tp1 = gd_project(vp_s, niubee.runtime.v3(0.0f32, 2.0f32, 0.0f32), GD_W, GD_H)
+                let r0f0 = gd_region_ink(f0, tp0.0, tp0.1, 6i64)
+                let r0f1 = gd_region_ink(f1, tp0.0, tp0.1, 6i64)
+                let r1f0 = gd_region_ink(f0, tp1.0, tp1.1, 6i64)
+                let r1f1 = gd_region_ink(f1, tp1.0, tp1.1, 6i64)
+                motion_ok = tp0.2 && tp1.2 && gd_ink_near(f0, tp0.0, tp0.1) && !gd_ink_near(f0, tp1.0, tp1.1) && !gd_ink_near(f1, tp0.0, tp0.1) && gd_ink_near(f1, tp1.0, tp1.1) && r0f0 > 0u64 && r0f0 != r0f1 && r1f1 > 0u64 && r1f0 != r1f1
+                say("[gd] skin-motion=${motion_ok} r0=(${r0f0},${r0f1}) r1=(${r1f0},${r1f1})\n")?
+                // S3b: mid-time sweep - the 45-degree pose inks the idealized
+                // tip-center neighborhood (tolerance probe; the interior
+                // sample crosses the trig slerp branch).
+                let tmp = gd_project(vp_s, niubee.runtime.v3(GD3_MID_IDEAL[0], GD3_MID_IDEAL[1], GD3_MID_IDEAL[2]), GD_W, GD_H)
+                mid_ok = tmp.2 && gd_ink_near(fm, tmp.0, tmp.1)
+                // S4: determinism - re-rendering t=1 is byte-identical and
+                // t=0 differs from t=1 (motion produced different bytes).
+                let fd = niubee.runtime.fb_new(GD_W, GD_H)
+                let dd = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+                gd_draw_pass(mut fd, mut dd, vp_s, light, sw1, atlas.view_of())
+                let bmp_a = niubee.runtime.fb_to_bmp(f1)
+                let bmp_b = niubee.runtime.fb_to_bmp(fd)
+                let bmp_0 = niubee.runtime.fb_to_bmp(f0)
+                skin_det = gd_bytes_eq(bmp_a.view_of(), bmp_b.view_of()) && !gd_bytes_eq(bmp_0.view_of(), bmp_a.view_of())
+                bmp_s = bmp_a
+            }
+        }
+    }
+    say("[gd] skin-bind=${bind_ok} tip1-exact=${tip1_ok}\n")?
+    say("[gd] skin-mid=${mid_ok}\n")?
+    say("[gd] skin-det=${skin_det}\n")?
+    say("[gd] bmp3-bytes=${bmp_s.len()}\n")?
+    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det
+    return (good, bmp, bmp_t, bmp_s)
 }
 
 /// Native leg entry: the shared pure pipeline, then the native-only disk
@@ -403,13 +507,16 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let out_dir = if args.len() > 0u64 { args[0] } else { "/tmp" }
-    let (good, bmp, bmp_t) = gd_core()?
+    let (good, bmp, bmp_t, bmp_s) = gd_core()?
     gd_say_hex("hex", bmp.view_of())?
     gd_say_hex("hex2", bmp_t.view_of())?
+    gd_say_hex("hex3", bmp_s.view_of())?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo.bmp"), bmp)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_tex.bmp"), bmp_t)?
+    std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_skin.bmp"), bmp_s)?
     say("[gd] bmp=written\n")?
     say("[gd] bmp2=written\n")?
+    say("[gd] bmp3=written\n")?
     if !good {
         say("[gd] FAIL checks\n")?
         return 1u8
@@ -425,11 +532,13 @@ namespace gltf.demo.wasi
 /// fd_write + proc_exit). Prints the same contract lines and transports the
 /// bytes as the same hex line; "[gd] bmp=memory" marks the no-disk-write leg.
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (good, bmp, bmp_t) = gltf.demo.gd_core()?
+    let (good, bmp, bmp_t, bmp_s) = gltf.demo.gd_core()?
     gltf.demo.gd_say_hex("hex", bmp.view_of())?
     gltf.demo.gd_say_hex("hex2", bmp_t.view_of())?
+    gltf.demo.gd_say_hex("hex3", bmp_s.view_of())?
     gltf.demo.say("[gd] bmp=memory\n")?
     gltf.demo.say("[gd] bmp2=memory\n")?
+    gltf.demo.say("[gd] bmp3=memory\n")?
     if !good {
         gltf.demo.say("[gd] FAIL checks\n")?
         return 1u8

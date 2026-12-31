@@ -22,6 +22,15 @@
 # render byte-differ) - grepped on BOTH legs. The textured scene's BMP
 # travels as [gd] hex2=... for the same cross-leg byte-identity contract.
 #
+# SKIN+ANIMATION WITNESSES (Arc A deepening part 2): the GD3 skinned arm
+# GLB imports with its skeleton + animation intact; S1 skin-bind (bind-pose
+# identity at t=0, exact vertex positions), S2 tip1-exact (t=1 endpoint
+# oracle, exact), S3 skin-motion (tip-region ink swap across rendered frames
+# t=0/t=1 AND differing region pixel counts) + skin-mid (45-degree mid-time
+# sweep ink probe), S4 skin-det (re-render byte-identical; t=0 differs from
+# t=1) - grepped on BOTH legs. The skinned scene's BMP travels as
+# [gd] hex3=... for the same cross-leg byte-identity contract.
+#
 # GPU LEG (third build, native-only): gltf.demo.gpu.main uploads the decoded
 # pixels through nh_upload_atlas, draws through the host 3D mesh lane (which
 # samples the uploaded texture per-fragment), composites and reads the
@@ -67,6 +76,18 @@ NB2=$(sed -n 's/^\[gd\] bmp2-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
 [ -n "$NB2" ] || { echo "FAIL: native bmp2-bytes line missing"; exit 1; }
 FS2=$(wc -c < "$WORK/gltf_demo_tex.bmp" | tr -d ' ')
 [ "$FS2" = "$NB2" ] || { echo "FAIL: tex bmp file size $FS2 != declared $NB2"; exit 1; }
+# ---- skin+animation witnesses (S1-S4, native leg) ----
+grep -q "\[gd\] skin-import=true nodes=3/3 meshes=1/1 skins=1/1 anims=1/1" "$WORK/native.out" || { echo "FAIL: skin import shape"; exit 1; }
+grep -q "\[gd\] skin-bind=true tip1-exact=true" "$WORK/native.out" || { echo "FAIL: bind-pose identity / t=1 endpoint oracle"; exit 1; }
+grep -q "\[gd\] skin-motion=true r0=(\([0-9]\+\),0) r1=(0,\([0-9]\+\))" "$WORK/native.out" || { echo "FAIL: tip-region ink swap + count difference"; exit 1; }
+grep -q "\[gd\] skin-mid=true" "$WORK/native.out" || { echo "FAIL: mid-time sweep ink probe"; exit 1; }
+grep -q "\[gd\] skin-det=true" "$WORK/native.out" || { echo "FAIL: skin determinism"; exit 1; }
+grep -q "\[gd\] bmp3=written" "$WORK/native.out" || { echo "FAIL: skin BMP export missing"; exit 1; }
+test -s "$WORK/gltf_demo_skin.bmp" || { echo "FAIL: gltf_demo_skin.bmp missing"; exit 1; }
+NB3=$(sed -n 's/^\[gd\] bmp3-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
+[ -n "$NB3" ] || { echo "FAIL: native bmp3-bytes line missing"; exit 1; }
+FS3=$(wc -c < "$WORK/gltf_demo_skin.bmp" | tr -d ' ')
+[ "$FS3" = "$NB3" ] || { echo "FAIL: skin bmp file size $FS3 != declared $NB3"; exit 1; }
 
 # wasip1 dual-build leg (skin-demo template): the import+render pipeline is
 # timing-free and host-free - no std.perf/clock, no filesystem, no argv - and
@@ -91,6 +112,12 @@ grep -q "\[gd\] tex-import=true nodes=1/1 meshes=1/1 mats=1/1 texs=1/1" "$WORK/w
 grep -q "\[gd\] texels=true dims=256x256" "$WORK/wasi.out" || { echo "FAIL: wasip1 decoded texel oracle"; exit 1; }
 grep -q "\[gd\] tex-quads=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 rendered quadrant colors"; exit 1; }
 grep -q "\[gd\] tex-differs=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 textured-vs-untextured difference"; exit 1; }
+grep -q "\[gd\] bmp3=memory" "$WORK/wasi.out" || { echo "FAIL: wasip1 in-memory skin leg marker missing"; exit 1; }
+grep -q "\[gd\] skin-import=true nodes=3/3 meshes=1/1 skins=1/1 anims=1/1" "$WORK/wasi.out" || { echo "FAIL: wasip1 skin import shape"; exit 1; }
+grep -q "\[gd\] skin-bind=true tip1-exact=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 bind/endpoint oracle"; exit 1; }
+grep -q "\[gd\] skin-motion=true r0=(\([0-9]\+\),0) r1=(0,\([0-9]\+\))" "$WORK/wasi.out" || { echo "FAIL: wasip1 tip-region ink swap"; exit 1; }
+grep -q "\[gd\] skin-mid=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 mid-time sweep"; exit 1; }
+grep -q "\[gd\] skin-det=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 skin determinism"; exit 1; }
 
 # Cross-leg byte identity: extract each leg's raw hex payload and compare
 # literally (a one-byte divergence anywhere fails loudly). Also pin the
@@ -109,6 +136,13 @@ WHEX2=$(sed -n "s/^\[gd\] hex2=\(.*\)$/\1/p" "$WORK/wasi.out")
 [ -n "$WHEX2" ] || { echo "FAIL: wasip1 hex2 payload missing"; exit 1; }
 [ "$NHEX2" = "$WHEX2" ] || { echo "FAIL: textured BMP bytes diverge across legs"; exit 1; }
 [ "${#NHEX2}" = "$((NB2 * 2))" ] || { echo "FAIL: hex2 payload length != 2x declared bmp2-bytes"; exit 1; }
+# Skinned-scene BMP: same cross-leg identity contract (hex3).
+NHEX3=$(sed -n "s/^\[gd\] hex3=\(.*\)$/\1/p" "$WORK/native.out")
+WHEX3=$(sed -n "s/^\[gd\] hex3=\(.*\)$/\1/p" "$WORK/wasi.out")
+[ -n "$NHEX3" ] || { echo "FAIL: native hex3 payload missing"; exit 1; }
+[ -n "$WHEX3" ] || { echo "FAIL: wasip1 hex3 payload missing"; exit 1; }
+[ "$NHEX3" = "$WHEX3" ] || { echo "FAIL: skin BMP bytes diverge across legs"; exit 1; }
+[ "${#NHEX3}" = "$((NB3 * 2))" ] || { echo "FAIL: hex3 payload length != 2x declared bmp3-bytes"; exit 1; }
 
 # ---- GPU leg (native-only): decoded pixels -> nh_upload_atlas -> GPU mesh
 # lane samples them -> composite -> readback proves the quadrant colors.

@@ -35,6 +35,15 @@
 #      neutrality cmp extends to animated scenes (PRE == POST == control);
 #      R-pixels probes the play pane's pixels directly (the imported mesh
 #      MOVES across ticks and differs from a no-animation control).
+#   6. scenarios T / T-pixels (Arc D deepening part 5): the inline animation
+#      timeline - scrub cursor (animseek), key insertion at the cursor
+#      (animkeyat: sampled value on existing tracks, first-key capture on
+#      track-less ones), active-clip selection (animclip), duplicate-time
+#      policy mirroring R124, the play lock freezing all three timeline
+#      opcodes mid-play, neutrality (PRE == POST == control) and determinism;
+#      T-pixels probes the timeline panel's pixels directly (key markers
+#      painted, playhead moving with the cursor time, insert adding exactly
+#      one marker, no-clip control clean).
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -950,4 +959,286 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/rp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/ru
 cmp "$WORK/runRPa/scene_editor.bmp" "$WORK/runRPa2/scene_editor.bmp" || { echo "FAIL: scenario R-pixels BMP not deterministic across runs"; exit 1; }
 echo "scenario R-pixels green (mesh pixels move across ticks, differ from control, pz witness, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 14 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario T: inline animation timeline (Arc D deepening part 5) -
+# the author -> SEE -> steer loop, headlessly. T drives the FULL
+# timeline cycle through the same se_run_cmd dispatch: author clips,
+# move the scrub cursor (animseek), insert keys AT THE CURSOR
+# (animkeyat - sampled value on an existing track, first-key capture
+# on a track-less one), pick the active clip (animclip), and pin the
+# refusal forms: negative seek (op-level, the animkey responsibility
+# split), unknown node/clip, bad channel word (badline at PARSE),
+# unowned clip, and the play lock (all three timeline opcodes refuse
+# mid-play - authoring intent frozen uniformly). Duplicate-time
+# policy mirrors R124's animkey (new key BEFORE existing, witnessed
+# by the element-wise key-count delta). NEUTRALITY: the play cycle
+# leaves the doc byte-identical (PRE == POST == never-played control).
+# Determinism: full rerun, JSON + BMP byte-identical.
+# ---------------------------------------------------------------
+cat > "$WORK/t.script" <<EOF
+new
+add Root _ 0 0 0
+add Box Root 0 0 0
+add Mover Root 0 0 0
+animadd Ghost x 1 0
+animadd Box ride 1 0
+animadd Box walk 2 1
+animkey Box ride px 0 0
+animkey Box ride px 1 2
+select 1
+setfield 1 pz 7
+animseek 0.5
+animkeyat Box ride px
+save SCENE_T1
+animkeyat Box ride pz
+save SCENE_T2
+animclip Box walk
+animkey Box walk py 0 5
+animkey Box walk py 2 1
+animseek 1
+animkeyat Box walk py
+save SCENE_T3
+animclip Box ride
+animseek 0
+animkeyat Box ride px
+save SCENE_T4
+animseek -1
+animkeyat Box ghost px
+animkeyat Ghost ride px
+animkeyat Box ride bogus
+animclip Box ghost
+animclip Ghost ride
+save SCENE_TPLAYPRE
+play
+animkeyat Box ride px
+animseek 0.5
+animclip Box walk
+stop
+save SCENE_TPOST
+EOF
+# Control run: the SAME authoring, no play commands at all - the neutrality
+# comparison target (post-play doc vs never-played control).
+cat > "$WORK/tctrl.script" <<EOF
+new
+add Root _ 0 0 0
+add Box Root 0 0 0
+add Mover Root 0 0 0
+animadd Ghost x 1 0
+animadd Box ride 1 0
+animadd Box walk 2 1
+animkey Box ride px 0 0
+animkey Box ride px 1 2
+select 1
+setfield 1 pz 7
+animseek 0.5
+animkeyat Box ride px
+animkeyat Box ride pz
+animclip Box walk
+animkey Box walk py 0 5
+animkey Box walk py 2 1
+animseek 1
+animkeyat Box walk py
+animclip Box ride
+animseek 0
+animkeyat Box ride px
+save SCENE_TCTRL
+EOF
+# Substitution note (the K-scenario prefix-collision habit): no SCENE_T* token
+# here is a prefix of another, so substitution order does not matter; the
+# longest-first -e chain keeps the pattern explicit anyway.
+sed -i '' -e "s|SCENE_TPLAYPRE|$WORK/t_playpre.json|" -e "s|SCENE_TPOST|$WORK/t_post.json|" -e "s|SCENE_TCTRL|$WORK/t_ctrl.json|" -e "s|SCENE_T1|$WORK/t1.json|" -e "s|SCENE_T2|$WORK/t2.json|" -e "s|SCENE_T3|$WORK/t3.json|" -e "s|SCENE_T4|$WORK/t4.json|" "$WORK/t.script" 2>/dev/null || sed -i -e "s|SCENE_TPLAYPRE|$WORK/t_playpre.json|" -e "s|SCENE_TPOST|$WORK/t_post.json|" -e "s|SCENE_TCTRL|$WORK/t_ctrl.json|" -e "s|SCENE_T1|$WORK/t1.json|" -e "s|SCENE_T2|$WORK/t2.json|" -e "s|SCENE_T3|$WORK/t3.json|" -e "s|SCENE_T4|$WORK/t4.json|" "$WORK/t.script"
+sed -i '' "s|SCENE_TCTRL|$WORK/t_ctrl.json|" "$WORK/tctrl.script" 2>/dev/null || sed -i "s|SCENE_TCTRL|$WORK/t_ctrl.json|" "$WORK/tctrl.script"
+mkdir -p "$WORK/runT" "$WORK/runTctrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/t.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runT" "$APP" > "$WORK/t.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/tctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runTctrl" "$APP" > "$WORK/tctrl.out" 2>&1
+# Authoring refusal forms (fail-closed, doc untouched - proven by the
+# T4 == TPLAYPRE cmp below: none of these refusals left a trace).
+grep -q "^\[se\] refused line=[0-9]* op=animadd rc=1" "$WORK/t.out" || { echo "FAIL: scenario T unknown-node animadd refusal missing"; exit 1; }
+# Cursor + key-insertion-at-cursor markers (element-wise, hand-computed).
+grep -q "^\[se\] anim seek t=0.5 from=0$" "$WORK/t.out" || { echo "FAIL: scenario T seek marker missing"; grep "\[se\] anim" "$WORK/t.out"; exit 1; }
+grep -q "^\[se\] anim keyat node=Box clip=ride ch=px t=0.5 v=1$" "$WORK/t.out" || { echo "FAIL: scenario T sampled-keyat marker missing (midpoint 0->2 over 1s at t=0.5 = 1)"; exit 1; }
+grep -q "^\[se\] anim keyat node=Box clip=ride ch=pz t=0.5 v=7$" "$WORK/t.out" || { echo "FAIL: scenario T first-key-capture marker missing (captures the node's authored pz=7)"; exit 1; }
+grep -q "^\[se\] anim clip select node=Box clip=walk from=$" "$WORK/t.out" || { echo "FAIL: scenario T clip-select marker missing"; exit 1; }
+grep -q "^\[se\] anim keyat node=Box clip=walk ch=py t=1 v=3$" "$WORK/t.out" || { echo "FAIL: scenario T walk-midpoint marker missing (5->1 over 2s at t=1 = 3)"; exit 1; }
+grep -q "^\[se\] anim clip select node=Box clip=ride from=walk" "$WORK/t.out" || { echo "FAIL: scenario T clip-switch-back marker missing"; exit 1; }
+grep -q "^\[se\] anim keyat node=Box clip=ride ch=px t=0 v=0$" "$WORK/t.out" || { echo "FAIL: scenario T duplicate-time keyat marker missing"; exit 1; }
+# Refusal forms.
+grep -q "^\[se\] refused op=animseek reason=negtime" "$WORK/t.out" || { echo "FAIL: scenario T negative-seek refusal missing"; exit 1; }
+grep -q "^\[se\] refused op=animkeyat node=Box clip=ghost reason=noclip" "$WORK/t.out" || { echo "FAIL: scenario T unknown-clip keyat refusal missing"; exit 1; }
+grep -q "^\[se\] refused op=animkeyat node=Ghost clip=ride reason=badnode" "$WORK/t.out" || { echo "FAIL: scenario T unknown-node keyat refusal missing"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animkeyat Box ride bogus" "$WORK/t.out" || { echo "FAIL: scenario T bad-channel badline missing"; exit 1; }
+grep -q "^\[se\] refused op=animclip node=Box clip=ghost reason=noclip" "$WORK/t.out" || { echo "FAIL: scenario T unowned-clip refusal missing"; exit 1; }
+grep -q "^\[se\] refused op=animclip node=Ghost reason=badnode" "$WORK/t.out" || { echo "FAIL: scenario T badnode clip refusal missing"; exit 1; }
+# Play lock: ALL THREE timeline opcodes refuse mid-play (uniform freeze).
+grep -q "^\[se\] refused op=animkeyat reason=playing" "$WORK/t.out" || { echo "FAIL: scenario T keyat play-lock refusal missing"; exit 1; }
+grep -q "^\[se\] refused op=animseek reason=playing" "$WORK/t.out" || { echo "FAIL: scenario T seek play-lock refusal missing"; exit 1; }
+grep -q "^\[se\] refused op=animclip reason=playing" "$WORK/t.out" || { echo "FAIL: scenario T clip play-lock refusal missing"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/t.out" || { echo "FAIL: scenario T not green"; tail -5 "$WORK/t.out"; exit 1; }
+# Element-wise persistence witnesses (exact JSON field fragments).
+grep -q '"t":0.5,"v":1.0' "$WORK/t1.json" || { echo "FAIL: scenario T sampled key not persisted at t=0.5 v=1"; exit 1; }
+grep -q '"t":0.5,"v":7.0' "$WORK/t2.json" || { echo "FAIL: scenario T captured key not persisted at t=0.5 v=7"; exit 1; }
+grep -q '"t":1.0,"v":3.0' "$WORK/t3.json" || { echo "FAIL: scenario T walk midpoint key not persisted at t=1 v=3"; exit 1; }
+grep -q '"pz":7' "$WORK/t4.json" || { echo "FAIL: scenario T setfield pz not persisted"; exit 1; }
+# Duplicate-time policy (mirrors R124's animkey: the track GROWS and the new
+# key lands BEFORE the existing one): the t=0 key count goes 1 -> 2 between
+# the first save and the duplicate-time insert. (The f32 JSON form carries
+# the ".0" tail - the scenario-A '"value":9.0' pin - so the fragment matches
+# the serialized zero-key form; VERIFIED empirically against the first run's
+# t1.json before staging.)
+N_T1=$(grep -o '"t":0.0,"v":0.0' "$WORK/t1.json" | wc -l | tr -d ' ')
+N_T4=$(grep -o '"t":0.0,"v":0.0' "$WORK/t4.json" | wc -l | tr -d ' ')
+[ "$N_T1" = "1" ] || { echo "FAIL: scenario T expected 1 t=0 key in t1.json, got $N_T1"; exit 1; }
+[ "$N_T4" = "2" ] || { echo "FAIL: scenario T duplicate-time insert did not grow the t=0 key count (got $N_T4, expected 2)"; exit 1; }
+# No-trace proof: the six refusals left the document byte-identical.
+cmp "$WORK/t4.json" "$WORK/t_playpre.json" || { echo "FAIL: timeline refusals left a trace in the saved document"; exit 1; }
+# NEUTRALITY (load-bearing): post-play doc == pre-play save, byte-exact;
+# and == the control run that never played.
+cmp "$WORK/t_playpre.json" "$WORK/t_post.json" || { echo "FAIL: timeline play mutated the session document (PRE != POST)"; exit 1; }
+cmp "$WORK/t_post.json" "$WORK/t_ctrl.json" || { echo "FAIL: post-play doc != never-played control run"; exit 1; }
+# Determinism: full rerun; saved JSON + BMP byte-identical.
+cp "$WORK/t_post.json" "$WORK/t_post_run1.json"
+mkdir -p "$WORK/runT2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/t.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runT2" "$APP" > "$WORK/t2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/t2.out" || { echo "FAIL: scenario T determinism rerun not green"; exit 1; }
+cmp "$WORK/t_post_run1.json" "$WORK/t_post.json" || { echo "FAIL: scenario T saved JSON not deterministic across runs"; exit 1; }
+cmp "$WORK/runT/scene_editor.bmp" "$WORK/runT2/scene_editor.bmp" || { echo "FAIL: scenario T BMP not deterministic across runs"; exit 1; }
+echo "scenario T green (seek/keyat-at-cursor/capture/clip-select, duplicate-time policy, 8 refusal forms, neutrality cmp x2, determinism)"
+
+# ---------------------------------------------------------------
+# Scenario T-pixels: the timeline panel's direct pixel probe (the
+# honest visual-gap substitute - cua cannot screenshot the live
+# window here, so the probe reads the headless BMP witness, the SAME
+# framebuffer the window uploads). tp-a/tp-b run the SAME authored
+# scene with the cursor at DIFFERENT times: the bright-white playhead
+# (250,250,250) must sit in the LEFT half of the track band for the
+# early cursor and the RIGHT half for the late one (the time -> x
+# mapping really paints), and the two band regions must DIFFER.
+# tp-c (no clips) must show ZERO marker and ZERO playhead pixels.
+# tp-d inserts a key AT the cursor: the WARN marker count (220,120,60
+# -> BGR 60,120,220) grows by exactly one 4x4 marker (16 px).
+# Determinism: tp-a rerun byte-identical.
+# ---------------------------------------------------------------
+cat > "$WORK/tp_a.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 1 2
+animseek 0.25
+EOF
+cat > "$WORK/tp_b.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 1 2
+animseek 0.75
+EOF
+cat > "$WORK/tp_c.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+EOF
+cat > "$WORK/tp_d.script" <<EOF
+new
+add Box _ 0 0 0
+select 0
+animadd Box ride 1 0
+animkey Box ride px 0 0
+animkey Box ride px 1 2
+animseek 0.5
+animkeyat Box ride px
+EOF
+mkdir -p "$WORK/runTPa" "$WORK/runTPb" "$WORK/runTPc" "$WORK/runTPd"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/tp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runTPa" "$APP" > "$WORK/tpa.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/tp_b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runTPb" "$APP" > "$WORK/tpb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/tp_c.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runTPc" "$APP" > "$WORK/tpc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/tp_d.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runTPd" "$APP" > "$WORK/tpd.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/tpa.out" || { echo "FAIL: scenario T-pixels tp-a not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/tpb.out" || { echo "FAIL: scenario T-pixels tp-b not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/tpc.out" || { echo "FAIL: scenario T-pixels tp-c not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/tpd.out" || { echo "FAIL: scenario T-pixels tp-d not green"; exit 1; }
+grep -q "^\[se\] anim keyat node=Box clip=ride ch=px t=0.5 v=1" "$WORK/tpd.out" || { echo "FAIL: scenario T-pixels tp-d keyat marker missing"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-D capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_warn(path):
+    """Count key-marker pixels (BGR 60,120,220 = RGB 220,120,60) inside the
+    timeline track band (x 670..950, y 394..552) of a 24-bit bottom-up BMP."""
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(394, 553):
+        base = off + (h - 1 - y) * row
+        for x in range(670, 951):
+            i = base + x * 3
+            if data[i] == 60 and data[i + 1] == 120 and data[i + 2] == 220:
+                n += 1
+    return n
+def count_cursor_halves(path):
+    """Count playhead pixels (RGB 250,250,250) in the track band, split into
+    the LEFT half (x 674..809) and RIGHT half (x 810..946) of the time axis."""
+    data, off, w, h, row = read_bmp(path)
+    left = 0
+    right = 0
+    for y in range(394, 553):
+        base = off + (h - 1 - y) * row
+        for x in range(674, 947):
+            i = base + x * 3
+            if data[i] == 250 and data[i + 1] == 250 and data[i + 2] == 250:
+                if x < 810:
+                    left += 1
+                else:
+                    right += 1
+    return left, right
+def band_bytes(path):
+    """Raw BGR bytes of the track band (x 670..950, y 394..552)."""
+    data, off, w, h, row = read_bmp(path)
+    out = bytearray()
+    for y in range(394, 553):
+        base = off + (h - 1 - y) * row
+        out += data[base + 670*3 : base + 951*3]
+    return bytes(out)
+a_path = work + "/runTPa/scene_editor.bmp"
+b_path = work + "/runTPb/scene_editor.bmp"
+c_path = work + "/runTPc/scene_editor.bmp"
+d_path = work + "/runTPd/scene_editor.bmp"
+wa = count_warn(a_path)
+wb = count_warn(b_path)
+wc = count_warn(c_path)
+wd = count_warn(d_path)
+la, ra = count_cursor_halves(a_path)
+lb, rb = count_cursor_halves(b_path)
+lc, rc = count_cursor_halves(c_path)
+print("timeline warn px: a=%d b=%d c=%d d=%d" % (wa, wb, wc, wd))
+print("timeline cursor px: a=(L%d,R%d) b=(L%d,R%d) c=(L%d,R%d)" % (la, ra, lb, rb, lc, rc))
+assert wa >= 32, "tp-a shows fewer than 2 key markers (>=32 px expected for two 4x4 markers)"
+assert wb >= 32, "tp-b shows fewer than 2 key markers"
+assert wc == 0, "tp-c (no clips) shows marker pixels (panel leaked?)"
+assert wd == wa + 16, "tp-d inserted key did not add exactly one 4x4 marker (a=%d d=%d)" % (wa, wd)
+assert la >= 16 and ra == 0, "tp-a playhead not in the LEFT half (early cursor; L=%d R=%d)" % (la, ra)
+assert lb == 0 and rb >= 16, "tp-b playhead not in the RIGHT half (late cursor; L=%d R=%d)" % (lb, rb)
+assert lc == 0 and rc == 0, "tp-c (no clips) shows playhead pixels"
+assert band_bytes(a_path) != band_bytes(b_path), "tp-a and tp-b bands identical (cursor mapping inert?)"
+PYEOF
+TP_RC=$?
+set -e
+[ "$TP_RC" = "0" ] || { echo "FAIL: scenario T-pixels timeline probe"; exit 1; }
+# Determinism: tp-a rerun byte-identical.
+mkdir -p "$WORK/runTPa2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/tp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runTPa2" "$APP" > "$WORK/tpa2.out" 2>&1
+cmp "$WORK/runTPa/scene_editor.bmp" "$WORK/runTPa2/scene_editor.bmp" || { echo "FAIL: scenario T-pixels BMP not deterministic across runs"; exit 1; }
+echo "scenario T-pixels green (markers painted, playhead moves with cursor time, insert adds a marker, control clean, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 17 headless scenarios)"
