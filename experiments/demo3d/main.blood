@@ -5,22 +5,43 @@ namespace demo.three
 // 3D mesh pipeline (offscreen init - no window needed), then dumps the final
 // frame as BMP for visual verification. Deterministic: rotation is a function
 // of the frame index, no RNG, no clock.
+//
+// GPU-FX OPT-IN STAGE (round 106 candidate): NIUBEE_DEMO3D_FX. DEFAULT OFF -
+// the default path below is BYTE-IDENTICAL to the pre-FX build (its regression
+// is scripts/host-depth-check.sh leg 2). With NIUBEE_DEMO3D_FX set to a
+// NON-ZERO number (env convention: std.sys.Env.var + std.num.parse_f64, same
+// shape as win-demo's NIUBEE_MAX_FRAMES / cs-game's NIUBEE_CS_SENS; unset,
+// "0" and unparseable values all mean OFF), the SAME 14-frame loop also
+// exercises the R96-R105 host depth lane SUSTAINEDLY - per-frame shadow render
+// + PCF-modulated main draws + depth-fog post-pass + knob setters - printing
+// "demo3d-fx:" witness lines that the check script's FX leg (leg 5) greps.
+// FX mode writes /tmp/demo3d-cube-fx.bmp (the default BMP stays untouched).
 
-pub fn main() -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
     // Entry points cannot list extern host services in needs; provide them
-    // around the call (same wiring shape as m2-window).
+    // around the call (same wiring shape as m2-window). NiubeeDepth3d joins
+    // the chain for the FX stage ONLY - providing it is compile-time wiring
+    // with no runtime effect when the env gate is off (default byte-identity).
     provide { niubee.host.NiubeeHost } {
         provide { niubee.host.NiubeeRenderTex } {
             provide { niubee.host.NiubeeRenderLight } {
                 provide { niubee.host.NiubeeRender3d } {
-                    run()?
+                    provide { niubee.host.NiubeeDepth3d } {
+                        run()?
+                    }
                 }
             }
         }
     }
 }
 
-fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d } fails { std.sys.IoError } {
+fn run() -> u8 needs { std.sys.Fs, std.sys.Env, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    // ---- Opt-in gate (documented env var: NIUBEE_DEMO3D_FX) ----
+    let fx_on = false
+    if std.sys.Env.var("NIUBEE_DEMO3D_FX") is .Some(v) {
+        let fv = try { std.num.parse_f64(v)? } catch { std.Malformed { .. } => 0.0f64 }
+        if fv != 0.0f64 { fx_on = true }
+    }
     if niubee.host.NiubeeHost.nh_init_offscreen(448, 280) <= 0 {
         dbg("demo3d: offscreen init failed")
         return 1u8
@@ -50,6 +71,61 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
     let lv = Vec.new<f32>()
     lv.push(ld.x); lv.push(ld.y); lv.push(ld.z)
 
+    // ---- FX stage: shadow-stream descriptors + one-time knob configuration ----
+    // The shadow pass takes the SAME scene streams as the main draw (mesh-list
+    // contract): plane (4 verts / 6 idx) FIRST, rotated cube (24 verts / 36 idx)
+    // SECOND; offsets/counts in VERTICES/INDICES, both meshes' indices
+    // 0-based-relative (the runtime builders' contract). Declared unconditionally
+    // (tiny, output-neutral); consumed only under the FX gate.
+    let swo = Vec.new<u64>()
+    swo.push(0u64)
+    swo.push(4u64)
+    let swn = Vec.new<u64>()
+    swn.push(4u64)
+    swn.push(24u64)
+    let sio = Vec.new<u64>()
+    sio.push(0u64)
+    sio.push(6u64)
+    let sin = Vec.new<u64>()
+    sin.push(6u64)
+    sin.push(36u64)
+    if fx_on {
+        dbg("demo3d-fx: enabled (NIUBEE_DEMO3D_FX)")
+        if !niubee.host.hd_shadow_available() {
+            dbg("demo3d-fx: shadow-map capability missing")
+            return 1u8
+        }
+        // Knobs configured ONCE at stage start (not per frame). R101 caller
+        // discipline: the shadow light direction MATCHES the per-draw `light`
+        // parameter (lv) so shadows and Lambert shading agree. eye/res ride
+        // their documented defaults (exercising the setters - the equal-value
+        // set still follows predictable-set semantics); bias is NON-default
+        // (0.004 vs the 0.002 default) to prove the knob flows into every
+        // shadow-consuming shader; PCF ON at radius 1 (3x3 kernel). All
+        // fail-closed.
+        if !niubee.host.hd_shadow_set_light(lv.view_of()) {
+            dbg("demo3d-fx: set_light refused")
+            return 1u8
+        }
+        if !niubee.host.hd_shadow_set_eye_dist(niubee.host.HD_SHADOW_EYE_DIST_DEF) {
+            dbg("demo3d-fx: set_eye_dist refused")
+            return 1u8
+        }
+        if !niubee.host.hd_shadow_set_resolution(niubee.host.HD_SHADOW_RES.to_i32()) {
+            dbg("demo3d-fx: set_resolution refused")
+            return 1u8
+        }
+        if !niubee.host.hd_shadow_set_bias(0.004f32) {
+            dbg("demo3d-fx: set_bias refused")
+            return 1u8
+        }
+        if !niubee.host.hd_shadow_set_pcf(1, 1.0f32) {
+            dbg("demo3d-fx: set_pcf refused")
+            return 1u8
+        }
+        dbg("demo3d-fx: knobs ok (light=draw-light pcf=1 r=1 bias=0.004 eye=24 res=512)")
+    }
+
     // 14 frames: final rotation ~0.7 rad shows two side faces + top (good for
     // verifying Lambert shading and depth ordering at once).
     let frames = 14u64
@@ -64,11 +140,202 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
             vpv.push(vp.m[k])
             k = k + 1u64
         }
-        let r1 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(pv.view_of(), pv.len(), pi.view_of(), pi.len(), vpv.view_of(), lv.view_of(), 0.25f32, 1)
-        let r2 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(cv.view_of(), cv.len(), ci.view_of(), ci.len(), vpv.view_of(), lv.view_of(), 0.25f32, 0)
-        if r1 != 0i32 || r2 != 0i32 {
-            dbg("demo3d: draw failed rc1=${r1} rc2=${r2}")
-            return 1u8
+        if fx_on {
+            // ---- FX stage: sustained per-frame GPU-FX sequence ----
+            // (a) Bake this frame's rotation into world-space cube verts for
+            // the light-POV shadow pass (the main draw applies the SAME model
+            // matrix through vp - R101 consistency between shading and
+            // shadows). The plane is static.
+            let smesh = niubee.runtime.mesh_transform(cube, model)
+            let svv = Vec.new<f32>()
+            niubee.runtime.mesh_flatten(plane, mut svv)
+            niubee.runtime.mesh_flatten(smesh, mut svv)
+            let sii = Vec.new<u16>()
+            niubee.runtime.mesh_indices_u16(plane, mut sii)
+            niubee.runtime.mesh_indices_u16(smesh, mut sii)
+            // (b) Shadow render FIRST (light POV), then the main draws consume
+            // it through the PCF variant (knob ON since stage start).
+            if !niubee.host.hd_shadow_render(svv.view_of(), svv.len(), sii.view_of(), sii.len(), swo.view_of(), swn.view_of(), sio.view_of(), sin.view_of(), 2u64, 1) {
+                dbg("demo3d-fx: shadow render refused at frame ${f}")
+                return 1u8
+            }
+            // (c) Main draws - IDENTICAL calls to the default path, now PCF-
+            // modulated through the lazily created variant.
+            let r1 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(pv.view_of(), pv.len(), pi.view_of(), pi.len(), vpv.view_of(), lv.view_of(), 0.25f32, 1)
+            let r2 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(cv.view_of(), cv.len(), ci.view_of(), ci.len(), vpv.view_of(), lv.view_of(), 0.25f32, 0)
+            if r1 != 0i32 || r2 != 0i32 {
+                dbg("demo3d: draw failed rc1=${r1} rc2=${r2}")
+                return 1u8
+            }
+            if f == 0u64 {
+                // ---- Frame-0 witnesses (printed; the check script's FX leg
+                // greps these lines and asserts non-triviality) ----
+                // W1: shadow-map texel count via the readback lane INSIDE the
+                // loop (every texel below the cleared 1.0 is recorded geometry).
+                let sres = 512u64 * 512u64
+                let sbuf = Vec.filled<f32>(sres, 0.0f32)
+                let sn = niubee.host.hd_shadow_readback(mut sbuf, sres)
+                if sn != sres.to_i32() {
+                    dbg("demo3d-fx: shadow readback count broken sn=${sn}")
+                    return 1u8
+                }
+                let stex = 0u64
+                let si = 0u64
+                while si < sres {
+                    if sbuf[si] < 1.0f32 { stex = stex + 1u64 }
+                    si = si + 1u64
+                }
+                if stex == 0u64 {
+                    dbg("demo3d-fx: shadow map trivial (no texels recorded)")
+                    return 1u8
+                }
+                dbg("demo3d-fx: shadow texels=${stex}/${sres} recorded")
+                // W2 probe pixel: the first cleared-background texel (depth
+                // exactly 1.0) from the EXACT depth readback - its fog factor
+                // is provably 1 (linearized d = zfar = 100 > ramp far 12).
+                let dpix = 448u64 * 280u64
+                let dbuf = Vec.filled<f32>(dpix, 0.0f32)
+                let dn = niubee.host.hd_depth_readback(mut dbuf, dpix)
+                if dn != dpix.to_i32() {
+                    dbg("demo3d-fx: depth readback count broken dn=${dn}")
+                    return 1u8
+                }
+                let bgi = 0u64
+                let bgfound = false
+                let bi = 0u64
+                while bi < dpix {
+                    if dbuf[bi] >= 1.0f32 {
+                        bgi = bi
+                        bgfound = true
+                        bi = dpix
+                    }
+                    bi = bi + 1u64
+                }
+                if !bgfound {
+                    dbg("demo3d-fx: no cleared background pixel for the fog probe")
+                    return 1u8
+                }
+                let bgx = bgi % 448u64
+                let bgy = bgi / 448u64
+                // Pre-fog snapshot (composite/copy are read-only w.r.t. the
+                // scene target - the R102 M-section two-snapshot precedent).
+                if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+                    dbg("demo3d-fx: pre-fog composite failed")
+                    return 1u8
+                }
+                let npb = niubee.host.NiubeeHost.nh_pixel_bytes()
+                let prebuf = Vec.filled<u8>(npb, 0u8)
+                niubee.host.NiubeeHost.nh_copy_pixels(mut prebuf)
+                // W3: PCF penumbra evidence through the viz lane. 16 probes
+                // along x at z=0 ON the plane surface (y=0, the leg-4 probe
+                // convention). Frame 0 rotation is 0, so the cube's shadow
+                // silhouette on the plane sits at x = -1 - 0.625 = -1.625 by
+                // the rational displacement design (top-face -x edge:
+                // P = C - t*L, t = C.y/0.808); the dense cluster spans
+                // [-1.75,-1.5] across the predicted band. A STRICTLY
+                // INTERMEDIATE grayscale pixel (0 < R=G=B < 255) proves the
+                // kernel softens where the binary comparison reads 0 or 255.
+                let probes = Vec.new<f32>()
+                let pxs: [f32; 16] = [-2.0f32, -1.9f32, -1.8f32, -1.75f32, -1.7f32, -1.675f32, -1.65f32, -1.625f32, -1.6f32, -1.575f32, -1.55f32, -1.5f32, -1.4f32, -1.3f32, -1.2f32, -1.0f32]
+                let q = 0u64
+                while q < 16u64 {
+                    probes.push(pxs[q])
+                    probes.push(0.0f32)
+                    probes.push(0.0f32)
+                    q = q + 1u64
+                }
+                if !niubee.host.hd_shadow_viz_pcf(probes.view_of(), 16u64, vpv.view_of(), 1.0f32) {
+                    dbg("demo3d-fx: viz_pcf refused")
+                    return 1u8
+                }
+                if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+                    dbg("demo3d-fx: viz composite failed")
+                    return 1u8
+                }
+                let vizbuf = Vec.filled<u8>(npb, 0u8)
+                niubee.host.NiubeeHost.nh_copy_pixels(mut vizbuf)
+                let inter = 0u64
+                let vi = 0u64
+                while vi < 448u64 * 280u64 {
+                    let b4 = vi * 4u64
+                    let vr = vizbuf[b4 + 2u64]
+                    let vg = vizbuf[b4 + 1u64]
+                    let vb = vizbuf[b4]
+                    if vr == vg && vg == vb && vr > 0u8 && vr < 255u8 { inter = inter + 1u64 }
+                    vi = vi + 1u64
+                }
+                if inter == 0u64 {
+                    dbg("demo3d-fx: no PCF penumbra pixels (viz frame all binary)")
+                    return 1u8
+                }
+                dbg("demo3d-fx: pcf viz intermediate pixels=${inter} (16 probes r=1)")
+                // Restore the scene color after the viz overwrite (the pass
+                // overwrites scene COLOR), then fog the restored frame.
+                let r3 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(pv.view_of(), pv.len(), pi.view_of(), pi.len(), vpv.view_of(), lv.view_of(), 0.25f32, 1)
+                let r4 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(cv.view_of(), cv.len(), ci.view_of(), ci.len(), vpv.view_of(), lv.view_of(), 0.25f32, 0)
+                if r3 != 0i32 || r4 != 0i32 {
+                    dbg("demo3d: redraw failed rc1=${r3} rc2=${r4}")
+                    return 1u8
+                }
+                // (d) Depth fog AFTER the draws. Parameters (documented):
+                // density 1 = CPU-lane parity; ramp [6,12] view distance
+                // brackets the scene (camera ~7.1 from origin, plane spans
+                // ~3.2..12.4); proj range MATCHES the mat4_perspective above
+                // (0.1 / 100.0 - parameterizes the linearization); slate-blue
+                // fog color.
+                let fogc = Vec.new<f32>()
+                fogc.push(0.35f32)
+                fogc.push(0.45f32)
+                fogc.push(0.6f32)
+                if !niubee.host.hd_postfx_depth_fog(1.0f32, 6.0f32, 12.0f32, 0.1f32, 100.0f32, fogc.view_of()) {
+                    dbg("demo3d-fx: depth fog refused at frame 0")
+                    return 1u8
+                }
+                // W4: fog shift at the cleared-background probe pixel -
+                // factor 1 there forces the pure fog color, so the pre/post
+                // L1 shift must be strictly positive.
+                if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+                    dbg("demo3d-fx: post-fog composite failed")
+                    return 1u8
+                }
+                let postbuf = Vec.filled<u8>(npb, 0u8)
+                niubee.host.NiubeeHost.nh_copy_pixels(mut postbuf)
+                let pb = bgi * 4u64
+                let pr0 = prebuf[pb + 2u64]
+                let pg0 = prebuf[pb + 1u64]
+                let pb0 = prebuf[pb]
+                let qr0 = postbuf[pb + 2u64]
+                let qg0 = postbuf[pb + 1u64]
+                let qb0 = postbuf[pb]
+                let d0r = if qr0 > pr0 { qr0 - pr0 } else { pr0 - qr0 }
+                let d0g = if qg0 > pg0 { qg0 - pg0 } else { pg0 - qg0 }
+                let d0b = if qb0 > pb0 { qb0 - pb0 } else { pb0 - qb0 }
+                let fshift = d0r.to_u64() + d0g.to_u64() + d0b.to_u64()
+                if fshift == 0u64 {
+                    dbg("demo3d-fx: fog left the background probe unchanged")
+                    return 1u8
+                }
+                dbg("demo3d-fx: fog probe (${bgx},${bgy}) pre=(${pr0},${pg0},${pb0}) post=(${qr0},${qg0},${qb0}) shift=${fshift}")
+            } else {
+                // Frames 1..13: the same sustained sequence minus the
+                // frame-0 measurement detour (shadow render + draws already
+                // ran above; fog closes each frame).
+                let fogc = Vec.new<f32>()
+                fogc.push(0.35f32)
+                fogc.push(0.45f32)
+                fogc.push(0.6f32)
+                if !niubee.host.hd_postfx_depth_fog(1.0f32, 6.0f32, 12.0f32, 0.1f32, 100.0f32, fogc.view_of()) {
+                    dbg("demo3d-fx: depth fog refused at frame ${f}")
+                    return 1u8
+                }
+            }
+        } else {
+            let r1 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(pv.view_of(), pv.len(), pi.view_of(), pi.len(), vpv.view_of(), lv.view_of(), 0.25f32, 1)
+            let r2 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(cv.view_of(), cv.len(), ci.view_of(), ci.len(), vpv.view_of(), lv.view_of(), 0.25f32, 0)
+            if r1 != 0i32 || r2 != 0i32 {
+                dbg("demo3d: draw failed rc1=${r1} rc2=${r2}")
+                return 1u8
+            }
         }
         f = f + 1u64
     }
@@ -87,7 +354,11 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
         fb.px[i + 3u64] = 255u8
         i = i + 4u64
     }
-    std.sys.Fs.write("/tmp/demo3d-cube.bmp", niubee.runtime.fb_to_bmp(fb))?
-    dbg("demo3d: wrote /tmp/demo3d-cube.bmp")
+    let out_path = "/tmp/demo3d-cube.bmp"
+    if fx_on {
+        out_path = "/tmp/demo3d-cube-fx.bmp"
+    }
+    std.sys.Fs.write(out_path, niubee.runtime.fb_to_bmp(fb))?
+    dbg("demo3d: wrote ${out_path}")
     return 0u8
 }

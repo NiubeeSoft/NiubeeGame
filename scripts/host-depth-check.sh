@@ -242,6 +242,40 @@
 #          the light/volume setters' clear), and the EYE invalidation witness
 #          (d=30 clears the map to all-lit), then restores both defaults.
 #
+#   leg 5  ROUND 106 EXTENSION (GPU-FX integration verification via the
+#          demo3d opt-in stage): the R96-R105 host-lane features were each
+#          verified by ISOLATED legs above but never exercised in a SUSTAINED
+#          PER-FRAME RENDER LOOP - the R103 defect (cross-lane buffer reuse
+#          aborting when lanes ran out of order) was exactly a sequencing bug
+#          isolated legs missed. demo3d gains a DEFAULT-OFF opt-in stage
+#          (env var NIUBEE_DEMO3D_FX, non-zero value = ON; unset/"0"/
+#          unparseable = OFF) whose 14-frame loop runs per frame: shadow
+#          render (light POV, rotation-baked cube + static plane streams) ->
+#          PCF-modulated main draws -> depth-fog post-pass (proj range matched
+#          to the demo's mat4_perspective 0.1/100), plus one-time knob setters
+#          at stage start (set_light MATCHING the per-draw light per the R101
+#          caller discipline, set_eye_dist/set_resolution at defaults, set_bias
+#          NON-default 0.004, set_pcf on radius 1). This leg REUSES leg 2's
+#          binary (the env gate is RUNTIME-only - neutrality proven at the
+#          binary level too), runs LAST (R101+ neutrality convention), and:
+#          (a) re-runs DEFAULT mode asserting ZERO "demo3d-fx:" lines on
+#              stdout/stderr and the 14-frame line (default-off silence);
+#          (b) runs FX mode and greps the witness lines: shadow-map texel
+#              count > 0 (readback lane inside the loop), PCF-viz intermediate
+#              pixel count > 0 (strictly-intermediate grayscale where the
+#              binary viz can only write 0/255 - the penumbra probe cluster
+#              straddles the predicted x=-1.625 shadow silhouette edge), fog
+#              shift > 0 at a cleared-background probe pixel (exact depth
+#              readback picks the probe; factor 1 there forces the pure fog
+#              color), knobs-ok line, and the UNCHANGED 14-frame count;
+#          (c) proves neutrality on disk: the default BMP stays byte-identical
+#              across the FX run AND the FX BMP differs from it (the stage is
+#              additive, not inert).
+#          The sustained-loop verdict is reported by the round's final answer:
+#          first green run showed NO new sequencing/interaction defect (the
+#          R103/R105 trap families did not reproduce under per-frame
+#          repetition of shadow-render -> draws -> viz -> redraw -> fog ->
+#          composite -> copy).
 # WHY NATIVE-ONLY (documented gaps, do NOT fake these legs):
 #   - Windows: the win host lacks the offscreen readback family
 #     (nh_init_offscreen/nh_copy_pixels/nh_pixel_bytes), so end-to-end pixel
@@ -499,6 +533,31 @@
 # pcf@256 B=0/255; P4 viz@256 0/255; P6 384 occ=0.580976248 texels
 # 67816/67816; P8 round-trip diff=0; pres occ=0.558970273 want=0.558925569
 # texels 30855/30855.
+# Teeth record (round 106, demo3d FX opt-in sustained-loop stage): one
+# independent mutation, confirmed firing before reverting - (A) leg-5 fog-shift
+# expectation inverted (FSHIFT -le 0 -> -ne 0, i.e. EXPECT a zero shift where
+# the cleared-background probe provably shifts by the pure-fog amount): the
+# mutant run FAILed (exit 1, "MUTANT-A fired: fog shift expected zero but
+# measured 345") on CORRECT data - fires alone, proving the fog-shift witness
+# is load-bearing. Neutrality evidence: the default-mode BMP stays BYTE-
+# IDENTICAL to the pre-change baseline across every run (md5
+# 9fe84cdbeebd3900f6b79a00e0355834 - captured BEFORE the demo3d change and
+# re-verified after), default mode prints ZERO demo3d-fx lines (leg 5a), the
+# FX BMP differs from the default (leg 5c - additive, not inert), and every
+# pre-existing leg value stays byte-identical to the documented baselines
+# (leg-3 red=784 blue=1332 ... P-leg values; leg-4 near=221 far=241,
+# readback 0.8685352/0.944802, witness 0.001868546, shadow occ=0.5443425,
+# viz 0/255/255, counters red=1296 blue=2541, pcf framediff=105 - the new
+# leg 5 runs LAST so neutrality holds by construction). FX-leg measured values
+# (first green run): shadow texels=52962/262144, pcf viz intermediate pixels=
+# 14 (16 probes r=1, cluster straddling the predicted x=-1.625 silhouette
+# edge), fog probe (0,0) pre=(3,3,6) post=(89,115,153) shift=345 (post ~= the
+# documented fog color round(0.35/0.45/0.6 * 255) = 89/115/153 within UNORM
+# rounding), frames=14 unchanged. SUSTAINED-LOOP VERDICT: first green run -
+# NO new sequencing/interaction defect surfaced (the R103 cross-lane buffer-
+# reuse and R105 stale-handle trap families did NOT reproduce under per-frame
+# repetition of shadow-render -> PCF draws -> viz -> redraw -> fog ->
+# composite -> copy across 14 frames with interleaved readbacks).
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -3861,5 +3920,80 @@ BEOF
   blood build hd.check.main --dev -o "$WORK/hdcheck-blood"
   env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/hdcheck-blood"
 )
+
+echo "== leg 5: demo3d FX opt-in sustained-loop stage (R96-R105 integration) =="
+# REUSES leg 2's binary - the NIUBEE_DEMO3D_FX gate is RUNTIME-only, so this
+# leg proves neutrality at the binary level too (one build, two modes). Runs
+# LAST per the R101+ neutrality convention. dbg() reports on stderr - merge.
+# (a) Default-off silence: re-run default mode; ZERO demo3d-fx lines may
+#     appear, the 14-frame line must, and the default BMP snapshot feeds the
+#     on-disk neutrality compare below.
+env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/demo3d" > "$WORK/default2.log" 2>&1
+if grep -q "demo3d-fx" "$WORK/default2.log"; then
+  echo "FAIL: leg 5 default mode printed demo3d-fx lines (gate leaked)"
+  exit 1
+fi
+if ! grep -q "rendered 14 frames" "$WORK/default2.log"; then
+  echo "FAIL: leg 5 default mode lost the 14-frame line"
+  exit 1
+fi
+cp /tmp/demo3d-cube.bmp "$WORK/demo3d-default.bmp"
+echo "leg 5a ok: default mode silent + 14 frames"
+# (b) FX mode: run with the gate ON and assert every witness line with
+#     non-trivial numeric teeth.
+env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" NIUBEE_DEMO3D_FX=1 "$WORK/demo3d" > "$WORK/fx.log" 2>&1
+if ! grep -q "rendered 14 frames" "$WORK/fx.log"; then
+  echo "FAIL: leg 5 FX mode lost the 14-frame count"
+  exit 1
+fi
+if ! grep -q "demo3d-fx: enabled" "$WORK/fx.log"; then
+  echo "FAIL: leg 5 FX mode did not enable (env gate broken?)"
+  exit 1
+fi
+if ! grep -q "demo3d-fx: knobs ok" "$WORK/fx.log"; then
+  echo "FAIL: leg 5 knob-configuration witness missing"
+  exit 1
+fi
+if ! grep -q "wrote /tmp/demo3d-cube-fx.bmp" "$WORK/fx.log"; then
+  echo "FAIL: leg 5 FX BMP write witness missing"
+  exit 1
+fi
+# W1: shadow-map texel count (readback lane inside the sustained loop) > 0.
+STEX=$(sed -n 's/.*shadow texels=\([0-9][0-9]*\)\/[0-9]* recorded/\1/p' "$WORK/fx.log" | head -1)
+if [ -z "$STEX" ] || [ "$STEX" -le 0 ]; then
+  echo "FAIL: leg 5 shadow-texel witness missing or trivial (STEX='$STEX')"
+  exit 1
+fi
+# W3: PCF-viz intermediate pixel count > 0 (strictly-intermediate grayscale
+# where the binary viz can only write 0/255 - the penumbra probe cluster
+# straddles the predicted x=-1.625 silhouette edge).
+PINTER=$(sed -n 's/.*pcf viz intermediate pixels=\([0-9][0-9]*\) .*/\1/p' "$WORK/fx.log" | head -1)
+if [ -z "$PINTER" ] || [ "$PINTER" -le 0 ]; then
+  echo "FAIL: leg 5 PCF-penumbra witness missing or trivial (PINTER='$PINTER')"
+  exit 1
+fi
+# W4: fog shift > 0 at the cleared-background probe pixel (factor 1 there
+# forces the pure fog color - a zero shift would mean an inert fog pass).
+FSHIFT=$(sed -n 's/.*shift=\([0-9][0-9]*\)$/\1/p' "$WORK/fx.log" | head -1)
+if [ -z "$FSHIFT" ] || [ "$FSHIFT" -le 0 ]; then
+  echo "FAIL: leg 5 fog-shift witness missing or trivial (FSHIFT='$FSHIFT')"
+  exit 1
+fi
+echo "leg 5b ok: FX witnesses (texels=$STEX pcf-inter=$PINTER fog-shift=$FSHIFT)"
+# (c) On-disk neutrality: the FX run must leave the DEFAULT BMP byte-identical
+#     AND its own BMP must differ from it (the stage is additive, not inert).
+if ! cmp -s "$WORK/demo3d-default.bmp" /tmp/demo3d-cube.bmp; then
+  echo "FAIL: leg 5 FX run mutated the default BMP (neutrality broken)"
+  exit 1
+fi
+if [ ! -f /tmp/demo3d-cube-fx.bmp ]; then
+  echo "FAIL: leg 5 FX BMP missing"
+  exit 1
+fi
+if cmp -s "$WORK/demo3d-default.bmp" /tmp/demo3d-cube-fx.bmp; then
+  echo "FAIL: leg 5 FX BMP identical to default (stage inert?)"
+  exit 1
+fi
+echo "leg 5c ok: default BMP untouched across the FX run; FX BMP differs"
 
 echo "host-depth-check: all legs green (native $OS)"
