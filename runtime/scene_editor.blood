@@ -6251,6 +6251,98 @@ pub fn se_preview_cam() -> RCamera {
     return rcam_new(v3(0.0f32, 0.0f32, 6.0f32), v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 1.0f32, 0.0f32), 1.0f32, 1.0f32, 0.1f32, 100.0f32)
 }
 
+// ------------------------------------------- Middle-button preview pan ---
+//
+// Arc D deepening part 28: the middle-button drag pans the PREVIEW camera -
+// the Godot-class viewport-pan gesture landing on this editor's hook point
+// (R146's SE_APP_BTN_MIDDLE recognizer). The pan is a PURE VIEW operation:
+// the offset translates BOTH the camera eye AND target along the camera's own
+// plane (pure translation - the view direction never rotates), the document
+// is untouched, and the offset PERSISTS across gestures (the Godot convention:
+// view state persists; no reset gesture exists yet - the cap below is the only
+// bound). Three pure layers, each oracle-pinned:
+//   - se_pan_clamp: the symmetric sub-buffer-pixel bound on the persistent
+//     offset (the app accumulates integer pixel deltas and clamps through
+//     THIS one function - one clamping path, the se_layout_clamp precedent);
+//   - se_pan_world: the pixel-delta -> world-translation inversion (the
+//     content-follows-pointer convention: dragging right moves the camera
+//     LEFT so the scene appears to follow the cursor; the scale is the
+//     camera's own frustum at the target plane - the same basis
+//     se_preview_ray inverts, so pan and pick stay consistent);
+//   - se_preview_cam_pan: the layout-aware camera builder the renderer AND
+//     the picker share (the se_preview_cam ONE-source-of-truth invariant
+//     extended: paint and pick translate by the SAME offset, so they can
+//     never diverge under pan). The (0,0) form returns se_preview_cam
+//     VERBATIM - zero float arithmetic on the neutral path, so every
+//     pre-part-28 frame stays byte-identical (the additive-witness
+//     contract); a degenerate pane fails safe to the base camera (the
+//     picker's own guard shape).
+
+/// Middle-button pan cap (Arc D deepening part 28): the symmetric bound on
+/// the persistent preview-pan offset, in PREVIEW SUB-BUFFER pixels. Sized so
+/// the PAN_END act's packed-offset payload ((v + 499) * 1000 + (v + 499) at
+/// the extremes) stays BELOW SE_ACT_MUL = 1_000_000 (the R134 payload-slot
+/// overflow lesson: 998 * 1000 + 998 = 998_998 fits with margin). The cap
+/// keeps the scene recoverable by panning back - no reset gesture exists yet
+/// (the documented follow-up), so an unbounded pan could lose the scene
+/// forever; +/-499 px is ~1.6x the default pane height - generous exploration
+/// room within one reversible gesture family. Pure.
+pub const SE_PAN_MAX_PX: i64 = 499i64
+
+/// Clamp a pan accumulator component into [-SE_PAN_MAX_PX, SE_PAN_MAX_PX]
+/// (the single clamping path the app's per-move accumulation rides; the
+/// se_scroll_acc clamp precedent for the scroll windows). Pure.
+pub fn se_pan_clamp(v: i64) -> i64 {
+    if v > SE_PAN_MAX_PX { return SE_PAN_MAX_PX }
+    if v < 0i64 - SE_PAN_MAX_PX { return 0i64 - SE_PAN_MAX_PX }
+    return v
+}
+
+/// Pixel-delta -> world-space camera translation for the preview pan (the
+/// content-follows-pointer convention): D = s * (-dpx * 2 * hw / fw) +
+/// u * (dpy * 2 * hh / fh), where s/u are the camera's own right/up basis
+/// (the se_preview_ray construction), hh = tan(fovy/2) * |target-eye| is the
+/// half-height of the frustum at the TARGET plane and hw = hh * aspect the
+/// half-width. Derivation (pinned element-wise by the oracle suite): moving
+/// the camera by +D shifts every screen position by the projection of -D;
+/// requiring the apparent motion to equal (+dpx, +dpy) screen pixels (screen
+/// y DOWN positive) solves to the components above - dragging RIGHT (dpx>0)
+/// moves the camera along -s (content appears to move right WITH the cursor),
+/// dragging DOWN (dpy>0) moves it along +u (content follows down). Zero
+/// sub-buffer dimensions fail safe to the zero vector (the degenerate-pane
+/// guard shape; unreachable through the validated layouts). Pure.
+pub fn se_pan_world(cam: RCamera, dpx: f32, dpy: f32, fw: u64, fh: u64) -> Vec3 {
+    if fw == 0u64 || fh == 0u64 { return v3(0.0f32, 0.0f32, 0.0f32) }
+    let f = v3_norm(v3_sub(cam.target, cam.eye))
+    let s = v3_norm(v3_cross(f, cam.up))
+    let u = v3_cross(s, f)
+    let dist = v3_len(v3_sub(cam.target, cam.eye))
+    let hh = std.f32.tan(cam.fovy * 0.5f32) * dist
+    let hw = hh * cam.aspect
+    let kx = 0.0f32 - (dpx * 2.0f32 * hw) / fw.to_f32()
+    let ky = (dpy * 2.0f32 * hh) / fh.to_f32()
+    return v3_add(v3_scale(s, kx), v3_scale(u, ky))
+}
+
+/// The preview camera translated by a persistent pan offset (the renderer
+/// AND the picker build their camera through THIS - the se_preview_cam
+/// ONE-source-of-truth invariant extended under pan). pan_x/pan_y are
+/// sub-buffer PIXELS (the app's clamped accumulator); the conversion rides
+/// se_pan_world over the layout's sub-buffer dims (prev_w-8 / prev_h-8 -
+/// the rasterizer's own sampling rect). The (0,0) form and the degenerate
+/// pane (prev_w/h <= 8) return se_preview_cam VERBATIM - no float arithmetic
+/// on either path, so the neutral frames stay byte-identical and the
+/// degenerate pane fails safe to the base view. Pure.
+pub fn se_preview_cam_pan(lay: SeLayout, pan_x: i64, pan_y: i64) -> RCamera {
+    if pan_x == 0i64 && pan_y == 0i64 { return se_preview_cam() }
+    if lay.prev_w <= 8u64 || lay.prev_h <= 8u64 { return se_preview_cam() }
+    let base = se_preview_cam()
+    let fw = lay.prev_w - 8u64
+    let fh = lay.prev_h - 8u64
+    let off = se_pan_world(base, pan_x.to_f32(), pan_y.to_f32(), fw, fh)
+    return rcam_new(v3_add(base.eye, off), v3_add(base.target, off), base.up, base.fovy, base.aspect, base.znear, base.zfar)
+}
+
 /// Unproject a PREVIEW SUB-BUFFER pixel to a world-space ray (origin = the
 /// camera eye; direction normalized). Two conventions make the round trip
 /// exact up to pixel quantization:
@@ -6302,6 +6394,20 @@ pub fn se_preview_ray(cam: RCamera, px: f32, py: f32, fw: u64, fh: u64) -> (Vec3
 // pose; mid-play the preview shows the instance's animated plan, which may
 // differ (animated-pose picking is a follow-up). Pure.
 pub fn se_pick_node(d: SceneDoc, meshes: Vec<Mesh>, lay: SeLayout, win_x: u64, win_y: u64) -> i64 {
+    // Part 28: the unpanned form delegates VERBATIM - se_preview_cam_pan's
+    // (0,0) short-circuit returns se_preview_cam with zero float arithmetic,
+    // so the ray and every hit comparison stay bit-identical to the
+    // pre-part-28 body (the neutrality contract the oracle suite pins).
+    return se_pick_node_pan(d, meshes, lay, win_x, win_y, 0i64, 0i64)
+}
+
+/// Pan-aware pick (Arc D deepening part 28): the se_pick_node body with the
+/// camera built through se_preview_cam_pan(lay, pan_x, pan_y) - the SAME
+/// offset the renderer translates its camera with, so hover/click resolve
+/// against exactly what the pane paints under pan (the ONE-source-of-truth
+/// invariant extended; the click router and the hover composition are the
+/// two consumers). pan (0,0) reproduces se_pick_node EXACTLY. Pure.
+pub fn se_pick_node_pan(d: SceneDoc, meshes: Vec<Mesh>, lay: SeLayout, win_x: u64, win_y: u64, pan_x: i64, pan_y: i64) -> i64 {
     if se_layout_hit_test(lay, win_x, win_y) != SE_PANE_PREVIEW { return -1i64 }
     if lay.prev_w <= 8u64 || lay.prev_h <= 8u64 { return -1i64 }
     let fw = lay.prev_w - 8u64
@@ -6309,7 +6415,7 @@ pub fn se_pick_node(d: SceneDoc, meshes: Vec<Mesh>, lay: SeLayout, win_x: u64, w
     let bx = lay.prev_x + 4u64
     let by = lay.prev_y + 4u64
     if win_x < bx || win_x >= bx + fw || win_y < by || win_y >= by + fh { return -1i64 }
-    let ray = se_preview_ray(se_preview_cam(), (win_x - bx).to_f32(), (win_y - by).to_f32(), fw, fh)
+    let ray = se_preview_ray(se_preview_cam_pan(lay, pan_x, pan_y), (win_x - bx).to_f32(), (win_y - by).to_f32(), fw, fh)
     let ro = ray.0
     let rd = ray.1
     let best_t = 1.0e9f32
@@ -6343,16 +6449,28 @@ pub fn se_pick_node(d: SceneDoc, meshes: Vec<Mesh>, lay: SeLayout, win_x: u64, w
 //     closed to -1 REGARDLESS of position: the hover mirror is invalid, so
 //     the renderer paints no highlight and every pre-part-17 frame stays
 //     byte-identical.
-//   - Otherwise it delegates to se_pick_node VERBATIM - same camera, same
+//   - Otherwise it delegates to the pick stack VERBATIM - same camera, same
 //     pane gate, same 4px border-band refusal, same nearest-hit and
 //     earliest-tree-order tie-breaks - so the highlight always resolves to
 //     exactly the node a click at the same position would select (hover and
 //     click can never disagree; the composition adds no geometry logic of
-//     its own).
+//     its own). Part 28: the delegation rides se_hover_node_pan ->
+//     se_pick_node_pan (the unpanned form's pan (0,0) is bit-identical).
 /// Pure.
 pub fn se_hover_node(d: SceneDoc, meshes: Vec<Mesh>, lay: SeLayout, hov_on: bool, hov_x: u64, hov_y: u64) -> i64 {
+    // Part 28: the unpanned form delegates VERBATIM (the se_pick_node
+    // delegation shape - pan (0,0) reproduces the pre-part-28 composition).
+    return se_hover_node_pan(d, meshes, lay, hov_on, hov_x, hov_y, 0i64, 0i64)
+}
+
+/// Pan-aware hover composition (Arc D deepening part 28): the se_hover_node
+/// gate over se_pick_node_pan - the highlight resolves against the SAME
+/// panned camera the pane paints with, so hover and click can never disagree
+/// under pan (the composition adds no geometry logic of its own, exactly as
+/// its unpanned sibling). Pure.
+pub fn se_hover_node_pan(d: SceneDoc, meshes: Vec<Mesh>, lay: SeLayout, hov_on: bool, hov_x: u64, hov_y: u64, pan_x: i64, pan_y: i64) -> i64 {
     if !hov_on { return -1i64 }
-    return se_pick_node(d, meshes, lay, hov_x, hov_y)
+    return se_pick_node_pan(d, meshes, lay, hov_x, hov_y, pan_x, pan_y)
 }
 
 /// Project a world-space point to a PREVIEW PANE window pixel (Arc D

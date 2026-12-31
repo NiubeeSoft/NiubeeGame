@@ -140,6 +140,16 @@
 # amplitude-independent stiff-rod containment unchanged (peak_milli=11 at
 # EVERY damping value - the lane touches no solver arithmetic). A lane revert
 # (undamped 3170 > 500) or a factor revert (94 milli) fires the contract) -
+# PLUS the R28 warm-start economic-baseline witness (warm_econ: the d14 kick
+# chain's COLD-START iteration economics - the scene class the joint warm-start
+# re-entry ticket targets. MEASURED over 500 ticks: velocity-lane total 38262
+# with 478 of 500 ticks capped at the full 80-iteration budget (95.6% - the
+# propagation-rate-limited deep-chain class), joint-position-lane total 22922
+# (the R143 depth-adaptive resolution). The R28 assessment measured a warm-
+# start lambda carry against this class and found ZERO economic payoff (the
+# accumulator is write-only within a step - the R17 falsification holds
+# post-R143/R145/R147). The exact values pin the baseline so any scheme
+# shifting the deep-chain economics fires the contract) -
 # NOTE the R134 motor_hold shape change: the terminal linear velocity is now
 # printed in MICRO units (vmic=) as a bounded residual - the merged block
 # lands the coincidence rows Tikhonov-regularized instead of the sequential
@@ -216,6 +226,22 @@ echo "$OUT" | grep -q "\[rigid\] boxchain_drift settled_at=[1-9][0-9]* peak_mill
 # and fails this; a sleep-criterion break or an energy injection that stalls
 # the decay returns settled_at=0 and fails it too.
 echo "$OUT" | grep -q "\[rigid\] boxchain_damped settled_at=[1-9][0-9]* peak_milli=[0-9]\+ final_milli=[0-9]\+ frozen=true ok=true" || { echo "FAIL: R27 box-chain damped witness failed (in-window re-sleep / containment not closing?)"; exit 1; }
+# R28 warm-start economic-baseline contract: the d14 kick chain's COLD-START
+# iteration economics - the scene class the joint warm-start re-entry ticket
+# targets. MEASURED over the 500-tick window: velocity-lane total 38262 with
+# the transient running the full 80-iteration budget on 478 of 500 ticks
+# (95.6% capped - the propagation-rate-limited deep-chain class), joint-
+# position-lane total 22922 (the R143 depth-adaptive resolution: 16 + 6*6 =
+# 52-pass ceiling). The R28 assessment measured a warm-start lambda carry
+# against these figures and found ZERO economic payoff (the accumulator is
+# write-only within a step - the R17 falsification holds post-R143/R145/R147;
+# the twin probe: velocity totals identical in every scene but two +/-2
+# rounding wobbles, position-lane deltas arbitrary-sign ~0.2% noise, fixed
+# point unchanged, divergence bounded micro-units). The exact values pin the
+# baseline: any scheme that shifts the deep-chain economics (a warm-start
+# landing, a budget-curve change) fires this contract and forces the
+# re-evaluation with the new mechanism.
+echo "$OUT" | grep -q "\[rigid\] warm_econ vel_total=38262 jpos_total=22922 capped=478 ok=true" || { echo "FAIL: R28 warm-start economic baseline witness failed (deep-chain iteration economics shifted?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] merged_chain budget=8 settle=[1-9][0-9]* iters=[0-9]\+ stretch_m=[0-9]\+ ok=true" || { echo "FAIL: R133 merged-block reduced-budget chain witness failed (settle/iteration economics?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_roll vx=[0-9]\+ wz_abs=[0-9]\+ roll_res=[0-9]\+ drift=[0-9]\+ ok=true" || { echo "FAIL: capsule roll witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_drop settled_at=[1-9][0-9]* pen=[0-9]\+ frozen=true ok=true" || { echo "FAIL: capsule drop witness failed"; exit 1; }

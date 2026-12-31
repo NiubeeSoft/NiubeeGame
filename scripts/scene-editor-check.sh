@@ -8159,6 +8159,32 @@ echo "scenario BA green (rot ease pip renders at the eased key, linear key pip-f
 # NOTHING - doc-untouched-until-select), the fail-closed grammar badlines, and
 # the determinism rerun. The right-press NEVER activates a bar-menu item (the
 # R146 "no MENU-state resolution" shape keeps its meaning for bar menus).
+# PART-28 UPDATE (Arc D deepening part 28 - the middle-button pan landed ON
+# this hook point): MIDDLE is no longer the unbound terminal recognizer - it
+# is the pan-ARM recognizer. TWO JUSTIFIED FLIPS, counted precisely:
+#   FLIP 1 (markers): bb_mid's "[se] btn middle ... pane=timeline unbound"
+#     becomes "[se] btn middle ... pane=timeline nopan" - the press on the
+#     TIMELINE pane is still recognized distinctly (no seek/select/grip
+#     conflation), but the form now says WHY nothing pans: the timeline has no
+#     pan binding (its scroll stays wheel-driven, R136). The bb_mid CONTENT
+#     BAND stays byte-identical to the baseline (nopan = zero visual change -
+#     the equality pin stands) and the doc neutrality stands (nopan mutates
+#     NOTHING). A middle press on the PREVIEW pane would print "pan arm"
+#     instead - witnessed in scenario BE, not here.
+#   FLIP 2 (play-lock): the mid-play middle press NO LONGER refuses
+#     reason=playing - BTN_MIDDLE joined the CLICK/SCROLL router exemption
+#     with the pan design (panning is PURE view state, the SCROLL family
+#     contract), so bb_playlock's mid-play middle press dispatches to the same
+#     "nopan" marker as its editing-mode twin. The mid-play RIGHT press is
+#     UNCHANGED (ctx open, part 27).
+# UNCHANGED BY PART 28: every left-path run, the bb_mid content-band equality
+# pin (nopan = zero visual change), ALL doc-neutrality cmps, the no-grip-under-
+# hedit witnesses (pkg/ui still never forms a grip for a non-left press), the
+# fail-closed grammar badlines (the dragmove word refusal pins the EV_MOVE
+# no-button-bits contract - unchanged), and the determinism rerun. The UP
+# delivery the pan needs (the .Up mask flag) leaves the left/right paths
+# byte-identical: their releases queue NOTHING (on() ignores non-MIDDLE
+# BtnUp) - the bb_ctrl/bb_right pixels and markers stand exactly as landed.
 # ---------------------------------------------------------------
 # Shared document builder (grammar-built; the AB-proven timeline-click
 # geometry: Door selected + spin clip with TWO tracks -> the row band holds
@@ -8185,9 +8211,11 @@ EOF
 { bb_build; echo "key 104"; echo "save BB_DBASE"; } > "$WORK/bb_dbase.script"
 { bb_build; echo "key 104"; echo "dragdown 674 406 right"; echo "save BB_DRAGR"; } > "$WORK/bb_dragr.script"
 { bb_build; echo "key 104"; echo "dragdown 674 406 right"; echo "dragmove 742 406"; echo "dragup 742 406"; echo "save BB_DFILL"; } > "$WORK/bb_dfull.script"
-# Play-lock witness (the J-scenario idiom - non-strict, refusals grepped):
-# mid-play right/middle presses refuse reason=playing through the blanket
-# pseudo-op lock (the new acts carry NO router exemption).
+# Play-lock witness (the J-scenario idiom - non-strict): part 28 FLIP 2 - the
+# mid-play RIGHT press opens the ctx menu (part 27 exemption) and the mid-play
+# MIDDLE press dispatches to the "nopan" marker (BTN_MIDDLE joined the
+# CLICK/SCROLL exemption with the pan design - pure view state); NEITHER
+# refuses reason=playing any more.
 { bb_build; echo "play"; echo "pointer 810 420 right"; echo "pointer 810 420 middle"; } > "$WORK/bb_playlock.script"
 cat > "$WORK/bb_bad.script" <<'EOF'
 new
@@ -8224,9 +8252,10 @@ grep -q "^\[se] click timeline x=810 y=420 t=1" "$WORK/bbctrl.out" || { echo "FA
 grep -q "^\[se] anim seek t=1 from=0" "$WORK/bbctrl.out" || { echo "FAIL: BB inner animseek marker missing"; exit 1; }
 # DISCRIMINATION: right opens the context menu (part 27 - the R146 unbound
 # recognizer became the real menu-open action), middle prints the btn marker
-# with pane resolution (unchanged terminal recognizer)...
+# with pane resolution (part 28 FLIP 1: the "nopan" form - the timeline pane
+# carries no pan binding; the press is still recognized distinctly)...
 grep -q "^\[se] ctx open x=810 y=420 pane=timeline items=2" "$WORK/bbright.out" || { echo "FAIL: BB right-btn ctx-open marker missing"; exit 1; }
-grep -q "^\[se] btn middle x=810 y=420 pane=timeline unbound" "$WORK/bbmid.out" || { echo "FAIL: BB middle-btn marker missing"; exit 1; }
+grep -q "^\[se] btn middle x=810 y=420 pane=timeline nopan" "$WORK/bbmid.out" || { echo "FAIL: BB middle-btn marker missing"; exit 1; }
 # ...and NEVER the left-click family (no conflation).
 for f in bbright bbmid; do
     grep -q "click timeline" "$WORK/$f.out" && { echo "FAIL: scenario BB $f conflated the right/middle press with the timeline click"; exit 1; }
@@ -8249,7 +8278,8 @@ done
 # scenario BC), while MIDDLE stays under the blanket lock and refuses
 # reason=playing. Neither press reaches the old unbound form for its button.
 grep -q "^\[se] ctx open x=810 y=420 pane=timeline items=2" "$WORK/bbplaylock.out" || { echo "FAIL: BB play-lock ctx-open marker missing (mid-play open exempted?)"; exit 1; }
-grep -q "^\[se] refused op=btnmiddle reason=playing" "$WORK/bbplaylock.out" || { echo "FAIL: BB play-lock btnmiddle refusal missing"; exit 1; }
+grep -q "^\[se] btn middle x=810 y=420 pane=timeline nopan" "$WORK/bbplaylock.out" || { echo "FAIL: BB play-lock btnmiddle nopan marker missing (part 28 FLIP 2: mid-play middle dispatches under the exemption?)"; exit 1; }
+grep -q "refused op=btnmiddle" "$WORK/bbplaylock.out" && { echo "FAIL: scenario BB play-lock run still refuses btnmiddle (part 28 FLIP 2 stale?)"; exit 1; }
 grep -q "btn right" "$WORK/bbplaylock.out" && { echo "FAIL: scenario BB play-lock run reached the old unbound right recognizer"; exit 1; }
 grep -q "^\[se] checks green" "$WORK/bbplaylock.out" || { echo "FAIL: scenario BB playlock run not green"; tail -5 "$WORK/bbplaylock.out"; exit 1; }
 # DOC NEUTRALITY: every right/middle run saves byte-identically to its baseline.
@@ -8318,9 +8348,11 @@ def contained_diffs(a, b, rx0, ry0, rx1, ry1):
 # t=1) - the test point responds to the LEFT button (the neutrality of the
 # right/middle runs below is NOT vacuous).
 assert band(base, y0, y1, x0, x1) != band(ctrl, y0, y1, x0, x1), "BB: left pointer did not move the content band (liveness broken?)"
-# MIDDLE UNCHANGED (part 27): the middle press leaves the content band
-# BYTE-IDENTICAL to the no-press baseline (still the unbound recognizer -
-# zero visual conflation, as landed in R146).
+# MIDDLE NEUTRAL ON THE TIMELINE (part 28 FLIP 1 keeps the pin): the middle
+# press leaves the content band BYTE-IDENTICAL to the no-press baseline - the
+# timeline pane carries no pan binding ("nopan"), so the recognizer prints its
+# marker and the view does not move (zero visual conflation, the R146 shape
+# stands under the new form).
 assert band(base, y0, y1, x0, x1) == band(mid, y0, y1, x0, x1), "BB: middle press changed the content band (conflation?)"
 # RIGHT OPENS THE CTX MENU (part 27 FLIP 2): the content band is NO LONGER
 # byte-identical (the menu overlays the timeline at the anchor) - the equality
@@ -8370,7 +8402,7 @@ set -e
 # DETERMINISM: the bb_right rerun byte-identical.
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_right.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbRight2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bbright2.out" 2>&1
 cmp "$WORK/runBbRight/scene_editor.bmp" "$WORK/runBbRight2/scene_editor.bmp" || { echo "FAIL: scenario BB BMP not deterministic across runs"; exit 1; }
-echo "scenario BB green (button discrimination: right press opens the ctx menu (part 27: ctx-open marker + menu rect painted, diffs CONTAINED in the rect), middle stays the unbound recognizer (marker + byte-identical band), zero left-click conflation (no seek/select/grip), doc-neutral on every right/middle run, left path unchanged (liveness + explicit-left neutral), no-grip under hedit at AZ's key coordinate, fail-closed grammar (unknown word + dragmove word badline, strict exit 1), deterministic)"
+echo "scenario BB green (button discrimination: right press opens the ctx menu (part 27: ctx-open marker + menu rect painted, diffs CONTAINED in the rect), middle is the pan-arm recognizer with the timeline nopan form (part 28 FLIP 1: marker + byte-identical band - no pan binding there), mid-play middle dispatches under the exemption (part 28 FLIP 2: nopan marker, no refusal), zero left-click conflation (no seek/select/grip), doc-neutral on every right/middle run, left path unchanged (liveness + explicit-left neutral; the .Up mask flag leaves their releases silent), no-grip under hedit at AZ's key coordinate, fail-closed grammar (unknown word + dragmove word badline, strict exit 1), deterministic)"
 
 # ---------------------------------------------------------------
 # Scenario BC (Arc D deepening part 27): RIGHT-BUTTON CONTEXT MENU - the
@@ -8724,3 +8756,219 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bd_tkey.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBdTkey2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bdtk2.out" 2>&1
 cmp "$WORK/runBdTkey/scene_editor.bmp" "$WORK/runBdTkey2/scene_editor.bmp" || { echo "FAIL: scenario BD BMP not deterministic across runs"; exit 1; }
 echo "scenario BD green (context-menu routing across panes: tree Rename + props Edit Field + timeline Insert Key/Seek Home all route to their EXISTING acts with the documented markers, overlays contained in their panes, doc untouched until a routed edit commits (Insert Key grows the doc, undo restores byte-exactly), the no-selection gate refuses through the dispatch's own form, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BE (Arc D deepening part 28): MIDDLE-BUTTON PAN - the editor gap
+# list's carried item ("middle-button pan (hook point exists, still
+# unbound+locked)"). THE PAN-TARGET INVESTIGATION VERDICT: the PREVIEW camera
+# pans - the Godot-class canonical middle-drag gesture (the 3D viewport pan);
+# the timeline/hierarchy scroll stays wheel-driven (R136) and the tree pane
+# carries NO scroll state at all (the separate tree-scroll gap - assessed
+# DISTINCT from pan: pan translates a camera through 3D, tree-scroll would be
+# a row-window over a list; landing both poorly would serve neither). The
+# GESTURE MODEL: a dedicated BtnAt/HoverAt/BtnUp lifecycle, NOT the DragEvent
+# drag stack - pkg/ui never forms a grip for a non-left press (the R146
+# finding), so the pan rides the input-handler stream: the mask grew the .Up
+# flag (the R135 Move / R16 Wheel precedent; spike-verified that the .Send'd
+# Down's grip delivers InputKind.Up { button } to the handler), on() arms at
+# ROUTE time (the R147 ctx-open shape - acts drain only after every event
+# routes, so an act-queued arm would go stale for the same batch's moves -
+# the R134 batch-shape lesson), the moves ride .HoverAt LIVE, and the release
+# disarms + books the PAN_END marker with the FINAL clamped offset packed.
+# PAN MECHANICS: the offset translates BOTH the camera eye AND target along
+# the camera's own plane (pure translation - se_pan_world's content-follows-
+# pointer inversion), clamps into +/-SE_PAN_MAX_PX (499 - the payload-slot
+# sizing), PERSISTS across gestures (the Godot convention; no reset gesture
+# yet - the cap is the only bound), and mutates NOTHING (doc-untouched
+# witnessed; view-only chrome state - the SCROLL family contract). The PICKER
+# rides the SAME se_preview_cam_pan offset (se_pick_node_pan/se_hover_node_
+# pan - the se_preview_cam ONE-source-of-truth invariant extended: paint and
+# pick can never diverge under pan). PLAY-LOCK: BTN_MIDDLE + PAN_END join the
+# CLICK/SCROLL exemption (pure view state) - mid-play they arm/disarm; the
+# play pane renders through the plan's OWN vp, so a mid-play pan reaches the
+# STATIC raster only after STOP (documented caveat). PARALLAX NOTE (measured,
+# not a defect): a 3D camera translation shifts content by depth-dependent
+# pixel amounts - only the TARGET-PLANE (z=0) content shifts by EXACTLY the
+# pointer delta; nearer content (the fixture's Side node at z=3) shifts more
+# (the centroid moves ~70px for a 40px drag). The witnesses pin the target-
+# plane exactness (position-pinned probes - the R140/R142-R147 lesson) plus
+# liveness/isolation/direction, never a uniform-shift assumption.
+# WITNESSES:
+#   - LIVENESS + CONTINUITY (be_pan): the fine-grained middle drag
+#     (dragdown/dragmove/dragup middle) prints "pan arm" + "pan end x=40 y=0";
+#     the preview band's target-plane content shifts EXACTLY (+40,0) - pinned
+#     interior pixels satisfy panned(x+40,y)==base(x,y), the bulk match count
+#     stays in its measured band, and the mesh centroid moves right (the
+#     parallax-averaged direction). Sibling isolation: the tree/props columns
+#     and the timeline band stay BYTE-IDENTICAL (panning the preview touches
+#     nothing else). The final hover parks on the TREE pane (disarmed -> the
+#     hover overlay is neutral in both frames - no wireframe contaminates the
+#     continuity probes).
+#   - TAP INERT (be_tap): a zero-move middle tap on the preview books the full
+#     lifecycle ("pan arm" + "pan end x=0 y=0") and changes NOTHING (BMP ==
+#     the no-press baseline; the BB zero-move shape extended to the pan pane).
+#   - NOPAN RECOGNITION (be_nopan): middle presses on the TREE and TIMELINE
+#     panes print the "nopan" form (recognized distinctly, no pan target -
+#     the fail-closed recognition, SE_OK) and change NOTHING (BMP == baseline;
+#     doc == baseline).
+#   - CLAMP + PERSISTENCE (be_clamp): TWO gestures accumulate across the cap
+#     (+299 then +299 -> 598 clamped to 499) - the "pan end x=499" marker
+#     witnesses BOTH the persistence (gesture 2 sees gesture 1's offset; a
+#     per-gesture reset would print x=299) AND the clamp (a broken clamp would
+#     print x=598 - the teeth mutation fires THIS marker).
+#   - FULL-GESTURE FORM (be_full): `drag <sx> <sy> <ex> <ey> middle` (one
+#     line: DOWN+MOVE+UP through the real routing, one drain) pans both axes
+#     ("pan end x=40 y=40") - the windowed cadence's single-event shape.
+#   - PLAY-LOCK (be_playlock): a mid-play middle drag ARMS and DISARMS under
+#     the exemption ("pan arm" + "pan end", ZERO "refused op=btnmiddle/
+#     panend" markers - the R147 menu-open policy's sibling).
+#   - DOC NEUTRALITY: every run saves byte-identical to the no-pan baseline
+#     (the pan is a view op - the witnessed claim).
+#   - DETERMINISM: the be_pan rerun is byte-identical.
+# TEETH (mutation targets, verified red-then-reverted): (1) drop the on()
+#   .BtnAt MIDDLE arm branch -> be_pan fails (no "pan arm" marker + the
+#   continuity probes see no shift); (2) make se_pan_clamp the identity ->
+#   be_clamp fails ("pan end x=598" instead of x=499) AND the oracle clamp
+#   test fires; restore -> green.
+# ---------------------------------------------------------------
+GLB_BE="experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_BE" || { echo "FAIL: $GLB_BE missing"; exit 1; }
+be_build() {
+    cat <<EOF
+new
+importglb $PWD/$GLB_BE
+EOF
+}
+{ be_build; echo "save BE_BASE"; } > "$WORK/be_base.script"
+{ be_build; echo "dragdown 700 100 middle"; echo "dragmove 740 100"; echo "dragup 740 100 middle"; echo "hover 100 300"; echo "save BE_PAN"; } > "$WORK/be_pan.script"
+{ be_build; echo "pointer 700 100 middle"; echo "save BE_TAP"; } > "$WORK/be_tap.script"
+{ be_build; echo "pointer 100 300 middle"; echo "pointer 810 420 middle"; echo "save BE_NOPAN"; } > "$WORK/be_nopan.script"
+{ be_build; echo "dragdown 660 100 middle"; echo "dragmove 959 100"; echo "dragup 959 100 middle"; echo "dragdown 660 120 middle"; echo "dragmove 959 120"; echo "dragup 959 120 middle"; echo "save BE_CLAMP"; } > "$WORK/be_clamp.script"
+{ be_build; echo "drag 700 100 740 140 middle"; echo "hover 100 300"; echo "save BE_FULL"; } > "$WORK/be_full.script"
+{ be_build; echo "play"; echo "dragdown 700 100 middle"; echo "dragmove 740 100"; echo "dragup 740 100 middle"; echo "stop"; } > "$WORK/be_playlock.script"
+# Placeholder -> absolute path substitution (the scenario A idiom).
+sed -i '' "s|BE_BASE|$WORK/runBeBase/BE_BASE|" "$WORK/be_base.script" 2>/dev/null || sed -i "s|BE_BASE|$WORK/runBeBase/BE_BASE|" "$WORK/be_base.script"
+sed -i '' "s|BE_PAN|$WORK/runBePan/BE_PAN|" "$WORK/be_pan.script" 2>/dev/null || sed -i "s|BE_PAN|$WORK/runBePan/BE_PAN|" "$WORK/be_pan.script"
+sed -i '' "s|BE_TAP|$WORK/runBeTap/BE_TAP|" "$WORK/be_tap.script" 2>/dev/null || sed -i "s|BE_TAP|$WORK/runBeTap/BE_TAP|" "$WORK/be_tap.script"
+sed -i '' "s|BE_NOPAN|$WORK/runBeNopan/BE_NOPAN|" "$WORK/be_nopan.script" 2>/dev/null || sed -i "s|BE_NOPAN|$WORK/runBeNopan/BE_NOPAN|" "$WORK/be_nopan.script"
+sed -i '' "s|BE_CLAMP|$WORK/runBeClamp/BE_CLAMP|" "$WORK/be_clamp.script" 2>/dev/null || sed -i "s|BE_CLAMP|$WORK/runBeClamp/BE_CLAMP|" "$WORK/be_clamp.script"
+sed -i '' "s|BE_FULL|$WORK/runBeFull/BE_FULL|" "$WORK/be_full.script" 2>/dev/null || sed -i "s|BE_FULL|$WORK/runBeFull/BE_FULL|" "$WORK/be_full.script"
+mkdir -p "$WORK/runBeBase" "$WORK/runBePan" "$WORK/runBeTap" "$WORK/runBeNopan" "$WORK/runBeClamp" "$WORK/runBeFull" "$WORK/runBePlaylock" "$WORK/runBePan2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/be_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBeBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bebase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/be_pan.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBePan" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bepan.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/be_tap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBeTap" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/betap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/be_nopan.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBeNopan" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/benopan.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/be_clamp.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBeClamp" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/beclamp.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/be_full.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBeFull" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/befull.out" 2>&1
+# The play-lock run is NON-STRICT (the J idiom): mid-play exemptions are the
+# witnesses; strict mode would fail any unexpected refusal by design.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/be_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBePlaylock" "$APP" > "$WORK/beplaylock.out" 2>&1
+for f in bebase bepan betap benopan beclamp befull; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BE $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] checks green" "$WORK/beplaylock.out" || { echo "FAIL: scenario BE playlock not green"; tail -5 "$WORK/beplaylock.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# LIVENESS: the fine-grained middle drag books the full lifecycle with the
+# applied offset (the +40,0 drag).
+grep -q "^\[se] pan arm x=700 y=100 pane=preview" "$WORK/bepan.out" || { echo "FAIL: BE pan-arm marker missing"; exit 1; }
+grep -q "^\[se] pan end x=40 y=0" "$WORK/bepan.out" || { echo "FAIL: BE pan-end marker missing"; exit 1; }
+grep -q "click\|anim seek\|drag start" "$WORK/bepan.out" && { echo "FAIL: BE pan conflated with the click/drag families"; exit 1; }
+# TAP INERT: the zero-move tap books the lifecycle with a ZERO offset.
+grep -q "^\[se] pan arm x=700 y=100 pane=preview" "$WORK/betap.out" || { echo "FAIL: BE tap pan-arm marker missing"; exit 1; }
+grep -q "^\[se] pan end x=0 y=0" "$WORK/betap.out" || { echo "FAIL: BE tap pan-end marker missing"; exit 1; }
+# NOPAN: tree + timeline middle presses print the nopan form, never pan arm/end.
+grep -q "^\[se] btn middle x=100 y=300 pane=tree nopan" "$WORK/benopan.out" || { echo "FAIL: BE tree-nopan marker missing"; exit 1; }
+grep -q "^\[se] btn middle x=810 y=420 pane=timeline nopan" "$WORK/benopan.out" || { echo "FAIL: BE timeline-nopan marker missing"; exit 1; }
+grep -q "pan arm\|pan end" "$WORK/benopan.out" && { echo "FAIL: BE nopan run armed a pan"; exit 1; }
+# CLAMP + PERSISTENCE: two gestures accumulate across the cap (598 -> 499).
+grep -q "^\[se] pan end x=499 y=0" "$WORK/beclamp.out" || { echo "FAIL: BE clamp/persistence marker missing (x=499 expected)"; exit 1; }
+# FULL-GESTURE FORM: one-line drag pans both axes.
+grep -q "^\[se] pan arm x=700 y=100 pane=preview" "$WORK/befull.out" || { echo "FAIL: BE full-form pan-arm marker missing"; exit 1; }
+grep -q "^\[se] pan end x=40 y=40" "$WORK/befull.out" || { echo "FAIL: BE full-form pan-end marker missing"; exit 1; }
+# PLAY-LOCK: mid-play the drag arms/disarms under the exemption, zero refusals.
+grep -q "^\[se] pan arm x=700 y=100 pane=preview" "$WORK/beplaylock.out" || { echo "FAIL: BE play-lock pan-arm marker missing (mid-play exempted?)"; exit 1; }
+grep -q "^\[se] pan end x=40 y=0" "$WORK/beplaylock.out" || { echo "FAIL: BE play-lock pan-end marker missing"; exit 1; }
+grep -q "refused op=btnmiddle\|refused op=panend" "$WORK/beplaylock.out" && { echo "FAIL: BE play-lock run refused a pan act"; exit 1; }
+# --- DOC NEUTRALITY (the pan is a view op) ---
+cmp "$WORK/runBeBase/BE_BASE" "$WORK/runBePan/BE_PAN" || { echo "FAIL: BE pan mutated the doc"; exit 1; }
+cmp "$WORK/runBeBase/BE_BASE" "$WORK/runBeTap/BE_TAP" || { echo "FAIL: BE tap mutated the doc"; exit 1; }
+cmp "$WORK/runBeBase/BE_BASE" "$WORK/runBeNopan/BE_NOPAN" || { echo "FAIL: BE nopan mutated the doc"; exit 1; }
+cmp "$WORK/runBeBase/BE_BASE" "$WORK/runBeClamp/BE_CLAMP" || { echo "FAIL: BE clamp mutated the doc"; exit 1; }
+cmp "$WORK/runBeBase/BE_BASE" "$WORK/runBeFull/BE_FULL" || { echo "FAIL: BE full-form mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/be_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    return tuple(data[b + x*3 : b + x*3 + 3])
+BG = (18, 13, 12)   # the preview sub-buffer's clear color (BGR file order)
+base = read_bmp(work + "/runBeBase/scene_editor.bmp")
+pan = read_bmp(work + "/runBePan/scene_editor.bmp")
+tap = read_bmp(work + "/runBeTap/scene_editor.bmp")
+nopan = read_bmp(work + "/runBeNopan/scene_editor.bmp")
+# LIVENESS: the preview band moved (the pan really rasterized).
+PREV = (28, 316, 648, 952)
+y0, y1, x0, x1 = PREV
+ndiff = sum(1 for y in range(y0, y1) for x in range(x0, x1) if px(base, x, y) != px(pan, x, y))
+assert ndiff > 1000, "BE: preview band barely moved (%d px - pan inert?)" % ndiff
+# TARGET-PLANE CONTINUITY (position-pinned - the R140/R142-R147 lesson):
+# the z=0 content shifts EXACTLY (+40,0). The pinned interior pixels (MEASURED
+# on this deterministic fixture: 3x3-interior mesh pixels whose +40 relation
+# holds) must satisfy panned(x+40,y)==base(x,y) individually.
+PINS = [(738, 170), (750, 170), (800, 170), (850, 170)]
+for (x, y) in PINS:
+    assert px(pan, x + 40, y) == px(base, x, y), \
+        "BE: pinned continuity pixel (%d,%d) broke the +40 shift" % (x, y)
+    assert px(base, x, y) != BG, "BE: pinned pixel (%d,%d) is background (stale pin?)" % (x, y)
+# BULK continuity: the interior +40-exact match count stays in its measured
+# band (4123 measured; the band guards against a uniform-shift regression
+# without pinning the fragile exact count).
+bulk = 0
+for y in range(30, 314):
+    for x in range(650, 910):
+        if not all(px(base, x+dx, y+dy) != BG for dx in (-1, 0, 1) for dy in (-1, 0, 1)):
+            continue
+        if px(pan, x + 40, y) == px(base, x, y):
+            bulk += 1
+assert 3500 <= bulk <= 4700, "BE: bulk +40 match count out of band (%d)" % bulk
+# DIRECTION (parallax-averaged): the mesh centroid moves RIGHT (every depth
+# shifts right under a +x pan; the magnitude exceeds 40 because nearer content
+# parallaxes further - the documented 3D behavior, not a defect).
+def centroid(t):
+    xs = [x for y in range(28, 316) for x in range(644, 952) if px(t, x, y) != BG]
+    return sum(xs) / len(xs)
+ca = centroid(base)
+cb = centroid(pan)
+assert 55.0 <= cb - ca <= 85.0, "BE: centroid shift %.1f out of the parallax band" % (cb - ca)
+# SIBLING ISOLATION: tree/props columns + the timeline band byte-identical.
+iso = sum(1 for y in range(24, 588) for x in range(0, 640) if px(base, x, y) != px(pan, x, y))
+assert iso == 0, "BE: pan leaked outside the preview (%d px in the left columns)" % iso
+iso2 = sum(1 for y in range(340, 576) for x in range(640, 956) if px(base, x, y) != px(pan, x, y))
+assert iso2 == 0, "BE: pan leaked into the timeline (%d px)" % iso2
+# TAP INERT + NOPAN NEUTRAL: both runs' CONTENT band (y < 588 - the status
+# band's plabel is path-dependent per the BB note) equals the baseline.
+for yy in range(0, 588):
+    for xx in range(0, 960):
+        assert px(tap, xx, yy) == px(base, xx, yy), \
+            "BE: zero-move tap changed the content frame at (%d,%d)" % (xx, yy)
+        assert px(nopan, xx, yy) == px(base, xx, yy), \
+            "BE: nopan presses changed the content frame at (%d,%d)" % (xx, yy)
+print("be px ok (preview shifted %d px; pinned +40 continuity holds; bulk=%d in band; centroid +%.1f right; siblings isolated; tap/nopan frames identical to baseline)" % (ndiff, bulk, cb - ca))
+PYEOF
+python3 "$WORK/be_px.py" "$WORK"
+BEP_RC=$?
+set -e
+[ "$BEP_RC" = "0" ] || { echo "FAIL: scenario BE pixel probe"; exit 1; }
+# DETERMINISM: the be_pan rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/be_pan.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBePan2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bepan2.out" 2>&1
+cmp "$WORK/runBePan/scene_editor.bmp" "$WORK/runBePan2/scene_editor.bmp" || { echo "FAIL: scenario BE BMP not deterministic across runs"; exit 1; }
+echo "scenario BE green (middle-button pan: preview-camera pan with route-time arming + hover-stream live moves + Up-flag disarm, target-plane +40 continuity pinned + bulk band + centroid direction, clamp+cross-gesture persistence (x=499 marker), full-gesture two-axis form, tap inert, tree/timeline nopan recognition, mid-play exemption (zero refusals), doc-neutral on every run, siblings isolated, deterministic)"

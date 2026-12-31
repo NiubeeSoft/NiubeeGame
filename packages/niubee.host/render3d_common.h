@@ -2296,6 +2296,34 @@ int nh3d_set_slot_uv1(const Nh3dHost *h, int kind, int on);
 /// ARC-C-PART-16 section.
 int nh3d_set_material_base_tex_uv1(const Nh3dHost *h, int on);
 
+/// Arc C deepening part 22 (W3 closure - texCoord-0 base sampling on the uv1
+/// variants): the BASE-TEXTURE-PRESENCE setter for the texCoord-0 case - the
+/// THIRD-STATE signal distinguishing「a base texture EXISTS but rides
+/// texCoord-0」from「NO base texture at all」. The R142-R147 gated var-btex
+/// shape leaves btex WHITE at base_uv1=0, mirroring the CPU arm's gate-failure
+/// INERT outcome BUT DIVERGING from the CPU arm's use_tex && !base_tex_uv1 path
+/// (sw3d.blood :1119-1121 / :1499-1501) - a uv1 variant entered via a SLOT route
+/// (occ/mr/emi/nrm tex_coord==1) while the BASE texture is texCoord-0 samples
+/// base color WHITE on GPU but at UV0 on CPU. This flag closes that gap: when
+/// set, the uv1 variants' gated sample gains an `else if (uvc.base_tex0 > 0.5)`
+/// arm sampling the atlas through uv0 (matching the CPU arm), while the genuine
+/// no-base-texture case (this flag AND base_uv1 both 0) keeps the WHITE literal.
+/// It rides the UvcU struct's FOURTH field (@12 - the pad slot RENAMED base_tex0
+/// in the seven variants whose stage never reads it); the COMPOSED tan+uv1
+/// variant's pad slot carries nrm_uv1, so its dedicated UvcU grows a SIXTH field
+/// (@20) and the buffer/bind-group entries 20B -> 24B. CONSUMPTION:
+/// nh3d_draw_mesh_uv1's routing rule uploads this state per-draw. COHERENCE: the
+/// caller sets this flag and nh3d_set_material_base_tex_uv1 CONSISTENTLY (a
+/// material's base texture is EITHER texCoord-0 OR texCoord-1 OR absent); the
+/// WGSL precedence checks base_uv1 FIRST, so an inconsistent both-set state
+/// degrades to the uv1 routing (documented, not refused). `on` must be 0 or 1
+/// (anything else refuses). LIFECYCLE: pure module state (per-draw UvcU upload
+/// contents - NO bind-group rebuild, no invalidation concern). DEFAULT 0 =
+/// byte-neutral (the pre-part-22 behavior: base_uv1=0 stays WHITE). FAIL-CLOSED:
+/// NULL host / bad `on` -> rc 1 with NO state mutation. Returns 0 on success,
+/// 1 on refusal. See render3d_common.c's part-22 section note.
+int nh3d_set_material_base_tex0(const Nh3dHost *h, int on);
+
 // ---- ARC C PART 17: binary-family base-uv1 routing (the shader arc's TOP
 // post-R142 item) --------------------------------------------------------------
 // R142 routed baseColorTexture.texCoord == 1 to uv1 on the TWO stride-60 PBR

@@ -107,6 +107,20 @@ namespace rigid.demo
 //                        band pins settle in (30, 500] + the containment band
 //                        so a lane revert (undamped 3170) or a factor revert
 //                        (94 milli) fires it;
+//   11a6. warm_econ     - R28 warm-start economic-baseline witness: the d14
+//                        kick chain's COLD-START iteration economics (the scene
+//                        class the joint warm-start re-entry ticket targets).
+//                        MEASURED over 500 ticks: velocity-lane total 38262
+//                        with 478 of 500 ticks capped at the full 80-iteration
+//                        budget (95.6% - the propagation-rate-limited deep-
+//                        chain class), joint-position-lane total 22922 (the
+//                        R143 depth-adaptive resolution). The R28 assessment
+//                        measured a warm-start lambda carry against this class
+//                        and found ZERO economic payoff (the accumulator is
+//                        write-only within a step - the R17 falsification holds
+//                        post-R143/R145/R147). The exact values pin the
+//                        baseline so any scheme shifting the deep-chain
+//                        economics fires the contract;
 //   11b. merged_chain  - R133 merged-block witness: the loaded ground chain
 //                        (3 boxes on the ground + 2 distance joints, middle
 //                        kicked) at velocity budget 8 - the two-lane economics
@@ -1235,6 +1249,38 @@ fn rmd_run_boxchain_damped(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.
     return (slept_after, peak_stretch, final_stretch, frozen)
 }
 
+/// R28 warm-start economic-baseline runner: steps the d14 kick chain for 500
+/// ticks (the jointdeep schedule verbatim - kick at tick 30, body 13, 4 m/s
+/// class) and accumulates the COLD-START iteration economics: the velocity-
+/// lane total, the joint-position-lane total, and the capped-tick count (ticks
+/// where the velocity lane ran to its full 80-iteration budget). The R28
+/// re-entry assessment measured a warm-start lambda carry against EXACTLY this
+/// scene class and found zero economic payoff (the accumulator is write-only
+/// within a step - the R17 falsification holds post-R143/R145/R147: the twin
+/// probe's velocity totals were identical in every scene but two +/-2
+/// rounding wobbles, and the position-lane deltas were arbitrary-sign ~0.2%
+/// noise). This witness pins the baseline so any future scheme that shifts the
+/// deep-chain economics (a warm-start landing, a budget-curve change) fires
+/// the contract and forces the re-evaluation with the new mechanism.
+/// Returns (vel_total, jpos_total, capped_ticks).
+fn rmd_run_warm_econ(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, u64, u64) {
+    let vel_total = 0u64
+    let jpos_total = 0u64
+    let capped = 0u64
+    let t = 0u64
+    while t < 500u64 {
+        if t == 30u64 {
+            let _k = niubee.runtime.rigid_apply_impulse(mut w, 13u64, v3d(4.0f32, 0.0f32, 0.0f32))
+        }
+        niubee.runtime.rigid_step(mut w, dt, g)
+        vel_total = vel_total + w.last_vel_iters
+        jpos_total = jpos_total + w.last_jpos_iters
+        if w.last_vel_iters >= 80u64 { capped = capped + 1u64 }
+        t = t + 1u64
+    }
+    return (vel_total, jpos_total, capped)
+}
+
 /// R133 merged-block witness world: the loaded ground chain (3 boxes on the
 /// ground, 2 center distance joints, middle box kicked) at a REDUCED velocity
 /// budget - the canonical two-lane scene (every body contacts the ground AND
@@ -2318,6 +2364,26 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_bdd = (bdd_settled > 30u64) && (bdd_settled <= 500u64) && (bdd_peak > 0.001f32) && (bdd_peak < 0.020f32) && (bdd_final < 0.020f32) && bdd_frozen
     say("[rigid] boxchain_damped settled_at=${bdd_settled} peak_milli=${rmd_milli(bdd_peak)} final_milli=${rmd_milli(bdd_final)} frozen=${bdd_frozen} ok=${ok_bdd}\n")?
 
+    // 11a6. R28 warm-start economic-baseline witness: the d14 kick chain's
+    //     COLD-START iteration economics - the scene class the joint warm-start
+    //     re-entry ticket targets. MEASURED over the 500-tick window: velocity-
+    //     lane total 38262 with the transient running the full 80-iteration
+    //     budget on 478 of 500 ticks (95.6% capped - the propagation-rate-
+    //     limited deep-chain class), joint-position-lane total 22922 (the R143
+    //     depth-adaptive resolution: 16 + 6*6 = 52-pass ceiling). The R28
+    //     assessment measured a warm-start lambda carry against these figures
+    //     and found ZERO economic payoff (the accumulator is write-only within
+    //     a step - the R17 falsification holds post-R143/R145/R147; the twin
+    //     probe: velocity totals identical in every scene but two +/-2 rounding
+    //     wobbles, position-lane deltas arbitrary-sign ~0.2% noise, fixed point
+    //     unchanged, divergence bounded micro-units). The exact values pin the
+    //     baseline: any scheme that shifts the deep-chain economics fires this
+    //     contract and forces the re-evaluation with the new mechanism.
+    let few = rmd_jointdeep_world()
+    let (we_vel, we_jpos, we_capped) = rmd_run_warm_econ(mut few, dt, g_down)
+    let ok_we = (we_vel == 38262u64) && (we_jpos == 22922u64) && (we_capped == 478u64)
+    say("[rigid] warm_econ vel_total=${we_vel} jpos_total=${we_jpos} capped=${we_capped} ok=${ok_we}\n")?
+
     // 11b. R133 merged-block witness: the loaded ground chain at REDUCED
     //     velocity budget 8 - the two-lane economics removal's payoff face. The
     //     joint rows now solve INSIDE the block system, so the coupled
@@ -2771,7 +2837,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_jsleep && ok_jointdeep && ok_sph && ok_bdrift && ok_bdd && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj && ok_pld
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_jsleep && ok_jointdeep && ok_sph && ok_bdrift && ok_bdd && ok_we && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj && ok_pld
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

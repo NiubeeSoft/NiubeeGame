@@ -262,6 +262,21 @@ const HGH_B: u8 = 0u8
     pub y: u64
 }
 
+/// Preview-pan snapshot (Arc D deepening part 28): the persistent middle-button
+/// pan offset the preview camera rides - sub-buffer PIXELS (the app's clamped
+/// accumulator, i64 signed). The renderer builds the preview camera through the
+/// core's se_preview_cam_pan(lay, x, y) - the SAME builder the picker rides, so
+/// paint and pick translate by ONE offset and can never diverge under pan (the
+/// se_preview_cam ONE-source-of-truth invariant extended). View-only chrome
+/// state (no document mutation); (0,0) reproduces every pre-part-28 frame
+/// byte-identically (the additive-witness contract - se_preview_cam_pan's
+/// (0,0) short-circuit does zero float arithmetic). Copy POD (the SeCtx
+/// precedent - i64 offsets, str never copies).
+@derive(Copy) pub struct SeCamPan {
+    pub x: i64
+    pub y: i64
+}
+
 /// Drag live-preview snapshot (Arc D deepening part 19): the PROVISIONAL render
 /// state a live drag carries into the frame. The dragged element (a blend shade
 /// or a Bezier glyph) paints at these values WHILE the gesture is live, instead
@@ -661,13 +676,14 @@ fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, se
 /// 3D preview pane: mesh-bearing nodes rasterized through the engine's
 /// software 3D path into a sub-buffer, blitted into the panel region. Nodes
 /// without a mesh entry contribute nothing; an empty scene shows a hint.
-/// The camera comes from the CORE's se_preview_cam (Arc D deepening part 16)
-/// - the ONE source of truth the raycast picker unprojects against, so pick
-/// and paint can never diverge; the values reproduce this file's pre-part-16
-/// inline rcam_new EXACTLY (byte-neutral swap).
-fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, meshes: Vec<niubee.runtime.Mesh>, lay: niubee.runtime.SeLayout) {
+/// The camera comes from the CORE's se_preview_cam_pan (Arc D deepening part
+/// 28 extends part 16's se_preview_cam) - the ONE source of truth the raycast
+/// picker unprojects against (se_pick_node_pan rides the SAME builder), so
+/// pick and paint can never diverge under pan; cp (0,0) reproduces the
+/// pre-part-28 se_preview_cam EXACTLY (byte-neutral short-circuit).
+fn se_r_preview(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, meshes: Vec<niubee.runtime.Mesh>, lay: niubee.runtime.SeLayout, cp: SeCamPan) {
     niubee.runtime.fb_fill_rect(mut fb, lay.prev_x, lay.prev_y, lay.prev_w, lay.prev_h, 12u8, 13u8, 18u8)
-    let cam = niubee.runtime.se_preview_cam()
+    let cam = niubee.runtime.se_preview_cam_pan(lay, cp.x, cp.y)
     let s = niubee.runtime.rscene_new(cam, niubee.runtime.RLight { dir: niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32 })
     let used = Vec.new<niubee.runtime.Mesh>()
     let insts = Vec.new<niubee.runtime.RMeshInst>()
@@ -773,7 +789,7 @@ fn se_r_edge_seg(mut fb: niubee.runtime.Framebuffer, pxx: Vec<i64>, pyy: Vec<i64
 //   - node < 0 (hover off / off-pane / sky / border band) paints NOTHING
 //     (the additive-witness contract). Shared edges stroke twice (directed
 //     triangle triples) - idempotent same-color writes.
-fn se_r_hover_edge(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, meshes: Vec<niubee.runtime.Mesh>, lay: niubee.runtime.SeLayout, node: i64) {
+fn se_r_hover_edge(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, meshes: Vec<niubee.runtime.Mesh>, lay: niubee.runtime.SeLayout, node: i64, cp: SeCamPan) {
     if node < 0i64 { return }
     if node.to_u64() >= d.nodes.len() { return }
     let n = d.nodes[node.to_u64()]
@@ -781,7 +797,11 @@ fn se_r_hover_edge(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDo
     let q = niubee.runtime.Quat { x: n.qx, y: n.qy, z: n.qz, w: n.qw }
     let tr = niubee.runtime.Transform3D { basis: niubee.runtime.basis_from_quat(q), origin: niubee.runtime.v3(n.px, n.py, n.pz) }
     let wm = niubee.runtime.rmesh_world(meshes[n.mesh.to_u64()], tr)
-    let cam = niubee.runtime.se_preview_cam()
+    // Part 28: the overlay projects through the PANNED camera (the same
+    // se_preview_cam_pan builder se_r_preview paints and se_pick_node_pan
+    // picks with), so the wireframe tracks its node under pan; cp (0,0) is
+    // byte-neutral.
+    let cam = niubee.runtime.se_preview_cam_pan(lay, cp.x, cp.y)
     let vp = niubee.runtime.rcam_view_proj(cam)
     // Project every vertex ONCE (the edge walk indexes the parallel caches;
     // -1 entries mark refused vertices, skipped per-segment below).
@@ -1824,11 +1844,18 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// composition) against the SAME (doc, meshes, layout) this frame paints
 /// with, and se_r_hover_edge overlays its wireframe - derived LIVE at draw
 /// time, so no mirror can go stale and hover/click can never disagree. No
-/// node (hover off / off-pane / sky / border band) paints NOTHING.
+/// node (hover off / off-pane / sky / border band) paints NOTHING. Part 28:
+/// the resolution rides se_hover_node_pan (the pan-aware composition) so the
+/// highlight tracks its node under pan - hover/click/paint stay ONE family.
 /// tl_scroll / prop_scroll (Arc D deepening part 16) carry the wheel-scroll
 /// row windows into the timeline and property panels; at 0 both panels paint
 /// exactly as before (the neutrality contract).
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, dprev: SeDragPreview, ctx: SeCtx) -> niubee.runtime.Framebuffer {
+/// cp (Arc D deepening part 28) carries the persistent middle-button pan
+/// offset into the preview camera (se_r_preview + the hover overlay + the
+/// hover pick all ride se_preview_cam_pan with it); at (0,0) the preview
+/// paints exactly as before (the neutrality contract - the (0,0)
+/// short-circuit does zero float arithmetic).
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, dprev: SeDragPreview, ctx: SeCtx, cp: SeCamPan) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
     se_r_tree(mut fb, d, selected, collapsed, lay, hov)
@@ -1848,7 +1875,7 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
     if pv.active {
         se_r_preview_play(mut fb, pv, play_plan, lay)
     } else {
-        se_r_preview(mut fb, d, meshes, lay)
+        se_r_preview(mut fb, d, meshes, lay, cp)
     }
     // Preview-hover highlight (Arc D deepening part 17): painted right after
     // the preview branch - over BOTH the static raster and the mid-play
@@ -1858,8 +1885,8 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
     // pre-part-17 frame stays byte-identical). The overlay stays inside the
     // sub-buffer rect (the projection's range check), so the resize-mode
     // indicator's 2px pane border and every other pane never overlap it.
-    let hn = niubee.runtime.se_hover_node(d, meshes, lay, hov.on, hov.x, hov.y)
-    se_r_hover_edge(mut fb, d, meshes, lay, hn)
+    let hn = niubee.runtime.se_hover_node_pan(d, meshes, lay, hov.on, hov.x, hov.y, cp.x, cp.y)
+    se_r_hover_edge(mut fb, d, meshes, lay, hn, cp)
     // Timeline panel (Arc D deepening part 5): painted after the preview -
     // the regions do not overlap (timeline y 340..576 vs preview y 24..320),
     // but the paint order keeps the read-out layers independent. The hedit

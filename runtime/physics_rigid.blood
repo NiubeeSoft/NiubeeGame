@@ -242,13 +242,18 @@ namespace niubee.runtime
 //     frozen-anchor sleep semantics were superseded by the B12 island-aware
 //     joint wake for the moving-partner case; motors wake their islands as
 //     drives (the B13 block records every pinned decision).
-//     Cross-step joint warm-start carry CLOSED BY FALSIFICATION (R17): the
+//     Cross-step joint warm-start carry CLOSED BY FALSIFICATION (R17),
+//     RE-ASSESSED AND RE-CONFIRMED (R28 post-R143/R145/R147): the
 //     bilateral-row accumulator is write-only within a step (no cone/clamp
 //     feedback), so accumulator-only seeding has no dynamic mechanism - the
 //     measured carry is rounding noise (the accumulator round-trip's
-//     cancellation class) with zero economic payoff; see the R17 block's
-//     negative result, the lifecycle pins that guard its premises, and the
-//     re-entry ticket.
+//     cancellation class) with zero economic payoff; the R28 reassessment
+//     measured the economics question at the R143 prize depths (the velocity
+//     lane caps on 95.6% of deep-chain transient ticks - warm-start buys
+//     exactly zero there) and found none of R17's four re-entry designs
+//     holding in the current code; see the R17 block's negative result, the
+//     R28 reassessment banner, the lifecycle pins that guard the premises,
+//     and the narrowed re-entry ticket.
 //   - Capsules (B8): axis-aligned local segments only (off-axis segments need
 //     a full 3x3 inertia lane - follow-up); capsule-capsule is single-point
 //     (side-side rests are not tip-stable - the multi-point variant defers,
@@ -282,7 +287,9 @@ namespace niubee.runtime
 //     both early exit and B12's island-sleep qualification.
 //     The JOINT face of warm starting closed at R17 as a falsification (the
 //     bilateral-row accumulator is write-only - seeding has no mechanism to
-//     feed; see the R17 block).
+//     feed; see the R17 block), RE-CONFIRMED at R28 post-R143/R145/R147 (the
+//     economics question measured at the prize depths: zero payoff; see the
+//     R28 banner).
 //   - Sleep wake propagation is ISLAND-granular (B12): a fired source wakes
 //     the whole component in ONE step (the gradual one-hop-per-step class is
 //     closed); fall-asleep is ISLAND-gated for box-lane worlds (R132,
@@ -6722,6 +6729,134 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //   the applied impulse reads the accumulator. Until then the accumulator
 //   stays a per-substep observability lane and the round-trip stays
 //   lossless (lam_old == 0).
+// ============================================================================
+// ARC B DEEPENING - STAGE R28: JOINT WARM-START RE-ENTRY ASSESSMENT - THE
+// NEGATIVE RESULT CONFIRMED POST-R143/R145/R147 (the physics gap-list #1
+// post-R147: "Joint warm-start re-entry ticket - now purely a convergence/
+// economics lever (lam resets per step; warm starting could tighten deep-chain
+// transients); lin_damp owns the dissipation class, so this is no longer the
+// sleep-window fix. Top re-entry").
+//
+// THE QUESTION (the R17 re-entry ticket, reassessed): R17 falsified the joint
+// warm-start carry because the accumulator is WRITE-ONLY within a step - the
+// bilateral rows compute lambda fresh from the residual every visit, delta =
+// lam_new - lam_old = lambda for ANY seed, and there is no cone, no clamp, no
+// target dependence on the accumulated value (the contact cache's payoff comes
+// from pn feeding BACK into the friction cone and the one-sided clamp; joint
+// rows have neither). R143/R145/R147 tightened the joint lane via budget/
+// factor/damping WITHOUT touching that feedback structure - but the ticket
+// reopened as a pure CONVERGENCE/ECONOMICS question: could carrying lambda
+// across steps reduce the ITERATION COUNT to converge for deep jointed chains
+// (the R143 depth-adaptive budget's prize class), even without changing the
+// fixed point? R17 could not measure this class (it predates the depth-
+// adaptive budgets and the kicked-deep-chain regime); this round measures it.
+//
+// THE FOUR RE-ENTRY DESIGNS vs THE CURRENT CODE (each assessed against the
+// post-R147 solver; NONE holds):
+//   (a) soft-constraint augmented mass: FALSIFIED TWICE (B13; the pre-staging
+//       probe record on the distance row - k_aug = 1/(ks*dt^2 + kd*dt)
+//       converges GLACIALLY for soft springs and over-corrects stiff ones;
+//       the bias-carries-everything form ships instead). No augmented-mass
+//       variant exists in the current code.
+//   (b) one-sided rope/limit variants: the LIMIT face EXISTS (the B13 hinge
+//       limits) but its velocity kill is DIRECT (-r/k_tot through the anchor-
+//       preserving template, NO accumulator) and the position-lane limit
+//       correction never reads lam. No pn >= 0 clamp exists anywhere in the
+//       joint lane (the block solver pins CONTACT rows only - joint rows are
+//       bilateral by construction, R133). The design would need a NEW
+//       one-sided constraint type carrying an accumulated impulse; none
+//       exists.
+//   (c) true warm-start injection: a NEW feature (velocity injection from the
+//       carried impulse); the campaign's falsification culture forbids it
+//       without feature attachment (B5) and B14 refuted it even WITH features
+//       (the increment store starves injected carries; the residual floor is
+//       mode-independent). Not landed; not re-triable without a new mechanism.
+//   (d) applied impulse reads the accumulator: TRUE ONLY for the motor row
+//       (the +/-motor_force*dt clamp interacts with lam[5]) - and R17 excluded
+//       slot 5 STRUCTURALLY (the per-substep bounded-acceleration contract: a
+//       persisted motor accumulator saturates against the cap and stalls the
+//       drive). Every other row computes delta = lambda fresh.
+//
+// THE MEASUREMENT (twin probe, 13 scenes + a variable-dt leg; carry
+// implemented in the R17 increment-storage discipline - seed lam[0..4] from
+// the previous step's carry, sleeper-drop at store, motor slot 5 excluded;
+// twin B cold = the shipped per-substep semantics verbatim; every scene
+// verified single-substep by the sweep-budget computation - the tightest is
+// the motor scene at 0.239 vs the 0.25 budget; probe deleted before landing):
+//   deep8/12/14/16_kick (the R143 prize class - hanging box chains kicked at
+//     tick 30 after the R22 unit sleep): VELOCITY-LANE TOTALS IDENTICAL AT
+//     EVERY DEPTH (38262 both twins - the transient runs the full 80-iteration
+//     budget on 478 of 500 ticks, 95.6% capped: the binding constraint IS the
+//     deep-chain transient, and warm-start buys EXACTLY ZERO there). POSITION-
+//     LANE totals: arbitrary-sign wobble (deep14 -45 warm, deep16 +7 warm -
+//     the R17 rounding-noise class at ~0.2%, NOT a convergence mechanism).
+//   R17 continuity scenes (pendulum / hinge_swing / sphere_hinge /
+//     sphere_pendulum / motor_spin / spring_osc): velocity totals identical
+//     except sphere_hinge +2 and motor_spin +2 (the cancellation class - a
+//     seeded accumulator makes the lam round-trip lossy; the wobble runs in
+//     the PREMIUM direction, never the saving direction). Position totals
+//     identical. (spring_osc's 1407-milli peak stretch is PHYSICAL - the
+//     equilibrium extension m*g/k = 0.8 plus the release amplitude; the twins
+//     are identical at 1407/1407.)
+//   damped_chain (the R147 lane, lin_damp=1.0): totals identical (26433/
+//     15853 both twins); re-sleep 349/349 (the R27 figure reproduced exactly).
+//   hinge_ground (the mixed joint+contact class): identical (645/621); settle
+//     23/23. long_run (2000 ticks): velocity identical (158262 both);
+//     divergence bounded (max dpos 990 micro-units, dvel 674 - SATURATING,
+//     not compounding; onset tick 2).
+//   FIXED POINT: peak stretch identical at milli precision in EVERY scene
+//     (warm-start does not change the settled state - the purely-economic
+//     question's answer is "no effect either way"); re-sleep/settle ticks
+//     identical wherever the class re-sleeps in window.
+//   NON-VACUITY: the carry fired in 13/13 scenes (lam-lane divergence every
+//     scene - the seed path demonstrably live, the R17 lam_div signal).
+//   Variable-dt self-determinism: double-run bit-identical (the alternating
+//     1/60 + 1/50 schedule, 300 ticks).
+//   Aggregate: vel_delta = +4 over 357671 iterations (0.001%, both wobbles in
+//     the premium direction); jpos deltas arbitrary-sign (-83 net).
+//
+// VERDICT: the negative result CONFIRMS post-R143/R145/R147. Warm-start
+// remains structurally unreachable as an economic lever: the write-only
+// accumulator property is unchanged by the budget/factor/damping rounds (they
+// moved the budget curves and the dissipation lane, NOT the joint rows'
+// feedback structure), and none of the four re-entry designs holds in the
+// current code. The burden of proof was on warm-start being load-bearing NOW;
+// the measurement says it is not - at the prize depths, on the binding
+// constraint (95.6% capped ticks), with the carry demonstrably firing in
+// every scene. The R17 mechanism diagnosis stands verbatim.
+//
+// WHAT SHIPS (the safe subset):
+//   - This record + the gap-item narrowing: re-entry requires one of the four
+//     designs to ACTUALLY land (a one-sided constraint type with an
+//     accumulated impulse, an augmented-mass revival, or an injection scheme
+//     with a new safety record); none exists, so the item stays closed-by-
+//     falsification with this reassessment pointer.
+//   - The demo's warm_econ witness: the d14 kick chain's cold-start iteration
+//     economics pinned EXACTLY (vel_total=38262 jpos_total=22922
+//     capped=478) - the baseline any future warm-start landing must shift
+//     consciously (the pin fires on any deep-chain economics change).
+//   - The prop suite's R28 deep-chain firewall lane: the R17 cold-start
+//     contract extended to the deep purely-jointed class (block-solved rows,
+//     adaptive budget) - the regime a re-entry would target.
+//   - TEETH (recorded): removing the per-substep reset fires the R17 firewall
+//     pins AND the new R28 lane; resetting only slots 3..5 fires the cold-
+//     lifecycle pin. Restored green.
+//
+// GAP-LIST RE-RANK INPUT (post-R28): the joint warm-start re-entry ticket
+// CLOSES as falsification-twice (R17 + R28 reassessment; the economics
+// question measured at the prize depths and answered zero). Remaining items
+// reassessed: deep-corner drift saturation UNDER DAMPING (open - the R147
+// lane bounds the undamped class but the damped transient's corner drift is
+// uncharacterized), motor disable API (open), sphere-joint factor-raise
+// re-entry (open - the R145 gate keeps sphere joints at the damped factor;
+// the R144 box-face precedent suggests measuring it), joint-lane tridiagonal
+// direct solver (open - the propagation-rate limiter underneath the budget
+// curve), R141/R143/R145 depth-cap saturation (open - beyond the caps the
+// gradients persist, recorded not claimed), velocity-loop early-exit
+// economics (open - the 95.6% capped-tick figure above is its concrete
+// prize), Euler gyroscopic terms (open), CCD sweep re-estimation (open),
+// convex hulls (open), capsule pairings (open), legacy-lane cleanup (open),
+// R139 residual boundary (unchanged).
 // ============================================================================
 // ============================================================================
 // ============================================================================

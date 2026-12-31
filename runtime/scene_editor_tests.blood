@@ -9013,3 +9013,170 @@ test "scene-editor: se_ctx_clamp_x/y keep the menu box inside the bounds" {
     assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h - 1u64, cx, cy) == 3i64
     assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h, cx, cy) == -1i64
 }
+
+// ------------------------------------------------- Middle-button pan (part 28) ---
+// The preview-camera pan stack: the clamp bound, the pixel->world inversion's
+// signs/magnitudes, the camera builder's neutrality + pure-translation shape,
+// and the pick/hover twins' neutrality + liveness under pan. All additive -
+// every pre-part-28 test above stays untouched.
+
+test "scene-editor: se_pan_clamp bounds the accumulator symmetrically" {
+    // Interior values pass through; the cap bites EXACTLY at SE_PAN_MAX_PX
+    // (the teeth target: an identity "clamp" fails these pins); the boundary
+    // values themselves are identity (the clamp is closed).
+    assert se_pan_clamp(0i64) == 0i64
+    assert se_pan_clamp(100i64) == 100i64
+    assert se_pan_clamp(0i64 - 100i64) == 0i64 - 100i64
+    assert se_pan_clamp(SE_PAN_MAX_PX) == SE_PAN_MAX_PX
+    assert se_pan_clamp(0i64 - SE_PAN_MAX_PX) == 0i64 - SE_PAN_MAX_PX
+    assert se_pan_clamp(SE_PAN_MAX_PX + 1i64) == SE_PAN_MAX_PX
+    assert se_pan_clamp(0i64 - SE_PAN_MAX_PX - 1i64) == 0i64 - SE_PAN_MAX_PX
+    assert se_pan_clamp(100000i64) == SE_PAN_MAX_PX
+    assert se_pan_clamp(0i64 - 100000i64) == 0i64 - SE_PAN_MAX_PX
+}
+
+test "scene-editor: se_pan_world zero delta is the zero vector (exact)" {
+    // The neutral path does no work: every component is EXACTLY 0 (the
+    // renderer's (0,0) byte-neutrality rests on this + the builder's
+    // short-circuit below).
+    let cam = se_preview_cam()
+    let lay = se_layout_default()
+    let o = se_pan_world(cam, 0.0f32, 0.0f32, lay.prev_w - 8u64, lay.prev_h - 8u64)
+    assert o.x == 0.0f32 && o.y == 0.0f32 && o.z == 0.0f32
+    // Zero sub-buffer dims fail safe to the zero vector too.
+    let o2 = se_pan_world(cam, 40.0f32, 40.0f32, 0u64, 288u64)
+    assert o2.x == 0.0f32 && o2.y == 0.0f32 && o2.z == 0.0f32
+}
+
+test "scene-editor: se_pan_world signs follow content-follows-pointer" {
+    // The base camera's basis: s = (1,0,0) (right), u = (0,1,0) (up), the
+    // target-plane half-height hh = tan(0.5) * 6 ~ 3.2978 (aspect 1.0 ->
+    // hw = hh). Dragging RIGHT by fw/2 px moves the camera along -s by
+    // EXACTLY one half-width (the algebra cancels: (fw/2 * 2 * hw / fw) =
+    // hw); dragging DOWN by fh/2 px moves it along +u by one half-height.
+    // The signs pin the convention: content appears to follow the cursor.
+    let cam = se_preview_cam()
+    let hh = std.f32.tan(0.5f32) * 6.0f32
+    let r = se_pan_world(cam, 154.0f32, 0.0f32, 308u64, 288u64)
+    assert se_t_close(r.x, 0.0f32 - hh, 1.0e-4)
+    assert se_t_close(r.y, 0.0f32, 1.0e-6) && se_t_close(r.z, 0.0f32, 1.0e-6)
+    let dn = se_pan_world(cam, 0.0f32, 144.0f32, 308u64, 288u64)
+    assert se_t_close(dn.x, 0.0f32, 1.0e-6)
+    assert se_t_close(dn.y, hh, 1.0e-4) && se_t_close(dn.z, 0.0f32, 1.0e-6)
+    // A diagonal drag composes both axes (no cross-talk into z).
+    let dg = se_pan_world(cam, 154.0f32, 144.0f32, 308u64, 288u64)
+    assert se_t_close(dg.x, 0.0f32 - hh, 1.0e-4) && se_t_close(dg.y, hh, 1.0e-4)
+    assert se_t_close(dg.z, 0.0f32, 1.0e-6)
+}
+
+test "scene-editor: se_preview_cam_pan (0,0) is byte-neutral, pan is pure translation" {
+    let lay = se_layout_default()
+    let base = se_preview_cam()
+    // The neutral form: EVERY field identical (the short-circuit returns
+    // se_preview_cam itself - zero float arithmetic).
+    let z = se_preview_cam_pan(lay, 0i64, 0i64)
+    assert z.eye.x == base.eye.x && z.eye.y == base.eye.y && z.eye.z == base.eye.z
+    assert z.target.x == base.target.x && z.target.y == base.target.y && z.target.z == base.target.z
+    assert z.up.x == base.up.x && z.up.y == base.up.y && z.up.z == base.up.z
+    assert z.fovy == base.fovy && z.aspect == base.aspect && z.znear == base.znear && z.zfar == base.zfar
+    // A real pan: eye AND target translate by the SAME offset (pure
+    // translation - the view axis eye->target is preserved up to f32
+    // rounding) and the orientation fields ride verbatim.
+    let p = se_preview_cam_pan(lay, 40i64, 0i64)
+    let dx1 = p.eye.x - p.target.x
+    let dy1 = p.eye.y - p.target.y
+    let dz1 = p.eye.z - p.target.z
+    assert se_t_close(dx1, base.eye.x - base.target.x, 1.0e-5)
+    assert se_t_close(dy1, base.eye.y - base.target.y, 1.0e-5)
+    assert se_t_close(dz1, base.eye.z - base.target.z, 1.0e-5)
+    assert p.up.x == base.up.x && p.up.y == base.up.y && p.up.z == base.up.z
+    assert p.fovy == base.fovy && p.aspect == base.aspect && p.znear == base.znear && p.zfar == base.zfar
+    // The translation is nonzero and along -s (drag right -> camera left).
+    assert p.eye.x < base.eye.x
+    // Degenerate pane fails safe to the base camera.
+    let deg = se_layout_default()
+    deg.prev_w = 8u64
+    let dcam = se_preview_cam_pan(deg, 40i64, 40i64)
+    assert dcam.eye.x == base.eye.x && dcam.eye.z == base.eye.z
+    assert dcam.target.x == base.target.x && dcam.target.z == base.target.z
+}
+
+test "scene-editor: se_pick_node_pan (0,0) reproduces se_pick_node exactly" {
+    // The neutrality contract: the unpanned twin delegates through the
+    // (0,0) short-circuit, so every probe point agrees element-wise with
+    // the shipped picker (hit, miss, off-pane, border band).
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("Q".clone(), 0.0f32, 0.0f32, 0.0f32, 0i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    let xs = Vec.new<u64>()
+    let ys = Vec.new<u64>()
+    xs.push(798u64); ys.push(172u64)   // center: hits the quad
+    xs.push(648u64); ys.push(32u64)    // border band: refuses
+    xs.push(100u64); ys.push(100u64)   // off-pane (tree): refuses
+    xs.push(950u64); ys.push(310u64)   // inside pane, sky corner: misses
+    xs.push(644u64); ys.push(28u64)    // sub-buffer origin: misses (sky)
+    let i = 0u64
+    while i < xs.len() {
+        assert se_pick_node_pan(d, meshes, lay, xs[i], ys[i], 0i64, 0i64) == se_pick_node(d, meshes, lay, xs[i], ys[i])
+        i = i + 1u64
+    }
+    assert se_pick_node_pan(d, meshes, lay, 798u64, 172u64, 0i64, 0i64) == 0i64
+}
+
+test "scene-editor: se_pick_node_pan rides the pan (liveness + direction)" {
+    // The unit quad at the origin spans ~[754,842) in window x at the target
+    // plane (1 world ~ 43.7 px at depth 6). Panning (+100, 0) moves the
+    // camera along -s, so the quad's image shifts +100 px RIGHT: the old
+    // center pixel (798,172) now MISSES and the shifted pixel (898,172)
+    // HITS - the pick resolves against what the pane paints under pan (the
+    // ONE-source-of-truth invariant: paint and pick share se_preview_cam_
+    // pan). The y axis pans independently (down-drag shifts content down).
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("Q".clone(), 0.0f32, 0.0f32, 0.0f32, 0i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    // Baseline: the center hits unpanned.
+    assert se_pick_node(d, meshes, lay, 798u64, 172u64) == 0i64
+    // Pan (+100, 0): center misses, shifted pixel hits.
+    assert se_pick_node_pan(d, meshes, lay, 798u64, 172u64, 100i64, 0i64) == -1i64
+    assert se_pick_node_pan(d, meshes, lay, 898u64, 172u64, 100i64, 0i64) == 0i64
+    // Pan (0, +100): the quad shifts DOWN - the center-top pixel misses,
+    // the shifted-down pixel hits (y sign: down-drag -> content down).
+    assert se_pick_node_pan(d, meshes, lay, 798u64, 72u64, 0i64, 100i64) == -1i64
+    assert se_pick_node_pan(d, meshes, lay, 798u64, 272u64, 0i64, 100i64) == 0i64
+    // Off-pane refusal survives pan (the pane gate precedes the camera).
+    assert se_pick_node_pan(d, meshes, lay, 100u64, 100u64, 100i64, 100i64) == -1i64
+}
+
+test "scene-editor: se_hover_node_pan gates + composes the pan-aware pick" {
+    let rows = Vec.new<(str, f32, f32, f32, i64)>()
+    rows.push(("Q".clone(), 0.0f32, 0.0f32, 0.0f32, 0i64))
+    let d = se_t_pick_scene(rows)
+    let meshes = Vec.new<Mesh>()
+    meshes.push(se_t_quad_mesh())
+    let lay = se_layout_default()
+    // The hover-off gate fails closed REGARDLESS of pan (the invalid-mirror
+    // contract extends unchanged).
+    assert se_hover_node_pan(d, meshes, lay, false, 798u64, 172u64, 100i64, 100i64) == -1i64
+    // On-hover: the composition equals se_pick_node_pan element-wise (the
+    // hover/click agreement invariant under pan).
+    let xs = Vec.new<u64>()
+    let ys = Vec.new<u64>()
+    xs.push(798u64); ys.push(172u64)
+    xs.push(898u64); ys.push(172u64)
+    xs.push(648u64); ys.push(32u64)
+    xs.push(100u64); ys.push(100u64)
+    let i = 0u64
+    while i < xs.len() {
+        assert se_hover_node_pan(d, meshes, lay, true, xs[i], ys[i], 100i64, 0i64) == se_pick_node_pan(d, meshes, lay, xs[i], ys[i], 100i64, 0i64)
+        i = i + 1u64
+    }
+    // The unpanned composition reproduces se_hover_node exactly.
+    assert se_hover_node_pan(d, meshes, lay, true, 798u64, 172u64, 0i64, 0i64) == se_hover_node(d, meshes, lay, true, 798u64, 172u64)
+    assert se_hover_node_pan(d, meshes, lay, true, 798u64, 172u64, 0i64, 0i64) == 0i64
+}

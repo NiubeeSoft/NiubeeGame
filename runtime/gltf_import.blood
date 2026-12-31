@@ -50,8 +50,10 @@ namespace niubee.runtime
 //      parsed + validated; a material's baseColorTexture resolves through
 //      texture -> source image -> bufferView (or data-URI) bytes, which are
 //      decoded via png_decode (PNG), jpeg_decode (part 20: baseline JPEG),
-//      webp_decode (part 21: WebP LOSSLESS/VP8L) or vp8_decode (part 22:
-//      WebP LOSSY/VP8 - the 'VP8 ' chunk or a bare .vp8 bitstream) into
+//      webp_decode (part 21: WebP LOSSLESS/VP8L), vp8_decode (part 22:
+//      WebP LOSSY/VP8 - the 'VP8 ' chunk or a bare .vp8 bitstream) or
+//      vp8_alpha_decode (part 24: WebP LOSSY + ALPH lossless-alpha COMPOSITE -
+//      the two-chunk 'VP8 '+'ALPH' form, RGBA8 with REAL alpha) into
 //      GltfTex { w, h, RGBA8 pixels, raw
 //      sampler enums }. GltfMat.base_tex indexes GltfImport.texs (-1 none).
 //      NON-BASECOLOR SLOTS (part 8): metallicRoughnessTexture / normalTexture
@@ -121,9 +123,14 @@ namespace niubee.runtime
 //   22 landed VP8 LOSSY decode (the 'VP8 ' chunk / bare .vp8: boolean
 //   arithmetic decoder, keyframe intra modes, integer IDCT, loop filter,
 //   fancy-upsample YUV->RGB - BIT-EXACT vs libwebp/Pillow on a 50-asset
-//   battery; inter frames / ALPH / ANIM still REFUSE fail-closed - see the
-//   vp8_decode banner's blocker matrix; webp_decode itself stays the
-//   LOSSLESS-only decoder and the importer tries it first, then vp8_decode,
+//   battery). Part 24 landed the VP8 LOSSY + ALPH lossless-alpha COMPOSITE
+//   (vp8_alpha_decode): the two-chunk 'VP8 '+'ALPH' form decodes to RGBA8 with
+//   REAL alpha by pairing the R145 VP8L kernels (the ALPH plane is a VP8L
+//   variant whose alpha rides the GREEN channel, no dimension header) with the
+//   R147 lossy plane + the verbatim inverse spatial filter - BIT-EXACT vs
+//   Pillow. Inter frames / ANIM still REFUSE fail-closed - see the vp8_decode
+//   banner's blocker matrix; webp_decode stays the LOSSLESS-only decoder and
+//   the importer tries webp_decode, then vp8_decode, then vp8_alpha_decode,
 //   for image/webp payloads). Unknown mimeTypes still refuse
 //   (GLTF_E_TEXTURE) rather than silently dropping. No UV remap
 //   beyond passthrough. Sampler state is EXTRACTED + VALIDATED (raw glTF
@@ -7164,13 +7171,23 @@ fn wb_plane_dist(xsize: u64, plane_code: u64) -> u64 {
     0x7Eu64, 0x61u64, 0x6Fu64, 0x50u64, 0x71u64, 0x7Fu64, 0x60u64, 0x70u64,
     ]
     let dist_code = CPLANE[(plane_code - 1u64)]
-    let yoffset = dist_code >> 4u64
-    let xoffset = 8u64 - (dist_code & 0xFu64)
-    let dist = yoffset * xsize + xoffset
-    if dist < 1u64 {
+    // libwebp PlaneCodeToDistance computes xoffset/dist in SIGNED int: the
+    // neighborhood scheme uses NEGATIVE xoffsets (kCodeToPlane entry 0x19 ->
+    // xoffset = 8 - 9 = -1, dist = yoffset*xsize - 1). A u64 subtraction
+    // underflow-traps on exactly those entries - part 24's defect find (the HF
+    // alpha asset's LZ77 hit one, trapping mid-decode). The offset math runs in
+    // the i64 domain (the R144 sign-extension lesson); only the final clamped
+    // distance returns to u64. Behavior-identical to the old code for every
+    // low-nibble <= 8 entry (no underflow there), so the lossless path's pinned
+    // results are unchanged; the fix strictly converts a trap into the correct
+    // signed distance.
+    let yoffset = (dist_code >> 4u64).to_i64()
+    let xoffset = 8i64 - (dist_code & 0xFu64).to_i64()
+    let dist = yoffset * xsize.to_i64() + xoffset
+    if dist < 1i64 {
         return 1u64
     }
-    return dist
+    return dist.to_u64()
 }
 
 /// Decode ONE image stream's pixels into `data` (filled in place, ARGB u64,
@@ -7798,6 +7815,86 @@ fn wb_inverse_ci(tr: WbTransform, data: Vec<u64>, height: u64, w_before: u64) ->
     return out
 }
 
+/// Shared VP8L pixel-stream core (part 24 - Arc A deepening): everything
+/// AFTER a VP8L stream's dimension header - the transform / color-cache /
+/// Huffman-codes header stream, the LZ77 pixel decode at the working width,
+/// and the reverse-order inverse-transform pass. Returns the decoded ARGB
+/// pixels (length w*h, the R145 ARGB packing A<<24|R<<16|G<<8|B) or .None on
+/// refusal (err set). `st` is the bit-reader positioned at the FIRST stream
+/// bit (the transform-presence bit). TWO callers share these kernels verbatim:
+///   - webp_decode_inner (the lossless path): the caller has already consumed
+///     the 5-byte signature/width/height/alpha/version header, so `st` sits at
+///     the transform loop and w/h ride from that header.
+///   - vp8_alpha_decode_inner (the ALPH alpha plane, part 24): the ALPH chunk's
+///     payload IS a VP8L bitstream but WITHOUT the dimension header - libwebp's
+///     VP8LDecodeAlphaHeader calls DecodeImageStream directly with the width/
+///     height supplied externally (the lossy 'VP8 ' frame's dimensions), so the
+///     caller passes a fresh bit-reader at the payload start and w/h from the
+///     VP8 frame. This is why the ALPH payload's first byte is NOT the 0x2F
+///     signature (measured: the ALPH body is a 1-byte method/filter header then
+///     the raw stream). Behavior-preserving for the lossless path: the code
+///     below is webp_decode_inner's former inline body, moved verbatim.
+fn wb_decode_vp8l_core(b: [u8], w: u64, h: u64, mut st: WbSt, mut err: u64) -> Option<Vec<u64>> {
+    // ---- header stream (transforms + cache + codes) ----
+    let stream = wb_read_header(b, w, h, mut st, mut err)
+    if gt_fail(err) {
+        return .None
+    }
+    if stream.is_none() {
+        return .None
+    }
+    if stream is .Some(sv) {
+        // ---- main pixel decode at the working width ----
+        let main = Vec.filled<u64>(sv.work_w * h, 0u64)
+        wb_decode_pixels(b, mut main, sv.work_w, h, sv.himage, sv.hxsize, sv.hprec, sv.cbits, sv.groups, mut st, mut err)
+        if gt_fail(err) {
+            return .None
+        }
+        // ---- inverse transforms, REVERSE read order ----
+        let cur = main
+        let ntr = sv.trs.len()
+        let idx = ntr
+        while idx > 0u64 {
+            idx = idx - 1u64
+            let tr = sv.trs[idx]
+            let w_before = if idx == 0u64 { w } else { sv.widths[idx - 1u64] }
+            if tr.ttype == 0u64 {
+                let r = wb_inverse_predictor(tr, cur, h, mut err)
+                if gt_fail(err) {
+                    return .None
+                }
+                if r.is_some() == false {
+                    return .None
+                }
+                if r is .Some(rv) {
+                    cur = rv
+                }
+            } else if tr.ttype == 1u64 {
+                let r = wb_inverse_color(tr, cur, h, mut err)
+                if gt_fail(err) {
+                    return .None
+                }
+                if r.is_none() {
+                    return .None
+                }
+                if r is .Some(rv) {
+                    cur = rv
+                }
+            } else if tr.ttype == 3u64 {
+                cur = wb_inverse_ci(tr, cur, h, w_before)
+            } else {
+                cur = wb_inverse_sg(cur)
+            }
+        }
+        if cur.len() != w * h {
+            err = WEBP_E_FORMAT
+            return .None
+        }
+        return .Some(cur)
+    }
+    return .None
+}
+
 /// Internal decode: .None signals refusal (err set). Builds the full
 /// WebpImage on success. Mirrors jpeg_decode_inner's shape (RIFF walk ->
 /// header -> transform/cache/code capture -> pixel decode -> inverse
@@ -7895,61 +7992,17 @@ fn webp_decode_inner(bytes: [u8], mut err: u64) -> Option<WebpImage> {
         err = WEBP_E_SIZE
         return .None
     }
-    // ---- header stream (transforms + cache + codes) ----
-    let stream = wb_read_header(vp8l, w, h, mut st, mut err)
+    // ---- VP8L pixel-stream core (part 24 factor-out: the transform/cache/
+    // codes header + LZ77 + inverse transforms now live in wb_decode_vp8l_core,
+    // shared with the ALPH alpha plane; this path's behavior is unchanged) ----
+    let core = wb_decode_vp8l_core(vp8l, w, h, mut st, mut err)
     if gt_fail(err) {
         return .None
     }
-    if stream.is_none() {
+    if core.is_none() {
         return .None
     }
-    if stream is .Some(sv) {
-        // ---- main pixel decode at the working width ----
-        let main = Vec.filled<u64>(sv.work_w * h, 0u64)
-        wb_decode_pixels(vp8l, mut main, sv.work_w, h, sv.himage, sv.hxsize, sv.hprec, sv.cbits, sv.groups, mut st, mut err)
-        if gt_fail(err) {
-            return .None
-        }
-        // ---- inverse transforms, REVERSE read order ----
-        let cur = main
-        let ntr = sv.trs.len()
-        let idx = ntr
-        while idx > 0u64 {
-            idx = idx - 1u64
-            let tr = sv.trs[idx]
-            let w_before = if idx == 0u64 { w } else { sv.widths[idx - 1u64] }
-            if tr.ttype == 0u64 {
-                let r = wb_inverse_predictor(tr, cur, h, mut err)
-                if gt_fail(err) {
-                    return .None
-                }
-                if r.is_some() == false {
-                    return .None
-                }
-                if r is .Some(rv) {
-                    cur = rv
-                }
-            } else if tr.ttype == 1u64 {
-                let r = wb_inverse_color(tr, cur, h, mut err)
-                if gt_fail(err) {
-                    return .None
-                }
-                if r.is_none() {
-                    return .None
-                }
-                if r is .Some(rv) {
-                    cur = rv
-                }
-            } else if tr.ttype == 3u64 {
-                cur = wb_inverse_ci(tr, cur, h, w_before)
-            } else {
-                cur = wb_inverse_sg(cur)
-            }
-        }
-        if cur.len() != w * h {
-            err = WEBP_E_FORMAT
-            return .None
-        }
+    if core is .Some(cur) {
         // ---- ARGB -> RGBA8 (row-major, top row first) ----
         let rgba = Vec.filled<u8>(w * h * 4u64, 0u8)
         let i = 0u64
@@ -8614,9 +8667,12 @@ const VP8_CLIP1: [u64; 767] = [ // unsigned clip [0,255] at index 255+d
 //     and glTF textures are single-image, so motion-compensated VP8 never
 //     occurs in the import lane; a crafted inter-frame payload refuses
 //     VP8_E_FORMAT (libwebp's own fast path refuses it too - VP8GetInfo).
-//   - ALPH chunk (lossy alpha plane): refuses WEBP_E_FORMAT at the webp
-//     container walk (unchanged from part 21); vp8_decode itself never sees
-//     alpha data.
+//   - ALPH chunk (lossy alpha plane): vp8_decode itself stays the SINGLE-plane
+//     opaque decoder and still refuses a container carrying ALPH (VP8_E_FORMAT
+//     at its RIFF walk) - the two-chunk 'VP8 '+'ALPH' composite is part 24's
+//     vp8_alpha_decode (see the "VP8 LOSSY + ALPH ... COMPOSITE decode"
+//     section below), which the importer tries after this lane. Splitting the
+//     roles keeps this decoder's pinned opaque contract byte-identical.
 //   - Animated WebP (ANIM/ANMF): refuses WEBP_E_FORMAT (unchanged).
 //   - Dithering: libwebp's default decode path has dithering OFF (options
 //     NULL -> strength 0); this decoder matches that default exactly.
@@ -11009,6 +11065,8 @@ fn vp8_decode_inner(d: [u8], mut err: u64) -> Option<Vp8Image> {
             // ALPH (lossy alpha plane) / ANIM+ANMF (animation) refuse: this
             // decoder produces the opaque lossy plane only - silently
             // dropping alpha (or a frame sequence) would be wrong pixels.
+            // (The 'VP8 '+'ALPH' composite is part 24's vp8_alpha_decode, which
+            // the importer tries AFTER this lane; see its section banner.)
             let is_alph = d[pos] == 0x41u8 && d[pos + 1u64] == 0x4Cu8 &&
                 d[pos + 2u64] == 0x50u8 && d[pos + 3u64] == 0x48u8
             let is_anim = d[pos] == 0x41u8 && d[pos + 1u64] == 0x4Eu8 &&
@@ -11138,6 +11196,376 @@ pub fn vp8_decode_option(bytes: [u8]) -> Option<Vp8Image> {
     return .None
 }
 
+// ---------------------------------------------------------------------------
+// VP8 LOSSY + ALPH lossless-alpha COMPOSITE decode (part 24 - Arc A deepening)
+// ---------------------------------------------------------------------------
+// Closes the import arc's largest remaining format gap: a WebP carrying BOTH a
+// 'VP8 ' lossy color chunk AND an 'ALPH' lossless alpha plane. R147 refused
+// this shape fail-closed (vp8_decode's RIFF walk rejects ALPH with VP8_E_FORMAT;
+// its documented deferral: "decoding the opaque plane while silently dropping
+// alpha would be wrong pixels"). This section lands the alpha half and pairs it
+// with the lossy plane to produce RGBA8 with REAL alpha.
+//
+// ---------------------------------------------------------------------------
+// ALPH-STRUCTURE INVESTIGATION VERDICT (measured against libwebp 1.6.0 source
+// + embedded reference assets; the design's foundation)
+// ---------------------------------------------------------------------------
+// 1. THE ALPH CHUNK IS A VP8L VARIANT - but NOT a plain VP8L file body. The
+//    ALPH payload is: [1-byte header][VP8L pixel-stream]. The 1-byte header
+//    (libwebp src/enc/alpha_enc.c EncodeAlphaInternal: `header = method |
+//    (filter << 2); if (reduce_levels) header |= ALPHA_PREPROCESSED_LEVELS << 4`)
+//    carries: bits 0-1 = method (0 = ALPHA_NO_COMPRESSION raw bytes, 1 =
+//    ALPHA_LOSSLESS_COMPRESSION), bits 2-3 = filter (0 none / 1 horizontal /
+//    2 vertical / 3 gradient), bit 4 = ALPHA_PREPROCESSED_LEVELS (the encoder's
+//    quantization flag - INFORMATIONAL, the decoder acts on nothing), bits 5-7
+//    unused. MEASURED: a Pillow/cwebp lossy+alpha asset's ALPH body starts
+//    0x01 (method=1, filter=0), confirming the layout.
+// 2. THE PIXEL STREAM HAS NO VP8L DIMENSION HEADER. libwebp's
+//    VP8LDecodeAlphaHeader (src/dec/vp8l_dec.c) calls DecodeImageStream DIRECTLY
+//    with the width/height supplied EXTERNALLY - it never runs ReadImageInfo, so
+//    there is NO 0x2F signature, NO width/height/alpha/version fields. The
+//    dimensions ride in from the lossy 'VP8 ' frame. That is why the byte after
+//    the 1-byte header is NOT 0x2F (measured: 0xb9 on the reference asset). The
+//    stream therefore begins exactly at the transform-presence bit - the SAME
+//    entry point R145's wb_read_header expects.
+// 3. THE ALPHA VALUE RIDES IN THE GREEN CHANNEL. The encoder copies alpha ->
+//    green (WebPDispatchAlphaToGreen) and encodes the ARGB losslessly; the
+//    decoder extracts green (WebPExtractGreen: `alpha[i] = argb[i] >> 8`) and
+//    applies the inverse spatial filter (AlphaApplyFilter). The red/blue/alpha
+//    channels of the alpha-plane ARGB are encoder-internal and DISCARDED.
+// 4. REUSE VERDICT (the decisive finding): the ALPH pixel stream is decoded by
+//    the IDENTICAL VP8L machinery R145 landed - transform loop, color cache,
+//    meta-Huffman codes, LZ77, all four inverse transforms. R145's kernels are
+//    bit-exact vs Pillow for full VP8L images, so reusing them verbatim for the
+//    alpha plane (then extracting green) is bit-exact by construction. The ONLY
+//    new code is: the 1-byte ALPH header parse, the green extraction, the
+//    inverse spatial filter (libwebp src/dsp/filters.c, transcribed verbatim),
+//    and the RGBA composite. vp8_decode_inner's RIFF walk is mirrored for the
+//    two-chunk capture; the color plane reuses vp8_decode unchanged.
+//
+// SCOPE (landed): the FULL ALPH decode + composite - both methods (0 raw /
+// 1 lossless), all four spatial filters (none/horizontal/vertical/gradient),
+// the pre_processing flag tolerated (ignored, as libwebp does), every VP8L
+// transform the alpha stream may carry (predictor / cross-color / color cache /
+// color indexing / subtract-green / meta-Huffman / LZ77 - all via the reused
+// R145 kernels). DEFERRED (blocker matrix - every one REFUSES fail-closed, none
+// decodes silently wrong):
+//   - Animated WebP (ANIM/ANMF): refuses VP8_E_FORMAT (unchanged from R147;
+//     glTF textures are single-image).
+//   - A bare (non-RIFF) ALPH: meaningless outside a container; the RIFF magic
+//     check refuses (VP8_E_SIG).
+//   - 'ALPH' without 'VP8 ': VP8_E_FORMAT (no color plane to composite; the
+//     importer's opaque-VP8 lane is vp8_decode, untouched).
+//   - Duplicate 'VP8 '/'ALPH' chunks: VP8_E_FORMAT (the R147 duplicate-chunk
+//     discipline).
+//   - Undefined ALPH method values (> 1): VP8_E_FORMAT (only 0/1 are defined).
+// BIT-EXACTNESS VERDICT: the lossy color plane is R147's bit-exact VP8 decode;
+// the alpha plane is R145's bit-exact VP8L decode + green extraction + the
+// verbatim-transcribed integer inverse filter. Every stage is integer-only (no
+// float, no structural divergence), so the oracle tests pin BIT-EXACT agreement
+// (gtt_rgba_eq, tol 0) against Pillow ground truth - the same standard R145/R147
+// set. DETERMINISM: pure function of the input bytes; double-decode is
+// element-wise identical (pinned).
+//
+// FAILURE MODEL (mirrors vp8_decode's shape: ok=false + code + EMPTY rgba; the
+// color plane's VP8_E_* codes propagate unchanged, the alpha plane's VP8L
+// failures are mapped into the SAME family - WEBP_E_TRUNC -> VP8_E_TRUNC, every
+// other alpha failure -> VP8_E_FORMAT, which also avoids the WEBP_E_HUFF(4) /
+// VP8_E_SIZE(4) numeric collision):
+//   1  VP8_E_SIG       short container (< 12B), RIFF/WEBP magic wrong, empty
+//                      ALPH chunk
+//   2  VP8_E_TRUNC     a chunk body overruns the input, a raw-method alpha
+//                      payload shorter than w*h, or the alpha VP8L bit fetch
+//                      running past the payload end
+//   3  VP8_E_FORMAT    no 'VP8 ' chunk, no 'ALPH' chunk, duplicate 'VP8 '/'ALPH',
+//                      ANIM/ANMF present, undefined ALPH method, or any alpha
+//                      VP8L structural/entropy violation
+//   4  VP8_E_SIZE      w*h beyond VP8_MAX_PIXELS (enforced by the reused
+//                      vp8_decode color-plane header parse, before allocation)
+// The IMPORTER treats every vp8_alpha_decode failure as a graceful
+// GLTF_R_TEXTURE_SKIPPED fallback (the png/jpeg/webp/vp8 payload precedent -
+// refusals stay reserved for reference-chain/mime problems).
+// ---------------------------------------------------------------------------
+
+/// libwebp GradientPredictor_C (src/dsp/filters.c): clip8(a + b - c). The
+/// subtraction runs in the i64 domain (the R144 u64-underflow lesson); the clip
+/// gate `(g & ~0xff) == 0` is equivalent to g in [0,255] for the int domain.
+fn wb_grad_pred(a: u64, b: u64, c: u64) -> u64 {
+    let g = a.to_i64() + b.to_i64() - c.to_i64()
+    if g >= 0i64 && g <= 255i64 {
+        return g.to_u64()
+    }
+    return if g < 0i64 { 0u64 } else { 255u64 }
+}
+
+/// The ALPH inverse spatial filter (libwebp AlphaApplyFilter + the
+/// NoneUnfilter/HorizontalUnfilter/VerticalUnfilter/GradientUnfilter_C kernels,
+/// src/dsp/filters.c, transcribed verbatim). `data` holds the FILTERED alpha
+/// plane (w*h bytes); returns the RECONSTRUCTED plane. Row-ascending with the
+/// previous RECONSTRUCTED row as the vertical/gradient predictor (prev_line
+/// chaining); row 0 of vertical/gradient falls back to the horizontal
+/// unfilter seeded with 0 (libwebp's prev == NULL path). All arithmetic wraps
+/// mod 256 (the uint8 cast in the C). `filter` is validated by the caller
+/// (0..3); 0 is the identity. Pure integer - deterministic.
+fn wb_alpha_unfilter(data: Vec<u8>, w: u64, h: u64, filter: u64) -> Vec<u8> {
+    let out = Vec.filled<u8>(data.len(), 0u8)
+    if filter == 0u64 {
+        let i = 0u64
+        while i < data.len() {
+            out[i] = data[i]
+            i = i + 1u64
+        }
+        return out
+    }
+    let y = 0u64
+    while y < h {
+        let rb = y * w
+        if y == 0u64 && (filter == 2u64 || filter == 3u64) {
+            // vertical/gradient top row: horizontal unfilter seeded with 0
+            let pred = 0u64
+            let x = 0u64
+            while x < w {
+                let v = (pred + data[(rb + x)].to_u64()) & 0xFFu64
+                out[(rb + x)] = v.to_u8()
+                pred = v
+                x = x + 1u64
+            }
+        } else if filter == 1u64 {
+            // HORIZONTAL: prefix sum seeded with prev[0] (row y-1 col 0), 0 on row 0
+            let pred = if y == 0u64 { 0u64 } else { out[(rb - w)].to_u64() }
+            let x = 0u64
+            while x < w {
+                let v = (pred + data[(rb + x)].to_u64()) & 0xFFu64
+                out[(rb + x)] = v.to_u8()
+                pred = v
+                x = x + 1u64
+            }
+        } else if filter == 2u64 {
+            // VERTICAL (y > 0): out[x] = prev[x] + data[x]
+            let x = 0u64
+            while x < w {
+                let up = out[(rb - w + x)].to_u64()
+                out[(rb + x)] = ((up + data[(rb + x)].to_u64()) & 0xFFu64).to_u8()
+                x = x + 1u64
+            }
+        } else {
+            // GRADIENT (y > 0): the libwebp recurrence (left/top/top_left track
+            // the RECONSTRUCTED neighbors; top is read before the write because
+            // the C allows prev to alias out - here prev row != cur row anyway)
+            let top = out[(rb - w)].to_u64()
+            let top_left = top
+            let left = top
+            let x = 0u64
+            while x < w {
+                top = out[(rb - w + x)].to_u64()
+                let pred = wb_grad_pred(left, top, top_left)
+                left = (data[(rb + x)].to_u64() + pred) & 0xFFu64
+                top_left = top
+                out[(rb + x)] = left.to_u8()
+                x = x + 1u64
+            }
+        }
+        y = y + 1u64
+    }
+    return out
+}
+
+/// Internal composite decode: .None signals refusal (err set). Mirrors
+/// vp8_decode_inner's shape (RIFF walk -> plane decode -> merge) extended to
+/// the two-chunk VP8 + ALPH case. See the section banner for the structure
+/// verdict, scope, and failure model.
+fn vp8_alpha_decode_inner(bytes: [u8], mut err: u64) -> Option<Vp8Image> {
+    // ---- RIFF/WEBP container walk: capture the 'VP8 ' and 'ALPH' chunks ----
+    let n = bytes.len()
+    if n < 12u64 {
+        err = VP8_E_SIG
+        return .None
+    }
+    if bytes[0] != 0x52u8 || bytes[1] != 0x49u8 || bytes[2] != 0x46u8 || bytes[3] != 0x46u8 {
+        err = VP8_E_SIG
+        return .None
+    }
+    if bytes[8] != 0x57u8 || bytes[9] != 0x45u8 || bytes[10] != 0x42u8 || bytes[11] != 0x50u8 {
+        err = VP8_E_SIG
+        return .None
+    }
+    let vp8_body = Vec.new<u8>()
+    let alph_body = Vec.new<u8>()
+    let have_vp8 = false
+    let have_alph = false
+    let pos = 12u64
+    while pos + 8u64 <= n {
+        let sz = bytes[pos + 4u64].to_u64() | (bytes[pos + 5u64].to_u64() << 8u64) |
+            (bytes[pos + 6u64].to_u64() << 16u64) | (bytes[pos + 7u64].to_u64() << 24u64)
+        let body_at = pos + 8u64
+        if body_at + sz > n {
+            err = VP8_E_TRUNC
+            return .None
+        }
+        let is_vp8 = bytes[pos] == 0x56u8 && bytes[pos + 1u64] == 0x50u8 &&
+            bytes[pos + 2u64] == 0x38u8 && bytes[pos + 3u64] == 0x20u8
+        let is_alph = bytes[pos] == 0x41u8 && bytes[pos + 1u64] == 0x4Cu8 &&
+            bytes[pos + 2u64] == 0x50u8 && bytes[pos + 3u64] == 0x48u8
+        let is_anim = bytes[pos] == 0x41u8 && bytes[pos + 1u64] == 0x4Eu8 &&
+            bytes[pos + 2u64] == 0x49u8 && bytes[pos + 3u64] == 0x4Du8
+        let is_anmf = bytes[pos] == 0x41u8 && bytes[pos + 1u64] == 0x4Eu8 &&
+            bytes[pos + 2u64] == 0x4Du8 && bytes[pos + 3u64] == 0x46u8
+        if is_anim || is_anmf {
+            // animated WebP: deferred (the R147 matrix; glTF is single-image)
+            err = VP8_E_FORMAT
+            return .None
+        }
+        if is_vp8 {
+            if have_vp8 {
+                err = VP8_E_FORMAT
+                return .None
+            }
+            have_vp8 = true
+            let j = 0u64
+            while j < sz {
+                vp8_body.push(bytes[(body_at + j)])
+                j = j + 1u64
+            }
+        } else if is_alph {
+            if have_alph {
+                err = VP8_E_FORMAT
+                return .None
+            }
+            have_alph = true
+            let j = 0u64
+            while j < sz {
+                alph_body.push(bytes[(body_at + j)])
+                j = j + 1u64
+            }
+        }
+        // Unknown chunks (VP8X/ICCP/XMP/...): skipped per forward-compat.
+        pos = body_at + sz + (sz & 1u64)
+    }
+    if !have_vp8 {
+        err = VP8_E_FORMAT
+        return .None
+    }
+    if !have_alph {
+        // This decoder IS the VP8+ALPH composite; the opaque-VP8 lane stays
+        // vp8_decode's (untouched), so a missing ALPH refuses here.
+        err = VP8_E_FORMAT
+        return .None
+    }
+    // ---- color plane: the 'VP8 ' chunk body decodes via vp8_decode (bare form) ----
+    let color = vp8_decode(vp8_body.view_of())
+    if !color.ok {
+        // propagate the VP8-plane refusal (already a VP8_E_* code)
+        err = color.err
+        return .None
+    }
+    let w = color.w
+    let h = color.h
+    // ---- ALPH chunk: 1-byte header + payload ----
+    if alph_body.len() < 1u64 {
+        err = VP8_E_SIG
+        return .None
+    }
+    let aheader = alph_body[0].to_u64()
+    let method = aheader & 0x3u64
+    let filter = (aheader >> 2u64) & 0x3u64
+    // bit 4 (ALPHA_PREPROCESSED_LEVELS) is the encoder's quantization flag -
+    // informational; libwebp's decoder acts on nothing, so neither does this.
+    if method > 1u64 {
+        // only method 0 (raw) / 1 (lossless) are defined
+        err = VP8_E_FORMAT
+        return .None
+    }
+    let payload = Vec.new<u8>()
+    let pi = 1u64
+    while pi < alph_body.len() {
+        payload.push(alph_body[pi])
+        pi = pi + 1u64
+    }
+    let alpha = Vec.new<u8>()
+    if method == 1u64 {
+        // lossless alpha: a VP8L bitstream WITHOUT the dimension header (the
+        // width/height ride from the VP8 frame). Reuse the R145 kernels via
+        // wb_decode_vp8l_core with a fresh bit-reader at the payload start.
+        let st0 = wb_st_new()
+        let core = wb_decode_vp8l_core(payload.view_of(), w, h, mut st0, mut err)
+        if gt_fail(err) {
+            // map the alpha plane's WEBP_E_* failure into the VP8_E_* family
+            // (TRUNC stays TRUNC; everything else - incl. the HUFF/SIZE numeric
+            // collision risk - collapses to FORMAT)
+            if err == WEBP_E_TRUNC {
+                err = VP8_E_TRUNC
+            } else {
+                err = VP8_E_FORMAT
+            }
+            return .None
+        }
+        if core.is_none() {
+            return .None
+        }
+        if core is .Some(argb) {
+            // extract the GREEN channel (libwebp WebPExtractGreen: argb >> 8)
+            let i = 0u64
+            while i < w * h {
+                alpha.push(((argb[i] >> 8u64) & 0xFFu64).to_u8())
+                i = i + 1u64
+            }
+        }
+    } else {
+        // method == 0: raw uncompressed alpha (w*h bytes)
+        if payload.len() < w * h {
+            err = VP8_E_TRUNC
+            return .None
+        }
+        let i = 0u64
+        while i < w * h {
+            alpha.push(payload[i])
+            i = i + 1u64
+        }
+    }
+    // ---- inverse spatial filter (libwebp AlphaApplyFilter) ----
+    alpha = wb_alpha_unfilter(alpha, w, h, filter)
+    // ---- composite: lossy RGB (opaque plane) + ALPH alpha ----
+    let rgba = Vec.new<u8>()
+    let i = 0u64
+    while i < w * h {
+        let o = i * 4u64
+        rgba.push(color.rgba[o])
+        rgba.push(color.rgba[(o + 1u64)])
+        rgba.push(color.rgba[(o + 2u64)])
+        rgba.push(alpha[i])
+        i = i + 1u64
+    }
+    return .Some(Vp8Image { ok: true, err: VP8_OK, w: w, h: h, rgba: rgba })
+}
+
+/// Decode a WebP LOSSY + ALPH lossless-alpha container into canonical RGBA8 with
+/// REAL alpha (the lossy 'VP8 ' plane's RGB composited with the 'ALPH' plane's
+/// alpha). Accepts ONLY the RIFF/WEBP two-chunk form (a bare ALPH is meaningless;
+/// opaque VP8 stays vp8_decode's lane). Fail-closed: ok=false + err code + empty
+/// rgba on any refusal (see the section banner's failure model). Determinism:
+/// pure integer pipeline - same input -> element-wise identical output (pinned
+/// by the oracle tests).
+pub fn vp8_alpha_decode(bytes: [u8]) -> Vp8Image {
+    let err = VP8_OK
+    let d = vp8_alpha_decode_inner(bytes, mut err)
+    if d.is_none() {
+        return Vp8Image { ok: false, err: err, w: 0u64, h: 0u64, rgba: Vec.new<u8>() }
+    }
+    if d is .Some(img) {
+        return img
+    }
+    return Vp8Image { ok: false, err: err, w: 0u64, h: 0u64, rgba: Vec.new<u8>() }
+}
+
+/// Option-shaped convenience view: None on any refusal.
+pub fn vp8_alpha_decode_option(bytes: [u8]) -> Option<Vp8Image> {
+    let img = vp8_alpha_decode(bytes)
+    if img.ok {
+        return .Some(img)
+    }
+    return .None
+}
+
 /// Resolve ONE source image into a decoded GltfTex record (part 8 extraction
 /// of the baseColorTexture chain's decode body - the baseColor lane and all
 /// four slot lanes share it byte-for-byte). Pixels come from png_decode over
@@ -11234,10 +11662,12 @@ fn gt_resolve_image(parsed: GtParsed, tr: GtTexRef, si: u64, mat_i: u64, mut img
     let drgba = Vec.new<u8>()
     let dok = false
     if fmt_webp {
-        // Part 21/22: lossless first (webp_decode - the WRJ7 contract stays
-        // byte-identical), then VP8 LOSSY (vp8_decode - the 'VP8 ' chunk or
-        // a bare bitstream). Both yield canonical RGBA8, so everything
-        // downstream is unchanged.
+        // Part 21/22/24: lossless first (webp_decode - the WRJ7 contract stays
+        // byte-identical), then VP8 LOSSY opaque (vp8_decode - the 'VP8 ' chunk
+        // or a bare bitstream), then the VP8 LOSSY + ALPH lossless-alpha
+        // COMPOSITE (vp8_alpha_decode - part 24; the two-chunk 'VP8 '+'ALPH'
+        // form whose alpha R147 refused). All three yield canonical RGBA8 (the
+        // composite with REAL alpha), so everything downstream is unchanged.
         let d = webp_decode(img_bytes.view_of())
         if d.ok {
             dok = true
@@ -11258,6 +11688,21 @@ fn gt_resolve_image(parsed: GtParsed, tr: GtTexRef, si: u64, mat_i: u64, mut img
                 while j2 < d2.rgba.len() {
                     drgba.push(d2.rgba[j2])
                     j2 = j2 + 1u64
+                }
+            } else {
+                // Part 24: the VP8+ALPH composite lane (tried last; an opaque
+                // VP8 never reaches it because vp8_decode above already took
+                // that shape). Real alpha rides the same GltfTex record.
+                let d3 = vp8_alpha_decode(img_bytes.view_of())
+                if d3.ok {
+                    dok = true
+                    dw = d3.w
+                    dh = d3.h
+                    let j3 = 0u64
+                    while j3 < d3.rgba.len() {
+                        drgba.push(d3.rgba[j3])
+                        j3 = j3 + 1u64
+                    }
                 }
             }
         }

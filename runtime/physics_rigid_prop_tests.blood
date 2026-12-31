@@ -3971,6 +3971,109 @@ test "rigid prop: joint accumulator firewall holds over seeded chains - mid-tran
     assert rpt_firewall_run(96006u64)
 }
 
+// ------------------------------------------------- R28 deep-chain firewall ---
+
+/// R28 DEEP-CHAIN COLD-START FIREWALL (the re-entry assessment's seeded
+/// extension of the R17 contract): the R17 firewall lane pins the cold-start
+/// contract on shallow GROUNDED chains; this lane extends it to the DEEP
+/// PURELY-JOINTED class the R143/R145 budget rounds created - the regime a
+/// warm-start re-entry would target (block-solved rows, the adaptive joint
+/// budget, no contacts). The carry falsification rests on the per-substep
+/// reset: external writes to lam cannot leak into the next solve. A seeded
+/// kick re-activates the chain at tick 5 and a garbage injection into EVERY
+/// joint's accumulator lanes lands at tick 6 - MID-TRANSIENT, the rows
+/// actively loaded - and the twins must stay bit-identical EVERY step (the
+/// equality compares the full lam lane too). Non-vacuity: the rows genuinely
+/// carried impulse before the injection AND the kick genuinely re-activated
+/// the island. TEETH: removing the per-substep reset leaks ulp(1e6)-class
+/// perturbations into the injection step's visits and diverges within one
+/// step (the R17 lanes pin the same contract on their classes).
+fn rpt_deep_chain_build(n: u64) -> RigidWorld {
+    let w = rigid_world_new()
+    let i = 0u64
+    while i < n {
+        assert rigid_add_box(mut w, i, v3(0.0f32, n.to_f32() - i.to_f32(), 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_distance_joint_center_world(mut w, 0u64, v3(0.0f32, n.to_f32() + 1.0f32, 0.0f32), 1.0f32)
+    let j = 0u64
+    while j + 1u64 < n {
+        assert rigid_add_distance_joint_center(mut w, j, j + 1u64, 1.0f32)
+        j = j + 1u64
+    }
+    return w
+}
+
+fn rpt_deep_firewall_run(n: u64, seed: u64) -> bool {
+    let wa = rpt_deep_chain_build(n)
+    let wb = rpt_deep_chain_build(n)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let nj = wa.joints.len()
+    let r = rng_new(seed)
+    let (kick_mag, _r2) = rpt_range(r, 3.0f32, 5.0f32)
+    let max_err = 0.0f32
+    let max_lam = 0.0f32
+    let max_speed = 0.0f32
+    let t = 0u64
+    while t < 250u64 {
+        if t == 5u64 {
+            // The seeded kick on the tip (wake + transient re-entry).
+            assert rigid_apply_impulse(mut wa, n - 1u64, v3(kick_mag, 0.0f32, 0.0f32))
+            assert rigid_apply_impulse(mut wb, n - 1u64, v3(kick_mag, 0.0f32, 0.0f32))
+        }
+        if t == 6u64 {
+            // The injection: garbage into EVERY joint's accumulator lanes
+            // between steps - mid-transient, the rows actively loaded. The
+            // next step's reset must wipe them before any solver read.
+            let ji = 0u64
+            while ji < nj {
+                wa.joints[ji].lam = [1000000.0f32; 6]
+                ji = ji + 1u64
+            }
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step (the equality
+        // compares the full lam lane too - the injection is firewalled).
+        assert rigid_states_equal(wa, wb)
+        let ji = 0u64
+        while ji < nj {
+            let e = rpt_joint_err(wa, ji)
+            if e > max_err { max_err = e }
+            let li = 0u64
+            while li < 6u64 {
+                let al = std.f32.abs(wa.joints[ji].lam[li])
+                if al > max_lam { max_lam = al }
+                li = li + 1u64
+            }
+            ji = ji + 1u64
+        }
+        let bi = 0u64
+        while bi < wa.bodies.len() {
+            let b = wa.bodies[bi]
+            let sp = std.f32.abs(b.lin_vel.x) + std.f32.abs(b.lin_vel.y) + std.f32.abs(b.lin_vel.z)
+            if sp > max_speed { max_speed = sp }
+            bi = bi + 1u64
+        }
+        t = t + 1u64
+    }
+    // Containment through the injected step's class (the R17 lane's band).
+    assert max_err < RPT_TOL_JOINT_ERR
+    // Non-vacuity face 1: the joint rows genuinely carried impulse before the
+    // injection (the firewall would be untested on a dead lane).
+    assert max_lam > 0.05f32
+    // Non-vacuity face 2: the kick genuinely re-activated the island (L1
+    // speed well above the sleep floor - real dynamics, not an artifact).
+    assert max_speed > 1.0f32
+    return true
+}
+
+test "rigid prop: R28 deep-chain cold-start firewall - mid-transient injection cannot leak at adaptive-budget depths" {
+    assert rpt_deep_firewall_run(12u64, 97012u64)
+    assert rpt_deep_firewall_run(16u64, 97016u64)
+}
+
 // ============================================================================
 // ARC B DEEPENING - STAGE R21 WITNESSES: THE PER-LANE BUDGET SPLIT'S POSITION
 // FACE - DEPTH-ADAPTIVE BOX-LANE POSITION ITERATIONS. The R20 record left the

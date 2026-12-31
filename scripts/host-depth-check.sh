@@ -2684,6 +2684,12 @@ extern int nh3d_set_slot_uv1(const void *h, int kind, int on);
 // cast-compatible pattern above).
 extern int nh3d_set_material_base_tex_uv1_3d(int on);
 extern int nh3d_set_material_base_tex_uv1(const void *h, int on);
+// Arc C deepening part 22 (W3 closure - texCoord-0 base sampling): the
+// base-texture-presence setter for the texCoord-0 third state (wrapper; the
+// core form below for the NULL-host refusal test only - the cast-compatible
+// pattern above).
+extern int nh3d_set_material_base_tex0_3d(int on);
+extern int nh3d_set_material_base_tex0(const void *h, int on);
 // Round 108 multi-light shadow slots: the indexed wrapper surface (slot 0 =
 // the former singleton; out-of-range slots refuse closed C-side).
 extern int nh3d_shadow_set_light_at_3d(const float *dir, int slot);
@@ -12727,6 +12733,168 @@ int main(int argc, char **argv) {
         CHECK(nh3d_shadow_set_light_3d(malA) == 0, "BCX7 shadow all-lit restore rc");
         CHECK(nh3d_clear_atlas_sampler_3d() == 0, "BCX7 atlas-sampler clear rc");
         CHECK(nh3d_error_gen() == bucgen0, "BCX7 error counter unchanged across the whole section");
+    }
+    // SECTION BD (Arc C deepening part 22 / W3 closure): texCoord-0 BASE sampling
+    // on the uv1 variants - the shader arc's parity loose-end post-R147 closed
+    // ("texCoord-0 base sampling on uv1 variants (W3 - flag 0 = no sampling)").
+    // The R142-R147 gated var-btex shape leaves btex WHITE at base_uv1=0 (the
+    // CPU arm's gate-failure INERT outcome) BUT DIVERGED from the CPU arm's
+    // use_tex && !base_tex_uv1 path (sw3d.blood :1119-1121 / :1499-1501:
+    // bu/bv = if base_tex_uv1 { su1/sv1 } else { su/sv }; condition use_tex &&
+    // (!base_tex_uv1 || uv1_tri_ok)) - a uv1 variant entered via a SLOT route
+    // (occ/mr/emi/nrm tex_coord==1) while the BASE texture is texCoord-0 sampled
+    // base color WHITE on GPU but at UV0 on CPU. The part-22 third-state signal
+    // (UvcU base_tex0 @12 - the pad slot RENAMED in the seven variants whose
+    // stage never reads it; the composed tan+uv1 variant's DEDICATED sixth field
+    // @20, buffer/entries 20B -> 24B) closes the gap: the gated sample gains an
+    // `else if (uvc.base_tex0 > 0.5)` arm sampling the atlas through uv0. This
+    // section witnesses: BD1 the WHITE default (base_tex0=0 - the pre-closure
+    // behavior, byte-neutral); BD2 the PARITY (slot route + base_tex0=1 -> RED
+    // via uv0, matching the CPU arm); BD3 the PRECEDENCE (base_tex0=1 AND
+    // base_uv1=1 -> BLUE via uv1 - base_uv1 checked first); BD4 restore
+    // neutrality; BD5 determinism + load-bearing teeth. WITNESS CARRIER: UNLIT
+    // under PBR ON with albedo WHITE + emission ZERO - out = base + emv = btex
+    // EXACTLY (the BU carrier verbatim). SCENE: the BU on-axis quad (uv0=(0.25,
+    // 0.5) -> the ATLAS's LEFT half RED; uv1=(0.75,0.5) -> its RIGHT half BLUE).
+    // ROUTING NOTE (the part-22 P0 probe's finding): a SLOT route enters the
+    // uv1 variants ONLY under PBR ON (PBR OFF refuses slot requesters - the
+    // binary-family variants are reached via base-only requests, i.e. with
+    // base_tex_uv1=1, so they never exhibit the texCoord-0 divergence); the
+    // multi-UV variant (fs_mesh_pbr_uv1) is the divergence carrier witnessed
+    // here. BGRA read order: [+0]=B [+1]=G [+2]=R [+3]=A.
+    {
+        int bdgen0 = nh3d_error_gen();
+        nh_set_gi(1.0f);
+        // ---- scene stream: the stride-60 on-axis quad (the BU carrier verbatim)
+        static float bdv[4 * 15];
+        static uint16_t bidx[6];
+        {
+            static const float xs[4] = { -1.5f, 1.5f, 1.5f, -1.5f };
+            static const float ys[4] = { -1.5f, -1.5f, 1.5f, 1.5f };
+            for (int k = 0; k < 4; k++) {
+                float *p = bdv + k * 15;
+                p[0] = xs[k]; p[1] = ys[k]; p[2] = 0.0f;
+                p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;
+                p[6] = 0.25f; p[7] = 0.5f;                            // uv0 -> RED half
+                p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f; // tan ABSENT
+                p[12] = 0.75f; p[13] = 0.5f;                          // uv1 -> BLUE half
+                p[14] = 1.0f;                                         // presence flag
+            }
+            bidx[0] = 0; bidx[1] = 1; bidx[2] = 2; bidx[3] = 0; bidx[4] = 2; bidx[5] = 3;
+        }
+        // ---- vp (the BU on-axis shape)
+        static float bdP[16], bdV[16], bdvp[16];
+        perspective(bdP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+        q_look_at(bdV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        q_m4mul(bdvp, bdP, bdV);
+        static float bdlite[3] = { 0.0f, 0.0f, 1.0f };   // lam = 1.0 EXACT on +Z normals
+        // ---- carrier state: PBR ON + UNLIT ON + albedo WHITE + emission ZERO
+        // (out = btex EXACTLY); every routing flag CLEAR; BOTH base flags OFF.
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BD0 material (white albedo) rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BD0 emission zero rc");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "BD0 unlit ON (the witness carrier) rc");
+        CHECK(nh3d_set_material_pbr_3d(1) == 0, "BD0 PBR ON (the routing precondition) rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BD0 alpha default rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "BD0 occ strength default rc");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "BD0 nrm scale default rc");
+        CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "BD0 MR route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "BD0 NRM route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "BD0 OCC route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "BD0 EMI route clear rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BD0 base-uv1 route clear rc");
+        CHECK(nh3d_set_material_base_tex0_3d(0) == 0, "BD0 base-tex0 third state clear rc");
+        // ---- the witness atlas: left RED / right BLUE (the BU carrier verbatim)
+        static uint8_t bdatlas[64 * 64 * 4];
+        for (int y = 0; y < 64; y++) {
+            for (int x = 0; x < 64; x++) {
+                size_t i = ((size_t)y * 64 + (size_t)x) * 4;
+                if (x < 32) { bdatlas[i] = 255; bdatlas[i+1] = 0;   bdatlas[i+2] = 0; }
+                else        { bdatlas[i] = 0;   bdatlas[i+1] = 0;   bdatlas[i+2] = 255; }
+                bdatlas[i+3] = 255;
+            }
+        }
+        CHECK(nh_upload_atlas(bdatlas, 64, 64) == 1, "BD0 atlas upload rc");
+        CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "BD0 atlas-sampler rebuild trigger rc");
+        #define BD_DRAW(stream, clear) \
+            nh_draw_mesh_uv1_3d((stream), 4, bidx, 6, bdvp, bdlite, 0.0f, (clear))
+        int bdi = (32 * W + 32) * 4;   // center pixel
+        // BD1. WHITE DEFAULT (base_tex0=0 + base_uv1=0 + the OCC slot route):
+        // the pre-closure W3 behavior - no base signal rides, btex stays WHITE.
+        // This pins the byte-neutral default (the divergence case renders WHITE).
+        CHECK(nh3d_set_slot_uv1_3d(2, 1) == 0, "BD1 OCC route ON (the slot-route entry) rc");
+        static uint8_t bdf1[W * H * 4];
+        CHECK(BD_DRAW(bdv, 1) == 0, "BD1 white-default draw rc");
+        CHECK(nh_composite() == 0, "BD1 composite");
+        CHECK(nh_copy_pixels(bdf1, (size_t)(W * H * 4)) == 0, "BD1 copy");
+        CHECK(bdf1[bdi + 0] == 255 && bdf1[bdi + 1] == 255 && bdf1[bdi + 2] == 255 && bdf1[bdi + 3] == 255,
+              "BD1 base_tex0=0 -> WHITE (the pre-closure W3 default: no base signal)");
+        // BD2. THE PARITY (base_tex0=1): the SAME slot-route draw with the third
+        // state set -> the gated sample's else-if arm lands the atlas through
+        // uv0 -> the LEFT half RED EXACTLY (the CPU arm's use_tex &&
+        // !base_tex_uv1 outcome). The frame DIFFERS from BD1 (consumption).
+        CHECK(nh3d_set_material_base_tex0_3d(1) == 0, "BD2 base-tex0 ON rc");
+        static uint8_t bdf2[W * H * 4];
+        CHECK(BD_DRAW(bdv, 1) == 0, "BD2 parity draw rc");
+        CHECK(nh_composite() == 0, "BD2 composite");
+        CHECK(nh_copy_pixels(bdf2, (size_t)(W * H * 4)) == 0, "BD2 copy");
+        CHECK(bdf2[bdi + 0] == 0 && bdf2[bdi + 1] == 0 && bdf2[bdi + 2] == 255 && bdf2[bdi + 3] == 255,
+              "BD2 base_tex0=1 -> RED texel via uv0 (W3 CLOSED: CPU parity, exact)");
+        int bd2d = 0;
+        for (size_t k = 0; k < sizeof(bdf1); k++) { if (bdf1[k] != bdf2[k]) bd2d++; }
+        printf("[hdcheck] BD2 parity framediff=%d\n", bd2d);
+        CHECK(bd2d > 0, "BD2 parity frame differs from the white-default frame (consumption)");
+        // BD3. PRECEDENCE (base_tex0=1 AND base_uv1=1): the WGSL checks base_uv1
+        // FIRST, so the inconsistent both-set state degrades to the uv1 routing
+        // -> the RIGHT half BLUE EXACTLY (base_tex0 ignored; documented, not refused).
+        CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "BD3 base-uv1 ON rc");
+        static uint8_t bdf3[W * H * 4];
+        CHECK(BD_DRAW(bdv, 1) == 0, "BD3 precedence draw rc");
+        CHECK(nh_composite() == 0, "BD3 composite");
+        CHECK(nh_copy_pixels(bdf3, (size_t)(W * H * 4)) == 0, "BD3 copy");
+        CHECK(bdf3[bdi + 0] == 255 && bdf3[bdi + 1] == 0 && bdf3[bdi + 2] == 0 && bdf3[bdi + 3] == 255,
+              "BD3 base_uv1 wins precedence -> BLUE texel via uv1 (exact)");
+        // BD4. RESTORE NEUTRALITY: base_tex0=0 + base_uv1=0 + the slot route
+        // clear restores the WHITE-default frame BYTE-IDENTICALLY (bidirectional).
+        CHECK(nh3d_set_material_base_tex0_3d(0) == 0, "BD4 base-tex0 OFF rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BD4 base-uv1 OFF rc");
+        CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "BD4 OCC route OFF rc");
+        static uint8_t bdf4[W * H * 4];
+        CHECK(BD_DRAW(bdv, 1) == 0, "BD4 restore draw rc");
+        CHECK(nh_composite() == 0, "BD4 composite");
+        CHECK(nh_copy_pixels(bdf4, (size_t)(W * H * 4)) == 0, "BD4 copy");
+        int bd4d = 0;
+        for (size_t k = 0; k < sizeof(bdf1); k++) { if (bdf1[k] != bdf4[k]) bd4d++; }
+        printf("[hdcheck] BD4 restore vs-white-default framediff=%d\n", bd4d);
+        CHECK(bd4d == 0, "BD4 restore -> WHITE-default frame BYTE-IDENTICAL (neutrality)");
+        // BD5. DETERMINISM + LOAD-BEARING TEETH: the parity state (base_tex0=1 +
+        // the slot route) drawn twice renders BYTE-IDENTICAL (no state drift) AND
+        // DIFFERS from the white-default frame (the third state is consumed).
+        CHECK(nh3d_set_slot_uv1_3d(2, 1) == 0, "BD5 OCC route ON rc");
+        CHECK(nh3d_set_material_base_tex0_3d(1) == 0, "BD5 base-tex0 ON rc");
+        static uint8_t bdf5a[W * H * 4], bdf5b[W * H * 4];
+        CHECK(BD_DRAW(bdv, 1) == 0, "BD5 det draw A rc");
+        CHECK(nh_composite() == 0, "BD5 composite A");
+        CHECK(nh_copy_pixels(bdf5a, (size_t)(W * H * 4)) == 0, "BD5 copy A");
+        CHECK(BD_DRAW(bdv, 1) == 0, "BD5 det draw B rc");
+        CHECK(nh_composite() == 0, "BD5 composite B");
+        CHECK(nh_copy_pixels(bdf5b, (size_t)(W * H * 4)) == 0, "BD5 copy B");
+        int bd5d = 0;
+        for (size_t k = 0; k < sizeof(bdf5a); k++) { if (bdf5a[k] != bdf5b[k]) bd5d++; }
+        printf("[hdcheck] BD5 determinism framediff=%d\n", bd5d);
+        CHECK(bd5d == 0, "BD5 determinism: double-run BYTE-IDENTICAL");
+        int bd5bd = 0;
+        for (size_t k = 0; k < sizeof(bdf1); k++) { if (bdf1[k] != bdf5a[k]) bd5bd++; }
+        CHECK(bd5bd > 0, "BD5b parity frame differs from white-default (third state load-bearing)");
+        // ---- BD6. TERMINAL HYGIENE: the third state + routes restored + the
+        // carrier state restored + the error counter STILL at the section baseline
+        // (the whole section fired ZERO Path-A errors).
+        CHECK(nh3d_set_material_base_tex0_3d(0) == 0, "BD6 base-tex0 clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "BD6 OCC route clear rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "BD6 unlit restore rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BD6 material restore rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BD6 emission restore rc");
+        CHECK(nh3d_clear_atlas_sampler_3d() == 0, "BD6 atlas-sampler clear rc");
+        CHECK(nh3d_error_gen() == bdgen0, "BD6 error counter unchanged across the whole section");
     }
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

@@ -959,6 +959,31 @@ static int g_3d_slot_uv1_nrm = 0;
 // (the pre-part-16 W3 behavior: the uv1 variants read the albedo from MatU
 // factors only). Single-threaded-main assumption matches the lane.
 static int g_3d_base_tex_uv1 = 0;
+// Arc C deepening part 22 (W3 closure - texCoord-0 base sampling on the uv1
+// variants): the THIRD-STATE signal distinguishing「a base texture EXISTS but
+// rides texCoord-0」from「NO base texture at all」. The R142-R147 gated
+// var-btex shape leaves btex WHITE at base_uv1=0, which mirrors the CPU arm's
+// gate-failure INERT outcome BUT DIVERGES from the CPU arm's use_tex &&
+// !base_tex_uv1 path (sw3d.blood :1119-1121 / :1499-1501: bu/bv = if
+// base_tex_uv1 { su1/sv1 } else { su/sv }; condition use_tex &&
+// (!base_tex_uv1 || uv1_tri_ok)) - a uv1 variant entered via a SLOT route
+// (occ/mr/emi/nrm tex_coord==1) while the BASE texture is texCoord-0 samples
+// base color WHITE on GPU but at UV0 on CPU. This flag closes that gap: when
+// set, the uv1 variants' gated sample gains an `else if (uvc.base_tex0 > 0.5)`
+// arm sampling the atlas through uv0 (matching the CPU arm), while the genuine
+// no-base-texture case (this flag AND base_uv1 both 0) keeps the WHITE
+// literal. It rides the UvcU struct's FOURTH field (@12 - the pad slot RENAMED
+// base_tex0 in the seven variants whose stage never reads it; the composed
+// tan+uv1 variant's pad slot carries nrm_uv1 and is handled by its own
+// dedicated-buffer extension). INDEPENDENT module state like base_tex_uv1:
+// the caller (import bridge / demo) sets them CONSISTENTLY (a material's base
+// texture is EITHER texCoord-0 OR texCoord-1 OR absent; the WGSL precedence
+// checks base_uv1 FIRST, so an inconsistent both-set state degrades to the
+// uv1 routing - documented, not refused). Consumed ONLY as per-draw UvcU
+// upload CONTENTS (no bind-group rebuild). DEFAULT 0 = byte-neutral (the
+// pre-part-22 behavior: base_uv1=0 stays WHITE). Single-threaded-main
+// assumption matches the lane.
+static int g_3d_base_tex0 = 0;
 
 // ---- Arc C part 13: the glTF enum -> WGPU descriptor mapping ----------------
 // The P0 probe verdicts (macOS arm64 / vendored wgpu-native v29 / real Metal,
@@ -6508,10 +6533,18 @@ static const char kMesh3dUv1Wgsl[] =
     // baseColorTexture.texCoord is its OWN field. 0.0 = the base lane does
     // NOT sample the atlas (the pre-part-16 W3 behavior - byte-neutral
     // default); 1.0 = the base lane samples the atlas through uv1 (the gated
-    // var-btex shape below). There is NO "sample uv0 via this flag" state -
-    // texCoord-0 base sampling on the uv1 variants stays W3-unclosed
-    // (documented divergence).
-    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, pad: f32, base_uv1: f32 };\n"
+    // var-btex shape below). Arc C deepening part 22 (W3 closure): the FOURTH
+    // field (@12 - the former pad slot, RENAMED base_tex0) joins as the
+    // THIRD-STATE signal distinguishing "a base texture EXISTS but rides
+    // texCoord-0" from "NO base texture at all": the gated var-btex shape below
+    // gains an `else if (uvc.base_tex0 > 0.5)` arm sampling the atlas through
+    // uv0 (matching the CPU arm's use_tex && !base_tex_uv1 path at sw3d.blood
+    // :1119-1121 / :1499-1501), closing the W3 divergence where a uv1 variant
+    // entered via a SLOT route while the BASE texture is texCoord-0 sampled
+    // WHITE on GPU but at UV0 on CPU. The genuine no-base-texture case
+    // (base_tex0 AND base_uv1 both 0) keeps the WHITE literal. DEFAULT 0 =
+    // byte-neutral (the pre-part-22 behavior: base_uv1=0 stays WHITE).
+    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, base_tex0: f32, base_uv1: f32 };\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     // Bindings 1/2 (atlas/sampler) stay declared and bound for layout symmetry
     // with the PBR variant (fs_mesh_pbr_uv1 reads the material albedo from
@@ -6569,6 +6602,8 @@ static const char kMesh3dUv1Wgsl[] =
     "    var btex = vec4f(1.0, 1.0, 1.0, 1.0);\n"
     "    if (uvc.base_uv1 > 0.5) {\n"
     "        btex = textureSample(tex, samp, i.uv1);\n"
+    "    } else if (uvc.base_tex0 > 0.5) {\n"
+    "        btex = textureSample(tex, samp, i.uv);\n"
     "    }\n"
     "    let base = vec3f(matu.ar, matu.ag, matu.ab) * btex.rgb;\n"
     "    let emt = textureSample(emi_tex, emi_samp, select(i.uv, i.uv1, uvc.emi_uv1 > 0.5));\n"
@@ -6918,14 +6953,17 @@ static int nh3d_draw_mesh_uv1_pbr(const Nh3dHost *h, const float *verts, uint64_
     // encoding matches the WGSL's > 0.5 test exactly). Arc C part 16: the
     // struct grows to five fields / 20 bytes - the FIFTH field (@16) carries
     // the base-uv1 signal (INDEPENDENT of the four slot flags: glTF's
-    // baseColorTexture.texCoord is its OWN field); the pad slot @12 stays 0.0
-    // (this variant has no TBN - the nrm flag rides the composed variant's
-    // dedicated buffer only).
+    // baseColorTexture.texCoord is its OWN field). Arc C deepening part 22 (W3
+    // closure): the FOURTH field (@12 - the former pad slot, RENAMED base_tex0)
+    // carries the texCoord-0 base-presence third state (this variant has no TBN
+    // - the nrm flag rides the composed variant's dedicated buffer only); the
+    // gated var-btex sample's else-if arm consumes it (uv0 landing when the base
+    // texture exists at texCoord-0; WHITE when both base fields ride 0).
     float uvc[5];
     uvc[0] = (g_3d_slot_uv1_mr != 0) ? 1.0f : 0.0f;
     uvc[1] = (g_3d_slot_uv1_occ != 0) ? 1.0f : 0.0f;
     uvc[2] = (g_3d_slot_uv1_emi != 0) ? 1.0f : 0.0f;
-    uvc[3] = 0.0f;
+    uvc[3] = (g_3d_base_tex0 != 0) ? 1.0f : 0.0f;
     uvc[4] = (base_on != 0) ? 1.0f : 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_uvcub, 0, uvc, 20u);
     if (clear_first) {
@@ -7258,6 +7296,41 @@ int nh3d_set_material_base_tex_uv1(const Nh3dHost *h, int on) {
     return 0;
 }
 
+/// Arc C deepening part 22 (W3 closure): the GPU-lane BASE-TEXTURE-PRESENCE
+/// setter for the texCoord-0 case - the THIRD-STATE signal distinguishing「a
+/// base texture EXISTS but rides texCoord-0」from「NO base texture at all」.
+/// SIBLING ENTRY (additive-only discipline - the part-14/16 setter precedents:
+/// a NEW symbol rather than growing an existing signature; no call site or ABI
+/// changes). CONSUMPTION: nh_draw_mesh_uv1_3d's routing rule uploads this state
+/// into the UvcU uniform's FOURTH field (@12 - the pad slot RENAMED base_tex0
+/// in the seven variants whose stage never reads it); the uv1 variants' gated
+/// var-btex sample gains an `else if (uvc.base_tex0 > 0.5)` arm sampling the
+/// atlas through uv0 - mirroring the R140 CPU arm's use_tex && !base_tex_uv1
+/// path (sw3d.blood :1119-1121 / :1499-1501: bu/bv = if base_tex_uv1 { su1/sv1 }
+/// else { su/sv }; condition use_tex && (!base_tex_uv1 || uv1_tri_ok)). The
+/// genuine no-base-texture case (this flag AND base_uv1 both 0) keeps the WHITE
+/// literal (the R140 gate-failure INERT outcome). This closes the W3 divergence
+/// where a uv1 variant is entered via a SLOT route (occ/mr/emi/nrm tex_coord==1)
+/// while the BASE texture is texCoord-0: GPU samples base at UV0 (matching CPU)
+/// instead of WHITE. COHERENCE: the caller sets this flag and
+/// nh3d_set_material_base_tex_uv1 CONSISTENTLY (a material's base texture is
+/// EITHER texCoord-0 OR texCoord-1 OR absent); the WGSL precedence checks
+/// base_uv1 FIRST, so an inconsistent both-set state degrades to the uv1
+/// routing (documented, not refused - the setters stay independent like every
+/// sibling). `on` must be 0 or 1 (anything else refuses). NO bind-group rebuild
+/// (per-draw UPLOAD CONTENTS of the UvcU uniform - the part-14 lifecycle
+/// verbatim); NO invalidation clear (consumption, not contents). DEFAULT 0 =
+/// byte-neutral (the pre-part-22 behavior: base_uv1=0 stays WHITE). FAIL-CLOSED:
+/// NULL host/device/queue / bad `on` -> rc 1 with NO state mutation. Returns 0
+/// on success, 1 on refusal. Single-threaded-main assumption matches the lane.
+int nh3d_set_material_base_tex0(const Nh3dHost *h, int on) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (on != 0 && on != 1) return 1;
+    if (!nh3d_ensure(h)) return 1;
+    g_3d_base_tex0 = on;
+    return 0;
+}
+
 // ---- Arc C part 17: BINARY-FAMILY base-uv1 routing (the shader arc's TOP
 // post-R142 item: "Binary-family base-uv1 routing ... top shader-arc item for
 // full baseColor texCoord parity") -------------------------------------------
@@ -7311,7 +7384,7 @@ static const char kMesh3dBinUv1Wgsl[] =
     // stage consumes ONLY the FIFTH field base_uv1 (@16) - the slot flags ride
     // unused (the binary variant has NO slot select() routing; slot requests
     // are refused upstream when PBR is OFF).
-    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, pad: f32, base_uv1: f32 };\n"
+    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, base_tex0: f32, base_uv1: f32 };\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var samp: sampler;\n"
@@ -7363,6 +7436,8 @@ static const char kMesh3dBinUv1Wgsl[] =
     "    var btex = vec4f(1.0, 1.0, 1.0, 1.0);\n"
     "    if (uvc.base_uv1 > 0.5) {\n"
     "        btex = textureSample(tex, samp, i.uv1);\n"
+    "    } else if (uvc.base_tex0 > 0.5) {\n"
+    "        btex = textureSample(tex, samp, i.uv);\n"
     "    }\n"
     "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * btex.rgb;\n"
     "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"
@@ -7517,14 +7592,17 @@ static int nh3d_draw_mesh_binuv1(const Nh3dHost *h, const float *verts, uint64_t
     mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
     wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
     // UvcU (the routing flags - uploaded PER DRAW; the 0.0/1.0 encoding matches
-    // the WGSL's > 0.5 test exactly). The FOUR slot flags + pad ride 0 (the
-    // binary variant consumes ONLY the fifth field; slot routing is refused
-    // upstream when PBR is OFF); the FIFTH field (@16) carries the base signal.
+    // the WGSL's > 0.5 test exactly). The THREE slot flags (mr/occ/emi) ride 0
+    // (the binary variant consumes ONLY the base fields; slot routing is refused
+    // upstream when PBR is OFF); the FIFTH field (@16) carries the base-uv1
+    // signal and the FOURTH field (@12 - the former pad slot RENAMED base_tex0,
+    // Arc C deepening part 22 W3 closure) carries the texCoord-0 base-presence
+    // third state consumed by the gated sample's else-if arm.
     float uvc[5];
     uvc[0] = 0.0f;
     uvc[1] = 0.0f;
     uvc[2] = 0.0f;
-    uvc[3] = 0.0f;
+    uvc[3] = (g_3d_base_tex0 != 0) ? 1.0f : 0.0f;
     uvc[4] = (base_on != 0) ? 1.0f : 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_uvcub, 0, uvc, 20u);
     if (clear_first) {
@@ -7643,7 +7721,7 @@ static const char kMesh3dAlphaUv1Wgsl[] =
     // stage consumes ONLY the FIFTH field base_uv1 (@16) - the slot flags ride
     // unused (the binary variant has NO slot select() routing; slot requests
     // are refused upstream when PBR is OFF).
-    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, pad: f32, base_uv1: f32 };\n"
+    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, base_tex0: f32, base_uv1: f32 };\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var samp: sampler;\n"
@@ -7688,6 +7766,8 @@ static const char kMesh3dAlphaUv1Wgsl[] =
     "    var btex = vec4f(1.0, 1.0, 1.0, 1.0);\n"
     "    if (uvc.base_uv1 > 0.5) {\n"
     "        btex = textureSample(tex, samp, i.uv1);\n"
+    "    } else if (uvc.base_tex0 > 0.5) {\n"
+    "        btex = textureSample(tex, samp, i.uv);\n"
     "    }\n"
     "    let alb = vec3f(matu.ar, matu.ag, matu.ab) * btex.rgb;\n"
     "    let emt = textureSample(emi_tex, emi_samp, i.uv);\n"
@@ -7726,7 +7806,7 @@ static const char kMesh3dMrtUv1Wgsl[] =
     "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
     "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
     "};\n"
-    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, pad: f32, base_uv1: f32 };\n"
+    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, base_tex0: f32, base_uv1: f32 };\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var samp: sampler;\n"
@@ -7764,6 +7844,8 @@ static const char kMesh3dMrtUv1Wgsl[] =
     "    var btex = vec4f(1.0, 1.0, 1.0, 1.0);\n"
     "    if (uvc.base_uv1 > 0.5) {\n"
     "        btex = textureSample(tex, samp, i.uv1);\n"
+    "    } else if (uvc.base_tex0 > 0.5) {\n"
+    "        btex = textureSample(tex, samp, i.uv);\n"
     "    }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
@@ -7988,14 +8070,17 @@ static int nh3d_draw_mesh_alpha_uv1(const Nh3dHost *h, const float *verts, uint6
     mu[8] = 0.0f;            mu[9] = 0.0f;            mu[10] = 0.0f;          mu[11] = 0.0f;
     mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
     wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
-    // UvcU (the routing flags - uploaded PER DRAW; the FOUR slot flags + pad
-    // ride 0 - slot routing is refused upstream when PBR is OFF; the FIFTH
-    // field (@16) carries the base signal).
+    // UvcU (the routing flags - uploaded PER DRAW; the THREE slot flags
+    // (mr/occ/emi) ride 0 - slot routing is refused upstream when PBR is OFF;
+    // the FIFTH field (@16) carries the base-uv1 signal and the FOURTH field
+    // (@12 - the former pad slot RENAMED base_tex0, Arc C deepening part 22 W3
+    // closure) carries the texCoord-0 base-presence third state consumed by the
+    // gated sample's else-if arm).
     float uvc[5];
     uvc[0] = 0.0f;
     uvc[1] = 0.0f;
     uvc[2] = 0.0f;
-    uvc[3] = 0.0f;
+    uvc[3] = (g_3d_base_tex0 != 0) ? 1.0f : 0.0f;
     uvc[4] = (base_on != 0) ? 1.0f : 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_uvcub, 0, uvc, 20u);
     if (clear_first) {
@@ -8088,12 +8173,15 @@ static int nh3d_draw_mesh_mrt_uv1(const Nh3dHost *h, const float *verts, uint64_
     mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
     wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
     // UvcU (the routing flags - uploaded PER DRAW; the FIFTH field (@16)
-    // carries the base signal).
+    // carries the base-uv1 signal and the FOURTH field (@12 - the former pad
+    // slot RENAMED base_tex0, Arc C deepening part 22 W3 closure) carries the
+    // texCoord-0 base-presence third state consumed by the gated sample's
+    // else-if arm).
     float uvc[5];
     uvc[0] = 0.0f;
     uvc[1] = 0.0f;
     uvc[2] = 0.0f;
-    uvc[3] = 0.0f;
+    uvc[3] = (g_3d_base_tex0 != 0) ? 1.0f : 0.0f;
     uvc[4] = (base_on != 0) ? 1.0f : 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_uvcub, 0, uvc, 20u);
     if (clear_first) {
@@ -8215,7 +8303,7 @@ static const char kMesh3dPcfUv1Wgsl[] =
     // This stage consumes ONLY the FIFTH field base_uv1 (@16) - the slot flags
     // ride unused (the binary family has NO slot select() routing; slot
     // requests are refused upstream when PBR is OFF).
-    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, pad: f32, base_uv1: f32 };\n"
+    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, base_tex0: f32, base_uv1: f32 };\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var samp: sampler;\n"
@@ -8248,6 +8336,8 @@ static const char kMesh3dPcfUv1Wgsl[] =
     "    var btex = vec4f(1.0, 1.0, 1.0, 1.0);\n"
     "    if (uvc.base_uv1 > 0.5) {\n"
     "        btex = textureSample(tex, samp, i.uv1);\n"
+    "    } else if (uvc.base_tex0 > 0.5) {\n"
+    "        btex = textureSample(tex, samp, i.uv);\n"
     "    }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
@@ -8484,14 +8574,17 @@ static int nh3d_draw_mesh_pcf_uv1(const Nh3dHost *h, const float *verts, uint64_
     pub[0] = g_3d_pcf_r;
     pub[1] = 1.0f / (float)g_3d_sh_res;
     wgpuQueueWriteBuffer(h->queue, g_3d_pcfuv1_ub, 0, pub, 8u);
-    // UvcU (the routing flags - uploaded PER DRAW; the FOUR slot flags + pad
-    // ride 0 - slot routing is refused upstream when PBR is OFF; the FIFTH
-    // field (@16) carries the base signal).
+    // UvcU (the routing flags - uploaded PER DRAW; the THREE slot flags
+    // (mr/occ/emi) ride 0 - slot routing is refused upstream when PBR is OFF;
+    // the FIFTH field (@16) carries the base-uv1 signal and the FOURTH field
+    // (@12 - the former pad slot RENAMED base_tex0, Arc C deepening part 22 W3
+    // closure) carries the texCoord-0 base-presence third state consumed by the
+    // gated sample's else-if arm).
     float uvc[5];
     uvc[0] = 0.0f;
     uvc[1] = 0.0f;
     uvc[2] = 0.0f;
-    uvc[3] = 0.0f;
+    uvc[3] = (g_3d_base_tex0 != 0) ? 1.0f : 0.0f;
     uvc[4] = (base_on != 0) ? 1.0f : 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_uvcub, 0, uvc, 20u);
     if (clear_first) {
@@ -8615,7 +8708,7 @@ static const char kMesh3dCascUv1Wgsl[] =
     // This stage consumes ONLY the FIFTH field base_uv1 (@16) - the slot flags
     // ride unused (the binary family has NO slot select() routing; slot
     // requests are refused upstream when PBR is OFF).
-    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, pad: f32, base_uv1: f32 };\n"
+    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, base_tex0: f32, base_uv1: f32 };\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var samp: sampler;\n"
@@ -8650,6 +8743,8 @@ static const char kMesh3dCascUv1Wgsl[] =
     "    var btex = vec4f(1.0, 1.0, 1.0, 1.0);\n"
     "    if (uvc.base_uv1 > 0.5) {\n"
     "        btex = textureSample(tex, samp, i.uv1);\n"
+    "    } else if (uvc.base_tex0 > 0.5) {\n"
+    "        btex = textureSample(tex, samp, i.uv);\n"
     "    }\n"
     "    let n = normalize(i.nrm);\n"
     "    let lam = max(dot(n, vp.light), 0.0);\n"
@@ -8901,14 +8996,17 @@ static int nh3d_draw_mesh_casc_uv1(const Nh3dHost *h, const float *verts, uint64
     float cu[4];
     nh3d_cascade_params_at(0, cu);
     wgpuQueueWriteBuffer(h->queue, g_3d_cascuv1_cb, 0, cu, 16u);
-    // UvcU (the routing flags - uploaded PER DRAW; the FOUR slot flags + pad
-    // ride 0 - slot routing is refused upstream when PBR is OFF; the FIFTH
-    // field (@16) carries the base signal).
+    // UvcU (the routing flags - uploaded PER DRAW; the THREE slot flags
+    // (mr/occ/emi) ride 0 - slot routing is refused upstream when PBR is OFF;
+    // the FIFTH field (@16) carries the base-uv1 signal and the FOURTH field
+    // (@12 - the former pad slot RENAMED base_tex0, Arc C deepening part 22 W3
+    // closure) carries the texCoord-0 base-presence third state consumed by the
+    // gated sample's else-if arm).
     float uvc[5];
     uvc[0] = 0.0f;
     uvc[1] = 0.0f;
     uvc[2] = 0.0f;
-    uvc[3] = 0.0f;
+    uvc[3] = (g_3d_base_tex0 != 0) ? 1.0f : 0.0f;
     uvc[4] = (base_on != 0) ? 1.0f : 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_uvcub, 0, uvc, 20u);
     if (clear_first) {
@@ -9048,7 +9146,7 @@ static const char kUserUv1Prelude[] =
     // fields per the documented contract (the base_uv1 gate above; the slot
     // flags ride 0 on this lane - slot requests refuse upstream when PBR is
     // OFF, so they carry no information here).
-    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, pad: f32, base_uv1: f32 };\n"
+    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, base_tex0: f32, base_uv1: f32 };\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
     "@group(0) @binding(2) var samp: sampler;\n"
@@ -9368,15 +9466,19 @@ static int nh3d_draw_mesh_user_uv1(const Nh3dHost *h, const float *verts, uint64
     mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
     wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
     // UvcU (the routing flags - uploaded PER DRAW; the 0.0/1.0 encoding matches
-    // the documented contract's > 0.5 test exactly). The FOUR slot flags + pad
-    // ride 0 (this lane carries base-only requests - slot requests refuse
-    // upstream when PBR is OFF); the FIFTH field (@16) carries the base signal
-    // the user shader CONSUMES through its documented gate.
+    // the documented contract's > 0.5 test exactly). The THREE slot flags
+    // (mr/occ/emi) ride 0 (this lane carries base-only requests - slot requests
+    // refuse upstream when PBR is OFF); the FIFTH field (@16) carries the
+    // base-uv1 signal the user shader CONSUMES through its documented gate, and
+    // the FOURTH field (@12 - the former pad slot RENAMED base_tex0, Arc C
+    // deepening part 22 W3 closure) carries the texCoord-0 base-presence third
+    // state - the engine PROVIDES it per the extended contract (a user shader
+    // MAY sample uv0 through it; the engine cannot inject that into user code).
     float uvc[5];
     uvc[0] = 0.0f;
     uvc[1] = 0.0f;
     uvc[2] = 0.0f;
-    uvc[3] = 0.0f;
+    uvc[3] = (g_3d_base_tex0 != 0) ? 1.0f : 0.0f;
     uvc[4] = (base_on != 0) ? 1.0f : 0.0f;
     wgpuQueueWriteBuffer(h->queue, g_3d_uvcub, 0, uvc, 20u);
     if (clear_first) {
@@ -9531,8 +9633,14 @@ static const char kMesh3dTbnUv1Wgsl[] =
     // slot flags (glTF's baseColorTexture.texCoord is its OWN field); 0.0 =
     // no atlas sampling (the pre-part-16 W3 behavior - byte-neutral default),
     // 1.0 = the base lane samples through uv1 (the gated var-btex shape below,
-    // identical to the multi-UV variant's).
-    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, nrm_uv1: f32, base_uv1: f32 };\n"
+    // identical to the multi-UV variant's). Arc C deepening part 22 (W3
+    // closure): the SIXTH field base_tex0 (@20) joins - the composed variant's
+    // pad slot @12 is OCCUPIED by nrm_uv1, so the texCoord-0 base-presence
+    // third state rides a DEDICATED sixth field and the struct / dedicated
+    // buffer / bind-group entries grow 20B -> 24B (the part-16 extension
+    // pattern verbatim). The gated var-btex shape below gains the same
+    // `else if (uvc.base_tex0 > 0.5)` uv0 arm as the multi-UV variant.
+    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, nrm_uv1: f32, base_uv1: f32, base_tex0: f32 };\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     // Bindings 1/2 (atlas/sampler) stay declared and bound for layout symmetry
     // with the PBR family (fs_mesh_pbr_tbn_uv1 reads the material albedo from
@@ -9589,6 +9697,8 @@ static const char kMesh3dTbnUv1Wgsl[] =
     "    var btex = vec4f(1.0, 1.0, 1.0, 1.0);\n"
     "    if (uvc.base_uv1 > 0.5) {\n"
     "        btex = textureSample(tex, samp, i.uv1);\n"
+    "    } else if (uvc.base_tex0 > 0.5) {\n"
+    "        btex = textureSample(tex, samp, i.uv);\n"
     "    }\n"
     "    let base = vec3f(matu.ar, matu.ag, matu.ab) * btex.rgb;\n"
     "    let emt = textureSample(emi_tex, emi_samp, select(i.uv, i.uv1, uvc.emi_uv1 > 0.5));\n"
@@ -9834,8 +9944,11 @@ static int nh3d_tbnuv1_ensure(const Nh3dHost *h) {
     if (g_3d_tuvbuf == NULL || nh3d_error_gen() != gen1) return 0;
     // Arc C part 16: the composed variant's OWN UvcU uniform grows 16B -> 20B
     // (the SAME fifth-field extension - dedicated buffer, the R103
-    // cross-lane-reuse lesson carried verbatim).
-    bd.size = 20;
+    // cross-lane-reuse lesson carried verbatim). Arc C deepening part 22 (W3
+    // closure): the SIXTH field base_tex0 @20 joins (the composed variant's pad
+    // slot is OCCUPIED by nrm_uv1), so the buffer grows 20B -> 24B and the
+    // bind-group entries below match (the part-16 extension pattern verbatim).
+    bd.size = 24;
     bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g_3d_tuvcub = wgpuDeviceCreateBuffer(h->device, &bd);
     if (g_3d_tuvcub == NULL || nh3d_error_gen() != gen1) return 0;
@@ -9859,7 +9972,7 @@ static int nh3d_tbnuv1_ensure(const Nh3dHost *h) {
     ge[12] = (WGPUBindGroupEntry){ .binding = 12, .sampler = nh3d_eff_slot_samp(h, 2) };
     ge[13] = (WGPUBindGroupEntry){ .binding = 13, .sampler = nh3d_eff_slot_samp(h, 3) };
     ge[14] = (WGPUBindGroupEntry){ .binding = 14, .sampler = nh3d_eff_slot_samp(h, 1) };
-    ge[15] = (WGPUBindGroupEntry){ .binding = 15, .buffer = g_3d_tuvcub, .offset = 0, .size = 20 };
+    ge[15] = (WGPUBindGroupEntry){ .binding = 15, .buffer = g_3d_tuvcub, .offset = 0, .size = 24 };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 16;
     int gen2 = nh3d_error_gen();
@@ -9898,7 +10011,7 @@ static WGPUBindGroup nh3d_rebind_tbnuv1(const Nh3dHost *h, WGPUTextureView nview
     ge[12] = (WGPUBindGroupEntry){ .binding = 12, .sampler = nh3d_eff_slot_samp(h, 2) };
     ge[13] = (WGPUBindGroupEntry){ .binding = 13, .sampler = nh3d_eff_slot_samp(h, 3) };
     ge[14] = (WGPUBindGroupEntry){ .binding = 14, .sampler = nh3d_eff_slot_samp(h, 1) };
-    ge[15] = (WGPUBindGroupEntry){ .binding = 15, .buffer = g_3d_tuvcub, .offset = 0, .size = 20 };
+    ge[15] = (WGPUBindGroupEntry){ .binding = 15, .buffer = g_3d_tuvcub, .offset = 0, .size = 24 };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout = g_3d_tbnuv1_blay; bgd.entries = ge; bgd.entryCount = 16;
     return wgpuDeviceCreateBindGroup(h->device, &bgd);
@@ -9954,14 +10067,21 @@ static int nh3d_draw_mesh_tbn_uv1(const Nh3dHost *h, const float *verts, uint64_
     // encoding matches the WGSL's > 0.5 test exactly; the pad slot @12 carries
     // the kind-1 NRM flag - the composed stage's TBN block consumes it). Arc C
     // part 16: the FIFTH field (@16) carries the base-uv1 signal (the SAME
-    // independent-field shape the multi-UV variant uploads).
-    float uvc[5];
+    // independent-field shape the multi-UV variant uploads). Arc C deepening
+    // part 22 (W3 closure): the SIXTH field (@20, base_tex0) joins - the
+    // composed variant's pad slot is OCCUPIED by nrm_uv1, so the third-state
+    // signal rides a DEDICATED sixth field and the struct/buffer/entry grow
+    // 20B -> 24B (the part-16 fifth-field extension pattern verbatim). The
+    // gated var-btex sample's else-if arm consumes it (uv0 landing when the
+    // base texture exists at texCoord-0).
+    float uvc[6];
     uvc[0] = (g_3d_slot_uv1_mr != 0) ? 1.0f : 0.0f;
     uvc[1] = (g_3d_slot_uv1_occ != 0) ? 1.0f : 0.0f;
     uvc[2] = (g_3d_slot_uv1_emi != 0) ? 1.0f : 0.0f;
     uvc[3] = (g_3d_slot_uv1_nrm != 0) ? 1.0f : 0.0f;
     uvc[4] = (base_on != 0) ? 1.0f : 0.0f;
-    wgpuQueueWriteBuffer(h->queue, g_3d_tuvcub, 0, uvc, 20u);
+    uvc[5] = (g_3d_base_tex0 != 0) ? 1.0f : 0.0f;
+    wgpuQueueWriteBuffer(h->queue, g_3d_tuvcub, 0, uvc, 24u);
     if (clear_first) {
         // The light-target black clear (the nh3d_draw_mesh_uv1_pbr shape verbatim).
         WGPUCommandEncoderDescriptor ced0 = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
