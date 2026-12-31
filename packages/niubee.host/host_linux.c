@@ -1208,6 +1208,44 @@ int nh3d_shadow_set_eye_dist_3d(float dist) {
     return nh3d_shadow_set_eye_dist(&h, dist);
 }
 
+// ---- Shadow-map resolution configurability (post-round-104 follow-up) ------
+// Same g_ctx fill shape as the R96-R104 wrappers above (FIELD-NAME NOTE, the
+// round-102 lesson: this host's context carries the offscreen/window size as
+// ow/oh (int) - verified against THIS file's LHCtx struct; the Windows context
+// uses client_w/client_h and its copy reflects that). ADDITIVE ONLY - no
+// existing symbol changes. The sign-off contract lives in render3d_common.h
+// (nh3d_shadow_set_resolution).
+
+/// Post-round-104: configure the SHADOW MAP RESOLUTION (module state; square
+/// extent in texels per side; DEFAULT 512 = the round-100 constant,
+/// byte-identical). `res`: integer within [NH3D_SHADOW_RES_MIN,
+/// NH3D_SHADOW_RES_MAX] = [128, 2048] (arbitrary values accepted - not
+/// power-of-two restricted; out-of-domain refused closed C-side, NOT clamped).
+/// PRE-CREATION: when the shadow resources are not live yet, a successful set
+/// only records the resolution (no GPU work) and the later creation builds at
+/// it. LIVE RESIZE: a successful set recreates the texture + view, rebuilds
+/// every captured bind group BEFORE any draw can observe the new state
+/// (rollback-safe - any failure leaves the old state untouched), resets the
+/// readback staging lane, and clears the new target all-lit (invalidation
+/// policy - same as the light/volume/eye-distance setters). Returns 0 on
+/// success, 1 on refusal (unready host, out-of-domain res) or post-resize
+/// clear failure (the new resolution stays configured then - re-render the
+/// shadow map before trusting shadows).
+int nh3d_shadow_set_resolution_3d(int res) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_set_resolution(&h, res);
+}
+
 // ---- Deferred-scope stubs (windowing / input / audio / gamepad) ----
 // Each returns "unavailable" so callers degrade explicitly instead of crashing.
 int nh_draw_offscreen(const float *v, uint64_t n) { (void)v; (void)n; return 1; }

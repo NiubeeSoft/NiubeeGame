@@ -419,6 +419,86 @@
 # (shadow-center == occluder texel); d24 near=0.441037238 want=0.441074431;
 # d9 near_texel=1.000000000 (exact clip) occ=0.090212911 want=0.090175569;
 # viz self-probe 255/255 (default/0.05).
+#          ROUND 105 EXTENSION (shadow-map RESOLUTION configurability - the
+#          R104 gap-analysis top item): section P runs LAST (R101-R104
+#          neutrality convention) and the harness gains a SECOND "pres"
+#          invocation. P0 snapshots the live 512 map (J scene, default state);
+#          P1 resizes 512 -> 256 (rc 0, readback count 256^2 proving the
+#          staging reset + state-driven total, ALL-LIT invalidation witness,
+#          re-render + R100-style oracle ordering at 256 texels via the
+#          resolution-parameterized sh_texel_r, structural identity
+#          shadow-center == occluder texel 30107/30107); P2 THE PENUMBRA
+#          SCALING WITNESS (the quality-tuning proof that the PCFP texel field
+#          tracks the configured resolution): at 256/512/1024 the r=1 strictly-
+#          intermediate world-x band width MEASURED 0.1250/0.0600/0.0250 -
+#          STRICTLY DECREASING (~2 * 16/res texels; a baked 1/512 texel field
+#          would make all three identical) - and nine GPU-measured probes (three
+#          per resolution through nh3d_shadow_viz_pcf_3d) read bytes EXACTLY
+#          matching their OWN resolution's oracle (170 = round(255*2/3) /
+#          85 = round(255*1/3), all strictly intermediate); P3 MAIN-PIPELINE
+#          pickup at 256: binary draw deep extremes exact (shadowed (0,0,0) /
+#          lit (0,0,255) through the REBUILT g_3d_bg) and the PCF variant's
+#          deep extremes converge identically (rebuilt g_3d_pcfbg); P4 binary
+#          viz pickup at 256 (shadowed 0 / self 255 through the rebuilt
+#          g_3d_svbg); P5 refusal battery (0 / 127 / 2049 / -1 / INT_MAX -> rc
+#          1) with an ELEMENT-WISE two-snapshot no-mutation proof; P6 NPOT
+#          sanity 384 (arbitrary-domain claim: rc 0, count 384^2, oracle
+#          ordering at 384 texels - occ=0.580976248 want=0.581022680, texels
+#          67816/67816); P7 equal-value FULL RESET at 384 (map clears all-lit
+#          even when unchanged - predictable-set semantics); P8 restore 512 +
+#          re-render BYTE-IDENTICAL to the P0 snapshot (round-trip diff=0 of
+#          262144). The "pres" invocation proves the PRE-CREATION route:
+#          set_resolution(256) BEFORE any draw/probe records the resolution
+#          with no GPU work, and the FIRST creation builds at it (readback
+#          count 256^2, oracle ordering at 256 texels 30855/30855, occ=
+#          0.558970273 want=0.558925569). Leg 4 mirrors the knob through the
+#          hd_ wrapper LAST: local-gate refusals (127 / 2049 / 0 / -5), the
+#          wrapper-chain staging-reset + count witness (256^2), the
+#          invalidation clear, a working render at the new extent, and the
+#          restore-to-512 count witness. ABORT-TRAP PRE-VERIFICATION (house
+#          discipline): the resize lifecycle was probed on real Metal via a
+#          STANDALONE program BEFORE wiring - texture recreation (512->256->
+#          384 NPOT->1024 + churn 256/1024/384/512/128), bind-group rebuild
+#          order, release order (bind groups -> view -> destroy+release
+#          texture), draw-after-resize comparison sampling through the rebuilt
+#          bind group, staging-lane reset, maxTextureDimension2D=8192 vs the
+#          2048 cap - ALL GREEN. DEFECT FOUND DURING VERIFICATION (the
+#          discipline earning its keep): the FIRST wiring had the rebind
+#          helpers read the g_3d_shview GLOBAL before the swap, so every
+#          rebuilt bind group captured the OLD view and the next draw aborted
+#          with the exact trap-family symptom ("In a draw command ... Texture
+#          has been destroyed" at wgpuQueueSubmit); fixed by passing the new
+#          view EXPLICITLY into the four rebind helpers (globals swap only
+#          after every rebuild succeeds - rollback-safe). The post-resize
+#          draw witnesses (P2 measure loop / P3 / P4) are what caught it.
+# Teeth record (round 105, shadow-map resolution): two independent mutations,
+# each confirmed firing before reverting - (A) leg-3 P2 scaling expectation
+# inverted (expect the band widths IDENTICAL across resolutions: w256 > w512
+# && w512 > w1024 -> w256 == w512 && w512 == w1024, i.e. EXPECT the baked-
+# texel behavior where resolution does not flow into PCFP.texel): FAIL exit 1
+# at leg 3 ("MUTANT-A penumbra band widths expected identical") on the
+# measured strictly-decreasing 0.1250/0.0600/0.0250 - fires on CORRECT data,
+# proving the scaling witness is load-bearing; (B) leg-3 P5 refusal
+# expectation inverted (res 127 expected ACCEPTED: == 1 -> == 0): FAIL exit 1
+# at leg 3 ("MUTANT-B res 127 expected accepted") - fires on CORRECT data,
+# proving the domain-boundary refusal is load-bearing. Neutrality evidence:
+# every pre-existing leg value stays BYTE-IDENTICAL to the pre-change baseline
+# (leg-3 caps=15, red=784 blue=1332, depth near=230 far=247 bg=255, readback
+# 0.901901901/0.968635321, witness 0.000058889/0.015015, shadow occ=
+# 0.558962941 cleared=238047, viz 0/255/255, phase-C (0,0,0)/(0,0,255)/
+# selfR=255, K/L texels+values unchanged, M fog 48/191/335, N gradient
+# 255/204/153/102/51 + pen 85 + mainpix values unchanged, O bias/acne/d30/
+# d24/d9/viz values unchanged; leg-4 near=221 far=241, readback
+# 0.8685352/0.944802, witness 0.001868546, shadow occ=0.5443425, viz
+# 0/255/255, counters red=1296 blue=2541, pcf framediff=105) - the new P/pres
+# legs run LAST so neutrality holds by construction. P-leg measured values
+# (first green run): P1 occ=0.580645800 want=0.581022680 texels 30107/30107;
+# P2 widths 0.1250 [-0.340,-0.215] / 0.0600 [-0.275,-0.215] / 0.0250
+# [-0.255,-0.230], measured bytes 170/170/85 (256), 170/170/85 (512),
+# 170/85/85 (1024) all exact-oracle; P3 main@256 (0,0,0)/(0,0,255),
+# pcf@256 B=0/255; P4 viz@256 0/255; P6 384 occ=0.580976248 texels
+# 67816/67816; P8 round-trip diff=0; pres occ=0.558970273 want=0.558925569
+# texels 30855/30855.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -548,6 +628,7 @@ extern int nh3d_shadow_set_pcf_3d(int enabled, float radius);
 extern int nh3d_shadow_viz_pcf_3d(const float *probes, uint64_t nprobes, const float *view_proj, float radius);
 extern int nh3d_shadow_set_bias_3d(float bias);
 extern int nh3d_shadow_set_eye_dist_3d(float dist);
+extern int nh3d_shadow_set_resolution_3d(int res);
 
 #define W 64
 #define H 64
@@ -795,6 +876,86 @@ static float sh_expected_depth_d(const float *L, float px, float py, float pz,
     return (vd - znear) / (zfar - znear);
 }
 
+// ---- Post-round-104 resolution-parameterized oracles (section P) ------------
+// The fixed-512 oracles above stay untouched for the pre-existing legs. The
+// TEXEL mapping scales with the resolution: texel = floor(uv * res) (uv is
+// resolution-INDEPENDENT - the ortho projection maps to [0,1] at any extent -
+// so sh_uv's fractional uv feeds these directly). The expected DEPTH is
+// resolution-independent (the ortho volume is unchanged). pcf_oracle_r mirrors
+// pcf_oracle with the resolution-parameterized texel index + clamp - the
+// penumbra-scaling witness's oracle input (at fixed radius the world-space
+// intermediate-factor band spans (2r+1)-1 texels... see section P2's comment).
+static int sh_texel_r(int res, float px, float py, float pz) {
+    float ex = SH_LX * 24.0f, ey = SH_LY * 24.0f, ez = SH_LZ * 24.0f;
+    float fx = -SH_LX, fy = -SH_LY, fz = -SH_LZ;   // f = normalize(origin - eye) = -L
+    // s = normalize(cross(f, up)), up = (0,1,0): cross = (-fz, 0, fx).
+    float sx = -fz, sz = fx;
+    float sn = sqrtf(sx * sx + sz * sz);
+    sx /= sn; sz /= sn;
+    // u = cross(s, f) (unit by construction).
+    float ux = -sz * fy;
+    float uy = sz * fx - sx * fz;
+    float uz = sx * fy;
+    float dx = px - ex, dy = py - ey, dz = pz - ez;
+    float vx = dx * sx + dz * sz;
+    float vy = dx * ux + dy * uy + dz * uz;
+    float u = (vx / 8.0f) * 0.5f + 0.5f;
+    float v = 0.5f - (vy / 8.0f) * 0.5f;
+    int tx = (int)floorf(u * (float)res);
+    int ty = (int)floorf(v * (float)res);
+    return ty * res + tx;
+}
+
+static float pcf_oracle_r(const float *sdr, int res, float u, float v, float rz, int r) {
+    int tx = (int)floorf(u * (float)res);
+    int ty = (int)floorf(v * (float)res);
+    if (tx < 0) tx = 0; if (tx > res - 1) tx = res - 1;
+    if (ty < 0) ty = 0; if (ty > res - 1) ty = res - 1;
+    float cref = rz - 0.002f;
+    int lit = 0, tot = 0;
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            int sx = tx + dx; if (sx < 0) sx = 0; if (sx > res - 1) sx = res - 1;
+            int sy = ty + dy; if (sy < 0) sy = 0; if (sy > res - 1) sy = res - 1;
+            if (sdr[sy * res + sx] > cref) lit++;
+            tot++;
+        }
+    }
+    return (float)lit / (float)tot;
+}
+
+// Post-round-104: scan the J scene's shadow-boundary row (y=-0.75, z=-6, the
+// N-section gradient line) for the world-x interval where the r=1 PCF factor
+// is STRICTLY INTERMEDIATE - the penumbra band. Returns the band width
+// (xmax - xmin); *xlo/*xhi receive the bounds; returns 0 when no strictly-
+// intermediate probe was found. BAND GEOMETRY (the scaling witness): the
+// occluder's edge projects to a VERTICAL texel-space line (the light basis s
+// has no world-Y component), so at r=1 exactly TWO center-texel positions have
+// a 3-tap window straddling the boundary (factors 2/3 and 1/3) - the band
+// spans 2 texels = 2 * (16/res) world units (the ortho maps 16 world units to
+// uv [0,1]). At FIXED radius the world-space band width therefore scales as
+// 1/resolution: 0.125 at 256, 0.0625 at 512, 0.03125 at 1024 - the measurable
+// quality-tuning witness that the PCFP texel field tracks the configured
+// resolution (a baked 1/512 would make all three widths identical).
+static float pcf_band_scan(const float *sdr, int res, float *xlo, float *xhi) {
+    *xlo = 0.0f; *xhi = 0.0f;
+    float lo = 1e9f, hi = -1e9f;
+    int found = 0;
+    for (float x = -0.60f; x <= 0.45f; x += 0.005f) {
+        float u, v, rz;
+        sh_uv(x, -0.75f, -6.0f, &u, &v, &rz);
+        float f1 = pcf_oracle_r(sdr, res, u, v, rz, 1);
+        if (f1 > 0.0f && f1 < 1.0f) {
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+            found = 1;
+        }
+    }
+    if (!found) return 0.0f;
+    *xlo = lo; *xhi = hi;
+    return hi - lo;
+}
+
 // Screen pixel for a world point under the main vp (the SAME math the C core's
 // viz entries use for quad placement). Returns 0 on skip (outside viewport).
 static int screen_pixel(const float *vp, float px, float py, float pz, int *ox, int *oy) {
@@ -815,7 +976,57 @@ static int screen_pixel(const float *vp, float px, float py, float pz, int *ox, 
     return 1;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    // PRE-CREATION mode (post-round-104 resolution knob): verifies the
+    // init-time configuration route - nh3d_shadow_set_resolution_3d BEFORE
+    // any draw/probe records the resolution with NO GPU work (the shadow core
+    // is not ensured yet), and the FIRST creation builds the texture at the
+    // recorded extent (readback count res^2, NOT the 512 default). The script
+    // runs this mode as a second harness invocation after the full run.
+    if (argc > 1 && strcmp(argv[1], "pres") == 0) {
+        printf("[hdcheck-pres] pre-creation resolution path\n");
+        if (!nh_init_offscreen(W, H)) { printf("[hdcheck-pres] FAIL: nh_init_offscreen\n"); return 1; }
+        uint8_t patlas[256 * 256 * 4];
+        make_atlas(patlas);
+        if (nh_upload_atlas(patlas, 256, 256) <= 0) { printf("[hdcheck-pres] FAIL: atlas\n"); return 1; }
+        // Out-of-domain refusals work pre-creation too (fail closed BEFORE any
+        // state mutation; the domain check is state-independent).
+        CHECK(nh3d_shadow_set_resolution_3d(64) == 1, "pres: res 64 refused pre-creation");
+        CHECK(nh3d_shadow_set_resolution_3d(0) == 1, "pres: res 0 refused pre-creation");
+        // Pre-creation set: record-only (no GPU work - the core is unensured).
+        CHECK(nh3d_shadow_set_resolution_3d(256) == 0, "pres: set 256 pre-creation rc");
+        // First creation happens AT the recorded resolution: caps probe bit3 +
+        // the readback count proves the created extent (256^2, not 512^2).
+        int pcaps = nh3d_depth_probe();
+        CHECK((pcaps & 8) != 0, "pres: shadow bit live after first ensure");
+        // Minimal two-quad scene (occluder (0,0,-2) hs 0.5, receiver (0,0,-6)
+        // hs 2.5): the default light casts the occluder's shadow centered at
+        // (-1,-1,-6) by the exact rational displacement design (dz=-4 times
+        // (L.x/L.z, L.y/L.z) = (0.25,0.25)), so the shadow-center probe shares
+        // the occluder's light ray (structural identity at ANY resolution).
+        float pv[2 * 4 * 8];
+        uint16_t pi[2 * 6];
+        add_quad(pv, pi, 0, 0, -2.0f, 0.5f, 0);
+        add_quad(pv + 32, pi + 6, 0, 0, -6.0f, 2.5f, 1);
+        const uint64_t pvo[2] = { 0, 4 }, pvn[2] = { 4, 4 };
+        const uint64_t pio[2] = { 0, 6 }, pin[2] = { 6, 6 };
+        CHECK(nh3d_shadow_render_3d(pv, 16, pi, 12, pvo, pvn, pio, pin, 2, 1) == 0, "pres: shadow render rc");
+        static float pdr256[256 * 256];
+        int pn = nh3d_shadow_readback_3d(pdr256, (uint64_t)(256 * 256));
+        CHECK(pn == 256 * 256, "pres: readback count 256^2 (created at configured res)");
+        int pt_occ = sh_texel_r(256, 0.0f, 0.0f, -2.0f);
+        int pt_shc = sh_texel_r(256, -1.0f, -1.0f, -6.0f);
+        float pe_occ = sh_expected_depth(0.0f, 0.0f, -2.0f);
+        float pe_recv = sh_expected_depth(-1.0f, -1.0f, -6.0f);
+        printf("[hdcheck-pres] occ=%.9f want=%.9f recv_own=%.9f (texels %d/%d)\n",
+               (double)pdr256[pt_occ], (double)pe_occ, (double)pe_recv, pt_occ, pt_shc);
+        CHECK(fabsf(pdr256[pt_occ] - pe_occ) <= 0.002f, "pres: occluder depth matches oracle at 256");
+        CHECK(pt_shc == pt_occ, "pres: shadow-center texel equals occluder texel at 256");
+        CHECK(pdr256[pt_shc] < pe_recv, "pres: shadow-center depth below receiver depth at 256");
+        if (g_fails != 0) { printf("[hdcheck-pres] %d failure(s)\n", g_fails); return 1; }
+        printf("[hdcheck-pres] checks green\n");
+        return 0;
+    }
     // A. fail-closed probe BEFORE any host init.
     CHECK(nh3d_depth_probe() == 0, "probe must be 0 before init");
 
@@ -1984,6 +2195,226 @@ int main(void) {
     printf("[hdcheck] O viz self-probe bias-0.05 byte=%u\n", (unsigned)PXC(oox, ooy, 2));
     CHECK(PXC(oox, ooy, 2) == 255, "O viz self-probe still 255 under large bias");
     CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "O restore bias (viz) rc");
+    // P. Post-round-104: SHADOW-MAP RESOLUTION configurability (the R104 gap-
+    // analysis top item). Runs LAST (R101/R102/R103/R104 neutrality convention):
+    // every assert above stays byte-identical. The knob recreates the shadow
+    // texture + view at a new extent, rebuilds EVERY bind group that captures
+    // the view BEFORE any draw can observe the new state (rollback-safe), resets
+    // the readback staging lane, and clears the new target all-lit (invalidation
+    // policy). At the start of this section ALL FOUR capturing lanes are live
+    // from the sections above (main g_3d_bg from D; binary viz g_3d_svbg from I;
+    // PCF main g_3d_pcfbg from N3; viz-PCF g_3d_svp_bg from N2), so the first
+    // resize exercises the FULL rebuild surface - and every later draw/viz in
+    // this section draws through a REBUILT bind group (the stale-handle trap
+    // witness: a stale view would abort or mis-sample here). Eight parts:
+    //   P0 snapshot the live 512 map (J scene under full default state - the
+    //      round-trip baseline for P8),
+    //   P1 resize 512 -> 256: rc 0, readback count 256^2 (staging reset +
+    //      state-driven total), ALL-LIT invalidation witness, re-render + the
+    //      R100-style oracle ordering at 256 texels (resolution-parameterized
+    //      sh_texel_r; structural identity shadow-center == occluder texel),
+    //   P2 PENUMBRA SCALING WITNESS (the quality-tuning proof): at each of
+    //      256/512/1024, render the J scene and scan the r=1 strictly-
+    //      intermediate band (pcf_band_scan); the world-space band width must
+    //      STRICTLY DECREASE with resolution (~2 * 16/res texels - a baked
+    //      1/512 texel field would make all three widths identical), and three
+    //      GPU-measured probes per resolution must read bytes matching their
+    //      own resolution's oracle within +-1 AND strictly intermediate,
+    //   P3 MAIN-PIPELINE pickup at 256: the binary draw's deep-extreme pixels
+    //      exact (shadowed black / lit blue tile) through the REBUILT g_3d_bg,
+    //      and the PCF variant's deep extremes IDENTICAL (convergence at the
+    //      new resolution - the rebuilt g_3d_pcfbg draws correctly),
+    //   P4 BINARY VIZ pickup at 256: shadow-center probe 0 / self-probe 255
+    //      through the REBUILT g_3d_svbg,
+    //   P5 refusal battery (0 / 127 / 2049 / -1 / INT_MAX -> rc 1) with an
+    //      ELEMENT-WISE two-snapshot no-mutation proof of the full map,
+    //   P6 NPOT sanity 384 (arbitrary-domain claim witness): rc 0, count 384^2,
+    //      oracle ordering at 384 texels,
+    //   P7 equal-value FULL RESET at 384 (predictable-set semantics: the map
+    //      clears to all-lit even when the value is unchanged),
+    //   P8 restore 512 + re-render: ELEMENT-WISE BYTE-IDENTICAL to the P0
+    //      snapshot (the full round-trip fidelity witness).
+    // The resize lifecycle was PRE-VERIFIED on real Metal via a standalone
+    // probe BEFORE wiring (texture recreation incl. NPOT extents, bind-group
+    // rebuild order, release order, draw-after-resize sampling, staging reset,
+    // repeated churn 256/1024/384/512/128 - all green; see the header record).
+    // P0 -------------------------------------------------------------------------
+    static float psnap[512 * 512];
+    int pn0 = nh3d_shadow_readback_3d(psnap, (uint64_t)(512 * 512));
+    CHECK(pn0 == 512 * 512, "P0 snapshot count");
+    int ppre = 0;
+    for (int k = 0; k < 512 * 512; k++) { if (psnap[k] < 1.0f) ppre++; }
+    CHECK(ppre > 0, "P0 pre-resize map non-trivial (J scene recorded shadows)");
+    // P1 resize to 256 -------------------------------------------------------------------
+    CHECK(nh3d_shadow_set_resolution_3d(256) == 0, "P set res 256 rc");
+    static float pbig[1024 * 1024];
+    int pn1 = nh3d_shadow_readback_3d(pbig, (uint64_t)(256 * 256));
+    CHECK(pn1 == 256 * 256, "P post-resize readback count 256^2 (staging reset + state total)");
+    int pnnon = 0;
+    for (int k = 0; k < 256 * 256; k++) { if (pbig[k] != 1.0f) pnnon++; }
+    CHECK(pnnon == 0, "P resize cleared the new map to all-lit (invalidation policy)");
+    CHECK(nh3d_shadow_render_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, 1) == 0, "P 256 render rc");
+    int pn2 = nh3d_shadow_readback_3d(pbig, (uint64_t)(256 * 256));
+    CHECK(pn2 == 256 * 256, "P 256 post-render readback count");
+    int pt256_occ = sh_texel_r(256, 1.0f, 0.0f, -3.0f);        // J occluder center
+    int pt256_shc = sh_texel_r(256, 0.25f, -0.75f, -6.0f);     // J shadow center (same light ray)
+    float pe256_occ = sh_expected_depth(1.0f, 0.0f, -3.0f);    // ~0.581022
+    float pe256_recv = sh_expected_depth(0.25f, -0.75f, -6.0f);// ~0.680459
+    printf("[hdcheck] P 256 occ=%.9f want=%.9f recv_own=%.9f (texels %d/%d)\n",
+           (double)pbig[pt256_occ], (double)pe256_occ, (double)pe256_recv, pt256_occ, pt256_shc);
+    CHECK(fabsf(pbig[pt256_occ] - pe256_occ) <= 0.002f, "P 256 occluder depth matches oracle");
+    CHECK(pt256_shc == pt256_occ, "P 256 shadow-center texel equals occluder texel (structural identity)");
+    CHECK(pbig[pt256_shc] < pe256_recv, "P 256 shadow-center depth below receiver depth");
+    CHECK(pbig[pt256_occ] > 0.0f && pbig[pt256_occ] < 1.0f, "P 256 occluder depth inside (0,1)");
+    // P2 penumbra scaling witness --------------------------------------------------------
+    // Band widths at 256/512/1024 (the map for each resolution is rendered
+    // fresh; the 256 map from P1 is reused for the 256 scan).
+    float b256lo = 0.0f, b256hi = 0.0f, b512lo = 0.0f, b512hi = 0.0f, b1024lo = 0.0f, b1024hi = 0.0f;
+    float w256 = pcf_band_scan(pbig, 256, &b256lo, &b256hi);
+    CHECK(w256 > 0.0f, "P 256 penumbra band found");
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "P set res 512 rc");
+    CHECK(nh3d_shadow_render_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, 1) == 0, "P 512 render rc");
+    int pn3 = nh3d_shadow_readback_3d(pbig, (uint64_t)(512 * 512));
+    CHECK(pn3 == 512 * 512, "P 512 readback count");
+    float w512 = pcf_band_scan(pbig, 512, &b512lo, &b512hi);
+    CHECK(w512 > 0.0f, "P 512 penumbra band found");
+    CHECK(nh3d_shadow_set_resolution_3d(1024) == 0, "P set res 1024 rc");
+    CHECK(nh3d_shadow_render_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, 1) == 0, "P 1024 render rc");
+    int pn4 = nh3d_shadow_readback_3d(pbig, (uint64_t)(1024 * 1024));
+    CHECK(pn4 == 1024 * 1024, "P 1024 readback count (upper-domain sanity)");
+    float w1024 = pcf_band_scan(pbig, 1024, &b1024lo, &b1024hi);
+    CHECK(w1024 > 0.0f, "P 1024 penumbra band found");
+    printf("[hdcheck] P band widths: 256=%.4f [%.3f,%.3f] 512=%.4f [%.3f,%.3f] 1024=%.4f [%.3f,%.3f]\n",
+           (double)w256, (double)b256lo, (double)b256hi, (double)w512, (double)b512lo, (double)b512hi,
+           (double)w1024, (double)b1024lo, (double)b1024hi);
+    // THE SCALING WITNESS: at fixed radius the world-space band width scales as
+    // 1/resolution - strictly decreasing (a baked 1/512 texel field would make
+    // all three widths identical; the 1.5x floor between 256 and 1024 tolerates
+    // the scan grid's +-2-step measurement error against the true 4x ratio).
+    CHECK(w256 > w512 && w512 > w1024, "P penumbra band width strictly decreases with resolution (texel density flows into PCFP.texel)");
+    CHECK(w256 > 1.5f * w1024, "P band-width ratio witnesses the 1/resolution scaling (256 vs 1024)");
+    // GPU-measured probes per resolution: three probes evenly spaced inside the
+    // band; each byte must match ITS OWN resolution's oracle within +-1 AND be
+    // strictly intermediate (the rebuilt viz-PCF bind group samples the new
+    // texture at the new texel size).
+    CHECK(nh3d_shadow_set_resolution_3d(256) == 0, "P set res 256 (measure) rc");
+    CHECK(nh3d_shadow_render_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, 1) == 0, "P 256 measure render rc");
+    int pn5 = nh3d_shadow_readback_3d(pbig, (uint64_t)(256 * 256));
+    CHECK(pn5 == 256 * 256, "P 256 measure readback count");
+    float prlo[3], prhi[3];
+    prlo[0] = b256lo; prhi[0] = b256hi;
+    prlo[1] = b512lo; prhi[1] = b512hi;
+    prlo[2] = b1024lo; prhi[2] = b1024hi;
+    int pres_list[3] = { 256, 512, 1024 };
+    for (int rr = 0; rr < 3; rr++) {
+        int rres = pres_list[rr];
+        if (rres != 256) {
+            CHECK(nh3d_shadow_set_resolution_3d(rres) == 0, "P measure set res rc");
+            CHECK(nh3d_shadow_render_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, 1) == 0, "P measure render rc");
+            int pmc = nh3d_shadow_readback_3d(pbig, (uint64_t)(rres * rres));
+            CHECK(pmc == rres * rres, "P measure readback count");
+        }
+        for (int q = 0; q < 3; q++) {
+            float pxw = prlo[rr] + (prhi[rr] - prlo[rr]) * (0.25f + 0.25f * (float)q);
+            float u, v, rz;
+            sh_uv(pxw, -0.75f, -6.0f, &u, &v, &rz);
+            float fexp = pcf_oracle_r(pbig, rres, u, v, rz, 1);
+            float probes3[3] = { pxw, -0.75f, -6.0f };
+            int spx, spy;
+            CHECK(screen_pixel(vp, pxw, -0.75f, -6.0f, &spx, &spy) == 1, "P measure probe on screen");
+            CHECK(nh3d_shadow_viz_pcf_3d(probes3, 1, vp, 1.0f) == 0, "P measure viz_pcf rc");
+            CHECK(nh_composite() == 0, "P measure composite rc");
+            CHECK(nh_copy_pixels(px, (size_t)n) == 0, "P measure copy rc");
+            int byte_measured = (int)PXC(spx, spy, 2);
+            int byte_want = (int)lrintf(255.0f * fexp);
+            int db = byte_measured - byte_want; if (db < 0) db = -db;
+            printf("[hdcheck] P r=%d x=%.3f oracle_f=%.4f byte=%d want=%d\n",
+                   rres, (double)pxw, (double)fexp, byte_measured, byte_want);
+            CHECK(db <= 1, "P measured penumbra byte matches own-resolution oracle (+-1)");
+            CHECK(byte_measured > 0 && byte_measured < 255, "P measured penumbra byte strictly intermediate");
+        }
+    }
+    // P3 main-pipeline pickup at 256 ------------------------------------------------------
+    CHECK(nh3d_shadow_set_resolution_3d(256) == 0, "P set res 256 (main) rc");
+    CHECK(nh3d_shadow_render_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, 1) == 0, "P main shadow render rc");
+    // Binary draw through the REBUILT g_3d_bg: the J section's deep-extreme
+    // pixels stay EXACT at the new resolution (shadowed black / lit blue tile).
+    CHECK(nh3d_draw_mesh_list_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, vp, light, 1.0f, 1) == 0, "P main draw rc");
+    CHECK(nh_composite() == 0, "P main composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "P main copy rc");
+    uint8_t pjs = PXC(34, 38, 0), pjsg = PXC(34, 38, 1), pjsg2 = PXC(34, 38, 2);
+    uint8_t pjl = PXC(50, 18, 0), pjlg = PXC(50, 18, 1), pjlr = PXC(50, 18, 2);
+    printf("[hdcheck] P main@256 shadowed=(%u,%u,%u) lit=(%u,%u,%u)\n",
+           (unsigned)pjsg2, (unsigned)pjsg, (unsigned)pjs, (unsigned)pjlr, (unsigned)pjlg, (unsigned)pjl);
+    CHECK(pjs == 0 && pjsg == 0 && pjsg2 == 0, "P binary main @256 shadowed receiver reads black (rebuilt g_3d_bg)");
+    CHECK(pjl == 255 && pjlg == 0 && pjlr == 0, "P binary main @256 lit receiver reads blue tile");
+    // PCF variant through the REBUILT g_3d_pcfbg: deep extremes CONVERGE to the
+    // same exact bytes (factor 0/1 far from the boundary at any resolution).
+    CHECK(nh3d_shadow_set_pcf_3d(1, 1.0f) == 0, "P pcf on rc");
+    CHECK(nh3d_draw_mesh_list_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, vp, light, 1.0f, 1) == 0, "P pcf draw rc");
+    CHECK(nh_composite() == 0, "P pcf composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "P pcf copy rc");
+    uint8_t ppc_s = PXC(34, 38, 0), ppc_l = PXC(50, 18, 0);
+    printf("[hdcheck] P pcf@256 shadowedB=%u litB=%u\n", (unsigned)ppc_s, (unsigned)ppc_l);
+    CHECK(ppc_s == 0 && ppc_l == 255, "P PCF main @256 deep extremes converge (rebuilt g_3d_pcfbg)");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "P pcf off rc");
+    // P4 binary viz pickup at 256 ----------------------------------------------------------
+    // Shadow-center probe reads 0 / occluder self-probe reads 255 through the
+    // REBUILT g_3d_svbg (the O4 viz-witness shape at the new resolution).
+    float pprobes[6] = { 0.25f, -0.75f, -6.0f,   1.0f, 0.0f, -3.0f };
+    int pshx, pshy, pslx, psly;
+    CHECK(screen_pixel(vp, 0.25f, -0.75f, -6.0f, &pshx, &pshy) == 1, "P viz shadow probe on screen");
+    CHECK(screen_pixel(vp, 1.0f, 0.0f, -3.0f, &pslx, &psly) == 1, "P viz self probe on screen");
+    CHECK(nh3d_shadow_viz_3d(pprobes, 2, vp) == 0, "P viz rc");
+    CHECK(nh_composite() == 0, "P viz composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "P viz copy rc");
+    printf("[hdcheck] P viz@256 shadowed=%u self=%u\n", (unsigned)PXC(pshx, pshy, 2), (unsigned)PXC(pslx, psly, 2));
+    CHECK(PXC(pshx, pshy, 2) == 0, "P binary viz @256 shadow-center reads 0 (rebuilt g_3d_svbg)");
+    CHECK(PXC(pslx, psly, 2) == 255, "P binary viz @256 self-probe reads 255 (bias witness)");
+    // P5 refusal battery + element-wise no-mutation ---------------------------------------
+    static float pra[256 * 256], prb[256 * 256];
+    int pn6 = nh3d_shadow_readback_3d(pra, (uint64_t)(256 * 256));
+    CHECK(pn6 == 256 * 256, "P refusal snapshot-1 count");
+    CHECK(nh3d_shadow_set_resolution_3d(0) == 1, "P res 0 refused");
+    CHECK(nh3d_shadow_set_resolution_3d(127) == 1, "P res 127 refused (below floor)");
+    CHECK(nh3d_shadow_set_resolution_3d(2049) == 1, "P res 2049 refused (above cap)");
+    CHECK(nh3d_shadow_set_resolution_3d(-1) == 1, "P res -1 refused");
+    CHECK(nh3d_shadow_set_resolution_3d(2147483647) == 1, "P res INT_MAX refused");
+    int pn7 = nh3d_shadow_readback_3d(prb, (uint64_t)(256 * 256));
+    CHECK(pn7 == 256 * 256, "P refusal snapshot-2 count");
+    int pdiff = 0;
+    for (int k = 0; k < 256 * 256; k++) { if (pra[k] != prb[k]) pdiff++; }
+    CHECK(pdiff == 0, "P refusals left the shadow map byte-identical (no mutation, no clear)");
+    // P6 NPOT sanity 384 (arbitrary-domain claim witness) ----------------------------------
+    CHECK(nh3d_shadow_set_resolution_3d(384) == 0, "P set res 384 (NPOT) rc");
+    int pn8 = nh3d_shadow_readback_3d(pbig, (uint64_t)(384 * 384));
+    CHECK(pn8 == 384 * 384, "P 384 readback count (NPOT extent)");
+    CHECK(nh3d_shadow_render_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, 1) == 0, "P 384 render rc");
+    int pn9 = nh3d_shadow_readback_3d(pbig, (uint64_t)(384 * 384));
+    CHECK(pn9 == 384 * 384, "P 384 post-render readback count");
+    int pt384_occ = sh_texel_r(384, 1.0f, 0.0f, -3.0f);
+    int pt384_shc = sh_texel_r(384, 0.25f, -0.75f, -6.0f);
+    printf("[hdcheck] P 384(NPOT) occ=%.9f want=%.9f (texels %d/%d)\n",
+           (double)pbig[pt384_occ], (double)pe256_occ, pt384_occ, pt384_shc);
+    CHECK(fabsf(pbig[pt384_occ] - pe256_occ) <= 0.002f, "P 384 occluder depth matches oracle (NPOT)");
+    CHECK(pt384_shc == pt384_occ, "P 384 shadow-center texel equals occluder texel (NPOT)");
+    CHECK(pbig[pt384_shc] < pe256_recv, "P 384 shadow-center depth below receiver depth (NPOT)");
+    // P7 equal-value FULL RESET at 384 (predictable-set semantics) -------------------------
+    CHECK(nh3d_shadow_set_resolution_3d(384) == 0, "P equal-value set rc");
+    int pn10 = nh3d_shadow_readback_3d(pbig, (uint64_t)(384 * 384));
+    CHECK(pn10 == 384 * 384, "P equal-value readback count");
+    int peqnon = 0;
+    for (int k = 0; k < 384 * 384; k++) { if (pbig[k] != 1.0f) peqnon++; }
+    CHECK(peqnon == 0, "P equal-value set cleared the map to all-lit (full-reset semantics)");
+    // P8 restore 512 + round-trip byte-identity --------------------------------------------
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "P restore res 512 rc");
+    CHECK(nh3d_shadow_render_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, 1) == 0, "P restore render rc");
+    int pn11 = nh3d_shadow_readback_3d(pbig, (uint64_t)(512 * 512));
+    CHECK(pn11 == 512 * 512, "P restore readback count");
+    int prtdiff = 0;
+    for (int k = 0; k < 512 * 512; k++) { if (psnap[k] != pbig[k]) prtdiff++; }
+    printf("[hdcheck] P round-trip diff=%d (of 262144)\n", prtdiff);
+    CHECK(prtdiff == 0, "P restore-to-512 re-render BYTE-IDENTICAL to the P0 snapshot (round-trip fidelity)");
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
@@ -1992,6 +2423,11 @@ CEOF
 cc -O1 -o "$WORK/hd_check" "$WORK/hd_check.c" "$HOST_SRC" packages/niubee.host/render3d_common.c \
    -I"$VENDOR_DIR/include" -L"$VENDOR_DIR/lib" $HOST_LIBS
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/hd_check"
+# Post-round-104: the PRE-CREATION resolution witness needs a FRESH process
+# (the full run above leaves the shadow core ensured, and the pre-creation
+# path only exists before the first ensure): set_resolution BEFORE any
+# draw/probe records the resolution, and the first creation builds at it.
+env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/hd_check" pres
 
 echo "== leg 4: Blood-level end-to-end (hd_ wrapper via throwaway workspace) =="
 WS="$WORK/ws"
@@ -3250,6 +3686,96 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
         dbg("hdcheck: eye dist restore refused")
         return 1u8
     }
+    // ROUND-105 EXTENSION: shadow-map RESOLUTION knob through the hd_ wrapper
+    // (gap-analysis top item after R104). Runs LAST (neutrality by construction
+    // - every assert above stays byte-identical; the resolution defaults to
+    // HD_SHADOW_RES and nothing above calls this entry). Local gates refuse
+    // closed BEFORE FFI; the AUTHORITATIVE numeric validation lives C-side
+    // (rc 1 -> false). The deep oracle work (penumbra scaling, per-resolution
+    // ordering, round-trip byte-identity) lives in the C harness leg 3 section
+    // P; this block witnesses the WRAPPER CHAIN: local gates, the staging
+    // reset + state-driven readback total, the invalidation clear, and a
+    // working render at the new extent.
+    // (1) Local-gate refusals (below floor / above cap / zero / negative -
+    // none crosses FFI).
+    if niubee.host.hd_shadow_set_resolution(127) {
+        dbg("hdcheck: res 127 not refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_set_resolution(2049) {
+        dbg("hdcheck: res 2049 not refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_set_resolution(0) {
+        dbg("hdcheck: res 0 not refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_set_resolution(-5) {
+        dbg("hdcheck: res -5 not refused")
+        return 1u8
+    }
+    // (2) Live resize to 256: succeeds; the readback count proves the C-side
+    // staging reset + state-driven total THROUGH the wrapper chain (256^2, not
+    // the 512^2 default).
+    if !niubee.host.hd_shadow_set_resolution(256) {
+        dbg("hdcheck: res 256 refused")
+        return 1u8
+    }
+    let sres256 = 256u64 * 256u64
+    let sdrR = Vec.filled<f32>(sres256, 0.0f32)
+    let snR = niubee.host.hd_shadow_readback(mut sdrR, sres256)
+    if snR != sres256.to_i32() {
+        dbg("hdcheck: r105 post-resize count broken snR=${snR}")
+        return 1u8
+    }
+    // (3) Invalidations witness: the resized map must be all-lit (every texel
+    // exactly 1.0 - same policy as the light/volume/eye setters).
+    let rii = 0u64
+    let rnon = 0u64
+    while rii < sres256 {
+        if sdrR[rii] != 1.0f32 { rnon = rnon + 1u64 }
+        rii = rii + 1u64
+    }
+    if rnon != 0u64 {
+        dbg("hdcheck: resize did not clear the map (rnon=${rnon})")
+        return 1u8
+    }
+    // (4) The render works at the new extent: re-render the cube scene's shadow
+    // map and require non-trivial content (some texels below 1.0 - the
+    // occluder records its depth at 256 texel density).
+    if !niubee.host.hd_shadow_render(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, 1) {
+        dbg("hdcheck: r105 shadow render at 256 refused")
+        return 1u8
+    }
+    let snR2 = niubee.host.hd_shadow_readback(mut sdrR, sres256)
+    if snR2 != sres256.to_i32() {
+        dbg("hdcheck: r105 post-render count broken snR2=${snR2}")
+        return 1u8
+    }
+    let rtri = 0u64
+    let rtriv = 0u64
+    while rtri < sres256 {
+        if sdrR[rtri] < 1.0f32 { rtriv = rtriv + 1u64 }
+        rtri = rtri + 1u64
+    }
+    if rtriv == 0u64 {
+        dbg("hdcheck: r105 256 map trivial after render (no shadows recorded)")
+        return 1u8
+    }
+    dbg("[hdcheck-blood] r105 resize 256 green (count + invalidation + render witnesses)")
+    // (5) Restore the default resolution: the readback count returns to
+    // HD_SHADOW_RES^2 (the staging lane follows the state back).
+    if !niubee.host.hd_shadow_set_resolution(niubee.host.HD_SHADOW_RES.to_i32()) {
+        dbg("hdcheck: res restore refused")
+        return 1u8
+    }
+    let sdrS = Vec.filled<f32>(sres, 0.0f32)
+    let snS = niubee.host.hd_shadow_readback(mut sdrS, sres)
+    if snS != sres.to_i32() {
+        dbg("hdcheck: r105 restore count broken snS=${snS}")
+        return 1u8
+    }
+    dbg("[hdcheck-blood] r105 restore 512 green")
     dbg("[hdcheck-blood] checks green caps red=${red_n} blue=${blue_n}")
     return 0u8
 }

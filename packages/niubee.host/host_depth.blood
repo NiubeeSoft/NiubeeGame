@@ -203,9 +203,35 @@ pub fn hd_depth_readback(mut out: Vec<f32>, max_samples: u64) -> i32 needs { niu
     NiubeeDepth3d.nh3d_depth_readback_3d(mut out.view_of_mut(), max_samples)
 }
 
-/// Shadow-map resolution (square; mirrors NH3D_SHADOW_RES in
-/// render3d_common.h). The shadow readback always copies this FULL texture.
+/// Shadow-map resolution DEFAULT (square; mirrors NH3D_SHADOW_RES in
+/// render3d_common.h). The shadow readback always copies the FULL CURRENT
+/// texture - this constant is the extent until hd_shadow_set_resolution
+/// changes it (post-round-104); existing consumers that never call the setter
+/// run at exactly this resolution (byte-neutral by design).
 pub const HD_SHADOW_RES: u64 = 512u64
+
+// ---- Shadow-map resolution configurability (post-round-104 follow-up) -------
+// The last hardcoded shadow-state knob becomes configurable (gap-analysis top
+// item after R104). CAP-BIT DECISION (round-101/102/103/104 precedent): NO new
+// capability bit - the resize adds no new resource/usage/pipeline SHAPE (the
+// recreated texture carries the same format+usage triple; the rebuilt bind
+// groups use the same layouts), so cap bit3 (HD_CAP_SHADOW_MAP) keeps meaning
+// exactly what it meant in round 100 and gates the setter here before any FFI
+// crossing.
+
+/// Resolution domain lower bound (texels per side; mirrors NH3D_SHADOW_RES_MIN
+/// in render3d_common.h). Below this the maximum 5x5 PCF kernel covers a
+/// growing fraction of the map and shadow quality degrades faster than the
+/// knob can tune it.
+pub const HD_SHADOW_RES_MIN: i32 = 128
+/// Resolution domain upper bound (texels per side; mirrors NH3D_SHADOW_RES_MAX
+/// in render3d_common.h). Bounds the texture + staging memory at 16 MiB each
+/// and sits far below typical maxTextureDimension2D device limits. ARBITRARY
+/// integers accepted within [HD_SHADOW_RES_MIN, HD_SHADOW_RES_MAX] - NOT
+/// power-of-two restricted (every consumer is extent-agnostic: nearest/
+/// comparison sampling, uv [0,1] ortho mapping, alignment-derived copy
+/// geometry).
+pub const HD_SHADOW_RES_MAX: i32 = 2048
 
 // ---- Post-round-100 light/volume configurability defaults ------------------
 // Mirror the round-100 C-fixed convention (render3d_common.h): passing these
@@ -261,15 +287,17 @@ pub fn hd_shadow_render(verts: [f32], nv: u64, idx: [u16], ni: u64,
 /// crossing FFI unless the shadow-map capability bit is set, submits through
 /// the service, and returns the C entry's COUNT-form rc UNCHANGED: positive =
 /// number of exact f32 light-space depth samples written (min(max_samples,
-/// HD_SHADOW_RES*HD_SHADOW_RES), row-major over the full 512x512 texture,
-/// NDC-z [0,1] under the documented ortho convention, cleared background
-/// exactly 1.0); 0 = refusal/failure - callers MUST treat 0 as closed. Do NOT
-/// route the result through hd_rc_ok (this entry's 0 means failure, not
-/// success). COPY GEOMETRY (mirrors nh3d_shadow_readback): always the FULL
-/// shadow texture; max_samples only truncates what is exposed - `out` must
-/// hold at least max_samples floats. PRECONDITION: call AFTER
-/// hd_shadow_render whose depths you want to read. Blocks until the copy
-/// completes (C-side device poll).
+/// res*res where res is the CURRENT configured resolution - HD_SHADOW_RES by
+/// default until hd_shadow_set_resolution changes it), row-major over the FULL
+/// shadow texture, NDC-z [0,1] under the documented ortho convention, cleared
+/// background exactly 1.0); 0 = refusal/failure - callers MUST treat 0 as
+/// closed. Do NOT route the result through hd_rc_ok (this entry's 0 means
+/// failure, not success). COPY GEOMETRY (mirrors nh3d_shadow_readback): always
+/// the FULL shadow texture; max_samples only truncates what is exposed - `out`
+/// must hold at least max_samples floats. After a resolution change the C side
+/// resets the staging lane, so the copy always matches the live texture.
+/// PRECONDITION: call AFTER hd_shadow_render whose depths you want to read.
+/// Blocks until the copy completes (C-side device poll).
 pub fn hd_shadow_readback(mut out: Vec<f32>, max_samples: u64) -> i32 needs { niubee.host.NiubeeDepth3d } {
     if !hd_shadow_available() { return 0 }
     if max_samples == 0u64 || out.len() < max_samples { return 0 }
@@ -536,5 +564,32 @@ pub fn hd_shadow_set_eye_dist(dist: f32) -> bool needs { niubee.host.NiubeeDepth
     if !hd_shadow_available() { return false }
     if !(dist > 0.0f32) { return false }
     let rc = NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(dist)
+    hd_rc_ok(rc)
+}
+
+/// Post-round-104: configure the SHADOW MAP RESOLUTION (module state; square
+/// extent in texels per side; DEFAULT HD_SHADOW_RES = 512, byte-identical for
+/// consumers that never call this). Refuses closed BEFORE crossing FFI unless
+/// the shadow-map capability bit is set AND the local domain gate passes
+/// (res within [HD_SHADOW_RES_MIN, HD_SHADOW_RES_MAX] = [128, 2048] - the
+/// AUTHORITATIVE numeric validation lives C-side as the single source of truth,
+/// rc 1 maps to false here). PRE-CREATION: when the shadow resources are not
+/// live yet, a successful set only records the resolution (no GPU work) and the
+/// later creation builds at it - the init-time configuration route. LIVE
+/// RESIZE: a successful set recreates the texture + view, rebuilds every
+/// captured bind group BEFORE any draw can observe the new state (rollback-safe
+/// - any failure leaves the old state untouched), resets the readback staging
+/// lane (hd_shadow_readback then copies the NEW extent), and clears the new
+/// target all-lit (invalidation policy - same as hd_shadow_set_light /
+/// hd_shadow_set_volume / hd_shadow_set_eye_dist). PCF retuning: the PCFP texel
+/// flows from this state per draw/viz call, so at fixed radius the world-space
+/// penumbra width scales as 1/resolution (callers wanting fixed world softness
+/// scale the radius proportionally). PRECONDITION: call AFTER host init + atlas
+/// upload (the capability gate probes). Returns true only for the documented
+/// success rc.
+pub fn hd_shadow_set_resolution(res: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if res < HD_SHADOW_RES_MIN || res > HD_SHADOW_RES_MAX { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_set_resolution_3d(res)
     hd_rc_ok(rc)
 }

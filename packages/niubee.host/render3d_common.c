@@ -136,11 +136,29 @@ static WGPUBuffer g_3d_dsvb = NULL;
 // retry-spam wgpuDeviceCreate* calls.
 static int g_3d_sh_ready = 0;
 static int g_3d_sh_failed = 0;
-static WGPUTexture g_3d_shtex = NULL;      // 512x512 Depth32Float light-POV target
+static WGPUTexture g_3d_shtex = NULL;      // res x res Depth32Float light-POV target
 static WGPUTextureView g_3d_shview = NULL;
 static WGPURenderPipeline g_3d_shpipe = NULL; // depth-only (fragment-less) pipeline
 static WGPUBuffer g_3d_shub = NULL;        // 64B uniform: mat4x4f light view-proj
 static WGPUBindGroup g_3d_shbg = NULL;
+// Post-round-104 resolution knob: the CURRENT square shadow-map extent in
+// texels per side. INITIALIZES to NH3D_SHADOW_RES - consumers that never call
+// nh3d_shadow_set_resolution are byte-identical. Every consumer of the extent
+// reads THIS state (texture creation, staging sizing, readback geometry, PCFP
+// texel upload) - one source of truth. nh3d_shadow_set_resolution is the only
+// writer; it resets every dependent lane (see its lifecycle documentation).
+static uint32_t g_3d_sh_res = NH3D_SHADOW_RES;
+// Post-round-104: the four bind group layouts whose bind groups CAPTURE
+// g_3d_shview (main pipeline / binary viz / PCF main / viz-PCF). Each lane's
+// ensure stores its layout here at creation (additive one-liner); the resize
+// path rebuilds the capturing bind groups from these stored layouts so no
+// stale view handle can survive into a draw. The layouts themselves are
+// resolution-INDEPENDENT (they describe binding types, not extents), so they
+// survive a resize untouched.
+static WGPUBindGroupLayout g_3d_main_blay = NULL;
+static WGPUBindGroupLayout g_3d_sv_blay = NULL;
+static WGPUBindGroupLayout g_3d_pcf_blay = NULL;
+static WGPUBindGroupLayout g_3d_svp_blay = NULL;
 
 // Shadow-readback staging (round 100): mirrors the R99 readback state shape,
 // sized from the SHADOW texture's own dimensions (never the host's).
@@ -309,6 +327,9 @@ static int nh3d_ensure(const Nh3dHost *h) {
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     bld.entries = be; bld.entryCount = 6;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+    // Post-round-104: store the layout for the resize path's bind-group
+    // rebuild (g_3d_bg captures g_3d_shview at binding 3).
+    g_3d_main_blay = blay;
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
     WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
@@ -504,14 +525,16 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
     // fails THIS draw closed (rc 1 - the same creation-error class as any
     // other; the lazy pipeline never touches the default path). The PCFP
     // uniform upload carries the effective radius + the shadow map's texel
-    // size (one source of truth: NH3D_SHADOW_RES).
+    // size (one source of truth: g_3d_sh_res - post-round-104 module state,
+    // NH3D_SHADOW_RES by default, so consumers that never call
+    // nh3d_shadow_set_resolution are byte-identical).
     WGPURenderPipeline pipe = g_3d_pipe;
     if (g_3d_pcf_on) {
         if (!nh3d_pcf_ensure(h)) return 1;
         pipe = g_3d_pipe_pcf;
         float pub[2];
         pub[0] = g_3d_pcf_r;
-        pub[1] = 1.0f / (float)NH3D_SHADOW_RES;
+        pub[1] = 1.0f / (float)g_3d_sh_res;
         wgpuQueueWriteBuffer(h->queue, g_3d_pcfub, 0, pub, 8u);
     }
     // Round-104: upload the CURRENT comparison bias into the shared BiasU
@@ -822,7 +845,11 @@ static int nh3d_shadow_ensure_core(const Nh3dHost *h) {
     if (g_3d_sh_failed) return 0;
     if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
-    td.size = (WGPUExtent3D){ .width = NH3D_SHADOW_RES, .height = NH3D_SHADOW_RES, .depthOrArrayLayers = 1 };
+    // Post-round-104: the extent comes from g_3d_sh_res (module state;
+    // NH3D_SHADOW_RES by default - byte-neutral for consumers that never call
+    // nh3d_shadow_set_resolution). A pre-creation set_resolution records the
+    // desired extent here; a live resize recreates the texture instead.
+    td.size = (WGPUExtent3D){ .width = g_3d_sh_res, .height = g_3d_sh_res, .depthOrArrayLayers = 1 };
     td.format = WGPUTextureFormat_Depth32Float;
     // Same usage triple as the scene depth texture (R98/R99 sanctioned bits):
     // RenderAttachment for the depth-only pass, TextureBinding for the
@@ -1007,8 +1034,11 @@ static int nh3d_shr_ensure(const Nh3dHost *h) {
     if (g_3d_shr_ready) return 1;
     if (!nh3d_ensure(h)) return 0;
     if (g_3d_shtex == NULL) return 0;
-    uint32_t bpr = ((NH3D_SHADOW_RES * 4u + NH3D_COPY_BYTES_PER_ROW_ALIGN - 1u) / NH3D_COPY_BYTES_PER_ROW_ALIGN) * NH3D_COPY_BYTES_PER_ROW_ALIGN;
-    uint64_t size = (uint64_t)bpr * (uint64_t)NH3D_SHADOW_RES;
+    // Post-round-104: sized from g_3d_sh_res (the CURRENT resolution); the
+    // resize setter RESETS this lane so a later ensure always matches the
+    // live texture's extent.
+    uint32_t bpr = ((g_3d_sh_res * 4u + NH3D_COPY_BYTES_PER_ROW_ALIGN - 1u) / NH3D_COPY_BYTES_PER_ROW_ALIGN) * NH3D_COPY_BYTES_PER_ROW_ALIGN;
+    uint64_t size = (uint64_t)bpr * (uint64_t)g_3d_sh_res;
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
     bd.size = size;
     bd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
@@ -1026,7 +1056,9 @@ int nh3d_shadow_readback(const Nh3dHost *h, float *out, uint64_t max_samples) {
     // samples written).
     if (h == NULL || h->device == NULL || h->queue == NULL) return 0;
     if (out == NULL || max_samples == 0) return 0;
-    uint64_t total = (uint64_t)NH3D_SHADOW_RES * (uint64_t)NH3D_SHADOW_RES;
+    // Post-round-104: the sample count derives from g_3d_sh_res (the CURRENT
+    // resolution), matching the staging buffer's ensure-time sizing.
+    uint64_t total = (uint64_t)g_3d_sh_res * (uint64_t)g_3d_sh_res;
     if (total > 0x7FFFFFFFu) return 0;
     if (!nh3d_shadow_ensure(h)) return 0;
     if (!nh3d_shr_ensure(h)) return 0;
@@ -1046,8 +1078,8 @@ int nh3d_shadow_readback(const Nh3dHost *h, float *out, uint64_t max_samples) {
     dst.buffer = g_3d_shrb;
     dst.layout.offset = 0;
     dst.layout.bytesPerRow = g_3d_shr_bpr;
-    dst.layout.rowsPerImage = NH3D_SHADOW_RES;
-    WGPUExtent3D extent = { .width = NH3D_SHADOW_RES, .height = NH3D_SHADOW_RES, .depthOrArrayLayers = 1 };
+    dst.layout.rowsPerImage = g_3d_sh_res;
+    WGPUExtent3D extent = { .width = g_3d_sh_res, .height = g_3d_sh_res, .depthOrArrayLayers = 1 };
     wgpuCommandEncoderCopyTextureToBuffer(enc, &src, &dst, &extent);
     WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
@@ -1135,6 +1167,9 @@ static int nh3d_sviz_ensure(const Nh3dHost *h) {
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     bld.entries = be; bld.entryCount = 3;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+    // Post-round-104: store the layout for the resize path's bind-group
+    // rebuild (g_3d_svbg captures g_3d_shview at binding 0).
+    g_3d_sv_blay = blay;
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
     WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
@@ -1420,6 +1455,210 @@ int nh3d_shadow_set_eye_dist(const Nh3dHost *h, float dist) {
     // and !(dist < far) refuses an eye beyond the far plane (origin clipped).
     if (!(dist > g_3d_sh_near) || !(dist < g_3d_sh_far)) return 1;
     g_3d_eye_dist = dist;
+    if (nh3d_shadow_clear_all_lit(h) != 0) return 1;
+    return 0;
+}
+
+// ---- Shadow-map RESOLUTION configurability (post-round-104 follow-up) -------
+// See render3d_common.h for the full contract (domain, pre-creation vs live
+// semantics, rollback discipline, invalidation policy). The four rebind
+// helpers below mirror their lanes' ensure-time bind group entries EXACTLY
+// (same bindings/resources/sizes) but read the CURRENT g_3d_shview - the
+// duplication is the house additive-only pattern (the round-103 viz/viz-PCF
+// probe-processing duplication precedent): the ensure functions stay untouched
+// apart from the one-line layout store each gained. Each helper returns the
+// new bind group or NULL (lane not live is checked by the CALLER via the ready
+// flag, so a NULL from a called helper means creation failure - the caller
+// fails closed and rolls back).
+
+/// Post-round-104: rebuild the MAIN pipeline's bind group (g_3d_bg) capturing
+/// `nview` - the NEW shadow view passed EXPLICITLY (NOT the g_3d_shview global:
+/// the caller swaps the globals only AFTER every rebuild succeeds, so reading
+/// the global here would capture the OLD view - the stale-handle trap family
+/// this design exists to avoid; the first wiring had exactly that bug and the
+/// check script's post-resize draw witness caught it as a real-Metal
+/// "Texture has been destroyed" submit abort). Mirrors nh3d_ensure's ge[6]
+/// exactly.
+static WGPUBindGroup nh3d_rebind_main(const Nh3dHost *h, WGPUTextureView nview) {
+    if (!g_3d_ready || g_3d_main_blay == NULL) return NULL;
+    if (g_3d_ubuf == NULL || h->atlas_view == NULL || h->sampler == NULL) return NULL;
+    if (nview == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL) return NULL;
+    WGPUBindGroupEntry ge[6];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = nview };
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_3d_main_blay; bgd.entries = ge; bgd.entryCount = 6;
+    return wgpuDeviceCreateBindGroup(h->device, &bgd);
+}
+
+/// Post-round-104: rebuild the binary VIZ bind group (g_3d_svbg) capturing
+/// `nview` (explicit - see nh3d_rebind_main's note). Mirrors nh3d_sviz_ensure's
+/// ge[3] exactly.
+static WGPUBindGroup nh3d_rebind_sviz(const Nh3dHost *h, WGPUTextureView nview) {
+    if (!g_3d_sv_ready || g_3d_sv_blay == NULL) return NULL;
+    if (nview == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL) return NULL;
+    WGPUBindGroupEntry ge[3];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .textureView = nview };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .sampler = g_3d_svsamp };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_3d_sv_blay; bgd.entries = ge; bgd.entryCount = 3;
+    return wgpuDeviceCreateBindGroup(h->device, &bgd);
+}
+
+/// Post-round-104: rebuild the PCF main pipeline's bind group (g_3d_pcfbg)
+/// capturing `nview` (explicit - see nh3d_rebind_main's note). Mirrors
+/// nh3d_pcf_ensure's ge[7] exactly.
+static WGPUBindGroup nh3d_rebind_pcf(const Nh3dHost *h, WGPUTextureView nview) {
+    if (!g_3d_pcf_ready || g_3d_pcf_blay == NULL) return NULL;
+    if (g_3d_ubuf == NULL || h->atlas_view == NULL || h->sampler == NULL) return NULL;
+    if (nview == NULL || g_3d_svsamp == NULL || g_3d_pcfub == NULL || g_3d_biasub == NULL) return NULL;
+    WGPUBindGroupEntry ge[7];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = nview };
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_pcfub, .offset = 0, .size = 8 };
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_3d_pcf_blay; bgd.entries = ge; bgd.entryCount = 7;
+    return wgpuDeviceCreateBindGroup(h->device, &bgd);
+}
+
+/// Post-round-104: rebuild the viz-PCF bind group (g_3d_svp_bg) capturing
+/// `nview` (explicit - see nh3d_rebind_main's note). Mirrors nh3d_svizp_ensure's
+/// ge[4] exactly.
+static WGPUBindGroup nh3d_rebind_svizp(const Nh3dHost *h, WGPUTextureView nview) {
+    if (!g_3d_svp_ready || g_3d_svp_blay == NULL) return NULL;
+    if (nview == NULL || g_3d_svsamp == NULL || g_3d_svp_ub == NULL || g_3d_biasub == NULL) return NULL;
+    WGPUBindGroupEntry ge[4];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .textureView = nview };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .sampler = g_3d_svsamp };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = g_3d_svp_ub, .offset = 0, .size = 8 };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_3d_svp_blay; bgd.entries = ge; bgd.entryCount = 4;
+    return wgpuDeviceCreateBindGroup(h->device, &bgd);
+}
+
+/// Post-round-104: configure the SHADOW MAP RESOLUTION (module state; square
+/// extent in texels per side). See render3d_common.h for the full contract.
+/// Fail-closed validation BEFORE any state mutation or GPU work: a refusal
+/// leaves the module state byte-identical and touches no resource (verified
+/// element-wise in scripts/host-depth-check.sh section P). The LIVE path is
+/// rollback-safe: the new texture/view are built and every capturing bind
+/// group rebuilt BEFORE the globals swap, so any failure releases the new
+/// objects, restores the recorded resolution, and leaves the old texture /
+/// view / bind groups untouched - a stale view handle can never survive into
+/// a draw (the abort-trap family this design exists to avoid). The lifecycle
+/// was pre-verified on real Metal via a standalone probe before wiring
+/// (scripts/host-depth-check.sh header record).
+int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
+    // Fail-closed refusals BEFORE any mutation: NULL host/device/queue, or a
+    // resolution outside [NH3D_SHADOW_RES_MIN, NH3D_SHADOW_RES_MAX]. The int
+    // parameter makes negative values representable; they refuse closed (no
+    // wraparound into the u32 domain).
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (res < (int)NH3D_SHADOW_RES_MIN || res > (int)NH3D_SHADOW_RES_MAX) return 1;
+    uint32_t new_res = (uint32_t)res;
+    uint32_t old_res = g_3d_sh_res;
+    // PRE-CREATION path: the shadow resources are not live yet - record the
+    // desired resolution only (no GPU work); the later creation builds at it
+    // and its creation-time clear covers invalidation. This is the init-time
+    // configuration route (no runtime surgery needed).
+    if (!g_3d_sh_ready) {
+        g_3d_sh_res = new_res;
+        return 0;
+    }
+    // --- LIVE resize path -------------------------------------------------
+    // Step 1: build the new texture + view at the new extent (the old ones
+    // stay live and valid until every rebuild succeeds).
+    WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
+    td.size = (WGPUExtent3D){ .width = new_res, .height = new_res, .depthOrArrayLayers = 1 };
+    td.format = WGPUTextureFormat_Depth32Float;
+    // Same format+usage triple as the creation path (and the scene depth
+    // texture): RenderAttachment | TextureBinding | CopySrc.
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopySrc;
+    WGPUTexture ntex = wgpuDeviceCreateTexture(h->device, &td);
+    if (ntex == NULL) { g_3d_sh_res = old_res; return 1; }
+    WGPUTextureView nview = wgpuTextureCreateView(ntex, NULL);
+    if (nview == NULL) {
+        wgpuTextureDestroy(ntex);
+        wgpuTextureRelease(ntex);
+        g_3d_sh_res = old_res;
+        return 1;
+    }
+    // Step 2: rebuild EVERY live bind group that captures the shadow view
+    // with the NEW view (stored layouts; mirrored entries). Any failure
+    // rolls back completely (old state untouched).
+    WGPUBindGroup nb[4] = { NULL, NULL, NULL, NULL };
+    int ok = 1;
+    if (g_3d_ready)     { nb[0] = nh3d_rebind_main(h, nview);  ok = ok && (nb[0] != NULL); }
+    if (ok && g_3d_sv_ready)   { nb[1] = nh3d_rebind_sviz(h, nview);  ok = ok && (nb[1] != NULL); }
+    if (ok && g_3d_pcf_ready)  { nb[2] = nh3d_rebind_pcf(h, nview);   ok = ok && (nb[2] != NULL); }
+    if (ok && g_3d_svp_ready)  { nb[3] = nh3d_rebind_svizp(h, nview); ok = ok && (nb[3] != NULL); }
+    if (!ok) {
+        // Rollback: release everything built during this call; the old
+        // texture / view / bind groups were never touched; restore the
+        // recorded resolution (fail closed: NO mutation on failure).
+        for (int k = 0; k < 4; k++) {
+            if (nb[k] != NULL) wgpuBindGroupRelease(nb[k]);
+        }
+        wgpuTextureViewRelease(nview);
+        wgpuTextureDestroy(ntex);
+        wgpuTextureRelease(ntex);
+        g_3d_sh_res = old_res;
+        return 1;
+    }
+    // Step 3: swap the globals (texture, view, resolution) and install the
+    // rebuilt bind groups. From here on every consumer reads the new state.
+    WGPUBindGroup olds[4] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg };
+    WGPUTexture otex = g_3d_shtex;
+    WGPUTextureView oview = g_3d_shview;
+    g_3d_shtex = ntex;
+    g_3d_shview = nview;
+    g_3d_sh_res = new_res;
+    if (g_3d_ready)    g_3d_bg = nb[0];
+    if (g_3d_sv_ready) g_3d_svbg = nb[1];
+    if (g_3d_pcf_ready) g_3d_pcfbg = nb[2];
+    if (g_3d_svp_ready) g_3d_svp_bg = nb[3];
+    // Step 4: release the replaced objects - bind groups FIRST (they reference
+    // the old view), then the old view, then destroy+release the old texture.
+    // wgpu refcounts keep any in-flight submitted work safe (command buffers
+    // hold their own references until execution completes); single-threaded-
+    // main guarantees no encoder is mid-build here.
+    if (olds[0] != NULL) wgpuBindGroupRelease(olds[0]);
+    if (olds[1] != NULL) wgpuBindGroupRelease(olds[1]);
+    if (olds[2] != NULL) wgpuBindGroupRelease(olds[2]);
+    if (olds[3] != NULL) wgpuBindGroupRelease(olds[3]);
+    if (oview != NULL) wgpuTextureViewRelease(oview);
+    if (otex != NULL) { wgpuTextureDestroy(otex); wgpuTextureRelease(otex); }
+    // Step 5: reset the readback staging lane (its buffer was sized from the
+    // OLD resolution): destroy+release it and clear the ready flag so the next
+    // nh3d_shadow_readback recreates it from g_3d_sh_res (matching the live
+    // texture). No readback can be in flight (single-threaded-main; the
+    // readback entry maps/unmaps synchronously within its own call).
+    if (g_3d_shr_ready && g_3d_shrb != NULL) {
+        wgpuBufferDestroy(g_3d_shrb);
+        wgpuBufferRelease(g_3d_shrb);
+    }
+    g_3d_shrb = NULL;
+    g_3d_shr_ready = 0;
+    g_3d_shr_bpr = 0;
+    g_3d_shr_size = 0;
+    // Step 6: INVALIDATION POLICY - clear the NEW target to all-lit (same
+    // policy as the light/volume/eye-distance setters: stale shadows at a
+    // different texel density are worse than all-lit). The new texture's
+    // content is undefined until this clear lands; on failure the new
+    // resolution stays configured (state + resources consistently new) and
+    // the map content stays undefined until the next shadow render with
+    // clear_first=1 - mirrors the setters' post-update clear-failure caveat
+    // (g_3d_sh_cfg_failed makes the failure sticky, no retry-spam).
     if (nh3d_shadow_clear_all_lit(h) != 0) return 1;
     return 0;
 }
@@ -1928,6 +2167,9 @@ static int nh3d_pcf_ensure(const Nh3dHost *h) {
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     bld.entries = be; bld.entryCount = 7;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+    // Post-round-104: store the layout for the resize path's bind-group
+    // rebuild (g_3d_pcfbg captures g_3d_shview at binding 3).
+    g_3d_pcf_blay = blay;
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
     WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
@@ -2053,6 +2295,9 @@ static int nh3d_svizp_ensure(const Nh3dHost *h) {
     WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
     bld.entries = be; bld.entryCount = 4;
     WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+    // Post-round-104: store the layout for the resize path's bind-group
+    // rebuild (g_3d_svp_bg captures g_3d_shview at binding 0).
+    g_3d_svp_blay = blay;
     WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
     pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
     WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
@@ -2139,10 +2384,11 @@ int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes
     if (!isfinite(radius) || radius < NH3D_PCF_RADIUS_MIN || radius > NH3D_PCF_RADIUS_MAX) return 1;
     if (!nh3d_svizp_ensure(h)) return 1;
     // Upload the PCF params (effective radius rounded half-up + the shadow
-    // map's texel size from the module constant - one source of truth).
+    // map's texel size from g_3d_sh_res - one source of truth; post-round-104
+    // module state, NH3D_SHADOW_RES by default).
     float pub[2];
     pub[0] = (float)(int)(radius + 0.5f);
-    pub[1] = 1.0f / (float)NH3D_SHADOW_RES;
+    pub[1] = 1.0f / (float)g_3d_sh_res;
     wgpuQueueWriteBuffer(h->queue, g_3d_svp_ub, 0, pub, 8u);
     // Round-104: upload the CURRENT comparison bias (the PCFP per-call pattern;
     // nh3d_svizp_ensure guarantees g_3d_biasub exists). Default = the round-100

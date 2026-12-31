@@ -224,7 +224,27 @@ int nh3d_depth_readback(const Nh3dHost *h, float *out, uint64_t max_samples);
 //     (fail-closed validation failures) mutate NOTHING and touch no GPU
 //     resource. Setting a value equal to the current one still clears (any
 //     successful set is a full reset; predictable over clever).
-#define NH3D_SHADOW_RES 512u          // shadow map resolution (square, independent of the scene target)
+#define NH3D_SHADOW_RES 512u          // DEFAULT shadow map resolution (square, independent of the scene
+                                      // target). CONFIGURABLE since the post-round-104 resolution-knob
+                                      // follow-up via nh3d_shadow_set_resolution (module state
+                                      // g_3d_sh_res initializes to this constant - consumers that never
+                                      // call the setter are byte-identical).
+/// Resolution domain bounds (square extent, texels per side; mirrored by
+/// HD_SHADOW_RES_MIN/MAX in host_depth.blood). ARBITRARY integers accepted -
+/// NOT restricted to powers of two: every consumer of the shadow texture is
+/// extent-agnostic (nearest/comparison sampling has no filtering or mipmap
+/// requirement, the ortho projection maps to uv [0,1] at any extent, and the
+/// readback copy geometry derives bytesPerRow from the 256-byte alignment for
+/// ANY width). Bounds rationale: the 128 floor keeps the maximum 5x5 PCF
+/// kernel a small fraction of the map (5/128 ~ 3.9% per axis - below that,
+/// shadow quality degrades faster than the knob can tune it) and keeps the
+/// readback witness meaningful; the 2048 cap bounds the texture + staging
+/// memory at 16 MiB each (2048^2 * Depth32Float) and sits far below typical
+/// maxTextureDimension2D device limits (probed: 8192 on macOS arm64 /
+/// wgpu-native v29). Out-of-domain / negative values are refused closed
+/// (predictability over clamping - the nh3d_shadow_set_bias convention).
+#define NH3D_SHADOW_RES_MIN 128u
+#define NH3D_SHADOW_RES_MAX 2048u
 #define NH3D_SHADOW_EYE_DIST 24.0f    // light eye distance along L from the origin
 #define NH3D_SHADOW_ORTHO_HALF 8.0f   // ortho half-extent (light-space x/y)
 #define NH3D_SHADOW_NEAR 8.0f         // ortho near (view distance)
@@ -275,10 +295,14 @@ int nh3d_shadow_render(const Nh3dHost *h, const float *verts, uint64_t nv,
 /// contract exactly - full-texture copy geometry, 256-aligned bytesPerRow,
 /// submit-then-map-then-poll fence ordering (both abort-trap classes avoided),
 /// COUNT-form return (positive = samples written min(max_samples,
-/// NH3D_SHADOW_RES*NH3D_SHADOW_RES); 0 = failure/refusal, callers MUST treat
-/// 0 as closed), INT32_MAX guard - but sized from the SHADOW texture's own
-/// dimensions, never the host's. REQUIRES caps bit3. Single-threaded-main
-/// assumption matches the rest of the module.
+/// res*res where res is the CURRENT configured resolution - the default
+/// NH3D_SHADOW_RES until nh3d_shadow_set_resolution changes it); 0 =
+/// failure/refusal, callers MUST treat 0 as closed), INT32_MAX guard - but
+/// sized from the SHADOW texture's own dimensions, never the host's. The
+/// staging buffer is sized from the CURRENT resolution at lazy-ensure time and
+/// RESET by nh3d_shadow_set_resolution (so a readback after a resize always
+/// sees a staging buffer matching the live texture). REQUIRES caps bit3.
+/// Single-threaded-main assumption matches the rest of the module.
 int nh3d_shadow_readback(const Nh3dHost *h, float *out, uint64_t max_samples);
 
 /// U2 GPU shadow map (round 100) debug visualization: renders one small
@@ -451,6 +475,64 @@ int nh3d_shadow_set_bias(const Nh3dHost *h, float bias);
 /// shadows). Single-threaded-main assumption matches the rest of the module.
 int nh3d_shadow_set_eye_dist(const Nh3dHost *h, float dist);
 
+// ---- Shadow-map RESOLUTION configurability (post-round-104 follow-up) -------
+// The last hardcoded shadow-state knob: NH3D_SHADOW_RES was a creation-time
+// constant baked into the shadow texture's extent AND into every bind group
+// that captures the shadow view (the R104 gap-analysis top item, deferred then
+// as "lifecycle surgery, abort-trap family"). This entry makes the resolution
+// configurable AT RUNTIME with the campaign's safety discipline: the resize
+// path recreates the texture + view, REBUILDS every captured bind group
+// (main pipeline g_3d_bg, binary viz g_3d_svbg, PCF main g_3d_pcfbg, viz-PCF
+// g_3d_svp_bg) BEFORE any draw can observe the new state, releases the old
+// resources only after every rebuild succeeded, resets the readback staging
+// lane, and clears the new target all-lit (invalidation policy). Any failure
+// mid-resize rolls back COMPLETELY (old texture/view/bind groups untouched,
+// recorded resolution restored) - a stale view handle can never survive into a
+// draw (the trap family this design exists to avoid). The lifecycle was
+// PRE-VERIFIED on macOS arm64 / wgpu-native v29 via a standalone real-Metal
+// probe BEFORE wiring (texture recreation incl. NPOT extents, bind-group
+// rebuild order, release order, draw-after-resize sampling, staging reset,
+// repeated churn; recorded in scripts/host-depth-check.sh's header).
+// CAP-BIT DECISION (round-101/102/103/104 precedent): NO new capability bit -
+// the resize adds no new resource/usage/pipeline SHAPE (the recreated texture
+// carries the SAME format+usage triple; the rebuilt bind groups use the SAME
+// layouts), so cap bit3 keeps meaning exactly what it meant in round 100.
+// BEHAVIOR NEUTRALITY: the module state initializes to NH3D_SHADOW_RES -
+// consumers that never call this entry are byte-identical.
+
+/// Post-round-104: configure the SHADOW MAP RESOLUTION (module state; square
+/// extent in texels per side). DEFAULT NH3D_SHADOW_RES (512) = the round-100
+// constant - byte-neutral for consumers that never call this. DOMAIN: finite
+// integers within [NH3D_SHADOW_RES_MIN, NH3D_SHADOW_RES_MAX] = [128, 2048];
+// ARBITRARY values accepted (not power-of-two restricted - see the bounds
+// rationale above); out-of-domain values are refused closed (NOT clamped -
+// predictability over cleverness, the nh3d_shadow_set_bias convention).
+/// SEMANTICS - PRE-CREATION: when the shadow resources are not live yet (no
+/// draw / caps probe has run), a successful set ONLY records the resolution -
+/// no GPU work - and the later creation (nh3d_shadow_ensure_core) builds the
+/// texture at it (its creation-time clear covers invalidation). This gives
+/// callers an init-time resolution choice without runtime surgery.
+/// SEMANTICS - LIVE RESIZE: when the resources ARE live, a successful set
+/// performs the full rollback-safe lifecycle documented on the section note
+/// (recreate + rebuild + release + staging reset + clear). ANY successful set
+/// is a FULL RESET even when the value equals the current one (predictable,
+/// mirroring the light/volume setters' equal-value policy). INVALIDATION
+/// POLICY: the new target is cleared to 1.0 (all-lit) exactly like the
+/// light/volume/eye-distance setters - stale shadows at a different texel
+/// density are worse than all-lit. PCFP TEXEL: the tap offset unit flows from
+/// this state through the PCFP uniform per draw/viz call (no shader change),
+/// so PCF softness retunes automatically (fixed radius -> world-space
+/// penumbra width scales as 1/resolution). FAIL-CLOSED REFUSALS (documented
+/// rc form): NULL host/device/queue, or res outside [128, 2048] -> rc 1 with
+/// NO state mutation and NO GPU work (verified element-wise in
+/// scripts/host-depth-check.sh). Returns 0 on success, 1 on refusal (or on a
+/// post-resize clear failure - the new resolution stays configured and every
+/// bind group already references the new texture, but the map content is
+/// undefined until the next shadow render with clear_first=1; mirrors the
+/// light/volume setters' post-update clear-failure caveat). Single-threaded-
+/// main assumption matches the rest of the module.
+int nh3d_shadow_set_resolution(const Nh3dHost *h, int res);
+
 // ---- U2 core-mediated depth-consuming post-FX (round 102): depth fog ------
 // The flagship consumer of the signed-off depth channel as a POST-FX input: a
 // full-screen-quad pass that consumes the SCENE depth texture INSIDE a second
@@ -605,17 +687,22 @@ int nh3d_postfx_depth_fog(const Nh3dHost *h, float density,
 // allow up to 1024^2 taps, far beyond any useful softness and the unrolled-
 // guard shader shape below). Fractional inputs round (0.4 -> 0, 0.5 -> 1,
 // 1.4 -> 1, 1.5 -> 2); out-of-domain / non-finite values are refused closed.
-// PCF TEXEL SIZE (post-round-103 state-knob follow-up - DEFERRED decision):
-// the tap offset unit (PCFP.texel = 1/NH3D_SHADOW_RES) is NOT exposed as a
-// knob. It derives from NH3D_SHADOW_RES, a creation-time constant baked into
-// the shadow texture's extent AND into every bind group that captures the
-// shadow view; exposing it would require runtime texture resizing plus
-// rebuilding all captured bind groups - lifecycle surgery beyond an additive
-// state knob (and squarely in the abort-trap family the round-103 dedicated-
-// buffer lesson warns about). The value already flows through the PCFP
-// uniform, so a future resize-capable refactor only changes the C-side source
-// of the texel field - no shader change. Deferred with documentation per the
-// gap-analysis instruction; do not attempt without that refactor.
+// PCF TEXEL SIZE (post-round-103 deferred decision - RESOLVED by the
+// post-round-104 resolution knob): the tap offset unit (PCFP.texel =
+// 1/resolution) used to derive from NH3D_SHADOW_RES, a creation-time constant
+// baked into the shadow texture's extent AND into every bind group that
+// captures the shadow view. nh3d_shadow_set_resolution (below) now makes the
+// resolution configurable at runtime: the C-side source of the texel field is
+// the g_3d_sh_res module state (uploaded per draw/viz call through the PCFP
+// uniform - NO shader change), and the resize path recreates the texture +
+// view and rebuilds every captured bind group BEFORE any draw can observe the
+// new state (the abort-trap discipline; standalone real-Metal pre-verification
+// probe recorded in scripts/host-depth-check.sh's header). Consequence for
+// tuning: at a FIXED radius the world-space penumbra width scales as 1/
+// resolution (more texels per world unit at higher resolution - sharper
+// shadows); callers wanting a fixed world-space softness across resolutions
+// scale the radius proportionally (radius_texels ~ desired_world_width *
+// resolution / (2 * ortho_half)).
 //
 // CAP-BIT DECISION (round 103; follows the round-101/102 precedent): NO new
 // capability bit. PCF adds no new resource/usage SHAPE on any pre-existing
