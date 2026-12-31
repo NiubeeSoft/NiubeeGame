@@ -160,8 +160,20 @@ fn sss_rebuild(vec: Vec<u64>) -> Option<World> {
 }
 
 /// Blend two rebuilt worlds' position lanes by alpha (the web renderer's lane
-/// set: player x/y, platform x/y, entity x/y); every other lane takes the newer
-/// snapshot wholesale.
+/// set: player x/y, platform x/y, entity x/y). Round 97 fix (defect found by the
+/// round-96 session-lifecycle primitive audit): indices present only in the NEWER
+/// snapshot now SNAP IN wholesale (struct plus the parallel lane arrays) and the
+/// counts rise on growth - previously those indices were iterated but skipped and
+/// the returned world kept the older count, so platforms/entities existing only
+/// in the newer endpoint vanished from interior brackets (repro: seed an ent_n=2
+/// world at tick 0, arrive a well-formed ent_n=4 world at tick 5 - ingest accepts
+/// because the guard refuses ent_n SHRINK only - then render a target interior to
+/// (0,5): the interpolated world came back ent_n=2 with entities 2-3 absent
+/// despite the newer endpoint holding them). Shrink keeps the older extras
+/// (pre-existing conservative behavior; plat_n shrink is not ingest-guarded).
+/// Non-position lanes of SHARED indices keep the older side (established
+/// interpolation semantics, unchanged; the previous doc comment's "every other
+/// lane takes the newer snapshot wholesale" never described the code).
 fn sss_blend(mut wa: World, wb: World, alpha: f32) -> World {
     wa.player.x = wa.player.x + (wb.player.x - wa.player.x) * alpha
     wa.player.y = wa.player.y + (wb.player.y - wa.player.y) * alpha
@@ -170,17 +182,34 @@ fn sss_blend(mut wa: World, wb: World, alpha: f32) -> World {
         if j < wa.plat_n {
             wa.plats[j].x = wa.plats[j].x + (wb.plats[j].x - wa.plats[j].x) * alpha
             wa.plats[j].y = wa.plats[j].y + (wb.plats[j].y - wa.plats[j].y) * alpha
+        } else {
+            // Snap-in: newer-only platform materializes wholesale with its
+            // parallel lanes (no older endpoint exists to interpolate from).
+            wa.plats[j] = wb.plats[j]
+            wa.plat_vx[j] = wb.plat_vx[j]
+            wa.plat_lo[j] = wb.plat_lo[j]
+            wa.plat_hi[j] = wb.plat_hi[j]
+            wa.plat_dx[j] = wb.plat_dx[j]
         }
         j = j + 1u64
     }
+    if wb.plat_n > wa.plat_n { wa.plat_n = wb.plat_n }
     let e = 0u64
     while e < wb.ent_n {
         if e < wa.ent_n {
             wa.ents[e].x = wa.ents[e].x + (wb.ents[e].x - wa.ents[e].x) * alpha
             wa.ents[e].y = wa.ents[e].y + (wb.ents[e].y - wa.ents[e].y) * alpha
+        } else {
+            // Snap-in: newer-only entity materializes wholesale with its
+            // parallel lanes.
+            wa.ents[e] = wb.ents[e]
+            wa.ent_lo[e] = wb.ent_lo[e]
+            wa.ent_hi[e] = wb.ent_hi[e]
+            wa.ent_speed[e] = wb.ent_speed[e]
         }
         e = e + 1u64
     }
+    if wb.ent_n > wa.ent_n { wa.ent_n = wb.ent_n }
     return wa
 }
 

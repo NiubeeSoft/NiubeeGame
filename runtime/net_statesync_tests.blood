@@ -232,3 +232,121 @@ test "net statesync: mismatched tick field vs lane 11 refuses without mutation" 
     if expect.is_none() { assert false }
     assert world_fingerprint(at.unwrap_or(new_world())) == world_fingerprint(expect.unwrap_or(new_world()))
 }
+
+// Round 97 regression pins for the sss_blend snap-in fix (defect found by the
+// round-96 session-lifecycle primitive audit): indices present only in the NEWER
+// snapshot of an interior blend bracket used to be iterated but skipped, and the
+// returned world kept the older count - newer-only platforms/entities vanished
+// mid-bracket. The fix snaps them in wholesale (struct + parallel lane arrays)
+// and raises counts on growth; shrink keeps the older extras (pre-existing
+// conservative behavior; plat_n shrink is not ingest-guarded).
+
+fn sss_grow_world(nents: u64, tick: u64) -> World {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let i = 0u64
+    while i < nents {
+        spawn_ent(mut w, 300.0f32 + i.to_f32() * 10.0f32, 240.0f32, 10.0f32, 0.0f32)
+        i = i + 1u64
+    }
+    w.tick = tick
+    return w
+}
+
+test "net statesync: entity growth snaps in newer-only entities wholesale" {
+    // The audit repro: seed ent_n=2 at tick 0, arrive a well-formed ent_n=4 at
+    // tick 5 (ingest accepts - the guard refuses ent_n SHRINK only), render an
+    // interior target (alpha = 2/5 = 0.4).
+    let wa = sss_grow_world(2u64, 0u64)
+    let wb = sss_grow_world(4u64, 5u64)
+    // Move shared entity 0 so the blend midpoint is distinguishable from both
+    // endpoints; give newer-only entities 2-3 unmistakable wholesale values
+    // (positions, velocities, and parallel lanes) that no blend could produce.
+    wb.ents[0].x = wb.ents[0].x + 50.0f32
+    wb.ents[2].x = 900.0f32
+    wb.ents[2].y = 100.0f32
+    wb.ents[2].vx = 77.0f32
+    wb.ents[2].vy = -33.0f32
+    wb.ents[3].x = 950.0f32
+    wb.ents[3].y = 150.0f32
+    wb.ents[3].vx = -44.0f32
+    wb.ents[3].vy = 66.0f32
+    wb.ent_lo[2] = 5.0f32
+    wb.ent_hi[2] = 50.0f32
+    wb.ent_speed[2] = 7.0f32
+    wb.ent_lo[3] = 15.0f32
+    wb.ent_hi[3] = 60.0f32
+    wb.ent_speed[3] = 9.0f32
+    let c = sss_make(wa, 1u64, 0u64)
+    assert sss_arrive(mut c, 5u64, world_state_vec(wb.clone())).is_some()
+    let r = sss_render(c, 2u64)
+    if r is .Some(v) {
+        let rw = v.0
+        let mode = v.1
+        assert mode == SS_MODE_INTERP
+        // Pre-fix this was 2 (the count never rose) - the teeth of the pin.
+        assert rw.ent_n == 4u64
+        // Snap-ins match the newer endpoint wholesale: position AND velocity
+        // AND parallel lanes (a position-only implementation would miss these).
+        assert rw.ents[2].x == 900.0f32 && rw.ents[2].y == 100.0f32
+        assert rw.ents[2].vx == 77.0f32 && rw.ents[2].vy == -33.0f32
+        assert rw.ents[3].x == 950.0f32 && rw.ents[3].y == 150.0f32
+        assert rw.ents[3].vx == -44.0f32 && rw.ents[3].vy == 66.0f32
+        assert rw.ent_lo[2] == 5.0f32 && rw.ent_hi[2] == 50.0f32 && rw.ent_speed[2] == 7.0f32
+        assert rw.ent_lo[3] == 15.0f32 && rw.ent_hi[3] == 60.0f32 && rw.ent_speed[3] == 9.0f32
+        // Shared entity 0 blends at alpha 0.4 toward its moved newer value.
+        assert sss_close(rw.ents[0].x, wa.ents[0].x + 50.0f32 * 0.4f32, 1.0e-4)
+        // Shared entity 1 is static in both endpoints: blend == that value.
+        assert sss_close(rw.ents[1].x, wa.ents[1].x, 1.0e-4)
+    } else {
+        assert false
+    }
+}
+
+test "net statesync: platform growth snaps in newer-only platforms wholesale" {
+    let wa = sss_grow_world(0u64, 0u64)
+    let wb = sss_grow_world(0u64, 5u64)
+    // A moving platform gives the snap-in non-default parallel lanes to verify.
+    add_moving_platform(mut wb, Rect { x: 400.0f32, y: 220.0f32, w: 60.0f32, h: 20.0f32 }, 5.0f32, 50.0f32, 7.0f32)
+    assert wb.plat_n == 2u64
+    let c = sss_make(wa, 1u64, 0u64)
+    assert sss_arrive(mut c, 5u64, world_state_vec(wb.clone())).is_some()
+    let r = sss_render(c, 2u64)
+    if r is .Some(v) {
+        let rw = v.0
+        assert rw.plat_n == 2u64
+        // Wholesale copy: struct fields plus every parallel lane array entry.
+        assert rw.plats[1].x == wb.plats[1].x && rw.plats[1].y == wb.plats[1].y
+        assert rw.plats[1].w == wb.plats[1].w && rw.plats[1].h == wb.plats[1].h
+        assert rw.plat_vx[1] == wb.plat_vx[1]
+        assert rw.plat_lo[1] == wb.plat_lo[1] && rw.plat_hi[1] == wb.plat_hi[1] && rw.plat_dx[1] == wb.plat_dx[1]
+        // The shared ground platform still blends (both endpoints identical here).
+        assert sss_close(rw.plats[0].x, wa.plats[0].x, 1.0e-4)
+    } else {
+        assert false
+    }
+}
+
+test "net statesync: platform shrink keeps older extras through brackets" {
+    // plat_n shrink is NOT ingest-guarded (only ent_n is), so it reaches blend.
+    // The pre-existing conservative behavior - older extras persist until an
+    // exact hit - is pinned here as a regression guard against future changes
+    // that lower the count mid-bracket.
+    let wa = sss_grow_world(0u64, 0u64)
+    add_moving_platform(mut wa, Rect { x: 400.0f32, y: 220.0f32, w: 60.0f32, h: 20.0f32 }, 5.0f32, 50.0f32, 7.0f32)
+    assert wa.plat_n == 2u64
+    let wb = wa.clone()
+    wb.tick = 5u64
+    wb.plat_n = 1u64
+    let c = sss_make(wa, 1u64, 0u64)
+    assert sss_arrive(mut c, 5u64, world_state_vec(wb)).is_some()
+    let r = sss_render(c, 2u64)
+    if r is .Some(v) {
+        let rw = v.0
+        assert rw.plat_n == 2u64
+        assert rw.plats[1].x == wa.plats[1].x && rw.plats[1].y == wa.plats[1].y
+    } else {
+        assert false
+    }
+}
