@@ -1247,6 +1247,26 @@ int nh3d_draw_mesh_list_3d(const float *verts, uint64_t nv, const uint16_t *idx,
                                idx_off, idx_n, nmesh, view_proj, light, ambient, clear_first);
 }
 
+/// U2 sampleable-depth sign-off, round 98: depth-sampling pass into the scene
+/// target (see render3d_common.h nh3d_depth_sample). Returns 0 on success,
+/// 1 on failure or unready host. Same g_ctx fill shape as the R96 wrappers;
+/// win lacks the offscreen readback family, so end-to-end PIXEL verification
+/// stays mac/linux-only (same convention as the R96 depth wrappers above).
+int nh3d_depth_sample_3d(void) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_depth_sample(&h);
+}
+
 uint32_t nh_keys(void) { return g_ctx.keys; }
 int nh_should_quit(void) { return g_ctx.quit; }
 void nh_shutdown(void) { g_ctx.ready = 0; }

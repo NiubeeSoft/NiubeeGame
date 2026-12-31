@@ -16,6 +16,12 @@
 #          working depth buffer keeps the near quad visible at center (THE
 #          TEETH: without depth testing the far quad would overwrite it).
 #          Readback pixels asserted element-wise (BGRA), never folded hashes.
+#          ROUND 98 EXTENSION (U2 sampleable-depth sign-off): cap bit1 must
+#          report the depth texture sampleable, and the nh3d_depth_sample_3d
+#          pass must make the depth content readable through the existing
+#          composite/copy-pixels path - near-quad center depth STRICTLY
+#          smaller than far-quad ring depth (absolute ordering teeth), both
+#          inside (0,1), cleared background exactly 1.0.
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -23,6 +29,9 @@
 #          occlusion asserts with self-calibrated tile colors. This is the
 #          only leg that exercises Blood -> extern service -> C -> GPU ->
 #          readback as one chain.
+#          ROUND 98 EXTENSION: the same depth-sampling chain through
+#          hd_depth_sampleable / hd_depth_sample with absolute near<far
+#          depth-ordering asserts at probe pixels.
 #
 # WHY NATIVE-ONLY (documented gaps, do NOT fake these legs):
 #   - Windows: the win host lacks the offscreen readback family
@@ -53,7 +62,14 @@
 # Exits non-zero on any mismatch. Teeth record (round 96): mutating the
 # Blood leg's center expectation from the near tile to the far tile made the
 # check FAIL (exit 1, delta 153 > 6) before reverting - the occlusion assert
-# has teeth.
+# has teeth. Teeth record (round 98, U2 sampleable-depth): (A) inverting the
+# C-harness ordering assert (dn < df -> dn > df) made the check FAIL (exit 1
+# at leg 3) before reverting; the FIRST mutant run exposed a missing failure
+# gate after the new depth section (it printed FAIL but exited 0) - fixed by
+# gating g_fails before "checks green", then the mutant failed as required.
+# (B) inverting the Blood leg's ordering assert (dn >= df -> df >= dn) made
+# the check FAIL (exit 1 at leg 4, near=221 far=241) before reverting - both
+# depth-ordering asserts have teeth.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -109,6 +125,9 @@ cat > "$WORK/hd_check.c" << 'CEOF'
 //      buffer keeps the near quad visible at center (THE TEETH: without depth
 //      testing the far quad would overwrite it),
 //   E. element-wise readback asserts (BGRA layout: byte0=B, byte1=G, byte2=R).
+//   F. U2 sampleable-depth sign-off (round 98): cap bit1 live, the
+//      nh3d_depth_sample_3d pass readable through composite/copy-pixels, and
+//      absolute depth-ordering asserts (near < far at probe pixels).
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -125,6 +144,7 @@ extern int nh3d_draw_mesh_list_3d(const float *verts, uint64_t nv, const uint16_
                                   const uint64_t *vert_off, const uint64_t *vert_n,
                                   const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
                                   const float *view_proj, const float *light, float ambient, int clear_first);
+extern int nh3d_depth_sample_3d(void);
 
 #define W 64
 #define H 64
@@ -254,6 +274,27 @@ int main(void) {
     }
     CHECK(red_n > 100 && blue_n > 100, "occlusion pattern counters");
     printf("[hdcheck] red=%d blue=%d\n", red_n, blue_n);
+    if (g_fails != 0) { printf("[hdcheck] %d failure(s) before depth section\n", g_fails); return 1; }
+    // F. U2 sampleable-depth sign-off (round 98): cap bit1 must report the
+    // depth texture sampleable, and the depth-sampling pass must make the
+    // depth content readable through the existing composite/copy-pixels path
+    // (gi=1 passthrough set above; light target black from the clear_first
+    // draw). Depth-ordering teeth: the near quad's center-pixel depth must be
+    // STRICTLY SMALLER than the far quad's ring-pixel depth (nearer occludes
+    // farther => smaller depth) - absolute, no calibration window. The cleared
+    // background must read exactly 1.0 (byte 255).
+    CHECK((nh3d_depth_probe() & 2) != 0, "sampleable bit set (round 98)");
+    CHECK(nh3d_depth_sample_3d() == 0, "depth-sample pass rc");
+    CHECK(nh_composite() == 0, "composite rc (depth viz)");
+    CHECK(nh_copy_pixels(px, (size_t)n) == 0, "copy pixels (depth viz)");
+    uint8_t dn = PXC(32, 32, 2);   // near quad center (red tile region)
+    uint8_t df = PXC(50, 32, 2);   // far quad ring (blue tile region)
+    uint8_t db = PXC(2, 2, 2);     // background: cleared depth = 1.0
+    printf("[hdcheck] depth near=%u far=%u bg=%u\n", (unsigned)dn, (unsigned)df, (unsigned)db);
+    CHECK(dn < df, "near depth strictly smaller than far depth");
+    CHECK(dn > 0 && dn < 255, "near depth inside (0,1)");
+    CHECK(df > 0 && df < 255, "far depth inside (0,1)");
+    CHECK(db == 255, "background depth reads cleared 1.0");
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
@@ -297,6 +338,11 @@ namespace hd.check
 // from the uploaded atlas itself (self-calibrating, no duplicated color
 // table). Teeth record (round 96): comparing the center against the FAR tile
 // instead made this leg FAIL (exit 1) before reverting.
+// ROUND 98 EXTENSION (U2 sampleable-depth sign-off): after the color asserts,
+// hd_depth_sampleable / hd_depth_sample run the depth-sampling pass and the
+// readback must show the near cube's center-pixel depth STRICTLY SMALLER than
+// the far cube's ring-pixel depth (absolute ordering teeth), both strictly
+// inside (0,1).
 
 pub fn main() -> u8 {
     provide { niubee.host.NiubeeHost } {
@@ -452,6 +498,37 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
     }
     if red_n < 100u64 || blue_n < 100u64 {
         dbg("hdcheck: occlusion pattern broken red=${red_n} blue=${blue_n}")
+        return 1u8
+    }
+    // ---- U2 sampleable-depth sign-off leg (round 98) ----
+    // The wrapper refuses closed without cap bit1; the sample pass then
+    // writes normalized depth as grayscale into the scene target. Re-composite
+    // (gi=1 + black light target = passthrough) and read back: the near cube's
+    // center-pixel depth must be STRICTLY SMALLER than the far cube's ring-
+    // pixel depth (absolute ordering teeth), both strictly inside (0,1).
+    if !niubee.host.hd_depth_sampleable() {
+        dbg("hdcheck: sampleable bit missing")
+        return 1u8
+    }
+    if !niubee.host.hd_depth_sample() {
+        dbg("hdcheck: depth-sample pass refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("hdcheck: composite (depth viz) failed")
+        return 1u8
+    }
+    let buf2 = Vec.filled<u8>(n, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut buf2)
+    let dn = buf2[c + 2u64]
+    let df = buf2[r1 + 2u64]
+    dbg("[hdcheck-blood] depth near=${dn} far=${df}")
+    if dn >= df {
+        dbg("hdcheck: depth ordering broken near=${dn} far=${df}")
+        return 1u8
+    }
+    if dn == 0u8 || dn == 255u8 || df == 0u8 || df == 255u8 {
+        dbg("hdcheck: depth bounds broken near=${dn} far=${df}")
         return 1u8
     }
     dbg("[hdcheck-blood] checks green caps red=${red_n} blue=${blue_n}")

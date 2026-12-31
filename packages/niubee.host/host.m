@@ -1327,6 +1327,24 @@ int nh3d_draw_mesh_list_3d(const float *verts, uint64_t nv, const uint16_t *idx,
                                idx_off, idx_n, nmesh, view_proj, light, ambient, clear_first);
 }
 
+/// U2 sampleable-depth sign-off, round 98: depth-sampling pass into the scene
+/// target (see render3d_common.h nh3d_depth_sample). Returns 0 on success,
+/// 1 on failure or unready host. Same g_ctx fill shape as the R96 wrappers.
+int nh3d_depth_sample_3d(void) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_depth_sample(&h);
+}
+
 /// Present the most recently composited pool frame into the window surface.
 /// Blocks only until a drawable is available (compositor pace); returns 1 when
 /// nothing can be presented (occluded window etc.) - callers ignore the rc.

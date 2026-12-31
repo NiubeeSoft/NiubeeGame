@@ -47,9 +47,12 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
 /// bind group and depth-stencil pipeline - an init side effect) and returns
 /// a capability bitmask:
 ///   bit0 (1) = depth-stencil attachment active: depth-tested draws work;
-///   bit1 (2) = reserved, future round: depth texture sampleable (shadow
-///              maps / post-FX depth input need a TextureBinding usage bit
-///              the current depth texture does not carry);
+///   bit1 (2) = depth texture sampleable (round 98 U2 sign-off: the texture
+///              is created with TextureBinding usage alongside
+///              RenderAttachment, so shaders can sample it - shadow maps /
+///              post-FX depth input / PBR depth can consume it; the sampling
+///              pipeline itself is created lazily by nh3d_depth_sample and
+///              fails closed THERE if a device rejects it);
 ///   bit2 (4) = reserved, future round: depth copy-readback (needs CopySrc).
 /// PRECONDITION: call AFTER host init and atlas upload - the depth-tested
 /// pipeline binds the atlas texture, so before an atlas exists this returns
@@ -82,5 +85,21 @@ int nh3d_draw_mesh_list(const Nh3dHost *h, const float *verts, uint64_t nv,
                         const uint64_t *idx_off, const uint64_t *idx_n,
                         uint64_t nmesh, const float *view_proj,
                         const float *light, float ambient, int clear_first);
+
+/// U2 sampleable-depth sign-off (round 98): renders the shared depth texture
+/// through a minimal depth-sampling pass into the host's scene target as
+/// grayscale normalized depth (after the existing composite passthrough the
+/// readback bytes are R=G=B=round(depth*255)). The pass SAMPLES the depth
+/// texture only - its content is untouched (read-only channel for future
+/// shadow-map / post-FX consumers), and it overwrites scene COLOR, so call it
+/// AFTER the depth-tested draws whose depth you want to read. PRECONDITIONS
+/// for a pure passthrough through fs_comp: gi_amb=1 plus a black light target
+/// (any clear_first=1 draw establishes that); fetch the result via the
+/// host's nh_composite + nh_copy_pixels readback path. REQUIRES caps bit1
+/// (HD_CAP_DEPTH_SAMPLED). The sampling pipeline/sampler/vertex buffer are
+/// created lazily on the first call - the existing init path (nh3d_ensure)
+/// gains no new failure modes. Returns 0 on success, 1 on failure or unready
+/// host (fail closed).
+int nh3d_depth_sample(const Nh3dHost *h);
 
 #endif /* NIUBEE_RENDER3D_COMMON_H */

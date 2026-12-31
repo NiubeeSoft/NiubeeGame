@@ -86,12 +86,15 @@ extern service NiubeeRender3d {
 
 extern service NiubeeDepth3d {
     /// Signed-off depth capability probe: returns a bitmask; bit0 (1) =
-    /// depth-stencil path live (depth-tested draws work), bit1 (2)/bit2 (4)
-    /// reserved for future sampleable/readback depth rounds. 0 = unavailable
-    /// on this host/device - callers MUST fail closed. PRECONDITION: call
-    /// after host init AND atlas upload (the depth-tested pipeline binds the
-    /// atlas; pre-atlas it correctly reports 0). First successful call
-    /// creates the depth resources (init side effect); 0 before host init.
+    /// depth-stencil path live (depth-tested draws work), bit1 (2) = depth
+    /// texture sampleable (round 98 U2 sign-off: the texture carries
+    /// TextureBinding usage; the sampling pipeline is created lazily by
+    /// nh3d_depth_sample_3d and fails closed there), bit2 (4) reserved for a
+    /// future readback round. 0 = unavailable on this host/device - callers
+    /// MUST fail closed. PRECONDITION: call after host init AND atlas upload
+    /// (the depth-tested pipeline binds the atlas; pre-atlas it correctly
+    /// reports 0). First successful call creates the depth resources (init
+    /// side effect); 0 before host init.
     fn nh3d_depth_probe() -> i32 = "nh3d_depth_probe"
     /// Signed-off batched depth-tested mesh-list draw: `nmesh` (1..=8) meshes
     /// as sub-ranges of the concatenated vertex/index streams (offsets/counts
@@ -108,6 +111,18 @@ extern service NiubeeDepth3d {
                               @ptr idx_off: [u64], @ptr idx_n: [u64], nmesh: u64,
                               @ptr view_proj: [f32], @ptr light: [f32], ambient: f32,
                               clear_first: i32) -> i32 = "nh3d_draw_mesh_list_3d"
+    /// U2 sampleable-depth sign-off (round 98): runs a depth-sampling pass
+    /// that reads the shared depth texture (created with TextureBinding
+    /// usage since round 98 - cap bit1) and writes normalized depth as
+    /// grayscale into the scene target. PRECONDITION: call AFTER the
+    /// depth-tested draws whose depth you want to read (the pass overwrites
+    /// scene COLOR; the depth texture content is untouched), with gi_amb=1
+    /// and a black light target (any clear_first=1 draw establishes that)
+    /// for a pure passthrough through the composite; fetch via nh_composite
+    /// + nh_copy_pixels (BGRA bytes: R=G=B=round(depth*255)). Requires cap
+    /// bit1; prefer the hd_depth_sample wrapper (validates the bit first).
+    /// Returns 0 on success, 1 on failure or unready host.
+    fn nh3d_depth_sample_3d() -> i32 = "nh3d_depth_sample_3d"
 }
 
 extern service NiubeePad {

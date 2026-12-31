@@ -49,13 +49,65 @@ static WGPURenderPipeline g_3d_pipe = NULL;
 static WGPUTexture g_3d_depth = NULL;
 static WGPUTextureView g_3d_dview = NULL;
 
+// ---- U2 sampleable-depth sign-off (round 98) module state -----------------
+// All lazily created by nh3d_dsample_ensure on the first nh3d_depth_sample
+// call: the existing init path (nh3d_ensure) gains no new failure modes, so
+// a device that rejects the sampling resources fails ONLY the sample entry
+// (rc 1, fail closed) and never the pre-existing depth-stencil lane.
+static int g_3d_ds_ready = 0;
+static WGPURenderPipeline g_3d_dspipe = NULL;
+static WGPUBindGroup g_3d_dsbg = NULL;
+static WGPUSampler g_3d_dsamp = NULL;
+static WGPUBuffer g_3d_dsvb = NULL;
+
+// Full-screen quad for the depth-sampling pass: clip-space corner + texel-
+// center uv pairs, stride 16. The uv.y flip is baked in (framebuffer row 0 /
+// texture v 0 is the TOP row; clip y is up), so pixel centers land exactly on
+// texel centers under nearest sampling.
+static const float kDepthQuad[6 * 4] = {
+    -1.0f, -1.0f, 0.0f, 1.0f,
+     1.0f, -1.0f, 1.0f, 1.0f,
+     1.0f,  1.0f, 1.0f, 0.0f,
+    -1.0f, -1.0f, 0.0f, 1.0f,
+     1.0f,  1.0f, 1.0f, 0.0f,
+    -1.0f,  1.0f, 0.0f, 0.0f,
+};
+
+// U2 sampleable-depth sign-off, round 98: minimal WGSL for the depth-
+// sampling pass. A raw (non-comparison) textureSample on texture_depth_2d
+// returns the depth texel as f32 (current WGSL spec / naga v29 behavior -
+// NOT the legacy vec4f(d,d,d,1)); the dedicated sampler is
+// nearest/non-filtering, so the result is the EXACT texel value (no
+// interpolation, no filterability questions). Grayscale output lets the
+// existing composite/copy-pixels readback path fetch the depth unchanged
+// (gi_amb=1 + black light target = pure passthrough through fs_comp).
+static const char kDepthSampleWgsl[] =
+    "struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };\n"
+    "@group(0) @binding(0) var depth_tex: texture_depth_2d;\n"
+    "@group(0) @binding(1) var samp: sampler;\n"
+    "@vertex fn vs_dsample(@location(0) corner: vec2f, @location(1) cuv: vec2f) -> VsOut {\n"
+    "    var o: VsOut;\n"
+    "    o.pos = vec4f(corner, 0.0, 1.0);\n"
+    "    o.uv = cuv;\n"
+    "    return o;\n"
+    "}\n"
+    "@fragment fn fs_dsample(i: VsOut) -> @location(0) vec4f {\n"
+    "    let d = textureSample(depth_tex, samp, i.uv);\n"
+    "    return vec4f(d, d, d, 1.0);\n"
+    "}\n";
+
 static int nh3d_ensure(const Nh3dHost *h) {
     if (g_3d_ready) return 1;
     if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
     WGPUTextureDescriptor td = WGPU_TEXTURE_DESCRIPTOR_INIT;
     td.size = (WGPUExtent3D){ .width = (uint32_t)h->width, .height = (uint32_t)h->height, .depthOrArrayLayers = 1 };
     td.format = WGPUTextureFormat_Depth32Float;
-    td.usage = WGPUTextureUsage_RenderAttachment;
+    // Round 98 (U2 sampleable-depth sign-off): TextureBinding added so the
+    // depth texture is sampleable by shaders (cap bit1). RENDER_ATTACHMENT
+    // stays, so the existing attachment path is unaffected; wgpu validates
+    // the combined usage at creation (a device rejecting it fails ensure
+    // closed, exactly like any other creation error).
+    td.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
     g_3d_depth = wgpuDeviceCreateTexture(h->device, &td);
     if (g_3d_depth == NULL) return 0;
     g_3d_dview = wgpuTextureCreateView(g_3d_depth, NULL);
@@ -143,6 +195,84 @@ static int nh3d_ensure(const Nh3dHost *h) {
     return 1;
 }
 
+/// U2 sampleable-depth sign-off, round 98: lazy one-time setup of the
+/// depth-sampling pass resources (quad buffer, nearest sampler, bind group
+/// layout/pipeline/bind group). Idempotent; returns 0 only when a resource
+/// creation failed (caller fails closed). g_3d_ds_ready is set LAST so a
+/// partial failure can never expose a half-built state on a later call.
+static int nh3d_dsample_ensure(const Nh3dHost *h) {
+    if (g_3d_ds_ready) return 1;
+    if (!nh3d_ensure(h)) return 0;
+    if (h->scene_view == NULL || g_3d_dview == NULL) return 0;
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = sizeof(kDepthQuad);
+    bd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+    g_3d_dsvb = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (g_3d_dsvb == NULL) return 0;
+    wgpuQueueWriteBuffer(h->queue, g_3d_dsvb, 0, kDepthQuad, sizeof(kDepthQuad));
+    // Nearest/nearest: the NonFiltering binding type below requires it, and
+    // exact-texel reads are what the sign-off verification wants.
+    WGPUSamplerDescriptor sd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    sd.minFilter = WGPUFilterMode_Nearest;
+    sd.magFilter = WGPUFilterMode_Nearest;
+    g_3d_dsamp = wgpuDeviceCreateSampler(h->device, &sd);
+    if (g_3d_dsamp == NULL) return 0;
+    WGPUBindGroupLayoutEntry be[2];
+    be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_NonFiltering } };
+    WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    bld.entries = be; bld.entryCount = 2;
+    WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv3(kDepthSampleWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL) return 0;
+    WGPUVertexAttribute va[2];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 8, .shaderLocation = 1 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 16; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 2; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_dsample");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    // BGRA8Unorm matches the scene target on all current hosts (same
+    // convention as the main pipeline's color target state).
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3("fs_dsample");
+    fstate.targetCount = 1; fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-depth-sample-pipeline");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    // No depth-stencil state: the pass has NO depth attachment (it only
+    // samples the depth texture), and full-screen quads need no culling.
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    g_3d_dspipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (g_3d_dspipe == NULL) return 0;
+    WGPUBindGroupEntry ge[2];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .textureView = g_3d_dview };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .sampler = g_3d_dsamp };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 2;
+    g_3d_dsbg = wgpuDeviceCreateBindGroup(h->device, &bgd);
+    if (g_3d_dsbg == NULL) return 0;
+    g_3d_ds_ready = 1;
+    return 1;
+}
+
 /// Draw one indexed mesh with perspective + depth + Lambert into the scene
 /// target. `clear_first` = 1 clears color+depth (start of a frame's 3D pass);
 /// 0 preserves them so multiple meshes compose in one frame. view_proj is a
@@ -227,9 +357,13 @@ int nh3d_depth_caps(const Nh3dHost *h) {
     if (!nh3d_ensure(h)) return 0;
     // bit0: the depth-stencil attachment is live (texture + view + pipeline
     // all created), so depth-tested draws through nh3d_draw_mesh /
-    // nh3d_draw_mesh_list work on this device. bit1/bit2 stay 0 until a
-    // future round makes the depth texture sampleable / copy-readable.
-    if (g_3d_depth != NULL && g_3d_dview != NULL && g_3d_pipe != NULL) return 1;
+    // nh3d_draw_mesh_list work on this device. bit1 (round 98): the depth
+    // texture is created with TextureBinding usage alongside
+    // RenderAttachment, so shaders can sample it - nh3d_depth_sample
+    // consumes it (the sampling pipeline itself is created lazily there and
+    // fails closed if a device rejects it). bit2 stays 0 until a future
+    // round adds CopySrc depth readback.
+    if (g_3d_depth != NULL && g_3d_dview != NULL && g_3d_pipe != NULL) return 3;
     return 0;
 }
 
@@ -268,5 +402,39 @@ int nh3d_draw_mesh_list(const Nh3dHost *h, const float *verts, uint64_t nv,
         if (rc != 0) return 1;
         i = i + 1;
     }
+    return 0;
+}
+
+// ---- U2 sampleable-depth sign-off (round 98): the sample entry ----------
+// See render3d_common.h for the sign-off contract. Additive: reuses the
+// module's depth texture (now sampleable) and writes into the host-provided
+// scene target; no existing code path changes behavior. Single-threaded-main
+// assumption matches the rest of the module.
+
+int nh3d_depth_sample(const Nh3dHost *h) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (h->scene_view == NULL) return 1;
+    if (!nh3d_dsample_ensure(h)) return 1;
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad.view = h->scene_view;
+    cad.loadOp = WGPULoadOp_Clear;
+    cad.storeOp = WGPUStoreOp_Store;
+    cad.clearValue = (WGPUColor){ 0.0f, 0.0f, 0.0f, 1.0f };
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &cad;
+    // No depth-stencil attachment: this pass only SAMPLES the depth texture
+    // (read-only); its content - the sign-off channel - is untouched.
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(rp, g_3d_dspipe);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_dsbg, 0, NULL);
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_dsvb, 0, sizeof(kDepthQuad));
+    wgpuRenderPassEncoderDraw(rp, 6, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(h->queue, 1, &cmd);
     return 0;
 }

@@ -25,10 +25,13 @@ namespace niubee.host
 // DOCUMENTED RC FORMS (mirrors the nh3d_* C convention, nh_draw_mesh_3d
 // lineage): 0 = success (HD_RC_OK), 1 = failure (HD_RC_FAIL: unsupported
 // host/device, invalid descriptor, or first-mesh failure). Capability bits:
-// bit0 (HD_CAP_DEPTH_TESTING) = depth-stencil attachment live; bit1/bit2 are
-// reserved for future rounds (sampleable depth / depth readback) and are
-// ALWAYS 0 today - see the round-96 gap analysis before building shadow-map
-// or post-FX-depth consumers on this surface.
+// bit0 (HD_CAP_DEPTH_TESTING) = depth-stencil attachment live; bit1
+// (HD_CAP_DEPTH_SAMPLED) = depth texture sampleable (live since the round-98
+// U2 sign-off: the texture carries TextureBinding usage alongside
+// RenderAttachment, consumed by hd_depth_sample); bit2 (HD_CAP_DEPTH_READBACK)
+// stays reserved for a future copy-readback round and is ALWAYS 0 today - see
+// the round-96/98 gap analysis before building depth-readback consumers on
+// this surface.
 //
 // THREADING: single-threaded-main assumption, matching the rest of the host
 // lane (the C core keeps module-internal static state; one renderer per
@@ -37,8 +40,11 @@ namespace niubee.host
 /// Capability bit: the depth-stencil attachment is live (depth-tested draws
 /// work through this surface). Mirrors render3d_common.h nh3d_depth_caps bit0.
 pub const HD_CAP_DEPTH_TESTING: i32 = 1
-/// Reserved capability bit (future round): depth texture sampleable from
-/// shaders (shadow maps / post-FX depth input). Always 0 today.
+/// Capability bit: depth texture sampleable from shaders (shadow maps /
+/// post-FX depth input / PBR depth). Live since the round-98 U2 sign-off:
+/// the depth texture carries TextureBinding usage alongside
+/// RenderAttachment; hd_depth_sample consumes it. The sampling pipeline is
+/// created lazily C-side and fails closed there if a device rejects it.
 pub const HD_CAP_DEPTH_SAMPLED: i32 = 2
 /// Reserved capability bit (future round): depth copy-readback. Always 0 today.
 pub const HD_CAP_DEPTH_READBACK: i32 = 4
@@ -115,5 +121,29 @@ pub fn hd_draw_mesh_list(verts: [f32], nv: u64, idx: [u16], ni: u64,
     let rc = NiubeeDepth3d.nh3d_draw_mesh_list_3d(verts, nv, idx, ni,
                                                   vert_off, vert_n, idx_off, idx_n, nmesh,
                                                   view_proj, light, ambient, clear_first)
+    hd_rc_ok(rc)
+}
+
+/// Live signed-off sampleable-depth probe (round 98): true when the host
+/// reports the sampleable capability bit. Fail closed - 0 (unavailable
+/// host/device, pre-init) and bit0-only results are both false. Same
+/// PRECONDITION as hd_depth_available (after init + atlas upload).
+pub fn hd_depth_sampleable() -> bool needs { niubee.host.NiubeeDepth3d } {
+    let caps = NiubeeDepth3d.nh3d_depth_probe()
+    (caps & HD_CAP_DEPTH_SAMPLED) != 0
+}
+
+/// Live signed-off depth-sample pass (round 98): refuses closed BEFORE
+/// crossing FFI unless the sampleable capability bit is set, submits through
+/// the service, and maps the rc to bool. PRECONDITION (mirrors
+/// nh3d_depth_sample): call AFTER the depth-tested draws whose depth you want
+/// to read - the pass overwrites scene COLOR with grayscale normalized depth
+/// (the depth texture content is untouched); pair with gi_amb=1 + a black
+/// light target (any clear_first=1 draw establishes that), then nh_composite
+/// + nh_copy_pixels to fetch (BGRA bytes: R=G=B=round(depth*255)). Returns
+/// true only for the documented success rc.
+pub fn hd_depth_sample() -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_sampleable() { return false }
+    let rc = NiubeeDepth3d.nh3d_depth_sample_3d()
     hd_rc_ok(rc)
 }
