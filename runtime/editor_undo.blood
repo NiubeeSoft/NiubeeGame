@@ -83,6 +83,27 @@ fn ud_remove_node(mut d: SceneDoc, name: str) -> bool {
                 j = j + 1u64
             }
             d.nodes = kept
+            // Prop-table repair (round 119, campaign-5): SiProp records are keyed
+            // by NODE INDEX, so removing a node without remapping silently
+            // re-attributes every prop above the hole to the wrong node and
+            // orphans the removed node's own records (the defect the scene-editor
+            // arc pinned as a witness test; its se_drop_node_at already carried
+            // the same repair on the editor side). Drop owned, shift above down
+            // by one — identical policy, now shared by both removal paths.
+            let repaired = Vec.new<SiProp>()
+            let p = 0u64
+            while p < d.props.len() {
+                let pr = d.props[p]
+                if pr.node == i {
+                    // dropped: the owner is gone
+                } else if pr.node > i {
+                    repaired.push(SiProp { node: pr.node - 1u64, key: pr.key.clone(), value: pr.value })
+                } else {
+                    repaired.push(pr.clone())
+                }
+                p = p + 1u64
+            }
+            d.props = repaired
             return true
         }
         i = i + 1u64

@@ -88,3 +88,70 @@ test "undo: journal preserves history and redo position" {
     let v = si_get_prop(d, 0u64, "j")
     if v is .Some(x) { assert x == 2.0f32 } else { assert false }
 }
+
+// Round 119 regression pins for the ud_remove_node prop-blindness defect
+// (flagged by the scene-editor arc's witness test): SiProp records are keyed
+// by NODE INDEX, so removing a node must drop the removed node's own records
+// and shift every record above the hole down by one — otherwise stale indices
+// silently re-attribute properties to the wrong node. The editor-side
+// se_drop_node_at already carried this repair; ud_remove_node (the undo
+// inverse of UC_ADD_NODE, used by the scene-tool path) now shares the policy.
+
+fn ud_test_prop(node: u64, move key: str, value: f32) -> SiProp {
+    return SiProp { node: node, key: key, value: value }
+}
+
+fn ud_test_push(mut d: SceneDoc, move name: str) {
+    let n = SiNode { name: name, parent: "", px: 0.0f32, py: 0.0f32, pz: 0.0f32, qx: 0.0f32, qy: 0.0f32, qz: 0.0f32, qw: 1.0f32, has_body: false, body_half: 0.5f32, body_grav: 1.0f32, body_trigger: false, lc_flags: 0u64, mesh: -1i64 }
+    d.nodes.push(n)
+}
+
+test "undo: addnode removal shifts index-keyed props above the hole" {
+    // Doc [a, b, c] with a prop on c (node index 2); the history carries an
+    // add-"a" command (journal-replay shape — the doc evolves independently of
+    // the command list). Undo removes "a" at index 0: c shifts to index 1, so
+    // the prop must shift 2 -> 1. Pre-fix the record stayed at 2 — orphaned
+    // past the end (or silently misattributed when another node filled slot 2).
+    let st = ud_new()
+    let d = ud_doc()
+    ud_test_push(mut d, "b".clone())
+    ud_test_push(mut d, "c".clone())
+    d.props.push(ud_test_prop(2u64, "hp".clone(), 9.0f32))
+    assert ud_record(mut st, ud_cmd_addnode("a".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    assert ud_can_undo(st)
+    assert ud_undo(mut st, mut d)
+    assert d.nodes.len() == 2u64
+    assert d.nodes[0].name == "b" && d.nodes[1].name == "c"
+    assert d.props.len() == 1u64
+    assert d.props[0].node == 1u64
+    assert d.props[0].key == "hp" && d.props[0].value == 9.0f32
+}
+
+test "undo: addnode removal drops the removed node's own prop records" {
+    // Doc [a, b] with props on BOTH (indices 0 and 1); undo removes "a":
+    // its own record drops and b's shifts 1 -> 0.
+    let st = ud_new()
+    let d = ud_doc()
+    ud_test_push(mut d, "b".clone())
+    d.props.push(ud_test_prop(0u64, "pa".clone(), 1.0f32))
+    d.props.push(ud_test_prop(1u64, "pb".clone(), 2.0f32))
+    assert ud_record(mut st, ud_cmd_addnode("a".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    assert ud_undo(mut st, mut d)
+    assert d.nodes.len() == 1u64
+    assert d.nodes[0].name == "b"
+    assert d.props.len() == 1u64
+    assert d.props[0].node == 0u64
+    assert d.props[0].key == "pb" && d.props[0].value == 2.0f32
+}
+
+test "undo: addnode removal with no props leaves the table untouched" {
+    // Control: the repair pass must be a no-op on an empty prop table.
+    let st = ud_new()
+    let d = ud_doc()
+    ud_test_push(mut d, "b".clone())
+    assert ud_record(mut st, ud_cmd_addnode("a".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    assert ud_undo(mut st, mut d)
+    assert d.nodes.len() == 1u64
+    assert d.nodes[0].name == "b"
+    assert d.props.len() == 0u64
+}

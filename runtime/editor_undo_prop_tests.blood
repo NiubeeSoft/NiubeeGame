@@ -192,19 +192,42 @@ fn euf_sh_setprop(mut d: SceneDoc, node: u64, move key: str, value: f32) {
 
 /// Independent model of addnode-undo: remove the FIRST node matching name
 /// (flag-based single pass - a different code shape from the kernel's
-/// kept-list rebuild). False when no node carries the name.
+/// kept-list rebuild). False when no node carries the name. Round 119:
+/// mirrors the kernel's prop-table repair — SiProp records are keyed by NODE
+/// INDEX, so removal drops the removed node's own records and shifts records
+/// above the hole down by one (same policy as the kernel's ud_remove_node
+/// repair and the editor-side se_drop_node_at). The shadow models the FIXED
+/// kernel; pre-fix it silently diverged on seeded removal-with-props streams.
 fn euf_sh_rm_first(mut d: SceneDoc, move name: str) -> bool {
     let removed = false
+    let ridx = 0u64
     let kept = Vec.new<SiNode>()
-    for n in d.nodes {
+    let i = 0u64
+    while i < d.nodes.len() {
+        let n = d.nodes[i]
         if !removed && n.name == name {
             removed = true
+            ridx = i
         } else {
             kept.push(n.clone())
         }
+        i = i + 1u64
     }
     if !removed { return false }
     d.nodes = kept
+    // Prop compaction pass (different code shape from the kernel's branchy
+    // drop/shift rebuild): skip owned records, decrement those above the hole.
+    let repaired = Vec.new<SiProp>()
+    let p = 0u64
+    while p < d.props.len() {
+        let pr = d.props[p]
+        if pr.node != ridx {
+            let shifted = if pr.node > ridx { pr.node - 1u64 } else { pr.node }
+            repaired.push(SiProp { node: shifted, key: pr.key.clone(), value: pr.value })
+        }
+        p = p + 1u64
+    }
+    d.props = repaired
     return true
 }
 
