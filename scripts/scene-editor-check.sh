@@ -9469,3 +9469,207 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bh_sel.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBhSel2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bh.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bhsel2.out" 2>&1
 cmp "$WORK/runBhSel/scene_editor.bmp" "$WORK/runBhSel2/scene_editor.bmp" || { echo "FAIL: scenario BH BMP not deterministic across runs"; exit 1; }
 echo "scenario BH green (auto-scroll-to-reveal: select 50 reveals +6 minimal (bottom-slot accent pinned), up-reveal +2 (top-slot pinned), 51-navdown walk tracks with exactly 6 reveal markers and converges byte-exact with the direct select, small-tree silent, mid-play exemption, doc-neutral, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BI (Arc D deepening part 31 - DOUBLE-CLICK ACTIONS): the
+# editor discriminates double-clicks through pkg/ui's EXISTING multi-click
+# counter and lands the Godot-class direct-manipulation gesture on the
+# hierarchy pane. THE INVESTIGATION VERDICT: InputKind.Down { button, clicks }
+# carries the running count of same-button presses on the same node within
+# 400ms and 4pt (InputClickTracker.record); se_ptr_reply received the field
+# all along and ignored it - the fix is EDITOR-SIDE ONLY (no pkg/ui change,
+# exactly as the R146/R147 notes predicted). MECHANISM: se_ptr_reply carries
+# the count through MenuClickAt's cl slot; on()'s PAIR GATE (State.dbl_pair)
+# fires SE_APP_DBLCLICK only when the FIRST press of the pair also degraded
+# to a pane click (a menu-path/title resolution consumes its press and ends
+# the pair - pkg/ui counts pairs per node+position+button and knows nothing
+# about menu state, so the gate is load-bearing for the AH ah_close2 shape).
+# ACTION SET (feasibility verdict): tree-row double-click routes to SELECT
+# (idempotent) + the EXISTING rename-field applier (SE_APP_EDIT_OPEN_RENAME -
+# the F2 / ctx-menu item's opener; overlay opens on the node's row, doc
+# untouched until a commit confirms, commit routes through the plain RENAME
+# grammar with SNAP history). Timeline-key value editing and blend-window
+# properties have NO edit affordance yet -> the "unbound" recognition marker
+# (SE_OK, the btn family's discipline) + documented follow-ups.
+# SINGLE-CLICK PRESERVATION: cl == 1 takes the byte-identical SE_APP_CLICK
+# path; the audit found ZERO same-target LEFT down-event pairs across A..BH
+# except bb_playlock's right+middle (different buttons - pkg/ui's button
+# keying separates them), so no prior scenario can accidentally double-fire.
+# PLAY-LOCK: DBLCLICK sits under the blanket pseudo-range lock WITHOUT the
+# CLICK router's exemption (the landed action is edit-family): mid-play it
+# refuses reason=playing uniformly (the drag-act precedent); single-click
+# select stays live mid-play unchanged. HEADLESS INJECTION NEEDS NO CHANGE:
+# two `pointer X Y` lines at the same coordinates ride the REAL pkg/ui
+# routing with synthetic wire times 2ns apart - the tracker counts the pair
+# naturally (the spike witnessed clicks=2 end-to-end before staging).
+# SEED: seed_ab.json (Root/A/B + walk clip; row 2 = node B, band y 68..79).
+# WITNESSES:
+#   - DOUBLE-CLICK OPENS THE OVERLAY (bi_dbl): two identical presses print
+#     "click tree sel=2 row=2" THEN "dblclick tree sel=2 row=2" + "edit open
+#     mode=rename node=2"; the rename overlay renders AT THE NODE'S ROW
+#     (position-pinned continuity probes: row-center px(150,74) = the dark
+#     field fill (40,52,84), the 1px accent borders pin at y=68/y=79, the
+#     caret column px(17,75) = (250,250,250), dark-band count > 2000) - the
+#     SAME position that paints the plain selection accent under a single
+#     click (the single-vs-double contrast IS the continuity witness).
+#   - SINGLE-CLICK PRESERVATION (bi_single): one press prints the click
+#     marker ONLY (zero dblclick/edit-open markers); the row-center stays
+#     the selection accent and the band carries ZERO dark-fill pixels.
+#   - PAIR-GUARD (bi_pairguard): the AH ah_close2 shape (title press opens
+#     the File dropdown, then TWO identical tree presses) prints exactly ONE
+#     click-tree marker and ZERO dblclick/edit-open markers - the menu-
+#     consumed first press ends the pair (the gate's whole point; AH's own
+#     marker grep would NOT catch a gate regression - "dblclick tree sel=2"
+#     substring-matches "click tree sel=2" - so THIS witness is load-bearing).
+#   - CONFIRM ROUTES TO THE EXISTING APPLIER (bi_confirm): backspace + 'Z' +
+#     Enter through the REAL key bindings print "edit commit mode=0 rc=0
+#     text=Z"; the saved doc grows the rename element-wise (node 2 = "Z")
+#     and undo restores the baseline save BYTE-EXACTLY (SNAP history).
+#   - UNBOUND PANES (bi_unbound): a timeline double-click prints the click
+#     seek (liveness) + "dblclick x=810 y=420 pane=timeline unbound" (SE_OK).
+#   - FAIL-CLOSED FORMS (bi_norow, NON-STRICT): a header-band double-click
+#     refuses reason=norow through BOTH the click and the dblclick dispatch.
+#   - PLAY-LOCK (bi_playlock, NON-STRICT): mid-play the first press still
+#     selects (exemption intact) and the second refuses
+#     "op=dblclick reason=playing" with ZERO edit-open markers.
+#   - DOC NEUTRALITY: bi_dbl/bi_single/bi_pairguard/bi_unbound saves are
+#     byte-identical to the no-click baseline (open is not a commit).
+#   - DETERMINISM: the bi_dbl rerun is byte-identical (BMP).
+# TEETH (mutation targets, verified red-then-reverted): (1) force cl=1 in
+#   se_ptr_reply (disable discrimination) -> bi_dbl fires (no dblclick
+#   marker; the dark-fill probes fail - single-click only); (2) drop the
+#   EDIT_OPEN_RENAME recursion from the DBLCLICK tree branch -> bi_dbl/
+#   bi_confirm fire (no "edit open mode=rename" marker; the commit chain
+#   never reaches the buffer); (3) remove the pair gate (fire DBLCLICK on
+#   cl>=2 alone) -> bi_pairguard fires (the menu-closing press + identical
+#   pane press misfires as a double-click: a dblclick marker appears and the
+#   overlay opens). Restore -> green.
+# ---------------------------------------------------------------
+{ echo "save $WORK/runBiBase/BI_BASE"; } > "$WORK/bi_base.script"
+{ echo "pointer 100 70"; echo "pointer 100 70"; echo "save $WORK/runBiDbl/BI_DBL"; } > "$WORK/bi_dbl.script"
+{ echo "pointer 100 70"; echo "save $WORK/runBiSingle/BI_SINGLE"; } > "$WORK/bi_single.script"
+{ echo "select 0"; echo "pointer 10 10"; echo "pointer 100 70"; echo "pointer 100 70"; echo "save $WORK/runBiPairguard/BI_PAIR"; } > "$WORK/bi_pairguard.script"
+{ echo "pointer 100 70"; echo "pointer 100 70"; echo "key 127"; echo "key 90"; echo "key 13"; echo "save $WORK/runBiConfirm/BI_CONFIRM"; echo "undo"; echo "save $WORK/runBiConfirm/BI_UNDO"; } > "$WORK/bi_confirm.script"
+{ echo "select 0"; echo "pointer 810 420"; echo "pointer 810 420"; echo "save $WORK/runBiUnbound/BI_UNB"; } > "$WORK/bi_unbound.script"
+{ echo "pointer 100 30"; echo "pointer 100 30"; } > "$WORK/bi_norow.script"
+{ echo "play"; echo "pointer 100 70"; echo "pointer 100 70"; echo "stop"; } > "$WORK/bi_playlock.script"
+mkdir -p "$WORK/runBiBase" "$WORK/runBiDbl" "$WORK/runBiSingle" "$WORK/runBiPairguard" "$WORK/runBiConfirm" "$WORK/runBiUnbound" "$WORK/runBiNorow" "$WORK/runBiPlaylock" "$WORK/runBiDbl2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bibase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_dbl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiDbl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bidbl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_single.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiSingle" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bisingle.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_pairguard.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiPairguard" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bipair.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_confirm.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiConfirm" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/biconfirm.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_unbound.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiUnbound" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/biunbound.out" 2>&1
+# The norow and play-lock runs are NON-STRICT (the J/BB idiom): the refusal
+# forms are the witnesses; strict mode would fail them by design.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_norow.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiNorow" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/binorow.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiPlaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/biplaylock.out" 2>&1
+for f in bibase bidbl bisingle bipair biconfirm biunbound; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BI $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] checks green" "$WORK/binorow.out" || { echo "FAIL: scenario BI norow not green"; tail -5 "$WORK/binorow.out"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/biplaylock.out" || { echo "FAIL: scenario BI playlock not green"; tail -5 "$WORK/biplaylock.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# DOUBLE-CLICK: the first press clicks, the second doubles + opens the field.
+NCLK=$(grep -c "^\[se] click tree sel=2 row=2$" "$WORK/bidbl.out")
+[ "$NCLK" = "1" ] || { echo "FAIL: BI dbl run expected exactly 1 click-tree marker, got $NCLK"; exit 1; }
+grep -q "^\[se] dblclick tree sel=2 row=2$" "$WORK/bidbl.out" || { echo "FAIL: BI dblclick-tree marker missing"; exit 1; }
+grep -q "^\[se] edit open mode=rename node=2$" "$WORK/bidbl.out" || { echo "FAIL: BI rename-open route missing"; exit 1; }
+# SINGLE-CLICK PRESERVATION: the click marker only - never the double family.
+grep -q "^\[se] click tree sel=2 row=2$" "$WORK/bisingle.out" || { echo "FAIL: BI single-run click marker missing"; exit 1; }
+grep -Eq "dblclick|edit open" "$WORK/bisingle.out" && { echo "FAIL: BI single run fired the double-click family"; exit 1; }
+# PAIR-GUARD: the menu-closing press ends the pair - exactly one click, zero doubles.
+NPG=$(grep -c "^\[se] click tree sel=2 row=2$" "$WORK/bipair.out")
+[ "$NPG" = "1" ] || { echo "FAIL: BI pair-guard expected exactly 1 click-tree marker, got $NPG"; exit 1; }
+grep -Eq "dblclick|edit open" "$WORK/bipair.out" && { echo "FAIL: BI pair-guard misfired a double-click (the gate regressed?)"; exit 1; }
+# CONFIRM: the commit routes through the existing rename applier.
+grep -q "^\[se] edit commit mode=0 rc=0 text=Z$" "$WORK/biconfirm.out" || { echo "FAIL: BI confirm commit marker missing"; exit 1; }
+# UNBOUND: the timeline pane recognizes the double-click without a binding.
+grep -q "^\[se] click timeline x=810 y=420" "$WORK/biunbound.out" || { echo "FAIL: BI unbound-run timeline seek (liveness) missing"; exit 1; }
+grep -q "^\[se] dblclick x=810 y=420 pane=timeline unbound$" "$WORK/biunbound.out" || { echo "FAIL: BI unbound marker missing"; exit 1; }
+# FAIL-CLOSED: the header band refuses through BOTH dispatches.
+grep -q "^\[se] refused op=click x=100 y=30 reason=norow$" "$WORK/binorow.out" || { echo "FAIL: BI norow click refusal missing"; exit 1; }
+grep -q "^\[se] refused op=dblclick x=100 y=30 reason=norow$" "$WORK/binorow.out" || { echo "FAIL: BI norow dblclick refusal missing"; exit 1; }
+# PLAY-LOCK: mid-play select stays live; the double-click refuses uniformly.
+grep -q "^\[se] click tree sel=2 row=2$" "$WORK/biplaylock.out" || { echo "FAIL: BI play-lock run lost the mid-play select exemption"; exit 1; }
+grep -q "^\[se] refused op=dblclick reason=playing$" "$WORK/biplaylock.out" || { echo "FAIL: BI play-lock dblclick refusal missing"; exit 1; }
+grep -q "edit open" "$WORK/biplaylock.out" && { echo "FAIL: BI play-lock run opened the rename field"; exit 1; }
+# --- DOC NEUTRALITY (open is not a commit) ---
+cmp "$WORK/runBiBase/BI_BASE" "$WORK/runBiDbl/BI_DBL" || { echo "FAIL: BI dbl run mutated the doc (open is not a commit)"; exit 1; }
+cmp "$WORK/runBiBase/BI_BASE" "$WORK/runBiSingle/BI_SINGLE" || { echo "FAIL: BI single run mutated the doc"; exit 1; }
+cmp "$WORK/runBiBase/BI_BASE" "$WORK/runBiPairguard/BI_PAIR" || { echo "FAIL: BI pair-guard run mutated the doc"; exit 1; }
+cmp "$WORK/runBiBase/BI_BASE" "$WORK/runBiUnbound/BI_UNB" || { echo "FAIL: BI unbound run mutated the doc"; exit 1; }
+# CONFIRM mutates (the rename applied) and UNDO restores byte-exactly.
+cmp "$WORK/runBiBase/BI_BASE" "$WORK/runBiConfirm/BI_CONFIRM" >/dev/null 2>&1 && { echo "FAIL: BI confirm did not mutate the doc"; exit 1; }
+cmp "$WORK/runBiBase/BI_BASE" "$WORK/runBiConfirm/BI_UNDO" || { echo "FAIL: BI confirm undo did not restore the baseline"; exit 1; }
+# Element-wise: the confirmed doc renames node 2 to Z; the undone doc verbatim-restores.
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+conf = json.load(open(work + "/runBiConfirm/BI_CONFIRM"))
+undo = json.load(open(work + "/runBiConfirm/BI_UNDO"))
+names = [n["name"] for n in conf["nodes"]]
+assert names == ["Root", "A", "Z"], "BI: confirmed names %r" % (names,)
+unames = [n["name"] for n in undo["nodes"]]
+assert unames == ["Root", "A", "B"], "BI: undone names %r" % (unames,)
+print("bi doc ok (confirm renames node 2 to Z element-wise, undo restores verbatim)")
+PYEOF
+BID_RC=$?
+set -e
+[ "$BID_RC" = "0" ] || { echo "FAIL: scenario BI doc probe"; exit 1; }
+# --- PIXEL PROBES (position-pinned; the R140/R142 lesson) ---
+cat > "$WORK/bi_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+ACC = (60, 90, 160)    # selection accent / overlay border (render.blood ACC_*)
+DARK = (40, 52, 84)    # rename-overlay field fill (se_r_edit_field)
+CARET = (250, 250, 250)
+base = read_bmp(work + "/runBiBase/scene_editor.bmp")
+dbl = read_bmp(work + "/runBiDbl/scene_editor.bmp")
+sgl = read_bmp(work + "/runBiSingle/scene_editor.bmp")
+pair = read_bmp(work + "/runBiPairguard/scene_editor.bmp")
+def dark_count(t, y0, y1):
+    n = 0
+    for yy in range(y0, y1):
+        for xx in range(6, 272):
+            if px(t, xx, yy) == DARK:
+                n += 1
+    return n
+# CONTROL: the no-click frame carries ZERO overlay-fill pixels in row 2's band.
+assert dark_count(base, 68, 80) == 0, "BI: control frame carries overlay pixels"
+# SINGLE-CLICK PRESERVATION: the row-center is the selection accent; no overlay.
+assert px(sgl, 150, 74) == ACC, "BI: single-click lost the selection accent"
+assert dark_count(sgl, 68, 80) == 0, "BI: single-click opened the overlay"
+# DOUBLE-CLICK: the overlay renders AT THE NODE'S ROW (continuity witness -
+# the SAME position that pins the selection accent under a single click).
+assert px(dbl, 150, 74) == DARK, "BI: overlay fill missing at the row center"
+assert px(dbl, 150, 68) == ACC, "BI: overlay top border missing at y=68"
+assert px(dbl, 150, 79) == ACC, "BI: overlay bottom border missing at y=79"
+assert px(dbl, 17, 75) == CARET, "BI: caret missing at the prefill cursor column"
+nd = dark_count(dbl, 68, 80)
+assert nd > 2000, "BI: overlay dark band too small (%d px)" % nd
+# PAIR-GUARD: no overlay after the menu-consumed press + identical pane press.
+assert px(pair, 150, 74) == ACC, "BI: pair-guard lost the selection accent"
+assert dark_count(pair, 68, 80) == 0, "BI: pair-guard misfired the overlay"
+print("bi px ok (overlay opens at the node's row: dark fill + accent borders + caret pinned; single-click preserves the accent with zero overlay; pair-guard clean; control clean)")
+PYEOF
+python3 "$WORK/bi_px.py" "$WORK"
+BIP_RC=$?
+set -e
+[ "$BIP_RC" = "0" ] || { echo "FAIL: scenario BI pixel probe"; exit 1; }
+# DETERMINISM: the bi_dbl rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_dbl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiDbl2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bidbl2.out" 2>&1
+cmp "$WORK/runBiDbl/scene_editor.bmp" "$WORK/runBiDbl2/scene_editor.bmp" || { echo "FAIL: scenario BI BMP not deterministic across runs"; exit 1; }
+echo "scenario BI green (double-click: clicks-counter discrimination via the pair gate, tree double-click opens the rename overlay at the node's row (dark fill + borders + caret pinned), single-click byte-preserves the select-only frame, pair-guard keeps the ah_close2 shape exact, confirm routes to the existing rename applier with undo byte-fidelity, unbound panes recognize, norow + play-lock refuse fail-closed, doc-neutral until confirm, deterministic)"

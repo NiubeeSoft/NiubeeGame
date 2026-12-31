@@ -15119,3 +15119,98 @@ int nh3d_set_skin_texture(const Nh3dHost *h, int enabled) {
     g_3d_skin_tex = enabled;
     return 0;
 }
+
+/// Arc C deepening part 25 (skinned-as-caster): the slot-0 wrapper over
+/// nh3d_shadow_render_skin_at (the R108 wrapper pattern verbatim). See the
+/// header's part-25 section for the FULL contract record (the P0 investigation
+/// verdicts: the static caster's vertex source + depth-only stage; the skin
+/// compute lane's output compatibility - vout IS the skinned-shadow vertex
+/// buffer, format-identical to the shadow pipeline's vertex fetch; the
+/// zero-ripple buffer-layout finding; the cross-submit ordering contract).
+int nh3d_shadow_render_skin(const Nh3dHost *h, int clear_first) {
+    return nh3d_shadow_render_skin_at(h, clear_first, 0);
+}
+
+/// Arc C deepening part 25 (skinned-as-caster): render the skinning COMPUTE
+/// lane's output into ONE slot's shadow target from THAT slot's light POV as a
+/// depth caster - the Godot skinned-mesh-shadow-casting parity item. Shape:
+/// the static caster's depth-only pass (nh3d_shadow_render_at's per-mesh form,
+/// MINUS the CPU sub-range copies) over the SHARED fragment-less pipeline
+/// g_3d_shpipe, with the VERTEX SOURCE swapped from the uploaded g_3d_vbuf to
+/// the compute-written g_3d_skin_vout (Storage|VERTEX|COPY_SRC; stride-8 f32 -
+/// skinned pos3 @offset 0 - the shadow pipeline's Float32x3 @0 / stride-32
+/// vertex fetch consumes it DIRECTLY) and the INDEX SOURCE swapped to the
+/// lane's dedicated g_3d_skin_ib (Index|CopyDst). NO new buffer/shader/pipeline/
+/// bind-group layout: the shadow pass's bind group is the slot's standing 64B
+/// lvp uniform (g_3d_sh_rlay's single entry), and vertex/index buffers ride
+/// SetVertexBuffer/SetIndexBuffer, NOT the bind group - the buffer-layout
+/// ripple is ZERO (the P0 finding). ORDERING: vout holds the LAST POSE'S
+/// output; the PRE-POSE refusal below enforces the precondition and the
+/// cross-submit dependency rides the queue ordering + wgpu v29's submit-time
+/// barrier insertion (the part-6 BARRIER-SEMANTICS VERDICT; the ENGINE-PATH
+/// probe's compute->render-across-submits EXACT finding - the same consumption
+/// pattern nh3d_compute_skin_render relies on). The encode window carries the
+/// R127 gate (a dirty Finish releases the handle and NEVER submits - the
+/// missing-VERTEX/INDEX-usage class cannot fire here by construction: vout/ib
+/// carry the load-bearing usage flags since part 5, PROVEN by the render
+/// lane's every witness). Fail-closed BEFORE any GPU work: NULL
+/// host/device/queue, clear_first outside {0,1}, slot out of range, lane NOT
+/// LIVE (pre-setup U2), PRE-POSE U2. Returns 0 on success, 1 on refusal/
+/// failure. Single-threaded-main assumption matches the module.
+int nh3d_shadow_render_skin_at(const Nh3dHost *h, int clear_first, int slot) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (clear_first != 0 && clear_first != 1) return 1;
+    // Slot validation BEFORE any GPU work (fail closed; the R108 form).
+    if (slot < 0 || slot >= NH3D_MAX_SHADOW_LIGHTS) return 1;
+    if (g_3d_skin_vin == NULL) return 1;   // lane not live (U2 precedent)
+    if (g_3d_skin_nj == 0) return 1;       // pre-pose (U2 precedent)
+    if (!nh3d_ensure(h)) return 1;         // standard draw-prerequisite class
+    if (slot == 0) {
+        if (!nh3d_shadow_ensure(h)) return 1;
+    } else {
+        if (!nh3d_shadow_ensure_slot1(h)) return 1;
+    }
+    // Light view-proj from the NAMED slot's state (callers never supply it;
+    // the SAME builder the static caster uploads - one source of truth).
+    float vp[16];
+    nh3d_shadow_viewproj_at(slot, vp);
+    WGPUBuffer sub = (slot == 0) ? g_3d_shub : g_3d_shub1;
+    WGPUBindGroup sbg = (slot == 0) ? g_3d_shbg : g_3d_shbg1;
+    WGPUTextureView sview = (slot == 0) ? g_3d_shview : g_3d_shview1;
+    wgpuQueueWriteBuffer(h->queue, sub, 0, vp, 64u);
+    // Encode: ONE depth-only pass (the static caster's verified shape -
+    // colorAttachmentCount 0, Depth32Float attachment, clear/load per
+    // clear_first, clear value 1.0).
+    int genE = nh3d_error_gen();
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) return 1;
+    WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    dsa.view = sview;
+    dsa.depthLoadOp = clear_first ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    dsa.depthStoreOp = WGPUStoreOp_Store;
+    dsa.depthClearValue = 1.0f;
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 0;      // depth-only pass (verified on real Metal)
+    rpd.colorAttachments = NULL;
+    rpd.depthStencilAttachment = &dsa;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    if (rp == NULL) { wgpuCommandEncoderRelease(enc); return 1; }
+    wgpuRenderPassEncoderSetPipeline(rp, g_3d_shpipe);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, sbg, 0, NULL);
+    wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_skin_ib, WGPUIndexFormat_Uint16, 0, (size_t)g_3d_skin_ni * sizeof(uint16_t));
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_skin_vout, 0, (size_t)g_3d_skin_nv * 32u);
+    wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)g_3d_skin_ni, 1, 0, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    // ENCODE-WINDOW GATE (the R127 discipline: a dirty Finish releases the
+    // handle and NEVER submits it - the part-5 matrix shows the capturable
+    // classes fire HERE with a NON-NULL cmd).
+    if (cmd == NULL || nh3d_error_gen() != genE) {
+        if (cmd != NULL) wgpuCommandBufferRelease(cmd);
+        return 1;
+    }
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}

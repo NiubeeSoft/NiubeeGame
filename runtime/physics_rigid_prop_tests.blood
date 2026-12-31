@@ -4854,6 +4854,269 @@ test "rigid prop: R25 box chains keep the shipped velocity ceiling and tighten (
 }
 
 // ============================================================================
+// ARC B DEEPENING - STAGE R31 CHARACTERIZATION PROBE (sphere-joint direct-solve
+// extension, gap-list #1 post-R150). TEMPORARY measurement scaffold - confirms
+// pistri's finding that the sphere-bodied distance joint's radial-row shape is
+// IDENTICAL to the box case (linear-at-center, r=0, angular row terms vanish
+// because the sphere's center coincides with the joint anchor), so the R150
+// tridiagonal Thomas direct solve applies VERBATIM. The probe replicates
+// rb_chain_direct_solve's cls-1 dense-K assembly EXACTLY (gradient extraction,
+// endpoint-sign K, the four shared-endpoint branches) over the sphere chain's
+// distance-joint rows and counts off-band violations (|j-k| > 1 with a non-zero
+// entry). EXACTLY 0 confirms the tridiagonal coupling structure; any non-zero
+// would mean the sphere's inertia/chord-flight introduces unexpected structure
+// and the direct solve must NOT apply (negative-result path).
+// ============================================================================
+
+/// R31 probe: off-band violation count of the sphere-chain radial-row K.
+fn rpt_spheredirect_offband_count(w: RigidWorld) -> u64 {
+    let nj = w.joints.len()
+    let row_list = Vec.new<u64>()
+    let ji = 0u64
+    while ji < nj {
+        let j = w.joints[ji]
+        if j.kind == RB_JOINT_DISTANCE {
+            row_list.push(ji)
+        }
+        ji = ji + 1u64
+    }
+    let m = row_list.len()
+    if m == 0u64 { return 0u64 }
+    // Gradient extraction (mirror rb_chain_direct_solve).
+    let Lg = Vec.new<Vec3>()
+    let Ag0 = Vec.new<Vec3>()
+    let Ag1 = Vec.new<Vec3>()
+    let gli = 0u64
+    while gli < m {
+        let j = w.joints[row_list[gli]]
+        let (pa, pb, r_a, r_b) = rb_joint_anchors(w, j)
+        let dv = v3_sub(pa, pb)
+        let dist = v3_len(dv)
+        let nd = v3_scale(dv, 1.0f32 / dist)
+        Lg.push(nd)
+        Ag0.push(v3_cross(r_a, nd))
+        Ag1.push(v3_cross(r_b, nd))
+        gli = gli + 1u64
+    }
+    // Dense K assembly (mirror rb_chain_direct_solve's four-branch form).
+    let K = Vec.filled<f32>(m * m, 0.0f32)
+    let kj = 0u64
+    while kj < m {
+        let kk = 0u64
+        while kk < m {
+            let rj = w.joints[row_list[kj]]
+            let rk = w.joints[row_list[kk]]
+            let dd = v3_dot(Lg[kj], Lg[kk])
+            let kjk = 0.0f32
+            if rj.a == rk.a {
+                let bx = w.bodies[rj.a]
+                if !bx.sleeping {
+                    let ang = v3_dot(Ag0[kj], rb_inv_inertia_apply(bx.orient, bx.inv_inertia, Ag0[kk]))
+                    kjk = kjk + bx.inv_mass * dd + ang
+                }
+            }
+            if rj.a == rk.b {
+                if rk.b != RIGID_JOINT_WORLD {
+                    let bx = w.bodies[rj.a]
+                    if !bx.sleeping {
+                        let ang = v3_dot(Ag0[kj], rb_inv_inertia_apply(bx.orient, bx.inv_inertia, Ag1[kk]))
+                        kjk = kjk - (bx.inv_mass * dd + ang)
+                    }
+                }
+            }
+            if (rj.b != RIGID_JOINT_WORLD) && (rj.b == rk.a) {
+                let bx = w.bodies[rj.b]
+                if !bx.sleeping {
+                    let ang = v3_dot(Ag1[kj], rb_inv_inertia_apply(bx.orient, bx.inv_inertia, Ag0[kk]))
+                    kjk = kjk - (bx.inv_mass * dd + ang)
+                }
+            }
+            if (rj.b != RIGID_JOINT_WORLD) && (rj.b == rk.b) {
+                let bx = w.bodies[rj.b]
+                if !bx.sleeping {
+                    let ang = v3_dot(Ag1[kj], rb_inv_inertia_apply(bx.orient, bx.inv_inertia, Ag1[kk]))
+                    kjk = kjk + bx.inv_mass * dd + ang
+                }
+            }
+            K[kj * m + kk] = kjk
+            kk = kk + 1u64
+        }
+        kj = kj + 1u64
+    }
+    // Off-band violation count (|j-k| > 1 with a non-zero entry).
+    let offband = 0u64
+    let vi = 0u64
+    while vi < m {
+        let vk = 0u64
+        while vk < m {
+            let span = if vi > vk { vi - vk } else { vk - vi }
+            if (span > 1u64) && (K[vi * m + vk] != 0.0f32) { offband = offband + 1u64 }
+            vk = vk + 1u64
+        }
+        vi = vi + 1u64
+    }
+    return offband
+}
+
+test "rigid prop: R31 sphere-chain radial rows are tridiagonal (direct-solve applicability probe)" {
+    // Characterization (pistri's finding, measured): the R25-class depth-10
+    // sphere chain's radial-row K carries EXACTLY zero off-band violations at
+    // every loaded state - the path topology couples only adjacent rows and the
+    // center anchors (r=0) vanish the angular terms, so the R150 tridiagonal
+    // Thomas solve applies verbatim. Three seeds x one gravity-loaded step each.
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let wa = rpt_r24_sphere_build(93141u64)
+    rigid_step(mut wa, dt, g)
+    assert rpt_spheredirect_offband_count(wa) == 0u64
+    let wb = rpt_r24_sphere_build(93142u64)
+    rigid_step(mut wb, dt, g)
+    assert rpt_spheredirect_offband_count(wb) == 0u64
+    let wc = rpt_r24_sphere_build(93143u64)
+    rigid_step(mut wc, dt, g)
+    assert rpt_spheredirect_offband_count(wc) == 0u64
+}
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R31 PROP LANES: the sphere-joint direct-solve
+// extension's landing witnesses (gap-list #1 post-R150). Two lanes:
+//   G. rpt_r31_converge_run (seeds 93141-93145): the R25-class depth-10 sphere
+//      chain's VELOCITY-LANE CONVERGENCE COLLAPSE under the extended direct
+//      solve. The pre-R31 sequential phase-4 Gauss-Seidel lane ran the full
+//      208-pass depth-adaptive budget at this depth (MEASURED vi_max 208,
+//      vi_total 18k-28k over 300 ticks); the R31 tridiagonal Thomas direct
+//      solve collapses it to the one-shot + no-op-exit regime (MEASURED
+//      vi_max 3, vi_total ~500 - a 36-56x total collapse). Pins: the vi_max
+//      ceiling (a phase-4 revert returns 208 and fires it), twin determinism
+//      EVERY step through the transient AND the sleep transition, the R25 sleep
+//      closure holding under the new lane, and non-vacuity (purely jointed +
+//      loaded past the deadband).
+//   H. rpt_r31_frozen_contact_run: the FROZEN SPHERE CONTACT regression guard
+//      (the hard mandate). A pure sphere-CONTACT world (no joints) exercises
+//      the phase-1 frozen single-point solver; the chain direct-solve is
+//      STRUCTURALLY INERT there (nj < 2 early-return; sphere kinds 0/1/2 never
+//      enter the block/joint system). Pins: zero joints, double-run bit-identity
+//      every step, settle-to-sleep, and the penetration reserve - so any leak
+//      of the joint-lane extension into the contact arithmetic fires it.
+// ============================================================================
+
+/// R31 lane G run: the sphere-chain velocity-lane convergence collapse.
+fn rpt_r31_converge_run(seed: u64) -> bool {
+    let wa = rpt_r24_sphere_build(seed)
+    let wa2 = rpt_r24_sphere_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let vi_max = 0u64
+    let peak_a = 0.0f32
+    let slept_at = 0u64
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        // Determinism: the twins stay bit-identical EVERY step through the
+        // transient AND the sleep transition (element-wise, never folded hashes).
+        assert rigid_states_equal(wa, wa2)
+        if wa.last_vel_iters > vi_max { vi_max = wa.last_vel_iters }
+        let st = std.f32.abs(rpt_total_stretch(wa))
+        if st > peak_a { peak_a = st }
+        if slept_at == 0u64 {
+            if rpt_sleep_count(wa) == wa.bodies.len() { slept_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // THE CONVERGENCE-COLLAPSE PIN (the teeth): the direct tridiagonal solve
+    // lands the component in O(1) passes - MEASURED vi_max 3 across the seed
+    // class. The pre-R31 sequential phase-4 lane ran the full 208-pass
+    // depth-adaptive budget at this depth (MEASURED vi_max 208); a revert to
+    // phase-4 routing returns 208 and fires this bound.
+    assert vi_max <= 16u64
+    // The R25 sleep closure HOLDS under the new lane (unit sleep in window -
+    // the direct solve converges the lane, the chain falls asleep through the
+    // EXISTING R22 joint lane exactly as the budget-raise did).
+    assert slept_at > 0u64
+    assert slept_at <= 250u64
+    // Non-vacuity: purely jointed (the 1.3 spacing exceeds the max 1.2 touch
+    // diameter - no contacts ever register) and genuinely loaded (the peak
+    // stretch exceeds the slop deadband - the lane had real work to do).
+    assert wa.last_contacts == 0u64
+    assert peak_a > RIGID_JOINT_SLOP
+    return true
+}
+
+test "rigid prop: R31 sphere-chain velocity lane collapses under the direct solve, deterministic" {
+    assert rpt_r31_converge_run(93141u64)
+    assert rpt_r31_converge_run(93142u64)
+    assert rpt_r31_converge_run(93143u64)
+    assert rpt_r31_converge_run(93144u64)
+    assert rpt_r31_converge_run(93145u64)
+}
+
+/// R31 lane H builder: a pure sphere-CONTACT world (a sphere dropped onto the
+/// ground, ZERO joints) - the phase-1 frozen single-point solver's territory.
+/// Dropped straight down with zero restitution: it lands, kills its vertical
+/// speed on the first contact, and rests (no pair interaction to jitter it).
+fn rpt_r31_frozen_contact_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let (rad, r2) = rpt_range(r, 0.4f32, 0.6f32)
+    let (mass, _r3) = rpt_range(r2, 0.8f32, 2.0f32)
+    assert rigid_add_sphere(mut w, 0u64, v3(0.0f32, 4.0f32, 0.0f32), rad, mass, 0.0f32, 0.5f32, 1.0f32)
+    return w
+}
+
+/// R31 lane H run: the frozen sphere-contact regression guard. The pure-contact
+/// world exercises the phase-1 frozen solver; the chain direct-solve is
+/// structurally inert (nj < 2 early-return; sphere kinds 0/1/2 never enter the
+/// block/joint system). Pins: zero joints, double-run bit-identity every step,
+/// settle-to-sleep, and the penetration reserve - any leak of the joint-lane
+/// extension into the contact arithmetic fires it.
+fn rpt_r31_frozen_contact_run(seed: u64) -> bool {
+    let wa = rpt_r31_frozen_contact_build(seed)
+    let wb = rpt_r31_frozen_contact_build(seed)
+    // THE STRUCTURAL GUARD: a pure-contact world carries ZERO joints, so the
+    // chain direct-solve's nj < 2 early-return makes it inert - the sphere
+    // contact arithmetic (kinds 0/1/2, phase 1) is the ONLY solver path.
+    assert wa.joints.len() == 0u64
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let slept_at = 0u64
+    let max_contacts = 0u64
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism: the twins stay bit-identical EVERY step (element-wise).
+        assert rigid_states_equal(wa, wb)
+        // The frozen-contact path must not penetrate past the reserve.
+        let pen = rpt_max_penetration(wa)
+        assert pen < RPT_PEN_RESERVE
+        if wa.last_contacts > max_contacts { max_contacts = wa.last_contacts }
+        if slept_at == 0u64 {
+            if rpt_sleep_count(wa) == wa.bodies.len() { slept_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // Settle-to-sleep within the window (the contact lane's own closure - the
+    // extension touches none of it).
+    assert slept_at > 0u64
+    assert slept_at <= 250u64
+    // Non-vacuity: the spheres genuinely contacted (a contact registered at
+    // some step) yet the world carries no joints - the frozen path did real
+    // work and the joint-lane extension stayed out of it.
+    assert max_contacts > 0u64
+    return true
+}
+
+test "rigid prop: R31 frozen sphere-contact path stays byte-identical under the joint-lane extension" {
+    assert rpt_r31_frozen_contact_run(93161u64)
+    assert rpt_r31_frozen_contact_run(93162u64)
+    assert rpt_r31_frozen_contact_run(93163u64)
+}
+
+// ============================================================================
 // ARC B DEEPENING - STAGE R26 PROP LANES: the drift class on the seeded face
 // (the gap-list #1 post-R145 closure - the full characterization record lives
 // on the R26 stage banner in the module). One lane:

@@ -2534,6 +2534,59 @@
 #          the R104 package.blood ffi.symbols allowlist carries the new symbol;
 #          they are NOT compiled on this macOS arm64 machine (the standing
 #          cross-platform gap).
+#          ARC C DEEPENING PART 25 (skinned-as-caster): SECTION SKC witnesses
+#          the skinning lane ENTERING the shadow pass - the standing gap post-
+#          R150 ("skinned-as-caster (skin lane outside the shadow pass)"; the
+#          Godot skinned-mesh-shadow-casting parity item). THE P0 INVESTIGATION
+#          VERDICTS (recorded in render3d_common.h's part-25 section): (a) the
+#          static caster's shape = CPU stride-8-f32 stream -> g_3d_vbuf -> the
+#          SHARED fragment-less depth-only pipeline g_3d_shpipe (vertex fetch
+#          Float32x3 @offset 0 / stride 32; Depth32Float attachment; per-slot
+#          64B lvp uniform bind group); (b) the skin compute lane's output
+#          g_3d_skin_vout (Storage|VERTEX|COPY_SRC since part 5; stride-8 f32 -
+#          skinned pos3 @offset 0) IS format-identical to that vertex fetch -
+#          it IS the skinned-shadow vertex buffer; (c) the buffer-layout ripple
+#          is ZERO (vertex/index buffers ride SetVertexBuffer/SetIndexBuffer,
+#          NOT the bind group; NO new buffer/shader/pipeline); (d) the
+#          cross-submit ordering contract rides the queue ordering + wgpu v29's
+#          submit-time barrier insertion (the part-6 BARRIER-SEMANTICS VERDICT +
+#          the ENGINE-PATH compute->render-across-submits EXACT finding). The
+#          landing: nh3d_shadow_render_skin / _at (the static caster's depth-
+#          only pass MINUS the CPU sub-range copies, vertex source = vout,
+#          index source = g_3d_skin_ib; the R127 encode-window gate). SKC
+#          witnesses: SKC0 hygiene + defensive default restore + THE ROUTING
+#          HYGIENE (the part-25 PART-A finding, probe-evidenced: BD0 left the
+#          PBR knob ON and no section between BD and SKC draws through the mesh
+#          lane, so SKC3 would inherit PBR=ON and route the receiver through
+#          fs_mesh_pbr - the repro probe measured every receiver pixel
+#          saturating WHITE under PBR with these lighting conditions; SKC0
+#          restores the FULL default routing state, the TG0 shape); SKC1 IDENTITY-POSE
+#          CAST (the center texel matches the closed-form light-depth oracle;
+#          background reads cleared 1.0 exactly; footprint non-trivial); SKC2
+#          DISPLACED-POSE DISCRIMINATION (bone0 translates (0,0,-2) -> the NEW
+#          center texel matches the z=-4 oracle AND the old texel no longer
+#          holds the identity depth - TEETH: a bind-pose (vin) or stale-vout
+#          consumption reads the wrong depth/cleared at the new texel); SKC3
+#          END-TO-END PARITY (the J-section scene with the OCCLUDER cast through
+#          the skin lane - identity pose makes vout == vin bit-exact - then the
+#          receiver draws through the MAIN pipeline: the shadowed pixel (34,38)
+#          reads EXACT black, the lit pixel (50,18) the exact blue tile - the
+#          full skinned-caster-consumes-main-pipeline loop; TEETH: a wrong
+#          vertex source leaves the shadowed pixel unshadowed); SKC4 DETERMINISM
+#          (re-render element-wise identical); SKC5 refusal battery (NULL host /
+#          slot out of range / clear_first=2 / pre-pose U2 after a re-setup;
+#          counter unchanged); SKC6 terminal hygiene. The zpre mode gains the
+#          pre-setup U2 refusal (the lane NOT LIVE form). WIN/LINUX STATUS: TWO
+#          new wrappers per host (nh3d_shadow_render_skin_3d / _at_3d)
+#          PATTERN-VERIFIED against each file's own shadow siblings incl. the
+#          round-102 field audit (mac/linux ow/oh CAST to u32; win
+#          client_w/client_h ALREADY u32 - NO cast) and the R104
+#          package.blood ffi.symbols allowlist carries BOTH new symbols; they
+#          are NOT compiled on this macOS arm64 machine (the standing
+#          cross-platform gap). CASCADE note: the cascade RANGE maps are NOT
+#          covered by this arc (a skinned cascade caster is a documented
+#          follow-up - the mechanism is the same per-range loop over
+#          g_3d_shubc/g_3d_shviewc with the band view-proj).
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -2750,6 +2803,12 @@ extern int nh3d_shadow_render_at_3d(const float *verts, uint64_t nv, const uint1
 extern int nh3d_shadow_readback_at_3d(float *out, uint64_t max_samples, int slot);
 extern int nh3d_shadow_viz_at_3d(const float *probes, uint64_t nprobes, const float *view_proj, int slot);
 extern int nh3d_shadow_viz_pcf_at_3d(const float *probes, uint64_t nprobes, const float *view_proj, float radius, int slot);
+// Arc C deepening part 25 (skinned-as-caster): the skinning-lane shadow-caster
+// entries (wrapper + NULL-host core form for the refusal test only - the
+// cast-compatible core declaration pattern above).
+extern int nh3d_shadow_render_skin_3d(int clear_first);
+extern int nh3d_shadow_render_skin_at_3d(int clear_first, int slot);
+extern int nh3d_shadow_render_skin(const void *h, int clear_first);
 extern int nh3d_draw_mesh_list_at_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
                                      const uint64_t *vert_off, const uint64_t *vert_n,
                                      const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
@@ -3677,6 +3736,10 @@ int main(int argc, char **argv) {
         CHECK(nh3d_compute_skin_render_3d(skz_vp, skz_col, skz_light, 1.0f, 1) == 1, "zpre: skin render pre-setup refused (U2 form)");
         CHECK(nh3d_compute_skin_pose_3d(skz_pose, 2) == 1, "zpre: skin pose pre-setup refused (U2 form)");
         CHECK(nh3d_compute_skin_readback_3d(skz_out, 80) == 0, "zpre: skin readback pre-setup refused (U2 form)");
+        // Arc C part 25: the skinned-as-caster entry's pre-setup U2 form (the
+        // lane NOT LIVE before any successful setup refuses closed - it never
+        // casts undefined skinned content into a shadow map).
+        CHECK(nh3d_shadow_render_skin_3d(1) == 1, "zpre: skin shadow render pre-setup refused (U2 form)");
         CHECK(nh3d_error_gen() == zgen, "zpre: refusals left the counter unchanged");
         if (g_fails != 0) { printf("[hdcheck-zpre] %d failure(s)\n", g_fails); return 1; }
         printf("[hdcheck-zpre] checks green\n");
@@ -13263,6 +13326,226 @@ int main(int argc, char **argv) {
     CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BE6 material restore rc");
     CHECK(nh3d_clear_atlas_sampler_3d() == 0, "BE6 atlas-sampler clear rc");
     CHECK(nh3d_error_gen() == begen0, "BE6 error counter unchanged across the whole section");
+
+    // ========================================================================
+    // SECTION SKC (Arc C deepening part 25): SKINNED-AS-CASTER - the skinning
+    // lane enters the shadow pass. Runs LAST (R101-R135 neutrality convention).
+    // THE STANDING GAP post-R150 ("skinned-as-caster (skin lane outside the
+    // shadow pass)"; the Godot skinned-mesh-shadow-casting parity item) closes
+    // here: the compute-written vout buffer (Storage|VERTEX|COPY_SRC; stride-8
+    // f32 - skinned pos3 @offset 0 - the mesh_flatten layout) binds as the
+    // vertex source DIRECTLY into the SHARED fragment-less depth-only shadow
+    // pipeline (its Float32x3 @0 / stride-32 vertex fetch consumes vout with
+    // ZERO format translation - the P0 verdict: vout IS the skinned-shadow
+    // vertex buffer; the buffer-layout ripple is ZERO because vertex/index
+    // buffers ride SetVertexBuffer/SetIndexBuffer, NOT the bind group). The
+    // entry (nh3d_shadow_render_skin / _at) is the static caster's depth-only
+    // pass MINUS the CPU sub-range copies - the vertices never leave the GPU.
+    // ORDERING: vout holds the LAST POSE'S output (the PRE-POSE U2 refusal
+    // enforces the precondition); the cross-submit dependency rides the queue
+    // ordering + wgpu v29's submit-time barrier insertion (the part-6 VERDICT +
+    // the ENGINE-PATH compute->render-across-submits EXACT finding - the same
+    // consumption pattern nh3d_compute_skin_render relies on).
+    // LIGHT CONVENTION: the documented default (L = normalize(0.25,0.25,1)
+    // toward the light, eye L*24 -> origin, ortho half 8 / near 8 / far 40);
+    // SKC0 restores the standing knob defaults defensively (idempotent same-
+    // value sets) so the closed-form oracles (sh_texel_v / sh_expected_depth_v
+    // - the H/J/K sections' independent technique) hold regardless of residual
+    // section state. Atlas state: the standing tile atlas is LIVE (BE0/BE3b
+    // restored it) and the material state is the DEFAULT (BE6 restored it) -
+    // SKC3's main-pipeline draw rides both.
+    // Schedule: SKC0 hygiene + defensive restore. SKC1 IDENTITY-POSE CAST (the
+    //    center texel matches the closed-form oracle; background reads cleared
+    //    1.0 exactly; footprint non-trivial). SKC2 DISPLACED-POSE
+    //    DISCRIMINATION (bone0 translates (0,0,-2) -> the NEW center texel
+    //    matches the z=-4 oracle AND the moved signature holds; TEETH: a
+    //    bind-pose (vin) or stale-vout consumption fails the new-texel oracle).
+    //    SKC3 END-TO-END PARITY (the J-section scene with the OCCLUDER cast
+    //    through the skin lane - identity pose makes vout == vin bit-exact -
+    //    then the receiver draws through the MAIN pipeline: shadowed (34,38)
+    //    EXACT black, lit (50,18) the exact blue tile; TEETH: a wrong vertex
+    //    source leaves the shadowed pixel unshadowed). SKC4 DETERMINISM
+    //    (re-render element-wise identical). SKC5 refusal battery (NULL host /
+    //    slot out of range / clear_first=2 / pre-pose U2 after a re-setup;
+    //    counter unchanged). SKC6 terminal hygiene.
+    // ========================================================================
+
+    // SKC0. hygiene: counter baseline + gi passthrough + the DEFENSIVE default
+    // restore (slot 0's light/volume/bias/resolution - idempotent same-value
+    // sets; the set_light invalidation clear is harmless: SKC1 renders with
+    // clear_first=1 anyway).
+    int skcgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f);
+    // The normalized default light (the oracle helpers consume the UNIT
+    // direction; the setter normalizes its input C-side either way).
+    float skcnrm = sqrtf(0.0625f + 0.0625f + 1.0f);
+    const float skcL[3] = { 0.25f / skcnrm, 0.25f / skcnrm, 1.0f / skcnrm };
+    CHECK(nh3d_shadow_set_light_3d(skcL) == 0, "SKC0 light default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "SKC0 volume default restore rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKC0 bias default restore rc");
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "SKC0 resolution default restore rc");
+    // THE ROUTING HYGIENE (the part-25 PART-A finding, probe-evidenced): the
+    // BD sections' terminal hygiene (BD6) leaves the PBR knob ON (BD0 enabled
+    // it as "the routing precondition" and never disables it), and NO section
+    // between BD and SKC draws through the mesh lane - so SKC3 would be the
+    // FIRST mesh-lane draw since BD0 and would inherit PBR=ON, routing the
+    // receiver through fs_mesh_pbr instead of the binary stage (the repro
+    // probe measured the exact failure: every receiver pixel saturates WHITE
+    // under PBR with these lighting conditions, while the binary stage gives
+    // J's exact bytes). The TG0 shape restores the FULL default routing state
+    // defensively (pcf/cascade/user/mrt are already OFF per their own terminal
+    // hygiene; the sets are idempotent). NOTE: this section DELIBERATELY
+    // overrides the pre-SKC residual (PBR ON -> the engine DEFAULT OFF); SKC
+    // runs LAST so nothing downstream observes the change.
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SKC0 PBR off rc (binary routing - BD left it ON)");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKC0 pcf off rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.75f) == 0, "SKC0 cascade off rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "SKC0 user off rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "SKC0 mrt off rc");
+
+    // The SKC1/SKC2 geometry: ONE quad centered (0,0,-2), half-size 0.5 (the
+    // add_quad contract: CCW seen from +Z, front face - the shadow pipeline's
+    // Back/CCW cull keeps it a caster). Single bone0 w=1, identity inverse-
+    // bind. The pose pair: identity (vout == vin bit-exact - dyadic-exact LBS)
+    // and T(0,0,-2) (column-major m[14] = tz - the SK section's convention).
+    enum { SKC_NV = 4, SKC_NI = 6, SKC_NJ = 1 };
+    static float skcverts[SKC_NV * 8], skcattrs[SKC_NV * 8], skcinvbind[SKC_NJ * 16];
+    static uint16_t skcidx[SKC_NI];
+    static float skcpose_id[SKC_NJ * 16], skcpose_t[SKC_NJ * 16];
+    add_quad(skcverts, skcidx, 0, 0, -2.0f, 0.5f, 0);
+    memset(skcattrs, 0, sizeof(skcattrs));
+    for (int k = 0; k < SKC_NV; k++) skcattrs[k * 8] = 1.0f;   // bone0 w=1
+    memset(skcinvbind, 0, sizeof(skcinvbind));
+    skcinvbind[0] = skcinvbind[5] = skcinvbind[10] = skcinvbind[15] = 1.0f;
+    memset(skcpose_id, 0, sizeof(skcpose_id));
+    skcpose_id[0] = skcpose_id[5] = skcpose_id[10] = skcpose_id[15] = 1.0f;
+    memset(skcpose_t, 0, sizeof(skcpose_t));
+    skcpose_t[0] = skcpose_t[5] = skcpose_t[10] = 1.0f;
+    skcpose_t[14] = -2.0f;   // translation (0,0,-2): row 2, col 3 -> m[4*3+2]
+
+    CHECK(nh3d_compute_skin_setup_3d(skcverts, SKC_NV, skcattrs, skcinvbind, SKC_NJ, skcidx, SKC_NI) == 0, "SC setup rc");
+
+    // SKC1. IDENTITY-POSE CAST: the shadow-center texel (the quad's own center
+    // under the default light POV) must record the closed-form light depth
+    // (~0.558926 - the K section's occluder figure for the same point); the
+    // background texel reads the cleared 1.0 EXACTLY; the footprint is
+    // non-trivial but small (a single quad). Probe-measured: center 0.558963.
+    CHECK(nh3d_compute_skin_pose_3d(skcpose_id, SKC_NJ) == 0, "SKC1 pose id rc");
+    CHECK(nh3d_shadow_render_skin_3d(1) == 0, "SKC1 skin shadow render rc");
+    static float skcdr1[512 * 512], skcdr2[512 * 512];
+    int skcn1 = nh3d_shadow_readback_3d(skcdr1, (uint64_t)(512 * 512));
+    CHECK(skcn1 == 512 * 512, "SKC1 readback count");
+    int skc_c1 = sh_texel_v(skcL, 0.0f, 0.0f, -2.0f, 8.0f);
+    int skc_b1 = sh_texel_v(skcL, 0.0f, 6.0f, -6.0f, 8.0f);
+    float skc_ke1 = sh_expected_depth_v(skcL, 0.0f, 0.0f, -2.0f, 8.0f, 40.0f);
+    int skc_non1 = 0;
+    for (int i = 0; i < 512 * 512; i++) { if (skcdr1[i] < 1.0f) skc_non1++; }
+    printf("[hdcheck] SKC1 center=%.9f want=%.9f bg=%.9f nonlit=%d\n",
+           (double)skcdr1[skc_c1], (double)skc_ke1, (double)skcdr1[skc_b1], skc_non1);
+    CHECK(fabsf(skcdr1[skc_c1] - skc_ke1) <= 0.002f, "SKC1 identity-pose cast: center texel matches the closed-form oracle");
+    CHECK(skcdr1[skc_b1] == 1.0f, "SKC1 background texel reads cleared 1.0 exactly");
+    CHECK(skc_non1 > 0 && skc_non1 < 512 * 512 / 4, "SKC1 footprint non-trivial but small (a single quad)");
+
+    // SKC2. DISPLACED-POSE DISCRIMINATION (THE TEETH): bone0 translates
+    // (0,0,-2) -> the skinned quad's center lands at z=-4; its OWN center
+    // texel (a DIFFERENT light-space texel - the displacement is along world
+    // Z, NOT the light ray) must match the z=-4 closed-form oracle (~0.617851;
+    // probe-measured 0.617682), and the moved signature |new - old| > 0.01
+    // holds. TEETH: (a) an entry consuming the BIND POSE (vin) instead of the
+    // compute output (vout) leaves the quad at z=-2 -> the new texel reads the
+    // cleared 1.0 -> the oracle fires; (b) a stale vout (no re-pose) fails the
+    // SAME way; (c) the old texel no longer holding the identity depth pins
+    // that the map really moved.
+    CHECK(nh3d_compute_skin_pose_3d(skcpose_t, SKC_NJ) == 0, "SKC2 pose t rc");
+    CHECK(nh3d_shadow_render_skin_3d(1) == 0, "SKC2 skin shadow render rc");
+    int skcn2 = nh3d_shadow_readback_3d(skcdr2, (uint64_t)(512 * 512));
+    CHECK(skcn2 == 512 * 512, "SKC2 readback count");
+    int skc_c2 = sh_texel_v(skcL, 0.0f, 0.0f, -4.0f, 8.0f);
+    float skc_ke2 = sh_expected_depth_v(skcL, 0.0f, 0.0f, -4.0f, 8.0f, 40.0f);
+    printf("[hdcheck] SKC2 newtexel=%.9f want(z=-4)=%.9f oldtexel-now=%.9f id-was=%.9f\n",
+           (double)skcdr2[skc_c2], (double)skc_ke2, (double)skcdr2[skc_c1], (double)skcdr1[skc_c1]);
+    CHECK(fabsf(skcdr2[skc_c2] - skc_ke2) <= 0.002f, "SKC2 displaced-pose cast: the NEW center texel matches the z=-4 oracle");
+    CHECK(fabsf(skcdr2[skc_c2] - skcdr1[skc_c1]) > 0.01f, "SKC2 shadow MOVED with the pose (not bind-pose/stale-vout)");
+
+    // SKC3. END-TO-END PARITY (the full loop): the J-section scene with the
+    // OCCLUDER cast through the SKIN lane. Re-seed the lane with J's occluder
+    // geometry (center (1,0,-3), half 0.5, red tile 0) + identity inverse-bind
+    // + identity pose -> vout == the occluder stream BIT-EXACT (dyadic-exact
+    // LBS with an identity palette - the part-5 no-FMA-exposure record), so
+    // the shadow map holds EXACTLY what J's static cast produced. Then the
+    // RECEIVER ONLY draws through the MAIN pipeline (the standing vp/light,
+    // ambient 1.0 passthrough - J's exact-oracle conditions verbatim; the
+    // standing tile atlas + the DEFAULT material state are live per BE0/BE6).
+    // Expected bytes (J's figures): shadowed receiver pixel (34,38) EXACT
+    // black (blue tile x factor 0), lit receiver pixel (50,18) the exact blue
+    // tile (factor 1). TEETH: a wrong vertex source (e.g. the static caster's
+    // g_3d_vbuf carrying stale content, or a silent draw failure) leaves the
+    // shadowed pixel UNshadowed -> the black assert fires.
+    static float skcjverts[SKC_NV * 8], skcjattrs[SKC_NV * 8];
+    static uint16_t skcjidx[SKC_NI];
+    add_quad_at(skcjverts, skcjidx, 0, 0, 1.0f, 0.0f, -3.0f, 0.5f, 0);   // J's occluder
+    memset(skcjattrs, 0, sizeof(skcjattrs));
+    for (int k = 0; k < SKC_NV; k++) skcjattrs[k * 8] = 1.0f;
+    CHECK(nh3d_compute_skin_setup_3d(skcjverts, SKC_NV, skcjattrs, skcinvbind, SKC_NJ, skcjidx, SKC_NI) == 0, "SKC3 re-setup (occluder geometry) rc");
+    CHECK(nh3d_compute_skin_pose_3d(skcpose_id, SKC_NJ) == 0, "SKC3 identity pose rc");
+    CHECK(nh3d_shadow_render_skin_3d(1) == 0, "SKC3 skinned occluder shadow render rc");
+    // Determinism anchor: snapshot the skinned-cast map BEFORE the main draw.
+    static float skcdr3[512 * 512];
+    int skcn3 = nh3d_shadow_readback_3d(skcdr3, (uint64_t)(512 * 512));
+    CHECK(skcn3 == 512 * 512, "SKC3 readback count");
+    // The receiver ONLY (J's mesh-1 geometry: center (0,0,-6), half 2.5, blue
+    // tile 1) through the MAIN pipeline.
+    static float skcrcv[4 * 8];
+    static uint16_t skcrcvi[6];
+    add_quad_at(skcrcv, skcrcvi, 0, 0, 0.0f, 0.0f, -6.0f, 2.5f, 1);
+    const uint64_t skcroff[1] = { 0 }, skcrn[1] = { 4 };
+    const uint64_t skcioff[1] = { 0 }, skcin[1] = { 6 };
+    CHECK(nh3d_draw_mesh_list_3d(skcrcv, 4, skcrcvi, 6, skcroff, skcrn, skcioff, skcin, 1, vp, light, 1.0f, 1) == 0, "SKC3 receiver draw rc");
+    CHECK(nh_composite() == 0, "SKC3 composite rc");
+    CHECK(nh_copy_pixels(px, (size_t)(W * H * 4)) == 0, "SKC3 copy rc");
+    uint8_t skcs_b = PXC(34, 38, 0), skcs_g = PXC(34, 38, 1), skcs_r = PXC(34, 38, 2);
+    uint8_t skcl_b = PXC(50, 18, 0), skcl_g = PXC(50, 18, 1), skcl_r = PXC(50, 18, 2);
+    printf("[hdcheck] SKC3 shadowed=(%u,%u,%u) lit=(%u,%u,%u)\n",
+           (unsigned)skcs_r, (unsigned)skcs_g, (unsigned)skcs_b,
+           (unsigned)skcl_r, (unsigned)skcl_g, (unsigned)skcl_b);
+    CHECK(skcs_b == 0 && skcs_g == 0 && skcs_r == 0, "SKC3 end-to-end: the skinned caster shadows the receiver pixel EXACT black (factor 0)");
+    CHECK(skcl_b == 255 && skcl_g == 0 && skcl_r == 0, "SKC3 end-to-end: the lit receiver pixel reads the exact blue tile (factor 1)");
+
+    // SKC4. DETERMINISM: re-render the skinned cast -> element-wise identical
+    // readback to SKC3's snapshot (one writer per element, fixed loop order,
+    // no atomics - the compute lane's determinism contract).
+    CHECK(nh3d_shadow_render_skin_3d(1) == 0, "SKC4 re-render rc");
+    static float skcdr4[512 * 512];
+    int skcn4 = nh3d_shadow_readback_3d(skcdr4, (uint64_t)(512 * 512));
+    CHECK(skcn4 == 512 * 512, "SKC4 readback count");
+    int skc4diff = 0;
+    for (int i = 0; i < 512 * 512; i++) { if (skcdr4[i] != skcdr3[i]) skc4diff++; }
+    printf("[hdcheck] SKC4 determinism diff=%d\n", skc4diff);
+    CHECK(skc4diff == 0, "SKC4 determinism: re-render ELEMENT-WISE IDENTICAL");
+
+    // SKC5. refusal battery + no-mutation (counter must not move): the NULL-host
+    // core form, the out-of-range slots, clear_first outside {0,1}, and the
+    // PRE-POSE U2 form (a re-setup resets the pose state -> the entry refuses
+    // until a fresh pose; it never casts undefined skinned content).
+    int skcgen5 = nh3d_error_gen();
+    CHECK(nh3d_shadow_render_skin(NULL, 1) == 1, "SKC5 NULL host refused (core)");
+    CHECK(nh3d_shadow_render_skin_at_3d(1, -1) == 1, "SKC5 slot -1 refused");
+    CHECK(nh3d_shadow_render_skin_at_3d(1, 2) == 1, "SKC5 slot 2 refused");
+    CHECK(nh3d_shadow_render_skin_3d(2) == 1, "SKC5 clear_first=2 refused");
+    CHECK(nh3d_compute_skin_setup_3d(skcjverts, SKC_NV, skcjattrs, skcinvbind, SKC_NJ, skcjidx, SKC_NI) == 0, "SKC5 re-setup rc");
+    CHECK(nh3d_shadow_render_skin_3d(1) == 1, "SKC5 pre-pose refused (U2 form)");
+    CHECK(nh3d_compute_skin_pose_3d(skcpose_id, SKC_NJ) == 0, "SKC5 re-pose rc");
+    CHECK(nh3d_shadow_render_skin_3d(1) == 0, "SKC5 post-re-pose accepted");
+    CHECK(nh3d_error_gen() == skcgen5, "SKC5 refusals left the counter unchanged");
+
+    // SKC6. terminal hygiene: the standing knob defaults restored (the SKC0
+    // shape - idempotent) + the counter still at the SKC0 baseline (the whole
+    // section's GPU windows left it untouched on the clean path).
+    CHECK(nh3d_shadow_set_light_3d(skcL) == 0, "SKC6 light restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "SKC6 volume restore rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKC6 bias restore rc");
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "SKC6 resolution restore rc");
+    CHECK(nh3d_error_gen() == skcgen0, "SKC6 error counter unchanged across the whole section");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

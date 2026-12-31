@@ -7362,9 +7362,13 @@ test "gltf: progressive JPEG decoder rejection battery (3 cases, exact codes + e
     //                  JPEG_E_TRUNC.
     //   JPRJ_BADSCAN - a refinement scan whose Al != Ah-1 (illegal successive
     //                  approximation): JPEG_E_FORMAT.
-    //   JPRJ_ARITH   - an arithmetic-coded frame (SOF9): still deferred, refuses
-    //                  JPEG_E_FORMAT (the blocker matrix - a separate probability-
-    //                  based entropy coder, substantially more work).
+    //   JPRJ_ARITH   - an arithmetic-coded frame HEADER (SOF9): this stub's SOF
+    //                  segment length is inconsistent with its component list,
+    //                  so it refuses JPEG_E_FORMAT at the SOF parse validator.
+    //                  NOTE (part 27): the well-formed arithmetic lane LANDED -
+    //                  SOF9/SOF10 decode now (see the PART 27 oracle tests);
+    //                  this case's assertion is unchanged (same code, now via
+    //                  the SOF validator rather than the marker catch-all).
     assert gtt_jrj_case(GTT_JPRJ0_BYTES, GTT_JPRJ0_CODE, GTT_JPRJ0_NAME)
     assert gtt_jrj_case(GTT_JPRJ1_BYTES, GTT_JPRJ1_CODE, GTT_JPRJ1_NAME)
     assert gtt_jrj_case(GTT_JPRJ2_BYTES, GTT_JPRJ2_CODE, GTT_JPRJ2_NAME)
@@ -7372,3 +7376,230 @@ test "gltf: progressive JPEG decoder rejection battery (3 cases, exact codes + e
 
 
 
+
+// ---------------------------------------------------------------------------
+// PART 27 (Arc A deepening part 27 - ARITHMETIC-coded JPEG decode, SOF9/SOF10).
+// Oracle constants come from runtime/gltf_tex_test_data.blood (PART 27 ADDITION
+// section; provenance comment there: cjpeg/libjpeg-turbo 3.2.2 -arithmetic
+// encodes, Pillow 12.3.0 ground truths, byte-surgery rejection cases).
+// THE VERIFICATION CHAIN (this arc's primary result): R149's blocker matrix
+// recorded that NO ground-truth arithmetic-JPEG emitter existed; the toolchain
+// has since moved (Homebrew jpeg-turbo 3.2.2 ships arithmetic coding -
+// cjpeg -arithmetic emits genuine SOF9/SOF10 + DAC files, and djpeg/Pillow/
+// macOS-ImageIO all DECODE them). The decoder was transcribed from the
+// upstream libjpeg-turbo sources (jdarith.c/jaricom.c/jdmarker.c) and
+// differentially validated against those oracles: four real bugs were caught
+// by the oracle witnesses during development (the conditional-MPS-exchange
+// branch misread as dead; the DC coefficient output missing its unconditional
+// form; the DC magnitude-bit offset ignoring the extension end; the AC-refine
+// scans reading stale statistics state). Tolerance bands
+// are MEASURED element-wise Blood-vs-Pillow bands - the same tolerance-pinned
+// culture as parts 20/25 (libjpeg-turbo integer IDCT + fancy upsampling vs
+// this decoder's f64 IDCT + nearest upsampling: structural divergence).
+// ---------------------------------------------------------------------------
+
+/// Locate the first SOS entropy span in a JPEG byte vector (part 27 test
+/// helpers: the span = [payload end, next real marker); FF00 stuffing and
+/// RSTn pairs skipped transparently).
+fn gt_ja_span_start(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let pos = 2u64
+    while pos < n {
+        if bytes[pos] != 0xFFu8 { break }
+        while pos < n && bytes[pos] == 0xFFu8 { pos = pos + 1u64 }
+        if pos >= n { break }
+        let m = bytes[pos].to_u64()
+        pos = pos + 1u64
+        if m == 0xD9u64 { break }
+        if pos + 2u64 > n { break }
+        let sl = bytes[pos].to_u64() * 256u64 + bytes[pos + 1u64].to_u64()
+        if m == 0xDAu64 { return pos + sl }
+        pos = pos + sl
+    }
+    return 0u64
+}
+
+fn gt_ja_span_end(bytes: [u8], sos_end: u64) -> u64 {
+    let n = bytes.len()
+    let sp = sos_end
+    while sp < n {
+        if bytes[sp] != 0xFFu8 { sp = sp + 1u64; continue }
+        if sp + 1u64 >= n { break }
+        let nb = bytes[sp + 1u64].to_u64()
+        if nb == 0x00u64 || (nb >= 0xD0u64 && nb <= 0xD7u64) { sp = sp + 2u64; continue }
+        break
+    }
+    return sp
+}
+
+test "gltf: arithmetic JPEG grayscale (SOF9) decode - element-wise vs Pillow ground truth" {
+    // The sequential arithmetic lane's cleanest face: no color conversion,
+    // no subsampling - the band (1) is pure IDCT/color-rounding residue.
+    let img = jpeg_decode(GTT_JA9_GRAY_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA9_GRAY_W && img.h == GTT_JA9_GRAY_H
+    assert img.rgba.len() == GTT_JA9_GRAY_W * GTT_JA9_GRAY_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA9_GRAY_RGBA, GTT_JA_TOL_GRAY)
+}
+
+test "gltf: arithmetic JPEG 4:4:4 (SOF9) decode - element-wise vs Pillow ground truth" {
+    // The full sequential path: DAC conditions, QM core, DC context
+    // adaptation, AC run/category/extension/magnitude protocols, dequant,
+    // IDCT, YCbCr merge.
+    let img = jpeg_decode(GTT_JA9_444_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA9_444_W && img.h == GTT_JA9_444_H
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA9_444_RGBA, GTT_JA_TOL_444)
+}
+
+test "gltf: arithmetic JPEG 4:2:0 stripes (SOF9) - measured-divergence witness" {
+    // The maximum-chroma-contrast stripe asset (the part-20 design): the
+    // band (75) equals the baseline lane's stripe band exactly - the same
+    // fancy-vs-nearest chroma-edge structural divergence, not a decode error.
+    let img = jpeg_decode(GTT_JA9_420_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA9_420_W && img.h == GTT_JA9_420_H
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA9_420_RGBA, GTT_JA_TOL_420)
+}
+
+test "gltf: arithmetic JPEG restart-interval (SOF9 + DRI) decode" {
+    // The restart path: RST seek at MCU boundaries + statistics/predictor
+    // re-init (process_restart's conditionals) + QM cursor re-prime.
+    let img = jpeg_decode(GTT_JA9_RST_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA9_RST_W && img.h == GTT_JA9_RST_H
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA9_RST_RGBA, GTT_JA_TOL_RST)
+}
+
+test "gltf: arithmetic JPEG quality-100 (SOF9) decode - coefficient-magnitude stress" {
+    // High quality preserves detail -> large AC coefficients exercising the
+    // category-extension regions (189+/217+ K-split) and magnitude patterns.
+    let img = jpeg_decode(GTT_JA9_Q100_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA9_Q100_W && img.h == GTT_JA9_Q100_H
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA9_Q100_RGBA, GTT_JA_TOL_Q100)
+}
+
+test "gltf: arithmetic progressive (SOF10) decode - element-wise vs Pillow ground truth" {
+    // The multi-scan progressive arithmetic lane: DC_first (Al=1 script) +
+    // per-component AC bands + refinement scans (kex approach), raw-coefficient
+    // accumulation across scans, single post-walk dequant+IDCT.
+    let img = jpeg_decode(GTT_JA10_PROG_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JA10_PROG_W && img.h == GTT_JA10_PROG_H
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JA10_PROG_RGBA, GTT_JA_TOL_PROG)
+}
+
+test "gltf: arithmetic progressive==sequential byte-exact cross-check" {
+    // Progressive is a TRANSMISSION optimization: the SOF10 and SOF0-family
+    // encodes of the same source at the same quality carry identical
+    // coefficients (djpeg confirms pixel-identity of the two files), so the
+    // two decode paths must agree BYTE-EXACTLY. This witness caught the
+    // AC-refine stale-statistics bug during development (the refine scans
+    // read adaptation state left by the preceding scan instead of fresh
+    // zeroed bins).
+    let p = jpeg_decode(GTT_JA10_PROG_BYTES)
+    let s = jpeg_decode(GTT_JA10_SEQX_BYTES)
+    assert p.ok && s.ok
+    assert gtt_rgba_eq(p.rgba.view_of(), s.rgba.view_of())
+}
+
+test "gltf: arithmetic JPEG determinism - double decode element-wise identical" {
+    let a = jpeg_decode(GTT_JA9_GRAY_BYTES)
+    let b = jpeg_decode(GTT_JA9_GRAY_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JA9_444_BYTES)
+    let d = jpeg_decode(GTT_JA9_444_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+    let e = jpeg_decode(GTT_JA9_420_BYTES)
+    let f = jpeg_decode(GTT_JA9_420_BYTES)
+    assert e.ok && f.ok
+    assert gtt_rgba_eq(e.rgba.view_of(), f.rgba.view_of())
+    let g = jpeg_decode(GTT_JA9_RST_BYTES)
+    let h = jpeg_decode(GTT_JA9_RST_BYTES)
+    assert g.ok && h.ok
+    assert gtt_rgba_eq(g.rgba.view_of(), h.rgba.view_of())
+    let i = jpeg_decode(GTT_JA9_Q100_BYTES)
+    let j = jpeg_decode(GTT_JA9_Q100_BYTES)
+    assert i.ok && j.ok
+    assert gtt_rgba_eq(i.rgba.view_of(), j.rgba.view_of())
+    let k = jpeg_decode(GTT_JA10_PROG_BYTES)
+    let l = jpeg_decode(GTT_JA10_PROG_BYTES)
+    assert k.ok && l.ok
+    assert gtt_rgba_eq(k.rgba.view_of(), l.rgba.view_of())
+}
+
+test "gltf: arithmetic JPEG importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    // The format-agnosticism proof (the R141 precedent): the arithmetic
+    // pixels ride the SAME GltfTex record + sampler wiring as PNG/baseline/
+    // progressive (the dispatch lives inside gt_resolve_image only).
+    let imp = gltf_import(GTT_JA9_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JA9_444_W && t.h == GTT_JA9_444_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JA9_444_RGBA, GTT_JA_TOL_444)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: arithmetic JPEG rejection battery (4 cases, exact codes + empty payloads)" {
+    // Arithmetic-specific refusals (the landed scope's fail-closed edges):
+    //   JARJ0          - the JA10_PROG first AC scan's (Ss=1..Se=5) entropy
+    //                    span filled with 0x80: the AC spectral walk runs
+    //                    past Se -> JPEG_E_ARITH (the reference's
+    //                    JWRN_ARITH_BAD_CODE spectral-overflow path, failed
+    //                    closed instead of warned).
+    //   JARJ1          - a SOF11 lossless-arithmetic stub: still refused
+    //                    JPEG_E_FORMAT (the lossless transform lane stays
+    //                    deferred).
+    //   JARJ2          - DAC index 32 (>= 2*NUM_ARITH_TBLS): JPEG_E_FORMAT.
+    //   JARJ3          - DAC dc_L(2) > dc_U(1): JPEG_E_FORMAT.
+    assert gtt_jrj_case(GTT_JARJ0_BYTES, GTT_JARJ0_CODE, GTT_JARJ0_NAME)
+    assert gtt_jrj_case(GTT_JARJ1_BYTES, GTT_JARJ1_CODE, GTT_JARJ1_NAME)
+    assert gtt_jrj_case(GTT_JARJ2_BYTES, GTT_JARJ2_CODE, GTT_JARJ2_NAME)
+    assert gtt_jrj_case(GTT_JARJ3_BYTES, GTT_JARJ3_CODE, GTT_JARJ3_NAME)
+}
+
+test "gltf: arithmetic zero-filled entropy decodes via zero-fill continuation (documented divergence)" {
+    // The reference's unread_marker convention (D.2.6): a marker (or the
+    // span end) mid-decode supplies ZERO data until the scan completes -
+    // truncated/corrupted arithmetic tails decode deterministically instead
+    // of erroring. The Huffman lane TRUNCs on overrun instead; this is a
+    // DOCUMENTED divergence (part 27 banner), pinned here: the zeroed-span
+    // JA9_444 decodes ok and double-decodes identically.
+    let base = GTT_JA9_444_BYTES
+    let n = base.len()
+    let sos_end = gt_ja_span_start(base)
+    let sp = gt_ja_span_end(base, sos_end)
+    assert sos_end > 0u64 && sp > sos_end
+    let cand = Vec.new<u8>()
+    let j = 0u64
+    while j < n {
+        if j >= sos_end && j < sp {
+            cand.push(0x00u8)
+        } else {
+            cand.push(base[j])
+        }
+        j = j + 1u64
+    }
+    let img = jpeg_decode(cand.view_of())
+    assert img.ok
+    let img2 = jpeg_decode(cand.view_of())
+    assert img2.ok
+    assert gtt_rgba_eq(img.rgba.view_of(), img2.rgba.view_of())
+}

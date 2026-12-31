@@ -221,12 +221,29 @@ echo "$OUT" | grep -q "\[rigid\] jointdeep_kick base_milli=29 adaptive_milli=11 
 # (pre-R25 it NEVER slept - the sequential phase-4 Gauss-Seidel lane left a
 # ~60-milli steady creep above the 50-milli sleep floor at that depth, zero
 # sign flips: a dynamic equilibrium, not oscillation). MEASURED: settled_at=8
-# (the box chain's tick), stretch_milli=43 (the damped-creep 176 tightened
-# 4.1x - the sleep preempts the creep), frozen=true. A velocity-raise revert
+# (the box chain's tick), stretch_milli=42 (the damped-creep 176 tightened
+# 4.2x - the sleep preempts the creep), frozen=true. A velocity-raise revert
 # returns the never-sleep regime (settled_at=0, ok=false) and fails this; the
 # stretch band (>20/<60 milli) fires on both a revert (176) and an
-# over-tightening anomaly.
+# over-tightening anomaly. R31 SHIFT (justified): the sphere-joint direct-solve
+# extension lands the exact solution instead of the GS approximation - the peak
+# shifts 43 -> 42 milli (the Tikhonov floor vs the deadband landing; the settle
+# tick is UNCHANGED at 8, the fixed-point-unchanged criterion). The grep below
+# carries a RANGE so the 1-milli numerical shift does not fire it; the in-binary
+# ok band (>20/<60 milli) is the teeth.
 echo "$OUT" | grep -q "\[rigid\] spherechain_sleep settled_at=[1-9][0-9]* stretch_milli=[0-9]\+ frozen=true ok=true" || { echo "FAIL: R25 sphere-chain sleep witness failed (velocity-budget raise not converging the sphere lane?)"; exit 1; }
+# R31 sphere-direct-solve convergence contract: the gap-list #1 closure's
+# ECONOMICS face (the sphere-joint direct-solve extension). The SAME depth-10
+# sphere chain as spherechain_sleep, reporting the velocity-lane ITERATION
+# COLLAPSE: the pre-R31 sequential phase-4 lane ran the full 208-pass
+# depth-adaptive budget at this depth (MEASURED vi_max 208); the R31 tridiagonal
+# Thomas direct solve collapses it to the one-shot + no-op-exit regime -
+# MEASURED vi_max=3 (a 69x ceiling collapse), settled_at=8 (UNCHANGED), peak
+# mill=42 (the 43 -> 42 fixed-point shift). The exact-value pins (vi_max=3,
+# settled_at=8, peak_milli=42) carry the warm_econ/jointdeep discipline: a
+# phase-4 revert returns vi_max=208 + ok=false and fails this; a fixed-point
+# shift (peak_milli != 42) or a settle-tick change fires it too.
+echo "$OUT" | grep -q "\[rigid\] spheredirect_converge vi_max=3 vi_budget=208 vi_total=[0-9]\+ settled_at=8 peak_milli=42 frozen=true ok=true" || { echo "FAIL: R31 sphere-direct convergence witness failed (direct-solve iteration collapse not landing?)"; exit 1; }
 # R26 box-chain drift contract: the kicked d14 chain RE-SLEEPS past the legacy
 # 500-tick window (MEASURED settled_at=3170 - the undamped-pendulum timescale:
 # no linear-damping lane exists, the swing decays via the constraint solver's

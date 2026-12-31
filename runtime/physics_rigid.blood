@@ -1246,10 +1246,26 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
         // sphere-bodied distance joints ENTIRELY (the frozen-sphere mandate),
         // and nothing else. No double-solve, no dropped row: the same route
         // bits gate the block gather above and these skips.
+        // R31 CHAIN-LANE OWNERSHIP SKIP (the sphere-joint direct-solve
+        // landing's disjointness face): a sphere-bodied distance joint whose
+        // rows the phase-2a-head direct tridiagonal solve OWNS this substep
+        // (chain_skip marks its a-endpoint body - set ONLY on a successful
+        // component solve) stands down here. The exact solve already landed
+        // every row's constraint rate on its target; re-solving it in this
+        // sequential lane would double-solve the SAME system (the no-double-
+        // solve, no-dropped-row discipline extended from the block sweep's
+        // chain_skip skip to the chain lane's sphere face). Box distance joints
+        // never reach this branch (no PHASE4 bit); hinges are excluded by the
+        // kind check; a chain_skip-CLEAR sphere joint (gate miss / solve
+        // failure / shallow class) solves here verbatim - the pre-R31 path.
         let jvi = 0u64
         while jvi < w.joints.len() {
             if (rb_joint_route(w, jvi) & RB_ROUTE_PHASE4) != 0u64 {
-                if rb_solve_joint_velocity(mut w, jvi, dt) { applied = true }
+                let jj = w.joints[jvi]
+                let chain_owned = (jj.kind == RB_JOINT_DISTANCE) && (chain_skip[jj.a] == 1u64)
+                if !chain_owned {
+                    if rb_solve_joint_velocity(mut w, jvi, dt) { applied = true }
+                }
             }
             jvi = jvi + 1u64
         }
@@ -2675,6 +2691,15 @@ const RB_ROUTE_BLOCK_LIN: u64 = 1u64
 const RB_ROUTE_PHASE4: u64 = 2u64
 const RB_ROUTE_BLOCK_ANG: u64 = 4u64
 
+/// R31 NOTE (the sphere-joint direct-solve extension): this predicate is
+/// UNCHANGED - a sphere-bodied distance joint still routes PHASE4 (no BLOCK_LIN),
+/// so the BLOCK sweep never gathers its rows. The R31 chain-lane extension lives
+/// in rb_chain_direct_solve's OWN row set (widened to ALL distance joints) plus
+/// the phase-4 chain_skip OWNERSHIP SKIP: a directly-solved sphere joint stands
+/// down in phase 4, and a gated-out one (chain_skip clear) solves here verbatim.
+/// The frozen SPHERE CONTACT path (kinds 0/1/2) is untouched - contacts ride
+/// phase 1 and never enter this routing. Sphere-bodied HINGES keep PHASE4 only
+/// (the test pins route == 2 on a sphere-hinged twin).
 fn rb_joint_route(w: RigidWorld, ji: u64) -> u64 {
     let j = w.joints[ji]
     if w.bodies[j.a].shape == RB_SHAPE_SPHERE { return RB_ROUTE_PHASE4 }
@@ -2919,9 +2944,14 @@ fn rb_chol_solve(kmat: Vec<f32>, m: u64, rhs: Vec<f32>, mut lam: Vec<f32>) -> bo
 // PART 3 - THE GATE (conservative by construction - the prize classes qualify,
 //   everything else stays verbatim):
 //   A component takes the direct lane ONLY when ALL hold:
-//   - it is a union-find component of BODY-BODY BLOCK_LIN distance joints
-//     (the R133 route predicate - sphere-bodied joints NEVER merge, the
-//     frozen-sphere mandate holds structurally: they stay phase-4);
+//   - it is a union-find component of BODY-BODY distance joints. R31 WIDENED
+//     this from "BLOCK_LIN distance joints" (the R133 route predicate -
+//     sphere-bodied joints never merged) to ALL distance joints, sphere-bodied
+//     included: the radial-row shape is IDENTICAL (linear-at-center, r=0, the
+//     angular terms vanish - see the R31 banner below), so the old exclusion was
+//     mandate-driven ROUTING, not structural. Sphere-bodied HINGES still never
+//     merge (their motor/limit rows are orthogonal); the frozen SPHERE CONTACT
+//     path (kinds 0/1/2) is untouched (contacts never enter this joint system);
 //   - ACYCLIC (the union flags a cycle; a ring's closing row would land
 //     border entries the Thomas bands ignore) AND path-shaped (every member
 //     carries <= 2 rows) AND off-band-verified at assembly (fail-closed);
@@ -2967,13 +2997,55 @@ fn rb_chol_solve(kmat: Vec<f32>, m: u64, rhs: Vec<f32>, mut lam: Vec<f32>) -> bo
 //   simply gone - the final pass applies nothing).
 //
 // NEUTRALITY FACES (the regression discipline): sphere CONTACT kinds 0/1/2
-//   byte-identical (the direct lane gathers only BLOCK_LIN distance rows -
-//   sphere kinds never enter); sphere-bodied joints byte-identical (phase-4
-//   routing unchanged); joint-free / contact-mixed / hinge / ground-chain
-//   scenes byte-identical (the gate misses them - the block sweep runs
-//   verbatim); settled states hold (the fixed point is the SAME system's
-//   exact solution); determinism twins bit-identical (fixed-order loops, no
+//   byte-identical (the direct lane gathers only distance-joint rows - sphere
+//   CONTACT kinds never enter; R31 keeps this: the widened row set is still
+//   DISTANCE joints only, and phase 1 owns every contact); sphere-bodied
+//   HINGES byte-identical (phase-4 routing unchanged - R31 touches distance
+//   joints only); shallow / gated-out sphere distance joints byte-identical
+//   (the gate misses them - phase 4 runs verbatim via the chain_skip-CLEAR
+//   path); joint-free / contact-mixed / hinge / ground-chain scenes
+//   byte-identical (the gate misses them - the block sweep runs verbatim);
+//   settled states hold (the fixed point is the SAME system's exact solution -
+//   R31 MEASURED: the depth-10 sphere chain's settle tick UNCHANGED at 8, peak
+//   stretch 43 -> 42 milli, the 1-milli shift the Tikhonov floor vs the GS
+//   deadband landing); determinism twins bit-identical (fixed-order loops, no
 //   hash dependence); wasip1 byte-identical (pure computation).
+//
+// ----------------------------------------------------------------------------
+// R31 EXTENSION (the sphere-joint direct-solve landing - gap-list #1 post-
+// R150, the NEW successor pistri ranked highest). R150's tridiagonal solver
+// EXCLUDED sphere-bodied distance joints via the R133 route predicate ("sphere-
+// bodied joints never merge, frozen mandate structural"). pistri's measurement
+// showed the exclusion was MANDATE-DRIVEN ROUTING, not structural: a sphere-
+// bodied distance joint's radial-row shape is IDENTICAL to the box case
+// (linear-at-center, r=0 - the angular row terms VANISH because the sphere's
+// center coincides with the joint anchor), so the Thomas solve applies VERBATIM.
+// THE CHARACTERIZATION (re-confirmed by the R31 probe, off-band count EXACTLY 0
+// at depths 10 across the seeded class): the path topology couples only adjacent
+// rows and the center anchors vanish the angular terms - the tridiagonal
+// structure is identical, sphere inertia plays NO role (r=0 kills the I^-1
+// cross terms). THE LANDING: the component assembly's row set widens from
+// "BLOCK_LIN distance joints" to ALL distance joints (sphere-bodied included);
+// the phase-4 lane gains a chain_skip OWNERSHIP SKIP so a directly-solved
+// sphere joint stands down (the no-double-solve discipline extended from the
+// block sweep's skip to the chain lane's sphere face). THE FROZEN BOUNDARY
+// (verified, not assumed): sphere CONTACT kinds 0/1/2 stay BYTE-IDENTICAL -
+// they ride phase 1 (rb_solve_contact_velocity, untouched) and NEVER enter the
+// block/joint system, so widening the JOINT-lane row set cannot touch them; the
+// sphere-contact witnesses (drop bounce / five-sphere tower / head-on closed
+// form / kind-0 islands) pass UNMODIFIED, and the R31 frozen-contact guard lane
+// pins the boundary. THE ECONOMICS (MEASURED, the pinned witnesses carry the
+// figures): the R25-class depth-10 sphere chain's velocity lane collapses from
+// the 208-pass depth-adaptive budget (vi_max 208, vi_total 18k-28k over 300
+// ticks) to the one-shot + no-op-exit regime (vi_max 3, vi_total ~500 - a 36-56x
+// total collapse, 69x on the per-step ceiling); the FIXED chain (the demo
+// witness shape) settles at the SAME tick 8 with peak stretch 43 -> 42 milli
+// (the fixed-point-unchanged criterion: the exact solve lands the SAME system's
+// equilibrium). THE R25 VELOCITY-BUDGET ASSESSMENT: the direct solve MOOTS the
+// RB_VELS_* raise for the isolated deep-chain class (the 208 ceiling is never
+// consumed - the loop early-exits at ~3 passes); the raise is KEPT as the
+// safety net for gated-out sphere chains (shallow / contacted / non-anchored),
+// where it remains load-bearing - removing it would be a separate re-based change.
 // ============================================================================
 
 /// R30 chain-lane Tikhonov term (relative to the K trace mean - the block
@@ -3043,11 +3115,22 @@ fn rb_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut chain_
     let nj = w.joints.len()
     if nj < 2u64 { return applied }
     let n = w.bodies.len()
-    // --- Detection: union-find over the BODY-BODY BLOCK_LIN distance joints
-    // (the R133 route predicate - sphere-bodied joints never merge). Cycle-
-    // flagging union (a ring disqualifies its component: the closing row's
-    // border entries the Thomas bands ignore). Union-by-min mirrors the
-    // island identity convention.
+    // --- Detection: union-find over the BODY-BODY distance joints. R31
+    // EXTENSION (the sphere-joint direct-solve landing): the row set widens
+    // from "BLOCK_LIN distance joints" (the R133 route predicate - sphere-
+    // bodied joints never merged) to ALL distance joints, sphere-bodied
+    // included. Ground (pistri's measurement, re-confirmed by the R31 probe):
+    // a sphere-bodied distance joint's radial-row shape is IDENTICAL to the
+    // box case - linear-at-center, r=0, the angular row terms VANISH because
+    // the sphere's center coincides with the joint anchor - so the tridiagonal
+    // coupling structure (and the Thomas solve) applies VERBATIM; the old
+    // exclusion was mandate-driven ROUTING, not structural. The frozen SPHERE
+    // CONTACT path (kinds 0/1/2) is untouched: contacts never enter this joint
+    // system. Sphere-bodied HINGES stay phase-4 (rb_joint_route unchanged -
+    // their anchor-preserving motor/limit rows are orthogonal to these linear
+    // rows). Cycle-flagging union (a ring disqualifies its component: the
+    // closing row's border entries the Thomas bands ignore). Union-by-min
+    // mirrors the island identity convention.
     let parent = Vec.filled<u64>(n, 0u64)
     let pi = 0u64
     while pi < n {
@@ -3058,7 +3141,7 @@ fn rb_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut chain_
     let ji = 0u64
     while ji < nj {
         let j = w.joints[ji]
-        if (j.kind == RB_JOINT_DISTANCE) && ((rb_joint_route(w, ji) & RB_ROUTE_BLOCK_LIN) != 0u64) && (j.b != RIGID_JOINT_WORLD) {
+        if (j.kind == RB_JOINT_DISTANCE) && (j.b != RIGID_JOINT_WORLD) {
             let ra = rb_island_find(mut parent, j.a)
             let rb2 = rb_island_find(mut parent, j.b)
             if ra == rb2 {
@@ -3130,8 +3213,10 @@ fn rb_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut chain_
         }
         if eligible {
             // Gather the component's rows (joint insertion order): every
-            // BLOCK_LIN distance joint with a member endpoint. World-anchor
-            // rows of members join too (the frozen-endpoint anchor).
+            // distance joint with a member endpoint. R31: sphere-bodied
+            // distance joints join too (the SAME widened row set as the
+            // union-find above - the radial-row shape is identical). World-
+            // anchor rows of members join too (the frozen-endpoint anchor).
             let mki = lo
             while mki < hi {
                 in_comp[members[mki]] = 1u64
@@ -3141,7 +3226,7 @@ fn rb_chain_direct_solve(mut w: RigidWorld, contacts: Vec<RbContact>, mut chain_
             let rji = 0u64
             while rji < nj {
                 let j = w.joints[rji]
-                if (j.kind == RB_JOINT_DISTANCE) && ((rb_joint_route(w, rji) & RB_ROUTE_BLOCK_LIN) != 0u64) {
+                if j.kind == RB_JOINT_DISTANCE {
                     let touches = in_comp[j.a] == 1u64
                     let touches_b = (j.b != RIGID_JOINT_WORLD) && (in_comp[j.b] == 1u64)
                     if touches || touches_b {

@@ -323,6 +323,44 @@ namespace scene.editor
 // the timeline/hierarchy scroll stays wheel-driven; the tree pane's wheel
 // scroll landed in part 29, the middle-button pan stays preview-only).
 //
+// DOUBLE-CLICK ACTIONS (Arc D deepening part 31): the editor discriminates
+// double-clicks and lands the Godot-class direct-manipulation gesture on the
+// hierarchy pane. THE INVESTIGATION VERDICT (the R150 gap list's carried item
+// "double-click [clicks counter available]"): pkg/ui v0.0.28 DOES deliver the
+// multi-click counter - InputKind.Down { button, clicks } carries the running
+// count of same-button presses on the same node within 400ms and 4pt
+// (InputClickTracker.record in the package's routing ephemera; the DownLeft /
+// DownOther probes record every press and the .Send reply RETAINS the tracker
+// a left release never resets it). se_ptr_reply already received the field and
+// ignored it: the fix is EDITOR-SIDE ONLY (no pkg/ui change), exactly as the
+// R146/R147 notes predicted. LIFECYCLE: se_ptr_reply carries the count through
+// MenuClickAt's cl slot; on()'s PAIR GATE (State.dbl_pair) fires the new
+// SE_APP_DBLCLICK act only when the FIRST press of the pair also degraded to a
+// pane click - menu-path/title resolutions consume their press and end the
+// pair (the AH ah_close2 outside-close-then-select shape stays byte-exact -
+// pkg/ui counts pairs per node+position+button and knows nothing about menu
+// state, so the gate is load-bearing). ACTION SET (the feasibility verdict):
+// a double-click on a TREE row routes to SELECT (idempotent - the first click
+// already selected) + the EXISTING rename-field applier (SE_APP_EDIT_OPEN_-
+// RENAME - the F2 / ctx-menu item's opener; the overlay opens on the node's
+// row, doc untouched until a commit confirms, commit routes through the plain
+// RENAME grammar with SNAP history). Timeline-key value editing and blend-
+// window properties have NO edit affordance yet (key editing is drag-retime
+// only; blends carry no properties opener) - those panes print the "unbound"
+// recognition marker (SE_OK, the btn family's discipline) and stay documented
+// follow-ups. SINGLE-CLICK PRESERVATION: cl == 1 takes the byte-identical
+// SE_APP_CLICK path (every pre-part-31 marker and pixel stays put); the
+// headless hooks' discrete pointer lines never double-fire by accident (the
+// audit found zero same-target LEFT pairs across A..BH except bb_playlock's
+// right+middle - different buttons, which pkg/ui's button keying separates).
+// PLAY-LOCK: DBLCLICK sits under the blanket pseudo-range lock WITHOUT the
+// CLICK router's exemption - the landed action is edit-family, so mid-play it
+// refuses reason=playing uniformly (the drag-act precedent); single-click
+// select stays live mid-play unchanged. HEADLESS: the injection hooks need NO
+// change - two `pointer X Y` lines at the same coordinates ride the REAL
+// pkg/ui routing with synthetic wire times 2ns apart, so the tracker counts
+// the pair naturally (witnessed by scenario BI).
+//
 // POINTER DRAG OPERATIONS (Arc D deepening part 14): the editor's first
 // continuous-pointer interaction layer, consuming pkg/ui's View.on_drag
 // surface (DragEvent Start/Move/End/Cancel) on the whole-editor image node
@@ -527,7 +565,7 @@ namespace scene.editor
 // separate lock decision). DOC NEUTRALITY: pure view state (the scroll
 // family contract). Scenarios BG (affordance) + BH (reveal) witness both.
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 } }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 } }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -682,6 +720,21 @@ const SE_APP_PAN_END: u64 = 128u64
 // accumulator, same view-only chrome contract: joins the play-lock exemption
 // with the scroll twins, no undo, session-only.
 const SE_APP_SCROLL_TREE: u64 = 129u64
+// Double-click action (Arc D deepening part 31): the SECOND press of a
+// same-target pair inside pkg/ui's 400ms/4pt multi-click window. The counter
+// rides InputKind.Down's `clicks` field (pkg/ui's InputClickTracker - same
+// owner/epoch/button within 400ms and 4pt); se_ptr_reply carries it through
+// MenuClickAt's cl slot and on()'s pair gate (State.dbl_pair) fires this act
+// ONLY when the FIRST press also degraded to a pane click - a menu-consumed
+// or title-pressed first press ends the pair (the AH scenario's ah_close2
+// outside-close-then-select shape stays byte-exact). The payload packs the
+// window-space point as x * 1000 + y (the ClickAt encoding; the drain decodes
+// with integer division). Sits ABOVE SE_APP_PSEUDO_BASE WITHOUT a router
+// exemption (unlike CLICK): the landed action is edit-family (rename), so the
+// blanket play lock refuses it mid-play uniformly reason=playing - the drag
+// acts' uniformity precedent; the view-only select sub-action stays reachable
+// mid-play through the single-click router (unchanged).
+const SE_APP_DBLCLICK: u64 = 130u64
 /// Drag gesture kinds (DragState.kind - the marker witnesses print WORDS via
 /// se_drag_kind_label, never bare numbers).
 const SE_DRAG_KIND_NONE: u64 = 0u64
@@ -833,6 +886,17 @@ const SE_SLOT: u32 = 1u32
     pan_y: i64
     pan_lx: u64
     pan_ly: u64
+    /// Double-click pair gate (Arc D deepening part 31): true when the MOST
+    /// RECENT MenuClickAt press degraded to a pane click (SE_APP_CLICK queued).
+    /// on() owns it at route time like every other State field: a degrade sets
+    /// it, ANY menu-path resolution (item / title / outside-close) clears it,
+    /// and a fired SE_APP_DBLCLICK consumes it (a third press degrades to a
+    /// plain click - the pair restarts). The gate is what makes the counter
+    /// SAFE to consume: pkg/ui counts pairs per node+position+button only, so
+    /// without it a menu-closing press followed by an identical pane press
+    /// (the AH ah_close2 shape) would misfire as a double-click. All POD -
+    /// State stays Copy (the m2 lesson).
+    dbl_pair: bool
     /// Packed UI action queue (nav + edit), FIFO within a frame; the loop
     /// drains it through se_run_cmd in order after each poll batch.
     act_q: [u64; 16]
@@ -845,7 +909,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 fn st_new() -> State {
-    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, lay: niubee.runtime.se_layout_default(), hov_on: false, hov_x: 0u64, hov_y: 0u64, ctx_pane: 0u64, ctx_x: 0u64, ctx_y: 0u64, pan_active: false, pan_x: 0i64, pan_y: 0i64, pan_lx: 0u64, pan_ly: 0u64, act_q: [0u64; 16], act_qn: 0u64 }
+    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, lay: niubee.runtime.se_layout_default(), hov_on: false, hov_x: 0u64, hov_y: 0u64, ctx_pane: 0u64, ctx_x: 0u64, ctx_y: 0u64, pan_active: false, pan_x: 0i64, pan_y: 0i64, pan_lx: 0u64, pan_ly: 0u64, dbl_pair: false, act_q: [0u64; 16], act_qn: 0u64 }
 }
 
 /// Push one packed action onto the State queue (drop on overflow).
@@ -1241,6 +1305,7 @@ fn se_op_name(op: u64) -> str {
     if op == SE_APP_LAYOUT_PANE_CYCLE { return "layoutpanecycle" }
     if op == SE_APP_LAYOUT_RESIZE { return "layoutresize" }
     if op == SE_APP_CLICK { return "click" }
+    if op == SE_APP_DBLCLICK { return "dblclick" }
     if op == SE_APP_BTN_RIGHT { return "btnright" }
     if op == SE_APP_BTN_MIDDLE { return "btnmiddle" }
     if op == SE_APP_PAN_END { return "panend" }
@@ -2715,6 +2780,63 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         say("[se] refused op=click x=${x} y=${y} reason=nopane\n")?
         return niubee.runtime.SE_REFUSED
     }
+    // Double-click routing (Arc D deepening part 31): the SECOND press of a
+    // same-target pane-click pair (on()'s gate fired this act only when the
+    // FIRST press also degraded to a pane click - pkg/ui's clicks counter
+    // supplies the count, State.dbl_pair supplies the pair semantics). The
+    // landed action set routes to EXISTING appliers (the ctx-menu's
+    // navigation-surface precedent - double-click is a navigation surface
+    // too, never new editing logic):
+    //   tree row    -> SELECT recursion (the click router's OWN call - the
+    //                  first click already selected, so this is idempotent;
+    //                  it keeps the gesture coherent when layout scrolled
+    //                  between the two presses) THEN the rename field opener
+    //                  (SE_APP_EDIT_OPEN_RENAME - the F2 / ctx-menu item's
+    //                  applier; the overlay opens on the node's row and the
+    //                  doc stays untouched until a commit confirms)
+    //   gaps/chrome -> refused reason=nopane (the click router's own form)
+    //   props / timeline / preview -> the "unbound" recognition marker (SE_OK -
+    //                  the btn family's fail-closed recognition discipline: a
+    //                  well-formed press on a pane without a double-click
+    //                  binding is not malformed input). The timeline-key value
+    //                  edit and the blend-window properties have NO edit
+    //                  affordance yet (key editing is drag-retime only; blends
+    //                  have no properties opener) - documented follow-ups.
+    // Play-lock: NO router exemption (unlike CLICK): the landed action is
+    // edit-family (rename), so mid-play the blanket pseudo-range lock refuses
+    // reason=playing uniformly - the drag-act uniformity precedent. The
+    // view-only select sub-action stays reachable mid-play through the
+    // single-click router (unchanged). Coordinates ride the ClickAt-style
+    // packed payload (the drain decodes with integer division).
+    if op == SE_APP_DBLCLICK {
+        let x = cmd.num.to_u64()
+        let y = cmd.py.to_u64()
+        let pane = niubee.runtime.se_layout_hit_test(eui.layout, x, y)
+        if pane == niubee.runtime.SE_PANE_TREE {
+            let rows = niubee.runtime.se_visible_rows(sess.doc, eui.collapsed.clone())
+            // The SAME scroll-aware mapper the click router rides (the
+            // R136/R148 ONE-source-of-truth invariant: paint and pick share
+            // the offset, so the pair's two presses resolve the SAME row).
+            let ri = niubee.runtime.se_tree_row_at_scrolled(rows.len(), eui.tree_scroll, y)
+            if ri < 0i64 {
+                say("[se] refused op=dblclick x=${x} y=${y} reason=norow\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            let node = rows[ri.to_u64()].node
+            say("[se] dblclick tree sel=${node} row=${ri}\n")?
+            let sel = niubee.runtime.SeCommand { op: niubee.runtime.SE_OP_SELECT, a: "".clone(), b: "".clone(), num: node.to_f32(), py: 0.0f32, pz: 0.0f32 }
+            let rc = se_run_cmd(mut sess, sel, mut meshes, mut eui)?
+            if rc != niubee.runtime.SE_OK { return rc }
+            let er = niubee.runtime.SeCommand { op: SE_APP_EDIT_OPEN_RENAME, a: "".clone(), b: "".clone(), num: 0.0f32, py: 0.0f32, pz: 0.0f32 }
+            return se_run_cmd(mut sess, er, mut meshes, mut eui)?
+        }
+        if pane == niubee.runtime.SE_PANE_COUNT {
+            say("[se] refused op=dblclick x=${x} y=${y} reason=nopane\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        say("[se] dblclick x=${x} y=${y} pane=${se_pane_label(pane)} unbound\n")?
+        return niubee.runtime.SE_OK
+    }
     // ------------------------------------------------ Wheel scroll (part 16) ---
     // View-only chrome navigation: cmd.num carries the wheel delta in POINTS
     // (drain_acts decoded the mag*2+sign payload from 1/16-pt wire units);
@@ -3583,9 +3705,23 @@ fn se_clamp_coord(v: f32, hi: u64) -> u64 {
 /// owned it silently. Fail-safe direction: an unrecognized button can NEVER
 /// reach the left-click family; the exhaustive ui.Button match forces a
 /// compile-time decision if pkg/ui ever grows a variant.
+/// DOUBLE-CLICK (Arc D deepening part 31): the Down arm binds the event's
+/// `clicks` field too - pkg/ui's InputClickTracker counts consecutive presses
+/// of the same button on the same node within 400ms and 4pt (INPUT_CLICK_-
+/// WINDOW_NS / INPUT_CLICK_RADIUS_SQ in the package's routing ephemera) and
+/// delivers the running count as InputKind.Down { button, clicks }. The LEFT
+/// branch carries it through MenuClickAt's cl slot UNCHANGED (u32 -> u64);
+/// the discrimination lives in on()'s pair gate (State.dbl_pair), which fires
+/// SE_APP_DBLCLICK only when the PREVIOUS press also degraded to a pane click
+/// - the counter alone is not enough: pkg/ui keys pairs per node+position+button
+/// and knows nothing about menu state, so a menu-closing press followed by an
+/// identical pane press would misfire without the gate (the AH ah_close2
+/// shape). A non-left press never reaches the cl consumer (the BtnAt branch
+/// sits ahead), and pkg/ui's own button keying resets the counter across
+/// buttons anyway - the two layers agree by construction.
 fn se_ptr_reply(ev: ui.InputEvent, lay: niubee.runtime.SeLayout, lmode: bool, hedit: bool) -> ui.Reply<Msg> {
     match ev.kind {
-        .Down { button } => {
+        .Down { button, clicks } => {
             if ev.x >= 0.0f32 && ev.x < SE_WIN_W.to_f32() && ev.y >= 0.0f32 && ev.y < SE_WIN_H.to_f32() {
                 let xi = ev.x.to_u64()
                 let yi = ev.y.to_u64()
@@ -3611,7 +3747,7 @@ fn se_ptr_reply(ev: ui.InputEvent, lay: niubee.runtime.SeLayout, lmode: bool, he
                 // degrades to the CLICK act there (byte-identical R133
                 // behavior); a bar-band press opens the dropdown; an open-menu
                 // press resolves item / outside-close.
-                return ui.Reply.Send(.MenuClickAt { x: xi, y: yi })
+                return ui.Reply.Send(.MenuClickAt { x: xi, y: yi, cl: clicks.to_u64() })
             }
             return ui.Reply.Pass
         }
@@ -4350,7 +4486,19 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         // the CLICK act (the R133 click router owns the point - byte-identical
         // behavior including the nopane refusal on the empty bar area, the AB
         // witness shape).
-        .MenuClickAt { x, y } => {
+        // DOUBLE-CLICK (Arc D deepening part 31): the arm binds the press's
+        // pkg/ui multi-click count (cl - se_ptr_reply carries InputKind.Down's
+        // clicks field through unchanged). The PAIR GATE: every press here
+        // captures was_pair and CLEARS State.dbl_pair (a menu-path or title
+        // resolution consumes the press and ends any open pair - the AH
+        // ah_close2 outside-close-then-select shape stays byte-exact); only
+        // the DEGRADE path consults the captured value: cl >= 2 AND was_pair
+        // queues SE_APP_DBLCLICK (the action consumes the pair - a third
+        // press degrades to a plain click), every other degrade queues the
+        // byte-identical SE_APP_CLICK and sets the flag for the next press.
+        .MenuClickAt { x, y, cl } => {
+            let was_pair = s.dbl_pair
+            s.dbl_pair = false
             if s.menu_open != SE_MENU_NONE {
                 // Context-menu resolution (Arc D deepening part 27): the CTX
                 // slot resolves against the CTX rect (the clamped anchor + the
@@ -4404,8 +4552,17 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
                     return move cmds
                 }
             }
-            // Degrade: the R133 click router owns the press (identical act).
-            st_push_act(mut s, SE_APP_CLICK, x * 1000u64 + y)
+            // Degrade: the R133 click router owns the press (identical act) -
+            // UNLESS this is the second press of a pane-click pair (the part-31
+            // gate above): then the DBLCLICK act takes the point (its dispatch
+            // routes tree rows to select + rename-open, other panes to the
+            // unbound recognition marker).
+            if cl >= 2u64 && was_pair {
+                st_push_act(mut s, SE_APP_DBLCLICK, x * 1000u64 + y)
+            } else {
+                s.dbl_pair = true
+                st_push_act(mut s, SE_APP_CLICK, x * 1000u64 + y)
+            }
         }
         // Hover (Arc D deepening part 15): view-only pointer tracking into the
         // Copy mirrors (the renderer's hover passes read them; no doc mutation,
@@ -4525,7 +4682,7 @@ fn drain_acts(mut sess: niubee.runtime.EditorSession, mut meshes: Vec<niubee.run
         let apay = act % SE_ACT_MUL
         let anum = apay.to_f32()
         let apy = 0.0f32
-        if aop == SE_APP_CLICK || (aop >= SE_APP_DRAG_START && aop <= SE_APP_DRAG_CANCEL) || aop == SE_APP_BTN_RIGHT || aop == SE_APP_BTN_MIDDLE {
+        if aop == SE_APP_CLICK || (aop >= SE_APP_DRAG_START && aop <= SE_APP_DRAG_CANCEL) || aop == SE_APP_BTN_RIGHT || aop == SE_APP_BTN_MIDDLE || aop == SE_APP_DBLCLICK {
             anum = (apay / 1000u64).to_f32()
             apy = (apay % 1000u64).to_f32()
         }

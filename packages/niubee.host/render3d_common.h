@@ -4936,4 +4936,41 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
 /// assumption matches the lane. Prefer the hd_set_skin_texture wrapper.
 int nh3d_set_skin_texture(const Nh3dHost *h, int enabled);
 
+/// Arc C deepening part 25 (skinned-as-caster): render the skinning COMPUTE
+/// lane's OUTPUT into ONE slot's shadow target as a depth caster - the
+/// standing gap post-R150 ("skinned-as-caster (skin lane outside the shadow
+/// pass)"; the Godot skinned-mesh-shadow-casting parity item). The compute-
+/// written vout buffer (Storage|VERTEX|COPY_SRC; stride-8 f32 - skinned pos3
+/// @offset 0, the mesh_flatten layout) binds as the vertex source DIRECTLY:
+/// the SHARED fragment-less shadow pipeline (g_3d_shpipe) fetches Float32x3
+/// @offset 0 from the 32-byte stride - the SAME vertex shape the static caster
+/// uploads into g_3d_vbuf - so NO new buffer, NO new shader, NO new pipeline
+/// and NO CPU vertex upload are needed (the "skinned-shadow vertex buffer"
+/// already exists: it IS vout). The per-mesh sub-range copies of the static
+/// path (nh3d_shadow_render_at) are simply ABSENT here - the vertices never
+/// leave the GPU. `clear_first`: 1 clears the slot's shadow attachment to 1.0
+/// (all-lit) before the draw; 0 loads it (the nh3d_shadow_render convention).
+/// ORDERING CONTRACT: vout holds the LAST POSE'S output - a successful
+/// nh3d_compute_skin_pose must precede this call (the PRE-POSE U2 form below
+/// refuses otherwise); the cross-submit dependency rides the queue ordering +
+/// wgpu v29's submit-time barrier insertion (the part-6 BARRIER-SEMANTICS
+/// VERDICT + the ENGINE-PATH probe's "COMPUTE->RENDER ACROSS SUBMITS ... the
+/// render sees the CURRENT vout - no stale vertex buffer across submits"
+/// finding - the exact consumption pattern nh3d_compute_skin_render already
+/// relies on). SLOT SCOPE: slot 0 (the former singleton) or slot 1 via the
+/// _at form; the CASCADE range maps are NOT covered by this entry (a skinned
+/// cascade caster is a documented follow-up - the mechanism is the same
+/// per-range loop over g_3d_shubc/g_3d_shviewc with the band view-proj).
+/// FAIL-CLOSED REFUSALS (rc form: 0 = success, 1 = refusal/failure): NULL
+/// host/device/queue, clear_first outside {0,1}, slot outside [0,
+/// NH3D_MAX_SHADOW_LIGHTS), the lane NOT LIVE (the pre-setup U2 form), the
+/// PRE-POSE U2 form (no successful pose yet - never casts undefined skinned
+/// content), or a latched/failed creation. REQUIRES the standard draw-
+/// prerequisite class (nh3d_ensure). NEUTRALITY: absolute by construction -
+/// consumers that never call these entries are byte-identical (the lane is
+/// opt-in by usage; no existing symbol/signature/state changes). Single-
+/// threaded-main assumption matches the module.
+int nh3d_shadow_render_skin(const Nh3dHost *h, int clear_first);
+int nh3d_shadow_render_skin_at(const Nh3dHost *h, int clear_first, int slot);
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

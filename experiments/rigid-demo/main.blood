@@ -78,6 +78,18 @@ namespace rigid.demo
 //                        milli (4.1x), bit-frozen over 30 further ticks. The ok
 //                        band pins settle <= 20 + the tightened stretch band so
 //                        a velocity-raise revert fires it;
+//   11a3b. spheredirect_converge - R31 sphere-direct-solve convergence witness:
+//                        the gap-list #1 closure's ECONOMICS face (the sphere-
+//                        joint direct-solve extension). The SAME depth-10 sphere
+//                        chain as spherechain_sleep, reporting the velocity-lane
+//                        ITERATION COLLAPSE: the pre-R31 sequential phase-4 lane
+//                        ran the full 208-pass depth-adaptive budget at this
+//                        depth; the R31 tridiagonal Thomas direct solve collapses
+//                        it to the one-shot + no-op-exit regime - MEASURED
+//                        vi_max=3 (a 69x ceiling collapse), settle tick UNCHANGED
+//                        at 8, peak 43 -> 42 milli (the fixed-point-unchanged
+//                        criterion). The exact-value contract pins vi_max=3 so a
+//                        phase-4 revert (208) fires it;
 //   11a4. boxchain_drift - R26 box-chain awake-drift closure witness: the
 //                        SAME d14 chain as jointdeep_kick run over its FULL
 //                        settling timescale. The class does NOT re-sleep inside
@@ -1055,6 +1067,73 @@ fn rmd_run_sphere_sleep(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.run
         fi = fi + 1u64
     }
     return (all_sleep, peak, frozen)
+}
+
+/// R31 sphere-direct-solve convergence witness runner: steps the depth-10
+/// sphere chain and tracks the velocity-lane ITERATION ECONOMICS - the face the
+/// sphere-joint direct-solve extension lands. The pre-R31 sequential phase-4
+/// Gauss-Seidel lane ran the full 208-pass depth-adaptive budget at this depth
+/// (the R25 class's transient); the R31 tridiagonal Thomas direct solve
+/// collapses it to the one-shot + no-op-exit regime. Returns (vi_max, vi_total,
+/// all_sleep_tick, peak_stretch, frozen). MEASURED: vi_max 3 (vs the 208
+/// budget - a 69x ceiling collapse), unit sleep tick 8, peak 42 milli.
+fn rmd_run_spheredirect_converge(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, u64, u64, f32, bool) {
+    let vi_max = 0u64
+    let vi_total = 0u64
+    let all_sleep = 0u64
+    let peak = 0.0f32
+    let t = 0u64
+    while t < 300u64 {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let vi = w.last_vel_iters
+        vi_total = vi_total + vi
+        if vi > vi_max { vi_max = vi }
+        let st = 0.0f32
+        let ji = 0u64
+        while ji < w.joints.len() {
+            let j = w.joints[ji]
+            let ba = w.bodies[j.a]
+            let pa = niubee.runtime.v3_add(ba.pos, niubee.runtime.quat_rotate(ba.orient, j.la))
+            let pb = v3d(0.0f32, 0.0f32, 0.0f32)
+            if j.b == niubee.runtime.RIGID_JOINT_WORLD {
+                pb = j.lb
+            } else {
+                let bb = w.bodies[j.b]
+                pb = niubee.runtime.v3_add(bb.pos, niubee.runtime.quat_rotate(bb.orient, j.lb))
+            }
+            let e = std.f32.abs(niubee.runtime.v3_len(niubee.runtime.v3_sub(pa, pb)) - j.rest)
+            st = st + e
+            ji = ji + 1u64
+        }
+        if st > peak { peak = st }
+        if all_sleep == 0u64 {
+            let n_slept = 0u64
+            let bi = 0u64
+            while bi < w.bodies.len() {
+                if w.bodies[bi].sleeping { n_slept = n_slept + 1u64 }
+                bi = bi + 1u64
+            }
+            if n_slept == w.bodies.len() { all_sleep = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // Freeze window: snapshot, 30 further ticks, require bit-stability.
+    let snap = niubee.runtime.rigid_snapshot(w)
+    let q = 0u64
+    while q < 30u64 {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        q = q + 1u64
+    }
+    let frozen = true
+    let fi = 0u64
+    while fi < w.bodies.len() {
+        let a = w.bodies[fi]
+        let s = snap.bodies[fi]
+        if a.pos.x != s.pos.x || a.pos.y != s.pos.y || a.pos.z != s.pos.z { frozen = false }
+        if !a.sleeping { frozen = false }
+        fi = fi + 1u64
+    }
+    return (vi_max, vi_total, all_sleep, peak, frozen)
 }
 
 /// R23 jointdeep witness world: a depth-14 hanging chain (world anchor + 14
@@ -2383,6 +2462,26 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_sph = (sph_settled > 0u64) && (sph_settled <= 20u64) && (sph_stretch > 0.020f32) && (sph_stretch < 0.060f32) && sph_frozen
     say("[rigid] spherechain_sleep settled_at=${sph_settled} stretch_milli=${rmd_milli(sph_stretch)} frozen=${sph_frozen} ok=${ok_sph}\n")?
 
+    // 11a3b. R31 sphere-direct-solve convergence witness: the gap-list #1
+    //     closure's ECONOMICS face (the NEW successor pistri ranked highest -
+    //     the sphere-joint direct-solve extension). The SAME depth-10 sphere
+    //     chain as spherechain_sleep, but reporting the velocity-lane ITERATION
+    //     COLLAPSE: the pre-R31 sequential phase-4 Gauss-Seidel lane ran the
+    //     full 208-pass depth-adaptive budget at this depth (the R25 class's
+    //     transient - MEASURED vi_max 208, vi_total ~2000 over the window); the
+    //     R31 tridiagonal Thomas direct solve collapses it to the one-shot +
+    //     no-op-exit regime - MEASURED vi_max 3 (a 69x ceiling collapse) with
+    //     the settle tick UNCHANGED at 8 and peak stretch 43 -> 42 milli (the
+    //     fixed-point-unchanged criterion: the exact solve lands the SAME
+    //     system's equilibrium; the 1-milli shift is the Tikhonov floor vs the
+    //     GS deadband landing). The ok band pins the collapse (vi_max <= 16) so
+    //     a phase-4 revert (208) fires it; the grep contract below pins the
+    //     exact printed figures (the warm_econ/jointdeep exact-value discipline).
+    let sdw = rmd_sphere_chain_world()
+    let (sd_vimax, sd_vitot, sd_settled, sd_peak, sd_frozen) = rmd_run_spheredirect_converge(mut sdw, dt, g_down)
+    let ok_sd = (sd_vimax <= 16u64) && (sd_settled > 0u64) && (sd_settled <= 20u64) && (sd_peak > 0.020f32) && (sd_peak < 0.060f32) && sd_frozen
+    say("[rigid] spheredirect_converge vi_max=${sd_vimax} vi_budget=208 vi_total=${sd_vitot} settled_at=${sd_settled} peak_milli=${rmd_milli(sd_peak)} frozen=${sd_frozen} ok=${ok_sd}\n")?
+
     // 11a4. R26 box-chain drift witness: the awake drift-equilibrium closure
     //     of the disturbed box chain (the gap-list #1 post-R145). The SAME
     //     d14 chain as jointdeep_kick, run over its FULL settling timescale:
@@ -2795,6 +2894,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     // bit-for-bit).
     let spw2 = rmd_sphere_chain_world()
     let (_sph2s, _sph2st, _sph2f) = rmd_run_sphere_sleep(mut spw2, dt, g_down)
+    // The R31 sphere-direct convergence twin follows the identical schedule
+    // (same builder + runner - determinism makes the paths match bit-for-bit).
+    let sdw2 = rmd_sphere_chain_world()
+    let (_sd2v, _sd2t, _sd2s, _sd2p, _sd2f) = rmd_run_spheredirect_converge(mut sdw2, dt, g_down)
     // The R133 merged-block twin follows the identical schedule (same builder +
     // budget, same settle-break runner - determinism makes the paths match).
     let mcw2 = rmd_merged_chain_world(RMD_MERGED_BUDGET)
@@ -2905,6 +3008,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(iw, iw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(rfw, rfw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(spw, spw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(sdw, sdw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(lw, lw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(mw, mw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(mhw, mhw2) { dual = false }
@@ -2930,7 +3034,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_jsleep && ok_jointdeep && ok_sph && ok_bdrift && ok_bdd && ok_we && ok_vcp && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj && ok_pld
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_jsleep && ok_jointdeep && ok_sph && ok_sd && ok_bdrift && ok_bdd && ok_we && ok_vcp && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj && ok_pld
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8
