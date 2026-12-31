@@ -1,0 +1,514 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property-based tests for the Arc B rigid-body module (campaign discipline:
+// seeded deterministic iteration via the engine xorshift RNG - rng_below for
+// seed-derived integers per the R71 low-bit finding - element-wise assertions
+// (never folded hashes), fail-closed loud asserts, non-vacuity guards).
+//
+// DESIGN RATIONALE - WHY CONSERVATION AND NOT SHADOWING FOR COLLISIONS:
+// The free-flight phase is pure integration with NO solver decisions, so an
+// independent shadow integrator built from the closed forms (ballistic
+// p_n = p0 + n*v0*dt + g*dt^2*n*(n+1)/2, damped-spin geometric decay, and the
+// analytic quaternion exponential q_n = exp(0.5*omega_total*dt)(*)q_0) is a
+// genuinely independent oracle: it shares nothing with the kernel beyond the
+// engine's tested math library (Vec3/Quat ops from math3d/quaternion.blood -
+// the same category as the f32 primitives themselves; the shadow writes its
+// OWN formulas, including its own sin/cos quaternion construction).
+// The collision phase resists that treatment: the impulse solver is
+// path-dependent by construction - sequential Gauss-Seidel ordering, the
+// iteration ceiling with its deterministic early exit, the restitution
+// threshold gate, the Coulomb clamp, and the pairwise position projection are
+// all solver-internal decisions. A shadow replicating them would be a COPY of
+// the kernel (zero independence - it would pass even if both were wrong); a
+// shadow diverging from them would fail by design. Instead the collision
+// phase asserts the invariants ANY correct impulse-based solver must satisfy,
+// which are solver-agnostic:
+//   1. momentum conservation (internal impulses are equal-and-opposite by
+//      construction - a closed system must preserve sum m*v element-wise);
+//   2. kinetic energy: conserved within tolerance for restitution=1 /
+//      frictionless pairs, monotonically dissipating for restitution<1;
+//   3. non-penetration: transient cap during impacts, equilibrium reserve
+//      once settled (the PPT_PEN_EPS discipline of physics_prop_tests,
+//      extended to the rigid world's slop-based projection);
+//   4. no adhesion / no energy gain at contacts (separation >= 0,
+//      outgoing <= incoming envelope).
+// Exact closed-form collision witnesses (the 1D restitution formula, the 5/7
+// rolling transition) live in physics_rigid_tests.blood as fixed examples;
+// this suite proves the invariants hold over SEEDED SCENARIO SPACE.
+//
+// Tolerances are MEASURED residuals times a margin (R87/R102 precedent); the
+// measured evidence is recorded at each constant.
+// ============================================================================
+
+/// Flight-oracle position/velocity tolerance (measured ~1.7e-5 at 120 steps;
+/// ~60x margin - scheme bugs deviate by O(dt) ~ 1e-2 or more).
+const RPT_TOL_FLIGHT: f32 = 1.0e-3f32
+
+/// Flight-oracle quaternion tolerance (measured ~7e-7 at 240 steps; ~140x).
+const RPT_TOL_QUAT: f32 = 1.0e-4f32
+
+/// Momentum drift tolerance for the closed-system conservation oracle.
+/// MEASURED worst case across the three elastic seeds x 120 steps (360
+/// samples): 4.77e-7 - impulse rounding only; 1e-4 keeps ~200x margin.
+const RPT_TOL_MOMENTUM: f32 = 1.0e-4f32
+
+/// Kinetic-energy tolerance for the elastic (e=1, mu=0) conservation oracle.
+/// MEASURED worst case across the same 360 samples: 9.87e-3 (~0.08% of the
+/// ~12-unit KE scale). Mechanism: a near-stationary body that stays in
+/// contact long enough falls asleep and its residual KE is zeroed - sleep is
+/// part of the engine contract, so "elastic" conservation is exact for the
+/// impulse solver itself but admits sleep-zeroing losses here. 3e-2 keeps
+/// ~3x margin over the measured value.
+const RPT_TOL_ENERGY: f32 = 3.0e-2f32
+
+/// Transient penetration cap during impact phases (discrete detection lets a
+/// single-step fall penetrate deeply for one step before the projection
+/// converges; the cap pins "no explosion, no tunneling" for these speeds).
+const RPT_PEN_TRANSIENT: f32 = 0.3f32
+
+/// Equilibrium penetration reserve above RIGID_SLOP once settled. MEASURED:
+/// isolated contacts settle at slop + 0.0011; pairwise position projection
+/// accumulates compliance along chains (5-sphere column: slop + 0.0085 at
+/// POS_ITERS=16). Seeded scenarios here stay at/below three bodies; the
+/// reserve keeps ~3x margin over the measured chain value.
+const RPT_PEN_RESERVE: f32 = 0.025f32
+
+fn rpt_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+/// Uniform float in [0,1) from rng_below's 48-bit rejection space (the R71
+/// sanctioned uniform integer source, physics_prop precedent).
+fn rpt_unit(r: Rng) -> (f32, Rng) {
+    let (v, r2) = rng_below(r, 1048576u64)
+    return (v.to_f32() / 1048576.0f32, r2)
+}
+
+fn rpt_range(r: Rng, lo: f32, hi: f32) -> (f32, Rng) {
+    let (u, r2) = rpt_unit(r)
+    return (lo + (hi - lo) * u, r2)
+}
+
+/// Worst-case penetration across ground/statics/pairs, recomputed INDEPENDENTLY
+/// of the kernel (test-side geometry; mirrors the fixed-suite oracle).
+fn rpt_max_penetration(w: RigidWorld) -> f32 {
+    let worst = 0.0f32
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        if w.has_ground {
+            let pen = w.ground_y - (b.pos.y - b.radius)
+            if pen > worst { worst = pen }
+        }
+        let s = 0u64
+        while s < w.statics.len() {
+            let cx = if b.pos.x < w.statics[s].min.x { w.statics[s].min.x } else { if b.pos.x > w.statics[s].max.x { w.statics[s].max.x } else { b.pos.x } }
+            let cy = if b.pos.y < w.statics[s].min.y { w.statics[s].min.y } else { if b.pos.y > w.statics[s].max.y { w.statics[s].max.y } else { b.pos.y } }
+            let cz = if b.pos.z < w.statics[s].min.z { w.statics[s].min.z } else { if b.pos.z > w.statics[s].max.z { w.statics[s].max.z } else { b.pos.z } }
+            let dx = b.pos.x - cx
+            let dy = b.pos.y - cy
+            let dz = b.pos.z - cz
+            let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            let pen = b.radius - d
+            if pen > worst { worst = pen }
+            s = s + 1u64
+        }
+        let j = i + 1u64
+        while j < w.bodies.len() {
+            let o = w.bodies[j]
+            let dx = b.pos.x - o.pos.x
+            let dy = b.pos.y - o.pos.y
+            let dz = b.pos.z - o.pos.z
+            let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            let pen = b.radius + o.radius - d
+            if pen > worst { worst = pen }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    return worst
+}
+
+// ------------------------------------------------------- free-flight shadow ---
+
+/// One seeded free-flight scenario: 2 well-separated spheres with random
+/// states. Separation is guaranteed by construction (centers >= 12 apart on
+/// the x axis, speeds <= 2, 120 steps at dt=1/60 => max travel 4 << 12), so
+/// the regime guard (last_contacts == 0 every step) can never fire vacuously.
+fn rpt_flight_run(seed: u64) -> bool {
+    let r = rng_new(seed)
+    let mut_w = rigid_world_new()
+    // Random gravity DIRECTION (unit vector from three uniforms, guarded) and
+    // magnitude; per-body gravity_scale in [0.5, 1.5].
+    let (gx, r2) = rpt_range(r, -1.0f32, 1.0f32)
+    let (gy, r3) = rpt_range(r2, -1.0f32, 1.0f32)
+    let (gz, r4) = rpt_range(r3, -1.0f32, 1.0f32)
+    let glen = std.f32.sqrt(gx * gx + gy * gy + gz * gz)
+    let g = if glen > 1.0e-3f32 { v3(gx / glen, gy / glen, gz / glen) } else { v3(0.0f32, -1.0f32, 0.0f32) }
+    let gmag = 9.8f32
+    let gv = v3_scale(g, gmag)
+    // Two bodies, widely separated.
+    assert rigid_add_sphere(mut mut_w, 1u64, v3(-6.0f32, 6.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_sphere(mut mut_w, 2u64, v3(6.0f32, 9.0f32, 0.0f32), 0.75f32, 2.5f32, 0.0f32, 0.0f32, 1.0f32)
+    let (vx1, r5) = rpt_range(r4, -2.0f32, 2.0f32)
+    let (vy1, r6) = rpt_range(r5, -2.0f32, 2.0f32)
+    let (vz1, r7) = rpt_range(r6, -2.0f32, 2.0f32)
+    let (wx1, r8) = rpt_range(r7, -4.0f32, 4.0f32)
+    let (wy1, r9) = rpt_range(r8, -4.0f32, 4.0f32)
+    let (wz1, r10) = rpt_range(r9, -4.0f32, 4.0f32)
+    let (d1, r11) = rpt_range(r10, 0.0f32, 2.0f32)
+    let (gs1, r12) = rpt_range(r11, 0.5f32, 1.5f32)
+    let (vx2, r13) = rpt_range(r12, -2.0f32, 2.0f32)
+    let (vy2, r14) = rpt_range(r13, -2.0f32, 2.0f32)
+    let (vz2, r15) = rpt_range(r14, -2.0f32, 2.0f32)
+    let (wx2, r16) = rpt_range(r15, -4.0f32, 4.0f32)
+    let (wy2, r17) = rpt_range(r16, -4.0f32, 4.0f32)
+    let (wz2, r18) = rpt_range(r17, -4.0f32, 4.0f32)
+    let (d2, r19) = rpt_range(r18, 0.0f32, 2.0f32)
+    let (gs2, _) = rpt_range(r19, 0.5f32, 1.5f32)
+    mut_w.bodies[0].lin_vel = v3(vx1, vy1, vz1)
+    mut_w.bodies[0].ang_vel = v3(wx1, wy1, wz1)
+    mut_w.bodies[0].ang_damp = d1
+    mut_w.bodies[0].gravity_scale = gs1
+    mut_w.bodies[1].lin_vel = v3(vx2, vy2, vz2)
+    mut_w.bodies[1].ang_vel = v3(wx2, wy2, wz2)
+    mut_w.bodies[1].ang_damp = d2
+    mut_w.bodies[1].gravity_scale = gs2
+    let dt = 1.0f32 / 60.0f32
+    let k = 0u64
+    while k <= 120u64 {
+        // Regime guard: the scenario must stay contact-free (non-vacuity of
+        // the free-flight oracle itself).
+        assert mut_w.last_contacts == 0u64
+        let nf = k.to_f32()
+        let bi = 0u64
+        while bi < 2u64 {
+            let b = mut_w.bodies[bi]
+            let gs = if bi == 0u64 { gs1 } else { gs2 }
+            let v0 = if bi == 0u64 { v3(vx1, vy1, vz1) } else { v3(vx2, vy2, vz2) }
+            let om0 = if bi == 0u64 { v3(wx1, wy1, wz1) } else { v3(wx2, wy2, wz2) }
+            let dp = if bi == 0u64 { d1 } else { d2 }
+            let p0 = if bi == 0u64 { v3(-6.0f32, 6.0f32, 0.0f32) } else { v3(6.0f32, 9.0f32, 0.0f32) }
+            // Closed-form ballistic lane (semi-implicit Euler discrete form).
+            let sv = v3_scale(gv, gs * dt)
+            let vx_n = v0.x + sv.x * nf
+            let vy_n = v0.y + sv.y * nf
+            let vz_n = v0.z + sv.z * nf
+            let coef = nf * (nf + 1.0f32) * 0.5f32
+            let px_n = p0.x + v0.x * dt * nf + sv.x * dt * coef
+            let py_n = p0.y + v0.y * dt * nf + sv.y * dt * coef
+            let pz_n = p0.z + v0.z * dt * nf + sv.z * dt * coef
+            assert rpt_close(b.pos.x, px_n, RPT_TOL_FLIGHT)
+            assert rpt_close(b.pos.y, py_n, RPT_TOL_FLIGHT)
+            assert rpt_close(b.pos.z, pz_n, RPT_TOL_FLIGHT)
+            assert rpt_close(b.lin_vel.x, vx_n, RPT_TOL_FLIGHT)
+            assert rpt_close(b.lin_vel.y, vy_n, RPT_TOL_FLIGHT)
+            assert rpt_close(b.lin_vel.z, vz_n, RPT_TOL_FLIGHT)
+            // Closed-form damped spin: omega_k = omega0 * f^k with f = 1-damp*dt
+            // (kernel clamps f at 0; damp*dt <= 2/60 never reaches the clamp).
+            let f = 1.0f32 - dp * dt
+            let f_n = 1.0f32
+            let fi = 0u64
+            while fi < k {
+                f_n = f_n * f
+                fi = fi + 1u64
+            }
+            // Total integrated angle factor: sum_{j=1..k} f^j = f*(1-f^k)/(1-f)
+            // (f == 1 branch: k). All omegas stay parallel to omega0 (scalar
+            // damping), so the per-step exponentials commute and the total is
+            // the analytic exponential over the summed angle.
+            let sum_f = if f == 1.0f32 { k.to_f32() } else { f * (1.0f32 - f_n) / (1.0f32 - f) }
+            let omag = v3_len(om0)
+            if omag > 0.0f32 {
+                let half = 0.5f32 * omag * dt * sum_f
+                let s = std.f32.sin(half)
+                let c = std.f32.cos(half)
+                let qd = Quat { x: (om0.x / omag) * s, y: (om0.y / omag) * s, z: (om0.z / omag) * s, w: c }
+                // Initial orientation is identity for these scenarios; compose
+                // on the LEFT (world-frame omega) exactly like the kernel.
+                let qs = quat_mul(qd, quat_identity())
+                assert rpt_close(b.orient.x, qs.x, RPT_TOL_QUAT)
+                assert rpt_close(b.orient.y, qs.y, RPT_TOL_QUAT)
+                assert rpt_close(b.orient.z, qs.z, RPT_TOL_QUAT)
+                assert rpt_close(b.orient.w, qs.w, RPT_TOL_QUAT)
+            }
+            bi = bi + 1u64
+        }
+        if k < 120u64 {
+            rigid_step(mut mut_w, dt, gv)
+        }
+        k = k + 1u64
+    }
+    // Non-vacuity: the seeded scenario actually moved and spun.
+    let moved = (mut_w.bodies[0].pos.x != -6.0f32) || (mut_w.bodies[0].pos.y != 6.0f32) || (mut_w.bodies[1].pos.x != 6.0f32)
+    assert moved
+    return true
+}
+
+test "rigid prop: free flight matches the independent closed-form shadow over seeded scenarios" {
+    assert rpt_flight_run(1001u64)
+    assert rpt_flight_run(2002u64)
+    assert rpt_flight_run(3003u64)
+    assert rpt_flight_run(4004u64)
+}
+
+// ------------------------------------------------- conservation oracles (collisions) ---
+
+/// Seeded closed collision system: 2-3 spheres, frictionless, no gravity, no
+/// statics, velocities aimed at the centroid so collisions are GUARANTEED
+/// (non-vacuity asserted via last_contacts). Returns the world plus the
+/// initial momentum/energy for the per-step oracles.
+fn rpt_collision_system(seed: u64, elastic: bool) -> RigidWorld {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    let count = 2u64 + rng_below(r, 2u64).0
+    let i = 0u64
+    while i < count {
+        let (px, r2) = rpt_range(r, -3.0f32, 3.0f32)
+        let (py, r3) = rpt_range(r2, -3.0f32, 3.0f32)
+        let (pz, r4) = rpt_range(r3, -3.0f32, 3.0f32)
+        let (rad, r5) = rpt_range(r4, 0.3f32, 0.6f32)
+        let (m, r6) = rpt_range(r5, 0.5f32, 3.0f32)
+        let e = if elastic { 1.0f32 } else { 0.6f32 }
+        assert rigid_add_sphere(mut w, i, v3(px, py, pz), rad, m, e, 0.0f32, 0.0f32)
+        i = i + 1u64
+    }
+    // Velocities aimed at the origin (centroid-ish) with speed >= 2 (above
+    // the restitution threshold so elastic pairs stay elastic).
+    let j = 0u64
+    while j < w.bodies.len() {
+        let b = w.bodies[j]
+        let to_c = v3_scale(b.pos, -1.0f32)
+        let dir = v3_norm(to_c)
+        let d = if v3_len(dir) > 0.0f32 { dir } else { v3(1.0f32, 0.0f32, 0.0f32) }
+        let (spd, r7) = rpt_range(rng_new(seed ^ (j * 0x9E3779B9u64 + 0x51u64)), 2.0f32, 4.0f32)
+        w.bodies[j].lin_vel = v3_scale(d, spd)
+        j = j + 1u64
+    }
+    return w
+}
+
+fn rpt_momentum(w: RigidWorld) -> Vec3 {
+    let p = v3(0.0f32, 0.0f32, 0.0f32)
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        p = v3_add(p, v3_scale(b.lin_vel, b.mass))
+        i = i + 1u64
+    }
+    return p
+}
+
+fn rpt_conservation_run(seed: u64, elastic: bool) -> bool {
+    let w = rpt_collision_system(seed, elastic)
+    let p0 = rpt_momentum(w)
+    let ke0 = rigid_kinetic_energy(w)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, 0.0f32, 0.0f32)
+    let saw_contact = false
+    let k = 0u64
+    while k < 120u64 {
+        rigid_step(mut w, dt, g)
+        if w.last_contacts > 0u64 { saw_contact = true }
+        // Momentum: element-wise conservation (internal impulses are
+        // equal-and-opposite by construction).
+        let p = rpt_momentum(w)
+        assert std.f32.abs(p.x - p0.x) <= RPT_TOL_MOMENTUM
+        assert std.f32.abs(p.y - p0.y) <= RPT_TOL_MOMENTUM
+        assert std.f32.abs(p.z - p0.z) <= RPT_TOL_MOMENTUM
+        // Energy: elastic pairs conserve KE; inelastic pairs dissipate
+        // monotonically (up to f32 rounding slack).
+        let ke = rigid_kinetic_energy(w)
+        if elastic {
+            assert std.f32.abs(ke - ke0) <= RPT_TOL_ENERGY
+        } else {
+            assert ke <= ke0 + RPT_TOL_ENERGY
+        }
+        k = k + 1u64
+    }
+    // Non-vacuity: collisions actually happened in this scenario.
+    assert saw_contact
+    return true
+}
+
+test "rigid prop: closed-system momentum conserved and elastic KE bounded over seeded collisions" {
+    assert rpt_conservation_run(5005u64, true)
+    assert rpt_conservation_run(6006u64, true)
+    assert rpt_conservation_run(7007u64, true)
+}
+
+test "rigid prop: inelastic collisions dissipate KE monotonically over seeded scenarios" {
+    assert rpt_conservation_run(8008u64, false)
+    assert rpt_conservation_run(9009u64, false)
+    assert rpt_conservation_run(1010u64, false)
+}
+
+// ------------------------------------------------------------- containment ---
+
+/// Seeded drop scenario: ground + optional static box, 1-3 spheres with random
+/// heights/sizes/restitution/friction. Transient cap during impacts,
+/// equilibrium reserve once settled; non-vacuity via last_contacts.
+fn rpt_containment_run(seed: u64) -> bool {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let (has_box, r2) = rpt_unit(r)
+    if has_box > 0.5f32 {
+        assert rigid_add_static(mut w, AABB3 { min: v3(-8.0f32, -2.0f32, -8.0f32), max: v3(8.0f32, 0.5f32, 8.0f32) })
+    }
+    let count = 1u64 + rng_below(r2, 3u64).0
+    let i = 0u64
+    while i < count {
+        let (px, r3) = rpt_range(r2, -4.0f32, 4.0f32)
+        let (py, r4) = rpt_range(r3, 2.0f32, 8.0f32)
+        let (pz, r5) = rpt_range(r4, -4.0f32, 4.0f32)
+        let (rad, r6) = rpt_range(r5, 0.3f32, 0.6f32)
+        let (m, r7) = rpt_range(r6, 0.5f32, 3.0f32)
+        let (e, r8) = rpt_range(r7, 0.0f32, 0.8f32)
+        let (mu, r9) = rpt_range(r8, 0.0f32, 1.0f32)
+        assert rigid_add_sphere(mut w, i, v3(px, py, pz), rad, m, e, mu, 1.0f32)
+        r2 = r9
+        i = i + 1u64
+    }
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let saw_contact = false
+    let k = 0u64
+    while k < 360u64 {
+        rigid_step(mut w, dt, g)
+        let pen = rpt_max_penetration(w)
+        if k < 120u64 {
+            // Transient phase: impacts may penetrate deeply for a step or two
+            // before the projection converges - cap at the no-explosion bound.
+            assert pen <= RPT_PEN_TRANSIENT
+            if w.last_contacts > 0u64 { saw_contact = true }
+        } else {
+            // Settled phase: equilibrium reserve above slop.
+            assert pen <= RIGID_SLOP + RPT_PEN_RESERVE
+        }
+        k = k + 1u64
+    }
+    assert saw_contact
+    return true
+}
+
+test "rigid prop: containment holds over seeded drop scenarios (transient + equilibrium)" {
+    assert rpt_containment_run(1111u64)
+    assert rpt_containment_run(2222u64)
+    assert rpt_containment_run(3333u64)
+    assert rpt_containment_run(4444u64)
+}
+
+// -------------------------------------------------------------- determinism ---
+
+/// Mixed seeded world (ground + static + 3 bodies with random states) for the
+/// determinism suite: exercises integration AND the collision path.
+fn rpt_det_world(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.4f32
+    w.static_friction = 0.6f32
+    assert rigid_add_static(mut w, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    let i = 0u64
+    while i < 3u64 {
+        let (px, r2) = rpt_range(r, -3.0f32, 3.0f32)
+        let (py, r3) = rpt_range(r2, 2.0f32, 6.0f32)
+        let (pz, r4) = rpt_range(r3, -3.0f32, 3.0f32)
+        let (rad, r5) = rpt_range(r4, 0.3f32, 0.6f32)
+        let (m, r6) = rpt_range(r5, 0.5f32, 3.0f32)
+        let (e, r7) = rpt_range(r6, 0.0f32, 0.9f32)
+        let (mu, r8) = rpt_range(r7, 0.0f32, 1.0f32)
+        let (gs, r9) = rpt_range(r8, 0.5f32, 1.5f32)
+        assert rigid_add_sphere(mut w, i, v3(px, py, pz), rad, m, e, mu, gs)
+        let (vx, r10) = rpt_range(r9, -2.0f32, 2.0f32)
+        let (vy, r11) = rpt_range(r10, -1.0f32, 1.0f32)
+        let (vz, r12) = rpt_range(r11, -2.0f32, 2.0f32)
+        let (wx, r13) = rpt_range(r12, -3.0f32, 3.0f32)
+        let (wy, r14) = rpt_range(r13, -3.0f32, 3.0f32)
+        let (wz, r15) = rpt_range(r14, -3.0f32, 3.0f32)
+        w.bodies[i].lin_vel = v3(vx, vy, vz)
+        w.bodies[i].ang_vel = v3(wx, wy, wz)
+        r = r15
+        i = i + 1u64
+    }
+    return w
+}
+
+test "rigid prop: determinism - double runs and independent constructions are bit-identical every step" {
+    let seeds = 0u64
+    while seeds < 3u64 {
+        let seed = 12345u64 + seeds * 777u64
+        let wa = rpt_det_world(seed)
+        let wb = rpt_det_world(seed)
+        let dt = 1.0f32 / 60.0f32
+        let g = v3(0.0f32, -9.8f32, 0.0f32)
+        let t = 0u64
+        while t < 120u64 {
+            rigid_step(mut wa, dt, g)
+            rigid_step(mut wb, dt, g)
+            // Element-wise full-state equality after EVERY step.
+            assert rigid_states_equal(wa, wb)
+            t = t + 1u64
+        }
+        // Snapshot round-trip mid-flight replays identically.
+        let snap = rigid_snapshot(wa)
+        let wc = rigid_world_new()
+        rigid_restore(mut wc, snap)
+        let t2 = 0u64
+        while t2 < 30u64 {
+            rigid_step(mut wa, dt, g)
+            rigid_step(mut wc, dt, g)
+            assert rigid_states_equal(wa, wc)
+            t2 = t2 + 1u64
+        }
+        seeds = seeds + 1u64
+    }
+}
+
+// ------------------------------------------------------------------ sleeping ---
+
+test "rigid prop: settling scenarios engage sleep, freeze, and wake on impulse" {
+    let seeds = 0u64
+    while seeds < 3u64 {
+        let seed = 31337u64 + seeds * 991u64
+        let r = rng_new(seed)
+        let w = rigid_world_new()
+        rigid_set_ground(mut w, 0.0f32)
+        w.static_restitution = 0.0f32
+        w.static_friction = 0.5f32
+        let (px, r2) = rpt_range(r, -1.0f32, 1.0f32)
+        let (py, r3) = rpt_range(r2, 1.5f32, 4.0f32)
+        let (rad, r4) = rpt_range(r3, 0.3f32, 0.6f32)
+        let (m, r5) = rpt_range(r4, 0.5f32, 3.0f32)
+        let (mu, _) = rpt_range(r5, 0.2f32, 1.0f32)
+        assert rigid_add_sphere(mut w, 0u64, v3(px, py, 0.0f32), rad, m, 0.0f32, mu, 1.0f32)
+        let dt = 1.0f32 / 60.0f32
+        let g = v3(0.0f32, -20.0f32, 0.0f32)
+        // Sleep engages within 300 ticks (non-vacuity of the sleep path).
+        let slept = false
+        let t = 0u64
+        while t < 300u64 && !slept {
+            rigid_step(mut w, dt, g)
+            if w.bodies[0].sleeping { slept = true }
+            t = t + 1u64
+        }
+        assert slept
+        // Frozen: 30 more ticks leave the body lane untouched.
+        let p0 = w.bodies[0].pos
+        let t2 = 0u64
+        while t2 < 30u64 {
+            rigid_step(mut w, dt, g)
+            t2 = t2 + 1u64
+        }
+        assert w.bodies[0].pos.x == p0.x && w.bodies[0].pos.y == p0.y && w.bodies[0].pos.z == p0.z
+        // Wake-on-impulse reactivates the sleeper.
+        assert rigid_apply_impulse(mut w, 0u64, v3(0.0f32, 2.0f32 * w.bodies[0].mass, 0.0f32))
+        assert !w.bodies[0].sleeping
+        seeds = seeds + 1u64
+    }
+}

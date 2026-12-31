@@ -1,0 +1,2116 @@
+namespace niubee.runtime
+
+// glTF 2.0 import pipeline (Arc A - asset-import gap): a PURE function set
+// converting glTF 2.0 assets (.glb binary, or .gltf JSON with EMBEDDED
+// base64 data-URI buffers) into the engine's mesh/node representation. No
+// filesystem, no host services, no clock, no RNG - wasip1-friendly like the
+// rest of the core; determinism extends to imported geometry.
+//
+// ---------------------------------------------------------------------------
+// FORMAT COVERAGE (v1)
+// ---------------------------------------------------------------------------
+// IN:  .glb (12-byte header 'glTF' version 2 + JSON chunk + optional BIN
+//      chunk) as PRIMARY; .gltf JSON with embedded data-URI buffers as
+//      SECONDARY. Format is SNIFFED by the leading 'glTF' magic; the forced
+//      entry (gltf_import_forced) pins one format and refuses the other with
+//      GLTF_E_MAGIC. External buffer files are OUT: the caller reads Fs and
+//      passes bytes (or inlines a data URI first) - a .gltf with a non-data
+//      buffer uri fails closed with GLTF_E_EXT_URI.
+// PARSED: scenes (default scene selection), nodes (hierarchy + TRS/matrix),
+//      meshes -> primitives -> attributes POSITION/NORMAL/TEXCOORD_0,
+//      indices (u8/u16/u32 + implicit sequential when absent), accessors
+//      (componentTypes 5120..5126, types SCALAR/VEC2/VEC3/VEC4, normalized
+//      flag, byteStride bufferViews), materials (pbrMetallicRoughness
+//      baseColorFactor/metallicFactor/roughnessFactor + emissiveFactor ->
+//      GltfMat; gltf_mat_to_def maps onto MaterialDef with pbr_enabled).
+// IGNORED-WITH-REPORT: extra vertex attributes (TANGENT, COLOR_0, ...),
+//      extensionsUsed declarations, animations, textures/images/samplers
+//      (baseColorTexture factors-only fallback).
+// FAIL-CLOSED (refusals): draco/object-level extensions, extensionsRequired,
+//      node.skin/weights, sparse accessors, non-triangle primitive modes,
+//      oversized-index overflow classes, every structural error below.
+//
+// ---------------------------------------------------------------------------
+// DEFERRALS (v1, documented - follow-up candidates)
+// ---------------------------------------------------------------------------
+// - Textures/images/samplers: factors-only material mapping; texture data is
+//   reported (GLTF_R_TEXTURE_SKIPPED) and dropped. No UV remap beyond
+//   passthrough.
+// - Extensions: KHR_materials_* (unlit/emissive_strength/etc), KHR_draco_
+//   mesh_compression, animation/skin extensions. extensionsRequired or any
+//   object-level "extensions" usage refuses (GLTF_E_EXTENSION); decorative
+//   extensionsUsed declarations are reported (GLTF_R_EXT_DECLARED).
+// - Skins/animations: node.skin or node.weights refuse (GLTF_E_SKIN);
+//   top-level animations are reported (GLTF_R_ANIMATION_SKIPPED).
+// - Sparse accessors refuse (GLTF_E_SPARSE).
+// - Primitive modes other than TRIANGLES (0) refuse (GLTF_E_MODE). NOTE the
+//   spec default: an ABSENT mode means POINTS (4), which therefore also
+//   refuses - exporters must state mode explicitly (all generator assets do).
+// - Point/line/wireframe rendering: out of scope (mesh lane is triangles).
+// - Node scale in the SceneDoc export: SceneDoc/SiNode carries translation +
+//   quaternion only, so gltf_to_scene_doc DROPS scale (documented lossy
+//   stretch; the flat render-ready form is lossless).
+// - Accessor/bufferView alignment: not enforced (span checks only); out-of-
+//   spec-but-span-valid files import rather than refuse.
+// - i32/u32 normalized decode divides by the f32-rounded max (2^31/2^32);
+//   the exact-max deviation is far below demo precision (no oracle coverage).
+//
+// ---------------------------------------------------------------------------
+// CAPACITY STRATEGY (the 256-vert / 256-idx Mesh cap) - option (c): SPLIT
+// ---------------------------------------------------------------------------
+// Large primitives are split into sub-mesh chunks with boundary vertex
+// duplication: triangles accumulate greedily into the current chunk; when the
+// next triangle would exceed 256 unique chunk-local vertices or 256 indices,
+// the chunk flushes and a fresh one starts. Boundary vertices are duplicated
+// per chunk (attributes copied verbatim, so seams shade identically), and
+// indices are remapped to chunk-local 0-based values. Splitting is ALWAYS
+// feasible for triangle soups (a single triangle needs <= 3 verts <= 256), so
+// no primitive is ever refused for size; the defensive GLTF_E_CHUNKFULL code
+// exists only as a loud invariant trap. One glTF primitive may yield many
+// GltfMeshRec records (per node x primitive x chunk).
+//
+// ---------------------------------------------------------------------------
+// COORDINATE CONVENTIONS - glTF 2.0 == ENGINE (verified, no conversion)
+// ---------------------------------------------------------------------------
+// glTF 2.0: right-handed, +Y up, CCW front faces (seen from outside),
+// column-major node.matrix, NDC z in [-1, 1]. The engine (math3d.blood
+// header: "Right-handed coordinates, +Y up"; mesh3d.blood header: "Winding
+// is counter-clockwise seen from outside each face"; mat4_perspective:
+// WebGPU-range NDC) uses the SAME conventions. Therefore the importer applies
+// NO axis flip, NO winding swap, NO Z-flip: positions/normals/uvs are
+// byte-faithful copies and node matrices load column-major directly. The
+// quaternion convention matches algebraically (generator self-check) and
+// numerically (rot90 axis-landing test: Ry(+90deg) maps +X -> -Z). UV
+// orientation also matches: both are top-left origin with v increasing
+// downward, so TEXCOORD_0 passes through unflipped for atlas sampling.
+//
+// ---------------------------------------------------------------------------
+// OUTPUT SHAPE
+// ---------------------------------------------------------------------------
+// GltfImport carries THREE coordinated views of one import:
+//   nodes:  per reachable glTF node - name, parent (output index, -1 root),
+//           mesh binding, LOCAL and WORLD Mat4 (column-major engine layout).
+//           Output order = breadth-first visit order from the scene roots, so
+//           parents always precede children (SceneDoc-export friendly).
+//           Unreachable nodes are excluded (documented).
+//   meshes: GltfMeshRec records in the SAME BFS visit order x primitive order
+//           x chunk order; each holds a LOCAL-space Mesh (pre-world-transform)
+//           plus its material index (-1 none) and source node index.
+//   mats:   the full glTF material table (factor mapping only).
+// Render-ready extraction: gltf_world_meshes applies each record's node world
+// matrix (mesh_transform: affine positions, linear-part normals renormalized)
+// for direct drawing with vp = proj*view (no model matrix).
+// Hierarchical stretch: gltf_to_scene_doc converts to SceneDoc (parents-first
+// by construction; names deduplicated; scale dropped - see deferrals).
+//
+// ---------------------------------------------------------------------------
+// FAILURE MODEL
+// ---------------------------------------------------------------------------
+// Every refusal is fail-closed: gltf_import* returns GltfImport { ok: false,
+// err: <GLTF_E_* code> } with ALL payload vectors EMPTY (zero partial-state
+// leakage - results are built locally and discarded wholesale on failure).
+// gltf_import_option gives the Option-shaped convenience view. Error codes:
+//   1  GLTF_E_TRUNCATED   file/header/chunk truncated
+//   2  GLTF_E_MAGIC       forced-format mismatch ('glTF' magic)
+//   3  GLTF_E_VERSION     GLB version != 2
+//   4  GLTF_E_CHUNK       chunk structure: wrong type/order, len % 4, extras
+//   5  GLTF_E_JSON        malformed JSON document
+//   6  GLTF_E_FIELD       missing/invalid required field (incl. factor range)
+//   7  GLTF_E_BUFFER      bufferView span overflows its buffer / bad buffer ref
+//   8  GLTF_E_ACCESSOR    accessor span overflows its bufferView / bad bv ref
+//   9  GLTF_E_COMPONENT   unsupported componentType for the role
+//  10  GLTF_E_ATYPE       unsupported accessor type / dimension mismatch
+//  11  GLTF_E_SPARSE      sparse accessor present (OUT v1)
+//  12  GLTF_E_MODE        non-triangle (or absent=POINTS) primitive mode
+//  13  GLTF_E_NO_POSITION POSITION attribute missing
+//  14  GLTF_E_EMPTY_PRIM  zero-count accessor in a primitive
+//  15  GLTF_E_INDEX       node/mesh/material/scene/child index out of range
+//  16  GLTF_E_TRS         non-finite TRS/matrix component
+//  17  GLTF_E_EXTENSION   required or object-level extension usage
+//  18  GLTF_E_SKIN        node.skin / node.weights present (OUT v1)
+//  19  GLTF_E_EXT_URI     .gltf external buffer uri (caller must inline)
+//  20  GLTF_E_DATA_URI    malformed data URI / base64 payload
+//  22  GLTF_E_CYCLE       node cycle / double parent / duplicate root
+//  23  GLTF_E_STRIDE      invalid byteStride (too small / misaligned / on indices)
+//  25  GLTF_E_QUAT        zero-length rotation quaternion
+//  26  GLTF_E_INDICES     index count not a multiple of 3 / index value OOR
+//  27  GLTF_E_CHUNKFULL   defensive: chunk exceeded Mesh capacity (unreachable)
+
+pub const GLTF_OK: u64 = 0u64
+pub const GLTF_E_TRUNCATED: u64 = 1u64
+pub const GLTF_E_MAGIC: u64 = 2u64
+pub const GLTF_E_VERSION: u64 = 3u64
+pub const GLTF_E_CHUNK: u64 = 4u64
+pub const GLTF_E_JSON: u64 = 5u64
+pub const GLTF_E_FIELD: u64 = 6u64
+pub const GLTF_E_BUFFER: u64 = 7u64
+pub const GLTF_E_ACCESSOR: u64 = 8u64
+pub const GLTF_E_COMPONENT: u64 = 9u64
+pub const GLTF_E_ATYPE: u64 = 10u64
+pub const GLTF_E_SPARSE: u64 = 11u64
+pub const GLTF_E_MODE: u64 = 12u64
+pub const GLTF_E_NO_POSITION: u64 = 13u64
+pub const GLTF_E_EMPTY_PRIM: u64 = 14u64
+pub const GLTF_E_INDEX: u64 = 15u64
+pub const GLTF_E_TRS: u64 = 16u64
+pub const GLTF_E_EXTENSION: u64 = 17u64
+pub const GLTF_E_SKIN: u64 = 18u64
+pub const GLTF_E_EXT_URI: u64 = 19u64
+pub const GLTF_E_DATA_URI: u64 = 20u64
+pub const GLTF_E_CYCLE: u64 = 22u64
+pub const GLTF_E_STRIDE: u64 = 23u64
+pub const GLTF_E_QUAT: u64 = 25u64
+pub const GLTF_E_INDICES: u64 = 26u64
+pub const GLTF_E_CHUNKFULL: u64 = 27u64
+
+/// Report kinds (skip-with-report entries; NOT refusals).
+pub const GLTF_R_ATTR_IGNORED: u64 = 0u64
+pub const GLTF_R_EXT_DECLARED: u64 = 1u64
+pub const GLTF_R_TEXTURE_SKIPPED: u64 = 2u64
+pub const GLTF_R_ANIMATION_SKIPPED: u64 = 3u64
+pub const GLTF_R_EMPTY_MESH: u64 = 4u64
+pub const GLTF_R_NO_NORMAL: u64 = 5u64
+
+/// Format selector for gltf_import_forced.
+pub const GLTF_FMT_AUTO: i64 = 0i64
+pub const GLTF_FMT_GLB: i64 = 1i64
+pub const GLTF_FMT_GLTF: i64 = 2i64
+
+const GT_CHUNK_JSON_TYPE: u64 = 0x4E4F534Au64
+const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
+
+// ---------------------------------------------------------------------------
+// Output records.
+// ---------------------------------------------------------------------------
+
+/// Skip-with-report diagnostic (kind + context index). See GLTF_R_* codes.
+@derive(Copy) pub struct GltfReport {
+    pub kind: u64
+    pub index: u64
+}
+
+/// One glTF material mapped onto engine knobs. Factors are LINEAR (glTF
+/// baseColorFactor/emissiveFactor semantics); gltf_mat_to_def feeds these
+/// straight into MaterialDef (albedo/emission) with pbr_enabled so the GGX
+/// kernel consumes metallic/roughness.
+@derive(Copy) pub struct GltfMat {
+    pub albedo_r: f32
+    pub albedo_g: f32
+    pub albedo_b: f32
+    pub albedo_a: f32
+    pub metallic: f32
+    pub roughness: f32
+    pub emission_r: f32
+    pub emission_g: f32
+    pub emission_b: f32
+}
+
+/// One reachable glTF node. parent is an index into THIS import's nodes list
+/// (-1 = root); mesh is an index into GltfImport.meshes (-1 = none). Both
+/// are OUTPUT-space indices (self-consistent: nodes[nodes[i].parent] always
+/// resolves within the same import). local/world are column-major engine
+/// Mat4s; world = parent.world * local (roots: local).
+pub struct GltfNodeRec {
+    pub name: str
+    pub parent: i64
+    pub mesh: i64
+    pub local: Mat4
+    pub world: Mat4
+}
+
+/// One renderable chunk: a LOCAL-space Mesh (pre-world-transform), its
+/// material index (-1 none) and the OWNING NODE's index in GltfImport.nodes
+/// (output space). One glTF primitive may yield several records (capacity
+/// splitting); see the module note.
+pub struct GltfMeshRec {
+    pub mesh: Mesh
+    pub material: i64
+    pub node: i64
+}
+
+/// The import result. ok=false carries err (GLTF_E_*) with EMPTY payload
+/// vectors (fail-closed, zero partial-state leakage).
+pub struct GltfImport {
+    pub ok: bool
+    pub err: u64
+    pub nodes: Vec<GltfNodeRec>
+    pub meshes: Vec<GltfMeshRec>
+    pub mats: Vec<GltfMat>
+    pub reports: Vec<GltfReport>
+}
+
+// ---------------------------------------------------------------------------
+// Internal raw-parse records (owned; the JSON DOM never escapes the parse).
+// ---------------------------------------------------------------------------
+
+struct GtBuf {
+    pub len: u64
+    pub data: Vec<u8>
+}
+
+@derive(Copy)
+struct GtBv {
+    pub buf: i64
+    pub off: u64
+    pub len: u64
+    pub stride: u64
+}
+
+@derive(Copy)
+struct GtAcc {
+    pub bv: i64
+    pub off: u64
+    pub ct: u64
+    pub count: u64
+    pub ncomp: u64
+    pub norm: bool
+}
+
+@derive(Copy)
+struct GtPrim {
+    /// -1 = absent (spec default POINTS -> refuses).
+    pub mode: i64
+    /// Accessor indices (-1 = attribute absent).
+    pub apos: i64
+    pub anrm: i64
+    pub auv: i64
+    /// Number of unrecognized attribute keys (reported per primitive).
+    pub ignored: u64
+    /// Index accessor (-1 = implicit sequential).
+    pub idx: i64
+    /// Material index (-1 = none).
+    pub mat: i64
+}
+
+struct GtMeshRaw {
+    pub prims: Vec<GtPrim>
+}
+
+struct GtNodeRaw {
+    pub name: str
+    pub mesh: i64
+    pub children: Vec<u64>
+    pub local: Mat4
+}
+
+struct GtParsed {
+    pub bufs: Vec<GtBuf>
+    pub bvs: Vec<GtBv>
+    pub accs: Vec<GtAcc>
+    pub meshes: Vec<GtMeshRaw>
+    pub nodes: Vec<GtNodeRaw>
+    pub mats: Vec<GltfMat>
+    pub roots: Vec<u64>
+    pub reports: Vec<GltfReport>
+}
+
+// ---------------------------------------------------------------------------
+// Bounds-checked little-endian binary readers.
+// ---------------------------------------------------------------------------
+
+fn gt_u16le(b: [u8], at: u64) -> Option<u64> {
+    if at + 2u64 > b.len() { return .None }
+    return .Some(b[at].to_u64() + b[at + 1u64].to_u64() * 256u64)
+}
+
+fn gt_i16le(b: [u8], at: u64) -> Option<i64> {
+    let u = gt_u16le(b, at)
+    if u.is_none() { return .None }
+    if u is .Some(v) {
+        if v >= 32768u64 { return .Some(v.to_i64() - 65536i64) }
+        return .Some(v.to_i64())
+    }
+    return .None
+}
+
+fn gt_u32le(b: [u8], at: u64) -> Option<u64> {
+    if at + 4u64 > b.len() { return .None }
+    let lo = gt_u16le(b, at)
+    let hi = gt_u16le(b, at + 2u64)
+    if lo.is_none() || hi.is_none() { return .None }
+    if lo is .Some(l) && hi is .Some(h) {
+        return .Some(l + h * 65536u64)
+    }
+    return .None
+}
+
+fn gt_i32le(b: [u8], at: u64) -> Option<i64> {
+    let u = gt_u32le(b, at)
+    if u.is_none() { return .None }
+    if u is .Some(v) {
+        if v >= 2147483648u64 { return .Some(v.to_i64() - 4294967296i64) }
+        return .Some(v.to_i64())
+    }
+    return .None
+}
+
+fn gt_f32le(b: [u8], at: u64) -> Option<f32> {
+    if at + 4u64 > b.len() { return .None }
+    let bits = gt_u32le(b, at)
+    if bits.is_none() { return .None }
+    if bits is .Some(v) {
+        return .Some(std.f32.from_bits(v.to_u32()))
+    }
+    return .None
+}
+
+/// Component size in bytes for a componentType (0 = unknown).
+fn gt_comp_size(ct: u64) -> u64 {
+    if ct == 5120u64 || ct == 5121u64 { return 1u64 }
+    if ct == 5122u64 || ct == 5123u64 { return 2u64 }
+    if ct == 5124u64 || ct == 5125u64 || ct == 5126u64 { return 4u64 }
+    return 0u64
+}
+
+/// Decode one component at `at` to f32 (normalized integers divide by their
+/// type max; see the module deferral note for i32/u32 rounding).
+fn gt_decode(ct: u64, norm: bool, b: [u8], at: u64) -> Option<f32> {
+    if ct == 5126u64 { return gt_f32le(b, at) }
+    if ct == 5120u64 {
+        if at >= b.len() { return .None }
+        let ub = b[at].to_u64()
+        let iv = if ub >= 128u64 { ub.to_i64() - 256i64 } else { ub.to_i64() }
+        let fv = iv.to_f64()
+        if !norm { return .Some(fv.to_f32()) }
+        return .Some((fv / 127.0f64).to_f32())
+    }
+    if ct == 5121u64 {
+        if at >= b.len() { return .None }
+        let fv = b[at].to_f64()
+        if !norm { return .Some(fv.to_f32()) }
+        return .Some((fv / 255.0f64).to_f32())
+    }
+    if ct == 5122u64 {
+        let v = gt_i16le(b, at)
+        if v.is_none() { return .None }
+        if v is .Some(x) {
+            let fv = x.to_f64()
+            if !norm { return .Some(fv.to_f32()) }
+            return .Some((fv / 32767.0f64).to_f32())
+        }
+        return .None
+    }
+    if ct == 5123u64 {
+        let v = gt_u16le(b, at)
+        if v.is_none() { return .None }
+        if v is .Some(x) {
+            let fv = x.to_f64()
+            if !norm { return .Some(fv.to_f32()) }
+            return .Some((fv / 65535.0f64).to_f32())
+        }
+        return .None
+    }
+    if ct == 5124u64 {
+        let v = gt_i32le(b, at)
+        if v.is_none() { return .None }
+        if v is .Some(x) {
+            let fv = x.to_f64()
+            if !norm { return .Some(fv.to_f32()) }
+            return .Some((fv / 2147483647.0f64).to_f32())
+        }
+        return .None
+    }
+    if ct == 5125u64 {
+        let v = gt_u32le(b, at)
+        if v.is_none() { return .None }
+        if v is .Some(x) {
+            let fv = x.to_f64()
+            if !norm { return .Some(fv.to_f32()) }
+            return .Some((fv / 4294967295.0f64).to_f32())
+        }
+        return .None
+    }
+    return .None
+}
+
+// ---------------------------------------------------------------------------
+// Container parse: GLB chunks or .gltf JSON passthrough.
+// ---------------------------------------------------------------------------
+
+/// Returns (json_bytes, bin_bytes, have_bin). Sets *err on refusal.
+fn gt_container(bytes: [u8], force: i64, mut err: u64) -> Option<(Vec<u8>, Vec<u8>, bool)> {
+    let is_glb = bytes.len() >= 4u64 && bytes[0] == 0x67u8 && bytes[1] == 0x6Cu8 && bytes[2] == 0x54u8 && bytes[3] == 0x46u8
+    if force == GLTF_FMT_GLB && !is_glb {
+        err = GLTF_E_MAGIC
+        return .None
+    }
+    if force == GLTF_FMT_GLTF && is_glb {
+        err = GLTF_E_MAGIC
+        return .None
+    }
+    if !is_glb {
+        // .gltf path: the whole input is JSON text; buffers resolve from
+        // embedded data URIs during the DOM phase.
+        let jv = Vec.new<u8>()
+        let i = 0u64
+        while i < bytes.len() {
+            jv.push(bytes[i])
+            i = i + 1u64
+        }
+        return .Some((jv, Vec.new<u8>(), false))
+    }
+    if bytes.len() < 12u64 {
+        err = GLTF_E_TRUNCATED
+        return .None
+    }
+    let ver = gt_u32le(bytes, 4u64)
+    if ver.is_none() {
+        err = GLTF_E_TRUNCATED
+        return .None
+    }
+    if ver is .Some(v) && v != 2u64 {
+        err = GLTF_E_VERSION
+        return .None
+    }
+    let total = gt_u32le(bytes, 8u64)
+    if total.is_none() {
+        err = GLTF_E_TRUNCATED
+        return .None
+    }
+    if total is .Some(t) && (t < 12u64 || t > bytes.len()) {
+        err = GLTF_E_TRUNCATED
+        return .None
+    }
+    if total is .Some(t) && t < bytes.len() {
+        // Trailing data past the declared asset length: fail-closed v1
+        // (appended-chunk corruption class).
+        err = GLTF_E_CHUNK
+        return .None
+    }
+    let limit = if total is .Some(t) { t } else { bytes.len() }
+    let json_v = Vec.new<u8>()
+    let bin_v = Vec.new<u8>()
+    let have_bin = false
+    let at = 12u64
+    let nchunks = 0u64
+    while at < limit {
+        if at + 8u64 > limit {
+            err = GLTF_E_TRUNCATED
+            return .None
+        }
+        let clen = gt_u32le(bytes, at)
+        let ctype = gt_u32le(bytes, at + 4u64)
+        if clen.is_none() || ctype.is_none() {
+            err = GLTF_E_TRUNCATED
+            return .None
+        }
+        if clen is .Some(cl) && ctype is .Some(cty) {
+            if cl % 4u64 != 0u64 {
+                err = GLTF_E_CHUNK
+                return .None
+            }
+            if at + 8u64 + cl > limit {
+                err = GLTF_E_TRUNCATED
+                return .None
+            }
+            nchunks = nchunks + 1u64
+            if nchunks == 1u64 {
+                if cty != GT_CHUNK_JSON_TYPE {
+                    err = GLTF_E_CHUNK
+                    return .None
+                }
+                let i = 0u64
+                while i < cl {
+                    json_v.push(bytes[at + 8u64 + i])
+                    i = i + 1u64
+                }
+            } else if nchunks == 2u64 {
+                if cty != GT_CHUNK_BIN_TYPE {
+                    err = GLTF_E_CHUNK
+                    return .None
+                }
+                have_bin = true
+                let i = 0u64
+                while i < cl {
+                    bin_v.push(bytes[at + 8u64 + i])
+                    i = i + 1u64
+                }
+            } else {
+                // Unknown extra chunk: fail-closed v1 (spec would skip).
+                err = GLTF_E_CHUNK
+                return .None
+            }
+            at = at + 8u64 + cl
+        } else {
+            err = GLTF_E_TRUNCATED
+            return .None
+        }
+    }
+    if nchunks < 1u64 {
+        err = GLTF_E_CHUNK
+        return .None
+    }
+    return .Some((json_v, bin_v, have_bin))
+}
+
+// ---------------------------------------------------------------------------
+// DOM-phase field adapters (optional fields with defaults; strict on present
+// but wrong-typed values).
+// ---------------------------------------------------------------------------
+
+fn gt_fail(err: u64) -> bool {
+    return err != GLTF_OK
+}
+
+fn gt_obj_ext_refuse(n: std.json.DocNode, mut err: u64) -> bool {
+    if n.get("extensions").is_some() || n.get("extensionsRequired").is_some() {
+        err = GLTF_E_EXTENSION
+        return true
+    }
+    return false
+}
+
+/// Optional u64 field; def when absent, E_FIELD when present-but-invalid.
+fn gt_u64f(n: std.json.DocNode, key: str, def: u64, mut err: u64) -> u64 {
+    let f = n.get(key)
+    if f.is_none() { return def }
+    if f is .Some(fn_) {
+        let v = fn_.as_u64()
+        if v.is_none() {
+            err = GLTF_E_FIELD
+            return def
+        }
+        if v is .Some(x) { return x }
+    }
+    return def
+}
+
+fn gt_i64f(n: std.json.DocNode, key: str, def: i64, mut err: u64) -> i64 {
+    let f = n.get(key)
+    if f.is_none() { return def }
+    if f is .Some(fn_) {
+        let v = fn_.as_i64()
+        if v.is_none() {
+            err = GLTF_E_FIELD
+            return def
+        }
+        if v is .Some(x) { return x }
+    }
+    return def
+}
+
+fn gt_f64f(n: std.json.DocNode, key: str, def: f64, mut err: u64) -> f64 {
+    let f = n.get(key)
+    if f.is_none() { return def }
+    if f is .Some(fn_) {
+        let v = fn_.as_f64()
+        if v.is_none() {
+            err = GLTF_E_FIELD
+            return def
+        }
+        if v is .Some(x) { return x }
+    }
+    return def
+}
+
+fn gt_boolf(n: std.json.DocNode, key: str, def: bool, mut err: u64) -> bool {
+    let f = n.get(key)
+    if f.is_none() { return def }
+    if f is .Some(fn_) {
+        let v = fn_.as_bool()
+        if v.is_none() {
+            err = GLTF_E_FIELD
+            return def
+        }
+        if v is .Some(x) { return x }
+    }
+    return def
+}
+
+fn gt_strf(n: std.json.DocNode, key: str, move def: str, mut err: u64) -> str {
+    let f = n.get(key)
+    if f.is_none() { return def }
+    if f is .Some(fn_) {
+        let v = fn_.as_str()
+        if v.is_none() {
+            err = GLTF_E_FIELD
+            return def
+        }
+        if v is .Some(x) { return x }
+    }
+    return def
+}
+
+/// Required array field; E_FIELD when missing or not an array.
+fn gt_arr(n: std.json.DocNode, key: str, mut err: u64) -> Option<std.json.DocNode> {
+    let f = n.get(key)
+    if f.is_none() {
+        err = GLTF_E_FIELD
+        return .None
+    }
+    if f is .Some(fn_) {
+        if !fn_.is_array() {
+            err = GLTF_E_FIELD
+            return .None
+        }
+        return .Some(fn_)
+    }
+    return .None
+}
+
+fn gt_finite(x: f64) -> bool {
+    return std.f32.is_finite(x.to_f32())
+}
+
+// ---------------------------------------------------------------------------
+// Buffer resolution (GLB BIN chunk + .gltf data URIs).
+// ---------------------------------------------------------------------------
+
+fn gt_data_uri(uri: str, mut err: u64) -> Option<Vec<u8>> {
+    if !uri.starts_with("data:") {
+        err = GLTF_E_DATA_URI
+        return .None
+    }
+    // Locate ";base64," (the only encoding v1 accepts).
+    let pos = try { uri.find(";base64,")? } catch { std.NotFound { .. } => 18446744073709551615u64 }
+    if pos == 18446744073709551615u64 {
+        err = GLTF_E_DATA_URI
+        return .None
+    }
+    let b64 = uri[pos + 8u64..uri.len()]
+    let decoded = try { std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), std.enc.Base64.Standard)? } catch { std.Malformed { .. } => Vec.new<u8>() }
+    // An empty decode of a non-empty payload section is malformed; an empty
+    // payload section (zero-length buffer) is legal.
+    if decoded.len() == 0u64 && uri.len() > pos + 8u64 {
+        err = GLTF_E_DATA_URI
+        return .None
+    }
+    return .Some(decoded)
+}
+
+fn gt_parse_buffers(root: std.json.DocNode, bin: [u8], have_bin: bool, mut err: u64) -> Vec<GtBuf> {
+    let out = Vec.new<GtBuf>()
+    let bn = root.get("buffers")
+    if bn.is_none() { return out }
+    if bn is .Some(bnode) {
+        if !bnode.is_array() {
+            err = GLTF_E_FIELD
+            return Vec.new<GtBuf>()
+        }
+        let i = 0u64
+        while i < bnode.len() {
+            if gt_fail(err) { return Vec.new<GtBuf>() }
+            let en = bnode.at(i)
+            if en.is_none() {
+                err = GLTF_E_FIELD
+                return Vec.new<GtBuf>()
+            }
+            if en is .Some(entry) {
+                if gt_obj_ext_refuse(entry, mut err) { return Vec.new<GtBuf>() }
+                let blen = gt_u64f(entry, "byteLength", 0u64, mut err)
+                if gt_fail(err) { return Vec.new<GtBuf>() }
+                let un = entry.get("uri")
+                if un.is_some() {
+                    if un is .Some(uv) {
+                        let us = uv.as_str()
+                        if us.is_none() {
+                            err = GLTF_E_FIELD
+                            return Vec.new<GtBuf>()
+                        }
+                        if us is .Some(ustr) {
+                            // Non-data uri = external buffer file (OUT v1: the
+                            // caller reads Fs and inlines a data URI first).
+                            if !ustr.starts_with("data:") {
+                                err = GLTF_E_EXT_URI
+                                return Vec.new<GtBuf>()
+                            }
+                            let decoded = gt_data_uri(ustr, mut err)
+                            if gt_fail(err) { return Vec.new<GtBuf>() }
+                            if decoded.is_none() { return Vec.new<GtBuf>() }
+                            if decoded is .Some(dv) {
+                                if dv.len() < blen {
+                                    err = GLTF_E_BUFFER
+                                    return Vec.new<GtBuf>()
+                                }
+                                out.push(GtBuf { len: blen, data: dv })
+                            }
+                        }
+                    }
+                } else {
+                    // No uri: only legal for buffer 0 backed by the BIN chunk.
+                    if i != 0u64 || !have_bin {
+                        err = GLTF_E_FIELD
+                        return Vec.new<GtBuf>()
+                    }
+                    if blen > bin.len() {
+                        err = GLTF_E_BUFFER
+                        return Vec.new<GtBuf>()
+                    }
+                    out.push(GtBuf { len: blen, data: bin.to_vec() })
+                }
+            }
+            i = i + 1u64
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------------
+// DOM phase: walk the glTF document into owned raw records.
+// ---------------------------------------------------------------------------
+
+fn gt_parse_doc(json: [u8], bin: [u8], have_bin: bool, mut err: u64) -> Option<GtParsed> {
+    let doc_o: Option<std.json.Doc> = try { let d = std.json.Doc.parse_bytes(json)?; .Some(d) } catch { std.json.Bad { .. } => .None }
+    if doc_o.is_none() {
+        err = GLTF_E_JSON
+        return .None
+    }
+    if doc_o is .Some(doc) {
+        return gt_dom_walk(doc, bin, have_bin, mut err)
+    }
+    err = GLTF_E_JSON
+    return .None
+}
+
+fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Option<GtParsed> {
+    let root = doc.root()
+    if !root.is_object() {
+        err = GLTF_E_FIELD
+        return .None
+    }
+    // asset is the one strictly-required top-level property.
+    if root.get("asset").is_none() {
+        err = GLTF_E_FIELD
+        return .None
+    }
+    let reports = Vec.new<GltfReport>()
+    // extensionsRequired: ANY entry refuses (required semantics we cannot honor).
+    let er = root.get("extensionsRequired")
+    if er.is_some() {
+        if er is .Some(ev) {
+            if ev.is_array() {
+                if ev.len() > 0u64 {
+                    err = GLTF_E_EXTENSION
+                    return .None
+                }
+            } else {
+                err = GLTF_E_FIELD
+                return .None
+            }
+        }
+    }
+    // extensionsUsed: decorative declarations -> report each entry.
+    let eu = root.get("extensionsUsed")
+    if eu.is_some() {
+        if eu is .Some(euv) {
+            if euv.is_array() {
+                let k = 0u64
+                while k < euv.len() {
+                    reports.push(GltfReport { kind: GLTF_R_EXT_DECLARED, index: k })
+                    k = k + 1u64
+                }
+            } else {
+                err = GLTF_E_FIELD
+                return .None
+            }
+        }
+    }
+    // ---- buffers ----
+    let bufs = gt_parse_buffers(root, bin, have_bin, mut err)
+    if gt_fail(err) { return .None }
+    // ---- bufferViews ----
+    let bvs = Vec.new<GtBv>()
+    let bvn = root.get("bufferViews")
+    if bvn.is_some() {
+        if bvn is .Some(barr) {
+            if !barr.is_array() {
+                err = GLTF_E_FIELD
+                return .None
+            }
+            let i = 0u64
+            while i < barr.len() {
+                if gt_fail(err) { return .None }
+                let en = barr.at(i)
+                if en.is_none() {
+                    err = GLTF_E_FIELD
+                    return .None
+                }
+                if en is .Some(entry) {
+                    if gt_obj_ext_refuse(entry, mut err) { return .None }
+                    let bref = gt_i64f(entry, "buffer", -1i64, mut err)
+                    if gt_fail(err) { return .None }
+                    if bref < 0i64 {
+                        err = GLTF_E_FIELD
+                        return .None
+                    }
+                    let off = gt_u64f(entry, "byteOffset", 0u64, mut err)
+                    let blen = gt_u64f(entry, "byteLength", 0u64, mut err)
+                    let stride = gt_u64f(entry, "byteStride", 0u64, mut err)
+                    if gt_fail(err) { return .None }
+                    // byteLength is required per spec.
+                    if entry.get("byteLength").is_none() {
+                        err = GLTF_E_FIELD
+                        return .None
+                    }
+                    bvs.push(GtBv { buf: bref, off: off, len: blen, stride: stride })
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    // ---- accessors ----
+    let accs = Vec.new<GtAcc>()
+    let acn = root.get("accessors")
+    if acn.is_some() {
+        if acn is .Some(aarr) {
+            if !aarr.is_array() {
+                err = GLTF_E_FIELD
+                return .None
+            }
+            let i = 0u64
+            while i < aarr.len() {
+                if gt_fail(err) { return .None }
+                let en = aarr.at(i)
+                if en.is_none() {
+                    err = GLTF_E_FIELD
+                    return .None
+                }
+                if en is .Some(entry) {
+                    if gt_obj_ext_refuse(entry, mut err) { return .None }
+                    // Sparse accessors: OUT v1 (fail-closed).
+                    if entry.get("sparse").is_some() {
+                        err = GLTF_E_SPARSE
+                        return .None
+                    }
+                    let bref = gt_i64f(entry, "bufferView", -1i64, mut err)
+                    if gt_fail(err) { return .None }
+                    if bref < 0i64 {
+                        err = GLTF_E_FIELD
+                        return .None
+                    }
+                    let off = gt_u64f(entry, "byteOffset", 0u64, mut err)
+                    let ct = gt_u64f(entry, "componentType", 0u64, mut err)
+                    let count = gt_u64f(entry, "count", 0u64, mut err)
+                    let norm = gt_boolf(entry, "normalized", false, mut err)
+                    if gt_fail(err) { return .None }
+                    if entry.get("componentType").is_none() || entry.get("count").is_none() {
+                        err = GLTF_E_FIELD
+                        return .None
+                    }
+                    let tstr = gt_strf(entry, "type", "", mut err)
+                    if gt_fail(err) { return .None }
+                    let ncomp = gt_type_ncomp(tstr)
+                    if ncomp == 0u64 {
+                        err = GLTF_E_ATYPE
+                        return .None
+                    }
+                    accs.push(GtAcc { bv: bref, off: off, ct: ct, count: count, ncomp: ncomp, norm: norm })
+                }
+                i = i + 1u64
+            }
+        }
+    }
+    // ---- meshes ----
+    let meshes = Vec.new<GtMeshRaw>()
+    let mn = root.get("meshes")
+    if mn.is_some() {
+        if mn is .Some(marr) {
+            if !marr.is_array() {
+                err = GLTF_E_FIELD
+                return .None
+            }
+            let mi = 0u64
+            while mi < marr.len() {
+                if gt_fail(err) { return .None }
+                let en = marr.at(mi)
+                if en.is_none() {
+                    err = GLTF_E_FIELD
+                    return .None
+                }
+                if en is .Some(entry) {
+                    if gt_obj_ext_refuse(entry, mut err) { return .None }
+                    let pr = gt_arr(entry, "primitives", mut err)
+                    if gt_fail(err) { return .None }
+                    let prims = Vec.new<GtPrim>()
+                    if pr.is_some() {
+                        if pr is .Some(parr) {
+                            if parr.len() == 0u64 {
+                                // Legal-but-degenerate: report + skip.
+                                reports.push(GltfReport { kind: GLTF_R_EMPTY_MESH, index: mi })
+                            }
+                            let pi = 0u64
+                            while pi < parr.len() {
+                                if gt_fail(err) { return .None }
+                                let pen = parr.at(pi)
+                                if pen.is_none() {
+                                    err = GLTF_E_FIELD
+                                    return .None
+                                }
+                                if pen is .Some(pentry) {
+                                    if gt_obj_ext_refuse(pentry, mut err) { return .None }
+                                    let prim = GtPrim { mode: -1i64, apos: -1i64, anrm: -1i64, auv: -1i64, ignored: 0u64, idx: -1i64, mat: -1i64 }
+                                    let md = pentry.get("mode")
+                                    if md.is_some() {
+                                        if md is .Some(mv) {
+                                            let mval = mv.as_i64()
+                                            if mval.is_none() {
+                                                err = GLTF_E_FIELD
+                                                return .None
+                                            }
+                                            if mval is .Some(x) { prim.mode = x }
+                                        }
+                                    }
+                                    let an = pentry.get("attributes")
+                                    if an.is_none() {
+                                        err = GLTF_E_FIELD
+                                        return .None
+                                    }
+                                    if an is .Some(anode) {
+                                        if !anode.is_object() {
+                                            err = GLTF_E_FIELD
+                                            return .None
+                                        }
+                                        let fs = anode.fields()
+                                        let f = fs.next(anode)
+                                        while f is .Some(ff) {
+                                            if gt_fail(err) { return .None }
+                                            let key = ff.key_str()
+                                            let av = anode.get(key)
+                                            if av.is_none() {
+                                                err = GLTF_E_FIELD
+                                                return .None
+                                            }
+                                            if av is .Some(avn) {
+                                                let aidx = avn.as_i64()
+                                                if aidx.is_none() {
+                                                    err = GLTF_E_FIELD
+                                                    return .None
+                                                }
+                                                if aidx is .Some(ax) {
+                                                    if key == "POSITION" {
+                                                        prim.apos = ax
+                                                    } else if key == "NORMAL" {
+                                                        prim.anrm = ax
+                                                    } else if key == "TEXCOORD_0" {
+                                                        prim.auv = ax
+                                                    } else {
+                                                        prim.ignored = prim.ignored + 1u64
+                                                    }
+                                                }
+                                            }
+                                            f = fs.next(anode)
+                                        }
+                                    }
+                                    let ix = pentry.get("indices")
+                                    if ix.is_some() {
+                                        if ix is .Some(ixn) {
+                                            let ival = ixn.as_i64()
+                                            if ival.is_none() {
+                                                err = GLTF_E_FIELD
+                                                return .None
+                                            }
+                                            if ival is .Some(x) { prim.idx = x }
+                                        }
+                                    }
+                                    let mt = pentry.get("material")
+                                    if mt.is_some() {
+                                        if mt is .Some(mtn) {
+                                            let mval = mtn.as_i64()
+                                            if mval.is_none() {
+                                                err = GLTF_E_FIELD
+                                                return .None
+                                            }
+                                            if mval is .Some(x) { prim.mat = x }
+                                        }
+                                    }
+                                    prims.push(prim)
+                                }
+                                pi = pi + 1u64
+                            }
+                        }
+                    }
+                    meshes.push(GtMeshRaw { prims: prims })
+                }
+                mi = mi + 1u64
+            }
+        }
+    }
+    // ---- nodes ----
+    let nodes = Vec.new<GtNodeRaw>()
+    let nn = root.get("nodes")
+    if nn.is_some() {
+        if nn is .Some(narr) {
+            if !narr.is_array() {
+                err = GLTF_E_FIELD
+                return .None
+            }
+            let ni = 0u64
+            while ni < narr.len() {
+                if gt_fail(err) { return .None }
+                let en = narr.at(ni)
+                if en.is_none() {
+                    err = GLTF_E_FIELD
+                    return .None
+                }
+                if en is .Some(entry) {
+                    if gt_obj_ext_refuse(entry, mut err) { return .None }
+                    // Skins/weights: OUT v1 (fail-closed).
+                    if entry.get("skin").is_some() || entry.get("weights").is_some() {
+                        err = GLTF_E_SKIN
+                        return .None
+                    }
+                    let name = gt_strf(entry, "name", "", mut err)
+                    if gt_fail(err) { return .None }
+                    if name.len() == 0u64 {
+                        name = "node_${ni}"
+                    }
+                    let mesh = gt_i64f(entry, "mesh", -1i64, mut err)
+                    if gt_fail(err) { return .None }
+                    let children = Vec.new<u64>()
+                    let cn = entry.get("children")
+                    if cn.is_some() {
+                        if cn is .Some(carr) {
+                            if !carr.is_array() {
+                                err = GLTF_E_FIELD
+                                return .None
+                            }
+                            let ci = 0u64
+                            while ci < carr.len() {
+                                let cen = carr.at(ci)
+                                if cen.is_none() {
+                                    err = GLTF_E_FIELD
+                                    return .None
+                                }
+                                if cen is .Some(cvn) {
+                                    let cv = cvn.as_u64()
+                                    if cv.is_none() {
+                                        err = GLTF_E_FIELD
+                                        return .None
+                                    }
+                                    if cv is .Some(x) { children.push(x) }
+                                }
+                                ci = ci + 1u64
+                            }
+                        }
+                    }
+                    // Local matrix: matrix OR TRS (matrix wins when present).
+                    let local = mat4_identity()
+                    let mtx = entry.get("matrix")
+                    if mtx.is_some() {
+                        if mtx is .Some(marr) {
+                            if !marr.is_array() || marr.len() != 16u64 {
+                                err = GLTF_E_FIELD
+                                return .None
+                            }
+                            let mm = [0.0f32; 16]
+                            let mvals = mm
+                            let k = 0u64
+                            while k < 16u64 {
+                                let ken = marr.at(k)
+                                if ken.is_none() {
+                                    err = GLTF_E_FIELD
+                                    return .None
+                                }
+                                if ken is .Some(kvn) {
+                                    let kv = kvn.as_f64()
+                                    if kv.is_none() {
+                                        err = GLTF_E_FIELD
+                                        return .None
+                                    }
+                                    if kv is .Some(x) {
+                                        if !gt_finite(x) {
+                                            err = GLTF_E_TRS
+                                            return .None
+                                        }
+                                        mvals[k] = x.to_f32()
+                                    }
+                                }
+                                k = k + 1u64
+                            }
+                            local = Mat4 { m: mvals }
+                        }
+                    } else {
+                        let tx = 0.0f64
+                        let ty = 0.0f64
+                        let tz = 0.0f64
+                        let rx = 0.0f64
+                        let ry = 0.0f64
+                        let rz = 0.0f64
+                        let rw = 1.0f64
+                        let sx = 1.0f64
+                        let sy = 1.0f64
+                        let sz = 1.0f64
+                        let tn = entry.get("translation")
+                        if tn.is_some() {
+                            if tn is .Some(tarr) {
+                                if !tarr.is_array() || tarr.len() != 3u64 {
+                                    err = GLTF_E_FIELD
+                                    return .None
+                                }
+                                let vals = gt_num3(tarr, mut err)
+                                if gt_fail(err) { return .None }
+                                tx = vals[0]; ty = vals[1]; tz = vals[2]
+                            }
+                        }
+                        let rn = entry.get("rotation")
+                        if rn.is_some() {
+                            if rn is .Some(rarr) {
+                                if !rarr.is_array() || rarr.len() != 4u64 {
+                                    err = GLTF_E_FIELD
+                                    return .None
+                                }
+                                let vals = gt_num4(rarr, mut err)
+                                if gt_fail(err) { return .None }
+                                rx = vals[0]; ry = vals[1]; rz = vals[2]; rw = vals[3]
+                            }
+                        }
+                        let sn = entry.get("scale")
+                        if sn.is_some() {
+                            if sn is .Some(sarr) {
+                                if !sarr.is_array() || sarr.len() != 3u64 {
+                                    err = GLTF_E_FIELD
+                                    return .None
+                                }
+                                let vals = gt_num3(sarr, mut err)
+                                if gt_fail(err) { return .None }
+                                sx = vals[0]; sy = vals[1]; sz = vals[2]
+                            }
+                        }
+                        if !gt_finite(tx) || !gt_finite(ty) || !gt_finite(tz) || !gt_finite(sx) || !gt_finite(sy) || !gt_finite(sz) || !gt_finite(rx) || !gt_finite(ry) || !gt_finite(rz) || !gt_finite(rw) {
+                            err = GLTF_E_TRS
+                            return .None
+                        }
+                        let ql = rx * rx + ry * ry + rz * rz + rw * rw
+                        if ql <= 0.0f64 {
+                            err = GLTF_E_QUAT
+                            return .None
+                        }
+                        let q = quat_normalize(Quat { x: rx.to_f32(), y: ry.to_f32(), z: rz.to_f32(), w: rw.to_f32() })
+                        let t_m = mat4_translate(v3(tx.to_f32(), ty.to_f32(), tz.to_f32()))
+                        let r_m = quat_to_mat4(q)
+                        let s_m = mat4_scale(v3(sx.to_f32(), sy.to_f32(), sz.to_f32()))
+                        local = mat4_mul(mat4_mul(t_m, r_m), s_m)
+                    }
+                    nodes.push(GtNodeRaw { name: name, mesh: mesh, children: children, local: local })
+                }
+                ni = ni + 1u64
+            }
+        }
+    }
+    // ---- materials ----
+    let mats = Vec.new<GltfMat>()
+    let matn = root.get("materials")
+    if matn.is_some() {
+        if matn is .Some(marr) {
+            if !marr.is_array() {
+                err = GLTF_E_FIELD
+                return .None
+            }
+            let mi = 0u64
+            while mi < marr.len() {
+                if gt_fail(err) { return .None }
+                let en = marr.at(mi)
+                if en.is_none() {
+                    err = GLTF_E_FIELD
+                    return .None
+                }
+                if en is .Some(entry) {
+                    if gt_obj_ext_refuse(entry, mut err) { return .None }
+                    let ar = 1.0f64
+                    let ag = 1.0f64
+                    let ab = 1.0f64
+                    let aa = 1.0f64
+                    let metallic = 1.0f64
+                    let roughness = 1.0f64
+                    let er = 0.0f64
+                    let eg = 0.0f64
+                    let eb = 0.0f64
+                    let pbr = entry.get("pbrMetallicRoughness")
+                    if pbr.is_some() {
+                        if pbr is .Some(pobj) {
+                            if !pobj.is_object() {
+                                err = GLTF_E_FIELD
+                                return .None
+                            }
+                            let bcf = pobj.get("baseColorFactor")
+                            if bcf.is_some() {
+                                if bcf is .Some(bcn) {
+                                    if !bcn.is_array() || bcn.len() != 4u64 {
+                                        err = GLTF_E_FIELD
+                                        return .None
+                                    }
+                                    let vals = gt_num4(bcn, mut err)
+                                    if gt_fail(err) { return .None }
+                                    ar = vals[0]; ag = vals[1]; ab = vals[2]; aa = vals[3]
+                                }
+                            }
+                            let mf = gt_f64f(pobj, "metallicFactor", 1.0f64, mut err)
+                            let rf = gt_f64f(pobj, "roughnessFactor", 1.0f64, mut err)
+                            if gt_fail(err) { return .None }
+                            if mf < 0.0f64 || mf > 1.0f64 || rf < 0.0f64 || rf > 1.0f64 {
+                                err = GLTF_E_FIELD
+                                return .None
+                            }
+                            metallic = mf
+                            roughness = rf
+                            // baseColorTexture: factors-only fallback + report.
+                            if pobj.get("baseColorTexture").is_some() {
+                                reports.push(GltfReport { kind: GLTF_R_TEXTURE_SKIPPED, index: mi })
+                            }
+                        }
+                    }
+                    let ef = entry.get("emissiveFactor")
+                    if ef.is_some() {
+                        if ef is .Some(efn) {
+                            if !efn.is_array() || efn.len() != 3u64 {
+                                err = GLTF_E_FIELD
+                                return .None
+                            }
+                            let vals = gt_num3(efn, mut err)
+                            if gt_fail(err) { return .None }
+                            er = vals[0]; eg = vals[1]; eb = vals[2]
+                        }
+                    }
+                    mats.push(GltfMat {
+                        albedo_r: ar.to_f32(), albedo_g: ag.to_f32(), albedo_b: ab.to_f32(), albedo_a: aa.to_f32(),
+                        metallic: metallic.to_f32(), roughness: roughness.to_f32(),
+                        emission_r: er.to_f32(), emission_g: eg.to_f32(), emission_b: eb.to_f32(),
+                    })
+                }
+                mi = mi + 1u64
+            }
+        }
+    }
+    // ---- animations (report-only) ----
+    let an = root.get("animations")
+    if an.is_some() {
+        if an is .Some(aarr) {
+            if !aarr.is_array() {
+                err = GLTF_E_FIELD
+                return .None
+            }
+            let ai = 0u64
+            while ai < aarr.len() {
+                reports.push(GltfReport { kind: GLTF_R_ANIMATION_SKIPPED, index: ai })
+                ai = ai + 1u64
+            }
+        }
+    }
+    // ---- textures/images/samplers (aggregate report-only) ----
+    let has_tex = false
+    let tx = root.get("textures")
+    let im = root.get("images")
+    let sm = root.get("samplers")
+    if (tx.is_some() && tx is .Some(tn) && tn.is_array() && tn.len() > 0u64)
+        || (im.is_some() && im is .Some(in_) && in_.is_array() && in_.len() > 0u64)
+        || (sm.is_some() && sm is .Some(smn) && smn.is_array() && smn.len() > 0u64) {
+        reports.push(GltfReport { kind: GLTF_R_TEXTURE_SKIPPED, index: 0u64 })
+    }
+    // ---- scenes ----
+    let sn = root.get("scenes")
+    if sn.is_none() {
+        err = GLTF_E_FIELD
+        return .None
+    }
+    let roots = Vec.new<u64>()
+    if sn is .Some(sarr) {
+        if !sarr.is_array() || sarr.len() == 0u64 {
+            err = GLTF_E_FIELD
+            return .None
+        }
+        let si = gt_u64f(root, "scene", 0u64, mut err)
+        if gt_fail(err) { return .None }
+        if si >= sarr.len() {
+            err = GLTF_E_INDEX
+            return .None
+        }
+        let sen = sarr.at(si)
+        if sen.is_none() {
+            err = GLTF_E_FIELD
+            return .None
+        }
+        if sen is .Some(sobj) {
+            if !sobj.is_object() {
+                err = GLTF_E_FIELD
+                return .None
+            }
+            if gt_obj_ext_refuse(sobj, mut err) { return .None }
+            let sNodes = sobj.get("nodes")
+            if sNodes.is_some() {
+                if sNodes is .Some(snarr) {
+                    if !snarr.is_array() {
+                        err = GLTF_E_FIELD
+                        return .None
+                    }
+                    let ri = 0u64
+                    while ri < snarr.len() {
+                        let ren = snarr.at(ri)
+                        if ren.is_none() {
+                            err = GLTF_E_FIELD
+                            return .None
+                        }
+                        if ren is .Some(rvn) {
+                            let rv = rvn.as_u64()
+                            if rv.is_none() {
+                                err = GLTF_E_FIELD
+                                return .None
+                            }
+                            if rv is .Some(x) { roots.push(x) }
+                        }
+                        ri = ri + 1u64
+                    }
+                }
+            }
+        }
+    }
+    return .Some(GtParsed { bufs: bufs, bvs: bvs, accs: accs, meshes: meshes, nodes: nodes, mats: mats, roots: roots, reports: reports })
+}
+
+fn gt_type_ncomp(t: str) -> u64 {
+    if t == "SCALAR" { return 1u64 }
+    if t == "VEC2" { return 2u64 }
+    if t == "VEC3" { return 3u64 }
+    if t == "VEC4" { return 4u64 }
+    return 0u64
+}
+
+/// Read a length-3 numeric array (finite-checked).
+fn gt_num3(arr: std.json.DocNode, mut err: u64) -> [f64; 3] {
+    let out = [0.0f64; 3]
+    let o = out
+    let i = 0u64
+    while i < 3u64 {
+        let en = arr.at(i)
+        if en.is_none() {
+            err = GLTF_E_FIELD
+            return o
+        }
+        if en is .Some(ev) {
+            let v = ev.as_f64()
+            if v.is_none() {
+                err = GLTF_E_FIELD
+                return o
+            }
+            if v is .Some(x) {
+                if !gt_finite(x) {
+                    err = GLTF_E_TRS
+                    return o
+                }
+                o[i] = x
+            }
+        }
+        i = i + 1u64
+    }
+    return o
+}
+
+fn gt_num4(arr: std.json.DocNode, mut err: u64) -> [f64; 4] {
+    let out = [0.0f64; 4]
+    let o = out
+    let i = 0u64
+    while i < 4u64 {
+        let en = arr.at(i)
+        if en.is_none() {
+            err = GLTF_E_FIELD
+            return o
+        }
+        if en is .Some(ev) {
+            let v = ev.as_f64()
+            if v.is_none() {
+                err = GLTF_E_FIELD
+                return o
+            }
+            if v is .Some(x) {
+                if !gt_finite(x) {
+                    err = GLTF_E_TRS
+                    return o
+                }
+                o[i] = x
+            }
+        }
+        i = i + 1u64
+    }
+    return o
+}
+
+// ---------------------------------------------------------------------------
+// Build phase: validation, BFS world transforms, attribute reads, chunking.
+// ---------------------------------------------------------------------------
+
+/// Validate every bufferView span against its buffer.
+fn gt_validate_bvs(parsed: GtParsed, mut err: u64) -> bool {
+    let i = 0u64
+    while i < parsed.bvs.len() {
+        let bv = parsed.bvs[i]
+        if bv.buf < 0i64 || bv.buf.to_u64() >= parsed.bufs.len() {
+            err = GLTF_E_BUFFER
+            return false
+        }
+        let buf = parsed.bufs[bv.buf.to_u64()]
+        if bv.off + bv.len > buf.len {
+            err = GLTF_E_BUFFER
+            return false
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Read one attribute stream (ncomp 2 or 3) honoring byteStride + normalized.
+/// Read one attribute stream (ncomp 2 or 3) honoring byteStride + normalized;
+/// appends Vec3 entries to `out`.
+fn gt_read_stream(acc: GtAcc, bv: GtBv, buf: [u8], mut out: Vec<Vec3>, mut err: u64) -> Option<()> {
+    let cs = gt_comp_size(acc.ct)
+    if cs == 0u64 {
+        err = GLTF_E_COMPONENT
+        return .None
+    }
+    let stride = if bv.stride == 0u64 { cs * acc.ncomp } else { bv.stride }
+    let k = 0u64
+    while k < acc.count {
+        let base = bv.off + acc.off + k * stride
+        let v0 = 0.0f32
+        let v1 = 0.0f32
+        let v2 = 0.0f32
+        let j = 0u64
+        while j < acc.ncomp {
+            let at = base + j * cs
+            let d = gt_decode(acc.ct, acc.norm, buf, at)
+            if d.is_none() {
+                err = GLTF_E_ACCESSOR
+                return .None
+            }
+            if d is .Some(dv) {
+                if j == 0u64 { v0 = dv }
+                if j == 1u64 { v1 = dv }
+                if j == 2u64 { v2 = dv }
+            }
+            j = j + 1u64
+        }
+        out.push(v3(v0, v1, v2))
+        k = k + 1u64
+    }
+    return .Some(())
+}
+
+/// Read one raw index value (indices are UNSIGNED component types; a signed
+/// 5122 value is read as its bit pattern - negatives land past vert_n and
+/// refuse there). Kept separate from gt_decode because index values exceed
+/// f32's exact-integer range (u32 indices must not round-trip through f32).
+fn gt_read_index_raw(ct: u64, b: [u8], at: u64) -> Option<u64> {
+    if ct == 5121u64 {
+        if at >= b.len() { return .None }
+        return .Some(b[at].to_u64())
+    }
+    if ct == 5122u64 || ct == 5123u64 {
+        let v = gt_u16le(b, at)
+        if v.is_none() { return .None }
+        if v is .Some(x) { return .Some(x) }
+        return .None
+    }
+    if ct == 5125u64 {
+        let v = gt_u32le(b, at)
+        if v.is_none() { return .None }
+        if v is .Some(x) { return .Some(x) }
+        return .None
+    }
+    return .None
+}
+
+/// Read the index stream (widen to u64; values validated < vert_n); appends
+/// to `out`.
+fn gt_read_indices(acc: GtAcc, bv: GtBv, buf: [u8], vert_n: u64, mut out: Vec<u64>, mut err: u64) -> Option<()> {
+    let cs = gt_comp_size(acc.ct)
+    if cs == 0u64 {
+        err = GLTF_E_COMPONENT
+        return .None
+    }
+    if bv.stride != 0u64 {
+        // Indices must be tightly packed (byteStride is attribute-only).
+        err = GLTF_E_STRIDE
+        return .None
+    }
+    let k = 0u64
+    while k < acc.count {
+        let at = bv.off + acc.off + k * cs
+        let raw = gt_read_index_raw(acc.ct, buf, at)
+        if raw.is_none() {
+            err = GLTF_E_ACCESSOR
+            return .None
+        }
+        if raw is .Some(rv) {
+            if rv >= vert_n {
+                err = GLTF_E_INDICES
+                return .None
+            }
+            out.push(rv)
+        }
+        k = k + 1u64
+    }
+    return .Some(())
+}
+
+/// Split one primitive's triangles into capacity-safe chunks (see module
+/// note): greedy accumulation, boundary vertex duplication, chunk-local index
+/// remap. Appends GltfMeshRec records to `out`.
+fn gt_chunk_prim(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, idx: Vec<u64>, node_i: i64, mat_i: i64, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
+    let vert_n = pos.len()
+    let tri_n = idx.len() / 3u64
+    let map = Vec.filled<i64>(vert_n, -1i64)
+    let cur_v = Vec.new<u64>()
+    let cur_i = Vec.new<u64>()
+    let t = 0u64
+    while t < tri_n {
+        let a = idx[t * 3u64]
+        let b = idx[t * 3u64 + 1u64]
+        let c = idx[t * 3u64 + 2u64]
+        // Count distinct NEW globals this triangle would introduce.
+        let na = if map[a] < 0i64 { 1u64 } else { 0u64 }
+        let nb = if map[b] < 0i64 && b != a { 1u64 } else { 0u64 }
+        let nc = if map[c] < 0i64 && c != a && c != b { 1u64 } else { 0u64 }
+        let new_n = na + nb + nc
+        if cur_v.len() + new_n > MESH_MAX_VERTS || cur_i.len() + 3u64 > MESH_MAX_IDX {
+            if cur_v.len() > 0u64 {
+                gt_emit_chunk(pos, nrm, uv, cur_v, cur_i, node_i, mat_i, mut out, mut err)
+                if gt_fail(err) { return .None }
+            }
+            cur_v = Vec.new<u64>()
+            cur_i = Vec.new<u64>()
+            // Fresh per-chunk remap: boundary vertices duplicate into every
+            // chunk that references them (stale mappings would corrupt the
+            // local index space).
+            map = Vec.filled<i64>(vert_n, -1i64)
+        }
+        if map[a] < 0i64 {
+            map[a] = cur_v.len().to_i64()
+            cur_v.push(a)
+        }
+        if map[b] < 0i64 {
+            map[b] = cur_v.len().to_i64()
+            cur_v.push(b)
+        }
+        if map[c] < 0i64 {
+            map[c] = cur_v.len().to_i64()
+            cur_v.push(c)
+        }
+        cur_i.push(map[a].to_u64())
+        cur_i.push(map[b].to_u64())
+        cur_i.push(map[c].to_u64())
+        t = t + 1u64
+    }
+    if cur_v.len() > 0u64 {
+        gt_emit_chunk(pos, nrm, uv, cur_v, cur_i, node_i, mat_i, mut out, mut err)
+        if gt_fail(err) { return .None }
+    }
+    return .Some(())
+}
+
+/// Build one Mesh record from a chunk's vertex list (global ids) + local
+/// index list; appends to `out`.
+fn gt_emit_chunk(pos: Vec<Vec3>, nrm: Vec<Vec3>, uv: Vec<Vec3>, cur_v: Vec<u64>, cur_i: Vec<u64>, node_i: i64, mat_i: i64, mut out: Vec<GltfMeshRec>, mut err: u64) -> Option<()> {
+    let m = mesh_new()
+    let vi = 0u64
+    while vi < cur_v.len() {
+        let g = cur_v[vi]
+        let ok = mesh_add_vert(mut m, pos[g], nrm[g], uv[g].x, uv[g].y)
+        if !ok {
+            err = GLTF_E_CHUNKFULL
+            return .None
+        }
+        vi = vi + 1u64
+    }
+    let ii = 0u64
+    while ii < cur_i.len() {
+        // Chunk-local indices are < 256 by the chunking invariant.
+        let ok = mesh_add_idx(mut m, cur_i[ii].to_u16())
+        if !ok {
+            err = GLTF_E_CHUNKFULL
+            return .None
+        }
+        ii = ii + 1u64
+    }
+    out.push(GltfMeshRec { mesh: m, material: mat_i, node: node_i })
+    return .Some(())
+}
+
+/// ROLE validation for one attribute accessor: dimension + componentType +
+/// normalized legality. want_ncomp is 3 (POSITION/NORMAL) or 2 (TEXCOORD_0);
+/// position=true additionally demands FLOAT + non-normalized.
+fn gt_check_attr_role(parsed: GtParsed, acc_i: i64, want_ncomp: u64, position: bool, mut err: u64) -> bool {
+    if acc_i < 0i64 { return true }
+    if acc_i.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_INDEX
+        return false
+    }
+    let acc = parsed.accs[acc_i.to_u64()]
+    if acc.ncomp != want_ncomp {
+        err = GLTF_E_ATYPE
+        return false
+    }
+    if position {
+        if acc.ct != 5126u64 || acc.norm {
+            err = GLTF_E_COMPONENT
+            return false
+        }
+    } else {
+        if gt_comp_size(acc.ct) == 0u64 {
+            err = GLTF_E_COMPONENT
+            return false
+        }
+        if acc.norm && acc.ct == 5126u64 {
+            err = GLTF_E_COMPONENT
+            return false
+        }
+    }
+    return true
+}
+
+/// Span validation for one accessor against its bufferView (+ stride rules):
+/// count != 0, stride >= element size and a multiple of the component size,
+/// and the full element span inside the bufferView.
+fn gt_check_acc_span(parsed: GtParsed, acc_i: i64, mut err: u64) -> bool {
+    if acc_i < 0i64 { return true }
+    if acc_i.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_INDEX
+        return false
+    }
+    let acc = parsed.accs[acc_i.to_u64()]
+    if acc.bv < 0i64 || acc.bv.to_u64() >= parsed.bvs.len() {
+        err = GLTF_E_ACCESSOR
+        return false
+    }
+    let bv = parsed.bvs[acc.bv.to_u64()]
+    let cs = gt_comp_size(acc.ct)
+    if cs == 0u64 {
+        err = GLTF_E_COMPONENT
+        return false
+    }
+    if acc.count == 0u64 {
+        err = GLTF_E_EMPTY_PRIM
+        return false
+    }
+    let elem = cs * acc.ncomp
+    if bv.stride != 0u64 {
+        if bv.stride < elem || bv.stride % cs != 0u64 {
+            err = GLTF_E_STRIDE
+            return false
+        }
+    }
+    let stride = if bv.stride == 0u64 { elem } else { bv.stride }
+    let last_end = bv.off + acc.off + (acc.count - 1u64) * stride + elem
+    if last_end > bv.off + bv.len {
+        err = GLTF_E_ACCESSOR
+        return false
+    }
+    return true
+}
+
+/// ROLE validation for an index accessor: SCALAR + unsigned index type +
+/// tightly packed (no byteStride).
+fn gt_check_index_role(parsed: GtParsed, acc_i: i64, mut err: u64) -> bool {
+    if acc_i < 0i64 { return true }
+    if acc_i.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_INDEX
+        return false
+    }
+    let acc = parsed.accs[acc_i.to_u64()]
+    if acc.ncomp != 1u64 {
+        err = GLTF_E_ATYPE
+        return false
+    }
+    if acc.ct != 5121u64 && acc.ct != 5122u64 && acc.ct != 5123u64 && acc.ct != 5125u64 {
+        err = GLTF_E_COMPONENT
+        return false
+    }
+    if acc.bv >= 0i64 && acc.bv.to_u64() < parsed.bvs.len() {
+        let bv = parsed.bvs[acc.bv.to_u64()]
+        if bv.stride != 0u64 {
+            err = GLTF_E_STRIDE
+            return false
+        }
+    }
+    return true
+}
+
+/// Pad a short stream (missing NORMAL/UV) with zero vectors up to vert_n.
+fn gt_pad_zero(mut v: Vec<Vec3>, n: u64) {
+    let z = v3(0.0f32, 0.0f32, 0.0f32)
+    while v.len() < n {
+        v.push(z)
+    }
+}
+
+/// Process one primitive: role/span validation, stream reads, chunking.
+/// Appends records to `recs` and reports to `reports` (both mut borrows);
+/// None signals refusal (err set; the whole import aborts fail-closed).
+fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, mut recs: Vec<GltfMeshRec>, mut reports: Vec<GltfReport>, mut err: u64) -> Option<()> {
+    // Mode: absent means POINTS per spec -> refuses (documented).
+    if prim.mode != 0i64 {
+        err = GLTF_E_MODE
+        return .None
+    }
+    if prim.apos < 0i64 {
+        err = GLTF_E_NO_POSITION
+        return .None
+    }
+    // Accessor/material refs in range.
+    if prim.apos.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_INDEX
+        return .None
+    }
+    if prim.anrm >= 0i64 && prim.anrm.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_INDEX
+        return .None
+    }
+    if prim.auv >= 0i64 && prim.auv.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_INDEX
+        return .None
+    }
+    if prim.idx >= 0i64 && prim.idx.to_u64() >= parsed.accs.len() {
+        err = GLTF_E_INDEX
+        return .None
+    }
+    if prim.mat >= 0i64 && prim.mat.to_u64() >= parsed.mats.len() {
+        err = GLTF_E_INDEX
+        return .None
+    }
+    // Role + span validation.
+    if !gt_check_attr_role(parsed, prim.apos, 3u64, true, mut err) { return .None }
+    if prim.anrm >= 0i64 {
+        if !gt_check_attr_role(parsed, prim.anrm, 3u64, false, mut err) { return .None }
+    } else {
+        // Missing NORMAL: zero normals (ambient-floor shading), reported.
+        reports.push(GltfReport { kind: GLTF_R_NO_NORMAL, index: prim_i })
+    }
+    if prim.auv >= 0i64 {
+        if !gt_check_attr_role(parsed, prim.auv, 2u64, false, mut err) { return .None }
+    }
+    if !gt_check_acc_span(parsed, prim.apos, mut err) { return .None }
+    if prim.anrm >= 0i64 && !gt_check_acc_span(parsed, prim.anrm, mut err) { return .None }
+    if prim.auv >= 0i64 && !gt_check_acc_span(parsed, prim.auv, mut err) { return .None }
+    if prim.idx >= 0i64 {
+        if !gt_check_index_role(parsed, prim.idx, mut err) { return .None }
+        if !gt_check_acc_span(parsed, prim.idx, mut err) { return .None }
+    }
+    // Ignored-attribute reports (one per unrecognized key).
+    let ig = 0u64
+    while ig < prim.ignored {
+        reports.push(GltfReport { kind: GLTF_R_ATTR_IGNORED, index: prim_i })
+        ig = ig + 1u64
+    }
+    // Read the POSITION stream.
+    let acc_pos = parsed.accs[prim.apos.to_u64()]
+    let bv_pos = parsed.bvs[acc_pos.bv.to_u64()]
+    let pos = Vec.new<Vec3>()
+    gt_read_stream(acc_pos, bv_pos, parsed.bufs[bv_pos.buf.to_u64()].data.view_of(), mut pos, mut err)
+    if gt_fail(err) { return .None }
+    let vert_n = pos.len()
+    if vert_n == 0u64 {
+        err = GLTF_E_EMPTY_PRIM
+        return .None
+    }
+    // NORMAL / TEXCOORD_0 streams (missing -> zero-padded, documented).
+    let nrm = Vec.new<Vec3>()
+    if prim.anrm >= 0i64 {
+        let acc_n = parsed.accs[prim.anrm.to_u64()]
+        let bv_n = parsed.bvs[acc_n.bv.to_u64()]
+        gt_read_stream(acc_n, bv_n, parsed.bufs[bv_n.buf.to_u64()].data.view_of(), mut nrm, mut err)
+        if gt_fail(err) { return .None }
+    }
+    let uv = Vec.new<Vec3>()
+    if prim.auv >= 0i64 {
+        let acc_u = parsed.accs[prim.auv.to_u64()]
+        let bv_u = parsed.bvs[acc_u.bv.to_u64()]
+        gt_read_stream(acc_u, bv_u, parsed.bufs[bv_u.buf.to_u64()].data.view_of(), mut uv, mut err)
+        if gt_fail(err) { return .None }
+    }
+    gt_pad_zero(mut nrm, vert_n)
+    gt_pad_zero(mut uv, vert_n)
+    // Indices: explicit (validated) or implicit sequential.
+    let idx = Vec.new<u64>()
+    if prim.idx >= 0i64 {
+        let acc_i = parsed.accs[prim.idx.to_u64()]
+        if acc_i.count % 3u64 != 0u64 {
+            err = GLTF_E_INDICES
+            return .None
+        }
+        let bv_i = parsed.bvs[acc_i.bv.to_u64()]
+        gt_read_indices(acc_i, bv_i, parsed.bufs[bv_i.buf.to_u64()].data.view_of(), vert_n, mut idx, mut err)
+        if gt_fail(err) { return .None }
+        if idx.len() == 0u64 {
+            err = GLTF_E_EMPTY_PRIM
+            return .None
+        }
+    } else {
+        let k = 0u64
+        while k + 2u64 < vert_n {
+            idx.push(k)
+            idx.push(k + 1u64)
+            idx.push(k + 2u64)
+            k = k + 3u64
+        }
+        if idx.len() == 0u64 {
+            err = GLTF_E_EMPTY_PRIM
+            return .None
+        }
+    }
+    // Chunk + emit records.
+    gt_chunk_prim(pos, nrm, uv, idx, node_i, prim.mat, mut recs, mut err)
+    if gt_fail(err) { return .None }
+    return .Some(())
+}
+
+fn gt_build(parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
+    if !gt_validate_bvs(parsed, mut err) { return .None }
+    // BFS world transforms from the scene roots (visited marking doubles as
+    // cycle / double-parent / duplicate-root detection).
+    let node_n = parsed.nodes.len()
+    let visited = Vec.filled<bool>(node_n, false)
+    let parent_set = Vec.filled<bool>(node_n, false)
+    let parent_of = Vec.filled<i64>(node_n, -2i64)
+    let world_of = Vec.filled<Mat4>(node_n, mat4_identity())
+    let order = Vec.new<u64>()
+    let queue = Vec.new<u64>()
+    let head = 0u64
+    let ri = 0u64
+    while ri < parsed.roots.len() {
+        let r = parsed.roots[ri]
+        if r >= node_n {
+            err = GLTF_E_INDEX
+            return .None
+        }
+        if parent_set[r] {
+            // Duplicate root in the scene node list.
+            err = GLTF_E_CYCLE
+            return .None
+        }
+        parent_set[r] = true
+        parent_of[r] = -1i64
+        queue.push(r)
+        ri = ri + 1u64
+    }
+    while head < queue.len() {
+        let n = queue[head]
+        head = head + 1u64
+        if visited[n] {
+            err = GLTF_E_CYCLE
+            return .None
+        }
+        visited[n] = true
+        order.push(n)
+        let p = parent_of[n]
+        let w = if p < 0i64 { parsed.nodes[n].local } else { mat4_mul(world_of[p.to_u64()], parsed.nodes[n].local) }
+        world_of[n] = w
+        let kids = parsed.nodes[n].children
+        let ki = 0u64
+        while ki < kids.len() {
+            let c = kids[ki]
+            if c >= node_n {
+                err = GLTF_E_INDEX
+                return .None
+            }
+            if parent_set[c] {
+                // Double parent (or self-child / back-edge).
+                err = GLTF_E_CYCLE
+                return .None
+            }
+            parent_set[c] = true
+            parent_of[c] = n.to_i64()
+            queue.push(c)
+            ki = ki + 1u64
+        }
+    }
+    // Assemble nodes + mesh records in BFS visit order. parent/node fields
+    // are OUTPUT-space indices (source -> output remap below).
+    let out_idx = Vec.filled<u64>(node_n, 0u64)
+    let oi0 = 0u64
+    while oi0 < order.len() {
+        out_idx[order[oi0]] = oi0
+        oi0 = oi0 + 1u64
+    }
+    let nodes_out = Vec.new<GltfNodeRec>()
+    let recs = Vec.new<GltfMeshRec>()
+    let reports = parsed.reports.clone()
+    let oi = 0u64
+    while oi < order.len() {
+        let n = order[oi]
+        let nr = parsed.nodes[n]
+        let pout = if parent_of[n] < 0i64 { -1i64 } else { out_idx[parent_of[n].to_u64()].to_i64() }
+        nodes_out.push(GltfNodeRec { name: nr.name.clone(), parent: pout, mesh: nr.mesh, local: nr.local, world: world_of[n] })
+        if nr.mesh >= 0i64 {
+            if nr.mesh.to_u64() >= parsed.meshes.len() {
+                err = GLTF_E_INDEX
+                return .None
+            }
+            let mi = nr.mesh.to_u64()
+            let pn = parsed.meshes[mi].prims.len()
+            let pi = 0u64
+            while pi < pn {
+                let prim = parsed.meshes[mi].prims[pi]
+                let handled = gt_process_prim(prim, pi, parsed, out_idx[n].to_i64(), mut recs, mut reports, mut err)
+                if handled.is_none() { return .None }
+                pi = pi + 1u64
+            }
+        }
+        oi = oi + 1u64
+    }
+    return .Some(GltfImport { ok: true, err: GLTF_OK, nodes: nodes_out, meshes: recs, mats: parsed.mats.clone(), reports: reports })
+}
+
+
+// Public API.
+// ---------------------------------------------------------------------------
+
+/// Import a glTF 2.0 asset. force: GLTF_FMT_AUTO (sniff), GLTF_FMT_GLB or
+/// GLTF_FMT_GLTF (pin the container; the other magic refuses with
+/// GLTF_E_MAGIC). Fail-closed: ok=false + err code + empty payloads.
+pub fn gltf_import_forced(bytes: [u8], force: i64) -> GltfImport {
+    let err = GLTF_OK
+    let cont = gt_container(bytes, force, mut err)
+    if cont.is_none() {
+        return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>() }
+    }
+    if cont is .Some(c) {
+        let json_v = c.0
+        let bin_v = c.1
+        let have_bin = c.2
+        let parsed = gt_parse_doc(json_v.view_of(), bin_v.view_of(), have_bin, mut err)
+        if parsed.is_none() {
+            return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>() }
+        }
+        if parsed is .Some(p) {
+            let built = gt_build(p, mut err)
+            if built.is_none() {
+                return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>() }
+            }
+            if built is .Some(b) { return b }
+        }
+    }
+    return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>() }
+}
+
+/// Import with automatic format sniffing ('glTF' magic => GLB, else .gltf).
+pub fn gltf_import(bytes: [u8]) -> GltfImport {
+    return gltf_import_forced(bytes, GLTF_FMT_AUTO)
+}
+
+/// Option-shaped convenience view: None on any refusal.
+pub fn gltf_import_option(bytes: [u8]) -> Option<GltfImport> {
+    let imp = gltf_import(bytes)
+    if imp.ok { return .Some(imp) }
+    return .None
+}
+
+/// Render-ready extraction: each record's LOCAL mesh transformed into world
+/// space (affine positions; normals follow the linear part and renormalize -
+/// exact for rotations/uniform scales). Draw with vp = proj*view (no model
+/// matrix); material indices stay in imp.meshes[i].material.
+pub fn gltf_world_meshes(imp: GltfImport) -> Vec<Mesh> {
+    let out = Vec.new<Mesh>()
+    let i = 0u64
+    while i < imp.meshes.len() {
+        let r = imp.meshes[i]
+        let w = imp.nodes[r.node.to_u64()].world
+        out.push(mesh_transform(r.mesh, w))
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Map a glTF material factor record onto the engine MaterialDef (linear
+/// albedo/emission straight through; pbr_enabled opts the material into the
+/// GGX kernel so metallic/roughness become real inputs).
+pub fn gltf_mat_to_def(m: GltfMat) -> MaterialDef {
+    return MaterialDef {
+        albedo_r: m.albedo_r,
+        albedo_g: m.albedo_g,
+        albedo_b: m.albedo_b,
+        albedo_a: m.albedo_a,
+        metallic: m.metallic,
+        roughness: m.roughness,
+        emission_r: m.emission_r,
+        emission_g: m.emission_g,
+        emission_b: m.emission_b,
+        pbr_enabled: true,
+    }
+}
+
+/// Basis (axis images as COLUMNS of a Mat4) back to a unit quaternion,
+/// trace-based branch selection - the same extraction packed_scene.blood uses
+/// internally (reimplemented here because that helper is private). Assumes a
+/// near-unit basis: uniform scale cancels in the ratios; non-uniform scale is
+/// an approximation (documented in the SceneDoc export deferral).
+fn gt_basis_to_quat(local: Mat4) -> Quat {
+    let bx = v3(local.m[0], local.m[1], local.m[2])
+    let by = v3(local.m[4], local.m[5], local.m[6])
+    let bz = v3(local.m[8], local.m[9], local.m[10])
+    let tr = bx.x + by.y + bz.z
+    if tr > 0.0f32 {
+        let s = std.f32.sqrt(tr + 1.0f32) * 2.0f32
+        return Quat {
+            x: (by.z - bz.y) / s,
+            y: (bz.x - bx.z) / s,
+            z: (bx.y - by.x) / s,
+            w: 0.25f32 * s,
+        }
+    } else if bx.x > by.y && bx.x > bz.z {
+        let s = std.f32.sqrt(1.0f32 + bx.x - by.y - bz.z) * 2.0f32
+        return Quat {
+            x: 0.25f32 * s,
+            y: (bx.y + by.x) / s,
+            z: (bx.z + bz.x) / s,
+            w: (by.z - bz.y) / s,
+        }
+    } else if by.y > bz.z {
+        let s = std.f32.sqrt(1.0f32 + by.y - bx.x - bz.z) * 2.0f32
+        return Quat {
+            x: (bx.y + by.x) / s,
+            y: (by.z + bz.y) / s,
+            z: (bz.x - bx.z) / s,
+            w: (by.z - bz.y) / s,
+        }
+    } else {
+        let s = std.f32.sqrt(1.0f32 + bz.z - bx.x - by.y) * 2.0f32
+        return Quat {
+            x: (bz.x + bx.z) / s,
+            y: (by.z + bz.y) / s,
+            z: 0.25f32 * s,
+            w: (bx.y - by.x) / s,
+        }
+    }
+}
+
+/// Hierarchical stretch: convert an import to a SceneDoc (si_instantiate-
+/// compatible). Nodes keep BFS order (parents precede children by
+/// construction), names are deduplicated with numeric suffixes, and each
+/// node's LOCAL transform is exported as translation + quaternion extracted
+/// from the local matrix - SCALE IS DROPPED (SceneDoc carries no scale; see
+/// the module deferral note). The flat render-ready form (gltf_world_meshes)
+/// remains the lossless path.
+pub fn gltf_to_scene_doc(imp: GltfImport) -> SceneDoc {
+    let d = si_doc_new()
+    let used = Vec.new<str>()
+    let i = 0u64
+    while i < imp.nodes.len() {
+        let n = imp.nodes[i]
+        let nm = n.name.clone()
+        if nm.len() == 0u64 {
+            nm = "node_${i}"
+        }
+        let suffix = 2u64
+        while used.contains(nm) {
+            nm = "${nm}_${suffix}"
+            suffix = suffix + 1u64
+        }
+        used.push(nm.clone())
+        let pname = ""
+        if n.parent >= 0i64 {
+            pname = used[n.parent.to_u64()].clone()
+        }
+        let q = gt_basis_to_quat(n.local)
+        d.nodes.push(SiNode {
+            name: nm,
+            parent: pname,
+            px: n.local.m[12], py: n.local.m[13], pz: n.local.m[14],
+            qx: q.x, qy: q.y, qz: q.z, qw: q.w,
+            has_body: false,
+            body_half: 0.5f32,
+            body_grav: 1.0f32,
+            body_trigger: false,
+            lc_flags: 0u64,
+            mesh: -1i64,
+        })
+        i = i + 1u64
+    }
+    return d
+}

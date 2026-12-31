@@ -1,0 +1,803 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Fixed-example tests for the Arc B rigid-body module (runtime/physics_rigid.
+// blood). Canonical cases with hand-derived closed-form expectations:
+//   - derived inverse mass / isotropic sphere inertia, add-time refusals
+//   - ballistic free flight vs the semi-implicit Euler closed form
+//     (p_n = p0 + n*v0*dt + g*dt^2*n*(n+1)/2, element-wise)
+//   - constant spin vs the analytic quaternion exponential
+//     (q_n = exp(0.5*omega*n*dt) (*) q_0) and torque-aligned spin-up
+//   - renormalization guard under long high-rate spin
+//   - kinetic-energy helper vs hand computation
+//   - impulse APIs (exact delta-v, wake-on-impulse)
+//   - snapshot/restore bit-exactness and identical replay
+//   - double-run determinism, element-wise every step
+// Tolerances are MEASURED residuals times a margin (the R87/R102 precedent):
+// the f32 kernel accumulates incrementally while the shadow evaluates closed
+// forms, so agreement is a few ulps per step, not exact equality.
+// ============================================================================
+
+fn rbt_close(a: f32, b: f32, e: f32) -> bool {
+    let d = a - b
+    (d < e) && (-d < e)
+}
+
+/// Position/velocity closeness for the ballistic oracle. MEASURED residual
+/// evidence (120 steps, dt=1/60, g=9.8, v0=(3,-2,4)): max |pos| drift 1.14e-5,
+/// max |vel| drift 1.72e-5 - the incremental kernel vs closed-form shadow
+/// agree to a few ulps per step; 1e-3 keeps ~60x margin while still failing
+/// loudly on any scheme-level bug (those deviate by O(dt) ~ 1e-2 or more).
+const RBT_TOL_FLIGHT: f32 = 1.0e-3f32
+
+/// Quaternion component closeness for the spin oracles. MEASURED residual
+/// evidence (240 steps, |omega| ~ 2.6 rad/s): max component drift 6.85e-7 -
+/// single-shot analytic exponential vs per-step normalized integration; 1e-4
+/// keeps ~145x margin.
+const RBT_TOL_QUAT: f32 = 1.0e-4f32
+
+/// Unit-norm preservation bound for the renormalization guard.
+const RBT_TOL_NORM: f32 = 1.0e-6f32
+
+fn rbt_demo_world() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    assert rigid_add_static(mut w, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    assert rigid_add_sphere(mut w, 1u64, v3(1.0f32, 4.0f32, -1.0f32), 0.5f32, 2.0f32, 0.3f32, 0.4f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(-2.0f32, 8.0f32, 0.0f32), 0.25f32, 1.0f32, 0.6f32, 0.2f32, 0.5f32)
+    w.bodies[0].lin_vel = v3(3.0f32, 1.0f32, -2.0f32)
+    w.bodies[1].lin_vel = v3(-1.0f32, 0.0f32, 0.5f32)
+    w.bodies[1].ang_vel = v3(0.0f32, 2.0f32, 0.0f32)
+    return w
+}
+
+test "rigid: add_sphere derives inverse mass and isotropic sphere inertia" {
+    let w = rigid_world_new()
+    // m=2, r=1: inv_mass = 0.5; I = (2/5)*m*r^2 = 0.8 => inv_I = 1.25 uniform.
+    assert rigid_add_sphere(mut w, 7u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let b = w.bodies[0]
+    assert b.inv_mass == 0.5f32
+    assert b.inv_inertia.x == 1.25f32 && b.inv_inertia.y == 1.25f32 && b.inv_inertia.z == 1.25f32
+    assert b.orient.w == 1.0f32 && b.orient.x == 0.0f32 && b.orient.y == 0.0f32 && b.orient.z == 0.0f32
+    assert b.lin_vel.x == 0.0f32 && b.lin_vel.y == 0.0f32 && b.lin_vel.z == 0.0f32
+    assert b.ang_vel.x == 0.0f32 && b.ang_vel.y == 0.0f32 && b.ang_vel.z == 0.0f32
+    // Query surface agrees with the stored body.
+    let got = rigid_get(w, 7u64)
+    assert got.is_some()
+    if got is .Some(gb) {
+        assert gb.id == 7u64 && gb.mass == 2.0f32 && gb.radius == 1.0f32
+    }
+    assert rigid_index_of(w, 7u64) is .Some(0u64)
+    assert rigid_index_of(w, 8u64) is .None
+}
+
+test "rigid: refuses degenerate inputs, duplicate ids, and capacity overflow" {
+    let w = rigid_world_new()
+    // Non-positive / NaN radius and mass are refused fail-closed.
+    assert !rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), -1.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.0f32 / 0.0f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert w.bodies.len() == 0u64
+    // Duplicate ids refused.
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert !rigid_add_sphere(mut w, 1u64, v3(9.0f32, 9.0f32, 9.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Body capacity.
+    let big = rigid_world_new()
+    let i = 0u64
+    while i < RIGID_MAX_BODIES {
+        assert rigid_add_sphere(mut big, i, v3(i.to_f32(), 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert !rigid_add_sphere(mut big, RIGID_MAX_BODIES, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    // Static capacity.
+    let st = rigid_world_new()
+    let j = 0u64
+    while j < RIGID_MAX_STATICS {
+        assert rigid_add_static(mut st, AABB3 { min: v3(0.0f32, 0.0f32, 0.0f32), max: v3(1.0f32, 1.0f32, 1.0f32) })
+        j = j + 1u64
+    }
+    assert !rigid_add_static(mut st, AABB3 { min: v3(0.0f32, 0.0f32, 0.0f32), max: v3(1.0f32, 1.0f32, 1.0f32) })
+}
+
+test "rigid: ballistic free flight matches the semi-implicit closed form element-wise" {
+    let w = rigid_world_new()
+    assert rigid_add_sphere(mut w, 1u64, v3(1.0f32, 50.0f32, -3.0f32), 0.5f32, 2.0f32, 0.3f32, 0.4f32, 1.0f32)
+    w.bodies[0].lin_vel = v3(3.0f32, -2.0f32, 4.0f32)
+    let g = v3(0.0f32, -9.8f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let n_steps = 120u64
+    // Independent shadow: closed forms of the semi-implicit scheme, written
+    // WITHOUT reference to the kernel's incremental loop.
+    let k = 0u64
+    while k <= n_steps {
+        let nf = k.to_f32()
+        // v_n = v0 + n*g*dt ; p_n = p0 + n*v0*dt + g*dt^2*n*(n+1)/2.
+        let vx = 3.0f32 + 0.0f32
+        let vy = -2.0f32 + (-9.8f32) * dt * nf
+        let vz = 4.0f32 + 0.0f32
+        let coef = (-9.8f32) * dt * dt * nf * (nf + 1.0f32) * 0.5f32
+        let px = 1.0f32 + 3.0f32 * dt * nf
+        let py = 50.0f32 + (-2.0f32) * dt * nf + coef
+        let pz = -3.0f32 + 4.0f32 * dt * nf
+        let b = w.bodies[0]
+        assert rbt_close(b.pos.x, px, RBT_TOL_FLIGHT)
+        assert rbt_close(b.pos.y, py, RBT_TOL_FLIGHT)
+        assert rbt_close(b.pos.z, pz, RBT_TOL_FLIGHT)
+        assert rbt_close(b.lin_vel.x, vx, RBT_TOL_FLIGHT)
+        assert rbt_close(b.lin_vel.y, vy, RBT_TOL_FLIGHT)
+        assert rbt_close(b.lin_vel.z, vz, RBT_TOL_FLIGHT)
+        // Document the integrator's known O(dt) gap to the CONTINUUM solution
+        // (semi-implicit Euler position error ~ 0.5*g*dt*t): the kernel must
+        // stay far from the continuum curve, proving the closed form above is
+        // the discrete one, not a mislabeled continuum match.
+        let t = nf * dt
+        let cont_y = 50.0f32 + (-2.0f32) * t + 0.5f32 * (-9.8f32) * t * t
+        assert std.f32.abs(b.pos.y - cont_y) > 1.0e-4f32 || k == 0u64
+        if k < n_steps {
+            rigid_step(mut w, dt, g)
+        }
+        k = k + 1u64
+    }
+    // Gravity scale lane: a second body at scale 0 ignores gravity entirely.
+    let w2 = rigid_world_new()
+    assert rigid_add_sphere(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    w2.bodies[0].lin_vel = v3(1.0f32, 0.0f32, 0.0f32)
+    let s = 0u64
+    while s < 60u64 {
+        rigid_step(mut w2, dt, v3(0.0f32, -20.0f32, 0.0f32))
+        s = s + 1u64
+    }
+    // MEASURED residual evidence: 60 incremental adds of fl(1/60) land on
+    // 0.9999997 (3e-7 drift, the f32 accumulation reality), so the position
+    // lane pins with a 1e-5 tolerance while the untouched lanes stay exact.
+    assert rbt_close(w2.bodies[0].pos.x, 1.0f32, 1.0e-5f32)
+    assert w2.bodies[0].pos.y == 0.0f32
+    assert w2.bodies[0].lin_vel.y == 0.0f32
+}
+
+test "rigid: constant spin matches the analytic quaternion exponential closed form" {
+    let w = rigid_world_new()
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let om = v3(1.5f32, -2.0f32, 0.75f32)
+    w.bodies[0].ang_vel = om
+    // Non-identity initial orientation to catch left/right product-order bugs.
+    let q0 = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), 0.7f32)
+    w.bodies[0].orient = q0
+    let dt = 1.0f32 / 60.0f32
+    let wlen = v3_len(om)
+    let k = 0u64
+    while k <= 240u64 {
+        // Shadow: single-shot analytic exponential over total time n*dt,
+        // composed on the LEFT (world-frame omega), built from raw sin/cos.
+        let half = 0.5f32 * wlen * (k.to_f32() * dt)
+        let s = std.f32.sin(half)
+        let c = std.f32.cos(half)
+        let qd = Quat { x: (om.x / wlen) * s, y: (om.y / wlen) * s, z: (om.z / wlen) * s, w: c }
+        let qs = quat_mul(qd, q0)
+        let b = w.bodies[0]
+        assert rbt_close(b.orient.x, qs.x, RBT_TOL_QUAT)
+        assert rbt_close(b.orient.y, qs.y, RBT_TOL_QUAT)
+        assert rbt_close(b.orient.z, qs.z, RBT_TOL_QUAT)
+        assert rbt_close(b.orient.w, qs.w, RBT_TOL_QUAT)
+        // Renormalization guard: unit norm preserved every step.
+        let nl = std.f32.sqrt(b.orient.x * b.orient.x + b.orient.y * b.orient.y + b.orient.z * b.orient.z + b.orient.w * b.orient.w)
+        assert rbt_close(nl, 1.0f32, RBT_TOL_NORM)
+        // Linear state untouched (zero gravity, zero velocity).
+        assert b.pos.x == 0.0f32 && b.pos.y == 0.0f32 && b.pos.z == 0.0f32
+        assert b.lin_vel.x == 0.0f32 && b.lin_vel.y == 0.0f32 && b.lin_vel.z == 0.0f32
+        assert b.ang_vel.x == om.x && b.ang_vel.y == om.y && b.ang_vel.z == om.z
+        if k < 240u64 {
+            rigid_step(mut w, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        }
+        k = k + 1u64
+    }
+}
+
+test "rigid: torque-aligned spin-up matches analytic omega and quaternion closed forms" {
+    let w = rigid_world_new()
+    // m=1, r=1 => I = 0.4, inv_I = 2.5. Torque tau = (0, 2, 0) applied as an
+    // angular impulse L = tau*dt at the START of each tick (impulse-then-step
+    // convention pinned here), so alpha = inv_I * tau = (0, 5, 0).
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let q0 = quat_from_axis_angle(v3(1.0f32, 0.0f32, 0.0f32), 0.3f32)
+    w.bodies[0].orient = q0
+    w.bodies[0].ang_vel = v3(0.0f32, 1.0f32, 0.0f32)
+    let tau = v3(0.0f32, 2.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let n_steps = 120u64
+    let k = 0u64
+    while k <= n_steps {
+        let nf = k.to_f32()
+        // omega_n = omega_0 + n*alpha*dt (alpha = 2.5 * 2 = 5 per axis-y).
+        let wy = 1.0f32 + 5.0f32 * dt * nf
+        // All omegas lie on +Y, so the per-step exponentials commute and the
+        // total rotation angle is 0.5*dt*sum_k omega_k = 0.5*dt*(n*w0 + a*dt*n(n+1)/2).
+        let total = 0.5f32 * dt * (1.0f32 * nf + 5.0f32 * dt * nf * (nf + 1.0f32) * 0.5f32)
+        let s = std.f32.sin(total)
+        let c = std.f32.cos(total)
+        let qd = Quat { x: 0.0f32, y: s, z: 0.0f32, w: c }
+        let qs = quat_mul(qd, q0)
+        let b = w.bodies[0]
+        assert rbt_close(b.ang_vel.y, wy, 1.0e-5f32)
+        assert b.ang_vel.x == 0.0f32 && b.ang_vel.z == 0.0f32
+        assert rbt_close(b.orient.x, qs.x, RBT_TOL_QUAT)
+        assert rbt_close(b.orient.y, qs.y, RBT_TOL_QUAT)
+        assert rbt_close(b.orient.z, qs.z, RBT_TOL_QUAT)
+        assert rbt_close(b.orient.w, qs.w, RBT_TOL_QUAT)
+        if k < n_steps {
+            assert rigid_apply_ang_impulse(mut w, 1u64, v3_scale(tau, dt))
+            rigid_step(mut w, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        }
+        k = k + 1u64
+    }
+}
+
+test "rigid: orientation stays unit-norm under long high-rate spin" {
+    let w = rigid_world_new()
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    w.bodies[0].ang_vel = v3(20.0f32, -35.0f32, 50.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let i = 0u64
+    while i < 1000u64 {
+        rigid_step(mut w, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        let q = w.bodies[0].orient
+        let nl = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+        assert rbt_close(nl, 1.0f32, RBT_TOL_NORM)
+        i = i + 1u64
+    }
+}
+
+test "rigid: kinetic energy helper matches the hand computation" {
+    let w = rigid_world_new()
+    // m=2, r=1: I = 0.8. v=(3,4,0) => KE_trans = 25; omega=(0,0,2) =>
+    // KE_rot = 0.5*0.8*4 = 1.6; total 26.6.
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    w.bodies[0].lin_vel = v3(3.0f32, 4.0f32, 0.0f32)
+    w.bodies[0].ang_vel = v3(0.0f32, 0.0f32, 2.0f32)
+    let ke = rigid_kinetic_energy(w)
+    assert rbt_close(ke, 26.6f32, 1.0e-4f32)
+    // Rotating a NON-identity-oriented body: local-frame omega recovers the
+    // same rotational energy (isotropic tensor is orientation-invariant).
+    w.bodies[0].orient = quat_from_axis_angle(v3(0.3f32, 0.5f32, -0.8f32), 1.1f32)
+    let ke2 = rigid_kinetic_energy(w)
+    assert rbt_close(ke2, ke, 1.0e-4f32)
+    // Empty world: zero energy safely.
+    assert rigid_kinetic_energy(rigid_world_new()) == 0.0f32
+}
+
+test "rigid: impulse APIs change velocity exactly and wake sleepers" {
+    let w = rigid_world_new()
+    // m=2 => inv_mass 0.5; impulse (4,0,0) gives delta_v = (2,0,0) exactly.
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_apply_impulse(mut w, 1u64, v3(4.0f32, 0.0f32, 0.0f32))
+    let b = w.bodies[0]
+    assert b.lin_vel.x == 2.0f32 && b.lin_vel.y == 0.0f32 && b.lin_vel.z == 0.0f32
+    // Angular impulse: inv_I = 1.25 => L=(0,2.5,0) gives delta_omega=(0,3.125,0).
+    assert rigid_apply_ang_impulse(mut w, 1u64, v3(0.0f32, 2.5f32, 0.0f32))
+    assert w.bodies[0].ang_vel.y == 3.125f32
+    // Wake-on-impulse: a sleeper reactivated by an explicit impulse. State
+    // before: v=(2,0,0), omega=(0,3.125,0), sleeping. The (0,2,0) impulse adds
+    // delta_v_y = 2*0.5 = 1 exactly and clears the sleep bookkeeping.
+    w.bodies[0].sleeping = true
+    w.bodies[0].sleep_ticks = 5u64
+    assert rigid_apply_impulse(mut w, 1u64, v3(0.0f32, 2.0f32, 0.0f32))
+    assert !w.bodies[0].sleeping
+    assert w.bodies[0].sleep_ticks == 0u64
+    assert w.bodies[0].lin_vel.x == 2.0f32 && w.bodies[0].lin_vel.y == 1.0f32 && w.bodies[0].lin_vel.z == 0.0f32
+    assert w.bodies[0].ang_vel.y == 3.125f32
+    // Absent ids refuse loudly.
+    assert !rigid_apply_impulse(mut w, 99u64, v3(1.0f32, 0.0f32, 0.0f32))
+    assert !rigid_apply_ang_impulse(mut w, 99u64, v3(1.0f32, 0.0f32, 0.0f32))
+}
+
+test "rigid: snapshot/restore round-trips bit-exactly and replays identically" {
+    let a = rbt_demo_world()
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -9.8f32, 0.0f32)
+    let i = 0u64
+    while i < 10u64 {
+        rigid_step(mut a, dt, g)
+        i = i + 1u64
+    }
+    let snap = rigid_snapshot(a)
+    // Restore into a fresh world must reproduce the snapshot lane-for-lane.
+    let b = rigid_world_new()
+    rigid_restore(mut b, snap)
+    assert rigid_states_equal(b, snap)
+    // Replay identity: snapshot, advance the ORIGINAL 5 steps, then restore
+    // the snapshot elsewhere and advance THAT 5 steps - the two worlds must
+    // remain bit-identical (every field, every step).
+    let c = rigid_world_new()
+    rigid_restore(mut c, snap)
+    let j = 0u64
+    while j < 5u64 {
+        rigid_step(mut a, dt, g)
+        rigid_step(mut c, dt, g)
+        assert rigid_states_equal(a, c)
+        j = j + 1u64
+    }
+    // The snapshot itself is unaffected by later stepping of the source.
+    assert rigid_states_equal(snap, rigid_snapshot(snap))
+    let k = 0u64
+    while k < 20u64 {
+        rigid_step(mut a, dt, g)
+        k = k + 1u64
+    }
+    assert rigid_states_equal(snap, rigid_snapshot(snap))
+}
+
+test "rigid: double-run determinism is bit-identical every step" {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -9.8f32, 0.0f32)
+    let a = rbt_demo_world()
+    let b = rbt_demo_world()
+    let i = 0u64
+    while i < 120u64 {
+        rigid_step(mut a, dt, g)
+        rigid_step(mut b, dt, g)
+        // Element-wise full-state equality after EVERY step (house discipline:
+        // never folded hashes; rigid_states_equal compares lane by lane).
+        assert rigid_states_equal(a, b)
+        i = i + 1u64
+    }
+    // A third independently constructed copy agrees at the end too.
+    let c = rbt_demo_world()
+    let j = 0u64
+    while j < 120u64 {
+        rigid_step(mut c, dt, g)
+        j = j + 1u64
+    }
+    assert rigid_states_equal(a, c)
+    assert a.tick == 120u64
+    // Stage 2: both demo bodies land on the ground/static within 120 steps,
+    // so the contact witness must be positive at the end (non-vacuity).
+    assert a.last_contacts > 0u64
+}
+
+// ============================================================================
+// STAGE 2 fixed examples: collision detection + impulse response.
+// ============================================================================
+
+/// Worst-case penetration across ground/statics/pairs, recomputed INDEPENDENTLY
+/// of the kernel (test-side geometry, no shared code) - the containment oracle.
+fn rbt_max_penetration(w: RigidWorld) -> f32 {
+    let worst = 0.0f32
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        if w.has_ground {
+            let pen = w.ground_y - (b.pos.y - b.radius)
+            if pen > worst { worst = pen }
+        }
+        let s = 0u64
+        while s < w.statics.len() {
+            let cx = if b.pos.x < w.statics[s].min.x { w.statics[s].min.x } else { if b.pos.x > w.statics[s].max.x { w.statics[s].max.x } else { b.pos.x } }
+            let cy = if b.pos.y < w.statics[s].min.y { w.statics[s].min.y } else { if b.pos.y > w.statics[s].max.y { w.statics[s].max.y } else { b.pos.y } }
+            let cz = if b.pos.z < w.statics[s].min.z { w.statics[s].min.z } else { if b.pos.z > w.statics[s].max.z { w.statics[s].max.z } else { b.pos.z } }
+            let dx = b.pos.x - cx
+            let dy = b.pos.y - cy
+            let dz = b.pos.z - cz
+            let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            let pen = b.radius - d
+            if pen > worst { worst = pen }
+            s = s + 1u64
+        }
+        let j = i + 1u64
+        while j < w.bodies.len() {
+            let o = w.bodies[j]
+            let dx = b.pos.x - o.pos.x
+            let dy = b.pos.y - o.pos.y
+            let dz = b.pos.z - o.pos.z
+            let d = std.f32.sqrt(dx * dx + dy * dy + dz * dz)
+            let pen = b.radius + o.radius - d
+            if pen > worst { worst = pen }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    return worst
+}
+
+test "rigid: head-on sphere collision matches the closed-form 1D solution exactly" {
+    // Restitution witness: zero gravity (velocities stay constant until the
+    // contact), frictionless pair, approach speed 4 m/s > threshold, so the
+    // solver must reproduce the textbook 1D collision solution:
+    //   v1' = ((m1 - e*m2)*v1 + (1+e)*m2*v2)/(m1+m2)
+    //   v2' = ((m2 - e*m1)*v2 + (1+e)*m1*v1)/(m1+m2)
+    // m1=2 v1=+3; m2=1 v2=-1; e=0.8 => v1'=0.6, v2'=3.8 (momentum 5 conserved).
+    let w = rigid_world_new()
+    assert rigid_add_sphere(mut w, 1u64, v3(-0.6f32, 0.0f32, 0.0f32), 0.5f32, 2.0f32, 0.8f32, 0.0f32, 0.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(0.6f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.8f32, 0.0f32, 0.0f32)
+    w.bodies[0].lin_vel = v3(3.0f32, 0.0f32, 0.0f32)
+    w.bodies[1].lin_vel = v3(-1.0f32, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, 0.0f32, 0.0f32)
+    let hit = false
+    let steps = 0u64
+    while !hit && steps < 60u64 {
+        rigid_step(mut w, dt, g)
+        if w.last_contacts > 0u64 { hit = true }
+        steps = steps + 1u64
+    }
+    assert hit
+    let b1 = w.bodies[0]
+    let b2 = w.bodies[1]
+    // Closed-form post-impact velocities, element-wise within f32 tolerance.
+    assert rbt_close(b1.lin_vel.x, 0.6f32, 1.0e-5f32)
+    assert rbt_close(b2.lin_vel.x, 3.8f32, 1.0e-5f32)
+    // Momentum conserved element-wise (5.0 before and after).
+    let p_after = b1.mass * b1.lin_vel.x + b2.mass * b2.lin_vel.x
+    assert rbt_close(p_after, 5.0f32, 1.0e-5f32)
+    // Separating after impact (no adhesion, no re-collision within the step).
+    assert b2.lin_vel.x > b1.lin_vel.x
+    // Non-vacuity: the contact actually registered.
+    assert w.last_contacts == 1u64
+}
+
+test "rigid: drop bounce obeys restitution and energy bounds" {
+    // e=1 drop: mechanical energy conserved across the bounce (apex returns
+    // near the start height); e=0.5 drop: apex ratio ~ e^2 = 0.25 of the fall.
+    // Tolerances absorb the integrator's O(dt) loss and the resting-contact
+    // penetration equilibrium (~slop + 0.001 measured).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // --- e = 1.0: elastic bounce, apex back near 5.0.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 1.0f32
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32)
+    // Apex tracked from the FIRST rising sample (never seeded with the start
+    // height - that would make a weak rebound pass vacuously).
+    let apex = 0.0f32
+    let rising = false
+    let i = 0u64
+    while i < 400u64 {
+        rigid_step(mut w, dt, g)
+        let b = w.bodies[0]
+        if !rising {
+            if b.lin_vel.y > 0.0f32 {
+                rising = true
+                apex = b.pos.y
+            }
+        } else {
+            if b.pos.y > apex { apex = b.pos.y }
+            if b.lin_vel.y <= 0.0f32 { break }
+        }
+        i = i + 1u64
+    }
+    // Non-vacuity: the sphere actually bounced.
+    assert rising
+    // Fall span: 5.0 -> contact at ~0.5; rebound apex must land near 5.0
+    // (energy conservation). MEASURED apex: 4.8157 (the symplectic integrator's
+    // bounded O(dt) oscillatory loss); bounds keep ~0.2 slack either side.
+    assert apex > 4.6f32 && apex < 5.1f32
+    // --- e = 0.5: apex ratio ~ e^2.
+    let w2 = rigid_world_new()
+    rigid_set_ground(mut w2, 0.0f32)
+    w2.static_restitution = 0.5f32
+    assert rigid_add_sphere(mut w2, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, 0.5f32, 0.0f32, 1.0f32)
+    let apex2 = 0.0f32
+    let rising2 = false
+    let j = 0u64
+    while j < 400u64 {
+        rigid_step(mut w2, dt, g)
+        let b = w2.bodies[0]
+        if !rising2 {
+            if b.lin_vel.y > 0.0f32 {
+                rising2 = true
+                apex2 = b.pos.y
+            }
+        } else {
+            if b.pos.y > apex2 { apex2 = b.pos.y }
+            if b.lin_vel.y <= 0.0f32 { break }
+        }
+        j = j + 1u64
+    }
+    assert rising2
+    // Fall height of the center: 5.0 - 0.5 = 4.5; rebound apex ~ 0.5 + 0.25*4.5
+    // = 1.625. MEASURED apex: 1.5379 (e^2 ratio plus integrator loss); bounds
+    // keep ~0.1 slack either side.
+    assert apex2 > 1.45f32 && apex2 < 1.85f32
+}
+
+test "rigid: sliding sphere transitions to the hand-computed rolling state" {
+    // v1 has no slope primitive, so the inclined-slide case is witnessed via
+    // its flat-ground sibling: a sliding sphere under Coulomb friction spins
+    // up until the contact point stops slipping. The classical solid-sphere
+    // result (I = 2/5 m r^2) pins the rolling speed at (5/7)*v0:
+    //   v(t) = v0 - mu*g*t ; omega*r grows at 2.5*mu*g ; slip closes at
+    //   3.5*mu*g => v_roll = v0*(1 - 1/3.5) = (5/7)*v0.
+    // v0=5, mu=0.5 (world static_friction; static contacts use it directly),
+    // g=20 => v_roll = 3.571428..., reached at t = 5/(3.5*0.5*20) = 1/7 s.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_friction = 0.5f32
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.5f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 1.0f32, 1.0f32)
+    w.bodies[0].lin_vel = v3(5.0f32, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let prev_vx = 5.0f32
+    let i = 0u64
+    while i < 60u64 {
+        rigid_step(mut w, dt, g)
+        let b = w.bodies[0]
+        // Friction never reverses or amplifies the horizontal motion.
+        assert b.lin_vel.x <= prev_vx + 1.0e-6f32
+        assert b.lin_vel.x >= 0.0f32
+        prev_vx = b.lin_vel.x
+        i = i + 1u64
+    }
+    let b = w.bodies[0]
+    // Rolling state reached: v_x = (5/7)*5 = 3.5714286. MEASURED residual:
+    // kernel lands on 3.5714293 (7e-7 from the hand-computed value - the
+    // discrete impulse solver reproduces the continuous 5/7 transition to
+    // sub-ulp-per-step accuracy); 1e-4 keeps ~140x margin.
+    let v_roll = 25.0f32 / 7.0f32
+    assert rbt_close(b.lin_vel.x, v_roll, 1.0e-4f32)
+    // Contact-point slip ~ 0: v_x + (omega x r)_x = v_x + omega_z * r = 0.
+    // Friction self-limits at RIGID_TANG_EPS (1e-4), so slip cannot exceed
+    // that plus rounding once rolling engages; 1e-3 is a safe pin.
+    let slip = b.lin_vel.x + b.ang_vel.z * b.radius
+    assert std.f32.abs(slip) < 1.0e-3f32
+    // Still on the ground, not bouncing (restitution 0, slow vertical lane).
+    assert std.f32.abs(b.lin_vel.y) < 0.5f32
+    assert rbt_max_penetration(w) <= RIGID_SLOP + 0.005f32
+}
+
+test "rigid: sphere rests on a static AABB top face without sinking" {
+    let w = rigid_world_new()
+    // Box top at y = 0.
+    assert rigid_add_static(mut w, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let landed = false
+    let steps = 0u64
+    while !landed && steps < 600u64 {
+        rigid_step(mut w, dt, g)
+        if w.bodies[0].had_contact && std.f32.abs(w.bodies[0].lin_vel.y) < 0.01f32 { landed = true }
+        steps = steps + 1u64
+    }
+    assert landed
+    // Convergence window: the position projection removes ~83% of the excess
+    // over slop per step, so 120 steps drive any transient penetration deep
+    // below the equilibrium reserve before the oracles read it.
+    let c = 0u64
+    while c < 120u64 {
+        rigid_step(mut w, dt, g)
+        c = c + 1u64
+    }
+    let b = w.bodies[0]
+    // Rest center: box top (0) + radius (0.5) minus the MEASURED equilibrium
+    // penetration 0.011120 (matches the pre-implementation simulation's
+    // slop + 0.0011 prediction exactly); bound [r - 0.03, r] covers it.
+    assert b.pos.y > 0.47f32 && b.pos.y <= 0.5f32
+    assert std.f32.abs(b.lin_vel.y) < 0.01f32
+    assert b.had_contact
+    // Containment oracle at equilibrium: worst penetration <= slop + reserve.
+    assert rbt_max_penetration(w) <= RIGID_SLOP + 0.005f32
+}
+
+test "rigid: dynamic-dynamic collision separates without lingering overlap" {
+    // Two spheres dropped onto the ground side by side: they may touch, but
+    // the position projection keeps overlap at/below slop + reserve forever.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    assert rigid_add_sphere(mut w, 1u64, v3(-0.4f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(0.4f32, 4.0f32, 0.0f32), 0.5f32, 2.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Transient phase (drop + impacts): discrete detection lets a single-step
+    // fall penetrate deeply for one step before the projection converges;
+    // the oracle pins a generous transient cap (no explosion, no tunneling)
+    // instead of the equilibrium reserve.
+    let i = 0u64
+    while i < 120u64 {
+        rigid_step(mut w, dt, g)
+        assert rbt_max_penetration(w) <= 0.3f32
+        i = i + 1u64
+    }
+    // Settling phase: the projection drives penetration to equilibrium.
+    let j = 0u64
+    while j < 240u64 {
+        rigid_step(mut w, dt, g)
+        assert rbt_max_penetration(w) <= RIGID_SLOP + 0.005f32
+        j = j + 1u64
+    }
+    // Both settled: near-zero vertical motion, contacts registered.
+    assert std.f32.abs(w.bodies[0].lin_vel.y) < 0.1f32
+    assert std.f32.abs(w.bodies[1].lin_vel.y) < 0.1f32
+    assert w.last_contacts >= 2u64
+}
+
+// ============================================================================
+// STAGE 3 fixed examples: sleeping + stacking stability.
+// ============================================================================
+
+/// All-bodies-asleep check (the settling criterion's sleep half).
+fn rbt_all_sleeping(w: RigidWorld) -> bool {
+    let i = 0u64
+    while i < w.bodies.len() {
+        if !w.bodies[i].sleeping { return false }
+        i = i + 1u64
+    }
+    return w.bodies.len() > 0u64
+}
+
+test "rigid: five-sphere tower settles to a frozen sleep without jitter" {
+    // Settling criterion (PINNED): every body asleep within 300 ticks, then
+    // the full body state bit-frozen for 30 further ticks (sleeping zeroes
+    // velocities and skips integration, so positions cannot drift), and no
+    // penetration beyond slop + reserve at any point after settling.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < 5u64 {
+        // Exact-touching vertical column: centers at r + i*2r, zero gap.
+        assert rigid_add_sphere(mut w, i, v3(0.0f32, 0.5f32 + i.to_f32(), 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let settled_at = 0u64
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, dt, g)
+        // No explosion guard throughout: penetration stays bounded.
+        assert rbt_max_penetration(w) <= 0.3f32
+        if settled_at == 0u64 && rbt_all_sleeping(w) { settled_at = t + 1u64 }
+        t = t + 1u64
+    }
+    assert settled_at > 0u64
+    // MEASURED settling evidence: the 5-stack freezes fully at tick 18
+    // (VEL_ITERS=30-era measurement; the 80-iteration ceiling with early
+    // exit lands the same or sooner).
+    // Frozen phase: capture, advance 30 ticks, require bit-identical bodies.
+    let snap = rigid_snapshot(w)
+    let f = 0u64
+    while f < 30u64 {
+        rigid_step(mut w, dt, g)
+        f = f + 1u64
+    }
+    let bi = 0u64
+    while bi < w.bodies.len() {
+        let a = w.bodies[bi]
+        let s = snap.bodies[bi]
+        assert a.pos.x == s.pos.x && a.pos.y == s.pos.y && a.pos.z == s.pos.z
+        assert a.orient.x == s.orient.x && a.orient.y == s.orient.y && a.orient.z == s.orient.z && a.orient.w == s.orient.w
+        assert a.lin_vel.x == 0.0f32 && a.lin_vel.y == 0.0f32 && a.lin_vel.z == 0.0f32
+        assert a.ang_vel.x == 0.0f32 && a.ang_vel.y == 0.0f32 && a.ang_vel.z == 0.0f32
+        assert a.sleeping
+        bi = bi + 1u64
+    }
+    // Equilibrium containment holds for the settled tower. MEASURED: the
+    // 5-stack freezes at pen 0.0181-0.0185 (pairwise position projection
+    // accumulates compliance along chains - isolated contacts settle at
+    // slop + 0.0011); the reserve matches the prop suite's chain policy
+    // (RPT_PEN_RESERVE = slop + 0.025 bound, ~1.9x margin).
+    assert rbt_max_penetration(w) <= RIGID_SLOP + 0.025f32
+    // Column geometry sanity: the top sphere's CENTER starts at 4.5 (r + 4*2r)
+    // and rests at 4.5 minus the accumulated per-contact equilibrium
+    // penetration. MEASURED: 4.424 (total compression 0.076 across the five
+    // contacts, ~0.015 each - consistent with the per-contact equilibrium).
+    let top_y = w.bodies[4].pos.y
+    assert top_y > 4.35f32 && top_y <= 4.5f32
+}
+
+test "rigid: settled body sleeps, freezes, and wakes on impulse or contact" {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // --- Sleep engagement + freeze.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 2.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let slept_at = 0u64
+    let t = 0u64
+    while t < 300u64 && slept_at == 0u64 {
+        rigid_step(mut w, dt, g)
+        if w.bodies[0].sleeping { slept_at = t + 1u64 }
+        t = t + 1u64
+    }
+    assert slept_at > 0u64
+    // MEASURED: the isolated drop sleeps at tick 30 (fall ~22 ticks + 8 quiet).
+    // Frozen: 50 more ticks leave every body lane untouched (tick excluded -
+    // it counts steps by contract).
+    let p0 = w.bodies[0].pos
+    let o0 = w.bodies[0].orient
+    let f = 0u64
+    while f < 50u64 {
+        rigid_step(mut w, dt, g)
+        f = f + 1u64
+    }
+    assert w.bodies[0].pos.x == p0.x && w.bodies[0].pos.y == p0.y && w.bodies[0].pos.z == p0.z
+    assert w.bodies[0].orient.w == o0.w
+    assert w.bodies[0].sleeping
+    // --- Wake-on-impulse from a real sleeper.
+    assert rigid_apply_impulse(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32))
+    assert !w.bodies[0].sleeping
+    assert w.bodies[0].lin_vel.y == 3.0f32
+    // Re-settle, then --- wake-on-contact: a second sphere dropped onto the
+    // sleeper rouses it (active partner speed > wake thresholds).
+    let t2 = 0u64
+    while t2 < 300u64 && !w.bodies[0].sleeping {
+        rigid_step(mut w, dt, g)
+        t2 = t2 + 1u64
+    }
+    assert w.bodies[0].sleeping
+    assert rigid_add_sphere(mut w, 2u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let woke = false
+    let t3 = 0u64
+    while t3 < 120u64 {
+        rigid_step(mut w, dt, g)
+        if !w.bodies[0].sleeping { woke = true }
+        t3 = t3 + 1u64
+    }
+    assert woke
+    // Both settle again (the wake did not destabilize the pair).
+    let t4 = 0u64
+    while t4 < 400u64 && !(w.bodies[0].sleeping && w.bodies[1].sleeping) {
+        rigid_step(mut w, dt, g)
+        t4 = t4 + 1u64
+    }
+    assert w.bodies[0].sleeping && w.bodies[1].sleeping
+    assert rbt_max_penetration(w) <= RIGID_SLOP + 0.005f32
+}
+
+test "rigid: contact-less slow bodies never sleep (contact gate)" {
+    // Zero gravity, sub-threshold drift, no contacts: the had_contact gate
+    // must keep the body awake forever (sleep requires a contact).
+    let w = rigid_world_new()
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    w.bodies[0].lin_vel = v3(0.03f32, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let i = 0u64
+    while i < 100u64 {
+        rigid_step(mut w, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        assert !w.bodies[0].sleeping
+        assert w.bodies[0].sleep_ticks == 0u64
+        i = i + 1u64
+    }
+}
+
+
+
+test "rigid: state vec mirrors the engine idiom - identical lanes, layout, divergence detection" {
+    let w = rbt_demo_world()
+    let v1 = rigid_state_vec(w)
+    // Layout: 8 header + 27 per body + 6 per static.
+    assert v1.len() == 8u64 + 27u64 * w.bodies.len() + 6u64 * w.statics.len()
+    // Identical worlds emit identical lanes (element-wise, never folded).
+    let w2 = rbt_demo_world()
+    let v2 = rigid_state_vec(w2)
+    assert v1.len() == v2.len()
+    let same = true
+    let i = 0u64
+    while i < v1.len() {
+        if v1[i] != v2[i] { same = false }
+        i = i + 1u64
+    }
+    assert same
+    // Divergence detection: one step changes simulation lanes (positions),
+    // detected element-wise - the desync-diagnosis contract.
+    rigid_step(mut w, 1.0f32 / 60.0f32, v3(0.0f32, -9.8f32, 0.0f32))
+    let v3v = rigid_state_vec(w)
+    let diff_lane = -1i64
+    let di = 0u64
+    while di < v1.len() && diff_lane < 0i64 {
+        if v1[di] != v3v[di] { diff_lane = di.to_i64() }
+        di = di + 1u64
+    }
+    assert diff_lane >= 0i64
+    // Fingerprint composition (the world_fingerprint pattern): identical
+    // worlds fingerprint identically, diverged worlds differ.
+    let fp_a = seq_checksum(rigid_state_vec(rbt_demo_world()))
+    let fp_b = seq_checksum(rigid_state_vec(rbt_demo_world()))
+    assert fp_a == fp_b
+    let fp_c = seq_checksum(v3v)
+    assert fp_a != fp_c
+}

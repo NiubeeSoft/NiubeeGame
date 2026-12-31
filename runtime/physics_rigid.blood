@@ -1,0 +1,1044 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Arc B - 3D rigid-body dynamics (runtime/physics_rigid.blood).
+//
+// A standalone rigid-body world that COEXISTS with the platformer-oriented
+// physics_comp.blood subset (which stays untouched): quaternion orientation,
+// angular velocity, an inverse-inertia tensor, and impulse-based collision
+// response. The two modules share no state; this file owns RigidWorld/RbBody
+// exclusively.
+//
+// SHAPE SUPPORT MATRIX (v1, documented decision):
+//   dynamic bodies : SPHERE only (radius > 0, mass > 0, enforced at add time).
+//                    The inverse-inertia tensor is stored as a diagonal
+//                    Vec3 in the body-local frame; a solid sphere's tensor is
+//                    isotropic, inv_I = 5/(2*m*r^2) on every diagonal slot,
+//                    so v1 fills all three slots identically. A future BOX
+//                    shape would fill the diagonal with 12/(m*(hy^2+hz^2))
+//                    style terms - a data-only change plus contact dispatch.
+//   static geometry: AABB3 boxes (reused from collide3d.blood) + one optional
+//                    horizontal ground plane (has_ground/ground_y).
+//   NOT in v1      : dynamic boxes (OBB SAT), capsules, convex hulls, joints,
+//                    kinematic bodies, continuous collision detection. See
+//                    the campaign gap list; each is a follow-up candidate.
+//
+// INTEGRATION SCHEME (pinned, with rationale):
+//   Linear  : semi-implicit Euler, exactly the engine convention from
+//             physics_comp.blood - velocity first (v += g*scale*dt), then
+//             position from the NEW velocity (p += v*dt).
+//   Angular : omega damping (optional per-body ang_damp, scheme
+//             omega *= max(0, 1 - damp*dt), closed-form geometric decay) then
+//             orientation integrated with the PER-STEP EXPONENTIAL MAP:
+//             q(n+1) = normalize( exp(0.5*omega*dt) (*) q(n) ), where (*) is
+//             the Hamilton product and exp is the exact quaternion exponential
+//             cos(|w|dt/2) + sin(|w|dt/2)*whats_hat.
+//             Why not RK2 or naive Euler+normalize (the two schemes the brief
+//             floated): both are approximate for constant omega, so the
+//             free-flight spin oracle ("analytic spin matches within
+//             tolerance") would have to replicate a discrete recursion instead
+//             of comparing against a true closed form. The exponential map is
+//             EXACT for piecewise-constant omega (which is precisely the
+//             regime between instantaneous impulses), costs the same, and
+//             makes the shadow integrator's q_n = exp(0.5*omega*n*dt)(*)q_0
+//             a genuine analytic solution rather than a mirrored loop.
+//             Renormalization: quat_normalize runs EVERY step as a drift
+//             guard (quaternion.blood's guard returns identity for norms
+//             below 1e-8, fail-closed); with the exponential map the drift is
+//             only f32 rounding of sin/cos, so the guard never meaningfully
+//             fires - it pins the unit-norm invariant for arbitrary callers.
+//             Convention: omega is WORLD-frame (q_dot = 0.5 * omega (*) q,
+//             delta applied on the LEFT), matching the brief's q-dot form and
+//             the Hamilton convention documented in quaternion.blood.
+//
+// DETERMINISM: fixed caller-supplied dt, insertion-order iteration, no wall
+// clock, no randomness - identical worlds stepping identical deltas stay
+// bit-identical (the physics_comp guarantee extended to rotation). All state
+// is plain Copy-able data, so rigid_snapshot is an exact deep copy (no
+// quantization), which is what the bit-identity oracles need; the lossy
+// milli-unit state-vec idiom is deliberately NOT used for determinism proofs.
+//
+// STAGE STATUS (all five landed green, each verified before the next):
+//   1 rotational dynamics core (this file's top half)   - LANDED
+//   2 collision detection + impulse response            - LANDED (stage 2 block)
+//   3 sleeping + stacking stability                     - LANDED (stage 3 block)
+//   4 integration surface: standalone RigidWorld beside - LANDED (physics_comp
+//     physics_comp; mini_engine integration deferred:      untouched; the demo
+//     the demo consumer suffices for v1)                    consumer proves it
+//   5 state serialization: snapshot/restore + state vec - LANDED (stage 5 block)
+//
+// KNOWN V1 LIMITATIONS (follow-up candidates, documented not hidden):
+//   - No dynamic boxes / OBB SAT (sphere-only dynamic shapes; the inverse-
+//     inertia tensor is stored diagonal-local precisely so BOX is a data-only
+//     future change plus contact dispatch).
+//   - No capsules, convex hulls, joints, kinematic bodies.
+//   - Discrete collision detection only: fast thin obstacles can tunnel
+//     (continuous collision detection is a follow-up).
+//   - No cross-step warm starting / contact cache: deep chains pay the full
+//     Gauss-Seidel iteration ceiling (RIGID_VEL_ITERS) to settle; a contact
+//     cache would remove that dependence and stiffen stacks.
+//   - Sleep wake propagation is contact-local (no island solver): a struck
+//     stack wakes gradually, one real-motion hop per step.
+//   - No body/static REMOVAL API yet (physics_comp has one; rigid v1 does
+//     not - adding it must invalidate nothing else since contacts rebuild
+//     every step, but the sleep/frozen-obstacle semantics need a decision).
+//   - Resting penetration settles at slop + compliance (measured: +0.0011
+//     isolated, ~+0.0085 along a 5-chain at POS_ITERS=16) - pairwise position
+//     projection is load-unaware by design in v1.
+// ============================================================================
+
+/// Capacity ceiling for dynamic bodies (mirrors PHY_MAX_BODIES discipline).
+pub const RIGID_MAX_BODIES: u64 = 64u64
+
+/// Capacity ceiling for static AABB colliders (mirrors PHY_MAX_STATICS).
+pub const RIGID_MAX_STATICS: u64 = 128u64
+
+/// One rigid body: sphere shape (v1), full 6-DoF state, material response.
+/// Bodies must come from rigid_add_sphere - the derived inverse-mass and
+/// inverse-inertia fields assume positive mass/radius (direct construction
+/// with degenerate values divides by zero loudly, fail-closed).
+@derive(Copy) pub struct RbBody {
+    /// Stable caller-chosen id (duplicate ids refused at add time).
+    pub id: u64
+    /// Center position, world frame.
+    pub pos: Vec3
+    /// Unit quaternion orientation, Hamilton convention (quaternion.blood).
+    pub orient: Quat
+    /// Linear velocity, world frame.
+    pub lin_vel: Vec3
+    /// Angular velocity, world frame, rad/s.
+    pub ang_vel: Vec3
+    /// Sphere radius (v1's only dynamic shape; see the matrix above).
+    pub radius: f32
+    /// Mass (> 0, enforced at add time).
+    pub mass: f32
+    /// Cached 1/mass; 0 would mean infinite mass (not produced by v1 adds).
+    pub inv_mass: f32
+    /// Diagonal inverse-inertia tensor in the BODY-LOCAL frame; sphere:
+    /// isotropic 5/(2*m*r^2) per slot. Applied via rb_inv_inertia_apply
+    /// (rotate to local, scale, rotate back).
+    pub inv_inertia: Vec3
+    /// Restitution coefficient for this body's contacts.
+    pub restitution: f32
+    /// Friction coefficient (Coulomb cone mu) for this body's contacts.
+    pub friction: f32
+    /// Multiplies world gravity for this body (Godot gravity_scale parity).
+    pub gravity_scale: f32
+    /// Per-step angular damping factor (omega *= max(0, 1 - damp*dt));
+    /// 0 keeps free spin exactly constant (the spin-oracle regime).
+    pub ang_damp: f32
+    /// Sleep state: skipped integration until an impulse/contact wakes it.
+    pub sleeping: bool = false
+    /// Consecutive quiet-contact steps counted toward sleep.
+    pub sleep_ticks: u64 = 0
+    /// True while the body took part in a detected contact during the last
+    /// step (the grounded-flag parity that gates sleep bookkeeping).
+    pub had_contact: bool = false
+}
+
+/// The standalone rigid world. Statics are AABB3 (collide3d reuse) plus an
+/// optional infinite horizontal ground plane; static contacts use the
+/// world-level static_restitution/static_friction pair coefficients (AABB3
+/// carries no material fields of its own and collide3d.blood is not ours to
+/// extend).
+pub struct RigidWorld {
+    /// Dynamic bodies in insertion order (iteration order == determinism).
+    pub bodies: Vec<RbBody>
+    /// Static AABB colliders in insertion order.
+    pub statics: Vec<AABB3>
+    /// Whether the infinite ground plane at ground_y participates.
+    pub has_ground: bool
+    /// Ground plane height (plane normal +Y; only meaningful when has_ground).
+    pub ground_y: f32
+    /// Restitution used for every static contact (ground + AABBs).
+    pub static_restitution: f32
+    /// Friction used for every static contact (ground + AABBs).
+    pub static_friction: f32
+    /// Steps taken since creation (snapshot lane; replay bookkeeping).
+    pub tick: u64
+    /// Contacts detected during the previous step (non-vacuity witness:
+    /// a collision suite asserts this goes positive somewhere).
+    pub last_contacts: u64
+}
+
+/// Fresh empty rigid world (no ground, no statics, no bodies).
+pub fn rigid_world_new() -> RigidWorld {
+    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64 }
+}
+
+/// Quaternion conjugate (inverse for unit quaternions): rotates world vectors
+/// INTO the body-local frame.
+fn rb_conj(q: Quat) -> Quat {
+    Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+/// True when a diagonal inverse-inertia tensor is isotropic (all slots equal)
+/// - the v1 sphere case. Isotropic tensors admit an exact scalar fast path
+/// (I^-1 v = s*v) that skips the rotate/scale/unrotate round trip, removing
+/// its ~1e-9-per-call rounding residual from sphere dynamics; the general
+/// diagonal path stays for future BOX shapes.
+fn rb_is_isotropic(inv_i: Vec3) -> bool {
+    return (inv_i.x == inv_i.y) && (inv_i.y == inv_i.z)
+}
+
+/// Apply the body-local diagonal inverse-inertia tensor to a world-frame
+/// vector: R * (inv_I diag * (R^T * v)). Isotropic tensors take the exact
+/// scalar fast path (see rb_is_isotropic); the general path keeps BOX shapes
+/// a data-only future change.
+fn rb_inv_inertia_apply(orient: Quat, inv_i: Vec3, v: Vec3) -> Vec3 {
+    if rb_is_isotropic(inv_i) { return v3_scale(v, inv_i.x) }
+    let vl = quat_rotate(rb_conj(orient), v)
+    let vs = v3(vl.x * inv_i.x, vl.y * inv_i.y, vl.z * inv_i.z)
+    return quat_rotate(orient, vs)
+}
+
+/// Per-step quaternion exponential delta for constant world-frame omega:
+/// exp(0.5*omega*dt) = cos(|w|dt/2) + sin(|w|dt/2)*omega_hat, built through
+/// quat_from_axis_angle (which normalizes the axis and halves the angle).
+/// Zero omega yields identity (the degenerate axis normalizes to zero safely).
+fn rb_exp_delta(omega: Vec3, dt: f32) -> Quat {
+    let wlen = v3_len(omega)
+    if wlen <= 0.0f32 { return quat_identity() }
+    return quat_from_axis_angle(omega, wlen * dt)
+}
+
+/// Add a dynamic sphere body. Fails on capacity, duplicate id, non-positive
+/// radius, or non-positive mass (fail-closed: derived inverse quantities stay
+/// finite and positive). Zero velocities; identity orientation.
+pub fn rigid_add_sphere(mut w: RigidWorld, id: u64, pos: Vec3, radius: f32, mass: f32, restitution: f32, friction: f32, gravity_scale: f32) -> bool {
+    if w.bodies.len() >= RIGID_MAX_BODIES { return false }
+    if !(radius > 0.0f32) { return false }
+    if !(mass > 0.0f32) { return false }
+    let i = 0u64
+    while i < w.bodies.len() {
+        if w.bodies[i].id == id { return false }
+        i = i + 1u64
+    }
+    // Solid-sphere inertia: I = (2/5)*m*r^2, isotropic => inverse is uniform.
+    let inv_i = 2.5f32 / (mass * radius * radius)
+    w.bodies.push(RbBody { id: id, pos: pos, orient: quat_identity(), lin_vel: v3(0.0f32, 0.0f32, 0.0f32), ang_vel: v3(0.0f32, 0.0f32, 0.0f32), radius: radius, mass: mass, inv_mass: 1.0f32 / mass, inv_inertia: v3(inv_i, inv_i, inv_i), restitution: restitution, friction: friction, gravity_scale: gravity_scale, ang_damp: 0.0f32 })
+    return true
+}
+
+/// Add a static AABB collider (collide3d reuse). Fails on capacity.
+pub fn rigid_add_static(mut w: RigidWorld, b: AABB3) -> bool {
+    if w.statics.len() >= RIGID_MAX_STATICS { return false }
+    w.statics.push(b)
+    return true
+}
+
+/// Enable the infinite horizontal ground plane at height y.
+pub fn rigid_set_ground(mut w: RigidWorld, y: f32) {
+    w.has_ground = true
+    w.ground_y = y
+}
+
+/// Index of a body by stable id (None when absent).
+pub fn rigid_index_of(w: RigidWorld, id: u64) -> Option<u64> {
+    let i = 0u64
+    while i < w.bodies.len() {
+        if w.bodies[i].id == id { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Copy of a body by stable id (None when absent).
+pub fn rigid_get(w: RigidWorld, id: u64) -> Option<RbBody> {
+    let ix = rigid_index_of(w, id)
+    if ix is .Some(i) { return .Some(w.bodies[i]) }
+    return .None
+}
+
+/// Total mechanical kinetic energy (translational + rotational) across all
+/// bodies: sum 0.5*m*|v|^2 + 0.5*omega_local dot (I * omega_local), with the
+/// local-frame omega recovered through the orientation conjugate. The
+/// conservation oracles pin this quantity (elastic: conserved; damped:
+/// monotonically dissipating).
+pub fn rigid_kinetic_energy(w: RigidWorld) -> f32 {
+    let ke = 0.0f32
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        let krot = 0.0f32
+        if rb_is_isotropic(b.inv_inertia) {
+            // Isotropic: KE_rot = 0.5*|omega|^2/inv_I, rotation-invariant.
+            krot = 0.5f32 * v3_dot(b.ang_vel, b.ang_vel) / b.inv_inertia.x
+        } else {
+            let wl = quat_rotate(rb_conj(b.orient), b.ang_vel)
+            // omega_local dot (I * omega_local) = sum(omega_i^2 / inv_I_i).
+            krot = 0.5f32 * (wl.x * wl.x / b.inv_inertia.x + wl.y * wl.y / b.inv_inertia.y + wl.z * wl.z / b.inv_inertia.z)
+        }
+        ke = ke + 0.5f32 * b.mass * v3_dot(b.lin_vel, b.lin_vel) + krot
+        i = i + 1u64
+    }
+    return ke
+}
+
+/// One fixed physics step: semi-implicit Euler integration (linear), optional
+/// angular damping, exponential-map orientation with per-step renormalization,
+/// then the collision pass - deterministic contact build (ground/statics per
+/// body, then pairs i<j), wake-on-contact, sequential Gauss-Seidel velocity
+/// iterations (restitution + Coulomb friction), slop-based position projection,
+/// and sleep bookkeeping. Sleeping bodies skip integration until woken (an
+/// impulse or an active contact partner).
+pub fn rigid_step(mut w: RigidWorld, dt: f32, gravity: Vec3) {
+    w.tick = w.tick + 1u64
+    let n = w.bodies.len()
+    // Awake-at-step-start bitmask (RIGID_MAX_BODIES <= 64 bits): exactly the
+    // bodies that will integrate this step - the wake pass's validity gate.
+    let awake_mask = 0u64
+    let mi = 0u64
+    while mi < n {
+        if !w.bodies[mi].sleeping { awake_mask = awake_mask | (1u64 << mi) }
+        mi = mi + 1u64
+    }
+    let i = 0u64
+    while i < n {
+        let b = w.bodies[i]
+        if b.sleeping {
+            i = i + 1u64
+            continue
+        }
+        b.had_contact = false
+        // Semi-implicit Euler: velocity first (gravity scaled per body).
+        b.lin_vel = v3_add(b.lin_vel, v3_scale(gravity, b.gravity_scale * dt))
+        // Angular damping: omega *= max(0, 1 - damp*dt) (closed-form decay).
+        if b.ang_damp > 0.0f32 {
+            let f = 1.0f32 - b.ang_damp * dt
+            let fc = if f < 0.0f32 { 0.0f32 } else { f }
+            b.ang_vel = v3_scale(b.ang_vel, fc)
+        }
+        // Position from the NEW velocity (semi-implicit pairing).
+        b.pos = v3_add(b.pos, v3_scale(b.lin_vel, dt))
+        // Orientation: exact exponential map for this step's constant omega,
+        // then renormalize (drift guard; see the header's scheme rationale).
+        b.orient = quat_normalize(quat_mul(rb_exp_delta(b.ang_vel, dt), b.orient))
+        w.bodies[i] = b
+        i = i + 1u64
+    }
+    // --- Collision pass (stages 2 + 3) ---
+    let contacts = Vec.new<RbContact>()
+    rb_build_contacts(mut w, mut contacts)
+    w.last_contacts = contacts.len()
+    // Wake-on-contact BEFORE the solve: a woken body takes part in this
+    // step's impulses (stage 3). Validity gates live in rb_wake_pass.
+    rb_wake_pass(mut w, contacts, gravity, dt, awake_mask)
+    // Sequential Gauss-Seidel velocity iterations (fixed ceiling, fixed
+    // order) with a deterministic early exit: a full pass that applies no
+    // impulse at all means every contact is satisfied/separating, so further
+    // passes cannot change anything (same state -> same exit, bit-identical).
+    let it = 0u64
+    while it < RIGID_VEL_ITERS {
+        let applied = false
+        let ci = 0u64
+        while ci < contacts.len() {
+            if rb_solve_contact_velocity(mut w, contacts[ci]) { applied = true }
+            ci = ci + 1u64
+        }
+        if !applied { it = RIGID_VEL_ITERS }
+        it = it + 1u64
+    }
+    // Slop-based position projection (recomputes live geometry each pass).
+    let pi = 0u64
+    while pi < RIGID_POS_ITERS {
+        let ci = 0u64
+        while ci < contacts.len() {
+            rb_position_pass(mut w, contacts[ci])
+            ci = ci + 1u64
+        }
+        pi = pi + 1u64
+    }
+    // Sleep bookkeeping (stage 3): quiet contacted bodies fall asleep.
+    rb_sleep_bookkeeping(mut w)
+}
+
+/// Apply a linear impulse (kg*m/s): delta_v = J * inv_mass. Wakes the body
+/// (sleeping bodies ignore gravity by design; an explicit impulse must reactivate
+/// them - Godot apply_impulse parity). False when the id is absent.
+pub fn rigid_apply_impulse(mut w: RigidWorld, id: u64, imp: Vec3) -> bool {
+    let i = 0u64
+    while i < w.bodies.len() {
+        if w.bodies[i].id == id {
+            let b = w.bodies[i]
+            b.lin_vel = v3_add(b.lin_vel, v3_scale(imp, b.inv_mass))
+            b.sleeping = false
+            b.sleep_ticks = 0u64
+            w.bodies[i] = b
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Apply an angular impulse (kg*m^2/s): delta_omega = I^-1 * L through the
+/// body-local diagonal tensor (world-frame L rotated into local, scaled,
+/// rotated back). Wakes the body. False when the id is absent.
+pub fn rigid_apply_ang_impulse(mut w: RigidWorld, id: u64, ang_imp: Vec3) -> bool {
+    let i = 0u64
+    while i < w.bodies.len() {
+        if w.bodies[i].id == id {
+            let b = w.bodies[i]
+            b.ang_vel = v3_add(b.ang_vel, rb_inv_inertia_apply(b.orient, b.inv_inertia, ang_imp))
+            b.sleeping = false
+            b.sleep_ticks = 0u64
+            w.bodies[i] = b
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Exact deep-copy snapshot of the whole world (every lane, bit-for-bit -
+/// RbBody/AABB3 are Copy, so element pushes copy). This is the replay/
+/// determinism serialization: unlike the net_state milli-unit state-vec idiom
+/// it loses NOTHING, which is exactly what bit-identity proofs require; the
+/// quantized vec stays a cross-peer desync-diagnostic tool elsewhere in the
+/// engine and is deliberately not mixed into these guarantees.
+pub fn rigid_snapshot(w: RigidWorld) -> RigidWorld {
+    let o = rigid_world_new()
+    o.bodies = Vec.new<RbBody>()
+    let i = 0u64
+    while i < w.bodies.len() {
+        o.bodies.push(w.bodies[i])
+        i = i + 1u64
+    }
+    o.statics = Vec.new<AABB3>()
+    let s = 0u64
+    while s < w.statics.len() {
+        o.statics.push(w.statics[s])
+        s = s + 1u64
+    }
+    o.has_ground = w.has_ground
+    o.ground_y = w.ground_y
+    o.static_restitution = w.static_restitution
+    o.static_friction = w.static_friction
+    o.tick = w.tick
+    o.last_contacts = w.last_contacts
+    return o
+}
+
+/// Restore world state FROM a snapshot (the records->fields route of
+/// world_from_state_vec): overwrites every lane of `w` from `snap`, element
+/// by element. Post-condition: rigid_states_equal(w, snap) holds.
+pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
+    w.bodies = Vec.new<RbBody>()
+    let i = 0u64
+    while i < snap.bodies.len() {
+        w.bodies.push(snap.bodies[i])
+        i = i + 1u64
+    }
+    w.statics = Vec.new<AABB3>()
+    let s = 0u64
+    while s < snap.statics.len() {
+        w.statics.push(snap.statics[s])
+        s = s + 1u64
+    }
+    w.has_ground = snap.has_ground
+    w.ground_y = snap.ground_y
+    w.static_restitution = snap.static_restitution
+    w.static_friction = snap.static_friction
+    w.tick = snap.tick
+    w.last_contacts = snap.last_contacts
+}
+
+/// Element-wise full-state equality (EVERY lane: per-body pos/orient/vels/
+/// radii/masses/inertias/materials/damping/sleep state, statics, ground,
+/// tick, last_contacts). House discipline: element-level comparisons only,
+/// never folded hashes - this helper compares lane by lane and short-circuits
+/// on the first difference. f32 lanes compare with == (IEEE equality; the
+/// simulation never produces NaN by construction).
+pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
+    if a.tick != b.tick { return false }
+    if a.last_contacts != b.last_contacts { return false }
+    if a.has_ground != b.has_ground { return false }
+    if a.ground_y != b.ground_y { return false }
+    if a.static_restitution != b.static_restitution { return false }
+    if a.static_friction != b.static_friction { return false }
+    if a.bodies.len() != b.bodies.len() { return false }
+    if a.statics.len() != b.statics.len() { return false }
+    let i = 0u64
+    while i < a.bodies.len() {
+        let ba = a.bodies[i]
+        let bb = b.bodies[i]
+        if ba.id != bb.id { return false }
+        if ba.pos.x != bb.pos.x || ba.pos.y != bb.pos.y || ba.pos.z != bb.pos.z { return false }
+        if ba.orient.x != bb.orient.x || ba.orient.y != bb.orient.y || ba.orient.z != bb.orient.z || ba.orient.w != bb.orient.w { return false }
+        if ba.lin_vel.x != bb.lin_vel.x || ba.lin_vel.y != bb.lin_vel.y || ba.lin_vel.z != bb.lin_vel.z { return false }
+        if ba.ang_vel.x != bb.ang_vel.x || ba.ang_vel.y != bb.ang_vel.y || ba.ang_vel.z != bb.ang_vel.z { return false }
+        if ba.radius != bb.radius || ba.mass != bb.mass || ba.inv_mass != bb.inv_mass { return false }
+        if ba.inv_inertia.x != bb.inv_inertia.x || ba.inv_inertia.y != bb.inv_inertia.y || ba.inv_inertia.z != bb.inv_inertia.z { return false }
+        if ba.restitution != bb.restitution || ba.friction != bb.friction || ba.gravity_scale != bb.gravity_scale || ba.ang_damp != bb.ang_damp { return false }
+        if ba.sleeping != bb.sleeping || ba.sleep_ticks != bb.sleep_ticks || ba.had_contact != bb.had_contact { return false }
+        i = i + 1u64
+    }
+    let s = 0u64
+    while s < a.statics.len() {
+        let sa = a.statics[s]
+        let sb = b.statics[s]
+        if sa.min.x != sb.min.x || sa.min.y != sb.min.y || sa.min.z != sb.min.z { return false }
+        if sa.max.x != sb.max.x || sa.max.y != sb.max.y || sa.max.z != sb.max.z { return false }
+        if sa.one_way != sb.one_way || sa.layer != sb.layer || sa.mask != sb.mask { return false }
+        s = s + 1u64
+    }
+    return true
+}
+// ============================================================================
+// STAGE 2 - collision detection + impulse response.
+//
+// Shapes: SPHERE-SPHERE, SPHERE-PLANE (the world's infinite ground), and
+// dynamic sphere vs STATIC AABB3 (collide3d reuse). BOX-BOX (OBB SAT) is
+// deliberately NOT in v1: the stage-1/2 core plus the conservation oracles
+// landed green first, and OBB SAT would drag in orientation-dependent contact
+// manifolds (face/edge cases, warm starting) that deserve their own staged
+// arc - documented as the top follow-up candidate.
+//
+// SOLVER (pinned parameters, sequential Gauss-Seidel over a freshly built
+// contact list each step - no cross-step warm starting in v1, documented):
+//   Normal impulse  : jn = -(1+e)*vn / k_n, k_n the effective inverse mass
+//                     including the angular term dot(n, I^-1(r x n) x r);
+//                     for sphere contacts r is parallel to n so the angular
+//                     term vanishes identically (kept general for boxes).
+//   Restitution     : pair e = max(e_a, e_b) (bouncier surface wins); static
+//                     contacts use world static_restitution. Gated by
+//                     RIGID_REST_THRESH: approaches slower than the threshold
+//                     take e = 0 (Box2D velocity-threshold parity) so resting
+//                     contacts never micro-bounce - this is what lets stacks
+//                     settle. MEASURED consequence: bounce witnesses must
+//                     exceed the threshold (tests drop from >= 1 m/s scale).
+//   Friction        : single tangent along the relative tangential velocity;
+//                     Coulomb clamp |jt| <= mu*jn with pair mu = sqrt(mu_a*
+//                     mu_b) (Box2D mixing precedent); static contacts use
+//                     world static_friction. Because gravity re-introduces
+//                     the approach speed every step, the first iteration's jn
+//                     equals the support impulse (~m*g*dt), so the friction
+//                     cone bound is physically correct per step without warm
+//                     starting; later iterations see a satisfied contact and
+//                     contribute ~0.
+//   Position        : slop-based projection (NOT velocity-bias Baumgarte):
+//                     corr = max(pen - RIGID_SLOP, 0) * RIGID_POS_BETA per
+//                     iteration, distributed by inverse mass, applied directly
+//                     to positions. Chosen over velocity-bias Baumgarte
+//                     because it injects NO energy (the KE-dissipation and
+//                     conservation oracles stay clean) and never overshoots
+//                     (beta <= 1 keeps pen >= slop monotonically). MEASURED
+//                     resting equilibrium (g=20, dt=1/60): beta=0.2 with 8
+//                     position iterations settles at pen ~ slop + 0.0011
+//                     (simulation evidence pinned in the campaign report).
+//   Contact gate    : strictly positive penetration only - sub-ulp residuals
+//                     never register (the rounds 77-78 MOVE_RESOLVE_EPS lesson
+//                     applied to contact building).
+// ============================================================================
+
+/// Velocity-solver iterations per step. MEASURED evidence (5-sphere column,
+/// g=20, dt=1/60): 8 iterations (the Box2D default) leave a fixed-point
+/// jitter of 10-86% of the per-step gravity increment unresolved - chains
+/// propagate support one contact per Gauss-Seidel pass without warm starting
+/// - which keeps resting speeds above the sleep floor forever. 30 iterations
+/// drop the residual to 2-5% (below the 0.05 sleep floor), letting the
+/// 5-sphere tower settle. MEASURED scaling: an 8-sphere column still carries
+/// 0.07-0.17 residuals at 30 iterations (above the sleep floor - the upper
+/// bodies wake the lower ones in a rotating cycle) and settles cleanly at 80.
+/// The pass EARLY-EXITS when a full iteration applies no impulse at all
+/// (deterministic: same world state -> same exit), so settled scenes cost a
+/// handful of passes while deep transients pay the full ceiling. Warm
+/// starting via a cross-step contact cache is the follow-up that removes the
+/// iteration-count dependence entirely.
+pub const RIGID_VEL_ITERS: u64 = 80u64
+
+/// Position-projection iterations per step. MEASURED (beta=0.2, g=20, dt=1/60):
+/// 16 iterations hold the isolated resting contact at ~slop + 0.001 (a single
+/// sphere measured 0.011120 at 8 iterations; 4 would leave ~slop + 0.0039).
+/// Pairwise projection accumulates compliance along chains regardless of the
+/// count (a 5-sphere column freezes at ~slop + 0.0085) - load-aware
+/// distribution via warm starting is the follow-up.
+pub const RIGID_POS_ITERS: u64 = 16u64
+
+/// Penetration allowance kept uncorrected (Box2D b2_linearSlop parity).
+pub const RIGID_SLOP: f32 = 0.01f32
+
+/// Baumgarte-style position projection factor per iteration (0.2 standard).
+pub const RIGID_POS_BETA: f32 = 0.2f32
+
+/// Approach-speed threshold below which restitution is suppressed (Box2D
+/// b2_velocityThreshold parity); resting contacts then take e = 0.
+pub const RIGID_REST_THRESH: f32 = 1.0f32
+
+/// Tangential-relative-speed floor below which friction is skipped (direction
+/// noise guard for sub-ulp residuals; the rounds 77-78 lesson).
+pub const RIGID_TANG_EPS: f32 = 1.0e-4f32
+
+/// One detected contact for the step. kind: 0 = sphere-sphere (b indexes the
+/// partner body), 1 = sphere-ground, 2 = sphere-static (s indexes the AABB).
+/// n points FROM the partner TOWARD body a; pen is the build-time depth.
+@derive(Copy) pub struct RbContact {
+    pub a: u64
+    pub b: u64
+    pub s: u64
+    pub kind: u64
+    pub n: Vec3
+    pub pen: f32
+}
+
+/// Sphere vs static AABB: (normal from box toward sphere center, penetration)
+/// or zero penetration when separated. The center-inside-box case is the
+/// documented degenerate path: the closest-point distance collapses to zero,
+/// so escape runs along the shallowest face (minimum escape distance over the
+/// six faces, fail-closed loud on truly empty boxes via the add-time caps).
+fn rb_sphere_aabb_pen(center: Vec3, radius: f32, box: AABB3) -> (Vec3, f32) {
+    let cx = if center.x < box.min.x { box.min.x } else { if center.x > box.max.x { box.max.x } else { center.x } }
+    let cy = if center.y < box.min.y { box.min.y } else { if center.y > box.max.y { box.max.y } else { center.y } }
+    let cz = if center.z < box.min.z { box.min.z } else { if center.z > box.max.z { box.max.z } else { center.z } }
+    let dx = center.x - cx
+    let dy = center.y - cy
+    let dz = center.z - cz
+    let d2 = dx * dx + dy * dy + dz * dz
+    if d2 > radius * radius { return (v3(0.0f32, 1.0f32, 0.0f32), 0.0f32) }
+    if d2 > 0.0f32 {
+        let dist = std.f32.sqrt(d2)
+        return (v3(dx / dist, dy / dist, dz / dist), radius - dist)
+    }
+    // Degenerate: center inside the box - shallowest-face escape.
+    let ex_lo = radius + (center.x - box.min.x)
+    let ex_hi = radius + (box.max.x - center.x)
+    let ey_lo = radius + (center.y - box.min.y)
+    let ey_hi = radius + (box.max.y - center.y)
+    let ez_lo = radius + (center.z - box.min.z)
+    let ez_hi = radius + (box.max.z - center.z)
+    let best = ex_lo
+    let mut_n = v3(-1.0f32, 0.0f32, 0.0f32)
+    if ex_hi < best { best = ex_hi; mut_n = v3(1.0f32, 0.0f32, 0.0f32) }
+    if ey_lo < best { best = ey_lo; mut_n = v3(0.0f32, -1.0f32, 0.0f32) }
+    if ey_hi < best { best = ey_hi; mut_n = v3(0.0f32, 1.0f32, 0.0f32) }
+    if ez_lo < best { best = ez_lo; mut_n = v3(0.0f32, 0.0f32, -1.0f32) }
+    if ez_hi < best { best = ez_hi; mut_n = v3(0.0f32, 0.0f32, 1.0f32) }
+    return (mut_n, best)
+}
+
+/// Current (normal, penetration) for a contact from LIVE positions - the
+/// position pass recomputes geometry because positions moved during the
+/// velocity iterations. Same gates as build time.
+fn rb_contact_geometry(w: RigidWorld, c: RbContact) -> (Vec3, f32) {
+    if c.kind == 1u64 {
+        let b = w.bodies[c.a]
+        return (v3(0.0f32, 1.0f32, 0.0f32), w.ground_y - (b.pos.y - b.radius))
+    }
+    if c.kind == 2u64 {
+        let b = w.bodies[c.a]
+        return rb_sphere_aabb_pen(b.pos, b.radius, w.statics[c.s])
+    }
+    let ba = w.bodies[c.a]
+    let bb = w.bodies[c.b]
+    let d = v3_sub(ba.pos, bb.pos)
+    let rsum = ba.radius + bb.radius
+    let d2 = v3_dot(d, d)
+    if d2 >= rsum * rsum { return (v3(0.0f32, 1.0f32, 0.0f32), 0.0f32) }
+    if d2 <= 0.0f32 { return (v3(0.0f32, 1.0f32, 0.0f32), rsum) }
+    let dist = std.f32.sqrt(d2)
+    return (v3_scale(d, 1.0f32 / dist), rsum - dist)
+}
+
+/// Build this step's contact list in deterministic order: per body (insertion
+/// order) ground then statics, then all dynamic pairs i<j. Marks had_contact
+/// on every involved body (the sleep gate reads it after the solve).
+fn rb_build_contacts(mut w: RigidWorld, mut out: Vec<RbContact>) {
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        if w.has_ground {
+            let pen = w.ground_y - (b.pos.y - b.radius)
+            if pen > 0.0f32 {
+                w.bodies[i].had_contact = true
+                out.push(RbContact { a: i, b: 0u64, s: 0u64, kind: 1u64, n: v3(0.0f32, 1.0f32, 0.0f32), pen: pen })
+            }
+        }
+        let s = 0u64
+        while s < w.statics.len() {
+            let np = rb_sphere_aabb_pen(b.pos, b.radius, w.statics[s])
+            if np.1 > 0.0f32 {
+                w.bodies[i].had_contact = true
+                out.push(RbContact { a: i, b: 0u64, s: s, kind: 2u64, n: np.0, pen: np.1 })
+            }
+            s = s + 1u64
+        }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < w.bodies.len() {
+        let k = j + 1u64
+        while k < w.bodies.len() {
+            let bj = w.bodies[j]
+            let bk = w.bodies[k]
+            let d = v3_sub(bj.pos, bk.pos)
+            let rsum = bj.radius + bk.radius
+            let d2 = v3_dot(d, d)
+            if d2 < rsum * rsum {
+                let np = if d2 <= 0.0f32 {
+                    // Concentric degenerate: fixed +Y normal, full radius sum.
+                    (v3(0.0f32, 1.0f32, 0.0f32), rsum)
+                } else {
+                    let dist = std.f32.sqrt(d2)
+                    (v3_scale(d, 1.0f32 / dist), rsum - dist)
+                }
+                w.bodies[j].had_contact = true
+                w.bodies[k].had_contact = true
+                out.push(RbContact { a: j, b: k, s: 0u64, kind: 0u64, n: np.0, pen: np.1 })
+            }
+            k = k + 1u64
+        }
+        j = j + 1u64
+    }
+}
+
+/// Angular contribution to the effective inverse mass along `dir`:
+/// dot(dir, cross(I^-1 * cross(r, dir), r)). Zero when r is parallel to dir
+/// (every sphere normal contact) - kept general for future box shapes.
+fn rb_ang_term(orient: Quat, inv_i: Vec3, r: Vec3, dir: Vec3) -> f32 {
+    let t = v3_cross(r, dir)
+    let it = rb_inv_inertia_apply(orient, inv_i, t)
+    return v3_dot(v3_cross(it, r), dir)
+}
+
+/// One Gauss-Seidel velocity iteration over one contact: normal impulse with
+/// threshold-gated restitution, then Coulomb friction clamped by mu*jn. The
+/// combined impulse applies equal-and-opposite to the pair (momentum-exact by
+/// construction). Sleeping partners act as frozen obstacles (zero inverse
+/// mass); stage 3's wake pass runs before the solve so anything active enough
+/// is already awake.
+fn rb_solve_contact_velocity(mut w: RigidWorld, c: RbContact) -> bool {
+    let ba = w.bodies[c.a]
+    // Partner state/material (kind 0 only; statics contribute zero).
+    let vb = v3(0.0f32, 0.0f32, 0.0f32)
+    let wb = v3(0.0f32, 0.0f32, 0.0f32)
+    let orient_b = quat_identity()
+    let inv_ib = v3(0.0f32, 0.0f32, 0.0f32)
+    let radius_b = 0.0f32
+    let imb = 0.0f32
+    let awake_b = false
+    let e_pair = 0.0f32
+    let mu = 0.0f32
+    if c.kind == 0u64 {
+        let bb = w.bodies[c.b]
+        awake_b = !bb.sleeping
+        if awake_b {
+            vb = bb.lin_vel
+            wb = bb.ang_vel
+            orient_b = bb.orient
+            inv_ib = bb.inv_inertia
+            radius_b = bb.radius
+            imb = bb.inv_mass
+        }
+        e_pair = std.f32.max(ba.restitution, bb.restitution)
+        mu = std.f32.sqrt(ba.friction * bb.friction)
+    } else {
+        e_pair = w.static_restitution
+        mu = w.static_friction
+    }
+    let r_a = v3_scale(c.n, -ba.radius)
+    let r_b = v3_scale(c.n, radius_b)
+    // Relative velocity at the contact point (body a minus partner).
+    let v_rel = v3_sub(v3_add(ba.lin_vel, v3_cross(ba.ang_vel, r_a)), v3_add(vb, v3_cross(wb, r_b)))
+    let vn = v3_dot(v_rel, c.n)
+    if vn > 0.0f32 { return false }
+    let k_n = ba.inv_mass + imb + rb_ang_term(ba.orient, ba.inv_inertia, r_a, c.n) + rb_ang_term(orient_b, inv_ib, r_b, c.n)
+    if k_n <= 0.0f32 { return false }
+    // Restitution threshold: slow approaches take e = 0 (rest stability).
+    let e_eff = if -vn > RIGID_REST_THRESH { e_pair } else { 0.0f32 }
+    let jn = -(1.0f32 + e_eff) * vn / k_n
+    let jn_vec = v3_scale(c.n, jn)
+    // Post-normal-impulse velocities for the friction pass.
+    let ba_lv = v3_add(ba.lin_vel, v3_scale(jn_vec, ba.inv_mass))
+    let ba_av = v3_add(ba.ang_vel, rb_inv_inertia_apply(ba.orient, ba.inv_inertia, v3_cross(r_a, jn_vec)))
+    let bb_lv = if awake_b { v3_sub(vb, v3_scale(jn_vec, imb)) } else { vb }
+    let bb_av = if awake_b { v3_sub(wb, rb_inv_inertia_apply(orient_b, inv_ib, v3_cross(r_b, jn_vec))) } else { wb }
+    let v_rel2 = v3_sub(v3_add(ba_lv, v3_cross(ba_av, r_a)), v3_add(bb_lv, v3_cross(bb_av, r_b)))
+    let vt = v3_sub(v_rel2, v3_scale(c.n, v3_dot(v_rel2, c.n)))
+    let vt_len = v3_len(vt)
+    let jt_vec = v3(0.0f32, 0.0f32, 0.0f32)
+    if vt_len > RIGID_TANG_EPS {
+        let t_dir = v3_scale(vt, 1.0f32 / vt_len)
+        let k_t = ba.inv_mass + imb + rb_ang_term(ba.orient, ba.inv_inertia, r_a, t_dir) + rb_ang_term(orient_b, inv_ib, r_b, t_dir)
+        if k_t > 0.0f32 {
+            let jt = -vt_len / k_t
+            let max_jt = mu * jn
+            let jc = if jt < -max_jt { -max_jt } else { if jt > max_jt { max_jt } else { jt } }
+            jt_vec = v3_scale(t_dir, jc)
+        }
+    }
+    // Combined impulse, equal and opposite (momentum-exact by construction).
+    let tot = v3_add(jn_vec, jt_vec)
+    if (tot.x == 0.0f32) && (tot.y == 0.0f32) && (tot.z == 0.0f32) { return false }
+    ba.lin_vel = v3_add(ba.lin_vel, v3_scale(tot, ba.inv_mass))
+    ba.ang_vel = v3_add(ba.ang_vel, rb_inv_inertia_apply(ba.orient, ba.inv_inertia, v3_cross(r_a, tot)))
+    w.bodies[c.a] = ba
+    if c.kind == 0u64 && awake_b {
+        let bb = w.bodies[c.b]
+        bb.lin_vel = v3_sub(bb.lin_vel, v3_scale(tot, bb.inv_mass))
+        bb.ang_vel = v3_sub(bb.ang_vel, rb_inv_inertia_apply(bb.orient, bb.inv_inertia, v3_cross(r_b, tot)))
+        w.bodies[c.b] = bb
+    }
+    return true
+}
+
+/// One position-projection iteration over one contact: recompute live
+/// geometry, push the pair apart beyond the slop by beta of the excess,
+/// distributed by inverse mass. Sleeping bodies take zero share (they are
+/// frozen obstacles); two sleepers in one contact are a documented no-op
+/// (spawn-time overlap is the caller's responsibility - fail-closed, no trap).
+fn rb_position_pass(mut w: RigidWorld, c: RbContact) {
+    let gp = rb_contact_geometry(w, c)
+    let n2 = gp.0
+    let pen2 = gp.1
+    if pen2 <= 0.0f32 { return }
+    let corr = (pen2 - RIGID_SLOP) * RIGID_POS_BETA
+    if corr <= 0.0f32 { return }
+    let ba = w.bodies[c.a]
+    let ima = if ba.sleeping { 0.0f32 } else { ba.inv_mass }
+    let mut_imb = 0.0f32
+    if c.kind == 0u64 {
+        let bb = w.bodies[c.b]
+        mut_imb = if bb.sleeping { 0.0f32 } else { bb.inv_mass }
+    }
+    let total = ima + mut_imb
+    if total <= 0.0f32 { return }
+    ba.pos = v3_add(ba.pos, v3_scale(n2, corr * ima / total))
+    w.bodies[c.a] = ba
+    if c.kind == 0u64 {
+        let bb = w.bodies[c.b]
+        if !bb.sleeping {
+            bb.pos = v3_sub(bb.pos, v3_scale(n2, corr * mut_imb / total))
+            w.bodies[c.b] = bb
+        }
+    }
+}
+
+// ============================================================================
+// STAGE 3 - sleeping + stacking stability.
+//
+// Sleep mirrors the physics_comp conventions (old round 214) extended to
+// rotation: a body that took part in a contact (had_contact) and stayed below
+// the linear AND angular speed thresholds for RIGID_SLEEP_TICKS consecutive
+// steps falls asleep, zeroes its velocities (clean frozen state for snapshots
+// and wake-from-rest), and skips integration entirely - gravity included.
+//
+// Wake sources (v1, documented - full contact islands are a follow-up):
+//   1. explicit impulses (rigid_apply_impulse / rigid_apply_ang_impulse);
+//   2. contact with an ACTIVE partner whose L1 speed exceeds the wake
+//      thresholds - checked BEFORE the velocity solve, so a woken body takes
+//      part in the same step's impulses. Propagation through a settled stack
+//      is gradual (one contact hop per step at best) and stops when the
+//      transferred speed drops under the threshold - the honest v1 limit of
+//      a non-island solver, pinned by the stacking test below.
+// While asleep, a body acts as a frozen obstacle (zero inverse-mass share in
+// both the velocity solve and the position projection); two sleepers sharing
+// a contact are a documented no-op (spawn overlap is the caller's job).
+// ============================================================================
+
+/// L1 linear-speed floor for sleep candidacy (physics_comp's 0.05 parity).
+pub const RIGID_LIN_SLEEP: f32 = 0.05f32
+
+/// L1 angular-speed floor for sleep candidacy (rad/s; a visibly slow spin).
+pub const RIGID_ANG_SLEEP: f32 = 0.5f32
+
+/// Consecutive quiet-contact steps before a body falls asleep (physics_comp
+/// round-214 parity: eight).
+pub const RIGID_SLEEP_TICKS: u64 = 8u64
+
+/// Wake-on-contact thresholds: an active partner faster than these (L1) wakes
+/// a sleeping contact partner. Matched to the sleep floors so a body quiet
+/// enough to sleep can never re-wake its neighbors (no oscillation).
+pub const RIGID_WAKE_LIN: f32 = 0.05f32
+
+/// Angular companion to RIGID_WAKE_LIN (see above).
+pub const RIGID_WAKE_ANG: f32 = 0.5f32
+
+/// L1 speed norm (the physics_comp convention: |x|+|y|+|z|, cheap and
+/// deterministic).
+fn rb_speed_l1(v: Vec3) -> f32 {
+    return std.f32.abs(v.x) + std.f32.abs(v.y) + std.f32.abs(v.z)
+}
+
+/// Wake pass: every sphere-sphere contact where an ACTIVE partner rouses a
+/// sleeping body (before the velocity solve, so the woken body takes part in
+/// this step's impulses). Statics and the ground never sleep and never wake
+/// anyone.
+///
+/// Two artifacts make the naive "partner speed > threshold" test wrong, and
+/// both are fixed here (MEASURED via the stacking probe - a rotating
+/// sleep/wake limit cycle otherwise):
+///   1. The pass runs AFTER integration, so every awake partner carries this
+///      step's fresh gravity kick (~g*scale*dt ~ 0.33) on top of its real
+///      motion - a merely-resting neighbor would wake every sleeper each
+///      step. The check therefore measures PERSISTENT speed: the linear
+///      velocity with exactly this step's gravity increment subtracted back
+///      out (exact for bodies that integrated; f32 residual ~ulp).
+///   2. A body woken EARLIER in this same pass has sleep-zeroed velocity and
+///      did not integrate, so the subtraction above misreads it as moving at
+///      the full gravity kick - it would wake its own neighbors in turn
+///      (cascade artifact). Only partners that were AWAKE AT STEP START (the
+///      awake_mask bitmask, bit i = bodies[i] awake before integration, so
+///      exactly the bodies that integrated) count as wake sources.
+/// Propagation through a settled stack is therefore gradual and motion-driven
+/// (one real-motion hop per step) - the honest v1 limit of a non-island
+/// solver, pinned by the stacking test.
+fn rb_wake_pass(mut w: RigidWorld, contacts: Vec<RbContact>, gravity: Vec3, dt: f32, awake_mask: u64) {
+    let i = 0u64
+    while i < contacts.len() {
+        let c = contacts[i]
+        if c.kind == 0u64 {
+            let ba = w.bodies[c.a]
+            let bb = w.bodies[c.b]
+            if ba.sleeping && rb_wake_source_active(w.bodies[c.b], gravity, dt, awake_mask, c.b) {
+                ba.sleeping = false
+                ba.sleep_ticks = 0u64
+                w.bodies[c.a] = ba
+            }
+            if bb.sleeping && rb_wake_source_active(w.bodies[c.a], gravity, dt, awake_mask, c.a) {
+                bb.sleeping = false
+                bb.sleep_ticks = 0u64
+                w.bodies[c.b] = bb
+            }
+        }
+        i = i + 1u64
+    }
+}
+
+/// True when body index `idx` is a valid wake source for a sleeping contact
+/// partner: awake at step start (integrated this step - see rb_wake_pass's
+/// artifact notes) AND persistent speed above the wake thresholds.
+fn rb_wake_source_active(p: RbBody, gravity: Vec3, dt: f32, awake_mask: u64, idx: u64) -> bool {
+    if ((awake_mask >> idx) & 1u64) == 0u64 { return false }
+    let kick = v3_scale(gravity, p.gravity_scale * dt)
+    let persistent = v3_sub(p.lin_vel, kick)
+    return (rb_speed_l1(persistent) > RIGID_WAKE_LIN) || (rb_speed_l1(p.ang_vel) > RIGID_WAKE_ANG)
+}
+
+/// Sleep bookkeeping (after the collision pass): awake bodies with a contact
+/// and sub-threshold speeds accumulate quiet ticks; RIGID_SLEEP_TICKS of them
+/// put the body to sleep with zeroed velocities. Any motion or contact-less
+/// step resets the counter. Sleeping bodies are skipped (they stay asleep
+/// until a wake source fires).
+fn rb_sleep_bookkeeping(mut w: RigidWorld) {
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        if b.sleeping {
+            i = i + 1u64
+            continue
+        }
+        if b.had_contact {
+            if (rb_speed_l1(b.lin_vel) < RIGID_LIN_SLEEP) && (rb_speed_l1(b.ang_vel) < RIGID_ANG_SLEEP) {
+                let t = b.sleep_ticks + 1u64
+                b.sleep_ticks = t
+                if t >= RIGID_SLEEP_TICKS {
+                    b.sleeping = true
+                    b.lin_vel = v3(0.0f32, 0.0f32, 0.0f32)
+                    b.ang_vel = v3(0.0f32, 0.0f32, 0.0f32)
+                }
+            } else {
+                b.sleep_ticks = 0u64
+            }
+        } else {
+            b.sleep_ticks = 0u64
+        }
+        w.bodies[i] = b
+        i = i + 1u64
+    }
+}
+
+// ============================================================================
+// STAGE 5 - state serialization surface (complete).
+//
+// PRIMARY path (landed with stage 1): rigid_snapshot/rigid_restore - exact
+// bit-for-bit deep copies, the serialization the replay/determinism oracles
+// use. The lossy net_state milli-unit state-vec idiom is deliberately NOT the
+// primary path: truncation to the milli grid cannot prove bit-identity, which
+// is precisely what this arc's determinism guarantees require.
+//
+// SECONDARY path (here): rigid_state_vec mirrors the engine's world_state_vec
+// idiom for CROSS-PEER DESYNC DIAGNOSIS only - fixed-order u64 lanes, milli
+// quantization, composable with seq_checksum for one-word-per-beat comparison
+// (the world_fingerprint pattern). Sub-milli divergence is masked by design
+// (the net_milli precedent); determinism proofs stay on rigid_snapshot.
+// ============================================================================
+
+/// Milli quantization mirroring net_state's net_milli (own copy: zero coupling
+/// to that module's internals; same formula, same determinism properties).
+fn rb_state_milli(v: f32) -> u64 {
+    return (v * 1000.0f32 + 10000000.0f32).to_i64().to_u64()
+}
+
+/// Bool lane mirroring net_flag.
+fn rb_state_flag(b: bool) -> u64 {
+    if b { return 1u64 }
+    return 0u64
+}
+
+/// Rigid-world state vector (diagnostic): fixed-order u64 lanes -
+///   header (8): tick, body_n, static_n, has_ground, milli(ground_y),
+///               milli(static_restitution), milli(static_friction), last_contacts
+///   per body (27): id, milli(pos.xyz), milli(orient.xyzw), milli(lin_vel.xyz),
+///                  milli(ang_vel.xyz), milli(radius), milli(mass),
+///                  milli(inv_mass), milli(inv_inertia.xyz), milli(restitution),
+///                  milli(friction), milli(gravity_scale), milli(ang_damp),
+///                  sleeping flag, sleep_ticks, had_contact flag
+///   per static (6): milli(min.xyz), milli(max.xyz)
+/// Insertion order throughout. LOSSY (milli grid) - desync diagnosis and
+/// fingerprint comparison only; never use for bit-identity proofs.
+pub fn rigid_state_vec(w: RigidWorld) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    out.push(w.tick)
+    out.push(w.bodies.len())
+    out.push(w.statics.len())
+    out.push(rb_state_flag(w.has_ground))
+    out.push(rb_state_milli(w.ground_y))
+    out.push(rb_state_milli(w.static_restitution))
+    out.push(rb_state_milli(w.static_friction))
+    out.push(w.last_contacts)
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        out.push(b.id)
+        out.push(rb_state_milli(b.pos.x))
+        out.push(rb_state_milli(b.pos.y))
+        out.push(rb_state_milli(b.pos.z))
+        out.push(rb_state_milli(b.orient.x))
+        out.push(rb_state_milli(b.orient.y))
+        out.push(rb_state_milli(b.orient.z))
+        out.push(rb_state_milli(b.orient.w))
+        out.push(rb_state_milli(b.lin_vel.x))
+        out.push(rb_state_milli(b.lin_vel.y))
+        out.push(rb_state_milli(b.lin_vel.z))
+        out.push(rb_state_milli(b.ang_vel.x))
+        out.push(rb_state_milli(b.ang_vel.y))
+        out.push(rb_state_milli(b.ang_vel.z))
+        out.push(rb_state_milli(b.radius))
+        out.push(rb_state_milli(b.mass))
+        out.push(rb_state_milli(b.inv_mass))
+        out.push(rb_state_milli(b.inv_inertia.x))
+        out.push(rb_state_milli(b.inv_inertia.y))
+        out.push(rb_state_milli(b.inv_inertia.z))
+        out.push(rb_state_milli(b.restitution))
+        out.push(rb_state_milli(b.friction))
+        out.push(rb_state_milli(b.gravity_scale))
+        out.push(rb_state_milli(b.ang_damp))
+        out.push(rb_state_flag(b.sleeping))
+        out.push(b.sleep_ticks)
+        out.push(rb_state_flag(b.had_contact))
+        i = i + 1u64
+    }
+    let s = 0u64
+    while s < w.statics.len() {
+        let st = w.statics[s]
+        out.push(rb_state_milli(st.min.x))
+        out.push(rb_state_milli(st.min.y))
+        out.push(rb_state_milli(st.min.z))
+        out.push(rb_state_milli(st.max.x))
+        out.push(rb_state_milli(st.max.y))
+        out.push(rb_state_milli(st.max.z))
+        s = s + 1u64
+    }
+    return out
+}
