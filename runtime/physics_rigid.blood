@@ -35,6 +35,17 @@ namespace niubee.runtime
 //                    see rigid_add_capsule; sphere/cylinder limits verified).
 //                    Capsule contact kinds 7/8/9/10 continue the numbering and
 //                    route through the box-style multi-point solver lanes.
+//   KINEMATIC (B10): ANY shape can carry the `kinematic` flag - an
+//                    infinite-mass MOVER: position/orientation integrate from
+//                    caller-set velocity lanes (rigid_set_kinematic_velocity),
+//                    gravity/damping never apply, contacts give it zero
+//                    inverse-mass share (STRUCTURAL: inv_mass = 0 rides the
+//                    solver's existing zero-share sleeper lanes - no solver
+//                    code changes, frozen sphere paths stay byte-identical),
+//                    and it never sleeps. Carried-body coupling is friction-
+//                    honest (measured + pinned); kinematic-vs-static and
+//                    kinematic-vs-kinematic are structural no-ops (both sides
+//                    immovable). See the B10 stage block for every decision.
 //   static geometry: AABB3 boxes (reused from collide3d.blood) + one optional
 //                    horizontal ground plane (has_ground/ground_y).
 //   JOINTS (B7)  : DISTANCE (bilateral rod: holds anchor separation at rest
@@ -54,8 +65,9 @@ namespace niubee.runtime
 //                    explicit warm-cache purge/remap, no wake propagation
 //                    (sleepers stay sticky - the B9 stage block records every
 //                    pinned decision and its consequences).
-//   NOT in v1    : convex hulls, kinematic bodies. Continuous
-//                    collision detection LANDED in B6 as adaptive substepping
+//   NOT in v1    : convex hulls. Kinematic bodies LANDED in B10 (the flag +
+//                    drive API + carried-body semantics; see the B10 block).
+//                    Continuous collision detection LANDED in B6 as adaptive substepping
 //                    (the B6 stage block records the measured pre-fix
 //                    tunneling evidence, the rejected speculative-contact /
 //                    TOI alternatives, and the residual gaps: cap-implied
@@ -143,9 +155,19 @@ namespace niubee.runtime
 //   B9 body/static removal API                          - LANDED (this arc:
 //      compaction + fail-closed joint refusal + cache purge/remap + no-wake
 //      sleep semantics; see the B9 block)
+//   B10 kinematic bodies                                - LANDED (this arc:
+//      infinite-mass movers on any shape - drive-lane integration, structural
+//      zero-share contact response, friction-honest carried-body coupling,
+//      never-sleep semantics, CCD/cache/joint/removal integration; see the
+//      B10 block)
 //
 // KNOWN V1 LIMITATIONS (follow-up candidates, documented not hidden):
-//   - No convex hulls, kinematic bodies. Joints LANDED in B7
+//   - No convex hulls. Kinematic bodies LANDED in B10 (their limits: no
+//     swept-shape collision against them beyond the discrete per-substep
+//     detection - a platform driven faster than the CCD cap can still pass
+//     through thin obstacles, the pre-existing cap contract; no kinematic
+//     joints/motors lane yet - joints ATTACH to kinematic bodies but cannot
+//     DRIVE them). Joints LANDED in B7
 //     (distance + hinge); their limits: no spring/stretch compliance lane,
 //     no joint limits/motors, no fixed/prismatic/ball types, no cross-step
 //     joint warm-start carry, world-fixed hinge axes only, and the frozen-
@@ -264,6 +286,19 @@ pub const RB_SHAPE_CAPSULE: u64 = 2u64
     /// True while the body took part in a detected contact during the last
     /// step (the grounded-flag parity that gates sleep bookkeeping).
     pub had_contact: bool = false
+    /// Kinematic flag (B10): an INFINITE-MASS MOVER - position/orientation
+    /// integrate from the caller-set velocity lanes (rigid_set_kinematic_
+    /// velocity), gravity and damping never touch it, contacts give it zero
+    /// inverse-mass share (it receives no impulses; dynamic partners absorb
+    /// the full response), and it NEVER sleeps (a stopped platform is a
+    /// first-class state: zero velocity, still driven). While set, `inv_mass`
+    /// is 0 and `inv_inertia` is the zero tensor - the solver's existing
+    /// zero-share lanes (the sleeper precedent) then handle contact response
+    /// STRUCTURALLY, no solver code path changes. Defaults false so every
+    /// legacy construction stays bit-identical; rigid_set_kinematic(false)
+    /// restores the add-time derived inverse quantities exactly (the
+    /// round-trip witness pins the equivalence for all three shapes).
+    pub kinematic: bool = false
 }
 
 /// The standalone rigid world. Statics are AABB3 (collide3d reuse) plus an
@@ -480,6 +515,140 @@ pub fn rigid_add_capsule(mut w: RigidWorld, id: u64, pos: Vec3, half: Vec3, radi
     return true
 }
 
+/// Dynamic inverse quantities for a body's shape (B10 kinematic->dynamic
+/// restore): the VERBATIM add-time formulas of rigid_add_sphere /
+/// rigid_add_box / rigid_add_capsule (mass/radius/half-extent inputs are
+/// immutable across a toggle, so the restore is lossless). The round-trip
+/// witness pins bit-equality against the add-derived values for all three
+/// shapes - the single-source-of-truth guard that never touches the pinned
+/// add paths themselves. Degeneracy gates (denom/moment positivity) live at
+/// add time only: with mass > 0, radius > 0 and an axis-aligned segment
+/// validated at add, the capsule moments are strictly positive by
+/// construction and the restore cannot hit them.
+fn rb_dynamic_inverses(shape: u64, mass: f32, radius: f32, half: Vec3) -> (f32, Vec3) {
+    if shape == RB_SHAPE_SPHERE {
+        // Solid sphere: I = (2/5)*m*r^2, isotropic => uniform inverse.
+        let inv_i = 2.5f32 / (mass * radius * radius)
+        return (1.0f32 / mass, v3(inv_i, inv_i, inv_i))
+    } else if shape == RB_SHAPE_BOX {
+        // Solid box diagonal-local inverse tensor (rigid_add_box's pinned
+        // derivation: Ixx = m/3*(hy^2+hz^2), cyclic).
+        let hx2 = half.x * half.x
+        let hy2 = half.y * half.y
+        let hz2 = half.z * half.z
+        let inv_ixx = 3.0f32 / (mass * (hy2 + hz2))
+        let inv_iyy = 3.0f32 / (mass * (hx2 + hz2))
+        let inv_izz = 3.0f32 / (mass * (hx2 + hy2))
+        return (1.0f32 / mass, v3(inv_ixx, inv_iyy, inv_izz))
+    }
+    // Capsule: cylinder + spherical-cap-pair split (rigid_add_capsule's
+    // pinned derivation); the non-zero half-extent component picks the axis
+    // slot exactly as the add path does.
+    let h = std.f32.sqrt(half.x * half.x + half.y * half.y + half.z * half.z)
+    let r2 = radius * radius
+    let denom = 3.0f32 * h + 2.0f32 * radius
+    let lam_c = 3.0f32 * h / denom
+    let lam_s = 2.0f32 * radius / denom
+    let i_axis = mass * (lam_c * 0.5f32 * r2 + lam_s * 0.4f32 * r2)
+    let i_perp = mass * (lam_c * (0.25f32 * r2 + h * h / 3.0f32) + lam_s * 0.4f32 * r2)
+    let inv_axis = 1.0f32 / i_axis
+    let inv_perp = 1.0f32 / i_perp
+    let inv_i = if half.x != 0.0f32 { v3(inv_axis, inv_perp, inv_perp) } else { if half.y != 0.0f32 { v3(inv_perp, inv_axis, inv_perp) } else { v3(inv_perp, inv_perp, inv_axis) } }
+    return (1.0f32 / mass, inv_i)
+}
+
+/// Toggle a body's kinematic state (B10). KINEMATIC = infinite-mass mover:
+/// position/orientation integrate from the caller-set velocity lanes, gravity
+/// and damping never apply, contacts give it zero inverse-mass share (it
+/// receives no impulses - dynamic partners absorb the full response), and it
+/// NEVER sleeps (a stopped platform is a first-class state: zero velocity,
+/// still driven - the drive lane stays live). ENABLE zeroes inv_mass /
+/// inv_inertia and clears sleep state, preserving mass/velocities/orientation
+/// (a moving dynamic body taken over mid-flight freezes its current motion
+/// under caller control). DISABLE restores the add-time derived inverse
+/// quantities EXACTLY (rb_dynamic_inverses; the round-trip witness pins
+/// bit-equality) and clears sleep state (the body re-enters the ordinary
+/// sleep pipeline). Fail-closed: missing ids refuse (false, zero state
+/// change); re-toggling the current state is a legal idempotent no-op
+/// returning true. Deterministic pure function of the inputs.
+pub fn rigid_set_kinematic(mut w: RigidWorld, id: u64, enabled: bool) -> bool {
+    let i = 0u64
+    while i < w.bodies.len() {
+        if w.bodies[i].id == id {
+            let b = w.bodies[i]
+            if enabled {
+                b.kinematic = true
+                b.inv_mass = 0.0f32
+                b.inv_inertia = v3(0.0f32, 0.0f32, 0.0f32)
+            } else {
+                let inv = rb_dynamic_inverses(b.shape, b.mass, b.radius, b.half_extents)
+                b.kinematic = false
+                b.inv_mass = inv.0
+                b.inv_inertia = inv.1
+            }
+            b.sleeping = false
+            b.sleep_ticks = 0u64
+            w.bodies[i] = b
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Set a body's velocity lanes directly (B10 kinematic drive lane; legal on
+/// dynamic bodies too - an instantaneous velocity override, the API form of
+/// the direct-field writes the suites use). On a kinematic body this IS the
+/// motion command: the next step integrates position/orientation from exactly
+/// these values (position semi-implicitly, orientation through the exact
+/// per-step exponential map - constant omega stays analytic). Sleep state is
+/// untouched (parity with direct-field writes; wake via the impulse/contact
+/// APIs - kinematic bodies never sleep, so the lane is always live for them).
+/// Fail-closed: missing ids and any NaN component refuse (false; the `x == x`
+/// gate - NaN is the only value unequal to itself, the house fail-closed idiom
+/// extended from the add-time `!(x > 0)` gates to finite-value lanes).
+pub fn rigid_set_kinematic_velocity(mut w: RigidWorld, id: u64, lin: Vec3, ang: Vec3) -> bool {
+    if !(lin.x == lin.x) { return false }
+    if !(lin.y == lin.y) { return false }
+    if !(lin.z == lin.z) { return false }
+    if !(ang.x == ang.x) { return false }
+    if !(ang.y == ang.y) { return false }
+    if !(ang.z == ang.z) { return false }
+    let i = 0u64
+    while i < w.bodies.len() {
+        if w.bodies[i].id == id {
+            let b = w.bodies[i]
+            b.lin_vel = lin
+            b.ang_vel = ang
+            w.bodies[i] = b
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Linear-only variant of rigid_set_kinematic_velocity (the explicit-stop
+/// idiom: pass the zero vector to park a platform - it stays put against
+/// gravity forever, bit-stable, and the next non-zero command moves it the
+/// very next step). Angular velocity untouched; same fail-closed gates.
+pub fn rigid_set_kinematic_linear_velocity(mut w: RigidWorld, id: u64, lin: Vec3) -> bool {
+    if !(lin.x == lin.x) { return false }
+    if !(lin.y == lin.y) { return false }
+    if !(lin.z == lin.z) { return false }
+    let i = 0u64
+    while i < w.bodies.len() {
+        if w.bodies[i].id == id {
+            let b = w.bodies[i]
+            b.lin_vel = lin
+            w.bodies[i] = b
+            return true
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
 /// Add a static AABB collider (collide3d reuse). Fails on capacity.
 pub fn rigid_add_static(mut w: RigidWorld, b: AABB3) -> bool {
     if w.statics.len() >= RIGID_MAX_STATICS { return false }
@@ -520,6 +689,15 @@ pub fn rigid_kinetic_energy(w: RigidWorld) -> f32 {
     let i = 0u64
     while i < w.bodies.len() {
         let b = w.bodies[i]
+        if b.kinematic {
+            // B10: kinematic bodies contribute ZERO to the energy budget -
+            // their motion is prescribed (a command, not a dynamical
+            // quantity), and their zero inverse-inertia lanes would divide
+            // by zero in the rotational term below. Conservation oracles in
+            // mixed worlds therefore measure the DYNAMIC subsystem only.
+            i = i + 1u64
+            continue
+        }
         let krot = 0.0f32
         if rb_is_isotropic(b.inv_inertia) {
             // Isotropic: KE_rot = 0.5*|omega|^2/inv_I, rotation-invariant.
@@ -606,6 +784,20 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
             continue
         }
         b.had_contact = false
+        if b.kinematic {
+            // B10 kinematic drive lane: PRESCRIBED motion - no gravity kick,
+            // no angular damping (the caller's velocity lanes are the exact
+            // command; damping a mover would fight it). Position/orientation
+            // integrate from them with the same semi-implicit pairing and
+            // exponential map as dynamics (exact for piecewise-constant
+            // omega - the rotating-platform oracle regime). The non-kinematic
+            // path below is byte-identical to pre-B10 stepping.
+            b.pos = v3_add(b.pos, v3_scale(b.lin_vel, dt))
+            b.orient = quat_normalize(quat_mul(rb_exp_delta(b.ang_vel, dt), b.orient))
+            w.bodies[i] = b
+            i = i + 1u64
+            continue
+        }
         // Semi-implicit Euler: velocity first (gravity scaled per body).
         b.lin_vel = v3_add(b.lin_vel, v3_scale(gravity, b.gravity_scale * dt))
         // Angular damping: omega *= max(0, 1 - damp*dt) (closed-form decay).
@@ -706,12 +898,17 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
 
 /// Apply a linear impulse (kg*m/s): delta_v = J * inv_mass. Wakes the body
 /// (sleeping bodies ignore gravity by design; an explicit impulse must reactivate
-/// them - Godot apply_impulse parity). False when the id is absent.
+/// them - Godot apply_impulse parity). False when the id is absent OR the body
+/// is kinematic (B10 fail-closed refusal: an infinite-mass mover absorbs no
+/// impulse - delta_v would be exactly zero; drive it through
+/// rigid_set_kinematic_velocity instead - the loud false beats a silent
+/// no-op-true).
 pub fn rigid_apply_impulse(mut w: RigidWorld, id: u64, imp: Vec3) -> bool {
     let i = 0u64
     while i < w.bodies.len() {
         if w.bodies[i].id == id {
             let b = w.bodies[i]
+            if b.kinematic { return false }
             b.lin_vel = v3_add(b.lin_vel, v3_scale(imp, b.inv_mass))
             b.sleeping = false
             b.sleep_ticks = 0u64
@@ -725,12 +922,15 @@ pub fn rigid_apply_impulse(mut w: RigidWorld, id: u64, imp: Vec3) -> bool {
 
 /// Apply an angular impulse (kg*m^2/s): delta_omega = I^-1 * L through the
 /// body-local diagonal tensor (world-frame L rotated into local, scaled,
-/// rotated back). Wakes the body. False when the id is absent.
+/// rotated back). Wakes the body. False when the id is absent OR the body is
+/// kinematic (B10 fail-closed refusal - same contract as the linear form;
+/// rotate a platform through rigid_set_kinematic_velocity's angular lane).
 pub fn rigid_apply_ang_impulse(mut w: RigidWorld, id: u64, ang_imp: Vec3) -> bool {
     let i = 0u64
     while i < w.bodies.len() {
         if w.bodies[i].id == id {
             let b = w.bodies[i]
+            if b.kinematic { return false }
             b.ang_vel = v3_add(b.ang_vel, rb_inv_inertia_apply(b.orient, b.inv_inertia, ang_imp))
             b.sleeping = false
             b.sleep_ticks = 0u64
@@ -869,6 +1069,7 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
         if ba.inv_inertia.x != bb.inv_inertia.x || ba.inv_inertia.y != bb.inv_inertia.y || ba.inv_inertia.z != bb.inv_inertia.z { return false }
         if ba.restitution != bb.restitution || ba.friction != bb.friction || ba.gravity_scale != bb.gravity_scale || ba.ang_damp != bb.ang_damp { return false }
         if ba.sleeping != bb.sleeping || ba.sleep_ticks != bb.sleep_ticks || ba.had_contact != bb.had_contact { return false }
+        if ba.kinematic != bb.kinematic { return false }
         i = i + 1u64
     }
     let s = 0u64
@@ -1829,8 +2030,13 @@ fn rb_wake_pass(mut w: RigidWorld, contacts: Vec<RbContact>, gravity: Vec3, dt: 
 /// artifact notes) AND persistent speed above the wake thresholds.
 fn rb_wake_source_active(p: RbBody, gravity: Vec3, dt: f32, awake_mask: u64, idx: u64) -> bool {
     if ((awake_mask >> idx) & 1u64) == 0u64 { return false }
-    let kick = v3_scale(gravity, p.gravity_scale * dt)
-    let persistent = v3_sub(p.lin_vel, kick)
+    // B10: a kinematic partner never took the gravity kick, so there is
+    // nothing to subtract back out - its stored lin_vel IS the persistent
+    // speed. Subtracting would misread a slow platform as moving at
+    // |v - g*dt| and wake every sleeper on a merely-stopped platform (the
+    // artifact-1 fix's parity extended to the drive lane). The non-kinematic
+    // evaluation below is byte-identical to pre-B10 (same ops, same order).
+    let persistent = if p.kinematic { p.lin_vel } else { v3_sub(p.lin_vel, v3_scale(gravity, p.gravity_scale * dt)) }
     return (rb_speed_l1(persistent) > RIGID_WAKE_LIN) || (rb_speed_l1(p.ang_vel) > RIGID_WAKE_ANG)
 }
 
@@ -1844,6 +2050,15 @@ fn rb_sleep_bookkeeping(mut w: RigidWorld) {
     while i < w.bodies.len() {
         let b = w.bodies[i]
         if b.sleeping {
+            i = i + 1u64
+            continue
+        }
+        if b.kinematic {
+            // B10: kinematic bodies NEVER sleep - a stopped platform is a
+            // first-class state (zero velocity, still driven: the next
+            // rigid_set_kinematic_velocity moves it the very next step, and
+            // a slept body would skip integration entirely, killing the
+            // drive lane). Sleep bookkeeping skips them outright.
             i = i + 1u64
             continue
         }
@@ -2660,7 +2875,12 @@ pub const RIGID_CCD_BUDGET_FRAC: f32 = 0.5f32
 /// body state.
 fn rb_ccd_sweep(b: RbBody, dt: f32, gravity: Vec3) -> f32 {
     let vl = v3_len(b.lin_vel)
-    let ga = v3_len(v3_scale(gravity, b.gravity_scale)) * dt
+    // B10: a kinematic body takes NO gravity acceleration term - its motion
+    // is prescribed constant velocity between steps (the drive lane), so its
+    // sweep is the linear travel plus the rotational corner bound only. Its
+    // velocity IS the sweep: fast platforms engage the gate naturally (the
+    // min-feature scan already includes every body, sleepers or not).
+    let ga = if b.kinematic { 0.0f32 } else { v3_len(v3_scale(gravity, b.gravity_scale)) * dt }
     let rot = 0.0f32
     if b.shape == RB_SHAPE_BOX {
         let h = b.half_extents
@@ -3970,6 +4190,187 @@ pub fn rigid_remove_static(mut w: RigidWorld, s: u64) -> bool {
     rb_purge_cache(mut w, false, 0u64, true, s)
     return true
 }
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B10: KINEMATIC BODIES (infinite-mass movers).
+//
+// THE GAP: moving platforms, doors, elevators and carried-body gameplay all
+// need bodies whose motion is PRESCRIBED by the caller rather than solved:
+// velocity-driven, zero mass/inertia lanes, contact response treating them as
+// infinite-mass movers. v1-B9 had none (the gap list's item #3 post-capsules:
+// "high gameplay value, moderate cost"). This stage lands the flag + drive
+// API + every interaction decided, pinned, and documented.
+//
+// REPRESENTATION (pinned: a BODY FLAG, not shape-space): `kinematic: bool`
+// on RbBody, default false (every legacy construction stays bit-identical -
+// the shape-lane precedent). Kinematic-ness is ORTHOGONAL to shape (any of
+// sphere/box/capsule can be a mover), so encoding it in the shape
+// discriminator would double the shape space and touch every dispatch; the
+// flag costs one lane and reuses the capsule arc's lesson (default-valued
+// fields extend the struct without disturbing existing literals). The
+// kinematic STATE is fully carried by the inverse lanes: inv_mass = 0 and
+// inv_inertia = the zero tensor ARE the infinite-mass representation - the
+// same encoding sleepers already use through their zero-SHARE gates, which
+// is what makes the contact response structural (below). State-vec note: no
+// new lane - milli(inv_mass) == 0 identifies kinematic bodies in the lossy
+// diagnostic vec exactly (dynamic bodies always carry inv_mass > 0 from
+// add-time validation; the round-trip restore preserves that).
+//
+// API (fail-closed, id-space shared with every other add/query API):
+//   rigid_set_kinematic(w, id, enabled)          - toggle; enable zeroes the
+//     inverse lanes + clears sleep state (mass/velocities/orientation
+//     preserved: a mid-flight takeover freezes current motion under caller
+//     control); disable restores the add-time derived inverses EXACTLY
+//     (rb_dynamic_inverses mirrors the three add formulas verbatim; the
+//     round-trip witness pins bit-equality for all three shapes - the
+//     single-source-of-truth guard without touching the pinned add paths).
+//   rigid_set_kinematic_velocity(w, id, lin, ang) - the drive lane: sets both
+//     velocity lanes; NaN components refuse fail-closed (the `x == x` gate -
+//     NaN is the only value unequal to itself, the house idiom extended from
+//     the add-time `!(x > 0)` gates to finite-value lanes). Legal on dynamic
+//     bodies too (an instantaneous override, the API form of direct-field
+//     writes); sleep state untouched (parity with direct writes).
+//   rigid_set_kinematic_linear_velocity(w, id, lin) - linear-only variant
+//     (the explicit-stop idiom: the zero vector parks a platform forever,
+//     bit-stable against gravity).
+//   rigid_apply_impulse / rigid_apply_ang_impulse REFUSE kinematic bodies
+//   (loud false - delta_v would be exactly zero; the silent no-op-true would
+//   hide caller mistakes; drive lanes are the command path).
+//
+// INTEGRATION (the drive lane): kinematic bodies skip the gravity kick AND
+// angular damping (prescribed motion is exact; damping a mover fights it),
+// then integrate position semi-implicitly from lin_vel and orientation
+// through the SAME per-step exponential map as dynamics - exact for
+// piecewise-constant omega, so a rotating platform's orientation stays an
+// analytic closed form between drive commands (the pinned oracle). The
+// non-kinematic integration path is byte-identical to pre-B10 stepping (the
+// branch is additive; sphere-only worlds never take it).
+//
+// SLEEP SEMANTICS (pinned: kinematic bodies NEVER sleep). A stopped platform
+// is a first-class gameplay state (open door, arrived elevator): zero
+// velocity, still driven - the next drive command moves it the very next
+// step. The alternative (allow sleep at zero velocity) would kill the drive
+// lane: slept bodies skip integration entirely, so a set velocity would not
+// move the body until some wake source fired - waking a kinematic body is
+// meaningless (it has no dynamic state to restore). rb_sleep_bookkeeping
+// skips them outright; sleeping stays false forever (pinned witness: a long
+// quiet run keeps sleeping=false AND a late drive command still moves the
+// body the next step). Consequence for the wake pass: a moving platform
+// wakes sleeping riders through the ordinary thresholds (below), a stopped
+// one never does.
+//
+// CONTACT RESPONSE (pinned: STRUCTURAL ZERO-SHARE - no solver code changes):
+// the inv_mass = 0 / inv_inertia = 0 encoding rides the solver's EXISTING
+// zero-share lanes (the sleeper precedent, rb_solve_box_contact's frozen-
+// obstacle gates and the position passes' total-inverse-mass split):
+//   - dynamic-vs-kinematic: the kinematic side contributes zero to k_n/k_t
+//     and receives zero impulse (its velocity updates multiply by its zero
+//     inverse quantities); the DYNAMIC partner absorbs the full response.
+//     Crucially the kinematic side's VELOCITY still enters v_rel (it is
+//     awake - never sleeping - so the solver reads its lin_vel/ang_vel):
+//     normal bias sees the approach, friction sees the relative slip. That
+//     is the whole carried-body mechanism.
+//   - kinematic-vs-static / kinematic-vs-ground: k_n = 0 (both sides zero)
+//     => no impulse; the position projection's total = 0 => no correction.
+//     CONTACTS STILL REGISTER (last_contacts observability stays honest - a
+//     caller driving a platform into a wall SEES the overlap), but the
+//     response is a structural no-op: kinematic bodies pass through statics
+//     (prescribed movers; separation is the caller's responsibility - the
+//     spawn-overlap contract extended). Decision vs refusing at build time:
+//     registering costs nothing (the no-op is the same lanes as two-sleeper
+//     contacts) and keeps the builder shape-agnostic.
+//   - kinematic-vs-kinematic: both sides zero-share => no-op contact (no
+//     relative response is possible between two infinite masses). Decision
+//     vs refusing at ADD time: add-time checks cannot prevent RUNTIME
+//     convergence (two platforms driven into each other after a clean add),
+//     so the only consistent semantics is the runtime no-op - documented,
+//     caller-owned separation.
+//   - FROZEN SPHERE PATH MANDATE honored: kinds 0/1/2 solver code is
+//     UNTOUCHED (byte-identity). A kinematic SPHERE-bodied platform rides
+//     the frozen path correctly FOR FREE (its zero inverse lanes give zero
+//     share there exactly as in the box path - verified by analysis and by
+//     the kinematic-sphere witness); the new code lives beside it (drive
+//     lane, sleep skip, wake-source fix, CCD sweep term, KE skip).
+//
+// CARRIED-BODY COUPLING (pinned: FRICTION-ONLY - physically honest, measured
+// not guessed). The existing friction solver gives carry for free: relative
+// velocity at the contact (rider vs platform surface) drives a friction
+// impulse along the tangent basis, cone-clamped to mu*pn; the rider
+// accelerates toward the platform's velocity at the physical cap mu*g (the
+// per-step normal impulse is the support impulse ~m*g*dt, so the cone bound
+// is per-step correct without warm starting - the stage-2 friction analysis
+// extended). MEASURED consequences (fixed-suite witnesses pin the bands):
+//   - steady-state carry is EXACT: once |v_rider - v_platform| collapses to
+//     ~0 the tangential residual dies and friction goes idle (vt ~ 0, no
+//     pumping); the rider co-moves bit-for-bit in velocity.
+//   - the transient slip is bounded by the friction cap: reaching platform
+//     speed v takes ~v/(mu*g) seconds and ~v^2/(2*mu*g) of relative slide -
+//     physical lag, NOT a solver defect. Position-pass coupling (rider
+//     inheriting platform displacement) was considered and REJECTED: it
+//     would teleport riders with no slip transient (unphysical for the
+//     accelerating-platform story) and duplicate what friction already does
+//     honestly; the position projection's job stays penetration resolution.
+//   - VERTICAL carry (elevator idiom) is immediate: the normal impulse is
+//     unclamped above, so a rising platform cancels the rider's approach
+//     velocity in the first iteration (no friction cap on the normal lane).
+//     Restitution caveat: pair e = max(e_a, e_b) - platform/rider materials
+//     should keep e = 0 or a fast-rising platform bounces riders off the
+//     restitution threshold (documented material contract).
+//
+// ROTATING PLATFORMS (angular velocity -> surface velocity): the drive lane's
+// ang_vel integrates through the exponential map (exact constant-omega
+// closed form), and the solver's existing v_rel = (v_a + w_a x r_a) -
+// (v_b + w_b x r_b) carries the OMEGA x r SURFACE VELOCITY at every contact
+// point for free (the same term the CCD corner sweep bounds). A rider on a
+// spinning platform gets tangential friction drive toward co-rotation; the
+// friction cone supplies BOTH the tangential acceleration and the centripetal
+// component while the rider spirals outward during the transient (measured:
+// contained within the platform extent when the centripetal demand v^2/r
+// stays under mu*g - the witness pins the regime). Angular momentum exchange
+// is bounded by construction: the platform's angular momentum is prescribed
+// (infinite mass), the rider's grows only through cone-limited friction.
+//
+// CCD INTEGRATION: kinematic bodies enter the min-feature scan like every
+// body (already true - the scan is shape/sleep-agnostic), and their sweep is
+// (|v| + rot)*dt with NO gravity acceleration term (prescribed constant
+// velocity between steps - rb_ccd_sweep's additive branch). A fast platform
+// engages the gate naturally (its velocity IS the sweep); the per-substep
+// pipeline carries riders through substeps unchanged (pinned witness:
+// high-speed platform + rider, gate active, carry holds, determinism holds).
+//
+// WARM-CACHE INTEGRATION: kinematic-dynamic contacts ride the SAME
+// (fid, kind) lifecycle automatically (kinds > 2 seed/store; the increment
+// storage is per-CONTACT, so zero-share lanes need no special handling - the
+// dynamic side's real impulses carry forward). The sleeper-drop invariant
+// never fires FOR the kinematic side (it never sleeps); a sleeping RIDER
+// still drops its records (ordinary sleeper parity). Pinned witness: cache
+// records exist for carried contacts, increments stay bounded, double-run
+// identity holds.
+//
+// JOINT INTEGRATION: joints ATTACH to kinematic bodies with NO extra
+// machinery - the joint rows read body state generically (the capsule-joint
+// precedent): the kinematic side contributes zero effective mass (inv_mass
+// = 0) and zero angular terms (zero tensor), while its PRESCRIBED velocity
+// enters c_dot - a distance joint from a moving platform DRAGS the dynamic
+// partner along the rod (the swinging-platform/elevator-rod idiom), and the
+// platform's trajectory is unaffected by the joint (infinite mass). Both
+// sides kinematic => k = 0 => structural no-op (the both-asleep contract's
+// parity). Joint position projection splits by inverse mass exactly: the
+// dynamic side absorbs the full correction. Removal of a kinematic body
+// follows the B9 compaction/purge semantics unchanged (flag-agnostic).
+//
+// ENERGY/KE ACCOUNTING: rigid_kinetic_energy SKIPS kinematic bodies (their
+// motion is prescribed, not dynamical; their zero inverse-inertia lanes would
+// divide by zero in the rotational term). Conservation oracles in mixed
+// worlds measure the DYNAMIC subsystem only - documented contract.
+//
+// DETERMINISM (paramount): every new branch is pure f32 arithmetic in fixed
+// evaluation order gated on the kinematic flag; non-kinematic worlds route
+// through byte-identical code (the additive-branch neutrality argument the
+// B5 empty-cache and B7 empty-joint lanes established). Double-run bit-
+// identity holds every step; the wasip1 leg is byte-identical (pinned by the
+// fixed suite's determinism witness + the demo dual battery).
+// ============================================================================
 
 // ============================================================================
 // STAGE 5 - state serialization surface (complete).

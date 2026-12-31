@@ -118,11 +118,15 @@ pub const SE_OP_EDIT_OPEN_NUM: u64 = 28u64
 // internal to se_play_tick, never a user opcode). Grammar:
 //   animadd   <node> <clip> <duration> <loop>     loop is 0 or 1
 //   animkey   <node> <clip> <channel> <time> <value>
+//   animkey   <node> <clip> rot <time> <x> <y> <z> <w>   (rotation arity,
+//             Arc D deepening part 6: full quaternion key; component channel
+//             words qx/qy/qz/qw stay REFUSED - the unit-invariant defect class)
 //   animclear <node> <clip>
 // Numeric tokens go through the STRICT se_parse_num gate at PARSE time (the
 // editnum field-word precedent pushed further: exponent forms, "nan"/"inf"
 // and leading "+" all fail closed as badline), and the animkey channel word
-// validates against the position-channel whitelist at parse time too.
+// validates against the position-channel whitelist at parse time too (the
+// "rot" word takes its own arity branch - see above).
 pub const SE_OP_ANIM_ADD: u64 = 29u64
 pub const SE_OP_ANIM_KEY: u64 = 30u64
 pub const SE_OP_ANIM_CLEAR: u64 = 31u64
@@ -138,7 +142,11 @@ pub const SE_OP_ANIM_CLEAR: u64 = 31u64
 // timeline-support section below and are oracle-tested directly. Grammar:
 //   animseek  <t>                     move the scrub cursor to absolute time t
 //   animkeyat <node> <clip> <channel> insert a key at the CURSOR time with the
-//                                     sampled value (first-key capture fallback)
+//                                     sampled value (first-key capture fallback;
+//                                     "rot" joins the channel words in Arc D
+//                                     deepening part 6 - the value is a full
+//                                     quaternion, slerp-sampled or captured
+//                                     from the authored orientation)
 //   animclip  <node> <clip>           pick the active clip by name
 // All three join the play lock: timeline targeting IS authoring intent, and
 // the lock freezes it uniformly until STOP (one consistent rule, no per-op
@@ -178,10 +186,18 @@ pub const SE_BADLINE: u64 = 2u64
     /// (partial literals take the default); transient dispatch record, never
     /// persisted.
     pub c: str = ""
+    /// Rotation-key numeric slots (Arc D deepening part 6): the quaternion
+    /// Z/W components, read ONLY when `c` == "rot" on an SE_OP_ANIM_KEY
+    /// command (the animkey rotation arity carries time in `num`, X in `py`,
+    /// Y in `pz`, Z here, W in `rw`). Declared defaults keep every existing
+    /// literal compiling unchanged (the `c` slot precedent); transient
+    /// dispatch record, never persisted.
+    pub rz: f32 = 0.0f32
+    pub rw: f32 = 0.0f32
 }
 
 fn se_cmd_new() -> SeCommand {
-    SeCommand { op: 0u64, a: "", b: "", num: 0.0f32, py: 0.0f32, pz: 0.0f32, c: "" }
+    SeCommand { op: 0u64, a: "", b: "", num: 0.0f32, py: 0.0f32, pz: 0.0f32, c: "", rz: 0.0f32, rw: 0.0f32 }
 }
 
 /// Split a line on spaces into owned tokens (empty tokens skipped); same
@@ -328,6 +344,40 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         return .Some(c)
     }
     if op == "animkey" {
+        // Rotation arity (Arc D deepening part 6): the "rot" channel word
+        // takes FOUR quaternion components after the time (9 tokens total:
+        // <node> <clip> rot <t> <x> <y> <z> <w>); position channels keep the
+        // 6-token form. Component channel words (qx/qy/qz/qw) stay REFUSED -
+        // se_anim_channel_ok is the POSITION whitelist and component-wise
+        // keys violate the unit-quaternion invariant at interpolated times
+        // (the slerp arc's whole point). Every numeric token takes the SAME
+        // strict se_parse_num gate; arity is exact like every other opcode.
+        // The length guard runs BEFORE the toks[3] probe (fail-closed on
+        // short lines; no out-of-bounds index).
+        if toks.len() < 4u64 { return .None }
+        if toks[3] == "rot" {
+            if toks.len() != 9u64 { return .None }
+            let t_opt = se_parse_num(toks[4])
+            if t_opt.is_none() { return .None }
+            let x_opt = se_parse_num(toks[5])
+            if x_opt.is_none() { return .None }
+            let y_opt = se_parse_num(toks[6])
+            if y_opt.is_none() { return .None }
+            let z_opt = se_parse_num(toks[7])
+            if z_opt.is_none() { return .None }
+            let w_opt = se_parse_num(toks[8])
+            if w_opt.is_none() { return .None }
+            c.op = SE_OP_ANIM_KEY
+            c.a = toks[1].clone()
+            c.b = toks[2].clone()
+            c.c = toks[3].clone()
+            c.num = t_opt ?? 0.0f32
+            c.py = x_opt ?? 0.0f32
+            c.pz = y_opt ?? 0.0f32
+            c.rz = z_opt ?? 0.0f32
+            c.rw = w_opt ?? 0.0f32
+            return .Some(c)
+        }
         if toks.len() != 6u64 { return .None }
         if !se_anim_channel_ok(toks[3]) { return .None }
         let t_opt = se_parse_num(toks[4])
@@ -366,7 +416,11 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
     }
     if op == "animkeyat" {
         if toks.len() != 4u64 { return .None }
-        if !se_anim_channel_ok(toks[3]) { return .None }
+        // The "rot" channel word joins the whitelist HERE at the grammar gate
+        // (Arc D deepening part 6): same 4-token arity as the position form -
+        // the value comes from the cursor composite (sampled slerp value or
+        // first-key capture of the authored orientation), never from tokens.
+        if toks[3] != "rot" && !se_anim_channel_ok(toks[3]) { return .None }
         c.op = SE_OP_ANIM_KEYAT
         c.a = toks[1].clone()
         c.b = toks[2].clone()
@@ -1400,11 +1454,16 @@ pub fn se_deselect(mut s: EditorSession) {
 // no rollback path is needed). The play-side consumer (se_anim_apply_play)
 // samples these clips into the INSTANCE's node tree - never back here.
 
-/// Position-channel whitelist for animation tracks (MVP): px/py/pz only.
-/// Quaternion channels are DEFERRED (component-wise lerp yields non-unit
-/// quats without slerp; rotation animation is a follow-up owning that
-/// kernel). The grammar parser, the authoring ops and si_validate's code-4
-/// gate all agree on this membership by construction.
+/// Position-channel whitelist for animation tracks: px/py/pz only. This is
+/// the SCALAR-lane membership - the animkey/animkeyat grammar gates, the
+/// scalar authoring op and si_validate's code-4 gate all agree on it by
+/// construction. The ROTATION lane (Arc D deepening part 6) deliberately does
+/// NOT join this predicate: the "rot" channel word is admitted at the GRAMMAR
+/// gates (where its arity differs) and routes to the dedicated quaternion
+/// authoring op se_anim_qkey, so se_anim_key can never create a rotation
+/// track through the scalar surface (and component channel words qx/qy/qz/qw
+/// stay refused everywhere - component-wise keys violate the unit-quaternion
+/// invariant at interpolated times, the defect class slerp exists to solve).
 pub fn se_anim_channel_ok(key: str) -> bool {
     return key == "px" || key == "py" || key == "pz"
 }
@@ -1498,6 +1557,71 @@ pub fn se_anim_key(mut s: EditorSession, move node: str, move clip: str, move ch
         out_keys.push(SiAnimKey { t: t, v: v })
     }
     s.doc.anims[ai].tracks[found_ti].keys = out_keys
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Add one ROTATION keyframe to a clip's "rot" track (Arc D deepening part
+/// 6; creating the track on first use). The quaternion twin of se_anim_key
+/// with IDENTICAL semantics: sorted insert by time, equal times place the new
+/// key BEFORE existing ones (sampling resolves duplicates to the left
+/// segment), capacity guards BEFORE any mutation (no rollback path needed),
+/// one SNAPSHOT history entry per accepted key. Refused on: negative or
+/// non-finite time, non-finite quaternion components, unknown clip, track or
+/// key capacity, history capacity. Unit norm is NOT enforced at authoring
+/// time (the strict decimal grammar admits near-unit hand-authored values
+/// like 0.70710678); the sampler normalizes its output, and si_validate
+/// gates finiteness only.
+pub fn se_anim_qkey(mut s: EditorSession, move node: str, move clip: str, t: f32, qx: f32, qy: f32, qz: f32, qw: f32) -> bool {
+    if t < 0.0f32 || !se_anim_finite(t) { return false }
+    if !se_anim_finite(qx) || !se_anim_finite(qy) || !se_anim_finite(qz) || !se_anim_finite(qw) { return false }
+    let hit = se_anim_find(s.doc, node.clone(), clip.clone())
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return false }
+    let ai = hit ?? 0u64
+    // Track lookup by the "rot" channel word (insertion order); creation
+    // appends a fresh track with an EMPTY scalar lane (shape discipline: the
+    // two key lanes never mix - si_validate's code-4 gate refuses mismatches
+    // on hand-edited documents). found_ti captures the MATCHING slot (the
+    // walk-counter defect class the se_anim_key comment pins).
+    let ti = 0u64
+    let found_t = false
+    let found_ti = 0u64
+    while ti < s.doc.anims[ai].tracks.len() {
+        if s.doc.anims[ai].tracks[ti].channel == "rot" { found_t = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found_t && s.doc.anims[ai].tracks.len() >= SE_ANIM_MAX_TRACKS { return false }
+    if found_t && s.doc.anims[ai].tracks[found_ti].qkeys.len() >= SE_ANIM_MAX_KEYS { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    if !found_t {
+        s.doc.anims[ai].tracks.push(SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: Vec.new<SiAnimQKey>() })
+        found_ti = s.doc.anims[ai].tracks.len() - 1u64
+    }
+    // Sorted insert via rebuild-and-replace (the se_anim_key idiom).
+    let qks = s.doc.anims[ai].tracks[found_ti].qkeys.clone()
+    let n = qks.len()
+    let out_keys = Vec.new<SiAnimQKey>()
+    let inserted = false
+    let i = 0u64
+    while i < n {
+        if !inserted && t <= qks[i].t {
+            out_keys.push(SiAnimQKey { t: t, x: qx, y: qy, z: qz, w: qw })
+            inserted = true
+        }
+        out_keys.push(qks[i].clone())
+        i = i + 1u64
+    }
+    if !inserted {
+        out_keys.push(SiAnimQKey { t: t, x: qx, y: qy, z: qz, w: qw })
+    }
+    s.doc.anims[ai].tracks[found_ti].qkeys = out_keys
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
         return false
@@ -1606,11 +1730,15 @@ pub fn se_anim_seek_clamp(t: f32, dur: f32) -> f32 {
 /// linear interp - the SAME kernels play mode samples through). None when the
 /// (node, clip) pair, the channel track, or the track's keys are absent - the
 /// first-key-capture fallback signal for se_anim_key_at and the "-" readout
-/// form for the panel preview. READ-ONLY by design: the timeline preview never
+/// form for the panel preview. The SCALAR surface never represents rotation
+/// (Arc D deepening part 6): the "rot" channel word returns None here even
+/// when its track exists - rotation samples through se_anim_qsample_at
+/// (quaternion output). READ-ONLY by design: the timeline preview never
 /// writes anything - applying sampled poses to the EDIT session would violate
 /// session neutrality (play mode's job); a future "preview pose" op would need
 /// to be an explicit undoable command, documented as a follow-up.
 pub fn se_anim_sample_at(d: SceneDoc, node: str, clip: str, channel: str, t: f32) -> Option<f32> {
+    if channel == "rot" { return .None }
     let hit = se_anim_find(d, node, clip)
     let have_hit = false
     if hit is .Some(_) { have_hit = true }
@@ -1661,6 +1789,85 @@ pub fn se_anim_key_at(mut s: EditorSession, move node: str, move clip: str, move
     let ok = se_anim_key(mut s, node, clip, channel, t, cv)
     if !ok { return .None }
     return .Some(cv)
+}
+
+/// Insert a ROTATION keyframe AT TIME t on (node, clip) - the timeline 'k' op
+/// for rotation tracks (Arc D deepening part 6; the quaternion twin of
+/// se_anim_key_at). Value: the SAMPLED slerp value when the "rot" track has
+/// keys, else the node's CURRENT AUTHORED ORIENTATION (the first-key CAPTURE
+/// form - SiNode carries qx/qy/qz/qw directly, so 'k' works from a totally
+/// empty clip without a prompted value; the interactive quaternion-typing
+/// buffer was investigated and rejected for this round: the numeric inline
+/// editor commits ONE f32 field at a time and four-component typing needs a
+/// new buffer mode - documented follow-up). The insert delegates to
+/// se_anim_qkey: sorted placement, equal-times-before policy, SNAP history
+/// entry and every refusal form identical by construction. Returns the
+/// INSERTED quaternion (None = refused; the document stays untouched).
+pub fn se_anim_key_at_q(mut s: EditorSession, move node: str, move clip: str, t: f32) -> Option<Quat> {
+    let samp = se_anim_qsample_at(s.doc, node.clone(), clip.clone(), t)
+    if samp is .Some(q) {
+        let qq = q
+        let ok = se_anim_qkey(mut s, node, clip, t, qq.x, qq.y, qq.z, qq.w)
+        if !ok { return .None }
+        return .Some(qq)
+    }
+    // First-key capture: the node's current authored orientation.
+    let nidx = se_find(s.doc, node.clone())
+    if nidx.is_none() { return .None }
+    let ni = nidx ?? 0u64
+    let nd = s.doc.nodes[ni].clone()
+    let ok = se_anim_qkey(mut s, node, clip, t, nd.qx, nd.qy, nd.qz, nd.qw)
+    if !ok { return .None }
+    return .Some(Quat { x: nd.qx, y: nd.qy, z: nd.qz, w: nd.qw })
+}
+
+// ------------------------------------------------- Orientation extraction ---
+
+/// Basis (axis images as columns) back to a unit quaternion, trace-based
+/// branch selection (Arc D deepening part 6): the play witness reads the
+/// sampled orientation BACK OUT of the instance's node tree, where it lives
+/// as a basis (NtNode.t.basis) rather than quaternion components. Convention
+/// follows the engine's quat_to_mat4 layout exactly (column j = image of axis
+/// j; the round-86 sign corrections apply - the packed-scene suite pins the
+/// same convention against authored transforms; this module cannot share that
+/// private helper, so the corrected form is restated here and oracle-tested
+/// directly against basis_from_quat round trips). The result may carry either
+/// hemisphere sign (a basis encoding is sign-blind); callers comparing
+/// orientations compare through the basis round trip, never raw components.
+pub fn se_basis_to_quat(b: Basis) -> Quat {
+    let tr = b.x.x + b.y.y + b.z.z
+    if tr > 0.0f32 {
+        let s = std.f32.sqrt(tr + 1.0f32) * 2.0f32
+        return Quat {
+            x: (b.y.z - b.z.y) / s,
+            y: (b.z.x - b.x.z) / s,
+            z: (b.x.y - b.y.x) / s,
+            w: 0.25f32 * s,
+        }
+    } else if b.x.x > b.y.y && b.x.x > b.z.z {
+        let s = std.f32.sqrt(1.0f32 + b.x.x - b.y.y - b.z.z) * 2.0f32
+        return Quat {
+            x: 0.25f32 * s,
+            y: (b.x.y + b.y.x) / s,
+            z: (b.x.z + b.z.x) / s,
+            w: (b.y.z - b.z.y) / s,
+        }
+    } else if b.y.y > b.z.z {
+        let s = std.f32.sqrt(1.0f32 + b.y.y - b.x.x - b.z.z) * 2.0f32
+        return Quat {
+            x: (b.x.y + b.y.x) / s,
+            y: 0.25f32 * s,
+            z: (b.y.z + b.z.y) / s,
+            w: (b.z.x - b.x.z) / s,
+        }
+    }
+    let s = std.f32.sqrt(1.0f32 + b.z.z - b.x.x - b.y.y) * 2.0f32
+    return Quat {
+        x: (b.z.x + b.x.z) / s,
+        y: (b.z.y + b.y.z) / s,
+        z: 0.25f32 * s,
+        w: (b.x.y - b.y.x) / s,
+    }
 }
 
 // ------------------------------------------------- Undo / redo ---
@@ -1811,6 +2018,13 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
         return if ok { SE_OK } else { SE_REFUSED }
     }
     if cmd.op == SE_OP_ANIM_KEY {
+        // Rotation arity (Arc D deepening part 6): the "rot" channel word
+        // routes to the quaternion authoring op; the scalar surface never
+        // accepts it (se_anim_key refuses - one track shape per lane).
+        if cmd.c == "rot" {
+            let ok = se_anim_qkey(mut s, cmd.a.clone(), cmd.b.clone(), cmd.num, cmd.py, cmd.pz, cmd.rz, cmd.rw)
+            return if ok { SE_OK } else { SE_REFUSED }
+        }
         let ok = se_anim_key(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone(), cmd.num, cmd.py)
         return if ok { SE_OK } else { SE_REFUSED }
     }
@@ -1973,15 +2187,88 @@ pub fn se_anim_value_at(tr: SiAnimTrack, t: f32) -> f32 {
     return tr.keys[n - 1u64].v
 }
 
+/// One rotation keyframe as a Quat (identity-shaped helper; the components
+/// pass through UNCHANGED - exact-key-hit pins demand bit-exactness).
+fn se_qkey_quat(k: SiAnimQKey) -> Quat {
+    return Quat { x: k.x, y: k.y, z: k.z, w: k.w }
+}
+
+/// Slerp sample of one ROTATION track at clip-local time `t` (Arc D deepening
+/// part 6): the rotation twin of se_anim_value_at with the SAME end-clamp,
+/// equal-times-left-segment and duplicate-time semantics, but interpolating
+/// through quat_slerp (shortest arc + near-parallel linear fallback - the
+/// skin/animation arc's pinned kernel, REUSED not reimplemented) instead of
+/// component lerp: component-wise lerp of unit keys yields non-unit quats at
+/// interpolated times, the very defect this lane exists to solve.
+/// Exact key hits (u == 0: key times, clamped ends, duplicate-left segments)
+/// return the stored key quaternion BIT-EXACTLY (the skin arc's endpoint-
+/// pinning precedent - no normalization touches them); interpolated samples
+/// pass through quat_normalize, so the output is unit-norm even for hand-
+/// edited non-unit keys. Empty qkeys return identity defensively - validation
+/// refuses empty rotation tracks before play starts.
+pub fn se_anim_qvalue_at(tr: SiAnimTrack, t: f32) -> Quat {
+    let n = tr.qkeys.len()
+    if n == 0u64 { return quat_identity() }
+    if t <= tr.qkeys[0].t { return se_qkey_quat(tr.qkeys[0]) }
+    if t >= tr.qkeys[n - 1u64].t { return se_qkey_quat(tr.qkeys[n - 1u64]) }
+    let i = 0u64
+    while i + 1u64 < n {
+        let ka = tr.qkeys[i]
+        let kb = tr.qkeys[i + 1u64]
+        if t >= ka.t && t <= kb.t {
+            let span = kb.t - ka.t
+            if span <= 0.0f32 { return se_qkey_quat(ka) }
+            let u = (t - ka.t) / span
+            return quat_normalize(quat_slerp(se_qkey_quat(ka), se_qkey_quat(kb), u))
+        }
+        i = i + 1u64
+    }
+    return se_qkey_quat(tr.qkeys[n - 1u64])
+}
+
+/// Sample the clip's ROTATION track at RAW time `t` (Arc D deepening part 6):
+/// the quaternion twin of se_anim_sample_at - same clip/track resolution,
+/// same se_anim_time_at loop-wrap/clamp-hold kernel, then se_anim_qvalue_at
+/// slerp interpolation. None when the (node, clip) pair or the "rot" track is
+/// absent, or when its qkeys are empty (the first-key-capture fallback signal
+/// for se_anim_key_at_q and the "-" readout form for the panel preview).
+pub fn se_anim_qsample_at(d: SceneDoc, node: str, clip: str, t: f32) -> Option<Quat> {
+    let hit = se_anim_find(d, node, clip)
+    let have_hit = false
+    if hit is .Some(_) { have_hit = true }
+    if !have_hit { return .None }
+    let ai = hit ?? 0u64
+    let a = d.anims[ai]
+    let ti = 0u64
+    let found = false
+    let found_ti = 0u64
+    while ti < a.tracks.len() {
+        if a.tracks[ti].channel == "rot" { found = true; found_ti = ti }
+        ti = ti + 1u64
+    }
+    if !found { return .None }
+    let tr = a.tracks[found_ti]
+    if tr.qkeys.len() == 0u64 { return .None }
+    let lt = se_anim_time_at(a, t)
+    return .Some(se_anim_qvalue_at(tr, lt))
+}
+
 /// Sample every clip of the play instance at its current time and WRITE the
-/// sampled values into the INSTANCE's node-tree local transforms (position
-/// channels only - the MVP whitelist). Target resolution walks the instance's
-/// PackedScene record table (node ids = record indices, ps_to_tree order) and
-/// then the nt table by id (robustness over the id==index assumption); an
-/// unresolvable target is SKIPPED (unreachable for validated docs - the
-/// code-4 gate refuses play on orphaned clips - but fail-safe, never panic).
-/// Two clips driving the same channel of the same node resolve LAST-WRITE-
-/// WINS in document order (deterministic; documented MVP semantics).
+/// sampled values into the INSTANCE's node-tree local transforms: position
+/// channels write the local ORIGIN components; rotation tracks (Arc D deepening
+/// part 6) sample through quat_slerp and write the local BASIS via
+/// basis_from_quat - the local transform is the right write target because
+/// world transforms chain through parents (nt_world_transform folds the local
+/// basis into every descendant's world matrix), so animating a child rotates
+/// it under its parent exactly like a mainstream engine's node animation.
+/// Target resolution walks the instance's PackedScene record table (node ids =
+/// record indices, ps_to_tree order) and then the nt table by id (robustness
+/// over the id==index assumption); an unresolvable target is SKIPPED
+/// (unreachable for validated docs - the code-4 gate refuses play on orphaned
+/// clips - but fail-safe, never panic). Two clips driving the same channel of
+/// the same node resolve LAST-WRITE-WINS in document order (deterministic;
+/// documented MVP semantics - extending naturally to rotation: a later clip's
+/// rot track overwrites the basis).
 fn se_anim_apply_play(mut p: SePlay) {
     if p.anims.len() == 0u64 { return }
     let raw_t = p.ticks.to_f32() * TICK_DT
@@ -2023,13 +2310,23 @@ fn se_anim_apply_play(mut p: SePlay) {
         let ti = 0u64
         while ti < a.tracks.len() {
             let tr = a.tracks[ti].clone()
-            let v = se_anim_value_at(tr, t)
-            if tr.channel == "px" {
-                p.eng.nt.nodes[nt_idx].t.origin.x = v
-            } else if tr.channel == "py" {
-                p.eng.nt.nodes[nt_idx].t.origin.y = v
-            } else if tr.channel == "pz" {
-                p.eng.nt.nodes[nt_idx].t.origin.z = v
+            if tr.channel == "rot" {
+                // Rotation track (Arc D deepening part 6): slerp sample ->
+                // local BASIS write. The scalar lane is untouched (a rot
+                // track's keys vec is empty by shape discipline), and the
+                // basis write leaves the origin alone - position and rotation
+                // channels compose independently on one node.
+                let q = se_anim_qvalue_at(tr, t)
+                p.eng.nt.nodes[nt_idx].t.basis = basis_from_quat(q)
+            } else {
+                let v = se_anim_value_at(tr, t)
+                if tr.channel == "px" {
+                    p.eng.nt.nodes[nt_idx].t.origin.x = v
+                } else if tr.channel == "py" {
+                    p.eng.nt.nodes[nt_idx].t.origin.y = v
+                } else if tr.channel == "pz" {
+                    p.eng.nt.nodes[nt_idx].t.origin.z = v
+                }
             }
             ti = ti + 1u64
         }

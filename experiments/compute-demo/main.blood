@@ -1,0 +1,223 @@
+namespace compute.demo
+
+// Arc C compute deepening demo: the visible end-to-end proof of the host
+// lane's first GPU-COMPUTE surface - an input f32 buffer runs through the
+// fixed per-element transform kernel (out[i] = in[i]*2+1) via ONE compute
+// dispatch and reads back through a dedicated staging buffer. In-binary pins
+// follow the mrt-demo/shader-demo precedent: greppable "compute-demo:" witness
+// lines + element-wise EXACT f32 oracles (the transform is exact for integral
+// inputs below 2^24 - multiply-by-2 and add-1 both round-trip, so no tolerance
+// is needed) + a count-guard non-vacuity witness (the output tail keeps its
+// sentinel) + a double-run determinism check + a distinct-input witness + an
+// invalid-input fail-closed battery + a raw LE-f32 artifact for cross-run
+// byte-identity.
+//
+// The demo exercises the compute lane's documented contract (render3d_common.h's
+// compute section records the full design): the module/pipeline/buffers are
+// created LAZILY on the first call (counter-gated; the R117 failure contract),
+// the element count travels in a struct{count: u32} uniform (arrayLength would
+// return the FULL bound size, not n), the readback uses the R99 submit->map->
+// poll->copy->unmap ordering through a dedicated CopyDst|MapRead staging buffer,
+// and the lane is INDEPENDENT of the render resources (an initialized host's
+// device+queue is all it needs - no atlas/scene/cap-bit dependency).
+// Deterministic: no clock, no RNG - every output is a pure function of its input.
+
+/// Elements transformed. NOT a workgroup multiple (the kernel's workgroup size
+/// is 64): ceil(200/64)=4 workgroups = 256 threads, and the kernel's count
+/// guard (gid.x >= params.count) stops at 200 - threads 200..255 stay inert.
+const CD_N: u64 = 200u64
+
+/// Output-buffer length (> CD_N). The tail [CD_N, CD_OUT) keeps its pre-fill
+/// sentinel: the CALLER-SIDE count-contract witness - the end-to-end path
+/// (dispatch + readback) delivers EXACTLY CD_N transformed values and no extra
+/// value leaks past the requested count into the caller's buffer. (The GPU-side
+/// count guard gid.x >= params.count is structural WGSL hygiene; the MVP entry
+/// reads back exactly n values, so the guard's effect is not separately
+/// observable here - documented honestly.)
+const CD_OUT: u64 = 256u64
+
+/// Sentinel pre-fill for the output buffer (distinctive; the kernel must
+/// overwrite [0, CD_N) and MUST NOT touch the tail).
+const CD_SENTINEL: f32 = -999.0f32
+
+/// Raw artifact path (LE f32 bits of the output buffer); the check script
+/// compares byte-identity across two independent process runs.
+const CD_ARTIFACT: str = "/tmp/compute-demo-out.bin"
+
+pub fn main() -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Entry points cannot list extern host services in needs; provide them
+    // here (the mrt-demo precedent). The compute lane needs the host (init)
+    // and the depth-3d service (the hd_compute_transform wrapper) ONLY - no
+    // render-tex/render-light dependency (the lane is render-independent).
+    provide { niubee.host.NiubeeHost } {
+        provide { niubee.host.NiubeeDepth3d } {
+            run()?
+        }
+    }
+}
+
+fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    if niubee.host.NiubeeHost.nh_init_offscreen(64, 64) <= 0 {
+        dbg("compute-demo: offscreen init failed")
+        return 1u8
+    }
+
+    // ---- Input: in[i] = i (f32). Oracle: out[i] = 2*i+1 (EXACT f32). --------
+    let input = Vec.new<f32>()
+    let i = 0u64
+    while i < CD_N {
+        input.push(i.to_f32())
+        i = i + 1u64
+    }
+    let wg = (CD_N + 63u64) / 64u64
+    dbg("compute-demo: n=${CD_N} workgroups=${wg}")
+
+    // ---- Dispatch + readback (the output pre-filled with the sentinel). -----
+    let out = Vec.filled<f32>(CD_OUT, CD_SENTINEL)
+    if !niubee.host.hd_compute_transform(input.view_of(), mut out) {
+        dbg("compute-demo: compute refused")
+        return 1u8
+    }
+
+    // ---- Oracle A: EXACT per-element transform over [0, CD_N). --------------
+    let mism = 0u64
+    let ai = 0u64
+    while ai < CD_N {
+        let exp = input[ai] * 2.0f32 + 1.0f32
+        if out[ai] != exp { mism = mism + 1u64 }
+        ai = ai + 1u64
+    }
+    dbg("compute-demo: oracle mismatches=${mism}")
+    if mism != 0u64 {
+        dbg("compute-demo: oracle broken")
+        return 1u8
+    }
+    // Palette-style probe witnesses (exact values, greppable by the check).
+    let p0 = check_elem(out, 0u64, 1.0f32, "i=0")
+    let p1 = check_elem(out, 1u64, 3.0f32, "i=1")
+    let p199 = check_elem(out, 199u64, 399.0f32, "i=199")
+    if !p0 || !p1 || !p199 {
+        return 1u8
+    }
+
+    // ---- Oracle B: caller-side COUNT CONTRACT (the tail keeps the sentinel).
+    // The end-to-end path delivers EXACTLY CD_N transformed values; the output
+    // tail [CD_N, CD_OUT) must still hold the sentinel (no extra value leaks
+    // past the requested count into the caller's buffer). NON-VACUITY: the kept
+    // count must be exactly CD_OUT - CD_N (a zero would mean the entry wrote
+    // past n OR the sentinel was never set).
+    let kept = 0u64
+    let gi = CD_N
+    while gi < CD_OUT {
+        if out[gi] == CD_SENTINEL { kept = kept + 1u64 }
+        gi = gi + 1u64
+    }
+    dbg("compute-demo: guard kept=${kept} sentinel=${CD_SENTINEL}")
+    if kept != CD_OUT - CD_N {
+        dbg("compute-demo: count-contract witness vacuous or broken")
+        return 1u8
+    }
+
+    // ---- Oracle C: determinism (a second run is element-wise identical). ----
+    let out2 = Vec.filled<f32>(CD_OUT, CD_SENTINEL)
+    if !niubee.host.hd_compute_transform(input.view_of(), mut out2) {
+        dbg("compute-demo: determinism compute refused")
+        return 1u8
+    }
+    let ddiff = 0u64
+    let di = 0u64
+    while di < CD_OUT {
+        if out[di] != out2[di] { ddiff = ddiff + 1u64 }
+        di = di + 1u64
+    }
+    dbg("compute-demo: determinism diff=${ddiff}")
+    if ddiff != 0u64 {
+        dbg("compute-demo: determinism broken")
+        return 1u8
+    }
+
+    // ---- Oracle D: distinct input -> distinct output (the kernel computes). --
+    // in2[i] = 3i+1 -> out3[i] = 6i+3 (a DIFFERENT exact sequence; the +1 keeps
+    // in2 from coinciding with in at i=0 - 3*0 == 0 would make out3[0]==out[0]
+    // and weaken the changed-count witness to CD_N-1). Every element must differ
+    // from the first run's AND match its own closed form.
+    let input2 = Vec.new<f32>()
+    let ii = 0u64
+    while ii < CD_N {
+        input2.push(ii.to_f32() * 3.0f32 + 1.0f32)
+        ii = ii + 1u64
+    }
+    let out3 = Vec.filled<f32>(CD_OUT, CD_SENTINEL)
+    if !niubee.host.hd_compute_transform(input2.view_of(), mut out3) {
+        dbg("compute-demo: distinct compute refused")
+        return 1u8
+    }
+    let changed = 0u64
+    let ci = 0u64
+    while ci < CD_N {
+        if out3[ci] != out[ci] { changed = changed + 1u64 }
+        ci = ci + 1u64
+    }
+    dbg("compute-demo: distinct changed=${changed}")
+    if changed != CD_N {
+        dbg("compute-demo: distinct-input witness broken")
+        return 1u8
+    }
+    let dmis = 0u64
+    let dj = 0u64
+    while dj < CD_N {
+        let exp = input2[dj] * 2.0f32 + 1.0f32
+        if out3[dj] != exp { dmis = dmis + 1u64 }
+        dj = dj + 1u64
+    }
+    dbg("compute-demo: distinct oracle mismatches=${dmis}")
+    if dmis != 0u64 {
+        dbg("compute-demo: distinct oracle broken")
+        return 1u8
+    }
+
+    // ---- Oracle E: invalid-input fail-closed (local gates refuse pre-FFI). ---
+    // Undersized output: `out` shorter than the input count.
+    let small = Vec.filled<f32>(100u64, 0.0f32)
+    if niubee.host.hd_compute_transform(input.view_of(), mut small) {
+        dbg("compute-demo: undersized out LEAKED (contract broken)")
+        return 1u8
+    }
+    // Oversized input: above HD_COMPUTE_MAX_ELEMS (65536).
+    let big = Vec.new<f32>()
+    let bi = 0u64
+    while bi < 65537u64 {
+        big.push(bi.to_f32())
+        bi = bi + 1u64
+    }
+    let bigout = Vec.filled<f32>(65537u64, 0.0f32)
+    if niubee.host.hd_compute_transform(big.view_of(), mut bigout) {
+        dbg("compute-demo: oversized input LEAKED (contract broken)")
+        return 1u8
+    }
+    dbg("compute-demo: invalid input refused")
+
+    // ---- Raw artifact (LE f32 bits of the output buffer; cross-run identity).
+    let bytes = Vec.new<u8>()
+    let yi = 0u64
+    while yi < CD_OUT {
+        bytes.push_u32_le(out[yi].to_bits())
+        yi = yi + 1u64
+    }
+    dbg("compute-demo: artifact bytes=${bytes.len()}")
+    std.sys.Fs.write(CD_ARTIFACT, bytes)?
+    dbg("compute-demo: wrote ${CD_ARTIFACT}")
+
+    dbg("compute-demo: ALL GREEN")
+    return 0u8
+}
+
+/// Element-wise EXACT oracle probe at index `idx`: out[idx] must equal `expect`
+/// exactly (the transform is exact for these integral inputs). Prints a
+/// greppable witness line; returns true only on an exact match.
+fn check_elem(out: [f32], idx: u64, expect: f32, tag: str) -> bool {
+    let got = out[idx]
+    let ok = got == expect
+    dbg("compute-demo: probe ${tag} out=${got} expect=${expect} ok=${ok}")
+    return ok
+}

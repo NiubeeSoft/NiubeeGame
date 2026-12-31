@@ -2061,3 +2061,538 @@ test "scene-editor: key-insertion-at-cursor - sampled value, first-key capture, 
     assert se_undo(mut s)
     assert se_save_text(s) == pre_text
 }
+
+// ------------------------------------------------- Stage: rotation channels (slerp) ---
+// Arc D deepening part 6: quaternion ROTATION tracks with proper SLERP
+// interpolation. The slerp kernel is REUSED from runtime/quaternion.blood
+// (quat_slerp - shortest arc + near-parallel linear fallback, pinned by its
+// own suite); this stage owns the track shape (SiAnimQKey in the qkeys lane),
+// the grammar arity ("rot" channel word), the sampling twin (se_anim_qvalue_at
+// / se_anim_qsample_at), the authoring op (se_anim_qkey), the timeline
+// composite (se_anim_key_at_q), the basis-extraction witness kernel
+// (se_basis_to_quat) and the play application (local BASIS writes). All
+// additive; the standing tests above are unchanged.
+
+/// Element-wise quaternion closeness (NEVER folded hashes - the house rule,
+/// quaternion comparisons especially): per-component |a-b| <= tol.
+fn se_t_qclose(a: f32, b: f32, tol: f32) -> bool {
+    let d = a - b
+    return d <= tol && d >= -tol
+}
+
+fn se_t_qapprox(qa: Quat, qb: Quat, tol: f32) -> bool {
+    return se_t_qclose(qa.x, qb.x, tol) && se_t_qclose(qa.y, qb.y, tol) && se_t_qclose(qa.z, qb.z, tol) && se_t_qclose(qa.w, qb.w, tol)
+}
+
+/// The hand-computed quarter-turn fixture: identity -> 90 degrees about Y.
+/// 0.70710678 is the strict-gate decimal form of sin/cos(45deg) (the f32
+/// bits round-trip through JSON exactly - pinned below).
+fn se_t_rot_track() -> SiAnimTrack {
+    let qks = Vec.new<SiAnimQKey>()
+    qks.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qks.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 })
+    return SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qks }
+}
+
+test "scene-editor: rot grammar parses with exact arity, component channels stay refused, se_apply dispatches" {
+    // Accepted rotation form: <node> <clip> rot <t> <x> <y> <z> <w>.
+    let c1 = se_parse_command("animkey Box spin rot 0 0 0 0 1")
+    if c1 is .Some(v) {
+        assert v.op == SE_OP_ANIM_KEY && v.a == "Box" && v.b == "spin" && v.c == "rot"
+        assert v.num == 0.0f32 && v.py == 0.0f32 && v.pz == 0.0f32 && v.rz == 0.0f32 && v.rw == 1.0f32
+    } else { assert false }
+    let c2 = se_parse_command("animkey Box spin rot 0.5 0 0.70710678 0 0.70710678")
+    if c2 is .Some(v) {
+        assert v.c == "rot" && v.num == 0.5f32 && v.py == 0.0f32 && v.pz == 0.70710678f32 && v.rz == 0.0f32 && v.rw == 0.70710678f32
+    } else { assert false }
+    // animkeyat accepts the rot channel word at the SAME 4-token arity.
+    let c3 = se_parse_command("animkeyat Box spin rot")
+    if c3 is .Some(v) { assert v.op == SE_OP_ANIM_KEYAT && v.c == "rot" } else { assert false }
+    // Malformed rotation arity fails closed (8 tokens missing w, 10 tokens
+    // extra, 4 tokens bare, and the POSITION arity carrying rot).
+    if se_parse_command("animkey Box spin rot 0 0 0 0").is_some() { assert false }
+    if se_parse_command("animkey Box spin rot 0 0 0 0 1 0").is_some() { assert false }
+    if se_parse_command("animkey Box spin rot").is_some() { assert false }
+    if se_parse_command("animkey Box spin rot 0 0").is_some() { assert false }
+    if se_parse_command("animkeyat Box spin rot extra").is_some() { assert false }
+    // Component channel words STAY refused everywhere (the unit-invariant
+    // defect class - qx/qy/qz/qw are node FIELDS, never animation channels).
+    if se_parse_command("animkey Box spin qx 0 0").is_some() { assert false }
+    if se_parse_command("animkey Box spin qz 0 1").is_some() { assert false }
+    if se_parse_command("animkeyat Box spin qw").is_some() { assert false }
+    // The STRICT numeric gate covers every rotation component (exponent form,
+    // nan word fail closed as badline).
+    if se_parse_command("animkey Box spin rot 0 0 1e5 0 1").is_some() { assert false }
+    if se_parse_command("animkey Box spin rot 0 nan 0 0 1").is_some() { assert false }
+    // Negative time PARSES (strict grammar admits the sign) but the OP refuses
+    // it - the parse/op responsibility split (the animkey precedent).
+    let cneg = se_parse_command("animkey Box spin rot -1 0 0 0 1")
+    if cneg.is_none() { assert false }
+    // se_apply dispatches the rotation form to the quaternion authoring op.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let ca = se_parse_command("animadd Box spin 1 0")
+    assert se_apply(mut s, ca ?? se_cmd_new()) == SE_OK
+    assert se_apply(mut s, c1 ?? se_cmd_new()) == SE_OK
+    assert s.doc.anims[0].tracks.len() == 1u64
+    assert s.doc.anims[0].tracks[0].channel == "rot"
+    assert s.doc.anims[0].tracks[0].keys.len() == 0u64
+    assert s.doc.anims[0].tracks[0].qkeys.len() == 1u64
+    assert se_apply(mut s, c2 ?? se_cmd_new()) == SE_OK
+    assert s.doc.anims[0].tracks[0].qkeys.len() == 2u64
+    // Refusal forms through se_apply: unknown node, unknown clip - doc untouched.
+    let cg = se_parse_command("animkey Ghost spin rot 0 0 0 0 1")
+    assert se_apply(mut s, cg ?? se_cmd_new()) == SE_REFUSED
+    let ck = se_parse_command("animkey Box nope rot 0 0 0 0 1")
+    assert se_apply(mut s, ck ?? se_cmd_new()) == SE_REFUSED
+    assert s.doc.anims[0].tracks[0].qkeys.len() == 2u64
+    // The scalar surface NEVER accepts the rot channel word (one track shape
+    // per lane; se_anim_channel_ok is the position whitelist).
+    let s2 = se_new()
+    assert se_add(mut s2, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Box".clone(), "spin".clone(), 1.0f32, false)
+    assert se_anim_key(mut s2, "Box".clone(), "spin".clone(), "rot".clone(), 0.0f32, 1.0f32) == false
+    assert s2.doc.anims[0].tracks.len() == 0u64
+    // Negative-time rotation key refused by the OP (parse accepted the token).
+    assert se_anim_qkey(mut s2, "Box".clone(), "spin".clone(), -1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32) == false
+    assert s2.doc.anims[0].tracks.len() == 0u64
+    // Non-finite components refused.
+    let nan = 0.0f32 / 0.0f32
+    assert se_anim_qkey(mut s2, "Box".clone(), "spin".clone(), 0.0f32, nan, 0.0f32, 0.0f32, 1.0f32) == false
+    assert se_anim_qkey(mut s2, "Box".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, nan) == false
+    assert s2.doc.anims[0].tracks.len() == 0u64
+}
+
+test "scene-editor: si_validate code 4 gates rotation-track forms fail-closed" {
+    // Clean doc with a VALID rotation clip: zero diagnostics.
+    let ok = se_anim_code4_base()
+    ok.anims.push(SiAnim { node: "N".clone(), name: "spin".clone(), duration: 1.0f32, is_loop: false, tracks: vec1_rot() })
+    assert se_valid(ok)
+    // Rot track with EMPTY qkeys.
+    let d1 = se_anim_code4_base()
+    let tr_empty = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: Vec.new<SiAnimQKey>() }
+    d1.anims.push(SiAnim { node: "N".clone(), name: "c".clone(), duration: 1.0f32, is_loop: false, tracks: vec1_track(tr_empty) })
+    assert si_validate(d1).len() == 1u64
+    // Shape mismatch: rot track carrying SCALAR keys.
+    let d2 = se_anim_code4_base()
+    let sk = Vec.new<SiAnimKey>()
+    sk.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    let tr_mixed = SiAnimTrack { channel: "rot".clone(), keys: sk.clone(), qkeys: se_t_rot_track().qkeys }
+    d2.anims.push(SiAnim { node: "N".clone(), name: "c".clone(), duration: 1.0f32, is_loop: false, tracks: vec1_track(tr_mixed) })
+    assert si_validate(d2).len() == 1u64
+    // Shape mismatch: position track carrying qkeys.
+    let d3 = se_anim_code4_base()
+    let tr_shape = SiAnimTrack { channel: "px".clone(), keys: sk.clone(), qkeys: se_t_rot_track().qkeys }
+    d3.anims.push(SiAnim { node: "N".clone(), name: "c".clone(), duration: 1.0f32, is_loop: false, tracks: vec1_track(tr_shape) })
+    assert si_validate(d3).len() == 1u64
+    // Descending qkey times.
+    let d4 = se_anim_code4_base()
+    let qks4 = Vec.new<SiAnimQKey>()
+    qks4.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qks4.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    let tr4 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qks4 }
+    d4.anims.push(SiAnim { node: "N".clone(), name: "c".clone(), duration: 2.0f32, is_loop: false, tracks: vec1_track(tr4) })
+    let v4 = si_validate(d4)
+    assert v4.len() == 1u64 && v4[0].code == 4u64
+    // Negative qkey time + non-finite component.
+    let d5 = se_anim_code4_base()
+    let qks5 = Vec.new<SiAnimQKey>()
+    qks5.push(SiAnimQKey { t: -1.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    let tr5 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qks5 }
+    d5.anims.push(SiAnim { node: "N".clone(), name: "c".clone(), duration: 2.0f32, is_loop: false, tracks: vec1_track(tr5) })
+    assert si_validate(d5).len() == 1u64
+    let nan = 0.0f32 / 0.0f32
+    let d6 = se_anim_code4_base()
+    let qks6 = Vec.new<SiAnimQKey>()
+    qks6.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: nan, z: 0.0f32, w: 1.0f32 })
+    let tr6 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qks6 }
+    d6.anims.push(SiAnim { node: "N".clone(), name: "c".clone(), duration: 2.0f32, is_loop: false, tracks: vec1_track(tr6) })
+    assert si_validate(d6).len() == 1u64
+    // Near-unit NON-unit keys are legal data (unit norm NOT enforced at the
+    // gate - the sampler normalizes its output; documented decision).
+    let d7 = se_anim_code4_base()
+    let qks7 = Vec.new<SiAnimQKey>()
+    qks7.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.5f32, z: 0.0f32, w: 0.5f32 })
+    let tr7 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qks7 }
+    d7.anims.push(SiAnim { node: "N".clone(), name: "c".clone(), duration: 1.0f32, is_loop: false, tracks: vec1_track(tr7) })
+    assert se_valid(d7)
+    // PLAY refuses on malformed rotation clips (the fail-closed chain).
+    let meshes = Vec.new<Mesh>()
+    if se_play_begin(d4, meshes).is_some() { assert false }
+    if se_play_begin(ok, meshes).is_none() { assert false }
+}
+
+/// One-track vector helper (no local closures - the house rule).
+fn vec1_track(move tr: SiAnimTrack) -> Vec<SiAnimTrack> {
+    let out = Vec.new<SiAnimTrack>()
+    out.push(tr)
+    return out
+}
+
+/// The quarter-turn fixture as a one-track vector.
+fn vec1_rot() -> Vec<SiAnimTrack> {
+    return vec1_track(se_t_rot_track())
+}
+
+test "scene-editor: slerp sampling - exact key hits, clamps, hand-computed quarter-turns, unit invariant" {
+    // Fixture: identity -> 90 degrees about Y over [0, 1]. Hand-computed
+    // slerp values (exact math, f32 tolerance 1e-5): the 4D angle between the
+    // keys is acos(0.70710678) = 45deg (HALF the rotation angle), so u maps
+    // linearly onto rotation angle: u=0.25 -> 22.5deg about Y ->
+    // (0, sin 11.25deg, 0, cos 11.25deg) = (0, 0.19509032, 0, 0.98078528);
+    // u=0.5 -> 45deg about Y -> (0, 0.38268343, 0, 0.92387953).
+    let tr = se_t_rot_track()
+    // Exact key hits return the stored quaternion BIT-EXACTLY (the u==0 fast
+    // path - no normalization touches them; the skin arc's pinning precedent).
+    let q0 = se_anim_qvalue_at(tr, 0.0f32)
+    assert q0.x == 0.0f32 && q0.y == 0.0f32 && q0.z == 0.0f32 && q0.w == 1.0f32
+    let q1 = se_anim_qvalue_at(tr, 1.0f32)
+    assert q1.y == 0.70710678f32 && q1.w == 0.70710678f32
+    // Clamped ends hold the end keys exactly.
+    let qb = se_anim_qvalue_at(tr, -5.0f32)
+    assert qb.w == 1.0f32 && qb.y == 0.0f32
+    let qe = se_anim_qvalue_at(tr, 100.0f32)
+    assert qe.y == 0.70710678f32 && qe.w == 0.70710678f32
+    // Quarter-point midpoint (the TEETH pin: component lerp would give
+    // y=0.18737 here - off by 0.0077, far outside 1e-5).
+    let m25 = se_anim_qvalue_at(tr, 0.25f32)
+    assert se_t_qapprox(m25, Quat { x: 0.0f32, y: 0.19509032f32, z: 0.0f32, w: 0.98078528f32 }, 1.0e-5)
+    // Half-point midpoint.
+    let m50 = se_anim_qvalue_at(tr, 0.5f32)
+    assert se_t_qapprox(m50, Quat { x: 0.0f32, y: 0.38268343f32, z: 0.0f32, w: 0.92387953f32 }, 1.0e-5)
+    // Unit-norm invariant across a dyadic sweep (component lerp of unit keys
+    // violates this at interpolated times - the defect class slerp solves).
+    let us = Vec.new<f32>()
+    us.push(0.1f32); us.push(0.25f32); us.push(0.375f32); us.push(0.5f32)
+    us.push(0.625f32); us.push(0.75f32); us.push(0.9f32)
+    let i = 0u64
+    while i < us.len() {
+        let u = us[i]
+        let q = se_anim_qvalue_at(tr, u)
+        let l = std.f32.sqrt(q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w)
+        assert se_t_qclose(l, 1.0f32, 1.0e-6)
+        i = i + 1u64
+    }
+    // Composition property: q(0.25) composed with itself doubles the angle to
+    // q(0.5) (great-circle symmetry - trig-free structural pin).
+    let comp = quat_mul(m25, m25)
+    assert se_t_qapprox(comp, m50, 1.0e-5)
+    // Shortest arc: the midpoint stays on the identity side (w > 0).
+    assert m50.w > 0.0f32
+    // Hemisphere flip: the OPPOSITE-hemisphere target key takes the short way
+    // (identical result to the direct pair - exercises quat_slerp's sign
+    // handling, the reuse dependency the import arc's teeth check pinned).
+    let qks_neg = Vec.new<SiAnimQKey>()
+    qks_neg.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qks_neg.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: -0.70710678f32, z: 0.0f32, w: -0.70710678f32 })
+    let tr_neg = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qks_neg }
+    let mn = se_anim_qvalue_at(tr_neg, 0.25f32)
+    assert se_t_qapprox(mn, m25, 1.0e-6)
+    // Near-parallel fallback branch (dot > 0.9995): linear blend + normalize -
+    // unit norm pinned there (speed constancy NOT claimed, the quaternion
+    // suite's documented approximation).
+    let qks_near = Vec.new<SiAnimQKey>()
+    qks_near.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qks_near.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.0005f32, z: 0.0f32, w: 1.0f32 })
+    let tr_near = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qks_near }
+    let near_mid = se_anim_qvalue_at(tr_near, 0.5f32)
+    let nl = std.f32.sqrt(near_mid.x * near_mid.x + near_mid.y * near_mid.y + near_mid.z * near_mid.z + near_mid.w * near_mid.w)
+    assert se_t_qclose(nl, 1.0f32, 1.0e-6)
+    assert near_mid.y > 0.0f32 && near_mid.y < 0.001f32
+    // Duplicate-time policy (mirrors the scalar lane): a directly-built track
+    // whose FIRST two keys share a time resolves every sample at/below that
+    // time to the LEFT key exactly (clamp + left-segment dominance).
+    let qks_dup = Vec.new<SiAnimQKey>()
+    qks_dup.push(SiAnimQKey { t: 0.5f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qks_dup.push(SiAnimQKey { t: 0.5f32, x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 })
+    qks_dup.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 })
+    let tr_dup = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qks_dup }
+    let dq = se_anim_qvalue_at(tr_dup, 0.5f32)
+    assert dq.w == 1.0f32 && dq.y == 0.0f32
+    // Empty qkeys: identity defensive (validation refuses empty tracks before
+    // play starts - unreachable for live instances).
+    let tr_empty = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: Vec.new<SiAnimQKey>() }
+    let eq = se_anim_qvalue_at(tr_empty, 0.5f32)
+    assert eq.w == 1.0f32
+    // Determinism: two independently-built copies of the SAME data sample
+    // identically element-wise across probe times (pure function of
+    // (track, time), no hidden state).
+    let tr_copy = se_t_rot_track()
+    let probe_times = Vec.new<f32>()
+    probe_times.push(0.0f32); probe_times.push(0.13f32); probe_times.push(0.25f32)
+    probe_times.push(0.5f32); probe_times.push(0.87f32); probe_times.push(1.0f32); probe_times.push(2.5f32)
+    let j = 0u64
+    while j < probe_times.len() {
+        let t = probe_times[j]
+        let v1 = se_anim_qvalue_at(tr, t)
+        let v2 = se_anim_qvalue_at(tr_copy, t)
+        assert v1.x == v2.x && v1.y == v2.y && v1.z == v2.z && v1.w == v2.w
+        j = j + 1u64
+    }
+}
+
+test "scene-editor: se_basis_to_quat round-trips through basis_from_quat on every branch" {
+    // The extraction kernel reads orientations back OUT of instance bases
+    // (the play witness). Contract: basis_from_quat(se_basis_to_quat(b))
+    // reproduces b element-wise (sign-blind - a basis encoding carries q and
+    // -q identically), on authored transforms across all four branches.
+    // Branch 1 (trace > 0): identity and the quarter-turn fixture.
+    let id_b = basis_from_quat(quat_identity())
+    let id_q = se_basis_to_quat(id_b)
+    assert se_t_qapprox(id_q, quat_identity(), 1.0e-6) || se_t_qapprox(id_q, Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: -1.0f32 }, 1.0e-6)
+    let rt_id = basis_from_quat(id_q)
+    assert rt_id.x.x == id_b.x.x && rt_id.x.y == id_b.x.y && rt_id.x.z == id_b.x.z
+    assert rt_id.y.x == id_b.y.x && rt_id.y.y == id_b.y.y && rt_id.y.z == id_b.y.z
+    assert rt_id.z.x == id_b.z.x && rt_id.z.y == id_b.z.y && rt_id.z.z == id_b.z.z
+    let q90 = Quat { x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 }
+    let b90 = basis_from_quat(q90)
+    let q90_out = se_basis_to_quat(b90)
+    assert se_t_qapprox(q90_out, q90, 1.0e-5) || se_t_qapprox(q90_out, Quat { x: 0.0f32, y: -0.70710678f32, z: 0.0f32, w: -0.70710678f32 }, 1.0e-5)
+    let rt90 = basis_from_quat(q90_out)
+    assert rt90.x.x == b90.x.x && rt90.x.y == b90.x.y && rt90.x.z == b90.x.z
+    assert rt90.y.x == b90.y.x && rt90.y.y == b90.y.y && rt90.y.z == b90.y.z
+    assert rt90.z.x == b90.z.x && rt90.z.y == b90.z.y && rt90.z.z == b90.z.z
+    // Branch 2 (x-largest, trace <= 0): 180 degrees about X -> q=(1,0,0,0).
+    let qx180 = Quat { x: 1.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+    let bx = basis_from_quat(qx180)
+    let qx_out = se_basis_to_quat(bx)
+    assert se_t_qapprox(qx_out, qx180, 1.0e-5) || se_t_qapprox(qx_out, Quat { x: -1.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }, 1.0e-5)
+    let rtx = basis_from_quat(qx_out)
+    assert rtx.x.x == bx.x.x && rtx.y.y == bx.y.y && rtx.z.z == bx.z.z
+    // Branch 3 (y-largest): 180 degrees about Y -> q=(0,1,0,0).
+    let qy180 = Quat { x: 0.0f32, y: 1.0f32, z: 0.0f32, w: 0.0f32 }
+    let by = basis_from_quat(qy180)
+    let qy_out = se_basis_to_quat(by)
+    assert se_t_qapprox(qy_out, qy180, 1.0e-5) || se_t_qapprox(qy_out, Quat { x: 0.0f32, y: -1.0f32, z: 0.0f32, w: 0.0f32 }, 1.0e-5)
+    let rty = basis_from_quat(qy_out)
+    assert rty.x.x == by.x.x && rty.y.y == by.y.y && rty.z.z == by.z.z
+    // Branch 4 (z-largest): 180 degrees about Z -> q=(0,0,1,0).
+    let qz180 = Quat { x: 0.0f32, y: 0.0f32, z: 1.0f32, w: 0.0f32 }
+    let bz = basis_from_quat(qz180)
+    let qz_out = se_basis_to_quat(bz)
+    assert se_t_qapprox(qz_out, qz180, 1.0e-5) || se_t_qapprox(qz_out, Quat { x: 0.0f32, y: 0.0f32, z: -1.0f32, w: 0.0f32 }, 1.0e-5)
+    let rtz = basis_from_quat(qz_out)
+    assert rtz.x.x == bz.x.x && rtz.x.y == bz.x.y && rtz.x.z == bz.x.z
+    assert rtz.y.x == bz.y.x && rtz.y.y == bz.y.y && rtz.y.z == bz.y.z
+    assert rtz.z.x == bz.z.x && rtz.z.y == bz.z.y && rtz.z.z == bz.z.z
+    // General oblique rotation: axis (1,2,2)/3, 1.1 radians.
+    let qg = quat_from_axis_angle(v3(1.0f32, 2.0f32, 2.0f32), 1.1f32)
+    let bg = basis_from_quat(qg)
+    let qg_out = se_basis_to_quat(bg)
+    assert se_t_qapprox(qg_out, qg, 1.0e-5) || se_t_qapprox(qg_out, Quat { x: -qg.x, y: -qg.y, z: -qg.z, w: -qg.w }, 1.0e-5)
+    let rtg = basis_from_quat(qg_out)
+    assert rtg.x.x == bg.x.x && rtg.x.y == bg.x.y && rtg.x.z == bg.x.z
+    assert rtg.y.x == bg.y.x && rtg.y.y == bg.y.y && rtg.y.z == bg.y.z
+    assert rtg.z.x == bg.z.x && rtg.z.y == bg.z.y && rtg.z.z == bg.z.z
+}
+
+test "scene-editor: play samples rotation into the INSTANCE basis; session byte-untouched; physics boundary" {
+    // Animated node WITH a physics body: the load-bearing boundary witness,
+    // MORE visible with rotation than R124's position slide - the mesh spins
+    // while the body falls straight (bodies keep their own simulated life;
+    // animation drives RENDERED transforms only).
+    let s = se_new()
+    assert se_add(mut s, "Door".clone(), "_".clone(), 0.0f32, 4.0f32, 0.0f32)
+    assert se_set_field(mut s, 0u64, "has_body".clone(), 1.0f32)
+    assert se_anim_add(mut s, "Door".clone(), "swing".clone(), 1.0f32, false)
+    assert se_anim_qkey(mut s, "Door".clone(), "swing".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s, "Door".clone(), "swing".clone(), 1.0f32, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32)
+    // A plain sibling AFTER the animated target: the name-resolution walk must
+    // land on the TARGET, not the last record (the defect class the multi-node
+    // scenario witness caught - single-node runs mask it).
+    assert se_add(mut s, "Other".clone(), "_".clone(), 7.0f32, 7.0f32, 0.0f32)
+    let meshes = Vec.new<Mesh>()
+    // Pre-play witnesses (neutrality inputs).
+    let before = se_save_text(s)
+    let hist_before = s.hist.pos
+    let sel_before = s.selected
+    let dirty_before = s.dirty
+    let begun = se_play_begin(s.doc.clone(), meshes)
+    if begun.is_none() { assert false }
+    let p = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf = p
+    if begun is .Some(v) { pf = v }
+    assert pf.anims.len() == 1u64
+    // Frame 0 samples t=0: the authored initial state - the instance basis is
+    // the IDENTITY basis element-wise (exact key hit -> basis_from_quat of
+    // the stored identity, bit-identical to the instantiate-time basis).
+    let _r0 = se_play_tick(mut pf)
+    let b0 = pf.eng.nt.nodes[0].t.basis
+    let idb = basis_identity()
+    assert b0.x.x == idb.x.x && b0.x.y == idb.x.y && b0.x.z == idb.x.z
+    assert b0.y.x == idb.y.x && b0.y.y == idb.y.y && b0.y.z == idb.y.z
+    assert b0.z.x == idb.z.x && b0.z.y == idb.z.y && b0.z.z == idb.z.z
+    // MID-SAMPLE readback through the extraction kernel: tick 16 samples at
+    // t=15*TICK_DT ~= 0.25 -> hand-computed 22.5deg about Y within 1e-5
+    // (the slerp write reached the tree - witnessed element-wise, never a
+    // folded hash).
+    let i = 0u64
+    while i < 15u64 {
+        let _r = se_play_tick(mut pf)
+        i = i + 1u64
+    }
+    let qmid = se_basis_to_quat(pf.eng.nt.nodes[0].t.basis)
+    assert se_t_qapprox(qmid, Quat { x: 0.0f32, y: 0.19509032f32, z: 0.0f32, w: 0.98078528f32 }, 1.0e-5) || se_t_qapprox(qmid, Quat { x: 0.0f32, y: -0.19509032f32, z: 0.0f32, w: -0.98078528f32 }, 1.0e-5)
+    // CLAMP-HOLD past the duration: the LAST sample lands at t >= 1 -> the
+    // final key EXACTLY -> the instance basis equals basis_from_quat of the
+    // stored key BIT-FOR-BIT (same function, same input bits).
+    let j = 0u64
+    while j < 46u64 {
+        let _r = se_play_tick(mut pf)
+        j = j + 1u64
+    }
+    let qend = Quat { x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 }
+    let bend = basis_from_quat(qend)
+    let bl = pf.eng.nt.nodes[0].t.basis
+    assert bl.x.x == bend.x.x && bl.x.y == bend.x.y && bl.x.z == bend.x.z
+    assert bl.y.x == bend.y.x && bl.y.y == bend.y.y && bl.y.z == bend.y.z
+    assert bl.z.x == bend.z.x && bl.z.y == bend.z.y && bl.z.z == bend.z.z
+    // The NODE ORIGIN stayed at the spawn position (rotation writes the
+    // BASIS, never the origin - channels compose independently; the BODY
+    // below fell while the mesh spun in place above it).
+    let org0 = nt_world_transform(pf.eng.nt, 0u64) ?? transform_identity()
+    assert org0.origin.x == 0.0f32 && org0.origin.y == 4.0f32 && org0.origin.z == 0.0f32
+    // PHYSICS BOUNDARY: the body fell under gravity (dynamic layer alive) but
+    // its X/Z stayed at the spawn position - animation did NOT move the body
+    // even though the mesh rotated above it.
+    let body = pf.eng.phy.bodies[0]
+    assert body.pos.y < 4.0f32
+    assert body.pos.x == 0.0f32
+    assert body.pos.z == 0.0f32
+    // The unanimated sibling kept its authored transform EXACTLY.
+    let other_b = pf.eng.nt.nodes[1].t.basis
+    let oidb = basis_identity()
+    assert other_b.x.x == oidb.x.x && other_b.y.y == oidb.y.y && other_b.z.z == oidb.z.z
+    let org_other = nt_world_transform(pf.eng.nt, 1u64) ?? transform_identity()
+    assert org_other.origin.x == 7.0f32
+    // DETERMINISM: a second instance from the SAME doc lands bit-identically
+    // after the same tick count (element-wise exact).
+    let begun2 = se_play_begin(s.doc.clone(), meshes)
+    if begun2.is_none() { assert false }
+    let p2 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf2 = p2
+    if begun2 is .Some(v) { pf2 = v }
+    let k = 0u64
+    while k < 61u64 {
+        let _r = se_play_tick(mut pf2)
+        k = k + 1u64
+    }
+    let b2 = pf2.eng.nt.nodes[0].t.basis
+    assert b2.x.x == bl.x.x && b2.x.y == bl.x.y && b2.x.z == bl.x.z
+    assert b2.y.x == bl.y.x && b2.y.y == bl.y.y && b2.y.z == bl.y.z
+    assert b2.z.x == bl.z.x && b2.z.y == bl.z.y && b2.z.z == bl.z.z
+    // NEUTRALITY (load-bearing): session doc/history/selection/dirty are
+    // byte/state identical after the ROTATED play cycle - play wrote the
+    // INSTANCE's node tree, never the session.
+    assert se_save_text(s) == before
+    assert s.hist.pos == hist_before
+    assert s.selected == sel_before
+    assert s.dirty == dirty_before
+}
+
+test "scene-editor: rotation undo/redo byte-exact; JSON compat for rotation docs" {
+    // Undo/redo fidelity over the rotation authoring sequence (SNAP entries):
+    // undo-all restores the pre-authoring document byte-for-byte; redo-all
+    // restores the final one.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let pre_text = se_save_text(s)
+    assert se_anim_add(mut s, "Box".clone(), "spin".clone(), 1.0f32, false)
+    assert se_anim_qkey(mut s, "Box".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s, "Box".clone(), "spin".clone(), 1.0f32, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32)
+    // A position key alongside: mixed-lane clips round-trip together.
+    assert se_anim_key(mut s, "Box".clone(), "spin".clone(), "px".clone(), 0.0f32, 0.0f32)
+    let final_text = se_save_text(s)
+    // Three SNAP entries (anim_add + two qkeys) + one scalar key SNAP undo
+    // down to the post-add state; the ADD itself is a fifth (CMD) entry.
+    assert se_undo(mut s)
+    assert se_undo(mut s)
+    assert se_undo(mut s)
+    assert se_undo(mut s)
+    assert se_save_text(s) == pre_text
+    assert se_redo(mut s)
+    assert se_redo(mut s)
+    assert se_redo(mut s)
+    assert se_redo(mut s)
+    assert se_save_text(s) == final_text
+    // JSON COMPAT: old v3 documents (no qkeys lane anywhere) decode leniently
+    // with empty rotation; new docs round-trip BYTE-EXACTLY with the near-unit
+    // components preserved element-wise (never a folded hash).
+    let text1 = se_save_text(s)
+    let reopened = se_open_text(text1)
+    if reopened.is_none() { assert false }
+    let rs = reopened ?? se_new()
+    assert se_save_text(rs) == text1
+    let tr = rs.doc.anims[0].tracks[0]
+    assert tr.channel == "rot"
+    assert tr.qkeys.len() == 2u64
+    assert tr.keys.len() == 0u64
+    assert tr.qkeys[1].y == 0.70710678f32 && tr.qkeys[1].w == 0.70710678f32
+    // Legacy v1/v2 seeds STILL migrate (regression guard).
+    let v2 = "{\"version\":2,\"nodes\":[],\"statics\":[],\"boxes\":[]}"
+    let m2 = si_load_migrated(v2)
+    if m2.is_none() { assert false }
+    let m2d = m2 ?? si_doc_new()
+    assert m2d.version == SI_VER_CURRENT && m2d.anims.len() == 0u64
+}
+
+test "scene-editor: key-insertion-at-cursor for rotation - sampled slerp, capture fallback, refusal no-trace" {
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "spin".clone(), 1.0f32, false)
+    assert se_anim_qkey(mut s, "Box".clone(), "spin".clone(), 0.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert se_anim_qkey(mut s, "Box".clone(), "spin".clone(), 1.0f32, 0.0f32, 0.70710678f32, 0.0f32, 0.70710678f32)
+    let pre_text = se_save_text(s)
+    // SAMPLED insert: midpoint t=0.5 -> hand-computed 45deg about Y within
+    // 1e-5; the qkeys grow to 3 with the new key at the sorted position.
+    let q1 = se_anim_key_at_q(mut s, "Box".clone(), "spin".clone(), 0.5f32)
+    if q1.is_none() { assert false }
+    let qv = q1 ?? quat_identity()
+    assert se_t_qapprox(qv, Quat { x: 0.0f32, y: 0.38268343f32, z: 0.0f32, w: 0.92387953f32 }, 1.0e-5)
+    let tr = s.doc.anims[0].tracks[0]
+    assert tr.qkeys.len() == 3u64
+    assert tr.qkeys[1].t == 0.5f32
+    assert se_t_qclose(tr.qkeys[1].y, 0.38268343f32, 1.0e-5)
+    // PERSISTENCE: the inserted key survives save -> load byte-exactly
+    // (element-wise: sorted position + sampled value).
+    let text1 = se_save_text(s)
+    let reopened = se_open_text(text1)
+    if reopened.is_none() { assert false }
+    let rs = reopened ?? se_new()
+    assert se_save_text(rs) == text1
+    let rtr = rs.doc.anims[0].tracks[0]
+    assert rtr.qkeys.len() == 3u64
+    assert rtr.qkeys[1].t == 0.5f32
+    // CAPTURE FALLBACK: a clip WITHOUT a rot track captures the node's CURRENT
+    // AUTHORED ORIENTATION ('k' works from a totally empty clip). Author a
+    // non-identity orientation on the node first (setfield qy/qw - each a SNAP
+    // entry), add a SECOND clip carrying no tracks yet, and measure the
+    // capture-phase undo window from here.
+    assert se_set_field(mut s, 0u64, "qy".clone(), 0.70710678f32)
+    assert se_set_field(mut s, 0u64, "qw".clone(), 0.70710678f32)
+    assert se_anim_add(mut s, "Box".clone(), "hold".clone(), 1.0f32, false)
+    let cap_pre_text = se_save_text(s)
+    let q2 = se_anim_key_at_q(mut s, "Box".clone(), "hold".clone(), 0.25f32)
+    if q2.is_none() { assert false }
+    let cv = q2 ?? quat_identity()
+    assert cv.y == 0.70710678f32 && cv.w == 0.70710678f32
+    assert s.doc.anims[1].tracks.len() == 1u64
+    assert s.doc.anims[1].tracks[0].channel == "rot"
+    assert s.doc.anims[1].tracks[0].qkeys.len() == 1u64
+    assert s.doc.anims[1].tracks[0].qkeys[0].t == 0.25f32
+    // REFUSAL FORMS leave the document untouched (text equality): unknown
+    // node, unknown clip, negative time. The SCALAR composite refuses rot too
+    // (one surface per lane).
+    let before = se_save_text(s)
+    assert se_anim_key_at_q(mut s, "Ghost".clone(), "spin".clone(), 0.5f32).is_none()
+    assert se_anim_key_at_q(mut s, "Box".clone(), "ghost".clone(), 0.5f32).is_none()
+    assert se_anim_key_at_q(mut s, "Box".clone(), "spin".clone(), -1.0f32).is_none()
+    assert se_anim_key_at(mut s, "Box".clone(), "spin".clone(), "rot".clone(), 0.5f32).is_none()
+    assert se_save_text(s) == before
+    // UNDO fidelity: the capture insert recorded ONE SNAP entry - undoing it
+    // restores cap_pre_text byte-for-byte (the refusal no-trace proof above
+    // already shows the refusals recorded NOTHING).
+    assert se_undo(mut s)
+    assert se_save_text(s) == cap_pre_text
+    let _ = pre_text
+}

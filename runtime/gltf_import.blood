@@ -77,9 +77,15 @@ namespace niubee.runtime
 //   time world transform render displaced unless the exporter bakes it into
 //   the ibm (documented constraint; the witnessed assets use identity).
 // - Sparse accessors refuse (GLTF_E_SPARSE).
-// - Primitive modes other than TRIANGLES (0) refuse (GLTF_E_MODE). NOTE the
-//   spec default: an ABSENT mode means POINTS (4), which therefore also
-//   refuses - exporters must state mode explicitly (all generator assets do).
+// - Primitive modes other than TRIANGLES (4) refuse (GLTF_E_MODE): the mesh
+//   lane renders triangles only, so POINTS (0), LINES (1), LINE_LOOP (2),
+//   LINE_STRIP (3), TRIANGLE_STRIP (5), TRIANGLE_FAN (6) and unknown enums
+//   all fail closed (strip/fan triangulation is a documented deferral). Per
+//   spec an ABSENT mode means TRIANGLES (default 4), so absent is ACCEPTED -
+//   the parse normalizes absence to 4. (History: this enum was once INVERTED
+//   against glTF 2.0 - accepting 0 where the spec says POINTS and refusing 4
+//   where the spec says TRIANGLES - which refused every spec-conformant
+//   external file; the flip is pinned by the interop witness tests.)
 // - Point/line/wireframe rendering: out of scope (mesh lane is triangles).
 // - Node scale in the SceneDoc export: SceneDoc/SiNode carries translation +
 //   quaternion only, so gltf_to_scene_doc DROPS scale (documented lossy
@@ -155,7 +161,9 @@ namespace niubee.runtime
 //   9  GLTF_E_COMPONENT   unsupported componentType for the role
 //  10  GLTF_E_ATYPE       unsupported accessor type / dimension mismatch
 //  11  GLTF_E_SPARSE      sparse accessor present (OUT v1)
-//  12  GLTF_E_MODE        non-triangle (or absent=POINTS) primitive mode
+//  12  GLTF_E_MODE        non-TRIANGLES primitive mode (spec enums 0-3, 5-6
+//                         or unknown values; an ABSENT mode defaults to
+//                         TRIANGLES per spec and is ACCEPTED)
 //  13  GLTF_E_NO_POSITION POSITION attribute missing
 //  14  GLTF_E_EMPTY_PRIM  zero-count accessor in a primitive
 //  15  GLTF_E_INDEX       node/mesh/material/scene/child index out of range
@@ -446,7 +454,8 @@ struct GtAcc {
 
 @derive(Copy)
 struct GtPrim {
-    /// -1 = absent (spec default POINTS -> refuses).
+    /// Primitive mode enum; normalized to the spec default TRIANGLES (4)
+    /// when the JSON field is ABSENT (glTF 2.0: mode defaults to 4).
     pub mode: i64
     /// Accessor indices (-1 = attribute absent).
     pub apos: i64
@@ -1262,7 +1271,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                 }
                                 if pen is .Some(pentry) {
                                     if gt_obj_ext_refuse(pentry, mut err) { return .None }
-                                    let prim = GtPrim { mode: -1i64, apos: -1i64, anrm: -1i64, auv: -1i64, ajnt: -1i64, awgt: -1i64, ignored: 0u64, idx: -1i64, mat: -1i64 }
+                                    let prim = GtPrim { mode: 4i64, apos: -1i64, anrm: -1i64, auv: -1i64, ajnt: -1i64, awgt: -1i64, ignored: 0u64, idx: -1i64, mat: -1i64 }
                                     let md = pentry.get("mode")
                                     if md.is_some() {
                                         if md is .Some(mv) {
@@ -2612,8 +2621,9 @@ fn gt_pad_zero(mut v: Vec<Vec3>, n: u64) {
 /// Appends records to `recs` and reports to `reports` (both mut borrows);
 /// None signals refusal (err set; the whole import aborts fail-closed).
 fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, skin_i: i64, joint_n: u64, mut recs: Vec<GltfMeshRec>, mut reports: Vec<GltfReport>, mut err: u64) -> Option<()> {
-    // Mode: absent means POINTS per spec -> refuses (documented).
-    if prim.mode != 0i64 {
+    // Mode: only TRIANGLES (4) renders; every other enum value fails closed.
+    // An absent mode is already normalized to the spec default 4 at parse.
+    if prim.mode != 4i64 {
         err = GLTF_E_MODE
         return .None
     }

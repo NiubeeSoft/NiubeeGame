@@ -44,6 +44,18 @@
 #      T-pixels probes the timeline panel's pixels directly (key markers
 #      painted, playhead moving with the cursor time, insert adding exactly
 #      one marker, no-clip control clean).
+#   7. scenarios U / U-pixels (Arc D deepening part 6): quaternion ROTATION
+#      channels with slerp interpolation - the "rot" grammar arity (9 tokens,
+#      fail-closed parse gates, component channel words staying refused),
+#      rotation authoring + play sampling into the INSTANCE's local basis
+#      (element-wise hundred-thousandth quaternion witnesses read back through
+#      se_basis_to_quat), the timeline rot composite (sampled slerp value /
+#      first-key capture of the authored orientation), undo/redo byte-exact
+#      for rotation keys, neutrality (PRE == POST == never-played control) and
+#      determinism; U-pixels is the MOTION witness - the imported mesh node's
+#      rendered geometry ORIENTS differently across sample times (pane-region
+#      pixel probes: rotated vs t=0 vs no-animation control) with a
+#      determinism rerun.
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -1241,4 +1253,237 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/tp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/ru
 cmp "$WORK/runTPa/scene_editor.bmp" "$WORK/runTPa2/scene_editor.bmp" || { echo "FAIL: scenario T-pixels BMP not deterministic across runs"; exit 1; }
 echo "scenario T-pixels green (markers painted, playhead moves with cursor time, insert adds a marker, control clean, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 17 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario U: rotation channels with slerp (Arc D deepening part
+# 6) - the quaternion authoring + play loop, headlessly. U drives the
+# FULL cycle through the same se_run_cmd dispatch: the "rot" grammar
+# arity parses (9 tokens) while malformed forms fail closed at PARSE
+# (8/10-token arities, component channel words, animkeyat extra token)
+# and semantic refusals fail closed at the OP (negative time, unknown
+# clip/node - rc=1, doc untouched proven by the PRE==POST cmp); PLAY
+# samples the rotation clip into the INSTANCE's local BASIS (frame-0
+# identity witness qw=100000, tick-16 hand-computed slerp witness
+# qw=98078 qy=19509 at t~=0.25 - element-wise hundred-thousandths,
+# read back through se_basis_to_quat, never folded); the edit lock
+# refuses mid-play rotation authoring (reason=playing); the timeline
+# rot composite inserts the SAMPLED slerp value on an existing track
+# and CAPTURES the authored orientation on a track-less one; undo/redo
+# is byte-exact over the rotation keys (undo x2 lands on the
+# post-animadd state witnessed by the rot-track count; redo x2
+# reproduces the pre-undo document BYTE-FOR-BYTE). NEUTRALITY
+# (load-bearing, extends scenario R): PRE == POST byte-exact AND
+# POST == a control run that never plays. Determinism: full rerun,
+# JSON + BMP byte-identical.
+# ---------------------------------------------------------------
+cat > "$WORK/u.script" <<EOF
+new
+add Root _ 0 0 0
+add Door Root 0 0 0
+add Static Root 0 0 0
+animkey Door spin rot 0 0 0 0
+animkey Door spin rot 0 0 0 0 0 0
+animkey Door spin qx 0 0
+animkeyat Door spin rot 1
+animadd Ghost x 1 0
+animadd Door spin 1 0
+animkey Door spin rot -1 0 0 0 1
+animkey Door ghost rot 0 0 0 0 1
+animkey Door spin rot 0 0 0 0 1
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+save $WORK/u_pre.json
+play
+animkey Door spin rot 0.5 0 0 0 1
+playstep 15
+stop
+save $WORK/u_post.json
+select 1
+animadd Door sway 2 0
+animseek 0.5
+animkeyat Door sway rot
+animclip Door spin
+animseek 0.25
+animkeyat Door spin rot
+save $WORK/u_ins.json
+undo
+undo
+save $WORK/u_undo.json
+redo
+redo
+save $WORK/u_redo.json
+EOF
+# Control run: the SAME authored scene up to the play point, no play
+# commands at all - the neutrality comparison target (post-play doc vs
+# never-played control).
+cat > "$WORK/uctrl.script" <<EOF
+new
+add Root _ 0 0 0
+add Door Root 0 0 0
+add Static Root 0 0 0
+animadd Door spin 1 0
+animkey Door spin rot 0 0 0 0 1
+animkey Door spin rot 1 0 0.70710678 0 0.70710678
+save $WORK/u_ctrl.json
+EOF
+mkdir -p "$WORK/runU" "$WORK/runUctrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/u.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runU" "$APP" > "$WORK/u.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/uctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runUctrl" "$APP" > "$WORK/uctrl.out" 2>&1
+# Parse-time refusal forms (fail-closed at PARSE: badline, doc untouched).
+grep -q "^\[se\] badline line=4 text=animkey Door spin rot 0 0 0 0$" "$WORK/u.out" || { echo "FAIL: scenario U 8-token rot badline missing"; exit 1; }
+grep -q "^\[se\] badline line=5 text=animkey Door spin rot 0 0 0 0 0 0$" "$WORK/u.out" || { echo "FAIL: scenario U 10-token rot badline missing"; exit 1; }
+grep -q "^\[se\] badline line=6 text=animkey Door spin qx 0 0$" "$WORK/u.out" || { echo "FAIL: scenario U component-channel badline missing"; exit 1; }
+grep -q "^\[se\] badline line=7 text=animkeyat Door spin rot 1$" "$WORK/u.out" || { echo "FAIL: scenario U animkeyat-extra badline missing"; exit 1; }
+# Op-level refusal forms (rc=1; the PRE==POST cmp below proves no trace).
+grep -q "^\[se\] refused line=8 op=animadd rc=1$" "$WORK/u.out" || { echo "FAIL: scenario U unknown-node animadd refusal missing"; exit 1; }
+grep -q "^\[se\] refused line=10 op=animkey rc=1$" "$WORK/u.out" || { echo "FAIL: scenario U negative-time rot refusal missing"; exit 1; }
+grep -q "^\[se\] refused line=11 op=animkey rc=1$" "$WORK/u.out" || { echo "FAIL: scenario U unknown-clip rot refusal missing"; exit 1; }
+# Play-side rotation witnesses (element-wise hundred-thousandths, hand-
+# computed: frame 0 = identity exact; tick 16 samples t~=0.25 -> slerp
+# (identity, 90deg-Y, 0.25) = 22.5deg about Y = (0, 0.19509032, 0,
+# 0.98078528) -> qw=98078 qy=19509 truncated).
+grep -q "^\[se\] anim clip=spin node=1 px=0 py=0 pz=0 qw=100000 qx=0 qy=0 qz=0$" "$WORK/u.out" || { echo "FAIL: scenario U frame-0 rot witness missing"; grep "\[se\] anim" "$WORK/u.out"; exit 1; }
+grep -q "^\[se\] anim clip=spin node=1 px=0 py=0 pz=0 qw=98078 qx=0 qy=19509 qz=0$" "$WORK/u.out" || { echo "FAIL: scenario U tick-16 slerp witness missing"; grep "\[se\] anim" "$WORK/u.out"; exit 1; }
+# Edit lock: mid-play rotation authoring refuses (reason=playing).
+grep -q "^\[se\] refused op=animkey reason=playing" "$WORK/u.out" || { echo "FAIL: scenario U rot edit-lock refusal missing"; exit 1; }
+# Timeline rot composite: capture (track-less clip -> authored identity) and
+# sampled slerp value (existing track at t=0.25).
+grep -q "^\[se\] anim keyat node=Door clip=sway ch=rot t=0.5 q=1 0 0 0$" "$WORK/u.out" || { echo "FAIL: scenario U capture-fallback marker missing"; grep "keyat" "$WORK/u.out"; exit 1; }
+grep -q "^\[se\] anim keyat node=Door clip=spin ch=rot t=0.25 q=0.980785 0 0.19509 0$" "$WORK/u.out" || { echo "FAIL: scenario U sampled-slerp marker missing"; grep "keyat" "$WORK/u.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/u.out" || { echo "FAIL: scenario U not green"; tail -5 "$WORK/u.out"; exit 1; }
+# Element-wise persistence witnesses (exact JSON fragments; the qkeys lane
+# shape was probed empirically before staging).
+grep -q '"channel":"rot","keys":\[\],"qkeys":\[{"t":0.0,"x":0.0,"y":0.0,"z":0.0,"w":1.0}' "$WORK/u_pre.json" || { echo "FAIL: scenario U rot track shape not persisted"; exit 1; }
+grep -q '"y":0.70710677' "$WORK/u_pre.json" || { echo "FAIL: scenario U quarter-turn key component not persisted"; exit 1; }
+# Undo/redo fidelity over rotation keys: undo x2 removes BOTH inserted keys
+# (the rot-track count drops 2 -> 1: only the authored spin track remains);
+# redo x2 reproduces the pre-undo document BYTE-FOR-BYTE.
+N_ROT_INS=$(grep -o '"channel":"rot"' "$WORK/u_ins.json" | wc -l | tr -d ' ')
+N_ROT_UNDO=$(grep -o '"channel":"rot"' "$WORK/u_undo.json" | wc -l | tr -d ' ')
+[ "$N_ROT_INS" = "2" ] || { echo "FAIL: scenario U expected 2 rot tracks in u_ins.json, got $N_ROT_INS"; exit 1; }
+[ "$N_ROT_UNDO" = "1" ] || { echo "FAIL: scenario U undo x2 did not drop both inserted keys (got $N_ROT_UNDO, expected 1)"; exit 1; }
+cmp "$WORK/u_redo.json" "$WORK/u_ins.json" || { echo "FAIL: redo x2 did not reproduce the pre-undo document byte-for-byte"; exit 1; }
+# NEUTRALITY (load-bearing): post-play doc == pre-play save, byte-exact;
+# and == the control run that never played. The mid-play refused animkey
+# left NO trace (it would have changed the doc).
+cmp "$WORK/u_pre.json" "$WORK/u_post.json" || { echo "FAIL: rotated play mutated the session document (PRE != POST)"; exit 1; }
+cmp "$WORK/u_post.json" "$WORK/u_ctrl.json" || { echo "FAIL: post-rotated-play doc != never-played control run"; exit 1; }
+# Determinism: full rerun; saved JSON + BMP byte-identical.
+cp "$WORK/u_redo.json" "$WORK/u_redo_run1.json"
+mkdir -p "$WORK/runU2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/u.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runU2" "$APP" > "$WORK/u2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/u2.out" || { echo "FAIL: scenario U determinism rerun not green"; exit 1; }
+cmp "$WORK/u_redo_run1.json" "$WORK/u_redo.json" || { echo "FAIL: scenario U saved JSON not deterministic across runs"; exit 1; }
+cmp "$WORK/runU/scene_editor.bmp" "$WORK/runU2/scene_editor.bmp" || { echo "FAIL: scenario U BMP not deterministic across runs"; exit 1; }
+echo "scenario U green (rot grammar arity + refusals, slerp play witnesses, capture/sampled inserts, undo/redo byte-exact, neutrality cmp x2, determinism)"
+
+# ---------------------------------------------------------------
+# Scenario U-pixels: the rotation MOTION witness (the honest visual-
+# gap substitute - cua cannot screenshot the live window here, so the
+# probe reads the headless BMP witness, the SAME framebuffer the window
+# uploads). A glTF-imported mesh node (Side, mesh-bound) carries a rot
+# clip identity -> 90deg-Y over 1s. up-a plays to tick 16 (t~=0.25 ->
+# 22.5deg about Y), up-b plays frame 0 only (t=0, identity), up-c is the
+# NO-ANIMATION control at the SAME tick count. The pane-region pixels
+# must DIFFER between up-a and up-b (the geometry ORIENTS differently -
+# the sampled slerp reached me_frame's per-frame plan compilation) and
+# between up-a and up-c (animation changed the render). Non-bg pixel
+# counts prove the mesh really rasterizes in the play pane. The
+# element-wise quaternion witnesses pin the sampled orientations
+# (frame-0 identity; tick-16 22.5deg). Determinism: up-a rerun
+# byte-identical.
+# ---------------------------------------------------------------
+GLB_ROT="experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_ROT" || { echo "FAIL: $GLB_ROT missing"; exit 1; }
+cat > "$WORK/up_a.script" <<EOF
+new
+importglb $PWD/$GLB_ROT
+animadd Side spin 1 0
+animkey Side spin rot 0 0 0 0 1
+animkey Side spin rot 1 0 0.70710678 0 0.70710678
+play
+playstep 15
+EOF
+cat > "$WORK/up_b.script" <<EOF
+new
+importglb $PWD/$GLB_ROT
+animadd Side spin 1 0
+animkey Side spin rot 0 0 0 0 1
+animkey Side spin rot 1 0 0.70710678 0 0.70710678
+play
+EOF
+cat > "$WORK/up_c.script" <<EOF
+new
+importglb $PWD/$GLB_ROT
+play
+playstep 15
+EOF
+mkdir -p "$WORK/runUPa" "$WORK/runUPb" "$WORK/runUPc"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/up_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runUPa" "$APP" > "$WORK/upa.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/up_b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runUPb" "$APP" > "$WORK/upb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/up_c.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runUPc" "$APP" > "$WORK/upc.out" 2>&1
+grep -q "^\[se\] anim clip=spin node=1 px=0 py=0 pz=3000 qw=100000 qx=0 qy=0 qz=0$" "$WORK/upa.out" || { echo "FAIL: scenario U-pixels frame-0 witness missing (pz=3000 proves untouched channels)"; grep "\[se\] anim" "$WORK/upa.out"; exit 1; }
+grep -q "^\[se\] anim clip=spin node=1 px=0 py=0 pz=3000 qw=98078 qx=0 qy=19509 qz=0$" "$WORK/upa.out" || { echo "FAIL: scenario U-pixels tick-16 witness missing"; grep "\[se\] anim" "$WORK/upa.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/upa.out" || { echo "FAIL: scenario U-pixels up-a not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/upb.out" || { echo "FAIL: scenario U-pixels up-b not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/upc.out" || { echo "FAIL: scenario U-pixels up-c not green"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-D capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def pane_bytes(path):
+    """Extract the preview-pane region (x 644..951, y 28..315) as raw BGR
+    bytes - the region ABOVE the PLAYING label row, so the comparison sees
+    rasterized content only (never the tick-count label text)."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    out = bytearray()
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        out += data[base + 644*3 : base + 952*3]
+    return bytes(out)
+def count_nonbg(path):
+    """Count pixels inside the pane differing from the pane bg color
+    (RGB 12,13,18 -> BGR 18,13,12 in the 24-bit BMP)."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    n = 0
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        for x in range(644, 952):
+            i = base + x * 3
+            if not (data[i] == 18 and data[i + 1] == 13 and data[i + 2] == 12):
+                n += 1
+    return n
+a_path = work + "/runUPa/scene_editor.bmp"
+b_path = work + "/runUPb/scene_editor.bmp"
+c_path = work + "/runUPc/scene_editor.bmp"
+na = count_nonbg(a_path)
+nb = count_nonbg(b_path)
+nc = count_nonbg(c_path)
+print("rotation pane non-bg px: tick16=%d frame0=%d noplay=%d" % (na, nb, nc))
+assert na > 500, "tick-16 play pane shows no rasterized mesh content"
+assert nb > 500, "frame-0 play pane shows no rasterized mesh content"
+assert nc > 500, "no-animation control pane shows no rasterized mesh content"
+a = pane_bytes(a_path)
+b = pane_bytes(b_path)
+c = pane_bytes(c_path)
+assert a != b, "tick-16 and frame-0 panes identical (rotation inert? sampling not reaching the draw plan?)"
+assert a != c, "rotated pane identical to no-animation control (rotation did not change the render?)"
+PYEOF
+UP_RC=$?
+set -e
+[ "$UP_RC" = "0" ] || { echo "FAIL: scenario U-pixels pane probe"; exit 1; }
+# Determinism: up-a rerun byte-identical.
+mkdir -p "$WORK/runUPa2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/up_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runUPa2" "$APP" > "$WORK/upa2.out" 2>&1
+cmp "$WORK/runUPa/scene_editor.bmp" "$WORK/runUPa2/scene_editor.bmp" || { echo "FAIL: scenario U-pixels BMP not deterministic across runs"; exit 1; }
+echo "scenario U-pixels green (mesh orients differently across sample times, differs from control, quaternion witnesses, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 19 headless scenarios)"

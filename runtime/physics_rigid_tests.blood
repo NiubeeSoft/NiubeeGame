@@ -4170,3 +4170,893 @@ test "rigid: remove_body remaps surviving joint indices (no dangling references)
     }
     assert rigid_states_equal(wb, w)
 }
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B10: KINEMATIC BODY TESTS.
+//
+// Infinite-mass movers: the drive lane (prescribed velocity integration),
+// the structural zero-share contact response, the friction-honest carried-
+// body coupling, the never-sleep semantics, and every interaction (wake,
+// CCD, cache, joints, removal, KE, state vec). Tolerances are MEASURED
+// residuals times a margin (R87/R102 precedent); the measured evidence is
+// recorded at each constant. The frozen-path mandate: these tests never
+// modify kinds 0/1/2 solver code paths - a kinematic SPHERE platform rides
+// the frozen solver through its zero inverse lanes (the sphere-bounce
+// witness below proves it), and every additive branch is flag-gated so
+// kinematic-free worlds stay byte-identical (the pre-existing suites passing
+// UNCHANGED is the neutrality proof).
+// ============================================================================
+
+/// Carry-witness platform velocity (the arc's centerpiece scenario scale).
+const RBK_CARRY_V: f32 = 2.0f32
+
+/// Steady-state co-motion residual band. MEASURED: 2.96e-5 (the friction
+/// fixed-point residual class - the same +3e-5 family as the carry rvx
+/// excess); 1e-3 keeps ~34x margin while failing loudly on any scheme bug
+/// (those deviate by O(mu*g*dt) ~ 0.2 per step).
+const RBK_TOL_COMOVE: f32 = 1.0e-3f32
+
+/// Transient slip band (constant-velocity carry). MEASURED: 0.18334 (theory
+/// v^2/(2*mu*g) = 0.1667 plus the first-step offset 0.0333); the band keeps
+/// ~35% headroom above and a non-vacuous floor below.
+const RBK_SLIP_MAX: f32 = 0.3f32
+const RBK_SLIP_MIN: f32 = 0.1f32
+
+/// Stop-phase slide band. MEASURED: 0.16347 (theory v^2/(2*mu*g) = 0.1667);
+/// the rider decelerates to EXACTLY zero (friction cone + sleep zeroing).
+const RBK_STOP_SLIDE_MAX: f32 = 0.25f32
+const RBK_STOP_SLIDE_MIN: f32 = 0.1f32
+
+/// Accelerating-ramp lag band. MEASURED: 0.77629 (theory ~0.75 for accel
+/// 24 > mu*g = 12 over the 15-tick ramp plus the catch-up phase); the band
+/// brackets it with margin and a non-vacuous floor.
+const RBK_RAMP_SLIP_MAX: f32 = 1.2f32
+const RBK_RAMP_SLIP_MIN: f32 = 0.5f32
+
+/// Rotating-platform orbit bands. MEASURED: rider azimuthal rate converges
+/// to 2.00005 (residual 5e-5 - the same fixed-point residual class); radial
+/// drift 1.0 -> 1.432 over 600 ticks (~0.00075/tick, roughly linear - the
+/// honest residual-slip outward drift of a single-contact friction couple,
+/// documented in the B10 block; the band pins the 600-tick regime, not a
+/// perpetual orbit).
+const RBK_ROT_OMEGA_LO: f32 = 1.99f32
+const RBK_ROT_OMEGA_HI: f32 = 2.01f32
+const RBK_ROT_RAD_MAX: f32 = 1.8f32
+
+/// Analytic-yaw oracle tolerance for the kinematic exponential map.
+/// MEASURED: 1.4e-7 component drift over 600 ticks at omega=2 (single-shot
+/// analytic quaternion vs per-step normalized integration); 1e-5 keeps ~70x
+/// margin.
+const RBK_TOL_YAW: f32 = 1.0e-5f32
+
+/// Kinematic carry world factory (the witness idiom): a kinematic box
+/// platform at (0, 1, 0) with half-extents `ph` driven at (pv, 0, 0), plus a
+/// dynamic box rider (half 0.5, m=1, e=0, mu=0.6) resting on its top face.
+/// Platform material mirrors the rider (pair mu = 0.6, pair e = 0).
+fn rbk_carry_world(pv: f32, ph: Vec3) -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 1.0f32, 0.0f32), ph, 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    assert rigid_set_kinematic(mut w, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut w, 1u64, v3(pv, 0.0f32, 0.0f32))
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 1.0f32 + ph.y + 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    return w
+}
+
+test "rigid: set_kinematic toggles inverse lanes and restores add-time values bit-exactly" {
+    // All three shapes: the toggle-off restore must reproduce the add-derived
+    // inverse quantities BIT-EXACTLY (the rb_dynamic_inverses round-trip
+    // guard - if a mirrored formula ever diverges from its add-side twin,
+    // this fires).
+    let w = rigid_world_new()
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(5.0f32, 0.0f32, 0.0f32), v3(0.5f32, 1.0f32, 1.5f32), 3.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_capsule(mut w, 3u64, v3(10.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.5f32, 0.0f32), 0.3f32, 1.5f32, 0.0f32, 0.0f32, 1.0f32)
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        let im0 = b.inv_mass
+        let ii0 = b.inv_inertia
+        assert !b.kinematic
+        // Enable: zero-share encoding + sleep-state clear.
+        assert rigid_set_kinematic(mut w, b.id, true)
+        let k = w.bodies[i]
+        assert k.kinematic
+        assert k.inv_mass == 0.0f32
+        assert k.inv_inertia.x == 0.0f32 && k.inv_inertia.y == 0.0f32 && k.inv_inertia.z == 0.0f32
+        assert k.mass == b.mass
+        // Idempotent re-enable: legal no-op, same state.
+        assert rigid_set_kinematic(mut w, b.id, true)
+        let k2 = w.bodies[i]
+        assert k2.kinematic && k2.inv_mass == 0.0f32
+        // Disable: bit-exact restore of the add-time derived values.
+        assert rigid_set_kinematic(mut w, b.id, false)
+        let d = w.bodies[i]
+        assert !d.kinematic
+        assert d.inv_mass == im0
+        assert d.inv_inertia.x == ii0.x && d.inv_inertia.y == ii0.y && d.inv_inertia.z == ii0.z
+        i = i + 1u64
+    }
+    // Missing ids refuse (fail-closed, zero state change).
+    assert !rigid_set_kinematic(mut w, 99u64, true)
+    assert !rigid_set_kinematic(mut w, 99u64, false)
+    // Sleep-state clear on both edges: a slept dynamic body taken over
+    // mid-flight re-enters awake; toggling back never leaves stale sleep.
+    w.bodies[0].sleeping = true
+    w.bodies[0].sleep_ticks = 8u64
+    assert rigid_set_kinematic(mut w, 1u64, true)
+    let s1 = w.bodies[0]
+    assert !s1.sleeping && s1.sleep_ticks == 0u64
+    assert rigid_set_kinematic(mut w, 1u64, false)
+    let s2 = w.bodies[0]
+    assert !s2.sleeping && s2.sleep_ticks == 0u64
+}
+
+test "rigid: kinematic drive lane integrates exactly and refuses NaN fail-closed" {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(1.0f32, 2.0f32, 3.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut w, 1u64, true)
+    assert rigid_set_kinematic_velocity(mut w, 1u64, v3(2.0f32, -1.0f32, 0.5f32), v3(0.0f32, 0.0f32, 0.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let n_steps = 300u64
+    let t = 0u64
+    while t < n_steps {
+        rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    // Closed-form shadow: NO gravity acts on a kinematic body, so the motion
+    // is pure prescribed travel p_n = p0 + n*v*dt (the semi-implicit pairing
+    // with constant v). MEASURED residual: a few ulps per step of incremental
+    // accumulation; 1e-4 keeps wide margin over the scheme-error scale.
+    let n = n_steps.to_f32()
+    let sh_x = 1.0f32 + n * 2.0f32 * dt
+    let sh_y = 2.0f32 - n * 1.0f32 * dt
+    let sh_z = 3.0f32 + n * 0.5f32 * dt
+    let b = w.bodies[0]
+    assert rbt_close(b.pos.x, sh_x, 1.0e-4f32)
+    assert rbt_close(b.pos.y, sh_y, 1.0e-4f32)
+    assert rbt_close(b.pos.z, sh_z, 1.0e-4f32)
+    // Velocity lanes survive untouched (prescribed - no solver writes them).
+    assert b.lin_vel.x == 2.0f32 && b.lin_vel.y == -1.0f32 && b.lin_vel.z == 0.5f32
+    // Rotating drive: the analytic quaternion exponential q_n =
+    // (0, sin(|w|n dt/2), 0, cos(|w|n dt/2)) for constant world-frame omega
+    // (the exponential-map integrator is EXACT in this regime).
+    let w2 = rigid_world_new()
+    assert rigid_add_box(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut w2, 1u64, true)
+    assert rigid_set_kinematic_velocity(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 2.0f32, 0.0f32))
+    let t2 = 0u64
+    while t2 < n_steps {
+        rigid_step(mut w2, dt, v3(0.0f32, 0.0f32, 0.0f32))
+        t2 = t2 + 1u64
+    }
+    let ang = 2.0f32 * n * dt
+    let qb = w2.bodies[0].orient
+    assert rbt_close(qb.y, std.f32.sin(ang * 0.5f32), RBK_TOL_YAW)
+    assert rbt_close(qb.w, std.f32.cos(ang * 0.5f32), RBK_TOL_YAW)
+    assert qb.x == 0.0f32 && qb.z == 0.0f32
+    // Fail-closed gates: NaN components refuse (the `x == x` idiom), missing
+    // ids refuse, and a refusal changes NOTHING.
+    let nan = 0.0f32 / 0.0f32
+    assert !rigid_set_kinematic_velocity(mut w, 1u64, v3(nan, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32))
+    assert !rigid_set_kinematic_velocity(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, nan, 0.0f32))
+    assert !rigid_set_kinematic_linear_velocity(mut w, 1u64, v3(0.0f32, 0.0f32, nan))
+    assert !rigid_set_kinematic_velocity(mut w, 99u64, v3(1.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32))
+    let unchanged = w.bodies[0]
+    assert unchanged.lin_vel.x == 2.0f32 && unchanged.lin_vel.y == -1.0f32
+    // The linear-only setter leaves the angular lane untouched (the
+    // explicit-stop idiom parks translation without killing rotation).
+    assert rigid_set_kinematic_linear_velocity(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32))
+    let stopped = w.bodies[0]
+    assert stopped.lin_vel.x == 0.0f32 && stopped.lin_vel.y == 0.0f32 && stopped.lin_vel.z == 0.0f32
+    // Legal on dynamic bodies too (the API form of a direct-field override).
+    let dw = rigid_world_new()
+    assert rigid_add_sphere(mut dw, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic_velocity(mut dw, 1u64, v3(1.0f32, 2.0f32, 3.0f32), v3(0.0f32, 0.0f32, 0.0f32))
+    let db = dw.bodies[0]
+    assert db.lin_vel.x == 1.0f32 && db.lin_vel.y == 2.0f32 && db.lin_vel.z == 3.0f32
+}
+
+test "rigid: kinematic bodies ignore gravity - zero velocity stays bit-still forever" {
+    // The gravity-exclusion witness: a kinematic body with zero velocity
+    // under FULL gravity stays put BIT-FOR-BIT (not a band - exact equality)
+    // for 600 ticks, because the drive lane skips the gravity kick entirely
+    // and integrates p += 0*dt. A dynamic control body falls (non-vacuity).
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 5.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut w, 1u64, true)
+    assert rigid_add_sphere(mut w, 2u64, v3(3.0f32, 5.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, dt, g)
+        let b = w.bodies[0]
+        // Bit-still: every lane of the kinematic body is unchanged.
+        assert b.pos.x == 0.0f32 && b.pos.y == 5.0f32 && b.pos.z == 0.0f32
+        assert b.lin_vel.x == 0.0f32 && b.lin_vel.y == 0.0f32 && b.lin_vel.z == 0.0f32
+        assert b.ang_vel.x == 0.0f32 && b.ang_vel.y == 0.0f32 && b.ang_vel.z == 0.0f32
+        assert b.orient.w == 1.0f32 && b.orient.x == 0.0f32 && b.orient.y == 0.0f32 && b.orient.z == 0.0f32
+        // Never sleeps (the drive lane stays live).
+        assert !b.sleeping
+        t = t + 1u64
+    }
+    // Non-vacuity: the dynamic control fell under the same gravity.
+    let ctrl = w.bodies[1]
+    assert ctrl.pos.y < 4.0f32
+}
+
+test "rigid: infinite-mass proof - dynamic impact leaves kinematic trajectory element-wise identical to control" {
+    // World A: a MOVING kinematic platform (v=2) + a zero-velocity kinematic
+    // floater + a dynamic ball fired into the platform (-8, e=0.5). World B:
+    // the control without the ball. The platform and floater trajectories
+    // must be BIT-IDENTICAL every step (the platform absorbs the impact with
+    // zero share; the floater proves gravity exclusion under load). The ball
+    // bounce matches the closed form v_out = v_plat + e*(v_plat - v_in) =
+    // 2 + 0.5*10 = 7 EXACTLY (MEASURED: 7.0).
+    let wa = rigid_world_new()
+    assert rigid_add_box(mut wa, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(1.0f32, 0.25f32, 1.0f32), 1.0f32, 0.5f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut wa, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut wa, 1u64, v3(2.0f32, 0.0f32, 0.0f32))
+    assert rigid_add_sphere(mut wa, 2u64, v3(-5.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut wa, 2u64, true)
+    assert rigid_add_sphere(mut wa, 3u64, v3(3.0f32, 1.0f32, 0.0f32), 0.5f32, 1.0f32, 0.5f32, 0.0f32, 1.0f32)
+    wa.bodies[2].lin_vel = v3(-8.0f32, 0.0f32, 0.0f32)
+    let wb = rigid_world_new()
+    assert rigid_add_box(mut wb, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(1.0f32, 0.25f32, 1.0f32), 1.0f32, 0.5f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut wb, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut wb, 1u64, v3(2.0f32, 0.0f32, 0.0f32))
+    assert rigid_add_sphere(mut wb, 2u64, v3(-5.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut wb, 2u64, true)
+    let dt = 1.0f32 / 60.0f32
+    let gz = v3(0.0f32, 0.0f32, 0.0f32)
+    let identical = true
+    let saw_contact = false
+    let t = 0u64
+    while t < 200u64 {
+        rigid_step(mut wa, dt, gz)
+        rigid_step(mut wb, dt, gz)
+        if wa.last_contacts > 0u64 { saw_contact = true }
+        // Element-wise per-step identity (never folded hashes).
+        let pa = wa.bodies[0]
+        let pb = wb.bodies[0]
+        if (pa.pos.x != pb.pos.x) || (pa.pos.y != pb.pos.y) || (pa.pos.z != pb.pos.z) { identical = false }
+        if (pa.lin_vel.x != pb.lin_vel.x) || (pa.orient.w != pb.orient.w) { identical = false }
+        let fa = wa.bodies[1]
+        let fb = wb.bodies[1]
+        if (fa.pos.x != fb.pos.x) || (fa.pos.y != fb.pos.y) || (fa.pos.z != fb.pos.z) { identical = false }
+        t = t + 1u64
+    }
+    assert identical
+    assert saw_contact
+    // The floater stayed bit-still against gravity (gravity exclusion).
+    let fl = wa.bodies[1]
+    assert fl.pos.y == 3.0f32 && fl.pos.x == -5.0f32 && fl.pos.z == 0.0f32
+    // The ball bounced off the infinite-mass platform: closed form 7.0
+    // (MEASURED: exactly 7.0 - the bias lane targets post-impulse vn = e*approach).
+    let ball = wa.bodies[2]
+    assert rbt_close(ball.lin_vel.x, 7.0f32, 1.0e-3f32)
+    assert ball.lin_vel.x > 0.0f32
+}
+
+test "rigid: carried body - constant-velocity platform carries rider to co-motion and stops cleanly" {
+    // THE ARC'S CENTERPIECE WITNESS. Phase 1: a kinematic platform at v=2
+    // carries a dynamic rider - friction coupling accelerates the rider at
+    // the physical cap mu*g until co-motion (MEASURED: first-step kick
+    // exactly mu*g*dt = 0.2; co-motion by tick ~15; steady residual 2.96e-5;
+    // transient slip 0.18334 vs theory 0.1667 + first-step offset). Phase 2:
+    // the platform STOPS under the rider - momentum story: the rider keeps
+    // sliding, friction decelerates it to EXACTLY zero (~10 ticks, slide
+    // 0.16347 vs theory 0.1667), and it ends near the platform center.
+    let w = rbk_carry_world(RBK_CARRY_V, v3(2.0f32, 0.25f32, 2.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let max_slip = 0.0f32
+    let contained = true
+    let t = 0u64
+    while t < 150u64 {
+        rigid_step(mut w, dt, g)
+        let off = w.bodies[0].pos.x - w.bodies[1].pos.x
+        let ao = std.f32.abs(off)
+        if ao > max_slip { max_slip = ao }
+        // Containment every step: the rider never leaves the platform.
+        if ao > 2.5f32 { contained = false }
+        t = t + 1u64
+    }
+    // Steady-state co-motion pins.
+    let rvx = w.bodies[1].lin_vel.x
+    assert rbt_close(rvx, RBK_CARRY_V, RBK_TOL_COMOVE)
+    assert (max_slip < RBK_SLIP_MAX) && (max_slip > RBK_SLIP_MIN)
+    let off_steady = w.bodies[0].pos.x - w.bodies[1].pos.x
+    assert (off_steady > RBK_SLIP_MIN) && (off_steady < RBK_SLIP_MAX)
+    assert contained
+    // Phase 2: park the platform; the rider slides then friction-stops.
+    assert rigid_set_kinematic_linear_velocity(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32))
+    let rx_stop = w.bodies[1].pos.x
+    let t2 = 0u64
+    while t2 < 150u64 {
+        rigid_step(mut w, dt, g)
+        let off2 = w.bodies[0].pos.x - w.bodies[1].pos.x
+        if std.f32.abs(off2) > 2.5f32 { contained = false }
+        t2 = t2 + 1u64
+    }
+    assert contained
+    let slide = w.bodies[1].pos.x - rx_stop
+    assert (slide < RBK_STOP_SLIDE_MAX) && (slide > RBK_STOP_SLIDE_MIN)
+    // The rider came to rest on the stopped platform (friction cone + sleep
+    // zeroing both land here; MEASURED: exactly 0.0).
+    assert std.f32.abs(w.bodies[1].lin_vel.x) < 1.0e-6f32
+    let off_final = w.bodies[0].pos.x - w.bodies[1].pos.x
+    assert std.f32.abs(off_final) < 0.1f32
+    // The rider stays supported (rest height band: platform top 1.25 + half
+    // 0.5 - penetration reserve; MEASURED 1.7398).
+    let ry = w.bodies[1].pos.y
+    assert (ry > 1.6f32) && (ry < 1.9f32)
+}
+
+test "rigid: accelerating platform - rider lags at the friction cap then couples" {
+    // The energy story: the platform ramps 0 -> 6 over 15 ticks (accel 24
+    // m/s^2 > mu*g = 12 - ABOVE the friction cap), so the rider physically
+    // cannot keep up: lag grows through the ramp (MEASURED max slip 0.77629
+    // vs theory ~0.75), then after the ramp the rider re-couples to co-
+    // motion at the cap (MEASURED residual 3e-5) and the lag offset freezes
+    // (no relative motion => no friction demand - correct physics, not a
+    // solver defect). The rider stays on the platform throughout.
+    let w = rbk_carry_world(0.0f32, v3(2.5f32, 0.25f32, 2.5f32))
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let max_slip = 0.0f32
+    let contained = true
+    let t = 0u64
+    while t < 300u64 {
+        let pv = if t < 15u64 { 6.0f32 * t.to_f32() / 15.0f32 } else { 6.0f32 }
+        assert rigid_set_kinematic_linear_velocity(mut w, 1u64, v3(pv, 0.0f32, 0.0f32))
+        rigid_step(mut w, dt, g)
+        let off = w.bodies[0].pos.x - w.bodies[1].pos.x
+        let ao = std.f32.abs(off)
+        if ao > max_slip { max_slip = ao }
+        if ao > 3.0f32 { contained = false }
+        t = t + 1u64
+    }
+    assert contained
+    assert (max_slip < RBK_RAMP_SLIP_MAX) && (max_slip > RBK_RAMP_SLIP_MIN)
+    assert rbt_close(w.bodies[1].lin_vel.x, 6.0f32, RBK_TOL_COMOVE)
+    let off_final = w.bodies[0].pos.x - w.bodies[1].pos.x
+    assert (off_final > RBK_RAMP_SLIP_MIN) && (off_final < RBK_RAMP_SLIP_MAX)
+}
+
+test "rigid: rotating platform carries rider tangentially - analytic yaw oracle and orbit coupling" {
+    // Angular-velocity drive: the platform spins at omega=2 rad/s about Y;
+    // the solver's existing v_rel = (v_a + w_a x r_a) - (...) carries the
+    // OMEGA x r surface velocity at the contact for free, and friction drives
+    // the rider toward co-rotation (MEASURED: azimuthal rate converges to
+    // 2.00005 - residual 5e-5). The platform's own orientation matches the
+    // ANALYTIC quaternion exponential to 1.4e-7 (the drive lane reuses the
+    // exact exponential map). Honest artifact record: the rider spirals
+    // outward slowly (MEASURED 1.0 -> 1.432 over 600 ticks, ~0.00075/tick)
+    // - the residual-slip drift of a single-contact friction couple; the
+    // band pins the 600-tick regime and containment, not a perpetual orbit.
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(2.0f32, 0.25f32, 2.0f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    assert rigid_set_kinematic(mut w, 1u64, true)
+    assert rigid_set_kinematic_velocity(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 2.0f32, 0.0f32))
+    assert rigid_add_box(mut w, 2u64, v3(1.0f32, 0.75f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let contained = true
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, dt, g)
+        let b = w.bodies[1]
+        // Containment every step: the rider never leaves the platform region.
+        if (std.f32.abs(b.pos.x) > 2.5f32) || (std.f32.abs(b.pos.z) > 2.5f32) { contained = false }
+        t = t + 1u64
+    }
+    assert contained
+    let b = w.bodies[1]
+    // Azimuthal coupling: the rider's angular rate about the platform axis
+    // converges to the platform's omega (cross-product rate, test-side).
+    let rxz = v3(b.pos.x, 0.0f32, b.pos.z)
+    let vr = v3(b.lin_vel.x, 0.0f32, b.lin_vel.z)
+    let cr = v3_cross(rxz, vr)
+    let rr = v3_dot(rxz, rxz)
+    let wr = cr.y / rr
+    assert (wr > RBK_ROT_OMEGA_LO) && (wr < RBK_ROT_OMEGA_HI)
+    let rad = std.f32.sqrt(rr)
+    assert (rad > 0.9f32) && (rad < RBK_ROT_RAD_MAX)
+    // The rider stays supported (platform top 0.25 + half 0.5 - reserve).
+    assert (b.pos.y > 0.4f32) && (b.pos.y < 1.1f32)
+    // Analytic yaw oracle: q_n = (0, sin(wt/2), 0, cos(wt/2)), wt = 20 rad.
+    let qb = w.bodies[0].orient
+    assert rbt_close(qb.w, std.f32.cos(10.0f32), RBK_TOL_YAW)
+    assert rbt_close(qb.y, std.f32.sin(10.0f32), RBK_TOL_YAW)
+    assert std.f32.abs(qb.x) < RBK_TOL_YAW && std.f32.abs(qb.z) < RBK_TOL_YAW
+}
+
+test "rigid: kinematic-vs-static and kinematic-vs-kinematic contacts are structural no-ops" {
+    // Both sides immovable => zero-share lanes make the response a structural
+    // no-op (k_n = 0 in the velocity solver, total = 0 in the position
+    // projection - the two-sleeper contract's parity). Contacts STILL REGISTER
+    // (observability honesty: a caller driving a platform into a wall sees
+    // the overlap), but nothing moves: the kinematic body passes through the
+    // static (prescribed movers; separation is the caller's responsibility).
+    let w = rigid_world_new()
+    // Kinematic box overlapping a static AABB (spawn-overlap territory).
+    assert rigid_add_static(mut w, AABB3 { min: v3(-1.0f32, -1.0f32, -1.0f32), max: v3(1.0f32, 1.0f32, 1.0f32) })
+    assert rigid_add_box(mut w, 1u64, v3(0.5f32, 0.0f32, 0.0f32), v3(1.0f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut w, 1u64, true)
+    // Kinematic-vs-kinematic: two overlapping platforms, both parked.
+    assert rigid_add_box(mut w, 2u64, v3(1.0f32, 0.0f32, 0.0f32), v3(1.0f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut w, 2u64, true)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let saw_contact = false
+    let t = 0u64
+    while t < 60u64 {
+        rigid_step(mut w, dt, g)
+        if w.last_contacts > 0u64 { saw_contact = true }
+        let b0 = w.bodies[0]
+        let b1 = w.bodies[1]
+        // Bit-still: neither mover budges against the other or the static.
+        assert b0.pos.x == 0.5f32 && b0.pos.y == 0.0f32 && b0.pos.z == 0.0f32
+        assert b1.pos.x == 1.0f32 && b1.pos.y == 0.0f32 && b1.pos.z == 0.0f32
+        assert b0.lin_vel.y == 0.0f32 && b1.lin_vel.y == 0.0f32
+        t = t + 1u64
+    }
+    assert saw_contact
+    // A DRIVING kinematic pair passes THROUGH each other (pure drive lanes,
+    // no relative response possible between two infinite masses).
+    assert rigid_set_kinematic_linear_velocity(mut w, 1u64, v3(1.0f32, 0.0f32, 0.0f32))
+    assert rigid_set_kinematic_linear_velocity(mut w, 2u64, v3(-1.0f32, 0.0f32, 0.0f32))
+    let t2 = 0u64
+    while t2 < 60u64 {
+        rigid_step(mut w, dt, g)
+        t2 = t2 + 1u64
+    }
+    // MEASURED: each mover advanced exactly its commanded travel (semi-
+    // implicit accumulation of 1*dt per step); they interpenetrated freely.
+    let m0 = w.bodies[0]
+    let m1 = w.bodies[1]
+    assert rbt_close(m0.pos.x, 0.5f32 + 60.0f32 * dt, 1.0e-4f32)
+    assert rbt_close(m1.pos.x, 1.0f32 - 60.0f32 * dt, 1.0e-4f32)
+}
+
+test "rigid: kinematic bodies never sleep - stopped platform stays driven" {
+    // The never-sleep pin: a parked kinematic platform under gravity with a
+    // settled sleeping rider NEVER falls asleep itself (sleep bookkeeping
+    // skips it), and a late drive command still moves it the very next step
+    // (the drive lane stayed live - the slept-body alternative would have
+    // skipped integration entirely).
+    let w = rbk_carry_world(0.0f32, v3(2.0f32, 0.25f32, 2.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let never_slept = true
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, dt, g)
+        if w.bodies[0].sleeping { never_slept = false }
+        if w.bodies[0].sleep_ticks != 0u64 { never_slept = false }
+        t = t + 1u64
+    }
+    assert never_slept
+    // The rider DID settle and sleep on the parked platform (the dynamic
+    // side follows ordinary sleep semantics).
+    assert w.bodies[1].sleeping
+    // Late drive command: the platform moves the very next step.
+    assert rigid_set_kinematic_linear_velocity(mut w, 1u64, v3(1.0f32, 0.0f32, 0.0f32))
+    let px0 = w.bodies[0].pos.x
+    rigid_step(mut w, dt, g)
+    let dx = w.bodies[0].pos.x - px0
+    assert rbt_close(dx, 1.0f32 * dt, 1.0e-6f32)
+}
+
+test "rigid: wake pass reads kinematic partners directly - slow platforms wake sleepers (kick-skip fix)" {
+    // The wake-source artifact fix pinned: a kinematic partner never took the
+    // gravity kick, so its stored lin_vel IS the persistent speed. Pre-fix
+    // the pass subtracted g*dt back out and misread a platform at v=0.32 as
+    // moving at |0.32 - 0.333| = 0.013 < RIGID_WAKE_LIN - NO wake, the
+    // platform sliding under a sleeper forever. Post-fix: wake on the first
+    // step, carried to co-motion within ticks. Negative control: a PARKED
+    // platform (v=0) never falsely wakes its sleeper (threshold parity).
+    let w = rbk_carry_world(0.0f32, v3(2.0f32, 0.25f32, 2.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Phase 0: parked platform - the settled rider sleeps and STAYS asleep.
+    let t = 0u64
+    while t < 60u64 {
+        rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    assert w.bodies[1].sleeping
+    let t0 = 0u64
+    while t0 < 60u64 {
+        rigid_step(mut w, dt, g)
+        assert w.bodies[1].sleeping
+        t0 = t0 + 1u64
+    }
+    // Phase 1: start the platform at 0.32 (above RIGID_WAKE_LIN = 0.05).
+    assert rigid_set_kinematic_linear_velocity(mut w, 1u64, v3(0.32f32, 0.0f32, 0.0f32))
+    rigid_step(mut w, dt, g)
+    // Wake happens BEFORE the solve: the rider takes part in this step.
+    assert !w.bodies[1].sleeping
+    let t2 = 0u64
+    while t2 < 60u64 {
+        rigid_step(mut w, dt, g)
+        t2 = t2 + 1u64
+    }
+    // Carried to co-motion (MEASURED: 0.32003 by tick 2).
+    assert rbt_close(w.bodies[1].lin_vel.x, 0.32f32, RBK_TOL_COMOVE)
+}
+
+test "rigid: joints attach to kinematic bodies - dragged partner follows, mover trajectory unaffected" {
+    // The joint-row zero-share logic treats the kinematic side as infinite
+    // mass STRUCTURALLY (inv_mass = 0, zero tensor): a distance joint from a
+    // MOVING kinematic platform drags the dynamic partner along the rod at
+    // the platform's velocity, while the platform's trajectory stays PURE
+    // DRIVE - bit-identical to a control world without the joint (the joint
+    // applies zero impulse to an infinite-mass side). MEASURED: separation
+    // held at 1.99906 vs rest 2.0 (error 9.4e-4 <= slop), partner velocity
+    // exactly 2.0. Both-sides-kinematic is a structural no-op (k = 0).
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_set_kinematic(mut w, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut w, 1u64, v3(2.0f32, 0.0f32, 0.0f32))
+    assert rigid_add_box(mut w, 2u64, v3(2.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_distance_joint_center(mut w, 1u64, 2u64, 2.0f32)
+    // Control: identical world WITHOUT the joint (the platform's pure-drive
+    // reference - the joint must not touch it).
+    let wc = rigid_world_new()
+    assert rigid_add_box(mut wc, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_set_kinematic(mut wc, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut wc, 1u64, v3(2.0f32, 0.0f32, 0.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let gz = v3(0.0f32, 0.0f32, 0.0f32)
+    let identical = true
+    let contained = true
+    let t = 0u64
+    while t < 200u64 {
+        rigid_step(mut w, dt, gz)
+        rigid_step(mut wc, dt, gz)
+        let pa = w.bodies[0]
+        let pb = wc.bodies[0]
+        if (pa.pos.x != pb.pos.x) || (pa.pos.y != pb.pos.y) || (pa.pos.z != pb.pos.z) { identical = false }
+        // Constraint containment every step (slop deadband + margin).
+        let sep = w.bodies[1].pos.x - w.bodies[0].pos.x
+        let err = std.f32.abs(sep - 2.0f32)
+        if err > 0.002f32 { contained = false }
+        t = t + 1u64
+    }
+    assert identical
+    assert contained
+    // The partner was dragged at exactly the platform velocity.
+    assert rbt_close(w.bodies[1].lin_vel.x, 2.0f32, 1.0e-3f32)
+    // Both-sides-kinematic joint: structural no-op (neither moves, no trap).
+    let wk = rigid_world_new()
+    assert rigid_add_box(mut wk, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_set_kinematic(mut wk, 1u64, true)
+    assert rigid_add_box(mut wk, 2u64, v3(2.0f32, 0.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_set_kinematic(mut wk, 2u64, true)
+    assert rigid_add_distance_joint_center(mut wk, 1u64, 2u64, 2.0f32)
+    let t2 = 0u64
+    while t2 < 60u64 {
+        rigid_step(mut wk, dt, gz)
+        t2 = t2 + 1u64
+    }
+    let k0 = wk.bodies[0]
+    let k1 = wk.bodies[1]
+    assert k0.pos.x == 0.0f32 && k0.pos.y == 0.0f32 && k0.pos.z == 0.0f32
+    assert k1.pos.x == 2.0f32 && k1.pos.y == 0.0f32 && k1.pos.z == 0.0f32
+}
+
+test "rigid: kinematic contacts ride the warm-cache lifecycle - records stored, increments bounded, deterministic" {
+    // Kinematic-dynamic contacts are kinds > 2, so they seed/store through
+    // the SAME (fid, kind) lifecycle automatically; the increment storage is
+    // per-CONTACT, so zero-share lanes need no special handling (the dynamic
+    // side's real impulses carry forward). The kinematic side never sleeps,
+    // so the sleeper-drop invariant never fires FOR it. MEASURED bands below.
+    let w = rbk_carry_world(RBK_CARRY_V, v3(2.0f32, 0.25f32, 2.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let t = 0u64
+    while t < 30u64 {
+        rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    // Non-vacuity: the rider-platform contact (kind 3) has a cache record.
+    assert w.cache.len() >= 1u64
+    let rec = w.cache[0]
+    assert rec.kind == 3u64
+    // The carried normal impulse is the step's support impulse scale
+    // (~m*g*dt = 0.333): positive (real carry) and bounded (no growth).
+    assert rec.pn[0] > 0.0f32
+    assert rec.pn[0] < 2.0f32
+    // Determinism: double-run bit-identity over the carry phase.
+    let w2 = rbk_carry_world(RBK_CARRY_V, v3(2.0f32, 0.25f32, 2.0f32))
+    let t2 = 0u64
+    while t2 < 30u64 {
+        rigid_step(mut w2, dt, g)
+        t2 = t2 + 1u64
+    }
+    assert rigid_states_equal(w, w2)
+}
+
+test "rigid: kinematic removal follows compaction/purge semantics" {
+    // Removing a kinematic body follows the B9 contract unchanged (flag-
+    // agnostic): compaction shifts indices, its cache records PURGE (the
+    // rider-platform record references the removed index on both sides of
+    // the fid packing), survivors stay element-wise identical to a control
+    // world where the removed system never existed. Non-vacuity: the cache
+    // held the rider-platform record BEFORE the removal.
+    let wa = rigid_world_new()
+    rigid_set_ground(mut wa, 0.0f32)
+    wa.static_friction = 0.5f32
+    // The removable system: a moving kinematic platform at x=50 with a rider
+    // on top (isolated from the origin cluster).
+    assert rigid_add_box(mut wa, 0u64, v3(50.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    assert rigid_set_kinematic(mut wa, 0u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut wa, 0u64, v3(1.0f32, 0.0f32, 0.0f32))
+    assert rigid_add_box(mut wa, 1u64, v3(50.0f32, 4.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    // The survivor cluster near the origin.
+    assert rigid_add_box(mut wa, 2u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_sphere(mut wa, 3u64, v3(3.0f32, 2.0f32, 0.0f32), 0.4f32, 1.0f32, 0.3f32, 0.4f32, 1.0f32)
+    // Control: no removable system at all.
+    let wb = rigid_world_new()
+    rigid_set_ground(mut wb, 0.0f32)
+    wb.static_friction = 0.5f32
+    assert rigid_add_box(mut wb, 2u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_sphere(mut wb, 3u64, v3(3.0f32, 2.0f32, 0.0f32), 0.4f32, 1.0f32, 0.3f32, 0.4f32, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let had_record = false
+    let removed = false
+    let t = 0u64
+    while t < 100u64 {
+        if t == 40u64 {
+            had_record = wa.cache.len() >= 1u64
+            removed = rigid_remove_body(mut wa, 0u64)
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        t = t + 1u64
+    }
+    assert had_record
+    assert removed
+    // Post-removal: NO cache record references the removed index (the only
+    // record source was the rider-platform pair, so the cache purged clean).
+    let ci = 0u64
+    while ci < wa.cache.len() {
+        let rec = wa.cache[ci]
+        let ai = rec.fid / 1024u64
+        let pc = rec.fid % 1024u64
+        // The removed platform was index 0 pre-removal; post-compaction no
+        // record may decode to it as an a-index or (dynamic kinds) partner.
+        assert !(ai == 0u64) || !(rec.kind == 3u64 || rec.kind == 6u64 || rec.kind == 9u64 || rec.kind == 10u64)
+        assert !(pc == 0u64 && (rec.kind == 3u64 || rec.kind == 6u64 || rec.kind == 9u64 || rec.kind == 10u64))
+        ci = ci + 1u64
+    }
+    // Survivors element-wise identical to the control (by stable id).
+    let ya = rigid_get(wa, 2u64)
+    let yb = rigid_get(wb, 2u64)
+    let za = rigid_get(wa, 3u64)
+    let zb = rigid_get(wb, 3u64)
+    let same = false
+    if (ya is .Some(ya2)) && (yb is .Some(yb2)) {
+        same = (ya2.pos.x == yb2.pos.x) && (ya2.pos.y == yb2.pos.y) && (ya2.pos.z == yb2.pos.z) && (ya2.lin_vel.x == yb2.lin_vel.x) && (ya2.lin_vel.y == yb2.lin_vel.y) && (ya2.sleeping == yb2.sleeping)
+    }
+    assert same
+    if (za is .Some(za2)) && (zb is .Some(zb2)) {
+        same = (za2.pos.x == zb2.pos.x) && (za2.pos.y == zb2.pos.y) && (za2.pos.z == zb2.pos.z) && (za2.lin_vel.x == zb2.lin_vel.x) && (za2.lin_vel.y == zb2.lin_vel.y) && (za2.sleeping == zb2.sleeping)
+    }
+    assert same
+    // The rider survived removal (it becomes an unsupported dynamic body).
+    let rider = rigid_get(wa, 1u64)
+    assert rider.is_some()
+}
+
+test "rigid: kinematic CCD - platform sweep engages the gate, carry holds under substeps" {
+    // Two pins. (1) A kinematic platform ALONE engages the CCD gate: a thin
+    // static slab (0.05 thick, far away - its only role is the min-feature
+    // scan) drops the budget to 0.025, and the platform's v=2 sweep (0.033)
+    // exceeds it => nsub >= 2 from the KINEMATIC velocity alone (its motion
+    // IS the sweep; the gravity term is excluded - prescribed constant v).
+    // (2) With a rider aboard, the per-substep pipeline carries it unchanged
+    // (MEASURED: rvx residual 8e-6, slip band intact) and double-run identity
+    // holds under active substepping.
+    // (1) Platform alone + slab.
+    let w1 = rigid_world_new()
+    assert rigid_add_static(mut w1, AABB3 { min: v3(50.0f32, -1.0f32, -1.0f32), max: v3(50.05f32, 1.0f32, 1.0f32) })
+    assert rigid_add_box(mut w1, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(2.0f32, 0.25f32, 2.0f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut w1, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut w1, 1u64, v3(2.0f32, 0.0f32, 0.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let gz = v3(0.0f32, 0.0f32, 0.0f32)
+    let max_nsub1 = 0u64
+    let t = 0u64
+    while t < 60u64 {
+        rigid_step(mut w1, dt, gz)
+        if w1.last_substeps > max_nsub1 { max_nsub1 = w1.last_substeps }
+        t = t + 1u64
+    }
+    assert max_nsub1 >= 2u64
+    // (2) Carry under substepping.
+    let w2 = rigid_world_new()
+    assert rigid_add_static(mut w2, AABB3 { min: v3(50.0f32, -1.0f32, -1.0f32), max: v3(50.05f32, 1.0f32, 1.0f32) })
+    assert rigid_add_box(mut w2, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(2.0f32, 0.25f32, 2.0f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    assert rigid_set_kinematic(mut w2, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut w2, 1u64, v3(2.0f32, 0.0f32, 0.0f32))
+    assert rigid_add_box(mut w2, 2u64, v3(0.0f32, 1.75f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let max_nsub2 = 0u64
+    let t2 = 0u64
+    while t2 < 200u64 {
+        rigid_step(mut w2, dt, g)
+        if w2.last_substeps > max_nsub2 { max_nsub2 = w2.last_substeps }
+        t2 = t2 + 1u64
+    }
+    assert max_nsub2 >= 2u64
+    assert rbt_close(w2.bodies[1].lin_vel.x, RBK_CARRY_V, RBK_TOL_COMOVE)
+    let off = w2.bodies[0].pos.x - w2.bodies[1].pos.x
+    assert (off > RBK_SLIP_MIN) && (off < RBK_SLIP_MAX)
+    // Determinism under active substepping.
+    let w3 = rigid_world_new()
+    assert rigid_add_static(mut w3, AABB3 { min: v3(50.0f32, -1.0f32, -1.0f32), max: v3(50.05f32, 1.0f32, 1.0f32) })
+    assert rigid_add_box(mut w3, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(2.0f32, 0.25f32, 2.0f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    assert rigid_set_kinematic(mut w3, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut w3, 1u64, v3(2.0f32, 0.0f32, 0.0f32))
+    assert rigid_add_box(mut w3, 2u64, v3(0.0f32, 1.75f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    let t3 = 0u64
+    while t3 < 200u64 {
+        rigid_step(mut w3, dt, g)
+        t3 = t3 + 1u64
+    }
+    assert rigid_states_equal(w2, w3)
+}
+
+test "rigid: kinematic determinism - double runs bit-identical every step with snapshot replay" {
+    // A mixed kinematic world (carrying platform + rider + a free dynamic
+    // sphere bouncing nearby): double-run element-wise identity EVERY step
+    // (the campaign's determinism lane) plus mid-run snapshot restore replay.
+    let mkw = fn_det_world()
+    let w = mkw
+    let w2 = fn_det_world()
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let identical = true
+    let snap_ok = true
+    let mut_snap = rigid_world_new()
+    let t = 0u64
+    while t < 240u64 {
+        // Capture BEFORE the step at t == 120: the snapshot holds the
+        // 120-step state, so the replay's 120 further ticks land exactly on
+        // the primary's 240-step end state (the off-by-one here would shift
+        // every subsequent comparison by one step).
+        if t == 120u64 { mut_snap = rigid_snapshot(w) }
+        rigid_step(mut w, dt, g)
+        rigid_step(mut w2, dt, g)
+        if !rigid_states_equal(w, w2) { identical = false }
+        t = t + 1u64
+    }
+    assert identical
+    // Snapshot replay: restore the tick-120 state, run the remaining 120
+    // ticks, require bit-identity against the primary's end state.
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, mut_snap)
+    let t2 = 0u64
+    while t2 < 120u64 {
+        rigid_step(mut wr, dt, g)
+        t2 = t2 + 1u64
+    }
+    if !rigid_states_equal(wr, w) { snap_ok = false }
+    assert snap_ok
+}
+
+test "rigid: impulse APIs refuse kinematic bodies and KE excludes them" {
+    // Fail-closed refusal: applying an impulse to an infinite-mass mover is
+    // a loud false (delta_v would be exactly zero - the silent no-op-true
+    // would hide caller mistakes); velocities stay bit-unchanged. Dynamic
+    // bodies keep working (control). rigid_kinetic_energy SKIPS kinematic
+    // bodies (prescribed motion is not dynamical; their zero inverse-inertia
+    // lanes would divide by zero): the helper reports the DYNAMIC subsystem
+    // only - hand-computed below.
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(2.0f32, 0.25f32, 2.0f32), 10.0f32, 0.0f32, 0.6f32, 1.0f32)
+    assert rigid_set_kinematic(mut w, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut w, 1u64, v3(3.0f32, 0.0f32, 0.0f32))
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 1.75f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    w.bodies[1].lin_vel = v3(1.0f32, 0.0f32, 0.0f32)
+    w.bodies[1].ang_vel = v3(0.0f32, 2.0f32, 0.0f32)
+    // Refusals: false, zero state change.
+    assert !rigid_apply_impulse(mut w, 1u64, v3(100.0f32, 0.0f32, 0.0f32))
+    assert !rigid_apply_ang_impulse(mut w, 1u64, v3(0.0f32, 100.0f32, 0.0f32))
+    let kb = w.bodies[0]
+    assert kb.lin_vel.x == 3.0f32 && kb.lin_vel.y == 0.0f32 && kb.lin_vel.z == 0.0f32
+    assert kb.ang_vel.x == 0.0f32 && kb.ang_vel.y == 0.0f32 && kb.ang_vel.z == 0.0f32
+    // Control: the dynamic body accepts impulses (exact delta-v).
+    assert rigid_apply_impulse(mut w, 2u64, v3(0.0f32, 0.0f32, 0.0f32))
+    // KE: the kinematic platform (m=10, v=3) contributes ZERO; the dynamic
+    // rider contributes 0.5*1*1^2 + 0.5*(wl . I wl) with wl = (0,2,0) local
+    // (identity orientation): box inv_Iyy = 3/(m*(hx^2+hz^2)) = 3/(1*0.5) = 6
+    // => krot = 0.5 * 4/6 = 1/3. Hand total: 0.5 + 1/3.
+    let ke = rigid_kinetic_energy(w)
+    assert rbt_close(ke, 0.5f32 + 1.0f32 / 3.0f32, 1.0e-6f32)
+}
+
+test "rigid: state vec neutrality - kinematic bodies add no lanes (inv_mass lane identifies)" {
+    // The diagnostic state vec keeps its pinned layout for kinematic worlds:
+    // no new lane (kinematic-ness rides the EXISTING milli(inv_mass) lane -
+    // 0 identifies a mover exactly; dynamic bodies always carry inv_mass > 0
+    // from add-time validation). Lane count identical between the kinematic
+    // and dynamic variants of the same scene.
+    let wk = rbk_carry_world(RBK_CARRY_V, v3(2.0f32, 0.25f32, 2.0f32))
+    let wd = rigid_world_new()
+    assert rigid_add_box(mut wd, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(2.0f32, 0.25f32, 2.0f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    assert rigid_add_box(mut wd, 2u64, v3(0.0f32, 1.75f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    let vk = rigid_state_vec(wk)
+    let vd = rigid_state_vec(wd)
+    assert vk.len() == vd.len()
+    // Layout: header 8 + per box body (27 + 4 shape lanes) x 2 = 70.
+    assert vk.len() == 70u64
+    // The kinematic platform's inv_mass lane (header 8 + id/pos/orient/
+    // lin_vel/ang_vel/radius/mass = 8 + 16 = index 24) reads milli(0) =
+    // 10000000 (the rb_state_milli bias); the dynamic variant's reads
+    // milli(1.0) = 10001000.
+    assert vk[24u64] == 10000000u64
+    assert vd[24u64] == 10001000u64
+}
+
+/// Mixed kinematic determinism world: carrying platform + rider + a free
+/// dynamic sphere launched across the scene (contacts with ground/statics
+/// keep the solver lanes busy alongside the kinematic ones).
+fn fn_det_world() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(2.0f32, 0.25f32, 2.0f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    assert rigid_set_kinematic(mut w, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut w, 1u64, v3(1.5f32, 0.0f32, 0.0f32))
+    assert rigid_add_box(mut w, 2u64, v3(0.0f32, 1.75f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 3u64, v3(-4.0f32, 3.0f32, 0.0f32), 0.4f32, 1.0f32, 0.4f32, 0.4f32, 1.0f32)
+    w.bodies[2].lin_vel = v3(3.0f32, 0.0f32, 0.0f32)
+    return w
+}
+
+test "rigid: kinematic sphere platform rides the FROZEN solver - infinite-mass bounce on kind 0" {
+    // The frozen-path mandate witness: a kinematic SPHERE-bodied platform
+    // (sphere-sphere contact = kind 0, the frozen single-point solver) gives
+    // its zero-share response FOR FREE through the unchanged v1 code - its
+    // inv_mass = 0 lanes ride the solver's existing structure (the partner
+    // gate reads them like any other body's). The mover's trajectory stays
+    // BIT-IDENTICAL to a control world every step, and the ball bounce
+    // matches the same closed form as the box witness (7.0).
+    let wa = rigid_world_new()
+    assert rigid_add_sphere(mut wa, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 1.0f32, 0.5f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut wa, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut wa, 1u64, v3(2.0f32, 0.0f32, 0.0f32))
+    assert rigid_add_sphere(mut wa, 2u64, v3(3.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.5f32, 0.0f32, 1.0f32)
+    wa.bodies[1].lin_vel = v3(-8.0f32, 0.0f32, 0.0f32)
+    let wb = rigid_world_new()
+    assert rigid_add_sphere(mut wb, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 1.0f32, 1.0f32, 0.5f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut wb, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut wb, 1u64, v3(2.0f32, 0.0f32, 0.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let gz = v3(0.0f32, 0.0f32, 0.0f32)
+    let identical = true
+    let saw_contact = false
+    let t = 0u64
+    while t < 200u64 {
+        rigid_step(mut wa, dt, gz)
+        rigid_step(mut wb, dt, gz)
+        if wa.last_contacts > 0u64 { saw_contact = true }
+        let pa = wa.bodies[0]
+        let pb = wb.bodies[0]
+        if (pa.pos.x != pb.pos.x) || (pa.pos.y != pb.pos.y) || (pa.pos.z != pb.pos.z) { identical = false }
+        if (pa.lin_vel.x != pb.lin_vel.x) || (pa.orient.w != pb.orient.w) { identical = false }
+        t = t + 1u64
+    }
+    assert identical
+    assert saw_contact
+    // Closed form: v_out = v_plat + e*(v_plat - v_in) = 2 + 0.5*10 = 7.
+    let ball = wa.bodies[1]
+    assert rbt_close(ball.lin_vel.x, 7.0f32, 1.0e-3f32)
+    assert ball.lin_vel.x > 0.0f32
+}

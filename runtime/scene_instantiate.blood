@@ -80,9 +80,14 @@ namespace niubee.runtime
 //   - NAME-KEYED targeting: a clip names its target node (SceneDoc's
 //     cross-reference identity - parents are names too), so node-index shifts
 //     from remove/removesub need NO remap; ownership drops with the node.
-//   - POSITION CHANNELS ONLY (px/py/pz) for MVP: quaternion channels would
-//     need slerp (component-wise lerp yields non-unit quats); rotation
-//     animation is a documented follow-up owning that kernel.
+//   - CHANNELS: position (px/py/pz, scalar keys) since part 4; ROTATION
+//     ("rot", full quaternion keys in the track's qkeys lane) since Arc D
+//     deepening part 6 - sampled through quat_slerp (shortest arc), because
+//     component-wise lerp of unit keys yields non-unit quats at interpolated
+//     times. Component channel words (qx/qy/qz/qw) stay REFUSED as animation
+//     channels (the unit-invariant defect class; they remain editable node
+//     FIELDS through se_set_field, which is the right surface for a single
+//     authored orientation value).
 //   - LINEAR interpolation between sorted keys, clamped at both ends; cubic/
 //     spline and step interpolation are follow-ups.
 //   - ADDITIVE SCENE-DOC FIELD with a declared default: probed empirically,
@@ -100,12 +105,36 @@ namespace niubee.runtime
     pub v: f32 = 0.0f32
 }
 
+/// One ROTATION keyframe (Arc D deepening part 6): time (seconds, >= 0) +
+/// full quaternion components. Rotation keys live in their OWN lane (the
+/// track's qkeys) because component-wise storage under a scalar channel
+/// would violate the unit-quaternion invariant at interpolated times - the
+/// very defect the slerp arc exists to solve. Components are NOT required
+/// unit at authoring time (the strict decimal grammar admits near-unit
+/// hand-authored values like 0.70710678); the sampler normalizes its OUTPUT
+/// and si_validate gates finiteness only (the position-channel shape).
+@derive(Copy, std.Json) pub struct SiAnimQKey {
+    pub t: f32 = 0.0f32
+    pub x: f32 = 0.0f32
+    pub y: f32 = 0.0f32
+    pub z: f32 = 0.0f32
+    pub w: f32 = 1.0f32
+}
+
 /// One transform-channel track: a whitelisted channel word ("px"/"py"/"pz")
 /// plus keyframes sorted by ascending t (equal times allowed; sampling
 /// resolves them deterministically to the left segment).
 @derive(std.Json) pub struct SiAnimTrack {
     pub channel: str = ""
     pub keys: Vec<SiAnimKey> = Vec.new<SiAnimKey>()
+    /// Rotation-channel keys (Arc D deepening part 6): full quaternion keys
+    /// for the "rot" channel word, sorted by ascending t under the SAME
+    /// duplicate-time-left-segment policy as the scalar lane. Empty for
+    /// position tracks (and vice versa - si_validate's code-4 gate refuses
+    /// shape mismatches on hand-edited documents). Declared default => old
+    /// documents (no "qkeys" key) decode leniently with empty rotation, the
+    /// R124 additive-field precedent; NO version bump.
+    pub qkeys: Vec<SiAnimQKey> = Vec.new<SiAnimQKey>()
 }
 
 /// One animation clip: targets a node BY NAME, carries a duration (seconds,
@@ -316,19 +345,43 @@ pub fn si_validate(d: SceneDoc) -> Vec<SiDiag> {
         // values only - the se_parse_num finiteness convention).
         if !(a.duration > 0.0f32) || (a.duration - a.duration) != 0.0f32 { bad = true }
         // Tracks: whitelisted channel, non-empty keys, ascending times,
-        // non-negative finite t and finite v.
+        // non-negative finite t and finite v. The ROTATION lane (Arc D
+        // deepening part 6) gates the same shapes over qkeys: the "rot"
+        // channel word carries quaternion keys in qkeys with the scalar
+        // keys lane EMPTY (and position tracks carry qkeys EMPTY) - a
+        // hand-edited shape mismatch is a code-4 diagnostic, fail-closed
+        // like every other malformed form. Quaternion components gate
+        // FINITENESS only; unit norm is NOT enforced (near-unit hand-authored
+        // values are legal data - the sampler normalizes its output).
         let ti = 0u64
         while ti < a.tracks.len() {
             let tr = a.tracks[ti]
-            if tr.channel != "px" && tr.channel != "py" && tr.channel != "pz" { bad = true }
-            if tr.keys.len() == 0u64 { bad = true }
-            let ki = 0u64
-            while ki < tr.keys.len() {
-                let k = tr.keys[ki]
-                if k.t < 0.0f32 || (k.t - k.t) != 0.0f32 { bad = true }
-                if (k.v - k.v) != 0.0f32 { bad = true }
-                if ki > 0u64 && k.t < tr.keys[ki - 1u64].t { bad = true }
-                ki = ki + 1u64
+            if tr.channel == "rot" {
+                if tr.keys.len() != 0u64 { bad = true }
+                if tr.qkeys.len() == 0u64 { bad = true }
+                let ki = 0u64
+                while ki < tr.qkeys.len() {
+                    let k = tr.qkeys[ki]
+                    if k.t < 0.0f32 || (k.t - k.t) != 0.0f32 { bad = true }
+                    if (k.x - k.x) != 0.0f32 { bad = true }
+                    if (k.y - k.y) != 0.0f32 { bad = true }
+                    if (k.z - k.z) != 0.0f32 { bad = true }
+                    if (k.w - k.w) != 0.0f32 { bad = true }
+                    if ki > 0u64 && k.t < tr.qkeys[ki - 1u64].t { bad = true }
+                    ki = ki + 1u64
+                }
+            } else {
+                if tr.channel != "px" && tr.channel != "py" && tr.channel != "pz" { bad = true }
+                if tr.qkeys.len() != 0u64 { bad = true }
+                if tr.keys.len() == 0u64 { bad = true }
+                let ki = 0u64
+                while ki < tr.keys.len() {
+                    let k = tr.keys[ki]
+                    if k.t < 0.0f32 || (k.t - k.t) != 0.0f32 { bad = true }
+                    if (k.v - k.v) != 0.0f32 { bad = true }
+                    if ki > 0u64 && k.t < tr.keys[ki - 1u64].t { bad = true }
+                    ki = ki + 1u64
+                }
             }
             ti = ti + 1u64
         }

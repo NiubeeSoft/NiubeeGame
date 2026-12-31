@@ -1764,6 +1764,44 @@ int nh3d_mrt_readback_3d(uint8_t *out, uint64_t max_bytes) {
     return nh3d_mrt_readback(&h, out, max_bytes);
 }
 
+// ---- Arc C compute deepening: GPU compute pipelines ---------------------------
+// Same g_ctx fill shape as the R96-R112 wrappers above (FIELD-NAME NOTE, the
+// round-102 lesson: this mac context carries ow/oh (int) - verified against
+// THIS file's NHCtx struct; the Windows context uses client_w/client_h and
+// its copy reflects that). ADDITIVE ONLY - no existing symbol changes. The
+// sign-off contracts live in render3d_common.h's compute section (the Phase-0
+// probe record + conventions table + failure contract). NOTE: the compute CORE
+// (nh3d_compute_transform) requires ONLY device+queue - it is independent of
+// the render-lane resources; this wrapper still fills the full context (house
+// pattern) so the lane rides the same init path as every other lane.
+
+/// Arc C compute: run the FIXED per-element transform kernel (out[i] =
+/// in[i]*2+1) over n input f32 samples and write the results into out (n
+/// samples). The MVP witnessed capability of the compute lane. `in`/`n`: the
+/// input samples (n in [1, NH3D_COMPUTE_MAX_ELEMS = 65536]); `out`: must hold
+/// at least n floats. FAIL-CLOSED (documented rc form: 0 = success, 1 =
+/// refusal/failure): unready host, NULL in/out, n == 0, n > cap, or a
+/// latched/failed compute creation. On rc 0, out[0..n) holds the transformed
+/// samples. Blocks until the dispatch + readback complete (the R99 ordering).
+/// Creates the module/pipeline/buffers LAZILY on the first call (counter-gated;
+/// see render3d_common.h). REQUIRES an initialized host (device + queue) ONLY
+/// - independent of the render-lane resources (no cap bit). Returns 0 on
+/// success, 1 on refusal.
+int nh3d_compute_transform_3d(const float *in, uint64_t n, float *out) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_transform(&h, in, n, out);
+}
+
 // ---- Shadow comparison-bias / eye-distance state knobs (round 104) ---------
 // Same g_ctx fill shape as the R96-R103 wrappers above (FIELD-NAME NOTE, the
 // round-102 lesson: this host's context carries the offscreen/window size as

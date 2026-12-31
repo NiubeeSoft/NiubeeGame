@@ -120,7 +120,7 @@ def main():
         "scenes": [{"nodes": [0]}],
         "nodes": [{"name": "TexQuadNode", "mesh": 0}],
         "meshes": [{"primitives": [{
-            "mode": 0,
+            "mode": 4,
             "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
             "indices": 3,
             "material": 0}]}],

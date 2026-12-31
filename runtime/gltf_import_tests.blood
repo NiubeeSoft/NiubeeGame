@@ -9,6 +9,25 @@ namespace niubee.runtime
 // generator's f32-packed bytes (byte-copy fidelity). Rejection cases assert
 // the fail-closed code AND empty payload vectors (zero partial-state
 // leakage). Determinism is pinned by double-import element-wise equality.
+//
+// PRIMITIVE-MODE ENUM FLIP (interop fix): the importer once carried the mode
+// enum INVERTED against glTF 2.0 - it accepted mode 0 (spec: POINTS) and
+// refused mode 4 (spec: TRIANGLES), so every spec-conformant external GLB
+// (mainstream authoring tools write 4 for triangles) refused with
+// GLTF_E_MODE. The flip moved BOTH sides together: the importer now accepts
+// ONLY mode 4 (TRIANGLES; absent mode defaults to 4 per spec and is
+// accepted), and every generator asset emits mode 4 explicitly. The one
+// deliberately flipped pin is GT_RJ13 "mode_points": pre-flip it set mode 4
+// and expected refusal (encoding the bug); post-flip it sets mode 0 - the
+// REAL POINTS enum - and expects refusal, preserving the test's INTENT
+// ("non-triangle primitive modes refuse") with corrected values. Precedent:
+// R119's shadow-model update - a pin encoding a bug rather than a contract
+// gets updated with justification, not silently shifted. The six appended
+// battery cases (GT_RJ32..GT_RJ37: LINES, LINE_LOOP, LINE_STRIP,
+// TRIANGLE_STRIP, TRIANGLE_FAN, unknown enum 7) complete the fail-closed
+// enumeration; the interop-witness pair below proves the payoff (external-
+// style explicit-mode-4 and absent-mode documents import element-wise
+// identical to the cube oracle).
 
 // ---------------------------------------------------------------------------
 // Helpers.
@@ -393,6 +412,84 @@ test "gltf: embedded .gltf data-URI buffer imports identically to the cube" {
 }
 
 // ---------------------------------------------------------------------------
+// Interop witness (the primitive-mode flip's payoff): spec-conformant
+// EXTERNAL-style documents. Mainstream authoring tools (Blender et al.) write
+// triangle primitives with mode 4 EXPLICITLY set (glTF 2.0 spec enum:
+// 0=POINTS, 1=LINES, 2=LINE_LOOP, 3=LINE_STRIP, 4=TRIANGLES,
+// 5=TRIANGLE_STRIP, 6=TRIANGLE_FAN; an ABSENT mode defaults to 4). Both
+// witnesses carry geometry/attributes/material IDENTICAL to the cube asset,
+// so EVERY expectation reuses the cube oracle constants: a spec-conformant
+// external file must import bit-identically to the internal asset. Pre-flip,
+// BOTH documents refused with GLTF_E_MODE (the inverted check accepted 0 and
+// refused 4; the absent-mode form refused because absence normalized to the
+// old -1 sentinel).
+// ---------------------------------------------------------------------------
+
+test "gltf: interop witness - explicit mode 4 (external authoring style) matches the cube oracle element-wise" {
+    let imp = gltf_import(GT_INTEROP_EXPLICIT_GLB)
+    assert imp.ok
+    assert imp.err == GLTF_OK
+    assert imp.nodes.len() == 1u64
+    let n = imp.nodes[0]
+    assert n.name == GT_CUBE_NODE_NAME
+    assert n.parent == GT_CUBE_NODE_PARENT
+    assert n.mesh == GT_CUBE_NODE_MESH
+    assert gt_world_eq(n.world, GT_CUBE_WORLD, 0u64)
+    assert gt_world_eq(n.local, GT_CUBE_WORLD, 0u64)
+    assert imp.meshes.len() == 1u64
+    let r = imp.meshes[0]
+    assert r.material == GT_CUBE_MATERIAL
+    assert r.node == 0i64
+    assert gt_mesh_eq(r.mesh, GT_CUBE_POS, GT_CUBE_NRM, GT_CUBE_UV, GT_CUBE_IDX, GT_CUBE_VERT_N, GT_CUBE_IDX_N)
+    assert imp.mats.len() == 1u64
+    let m0 = imp.mats[0]
+    assert m0.albedo_r == GT_CUBE_MAT0_ALBEDO[0]
+    assert m0.albedo_g == GT_CUBE_MAT0_ALBEDO[1]
+    assert m0.albedo_b == GT_CUBE_MAT0_ALBEDO[2]
+    assert m0.albedo_a == GT_CUBE_MAT0_ALBEDO[3]
+    assert m0.metallic == GT_CUBE_MAT0_METALLIC
+    assert m0.roughness == GT_CUBE_MAT0_ROUGHNESS
+    assert m0.emission_r == GT_CUBE_MAT0_EMISSION[0]
+    assert m0.emission_g == GT_CUBE_MAT0_EMISSION[1]
+    assert m0.emission_b == GT_CUBE_MAT0_EMISSION[2]
+    assert imp.reports.len() == 0u64
+}
+
+test "gltf: interop witness - absent mode defaults to TRIANGLES per spec (cube oracle)" {
+    // The primitive carries NO mode key: the spec default (4 = TRIANGLES)
+    // applies and the import must succeed - absent is NOT a refusal. This
+    // pin fires if the parse-time normalization to 4 is dropped (the old
+    // -1 sentinel shape would refuse here with GLTF_E_MODE).
+    let imp = gltf_import(GT_INTEROP_ABSENT_GLB)
+    assert imp.ok
+    assert imp.err == GLTF_OK
+    assert imp.nodes.len() == 1u64
+    let n = imp.nodes[0]
+    assert n.name == GT_CUBE_NODE_NAME
+    assert n.parent == GT_CUBE_NODE_PARENT
+    assert n.mesh == GT_CUBE_NODE_MESH
+    assert gt_world_eq(n.world, GT_CUBE_WORLD, 0u64)
+    assert gt_world_eq(n.local, GT_CUBE_WORLD, 0u64)
+    assert imp.meshes.len() == 1u64
+    let r = imp.meshes[0]
+    assert r.material == GT_CUBE_MATERIAL
+    assert r.node == 0i64
+    assert gt_mesh_eq(r.mesh, GT_CUBE_POS, GT_CUBE_NRM, GT_CUBE_UV, GT_CUBE_IDX, GT_CUBE_VERT_N, GT_CUBE_IDX_N)
+    assert imp.mats.len() == 1u64
+    let m0 = imp.mats[0]
+    assert m0.albedo_r == GT_CUBE_MAT0_ALBEDO[0]
+    assert m0.albedo_g == GT_CUBE_MAT0_ALBEDO[1]
+    assert m0.albedo_b == GT_CUBE_MAT0_ALBEDO[2]
+    assert m0.albedo_a == GT_CUBE_MAT0_ALBEDO[3]
+    assert m0.metallic == GT_CUBE_MAT0_METALLIC
+    assert m0.roughness == GT_CUBE_MAT0_ROUGHNESS
+    assert m0.emission_r == GT_CUBE_MAT0_EMISSION[0]
+    assert m0.emission_g == GT_CUBE_MAT0_EMISSION[1]
+    assert m0.emission_b == GT_CUBE_MAT0_EMISSION[2]
+    assert imp.reports.len() == 0u64
+}
+
+// ---------------------------------------------------------------------------
 // Skip-with-report positives.
 // ---------------------------------------------------------------------------
 
@@ -448,7 +545,7 @@ test "gltf: missing NORMAL imports with zero normals + report" {
 // code and ZERO partial-state leakage.
 // ---------------------------------------------------------------------------
 
-test "gltf: rejection battery (32 cases, codes + empty payloads)" {
+test "gltf: rejection battery (38 cases, codes + empty payloads)" {
     assert gt_rj_case(GT_RJ0_BYTES, GT_RJ0_CODE, GT_RJ0_FORCE, GT_RJ0_NAME)
     assert gt_rj_case(GT_RJ1_BYTES, GT_RJ1_CODE, GT_RJ1_FORCE, GT_RJ1_NAME)
     assert gt_rj_case(GT_RJ2_BYTES, GT_RJ2_CODE, GT_RJ2_FORCE, GT_RJ2_NAME)
@@ -481,6 +578,14 @@ test "gltf: rejection battery (32 cases, codes + empty payloads)" {
     assert gt_rj_case(GT_RJ29_BYTES, GT_RJ29_CODE, GT_RJ29_FORCE, GT_RJ29_NAME)
     assert gt_rj_case(GT_RJ30_BYTES, GT_RJ30_CODE, GT_RJ30_FORCE, GT_RJ30_NAME)
     assert gt_rj_case(GT_RJ31_BYTES, GT_RJ31_CODE, GT_RJ31_FORCE, GT_RJ31_NAME)
+    // Mode-enumeration battery (appended slots; RJ13 above is the flipped
+    // POINTS case - see the file header for the flip rationale).
+    assert gt_rj_case(GT_RJ32_BYTES, GT_RJ32_CODE, GT_RJ32_FORCE, GT_RJ32_NAME)
+    assert gt_rj_case(GT_RJ33_BYTES, GT_RJ33_CODE, GT_RJ33_FORCE, GT_RJ33_NAME)
+    assert gt_rj_case(GT_RJ34_BYTES, GT_RJ34_CODE, GT_RJ34_FORCE, GT_RJ34_NAME)
+    assert gt_rj_case(GT_RJ35_BYTES, GT_RJ35_CODE, GT_RJ35_FORCE, GT_RJ35_NAME)
+    assert gt_rj_case(GT_RJ36_BYTES, GT_RJ36_CODE, GT_RJ36_FORCE, GT_RJ36_NAME)
+    assert gt_rj_case(GT_RJ37_BYTES, GT_RJ37_CODE, GT_RJ37_FORCE, GT_RJ37_NAME)
 }
 
 // ---------------------------------------------------------------------------

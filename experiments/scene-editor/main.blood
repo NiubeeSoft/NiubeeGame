@@ -97,6 +97,20 @@ namespace scene.editor
 // frozen uniformly mid-play; the keyboard twins sit in the auto-locked pseudo
 // range, so script and keys agree). The cursor clamps to [0, active-clip
 // duration] on every seek/cycle (it always stays on the visible strip).
+//
+// ROTATION CHANNELS (Arc D deepening part 6): quaternion tracks with proper
+// SLERP interpolation (the runtime reuses quat_slerp - shortest arc + near-
+// parallel fallback). Authoring grammar: `animkey <node> <clip> rot <t> <x>
+// <y> <z> <w>` (9-token arity; component channel words qx/qy/qz/qw stay
+// refused - component-wise keys violate the unit invariant); 'k' inserts a
+// rotation key at the cursor (sampled slerp value, or first-key capture of
+// the node's authored orientation); 't' cycles onto the "rot" track and the
+// timeline readout prints the sampled quaternion w,x,y,z compactly. PLAY
+// samples rotation into the INSTANCE's local BASIS (world transforms chain
+// through parents, so a rotating child spins under its parent exactly like a
+// mainstream engine's node animation). Interactive quaternion TYPING is a
+// documented follow-up (the numeric inline editor commits one f32 field at a
+// time; four-component typing needs a new buffer mode).
 
 @derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd }
 
@@ -446,6 +460,33 @@ fn pl_anim_witness(pl: niubee.runtime.SePlay) -> str {
                 se_push_i64(mut out, (org.y * 1000.0f32).to_i64())
                 out.push(" pz=")
                 se_push_i64(mut out, (org.z * 1000.0f32).to_i64())
+                // Rotation witness (Arc D deepening part 6): clips carrying a
+                // "rot" track ALSO report the sampled orientation READ BACK
+                // OUT of the instance's node tree (basis -> quaternion via
+                // se_basis_to_quat - the same data me_frame compiled the draw
+                // plan from), in truncated hundred-thousandths (quaternion
+                // components live in [-1, 1]; the milli-unit scale would
+                // collapse slerp resolution). Element-wise, never folded.
+                // Clips WITHOUT a rotation track emit NOTHING extra (the R124
+                // witnesses stay byte-identical - the additive-witness
+                // contract).
+                let has_rot = false
+                let ri = 0u64
+                while ri < a.tracks.len() {
+                    if a.tracks[ri].channel == "rot" { has_rot = true }
+                    ri = ri + 1u64
+                }
+                if has_rot {
+                    let q = niubee.runtime.se_basis_to_quat(pl.eng.nt.nodes[nt_idx].t.basis)
+                    out.push(" qw=")
+                    se_push_i64(mut out, (q.w * 100000.0f32).to_i64())
+                    out.push(" qx=")
+                    se_push_i64(mut out, (q.x * 100000.0f32).to_i64())
+                    out.push(" qy=")
+                    se_push_i64(mut out, (q.y * 100000.0f32).to_i64())
+                    out.push(" qz=")
+                    se_push_i64(mut out, (q.z * 100000.0f32).to_i64())
+                }
             }
         }
         ai = ai + 1u64
@@ -1122,6 +1163,24 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             chan = niubee.runtime.se_anim_active_chan(a, eui.anim_chan.clone())
         }
         let t = eui.anim_cursor
+        if chan == "rot" {
+            // Rotation insertion (Arc D deepening part 6): the quaternion
+            // twin of the scalar composite - sampled SLERP value when the
+            // track has keys, first-key CAPTURE of the node's current authored
+            // orientation when it does not ('k' works from a totally empty
+            // clip). The marker prints the inserted quaternion w,x,y,z through
+            // the deterministic plain-decimal formatter, space-separated (the
+            // panel readout convention - the bitmap font carries no ',' glyph -
+            // keeps one visual language across surfaces).
+            let q_opt = niubee.runtime.se_anim_key_at_q(mut sess, node.clone(), clip.clone(), t)
+            if q_opt is .Some(q) {
+                let qq = q
+                say("[se] anim keyat node=${node} clip=${clip} ch=rot t=${niubee.runtime.se_fmt_num(t)} q=${niubee.runtime.se_fmt_num(qq.w)} ${niubee.runtime.se_fmt_num(qq.x)} ${niubee.runtime.se_fmt_num(qq.y)} ${niubee.runtime.se_fmt_num(qq.z)}\n")?
+                return niubee.runtime.SE_OK
+            }
+            say("[se] refused op=animkeyat node=${node} clip=${clip} ch=rot reason=refused\n")?
+            return niubee.runtime.SE_REFUSED
+        }
         let v_opt = niubee.runtime.se_anim_key_at(mut sess, node.clone(), clip.clone(), chan.clone(), t)
         if v_opt is .Some(v) {
             say("[se] anim keyat node=${node} clip=${clip} ch=${chan} t=${niubee.runtime.se_fmt_num(t)} v=${niubee.runtime.se_fmt_num(v)}\n")?

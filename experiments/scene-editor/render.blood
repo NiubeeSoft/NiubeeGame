@@ -119,6 +119,42 @@ fn se_text(mut fb: niubee.runtime.Framebuffer, text: str, x: f32, y: f32, sc: f3
     niubee.runtime.fb_draw_text(mut fb, se_upper(text), x, y, sc, r, g, b)
 }
 
+/// Compact quaternion-component display (Arc D deepening part 6): three
+/// fractional digits, fixed width, sign preserved (DISPLAY-only - the
+/// authoring surface parses through se_parse_num, never this). The full
+/// se_fmt_num form (up to six fractional digits) would overflow the timeline
+/// readout's pixel budget at four components; truncation (not rounding)
+/// mirrors se_fmt_num's convention. Negative-zero collapses to "0.000" (no
+/// "-0.000" display); every glyph is in the bitmap charset.
+fn se_fmt_q3(v: f32) -> str {
+    let neg = v < 0.0f32
+    let a = if neg { -v } else { v }
+    let scaled = (a * 1000.0f32).to_i64()
+    let ip = scaled / 1000i64
+    let fr = scaled % 1000i64
+    let out = ""
+    if neg && scaled > 0i64 { out.push("-") }
+    std.text.push_u64(mut out, ip.to_u64())
+    out.push(".")
+    let digs = Vec.new<i64>()
+    let p = 100i64
+    let c = 0u64
+    while c < 3u64 {
+        digs.push((fr / p) % 10i64)
+        p = p / 10i64
+        c = c + 1u64
+    }
+    let db = std.bytes.Bytes.new()
+    let z = 0u64
+    while z < 3u64 {
+        db.push_byte(digs[z].to_u8() + 48u8)
+        z = z + 1u64
+    }
+    let fs = try { db.to_str()? } catch { _ => "000".clone() }
+    out.push(fs)
+    return out
+}
+
 /// Build the TreeView for the document: one row per se_tree_rows entry,
 /// parents mapped to their row position (-1 for roots). Rebuilt per frame -
 //  expansion state resets from the app-side collapse set every frame.
@@ -517,10 +553,23 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     se_text(mut fb, "CLIP: ${a.name} DUR:${niubee.runtime.se_fmt_num(a.duration)} ${loop_label}", (TL_X + 6u64).to_f32(), (TL_Y + 28u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
     // Cursor readout with the interpolated preview value (R124 sampling
     // semantics via se_anim_sample_at; "-" when the channel has no keys yet).
+    // ROTATION channels (Arc D deepening part 6) take the quaternion twin:
+    // the sampled SLERP value printed w,x,y,z in compact three-digit form
+    // (se_fmt_q3), SPACE-separated (the bitmap charset carries no ',' glyph);
+    // the full six-digit se_fmt_num form would overflow the panel's pixel
+    // budget at four components.
     let chan = niubee.runtime.se_anim_active_chan(a, anim_chan)
     let v_opt = niubee.runtime.se_anim_sample_at(d, nname, active, chan, anim_cursor)
     let vtxt = "-".clone()
-    if v_opt is .Some(v) { vtxt.push(niubee.runtime.se_fmt_num(v)) }
+    if chan == "rot" {
+        let q_opt = niubee.runtime.se_anim_qsample_at(d, nname, active, anim_cursor)
+        if q_opt is .Some(q) {
+            let qq = q
+            vtxt.push("${se_fmt_q3(qq.w)} ${se_fmt_q3(qq.x)} ${se_fmt_q3(qq.y)} ${se_fmt_q3(qq.z)}")
+        }
+    } else if v_opt is .Some(v) {
+        vtxt.push(niubee.runtime.se_fmt_num(v))
+    }
     se_text(mut fb, "CUR T:${niubee.runtime.se_fmt_num(anim_cursor)} CH:${chan} V:${vtxt}", (TL_X + 6u64).to_f32(), (TL_Y + 40u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
     // Row band geometry (shared by all three passes below).
     let nrows = a.tracks.len()

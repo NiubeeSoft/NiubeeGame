@@ -4982,3 +4982,259 @@ int nh3d_mrt_readback(const Nh3dHost *h, uint8_t *out, uint64_t max_bytes) {
     wgpuBufferUnmap(g_3d_mrb);
     return (int)n;
 }
+
+// ---- Arc C deepening: GPU compute pipelines ----------------------------------
+// See render3d_common.h's compute section for the FULL contract record (the
+// Phase-0 probe findings - the support verdict, the naga WGSL shape verdicts,
+// the error-behavior matrix, the readback-staging + count-passing findings,
+// the Metal limits; conventions table; failure contract; cap-bit decision;
+// neutrality). The mechanism underpinning the fail-closed creation is the
+// R117/R125 dual-path surface verbatim: the device error callback captures
+// Path-A errors; every shader-sensitive creation window below is gated on the
+// nh3d_error_gen() counter delta; handles from a dirty window are released +
+// NEVER used (using one aborts at submit via Path B - probe-verified by the
+// compute error matrix: the bind-group-mismatch and missing-usage probes both
+// aborted at wgpuQueueSubmit after being caught earlier).
+
+// The FIXED MVP kernel (documented conventions): a per-element transform
+// out[i] = in[i]*2+1 over f32 samples, with the element count carried by a
+// struct{count: u32} uniform (binding 2 - arrayLength returns the FULL bound
+// size, not n, so the count cannot come from the binding). ALL storage
+// bindings are read_write: the P0 probe found wgpu v29's layout storage
+// bindings default to LOAD|STORE access and pipeline validation matches
+// STRICTLY, so a `read` (LOAD-only) binding fails validation - read-only
+// semantics for binding 0 are by convention (the kernel never stores to it).
+// The workgroup size matches NH3D_COMPUTE_WORKGROUP (64, inside the probed
+// Metal 256/256/64 max). Probe-verified GREEN end-to-end (module -> pipeline
+// -> dispatch -> readback, exact oracle, counter clean).
+static const char kComputeTransformWgsl[] =
+    "struct Params { count: u32 };\n"
+    "@group(0) @binding(0) var<storage, read_write> input: array<f32>;\n"
+    "@group(0) @binding(1) var<storage, read_write> output: array<f32>;\n"
+    "@group(0) @binding(2) var<uniform> params: Params;\n"
+    "@compute @workgroup_size(64)\n"
+    "fn cs_main(@builtin(global_invocation_id) gid: vec3u) {\n"
+    "    let i = gid.x;\n"
+    "    if (i >= params.count) { return; }\n"
+    "    output[i] = input[i] * 2.0 + 1.0;\n"
+    "}\n";
+
+// Compute-lane module state (all DEFAULT to the byte-neutral values: nothing
+// compiled, no buffers - consumers that never call the compute entries are
+// byte-identical by construction; the compute module is NEVER compiled unless
+// a compute entry is first called, the round-103 variant-isolation precedent
+// taken further - the lane has NO draw-path interaction at all). The state is
+// local to this section (only the compute entries read it). Single-threaded-
+// main assumption matches the module.
+static int g_3d_cmp_ready = 0;           // pipeline+buffers+bind group built (set LAST)
+static int g_3d_cmp_failed = 0;          // latch: first creation failed (no per-call retry churn)
+static WGPUComputePipeline g_3d_pipe_cmp = NULL;
+static WGPUBindGroupLayout g_3d_cmp_bgl = NULL;
+static WGPUPipelineLayout g_3d_cmp_play = NULL;
+static WGPUBindGroup g_3d_cmp_bg = NULL;
+static WGPUBuffer g_3d_cmp_in = NULL;    // input storage (NH3D_COMPUTE_MAX_ELEMS f32)
+static WGPUBuffer g_3d_cmp_out = NULL;   // output storage (same cap)
+static WGPUBuffer g_3d_cmp_ub = NULL;    // count uniform (16B; u32 count at offset 0)
+static WGPUBuffer g_3d_cmp_stag = NULL;  // readback staging (CopyDst|MapRead; R99 pattern)
+
+/// Arc C compute: the gated lazy creation (INTERNAL). Creates the shader
+/// module, bind group layout, pipeline layout, compute pipeline, the four
+/// module-owned buffers, and the stable bind group. The shader-sensitive
+/// creations (module / pipeline / bind group) are EACH wrapped in the error-
+/// counter gate (the R117 contract: v29 may return NON-NULL handles even on
+/// failure; a dirty window releases the handle - probe-verified safe - and
+/// fails closed). The layout/pipeline-layout/buffer creations are CPU-side
+/// descriptor validation (fixed valid entries, probe-verified): a NULL return
+/// is a device-loss class failure, checked without a gate (the user/MRT
+/// pipeline-layout precedent) but still LATCHED (the create-once-use-many
+/// policy: one diagnostic per failure, no per-call retry churn). Idempotent;
+/// returns 0 on refusal/failure (caller fails closed - rc 1) or when the lane
+/// is latched-failed. Every handle is created into a LOCAL and committed to
+/// the globals only on full success, so a failed ensure leaks nothing and
+/// leaves the globals NULL. g_3d_cmp_ready is set LAST so a partial failure
+/// can never expose a half-built state on a later call.
+/// PRECONDITION: h->device/h->queue non-NULL (the compute lane is INDEPENDENT
+/// of the render-lane resources - it needs no scene/atlas/depth dependency).
+static int nh3d_cmp_ensure(const Nh3dHost *h) {
+    if (g_3d_cmp_ready) return 1;
+    if (g_3d_cmp_failed) return 0;   // latch: one diagnostic per failure
+    if (h->device == NULL || h->queue == NULL) return 0;
+    // GATED shader-module creation (the naga parse window; the P0 matrix shows
+    // parse errors fire the callback synchronously + return NON-NULL handles).
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kComputeTransformWgsl;
+    wsl.code.length = strlen(kComputeTransformWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        g_3d_cmp_failed = 1;   // LATCH (one diagnostic per failure)
+        return 0;
+    }
+    // Bind group layout: three COMPUTE-visible bindings (storage, storage,
+    // uniform - the conventions table). CPU-side descriptor validation (fixed
+    // valid entries, probe-verified GREEN): NULL = device-loss class, no gate.
+    WGPUBindGroupLayoutEntry cbe[3];
+    cbe[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Compute,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Storage } };
+    cbe[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Compute,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Storage } };
+    cbe[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Compute,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    WGPUBindGroupLayoutDescriptor cbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    cbld.entries = cbe;
+    cbld.entryCount = 3;
+    WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(h->device, &cbld);
+    if (bgl == NULL) { wgpuShaderModuleRelease(mod); g_3d_cmp_failed = 1; return 0; }
+    // Pipeline layout wrapping the compute bind group layout (CPU-side
+    // descriptor validation; NULL = device-loss class, no gate).
+    WGPUPipelineLayoutDescriptor cpld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    cpld.bindGroupLayoutCount = 1;
+    cpld.bindGroupLayouts = &bgl;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &cpld);
+    if (play == NULL) {
+        wgpuShaderModuleRelease(mod); wgpuBindGroupLayoutRelease(bgl);
+        g_3d_cmp_failed = 1; return 0;
+    }
+    // GATED compute-pipeline creation (the validation window; the P0 matrix
+    // shows a missing entry point / layout mismatch fires HERE). Shape:
+    // WGPUComputeState {module, cs_main entry} + the compute pipeline layout.
+    int gen1 = nh3d_error_gen();
+    WGPUComputePipelineDescriptor cmpd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    cmpd.label = sv3("nh-3d-pipeline-compute");
+    cmpd.layout = play;
+    cmpd.compute.module = mod;
+    cmpd.compute.entryPoint = sv3(NH3D_COMPUTE_ENTRY);
+    WGPUComputePipeline pipe = wgpuDeviceCreateComputePipeline(h->device, &cmpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuComputePipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod); wgpuBindGroupLayoutRelease(bgl); wgpuPipelineLayoutRelease(play);
+        g_3d_cmp_failed = 1;   // LATCH
+        return 0;
+    }
+    // Module-owned buffers (lazily created at the cap size; the usage pairs
+    // probe-verified GREEN): input/output = Storage|CopySrc|CopyDst; the count
+    // uniform = Uniform|CopyDst (16 bytes); the readback staging =
+    // CopyDst|MapRead (the R99 pattern - a Storage buffer CANNOT be mapped
+    // directly, the P0 readback-staging finding). Buffer creations are CPU-side
+    // descriptor validation (fixed valid entries): NULL = device-loss class,
+    // no gate, but LATCHED (create-once policy).
+    uint64_t bsize = (uint64_t)NH3D_COMPUTE_MAX_ELEMS * sizeof(float);
+    WGPUBufferDescriptor cbfd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    cbfd.size = bsize;
+    cbfd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+    WGPUBuffer bin = wgpuDeviceCreateBuffer(h->device, &cbfd);
+    WGPUBuffer bout = wgpuDeviceCreateBuffer(h->device, &cbfd);
+    WGPUBufferDescriptor cbud = WGPU_BUFFER_DESCRIPTOR_INIT;
+    cbud.size = 16;
+    cbud.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    WGPUBuffer bub = wgpuDeviceCreateBuffer(h->device, &cbud);
+    WGPUBufferDescriptor csd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    csd.size = bsize;
+    csd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    WGPUBuffer bstag = wgpuDeviceCreateBuffer(h->device, &csd);
+    if (bin == NULL || bout == NULL || bub == NULL || bstag == NULL) {
+        if (bin != NULL) wgpuBufferRelease(bin);
+        if (bout != NULL) wgpuBufferRelease(bout);
+        if (bub != NULL) wgpuBufferRelease(bub);
+        if (bstag != NULL) wgpuBufferRelease(bstag);
+        wgpuComputePipelineRelease(pipe); wgpuBindGroupLayoutRelease(bgl); wgpuPipelineLayoutRelease(play);
+        g_3d_cmp_failed = 1;   // LATCH
+        return 0;
+    }
+    // Stable bind group (created ONCE at the cap size - the house stable-
+    // resource pattern, the VP-uniform analog; the per-dispatch count goes
+    // through the uniform, NOT a per-call bind group - the P0 count-passing
+    // decision). GATED: the P0 bad-usage matrix shows CreateBindGroup validates
+    // usage + fires the callback (a dirty window releases + latches).
+    WGPUBindGroupEntry cge[3];
+    cge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = bin, .offset = 0, .size = bsize };
+    cge[1] = (WGPUBindGroupEntry){ .binding = 1, .buffer = bout, .offset = 0, .size = bsize };
+    cge[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = bub, .offset = 0, .size = 16 };
+    WGPUBindGroupDescriptor cgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    cgd.layout = bgl;
+    cgd.entries = cge;
+    cgd.entryCount = 3;
+    int gen2 = nh3d_error_gen();
+    WGPUBindGroup bg = wgpuDeviceCreateBindGroup(h->device, &cgd);
+    if (bg == NULL || nh3d_error_gen() != gen2) {
+        if (bg != NULL) wgpuBindGroupRelease(bg);
+        wgpuBufferRelease(bin); wgpuBufferRelease(bout); wgpuBufferRelease(bub); wgpuBufferRelease(bstag);
+        wgpuComputePipelineRelease(pipe); wgpuBindGroupLayoutRelease(bgl); wgpuPipelineLayoutRelease(play);
+        g_3d_cmp_failed = 1;   // LATCH
+        return 0;
+    }
+    // Clean window: commit the locals to the globals (the pipeline holds its
+    // own module reference - release our handle; the module stays alive through
+    // the pipeline). g_3d_cmp_ready is set LAST (the half-built-state discipline).
+    g_3d_cmp_bgl = bgl;
+    g_3d_cmp_play = play;
+    g_3d_pipe_cmp = pipe;
+    g_3d_cmp_in = bin;
+    g_3d_cmp_out = bout;
+    g_3d_cmp_ub = bub;
+    g_3d_cmp_stag = bstag;
+    g_3d_cmp_bg = bg;
+    wgpuShaderModuleRelease(mod);
+    g_3d_cmp_ready = 1;
+    return 1;
+}
+
+int nh3d_compute_transform(const Nh3dHost *h, const float *in, uint64_t n, float *out) {
+    // Fail-closed argument validation BEFORE any state mutation or GPU work
+    // (house setter/draw convention): NULL host/device/queue, NULL in/out, n==0,
+    // or n > cap -> rc 1 with NO GPU work. Documented rc form: 0 = success, 1 =
+    // refusal/failure (the caller knows n, so no COUNT form is needed - unlike
+    // the readback entries, which truncate). On rc 0, out[0..n) holds the
+    // transformed samples (out[i] = in[i]*2+1). REQUIRES an initialized host
+    // (device + queue) ONLY - the lane is independent of the render resources.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (in == NULL || out == NULL) return 1;
+    if (n == 0 || n > (uint64_t)NH3D_COMPUTE_MAX_ELEMS) return 1;
+    if (!nh3d_cmp_ensure(h)) return 1;   // lane latched/failed -> fail closed
+    // Upload the input samples + the count (the in-place uniform update - the
+    // VP-uniform analog; queueWriteBuffer requires CopyDst, which both the
+    // input buffer and the count uniform carry).
+    wgpuQueueWriteBuffer(h->queue, g_3d_cmp_in, 0, in, (size_t)n * sizeof(float));
+    uint32_t cnt = (uint32_t)n;
+    wgpuQueueWriteBuffer(h->queue, g_3d_cmp_ub, 0, &cnt, sizeof(cnt));
+    // Encode (the P0 happy-path shape, probe-verified GREEN): ONE command
+    // encoder carries the compute pass (setPipeline -> setBindGroup ->
+    // dispatch -> end) AND the copy of output[0..n*4) into the staging buffer.
+    // Dispatch = ceil(n / NH3D_COMPUTE_WORKGROUP) workgroups in X (Y=Z=1); the
+    // kernel guards gid.x >= params.count so the workgroup-round-up tail is inert.
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) return 1;
+    WGPUComputePassDescriptor cpd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+    WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(enc, &cpd);
+    if (cp == NULL) return 1;
+    wgpuComputePassEncoderSetPipeline(cp, g_3d_pipe_cmp);
+    wgpuComputePassEncoderSetBindGroup(cp, 0, g_3d_cmp_bg, 0, NULL);
+    uint32_t wg = (uint32_t)((n + (uint64_t)NH3D_COMPUTE_WORKGROUP - 1u) / (uint64_t)NH3D_COMPUTE_WORKGROUP);
+    wgpuComputePassEncoderDispatchWorkgroups(cp, wg, 1, 1);
+    wgpuComputePassEncoderEnd(cp);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, g_3d_cmp_out, 0, g_3d_cmp_stag, 0, (uint64_t)n * sizeof(float));
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    if (cmd == NULL) return 1;
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    // HOUSE ORDERING (the R99 abort-trap discipline, verbatim): MAP AFTER
+    // SUBMIT, then the blocking DevicePoll resolves BOTH the copy and the map
+    // (the AllowSpontaneous no-op callback fires spontaneously inside the
+    // poll), so GetMappedRange never sees an unmapped buffer (Path B).
+    WGPUBufferMapCallbackInfo mi = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mi.mode = WGPUCallbackMode_AllowSpontaneous;
+    mi.callback = nh3d_dmap_cb;
+    wgpuBufferMapAsync(g_3d_cmp_stag, WGPUMapMode_Read, 0, (uint64_t)n * sizeof(float), mi);
+    wgpuDevicePoll(h->device, WGPU_TRUE, NULL);
+    const float *mapped = (const float *)wgpuBufferGetMappedRange(g_3d_cmp_stag, 0, (uint64_t)n * sizeof(float));
+    if (mapped == NULL) { wgpuBufferUnmap(g_3d_cmp_stag); return 1; }
+    memcpy(out, mapped, (size_t)n * sizeof(float));
+    wgpuBufferUnmap(g_3d_cmp_stag);
+    return 0;
+}

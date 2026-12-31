@@ -17,6 +17,12 @@
 # capsule drop: settle-to-frozen-sleep + slop-band penetration; capsule corner:
 # per-step containment; removal: mid-world removal leaves unrelated trajectories
 # element-wise identical to a control world) -
+# PLUS the B10 kinematic witnesses (kin_carry: platform carries rider to
+# co-motion then parks - momentum slide + friction stop; kin_rotate: spinning
+# platform's OMEGA x r drive couples a rider tangentially + analytic-yaw
+# oracle; kin_infinite: dynamic impact leaves a MOVING kinematic platform AND
+# a zero-velocity floater element-wise identical to a control world, floater
+# bit-still against gravity, closed-form ball bounce) -
 # with the wasip1 leg BYTE-IDENTICAL to the native one
 # (pure computation: no clock, no filesystem, no argv; the minimal WASI shim
 # runner scripts/run-wasm.js imports only fd_write + proc_exit). Exits
@@ -48,6 +54,9 @@ echo "$OUT" | grep -q "\[rigid\] capsule_roll vx=[0-9]\+ wz_abs=[0-9]\+ roll_res
 echo "$OUT" | grep -q "\[rigid\] capsule_drop settled_at=[1-9][0-9]* pen=[0-9]\+ frozen=true ok=true" || { echo "FAIL: capsule drop witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_corner escaped=false final_y=[0-9]\+ ok=true" || { echo "FAIL: capsule corner witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] removal removed=true contacted=true untouched=true ok=true" || { echo "FAIL: removal witness failed"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] kin_carry carry_vx=[0-9]\+ slip=[0-9]\+ stop_slide=[0-9]\+ stop_vx=[0-9]\+ ok=true" || { echo "FAIL: kinematic carry witness failed"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] kin_rotate omega_r=[0-9]\+ radial=[0-9]\+ yaw_err=[0-9]\+ ok=true" || { echo "FAIL: kinematic rotate witness failed"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] kin_infinite identical=true bounced=true ball_vx=[0-9]\+ floater_dy=0 ok=true" || { echo "FAIL: kinematic infinite-mass witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] dual=true" || { echo "FAIL: double-run identity failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] snapshot_replay=true" || { echo "FAIL: snapshot replay identity failed"; exit 1; }
 

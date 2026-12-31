@@ -13,13 +13,21 @@ python3. Generates three artifact families:
      runtime/gltf_import_tests.blood: every asset's raw bytes plus its
      independently-computed expected import result (vertex positions/normals/
      uvs/indices, node hierarchy + world matrices, material factors, chunk
-     layout for the oversized primitive, rejection codes). Expectations are
+     layout for the oversized primitive, rejection codes), plus the INTEROP
+     WITNESS pair (spec-conformant external-style GLBs: explicit mode 4 and
+     absent-mode variants of the cube geometry). Expectations are
      hand-derived geometry tables in this file (or a separate Python chunking
      oracle), NEVER output of the Blood importer - element-wise exact f32
      comparisons in the tests are only meaningful against an independent
      source. Non-dyadic values (e.g. pyramid side normals) are packed as f32
      here and emitted as exact-round-trip decimal literals: the importer must
      byte-copy what the generator authored.
+
+Primitive-mode enum (glTF 2.0 spec): 0=POINTS, 1=LINES, 2=LINE_LOOP,
+3=LINE_STRIP, 4=TRIANGLES, 5=TRIANGLE_STRIP, 6=TRIANGLE_FAN; an ABSENT mode
+defaults to 4. Every primitive this generator emits states mode 4 explicitly
+(the pre-flip assets said 0, matching the importer's then-inverted check; the
+flip moved both sides together - see the test file header for the rationale).
   3. experiments/gltf-demo/glb_data.blood - the demo scene's GLB bytes as a
      const array (the demo embeds its asset so it stays pure/wasip1-capable).
 
@@ -399,7 +407,7 @@ def build_cube():
         "scenes": [{"nodes": [0]}],
         "nodes": [{"name": "Cube", "mesh": 0}],
         "meshes": [{"name": "CubeMesh", "primitives": [{
-            "mode": 0,
+            "mode": 4,
             "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
             "indices": 3,
             "material": 0,
@@ -459,7 +467,7 @@ def build_pyramid():
         "scenes": [{"nodes": [0]}],
         "nodes": [{"name": "Pyramid", "mesh": 0}],
         "meshes": [{"name": "PyrMesh", "primitives": [{
-            "mode": 0,
+            "mode": 4,
             "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
             "indices": 3,
         }]}],
@@ -508,7 +516,7 @@ def build_quadstrip():
         "scenes": [{"nodes": [0]}],
         "nodes": [{"name": "Strip", "mesh": 0}],
         "meshes": [{"name": "StripMesh", "primitives": [{
-            "mode": 0,
+            "mode": 4,
             "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
             "indices": 3,
         }]}],
@@ -594,8 +602,8 @@ def build_hierarchy():
             {"name": "Side", "translation": [0.0, 0.0, 3.0], "mesh": 0},
         ],
         "meshes": [
-            {"name": "PyrMesh", "primitives": [{"mode": 0, "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3}]},
-            {"name": "QuadMesh", "primitives": [{"mode": 0, "attributes": {"POSITION": 4, "NORMAL": 5, "TEXCOORD_0": 6}, "indices": 7}]},
+            {"name": "PyrMesh", "primitives": [{"mode": 4, "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3}]},
+            {"name": "QuadMesh", "primitives": [{"mode": 4, "attributes": {"POSITION": 4, "NORMAL": 5, "TEXCOORD_0": 6}, "indices": 7}]},
         ],
         "accessors": acc,
         "bufferViews": bv,
@@ -691,9 +699,9 @@ def build_materials():
         "scenes": [{"nodes": [0]}],
         "nodes": [{"name": "MatPlane", "mesh": 0}],
         "meshes": [{"name": "MatMesh", "primitives": [
-            {"mode": 0, "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 0},
-            {"mode": 0, "attributes": {"POSITION": 4, "NORMAL": 5, "TEXCOORD_0": 6}, "indices": 7, "material": 1},
-            {"mode": 0, "attributes": {"POSITION": 8, "NORMAL": 9, "TEXCOORD_0": 10}, "indices": 11, "material": 2},
+            {"mode": 4, "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}, "indices": 3, "material": 0},
+            {"mode": 4, "attributes": {"POSITION": 4, "NORMAL": 5, "TEXCOORD_0": 6}, "indices": 7, "material": 1},
+            {"mode": 4, "attributes": {"POSITION": 8, "NORMAL": 9, "TEXCOORD_0": 10}, "indices": 11, "material": 2},
         ]}],
         "accessors": accs,
         "bufferViews": bvs,
@@ -770,7 +778,7 @@ def build_grid():
         "scenes": [{"nodes": [0]}],
         "nodes": [{"name": "Grid", "mesh": 0}],
         "meshes": [{"name": "GridMesh", "primitives": [{
-            "mode": 0,
+            "mode": 4,
             "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
             "indices": 3,
         }]}],
@@ -829,7 +837,7 @@ def build_denorm():
         "scenes": [{"nodes": [0]}],
         "nodes": [{"name": "Denorm", "mesh": 0}],
         "meshes": [{"name": "DenormMesh", "primitives": [{
-            "mode": 0,
+            "mode": 4,
             "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
             "indices": 3,
         }]}],
@@ -886,7 +894,7 @@ def build_rot90():
         "scenes": [{"nodes": [0]}],
         "nodes": [{"name": "Rot", "rotation": [0.0, s, 0.0, s], "mesh": 0}],
         "meshes": [{"name": "TriMesh", "primitives": [{
-            "mode": 0,
+            "mode": 4,
             "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
             "indices": 3,
         }]}],
@@ -929,6 +937,36 @@ def build_embedded_gltf(cube_glb):
                         "uri": "data:application/octet-stream;base64," + base64.b64encode(bin_data).decode("ascii")}]
     text = json.dumps(jobj, separators=(",", ":")).encode("utf-8")
     return text
+
+
+# --------------------------------------------------------------------------
+# Interop witness (the primitive-mode flip's payoff): spec-conformant
+# EXTERNAL-style documents. Mainstream authoring tools (Blender et al.) write
+# triangle primitives with mode 4 EXPLICITLY set (spec enum: 0=POINTS ...
+# 4=TRIANGLES; an ABSENT mode defaults to 4). Two variants of the cube asset
+# document - geometry/attributes/material IDENTICAL to the cube, so the Blood
+# tests compare both imports ELEMENT-WISE against the existing cube oracle
+# constants (GT_CUBE_*): a spec-conformant external file must import
+# bit-identically to the internal asset.
+#   A) explicit mode 4, primitive dict reordered mode-first (external writers
+#      do not share our key order) + distinct generator string;
+#   B) ABSENT mode - the key removed entirely; the importer must apply the
+#      spec default (4) and accept.
+# --------------------------------------------------------------------------
+
+def build_interop_witness(cube_glb):
+    jobj, bin_data = glb_unpack(cube_glb)
+    jobj["asset"]["generator"] = "niubee-interop-witness"
+    prim = jobj["meshes"][0]["primitives"][0]
+    prim_a = {"mode": 4}
+    for k, v in prim.items():
+        if k != "mode":
+            prim_a[k] = v
+    jobj["meshes"][0]["primitives"][0] = prim_a
+    explicit = glb_pack(jobj, bin_data)
+    del jobj["meshes"][0]["primitives"][0]["mode"]
+    absent = glb_pack(jobj, bin_data)
+    return explicit, absent
 
 
 # --------------------------------------------------------------------------
@@ -1048,7 +1086,7 @@ def reject_base():
         "scenes": [{"nodes": [0]}],
         "nodes": [{"name": "Q", "mesh": 0}],
         "meshes": [{"primitives": [{
-            "mode": 0,
+            "mode": 4,
             "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
             "indices": 3,
             "material": 0,
@@ -1136,8 +1174,33 @@ def build_rejections(cube_glb):
             "values": {"bufferView": 0, "byteOffset": 0},
         }
 
+    # Mode enum per glTF 2.0 spec: 0=POINTS, 1=LINES, 2=LINE_LOOP,
+    # 3=LINE_STRIP, 4=TRIANGLES, 5=TRIANGLE_STRIP, 6=TRIANGLE_FAN; absent
+    # defaults to 4. The engine renders TRIANGLES only, so every non-4 mode
+    # (and unknown enums) refuses GLTF_E_MODE. "mode_points" was the INVERTED
+    # pin from the pre-flip importer (it set 4, which that importer refused);
+    # it now sets the REAL POINTS enum (0) - same intent ("non-triangle modes
+    # refuse"), corrected values. See the test file header for the rationale.
     def m_mode(j):
-        j["meshes"][0]["primitives"][0]["mode"] = 4
+        j["meshes"][0]["primitives"][0]["mode"] = 0
+
+    def m_mode_lines(j):
+        j["meshes"][0]["primitives"][0]["mode"] = 1
+
+    def m_mode_line_loop(j):
+        j["meshes"][0]["primitives"][0]["mode"] = 2
+
+    def m_mode_line_strip(j):
+        j["meshes"][0]["primitives"][0]["mode"] = 3
+
+    def m_mode_tri_strip(j):
+        j["meshes"][0]["primitives"][0]["mode"] = 5
+
+    def m_mode_tri_fan(j):
+        j["meshes"][0]["primitives"][0]["mode"] = 6
+
+    def m_mode_unknown(j):
+        j["meshes"][0]["primitives"][0]["mode"] = 7
 
     def m_no_pos(j):
         del j["meshes"][0]["primitives"][0]["attributes"]["POSITION"]
@@ -1246,6 +1309,17 @@ def build_rejections(cube_glb):
     bad_uri_j = copy.deepcopy(jb)
     bad_uri_j["buffers"] = [{"byteLength": len(binb), "uri": "data:application/octet-stream;base64,@@@@"}]
     add("bad_data_uri", json.dumps(bad_uri_j, separators=(",", ":")).encode("utf-8"), E_DATA_URI)
+
+    # Mode-enumeration battery (appended AFTER the original 32 cases so every
+    # pre-existing RJ index keeps its slot; only RJ13's payload flips). The
+    # full non-TRIANGLES enum refuses fail-closed, plus one unknown-enum case
+    # pinning the fail-closed stance on out-of-spec values.
+    add("mode_lines", mod(m_mode_lines), E_MODE)
+    add("mode_line_loop", mod(m_mode_line_loop), E_MODE)
+    add("mode_line_strip", mod(m_mode_line_strip), E_MODE)
+    add("mode_tri_strip", mod(m_mode_tri_strip), E_MODE)
+    add("mode_tri_fan", mod(m_mode_tri_fan), E_MODE)
+    add("mode_unknown_enum", mod(m_mode_unknown), E_MODE)
 
     return cases
 
@@ -1370,7 +1444,7 @@ def build_demo_scene():
         meshes.append({
             "name": "Part%d" % k,
             "primitives": [{
-                "mode": 0,
+                "mode": 4,
                 "attributes": {"POSITION": k * 4, "NORMAL": k * 4 + 1, "TEXCOORD_0": k * 4 + 2},
                 "indices": k * 4 + 3,
                 "material": 0 if k != 1 else 1,
@@ -1483,6 +1557,11 @@ def main():
     W("// and a separate Python chunking oracle for the capacity strategy.")
     W("// Non-dyadic floats are packed as f32 by the generator and emitted as")
     W("// exact-round-trip decimal literals - the importer must byte-copy them.")
+    W("//")
+    W("// Primitive modes: every asset below states mode 4 (TRIANGLES) per the")
+    W("// glTF 2.0 spec enum (0=POINTS ... 4=TRIANGLES; absent defaults to 4).")
+    W("// The interop-witness pair additionally pins the external-style forms:")
+    W("// explicit mode 4 and an ABSENT mode (spec default applies).")
     W("// --------------------------------------------------------------------")
     W("")
     W("namespace niubee.runtime")
@@ -1657,6 +1736,16 @@ def main():
     W("// ---- EMBEDDED .GLTF (data-URI buffer; geometry identical to cube) ----")
     emb = build_embedded_gltf(cube_glb)
     W(emit_bytes("GT_EMBEDDED_GLTF", emb))
+    W("")
+
+    # ---- interop witness (spec-conformant external-style mode encoding) ----
+    W("// ---- INTEROP WITNESS (external-style GLBs; geometry identical to the")
+    W("// cube asset - the tests compare BOTH imports element-wise against the")
+    W("// cube oracle constants GT_CUBE_*) ----")
+    iw_explicit, iw_absent = build_interop_witness(cube_glb)
+    W(emit_bytes("GT_INTEROP_EXPLICIT_GLB", iw_explicit))
+    W("")
+    W(emit_bytes("GT_INTEROP_ABSENT_GLB", iw_absent))
     W("")
 
     # ---- report positives ----

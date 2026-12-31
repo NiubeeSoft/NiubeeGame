@@ -130,7 +130,7 @@ def base_scene(png_bytes, two_prims=False, sampler=None, texture=None, image=Non
         {"buffer": 0, "byteOffset": bv_idx, "byteLength": len(idx) * 2},
         {"buffer": 0, "byteOffset": bv_png, "byteLength": len(png_bytes)},
     ]
-    prim = {"mode": 0,
+    prim = {"mode": 4,
             "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
             "indices": 3, "material": 0}
     prims = [prim]

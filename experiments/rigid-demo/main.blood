@@ -59,9 +59,26 @@ namespace rigid.demo
 //                        only ever touched statics leaves every other body's
 //                        trajectory element-wise identical to a control world
 //                        where the removed body never existed (by stable id);
+//   16. kin_carry      - B10 kinematic witness: a moving platform carries a
+//                        rider to co-motion (friction coupling), then PARKS -
+//                        the rider's momentum slide + friction deceleration
+//                        (the moving-platform/elevator idiom);
+//   17. kin_rotate     - B10 kinematic witness: a spinning platform's OMEGA x r
+//                        surface velocity drives a rider toward co-rotation;
+//                        the platform orientation matches the ANALYTIC
+//                        quaternion exponential (closed-form oracle);
+//   18. kin_infinite   - B10 kinematic witness: a dynamic ball fired into a
+//                        MOVING kinematic platform leaves the platform AND a
+//                        zero-velocity floater element-wise identical to a
+//                        control world every step (structural zero-share),
+//                        the floater bit-still against gravity, and the ball
+//                        bounce matches the closed form v_plat + e*(v_plat-v_in);
 //   the dual battery (5) now covers the box worlds too (identical schedules).
 //   The B8/B9 witnesses (12-15) join the dual battery with identical
 //   schedules (the removal twin pair follows the same removal tick).
+//   The B10 witnesses (16-18) join it too (the carry twin parks at the same
+//   halfway tick; the infinite-mass twin pair follows the same impact
+//   schedule).
 // Pure computation: no clock, no filesystem, no argv - the wasip1 leg is
 // byte-identical to the native one (the rb-demo precedent).
 
@@ -81,6 +98,9 @@ const RMD_CAPSULE_ROLL_TICKS: u64 = 1200u64
 const RMD_CAPSULE_DROP_TICKS: u64 = 400u64
 const RMD_CORNER_TICKS: u64 = 600u64
 const RMD_REMOVAL_TICKS: u64 = 200u64
+const RMD_KIN_CARRY_TICKS: u64 = 300u64
+const RMD_KIN_ROTATE_TICKS: u64 = 600u64
+const RMD_KIN_INF_TICKS: u64 = 200u64
 
 fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = std.bytes.of_str(s)
@@ -685,6 +705,133 @@ fn rmd_run_removal(mut wa: niubee.runtime.RigidWorld, mut wb: niubee.runtime.Rig
     return (removed, x_contacted, y_same, z_same)
 }
 
+/// Kinematic carry world (B10): a kinematic box platform (half 2/0.25/2,
+/// mu=0.6) driven at v=(2,0,0) carries a dynamic box rider (half 0.5, m=1,
+/// e=0, mu=0.6) - the moving-platform/elevator idiom with the stop phase
+/// folded in (the platform parks at the halfway tick; the rider's momentum
+/// slide + friction deceleration is the second half of the story).
+fn rmd_kin_carry_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(0.0f32, 1.0f32, 0.0f32), v3d(2.0f32, 0.25f32, 2.0f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    assert niubee.runtime.rigid_set_kinematic(mut w, 1u64, true)
+    assert niubee.runtime.rigid_set_kinematic_linear_velocity(mut w, 1u64, v3d(2.0f32, 0.0f32, 0.0f32))
+    assert niubee.runtime.rigid_add_box(mut w, 2u64, v3d(0.0f32, 1.75f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    return w
+}
+
+/// Kinematic carry run: phase 1 carries the rider (tracking the max slip),
+/// the platform PARKS at the halfway tick, phase 2 rides out the momentum
+/// slide. Returns (carry_vx at the stop, max slip, stop slide, stop vx).
+fn rmd_run_kin_carry(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (f32, f32, f32, f32) {
+    let half = RMD_KIN_CARRY_TICKS / 2u64
+    let max_slip = 0.0f32
+    let t = 0u64
+    while t < half {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let off = std.f32.abs(w.bodies[0].pos.x - w.bodies[1].pos.x)
+        if off > max_slip { max_slip = off }
+        t = t + 1u64
+    }
+    let carry_vx = w.bodies[1].lin_vel.x
+    assert niubee.runtime.rigid_set_kinematic_linear_velocity(mut w, 1u64, v3d(0.0f32, 0.0f32, 0.0f32))
+    let rx_stop = w.bodies[1].pos.x
+    let t2 = 0u64
+    while t2 < half {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        t2 = t2 + 1u64
+    }
+    let slide = w.bodies[1].pos.x - rx_stop
+    return (carry_vx, max_slip, slide, w.bodies[1].lin_vel.x)
+}
+
+/// Kinematic rotating world (B10): a kinematic box platform spinning at
+/// omega=2 rad/s about Y with a rider on its top face - the OMEGA x r
+/// surface velocity drives the rider toward co-rotation through friction.
+fn rmd_kin_rotate_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(0.0f32, 0.0f32, 0.0f32), v3d(2.0f32, 0.25f32, 2.0f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    assert niubee.runtime.rigid_set_kinematic(mut w, 1u64, true)
+    assert niubee.runtime.rigid_set_kinematic_velocity(mut w, 1u64, v3d(0.0f32, 0.0f32, 0.0f32), v3d(0.0f32, 2.0f32, 0.0f32))
+    assert niubee.runtime.rigid_add_box(mut w, 2u64, v3d(1.0f32, 0.75f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.6f32, 1.0f32)
+    return w
+}
+
+/// Kinematic rotate run: steps the spinning platform; returns (rider
+/// azimuthal rate, rider radius, platform yaw error vs the ANALYTIC quaternion
+/// exponential cos/sin(omega*t/2) - the drive lane reuses the exact
+/// exponential map, so the closed form is a genuine oracle here).
+fn rmd_run_kin_rotate(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (f32, f32, f32) {
+    let t = 0u64
+    while t < RMD_KIN_ROTATE_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    let b = w.bodies[1]
+    let rxz = v3d(b.pos.x, 0.0f32, b.pos.z)
+    let vr = v3d(b.lin_vel.x, 0.0f32, b.lin_vel.z)
+    let cr = niubee.runtime.v3_cross(rxz, vr)
+    let rr = niubee.runtime.v3_dot(rxz, rxz)
+    let wr = cr.y / rr
+    let rad = std.f32.sqrt(rr)
+    // Analytic yaw: wt = 2 * 600 * dt = 20 rad => q = (0, sin(10), 0, cos(10)).
+    let qb = w.bodies[0].orient
+    let ew = std.f32.abs(qb.w - std.f32.cos(10.0f32))
+    let ey = std.f32.abs(qb.y - std.f32.sin(10.0f32))
+    let yaw_err = if ew > ey { ew } else { ey }
+    return (wr, rad, yaw_err)
+}
+
+/// Kinematic infinite-mass worlds (B10): A carries a MOVING kinematic
+/// platform + a zero-velocity kinematic floater + a dynamic ball fired into
+/// the platform (-8 m/s, e=0.5); B is the control without the ball. The
+/// platform/floater trajectories must be element-wise identical every step
+/// (zero-share response is structural), the floater bit-still against
+/// gravity, and the ball bounce matches the closed form v_plat + e*(v_plat -
+/// v_in) = 2 + 0.5*10 = 7.
+fn rmd_kin_inf_world_a() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(0.0f32, 1.0f32, 0.0f32), v3d(1.0f32, 0.25f32, 1.0f32), 1.0f32, 0.5f32, 0.0f32, 1.0f32)
+    assert niubee.runtime.rigid_set_kinematic(mut w, 1u64, true)
+    assert niubee.runtime.rigid_set_kinematic_linear_velocity(mut w, 1u64, v3d(2.0f32, 0.0f32, 0.0f32))
+    assert niubee.runtime.rigid_add_sphere(mut w, 2u64, v3d(-5.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert niubee.runtime.rigid_set_kinematic(mut w, 2u64, true)
+    assert niubee.runtime.rigid_add_sphere(mut w, 3u64, v3d(3.0f32, 1.0f32, 0.0f32), 0.5f32, 1.0f32, 0.5f32, 0.0f32, 1.0f32)
+    w.bodies[2].lin_vel = v3d(-8.0f32, 0.0f32, 0.0f32)
+    return w
+}
+
+fn rmd_kin_inf_world_b() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(0.0f32, 1.0f32, 0.0f32), v3d(1.0f32, 0.25f32, 1.0f32), 1.0f32, 0.5f32, 0.0f32, 1.0f32)
+    assert niubee.runtime.rigid_set_kinematic(mut w, 1u64, true)
+    assert niubee.runtime.rigid_set_kinematic_linear_velocity(mut w, 1u64, v3d(2.0f32, 0.0f32, 0.0f32))
+    assert niubee.runtime.rigid_add_sphere(mut w, 2u64, v3d(-5.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert niubee.runtime.rigid_set_kinematic(mut w, 2u64, true)
+    return w
+}
+
+/// Kinematic infinite-mass run: steps both worlds on the identical schedule,
+/// comparing the platform + floater element-wise EVERY step. Returns
+/// (identical, saw_contact, ball final vx, floater dy).
+fn rmd_run_kin_inf(mut wa: niubee.runtime.RigidWorld, mut wb: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (bool, bool, f32, f32) {
+    let identical = true
+    let saw_contact = false
+    let t = 0u64
+    while t < RMD_KIN_INF_TICKS {
+        niubee.runtime.rigid_step(mut wa, dt, g)
+        niubee.runtime.rigid_step(mut wb, dt, g)
+        if wa.last_contacts > 0u64 { saw_contact = true }
+        let pa = wa.bodies[0]
+        let pb = wb.bodies[0]
+        if (pa.pos.x != pb.pos.x) || (pa.pos.y != pb.pos.y) || (pa.pos.z != pb.pos.z) { identical = false }
+        let fa = wa.bodies[1]
+        let fb = wb.bodies[1]
+        if (fa.pos.x != fb.pos.x) || (fa.pos.y != fb.pos.y) || (fa.pos.z != fb.pos.z) { identical = false }
+        t = t + 1u64
+    }
+    return (identical, saw_contact, wa.bodies[2].lin_vel.x, wa.bodies[1].pos.y - 3.0f32)
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let dt = 1.0f32 / 60.0f32
     let g_down = v3d(0.0f32, -20.0f32, 0.0f32)
@@ -879,6 +1026,40 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_removal = rm_removed && rm_contacted && rm_y && rm_z
     say("[rigid] removal removed=${rm_removed} contacted=${rm_contacted} untouched=${rm_y && rm_z} ok=${ok_removal}\n")?
 
+    // 16. Kinematic carry witness (B10): the moving-platform idiom. Phase 1
+    //     carries the rider to co-motion (MEASURED: carry_vx = 2000 milli -
+    //     the friction fixed-point residual is sub-milli; slip 183 milli vs
+    //     theory v^2/(2*mu*g) = 167 + first-step offset). The platform then
+    //     PARKS at tick 150: the rider's momentum slides it forward (MEASURED
+    //     163 milli vs theory 167) and friction brings it to EXACT rest.
+    let kcwx = rmd_kin_carry_world()
+    let (kc_vx, kc_slip, kc_slide, kc_svx) = rmd_run_kin_carry(mut kcwx, dt, g_down)
+    let ok_kcarry = rmd_close(kc_vx, 2.0f32, 0.05f32) && (kc_slip > 0.1f32) && (kc_slip < 0.3f32) && (kc_slide > 0.1f32) && (kc_slide < 0.25f32) && (std.f32.abs(kc_svx) < 0.001f32)
+    say("[rigid] kin_carry carry_vx=${rmd_milli(kc_vx)} slip=${rmd_milli(kc_slip)} stop_slide=${rmd_milli(kc_slide)} stop_vx=${rmd_milli(kc_svx)} ok=${ok_kcarry}\n")?
+
+    // 17. Kinematic rotating witness (B10): the spinning-platform idiom. The
+    //     OMEGA x r surface velocity drives the rider toward co-rotation
+    //     (MEASURED: azimuthal rate 2000 milli = omega exactly at milli
+    //     print); the platform's own orientation matches the ANALYTIC
+    //     quaternion exponential to sub-milli (the drive lane reuses the
+    //     exact exponential map - a genuine closed-form oracle).
+    let krw = rmd_kin_rotate_world()
+    let (kr_wr, kr_rad, kr_yaw) = rmd_run_kin_rotate(mut krw, dt, g_down)
+    let ok_krotate = rmd_close(kr_wr, 2.0f32, 0.02f32) && (kr_rad > 0.9f32) && (kr_rad < 1.8f32) && (kr_yaw < 0.001f32)
+    say("[rigid] kin_rotate omega_r=${rmd_milli(kr_wr)} radial=${rmd_milli(kr_rad)} yaw_err=${rmd_milli(kr_yaw)} ok=${ok_krotate}\n")?
+
+    // 18. Kinematic infinite-mass witness (B10): a dynamic ball fired into a
+    //     MOVING kinematic platform leaves the platform AND the zero-velocity
+    //     floater element-wise identical to the control world every step (the
+    //     zero-share response is structural), the floater stays bit-still
+    //     against gravity, and the ball bounce matches the closed form
+    //     v_plat + e*(v_plat - v_in) = 7 (MEASURED: exactly 7000 milli).
+    let kiwa = rmd_kin_inf_world_a()
+    let kiwb = rmd_kin_inf_world_b()
+    let (ki_identical, ki_contact, ki_bvx, ki_fdy) = rmd_run_kin_inf(mut kiwa, mut kiwb, dt, g_zero)
+    let ok_kinf = ki_identical && ki_contact && rmd_close(ki_bvx, 7.0f32, 0.05f32) && (ki_fdy == 0.0f32)
+    say("[rigid] kin_infinite identical=${ki_identical} bounced=${ki_contact} ball_vx=${rmd_milli(ki_bvx)} floater_dy=${rmd_milli(ki_fdy)} ok=${ok_kinf}\n")?
+
     // 5. Double-run identity over the whole battery (element-wise, per world).
     //    Each twin follows the IDENTICAL schedule: bounce/collision/conservation
     //    twins run the same runners (same break/stop points by determinism);
@@ -937,6 +1118,16 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let raw2 = rmd_removal_world_a()
     let rbw2 = rmd_removal_world_b()
     let (_rm2r, _rm2c, _rm2y, _rm2z) = rmd_run_removal(mut raw2, mut rbw2, dt, g_down)
+    // The B10 kinematic twins follow the identical schedules (the carry twin
+    // parks its platform at the same halfway tick; the infinite-mass twin
+    // pair follows the same impact schedule).
+    let kcwx2 = rmd_kin_carry_world()
+    let (_kc2v, _kc2s, _kc2l, _kc2x) = rmd_run_kin_carry(mut kcwx2, dt, g_down)
+    let krw2 = rmd_kin_rotate_world()
+    let (_kr2w, _kr2r, _kr2y) = rmd_run_kin_rotate(mut krw2, dt, g_down)
+    let kiwa2 = rmd_kin_inf_world_a()
+    let kiwb2 = rmd_kin_inf_world_b()
+    let (_ki2i, _ki2c, _ki2v, _ki2f) = rmd_run_kin_inf(mut kiwa2, mut kiwb2, dt, g_zero)
     if !niubee.runtime.rigid_states_equal(bw, bw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw, cw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(sw, sw2) { dual = false }
@@ -953,6 +1144,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(ccw, ccw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(raw, raw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(rbw, rbw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(kcwx, kcwx2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(krw, krw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(kiwa, kiwa2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(kiwb, kiwb2) { dual = false }
     say("[rigid] dual=${dual}\n")?
 
     // 6. Snapshot round-trip: restore the tick-400 stack state into a fresh
@@ -968,7 +1163,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_ccd && ok_hinge && ok_chain && ok_croll && ok_cdrop && ok_ccorner && ok_removal
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_ccd && ok_hinge && ok_chain && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

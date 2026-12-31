@@ -1149,3 +1149,50 @@ pub fn hd_mrt_readback(mut out: Vec<u8>, max_bytes: u64) -> i32 needs { niubee.h
     if max_bytes == 0u64 || out.len() < max_bytes { return 0 }
     NiubeeDepth3d.nh3d_mrt_readback_3d(mut out.view_of_mut(), max_bytes)
 }
+
+// ---- Arc C compute deepening: GPU compute pipelines ---------------------------
+// The shader arc's documented gap item 4 closed on the GPU lane: the engine's
+// first GPU-COMPUTE surface. MVP scope: ONE fixed-convention kernel (a
+// per-element transform out[i] = in[i]*2+1), ONE dispatch, buffer readback -
+// the witnessed capability that proves the module -> pipeline -> storage-buffer
+// -> bind-group -> dispatch -> readback path. The full design record (Phase-0
+// probe findings - the support verdict, naga WGSL shape verdicts, the error-
+// behavior matrix, the readback-staging + count-passing findings, the Metal
+// limits; conventions table; failure contract; cap-bit decision; neutrality)
+// lives in render3d_common.h's compute section; this block is the thin refuse-
+// before-FFI wrapper family (the house hd_ discipline).
+// CAP-BIT DECISION (round-101..109 precedent): NO new capability bit AND NO
+// render-lane prerequisite - the compute lane is INDEPENDENT of the render
+// resources (it needs an initialized host's device+queue ONLY), which is what
+// makes it reusable for off-render compute (particles / image processing /
+// reduction) later. The local gates here mirror the C validation so bad inputs
+// refuse without an FFI crossing.
+
+/// Arc C compute: maximum elements (f32 samples) per dispatch (mirrors
+/// NH3D_COMPUTE_MAX_ELEMS in render3d_common.h - bounds the module-owned
+/// buffers + the dispatch count). The local gate in hd_compute_transform
+/// refuses over-cap counts before the FFI crossing (the C side refuses them
+/// closed too - the single source of truth is the C validation).
+pub const HD_COMPUTE_MAX_ELEMS: u64 = 65536u64
+
+/// Arc C compute: run the FIXED per-element transform kernel (out[i] =
+/// in[i]*2+1) over the input samples and write the results into `out`. The MVP
+/// witnessed capability of the GPU-compute lane (the readback oracle pins the
+/// output bytes exactly). `input`: the input samples (n = input.len() in
+/// [1, HD_COMPUTE_MAX_ELEMS]); `out`: must hold at least n floats. Refuses
+/// closed BEFORE crossing FFI on an empty/over-cap input or an undersized
+/// output, then returns true only for the documented success rc (the C entry
+/// uses the 0 = success / 1 = refusal form, mapped through hd_rc_ok). On true,
+/// out[0..n) holds the transformed samples. Blocks until the dispatch +
+/// readback complete (C-side device poll). Creates the module/pipeline/buffers
+/// LAZILY on the first call (counter-gated; the R117 failure contract - any
+/// Path-A creation error fails the call closed, the diagnostic logged, the
+/// render lanes untouched). REQUIRES an initialized host (device + queue) ONLY
+/// - independent of the render-lane resources (no cap bit check).
+pub fn hd_compute_transform(input: [f32], mut out: Vec<f32>) -> bool needs { niubee.host.NiubeeDepth3d } {
+    let n = input.len()
+    if n == 0u64 || n > HD_COMPUTE_MAX_ELEMS { return false }
+    if out.len() < n { return false }
+    let rc = NiubeeDepth3d.nh3d_compute_transform_3d(input, n, mut out.view_of_mut())
+    hd_rc_ok(rc)
+}

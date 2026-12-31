@@ -1804,4 +1804,186 @@ int nh3d_use_mrt(const Nh3dHost *h, int enabled);
 /// Single-threaded-main assumption matches the lane.
 int nh3d_mrt_readback(const Nh3dHost *h, uint8_t *out, uint64_t max_bytes);
 
+// ---- Arc C deepening: GPU compute pipelines ----------------------------------
+// The shader arc's documented gap item 4 closed ("compute pipelines (out of
+// scope)" -> in scope): the engine's first GPU-COMPUTE lane. MVP scope per the
+// arc's staging authority: ONE fixed-convention compute kernel (a per-element
+// transform), ONE dispatch, buffer readback - enough to prove the
+// module -> pipeline -> storage-buffer -> bind-group -> dispatch -> readback
+// path end-to-end and enable one witnessed capability (particle systems /
+// GPU skinning / image processing / reduction build on this path later).
+// Additive: no existing symbol/signature changes; the compute module is NEVER
+// compiled unless a compute entry is first called (the round-103
+// variant-isolation precedent taken further - the lane has NO draw-path
+// interaction at all, so neutrality is by laziness, not a knob).
+//
+// PHASE-0 PROBE RECORD (wgpu-native v29.0.1.1, macOS arm64 / real Metal; the
+// throwaway probe preceded ALL shipping code - the house probe-first
+// discipline; each error mode its own process because Path-B aborts kill the
+// process):
+//   - SUPPORT VERDICT: compute is FULLY SUPPORTED end-to-end on this
+//     wgpu-native/Metal build. The happy path (module -> bind group layout ->
+//     pipeline layout -> compute pipeline -> Storage|CopySrc|CopyDst buffers
+//     -> queueWriteBuffer -> stable bind group -> BeginComputePass ->
+//     SetPipeline -> SetBindGroup -> DispatchWorkgroups -> End ->
+//     CopyBufferToBuffer -> Finish -> submit -> MapAsync -> DevicePoll(wait)
+//     -> GetMappedRange -> copy -> Unmap) validates CLEAN with the error
+//     counter UNCHANGED across every creation window, and the readback oracle
+//     matches EXACTLY (out[i] == in[i]*2+1 for every element).
+//   - WGSL SHAPE (naga v29 verdicts): @compute + @workgroup_size(N) accepted
+//     for N = 1/64/256; @builtin(global_invocation_id) accepted; arrayLength
+//     accepted; var<storage, read_write> arrays (f32 AND vec4f) accepted;
+//     struct-return helper functions accepted; a struct{count: u32} uniform
+//     bound to a 16-byte buffer accepted (the production count shape below).
+//     WRITING to a var<storage, read> binding is REJECTED at module time
+//     (correct WGSL semantics), and - the load-bearing finding - a `read`
+//     (LOAD-only) storage binding does NOT match wgpu v29's bind-group-layout
+//     default access (LOAD|STORE): pipeline validation matches STRICTLY
+//     ("Storage { access: LOAD } doesn't match ... LOAD | STORE"). The engine
+//     therefore standardizes ALL compute storage bindings as read_write (even
+//     read-only ones; read-only semantics are by convention - the kernel
+//     simply never stores to the input binding). Probe-verified: the rw+rw
+//     shape validates CLEAN; a single-binding shader against a two-binding
+//     layout also validates CLEAN (binding-subset leniency holds at pipeline
+//     creation, the user-lane finding re-confirmed for compute).
+//   - ERROR BEHAVIOR MATRIX (the arc's core deliverable; device callback
+//     installed): EVERY validation class is PATH-A CAPTURABLE at its FIRST
+//     detection point - the callback fires SYNCHRONOUSLY inside the failing
+//     call, the monotonic counter increments, and the failed handle comes
+//     back NON-NULL (the R117 finding re-confirmed: NULL checks insufficient):
+//       * invalid WGSL (parse error)        -> CreateShaderModule, counter+1, non-NULL;
+//       * @workgroup_size(0,...) (out of range) -> CreateShaderModule, counter+1, non-NULL;
+//       * missing/misnamed entry point      -> CreateComputePipeline, counter+1, non-NULL;
+//       * layout/shader storage-access mismatch -> CreateComputePipeline, counter+1, non-NULL;
+//       * bind-group type mismatch (uniform vs storage) -> CreateComputePipeline
+//         (+ CommandEncoderFinish), counter+1, non-NULL;
+//       * buffer missing Storage usage      -> CreateBindGroup (+ Finish), counter+1, non-NULL.
+//     USING a failed handle at wgpuQueueSubmit is PATH-B FATAL regardless of
+//     the callback (both the bind-group-mismatch and missing-usage probes
+//     aborted the process at submit after being caught earlier) - the
+//     "release-and-never-use" contract is load-bearing for compute exactly as
+//     for the render lanes. dispatchWorkgroups(0,0,0) is a VALID NO-OP (no
+//     error, submit+poll survive) - the engine guards zero counts as a logic
+//     refusal, not relying on wgpu.
+//   - READBACK STAGING: a Storage buffer CANNOT be mapped directly for
+//     readback - wgpu rejects MapAsync without the MAP_READ usage flag
+//     ("do not contain required usage flags BufferUsages(MAP_READ)"), then
+//     GetMappedRange aborts (Path B). A DEDICATED CopyDst|MapRead staging
+//     buffer (the CopyBufferToBuffer target) is REQUIRED - the R99
+//     texture-readback pattern transfers 1:1 to compute.
+//   - COUNT PASSING (design decision): the kernel learns the element count n
+//     from a struct{count: u32} UNIFORM (binding 2), NOT from arrayLength (which
+//     returns the FULL bound size, not n). The bind group is STABLE (created
+//     once at the cap size, the house stable-resource pattern - the VP-uniform
+//     analog); per dispatch the engine writes n into the uniform in place and
+//     the kernel guards gid.x >= params.count. Probe-verified GREEN end-to-end
+//     (n=100, not a workgroup multiple - the guard exercised) with an exact
+//     oracle. The alternative (per-call bind group sized n*4 so arrayLength=n)
+//     also probed GREEN but was rejected: a per-call bind group would become a
+//     per-frame allocation for future particle compute.
+//   - LIMITS (real Metal via v29, wgpuDeviceGetLimits): maxComputeWorkgroupSize
+//     X/Y/Z = 256/256/64; maxComputeInvocationsPerWorkgroup = 256;
+//     maxComputeWorkgroupsPerDimension = 65535; maxStorageBufferBindingSize =
+//     134217728 (128 MiB). The fixed kernel's workgroup size (64) sits well
+//     inside; NH3D_COMPUTE_MAX_ELEMS bounds the dispatch count far inside the
+//     per-dimension limit.
+//
+// CONVENTIONS TABLE (fixed; the MVP kernel conforms to ALL of it):
+//   - KERNEL: the module owns ONE fixed-convention compute WGSL source
+//     (kComputeTransformWgsl in render3d_common.c): a PER-ELEMENT TRANSFORM
+//     out[i] = in[i] * 2.0 + 1.0 over f32 samples. The witnessed capability
+//     (the readback oracle pins the output bytes exactly). A generic dispatch
+//     surface / additional kernels (reduction, etc.) are gap-list refinements.
+//   - ENTRY POINT: the conventional name "cs_main" (NH3D_COMPUTE_ENTRY),
+//     signature @compute @workgroup_size(NH3D_COMPUTE_WORKGROUP) fn cs_main(
+//     @builtin(global_invocation_id) gid: vec3u).
+//   - BINDING TABLE (group 0; the module owns the layout):
+//       0: var<storage, read_write> input: array<f32>   (the input samples).
+//       1: var<storage, read_write> output: array<f32>  (the results).
+//       2: var<uniform> params: Params                  (Params = {count: u32};
+//          a 16-byte buffer, count written at offset 0 per dispatch).
+//     All storage bindings are read_write (the wgpu v29 strict-access finding
+//     above); read-only semantics for binding 0 are by convention.
+//   - BUFFERS (module-owned, created lazily at NH3D_COMPUTE_MAX_ELEMS f32):
+//     input/output = Storage|CopySrc|CopyDst; the count uniform = Uniform|
+//     CopyDst (16 bytes); the readback staging = CopyDst|MapRead. The R99
+//     readback ordering applies verbatim (submit -> MapAsync(AllowSpontaneous)
+//     -> DevicePoll(wait=true) -> GetMappedRange -> copy -> Unmap; the shared
+//     nh3d_dmap_cb no-op callback fences the map).
+//   - DISPATCH: ceil(n / NH3D_COMPUTE_WORKGROUP) workgroups in X (Y=Z=1); the
+//     kernel guards gid.x >= params.count so the workgroup-round-up tail is
+//     inert. Zero/negative/out-of-cap n refuse closed BEFORE any GPU work.
+//
+// FAILURE CONTRACT (R117/R125 inherited verbatim): the compute module /
+// pipeline / bind-group creation windows are EACH wrapped in the error-counter
+// gate (nh3d_error_gen snapshot around the call): ANY Path-A error inside a
+// window FAILS THE CALL CLOSED (rc 1), the handles (which v29 may return
+// NON-NULL even on failure) are RELEASED and NEVER used (using one aborts at
+// submit via Path B - probe-verified), the diagnostic is logged by the device
+// callback, and the render lanes are untouched. The lane LATCHES its first
+// creation failure (g_3d_cmp_failed - no per-call retry churn, one diagnostic
+// per failure); there is no knob to reset it (the lane is create-once-use-
+// many; a latched lane stays closed for the process - documented deviation
+// from the MRT OFF->ON latch-reset, which exists only because MRT has a knob).
+// Layout/pipeline-layout/buffer creations are CPU-side descriptor validation
+// (fixed valid entries): a NULL return is a device-loss class failure, checked
+// without a gate (the user/MRT pipeline-layout precedent). Residual Path-B
+// classes remain abort-by-design and unreachable from this lane (the readback
+// uses the proven R99 ordering; the dispatch reuses the probe-verified pass
+// shape; zero counts refuse before any GPU work).
+//
+// CAP-BIT DECISION (round-101..109 precedent): NO new capability bit AND NO
+// new device-callback install site. The compute lane rides the R117
+// engine-wide device callback (installed on all three hosts' device
+// descriptors). It adds no new resource/usage SHAPE on any PRE-EXISTING
+// resource (its buffers/pipeline are NEW module-owned resources created
+// lazily, failing closed within the call). PREREQUISITE: an initialized host
+// (device + queue) ONLY - the lane is INDEPENDENT of the render-lane
+// resources (no atlas/scene/depth dependency; it needs no cap bit), which is
+// what makes it reusable for off-render compute (particles / image processing
+// / reduction) later.
+//
+// NEUTRALITY IS ABSOLUTE (by laziness, stronger than a knob): the compute
+// module/pipeline/buffers are NEVER created unless a compute entry is first
+// called; consumers that never call these entries are byte-identical by
+// construction (the compute section adds static state that initializes to the
+// neutral values + functions no existing path reaches). scripts/host-depth-
+// check.sh's existing legs (A-V) never call a compute entry, so their baselines
+// stay byte-identical; the new compute section (W) pins the lane's own
+// oracles + the neutrality of the render lanes after the compute lane ran.
+
+/// Maximum elements (f32 samples) per compute dispatch (documented cap; the
+/// Blood-side mirror is HD_COMPUTE_MAX_ELEMS in host_depth.blood). Bounds the
+/// module-owned buffer sizes (allocated lazily at this cap on the first
+/// compute call) and the dispatch count (ceil(cap/64) = 1024 workgroups, far
+/// inside the 65535/dimension Metal limit). Out-of-domain n refuses closed
+/// (predictability over clamping - the nh3d_shadow_set_bias convention).
+#define NH3D_COMPUTE_MAX_ELEMS 65536u
+
+/// The fixed kernel's workgroup size (must match kComputeTransformWgsl's
+/// @workgroup_size; the dispatch count is ceil(n / this)). 64 sits well inside
+/// the probed Metal max (256/256/64) and the 256-invocations-per-workgroup cap.
+#define NH3D_COMPUTE_WORKGROUP 64u
+
+/// The conventional compute entry point name (documented above; the C side
+/// references the pipeline at this entry).
+#define NH3D_COMPUTE_ENTRY "cs_main"
+
+/// Arc C compute: run the FIXED per-element transform kernel
+/// (out[i] = in[i] * 2.0 + 1.0) over `n` input f32 samples and write the
+/// results into `out` (n samples). The MVP witnessed capability of the
+/// compute lane (the readback oracle pins the output bytes exactly).
+/// `in`/`n`: the input samples (n in [1, NH3D_COMPUTE_MAX_ELEMS]); `out`: must
+/// hold at least n floats. FAIL-CLOSED REFUSALS (documented rc form: 0 =
+/// success, 1 = refusal/failure): NULL host/device/queue, NULL in/out, n == 0,
+/// n > cap, or a latched/failed compute creation. On rc 0, out[0..n) holds the
+/// transformed samples. Blocks until the dispatch + readback complete (the R99
+/// submit->map->poll->copy->unmap ordering; the staging buffer is dedicated to
+/// this lane). Creates the module/pipeline/buffers LAZILY on the first call
+/// (counter-gated; see the section note). REQUIRES an initialized host
+/// (device + queue) ONLY - independent of the render-lane resources (no cap
+/// bit); prefer the hd_compute_transform wrapper. Single-threaded-main
+/// assumption matches the lane.
+int nh3d_compute_transform(const Nh3dHost *h, const float *in, uint64_t n, float *out);
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

@@ -818,6 +818,177 @@
 #          (the R104 lesson). Demo consumer: experiments/mrt-demo +
 #          scripts/mrt-demo-check.sh (palette probes, neutrality framediff=0,
 #          precedence, determinism, invalid-knob refusal, BMP byte-identity).
+#          ROUND (Arc C compute deepening): the shader arc's documented gap item
+#          4 closed ("compute pipelines (out of scope)" -> in scope): the
+#          engine's FIRST GPU-COMPUTE lane. MVP scope per the arc's staging
+#          authority: ONE fixed-convention compute kernel (a per-element
+#          transform out[i] = in[i]*2+1), ONE dispatch, buffer readback - enough
+#          to prove the module -> pipeline -> storage-buffer -> bind-group ->
+#          dispatch -> readback path and enable one witnessed capability. The
+#          lane lives in render3d_common.c/h's compute section (module-owned
+#          compute module + pipeline, lazy ensure, counter-gated creation
+#          windows, latch on failure - the R117/R125 contract inherited
+#          verbatim); storage buffers + the R99 submit->map->poll->copy->unmap
+#          readback ordering; the nh3d_compute_transform entry. ADDITIVE: no
+#          existing symbol/signature changes; the compute module is NEVER
+#          compiled unless a compute entry is first called (the round-103
+#          variant-isolation precedent taken further - the lane has NO draw-path
+#          interaction, so neutrality is by laziness, not a knob).
+#          PHASE-0 PROBE RECORD (wgpu-native v29.0.1.1, macOS arm64 / real
+#          Metal; the throwaway probe preceded ALL shipping code - the house
+#          probe-first discipline; each error mode its own process because
+#          Path-B aborts kill the process):
+#          (0) SUPPORT VERDICT: compute is FULLY SUPPORTED end-to-end on this
+#          wgpu-native/Metal build. The happy path (module -> bind group layout
+#          -> pipeline layout -> compute pipeline -> Storage|CopySrc|CopyDst
+#          buffers -> queueWriteBuffer -> stable bind group -> BeginComputePass
+#          -> SetPipeline -> SetBindGroup -> DispatchWorkgroups -> End ->
+#          CopyBufferToBuffer -> Finish -> submit -> MapAsync -> DevicePoll(wait)
+#          -> GetMappedRange -> copy -> Unmap) validates CLEAN with the error
+#          counter UNCHANGED across every creation window, and the readback
+#          oracle matches EXACTLY (out[i] == in[i]*2+1 for every element).
+#          (1) WGSL SHAPE (naga v29 verdicts): @compute + @workgroup_size(N)
+#          accepted for N = 1/64/256; @builtin(global_invocation_id) accepted;
+#          arrayLength accepted; var<storage, read_write> arrays (f32 AND vec4f)
+#          accepted; struct-return helper functions accepted; a struct{count:u32}
+#          uniform bound to a 16-byte buffer accepted (the production count
+#          shape). WRITING to a var<storage, read> binding is REJECTED at module
+#          time (correct WGSL), and - the load-bearing finding - a `read`
+#          (LOAD-only) storage binding does NOT match wgpu v29's bind-group-
+#          layout default access (LOAD|STORE): pipeline validation matches
+#          STRICTLY ("Storage { access: LOAD } doesn't match ... LOAD | STORE").
+#          The engine standardizes ALL compute storage bindings as read_write
+#          (read-only semantics by convention). Probe-verified: rw+rw validates
+#          CLEAN; a single-binding shader against a two-binding layout also
+#          validates CLEAN (binding-subset leniency holds at pipeline creation).
+#          (2) ERROR BEHAVIOR MATRIX (device callback installed): EVERY
+#          validation class is PATH-A CAPTURABLE at its FIRST detection point -
+#          the callback fires SYNCHRONOUSLY inside the failing call, the counter
+#          increments, the failed handle comes back NON-NULL (the R117 finding
+#          re-confirmed: NULL checks insufficient): invalid WGSL (parse) ->
+#          CreateShaderModule; @workgroup_size(0) (out of range) ->
+#          CreateShaderModule; missing entry point -> CreateComputePipeline;
+#          layout/shader storage-access mismatch -> CreateComputePipeline;
+#          bind-group type mismatch -> CreateComputePipeline (+ Finish); buffer
+#          missing Storage usage -> CreateBindGroup (+ Finish). USING a failed
+#          handle at wgpuQueueSubmit is PATH-B FATAL regardless of the callback
+#          (both the bind-group-mismatch and missing-usage probes aborted at
+#          submit after being caught earlier) - the release-and-never-use
+#          contract is load-bearing for compute. dispatchWorkgroups(0,0,0) is a
+#          VALID NO-OP (the engine guards zero counts as a logic refusal).
+#          (3) READBACK STAGING: a Storage buffer CANNOT be mapped directly
+#          (wgpu rejects MapAsync without MAP_READ, then GetMappedRange aborts -
+#          Path B). A DEDICATED CopyDst|MapRead staging buffer (the
+#          CopyBufferToBuffer target) is REQUIRED - the R99 texture-readback
+#          pattern transfers 1:1 to compute.
+#          (4) COUNT PASSING (design decision): the kernel learns n from a
+#          struct{count:u32} UNIFORM (binding 2), NOT arrayLength (which returns
+#          the FULL bound size). The bind group is STABLE (created once at the
+#          cap size - the house stable-resource pattern); per dispatch the engine
+#          writes n into the uniform in place + the kernel guards gid.x >=
+#          params.count. Probe-verified GREEN end-to-end (n=100, not a workgroup
+#          multiple - the guard exercised) with an exact oracle. The alternative
+#          (per-call bind group sized n*4) also probed GREEN but was rejected (a
+#          per-call bind group would become a per-frame allocation for future
+#          particle compute).
+#          (5) LIMITS (real Metal via v29, wgpuDeviceGetLimits):
+#          maxComputeWorkgroupSize X/Y/Z = 256/256/64; maxComputeInvocationsPer
+#          Workgroup = 256; maxComputeWorkgroupsPerDimension = 65535;
+#          maxStorageBufferBindingSize = 134217728 (128 MiB). The fixed kernel's
+#          workgroup size (64) sits well inside; NH3D_COMPUTE_MAX_ELEMS (65536)
+#          bounds the dispatch count (ceil/64 = 1024 workgroups) far inside the
+#          per-dimension limit.
+#          FAILURE CONTRACT (R117/R125 inherited verbatim): the compute module /
+#          pipeline / bind-group creation windows are EACH wrapped in the error-
+#          counter gate: ANY Path-A error inside a window FAILS THE CALL CLOSED
+#          (rc 1), the handles (even non-NULL) are RELEASED and NEVER used, the
+#          diagnostic is logged, the render lanes untouched. The lane LATCHES its
+#          first creation failure (g_3d_cmp_failed - no per-call retry churn);
+#          there is no knob to reset it (create-once-use-many; a latched lane
+#          stays closed for the process - documented deviation from the MRT
+#          OFF->ON latch-reset, which exists only because MRT has a knob).
+#          Layout/pipeline-layout/buffer creations are CPU-side descriptor
+#          validation (fixed valid entries): a NULL return is a device-loss class
+#          failure, checked without a gate but still LATCHED. Residual Path-B
+#          classes remain abort-by-design and unreachable from this lane.
+#          CAP-BIT DECISION: NO new capability bit AND NO new device-callback
+#          install site (the lane rides the R117 engine-wide callback). It adds
+#          no new resource/usage SHAPE on any pre-existing resource (its buffers/
+#          pipeline are NEW module-owned resources created lazily, failing closed
+#          within the call). PREREQUISITE: an initialized host (device + queue)
+#          ONLY - the lane is INDEPENDENT of the render-lane resources (no
+#          atlas/scene/depth dependency; no cap bit), which is what makes it
+#          reusable for off-render compute (particles / image processing /
+#          reduction) later. NEUTRALITY IS ABSOLUTE (by laziness): the compute
+#          module/pipeline/buffers are NEVER created unless a compute entry is
+#          first called; consumers that never call these entries are
+#          byte-identical by construction (sections A-V never call a compute
+#          entry, so their baselines stay byte-identical - pinned below).
+#          SECTION W WITNESSES: W0 hygiene (error-counter baseline; the render
+#          lanes untouched by the compute section's arrival). W1 first compute
+#          (the lazy gated creation happens HERE): the oracle is EXACT
+#          element-wise (out[i] == 2*in[i]+1 for every i; n=200 is NOT a
+#          workgroup multiple -> the count guard is exercised) AND the error
+#          counter is UNCHANGED across the whole creation+dispatch window (the
+#          clean-lane gate sanity). W2 determinism (double-run byte-identity,
+#          diff=0). W3 distinct input -> distinct output + its own closed-form
+#          oracle (changed=200, mismatches=0 - the kernel computes, not copies -
+#          teeth). W4 refusal battery (NULL host/in/out, n=0, n>cap -> rc 1 with
+#          the counter unchanged). W5 NEUTRALITY: render frame A, run compute
+#          twice, render frame B - A == B BYTE-IDENTICAL (framediff=0; the render
+#          lane's own determinism was pinned by V4, so a divergence indicts the
+#          compute lane) + a non-vacuity sanity (frame A's center carries quad
+#          content, not the clear color). W6 terminal hygiene (the final error
+#          counter STILL equals the W0 baseline - the WHOLE compute section fired
+#          ZERO Path-A errors on the clean path). First green run: ALL sections
+#          A-W green, exactly 1 captured diagnostic (the U2 invalid-shader
+#          compile - the compute lane adds ZERO diagnostics: its creation windows
+#          are clean by construction). TEETH (mutation checks, fired + reverted
+#          during the round - recorded in the arc report): see the compute teeth
+#          records below. PER-HOST WRAPPER FIELD AUDIT (R102 lesson, verified per
+#          file NOT a mechanical copy): mac/linux nh3d_compute_transform_3d fill
+#          h.width/h.height from NHCtx/LHCtx ow/oh (cast u32); win from
+#          client_w/client_h (native u32, NO cast) - each copied from ITS OWN
+#          file's Arc C MRT wrapper. Win/linux status: pattern-verified against
+#          each file's own wrappers + context struct; NOT compiled here (the mac
+#          leg is the primary verification platform; win-offscreen readback gap
+#          + no linux toolchain on this machine - the standing header note). No
+#          new device-callback install sites. package.blood ffi.symbols allowlist
+#          extended with nh3d_compute_transform_3d (the R104 lesson). Demo
+#          consumer: experiments/compute-demo + scripts/compute-demo-check.sh
+#          (exact f32 oracles, count-contract tail witness, determinism,
+#          distinct-input, invalid-input refusal, raw LE-f32 artifact byte-
+#          identity).
+#          COMPUTE TEETH RECORDS (mutate-fire-revert; each FIRED the witness,
+#          then reverted to green - the falsification-as-deliverable discipline):
+#          (A) kernel-formula corruption - kComputeTransformWgsl's "output[i] =
+#          input[i] * 2.0 + 1.0" mutated to "* 2.0 + 2.0". FIRED TWICE: (i) the
+#          standalone smoke harness (links render3d_common.o, pins the IDENTICAL
+#          out[i]==2*in[i]+1 oracle as W1) -> oracle[0] 4.0 != 3.0, RED; (ii)
+#          THIS script's W section -> "W1 oracle mismatches=200" + "FAIL: W1
+#          oracle EXACT" + "FAIL: W1 probe oracles" + "FAIL: W3 distinct oracle"
+#          = 3 failure(s), exit 1 (W2 determinism + W5 neutrality stayed green -
+#          the mutation is deterministic + render-neutral, so the ORACLE is the
+#          load-bearing witness). Reverted -> green.
+#          (B) dispatch-workgroup corruption - nh3d_compute_transform's ceil-
+#          form wg=(n+63)/64 mutated to the floor form n/64 (under-dispatch:
+#          n=100 -> 1 workgroup=64 threads instead of 2). FIRED via the smoke
+#          harness -> the under-dispatched tail [64,100) stayed untransformed
+#          (driver zero-fill: oracle[64] 0.0 != 131.0) + "distinct-input
+#          changed=64 (expect 100)", RED. Reverted -> green.
+#          (C) counter-gate load-bearing (the MRT teeth-B precedent, compute
+#          form) - TWO coordinated mutations: the pipeline entry point swapped
+#          to a missing name ("cs_broken_entry") AND the pipeline creation's
+#          counter gate dropped ("if (pipe == NULL || gen!=gen1)" -> "if (pipe
+#          == NULL)"). FIRED: v29 returned a NON-NULL invalid pipeline (the R117
+#          finding), the ungated lane stored + used it -> wgpuQueueSubmit Path-B
+#          panic -> SIGABRT (exit 134, "ComputePipeline ... is invalid"). The
+#          COMPLEMENT half (bad entry, gate KEPT) -> graceful fail-closed:
+#          "first-call rc=1 gen_delta=1", NO abort (exit 1) - the gate both
+#          prevents the fatal abort AND fails closed with the diagnostic logged.
+#          Both mutations fully reverted -> green. This is the strongest compute
+#          teeth: it proves the R117 counter-gate is load-bearing for the
+#          compute lane exactly as it is for the render lanes.
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -1730,9 +1901,22 @@ extern int nh3d_use_user_shader_3d(int enabled);
 extern int nh3d_use_mrt_3d(int enabled);
 extern int nh3d_mrt_readback_3d(uint8_t *out, uint64_t max_bytes);
 extern int nh3d_error_gen(void);
+// Arc C compute deepening: the GPU-compute lane's witnessed-capability entry
+// (0 = success, 1 = refusal/failure; out[0..n) receives the transformed
+// samples). Hand-declared like every other host extern in this harness (no
+// header include).
+extern int nh3d_compute_transform_3d(const float *in, uint64_t n, float *out);
+// CORE entry for the NULL-host refusal test only (cast-compatible declaration -
+// the real parameter is const Nh3dHost*; NULL passes cleanly at the ABI level
+// and the core refuses BEFORE any dereference; the harness never calls this with
+// a real host pointer - the same discipline as the round-107 material externs).
+extern int nh3d_compute_transform(const void *h, const float *in, uint64_t n, float *out);
 // Mirrors NH3D_USER_SHADER_MAX (render3d_common.h) - the harness declares its
 // externs by hand (no header include), so the cap constant is mirrored here.
 #define NH3D_USER_SHADER_MAX_LOCAL 65536u
+// Mirrors NH3D_COMPUTE_MAX_ELEMS (render3d_common.h) - same hand-declaration
+// discipline as the user-shader cap above.
+#define NH3D_COMPUTE_MAX_ELEMS_LOCAL 65536u
 
 #define W 64
 #define H 64
@@ -5806,6 +5990,116 @@ int main(int argc, char **argv) {
     // Terminal hygiene: the MRT knob goes OFF (the lane's resources are
     // harmless module state; the knob goes OFF like every other lane).
     CHECK(nh3d_use_mrt_3d(0) == 0, "V6 MRT disable rc");
+
+    // W. Arc C compute deepening: GPU compute pipelines. Runs LAST (R101-R117
+    // neutrality convention). The shader arc's documented gap item 4 closed:
+    // the engine's FIRST GPU-COMPUTE lane - a fixed per-element transform kernel
+    // (out[i] = in[i]*2+1) runs through ONE compute dispatch and reads back
+    // through a dedicated CopyDst|MapRead staging buffer - with the R117
+    // fail-closed contract inherited verbatim (counter-gated creation windows +
+    // latch) and readback-oracle verification. The lane is INDEPENDENT of the
+    // render resources (device+queue only - no cap bit), which W5 pins empirically.
+    // Witnesses:
+    // W0 hygiene (error-counter baseline; the render lanes are untouched by the
+    // compute section's arrival). W1 first compute (the lazy gated creation
+    // happens HERE): the oracle is EXACT element-wise (out[i] == 2*in[i]+1 for
+    // every i; n=200 is NOT a workgroup multiple -> the count guard is exercised)
+    // AND the error counter is UNCHANGED across the whole creation+dispatch
+    // window (the clean-lane gate sanity - no Path-A error fires in normal
+    // operation). W2 determinism (double-run byte-identity). W3 distinct input
+    // -> distinct output + its own closed-form oracle (the kernel computes, it
+    // does not copy - teeth). W4 refusal battery (NULL host/in/out, n=0, n>cap
+    // -> rc 1 with the counter unchanged). W5 NEUTRALITY: render frame A, run
+    // compute twice, render frame B - A == B BYTE-IDENTICAL (compute leaves the
+    // render lane untouched; the render lane's own determinism was pinned by V4,
+    // so a divergence here indicts the compute lane). W6 terminal hygiene.
+    //
+    // W0. hygiene: snapshot the error counter (the compute creation windows must
+    // leave it untouched on the clean path) and confirm the render lane is live
+    // (the U0 baseline frame exists from section U).
+    int wgen0 = nh3d_error_gen();
+    enum { WN = 200 };   // not a workgroup multiple (64): ceil(200/64)=4 workgroups
+    static float win[WN], wout[WN], wout2[WN], win3[WN], wout3[WN];
+    for (int i = 0; i < WN; i++) win[i] = (float)i;   // in[i]=i -> out[i]=2i+1
+
+    // W1. first compute: the lazy gated creation (module/pipeline/buffers/bind
+    // group) happens inside this call. The oracle must be EXACT and the counter
+    // must stay clean (the gate sanity: a dirty creation window would fire the
+    // device callback + move the counter).
+    CHECK(nh3d_compute_transform_3d(win, WN, wout) == 0, "W1 compute rc");
+    CHECK(nh3d_error_gen() == wgen0, "W1 error counter UNCHANGED (clean creation+dispatch - gate sanity)");
+    int wof = 0;
+    for (int i = 0; i < WN; i++) { float exp = win[i] * 2.0f + 1.0f; if (wout[i] != exp) wof++; }
+    printf("[hdcheck] W1 oracle mismatches=%d\n", wof);
+    CHECK(wof == 0, "W1 oracle EXACT (out[i] == 2*in[i]+1 element-wise)");
+    // Probe witnesses (greppable exact values): out[0]=1, out[1]=3, out[199]=399.
+    CHECK(wout[0] == 1.0f && wout[1] == 3.0f && wout[WN - 1] == 399.0f, "W1 probe oracles EXACT (1/3/399)");
+
+    // W2. determinism: the same dispatch twice is byte-identical (no clock/state
+    // drift in the lane; the double-run discipline).
+    CHECK(nh3d_compute_transform_3d(win, WN, wout2) == 0, "W2 run2 rc");
+    int wdf = 0;
+    for (int i = 0; i < WN; i++) { if (wout[i] != wout2[i]) wdf++; }
+    printf("[hdcheck] W2 determinism diff=%d\n", wdf);
+    CHECK(wdf == 0, "W2 double-run BYTE-IDENTICAL (determinism)");
+
+    // W3. distinct input -> distinct output + its own closed-form oracle (THE
+    // TEETH: a kernel that copied its input, or ignored the count uniform, would
+    // fail both the changed-count AND the distinct-oracle asserts). in3[i]=3i+1
+    // -> out3[i]=6i+3 (every element differs from run1's 2i+1).
+    for (int i = 0; i < WN; i++) win3[i] = 3.0f * (float)i + 1.0f;
+    CHECK(nh3d_compute_transform_3d(win3, WN, wout3) == 0, "W3 distinct rc");
+    int wch = 0, wdm = 0;
+    for (int i = 0; i < WN; i++) {
+        if (wout3[i] != wout[i]) wch++;
+        float exp = win3[i] * 2.0f + 1.0f;
+        if (wout3[i] != exp) wdm++;
+    }
+    printf("[hdcheck] W3 distinct changed=%d oracle mismatches=%d\n", wch, wdm);
+    CHECK(wch == WN, "W3 every element differs from run1 (kernel computes - teeth)");
+    CHECK(wdm == 0, "W3 distinct oracle EXACT (out3[i] == 2*in3[i]+1)");
+
+    // W4. refusal battery (fail-closed, no GPU work, no counter movement):
+    // NULL host (core), NULL in, NULL out, n=0, n>cap -> rc 1. The n>cap case
+    // passes the WN-sized `win` buffer: the core refuses on the COUNT before any
+    // read, so no out-of-bounds access occurs.
+    int wgenR = nh3d_error_gen();
+    CHECK(nh3d_compute_transform(NULL, win, WN, wout) == 1, "W4 NULL host refused (core)");
+    CHECK(nh3d_compute_transform_3d(NULL, WN, wout) == 1, "W4 NULL in refused");
+    CHECK(nh3d_compute_transform_3d(win, WN, NULL) == 1, "W4 NULL out refused");
+    CHECK(nh3d_compute_transform_3d(win, 0, wout) == 1, "W4 n=0 refused");
+    CHECK(nh3d_compute_transform_3d(win, NH3D_COMPUTE_MAX_ELEMS_LOCAL + 1u, wout) == 1, "W4 n>cap refused");
+    CHECK(nh3d_error_gen() == wgenR, "W4 refusals left the counter unchanged");
+
+    // W5. NEUTRALITY: render the standing quad scene (frame A), run compute twice
+    // (exercising the lane between the renders), render the SAME scene again
+    // (frame B) - A must be BYTE-IDENTICAL to B (compute leaves the render lane
+    // untouched). The render lane's own determinism was pinned by V4, so a
+    // divergence here indicts the compute lane specifically.
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "W5 frameA draw rc");
+    CHECK(nh_composite() == 0, "W5 frameA composite");
+    static uint8_t wfrA[W * H * 4];
+    CHECK(nh_copy_pixels(wfrA, (size_t)(W * H * 4)) == 0, "W5 frameA copy");
+    // Non-vacuity: frame A's center must carry quad content, not the clear color
+    // (0.012,0.012,0.024 -> BGRA bytes (6,3,3)) - an all-clear frame would make
+    // the A==B neutrality assert vacuous (the U0 sanity-check discipline).
+    CHECK(!(UPXC(wfrA, 32, 32, 0) == 6 && UPXC(wfrA, 32, 32, 1) == 3 && UPXC(wfrA, 32, 32, 2) == 3),
+          "W5 frameA center is quad content (non-vacuity)");
+    CHECK(nh3d_compute_transform_3d(win, WN, wout) == 0, "W5 compute1 rc");
+    CHECK(nh3d_compute_transform_3d(win3, WN, wout3) == 0, "W5 compute2 rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "W5 frameB draw rc");
+    CHECK(nh_composite() == 0, "W5 frameB composite");
+    static uint8_t wfrB[W * H * 4];
+    CHECK(nh_copy_pixels(wfrB, (size_t)(W * H * 4)) == 0, "W5 frameB copy");
+    int wnd = 0;
+    for (size_t k = 0; k < sizeof(wfrA); k++) { if (wfrA[k] != wfrB[k]) wnd++; }
+    printf("[hdcheck] W5 neutrality framediff=%d\n", wnd);
+    CHECK(wnd == 0, "W5 render lane BYTE-IDENTICAL across compute (neutrality)");
+
+    // W6. terminal hygiene: the final error-counter snapshot must still equal the
+    // W0 baseline (the WHOLE compute section - creation + every dispatch + every
+    // refusal - fired ZERO Path-A errors on the clean path).
+    CHECK(nh3d_error_gen() == wgen0, "W6 error counter STILL at the W0 baseline (whole-section gate sanity)");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

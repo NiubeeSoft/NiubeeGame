@@ -2080,3 +2080,208 @@ test "rigid prop: seeded removal sequences preserve cache/determinism invariants
     assert rpt_removal_run(65005u64)
     assert rpt_removal_run(66006u64)
 }
+
+// ------------------------------------------------- B10 kinematic scenarios ---
+
+/// Seeded linear-carry scenario: a kinematic box platform driven at a seeded
+/// velocity carries a seeded dynamic rider (mass/friction/spawn offset). The
+/// seed regime keeps the PHYSICS honest: |v| <= 3 and mu >= 0.4 bound the
+/// friction-limited transient slip (v^2/(2*mu*g) <= ~0.94) well inside the
+/// platform extent, so containment is a real band, not a luck check.
+/// Assertions per the campaign discipline: containment every step, steady-
+/// state co-motion band, non-vacuity (contacts registered), determinism
+/// (double-run bit-identity EVERY step - element-wise, never folded hashes).
+fn rpt_kin_carry_run(seed: u64) -> bool {
+    let r = rng_new(seed)
+    let (pv, r2) = rpt_range(r, -3.0f32, 3.0f32)
+    let pv2 = if pv < 0.0f32 { pv - 1.0f32 } else { if pv > 0.0f32 { pv + 1.0f32 } else { 1.5f32 } }
+    let (hx, r3) = rpt_range(r2, 1.5f32, 3.0f32)
+    let (hz, r4) = rpt_range(r3, 1.5f32, 3.0f32)
+    let (rm, r5) = rpt_range(r4, 0.5f32, 2.0f32)
+    let (mu, r6) = rpt_range(r5, 0.4f32, 0.8f32)
+    let (ox, r7) = rpt_range(r6, -0.5f32, 0.5f32)
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(hx, 0.25f32, hz), 1.0f32, 0.0f32, mu, 1.0f32)
+    assert rigid_set_kinematic(mut w, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut w, 1u64, v3(pv2, 0.0f32, 0.0f32))
+    assert rigid_add_box(mut w, 2u64, v3(ox, 1.75f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), rm, 0.0f32, mu, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Twin for the per-step determinism lane.
+    let w2 = rigid_world_new()
+    assert rigid_add_box(mut w2, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(hx, 0.25f32, hz), 1.0f32, 0.0f32, mu, 1.0f32)
+    assert rigid_set_kinematic(mut w2, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut w2, 1u64, v3(pv2, 0.0f32, 0.0f32))
+    assert rigid_add_box(mut w2, 2u64, v3(ox, 1.75f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), rm, 0.0f32, mu, 1.0f32)
+    let saw_contact = false
+    let t = 0u64
+    while t < 240u64 {
+        rigid_step(mut w, dt, g)
+        rigid_step(mut w2, dt, g)
+        if w.last_contacts > 0u64 { saw_contact = true }
+        // Determinism: element-wise every step.
+        assert rigid_states_equal(w, w2)
+        // Containment: the rider stays on the platform region every step.
+        let b = w.bodies[1]
+        let p = w.bodies[0]
+        let dx = std.f32.abs(b.pos.x - p.pos.x)
+        let dz = std.f32.abs(b.pos.z - p.pos.z)
+        assert (dx < hx + 0.6f32) && (dz < hz + 0.6f32)
+        // No fall-through: the rider stays supported above the platform top.
+        assert b.pos.y > 1.25f32 - 0.3f32
+        t = t + 1u64
+    }
+    // Non-vacuity: the carry contact actually happened.
+    assert saw_contact
+    // Steady-state co-motion: the rider matches the platform velocity within
+    // the friction fixed-point residual class (MEASURED 3e-5 at mu=0.6 in
+    // the fixed suite; 1e-3 keeps wide margin across the seeded mass/mu
+    // range - scheme bugs deviate by O(mu*g*dt) ~ 0.13+ per step).
+    let rvx = w.bodies[1].lin_vel.x
+    assert rpt_close(rvx, pv2, 1.0e-3f32)
+    // The platform's drive lane survived untouched (prescribed motion).
+    assert w.bodies[0].lin_vel.x == pv2
+    return true
+}
+
+test "rigid prop: seeded kinematic carry scenarios contain riders, couple velocities, and stay deterministic" {
+    assert rpt_kin_carry_run(71001u64)
+    assert rpt_kin_carry_run(72002u64)
+    assert rpt_kin_carry_run(73003u64)
+    assert rpt_kin_carry_run(74004u64)
+    assert rpt_kin_carry_run(75005u64)
+    assert rpt_kin_carry_run(76006u64)
+}
+
+/// Seeded infinite-mass invariance: a seeded dynamic body (sphere or box,
+/// seeded launch velocity/restitution) is fired at a seeded MOVING kinematic
+/// platform; the platform's trajectory must stay BIT-IDENTICAL to a control
+/// world without the dynamic body, EVERY step (the zero-share response is
+/// structural - this proves it over scenario space, not one witness).
+/// Non-vacuity: contacts register in the impact world.
+fn rpt_kin_invmass_run(seed: u64) -> bool {
+    let r = rng_new(seed)
+    let (hx, r2) = rpt_range(r, 1.0f32, 2.5f32)
+    let (hy, r3) = rpt_range(r2, 0.25f32, 1.0f32)
+    let (hz, r4) = rpt_range(r3, 1.0f32, 2.5f32)
+    let (vx, r5) = rpt_range(r4, -2.0f32, 2.0f32)
+    let (vy, r6) = rpt_range(r5, -1.0f32, 1.0f32)
+    let (bz, r7) = rpt_range(r6, 3.0f32, 6.0f32)
+    let (be, r8) = rpt_range(r7, 0.0f32, 0.8f32)
+    let (bm, r9) = rpt_range(r8, 0.5f32, 3.0f32)
+    let is_sphere = (rng_below(r9, 2u64).0 == 0u64)
+    // Impact world A: platform + floater-free dynamic body aimed at it.
+    let wa = rigid_world_new()
+    assert rigid_add_box(mut wa, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(hx, hy, hz), 1.0f32, be, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut wa, 1u64, true)
+    assert rigid_set_kinematic_velocity(mut wa, 1u64, v3(vx, vy, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32))
+    // Launch the body so it TRACKS the platform's x/y column (its velocity
+    // matches the platform's drive) and closes the z gap at bz m/s: the
+    // impact is a guaranteed head-on z-side hit regardless of the seeded
+    // drive (the naive fire-from-aligned-position missed whenever the
+    // platform drove out from under the shot - MEASURED on the first seed
+    // sweep; the z-face gap stays positive: bz >= 3 > hz + 0.4 <= 2.9).
+    if is_sphere {
+        assert rigid_add_sphere(mut wa, 2u64, v3(0.0f32, 1.0f32, bz), 0.4f32, bm, be, 0.0f32, 0.0f32)
+    } else {
+        assert rigid_add_box(mut wa, 2u64, v3(0.0f32, 1.0f32, bz), v3(0.4f32, 0.4f32, 0.4f32), bm, be, 0.0f32, 0.0f32)
+    }
+    wa.bodies[1].lin_vel = v3(vx, vy, -bz)
+    // Control world B: the platform alone, identical drive.
+    let wb = rigid_world_new()
+    assert rigid_add_box(mut wb, 1u64, v3(0.0f32, 1.0f32, 0.0f32), v3(hx, hy, hz), 1.0f32, be, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut wb, 1u64, true)
+    assert rigid_set_kinematic_velocity(mut wb, 1u64, v3(vx, vy, 0.0f32), v3(0.0f32, 0.0f32, 0.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let gz = v3(0.0f32, 0.0f32, 0.0f32)
+    let saw_contact = false
+    let t = 0u64
+    while t < 150u64 {
+        rigid_step(mut wa, dt, gz)
+        rigid_step(mut wb, dt, gz)
+        if wa.last_contacts > 0u64 { saw_contact = true }
+        // Element-wise per-step identity of the mover (never folded hashes).
+        let pa = wa.bodies[0]
+        let pb = wb.bodies[0]
+        assert (pa.pos.x == pb.pos.x) && (pa.pos.y == pb.pos.y) && (pa.pos.z == pb.pos.z)
+        assert (pa.lin_vel.x == pb.lin_vel.x) && (pa.lin_vel.y == pb.lin_vel.y) && (pa.lin_vel.z == pb.lin_vel.z)
+        assert (pa.orient.w == pb.orient.w) && (pa.orient.x == pb.orient.x) && (pa.orient.y == pb.orient.y) && (pa.orient.z == pb.orient.z)
+        t = t + 1u64
+    }
+    assert saw_contact
+    return true
+}
+
+test "rigid prop: seeded infinite-mass invariance - dynamic impacts never move kinematic bodies" {
+    assert rpt_kin_invmass_run(81001u64)
+    assert rpt_kin_invmass_run(82002u64)
+    assert rpt_kin_invmass_run(83003u64)
+    assert rpt_kin_invmass_run(84004u64)
+    assert rpt_kin_invmass_run(85005u64)
+    assert rpt_kin_invmass_run(86006u64)
+}
+
+/// Seeded rotating-platform carry: a kinematic box platform spins at a seeded
+/// omega about Y; a seeded rider rests on its top face. Friction drives the
+/// rider toward co-rotation (the OMEGA x r surface velocity enters v_rel for
+/// free). Bands from the fixed-suite measurements (azimuthal-rate residual
+/// ~5e-5 class; honest outward drift ~0.00075/tick at omega=2 scales mildly
+/// with the seeded regime): tangential coupling within 10% of omega, radial
+/// containment inside the platform region, per-step determinism, non-vacuity.
+fn rpt_kin_rotate_run(seed: u64) -> bool {
+    let r = rng_new(seed)
+    let (om, r2) = rpt_range(r, 1.0f32, 3.0f32)
+    let (hx, r3) = rpt_range(r2, 1.5f32, 2.5f32)
+    let (hz, r4) = rpt_range(r3, 1.5f32, 2.5f32)
+    let (r0, r5) = rpt_range(r4, 0.5f32, 1.0f32)
+    let (rm, r6) = rpt_range(r5, 0.5f32, 2.0f32)
+    let (mu, r7) = rpt_range(r6, 0.5f32, 0.8f32)
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(hx, 0.25f32, hz), 1.0f32, 0.0f32, mu, 1.0f32)
+    assert rigid_set_kinematic(mut w, 1u64, true)
+    assert rigid_set_kinematic_velocity(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, om, 0.0f32))
+    assert rigid_add_box(mut w, 2u64, v3(r0, 0.75f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), rm, 0.0f32, mu, 1.0f32)
+    let w2 = rigid_world_new()
+    assert rigid_add_box(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(hx, 0.25f32, hz), 1.0f32, 0.0f32, mu, 1.0f32)
+    assert rigid_set_kinematic(mut w2, 1u64, true)
+    assert rigid_set_kinematic_velocity(mut w2, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, om, 0.0f32))
+    assert rigid_add_box(mut w2, 2u64, v3(r0, 0.75f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), rm, 0.0f32, mu, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let saw_contact = false
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut w, dt, g)
+        rigid_step(mut w2, dt, g)
+        if w.last_contacts > 0u64 { saw_contact = true }
+        assert rigid_states_equal(w, w2)
+        let b = w.bodies[1]
+        // Containment: the rider stays on the platform region (the honest
+        // outward drift is bounded well inside this over 300 ticks).
+        assert (std.f32.abs(b.pos.x) < hx + 0.6f32) && (std.f32.abs(b.pos.z) < hz + 0.6f32)
+        assert b.pos.y > 0.25f32 - 0.3f32
+        t = t + 1u64
+    }
+    assert saw_contact
+    // Tangential coupling: the rider's azimuthal rate lands within 10% of
+    // the platform omega (MEASURED residual 5e-5 at omega=2 in the fixed
+    // suite; 10% keeps huge margin over the residual class while failing
+    // loudly on any decoupling bug - those sit at 0).
+    let b = w.bodies[1]
+    let rxz = v3(b.pos.x, 0.0f32, b.pos.z)
+    let vr = v3(b.lin_vel.x, 0.0f32, b.lin_vel.z)
+    let cr = v3_cross(rxz, vr)
+    let rr = v3_dot(rxz, rxz)
+    let wr = cr.y / rr
+    assert (wr > 0.9f32 * om) && (wr < 1.1f32 * om)
+    return true
+}
+
+test "rigid prop: seeded rotating platforms carry riders tangentially within bands" {
+    assert rpt_kin_rotate_run(91001u64)
+    assert rpt_kin_rotate_run(92002u64)
+    assert rpt_kin_rotate_run(93003u64)
+    assert rpt_kin_rotate_run(94004u64)
+    assert rpt_kin_rotate_run(95005u64)
+    assert rpt_kin_rotate_run(96006u64)
+}
