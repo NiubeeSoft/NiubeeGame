@@ -258,6 +258,43 @@ extern service NiubeeDepth3d {
     fn nh3d_postfx_depth_fog_3d(density: f32, fog_z_near: f32, fog_z_far: f32,
                                 proj_z_near: f32, proj_z_far: f32,
                                 @ptr fog_rgb: [f32]) -> i32 = "nh3d_postfx_depth_fog_3d"
+    /// Round 103 PCF soft shadows: the opt-in state knob (module state;
+    /// DEFAULT OFF = the binary pipeline everywhere, byte-identical). When ON,
+    /// the next main-pipeline draw (nh3d_draw_mesh_list_3d / nh_draw_mesh_3d)
+    /// uses a lazily created PCF fragment variant whose factor is the box
+    /// average of the binary textureSampleCompare results over a clamped
+    /// (2*round(radius)+1)^2 texel neighborhood of the shadow map (model
+    /// aligned with the CPU-lane shadow_sample_pcf precedent; radius 0
+    /// degenerates to the binary behavior). `enabled`: 0 = off, 1 = on (other
+    /// values refused); `radius`: SHADOW-MAP TEXEL units in [0, 2], finite,
+    /// rounded HALF-UP C-side (0.4 -> 0, 0.5 -> 1, 1.4 -> 1, 1.5 -> 2; the
+    /// default when enabling is 1 = 3x3). FAIL-CLOSED: NULL host / enabled
+    /// outside {0,1} / non-finite or out-of-domain radius -> rc 1 with NO
+    /// state mutation and NO GPU work. NO invalidation clear happens here
+    /// (PCF changes consumption, not shadow-map contents - contrast the
+    /// light/volume setters). A device rejecting the lazy PCF pipeline fails
+    /// the DRAW closed (rc 1), never the default path. REQUIRES cap bit3;
+    /// prefer the hd_shadow_set_pcf wrapper (validates the bit + domain
+    /// first). Returns 0 on success, 1 on refusal. Single-threaded-main
+    /// assumption matches the lane.
+    fn nh3d_shadow_set_pcf_3d(enabled: i32, radius: f32) -> i32 = "nh3d_shadow_set_pcf_3d"
+    /// Round 103 PCF soft shadows: the visualization/measurement lane. Mirrors
+    /// nh3d_shadow_viz_3d's probe contract EXACTLY (same world-position probes,
+    /// screen-quad placement, skip rules, gi_amb=1 + black-light-target
+    /// passthrough precondition, fetch via nh_composite + nh_copy_pixels) but
+    /// each fragment computes the PCF factor (box average of the binary
+    /// textureSampleCompare results over the clamped (2r+1)^2 texel
+    /// neighborhood, same biased reference per tap) and writes it as grayscale:
+    /// BGRA bytes R=G=B=round(factor*255), so a penumbra probe reads a STRICTLY
+    /// INTERMEDIATE byte (e.g. 113 for 4/9) where the binary pass reads 0 or
+    /// 255. `radius` is PER-CALL (finite, [0, 2], rounded half-up C-side) and
+    /// INDEPENDENT of the nh3d_shadow_set_pcf_3d state - tuning the
+    /// visualization never disturbs rendering state. The pass OVERWRITES scene
+    /// COLOR (shadow texture untouched). REQUIRES cap bit3; prefer the
+    /// hd_shadow_viz_pcf wrapper (validates the bit + shape first). Returns 0
+    /// on success, 1 on refusal or lazy-resource failure.
+    fn nh3d_shadow_viz_pcf_3d(@ptr probes: [f32], nprobes: u64,
+                              @ptr view_proj: [f32], radius: f32) -> i32 = "nh3d_shadow_viz_pcf_3d"
 }
 
 extern service NiubeePad {

@@ -71,6 +71,44 @@
 #          discipline): module parse + blend-state pipeline + bind group +
 #          loadOp=Load blend destination + f32 depth sample + closed-form byte
 #          agreement, all green.
+#          ROUND 103 EXTENSION (PCF soft shadows): section N runs LAST (R101/
+#          R102 neutrality convention). N1 re-renders the J-section scene and
+#          reads back the EXACT shadow-map depths; an INDEPENDENT closed-form
+#          oracle (sh_uv + pcf_oracle: box average of the binary comparison over
+#          the clamped (2r+1)^2 texel neighborhood, lit iff stored > rz - 0.002)
+#          drives an oracle-selected probe scan along y=-0.75, z=-6. N2 measures
+#          through nh3d_shadow_viz_pcf_3d (one call per probe): (a) MONOTONICITY
+#          - a 5-point r=2 gradient (oracle 1.0/0.8/0.6/0.4/0.2 -> bytes
+#          255/204/153/102/51, every byte matching the oracle within +-1 UNORM
+#          rounding AND strictly decreasing - direction documented: increasing x
+#          = lit -> shadow across the LEFT silhouette boundary; QUANTIZATION
+#          NOTE: the occluder's edge projects to a VERTICAL texel-space line
+#          (the light basis s has no world-Y component), so r=1 gives only 4
+#          distinct levels {9,6,3,0}/9 and the 5-point gradient runs at r=2);
+#          (b) CORE CONSISTENCY - deep-shadow / deep-lit extremes converge to
+#          bytes 0 / 255 EXACTLY at r=1; (c) PENUMBRA TEETH - the penumbra
+#          probe (x=-0.240) reads byte 85 = round(255*3/9) STRICTLY INTERMEDIATE
+#          where the center-tap-only binary comparison gives 0 (the oracle's
+#          center texel is occluded) - the softness is the kernel's doing;
+#          (d) r=0 PARITY - the single center tap degenerates to the binary
+#          result EXACTLY (the CPU precedent's radius-0 property); (e) r=2 sanity
+#          at the penumbra (oracle 0.4 -> byte 102, still intermediate - the
+#          kernel-size parameter demonstrably changes the result). N3 MAIN-
+#          PIPELINE opt-in: knob ON draws through the lazy PCF pipeline variant
+#          - deep-extreme pixels IDENTICAL to the binary frame (convergence),
+#          the penumbra pixel DIFFERS (bin (0,0,255) vs pcf (0,0,170) - binary
+#          says fully lit, PCF says 2/3) with the PCF B channel strictly
+#          intermediate while the binary B channel is 0 or 255; knob OFF redraws
+#          BYTE-IDENTICALLY to the first binary frame (neutrality witness). N4
+#          refusal battery (set_pcf: enabled outside {0,1} / radius <0 / >2 /
+#          NaN / inf; viz_pcf: radius forms / NULL probes / nprobes 0 and 17)
+#          -> rc 1 with BEHAVIORAL no-mutation proofs (a refused radius leaves
+#          the effective state unchanged - the next draw is byte-identical; a
+#          refused viz leaves the scene target byte-identical to the pre-refusal
+#          frame). Both new WGSL sources were pre-verified on real Metal via a
+#          standalone probe BEFORE shipping (abort-trap discipline); the probe
+#          ALSO caught the dedicated-quad-buffer fix (reusing the round-100 viz
+#          buffer would write NULL when the binary viz pass had not run first).
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -137,6 +175,25 @@
 #          and the local refuse-before-FFI gates (negative density / near>=far /
 #          short fog_rgb) all refuse closed. NaN refusal coverage lives in leg 3
 #          (the authoritative numeric validation is C-side).
+#          ROUND 103 EXTENSION (PCF soft shadows through the hd_ wrapper): a PCF
+#          block runs LAST (neutrality by construction). It exercises the local
+#          refuse-before-FFI gates (set_pcf: enabled outside {0,1} / radius <0 /
+#          >2; viz_pcf: short probes / nprobes=0 / radius forms - NaN coverage
+#          lives in leg 3), re-renders the cube scene's shadow map fresh, reads
+#          back the exact depths, and runs a Blood-side oracle scan (pcf_expect,
+#          mirroring the C harness's pcf_oracle) that finds the first
+#          strictly-intermediate penumbra probe along (x, -0.5, -3.5) - measured
+#          x=0.23, f=1/3 (the near cube's shadow boundary on the far cube's
+#          front face is at x=0.25 by the rational displacement design). Then
+#          hd_shadow_viz_pcf measures deep-shadow / deep-lit / penumbra probes:
+#          EXACT convergence bytes 0 / 255, penumbra byte 85 = round(255*1/3)
+#          matching the oracle (+-1) and strictly intermediate, and the
+#          two-point monotonicity mirror lit(255) > pen(85) > shadowed(0). The
+#          main-pipeline opt-in via hd_shadow_set_pcf: the deep-extreme pixels
+#          (R100 Phase-C positions (53,16)/(20,55)) stay IDENTICAL between the
+#          binary and PCF frames, the frame DIFFERS somewhere (framediff=105
+#          bytes - the cube scene's shadow edges soften), and the knob-off
+#          redraw is BYTE-IDENTICAL to the binary baseline (neutrality witness).
 #
 # WHY NATIVE-ONLY (documented gaps, do NOT fake these legs):
 #   - Windows: the win host lacks the offscreen readback family
@@ -264,6 +321,32 @@
 # 0.25)=64, tolerance 1), bg d=100.001526 f=1 pure fog exact; M3 gradient
 # f=0.125000/0.500000/0.875002 shift=48/191/335; leg-4 near d=1.5000006 f=0
 # shift=0, far d=3.500004 f=0.750002 shift=297.
+# Teeth record (round 103, PCF soft shadows): two independent mutations, each
+# confirmed firing before reverting - (A) leg-3 N penumbra expectation inverted
+# to expect PURE BINARY (penbyte > 0 && penbyte < 255 -> penbyte == 0 ||
+# penbyte == 255, i.e. EXPECT the binary result where the kernel provably
+# softens): FAIL exit 1 at leg 3 ("MUTANT-A penumbra byte expected PURE
+# BINARY") on the measured byte 85 (strictly intermediate) - fires on CORRECT
+# data, proving the penumbra-intermediate assert is load-bearing; (B) leg-3 N
+# monotonicity direction inverted (strictly decreasing nmb[i] > nmb[i+1] ->
+# non-decreasing <=): FAIL exit 1 at leg 3 ("N measured r=2 factors strictly
+# decreasing along gradient") on the measured strictly-decreasing sequence
+# 255/204/153/102/51 - fires on CORRECT data, proving the gradient-monotonicity
+# comparison direction is load-bearing. Neutrality evidence: every pre-existing
+# leg value stays BYTE-IDENTICAL to the pre-change baseline (leg-3 red=784
+# blue=1332, readback 0.901901901/0.968635321, witness 0.000058889/0.015015,
+# shadow occ=0.558962941, cleared=238047, viz 0/255/255, phase-C (0,0,0)/
+# (0,0,255)/selfR=255, K/L texels+values unchanged, M fog values unchanged;
+# leg-4 near=221 far=241, readback 0.8685352/0.944802, witness 0.001868546,
+# shadow occ=0.5443425, viz 0/255/255, counters red=1296 blue=2541) - the new
+# PCF legs run LAST so neutrality holds by construction. PCF-leg measured
+# values (first green run): leg-3 N gradient r=2 oracle 1.0/0.8/0.6/0.4/0.2 ->
+# bytes 255/204/153/102/51 (exact oracle match); deepsh/deeplit bytes 0/255
+# exact; pen r=1 x=-0.240 center-binary=0 pcf=3/9 byte 85; r=0 parity byte 0 ==
+# binary; r=2 pen oracle 0.4 byte 102; mainpix deepsh bin==pcf==(0,0,0),
+# deeplit bin==pcf==(0,0,255), pen bin=(0,0,255) vs pcf=(0,0,170); leg-4 pcf
+# pen x=0.23 f=1/3, viz sh/lit/pen = 0/255/85, framediff=105, knob-off restore
+# byte-identical.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -389,6 +472,8 @@ extern int nh3d_shadow_set_light_3d(const float *dir);
 extern int nh3d_shadow_set_volume_3d(float half_extent, float z_near, float z_far);
 extern int nh3d_postfx_depth_fog_3d(float density, float fog_z_near, float fog_z_far,
                                     float proj_z_near, float proj_z_far, const float *fog_rgb);
+extern int nh3d_shadow_set_pcf_3d(int enabled, float radius);
+extern int nh3d_shadow_viz_pcf_3d(const float *probes, uint64_t nprobes, const float *view_proj, float radius);
 
 #define W 64
 #define H 64
@@ -567,6 +652,76 @@ static float fog_clamp01(float v) {
 
 static int fog_expect_byte(float f, float fog_c, int scene_byte) {
     return (int)lrintf(fog_c * 255.0f * f + (float)scene_byte * (1.0f - f));
+}
+
+// ---- Round-103 PCF oracles (section N) ---------------------------------------
+// INDEPENDENT closed-form implementation of the documented PCF model
+// (render3d_common.h): box average of the binary textureSampleCompare results
+// over the clamped (2r+1)^2 texel neighborhood centered on the probe's texel.
+// sh_uv keeps the FRACTIONAL light-space uv (the texel index alone is not
+// enough - the tap offsets are uv-relative); pcf_oracle mirrors the shader's
+// comparison exactly (lit iff stored > rz - 0.002 under Less: ref < stored).
+// QUANTIZATION NOTE (measured during pre-verification): the occluder's edge
+// projects to a VERTICAL line in texel space (the light basis s has no world-Y
+// component), so the factor steps by the kernel width per u-texel: r=1 gives
+// 4 distinct levels {9,6,3,0}/9, r=2 gives 6 {25,20,15,10,5,0}/25. The
+// monotonicity gradient therefore runs at r=2 (5 strictly decreasing points),
+// the penumbra/extremes/r=0-parity witnesses at r=1 (the default kernel).
+static void sh_uv(float px, float py, float pz, float *u, float *v, float *rz) {
+    float ex = SH_LX * 24.0f, ey = SH_LY * 24.0f, ez = SH_LZ * 24.0f;
+    float fx = -SH_LX, fy = -SH_LY, fz = -SH_LZ;   // f = normalize(origin - eye) = -L
+    // s = normalize(cross(f, up)), up = (0,1,0): cross = (-fz, 0, fx).
+    float sx = -fz, sz = fx;
+    float sn = sqrtf(sx * sx + sz * sz);
+    sx /= sn; sz /= sn;
+    // u = cross(s, f) (unit by construction).
+    float ux = -sz * fy;
+    float uy = sz * fx - sx * fz;
+    float uz = sx * fy;
+    float dx = px - ex, dy = py - ey, dz = pz - ez;
+    float vx = dx * sx + dz * sz;
+    float vy = dx * ux + dy * uy + dz * uz;
+    *u = (vx / 8.0f) * 0.5f + 0.5f;
+    *v = 0.5f - (vy / 8.0f) * 0.5f;
+    *rz = sh_expected_depth(px, py, pz);
+}
+
+static float pcf_oracle(const float *sdr, float u, float v, float rz, int r) {
+    int tx = (int)floorf(u * 512.0f);
+    int ty = (int)floorf(v * 512.0f);
+    if (tx < 0) tx = 0; if (tx > 511) tx = 511;
+    if (ty < 0) ty = 0; if (ty > 511) ty = 511;
+    float cref = rz - 0.002f;
+    int lit = 0, tot = 0;
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            int sx = tx + dx; if (sx < 0) sx = 0; if (sx > 511) sx = 511;
+            int sy = ty + dy; if (sy < 0) sy = 0; if (sy > 511) sy = 511;
+            if (sdr[sy * 512 + sx] > cref) lit++;
+            tot++;
+        }
+    }
+    return (float)lit / (float)tot;
+}
+
+// Screen pixel for a world point under the main vp (the SAME math the C core's
+// viz entries use for quad placement). Returns 0 on skip (outside viewport).
+static int screen_pixel(const float *vp, float px, float py, float pz, int *ox, int *oy) {
+    float sc[4];
+    sc[0] = vp[0] * px + vp[4] * py + vp[8] * pz + vp[12];
+    sc[1] = vp[1] * px + vp[5] * py + vp[9] * pz + vp[13];
+    sc[2] = vp[2] * px + vp[6] * py + vp[10] * pz + vp[14];
+    sc[3] = vp[3] * px + vp[7] * py + vp[11] * pz + vp[15];
+    if (sc[3] <= 0.0f) return 0;
+    float nx = sc[0] / sc[3];
+    float ny = sc[1] / sc[3];
+    if (nx < -1.0f || nx > 1.0f || ny < -1.0f || ny > 1.0f) return 0;
+    float pxf = (nx * 0.5f + 0.5f) * (float)W;
+    float pyf = (0.5f - ny * 0.5f) * (float)H;
+    if (pxf < 0.0f || pxf >= (float)W || pyf < 0.0f || pyf >= (float)H) return 0;
+    *ox = (int)pxf;
+    *oy = (int)pyf;
+    return 1;
 }
 
 int main(void) {
@@ -1202,6 +1357,313 @@ int main(void) {
            (double)qsh[0], (double)qsh[1], (double)qsh[2]);
     CHECK(qbad == 0, "M gradient probes match closed-form blend (alpha preserved)");
     CHECK(qsh[0] <= qsh[1] && qsh[1] <= qsh[2], "M fog shift non-decreasing along depth gradient");
+    // N. Round 103: PCF SOFT SHADOWS - percentage-closer filtering. Runs LAST
+    // (R101/R102 neutrality convention): every assert above stays byte-identical.
+    // The PCF model (render3d_common.h): factor = box average of the binary
+    // textureSampleCompare results over the clamped (2r+1)^2 texel neighborhood
+    // (CPU-lane shadow_sample_pcf alignment; radius 0 degenerates to binary).
+    // Five parts:
+    //   N1 re-render the J-section scene (occluder quad (1,0,-3) hs 0.5,
+    //      receiver quad (0,0,-6) hs 2.5 - the default light casts the shadow
+    //      centered at (0.25,-0.75), spanning x [-0.25,0.75] / y [-1.25,-0.25]
+    //      by the exact rational displacement design) and read back the EXACT
+    //      shadow-map depths (the oracle input).
+    //   N2 PENUMBRA + MONOTONICITY + EXTREMES through nh3d_shadow_viz_pcf_3d
+    //      (one call per probe - no quad overlap): an oracle-driven scan along
+    //      y=-0.75, z=-6 selects (a) a 5-point strictly-decreasing r=2 gradient
+    //      (bytes must match the closed-form oracle AND decrease strictly -
+    //      documented direction: increasing x = lit -> shadow across the LEFT
+    //      silhouette boundary), (b) a deep-shadow / deep-lit extreme pair at
+    //      r=1 (bytes 0 / 255 EXACTLY - PCF converges at the extremes), (c) a
+    //      penumbra probe whose r=1 factor is STRICTLY INTERMEDIATE where the
+    //      center-tap-only binary comparison gives 0 or 1 (THE SOFT TEETH),
+    //      (d) the r=0 parity witness (single center tap = the binary result
+    //      EXACTLY - the CPU precedent's radius-0 property), (e) an r=2 sanity
+    //      at the penumbra (kernel size demonstrably changes the result).
+    //   N3 MAIN-PIPELINE opt-in: knob ON draws the same scene through the lazy
+    //      PCF pipeline variant - deep-extreme pixels IDENTICAL to the binary
+    //      frame (convergence), the penumbra pixel DIFFERS with the PCF B
+    //      channel strictly intermediate while the binary B channel is 0 or
+    //      255; knob OFF redraws BYTE-IDENTICALLY to the first binary frame
+    //      (neutrality witness).
+    //   N4 refusal battery (set_pcf: enabled outside {0,1} / radius <0 / >2 /
+    //      NaN / inf; viz_pcf: radius forms / NULL probes / nprobes 0 and 17)
+    //      -> rc 1, with BEHAVIORAL no-mutation proofs (a refused radius leaves
+    //      the effective state unchanged: the next draw is byte-identical; a
+    //      refused viz leaves the scene target byte-identical).
+    //   N5 restore the default state (knob OFF) - hygiene for future legs.
+    // The new WGSL (main PCF fragment variant + viz PCF fragment) was
+    // PRE-VERIFIED on real Metal via a standalone probe BEFORE shipping (the
+    // house abort trap): module parse, the bounded nested tap loops,
+    // textureSampleCompare inside the guarded loop body, both pipeline shapes,
+    // and the penumbra semantics all validate on real Metal. The probe ALSO
+    // caught the dedicated-quad-buffer fix (reusing the round-100 viz buffer
+    // would write NULL when the binary viz pass had not run first).
+    // N1 -------------------------------------------------------------------------
+    CHECK(nh3d_shadow_render_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, 1) == 0, "N shadow render rc");
+    static float ndr[512 * 512];
+    int nnr = nh3d_shadow_readback_3d(ndr, (uint64_t)(512 * 512));
+    CHECK(nnr == 512 * 512, "N shadow readback count");
+    // N2 oracle-driven probe selection (scan logic documented at the oracles).
+    float ngx[5]; float ngf[5];
+    int ngfound = 0;
+    float nlastf = 2.0f;
+    float npenx = 0.0f, npenf = -1.0f;
+    float ndepsx = 0.0f, ndepsx_ok = 0.0f;
+    float ndeipx = 0.0f, ndeipx_ok = 0.0f;
+    for (float x = -0.60f; x <= 0.45f; x += 0.005f) {
+        float u, v, rz;
+        sh_uv(x, -0.75f, -6.0f, &u, &v, &rz);
+        float fu = u * 512.0f, fv = v * 512.0f;
+        float du = fabsf(fu - rintf(fu)), dv = fabsf(fv - rintf(fv));
+        if (du < 0.01f || dv < 0.01f) continue;   // texel-boundary margin
+        float f1 = pcf_oracle(ndr, u, v, rz, 1);
+        float f2 = pcf_oracle(ndr, u, v, rz, 2);
+        if (f2 < nlastf - 1e-6f && ngfound < 5) {
+            ngx[ngfound] = x; ngf[ngfound] = f2; ngfound++;
+            nlastf = f2;
+        }
+        if (f1 > 0.0f && f1 < 1.0f) {
+            float dist = fabsf(f1 - 0.5f);
+            if (npenf < 0.0f || dist < fabsf(npenf - 0.5f)) { npenx = x; npenf = f1; }
+        }
+        if (f1 == 0.0f && ndepsx_ok == 0.0f && x >= 0.0f) { ndepsx = x; ndepsx_ok = 1.0f; }
+        if (f1 == 1.0f && ndeipx_ok == 0.0f && x <= -0.5f) { ndeipx = x; ndeipx_ok = 1.0f; }
+    }
+    CHECK(ngfound == 5, "N gradient scan found 5 strictly-decreasing r=2 candidates");
+    CHECK(ndepsx_ok == 1.0f, "N deep-shadow candidate found");
+    CHECK(ndeipx_ok == 1.0f, "N deep-lit candidate found");
+    printf("[hdcheck] N grad(r=2) x/f: ");
+    for (int i = 0; i < ngfound; i++) printf("(%.3f,%.4f) ", (double)ngx[i], (double)ngf[i]);
+    printf("\n[hdcheck] N pen(r=1)=(%.3f,%.4f) deepsh=%.3f deeplit=%.3f\n",
+           (double)npenx, (double)npenf, (double)ndepsx, (double)ndeipx);
+    // (a) MONOTONICITY gradient at r=2: measured bytes match the closed-form
+    // oracle (+-1 UNORM rounding) AND decrease strictly along the gradient.
+    float nmb[5];
+    for (int i = 0; i < ngfound; i++) {
+        float pr[3] = { ngx[i], -0.75f, -6.0f };
+        CHECK(nh3d_shadow_viz_pcf_3d(pr, 1, vp, 2.0f) == 0, "N viz_pcf r=2 rc");
+        CHECK(nh_composite() == 0, "N viz_pcf r=2 composite rc");
+        CHECK(nh_copy_pixels(px, (size_t)n) == 0, "N viz_pcf r=2 copy rc");
+        int ox, oy;
+        CHECK(screen_pixel(vp, pr[0], pr[1], pr[2], &ox, &oy) == 1, "N grad probe on screen");
+        uint8_t rr = PXC(ox, oy, 2), gg = PXC(ox, oy, 1), bb = PXC(ox, oy, 0);
+        CHECK(rr == gg && gg == bb, "N grayscale channels equal");
+        nmb[i] = (float)rr;
+        float ef = ngf[i] * 255.0f;
+        float dd = fabsf((float)rr - ef);
+        printf("[hdcheck] N grad r=2 x=%.3f oracle_f=%.4f byte=%.0f (want %.1f)\n",
+               (double)ngx[i], (double)ngf[i], (double)rr, (double)ef);
+        CHECK(dd <= 1.0f, "N grad byte matches oracle (+-1 UNORM rounding)");
+    }
+    // Monotonicity teeth: distinct k/25 oracle values are >= 51 bytes apart, so
+    // the measured sequence must be STRICTLY decreasing (direction documented:
+    // increasing x = lit -> shadow). Mutating this to non-decreasing fires.
+    int nmono = 1;
+    for (int i = 0; i + 1 < ngfound; i++) { if (!(nmb[i] > nmb[i + 1])) nmono = 0; }
+    CHECK(nmono == 1, "N measured r=2 factors strictly decreasing along gradient");
+    // (b) EXTREMES at r=1: deep-shadow byte 0 EXACT, deep-lit byte 255 EXACT.
+    {
+        float pr[3] = { ndepsx, -0.75f, -6.0f };
+        CHECK(nh3d_shadow_viz_pcf_3d(pr, 1, vp, 1.0f) == 0, "N viz_pcf deepsh rc");
+        CHECK(nh_composite() == 0, "N viz_pcf deepsh composite rc");
+        CHECK(nh_copy_pixels(px, (size_t)n) == 0, "N viz_pcf deepsh copy rc");
+        int ox, oy;
+        CHECK(screen_pixel(vp, pr[0], pr[1], pr[2], &ox, &oy) == 1, "N deepsh on screen");
+        printf("[hdcheck] N deepsh r=1 byte=%u (want 0)\n", (unsigned)PXC(ox, oy, 2));
+        CHECK(PXC(ox, oy, 2) == 0 && PXC(ox, oy, 1) == 0 && PXC(ox, oy, 0) == 0,
+              "N deep-shadow factor converges to 0 exactly");
+    }
+    {
+        float pr[3] = { ndeipx, -0.75f, -6.0f };
+        CHECK(nh3d_shadow_viz_pcf_3d(pr, 1, vp, 1.0f) == 0, "N viz_pcf deeplit rc");
+        CHECK(nh_composite() == 0, "N viz_pcf deeplit composite rc");
+        CHECK(nh_copy_pixels(px, (size_t)n) == 0, "N viz_pcf deeplit copy rc");
+        int ox, oy;
+        CHECK(screen_pixel(vp, pr[0], pr[1], pr[2], &ox, &oy) == 1, "N deeplit on screen");
+        printf("[hdcheck] N deeplit r=1 byte=%u (want 255)\n", (unsigned)PXC(ox, oy, 2));
+        CHECK(PXC(ox, oy, 2) == 255 && PXC(ox, oy, 1) == 255 && PXC(ox, oy, 0) == 255,
+              "N deep-lit factor converges to 255 exactly");
+    }
+    // (c) PENUMBRA teeth at r=1: strictly intermediate byte matching the
+    // oracle, AND the center-tap-only binary expectation differs from the PCF
+    // factor (binary would say fully lit or fully shadowed HERE - the softness
+    // is the kernel's doing, not the comparison's). Mutating the intermediate
+    // expectation to pure-binary (0 or 255) fires.
+    {
+        float pr[3] = { npenx, -0.75f, -6.0f };
+        CHECK(nh3d_shadow_viz_pcf_3d(pr, 1, vp, 1.0f) == 0, "N viz_pcf pen rc");
+        CHECK(nh_composite() == 0, "N viz_pcf pen composite rc");
+        CHECK(nh_copy_pixels(px, (size_t)n) == 0, "N viz_pcf pen copy rc");
+        int ox, oy;
+        CHECK(screen_pixel(vp, pr[0], pr[1], pr[2], &ox, &oy) == 1, "N pen on screen");
+        float penbyte = (float)PXC(ox, oy, 2);
+        float u, v, rz;
+        sh_uv(npenx, -0.75f, -6.0f, &u, &v, &rz);
+        int tx = (int)floorf(u * 512.0f);
+        int ty = (int)floorf(v * 512.0f);
+        float cref = rz - 0.002f;
+        float binf = (ndr[ty * 512 + tx] > cref) ? 1.0f : 0.0f;
+        float pcf_f = pcf_oracle(ndr, u, v, rz, 1);
+        printf("[hdcheck] N pen r=1 x=%.3f center-binary=%.1f pcf=%.4f byte=%.0f (want %.1f)\n",
+               (double)npenx, (double)binf, (double)pcf_f, (double)penbyte, (double)(pcf_f * 255.0f));
+        CHECK(binf == 0.0f || binf == 1.0f, "N center binary is 0 or 1");
+        CHECK(binf != pcf_f, "N PCF factor differs from binary at the penumbra (THE SOFT TEETH)");
+        CHECK(pcf_f > 0.0f && pcf_f < 1.0f, "N penumbra factor strictly intermediate");
+        CHECK(fabsf(penbyte - pcf_f * 255.0f) <= 1.0f, "N penumbra byte matches oracle (+-1)");
+        CHECK(penbyte > 0.0f && penbyte < 255.0f, "N penumbra byte strictly intermediate");
+    }
+    // (d) r=0 PARITY: the single center tap degenerates to EXACTLY the binary
+    // comparison (the CPU precedent's radius-0 parity property).
+    {
+        float pr[3] = { npenx, -0.75f, -6.0f };
+        CHECK(nh3d_shadow_viz_pcf_3d(pr, 1, vp, 0.0f) == 0, "N viz_pcf r=0 rc");
+        CHECK(nh_composite() == 0, "N viz_pcf r=0 composite rc");
+        CHECK(nh_copy_pixels(px, (size_t)n) == 0, "N viz_pcf r=0 copy rc");
+        int ox, oy;
+        screen_pixel(vp, pr[0], pr[1], pr[2], &ox, &oy);
+        float u, v, rz;
+        sh_uv(npenx, -0.75f, -6.0f, &u, &v, &rz);
+        int tx = (int)floorf(u * 512.0f);
+        int ty = (int)floorf(v * 512.0f);
+        float cref = rz - 0.002f;
+        float binf = (ndr[ty * 512 + tx] > cref) ? 1.0f : 0.0f;
+        printf("[hdcheck] N pen r=0 byte=%u (binary want %.0f)\n",
+               (unsigned)PXC(ox, oy, 2), (double)(binf * 255.0f));
+        CHECK((float)PXC(ox, oy, 2) == binf * 255.0f, "N r=0 degenerates to the binary result exactly");
+    }
+    // (e) r=2 sanity at the penumbra: still intermediate, oracle match (the
+    // kernel-size parameter demonstrably changes the result).
+    {
+        float pr[3] = { npenx, -0.75f, -6.0f };
+        CHECK(nh3d_shadow_viz_pcf_3d(pr, 1, vp, 2.0f) == 0, "N viz_pcf r=2 pen rc");
+        CHECK(nh_composite() == 0, "N viz_pcf r=2 pen composite rc");
+        CHECK(nh_copy_pixels(px, (size_t)n) == 0, "N viz_pcf r=2 pen copy rc");
+        int ox, oy;
+        screen_pixel(vp, pr[0], pr[1], pr[2], &ox, &oy);
+        float u, v, rz;
+        sh_uv(npenx, -0.75f, -6.0f, &u, &v, &rz);
+        float f2 = pcf_oracle(ndr, u, v, rz, 2);
+        float ef = f2 * 255.0f;
+        float dd = fabsf((float)PXC(ox, oy, 2) - ef);
+        printf("[hdcheck] N pen r=2 oracle_f=%.4f byte=%u (want %.1f)\n",
+               (double)f2, (unsigned)PXC(ox, oy, 2), (double)ef);
+        CHECK(dd <= 1.0f, "N r=2 pen byte matches oracle (+-1)");
+        CHECK(PXC(ox, oy, 2) > 0 && PXC(ox, oy, 2) < 255, "N r=2 penumbra still intermediate");
+    }
+    // N3 MAIN-PIPELINE opt-in -----------------------------------------------------------------
+    // Binary frame first (knob OFF - the default path), then the PCF frame
+    // (knob ON, radius 1 = the default kernel), then the knob-OFF restore.
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "N set_pcf off rc");
+    CHECK(nh3d_draw_mesh_list_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, vp, light, 1.0f, 1) == 0, "N bin draw rc");
+    CHECK(nh_composite() == 0, "N bin composite rc");
+    static uint8_t nfb[W * H * 4];
+    CHECK(nh_copy_pixels(nfb, (size_t)n) == 0, "N bin copy rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 1.0f) == 0, "N set_pcf on rc");
+    CHECK(nh3d_draw_mesh_list_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, vp, light, 1.0f, 1) == 0, "N pcf draw rc");
+    CHECK(nh_composite() == 0, "N pcf composite rc");
+    static uint8_t nfp[W * H * 4];
+    CHECK(nh_copy_pixels(nfp, (size_t)n) == 0, "N pcf copy rc");
+    // Dedicated pixels: the deep-extreme screen positions (identical between
+    // frames - convergence) and the penumbra screen position (differs - the
+    // main-pipeline soft teeth). The viz quads above left the scene target
+    // overwritten, but each draw below re-renders the full scene (clear_first=1).
+    int ndx_, ndy_, nix_, niy_, npx_, npy_;
+    CHECK(screen_pixel(vp, ndepsx, -0.75f, -6.0f, &ndx_, &ndy_) == 1, "N deepsh on screen (main)");
+    CHECK(screen_pixel(vp, ndeipx, -0.75f, -6.0f, &nix_, &niy_) == 1, "N deeplit on screen (main)");
+    CHECK(screen_pixel(vp, npenx, -0.75f, -6.0f, &npx_, &npy_) == 1, "N pen on screen (main)");
+    #define NPX(buf, x, y, c) ((buf)[(((size_t)(y) * W + (size_t)(x)) * 4) + (size_t)(c)])
+    printf("[hdcheck] N mainpix deepsh bin=(%u,%u,%u) pcf=(%u,%u,%u)\n",
+           (unsigned)NPX(nfb,ndx_,ndy_,2),(unsigned)NPX(nfb,ndx_,ndy_,1),(unsigned)NPX(nfb,ndx_,ndy_,0),
+           (unsigned)NPX(nfp,ndx_,ndy_,2),(unsigned)NPX(nfp,ndx_,ndy_,1),(unsigned)NPX(nfp,ndx_,ndy_,0));
+    printf("[hdcheck] N mainpix deeplit bin=(%u,%u,%u) pcf=(%u,%u,%u)\n",
+           (unsigned)NPX(nfb,nix_,niy_,2),(unsigned)NPX(nfb,nix_,niy_,1),(unsigned)NPX(nfb,nix_,niy_,0),
+           (unsigned)NPX(nfp,nix_,niy_,2),(unsigned)NPX(nfp,nix_,niy_,1),(unsigned)NPX(nfp,nix_,niy_,0));
+    printf("[hdcheck] N mainpix pen bin=(%u,%u,%u) pcf=(%u,%u,%u)\n",
+           (unsigned)NPX(nfb,npx_,npy_,2),(unsigned)NPX(nfb,npx_,npy_,1),(unsigned)NPX(nfb,npx_,npy_,0),
+           (unsigned)NPX(nfp,npx_,npy_,2),(unsigned)NPX(nfp,npx_,npy_,1),(unsigned)NPX(nfp,npx_,npy_,0));
+    // Deep extremes IDENTICAL between frames (factor 0 / 1 both ways) and the
+    // binary values are the exact expected bytes (black / blue tile).
+    int ndsame = 1, ndisame = 1;
+    for (int c = 0; c < 4; c++) {
+        if (NPX(nfb,ndx_,ndy_,c) != NPX(nfp,ndx_,ndy_,c)) ndsame = 0;
+        if (NPX(nfb,nix_,niy_,c) != NPX(nfp,nix_,niy_,c)) ndisame = 0;
+    }
+    CHECK(ndsame == 1, "N deep-shadow pixel identical bin vs pcf (convergence)");
+    CHECK(ndisame == 1, "N deep-lit pixel identical bin vs pcf (convergence)");
+    CHECK(NPX(nfb,ndx_,ndy_,0) == 0 && NPX(nfb,ndx_,ndy_,1) == 0 && NPX(nfb,ndx_,ndy_,2) == 0,
+          "N deepsh black (binary)");
+    CHECK(NPX(nfb,nix_,niy_,0) == 255, "N deeplit blue tile (binary)");
+    // Penumbra pixel DIFFERS and the PCF B channel is strictly intermediate
+    // while the binary B channel is 0 or 255 (THE MAIN-PIPELINE SOFT TEETH).
+    CHECK(NPX(nfb,npx_,npy_,0) != NPX(nfp,npx_,npy_,0), "N penumbra pixel differs bin vs pcf");
+    CHECK(NPX(nfp,npx_,npy_,0) > 0 && NPX(nfp,npx_,npy_,0) < 255, "N pcf penumbra B strictly intermediate");
+    CHECK(NPX(nfb,npx_,npy_,0) == 0 || NPX(nfb,npx_,npy_,0) == 255, "N binary penumbra B is 0 or 255");
+    // Knob-off restores the binary frame BYTE-IDENTICALLY (neutrality witness:
+    // the default path is untouched by the whole PCF lane).
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "N set_pcf off2 rc");
+    CHECK(nh3d_draw_mesh_list_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, vp, light, 1.0f, 1) == 0, "N bin2 draw rc");
+    CHECK(nh_composite() == 0, "N bin2 composite rc");
+    static uint8_t nfb2[W * H * 4];
+    CHECK(nh_copy_pixels(nfb2, (size_t)n) == 0, "N bin2 copy rc");
+    int nfdiff = 0;
+    for (size_t k = 0; k < (size_t)W * H * 4; k++) { if (nfb[k] != nfb2[k]) nfdiff++; }
+    CHECK(nfdiff == 0, "N knob-off redraw byte-identical to first binary frame");
+    // N4 refusals ---------------------------------------------------------------------------
+    CHECK(nh3d_shadow_set_pcf_3d(2, 1.0f) == 1, "N set_pcf enabled=2 refused");
+    CHECK(nh3d_shadow_set_pcf_3d(-1, 1.0f) == 1, "N set_pcf enabled=-1 refused");
+    CHECK(nh3d_shadow_set_pcf_3d(1, -0.5f) == 1, "N set_pcf radius<0 refused");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 2.5f) == 1, "N set_pcf radius>2 refused");
+    CHECK(nh3d_shadow_set_pcf_3d(1, NAN) == 1, "N set_pcf NaN radius refused");
+    CHECK(nh3d_shadow_set_pcf_3d(1, INFINITY) == 1, "N set_pcf inf radius refused");
+    float npr1[3] = { 0.0f, 0.0f, -6.0f };
+    CHECK(nh3d_shadow_viz_pcf_3d(npr1, 1, vp, -0.5f) == 1, "N viz_pcf radius<0 refused");
+    CHECK(nh3d_shadow_viz_pcf_3d(npr1, 1, vp, 2.5f) == 1, "N viz_pcf radius>2 refused");
+    CHECK(nh3d_shadow_viz_pcf_3d(npr1, 1, vp, NAN) == 1, "N viz_pcf NaN radius refused");
+    CHECK(nh3d_shadow_viz_pcf_3d(NULL, 1, vp, 1.0f) == 1, "N viz_pcf NULL probes refused");
+    CHECK(nh3d_shadow_viz_pcf_3d(npr1, 0, vp, 1.0f) == 1, "N viz_pcf nprobes=0 refused");
+    CHECK(nh3d_shadow_viz_pcf_3d(npr1, 17, vp, 1.0f) == 1, "N viz_pcf nprobes=17 refused");
+    // BEHAVIORAL setter no-mutation: a refused radius leaves the EFFECTIVE
+    // state unchanged (the next PCF draw is byte-identical to the prior one -
+    // had the refusal mutated the radius/enabled state, the frame would differ).
+    CHECK(nh3d_shadow_set_pcf_3d(1, 1.0f) == 0, "N set_pcf on r=1 rc (no-mut setup)");
+    CHECK(nh3d_draw_mesh_list_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, vp, light, 1.0f, 1) == 0, "N nomut draw A rc");
+    CHECK(nh_composite() == 0, "N nomut composite A rc");
+    static uint8_t nfa[W * H * 4];
+    CHECK(nh_copy_pixels(nfa, (size_t)n) == 0, "N nomut copy A rc");
+    CHECK(nh3d_shadow_set_pcf_3d(1, 3.0f) == 1, "N set_pcf r=3 refused (no mutation)");
+    CHECK(nh3d_draw_mesh_list_3d(jverts, 16, jidx, 12, jvoff, jvn, jioff, jin, 2, vp, light, 1.0f, 1) == 0, "N nomut draw B rc");
+    CHECK(nh_composite() == 0, "N nomut composite B rc");
+    static uint8_t nfb3[W * H * 4];
+    CHECK(nh_copy_pixels(nfb3, (size_t)n) == 0, "N nomut copy B rc");
+    int nmdiff = 0;
+    for (size_t k = 0; k < (size_t)W * H * 4; k++) { if (nfa[k] != nfb3[k]) nmdiff++; }
+    CHECK(nmdiff == 0, "N refused radius left effective PCF state unchanged");
+    // Viz refusal no-mutation: refused viz calls leave the scene target
+    // byte-identical (no GPU work - not even the pass's clear runs). The
+    // baseline is nfb3 - the frame ACTUALLY in the scene target at this point
+    // (the no-mutation block above left the PCF draw there; comparing against
+    // the older nfb2 would be stale). Comparing against a known-good frame
+    // closes the "both refusals identically wrong" hole - an ACCEPTED viz
+    // would overwrite the scene with its quad frame and differ from nfb3 even
+    // if two accepted frames matched each other.
+    CHECK(nh3d_shadow_viz_pcf_3d(npr1, 1, vp, 3.0f) == 1, "N viz_pcf r=3 refused");
+    CHECK(nh_composite() == 0, "N vizrefusal composite rc");
+    static uint8_t nva[W * H * 4];
+    CHECK(nh_copy_pixels(nva, (size_t)n) == 0, "N vizrefusal copy rc");
+    CHECK(nh3d_shadow_viz_pcf_3d(npr1, 1, vp, NAN) == 1, "N viz_pcf NaN refused (no mutation)");
+    CHECK(nh_composite() == 0, "N vizrefusal composite 2 rc");
+    static uint8_t nvb[W * H * 4];
+    CHECK(nh_copy_pixels(nvb, (size_t)n) == 0, "N vizrefusal copy 2 rc");
+    int nvdiff = 0, nvbase = 0;
+    for (size_t k = 0; k < (size_t)W * H * 4; k++) {
+        if (nva[k] != nvb[k]) nvdiff++;
+        if (nva[k] != nfb3[k]) nvbase++;
+    }
+    CHECK(nvdiff == 0, "N refused viz left scene target byte-identical");
+    CHECK(nvbase == 0, "N refused viz scene still equals the pre-refusal frame");
+    // N5 restore the default state (knob OFF) - hygiene for any future legs.
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "N restore default rc");
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
@@ -2082,6 +2544,291 @@ fn run() -> u8 needs { niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niub
         dbg("hdcheck: fog short array not refused")
         return 1u8
     }
+    // ---- ROUND-103: PCF soft shadows through the hd_ wrappers ----
+    // Runs AFTER every pre-existing assert above (neutrality by construction).
+    // The wrappers refuse closed without cap bit3 (PCF samples the shadow
+    // texture through the SAME Less comparison sampler - NO new cap bit,
+    // round-101/102 precedent). Flow:
+    //   (1) local refuse-before-FFI gates (the authoritative numeric validation
+    //       is C-side - exercised in the C harness leg incl. NaN forms);
+    //   (2) re-render the cube scene's shadow map fresh (the configurability
+    //       block left it all-lit after the default-volume restore) and read
+    //       back the EXACT depths (R100 lane);
+    //   (3) a Blood-side oracle scan (pcf_expect below) finds the first
+    //       strictly-intermediate penumbra probe along (x, -0.5, -3.5) - the
+    //       near cube's shadow boundary on the far cube's front face is at
+    //       x=0.25 by the rational displacement design;
+    //   (4) hd_shadow_viz_pcf measures deep-shadow / deep-lit / penumbra
+    //       probes: EXACT convergence bytes (0 / 255), a strictly-intermediate
+    //       penumbra byte matching the oracle (+-1 UNORM rounding), and the
+    //       two-point monotonicity mirror (lit > pen > shadowed - direction
+    //       documented; the multi-point gradient lives in the C harness leg);
+    //   (5) main-pipeline opt-in via hd_shadow_set_pcf: the deep-extreme
+    //       pixels stay IDENTICAL between the binary and PCF frames
+    //       (convergence), the frame DIFFERS somewhere (soft edges exist in
+    //       the cube scene), and the knob-off redraw is BYTE-IDENTICAL to the
+    //       binary baseline (neutrality witness).
+    // (1) Local refuse-before-FFI gates.
+    if niubee.host.hd_shadow_set_pcf(2, 1.0f32) {
+        dbg("hdcheck: pcf enabled=2 not refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_set_pcf(-1, 1.0f32) {
+        dbg("hdcheck: pcf enabled=-1 not refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_set_pcf(1, -0.5f32) {
+        dbg("hdcheck: pcf negative radius not refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_set_pcf(1, 2.5f32) {
+        dbg("hdcheck: pcf radius>2 not refused")
+        return 1u8
+    }
+    let pfs = Vec.new<f32>()
+    pfs.push(0.0f32)
+    if niubee.host.hd_shadow_viz_pcf(pfs.view_of(), 1u64, vpv.view_of(), 1.0f32) {
+        dbg("hdcheck: pcf viz short probes not refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_viz_pcf(vv.view_of(), 0u64, vpv.view_of(), 1.0f32) {
+        dbg("hdcheck: pcf viz nprobes=0 not refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_viz_pcf(vv.view_of(), 1u64, vpv.view_of(), -0.5f32) {
+        dbg("hdcheck: pcf viz negative radius not refused")
+        return 1u8
+    }
+    if niubee.host.hd_shadow_viz_pcf(vv.view_of(), 1u64, vpv.view_of(), 2.5f32) {
+        dbg("hdcheck: pcf viz radius>2 not refused")
+        return 1u8
+    }
+    // (2) Fresh shadow render + exact readback.
+    if !niubee.host.hd_shadow_available() {
+        dbg("hdcheck: pcf shadow bit missing")
+        return 1u8
+    }
+    if !niubee.host.hd_shadow_render(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, 1) {
+        dbg("hdcheck: pcf shadow render refused")
+        return 1u8
+    }
+    let sres3 = niubee.host.HD_SHADOW_RES * niubee.host.HD_SHADOW_RES
+    let ndr3 = Vec.filled<f32>(sres3, 0.0f32)
+    let nnr3 = niubee.host.hd_shadow_readback(mut ndr3, sres3)
+    if nnr3 != sres3.to_i32() {
+        dbg("hdcheck: pcf shadow readback broken nnr3=${nnr3}")
+        return 1u8
+    }
+    // (3) Oracle scan for the penumbra probe (basis mirrors the R100 oracle).
+    let nsl = niubee.runtime.v3_norm(niubee.runtime.v3(0.25f32, 0.25f32, 1.0f32))
+    let nse = niubee.runtime.v3_scale(nsl, 24.0f32)
+    let nsf = niubee.runtime.v3_scale(nsl, -1.0f32)
+    let nss = niubee.runtime.v3_norm(niubee.runtime.v3_cross(nsf, niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32)))
+    let nsu = niubee.runtime.v3_cross(nss, nsf)
+    let npenx = 0.0f32
+    let npenf = 0.0f32
+    let npen_ok = 0u64
+    let nrx = 0.10f32
+    while nrx <= 0.45f32 && npen_ok == 0u64 {
+        let np = niubee.runtime.v3(nrx, -0.5f32, -3.5f32)
+        let ndv = niubee.runtime.v3_sub(np, nse)
+        let nvx = niubee.runtime.v3_dot(ndv, nss)
+        let nvy = niubee.runtime.v3_dot(ndv, nsu)
+        let nu = (nvx / 8.0f32) * 0.5f32 + 0.5f32
+        let nv = 0.5f32 - (nvy / 8.0f32) * 0.5f32
+        let nrz = sh_depth(nsl, np)
+        // Texel-boundary margin (same convention as the C leg: uv*512 away
+        // from integer boundaries so oracle and GPU nearest sampling agree).
+        let nfu = nu * 512.0f32
+        let nfv = nv * 512.0f32
+        let nremu = nfu - nfu.to_u64().to_f32()
+        let nremv = nfv - nfv.to_u64().to_f32()
+        if nremu >= 0.01f32 && nremu <= 0.99f32 && nremv >= 0.01f32 && nremv <= 0.99f32 {
+            let nf1 = pcf_expect(ndr3.view_of(), nu, nv, nrz, 1u64)
+            if nf1 > 0.0f32 && nf1 < 1.0f32 {
+                npenx = nrx
+                npenf = nf1
+                npen_ok = 1u64
+            }
+        }
+        nrx = nrx + 0.01f32
+    }
+    if npen_ok == 0u64 {
+        dbg("hdcheck: pcf penumbra probe not found")
+        return 1u8
+    }
+    dbg("[hdcheck-blood] pcf pen x=${npenx} f=${npenf}")
+    // (4) Viz measurements: deep-shadow / deep-lit / penumbra (one call per
+    // probe - no quad overlap). Deep-extreme pixels reuse the R100 Phase-B
+    // calibrated positions (V1 -> (24,39), V2 -> (55,32)); the penumbra
+    // probe's pixel is computed from the same projection math the C core uses.
+    let pd1 = Vec.new<f32>()
+    pd1.push(-0.5f32)
+    pd1.push(-0.5f32)
+    pd1.push(-3.5f32)
+    if !niubee.host.hd_shadow_viz_pcf(pd1.view_of(), 1u64, vpv.view_of(), 1.0f32) {
+        dbg("hdcheck: pcf viz deepsh refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("hdcheck: pcf viz deepsh composite failed")
+        return 1u8
+    }
+    let bpd1 = Vec.filled<u8>(n, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut bpd1)
+    let w1p = (39u64 * 64u64 + 24u64) * 4u64
+    let pd2 = Vec.new<f32>()
+    pd2.push(1.5f32)
+    pd2.push(0.0f32)
+    pd2.push(-3.5f32)
+    if !niubee.host.hd_shadow_viz_pcf(pd2.view_of(), 1u64, vpv.view_of(), 1.0f32) {
+        dbg("hdcheck: pcf viz deeplit refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("hdcheck: pcf viz deeplit composite failed")
+        return 1u8
+    }
+    let bpd2 = Vec.filled<u8>(n, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut bpd2)
+    let w2p = (32u64 * 64u64 + 55u64) * 4u64
+    let pd3 = Vec.new<f32>()
+    pd3.push(npenx)
+    pd3.push(-0.5f32)
+    pd3.push(-3.5f32)
+    if !niubee.host.hd_shadow_viz_pcf(pd3.view_of(), 1u64, vpv.view_of(), 1.0f32) {
+        dbg("hdcheck: pcf viz pen refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("hdcheck: pcf viz pen composite failed")
+        return 1u8
+    }
+    let bpd3 = Vec.filled<u8>(n, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut bpd3)
+    // Penumbra probe's screen pixel (the C core's placement math).
+    let npx0 = vpv[0] * npenx + vpv[4] * (-0.5f32) + vpv[8] * (-3.5f32) + vpv[12]
+    let npx1 = vpv[1] * npenx + vpv[5] * (-0.5f32) + vpv[9] * (-3.5f32) + vpv[13]
+    let npx3 = vpv[3] * npenx + vpv[7] * (-0.5f32) + vpv[11] * (-3.5f32) + vpv[15]
+    let nnx = npx0 / npx3
+    let nny = npx1 / npx3
+    let npxf = (nnx * 0.5f32 + 0.5f32) * 64.0f32
+    let npyf = (0.5f32 - nny * 0.5f32) * 64.0f32
+    let w3p = (npyf.to_u64() * 64u64 + npxf.to_u64()) * 4u64
+    let fshp = bpd1[w1p + 2u64]
+    let flip = bpd2[w2p + 2u64]
+    let fpenp = bpd3[w3p + 2u64]
+    dbg("[hdcheck-blood] pcf viz sh=${fshp} lit=${flip} pen=${fpenp}")
+    // Deep extremes converge EXACTLY (bytes 0 / 255).
+    if fshp != 0u8 || bpd1[w1p + 1u64] != 0u8 || bpd1[w1p] != 0u8 {
+        dbg("hdcheck: pcf deep-shadow not 0 (${fshp})")
+        return 1u8
+    }
+    if flip != 255u8 || bpd2[w2p + 1u64] != 255u8 || bpd2[w2p] != 255u8 {
+        dbg("hdcheck: pcf deep-lit not 255 (${flip})")
+        return 1u8
+    }
+    // Penumbra: strictly intermediate + oracle match (+-1 UNORM rounding).
+    let epbp = npenf * 255.0f32
+    let dpbp = if fpenp.to_f32() > epbp { fpenp.to_f32() - epbp } else { epbp - fpenp.to_f32() }
+    if dpbp > 1.0f32 {
+        dbg("hdcheck: pcf penumbra off oracle (got=${fpenp} want=${epbp})")
+        return 1u8
+    }
+    if fpenp == 0u8 || fpenp == 255u8 {
+        dbg("hdcheck: pcf penumbra not intermediate (${fpenp})")
+        return 1u8
+    }
+    // Two-point monotonicity mirror (direction documented: lit > pen > shadowed).
+    if !(flip.to_f32() > fpenp.to_f32()) || !(fpenp.to_f32() > fshp.to_f32()) {
+        dbg("hdcheck: pcf monotonicity broken sh=${fshp} pen=${fpenp} lit=${flip}")
+        return 1u8
+    }
+    // (5) Main-pipeline opt-in: binary baseline, PCF frame, knob-off restore.
+    if !niubee.host.hd_shadow_set_pcf(0, niubee.host.HD_PCF_RADIUS_DEF) {
+        dbg("hdcheck: pcf set off refused")
+        return 1u8
+    }
+    if !niubee.host.hd_draw_mesh_list(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, vpv.view_of(), lv.view_of(), 1.0f32, 1) {
+        dbg("hdcheck: pcf bin draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("hdcheck: pcf bin composite failed")
+        return 1u8
+    }
+    let bbA = Vec.filled<u8>(n, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut bbA)
+    if !niubee.host.hd_shadow_set_pcf(1, niubee.host.HD_PCF_RADIUS_DEF) {
+        dbg("hdcheck: pcf set on refused")
+        return 1u8
+    }
+    if !niubee.host.hd_draw_mesh_list(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, vpv.view_of(), lv.view_of(), 1.0f32, 1) {
+        dbg("hdcheck: pcf pcf-draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("hdcheck: pcf pcf-composite failed")
+        return 1u8
+    }
+    let bbB = Vec.filled<u8>(n, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut bbB)
+    // Deep-extreme pixels IDENTICAL between frames (the R100 Phase-C
+    // shadowed (53,16) / lit (20,55) receiver positions - both deep inside
+    // their shadow/lit regions, far from every penumbra band).
+    let nps = (16u64 * 64u64 + 53u64) * 4u64
+    let npl = (55u64 * 64u64 + 20u64) * 4u64
+    let ndsh = 0u64
+    let ndli = 0u64
+    let ncc = 0u64
+    while ncc < 4u64 {
+        if bbA[nps + ncc] != bbB[nps + ncc] { ndsh = ndsh + 1u64 }
+        if bbA[npl + ncc] != bbB[npl + ncc] { ndli = ndli + 1u64 }
+        ncc = ncc + 1u64
+    }
+    if ndsh != 0u64 || ndli != 0u64 {
+        dbg("hdcheck: pcf deep pixels differ bin vs pcf (sh=${ndsh} li=${ndli})")
+        return 1u8
+    }
+    // The frame DIFFERS somewhere: the cube scene's shadow edges soften (the
+    // main-pipeline soft witness at Blood level; the dedicated penumbra-pixel
+    // teeth live in the C harness leg).
+    let nfdiff = 0u64
+    let nfi = 0u64
+    while nfi < n {
+        if bbA[nfi] != bbB[nfi] { nfdiff = nfdiff + 1u64 }
+        nfi = nfi + 1u64
+    }
+    dbg("[hdcheck-blood] pcf mainpix deep identical framediff=${nfdiff}")
+    if nfdiff == 0u64 {
+        dbg("hdcheck: pcf frame identical to binary (no soft edges)")
+        return 1u8
+    }
+    // Knob-off restore: BYTE-IDENTICAL to the binary baseline (neutrality).
+    if !niubee.host.hd_shadow_set_pcf(0, niubee.host.HD_PCF_RADIUS_DEF) {
+        dbg("hdcheck: pcf restore off refused")
+        return 1u8
+    }
+    if !niubee.host.hd_draw_mesh_list(vv.view_of(), vv.len(), ii.view_of(), ii.len(), vo.view_of(), vn.view_of(), io.view_of(), inn.view_of(), 3u64, vpv.view_of(), lv.view_of(), 1.0f32, 1) {
+        dbg("hdcheck: pcf restore draw refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("hdcheck: pcf restore composite failed")
+        return 1u8
+    }
+    let bbC = Vec.filled<u8>(n, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut bbC)
+    let nrdiff = 0u64
+    let nri = 0u64
+    while nri < n {
+        if bbA[nri] != bbC[nri] { nrdiff = nrdiff + 1u64 }
+        nri = nri + 1u64
+    }
+    if nrdiff != 0u64 {
+        dbg("hdcheck: pcf knob-off restore not byte-identical (nrdiff=${nrdiff})")
+        return 1u8
+    }
     dbg("[hdcheck-blood] checks green caps red=${red_n} blue=${blue_n}")
     return 0u8
 }
@@ -2121,6 +2868,44 @@ fn fog_clamp01(v: f32) -> f32 {
     if v < 0.0f32 { return 0.0f32 }
     if v > 1.0f32 { return 1.0f32 }
     return v
+}
+
+// Round-103 PCF oracle helper (throwaway workspace-local): expected PCF factor
+// under the documented model (render3d_common.h) - box average of the binary
+// comparison over the clamped (2r+1)^2 texel neighborhood, lit iff stored >
+// rz - 0.002 (textureSampleCompare Less: ref < stored). Mirrors the C harness's
+// pcf_oracle and the CPU-lane shadow_sample_pcf tap structure (guarded
+// subtraction keeps every intermediate non-negative; u64 throughout). Pure f32
+// accumulation, insertion-order iteration, no clock => wasip1-safe.
+fn pcf_expect(map: [f32], u: f32, v: f32, rz: f32, r: u64) -> f32 {
+    let tx = (u * 512.0f32).to_u64()
+    let ty = (v * 512.0f32).to_u64()
+    let tcx = if tx >= 512u64 { 511u64 } else { tx }
+    let tcy = if ty >= 512u64 { 511u64 } else { ty }
+    let cref = rz - 0.002f32
+    let rr = if r > 2u64 { 2u64 } else { r }   // defensive cap (domain is [0,2])
+    let lit = 0u64
+    let tot = 0u64
+    let j = 0u64
+    while j <= 2u64 * rr {
+        // True tap row = tcy + j - rr; the guarded subtraction keeps every
+        // intermediate non-negative (the shadow_sample_pcf pattern), then the
+        // high edge clamps.
+        let dyu = tcy + j
+        let sy0 = if dyu >= rr { dyu - rr } else { 0u64 }
+        let sy1 = if sy0 >= 512u64 { 511u64 } else { sy0 }
+        let k = 0u64
+        while k <= 2u64 * rr {
+            let dxu = tcx + k
+            let sx0 = if dxu >= rr { dxu - rr } else { 0u64 }
+            let sx1 = if sx0 >= 512u64 { 511u64 } else { sx0 }
+            if map[sy1 * 512u64 + sx1] > cref { lit = lit + 1u64 }
+            tot = tot + 1u64
+            k = k + 1u64
+        }
+        j = j + 1u64
+    }
+    return lit.to_f32() / tot.to_f32()
 }
 BEOF
 (

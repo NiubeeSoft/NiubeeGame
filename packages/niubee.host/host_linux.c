@@ -1101,6 +1101,60 @@ int nh3d_postfx_depth_fog_3d(float density, float fog_z_near, float fog_z_far,
                                  proj_z_near, proj_z_far, fog_rgb);
 }
 
+// ---- U2 PCF soft shadows (round 103) ----------------------------------------
+// Same g_ctx fill shape as the R96-R102 wrappers above; the sign-off contract
+// lives in render3d_common.h (nh3d_shadow_set_pcf / nh3d_shadow_viz_pcf).
+// ADDITIVE ONLY - no existing symbol changes. Parameter names avoid the
+// windows.h macro namespace (the z_near/z_far lesson) so the mirrored
+// win/linux copies stay textually identical. FIELD-NAME NOTE (the round-102
+// lesson): this host's context carries the offscreen/window size as ow/oh
+// (int) - verified against THIS file's LHCtx struct; the Windows context
+// uses client_w/client_h instead and its copy reflects that.
+
+/// Round 103: PCF soft-shadow state knob (module state; DEFAULT OFF = the
+/// binary pipeline everywhere, byte-identical). enabled: 0 = off, 1 = on
+/// (other values refused); radius: texel units in [0, 2], finite, rounded
+/// half-up C-side (effective kernel (2*round(radius)+1)^2). A successful set
+/// needs NO GPU work and NO invalidation clear (PCF changes how the shadow map
+/// is CONSUMED, not its contents). Returns 0 on success, 1 on refusal
+/// (unready host, invalid parameters).
+int nh3d_shadow_set_pcf_3d(int enabled, float radius) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_set_pcf(&h, enabled, radius);
+}
+
+/// Round 103: PCF shadow visualization (measurement/debug lane): mirrors
+/// nh3d_shadow_viz_3d's probe contract but writes the SOFT factor (box average
+/// of the binary textureSampleCompare results over the clamped (2r+1)^2 texel
+/// neighborhood) as grayscale - penumbra probes read strictly intermediate
+/// bytes where the binary pass reads 0/255. `radius` is PER-CALL (finite,
+/// [0, 2], rounded half-up C-side), independent of the nh3d_shadow_set_pcf_3d
+/// state. Returns 0 on success, 1 on failure or unready host.
+int nh3d_shadow_viz_pcf_3d(const float *probes, uint64_t nprobes, const float *view_proj, float radius) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_shadow_viz_pcf(&h, probes, nprobes, view_proj, radius);
+}
+
 // ---- Deferred-scope stubs (windowing / input / audio / gamepad) ----
 // Each returns "unavailable" so callers degrade explicitly instead of crashing.
 int nh_draw_offscreen(const float *v, uint64_t n) { (void)v; (void)n; return 1; }

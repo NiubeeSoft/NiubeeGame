@@ -463,4 +463,131 @@ int nh3d_postfx_depth_fog(const Nh3dHost *h, float density,
                           float proj_z_near, float proj_z_far,
                           const float *fog_rgb);
 
+// ---- U2 PCF soft shadows (round 103): percentage-closer filtering ----------
+// The shadow channel's comparison stops being binary: an OPT-IN state knob
+// switches the main pipeline's fragment stage to a Percentage-Closer Filtering
+// variant whose factor is the box average of the binary textureSampleCompare
+// results over a (2r+1)^2 texel neighborhood of the shadow map, so shadow
+// edges soften into penumbras. The model ALIGNS with the engine's CPU-lane
+// PCF precedent (runtime/shadow_map.blood shadow_sample_pcf, R2): box-average
+// weights (oracle-exact), fixed row-major tap order (dy ascending - the v /
+// top-to-bottom texel direction - outer, dx ascending inner; the result is
+// order-independent here because a sum of <= 25 zero/one taps is exact in
+// f32), independent edge clamping per tap (ClampToEdge addressing - the same
+// behavior the round-100 viz pass already has), and radius 0 degenerating to
+// the single center tap = EXACTLY the binary behavior (the CPU precedent's
+// radius-0 parity property, carried over).
+//
+// PCF MODEL (documented): with `rz` the fragment's light-space depth and
+// `cref = rz - 0.002` the EXISTING documented light-ward bias (unchanged -
+// see nh3d_shadow_viz's bias calibration), each tap at texel offset (dx, dy)
+// from the fragment's own texel compares
+//     lit(dx, dy) = textureSampleCompare(shadow_tex, csamp, uv + (dx, dy)*texel, cref)
+// (Less: 1.0 when cref < stored, i.e. the occluder is NOT closer to the light
+// at that texel) and the factor is
+//     factor = sum(lit) / count   over the (2*round(radius)+1)^2 taps with
+//                                 |dx|, |dy| <= round(radius), each clamped
+//                                 independently at the map edges
+//     factor in [0, 1] (1.0 = fully lit, 0.0 = fully shadowed).
+// BIAS INTERACTION (documented): the bias shifts the COMPARISON REFERENCE
+// uniformly for EVERY tap - it does NOT shift the tap POSITIONS (taps sample
+// neighboring texels' stored depths at the fragment's uv +- k*texel). A
+// surface comparing against its own recorded depth therefore still reads LIT
+// at every tap (no self-shadow acne, same guarantee as the binary path), and
+// the penumbra width comes purely from the kernel span, not from the bias.
+// RADIUS (documented): `radius` is in SHADOW-MAP TEXEL units, accepted in
+// [NH3D_PCF_RADIUS_MIN, NH3D_PCF_RADIUS_MAX] = [0, 2] and rounded HALF-UP
+// C-side ((int)(radius + 0.5f)); the effective kernel is
+// (2*round(radius)+1)^2 - radius 0 -> 1x1 (binary-equivalent), 1 -> 3x3 (the
+// DEFAULT, 9 taps), 2 -> 5x5 (25 taps, the CPU demo's SD_PCF_R size). The cap
+// at 2 is a deliberate GPU-lane choice (the task's 3x3-or-5x5 kernel window;
+// the CPU precedent saturates at the map size instead - a 512^2 map would
+// allow up to 1024^2 taps, far beyond any useful softness and the unrolled-
+// guard shader shape below). Fractional inputs round (0.4 -> 0, 0.5 -> 1,
+// 1.4 -> 1, 1.5 -> 2); out-of-domain / non-finite values are refused closed.
+//
+// CAP-BIT DECISION (round 103; follows the round-101/102 precedent): NO new
+// capability bit. PCF adds no new resource/usage SHAPE on any pre-existing
+// resource - it SAMPLES the shadow texture (TextureBinding usage, live since
+// round 100 / cap bit3) through the SAME Less comparison sampler (created by
+// nh3d_shadow_ensure_core) and writes scene COLOR only. The main-pipeline PCF
+// variant and the viz-PCF pass create their pipelines/uniform buffers LAZILY
+// and fail closed within their own entry (a device rejecting them fails ONLY
+// that draw / that viz call, never the pre-existing lanes - the same isolation
+// round 98's sampling pipeline and round 102's fog pass have). The prerequisite
+// capability is therefore bit3 (HD_CAP_SHADOW_MAP), checked by the wrappers
+// before any FFI crossing. A new bit would report nothing bit3 does not
+// already certify.
+//
+// DELIVERY DESIGN (documented decision): PCF ships as an OPT-IN STATE KNOB
+// (nh3d_shadow_set_pcf) PLUS a separate measurement entry (nh3d_shadow_viz_pcf
+// with a PER-CALL radius, independent of the knob - tuning/debugging never
+// disturbs rendering state). Default state = OFF = the round-100/101/102
+// binary pipeline everywhere, BYTE-IDENTICAL: the knob selects between two
+// lazily created pipeline variants at draw time (the default variant is
+// untouched and its shader module is never recompiled), mirroring the lazy-
+// ensure isolation pattern. NO invalidation clear on the setter (unlike the
+// light/volume setters): PCF changes how the shadow map is CONSUMED, not its
+// CONTENTS - there is nothing stale to clear.
+//
+// WGSL ABORT-TRAP NOTE: both new WGSL sources (the main PCF fragment variant
+// and the viz PCF fragment) were PRE-VERIFIED on macOS arm64 / wgpu-native v29
+// via a standalone probe BEFORE shipping (the house trap: wgpu-native panics
+// the process on WGSL parse errors and native-layer validation errors): module
+// parse, the bounded nested tap loops (constant 0..4 bounds, integer counters,
+// runtime radius guards), textureSampleCompare inside the guarded loop body,
+// the 6-binding main-pipeline layout and the 3-binding viz layout, and the
+// penumbra factor semantics all validate on real Metal.
+
+/// PCF radius domain (texel units; rounded half-up C-side). Mirrored by
+/// HD_PCF_RADIUS_MIN/MAX in host_depth.blood.
+#define NH3D_PCF_RADIUS_MIN 0.0f
+#define NH3D_PCF_RADIUS_MAX 2.0f
+/// Default effective radius when enabling PCF (3x3 kernel - the round-103
+/// default; mirrors HD_PCF_RADIUS_DEF in host_depth.blood).
+#define NH3D_PCF_RADIUS_DEF 1.0f
+
+/// Round 103: PCF soft-shadow state knob (module state; DEFAULT OFF = the
+/// binary pipeline everywhere, byte-identical for consumers that never call
+/// this). `enabled`: 0 = off (binary), 1 = on (PCF); any other value is
+/// refused. `radius`: texel units in [NH3D_PCF_RADIUS_MIN,
+/// NH3D_PCF_RADIUS_MAX], finite, rounded HALF-UP C-side (effective kernel
+/// (2*round(radius)+1)^2; see the section note). FAIL-CLOSED REFUSALS
+/// (documented rc form): NULL host/device/queue, enabled outside {0, 1}, or a
+/// non-finite / out-of-domain radius -> rc 1 with NO state mutation and NO GPU
+/// work. On SUCCESS the next main-pipeline draw (nh3d_draw_mesh /
+/// nh3d_draw_mesh_list, hence nh_draw_mesh_3d too) uses the PCF fragment
+/// variant; a device rejecting the lazily created PCF pipeline FAILS THE DRAW
+/// CLOSED (rc 1 - the same creation-error class as any other; the default
+/// pipeline is never touched by the opt-in). NO invalidation clear happens
+/// here (PCF changes consumption, not shadow-map contents - documented
+/// contrast with the light/volume setters). Returns 0 on success, 1 on
+/// refusal. Single-threaded-main assumption matches the rest of the module.
+int nh3d_shadow_set_pcf(const Nh3dHost *h, int enabled, float radius);
+
+/// Round 103: PCF shadow visualization - the measurement/debug lane. Mirrors
+/// nh3d_shadow_viz's probe contract EXACTLY (same world-position probes, same
+/// screen-quad placement, same skip rules, same gi_amb=1 + black-light-target
+/// passthrough precondition, same fetch via nh_composite + nh_copy_pixels) but
+/// each fragment computes the PCF factor above (box average of the binary
+/// textureSampleCompare results over the clamped (2r+1)^2 texel neighborhood)
+/// and writes it as grayscale: BGRA bytes R=G=B=round(factor*255), so a
+/// penumbra probe reads a STRICTLY INTERMEDIATE byte (e.g. 113 for 4/9) where
+/// the binary pass would read 0 or 255. `radius` is PER-CALL (validated like
+/// the knob's: finite, [NH3D_PCF_RADIUS_MIN, NH3D_PCF_RADIUS_MAX], rounded
+/// half-up C-side) and INDEPENDENT of the nh3d_shadow_set_pcf state - tuning
+/// the visualization never disturbs rendering state. The pass OVERWRITES scene
+/// COLOR (shadow texture untouched). REQUIRES caps bit3 (HD_CAP_SHADOW_MAP;
+/// prefer the hd_shadow_viz_pcf wrapper, which validates the bit + shape
+/// before FFI). The pipeline/uniform/bind-group AND the probe quad buffer are
+/// created lazily on the first call - the quad buffer is DEDICATED to this
+/// pass, NOT reused from the round-100 viz pass (the pre-verification probe
+/// caught that the shared buffer is created by the binary viz lane only, so a
+/// PCF-viz-first caller would write a NULL buffer; the dedicated buffer keeps
+/// this lane fully isolated). The existing init path gains no new failure
+/// modes. Returns 0 on success, 1 on refusal or lazy-resource failure (fail
+/// closed).
+int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes,
+                        const float *view_proj, float radius);
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

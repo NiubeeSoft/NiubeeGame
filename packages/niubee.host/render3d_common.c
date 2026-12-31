@@ -19,8 +19,11 @@ static WGPUStringView sv3(const char *s) {
 // resource core (both defined in the round-100 section below); nh3d_draw_mesh
 // needs the former for the Phase-C uniform, nh3d_ensure needs the latter for
 // the Phase-C coupling (the core never re-enters nh3d_ensure - no recursion).
+// Round 103 adds the PCF pipeline lazy-ensure (defined in the round-103
+// section at the file's end); nh3d_draw_mesh needs it for the opt-in branch.
 static void nh3d_shadow_viewproj(float *out);
 static int nh3d_shadow_ensure_core(const Nh3dHost *h);
+static int nh3d_pcf_ensure(const Nh3dHost *h);
 
 // ---- Shared 3D mesh core: perspective + depth buffer + Lambert ----
 // Host-independent wgpu C API shared by every native host (mac .m, win .c);
@@ -147,6 +150,33 @@ static WGPURenderPipeline g_3d_svpipe = NULL;
 static WGPUBindGroup g_3d_svbg = NULL;
 static WGPUSampler g_3d_svsamp = NULL;  // comparison sampler (Less)
 static WGPUBuffer g_3d_svqb = NULL;
+
+// ---- U2 PCF soft shadows (round 103) module state ---------------------------
+// See render3d_common.h's PCF section for the full sign-off contract (model,
+// bias interaction, radius domain, cap-bit decision, delivery design). The
+// knob state INITIALIZES to OFF + the default radius, so consumers that never
+// call nh3d_shadow_set_pcf run the byte-identical round-100/101/102 binary
+// pipeline. The main-pipeline PCF variant and the viz-PCF pass create their
+// resources LAZILY (nh3d_pcf_ensure / nh3d_svizp_ensure, defined in the
+// round-103 section at the file's end) and fail closed within their own
+// entry - the default init path gains zero new failure modes. Single-threaded-
+// main assumption matches the module.
+static int g_3d_pcf_on = 0;                      // knob state (default OFF = binary)
+static float g_3d_pcf_r = NH3D_PCF_RADIUS_DEF;   // effective radius (rounded integer, [0,2])
+// Main-pipeline PCF variant (lazy; the DEFAULT pipeline g_3d_pipe is untouched):
+static int g_3d_pcf_ready = 0;
+static WGPURenderPipeline g_3d_pipe_pcf = NULL;
+static WGPUBindGroup g_3d_pcfbg = NULL;
+static WGPUBuffer g_3d_pcfub = NULL;             // 8B uniform {radius, texel} (PCFP)
+// Viz-PCF pass (lazy; DEDICATED quad buffer - the pre-verification probe
+// caught that reusing the round-100 viz quad buffer g_3d_svqb would write a
+// NULL buffer whenever the binary viz pass had not run first; a dedicated
+// buffer keeps this lane fully isolated, the house preference):
+static int g_3d_svp_ready = 0;
+static WGPURenderPipeline g_3d_svp_pipe = NULL;
+static WGPUBindGroup g_3d_svp_bg = NULL;
+static WGPUBuffer g_3d_svp_ub = NULL;            // 8B uniform {radius, texel} (PCFP)
+static WGPUBuffer g_3d_svpqb = NULL;             // max-sized probe quad buffer
 
 // Full-screen quad for the depth-sampling pass: clip-space corner + texel-
 // center uv pairs, stride 16. The uv.y flip is baked in (framebuffer row 0 /
@@ -414,6 +444,24 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
     ub[32] = light[0]; ub[33] = light[1]; ub[34] = light[2];
     ub[35] = ambient;
     wgpuQueueWriteBuffer(h->queue, g_3d_ubuf, 0, ub, 144u);
+    // Round 103 PCF opt-in: when the state knob is ON, draw through the
+    // lazily created PCF pipeline variant (soft-shadow fragment stage - see
+    // render3d_common.h's PCF section); the DEFAULT path (knob OFF) uses
+    // g_3d_pipe unchanged, so consumers that never enable PCF are
+    // byte-identical by construction. A device rejecting the PCF resources
+    // fails THIS draw closed (rc 1 - the same creation-error class as any
+    // other; the lazy pipeline never touches the default path). The PCFP
+    // uniform upload carries the effective radius + the shadow map's texel
+    // size (one source of truth: NH3D_SHADOW_RES).
+    WGPURenderPipeline pipe = g_3d_pipe;
+    if (g_3d_pcf_on) {
+        if (!nh3d_pcf_ensure(h)) return 1;
+        pipe = g_3d_pipe_pcf;
+        float pub[2];
+        pub[0] = g_3d_pcf_r;
+        pub[1] = 1.0f / (float)NH3D_SHADOW_RES;
+        wgpuQueueWriteBuffer(h->queue, g_3d_pcfub, 0, pub, 8u);
+    }
     if (clear_first) {
         // fs_comp computes scene*(gi_amb+light_intensity) + light_rgb, so a
         // 3D-only flow must start from a BLACK light target (stale content
@@ -453,8 +501,13 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
     rpd.colorAttachments = &cad;
     rpd.depthStencilAttachment = &dsa;
     WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
-    wgpuRenderPassEncoderSetPipeline(rp, g_3d_pipe);
-    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_bg, 0, NULL);
+    // Round 103: `pipe` is g_3d_pipe unless the PCF knob selected the lazy
+    // PCF variant above (default path byte-identical by construction). The
+    // bind group switches WITH the pipeline - the PCF variant's layout adds
+    // binding 5 (the PCFP uniform), so it carries its own 6-entry bind group
+    // (bindings 0-4 bind the SAME core resources as g_3d_bg).
+    wgpuRenderPassEncoderSetPipeline(rp, pipe);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_pcf_on ? g_3d_pcfbg : g_3d_bg, 0, NULL);
     wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_ibuf, WGPUIndexFormat_Uint16, 0, (size_t)(ni * 2));
     wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_vbuf, 0, (size_t)(nv * 32));
     wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)ni, 1, 0, 0, 0);
@@ -1571,3 +1624,447 @@ int nh3d_postfx_depth_fog(const Nh3dHost *h, float density,
     wgpuQueueSubmit(h->queue, 1, &cmd);
     return 0;
 }
+
+// ---- U2 PCF soft shadows (round 103): percentage-closer filtering ----------
+// See render3d_common.h's PCF section for the full sign-off contract (model,
+// bias interaction, radius domain + rounding, cap-bit decision, delivery
+// design, WGSL pre-verification note). Additive: the knob selects between two
+// pipeline variants at draw time (the default variant untouched), and the viz
+// entry adds its own lazy pass; no existing code path or resource usage
+// changes. Single-threaded-main assumption matches the rest of the module.
+
+// Round-103 main-pipeline PCF WGSL: the round-100 mesh module VERBATIM (same
+// VsIn/VsOut/VP structs, same bindings 0-4, same vs_mesh) PLUS binding 5 (the
+// PCFP uniform) and the fs_mesh_pcf fragment variant. Kept as a SEPARATE
+// source string (not an edit of kMesh3dWgsl) so the DEFAULT pipeline's shader
+// module stays byte-identical in source AND creation timing - the PCF module
+// compiles lazily only when the knob is first enabled (abort-trap isolation:
+// a parse failure here can never take down the default lane). Pre-verified on
+// macOS arm64 / wgpu-native v29 via a standalone probe BEFORE shipping (module
+// parse, the bounded nested tap loops, textureSampleCompare inside the guarded
+// loop body, the 6-binding layout/pipeline/bind group, penumbra semantics).
+static const char kMesh3dPcfWgsl[] =
+    "struct VsIn { @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) uv: vec2f };\n"
+    "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f };\n"
+    "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
+    "struct PCFP { radius: f32, texel: f32 };\n"
+    "@group(0) @binding(0) var<uniform> vp: VP;\n"
+    "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(2) var samp: sampler;\n"
+    "@group(0) @binding(3) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(4) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(5) var<uniform> pcf: PCFP;\n"
+    "@vertex fn vs_mesh(i: VsIn) -> VsOut {\n"
+    "    var o: VsOut;\n"
+    "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
+    "    o.nrm = i.nrm;\n"
+    "    o.uv = i.uv;\n"
+    "    o.lsp = vp.lvp * vec4f(i.pos, 1.0);\n"
+    "    return o;\n"
+    "}\n"
+    // PCF fragment: the round-100 Phase-C body with the single binary
+    // textureSampleCompare replaced by the box average over the clamped
+    // (2*round(radius)+1)^2 texel neighborhood (documented model in the
+    // header). Bounded nested loops (constant 0..4 bounds, integer counters -
+    // no dynamic-bound codegen), runtime radius guards, the SAME biased
+    // reference (lsp.z - 0.002) for EVERY tap (the bias shifts the comparison
+    // reference uniformly, never the tap positions). cnt >= 1 always (the
+    // center tap passes every guard for radius >= 0), so acc/cnt is safe.
+    "@fragment fn fs_mesh_pcf(i: VsOut) -> @location(0) vec4f {\n"
+    "    let albedo = textureSample(tex, samp, i.uv);\n"
+    "    let n = normalize(i.nrm);\n"
+    "    let lam = max(dot(n, vp.light), 0.0);\n"
+    "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
+    "    let cref = i.lsp.z - 0.002;\n"
+    "    var acc = 0.0;\n"
+    "    var cnt = 0.0;\n"
+    "    for (var j = 0i; j < 5i; j = j + 1i) {\n"
+    "        let dy = j - 2i;\n"
+    "        for (var k = 0i; k < 5i; k = k + 1i) {\n"
+    "            let dx = k - 2i;\n"
+    "            if (abs(f32(dx)) <= pcf.radius && abs(f32(dy)) <= pcf.radius) {\n"
+    "                let su2 = su + vec2f(f32(dx), f32(dy)) * pcf.texel;\n"
+    "                acc = acc + textureSampleCompare(shadow_tex, csamp, su2, cref);\n"
+    "                cnt = cnt + 1.0;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    let sh = acc / cnt;\n"
+    "    let c = albedo.rgb * (vp.ambient + (1.0 - vp.ambient) * lam) * sh;\n"
+    "    return vec4f(c, 1.0);\n"
+    "}\n";
+
+// Round-103 viz-PCF WGSL: the round-100 Phase-B viz module VERBATIM (same
+// VsIn/VsOut, same vs_sviz vertex entry, same bindings 0-1) PLUS binding 2
+// (the PCFP uniform) and the fs_sviz_pcf fragment variant. Separate source
+// string for the same isolation reason as kMesh3dPcfWgsl. Pre-verified on
+// real Metal via the standalone probe (module parse, tap loops, the 3-binding
+// layout/pipeline/bind group reusing the round-100 viz vertex layout).
+static const char kShadowVizPcfWgsl[] =
+    "struct VsIn { @location(0) sp: vec2f, @location(1) uv: vec2f, @location(2) rz: f32 };\n"
+    "struct VsOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f, @location(1) rz: f32 };\n"
+    "struct PCFP { radius: f32, texel: f32 };\n"
+    "@group(0) @binding(0) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(1) var csamp: sampler_comparison;\n"
+    "@group(0) @binding(2) var<uniform> pcf: PCFP;\n"
+    "@vertex fn vs_sviz(i: VsIn) -> VsOut {\n"
+    "    var o: VsOut;\n"
+    "    o.pos = vec4f(i.sp, 0.0, 1.0);\n"
+    "    o.uv = i.uv;\n"
+    "    o.rz = i.rz;\n"
+    "    return o;\n"
+    "}\n"
+    // PCF fragment: identical tap model to fs_mesh_pcf (same biased reference
+    // per tap, same clamped box average); writes the soft factor as grayscale.
+    "@fragment fn fs_sviz_pcf(i: VsOut) -> @location(0) vec4f {\n"
+    "    let cref = i.rz - 0.002;\n"
+    "    var acc = 0.0;\n"
+    "    var cnt = 0.0;\n"
+    "    for (var j = 0i; j < 5i; j = j + 1i) {\n"
+    "        let dy = j - 2i;\n"
+    "        for (var k = 0i; k < 5i; k = k + 1i) {\n"
+    "            let dx = k - 2i;\n"
+    "            if (abs(f32(dx)) <= pcf.radius && abs(f32(dy)) <= pcf.radius) {\n"
+    "                let su2 = i.uv + vec2f(f32(dx), f32(dy)) * pcf.texel;\n"
+    "                acc = acc + textureSampleCompare(shadow_tex, csamp, su2, cref);\n"
+    "                cnt = cnt + 1.0;\n"
+    "            }\n"
+    "        }\n"
+    "    }\n"
+    "    let f = acc / cnt;\n"
+    "    return vec4f(f, f, f, 1.0);\n"
+    "}\n";
+
+/// Round 103: lazy one-time setup of the MAIN-pipeline PCF variant (8-byte
+/// PCFP uniform buffer, 6-entry bind group layout - bindings 0-4 MIRROR the
+/// main pipeline's, binding 5 adds the PCFP uniform - plus pipeline layout,
+/// shader module from kMesh3dPcfWgsl, render pipeline with the fs_mesh_pcf
+/// fragment entry, and a bind group reusing the core uniform/atlas/sampler/
+/// shadow-view/comparison-sampler resources). Mirrors nh3d_dsample_ensure's
+/// shape; idempotent; g_3d_pcf_ready set LAST so a partial failure can never
+/// expose a half-built state. PRECONDITION: nh3d_ensure(h) succeeded (the bind
+/// group binds the core resources nh3d_ensure created). Called ONLY from
+/// nh3d_draw_mesh when the PCF knob is ON - the default path never reaches it.
+static int nh3d_pcf_ensure(const Nh3dHost *h) {
+    if (g_3d_pcf_ready) return 1;
+    if (!nh3d_ensure(h)) return 0;
+    if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
+    if (g_3d_ubuf == NULL || g_3d_shview == NULL || g_3d_svsamp == NULL) return 0;
+    // PCFP uniform buffer (8B: radius + texel, two plain f32 fields - no
+    // padding trap; the C-side upload order matches exactly).
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = 8;
+    bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    g_3d_pcfub = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (g_3d_pcfub == NULL) return 0;
+    // Bind group layout: bindings 0-4 mirror the main pipeline's entries
+    // (same types/visibility - binding 0 keeps Vertex|Fragment because vs_mesh
+    // AND fs_mesh_pcf both read the VP uniform), binding 5 adds the PCFP
+    // uniform (fragment-only).
+    WGPUBindGroupLayoutEntry be[6];
+    be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    be[3] = (WGPUBindGroupLayoutEntry){ .binding = 3, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[4] = (WGPUBindGroupLayoutEntry){ .binding = 4, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
+    be[5] = (WGPUBindGroupLayoutEntry){ .binding = 5, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    bld.entries = be; bld.entryCount = 6;
+    WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv3(kMesh3dPcfWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL) return 0;
+    // Vertex state: IDENTICAL to the main pipeline (stride 32, three
+    // attributes - vs_mesh is verbatim from kMesh3dWgsl).
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 32; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_mesh");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    // BGRA8Unorm matches the scene target on all current hosts (same
+    // convention as the main pipeline's color target state).
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3("fs_mesh_pcf");
+    fstate.targetCount = 1; fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-pcf");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_Back;
+    rpd.primitive.frontFace = WGPUFrontFace_CCW;
+    // Depth-stencil state: IDENTICAL to the main pipeline (the PCF variant
+    // draws through the SAME pass shape with the SAME depth attachment - a
+    // mismatch would sit on a validation edge; v29 requires the format
+    // declared, and stencil stays explicitly disabled per the main pipeline's
+    // documented pattern).
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    g_3d_pipe_pcf = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (g_3d_pipe_pcf == NULL) return 0;
+    // Bind group: bindings 0-4 bind the SAME core resources as the main
+    // pipeline's g_3d_bg (same offsets/sizes), binding 5 the PCFP uniform.
+    WGPUBindGroupEntry ge[6];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = g_3d_shview };
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_pcfub, .offset = 0, .size = 8 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 6;
+    g_3d_pcfbg = wgpuDeviceCreateBindGroup(h->device, &bgd);
+    if (g_3d_pcfbg == NULL) return 0;
+    g_3d_pcf_ready = 1;
+    return 1;
+}
+
+/// Round 103: lazy one-time setup of the VIZ-PCF pass (max-sized probe quad
+/// buffer, 8-byte PCFP uniform buffer, 3-entry bind group layout - depth
+/// texture + comparison sampler + PCFP uniform, the round-100 viz layout plus
+/// the uniform - pipeline with the fs_sviz_pcf fragment entry on the SAME
+/// vertex layout (stride 20), and a bind group binding the shadow view + the
+/// shared Less comparison sampler). The quad buffer is DEDICATED to this pass
+/// (NOT reused from the round-100 viz pass: the pre-verification probe caught
+/// that the shared buffer g_3d_svqb is created by nh3d_sviz_ensure only, so a
+/// PCF-viz-first caller would write a NULL buffer - the dedicated buffer keeps
+/// this lane fully isolated and interleave-free by construction). Mirrors
+/// nh3d_sviz_ensure's shape; idempotent; g_3d_svp_ready set LAST. PRECONDITION:
+/// nh3d_ensure + nh3d_shadow_ensure succeeded (the bind group binds the shadow
+/// texture view).
+static int nh3d_svizp_ensure(const Nh3dHost *h) {
+    if (g_3d_svp_ready) return 1;
+    if (!nh3d_ensure(h)) return 0;
+    if (!nh3d_shadow_ensure(h)) return 0;
+    if (h->scene_view == NULL || g_3d_shview == NULL) return 0;
+    // Probe quad buffer (max-sized once, NH3D_MAX_SHADOW_PROBES probes * 6
+    // verts * 5 floats - the round-100 viz buffer's shape, dedicated copy).
+    WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    bd.size = (uint64_t)NH3D_MAX_SHADOW_PROBES * 6u * 5u * sizeof(float);
+    bd.usage = WGPUBufferUsage_Vertex | WGPUBufferUsage_CopyDst;
+    g_3d_svpqb = wgpuDeviceCreateBuffer(h->device, &bd);
+    if (g_3d_svpqb == NULL) return 0;
+    // PCFP uniform buffer (8B: radius + texel).
+    WGPUBufferDescriptor ubd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    ubd.size = 8;
+    ubd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    g_3d_svp_ub = wgpuDeviceCreateBuffer(h->device, &ubd);
+    if (g_3d_svp_ub == NULL) return 0;
+    // Bind group layout: the round-100 viz entries (depth texture + comparison
+    // sampler) plus the PCFP uniform.
+    WGPUBindGroupLayoutEntry be[3];
+    be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
+    be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
+    be[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    bld.entries = be; bld.entryCount = 3;
+    WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code = sv3(kShadowVizPcfWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL) return 0;
+    // Vertex layout: sp vec2f @0, uv vec2f @8, rz f32 @16 - stride 20, the
+    // round-100 viz layout (vs_sviz is verbatim from kShadowVizWgsl).
+    WGPUVertexAttribute va[3];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 0, .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 8, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32, .offset = 16, .shaderLocation = 2 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 20; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 3; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_sviz");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    // BGRA8Unorm matches the scene target on all current hosts (same
+    // convention as the round-100 viz pipeline).
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3("fs_sviz_pcf");
+    fstate.targetCount = 1; fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-shadow-viz-pcf-pipeline");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    // No depth-stencil state (samples only) and no culling (screen-space quads)
+    // - same shape as the round-100 viz pipeline.
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    g_3d_svp_pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (g_3d_svp_pipe == NULL) return 0;
+    // Bind group: shadow view + the shared Less comparison sampler + PCFP.
+    WGPUBindGroupEntry ge[3];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .textureView = g_3d_shview };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .sampler = g_3d_svsamp };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = g_3d_svp_ub, .offset = 0, .size = 8 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 3;
+    g_3d_svp_bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
+    if (g_3d_svp_bg == NULL) return 0;
+    g_3d_svp_ready = 1;
+    return 1;
+}
+
+int nh3d_shadow_set_pcf(const Nh3dHost *h, int enabled, float radius) {
+    // Fail-closed validation BEFORE any state mutation or GPU work (a refusal
+    // leaves the module state byte-identical and touches no resource - the
+    // behavioral no-mutation proof lives in scripts/host-depth-check.sh
+    // section N). Ordering note: the domain comparisons refuse NaN closed (a
+    // NaN comparison is false) alongside the explicit isfinite guard.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (enabled != 0 && enabled != 1) return 1;
+    if (!isfinite(radius) || radius < NH3D_PCF_RADIUS_MIN || radius > NH3D_PCF_RADIUS_MAX) return 1;
+    g_3d_pcf_on = enabled;
+    // Effective radius: round HALF-UP ((int)(radius + 0.5f) for radius >= 0;
+    // 0.4 -> 0, 0.5 -> 1, 1.4 -> 1, 1.5 -> 2 - documented in the header).
+    g_3d_pcf_r = (float)(int)(radius + 0.5f);
+    // NO invalidation clear (documented contrast with the light/volume
+    // setters): PCF changes how the shadow map is CONSUMED, not its contents -
+    // there is nothing stale to clear.
+    return 0;
+}
+
+int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes,
+                        const float *view_proj, float radius) {
+    // Fail-closed refusals BEFORE any GPU work (same forms as nh3d_shadow_viz
+    // plus the radius domain; a refusal leaves the scene target untouched -
+    // not even the pass's clear runs).
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (h->scene_view == NULL) return 1;
+    if (probes == NULL || view_proj == NULL) return 1;
+    if (nprobes == 0 || nprobes > NH3D_MAX_SHADOW_PROBES) return 1;
+    if (!isfinite(radius) || radius < NH3D_PCF_RADIUS_MIN || radius > NH3D_PCF_RADIUS_MAX) return 1;
+    if (!nh3d_svizp_ensure(h)) return 1;
+    // Upload the PCF params (effective radius rounded half-up + the shadow
+    // map's texel size from the module constant - one source of truth).
+    float pub[2];
+    pub[0] = (float)(int)(radius + 0.5f);
+    pub[1] = 1.0f / (float)NH3D_SHADOW_RES;
+    wgpuQueueWriteBuffer(h->queue, g_3d_svp_ub, 0, pub, 8u);
+    // Probe processing: IDENTICAL to nh3d_shadow_viz (light-space uv/rz via
+    // the convention VP - the SAME matrix the shadow pass uploaded - main-view
+    // screen placement, skip rules for out-of-frustum/viewport probes).
+    // Duplicated rather than refactored (additive-only discipline: the
+    // round-100 viz entry stays untouched).
+    float lvp[16];
+    nh3d_shadow_viewproj(lvp);
+    static float qv_pcf[NH3D_MAX_SHADOW_PROBES * 6 * 5];
+    uint64_t drawn = 0;
+    float Wf = (float)h->width;
+    float Hf = (float)h->height;
+    for (uint64_t i = 0; i < nprobes; i++) {
+        float p[3] = { probes[i * 3u], probes[i * 3u + 1u], probes[i * 3u + 2u] };
+        // Light-space sample data via the convention VP (ortho: w = 1).
+        float lc[4];
+        lc[0] = lvp[0] * p[0] + lvp[4] * p[1] + lvp[8] * p[2] + lvp[12];
+        lc[1] = lvp[1] * p[0] + lvp[5] * p[1] + lvp[9] * p[2] + lvp[13];
+        lc[2] = lvp[2] * p[0] + lvp[6] * p[1] + lvp[10] * p[2] + lvp[14];
+        float u = lc[0] * 0.5f + 0.5f;
+        float v = 0.5f - lc[1] * 0.5f;   // framebuffer row 0 / texture v 0 = TOP row
+        float rz = lc[2];
+        // Main-view screen position via the caller's view_proj.
+        float sc[4];
+        sc[0] = view_proj[0] * p[0] + view_proj[4] * p[1] + view_proj[8] * p[2] + view_proj[12];
+        sc[1] = view_proj[1] * p[0] + view_proj[5] * p[1] + view_proj[9] * p[2] + view_proj[13];
+        sc[2] = view_proj[2] * p[0] + view_proj[6] * p[1] + view_proj[10] * p[2] + view_proj[14];
+        sc[3] = view_proj[3] * p[0] + view_proj[7] * p[1] + view_proj[11] * p[2] + view_proj[15];
+        if (sc[3] <= 0.0f) continue;   // behind the camera / degenerate w
+        float nx = sc[0] / sc[3];
+        float ny = sc[1] / sc[3];
+        if (nx < -1.0f || nx > 1.0f || ny < -1.0f || ny > 1.0f) continue;   // outside the frustum
+        float pxf = (nx * 0.5f + 0.5f) * Wf;
+        float pyf = (0.5f - ny * 0.5f) * Hf;
+        if (pxf < 0.0f || pxf >= Wf || pyf < 0.0f || pyf >= Hf) continue;   // outside the viewport
+        // 5x5-pixel quad centered on the probe's pixel (same geometry as the
+        // round-100 viz pass).
+        int fx = (int)pxf;
+        int fy = (int)pyf;
+        float x0 = ((float)(fx - 2) / Wf) * 2.0f - 1.0f;
+        float x1 = ((float)(fx + 3) / Wf) * 2.0f - 1.0f;
+        float y0 = 1.0f - ((float)(fy - 2) / Hf) * 2.0f;
+        float y1 = 1.0f - ((float)(fy + 3) / Hf) * 2.0f;
+        float *q = qv_pcf + drawn * 30u;
+        // Two CCW triangles covering [x0,x1] x [y1,y0] (y0 > y1: top edge).
+        float verts6[6][5] = {
+            { x0, y1, u, v, rz }, { x1, y1, u, v, rz }, { x1, y0, u, v, rz },
+            { x0, y1, u, v, rz }, { x1, y0, u, v, rz }, { x0, y0, u, v, rz },
+        };
+        for (int k = 0; k < 6; k++) {
+            for (int c = 0; c < 5; c++) q[k * 5u + (uint64_t)c] = verts6[k][c];
+        }
+        drawn = drawn + 1u;
+    }
+    // Skip the write entirely when every probe was skipped (same guard as the
+    // round-100 viz pass); the draw below then issues 0 vertices (a valid
+    // no-op - the clear above already did the pass's job for that case).
+    if (drawn > 0) {
+        wgpuQueueWriteBuffer(h->queue, g_3d_svpqb, 0, qv_pcf, (size_t)(drawn * 30u * sizeof(float)));
+    }
+    // Render pass: IDENTICAL shape to nh3d_shadow_viz (clear the scene target
+    // to black, draw the probe quads with the PCF fragment stage, no depth
+    // attachment - samples only).
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad.view = h->scene_view;
+    cad.loadOp = WGPULoadOp_Clear;
+    cad.storeOp = WGPUStoreOp_Store;
+    cad.clearValue = (WGPUColor){ 0.0f, 0.0f, 0.0f, 1.0f };
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &cad;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(rp, g_3d_svp_pipe);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_svp_bg, 0, NULL);
+    if (drawn > 0) {
+        wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_svpqb, 0, (size_t)(drawn * 30u * sizeof(float)));
+        wgpuRenderPassEncoderDraw(rp, (uint32_t)(drawn * 6u), 1, 0, 0);
+    }
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}
+

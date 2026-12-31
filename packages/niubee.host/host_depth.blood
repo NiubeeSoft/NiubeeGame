@@ -397,3 +397,75 @@ pub fn hd_postfx_depth_fog(density: f32, fog_z_near: f32, fog_z_far: f32,
                                                      proj_z_near, proj_z_far, fog_rgb)
     hd_rc_ok(rc)
 }
+
+// ---- U2 PCF soft shadows (round 103): percentage-closer filtering -----------
+// The shadow channel's comparison stops being binary: an OPT-IN state knob
+// switches the main pipeline's fragment stage to a PCF variant whose factor is
+// the box average of the binary textureSampleCompare results over a clamped
+// (2r+1)^2 texel neighborhood (model aligned with the CPU-lane
+// shadow_sample_pcf precedent - runtime/shadow_map.blood; radius 0 degenerates
+// to the binary behavior). CAP-BIT DECISION (round-101/102 precedent): NO new
+// capability bit - PCF adds no new resource/usage SHAPE (it samples the shadow
+// texture through the SAME Less comparison sampler and writes scene color);
+// the prerequisite is cap bit3 (HD_CAP_SHADOW_MAP), gated here before any FFI
+// crossing. DELIVERY DESIGN: opt-in state knob (default OFF = byte-identical
+// binary everywhere) + a separate per-call-radius measurement entry
+// (hd_shadow_viz_pcf). See render3d_common.h's PCF section for the full model
+// (bias interaction, radius rounding, invalidation-policy contrast).
+
+/// PCF radius domain lower bound (texel units; mirrors NH3D_PCF_RADIUS_MIN in
+/// render3d_common.h). Radius 0 degenerates to the single center tap = exactly
+/// the binary behavior (the CPU precedent's radius-0 parity property).
+pub const HD_PCF_RADIUS_MIN: f32 = 0.0f32
+/// PCF radius domain upper bound (texel units; mirrors NH3D_PCF_RADIUS_MAX in
+/// render3d_common.h). The GPU-lane cap is a deliberate choice (the 3x3-or-5x5
+/// kernel window; the CPU precedent saturates at the map size instead).
+pub const HD_PCF_RADIUS_MAX: f32 = 2.0f32
+/// Default effective radius when enabling PCF (mirrors NH3D_PCF_RADIUS_DEF):
+/// 1.0 -> 3x3 kernel (9 taps), the round-103 default.
+pub const HD_PCF_RADIUS_DEF: f32 = 1.0f32
+
+/// Round 103: PCF soft-shadow state knob. Refuses closed BEFORE crossing FFI
+/// unless the shadow-map capability bit is set AND the local domain gate
+/// passes (enabled in {0, 1}; radius finite within [HD_PCF_RADIUS_MIN,
+/// HD_PCF_RADIUS_MAX] - NaN inputs fail the comparisons closed, mirroring the
+/// hd_shadow_set_volume pattern; the AUTHORITATIVE numeric validation lives
+/// C-side as the single source of truth, rc 1 maps to false here). On success
+/// the next main-pipeline draw uses the lazily created PCF fragment variant;
+/// DEFAULT state is OFF (byte-identical binary output) until called. NO
+/// invalidation clear happens (PCF changes consumption, not shadow-map
+/// contents). PRECONDITION: call AFTER host init + atlas upload (the
+/// capability gate probes). Returns true only for the documented success rc.
+pub fn hd_shadow_set_pcf(enabled: i32, radius: f32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if enabled != 0 && enabled != 1 { return false }
+    if !(radius >= HD_PCF_RADIUS_MIN) || !(radius <= HD_PCF_RADIUS_MAX) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_set_pcf_3d(enabled, radius)
+    hd_rc_ok(rc)
+}
+
+/// Round 103: PCF shadow visualization (measurement/debug lane). Refuses
+/// closed BEFORE crossing FFI unless the shadow-map capability bit is set, the
+/// probe count is within 1..=HD_MAX_SHADOW_PROBES with the arrays holding
+/// enough entries (the SAME shape gates as hd_shadow_viz), AND the radius
+/// domain gate passes (finite, [HD_PCF_RADIUS_MIN, HD_PCF_RADIUS_MAX]; NaN
+/// fails closed). `radius` is PER-CALL and INDEPENDENT of the
+/// hd_shadow_set_pcf state - tuning the visualization never disturbs rendering
+/// state. Renders one screen-space quad per WORLD-space probe at the probe's
+/// main-view screen position; each fragment computes the PCF factor (box
+/// average over the clamped (2r+1)^2 texel neighborhood, same biased reference
+/// per tap) and writes it as grayscale: BGRA bytes R=G=B=round(factor*255), so
+/// a penumbra probe reads a STRICTLY INTERMEDIATE byte where the binary pass
+/// reads 0 or 255. PRECONDITION (mirrors hd_shadow_viz): call AFTER
+/// hd_shadow_render whose shadow state you want to visualize, with gi_amb=1 +
+/// a black light target for a pure passthrough through the composite; fetch via
+/// nh_composite + nh_copy_pixels. The pass OVERWRITES scene COLOR (shadow
+/// texture untouched). Returns true only for the documented success rc.
+pub fn hd_shadow_viz_pcf(probes: [f32], nprobes: u64, view_proj: [f32], radius: f32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_shadow_available() { return false }
+    if nprobes == 0u64 || nprobes > HD_MAX_SHADOW_PROBES { return false }
+    if probes.len() < nprobes * 3u64 || view_proj.len() < 16u64 { return false }
+    if !(radius >= HD_PCF_RADIUS_MIN) || !(radius <= HD_PCF_RADIUS_MAX) { return false }
+    let rc = NiubeeDepth3d.nh3d_shadow_viz_pcf_3d(probes, nprobes, view_proj, radius)
+    hd_rc_ok(rc)
+}
