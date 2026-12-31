@@ -282,6 +282,47 @@ static WGPURenderPipeline g_3d_pipe_casc_uv1;
 static WGPUBindGroupLayout g_3d_cascuv1_blay;
 static WGPUBindGroup g_3d_cascuv1_bg;
 static WGPUBuffer g_3d_cascuv1_cb;
+// Arc C part 21 (USER+uv1 prelude-contract extension): the USER stage's uv1
+// composition - the shader arc's LAST deferred stage-knob composition post-R146
+// (the R144 feasibility matrix (e)). The design in one paragraph: R144 found
+// the engine CANNOT inject the gated-base-sample semantics into user-authored
+// fragment code - the composition could only PROVIDE the uv1 interpolant + the
+// UvcU flags for the user shader to CONSUME itself (a prelude-contract
+// EXTENSION), and the naive composition over the shared uv1 layout hits the
+// binding-order silent-wrong class (the uv1 layout swaps MatU@5/BiasU@6 vs the
+// user prelude's documented main order - a user reading biasu@5 would read
+// MatU bytes; the part-21 P0 probe witnessed the swap SILENTLY rendering wrong
+// bytes on real Metal). THIS part lands the contract extension: the extended
+// prelude (kUserUv1Prelude = kUserShaderPrelude's declarations VERBATIM + the
+// stride-60 VsIn additions + the uv1 VsOut interpolant + the UvcU struct/@15
+// declaration) + the DEDICATED 14-entry bind-group layout (the MAIN layout's
+// entry set verbatim - BiasU@5/MatU@6 MAIN ORDER PRESERVED - + UvcU@15, the
+// multi-UV family convention; bindings 10/14 stay ABSENT exactly like the main
+// layout, so a user source declaring them refuses fail-closed) + its OWN bind
+// group (g_3d_useruv1_bg - captures the atlas view at binding 1 + g_3d_shview
+// at binding 3 + the slot views at 7/8/9, so it JOINS the resize rebuild list
+// across the three rebuild paths: scene-resize site 19 + the slot-rebuild tenth
+// pointer + the atlas-sampler-rebuild fifteenth entry). The variant SHARES the
+// part-14 multi-UV variant's stride-60 vertex buffer (g_3d_uvbuf) and UvcU
+// uniform (g_3d_uvcub) via nh3d_uv1_ensure (the binuv1 DRY precedent). The
+// user's registered source keeps supplying @fragment fn fs_user(i: VsOut); the
+// extended VsOut's NEW uv1 field is ADDITIVE (pre-existing sources compile
+// unchanged - they simply do not read it). The engine PROVIDES uv1 + UvcU; the
+// user CONSUMES them per the documented contract (the gated-base sampling is
+// the USER's own code gated on uvc.base_uv1 > 0.5 - R144's framing realized).
+// TENTATIVE defs of the part-21 globals the resize/rebuild paths reference
+// before the section's real definitions (the skinning-lane tentative-def
+// pattern above; the ready/failed flags merge with their zero-initializers).
+static int nh3d_user_uv1_ensure(const Nh3dHost *h);
+static WGPUBindGroup nh3d_rebind_useruv1(const Nh3dHost *h, WGPUTextureView nview);
+static int nh3d_draw_mesh_user_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
+                                   const uint16_t *idx, uint64_t ni, const float *view_proj,
+                                   const float *light, float ambient, int clear_first, int base_on);
+static int g_3d_user_uv1_ready;
+static int g_3d_user_uv1_failed;
+static WGPURenderPipeline g_3d_pipe_user_uv1;
+static WGPUBindGroupLayout g_3d_useruv1_blay;
+static WGPUBindGroup g_3d_useruv1_bg;
 
 // ---- Shared 3D mesh core: perspective + depth buffer + Lambert ----
 // Host-independent wgpu C API shared by every native host (mac .m, win .c);
@@ -3345,7 +3386,12 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // cascade rebind shape of sites 11/12, each view passed EXPLICITLY from
     // the freshly recreated set; rebuilt only when that variant is live -
     // g_3d_casc_uv1_ready - else skipped like any non-live lane).
-    WGPUBindGroup nb[18] = { NULL };
+    // Arc C part 21: the USER+uv1 variant's DEDICATED bind group joins as
+    // site 19 (it captures the atlas view at binding 1 + g_3d_shview at
+    // binding 3 + the slot views at 7/8/9 exactly like the main layout - the
+    // nh3d_rebind_main entry shape + UvcU@15; rebuilt only when that variant
+    // is live - g_3d_user_uv1_ready - else skipped like any non-live lane).
+    WGPUBindGroup nb[19] = { NULL };
     int ok = 1;
     if (g_3d_ready)          { nb[0] = nh3d_rebind_main(h, nview);   ok = ok && (nb[0] != NULL); }
     if (ok && g_3d_sv_ready) { nb[1] = nh3d_rebind_sviz(h, nview);   ok = ok && (nb[1] != NULL); }
@@ -3385,11 +3431,15 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // Arc C part 20: the CASCADE-uv1 variant's DEDICATED bind group (BOTH
     // slot-0 cascade views from the freshly recreated set - the sites 11/12
     // rebind shape; rebuilt only when that variant is live).
+    // Arc C part 21: the USER+uv1 variant's DEDICATED bind group (slot-0 view -
+    // the user-uv1 entry has no indexed-slot form; rebuilt only when that
+    // variant is live).
+    if (ok && g_3d_user_uv1_ready) { nb[18] = nh3d_rebind_useruv1(h, nview); ok = ok && (nb[18] != NULL); }
     if (!ok) {
         // Rollback: release everything built during this call; the old
         // texture / view / bind groups were never touched; restore the
         // recorded resolution (fail closed: NO mutation on failure).
-        for (int k = 0; k < 18; k++) {
+        for (int k = 0; k < 19; k++) {
             if (nb[k] != NULL) wgpuBindGroupRelease(nb[k]);
         }
         nh3d_resize_cascade_undo(nctex[0], ncview[0], NH3D_CASCADE_RANGES);
@@ -3404,10 +3454,10 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     }
     // Step 3: swap the globals (textures, views, resolution) and install the
     // rebuilt bind groups. From here on every consumer reads the new state.
-    WGPUBindGroup olds[18] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg, g_3d_pbgb,
+    WGPUBindGroup olds[19] = { g_3d_bg, g_3d_svbg, g_3d_pcfbg, g_3d_svp_bg, g_3d_pbgb,
                                g_3d_bg1, g_3d_svbg1, g_3d_pcfbg1, g_3d_svpbg1, g_3d_pbgb1,
                                g_3d_cbgb, g_3d_cbgb1, g_3d_skinr_bg, g_3d_tnbgb, g_3d_uvbg,
-                               g_3d_tbn_uvbg, g_3d_pcfuv1_bg, g_3d_cascuv1_bg };
+                               g_3d_tbn_uvbg, g_3d_pcfuv1_bg, g_3d_cascuv1_bg, g_3d_useruv1_bg };
     WGPUTexture otex = g_3d_shtex;
     WGPUTextureView oview = g_3d_shview;
     WGPUTexture otex1 = g_3d_shtex1;
@@ -3465,6 +3515,10 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // ONLY where it was live (the ready-flag check mirrors step 2's site-18
     // skip condition exactly; a non-live lane keeps its NULL group).
     if (g_3d_casc_uv1_ready) g_3d_cascuv1_bg = nb[17];
+    // Arc C part 21: the USER+uv1 variant's DEDICATED bind group swaps in ONLY
+    // where it was live (the ready-flag check mirrors step 2's site-19 skip
+    // condition exactly; a non-live lane keeps its NULL group).
+    if (g_3d_user_uv1_ready) g_3d_useruv1_bg = nb[18];
     for (int s = 0; s < 2; s++) {
         if (!g_3d_casc_ready[s]) continue;
         for (int r = 0; r < NH3D_CASCADE_RANGES; r++) {
@@ -3477,7 +3531,7 @@ int nh3d_shadow_set_resolution(const Nh3dHost *h, int res) {
     // textures. wgpu refcounts keep any in-flight submitted work safe (command
     // buffers hold their own references until execution completes);
     // single-threaded-main guarantees no encoder is mid-build here.
-    for (int k = 0; k < 18; k++) {
+    for (int k = 0; k < 19; k++) {
         if (olds[k] != NULL) wgpuBindGroupRelease(olds[k]);
     }
     // Round 109: the old cascade views/textures (same dependency order;
@@ -5254,11 +5308,17 @@ static int nh3d_slot_upload(const Nh3dHost *h, const uint8_t *px, uint32_t w, ui
 // carries none - but it JOINS here for the same stale-atlas-view hygiene every
 // other mesh-lane family enjoys: the rebind helpers recapture the CURRENT
 // atlas view live, so any slot-state swap leaves no stale capture behind).
+// Arc C part 21: the USER+uv1 variant's DEDICATED group joins as the TENTH
+// capture site (skip condition: g_3d_user_uv1_ready - a non-live lane keeps its
+// NULL group; it captures the slot views at bindings 7/8/9 exactly like the
+// main layout - the nh3d_rebind_main entry shape + UvcU@15 - so it participates
+// here for BOTH the stale-slot-view recapture AND the stale-atlas-view hygiene
+// the part-19 rationale established).
 static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGroup *nb1,
                              WGPUBindGroup *np0, WGPUBindGroup *np1, WGPUBindGroup *nt0,
                              WGPUBindGroup *nu0, WGPUBindGroup *ntu0, WGPUBindGroup *npc0,
-                             WGPUBindGroup *ncu0) {
-    *nb0 = NULL; *nb1 = NULL; *np0 = NULL; *np1 = NULL; *nt0 = NULL; *nu0 = NULL; *ntu0 = NULL; *npc0 = NULL; *ncu0 = NULL;
+                             WGPUBindGroup *ncu0, WGPUBindGroup *nuu0) {
+    *nb0 = NULL; *nb1 = NULL; *np0 = NULL; *np1 = NULL; *nt0 = NULL; *nu0 = NULL; *ntu0 = NULL; *npc0 = NULL; *ncu0 = NULL; *nuu0 = NULL;
     int gen0 = nh3d_error_gen();
     int ok = 1;
     if (g_3d_ready) { *nb0 = nh3d_rebind_main(h, g_3d_shview); ok = ok && (*nb0 != NULL); }
@@ -5276,6 +5336,10 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
     // view/sampler - participation here is the stale-atlas-view hygiene every
     // other mesh-lane family member enjoys (the part-19 rationale verbatim).
     if (ok && g_3d_casc_uv1_ready) { *ncu0 = nh3d_rebind_casc_uv1(h, g_3d_shviewc[0][0], g_3d_shviewc[0][1]); ok = ok && (*ncu0 != NULL); }
+    // Arc C part 21: the USER+uv1 variant's DEDICATED bind group (slot-0 view -
+    // the user-uv1 entry has no indexed-slot form; skip condition
+    // g_3d_user_uv1_ready - a non-live lane keeps its NULL group).
+    if (ok && g_3d_user_uv1_ready) { *nuu0 = nh3d_rebind_useruv1(h, g_3d_shview); ok = ok && (*nuu0 != NULL); }
     return (ok && nh3d_error_gen() == gen0) ? 1 : 0;
 }
 
@@ -5286,9 +5350,10 @@ static int nh3d_slot_rebuild(const Nh3dHost *h, WGPUBindGroup *nb0, WGPUBindGrou
 // Arc C part 15: the seventh pointer (the composed group) joins.
 // Arc C part 19: the eighth pointer (the PCF-uv1 group) joins.
 // Arc C part 20: the ninth pointer (the CASCADE-uv1 group) joins.
-static void nh3d_slot_release9(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup c, WGPUBindGroup d,
-                               WGPUBindGroup e, WGPUBindGroup f, WGPUBindGroup g, WGPUBindGroup hh,
-                               WGPUBindGroup ii) {
+// Arc C part 21: the tenth pointer (the USER+uv1 group) joins.
+static void nh3d_slot_release10(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup c, WGPUBindGroup d,
+                                WGPUBindGroup e, WGPUBindGroup f, WGPUBindGroup g, WGPUBindGroup hh,
+                                WGPUBindGroup ii, WGPUBindGroup jj) {
     if (a != NULL) wgpuBindGroupRelease(a);
     if (b != NULL) wgpuBindGroupRelease(b);
     if (c != NULL) wgpuBindGroupRelease(c);
@@ -5298,6 +5363,7 @@ static void nh3d_slot_release9(WGPUBindGroup a, WGPUBindGroup b, WGPUBindGroup c
     if (g != NULL) wgpuBindGroupRelease(g);
     if (hh != NULL) wgpuBindGroupRelease(hh);
     if (ii != NULL) wgpuBindGroupRelease(ii);
+    if (jj != NULL) wgpuBindGroupRelease(jj);
 }
 
 /// Arc C part 11: the SLOT-TEXTURE setter (module state; the per-kind user
@@ -5345,15 +5411,15 @@ int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32
     else if (kind == 2) { otext = g_3d_slot_occ_tex; oview = g_3d_slot_occ_view; g_3d_slot_occ_tex = ntex; g_3d_slot_occ_view = nview; }
     else                { otext = g_3d_slot_emi_tex; oview = g_3d_slot_emi_view; g_3d_slot_emi_tex = ntex; g_3d_slot_emi_view = nview; }
     // Step 3: rebuild every live capturing group (GATED window).
-    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0)) {
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0)) {
         // Rollback: restore the globals, release the rebuilt groups + the new
         // texture/view; the OLD state was never touched.
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release9(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0);
+        nh3d_slot_release10(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0);
         wgpuTextureViewRelease(nview);
         wgpuTextureDestroy(ntex);
         wgpuTextureRelease(ntex);
@@ -5370,6 +5436,9 @@ int nh3d_set_slot_texture(const Nh3dHost *h, int kind, const uint8_t *px, uint32
     if (ntu0 != NULL) { if (g_3d_tbn_uvbg != NULL) wgpuBindGroupRelease(g_3d_tbn_uvbg); g_3d_tbn_uvbg = ntu0; }
     if (npc0 != NULL) { if (g_3d_pcfuv1_bg != NULL) wgpuBindGroupRelease(g_3d_pcfuv1_bg); g_3d_pcfuv1_bg = npc0; }
     if (ncu0 != NULL) { if (g_3d_cascuv1_bg != NULL) wgpuBindGroupRelease(g_3d_cascuv1_bg); g_3d_cascuv1_bg = ncu0; }
+    // Arc C part 21: the USER+uv1 variant's DEDICATED group installs alongside
+    // its siblings (NULL = the lane was not live during this rebuild).
+    if (nuu0 != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nuu0; }
     // Step 5: release the replaced USER texture/view (the white default is
     // module-owned and NEVER released; the groups no longer reference the old
     // view - step 4 released every capturing group that did).
@@ -5405,12 +5474,13 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
     WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL;
     WGPUBindGroup npc0 = NULL;
     WGPUBindGroup ncu0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0)) {
+    WGPUBindGroup nuu0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0)) {
         if (kind == 0)      { g_3d_slot_mr_tex = otext;  g_3d_slot_mr_view = oview; }
         else if (kind == 1) { g_3d_slot_nrm_tex = otext; g_3d_slot_nrm_view = oview; }
         else if (kind == 2) { g_3d_slot_occ_tex = otext; g_3d_slot_occ_view = oview; }
         else                { g_3d_slot_emi_tex = otext; g_3d_slot_emi_view = oview; }
-        nh3d_slot_release9(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0);
+        nh3d_slot_release10(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0);
         return 1;
     }
     if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
@@ -5422,6 +5492,9 @@ int nh3d_clear_slot_texture(const Nh3dHost *h, int kind) {
     if (ntu0 != NULL) { if (g_3d_tbn_uvbg != NULL) wgpuBindGroupRelease(g_3d_tbn_uvbg); g_3d_tbn_uvbg = ntu0; }
     if (npc0 != NULL) { if (g_3d_pcfuv1_bg != NULL) wgpuBindGroupRelease(g_3d_pcfuv1_bg); g_3d_pcfuv1_bg = npc0; }
     if (ncu0 != NULL) { if (g_3d_cascuv1_bg != NULL) wgpuBindGroupRelease(g_3d_cascuv1_bg); g_3d_cascuv1_bg = ncu0; }
+    // Arc C part 21: the USER+uv1 variant's DEDICATED group installs alongside
+    // its siblings (NULL = the lane was not live during this rebuild).
+    if (nuu0 != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nuu0; }
     // Release the replaced user texture (the white default persists).
     if (oview != NULL) {
         wgpuTextureViewRelease(oview);
@@ -5497,7 +5570,11 @@ static int nh3d_atlas_samp_rebuild(const Nh3dHost *h, WGPUBindGroup *nb) {
     // non-live lane keeps its NULL group; it captures BOTH slot-0 cascade
     // views at bindings 3/4 + the effective atlas sampler at binding 2 - the
     // rebind helper reads the CURRENT overrides live).
-    for (int k = 0; k < 14; k++) nb[k] = NULL;
+    // Arc C part 21: the USER+uv1 variant's DEDICATED group joins as the
+    // FIFTEENTH entry (nb[14]; skip condition: g_3d_user_uv1_ready - a non-
+    // live lane keeps its NULL group; it captures the effective atlas sampler
+    // at binding 2 exactly like every other mesh-lane family member).
+    for (int k = 0; k < 15; k++) nb[k] = NULL;
     int gen0 = nh3d_error_gen();
     int ok = 1;
     if (g_3d_ready)            { nb[0] = nh3d_rebind_main(h, g_3d_shview); ok = ok && (nb[0] != NULL); }
@@ -5514,6 +5591,10 @@ static int nh3d_atlas_samp_rebuild(const Nh3dHost *h, WGPUBindGroup *nb) {
     if (ok && g_3d_tbnuv1_ready)   { nb[11] = nh3d_rebind_tbnuv1(h, g_3d_shview); ok = ok && (nb[11] != NULL); }
     if (ok && g_3d_pcf_uv1_ready)  { nb[12] = nh3d_rebind_pcf_uv1(h, g_3d_shview); ok = ok && (nb[12] != NULL); }
     if (ok && g_3d_casc_uv1_ready) { nb[13] = nh3d_rebind_casc_uv1(h, g_3d_shviewc[0][0], g_3d_shviewc[0][1]); ok = ok && (nb[13] != NULL); }
+    // Arc C part 21: the USER+uv1 variant's DEDICATED bind group (slot-0 view -
+    // the user-uv1 entry has no indexed-slot form; skip condition
+    // g_3d_user_uv1_ready - a non-live lane keeps its NULL group).
+    if (ok && g_3d_user_uv1_ready) { nb[14] = nh3d_rebind_useruv1(h, g_3d_shview); ok = ok && (nb[14] != NULL); }
     return (ok && nh3d_error_gen() == gen0) ? 1 : 0;
 }
 
@@ -5523,8 +5604,9 @@ static int nh3d_atlas_samp_rebuild(const Nh3dHost *h, WGPUBindGroup *nb) {
 // Arc C part 15: the twelfth pointer (the composed group) joins.
 // Arc C part 19: the thirteenth pointer (the PCF-uv1 group) joins.
 // Arc C part 20: the fourteenth pointer (the CASCADE-uv1 group) joins.
-static void nh3d_atlas_samp_release14(WGPUBindGroup *nb) {
-    for (int k = 0; k < 14; k++) {
+// Arc C part 21: the fifteenth pointer (the USER+uv1 group) joins.
+static void nh3d_atlas_samp_release15(WGPUBindGroup *nb) {
+    for (int k = 0; k < 15; k++) {
         if (nb[k] != NULL) wgpuBindGroupRelease(nb[k]);
     }
 }
@@ -5553,12 +5635,12 @@ int nh3d_set_atlas_sampler(const Nh3dHost *h, int wrap_s, int wrap_t, int min_fi
     WGPUSampler osamp = g_3d_samp_ovr;
     g_3d_samp_ovr = nsamp;
     // Step 3: rebuild every live capturing group (GATED window).
-    WGPUBindGroup nb[14];
+    WGPUBindGroup nb[15];
     if (!nh3d_atlas_samp_rebuild(h, nb)) {
         // Rollback: restore the global, release the rebuilt groups + the new
         // sampler; the OLD state was never touched.
         g_3d_samp_ovr = osamp;
-        nh3d_atlas_samp_release14(nb);
+        nh3d_atlas_samp_release15(nb);
         wgpuSamplerRelease(nsamp);
         return 1;
     }
@@ -5578,6 +5660,9 @@ int nh3d_set_atlas_sampler(const Nh3dHost *h, int wrap_s, int wrap_t, int min_fi
     if (nb[11] != NULL) { if (g_3d_tbn_uvbg != NULL) wgpuBindGroupRelease(g_3d_tbn_uvbg); g_3d_tbn_uvbg = nb[11]; }
     if (nb[12] != NULL) { if (g_3d_pcfuv1_bg != NULL) wgpuBindGroupRelease(g_3d_pcfuv1_bg); g_3d_pcfuv1_bg = nb[12]; }
     if (nb[13] != NULL) { if (g_3d_cascuv1_bg != NULL) wgpuBindGroupRelease(g_3d_cascuv1_bg); g_3d_cascuv1_bg = nb[13]; }
+    // Arc C part 21: the USER+uv1 variant's DEDICATED group installs alongside
+    // its siblings (NULL = the lane was not live during this rebuild).
+    if (nb[14] != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nb[14]; }
     // Step 5: release the replaced OVERRIDE sampler (NULL = the host-owned
     // default - never released; the groups no longer reference the old
     // override - step 4 released every capturing group that did).
@@ -5596,10 +5681,10 @@ int nh3d_clear_atlas_sampler(const Nh3dHost *h) {
     if (g_3d_samp_ovr == NULL) return 0;   // already default: no-op
     WGPUSampler osamp = g_3d_samp_ovr;
     g_3d_samp_ovr = NULL;
-    WGPUBindGroup nb[14];
+    WGPUBindGroup nb[15];
     if (!nh3d_atlas_samp_rebuild(h, nb)) {
         g_3d_samp_ovr = osamp;
-        nh3d_atlas_samp_release14(nb);
+        nh3d_atlas_samp_release15(nb);
         return 1;
     }
     if (nb[0] != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb[0]; }
@@ -5616,6 +5701,9 @@ int nh3d_clear_atlas_sampler(const Nh3dHost *h) {
     if (nb[11] != NULL) { if (g_3d_tbn_uvbg != NULL) wgpuBindGroupRelease(g_3d_tbn_uvbg); g_3d_tbn_uvbg = nb[11]; }
     if (nb[12] != NULL) { if (g_3d_pcfuv1_bg != NULL) wgpuBindGroupRelease(g_3d_pcfuv1_bg); g_3d_pcfuv1_bg = nb[12]; }
     if (nb[13] != NULL) { if (g_3d_cascuv1_bg != NULL) wgpuBindGroupRelease(g_3d_cascuv1_bg); g_3d_cascuv1_bg = nb[13]; }
+    // Arc C part 21: the USER+uv1 variant's DEDICATED group installs alongside
+    // its siblings (NULL = the lane was not live during this rebuild).
+    if (nb[14] != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nb[14]; }
     wgpuSamplerRelease(osamp);
     return 0;
 }
@@ -5646,13 +5734,13 @@ int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, i
     else if (kind == 2) { osamp = g_3d_slot_occ_samp; g_3d_slot_occ_samp = nsamp; }
     else                { osamp = g_3d_slot_emi_samp; g_3d_slot_emi_samp = nsamp; }
     // Step 3: rebuild every live capturing group (GATED window).
-    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0)) {
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0)) {
         if (kind == 0)      { g_3d_slot_mr_samp = osamp; }
         else if (kind == 1) { g_3d_slot_nrm_samp = osamp; }
         else if (kind == 2) { g_3d_slot_occ_samp = osamp; }
         else                { g_3d_slot_emi_samp = osamp; }
-        nh3d_slot_release9(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0);
+        nh3d_slot_release10(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0);
         wgpuSamplerRelease(nsamp);
         return 1;
     }
@@ -5666,6 +5754,9 @@ int nh3d_set_slot_sampler(const Nh3dHost *h, int kind, int wrap_s, int wrap_t, i
     if (ntu0 != NULL) { if (g_3d_tbn_uvbg != NULL) wgpuBindGroupRelease(g_3d_tbn_uvbg); g_3d_tbn_uvbg = ntu0; }
     if (npc0 != NULL) { if (g_3d_pcfuv1_bg != NULL) wgpuBindGroupRelease(g_3d_pcfuv1_bg); g_3d_pcfuv1_bg = npc0; }
     if (ncu0 != NULL) { if (g_3d_cascuv1_bg != NULL) wgpuBindGroupRelease(g_3d_cascuv1_bg); g_3d_cascuv1_bg = ncu0; }
+    // Arc C part 21: the USER+uv1 variant's DEDICATED group installs alongside
+    // its siblings (NULL = the lane was not live during this rebuild).
+    if (nuu0 != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nuu0; }
     // Step 5: release the replaced OVERRIDE sampler (NULL = host-owned default).
     if (osamp != NULL) wgpuSamplerRelease(osamp);
     return 0;
@@ -5688,13 +5779,13 @@ int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind) {
     else if (kind == 1) { g_3d_slot_nrm_samp = NULL; }
     else if (kind == 2) { g_3d_slot_occ_samp = NULL; }
     else                { g_3d_slot_emi_samp = NULL; }
-    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL;
-    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0)) {
+    WGPUBindGroup nb0 = NULL, nb1 = NULL, np0 = NULL, np1 = NULL, nt0 = NULL, nu0 = NULL, ntu0 = NULL, npc0 = NULL, ncu0 = NULL, nuu0 = NULL;
+    if (!nh3d_slot_rebuild(h, &nb0, &nb1, &np0, &np1, &nt0, &nu0, &ntu0, &npc0, &ncu0, &nuu0)) {
         if (kind == 0)      { g_3d_slot_mr_samp = cur; }
         else if (kind == 1) { g_3d_slot_nrm_samp = cur; }
         else if (kind == 2) { g_3d_slot_occ_samp = cur; }
         else                { g_3d_slot_emi_samp = cur; }
-        nh3d_slot_release9(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0);
+        nh3d_slot_release10(nb0, nb1, np0, np1, nt0, nu0, ntu0, npc0, ncu0, nuu0);
         return 1;
     }
     if (nb0 != NULL) { if (g_3d_bg != NULL) wgpuBindGroupRelease(g_3d_bg); g_3d_bg = nb0; }
@@ -5706,6 +5797,9 @@ int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind) {
     if (ntu0 != NULL) { if (g_3d_tbn_uvbg != NULL) wgpuBindGroupRelease(g_3d_tbn_uvbg); g_3d_tbn_uvbg = ntu0; }
     if (npc0 != NULL) { if (g_3d_pcfuv1_bg != NULL) wgpuBindGroupRelease(g_3d_pcfuv1_bg); g_3d_pcfuv1_bg = npc0; }
     if (ncu0 != NULL) { if (g_3d_cascuv1_bg != NULL) wgpuBindGroupRelease(g_3d_cascuv1_bg); g_3d_cascuv1_bg = ncu0; }
+    // Arc C part 21: the USER+uv1 variant's DEDICATED group installs alongside
+    // its siblings (NULL = the lane was not live during this rebuild).
+    if (nuu0 != NULL) { if (g_3d_useruv1_bg != NULL) wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = nuu0; }
     wgpuSamplerRelease(cur);
     return 0;
 }
@@ -6992,35 +7086,41 @@ int nh3d_draw_mesh_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
             // MRT > USER > cascade > PCF > alpha; PBR is OFF here). MRT ON ->
             // the MRT-uv1 composition (top precedence - the MRT stage replaces
             // the fragment stage AND adds the auxiliary attachment). USER knob
-            // ON -> its composition remains DEFERRED (the header's feasibility
-            // matrix (e): contract-blocked - the engine cannot inject the
-            // gated-base-sample semantics into user-authored fragment code, and
-            // the naive composition hits the binding-order silent-wrong class;
-            // needs its own prelude-contract arc) - the draw falls through to
-            // the binary uv1 variant VERBATIM (the R143 behavior: the knob
-            // stays ignored while uv1 consumption runs, the documented
-            // knob-exclusion pattern). Arc C part 19 LIFTED the PCF deferral:
-            // PCF ON (with no higher knob) -> the PCF-uv1 composition (the
-            // DEDICATED 8-entry layout - PCFP has no home in the shared uv1
-            // layout; the new resize capture site landed with it). Arc C part
-            // 20 LIFTED the CASCADE deferral: cascade ON (with no higher knob)
-            // -> the CASCADE-uv1 composition (the DEDICATED 9-entry layout -
-            // TWO cascade depth views + CascU have no home in the shared uv1
-            // layout; the new resize capture site mirrors the sites 11/12
-            // cascade rebind shape). alpha < 1.0 with NO higher knob -> the
-            // ALPHA-uv1 composition (the R135 transparency conventions over
-            // the gated base sample). Else the binary uv1 variant (the R143
-            // default). EVERY pre-part-18 combination is byte-identical by
+            // ON -> Arc C part 21 LIFTED the deferral: the USER+uv1
+            // prelude-contract extension (the R144 feasibility matrix (e) -
+            // the engine PROVIDES the uv1 interpolant + the UvcU flags for the
+            // user shader to CONSUME per the documented contract; the DEDICATED
+            // 14-entry layout preserves the user prelude's documented main
+            // binding order - the binding-order hazard RESOLVED by construction,
+            // the part-21 P0 probe's verdict). alpha < 1.0 with NO higher knob
+            // -> the ALPHA-uv1 composition (the R135 transparency conventions
+            // over the gated base sample). Else the binary uv1 variant (the
+            // R143 default). EVERY pre-part-18 combination is byte-identical by
             // construction: the BV/BU witnesses run alpha 1.0 + MRT off, so
-            // they keep taking the R143 fall-through.
+            // they keep taking the R143 fall-through. Arc C part 19 LIFTED the
+            // PCF deferral: PCF ON (with no higher knob) -> the PCF-uv1
+            // composition (the DEDICATED 8-entry layout - PCFP has no home in
+            // the shared uv1 layout; the new resize capture site landed with
+            // it). Arc C part 20 LIFTED the CASCADE deferral: cascade ON (with
+            // no higher knob) -> the CASCADE-uv1 composition (the DEDICATED
+            // 9-entry layout - TWO cascade depth views + CascU have no home in
+            // the shared uv1 layout; the new resize capture site mirrors the
+            // sites 11/12 cascade rebind shape).
             if (g_3d_mrt_on) {
                 return nh3d_draw_mesh_mrt_uv1(h, verts, nv, idx, ni, view_proj, light, ambient, clear_first, bin_base_on);
             }
             if (g_3d_user_on) {
-                // USER stage STILL DEFERRED (contract-blocked - the R144
-                // feasibility matrix (e)); the R143 fall-through (the binary
-                // uv1 variant; the knob stays ignored - documented).
-                return nh3d_draw_mesh_binuv1(h, verts, nv, idx, ni, view_proj, light, ambient, clear_first, bin_base_on);
+                // Arc C part 21: USER ON -> the USER+uv1 composition (the
+                // prelude-contract extension: the extended prelude provides the
+                // uv1 interpolant + UvcU@15 over the DEDICATED 14-entry layout
+                // - the MAIN binding order preserved, the binding-order hazard
+                // resolved; the user's fs_user CONSUMES i.uv1/uvc.base_uv1 per
+                // the documented contract - the engine cannot inject the
+                // gated-base semantics into user code, R144's finding (1)
+                // realized as PROVIDE-not-inject). The draw fails closed
+                // (rc 1) when the lane's lazy compile refuses (the same
+                // requested-but-failed discipline as every other lane).
+                return nh3d_draw_mesh_user_uv1(h, verts, nv, idx, ni, view_proj, light, ambient, clear_first, bin_base_on);
             }
             // Arc C part 20: cascade ON -> the CASCADE-uv1 composition (the
             // gated base sample + the per-fragment range selection + boundary
@@ -8861,6 +8961,474 @@ static int nh3d_draw_mesh_casc_uv1(const Nh3dHost *h, const float *verts, uint64
     return 0;
 }
 
+// ---- Arc C part 21: USER+uv1 PRELUDE-CONTRACT EXTENSION (the shader arc's
+// LAST deferred stage-knob composition post-R146) ----------------------------
+// See render3d_common.h's ARC-C-PART-21 section for the full sign-off record.
+// THE R144 FINDING THIS PART REALIZES (feasibility matrix (e)): the engine
+// CANNOT inject the gated-base-sample semantics into user-authored fragment
+// code - the composition could only PROVIDE the uv1 interpolant + the UvcU
+// flags for the user shader to CONSUME itself (a prelude-contract EXTENSION,
+// not a composition); and the naive composition over the shared uv1 layout
+// hits the binding-order silent-wrong class (the uv1 layout swaps MatU@5/
+// BiasU@6 vs the user prelude's documented main order - a user reading
+// biasu@5 would read MatU bytes). The P0 probe (real Metal / vendored v29,
+// throwaway standalone, deleted after landing) witnessed BOTH halves of the
+// hazard: a biasu-only user source bound through the uv1-ORDER mapping renders
+// SILENTLY WRONG bytes (biasu.bias <- matu.ar; NO validation error fires - the
+// 64B bound buffer covers the 4B expectation), while the 64B-expectation side
+// (matu@6 over an 8B BiasU buffer) IS caught at encoder finish via the counter
+// gate (NON-NULL handle - the R117 discipline load-bearing; submitting the
+// dirty command buffer is the Path-B abort class the probe re-hit during
+// development). The RESOLUTION is structural: the DEDICATED 14-entry layout
+// below preserves the MAIN binding order (BiasU@5/MatU@6) exactly, so the
+// user prelude's documented contract holds by construction - the contract
+// fixes the bind-group mapping, NOT validation luck.
+// THE CONTRACT (documented for user-shader authors):
+//   - The extended prelude (below) = kUserShaderPrelude's declarations
+//     VERBATIM (bindings 0-5: vp/tex/samp/shadow_tex/csamp/biasu - the MAIN
+//     order) + the UvcU struct + the binding-15 declaration + the stride-60
+//     VsIn additions (tan@3/uv1@4/flag@5 - DECLARED; tan/flag NOT forwarded,
+//     the part-14 precedent - the gate runs C-SIDE at mesh granularity) + the
+//     uv1 VsOut interpolant (@location(3)) + vs_mesh_user_uv1 (forwards uv1).
+//   - The user's registered source STILL supplies @fragment fn fs_user(i:
+//     VsOut) -> @location(0) vec4f. The extended VsOut's NEW uv1 field is
+//     ADDITIVE: pre-existing user sources compile UNCHANGED (they simply do
+//     not read i.uv1) - the backward-compatibility the contract promises.
+//   - The user CONSUMES the provision per the documented shape: the gated-base
+//     sampling is the USER's own code - `var btex = white; if (uvc.base_uv1 >
+//     0.5) { btex = textureSample(tex, samp, i.uv1); }` - the engine PROVIDES
+//     the interpolant + the flag, the user OWNS the gate (R144's framing
+//     realized; the INERT guarantee holds for shaders following the documented
+//     shape - the flag exists precisely so consumers CAN express it).
+//   - Available bindings beyond the prelude's declarations (the subset-binding
+//     precedent): MatU@6 (self-declare the struct + the binding - the probe's
+//     witness source does exactly this), the MR/OCC/EMI slot textures @7/8/9 +
+//     their samplers @11/12/13 (the main layout's entry set rides along for
+//     contract parity between the two USER lanes). Bindings 10/14 stay ABSENT
+//     exactly like the main layout (nrm_tex/nrm_samp remain the composed tan+
+//     uv1 variant's family) - a user source declaring them REFUSES fail-closed
+//     (the probe's E1 class: counter-gated pipeline-creation refusal, NON-NULL
+//     handle released, never used).
+//   - The draw entry's routing rule guarantees the structural gate: base-only
+//     requests with a FAILED mesh gate PROCEED INERT (the UvcU base field
+//     rides 0.0 - the user shader's documented gate skips the sample -> the
+//     white literal, NEVER a uv0 landing); slot requests with PBR OFF refuse
+//     upstream (unchanged R140/R141 discipline).
+// RESOURCE SHARING: the stride-60 vertex buffer (g_3d_uvbuf) + the UvcU
+// uniform (g_3d_uvcub) ride nh3d_uv1_ensure (the binuv1 DRY precedent - the
+// one-time lazy waste of the sibling pipelines is the accepted class). The
+// DEDICATED bind group joins the resize rebuild list across the three paths
+// (scene-resize site 19 + the slot-rebuild tenth pointer + the atlas-sampler-
+// rebuild fifteenth entry - the part-19/20 re-entry pattern). SEPARATE source
+// string (the kMesh3dBinUv1Wgsl isolation precedent): kUserShaderPrelude and
+// every built-in module string are NEVER touched, so every pre-existing
+// consumer is byte-identical by construction. NO public symbol or signature
+// changes (the routing is internal to nh3d_draw_mesh_uv1; the new functions
+// are static) - NO per-host replication and NO ffi.symbols allowlist change
+// (the R102/R104 audits vacuous here, the part-17/18 finding generalized).
+// DEVICE LIMITS re-measured by the probe: maxInterStageShaderVariables 16 >=
+// the extended VsOut's 11 user-defined components (nrm3 + uv2 + lsp4 + uv1_2
+// - identical to the binary shape's); maxVertexAttributes 16 >= 6;
+// maxVertexBufferArrayStride 2048 >= 60; maxBindGroups 4 >= 1.
+
+// The EXTENDED user prelude (the contract above). kUserShaderPrelude's
+// declarations VERBATIM (bindings 0-5 + the VP/BiasU structs) + the stride-60
+// VsIn additions + the uv1 VsOut interpolant + the UvcU struct/@15 declaration
+// + the uv1-forwarding vertex stage (vs_mesh_user_uv1 - the kUserShaderPrelude
+// vs_mesh body with ONE addition: o.uv1 = i.uv1). The user's registered source
+// appends after this (nh3d_user_uv1_ensure concatenates with a newline
+// separator, exactly like nh3d_user_ensure).
+static const char kUserUv1Prelude[] =
+    "struct VsIn { @location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) uv: vec2f, @location(3) tan: vec4f, @location(4) uv1: vec2f, @location(5) uv1f: f32 };\n"
+    "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f, @location(3) uv1: vec2f };\n"
+    "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
+    "struct BiasU { bias: f32 };\n"
+    // UvcU: the SAME 20B five-field layout as the part-14/16 variants (the
+    // C-side upload order matches exactly). The user shader consumes the
+    // fields per the documented contract (the base_uv1 gate above; the slot
+    // flags ride 0 on this lane - slot requests refuse upstream when PBR is
+    // OFF, so they carry no information here).
+    "struct UvcU { mr_uv1: f32, occ_uv1: f32, emi_uv1: f32, pad: f32, base_uv1: f32 };\n"
+    "@group(0) @binding(0) var<uniform> vp: VP;\n"
+    "@group(0) @binding(1) var tex: texture_2d<f32>;\n"
+    "@group(0) @binding(2) var samp: sampler;\n"
+    "@group(0) @binding(3) var shadow_tex: texture_depth_2d;\n"
+    "@group(0) @binding(4) var csamp: sampler_comparison;\n"
+    // THE BINDING ORDER IS THE MAIN PIPELINE'S (BiasU@5) - the user prelude's
+    // documented contract, PRESERVED by the dedicated layout below (the
+    // binding-order hazard resolved by construction; the probe's F3a pair is
+    // the defense witness).
+    "@group(0) @binding(5) var<uniform> biasu: BiasU;\n"
+    "@group(0) @binding(15) var<uniform> uvc: UvcU;\n"
+    "@vertex fn vs_mesh_user_uv1(i: VsIn) -> VsOut {\n"
+    "    var o: VsOut;\n"
+    "    o.clip = vp.m * vec4f(i.pos, 1.0);\n"
+    "    o.nrm = i.nrm;\n"
+    "    o.uv = i.uv;\n"
+    "    o.lsp = vp.lvp * vec4f(i.pos, 1.0);\n"
+    "    o.uv1 = i.uv1;\n"
+    "    return o;\n"
+    "}\n";
+
+/// Arc C part 21: the gated lazy compile of the USER+uv1 variant (INTERNAL).
+/// Builds the combined source (extended prelude + the REGISTERED user fragment
+/// - the same g_3d_user_src the plain USER lane compiles), creates the shader
+/// module + the DEDICATED 14-entry layout + the render pipeline + the DEDICATED
+/// bind group through the error-counter gate, and stores the result. Idempotent;
+/// returns 0 on refusal/failure (caller fails closed - the draw refuses, rc 1)
+/// or when the lane is latched-failed for the current registration.
+/// g_3d_user_uv1_ready is set LAST so a partial failure can never expose a
+/// half-built state (the invariant "bg != NULL implies ready" survives: the
+/// group is created BEFORE the flag, and nh3d_set_user_shader releases the
+/// group + resets the flag together). The MODULE/PIPELINE failures LATCH (the
+/// plain USER lane's per-registration policy - one diagnostic per bad source,
+/// the flood-bounding); the layout/group failures do NOT (device-loss class -
+/// the plain USER lane's pipeline-layout precedent; the layout object is
+/// NULL-guarded so a retry never leaks a second one). PRECONDITION:
+/// nh3d_ensure(h) succeeded (via the nh3d_uv1_ensure route). Called ONLY from
+/// nh3d_draw_mesh_user_uv1 when the USER knob is ON with a base-only uv1
+/// request - the default path never reaches it.
+static int nh3d_user_uv1_ensure(const Nh3dHost *h) {
+    if (g_3d_user_uv1_ready) return 1;
+    if (g_3d_user_uv1_failed) return 0;   // latch: one diagnostic per registration
+    // The shared stride-60 vertex buffer + UvcU uniform (+ the site-15 resize
+    // rebuild for the shared uv1 group - the binuv1 DRY route).
+    if (!nh3d_uv1_ensure(h)) return 0;
+    if (h->scene_view == NULL || h->atlas_view == NULL || h->sampler == NULL) return 0;
+    if (g_3d_ubuf == NULL || g_3d_shview == NULL || g_3d_svsamp == NULL) return 0;
+    if (g_3d_biasub == NULL || g_3d_matub == NULL) return 0;
+    // Defense-in-depth (never NULL after nh3d_ensure's white ensure).
+    if (g_3d_slot_mr_view == NULL || g_3d_slot_occ_view == NULL || g_3d_slot_emi_view == NULL) return 0;
+    if (g_3d_uvcub == NULL) return 0;
+    if (g_3d_user_src == NULL || g_3d_user_src_len == 0) return 0;
+    // Combined source: extended prelude + '\n' + user fragment (the heap
+    // buffer + the FFI length form exactly like nh3d_user_ensure).
+    size_t plen = strlen(kUserUv1Prelude);
+    size_t clen = plen + 1 + (size_t)g_3d_user_src_len;
+    char *combined = (char *)malloc(clen + 1);
+    if (combined == NULL) return 0;
+    memcpy(combined, kUserUv1Prelude, plen);
+    combined[plen] = '\n';
+    memcpy(combined + plen + 1, g_3d_user_src, (size_t)g_3d_user_src_len);
+    combined[clen] = '\0';
+    // GATED module creation (the Phase-0 contract: v29 may return NON-NULL
+    // even on failure - the counter delta is the fail-closed signal; a dirty
+    // window releases the handle - probe-verified safe - and fails closed).
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = combined;
+    wsl.code.length = clen;
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-user-shader-uv1");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        free(combined);
+        // LATCH (the plain USER lane's policy verbatim): the compile of THIS
+        // registration failed - no per-frame retry churn; a successful
+        // set_user_shader resets it.
+        g_3d_user_uv1_failed = 1;
+        return 0;
+    }
+    // The DEDICATED 14-entry layout: the MAIN layout's entry set VERBATIM
+    // (nh3d_ensure's be[] shapes - same types/visibility/order; binding 0
+    // keeps Vertex|Fragment because vs_mesh_user_uv1 AND fs_user both read the
+    // VP uniform) + UvcU@15 (the multi-UV family convention; the binding-5/6
+    // entry shape verbatim). THE MAIN ORDER IS PRESERVED (BiasU@5/MatU@6) -
+    // the binding-order hazard resolved by construction. Bindings 10/14 stay
+    // ABSENT exactly like the main layout. NULL-guarded (a retry after a
+    // device-loss-class failure never leaks a second layout object). Layout
+    // creation is CPU-side descriptor validation (fixed valid entries): the
+    // counter gate still runs (the house pattern), a NULL return fails closed.
+    if (g_3d_useruv1_blay == NULL) {
+        WGPUBindGroupLayoutEntry be[14];
+        be[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment,
+            .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+        be[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
+            .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+        be[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
+            .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+        be[3] = (WGPUBindGroupLayoutEntry){ .binding = 3, .visibility = WGPUShaderStage_Fragment,
+            .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D } };
+        be[4] = (WGPUBindGroupLayoutEntry){ .binding = 4, .visibility = WGPUShaderStage_Fragment,
+            .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Comparison } };
+        be[5] = (WGPUBindGroupLayoutEntry){ .binding = 5, .visibility = WGPUShaderStage_Fragment,
+            .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+        be[6] = (WGPUBindGroupLayoutEntry){ .binding = 6, .visibility = WGPUShaderStage_Fragment,
+            .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+        be[7] = (WGPUBindGroupLayoutEntry){ .binding = 7, .visibility = WGPUShaderStage_Fragment,
+            .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+        be[8] = (WGPUBindGroupLayoutEntry){ .binding = 8, .visibility = WGPUShaderStage_Fragment,
+            .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+        be[9] = (WGPUBindGroupLayoutEntry){ .binding = 9, .visibility = WGPUShaderStage_Fragment,
+            .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+        be[10] = (WGPUBindGroupLayoutEntry){ .binding = 11, .visibility = WGPUShaderStage_Fragment,
+            .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+        be[11] = (WGPUBindGroupLayoutEntry){ .binding = 12, .visibility = WGPUShaderStage_Fragment,
+            .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+        be[12] = (WGPUBindGroupLayoutEntry){ .binding = 13, .visibility = WGPUShaderStage_Fragment,
+            .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+        be[13] = (WGPUBindGroupLayoutEntry){ .binding = 15, .visibility = WGPUShaderStage_Fragment,
+            .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+        WGPUBindGroupLayoutDescriptor bld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+        bld.entries = be; bld.entryCount = 14;
+        WGPUBindGroupLayout blay = wgpuDeviceCreateBindGroupLayout(h->device, &bld);
+        if (blay == NULL || nh3d_error_gen() != gen0) return 0;
+        // Store the layout for the resize path's bind-group rebuild
+        // (g_3d_useruv1_bg captures g_3d_shview at binding 3 - the part-21
+        // resize audit site 19).
+        g_3d_useruv1_blay = blay;
+    }
+    // A pipeline layout over the DEDICATED layout (a fresh object per ensure -
+    // the binuv1 shape; multiple pipeline layouts over one bind-group layout
+    // are legal; the pipeline holds its own reference).
+    WGPUPipelineLayoutDescriptor pld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pld.bindGroupLayoutCount = 1; pld.bindGroupLayouts = &g_3d_useruv1_blay;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pld);
+    if (play == NULL || nh3d_error_gen() != gen0) {
+        wgpuShaderModuleRelease(mod);
+        free(combined);
+        return 0;
+    }
+    // Stride-60 vertex state: SIX attributes (the mesh_flatten_uv1 layout -
+    // IDENTICAL to the part-17/18/19/20 variants' states; every declared
+    // location covered by the vertex state, the uncovered-location refusal
+    // class honored - the probe's E2 re-confirmed it for the extended VsIn).
+    WGPUVertexAttribute va[6];
+    va[0] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 0,  .shaderLocation = 0 };
+    va[1] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1 };
+    va[2] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2 };
+    va[3] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x4, .offset = 32, .shaderLocation = 3 };
+    va[4] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32x2, .offset = 48, .shaderLocation = 4 };
+    va[5] = (WGPUVertexAttribute){ .format = WGPUVertexFormat_Float32,   .offset = 56, .shaderLocation = 5 };
+    WGPUVertexBufferLayout vbl = WGPU_VERTEX_BUFFER_LAYOUT_INIT;
+    vbl.arrayStride = 60; vbl.stepMode = WGPUVertexStepMode_Vertex;
+    vbl.attributeCount = 6; vbl.attributes = va;
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_mesh_user_uv1");
+    vstate.bufferCount = 1; vstate.buffers = &vbl;
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3(NH3D_USER_FS_ENTRY);
+    fstate.targetCount = 1; fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-user-uv1");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_Back;
+    rpd.primitive.frontFace = WGPUFrontFace_CCW;
+    // Depth-stencil state: IDENTICAL to the plain USER variant (the same pass
+    // shape with the SAME attachments - a mismatch would sit on a validation
+    // edge; v29 requires the format declared, stencil stays explicitly
+    // disabled per the main pipeline's documented pattern).
+    WGPUDepthStencilState dss = WGPU_DEPTH_STENCIL_STATE_INIT;
+    dss.format = WGPUTextureFormat_Depth32Float;
+    dss.depthWriteEnabled = WGPUOptionalBool_True;
+    dss.depthCompare = WGPUCompareFunction_Less;
+    WGPUStencilFaceState sf = { .compare = WGPUCompareFunction_Never,
+        .failOp = WGPUStencilOperation_Keep, .depthFailOp = WGPUStencilOperation_Keep,
+        .passOp = WGPUStencilOperation_Keep };
+    dss.stencilFront = sf;
+    dss.stencilBack = sf;
+    dss.stencilReadMask = 0;
+    dss.stencilWriteMask = 0;
+    rpd.depthStencil = &dss;
+    int gen1 = nh3d_error_gen();
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod);
+        free(combined);
+        // LATCH (same policy as the module gate above).
+        g_3d_user_uv1_failed = 1;
+        return 0;
+    }
+    // Clean window: the pipeline holds its own module reference - release our
+    // handle (the module stays alive through the pipeline).
+    wgpuShaderModuleRelease(mod);
+    free(combined);
+    // The DEDICATED bind group: nh3d_rebind_main's entry shape VERBATIM (the
+    // MAIN mapping - BiasU@5 = g_3d_biasub, MatU@6 = g_3d_matub, the slot
+    // views read LIVE) + binding 15 = the shared STATIC UvcU buffer (the
+    // contents ride the per-draw upload). THE ENTRY ORDER MIRRORS THE LAYOUT
+    // EXACTLY (the R143 MatU@5/BiasU@6 silent-wrong class: the layout above is
+    // the single source of truth; the probe's F3a pair witnesses the swap).
+    // Failure here is the device-loss class (NOT latched - the plain USER
+    // lane's pipeline-layout precedent): release the pipeline, fail closed.
+    WGPUBindGroupEntry ge[14];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = g_3d_shview };
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_matub, .offset = 0, .size = 64 };
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .textureView = g_3d_slot_mr_view };
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_occ_view };
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };
+    ge[10] = (WGPUBindGroupEntry){ .binding = 11, .sampler = nh3d_eff_slot_samp(h, 0) };
+    ge[11] = (WGPUBindGroupEntry){ .binding = 12, .sampler = nh3d_eff_slot_samp(h, 2) };
+    ge[12] = (WGPUBindGroupEntry){ .binding = 13, .sampler = nh3d_eff_slot_samp(h, 3) };
+    ge[13] = (WGPUBindGroupEntry){ .binding = 15, .buffer = g_3d_uvcub, .offset = 0, .size = 20 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_3d_useruv1_blay; bgd.entries = ge; bgd.entryCount = 14;
+    int gen2 = nh3d_error_gen();
+    g_3d_useruv1_bg = wgpuDeviceCreateBindGroup(h->device, &bgd);
+    if (g_3d_useruv1_bg == NULL || nh3d_error_gen() != gen2) {
+        if (g_3d_useruv1_bg != NULL) { wgpuBindGroupRelease(g_3d_useruv1_bg); g_3d_useruv1_bg = NULL; }
+        wgpuRenderPipelineRelease(pipe);
+        return 0;
+    }
+    g_3d_pipe_user_uv1 = pipe;
+    g_3d_user_uv1_ready = 1;   // set LAST (the half-built-state discipline)
+    return 1;
+}
+
+/// Arc C part 21: rebuild the USER+uv1 variant's DEDICATED bind group (the
+/// resize path's step-2 shape; mirrors nh3d_rebind_main's entries EXACTLY -
+/// the MAIN mapping preserved - plus binding 15 = the shared STATIC UvcU
+/// buffer; the contents ride the per-draw upload, so no recapture concern
+/// beyond the entry itself). Returns NULL on any precondition failure (the
+/// caller's skip condition: a non-live lane keeps its NULL group).
+static WGPUBindGroup nh3d_rebind_useruv1(const Nh3dHost *h, WGPUTextureView nview) {
+    if (!g_3d_user_uv1_ready || g_3d_useruv1_blay == NULL) return NULL;
+    if (g_3d_ubuf == NULL || h->atlas_view == NULL || h->sampler == NULL) return NULL;
+    if (nview == NULL || g_3d_svsamp == NULL || g_3d_biasub == NULL || g_3d_matub == NULL) return NULL;
+    if (g_3d_slot_mr_view == NULL || g_3d_slot_occ_view == NULL || g_3d_slot_emi_view == NULL) return NULL;
+    if (g_3d_uvcub == NULL) return NULL;
+    WGPUBindGroupEntry ge[14];
+    ge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = g_3d_ubuf, .offset = 0, .size = 144 };
+    ge[1] = (WGPUBindGroupEntry){ .binding = 1, .textureView = h->atlas_view };
+    ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = nh3d_eff_samp(h) };
+    ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = nview };
+    ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
+    ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_matub, .offset = 0, .size = 64 };
+    ge[7] = (WGPUBindGroupEntry){ .binding = 7, .textureView = g_3d_slot_mr_view };
+    ge[8] = (WGPUBindGroupEntry){ .binding = 8, .textureView = g_3d_slot_occ_view };
+    ge[9] = (WGPUBindGroupEntry){ .binding = 9, .textureView = g_3d_slot_emi_view };
+    ge[10] = (WGPUBindGroupEntry){ .binding = 11, .sampler = nh3d_eff_slot_samp(h, 0) };
+    ge[11] = (WGPUBindGroupEntry){ .binding = 12, .sampler = nh3d_eff_slot_samp(h, 2) };
+    ge[12] = (WGPUBindGroupEntry){ .binding = 13, .sampler = nh3d_eff_slot_samp(h, 3) };
+    ge[13] = (WGPUBindGroupEntry){ .binding = 15, .buffer = g_3d_uvcub, .offset = 0, .size = 20 };
+    WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    bgd.layout = g_3d_useruv1_blay; bgd.entries = ge; bgd.entryCount = 14;
+    return wgpuDeviceCreateBindGroup(h->device, &bgd);
+}
+
+/// Arc C part 21: the USER+uv1 draw helper (internal; reached ONLY from
+/// nh3d_draw_mesh_uv1's base-only routing branch when the USER knob is ON and
+/// no higher knob runs). Mirrors nh3d_draw_mesh_binuv1's shapes EXACTLY (the
+/// VP/BiasU/MatU/UvcU uploads, the clear_first light-target black clear, the
+/// depth-carrying pass) with TWO deltas: (1) the pipeline is g_3d_pipe_user_uv1
+/// and the bind group is the DEDICATED g_3d_useruv1_bg (the MAIN mapping -
+/// BiasU@5/MatU@6 - the binding-order contract); (2) the MatU cam* fields ride
+/// ZERO like the binary stage's (the user stage's vocabulary matches the
+/// binary stage's - i.nrm/i.uv/i.lsp + the PROVIDED uvc/biasu/matu; NO vp_cam
+/// solve - the camera position stays out of the USER lane's reach, the plain
+/// USER lane's behavior unchanged). `verts` is the stride-60 stream; `base_on`
+/// is the per-draw base-uv1 field value (computed ONCE by the routing rule -
+/// the user shader CONSUMES it through the documented uvc.base_uv1 gate).
+/// Returns 0 on success, 1 on refusal/failure. Single-threaded-main assumption
+/// matches the lane.
+static int nh3d_draw_mesh_user_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
+                                   const uint16_t *idx, uint64_t ni, const float *view_proj,
+                                   const float *light, float ambient, int clear_first, int base_on) {
+    if (!nh3d_user_uv1_ensure(h)) return 1;
+    // Defensive (the invariant: ready implies the group exists - ensure
+    // creates it before setting the flag; set_user_shader resets both).
+    if (g_3d_useruv1_bg == NULL) return 1;
+    wgpuQueueWriteBuffer(h->queue, g_3d_uvbuf, 0, verts, (size_t)(nv * 60));
+    wgpuQueueWriteBuffer(h->queue, g_3d_ibuf, 0, idx, (size_t)(ni * 2));
+    // VP uniform (the 144B lane layout - identical to nh3d_draw_mesh_binuv1).
+    float ub[36];
+    memcpy(ub, view_proj, 64u);
+    float lvp[16];
+    nh3d_shadow_viewproj_at(0, lvp);
+    memcpy(ub + 16, lvp, 64u);
+    ub[32] = light[0]; ub[33] = light[1]; ub[34] = light[2];
+    ub[35] = ambient;
+    wgpuQueueWriteBuffer(h->queue, g_3d_ubuf, 0, ub, 144u);
+    // BiasU (slot 0's bias - the uv1 entry is slot-0 only).
+    float bu[2];
+    bu[0] = g_3d_shl_bias[0];
+    bu[1] = 0.0f;
+    wgpuQueueWriteBuffer(h->queue, g_3d_biasub, 0, bu, 8u);
+    // MatU (the shared 64B upload - the SAME order as every other variant; the
+    // cam* fields ride ZERO - the user stage ignores them, no vp_cam solve).
+    float mu[16];
+    mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = g_3d_mat_alpha;
+    mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = g_3d_mat_occ_strength; mu[7] = g_3d_mat_nrm_scale;
+    mu[8] = 0.0f;            mu[9] = 0.0f;            mu[10] = 0.0f;          mu[11] = 0.0f;
+    mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = (float)g_3d_mat_unlit;
+    wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
+    // UvcU (the routing flags - uploaded PER DRAW; the 0.0/1.0 encoding matches
+    // the documented contract's > 0.5 test exactly). The FOUR slot flags + pad
+    // ride 0 (this lane carries base-only requests - slot requests refuse
+    // upstream when PBR is OFF); the FIFTH field (@16) carries the base signal
+    // the user shader CONSUMES through its documented gate.
+    float uvc[5];
+    uvc[0] = 0.0f;
+    uvc[1] = 0.0f;
+    uvc[2] = 0.0f;
+    uvc[3] = 0.0f;
+    uvc[4] = (base_on != 0) ? 1.0f : 0.0f;
+    wgpuQueueWriteBuffer(h->queue, g_3d_uvcub, 0, uvc, 20u);
+    if (clear_first) {
+        // The light-target black clear (the nh3d_draw_mesh_binuv1 shape verbatim).
+        WGPUCommandEncoderDescriptor ced0 = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+        WGPUCommandEncoder enc0 = wgpuDeviceCreateCommandEncoder(h->device, &ced0);
+        WGPURenderPassColorAttachment cad0 = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        cad0.view = h->light_view;
+        cad0.loadOp = WGPULoadOp_Clear;
+        cad0.storeOp = WGPUStoreOp_Store;
+        cad0.clearValue = (WGPUColor){ 0.0f, 0.0f, 0.0f, 1.0f };
+        WGPURenderPassDescriptor rpd0 = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd0.colorAttachmentCount = 1;
+        rpd0.colorAttachments = &cad0;
+        WGPURenderPassEncoder rp0 = wgpuCommandEncoderBeginRenderPass(enc0, &rpd0);
+        wgpuRenderPassEncoderEnd(rp0);
+        WGPUCommandBufferDescriptor cbd0 = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd0 = wgpuCommandEncoderFinish(enc0, &cbd0);
+        wgpuQueueSubmit(h->queue, 1, &cmd0);
+    }
+    WGPULoadOp lop = clear_first ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad.view = h->scene_view;
+    cad.loadOp = lop;
+    cad.storeOp = WGPUStoreOp_Store;
+    cad.clearValue = (WGPUColor){ 0.012f, 0.012f, 0.024f, 1.0f };
+    WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+    dsa.view = g_3d_dview;
+    dsa.depthLoadOp = clear_first ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    dsa.depthStoreOp = WGPUStoreOp_Store;
+    dsa.depthClearValue = 1.0f;
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &cad;
+    // THE PASS CARRIES THE DEPTH ATTACHMENT (the probe's panic class: a
+    // depth-stated pipeline without the matching attachment aborts at submit).
+    rpd.depthStencilAttachment = &dsa;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    wgpuRenderPassEncoderSetPipeline(rp, g_3d_pipe_user_uv1);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_useruv1_bg, 0, NULL);
+    wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_ibuf, WGPUIndexFormat_Uint16, 0, (size_t)(ni * 2));
+    wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_uvbuf, 0, (size_t)(nv * 60));
+    wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)ni, 1, 0, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}
+
 // ---- Arc C part 15: COMPOSED tan+uv1 shader variant (the kind-1 re-entry
 // path; the shader arc's top remaining item post-R140) --------------------------------
 // See render3d_common.h's ARC-C-PART-15 section for the full sign-off record.
@@ -10239,6 +10807,23 @@ int nh3d_set_user_shader(const Nh3dHost *h, const char *src, uint64_t len) {
     }
     g_3d_user_ready = 0;
     g_3d_user_failed = 0;   // a new registration retries (latch covers ONE source)
+    // Arc C part 21: the USER+uv1 lane's compiled variant embeds THIS source
+    // too (the extended prelude + the user fragment), so it releases + resets
+    // alongside the plain lane (the same R105 release discipline; the DEDICATED
+    // bind group releases too - its rebuild paths skip on the ready flag, and
+    // the next enabled draw's ensure recreates module+pipeline+group as one
+    // unit; the layout object g_3d_useruv1_blay is source-INDEPENDENT and
+    // stays). The invariant "bg != NULL implies ready" survives the reset.
+    if (g_3d_pipe_user_uv1 != NULL) {
+        wgpuRenderPipelineRelease(g_3d_pipe_user_uv1);
+        g_3d_pipe_user_uv1 = NULL;
+    }
+    if (g_3d_useruv1_bg != NULL) {
+        wgpuBindGroupRelease(g_3d_useruv1_bg);
+        g_3d_useruv1_bg = NULL;
+    }
+    g_3d_user_uv1_ready = 0;
+    g_3d_user_uv1_failed = 0;
     return 0;
 }
 

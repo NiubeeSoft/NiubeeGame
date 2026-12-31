@@ -2771,6 +2771,9 @@ fn rbt_body_frozen(x: RbBody, y: RbBody) -> bool {
     if x.half_extents.x != y.half_extents.x || x.half_extents.y != y.half_extents.y || x.half_extents.z != y.half_extents.z { return false }
     if x.inv_inertia.x != y.inv_inertia.x || x.inv_inertia.y != y.inv_inertia.y || x.inv_inertia.z != y.inv_inertia.z { return false }
     if x.restitution != y.restitution || x.friction != y.friction || x.gravity_scale != y.gravity_scale || x.ang_damp != y.ang_damp { return false }
+    // R27 lane: the linear-damping factor rides the frozen-state comparison
+    // (a snapshot/restore divergence in the lane must fire every frozen face).
+    if x.lin_damp != y.lin_damp { return false }
     if x.sleeping != y.sleeping || x.sleep_ticks != y.sleep_ticks || x.had_contact != y.had_contact { return false }
     return true
 }
@@ -8359,4 +8362,349 @@ test "rigid: R26 box-chain awake-drift closure - the kicked deep chain re-sleeps
         fi = fi + 1u64
     }
     assert rbt_all_sleeping(wa)
+}
+
+// ---------------------------------------------------------------------------
+// R27 LIN_DAMP LANE WITNESSES: the disturbed-chain class's physical
+// dissipation path (the R26 re-entry ticket's landing). The lane mirrors
+// ang_damp's shape EXACTLY - a per-body field (default 0 = byte-identical),
+// the same gate/form/clamp (v *= max(0, 1 - damp*dt)), applied in the
+// velocity phase BEFORE the gravity kick (the exact explicit-Euler
+// discretization of dv/dt = g*scale - c*v; the measured ordering decision
+// lives on the module's R27 stage banner). The MEASURED payoff (the probe
+// sweep, canonical 4 m/s kick on the d14 chain): undamped 3170 (the R26
+// baseline reproduced EXACTLY) -> damp 1.0: 349, damp 2.0: 241; peak
+// stretch 11 milli and vi_max 80 at EVERY value (the stiff-rod containment
+// and the R25 gate are damping-independent); the seeded class (seeds
+// 93151-93155, amp 1.0-3.0) worst 3039 -> 348 at damp 1.0 with the
+// oscillation-flip count dropping 8-23 -> 2 (a cleaner transient, no
+// jitter injection). The recommended typical value is 1.0 (inside the
+// legacy 500-tick consumer window with ~30% margin, two visible swing
+// cycles kept); 2.0 tightens further (worst 241) but nearly critically
+// damps the swing - the value is scene-tunable, the DEFAULT stays 0.
+// ---------------------------------------------------------------------------
+
+/// The recommended typical linear-damping factor for the disturbed-chain
+/// class (MEASURED: canonical re-sleep 349, seeded worst 348 - both inside
+/// the legacy 500-tick consumer window; two visible swing cycles kept).
+const RBT_LINDAMP_TYPICAL: f32 = 1.0f32
+
+test "rigid: R27 lin_damp lane - the damped drift class re-sleeps INSIDE the consumer window" {
+    // THE PAYOFF WITNESS: the SAME d14 chain + canonical 4 m/s kick as the
+    // R26 drift witness, with lin_damp = 1.0 stamped on every body. The
+    // re-sleep lands INSIDE the legacy 500-tick window (MEASURED 349 vs the
+    // undamped 3170 - a 9.1x acceleration) with the stretch containment and
+    // the R25 velocity ceiling unchanged (11 milli peak / vi 80 - measured
+    // at EVERY damping value on the sweep). The undamped regression guard is
+    // the R26 witness above (the default-0 lane changes nothing).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let wa = rbt_kick_chain_world()
+    let wa2 = rbt_kick_chain_world()
+    let bi = 0u64
+    while bi < wa.bodies.len() {
+        wa.bodies[bi].lin_damp = RBT_LINDAMP_TYPICAL
+        wa2.bodies[bi].lin_damp = RBT_LINDAMP_TYPICAL
+        bi = bi + 1u64
+    }
+    let slept_pre = 0u64
+    let woke_post = false
+    let peak_stretch = 0.0f32
+    let max_lin_post = 0.0f32
+    let vi_max_awake = 0u64
+    let slept_after = 0u64
+    let t = 0u64
+    while t < 3600u64 {
+        if t == 30u64 {
+            // The kick: an explicit impulse wakes the sleeper (B10 contract -
+            // a direct lin_vel write on a sleeping body is a no-op).
+            assert rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+            assert rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        // Determinism: the twins stay bit-identical EVERY step through the
+        // re-sleep transition (element-wise, never folded hashes).
+        assert rigid_states_equal(wa, wa2)
+        let sa = rbt_total_stretch(wa)
+        if sa > peak_stretch { peak_stretch = sa }
+        if t > 30u64 {
+            // The genuine-motion face (the non-vacuity of the swing class:
+            // the kick lands and the chain swings hard even under damping -
+            // the decay acts over subsequent steps, not on the impulse).
+            let li = 0u64
+            while li < wa.bodies.len() {
+                let s = rb_speed_l1(wa.bodies[li].lin_vel)
+                if s > max_lin_post { max_lin_post = s }
+                li = li + 1u64
+            }
+        }
+        if wa.last_vel_iters > vi_max_awake { vi_max_awake = wa.last_vel_iters }
+        // The R22 sleep face PRE-kick (measured tick 8 undamped; resting
+        // bodies are unaffected by the lane - zero velocity times any factor).
+        if t < 28u64 {
+            if (slept_pre == 0u64) && wa.bodies[0].sleeping && wa.bodies[13].sleeping { slept_pre = t + 1u64 }
+        }
+        // Non-vacuity POST-kick: the island is genuinely active again.
+        if t == 40u64 { woke_post = !(wa.bodies[0].sleeping && wa.bodies[13].sleeping) }
+        // THE RE-SLEEP FACE: the first all-asleep tick past the kick.
+        if (slept_after == 0u64) && (t > 40u64) {
+            if rbt_all_sleeping(wa) { slept_after = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // The pre-kick R22 sleep holds (the lane does not touch resting bodies).
+    assert slept_pre > 0u64
+    assert slept_pre <= 20u64
+    // The wake face: the kicked chain is active post-impulse.
+    assert woke_post
+    // The genuine-motion face (measured 4.226 m/s peak at damp 1.0 - the
+    // undamped 4.5 barely differs: the kick lands, the decay acts after).
+    assert max_lin_post > 1.0f32
+    // THE STRETCH CONTAINMENT (damping-independent: measured 11 milli at
+    // EVERY sweep value - the stiff-rod face is untouched by the lane).
+    assert peak_stretch > RIGID_JOINT_SLOP
+    assert peak_stretch < 0.020f32
+    // THE HEADLINE (the landing): re-sleep INSIDE the legacy 500-tick
+    // consumer window (measured 349; the band IS the consumer window - a
+    // revert of the lane fires it at the undamped 3170).
+    assert slept_after > 30u64
+    assert slept_after <= 500u64
+    // THE VELOCITY-CEILING NEUTRALITY (the R25 gate face: measured exactly
+    // 80 at every damping value - the lane touches no solver arithmetic).
+    assert vi_max_awake <= RIGID_VEL_ITERS
+    // Frozen after re-sleep: 30 further ticks leave every position
+    // bit-stable with all bodies asleep (the settled-state discipline).
+    let snap = rigid_snapshot(wa)
+    let q = 0u64
+    while q < 30u64 {
+        rigid_step(mut wa, dt, g)
+        q = q + 1u64
+    }
+    let fi = 0u64
+    while fi < wa.bodies.len() {
+        assert rbt_body_frozen(wa.bodies[fi], snap.bodies[fi])
+        fi = fi + 1u64
+    }
+    assert rbt_all_sleeping(wa)
+}
+
+test "rigid: lin_damp lane neutrality - default-0 identity, explicit-zero equality, snapshot round-trip, state-vec append, kinematic firewall" {
+    // THE HARD MANDATE'S FACES (every one pins a distinct neutrality channel):
+    // FACE 1 - the field defaults to 0 on ALL THREE shapes (the struct-default
+    // teeth: a nonzero default would silently change every legacy
+    // construction - the add_sphere/add_box/add_capsule literals never mention
+    // the field).
+    let w = rigid_world_new()
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 2.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(3.0f32, 2.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_capsule(mut w, 3u64, v3(6.0f32, 2.0f32, 0.0f32), v3(0.0f32, 0.5f32, 0.0f32), 0.25f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let i = 0u64
+    while i < w.bodies.len() {
+        assert w.bodies[i].lin_damp == 0.0f32
+        i = i + 1u64
+    }
+    // FACE 2 - explicit zero == default: stamping lin_damp = 0.0 explicitly
+    // produces bit-identical trajectories (EVERY step, element-wise) - the
+    // gate skips the branch exactly as the untouched field does.
+    let wa = rigid_world_new()
+    rigid_set_ground(mut wa, 0.0f32)
+    assert rigid_add_sphere(mut wa, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.5f32, 2.0f32, 0.3f32, 0.4f32, 1.0f32)
+    assert rigid_add_box(mut wa, 2u64, v3(2.0f32, 6.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    wa.bodies[0].lin_vel = v3(2.0f32, 1.0f32, -1.0f32)
+    let wb = rigid_world_new()
+    rigid_set_ground(mut wb, 0.0f32)
+    assert rigid_add_sphere(mut wb, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.5f32, 2.0f32, 0.3f32, 0.4f32, 1.0f32)
+    assert rigid_add_box(mut wb, 2u64, v3(2.0f32, 6.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    wb.bodies[0].lin_vel = v3(2.0f32, 1.0f32, -1.0f32)
+    wb.bodies[0].lin_damp = 0.0f32
+    wb.bodies[1].lin_damp = 0.0f32
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -9.8f32, 0.0f32)
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        t = t + 1u64
+    }
+    // FACE 3 - snapshot/restore round-trip preserves the damped field AND the
+    // damped trajectory (the replay discipline extends to the lane: RbBody is
+    // Copy, so the field rides the element-wise snapshot automatically).
+    let wd = rigid_world_new()
+    rigid_set_ground(mut wd, 0.0f32)
+    assert rigid_add_sphere(mut wd, 1u64, v3(0.0f32, 5.0f32, 0.0f32), 0.5f32, 2.0f32, 0.3f32, 0.4f32, 1.0f32)
+    wd.bodies[0].lin_damp = 1.5f32
+    wd.bodies[0].lin_vel = v3(1.0f32, 0.0f32, 0.0f32)
+    let st = 0u64
+    while st < 30u64 {
+        rigid_step(mut wd, dt, g)
+        st = st + 1u64
+    }
+    let snap = rigid_snapshot(wd)
+    assert snap.bodies[0].lin_damp == 1.5f32
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap)
+    assert wr.bodies[0].lin_damp == 1.5f32
+    assert rigid_states_equal(wd, wr)
+    let q = 0u64
+    while q < 30u64 {
+        rigid_step(mut wd, dt, g)
+        rigid_step(mut wr, dt, g)
+        assert rigid_states_equal(wd, wr)
+        q = q + 1u64
+    }
+    // FACE 4 - the state-vec CONDITIONAL append: an UNDAMPED world keeps the
+    // pinned layout exactly (the fixed suite pins it); a DAMPED body appends
+    // milli(lin_damp) AFTER the shape lanes (sphere: base 27; box: 27 + 4
+    // shape). milli(v) = v*1000 + 10^7 (the kernel's quantizer).
+    let wv = rigid_world_new()
+    rigid_set_ground(mut wv, 0.0f32)
+    assert rigid_add_static(mut wv, AABB3 { min: v3(-10.0f32, -2.0f32, -10.0f32), max: v3(10.0f32, 0.0f32, 10.0f32) })
+    assert rigid_add_sphere(mut wv, 1u64, v3(0.0f32, 1.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_box(mut wv, 2u64, v3(2.0f32, 1.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    let v0 = rigid_state_vec(wv)
+    // Undamped: 8 header + 27 sphere + (27 + 4) box + 6 static.
+    assert v0.len() == 8u64 + 27u64 + 31u64 + 6u64
+    wv.bodies[0].lin_damp = 1.0f32
+    wv.bodies[1].lin_damp = 2.0f32
+    let v1 = rigid_state_vec(wv)
+    // Damped: each body appends its milli(lin_damp) lane after the shape lanes.
+    assert v1.len() == v0.len() + 2u64
+    // The sphere's lane sits right after its 27-lane base (index 8 + 27);
+    // milli(1.0) = 1*1000 + 10^7 = 10001000.
+    assert v1[8u64 + 27u64] == 10001000u64
+    // The box's lane sits after its 27 base + 4 shape lanes, past the
+    // sphere's appended lane (index 8 + 27 + 1 + 27 + 4); milli(2.0) = 10002000.
+    assert v1[8u64 + 27u64 + 1u64 + 27u64 + 4u64] == 10002000u64
+    // FACE 5 - shape-agnostic regression: the R25 sphere-jointed chain still
+    // unit-sleeps with the lane stamped (the integration slot is shape-blind;
+    // the contact/joint solvers never read lin_damp - the frozen sphere
+    // CONTACT path kinds 0/1/2 is untouched by construction).
+    let ws = rbt_sphere_chain_world()
+    let si = 0u64
+    while si < ws.bodies.len() {
+        ws.bodies[si].lin_damp = 1.0f32
+        si = si + 1u64
+    }
+    let slept_at = 0u64
+    let u = 0u64
+    while u < 60u64 {
+        rigid_step(mut ws, dt, v3(0.0f32, -20.0f32, 0.0f32))
+        if (slept_at == 0u64) && rbt_all_sleeping(ws) { slept_at = u + 1u64 }
+        u = u + 1u64
+    }
+    assert slept_at > 0u64
+    assert slept_at <= 20u64
+    // FACE 6 - the kinematic firewall: a kinematic mover NEVER sees the lane
+    // (the B10 drive lane skips damping like ang_damp) - a damped kinematic
+    // twin stays bit-identical to an undamped one EVERY step.
+    let ka = rigid_world_new()
+    assert rigid_add_sphere(mut ka, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut ka, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut ka, 1u64, v3(2.0f32, 0.0f32, 0.0f32))
+    ka.bodies[0].lin_damp = 5.0f32
+    let kb = rigid_world_new()
+    assert rigid_add_sphere(mut kb, 1u64, v3(0.0f32, 3.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_set_kinematic(mut kb, 1u64, true)
+    assert rigid_set_kinematic_linear_velocity(mut kb, 1u64, v3(2.0f32, 0.0f32, 0.0f32))
+    let kt = 0u64
+    while kt < 60u64 {
+        rigid_step(mut ka, dt, g)
+        rigid_step(mut kb, dt, g)
+        // TRAJECTORY-lane comparison (NOT rigid_states_equal - the worlds
+        // LEGITIMATELY differ in the lin_damp CONFIG field, which is the
+        // mutation under test; the firewall claim is that the trajectories
+        // stay identical because the lane never touches a kinematic mover).
+        // A leak would decay ka's prescribed velocity by f = 1-5/60 per step
+        // and diverge pos within one step.
+        let ba = ka.bodies[0]
+        let bb = kb.bodies[0]
+        assert ba.pos.x == bb.pos.x && ba.pos.y == bb.pos.y && ba.pos.z == bb.pos.z
+        assert ba.lin_vel.x == bb.lin_vel.x && ba.lin_vel.y == bb.lin_vel.y && ba.lin_vel.z == bb.lin_vel.z
+        assert ba.sleeping == bb.sleeping
+        kt = kt + 1u64
+    }
+    // Non-vacuity of the firewall face: the mover genuinely moved (the
+    // prescribed velocity integrated - damped or not).
+    assert rbt_close(ka.bodies[0].pos.x, 2.0f32, 1.0e-4f32)
+}
+
+/// R27 damped-flight oracle face: one sphere under gravity with lin_damp=c,
+/// compared element-wise against the discrete drag-decay closed form EVERY
+/// step. ORDERING: damp-then-gravity (the shipped kernel form - the exact
+/// explicit-Euler discretization of dv/dt = g - c*v):
+///   v_k = F*v_0 + s*(1-F)/(1-f)
+///   p_k = p_0 + dt*(v_0*S + s*(k - S)/(1-f)),  S = f*(1-F)/(1-f)
+/// with F = f^k, f = 1 - c*dt, s = g*dt. MEASURED kernel-vs-closed-form max
+/// component deviation: 26 micro (pos) / 21 micro (vel) at c=0.5, 11/8 at
+/// c=1.0, 7/3 at c=2.0 over 120 steps - the same rounding class as the
+/// undamped ballistic oracle (1.7e-5). RBT_TOL_FLIGHT (1e-3) keeps ~38x.
+fn rbt_damped_flight_face(c: f32) -> bool {
+    let w = rigid_world_new()
+    assert rigid_add_sphere(mut w, 1u64, v3(1.0f32, 50.0f32, -3.0f32), 0.5f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    w.bodies[0].lin_vel = v3(3.0f32, -2.0f32, 4.0f32)
+    w.bodies[0].lin_damp = c
+    let g = v3(0.0f32, -9.8f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    // Shadow constants written WITHOUT reference to the kernel's loop.
+    let f = 1.0f32 - c * dt
+    let sy = (-9.8f32) * dt
+    let F = 1.0f32
+    let k = 0u64
+    while k <= 120u64 {
+        if k > 0u64 { F = F * f }
+        let kf = k.to_f32()
+        let S = f * (1.0f32 - F) / (1.0f32 - f)
+        let vx = F * 3.0f32
+        let vy = F * (-2.0f32) + sy * (1.0f32 - F) / (1.0f32 - f)
+        let vz = F * 4.0f32
+        let px = 1.0f32 + dt * (3.0f32 * S)
+        let py = 50.0f32 + dt * ((-2.0f32) * S + sy * (kf - S) / (1.0f32 - f))
+        let pz = -3.0f32 + dt * (4.0f32 * S)
+        let b = w.bodies[0]
+        assert rbt_close(b.pos.x, px, RBT_TOL_FLIGHT)
+        assert rbt_close(b.pos.y, py, RBT_TOL_FLIGHT)
+        assert rbt_close(b.pos.z, pz, RBT_TOL_FLIGHT)
+        assert rbt_close(b.lin_vel.x, vx, RBT_TOL_FLIGHT)
+        assert rbt_close(b.lin_vel.y, vy, RBT_TOL_FLIGHT)
+        assert rbt_close(b.lin_vel.z, vz, RBT_TOL_FLIGHT)
+        if k < 120u64 {
+            rigid_step(mut w, dt, g)
+        }
+        k = k + 1u64
+    }
+    return true
+}
+
+test "rigid: damped free flight matches the closed-form drag-decay solution element-wise" {
+    // The R27 lane's analytic face at three damping values (the oracle's
+    // measured residuals live on rbt_damped_flight_face's doc).
+    assert rbt_damped_flight_face(0.5f32)
+    assert rbt_damped_flight_face(1.0f32)
+    assert rbt_damped_flight_face(2.0f32)
+    // NON-VACUITY: the damped trajectory genuinely departs from the undamped
+    // one (the lane does something measurable). MEASURED at k=120 (t=2s):
+    // undamped vy = -2 - 9.8*2 = -21.6 vs damped(c=2) terminal-bound
+    // ~ -9.8/2 = -4.9 (the continuum terminal velocity g/c - the shipped
+    // form's exact fixed point).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -9.8f32, 0.0f32)
+    let wu = rigid_world_new()
+    assert rigid_add_sphere(mut wu, 1u64, v3(0.0f32, 50.0f32, 0.0f32), 0.5f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    wu.bodies[0].lin_vel = v3(0.0f32, -2.0f32, 0.0f32)
+    let wd = rigid_world_new()
+    assert rigid_add_sphere(mut wd, 1u64, v3(0.0f32, 50.0f32, 0.0f32), 0.5f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    wd.bodies[0].lin_vel = v3(0.0f32, -2.0f32, 0.0f32)
+    wd.bodies[0].lin_damp = 2.0f32
+    let i = 0u64
+    while i < 120u64 {
+        rigid_step(mut wu, dt, g)
+        rigid_step(mut wd, dt, g)
+        i = i + 1u64
+    }
+    assert std.f32.abs(wu.bodies[0].lin_vel.y) > std.f32.abs(wd.bodies[0].lin_vel.y) + 1.0f32
+    // The damped body's speed approaches the continuum terminal velocity
+    // g/c = 4.9 (MEASURED within ~0.1 at k=120 - the exact-fixed-point face).
+    assert rbt_close(std.f32.abs(wd.bodies[0].lin_vel.y), 4.9f32, 0.15f32)
 }

@@ -28,7 +28,11 @@ namespace niubee.runtime
 //      zero-partial-state discipline every rejection battery pins (ok=false +
 //      exact code + EMPTY payload vectors), so any resolver lives OUTSIDE
 //      this module (a caller-side helper that pre-inlines data URIs is the
-//      v1 shape and stays the recommended one).
+//      v1 shape and stays the recommended one). PART 23 LANDED that
+//      recommended shape: gltf_inline_buffers (.gltf JSON + a uri->bytes
+//      table -> a self-contained .gltf with data-URI buffers/images; pure,
+//      deterministic, byte-exact outside the rewritten uri spans) - see the
+//      EXTERNAL-BUFFER CALLER-SIDE INLINER section at the file bottom.
 // PARSED: scenes (default scene selection), nodes (hierarchy + TRS/matrix),
 //      meshes -> primitives -> attributes POSITION/NORMAL/TEXCOORD_0/
 //      TEXCOORD_1/TANGENT
@@ -708,6 +712,10 @@ namespace niubee.runtime
 //                         GLTF_E_MORPH class below.)
 //  19  GLTF_E_EXT_URI     .gltf external buffer uri (caller must inline)
 //  20  GLTF_E_DATA_URI    malformed data URI / base64 payload
+//  21  GLTF_E_UNRESOLVED  part 23 (the external-buffer inliner): a non-data
+//                         buffer/image uri has NO entry in the caller's
+//                         inline table (the slot was unused since the code
+//                         family began)
 //  22  GLTF_E_CYCLE       node cycle / double parent / duplicate root
 //  23  GLTF_E_STRIDE      invalid byteStride (too small / misaligned / on indices)
 //  25  GLTF_E_QUAT        zero-length rotation quaternion
@@ -857,6 +865,9 @@ pub const GLTF_E_EXTENSION: u64 = 17u64
 pub const GLTF_E_SKIN: u64 = 18u64
 pub const GLTF_E_EXT_URI: u64 = 19u64
 pub const GLTF_E_DATA_URI: u64 = 20u64
+/// Part 23 (external-buffer inliner): a .gltf buffer/image uri with no entry
+/// in the caller's inline table (fills the unused 21 slot of the family).
+pub const GLTF_E_UNRESOLVED: u64 = 21u64
 pub const GLTF_E_CYCLE: u64 = 22u64
 pub const GLTF_E_STRIDE: u64 = 23u64
 pub const GLTF_E_QUAT: u64 = 25u64
@@ -13127,4 +13138,278 @@ pub fn gltf_to_scene_doc(imp: GltfImport) -> SceneDoc {
         i = i + 1u64
     }
     return d
+}
+
+// ---------------------------------------------------------------------------
+// EXTERNAL-BUFFER CALLER-SIDE INLINER (part 23 - the import arc's gap-list
+// #1 post-VP8: ".gltf with buffer.uri - caller-resolved by design").
+// ---------------------------------------------------------------------------
+// The parser's documented contract (FORMAT COVERAGE above) leaves external
+// buffer files to the CALLER: a .gltf whose buffers[].uri (or images[].uri)
+// is not a data: URI refuses GLTF_E_EXT_URI. This section lands the
+// recommended caller-side utility that contract names: gltf_inline_buffers
+// takes a .gltf JSON document plus a uri->bytes TABLE (the caller resolves
+// paths to bytes - Fs stays the caller's domain; the inliner itself is PURE:
+// no filesystem, no clock, no RNG, same input -> identical output bytes)
+// and produces a SELF-CONTAINED .gltf whose external uris are rewritten to
+// data:application/octet-stream;base64,<...> URIs (images carry their own
+// declared mimeType when present), which the EXISTING parser consumes
+// unchanged through its data-URI lane. The parser's contract is untouched -
+// the inliner is additive and caller-side.
+//
+// MECHANIC (byte-exact text surgery, NOT a re-serializing round-trip): the
+// document is validated with the SAME std.json.Doc.parse_bytes call the
+// importer uses (malformed -> GLTF_E_JSON, the parser's own class), then a
+// std.json.Pull walk locates every external uri VALUE span in the raw bytes
+// (root-level buffers[]/images[] tables only - spec-correct scope; a "uri"
+// key anywhere else is none of the inliner's business) and the output is
+// rebuilt by copying the source verbatim and splicing in JSON-encoded
+// replacement strings. Everything OUTSIDE a rewritten uri span is
+// BYTE-IDENTICAL to the input (whitespace, key order, escapes preserved);
+// a document with no external uris comes back UNCHANGED, and the transform
+// is idempotent (inline(inline(x)) == inline(x) byte-wise).
+//
+// REJECTIONS (fail-closed, house discipline: ok=false + exact code + EMPTY
+// json - zero partial state):
+//   GLTF_E_JSON       (5)  input is not valid JSON (the importer's class)
+//   GLTF_E_FIELD      (6)  root is not a JSON object
+//   GLTF_E_BUFFER     (7)  a resolved payload is SHORTER than the entry's
+//                          declared byteLength (the parser's own check,
+//                          mirrored early so the caller sees it at inline
+//                          time; longer payloads pass - the parser allows
+//                          dv.len() >= byteLength)
+//   GLTF_E_UNRESOLVED (21) a non-data uri has NO entry in the table (the
+//                          unused 21 slot; first match wins on duplicate
+//                          table entries)
+// Structural anomalies beyond these (buffers not an array, a non-string
+// uri, a malformed existing data: URI, ...) PASS THROUGH untouched: the
+// inliner is a rewriter, not a validator - those shapes stay the parser's
+// fail-closed jurisdiction downstream (GLTF_E_FIELD / GLTF_E_DATA_URI).
+// Duplicate "uri" keys inside one entry are pathological; the LAST one is
+// the one rewritten (earlier ones stay external and the parser then
+// refuses GLTF_E_EXT_URI - deterministic, never silent).
+//
+// Encoding: std.enc.base64_str (Standard alphabet, padded - verified
+// byte-identical to Python's base64.b64encode on the fixture battery), the
+// exact form gt_data_uri decodes. Replacement strings go through
+// std.json.push_str (JSON quoting + escaping), so even a hostile mimeType
+// cannot break the output document.
+
+/// One resolver-table entry: the uri string EXACTLY as written in the .gltf
+/// document, mapped to its bytes. The caller builds the table (reading Fs,
+/// resolving relative paths against the asset location); the inliner never
+/// touches the filesystem. Unused entries are ignored (a superset table is
+/// legal).
+pub struct GltfInlineEntry {
+    pub uri: str
+    pub data: Vec<u8>
+}
+
+/// Fail-closed inline result: ok=false carries the exact GLTF_E_* code and
+/// an EMPTY json vector (zero partial state, the house rejection
+/// discipline). On success err == GLTF_OK and json is the self-contained
+/// .gltf document.
+pub struct GltfInlineResult {
+    pub ok: bool
+    pub err: u64
+    pub json: Vec<u8>
+}
+
+fn gt_iv_fail(err: u64) -> GltfInlineResult {
+    return GltfInlineResult { ok: false, err: err, json: Vec.new<u8>() }
+}
+
+/// One rewritten uri span in the source document (ascending start order;
+/// repl is the JSON-quoted replacement pushed verbatim at apply time).
+struct GtIvSpan {
+    pub start: u64
+    pub end: u64
+    pub repl: str
+}
+
+/// Per-entry collection record (field order inside a glTF entry object is
+/// arbitrary, so uri/byteLength/mimeType are gathered across the whole
+/// entry before any resolution happens).
+struct GtIvEnt {
+    pub has_uri: bool
+    pub u_start: u64
+    pub u_end: u64
+    pub u_str: str
+    pub has_blen: bool
+    pub blen: u64
+    pub has_mime: bool
+    pub mime: str
+}
+
+/// Table lookup: first match wins (deterministic on duplicate uris).
+fn gt_iv_lookup(table: Vec<GltfInlineEntry>, uri: str) -> Option<Vec<u8>> {
+    let i = 0u64
+    while i < table.len() {
+        let e = table[i]
+        if e.uri == uri {
+            return .Some(e.data.clone())
+        }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// The Pull walk: navigation over the pre-validated document collecting
+/// every external-uri span into spans. std.json.Bad rides the fails line
+/// (defensive: unreachable after full-document validation); semantic
+/// refusals set err + return false (the house value-based rejection
+/// discipline). Root-level buffers[]/images[] tables ONLY - the spec's two
+/// uri sites; every other key/value is skipped verbatim.
+fn gt_iv_walk(json: [u8], table: Vec<GltfInlineEntry>, mut spans: Vec<GtIvSpan>, mut err: u64) -> bool fails { std.json.Bad } {
+    let p = std.json.Pull.new(json)
+    // Root must be an object (the glTF document shape).
+    let rk = std.json.Pull.peek_kind(p)?
+    if rk != std.json.Kind.Object {
+        err = GLTF_E_FIELD
+        return false
+    }
+    std.json.Pull.enter_object(mut p)?
+    let rmore = true
+    while rmore {
+        let fk_o = std.json.Pull.next_field_key(mut p)?
+        if fk_o.is_none() {
+            rmore = false
+        } else {
+            if fk_o is .Some(fk) {
+                let is_buf = std.json.key_eq(fk, "buffers")
+                let is_img = std.json.key_eq(fk, "images")
+                if is_buf || is_img {
+                    let vk = std.json.Pull.peek_kind(p)?
+                    if vk == std.json.Kind.Array {
+                        std.json.Pull.enter_array(mut p)?
+                        let emore = true
+                        while emore {
+                            let ek_o = std.json.Pull.next_elem_kind(mut p)?
+                            if ek_o.is_none() {
+                                emore = false
+                            } else {
+                                if ek_o is .Some(ekk) {
+                                    if ekk == std.json.Kind.Object {
+                                        // --- one buffer/image entry object ---
+                                        std.json.Pull.enter_object(mut p)?
+                                        let ent = GtIvEnt { has_uri: false, u_start: 0u64, u_end: 0u64, u_str: "", has_blen: false, blen: 0u64, has_mime: false, mime: "" }
+                                        let imore = true
+                                        while imore {
+                                            let ik_o = std.json.Pull.next_field_key(mut p)?
+                                            if ik_o.is_none() {
+                                                imore = false
+                                            } else {
+                                                if ik_o is .Some(ik) {
+                                                    if std.json.key_eq(ik, "uri") {
+                                                        let uvk = std.json.Pull.peek_kind(p)?
+                                                        if uvk == std.json.Kind.Str {
+                                                            let st = std.json.Pull.offset(p)
+                                                            let us = std.json.Pull.read_str(mut p)?
+                                                            let en = std.json.Pull.offset(p)
+                                                            if !us.starts_with("data:") {
+                                                                ent.has_uri = true
+                                                                ent.u_start = st
+                                                                ent.u_end = en
+                                                                ent.u_str = us
+                                                            }
+                                                        } else {
+                                                            std.json.Pull.skip_value(mut p)?
+                                                        }
+                                                    } else if std.json.key_eq(ik, "byteLength") {
+                                                        let bvk = std.json.Pull.peek_kind(p)?
+                                                        if bvk == std.json.Kind.Number {
+                                                            ent.has_blen = true
+                                                            ent.blen = std.json.Pull.read_u64(mut p)?
+                                                        } else {
+                                                            std.json.Pull.skip_value(mut p)?
+                                                        }
+                                                    } else if is_img && std.json.key_eq(ik, "mimeType") {
+                                                        let mvk = std.json.Pull.peek_kind(p)?
+                                                        if mvk == std.json.Kind.Str {
+                                                            ent.has_mime = true
+                                                            ent.mime = std.json.Pull.read_str(mut p)?
+                                                        } else {
+                                                            std.json.Pull.skip_value(mut p)?
+                                                        }
+                                                    } else {
+                                                        std.json.Pull.skip_value(mut p)?
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        // --- resolve the collected external uri ---
+                                        if ent.has_uri {
+                                            let data_o = gt_iv_lookup(table, ent.u_str)
+                                            if data_o.is_none() {
+                                                err = GLTF_E_UNRESOLVED
+                                                return false
+                                            }
+                                            if data_o is .Some(dv) {
+                                                if ent.has_blen && dv.len() < ent.blen {
+                                                    err = GLTF_E_BUFFER
+                                                    return false
+                                                }
+                                                let mime_use = "application/octet-stream"
+                                                if ent.has_mime && ent.mime.len() > 0u64 {
+                                                    mime_use = ent.mime
+                                                }
+                                                let b64 = std.enc.base64_str(dv.view_of(), std.enc.Base64.Standard)
+                                                let repl = "data:${mime_use};base64,${b64}"
+                                                spans.push(GtIvSpan { start: ent.u_start, end: ent.u_end, repl: repl })
+                                            }
+                                        }
+                                    } else {
+                                        // Non-object element: pass through (the
+                                        // parser owns structural validation).
+                                        std.json.Pull.skip_value(mut p)?
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        // Non-array table: pass through (parser's jurisdiction).
+                        std.json.Pull.skip_value(mut p)?
+                    }
+                } else {
+                    std.json.Pull.skip_value(mut p)?
+                }
+            }
+        }
+    }
+    return true
+}
+
+/// Inline a .gltf JSON document's external buffer/image uris: every
+/// non-data buffers[].uri / images[].uri is replaced by a data: URI built
+/// from the caller's table (exact uri string -> bytes). The result feeds
+/// gltf_import unchanged. Caller-side utility; the parser's contract is
+/// untouched. Pure + deterministic: same input + table -> identical output
+/// bytes; no external uris -> the input comes back byte-identical.
+pub fn gltf_inline_buffers(json: [u8], table: Vec<GltfInlineEntry>) -> GltfInlineResult {
+    // Whole-document validation with the importer's OWN parse call (same
+    // depth limits, same failure class).
+    let doc_o: Option<std.json.Doc> = try { let d = std.json.Doc.parse_bytes(json)?; .Some(d) } catch { std.json.Bad { .. } => .None }
+    if doc_o.is_none() {
+        return gt_iv_fail(GLTF_E_JSON)
+    }
+    let spans = Vec.new<GtIvSpan>()
+    let err = GLTF_OK
+    let walked = try { gt_iv_walk(json, table, mut spans, mut err)? } catch { std.json.Bad { .. } => { err = GLTF_E_JSON; false } }
+    if !walked {
+        return gt_iv_fail(err)
+    }
+    // Apply the spans: copy the source verbatim, splicing JSON-encoded
+    // replacements at the recorded uri-value spans (ascending, disjoint).
+    let out = std.bytes.Bytes.new()
+    let cur = 0u64
+    let i = 0u64
+    while i < spans.len() {
+        let sp = spans[i]
+        std.bytes.Bytes.push_bytes(mut out, json[cur..sp.start])
+        std.json.push_str(mut out, sp.repl)
+        cur = sp.end
+        i = i + 1u64
+    }
+    std.bytes.Bytes.push_bytes(mut out, json[cur..json.len()])
+    return GltfInlineResult { ok: true, err: GLTF_OK, json: std.bytes.Bytes.into_vec(out) }
 }

@@ -4295,6 +4295,149 @@ pub fn se_menu_item_at(mi: u64, x: u64, y: u64) -> i64 {
     return ((y - y0) / SE_MENU_ITEM_H).to_i64()
 }
 
+// ------------------------------------------------- Context menu (part 27) ---
+
+// Right-button context menu (Arc D deepening part 27): the R146 button
+// discrimination landed SE_APP_BTN_RIGHT as a positive-recognition no-op at
+// its documented hook point ("the Godot-class parity items (right -> context
+// menu ...)"); this section is the menu-at-point VOCABULARY + GEOMETRY that
+// hook opens. THE REUSE DECISION: the context menu joins the EXISTING menu
+// state machine as a FOURTH menu slot (SE_MENU_CTX = 3) rather than minting a
+// parallel system - the app's menu_open/menu_sel slot, the outside-click-close
+// and Escape-close semantics, the keyboard navigation bounds and the PopMenu
+// render kernel all serve it unchanged; only the ANCHOR (the pointer point
+// instead of a title cell) and the ITEM SOURCE (pane-parameterized instead of
+// the fixed bar vocabulary) differ. The bar vocabulary getters above stay
+// pane-blind: se_menu_item_count(SE_MENU_CTX) fails closed to 0 (index 3 is
+// NOT a bar title - every legacy path that treats it as one degrades safely
+// to "empty menu"), and the context shapes live in the pane-parameterized
+// se_ctx_* getters below so paint and hit-test share ONE source of truth by
+// construction (the part-15 hit-test-matches-the-paint discipline).
+//
+// Per-pane item sets (the v1 scope - every item ROUTES to an EXISTING editor
+// act; the menu is a navigation surface over existing functionality, never
+// new editing logic):
+//   tree     (4): Add Node / Rename / Delete / Delete Subtree - the Edit
+//                 menu's node-action subset plus rename (the Godot tree
+//                 right-click shape: add/rename/delete on the hierarchy).
+//   props    (1): Edit Field - the numeric inline-field opener (the 'p'/Tab
+//                 keyboard form; field targeting from the anchor row needs
+//                 the loop-owned scroll bridge and stays a follow-up).
+//   timeline (2): Insert Key / Seek Home - the 'k' key-insert twin and the
+//                 Home seek twin (the timeline's two established acts).
+//   preview  (0): NO items - the preview's pointer vocabulary is raycast
+//                 picking (left-click); there is no established right-click
+//                 action yet, so the open refuses fail-closed (reason=noctx)
+//                 instead of showing an empty menu. Gaps/chrome/menubar/status
+//                 resolve to no pane at all (the nopane refusal).
+// Labels obey the bitmap-font vocabulary (letters + spaces only; the font
+// carries no '=' glyph and case folding NEVER happens - DISPLAY is uppercase
+// via se_upper at paint time, the committed buffers keep their case).
+
+/// The context-menu slot index: the FOURTH menu in the menu_open state slot
+/// (bar titles are 0..SE_MENU_N-1; SE_MENU_CTX is not a bar title and never
+/// paints a menubar cell). Its item shape is PANE-dependent and lives in the
+/// se_ctx_* vocabulary - the bar getters above fail closed for it. Pure.
+pub const SE_MENU_CTX: u64 = 3u64
+
+/// Item count of the context menu for `pane` (tree 4 / props 1 / timeline 2);
+/// preview, the no-pane sentinel and unknown panes fail closed to 0 (the open
+/// refuses upstream on a zero count - an empty context menu never shows).
+/// Pure.
+pub fn se_ctx_item_count(pane: u64) -> u64 {
+    if pane == SE_PANE_TREE { return 4u64 }
+    if pane == SE_PANE_PROPS { return 1u64 }
+    if pane == SE_PANE_TIMELINE { return 2u64 }
+    return 0u64
+}
+
+/// Item k's label of the context menu for `pane`; out-of-range and unknown
+/// panes fail closed to "". Pure.
+pub fn se_ctx_item(pane: u64, k: u64) -> str {
+    if pane == SE_PANE_TREE {
+        if k == 0u64 { return "Add Node".clone() }
+        if k == 1u64 { return "Rename".clone() }
+        if k == 2u64 { return "Delete".clone() }
+        if k == 3u64 { return "Delete Subtree".clone() }
+        return "".clone()
+    }
+    if pane == SE_PANE_PROPS {
+        if k == 0u64 { return "Edit Field".clone() }
+        return "".clone()
+    }
+    if pane == SE_PANE_TIMELINE {
+        if k == 0u64 { return "Insert Key".clone() }
+        if k == 1u64 { return "Seek Home".clone() }
+        return "".clone()
+    }
+    return "".clone()
+}
+
+/// Width of the context menu for `pane`: the widest item's text width +
+/// SE_MENU_DROP_PAD - the uir_draw_popmenu sizing formula RESTATED (the
+/// hit-test and the painted box can never diverge). Empty panes fail closed
+/// to 0. Pure.
+pub fn se_ctx_w(pane: u64) -> u64 {
+    let n = se_ctx_item_count(pane)
+    if n == 0u64 { return 0u64 }
+    let bw = 0u64
+    let k = 0u64
+    while k < n {
+        let w = uitext_width(se_ctx_item(pane, k), 1u64) + SE_MENU_DROP_PAD
+        if w > bw { bw = w }
+        k = k + 1u64
+    }
+    return bw
+}
+
+/// Height of the context menu for `pane`: count * SE_MENU_ITEM_H (the
+/// dropdown row pitch). Empty panes fail closed to 0. Pure.
+pub fn se_ctx_h(pane: u64) -> u64 {
+    return se_ctx_item_count(pane) * SE_MENU_ITEM_H
+}
+
+/// Clamp the context menu's anchor x so the box stays inside the horizontal
+/// bound [0, right): a press near the right edge shifts the anchor LEFT to
+/// exactly right - w (the menu never overflows); degenerate widths (empty
+/// panes) pass through; a bound narrower than the menu fails closed to 0.
+/// The app clamps ONCE at open time (the stored anchor is the clamped one),
+/// so paint and hit-test read the SAME point by construction. Pure.
+pub fn se_ctx_clamp_x(pane: u64, x: u64, right: u64) -> u64 {
+    let w = se_ctx_w(pane)
+    if w == 0u64 { return x }
+    if x + w <= right { return x }
+    if right >= w { return right - w }
+    return 0u64
+}
+
+/// Clamp the context menu's anchor y so the box stays inside the vertical
+/// bound [0, bottom): the app passes SE_LAYOUT_STATUS_Y as the bound, keeping
+/// the menu clear of the status band (the persistent feedback channel stays
+/// readable under an open menu). A press near the pane bottom shifts the
+/// anchor UP to exactly bottom - h; degenerate heights pass through; a bound
+/// shorter than the menu fails closed to 0. Pure.
+pub fn se_ctx_clamp_y(pane: u64, y: u64, bottom: u64) -> u64 {
+    let h = se_ctx_h(pane)
+    if h == 0u64 { return y }
+    if y + h <= bottom { return y }
+    if bottom >= h { return bottom - h }
+    return 0u64
+}
+
+/// Which context-menu item of `pane` contains window-space (x, y), or -1 on a
+/// miss. The rect is the CLAMPED anchor (ax, ay) - the point the renderer
+/// draws at - and spans [ax, ax+w) x [ay, ay+count*SE_MENU_ITEM_H) (half-open,
+/// the bar-dropdown convention); rows resolve top-to-bottom at
+/// SE_MENU_ITEM_H pitch. Empty panes fail closed to -1. Pure.
+pub fn se_ctx_item_at(pane: u64, x: u64, y: u64, ax: u64, ay: u64) -> i64 {
+    let n = se_ctx_item_count(pane)
+    if n == 0u64 { return -1i64 }
+    let w = se_ctx_w(pane)
+    if x < ax || x >= ax + w { return -1i64 }
+    if y < ay || y >= ay + n * SE_MENU_ITEM_H { return -1i64 }
+    return ((y - ay) / SE_MENU_ITEM_H).to_i64()
+}
+
 // ------------------------------------------------- Orientation extraction ---
 
 /// Basis (axis images as columns) back to a unit quaternion, trace-based

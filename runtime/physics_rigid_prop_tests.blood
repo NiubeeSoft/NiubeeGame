@@ -4898,3 +4898,130 @@ test "rigid prop: R26 sphere-face regression guard - the R25 closure holds along
     // fires this alongside any drift-class regression.
     assert rpt_r25_sphere_sleep_run(93141u64)
 }
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R27 PROP LANE: the drift class UNDER DAMPING (the
+// lin_damp lane's landing - the R26 re-entry ticket's payoff face). One lane:
+//   G. rpt_r27_damped_drift_run (seeds 93151-93155): the EXACT lane-F
+//      scenarios (same builder, same seeds, same kicks - the A/B pair) with
+//      lin_damp = 1.0 (the recommended typical value) stamped on every body.
+//      MEASURED: re-sleep 235/341/347/348/345 across the five seeds vs the
+//      undamped lane F's 1164/2368/3038/3039/2769 - an 8.7x acceleration at
+//      the worst seed, ALL inside the legacy 500-tick consumer window; peak
+//      stretch 11 milli at EVERY seed (the amplitude-independent stiff-rod
+//      containment is damping-INDEPENDENT - the lane touches no solver
+//      arithmetic); vi_max 80 (the R25 gate face); the oscillation-flip count
+//      drops 8-23 -> 2 (a cleaner transient, NO jitter injection). The
+//      undamped regression guard is lane F itself (the default-0 lane changes
+//      nothing - both lanes ride the same seeds).
+//      ECONOMICS NOTE: the five seeds ride ONE TEST BLOCK EACH (lane F's
+//      precedent); the damped runs re-sleep at ~350 so the 4500-tick window
+//      is mostly asleep-skips - each block runs well inside lane F's cost.
+// ============================================================================
+
+/// The recommended typical linear-damping factor for the disturbed-chain
+/// class (MEASURED evidence lives on the module's R27 stage banner: canonical
+/// re-sleep 349, seeded worst 348 - both inside the legacy 500-tick window).
+const RPT_LINDAMP_TYPICAL: f32 = 1.0f32
+
+/// R27 lane G run: the seeded drift class under the recommended damping.
+/// Same faces as lane F with the IN-WINDOW re-sleep band (the landing).
+fn rpt_r27_damped_drift_run(seed: u64) -> bool {
+    let (wa, kick) = rpt_r26_drift_build(seed)
+    let (wa2, kick2) = rpt_r26_drift_build(seed)
+    let bi = 0u64
+    while bi < wa.bodies.len() {
+        wa.bodies[bi].lin_damp = RPT_LINDAMP_TYPICAL
+        wa2.bodies[bi].lin_damp = RPT_LINDAMP_TYPICAL
+        bi = bi + 1u64
+    }
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let slept_at = 0u64
+    let peak_a = 0.0f32
+    let vi_max = 0u64
+    let maxlin_post = 0.0f32
+    let t = 0u64
+    while t < 4500u64 {
+        if t == 30u64 {
+            assert rigid_apply_impulse(mut wa, 13u64, kick)
+            assert rigid_apply_impulse(mut wa2, 13u64, kick2)
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        // Determinism: the twins stay bit-identical EVERY step through the
+        // re-sleep transition (element-wise, never folded hashes).
+        assert rigid_states_equal(wa, wa2)
+        let st = std.f32.abs(rpt_total_stretch(wa))
+        if st > peak_a { peak_a = st }
+        if wa.last_vel_iters > vi_max { vi_max = wa.last_vel_iters }
+        if t > 30u64 {
+            let li = 0u64
+            while li < wa.bodies.len() {
+                let s = rb_speed_l1(wa.bodies[li].lin_vel)
+                if s > maxlin_post { maxlin_post = s }
+                li = li + 1u64
+            }
+        }
+        if slept_at == 0u64 && (t > 40u64) {
+            if rpt_sleep_count(wa) == wa.bodies.len() { slept_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // THE IN-WINDOW RE-SLEEP PROMISE (the landing's headline): measured
+    // 235/341/347/348/345 across the five seeds - the band IS the legacy
+    // 500-tick consumer window (~30% margin over the measured worst; a lane
+    // revert fires it at lane F's undamped 1164-3039).
+    assert slept_at > 30u64
+    assert slept_at <= 500u64
+    // THE AMPLITUDE-INDEPENDENT CONTAINMENT (damping-independent: measured
+    // 11 milli at every seed; a factor revert to 0.2 loosens past the band).
+    assert peak_a > RIGID_JOINT_SLOP
+    assert peak_a < 0.020f32
+    // THE VELOCITY-CEILING NEUTRALITY (the R25 gate face: measured exactly
+    // 80 at every damping value - the lane touches no solver arithmetic).
+    assert vi_max <= RIGID_VEL_ITERS
+    // NON-VACUITY: the chain genuinely swung (the kick landed; measured
+    // minimum 1.21 m/s at the smallest seed amplitude - 0.5 keeps ~2x
+    // margin over the floor-exceeding transient).
+    assert maxlin_post > 0.5f32
+    // THE FROZEN-AFTER FACE: 30 further ticks leave every position
+    // bit-stable with all bodies asleep (the settled-state discipline).
+    let snap = rigid_snapshot(wa)
+    let q = 0u64
+    while q < 30u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        assert rigid_states_equal(wa, wa2)
+        q = q + 1u64
+    }
+    let fi = 0u64
+    while fi < wa.bodies.len() {
+        let b = wa.bodies[fi]
+        let s = snap.bodies[fi]
+        assert (b.pos.x == s.pos.x) && (b.pos.y == s.pos.y) && (b.pos.z == s.pos.z)
+        fi = fi + 1u64
+    }
+    assert rpt_sleep_count(wa) == wa.bodies.len()
+    return true
+}
+
+test "rigid prop: R27 damped drift class seed 93151 - in-window re-sleep, contained stretch, deterministic" {
+    assert rpt_r27_damped_drift_run(93151u64)
+}
+
+test "rigid prop: R27 damped drift class seed 93152 - in-window re-sleep, contained stretch, deterministic" {
+    assert rpt_r27_damped_drift_run(93152u64)
+}
+
+test "rigid prop: R27 damped drift class seed 93153 - in-window re-sleep, contained stretch, deterministic" {
+    assert rpt_r27_damped_drift_run(93153u64)
+}
+
+test "rigid prop: R27 damped drift class seed 93154 - in-window re-sleep, contained stretch, deterministic" {
+    assert rpt_r27_damped_drift_run(93154u64)
+}
+
+test "rigid prop: R27 damped drift class seed 93155 - in-window re-sleep, contained stretch, deterministic" {
+    assert rpt_r27_damped_drift_run(93155u64)
+}

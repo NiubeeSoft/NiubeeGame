@@ -94,6 +94,19 @@ namespace rigid.demo
 //                        a sleep-criterion break, or an energy injection fires
 //                        it; the lin_damp re-entry ticket lives on the R26 stage
 //                        banner;
+//   11a5. boxchain_damped - R27 lin_damp lane witness: the SAME d14 chain as
+//                        boxchain_drift with lin_damp = 1.0 (the recommended
+//                        typical value) stamped on every body - the disturbed
+//                        class's PHYSICAL dissipation path (the R26 re-entry
+//                        ticket's landing). MEASURED: unit re-sleep at tick
+//                        349 - INSIDE the legacy 500-tick consumer window (the
+//                        undamped class needs 3170 - a 9.1x acceleration), peak
+//                        total stretch 11 milli (the stiff-rod containment is
+//                        damping-INDEPENDENT - the lane touches no solver
+//                        arithmetic), bit-frozen over 30 further ticks. The ok
+//                        band pins settle in (30, 500] + the containment band
+//                        so a lane revert (undamped 3170) or a factor revert
+//                        (94 milli) fires it;
 //   11b. merged_chain  - R133 merged-block witness: the loaded ground chain
 //                        (3 boxes on the ground + 2 distance joints, middle
 //                        kicked) at velocity budget 8 - the two-lane economics
@@ -1125,6 +1138,79 @@ fn rmd_run_boxchain_drift(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.r
             while bi < w.bodies.len() {
                 if w.bodies[bi].sleeping { n_slept = n_slept + 1u64 }
                 bi = bi + 1u64
+            }
+            if n_slept == w.bodies.len() { slept_after = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // Freeze window: snapshot, 30 further ticks, require bit-stability.
+    let snap = niubee.runtime.rigid_snapshot(w)
+    let q = 0u64
+    while q < 30u64 {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        q = q + 1u64
+    }
+    let frozen = true
+    let fi = 0u64
+    while fi < w.bodies.len() {
+        let a = w.bodies[fi]
+        let s = snap.bodies[fi]
+        if a.pos.x != s.pos.x || a.pos.y != s.pos.y || a.pos.z != s.pos.z { frozen = false }
+        if !a.sleeping { frozen = false }
+        fi = fi + 1u64
+    }
+    return (slept_after, peak_stretch, final_stretch, frozen)
+}
+
+/// R27 box-chain damped runner: the SAME d14 chain as boxchain_drift with
+/// lin_damp = 1.0 (the recommended typical value) stamped on every body - the
+/// disturbed class's physical dissipation path (the R26 re-entry ticket's
+/// landing). The re-sleep lands INSIDE the legacy 500-tick consumer window
+/// (MEASURED tick 349 vs the undamped 3170 - a 9.1x acceleration) with the
+/// stiff-rod containment unchanged (peak 11 milli at EVERY damping value on
+/// the sweep - the lane touches no solver arithmetic). Steps 600 ticks (the
+/// window + margin), then the freeze window. Returns (re-sleep tick, peak
+/// total stretch, final total stretch, frozen flag over 30 further ticks).
+fn rmd_run_boxchain_damped(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, f32, f32, bool) {
+    let bi = 0u64
+    while bi < w.bodies.len() {
+        w.bodies[bi].lin_damp = 1.0f32
+        bi = bi + 1u64
+    }
+    let slept_after = 0u64
+    let peak_stretch = 0.0f32
+    let final_stretch = 0.0f32
+    let t = 0u64
+    while t < 600u64 {
+        if t == 30u64 {
+            let _k = niubee.runtime.rigid_apply_impulse(mut w, 13u64, v3d(4.0f32, 0.0f32, 0.0f32))
+        }
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let st = 0.0f32
+        let ji = 0u64
+        while ji < w.joints.len() {
+            let j = w.joints[ji]
+            let ba = w.bodies[j.a]
+            let pa = niubee.runtime.v3_add(ba.pos, niubee.runtime.quat_rotate(ba.orient, j.la))
+            let var_pb = v3d(0.0f32, 0.0f32, 0.0f32)
+            if j.b == niubee.runtime.RIGID_JOINT_WORLD {
+                var_pb = j.lb
+            } else {
+                let bb = w.bodies[j.b]
+                var_pb = niubee.runtime.v3_add(bb.pos, niubee.runtime.quat_rotate(bb.orient, j.lb))
+            }
+            let e = std.f32.abs(niubee.runtime.v3_len(niubee.runtime.v3_sub(pa, var_pb)) - j.rest)
+            st = st + e
+            ji = ji + 1u64
+        }
+        if st > peak_stretch { peak_stretch = st }
+        final_stretch = st
+        if (slept_after == 0u64) && (t > 40u64) {
+            let n_slept = 0u64
+            let si = 0u64
+            while si < w.bodies.len() {
+                if w.bodies[si].sleeping { n_slept = n_slept + 1u64 }
+                si = si + 1u64
             }
             if n_slept == w.bodies.len() { slept_after = t + 1u64 }
         }
@@ -2215,6 +2301,23 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_bdrift = (bd_settled > 30u64) && (bd_settled <= 4000u64) && (bd_peak > 0.001f32) && (bd_peak < 0.020f32) && (bd_final < 0.020f32) && bd_frozen
     say("[rigid] boxchain_drift settled_at=${bd_settled} peak_milli=${rmd_milli(bd_peak)} final_milli=${rmd_milli(bd_final)} frozen=${bd_frozen} ok=${ok_bdrift}\n")?
 
+    // 11a5. R27 box-chain damped witness: the SAME d14 chain as
+    //     boxchain_drift with lin_damp = 1.0 (the recommended typical value)
+    //     stamped on every body - the disturbed class's PHYSICAL dissipation
+    //     path (the R26 re-entry ticket's landing). MEASURED: unit re-sleep
+    //     at tick 349 - INSIDE the legacy 500-tick consumer window (the
+    //     undamped class needs 3170 - a 9.1x acceleration), peak total
+    //     stretch 11 milli (the amplitude-independent stiff-rod containment
+    //     is damping-INDEPENDENT - the lane touches no solver arithmetic),
+    //     then bit-frozen over 30 further ticks. The ok band pins settle in
+    //     (30, 500] + the containment band so a lane revert (undamped 3170)
+    //     or a factor revert (94 milli) fires it. The twin below re-runs the
+    //     identical schedule.
+    let bddw = rmd_jointdeep_world()
+    let (bdd_settled, bdd_peak, bdd_final, bdd_frozen) = rmd_run_boxchain_damped(mut bddw, dt, g_down)
+    let ok_bdd = (bdd_settled > 30u64) && (bdd_settled <= 500u64) && (bdd_peak > 0.001f32) && (bdd_peak < 0.020f32) && (bdd_final < 0.020f32) && bdd_frozen
+    say("[rigid] boxchain_damped settled_at=${bdd_settled} peak_milli=${rmd_milli(bdd_peak)} final_milli=${rmd_milli(bdd_final)} frozen=${bdd_frozen} ok=${ok_bdd}\n")?
+
     // 11b. R133 merged-block witness: the loaded ground chain at REDUCED
     //     velocity budget 8 - the two-lane economics removal's payoff face. The
     //     joint rows now solve INSIDE the block system, so the coupled
@@ -2611,6 +2714,11 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     // kick - determinism makes the paths match through the re-sleep).
     let bdw2 = rmd_jointdeep_world()
     let (_bd2s, _bd2p, _bd2f, _bd2z) = rmd_run_boxchain_drift(mut bdw2, dt, g_down)
+    // The R27 damped twin follows the identical schedule (same builder +
+    // damping stamp + kick - determinism makes the paths match through the
+    // re-sleep).
+    let bddw2 = rmd_jointdeep_world()
+    let (_bdd2s, _bdd2p, _bdd2f, _bdd2z) = rmd_run_boxchain_damped(mut bddw2, dt, g_down)
     if !niubee.runtime.rigid_states_equal(bw, bw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw, cw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(sw, sw2) { dual = false }
@@ -2647,6 +2755,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(djw, djw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(pldw, pldw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(bdw, bdw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(bddw, bddw2) { dual = false }
     say("[rigid] dual=${dual}\n")?
 
     // 6. Snapshot round-trip: restore the tick-400 stack state into a fresh
@@ -2662,7 +2771,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_jsleep && ok_jointdeep && ok_sph && ok_bdrift && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj && ok_pld
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_jsleep && ok_jointdeep && ok_sph && ok_bdrift && ok_bdd && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj && ok_pld
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

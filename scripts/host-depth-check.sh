@@ -12418,6 +12418,316 @@ int main(int argc, char **argv) {
         CHECK(nh3d_shadow_set_light_3d(malA) == 0, "BCX6 shadow all-lit restore rc");
         CHECK(nh3d_error_gen() == bcagen0, "BCX6 error counter unchanged across the whole section");
     }
+    // SECTION BUC (Arc C part 21): USER+uv1 PRELUDE-CONTRACT EXTENSION - the
+    // shader arc's LAST deferred stage-knob composition post-R146 ("USER+uv1
+    // composition (contract arc - prelude-contract extension + binding-order
+    // hazard; the LAST deferred stage-knob composition)"). R144's feasibility
+    // matrix (e) DEFERRED the USER stage as CONTRACT-blocked: the engine
+    // cannot inject gated-base semantics into user-authored fragments (it can
+    // only PROVIDE uv1 + UvcU for the user shader to CONSUME), and the naive
+    // composition over the shared uv1 layout hits the binding-order silent-
+    // wrong class (the uv1 layout swaps MatU@5/BiasU@6 vs the user prelude's
+    // documented main order). THIS section witnesses the landing: the extended
+    // prelude (kUserUv1Prelude) + the DEDICATED 14-entry layout (the MAIN
+    // binding order PRESERVED - the hazard resolved by construction) + the
+    // stride-60 vertex state sharing the part-14 uv1 resources + the new
+    // resize capture site (scene-resize nb[] site 19 + the slot-rebuild tenth
+    // pointer + the atlas-sampler-rebuild fifteenth entry). WITNESS CARRIER:
+    // the BPX quad family (camera E=(0,0,7); light malA=(0,0,1) - lam = 1.0
+    // EXACT on the +Z normals; uv0=(0.4,0.4) -> the ATLAS's LEFT half (RED),
+    // uv1=(0.6,0.6) -> its RIGHT half (BLUE)). THE BINDING-ORDER TEETH (the
+    // section's core): the ORDER source reads biasu.bias (prelude @5) + a
+    // SELF-DECLARED matu.ar (@6 - the subset-binding precedent) + btex.r via
+    // the documented uvc.base_uv1 gate; with bias 0.05 + albedo 0.2 the routed
+    // frame's center carries R=13 (biasu.bias) + G=51 (matu.ar) + B=0 (BLUE
+    // via uv1) - a uv1-order mapping would swap R/G (the P0 probe's F3a pair,
+    // witnessed here through the PRODUCTION lane). THE PARITY witness: the
+    // CORE source (return btex gated) under UNLIT + WHITE albedo renders
+    // BYTE-IDENTICALLY to the binuv1 fall-through (the user-consumed provision
+    // matches the engine-provided semantics EXACTLY).
+    {
+        int bucgen0 = nh3d_error_gen();
+        nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+        // ---- scene streams: the receiver quad (stride-60) + its uv1-less
+        // gate-failure twin (the BPX carrier verbatim). ----
+        static float bucrecv[4 * 15];
+        static float buctw[4 * 15];
+        static uint16_t bucid[6] = { 0, 1, 2, 0, 2, 3 };
+        {
+            static const float rx[4] = { -2.0f, 2.0f, 2.0f, -2.0f };
+            static const float ry[4] = { -2.0f, -2.0f, 2.0f, 2.0f };
+            for (int k = 0; k < 4; k++) {
+                float *p = bucrecv + k * 15;
+                p[0] = rx[k]; p[1] = ry[k]; p[2] = 0.0f;
+                p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;          // nrm +Z
+                p[6] = 0.4f; p[7] = 0.4f;                        // uv0 -> RED half
+                p[8] = 0.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 0.0f; // tan ABSENT
+                p[12] = 0.6f; p[13] = 0.6f;                      // uv1 -> BLUE half
+                p[14] = 1.0f;                                    // presence flag
+            }
+            memcpy(buctw, bucrecv, sizeof(bucrecv));
+            for (int k = 0; k < 4; k++) buctw[k * 15 + 14] = 0.0f; // gate-failure twin
+        }
+        // ---- vp (the BPX on-axis shape) ----
+        static float buP[16], buV[16], buc[16];
+        perspective(buP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+        q_look_at(buV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        q_m4mul(buc, buP, buV);
+        // ---- BCX0 state: PBR OFF + MRT OFF + every route CLEAR + the teeth
+        // values (bias 0.05 -> R=13; albedo 0.2 -> matu.ar -> G=51). ----
+        CHECK(nh3d_set_material_pbr_3d(0) == 0, "BCX0 PBR OFF (the binary lane) rc");
+        CHECK(nh3d_use_mrt_3d(0) == 0, "BCX0 MRT OFF rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "BCX0 unlit OFF rc");
+        CHECK(nh3d_set_material_3d(0.2f, 0.2f, 0.2f, 0.0f, 1.0f) == 0, "BCX0 albedo 0.2 rc (the matu.ar teeth value)");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BCX0 emission ZERO rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BCX0 alpha default rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "BCX0 occ strength default rc");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "BCX0 nrm scale default rc");
+        CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "BCX0 MR route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "BCX0 NRM route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "BCX0 OCC route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "BCX0 EMI route clear rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BCX0 base route clear rc");
+        CHECK(nh3d_shadow_set_bias_3d(0.05f) == 0, "BCX0 bias 0.05 rc (the biasu.bias teeth value; the [0, 0.1] domain)");
+        CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "BCX0 shadow volume reset rc");
+        CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "BCX0 eye distance reset rc");
+        CHECK(nh3d_shadow_set_light_3d(malA) == 0, "BCX0 shadow all-lit reset rc");
+        // ---- the witness atlas: left RED / right BLUE (the BPX carrier verbatim).
+        static uint8_t buca[64 * 64 * 4];
+        for (int y = 0; y < 64; y++) {
+            for (int x = 0; x < 64; x++) {
+                size_t i = ((size_t)y * 64 + (size_t)x) * 4;
+                if (x < 32) { buca[i] = 255; buca[i+1] = 0;   buca[i+2] = 0; }
+                else        { buca[i] = 0;   buca[i+1] = 0;   buca[i+2] = 255; }
+                buca[i+3] = 255;
+            }
+        }
+        CHECK(nh_upload_atlas(buca, 64, 64) == 1, "BCX0 atlas upload rc");
+        // The rebuild trigger (the BPX witness's ordering-safe shape): the neutral
+        // CLAMP+LINEAR enums == today's fixed convention expressed as enums; the
+        // set recaptures the NEW atlas view in every live group.
+        CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "BCX0 atlas-sampler rebuild trigger rc");
+        #define BUC_DRAW(stream, amb, clear) \
+            nh_draw_mesh_uv1_3d((stream), 4, bucid, 6, buc, malA, (amb), (clear))
+        size_t bci = ((size_t)32 * W + 32) * 4;
+        // ---- BCX1. BINDING-ORDER TEETH + uv1/UvcU CONSUMPTION ----
+        // The ORDER source: reads biasu.bias (the prelude's @5 declaration) +
+        // a SELF-DECLARED matu.ar (@6) + btex.r via the DOCUMENTED gate
+        // (uvc.base_uv1 > 0.5 -> textureSample(tex, samp, i.uv1)). With bias
+        // 0.25 + albedo 0.2 + the gate ON over the gate-passing stream, the
+        // center pixel carries BGRA (0, 51, 13, 255) EXACTLY: B=0 (the BLUE
+        // texel's r - the uv1 interpolant ALIVE + the UvcU flag consumed),
+        // G=51 (matu.ar 0.2 - the @6 binding reads MATU bytes), R=13
+        // (biasu.bias 0.05 - the @5 binding reads BIASU bytes: the MAIN order
+        // preserved - a uv1-order mapping would render (0, 13, 51, 255), the
+        // P0 probe's F3a-hazard pair).
+        static const char buWgslOrder[] =
+            "struct MatU {\n"
+            "  ar: f32, ag: f32, ab: f32, alpha: f32,\n"
+            "  metallic: f32, roughness: f32, occ_strength: f32, pad2: f32,\n"
+            "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+            "  er: f32, eg: f32, eb: f32, unlit: f32,\n"
+            "};\n"
+            "@group(0) @binding(6) var<uniform> matu: MatU;\n"
+            "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+            "    var btex = vec4f(1.0, 1.0, 1.0, 1.0);\n"
+            "    if (uvc.base_uv1 > 0.5) {\n"
+            "        btex = textureSample(tex, samp, i.uv1);\n"
+            "    }\n"
+            "    return vec4f(biasu.bias, matu.ar, btex.r, 1.0);\n"
+            "}\n";
+        CHECK(nh3d_set_user_shader_3d((const uint8_t *)buWgslOrder, strlen(buWgslOrder)) == 0, "BCX1 set order-teeth source rc");
+        CHECK(nh3d_use_user_shader_3d(1) == 0, "BCX1 enable rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "BCX1 base route ON rc");
+        static uint8_t buf1[W * H * 4];
+        CHECK(BUC_DRAW(bucrecv, 0.0f, 1) == 0, "BCX1 user-uv1 draw rc");
+        CHECK(nh_composite() == 0, "BCX1 composite");
+        CHECK(nh_copy_pixels(buf1, (size_t)(W * H * 4)) == 0, "BCX1 copy");
+        printf("[hdcheck] BUC1 center BGRA=(%d,%d,%d,%d)\n", buf1[bci], buf1[bci+1], buf1[bci+2], buf1[bci+3]);
+        CHECK(buf1[bci] == 0 && buf1[bci+1] == 51 && buf1[bci+2] == 13 && buf1[bci+3] == 255,
+              "BCX1 oracle EXACT: uv1-BLUE via i.uv1 (B=0) + matu.ar 51 (G) + biasu.bias 13 (R) - the MAIN binding order reads BOTH uniforms correctly (the binding-order hazard RESOLVED by the dedicated layout)");
+        // ---- BCX2. GATE-INERTNESS (the uv1-less twin) ----
+        // The gate fails (every presence flag 0.0) -> the routing rule rides
+        // base_on 0 -> the user shader's DOCUMENTED gate skips the sample ->
+        // the white-literal INERT default: B=255 (btex.r of white), the uniform
+        // channels unchanged. NEVER a uv0 landing (a leaked uv0 sample would
+        // read the RED texel - btex.r = 1 - indistinguishable on THIS channel,
+        // but the engine-side guarantee is structural: flag 0 means NO sample
+        // runs at all; the framediff vs the routed frame proves the flag is
+        // load-bearing).
+        static uint8_t buf2[W * H * 4];
+        CHECK(BUC_DRAW(buctw, 0.0f, 1) == 0, "BCX2 gate-twin draw rc");
+        CHECK(nh_composite() == 0, "BCX2 composite");
+        CHECK(nh_copy_pixels(buf2, (size_t)(W * H * 4)) == 0, "BCX2 copy");
+        printf("[hdcheck] BUC2 center BGRA=(%d,%d,%d,%d)\n", buf2[bci], buf2[bci+1], buf2[bci+2], buf2[bci+3]);
+        CHECK(buf2[bci] == 255 && buf2[bci+1] == 51 && buf2[bci+2] == 13 && buf2[bci+3] == 255,
+              "BCX2 gate failure -> INERT white-literal EXACT (the user shader's documented gate skips the sample; the UvcU flag rode 0)");
+        int bcd1 = 0;
+        for (size_t k = 0; k < sizeof(buf1); k++) { if (buf1[k] != buf2[k]) bcd1++; }
+        printf("[hdcheck] BUC2 inert-vs-routed framediff=%d\n", bcd1);
+        CHECK(bcd1 > 0, "BCX2 the inert frame differs from the routed frame (the UvcU provision is load-bearing)");
+        // ---- BCX3. PARITY WITH THE ENGINE-PROVIDED SEMANTICS ----
+        // Re-register the CONSUMPTION-CORE source (return btex gated - the
+        // contract's documented shape verbatim) under the parity carrier
+        // (UNLIT ON + albedo WHITE + emission ZERO: the binuv1 fall-through
+        // reduces to out = btex EXACTLY). F1: USER ON + base ON -> the
+        // USER+uv1 lane -> the USER-consumed BLUE-via-uv1. F2: USER OFF +
+        // base ON -> the binuv1 fall-through -> the engine-provided BLUE. The
+        // two frames must be BYTE-IDENTICAL (the provision matches the
+        // semantics). F3: USER OFF + base OFF -> split-when-inert -> the
+        // standard binary UNLIT chain samples uv0 -> RED (the absent-byte-
+        // identity anchor).
+        static const char buWgslCore[] =
+            "@fragment fn fs_user(i: VsOut) -> @location(0) vec4f {\n"
+            "    var btex = vec4f(1.0, 1.0, 1.0, 1.0);\n"
+            "    if (uvc.base_uv1 > 0.5) {\n"
+            "        btex = textureSample(tex, samp, i.uv1);\n"
+            "    }\n"
+            "    return btex;\n"
+            "}\n";
+        CHECK(nh3d_set_user_shader_3d((const uint8_t *)buWgslCore, strlen(buWgslCore)) == 0, "BCX3 set core source rc");
+        CHECK(nh3d_set_material_unlit_3d(1) == 0, "BCX3 unlit ON rc (the parity carrier)");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BCX3 albedo WHITE rc");
+        static uint8_t buf3[W * H * 4];
+        CHECK(BUC_DRAW(bucrecv, 0.0f, 1) == 0, "BCX3 user-consumed draw rc");
+        CHECK(nh_composite() == 0, "BCX3 composite");
+        CHECK(nh_copy_pixels(buf3, (size_t)(W * H * 4)) == 0, "BCX3 copy");
+        CHECK(buf3[bci] == 255 && buf3[bci+1] == 0 && buf3[bci+2] == 0 && buf3[bci+3] == 255,
+              "BCX3 user-consumed BLUE-via-uv1 EXACT (the documented gate shape; raw BGRA B=255)");
+        CHECK(nh3d_use_user_shader_3d(0) == 0, "BCX3 disable rc");
+        static uint8_t buf4[W * H * 4];
+        CHECK(BUC_DRAW(bucrecv, 0.0f, 1) == 0, "BCX3 binuv1 control draw rc");
+        CHECK(nh_composite() == 0, "BCX3 composite 2");
+        CHECK(nh_copy_pixels(buf4, (size_t)(W * H * 4)) == 0, "BCX3 copy 2");
+        CHECK(buf4[bci] == 255 && buf4[bci+1] == 0 && buf4[bci+2] == 0 && buf4[bci+3] == 255,
+              "BCX3 engine-provided BLUE-via-uv1 EXACT (the binuv1 control; raw BGRA B=255)");
+        int bcd3 = 0;
+        for (size_t k = 0; k < sizeof(buf3); k++) { if (buf3[k] != buf4[k]) bcd3++; }
+        printf("[hdcheck] BUC3 user-vs-binuv1 framediff=%d\n", bcd3);
+        CHECK(bcd3 == 0, "BCX3 user-consumed == engine-provided BYTE-IDENTICAL (the provision matches the semantics)");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BCX3 base route OFF rc");
+        static uint8_t buf5[W * H * 4];
+        CHECK(BUC_DRAW(bucrecv, 0.0f, 1) == 0, "BCX3 default draw rc");
+        CHECK(nh_composite() == 0, "BCX3 composite 3");
+        CHECK(nh_copy_pixels(buf5, (size_t)(W * H * 4)) == 0, "BCX3 copy 3");
+        CHECK(buf5[bci] == 0 && buf5[bci+1] == 0 && buf5[bci+2] == 255 && buf5[bci+3] == 255,
+              "BCX3 default uv0-RED EXACT (the absent-byte-identity anchor: no route -> the standard chain; raw BGRA R=255)");
+        // ---- BCX4. DETERMINISM + RESTORE ----
+        // The BCX3 F1 state re-rendered twice (byte-identical twins); then the
+        // restore (USER OFF + base OFF) redraws BYTE-IDENTICALLY to F3
+        // (bidirectional - no state drift across the section).
+        CHECK(nh3d_use_user_shader_3d(1) == 0, "BCX4 re-enable rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "BCX4 base route ON rc");
+        static uint8_t buf6[W * H * 4];
+        static uint8_t buf7[W * H * 4];
+        CHECK(BUC_DRAW(bucrecv, 0.0f, 1) == 0, "BCX4 twin 1 draw rc");
+        CHECK(nh_composite() == 0, "BCX4 composite");
+        CHECK(nh_copy_pixels(buf6, (size_t)(W * H * 4)) == 0, "BCX4 copy");
+        CHECK(BUC_DRAW(bucrecv, 0.0f, 1) == 0, "BCX4 twin 2 draw rc");
+        CHECK(nh_composite() == 0, "BCX4 composite 2");
+        CHECK(nh_copy_pixels(buf7, (size_t)(W * H * 4)) == 0, "BCX4 copy 2");
+        int bcd4 = 0, bcd5 = 0;
+        for (size_t k = 0; k < sizeof(buf3); k++) { if (buf3[k] != buf6[k]) bcd4++; }
+        for (size_t k = 0; k < sizeof(buf6); k++) { if (buf6[k] != buf7[k]) bcd5++; }
+        printf("[hdcheck] BUC4 twin framediffs vs-F1=%d/%d\n", bcd4, bcd5);
+        CHECK(bcd4 == 0 && bcd5 == 0, "BCX4 twin renders byte-identical (determinism)");
+        CHECK(nh3d_use_user_shader_3d(0) == 0, "BCX4 disable rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BCX4 base route OFF rc");
+        static uint8_t buf8[W * H * 4];
+        CHECK(BUC_DRAW(bucrecv, 0.0f, 1) == 0, "BCX4 restore draw rc");
+        CHECK(nh_composite() == 0, "BCX4 composite 3");
+        CHECK(nh_copy_pixels(buf8, (size_t)(W * H * 4)) == 0, "BCX4 copy 3");
+        int bcd6 = 0;
+        for (size_t k = 0; k < sizeof(buf5); k++) { if (buf5[k] != buf8[k]) bcd6++; }
+        printf("[hdcheck] BUC4 restore vs-default framediff=%d\n", bcd6);
+        CHECK(bcd6 == 0, "BCX4 the restore frame is BYTE-IDENTICAL to the default (bidirectional restore)");
+        // ---- BCX5. RESIZE-CAPTURE PARTICIPATION (site 19) ----
+        // The DEDICATED bind group joins the scene-resize rebuild list as site
+        // 19 (it captures g_3d_shview at binding 3 exactly like the main
+        // layout). A resize WHILE the variant is live must rebuild it against
+        // the NEW view: resize to 256, redraw -> BYTE-IDENTICAL to the BCX3 F1
+        // frame (the rebuilt group works; a stale capture would sample the
+        // destroyed old view - the counter-dirty or wrong-pixel class); then
+        // resize BACK to 512, redraw -> BYTE-IDENTICAL again (the full
+        // round-trip through TWO resize rebuilds of the dedicated group).
+        CHECK(nh3d_use_user_shader_3d(1) == 0, "BCX5 re-enable rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(1) == 0, "BCX5 base route ON rc");
+        CHECK(nh3d_shadow_set_resolution_3d(256) == 0, "BCX5 resize to 256 rc");
+        static uint8_t buf9[W * H * 4];
+        CHECK(BUC_DRAW(bucrecv, 0.0f, 1) == 0, "BCX5 256 draw rc");
+        CHECK(nh_composite() == 0, "BCX5 composite");
+        CHECK(nh_copy_pixels(buf9, (size_t)(W * H * 4)) == 0, "BCX5 copy");
+        int bcd7 = 0;
+        for (size_t k = 0; k < sizeof(buf3); k++) { if (buf3[k] != buf9[k]) bcd7++; }
+        printf("[hdcheck] BUC5 256-resize vs-F1 framediff=%d\n", bcd7);
+        CHECK(bcd7 == 0, "BCX5 the 256-resize rebuild keeps the frame BYTE-IDENTICAL (site 19 live)");
+        CHECK(nh3d_error_gen() == bucgen0, "BCX5 error counter clean after the 256 resize rebuild");
+        CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "BCX5 resize back to 512 rc");
+        static uint8_t buf10[W * H * 4];
+        CHECK(BUC_DRAW(bucrecv, 0.0f, 1) == 0, "BCX5 512 draw rc");
+        CHECK(nh_composite() == 0, "BCX5 composite 2");
+        CHECK(nh_copy_pixels(buf10, (size_t)(W * H * 4)) == 0, "BCX5 copy 2");
+        int bcd8 = 0;
+        for (size_t k = 0; k < sizeof(buf3); k++) { if (buf3[k] != buf10[k]) bcd8++; }
+        printf("[hdcheck] BUC5 512-roundtrip vs-F1 framediff=%d\n", bcd8);
+        CHECK(bcd8 == 0, "BCX5 the 512 round-trip frame is BYTE-IDENTICAL to F1 (the dedicated group survived TWO resize rebuilds)");
+        CHECK(nh3d_error_gen() == bucgen0, "BCX5 error counter clean after the 512 resize rebuild");
+        // ---- BCX6. SLOT-REBUILD + ATLAS-SAMPLER PATH PARTICIPATIONS ----
+        // The dedicated group joins nh3d_slot_rebuild as the TENTH pointer +
+        // nh3d_atlas_samp_rebuild as the FIFTEENTH entry. Each path fires
+        // WHILE the variant is live with NEUTRAL content (the same CLAMP+LINEAR
+        // enums re-set; a white 4x4 MR slot texture the user stage reads NO
+        // binding of): every redraw must stay BYTE-IDENTICAL to F1 with the
+        // counter clean throughout.
+        CHECK(nh3d_set_atlas_sampler_3d(33071, 33071, 9985, 9985) == 0, "BCX6 atlas-sampler re-set rc");
+        static uint8_t buf11[W * H * 4];
+        CHECK(BUC_DRAW(bucrecv, 0.0f, 1) == 0, "BCX6 post-sampler draw rc");
+        CHECK(nh_composite() == 0, "BCX6 composite");
+        CHECK(nh_copy_pixels(buf11, (size_t)(W * H * 4)) == 0, "BCX6 copy");
+        int bcd9 = 0;
+        for (size_t k = 0; k < sizeof(buf3); k++) { if (buf3[k] != buf11[k]) bcd9++; }
+        printf("[hdcheck] BUC6 atlas-path vs-F1 framediff=%d\n", bcd9);
+        CHECK(bcd9 == 0, "BCX6 the atlas-sampler-path rebuild keeps the frame BYTE-IDENTICAL (path 3 live)");
+        static uint8_t buwht[4 * 4 * 4];
+        memset(buwht, 255, sizeof(buwht));
+        CHECK(nh3d_set_slot_texture_3d(0, buwht, 4, 4) == 0, "BCX6 slot-texture set rc");
+        static uint8_t buf12[W * H * 4];
+        CHECK(BUC_DRAW(bucrecv, 0.0f, 1) == 0, "BCX6 post-slot draw rc");
+        CHECK(nh_composite() == 0, "BCX6 composite 2");
+        CHECK(nh_copy_pixels(buf12, (size_t)(W * H * 4)) == 0, "BCX6 copy 2");
+        int bcd10 = 0;
+        for (size_t k = 0; k < sizeof(buf3); k++) { if (buf3[k] != buf12[k]) bcd10++; }
+        printf("[hdcheck] BUC6 slot-path vs-F1 framediff=%d\n", bcd10);
+        CHECK(bcd10 == 0, "BCX6 the slot-rebuild-path rebuild keeps the frame BYTE-IDENTICAL (path 2 live; the stage reads no slot binding)");
+        CHECK(nh3d_clear_slot_texture_3d(0) == 0, "BCX6 slot-texture clear rc");
+        static uint8_t buf13[W * H * 4];
+        CHECK(BUC_DRAW(bucrecv, 0.0f, 1) == 0, "BCX6 post-clear draw rc");
+        CHECK(nh_composite() == 0, "BCX6 composite 3");
+        CHECK(nh_copy_pixels(buf13, (size_t)(W * H * 4)) == 0, "BCX6 copy 3");
+        int bcd11 = 0;
+        for (size_t k = 0; k < sizeof(buf3); k++) { if (buf3[k] != buf13[k]) bcd11++; }
+        printf("[hdcheck] BUC6 slot-clear vs-F1 framediff=%d\n", bcd11);
+        CHECK(bcd11 == 0, "BCX6 the slot-clear rebuild keeps the frame BYTE-IDENTICAL");
+        CHECK(nh3d_error_gen() == bucgen0, "BCX6 error counter clean across both sampler/slot paths");
+        // ---- BCX7. TERMINAL HYGIENE: the knob OFF + the route/state restored +
+        // the bias back to DEFAULT + the shadow map ALL-LIT + the error counter
+        // STILL at the section baseline (the whole section fired ZERO Path-A
+        // errors).
+        CHECK(nh3d_use_user_shader_3d(0) == 0, "BCX7 user knob OFF rc");
+        CHECK(nh3d_set_material_base_tex_uv1_3d(0) == 0, "BCX7 base route clear rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "BCX7 material restore rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "BCX7 emission restore rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "BCX7 alpha restore rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "BCX7 unlit restore rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "BCX7 occ strength restore rc");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "BCX7 nrm scale restore rc");
+        CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "BCX7 bias default restore rc");
+        CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "BCX7 shadow volume restore rc");
+        CHECK(nh3d_shadow_set_eye_dist_3d(24.0f) == 0, "BCX7 eye distance restore rc");
+        CHECK(nh3d_shadow_set_light_3d(malA) == 0, "BCX7 shadow all-lit restore rc");
+        CHECK(nh3d_clear_atlas_sampler_3d() == 0, "BCX7 atlas-sampler clear rc");
+        CHECK(nh3d_error_gen() == bucgen0, "BCX7 error counter unchanged across the whole section");
+    }
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

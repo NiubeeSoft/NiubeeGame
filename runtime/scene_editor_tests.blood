@@ -8820,3 +8820,196 @@ test "scene-editor: se_btn_label round-trips the codes and fails closed on unkno
     assert se_btn_label(3u64) == "?"
     assert se_btn_label(99u64) == "?"
 }
+
+// ------------------------------------------------- Context menu (part 27) ---
+// Arc D deepening part 27: the right-button context menu's vocabulary +
+// geometry. The context menu joins the EXISTING menu state machine as the
+// FOURTH slot (SE_MENU_CTX = 3): these tests pin (a) the bar vocabulary's
+// fail-closed forms for the ctx slot (index 3 is NOT a bar title - every
+// legacy path degrades safely), (b) the pane-parameterized item shapes
+// element-wise, (c) the sizing getters as restatements of the popmenu
+// kernel's formulas, (d) the boundary-exact half-open hit geometry, and
+// (e) the open-time anchor clamps.
+
+test "scene-editor: the context-menu slot fails closed in the bar vocabulary" {
+    // SE_MENU_CTX is the FOURTH menu_open slot, NOT a bar title: the bar
+    // getters must treat it as unknown so every legacy path (the keyboard
+    // bound, the dropdown paint, the bar hit geometry) degrades safely to
+    // "empty menu" instead of reading pane-blind garbage.
+    assert SE_MENU_CTX == 3u64
+    assert SE_MENU_N == 3u64 // the ctx slot sits OUTSIDE the bar-title range
+    assert se_menu_item_count(SE_MENU_CTX) == 0u64
+    assert se_menu_item(SE_MENU_CTX, 0u64) == ""
+    assert se_menu_item(SE_MENU_CTX, 9u64) == ""
+    assert se_menu_title(SE_MENU_CTX) == ""
+    assert se_menu_cell_w(SE_MENU_CTX) == 0u64
+    assert se_menu_dropdown_w(SE_MENU_CTX) == 0u64
+    // The bar dropdown hit geometry refuses the ctx slot outright (any press
+    // at any point fails closed - the ctx rect lives at its own anchor).
+    assert se_menu_item_at(SE_MENU_CTX, 0u64, 20u64) == -1i64
+    assert se_menu_item_at(SE_MENU_CTX, 500u64, 300u64) == -1i64
+}
+
+test "scene-editor: se_ctx_item_count pins the per-pane item shapes" {
+    // The v1 scope: tree 4 (add/rename/delete/delete-subtree), props 1
+    // (edit field), timeline 2 (insert key / seek home); preview carries NO
+    // context vocabulary (its pointer action is raycast picking - the open
+    // refuses fail-closed upstream), and the no-pane sentinel + unknown
+    // panes fail closed to 0 (an empty context menu never shows).
+    assert se_ctx_item_count(SE_PANE_TREE) == 4u64
+    assert se_ctx_item_count(SE_PANE_PROPS) == 1u64
+    assert se_ctx_item_count(SE_PANE_TIMELINE) == 2u64
+    assert se_ctx_item_count(SE_PANE_PREVIEW) == 0u64
+    assert se_ctx_item_count(SE_PANE_COUNT) == 0u64
+    assert se_ctx_item_count(99u64) == 0u64
+}
+
+test "scene-editor: se_ctx_item labels are element-wise pinned and fail closed" {
+    // Every item string, pinned individually (never folded): the render layer
+    // builds its PopMenu from these and the hit geometry resolves rows against
+    // them, so the strings ARE the menu's visible contract.
+    assert se_ctx_item(SE_PANE_TREE, 0u64) == "Add Node"
+    assert se_ctx_item(SE_PANE_TREE, 1u64) == "Rename"
+    assert se_ctx_item(SE_PANE_TREE, 2u64) == "Delete"
+    assert se_ctx_item(SE_PANE_TREE, 3u64) == "Delete Subtree"
+    assert se_ctx_item(SE_PANE_TREE, 4u64) == ""
+    assert se_ctx_item(SE_PANE_PROPS, 0u64) == "Edit Field"
+    assert se_ctx_item(SE_PANE_PROPS, 1u64) == ""
+    assert se_ctx_item(SE_PANE_TIMELINE, 0u64) == "Insert Key"
+    assert se_ctx_item(SE_PANE_TIMELINE, 1u64) == "Seek Home"
+    assert se_ctx_item(SE_PANE_TIMELINE, 2u64) == ""
+    // Empty-vocabulary panes and unknown panes fail closed for every index.
+    assert se_ctx_item(SE_PANE_PREVIEW, 0u64) == ""
+    assert se_ctx_item(SE_PANE_COUNT, 0u64) == ""
+    assert se_ctx_item(99u64, 0u64) == ""
+    // The bitmap-font vocabulary: no '=' glyph exists in the font, so no
+    // label may carry one (the se_upper convention keeps DISPLAY uppercase;
+    // the committed buffers keep their case - the labels here are the source).
+    let panes = Vec.new<u64>()
+    panes.push(SE_PANE_TREE)
+    panes.push(SE_PANE_PROPS)
+    panes.push(SE_PANE_TIMELINE)
+    let pi = 0u64
+    while pi < panes.len() {
+        let p = panes[pi]
+        let n = se_ctx_item_count(p)
+        let k = 0u64
+        while k < n {
+            let lb = se_ctx_item(p, k)
+            let ci = 0u64
+            while ci < lb.len() {
+                assert lb.byte(ci) != 61u8 // no '=' glyph in the bitmap font
+                ci = ci + 1u64
+            }
+            k = k + 1u64
+        }
+        pi = pi + 1u64
+    }
+}
+
+test "scene-editor: se_ctx_w/se_ctx_h restate the popmenu sizing formulas" {
+    // The renderer sizes the box uitext_width(item)+SE_MENU_DROP_PAD wide and
+    // count*SE_MENU_ITEM_H tall; the getters restate BOTH formulas (the
+    // hit-test-matches-the-paint discipline), checked element-wise over every
+    // item - never a folded aggregate.
+    assert se_ctx_h(SE_PANE_TREE) == 4u64 * SE_MENU_ITEM_H
+    assert se_ctx_h(SE_PANE_PROPS) == 1u64 * SE_MENU_ITEM_H
+    assert se_ctx_h(SE_PANE_TIMELINE) == 2u64 * SE_MENU_ITEM_H
+    assert se_ctx_h(SE_PANE_PREVIEW) == 0u64
+    assert se_ctx_w(SE_PANE_PREVIEW) == 0u64
+    assert se_ctx_w(SE_PANE_COUNT) == 0u64
+    assert se_ctx_w(99u64) == 0u64
+    let panes = Vec.new<u64>()
+    panes.push(SE_PANE_TREE)
+    panes.push(SE_PANE_PROPS)
+    panes.push(SE_PANE_TIMELINE)
+    let pi = 0u64
+    while pi < panes.len() {
+        let p = panes[pi]
+        let n = se_ctx_item_count(p)
+        // The widest item + padding IS the box width (the kernel's formula).
+        let bw = 0u64
+        let k = 0u64
+        while k < n {
+            let w = uitext_width(se_ctx_item(p, k), 1u64) + SE_MENU_DROP_PAD
+            if w > bw { bw = w }
+            k = k + 1u64
+        }
+        assert se_ctx_w(p) == bw
+        // Every single item fits inside the box (the padding floor).
+        let k2 = 0u64
+        while k2 < n {
+            assert se_ctx_w(p) >= uitext_width(se_ctx_item(p, k2), 1u64) + SE_MENU_DROP_PAD
+            k2 = k2 + 1u64
+        }
+        pi = pi + 1u64
+    }
+}
+
+test "scene-editor: se_ctx_item_at is boundary-exact half-open at the anchor" {
+    // The ctx rect spans [ax, ax+w) x [ay, ay+count*SE_MENU_ITEM_H) at the
+    // CLAMPED anchor; every edge is probed (the R133 boundary discipline):
+    // top/left edges IN, past-right/past-bottom edges OUT, one row per item.
+    let w = se_ctx_w(SE_PANE_TREE)
+    let h = se_ctx_h(SE_PANE_TREE) // 4 * 14 = 56
+    let ax = 100u64
+    let ay = 50u64
+    // Row 0 (Add Node): top edge in, last px of the row in.
+    assert se_ctx_item_at(SE_PANE_TREE, ax, ay, ax, ay) == 0i64
+    assert se_ctx_item_at(SE_PANE_TREE, ax + w - 1u64, ay + 13u64, ax, ay) == 0i64
+    // Row 1 (Rename) starts exactly at ay + ITEM_H.
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 14u64, ax, ay) == 1i64
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 27u64, ax, ay) == 1i64
+    // Row 2 (Delete) spans [ay+28, ay+42); row 3 (Delete Subtree) [ay+42, ay+56).
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 28u64, ax, ay) == 2i64
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 41u64, ax, ay) == 2i64 // last px of Delete
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 42u64, ax, ay) == 3i64 // Delete Subtree starts
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 54u64, ax, ay) == 3i64
+    // Past the bottom edge: OUT (half-open).
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + 55u64, ax, ay) == 3i64
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay + h, ax, ay) == -1i64
+    // Above the rect / left of the rect / past the right edge: OUT.
+    assert se_ctx_item_at(SE_PANE_TREE, ax + 5u64, ay - 1u64, ax, ay) == -1i64
+    assert se_ctx_item_at(SE_PANE_TREE, ax - 1u64, ay + 5u64, ax, ay) == -1i64
+    assert se_ctx_item_at(SE_PANE_TREE, ax + w, ay + 5u64, ax, ay) == -1i64
+    // A shifted anchor shifts the whole rect with it (the stored anchor IS
+    // the draw point - the clamp happens once at open time).
+    assert se_ctx_item_at(SE_PANE_TREE, 300u64, 250u64, 300u64, 250u64) == 0i64
+    assert se_ctx_item_at(SE_PANE_TREE, 300u64, 264u64, 300u64, 250u64) == 1i64
+    assert se_ctx_item_at(SE_PANE_TREE, 299u64, 250u64, 300u64, 250u64) == -1i64
+    // Empty-vocabulary panes refuse at any point (no menu ever shows).
+    assert se_ctx_item_at(SE_PANE_PREVIEW, 100u64, 50u64, 100u64, 50u64) == -1i64
+    assert se_ctx_item_at(SE_PANE_COUNT, 100u64, 50u64, 100u64, 50u64) == -1i64
+    assert se_ctx_item_at(99u64, 100u64, 50u64, 100u64, 50u64) == -1i64
+}
+
+test "scene-editor: se_ctx_clamp_x/y keep the menu box inside the bounds" {
+    // Interior anchors pass through unchanged; edge presses shift the anchor
+    // so the box ends EXACTLY at the bound (right - w / bottom - h); the
+    // degenerate forms (empty pane, bound narrower than the box) fail closed.
+    let w = se_ctx_w(SE_PANE_TREE)
+    let h = se_ctx_h(SE_PANE_TREE)
+    // Horizontal: interior, flush, overflow, degenerate.
+    assert se_ctx_clamp_x(SE_PANE_TREE, 100u64, 960u64) == 100u64
+    assert se_ctx_clamp_x(SE_PANE_TREE, 960u64 - w, 960u64) == 960u64 - w
+    assert se_ctx_clamp_x(SE_PANE_TREE, 959u64, 960u64) == 960u64 - w
+    assert se_ctx_clamp_x(SE_PANE_PREVIEW, 959u64, 960u64) == 959u64 // empty pane: identity
+    assert se_ctx_clamp_x(SE_PANE_TREE, 500u64, 10u64) == 0u64 // bound < box: fail closed
+    // Vertical (the app passes STATUS_Y as the bound - the status band stays
+    // readable under an open menu).
+    assert se_ctx_clamp_y(SE_PANE_TREE, 100u64, 584u64) == 100u64
+    assert se_ctx_clamp_y(SE_PANE_TREE, 584u64 - h, 584u64) == 584u64 - h
+    assert se_ctx_clamp_y(SE_PANE_TREE, 583u64, 584u64) == 584u64 - h
+    assert se_ctx_clamp_y(SE_PANE_PREVIEW, 583u64, 584u64) == 583u64 // empty pane: identity
+    assert se_ctx_clamp_y(SE_PANE_TREE, 500u64, 10u64) == 0u64 // bound < box: fail closed
+    // The clamped anchor always satisfies the box-inside invariant (the
+    // painted box and the hit rect read the SAME clamped point).
+    let cx = se_ctx_clamp_x(SE_PANE_TREE, 959u64, 960u64)
+    let cy = se_ctx_clamp_y(SE_PANE_TREE, 583u64, 584u64)
+    assert cx + w <= 960u64
+    assert cy + h <= 584u64
+    // And the item geometry at the clamped anchor resolves the edge rows.
+    assert se_ctx_item_at(SE_PANE_TREE, cx, cy, cx, cy) == 0i64
+    assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h - 1u64, cx, cy) == 3i64
+    assert se_ctx_item_at(SE_PANE_TREE, cx, cy + h, cx, cy) == -1i64
+}

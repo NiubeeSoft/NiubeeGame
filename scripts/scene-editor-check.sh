@@ -8133,6 +8133,32 @@ echo "scenario BA green (rot ease pip renders at the eased key, linear key pip-f
 #     content band drifts); (2) map .BtnAt onto SE_APP_CLICK in on() -> same
 #     failure shape (the recognition collapses into the left router).
 #   - DETERMINISM: the bb_right rerun is byte-identical.
+# PART-27 UPDATE (Arc D deepening part 27 - the context menu landed ON this
+# hook point): the RIGHT press is no longer an unbound recognizer - it opens
+# the context menu-at-point through the FOURTH menu slot (SE_MENU_CTX). Three
+# JUSTIFIED FLIPS, counted precisely:
+#   FLIP 1 (markers): bb_right/bb_dragr's "[se] btn right ... unbound" becomes
+#     "[se] ctx open x=.. y=.. pane=timeline items=2" (the real menu-open
+#     action). MIDDLE is UNCHANGED (still the unbound recognizer - pan is the
+#     future arc), so bb_mid's marker + neutrality stand as landed.
+#   FLIP 2 (pixels): bb_right/bb_dragr's content band is NO LONGER
+#     byte-identical to the no-press baseline - the ctx menu OVERLAYS the
+#     timeline at the anchor. The equality pin is REPLACED by the stronger
+#     box-containment probe: EVERY content-band diff pixel falls INSIDE the
+#     menu rect ([810,861)x[420,448) / [674,725)x[406,434)), the rect carries
+#     the menu's own border/backdrop/accent pixels, and the pixels just
+#     outside the rect stay byte-identical (zero conflation OUTSIDE the menu -
+#     the position-pinned discipline the R140/R142-R146 lesson demands).
+#   FLIP 3 (play-lock): the mid-play right press OPENS the menu instead of
+#     refusing (the menu-open rides the CLICK-router exemption - pure
+#     navigation state; the routed items carry their OWN family locks one
+#     level down, witnessed in scenario BC). MIDDLE stays under the blanket
+#     lock (bb_playlock's btnmiddle refusal stands).
+# UNCHANGED: every left-path run (bb_base/bb_ctrl/bb_lword/bbdbase), the
+# middle-button runs (bb_mid), ALL doc-neutrality cmps (the menu-open mutates
+# NOTHING - doc-untouched-until-select), the fail-closed grammar badlines, and
+# the determinism rerun. The right-press NEVER activates a bar-menu item (the
+# R146 "no MENU-state resolution" shape keeps its meaning for bar menus).
 # ---------------------------------------------------------------
 # Shared document builder (grammar-built; the AB-proven timeline-click
 # geometry: Door selected + spin clip with TWO tracks -> the row band holds
@@ -8196,8 +8222,10 @@ done
 # LIVENESS: the left pointer at (810,420) resolves the timeline click + seek.
 grep -q "^\[se] click timeline x=810 y=420 t=1" "$WORK/bbctrl.out" || { echo "FAIL: BB left-click timeline marker missing"; exit 1; }
 grep -q "^\[se] anim seek t=1 from=0" "$WORK/bbctrl.out" || { echo "FAIL: BB inner animseek marker missing"; exit 1; }
-# DISCRIMINATION: right/middle print the btn marker with pane resolution...
-grep -q "^\[se] btn right x=810 y=420 pane=timeline unbound" "$WORK/bbright.out" || { echo "FAIL: BB right-btn marker missing"; exit 1; }
+# DISCRIMINATION: right opens the context menu (part 27 - the R146 unbound
+# recognizer became the real menu-open action), middle prints the btn marker
+# with pane resolution (unchanged terminal recognizer)...
+grep -q "^\[se] ctx open x=810 y=420 pane=timeline items=2" "$WORK/bbright.out" || { echo "FAIL: BB right-btn ctx-open marker missing"; exit 1; }
 grep -q "^\[se] btn middle x=810 y=420 pane=timeline unbound" "$WORK/bbmid.out" || { echo "FAIL: BB middle-btn marker missing"; exit 1; }
 # ...and NEVER the left-click family (no conflation).
 for f in bbright bbmid; do
@@ -8206,19 +8234,23 @@ for f in bbright bbmid; do
 done
 # EXPLICIT-LEFT NEUTRALITY: the word path prints the legacy markers.
 grep -q "^\[se] click timeline x=810 y=420 t=1" "$WORK/bblword.out" || { echo "FAIL: BB explicit-left click marker missing"; exit 1; }
-# NO-GRIP UNDER HEDIT: the right dragdown at AZ's key-marker coordinate prints
-# the btn marker and ZERO drag-lifecycle markers across down+move+up.
-grep -q "^\[se] btn right x=674 y=406 pane=timeline unbound" "$WORK/bbdragr.out" || { echo "FAIL: BB right-dragdown btn marker missing"; exit 1; }
+# NO-GRIP UNDER HEDIT: the right dragdown at AZ's key-marker coordinate opens
+# the ctx menu (part 27) and ZERO drag-lifecycle markers appear across
+# down+move+up.
+grep -q "^\[se] ctx open x=674 y=406 pane=timeline items=2" "$WORK/bbdragr.out" || { echo "FAIL: BB right-dragdown ctx-open marker missing"; exit 1; }
 for f in bbdragr bbdfull; do
     grep -q "drag start" "$WORK/$f.out" && { echo "FAIL: scenario BB $f formed a drag grip on a right press"; exit 1; }
     grep -q "drag move" "$WORK/$f.out" && { echo "FAIL: scenario BB $f delivered a drag move on a right press"; exit 1; }
     grep -q "drag end" "$WORK/$f.out" && { echo "FAIL: scenario BB $f delivered a drag end on a right press"; exit 1; }
 done
-# PLAY-LOCK: mid-play right/middle presses refuse reason=playing (the blanket
-# pseudo-op lock covers the new acts) and NEVER reach the unbound recognizer.
-grep -q "^\[se] refused op=btnright reason=playing" "$WORK/bbplaylock.out" || { echo "FAIL: BB play-lock btnright refusal missing"; exit 1; }
+# PLAY-LOCK (part 27 FLIP 3): the mid-play RIGHT press OPENS the ctx menu (the
+# menu-open rides the CLICK-router exemption - pure navigation state; the
+# routed items carry their OWN family locks one level down, witnessed in
+# scenario BC), while MIDDLE stays under the blanket lock and refuses
+# reason=playing. Neither press reaches the old unbound form for its button.
+grep -q "^\[se] ctx open x=810 y=420 pane=timeline items=2" "$WORK/bbplaylock.out" || { echo "FAIL: BB play-lock ctx-open marker missing (mid-play open exempted?)"; exit 1; }
 grep -q "^\[se] refused op=btnmiddle reason=playing" "$WORK/bbplaylock.out" || { echo "FAIL: BB play-lock btnmiddle refusal missing"; exit 1; }
-grep -q "btn right" "$WORK/bbplaylock.out" && { echo "FAIL: scenario BB play-lock run reached the unbound recognizer"; exit 1; }
+grep -q "btn right" "$WORK/bbplaylock.out" && { echo "FAIL: scenario BB play-lock run reached the old unbound right recognizer"; exit 1; }
 grep -q "^\[se] checks green" "$WORK/bbplaylock.out" || { echo "FAIL: scenario BB playlock run not green"; tail -5 "$WORK/bbplaylock.out"; exit 1; }
 # DOC NEUTRALITY: every right/middle run saves byte-identically to its baseline.
 cmp "$WORK/runBbRight/BB_RIGHT" "$WORK/runBbBase/BB_BASE" || { echo "FAIL: BB right press mutated the doc"; exit 1; }
@@ -8265,18 +8297,59 @@ lword = read_bmp(work + "/runBbLword/scene_editor.bmp")
 dbase = read_bmp(work + "/runBbDbase/scene_editor.bmp")
 dragr = read_bmp(work + "/runBbDragr/scene_editor.bmp")
 y0, y1, x0, x1 = CONTENT
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    return tuple(data[b + x*3 : b + x*3 + 3])
+def contained_diffs(a, b, rx0, ry0, rx1, ry1):
+    # EVERY content-band pixel that differs between frames a and b must fall
+    # inside the menu rect [rx0,rx1) x [ry0,ry1) - the position-pinned
+    # containment probe (the R140/R142-R146 lesson: counts can lie, positions
+    # cannot). Returns the diff count.
+    n = 0
+    for y in range(y0, y1):
+        for x in range(x0, x1):
+            if px(a, x, y) != px(b, x, y):
+                assert rx0 <= x < rx1 and ry0 <= y < ry1, \
+                    "BB: content diff at (%d,%d) OUTSIDE the menu rect (conflation?)" % (x, y)
+                n += 1
+    return n
 # LIVENESS: the left pointer MOVES the content band (the playhead seeks to
 # t=1) - the test point responds to the LEFT button (the neutrality of the
 # right/middle runs below is NOT vacuous).
 assert band(base, y0, y1, x0, x1) != band(ctrl, y0, y1, x0, x1), "BB: left pointer did not move the content band (liveness broken?)"
-# ZERO VISUAL CONFLATION: right/middle presses leave the content band
-# BYTE-IDENTICAL to the no-press baseline.
-assert band(base, y0, y1, x0, x1) == band(right, y0, y1, x0, x1), "BB: right press changed the content band (conflation?)"
+# MIDDLE UNCHANGED (part 27): the middle press leaves the content band
+# BYTE-IDENTICAL to the no-press baseline (still the unbound recognizer -
+# zero visual conflation, as landed in R146).
 assert band(base, y0, y1, x0, x1) == band(mid, y0, y1, x0, x1), "BB: middle press changed the content band (conflation?)"
+# RIGHT OPENS THE CTX MENU (part 27 FLIP 2): the content band is NO LONGER
+# byte-identical (the menu overlays the timeline at the anchor) - the equality
+# pin becomes BOX CONTAINMENT: every diff pixel falls inside the menu rect
+# [810,861) x [420,448) (anchor 810,420; timeline 2 items: w=51 =
+# uitext_width("Insert Key")+12, h=28 = 2*SE_MENU_ITEM_H - both MEASURED), the
+# rect's top border row carries the kernel's border color across its full
+# width, the selected row 0 carries the accent fill (BGR file order: the
+# kernel's (60,90,160) accent reads (160,90,60)), and the menu really paints
+# (diff count > 0 - liveness, not vacuity).
+nd = contained_diffs(base, right, 810, 420, 861, 448)
+assert nd > 0, "BB: right press painted NOTHING (ctx menu missing?)"
+for bx in range(810, 861):
+    assert px(right, bx, 420) == (90, 90, 90), "BB: ctx menu top border incomplete at x=%d" % bx
+acc = sum(1 for yy in range(421, 433) for xx in range(811, 860) if px(right, xx, yy) == (160, 90, 60))
+assert acc > 200, "BB: ctx menu row-0 accent fill missing (%d px)" % acc
 # EXPLICIT-LEFT NEUTRALITY: the word path converges on the bare left control.
 assert band(ctrl, y0, y1, x0, x1) == band(lword, y0, y1, x0, x1), "BB: explicit-left word changed the content band vs bare left"
-# NO-GRIP UNDER HEDIT: the right dragdown adds NOTHING to the hedit baseline.
-assert band(dbase, y0, y1, x0, x1) == band(dragr, y0, y1, x0, x1), "BB: right dragdown changed the content band (grip preview leaked?)"
+# NO-GRIP UNDER HEDIT (part 27 FLIP 2): the right dragdown opens the ctx menu
+# at (674,406) - the hedit baseline gains ONLY the menu rect [674,725) x
+# [406,434) (containment probe) and NO drag-grip preview anywhere else (the
+# grip leak the old equality pin guarded stays impossible: every diff is the
+# menu's own pixels).
+nd2 = contained_diffs(dbase, dragr, 674, 406, 725, 434)
+assert nd2 > 0, "BB: right dragdown painted NOTHING (ctx menu missing?)"
+for bx in range(674, 725):
+    assert px(dragr, bx, 406) == (90, 90, 90), "BB: dragr ctx menu top border incomplete at x=%d" % bx
+acc2 = sum(1 for yy in range(407, 419) for xx in range(675, 724) if px(dragr, xx, yy) == (160, 90, 60))
+assert acc2 > 200, "BB: dragr ctx menu row-0 accent fill missing (%d px)" % acc2
 # STATUS BAND: informational only - the plabel path-dependence MAY be
 # visible (short paths: the save names differ -> the band differs) or CLIPPED
 # IDENTICAL (long mktemp paths: the visible plabel span is the shared $WORK
@@ -8289,7 +8362,7 @@ sb = band(base, *STATUS)
 sr = band(right, *STATUS)
 ndiff = sum(1 for i in range(len(sb)) if sb[i] != sr[i])
 print("bb status band: %d bytes differing (plabel path-dependence; clipped-identical under long temp paths)" % ndiff)
-print("bb px ok (left liveness moves content band; right/middle content bands byte-identical to baseline; explicit-left == bare left; right dragdown == hedit baseline)")
+print("bb px ok (left liveness moves content band; middle band byte-identical to baseline; right/dragr diffs CONTAINED in their ctx-menu rects with border+accent painted; explicit-left == bare left)")
 PYEOF
 BBP_RC=$?
 set -e
@@ -8297,4 +8370,357 @@ set -e
 # DETERMINISM: the bb_right rerun byte-identical.
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bb_right.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBbRight2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bbright2.out" 2>&1
 cmp "$WORK/runBbRight/scene_editor.bmp" "$WORK/runBbRight2/scene_editor.bmp" || { echo "FAIL: scenario BB BMP not deterministic across runs"; exit 1; }
-echo "scenario BB green (button discrimination: right/middle presses resolve distinctly (btn marker + pane) with zero left-click conflation (no seek/select/grip, doc + content band byte-identical), left path unchanged (liveness + explicit-left neutral), no-grip under hedit at AZ's key coordinate, fail-closed grammar (unknown word + dragmove word badline, strict exit 1), deterministic)"
+echo "scenario BB green (button discrimination: right press opens the ctx menu (part 27: ctx-open marker + menu rect painted, diffs CONTAINED in the rect), middle stays the unbound recognizer (marker + byte-identical band), zero left-click conflation (no seek/select/grip), doc-neutral on every right/middle run, left path unchanged (liveness + explicit-left neutral), no-grip under hedit at AZ's key coordinate, fail-closed grammar (unknown word + dragmove word badline, strict exit 1), deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BC (Arc D deepening part 27): RIGHT-BUTTON CONTEXT MENU - the
+# editor gap list item post-R146 ("right-button context menu ... needs
+# menu-at-point state + item routing"). THE DESIGN (documented in main.blood's
+# header): the context menu joins the EXISTING R135 menu state machine as the
+# FOURTH slot (SE_MENU_CTX = 3 in the SAME menu_open/menu_sel State) - NOT a
+# parallel system: outside-click-close, Escape-close, keyboard navigation and
+# the choose-closes semantic all serve it unchanged; only the ANCHOR (the
+# clamped pointer point instead of a title cell) and the ITEM SOURCE (the
+# core's pane-parameterized se_ctx_* vocabulary instead of the fixed bar
+# lists) differ. Every item ROUTES to an EXISTING act through se_menu_apply
+# (the ONE dispatch table the keyboard Enter path shares); opening mutates
+# NOTHING (doc-untouched-until-select witnessed below).
+# WITNESSES:
+#   - OPEN STATE (bc_open): a right press on the tree pane opens the menu at
+#     the pointer - "[se] ctx open x=100 y=300 pane=tree items=4" - and the
+#     BMP shows the menu box at the anchor: the position-pinned CONTAINMENT
+#     probe (EVERY content diff falls inside [100,167)x[300,356) - w=67 =
+#     uitext_width("Delete Subtree")+12, h=56 = 4*SE_MENU_ITEM_H, both
+#     MEASURED), the full-width top border, the row-0 accent fill (menu_sel=0)
+#     and the item glyphs (ink pixels). DOC UNTOUCHED-UNTIL-SELECT: the saved
+#     document is byte-identical to the baseline (opening is pure navigation).
+#   - ITEM ROUTING (bc_route): selecting "Delete" (row 2) routes to the
+#     EXISTING SE_OP_REMOVE act - the save drops to nodes=0, and UNDO restores
+#     the baseline BYTE-EXACTLY (the routed edit goes through the existing
+#     act's SNAP history - the menu adds no undo layer of its own).
+#   - CLOSE/DISMISS SEMANTICS (three runs, each restoring the content band
+#     BYTE-IDENTICALLY to the no-menu baseline): left-click anywhere else
+#     consumes + closes (the Godot outside-click convention - no pane action
+#     leaks through); ESC closes WITHOUT quitting (strict green proves the
+#     .Quit arm took the menu-close branch); a second right press toggles it
+#     shut (exactly ONE ctx-open marker across the run).
+#   - KEYBOARD ROUTE (bc_menuenter): Enter (.MenuEnter) routes the ctx item
+#     through the SAME se_menu_apply table the click path uses - "Add Node"
+#     opens the inline add field (parent_sel=0), doc untouched.
+#   - FAIL-CLOSED REFUSALS (bc_refuse, non-strict): the preview pane refuses
+#     reason=noctx (no context vocabulary - raycast picking owns its left-
+#     click) and the tree/props gap refuses reason=nopane (the click-router's
+#     own forms); neither opens a menu (content band byte-identical, doc
+#     identical).
+#   - PLAY-LOCK POLICY (bc_playlock, non-strict): mid-play the menu OPENS (the
+#     R146 "revisit with the context-menu design" note landed: the open is
+#     pure navigation state riding the CLICK-router exemption) but the routed
+#     Delete item refuses reason=playing through its OWN family lock one level
+#     down (the Run menu's visible-but-refused precedent); the whole play
+#     cycle leaves the document byte-identical to the baseline (J idiom
+#     neutrality).
+#   - TEETH (mutation targets, verified red-then-reverted): (1) force
+#     se_ctx_item_count(tree) to 0 -> bc_open fails (refusal marker instead of
+#     ctx-open + no menu pixels); (2) drop the tree item-2 push in
+#     se_menu_apply's CTX branch -> bc_route fails (no removal, doc unchanged);
+#     (3) drop the right-press toggle in on()'s BtnAt arm -> bc_dismissr fails
+#     (the menu stays open, content band drifts); (4) remove BTN_RIGHT from
+#     the play-lock exemption -> bc_playlock fails (refusal instead of
+#     ctx-open).
+#   - DETERMINISM: the bc_open rerun is byte-identical.
+# ---------------------------------------------------------------
+bc_build() {
+    cat <<EOF
+new
+add Door _ 0 0 0
+select 0
+animadd Door spin 2 0
+animkey Door spin px 0 0
+animkey Door spin px 1 2
+animkey Door spin py 0 1
+animkey Door spin py 1 1
+EOF
+}
+{ bc_build; echo "save BC_BASE"; } > "$WORK/bc_base.script"
+{ bc_build; echo "pointer 100 300 right"; echo "save BC_OPEN"; } > "$WORK/bc_open.script"
+{ bc_build; echo "pointer 100 300 right"; echo "pointer 110 330 left"; echo "save BC_DEL"; echo "undo"; echo "save BC_UNDO"; } > "$WORK/bc_route.script"
+{ bc_build; echo "pointer 100 300 right"; echo "pointer 500 100 left"; echo "save BC_DISL"; } > "$WORK/bc_dismissl.script"
+{ bc_build; echo "pointer 100 300 right"; echo "key 27"; echo "save BC_DISE"; } > "$WORK/bc_dismise.script"
+{ bc_build; echo "pointer 100 300 right"; echo "pointer 120 310 right"; echo "save BC_DISR"; } > "$WORK/bc_dismissr.script"
+{ bc_build; echo "pointer 800 100 right"; echo "pointer 284 300 right"; echo "save BC_REF"; } > "$WORK/bc_refuse.script"
+{ bc_build; echo "play"; echo "pointer 100 300 right"; echo "pointer 110 330 left"; echo "stop"; echo "save BC_PLAY"; } > "$WORK/bc_playlock.script"
+{ bc_build; echo "pointer 100 300 right"; echo "key 13"; echo "save BC_ENTER"; } > "$WORK/bc_menuenter.script"
+# Placeholder -> absolute path substitution (the scenario A idiom).
+sed -i '' "s|BC_BASE|$WORK/runBcBase/BC_BASE|" "$WORK/bc_base.script" 2>/dev/null || sed -i "s|BC_BASE|$WORK/runBcBase/BC_BASE|" "$WORK/bc_base.script"
+sed -i '' "s|BC_OPEN|$WORK/runBcOpen/BC_OPEN|" "$WORK/bc_open.script" 2>/dev/null || sed -i "s|BC_OPEN|$WORK/runBcOpen/BC_OPEN|" "$WORK/bc_open.script"
+sed -i '' "s|BC_DEL|$WORK/runBcRoute/BC_DEL|" "$WORK/bc_route.script" 2>/dev/null || sed -i "s|BC_DEL|$WORK/runBcRoute/BC_DEL|" "$WORK/bc_route.script"
+sed -i '' "s|BC_UNDO|$WORK/runBcRoute/BC_UNDO|" "$WORK/bc_route.script" 2>/dev/null || sed -i "s|BC_UNDO|$WORK/runBcRoute/BC_UNDO|" "$WORK/bc_route.script"
+sed -i '' "s|BC_DISL|$WORK/runBcDismissl/BC_DISL|" "$WORK/bc_dismissl.script" 2>/dev/null || sed -i "s|BC_DISL|$WORK/runBcDismissl/BC_DISL|" "$WORK/bc_dismissl.script"
+sed -i '' "s|BC_DISE|$WORK/runBcDismise/BC_DISE|" "$WORK/bc_dismise.script" 2>/dev/null || sed -i "s|BC_DISE|$WORK/runBcDismise/BC_DISE|" "$WORK/bc_dismise.script"
+sed -i '' "s|BC_DISR|$WORK/runBcDismissr/BC_DISR|" "$WORK/bc_dismissr.script" 2>/dev/null || sed -i "s|BC_DISR|$WORK/runBcDismissr/BC_DISR|" "$WORK/bc_dismissr.script"
+sed -i '' "s|BC_REF|$WORK/runBcRefuse/BC_REF|" "$WORK/bc_refuse.script" 2>/dev/null || sed -i "s|BC_REF|$WORK/runBcRefuse/BC_REF|" "$WORK/bc_refuse.script"
+sed -i '' "s|BC_PLAY|$WORK/runBcPlaylock/BC_PLAY|" "$WORK/bc_playlock.script" 2>/dev/null || sed -i "s|BC_PLAY|$WORK/runBcPlaylock/BC_PLAY|" "$WORK/bc_playlock.script"
+sed -i '' "s|BC_ENTER|$WORK/runBcMenuenter/BC_ENTER|" "$WORK/bc_menuenter.script" 2>/dev/null || sed -i "s|BC_ENTER|$WORK/runBcMenuenter/BC_ENTER|" "$WORK/bc_menuenter.script"
+mkdir -p "$WORK/runBcBase" "$WORK/runBcOpen" "$WORK/runBcRoute" "$WORK/runBcDismissl" "$WORK/runBcDismise" "$WORK/runBcDismissr" "$WORK/runBcRefuse" "$WORK/runBcPlaylock" "$WORK/runBcMenuenter" "$WORK/runBcOpen2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bc_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBcBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bcb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bc_open.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBcOpen" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bco.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bc_route.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBcRoute" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bcr.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bc_dismissl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBcDismissl" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bcdl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bc_dismise.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBcDismise" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bcde.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bc_dismissr.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBcDismissr" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bcdr.out" 2>&1
+# The refusal + play-lock runs are NON-STRICT (the J/BB idiom): the refusals
+# are the witnesses; strict mode would fail them by design.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bc_refuse.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBcRefuse" "$APP" > "$WORK/bcref.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bc_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBcPlaylock" "$APP" > "$WORK/bcpl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bc_menuenter.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBcMenuenter" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bcme.out" 2>&1
+for f in bcb bco bcr bcdl bcde bcdr bcme; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BC $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] checks green" "$WORK/bcref.out" || { echo "FAIL: scenario BC bcref not green"; tail -5 "$WORK/bcref.out"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/bcpl.out" || { echo "FAIL: scenario BC bcpl not green"; tail -5 "$WORK/bcpl.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# OPEN STATE: the ctx-open marker carries the pane + item count.
+grep -q "^\[se] ctx open x=100 y=300 pane=tree items=4" "$WORK/bco.out" || { echo "FAIL: BC ctx-open marker missing"; exit 1; }
+# ITEM ROUTING: the Delete item routes to SE_OP_REMOVE (save drops to nodes=0)
+# and undo restores nodes=1; the journal carries the removal entry.
+grep -q "saved path=.* nodes=0 props=0" "$WORK/bcr.out" || { echo "FAIL: BC routed-delete did not drop the doc"; exit 1; }
+grep -q "saved path=.* nodes=1 props=0" "$WORK/bcr.out" || { echo "FAIL: BC undo did not restore the doc"; exit 1; }
+grep -q '"kind":1' "$WORK/bcr.out" || { echo "FAIL: BC removal journal entry missing"; exit 1; }
+# DISMISS: left-outside / ESC / right-toggle each leave exactly the baseline
+# doc; the right-toggle run opens the menu EXACTLY ONCE (toggle, not re-open).
+cmp "$WORK/runBcDismissl/BC_DISL" "$WORK/runBcBase/BC_BASE" || { echo "FAIL: BC left-outside dismiss mutated the doc"; exit 1; }
+cmp "$WORK/runBcDismise/BC_DISE" "$WORK/runBcBase/BC_BASE" || { echo "FAIL: BC ESC dismiss mutated the doc"; exit 1; }
+cmp "$WORK/runBcDismissr/BC_DISR" "$WORK/runBcBase/BC_BASE" || { echo "FAIL: BC right-toggle dismiss mutated the doc"; exit 1; }
+CNT=$(grep -c "ctx open" "$WORK/bcdr.out")
+[ "$CNT" = "1" ] || { echo "FAIL: BC right-toggle run printed $CNT ctx-open markers (expected 1)"; exit 1; }
+# KEYBOARD ROUTE: Enter routes ctx item 0 through the shared table.
+grep -q "^\[se] edit open mode=add parent_sel=0" "$WORK/bcme.out" || { echo "FAIL: BC MenuEnter ctx route missing"; exit 1; }
+cmp "$WORK/runBcMenuenter/BC_ENTER" "$WORK/runBcBase/BC_BASE" || { echo "FAIL: BC MenuEnter route mutated the doc (open is not a commit)"; exit 1; }
+# REFUSALS: preview noctx + gap nopane, both fail-closed forms.
+grep -q "^\[se] refused op=btnright x=800 y=100 pane=preview reason=noctx" "$WORK/bcref.out" || { echo "FAIL: BC preview noctx refusal missing"; exit 1; }
+grep -q "^\[se] refused op=btnright x=284 y=300 reason=nopane" "$WORK/bcref.out" || { echo "FAIL: BC gap nopane refusal missing"; exit 1; }
+cmp "$WORK/runBcRefuse/BC_REF" "$WORK/runBcBase/BC_BASE" || { echo "FAIL: BC refusal run mutated the doc"; exit 1; }
+# PLAY-LOCK: mid-play open WORKS (the exemption) and the routed Delete item
+# refuses reason=playing through its OWN lock; the old btnright refusal form
+# is gone; the whole cycle is doc-neutral.
+grep -q "^\[se] ctx open x=100 y=300 pane=tree items=4" "$WORK/bcpl.out" || { echo "FAIL: BC mid-play ctx-open missing (exemption regressed?)"; exit 1; }
+grep -q "^\[se] refused op=remove reason=playing" "$WORK/bcpl.out" || { echo "FAIL: BC mid-play item refusal missing"; exit 1; }
+grep -q "op=btnright reason=playing" "$WORK/bcpl.out" && { echo "FAIL: BC play-lock run reached the old blanket btnright refusal"; exit 1; }
+cmp "$WORK/runBcPlaylock/BC_PLAY" "$WORK/runBcBase/BC_BASE" || { echo "FAIL: BC play cycle mutated the doc"; exit 1; }
+# DOC UNTOUCHED-UNTIL-SELECT: the open run itself saves byte-identically.
+cmp "$WORK/runBcOpen/BC_OPEN" "$WORK/runBcBase/BC_BASE" || { echo "FAIL: BC open mutated the doc"; exit 1; }
+# --- PIXEL WITNESSES (content band y < 588; the status band carries the
+# documented plabel path-dependence - the save names differ per run) ---
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def band(tup, y0, y1, x0, x1):
+    data, off, w, h, row = tup
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    return tuple(data[b + x*3 : b + x*3 + 3])
+CONTENT = (0, 588, 0, 960)
+y0, y1, x0, x1 = CONTENT
+base = read_bmp(work + "/runBcBase/scene_editor.bmp")
+openm = read_bmp(work + "/runBcOpen/scene_editor.bmp")
+disl = read_bmp(work + "/runBcDismissl/scene_editor.bmp")
+dise = read_bmp(work + "/runBcDismise/scene_editor.bmp")
+disr = read_bmp(work + "/runBcDismissr/scene_editor.bmp")
+refu = read_bmp(work + "/runBcRefuse/scene_editor.bmp")
+# OPEN: the menu box at the anchor (100,300), tree 4 items: w=67 (MEASURED:
+# uitext_width("Delete Subtree")+12), h=56 = 4*SE_MENU_ITEM_H. Containment:
+# every content diff falls inside [100,167)x[300,356); the top border row is
+# complete; row 0 carries the accent (menu_sel=0; BGR file order: the kernel's
+# (60,90,160) reads (160,90,60)); the item glyphs paint (ink 235).
+nd = 0
+for y in range(y0, y1):
+    for x in range(x0, x1):
+        if px(base, x, y) != px(openm, x, y):
+            assert 100 <= x < 167 and 300 <= y < 356, "BC: content diff at (%d,%d) OUTSIDE the menu rect" % (x, y)
+            nd += 1
+assert nd > 0, "BC: open painted NOTHING (ctx menu missing?)"
+for bx in range(100, 167):
+    assert px(openm, bx, 300) == (90, 90, 90), "BC: ctx menu top border incomplete at x=%d" % bx
+acc = sum(1 for yy in range(301, 313) for xx in range(101, 166) if px(openm, xx, yy) == (160, 90, 60))
+assert acc > 200, "BC: ctx menu row-0 accent fill missing (%d px)" % acc
+ink = sum(1 for yy in range(300, 356) for xx in range(100, 167) if px(openm, xx, yy) == (235, 235, 235))
+assert ink > 100, "BC: ctx menu item glyphs missing (%d ink px)" % ink
+# DISMISS RESTORES BYTE-IDENTITY: left-outside / ESC / right-toggle each end
+# with the menu CLOSED - the content band equals the no-menu baseline exactly
+# (the status band is informational: the save names differ per run).
+assert band(base, y0, y1, x0, x1) == band(disl, y0, y1, x0, x1), "BC: left-outside dismiss did not restore the content band"
+assert band(base, y0, y1, x0, x1) == band(dise, y0, y1, x0, x1), "BC: ESC dismiss did not restore the content band"
+assert band(base, y0, y1, x0, x1) == band(disr, y0, y1, x0, x1), "BC: right-toggle dismiss did not restore the content band"
+# REFUSALS OPEN NOTHING: the refusal run's content band equals the baseline.
+assert band(base, y0, y1, x0, x1) == band(refu, y0, y1, x0, x1), "BC: refusal run changed the content band (a menu opened?)"
+print("bc px ok (open menu contained in [100,167)x[300,356) with border+accent+glyphs; three dismiss paths restore byte-identity; refusals open nothing)")
+PYEOF
+BCP_RC=$?
+set -e
+[ "$BCP_RC" = "0" ] || { echo "FAIL: scenario BC pixel probe"; exit 1; }
+# DETERMINISM: the bc_open rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bc_open.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBcOpen2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bco2.out" 2>&1
+cmp "$WORK/runBcOpen/scene_editor.bmp" "$WORK/runBcOpen2/scene_editor.bmp" || { echo "FAIL: scenario BC BMP not deterministic across runs"; exit 1; }
+echo "scenario BC green (context menu: right-click opens menu-at-point with the tree item set (marker + contained box pixels + accent + glyphs), Delete item routes to the existing REMOVE act with undo fidelity (SNAP history), dismiss restores byte-identity via left-outside/ESC/right-toggle, Enter routes through the shared table, preview noctx + gap nopane refusals fail closed, mid-play open exempted with the item refusing reason=playing downstream, doc untouched until select, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BD (Arc D deepening part 27): CONTEXT-MENU ITEM ROUTING ACROSS
+# PANES - the per-pane item sets routing to their EXISTING acts, witnessed
+# pane by pane (the menu is a NAVIGATION surface over existing functionality;
+# every witness below is an act that already had a keyboard/click twin).
+# THE PER-PANE ITEM SETS (the core's se_ctx_* vocabulary, rationale in its
+# section header): tree 4 (Add Node/Rename/Delete/Delete Subtree - the Edit
+# menu's node-action subset + rename, the Godot tree right-click shape);
+# props 1 (Edit Field - the numeric inline-field opener, 'p'/Tab keyboard
+# form; field targeting from the anchor row needs the loop-owned scroll
+# bridge and stays a follow-up); timeline 2 (Insert Key/Seek Home - the 'k'
+# and Home twins); preview 0 (refuses noctx - BC witnesses it).
+# WITNESSES:
+#   - TREE RENAME (bd_rename): the Rename item routes to SE_APP_EDIT_OPEN_
+#     RENAME ("edit open mode=rename node=0"); the inline overlay paints over
+#     the tree row ONLY (diffs contained in the tree pane x < 280); the doc is
+#     untouched (opening an edit field is not a commit).
+#   - PROPS EDIT FIELD (bd_props): the Edit Field item routes to
+#     SE_APP_EDIT_OPEN_NUM with the field-0 payload ("edit open mode=num
+#     node=0 field=px"); the numeric overlay paints over the props panel ONLY
+#     (diffs contained in x [288,632)); doc untouched.
+#   - TIMELINE INSERT KEY (bd_tkey): seek away first (the left click at
+#     (900,420) moves the scrub cursor - eui state, doc-neutral), then the
+#     Insert Key item routes to SE_APP_ANIM_KEYAT at the cursor ("anim keyat
+#     node=Door clip=spin"); the doc GROWS (a new key) and UNDO restores the
+#     baseline byte-exactly (SNAP fidelity through the routed act).
+#   - TIMELINE SEEK HOME (bd_shome): the Seek Home item routes to
+#     SE_APP_ANIM_SEEK payload 2 ("anim seek t=0 from="); the cursor is eui
+#     state - the doc stays byte-identical.
+#   - NO-SELECTION GATE (bd_nosel, non-strict): on an EMPTY document (nothing
+#     selected - the `add` grammar auto-selects its node, so the run starts
+#     from a bare `new`), the Rename item routes to the dispatch's OWN
+#     fail-closed refusal ("refused op=editopen reason=noselection") - the
+#     menu does not invent a guard the act lacks; the doc stays empty.
+#   - TEETH (mutation targets, verified red-then-reverted): (1) route the
+#     props item onto SE_APP_EDIT_OPEN_RENAME instead of SE_APP_EDIT_OPEN_NUM
+#     -> bd_props fails (wrong-mode marker + the overlay lands on the tree
+#     pane, breaking the props containment probe); (2) drop the timeline
+#     item-0 push -> bd_tkey fails (no animkeyat marker, doc unchanged).
+#   - DETERMINISM: the bd_tkey rerun is byte-identical.
+# ---------------------------------------------------------------
+bd_build() {
+    cat <<EOF
+new
+add Door _ 0 0 0
+select 0
+animadd Door spin 2 0
+animkey Door spin px 0 0
+animkey Door spin px 1 2
+animkey Door spin py 0 1
+animkey Door spin py 1 1
+EOF
+}
+{ bd_build; echo "save BD_BASE"; } > "$WORK/bd_base.script"
+{ bd_build; echo "pointer 100 300 right"; echo "pointer 110 316 left"; echo "save BD_REN"; } > "$WORK/bd_rename.script"
+{ bd_build; echo "pointer 400 150 right"; echo "pointer 410 155 left"; echo "save BD_PRO"; } > "$WORK/bd_props.script"
+{ bd_build; echo "pointer 900 420"; echo "pointer 810 420 right"; echo "pointer 820 425 left"; echo "save BD_INSERT"; echo "undo"; echo "save BD_UNDOKEY"; } > "$WORK/bd_tkey.script"
+{ bd_build; echo "pointer 900 420"; echo "pointer 810 420 right"; echo "pointer 820 439 left"; echo "save BD_SH"; } > "$WORK/bd_shome.script"
+cat > "$WORK/bd_nosel.script" <<EOF
+new
+pointer 100 300 right
+pointer 110 316 left
+save $WORK/runBdNoSel/BD_NS
+EOF
+# Placeholder -> absolute path substitution (the scenario A idiom).
+sed -i '' "s|BD_BASE|$WORK/runBdBase/BD_BASE|" "$WORK/bd_base.script" 2>/dev/null || sed -i "s|BD_BASE|$WORK/runBdBase/BD_BASE|" "$WORK/bd_base.script"
+sed -i '' "s|BD_REN|$WORK/runBdRename/BD_REN|" "$WORK/bd_rename.script" 2>/dev/null || sed -i "s|BD_REN|$WORK/runBdRename/BD_REN|" "$WORK/bd_rename.script"
+sed -i '' "s|BD_PRO|$WORK/runBdProps/BD_PRO|" "$WORK/bd_props.script" 2>/dev/null || sed -i "s|BD_PRO|$WORK/runBdProps/BD_PRO|" "$WORK/bd_props.script"
+sed -i '' "s|BD_INSERT|$WORK/runBdTkey/BD_INSERT|" "$WORK/bd_tkey.script" 2>/dev/null || sed -i "s|BD_INSERT|$WORK/runBdTkey/BD_INSERT|" "$WORK/bd_tkey.script"
+sed -i '' "s|BD_UNDOKEY|$WORK/runBdTkey/BD_UNDOKEY|" "$WORK/bd_tkey.script" 2>/dev/null || sed -i "s|BD_UNDOKEY|$WORK/runBdTkey/BD_UNDOKEY|" "$WORK/bd_tkey.script"
+sed -i '' "s|BD_SH|$WORK/runBdShome/BD_SH|" "$WORK/bd_shome.script" 2>/dev/null || sed -i "s|BD_SH|$WORK/runBdShome/BD_SH|" "$WORK/bd_shome.script"
+mkdir -p "$WORK/runBdBase" "$WORK/runBdRename" "$WORK/runBdProps" "$WORK/runBdTkey" "$WORK/runBdShome" "$WORK/runBdNoSel" "$WORK/runBdTkey2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bd_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBdBase" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bdb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bd_rename.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBdRename" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bdrn.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bd_props.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBdProps" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bdpr.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bd_tkey.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBdTkey" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bdtk.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bd_shome.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBdShome" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bdsh.out" 2>&1
+# The no-selection run is NON-STRICT: the noselection refusal is the witness.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bd_nosel.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBdNoSel" "$APP" > "$WORK/bdns.out" 2>&1
+for f in bdb bdrn bdpr bdtk bdsh; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BD $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] checks green" "$WORK/bdns.out" || { echo "FAIL: scenario BD bdns not green"; tail -5 "$WORK/bdns.out"; exit 1; }
+# --- MARKER WITNESSES ---
+grep -q "^\[se] ctx open x=100 y=300 pane=tree items=4" "$WORK/bdrn.out" || { echo "FAIL: BD tree ctx-open missing"; exit 1; }
+grep -q "^\[se] edit open mode=rename node=0" "$WORK/bdrn.out" || { echo "FAIL: BD rename route missing"; exit 1; }
+cmp "$WORK/runBdRename/BD_REN" "$WORK/runBdBase/BD_BASE" || { echo "FAIL: BD rename-open mutated the doc (open is not a commit)"; exit 1; }
+grep -q "^\[se] ctx open x=400 y=150 pane=props items=1" "$WORK/bdpr.out" || { echo "FAIL: BD props ctx-open missing"; exit 1; }
+grep -q "^\[se] edit open mode=num node=0 field=px" "$WORK/bdpr.out" || { echo "FAIL: BD edit-field route missing"; exit 1; }
+cmp "$WORK/runBdProps/BD_PRO" "$WORK/runBdBase/BD_BASE" || { echo "FAIL: BD edit-open mutated the doc"; exit 1; }
+grep -q "^\[se] ctx open x=810 y=420 pane=timeline items=2" "$WORK/bdtk.out" || { echo "FAIL: BD timeline ctx-open missing"; exit 1; }
+grep -q "^\[se] anim keyat node=Door clip=spin" "$WORK/bdtk.out" || { echo "FAIL: BD insert-key route missing"; exit 1; }
+cmp "$WORK/runBdTkey/BD_INSERT" "$WORK/runBdBase/BD_BASE" >/dev/null 2>&1 && { echo "FAIL: BD insert-key did not grow the doc"; exit 1; }
+cmp "$WORK/runBdTkey/BD_UNDOKEY" "$WORK/runBdBase/BD_BASE" || { echo "FAIL: BD insert-key undo did not restore the baseline"; exit 1; }
+grep -q "^\[se] anim seek t=0 from=" "$WORK/bdsh.out" || { echo "FAIL: BD seek-home route missing"; exit 1; }
+cmp "$WORK/runBdShome/BD_SH" "$WORK/runBdBase/BD_BASE" || { echo "FAIL: BD seek-home mutated the doc (cursor is eui state)"; exit 1; }
+grep -q "^\[se] refused op=editopen reason=noselection" "$WORK/bdns.out" || { echo "FAIL: BD no-selection gate refusal missing"; exit 1; }
+grep -q "saved path=.* nodes=0 props=0" "$WORK/bdns.out" || { echo "FAIL: BD no-selection run mutated the doc (refusal must not add)"; exit 1; }
+# --- PIXEL WITNESSES (overlay containment; the status band carries the
+# documented plabel path-dependence - the save names differ per run) ---
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    return tuple(data[b + x*3 : b + x*3 + 3])
+CONTENT = (0, 588, 0, 960)
+y0, y1, x0, x1 = CONTENT
+base = read_bmp(work + "/runBdBase/scene_editor.bmp")
+ren = read_bmp(work + "/runBdRename/scene_editor.bmp")
+pro = read_bmp(work + "/runBdProps/scene_editor.bmp")
+# TREE RENAME: the inline overlay paints over the tree row ONLY - every diff
+# falls inside the tree pane (x < 280; the menu itself closed on select).
+nd = 0
+for y in range(y0, y1):
+    for x in range(x0, x1):
+        if px(base, x, y) != px(ren, x, y):
+            assert x < 280, "BD: rename-overlay diff at (%d,%d) outside the tree pane" % (x, y)
+            nd += 1
+assert nd > 0, "BD: rename overlay painted NOTHING"
+# PROPS EDIT FIELD: the numeric overlay paints over the props panel ONLY
+# (x [288,632)).
+nd2 = 0
+for y in range(y0, y1):
+    for x in range(x0, x1):
+        if px(base, x, y) != px(pro, x, y):
+            assert 288 <= x < 632, "BD: edit-field overlay diff at (%d,%d) outside the props pane" % (x, y)
+            nd2 += 1
+assert nd2 > 0, "BD: edit-field overlay painted NOTHING"
+print("bd px ok (rename overlay contained in the tree pane; edit-field overlay contained in the props pane)")
+PYEOF
+BDP_RC=$?
+set -e
+[ "$BDP_RC" = "0" ] || { echo "FAIL: scenario BD pixel probe"; exit 1; }
+# DETERMINISM: the bd_tkey rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bd_tkey.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBdTkey2" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bdtk2.out" 2>&1
+cmp "$WORK/runBdTkey/scene_editor.bmp" "$WORK/runBdTkey2/scene_editor.bmp" || { echo "FAIL: scenario BD BMP not deterministic across runs"; exit 1; }
+echo "scenario BD green (context-menu routing across panes: tree Rename + props Edit Field + timeline Insert Key/Seek Home all route to their EXISTING acts with the documented markers, overlays contained in their panes, doc untouched until a routed edit commits (Insert Key grows the doc, undo restores byte-exactly), the no-selection gate refuses through the dispatch's own form, deterministic)"

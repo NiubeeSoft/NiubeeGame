@@ -2696,6 +2696,132 @@ int nh3d_set_material_base_tex_uv1(const Nh3dHost *h, int on);
 // drawing byte-identically through the round-trip); ALL standing legs stay
 // byte-identical (measured diff against the pre-change capture).
 
+// ---- ARC C PART 21: USER+uv1 PRELUDE-CONTRACT EXTENSION (the shader arc's
+// LAST deferred stage-knob composition post-R146) ------------------------------
+// See render3d_common.c's part-21 section for the implementation. The design
+// in one paragraph: the R144 feasibility matrix (e) DEFERRED the USER stage as
+// CONTRACT-blocked (not labor-blocked): (1) the engine CANNOT inject the
+// gated-base-sample semantics into user-authored fragment code - the
+// composition could only PROVIDE the uv1 interpolant + the UvcU flags for the
+// user shader to CONSUME itself (a prelude-contract EXTENSION, not a
+// composition); (2) the naive composition over the shared uv1 layout hits the
+// binding-order silent-wrong class (the uv1 layout swaps MatU@5/BiasU@6 vs the
+// user prelude's documented main order - a user reading biasu@5 would read
+// MatU bytes). THIS part lands the contract extension: the engine PROVIDES
+// uv1 + UvcU via an extended prelude + a DEDICATED layout that PRESERVES the
+// user prelude's documented binding order; the user CONSUMES per the
+// documented contract. THE STAGE-KNOB COMPOSITION SERIES IS NOW FULLY COMPLETE
+// (ALPHA/MRT part 18 + PCF part 19 + CASCADE part 20 + USER part 21).
+//
+//   - EXTENDED PRELUDE (kUserUv1Prelude): kUserShaderPrelude's declarations
+//     VERBATIM (bindings 0-5: vp/tex/samp/shadow_tex/csamp/biasu - the MAIN
+//     order) + the UvcU struct + the binding-15 declaration + the stride-60
+//     VsIn additions (tan@3/uv1@4/flag@5 - DECLARED; tan/flag NOT forwarded,
+//     the part-14 precedent) + the uv1 VsOut interpolant (@location(3)) +
+//     vs_mesh_user_uv1 (the vs_mesh body + o.uv1 forwarding). The user's
+//     registered source STILL supplies @fragment fn fs_user(i: VsOut); the
+//     extended VsOut's NEW uv1 field is ADDITIVE (pre-existing sources compile
+//     UNCHANGED - backward compatibility promised by the contract).
+//   - THE CONTRACT (user-shader authors): the gated-base sampling is the
+//     USER's own code - `var btex = white; if (uvc.base_uv1 > 0.5) { btex =
+//     textureSample(tex, samp, i.uv1); }` - the engine provides the
+//     interpolant + the flag, the user OWNS the gate (R144's framing
+//     realized). Available beyond the prelude's declarations (the subset-
+//     binding precedent): MatU@6 (self-declared), the MR/OCC/EMI slot textures
+//     @7/8/9 + samplers @11/12/13 (the main layout's entry set rides along for
+//     contract parity between the two USER lanes). Bindings 10/14 stay ABSENT
+//     exactly like the main layout - a user source declaring them REFUSES
+//     fail-closed (the probe's E1 class). The INERT guarantee holds for
+//     shaders following the documented shape (the flag exists precisely so
+//     consumers CAN express it); the routing rule keeps the structural gate
+//     (base-only requests with a FAILED mesh gate PROCEED INERT - the UvcU
+//     base field rides 0.0; slot requests with PBR OFF refuse upstream).
+//   - DEDICATED 14-ENTRY LAYOUT: the MAIN layout's entry set VERBATIM
+//     (nh3d_ensure's be[] shapes - same types/visibility/order; binding 0
+//     keeps Vertex|Fragment) + UvcU@15 (the multi-UV family convention). THE
+//     MAIN ORDER IS PRESERVED (BiasU@5/MatU@6) - the binding-order hazard
+//     RESOLVED BY CONSTRUCTION (the contract fixes the bind-group mapping,
+//     NOT validation luck). The bind-group ENTRY ORDER MIRRORS THE LAYOUT
+//     EXACTLY (nh3d_rebind_main's entries + UvcU@15).
+//   - RESOURCES: the stride-60 vertex buffer (g_3d_uvbuf) + UvcU uniform
+//     (g_3d_uvcub) SHARE the part-14 uv1 resources via nh3d_uv1_ensure (the
+//     binuv1 DRY precedent). The DEDICATED bind group (g_3d_useruv1_bg) joins
+//     the resize rebuild list across the THREE paths (scene-resize site 19 +
+//     the slot-rebuild tenth pointer + the atlas-sampler-rebuild fifteenth
+//     entry - the part-19/20 re-entry pattern). nh3d_set_user_shader releases
+//     the compiled variant + the group + resets both latches together (the
+//     invariant "bg != NULL implies ready" survives; the layout object is
+//     source-INDEPENDENT and stays, NULL-guarded against retry churn).
+//   - ROUTING: nh3d_draw_mesh_uv1's base-only branch (PBR OFF) gains the
+//     USER composition at the MAIN chain's precedence (MRT > USER > cascade >
+//     PCF > alpha - the R143 fall-through to binuv1 REPLACED). The PBR-ON
+//     branch is UNCHANGED (slot routing rides the PBR-uv1 variants; the USER
+//     knob stays ignored there - the pre-part-21 behavior, documented).
+//   - PER-HOST REPLICATION: NONE REQUIRED - no public symbol or signature
+//     changes (the routing is internal to nh3d_draw_mesh_uv1; the new
+//     functions are static; the ffi.symbols allowlist is untouched - the
+//     R102/R104 audits are vacuous here, the part-17/18/19/20 finding
+//     generalized).
+//
+// P0 PROBE VERDICTS (macOS arm64 / vendored wgpu-native v29 / real Metal;
+// throwaway standalone probe, deleted after the landing - the house abort-trap
+// discipline): the extended prelude + the witness user fragment (consuming
+// i.uv1 + uvc.base_uv1 + biasu.bias + a SELF-DECLARED matu@6) parse + validate
+// clean (counter unchanged); the dedicated 14-entry layout + the stride-60
+// six-attribute vertex state + the depth-stated pipeline + the contract bind
+// group all validate clean; the pixel oracles GREEN - F1 (base ON): center
+// BGRA (0,51,64,255) EXACT (uv1-BLUE sample via i.uv1 -> B=0; matu.ar 0.2 ->
+// G=51; biasu.bias 0.25 -> R=64 - the MAIN order reads BOTH uniforms
+// correctly); F2 (base OFF): (255,51,64,255) EXACT (the white-literal INERT
+// default). THE BINDING-ORDER HAZARD WITNESSED BOTH WAYS: F3a-control (the
+// biasu-only source through the CONTRACT mapping) reads biasu.bias correctly
+// (R=64); F3a-hazard (the SAME module through the uv1-ORDER mapping) renders
+// SILENTLY WRONG bytes (R=51 <- matu.ar; NO validation error fires - the 64B
+// bound buffer covers the 4B expectation - the R143 silent-wrong class REAL);
+// F3b (the 64B-expectation side - matu@6 over an 8B BiasU buffer) IS CAUGHT at
+// encoder finish via the counter gate (NON-NULL handle - the R117 discipline
+// load-bearing; submitting the dirty command buffer is the Path-B abort class
+// the probe re-hit during development - the errrow trap re-confirmed: an
+// unaligned bytesPerRow on a 1x1 copy aborts fatally; structural 256
+// alignment required). Error classes: E1 (a user source declaring binding 14 -
+// ABSENT from the layout) refuses at pipeline creation via the counter gate
+// WITH a NON-NULL handle; E2 (a vertex state missing a declared VsIn location)
+// refuses the same way (the R14 finding (b) class re-confirmed for the
+// extended VsIn). Device limits re-measured: maxInterStageShaderVariables 16
+// >= 11 components; maxVertexAttributes 16 >= 6; maxVertexBufferArrayStride
+// 2048 >= 60; maxBindGroups 4 >= 1.
+//
+// WITNESSES (scripts/host-depth-check.sh section BUC + the demo leg's
+// glb_buc_data.blood suite): the USER+uv1 consumption core (the user shader
+// consuming uv1/UvcU per the documented contract: BLUE-via-uv1 discrimination
+// vs the uv0 RED default + the binuv1 engine-provided control + the gate-
+// inertness WHITE + determinism) + the BINDING-ORDER TEETH (the biasu.bias/
+// matuar byte-pair oracle proving the contract mapping; the mutation teeth:
+// routing the lane through the uv1-order mapping fires the discrimination) +
+// the resize-capture participation + the setter-path participations; ALL
+// standing legs stay byte-identical (measured diff against the pre-change
+// capture).
+//
+// DOCUMENTED REMAINING GAPS (re-ranked post-part-21 - the stage-knob
+// composition series is FULLY COMPLETE: ALPHA/MRT/PCF/CASCADE/USER all landed):
+// the skinning lane's base-uv1 (its compute lane produces no uv1 data - a
+// deeper seam); per-draw routing granularity (the gate runs at MESH
+// granularity - the R138/R140 precedent); texCoord-0 base sampling on the uv1
+// variants (W3 - flag 0 = no sampling, unchanged); skinned-lane NRM/base-uv1;
+// skinned-as-caster; skinning PCF/cascade; PBR+translucent composition; user
+// compute WGSL; reduction/atomics; indirect writers; VertexWritableStorage;
+// typed views; limits exposure; threading; storage textures;
+// animation-sampling seam; backend depth portability (part 19's P0 probe added
+// a data point: wgpu-metal v29 does NOT rasterize negative clip-z geometry -
+// the engine's matrices avoid the class); nh_upload_atlas stale-capture
+// notify; resolver depth-limit toolchain ticket; v29 silent format-mismatch
+// pin. NEW (part 21): the USER+uv1 lane's INERT guarantee is CONTRACT-BOUNDED
+// (a user shader that samples i.uv1 WITHOUT the documented uvc.base_uv1 gate
+// owns its own gate-failure behavior - the engine provides the flag, cannot
+// enforce its consumption); the PBR-ON branch keeps ignoring the USER knob
+// (slot routing rides the PBR-uv1 variants - composed USER+PBR+uv1 remains a
+// future lane).
+
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // The shader-authoring gap closed: a user-provided FRAGMENT WGSL source runs
 // through a dedicated pipeline variant of the host mesh lane, with FIXED

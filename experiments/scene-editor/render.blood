@@ -247,6 +247,21 @@ const HGH_B: u8 = 0u8
     pub y: u64
 }
 
+/// Context-menu snapshot (Arc D deepening part 27): the pane + CLAMPED anchor
+/// the open context menu carries into the frame. The open flag does NOT ride
+/// here - menu_open == SE_MENU_CTX IS the open state (the context menu is the
+/// FOURTH slot of the existing menu state machine, not a parallel system);
+/// this struct only carries what the bar dropdown's fixed title-cell geometry
+/// cannot: WHERE the menu anchors and WHICH pane's item vocabulary it shows.
+/// The anchor is stored clamped at open time (se_ctx_clamp_x/y), so the paint
+/// and the click hit-test read the SAME point by construction. View-only
+/// chrome state (no document mutation); Copy POD (the SeHover precedent).
+@derive(Copy) pub struct SeCtx {
+    pub pane: u64
+    pub x: u64
+    pub y: u64
+}
+
 /// Drag live-preview snapshot (Arc D deepening part 19): the PROVISIONAL render
 /// state a live drag carries into the frame. The dragged element (a blend shade
 /// or a Bezier glyph) paints at these values WHILE the gesture is live, instead
@@ -913,6 +928,36 @@ fn se_r_menubar(mut fb: niubee.runtime.Framebuffer, menu_open: u64, menu_sel: u6
         let tx = niubee.runtime.se_menu_dropdown_x0(menu_open)
         let _dr = niubee.runtime.uir_draw_popmenu(mut fb, open_menu, tx, MENUBAR_H, niubee.runtime.SE_MENU_ITEM_H)
     }
+}
+
+/// Context-menu pass (Arc D deepening part 27): the right-button
+/// menu-at-point, painted at its CLAMPED anchor through the SAME PopMenu
+/// kernel the bar dropdowns use (pm_new/pm_add/pm_select/pm_open +
+/// uir_draw_popmenu - infrastructure reuse, not a parallel renderer). The
+/// item vocabulary comes from the CORE pane-parameterized getters
+/// (se_ctx_item_count/se_ctx_item), so paint and hit geometry share ONE
+/// source of truth by construction (the part-15 discipline). Painted LAST
+/// above the panes and the menu bar, below the status band (the open-time
+/// clamp keeps the box clear of it - the persistent feedback stays readable).
+/// Closed (menu_open != SE_MENU_CTX) or empty-vocabulary panes paint NOTHING
+/// (every pre-part-27 frame stays byte-identical - the additive-witness
+/// contract). The pm_select -> pm_open sequence mirrors the menubar pass's
+/// part-15 defect fix EXACTLY: pm_select carries the choose-closes semantic
+/// (open=false), the display intent re-opens through the kernel's own pm_open
+/// so the list paints with the highlighted selection.
+fn se_r_ctxmenu(mut fb: niubee.runtime.Framebuffer, menu_open: u64, menu_sel: u64, ctx: SeCtx) {
+    if menu_open != niubee.runtime.SE_MENU_CTX { return }
+    let n = niubee.runtime.se_ctx_item_count(ctx.pane)
+    if n == 0u64 { return }
+    let m = niubee.runtime.pm_new()
+    let k = 0u64
+    while k < n {
+        let _p = niubee.runtime.pm_add(mut m, niubee.runtime.se_ctx_item(ctx.pane, k))
+        k = k + 1u64
+    }
+    let _sel = niubee.runtime.pm_select(mut m, menu_sel)
+    let _open = niubee.runtime.pm_open(mut m)
+    let _dr = niubee.runtime.uir_draw_popmenu(mut fb, m, ctx.x, ctx.y, niubee.runtime.SE_MENU_ITEM_H)
 }
 
 /// Render one full editor frame. Pure over its inputs - the determinism
@@ -1783,7 +1828,7 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// tl_scroll / prop_scroll (Arc D deepening part 16) carry the wheel-scroll
 /// row windows into the timeline and property panels; at 0 both panels paint
 /// exactly as before (the neutrality contract).
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, dprev: SeDragPreview) -> niubee.runtime.Framebuffer {
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64, hov: SeHover, tl_scroll: u64, prop_scroll: u64, dprev: SeDragPreview, ctx: SeCtx) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
     se_r_tree(mut fb, d, selected, collapsed, lay, hov)
@@ -1828,6 +1873,10 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
         se_r_rsz_indicator(mut fb, lay, rsz_pane)
     }
     se_r_menubar(mut fb, menu_open, menu_sel, hov)
+    // Context-menu pass (Arc D deepening part 27): painted above the panes
+    // and the menu bar, below the status band (the open-time clamp keeps the
+    // box clear of it). Closed = zero pixels (additive-witness contract).
+    se_r_ctxmenu(mut fb, menu_open, menu_sel, ctx)
     se_r_status(mut fb, msg, d, dirty, can_undo, can_redo, path)
     return fb
 }

@@ -88,7 +88,12 @@ namespace niubee.runtime
 // INTEGRATION SCHEME (pinned, with rationale):
 //   Linear  : semi-implicit Euler, exactly the engine convention from
 //             physics_comp.blood - velocity first (v += g*scale*dt), then
-//             position from the NEW velocity (p += v*dt).
+//             position from the NEW velocity (p += v*dt). Optional per-body
+//             lin_damp (R27 lane, the ang_damp mirror): v *= max(0, 1 -
+//             damp*dt) applied to the PRE-EXISTING velocity BEFORE the
+//             gravity kick (the exact explicit-Euler discretization of
+//             dv/dt = g*scale - c*v); default 0 keeps free motion exactly
+//             constant (byte-identical stepping).
 //   Angular : omega damping (optional per-body ang_damp, scheme
 //             omega *= max(0, 1 - damp*dt), closed-form geometric decay) then
 //             orientation integrated with the PER-STEP EXPONENTIAL MAP:
@@ -407,6 +412,19 @@ pub const RB_FEAT_TRIVIAL: u32 = 0u32
     /// Per-step angular damping factor (omega *= max(0, 1 - damp*dt));
     /// 0 keeps free spin exactly constant (the spin-oracle regime).
     pub ang_damp: f32
+    /// Per-step linear damping factor (v *= max(0, 1 - damp*dt)) - the LINEAR
+    /// mirror of ang_damp (R27 lane): same gate/form/clamp, applied in the
+    /// velocity phase (decay on the pre-existing velocity BEFORE the gravity
+    /// kick - the exact explicit-Euler drag discretization; see the R27 stage
+    /// banner). 0 keeps free motion exactly constant (the
+    /// DEFAULT - byte-identical to the pre-lane integrator); the disturbed-
+    /// hanging-chain class (R26's undamped pendulum) gets its physical
+    /// dissipation path when the caller opts in. Kinematic bodies never see
+    /// it (the B10 drive lane skips damping, same as ang_damp). Defaults 0 so
+    /// every legacy construction stays bit-identical (the kinematic-field
+    /// precedent - a defaulted field extends the struct without touching any
+    /// existing literal).
+    pub lin_damp: f32 = 0.0f32
     /// Sleep state: skipped integration until an impulse/contact wakes it.
     pub sleeping: bool = false
     /// Consecutive quiet-contact steps counted toward sleep.
@@ -989,6 +1007,24 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
             i = i + 1u64
             continue
         }
+        // Linear damping (R27 lane): v *= max(0, 1 - damp*dt) - EXACTLY the
+        // ang_damp gate/form/clamp mirrored into the linear lane, in the
+        // velocity phase before the position integration. ORDERING (measured
+        // decision, see the R27 stage banner): the decay applies to the
+        // PRE-EXISTING velocity BEFORE the gravity kick below - the exact
+        // explicit-Euler discretization of dv/dt = g*scale - c*v (linear
+        // drag), whose fixed point is the continuum terminal velocity
+        // g*scale/c EXACTLY (the gravity-then-damp alternative attenuates
+        // the gravity increment and under-shoots it by O(c*dt)). Default 0
+        // skips the branch entirely (byte-identical stepping - the hard
+        // mandate). The factor clamps at 0 like ang_damp (a damp*dt >= 1
+        // step zeroes the velocity instead of overshooting into negative
+        // drag).
+        if b.lin_damp > 0.0f32 {
+            let lf = 1.0f32 - b.lin_damp * dt
+            let lc = if lf < 0.0f32 { 0.0f32 } else { lf }
+            b.lin_vel = v3_scale(b.lin_vel, lc)
+        }
         // Semi-implicit Euler: velocity first (gravity scaled per body).
         b.lin_vel = v3_add(b.lin_vel, v3_scale(gravity, b.gravity_scale * dt))
         // Angular damping: omega *= max(0, 1 - damp*dt) (closed-form decay).
@@ -1486,6 +1522,9 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
         if ba.half_extents.x != bb.half_extents.x || ba.half_extents.y != bb.half_extents.y || ba.half_extents.z != bb.half_extents.z { return false }
         if ba.inv_inertia.x != bb.inv_inertia.x || ba.inv_inertia.y != bb.inv_inertia.y || ba.inv_inertia.z != bb.inv_inertia.z { return false }
         if ba.restitution != bb.restitution || ba.friction != bb.friction || ba.gravity_scale != bb.gravity_scale || ba.ang_damp != bb.ang_damp { return false }
+        // R27 lane: the linear-damping factor is simulation configuration
+        // (like ang_damp above) - determinism proofs must catch a divergence.
+        if ba.lin_damp != bb.lin_damp { return false }
         if ba.sleeping != bb.sleeping || ba.sleep_ticks != bb.sleep_ticks || ba.had_contact != bb.had_contact { return false }
         if ba.kinematic != bb.kinematic { return false }
         i = i + 1u64
@@ -8572,6 +8611,133 @@ pub const RB_VELS_BUDGET_MAX: u64 = 1024u64
 //   settle via friction (Face 3).
 // ============================================================================
 
+// ============================================================================
+// ARC B DEEPENING - STAGE R27: THE lin_damp LANE (the R26 re-entry ticket's
+// landing - gap-list #1 post-R146, the top re-entry candidate).
+//
+// PART 1 - THE TICKET. R26's awake-drift characterization measured that a
+//   disturbed box chain's swing energy decays ONLY through the constraint
+//   solver's numerical dissipation (FACE 2: "the integrator carries NO linear
+//   damping - only the optional per-body ang_damp lane, zero in this class"),
+//   so re-sleep lands past consumer windows (MEASURED 1162-4507 ticks over
+//   the kick-amplitude range; k=18 never within 10000). Candidate (d) named
+//   the honest fix path: a per-body LINEAR damping lane mirroring ang_damp's
+//   shape, giving the disturbed-hanging-chain class a physical dissipation
+//   path so re-sleep lands inside consumer windows. This stage lands it.
+//
+// PART 2 - THE DESIGN (mirroring ang_damp's shape, measured choices).
+//   FIELD: `lin_damp: f32 = 0.0f32` on RbBody, adjacent to ang_damp. The
+//     struct DEFAULT (vs ang_damp's explicit constructor setting) follows the
+//     kinematic/shape/half_extents precedent - a defaulted field extends the
+//     struct without touching ANY existing construction literal, which is the
+//     hard default-0 mandate's structural guarantee (the three add_* sites
+//     keep compiling untouched).
+//   FUNCTIONAL FORM: v *= max(0, 1 - damp*dt) - EXACTLY ang_damp's gate
+//     (`> 0.0f32`), form, and clamp (a damp*dt >= 1 step zeroes the velocity
+//     instead of overshooting into negative drag).
+//   ORDERING (the one real design decision - MEASURED, chosen): the decay
+//     applies to the PRE-EXISTING velocity BEFORE the gravity kick, i.e.
+//     v_{n+1} = v_n*f + g*scale*dt. That is the exact explicit-Euler
+//     discretization of dv/dt = g*scale - c*v (linear drag), whose fixed
+//     point is the CONTINUUM terminal velocity g*scale/c EXACTLY. The
+//     gravity-then-damp alternative (v_{n+1} = (v_n + g*dt)*f - the literal
+//     "same slot as ang_damp" reading) attenuates the gravity increment and
+//     under-shoots the terminal velocity by O(c*dt) (1.7% at c=1, 13% at
+//     c=8, dt=1/60) - measured-and-rejected on that evidence. The probe's
+//     closed-form oracle pins the shipped form to <= 26 micro-units over 120
+//     steps at c in {0.5, 1.0, 2.0}.
+//   APPLICATION SITE: rb_step_once's velocity phase, in the dynamic lane
+//     (sleeping bodies skip integration; the B10 kinematic drive lane skips
+//     damping like ang_damp - the pinned firewall face). The contact/joint
+//     SOLVERS never read the field: the frozen sphere CONTACT path (kinds
+//     0/1/2) and every budget/gate/sleep-criterion lane are untouched by
+//     construction (the suite's 206 witnesses pass byte-identical at the
+//     default).
+//   LANES: snapshot/restore ride RbBody's Copy element-wise push (the field
+//     needs no explicit copy); rigid_states_equal compares it (a config
+//     divergence must fire determinism proofs); rigid_state_vec CONDITIONALLY
+//     appends milli(lin_damp) after the shape lanes (the box-shape/B13
+//     joint-extension pattern - UNDAMPED worlds keep the pinned layouts
+//     exactly, the fixed suite pins them).
+//   API SURFACE: the pub field alone - ang_damp has no setter either (direct
+//     field writes are the engine idiom, the prop suite's precedent).
+//
+// PART 3 - THE MEASURED PAYOFF (the probe sweep; d14 chain, canonical 4 m/s
+//   kick on body 13 at tick 30, dt=1/60, g=-20; ceiling 4500):
+//     damp    re-sleep   peak_milli   maxlin_milli   vi_max
+//     0       3170       11           4496           80   (the R26 baseline
+//                                                            reproduced EXACTLY)
+//     0.25    760        11           4414           80
+//     0.5     638        11           4344           80
+//     1.0     349        11           4226           80
+//     2.0     241        11           4062           80
+//     3.0     241        11           3913           80
+//     5.0     168        11           3626           80
+//     8.0     154        11           3217           80
+//   The SEEDED class (prop lane F's seeds 93151-93155, amp 1.0-3.0, random
+//   direction) under damp 1.0: 235/341/347/348/345 vs the undamped
+//   1164/2368/3038/3039/2769 - an 8.7x acceleration at the worst seed, ALL
+//   inside the legacy 500-tick consumer window. Peak stretch stays at 11
+//   milli at EVERY value (the amplitude-independent stiff-rod containment is
+//   damping-INDEPENDENT) and vi_max stays at the shipped 80 (the R25 gate
+//   face) - the lane touches no solver arithmetic. Transient cleanliness: the
+//   kicked body's vx sign-flip count drops 8-23 -> 2 at damp 1.0 (and -> 1 at
+//   damp 2.0) - a CLEANER transient, no jitter injection; the kick's impulse
+//   velocity survives intact (maxlin 4226 milli at damp 1.0 vs the undamped
+//   4496 - the decay acts over subsequent steps, not on the impulse).
+//
+// PART 4 - THE RECOMMENDED VALUE. 1.0 is the recommended typical value for
+//   the disturbed-chain class: canonical re-sleep 349 / seeded worst 348 -
+//   both inside the legacy 500-tick window with ~30% margin - while keeping
+//   TWO visible oscillation cycles (the swing stays natural; the velocity
+//   time constant is ~1s). 2.0 tightens further (worst 241) but nearly
+//   critically damps the swing (one cycle) - the scene-tuned alternative for
+//   scenes wanting faster settling over liveliness. The value is SCENE-TUNED
+//   (caller opt-in per body); the DEFAULT stays 0 (the hard mandate - no
+//   global behavior change).
+//
+// PART 5 - THE REGRESSION DISCIPLINE (what held). Default-0 byte-identity is
+//   PROVEN twice over: the full 206-witness rigid suite passes unchanged with
+//   the lane added (every witness rides the default), AND the dedicated
+//   neutrality test pins the six channels (field default on all three shapes;
+//   explicit-zero == default bit-identical trajectories; snapshot/restore
+//   round-trip; the state-vec conditional append; the shape-agnostic sphere-
+//   joint regression; the kinematic firewall). The sphere CONTACT path (kinds
+//   0/1/2) is byte-identical by construction (the lane sits in the velocity
+//   phase; no solver reads the field). The R142-R146 closures hold (the R26
+//   drift witness re-sleeps at its measured 3170 undamped; the R25 velocity
+//   ceiling, the R24 factor split, the R22 joint-lane sleep all pinned). The
+//   determinism twins stay bit-identical EVERY step through the damped re-
+//   sleep transition; settled states hold; wasip1 byte-identical (the demo's
+//   dual leg).
+//
+// PART 6 - TEETH RECORD (mutate-fire-revert, all uncached, BLOOD_NO_VERDICT_
+//   CACHE=1). THREE mutations:
+//   1. THE LANE REVERTED (the damping branch made unreachable): FIRES - the
+//      R27 payoff witness fails at the measured undamped 3170 > 500 (the
+//      exact R26 baseline returns) and prop lane G fails alongside; the demo
+//      contract's ok band would fail too (settled_at=3170 > 500). Restore ->
+//      green.
+//   2. THE DEFAULT-0 IDENTITY BROKEN (struct default 0.0 -> 0.5): FIRES - the
+//      neutrality test's FACE 1 fails at 0.5 != 0.0 (and the suite's standing
+//      witnesses would diverge en masse - every world would carry damping).
+//      Restore -> green.
+//   3. THE STATE-VEC GATE BROKEN (> -> >=, appending for ALL bodies): FIRES -
+//      the pinned-layout witnesses fail at 70 != 68 (the two extra lanes on
+//      the sphere-only demo world). Restore -> green.
+//
+// PART 7 - WHAT THIS DOES NOT DO (honest scope). No GLOBAL default (the lane
+//   is caller opt-in per body - the hard mandate). No angular-lane change
+//   (ang_damp untouched). No contact/joint solver arithmetic touched (the
+//   deep-corner/large-disturbance saturation of R26 Face 3 stands - damping
+//   accelerates the MODERATE-kick class into the window, it does not erase
+//   the saturation boundary). Sphere-jointed bodies MAY carry the lane (the
+//   integration slot is shape-agnostic) but the sphere chains' closure is
+//   R25's (their undisturbed unit sleep is pinned unchanged by the
+//   neutrality test's FACE 5). The damping value is scene-tuned guidance, not
+//   a shipped constant.
+// ============================================================================
+
 /// One joint: kind + body/world sides + local anchors + material lanes +
 /// within-step accumulators. Anchor convention: `la`/`lb` are BODY-LOCAL
 /// offsets converted at add time from the caller's world anchor points (they
@@ -10653,6 +10819,9 @@ fn rb_state_flag(b: bool) -> u64 {
 ///                  BOX bodies APPEND 4 shape lanes after the 27: shape flag,
 ///                  milli(half_extents.xyz) - sphere-only worlds keep the
 ///                  pinned 27-lane layout exactly (the fixed suite pins it).
+///                  DAMPED bodies (lin_damp > 0, R27 lane) APPEND one lane
+///                  AFTER the shape lanes: milli(lin_damp) - undamped worlds
+///                  (the default) keep the pinned layouts exactly.
 ///   per static (6): milli(min.xyz), milli(max.xyz)
 ///   per joint (13, B7 - appended AFTER statics; joint-less worlds keep the
 ///                  pinned layout): kind, a, b, milli(la.xyz), milli(lb.xyz),
@@ -10713,6 +10882,13 @@ pub fn rigid_state_vec(w: RigidWorld) -> Vec<u64> {
             out.push(rb_state_milli(b.half_extents.x))
             out.push(rb_state_milli(b.half_extents.y))
             out.push(rb_state_milli(b.half_extents.z))
+        }
+        if b.lin_damp > 0.0f32 {
+            // R27 lane: damped bodies APPEND milli(lin_damp) after the shape
+            // lanes (the conditional-append pattern the box-shape and B13
+            // joint-extension lanes use - undamped worlds keep the pinned
+            // layouts exactly; the fixed suite pins them).
+            out.push(rb_state_milli(b.lin_damp))
         }
         i = i + 1u64
     }

@@ -267,6 +267,40 @@ namespace scene.editor
 // (pointer/drag/dragdown/dragup; dragmove REFUSES it - EV_MOVE carries no
 // button bits). Play-lock: the btn acts sit under the blanket pseudo-op lock
 // (no router exemption - they are terminal recognizers, not routers).
+// SUPERSEDED IN PART 27 for RIGHT only: the context menu landed on this hook
+// point and took the CLICK-router exemption (see below).
+//
+// RIGHT-BUTTON CONTEXT MENU (Arc D deepening part 27): the R146 hook point
+// becomes the Godot-class right-click menu. THE REUSE DECISION: the context
+// menu joins the EXISTING R135 menu state machine as the FOURTH slot
+// (SE_MENU_CTX = 3 in the SAME menu_open/menu_sel State) - NOT a parallel
+// system: outside-click-close, Escape-close (.Quit arm), keyboard navigation
+// (the arrows walk the ctx items through the pane-dependent bound), the
+// choose-closes semantic (.MenuEnter / se_menu_apply convergence) and the
+// PopMenu render kernel all serve it unchanged; only the ANCHOR (the clamped
+// pointer point instead of a title cell) and the ITEM SOURCE (the core's
+// pane-parameterized se_ctx_* vocabulary instead of the fixed bar lists)
+// differ. LIFECYCLE: a right press on a pane WITH context items opens the
+// menu at the (clamped) pointer - tree 4 items (Add Node/Rename/Delete/
+// Delete Subtree), props 1 (Edit Field), timeline 2 (Insert Key/Seek Home);
+// preview + gaps/chrome refuse fail-closed (reason=noctx / reason=nopane, the
+// click-router's own forms). Every item ROUTES to an EXISTING act through
+// se_menu_apply (the ONE dispatch table) - the menu is a navigation surface,
+// never new editing logic; opening mutates NOTHING (doc-untouched-until-
+// select witnessed; a routed edit goes through the existing act's SNAP
+// history). CLOSE: select / left-click anywhere else (consume, the Godot
+// convention) / Escape / right-press again (toggle). The R146 behavior change
+// ("right presses no longer resolve against MENU state") keeps its shape: a
+// right press NEVER activates a BAR-menu item - it toggles the CTX menu only
+// (opening CTX while a bar menu is open swaps slots, the single-slot
+// exclusivity). PLAY-LOCK: the menu-open rides the CLICK-router exemption
+// (pure navigation state; the routed items carry their OWN family locks one
+// level down - the Run menu's visible-but-refused precedent), so mid-play
+// right presses OPEN the menu; BTN_MIDDLE stays under the blanket lock (still
+// the unbound recognizer - pan is the future arc). RENDER: a dedicated
+// se_r_ctxmenu pass reuses uir_draw_popmenu at the stored clamped anchor
+// (paint and hit geometry share ONE point by construction); closed = zero
+// pixels (every pre-part-27 frame stays byte-identical).
 //
 // POINTER DRAG OPERATIONS (Arc D deepening part 14): the editor's first
 // continuous-pointer interaction layer, consuming pkg/ui's View.on_drag
@@ -556,11 +590,13 @@ const SE_APP_SCROLL_PROPS: u64 = 125u64
 /// discrimination): the kind rides the opcode (the SE_APP_DRAG_* family
 /// precedent); the point rides the ClickAt-style x * 1000 + y payload (the
 /// drain decodes with integer division, exactly like SE_APP_CLICK). Both sit
-/// ABOVE SE_APP_PSEUDO_BASE, so the blanket play-lock covers them WITHOUT a
-/// router exemption: unlike CLICK (a pure router whose resolved op carries
-/// its own lock semantics) these acts are terminal recognizers, and a future
-/// context-menu / pan binding could carry document intent - the conservative
-/// lock stays until that design lands.
+/// ABOVE SE_APP_PSEUDO_BASE, so the blanket play-lock covers them by default.
+/// Part 27 splits their lock fates WITH the context-menu design landing:
+/// BTN_RIGHT is now the menu-open action (the R146 "future context-menu"
+/// hook) - pure navigation state that mutates NOTHING, so it joins the CLICK
+/// router's exemption and its routed items carry their OWN family locks one
+/// level down; BTN_MIDDLE remains a terminal recognizer (no binding yet -
+/// the pan arc would reassess) and stays under the blanket lock.
 const SE_APP_BTN_RIGHT: u64 = 126u64
 const SE_APP_BTN_MIDDLE: u64 = 127u64
 /// Drag gesture kinds (DragState.kind - the marker witnesses print WORDS via
@@ -681,6 +717,20 @@ const SE_SLOT: u32 = 1u32
     hov_on: bool
     hov_x: u64
     hov_y: u64
+    /// Context-menu state (Arc D deepening part 27): the right-button
+    /// menu-at-point's pane + CLAMPED anchor. The OPEN flag rides the EXISTING
+    /// menu_open slot (SE_MENU_CTX - the context menu is the FOURTH menu in
+    /// the SAME state machine, not a parallel system): outside-click-close,
+    /// Escape-close, keyboard navigation and the choose-closes semantic all
+    /// serve it unchanged; the selection rides menu_sel like every menu. on()
+    /// owns these fields directly (the menu_open/menu_sel precedent); the
+    /// renderer reads them through the SeCtx snapshot each frame. The anchor
+    /// is stored CLAMPED (se_ctx_clamp_x/y at open time), so paint and hit
+    /// geometry read the SAME point by construction. All POD - State stays
+    /// Copy (the m2 lesson).
+    ctx_pane: u64
+    ctx_x: u64
+    ctx_y: u64
     /// Packed UI action queue (nav + edit), FIFO within a frame; the loop
     /// drains it through se_run_cmd in order after each poll batch.
     act_q: [u64; 16]
@@ -693,7 +743,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 fn st_new() -> State {
-    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, lay: niubee.runtime.se_layout_default(), hov_on: false, hov_x: 0u64, hov_y: 0u64, act_q: [0u64; 16], act_qn: 0u64 }
+    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, hedit: false, lmode: false, lay: niubee.runtime.se_layout_default(), hov_on: false, hov_x: 0u64, hov_y: 0u64, ctx_pane: 0u64, ctx_x: 0u64, ctx_y: 0u64, act_q: [0u64; 16], act_qn: 0u64 }
 }
 
 /// Push one packed action onto the State queue (drop on overflow).
@@ -1297,7 +1347,16 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
     // twins join the exemption too (Arc D deepening part 16): scrolling the row
     // windows is view-only chrome navigation - the same family contract as
     // select/nav, which stay live mid-play.
-    if eui.play.active && (niubee.runtime.se_op_play_locked(op) || (op >= SE_APP_PSEUDO_BASE && op != SE_APP_CLICK && op != SE_APP_SCROLL_TL && op != SE_APP_SCROLL_PROPS)) {
+    // BTN_RIGHT joins the exemption with the context-menu design (Arc D
+    // deepening part 27 - the R146 note "revisit with the context-menu
+    // design" landed): opening the menu-at-point is PURE navigation state (it
+    // mutates NOTHING - the doc-untouched-until-select witness pins it), and
+    // the routed items carry their OWN family locks one level down (the CLICK
+    // router's exact shape: edit-family items refuse reason=playing through
+    // the inner dispatch, the Run menu's visible-but-refused precedent).
+    // BTN_MIDDLE stays UNDER the blanket lock: it is still a terminal
+    // recognizer with no binding yet (the pan arc would reassess).
+    if eui.play.active && (niubee.runtime.se_op_play_locked(op) || (op >= SE_APP_PSEUDO_BASE && op != SE_APP_CLICK && op != SE_APP_SCROLL_TL && op != SE_APP_SCROLL_PROPS && op != SE_APP_BTN_RIGHT)) {
         let opname = se_op_name(op)
         say("[se] refused op=${opname} reason=playing\n")?
         return niubee.runtime.SE_REFUSED
@@ -2297,27 +2356,45 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         return niubee.runtime.SE_OK
     }
     // Non-left pointer buttons (Arc D deepening part 26 - button
-    // discrimination): RECOGNIZED distinctly, never conflated with the
-    // left-click family. The press resolves its pane against the layout
-    // mirror and prints the unbound marker - mutating NOTHING (no seek, no
-    // select, no drag grip: se_ptr_reply's distinct branch consumed the
-    // press before the zone gates, and pkg/ui never forms a grip for a
-    // non-left press anyway). This is the documented hook point for the
-    // Godot-class parity items (right -> context menu / property editing,
-    // middle -> pan); until those land the act is a POSITIVE recognition
-    // no-op - SE_OK, not a refusal: a well-formed press on an unbound button
-    // is not malformed input, and strict mode stays green (the K-scenario
-    // discipline keeps refusals for actual fail-closed forms). Play-lock:
-    // the blanket pseudo-op rule covers these (no router exemption - see the
-    // opcode doc); a mid-play right press refuses reason=playing like every
-    // other edit-family pseudo-op. Coordinates ride the ClickAt-style packed
-    // payload (the drain decodes with integer division - exact here).
+    // discrimination; part 27 extends RIGHT into the context menu): RECOGNIZED
+    // distinctly, never conflated with the left-click family. The press
+    // resolves its pane against the layout mirror (the authoritative copy at
+    // drain time - the same pure predicate on() ran against the layout MIRROR
+    // at route time; the two agree by construction on every live path, the
+    // WheelAt precedent). RIGHT (part 27): the R146 positive-recognition no-op
+    // becomes the real menu-open action - a pane WITH context items prints the
+    // "ctx open" marker (SE_OK; on() has already armed the FOURTH menu slot at
+    // the clamped anchor), a pane WITHOUT them refuses fail-closed in the
+    // click-router's own forms (gaps/chrome -> reason=nopane, the no-pane
+    // sentinel; preview -> reason=noctx, the pane carries no context vocabulary
+    // yet - raycast picking owns its left-click). MIDDLE: unchanged terminal
+    // recognizer (the pan binding is the future arc - still SE_OK, not a
+    // refusal: a well-formed press on an unbound button is not malformed
+    // input, and strict mode stays green for it). Play-lock: RIGHT now rides
+    // the CLICK-router exemption (the menu-open is pure navigation state - it
+    // mutates NOTHING; the routed items carry their OWN family locks, the Run
+    // menu's visible-but-refused precedent), so a mid-play right press OPENS
+    // the menu instead of refusing; MIDDLE stays under the blanket lock.
+    // Coordinates ride the ClickAt-style packed payload (the drain decodes
+    // with integer division - exact here).
     if op == SE_APP_BTN_RIGHT || op == SE_APP_BTN_MIDDLE {
         let x = cmd.num.to_u64()
         let y = cmd.py.to_u64()
         let pane = niubee.runtime.se_layout_hit_test(eui.layout, x, y)
-        let bw = if op == SE_APP_BTN_RIGHT { "right".clone() } else { "middle".clone() }
-        say("[se] btn ${bw} x=${x} y=${y} pane=${se_pane_label(pane)} unbound\n")?
+        if op == SE_APP_BTN_RIGHT {
+            let n = niubee.runtime.se_ctx_item_count(pane)
+            if n == 0u64 {
+                if pane == niubee.runtime.SE_PANE_COUNT {
+                    say("[se] refused op=btnright x=${x} y=${y} reason=nopane\n")?
+                } else {
+                    say("[se] refused op=btnright x=${x} y=${y} pane=${se_pane_label(pane)} reason=noctx\n")?
+                }
+                return niubee.runtime.SE_REFUSED
+            }
+            say("[se] ctx open x=${x} y=${y} pane=${se_pane_label(pane)} items=${n}\n")?
+            return niubee.runtime.SE_OK
+        }
+        say("[se] btn middle x=${x} y=${y} pane=${se_pane_label(pane)} unbound\n")?
         return niubee.runtime.SE_OK
     }
     // Pointer click routing (Arc D deepening part 13): the image node's
@@ -3252,8 +3329,10 @@ fn se_clamp_coord(v: f32, hi: u64) -> u64 {
 /// the EV_DOWN/EV_UP `mods` bits 16..17, the shell's own packing). LEFT is
 /// the legacy path UNCHANGED (the zone gates + MenuClickAt routing above);
 /// RIGHT/MIDDLE take a DISTINCT branch BEFORE the zone gates: they queue
-/// .BtnAt (on() maps it onto the SE_APP_BTN_* pseudo-ops, which resolve the
-/// pane and print the unbound marker - NO seek/select/drag conflation). The
+/// .BtnAt (on() maps it onto the SE_APP_BTN_* pseudo-ops - part 27: RIGHT
+/// opens the context menu-at-point through the FOURTH menu slot and its act
+/// prints the "ctx open"/refusal marker; MIDDLE stays the unbound recognizer
+/// - NO seek/select/drag conflation either way). The
 /// branch sits ahead of the lmode/hedit Pass gates on purpose: those gates
 /// exist so a LEFT press resumes into drag-grip creation, and pkg/ui never
 /// forms a grip for a non-left press anyway - passing one through would buy
@@ -3747,6 +3826,34 @@ fn se_menu_apply(mut s: State, menu: u64, item: u64) {
     } else if menu == 2u64 {
         if item == 0u64 { st_push_act(mut s, niubee.runtime.SE_OP_PLAY, 0u64) }
         else if item == 1u64 { st_push_act(mut s, niubee.runtime.SE_OP_STOP, 0u64) }
+    } else if menu == niubee.runtime.SE_MENU_CTX {
+        // Context-menu item table (Arc D deepening part 27): the FOURTH menu
+        // slot's effects - EVERY item ROUTES to an EXISTING act (the menu is a
+        // navigation surface over existing functionality, never new editing
+        // logic; the R146 SE_OK recognizer becomes a real menu-open action).
+        // The pane rides the State mirror (on() resolved it at open time
+        // against the layout mirror - fresh within a poll batch, the WheelAt
+        // precedent). Selection-gated items mirror the Edit menu's guard shape
+        // EXACTLY (Delete/Delete Subtree carry the selection AS PAYLOAD - no
+        // selection means no valid payload, so nothing pushes and the menu
+        // closes silently, the se_menu_apply Edit-branch precedent); the
+        // payload-0 items (add/rename/edit-field/key-at/seek-home) let the
+        // dispatch refuse fail-closed with its OWN marker (the noselection/
+        // noclip forms - the witness-rich route, the Run menu's "visible but
+        // refused downstream" precedent). Unknown panes are silent no-ops
+        // (fail-safe; the open refuses upstream on a zero item count).
+        let pane = s.ctx_pane
+        if pane == niubee.runtime.SE_PANE_TREE {
+            if item == 0u64 { st_push_act(mut s, SE_APP_EDIT_OPEN_ADD, 0u64) }
+            else if item == 1u64 { st_push_act(mut s, SE_APP_EDIT_OPEN_RENAME, 0u64) }
+            else if item == 2u64 { if s.sel != niubee.runtime.SE_NO_SEL { st_push_act(mut s, niubee.runtime.SE_OP_REMOVE, s.sel) } }
+            else if item == 3u64 { if s.sel != niubee.runtime.SE_NO_SEL { st_push_act(mut s, niubee.runtime.SE_OP_REMOVE_SUBTREE, s.sel) } }
+        } else if pane == niubee.runtime.SE_PANE_PROPS {
+            if item == 0u64 { st_push_act(mut s, SE_APP_EDIT_OPEN_NUM, 0u64) }
+        } else if pane == niubee.runtime.SE_PANE_TIMELINE {
+            if item == 0u64 { st_push_act(mut s, SE_APP_ANIM_KEYAT, 0u64) }
+            else if item == 1u64 { st_push_act(mut s, SE_APP_ANIM_SEEK, 2u64) }
+        }
     }
 }
 
@@ -3765,8 +3872,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
             // Per-menu item bound (Arc D deepening part 15): read from the
             // CORE vocabulary (se_menu_item_count - 4/5/2, identical to the
             // pre-part-15 hardcoded maxes) so the keyboard navigation and the
-            // click hit geometry share ONE shape source.
-            if s.menu_open != SE_MENU_NONE { let mmax = niubee.runtime.se_menu_item_count(s.menu_open) - 1u64; if s.menu_sel < mmax { s.menu_sel = s.menu_sel + 1u64 } } else { st_push_act(mut s, niubee.runtime.SE_OP_NAV_DOWN, 0u64) }
+            // click hit geometry share ONE shape source. Part 27: the CTX
+            // slot's bound is PANE-dependent (se_ctx_item_count(s.ctx_pane) -
+            // the open resolved the pane against the layout mirror); the bar
+            // slots keep the core vocabulary bound (se_menu_item_count fails
+            // closed to 0 for the ctx slot - it is NOT a bar title).
+            if s.menu_open != SE_MENU_NONE { let mmax = if s.menu_open == niubee.runtime.SE_MENU_CTX { niubee.runtime.se_ctx_item_count(s.ctx_pane) - 1u64 } else { niubee.runtime.se_menu_item_count(s.menu_open) - 1u64 }; if s.menu_sel < mmax { s.menu_sel = s.menu_sel + 1u64 } } else { st_push_act(mut s, niubee.runtime.SE_OP_NAV_DOWN, 0u64) }
         }
         .NavLeft => {
             if s.menu_open == SE_MENU_NONE { st_push_act(mut s, niubee.runtime.SE_OP_NAV_LEFT, 0u64) }
@@ -3887,7 +3998,38 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         // on the live path by construction.
         .BtnAt { x, y, btn } => {
             if btn == niubee.runtime.SE_BTN_RIGHT {
-                st_push_act(mut s, SE_APP_BTN_RIGHT, x * 1000u64 + y)
+                // Part 27: the RIGHT press IS the context-menu lifecycle. A
+                // right press while the ctx menu is open DISMISSES it (toggle
+                // semantics; no act - the dismissal is pure chrome state, the
+                // R135 outside-click-close precedent stays silent). Otherwise
+                // the open decision resolves the pane against the layout
+                // MIRROR (fresh within a poll batch - acts drain only after
+                // every event routes, the WheelAt precedent) and opens the
+                // FOURTH menu slot when the pane carries context items: the
+                // anchor is stored CLAMPED (paint and hit geometry read the
+                // SAME point by construction), menu_sel resets like every
+                // open, and the slot swap closes any open BAR menu (the
+                // exclusivity of the single menu_open slot). The act rides the
+                // FIFO REGARDLESS of the open decision: it is the MARKER
+                // channel (the dispatch prints "ctx open" or the noctx/nopane
+                // refusal - on() cannot print; the drain owns the status line).
+                // Both sides run the SAME pure predicate over the SAME layout
+                // (the mirror equals the authoritative layout at route time),
+                // so marker and state agree by construction on every live path.
+                if s.menu_open == niubee.runtime.SE_MENU_CTX {
+                    s.menu_open = SE_MENU_NONE
+                    s.menu_sel = 0u64
+                } else {
+                    let pane = niubee.runtime.se_layout_hit_test(s.lay, x, y)
+                    if niubee.runtime.se_ctx_item_count(pane) > 0u64 {
+                        s.menu_open = niubee.runtime.SE_MENU_CTX
+                        s.menu_sel = 0u64
+                        s.ctx_pane = pane
+                        s.ctx_x = niubee.runtime.se_ctx_clamp_x(pane, x, SE_WIN_W)
+                        s.ctx_y = niubee.runtime.se_ctx_clamp_y(pane, y, niubee.runtime.SE_LAYOUT_STATUS_Y)
+                    }
+                    st_push_act(mut s, SE_APP_BTN_RIGHT, x * 1000u64 + y)
+                }
             } else if btn == niubee.runtime.SE_BTN_MIDDLE {
                 st_push_act(mut s, SE_APP_BTN_MIDDLE, x * 1000u64 + y)
             }
@@ -3916,6 +4058,29 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         // witness shape).
         .MenuClickAt { x, y } => {
             if s.menu_open != SE_MENU_NONE {
+                // Context-menu resolution (Arc D deepening part 27): the CTX
+                // slot resolves against the CTX rect (the clamped anchor + the
+                // pane's item geometry) instead of the bar dropdown's fixed
+                // title-cell geometry. An item hit routes through se_menu_apply
+                // (the ONE dispatch table the keyboard Enter path shares) +
+                // closes (the choose-closes semantic); ANY other press CLOSES
+                // and consumes - the Godot outside-click-close convention
+                // mirrored exactly, INCLUDING the title-band presses: while the
+                // ctx menu is open, a bar-title click closes the ctx menu
+                // rather than switching menus (the next click opens the title).
+                if s.menu_open == niubee.runtime.SE_MENU_CTX {
+                    let row = niubee.runtime.se_ctx_item_at(s.ctx_pane, x, y, s.ctx_x, s.ctx_y)
+                    if row >= 0i64 {
+                        se_menu_apply(mut s, niubee.runtime.SE_MENU_CTX, row.to_u64())
+                        s.menu_open = SE_MENU_NONE
+                        s.menu_sel = 0u64
+                        return move cmds
+                    }
+                    // Outside the ctx menu: close, consume (Godot convention).
+                    s.menu_open = SE_MENU_NONE
+                    s.menu_sel = 0u64
+                    return move cmds
+                }
                 let mi = s.menu_open
                 let row = niubee.runtime.se_menu_item_at(mi, x, y)
                 if row >= 0i64 {
@@ -4168,7 +4333,7 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
         st_sync(mut st, sess)
         // Render the editor frame and upload it through the external slot.
         let pv = se_play_view(eui.play)
-        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
+        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y })
         let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
         let kind = scene.step_with(st, mut sh, text, draw)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -4326,7 +4491,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             }
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT click".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT click".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -4381,7 +4546,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=hover\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT hover".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT hover".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -4451,7 +4616,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=scroll\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT scroll".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT scroll".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -4493,7 +4658,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=key\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT key".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT key".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -4607,7 +4772,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                     say("[se] ok line=${i} op=drag\n")?
                 }
                 let pv = se_play_view(eui.play)
-                let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
+                let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y })
                 let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
                 let kind = scene.step_with(st, mut sh, text, draw)
                 let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -4639,7 +4804,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
                 say("[se] ok line=${i} op=drag\n")?
             }
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT drag".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -4669,7 +4834,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st_sync(mut st, sess)
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y })
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -4682,7 +4847,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
     }
     // BMP witness of the final frame.
     let pv = se_play_view(eui.play)
-    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg))
+    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane, SeHover { on: st.hov_on, x: st.hov_x, y: st.hov_y }, eui.tl_scroll, eui.prop_scroll, se_drg_preview(eui.drg), SeCtx { pane: st.ctx_pane, x: st.ctx_x, y: st.ctx_y })
     let bmp = niubee.runtime.fb_to_bmp(fb)
     let bmp_path = std.path.join(out_dir, "scene_editor.bmp")
     std.sys.Fs.write(bmp_path, bmp)?
