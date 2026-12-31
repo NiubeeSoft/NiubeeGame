@@ -3128,3 +3128,741 @@ test "scene-editor: play samples EASED clips into the INSTANCE - bit-exact dyadi
     // byte-identical (play wrote the INSTANCE only).
     assert se_save_text(s) == before
 }
+
+
+
+// ------------------------------------------------- Clip blending (Arc D deepening part 8) ---
+
+/// Blend fixture for the kernel pins: node N, window [start, start+dur],
+/// optional ease mode (.None = linear, the declared default).
+fn se_t_blend(start: f32, dur: f32, ease: u64) -> SiBlend {
+    let e_opt: Option<u64> = if ease == SE_EASE_LINEAR { .None } else { .Some(ease) }
+    return SiBlend { node: "N".clone(), clip_a: "alpha".clone(), clip_b: "beta".clone(), start: start, duration: dur, ease: e_opt }
+}
+
+/// Document fixture for the sampler pins: node N owning TWO clips -
+/// "alpha" (px 0 -> 2 over [0, 1], PLUS py 0 -> 1: the single-clip
+/// pass-through leg) and "beta" (px 0 -> 4 over [0, 1], PLUS pz 0 -> 8: the
+/// other single-clip leg). Shared channel: px only.
+fn se_t_blend_doc() -> SceneDoc {
+    let d = si_doc_new()
+    d.nodes.push(se_t_node("N".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let ka = Vec.new<SiAnimKey>()
+    ka.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    ka.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    let tr_px_a = SiAnimTrack { channel: "px".clone(), keys: ka }
+    let kp = Vec.new<SiAnimKey>()
+    kp.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    kp.push(SiAnimKey { t: 1.0f32, v: 1.0f32 })
+    let tr_py_a = SiAnimTrack { channel: "py".clone(), keys: kp }
+    let tr_a = Vec.new<SiAnimTrack>()
+    tr_a.push(tr_px_a)
+    tr_a.push(tr_py_a)
+    d.anims.push(SiAnim { node: "N".clone(), name: "alpha".clone(), duration: 1.0f32, is_loop: false, tracks: tr_a })
+    let kb = Vec.new<SiAnimKey>()
+    kb.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    kb.push(SiAnimKey { t: 1.0f32, v: 4.0f32 })
+    let tr_px_b = SiAnimTrack { channel: "px".clone(), keys: kb }
+    let kz = Vec.new<SiAnimKey>()
+    kz.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    kz.push(SiAnimKey { t: 1.0f32, v: 8.0f32 })
+    let tr_pz_b = SiAnimTrack { channel: "pz".clone(), keys: kz }
+    let tr_b = Vec.new<SiAnimTrack>()
+    tr_b.push(tr_px_b)
+    tr_b.push(tr_pz_b)
+    d.anims.push(SiAnim { node: "N".clone(), name: "beta".clone(), duration: 1.0f32, is_loop: false, tracks: tr_b })
+    return d
+}
+
+test "scene-editor: blend weight ramp exactness - hand-computed pins per ease mode, endpoint identity" {
+    // Window [0.25, 0.75]: f = (t - 0.25) / 0.5 inside, 0 at/before start,
+    // 1 at/after end; the ease mode shapes f through se_ease_f (the R127
+    // kernels REUSED - reuse-first precedent). All pins dyadic-exact.
+    let lin = se_t_blend(0.25f32, 0.5f32, SE_EASE_LINEAR)
+    // Endpoint identity (BEFORE any formula: t <= start -> f = 0, t >= end
+    // -> f = 1; se_ease_f maps both to 0.0/1.0 for EVERY mode).
+    assert se_blend_weight(lin, 0.0f32) == 0.0f32
+    assert se_blend_weight(lin, 0.25f32) == 0.0f32
+    assert se_blend_weight(lin, 0.75f32) == 1.0f32
+    assert se_blend_weight(lin, 2.0f32) == 1.0f32
+    // LINEAR interior: the fraction untouched (bit-for-bit pre-ease shape).
+    assert se_blend_weight(lin, 0.375f32) == 0.25f32
+    assert se_blend_weight(lin, 0.5f32) == 0.5f32
+    assert se_blend_weight(lin, 0.625f32) == 0.75f32
+    // Eased interiors: se_ease_f(mode, f) at f = 0.25/0.5/0.75 (the R127
+    // table, composed onto the window ramp).
+    let stp = se_t_blend(0.25f32, 0.5f32, SE_EASE_STEP)
+    assert se_blend_weight(stp, 0.375f32) == 0.0f32
+    assert se_blend_weight(stp, 0.5f32) == 0.0f32
+    assert se_blend_weight(stp, 0.625f32) == 0.0f32
+    assert se_blend_weight(stp, 0.75f32) == 1.0f32
+    let ein = se_t_blend(0.25f32, 0.5f32, SE_EASE_IN)
+    assert se_blend_weight(ein, 0.375f32) == 0.0625f32
+    assert se_blend_weight(ein, 0.5f32) == 0.25f32
+    assert se_blend_weight(ein, 0.625f32) == 0.5625f32
+    let eou = se_t_blend(0.25f32, 0.5f32, SE_EASE_OUT)
+    assert se_blend_weight(eou, 0.375f32) == 0.4375f32
+    assert se_blend_weight(eou, 0.5f32) == 0.75f32
+    assert se_blend_weight(eou, 0.625f32) == 0.9375f32
+    let eio = se_t_blend(0.25f32, 0.5f32, SE_EASE_IN_OUT)
+    assert se_blend_weight(eio, 0.375f32) == 0.15625f32
+    assert se_blend_weight(eio, 0.5f32) == 0.5f32
+    assert se_blend_weight(eio, 0.625f32) == 0.84375f32
+    // Smoothstep symmetry rides through: w(0.375) + w(0.625) == 1 exactly.
+    assert se_blend_weight(eio, 0.375f32) + se_blend_weight(eio, 0.625f32) == 1.0f32
+    // Defensive form: hand-edited non-positive / non-finite durations read
+    // as pure-A (0.0); the code-5 gate refuses them before play starts.
+    let bad0 = se_t_blend(0.25f32, 0.0f32, SE_EASE_LINEAR)
+    assert se_blend_weight(bad0, 0.5f32) == 0.0f32
+    let nan = 0.0f32 / 0.0f32
+    let badn = se_t_blend(0.25f32, nan, SE_EASE_LINEAR)
+    assert se_blend_weight(badn, 0.5f32) == 0.0f32
+    // Determinism: two independently-built copies of the SAME window sample
+    // identically element-wise.
+    let lin_copy = se_t_blend(0.25f32, 0.5f32, SE_EASE_LINEAR)
+    let j = 0u64
+    while j <= 8u64 {
+        let t = j.to_f32() * 0.125f32
+        assert se_blend_weight(lin, t) == se_blend_weight(lin_copy, t)
+        j = j + 1u64
+    }
+}
+
+test "scene-editor: blend composition kernels - scalar lerp + quaternion slerp hand-computed pins, identity fast paths bit-exact" {
+    let bl = se_t_blend(0.25f32, 0.5f32, SE_EASE_LINEAR)
+    // Interior midpoint: w = 0.5 at t = 0.5 -> 1.0 + (2.0 - 1.0) * 0.5.
+    assert se_blend_scalar(1.0f32, 2.0f32, bl, 0.5f32) == 1.5f32
+    // ASYMMETRY witness (argument-swap teeth): w = 0.25 at t = 0.375 ->
+    // 0.0 + 4.0 * 0.25 = 1.0; swapped args would give 3.0.
+    assert se_blend_scalar(0.0f32, 4.0f32, bl, 0.375f32) == 1.0f32
+    assert se_blend_scalar(4.0f32, 0.0f32, bl, 0.375f32) == 3.0f32
+    // w = 1 IDENTITY FAST PATH, arithmetically load-bearing: NON-dyadic
+    // operands where va + (vb - va) * 1.0 != vb in f32 (measured: with
+    // va = 0.2 and vb = 0.455 the bare lerp expression lands ONE ULP BELOW
+    // vb - 0.45499998 vs 0.45500001) - the fast path returns vb BIT-
+    // EXACTLY. (Close operands would NOT witness this: Sterbenz's lemma
+    // makes their difference exact - the pair was searched numerically.)
+    assert se_blend_scalar(0.2f32, 0.455f32, bl, 0.75f32) == 0.455f32
+    // w = 0 IDENTITY FAST PATH, sign-bit witness: -0.0 must survive - an
+    // IEEE lerp expression would NOT preserve it (-0.0 + x * 0.0 == +0.0).
+    // The reciprocal sign detects the zero's sign ((1/-0.0) < 0, probed).
+    let rz = se_blend_scalar(-0.0f32, 5.0f32, bl, 0.25f32)
+    assert (1.0f32 / rz) < 0.0f32
+    // Endpoints outside the window: pure A before, pure B after.
+    assert se_blend_scalar(7.0f32, 9.0f32, bl, 0.0f32) == 7.0f32
+    assert se_blend_scalar(7.0f32, 9.0f32, bl, 1.0f32) == 9.0f32
+    // Eased-weight composition: smoothstep window, t = 0.375 (f = 0.25 ->
+    // w = 0.15625): 0.75 + (1.5 - 0.75) * 0.15625 = 0.8671875 dyadic-exact.
+    let eio = se_t_blend(0.25f32, 0.5f32, SE_EASE_IN_OUT)
+    assert se_blend_scalar(0.75f32, 1.5f32, eio, 0.375f32) == 0.8671875f32
+    // Determinism: two identical calls agree element-wise.
+    assert se_blend_scalar(1.0f32, 2.0f32, bl, 0.5f32) == se_blend_scalar(1.0f32, 2.0f32, bl, 0.5f32)
+
+    // ------------------------------------------------ rotation lane ---
+    // qa = identity, qb = 90deg about Y (the se_t_ease_rot_track shape).
+    let qa = quat_identity()
+    let qb = Quat { x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 }
+    // w = 0 IDENTITY: qa returned DIRECTLY - components bit-exact.
+    let r0 = se_blend_quat(qa, qb, bl, 0.25f32)
+    assert r0.x == qa.x && r0.y == qa.y && r0.z == qa.z && r0.w == qa.w
+    // w = 1 IDENTITY: qb returned DIRECTLY - components bit-exact.
+    let r1 = se_blend_quat(qa, qb, bl, 0.75f32)
+    assert r1.x == qb.x && r1.y == qb.y && r1.z == qb.z && r1.w == qb.w
+    // w = 0.5 SLERP midpoint: 45deg about Y -> (0, sin 22.5, 0, cos 22.5)
+    // = (0, 0.38268343, 0, 0.92387953). COMPONENT LERP WOULD GIVE
+    // (0, 0.35355339, 0, 0.85355339) - off by 0.029 (>> tol) AND non-unit
+    // (norm 0.92388): both pins fire if slerp is ever swapped for lerp.
+    let rm = se_blend_quat(qa, qb, bl, 0.5f32)
+    let qmid = Quat { x: 0.0f32, y: 0.38268343f32, z: 0.0f32, w: 0.92387953f32 }
+    assert se_t_qapprox(rm, qmid, 0.00001f32)
+    // Unit-norm guarantee (the slerp arc's discipline, composed unchanged).
+    let nrm = std.f32.sqrt(rm.x * rm.x + rm.y * rm.y + rm.z * rm.z + rm.w * rm.w)
+    assert std.f32.abs(nrm - 1.0f32) < 0.000001f32
+    // ASYMMETRY witness at w = 0.25 (t = 0.375): slerp 22.5deg about Y ->
+    // (0, sin 11.25, 0, cos 11.25) = (0, 0.19509032, 0, 0.98078528);
+    // swapped operands would give the 67.5deg mirror.
+    let ra = se_blend_quat(qa, qb, bl, 0.375f32)
+    let q22 = Quat { x: 0.0f32, y: 0.19509032f32, z: 0.0f32, w: 0.98078528f32 }
+    assert se_t_qapprox(ra, q22, 0.0001f32)
+    let rb = se_blend_quat(qb, qa, bl, 0.375f32)
+    assert !se_t_qapprox(rb, q22, 0.0001f32)
+}
+
+test "scene-editor: blend document samplers - shared-channel blend, single-clip pass-through bit-exact, missing forms" {
+    let d = se_t_blend_doc()
+    let bl = se_t_blend(0.25f32, 0.5f32, SE_EASE_LINEAR)
+    // SHARED channel (px): interior midpoint 1.5; window edges pure sides.
+    let px_mid = se_anim_sample_blend_at(d, bl, "px".clone(), 0.5f32)
+    if px_mid.is_none() { assert false }
+    let pm = px_mid ?? 99.0f32
+    assert pm == 1.5f32
+    let px_before = se_anim_sample_blend_at(d, bl, "px".clone(), 0.0f32) ?? 99.0f32
+    assert px_before == 0.0f32
+    let px_after = se_anim_sample_blend_at(d, bl, "px".clone(), 1.0f32) ?? 99.0f32
+    assert px_after == 4.0f32
+    // PASS-THROUGH (py, alpha-only): BIT-EXACTLY the ordinary alpha sample
+    // at every probe time (the blend never touches single-clip channels).
+    let j = 0u64
+    while j <= 8u64 {
+        let t = j.to_f32() * 0.125f32
+        let via_blend = se_anim_sample_blend_at(d, bl, "py".clone(), t)
+        let direct = se_anim_sample_at(d, "N".clone(), "alpha".clone(), "py".clone(), t)
+        if via_blend.is_none() || direct.is_none() { assert false }
+        assert (via_blend ?? 99.0f32) == (direct ?? 98.0f32)
+        j = j + 1u64
+    }
+    // PASS-THROUGH (pz, beta-only): likewise bit-exact against beta.
+    let pz_mid = se_anim_sample_blend_at(d, bl, "pz".clone(), 0.5f32) ?? 99.0f32
+    let pz_direct = se_anim_sample_at(d, "N".clone(), "beta".clone(), "pz".clone(), 0.5f32) ?? 98.0f32
+    assert pz_mid == pz_direct
+    assert pz_mid == 4.0f32
+    // MISSING forms: unknown channel -> None; unknown clip -> None;
+    // "rot" on the scalar surface -> None (the lane convention).
+    assert se_anim_sample_blend_at(d, bl, "ghost".clone(), 0.5f32).is_none()
+    let bad_bl = SiBlend { node: "N".clone(), clip_a: "alpha".clone(), clip_b: "ghost".clone(), start: 0.25f32, duration: 0.5f32, ease: .None }
+    assert se_anim_sample_blend_at(d, bad_bl, "px".clone(), 0.5f32).is_none()
+    assert se_anim_sample_blend_at(d, bl, "rot".clone(), 0.5f32).is_none()
+    // Eased-weight document sampling: smoothstep window at t = 0.375 ->
+    // w = 0.15625: alpha(0.375) = 0.75, beta(0.375) = 1.5 -> 0.8671875.
+    let eio = se_t_blend(0.25f32, 0.5f32, SE_EASE_IN_OUT)
+    let eased = se_anim_sample_blend_at(d, eio, "px".clone(), 0.375f32) ?? 99.0f32
+    assert eased == 0.8671875f32
+    // ------------------------------------------------ rotation lane ---
+    // Fixture with HAND-COMPUTABLE collinear geometry: alpha rot is CONSTANT
+    // identity over [0, 1]; beta rot goes identity -> 90deg Y over [0, 1].
+    // At t = 0.5 (window midpoint, w = 0.5): qa = identity, qb = 45deg Y =
+    // (0, sin 22.5, 0, cos 22.5); the blended slerp(identity, 45deg Y, 0.5)
+    // = 22.5deg Y = (0, sin 11.25, 0, cos 11.25) = (0, 0.19509032, 0,
+    // 0.98078528) - hand-computed. COMPONENT LERP WOULD GIVE (0, 0.19134,
+    // 0, 0.96194) UNNORMALIZED - off by 0.0037 in y (> tol) - so the pin
+    // fires if slerp is ever swapped for component lerp.
+    let rd = si_doc_new()
+    rd.nodes.push(se_t_node("N".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let qk1 = Vec.new<SiAnimQKey>()
+    qk1.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qk1.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    let tr_r1 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qk1 }
+    let trs1 = Vec.new<SiAnimTrack>()
+    trs1.push(tr_r1)
+    rd.anims.push(SiAnim { node: "N".clone(), name: "alpha".clone(), duration: 1.0f32, is_loop: false, tracks: trs1 })
+    let qk2 = Vec.new<SiAnimQKey>()
+    qk2.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qk2.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 })
+    let tr_r2 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qk2 }
+    let trs2 = Vec.new<SiAnimTrack>()
+    trs2.push(tr_r2)
+    rd.anims.push(SiAnim { node: "N".clone(), name: "beta".clone(), duration: 1.0f32, is_loop: false, tracks: trs2 })
+    let rbl = se_t_blend(0.25f32, 0.5f32, SE_EASE_LINEAR)
+    let qm = se_anim_qsample_blend_at(rd, rbl, 0.5f32)
+    if qm.is_none() { assert false }
+    let q22 = Quat { x: 0.0f32, y: 0.19509032f32, z: 0.0f32, w: 0.98078528f32 }
+    assert se_t_qapprox(qm ?? quat_identity(), q22, 0.00001f32)
+    // Window-edge IDENTITY: the w = 0/w = 1 outputs equal the ordinary
+    // single-clip samples COMPONENT-BIT-EXACTLY (the fast-path delegation).
+    let qa_edge = se_anim_qsample_blend_at(rd, rbl, 0.25f32)
+    let qa_direct = se_anim_qsample_at(rd, "N".clone(), "alpha".clone(), 0.25f32)
+    if qa_edge.is_none() || qa_direct.is_none() { assert false }
+    let ea = qa_edge ?? quat_identity()
+    let ed = qa_direct ?? quat_identity()
+    assert ea.x == ed.x && ea.y == ed.y && ea.z == ed.z && ea.w == ed.w
+    let qb_edge = se_anim_qsample_blend_at(rd, rbl, 0.75f32)
+    let qb_direct = se_anim_qsample_at(rd, "N".clone(), "beta".clone(), 0.75f32)
+    if qb_edge.is_none() || qb_direct.is_none() { assert false }
+    let eb = qb_edge ?? quat_identity()
+    let ebd = qb_direct ?? quat_identity()
+    assert eb.x == ebd.x && eb.y == ebd.y && eb.z == ebd.z && eb.w == ebd.w
+    // PASS-THROUGH (alpha-only rot leg on the scalar fixture doc): the
+    // quaternion twin delegates to se_anim_qsample_at bit-exactly.
+    let pt = se_anim_qsample_blend_at(d, bl, 0.5f32)
+    assert pt.is_none()
+    // covers-chan predicate: px shared, py/beta-only/ghost not.
+    assert se_blend_covers_chan(d, bl, "px".clone())
+    assert !se_blend_covers_chan(d, bl, "py".clone())
+    assert !se_blend_covers_chan(d, bl, "pz".clone())
+    assert !se_blend_covers_chan(d, bl, "ghost".clone())
+}
+
+test "scene-editor: blend authoring ops - refusal forms doc-untouched, linear stores None, undo/redo byte-exact, clear" {
+    // Seeded session: node N owning alpha + beta + gamma clips (gamma backs
+    // the eased-authoring probe's second triple below).
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "gamma".clone(), 1.0f32, false)
+    let base = se_save_text(s)
+    // Every refusal form leaves the document BYTE-UNTOUCHED (the save-text
+    // witness - element-wise, never a folded hash).
+    assert !se_anim_blend(mut s, "Ghost".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32, SE_EASE_LINEAR)
+    assert !se_anim_blend(mut s, "N".clone(), "ghost".clone(), "beta".clone(), 0.25f32, 0.5f32, SE_EASE_LINEAR)
+    assert !se_anim_blend(mut s, "N".clone(), "alpha".clone(), "ghost".clone(), 0.25f32, 0.5f32, SE_EASE_LINEAR)
+    assert !se_anim_blend(mut s, "N".clone(), "alpha".clone(), "alpha".clone(), 0.25f32, 0.5f32, SE_EASE_LINEAR)
+    assert !se_anim_blend(mut s, "".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32, SE_EASE_LINEAR)
+    assert !se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), -0.5f32, 0.5f32, SE_EASE_LINEAR)
+    assert !se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.0f32, SE_EASE_LINEAR)
+    assert !se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, -1.0f32, SE_EASE_LINEAR)
+    let nan = 0.0f32 / 0.0f32
+    assert !se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), nan, 0.5f32, SE_EASE_LINEAR)
+    assert !se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, nan, SE_EASE_LINEAR)
+    assert !se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32, 5u64)
+    assert se_save_text(s) == base
+    // ACCEPTED: linear stores .None (byte-neutral authoring, R127 shape).
+    assert se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32, SE_EASE_LINEAR)
+    assert s.doc.blends.len() == 1u64
+    assert s.doc.blends[0].node == "N" && s.doc.blends[0].clip_a == "alpha" && s.doc.blends[0].clip_b == "beta"
+    assert s.doc.blends[0].start == 0.25f32 && s.doc.blends[0].duration == 0.5f32
+    assert s.doc.blends[0].ease.is_none()
+    assert se_valid(s.doc)
+    // Duplicate triple refuses (the third gate of the one-domain rule).
+    assert !se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32, SE_EASE_LINEAR)
+    assert s.doc.blends.len() == 1u64
+    // UNDO restores the pre-blend document BYTE-FOR-BYTE; REDO re-applies.
+    let post = se_save_text(s)
+    assert se_undo(mut s)
+    assert se_save_text(s) == base
+    assert s.doc.blends.len() == 0u64
+    assert se_redo(mut s)
+    assert se_save_text(s) == post
+    // Eased form stores Some(mode) (a SECOND blend now exists: alpha->beta
+    // linear plus beta->gamma eased).
+    assert se_anim_blend_eased_probe(mut s)
+    assert s.doc.blends.len() == 2u64
+    // animblendclear: exact triple removes ONLY its match; unknown triples
+    // (including the self-pair shape) refuse fail-closed.
+    assert se_anim_blend_clear(mut s, "N".clone(), "alpha".clone(), "beta".clone())
+    assert s.doc.blends.len() == 1u64
+    assert s.doc.blends[0].clip_a == "beta" && s.doc.blends[0].clip_b == "gamma"
+    assert !se_anim_blend_clear(mut s, "N".clone(), "alpha".clone(), "beta".clone())
+    assert !se_anim_blend_clear(mut s, "N".clone(), "alpha".clone(), "alpha".clone())
+    assert se_anim_blend_clear(mut s, "N".clone(), "beta".clone(), "gamma".clone())
+    assert s.doc.blends.len() == 0u64
+    // se_blends_of: insertion-order indices for the owner, empty elsewhere.
+    let s2 = se_new()
+    assert se_add(mut s2, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "M".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s2, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_add(mut s2, "N".clone(), "gamma".clone(), 1.0f32, false)
+    assert se_anim_blend(mut s2, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32, SE_EASE_LINEAR)
+    assert se_anim_blend(mut s2, "N".clone(), "beta".clone(), "gamma".clone(), 1.0f32, 0.5f32, SE_EASE_LINEAR)
+    let own = se_blends_of(s2.doc, "N".clone())
+    assert own.len() == 2u64 && own[0] == 0u64 && own[1] == 1u64
+    assert se_blends_of(s2.doc, "M".clone()).len() == 0u64
+    assert se_blends_of(s2.doc, "Ghost".clone()).len() == 0u64
+}
+
+/// Eased-authoring probe helper (keeps the big authoring test readable):
+/// blends beta -> gamma with EASE_IN_OUT and witnesses the stored mode.
+fn se_anim_blend_eased_probe(mut s: EditorSession) -> bool {
+    let ok = se_anim_blend(mut s, "N".clone(), "beta".clone(), "gamma".clone(), 1.5f32, 0.25f32, SE_EASE_IN_OUT)
+    if !ok { return false }
+    let last = s.doc.blends[s.doc.blends.len() - 1u64]
+    if (last.ease ?? 99u64) != SE_EASE_IN_OUT { return false }
+    if last.start != 1.5f32 || last.duration != 0.25f32 { return false }
+    return true
+}
+
+test "scene-editor: blend grammar - parse gates, strict numerics, ease words, dispatch, play-lock membership" {
+    // Full-form parse: slots land exactly (a=node b=clipA c=clipB num=start
+    // py=duration ease=mode).
+    let c1 = se_parse_command("animblend N alpha beta 0.25 0.5")
+    if c1.is_none() { assert false }
+    let k1 = c1 ?? se_cmd_new_probe()
+    assert k1.op == SE_OP_ANIM_BLEND
+    assert k1.a == "N" && k1.b == "alpha" && k1.c == "beta"
+    assert k1.num == 0.25f32 && k1.py == 0.5f32 && k1.ease == SE_EASE_LINEAR
+    // Trailing ease word rides the R127 whitelist.
+    let c2 = se_parse_command("animblend N alpha beta 0.25 0.5 easeinout")
+    if c2.is_none() { assert false }
+    let k2 = c2 ?? se_cmd_new_probe()
+    assert k2.op == SE_OP_ANIM_BLEND && k2.ease == SE_EASE_IN_OUT
+    // Badline forms (fail-closed at PARSE): arity, strict numerics, ease word.
+    assert se_parse_command("animblend N alpha beta 0.25").is_none()
+    assert se_parse_command("animblend N alpha beta 0.25 0.5 linear extra").is_none()
+    assert se_parse_command("animblend N alpha beta 1e5 0.5").is_none()
+    assert se_parse_command("animblend N alpha beta abc 0.5").is_none()
+    assert se_parse_command("animblend N alpha beta 0.25 0.5 bogusword").is_none()
+    assert se_parse_command("animblend N alpha beta -0.5 0.5").is_some()
+    // Negative start parses as legal SHAPE; the OP refuses it (the animseek
+    // responsibility split: parse fail-closed on shape, ops on semantics).
+    let cn = se_parse_command("animblend N alpha beta -0.5 0.5")
+    if cn.is_none() { assert false }
+    // animblendclear parse: exact 4-token arity.
+    let c3 = se_parse_command("animblendclear N alpha beta")
+    if c3.is_none() { assert false }
+    let k3 = c3 ?? se_cmd_new_probe()
+    assert k3.op == SE_OP_ANIM_BLEND_CLEAR && k3.a == "N" && k3.b == "alpha" && k3.c == "beta"
+    assert se_parse_command("animblendclear N alpha").is_none()
+    assert se_parse_command("animblendclear N alpha beta extra").is_none()
+    // FULL PIPELINE through se_apply: accepted blend lands in the document;
+    // the negative-start command refuses (rc=1); undo unwinds; clear works.
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "beta".clone(), 1.0f32, false)
+    let cmd_ok = se_parse_command("animblend N alpha beta 0.25 0.5 easein")
+    if cmd_ok.is_none() { assert false }
+    let rc1 = se_apply(mut s, cmd_ok ?? se_cmd_new_probe())
+    assert rc1 == SE_OK
+    assert s.doc.blends.len() == 1u64
+    let cmd_neg = se_parse_command("animblend N alpha beta -0.5 0.5")
+    if cmd_neg.is_none() { assert false }
+    let rc2 = se_apply(mut s, cmd_neg ?? se_cmd_new_probe())
+    assert rc2 == SE_REFUSED
+    assert s.doc.blends.len() == 1u64
+    let rc3 = se_apply(mut s, se_parse_command("undo") ?? se_cmd_new_probe())
+    assert rc3 == SE_OK
+    assert s.doc.blends.len() == 0u64
+    let cmd_again = se_parse_command("animblend N alpha beta 0.25 0.5")
+    if cmd_again.is_none() { assert false }
+    let _rc4 = se_apply(mut s, cmd_again ?? se_cmd_new_probe())
+    let rc5 = se_apply(mut s, se_parse_command("animblendclear N alpha beta") ?? se_cmd_new_probe())
+    assert rc5 == SE_OK
+    assert s.doc.blends.len() == 0u64
+    // Play-lock membership: BOTH blend opcodes freeze mid-play (the uniformity
+    // precedent - authoring intent is frozen like the rest of the family).
+    assert se_op_play_locked(SE_OP_ANIM_BLEND)
+    assert se_op_play_locked(SE_OP_ANIM_BLEND_CLEAR)
+}
+
+test "scene-editor: si_validate code 5 gates every malformed-blend form fail-closed" {
+    // Clean doc with a VALID blend: zero diagnostics (the code-5 loop is a
+    // no-op for well-formed data; the clips stay clean too - codes never
+    // mix: the code-4 gate is untouched by this arc).
+    let ok = se_t_blend_doc()
+    ok.blends.push(SiBlend { node: "N".clone(), clip_a: "alpha".clone(), clip_b: "beta".clone(), start: 0.25f32, duration: 0.5f32, ease: .None })
+    assert se_valid(ok)
+    // Every malformed form refuses fail-closed (code 5, BLEND index in the
+    // node slot - the code-4 convention extended). Each probe runs on a
+    // fresh doc so the expected index is exactly 0 (or 1 for the duplicate).
+    let nan = 0.0f32 / 0.0f32
+    // Empty names.
+    let d1 = se_t_blend_doc()
+    d1.blends.push(SiBlend { node: "".clone(), clip_a: "alpha".clone(), clip_b: "beta".clone(), start: 0.25f32, duration: 0.5f32, ease: .None })
+    let v1 = si_validate(d1)
+    assert v1.len() == 1u64 && v1[0].code == 5u64 && v1[0].node == 0u64
+    let d1b = se_t_blend_doc()
+    d1b.blends.push(SiBlend { node: "N".clone(), clip_a: "".clone(), clip_b: "beta".clone(), start: 0.25f32, duration: 0.5f32, ease: .None })
+    assert si_validate(d1b).len() == 1u64
+    // Unknown target node / unknown clips.
+    let d2 = se_t_blend_doc()
+    d2.blends.push(SiBlend { node: "Ghost".clone(), clip_a: "alpha".clone(), clip_b: "beta".clone(), start: 0.25f32, duration: 0.5f32, ease: .None })
+    let v2 = si_validate(d2)
+    assert v2.len() == 1u64 && v2[0].code == 5u64
+    let d2b = se_t_blend_doc()
+    d2b.blends.push(SiBlend { node: "N".clone(), clip_a: "ghost".clone(), clip_b: "beta".clone(), start: 0.25f32, duration: 0.5f32, ease: .None })
+    assert si_validate(d2b).len() == 1u64
+    let d2c = se_t_blend_doc()
+    d2c.blends.push(SiBlend { node: "N".clone(), clip_a: "alpha".clone(), clip_b: "ghost".clone(), start: 0.25f32, duration: 0.5f32, ease: .None })
+    assert si_validate(d2c).len() == 1u64
+    // Self-pair.
+    let d3 = se_t_blend_doc()
+    d3.blends.push(SiBlend { node: "N".clone(), clip_a: "alpha".clone(), clip_b: "alpha".clone(), start: 0.25f32, duration: 0.5f32, ease: .None })
+    assert si_validate(d3).len() == 1u64
+    // Duplicate triple against an earlier blend (index 1 witnesses the slot).
+    let d4 = se_t_blend_doc()
+    let dup = SiBlend { node: "N".clone(), clip_a: "alpha".clone(), clip_b: "beta".clone(), start: 0.25f32, duration: 0.5f32, ease: .None }
+    d4.blends.push(dup.clone())
+    d4.blends.push(dup)
+    let v4 = si_validate(d4)
+    assert v4.len() == 1u64 && v4[0].code == 5u64 && v4[0].node == 1u64
+    // Window shape: negative start, NaN start, zero duration, NaN duration.
+    let d5 = se_t_blend_doc()
+    d5.blends.push(SiBlend { node: "N".clone(), clip_a: "alpha".clone(), clip_b: "beta".clone(), start: -1.0f32, duration: 0.5f32, ease: .None })
+    assert si_validate(d5).len() == 1u64
+    let d5b = se_t_blend_doc()
+    d5b.blends.push(SiBlend { node: "N".clone(), clip_a: "alpha".clone(), clip_b: "beta".clone(), start: nan, duration: 0.5f32, ease: .None })
+    assert si_validate(d5b).len() == 1u64
+    let d5c = se_t_blend_doc()
+    d5c.blends.push(SiBlend { node: "N".clone(), clip_a: "alpha".clone(), clip_b: "beta".clone(), start: 0.25f32, duration: 0.0f32, ease: .None })
+    assert si_validate(d5c).len() == 1u64
+    let d5d = se_t_blend_doc()
+    d5d.blends.push(SiBlend { node: "N".clone(), clip_a: "alpha".clone(), clip_b: "beta".clone(), start: 0.25f32, duration: nan, ease: .None })
+    assert si_validate(d5d).len() == 1u64
+    // Unknown ease value (the R127 gate shape, Some(5)).
+    let d6 = se_t_blend_doc()
+    d6.blends.push(SiBlend { node: "N".clone(), clip_a: "alpha".clone(), clip_b: "beta".clone(), start: 0.25f32, duration: 0.5f32, ease: .Some(5u64) })
+    let v6 = si_validate(d6)
+    assert v6.len() == 1u64 && v6[0].code == 5u64
+    // Legal extremes validate clean: .None and Some(SE_EASE_MAX).
+    let d7 = se_t_blend_doc()
+    d7.blends.push(SiBlend { node: "N".clone(), clip_a: "alpha".clone(), clip_b: "beta".clone(), start: 0.0f32, duration: 1.0f32, ease: .Some(SE_EASE_MAX) })
+    assert se_valid(d7)
+    // The diag text mapping: code 5 renders "bad-blend" with the BLEND index.
+    let report = se_diag_text(d5)
+    assert report == "bad-blend node=0\n"
+    // PLAY refuses on malformed blends (the fail-closed chain: se_play_begin
+    // gates on se_valid) and ACCEPTS the valid-blend doc.
+    let meshes = Vec.new<Mesh>()
+    if se_play_begin(d5, meshes).is_some() { assert false }
+    if se_play_begin(ok, meshes).is_none() { assert false }
+}
+
+test "scene-editor: blend schema compat - old docs decode empty blends, round-trip byte-exact, ease omit_empty neutral" {
+    // OLD-SHAPE document (anims WITHOUT any "blends" key): the declared field
+    // default makes decode lenient - it loads with EMPTY blends, version
+    // intact, validates clean, and samples BIT-IDENTICALLY (the R124
+    // precedent extended to the blend list).
+    let old_v3 = "{\"version\":3,\"nodes\":[{\"name\":\"Box\",\"parent\":\"\",\"px\":0.0,\"py\":0.0,\"pz\":0.0,\"qx\":0.0,\"qy\":0.0,\"qz\":0.0,\"qw\":1.0,\"has_body\":false,\"body_half\":0.5,\"body_grav\":1.0,\"body_trigger\":false,\"lc_flags\":0,\"mesh\":-1}],\"statics\":[],\"boxes\":[],\"name\":\"\",\"notes\":\"\",\"props\":[],\"anims\":[{\"node\":\"Box\",\"name\":\"ride\",\"duration\":1.0,\"is_loop\":false,\"tracks\":[{\"channel\":\"px\",\"keys\":[{\"t\":0.0,\"v\":0.0},{\"t\":1.0,\"v\":2.0}],\"qkeys\":[]}]}]}"
+    let loaded = si_load_migrated(old_v3)
+    if loaded.is_none() { assert false }
+    let ld = loaded ?? si_doc_new()
+    assert ld.version == 3u64
+    assert ld.blends.len() == 0u64
+    assert ld.anims.len() == 1u64
+    assert se_valid(ld)
+    // NEW-DOC ROUND TRIP (byte-exact): author a blend through the ops,
+    // save -> open -> save is byte-identical; element-wise field witnesses
+    // (never a folded hash).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "walk".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "Box".clone(), "run".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "walk".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "walk".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "run".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "run".clone(), "px".clone(), 1.0f32, 4.0f32)
+    assert se_anim_blend(mut s, "Box".clone(), "walk".clone(), "run".clone(), 0.25f32, 0.5f32, SE_EASE_LINEAR)
+    let text1 = se_save_text(s)
+    // LINEAR blend emits NO "ease" field (omit_empty - the R127 byte-
+    // neutrality mechanism): zero occurrences in the text.
+    let ease_count = 0u64
+    let scan = 0u64
+    while scan + 6u64 <= text1.len() {
+        if text1[scan..scan + 6u64] == "ease\":" { ease_count = ease_count + 1u64 }
+        scan = scan + 1u64
+    }
+    assert ease_count == 0u64
+    let reopened = se_open_text(text1)
+    if reopened.is_none() { assert false }
+    let rs = reopened ?? se_new()
+    assert se_save_text(rs) == text1
+    assert rs.doc.blends.len() == 1u64
+    let b0 = rs.doc.blends[0]
+    assert b0.node == "Box" && b0.clip_a == "walk" && b0.clip_b == "run"
+    assert b0.start == 0.25f32 && b0.duration == 0.5f32
+    assert b0.ease.is_none()
+    // EASED blend emits "ease":4 exactly once (the field rides the text).
+    assert se_anim_blend_eased_probe2(mut s)
+    let text2 = se_save_text(s)
+    let ease2 = 0u64
+    let scan2 = 0u64
+    while scan2 + 6u64 <= text2.len() {
+        if text2[scan2..scan2 + 6u64] == "ease\":" { ease2 = ease2 + 1u64 }
+        scan2 = scan2 + 1u64
+    }
+    assert ease2 == 1u64
+    let reopened2 = se_open_text(text2)
+    if reopened2.is_none() { assert false }
+    let rs2 = reopened2 ?? se_new()
+    assert se_save_text(rs2) == text2
+    assert (rs2.doc.blends[1].ease ?? 99u64) == SE_EASE_IN_OUT
+    // EXPLICIT ZERO is legal LINEAR data (hand-edited docs may spell the
+    // default out): decodes Some(0), validates clean, weights linear.
+    let zero_blend_doc = "{\"version\":3,\"nodes\":[{\"name\":\"Box\",\"parent\":\"\",\"px\":0.0,\"py\":0.0,\"pz\":0.0,\"qx\":0.0,\"qy\":0.0,\"qz\":0.0,\"qw\":1.0,\"has_body\":false,\"body_half\":0.5,\"body_grav\":1.0,\"body_trigger\":false,\"lc_flags\":0,\"mesh\":-1}],\"statics\":[],\"boxes\":[],\"name\":\"\",\"notes\":\"\",\"props\":[],\"anims\":[{\"node\":\"Box\",\"name\":\"a\",\"duration\":1.0,\"is_loop\":false,\"tracks\":[{\"channel\":\"px\",\"keys\":[{\"t\":0.0,\"v\":0.0},{\"t\":1.0,\"v\":2.0}],\"qkeys\":[]}]},{\"node\":\"Box\",\"name\":\"b\",\"duration\":1.0,\"is_loop\":false,\"tracks\":[{\"channel\":\"px\",\"keys\":[{\"t\":0.0,\"v\":0.0},{\"t\":1.0,\"v\":4.0}],\"qkeys\":[]}]}],\"blends\":[{\"node\":\"Box\",\"clip_a\":\"a\",\"clip_b\":\"b\",\"start\":0.25,\"duration\":0.5,\"ease\":0}]}"
+    let lz = si_load_migrated(zero_blend_doc)
+    if lz.is_none() { assert false }
+    let lzd = lz ?? si_doc_new()
+    assert (lzd.blends[0].ease ?? 99u64) == 0u64
+    assert se_valid(lzd)
+    // Legacy v1/v2 seeds STILL migrate (regression guard: the additive field
+    // did not disturb the shadow-struct paths); blends arrive empty.
+    let v2 = "{\"version\":2,\"nodes\":[],\"statics\":[],\"boxes\":[]}"
+    let m2 = si_load_migrated(v2)
+    if m2.is_none() { assert false }
+    let m2d = m2 ?? si_doc_new()
+    assert m2d.version == SI_VER_CURRENT && m2d.blends.len() == 0u64
+}
+
+/// Eased second-blend probe helper (schema-compat test): adds a third clip
+/// (idle) and authors a SECOND descriptor (run -> idle) with EASE_IN_OUT,
+/// so the saved text carries exactly one "ease":4 field (the first blend is
+/// linear and emits none - the omit_empty neutrality mechanism).
+fn se_anim_blend_eased_probe2(mut s: EditorSession) -> bool {
+    let ok3 = se_anim_add(mut s, "Box".clone(), "idle".clone(), 1.0f32, false)
+    if !ok3 { return false }
+    let okk = se_anim_key(mut s, "Box".clone(), "idle".clone(), "px".clone(), 0.0f32, 0.0f32)
+    if !okk { return false }
+    let ok = se_anim_blend(mut s, "Box".clone(), "run".clone(), "idle".clone(), 1.0f32, 0.5f32, SE_EASE_IN_OUT)
+    if !ok { return false }
+    let last = s.doc.blends[s.doc.blends.len() - 1u64]
+    if (last.ease ?? 99u64) != SE_EASE_IN_OUT { return false }
+    return true
+}
+
+test "scene-editor: blend cascades - rename carries refs, clip clear drops dependents, node removal drops owned" {
+    // RENAME cascade: a blend whose target node is renamed keeps composing
+    // its clips (the anims cascade precedent extended to the blend list).
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_blend(mut s, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32, SE_EASE_LINEAR)
+    assert se_rename(mut s, 0u64, "M".clone())
+    assert s.doc.blends.len() == 1u64
+    assert s.doc.blends[0].node == "M"
+    assert se_valid(s.doc)
+    // UNDO restores the pre-rename doc byte-for-byte (SNAP entry).
+    let post_rename = se_save_text(s)
+    assert se_undo(mut s)
+    assert s.doc.blends[0].node == "N"
+    assert se_redo(mut s)
+    assert se_save_text(s) == post_rename
+    // CLIP-CLEAR cascade: clearing EITHER side of the pair drops the blend
+    // in the SAME undoable step (no dangling-blend trap).
+    let s2 = se_new()
+    assert se_add(mut s2, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s2, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_add(mut s2, "N".clone(), "gamma".clone(), 1.0f32, false)
+    assert se_anim_blend(mut s2, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32, SE_EASE_LINEAR)
+    assert se_anim_blend(mut s2, "N".clone(), "beta".clone(), "gamma".clone(), 1.0f32, 0.5f32, SE_EASE_LINEAR)
+    // Clearing alpha drops ONLY the first blend (beta survives for gamma).
+    assert se_anim_clear(mut s2, "N".clone(), "alpha".clone())
+    assert s2.doc.blends.len() == 1u64
+    assert s2.doc.blends[0].clip_a == "beta" && s2.doc.blends[0].clip_b == "gamma"
+    assert se_valid(s2.doc)
+    // Clearing beta (the other side of the survivor) drops it too.
+    assert se_anim_clear(mut s2, "N".clone(), "beta".clone())
+    assert s2.doc.blends.len() == 0u64
+    // NODE REMOVAL: a leaf removal drops the node's blends with it.
+    let s3 = se_new()
+    assert se_add(mut s3, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s3, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s3, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_blend(mut s3, "N".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32, SE_EASE_LINEAR)
+    assert se_remove(mut s3, 0u64)
+    assert s3.doc.blends.len() == 0u64
+    assert se_valid(s3.doc)
+    // SUBTREE REMOVAL: same rule over the whole gone-name set.
+    let s4 = se_new()
+    assert se_add(mut s4, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s4, "Kid".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s4, "Kid".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s4, "Kid".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_blend(mut s4, "Kid".clone(), "alpha".clone(), "beta".clone(), 0.25f32, 0.5f32, SE_EASE_LINEAR)
+    assert se_remove_subtree(mut s4, 1u64)
+    assert s4.doc.blends.len() == 0u64
+    assert se_valid(s4.doc)
+}
+
+test "scene-editor: blend play application - INSTANCE crossfade witnesses, identity edges, pass-through, neutrality, determinism" {
+    // Fixture: Box owning walk (px 0 -> 2 over [0, 1], py 0 -> 1) and run
+    // (px 0 -> 4 over [0, 1]); blend window [0.25, 0.75] LINEAR. Hand-
+    // computed sample times (measured f32 exactness): tick 15 = 0.25 EXACT,
+    // tick 30 = 0.5 EXACT, tick 45 = 0.75000006 (just PAST the window end -
+    // still w = 1 via the clamp; milli-truncated witness), tick 60 = 1.0
+    // EXACT. Expected px: 0 / 0.5 (w=0 pure A) / 1.5 (midpoint lerp) /
+    // ~3.0 (w=1 pure B) / 4.0 (B hold-last past its duration). py passes
+    // through from walk ALONE (the single-clip policy): 0 / 0.25 / 0.5 /
+    // ~0.75 / 1.0.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "walk".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "walk".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "walk".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "walk".clone(), "py".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "walk".clone(), "py".clone(), 1.0f32, 1.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "run".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "run".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "run".clone(), "px".clone(), 1.0f32, 4.0f32)
+    assert se_anim_blend(mut s, "Box".clone(), "walk".clone(), "run".clone(), 0.25f32, 0.5f32, SE_EASE_LINEAR)
+    let meshes = Vec.new<Mesh>()
+    let before = se_save_text(s)
+    let begun = se_play_begin(s.doc.clone(), meshes)
+    if begun.is_none() { assert false }
+    let pf0 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf = pf0
+    if begun is .Some(v) { pf = v }
+    // Frame 0 samples t=0 (before the window): pure A at its first key.
+    let _r0 = se_play_tick(mut pf)
+    let o0 = nt_world_transform(pf.eng.nt, 0u64) ?? transform_identity()
+    assert o0.origin.x == 0.0f32
+    assert o0.origin.y == 0.0f32
+    // 15 more ticks: LAST sample at ticks=15 -> t=0.25 EXACT -> w = 0
+    // (t <= start): pure walk(0.25) = 0.5 BIT-EXACTLY (identity fast path).
+    let i = 0u64
+    while i < 15u64 {
+        let _r = se_play_tick(mut pf)
+        i = i + 1u64
+    }
+    let o1 = nt_world_transform(pf.eng.nt, 0u64) ?? transform_identity()
+    assert o1.origin.x == 0.5f32
+    assert o1.origin.y == 0.25f32
+    // 15 more: ticks=30 -> t=0.5 EXACT -> w = 0.5: 1.0 + (2.0 - 1.0) * 0.5
+    // = 1.5 BIT-EXACTLY; py passes through at 0.5.
+    let j = 0u64
+    while j < 15u64 {
+        let _r = se_play_tick(mut pf)
+        j = j + 1u64
+    }
+    let o2 = nt_world_transform(pf.eng.nt, 0u64) ?? transform_identity()
+    assert o2.origin.x == 1.5f32
+    assert o2.origin.y == 0.5f32
+    // 15 more: ticks=45 -> t=0.75000006 (PAST the window): w = 1 -> pure
+    // run(0.75000006) = 3.0000002 (milli witness 3000); py = 0.75000006
+    // (milli 750).
+    let k = 0u64
+    while k < 15u64 {
+        let _r = se_play_tick(mut pf)
+        k = k + 1u64
+    }
+    let o3 = nt_world_transform(pf.eng.nt, 0u64) ?? transform_identity()
+    assert (o3.origin.x * 1000.0f32).to_i64() == 3000i64
+    assert (o3.origin.y * 1000.0f32).to_i64() == 750i64
+    // 15 more: ticks=60 -> t=1.0 EXACT -> w = 1 -> run holds its last key:
+    // 4.0 BIT-EXACTLY (walk would give 2.0 - post-window purity witnessed);
+    // py = 1.0.
+    let m = 0u64
+    while m < 15u64 {
+        let _r = se_play_tick(mut pf)
+        m = m + 1u64
+    }
+    let o4 = nt_world_transform(pf.eng.nt, 0u64) ?? transform_identity()
+    assert o4.origin.x == 4.0f32
+    assert o4.origin.y == 1.0f32
+    // NO-BLEND CONTROL: the same clips WITHOUT the descriptor resolve
+    // last-write-wins in document order (run drives px): at t=0.5 px = 2.0,
+    // DIFFERENT from the blended 1.5 - the blend genuinely composes.
+    let s2 = se_new()
+    assert se_add(mut s2, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Box".clone(), "walk".clone(), 1.0f32, false)
+    assert se_anim_key(mut s2, "Box".clone(), "walk".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s2, "Box".clone(), "walk".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_add(mut s2, "Box".clone(), "run".clone(), 1.0f32, false)
+    assert se_anim_key(mut s2, "Box".clone(), "run".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s2, "Box".clone(), "run".clone(), "px".clone(), 1.0f32, 4.0f32)
+    let begun2 = se_play_begin(s2.doc.clone(), meshes)
+    if begun2.is_none() { assert false }
+    let pf20 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf2 = pf20
+    if begun2 is .Some(v) { pf2 = v }
+    let n = 0u64
+    while n < 31u64 {
+        let _r = se_play_tick(mut pf2)
+        n = n + 1u64
+    }
+    let oc = nt_world_transform(pf2.eng.nt, 0u64) ?? transform_identity()
+    assert oc.origin.x == 2.0f32
+    assert oc.origin.x != o2.origin.x
+    // DETERMINISM: a second instance from the SAME blended doc lands
+    // bit-identically after the same tick count.
+    let begun3 = se_play_begin(s.doc.clone(), meshes)
+    if begun3.is_none() { assert false }
+    let pf30 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf3 = pf30
+    if begun3 is .Some(v) { pf3 = v }
+    let p = 0u64
+    while p < 31u64 {
+        let _r = se_play_tick(mut pf3)
+        p = p + 1u64
+    }
+    let o5 = nt_world_transform(pf3.eng.nt, 0u64) ?? transform_identity()
+    assert o5.origin.x == o2.origin.x
+    assert o5.origin.y == o2.origin.y
+    assert o5.origin.z == o2.origin.z
+    // NEUTRALITY: the session document survived the blended play cycle
+    // byte-identical (play wrote the INSTANCE only; the blend list rode by
+    // value into SePlay at begin).
+    assert se_save_text(s) == before
+}

@@ -859,9 +859,14 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     // position relative to the wake pass is immaterial; it sits here for
     // readability (build -> seed -> wake -> solve).
     rb_warm_seed(w, dt, mut contacts)
+    // Island construction (B12): union-find over this step's dynamic-dynamic
+    // contacts + body-body joints. Per-step construct (contacts rebuild each
+    // step); roots[i] = body i's island id (its component's min member index).
+    let roots = rb_build_islands(w, contacts)
     // Wake-on-contact BEFORE the solve: a woken body takes part in this
-    // step's impulses (stage 3). Validity gates live in rb_wake_pass.
-    rb_wake_pass(mut w, contacts, gravity, dt, awake_mask)
+    // step's impulses (stage 3). B12: wake is ISLAND-granular (a fired source
+    // wakes the whole island). Validity gates live in rb_wake_pass.
+    rb_wake_pass(mut w, contacts, gravity, dt, awake_mask, roots)
     // Sequential Gauss-Seidel velocity iterations (fixed ceiling, fixed
     // order) with a deterministic early exit: a full pass that applies no
     // impulse at all means every contact is satisfied/separating, so further
@@ -922,7 +927,9 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
         }
         pj = pj + 1u64
     }
-    // Sleep bookkeeping (stage 3): quiet contacted bodies fall asleep.
+    // Sleep bookkeeping (stage 3; B12: stays PER-BODY - see the function doc's
+    // measured deadlock evidence for why an island gate was rejected): quiet
+    // contacted bodies fall asleep individually.
     rb_sleep_bookkeeping(mut w)
     // Warm-start cache store (B5): persist this step's SOLVED impulses for
     // the next step (increment semantics + sleeper drop: records for contacts
@@ -2056,6 +2063,177 @@ fn rb_speed_l1(v: Vec3) -> f32 {
     return std.f32.abs(v.x) + std.f32.abs(v.y) + std.f32.abs(v.z)
 }
 
+// ============================================================================
+// ARC B DEEPENING - STAGE B12: ISLAND SLEEP / ISLAND-AWARE WAKE.
+//
+// THE GAP (campaign gap-list item #3 post-feature-manifolds): sleep was
+// PER-BODY with contact-local wake propagation - one real-motion hop per step.
+// Three documented consequences this stage closes:
+//   (a) a struck stack woke GRADUALLY (one contact hop per step);
+//   (b) removing a body left its sleeping contact-neighbors FLOATING ASLEEP
+//       forever (R125's sticky-sleep consequence - "island-aware wake is the
+//       follow-up that closes this class");
+//   (c) joints could not drag sleepers (frozen-anchor semantics absorbed the
+//       force; "joint-dragged sleepers that should follow").
+//
+// ISLAND CONSTRUCTION (per step / per substep; contacts rebuild each step
+// anyway, so islands are per-step constructs - NO persistent island ids):
+// union-find over body indices. Two bodies share an island iff linked by ANY
+// registered DYNAMIC-DYNAMIC contact (kinds 0/3/6/9/10) OR ANY body-body joint
+// (j.b != RIGID_JOINT_WORLD). Statics and the ground are NOT bodies: a
+// ground/static contact links a body to the world, never two bodies to each
+// other, so it does NOT merge islands (two boxes side by side on the ground
+// stay separate islands - each is independently supported). Union-by-SMALLEST-
+// INDEX makes the island root the component's minimum member index, so the
+// island ID is deterministic AND the natural iteration order (process an
+// island at its lowest-index member, ascending) - pinned. Path compression in
+// find() only re-points parents; the ROOT of every component is invariant
+// under it, so determinism is untouched.
+//
+// ISLAND WAKE (the granularity change): any external motion source - a contact
+// partner OR a joint partner that is awake-at-step-start with persistent speed
+// above the wake thresholds (rb_wake_source_active, unchanged predicate, now
+// shared by contacts AND joints) - wakes the ENTIRE island of the sleeping
+// side, not one body. This closes (a): a struck stack's whole island wakes in
+// ONE step. The awake-at-step-start validity gate still prevents same-pass
+// cascade (a body woken earlier this pass was asleep at step start, so it is
+// NOT a wake source - the artifact-2 fix extends verbatim to islands).
+//
+// JOINT-TENSION WAKE (closes (c)): a joint transmits wake EXACTLY like a
+// contact - a sleeping side whose partner is an active source wakes that
+// side's island. Threshold parity with contact wake (RIGID_WAKE_LIN/ANG): a
+// merely-quiet jointed partner leaves its sleeper frozen (the frozen-anchor
+// behavior survives for satisfied/slow joints); a genuinely-moving partner
+// drags the sleeper's island along. This SUPERSEDES the B7 "joints never
+// wake anyone" contract for the moving-partner case (the campaign gap list
+// names "joint-dragged sleepers that should follow" + "island-aware joint
+// wake thresholds" as wanted); the frozen-anchor pin is updated with
+// justification per the R119/R126 precedent. No oscillation: once both sides
+// settle below threshold the joint goes quiet and the island re-sleeps.
+//
+// KINEMATIC / ISLAND RULE (documented decision): a kinematic body NEVER
+// sleeps (its drive lane must stay live - the B10 contract). Its island's
+// DYNAMIC members may still sleep around it (kinematic members are EXCLUDED
+// from the all-members sleep criterion), but ANY kinematic motion above the
+// wake threshold wakes the island (rb_wake_source_active reads a kinematic
+// partner's stored lin_vel directly - the R126 kick-skip fix). A parked
+// platform (v=0) is NOT a source, so riders settle and sleep on it - the
+// pinned carried-body semantics preserved. Forbidding island sleep entirely
+// whenever a kinematic member is present was REJECTED on evidence: it would
+// break the pinned "rider settles and sleeps on a parked platform" behavior
+// for no benefit (the mover's integration is independent of sleep state).
+//
+// REMOVAL WAKE (closes (b)): rigid_remove_body recomputes the removed body's
+// former island at removal time (read-only adjacency scan over the SAME
+// dynamic-pair kernels contact building uses, plus body-body joints) and
+// wakes every sleeping member of that component. The floaters were only
+// asleep because the removed body supported them; with island logic the
+// support loss propagates to the whole former island (a 3-stack's bottom
+// removal wakes ALL THREE - contact-neighbor-only wake would leave the top
+// box sticky-asleep one level up). The removed body itself carries no joints
+// (the B9 fail-closed gate), but its island-mates' joints extend the
+// component, matching the per-step island definition. Current positions equal
+// the last step's post-projection positions, so the scan reproduces the last
+// step's adjacency for the (typical) all-sleeping island exactly.
+//
+// SLEEP DECISION - THE FALL-ASLEEP STAYS PER-BODY (islands govern WAKE): an
+// island-gated fall-asleep was BUILT AND MEASURED, then REJECTED - it
+// DEADLOCKED stack settling (five-box + warm-start towers never reached "all
+// asleep" in 300 ticks). Staggered per-body freeze is required for stack
+// convergence (each sleeper zeroes its velocity and stops feeding the chain
+// jitter); a wait-for-all gate keeps members integrating, sustaining the
+// residual that blocks qualification. See rb_sleep_bookkeeping's doc for the
+// full evidence. Islands therefore sleep-and-wake AS UNITS through their WAKE
+// granularity (one source fires the whole island) while the sleep criterion
+// itself stays the proven per-body one.
+// ============================================================================
+
+/// Union-find root with iterative path compression (deterministic: the root
+/// of a component is invariant under compression - only parent pointers move).
+fn rb_island_find(mut parent: Vec<u64>, x: u64) -> u64 {
+    let root = x
+    while parent[root] != root {
+        root = parent[root]
+    }
+    // Path compression: re-point every node on x's path directly at the root.
+    let cur = x
+    while parent[cur] != root {
+        let next = parent[cur]
+        parent[cur] = root
+        cur = next
+    }
+    return root
+}
+
+/// Union-by-smallest-index: the surviving root is the smaller of the two
+/// component roots, so the island ID is always the component's minimum member
+/// index (deterministic island identity + iteration order).
+fn rb_island_union(mut parent: Vec<u64>, x: u64, y: u64) {
+    let rx = rb_island_find(mut parent, x)
+    let ry = rb_island_find(mut parent, y)
+    if rx == ry { return }
+    if rx < ry {
+        parent[ry] = rx
+    } else {
+        parent[rx] = ry
+    }
+}
+
+/// Build this step's island roots (one entry per body: roots[i] = the island
+/// id of body i = its component's minimum member index). Union edges: every
+/// dynamic-dynamic contact (kinds 0/3/6/9/10) and every body-body joint.
+/// Deterministic: edges are consumed in contact-build order then joint
+/// insertion order, and union-by-min makes the result order-independent.
+fn rb_build_islands(w: RigidWorld, contacts: Vec<RbContact>) -> Vec<u64> {
+    let n = w.bodies.len()
+    let parent = Vec.filled<u64>(n, 0u64)
+    let i = 0u64
+    while i < n {
+        parent[i] = i
+        i = i + 1u64
+    }
+    let ci = 0u64
+    while ci < contacts.len() {
+        let c = contacts[ci]
+        if (c.kind == 0u64) || (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) {
+            rb_island_union(mut parent, c.a, c.b)
+        }
+        ci = ci + 1u64
+    }
+    let ji = 0u64
+    while ji < w.joints.len() {
+        let j = w.joints[ji]
+        if j.b != RIGID_JOINT_WORLD {
+            rb_island_union(mut parent, j.a, j.b)
+        }
+        ji = ji + 1u64
+    }
+    let roots = Vec.filled<u64>(n, 0u64)
+    let ri = 0u64
+    while ri < n {
+        roots[ri] = rb_island_find(mut parent, ri)
+        ri = ri + 1u64
+    }
+    return roots
+}
+
+/// Wake the ENTIRE island seeded by `seed`: every sleeping body sharing
+/// seed's island root wakes (sleeping=false, sleep_ticks reset). Awake members
+/// are untouched. Deterministic ascending-index sweep.
+fn rb_island_wake(mut w: RigidWorld, roots: Vec<u64>, seed: u64) {
+    let r = roots[seed]
+    let i = 0u64
+    while i < w.bodies.len() {
+        if (roots[i] == r) && w.bodies[i].sleeping {
+            let b = w.bodies[i]
+            b.sleeping = false
+            b.sleep_ticks = 0u64
+            w.bodies[i] = b
+        }
+        i = i + 1u64
+    }
+}
+
 /// Wake pass: every sphere-sphere contact where an ACTIVE partner rouses a
 /// sleeping body (before the velocity solve, so the woken body takes part in
 /// this step's impulses). Statics and the ground never sleep and never wake
@@ -2076,30 +2254,47 @@ fn rb_speed_l1(v: Vec3) -> f32 {
 ///      (cascade artifact). Only partners that were AWAKE AT STEP START (the
 ///      awake_mask bitmask, bit i = bodies[i] awake before integration, so
 ///      exactly the bodies that integrated) count as wake sources.
-/// Propagation through a settled stack is therefore gradual and motion-driven
-/// (one real-motion hop per step) - the honest v1 limit of a non-island
-/// solver, pinned by the stacking test.
-fn rb_wake_pass(mut w: RigidWorld, contacts: Vec<RbContact>, gravity: Vec3, dt: f32, awake_mask: u64) {
+/// B12 ISLAND GRANULARITY: a fired source wakes the sleeping side's ENTIRE
+/// island (rb_island_wake), not one body - a struck stack's whole island wakes
+/// in ONE step (the pre-B12 one-real-motion-hop-per-step gradual wake is
+/// closed; the stacking witness below pins the new single-step behavior).
+/// JOINT-TENSION WAKE: body-body joints transmit wake through the SAME
+/// predicate (a sleeping side whose partner is an active source wakes that
+/// side's island) - the B7 "joints never wake anyone" contract is superseded
+/// for the moving-partner case (see the B12 stage block). World-anchored
+/// joints have no dynamic partner to read, so they wake nobody.
+fn rb_wake_pass(mut w: RigidWorld, contacts: Vec<RbContact>, gravity: Vec3, dt: f32, awake_mask: u64, roots: Vec<u64>) {
     let i = 0u64
     while i < contacts.len() {
         let c = contacts[i]
         // Dynamic-dynamic kinds only (sphere-sphere, box-box, mixed): statics
         // and the ground never sleep and never wake anyone.
         if (c.kind == 0u64) || (c.kind == 3u64) || (c.kind == 6u64) || (c.kind == 9u64) || (c.kind == 10u64) {
-            let ba = w.bodies[c.a]
-            let bb = w.bodies[c.b]
-            if ba.sleeping && rb_wake_source_active(w.bodies[c.b], gravity, dt, awake_mask, c.b) {
-                ba.sleeping = false
-                ba.sleep_ticks = 0u64
-                w.bodies[c.a] = ba
+            if w.bodies[c.a].sleeping && rb_wake_source_active(w.bodies[c.b], gravity, dt, awake_mask, c.b) {
+                rb_island_wake(mut w, roots, c.a)
             }
-            if bb.sleeping && rb_wake_source_active(w.bodies[c.a], gravity, dt, awake_mask, c.a) {
-                bb.sleeping = false
-                bb.sleep_ticks = 0u64
-                w.bodies[c.b] = bb
+            if w.bodies[c.b].sleeping && rb_wake_source_active(w.bodies[c.a], gravity, dt, awake_mask, c.a) {
+                rb_island_wake(mut w, roots, c.b)
             }
         }
         i = i + 1u64
+    }
+    // Joint-tension island wake (B12): a joint's moving partner rouses the
+    // sleeping side's island exactly like a contact does. Deterministic
+    // insertion order; the awake-at-step-start gate still blocks same-pass
+    // cascade (a side woken earlier this pass was asleep at step start).
+    let ji = 0u64
+    while ji < w.joints.len() {
+        let j = w.joints[ji]
+        if j.b != RIGID_JOINT_WORLD {
+            if w.bodies[j.a].sleeping && rb_wake_source_active(w.bodies[j.b], gravity, dt, awake_mask, j.b) {
+                rb_island_wake(mut w, roots, j.a)
+            }
+            if w.bodies[j.b].sleeping && rb_wake_source_active(w.bodies[j.a], gravity, dt, awake_mask, j.a) {
+                rb_island_wake(mut w, roots, j.b)
+            }
+        }
+        ji = ji + 1u64
     }
 }
 
@@ -2123,6 +2318,22 @@ fn rb_wake_source_active(p: RbBody, gravity: Vec3, dt: f32, awake_mask: u64, idx
 /// put the body to sleep with zeroed velocities. Any motion or contact-less
 /// step resets the counter. Sleeping bodies are skipped (they stay asleep
 /// until a wake source fires).
+///
+/// B12 DECISION - SLEEP STAYS PER-BODY (islands govern WAKE, not the sleep
+/// decision), on MEASURED evidence: an island-gated fall-asleep (a body may
+/// only sleep once every contact-capable island-mate also qualifies) was built
+/// and DEADLOCKED stack settling - the five-box tower and the warm-start tower
+/// never reached "all asleep" within 300 ticks (settled_at stayed 0). The cause
+/// is a feedback loop: staggered per-body freeze is REQUIRED for stack
+/// convergence (each body falling asleep zeroes its velocity and stops feeding
+/// the chain-compliance jitter; the stack then quiets). A "wait-for-all" gate
+/// keeps every member integrating until all are simultaneously quiet, but their
+/// sustained motion perpetuates the residual that blocks qualification - the
+/// gate never fires. Per-body criteria (individual timers, contact gate) are
+/// therefore kept verbatim; the island structure's job is WAKE granularity (a
+/// fired source wakes the whole island), which closes every gap-list item
+/// (gradual stack wake, sticky-sleep removal, joint drag) without this
+/// regression. Kinematic bodies remain excluded (B10 drive-lane contract).
 fn rb_sleep_bookkeeping(mut w: RigidWorld) {
     let i = 0u64
     while i < w.bodies.len() {
@@ -4586,12 +4797,109 @@ priv fn rb_purge_cache(mut w: RigidWorld, has_body: bool, ri: u64, has_static: b
     w.cache = out
 }
 
-/// Remove a dynamic body by stable id (B9). SEMANTICS (all pinned in the
-/// stage header): compaction (later indices shift down); FAIL-CLOSED refusal
-/// when any joint references the body (zero state change on refusal);
-/// warm-cache purge/remap (no stale keys); NO wake propagation (sleepers stay
-/// sticky). Returns false on an absent id (and on the joint-refusal path);
-/// true on a successful removal. Deterministic pure function of the inputs.
+/// Read-only shape-overlap predicate for TWO dynamic bodies, mirroring the
+/// pairwise dispatch of rb_build_contacts EXACTLY (same kernels, same strict
+/// gates) so a removal-time adjacency scan reproduces the contact graph's
+/// edges: sphere-sphere (d2 < rsum^2), box-box (manifold n_pts > 0),
+/// capsule-capsule / capsule-sphere / sphere-box (the pen kernels' !separated
+/// lane; the capsule branch treats a non-capsule partner as the sphere lane -
+/// the existing kind-9 dispatch's behavior, mirrored for adjacency parity).
+/// Side-effect free (had_contact untouched): safe to call between steps.
+fn rb_pair_touches(bj: RbBody, bk: RbBody) -> bool {
+    if (bj.shape == RB_SHAPE_SPHERE) && (bk.shape == RB_SHAPE_SPHERE) {
+        let d = v3_sub(bj.pos, bk.pos)
+        let rsum = bj.radius + bk.radius
+        let d2 = v3_dot(d, d)
+        return d2 < rsum * rsum
+    }
+    if (bj.shape == RB_SHAPE_BOX) && (bk.shape == RB_SHAPE_BOX) {
+        let m = rb_manifold_box_pair(bj.pos, bj.half_extents, bj.orient, bk.pos, bk.half_extents, bk.orient)
+        return m.0 > 0u64
+    }
+    if (bj.shape == RB_SHAPE_CAPSULE) && (bk.shape == RB_SHAPE_CAPSULE) {
+        let ea = rb_capsule_ends(bj)
+        let eb = rb_capsule_ends(bk)
+        let q = rb_capsule_capsule_pen(ea.0, ea.1, bj.radius, eb.0, eb.1, bk.radius)
+        return !q.0
+    }
+    if (bj.shape == RB_SHAPE_CAPSULE) || (bk.shape == RB_SHAPE_CAPSULE) {
+        // Kind-9 dispatch parity: one side is the capsule, the partner rides
+        // the sphere lane (a box partner's radius=0 is the existing degenerate
+        // path - mirrored exactly so adjacency matches contact building).
+        let cpb = if bj.shape == RB_SHAPE_CAPSULE { bj } else { bk }
+        let spb = if bj.shape == RB_SHAPE_CAPSULE { bk } else { bj }
+        let cends = rb_capsule_ends(cpb)
+        let q = rb_capsule_sphere_pen(cends.0, cends.1, cpb.radius, spb.pos, spb.radius)
+        return !q.0
+    }
+    // Kind-6 dispatch parity: the remaining sphere-box pairing (either order).
+    let sb = if bj.shape == RB_SHAPE_SPHERE { bj } else { bk }
+    let bb = if bj.shape == RB_SHAPE_SPHERE { bk } else { bj }
+    let q = rb_sphere_box_pen(sb.pos, sb.radius, bb.pos, bb.half_extents, bb.orient)
+    return !q.0
+}
+
+/// B12 REMOVAL WAKE (closes R125's sticky-sleep class): recompute the removed
+/// body's former island at removal time and wake every sleeping member of that
+/// component. The floaters were only asleep because the removed body supported
+/// them; support loss now propagates to the WHOLE former island (a 3-stack's
+/// bottom removal wakes all three - contact-neighbor-only wake would leave the
+/// top box sticky-asleep one level up). Edges: the same dynamic-pair overlap
+/// predicate contact building uses (rb_pair_touches, read-only) plus body-body
+/// joints (the removed body itself carries no joints - the B9 fail-closed gate
+/// - but its island-mates' joints extend the component, matching the per-step
+/// island definition). Current positions equal the last step's post-projection
+/// positions, so for the typical all-sleeping island the scan reproduces the
+/// last step's adjacency exactly. Deterministic ascending pair/index order.
+fn rb_removal_island_wake(mut w: RigidWorld, ri: u64) {
+    let n = w.bodies.len()
+    if n == 0u64 { return }
+    let parent = Vec.filled<u64>(n, 0u64)
+    let i = 0u64
+    while i < n {
+        parent[i] = i
+        i = i + 1u64
+    }
+    let a = 0u64
+    while a < n {
+        let b = a + 1u64
+        while b < n {
+            if rb_pair_touches(w.bodies[a], w.bodies[b]) {
+                rb_island_union(mut parent, a, b)
+            }
+            b = b + 1u64
+        }
+        a = a + 1u64
+    }
+    let ji = 0u64
+    while ji < w.joints.len() {
+        let j = w.joints[ji]
+        if j.b != RIGID_JOINT_WORLD {
+            rb_island_union(mut parent, j.a, j.b)
+        }
+        ji = ji + 1u64
+    }
+    let root_r = rb_island_find(mut parent, ri)
+    let k = 0u64
+    while k < n {
+        if (k != ri) && (rb_island_find(mut parent, k) == root_r) && w.bodies[k].sleeping {
+            let b = w.bodies[k]
+            b.sleeping = false
+            b.sleep_ticks = 0u64
+            w.bodies[k] = b
+        }
+        k = k + 1u64
+    }
+}
+
+/// Remove a dynamic body by stable id (B9; B12 wake). SEMANTICS (all pinned in
+/// the stage header): compaction (later indices shift down); FAIL-CLOSED
+/// refusal when any joint references the body (zero state change on refusal);
+/// warm-cache purge/remap (no stale keys); B12 ISLAND-AWARE WAKE (the removed
+/// body's former island's sleepers wake - the R125 sticky-sleep consequence is
+/// CLOSED; see rb_removal_island_wake). Returns false on an absent id (and on
+/// the joint-refusal path); true on a successful removal. Deterministic pure
+/// function of the inputs.
 pub fn rigid_remove_body(mut w: RigidWorld, id: u64) -> bool {
     let ix = rigid_index_of(w, id)
     if ix is .None { return false }
@@ -4604,6 +4912,9 @@ pub fn rigid_remove_body(mut w: RigidWorld, id: u64) -> bool {
             if (j.a == ri) || (j.b == ri) { return false }
             ji = ji + 1u64
         }
+        // B12 island-aware wake BEFORE compaction (current indices): the
+        // removed body's former island's sleepers wake (support loss).
+        rb_removal_island_wake(mut w, ri)
         // Compaction: rebuild without the removed slot (insertion order kept).
         let nb = Vec.new<RbBody>()
         let i = 0u64

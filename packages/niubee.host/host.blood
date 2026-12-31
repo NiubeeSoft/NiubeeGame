@@ -628,6 +628,67 @@ extern service NiubeeDepth3d {
     /// wrapper. Returns 0 on success, 1 on refusal. Single-threaded-main
     /// assumption matches the lane.
     fn nh3d_compute_view_render_3d(clear_first: i32) -> i32 = "nh3d_compute_view_render_3d"
+    /// Arc C stateful particles: seed the particle system - writes n particles'
+    /// planar [x,y] positions (2n f32) and velocities (2n f32) into the module-
+    /// owned state buffers (created LAZILY at the cap size on the first call -
+    /// counter-gated + latched) and records n for the step/readback/bridge/view
+    /// entries. `pos`/`vel`: each must hold at least 2n floats (n in [1,
+    /// NH3D_PARTICLE_MAX = 32768]). FAIL-CLOSED (documented rc form: 0 =
+    /// success, 1 = refusal/failure): unready host, NULL pos/vel, n == 0, n >
+    /// cap, or a latched/failed creation. REQUIRES an initialized host (device +
+    /// queue) ONLY - independent of the render-lane resources (no cap bit);
+    /// prefer the hd_compute_particles_seed wrapper.
+    fn nh3d_compute_particles_seed_3d(@ptr pos: [f32], @ptr vel: [f32], n: u64) -> i32 = "nh3d_compute_particles_seed_3d"
+    /// Arc C stateful particles: advance the particle system ONE frame (ONE
+    /// dispatch - N calls per frame = N dispatches, the R127 entry-level
+    /// convention). The kernel integrates the persisted state in place (semi-
+    /// implicit Euler: v += a*dt then p += v*dt, reflect-at-bounds guard on
+    /// [0,bounds)). `dt`: finite, > 0; `gx`/`gy`: finite accelerations (any
+    /// sign; the finiteness of gx/gy is validated C-side); `bounds`: finite, >
+    /// 0. FAIL-CLOSED (rc form: 0 = success, 1 = refusal/failure): unready
+    /// host, the particle lane NOT LIVE (called BEFORE any successful
+    /// nh3d_compute_particles_seed_3d - the U2-precedent form), non-finite
+    /// parameters, dt <= 0, bounds <= 0, or a latched/failed creation. Fire-and-
+    /// forget (no readback). REQUIRES an initialized host (device + queue) ONLY;
+    /// prefer the hd_compute_particles_step wrapper.
+    fn nh3d_compute_particles_step_3d(dt: f32, gx: f32, gy: f32, bounds: f32) -> i32 = "nh3d_compute_particles_step_3d"
+    /// Arc C stateful particles: read back the current state as [pos(2n) |
+    /// vel(2n)] (n = the seeded count; 4n f32 total) through the dedicated
+    /// staging buffer (the R99 ordering). COUNT FORM: returns the f32 count
+    /// written (>0) or 0 (refusal/failure - unready host, NULL out, max_f32 ==
+    /// 0, max_f32 < 4n, the pre-seed U2 form, or a latched/failed creation).
+    /// `out` must hold at least max_f32 floats. Blocks until the copy completes
+    /// (C-side device poll). REQUIRES an initialized host (device + queue) ONLY;
+    /// prefer the hd_compute_particles_readback wrapper. Do NOT route the
+    /// result through hd_rc_ok (this entry's 0 means failure, not success).
+    fn nh3d_compute_particles_readback_3d(@ptr mut out: [f32], max_f32: u64) -> i32 = "nh3d_compute_particles_readback_3d"
+    /// Arc C stateful particles: bridge n particles' POSITIONS (the pos buffer's
+    /// first 2n f32 - vel is never bridged) into the SHARED R127 modulation
+    /// texture via the same two-box CopyBufferToTexture geometry (K = 2n samples;
+    /// texels >= K are NEVER written). ONE submit (fire-and-forget; queue
+    /// ordering makes the texture visible to every LATER submit). `n`: the
+    /// particle count to bridge (n in [1, NH3D_PARTICLE_MAX = 32768] AND n <=
+    /// the seeded count). FAIL-CLOSED (rc form: 0 = success, 1 =
+    /// refusal/failure): unready host, the particle lane NOT LIVE (U2 form), n
+    /// out of domain, or a latched/failed creation (the particle lane OR the
+    /// shared texture). REQUIRES an initialized host (device + queue) ONLY;
+    /// prefer the hd_compute_particles_to_texture wrapper.
+    fn nh3d_compute_particles_to_texture_3d(n: u64) -> i32 = "nh3d_compute_particles_to_texture_3d"
+    /// Arc C stateful particles: render n particles as distance-field dots into
+    /// the scene target through the dedicated particle-view pipeline (the
+    /// witnessed consumer of the particle lane: the EXACT box-test pixel oracle
+    /// - render3d_common.h's particle section). `n`: the dot count (n in [1,
+    /// NH3D_PARTICLE_MAX = 32768] AND n <= the seeded count); `clear_first`: the
+    /// R127 view-render convention (1 clears the scene attachment to the
+    /// standing clear value AND the light target to black opaque; 0 loads them).
+    /// FAIL-CLOSED (rc form: 0 = success, 1 = refusal/failure): unready host, n
+    /// out of domain, clear_first outside {0,1}, the interop lane NOT LIVE, the
+    /// particle view NOT LIVE (called BEFORE any successful
+    /// nh3d_compute_particles_to_texture_3d - the U2-precedent form), or a
+    /// latched/failed view-lane creation. REQUIRES the standard draw-
+    /// prerequisite class (cap bit0); prefer the hd_compute_particles_view_render
+    /// wrapper. Returns 0 on success, 1 on refusal.
+    fn nh3d_compute_particles_view_render_3d(n: u64, clear_first: i32) -> i32 = "nh3d_compute_particles_view_render_3d"
 }
 
 extern service NiubeePad {

@@ -106,6 +106,15 @@ const CUR_B: u8 = 250u8
 const EASE_R: u8 = 90u8
 const EASE_G: u8 = 210u8
 const EASE_B: u8 = 130u8
+/// Blend-window shade color (Arc D deepening part 8): the violet region
+/// painted across the row band under each blend descriptor's transition
+/// window. Distinct from every chrome color (panel, dim axis, accent blue,
+/// WARN orange markers, cursor white, ease green pips, row highlight) so the
+/// pixel probes count it as its own fill region; nodes WITHOUT blends paint
+/// NO shade, keeping every pre-blend frame byte-identical.
+const BLEND_R: u8 = 120u8
+const BLEND_G: u8 = 70u8
+const BLEND_B: u8 = 200u8
 
 /// Uppercase ASCII for the case-insensitive bitmap font (font.blood's
 /// charset has no folding; lowercase would paint as blanks). Fail-closed:
@@ -526,6 +535,16 @@ fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: n
 /// through the eased kernels). Rotation-lane keys carry NO markers yet (the
 /// scalar-lane-only marker walk predates this arc) - extending markers to the
 /// rot lane is a documented follow-up alongside handle editing.
+///
+/// BLEND-WINDOW SHADING (Arc D deepening part 8): each blend descriptor owned
+/// by the selected node paints a violet region (BLEND_* palette) across the
+/// row band under its transition window, mapped on the active clip's axis
+/// (pass 1b - before the cursor and markers so those stay countable on top);
+/// the footer grows a " SHADED:BLENDS" legend ONLY when blends exist. The CUR
+/// readout shows the BLENDED value while the cursor sits inside a window on a
+/// shared channel (se_anim_sample_blend_at / se_anim_qsample_blend_at). Nodes
+/// without blends paint nothing extra: every pre-blend frame stays byte-
+/// identical (the additive-witness contract).
 fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, anim_clip: str, anim_chan: str, anim_cursor: f32) {
     niubee.runtime.fb_fill_rect(mut fb, TL_X, TL_Y, TL_W, TL_H, PANEL_R, PANEL_G, PANEL_B)
     se_text(mut fb, "ANIM TIMELINE", (TL_X + 6u64).to_f32(), (TL_Y + 4u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
@@ -549,6 +568,10 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         i = i + 1u64
     }
     let a = d.anims[ci]
+    // Blend descriptors owned by this node (Arc D deepening part 8): the
+    // window-shading source and the readout-override candidate list. Empty
+    // for every pre-blend document (the byte-identical-frame contract).
+    let blends = niubee.runtime.se_blends_of(d, nname.clone())
     // Clip list row (cap 5 names or ~40 chars, overflow counted).
     let list = "CLIPS:"
     let shown = 0u64
@@ -589,6 +612,36 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     } else if v_opt is .Some(v) {
         vtxt.push(niubee.runtime.se_fmt_num(v))
     }
+    // Blend-aware readout (Arc D deepening part 8): while the cursor sits
+    // INSIDE a blend window on this node and the active channel is SHARED by
+    // both clips, the readout shows the BLENDED value - what play renders -
+    // instead of the single-clip sample (first matching descriptor in
+    // document order wins; deterministic). Outside windows and single-clip
+    // channels keep the existing readout: the blend never touches them, so
+    // the display mirrors the play policy exactly.
+    let bsi = 0u64
+    let shown_blend = false
+    while bsi < blends.len() && !shown_blend {
+        let bl = d.blends[blends[bsi]]
+        let inside = anim_cursor >= bl.start && anim_cursor <= bl.start + bl.duration
+        if inside && niubee.runtime.se_blend_covers_chan(d, bl, chan.clone()) {
+            if chan == "rot" {
+                let bq = niubee.runtime.se_anim_qsample_blend_at(d, bl, anim_cursor)
+                if bq is .Some(q) {
+                    let qq = q
+                    vtxt = "${se_fmt_q3(qq.w)} ${se_fmt_q3(qq.x)} ${se_fmt_q3(qq.y)} ${se_fmt_q3(qq.z)}"
+                    shown_blend = true
+                }
+            } else {
+                let bv = niubee.runtime.se_anim_sample_blend_at(d, bl, chan.clone(), anim_cursor)
+                if bv is .Some(v) {
+                    vtxt = niubee.runtime.se_fmt_num(v)
+                    shown_blend = true
+                }
+            }
+        }
+        bsi = bsi + 1u64
+    }
     se_text(mut fb, "CUR T:${niubee.runtime.se_fmt_num(anim_cursor)} CH:${chan} V:${vtxt}", (TL_X + 6u64).to_f32(), (TL_Y + 40u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
     // Row band geometry (shared by all three passes below).
     let nrows = a.tracks.len()
@@ -609,6 +662,34 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         niubee.runtime.fb_fill_rect(mut fb, TL_TX1, ry + 6u64, 1u64, 9u64, DIM_R, DIM_G, DIM_B)
         r = r + 1u64
     }
+    // Pass 1b - blend-window shading (Arc D deepening part 8): each blend on
+    // the selected node paints a violet region across the row band spanning
+    // its absolute-time window [start, start+duration] mapped onto the
+    // ACTIVE clip's axis - the SAME rounded/clamped mapping as the markers
+    // and cursor (consistency by construction; off-scale windows clamp like
+    // markers, degenerate durations draw nothing - fail-safe). Painted
+    // BEFORE the cursor and markers so those stay countable on top. Nodes
+    // WITHOUT blends paint NOTHING: every pre-blend frame stays byte-
+    // identical (the additive-witness contract).
+    let band_h = if rmax > 0u64 { rmax * TL_ROW_H - 2u64 } else { TL_ROW_H - 2u64 }
+    let shi = 0u64
+    while shi < blends.len() {
+        let bl = d.blends[blends[shi]]
+        let f0 = 0.0f32
+        if dur > 0.0f32 { f0 = bl.start / dur }
+        if f0 < 0.0f32 { f0 = 0.0f32 }
+        if f0 > 1.0f32 { f0 = 1.0f32 }
+        let f1 = 0.0f32
+        if dur > 0.0f32 { f1 = (bl.start + bl.duration) / dur }
+        if f1 < 0.0f32 { f1 = 0.0f32 }
+        if f1 > 1.0f32 { f1 = 1.0f32 }
+        let x0 = TL_TX0 + (f0 * span + 0.5f32).to_u64()
+        let x1 = TL_TX0 + (f1 * span + 0.5f32).to_u64()
+        if x1 > x0 {
+            niubee.runtime.fb_fill_rect(mut fb, x0, TL_ROW_Y, x1 - x0, band_h, BLEND_R, BLEND_G, BLEND_B)
+        }
+        shi = shi + 1u64
+    }
     // Pass 2 - the scrub cursor: 1px bright vertical line across the row band
     // (one row minimum so an empty clip still shows the playhead). Time -> x
     // uses the SAME rounded mapping as the markers (consistency by
@@ -618,7 +699,6 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     if cfrac < 0.0f32 { cfrac = 0.0f32 }
     if cfrac > 1.0f32 { cfrac = 1.0f32 }
     let cx = TL_TX0 + (cfrac * span + 0.5f32).to_u64()
-    let band_h = if rmax > 0u64 { rmax * TL_ROW_H - 2u64 } else { TL_ROW_H - 2u64 }
     niubee.runtime.fb_fill_rect(mut fb, cx, TL_ROW_Y, 1u64, band_h, CUR_R, CUR_G, CUR_B)
     // Pass 3 - key markers: 4x4 WARN squares centred on each row's axis at
     // the time-proportional x (rounded, clamped into [TL_TX0, TL_TX1]).
@@ -647,7 +727,11 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         r = r + 1u64
     }
     // Footer: the binding hint (all glyphs present in the bitmap charset).
-    se_text(mut fb, "K:INSERT C:CLIP T:TRACK -= SEEK HOME/END", (TL_X + 6u64).to_f32(), (TL_Y + TL_H - 12u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
+    // Blend nodes append the shade legend (Arc D deepening part 8) - ONLY
+    // when the node owns blends, so no-blend frames stay byte-identical.
+    let footer = "K:INSERT C:CLIP T:TRACK -= SEEK HOME/END"
+    if blends.len() > 0u64 { footer.push(" SHADED:BLENDS") }
+    se_text(mut fb, footer, (TL_X + 6u64).to_f32(), (TL_Y + TL_H - 12u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
 }
 
 /// edit_field (Arc D deepening part 3): non-empty ONLY while a NUMERIC inline

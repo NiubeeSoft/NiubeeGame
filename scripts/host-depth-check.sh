@@ -1071,6 +1071,93 @@
 #          latched (the R117 contract proving its worth on real code), and the
 #          smoke test reproduced it deterministically. Fixed to the house
 #          WGPU_SAMPLER_DESCRIPTOR_INIT form (the dsample-lane pattern).
+#          ROUND-X EXTENSION (Arc C deepening part 3 - stateful particle
+#          integrator + consumer): the compute arc's gap-list item 1 (the P2
+#          stretch) closed: the engine's first STATEFUL GPU-COMPUTE lane -
+#          position/velocity state PERSISTS in module-owned storage buffers
+#          across dispatches (semi-implicit Euler + reflect-at-bounds guard),
+#          advanced one frame per call and CONSUMED by the render lane through
+#          the proven R127 interop path (a dedicated particle-view pipeline
+#          draws box-test distance-field dots from the bridged positions).
+#          SECTION Y runs LAST (R101-R117 neutrality convention). The P0 probe
+#          (throwaway, preceded ALL shipping code; each error mode its own
+#          process) established on real Metal / vendored wgpu-native v29:
+#          READ-MODIFY-WRITE on a storage buffer validates CLEANLY and
+#          consecutive dispatches across submits SEE the prior dispatch's
+#          writes (queue ordering) - the feedback loop trips NO validation; TWO
+#          kernel shapes probed GREEN (shape A: one interleaved [x,y,vx,vy]
+#          state buffer RMW; shape B: separate planar pos/vel buffers, both
+#          RMW - SELECTED: 2x capacity at the 65536-f32 cap (32768 vs 16384
+#          particles, verified end-to-end at the full cap) + it mirrors the R126
+#          three-binding table + separates the render payload (pos) from the
+#          velocity state); the over-capacity dispatch class is SILENT GPU-side
+#          (a 1024-workgroup dispatch against a 16-particle buffer survived
+#          submit+poll with the counter UNCHANGED - the OOB accesses are UB,
+#          NOT a Path-A class - so the C-side count guard is LOAD-BEARING);
+#          the wrong-binding-layout class fires at CreateComputePipeline
+#          (+1, NON-NULL handle - the R117/R126 finding re-confirmed);
+#          dispatch(0,0,0) is a valid no-op (re-confirmed); f32->u32 conversion
+#          is TRUNCATION (u32(2.7)=2, u32(2.8)=2) so the byte->f32
+#          reconstruction uses the +0.5 form (exact for all 256 byte values,
+#          robust under the R127 round-trip band); and the FULL particle-view
+#          pipeline (full-screen triangle + per-particle reconstruction +
+#          dynamic uniform-count loop + BOX dot test - abs+compare only, no
+#          sqrt/FMA exposure) rendered 8/8 dots at the predicted pixels with
+#          the box-test oracle EXACT (omitted=0 extra=0) on static AND moved
+#          frames (motion witness px 6 -> 57), counter clean throughout.
+#          SECTION Y WITNESSES: Y0 hygiene (error-counter baseline; gi
+#          passthrough re-asserted). Y1 PRE-LANE refusals (U2 forms): step/
+#          bridge/readback/view BEFORE the seed refuse closed (rc 1 / 0-count,
+#          counter unchanged - they never integrate or sample undefined state) +
+#          NULL-host core forms + the parameter battery (dt=0/<0, bounds=0/<0,
+#          NaN dt/gx/gy/bounds, n=0, n>cap, clear_first out of domain). Y2
+#          first seed + step + readback (the lazy gated creations happen HERE):
+#          the CPU mirror (op-for-op: v += a*dt THEN p += v*dt, reflect guard;
+#          DYADIC-EXACT schedule - every product exactly representable, zero
+#          FMA exposure) matches EXACTLY element-wise ([pos|vel] layout) +
+#          probe witnesses (x=0.5/64, y=20.5/64, vy=0.375) + counter UNCHANGED
+#          across creation + dispatch (gate sanity). Y3 MULTI-FRAME
+#          STATEFULNESS + motion: step to frame 4 (the bounce frames - row 2 at
+#          frame 3, rows 0/1 at frame 4), the mirror matches at EVERY frame (the
+#          feedback loop) AND the frame-4 state differs from frame-0 on the
+#          y+vy lanes (motion=260 = 2*YN - a stateless kernel fails this). Y4
+#          CONTAINMENT: frames 5-8 keep every position within [0,bounds]
+#          (violations=0) + the mirror stays EXACT. Y5 determinism (re-seed +
+#          re-run -> diff=0). Y6 particle bridge + particle view + the EXACT
+#          box-test pixel oracle (two-box geometry: K=260 = ONE full row + 4
+#          remainder pixels - particles 128/129 land in the remainder box; lit
+#          census 393 = 192+192+9 measured-then-pinned; per-pixel white/black
+#          match, NO tolerance). Y6b PIXEL MOTION (frame 3 differs from frame-0:
+#          changed=780 pixels = 393+387 disjoint bands - teeth) + its own
+#          oracle. Y7 NEUTRALITY (the W5/X8 shape): mesh frame A, particle ops,
+#          mesh frame B - A == B BYTE-IDENTICAL (framediff=0) + non-vacuity. Y8
+#          terminal hygiene (the counter still at the Y0 baseline). First green
+#          run: ALL sections A-Y green, exactly 1 captured diagnostic (the U2
+#          invalid-shader compile - the particle lane adds ZERO diagnostics: its
+#          creation windows are clean by construction). All pre-existing
+#          baselines BYTE-IDENTICAL (leg-3 caps=15 red=784 blue=1332; leg-4
+#          near=221 far=241; leg-5 texels=52962 pcf-inter=14 fog-shift=345;
+#          leg-6 pbr-dmax=441 inf=3 casc-r0=r1=37455 diff=52962 ml-s0=52962
+#          s1=5760 stable=yes). PER-HOST WRAPPER FIELD AUDIT (R102 lesson,
+#          verified per file NOT a mechanical copy): mac/linux
+#          nh3d_compute_particles_*_3d fill h.width/h.height from NHCtx/LHCtx
+#          ow/oh (cast u32); win from client_w/client_h (native u32, NO cast) -
+#          each copied from ITS OWN file's Arc C compute wrapper. Win/linux
+#          status: pattern-verified against each file's own wrappers + context
+#          struct; NOT compiled here (the standing header note). No new device-
+#          callback install sites. package.blood ffi.symbols allowlist extended
+#          with the five nh3d_compute_particles_*_3d symbols (the R104 lesson).
+#          Demo consumer: experiments/compute-demo + scripts/compute-demo-check.
+#          sh (particle section: pre-lane refusals, frame-0 box-test oracle +
+#          probes, multi-frame mirror + motion=48, pixel-motion changed=432
+#          bytes, containment-through-bounce + final y=0.125, determinism, BOTH
+#          particle artifacts byte-identical across runs, invalid-input battery).
+#          PARTICLE TEETH RECORDS (mutate-fire-revert; each FIRED the witness,
+#          then reverted to green - see the arc report): (A) integrator
+#          corruption (drop the velocity term) -> Y2/Y3 oracle fires; (B)
+#          counter-gate load-bearing (bad entry point + dropped gate -> SIGABRT
+#          at submit; gate kept -> graceful fail-closed) - the R125/R126/R127
+#          precedent re-proven for the particle lane.
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -2003,12 +2090,33 @@ extern int nh3d_compute_view_render_3d(int clear_first);
 // discipline as nh3d_compute_transform above).
 extern int nh3d_compute_to_texture(const void *h, const float *in, uint64_t n);
 extern int nh3d_compute_view_render(const void *h, int clear_first);
+// Arc C stateful particles (deepening part 3): the particle-lane surface
+// (seed/step/readback/bridge/view). Hand-declared like every other host extern
+// in this harness (no header include).
+extern int nh3d_compute_particles_seed_3d(const float *pos, const float *vel, uint64_t n);
+extern int nh3d_compute_particles_step_3d(float dt, float gx, float gy, float bounds);
+extern int nh3d_compute_particles_readback_3d(float *out, uint64_t max_f32);
+extern int nh3d_compute_particles_to_texture_3d(uint64_t n);
+extern int nh3d_compute_particles_view_render_3d(uint64_t n, int clear_first);
+// CORE entries for the NULL-host refusal tests only (cast-compatible
+// declarations - the real parameters are const Nh3dHost*; NULL passes cleanly
+// at the ABI level and the core refuses BEFORE any dereference; the harness
+// never calls these with a real host pointer - the same discipline as the
+// round-107 material externs).
+extern int nh3d_compute_particles_seed(const void *h, const float *pos, const float *vel, uint64_t n);
+extern int nh3d_compute_particles_step(const void *h, float dt, float gx, float gy, float bounds);
+extern int nh3d_compute_particles_readback(const void *h, float *out, uint64_t max_f32);
+extern int nh3d_compute_particles_to_texture(const void *h, uint64_t n);
+extern int nh3d_compute_particles_view_render(const void *h, uint64_t n, int clear_first);
 // Mirrors NH3D_USER_SHADER_MAX (render3d_common.h) - the harness declares its
 // externs by hand (no header include), so the cap constant is mirrored here.
 #define NH3D_USER_SHADER_MAX_LOCAL 65536u
 // Mirrors NH3D_COMPUTE_MAX_ELEMS (render3d_common.h) - same hand-declaration
 // discipline as the user-shader cap above.
 #define NH3D_COMPUTE_MAX_ELEMS_LOCAL 65536u
+// Mirrors NH3D_PARTICLE_MAX (render3d_common.h) - same hand-declaration
+// discipline as the compute cap above.
+#define NH3D_PARTICLE_MAX_LOCAL 32768u
 
 #define W 64
 #define H 64
@@ -6476,6 +6584,349 @@ int main(int argc, char **argv) {
     // X0 baseline (the WHOLE interop section - creation + every dispatch + every
     // copy + every refusal - fired ZERO Path-A errors on the clean path).
     CHECK(nh3d_error_gen() == xgen0, "X9 error counter STILL at the X0 baseline (whole-section gate sanity)");
+
+    // Y. Arc C stateful particle integrator + consumer (deepening part 3). Runs
+    // LAST (R101-R117 neutrality convention). The compute arc's gap-list item 1
+    // (the P2 stretch) closed: the engine's first STATEFUL GPU-COMPUTE lane -
+    // position/velocity state PERSISTS in module-owned storage buffers across
+    // dispatches (semi-implicit Euler + reflect-at-bounds guard), advanced one
+    // frame per call and CONSUMED by the render lane through the proven R127
+    // interop path (a dedicated particle-view pipeline draws box-test distance-
+    // field dots from the bridged positions). The P0 probe record lives in
+    // render3d_common.h's particle section (the RMW feedback validates cleanly;
+    // consecutive dispatches across submits see prior writes; the planar layout
+    // fits 32768 particles at the cap; the over-capacity dispatch class is
+    // SILENT GPU-side - the C-side count guard is load-bearing; the box-test
+    // view oracle is EXACT). Schedule: NP=130 particles on a DYADIC-EXACT
+    // schedule (every position/velocity a multiple of 1/64 with a 24-bit-safe
+    // mantissa; dt/g a power-of-two-friendly pair): the CPU mirror is EXACT
+    // (zero FMA exposure - every product exactly representable). Seed: x_i =
+    // ((i%64)+0.5)/64 (columns 0.5..63.5), y_i = ((i/64)*4+8.5)/64 (rows
+    // 8.5/12.5/16.5), vy = 0.25, gy = 0.25, bounds = 1.0, dt = 0.5. K = 2*NP =
+    // 260 bridge samples = ONE full row + 4 remainder pixels -> the TWO-BOX
+    // copy geometry exercised (particles 128/129 land in the remainder box).
+    // Witnesses:
+    // Y0 hygiene (error-counter baseline; gi passthrough re-asserted).
+    // Y1 PRE-LANE refusals (U2 forms): step/bridge/readback/view BEFORE the
+    //    seed refuse closed (rc 1 / 0-count, counter unchanged - they never
+    //    integrate or sample undefined state); NULL-host core forms; the
+    //    parameter battery (dt=0/<0, bounds=0/<0, NaN dt/gx/gy/bounds, n=0,
+    //    n>cap, clear_first out of domain).
+    // Y2 first seed + step + readback (the lazy gated creations happen HERE):
+    //    the CPU mirror matches EXACTLY element-wise ([pos|vel] layout) + probe
+    //    witnesses (x=0.5/64 unchanged, y=20.5/64 after one step, vy=0.375) +
+    //    the counter UNCHANGED across creation + dispatch (gate sanity).
+    // Y3 MULTI-FRAME STATEFULNESS + motion: step to frame 4 (the bounce frames -
+    //    row 2 bounces at frame 3, rows 0/1 at frame 4), the mirror matches at
+    //    EVERY frame (the feedback loop: dispatch N sees dispatch N-1's writes)
+    //    AND the frame-4 state differs from frame-0 on the y+vy lanes (260
+    //    samples - a stateless kernel fails this).
+    // Y4 CONTAINMENT: frames 5-8 keep every position within [0,bounds]
+    //    (violations=0) + the mirror stays EXACT (sustained containment; the
+    //    bounce branches were pinned by Y3's frames 3-4).
+    // Y5 determinism (re-seed + re-run the full schedule -> readback diff=0).
+    // Y6 particle bridge + particle view + the EXACT box-test pixel oracle
+    //    (two-box geometry: lit census + per-pixel white/black match, NO
+    //    tolerance) + Y6b PIXEL MOTION (frame 3 differs from frame 0 - disjoint
+    //    row-bands - + its own oracle).
+    // Y7 NEUTRALITY (the W5/X8 shape): mesh frame A, particle ops, mesh frame B
+    //    - A == B BYTE-IDENTICAL (framediff=0) + non-vacuity.
+    // Y8 terminal hygiene (the counter still at the Y0 baseline).
+    //
+    // Y0. hygiene: snapshot the error counter (the particle creation windows
+    // must leave it untouched on the clean path) and re-assert the gi
+    // passthrough (the fs_comp pure-passthrough precondition).
+    int ygen0 = nh3d_error_gen();
+    nh_set_gi(1.0f);
+    enum { YN = 130 };   // K = 2*YN = 260 = ONE full row + 4 remainder pixels
+    static float ypos[YN * 2], yvel[YN * 2];    // seed state
+    static float mpos[YN * 2], mvel[YN * 2];    // CPU mirror state
+    static float yret[YN * 4], yfr0[YN * 4], yfrA[YN * 4], yfrB[YN * 4];
+    for (int i = 0; i < YN; i++) {
+        ypos[i * 2 + 0] = ((float)(i % 64) + 0.5f) / 64.0f;          // columns 0.5..63.5 /64
+        ypos[i * 2 + 1] = ((float)(i / 64) * 4.0f + 8.5f) / 64.0f;   // rows 8.5/12.5/16.5 /64
+        yvel[i * 2 + 0] = 0.0f;
+        yvel[i * 2 + 1] = 0.25f;
+    }
+    memcpy(mpos, ypos, sizeof(ypos));
+    memcpy(mvel, yvel, sizeof(yvel));
+    const float YDT = 0.5f, YGX = 0.0f, YGY = 0.25f, YB = 1.0f;
+
+    // Y1. PRE-LANE refusals (the U2-precedent fail-closed forms): step/bridge/
+    // readback/view BEFORE any seed refuse closed (the lane is not live - they
+    // never integrate or sample undefined state). Plus the NULL-host core forms
+    // and the parameter battery. The counter stays put.
+    int ygen1 = nh3d_error_gen();
+    CHECK(nh3d_compute_particles_step_3d(YDT, YGX, YGY, YB) == 1, "Y1 step pre-seed refused (U2 form)");
+    CHECK(nh3d_compute_particles_to_texture_3d(1) == 1, "Y1 bridge pre-seed refused (U2 form)");
+    CHECK(nh3d_compute_particles_view_render_3d(1, 1) == 1, "Y1 view pre-bridge refused (U2 form)");
+    CHECK(nh3d_compute_particles_readback_3d(yret, (uint64_t)(YN * 4)) == 0, "Y1 readback pre-seed refused (U2 form)");
+    CHECK(nh3d_compute_particles_seed(NULL, ypos, yvel, YN) == 1, "Y1 NULL host seed refused (core)");
+    CHECK(nh3d_compute_particles_step(NULL, YDT, YGX, YGY, YB) == 1, "Y1 NULL host step refused (core)");
+    CHECK(nh3d_compute_particles_readback(NULL, yret, (uint64_t)(YN * 4)) == 0, "Y1 NULL host readback refused (core)");
+    CHECK(nh3d_compute_particles_to_texture(NULL, 1) == 1, "Y1 NULL host bridge refused (core)");
+    CHECK(nh3d_compute_particles_view_render(NULL, 1, 1) == 1, "Y1 NULL host view refused (core)");
+    CHECK(nh3d_compute_particles_step_3d(0.0f, YGX, YGY, YB) == 1, "Y1 dt=0 refused");
+    CHECK(nh3d_compute_particles_step_3d(-1.0f, YGX, YGY, YB) == 1, "Y1 dt<0 refused");
+    CHECK(nh3d_compute_particles_step_3d(YDT, YGX, YGY, 0.0f) == 1, "Y1 bounds=0 refused");
+    CHECK(nh3d_compute_particles_step_3d(YDT, YGX, YGY, -1.0f) == 1, "Y1 bounds<0 refused");
+    float ynan = 0.0f / 0.0f;
+    CHECK(nh3d_compute_particles_step_3d(ynan, YGX, YGY, YB) == 1, "Y1 NaN dt refused");
+    CHECK(nh3d_compute_particles_step_3d(YDT, ynan, YGY, YB) == 1, "Y1 NaN gx refused");
+    CHECK(nh3d_compute_particles_step_3d(YDT, YGX, ynan, YB) == 1, "Y1 NaN gy refused");
+    CHECK(nh3d_compute_particles_step_3d(YDT, YGX, YGY, ynan) == 1, "Y1 NaN bounds refused");
+    CHECK(nh3d_compute_particles_view_render_3d(0, 1) == 1, "Y1 view n=0 refused");
+    CHECK(nh3d_compute_particles_view_render_3d(NH3D_PARTICLE_MAX_LOCAL + 1u, 1) == 1, "Y1 view n>cap refused");
+    CHECK(nh3d_compute_particles_view_render_3d(1, 2) == 1, "Y1 view clear_first=2 refused");
+    CHECK(nh3d_compute_particles_to_texture_3d(0) == 1, "Y1 bridge n=0 refused");
+    CHECK(nh3d_compute_particles_to_texture_3d(NH3D_PARTICLE_MAX_LOCAL + 1u) == 1, "Y1 bridge n>cap refused");
+    CHECK(nh3d_error_gen() == ygen1, "Y1 refusals left the counter unchanged");
+
+    // Y2. first seed + step + readback: the lazy gated creations (module/
+    // pipeline/buffers/bind group) happen inside the seed call. The oracle is
+    // EXACT against the CPU mirror (op-for-op: v += a*dt THEN p += v*dt with
+    // the UPDATED v, reflect-at-bounds guard; [pos(2n) | vel(2n)] layout).
+    CHECK(nh3d_compute_particles_seed_3d(ypos, yvel, YN) == 0, "Y2 seed rc");
+    CHECK(nh3d_error_gen() == ygen1, "Y2 seed error counter UNCHANGED (clean creation - gate sanity)");
+    CHECK(nh3d_compute_particles_step_3d(YDT, YGX, YGY, YB) == 0, "Y2 step1 rc");
+    int yrn = nh3d_compute_particles_readback_3d(yret, (uint64_t)(YN * 4));
+    CHECK(yrn == YN * 4, "Y2 readback COUNT form (520 f32)");
+    CHECK(nh3d_error_gen() == ygen1, "Y2 step+readback error counter UNCHANGED (gate sanity)");
+    for (int i = 0; i < YN; i++) {
+        float *mp = mpos + i * 2, *mv = mvel + i * 2;
+        mv[0] = mv[0] + YGX * YDT;
+        mv[1] = mv[1] + YGY * YDT;
+        mp[0] = mp[0] + mv[0] * YDT;
+        mp[1] = mp[1] + mv[1] * YDT;
+        if (mp[0] < 0.0f || mp[0] > YB) { mp[0] = mp[0] < 0.0f ? 0.0f : YB; mv[0] = -mv[0]; }
+        if (mp[1] < 0.0f || mp[1] > YB) { mp[1] = mp[1] < 0.0f ? 0.0f : YB; mv[1] = -mv[1]; }
+    }
+    int yof = 0;
+    for (int k = 0; k < YN * 4; k++) {
+        float expv = (k < YN * 2) ? mpos[k] : mvel[k - YN * 2];
+        if (yret[k] != expv) yof++;
+    }
+    printf("[hdcheck] Y2 oracle mismatches=%d\n", yof);
+    CHECK(yof == 0, "Y2 oracle EXACT (mirror matches element-wise, [pos|vel])");
+    // Probe witnesses (greppable exact values): particle 0 x unchanged (0.5/64
+    // = 0.0078125), y = 20.5/64 = 0.3203125 after one step (8.5+12 /64), vy =
+    // 0.375 (0.25 + 0.125) - the velocity lane proves v += a*dt happened.
+    CHECK(yret[0] == 0.0078125f && yret[1] == 0.3203125f && yret[YN * 2 + 1] == 0.375f,
+          "Y2 probe oracles EXACT (x=0.5/64, y=20.5/64, vy=0.375)");
+
+    // Y3. MULTI-FRAME STATEFULNESS + motion: re-seed fresh, capture the frame-0
+    // state, then step 4 frames with the mirror + oracle at EVERY frame (the
+    // feedback loop: dispatch N sees dispatch N-1's writes via queue ordering).
+    // The bounces fire inside this window (row 2 at frame 3, rows 0/1 at frame
+    // 4) - the mirror pins the clamp+flip branches exactly. The frame-4 state
+    // must DIFFER from frame-0 on the y+vy lanes (2*YN = 260 samples - a
+    // stateless kernel that recomputed from the seed would fail this).
+    CHECK(nh3d_compute_particles_seed_3d(ypos, yvel, YN) == 0, "Y3 reseed rc");
+    memcpy(mpos, ypos, sizeof(ypos));
+    memcpy(mvel, yvel, sizeof(yvel));
+    CHECK(nh3d_compute_particles_readback_3d(yfr0, (uint64_t)(YN * 4)) == YN * 4, "Y3 frame0 readback");
+    int ymm = 0, ymo = 0;
+    for (int f = 1; f <= 4; f++) {
+        CHECK(nh3d_compute_particles_step_3d(YDT, YGX, YGY, YB) == 0, "Y3 step rc");
+        for (int i = 0; i < YN; i++) {
+            float *mp = mpos + i * 2, *mv = mvel + i * 2;
+            mv[0] = mv[0] + YGX * YDT;
+            mv[1] = mv[1] + YGY * YDT;
+            mp[0] = mp[0] + mv[0] * YDT;
+            mp[1] = mp[1] + mv[1] * YDT;
+            if (mp[0] < 0.0f || mp[0] > YB) { mp[0] = mp[0] < 0.0f ? 0.0f : YB; mv[0] = -mv[0]; }
+            if (mp[1] < 0.0f || mp[1] > YB) { mp[1] = mp[1] < 0.0f ? 0.0f : YB; mv[1] = -mv[1]; }
+        }
+        CHECK(nh3d_compute_particles_readback_3d(yret, (uint64_t)(YN * 4)) == YN * 4, "Y3 readback rc");
+        int fmis = 0;
+        for (int k = 0; k < YN * 4; k++) {
+            float expv = (k < YN * 2) ? mpos[k] : mvel[k - YN * 2];
+            if (yret[k] != expv) fmis++;
+        }
+        ymm += fmis;
+        if (f == 4) {
+            for (int i = 0; i < YN; i++) {
+                if (yret[i * 2 + 1] != yfr0[i * 2 + 1]) ymo++;
+                if (yret[YN * 2 + i * 2 + 1] != yfr0[YN * 2 + i * 2 + 1]) ymo++;
+            }
+        }
+    }
+    printf("[hdcheck] Y3 multi-frame mismatches=%d motion=%d\n", ymm, ymo);
+    CHECK(ymm == 0, "Y3 mirror oracle EXACT at every frame (stateful feedback)");
+    CHECK(ymo == 2 * YN, "Y3 motion witness EXACT (y+vy lanes differ from frame-0)");
+
+    // Y4. CONTAINMENT: frames 5-8 keep every position within [0,bounds] at
+    // EVERY frame (violations=0) + the mirror stays EXACT (sustained
+    // containment; the bounce branches were pinned by Y3's frames 3-4 - a
+    // kernel missing the guard would breach bounds here OR fail Y3's oracle).
+    int yviol = 0, ymm2 = 0;
+    for (int f = 5; f <= 8; f++) {
+        CHECK(nh3d_compute_particles_step_3d(YDT, YGX, YGY, YB) == 0, "Y4 step rc");
+        for (int i = 0; i < YN; i++) {
+            float *mp = mpos + i * 2, *mv = mvel + i * 2;
+            mv[0] = mv[0] + YGX * YDT;
+            mv[1] = mv[1] + YGY * YDT;
+            mp[0] = mp[0] + mv[0] * YDT;
+            mp[1] = mp[1] + mv[1] * YDT;
+            if (mp[0] < 0.0f || mp[0] > YB) { mp[0] = mp[0] < 0.0f ? 0.0f : YB; mv[0] = -mv[0]; }
+            if (mp[1] < 0.0f || mp[1] > YB) { mp[1] = mp[1] < 0.0f ? 0.0f : YB; mv[1] = -mv[1]; }
+        }
+        CHECK(nh3d_compute_particles_readback_3d(yret, (uint64_t)(YN * 4)) == YN * 4, "Y4 readback rc");
+        for (int k = 0; k < YN * 4; k++) {
+            float expv = (k < YN * 2) ? mpos[k] : mvel[k - YN * 2];
+            if (yret[k] != expv) ymm2++;
+        }
+        for (int i = 0; i < YN; i++) {
+            float gx2 = yret[i * 2 + 0];
+            float gy2 = yret[i * 2 + 1];
+            if (gx2 < 0.0f || gx2 > YB) yviol++;
+            if (gy2 < 0.0f || gy2 > YB) yviol++;
+        }
+    }
+    printf("[hdcheck] Y4 violations=%d mirror mismatches=%d\n", yviol, ymm2);
+    CHECK(yviol == 0, "Y4 containment EXACT (all positions within bounds every frame)");
+    CHECK(ymm2 == 0, "Y4 mirror oracle EXACT (frames 5-8)");
+
+    // Y5. determinism: capture the frame-8 state, re-seed + re-run the full
+    // 8-frame schedule -> the readback must be BYTE-IDENTICAL (diff=0; the
+    // double-run discipline - no clock/state drift in the lane).
+    CHECK(nh3d_compute_particles_readback_3d(yfrA, (uint64_t)(YN * 4)) == YN * 4, "Y5 frameA readback");
+    CHECK(nh3d_compute_particles_seed_3d(ypos, yvel, YN) == 0, "Y5 reseed rc");
+    for (int f = 0; f < 8; f++) {
+        CHECK(nh3d_compute_particles_step_3d(YDT, YGX, YGY, YB) == 0, "Y5 step rc");
+    }
+    CHECK(nh3d_compute_particles_readback_3d(yfrB, (uint64_t)(YN * 4)) == YN * 4, "Y5 frameB readback");
+    int ydd = 0;
+    for (int k = 0; k < YN * 4; k++) { if (yfrA[k] != yfrB[k]) ydd++; }
+    printf("[hdcheck] Y5 determinism diff=%d\n", ydd);
+    CHECK(ydd == 0, "Y5 double-run BYTE-IDENTICAL (determinism)");
+
+    // Y6. particle bridge + particle view + the EXACT box-test pixel oracle.
+    // Re-seed fresh (frame-0 state), bridge n=YN (K = 260 = ONE full row + 4
+    // remainder pixels -> the TWO-BOX copy geometry; particles 128/129 land in
+    // the remainder box - a missing remainder box misplaces THEIR dots and
+    // fires the oracle), render the dot field, and scan EVERY pixel: lit
+    // (255,255,255,255) iff SOME particle has |(bx+0.5)/64-x| < 0.02 AND
+    // |(by+0.5)/64-y| < 0.02; else (0,0,0,255). NO tolerance (the P0 probe
+    // proved the reconstruction byte-exact + the UNORM round-trip exact).
+    CHECK(nh3d_compute_particles_seed_3d(ypos, yvel, YN) == 0, "Y6 reseed rc");
+    CHECK(nh3d_compute_particles_to_texture_3d(YN) == 0, "Y6 bridge rc");
+    CHECK(nh3d_error_gen() == ygen1, "Y6 bridge error counter UNCHANGED (gate sanity)");
+    CHECK(nh3d_compute_particles_view_render_3d(YN, 1) == 0, "Y6 view render rc");
+    CHECK(nh_composite() == 0, "Y6 composite");
+    static uint8_t yfr[W * H * 4];
+    CHECK(nh_copy_pixels(yfr, (size_t)(W * H * 4)) == 0, "Y6 copy");
+    int yolit = 0, yoof = 0;
+    for (int py = 0; py < H; py++) {
+        for (int px = 0; px < W; px++) {
+            float qx = ((float)px + 0.5f) / 64.0f;
+            float qy = ((float)py + 0.5f) / 64.0f;
+            int lit = 0;
+            for (int i = 0; i < YN; i++) {
+                float dx = qx - ypos[i * 2]; if (dx < 0.0f) dx = -dx;
+                float dy = qy - ypos[i * 2 + 1]; if (dy < 0.0f) dy = -dy;
+                if (dx < 0.02f && dy < 0.02f) { lit = 1; break; }
+            }
+            const uint8_t *p = yfr + ((size_t)py * W + px) * 4;
+            int got = (p[0] > 128);
+            if (got) yolit++;
+            if (got != lit) yoof++;
+            if (p[3] != 255u) yoof++;
+        }
+    }
+    printf("[hdcheck] Y6 lit=%d oracle mismatches=%d\n", yolit, yoof);
+    CHECK(yoof == 0, "Y6 box-test oracle EXACT (every pixel; two-box bridge geometry)");
+    // Lit census (measured-then-pinned): row group 0 (64 particles, y=8.5/64)
+    // lights 3 rows x 64 cols = 192; group 1 (64 particles, y=12.5/64) another
+    // 192; group 2 (ONLY 2 particles at columns 0/1, y=16.5/64) lights 3 rows
+    // x 3 cols = 9 -> 393 total. (The overlapping 3-wide column blocks cover
+    // all 64 columns for the full rows.)
+    CHECK(yolit == 393, "Y6 lit census EXACT (192+192+9: the two full row-groups + the 2-particle group)");
+
+    // Y6b. PIXEL MOTION: step to frame 3 (mirror to the same frame), bridge +
+    // render again - the frame must DIFFER from frame-0 (the dots moved: the
+    // row-bands are disjoint between the frames) AND match its own box-test
+    // oracle (the frame-3 mirror positions). THE TEETH: a bridge that copied
+    // stale texture content, or a kernel that did not advance the state, would
+    // fail both asserts.
+    for (int f = 0; f < 3; f++) {
+        CHECK(nh3d_compute_particles_step_3d(YDT, YGX, YGY, YB) == 0, "Y6b step rc");
+    }
+    memcpy(mpos, ypos, sizeof(ypos));
+    memcpy(mvel, yvel, sizeof(yvel));
+    for (int f = 0; f < 3; f++) {
+        for (int i = 0; i < YN; i++) {
+            float *mp = mpos + i * 2, *mv = mvel + i * 2;
+            mv[0] = mv[0] + YGX * YDT;
+            mv[1] = mv[1] + YGY * YDT;
+            mp[0] = mp[0] + mv[0] * YDT;
+            mp[1] = mp[1] + mv[1] * YDT;
+            if (mp[0] < 0.0f || mp[0] > YB) { mp[0] = mp[0] < 0.0f ? 0.0f : YB; mv[0] = -mv[0]; }
+            if (mp[1] < 0.0f || mp[1] > YB) { mp[1] = mp[1] < 0.0f ? 0.0f : YB; mv[1] = -mv[1]; }
+        }
+    }
+    CHECK(nh3d_compute_particles_to_texture_3d(YN) == 0, "Y6b bridge rc");
+    CHECK(nh3d_compute_particles_view_render_3d(YN, 1) == 0, "Y6b view render rc");
+    CHECK(nh_composite() == 0, "Y6b composite");
+    static uint8_t yfr2[W * H * 4];
+    CHECK(nh_copy_pixels(yfr2, (size_t)(W * H * 4)) == 0, "Y6b copy");
+    int ymd = 0, ym2 = 0;
+    for (int py = 0; py < H; py++) {
+        for (int px = 0; px < W; px++) {
+            float qx = ((float)px + 0.5f) / 64.0f;
+            float qy = ((float)py + 0.5f) / 64.0f;
+            int lit = 0;
+            for (int i = 0; i < YN; i++) {
+                float dx = qx - mpos[i * 2]; if (dx < 0.0f) dx = -dx;
+                float dy = qy - mpos[i * 2 + 1]; if (dy < 0.0f) dy = -dy;
+                if (dx < 0.02f && dy < 0.02f) { lit = 1; break; }
+            }
+            const uint8_t *p = yfr2 + ((size_t)py * W + px) * 4;
+            const uint8_t *q = yfr + ((size_t)py * W + px) * 4;
+            if (p[0] != q[0] || p[1] != q[1] || p[2] != q[2] || p[3] != q[3]) ymd++;
+            int got = (p[0] > 128);
+            if (got != lit) ym2++;
+            if (p[3] != 255u) ym2++;
+        }
+    }
+    printf("[hdcheck] Y6b pixel motion changed=%d oracle mismatches=%d\n", ymd, ym2);
+    // Pixel-motion census (measured-then-pinned; ymd counts PIXELS): frame-0
+    // lights 393 pixels (above), frame-3 lights 192+192+3 = 387 (the row-2
+    // group bounced at frame 3 -> y=1.0 -> a SINGLE row band x its 3 columns);
+    // the bands are disjoint between the frames -> symmetric difference
+    // 393+387 = 780 changed pixels.
+    CHECK(ymd == 780, "Y6b frame differs from frame-0 EXACT (780 pixels: 393+387 disjoint bands)");
+    CHECK(ym2 == 0, "Y6b frame-3 oracle EXACT (mirror positions)");
+
+    // Y7. NEUTRALITY (the W5/X8 shape): render the standing quad scene (frame
+    // A), run particle ops (seed + step + bridge + view - exercising the lane
+    // BETWEEN the renders), render the SAME scene again (frame B) - A must be
+    // BYTE-IDENTICAL to B (the particle lane leaves the render lane untouched;
+    // the render lane's own determinism was pinned by V4/W5/X8, so a divergence
+    // here indicts the particle lane specifically).
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "Y7 frameA draw rc");
+    CHECK(nh_composite() == 0, "Y7 frameA composite");
+    static uint8_t yfrA2[W * H * 4];
+    CHECK(nh_copy_pixels(yfrA2, (size_t)(W * H * 4)) == 0, "Y7 frameA copy");
+    CHECK(!(UPXC(yfrA2, 32, 32, 0) == 6 && UPXC(yfrA2, 32, 32, 1) == 3 && UPXC(yfrA2, 32, 32, 2) == 3),
+          "Y7 frameA center is quad content (non-vacuity)");
+    CHECK(nh3d_compute_particles_seed_3d(ypos, yvel, YN) == 0, "Y7 particle seed rc");
+    CHECK(nh3d_compute_particles_step_3d(YDT, YGX, YGY, YB) == 0, "Y7 particle step rc");
+    CHECK(nh3d_compute_particles_to_texture_3d(YN) == 0, "Y7 particle bridge rc");
+    CHECK(nh3d_compute_particles_view_render_3d(YN, 1) == 0, "Y7 particle view rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "Y7 frameB draw rc");
+    CHECK(nh_composite() == 0, "Y7 frameB composite");
+    static uint8_t yfrB2[W * H * 4];
+    CHECK(nh_copy_pixels(yfrB2, (size_t)(W * H * 4)) == 0, "Y7 frameB copy");
+    int ynd = 0;
+    for (size_t k = 0; k < sizeof(yfrA2); k++) { if (yfrA2[k] != yfrB2[k]) ynd++; }
+    printf("[hdcheck] Y7 neutrality framediff=%d\n", ynd);
+    CHECK(ynd == 0, "Y7 render lane BYTE-IDENTICAL across particle ops (neutrality)");
+
+    // Y8. terminal hygiene: the final error-counter snapshot must still equal
+    // the Y0 baseline (the WHOLE particle section - creation + every dispatch +
+    // every copy + every refusal - fired ZERO Path-A errors on the clean path).
+    CHECK(nh3d_error_gen() == ygen0, "Y8 error counter STILL at the Y0 baseline (whole-section gate sanity)");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

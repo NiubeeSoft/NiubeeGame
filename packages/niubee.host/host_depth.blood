@@ -1267,3 +1267,121 @@ pub fn hd_compute_view_render(clear_first: i32) -> bool needs { niubee.host.Niub
     let rc = NiubeeDepth3d.nh3d_compute_view_render_3d(clear_first)
     hd_rc_ok(rc)
 }
+
+// ---- Arc C stateful particle integrator + consumer (deepening part 3) ----------
+// The compute arc's gap-list item 1 (the P2 stretch) closed here: the engine's
+// first STATEFUL GPU-COMPUTE lane - a particle system whose position/velocity
+// state PERSISTS in module-owned storage buffers across dispatches (semi-
+// implicit Euler integration with a reflect-at-bounds guard), advanced one frame
+// per call and CONSUMED by the render lane through the proven R127 interop path
+// (a dedicated particle-view pipeline draws distance-field dots from the bridged
+// positions). The full design record (Phase-0 probe findings - the stateful-
+// feedback verdict, the capacity math, the particle error matrix, the view-stage
+// prerequisites; conventions table; failure contract; cap-bit decision;
+// neutrality) lives in render3d_common.h's particle section; this block is the
+// thin refuse-before-FFI wrapper family (the house hd_ discipline). CAP-BIT
+// DECISION (round-101..109 precedent): NO new capability bit. seed/step/
+// readback/to_texture keep the R126 compute-lane prerequisite (an initialized
+// host's device+queue ONLY - no cap bit check, render-independent);
+// view_render rides the standard draw-prerequisite class (cap bit0 via
+// hd_depth_available, like every other render entry). The local gates here
+// mirror the C validation so bad inputs refuse without an FFI crossing.
+
+/// Arc C particles: maximum particles per system (mirrors NH3D_PARTICLE_MAX in
+/// render3d_common.h - the pos/vel buffers hold HD_COMPUTE_MAX_ELEMS f32 each
+/// at 2 f32 per particle -> 65536/2 = 32768; probe-verified end-to-end at the
+/// full cap). The local gates in hd_compute_particles_seed refuse over-cap
+/// counts before the FFI crossing (the C side refuses them closed too - the
+/// single source of truth is the C validation; the over-capacity dispatch class
+/// is SILENT GPU-side per the probe matrix, so the guard is load-bearing).
+pub const HD_PARTICLE_MAX: u64 = 32768u64
+
+/// Arc C particles: seed the particle system - writes n particles' planar [x,y]
+/// positions and velocities into the module-owned state buffers (created LAZILY
+/// on the first call - counter-gated + latched) and records n for the
+/// step/readback/bridge/view entries. `pos`/`vel`: each holds 2n floats (n =
+/// pos.len()/2 in [1, HD_PARTICLE_MAX]; both lengths must match and be even).
+/// Refuses closed BEFORE crossing FFI on an empty/odd/over-cap input or a
+/// length mismatch, then returns true only for the documented success rc (the C
+/// entry uses the 0 = success / 1 = refusal form, mapped through hd_rc_ok).
+/// REQUIRES an initialized host (device + queue) ONLY - independent of the
+/// render-lane resources (no cap bit check).
+pub fn hd_compute_particles_seed(pos: [f32], vel: [f32]) -> bool needs { niubee.host.NiubeeDepth3d } {
+    let n2 = pos.len()
+    if n2 == 0u64 || n2 % 2u64 != 0u64 { return false }
+    let n = n2 / 2u64
+    if n > HD_PARTICLE_MAX { return false }
+    if vel.len() != n2 { return false }
+    let rc = NiubeeDepth3d.nh3d_compute_particles_seed_3d(pos, vel, n)
+    hd_rc_ok(rc)
+}
+
+/// Arc C particles: advance the particle system ONE frame (ONE dispatch - N
+/// calls per frame = N dispatches, the R127 entry-level convention). The kernel
+/// integrates the persisted state in place (semi-implicit Euler: v += a*dt then
+/// p += v*dt, reflect-at-bounds guard on [0,bounds)). `dt`: finite, > 0 (the
+/// local gate's `dt > 0` comparison also refuses NaN - the house comparison-
+/// chain idiom); `gx`/`gy`: accelerations per axis (any sign; their FINITENESS
+/// is validated C-side - the fog-wrapper precedent, where deep NaN coverage
+/// lives in the C harness); `bounds`: finite, > 0. Refuses closed BEFORE
+/// crossing FFI on a non-positive dt/bounds, then returns true only for the
+/// documented success rc. THE U2-PRECEDENT FAIL-CLOSED FORM lives C-side:
+/// called BEFORE any successful hd_compute_particles_seed (the lane not live),
+/// the step refuses (rc 1 -> false) before any GPU work - it never integrates
+/// undefined state. REQUIRES an initialized host (device + queue) ONLY (no cap
+/// bit check).
+pub fn hd_compute_particles_step(dt: f32, gx: f32, gy: f32, bounds: f32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !(dt > 0.0f32) || !(bounds > 0.0f32) { return false }
+    let rc = NiubeeDepth3d.nh3d_compute_particles_step_3d(dt, gx, gy, bounds)
+    hd_rc_ok(rc)
+}
+
+/// Arc C particles: read back the current state as [pos(2n) | vel(2n)] (n =
+/// the seeded count; 4n f32 total) through the dedicated staging buffer (the
+/// R99 ordering). COUNT FORM: returns the f32 count written (>0) or 0
+/// (refusal/failure - including an undersized `out`, the pre-seed U2 form, and
+/// the unready-host form). Do NOT route the result through hd_rc_ok (this
+/// entry's 0 means failure, not success - the hd_mrt_readback precedent).
+/// REQUIRES an initialized host (device + queue) ONLY (no cap bit check).
+pub fn hd_compute_particles_readback(mut out: Vec<f32>) -> i32 needs { niubee.host.NiubeeDepth3d } {
+    let n = out.len()
+    if n == 0u64 { return 0 }
+    NiubeeDepth3d.nh3d_compute_particles_readback_3d(mut out.view_of_mut(), n)
+}
+
+/// Arc C particles: bridge n particles' POSITIONS (the pos buffer's first 2n
+/// f32 - vel is never bridged) into the SHARED R127 modulation texture via the
+/// same two-box CopyBufferToTexture geometry (K = 2n samples; texels >= K are
+/// NEVER written). ONE submit (fire-and-forget; queue ordering makes the texture
+/// visible to every LATER submit). `n`: the particle count to bridge (n in [1,
+/// HD_PARTICLE_MAX]; the C side ALSO refuses n over the SEEDED count - bridging
+/// past the seed would read unseeded state). Refuses closed BEFORE crossing FFI
+/// on an out-of-domain n, then returns true only for the documented success rc.
+/// REQUIRES an initialized host (device + queue) ONLY (no cap bit check).
+pub fn hd_compute_particles_to_texture(n: u64) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if n == 0u64 || n > HD_PARTICLE_MAX { return false }
+    let rc = NiubeeDepth3d.nh3d_compute_particles_to_texture_3d(n)
+    hd_rc_ok(rc)
+}
+
+/// Arc C particles: render n particles as distance-field dots into the scene
+/// target through the dedicated particle-view pipeline (the witnessed consumer
+/// of the particle lane: the EXACT box-test pixel oracle - render3d_common.h's
+/// particle section). `n`: the dot count (n in [1, HD_PARTICLE_MAX]; the C side
+/// ALSO refuses n over the SEEDED count); `clear_first`: the R127 view-render
+/// convention (1 clears the scene attachment to the standing clear value AND the
+/// light target to black opaque; 0 loads them). Refuses closed BEFORE crossing
+/// FFI when the depth-3d lane is unavailable, n is out of domain, or clear_first
+/// is outside {0,1} (the C side refuses those too - the single source of truth
+/// is the C validation), then returns true only for the documented success rc.
+/// THE U2-PRECEDENT FAIL-CLOSED FORM lives C-side: called BEFORE any successful
+/// hd_compute_particles_to_texture (the particle view not live), the draw
+/// refuses (rc 1 -> false) before creating anything - it never samples undefined
+/// content. REQUIRES cap bit0 (the draw path).
+pub fn hd_compute_particles_view_render(n: u64, clear_first: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if n == 0u64 || n > HD_PARTICLE_MAX { return false }
+    if clear_first != 0i32 && clear_first != 1i32 { return false }
+    let rc = NiubeeDepth3d.nh3d_compute_particles_view_render_3d(n, clear_first)
+    hd_rc_ok(rc)
+}

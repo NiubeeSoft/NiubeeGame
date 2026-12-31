@@ -201,6 +201,52 @@ pub const SE_EASE_MAX: u64 = 4u64
     pub tracks: Vec<SiAnimTrack> = Vec.new<SiAnimTrack>()
 }
 
+/// One CLIP BLEND descriptor (Arc D deepening part 8): composes TWO named
+/// clips on the SAME node into one crossfading source over an absolute-time
+/// transition window [start, start + duration]. Playback semantics (the MVP
+/// crossfade model, documented on se_anim_apply_play's blend pass): before
+/// the window clip A plays pure; inside it the shared channels blend from A
+/// toward B as the weight ramps 0 -> 1 across the window (linear ramp by
+/// default; the optional ease word shapes the ramp through the SAME se_ease_f
+/// kernels the per-key easing arc pinned); at/after the window clip B plays
+/// pure. Channels present in only ONE of the two clips pass through
+/// unblended (the owning clip drives them under the standing concurrent-clip
+/// rules - the blend never touches them). Rotation channels blend through
+/// SLERP with the weight (never component lerp - the unit-invariant
+/// discipline the slerp arc established). Both clips sample at the SAME raw
+/// play time (absolute-time crossfade - the simplest consistent semantics;
+/// relative-offset blending is the documented alternative design).
+///
+/// Persistence shape decision (option (a) of the arc's design brief): the
+/// blend list lives IN the scene document so authorship survives save/open
+/// and the timeline can display it; session neutrality stays structural
+/// (play reads the blend list by value at begin, like the clip list). The
+/// declared-default additive field follows the R124 anims precedent exactly:
+/// old documents (no "blends" key) decode leniently with EMPTY blends, no
+/// version bump, si_load_migrated untouched.
+@derive(std.Json) pub struct SiBlend {
+    /// Target node NAME ("" never validates: the node must exist).
+    pub node: str = ""
+    /// First clip name (the weight-0 side); must be owned by `node`.
+    pub clip_a: str = ""
+    /// Second clip name (the weight-1 side); must be owned by `node`, and
+    /// must DIFFER from clip_a (authoring refuses self-pairs; the validation
+    /// gate refuses hand-edited ones).
+    pub clip_b: str = ""
+    /// Transition window start, ABSOLUTE play seconds (>= 0, finite).
+    pub start: f32 = 0.0f32
+    /// Transition window length (> 0 seconds, finite); the window ends at
+    /// start + duration.
+    pub duration: f32 = 0.0f32
+    /// Weight-ramp ease mode (Arc D deepening part 7 domain: SE_EASE_*):
+    /// shapes the 0 -> 1 weight ramp across the window. .None (the declared
+    /// default) IS linear - old documents decode unchanged and every pre-
+    /// blend saved document stays byte-for-byte stable (the omit_empty +
+    /// Option shape is the R127 byte-neutrality mechanism, reused verbatim).
+    @std.Json(omit_empty)
+    pub ease: Option<u64> = .None
+}
+
 @derive(std.Json) pub struct SceneDoc {
     pub version: u64 = 2u64
     pub nodes: Vec<SiNode>
@@ -217,6 +263,13 @@ pub const SE_EASE_MAX: u64 = 4u64
     /// the migration note above); si_doc_new / the v1/v2 upgrade paths need
     /// NO change (partial literals take the field default).
     pub anims: Vec<SiAnim> = Vec.new<SiAnim>()
+    /// Clip blend descriptors (Arc D deepening part 8; empty by default).
+    /// SAME additive-field story as anims: old documents (no "blends" key)
+    /// decode leniently with EMPTY blends and sample bit-identically (the
+    /// blend pass in se_anim_apply_play early-returns on the empty list -
+    /// neutrality is structural, not arithmetic); si_doc_new / the v1/v2
+    /// upgrade paths need NO change (partial literals take the default).
+    pub blends: Vec<SiBlend> = Vec.new<SiBlend>()
 }
 
 pub fn si_doc_new() -> SceneDoc {
@@ -445,6 +498,46 @@ pub fn si_validate(d: SceneDoc) -> Vec<SiDiag> {
         }
         if bad { diags.push(SiDiag { code: 4u64, node: ai }) }
         ai = ai + 1u64
+    }
+    // Clip blends (Arc D deepening part 8): code 5 = bad-blend, with
+    // SiDiag.node carrying the BLEND index (the offending record - the
+    // code-4 clip-index convention extended, never mixed). Every form below
+    // is unreachable through the authoring grammar (se_anim_blend refuses at
+    // the door), so this gate exists for HAND-EDITED documents: fail-closed
+    // means play never starts on a malformed blend (se_play_begin gates on
+    // se_valid). The loop only runs over d.blends - documents without blends
+    // produce byte-identical diagnostics to the pre-field behavior.
+    let bi = 0u64
+    while bi < d.blends.len() {
+        let bl = d.blends[bi]
+        let bad = false
+        // Empty names or unknown target node.
+        if bl.node.len() == 0u64 || bl.clip_a.len() == 0u64 || bl.clip_b.len() == 0u64 { bad = true }
+        if se_find(d, bl.node.clone()).is_none() { bad = true }
+        // Both clips must exist ON THE NODE (the pair's whole point).
+        if se_anim_find(d, bl.node.clone(), bl.clip_a.clone()).is_none() { bad = true }
+        if se_anim_find(d, bl.node.clone(), bl.clip_b.clone()).is_none() { bad = true }
+        // Self-pairs refuse (authoring refuses them too - one domain, three
+        // gates: parse whitelist / authoring op / validation gate).
+        if bl.clip_a == bl.clip_b { bad = true }
+        // Duplicate (node, clip_a, clip_b) triple against an EARLIER blend
+        // (the duplicate-clip precedent).
+        let dj = 0u64
+        while dj < bi {
+            let ob = d.blends[dj]
+            if ob.node == bl.node && ob.clip_a == bl.clip_a && ob.clip_b == bl.clip_b { bad = true }
+            dj = dj + 1u64
+        }
+        // Window shape: start >= 0 finite, duration > 0 finite (the
+        // finiteness convention: (v-v)==0 holds for finite values only).
+        if bl.start < 0.0f32 || (bl.start - bl.start) != 0.0f32 { bad = true }
+        if !(bl.duration > 0.0f32) || (bl.duration - bl.duration) != 0.0f32 { bad = true }
+        // Weight-ramp ease: .None (absent) and Some(0..=SE_EASE_MAX) are
+        // legal; any Some(v) ABOVE SE_EASE_MAX is a diagnostic (fail-closed -
+        // play never starts on an unknown ease value; the R127 gate shape).
+        if bl.ease is .Some(ev) { if ev > SE_EASE_MAX { bad = true } }
+        if bad { diags.push(SiDiag { code: 5u64, node: bi }) }
+        bi = bi + 1u64
     }
     return diags
 }

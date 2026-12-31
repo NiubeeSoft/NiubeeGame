@@ -43,13 +43,18 @@ namespace niubee.runtime
 //      baseColorTexture whose PNG payload fails to decode falls back to
 //      factors WITH a per-material report - see GLTF_R_TEXTURE_SKIPPED
 //      semantics below), DEGENERATE animations (no samplers or no channels -
-//      GLTF_R_ANIMATION_SKIPPED per entry).
-// FAIL-CLOSED (refusals): draco/object-level extensions, extensionsRequired,
-//      sparse accessors, non-triangle primitive modes, oversized-index
-//      overflow classes, malformed skin references/structures, malformed
-//      animation structures (incl. weights channels with no morph targets to
-//      drive), malformed morph structures (GLTF_E_MORPH), every structural
-//      error below.
+//      GLTF_R_ANIMATION_SKIPPED per entry), KHR_materials_unlit acceptance
+//      (the flag is STORED on GltfMat.unlit and reported per material -
+//      GLTF_R_UNLIT_STORED - but the render path ignores it today; see the
+//      KHR EXTENSIONS section below for the storage-vs-render honesty note).
+// FAIL-CLOSED (refusals): draco/UNCURATED object-level extensions (the
+//      curated KHR set below is accepted; everything else refuses exactly as
+//      before), extensionsRequired, sparse accessors, non-triangle primitive
+//      modes, oversized-index overflow classes, malformed skin references/
+//      structures, malformed animation structures (incl. weights channels
+//      with no morph targets to drive), malformed morph structures
+//      (GLTF_E_MORPH), malformed curated-extension payloads
+//      (GLTF_E_EXT_PAYLOAD), every structural error below.
 //
 // ---------------------------------------------------------------------------
 // DEFERRALS (v1, documented - follow-up candidates)
@@ -65,10 +70,60 @@ namespace niubee.runtime
 //   normalTexture, occlusionTexture, emissiveTexture): still ignored WITHOUT
 //   report (status quo; baseColorTexture is the witnessed v1 slot).
 // - Mipmaps: OUT (png_decode is single-level; the host lane samples level 0).
-// - Extensions: KHR_materials_* (unlit/emissive_strength/etc), KHR_draco_
-//   mesh_compression, animation/skin extensions. extensionsRequired or any
-//   object-level "extensions" usage refuses (GLTF_E_EXTENSION); decorative
-//   extensionsUsed declarations are reported (GLTF_R_EXT_DECLARED).
+// ---------------------------------------------------------------------------
+// KHR EXTENSIONS (curated set - Arc A deepening part 4)
+// ---------------------------------------------------------------------------
+// The importer previously refused EVERY object-level "extensions" usage
+// fail-closed (GLTF_E_EXTENSION). The curated set below lands with
+// zero-host-change discipline; EVERYTHING else keeps refusing EXACTLY as
+// before (a regression pin asserts an uncurated extension still refuses).
+// CURATED + APPLIED:
+// - KHR_texture_transform (textureInfo attachment point: the inline
+//   baseColorTexture object, NOT the textures[] table): offset/rotation/
+//   scale bake into the TEXCOORD_0 stream at import time (CPU-side, before
+//   chunking - boundary duplication carries transformed UVs verbatim).
+//   Formula (pinned expression tree, f32 throughout, CCW-positive rotation):
+//     c = cos(rotation); s = sin(rotation)
+//     u' = ((c*scale.x)*u - (s*scale.y)*v) + offset.x
+//     v' = ((s*scale.x)*u + (c*scale.y)*v) + offset.y
+//   Spec defaults: offset [0,0], rotation 0, scale [1,1]. texCoord MUST be 0
+//   (the mesh lane carries TEXCOORD_0 only; texCoord > 0 refuses
+//   GLTF_E_EXT_PAYLOAD). CONVENTION NOTE: the exact sign convention of the
+//   spec formula could not be web-verified in this environment (prior arcs'
+//   notes); this implementation composes R(rotation) * scale + offset with
+//   standard math CCW-positive rotation. Offset-only and scale-only assets
+//   (rotation 0 - the witnessed cases) are convention-invariant; under
+//   uniform scale the alternatives differ ONLY in rotation direction.
+//   Flagged as an interop-verification item in the arc gap list.
+// - KHR_materials_emissive_strength (material): emissiveStrength (default
+//   1.0, minimum 0.0) multiplies emissiveFactor component-wise IN f64 before
+//   the single f64->f32 rounding at material-store time (one rounding, same
+//   shape as the base factor pipeline). Negative/non-finite refuse
+//   GLTF_E_EXT_PAYLOAD.
+// - KHR_materials_unlit (material): empty payload object. STORAGE-VS-RENDER
+//   HONESTY: the flag is stored on GltfMat.unlit and reported per material
+//   (GLTF_R_UNLIT_STORED, index = material index), but NO render path honors
+//   it today - the sw3d lane takes no material at all and MaterialDef has no
+//   unlit knob (zero-host is this arc's contract). A renderer follow-up
+//   reads GltfMat.unlit; until then the flag is data, not behavior.
+// CURATED + REJECTED PAYLOADS: malformed curated-extension payloads refuse
+//   GLTF_E_EXT_PAYLOAD (semantic violations: negative emissiveStrength,
+//   texCoord > 0, unknown keys INSIDE a curated extension object); container/
+//   type errors inside extension payloads stay GLTF_E_FIELD (the house rule
+//   every other table follows). An EMPTY object-level extensions object {}
+//   is accepted (no semantic content - mirrors the top-level empty
+//   extensionsRequired-array precedent); object-level extensionsRequired
+//   presence keeps refusing (required semantics we cannot honor).
+// DEFERRED (documented, refuse as before): KHR_materials_specular / _ior /
+//   _clearcoat / _transmission / _volume (renderer dependencies beyond the
+//   factor plumbing - they need new shader inputs, not import math),
+//   KHR_draco_mesh_compression (decoder dependency), KHR_materials_sheen /
+//   _sheenColor etc (same class), animation/skin extensions, and every
+//   vendor extension. Decorative extensionsUsed declarations remain reported
+//   (GLTF_R_EXT_DECLARED). OBSERVED PRE-EXISTING HOLE (out of scope, left
+//   untouched): a TOP-LEVEL "extensions" object is neither parsed nor
+//   refused here (only extensionsUsed/extensionsRequired are handled at root
+//   level) - object-level sites are the arc's scope.
 // - Skins/animations (LANDED in the skin+animation deepening): skins parse,
 //   validate and resolve (joints remapped to OUTPUT-space node indices,
 //   inverseBindMatrices decoded - identity default when absent); animations
@@ -261,6 +316,14 @@ namespace niubee.runtime
 //                         layer refuses NaN/Infinity tokens at parse (E_JSON)
 //                         and overflowing literals fail as_f64 (E_FIELD)
 //                         before it can run - measured on blood 0.0.28.)
+//  31  GLTF_E_EXT_PAYLOAD malformed CURATED-extension payload (the KHR arc's
+//                         domain class; container-type errors stay E_FIELD):
+//                         negative or non-finite emissiveStrength, texCoord >
+//                         0 on KHR_texture_transform (only TEXCOORD_0 is
+//                         carried), unknown keys INSIDE a curated extension
+//                         object (KHR_materials_emissive_strength /
+//                         KHR_materials_unlit / KHR_texture_transform).
+//                         UNCURATED extension names keep refusing GLTF_E_EXTENSION.
 
 pub const GLTF_OK: u64 = 0u64
 pub const GLTF_E_TRUNCATED: u64 = 1u64
@@ -291,6 +354,7 @@ pub const GLTF_E_CHUNKFULL: u64 = 27u64
 pub const GLTF_E_TEXTURE: u64 = 28u64
 pub const GLTF_E_ANIMATION: u64 = 29u64
 pub const GLTF_E_MORPH: u64 = 30u64
+pub const GLTF_E_EXT_PAYLOAD: u64 = 31u64
 
 /// Morph target capacity cap (morph arc): a primitive declaring more targets
 /// than this refuses GLTF_E_MORPH (fail-closed overflow - the blend cost is
@@ -315,6 +379,10 @@ pub const GLTF_R_TEXTURE_SKIPPED: u64 = 2u64
 pub const GLTF_R_ANIMATION_SKIPPED: u64 = 3u64
 pub const GLTF_R_EMPTY_MESH: u64 = 4u64
 pub const GLTF_R_NO_NORMAL: u64 = 5u64
+/// KHR_materials_unlit accepted: the flag is STORED on GltfMat.unlit but the
+/// render path ignores it today (storage-vs-render honesty report; index =
+/// material index). See the KHR EXTENSIONS section of the module banner.
+pub const GLTF_R_UNLIT_STORED: u64 = 6u64
 
 /// Format selector for gltf_import_forced.
 pub const GLTF_FMT_AUTO: i64 = 0i64
@@ -337,7 +405,12 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
 /// One glTF material mapped onto engine knobs. Factors are LINEAR (glTF
 /// baseColorFactor/emissiveFactor semantics); gltf_mat_to_def feeds these
 /// straight into MaterialDef (albedo/emission) with pbr_enabled so the GGX
-/// kernel consumes metallic/roughness.
+/// kernel consumes metallic/roughness. Emission factors carry the KHR
+/// emissiveStrength scaling baked in at parse time (factor x strength, one
+/// f64 rounding at store). `unlit` stores the KHR_materials_unlit flag; NO
+/// render path honors it today (see GLTF_R_UNLIT_STORED + the module banner's
+/// storage-vs-render honesty note - MaterialDef has no unlit knob and this
+/// arc's contract is zero-host-change).
 @derive(Copy) pub struct GltfMat {
     pub albedo_r: f32
     pub albedo_g: f32
@@ -352,6 +425,10 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
     /// baseColorTexture, or its PNG payload failed to decode -> factors
     /// fallback with a GLTF_R_TEXTURE_SKIPPED report).
     pub base_tex: i64
+    /// KHR_materials_unlit flag (curated KHR arc): true when the material
+    /// declared the extension. STORED + REPORTED only - the render path
+    /// ignores it today (GLTF_R_UNLIT_STORED).
+    pub unlit: bool
 }
 
 /// One extracted texture image: decoded RGBA8 pixels (w*h*4 bytes, row-major,
@@ -663,6 +740,22 @@ struct GtImgRef {
     pub mime: str
 }
 
+/// One parsed KHR_texture_transform (curated KHR arc): spec defaults applied
+/// at parse time; `present` false when the material's baseColorTexture
+/// declares no transform (the UV stream then passes through untouched).
+/// Parameters are f32 (converted from JSON f64 once, at parse) so the bake
+/// in gt_process_prim is pure f32 - the oracle mirrors the pinned tree.
+@derive(Copy)
+struct GtUvTx {
+    pub present: bool
+    pub ox: f32
+    pub oy: f32
+    /// rotation angle in radians (CCW-positive; see the module banner).
+    pub rot: f32
+    pub sx: f32
+    pub sy: f32
+}
+
 struct GtParsed {
     pub bufs: Vec<GtBuf>
     pub bvs: Vec<GtBv>
@@ -675,6 +768,10 @@ struct GtParsed {
     pub imgrefs: Vec<GtImgRef>
     /// Per-material baseColorTexture texture index (-1 = none).
     pub mats_tex: Vec<i64>
+    /// Per-material KHR_texture_transform (parallel to mats; identity +
+    /// present=false when the material declares none). Applied to the
+    /// TEXCOORD_0 stream in gt_process_prim (CPU-side bake).
+    pub mats_uvtx: Vec<GtUvTx>
     pub skins: Vec<GtSkinRaw>
     pub anims: Vec<GtAnimRaw>
     pub roots: Vec<u64>
@@ -935,6 +1032,276 @@ fn gt_obj_ext_refuse(n: std.json.DocNode, mut err: u64) -> bool {
         return true
     }
     return false
+}
+
+// ---------------------------------------------------------------------------
+// Curated KHR extension parsers (Arc A deepening part 4). Semantics split
+// (documented in the module banner's KHR EXTENSIONS section):
+// - UNCURIATED extension names refuse GLTF_E_EXTENSION (the pre-arc refusal,
+//   preserved exactly); object-level extensionsRequired presence refuses too.
+// - Container/type errors inside curated payloads stay GLTF_E_FIELD (the
+//   house rule every other table follows).
+// - Semantic violations of curated payloads refuse GLTF_E_EXT_PAYLOAD.
+// - An EMPTY object-level extensions object {} is accepted (no semantic
+//   content - mirrors the top-level empty extensionsRequired-array precedent).
+// ---------------------------------------------------------------------------
+
+/// Parse a material's curated extensions (KHR_materials_emissive_strength +
+/// KHR_materials_unlit). Returns (emissiveStrength, unlit) with spec defaults
+/// (1.0, false) when the extensions are absent/empty. Any OTHER extension
+/// name refuses GLTF_E_EXTENSION; extensionsRequired presence refuses too.
+fn gt_parse_mat_exts(n: std.json.DocNode, mut err: u64) -> Option<(f64, bool)> {
+    if n.get("extensionsRequired").is_some() {
+        err = GLTF_E_EXTENSION
+        return .None
+    }
+    let strength = 1.0f64
+    let unlit = false
+    let extn = n.get("extensions")
+    if extn.is_none() { return .Some((strength, unlit)) }
+    if extn is .Some(ev) {
+        if !ev.is_object() {
+            err = GLTF_E_FIELD
+            return .None
+        }
+        let fs = ev.fields()
+        let f = fs.next(ev)
+        while f is .Some(ff) {
+            if gt_fail(err) { return .None }
+            let key = ff.key_str()
+            if key == "KHR_materials_emissive_strength" {
+                let av = ev.get(key)
+                if av.is_none() {
+                    err = GLTF_E_FIELD
+                    return .None
+                }
+                if av is .Some(an) {
+                    if !an.is_object() {
+                        err = GLTF_E_FIELD
+                        return .None
+                    }
+                    // Payload keys: emissiveStrength ONLY (unknown keys refuse
+                    // - fail-closed discipline for curated payloads).
+                    let pfs = an.fields()
+                    let pf = pfs.next(an)
+                    while pf is .Some(pff) {
+                        if gt_fail(err) { return .None }
+                        if pff.key_str() != "emissiveStrength" {
+                            err = GLTF_E_EXT_PAYLOAD
+                            return .None
+                        }
+                        pf = pfs.next(an)
+                    }
+                    let sn = an.get("emissiveStrength")
+                    if sn.is_some() {
+                        if sn is .Some(svn) {
+                            let sv = svn.as_f64()
+                            if sv.is_none() {
+                                err = GLTF_E_FIELD
+                                return .None
+                            }
+                            if sv is .Some(x) {
+                                // Spec minimum 0.0; the finiteness gate is
+                                // defense-in-depth (JSON tokens NaN/Infinity
+                                // refuse at parse - E_JSON - and overflowing
+                                // literals fail as_f64 - E_FIELD).
+                                if x < 0.0f64 || !gt_finite(x) {
+                                    err = GLTF_E_EXT_PAYLOAD
+                                    return .None
+                                }
+                                strength = x
+                            }
+                        }
+                    }
+                }
+            } else if key == "KHR_materials_unlit" {
+                let av = ev.get(key)
+                if av.is_none() {
+                    err = GLTF_E_FIELD
+                    return .None
+                }
+                if av is .Some(an) {
+                    if !an.is_object() {
+                        err = GLTF_E_FIELD
+                        return .None
+                    }
+                    // The extension defines NO properties: any key refuses.
+                    let pfs = an.fields()
+                    let pf = pfs.next(an)
+                    while pf is .Some(pff) {
+                        if gt_fail(err) { return .None }
+                        let _uk = pff.key_str()
+                        err = GLTF_E_EXT_PAYLOAD
+                        return .None
+                    }
+                    unlit = true
+                }
+            } else {
+                // UNCURIATED extension: refuse EXACTLY as the pre-arc
+                // blanket refusal did (regression-pinned).
+                err = GLTF_E_EXTENSION
+                return .None
+            }
+            f = fs.next(ev)
+        }
+    }
+    return .Some((strength, unlit))
+}
+
+/// Parse a textureInfo object's (the inline baseColorTexture object's)
+/// curated extensions (KHR_texture_transform). Returns the transform record
+/// with spec defaults applied; present=false when no transform is declared.
+/// Any OTHER extension name refuses GLTF_E_EXTENSION; extensionsRequired
+/// presence refuses too. texCoord > 0 refuses GLTF_E_EXT_PAYLOAD (the mesh
+/// lane carries TEXCOORD_0 only).
+fn gt_parse_texinfo_exts(n: std.json.DocNode, mut err: u64) -> Option<GtUvTx> {
+    if n.get("extensionsRequired").is_some() {
+        err = GLTF_E_EXTENSION
+        return .None
+    }
+    let ident = GtUvTx { present: false, ox: 0.0f32, oy: 0.0f32, rot: 0.0f32, sx: 1.0f32, sy: 1.0f32 }
+    let extn = n.get("extensions")
+    if extn.is_none() { return .Some(ident) }
+    if extn is .Some(ev) {
+        if !ev.is_object() {
+            err = GLTF_E_FIELD
+            return .None
+        }
+        // Accumulate across ALL keys (no early return: a later unknown key
+        // must still refuse even when an earlier key was the curated one).
+        let has_tx = false
+        let ox = 0.0f64
+        let oy = 0.0f64
+        let rot = 0.0f64
+        let sx = 1.0f64
+        let sy = 1.0f64
+        let fs = ev.fields()
+        let f = fs.next(ev)
+        while f is .Some(ff) {
+            if gt_fail(err) { return .None }
+            let key = ff.key_str()
+            if key != "KHR_texture_transform" {
+                // UNCURIATED extension on the textureInfo object: refuse
+                // (this site previously IGNORED the key silently - the KHR
+                // arc closes that hole fail-closed).
+                err = GLTF_E_EXTENSION
+                return .None
+            }
+            let av = ev.get(key)
+            if av.is_none() {
+                err = GLTF_E_FIELD
+                return .None
+            }
+            if av is .Some(an) {
+                if !an.is_object() {
+                    err = GLTF_E_FIELD
+                    return .None
+                }
+                let pfs = an.fields()
+                let pf = pfs.next(an)
+                while pf is .Some(pff) {
+                    if gt_fail(err) { return .None }
+                    let pkey = pff.key_str()
+                    if pkey == "offset" || pkey == "scale" {
+                        // VEC2 numeric array (container-type errors E_FIELD;
+                        // non-finite elements E_EXT_PAYLOAD).
+                        let pv = an.get(pkey)
+                        if pv.is_none() {
+                            err = GLTF_E_FIELD
+                            return .None
+                        }
+                        if pv is .Some(pvn) {
+                            if !pvn.is_array() || pvn.len() != 2u64 {
+                                err = GLTF_E_FIELD
+                                return .None
+                            }
+                            let vals = [0.0f64, 0.0f64]
+                            let vs = vals
+                            let ci = 0u64
+                            while ci < 2u64 {
+                                let cen = pvn.at(ci)
+                                if cen.is_none() {
+                                    err = GLTF_E_FIELD
+                                    return .None
+                                }
+                                if cen is .Some(cvn) {
+                                    let cv = cvn.as_f64()
+                                    if cv.is_none() {
+                                        err = GLTF_E_FIELD
+                                        return .None
+                                    }
+                                    if cv is .Some(cx) {
+                                        if !gt_finite(cx) {
+                                            err = GLTF_E_EXT_PAYLOAD
+                                            return .None
+                                        }
+                                        vs[ci] = cx
+                                    }
+                                }
+                                ci = ci + 1u64
+                            }
+                            if pkey == "offset" {
+                                ox = vs[0]; oy = vs[1]
+                            } else {
+                                sx = vs[0]; sy = vs[1]
+                            }
+                        }
+                    } else if pkey == "rotation" {
+                        let pv = an.get(pkey)
+                        if pv.is_none() {
+                            err = GLTF_E_FIELD
+                            return .None
+                        }
+                        if pv is .Some(pvn) {
+                            let rv = pvn.as_f64()
+                            if rv.is_none() {
+                                err = GLTF_E_FIELD
+                                return .None
+                            }
+                            if rv is .Some(rx) {
+                                if !gt_finite(rx) {
+                                    err = GLTF_E_EXT_PAYLOAD
+                                    return .None
+                                }
+                                rot = rx
+                            }
+                        }
+                    } else if pkey == "texCoord" {
+                        let pv = an.get(pkey)
+                        if pv.is_none() {
+                            err = GLTF_E_FIELD
+                            return .None
+                        }
+                        if pv is .Some(pvn) {
+                            let tv = pvn.as_u64()
+                            if tv.is_none() {
+                                err = GLTF_E_FIELD
+                                return .None
+                            }
+                            if tv is .Some(tx) {
+                                if tx > 0u64 {
+                                    // Only TEXCOORD_0 is carried by the mesh
+                                    // lane; other UV sets refuse (fail-closed).
+                                    err = GLTF_E_EXT_PAYLOAD
+                                    return .None
+                                }
+                            }
+                        }
+                    } else {
+                        err = GLTF_E_EXT_PAYLOAD
+                        return .None
+                    }
+                    pf = pfs.next(an)
+                }
+                has_tx = true
+            }
+            f = fs.next(ev)
+        }
+        if has_tx {
+            return .Some(GtUvTx { present: true, ox: ox.to_f32(), oy: oy.to_f32(), rot: rot.to_f32(), sx: sx.to_f32(), sy: sy.to_f32() })
+        }
+    }
+    return .Some(ident)
 }
 
 /// Optional u64 field; def when absent, E_FIELD when present-but-invalid.
@@ -1901,6 +2268,10 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
     // mats. Resolution (pixels) happens in the build phase once buffers are
     // validated.
     let mats_tex = Vec.new<i64>()
+    // Per-material KHR_texture_transform (curated KHR arc); parallel to mats
+    // (identity + present=false when the material declares none). Baked into
+    // the TEXCOORD_0 stream in gt_process_prim.
+    let mats_uvtx = Vec.new<GtUvTx>()
     let matn = root.get("materials")
     if matn.is_some() {
         if matn is .Some(marr) {
@@ -1917,7 +2288,25 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                     return .None
                 }
                 if en is .Some(entry) {
-                    if gt_obj_ext_refuse(entry, mut err) { return .None }
+                    // Curated KHR material extensions (KHR arc): emissive
+                    // strength scaling + unlit flag. UNCURIATED names keep
+                    // refusing GLTF_E_EXTENSION (the pre-arc blanket refusal,
+                    // regression-pinned); extensionsRequired presence refuses.
+                    let matext = gt_parse_mat_exts(entry, mut err)
+                    if gt_fail(err) { return .None }
+                    if matext.is_none() { return .None }
+                    let em_strength = 1.0f64
+                    let mat_unlit = false
+                    if matext is .Some(mev) {
+                        em_strength = mev.0
+                        mat_unlit = mev.1
+                    }
+                    if mat_unlit {
+                        // Storage-vs-render honesty: the flag is stored below
+                        // and reported here, but no render path honors it yet
+                        // (GLTF_R_UNLIT_STORED; see the module banner).
+                        reports.push(GltfReport { kind: GLTF_R_UNLIT_STORED, index: mi })
+                    }
                     let ar = 1.0f64
                     let ag = 1.0f64
                     let ab = 1.0f64
@@ -1929,6 +2318,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                     let eb = 0.0f64
                     let bct_present = false
                     let bct_idx = 0i64
+                    let uvtx_local = GtUvTx { present: false, ox: 0.0f32, oy: 0.0f32, rot: 0.0f32, sx: 1.0f32, sy: 1.0f32 }
                     let pbr = entry.get("pbrMetallicRoughness")
                     if pbr.is_some() {
                         if pbr is .Some(pobj) {
@@ -1987,6 +2377,18 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                             bct_idx = x
                                         }
                                     }
+                                    // KHR_texture_transform (curated KHR arc):
+                                    // the textureInfo object IS the spec's
+                                    // attachment point. UNCURIATED names refuse
+                                    // (this site previously ignored the key
+                                    // silently - the KHR arc closes that hole
+                                    // fail-closed).
+                                    let uvtx_o = gt_parse_texinfo_exts(bcn, mut err)
+                                    if gt_fail(err) { return .None }
+                                    if uvtx_o.is_none() { return .None }
+                                    if uvtx_o is .Some(uvtx_v) {
+                                        uvtx_local = uvtx_v
+                                    }
                                 }
                             }
                         }
@@ -2003,17 +2405,27 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                             er = vals[0]; eg = vals[1]; eb = vals[2]
                         }
                     }
+                    // KHR_materials_emissive_strength (curated KHR arc): scale
+                    // the emissive factors IN f64 BEFORE the single f64->f32
+                    // rounding at store (one rounding, the base factor
+                    // pipeline's shape). Strength 1.0 (absent/default) is an
+                    // exact no-op multiply.
+                    er = er * em_strength
+                    eg = eg * em_strength
+                    eb = eb * em_strength
                     mats.push(GltfMat {
                         albedo_r: ar.to_f32(), albedo_g: ag.to_f32(), albedo_b: ab.to_f32(), albedo_a: aa.to_f32(),
                         metallic: metallic.to_f32(), roughness: roughness.to_f32(),
                         emission_r: er.to_f32(), emission_g: eg.to_f32(), emission_b: eb.to_f32(),
                         base_tex: -1i64,
+                        unlit: mat_unlit,
                     })
                     if bct_present {
                         mats_tex.push(bct_idx)
                     } else {
                         mats_tex.push(-1i64)
                     }
+                    mats_uvtx.push(uvtx_local)
                 }
                 mi = mi + 1u64
             }
@@ -2460,7 +2872,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
             }
         }
     }
-    return .Some(GtParsed { bufs: bufs, bvs: bvs, accs: accs, meshes: meshes, nodes: nodes, mats: mats, samplers: samplers, texrefs: texrefs, imgrefs: imgrefs, mats_tex: mats_tex, skins: skins_raw, anims: anims_raw, roots: roots, reports: reports })
+    return .Some(GtParsed { bufs: bufs, bvs: bvs, accs: accs, meshes: meshes, nodes: nodes, mats: mats, samplers: samplers, texrefs: texrefs, imgrefs: imgrefs, mats_tex: mats_tex, mats_uvtx: mats_uvtx, skins: skins_raw, anims: anims_raw, roots: roots, reports: reports })
 }
 
 fn gt_type_ncomp(t: str) -> u64 {
@@ -3099,6 +3511,32 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
     }
     gt_pad_zero(mut nrm, vert_n)
     gt_pad_zero(mut uv, vert_n)
+    // KHR_texture_transform bake (curated KHR arc): the owning material's
+    // textureInfo transform applies HERE - CPU-side, BEFORE chunking, so
+    // boundary duplication carries transformed UVs verbatim (the chunk lane
+    // copies attributes by global id untouched). Pinned f32 expression tree
+    // (module banner): u' = ((c*sx)*u - (s*sy)*v) + ox; v' = ((s*sx)*u +
+    // (c*sy)*v) + oy with c = cos(rot), s = sin(rot). prim.mat was range-
+    // checked against the mats table above, and mats_uvtx is parallel to
+    // mats, so this index is in bounds. The identity transform (present but
+    // all-defaults) reduces EXACTLY: c=1, s=0 make every term exact.
+    if prim.mat >= 0i64 {
+        let tx = parsed.mats_uvtx[prim.mat.to_u64()]
+        if tx.present {
+            let c = std.f32.cos(tx.rot)
+            let s = std.f32.sin(tx.rot)
+            let a = c * tx.sx
+            let b = s * tx.sy
+            let d = s * tx.sx
+            let e = c * tx.sy
+            let k = 0u64
+            while k < uv.len() {
+                let u0 = uv[k]
+                uv[k] = v3((a * u0.x - b * u0.y) + tx.ox, (d * u0.x + e * u0.y) + tx.oy, u0.z)
+                k = k + 1u64
+            }
+        }
+    }
     // Indices: explicit (validated) or implicit sequential.
     let idx = Vec.new<u64>()
     if prim.idx >= 0i64 {

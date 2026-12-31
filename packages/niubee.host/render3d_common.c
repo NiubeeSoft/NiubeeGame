@@ -5296,6 +5296,14 @@ static WGPUBindGroupLayout g_3d_cvi_bgl = NULL;
 static WGPUPipelineLayout g_3d_cvi_play = NULL;
 static WGPUBindGroup g_3d_cvi_bg = NULL;
 static WGPURenderPipeline g_3d_pipe_cvi = NULL;
+// Particle-view live flag (Arc C deepening part 3; DEFINED here - a tentative
+// definition, zero at startup like every other lane-state value - because the
+// R127 transform bridge below INVALIDATES it: that bridge overwrites the shared
+// modulation texture with transform content, so the particle view's U2 live-
+// check must go false. The particle section's entries (at the file end) read/
+// set it without redeclaring. NEUTRAL for particle-free consumers: the flag
+// stays 0 unless a particle bridge ran first).
+static int g_3d_pv_bridged;
 
 /// Arc C interop: the gated lazy creation of the MODULATION TEXTURE (INTERNAL).
 /// BGRA8Unorm at NH3D_CMP_INTEROP_TEX_DIM^2 (= NH3D_COMPUTE_MAX_ELEMS pixels -
@@ -5563,6 +5571,11 @@ int nh3d_compute_to_texture(const Nh3dHost *h, const float *in, uint64_t n) {
         return 1;
     }
     wgpuQueueSubmit(h->queue, 1, &cmd);
+    // Particle-view live-flag invalidation (Arc C part 3): this bridge
+    // overwrites the shared texture with TRANSFORM content, so a particle view
+    // render after this call refuses (U2 form) instead of sampling non-particle
+    // content as positions.
+    g_3d_pv_bridged = 0;
     return 0;
 }
 
@@ -5634,6 +5647,720 @@ int nh3d_compute_view_render(const Nh3dHost *h, int clear_first) {
     WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
     // ENCODE-WINDOW GATE (the same discipline as nh3d_compute_to_texture: a
     // dirty Finish releases the handle and NEVER submits it).
+    if (cmd == NULL || nh3d_error_gen() != genE) {
+        if (cmd != NULL) wgpuCommandBufferRelease(cmd);
+        return 1;
+    }
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}
+// ---- Arc C deepening part 3: stateful particle integrator + consumer ----------
+// See render3d_common.h's particle section for the FULL contract record (the
+// Phase-0 probe findings - the stateful-feedback verdict, the capacity math,
+// the particle error matrix, the view-stage prerequisites; conventions table;
+// failure contract; cap-bit decision; neutrality). The mechanism underpinning
+// the fail-closed creation is the R117/R125/R126/R127 dual-path surface
+// verbatim: the device error callback captures Path-A errors; every creation
+// window below is gated on the nh3d_error_gen() counter delta; handles from a
+// dirty window are released + NEVER used (using one aborts at submit via Path
+// B). The over-capacity dispatch class is SILENT GPU-side (the probe matrix),
+// so the C-side count guards are load-bearing.
+
+// The FIXED particle-integrator kernel (documented conventions): semi-implicit
+// Euler (house convention - velocity FIRST: v += a*dt, THEN p += v*dt with the
+// UPDATED v) over planar [x,y] positions/velocities with a REFLECT-AT-BOUNDS
+// guard (p outside [0,bounds) -> p clamped to the bound AND that axis's
+// velocity negated). Shape B from the P0 probe (SEPARATE pos/vel buffers, BOTH
+// read_write, both integrated in place - the stateful part): the probe verified
+// this shape GREEN end-to-end (3 frames consecutive across submits, EXACT
+// against the CPU closed-form mirror, counter clean) at n = 64 AND at the full
+// 32768-particle cap. The workgroup size matches NH3D_COMPUTE_WORKGROUP (64,
+// inside the probed Metal 256/256/64 max). Entry point "cs_main" (the house
+// conventional name; this module is separate from the R126 transform module).
+static const char kComputeParticlesWgsl[] =
+    "struct PParams { dt: f32, gx: f32, gy: f32, bounds: f32, count: u32 };\n"
+    "@group(0) @binding(0) var<storage, read_write> pos: array<f32>;\n"
+    "@group(0) @binding(1) var<storage, read_write> vel: array<f32>;\n"
+    "@group(0) @binding(2) var<uniform> params: PParams;\n"
+    "@compute @workgroup_size(64)\n"
+    "fn cs_main(@builtin(global_invocation_id) gid: vec3u) {\n"
+    "    let i = gid.x;\n"
+    "    if (i >= params.count) { return; }\n"
+    "    let b = 2u * i;\n"
+    "    var x = pos[b];\n"
+    "    var y = pos[b + 1u];\n"
+    "    var vx = vel[b];\n"
+    "    var vy = vel[b + 1u];\n"
+    "    vx = vx + params.gx * params.dt;\n"
+    "    vy = vy + params.gy * params.dt;\n"
+    "    x = x + vx * params.dt;\n"
+    "    y = y + vy * params.dt;\n"
+    "    if (x < 0.0 || x > params.bounds) { x = clamp(x, 0.0, params.bounds); vx = -vx; }\n"
+    "    if (y < 0.0 || y > params.bounds) { y = clamp(y, 0.0, params.bounds); vy = -vy; }\n"
+    "    pos[b] = x;\n"
+    "    pos[b + 1u] = y;\n"
+    "    vel[b] = vx;\n"
+    "    vel[b + 1u] = vy;\n"
+    "}\n";
+
+// The FIXED particle-view stage (documented conventions): vs_pview is the R127
+// full-screen triangle with the v-flip (screen pixel (px,py) row-major from the
+// TOP maps directly to the texture/buffer layout). fs_pview reconstructs each
+// particle's (x,y) from the modulation texture's raw f32 bits (texel 2k = x,
+// 2k+1 = y; byte-exact via u32(c*255+0.5) - the TRUNCATION-safe form the probe
+// pinned - then bitcast) and accumulates a BOX dot test (|dx| < radius && |dy|
+// < radius - abs + compare ONLY: no sqrt, no FMA exposure, so the CPU pixel
+// oracle is EXACT) into min(acc, 1.0) -> white dots on black. The dynamic
+// uniform-count loop was probe-verified GREEN (the P0 pview modes: 8/8 dots at
+// the predicted pixels, box-test oracle omitted=0 extra=0 on static AND moved
+// frames, motion witness px 6 -> 57, counter clean).
+static const char kComputeParticlesViewWgsl[] =
+    "struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };\n"
+    "struct PVParams { count: u32, radius: f32 };\n"
+    "@vertex fn vs_pview(@builtin(vertex_index) vi: u32) -> VOut {\n"
+    "    var o: VOut;\n"
+    "    let xs = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n"
+    "    let p = xs[vi];\n"
+    "    o.pos = vec4f(p, 0.0, 1.0);\n"
+    "    o.uv = vec2f(0.5 + 0.5 * p.x, 0.5 - 0.5 * p.y);\n"
+    "    return o;\n"
+    "}\n"
+    "@group(0) @binding(0) var pv_tex: texture_2d<f32>;\n"
+    "@group(0) @binding(1) var pv_samp: sampler;\n"
+    "@group(0) @binding(2) var<uniform> pv_params: PVParams;\n"
+    "fn fetch_f32(idx: u32) -> f32 {\n"
+    "    let tx = idx % 256u;\n"
+    "    let ty = idx / 256u;\n"
+    "    let uv = (vec2f(f32(tx) + 0.5, f32(ty) + 0.5)) / 256.0;\n"
+    "    let c = textureSample(pv_tex, pv_samp, uv);\n"
+    "    let b0 = u32(c.b * 255.0 + 0.5);\n"
+    "    let b1 = u32(c.g * 255.0 + 0.5);\n"
+    "    let b2 = u32(c.r * 255.0 + 0.5);\n"
+    "    let b3 = u32(c.a * 255.0 + 0.5);\n"
+    "    let bits = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);\n"
+    "    return bitcast<f32>(bits);\n"
+    "}\n"
+    "@fragment fn fs_pview(i: VOut) -> @location(0) vec4f {\n"
+    "    let q = i.uv;\n"
+    "    var acc = 0.0;\n"
+    "    for (var k = 0u; k < pv_params.count; k = k + 1u) {\n"
+    "        let px = fetch_f32(2u * k);\n"
+    "        let py = fetch_f32(2u * k + 1u);\n"
+    "        let dx = abs(q.x - px);\n"
+    "        let dy = abs(q.y - py);\n"
+    "        acc = acc + select(0.0, 1.0, dx < pv_params.radius && dy < pv_params.radius);\n"
+    "    }\n"
+    "    let v = min(acc, 1.0);\n"
+    "    return vec4f(v, v, v, 1.0);\n"
+    "}\n";
+
+// Particle-lane module state (all DEFAULT to the byte-neutral values: nothing
+// compiled, no buffers - consumers that never call the particle entries are
+// byte-identical by construction; the lane has NO draw-path interaction until
+// the view render, which is a DEDICATED entry). Single-threaded-main assumption
+// matches the module. TWO latches with DISJOINT failure domains: the compute
+// lane (g_3d_part_failed - integrator module/pipeline/buffers) and the view
+// lane (g_3d_pv_failed - dot-field pipeline); the SHARED modulation texture
+// keeps the R127 latch (g_3d_cvi_failed). g_3d_part_count is the seeded count
+// (0 = not seeded - the U2 live-check signal); g_3d_pv_bridged records that a
+// PARTICLE bridge has populated the shared texture since the last transform
+// bridge (the particle view's U2 live-check signal - nh3d_compute_to_texture
+// clears it because that bridge overwrites the texture with non-particle
+// content).
+static int g_3d_part_ready = 0;          // compute-lane resources built (set LAST)
+static int g_3d_part_failed = 0;         // latch: first compute-lane creation failed
+static int g_3d_pv_ready = 0;            // view-lane resources built (set LAST)
+static int g_3d_pv_failed = 0;           // latch: first view-lane creation failed
+static uint64_t g_3d_part_count = 0;     // seeded particle count (0 = not seeded)
+static WGPUComputePipeline g_3d_pipe_part = NULL;
+static WGPUBindGroupLayout g_3d_part_bgl = NULL;
+static WGPUPipelineLayout g_3d_part_play = NULL;
+static WGPUBindGroup g_3d_part_bg = NULL;
+static WGPUBuffer g_3d_part_pos = NULL;  // state: planar [x,y] per particle (cap)
+static WGPUBuffer g_3d_part_vel = NULL;  // state: planar [x,y] per particle (cap)
+static WGPUBuffer g_3d_part_ub = NULL;   // PParams uniform (32B)
+static WGPUBuffer g_3d_part_stag = NULL; // readback staging (CopyDst|MapRead; 4*MAX f32)
+static WGPURenderPipeline g_3d_pipe_pv = NULL;
+static WGPUBindGroupLayout g_3d_pv_bgl = NULL;
+static WGPUPipelineLayout g_3d_pv_play = NULL;
+static WGPUBindGroup g_3d_pv_bg = NULL;
+static WGPUSampler g_3d_pv_samp = NULL;  // nearest (exact-texel reads; R127 precedent)
+static WGPUBuffer g_3d_pv_ub = NULL;     // PVParams uniform (16B; count@0, radius@4)
+
+/// Arc C particles: the gated lazy creation of the COMPUTE lane (INTERNAL).
+/// Creates the shader module (kComputeParticlesWgsl), bind group layout (the
+/// R126 three-entry shape: storage/storage/uniform, all Compute-visible),
+/// pipeline layout, compute pipeline, the two cap-sized state buffers, the
+/// params uniform, the readback staging, and the stable bind group. The
+/// shader-sensitive creations (module / pipeline / bind group) are EACH wrapped
+/// in the error-counter gate (the R117 contract: v29 may return NON-NULL handles
+/// even on failure; a dirty window releases the handle - probe-verified safe -
+/// and fails closed). The layout/pipeline-layout/buffer creations are CPU-side
+/// descriptor validation (fixed valid entries, probe-verified): a NULL return is
+/// a device-loss class failure, checked without a gate but still LATCHED (the
+/// R126 create-once policy). Every handle is created into a LOCAL and committed
+/// to the globals only on full success, so a failed ensure leaks nothing and
+/// leaves the globals NULL. g_3d_part_ready is set LAST so a partial failure can
+/// never expose a half-built state on a later call. Idempotent; returns 0 on
+/// refusal/failure (caller fails closed) or when the lane is latched-failed.
+/// PRECONDITION: h->device/h->queue non-NULL (the lane is INDEPENDENT of the
+/// render-lane resources - it needs no scene/atlas/depth dependency).
+static int nh3d_part_ensure(const Nh3dHost *h) {
+    if (g_3d_part_ready) return 1;
+    if (g_3d_part_failed) return 0;   // latch: one diagnostic per failure
+    if (h->device == NULL || h->queue == NULL) return 0;
+    // GATED shader-module creation (the naga parse window).
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kComputeParticlesWgsl;
+    wsl.code.length = strlen(kComputeParticlesWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-particles-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        g_3d_part_failed = 1;   // LATCH (one diagnostic per failure)
+        return 0;
+    }
+    // Bind group layout: the R126 three-entry shape (storage, storage, uniform).
+    // CPU-side descriptor validation (fixed valid entries, probe-verified
+    // GREEN): NULL = device-loss class, no gate, but LATCHED.
+    WGPUBindGroupLayoutEntry pbe[3];
+    pbe[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Compute,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Storage } };
+    pbe[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Compute,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Storage } };
+    pbe[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Compute,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    WGPUBindGroupLayoutDescriptor pbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    pbld.entries = pbe;
+    pbld.entryCount = 3;
+    WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(h->device, &pbld);
+    if (bgl == NULL) { wgpuShaderModuleRelease(mod); g_3d_part_failed = 1; return 0; }
+    // Pipeline layout wrapping the compute bind group layout (CPU-side descriptor
+    // validation; NULL = device-loss class, no gate, but LATCHED).
+    WGPUPipelineLayoutDescriptor ppld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    ppld.bindGroupLayoutCount = 1;
+    ppld.bindGroupLayouts = &bgl;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &ppld);
+    if (play == NULL) {
+        wgpuShaderModuleRelease(mod); wgpuBindGroupLayoutRelease(bgl);
+        g_3d_part_failed = 1; return 0;
+    }
+    // GATED compute-pipeline creation (the validation window; the probe matrix
+    // shows a binding-layout mismatch fires HERE with a NON-NULL handle).
+    int gen1 = nh3d_error_gen();
+    WGPUComputePipelineDescriptor cmpd = WGPU_COMPUTE_PIPELINE_DESCRIPTOR_INIT;
+    cmpd.label = sv3("nh-3d-pipeline-compute-particles");
+    cmpd.layout = play;
+    cmpd.compute.module = mod;
+    cmpd.compute.entryPoint = sv3(NH3D_COMPUTE_ENTRY);
+    WGPUComputePipeline pipe = wgpuDeviceCreateComputePipeline(h->device, &cmpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuComputePipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod); wgpuBindGroupLayoutRelease(bgl); wgpuPipelineLayoutRelease(play);
+        g_3d_part_failed = 1;   // LATCH
+        return 0;
+    }
+    // Module-owned buffers (lazily created at the cap size; the usage pairs
+    // probe-verified GREEN): pos/vel = Storage|CopySrc|CopyDst (pos carries
+    // COPY_SRC for the bridge; vel carries it for symmetry - unused); the params
+    // uniform = Uniform|CopyDst (32 bytes); the readback staging = CopyDst|
+    // MapRead (4*NH3D_PARTICLE_MAX f32 - the R99 pattern; a Storage buffer
+    // CANNOT be mapped directly). Buffer creations are CPU-side descriptor
+    // validation (fixed valid entries): NULL = device-loss class, no gate, but
+    // LATCHED (create-once policy).
+    uint64_t bsize = (uint64_t)NH3D_COMPUTE_MAX_ELEMS * sizeof(float);
+    uint64_t ssize = (uint64_t)NH3D_PARTICLE_MAX * NH3D_PARTICLE_STRIDE * 2u * sizeof(float);
+    WGPUBufferDescriptor pbfd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    pbfd.size = bsize;
+    pbfd.usage = WGPUBufferUsage_Storage | WGPUBufferUsage_CopySrc | WGPUBufferUsage_CopyDst;
+    WGPUBuffer bpos = wgpuDeviceCreateBuffer(h->device, &pbfd);
+    WGPUBuffer bvel = wgpuDeviceCreateBuffer(h->device, &pbfd);
+    WGPUBufferDescriptor pubd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    pubd.size = 32;
+    pubd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    WGPUBuffer bub = wgpuDeviceCreateBuffer(h->device, &pubd);
+    WGPUBufferDescriptor psd = WGPU_BUFFER_DESCRIPTOR_INIT;
+    psd.size = ssize;
+    psd.usage = WGPUBufferUsage_CopyDst | WGPUBufferUsage_MapRead;
+    WGPUBuffer bstag = wgpuDeviceCreateBuffer(h->device, &psd);
+    if (bpos == NULL || bvel == NULL || bub == NULL || bstag == NULL) {
+        if (bpos != NULL) wgpuBufferRelease(bpos);
+        if (bvel != NULL) wgpuBufferRelease(bvel);
+        if (bub != NULL) wgpuBufferRelease(bub);
+        if (bstag != NULL) wgpuBufferRelease(bstag);
+        wgpuComputePipelineRelease(pipe); wgpuBindGroupLayoutRelease(bgl); wgpuPipelineLayoutRelease(play);
+        g_3d_part_failed = 1;   // LATCH
+        return 0;
+    }
+    // Stable bind group (created ONCE at the cap size - the house stable-resource
+    // pattern; the per-step params go through the uniform, NOT a per-call bind
+    // group - the R126 count-passing decision). GATED: CreateBindGroup validates
+    // usage + fires the callback (a dirty window releases + latches).
+    WGPUBindGroupEntry pge[3];
+    pge[0] = (WGPUBindGroupEntry){ .binding = 0, .buffer = bpos, .offset = 0, .size = bsize };
+    pge[1] = (WGPUBindGroupEntry){ .binding = 1, .buffer = bvel, .offset = 0, .size = bsize };
+    pge[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = bub, .offset = 0, .size = 32 };
+    WGPUBindGroupDescriptor pgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    pgd.layout = bgl;
+    pgd.entries = pge;
+    pgd.entryCount = 3;
+    int gen2 = nh3d_error_gen();
+    WGPUBindGroup bg = wgpuDeviceCreateBindGroup(h->device, &pgd);
+    if (bg == NULL || nh3d_error_gen() != gen2) {
+        if (bg != NULL) wgpuBindGroupRelease(bg);
+        wgpuBufferRelease(bpos); wgpuBufferRelease(bvel); wgpuBufferRelease(bub); wgpuBufferRelease(bstag);
+        wgpuComputePipelineRelease(pipe); wgpuBindGroupLayoutRelease(bgl); wgpuPipelineLayoutRelease(play);
+        g_3d_part_failed = 1;   // LATCH
+        return 0;
+    }
+    // Clean window: commit the locals to the globals (the pipeline holds its own
+    // module reference - release our handle; the module stays alive through the
+    // pipeline). g_3d_part_ready is set LAST (the half-built-state discipline).
+    g_3d_part_bgl = bgl;
+    g_3d_part_play = play;
+    g_3d_pipe_part = pipe;
+    g_3d_part_pos = bpos;
+    g_3d_part_vel = bvel;
+    g_3d_part_ub = bub;
+    g_3d_part_stag = bstag;
+    g_3d_part_bg = bg;
+    wgpuShaderModuleRelease(mod);
+    g_3d_part_ready = 1;
+    return 1;
+}
+
+/// Arc C particles: the gated lazy creation of the VIEW lane (INTERNAL). Creates
+/// the nearest sampler (the INIT-macro form - the R127 defect lesson), the shader
+/// module (kComputeParticlesViewWgsl), the three-entry bind group layout (texture
+/// Float/2D + Filtering sampler + uniform, all Fragment-visible), the pipeline
+/// layout, the render pipeline (vs_pview/fs_pview, BGRA8Unorm target, cull None,
+/// NO depth-stencil - the R127 view-lane precedent), the view uniform buffer
+/// (16 bytes), and the stable bind group capturing the modulation view + sampler
+/// + uniform. The shader-sensitive creations (module / pipeline / bind group) are
+/// EACH wrapped in the error-counter gate; the sampler/layout/pipeline-layout/
+/// buffer creations are CPU-side descriptor validation (fixed valid entries): a
+/// NULL return is a device-loss class failure, checked without a gate but still
+/// LATCHED. Every handle is created into a LOCAL and committed to the globals
+/// only on full success (the R126 discipline). g_3d_pv_ready is set LAST.
+/// Idempotent; returns 0 on refusal/failure (caller fails closed) or when the
+/// lane is latched-failed. PRECONDITION: the modulation texture exists (the
+/// caller pre-checks g_3d_cvi_tex) and nh3d_ensure(h) succeeded. Called ONLY
+/// from nh3d_compute_particles_view_render - the default path never reaches it.
+static int nh3d_pv_ensure(const Nh3dHost *h) {
+    if (g_3d_pv_ready) return 1;
+    if (g_3d_pv_failed) return 0;   // latch: one diagnostic per failure
+    if (g_3d_cvi_tex == NULL) return 0;   // lane not live (caller pre-checks too)
+    if (h->scene_view == NULL) return 0;
+    // Nearest/nearest sampler (exact-texel reads - the R127/dsample precedent).
+    // The INIT-macro form is REQUIRED (the bare compound-literal form leaves the
+    // enum sentinels zeroed - the R127 defect). CPU-side creation; NULL =
+    // device-loss class, no gate, but LATCHED.
+    WGPUSamplerDescriptor psd = WGPU_SAMPLER_DESCRIPTOR_INIT;
+    psd.minFilter = WGPUFilterMode_Nearest;
+    psd.magFilter = WGPUFilterMode_Nearest;
+    WGPUSampler samp = wgpuDeviceCreateSampler(h->device, &psd);
+    if (samp == NULL) { g_3d_pv_failed = 1; return 0; }
+    // GATED shader-module creation (the naga parse window).
+    int gen0 = nh3d_error_gen();
+    WGPUShaderSourceWGSL wsl = WGPU_SHADER_SOURCE_WGSL_INIT;
+    wsl.chain.sType = WGPUSType_ShaderSourceWGSL;
+    wsl.code.data = kComputeParticlesViewWgsl;
+    wsl.code.length = strlen(kComputeParticlesViewWgsl);
+    WGPUShaderModuleDescriptor smd = WGPU_SHADER_MODULE_DESCRIPTOR_INIT;
+    smd.label = sv3("nh-3d-compute-particles-view-shader");
+    smd.nextInChain = (WGPUChainedStruct *)&wsl;
+    WGPUShaderModule mod = wgpuDeviceCreateShaderModule(h->device, &smd);
+    if (mod == NULL || nh3d_error_gen() != gen0) {
+        if (mod != NULL) wgpuShaderModuleRelease(mod);
+        wgpuSamplerRelease(samp);
+        g_3d_pv_failed = 1;   // LATCH
+        return 0;
+    }
+    // Bind group layout: THREE Fragment-visible bindings (the view lane's own
+    // table - texture + sampler + uniform; it shares NOTHING with the main or
+    // the R127 view layouts). CPU-side descriptor validation (fixed valid
+    // entries, probe-verified GREEN): NULL = device-loss class, no gate, but
+    // LATCHED.
+    WGPUBindGroupLayoutEntry pve[3];
+    pve[0] = (WGPUBindGroupLayoutEntry){ .binding = 0, .visibility = WGPUShaderStage_Fragment,
+        .texture = (WGPUTextureBindingLayout){ .sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D } };
+    pve[1] = (WGPUBindGroupLayoutEntry){ .binding = 1, .visibility = WGPUShaderStage_Fragment,
+        .sampler = (WGPUSamplerBindingLayout){ .type = WGPUSamplerBindingType_Filtering } };
+    pve[2] = (WGPUBindGroupLayoutEntry){ .binding = 2, .visibility = WGPUShaderStage_Fragment,
+        .buffer = (WGPUBufferBindingLayout){ .type = WGPUBufferBindingType_Uniform } };
+    WGPUBindGroupLayoutDescriptor pvbld = WGPU_BIND_GROUP_LAYOUT_DESCRIPTOR_INIT;
+    pvbld.entries = pve;
+    pvbld.entryCount = 3;
+    WGPUBindGroupLayout bgl = wgpuDeviceCreateBindGroupLayout(h->device, &pvbld);
+    if (bgl == NULL) {
+        wgpuShaderModuleRelease(mod); wgpuSamplerRelease(samp);
+        g_3d_pv_failed = 1; return 0;
+    }
+    // Pipeline layout wrapping the view bind group layout (CPU-side descriptor
+    // validation; NULL = device-loss class, no gate, but LATCHED).
+    WGPUPipelineLayoutDescriptor pvpld = WGPU_PIPELINE_LAYOUT_DESCRIPTOR_INIT;
+    pvpld.bindGroupLayoutCount = 1;
+    pvpld.bindGroupLayouts = &bgl;
+    WGPUPipelineLayout play = wgpuDeviceCreatePipelineLayout(h->device, &pvpld);
+    if (play == NULL) {
+        wgpuShaderModuleRelease(mod); wgpuBindGroupLayoutRelease(bgl); wgpuSamplerRelease(samp);
+        g_3d_pv_failed = 1; return 0;
+    }
+    // View uniform buffer (16 bytes; PVParams {count: u32, radius: f32} at
+    // offsets 0/4; written per view call). CPU-side creation; NULL =
+    // device-loss class, no gate, but LATCHED.
+    WGPUBufferDescriptor pvud = WGPU_BUFFER_DESCRIPTOR_INIT;
+    pvud.size = 16;
+    pvud.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
+    WGPUBuffer bub = wgpuDeviceCreateBuffer(h->device, &pvud);
+    if (bub == NULL) {
+        wgpuShaderModuleRelease(mod); wgpuBindGroupLayoutRelease(bgl); wgpuPipelineLayoutRelease(play); wgpuSamplerRelease(samp);
+        g_3d_pv_failed = 1; return 0;
+    }
+    // GATED render-pipeline creation (the validation window). Shape: vs_pview
+    // with NO vertex buffers (the vertex_index full-screen triangle - the R127
+    // probe-proven shape), fs_pview, ONE BGRA8Unorm target, TriangleList, cull
+    // None, NO depth-stencil state (the R127 view-lane precedent).
+    int gen1 = nh3d_error_gen();
+    WGPUVertexState vstate = WGPU_VERTEX_STATE_INIT;
+    vstate.module = mod; vstate.entryPoint = sv3("vs_pview");
+    vstate.bufferCount = 0; vstate.buffers = NULL;
+    WGPUColorTargetState cts = WGPU_COLOR_TARGET_STATE_INIT;
+    cts.format = WGPUTextureFormat_BGRA8Unorm;
+    WGPUFragmentState fstate = WGPU_FRAGMENT_STATE_INIT;
+    fstate.module = mod; fstate.entryPoint = sv3("fs_pview");
+    fstate.targetCount = 1; fstate.targets = &cts;
+    WGPURenderPipelineDescriptor rpd = WGPU_RENDER_PIPELINE_DESCRIPTOR_INIT;
+    rpd.label = sv3("nh-3d-pipeline-compute-particles-view");
+    rpd.layout = play;
+    rpd.vertex = vstate;
+    rpd.fragment = &fstate;
+    rpd.primitive.topology = WGPUPrimitiveTopology_TriangleList;
+    rpd.primitive.cullMode = WGPUCullMode_None;
+    WGPURenderPipeline pipe = wgpuDeviceCreateRenderPipeline(h->device, &rpd);
+    if (pipe == NULL || nh3d_error_gen() != gen1) {
+        if (pipe != NULL) wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod); wgpuBindGroupLayoutRelease(bgl); wgpuPipelineLayoutRelease(play);
+        wgpuSamplerRelease(samp); wgpuBufferRelease(bub);
+        g_3d_pv_failed = 1;   // LATCH
+        return 0;
+    }
+    // GATED bind-group creation (the usage-validation window - the R126/R127
+    // bad-usage finding: CreateBindGroup validates usage + fires the callback;
+    // a dirty window releases + latches).
+    WGPUBindGroupEntry pge[3];
+    pge[0] = (WGPUBindGroupEntry){ .binding = 0, .textureView = g_3d_cvi_view };
+    pge[1] = (WGPUBindGroupEntry){ .binding = 1, .sampler = samp };
+    pge[2] = (WGPUBindGroupEntry){ .binding = 2, .buffer = bub, .offset = 0, .size = 16 };
+    WGPUBindGroupDescriptor pgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
+    pgd.layout = bgl;
+    pgd.entries = pge;
+    pgd.entryCount = 3;
+    int gen2 = nh3d_error_gen();
+    WGPUBindGroup bg = wgpuDeviceCreateBindGroup(h->device, &pgd);
+    if (bg == NULL || nh3d_error_gen() != gen2) {
+        if (bg != NULL) wgpuBindGroupRelease(bg);
+        wgpuRenderPipelineRelease(pipe);
+        wgpuShaderModuleRelease(mod); wgpuBindGroupLayoutRelease(bgl); wgpuPipelineLayoutRelease(play);
+        wgpuSamplerRelease(samp); wgpuBufferRelease(bub);
+        g_3d_pv_failed = 1;   // LATCH
+        return 0;
+    }
+    // Clean window: commit the locals to the globals (the pipeline holds its own
+    // module reference - release our handle; the module stays alive through the
+    // pipeline). g_3d_pv_ready is set LAST (the half-built-state discipline).
+    g_3d_pv_bgl = bgl;
+    g_3d_pv_play = play;
+    g_3d_pipe_pv = pipe;
+    g_3d_pv_samp = samp;
+    g_3d_pv_ub = bub;
+    g_3d_pv_bg = bg;
+    wgpuShaderModuleRelease(mod);
+    g_3d_pv_ready = 1;
+    return 1;
+}
+
+int nh3d_compute_particles_seed(const Nh3dHost *h, const float *pos, const float *vel, uint64_t n) {
+    // Fail-closed argument validation BEFORE any state mutation or GPU work
+    // (house setter/draw convention): NULL host/device/queue, NULL pos/vel, n==0,
+    // or n > cap -> rc 1 with NO GPU work. Documented rc form: 0 = success, 1 =
+    // refusal/failure. Writes n particles' planar [x,y] positions (2n f32) and
+    // velocities (2n f32) into the module-owned state buffers (created LAZILY at
+    // the cap size on the first seed - counter-gated + latched) and records n for
+    // the step/readback/bridge/view entries. NO dispatch and NO submit: the
+    // queueWriteBuffer writes land before the next step's dispatch via queue
+    // ordering (the R126 input-upload pattern). REQUIRES an initialized host
+    // (device + queue) ONLY - the lane is independent of the render resources.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (pos == NULL || vel == NULL) return 1;
+    if (n == 0 || n > (uint64_t)NH3D_PARTICLE_MAX) return 1;
+    if (!nh3d_part_ensure(h)) return 1;   // lane latched/failed -> fail closed
+    // Upload the state (the in-place write - a re-seed overwrites the persisted
+    // state; queueWriteBuffer requires CopyDst, which both state buffers carry).
+    wgpuQueueWriteBuffer(h->queue, g_3d_part_pos, 0, pos, (size_t)n * NH3D_PARTICLE_STRIDE * sizeof(float));
+    wgpuQueueWriteBuffer(h->queue, g_3d_part_vel, 0, vel, (size_t)n * NH3D_PARTICLE_STRIDE * sizeof(float));
+    g_3d_part_count = n;
+    return 0;
+}
+
+int nh3d_compute_particles_step(const Nh3dHost *h, float dt, float gx, float gy, float bounds) {
+    // Fail-closed argument validation BEFORE any state mutation or GPU work:
+    // NULL host/device/queue, the lane NOT LIVE (the U2-precedent form: called
+    // BEFORE any successful seed -> refuse, never integrate undefined state),
+    // non-finite parameters, dt <= 0, bounds <= 0 -> rc 1 with NO GPU work.
+    // Documented rc form: 0 = success, 1 = refusal/failure. Advances the
+    // persisted state ONE frame (ONE dispatch - N calls per frame = N dispatches,
+    // the R127 entry-level convention): the kernel integrates in place (semi-
+    // implicit Euler + reflect-at-bounds guard). Fire-and-forget (no readback -
+    // consumers use the readback entry or the view render). The over-capacity
+    // dispatch class is SILENT GPU-side (the probe matrix), so the count guard
+    // rides the seeded count written into the uniform (the kernel's own
+    // gid.x >= params.count guard bounds the dispatch). REQUIRES an initialized
+    // host (device + queue) ONLY.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (g_3d_part_pos == NULL) return 1;   // lane not live (U2 precedent)
+    if (!isfinite(dt) || !isfinite(gx) || !isfinite(gy) || !isfinite(bounds)) return 1;
+    if (dt <= 0.0f || bounds <= 0.0f) return 1;
+    // Write the params uniform (the in-place update - the R126 count-uniform
+    // pattern; PParams field offsets: dt@0, gx@4, gy@8, bounds@12, count@16).
+    float ub[8];
+    ub[0] = dt; ub[1] = gx; ub[2] = gy; ub[3] = bounds;
+    ub[4] = 0.0f; ub[5] = 0.0f; ub[6] = 0.0f; ub[7] = 0.0f;
+    uint32_t cnt = (uint32_t)g_3d_part_count;
+    memcpy(&ub[4], &cnt, sizeof(cnt));
+    wgpuQueueWriteBuffer(h->queue, g_3d_part_ub, 0, ub, sizeof(ub));
+    // Encode (the probe-verified pass shape): ONE command encoder carries the
+    // compute pass (setPipeline -> setBindGroup -> dispatch -> end). Dispatch =
+    // ceil(count / NH3D_COMPUTE_WORKGROUP) workgroups in X (Y=Z=1); the kernel
+    // guards gid.x >= params.count so the workgroup-round-up tail is inert.
+    int genE = nh3d_error_gen();
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) return 1;
+    WGPUComputePassDescriptor cpd = WGPU_COMPUTE_PASS_DESCRIPTOR_INIT;
+    WGPUComputePassEncoder cp = wgpuCommandEncoderBeginComputePass(enc, &cpd);
+    if (cp == NULL) { wgpuCommandEncoderRelease(enc); return 1; }
+    wgpuComputePassEncoderSetPipeline(cp, g_3d_pipe_part);
+    wgpuComputePassEncoderSetBindGroup(cp, 0, g_3d_part_bg, 0, NULL);
+    uint32_t wg = (uint32_t)((g_3d_part_count + (uint64_t)NH3D_COMPUTE_WORKGROUP - 1u) / (uint64_t)NH3D_COMPUTE_WORKGROUP);
+    wgpuComputePassEncoderDispatchWorkgroups(cp, wg, 1, 1);
+    wgpuComputePassEncoderEnd(cp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    // ENCODE-WINDOW GATE (the R127 discipline: a dirty Finish releases the
+    // handle and NEVER submits it).
+    if (cmd == NULL || nh3d_error_gen() != genE) {
+        if (cmd != NULL) wgpuCommandBufferRelease(cmd);
+        return 1;
+    }
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    return 0;
+}
+
+int nh3d_compute_particles_readback(const Nh3dHost *h, float *out, uint64_t max_f32) {
+    // Fail-closed refusals BEFORE any GPU work (documented COUNT form: f32 count
+    // written >0, or 0 = refusal/failure): NULL host/device/queue/out, max_f32
+    // == 0, the lane NOT LIVE (the pre-seed U2 form), max_f32 < 4n (the seeded
+    // state does not fit), or a latched/failed creation. Hands back [pos(2n) |
+    // vel(2n)] (n = the seeded count) through the dedicated staging buffer (the
+    // R99 submit->map->poll->copy->unmap ordering; the staging is dedicated to
+    // this lane). Blocks until the copy completes (C-side device poll).
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 0;
+    if (out == NULL || max_f32 == 0) return 0;
+    if (g_3d_part_pos == NULL) return 0;   // lane not live (U2 precedent)
+    uint64_t total = g_3d_part_count * NH3D_PARTICLE_STRIDE * 2u;   // 4n f32
+    if (max_f32 < total) return 0;
+    uint64_t pbytes = g_3d_part_count * NH3D_PARTICLE_STRIDE * sizeof(float);   // 2n*4
+    // Encode the two copies (pos -> stag[0], vel -> stag[pbytes]) in ONE encoder.
+    int genE = nh3d_error_gen();
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) return 0;
+    wgpuCommandEncoderCopyBufferToBuffer(enc, g_3d_part_pos, 0, g_3d_part_stag, 0, pbytes);
+    wgpuCommandEncoderCopyBufferToBuffer(enc, g_3d_part_vel, 0, g_3d_part_stag, pbytes, pbytes);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    // ENCODE-WINDOW GATE (the R127 discipline).
+    if (cmd == NULL || nh3d_error_gen() != genE) {
+        if (cmd != NULL) wgpuCommandBufferRelease(cmd);
+        return 0;
+    }
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    // HOUSE ORDERING (the R99 abort-trap discipline, verbatim): MAP AFTER SUBMIT,
+    // then the blocking DevicePoll resolves BOTH the copies and the map (the
+    // AllowSpontaneous no-op callback fires spontaneously inside the poll), so
+    // GetMappedRange never sees an unmapped buffer (Path B).
+    WGPUBufferMapCallbackInfo mi = WGPU_BUFFER_MAP_CALLBACK_INFO_INIT;
+    mi.mode = WGPUCallbackMode_AllowSpontaneous;
+    mi.callback = nh3d_dmap_cb;
+    wgpuBufferMapAsync(g_3d_part_stag, WGPUMapMode_Read, 0, total * sizeof(float), mi);
+    wgpuDevicePoll(h->device, WGPU_TRUE, NULL);
+    const float *mapped = (const float *)wgpuBufferGetMappedRange(g_3d_part_stag, 0, total * sizeof(float));
+    if (mapped == NULL) { wgpuBufferUnmap(g_3d_part_stag); return 0; }
+    memcpy(out, mapped, (size_t)total * sizeof(float));
+    wgpuBufferUnmap(g_3d_part_stag);
+    return (int)total;
+}
+
+int nh3d_compute_particles_to_texture(const Nh3dHost *h, uint64_t n) {
+    // Fail-closed argument validation BEFORE any state mutation or GPU work:
+    // NULL host/device/queue, the lane NOT LIVE (the U2-precedent form: called
+    // BEFORE any successful seed -> refuse, never bridge undefined state), n==0,
+    // n > cap, or n > the SEEDED count (bridging past the seed would read
+    // unseeded state) -> rc 1 with NO GPU work. Documented rc form: 0 = success,
+    // 1 = refusal/failure. Bridges n particles' POSITIONS (the pos buffer's first
+    // 2n f32 - vel is never bridged) into the SHARED R127 modulation texture via
+    // the same two-box CopyBufferToTexture geometry (K = 2n samples: full rows as
+    // ONE box (DIM, K/DIM) when K/DIM > 0, then the remainder row as a SECOND box
+    // (K%DIM, 1) at buffer offset (K/DIM)*1024 and texture origin (0, K/DIM, 0)
+    // when K%DIM > 0; texels >= K are NEVER written). ONE submit (fire-and-forget
+    // GPU->GPU; queue ordering makes the texture visible to every LATER submit).
+    // Sets the particle-view live flag (the transform bridge clears it - that
+    // bridge overwrites the texture with non-particle content). REQUIRES an
+    // initialized host (device + queue) ONLY.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (g_3d_part_pos == NULL) return 1;   // lane not live (U2 precedent)
+    if (n == 0 || n > (uint64_t)NH3D_PARTICLE_MAX) return 1;
+    if (n > g_3d_part_count) return 1;     // bridging past the seed refused
+    if (!nh3d_cvi_tex_ensure(h)) return 1;   // shared modulation texture (R127 gated+latched)
+    // Encode (the R127 probe-verified shapes): ONE command encoder carries the
+    // bridge copy (NO dispatch - the state was integrated by prior step calls;
+    // queue ordering makes those writes visible to this submit). COPY GEOMETRY
+    // (exact - no stale-texel leakage): K = 2n f32 samples; bytesPerRow = DIM*4
+    // = 1024 (a multiple of 256); rowsPerImage = the box height in both cases.
+    int genE = nh3d_error_gen();
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) return 1;
+    uint64_t k = n * NH3D_PARTICLE_STRIDE;             // 2n f32 samples
+    uint32_t dim = NH3D_CMP_INTEROP_TEX_DIM;
+    uint32_t bpr = dim * 4u;
+    uint64_t rows_full = k / (uint64_t)dim;
+    uint32_t rem = (uint32_t)(k % (uint64_t)dim);
+    if (rows_full > 0) {
+        WGPUTexelCopyBufferInfo s1 = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+        s1.buffer = g_3d_part_pos;
+        s1.layout.offset = 0;
+        s1.layout.bytesPerRow = bpr;
+        s1.layout.rowsPerImage = (uint32_t)rows_full;
+        WGPUTexelCopyTextureInfo d1 = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        d1.texture = g_3d_cvi_tex;
+        d1.mipLevel = 0;
+        d1.origin = (WGPUOrigin3D){ 0, 0, 0 };
+        WGPUExtent3D e1 = { .width = dim, .height = (uint32_t)rows_full, .depthOrArrayLayers = 1 };
+        wgpuCommandEncoderCopyBufferToTexture(enc, &s1, &d1, &e1);
+    }
+    if (rem > 0) {
+        WGPUTexelCopyBufferInfo s2 = WGPU_TEXEL_COPY_BUFFER_INFO_INIT;
+        s2.buffer = g_3d_part_pos;
+        s2.layout.offset = rows_full * (uint64_t)bpr;
+        s2.layout.bytesPerRow = bpr;
+        s2.layout.rowsPerImage = 1;
+        WGPUTexelCopyTextureInfo d2 = WGPU_TEXEL_COPY_TEXTURE_INFO_INIT;
+        d2.texture = g_3d_cvi_tex;
+        d2.mipLevel = 0;
+        d2.origin = (WGPUOrigin3D){ 0, (uint32_t)rows_full, 0 };
+        WGPUExtent3D e2 = { .width = rem, .height = 1, .depthOrArrayLayers = 1 };
+        wgpuCommandEncoderCopyBufferToTexture(enc, &s2, &d2, &e2);
+    }
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    // ENCODE-WINDOW GATE (the R127 discipline: the copy-encoding error classes
+    // surface at Finish; a dirty Finish releases the handle and NEVER submits).
+    if (cmd == NULL || nh3d_error_gen() != genE) {
+        if (cmd != NULL) wgpuCommandBufferRelease(cmd);
+        return 1;
+    }
+    wgpuQueueSubmit(h->queue, 1, &cmd);
+    g_3d_pv_bridged = 1;   // the shared texture now holds particle positions
+    return 0;
+}
+
+int nh3d_compute_particles_view_render(const Nh3dHost *h, uint64_t n, int clear_first) {
+    // Fail-closed argument validation BEFORE any state mutation or GPU work:
+    // NULL host/device/queue/scene_view, n==0, n > cap, n > the SEEDED count,
+    // clear_first outside {0,1}, the interop lane NOT LIVE (no modulation
+    // texture), or the particle view NOT LIVE (called BEFORE any successful
+    // nh3d_compute_particles_to_texture - the U2-precedent fail-closed form: the
+    // draw refuses before creating anything, never samples undefined content)
+    // -> rc 1 with NO GPU work. Documented rc form: 0 = success, 1 =
+    // refusal/failure. Renders n particles as distance-field dots into the scene
+    // target through the dedicated particle-view pipeline (the witnessed consumer
+    // of the particle lane: the EXACT box-test pixel oracle above). THE
+    // clear_first convention is the R127 view-render precedent (1 clears the
+    // scene attachment to the standing clear value AND the light target to black
+    // opaque for the fs_comp pure passthrough; 0 loads them). REQUIRES the
+    // standard draw-prerequisite class (nh3d_ensure).
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (h->scene_view == NULL) return 1;
+    if (n == 0 || n > (uint64_t)NH3D_PARTICLE_MAX) return 1;
+    if (n > g_3d_part_count) return 1;     // rendering past the seed refused
+    if (clear_first != 0 && clear_first != 1) return 1;
+    if (g_3d_cvi_tex == NULL) return 1;    // interop lane not live (U2 precedent)
+    if (!g_3d_pv_bridged) return 1;        // particle view not live (U2 precedent)
+    if (!nh3d_ensure(h)) return 1;         // standard draw-prerequisite class
+    if (!nh3d_pv_ensure(h)) return 1;      // view lane (gated+latched)
+    // Write the view uniform (PVParams {count: u32 @0, radius: f32 @4}; the
+    // radius is the documented fixed convention).
+    float vub[4];
+    vub[0] = 0.0f; vub[1] = NH3D_PARTICLE_VIEW_RADIUS; vub[2] = 0.0f; vub[3] = 0.0f;
+    uint32_t cnt = (uint32_t)n;
+    memcpy(&vub[0], &cnt, sizeof(cnt));
+    wgpuQueueWriteBuffer(h->queue, g_3d_pv_ub, 0, vub, sizeof(vub));
+    if (clear_first) {
+        // Clear the LIGHT target to black opaque (the R127 view-render precedent
+        // verbatim): fs_comp composites light onto scene, so a 3D-only flow must
+        // start from a BLACK light target (stale content would tint the view)
+        // and pair it with gi_amb=1 for a pure passthrough - the exact-byte
+        // oracle precondition.
+        WGPUCommandEncoderDescriptor ced0 = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+        WGPUCommandEncoder enc0 = wgpuDeviceCreateCommandEncoder(h->device, &ced0);
+        if (enc0 == NULL) return 1;
+        WGPURenderPassColorAttachment cad0 = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+        cad0.view = h->light_view;
+        cad0.loadOp = WGPULoadOp_Clear;
+        cad0.storeOp = WGPUStoreOp_Store;
+        cad0.clearValue = (WGPUColor){ 0.0f, 0.0f, 0.0f, 1.0f };
+        WGPURenderPassDescriptor rpd0 = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd0.colorAttachmentCount = 1;
+        rpd0.colorAttachments = &cad0;
+        WGPURenderPassEncoder rp0 = wgpuCommandEncoderBeginRenderPass(enc0, &rpd0);
+        wgpuRenderPassEncoderEnd(rp0);
+        WGPUCommandBufferDescriptor cbd0 = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd0 = wgpuCommandEncoderFinish(enc0, &cbd0);
+        if (cmd0 == NULL) { wgpuCommandEncoderRelease(enc0); return 1; }
+        wgpuQueueSubmit(h->queue, 1, &cmd0);
+    }
+    // Encode (the R127 probe-verified pass shape): the scene target attachment
+    // ONLY (clear/load per clear_first, the standing clear value); NO depth
+    // attachment; the full-screen triangle draws with NO vertex/index buffer.
+    int genE = nh3d_error_gen();
+    WGPULoadOp lop = clear_first ? WGPULoadOp_Clear : WGPULoadOp_Load;
+    WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+    WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+    if (enc == NULL) return 1;
+    WGPURenderPassColorAttachment cad = WGPU_RENDER_PASS_COLOR_ATTACHMENT_INIT;
+    cad.view = h->scene_view;
+    cad.loadOp = lop;
+    cad.storeOp = WGPUStoreOp_Store;
+    cad.clearValue = (WGPUColor){ 0.012f, 0.012f, 0.024f, 1.0f };
+    WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+    rpd.colorAttachmentCount = 1;
+    rpd.colorAttachments = &cad;
+    WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+    if (rp == NULL) { wgpuCommandEncoderRelease(enc); return 1; }
+    wgpuRenderPassEncoderSetPipeline(rp, g_3d_pipe_pv);
+    wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_pv_bg, 0, NULL);
+    wgpuRenderPassEncoderDraw(rp, 3, 1, 0, 0);
+    wgpuRenderPassEncoderEnd(rp);
+    WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+    WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+    // ENCODE-WINDOW GATE (the R127 discipline: a dirty Finish releases the
+    // handle and NEVER submits it).
     if (cmd == NULL || nh3d_error_gen() != genE) {
         if (cmd != NULL) wgpuCommandBufferRelease(cmd);
         return 1;

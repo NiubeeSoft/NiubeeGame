@@ -23,6 +23,11 @@
 # oracle; kin_infinite: dynamic impact leaves a MOVING kinematic platform AND
 # a zero-velocity floater element-wise identical to a control world, floater
 # bit-still against gravity, closed-form ball bounce) -
+# PLUS the B12 island witnesses (island_wake: a struck 4-box stack's WHOLE
+# island wakes in ONE step - awake_in_one_step=4, the gradual per-hop wake
+# closed; removal_floater: removing a sleeping stack's bottom box wakes the
+# floater which falls dy<0 to the ground - the sticky-sleep consequence closed
+# - while an unrelated far-away island stays bit-frozen) -
 # with the wasip1 leg BYTE-IDENTICAL to the native one
 # (pure computation: no clock, no filesystem, no argv; the minimal WASI shim
 # runner scripts/run-wasm.js imports only fd_write + proc_exit). Exits
@@ -57,6 +62,8 @@ echo "$OUT" | grep -q "\[rigid\] removal removed=true contacted=true untouched=t
 echo "$OUT" | grep -q "\[rigid\] kin_carry carry_vx=[0-9]\+ slip=[0-9]\+ stop_slide=[0-9]\+ stop_vx=[0-9]\+ ok=true" || { echo "FAIL: kinematic carry witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] kin_rotate omega_r=[0-9]\+ radial=[0-9]\+ yaw_err=[0-9]\+ ok=true" || { echo "FAIL: kinematic rotate witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] kin_infinite identical=true bounced=true ball_vx=[0-9]\+ floater_dy=0 ok=true" || { echo "FAIL: kinematic infinite-mass witness failed"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] island_wake settled_at=[1-9][0-9]* awake_in_one_step=4 ok=true" || { echo "FAIL: island wake witness failed (gradual wake not closed?)"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] removal_floater fell=true dy=-[0-9]\+ unrel_frozen=true ok=true" || { echo "FAIL: removal floater witness failed (sticky-sleep not closed?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] dual=true" || { echo "FAIL: double-run identity failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] snapshot_replay=true" || { echo "FAIL: snapshot replay identity failed"; exit 1; }
 

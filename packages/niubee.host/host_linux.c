@@ -1457,6 +1457,143 @@ int nh3d_compute_view_render_3d(int clear_first) {
     return nh3d_compute_view_render(&h, clear_first);
 }
 
+// ---- Arc C stateful particle integrator + consumer (deepening part 3) ----------
+// Same g_ctx fill shape as the R96-R127 wrappers above (FIELD-NAME NOTE, the
+// round-102 lesson: this linux context carries ow/oh (int) - verified against
+// THIS file's LHCtx struct; the Windows context uses client_w/client_h and
+// its copy reflects that). ADDITIVE ONLY - no existing symbol changes. The
+// sign-off contracts live in render3d_common.h's particle section (the Phase-0
+// probe record + conventions table + failure contract). NOTE: the particle
+// CORE entries require ONLY device+queue (seed/step/readback/to_texture) or the
+// standard draw class (view_render) - these wrappers still fill the full
+// context (house pattern) so the lane rides the same init path as every other
+// lane.
+
+/// Arc C particles: seed the particle system - writes n particles' planar
+/// [x,y] positions (2n f32) and velocities (2n f32) into the module-owned
+/// state buffers (created LAZILY at the cap size on the first call -
+/// counter-gated + latched) and records n for the step/readback/bridge/view
+/// entries. `pos`/`vel`: each must hold at least 2n floats (n in [1,
+/// NH3D_PARTICLE_MAX = 32768]). FAIL-CLOSED (documented rc form: 0 = success,
+/// 1 = refusal/failure): unready host, NULL pos/vel, n == 0, n > cap, or a
+/// latched/failed creation. REQUIRES an initialized host (device + queue) ONLY
+/// - independent of the render-lane resources (no cap bit). Returns 0 on
+/// success, 1 on refusal.
+int nh3d_compute_particles_seed_3d(const float *pos, const float *vel, uint64_t n) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_particles_seed(&h, pos, vel, n);
+}
+
+/// Arc C particles: advance the particle system ONE frame (ONE dispatch - N
+/// calls per frame = N dispatches, the R127 entry-level convention). The kernel
+/// integrates the persisted state in place (semi-implicit Euler: v += a*dt then
+/// p += v*dt, reflect-at-bounds guard on [0,bounds)). `dt`: finite, > 0;
+/// `gx`/`gy`: finite accelerations (any sign); `bounds`: finite, > 0. FAIL-
+/// CLOSED (rc form: 0 = success, 1 = refusal/failure): unready host, the
+/// particle lane NOT LIVE (called BEFORE any successful
+/// nh3d_compute_particles_seed_3d - the U2-precedent form), non-finite
+/// parameters, dt <= 0, bounds <= 0, or a latched/failed creation. Fire-and-
+/// forget (no readback). REQUIRES an initialized host (device + queue) ONLY.
+/// Returns 0 on success, 1 on refusal.
+int nh3d_compute_particles_step_3d(float dt, float gx, float gy, float bounds) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_particles_step(&h, dt, gx, gy, bounds);
+}
+
+/// Arc C particles: read back the current state as [pos(2n) | vel(2n)] (n =
+/// the seeded count; 4n f32 total) through the dedicated staging buffer (the
+/// R99 ordering). COUNT FORM: returns the f32 count written (>0) or 0
+/// (refusal/failure - unready host, NULL out, max_f32 == 0, max_f32 < 4n, the
+/// pre-seed U2 form, or a latched/failed creation). `out` must hold at least
+/// max_f32 floats. Blocks until the copy completes (C-side device poll).
+/// REQUIRES an initialized host (device + queue) ONLY.
+int nh3d_compute_particles_readback_3d(float *out, uint64_t max_f32) {
+    if (!g_ctx.ready) return 0;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_particles_readback(&h, out, max_f32);
+}
+
+/// Arc C particles: bridge n particles' POSITIONS (the pos buffer's first 2n
+/// f32 - vel is never bridged) into the SHARED R127 modulation texture via the
+/// same two-box CopyBufferToTexture geometry (K = 2n samples; texels >= K are
+/// NEVER written). ONE submit (fire-and-forget; queue ordering makes the
+/// texture visible to every LATER submit). `n`: the particle count to bridge
+/// (n in [1, NH3D_PARTICLE_MAX = 32768] AND n <= the seeded count). FAIL-
+/// CLOSED (rc form: 0 = success, 1 = refusal/failure): unready host, the
+/// particle lane NOT LIVE (U2 form), n out of domain, or a latched/failed
+/// creation (the particle lane OR the shared texture). REQUIRES an initialized
+/// host (device + queue) ONLY. Returns 0 on success, 1 on refusal.
+int nh3d_compute_particles_to_texture_3d(uint64_t n) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_particles_to_texture(&h, n);
+}
+
+/// Arc C particles: render n particles as distance-field dots into the scene
+/// target through the dedicated particle-view pipeline (the witnessed consumer
+/// of the particle lane: the EXACT box-test pixel oracle - render3d_common.h's
+/// particle section). `n`: the dot count (n in [1, NH3D_PARTICLE_MAX = 32768]
+/// AND n <= the seeded count); `clear_first`: the R127 view-render convention
+/// (1 clears the scene attachment to the standing clear value AND the light
+/// target to black opaque; 0 loads them). FAIL-CLOSED (rc form: 0 = success,
+/// 1 = refusal/failure): unready host, n out of domain, clear_first outside
+/// {0,1}, the interop lane NOT LIVE, the particle view NOT LIVE (called BEFORE
+/// any successful nh3d_compute_particles_to_texture_3d - the U2-precedent
+/// form), or a latched/failed view-lane creation. REQUIRES the standard draw-
+/// prerequisite class (cap bit0); returns 0 on success, 1 on refusal.
+int nh3d_compute_particles_view_render_3d(uint64_t n, int clear_first) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_particles_view_render(&h, n, clear_first);
+}
+
 // ---- Shadow comparison-bias / eye-distance state knobs (round 104) ---------
 // Same g_ctx fill shape as the R96-R103 wrappers above (FIELD-NAME NOTE, the
 // round-102 lesson: this host's context carries the offscreen/window size as

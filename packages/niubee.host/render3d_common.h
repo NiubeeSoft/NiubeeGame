@@ -2210,4 +2210,271 @@ int nh3d_compute_to_texture(const Nh3dHost *h, const float *in, uint64_t n);
 /// lane.
 int nh3d_compute_view_render(const Nh3dHost *h, int clear_first);
 
+// ---- Arc C deepening part 3: stateful particle integrator + consumer ----------
+// The compute arc's gap-list item 1 (the P2 stretch) closed here: the engine's
+// first STATEFUL GPU-COMPUTE lane - a particle system whose position/velocity
+// state PERSISTS in module-owned storage buffers across dispatches (semi-implicit
+// Euler integration with a reflect-at-bounds guard), advanced one frame per call
+// and CONSUMED by the render lane through the proven R127 interop path (a
+// dedicated particle-view pipeline draws distance-field dots from the bridged
+// positions). Additive: no existing symbol/signature changes; NOTHING is created
+// unless a particle entry is first called (neutrality by laziness, the R126/R127
+// precedent taken further - the particle lane shares only the R127 modulation
+// texture, itself lazy).
+//
+// PHASE-0 PROBE RECORD (wgpu-native v29.0.1, macOS arm64 / real Metal; the
+// throwaway probe preceded ALL shipping code - the house probe-first discipline;
+// each error mode its own process because Path-B aborts kill the process):
+//   - STATEFUL FEEDBACK VERDICT (the arc's central question): READ-MODIFY-WRITE
+//     on a storage buffer validates CLEANLY, and consecutive dispatches across
+//     submits SEE the prior dispatch's writes (queue ordering) - the feedback
+//     loop trips NO validation. TWO kernel shapes probed GREEN (each 3 frames
+//     consecutive across submits, EXACT against the CPU closed-form mirror,
+//     counter clean throughout):
+//       * shape A - ONE interleaved state buffer [x,y,vx,vy per particle], the
+//         kernel reading AND writing the same binding (read-modify-write in
+//         place; distinct invocations touch distinct elements -> no race);
+//       * shape B - SEPARATE planar pos/vel buffers ([x,y] per particle), BOTH
+//         read_write, both integrated in place. SELECTED (see conventions).
+//     The R126 separate-in/out shape (buffer -> buffer, no feedback) also
+//     validates but CANNOT carry statefulness without ping-pong copies - the
+//     in-place RMW is what makes the lane stateful with ZERO extra resources.
+//   - CAPACITY MATH (verified end-to-end at full capacity): the R126 cap is
+//     NH3D_COMPUTE_MAX_ELEMS = 65536 f32 per buffer. Shape B spends 2 f32 per
+//     particle (x,y) in EACH of pos/vel -> NH3D_PARTICLE_MAX = 32768 particles
+//     (a 32768-particle seed + step + readback ran EXACT at the full cap,
+//     counter clean). Shape A would spend 4 f32 per particle in one buffer ->
+//     16384. Shape B wins on capacity AND separates the render payload (pos)
+//     from the velocity state (vel is never bridged to the texture).
+//   - ERROR BEHAVIOR MATRIX (particle-specific classes; device callback
+//     installed; the R117/R126/R127 findings re-confirmed):
+//       * wrong binding layout (layout declares binding 0 UNIFORM while the
+//         shader declares storage) -> CreateComputePipeline fires SYNCHRONOUSLY
+//         (counter+1, NON-NULL handle - "Storage class Uniform doesn't match
+//         the shader Storage { access: LOAD | STORE }"); the counter-gated
+//         creation window catches it + fails closed + latches;
+//       * count = 0 -> dispatch(0,0,0) is a VALID NO-OP (submit+poll survive,
+//         counter unchanged - the R126 finding re-confirmed); the engine still
+//         guards zero counts as a logic refusal BEFORE any GPU work;
+//       * DISPATCH COUNT OVER BUFFER CAPACITY (count > buffer elements /
+//         stride) is SILENT at the GPU layer: a 1024-workgroup dispatch against
+//         a 16-particle buffer survived submit+poll with the counter UNCHANGED
+//         (the out-of-bounds accesses are undefined behavior, NOT a Path-A
+//         class) - THE C-SIDE COUNT GUARD IS THEREFORE LOAD-BEARING (the only
+//         defense): every particle entry refuses n over the cap BEFORE any
+//         dispatch, and the bridge/view entries refuse n over the SEEDED count.
+//   - VIEW-STAGE PREREQUISITES (the consumption path, probed GREEN end-to-end):
+//       * f32->u32 conversion semantics on this naga build: TRUNCATION toward
+//         zero (u32(2.7)=2, u32(2.8)=2). The byte->f32 reconstruction therefore
+//         uses the +0.5 form u32(c*255.0 + 0.5) - exact for all 256 byte values
+//         AND robust under the R127 round-trip band (sample*255 in
+//         [byte-0.5, byte+0.5)); the bare u32(c*255) form would truncate a
+//         downward-rounded sample to byte-1.
+//       * the FULL particle-view pipeline validates + renders on real Metal:
+//         full-screen triangle (vertex_index, NO vertex buffer) sampling the
+//         modulation texture, per-particle f32-bit reconstruction, a dynamic
+//         uniform-count loop, and a BOX dot test (|dx|<r && |dy|<r - abs +
+//         compare ONLY: no sqrt, no FMA exposure, so the CPU pixel oracle is
+//         EXACT). 8/8 dots landed at the predicted pixels; moving a particle
+//         moved its dot (px 6 -> 57); the box-test oracle matched the rendered
+//         frame EXACTLY (omitted=0 extra=0) on both the static and moved
+//         frames; counter clean throughout.
+//
+// CONVENTIONS TABLE (fixed; the particle lane conforms to ALL of it):
+//   - KERNEL: the module owns ONE fixed-convention particle-integrator WGSL
+//     source (kComputeParticlesWgsl in render3d_common.c): semi-implicit Euler
+//     (house convention - velocity FIRST: v += a*dt, THEN p += v*dt with the
+//     UPDATED v) over planar [x,y] positions/velocities, with a REFLECT-AT-
+//     BOUNDS guard (p outside [0,bounds) -> p clamped to the bound AND that
+//     axis's velocity negated). Entry point "cs_main" (the house conventional
+//     name; the particle module is separate from the R126 transform module).
+//   - BINDING TABLE (group 0; mirrors the R126 three-entry shape):
+//       0: var<storage, read_write> pos: array<f32>   (planar [x,y] per particle).
+//       1: var<storage, read_write> vel: array<f32>   (planar [x,y] per particle).
+//       2: var<uniform> params: PParams               (PParams = {dt: f32,
+//          gx: f32, gy: f32, bounds: f32, count: u32}; a 32-byte buffer, the
+//          fields written at their WGSL offsets per step). All storage bindings
+//          read_write (the wgpu v29 strict-access finding; BOTH are genuinely
+//          read-modify-written - the stateful part).
+//   - STATE BUFFERS (module-owned, created lazily at the cap size on the first
+//     seed): pos/vel = NH3D_COMPUTE_MAX_ELEMS f32 each (Storage|CopySrc|
+//     CopyDst - pos carries COPY_SRC for the bridge); the params uniform =
+//     Uniform|CopyDst (32 bytes); the readback staging = CopyDst|MapRead
+//     (4*NH3D_PARTICLE_MAX f32 - the R99 pattern). The state PERSISTS across
+//     calls (the stateful part): seed writes it once, every step integrates it
+//     in place, readback copies it out, the bridge copies pos out. Lifecycle:
+//     created lazily at the first successful seed (counter-gated + latched),
+//     released never used, NO reset path (create-once-use-many, the R126
+//     deviation pattern - a re-seed overwrites the state in place).
+//   - DISPATCH: ceil(n / NH3D_COMPUTE_WORKGROUP) workgroups in X (Y=Z=1); the
+//     kernel guards gid.x >= params.count so the workgroup-round-up tail is
+//     inert. One step call = ONE dispatch = ONE frame advanced (N calls per
+//     frame = N dispatches - the R127 entry-level multi-dispatch convention).
+//     Zero/over-cap n and non-finite/non-positive dt/bounds refuse closed
+//     BEFORE any GPU work (the over-cap class is SILENT GPU-side - the probe's
+//     matrix above - so the guard is load-bearing).
+//   - BRIDGE: nh3d_compute_particles_to_texture copies the pos buffer's first
+//     2n f32 (particle positions ONLY - vel is never bridged) into the SHARED
+//     R127 modulation texture via the SAME two-box CopyBufferToTexture geometry
+//     (K = 2n samples: full rows as one box + the remainder row as a second
+//     box; texels >= K are NEVER written). ONE submit (fire-and-forget; queue
+//     ordering makes the texture visible to every LATER submit). The texture is
+//     SHARED with the R127 transform bridge (last bridge wins - documented);
+//     its creation rides the R127 gated+latched path (nh3d_cvi_tex_ensure).
+//   - PARTICLE VIEW (dedicated entry + pipeline, NOT a mesh-lane variant):
+//     kComputeParticlesViewWgsl - vs_pview (the R127 full-screen triangle with
+//     the v-flip) + fs_pview: per fragment, loop k in [0, pv_params.count),
+//     reconstruct particle k's (x,y) from the modulation texture's raw f32 bits
+//     (texel 2k = x, 2k+1 = y; byte-exact via u32(c*255+0.5) + bitcast), and
+//     accumulate a BOX dot test (|uv.x-x| < radius && |uv.y-y| < radius) into
+//     min(acc, 1.0) -> white dots on black. Binding table (group 0): 0 =
+//     texture_2d<f32> Float/2D Fragment, 1 = Filtering sampler Fragment (the
+//     nearest-sampler INIT-macro form - the R127 defect lesson), 2 = uniform
+//     PVParams {count: u32, radius: f32} Fragment (a 16-byte buffer, written
+//     per view call). Pass shape: the R127 view-render precedent (scene target
+//     attachment, clear/load per clear_first, NO depth, cull None; clear_first=1
+//     also clears the light target to black opaque for the fs_comp passthrough).
+//     PIXEL ORACLE (exact, no tolerance): pixel (bx,by) (row-major from the TOP)
+//     is lit (255,255,255,255) iff SOME seeded particle has |(bx+0.5)/W - x| <
+//     radius AND |(by+0.5)/H - y| < radius; else (0,0,0,255). The box test is
+//     abs+compare only (no sqrt/FMA) so the CPU mirror is EXACT. Cost caveat
+//     (documented): the loop is O(count) texture loads PER FRAGMENT - fine for
+//     witness-scale counts; large populations want a tiled/instanced renderer
+//     (gap-list item).
+//   - READBACK: nh3d_compute_particles_readback hands back [pos(2n) | vel(2n)]
+//     (n = the seeded count) through the dedicated staging buffer (the R99
+//     submit->map->poll->copy->unmap ordering). COUNT FORM: returns the f32
+//     count written (4n) or 0 (refusal/failure - including an undersized `out`
+//     and the pre-seed U2 form).
+//
+// FAILURE CONTRACT (R117/R125/R126/R127 inherited verbatim): the particle
+// module/pipeline/bind-group creation windows and the particle-view
+// module/pipeline/bind-group windows are EACH wrapped in the error-counter gate
+// (nh3d_error_gen snapshot around the call): ANY Path-A error inside a window
+// FAILS THE CALL CLOSED (rc 1 / 0-count form), the handles (which v29 may
+// return NON-NULL even on failure) are RELEASED and NEVER used (using one
+// aborts at submit via Path B - probe-verified), the diagnostic is logged by
+// the device callback, and the render lanes are untouched. The compute lane
+// LATCHES its first creation failure (g_3d_part_failed); the particle-view lane
+// latches separately (g_3d_pv_failed - disjoint failure domains: different
+// shaders/pipelines); the SHARED modulation texture keeps the R127 latch
+// (g_3d_cvi_failed). There is no knob to reset any latch (create-once-use-many;
+// the R126 deviation pattern). The encode+finish windows of step/to_texture/
+// view_render are checked too (the R127 discipline: a dirty Finish releases the
+// handle and NEVER submits it). Layout/pipeline-layout/buffer/sampler creations
+// are CPU-side descriptor validation (fixed valid entries): a NULL return is a
+// device-loss class failure, checked without a gate but still LATCHED.
+//
+// CAP-BIT DECISION (round-101..109 precedent): NO new capability bit AND NO
+// new device-callback install site. Seed/step/readback/to_texture keep the
+// R126 compute-lane prerequisite (an initialized host's device+queue ONLY -
+// render-independent). view_render rides the standard draw-prerequisite class
+// (nh3d_ensure: scene/atlas/sampler views - the same class as the R127 view
+// render; the hd_ wrapper checks cap bit0 like every other render entry).
+//
+// NEUTRALITY IS ABSOLUTE (by laziness, stronger than a knob): NO particle
+// entry creates anything unless first called; consumers that never call them
+// are byte-identical by construction (the particle section adds static state
+// that initializes to the neutral values + functions no existing path reaches;
+// the shared modulation texture is itself lazy, so a transform-interop-only
+// consumer never sees a particle resource). scripts/host-depth-check.sh's
+// existing legs (A-X) never call these entries, so their baselines stay
+// byte-identical; the new particle section (Y) runs LAST and pins the lane's
+// own oracles + the neutrality of the render lanes after the particle lane ran.
+
+/// Maximum particles per particle system (documented above: the pos/vel buffers
+/// hold NH3D_COMPUTE_MAX_ELEMS f32 each at NH3D_PARTICLE_STRIDE = 2 f32 per
+/// particle -> 65536/2 = 32768; probe-verified end-to-end at the full cap). The
+/// Blood-side mirror is HD_PARTICLE_MAX in host_depth.blood. Out-of-domain n
+/// refuses closed (predictability over clamping - the nh3d_shadow_set_bias
+/// convention); the over-capacity dispatch class is SILENT GPU-side (the probe
+/// matrix), so this guard is load-bearing.
+#define NH3D_PARTICLE_MAX 32768u
+
+/// f32 samples per particle in the pos/vel state buffers (planar [x,y]; the
+/// bridge copies 2n f32 = 2n texture pixels for n particles).
+#define NH3D_PARTICLE_STRIDE 2u
+
+/// The particle view's dot radius in UV units (documented convention; written
+/// into the view uniform per call). 0.02 sits between 1/64 and 2/64 at the
+/// 64-wide witness frame (a centered particle lights a 3x3 pixel block with a
+/// >= 0.004 boundary margin - far beyond any interpolation ulp).
+#define NH3D_PARTICLE_VIEW_RADIUS 0.02f
+
+/// Arc C particles: seed the particle system. Writes n particles' planar
+/// [x,y] positions (2n f32) and velocities (2n f32) into the module-owned
+/// state buffers (created LAZILY at the cap size on the first seed -
+/// counter-gated + latched) and records n for the step/readback/bridge/view
+/// entries. `pos`/`vel`: each must hold at least 2n floats. FAIL-CLOSED
+/// REFUSALS (documented rc form: 0 = success, 1 = refusal/failure): NULL host/
+/// device/queue, NULL pos/vel, n == 0, n > NH3D_PARTICLE_MAX, or a latched/
+/// failed creation. REQUIRES an initialized host (device + queue) ONLY -
+/// render-independent like the R126 compute lane; prefer the
+/// hd_compute_particles_seed wrapper. Single-threaded-main assumption matches
+/// the lane.
+int nh3d_compute_particles_seed(const Nh3dHost *h, const float *pos, const float *vel, uint64_t n);
+
+/// Arc C particles: advance the particle system ONE frame (ONE dispatch - N
+/// calls per frame = N dispatches, the R127 entry-level convention). The kernel
+/// integrates the persisted state in place (semi-implicit Euler: v += a*dt then
+/// p += v*dt, reflect-at-bounds guard on [0,bounds)). `dt`: the time step
+/// (finite, > 0); `gx`/`gy`: the acceleration per axis (finite; any sign);
+/// `bounds`: the domain extent per axis (finite, > 0). FAIL-CLOSED REFUSALS
+/// (rc form: 0 = success, 1 = refusal/failure): NULL host/device/queue, the
+/// particle lane NOT LIVE (called BEFORE any successful
+/// nh3d_compute_particles_seed - the U2-precedent fail-closed form), non-finite
+/// parameters, dt <= 0, bounds <= 0, or a latched/failed creation. Fire-and-
+/// forget (no readback - consumers use the readback entry or the view render).
+/// REQUIRES an initialized host (device + queue) ONLY; prefer the
+/// hd_compute_particles_step wrapper. Single-threaded-main assumption matches
+/// the lane.
+int nh3d_compute_particles_step(const Nh3dHost *h, float dt, float gx, float gy, float bounds);
+
+/// Arc C particles: read back the current state as [pos(2n) | vel(2n)] (n =
+/// the seeded count; 4n f32 total) through the dedicated staging buffer (the
+/// R99 submit->map->poll->copy->unmap ordering). COUNT FORM: returns the f32
+/// count written (>0) or 0 (refusal/failure - NULL host/device/queue/out,
+/// max_f32 == 0, max_f32 < 4n, the pre-seed U2 form, or a latched/failed
+/// creation). `out` must hold at least max_f32 floats. Blocks until the copy
+/// completes (C-side device poll). REQUIRES an initialized host (device +
+/// queue) ONLY; prefer the hd_compute_particles_readback wrapper.
+/// Single-threaded-main assumption matches the lane.
+int nh3d_compute_particles_readback(const Nh3dHost *h, float *out, uint64_t max_f32);
+
+/// Arc C particles: bridge n particles' POSITIONS (the pos buffer's first 2n
+/// f32 - vel is never bridged) into the SHARED R127 modulation texture via the
+/// same two-box CopyBufferToTexture geometry (K = 2n samples; texels >= K are
+/// NEVER written). ONE submit (fire-and-forget; queue ordering makes the
+/// texture visible to every LATER submit). `n`: the particle count to bridge
+/// (n in [1, NH3D_PARTICLE_MAX] AND n <= the seeded count - bridging past the
+/// seed would read unseeded state, refused closed). FAIL-CLOSED REFUSALS (rc
+/// form: 0 = success, 1 = refusal/failure): NULL host/device/queue, the
+/// particle lane NOT LIVE (the U2-precedent form), n out of domain, or a
+/// latched/failed creation (the particle lane OR the shared texture). Creates
+/// the modulation texture LAZILY on the first call (the R127 gated+latched
+/// path). REQUIRES an initialized host (device + queue) ONLY; prefer the
+/// hd_compute_particles_to_texture wrapper. Single-threaded-main assumption
+/// matches the lane.
+int nh3d_compute_particles_to_texture(const Nh3dHost *h, uint64_t n);
+
+/// Arc C particles: render n particles as distance-field dots into the scene
+/// target through the dedicated particle-view pipeline (the witnessed consumer
+/// of the particle lane: a pixel readback witnesses the bridged positions
+/// through the EXACT box-test oracle above). `n`: the dot count (n in [1,
+/// NH3D_PARTICLE_MAX] AND n <= the seeded count); `clear_first`: the R127 view-
+/// render convention (1 clears the scene attachment to the standing clear value
+/// AND the light target to black opaque; 0 loads them). FAIL-CLOSED REFUSALS
+/// (rc form: 0 = success, 1 = refusal/failure): NULL host/device/queue/
+/// scene_view, n out of domain, clear_first outside {0,1}, the interop lane NOT
+/// LIVE (no modulation texture), the particle view NOT LIVE (called BEFORE any
+/// successful nh3d_compute_particles_to_texture - the U2-precedent form: the
+/// draw refuses before creating anything, never sampling undefined content), or
+/// a latched/failed view-lane creation. The view-lane resources (sampler/
+/// pipeline/bind group/uniform) are created LAZILY on the first live call
+/// (counter-gated; see the section note). REQUIRES the standard draw-
+/// prerequisite class (nh3d_ensure; the hd_ wrapper checks cap bit0); prefer
+/// the hd_compute_particles_view_render wrapper. Single-threaded-main
+/// assumption matches the lane.
+int nh3d_compute_particles_view_render(const Nh3dHost *h, uint64_t n, int clear_first);
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

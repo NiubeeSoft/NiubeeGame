@@ -67,6 +67,21 @@
 #      mesh node under an EASE_IN clip renders DIFFERENTLY from the same node
 #      under a LINEAR clip at the SAME tick (pane-region pixel probes) plus
 #      the no-animation control, with a determinism rerun.
+#   9. scenarios W / W-pixels (Arc D deepening part 8): CLIP BLENDING /
+#      CROSSFADE - the animblend/animblendclear grammar (strict parse gates,
+#      op-level refusals, play-lock membership), the persisted blend list
+#      (element-wise JSON fragments, linear ease omit_empty neutral), the
+#      INSTANCE crossfade witnesses (t=0.25 pure-A px=500 via the w=0 identity
+#      fast path, t=0.5 midpoint px=1500 hand-computed, t>=0.75 pure-B
+#      px=3000/4000), the CUR readout showing the BLENDED value inside the
+#      window (timeline-region pixel differential vs the no-blend control),
+#      the violet window-shade region (countable fill pixels), refusal forms
+#      leaving the doc untouched, neutrality (PRE == POST == never-played
+#      control), undo/redo byte-exactness and determinism; W-pixels is the
+#      MOTION witness - the imported mesh node crossfading between two clips
+#      renders DIFFERENTLY from both the no-blend last-write-wins run and the
+#      no-animation control at the SAME tick (pane-region pixel probes) with
+#      a determinism rerun.
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -1822,4 +1837,359 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/vp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/ru
 cmp "$WORK/runVPa/scene_editor.bmp" "$WORK/runVPa2/scene_editor.bmp" || { echo "FAIL: scenario V-pixels BMP not deterministic across runs"; exit 1; }
 echo "scenario V-pixels green (eased vs linear mesh pixels differ at the same tick, differ from control, milli witnesses, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 21 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario W: clip blending / crossfade (Arc D deepening part 8) -
+# the editor gap list's top animation item. W drives the FULL authoring
+# cycle through the same se_run_cmd dispatch: two clips on one node composed
+# by `animblend` over the absolute-time window [0.25, 0.75]; PLAY samples the
+# crossfade into the INSTANCE's node tree (element-wise milli-unit anim
+# witnesses, hand-computed: frame 0 px=0; t=0.25 px=500 = pure walk via the
+# w=0 IDENTITY FAST PATH; t=0.5 px=1500 = the 1.0/2.0 midpoint lerp;
+# t=0.75+ px=3000 = pure run via the w=1 fast path; t=1.0 px=4000 = run
+# hold-last). Refusal forms pin fail-closed behavior (unknown node / unknown
+# clip / self-pair / negative start / zero duration rc=1; exponent start /
+# unknown ease word / arity overflow badline at PARSE; the edit lock refuses
+# mid-play authoring reason=playing). The blend list PERSISTS (element-wise
+# JSON fragment; linear ease emits NO "ease" field - omit_empty
+# byte-neutrality). The timeline CUR readout shows the BLENDED value inside
+# the window (pixel differential against the no-blend control at the SAME
+# cursor time) and the window shades violet across the row band (countable
+# fill pixels). Undo/redo byte-exactness for the blend entry. NEUTRALITY
+# (load-bearing, two-sided): PRE (saved AFTER the accepted blend, right
+# before play) == POST (after the full play cycle incl. the refused mid-play
+# authoring) proves PLAY touched nothing; POST == a control run carrying the
+# SAME refusal suite but never playing proves the refusals left no trace.
+# Determinism: full rerun, JSON + anim markers + BMP byte-identical.
+# ---------------------------------------------------------------
+cat > "$WORK/w.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Ghost walk run 0.25 0.5
+animblend Box ghost run 0.25 0.5
+animblend Box walk walk 0.25 0.5
+animblend Box walk run -0.5 0.5
+animblend Box walk run 0.25 0
+animblend Box walk run 1e5 0.5
+animblend Box walk run 0.25 0.5 bogusword
+animblend Box walk run 0.25
+animblendclear Box walk nosuch
+animblend Box walk run 0.25 0.5
+save $WORK/w_pre.json
+select 0
+animseek 0.5
+play
+animblend Box walk run 0.25 0.5
+playstep 15
+playstep 15
+playstep 15
+playstep 15
+stop
+save $WORK/w_post.json
+undo
+save $WORK/w_undo.json
+redo
+save $WORK/w_redo.json
+EOF
+# Control run: the SAME script minus every play-cycle command (the refusal
+# suite INCLUDED - POST == CTRL proves the refusals left no trace) and minus
+# the undo/redo tail. It carries the same select+seek so the CUR-readout
+# pixel differential compares like-for-like states.
+cat > "$WORK/wctrl.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+animblend Ghost walk run 0.25 0.5
+animblend Box ghost run 0.25 0.5
+animblend Box walk walk 0.25 0.5
+animblend Box walk run -0.5 0.5
+animblend Box walk run 0.25 0
+animblend Box walk run 1e5 0.5
+animblend Box walk run 0.25 0.5 bogusword
+animblend Box walk run 0.25
+animblendclear Box walk nosuch
+animblend Box walk run 0.25 0.5
+select 0
+animseek 0.5
+save $WORK/w_ctrl.json
+EOF
+# No-blend control: identical clips WITHOUT the descriptor - the CUR readout
+# shows the single-clip sample (V:1) instead of the blended value (V:1.5).
+cat > "$WORK/wblendless.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box walk 1 0
+animkey Box walk px 0 0
+animkey Box walk px 1 2
+animadd Box run 1 0
+animkey Box run px 0 0
+animkey Box run px 1 4
+select 0
+animseek 0.5
+save $WORK/w_blendless.json
+EOF
+mkdir -p "$WORK/runW" "$WORK/runWctrl" "$WORK/runWblendless"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/w.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runW" "$APP" > "$WORK/w.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/wctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runWctrl" "$APP" > "$WORK/wctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/wblendless.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runWblendless" "$APP" > "$WORK/wblendless.out" 2>&1
+# Authoring refusal forms (fail-closed, doc untouched - proven by the
+# PRE==POST cmp below: none of these refusals left a trace).
+grep -q "^\[se\] refused line=[0-9]* op=animblend rc=1" "$WORK/w.out" || { echo "FAIL: scenario W animblend refusal missing"; exit 1; }
+# 6 = the 5 authoring refusals above (unknown node / unknown clip / self-pair
+# / negative start / zero duration) PLUS the mid-play lock refusal (the hook
+# prints its generic refused line on top of the reason=playing marker - the
+# standing pattern scenario R pins for animadd).
+REFN=$(grep -c "^\[se\] refused line=[0-9]* op=animblend rc=1" "$WORK/w.out")
+[ "$REFN" = "6" ] || { echo "FAIL: scenario W expected 6 animblend rc=1 refusals, got $REFN"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animblend Box walk run 1e5 0.5" "$WORK/w.out" || { echo "FAIL: scenario W exponent-start badline missing"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animblend Box walk run 0.25 0.5 bogusword" "$WORK/w.out" || { echo "FAIL: scenario W bad-ease-word badline missing"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animblend Box walk run 0.25$" "$WORK/w.out" || { echo "FAIL: scenario W arity-overflow badline missing"; exit 1; }
+grep -q "^\[se\] refused line=[0-9]* op=animblendclear rc=1" "$WORK/w.out" || { echo "FAIL: scenario W animblendclear unknown-triple refusal missing"; exit 1; }
+# Edit lock: mid-play authoring refuses (reason=playing).
+grep -q "^\[se\] refused op=animblend reason=playing" "$WORK/w.out" || { echo "FAIL: scenario W blend edit-lock refusal missing"; exit 1; }
+# Play-side crossfade witnesses (element-wise milli-units, hand-computed).
+grep -q "^\[se\] anim clip=walk node=0 px=0 py=0 pz=0 clip=run node=0 px=0 py=0 pz=0$" "$WORK/w.out" || { echo "FAIL: scenario W frame-0 anim witness missing"; grep "\[se\] anim" "$WORK/w.out"; exit 1; }
+grep -q "^\[se\] anim clip=walk node=0 px=500 py=0 pz=0 clip=run node=0 px=500 py=0 pz=0$" "$WORK/w.out" || { echo "FAIL: scenario W t=0.25 identity-edge witness missing (px=500 = pure walk(0.25) via w=0 fast path)"; grep "\[se\] anim" "$WORK/w.out"; exit 1; }
+grep -q "^\[se\] anim clip=walk node=0 px=1500 py=0 pz=0 clip=run node=0 px=1500 py=0 pz=0$" "$WORK/w.out" || { echo "FAIL: scenario W t=0.5 midpoint witness missing (px=1500 = 1.0+(2.0-1.0)*0.5)"; grep "\[se\] anim" "$WORK/w.out"; exit 1; }
+grep -q "^\[se\] anim clip=walk node=0 px=3000 py=0 pz=0 clip=run node=0 px=3000 py=0 pz=0$" "$WORK/w.out" || { echo "FAIL: scenario W t=0.75 identity-edge witness missing (px=3000 = pure run via w=1 fast path)"; grep "\[se\] anim" "$WORK/w.out"; exit 1; }
+grep -q "^\[se\] anim clip=walk node=0 px=4000 py=0 pz=0 clip=run node=0 px=4000 py=0 pz=0$" "$WORK/w.out" || { echo "FAIL: scenario W t=1.0 post-window purity witness missing (px=4000 = run hold-last)"; grep "\[se\] anim" "$WORK/w.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/w.out" || { echo "FAIL: scenario W not green"; tail -5 "$WORK/w.out"; exit 1; }
+# Persisted blend list: element-wise JSON fragment (linear ease emits NO
+# "ease" field - the omit_empty byte-neutrality mechanism).
+grep -q '"blends":\[{"node":"Box","clip_a":"walk","clip_b":"run","start":0.25,"duration":0.5}\]' "$WORK/w_post.json" || { echo "FAIL: scenario W blend list not persisted verbatim"; cat "$WORK/w_post.json"; exit 1; }
+if grep -q 'ease":' "$WORK/w_post.json"; then echo "FAIL: scenario W linear blend emitted an ease field (omit_empty broken)"; exit 1; fi
+# Undo/redo fidelity: undo drops the blend (empty list), redo restores the
+# post-blend document BYTE-FOR-BYTE.
+grep -q '"blends":\[\]' "$WORK/w_undo.json" || { echo "FAIL: scenario W undo did not drop the blend"; exit 1; }
+cmp "$WORK/w_redo.json" "$WORK/w_post.json" || { echo "FAIL: scenario W redo did not reproduce the post-blend document byte-for-byte"; exit 1; }
+# NEUTRALITY (load-bearing): post-play doc == pre-play save, byte-exact;
+# and == the control run that never played.
+cmp "$WORK/w_pre.json" "$WORK/w_post.json" || { echo "FAIL: blended play mutated the session document (PRE != POST)"; exit 1; }
+cmp "$WORK/w_post.json" "$WORK/w_ctrl.json" || { echo "FAIL: post-blended-play doc != never-played control run"; exit 1; }
+# Timeline CUR readout + shade region: probe failures must surface the
+# friendly message, not an abrupt set -e abort (the scenario-D capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def rows(path, y0, y1, x0, x1):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0*3 : base + x1*3]
+    return bytes(out)
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+w_path = work + "/runW/scene_editor.bmp"
+c_path = work + "/runWctrl/scene_editor.bmp"
+l_path = work + "/runWblendless/scene_editor.bmp"
+# CUR readout row (timeline y 378..390): the blended run shows V:1.5 while
+# the no-blend control shows V:1 - different glyphs, different pixels.
+cur_w = rows(w_path, 378, 390, 640, 956)
+cur_l = rows(l_path, 378, 390, 640, 956)
+assert cur_w != cur_l, "CUR readout identical with and without the blend (readout override inert?)"
+# Violet shade region (BLEND RGB 120,70,200 -> BMP BGR 200,70,120) inside
+# the timeline row band: present in the blended run, ABSENT in the no-blend
+# control (byte-identical-frame contract).
+nv = count_color(w_path, 120, 70, 200, 396, 560, 640, 956)
+nl = count_color(l_path, 120, 70, 200, 396, 560, 640, 956)
+print("violet shade px: blended=%d blendless=%d" % (nv, nl))
+assert nv > 1000, "blended run shows no window shade (shading pass inert?)"
+assert nl == 0, "no-blend control painted shade pixels (neutrality broken?)"
+PYEOF
+W_RC=$?
+set -e
+[ "$W_RC" = "0" ] || { echo "FAIL: scenario W timeline probes"; exit 1; }
+# Determinism: full rerun; saved JSON + anim markers + BMP byte-identical.
+cp "$WORK/w_post.json" "$WORK/w_post_run1.json"
+mkdir -p "$WORK/runW2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/w.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runW2" "$APP" > "$WORK/w2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/w2.out" || { echo "FAIL: scenario W determinism rerun not green"; exit 1; }
+cmp "$WORK/w_post_run1.json" "$WORK/w_post.json" || { echo "FAIL: scenario W saved JSON not deterministic across runs"; exit 1; }
+grep "\[se\] anim" "$WORK/w.out" > "$WORK/w_anim1.txt"
+grep "\[se\] anim" "$WORK/w2.out" > "$WORK/w_anim2.txt"
+cmp "$WORK/w_anim1.txt" "$WORK/w_anim2.txt" || { echo "FAIL: scenario W anim markers not deterministic across runs"; exit 1; }
+cmp "$WORK/runW/scene_editor.bmp" "$WORK/runW2/scene_editor.bmp" || { echo "FAIL: scenario W BMP not deterministic across runs"; exit 1; }
+echo "scenario W green (crossfade witnesses + identity edges, persistence, CUR readout override, shade region, refusals, edit lock, undo/redo, neutrality cmp x2, determinism)"
+
+# ---------------------------------------------------------------
+# Scenario W-pixels: the crossfade MOTION witness (the honest visual-gap
+# substitute - cua cannot screenshot the live window here, so the probe
+# reads the headless BMP witness, the SAME framebuffer the window uploads).
+# A glTF-imported mesh node (Side) carries TWO px clips - slow 0 -> 2 and
+# fast 0 -> 6 over 1s - composed by `animblend Side slow fast 0.25 0.5`:
+#   wp-a (blended):    at tick 30 (t=0.5) the instance sits at px=2.0
+#                      (slow=1.0, fast=3.0, w=0.5) - the anim witnesses pin
+#                      BOTH the identity edge (tick 15, t=0.25, px=500 =
+#                      pure slow) and the midpoint (px=2000);
+#   wp-b (no blend):   the same clips WITHOUT the descriptor resolve
+#                      last-write-wins (fast drives px): tick 30 shows
+#                      px=3000 - the pane pixels MUST DIFFER from wp-a at
+#                      the SAME tick (the blend genuinely composes the
+#                      rendered motion);
+#   wp-c (control):    no animation at all - the pane differs from both.
+# The timeline pane additionally witnesses the violet window shade (countable
+# fill pixels in the blended run, absent in the controls). Determinism:
+# wp-a rerun byte-identical.
+# ---------------------------------------------------------------
+GLB_BLEND="experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_BLEND" || { echo "FAIL: $GLB_BLEND missing"; exit 1; }
+cat > "$WORK/wp_a.script" <<EOF
+new
+importglb $PWD/$GLB_BLEND
+animadd Side slow 1 0
+animkey Side slow px 0 0
+animkey Side slow px 1 2
+animadd Side fast 1 0
+animkey Side fast px 0 0
+animkey Side fast px 1 6
+animblend Side slow fast 0.25 0.5
+select 1
+play
+playstep 15
+playstep 15
+EOF
+cat > "$WORK/wp_b.script" <<EOF
+new
+importglb $PWD/$GLB_BLEND
+animadd Side slow 1 0
+animkey Side slow px 0 0
+animkey Side slow px 1 2
+animadd Side fast 1 0
+animkey Side fast px 0 0
+animkey Side fast px 1 6
+select 1
+play
+playstep 30
+EOF
+cat > "$WORK/wp_c.script" <<EOF
+new
+importglb $PWD/$GLB_BLEND
+select 1
+play
+playstep 30
+EOF
+mkdir -p "$WORK/runWPa" "$WORK/runWPb" "$WORK/runWPC"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/wp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runWPa" "$APP" > "$WORK/wpa.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/wp_b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runWPb" "$APP" > "$WORK/wpb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/wp_c.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runWPC" "$APP" > "$WORK/wpc.out" 2>&1
+# State-dump witnesses (hand-computed): identity edge at t=0.25, midpoint at
+# t=0.5; the no-blend control lands on last-write-wins px=3000.
+grep -q "^\[se\] anim clip=slow node=1 px=500 py=0 pz=3000 clip=fast node=1 px=500 py=0 pz=3000" "$WORK/wpa.out" || { echo "FAIL: scenario W-pixels identity-edge witness missing (px=500 = pure slow(0.25); pz=3000 proves untouched channels)"; grep "\[se\] anim" "$WORK/wpa.out"; exit 1; }
+grep -q "^\[se\] anim clip=slow node=1 px=2000 py=0 pz=3000 clip=fast node=1 px=2000 py=0 pz=3000" "$WORK/wpa.out" || { echo "FAIL: scenario W-pixels midpoint witness missing (px=2000 = 1.0+(3.0-1.0)*0.5)"; grep "\[se\] anim" "$WORK/wpa.out"; exit 1; }
+grep -q "^\[se\] anim clip=slow node=1 px=3000 py=0 pz=3000 clip=fast node=1 px=3000 py=0 pz=3000" "$WORK/wpb.out" || { echo "FAIL: scenario W-pixels no-blend control witness missing (px=3000 = fast last-write-wins)"; grep "\[se\] anim" "$WORK/wpb.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/wpa.out" || { echo "FAIL: scenario W-pixels wp-a not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/wpb.out" || { echo "FAIL: scenario W-pixels wp-b not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/wpc.out" || { echo "FAIL: scenario W-pixels wp-c not green"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-D capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def pane_bytes(path):
+    """Extract the preview-pane region (x 644..951, y 28..315) as raw BGR
+    bytes - the region ABOVE the PLAYING label row, so the comparison sees
+    rasterized content only (never the tick-count label text)."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    out = bytearray()
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        out += data[base + 644*3 : base + 952*3]
+    return bytes(out)
+def count_nonbg(path):
+    """Count pixels inside the pane differing from the pane bg color
+    (RGB 12,13,18 -> BGR 18,13,12 in the 24-bit BMP)."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    n = 0
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        for x in range(644, 952):
+            i = base + x * 3
+            if not (data[i] == 18 and data[i + 1] == 13 and data[i + 2] == 12):
+                n += 1
+    return n
+def count_violet(path):
+    """Count BLEND-violet pixels (RGB 120,70,200 -> BGR 200,70,120) inside
+    the timeline row band (the window-shade region)."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    n = 0
+    for y in range(396, 560):
+        base = off + (h - 1 - y) * row
+        for x in range(640, 956):
+            i = base + x * 3
+            if data[i] == 200 and data[i + 1] == 70 and data[i + 2] == 120:
+                n += 1
+    return n
+a_path = work + "/runWPa/scene_editor.bmp"
+b_path = work + "/runWPb/scene_editor.bmp"
+c_path = work + "/runWPC/scene_editor.bmp"
+na = count_nonbg(a_path)
+nb = count_nonbg(b_path)
+nc = count_nonbg(c_path)
+va = count_violet(a_path)
+vb = count_violet(b_path)
+vc = count_violet(c_path)
+print("pane non-bg px: blended=%d noblend=%d noplay=%d | violet shade: blended=%d noblend=%d noplay=%d" % (na, nb, nc, va, vb, vc))
+assert na > 500, "blended play pane shows no rasterized mesh content"
+assert nb > 500, "no-blend play pane shows no rasterized mesh content"
+assert nc > 500, "no-animation control pane shows no rasterized mesh content"
+a = pane_bytes(a_path)
+b = pane_bytes(b_path)
+c = pane_bytes(c_path)
+assert a != b, "blended and no-blend panes identical at the SAME tick (blend inert? sampling not reaching the draw plan?)"
+assert a != c, "blended pane identical to no-animation control (animation did not change the render?)"
+assert b != c, "no-blend pane identical to no-animation control (clips inert?)"
+assert va > 1000, "blended run shows no window shade (shading pass inert?)"
+assert vb == 0, "no-blend run painted shade pixels (neutrality broken?)"
+assert vc == 0, "no-animation control painted shade pixels (neutrality broken?)"
+PYEOF
+WP_RC=$?
+set -e
+[ "$WP_RC" = "0" ] || { echo "FAIL: scenario W-pixels pane probe"; exit 1; }
+# Determinism: wp-a rerun byte-identical.
+mkdir -p "$WORK/runWPa2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/wp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runWPa2" "$APP" > "$WORK/wpa2.out" 2>&1
+cmp "$WORK/runWPa/scene_editor.bmp" "$WORK/runWPa2/scene_editor.bmp" || { echo "FAIL: scenario W-pixels BMP not deterministic across runs"; exit 1; }
+echo "scenario W-pixels green (crossfaded mesh pixels differ from no-blend and control at the same tick, identity-edge + midpoint witnesses, shade region, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 23 headless scenarios)"

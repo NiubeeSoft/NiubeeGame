@@ -2534,3 +2534,157 @@ test "rigid prop: feature lanes stay valid through seeded removal scenarios" {
     assert rpt_feat_removal_run(110205u64)
     assert rpt_feat_removal_run(110206u64)
 }
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B12 PROPERTY SUITE: ISLAND SLEEP / ISLAND-AWARE WAKE.
+//
+// Seeded multi-stack worlds (several separated vertical box columns, each a
+// contact island) exercise the island machinery over scenario space:
+//   1. settling    - every island settles to sleep within budget and the
+//                    double-run stays bit-identical EVERY step (island
+//                    bookkeeping adds no nondeterminism);
+//   2. removal     - removing one stack's bottom box wakes THAT island's
+//                    floaters (they fall) while the unrelated islands stay
+//                    BIT-frozen (the sticky-sleep closure + island granularity
+//                    over seeded geometry).
+// Stacks are spaced >= 3 units apart so they never touch (distinct islands);
+// boxes carry a slight initial overlap so each column registers kind-3 contacts
+// from step one (a solid island). Tolerances are MEASURED at each constant.
+// ============================================================================
+
+fn rpt_all_sleeping(w: RigidWorld) -> bool {
+    let i = 0u64
+    while i < w.bodies.len() {
+        if !w.bodies[i].sleeping { return false }
+        i = i + 1u64
+    }
+    return w.bodies.len() > 0u64
+}
+
+/// Build `n_stacks` separated vertical box columns (ids s*8+b). Each column is
+/// 2..4 boxes tall (seeded), jittered in x/z, spaced 4.0 along x so columns
+/// never touch (distinct islands). Boxes carry a 0.02 initial vertical overlap
+/// (spacing 0.78 vs 0.8 full height) so each column's kind-3 contacts register
+/// immediately (a solid contact island from step one).
+fn rpt_island_stacks(seed: u64, n_stacks: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let s = 0u64
+    while s < n_stacks {
+        let (h_u, r2) = rng_below(r, 3u64)
+        let h = 2u64 + h_u
+        let (jx, r3) = rpt_range(r2, -0.3f32, 0.3f32)
+        let (jz, r4) = rpt_range(r3, -0.3f32, 0.3f32)
+        let bx = s.to_f32() * 4.0f32 + jx
+        let bz = jz
+        let b = 0u64
+        while b < h {
+            let by = 0.4f32 + b.to_f32() * 0.78f32
+            assert rigid_add_box(mut w, s * 8u64 + b, v3(bx, by, bz), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+            b = b + 1u64
+        }
+        r = r4
+        s = s + 1u64
+    }
+    return w
+}
+
+test "rigid prop: multi-stack islands settle to sleep, double-run deterministic every step" {
+    let seeds = 0u64
+    while seeds < 3u64 {
+        let seed = 424242u64 + seeds * 1009u64
+        let wa = rpt_island_stacks(seed, 3u64)
+        let wb = rpt_island_stacks(seed, 3u64)
+        let dt = 1.0f32 / 60.0f32
+        let g = v3(0.0f32, -20.0f32, 0.0f32)
+        let t = 0u64
+        let all_slept_at = 0u64
+        while t < 600u64 {
+            rigid_step(mut wa, dt, g)
+            rigid_step(mut wb, dt, g)
+            // Element-wise full-state equality after EVERY step (the island
+            // bookkeeping - union-find, island wake, removal scan - adds no
+            // nondeterminism; never folded hashes).
+            assert rigid_states_equal(wa, wb)
+            if all_slept_at == 0u64 && rpt_all_sleeping(wa) { all_slept_at = t + 1u64 }
+            t = t + 1u64
+        }
+        // Every island settled to sleep within budget (non-vacuity of the
+        // island sleep path across the seeded stack geometries).
+        assert all_slept_at > 0u64
+        assert rpt_all_sleeping(wa)
+        seeds = seeds + 1u64
+    }
+}
+
+test "rigid prop: removal wakes the affected island, unrelated islands stay frozen" {
+    let seeds = 0u64
+    while seeds < 3u64 {
+        let seed = 777777u64 + seeds * 1301u64
+        let w = rpt_island_stacks(seed, 3u64)
+        let dt = 1.0f32 / 60.0f32
+        let g = v3(0.0f32, -20.0f32, 0.0f32)
+        // Settle every island to sleep.
+        let t = 0u64
+        while t < 600u64 && !rpt_all_sleeping(w) {
+            rigid_step(mut w, dt, g)
+            t = t + 1u64
+        }
+        assert rpt_all_sleeping(w)
+        // Record the UNRELATED islands' bodies (stacks 1 and 2: ids 8..23) by
+        // stable id before the removal.
+        let unrel_before = Vec.new<RbBody>()
+        let uid = 8u64
+        while uid < 24u64 {
+            let gb = rigid_get(w, uid)
+            if gb is .Some(b) { unrel_before.push(b) }
+            uid = uid + 1u64
+        }
+        // Remove stack 0's BOTTOM box (id 0): its island's floaters must wake.
+        assert rigid_remove_body(mut w, 0u64)
+        // Record stack 0's former neighbors' heights right after the wake.
+        let floater_ids = Vec.new<u64>()
+        let fid = 1u64
+        while fid < 8u64 {
+            if rigid_index_of(w, fid) is .Some(_) { floater_ids.push(fid) }
+            fid = fid + 1u64
+        }
+        let t2 = 0u64
+        while t2 < 90u64 {
+            rigid_step(mut w, dt, g)
+            t2 = t2 + 1u64
+        }
+        // The unrelated islands stayed BIT-frozen (asleep, positions untouched).
+        let ui = 0u64
+        while ui < unrel_before.len() {
+            let before = unrel_before[ui]
+            let now = rigid_get(w, before.id)
+            assert now is .Some(_)
+            if now is .Some(nb) {
+                assert nb.pos.x == before.pos.x && nb.pos.y == before.pos.y && nb.pos.z == before.pos.z
+                assert nb.sleeping
+            }
+            ui = ui + 1u64
+        }
+        // Stack 0's floaters woke and fell (the sticky-sleep closure): at least
+        // one ended well below its pre-removal height (they dropped onto the
+        // ground once the support was removed).
+        let fell = 0u64
+        let fi = 0u64
+        while fi < floater_ids.len() {
+            let id = floater_ids[fi]
+            let nb = rigid_get(w, id)
+            if nb is .Some(b) {
+                // A floater that landed on the ground rests near y ~ 0.4; any
+                // floater more than 0.3 below its stack start has fallen.
+                if b.pos.y < 1.0f32 { fell = fell + 1u64 }
+            }
+            fi = fi + 1u64
+        }
+        assert fell >= 1u64
+        seeds = seeds + 1u64
+    }
+}

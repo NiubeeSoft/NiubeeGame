@@ -31,6 +31,21 @@
 #     6 + rem 4 - the two-box copy path with a pixel-visible remainder:
 #     changed=65 / unchanged=4031 + oracle mismatches=0), and the interop
 #     invalid-input fail-closed battery;
+#   - the PARTICLE section (Arc C deepening part 3 - the stateful integrator +
+#     the particle-view consumer) holds: the pre-lane refusals (step before
+#     seed / view before bridge - U2 forms), the frame-0 BOX-TEST exact pixel
+#     oracle (lit iff |(bx+0.5)/64-x|<0.02 && |(by+0.5)/64-y|<0.02 for some
+#     particle - the abs+compare test has no sqrt/FMA exposure, so NO tolerance)
+#     + the greppable dot probes, the STATEFUL multi-frame advance (the CPU
+#     closed-form mirror matches EXACTLY at every frame: oracle mismatches=0;
+#     the y positions AND vy velocities differ from frame-0: motion=48), the
+#     PIXEL-MOTION witness (the dots moved: changed=432 bytes = 144 pixels x 3
+#     RGB bytes - disjoint 3x3 blocks between frames 0 and 3) + the frame-3
+#     oracle, the CONTAINMENT-through-the-bounce witness (violations=0 + the
+#     bounce branch mirrored exactly + non-vacuous final y=0.125), the
+#     determinism diff=0 + BOTH particle artifacts (/tmp/compute-demo-particles.
+#     bin 128 bytes LE f32; /tmp/compute-demo-pview.bin 16384 bytes BGRA) BYTE-
+#     IDENTICAL across runs, and the particle invalid-input fail-closed battery;
 #   - the run is CAPTURE-DIAGNOSTIC-FREE (zero "nh3d: uncaptured device error"
 #     lines - the C-fixed compute creation windows are clean; the gate sanity).
 # LEG STATUS (standing gaps, documented honestly): mac (Darwin) + linux are
@@ -109,7 +124,23 @@ for w in \
   "compute-demo: interop partial unchanged=4031" \
   "compute-demo: interop partial oracle mismatches=0" \
   "compute-demo: interop invalid input refused" \
-  "compute-demo: artifact bytes=1024"; do
+  "compute-demo: artifact bytes=1024" \
+  "compute-demo: particles pre-lane refused" \
+  "compute-demo: particles seeded n=8" \
+  "compute-demo: particles frame0 oracle mismatches=0" \
+  "compute-demo: particles probe cp-3-8 got_lit=true want_lit=true alpha=255 ok=true" \
+  "compute-demo: particles probe cp-3-20 got_lit=false want_lit=false alpha=255 ok=true" \
+  "compute-demo: particles frame0 non-vacuous" \
+  "compute-demo: wrote /tmp/compute-demo-pview.bin" \
+  "compute-demo: particles multi-frame oracle mismatches=0" \
+  "compute-demo: particles multi-frame motion=48" \
+  "compute-demo: particles pixel motion changed=432" \
+  "compute-demo: particles frame3 oracle mismatches=0" \
+  "compute-demo: particles containment violations=0 bounce-mirror mismatches=0" \
+  "compute-demo: particles bounce witnessed (final y=0.125)" \
+  "compute-demo: particles determinism diff=0" \
+  "compute-demo: wrote /tmp/compute-demo-particles.bin" \
+  "compute-demo: particles invalid input refused"; do
   if ! grep -q "$w" "$WORK/run1.log"; then
     echo "FAIL: witness '$w' missing from run 1"
     exit 1
@@ -146,6 +177,26 @@ if [ "$(wc -c < /tmp/compute-demo-interop.bin | tr -d ' ')" != "16384" ]; then
   exit 1
 fi
 cp /tmp/compute-demo-interop.bin "$WORK/interop1.bin"
+# Particle-section artifacts: the final-state readback (32 f32 = 128 bytes LE)
+# and the frame-0 particle view (64*64*4 = 16384 BGRA bytes).
+if [ ! -f /tmp/compute-demo-particles.bin ]; then
+  echo "FAIL: particle state artifact missing"
+  exit 1
+fi
+if [ "$(wc -c < /tmp/compute-demo-particles.bin | tr -d ' ')" != "128" ]; then
+  echo "FAIL: particle state artifact wrong size"
+  exit 1
+fi
+cp /tmp/compute-demo-particles.bin "$WORK/particles1.bin"
+if [ ! -f /tmp/compute-demo-pview.bin ]; then
+  echo "FAIL: particle view artifact missing"
+  exit 1
+fi
+if [ "$(wc -c < /tmp/compute-demo-pview.bin | tr -d ' ')" != "16384" ]; then
+  echo "FAIL: particle view artifact wrong size"
+  exit 1
+fi
+cp /tmp/compute-demo-pview.bin "$WORK/pview1.bin"
 
 echo "== compute-demo: run 2 (artifact-level determinism) =="
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/compute-demo" > "$WORK/run2.log" 2>&1
@@ -156,6 +207,8 @@ if ! grep -q "compute-demo: ALL GREEN" "$WORK/run2.log"; then
 fi
 cp /tmp/compute-demo-out.bin "$WORK/demo2.bin"
 cp /tmp/compute-demo-interop.bin "$WORK/interop2.bin"
+cp /tmp/compute-demo-particles.bin "$WORK/particles2.bin"
+cp /tmp/compute-demo-pview.bin "$WORK/pview2.bin"
 if ! cmp -s "$WORK/demo1.bin" "$WORK/demo2.bin"; then
   echo "FAIL: raw artifact differs across runs (non-deterministic output)"
   exit 1
@@ -164,5 +217,13 @@ if ! cmp -s "$WORK/interop1.bin" "$WORK/interop2.bin"; then
   echo "FAIL: interop artifact differs across runs (non-deterministic output)"
   exit 1
 fi
+if ! cmp -s "$WORK/particles1.bin" "$WORK/particles2.bin"; then
+  echo "FAIL: particle state artifact differs across runs (non-deterministic integrator)"
+  exit 1
+fi
+if ! cmp -s "$WORK/pview1.bin" "$WORK/pview2.bin"; then
+  echo "FAIL: particle view artifact differs across runs (non-deterministic render)"
+  exit 1
+fi
 
-echo "compute-demo-check: ALL GREEN (native $OS; raw LE-f32 + interop BGRA artifacts byte-identical across runs)"
+echo "compute-demo-check: ALL GREEN (native $OS; raw LE-f32 + interop BGRA + particle state/view artifacts byte-identical across runs)"

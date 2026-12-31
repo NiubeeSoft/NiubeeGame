@@ -77,6 +77,34 @@ namespace gltf.demo
 //   The morphed scene's BMP travels as a fourth hex line ([gd] hex4=...)
 //   for the cross-leg byte-identity contract.
 //
+// Curated-KHR-extension witnesses (Arc A deepening part 4, GD5_* scene from
+// glb_khr_data.blood / gen-khr-glb.py): a textured quad whose baseColorTexture
+// carries KHR_texture_transform {offset [0.5, 0]} (rotation ABSENT -> the
+// bake is pure f32 arithmetic, keeping the cross-leg byte-identity contract
+// construction-safe) plus emissive-strength and unlit materials:
+//   X1 khr-import    - the KHR GLB imports with all three curated extensions
+//                      intact (shape witness; 3 materials, 1 decoded texture).
+//   X2 khr-uvbake    - the baked corner UVs are element-wise EXACT at the
+//                      generator's oracle values (TL corner uv (0,0) ->
+//                      (0.5,0); TR (1,0) -> (1.5,0)): the transform baked
+//                      into the UV stream at import time.
+//   X3 khr-shift     - rendering through the sw3d lane with the decoded
+//                      atlas paints the screen-TL quadrant GREEN (the offset
+//                      shifted content half a tile right: it now samples the
+//                      texture's TR quadrant) and screen-BL YELLOW (vs the
+//                      control's RED/BLUE - T3 pins those); the UNTRANSFORMED
+//                      GD2 control render under the same camera/atlas must
+//                      BYTE-DIFFER (content genuinely moved).
+//   X4 khr-emissive  - KHR_materials_emissive_strength: emission factors are
+//                      factor x strength EXACTLY (generator-packed f32 oracle;
+//                      NOT render-visible - the sw3d lane takes no material;
+//                      import-level witness only, documented).
+//   X5 khr-unlit     - KHR_materials_unlit: the flag is STORED on the material
+//                      and REPORTED (GLTF_R_UNLIT_STORED); the render path
+//                      ignores it today (storage-vs-render honesty).
+//   The KHR scene's BMP travels as a fifth hex line ([gd] hex5=...) for the
+//   cross-leg byte-identity contract.
+//
 // Dual-leg contract (skin-demo precedent): BMP byte GENERATION is pure
 // computation shared by both legs; DISK WRITING is native-only (the wasip1
 // libc lacks openat/unlinkat); the wasip1 leg transports its bytes as hex
@@ -240,6 +268,27 @@ fn gd_has_world_vert(wm: Vec<niubee.runtime.Mesh>, x: f32, y: f32, z: f32) -> bo
     return false
 }
 
+/// Search the world meshes for a vertex at the exact expected position whose
+/// UVs match the expected pair EXACTLY (the KHR UV-bake witness vocabulary;
+/// the witness asset's corner positions are unique, so the first position
+/// hit is THE vertex).
+fn gd_vert_uv_at(wm: Vec<niubee.runtime.Mesh>, x: f32, y: f32, z: f32, want_u: f32, want_v: f32) -> bool {
+    let i = 0u64
+    while i < wm.len() {
+        let m = wm[i]
+        let j = 0u64
+        while j < m.vert_n {
+            let vt = m.verts[j]
+            if vt.pos.x == x && vt.pos.y == y && vt.pos.z == z {
+                return vt.u == want_u && vt.v == want_v
+            }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    return false
+}
+
 /// Element-wise mesh comparison for the determinism witness.
 fn gd_meshes_eq(a: Vec<niubee.runtime.Mesh>, b: Vec<niubee.runtime.Mesh>) -> bool {
     if a.len() != b.len() { return false }
@@ -325,8 +374,9 @@ fn gd_draw_pass(mut fb: niubee.runtime.Framebuffer, mut depth: Vec<f32>, vp: niu
 /// import shape, extract render-ready meshes, render, run every pixel
 /// witness, and print the greppable contract lines. Pure runtime kernels +
 /// Stdio only - no clock, no filesystem, no host services. Returns (good,
-/// scene BMP, textured-scene BMP, skinned-scene BMP, morphed-scene BMP).
-fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// scene BMP, textured-scene BMP, skinned-scene BMP, morphed-scene BMP,
+/// KHR-scene BMP).
+fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     // ---- import ----
     let imp = niubee.runtime.gltf_import(GD_SCENE_GLB)
     let import_ok = imp.ok && imp.err == niubee.runtime.GLTF_OK
@@ -592,8 +642,69 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio
     say("[gd] morph-bind=${bind_m} tip1-exact=${tip1_m}\n")?
     say("[gd] morph-det=${morph_det}\n")?
     say("[gd] bmp4-bytes=${bmp_m.len()}\n")?
-    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det && morph_ok_shape && weights_ok && bind_m && tip1_m && motion_m && morph_det
-    return (good, bmp, bmp_t, bmp_s, bmp_m)
+    // ---- Curated-KHR-extension witnesses (X1-X5, GD5_* scene from
+    // glb_khr_data.blood / gen-khr-glb.py): the quad's baseColorTexture
+    // carries KHR_texture_transform {offset [0.5, 0]} (rotation absent ->
+    // pure f32 bake, cross-leg safe); emissive-strength + unlit materials
+    // witness the other two curated extensions at import level. ----
+    let impk = niubee.runtime.gltf_import(GD5_SCENE_GLB)
+    let khr_shape_ok = impk.ok && impk.nodes.len() == GD5_NODE_N && impk.meshes.len() == GD5_MESHREC_N && impk.mats.len() == GD5_MAT_N && impk.texs.len() == GD5_TEX_N
+    say("[gd] khr-import=${khr_shape_ok} nodes=${impk.nodes.len()}/${GD5_NODE_N} meshes=${impk.meshes.len()}/${GD5_MESHREC_N} mats=${impk.mats.len()}/${GD5_MAT_N} texs=${impk.texs.len()}/${GD5_TEX_N}\n")?
+    let uvbake_ok = false
+    let shift_ok = false
+    let emis_ok = false
+    let unlit_ok = false
+    let bmp_k = Vec.new<u8>()
+    if khr_shape_ok {
+        let wmk = niubee.runtime.gltf_world_meshes(impk)
+        // X2: baked corner UVs element-wise exact vs the generator oracle.
+        uvbake_ok = gd_vert_uv_at(wmk, GD5_TL_CORNER[0], GD5_TL_CORNER[1], GD5_TL_CORNER[2], GD5_TL_UV[0], GD5_TL_UV[1]) && gd_vert_uv_at(wmk, GD5_TR_CORNER[0], GD5_TR_CORNER[1], GD5_TR_CORNER[2], GD5_TR_UV[0], GD5_TR_UV[1])
+        say("[gd] khr-uvbake=${uvbake_ok}\n")?
+        // X3: pixel witness - the offset shifts content half a tile right:
+        // screen-TL samples the texture's TR quadrant (GREEN; the control
+        // renders RED there - T3 pins that) and screen-BL samples BR
+        // (YELLOW; control BLUE). The UNTRANSFORMED GD2 control render
+        // under the same camera/atlas must byte-differ.
+        let fbk = niubee.runtime.fb_new(GD_W, GD_H)
+        let dk = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+        let tritk = gd_draw_pass(mut fbk, mut dk, vp, light, wmk, impk.texs[0].rgba.view_of())
+        let ptk = gd_project(vp, niubee.runtime.v3(GD5_PROBE_TL[0], GD5_PROBE_TL[1], GD5_PROBE_TL[2]), GD_W, GD_H)
+        let pbk = gd_project(vp, niubee.runtime.v3(GD5_PROBE_BL[0], GD5_PROBE_BL[1], GD5_PROBE_BL[2]), GD_W, GD_H)
+        let ctk = gd_pixel(fbk, ptk.0.to_i64(), ptk.1.to_i64())
+        let cbk = gd_pixel(fbk, pbk.0.to_i64(), pbk.1.to_i64())
+        bmp_k = niubee.runtime.fb_to_bmp(fbk)
+        let impc = niubee.runtime.gltf_import(GD2_SCENE_GLB)
+        let ctrl_differs = false
+        if impc.ok && impc.texs.len() > 0u64 {
+            let wmctrl = niubee.runtime.gltf_world_meshes(impc)
+            let fbctrl = niubee.runtime.fb_new(GD_W, GD_H)
+            let dctrl = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+            gd_draw_pass(mut fbctrl, mut dctrl, vp, light, wmctrl, impc.texs[0].rgba.view_of())
+            let bmp_ctrl = niubee.runtime.fb_to_bmp(fbctrl)
+            ctrl_differs = !gd_bytes_eq(bmp_k.view_of(), bmp_ctrl.view_of())
+        }
+        shift_ok = tritk > 0u64 && ptk.2 && pbk.2 && gd_dominant(ctk, 1u64, 30u64) && gd_yellow(cbk, 30u64) && ctrl_differs
+        say("[gd] khr-shift=${shift_ok} tl=(${ctk.0},${ctk.1},${ctk.2}) bl=(${cbk.0},${cbk.1},${cbk.2})\n")?
+        say("[gd] bmp5-bytes=${bmp_k.len()}\n")?
+        // X4: emissive strength arithmetic exact (import-level; the sw3d
+        // lane takes no material, so this is NOT render-visible - honest
+        // scope note in the module header).
+        let m1 = impk.mats[1]
+        emis_ok = m1.emission_r == GD5_EMISSION[0] && m1.emission_g == GD5_EMISSION[1] && m1.emission_b == GD5_EMISSION[2]
+        say("[gd] khr-emissive=${emis_ok} r=${m1.emission_r} g=${m1.emission_g} b=${m1.emission_b}\n")?
+        // X5: unlit flag STORED + REPORTED (the render path ignores it today).
+        let m2 = impk.mats[2]
+        let unlit_n = 0u64
+        let ri = 0u64
+        while ri < impk.reports.len() {
+            if impk.reports[ri].kind == niubee.runtime.GLTF_R_UNLIT_STORED { unlit_n = unlit_n + 1u64 }
+            ri = ri + 1u64
+        }
+        unlit_ok = m2.unlit && unlit_n == 1u64
+        say("[gd] khr-unlit=${unlit_ok}\n")?
+    }
+    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det && morph_ok_shape && weights_ok && bind_m && tip1_m && motion_m && morph_det && khr_shape_ok && uvbake_ok && shift_ok && emis_ok && unlit_ok
+    return (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k)
 }
 
 /// Native leg entry: the shared pure pipeline, then the native-only disk
@@ -601,19 +712,22 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let out_dir = if args.len() > 0u64 { args[0] } else { "/tmp" }
-    let (good, bmp, bmp_t, bmp_s, bmp_m) = gd_core()?
+    let (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k) = gd_core()?
     gd_say_hex("hex", bmp.view_of())?
     gd_say_hex("hex2", bmp_t.view_of())?
     gd_say_hex("hex3", bmp_s.view_of())?
     gd_say_hex("hex4", bmp_m.view_of())?
+    gd_say_hex("hex5", bmp_k.view_of())?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo.bmp"), bmp)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_tex.bmp"), bmp_t)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_skin.bmp"), bmp_s)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_morph.bmp"), bmp_m)?
+    std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_khr.bmp"), bmp_k)?
     say("[gd] bmp=written\n")?
     say("[gd] bmp2=written\n")?
     say("[gd] bmp3=written\n")?
     say("[gd] bmp4=written\n")?
+    say("[gd] bmp5=written\n")?
     if !good {
         say("[gd] FAIL checks\n")?
         return 1u8
@@ -629,15 +743,17 @@ namespace gltf.demo.wasi
 /// fd_write + proc_exit). Prints the same contract lines and transports the
 /// bytes as the same hex line; "[gd] bmp=memory" marks the no-disk-write leg.
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (good, bmp, bmp_t, bmp_s, bmp_m) = gltf.demo.gd_core()?
+    let (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k) = gltf.demo.gd_core()?
     gltf.demo.gd_say_hex("hex", bmp.view_of())?
     gltf.demo.gd_say_hex("hex2", bmp_t.view_of())?
     gltf.demo.gd_say_hex("hex3", bmp_s.view_of())?
     gltf.demo.gd_say_hex("hex4", bmp_m.view_of())?
+    gltf.demo.gd_say_hex("hex5", bmp_k.view_of())?
     gltf.demo.say("[gd] bmp=memory\n")?
     gltf.demo.say("[gd] bmp2=memory\n")?
     gltf.demo.say("[gd] bmp3=memory\n")?
     gltf.demo.say("[gd] bmp4=memory\n")?
+    gltf.demo.say("[gd] bmp5=memory\n")?
     if !good {
         gltf.demo.say("[gd] FAIL checks\n")?
         return 1u8

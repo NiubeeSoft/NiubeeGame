@@ -42,6 +42,16 @@
 # t=0 differs from t=1) - grepped on BOTH legs. The morphed scene's BMP
 # travels as [gd] hex4=... for the same cross-leg byte-identity contract.
 #
+# CURATED-KHR-EXTENSION WITNESSES (Arc A deepening part 4): the GD5 scene
+# GLB carries KHR_texture_transform {offset [0.5,0]} (rotation absent ->
+# pure f32 bake) + emissive-strength + unlit materials; X1 khr-import
+# (shape), X2 khr-uvbake (baked corner UVs element-wise exact), X3 khr-shift
+# (screen-TL GREEN / screen-BL YELLOW vs the control's RED/BLUE + the
+# untransformed GD2 control render byte-differs), X4 khr-emissive (factor x
+# strength exact, import-level), X5 khr-unlit (flag stored + reported) -
+# grepped on BOTH legs. The KHR scene's BMP travels as [gd] hex5=... for the
+# same cross-leg byte-identity contract.
+#
 # GPU LEG (third build, native-only): gltf.demo.gpu.main uploads the decoded
 # pixels through nh_upload_atlas, draws through the host 3D mesh lane (which
 # samples the uploaded texture per-fragment), composites and reads the
@@ -122,6 +132,18 @@ NB4=$(sed -n 's/^\[gd\] bmp4-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
 [ -n "$NB4" ] || { echo "FAIL: native bmp4-bytes line missing"; exit 1; }
 FS4=$(wc -c < "$WORK/gltf_demo_morph.bmp" | tr -d ' ')
 [ "$FS4" = "$NB4" ] || { echo "FAIL: morph bmp file size $FS4 != declared $NB4"; exit 1; }
+# ---- curated-KHR-extension witnesses (X1-X5, native leg) ----
+grep -q "\[gd\] khr-import=true nodes=1/1 meshes=1/1 mats=3/3 texs=1/1" "$WORK/native.out" || { echo "FAIL: KHR import shape"; exit 1; }
+grep -q "\[gd\] khr-uvbake=true" "$WORK/native.out" || { echo "FAIL: baked corner UVs"; exit 1; }
+grep -q "\[gd\] khr-shift=true" "$WORK/native.out" || { echo "FAIL: UV-transform content shift pixels"; exit 1; }
+grep -q "\[gd\] khr-emissive=true" "$WORK/native.out" || { echo "FAIL: emissive strength arithmetic"; exit 1; }
+grep -q "\[gd\] khr-unlit=true" "$WORK/native.out" || { echo "FAIL: unlit flag stored+reported"; exit 1; }
+grep -q "\[gd\] bmp5=written" "$WORK/native.out" || { echo "FAIL: KHR BMP export missing"; exit 1; }
+test -s "$WORK/gltf_demo_khr.bmp" || { echo "FAIL: gltf_demo_khr.bmp missing"; exit 1; }
+NB5=$(sed -n 's/^\[gd\] bmp5-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
+[ -n "$NB5" ] || { echo "FAIL: native bmp5-bytes line missing"; exit 1; }
+FS5=$(wc -c < "$WORK/gltf_demo_khr.bmp" | tr -d ' ')
+[ "$FS5" = "$NB5" ] || { echo "FAIL: KHR bmp file size $FS5 != declared $NB5"; exit 1; }
 
 # wasip1 dual-build leg (skin-demo template): the import+render pipeline is
 # timing-free and host-free - no std.perf/clock, no filesystem, no argv - and
@@ -158,6 +180,12 @@ grep -q "\[gd\] morph-weights=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 sam
 grep -q "\[gd\] morph-bind=true tip1-exact=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 morph vertex probes"; exit 1; }
 grep -q "\[gd\] morph-motion=true r-base=(\([0-9]\+\),0) r-tip=(0,\([0-9]\+\))" "$WORK/wasi.out" || { echo "FAIL: wasip1 morph tip-region ink swap"; exit 1; }
 grep -q "\[gd\] morph-det=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 morph determinism"; exit 1; }
+grep -q "\[gd\] bmp5=memory" "$WORK/wasi.out" || { echo "FAIL: wasip1 in-memory KHR leg marker missing"; exit 1; }
+grep -q "\[gd\] khr-import=true nodes=1/1 meshes=1/1 mats=3/3 texs=1/1" "$WORK/wasi.out" || { echo "FAIL: wasip1 KHR import shape"; exit 1; }
+grep -q "\[gd\] khr-uvbake=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 baked corner UVs"; exit 1; }
+grep -q "\[gd\] khr-shift=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 UV-transform content shift"; exit 1; }
+grep -q "\[gd\] khr-emissive=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 emissive strength arithmetic"; exit 1; }
+grep -q "\[gd\] khr-unlit=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 unlit flag stored+reported"; exit 1; }
 
 # Cross-leg byte identity: extract each leg's raw hex payload and compare
 # literally (a one-byte divergence anywhere fails loudly). Also pin the
@@ -190,6 +218,13 @@ WHEX4=$(sed -n "s/^\[gd\] hex4=\(.*\)$/\1/p" "$WORK/wasi.out")
 [ -n "$WHEX4" ] || { echo "FAIL: wasip1 hex4 payload missing"; exit 1; }
 [ "$NHEX4" = "$WHEX4" ] || { echo "FAIL: morph BMP bytes diverge across legs"; exit 1; }
 [ "${#NHEX4}" = "$((NB4 * 2))" ] || { echo "FAIL: hex4 payload length != 2x declared bmp4-bytes"; exit 1; }
+# KHR-scene BMP: same cross-leg identity contract (hex5).
+NHEX5=$(sed -n "s/^\[gd\] hex5=\(.*\)$/\1/p" "$WORK/native.out")
+WHEX5=$(sed -n "s/^\[gd\] hex5=\(.*\)$/\1/p" "$WORK/wasi.out")
+[ -n "$NHEX5" ] || { echo "FAIL: native hex5 payload missing"; exit 1; }
+[ -n "$WHEX5" ] || { echo "FAIL: wasip1 hex5 payload missing"; exit 1; }
+[ "$NHEX5" = "$WHEX5" ] || { echo "FAIL: KHR BMP bytes diverge across legs"; exit 1; }
+[ "${#NHEX5}" = "$((NB5 * 2))" ] || { echo "FAIL: hex5 payload length != 2x declared bmp5-bytes"; exit 1; }
 
 # ---- GPU leg (native-only): decoded pixels -> nh_upload_atlas -> GPU mesh
 # lane samples them -> composite -> readback proves the quadrant colors.
@@ -208,4 +243,4 @@ grep -q "\[gdg\] draw=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg mesh draw"; ex
 grep -q "\[gdg\] quads=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg sampled-texture pixels"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs) + GPU leg green (upload -> sampled render)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR scene) + GPU leg green (upload -> sampled render)"

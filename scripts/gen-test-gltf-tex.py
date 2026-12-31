@@ -8,10 +8,19 @@ undecodable-payload fallback case, and a fail-closed rejection battery for
 malformed texture references (GLTF_E_TEXTURE class + the buffer-mirrored URI
 codes).
 
+KHR extension assets (Arc A deepening part 4 - curated KHR extensions):
+KHR_texture_transform UV-bake oracles (offset/scale dyadic combos hand-
+computable; rotation cases MIRRORED through the importer's pinned f32
+expression tree - see bake_uv), KHR_materials_emissive_strength arithmetic
+oracles, KHR_materials_unlit flag assets, and the KHR rejection battery
+(GLTF_E_EXTENSION for uncurated names, GLTF_E_EXT_PAYLOAD for malformed
+curated payloads, GLTF_E_FIELD for container-type errors).
+
 Regenerate (repo root):  python3 scripts/gen-test-gltf-tex.py
 """
 import io
 import json
+import math
 import os
 import struct
 import zlib
@@ -27,9 +36,84 @@ CHUNK_BIN = 0x004E4942
 
 # Error codes mirror runtime/gltf_import.blood's GLTF_E_* constants.
 E_FIELD = 6
+E_EXTENSION = 17
 E_EXT_URI = 19
 E_DATA_URI = 20
 E_TEXTURE = 28
+E_EXT_PAYLOAD = 31
+
+
+# --------------------------------------------------------------------------
+# KHR arc oracle helpers.
+# --------------------------------------------------------------------------
+
+def f32(x):
+    """The exact f32 value of x, as a Python float (f64 holding an f32)."""
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def lit_f32(x):
+    """Blood f32 literal string that round-trips to the exact f32 bits."""
+    return repr(f32(x)) + "f32"
+
+
+def bake_uv(u, v, ox, oy, rot, sx, sy):
+    """Mirror of the importer's KHR_texture_transform f32 expression tree.
+
+    The importer converts every parameter JSON-f64 -> f32 at parse time, then
+    bakes per vertex ENTIRELY in f32 with the pinned tree:
+        c = cos(rot); s = sin(rot)          (std.f32, f32 input)
+        a = c*sx; b = s*sy; d = s*sx; e = c*sy
+        u' = ((a*u) - (b*v)) + ox
+        v' = ((d*u) + (e*v)) + oy
+    Each f32() below rounds one operation, mirroring IEEE f32 arithmetic
+    exactly (f32xf32 products/sums/differences are exact in f64, so rounding
+    the f64 result once == the correctly-rounded f32 operation). std.f32.cos/
+    sin agreement with math.cos/sin (f32 input, f64 result, packed) was
+    VERIFIED BIT-EXACT across native arm64 + wasm32-wasip1 legs and against
+    this oracle on the angles used here (and 12 probe angles); the emitted
+    literals pin those exact bits, so any future libm drift fires loudly.
+    """
+    ox, oy, rot, sx, sy = f32(ox), f32(oy), f32(rot), f32(sx), f32(sy)
+    c = f32(math.cos(rot))
+    s = f32(math.sin(rot))
+    a = f32(c * sx)
+    b = f32(s * sy)
+    d = f32(s * sx)
+    e = f32(c * sy)
+    up = f32(f32(f32(a * f32(u)) - f32(b * f32(v))) + ox)
+    vp = f32(f32(f32(d * f32(u)) + f32(e * f32(v))) + oy)
+    return up, vp
+
+
+def bake_quad(transform):
+    """Bake the quad's four corner UVs (TL,TR,BR,BL order) through a transform
+    dict {ox, oy, rot, sx, sy} (missing keys take spec defaults)."""
+    ox = transform.get("ox", 0.0)
+    oy = transform.get("oy", 0.0)
+    rot = transform.get("rot", 0.0)
+    sx = transform.get("sx", 1.0)
+    sy = transform.get("sy", 1.0)
+    corners = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    out = []
+    for u, v in corners:
+        up, vp = bake_uv(u, v, ox, oy, rot, sx, sy)
+        out += [up, vp]
+    return out
+
+
+def to_output_order(src_uv):
+    """Permute a SOURCE-order (TL,TR,BR,BL) UV stream into the IMPORTER's
+    OUTPUT vertex order. The chunker accumulates triangles greedily: idx
+    [0,3,2, 0,2,1] yields output vertices [src0, src3, src2, src1] =
+    (TL,BL,BR,TR). The cube oracle in gen-test-glb.py emits its expected
+    streams in this same output order; these constants must match it or the
+    element-wise comparison reads the wrong slots."""
+    order = [0, 3, 2, 1]
+    out = []
+    for s in order:
+        out += [src_uv[s * 2], src_uv[s * 2 + 1]]
+    return out
 
 
 def glb_pack(jobj, bin_data):
@@ -164,6 +248,60 @@ def base_scene(png_bytes, two_prims=False, sampler=None, texture=None, image=Non
     return jobj, bin_data
 
 
+def khr_texinfo(transform):
+    """A baseColorTexture object carrying a KHR_texture_transform extension
+    (the spec's attachment point: the textureInfo object, NOT textures[])."""
+    ext = {"KHR_texture_transform": transform}
+    return {"index": 0, "extensions": ext}
+
+
+def mat_only_scene(materials):
+    """Quad geometry with the given materials and NO texture tables (pure
+    material-extension witnesses: no PNG bv, no samplers/textures/images)."""
+    pos = [-1, 1, 0, 1, 1, 0, 1, -1, 0, -1, -1, 0]
+    nrm = [0, 0, 1] * 4
+    uv = [0, 0, 1, 0, 1, 1, 0, 1]
+    idx = [0, 3, 2, 0, 2, 1]
+    bin_data = b""
+    def align4():
+        nonlocal bin_data
+        pad = (-len(bin_data)) % 4
+        bin_data += b"\x00" * pad
+    align4()
+    bv_pos = len(bin_data); bin_data += struct.pack("<%df" % len(pos), *pos)
+    align4()
+    bv_nrm = len(bin_data); bin_data += struct.pack("<%df" % len(nrm), *nrm)
+    align4()
+    bv_uv = len(bin_data); bin_data += struct.pack("<%df" % len(uv), *uv)
+    align4()
+    bv_idx = len(bin_data); bin_data += struct.pack("<%dH" % len(idx), *idx)
+    jobj = {
+        "asset": {"version": "2.0", "generator": "niubee-gen-test-gltf-tex"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "QuadNode", "mesh": 0}],
+        "meshes": [{"primitives": [{
+            "mode": 4,
+            "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2},
+            "indices": 3, "material": 0}]}],
+        "accessors": [
+            {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3"},
+            {"bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2"},
+            {"bufferView": 3, "componentType": 5123, "count": 6, "type": "SCALAR"},
+        ],
+        "bufferViews": [
+            {"buffer": 0, "byteOffset": bv_pos, "byteLength": len(pos) * 4},
+            {"buffer": 0, "byteOffset": bv_nrm, "byteLength": len(nrm) * 4},
+            {"buffer": 0, "byteOffset": bv_uv, "byteLength": len(uv) * 4},
+            {"buffer": 0, "byteOffset": bv_idx, "byteLength": len(idx) * 2},
+        ],
+        "buffers": [{"byteLength": len(bin_data)}],
+        "materials": materials,
+    }
+    return jobj, bin_data
+
+
 def emit_bytes(f, name, data, per_line=20):
     f.write(f"pub const {name}: [u8; {len(data)}] = [\n")
     line = []
@@ -262,6 +400,140 @@ def main():
         ("DATAURI_JPEG", mutate(m_datauri_jpeg), E_TEXTURE),
     ]
 
+    # ---- KHR extension assets (curated KHR arc) ----
+    PI_2 = 1.5707963267948966  # pi/2 as an f64 literal (f32-packs to f32(pi/2))
+
+    # KHR_texture_transform positives (textureInfo attachment point).
+    # offset-only: dyadic hand-computable corners (cross-checked vs bake_uv).
+    off_t = {"offset": [0.5, 0.0]}
+    j, b = base_scene(png)
+    j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = khr_texinfo(off_t)
+    khroff_glb = glb_pack(j, b)
+    khroff_uv = bake_quad({"ox": 0.5, "oy": 0.0})
+    assert khroff_uv == [0.5, 0.0, 1.5, 0.0, 1.5, 1.0, 0.5, 1.0], khroff_uv
+
+    # offset + non-uniform scale (rotation 0): dyadic corners.
+    ofs_t = {"offset": [0.25, 0.5], "scale": [0.5, 2.0]}
+    j, b = base_scene(png)
+    j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = khr_texinfo(ofs_t)
+    khrofs_glb = glb_pack(j, b)
+    khrofs_uv = bake_quad({"ox": 0.25, "oy": 0.5, "sx": 0.5, "sy": 2.0})
+    assert khrofs_uv == [0.25, 0.5, 0.75, 0.5, 0.75, 2.5, 0.25, 2.5], khrofs_uv
+
+    # rotation pi/2 (cos != 0 exactly in f32: -4.371139e-8; sin == 1.0 exact):
+    # oracle-mirrored literals (NOT dyadic - the generator packs exact bits).
+    rot_t = {"rotation": PI_2}
+    j, b = base_scene(png)
+    j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = khr_texinfo(rot_t)
+    khrrot_glb = glb_pack(j, b)
+    khrrot_uv = bake_quad({"rot": PI_2})
+
+    # rotation 0.5 rad + non-uniform scale + offset (full mixed combo).
+    rsc_t = {"rotation": 0.5, "scale": [2.0, 0.5], "offset": [0.125, -0.25]}
+    j, b = base_scene(png)
+    j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = khr_texinfo(rsc_t)
+    khrrsc_glb = glb_pack(j, b)
+    khrrsc_uv = bake_quad({"rot": 0.5, "sx": 2.0, "sy": 0.5, "ox": 0.125, "oy": -0.25})
+
+    # empty transform object: spec defaults everywhere -> identity bake (the
+    # baked UVs must equal the authored stream BIT-EXACTLY).
+    j, b = base_scene(png)
+    j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = khr_texinfo({})
+    khrdef_glb = glb_pack(j, b)
+
+    # KHR_materials_emissive_strength positives (three materials, no textures):
+    #   mat0: factor [0.2,0.4,0.6] x strength 2.5 -> (0.5,1.0,1.5) dyadic-exact
+    #   mat1: factor [0.1,0.2,0.3] x strength 0.0 -> zeros
+    #   mat2: extensions {} (empty) -> default strength 1.0 -> factor verbatim
+    es_mats = [
+        {"name": "ESMat0", "emissiveFactor": [0.2, 0.4, 0.6],
+         "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 2.5}}},
+        {"name": "ESMat1", "emissiveFactor": [0.1, 0.2, 0.3],
+         "extensions": {"KHR_materials_emissive_strength": {"emissiveStrength": 0.0}}},
+        {"name": "ESMat2", "emissiveFactor": [0.2, 0.4, 0.6], "extensions": {}},
+    ]
+    j, b = mat_only_scene(es_mats)
+    khr_es_glb = glb_pack(j, b)
+    es0_em = [f32(0.2 * 2.5), f32(0.4 * 2.5), f32(0.6 * 2.5)]
+    es1_em = [f32(0.1 * 0.0), f32(0.2 * 0.0), f32(0.3 * 0.0)]
+    es2_em = [f32(0.2), f32(0.4), f32(0.6)]
+
+    # KHR_materials_unlit positive (texture kept for realism): flag stored +
+    # report; factors untouched.
+    j, b = base_scene(png)
+    j["materials"][0]["extensions"] = {"KHR_materials_unlit": {}}
+    khr_unlit_glb = glb_pack(j, b)
+
+    # Combined witness: texture_transform + emissive_strength + unlit on one
+    # material (composition + the determinism double-import asset).
+    j, b = base_scene(png)
+    j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = khr_texinfo(off_t)
+    j["materials"][0]["emissiveFactor"] = [0.2, 0.4, 0.6]
+    j["materials"][0]["extensions"] = {
+        "KHR_materials_emissive_strength": {"emissiveStrength": 2.5},
+        "KHR_materials_unlit": {},
+    }
+    khr_all_glb = glb_pack(j, b)
+    khr_all_uv = khroff_uv
+    khr_all_em = es0_em
+
+    # ---- KHR rejection battery ----
+    def kmTexinfoUnknown(j):
+        j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = \
+            {"index": 0, "extensions": {"KHR_something": {}}}
+    def kmMatUnknown(j):
+        # UNCURATION regression pin: a material-level extension outside the
+        # curated set STILL refuses (GLTF_E_EXTENSION, code 17).
+        j["materials"][0]["extensions"] = {"KHR_materials_ior": {"ior": 1.5}}
+    def kmEsNeg(j):
+        j["materials"][0]["extensions"] = {"KHR_materials_emissive_strength": {"emissiveStrength": -1.0}}
+    def kmEsType(j):
+        j["materials"][0]["extensions"] = {"KHR_materials_emissive_strength": {"emissiveStrength": "2.5"}}
+    def kmEsKey(j):
+        j["materials"][0]["extensions"] = {"KHR_materials_emissive_strength": {"emissiveStrength": 2.5, "foo": 1}}
+    def kmEsNotObj(j):
+        j["materials"][0]["extensions"] = {"KHR_materials_emissive_strength": [2.5]}
+    def kmUnlitKey(j):
+        j["materials"][0]["extensions"] = {"KHR_materials_unlit": {"foo": 1}}
+    def kmUnlitNotObj(j):
+        j["materials"][0]["extensions"] = {"KHR_materials_unlit": True}
+    def kmTtTexCoord(j):
+        j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = \
+            {"index": 0, "extensions": {"KHR_texture_transform": {"texCoord": 1}}}
+    def kmTtOffsetLen(j):
+        j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = \
+            {"index": 0, "extensions": {"KHR_texture_transform": {"offset": [1.0]}}}
+    def kmTtKey(j):
+        j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = \
+            {"index": 0, "extensions": {"KHR_texture_transform": {"offset": [0.0, 0.0], "foo": 1}}}
+    def kmTtNotObj(j):
+        j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = \
+            {"index": 0, "extensions": {"KHR_texture_transform": "transform"}}
+    def kmMatExtReq(j):
+        j["materials"][0]["extensions"] = {"KHR_materials_unlit": {}}
+        j["materials"][0]["extensionsRequired"] = ["KHR_materials_unlit"]
+    def kmTtExtReq(j):
+        j["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"] = \
+            {"index": 0, "extensions": {"KHR_texture_transform": {}},
+             "extensionsRequired": ["KHR_texture_transform"]}
+
+    khr_rejects = [
+        ("KHR_TEXINFO_UNKNOWN", mutate(kmTexinfoUnknown), E_EXTENSION),
+        ("KHR_MAT_UNKNOWN", mutate(kmMatUnknown), E_EXTENSION),
+        ("KHR_ES_NEG", mutate(kmEsNeg), E_EXT_PAYLOAD),
+        ("KHR_ES_TYPE", mutate(kmEsType), E_FIELD),
+        ("KHR_ES_KEY", mutate(kmEsKey), E_EXT_PAYLOAD),
+        ("KHR_ES_NOTOBJ", mutate(kmEsNotObj), E_FIELD),
+        ("KHR_UNLIT_KEY", mutate(kmUnlitKey), E_EXT_PAYLOAD),
+        ("KHR_UNLIT_NOTOBJ", mutate(kmUnlitNotObj), E_FIELD),
+        ("KHR_TT_TEXCOORD", mutate(kmTtTexCoord), E_EXT_PAYLOAD),
+        ("KHR_TT_OFFSET_LEN", mutate(kmTtOffsetLen), E_FIELD),
+        ("KHR_TT_KEY", mutate(kmTtKey), E_EXT_PAYLOAD),
+        ("KHR_TT_NOTOBJ", mutate(kmTtNotObj), E_FIELD),
+        ("KHR_MAT_EXTREQ", mutate(kmMatExtReq), E_EXTENSION),
+        ("KHR_TT_EXTREQ", mutate(kmTtExtReq), E_EXTENSION),
+    ]
+
     with open(OUT, "w") as f:
         f.write("// --------------------------------------------------------------------\n")
         f.write("// GENERATED FILE - DO NOT EDIT BY HAND.\n")
@@ -289,11 +561,52 @@ def main():
             f.write(f'pub const GTT_RJ{i}_NAME: str = "{name}"\n')
             f.write(f"pub const GTT_RJ{i}_CODE: u64 = {code}u64\n")
             emit_bytes(f, f"GTT_RJ{i}_BYTES", data)
+        # ---- KHR extension assets (curated KHR arc) ----
+        f.write("// ---- KHR extension assets (Arc A deepening part 4) ----\n")
+        f.write("// Curated set: KHR_texture_transform (UV bake at import),\n")
+        f.write("// KHR_materials_emissive_strength (factor scaling),\n")
+        f.write("// KHR_materials_unlit (stored flag + report). Rotation oracles\n")
+        f.write("// MIRROR the importer's pinned f32 expression tree (bake_uv);\n")
+        f.write("// std.f32 cos/sin agreement was verified bit-exact across legs.\n")
+        f.write("// UV streams are in the IMPORTER'S OUTPUT vertex order (the\n")
+        f.write("// chunker remaps idx [0,3,2,0,2,1] to [src0,src3,src2,src1] =\n")
+        f.write("// TL,BL,BR,TR - same convention as the cube oracle).\n")
+        quad_uv_src = [0, 0, 1, 0, 1, 1, 0, 1]
+        f.write("pub const GTT_QUAD_UV: [f32; 8] = [" + ", ".join(lit_f32(x) for x in to_output_order(quad_uv_src)) + "]\n\n")
+        emit_bytes(f, "GTT_KHR_OFF_GLB", khroff_glb)
+        f.write("pub const GTT_KHR_OFF_UV: [f32; 8] = [" + ", ".join(lit_f32(x) for x in to_output_order(khroff_uv)) + "]\n\n")
+        emit_bytes(f, "GTT_KHR_OFS_GLB", khrofs_glb)
+        f.write("pub const GTT_KHR_OFS_UV: [f32; 8] = [" + ", ".join(lit_f32(x) for x in to_output_order(khrofs_uv)) + "]\n\n")
+        emit_bytes(f, "GTT_KHR_ROT_GLB", khrrot_glb)
+        f.write("pub const GTT_KHR_ROT_UV: [f32; 8] = [" + ", ".join(lit_f32(x) for x in to_output_order(khrrot_uv)) + "]\n\n")
+        emit_bytes(f, "GTT_KHR_ROTSC_GLB", khrrsc_glb)
+        f.write("pub const GTT_KHR_ROTSC_UV: [f32; 8] = [" + ", ".join(lit_f32(x) for x in to_output_order(khrrsc_uv)) + "]\n\n")
+        emit_bytes(f, "GTT_KHR_DEF_GLB", khrdef_glb)
+        emit_bytes(f, "GTT_KHR_ES_GLB", khr_es_glb)
+        f.write("pub const GTT_KHR_ES0_EMISSION: [f32; 3] = [" + ", ".join(lit_f32(x) for x in es0_em) + "]\n")
+        f.write("pub const GTT_KHR_ES1_EMISSION: [f32; 3] = [" + ", ".join(lit_f32(x) for x in es1_em) + "]\n")
+        f.write("pub const GTT_KHR_ES2_EMISSION: [f32; 3] = [" + ", ".join(lit_f32(x) for x in es2_em) + "]\n\n")
+        emit_bytes(f, "GTT_KHR_UNLIT_GLB", khr_unlit_glb)
+        emit_bytes(f, "GTT_KHR_ALL_GLB", khr_all_glb)
+        f.write("pub const GTT_KHR_ALL_UV: [f32; 8] = [" + ", ".join(lit_f32(x) for x in to_output_order(khr_all_uv)) + "]\n")
+        f.write("pub const GTT_KHR_ALL_EMISSION: [f32; 3] = [" + ", ".join(lit_f32(x) for x in khr_all_em) + "]\n\n")
+        f.write("// ---- KHR rejection battery ----\n")
+        f.write(f"pub const GTT_KRJ_N: u64 = {len(khr_rejects)}u64\n\n")
+        for i, (name, data, code) in enumerate(khr_rejects):
+            f.write(f"// case {i}: {name} -> code {code}\n")
+            f.write(f'pub const GTT_KRJ{i}_NAME: str = "{name}"\n')
+            f.write(f"pub const GTT_KRJ{i}_CODE: u64 = {code}u64\n")
+            emit_bytes(f, f"GTT_KRJ{i}_BYTES", data)
 
     print(f"wrote {OUT} ({os.path.getsize(OUT)} bytes)")
     print(f"  quad_glb={len(quad_glb)}B uri_glb={len(uri_glb)}B rejects={len(rejects)}")
     for name, _, code in rejects:
         print(f"    RJ {name} -> {code}")
+    print(f"  KHR assets: off/ofs/rot/rotsc/def/es/unlit/all + {len(khr_rejects)} KHR rejects")
+    print(f"    khrrot_uv={[repr(x) for x in khrrot_uv]}")
+    print(f"    khrrsc_uv={[repr(x) for x in khrrsc_uv]}")
+    for name, _, code in khr_rejects:
+        print(f"    KHRJ {name} -> {code}")
 
 
 if __name__ == "__main__":

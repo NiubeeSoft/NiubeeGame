@@ -79,6 +79,10 @@ namespace rigid.demo
 //   The B10 witnesses (16-18) join it too (the carry twin parks at the same
 //   halfway tick; the infinite-mass twin pair follows the same impact
 //   schedule).
+//   The B12 island witnesses (19-20) join it too: island_wake (a struck
+//   stack's whole island wakes in ONE step) and removal_floater (removing a
+//   sleeping stack's bottom box wakes the floater - the sticky-sleep closure -
+//   while an unrelated far-away island stays bit-frozen).
 // Pure computation: no clock, no filesystem, no argv - the wasip1 leg is
 // byte-identical to the native one (the rb-demo precedent).
 
@@ -101,6 +105,8 @@ const RMD_REMOVAL_TICKS: u64 = 200u64
 const RMD_KIN_CARRY_TICKS: u64 = 300u64
 const RMD_KIN_ROTATE_TICKS: u64 = 600u64
 const RMD_KIN_INF_TICKS: u64 = 200u64
+const RMD_ISLAND_WAKE_TICKS: u64 = 400u64
+const RMD_REMOVAL_FLOATER_TICKS: u64 = 200u64
 
 fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = std.bytes.of_str(s)
@@ -705,6 +711,112 @@ fn rmd_run_removal(mut wa: niubee.runtime.RigidWorld, mut wb: niubee.runtime.Rig
     return (removed, x_contacted, y_same, z_same)
 }
 
+// ------------------------------------------------- B12 island witnesses -----
+
+/// Island wake world (B12): a 4-box vertical column (ONE contact island) on
+/// the ground. Settles to a full sleep; the witness impulses the TOP box and
+/// checks the WHOLE island wakes in ONE step (the gradual per-hop wake is
+/// closed - the pre-B12 per-body wake left the bottom box asleep for 3 more
+/// hops, one real-motion hop per step).
+fn rmd_island_wake_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < 4u64 {
+        // Exact-touching vertical column: centers at hy + i*2hy.
+        assert niubee.runtime.rigid_add_box(mut w, i, v3d(0.0f32, 0.5f32 + i.to_f32(), 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    return w
+}
+
+/// Island wake run: settles the stack, impulses the top box, steps ONCE, and
+/// counts how many bodies are awake. Returns (settled_at, awake_after_one_step).
+/// MEASURED: the whole 4-box island wakes in the single step (awake=4).
+fn rmd_run_island_wake(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, u64) {
+    let settled_at = 0u64
+    let t = 0u64
+    while t < RMD_ISLAND_WAKE_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        if settled_at == 0u64 {
+            let all_s = true
+            let bi = 0u64
+            while bi < w.bodies.len() {
+                if !w.bodies[bi].sleeping { all_s = false }
+                bi = bi + 1u64
+            }
+            if all_s { settled_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // Impulse the TOP box (id 3): it wakes immediately and becomes the source.
+    assert niubee.runtime.rigid_apply_impulse(mut w, 3u64, v3d(3.0f32, 0.0f32, 0.0f32))
+    // ONE step: the island wake rouses the ENTIRE stack (bottom included).
+    niubee.runtime.rigid_step(mut w, dt, g)
+    let awake = 0u64
+    let bi = 0u64
+    while bi < w.bodies.len() {
+        if !w.bodies[bi].sleeping { awake = awake + 1u64 }
+        bi = bi + 1u64
+    }
+    return (settled_at, awake)
+}
+
+/// Removal-floater world (B12): a 2-box stack (bottom id 0, top id 1) at the
+/// origin PLUS an unrelated box (id 2) far away on the ground (a SEPARATE
+/// island). Settles to a full sleep; the witness removes the bottom box and
+/// checks the top floater wakes and falls while the unrelated island stays
+/// BIT-frozen (the sticky-sleep closure + island granularity).
+fn rmd_removal_floater_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert niubee.runtime.rigid_add_box(mut w, 0u64, v3d(0.0f32, 0.5f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert niubee.runtime.rigid_add_box(mut w, 1u64, v3d(0.0f32, 1.5f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert niubee.runtime.rigid_add_box(mut w, 2u64, v3d(50.0f32, 0.5f32, 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    return w
+}
+
+/// Removal-floater run: settles the world, removes the stack's bottom box,
+/// steps on, and measures the top floater's fall (dy) + whether the unrelated
+/// island stayed bit-frozen. Returns (fell, dy, unrel_frozen). MEASURED: the
+/// floater wakes immediately and falls ~0.99 to the ground (dy ~ -988 milli);
+/// PRE-B12 it stayed bit-frozen (dy = 0 exactly - the sticky-sleep pin this
+/// replaces). The unrelated box (separate island) never moves.
+fn rmd_run_removal_floater(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (bool, f32, bool) {
+    // Settle everything to sleep.
+    let t = 0u64
+    while t < RMD_REMOVAL_FLOATER_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    let top_before = niubee.runtime.rigid_get(w, 1u64)
+    let unrel_before = niubee.runtime.rigid_get(w, 2u64)
+    // Remove the stack's bottom box: the floater's island wakes (support loss).
+    let removed = niubee.runtime.rigid_remove_body(mut w, 0u64)
+    let t2 = 0u64
+    while t2 < RMD_REMOVAL_FLOATER_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        t2 = t2 + 1u64
+    }
+    let top_after = niubee.runtime.rigid_get(w, 1u64)
+    let unrel_after = niubee.runtime.rigid_get(w, 2u64)
+    let dy = 0.0f32
+    let fell = false
+    if (top_before is .Some(tb)) && (top_after is .Some(ta)) {
+        dy = ta.pos.y - tb.pos.y
+        fell = (dy < -0.5f32) && removed
+    }
+    let unrel_frozen = false
+    if (unrel_before is .Some(ub)) && (unrel_after is .Some(uA)) {
+        unrel_frozen = rmd_body_same(ub, uA)
+    }
+    return (fell, dy, unrel_frozen)
+}
+
 /// Kinematic carry world (B10): a kinematic box platform (half 2/0.25/2,
 /// mu=0.6) driven at v=(2,0,0) carries a dynamic box rider (half 0.5, m=1,
 /// e=0, mu=0.6) - the moving-platform/elevator idiom with the stop phase
@@ -1060,6 +1172,25 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_kinf = ki_identical && ki_contact && rmd_close(ki_bvx, 7.0f32, 0.05f32) && (ki_fdy == 0.0f32)
     say("[rigid] kin_infinite identical=${ki_identical} bounced=${ki_contact} ball_vx=${rmd_milli(ki_bvx)} floater_dy=${rmd_milli(ki_fdy)} ok=${ok_kinf}\n")?
 
+    // 19. Island wake witness (B12): a settled 4-box stack is ONE island; an
+    //     impulse on the TOP box wakes the WHOLE island in ONE step (the
+    //     gradual one-hop-per-step wake is closed). MEASURED: awake=4 after
+    //     the single step (pre-B12 the bottom box waited 3 more hops).
+    let iw = rmd_island_wake_world()
+    let (iw_settled, iw_awake) = rmd_run_island_wake(mut iw, dt, g_down)
+    let ok_iwake = (iw_settled > 0u64) && (iw_awake == 4u64)
+    say("[rigid] island_wake settled_at=${iw_settled} awake_in_one_step=${iw_awake} ok=${ok_iwake}\n")?
+
+    // 20. Removal-floater witness (B12): removing a sleeping stack's bottom
+    //     box wakes the floater, which falls to the ground (the sticky-sleep
+    //     consequence is CLOSED), while an unrelated far-away island stays
+    //     BIT-frozen (island granularity). MEASURED: dy ~ -988 milli (PRE-B12:
+    //     dy = 0 exactly - bit-frozen forever).
+    let rfw = rmd_removal_floater_world()
+    let (rf_fell, rf_dy, rf_unrel) = rmd_run_removal_floater(mut rfw, dt, g_down)
+    let ok_rfloater = rf_fell && rf_unrel && (rmd_milli(rf_dy) <= -500i64)
+    say("[rigid] removal_floater fell=${rf_fell} dy=${rmd_milli(rf_dy)} unrel_frozen=${rf_unrel} ok=${ok_rfloater}\n")?
+
     // 5. Double-run identity over the whole battery (element-wise, per world).
     //    Each twin follows the IDENTICAL schedule: bounce/collision/conservation
     //    twins run the same runners (same break/stop points by determinism);
@@ -1128,6 +1259,13 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let kiwa2 = rmd_kin_inf_world_a()
     let kiwb2 = rmd_kin_inf_world_b()
     let (_ki2i, _ki2c, _ki2v, _ki2f) = rmd_run_kin_inf(mut kiwa2, mut kiwb2, dt, g_zero)
+    // The B12 island twins follow the identical schedules (the island-wake twin
+    // impulses its top box at the same settle point; the removal-floater twin
+    // pair removes the bottom box at the same settle point).
+    let iw2 = rmd_island_wake_world()
+    let (_iw2s, _iw2a) = rmd_run_island_wake(mut iw2, dt, g_down)
+    let rfw2 = rmd_removal_floater_world()
+    let (_rf2f, _rf2d, _rf2u) = rmd_run_removal_floater(mut rfw2, dt, g_down)
     if !niubee.runtime.rigid_states_equal(bw, bw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw, cw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(sw, sw2) { dual = false }
@@ -1148,6 +1286,8 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(krw, krw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(kiwa, kiwa2) { dual = false }
     if !niubee.runtime.rigid_states_equal(kiwb, kiwb2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(iw, iw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(rfw, rfw2) { dual = false }
     say("[rigid] dual=${dual}\n")?
 
     // 6. Snapshot round-trip: restore the tick-400 stack state into a fresh
@@ -1163,7 +1303,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_ccd && ok_hinge && ok_chain && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_ccd && ok_hinge && ok_chain && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

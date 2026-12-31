@@ -2900,15 +2900,20 @@ test "rigid: jointed body knocked by a free body holds the constraint through im
     assert std.f32.abs(w.bodies[0].pos.x) > 0.1f32
 }
 
-test "rigid: jointed sleeper acts as a frozen anchor (pinned sleep semantics)" {
-    // The B7 sleep decision, pinned: a sleeping body attached by a joint is a
-    // FULL FROZEN ANCHOR (zero share, zero impulse received - the sleeper-
-    // leak-fix philosophy extended to joints); joints do NOT wake anyone.
-    // Phase 1: two grounded boxes joined at rest 1.0 both fall asleep.
-    // Phase 2: both sleepers = joint no-op, state bit-stable.
-    // Phase 3: wake ONE partner with an explicit impulse; it moves against
-    // the frozen anchor while the sleeper's state stays BIT-identical and the
-    // constraint stays contained.
+test "rigid: jointed sleeper wakes via joint tension when its partner moves (B12 island-aware joint wake)" {
+    // B12 SUPERSEDES the B7 frozen-anchor pin for the MOVING-partner case (the
+    // campaign gap list names "joint-dragged sleepers that should follow" +
+    // "island-aware joint wake thresholds" as wanted; per the R119/R126
+    // precedent a pin encoding superseded behavior is updated with
+    // justification). A joint now transmits wake EXACTLY like a contact: a
+    // sleeping side whose partner is an active wake source (awake-at-step-start
+    // above RIGID_WAKE_LIN/ANG) wakes that side's island. The B7 frozen-anchor
+    // behavior SURVIVES for satisfied/slow joints (a merely-quiet partner leaves
+    // its sleeper frozen - threshold parity), and the both-asleep no-op is
+    // unchanged. Phase 1: two grounded boxes joined at rest 1.0 both sleep.
+    // Phase 2: both sleepers = joint no-op, state bit-stable (UNCHANGED).
+    // Phase 3: impulse ONE partner; the sleeper now WAKES via joint tension and
+    // is DRAGGED along (the joint-drag closure), constraint contained.
     let w = rigid_world_new()
     rigid_set_ground(mut w, 0.0f32)
     w.static_restitution = 0.0f32
@@ -2940,34 +2945,44 @@ test "rigid: jointed sleeper acts as a frozen anchor (pinned sleep semantics)" {
         s2i = s2i + 1u64
     }
     assert w.cache.len() == snap2.cache.len()
-    // Phase 3: wake body 1 with an explicit impulse (the sanctioned wake
-    // source); body 0 must stay BIT-frozen while body 1 moves against it.
+    // Phase 3 (B12 island-aware joint wake): wake body 1 with an explicit
+    // impulse. PRE-B12 (B7 frozen anchor) body 0 stayed BIT-FROZEN while body 1
+    // moved against it (joints never woke anyone). POST-B12 body 1 (awake-at-
+    // step-start at 2.0 m/s, above RIGID_WAKE_LIN) is an active source, so body
+    // 0's island wakes and body 0 is DRAGGED along the rod. MEASURED: body 0
+    // wakes at tick 1, is dragged +0.066 in x, the constraint stays contained
+    // (max err 0.00094 << slop), speeds stay bounded, and both re-settle.
     let a_before = w.bodies[0]
     assert rigid_apply_impulse(mut w, 1u64, v3(2.0f32, 0.0f32, 0.0f32))
     assert !w.bodies[1].sleeping
+    let wake_tick = 0u64
     let max_err = 0.0f32
-    let max_speed = 0.0f32
+    let max_speed0 = 0.0f32
+    let max_speed1 = 0.0f32
     let r = 0u64
     while r < 120u64 {
         rigid_step(mut w, dt, gv)
+        if wake_tick == 0u64 && !w.bodies[0].sleeping { wake_tick = r + 1u64 }
         let e = rbt_joint_err(w, 0u64)
         if e > max_err { max_err = e }
-        let sp = v3_len(w.bodies[1].lin_vel)
-        if sp > max_speed { max_speed = sp }
-        // The sleeper's state is BIT-identical every step (frozen anchor:
-        // zero share in the velocity solve AND the position projection; no
-        // wake path - joints never wake, ground/static contacts never wake).
-        let a_now = w.bodies[0]
-        assert a_now.pos.x == a_before.pos.x && a_now.pos.y == a_before.pos.y && a_now.pos.z == a_before.pos.z
-        assert a_now.lin_vel.x == 0.0f32 && a_now.lin_vel.y == 0.0f32 && a_now.lin_vel.z == 0.0f32
-        assert a_now.sleeping
+        let sp0 = v3_len(w.bodies[0].lin_vel)
+        if sp0 > max_speed0 { max_speed0 = sp0 }
+        let sp1 = v3_len(w.bodies[1].lin_vel)
+        if sp1 > max_speed1 { max_speed1 = sp1 }
         r = r + 1u64
     }
-    // Constraint contained against the frozen anchor (the awake partner
-    // absorbs the full correction share).
+    // Body 0 woke via joint tension (MEASURED tick 1) and was dragged along.
+    assert wake_tick > 0u64
+    assert wake_tick <= 3u64
+    let drag = w.bodies[0].pos.x - a_before.pos.x
+    assert drag > 0.01f32
+    // Constraint contained against the now-awake pair (no explosion).
     assert max_err < 0.05f32
-    // The woken partner stayed contained (no explosion from the anchor fight).
-    assert max_speed < 5.0f32
+    // Both bodies' speeds stayed bounded (friction-limited drag, no anchor fight).
+    assert max_speed0 < 5.0f32
+    assert max_speed1 < 5.0f32
+    // The dragged sleeper re-settled to sleep within the window.
+    assert w.bodies[0].sleeping
 }
 
 test "rigid: joint determinism - double-run bit-identical every step and snapshot replay" {
@@ -4061,12 +4076,19 @@ test "rigid: removal determinism - same sequence same state, snapshot replay acr
     assert rigid_states_equal(wr, wa)
 }
 
-test "rigid: sleep semantics on removal - sticky sleep, no wake propagation" {
-    // PINNED DECISION (B9): removal wakes NOTHING. A settled stack's bottom
-    // box is removed; the top box was asleep against it and STAYS asleep -
-    // the documented floating-sleeper consequence (island-aware wake is the
-    // follow-up that closes this class). MEASURED: dy = 0 exactly over 60
-    // further ticks (bit-frozen).
+test "rigid: island-aware removal wake - floater wakes and falls (sticky-sleep CLOSED)" {
+    // B12 SUPERSEDES the B9 sticky-sleep pin (the R125 arc itself named
+    // island-aware wake as the closing follow-up). Removal now wakes the
+    // removed body's former ISLAND - the support loss propagates. MEASURED
+    // before/after: PRE-B12 the top box stayed BIT-FROZEN forever (dy = 0
+    // exactly over 60 further ticks - the documented floating-sleeper
+    // consequence); POST-B12 it wakes the INSTANT the support is removed
+    // (pre-step), falls to the ground, and re-settles. Numbers: the stack
+    // settles at tick 9 (y_top = 1.4782); removal wakes the top box
+    // immediately; it falls to y = 0.4898 (ground rest, slop penetration) and
+    // re-sleeps at tick 26 - settle-contained, no explosion, zero velocity at
+    // rest. The old pin's `top.pos.y == y_before` (bit-frozen) is REPLACED by
+    // the fall-and-resettle contract below.
     let w = rigid_world_new()
     rigid_set_ground(mut w, 0.0f32)
     w.static_restitution = 0.0f32
@@ -4087,14 +4109,27 @@ test "rigid: sleep semantics on removal - sticky sleep, no wake propagation" {
     assert rigid_remove_body(mut w, 0u64)
     // The survivor shifted to index 0 (compaction) and keeps its id.
     assert rigid_index_of(w, 1u64) is .Some(0u64)
+    // B12: the floater wakes the INSTANT its support is removed (island-aware
+    // removal wake). PRE-B12 this was the sticky-sleep point (it stayed
+    // asleep here forever); the wake is now immediate and pre-step.
+    assert !w.bodies[0].sleeping
+    let resleep_tick = 0u64
     let t2 = 0u64
-    while t2 < 60u64 {
+    while t2 < 200u64 {
         rigid_step(mut w, dt, g)
+        if resleep_tick == 0u64 && w.bodies[0].sleeping { resleep_tick = t2 + 1u64 }
         t2 = t2 + 1u64
     }
     let top = w.bodies[0]
+    // It fell to the ground (MEASURED y = 0.4898; PRE-B12 it was bit-frozen at
+    // 1.4782) and re-settled (MEASURED tick 26) - settle-contained.
+    assert top.pos.y < 0.6f32
+    assert top.pos.y > 0.4f32
+    // It fell WELL below its pre-removal rest height (the support is gone).
+    assert top.pos.y < y_before - 0.5f32
+    assert resleep_tick > 0u64
+    assert resleep_tick < 60u64
     assert top.sleeping
-    assert top.pos.y == y_before
     assert top.lin_vel.y == 0.0f32
 }
 
@@ -5170,6 +5205,127 @@ test "rigid: feature ids pin the clip pipeline's provenance with deterministic t
         }
         ci = ci + 1u64
     }
+}
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B12 WITNESSES: ISLAND SLEEP / ISLAND-AWARE WAKE.
+//
+// The island machinery (runtime/physics_rigid.blood's B12 stage block) is
+// pinned here at the behavior level:
+//   1. island_wake      - a struck stack's WHOLE island wakes in ONE step (the
+//                         gradual one-hop-per-step wake is closed);
+//   2. kinematic_island - riders sleep around a PARKED platform (kinematic
+//                         members excluded from the sleep criterion; the
+//                         kinematic body itself never sleeps) and the island
+//                         wakes when the platform moves;
+//   3. island_construction - unit witness for rb_build_islands: contacts AND
+//                         joints are union edges, statics/ground are not, and
+//                         the island id is the component's minimum member index
+//                         (the deterministic iteration order).
+// The sticky-sleep closure (removal wake) and joint-drag witnesses live as the
+// UPDATED B9/B7 pins above (island-aware removal wake; jointed sleeper wakes via
+// joint tension) - each carries its before/after measured evidence inline.
+// ============================================================================
+
+test "rigid: island wake - a struck stack's whole island wakes in ONE step (gradual wake CLOSED)" {
+    // B12 closes the gradual stack wake (one real-motion hop per step). A
+    // settled N-box stack is ONE island; an impulse on the TOP box makes it an
+    // active wake source, and rb_island_wake rouses the ENTIRE island in the
+    // very next step - the bottom box no longer waits N-1 hops. MEASURED: the
+    // 4-box stack settles asleep; after the impulse + ONE step all four are
+    // awake. PRE-B12 per-body wake baseline (reproduced by the teeth mutation):
+    // the bottom box woke 3 steps later, one contact hop per step.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < 4u64 {
+        assert rigid_add_box(mut w, i, v3(0.0f32, 0.5f32 + i.to_f32(), 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    // Non-vacuity: the whole stack fell asleep as one island.
+    assert w.bodies[0].sleeping && w.bodies[1].sleeping && w.bodies[2].sleeping && w.bodies[3].sleeping
+    // Impulse the TOP box (id 3): it wakes immediately and becomes the source.
+    assert rigid_apply_impulse(mut w, 3u64, v3(3.0f32, 0.0f32, 0.0f32))
+    // ONE step: the island wake rouses the ENTIRE stack (bottom included) -
+    // the pre-B12 gradual wake left the bottom asleep for 3 more hops.
+    rigid_step(mut w, dt, g)
+    assert !w.bodies[0].sleeping
+    assert !w.bodies[1].sleeping
+    assert !w.bodies[2].sleeping
+    assert !w.bodies[3].sleeping
+}
+
+test "rigid: kinematic island rule - riders sleep around a parked platform, wake when it moves" {
+    // B12 island-level pin extending the B10/R126 per-body semantics. A
+    // kinematic body NEVER sleeps (its drive lane stays live), but its island's
+    // DYNAMIC members DO sleep around it: kinematic members are EXCLUDED from
+    // the sleep criterion. The rejected alternative - forbidding island sleep
+    // entirely whenever a kinematic member is present - would break the pinned
+    // rider-settles-on-parked-platform behavior for no benefit (the mover's
+    // integration is independent of sleep state). Any kinematic motion above
+    // the wake threshold wakes the island (R126 kick-skip fix, now
+    // island-granular). MEASURED: the rider sleeps on the parked platform
+    // within the settle window; the platform is never asleep; a 0.32 drive
+    // wakes the rider in ONE step.
+    let w = rbk_carry_world(0.0f32, v3(2.0f32, 0.25f32, 2.0f32))
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Parked platform: the rider settles and sleeps; the platform NEVER sleeps.
+    let t = 0u64
+    let rider_slept_at = 0u64
+    let plat_never_slept = true
+    while t < 200u64 {
+        rigid_step(mut w, dt, g)
+        if w.bodies[0].sleeping { plat_never_slept = false }
+        if rider_slept_at == 0u64 && w.bodies[1].sleeping { rider_slept_at = t + 1u64 }
+        t = t + 1u64
+    }
+    assert plat_never_slept
+    assert rider_slept_at > 0u64
+    // Drive the platform at 0.32 (above RIGID_WAKE_LIN): the island (rider)
+    // wakes in ONE step (the kinematic partner's stored lin_vel IS its
+    // persistent speed - the R126 direct-read).
+    assert rigid_set_kinematic_linear_velocity(mut w, 1u64, v3(0.32f32, 0.0f32, 0.0f32))
+    rigid_step(mut w, dt, g)
+    assert !w.bodies[1].sleeping
+}
+
+test "rigid: island construction unions contacts and joints, deterministic min-index roots" {
+    // B12 unit witness for rb_build_islands: dynamic-dynamic contacts AND
+    // body-body joints are union edges; statics/ground are NOT bodies (two
+    // boxes side by side on the ground stay separate islands - each is
+    // independently supported). The island id is the component's MINIMUM member
+    // index (union-by-smallest-index), which is the deterministic iteration
+    // order. PINNED: the overlapping pair shares root 0, the jointed-but-
+    // separated pair shares root 2, and the two islands are distinct.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    assert rigid_add_box(mut w, 0u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 1.4f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 2u64, v3(5.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_box(mut w, 3u64, v3(7.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 2u64, 3u64, 2.0f32)
+    let contacts = Vec.new<RbContact>()
+    rb_build_contacts(mut w, mut contacts)
+    let roots = rb_build_islands(w, contacts)
+    // Contact island: boxes 0+1 overlap -> shared root = min index 0.
+    assert roots[0] == roots[1]
+    assert roots[0] == 0u64
+    // Joint island: boxes 2+3 separated (no contact between them) but jointed
+    // -> shared root = min index 2.
+    assert roots[2] == roots[3]
+    assert roots[2] == 2u64
+    // The two islands are distinct (the ground does NOT merge them).
+    assert roots[0] != roots[2]
 }
 
 test "rigid: feature-matched seeding delivers carries by feature, not slot index" {

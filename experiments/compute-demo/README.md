@@ -17,6 +17,20 @@ witnesses the compute output byte-for-byte with NO tolerance (the probe proved
 the UNORM round-trip exact). N bridge calls per frame = N dispatches (the later
 call wins via queue ordering — gap item 1 at entry level).
 
+The PARTICLE section (Arc C deepening part 3 — the compute arc's gap-list item
+1, the P2 stretch) lands the FLAGSHIP consumer: a STATEFUL GPU-computed particle
+system. Position/velocity state PERSISTS in module-owned planar storage buffers
+across dispatches (semi-implicit Euler — v += a*dt then p += v*dt — with a
+reflect-at-bounds guard); ONE step call = ONE dispatch = ONE frame advanced;
+the positions are bridged into the SHARED R127 modulation texture and consumed
+by a dedicated particle-view pipeline that draws box-test distance-field dots
+(per-particle f32-bit reconstruction from the texture bytes — truncation-safe
+`u32(c*255+0.5)` + bitcast — so the pixel oracle is EXACT with no sqrt/FMA
+exposure). The P0 probe verified the RMW feedback validates cleanly, consecutive
+dispatches across submits see prior writes, the planar layout fits 32768
+particles at the cap, and the over-capacity dispatch class is SILENT GPU-side
+(the C-side count guard is load-bearing).
+
 Run the check: `sh scripts/compute-demo-check.sh` (mac/linux GPU legs; other
 OSes skip with exit 0 — standing gaps).
 
@@ -44,6 +58,25 @@ OSes skip with exit 0 — standing gaps).
 | `interop multi-dispatch changed=4096` + `interop multi-dispatch oracle mismatches=0` | TWO bridge calls in ONE frame (in2 then in), ONE view render — the LATER dispatch wins via queue ordering (gap item 1 at entry level) |
 | `interop partial changed=65` + `interop partial unchanged=4031` + `interop partial oracle mismatches=0` | partial-update containment (the copy-geometry teeth): n=1540 = rows_full 6 + rem 4 — the TWO-BOX copy path with a PIXEL-VISIBLE remainder (probed ti=1538 at (0,1)); texels ≥ n keep their prior content |
 | `interop invalid input refused` | empty input / oversized input (> HD_COMPUTE_MAX_ELEMS) / clear_first outside {0,1} refuse closed at the local gates |
+
+## Particle witnesses (Arc C part 3 — all element-wise EXACT; no tolerance needed)
+
+Schedule: 8 particles, dyadic-exact (x_i = (6i+3.5)/64, y = 8.5/64, vy = 0.25,
+gy = 0.25, bounds = 1.0, dt = 0.5) — every product exactly representable, so
+the CPU closed-form mirror is EXACT (zero FMA exposure). Trajectory: y =
+8.5/64 → 20.5/64 → 36.5/64 → 56.5/64 → BOUNCE@1.0 (vy flips) → … → 8/64 at
+frame 8 (the guard fires at frame 4 — witnessed).
+
+| witness | claim |
+|---------|-------|
+| `particles pre-lane refused` | the step BEFORE any seed + the view BEFORE any bridge refuse closed (U2 forms — they never integrate/sample undefined state) |
+| `particles seeded n=8` | the lazy gated creation happened at the seed call |
+| `particles frame0 oracle mismatches=0` + `particles probe cp-3-8/cp-3-20 ... ok=true` | FULL-FRAME box-test EXACT pixel oracle: lit (255,255,255,255) iff some particle has \|(bx+0.5)/64−x\| < 0.02 AND \|(by+0.5)/64−y\| < 0.02; else (0,0,0,255); probes: particle 0's 3×3 block center lit, far pixel dark |
+| `particles multi-frame oracle mismatches=0` + `particles multi-frame motion=48` | the CPU mirror matches EXACTLY at frames 1–3 (stateful feedback across submits) AND the y+vy lanes differ from frame-0 (16 samples/frame × 3 = 48 — the state persists and advances) |
+| `particles pixel motion changed=432` + `particles frame3 oracle mismatches=0` | the dots MOVED across frames: 144 pixels × 3 RGB bytes differ between frame-0 and frame-3 (disjoint 3×3 blocks) AND frame-3 matches its own oracle (the frame-3 positions) |
+| `particles containment violations=0 bounce-mirror mismatches=0` + `particles bounce witnessed (final y=0.125)` | every position stays within [0,bounds] at every frame (frames 4–8); the bounce branch (clamp + velocity flip) mirrored exactly; non-vacuous final y |
+| `particles determinism diff=0` + particle-artifact byte-identity | re-seed + re-run the full schedule → readback diff=0; `/tmp/compute-demo-particles.bin` (128 bytes LE f32) + `/tmp/compute-demo-pview.bin` (16384 BGRA bytes) identical across two independent process runs |
+| `particles invalid input refused` | empty/odd/mismatched/oversized seeds, dt=0 / NaN dt / negative bounds steps, view n=0 / n>count / bad clear_first, bridge n>count refuse closed |
 
 ## Conventions exercised
 
@@ -116,5 +149,52 @@ Phase-0 probe verdicts + conventions table + failure contract). Summary:
   is UNTOUCHED). Consumers that never call them are byte-identical by
   construction.
 
+## Particle conventions (deepening part 3)
+
+Full record in `packages/niubee.host/render3d_common.h`, particle section (the
+Phase-0 probe findings + conventions table + failure contract). Summary:
+
+- **Kernel**: the module owns ONE fixed-convention particle-integrator WGSL
+  source — semi-implicit Euler (house convention: velocity FIRST) over planar
+  [x,y] positions/velocities with a reflect-at-bounds guard. Binding table
+  (group 0): `0: var<storage, read_write> pos`, `1: var<storage, read_write>
+  vel` (BOTH genuinely read-modify-written — the stateful part), `2:
+  var<uniform> params: PParams` where `PParams = {dt, gx, gy, bounds, count}`
+  (a 32-byte buffer). Entry point `cs_main`; workgroup 64; the kernel guards
+  `gid.x >= params.count`.
+- **State lifecycle**: pos/vel buffers created LAZILY at the cap size on the
+  first seed (counter-gated + latched); the state PERSISTS across calls (seed
+  writes once, every step integrates in place, readback/bridge copy out); NO
+  reset path (create-once-use-many — a re-seed overwrites in place). Capacity:
+  NH3D_PARTICLE_MAX = 32768 (65536 f32 / 2 per particle — probe-verified at
+  the full cap).
+- **Dispatch**: one step call = ONE dispatch = ONE frame (N calls/frame = N
+  dispatches — the R127 entry-level convention). The over-capacity dispatch
+  class is SILENT GPU-side (probe matrix) → the C-side count guard is
+  load-bearing; non-finite/non-positive dt/bounds refuse closed before any
+  GPU work.
+- **Bridge**: `nh3d_compute_particles_to_texture` copies the pos buffer's
+  first 2n f32 (positions ONLY — vel never bridges) into the SHARED R127
+  modulation texture via the same two-box geometry (K = 2n samples); ONE submit
+  (fire-and-forget). The transform bridge clears the particle-view live flag
+  (that bridge overwrites the texture with non-particle content).
+- **Particle view**: `nh3d_compute_particles_view_render` draws n dots through
+  a dedicated pipeline (vs_pview full-screen triangle + fs_pview: per-particle
+  f32-bit reconstruction + BOX dot test + dynamic uniform-count loop). Pixel
+  oracle EXACT (white/black, no tolerance). Cost caveat: the loop is O(count)
+  texture loads per fragment — witness-scale counts only (large populations
+  want a tiled/instanced renderer — gap-list item).
+- **Failure contract**: the compute-lane + view-lane creation windows are
+  counter-gated (the R117 contract) with DISJOINT latches (g_3d_part_failed /
+  g_3d_pv_failed; the shared texture keeps the R127 latch); the encode+finish
+  windows are checked too (the R127 discipline — a dirty Finish releases the
+  handle and NEVER submits it). The teeth prove BOTH gate layers load-bearing
+  (bad entry + dropped creation gate → graceful via the finish gate; bad entry
+  + BOTH gates dropped → SIGABRT at submit).
+- **Neutrality**: NO particle entry creates anything unless first called;
+  consumers that never call them are byte-identical by construction (the
+  shared modulation texture is itself lazy).
+
 The authoritative numeric validation lives in `scripts/host-depth-check.sh`
-sections W (compute) + X (interop); this demo carries the consumer-facing chain.
+sections W (compute) + X (interop) + Y (particles); this demo carries the
+consumer-facing chain.

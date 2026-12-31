@@ -125,6 +125,12 @@ pub const SE_OP_EDIT_OPEN_NUM: u64 = 28u64
 //             (linear/step/easein/easeout/easeinout), shapes the segment
 //             STARTING at this key; absent = linear (the declared default).
 //   animclear <node> <clip>
+//   animblend <node> <clipA> <clipB> <start> <duration> [ease]
+//             (Arc D deepening part 8: the crossfade descriptor composing two
+//             clips on one node over an absolute-time window - see the
+//             SE_OP_ANIM_BLEND constant for the full contract)
+//   animblendclear <node> <clipA> <clipB>
+//             (Arc D deepening part 8: remove the exact blend triple)
 // Numeric tokens go through the STRICT se_parse_num gate at PARSE time (the
 // editnum field-word precedent pushed further: exponent forms, "nan"/"inf"
 // and leading "+" all fail closed as badline), and the animkey channel word
@@ -159,6 +165,29 @@ pub const SE_OP_ANIM_CLEAR: u64 = 31u64
 pub const SE_OP_ANIM_SEEK: u64 = 32u64
 pub const SE_OP_ANIM_KEYAT: u64 = 33u64
 pub const SE_OP_ANIM_CLIPSEL: u64 = 34u64
+// Animation-BLEND opcodes (Arc D deepening part 8): the clip crossfade
+// family. Like the authoring ops above these are PURE document ops - they
+// dispatch through se_apply like animadd/animkey (no filesystem or window
+// needed) - and they join the play-mode edit lock (authoring during play
+// refuses fail-closed, reason=playing; the uniformity precedent R125/R127).
+// Grammar:
+//   animblend       <node> <clipA> <clipB> <start> <duration> [ease]
+//                   Compose two clips on ONE node into a crossfading source
+//                   over the absolute-time window [start, start+duration]:
+//                   before it clip A plays pure, inside it the shared
+//                   channels blend A -> B as the weight ramps 0 -> 1, at/
+//                   after it clip B plays pure. The optional trailing ease
+//                   word (the R127 whitelist) shapes the WEIGHT ramp through
+//                   the same se_ease_f kernels; absent = linear (the declared
+//                   default, stored .None - byte-neutral authoring). Numeric
+//                   tokens take the STRICT se_parse_num gate at parse time.
+//                   Channel-agnostic by design: blending applies to every
+//                   channel SHARED by both clips; single-clip channels pass
+//                   through unblended (documented policy, oracle-pinned).
+//   animblendclear  <node> <clipA> <clipB>
+//                   Remove the exact blend triple (refused when absent).
+pub const SE_OP_ANIM_BLEND: u64 = 35u64
+pub const SE_OP_ANIM_BLEND_CLEAR: u64 = 36u64
 /// Scrub-cursor step (seconds): dyadic-exact (0.25), so repeated stepping from
 /// any dyadic start accumulates without rounding drift (the hand-computed
 /// witness contract; TICK_DT's non-dyadic 1/60 would not guarantee it).
@@ -168,6 +197,9 @@ pub const SE_ANIM_SEEK_STEP: f32 = 0.25f32
 pub const SE_ANIM_MAX_CLIPS: u64 = 64u64
 pub const SE_ANIM_MAX_TRACKS: u64 = 16u64
 pub const SE_ANIM_MAX_KEYS: u64 = 64u64
+/// Blend-descriptor capacity (Arc D deepening part 8): same order as the clip
+/// cap (scenarios author a handful; the guard bounds pathological docs).
+pub const SE_BLEND_MAX: u64 = 64u64
 
 // se_apply result codes.
 pub const SE_OK: u64 = 0u64
@@ -465,6 +497,44 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
         c.op = SE_OP_ANIM_CLIPSEL
         c.a = toks[1].clone()
         c.b = toks[2].clone()
+        return .Some(c)
+    }
+    // Animation-blend grammar (Arc D deepening part 8): animblend takes the
+    // node + two clip names plus the window shape, with the OPTIONAL trailing
+    // ease word riding the R127 whitelist (the animkey arity-branch precedent:
+    // one command, optional token, no new opcode family split). Both numeric
+    // tokens take the STRICT se_parse_num gate (exponent forms, garbage and
+    // non-finite results are badline at PARSE; negative start parses as legal
+    // SHAPE but the OP refuses it - the animseek responsibility split: parse
+    // fail-closed on shape, ops fail-closed on semantics). Arity exact like
+    // every other opcode. animblendclear carries the exact triple to remove.
+    if op == "animblend" {
+        if toks.len() != 6u64 && toks.len() != 7u64 { return .None }
+        let st_opt = se_parse_num(toks[4])
+        if st_opt.is_none() { return .None }
+        let du_opt = se_parse_num(toks[5])
+        if du_opt.is_none() { return .None }
+        let ease = 0u64
+        if toks.len() == 7u64 {
+            let e_opt = se_ease_word(toks[6])
+            if e_opt.is_none() { return .None }
+            ease = e_opt ?? 0u64
+        }
+        c.op = SE_OP_ANIM_BLEND
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.c = toks[3].clone()
+        c.num = st_opt ?? 0.0f32
+        c.py = du_opt ?? 0.0f32
+        c.ease = ease
+        return .Some(c)
+    }
+    if op == "animblendclear" {
+        if toks.len() != 4u64 { return .None }
+        c.op = SE_OP_ANIM_BLEND_CLEAR
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.c = toks[3].clone()
         return .Some(c)
     }
     if op == "rename" {
@@ -1140,6 +1210,17 @@ fn se_drop_node_at(mut d: SceneDoc, idx: u64) {
         ai = ai + 1u64
     }
     d.anims = kept_anims
+    // Blend-descriptor repair (Arc D deepening part 8): blends owned by the
+    // removed node drop with it (same name-keyed rule as clips).
+    let kept_bl = Vec.new<SiBlend>()
+    let bi = 0u64
+    while bi < d.blends.len() {
+        if d.blends[bi].node != gone_name {
+            kept_bl.push(d.blends[bi].clone())
+        }
+        bi = bi + 1u64
+    }
+    d.blends = kept_bl
 }
 
 /// Remove a LEAF node (refused while it still has children - the explicit
@@ -1285,6 +1366,25 @@ pub fn se_remove_subtree(mut s: EditorSession, idx: u64) -> bool {
         ai = ai + 1u64
     }
     s.doc.anims = kept_anims
+    // Blend-descriptor repair (Arc D deepening part 8): every blend owned by
+    // a removed node drops with the subtree (same name-keyed rule as clips;
+    // the gone_names list was collected from the PRE document above).
+    let kept_bl = Vec.new<SiBlend>()
+    let bi = 0u64
+    while bi < s.doc.blends.len() {
+        let bname = s.doc.blends[bi].node.clone()
+        let owned = false
+        let gi = 0u64
+        while gi < gone_names.len() {
+            if gone_names[gi] == bname { owned = true }
+            gi = gi + 1u64
+        }
+        if !owned {
+            kept_bl.push(s.doc.blends[bi].clone())
+        }
+        bi = bi + 1u64
+    }
+    s.doc.blends = kept_bl
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
         return false
@@ -1331,6 +1431,15 @@ pub fn se_rename(mut s: EditorSession, idx: u64, move new_name: str) -> bool {
             s.doc.anims[ai].node = new_name.clone()
         }
         ai = ai + 1u64
+    }
+    // Blend-descriptor cascade (Arc D deepening part 8): SAME name-keyed
+    // rule - a blend whose target was renamed keeps composing its clips.
+    let bi = 0u64
+    while bi < s.doc.blends.len() {
+        if s.doc.blends[bi].node == old_name {
+            s.doc.blends[bi].node = new_name.clone()
+        }
+        bi = bi + 1u64
     }
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
@@ -1563,14 +1672,39 @@ pub fn se_ease_f(mode: u64, f: f32) -> f32 {
     return f
 }
 
-/// Clip lookup by (node name, clip name); None when absent.
-fn se_anim_find(d: SceneDoc, node: str, clip: str) -> Option<u64> {
+/// Clip lookup by (node name, clip name); None when absent. PUBLIC since Arc
+/// D deepening part 8: si_validate's code-5 blend gate resolves clip
+/// references through it (the same-namespace cross-file reference pattern
+/// se_find already establishes - scene_instantiate calls into this module).
+pub fn se_anim_find(d: SceneDoc, node: str, clip: str) -> Option<u64> {
     let i = 0u64
     while i < d.anims.len() {
         if d.anims[i].node == node && d.anims[i].name == clip { return .Some(i) }
         i = i + 1u64
     }
     return .None
+}
+
+/// Track lookup within one clip by channel word; None when absent. Shared
+/// shape with the inline walks in the sampling chain (found_ti capture
+/// convention folded into an Option return - the walk ends AT the match).
+fn se_anim_track_find(a: SiAnim, channel: str) -> Option<u64> {
+    let i = 0u64
+    while i < a.tracks.len() {
+        if a.tracks[i].channel == channel { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// True when a track carries USABLE keys for its lane (scalar lane: non-empty
+/// keys; rotation lane: non-empty qkeys). Validation refuses empty tracks
+/// before play starts, so this guard is the defensive form for direct callers
+/// and hand-edited documents (an empty-keys track never blends or passes
+/// through - it reads as absent).
+fn se_anim_track_usable(tr: SiAnimTrack) -> bool {
+    if tr.channel == "rot" { return tr.qkeys.len() > 0u64 }
+    return tr.keys.len() > 0u64
 }
 
 /// Finiteness gate ((v-v)==0 holds for finite values only - the se_parse_num
@@ -1758,6 +1892,11 @@ pub fn se_anim_qkey_e(mut s: EditorSession, move node: str, move clip: str, t: f
 
 /// Remove a clip (and its tracks) from the document. Refused on unknown
 /// (node, clip). Records a snapshot entry (undo restores the clip exactly).
+/// BLEND CASCADE (Arc D deepening part 8): every blend descriptor referencing
+/// the cleared clip as EITHER side drops with it in the SAME undoable step -
+/// otherwise the document would carry a dangling blend that si_validate's
+/// code-5 gate would then refuse at play time (fail-closed, but a needless
+/// user trap; the rename cascade is the established hygiene precedent).
 pub fn se_anim_clear(mut s: EditorSession, move node: str, move clip: str) -> bool {
     let hit = se_anim_find(s.doc, node.clone(), clip.clone())
     let have_hit = false
@@ -1775,11 +1914,131 @@ pub fn se_anim_clear(mut s: EditorSession, move node: str, move clip: str) -> bo
         i = i + 1u64
     }
     s.doc.anims = kept
+    // Blend cascade: drop descriptors owned by this node that reference the
+    // cleared clip on either side (name-keyed; no index remap needed).
+    let kept_bl = Vec.new<SiBlend>()
+    let bi = 0u64
+    while bi < s.doc.blends.len() {
+        let bl = s.doc.blends[bi]
+        let owned = bl.node == node && (bl.clip_a == clip || bl.clip_b == clip)
+        if !owned {
+            kept_bl.push(bl.clone())
+        }
+        bi = bi + 1u64
+    }
+    s.doc.blends = kept_bl
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
         return false
     }
     s.dirty = true
+    return true
+}
+
+/// Create a clip BLEND descriptor (Arc D deepening part 8): compose two named
+/// clips on one node into a crossfading source over [start, start + duration].
+/// Refused on: empty names, unknown node, either clip not owned by the node,
+/// self-pair (clip_a == clip_b), negative or non-finite start, non-positive
+/// or non-finite duration, ease above SE_EASE_MAX (the R127 op-level gate),
+/// duplicate (node, clip_a, clip_b) triple, blend capacity, history capacity.
+/// Records a SNAPSHOT history entry (exact undo, the se_anim_add precedent);
+/// capacity checks run BEFORE any mutation (no rollback path needed). LINEAR
+/// stores .None (byte-neutral authoring, the R127 key-ease convention).
+pub fn se_anim_blend(mut s: EditorSession, move node: str, move clip_a: str, move clip_b: str, start: f32, duration: f32, ease: u64) -> bool {
+    if node.len() == 0u64 || clip_a.len() == 0u64 || clip_b.len() == 0u64 { return false }
+    if se_find(s.doc, node.clone()).is_none() { return false }
+    if se_anim_find(s.doc, node.clone(), clip_a.clone()).is_none() { return false }
+    if se_anim_find(s.doc, node.clone(), clip_b.clone()).is_none() { return false }
+    if clip_a == clip_b { return false }
+    if start < 0.0f32 || !se_anim_finite(start) { return false }
+    if !(duration > 0.0f32) || !se_anim_finite(duration) { return false }
+    if ease > SE_EASE_MAX { return false }
+    // Duplicate-triple refusal against EARLIER blends (the duplicate-clip
+    // precedent; hand-edited duplicates are the validation gate's problem).
+    let dj = 0u64
+    while dj < s.doc.blends.len() {
+        let ob = s.doc.blends[dj]
+        if ob.node == node && ob.clip_a == clip_a && ob.clip_b == clip_b { return false }
+        dj = dj + 1u64
+    }
+    if s.doc.blends.len() >= SE_BLEND_MAX { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    let e_opt: Option<u64> = if ease == SE_EASE_LINEAR { .None } else { .Some(ease) }
+    s.doc.blends.push(SiBlend { node: node, clip_a: clip_a, clip_b: clip_b, start: start, duration: duration, ease: e_opt })
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Remove the exact blend triple (node, clip_a, clip_b) from the document.
+/// Refused on unknown triple (fail-closed; the animclear precedent). Records
+/// a SNAPSHOT history entry. Authoring refuses duplicate triples, so at most
+/// ONE match exists through the grammar; a hand-edited duplicate list loses
+/// ALL matching entries in one step (cleaner than first-match-only).
+pub fn se_anim_blend_clear(mut s: EditorSession, move node: str, move clip_a: str, move clip_b: str) -> bool {
+    let found_any = false
+    let bi = 0u64
+    while bi < s.doc.blends.len() {
+        let bl = s.doc.blends[bi]
+        if bl.node == node && bl.clip_a == clip_a && bl.clip_b == clip_b { found_any = true }
+        bi = bi + 1u64
+    }
+    if !found_any { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    let kept = Vec.new<SiBlend>()
+    let ki = 0u64
+    while ki < s.doc.blends.len() {
+        let bl = s.doc.blends[ki]
+        let same = bl.node == node && bl.clip_a == clip_a && bl.clip_b == clip_b
+        if !same {
+            kept.push(bl.clone())
+        }
+        ki = ki + 1u64
+    }
+    s.doc.blends = kept
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Indices of the blend descriptors owned by node NAME (insertion order);
+/// empty when the node owns none or does not exist. The timeline panel's
+/// blend-window shading source and the readout override's candidate list
+/// (the se_anim_clips_of shape, extended to the blend list).
+pub fn se_blends_of(d: SceneDoc, node: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < d.blends.len() {
+        if d.blends[i].node == node { out.push(i) }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// True when the blend's two clips BOTH carry a usable track for `channel`
+/// (the SHARED-channel predicate): only those channels blend; single-clip
+/// channels pass through unblended (the documented mismatch policy). The
+/// timeline readout override gates on it; the play-side blend pass uses the
+/// same membership inline.
+pub fn se_blend_covers_chan(d: SceneDoc, bl: SiBlend, channel: str) -> bool {
+    let ia = se_anim_find(d, bl.node.clone(), bl.clip_a.clone())
+    if ia.is_none() { return false }
+    let ib = se_anim_find(d, bl.node.clone(), bl.clip_b.clone())
+    if ib.is_none() { return false }
+    let ta = se_anim_track_find(d.anims[ia ?? 0u64], channel.clone())
+    if ta.is_none() { return false }
+    let tb = se_anim_track_find(d.anims[ib ?? 0u64], channel.clone())
+    if tb.is_none() { return false }
+    if !se_anim_track_usable(d.anims[ia ?? 0u64].tracks[ta ?? 0u64]) { return false }
+    if !se_anim_track_usable(d.anims[ib ?? 0u64].tracks[tb ?? 0u64]) { return false }
     return true
 }
 
@@ -2063,7 +2322,9 @@ pub fn se_redo(mut s: EditorSession) -> bool {
 
 /// Human-readable diagnostic lines (one per diagnostic; "clean" when the
 /// document is instantiable). Mirrors the scene-tool report mapping:
-/// 0 dangling parent, 1 duplicate name, 2 bad mesh, 3 bad prop ref.
+/// 0 dangling parent, 1 duplicate name, 2 bad mesh, 3 bad prop ref,
+/// 4 bad anim (clip index), 5 bad blend (Arc D deepening part 8; blend
+/// index - the code-4 convention extended, never mixed).
 pub fn se_diag_text(d: SceneDoc) -> str {
     let diags = si_validate(d)
     if diags.len() == 0u64 {
@@ -2075,7 +2336,10 @@ pub fn se_diag_text(d: SceneDoc) -> str {
         // Code 4 (bad-anim, Arc D deepening part 4) joins the mapping; the
         // SiDiag.node slot carries the CLIP index for that code (documented
         // on si_validate). Existing codes 0-3 keep their exact text.
-        let code = if diags[i].code == 0u64 { "dangling-parent" } else { if diags[i].code == 1u64 { "duplicate-name" } else { if diags[i].code == 2u64 { "bad-mesh" } else { if diags[i].code == 3u64 { "bad-prop-ref" } else { if diags[i].code == 4u64 { "bad-anim" } else { "bad-prop-ref" } } } } }
+        // Code 5 (bad-blend, Arc D deepening part 8) joins the mapping; the
+        // SiDiag.node slot carries the BLEND index for that code. Existing
+        // codes 0-4 keep their exact text.
+        let code = if diags[i].code == 0u64 { "dangling-parent" } else { if diags[i].code == 1u64 { "duplicate-name" } else { if diags[i].code == 2u64 { "bad-mesh" } else { if diags[i].code == 3u64 { "bad-prop-ref" } else { if diags[i].code == 4u64 { "bad-anim" } else { if diags[i].code == 5u64 { "bad-blend" } else { "bad-prop-ref" } } } } } }
         out.push(code)
         out.push(" node=")
         std.text.push_u64(mut out, diags[i].node)
@@ -2161,6 +2425,18 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
         let ok = se_anim_clear(mut s, cmd.a.clone(), cmd.b.clone())
         return if ok { SE_OK } else { SE_REFUSED }
     }
+    // Animation-blend ops (Arc D deepening part 8): pure document ops like
+    // the authoring family above - dispatched here, generic rc=1 refusal
+    // forms (the oracle suite pins the exact bool semantics; the app's play
+    // lock adds the reason=playing form on top during play).
+    if cmd.op == SE_OP_ANIM_BLEND {
+        let ok = se_anim_blend(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone(), cmd.num, cmd.py, cmd.ease)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_ANIM_BLEND_CLEAR {
+        let ok = se_anim_blend_clear(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
     // The animation-timeline family (SE_OP_ANIM_SEEK / ANIM_KEYAT / CLIPSEL,
     // Arc D deepening part 5) has NO branch here on purpose: they are UI ops
     // (the cursor and the active clip/channel live app-side), so they fall
@@ -2208,10 +2484,15 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
 /// taken at begin from the session document, so sampling never reaches back
 /// into the session (neutrality stays structural). Declared default keeps
 /// every existing SePlay literal compiling unchanged.
+/// The blend list (Arc D deepening part 8) joins the same way: copied by
+/// value at begin, consumed by the blend pass in se_anim_apply_play; declared
+/// default keeps every pre-blend SePlay literal (including the app's idle
+/// placeholder) compiling unchanged.
 pub struct SePlay {
     pub eng: MiniEngine
     pub ticks: u64
     pub anims: Vec<SiAnim> = Vec.new<SiAnim>()
+    pub blends: Vec<SiBlend> = Vec.new<SiBlend>()
 }
 
 /// Begin a play run: validate the document, then instantiate it into a
@@ -2231,7 +2512,7 @@ pub fn se_play_begin(d: SceneDoc, meshes: Vec<Mesh>) -> Option<SePlay> {
     if e_opt is .None { return .None }
     let eng = me_new(TICK_DT)
     if e_opt is .Some(v) { eng = v }
-    return .Some(SePlay { eng: eng, ticks: 0u64, anims: d.anims.clone() })
+    return .Some(SePlay { eng: eng, ticks: 0u64, anims: d.anims.clone(), blends: d.blends.clone() })
 }
 
 /// Step the live instance one simulation frame: the fixed-step accumulator,
@@ -2401,6 +2682,150 @@ pub fn se_anim_qsample_at(d: SceneDoc, node: str, clip: str, t: f32) -> Option<Q
     return .Some(se_anim_qvalue_at(tr, lt))
 }
 
+// ------------------------------------------------- Clip blending ---
+
+// Arc D deepening part 8: the CROSSFADE composition layer. A blend descriptor
+// (SiBlend) turns its (node, clipA, clipB) pair into ONE logical source:
+//   - t <= start            -> pure A (weight 0, bit-exact fast path);
+//   - start < t < start+dur -> lerp/slerp from A toward B with the weight
+//     ramping 0 -> 1 across the window (optionally eased through the R127
+//     se_ease_f kernels - reuse-first, exactly like the slerp arc reused
+//     quat_slerp and num_smoothstep);
+//   - t >= start+dur        -> pure B (weight 1, bit-exact fast path).
+// TIME BASE (decided + documented): ABSOLUTE-time crossfade - BOTH clips
+// sample at the SAME raw play time t (each through its own se_anim_time_at
+// loop-wrap/clamp-hold kernel), and the weight depends only on t vs the
+// window. Relative-offset blending (clip B offset so its transition aligns
+// with clip A's local phase) is the documented alternative design; absolute
+// time is the simplest consistent semantics and keeps every sampled value
+// hand-computable at dyadic ticks (the witness contract).
+//
+// IDENTITY FAST PATHS ARE STRUCTURAL: w <= 0 returns A's sample and w >= 1
+// returns B's sample DIRECTLY - no arithmetic ever touches them, so the
+// bit-exact pins (including -0.0 component fidelity, which an IEEE lerp
+// expression would NOT preserve: -0.0 + x*0.0 == +0.0) hold by construction,
+// the R125/R127 identity-fast-path discipline. The w >= 1 path is also the
+// ARITHMETICALLY load-bearing one: va + (vb - va) * 1.0 != vb in general f32.
+//
+// CHANNEL POLICY (decided + pinned): channels SHARED by both clips (usable
+// tracks on each side) blend; channels present in only ONE clip PASS THROUGH
+// unblended - the owning clip drives them under the standing concurrent-clip
+// rules and the blend pass never writes them. Pass-through was chosen over
+// refusal because it composes (an idle+gesture layer can share a node with a
+// full-body clip without duplicating every channel) and stays deterministic.
+
+/// Crossfade weight at RAW time t for the blend's window [start, start +
+/// duration]: 0 at/before the window start, 1 at/after the window end, the
+/// clamped linear fraction inside - shaped through se_ease_f when the
+/// descriptor carries an ease mode (LINEAR/.None returns the fraction
+/// untouched, BIT-FOR-BIT the pre-ease expression). Endpoint exactness is
+/// structural: t <= start yields f = 0 and t >= end yields f = 1 BEFORE any
+/// formula evaluates, and se_ease_f's endpoint bypass maps both to 0.0/1.0
+/// for EVERY mode (STEP included - a step-weighted window holds pure A until
+/// the hard cut at the window end, a legitimate authored shape). Defensive
+/// form for hand-edited non-positive/non-finite durations: 0.0 (pure A; the
+/// code-5 validation gate refuses such descriptors before play starts).
+pub fn se_blend_weight(bl: SiBlend, t: f32) -> f32 {
+    if !(bl.duration > 0.0f32) || (bl.duration - bl.duration) != 0.0f32 { return 0.0f32 }
+    let f = 0.0f32
+    if t <= bl.start {
+        f = 0.0f32
+    } else if t >= bl.start + bl.duration {
+        f = 1.0f32
+    } else {
+        f = (t - bl.start) / bl.duration
+    }
+    return se_ease_f(se_ease_mode_of(bl.ease), f)
+}
+
+/// Scalar blend composition: lerp from va (clip A's sample) toward vb (clip
+/// B's sample) with the window weight. Identity fast paths FIRST (w <= 0 ->
+/// va, w >= 1 -> vb, returned directly - bit-exact, see the section note);
+/// interior samples use the plain lerp expression. Pure over its inputs -
+/// deterministic by construction.
+pub fn se_blend_scalar(va: f32, vb: f32, bl: SiBlend, t: f32) -> f32 {
+    let w = se_blend_weight(bl, t)
+    if w <= 0.0f32 { return va }
+    if w >= 1.0f32 { return vb }
+    return va + (vb - va) * w
+}
+
+/// Rotation blend composition (Arc D deepening part 8): SLERP from qa toward
+/// qb with the window weight - NEVER component lerp (component-wise lerp of
+/// unit quaternions leaves the unit sphere at interpolated weights, the very
+/// defect class the R126 slerp arc exists to solve). The identity fast paths
+/// return the stored quaternion DIRECTLY (bit-exact components, no
+/// normalization touch); interior samples pass through quat_normalize, so the
+/// output is unit-norm even for hand-edited non-unit keys (the se_anim_qvalue_at
+/// guarantee, composed unchanged).
+pub fn se_blend_quat(qa: Quat, qb: Quat, bl: SiBlend, t: f32) -> Quat {
+    let w = se_blend_weight(bl, t)
+    if w <= 0.0f32 { return qa }
+    if w >= 1.0f32 { return qb }
+    return quat_normalize(quat_slerp(qa, qb, w))
+}
+
+/// Document-level SCALAR blend sampler: sample (node, clip_a) and (node,
+/// clip_b) at RAW time t and compose per the channel policy. None when
+/// either clip is absent or NEITHER side carries a usable track for the
+/// channel. Single-clip channels PASS THROUGH as the owning clip's ordinary
+/// sample (delegated to se_anim_sample_at - bit-identical to sampling that
+/// clip alone). The "rot" word returns None here (the scalar lane never
+/// represents rotation - the se_anim_sample_at convention; rotation blends
+/// through se_anim_qsample_blend_at below).
+pub fn se_anim_sample_blend_at(d: SceneDoc, bl: SiBlend, channel: str, t: f32) -> Option<f32> {
+    if channel == "rot" { return .None }
+    let ia = se_anim_find(d, bl.node.clone(), bl.clip_a.clone())
+    if ia.is_none() { return .None }
+    let ib = se_anim_find(d, bl.node.clone(), bl.clip_b.clone())
+    if ib.is_none() { return .None }
+    let a = d.anims[ia ?? 0u64]
+    let b = d.anims[ib ?? 0u64]
+    let ta = se_anim_track_find(a, channel.clone())
+    let tb = se_anim_track_find(b, channel.clone())
+    let a_ok = false
+    if ta.is_some() { if se_anim_track_usable(a.tracks[ta ?? 0u64]) { a_ok = true } }
+    let b_ok = false
+    if tb.is_some() { if se_anim_track_usable(b.tracks[tb ?? 0u64]) { b_ok = true } }
+    if a_ok && b_ok {
+        // Shared channel: blend both samples with the window weight.
+        let va = se_anim_value_at(a.tracks[ta ?? 0u64], se_anim_time_at(a, t))
+        let vb = se_anim_value_at(b.tracks[tb ?? 0u64], se_anim_time_at(b, t))
+        return .Some(se_blend_scalar(va, vb, bl, t))
+    }
+    if a_ok { return se_anim_sample_at(d, bl.node.clone(), bl.clip_a.clone(), channel.clone(), t) }
+    if b_ok { return se_anim_sample_at(d, bl.node.clone(), bl.clip_b.clone(), channel.clone(), t) }
+    return .None
+}
+
+/// Document-level ROTATION blend sampler (Arc D deepening part 8): the
+/// quaternion twin of se_anim_sample_blend_at - same clip resolution, same
+/// pass-through policy (delegating to se_anim_qsample_at), slerp composition
+/// through se_blend_quat for shared "rot" tracks. None when either clip is
+/// absent or neither side carries a usable rotation track.
+pub fn se_anim_qsample_blend_at(d: SceneDoc, bl: SiBlend, t: f32) -> Option<Quat> {
+    let ia = se_anim_find(d, bl.node.clone(), bl.clip_a.clone())
+    if ia.is_none() { return .None }
+    let ib = se_anim_find(d, bl.node.clone(), bl.clip_b.clone())
+    if ib.is_none() { return .None }
+    let a = d.anims[ia ?? 0u64]
+    let b = d.anims[ib ?? 0u64]
+    let ta = se_anim_track_find(a, "rot".clone())
+    let tb = se_anim_track_find(b, "rot".clone())
+    let a_ok = false
+    if ta.is_some() { if se_anim_track_usable(a.tracks[ta ?? 0u64]) { a_ok = true } }
+    let b_ok = false
+    if tb.is_some() { if se_anim_track_usable(b.tracks[tb ?? 0u64]) { b_ok = true } }
+    if a_ok && b_ok {
+        let qa = se_anim_qvalue_at(a.tracks[ta ?? 0u64], se_anim_time_at(a, t))
+        let qb = se_anim_qvalue_at(b.tracks[tb ?? 0u64], se_anim_time_at(b, t))
+        return .Some(se_blend_quat(qa, qb, bl, t))
+    }
+    if a_ok { return se_anim_qsample_at(d, bl.node.clone(), bl.clip_a.clone(), t) }
+    if b_ok { return se_anim_qsample_at(d, bl.node.clone(), bl.clip_b.clone(), t) }
+    return .None
+}
+
 /// Sample every clip of the play instance at its current time and WRITE the
 /// sampled values into the INSTANCE's node-tree local transforms: position
 /// channels write the local ORIGIN components; rotation tracks (Arc D deepening
@@ -2417,6 +2842,19 @@ pub fn se_anim_qsample_at(d: SceneDoc, node: str, clip: str, t: f32) -> Option<Q
 /// the same node resolve LAST-WRITE-WINS in document order (deterministic;
 /// documented MVP semantics - extending naturally to rotation: a later clip's
 /// rot track overwrites the basis).
+///
+/// BLEND PASS (Arc D deepening part 8): AFTER the per-clip pass above, every
+/// blend descriptor of the run re-writes the node's SHARED channels with the
+/// crossfade composition (se_blend_scalar / se_blend_quat at the same raw
+/// time). The pair therefore OWNS its shared channels for the whole run -
+/// before the window pure A, inside the window the ramped blend, at/after it
+/// pure B - regardless of document order against other clips (the blend pass
+/// paints last, deterministically). Single-clip channels are NOT touched
+/// here: they keep whatever the per-clip pass wrote (pass-through policy).
+/// NEUTRALITY IS STRUCTURAL: the pass early-returns on the empty blend list,
+/// so every pre-blend document samples BIT-IDENTICALLY (witnessed by the
+/// unchanged scenario R/T/U/V runs). Unresolved descriptors (unknown node or
+/// missing clip - unreachable past the code-5 gate) SKIP fail-safe.
 fn se_anim_apply_play(mut p: SePlay) {
     if p.anims.len() == 0u64 { return }
     let raw_t = p.ticks.to_f32() * TICK_DT
@@ -2480,6 +2918,92 @@ fn se_anim_apply_play(mut p: SePlay) {
         }
         ai = ai + 1u64
     }
+    // ------------------------------------------------ Blend pass ---
+    if p.blends.len() == 0u64 { return }
+    let bi = 0u64
+    while bi < p.blends.len() {
+        let bl = p.blends[bi].clone()
+        // Resolve the target node NAME through the record table (the phase-1
+        // walk, found_j capture convention).
+        let j = 0u64
+        let found_rec = false
+        let found_j = 0u64
+        while j < p.eng.doc.nodes.len() {
+            if p.eng.doc.nodes[j].name == bl.node { found_rec = true; found_j = j }
+            j = j + 1u64
+        }
+        if !found_rec {
+            bi = bi + 1u64
+            continue
+        }
+        let rec_idx = found_j
+        // Resolve the record index to its nt table slot by id.
+        let k = 0u64
+        let found_nt = false
+        let found_k = 0u64
+        while k < p.eng.nt.nodes.len() {
+            if p.eng.nt.nodes[k].id == rec_idx { found_nt = true; found_k = k }
+            k = k + 1u64
+        }
+        if !found_nt {
+            bi = bi + 1u64
+            continue
+        }
+        let nt_idx = found_k
+        // Resolve both clips within the run's OWN clip copy (name-keyed).
+        let ca = 0u64
+        let found_a = false
+        let found_ca = 0u64
+        while ca < p.anims.len() {
+            if p.anims[ca].node == bl.node && p.anims[ca].name == bl.clip_a { found_a = true; found_ca = ca }
+            ca = ca + 1u64
+        }
+        let cb = 0u64
+        let found_b = false
+        let found_cb = 0u64
+        while cb < p.anims.len() {
+            if p.anims[cb].node == bl.node && p.anims[cb].name == bl.clip_b { found_b = true; found_cb = cb }
+            cb = cb + 1u64
+        }
+        if !found_a || !found_b {
+            bi = bi + 1u64
+            continue
+        }
+        let a = p.anims[found_ca]
+        let b = p.anims[found_cb]
+        // Iterate clip A's tracks; each channel shared with a usable B track
+        // blends, single-clip channels pass through (untouched).
+        let ti = 0u64
+        while ti < a.tracks.len() {
+            let ch = a.tracks[ti].channel.clone()
+            let tb = se_anim_track_find(b, ch.clone())
+            let shared = false
+            if tb.is_some() {
+                if se_anim_track_usable(a.tracks[ti]) && se_anim_track_usable(b.tracks[tb ?? 0u64]) { shared = true }
+            }
+            if shared {
+                if ch == "rot" {
+                    let qa = se_anim_qvalue_at(a.tracks[ti], se_anim_time_at(a, raw_t))
+                    let qb = se_anim_qvalue_at(b.tracks[tb ?? 0u64], se_anim_time_at(b, raw_t))
+                    let q = se_blend_quat(qa, qb, bl, raw_t)
+                    p.eng.nt.nodes[nt_idx].t.basis = basis_from_quat(q)
+                } else {
+                    let va = se_anim_value_at(a.tracks[ti], se_anim_time_at(a, raw_t))
+                    let vb = se_anim_value_at(b.tracks[tb ?? 0u64], se_anim_time_at(b, raw_t))
+                    let v = se_blend_scalar(va, vb, bl, raw_t)
+                    if ch == "px" {
+                        p.eng.nt.nodes[nt_idx].t.origin.x = v
+                    } else if ch == "py" {
+                        p.eng.nt.nodes[nt_idx].t.origin.y = v
+                    } else if ch == "pz" {
+                        p.eng.nt.nodes[nt_idx].t.origin.z = v
+                    }
+                }
+            }
+            ti = ti + 1u64
+        }
+        bi = bi + 1u64
+    }
 }
 
 /// Physics-body count of the live instance (witnesses the has_body wiring
@@ -2501,6 +3025,9 @@ pub fn se_play_bodies(p: SePlay) -> u64 {
 /// deepening part 5) joins too: timeline targeting is authoring intent, and
 /// freezing it uniformly keeps the grammar form and the keyboard twin (auto-
 /// locked via the app pseudo-range) in agreement mid-play.
+/// The animation-BLEND family (ANIM_BLEND/ANIM_BLEND_CLEAR, Arc D deepening
+/// part 8) joins as pure document authoring ops (the ANIM_ADD/KEY/CLEAR
+/// precedent): frozen uniformly until STOP.
 /// NOT locked (view-only or play control): SELECT, the NAV family, STATUS,
 /// QUIT, PLAY/PLAYSTEP/STOP.
 /// The app adds its own pseudo-op range (nudges + interactive edit twins,
@@ -2532,4 +3059,9 @@ pub fn se_op_play_locked(op: u64) -> bool {
         || op == SE_OP_ANIM_SEEK
         || op == SE_OP_ANIM_KEYAT
         || op == SE_OP_ANIM_CLIPSEL
+        // Blend authoring joins the lock (Arc D deepening part 8): creating
+        // or removing a blend mid-play would mutate the frozen document -
+        // the uniformity precedent (R125/R127), one consistent rule.
+        || op == SE_OP_ANIM_BLEND
+        || op == SE_OP_ANIM_BLEND_CLEAR
 }
