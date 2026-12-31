@@ -188,6 +188,32 @@ pub const SE_OP_ANIM_CLIPSEL: u64 = 34u64
 //                   Remove the exact blend triple (refused when absent).
 pub const SE_OP_ANIM_BLEND: u64 = 35u64
 pub const SE_OP_ANIM_BLEND_CLEAR: u64 = 36u64
+// Animation-ADDITIVE-LAYER opcodes (Arc D deepening part 9): the anchored
+// delta-layer family (the idle+wave idiom). Like the blend ops above these
+// are PURE document ops - they dispatch through se_apply like animblend -
+// and they join the play-mode edit lock (authoring during play refuses
+// fail-closed, reason=playing; the uniformity precedent R125/R127/R128).
+// Grammar:
+//   animaddlayer       <node> <base> <layer> <reference> <reftime> <weight>
+//                   Compose the layer clip ONTO the base clip on ONE node as
+//                   base + weight * (layer - reference), where the reference
+//                   clip samples at the PINNED reftime for every play time
+//                   (the explicit anchor pose - WITHOUT the reference term
+//                   the composition degenerates to crossfade reparameterized,
+//                   the R128 sketch's warning). Channels shared by ALL THREE
+//                   clips compose (scalar add / quaternion delta); channels
+//                   missing in any clip pass through as the base's ordinary
+//                   sample (the R128 pass-through discipline generalized).
+//                   The weight is CONSTANT (>= 0 finite; negative refuses -
+//                   the w = 0 identity fast path stays the only zero form).
+//                   Numeric tokens take the STRICT se_parse_num gate at parse
+//                   time; negative reftime/weight parse as legal SHAPE but
+//                   the OP refuses them (the animseek responsibility split).
+//   animaddlayerclear  <node> <base> <layer>
+//                   Remove the exact triple (refused when absent; the
+//                   animblendclear precedent).
+pub const SE_OP_ANIM_ADD_LAYER: u64 = 37u64
+pub const SE_OP_ANIM_ADD_LAYER_CLEAR: u64 = 38u64
 /// Scrub-cursor step (seconds): dyadic-exact (0.25), so repeated stepping from
 /// any dyadic start accumulates without rounding drift (the hand-computed
 /// witness contract; TICK_DT's non-dyadic 1/60 would not guarantee it).
@@ -200,6 +226,9 @@ pub const SE_ANIM_MAX_KEYS: u64 = 64u64
 /// Blend-descriptor capacity (Arc D deepening part 8): same order as the clip
 /// cap (scenarios author a handful; the guard bounds pathological docs).
 pub const SE_BLEND_MAX: u64 = 64u64
+/// Additive-layer capacity (Arc D deepening part 9): same order as the blend
+/// cap (the guard bounds pathological docs).
+pub const SE_ADDLAYER_MAX: u64 = 64u64
 
 // se_apply result codes.
 pub const SE_OK: u64 = 0u64
@@ -235,10 +264,15 @@ pub const SE_BADLINE: u64 = 2u64
     /// unchanged, the rz/rw slot precedent). Read ONLY by the SE_OP_ANIM_KEY
     /// dispatch; transient dispatch record, never persisted.
     pub ease: u64 = 0u64
+    /// Fourth string slot (Arc D deepening part 9): the animaddlayer
+    /// REFERENCE clip name (a=node b=base c=layer d=reference). Declared
+    /// default keeps every existing literal compiling unchanged (the `c`
+    /// slot precedent); transient dispatch record, never persisted.
+    pub d: str = ""
 }
 
 fn se_cmd_new() -> SeCommand {
-    SeCommand { op: 0u64, a: "", b: "", num: 0.0f32, py: 0.0f32, pz: 0.0f32, c: "", rz: 0.0f32, rw: 0.0f32, ease: 0u64 }
+    SeCommand { op: 0u64, a: "", b: "", num: 0.0f32, py: 0.0f32, pz: 0.0f32, c: "", rz: 0.0f32, rw: 0.0f32, ease: 0u64, d: "" }
 }
 
 /// Split a line on spaces into owned tokens (empty tokens skipped); same
@@ -532,6 +566,37 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
     if op == "animblendclear" {
         if toks.len() != 4u64 { return .None }
         c.op = SE_OP_ANIM_BLEND_CLEAR
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.c = toks[3].clone()
+        return .Some(c)
+    }
+    // Animation-additive-layer grammar (Arc D deepening part 9): animaddlayer
+    // takes the node + base + layer + reference names plus the pinned
+    // reference time and constant weight. Both numeric tokens take the STRICT
+    // se_parse_num gate (exponent forms, garbage and non-finite results are
+    // badline at PARSE; negative reftime/weight parse as legal SHAPE but the
+    // OP refuses them - the animseek responsibility split: parse fail-closed
+    // on shape, ops fail-closed on semantics). Arity exact like every other
+    // opcode. animaddlayerclear carries the exact triple to remove.
+    if op == "animaddlayer" {
+        if toks.len() != 7u64 { return .None }
+        let rt_opt = se_parse_num(toks[5])
+        if rt_opt.is_none() { return .None }
+        let w_opt = se_parse_num(toks[6])
+        if w_opt.is_none() { return .None }
+        c.op = SE_OP_ANIM_ADD_LAYER
+        c.a = toks[1].clone()
+        c.b = toks[2].clone()
+        c.c = toks[3].clone()
+        c.d = toks[4].clone()
+        c.num = rt_opt ?? 0.0f32
+        c.py = w_opt ?? 0.0f32
+        return .Some(c)
+    }
+    if op == "animaddlayerclear" {
+        if toks.len() != 4u64 { return .None }
+        c.op = SE_OP_ANIM_ADD_LAYER_CLEAR
         c.a = toks[1].clone()
         c.b = toks[2].clone()
         c.c = toks[3].clone()
@@ -1221,6 +1286,17 @@ fn se_drop_node_at(mut d: SceneDoc, idx: u64) {
         bi = bi + 1u64
     }
     d.blends = kept_bl
+    // Additive-layer repair (Arc D deepening part 9): add-layers owned by
+    // the removed node drop with it (same name-keyed rule as clips/blends).
+    let kept_al = Vec.new<SiAddLayer>()
+    let li = 0u64
+    while li < d.addlayers.len() {
+        if d.addlayers[li].node != gone_name {
+            kept_al.push(d.addlayers[li].clone())
+        }
+        li = li + 1u64
+    }
+    d.addlayers = kept_al
 }
 
 /// Remove a LEAF node (refused while it still has children - the explicit
@@ -1385,6 +1461,25 @@ pub fn se_remove_subtree(mut s: EditorSession, idx: u64) -> bool {
         bi = bi + 1u64
     }
     s.doc.blends = kept_bl
+    // Additive-layer repair (Arc D deepening part 9): every add-layer owned
+    // by a removed node drops with the subtree (same name-keyed rule; the
+    // gone_names list was collected from the PRE document above).
+    let kept_al = Vec.new<SiAddLayer>()
+    let li = 0u64
+    while li < s.doc.addlayers.len() {
+        let lname = s.doc.addlayers[li].node.clone()
+        let owned = false
+        let gi = 0u64
+        while gi < gone_names.len() {
+            if gone_names[gi] == lname { owned = true }
+            gi = gi + 1u64
+        }
+        if !owned {
+            kept_al.push(s.doc.addlayers[li].clone())
+        }
+        li = li + 1u64
+    }
+    s.doc.addlayers = kept_al
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
         return false
@@ -1440,6 +1535,15 @@ pub fn se_rename(mut s: EditorSession, idx: u64, move new_name: str) -> bool {
             s.doc.blends[bi].node = new_name.clone()
         }
         bi = bi + 1u64
+    }
+    // Additive-layer cascade (Arc D deepening part 9): SAME name-keyed rule
+    // - an add-layer whose target was renamed keeps composing its clips.
+    let li = 0u64
+    while li < s.doc.addlayers.len() {
+        if s.doc.addlayers[li].node == old_name {
+            s.doc.addlayers[li].node = new_name.clone()
+        }
+        li = li + 1u64
     }
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
@@ -1927,6 +2031,21 @@ pub fn se_anim_clear(mut s: EditorSession, move node: str, move clip: str) -> bo
         bi = bi + 1u64
     }
     s.doc.blends = kept_bl
+    // Additive-layer cascade (Arc D deepening part 9): drop add-layers owned
+    // by this node that reference the cleared clip in ANY of the three roles
+    // (base / layer / reference - the blend "either side" rule generalized;
+    // a dangling add-layer would trip the code-6 gate at play time).
+    let kept_al = Vec.new<SiAddLayer>()
+    let li = 0u64
+    while li < s.doc.addlayers.len() {
+        let al = s.doc.addlayers[li]
+        let owned = al.node == node && (al.base == clip || al.layer == clip || al.reference == clip)
+        if !owned {
+            kept_al.push(al.clone())
+        }
+        li = li + 1u64
+    }
+    s.doc.addlayers = kept_al
     if !se_snap(mut s, pre.clone()) {
         s.doc = pre
         return false
@@ -2009,6 +2128,86 @@ pub fn se_anim_blend_clear(mut s: EditorSession, move node: str, move clip_a: st
     return true
 }
 
+/// Create an ADDITIVE LAYER descriptor (Arc D deepening part 9): compose the
+/// layer clip ONTO the base clip on one node as base + weight * (layer -
+/// reference), the reference clip sampling at the PINNED ref_time (the
+/// explicit anchor pose - the load-bearing term; see SiAddLayer for the full
+/// contract). Refused on: empty names, unknown node, any of the three clips
+/// not owned by the node, self-layer (base == layer), negative or non-finite
+/// ref_time, negative or non-finite weight (the domain decision: [0, inf) so
+/// the w = 0 identity fast path stays the ONLY zero-weight form), duplicate
+/// (node, base, layer) triple, additive capacity, history capacity. NOTE:
+/// layer == reference and base == reference stay ACCEPTED - the zero-delta
+/// degenerate case (sampling fast paths resolve it to pure base bit-exactly)
+/// and the classic idle+wave idiom (base IS the reference pose) are both
+/// legal authored shapes. Records a SNAPSHOT history entry (exact undo, the
+/// se_anim_blend precedent); capacity checks run BEFORE any mutation (no
+/// rollback path needed).
+pub fn se_anim_addlayer(mut s: EditorSession, move node: str, move base: str, move layer: str, move reference: str, ref_time: f32, weight: f32) -> bool {
+    if node.len() == 0u64 || base.len() == 0u64 || layer.len() == 0u64 || reference.len() == 0u64 { return false }
+    if se_find(s.doc, node.clone()).is_none() { return false }
+    if se_anim_find(s.doc, node.clone(), base.clone()).is_none() { return false }
+    if se_anim_find(s.doc, node.clone(), layer.clone()).is_none() { return false }
+    if se_anim_find(s.doc, node.clone(), reference.clone()).is_none() { return false }
+    if base == layer { return false }
+    if ref_time < 0.0f32 || !se_anim_finite(ref_time) { return false }
+    if weight < 0.0f32 || !se_anim_finite(weight) { return false }
+    // Duplicate-triple refusal against EARLIER add-layers (the duplicate-
+    // blend precedent; hand-edited duplicates are the validation gate's
+    // problem).
+    let dj = 0u64
+    while dj < s.doc.addlayers.len() {
+        let ob = s.doc.addlayers[dj]
+        if ob.node == node && ob.base == base && ob.layer == layer { return false }
+        dj = dj + 1u64
+    }
+    if s.doc.addlayers.len() >= SE_ADDLAYER_MAX { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    s.doc.addlayers.push(SiAddLayer { node: node, base: base, layer: layer, reference: reference, ref_time: ref_time, weight: weight })
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
+/// Remove the exact additive triple (node, base, layer) from the document.
+/// Refused on unknown triple (fail-closed; the animblendclear precedent).
+/// Records a SNAPSHOT history entry. Authoring refuses duplicate triples, so
+/// at most ONE match exists through the grammar; a hand-edited duplicate list
+/// loses ALL matching entries in one step (cleaner than first-match-only).
+pub fn se_anim_addlayer_clear(mut s: EditorSession, move node: str, move base: str, move layer: str) -> bool {
+    let found_any = false
+    let li = 0u64
+    while li < s.doc.addlayers.len() {
+        let al = s.doc.addlayers[li]
+        if al.node == node && al.base == base && al.layer == layer { found_any = true }
+        li = li + 1u64
+    }
+    if !found_any { return false }
+    if s.hist.ops.len() >= SE_MAX_OPS { return false }
+    let pre = s.doc.clone()
+    let kept = Vec.new<SiAddLayer>()
+    let ki = 0u64
+    while ki < s.doc.addlayers.len() {
+        let al = s.doc.addlayers[ki]
+        let same = al.node == node && al.base == base && al.layer == layer
+        if !same {
+            kept.push(al.clone())
+        }
+        ki = ki + 1u64
+    }
+    s.doc.addlayers = kept
+    if !se_snap(mut s, pre.clone()) {
+        s.doc = pre
+        return false
+    }
+    s.dirty = true
+    return true
+}
+
 /// Indices of the blend descriptors owned by node NAME (insertion order);
 /// empty when the node owns none or does not exist. The timeline panel's
 /// blend-window shading source and the readout override's candidate list
@@ -2039,6 +2238,47 @@ pub fn se_blend_covers_chan(d: SceneDoc, bl: SiBlend, channel: str) -> bool {
     if tb.is_none() { return false }
     if !se_anim_track_usable(d.anims[ia ?? 0u64].tracks[ta ?? 0u64]) { return false }
     if !se_anim_track_usable(d.anims[ib ?? 0u64].tracks[tb ?? 0u64]) { return false }
+    return true
+}
+
+/// Indices of the additive-layer descriptors owned by node NAME (insertion
+/// order); empty when the node owns none or does not exist. The timeline
+/// panel's amber-pip source and the readout-override candidate list (the
+/// se_blends_of shape, extended to the additive list).
+pub fn se_addlayers_of(d: SceneDoc, node: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < d.addlayers.len() {
+        if d.addlayers[i].node == node { out.push(i) }
+        i = i + 1u64
+    }
+    return out
+}
+
+/// True when ALL THREE clips of the additive layer (base, layer, reference)
+/// carry a usable track for `channel` (the COVERAGE predicate): only those
+/// channels compose additively; channels missing in ANY clip pass through as
+/// the base clip's ordinary sample (the R128 pass-through discipline
+/// generalized - an incomplete reference leaves the layer's intent for that
+/// channel undefined, so the layer never guesses). The timeline readout
+/// override gates on it; the play-side additive pass uses the same
+/// membership inline.
+pub fn se_add_covers_chan(d: SceneDoc, al: SiAddLayer, channel: str) -> bool {
+    let ib = se_anim_find(d, al.node.clone(), al.base.clone())
+    if ib.is_none() { return false }
+    let il = se_anim_find(d, al.node.clone(), al.layer.clone())
+    if il.is_none() { return false }
+    let ir = se_anim_find(d, al.node.clone(), al.reference.clone())
+    if ir.is_none() { return false }
+    let tb = se_anim_track_find(d.anims[ib ?? 0u64], channel.clone())
+    if tb.is_none() { return false }
+    let tl = se_anim_track_find(d.anims[il ?? 0u64], channel.clone())
+    if tl.is_none() { return false }
+    let tr = se_anim_track_find(d.anims[ir ?? 0u64], channel.clone())
+    if tr.is_none() { return false }
+    if !se_anim_track_usable(d.anims[ib ?? 0u64].tracks[tb ?? 0u64]) { return false }
+    if !se_anim_track_usable(d.anims[il ?? 0u64].tracks[tl ?? 0u64]) { return false }
+    if !se_anim_track_usable(d.anims[ir ?? 0u64].tracks[tr ?? 0u64]) { return false }
     return true
 }
 
@@ -2324,7 +2564,8 @@ pub fn se_redo(mut s: EditorSession) -> bool {
 /// document is instantiable). Mirrors the scene-tool report mapping:
 /// 0 dangling parent, 1 duplicate name, 2 bad mesh, 3 bad prop ref,
 /// 4 bad anim (clip index), 5 bad blend (Arc D deepening part 8; blend
-/// index - the code-4 convention extended, never mixed).
+/// index - the code-4 convention extended, never mixed), 6 bad add-layer
+/// (Arc D deepening part 9; add-layer index - the same convention extended).
 pub fn se_diag_text(d: SceneDoc) -> str {
     let diags = si_validate(d)
     if diags.len() == 0u64 {
@@ -2339,7 +2580,10 @@ pub fn se_diag_text(d: SceneDoc) -> str {
         // Code 5 (bad-blend, Arc D deepening part 8) joins the mapping; the
         // SiDiag.node slot carries the BLEND index for that code. Existing
         // codes 0-4 keep their exact text.
-        let code = if diags[i].code == 0u64 { "dangling-parent" } else { if diags[i].code == 1u64 { "duplicate-name" } else { if diags[i].code == 2u64 { "bad-mesh" } else { if diags[i].code == 3u64 { "bad-prop-ref" } else { if diags[i].code == 4u64 { "bad-anim" } else { if diags[i].code == 5u64 { "bad-blend" } else { "bad-prop-ref" } } } } } }
+        // Code 6 (bad-addlayer, Arc D deepening part 9) joins the mapping;
+        // the SiDiag.node slot carries the ADD-LAYER index for that code.
+        // Existing codes 0-5 keep their exact text.
+        let code = if diags[i].code == 0u64 { "dangling-parent" } else { if diags[i].code == 1u64 { "duplicate-name" } else { if diags[i].code == 2u64 { "bad-mesh" } else { if diags[i].code == 3u64 { "bad-prop-ref" } else { if diags[i].code == 4u64 { "bad-anim" } else { if diags[i].code == 5u64 { "bad-blend" } else { if diags[i].code == 6u64 { "bad-addlayer" } else { "bad-prop-ref" } } } } } } }
         out.push(code)
         out.push(" node=")
         std.text.push_u64(mut out, diags[i].node)
@@ -2437,6 +2681,18 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
         let ok = se_anim_blend_clear(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone())
         return if ok { SE_OK } else { SE_REFUSED }
     }
+    // Animation-additive-layer ops (Arc D deepening part 9): pure document
+    // ops like the blend family above - dispatched here, generic rc=1 refusal
+    // forms (the oracle suite pins the exact bool semantics; the app's play
+    // lock adds the reason=playing form on top during play).
+    if cmd.op == SE_OP_ANIM_ADD_LAYER {
+        let ok = se_anim_addlayer(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone(), cmd.d.clone(), cmd.num, cmd.py)
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
+    if cmd.op == SE_OP_ANIM_ADD_LAYER_CLEAR {
+        let ok = se_anim_addlayer_clear(mut s, cmd.a.clone(), cmd.b.clone(), cmd.c.clone())
+        return if ok { SE_OK } else { SE_REFUSED }
+    }
     // The animation-timeline family (SE_OP_ANIM_SEEK / ANIM_KEYAT / CLIPSEL,
     // Arc D deepening part 5) has NO branch here on purpose: they are UI ops
     // (the cursor and the active clip/channel live app-side), so they fall
@@ -2488,11 +2744,16 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
 /// value at begin, consumed by the blend pass in se_anim_apply_play; declared
 /// default keeps every pre-blend SePlay literal (including the app's idle
 /// placeholder) compiling unchanged.
+/// The additive-layer list (Arc D deepening part 9) joins the same way:
+/// copied by value at begin, consumed by the additive pass in
+/// se_anim_apply_play; declared default keeps every pre-additive SePlay
+/// literal compiling unchanged.
 pub struct SePlay {
     pub eng: MiniEngine
     pub ticks: u64
     pub anims: Vec<SiAnim> = Vec.new<SiAnim>()
     pub blends: Vec<SiBlend> = Vec.new<SiBlend>()
+    pub addlayers: Vec<SiAddLayer> = Vec.new<SiAddLayer>()
 }
 
 /// Begin a play run: validate the document, then instantiate it into a
@@ -2512,7 +2773,7 @@ pub fn se_play_begin(d: SceneDoc, meshes: Vec<Mesh>) -> Option<SePlay> {
     if e_opt is .None { return .None }
     let eng = me_new(TICK_DT)
     if e_opt is .Some(v) { eng = v }
-    return .Some(SePlay { eng: eng, ticks: 0u64, anims: d.anims.clone(), blends: d.blends.clone() })
+    return .Some(SePlay { eng: eng, ticks: 0u64, anims: d.anims.clone(), blends: d.blends.clone(), addlayers: d.addlayers.clone() })
 }
 
 /// Step the live instance one simulation frame: the fixed-step accumulator,
@@ -2826,6 +3087,148 @@ pub fn se_anim_qsample_blend_at(d: SceneDoc, bl: SiBlend, t: f32) -> Option<Quat
     return .None
 }
 
+// ------------------------------------------------- Additive layering ---
+
+// Arc D deepening part 9: the ADDITIVE composition layer (the idle+wave
+// idiom, the editor gap list's animation item left after R128's crossfade).
+// An additive descriptor (SiAddLayer) turns its (node, base, layer,
+// reference, ref_time, weight) tuple into a composed source:
+//   output(channel) = base_sample + weight * (layer_sample - reference_sample)
+// where base and layer sample at the RAW play time t (each through its own
+// se_anim_time_at loop-wrap/clamp-hold kernel) and the reference samples at
+// the PINNED ref_time (the anchor pose is static - a named pose drawn from
+// the clip system, option (a) of the reference-representation decision).
+//
+// WHY THE REFERENCE TERM IS LOAD-BEARING (the R128 sketch's warning): with
+// no explicit reference, the natural implementation takes the delta against
+// the BASE's current sample - but base + w*(layer - base) IS the lerp the
+// blend arc already has (crossfade reparameterized). The explicit anchor
+// keeps additive genuinely distinct: the delta measures the layer's deviation
+// from ITS OWN authored reference pose, independent of what the base happens
+// to render at t. When base == reference (the classic idle+wave setup),
+// w = 1 reproduces the layer's authored pose exactly; when reference != base
+// the layer's gesture survives even while the base moves elsewhere.
+//
+// IDENTITY FAST PATHS ARE STRUCTURAL (the R125/R127/R128 discipline):
+//   - w <= 0 returns the base sample DIRECTLY - bit-exact (including -0.0
+//     component fidelity, which an IEEE add expression would NOT preserve);
+//   - layer sample == reference sample (component-wise) returns the base
+//     sample DIRECTLY - the zero-delta degenerate-case guard, bit-exact for
+//     the same sign-bit reason ((-0.0) + (+0.0) == +0.0 would flip it).
+// Both guards run BEFORE any arithmetic evaluates.
+//
+// CHANNEL POLICY (decided + pinned, mirroring R128): channels covered by ALL
+// THREE clips (usable tracks on each side - se_add_covers_chan) compose;
+// channels missing in ANY clip PASS THROUGH as the base clip's ordinary
+// sample - the additive pass never writes them. Pass-through was chosen over
+// refusal because it composes (an idle+wave layer can share a node with a
+// full-body clip without duplicating every channel) and stays deterministic;
+// an incomplete reference leaves the layer's intent for that channel
+// undefined, so the layer never guesses.
+
+/// Quaternion conjugate (rotation inverse for unit quats): (x,y,z,w) ->
+/// (-x,-y,-z,w). Private helper for the additive delta composition (the
+/// quaternion module carries no conjugate kernel; the shape is trivial and
+/// restated here per the reuse-first-when-available rule).
+fn se_qconj(q: Quat) -> Quat {
+    return Quat { x: -q.x, y: -q.y, z: -q.z, w: q.w }
+}
+
+/// Scalar additive composition: base + w * (layer - reference). Identity
+/// fast paths FIRST (w <= 0 -> base; layer == reference -> base, both
+/// returned directly - bit-exact, see the section note); interior samples
+/// use the plain add expression. Pure over its inputs - deterministic by
+/// construction. The defensive w <= 0 form covers hand-edited negative
+/// weights (the code-6 gate refuses them before play starts).
+pub fn se_add_scalar(base_v: f32, layer_v: f32, ref_v: f32, w: f32) -> f32 {
+    if w <= 0.0f32 { return base_v }
+    if layer_v == ref_v { return base_v }
+    return base_v + (layer_v - ref_v) * w
+}
+
+/// Rotation additive composition (Arc D deepening part 9): quaternion DELTA
+/// composition - NEVER component addition (component-wise add of unit
+/// quaternions leaves the unit sphere, the very defect class the slerp arc
+/// exists to solve). Convention (decided + documented):
+///   delta = normalize(layer) * conj(normalize(reference))
+///   out   = normalize(base * slerp(identity, delta, w))
+// The RIGHT-composed delta (layer-after-reference-inverse) is the rotation
+// taking the reference pose to the layer pose, applied AFTER the base: when
+// base == reference, w = 1 gives base * delta == layer exactly (the idle+
+// wave reproduction property). The LEFT-composed alternative (conjugating
+// the delta into the reference frame) fails that property for non-commuting
+// axes - measured in the oracle suite's hand-computed witnesses.
+/// slerp(identity, delta, w) is the power-w interpolation along the shortest
+/// arc - REUSING the pinned quat_slerp kernel (reuse-first precedent: the
+/// near-parallel linear+normalize branch and the antipodal shortest-arc
+/// negation ride through unchanged). Both inputs normalize first (hand-
+/// authored non-unit keys are legal data; the delta must live on the unit
+/// sphere for the slerp-power math), and the OUTPUT normalizes too (unit-
+/// norm guarantee, the se_blend_quat discipline composed unchanged).
+/// Identity fast paths FIRST: w <= 0 -> base DIRECTLY (bit-exact components);
+/// layer sample == reference sample component-wise -> base DIRECTLY (the
+/// zero-delta degenerate-case guard, bit-exact - the component check runs
+/// BEFORE normalization so equal samples never pick up rounding noise).
+pub fn se_add_quat(qb: Quat, ql: Quat, qr: Quat, w: f32) -> Quat {
+    if w <= 0.0f32 { return qb }
+    if ql.x == qr.x && ql.y == qr.y && ql.z == qr.z && ql.w == qr.w { return qb }
+    let ln = quat_normalize(ql)
+    let rn = quat_normalize(qr)
+    let delta = quat_mul(ln, se_qconj(rn))
+    let dn = quat_normalize(delta)
+    let dw = quat_slerp(quat_identity(), dn, w)
+    return quat_normalize(quat_mul(qb, dw))
+}
+
+/// Document-level SCALAR additive sampler: sample base and layer at RAW time
+/// t and the reference at the PINNED ref_time (each through its own clip's
+/// se_anim_time_at kernel), then compose per the coverage policy. None when
+/// any of the three clips is absent or the channel is NOT covered (missing
+/// in any clip - the pass-through channel the additive pass never writes;
+/// the timeline readout keeps the base clip's ordinary sample there). The
+/// "rot" word returns None here (the scalar lane never represents rotation -
+/// the se_anim_sample_at convention; rotation composes through
+/// se_anim_qsample_add_at below).
+pub fn se_anim_sample_add_at(d: SceneDoc, al: SiAddLayer, channel: str, t: f32) -> Option<f32> {
+    if channel == "rot" { return .None }
+    if !se_add_covers_chan(d, al, channel.clone()) { return .None }
+    let ib = se_anim_find(d, al.node.clone(), al.base.clone()) ?? 0u64
+    let il = se_anim_find(d, al.node.clone(), al.layer.clone()) ?? 0u64
+    let ir = se_anim_find(d, al.node.clone(), al.reference.clone()) ?? 0u64
+    let b = d.anims[ib]
+    let l = d.anims[il]
+    let r = d.anims[ir]
+    let tb = se_anim_track_find(b, channel.clone()) ?? 0u64
+    let tl = se_anim_track_find(l, channel.clone()) ?? 0u64
+    let tr = se_anim_track_find(r, channel.clone()) ?? 0u64
+    let vb = se_anim_value_at(b.tracks[tb], se_anim_time_at(b, t))
+    let vl = se_anim_value_at(l.tracks[tl], se_anim_time_at(l, t))
+    let vr = se_anim_value_at(r.tracks[tr], se_anim_time_at(r, al.ref_time))
+    return .Some(se_add_scalar(vb, vl, vr, al.weight))
+}
+
+/// Document-level ROTATION additive sampler (Arc D deepening part 9): the
+/// quaternion twin of se_anim_sample_add_at - same clip resolution, same
+/// coverage policy, delta composition through se_add_quat for covered "rot"
+/// tracks. None when any of the three clips is absent or the rotation track
+/// is not covered on all sides.
+pub fn se_anim_qsample_add_at(d: SceneDoc, al: SiAddLayer, t: f32) -> Option<Quat> {
+    if !se_add_covers_chan(d, al, "rot".clone()) { return .None }
+    let ib = se_anim_find(d, al.node.clone(), al.base.clone()) ?? 0u64
+    let il = se_anim_find(d, al.node.clone(), al.layer.clone()) ?? 0u64
+    let ir = se_anim_find(d, al.node.clone(), al.reference.clone()) ?? 0u64
+    let b = d.anims[ib]
+    let l = d.anims[il]
+    let r = d.anims[ir]
+    let tb = se_anim_track_find(b, "rot".clone()) ?? 0u64
+    let tl = se_anim_track_find(l, "rot".clone()) ?? 0u64
+    let tr = se_anim_track_find(r, "rot".clone()) ?? 0u64
+    let qb = se_anim_qvalue_at(b.tracks[tb], se_anim_time_at(b, t))
+    let ql = se_anim_qvalue_at(l.tracks[tl], se_anim_time_at(l, t))
+    let qr = se_anim_qvalue_at(r.tracks[tr], se_anim_time_at(r, al.ref_time))
+    return .Some(se_add_quat(qb, ql, qr, al.weight))
+}
+
 /// Sample every clip of the play instance at its current time and WRITE the
 /// sampled values into the INSTANCE's node-tree local transforms: position
 /// channels write the local ORIGIN components; rotation tracks (Arc D deepening
@@ -2919,7 +3322,9 @@ fn se_anim_apply_play(mut p: SePlay) {
         ai = ai + 1u64
     }
     // ------------------------------------------------ Blend pass ---
-    if p.blends.len() == 0u64 { return }
+    // (The R128 empty-list early return became a plain loop: an empty blend
+    // list simply never iterates - the SAME structural neutrality, and the
+    // additive pass below still runs for docs carrying blends AND add-layers.)
     let bi = 0u64
     while bi < p.blends.len() {
         let bl = p.blends[bi].clone()
@@ -3004,6 +3409,122 @@ fn se_anim_apply_play(mut p: SePlay) {
         }
         bi = bi + 1u64
     }
+    // ------------------------------------------------ Additive pass ---
+    // Arc D deepening part 9: AFTER the per-clip and blend passes (composition
+    // order PINNED: base -> blend -> additive), every additive descriptor of
+    // the run re-writes the node's COVERED channels with the composed value
+    // (se_add_scalar / se_add_quat at the same raw time; the reference samples
+    // at its PINNED ref_time through its own clip's kernel). The additive
+    // pass paints LAST, so a descriptor OWNS its covered channels for the
+    // whole run - even a w = 0 layer resolves to pure base on them,
+    // deterministically regardless of document order against blends or other
+    // clips (the blend pair's ownership rule, extended). Channels missing in
+    // ANY of the three clips are NOT touched here: they keep whatever the
+    // earlier passes wrote (pass-through policy). NEUTRALITY IS STRUCTURAL:
+    // the loop body simply never runs on the empty list, so every pre-
+    // additive document samples BIT-IDENTICALLY (witnessed by the unchanged
+    // scenario R/T/U/V/W runs). Unresolved descriptors (unknown node or
+    // missing clip - unreachable past the code-6 gate) SKIP fail-safe.
+    let li = 0u64
+    while li < p.addlayers.len() {
+        let al = p.addlayers[li].clone()
+        // Resolve the target node NAME through the record table (the phase-1
+        // walk, found_j capture convention).
+        let j = 0u64
+        let found_rec = false
+        let found_j = 0u64
+        while j < p.eng.doc.nodes.len() {
+            if p.eng.doc.nodes[j].name == al.node { found_rec = true; found_j = j }
+            j = j + 1u64
+        }
+        if !found_rec {
+            li = li + 1u64
+            continue
+        }
+        let rec_idx = found_j
+        // Resolve the record index to its nt table slot by id.
+        let k = 0u64
+        let found_nt = false
+        let found_k = 0u64
+        while k < p.eng.nt.nodes.len() {
+            if p.eng.nt.nodes[k].id == rec_idx { found_nt = true; found_k = k }
+            k = k + 1u64
+        }
+        if !found_nt {
+            li = li + 1u64
+            continue
+        }
+        let nt_idx = found_k
+        // Resolve all three clips within the run's OWN clip copy (name-keyed;
+        // each found_* captures the MATCHING slot - the walk-counter defect
+        // class the blend pass pins).
+        let ib = 0u64
+        let found_b = false
+        let found_ib = 0u64
+        while ib < p.anims.len() {
+            if p.anims[ib].node == al.node && p.anims[ib].name == al.base { found_b = true; found_ib = ib }
+            ib = ib + 1u64
+        }
+        let il = 0u64
+        let found_l = false
+        let found_il = 0u64
+        while il < p.anims.len() {
+            if p.anims[il].node == al.node && p.anims[il].name == al.layer { found_l = true; found_il = il }
+            il = il + 1u64
+        }
+        let ir = 0u64
+        let found_r = false
+        let found_ir = 0u64
+        while ir < p.anims.len() {
+            if p.anims[ir].node == al.node && p.anims[ir].name == al.reference { found_r = true; found_ir = ir }
+            ir = ir + 1u64
+        }
+        if !found_b || !found_l || !found_r {
+            li = li + 1u64
+            continue
+        }
+        let b = p.anims[found_ib]
+        let l = p.anims[found_il]
+        let r = p.anims[found_ir]
+        // Iterate clip BASE's tracks (the base owns the channel surface the
+        // layer composes onto); each channel covered by ALL THREE clips
+        // composes, uncovered channels pass through (untouched).
+        let ti = 0u64
+        while ti < b.tracks.len() {
+            let ch = b.tracks[ti].channel.clone()
+            let tl = se_anim_track_find(l, ch.clone())
+            let tr = se_anim_track_find(r, ch.clone())
+            let covered = false
+            if tl.is_some() && tr.is_some() {
+                if se_anim_track_usable(b.tracks[ti]) && se_anim_track_usable(l.tracks[tl ?? 0u64]) && se_anim_track_usable(r.tracks[tr ?? 0u64]) { covered = true }
+            }
+            if covered {
+                if ch == "rot" {
+                    // Rotation lane: quaternion delta composition -> local
+                    // BASIS write (the blend pass's rot discipline extended).
+                    let qb = se_anim_qvalue_at(b.tracks[ti], se_anim_time_at(b, raw_t))
+                    let ql = se_anim_qvalue_at(l.tracks[tl ?? 0u64], se_anim_time_at(l, raw_t))
+                    let qr = se_anim_qvalue_at(r.tracks[tr ?? 0u64], se_anim_time_at(r, al.ref_time))
+                    let q = se_add_quat(qb, ql, qr, al.weight)
+                    p.eng.nt.nodes[nt_idx].t.basis = basis_from_quat(q)
+                } else {
+                    let vb = se_anim_value_at(b.tracks[ti], se_anim_time_at(b, raw_t))
+                    let vl = se_anim_value_at(l.tracks[tl ?? 0u64], se_anim_time_at(l, raw_t))
+                    let vr = se_anim_value_at(r.tracks[tr ?? 0u64], se_anim_time_at(r, al.ref_time))
+                    let v = se_add_scalar(vb, vl, vr, al.weight)
+                    if ch == "px" {
+                        p.eng.nt.nodes[nt_idx].t.origin.x = v
+                    } else if ch == "py" {
+                        p.eng.nt.nodes[nt_idx].t.origin.y = v
+                    } else if ch == "pz" {
+                        p.eng.nt.nodes[nt_idx].t.origin.z = v
+                    }
+                }
+            }
+            ti = ti + 1u64
+        }
+        li = li + 1u64
+    }
 }
 
 /// Physics-body count of the live instance (witnesses the has_body wiring
@@ -3064,4 +3585,9 @@ pub fn se_op_play_locked(op: u64) -> bool {
         // the uniformity precedent (R125/R127), one consistent rule.
         || op == SE_OP_ANIM_BLEND
         || op == SE_OP_ANIM_BLEND_CLEAR
+        // Additive-layer authoring joins the lock (Arc D deepening part 9):
+        // same uniformity precedent - creating or removing an additive layer
+        // mid-play would mutate the frozen document.
+        || op == SE_OP_ANIM_ADD_LAYER
+        || op == SE_OP_ANIM_ADD_LAYER_CLEAR
 }

@@ -2477,4 +2477,238 @@ int nh3d_compute_particles_to_texture(const Nh3dHost *h, uint64_t n);
 /// assumption matches the lane.
 int nh3d_compute_particles_view_render(const Nh3dHost *h, uint64_t n, int clear_first);
 
+// ---- Arc C deepening part 4: tiled particle field pass + indirect dispatch -----
+// The compute gap-list items 1+2 post-particles close here: the R128 box-test
+// view's O(count)-texture-loads-PER-FRAGMENT cost (witness-scale only; measured
+// ~27.8 ms/frame at the FULL 32768-particle cap on a 64x64 frame, growing
+// LINEARLY in fragments x count - dead at production frame sizes) is replaced
+// by a TILED FIELD PASS whose per-fragment render cost is O(1) REGARDLESS of
+// population, and the indirect-dispatch mechanism (DispatchWorkgroupsIndirect -
+// GPU-driven particle counts / LOD) is PROVEN end-to-end with a landing variant.
+// Additive: no existing symbol/signature changes; NOTHING is created unless a
+// part-4 entry is first called (neutrality by laziness, the R126-R128 precedent).
+//
+// PHASE-0 PROBE RECORD (wgpu-native v29.0.1, macOS arm64 / real Metal; the
+// throwaway probe preceded ALL shipping code - the house probe-first discipline;
+// each error mode its own process because Path-B aborts kill the process):
+//   - INDIRECT DISPATCH VERDICT: SUPPORTED end-to-end on the vendored build.
+//       * DispatchWorkgroupsIndirect + an args buffer with COPY_DST|INDIRECT
+//         usage: GREEN (a 4-workgroup indirect dispatch ran EXACTLY its threads;
+//         a 512-workgroup dispatch at the full particle cap ran too);
+//       * STORAGE usage on the args buffer: NOT required, harmless when present;
+//       * args x = 0: a VALID NO-OP (counter unchanged);
+//       * OVER-DISPATCH WITHIN LIMITS (args say more workgroups than the kernel
+//         count needs): the kernel's gid.x >= count guard makes it INERT (512
+//         threads dispatched against count=256 wrote EXACTLY 256 elements) -
+//         the guard is load-bearing for the GPU-side-count safety model;
+//       * OVER-LIMIT ARGS (x = 0xFFFFFF, beyond maxComputeWorkgroupsPerDimension):
+//         SILENT NO-OP - NO Path-A error fires, NO work runs (the backend drops
+//         the dispatch). CPU-side validation of the args buffer AT WRITE TIME is
+//         therefore the ONLY defense (a future GPU-side writer must clamp to cap
+//         - documented contract);
+//       * args buffer WITHOUT CopyDst: queueWriteBuffer fires a CAPTURABLE Path-A
+//         validation error SYNCHRONOUSLY at the write (counter+1, process
+//         survives; the dispatch then reads zeroed args = no-op). The landing's
+//         args buffer carries CopyDst|Indirect and every write rides a gated lane;
+//       * incidental re-confirmation: submitting a command buffer from a DIRTY
+//         encode window is Path-B FATAL (a Rust panic at submit aborted the
+//         process) - the R117/R125/R126/R127/R128 counter-gate discipline holds.
+//   - TILED RENDERING SHAPE VERDICTS (the production-path choice):
+//       * option (i) INSTANCED QUADS - FEASIBLE BUT FEATURE-GATED: vertex-stage
+//         STORAGE reads (per-instance offsets via @builtin(instance_index)) are
+//         REJECTED at pipeline creation without the NATIVE-ONLY feature
+//         WGPUNativeFeature_VertexWritableStorage (0x30005; the error names it
+//         exactly - capturable, NON-NULL handle); WITH the feature enabled the
+//         shape is FULLY GREEN (Draw(6 vertices, n instances) with storage-read
+//         per-instance offsets rendered 4/4 quadrant probes EXACTLY). A buffer
+//         bound as STORAGE cannot ALSO be a vertex buffer within one pass
+//         (exclusive usage scope - violated in the probe, Path-B fatal at
+//         submit). The per-instance VERTEX ATTRIBUTE shape (the shipping
+//         nh_draw_instances lane) needs NO feature but requires a CPU upload
+//         per frame (O(count) CPU work - not GPU-driven). NOT CHOSEN: the
+//         feature is native-only (portability risk across the three hosts'
+//         vendor builds, unverifiable here) and the engine's device descriptors
+//         do not request it; documented as the future path for opaque-sprite /
+//         real-geometry consumers.
+//       * option (ii) TILED FIELD PASS - SELECTED: a second compute stage
+//         (one thread per coverage texel, a 1D dispatch of 1024 workgroups over
+//         the FIXED 256x256 field, reading the particle state buffer DIRECTLY -
+//         exact f32, no reconstruction) writes a per-texel coverage flag; the
+//         proven CopyBufferToTexture bridge (single box: 65536 f32 = 256 rows x
+//         1024 bytesPerRow) carries it to a dedicated coverage texture; the view
+//         samples ONCE PER FRAGMENT (O(1) regardless of population). Probe
+//         verdicts: the coverage kernel is ORACLE-EXACT at 8 particles AND at
+//         the FULL 32768 cap (0.3 s for 2.1 billion box tests, counter clean);
+//         the bridged view's frame oracle is EXACT (8 particles -> 72 lit frame
+//         pixels = 8 x 3x3 blocks, matching the hand-derived mapping); a
+//         fragment-stage STORAGE-read view variant (no texture) ALSO validates
+//         green (documented as a future simplification candidate - the texture
+//         path ships for the stronger precedent chain + a witnessable coverage
+//         artifact). Every component was individually proven in R126/R127/R128
+//         or newly proven green here - the strongest precedent chain of the three.
+//       * option (iii) SCREEN-SPACE TILING - REJECTED WITHOUT PROBE (design):
+//         a bounded per-fragment loop needs per-tile particle RANGES, and there
+//         is no range source without sorting/binning (unavailable: no atomics /
+//         reduction in this build's proven surface) or a CPU readback per frame
+//         (defeats GPU-driven). Documented as rejected-by-design.
+//   - CAPACITY SCALING (measured, 64x64 frame, this machine): the OLD box-test
+//     view costs ~2.7 ms at n=130, ~6.6 ms at n=8192, ~27.8 ms at n=32768
+//     (population-dependent delta ~25 ms at cap; LINEAR in fragments x count -
+//     a 1080p frame multiplies the fragment count ~510x, killing the path);
+//     the coverage path costs ~1.5 ms compute at n=1024 rising to ~8.0 ms at
+//     n=32768 (O(field x count), fully GPU-parallel) with the view FLAT at
+//     ~1.6 ms across a 256x population range (the O(1)-per-fragment witness;
+//     the floor is encode+submit+poll overhead). At cap the coverage path is
+//     ~3x cheaper at witness scale and UNBOUNDEDLY better at production frame
+//     sizes (the old view's fragment multiplier never applies to it).
+//
+// CONVENTIONS TABLE (fixed; the part-4 lane conforms to ALL of it):
+//   - COVERAGE KERNEL (kComputeParticlesCoverWgsl): ONE fixed-convention WGSL
+//     source; entry "cs_main" (@workgroup_size(64)); dispatch = EXACTLY 1024
+//     workgroups in X (Y=Z=1) = 65536 threads = ONE PER COVERAGE TEXEL of the
+//     FIXED NH3D_CMP_INTEROP_TEX_DIM^2 = 256x256 field (a 1D dispatch - the
+//     R126/R128 shape, NO new 2D-dispatch surface). Thread i owns texel
+//     (i % 256, i / 256); it loops k in [0, cnt.count), reads particle k's
+//     (x,y) from the particle lane's pos STORAGE BUFFER directly (exact f32 -
+//     the modulation texture's bit reconstruction is NOT needed on the compute
+//     side), box-tests the texel center uv ((tx+0.5)/256, (ty+0.5)/256) against
+//     the dot box (|dx| < cnt.radius && |dy| < cnt.radius - abs+compare only,
+//     no sqrt/FMA, so the CPU oracle is EXACT), and writes the BINARY coverage
+//     flag select(0.0, 1.0, acc > 0.0) to cov[i]. DETERMINISTIC: one writer per
+//     element, fixed loop order, NO atomics (the R128 determinism discipline).
+//     Binding table (group 0): 0 = pos storage read_write (the particle lane's
+//     g_3d_part_pos - the house read_write standardization; genuinely read-only
+//     here but the layout default demands it), 1 = uniform CParams {count: u32,
+//     radius: f32, pad0/pad1: u32} (a 16-byte buffer; radius = the documented
+//     NH3D_PARTICLE_VIEW_RADIUS convention, written per call), 2 = cov storage
+//     read_write (65536 f32).
+//   - COVERAGE TEXTURE (module-owned, g_3d_cov_tex): DEDICATED (NOT the shared
+//     R127 modulation texture - that one carries positions and is invalidated by
+//     the transform bridge; the coverage texture has its OWN lifecycle, so the
+//     coverage view stays live across transform bridges). BGRA8Unorm at
+//     NH3D_CMP_INTEROP_TEX_DIM^2, usage COPY_DST|TEXTURE_BINDING (the bridge's
+//     needs exactly - the R127 modulation-texture pattern). BRIDGE: single-box
+//     CopyBufferToTexture (65536 f32 = 256 rows x bytesPerRow 1024; EVERY texel
+//     written - the full-coverage convention, no stale-texel question).
+//   - COVERAGE VIEW (dedicated entry + pipeline, NOT a mesh-lane variant):
+//     kComputeParticlesCoverViewWgsl - vs_cpv (the R127 full-screen triangle
+//     with the v-flip) + fs_cpv: ONE textureSample per fragment (nearest),
+//     byte-exact f32 reconstruction (u32(c*255+0.5) + bitcast - the R128
+//     truncation-safe form), output vec4(v,v,v,1.0) -> white dots on black.
+//     PER-FRAGMENT COST IS O(1) REGARDLESS OF POPULATION (the arc's headline).
+//     Binding table (group 0): 0 = texture_2d<f32> Float/2D Fragment, 1 =
+//     Filtering sampler Fragment (the nearest-sampler INIT-macro form - the
+//     R127 defect lesson). NO uniform (the view needs none - the coverage field
+//     carries everything). Pass shape: the R127/R128 view-render precedent
+//     (scene target attachment, clear/load per clear_first, NO depth, cull
+//     None; clear_first=1 also clears the light target to black opaque for the
+//     fs_comp passthrough). PIXEL ORACLE (exact, no tolerance): frame pixel
+//     (bx,by) (row-major from the TOP) is lit (255,255,255,255) iff the
+//     coverage texel at the NEAREST-SAMPLING mapping - tx = floor((bx+0.5)*256/
+//     W), ty = floor((by+0.5)*256/H) - holds 1.0, i.e. iff SOME seeded particle
+//     has |((tx+0.5)/256) - x| < radius AND |((ty+0.5)/256) - y| < radius; else
+//     (0,0,0,255). At the 64x64 witness frame the mapping is tx = 4*bx+2,
+//     ty = 4*by+2 (probe-verified: 8 particles -> exactly 72 lit pixels).
+//   - COVER ENTRY GRANULARITY: nh3d_compute_particles_cover takes NO count
+//     parameter (a documented deviation from the R128 view's n): the coverage
+//     pass renders the WHOLE seeded system (count = the seeded count from the
+//     uniform); subset rendering remains available through the R128 box-test
+//     view (witness-scale oracle continuity - BOTH paths ship).
+//   - INDIRECT DISPATCH (nh3d_compute_particles_step_indirect): the step entry's
+//     twin with the dispatch going through a GPU args buffer (usage
+//     COPY_DST|INDIRECT, 16 bytes, {x,y,z} = {ceil(count/64), 1, 1}) instead of
+//     the CPU-side DispatchWorkgroups count. The KERNEL is the R128 integrator
+//     VERBATIM (zero new shader surface; its gid.x >= params.count guard bounds
+//     execution by the uniform count). SAFETY MODEL (the GPU-side-count story):
+//     (1) at THIS landing the args buffer is written CPU-SIDE ONLY (every call
+//     rewrites it from the seeded count) - values are validated BEFORE upload
+//     (the seed guard bounds count <= NH3D_PARTICLE_MAX; ceil is computed C-side
+//     from the same validated value); (2) the kernel guard makes over-dispatch
+//     WITHIN limits inert (probe-proven); (3) over-limit args are a SILENT
+//     no-op (probe-proven) - a FUTURE GPU-side writer (LOD/culling stage
+//     rewriting the args without a CPU round-trip) inherits the guard as the
+//     load-bearing defense and MUST clamp its writes to the cap (documented
+//     contract; the count-uniform pattern stays the CPU-validated source of
+//     truth for the kernel guard). Under-dispatch (args < needed) leaves
+//     particles unintegrated - a logic error visible through the readback, NOT
+//     a memory-safety class.
+//
+// FAILURE CONTRACT (R117/R125/R126/R127/R128 inherited verbatim): the coverage
+// compute lane (module/pipeline/buffers/texture/bind group), the coverage-view
+// lane (sampler/module/pipeline/bind group), and the indirect args buffer are
+// EACH wrapped in the error-counter gate where shader-sensitive (module /
+// pipeline / bind group windows); handles from a dirty window are RELEASED and
+// NEVER used (using one aborts at submit via Path B - probe-verified again in
+// this arc's instancing probe). TWO NEW DISJOINT LATCHES: g_3d_cov_failed
+// (coverage compute + texture) and g_3d_cpv_failed (coverage view); the indirect
+// args buffer keeps its own tiny latch (g_3d_iarg_failed - a CPU-side descriptor
+// creation, NULL = device-loss class). The encode+finish windows of cover /
+// cover_view_render / step_indirect are checked too (the R127 discipline: a
+// dirty Finish releases the handle and NEVER submits it). No knob resets any
+// latch (create-once-use-many; the R126 deviation pattern).
+//
+// CAP-BIT DECISION (round-101..109 precedent): NO new capability bit AND NO new
+// device-callback install site. cover/step_indirect keep the R126 compute-lane
+// prerequisite (an initialized host's device+queue ONLY - render-independent);
+// cover_view_render rides the standard draw-prerequisite class (nh3d_ensure;
+// the hd_ wrapper checks cap bit0 like every other render entry).
+//
+// NEUTRALITY IS ABSOLUTE (by laziness, stronger than a knob): NO part-4 entry
+// creates anything unless first called; consumers that never call them are
+// byte-identical by construction (the section adds static state that initializes
+// to the neutral values + functions no existing path reaches). The coverage
+// lane shares ONLY the particle lane's pos buffer (read-only binding) and the
+// R127/R128 conventions - a particle-free or part-4-free consumer never sees a
+// part-4 resource. scripts/host-depth-check.sh's existing legs (A-Y) never call
+// these entries, so their baselines stay byte-identical; the new part-4 section
+// (Z) runs LAST and pins the lane's own oracles + the neutrality of the render
+// lanes after the part-4 lane ran.
+
+/// Arc C part 4: run the TILED COVERAGE pass for the whole seeded particle
+/// system: ONE compute dispatch (1024 workgroups = one thread per texel of the
+/// fixed 256x256 coverage field; each thread box-tests the field texel center
+/// against EVERY seeded particle's dot) + the single-box CopyBufferToTexture
+/// bridge into the DEDICATED coverage texture, in ONE submit (the R127
+/// same-encoder pattern; fire-and-forget - queue ordering makes the texture
+/// visible to every LATER submit). REQUIRES the particle lane LIVE (a successful
+/// nh3d_compute_particles_seed - the U2-precedent form: called BEFORE any seed
+/// it refuses, never covering undefined state) and an initialized host (device +
+/// queue). FAIL-CLOSED REFUSALS (rc form: 0 = success, 1 = refusal/failure):
+/// NULL host/device/queue, the lane not live, or a latched/failed creation (the
+/// coverage lane OR the shared texture). Creates the coverage resources LAZILY
+/// on the first call (counter-gated; see the section note). Prefer the
+/// hd_compute_particles_cover wrapper. Single-threaded-main assumption matches.
+int nh3d_compute_particles_cover(const Nh3dHost *h);
+
+/// Arc C part 4: render the coverage field into the scene target through the
+/// dedicated coverage-view pipeline - ONE texture sample PER FRAGMENT, O(1)
+/// regardless of population (the arc's headline: the R128 box-test view's
+/// O(count)-per-fragment cost is gone). `clear_first`: the R127/R128 view-render
+/// convention (1 clears the scene attachment to the standing clear value AND the
+/// light target to black opaque; 0 loads them). THE U2-PRECEDENT FAIL-CLOSED
+/// FORM: called BEFORE any successful nh3d_compute_particles_cover (the coverage
+/// texture NULL), the draw REFUSES (rc 1) before creating anything - it never
+/// samples undefined content. FAIL-CLOSED REFUSALS (rc form: 0 = success, 1 =
+/// refusal/failure): NULL host/device/queue/scene_view, clear_first outside
+/// {0,1}, the coverage texture not live, or a latched/failed view-lane creation.
+/// REQUIRES the standard draw-prerequisite class (nh3d_ensure; the hd_ wrapper
+/// checks cap bit0). Prefer the hd_compute_particles_cover_view_render wrapper.
+int nh3d_compute_particles_cover_view_render(const Nh3dHost *h, int clear_first);
+
+/// Arc C part 4: advance the particle system ONE frame through the INDIRECT
+/// dispatch (the step entry's twin: identical validation + semantics, but the
+/// dispatch reads its workgroup count from the GPU args buffer - usage
+/// COPY_DST|INDIRECT - via DispatchWorkgroupsIndirect instead of the CPU-side
+/// count). The kernel is the R128 integrator VERBATIM (its gid.x >= params.count
+/// guard bounds execution by the uniform count - the safety model in the section
+/// note). The args buffer is created LAZILY on the first call (its own latch)
+/// and REWRITTEN from the seeded count on EVERY call (CPU-side validation at
+/// write time - the landing's only-writer contract). FAIL-CLOSED REFUSALS (rc
+/// form: 0 = success, 1 = refusal/failure): the step entry's refusals verbatim
+/// (NULL host/device/queue, the lane NOT LIVE - the pre-seed U2 form, non-finite
+/// parameters, dt <= 0, bounds <= 0) plus a latched/failed args-buffer creation.
+/// REQUIRES an initialized host (device + queue) ONLY. Prefer the
+/// hd_compute_particles_step_indirect wrapper. Single-threaded-main assumption.
+int nh3d_compute_particles_step_indirect(const Nh3dHost *h, float dt, float gx, float gy, float bounds);
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

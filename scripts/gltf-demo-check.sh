@@ -52,6 +52,18 @@
 # grepped on BOTH legs. The KHR scene's BMP travels as [gd] hex5=... for the
 # same cross-leg byte-identity contract.
 #
+# CUBICSPLINE WITNESSES (Arc A deepening part 5): the GD6 cube GLB imports
+# with its CUBICSPLINE sampler flagged (C1 cubic-import); at t=0.5 the
+# animated corner lands at the numpy-f32 oracle position EXACTLY while the
+# LINEAR-twin corner position stays absent (C2 cubic-mid - the interpolation
+# genuinely differs from LINEAR at the pinned midtime); the t=0 top-face-
+# center region's ink count CHANGES across frames t=0/t=1 (C3a cubic-motion,
+# shell-side arithmetic: rc0 > 0 && rc0 != rc1) AND the cubic t=0.5 render
+# BYTE-DIFFERS from the LINEAR-twin t=0.5 render (C3b cubic-lindiff);
+# re-render byte-identical + t=0 != t=1 (C4 cubic-det) - grepped on BOTH
+# legs. The cubic scene's BMP (t=1 endpoint frame) travels as [gd] hex6=...
+# for the same cross-leg byte-identity contract.
+#
 # GPU LEG (third build, native-only): gltf.demo.gpu.main uploads the decoded
 # pixels through nh_upload_atlas, draws through the host 3D mesh lane (which
 # samples the uploaded texture per-fragment), composites and reads the
@@ -144,6 +156,26 @@ NB5=$(sed -n 's/^\[gd\] bmp5-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
 [ -n "$NB5" ] || { echo "FAIL: native bmp5-bytes line missing"; exit 1; }
 FS5=$(wc -c < "$WORK/gltf_demo_khr.bmp" | tr -d ' ')
 [ "$FS5" = "$NB5" ] || { echo "FAIL: KHR bmp file size $FS5 != declared $NB5"; exit 1; }
+# ---- CUBICSPLINE witnesses (C1-C4, native leg) ----
+grep -q "\[gd\] cubic-import=true nodes=1/1 meshes=1/1 anims=1/1 cubic-flag=true" "$WORK/native.out" || { echo "FAIL: cubic import shape + parse acceptance"; exit 1; }
+grep -q "\[gd\] cubic-mid=true" "$WORK/native.out" || { echo "FAIL: cubic mid-time corner oracle"; exit 1; }
+grep -q "\[gd\] cubic-motion=true r-top=(\([0-9]\+\),\([0-9]\+\))" "$WORK/native.out" || { echo "FAIL: cubic motion region counts"; exit 1; }
+# Shell-side arithmetic on the region counts (the binary prints them; the
+# motion claim is re-derived here independently): rc0 > 0, rc0 != rc1.
+CM=$(sed -nE 's/^\[gd\] cubic-motion=true r-top=\(([0-9]+),([0-9]+)\).*$/\1 \2/p' "$WORK/native.out")
+[ -n "$CM" ] || { echo "FAIL: cubic-motion counts line missing"; exit 1; }
+set -- $CM
+RC0=$1; RC1=$2
+[ "$RC0" -gt 0 ] || { echo "FAIL: cubic probe region not inked at t=0 ($RC0)"; exit 1; }
+[ "$RC1" != "$RC0" ] || { echo "FAIL: cubic probe region count unchanged across frames"; exit 1; }
+grep -q "\[gd\] cubic-lindiff=true" "$WORK/native.out" || { echo "FAIL: cubic-vs-LINEAR render difference"; exit 1; }
+grep -q "\[gd\] cubic-det=true" "$WORK/native.out" || { echo "FAIL: cubic determinism"; exit 1; }
+grep -q "\[gd\] bmp6=written" "$WORK/native.out" || { echo "FAIL: cubic BMP export missing"; exit 1; }
+test -s "$WORK/gltf_demo_cubic.bmp" || { echo "FAIL: gltf_demo_cubic.bmp missing"; exit 1; }
+NB6=$(sed -n 's/^\[gd\] bmp6-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
+[ -n "$NB6" ] || { echo "FAIL: native bmp6-bytes line missing"; exit 1; }
+FS6=$(wc -c < "$WORK/gltf_demo_cubic.bmp" | tr -d ' ')
+[ "$FS6" = "$NB6" ] || { echo "FAIL: cubic bmp file size $FS6 != declared $NB6"; exit 1; }
 
 # wasip1 dual-build leg (skin-demo template): the import+render pipeline is
 # timing-free and host-free - no std.perf/clock, no filesystem, no argv - and
@@ -186,6 +218,12 @@ grep -q "\[gd\] khr-uvbake=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 baked 
 grep -q "\[gd\] khr-shift=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 UV-transform content shift"; exit 1; }
 grep -q "\[gd\] khr-emissive=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 emissive strength arithmetic"; exit 1; }
 grep -q "\[gd\] khr-unlit=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 unlit flag stored+reported"; exit 1; }
+grep -q "\[gd\] bmp6=memory" "$WORK/wasi.out" || { echo "FAIL: wasip1 in-memory cubic leg marker missing"; exit 1; }
+grep -q "\[gd\] cubic-import=true nodes=1/1 meshes=1/1 anims=1/1 cubic-flag=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic import shape"; exit 1; }
+grep -q "\[gd\] cubic-mid=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic mid-time corner oracle"; exit 1; }
+grep -q "\[gd\] cubic-motion=true r-top=(\([0-9]\+\),\([0-9]\+\))" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic motion region counts"; exit 1; }
+grep -q "\[gd\] cubic-lindiff=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic-vs-LINEAR render difference"; exit 1; }
+grep -q "\[gd\] cubic-det=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic determinism"; exit 1; }
 
 # Cross-leg byte identity: extract each leg's raw hex payload and compare
 # literally (a one-byte divergence anywhere fails loudly). Also pin the
@@ -225,6 +263,13 @@ WHEX5=$(sed -n "s/^\[gd\] hex5=\(.*\)$/\1/p" "$WORK/wasi.out")
 [ -n "$WHEX5" ] || { echo "FAIL: wasip1 hex5 payload missing"; exit 1; }
 [ "$NHEX5" = "$WHEX5" ] || { echo "FAIL: KHR BMP bytes diverge across legs"; exit 1; }
 [ "${#NHEX5}" = "$((NB5 * 2))" ] || { echo "FAIL: hex5 payload length != 2x declared bmp5-bytes"; exit 1; }
+# Cubic-scene BMP: same cross-leg identity contract (hex6).
+NHEX6=$(sed -n "s/^\[gd\] hex6=\(.*\)$/\1/p" "$WORK/native.out")
+WHEX6=$(sed -n "s/^\[gd\] hex6=\(.*\)$/\1/p" "$WORK/wasi.out")
+[ -n "$NHEX6" ] || { echo "FAIL: native hex6 payload missing"; exit 1; }
+[ -n "$WHEX6" ] || { echo "FAIL: wasip1 hex6 payload missing"; exit 1; }
+[ "$NHEX6" = "$WHEX6" ] || { echo "FAIL: cubic BMP bytes diverge across legs"; exit 1; }
+[ "${#NHEX6}" = "$((NB6 * 2))" ] || { echo "FAIL: hex6 payload length != 2x declared bmp6-bytes"; exit 1; }
 
 # ---- GPU leg (native-only): decoded pixels -> nh_upload_atlas -> GPU mesh
 # lane samples them -> composite -> readback proves the quadrant colors.
@@ -243,4 +288,4 @@ grep -q "\[gdg\] draw=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg mesh draw"; ex
 grep -q "\[gdg\] quads=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg sampled-texture pixels"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR scene) + GPU leg green (upload -> sampled render)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR and CUBICSPLINE scenes) + GPU leg green (upload -> sampled render)"

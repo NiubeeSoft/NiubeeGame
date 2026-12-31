@@ -689,6 +689,42 @@ extern service NiubeeDepth3d {
     /// prerequisite class (cap bit0); prefer the hd_compute_particles_view_render
     /// wrapper. Returns 0 on success, 1 on refusal.
     fn nh3d_compute_particles_view_render_3d(n: u64, clear_first: i32) -> i32 = "nh3d_compute_particles_view_render_3d"
+    /// Arc C part 4: run the TILED COVERAGE pass for the whole seeded particle
+    /// system (ONE compute dispatch of EXACTLY 1024 workgroups = one thread per
+    /// texel of the fixed 256x256 coverage field + the single-box bridge into
+    /// the DEDICATED coverage texture, in ONE submit; the per-fragment render
+    /// cost downstream is O(1) regardless of population). REQUIRES the particle
+    /// lane LIVE (a successful nh3d_compute_particles_seed_3d - the U2-precedent
+    /// form: called BEFORE any seed it refuses). FAIL-CLOSED (documented rc
+    /// form: 0 = success, 1 = refusal/failure): unready host, the lane not
+    /// live, or a latched/failed creation. REQUIRES an initialized host (device
+    /// + queue) ONLY - independent of the render-lane resources (no cap bit);
+    /// prefer the hd_compute_particles_cover wrapper.
+    fn nh3d_compute_particles_cover_3d() -> i32 = "nh3d_compute_particles_cover_3d"
+    /// Arc C part 4: render the coverage field into the scene target through
+    /// the dedicated coverage-view pipeline - ONE texture sample PER FRAGMENT,
+    /// O(1) regardless of population (the arc's headline). `clear_first`: the
+    /// R127/R128 view-render convention (1 clears the scene attachment to the
+    /// standing clear value AND the light target to black opaque; 0 loads them).
+    /// FAIL-CLOSED (rc form: 0 = success, 1 = refusal/failure): unready host,
+    /// clear_first outside {0,1}, the coverage texture NOT LIVE (called BEFORE
+    /// any successful nh3d_compute_particles_cover_3d - the U2-precedent form),
+    /// or a latched/failed view-lane creation. REQUIRES the standard draw-
+    /// prerequisite class (cap bit0); prefer the
+    /// hd_compute_particles_cover_view_render wrapper. Returns 0 on success,
+    /// 1 on refusal.
+    fn nh3d_compute_particles_cover_view_render_3d(clear_first: i32) -> i32 = "nh3d_compute_particles_cover_view_render_3d"
+    /// Arc C part 4: advance the particle system ONE frame through the INDIRECT
+    /// dispatch (the step entry's twin: identical validation + semantics, but
+    /// the dispatch reads its workgroup count from the GPU args buffer via
+    /// DispatchWorkgroupsIndirect; the args are rewritten from the seeded count
+    /// on EVERY call - CPU-side validation at write time; the kernel is the R128
+    /// integrator VERBATIM). FAIL-CLOSED (rc form: 0 = success, 1 =
+    /// refusal/failure): unready host, the particle lane NOT LIVE (the pre-seed
+    /// U2 form), non-finite parameters, dt <= 0, bounds <= 0, or a latched/
+    /// failed args-buffer creation. REQUIRES an initialized host (device +
+    /// queue) ONLY; prefer the hd_compute_particles_step_indirect wrapper.
+    fn nh3d_compute_particles_step_indirect_3d(dt: f32, gx: f32, gy: f32, bounds: f32) -> i32 = "nh3d_compute_particles_step_indirect_3d"
 }
 
 extern service NiubeePad {

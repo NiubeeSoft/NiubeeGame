@@ -68,6 +68,9 @@ namespace niubee.runtime
 /// human text by whoever renders them (this layer stays host/tool agnostic).
 @derive(Copy) pub struct SiDiag {
     /// 0 dangling parent, 1 duplicate name, 2 mesh out of range, 3 bad prop node.
+    /// 4 bad anim (clip index), 5 bad blend (blend index - Arc D deepening
+    /// part 8), 6 bad add-layer (add-layer index - Arc D deepening part 9;
+    /// the code-4/code-5 convention extended, never mixed).
     pub code: u64
     pub node: u64
 }
@@ -247,6 +250,64 @@ pub const SE_EASE_MAX: u64 = 4u64
     pub ease: Option<u64> = .None
 }
 
+/// One ADDITIVE LAYER descriptor (Arc D deepening part 9): composes a layer
+/// clip ONTO a base clip on the SAME node as base + weight * (layer -
+/// reference), where the reference is an EXPLICIT ANCHOR POSE - the named
+/// reference clip sampled at the PINNED ref_time. The reference term is the
+/// load-bearing piece: without it ("delta = layer - base sample") the
+/// composition degenerates to crossfade reparameterized (the R128 sketch's
+/// warning - base + w*(layer - base) IS the lerp the blend arc already has).
+/// Playback semantics (documented on se_anim_apply_play's additive pass):
+/// every channel where base, layer AND reference all carry usable tracks
+/// composes through the additive kernels (scalar add / quaternion delta
+/// composition); channels missing in ANY of the three clips pass through as
+/// the base clip's ordinary sample (the R128 pass-through discipline
+/// generalized - the layer never touches them). The weight is CONSTANT
+/// (no window ramp; windowed additive fades are a documented follow-up).
+/// Scalar channels ADD (base + w*delta); rotation channels compose through
+/// quaternion DELTA multiplication (q_out = q_base * slerp(identity,
+/// q_layer * conj(q_reference), w), normalized - NEVER component addition,
+/// which breaks the unit invariant; see se_add_quat for the full contract).
+///
+/// Persistence shape decision (separate list, option (b) of the design
+/// brief): additive layers live in their OWN SceneDoc list rather than
+/// overloading SiBlend with a mode flag - the two descriptors have different
+/// arities and semantics (window crossfade vs constant-weight anchored
+/// delta), and the separate list gets its own diagnostic code (6 =
+/// bad-addlayer, the code-4/code-5 precedent extended) so the validation
+/// gates, cascades and timeline display stay cleanly separated. The declared
+/// default additive field follows the R124 anims / R128 blends precedent
+/// exactly: old documents (no "addlayers" key) decode leniently with EMPTY
+/// add-layers, no version bump, si_load_migrated untouched.
+@derive(std.Json) pub struct SiAddLayer {
+    /// Target node NAME ("" never validates: the node must exist).
+    pub node: str = ""
+    /// Base clip name (the source the layer composes ONTO); must be owned
+    /// by `node`. Must DIFFER from `layer` (authoring refuses self-layers;
+    /// the validation gate refuses hand-edited ones).
+    pub base: str = ""
+    /// Layer clip name (the additive source); must be owned by `node`.
+    /// MAY equal `reference` (the zero-delta degenerate case - legal data
+    /// the sampling fast paths resolve to pure base bit-exactly).
+    pub layer: str = ""
+    /// Reference clip name (the anchor pose's clip); must be owned by
+    /// `node`. MAY equal `base` (the classic idle+wave idiom: the base IS
+    /// the reference pose, so w=1 reproduces the layer's authored pose).
+    pub reference: str = ""
+    /// Pinned reference time, ABSOLUTE seconds (>= 0, finite): the
+    /// reference clip samples HERE through its own se_anim_time_at
+    /// loop-wrap/clamp-hold kernel for EVERY play time - the anchor pose is
+    /// static (a named pose drawn from the clip system, option (a) of the
+    /// reference-representation decision).
+    pub ref_time: f32 = 0.0f32
+    /// Additive weight (finite, >= 0; negative weights refuse fail-closed
+    /// at the op and the code-6 gate - the domain stays [0, inf) so the
+    /// w = 0 identity fast path is the ONLY zero-weight form). w = 0 is the
+    /// pure-base identity (bit-exact); w > 1 over-drives the delta and
+    /// fractional w scales it (both legal authored shapes, documented).
+    pub weight: f32 = 1.0f32
+}
+
 @derive(std.Json) pub struct SceneDoc {
     pub version: u64 = 2u64
     pub nodes: Vec<SiNode>
@@ -270,6 +331,14 @@ pub const SE_EASE_MAX: u64 = 4u64
     /// neutrality is structural, not arithmetic); si_doc_new / the v1/v2
     /// upgrade paths need NO change (partial literals take the default).
     pub blends: Vec<SiBlend> = Vec.new<SiBlend>()
+    /// Additive layer descriptors (Arc D deepening part 9; empty by
+    /// default). SAME additive-field story as anims/blends: old documents
+    /// (no "addlayers" key) decode leniently with EMPTY add-layers and
+    /// sample bit-identically (the additive pass in se_anim_apply_play
+    /// early-returns on the empty list - neutrality is structural); si_doc_new
+    /// / the v1/v2 upgrade paths need NO change (partial literals take the
+    /// default).
+    pub addlayers: Vec<SiAddLayer> = Vec.new<SiAddLayer>()
 }
 
 pub fn si_doc_new() -> SceneDoc {
@@ -538,6 +607,57 @@ pub fn si_validate(d: SceneDoc) -> Vec<SiDiag> {
         if bl.ease is .Some(ev) { if ev > SE_EASE_MAX { bad = true } }
         if bad { diags.push(SiDiag { code: 5u64, node: bi }) }
         bi = bi + 1u64
+    }
+    // Additive layers (Arc D deepening part 9): code 6 = bad-addlayer, with
+    // SiDiag.node carrying the ADD-LAYER index (the offending record - the
+    // code-4/code-5 convention extended, never mixed). Every form below is
+    // unreachable through the authoring grammar (se_anim_addlayer refuses at
+    // the door), so this gate exists for HAND-EDITED documents: fail-closed
+    // means play never starts on a malformed additive layer (se_play_begin
+    // gates on se_valid). The loop only runs over d.addlayers - documents
+    // without add-layers produce byte-identical diagnostics to the pre-field
+    // behavior. NOTE: layer == reference is LEGAL data here (the zero-delta
+    // degenerate case the sampling fast paths resolve to pure base
+    // bit-exactly - the guard is a SAMPLING-level witness, not a refusal);
+    // only base == layer refuses (the self-layer form).
+    let li = 0u64
+    while li < d.addlayers.len() {
+        let al = d.addlayers[li]
+        let bad = false
+        // Empty names or unknown target node.
+        if al.node.len() == 0u64 || al.base.len() == 0u64 || al.layer.len() == 0u64 || al.reference.len() == 0u64 { bad = true }
+        if se_find(d, al.node.clone()).is_none() { bad = true }
+        // All three clips must exist ON THE NODE (the composition's whole
+        // point: base drives the surface, layer supplies the delta,
+        // reference anchors it).
+        if se_anim_find(d, al.node.clone(), al.base.clone()).is_none() { bad = true }
+        if se_anim_find(d, al.node.clone(), al.layer.clone()).is_none() { bad = true }
+        if se_anim_find(d, al.node.clone(), al.reference.clone()).is_none() { bad = true }
+        // Self-layer refuses (base == layer; the blend self-pair precedent
+        // - one domain, three gates: parse whitelist / authoring op /
+        // validation gate). layer == reference and base == reference stay
+        // LEGAL (see the note above).
+        if al.base == al.layer { bad = true }
+        // Duplicate (node, base, layer) triple against an EARLIER add-layer
+        // (the duplicate-blend precedent).
+        let dj = 0u64
+        while dj < li {
+            let ob = d.addlayers[dj]
+            if ob.node == al.node && ob.base == al.base && ob.layer == al.layer { bad = true }
+            dj = dj + 1u64
+        }
+        // Reference-time shape: >= 0 finite (the finiteness convention:
+        // (v-v)==0 holds for finite values only). Negative ref_time parses
+        // as legal SHAPE through the grammar but refuses here (the animseek
+        // responsibility split: parse fail-closed on shape, gates on
+        // semantics).
+        if al.ref_time < 0.0f32 || (al.ref_time - al.ref_time) != 0.0f32 { bad = true }
+        // Weight shape: finite AND non-negative (the domain decision: the
+        // w = 0 identity fast path stays the ONLY zero-weight form; negative
+        // weights refuse fail-closed).
+        if al.weight < 0.0f32 || (al.weight - al.weight) != 0.0f32 { bad = true }
+        if bad { diags.push(SiDiag { code: 6u64, node: li }) }
+        li = li + 1u64
     }
     return diags
 }

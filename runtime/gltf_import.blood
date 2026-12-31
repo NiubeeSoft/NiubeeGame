@@ -55,6 +55,9 @@ namespace niubee.runtime
 //      with no morph targets to drive), malformed morph structures
 //      (GLTF_E_MORPH), malformed curated-extension payloads
 //      (GLTF_E_EXT_PAYLOAD), every structural error below.
+//      (Part 5 update: MALFORMED sparse accessors refuse - well-formed ones
+//      materialize dense at build time; CUBICSPLINE samplers are ACCEPTED -
+//      only malformed cubic payloads refuse.)
 //
 // ---------------------------------------------------------------------------
 // DEFERRALS (v1, documented - follow-up candidates)
@@ -127,17 +130,17 @@ namespace niubee.runtime
 // - Skins/animations (LANDED in the skin+animation deepening): skins parse,
 //   validate and resolve (joints remapped to OUTPUT-space node indices,
 //   inverseBindMatrices decoded - identity default when absent); animations
-//   parse into samplers (LINEAR + STEP) + channels (translation/rotation/
-//   scale/weights) and are sampled on demand (gltf_pose_at /
+//   parse into samplers (LINEAR + STEP + CUBICSPLINE - part 5 landed the
+//   cubic Hermite interpolation; see the SAMPLING SEMANTICS banner) +
+//   channels (translation/rotation/scale/weights) and are sampled on demand
+//   (gltf_pose_at /
 //   gltf_skinned_world_meshes / gltf_pose_world_meshes) with CPU
 //   linear-blend skinning baked into the mesh buffer path. Morph targets
 //   LANDED in the morph deepening (see the morph section below). STILL OUT:
-//   CUBICSPLINE interpolation (refuses GLTF_E_ANIMATION - loud deferral
-//   mirroring the non-PNG texture refusal), TANGENT morph deltas (recognized
-//   + reported, NOT applied - the mesh lane carries no tangents at all, so
-//   the base TANGENT attribute is ignored-with-report too), GPU morphing/
-//   skinning (CPU bake only; a GPU path would need host changes - zero-host
-//   is this arc's contract).
+//   TANGENT morph deltas (recognized + reported, NOT applied - the mesh lane
+//   carries no tangents at all, so the base TANGENT attribute is
+//   ignored-with-report too), GPU morphing/skinning (CPU bake only; a GPU
+//   path would need host changes - zero-host is this arc's contract).
 // - Morph scope decisions (morph arc, documented): POSITION + NORMAL delta
 //   application only; target capacity cap GLTF_MORPH_MAX_TARGETS (64) with
 //   fail-closed overflow (blend cost is O(verts x targets); 64 covers
@@ -162,7 +165,19 @@ namespace niubee.runtime
 //   setup absorbs it). Assets whose mesh node carries a non-identity bind-
 //   time world transform render displaced unless the exporter bakes it into
 //   the ibm (documented constraint; the witnessed assets use identity).
-// - Sparse accessors refuse (GLTF_E_SPARSE).
+// - Sparse accessors (LANDED part 5): {count, indices, values} parse +
+//   validate (indices SCALAR unsigned-int type, values componentType matches
+//   the parent, index values in range, count consistency, spans checked) and
+//   MATERIALIZE DENSE at build time (gt_materialize_sparse expands the
+//   sparse payload into a fresh owned buffer + bufferView BEFORE any
+//   consumer reads it - every downstream path stays byte-for-byte the plain
+//   dense path, zero consumer changes). Malformed sparse payloads refuse
+//   GLTF_E_SPARSE (the code's meaning evolved from "sparse present" to
+//   "malformed sparse"; well-formed sparse imports intact). Deliberate
+//   strictnesses (documented): sparse.count <= accessor count enforced;
+//   indices bufferView must be tightly packed (byteStride illegal on index
+//   streams - the primitive-indices rule); unknown keys inside the sparse/
+//   indices/values objects refuse (curated-payload discipline).
 // - Primitive modes other than TRIANGLES (4) refuse (GLTF_E_MODE): the mesh
 //   lane renders triangles only, so POINTS (0), LINES (1), LINE_LOOP (2),
 //   LINE_STRIP (3), TRIANGLE_STRIP (5), TRIANGLE_FAN (6) and unknown enums
@@ -246,7 +261,15 @@ namespace niubee.runtime
 //   8  GLTF_E_ACCESSOR    accessor span overflows its bufferView / bad bv ref
 //   9  GLTF_E_COMPONENT   unsupported componentType for the role
 //  10  GLTF_E_ATYPE       unsupported accessor type / dimension mismatch
-//  11  GLTF_E_SPARSE      sparse accessor present (OUT v1)
+//  11  GLTF_E_SPARSE      malformed sparse accessor (part 5: the code's
+//                         meaning evolved from "sparse present (OUT v1)" to
+//                         "malformed sparse": missing/invalid count,
+//                         indices/values structure or roles (indices must be
+//                         SCALAR unsigned-int; values componentType must
+//                         match the parent), count inconsistencies, span
+//                         overflows, OOR index values, unknown keys inside
+//                         the sparse objects. Well-formed sparse accessors
+//                         MATERIALIZE DENSE at build and import intact.)
 //  12  GLTF_E_MODE        non-TRIANGLES primitive mode (spec enums 0-3, 5-6
 //                         or unknown values; an ABSENT mode defaults to
 //                         TRIANGLES per spec and is ACCEPTED)
@@ -292,7 +315,11 @@ namespace niubee.runtime
 //                         VEC4, weights paths demand componentCount == the
 //                         target node's morph target count), count mismatch,
 //                         non-monotonic or non-finite times, unknown or
-//                         CUBICSPLINE interpolation (deferred - loud),
+//                         CUBICSPLINE interpolation with a malformed payload
+//                         (part 5: the enum itself is ACCEPTED - cubic
+//                         Hermite sampling landed; what refuses here is an
+//                         output count that is not 3x the input count and
+//                         non-finite tangent bytes),
 //                         channel sampler/target OOR, bad target path enum,
 //                         weights channel with no morph targets to drive
 //                         (meshless target node / target-less mesh /
@@ -463,14 +490,23 @@ pub struct GltfSkin {
 }
 
 /// One parsed animation sampler: key times (non-decreasing, validated) +
-/// interleaved output values (times.len() * ncomp, stride ncomp). step=true
-/// => STEP interpolation (hold-left); false => LINEAR. CUBICSPLINE never
-/// reaches this record (refused at parse time - documented deferral).
+/// interleaved output values. LINEAR/STEP: times.len() * ncomp values
+/// (stride ncomp); step=true => STEP (hold-left), false => LINEAR.
+/// CUBICSPLINE (part 5): cubic=true lays out THREE entries per key per
+/// component - [inTangent, value, outTangent] interleaved per key, so
+/// vals.len() == times.len() * 3 * ncomp (key k's slot bases: in at
+/// k*3n, value at k*3n+n, out at k*3n+2n). The two flags are mutually
+/// exclusive (parse guarantees).
 pub struct GltfSamp {
     pub times: Vec<f32>
     pub vals: Vec<f32>
     pub ncomp: u64
     pub step: bool
+    /// CUBICSPLINE interpolation flag (part 5): true => the vals stream
+    /// carries the per-key [inTangent, value, outTangent] triples and
+    /// sampling evaluates the pinned cubic Hermite segments. Mutually
+    /// exclusive with `step` (parse guarantees).
+    pub cubic: bool
 }
 
 /// One parsed animation channel. path: 0 translation, 1 rotation, 2 scale,
@@ -613,6 +649,28 @@ struct GtAcc {
     pub norm: bool
 }
 
+/// One accessor's sparse representation (part 5), PARALLEL to the accs
+/// table (one entry per accessor; count < 0 = dense/absent). Kept OUT of
+/// GtAcc so the hot accessor record stays under the Copy-size lint limit
+/// and the sparse concern stays isolated: only gt_materialize_sparse ever
+/// reads these; every downstream consumer sees the plain dense path.
+/// Roles/ranges validated at parse (GLTF_E_SPARSE class).
+@derive(Copy)
+struct GtSpars {
+    /// sparse.count (-1 = absent/dense).
+    pub count: i64
+    /// indices bufferView index (SCALAR unsigned-int stream).
+    pub ibv: i64
+    /// indices byteOffset within its bufferView.
+    pub ibo: u64
+    /// indices componentType (5121/5123/5125 - parse-enforced).
+    pub ict: u64
+    /// values bufferView index (parent-wide elements, attribute-style).
+    pub vbv: i64
+    /// values byteOffset within its bufferView.
+    pub vo: u64
+}
+
 /// One parsed morph target delta reference (morph arc). POSITION/NORMAL are
 /// the applied delta roles (-1 = absent -> zero stream for that role); any
 /// other key in a target object (TANGENT deltas, unknown keys) counts toward
@@ -694,6 +752,8 @@ struct GtSampRef {
     pub input: i64
     pub output: i64
     pub step: bool
+    /// CUBICSPLINE enum seen at parse (part 5; the R125-era refusal flipped).
+    pub cubic: bool
 }
 
 /// One parsed animation channel (SOURCE-space target node).
@@ -760,6 +820,9 @@ struct GtParsed {
     pub bufs: Vec<GtBuf>
     pub bvs: Vec<GtBv>
     pub accs: Vec<GtAcc>
+    /// Sparse representations PARALLEL to accs (part 5; one entry per
+    /// accessor, count < 0 = dense). Consumed once by gt_materialize_sparse.
+    pub sparses: Vec<GtSpars>
     pub meshes: Vec<GtMeshRaw>
     pub nodes: Vec<GtNodeRaw>
     pub mats: Vec<GltfMat>
@@ -1659,6 +1722,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
     }
     // ---- accessors ----
     let accs = Vec.new<GtAcc>()
+    let sparses = Vec.new<GtSpars>()
     let acn = root.get("accessors")
     if acn.is_some() {
         if acn is .Some(aarr) {
@@ -1676,11 +1740,6 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                 }
                 if en is .Some(entry) {
                     if gt_obj_ext_refuse(entry, mut err) { return .None }
-                    // Sparse accessors: OUT v1 (fail-closed).
-                    if entry.get("sparse").is_some() {
-                        err = GLTF_E_SPARSE
-                        return .None
-                    }
                     let bref = gt_i64f(entry, "bufferView", -1i64, mut err)
                     if gt_fail(err) { return .None }
                     if bref < 0i64 {
@@ -1703,7 +1762,249 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                         err = GLTF_E_ATYPE
                         return .None
                     }
+                    // Sparse accessors (part 5 - the R124-era blanket refusal
+                    // flipped): structure + roles validate HERE (GLTF_E_SPARSE
+                    // class throughout; container errors inside the sparse
+                    // objects stay in the class too - the sparse domain owns
+                    // them); the dense expansion happens in build
+                    // (gt_materialize_sparse) so every consumer reads the
+                    // plain dense path unchanged. Well-formed sparse imports
+                    // intact; malformed refuses fail-closed.
+                    let sp_count = -1i64
+                    let sp_ibv = -1i64
+                    let sp_ibo = 0u64
+                    let sp_ict = 0u64
+                    let sp_vbv = -1i64
+                    let sp_vo = 0u64
+                    let spn = entry.get("sparse")
+                    if spn.is_some() {
+                        if spn is .Some(svn) {
+                            if !svn.is_object() {
+                                err = GLTF_E_SPARSE
+                                return .None
+                            }
+                            // Unknown keys inside the sparse object refuse
+                            // (curated-payload discipline; the spec defines
+                            // count/indices/values ONLY).
+                            let sfs = svn.fields()
+                            let sf = sfs.next(svn)
+                            while sf is .Some(sff) {
+                                if gt_fail(err) { return .None }
+                                let skey = sff.key_str()
+                                if skey != "count" && skey != "indices" && skey != "values" {
+                                    err = GLTF_E_SPARSE
+                                    return .None
+                                }
+                                sf = sfs.next(svn)
+                            }
+                            // count: required (number of replaced elements).
+                            let cv = svn.get("count")
+                            if cv.is_none() {
+                                err = GLTF_E_SPARSE
+                                return .None
+                            }
+                            let sc = 0u64
+                            if cv is .Some(cvn) {
+                                let cval = cvn.as_u64()
+                                if cval.is_none() {
+                                    err = GLTF_E_SPARSE
+                                    return .None
+                                }
+                                if cval is .Some(x) { sc = x }
+                            }
+                            if sc > count {
+                                // Cannot replace more elements than exist
+                                // (fail-closed gate; documented strictness -
+                                // a zero count is accepted as a no-op).
+                                err = GLTF_E_SPARSE
+                                return .None
+                            }
+                            // indices: required object {bufferView, byteOffset,
+                            // componentType, count?} - SCALAR unsigned-int.
+                            let iv = svn.get("indices")
+                            if iv.is_none() {
+                                err = GLTF_E_SPARSE
+                                return .None
+                            }
+                            if iv is .Some(ivn) {
+                                if !ivn.is_object() {
+                                    err = GLTF_E_SPARSE
+                                    return .None
+                                }
+                                let ifs = ivn.fields()
+                                let ifst = ifs.next(ivn)
+                                while ifst is .Some(ifld) {
+                                    if gt_fail(err) { return .None }
+                                    let ikey = ifld.key_str()
+                                    if ikey != "bufferView" && ikey != "byteOffset" && ikey != "componentType" && ikey != "count" {
+                                        err = GLTF_E_SPARSE
+                                        return .None
+                                    }
+                                    ifst = ifs.next(ivn)
+                                }
+                                let bvv = ivn.get("bufferView")
+                                if bvv.is_none() {
+                                    err = GLTF_E_SPARSE
+                                    return .None
+                                }
+                                if bvv is .Some(bvvn) {
+                                    let bvval = bvvn.as_i64()
+                                    if bvval.is_none() {
+                                        err = GLTF_E_SPARSE
+                                        return .None
+                                    }
+                                    if bvval is .Some(x) {
+                                        if x < 0i64 || x.to_u64() >= bvs.len() {
+                                            err = GLTF_E_SPARSE
+                                            return .None
+                                        }
+                                        sp_ibv = x
+                                    }
+                                }
+                                let bov = ivn.get("byteOffset")
+                                if bov.is_some() {
+                                    if bov is .Some(bovn) {
+                                        let boval = bovn.as_u64()
+                                        if boval.is_none() {
+                                            err = GLTF_E_SPARSE
+                                            return .None
+                                        }
+                                        if boval is .Some(x) { sp_ibo = x }
+                                    }
+                                }
+                                let bct = ivn.get("componentType")
+                                if bct.is_none() {
+                                    err = GLTF_E_SPARSE
+                                    return .None
+                                }
+                                if bct is .Some(bctn) {
+                                    let bctval = bctn.as_u64()
+                                    if bctval.is_none() {
+                                        err = GLTF_E_SPARSE
+                                        return .None
+                                    }
+                                    if bctval is .Some(x) {
+                                        // Indices MUST be unsigned-int scalar
+                                        // (spec roles; signed/FLOAT refuse).
+                                        if x != 5121u64 && x != 5123u64 && x != 5125u64 {
+                                            err = GLTF_E_SPARSE
+                                            return .None
+                                        }
+                                        sp_ict = x
+                                    }
+                                }
+                                let bic = ivn.get("count")
+                                if bic.is_some() {
+                                    if bic is .Some(bicn) {
+                                        let bicval = bicn.as_u64()
+                                        if bicval.is_none() {
+                                            err = GLTF_E_SPARSE
+                                            return .None
+                                        }
+                                        if bicval is .Some(x) {
+                                            if x != sc {
+                                                err = GLTF_E_SPARSE
+                                                return .None
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            // values: required object {bufferView, byteOffset,
+                            // componentType?, count?} - parent-wide elements.
+                            let vv = svn.get("values")
+                            if vv.is_none() {
+                                err = GLTF_E_SPARSE
+                                return .None
+                            }
+                            if vv is .Some(vvn) {
+                                if !vvn.is_object() {
+                                    err = GLTF_E_SPARSE
+                                    return .None
+                                }
+                                let vfs = vvn.fields()
+                                let vf = vfs.next(vvn)
+                                while vf is .Some(vff) {
+                                    if gt_fail(err) { return .None }
+                                    let vkey = vff.key_str()
+                                    if vkey != "bufferView" && vkey != "byteOffset" && vkey != "componentType" && vkey != "count" {
+                                        err = GLTF_E_SPARSE
+                                        return .None
+                                    }
+                                    vf = vfs.next(vvn)
+                                }
+                                let vvb = vvn.get("bufferView")
+                                if vvb.is_none() {
+                                    err = GLTF_E_SPARSE
+                                    return .None
+                                }
+                                if vvb is .Some(vvbn) {
+                                    let vbvval = vvbn.as_i64()
+                                    if vbvval.is_none() {
+                                        err = GLTF_E_SPARSE
+                                        return .None
+                                    }
+                                    if vbvval is .Some(x) {
+                                        if x < 0i64 || x.to_u64() >= bvs.len() {
+                                            err = GLTF_E_SPARSE
+                                            return .None
+                                        }
+                                        sp_vbv = x
+                                    }
+                                }
+                                let vbo = vvn.get("byteOffset")
+                                if vbo.is_some() {
+                                    if vbo is .Some(vbon) {
+                                        let voval = vbon.as_u64()
+                                        if voval.is_none() {
+                                            err = GLTF_E_SPARSE
+                                            return .None
+                                        }
+                                        if voval is .Some(x) { sp_vo = x }
+                                    }
+                                }
+                                let vct = vvn.get("componentType")
+                                if vct.is_some() {
+                                    if vct is .Some(vctn) {
+                                        let vctval = vctn.as_u64()
+                                        if vctval.is_none() {
+                                            err = GLTF_E_SPARSE
+                                            return .None
+                                        }
+                                        if vctval is .Some(x) {
+                                            // Declared values type MUST match
+                                            // the parent's (materialization
+                                            // copies raw bytes; absent defaults
+                                            // to the parent's type).
+                                            if x != ct {
+                                                err = GLTF_E_SPARSE
+                                                return .None
+                                            }
+                                        }
+                                    }
+                                }
+                                let vcnt = vvn.get("count")
+                                if vcnt.is_some() {
+                                    if vcnt is .Some(vcntn) {
+                                        let vcntval = vcntn.as_u64()
+                                        if vcntval.is_none() {
+                                            err = GLTF_E_SPARSE
+                                            return .None
+                                        }
+                                        if vcntval is .Some(x) {
+                                            if x != sc {
+                                                err = GLTF_E_SPARSE
+                                                return .None
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            sp_count = sc.to_i64()
+                        }
+                    }
                     accs.push(GtAcc { bv: bref, off: off, ct: ct, count: count, ncomp: ncomp, norm: norm })
+                    sparses.push(GtSpars { count: sp_count, ibv: sp_ibv, ibo: sp_ibo, ict: sp_ict, vbv: sp_vbv, vo: sp_vo })
                 }
                 i = i + 1u64
             }
@@ -2437,8 +2738,9 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
     //     graceful lane; keeps the pre-arc report contract byte-identical).
     //   MALFORMED structure refuses GLTF_E_ANIMATION (the animation DOMAIN
     //     class; container-type errors stay GLTF_E_FIELD like every other
-    //     table). CUBICSPLINE refuses here (loud deferral, mirroring the
-    //     non-PNG texture refusal). "weights" channels ACCEPT since the
+    //     table). CUBICSPLINE ACCEPTS since part 5 (the R125-era refusal
+    //     flipped): the enum parses here, its output-count rule (3x input)
+    //     validates in build. "weights" channels ACCEPT since the
     //     morph arc (the R125 refusal flipped): build resolves their
     //     componentCount against the target node's morph target count.
     //   Accessor SPAN/count/monotonicity/finiteness checks happen in build
@@ -2555,10 +2857,15 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                             err = GLTF_E_ANIMATION
                                             return .None
                                         }
-                                        // interpolation: LINEAR (default) or STEP.
-                                        // CUBICSPLINE and unknown strings refuse
-                                        // (documented deferral / bad enum).
+                                        // interpolation: LINEAR (default), STEP, or
+                                        // CUBICSPLINE (part 5 - the R125-era refusal
+                                        // flipped: cubic Hermite sampling landed; see
+                                        // the SAMPLING SEMANTICS banner for the pinned
+                                        // convention). Unknown strings still refuse
+                                        // (bad enum). The output-count rule (3x the
+                                        // input count for cubic) validates in build.
                                         let mut_step = false
+                                        let mut_cubic = false
                                         let ipn = sentry.get("interpolation")
                                         if ipn.is_some() {
                                             if ipn is .Some(ipvn) {
@@ -2570,8 +2877,13 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                                 if ips is .Some(ipsv) {
                                                     if ipsv == "LINEAR" {
                                                         mut_step = false
+                                                        mut_cubic = false
                                                     } else if ipsv == "STEP" {
                                                         mut_step = true
+                                                        mut_cubic = false
+                                                    } else if ipsv == "CUBICSPLINE" {
+                                                        mut_step = false
+                                                        mut_cubic = true
                                                     } else {
                                                         err = GLTF_E_ANIMATION
                                                         return .None
@@ -2579,7 +2891,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
                                                 }
                                             }
                                         }
-                                        samp_refs.push(GtSampRef { input: input, output: output, step: mut_step })
+                                        samp_refs.push(GtSampRef { input: input, output: output, step: mut_step, cubic: mut_cubic })
                                     }
                                     si = si + 1u64
                                 }
@@ -2872,7 +3184,7 @@ fn gt_dom_walk(doc: std.json.Doc, bin: [u8], have_bin: bool, mut err: u64) -> Op
             }
         }
     }
-    return .Some(GtParsed { bufs: bufs, bvs: bvs, accs: accs, meshes: meshes, nodes: nodes, mats: mats, samplers: samplers, texrefs: texrefs, imgrefs: imgrefs, mats_tex: mats_tex, mats_uvtx: mats_uvtx, skins: skins_raw, anims: anims_raw, roots: roots, reports: reports })
+    return .Some(GtParsed { bufs: bufs, bvs: bvs, accs: accs, sparses: sparses, meshes: meshes, nodes: nodes, mats: mats, samplers: samplers, texrefs: texrefs, imgrefs: imgrefs, mats_tex: mats_tex, mats_uvtx: mats_uvtx, skins: skins_raw, anims: anims_raw, roots: roots, reports: reports })
 }
 
 fn gt_type_ncomp(t: str) -> u64 {
@@ -2965,6 +3277,155 @@ fn gt_validate_bvs(parsed: GtParsed, mut err: u64) -> bool {
             err = GLTF_E_BUFFER
             return false
         }
+        i = i + 1u64
+    }
+    return true
+}
+
+// ---------------------------------------------------------------------------
+// SPARSE ACCELERATION MATERIALIZATION (part 5).
+// ---------------------------------------------------------------------------
+//
+// Every sparse accessor is expanded into a FRESH owned buffer + bufferView
+// ONCE in build, after gt_validate_bvs and BEFORE any consumer reads the
+// accessor table: the base bufferView's span is copied byte-for-byte, the
+// sparse payload is patched in element-wise (RAW bytes - the values stream's
+// componentType equals the parent's, parse-enforced, so no decode/re-encode
+// round-trip can drift; normalized encodings stay encoded), and the
+// accessor is rewired onto the dense copy. Every downstream path (attribute
+// reads, primitive indices, skin attributes, IBMT, animation samplers) then
+// reads the plain dense path unchanged - zero consumer changes by design.
+//
+// Failure surface: ALL violations refuse GLTF_E_SPARSE (the sparse domain
+// class). Documented deviations from the dense lanes' code split: the base
+// bv OOR and the accessor-span overflow surface HERE (eagerly, for every
+// sparse accessor) rather than at a consumer's use-site check - fail-closed
+// either way, and the sparse feature keeps ONE coherent failure code.
+// Deliberate strictnesses (parse side): sparse.count <= accessor count;
+// indices bufferView tightly packed (byteStride illegal on index streams -
+// the primitive-indices rule); unknown keys inside the sparse/indices/values
+// objects refuse (curated-payload discipline). A zero sparse count is
+// accepted as a no-op (structure still validates).
+//
+// Determinism: fixed loop orders, no RNG/clock/hash - same input -> identical
+// dense bytes -> identical import output.
+// ---------------------------------------------------------------------------
+
+/// Materialize every sparse accessor into a fresh dense buffer (part 5; see
+// the section banner). Returns false on any GLTF_E_SPARSE refusal.
+fn gt_materialize_sparse(mut parsed: GtParsed, mut err: u64) -> bool {
+    let i = 0u64
+    while i < parsed.accs.len() {
+        if gt_fail(err) { return false }
+        let acc = parsed.accs[i]
+        let sp = parsed.sparses[i]
+        if sp.count < 0i64 {
+            i = i + 1u64
+            continue
+        }
+        let m = sp.count.to_u64()
+        // Base bufferView + buffer refs (the indices/values bv INDEX ranges
+        // were parse-validated; their buffer refs came through
+        // gt_validate_bvs; the base acc.bv gets its range check here).
+        if acc.bv < 0i64 || acc.bv.to_u64() >= parsed.bvs.len() {
+            err = GLTF_E_SPARSE
+            return false
+        }
+        let bv = parsed.bvs[acc.bv.to_u64()]
+        if bv.buf < 0i64 || bv.buf.to_u64() >= parsed.bufs.len() {
+            err = GLTF_E_SPARSE
+            return false
+        }
+        let buf = parsed.bufs[bv.buf.to_u64()]
+        // Accessor span floor (same shape as gt_check_acc_span; the copy
+        // covers the whole bufferView, so only the elements' positions need
+        // the guard).
+        let cs = gt_comp_size(acc.ct)
+        if cs == 0u64 {
+            err = GLTF_E_SPARSE
+            return false
+        }
+        let stride = if bv.stride == 0u64 { cs * acc.ncomp } else { bv.stride }
+        if acc.count > 0u64 {
+            let last_end = bv.off + acc.off + (acc.count - 1u64) * stride + cs * acc.ncomp
+            if last_end > bv.off + bv.len {
+                err = GLTF_E_SPARSE
+                return false
+            }
+        }
+        // Indices stream: tightly packed unsigned ints (role parse-enforced;
+        // byteStride is illegal on index streams - the primitive-indices
+        // rule, in the sparse domain class).
+        let ibv = parsed.bvs[sp.ibv.to_u64()]
+        if ibv.stride != 0u64 {
+            err = GLTF_E_SPARSE
+            return false
+        }
+        let ics = gt_comp_size(sp.ict)
+        if m > 0u64 {
+            let i_last = ibv.off + sp.ibo + (m - 1u64) * ics + ics
+            if i_last > ibv.off + ibv.len {
+                err = GLTF_E_SPARSE
+                return false
+            }
+        }
+        // Values stream: parent-wide elements, attribute-style stride rules.
+        let vbv = parsed.bvs[sp.vbv.to_u64()]
+        let vstride = if vbv.stride == 0u64 { cs * acc.ncomp } else { vbv.stride }
+        if m > 0u64 {
+            let v_last = vbv.off + sp.vo + (m - 1u64) * vstride + cs * acc.ncomp
+            if v_last > vbv.off + vbv.len {
+                err = GLTF_E_SPARSE
+                return false
+            }
+        }
+        // ---- copy the base span into a fresh owned buffer ----
+        let dense = Vec.new<u8>()
+        let bdata = buf.data.view_of()
+        let k = 0u64
+        while k < bv.len {
+            dense.push(bdata[bv.off + k])
+            k = k + 1u64
+        }
+        // ---- patch the sparse elements (raw byte copies) ----
+        let idata = parsed.bufs[ibv.buf.to_u64()].data.view_of()
+        let vdata = parsed.bufs[vbv.buf.to_u64()].data.view_of()
+        let j = 0u64
+        while j < m {
+            let idx = gt_read_index_raw(sp.ict, idata, ibv.off + sp.ibo + j * ics)
+            if idx.is_none() {
+                err = GLTF_E_SPARSE
+                return false
+            }
+            if idx is .Some(x) {
+                if x >= acc.count {
+                    // Index points past the accessor's element space.
+                    err = GLTF_E_SPARSE
+                    return false
+                }
+                // The new buffer starts at bv.off, so positions are relative
+                // to bv.off (the copy preserved the absolute layout).
+                let dst = acc.off + x * stride
+                let src = vbv.off + sp.vo + j * vstride
+                let c = 0u64
+                while c < acc.ncomp {
+                    let w = 0u64
+                    while w < cs {
+                        dense[dst + c * cs + w] = vdata[src + c * cs + w]
+                        w = w + 1u64
+                    }
+                    c = c + 1u64
+                }
+            }
+            j = j + 1u64
+        }
+        // ---- rewire the accessor onto the dense copy ----
+        let nb = parsed.bufs.len()
+        parsed.bufs.push(GtBuf { len: bv.len, data: dense })
+        let nbv = parsed.bvs.len()
+        parsed.bvs.push(GtBv { buf: nb.to_i64(), off: bv.off, len: bv.len, stride: bv.stride })
+        parsed.accs[i].bv = nbv.to_i64()
+        parsed.sparses[i].count = -1i64
         i = i + 1u64
     }
     return true
@@ -3942,8 +4403,12 @@ fn gt_resolve_ibm(parsed: GtParsed, acc_i: i64, jnt_n: u64, mut out: Vec<Mat4>, 
     return true
 }
 
-fn gt_build(parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
+fn gt_build(mut parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
     if !gt_validate_bvs(parsed, mut err) { return .None }
+    // Sparse materialization (part 5): expand every sparse accessor into a
+    // fresh dense buffer BEFORE any consumer reads the accessor table - all
+    // downstream paths stay the plain dense path (zero consumer changes).
+    if !gt_materialize_sparse(mut parsed, mut err) { return .None }
     // Texture resolution (needs validated buffers): each material's
     // baseColorTexture chain decodes here; payload failures degrade to
     // factors WITH a report, malformed references refuse fail-closed.
@@ -4085,7 +4550,18 @@ fn gt_build(parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
             if !gt_check_anim_span(parsed, spr.output, mut err) { return .None }
             let ai_acc = parsed.accs[spr.input.to_u64()]
             let ao_acc = parsed.accs[spr.output.to_u64()]
-            if ai_acc.count != ao_acc.count {
+            if spr.cubic {
+                // CUBICSPLINE (part 5): the output accessor carries THREE
+                // entries per key per component ([inTangent, value,
+                // outTangent] interleaved per key), so its count MUST be
+                // 3x the input count. Expressed via division/modulo (no
+                // multiplication overflow path on adversarial counts).
+                // Any other relation is malformed (fail-closed, this class).
+                if ao_acc.count % 3u64 != 0u64 || ao_acc.count / 3u64 != ai_acc.count {
+                    err = GLTF_E_ANIMATION
+                    return .None
+                }
+            } else if ai_acc.count != ao_acc.count {
                 err = GLTF_E_ANIMATION
                 return .None
             }
@@ -4150,7 +4626,7 @@ fn gt_build(parsed: GtParsed, mut err: u64) -> Option<GltfImport> {
                 }
                 vo = vo + 1u64
             }
-            samp_out.push(GltfSamp { times: times, vals: vals, ncomp: ao_acc.ncomp, step: spr.step })
+            samp_out.push(GltfSamp { times: times, vals: vals, ncomp: ao_acc.ncomp, step: spr.step, cubic: spr.cubic })
             spi = spi + 1u64
         }
         let chan_out = Vec.new<GltfChan>()
@@ -4291,7 +4767,7 @@ pub fn gltf_import_forced(bytes: [u8], force: i64) -> GltfImport {
             return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
         }
         if parsed is .Some(p) {
-            let built = gt_build(p, mut err)
+            let built = gt_build(mut p, mut err)
             if built.is_none() {
                 return GltfImport { ok: false, err: err, nodes: Vec.new<GltfNodeRec>(), meshes: Vec.new<GltfMeshRec>(), mats: Vec.new<GltfMat>(), reports: Vec.new<GltfReport>(), texs: Vec.new<GltfTex>(), skins: Vec.new<GltfSkin>(), anims: Vec.new<GltfAnim>() }
             }
@@ -4339,6 +4815,33 @@ pub fn gltf_world_meshes(imp: GltfImport) -> Vec<Mesh> {
 //   exact key values at u == 0 via fast path).
 // - STEP: hold-left - the value of the key at the largest time <= t (the
 //   bracket's i0; clamped ends hold the first/last key).
+// - CUBICSPLINE (part 5): per-component cubic Hermite segments. The output
+//   stream carries THREE entries per key per component, interleaved per key
+//   as [inTangent, value, outTangent] (key k's slot bases in a ncomp-wide
+//   stream: in at k*3n, value at k*3n+n, out at k*3n+2n). The segment from
+//   key i to key i+1 evaluates the standard Hermite basis
+//     h00 = 2u^3 - 3u^2 + 1,  h10 = u^3 - 2u^2 + u,
+//     h01 = -2u^3 + 3u^2,     h11 = u^3 - u^2
+//   at u = (t - t_i) / (t_{i+1} - t_i), with the ENDPOINT tangents scaled by
+//   the segment duration dt = t_{i+1} - t_i:
+//     p(u) = h00*v_i + h10*(dt*outTangent_i) + h01*v_{i+1} + h11*(dt*inTangent_{i+1})
+//   (gt_hermite_comp pins the expression tree; the numpy-f32 oracle mirrors
+//   it operation-for-operation). CONVENTION SOURCE: the task arc brief's
+//   spec-table restatement (interleave order + duration-scaled tangents);
+//   the exact spec wording could not be web-verified in this environment
+//   (prior arcs' notes) - flagged as an interop-verification item exactly
+//   like the KHR_texture_transform sign convention above. Key hits return
+//   the stored value BIT-EXACTLY via the u == 0 fast path (the bracket
+//   invariant keeps interior dt strictly positive; clamped ends never
+//   evaluate a segment). ROTATION channels: the cubic applies PER COMPONENT
+//   (the spec's quaternion handling is component-wise, NOT slerp between
+//   evaluated quaternions); the consumer's existing normalization discipline
+//   then applies (keys normalize on read; interpolated components do not
+//   preserve unit norm, so the result renormalizes). WEIGHTS channels:
+//   component-wise cubic, no normalization (direct blend coefficients).
+//   Key 0's in-tangent and the last key's out-tangent are UNREAD by any
+//   segment (no adjacent segment exists); exporters may fill them with
+//   anything (the generators write zeros).
 // - Ends CLAMP (the format has no loop concept): t before the first key
 //   holds key 0, t at/after the last key holds the last key. Looping is a
 //   PLAYER policy: gltf_time_loop wraps t into [0, duration) first.
@@ -4392,6 +4895,56 @@ fn gt_bracket(times: [f32], t: f32) -> (u64, u64, f32) {
     return (lo, hi, u)
 }
 
+/// Cubic Hermite evaluation for ONE component (CUBICSPLINE arc, part 5).
+/// PINNED expression tree (the numpy-f32 oracle mirrors it operation-for-
+/// operation - see the SAMPLING SEMANTICS banner):
+///   u2 = u*u;  u3 = u2*u
+///   h00 = 2*u3 - 3*u2 + 1
+///   h10 = u3 - 2*u2 + u
+///   h01 = -2*u3 + 3*u2
+///   h11 = u3 - u2
+///   p   = h00*v0 + h10*(dt*ot0) + h01*v1 + h11*(dt*it1)
+/// (left-to-right accumulation; the endpoint tangents ot0/it1 are scaled by
+/// the segment duration dt). v0/value_i, ot0/outTangent_i, v1/value_{i+1},
+/// it1/inTangent_{i+1}.
+fn gt_hermite_comp(v0: f32, ot0: f32, v1: f32, it1: f32, dt: f32, u: f32) -> f32 {
+    let u2 = u * u
+    let u3 = u2 * u
+    let h00 = 2.0f32 * u3 - 3.0f32 * u2 + 1.0f32
+    let h10 = u3 - 2.0f32 * u2 + u
+    let h01 = -2.0f32 * u3 + 3.0f32 * u2
+    let h11 = u3 - u2
+    return h00 * v0 + h10 * (dt * ot0) + h01 * v1 + h11 * (dt * it1)
+}
+
+/// Generic CUBICSPLINE sample over ANY component count (private; the vec3
+/// and weights lanes share it). Layout: key k occupies vals[k*3n .. k*3n+3n]
+/// as [inTangent(n), value(n), outTangent(n)]. br comes from gt_bracket:
+/// the u == 0 fast path returns key i0's value slot BIT-EXACTLY (exact key
+/// hits + clamped ends); interior brackets satisfy times[i1] > times[i0]
+/// STRICTLY (the bracket invariant), so dt is positive whenever it is used.
+fn gt_samp_cubic_gen(s: GltfSamp, br: (u64, u64, f32)) -> Vec<f32> {
+    let n = s.ncomp
+    let i0 = br.0
+    let i1 = br.1
+    let ks = i0 * 3u64 * n
+    let ks1 = i1 * 3u64 * n
+    let vo = ks + n
+    let vo1 = ks1 + n
+    let dt = s.times[i1] - s.times[i0]
+    let out = Vec.new<f32>()
+    let c = 0u64
+    while c < n {
+        if br.2 == 0.0f32 {
+            out.push(s.vals[vo + c])
+        } else {
+            out.push(gt_hermite_comp(s.vals[vo + c], s.vals[ks + 2u64 * n + c], s.vals[vo1 + c], s.vals[ks1 + c], dt, br.2))
+        }
+        c = c + 1u64
+    }
+    return out
+}
+
 /// Loop-wrap a sample time into [0, duration) for repeating playback. The
 /// glTF format itself has NO loop concept (sampling clamps at the ends);
 /// looping is a player policy and this is the documented wrap helper.
@@ -4407,14 +4960,19 @@ pub fn gltf_time_loop(t: f32, duration: f32) -> f32 {
     return wrapped
 }
 
-/// Sample one LINEAR or STEP channel stream as a 3-component value at time
-/// t (clamped ends; STEP holds left). ncomp != 3 or an empty stream yields
-/// the zero vector (fail-safe; the role checks guarantee ncomp == 3 for
-/// translation/scale channels). LINEAR formula pinned: a + (b - a) * u.
+/// Sample one channel stream as a 3-component value at time t (clamped
+/// ends; STEP holds left; CUBICSPLINE evaluates the pinned Hermite segments
+/// per component). ncomp != 3 or an empty stream yields the zero vector
+/// (fail-safe; the role checks guarantee ncomp == 3 for translation/scale
+/// channels). LINEAR formula pinned: a + (b - a) * u.
 pub fn gltf_samp_sample_vec3(s: GltfSamp, t: f32) -> Vec3 {
     if s.ncomp != 3u64 || s.times.len() == 0u64 { return v3(0.0f32, 0.0f32, 0.0f32) }
     let br = gt_bracket(s.times.view_of(), t)
     let i0 = br.0
+    if s.cubic {
+        let cv = gt_samp_cubic_gen(s, br)
+        return v3(cv[0], cv[1], cv[2])
+    }
     let o0 = i0 * 3u64
     if s.step || br.2 == 0.0f32 {
         return v3(s.vals[o0], s.vals[o0 + 1u64], s.vals[o0 + 2u64])
@@ -4428,14 +4986,22 @@ pub fn gltf_samp_sample_vec3(s: GltfSamp, t: f32) -> Vec3 {
         s.vals[o0 + 2u64] + (s.vals[o1 + 2u64] - s.vals[o0 + 2u64]) * u)
 }
 
-/// Sample one LINEAR or STEP channel stream as a rotation at time t. Keys
-/// normalize on read; LINEAR interpolates with quat_slerp (shortest arc,
-/// near-parallel linear fallback) and renormalizes the result; STEP holds
-/// left. ncomp != 4 or an empty stream yields identity (fail-safe).
+/// Sample one channel stream as a rotation at time t. Keys normalize on
+/// read; LINEAR interpolates with quat_slerp (shortest arc, near-parallel
+/// linear fallback) and renormalizes the result; STEP holds left;
+/// CUBICSPLINE (part 5) evaluates the four components with the pinned cubic
+/// Hermite segments PER COMPONENT (the spec's quaternion handling is
+/// component-wise, NOT slerp between evaluated quaternions) and renormalizes
+/// the result with the same discipline. ncomp != 4 or an empty stream yields
+/// identity (fail-safe).
 pub fn gltf_samp_sample_quat(s: GltfSamp, t: f32) -> Quat {
     if s.ncomp != 4u64 || s.times.len() == 0u64 { return quat_identity() }
     let br = gt_bracket(s.times.view_of(), t)
     let i0 = br.0
+    if s.cubic {
+        let cv = gt_samp_cubic_gen(s, br)
+        return quat_normalize(Quat { x: cv[0], y: cv[1], z: cv[2], w: cv[3] })
+    }
     let o0 = i0 * 4u64
     let qa = quat_normalize(Quat { x: s.vals[o0], y: s.vals[o0 + 1u64], z: s.vals[o0 + 2u64], w: s.vals[o0 + 3u64] })
     if s.step || br.2 == 0.0f32 {
@@ -4664,18 +5230,23 @@ fn gt_morph_local(rec: GltfMeshRec, w: Vec<f32>) -> Mesh {
     return m
 }
 
-/// Sample one LINEAR or STEP morph-weight stream at time t (morph arc;
-/// clamped ends; STEP holds left; the u == 0 fast path returns key values
-/// BIT-EXACTLY). Generic component count: weights channels carry
-/// componentCount == the target node's morph target count (<= 4 by the
-/// format's accessor types). Degenerate roles (empty stream / zero ncomp)
-/// yield an EMPTY vector - unreachable from validated imports (build
-/// guarantees count >= 1 and ncomp == target count >= 1); fail-safe only.
-/// LINEAR formula pinned: a + (b - a) * u (mirrors gltf_samp_sample_vec3).
+/// Sample one morph-weight stream at time t (morph arc; clamped ends; STEP
+/// holds left; CUBICSPLINE (part 5) evaluates the pinned Hermite segments
+/// per component with NO normalization - weights are direct blend
+/// coefficients; the u == 0 fast path returns key values BIT-EXACTLY).
+/// Generic component count: weights channels carry componentCount == the
+/// target node's morph target count (<= 4 by the format's accessor types).
+/// Degenerate roles (empty stream / zero ncomp) yield an EMPTY vector -
+/// unreachable from validated imports (build guarantees count >= 1 and
+/// ncomp == target count >= 1); fail-safe only. LINEAR formula pinned:
+/// a + (b - a) * u (mirrors gltf_samp_sample_vec3).
 pub fn gltf_samp_sample_weights(s: GltfSamp, t: f32) -> Vec<f32> {
     let n = s.ncomp
     if n == 0u64 || s.times.len() == 0u64 { return Vec.new<f32>() }
     let br = gt_bracket(s.times.view_of(), t)
+    if s.cubic {
+        return gt_samp_cubic_gen(s, br)
+    }
     let i0 = br.0
     let o0 = i0 * n
     let out = Vec.new<f32>()

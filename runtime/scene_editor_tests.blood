@@ -3866,3 +3866,768 @@ test "scene-editor: blend play application - INSTANCE crossfade witnesses, ident
     // value into SePlay at begin).
     assert se_save_text(s) == before
 }
+
+// ------------------------------------------------- Additive layering (Arc D deepening part 9) ---
+
+/// Occurrence counter for the element-wise JSON fragment witnesses (the
+/// blend schema test's inline scan, folded into a helper for the additive
+/// fragment pins - element-wise, never a folded hash).
+fn se_t_count_occ(hay: str, needle: str) -> u64 {
+    let n = 0u64
+    if needle.len() == 0u64 { return 0u64 }
+    let i = 0u64
+    while i + needle.len() <= hay.len() {
+        if hay[i..i + needle.len()] == needle { n = n + 1u64 }
+        i = i + 1u64
+    }
+    return n
+}
+
+/// Additive-layer fixture for the kernel pins: node N, base alpha, layer
+/// beta, reference gamma, pinned ref_time, constant weight.
+fn se_t_addlayer(ref_time: f32, weight: f32) -> SiAddLayer {
+    return SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "gamma".clone(), ref_time: ref_time, weight: weight }
+}
+
+/// Document fixture for the sampler pins: node N owning THREE clips -
+/// "alpha" (base: px 0 -> 2 over [0, 1], PLUS py 0 -> 1: the single-clip
+/// pass-through leg), "beta" (layer: px 0 -> 4 over [0, 1], PLUS pz 0 -> 8:
+/// the other single-clip leg) and "gamma" (reference: px 0 -> 2 over [0, 1]
+/// - the SAME ramp as alpha so the PINNED ref_time is observable: gamma(0)
+/// = 0, gamma(0.5) = 1, gamma(1) = 2). Covered channel: px only.
+fn se_t_add_doc() -> SceneDoc {
+    let d = si_doc_new()
+    d.nodes.push(se_t_node("N".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let ka = Vec.new<SiAnimKey>()
+    ka.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    ka.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    let tr_px_a = SiAnimTrack { channel: "px".clone(), keys: ka }
+    let kp = Vec.new<SiAnimKey>()
+    kp.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    kp.push(SiAnimKey { t: 1.0f32, v: 1.0f32 })
+    let tr_py_a = SiAnimTrack { channel: "py".clone(), keys: kp }
+    let tr_a = Vec.new<SiAnimTrack>()
+    tr_a.push(tr_px_a)
+    tr_a.push(tr_py_a)
+    d.anims.push(SiAnim { node: "N".clone(), name: "alpha".clone(), duration: 1.0f32, is_loop: false, tracks: tr_a })
+    let kb = Vec.new<SiAnimKey>()
+    kb.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    kb.push(SiAnimKey { t: 1.0f32, v: 4.0f32 })
+    let tr_px_b = SiAnimTrack { channel: "px".clone(), keys: kb }
+    let kz = Vec.new<SiAnimKey>()
+    kz.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    kz.push(SiAnimKey { t: 1.0f32, v: 8.0f32 })
+    let tr_pz_b = SiAnimTrack { channel: "pz".clone(), keys: kz }
+    let tr_b = Vec.new<SiAnimTrack>()
+    tr_b.push(tr_px_b)
+    tr_b.push(tr_pz_b)
+    d.anims.push(SiAnim { node: "N".clone(), name: "beta".clone(), duration: 1.0f32, is_loop: false, tracks: tr_b })
+    let kg = Vec.new<SiAnimKey>()
+    kg.push(SiAnimKey { t: 0.0f32, v: 0.0f32 })
+    kg.push(SiAnimKey { t: 1.0f32, v: 2.0f32 })
+    let tr_px_g = SiAnimTrack { channel: "px".clone(), keys: kg }
+    let tr_g = Vec.new<SiAnimTrack>()
+    tr_g.push(tr_px_g)
+    d.anims.push(SiAnim { node: "N".clone(), name: "gamma".clone(), duration: 1.0f32, is_loop: false, tracks: tr_g })
+    return d
+}
+
+test "scene-editor: additive scalar composition - hand-computed pins, identity fast paths bit-exact, reference-distinctness" {
+    // Interior midpoint: w = 1, base 1.0, layer 2.0, ref 1.0 -> 1.0 + 1*1.0.
+    assert se_add_scalar(1.0f32, 2.0f32, 1.0f32, 1.0f32) == 2.0f32
+    // ASYMMETRY witness (argument-swap teeth): w = 0.5, base 0.0, layer 4.0,
+    // ref 1.0 -> 0.0 + 3.0 * 0.5 = 1.5; swapped args give 3.5.
+    assert se_add_scalar(0.0f32, 4.0f32, 1.0f32, 0.5f32) == 1.5f32
+    assert se_add_scalar(4.0f32, 0.0f32, 1.0f32, 0.5f32) == 3.5f32
+    // REFERENCE-DISTINCTNESS (the anti-degeneracy pin): with ref != base the
+    // composed value differs from the crossfade lerp the blend arc owns -
+    // base + w*(layer - ref) = 1.0 + 0.5*(2.0 - 0.0) = 2.0 vs lerp(1.0, 2.0,
+    // 0.5) = 1.5. WITHOUT the reference term additive WOULD be crossfade
+    // reparameterized (the R128 sketch's warning) - this pin fires if the
+    // reference is ever dropped in favor of the base sample.
+    assert se_add_scalar(1.0f32, 2.0f32, 0.0f32, 0.5f32) == 2.0f32
+    // w = 0 IDENTITY FAST PATH: base returned directly - bit-exact.
+    assert se_add_scalar(7.0f32, 9.0f32, 3.0f32, 0.0f32) == 7.0f32
+    // w = 0 sign-bit witness: -0.0 must survive (an IEEE add expression
+    // would NOT preserve it); the reciprocal sign detects the zero's sign.
+    let rz = se_add_scalar(-0.0f32, 5.0f32, 3.0f32, 0.0f32)
+    assert (1.0f32 / rz) < 0.0f32
+    // ZERO-DELTA GUARD (the degenerate-case witness): layer == ref -> base
+    // BIT-EXACTLY even at w > 0 (no arithmetic touches it).
+    assert se_add_scalar(2.5f32, 1.0f32, 1.0f32, 0.7f32) == 2.5f32
+    // Zero-delta SIGN-BIT witness: layer = +0.0 and ref = -0.0 compare EQUAL
+    // (IEEE), so the guard fires and -0.0 survives; the bare expression
+    // (-0.0) + (0.0 - (-0.0)) * w would land +0.0 (sign flipped).
+    let sz = se_add_scalar(-0.0f32, 0.0f32, -0.0f32, 0.5f32)
+    assert (1.0f32 / sz) < 0.0f32
+    // Over-drive (w > 1) is a legal authored shape (the delta scales up).
+    assert se_add_scalar(1.0f32, 2.0f32, 0.0f32, 2.0f32) == 5.0f32
+    // Determinism: two identical calls agree element-wise.
+    assert se_add_scalar(1.0f32, 2.0f32, 0.25f32, 0.5f32) == se_add_scalar(1.0f32, 2.0f32, 0.25f32, 0.5f32)
+}
+
+test "scene-editor: additive quaternion composition - delta convention, unit-norm sweep, identity witnesses bit-exact" {
+    let qid = quat_identity()
+    let qy90 = Quat { x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 }
+    let qz90 = Quat { x: 0.0f32, y: 0.0f32, z: 0.70710678f32, w: 0.70710678f32 }
+    // w = 0 IDENTITY: base returned DIRECTLY - components bit-exact.
+    let r0 = se_add_quat(qy90, qz90, qid, 0.0f32)
+    assert r0.x == qy90.x && r0.y == qy90.y && r0.z == qy90.z && r0.w == qy90.w
+    // ZERO-DELTA GUARD: layer sample == reference sample component-wise ->
+    // base BIT-EXACTLY even at w > 0 (the check runs BEFORE normalization,
+    // so equal samples never pick up rounding noise).
+    let rd = se_add_quat(qy90, qz90, qz90, 0.7f32)
+    assert rd.x == qy90.x && rd.y == qy90.y && rd.z == qy90.z && rd.w == qy90.w
+    // HAND-COMPUTED midpoint: base = ref = identity, layer = 90deg Y, w =
+    // 0.5 -> slerp(identity, 90deg Y, 0.5) = 45deg Y = (0, sin 22.5, 0, cos
+    // 22.5) = (0, 0.38268343, 0, 0.92387953) (the R128 constants reused).
+    let rm = se_add_quat(qid, qy90, qid, 0.5f32)
+    let qmid = Quat { x: 0.0f32, y: 0.38268343f32, z: 0.0f32, w: 0.92387953f32 }
+    assert se_t_qapprox(rm, qmid, 0.00001f32)
+    // IDLE+WAVE REPRODUCTION: base == reference, w = 1 reproduces the
+    // layer's authored pose (the idiom's whole point - the right-composed
+    // delta gives base * (layer * ref^-1) == layer when base == ref).
+    let rw = se_add_quat(qid, qy90, qid, 1.0f32)
+    assert se_t_qapprox(rw, qy90, 0.00001f32)
+    // CONVENTION WITNESS (Hamilton product pin): base = 90deg Z, ref =
+    // identity, layer = 90deg Y, w = 1 -> delta = qy90, out =
+    // normalize(qz90 * qy90) = (-0.5, 0.5, 0.5, 0.5) (hand-computed
+    // Hamilton product).
+    let rc = se_add_quat(qz90, qy90, qid, 1.0f32)
+    let qprod = Quat { x: -0.5f32, y: 0.5f32, z: 0.5f32, w: 0.5f32 }
+    assert se_t_qapprox(rc, qprod, 0.00001f32)
+    // DELTA-ORDER WITNESS (the teeth pin): base = identity, ref = 90deg Y,
+    // layer = 90deg Z, w = 1 -> delta = qz90 * conj(qy90) = (0.5, -0.5,
+    // 0.5, 0.5) (hand-computed), out = normalize(id * delta) = the same.
+    // The DELTA-ORDER FLIP mutation (conj(ref) * layer) would give (-0.5,
+    // -0.5, 0.5, 0.5) - the x sign differs, so the pin fires on the flip.
+    // (An earlier ref=identity witness could NOT distinguish the orders:
+    // conj(identity) commutes with everything - measured while staging the
+    // teeth checks; this witness uses two NON-commuting axes.)
+    let rf = se_add_quat(qid, qz90, qy90, 1.0f32)
+    let qright = Quat { x: 0.5f32, y: -0.5f32, z: 0.5f32, w: 0.5f32 }
+    let qflipped = Quat { x: -0.5f32, y: -0.5f32, z: 0.5f32, w: 0.5f32 }
+    assert se_t_qapprox(rf, qright, 0.00001f32)
+    assert !se_t_qapprox(rf, qflipped, 0.00001f32)
+    // NON-UNIT INPUTS normalize before the delta: layer = 2 * (90deg Y)
+    // (non-unit, hand-authored shape), ref = identity, w = 1 -> the output
+    // still lands on the unit sphere at the layer's rotation.
+    let qbig = Quat { x: 0.0f32, y: 2.0f32, z: 0.0f32, w: 2.0f32 }
+    let rn = se_add_quat(qid, qbig, qid, 1.0f32)
+    assert se_t_qapprox(rn, qy90, 0.00001f32)
+    // UNIT-NORM SWEEP: every composition lands on the unit sphere (the
+    // se_blend_quat guarantee composed unchanged) - across a dyadic weight
+    // sweep AND the pathological shapes (near-parallel delta, antipodal
+    // layer, non-unit base). COMPONENT ADDITION WOULD LEAVE THE SPHERE at
+    // every interior weight - these pins fire on that swap.
+    let j = 0u64
+    while j <= 8u64 {
+        let w = j.to_f32() * 0.125f32
+        let rq = se_add_quat(qz90, qy90, qid, w)
+        let nrm = std.f32.sqrt(rq.x * rq.x + rq.y * rq.y + rq.z * rq.z + rq.w * rq.w)
+        assert std.f32.abs(nrm - 1.0f32) < 0.000001f32
+        j = j + 1u64
+    }
+    let tiny = Quat { x: 0.0f32, y: 0.001f32, z: 0.0f32, w: 1.0f32 }
+    let ra = se_add_quat(qid, tiny, qid, 0.5f32)
+    let rb = se_add_quat(qid, Quat { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: -1.0f32 }, qid, 0.5f32)
+    let rc2 = se_add_quat(Quat { x: 0.0f32, y: 0.0f32, z: 3.0f32, w: 3.0f32 }, qy90, qid, 0.25f32)
+    let na = std.f32.sqrt(ra.x * ra.x + ra.y * ra.y + ra.z * ra.z + ra.w * ra.w)
+    assert std.f32.abs(na - 1.0f32) < 0.000001f32
+    let nb = std.f32.sqrt(rb.x * rb.x + rb.y * rb.y + rb.z * rb.z + rb.w * rb.w)
+    assert std.f32.abs(nb - 1.0f32) < 0.000001f32
+    let nc = std.f32.sqrt(rc2.x * rc2.x + rc2.y * rc2.y + rc2.z * rc2.z + rc2.w * rc2.w)
+    assert std.f32.abs(nc - 1.0f32) < 0.000001f32
+}
+
+test "scene-editor: additive document samplers - coverage composition, pinned reference time, pass-through None forms, identity edges bit-exact" {
+    let d = se_t_add_doc()
+    let al = se_t_addlayer(0.5f32, 1.0f32)
+    // COVERED channel (px) at t = 0.5: base 1.0, layer 2.0, ref gamma(0.5) =
+    // 1.0 -> 1.0 + 1*(2.0 - 1.0) = 2.0.
+    let px_mid = se_anim_sample_add_at(d, al, "px".clone(), 0.5f32)
+    if px_mid.is_none() { assert false }
+    assert (px_mid ?? 99.0f32) == 2.0f32
+    // PINNED REF TIME witness: ref_time = 0.0 samples gamma(0) = 0.0 ->
+    // 1.0 + (2.0 - 0.0) = 3.0 at the SAME t - the anchor is static and
+    // independent of the play time (option (a) of the reference decision).
+    let al0 = se_t_addlayer(0.0f32, 1.0f32)
+    let px_ref0 = se_anim_sample_add_at(d, al0, "px".clone(), 0.5f32) ?? 99.0f32
+    assert px_ref0 == 3.0f32
+    // ZERO-DELTA moment: layer(t) == ref at t = 0.25 (beta(0.25) = 1.0 =
+    // gamma(0.5), both dyadic-exact): composed == base(0.25) = 0.5
+    // BIT-EXACTLY (the guard fires; the naive form would give 1.5).
+    let px_zd = se_anim_sample_add_at(d, al, "px".clone(), 0.25f32) ?? 99.0f32
+    assert px_zd == 0.5f32
+    // w = 0 IDENTITY: the composed sample equals the base clip's ordinary
+    // sample BIT-EXACTLY at every probe time (the fast path delegation).
+    let alw0 = se_t_addlayer(0.5f32, 0.0f32)
+    let j = 0u64
+    while j <= 8u64 {
+        let t = j.to_f32() * 0.125f32
+        let via_add = se_anim_sample_add_at(d, alw0, "px".clone(), t)
+        let direct = se_anim_sample_at(d, "N".clone(), "alpha".clone(), "px".clone(), t)
+        if via_add.is_none() || direct.is_none() { assert false }
+        assert (via_add ?? 99.0f32) == (direct ?? 98.0f32)
+        j = j + 1u64
+    }
+    // PASS-THROUGH / NONE forms: channels missing in ANY clip return None
+    // (py: base-only; pz: layer-only; ghost: nowhere) - the additive pass
+    // never writes them; "rot" on the scalar surface stays None (lane
+    // convention).
+    assert se_anim_sample_add_at(d, al, "py".clone(), 0.5f32).is_none()
+    assert se_anim_sample_add_at(d, al, "pz".clone(), 0.5f32).is_none()
+    assert se_anim_sample_add_at(d, al, "ghost".clone(), 0.5f32).is_none()
+    assert se_anim_sample_add_at(d, al, "rot".clone(), 0.5f32).is_none()
+    // MISSING-CLIP form: unknown reference clip -> None (fail-safe).
+    let bad_al = SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "ghost".clone(), ref_time: 0.5f32, weight: 1.0f32 }
+    assert se_anim_sample_add_at(d, bad_al, "px".clone(), 0.5f32).is_none()
+    // covers-chan predicate: px covered, py/beta-only/ghost not.
+    assert se_add_covers_chan(d, al, "px".clone())
+    assert !se_add_covers_chan(d, al, "py".clone())
+    assert !se_add_covers_chan(d, al, "pz".clone())
+    assert !se_add_covers_chan(d, al, "ghost".clone())
+    // ------------------------------------------------ rotation lane ---
+    // Fixture with HAND-COMPUTABLE collinear geometry: alpha rot is CONSTANT
+    // identity; beta rot goes identity -> 90deg Y; gamma rot is CONSTANT
+    // identity (the anchor). At t = 0.5 (w = 1): qb = identity, ql = 45deg
+    // Y (beta midpoint), qr = identity -> delta = 45deg Y -> out = 45deg Y =
+    // (0, 0.38268343, 0, 0.92387953) - hand-computed. COMPONENT ADDITION
+    // WOULD GIVE (0, 0.35355339, 0, 1.0) UNNORMALIZED - off by 0.029 in y
+    // (> tol) AND non-unit - so the pin fires if delta composition is ever
+    // swapped for component add.
+    let rd = si_doc_new()
+    rd.nodes.push(se_t_node("N".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    let qk1 = Vec.new<SiAnimQKey>()
+    qk1.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qk1.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    let tr_r1 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qk1 }
+    let trs1 = Vec.new<SiAnimTrack>()
+    trs1.push(tr_r1)
+    rd.anims.push(SiAnim { node: "N".clone(), name: "alpha".clone(), duration: 1.0f32, is_loop: false, tracks: trs1 })
+    let qk2 = Vec.new<SiAnimQKey>()
+    qk2.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qk2.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.70710678f32, z: 0.0f32, w: 0.70710678f32 })
+    let tr_r2 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qk2 }
+    let trs2 = Vec.new<SiAnimTrack>()
+    trs2.push(tr_r2)
+    rd.anims.push(SiAnim { node: "N".clone(), name: "beta".clone(), duration: 1.0f32, is_loop: false, tracks: trs2 })
+    let qk3 = Vec.new<SiAnimQKey>()
+    qk3.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    qk3.push(SiAnimQKey { t: 1.0f32, x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 })
+    let tr_r3 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qk3 }
+    let trs3 = Vec.new<SiAnimTrack>()
+    trs3.push(tr_r3)
+    rd.anims.push(SiAnim { node: "N".clone(), name: "gamma".clone(), duration: 1.0f32, is_loop: false, tracks: trs3 })
+    let ral = SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "gamma".clone(), ref_time: 0.0f32, weight: 1.0f32 }
+    let qm = se_anim_qsample_add_at(rd, ral, 0.5f32)
+    if qm.is_none() { assert false }
+    let q45 = Quat { x: 0.0f32, y: 0.38268343f32, z: 0.0f32, w: 0.92387953f32 }
+    assert se_t_qapprox(qm ?? quat_identity(), q45, 0.00001f32)
+    // ZERO-DELTA rotation: the layer and reference clips are the SAME
+    // SINGLE-KEY hold clip (constant 45deg Y - a one-key track samples its
+    // key BIT-EXACTLY at every time), so ql == qr component-wise at EVERY t
+    // and the guard returns the base clip's ordinary sample
+    // COMPONENT-BIT-EXACTLY at every probe time (the delegation witness).
+    let qk4 = Vec.new<SiAnimQKey>()
+    qk4.push(SiAnimQKey { t: 0.0f32, x: 0.0f32, y: 0.38268343f32, z: 0.0f32, w: 0.92387953f32 })
+    let tr_r4 = SiAnimTrack { channel: "rot".clone(), keys: Vec.new<SiAnimKey>(), qkeys: qk4 }
+    let trs4 = Vec.new<SiAnimTrack>()
+    trs4.push(tr_r4)
+    rd.anims.push(SiAnim { node: "N".clone(), name: "hold45".clone(), duration: 1.0f32, is_loop: false, tracks: trs4 })
+    let rsam = SiAddLayer { node: "N".clone(), base: "beta".clone(), layer: "hold45".clone(), reference: "hold45".clone(), ref_time: 0.5f32, weight: 1.0f32 }
+    let k = 0u64
+    while k <= 8u64 {
+        let t = k.to_f32() * 0.125f32
+        let via_add = se_anim_qsample_add_at(rd, rsam, t)
+        let direct = se_anim_qsample_at(rd, "N".clone(), "beta".clone(), t)
+        if via_add.is_none() || direct.is_none() { assert false }
+        let va = via_add ?? quat_identity()
+        let vd = direct ?? quat_identity()
+        assert va.x == vd.x && va.y == vd.y && va.z == vd.z && va.w == vd.w
+        k = k + 1u64
+    }
+    // MISSING forms: uncovered rot (the scalar fixture doc's clips carry no
+    // rot tracks) -> None.
+    let qmiss = se_anim_qsample_add_at(d, al, 0.5f32)
+    assert qmiss.is_none()
+}
+
+test "scene-editor: additive authoring ops - refusal forms doc-untouched, legal degenerate shapes, undo/redo byte-exact, clear" {
+    // Seeded session: node N owning alpha + beta + gamma clips.
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "gamma".clone(), 1.0f32, false)
+    let base = se_save_text(s)
+    // Every refusal form leaves the document BYTE-UNTOUCHED (the save-text
+    // witness - element-wise, never a folded hash).
+    assert !se_anim_addlayer(mut s, "Ghost".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), 0.5f32, 1.0f32)
+    assert !se_anim_addlayer(mut s, "N".clone(), "ghost".clone(), "beta".clone(), "gamma".clone(), 0.5f32, 1.0f32)
+    assert !se_anim_addlayer(mut s, "N".clone(), "alpha".clone(), "ghost".clone(), "gamma".clone(), 0.5f32, 1.0f32)
+    assert !se_anim_addlayer(mut s, "N".clone(), "alpha".clone(), "beta".clone(), "ghost".clone(), 0.5f32, 1.0f32)
+    assert !se_anim_addlayer(mut s, "N".clone(), "alpha".clone(), "alpha".clone(), "gamma".clone(), 0.5f32, 1.0f32)
+    assert !se_anim_addlayer(mut s, "".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), 0.5f32, 1.0f32)
+    assert !se_anim_addlayer(mut s, "N".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), -0.5f32, 1.0f32)
+    assert !se_anim_addlayer(mut s, "N".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), 0.5f32, -1.0f32)
+    let nan = 0.0f32 / 0.0f32
+    assert !se_anim_addlayer(mut s, "N".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), nan, 1.0f32)
+    assert !se_anim_addlayer(mut s, "N".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), 0.5f32, nan)
+    assert se_save_text(s) == base
+    // ACCEPTED: fields land verbatim; the doc validates.
+    assert se_anim_addlayer(mut s, "N".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), 0.5f32, 1.0f32)
+    assert s.doc.addlayers.len() == 1u64
+    assert s.doc.addlayers[0].node == "N" && s.doc.addlayers[0].base == "alpha" && s.doc.addlayers[0].layer == "beta"
+    assert s.doc.addlayers[0].reference == "gamma"
+    assert s.doc.addlayers[0].ref_time == 0.5f32 && s.doc.addlayers[0].weight == 1.0f32
+    assert se_valid(s.doc)
+    // Duplicate triple refuses (the third gate of the one-domain rule).
+    assert !se_anim_addlayer(mut s, "N".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), 0.25f32, 0.5f32)
+    assert s.doc.addlayers.len() == 1u64
+    // LEGAL DEGENERATE SHAPES (the documented allowances): base == reference
+    // (the classic idle+wave idiom: the base IS the reference pose) and
+    // layer == reference (the zero-delta case) both ACCEPT on other triples.
+    assert se_anim_addlayer(mut s, "N".clone(), "beta".clone(), "alpha".clone(), "beta".clone(), 0.0f32, 0.0f32)
+    assert s.doc.addlayers.len() == 2u64
+    assert se_anim_addlayer(mut s, "N".clone(), "alpha".clone(), "gamma".clone(), "gamma".clone(), 1.0f32, 2.0f32)
+    assert s.doc.addlayers.len() == 3u64
+    assert se_valid(s.doc)
+    // UNDO restores the pre-addlayer document BYTE-FOR-BYTE; REDO re-applies.
+    let post = se_save_text(s)
+    assert se_undo(mut s)
+    assert s.doc.addlayers.len() == 2u64
+    assert se_undo(mut s)
+    assert s.doc.addlayers.len() == 1u64
+    assert se_undo(mut s)
+    assert s.doc.addlayers.len() == 0u64
+    assert se_save_text(s) == base
+    assert se_redo(mut s)
+    assert se_redo(mut s)
+    assert se_redo(mut s)
+    assert se_save_text(s) == post
+    // animaddlayerclear: exact triple removes ONLY its match; unknown
+    // triples (including the self-layer shape) refuse fail-closed.
+    assert se_anim_addlayer_clear(mut s, "N".clone(), "alpha".clone(), "beta".clone())
+    assert s.doc.addlayers.len() == 2u64
+    assert !se_anim_addlayer_clear(mut s, "N".clone(), "alpha".clone(), "beta".clone())
+    assert !se_anim_addlayer_clear(mut s, "N".clone(), "alpha".clone(), "alpha".clone())
+    assert se_anim_addlayer_clear(mut s, "N".clone(), "beta".clone(), "alpha".clone())
+    assert se_anim_addlayer_clear(mut s, "N".clone(), "alpha".clone(), "gamma".clone())
+    assert s.doc.addlayers.len() == 0u64
+    // se_addlayers_of: insertion-order indices for the owner, empty elsewhere.
+    let s2 = se_new()
+    assert se_add(mut s2, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s2, "M".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s2, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_add(mut s2, "N".clone(), "gamma".clone(), 1.0f32, false)
+    assert se_anim_addlayer(mut s2, "N".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), 0.5f32, 1.0f32)
+    assert se_anim_addlayer(mut s2, "N".clone(), "beta".clone(), "alpha".clone(), "beta".clone(), 0.0f32, 0.5f32)
+    let own = se_addlayers_of(s2.doc, "N".clone())
+    assert own.len() == 2u64 && own[0] == 0u64 && own[1] == 1u64
+    assert se_addlayers_of(s2.doc, "M".clone()).len() == 0u64
+    assert se_addlayers_of(s2.doc, "Ghost".clone()).len() == 0u64
+}
+
+test "scene-editor: additive grammar - parse gates, strict numerics, dispatch, play-lock membership" {
+    // Full-form parse: slots land exactly (a=node b=base c=layer d=reference
+    // num=reftime py=weight).
+    let c1 = se_parse_command("animaddlayer N alpha beta gamma 0.5 1")
+    if c1.is_none() { assert false }
+    let k1 = c1 ?? se_cmd_new_probe()
+    assert k1.op == SE_OP_ANIM_ADD_LAYER
+    assert k1.a == "N" && k1.b == "alpha" && k1.c == "beta" && k1.d == "gamma"
+    assert k1.num == 0.5f32 && k1.py == 1.0f32
+    // Badline forms (fail-closed at PARSE): arity, strict numerics.
+    assert se_parse_command("animaddlayer N alpha beta gamma 0.5").is_none()
+    assert se_parse_command("animaddlayer N alpha beta gamma 0.5 1 extra").is_none()
+    assert se_parse_command("animaddlayer N alpha beta gamma 1e5 1").is_none()
+    assert se_parse_command("animaddlayer N alpha beta gamma 0.5 abc").is_none()
+    // Negative reftime/weight parse as legal SHAPE; the OP refuses them (the
+    // animseek responsibility split: parse fail-closed on shape, ops on
+    // semantics).
+    let cn = se_parse_command("animaddlayer N alpha beta gamma -0.5 1")
+    if cn.is_none() { assert false }
+    let cw = se_parse_command("animaddlayer N alpha beta gamma 0.5 -1")
+    if cw.is_none() { assert false }
+    // animaddlayerclear parse: exact 4-token arity.
+    let c3 = se_parse_command("animaddlayerclear N alpha beta")
+    if c3.is_none() { assert false }
+    let k3 = c3 ?? se_cmd_new_probe()
+    assert k3.op == SE_OP_ANIM_ADD_LAYER_CLEAR && k3.a == "N" && k3.b == "alpha" && k3.c == "beta"
+    assert se_parse_command("animaddlayerclear N alpha").is_none()
+    assert se_parse_command("animaddlayerclear N alpha beta extra").is_none()
+    // FULL PIPELINE through se_apply: accepted add-layer lands in the
+    // document; the negative-weight command refuses (rc=1); undo unwinds;
+    // clear works.
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "gamma".clone(), 1.0f32, false)
+    let cmd_ok = se_parse_command("animaddlayer N alpha beta gamma 0.5 1")
+    if cmd_ok.is_none() { assert false }
+    let rc1 = se_apply(mut s, cmd_ok ?? se_cmd_new_probe())
+    assert rc1 == SE_OK
+    assert s.doc.addlayers.len() == 1u64
+    let cmd_neg = se_parse_command("animaddlayer N alpha beta gamma 0.5 -1")
+    if cmd_neg.is_none() { assert false }
+    let rc2 = se_apply(mut s, cmd_neg ?? se_cmd_new_probe())
+    assert rc2 == SE_REFUSED
+    assert s.doc.addlayers.len() == 1u64
+    let rc3 = se_apply(mut s, se_parse_command("undo") ?? se_cmd_new_probe())
+    assert rc3 == SE_OK
+    assert s.doc.addlayers.len() == 0u64
+    let cmd_again = se_parse_command("animaddlayer N alpha beta gamma 0.5 1")
+    if cmd_again.is_none() { assert false }
+    let _rc4 = se_apply(mut s, cmd_again ?? se_cmd_new_probe())
+    let rc5 = se_apply(mut s, se_parse_command("animaddlayerclear N alpha beta") ?? se_cmd_new_probe())
+    assert rc5 == SE_OK
+    assert s.doc.addlayers.len() == 0u64
+    // Play-lock membership: BOTH additive opcodes freeze mid-play (the
+    // uniformity precedent - authoring intent is frozen like the rest of
+    // the family).
+    assert se_op_play_locked(SE_OP_ANIM_ADD_LAYER)
+    assert se_op_play_locked(SE_OP_ANIM_ADD_LAYER_CLEAR)
+}
+
+test "scene-editor: si_validate code 6 gates every malformed-addlayer form fail-closed" {
+    // Clean doc with a VALID add-layer: zero diagnostics (the code-6 loop is
+    // a no-op for well-formed data; the clips stay clean too - codes never
+    // mix: the code-4/code-5 gates are untouched by this arc).
+    let ok = se_t_add_doc()
+    ok.addlayers.push(SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "gamma".clone(), ref_time: 0.5f32, weight: 1.0f32 })
+    assert se_valid(ok)
+    // Every malformed form refuses fail-closed (code 6, ADD-LAYER index in
+    // the node slot - the code-4/code-5 convention extended). Each probe runs
+    // on a fresh doc so the expected index is exactly 0 (or 1 for the dup).
+    let nan = 0.0f32 / 0.0f32
+    // Empty names.
+    let d1 = se_t_add_doc()
+    d1.addlayers.push(SiAddLayer { node: "".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "gamma".clone(), ref_time: 0.5f32, weight: 1.0f32 })
+    let v1 = si_validate(d1)
+    assert v1.len() == 1u64 && v1[0].code == 6u64 && v1[0].node == 0u64
+    let d1b = se_t_add_doc()
+    d1b.addlayers.push(SiAddLayer { node: "N".clone(), base: "".clone(), layer: "beta".clone(), reference: "gamma".clone(), ref_time: 0.5f32, weight: 1.0f32 })
+    assert si_validate(d1b).len() == 1u64
+    let d1c = se_t_add_doc()
+    d1c.addlayers.push(SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "".clone(), reference: "gamma".clone(), ref_time: 0.5f32, weight: 1.0f32 })
+    assert si_validate(d1c).len() == 1u64
+    let d1d = se_t_add_doc()
+    d1d.addlayers.push(SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "".clone(), ref_time: 0.5f32, weight: 1.0f32 })
+    assert si_validate(d1d).len() == 1u64
+    // Unknown target node / unknown clips.
+    let d2 = se_t_add_doc()
+    d2.addlayers.push(SiAddLayer { node: "Ghost".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "gamma".clone(), ref_time: 0.5f32, weight: 1.0f32 })
+    assert si_validate(d2).len() == 1u64
+    let d2b = se_t_add_doc()
+    d2b.addlayers.push(SiAddLayer { node: "N".clone(), base: "ghost".clone(), layer: "beta".clone(), reference: "gamma".clone(), ref_time: 0.5f32, weight: 1.0f32 })
+    assert si_validate(d2b).len() == 1u64
+    let d2c = se_t_add_doc()
+    d2c.addlayers.push(SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "ghost".clone(), reference: "gamma".clone(), ref_time: 0.5f32, weight: 1.0f32 })
+    assert si_validate(d2c).len() == 1u64
+    let d2d = se_t_add_doc()
+    d2d.addlayers.push(SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "ghost".clone(), ref_time: 0.5f32, weight: 1.0f32 })
+    assert si_validate(d2d).len() == 1u64
+    // Self-layer (base == layer).
+    let d3 = se_t_add_doc()
+    d3.addlayers.push(SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "alpha".clone(), reference: "gamma".clone(), ref_time: 0.5f32, weight: 1.0f32 })
+    assert si_validate(d3).len() == 1u64
+    // Duplicate triple against an earlier add-layer (index 1 witnesses the
+    // slot).
+    let d4 = se_t_add_doc()
+    let dup = SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "gamma".clone(), ref_time: 0.5f32, weight: 1.0f32 }
+    d4.addlayers.push(dup.clone())
+    d4.addlayers.push(dup)
+    let v4 = si_validate(d4)
+    assert v4.len() == 1u64 && v4[0].code == 6u64 && v4[0].node == 1u64
+    // Shape gates: negative ref_time, NaN ref_time, negative weight, NaN
+    // weight.
+    let d5 = se_t_add_doc()
+    d5.addlayers.push(SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "gamma".clone(), ref_time: -1.0f32, weight: 1.0f32 })
+    assert si_validate(d5).len() == 1u64
+    let d5b = se_t_add_doc()
+    d5b.addlayers.push(SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "gamma".clone(), ref_time: nan, weight: 1.0f32 })
+    assert si_validate(d5b).len() == 1u64
+    let d5c = se_t_add_doc()
+    d5c.addlayers.push(SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "gamma".clone(), ref_time: 0.5f32, weight: -1.0f32 })
+    assert si_validate(d5c).len() == 1u64
+    let d5d = se_t_add_doc()
+    d5d.addlayers.push(SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "beta".clone(), reference: "gamma".clone(), ref_time: 0.5f32, weight: nan })
+    assert si_validate(d5d).len() == 1u64
+    // LEGAL extremes validate clean: layer == reference (zero-delta), base ==
+    // reference (the idiom), weight = 0, weight > 1, ref_time = 0.
+    let d6 = se_t_add_doc()
+    d6.addlayers.push(SiAddLayer { node: "N".clone(), base: "beta".clone(), layer: "alpha".clone(), reference: "beta".clone(), ref_time: 0.0f32, weight: 0.0f32 })
+    d6.addlayers.push(SiAddLayer { node: "N".clone(), base: "alpha".clone(), layer: "gamma".clone(), reference: "gamma".clone(), ref_time: 0.0f32, weight: 2.5f32 })
+    assert se_valid(d6)
+    // The diag text mapping: code 6 renders "bad-addlayer" with the
+    // ADD-LAYER index.
+    let report = se_diag_text(d5)
+    assert report == "bad-addlayer node=0\n"
+    // PLAY refuses on malformed add-layers (the fail-closed chain:
+    // se_play_begin gates on se_valid) and ACCEPTS the valid-addlayer doc.
+    let meshes = Vec.new<Mesh>()
+    if se_play_begin(d5, meshes).is_some() { assert false }
+    if se_play_begin(ok, meshes).is_none() { assert false }
+}
+
+test "scene-editor: additive schema compat - old docs decode empty addlayers, round-trip byte-exact, legacy seeds migrate" {
+    // OLD-SHAPE document (anims WITHOUT any "addlayers" key): the declared
+    // field default makes decode lenient - it loads with EMPTY add-layers,
+    // version intact, validates clean, and samples BIT-IDENTICALLY (the
+    // R124/R128 precedent extended to the additive list).
+    let old_v3 = "{\"version\":3,\"nodes\":[{\"name\":\"Box\",\"parent\":\"\",\"px\":0.0,\"py\":0.0,\"pz\":0.0,\"qx\":0.0,\"qy\":0.0,\"qz\":0.0,\"qw\":1.0,\"has_body\":false,\"body_half\":0.5,\"body_grav\":1.0,\"body_trigger\":false,\"lc_flags\":0,\"mesh\":-1}],\"statics\":[],\"boxes\":[],\"name\":\"\",\"notes\":\"\",\"props\":[],\"anims\":[{\"node\":\"Box\",\"name\":\"ride\",\"duration\":1.0,\"is_loop\":false,\"tracks\":[{\"channel\":\"px\",\"keys\":[{\"t\":0.0,\"v\":0.0},{\"t\":1.0,\"v\":2.0}],\"qkeys\":[]}]}]}"
+    let loaded = si_load_migrated(old_v3)
+    if loaded.is_none() { assert false }
+    let ld = loaded ?? si_doc_new()
+    assert ld.version == 3u64
+    assert ld.addlayers.len() == 0u64
+    assert ld.anims.len() == 1u64
+    assert se_valid(ld)
+    // NEW-DOC ROUND TRIP (byte-exact): author an add-layer through the ops,
+    // save -> open -> save is byte-identical; element-wise field witnesses
+    // (never a folded hash).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "idle".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "idle".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "idle".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "wave".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "wave".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "wave".clone(), "px".clone(), 1.0f32, 4.0f32)
+    assert se_anim_addlayer(mut s, "Box".clone(), "idle".clone(), "wave".clone(), "idle".clone(), 0.5f32, 1.0f32)
+    let text1 = se_save_text(s)
+    // Element-wise fragment witness (the encoder's exact field order).
+    let frag = se_t_count_occ(text1, "\"addlayers\":[{\"node\":\"Box\",\"base\":\"idle\",\"layer\":\"wave\",\"reference\":\"idle\",\"ref_time\":0.5,\"weight\":1.0}]")
+    assert frag == 1u64
+    let reopened = se_open_text(text1)
+    if reopened.is_none() { assert false }
+    let rs = reopened ?? se_new()
+    assert se_save_text(rs) == text1
+    assert rs.doc.addlayers.len() == 1u64
+    let a0 = rs.doc.addlayers[0]
+    assert a0.node == "Box" && a0.base == "idle" && a0.layer == "wave"
+    assert a0.reference == "idle"
+    assert a0.ref_time == 0.5f32 && a0.weight == 1.0f32
+    // Legacy v1/v2 seeds STILL migrate (regression guard: the additive field
+    // did not disturb the shadow-struct paths); add-layers arrive empty.
+    let v2 = "{\"version\":2,\"nodes\":[],\"statics\":[],\"boxes\":[]}"
+    let m2 = si_load_migrated(v2)
+    if m2.is_none() { assert false }
+    let m2d = m2 ?? si_doc_new()
+    assert m2d.version == SI_VER_CURRENT && m2d.addlayers.len() == 0u64
+}
+
+test "scene-editor: additive cascades - rename carries refs, clip clear drops dependents, node removal drops owned" {
+    // RENAME cascade: an add-layer whose target node is renamed keeps
+    // composing its clips (the anims/blends cascade precedent extended).
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_add(mut s, "N".clone(), "gamma".clone(), 1.0f32, false)
+    assert se_anim_addlayer(mut s, "N".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), 0.5f32, 1.0f32)
+    assert se_rename(mut s, 0u64, "M".clone())
+    assert s.doc.addlayers.len() == 1u64
+    assert s.doc.addlayers[0].node == "M"
+    assert se_valid(s.doc)
+    // UNDO restores the pre-rename doc byte-for-byte (SNAP entry).
+    let post_rename = se_save_text(s)
+    assert se_undo(mut s)
+    assert s.doc.addlayers[0].node == "N"
+    assert se_redo(mut s)
+    assert se_save_text(s) == post_rename
+    // CLIP-CLEAR cascade: clearing ANY of the three roles (base / layer /
+    // reference) drops the add-layer in the SAME undoable step (no dangling
+    // add-layer trap - the code-6 gate would refuse play on it).
+    let s2 = se_new()
+    assert se_add(mut s2, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s2, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_add(mut s2, "N".clone(), "gamma".clone(), 1.0f32, false)
+    assert se_anim_addlayer(mut s2, "N".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), 0.5f32, 1.0f32)
+    // Clearing the BASE role drops it.
+    assert se_anim_clear(mut s2, "N".clone(), "alpha".clone())
+    assert s2.doc.addlayers.len() == 0u64
+    assert se_valid(s2.doc)
+    // Clearing the LAYER role drops it (fresh seed).
+    let s3 = se_new()
+    assert se_add(mut s3, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s3, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s3, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_add(mut s3, "N".clone(), "gamma".clone(), 1.0f32, false)
+    assert se_anim_addlayer(mut s3, "N".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), 0.5f32, 1.0f32)
+    assert se_anim_clear(mut s3, "N".clone(), "beta".clone())
+    assert s3.doc.addlayers.len() == 0u64
+    // Clearing the REFERENCE role drops it (fresh seed).
+    let s4 = se_new()
+    assert se_add(mut s4, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s4, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s4, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_add(mut s4, "N".clone(), "gamma".clone(), 1.0f32, false)
+    assert se_anim_addlayer(mut s4, "N".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), 0.5f32, 1.0f32)
+    assert se_anim_clear(mut s4, "N".clone(), "gamma".clone())
+    assert s4.doc.addlayers.len() == 0u64
+    // NODE REMOVAL: a leaf removal drops the node's add-layers with it.
+    let s5 = se_new()
+    assert se_add(mut s5, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s5, "N".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s5, "N".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_add(mut s5, "N".clone(), "gamma".clone(), 1.0f32, false)
+    assert se_anim_addlayer(mut s5, "N".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), 0.5f32, 1.0f32)
+    assert se_remove(mut s5, 0u64)
+    assert s5.doc.addlayers.len() == 0u64
+    assert se_valid(s5.doc)
+    // SUBTREE REMOVAL: same rule over the whole gone-name set.
+    let s6 = se_new()
+    assert se_add(mut s6, "Root".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_add(mut s6, "Kid".clone(), "Root".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s6, "Kid".clone(), "alpha".clone(), 1.0f32, false)
+    assert se_anim_add(mut s6, "Kid".clone(), "beta".clone(), 1.0f32, false)
+    assert se_anim_add(mut s6, "Kid".clone(), "gamma".clone(), 1.0f32, false)
+    assert se_anim_addlayer(mut s6, "Kid".clone(), "alpha".clone(), "beta".clone(), "gamma".clone(), 0.5f32, 1.0f32)
+    assert se_remove_subtree(mut s6, 1u64)
+    assert s6.doc.addlayers.len() == 0u64
+    assert se_valid(s6.doc)
+}
+
+test "scene-editor: additive play application - INSTANCE composition witnesses, identity edges, neutrality, determinism" {
+    // Fixture (the classic idle+wave idiom): Box owning idle (px 0 -> 2, py
+    // 0 -> 2 over [0, 1]) and wave (px 0 -> 4, py 0 -> 1); add-layer
+    // (idle, wave, reference=idle@0.5, w=1). Hand-computed composed values
+    // (measured f32 exactness: tick 15 = 0.25 EXACT, tick 45 = 0.75000006,
+    // tick 60 = 1.0 EXACT - the W scenario's measurements):
+    //   px(t) = idle_px(t) + 1*(wave_px(t) - idle_px(0.5)) = 6t - 1
+    //   py(t) = idle_py(t) + 1*(wave_py(t) - idle_py(0.5)) = 3t - 1
+    //   frame 0: px = -1.0 (-1000 milli), py = -1.0 (-1000);
+    //   tick 45: px = 3.5 (3500), py = 1.25 (1250);
+    //   tick 60: px = 5.0 (5000), py = 2.0 (2000) - the ZERO-DELTA moment
+    //   (wave_py(1) = 1.0 = ref_py): the guard returns idle_py(1) = 2.0
+    //   BIT-EXACTLY.
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "idle".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "idle".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "idle".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "idle".clone(), "py".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "idle".clone(), "py".clone(), 1.0f32, 2.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "wave".clone(), 1.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "wave".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "wave".clone(), "px".clone(), 1.0f32, 4.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "wave".clone(), "py".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "wave".clone(), "py".clone(), 1.0f32, 1.0f32)
+    assert se_anim_addlayer(mut s, "Box".clone(), "idle".clone(), "wave".clone(), "idle".clone(), 0.5f32, 1.0f32)
+    let meshes = Vec.new<Mesh>()
+    let before = se_save_text(s)
+    let begun = se_play_begin(s.doc.clone(), meshes)
+    if begun.is_none() { assert false }
+    let pf0 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf = pf0
+    if begun is .Some(v) { pf = v }
+    // Frame 0 samples t=0: px = 0 + (0 - 1) = -1.0; py = -1.0 (the reference
+    // term pulls BOTH channels down - the naive form would give 0).
+    let _r0 = se_play_tick(mut pf)
+    let o0 = nt_world_transform(pf.eng.nt, 0u64) ?? transform_identity()
+    assert (o0.origin.x * 1000.0f32).to_i64() == -1000i64
+    assert (o0.origin.y * 1000.0f32).to_i64() == -1000i64
+    // 45 ticks: t = 0.75000006 -> px = 3.5 (3500), py = 1.25 (1250).
+    let i = 0u64
+    while i < 45u64 {
+        let _r = se_play_tick(mut pf)
+        i = i + 1u64
+    }
+    let o1 = nt_world_transform(pf.eng.nt, 0u64) ?? transform_identity()
+    assert (o1.origin.x * 1000.0f32).to_i64() == 3500i64
+    assert (o1.origin.y * 1000.0f32).to_i64() == 1250i64
+    // 15 more: t = 1.0 EXACT -> px = 5.0 (5000); py = 2.0 (2000) via the
+    // ZERO-DELTA guard (wave_py(1) = ref_py = 1.0 -> idle_py(1) bit-exact).
+    let j = 0u64
+    while j < 15u64 {
+        let _r = se_play_tick(mut pf)
+        j = j + 1u64
+    }
+    let o2 = nt_world_transform(pf.eng.nt, 0u64) ?? transform_identity()
+    assert (o2.origin.x * 1000.0f32).to_i64() == 5000i64
+    assert (o2.origin.y * 1000.0f32).to_i64() == 2000i64
+    // NO-ADDLAYER CONTROL: the same clips WITHOUT the descriptor resolve
+    // last-write-wins in document order (wave drives px AND py): at t=1.0
+    // px = 4.0, py = 1.0 - DIFFERENT from the composed 5.0/2.0 (the additive
+    // layer genuinely composes).
+    let s2 = se_new()
+    assert se_add(mut s2, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s2, "Box".clone(), "idle".clone(), 1.0f32, false)
+    assert se_anim_key(mut s2, "Box".clone(), "idle".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s2, "Box".clone(), "idle".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_key(mut s2, "Box".clone(), "idle".clone(), "py".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s2, "Box".clone(), "idle".clone(), "py".clone(), 1.0f32, 2.0f32)
+    assert se_anim_add(mut s2, "Box".clone(), "wave".clone(), 1.0f32, false)
+    assert se_anim_key(mut s2, "Box".clone(), "wave".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s2, "Box".clone(), "wave".clone(), "px".clone(), 1.0f32, 4.0f32)
+    assert se_anim_key(mut s2, "Box".clone(), "wave".clone(), "py".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s2, "Box".clone(), "wave".clone(), "py".clone(), 1.0f32, 1.0f32)
+    let begun2 = se_play_begin(s2.doc.clone(), meshes)
+    if begun2.is_none() { assert false }
+    let pf20 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf2 = pf20
+    if begun2 is .Some(v) { pf2 = v }
+    let n = 0u64
+    while n < 61u64 {
+        let _r = se_play_tick(mut pf2)
+        n = n + 1u64
+    }
+    let oc = nt_world_transform(pf2.eng.nt, 0u64) ?? transform_identity()
+    assert (oc.origin.x * 1000.0f32).to_i64() == 4000i64
+    assert (oc.origin.y * 1000.0f32).to_i64() == 1000i64
+    // W = 0 IDENTITY AT PLAY LEVEL: the same doc with weight 0 resolves to
+    // PURE BASE on the covered channels (idle drives px AND py: at t=1.0
+    // px = 2.0, py = 2.0 - bit-exact via the fast path; wave's contribution
+    // vanishes entirely).
+    let s3 = se_new()
+    assert se_add(mut s3, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s3, "Box".clone(), "idle".clone(), 1.0f32, false)
+    assert se_anim_key(mut s3, "Box".clone(), "idle".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s3, "Box".clone(), "idle".clone(), "px".clone(), 1.0f32, 2.0f32)
+    assert se_anim_key(mut s3, "Box".clone(), "idle".clone(), "py".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s3, "Box".clone(), "idle".clone(), "py".clone(), 1.0f32, 2.0f32)
+    assert se_anim_add(mut s3, "Box".clone(), "wave".clone(), 1.0f32, false)
+    assert se_anim_key(mut s3, "Box".clone(), "wave".clone(), "px".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s3, "Box".clone(), "wave".clone(), "px".clone(), 1.0f32, 4.0f32)
+    assert se_anim_key(mut s3, "Box".clone(), "wave".clone(), "py".clone(), 0.0f32, 0.0f32)
+    assert se_anim_key(mut s3, "Box".clone(), "wave".clone(), "py".clone(), 1.0f32, 1.0f32)
+    assert se_anim_addlayer(mut s3, "Box".clone(), "idle".clone(), "wave".clone(), "idle".clone(), 0.5f32, 0.0f32)
+    let begun3 = se_play_begin(s3.doc.clone(), meshes)
+    if begun3.is_none() { assert false }
+    let pf30 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf3 = pf30
+    if begun3 is .Some(v) { pf3 = v }
+    let m = 0u64
+    while m < 61u64 {
+        let _r = se_play_tick(mut pf3)
+        m = m + 1u64
+    }
+    let ow = nt_world_transform(pf3.eng.nt, 0u64) ?? transform_identity()
+    assert ow.origin.x == 2.0f32
+    assert ow.origin.y == 2.0f32
+    // DETERMINISM: a second instance from the SAME additive doc lands
+    // bit-identically after the same tick count.
+    let begun4 = se_play_begin(s.doc.clone(), meshes)
+    if begun4.is_none() { assert false }
+    let pf40 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf4 = pf40
+    if begun4 is .Some(v) { pf4 = v }
+    let p = 0u64
+    while p < 61u64 {
+        let _r = se_play_tick(mut pf4)
+        p = p + 1u64
+    }
+    let o5 = nt_world_transform(pf4.eng.nt, 0u64) ?? transform_identity()
+    assert o5.origin.x == o2.origin.x
+    assert o5.origin.y == o2.origin.y
+    assert o5.origin.z == o2.origin.z
+    // NEUTRALITY: the session document survived the additive play cycle
+    // byte-identical (play wrote the INSTANCE only; the additive list rode
+    // by value into SePlay at begin).
+    assert se_save_text(s) == before
+}

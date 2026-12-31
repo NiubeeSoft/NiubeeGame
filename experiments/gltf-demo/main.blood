@@ -105,6 +105,29 @@ namespace gltf.demo
 //   The KHR scene's BMP travels as a fifth hex line ([gd] hex5=...) for the
 //   cross-leg byte-identity contract.
 //
+// CUBICSPLINE witnesses (Arc A deepening part 5, GD6_* scene from
+// glb_cubic_data.blood / gen-cubic-oracle.py): a flat-shaded cube GLB whose
+// root node carries ONE CUBICSPLINE translation channel over t in [0, 2]
+// (asymmetric tangent pairs + a zero-tangent smoothstep arch channel), plus
+// a LINEAR-twin control GLB (same geometry/keys, LINEAR interpolation):
+//   C1 cubic-import  - the GLB imports with its sampler flagged cubic
+//                      (shape + parse-acceptance witness).
+//   C2 cubic-mid     - at t=0.5 the animated corner lands at the numpy-f32
+//                      oracle world position EXACTLY; the LINEAR-twin corner
+//                      position does NOT exist (the generator proves the two
+//                      corner sets are disjoint - the cubic motion genuinely
+//                      differs from LINEAR at the pinned midtime).
+//   C3 cubic-motion  - rendered frames t=0/t=1: the t=0 top-face-center
+//                      region's ink count CHANGES across the frames (the
+//                      animation moved geometry); the cubic t=0.5 render
+//                      BYTE-DIFFERS from the LINEAR-twin t=0.5 render under
+//                      the same camera/atlas (interpolation quality differs
+//                      in pixels, not just samples).
+//   C4 cubic-det     - re-rendering t=1 is byte-identical; t=0 differs from
+//                      t=1 (the animation produced different bytes).
+//   The cubic scene's BMP (t=1 endpoint frame) travels as a sixth hex line
+//   ([gd] hex6=...) for the cross-leg byte-identity contract.
+//
 // Dual-leg contract (skin-demo precedent): BMP byte GENERATION is pure
 // computation shared by both legs; DISK WRITING is native-only (the wasip1
 // libc lacks openat/unlinkat); the wasip1 leg transports its bytes as hex
@@ -375,8 +398,8 @@ fn gd_draw_pass(mut fb: niubee.runtime.Framebuffer, mut depth: Vec<f32>, vp: niu
 /// witness, and print the greppable contract lines. Pure runtime kernels +
 /// Stdio only - no clock, no filesystem, no host services. Returns (good,
 /// scene BMP, textured-scene BMP, skinned-scene BMP, morphed-scene BMP,
-/// KHR-scene BMP).
-fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// KHR-scene BMP, cubic-scene BMP).
+fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     // ---- import ----
     let imp = niubee.runtime.gltf_import(GD_SCENE_GLB)
     let import_ok = imp.ok && imp.err == niubee.runtime.GLTF_OK
@@ -703,8 +726,85 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.
         unlit_ok = m2.unlit && unlit_n == 1u64
         say("[gd] khr-unlit=${unlit_ok}\n")?
     }
-    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det && morph_ok_shape && weights_ok && bind_m && tip1_m && motion_m && morph_det && khr_shape_ok && uvbake_ok && shift_ok && emis_ok && unlit_ok
-    return (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k)
+    // ---- CUBICSPLINE witnesses (C1-C4, GD6_* scene from
+    // glb_cubic_data.blood / gen-cubic-oracle.py): the cube's root node
+    // carries ONE CUBICSPLINE translation channel (asymmetric tangent pairs
+    // + a zero-tangent smoothstep arch); the LINEAR-twin control GLB proves
+    // the interpolation quality differs in PIXELS at the pinned midtime. ----
+    let impc6 = niubee.runtime.gltf_import(GD6_SCENE_GLB)
+    let imql6 = niubee.runtime.gltf_import(GD6_LIN_GLB)
+    let cubic_flag = false
+    if impc6.ok && impc6.anims.len() > 0u64 {
+        cubic_flag = impc6.anims[0].samplers.len() > 0u64 && impc6.anims[0].samplers[0].cubic && !impc6.anims[0].samplers[0].step
+    }
+    let cubic_shape_ok = impc6.ok && impc6.nodes.len() == GD6_NODE_N && impc6.meshes.len() == GD6_MESHREC_N && impc6.anims.len() == GD6_ANIM_N && cubic_flag
+    say("[gd] cubic-import=${cubic_shape_ok} nodes=${impc6.nodes.len()}/${GD6_NODE_N} meshes=${impc6.meshes.len()}/${GD6_MESHREC_N} anims=${impc6.anims.len()}/${GD6_ANIM_N} cubic-flag=${cubic_flag}\n")?
+    let mid6_ok = false
+    let motion6_ok = false
+    let lindiff6_ok = false
+    let cubic_det = false
+    let bmp_c6 = Vec.new<u8>()
+    if cubic_shape_ok {
+        // C2: at t=0.5 the animated corner lands at the numpy-f32 oracle
+        // world position EXACTLY; the LINEAR-twin corner position must NOT
+        // exist (the generator proves the two corner sets disjoint).
+        let pwm6o = niubee.runtime.gltf_pose_world_meshes(impc6, 0i64, GD6_T_MID)
+        if pwm6o.is_some() {
+            if pwm6o is .Some(pwm6) {
+                mid6_ok = gd_has_world_vert(pwm6, GD6_CORNER_CUBIC_MID[0], GD6_CORNER_CUBIC_MID[1], GD6_CORNER_CUBIC_MID[2]) && !gd_has_world_vert(pwm6, GD6_CORNER_LINEAR_MID[0], GD6_CORNER_LINEAR_MID[1], GD6_CORNER_LINEAR_MID[2])
+            }
+        }
+        say("[gd] cubic-mid=${mid6_ok}\n")?
+        // Camera framing the t=0..t=1 sweep (cube centers (0,0,1) -> (2,1,1)).
+        let vp6 = niubee.runtime.mat4_mul(niubee.runtime.mat4_perspective(1.0f32, 1.6f32, 0.1f32, 100.0f32), niubee.runtime.mat4_look_at(niubee.runtime.v3(1.0f32, 1.2f32, 6.0f32), niubee.runtime.v3(1.0f32, 0.5f32, 1.0f32), niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32)))
+        let pw06o = niubee.runtime.gltf_pose_world_meshes(impc6, 0i64, 0.0f32)
+        let pw16o = niubee.runtime.gltf_pose_world_meshes(impc6, 0i64, 1.0f32)
+        let pwm6b = niubee.runtime.gltf_pose_world_meshes(impc6, 0i64, GD6_T_MID)
+        let plm6o = niubee.runtime.gltf_pose_world_meshes(imql6, 0i64, GD6_T_MID)
+        if pw06o.is_some() && pw16o.is_some() && pwm6b.is_some() && plm6o.is_some() {
+            if pw06o is .Some(pw06) && pw16o is .Some(pw16) && pwm6b is .Some(pwm6) && plm6o is .Some(plm6) {
+                // C3a: the t=0 top-face-center region's ink count CHANGES
+                // across frames t=0/t=1 (the animation moved geometry).
+                let pp6 = gd_project(vp6, niubee.runtime.v3(GD6_PROBE_TOP_T0[0], GD6_PROBE_TOP_T0[1], GD6_PROBE_TOP_T0[2]), GD_W, GD_H)
+                let fc0 = niubee.runtime.fb_new(GD_W, GD_H)
+                let dc0 = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+                gd_draw_pass(mut fc0, mut dc0, vp6, light, pw06, atlas.view_of())
+                let fc1 = niubee.runtime.fb_new(GD_W, GD_H)
+                let dc1 = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+                gd_draw_pass(mut fc1, mut dc1, vp6, light, pw16, atlas.view_of())
+                let rc0 = gd_region_ink(fc0, pp6.0, pp6.1, 5i64)
+                let rc1 = gd_region_ink(fc1, pp6.0, pp6.1, 5i64)
+                motion6_ok = pp6.2 && rc0 > 0u64 && rc0 != rc1
+                say("[gd] cubic-motion=${motion6_ok} r-top=(${rc0},${rc1})\n")?
+                // C3b: the cubic t=0.5 render BYTE-DIFFERS from the LINEAR-
+                // twin t=0.5 render under the same camera/atlas.
+                let fcm = niubee.runtime.fb_new(GD_W, GD_H)
+                let dcm = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+                gd_draw_pass(mut fcm, mut dcm, vp6, light, pwm6, atlas.view_of())
+                let flm = niubee.runtime.fb_new(GD_W, GD_H)
+                let dlm = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+                gd_draw_pass(mut flm, mut dlm, vp6, light, plm6, atlas.view_of())
+                let bmcm = niubee.runtime.fb_to_bmp(fcm)
+                let bmlm = niubee.runtime.fb_to_bmp(flm)
+                lindiff6_ok = !gd_bytes_eq(bmcm.view_of(), bmlm.view_of())
+                say("[gd] cubic-lindiff=${lindiff6_ok}\n")?
+                // C4: determinism - re-rendering t=1 is byte-identical; t=0
+                // differs from t=1 (the animation produced different bytes).
+                let fcd = niubee.runtime.fb_new(GD_W, GD_H)
+                let dcd = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+                gd_draw_pass(mut fcd, mut dcd, vp6, light, pw16, atlas.view_of())
+                let bmp6a = niubee.runtime.fb_to_bmp(fc1)
+                let bmp6b = niubee.runtime.fb_to_bmp(fcd)
+                let bmp60 = niubee.runtime.fb_to_bmp(fc0)
+                cubic_det = gd_bytes_eq(bmp6a.view_of(), bmp6b.view_of()) && !gd_bytes_eq(bmp60.view_of(), bmp6a.view_of())
+                bmp_c6 = bmp6a
+            }
+        }
+    }
+    say("[gd] cubic-det=${cubic_det}\n")?
+    say("[gd] bmp6-bytes=${bmp_c6.len()}\n")?
+    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det && morph_ok_shape && weights_ok && bind_m && tip1_m && motion_m && morph_det && khr_shape_ok && uvbake_ok && shift_ok && emis_ok && unlit_ok && cubic_shape_ok && mid6_ok && motion6_ok && lindiff6_ok && cubic_det
+    return (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6)
 }
 
 /// Native leg entry: the shared pure pipeline, then the native-only disk
@@ -712,22 +812,25 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let out_dir = if args.len() > 0u64 { args[0] } else { "/tmp" }
-    let (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k) = gd_core()?
+    let (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6) = gd_core()?
     gd_say_hex("hex", bmp.view_of())?
     gd_say_hex("hex2", bmp_t.view_of())?
     gd_say_hex("hex3", bmp_s.view_of())?
     gd_say_hex("hex4", bmp_m.view_of())?
     gd_say_hex("hex5", bmp_k.view_of())?
+    gd_say_hex("hex6", bmp_c6.view_of())?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo.bmp"), bmp)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_tex.bmp"), bmp_t)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_skin.bmp"), bmp_s)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_morph.bmp"), bmp_m)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_khr.bmp"), bmp_k)?
+    std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_cubic.bmp"), bmp_c6)?
     say("[gd] bmp=written\n")?
     say("[gd] bmp2=written\n")?
     say("[gd] bmp3=written\n")?
     say("[gd] bmp4=written\n")?
     say("[gd] bmp5=written\n")?
+    say("[gd] bmp6=written\n")?
     if !good {
         say("[gd] FAIL checks\n")?
         return 1u8
@@ -743,17 +846,19 @@ namespace gltf.demo.wasi
 /// fd_write + proc_exit). Prints the same contract lines and transports the
 /// bytes as the same hex line; "[gd] bmp=memory" marks the no-disk-write leg.
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k) = gltf.demo.gd_core()?
+    let (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6) = gltf.demo.gd_core()?
     gltf.demo.gd_say_hex("hex", bmp.view_of())?
     gltf.demo.gd_say_hex("hex2", bmp_t.view_of())?
     gltf.demo.gd_say_hex("hex3", bmp_s.view_of())?
     gltf.demo.gd_say_hex("hex4", bmp_m.view_of())?
     gltf.demo.gd_say_hex("hex5", bmp_k.view_of())?
+    gltf.demo.gd_say_hex("hex6", bmp_c6.view_of())?
     gltf.demo.say("[gd] bmp=memory\n")?
     gltf.demo.say("[gd] bmp2=memory\n")?
     gltf.demo.say("[gd] bmp3=memory\n")?
     gltf.demo.say("[gd] bmp4=memory\n")?
     gltf.demo.say("[gd] bmp5=memory\n")?
+    gltf.demo.say("[gd] bmp6=memory\n")?
     if !good {
         gltf.demo.say("[gd] FAIL checks\n")?
         return 1u8

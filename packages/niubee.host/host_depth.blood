@@ -1385,3 +1385,79 @@ pub fn hd_compute_particles_view_render(n: u64, clear_first: i32) -> bool needs 
     let rc = NiubeeDepth3d.nh3d_compute_particles_view_render_3d(n, clear_first)
     hd_rc_ok(rc)
 }
+
+// ---- Arc C deepening part 4: tiled particle field pass + indirect dispatch -----
+// The compute gap-list items 1+2 post-particles close here: the R128 box-test
+// view's O(count)-per-fragment cost is replaced by a TILED FIELD PASS whose
+// per-fragment render cost is O(1) REGARDLESS of population (a second compute
+// stage writes a per-texel coverage field; the view samples it once per
+// fragment), and the indirect-dispatch mechanism (DispatchWorkgroupsIndirect -
+// GPU-driven particle counts / LOD) lands as the step entry's twin. The full
+// design record (Phase-0 probe verdicts - the indirect-dispatch SUPPORT verdict
+// + error matrix, the three tiled-shape verdicts + the selection rationale, the
+// measured capacity scaling; conventions table; failure contract; cap-bit
+// decision; neutrality) lives in render3d_common.h's part-4 section; this block
+// is the thin refuse-before-FFI wrapper family (the house hd_ discipline).
+// CAP-BIT DECISION (round-101..109 precedent): NO new capability bit. cover /
+// step_indirect keep the R126 compute-lane prerequisite (an initialized host's
+// device+queue ONLY - no cap bit check, render-independent); cover_view_render
+// rides the standard draw-prerequisite class (cap bit0 via hd_depth_available,
+// like every other render entry). The local gates here mirror the C validation
+// so bad inputs refuse without an FFI crossing.
+
+/// Arc C part 4: run the TILED COVERAGE pass for the whole seeded particle
+/// system (ONE compute dispatch of EXACTLY 1024 workgroups = one thread per
+/// texel of the fixed 256x256 coverage field + the single-box bridge into the
+/// DEDICATED coverage texture, in ONE submit). NO count parameter (a documented
+/// deviation from the R128 view's n: the coverage pass renders the WHOLE seeded
+/// system; subset rendering remains available through the R128 box-test view).
+/// Returns true only for the documented success rc (the C entry uses the 0 =
+/// success / 1 = refusal form, mapped through hd_rc_ok). THE U2-PRECEDENT
+/// FAIL-CLOSED FORM lives C-side: called BEFORE any successful
+/// hd_compute_particles_seed (the particle lane not live), the cover refuses
+/// (rc 1 -> false) before any GPU work - it never covers undefined state.
+/// REQUIRES an initialized host (device + queue) ONLY (no cap bit check).
+pub fn hd_compute_particles_cover() -> bool needs { niubee.host.NiubeeDepth3d } {
+    let rc = NiubeeDepth3d.nh3d_compute_particles_cover_3d()
+    hd_rc_ok(rc)
+}
+
+/// Arc C part 4: render the coverage field into the scene target through the
+/// dedicated coverage-view pipeline - ONE texture sample PER FRAGMENT, O(1)
+/// regardless of population (the arc's headline: the R128 box-test view's
+/// O(count)-per-fragment cost is gone). `clear_first`: the R127/R128 view-render
+/// convention (1 clears the scene attachment to the standing clear value AND
+/// the light target to black opaque; 0 loads them). Refuses closed BEFORE
+/// crossing FFI when the depth-3d lane is unavailable or clear_first is outside
+/// {0,1} (the C side refuses those too - the single source of truth is the C
+/// validation), then returns true only for the documented success rc. THE U2-
+/// PRECEDENT FAIL-CLOSED FORM lives C-side: called BEFORE any successful
+/// hd_compute_particles_cover (the coverage texture not live), the draw refuses
+/// (rc 1 -> false) before creating anything - it never samples undefined
+/// content. REQUIRES cap bit0 (the draw path).
+pub fn hd_compute_particles_cover_view_render(clear_first: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if clear_first != 0i32 && clear_first != 1i32 { return false }
+    let rc = NiubeeDepth3d.nh3d_compute_particles_cover_view_render_3d(clear_first)
+    hd_rc_ok(rc)
+}
+
+/// Arc C part 4: advance the particle system ONE frame through the INDIRECT
+/// dispatch (the step entry's twin: identical validation + semantics, but the
+/// dispatch reads its workgroup count from the GPU args buffer via
+/// DispatchWorkgroupsIndirect instead of the CPU-side count; the args are
+/// rewritten from the seeded count on EVERY call - CPU-side validation at write
+/// time, the landing's only-writer contract; the kernel is the R128 integrator
+/// VERBATIM). `dt`/`gx`/`gy`/`bounds`: the step entry's domain verbatim (the
+/// local gate's `dt > 0` comparison also refuses NaN - the house comparison-
+/// chain idiom). Refuses closed BEFORE crossing FFI on a non-positive dt/
+/// bounds, then returns true only for the documented success rc. THE U2-
+/// PRECEDENT FAIL-CLOSED FORM lives C-side: called BEFORE any successful
+/// hd_compute_particles_seed (the lane not live), the step refuses (rc 1 ->
+/// false) before any GPU work. REQUIRES an initialized host (device + queue)
+/// ONLY (no cap bit check).
+pub fn hd_compute_particles_step_indirect(dt: f32, gx: f32, gy: f32, bounds: f32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !(dt > 0.0f32) || !(bounds > 0.0f32) { return false }
+    let rc = NiubeeDepth3d.nh3d_compute_particles_step_indirect_3d(dt, gx, gy, bounds)
+    hd_rc_ok(rc)
+}

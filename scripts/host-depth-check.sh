@@ -1158,6 +1158,44 @@
 #          counter-gate load-bearing (bad entry point + dropped gate -> SIGABRT
 #          at submit; gate kept -> graceful fail-closed) - the R125/R126/R127
 #          precedent re-proven for the particle lane.
+#          ROUND 130 EXTENSION (Arc C deepening part 4 - the tiled particle field
+#          pass + indirect dispatch): section Z runs LAST (R101-R128 neutrality
+#          convention). The R128 box-test view's O(count)-texture-loads-PER-
+#          FRAGMENT cost (witness-scale only; measured ~27.8 ms/frame at the
+#          FULL 32768 cap on a 64x64 frame, linear in fragments x count) is
+#          replaced by a COVERAGE FIELD PASS: a second compute stage (one thread
+#          per texel of the FIXED 256x256 field, reading the particle state
+#          buffer directly) writes a per-texel binary coverage flag; the proven
+#          CopyBufferToTexture bridge carries it to a DEDICATED coverage texture;
+#          the view samples ONCE PER FRAGMENT - O(1) regardless of population.
+#          The indirect-dispatch mechanism (DispatchWorkgroupsIndirect - GPU-
+#          driven counts / LOD) lands as the step entry's twin (args buffer
+#          COPY_DST|INDIRECT rewritten from the seeded count on every call; the
+#          kernel is the R128 integrator VERBATIM). Z witnesses: Z1 refusal
+#          battery (NULL-host cores, parameter battery, clear_first domain,
+#          cover-view-before-cover U2 form); Z2 seed + cover + cover-view + the
+#          EXACT coverage pixel oracle (nearest-sampling texel mapping tx =
+#          floor((bx+0.5)*256/W) - probe-proven against the GPU's nearest
+#          sampling) + lit census + gate sanity; Z3 PIXEL MOTION through the
+#          coverage path (frame differs + frame-3 mirror oracle); Z4 the
+#          PRODUCTION-SCALE witness (1024 particles, 32x32 grid, same element-
+#          wise oracle); Z5 INDIRECT EQUIVALENCE (4 step_indirect frames vs the
+#          CPU mirror EXACT + a regular-step TWIN byte-identical, diff=0); Z6
+#          NEUTRALITY (mesh frame A, part-4 ops, mesh frame B - framediff=0);
+#          Z7 terminal hygiene. The PRE-LANE U2 refusals (cover / step-indirect
+#          BEFORE any seed) need a FRESH process (section Y leaves the lane
+#          LIVE): the harness gains a THIRD "zpre" invocation pinning them
+#          (rc 1 + counter unchanged). The P0 probe record (the indirect-
+#          dispatch SUPPORT verdict + error matrix - over-limit args are a
+#          SILENT no-op, missing-CopyDst is a capturable Path-A at write, over-
+#          dispatch within limits is guard-inert; the three tiled-shape verdicts
+#          - instanced quads FEASIBLE but feature-gated behind the native-only
+#          VertexWritableStorage, the coverage field pass SELECTED, screen-space
+#          tiling rejected-by-design; the measured capacity-scaling curves) lives
+#          in render3d_common.h's part-4 section. Demo consumer:
+#          experiments/compute-demo + scripts/compute-demo-check.sh (part-4
+#          section: production-scale cover witness, indirect equivalence,
+#          artifacts byte-identical across runs).
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -2108,6 +2146,19 @@ extern int nh3d_compute_particles_step(const void *h, float dt, float gx, float 
 extern int nh3d_compute_particles_readback(const void *h, float *out, uint64_t max_f32);
 extern int nh3d_compute_particles_to_texture(const void *h, uint64_t n);
 extern int nh3d_compute_particles_view_render(const void *h, uint64_t n, int clear_first);
+// Arc C part 4 (tiled particle field pass + indirect dispatch): the part-4
+// surface (cover / cover-view / step-indirect). Hand-declared like every other
+// host extern in this harness (no header include).
+extern int nh3d_compute_particles_cover_3d(void);
+extern int nh3d_compute_particles_cover_view_render_3d(int clear_first);
+extern int nh3d_compute_particles_step_indirect_3d(float dt, float gx, float gy, float bounds);
+// CORE entries for the NULL-host refusal tests only (cast-compatible
+// declarations - the real parameters are const Nh3dHost*; NULL passes cleanly
+// at the ABI level and the core refuses BEFORE any dereference; the same
+// discipline as the particle core externs above).
+extern int nh3d_compute_particles_cover(const void *h);
+extern int nh3d_compute_particles_cover_view_render(const void *h, int clear_first);
+extern int nh3d_compute_particles_step_indirect(const void *h, float dt, float gx, float gy, float bounds);
 // Mirrors NH3D_USER_SHADER_MAX (render3d_common.h) - the harness declares its
 // externs by hand (no header include), so the cap constant is mirrored here.
 #define NH3D_USER_SHADER_MAX_LOCAL 65536u
@@ -2813,6 +2864,27 @@ int main(int argc, char **argv) {
         CHECK(pdr256[pt_shc] < pe_recv, "pres: shadow-center depth below receiver depth at 256");
         if (g_fails != 0) { printf("[hdcheck-pres] %d failure(s)\n", g_fails); return 1; }
         printf("[hdcheck-pres] checks green\n");
+        return 0;
+    }
+    // ZPRE mode (Arc C part 4): the PRE-LANE U2 refusals need a FRESH process
+    // (the full run leaves the particle lane LIVE from section Y, and the
+    // pre-seed forms only exist before the first seed): cover / cover-view /
+    // step-indirect BEFORE any seed refuse closed (rc 1, counter unchanged -
+    // they never cover or integrate undefined state). The script runs this
+    // mode as a third harness invocation after "pres".
+    if (argc > 1 && strcmp(argv[1], "zpre") == 0) {
+        printf("[hdcheck-zpre] pre-lane part-4 refusals\n");
+        if (!nh_init_offscreen(W, H)) { printf("[hdcheck-zpre] FAIL: nh_init_offscreen\n"); return 1; }
+        uint8_t patlas[256 * 256 * 4];
+        make_atlas(patlas);
+        if (nh_upload_atlas(patlas, 256, 256) <= 0) { printf("[hdcheck-zpre] FAIL: atlas\n"); return 1; }
+        int zgen = nh3d_error_gen();
+        CHECK(nh3d_compute_particles_cover_3d() == 1, "zpre: cover pre-seed refused (U2 form)");
+        CHECK(nh3d_compute_particles_cover_view_render_3d(1) == 1, "zpre: cover-view pre-cover refused (U2 form)");
+        CHECK(nh3d_compute_particles_step_indirect_3d(0.5f, 0.0f, 0.25f, 1.0f) == 1, "zpre: step-indirect pre-seed refused (U2 form)");
+        CHECK(nh3d_error_gen() == zgen, "zpre: refusals left the counter unchanged");
+        if (g_fails != 0) { printf("[hdcheck-zpre] %d failure(s)\n", g_fails); return 1; }
+        printf("[hdcheck-zpre] checks green\n");
         return 0;
     }
     // A. fail-closed probe BEFORE any host init.
@@ -6928,6 +7000,313 @@ int main(int argc, char **argv) {
     // every copy + every refusal - fired ZERO Path-A errors on the clean path).
     CHECK(nh3d_error_gen() == ygen0, "Y8 error counter STILL at the Y0 baseline (whole-section gate sanity)");
 
+    // ========================================================================
+    // SECTION Z (Arc C deepening part 4): TILED PARTICLE FIELD PASS + INDIRECT
+    // DISPATCH. The R128 box-test view's O(count)-texture-loads-PER-FRAGMENT
+    // cost is replaced by a coverage field pass (a second compute stage - one
+    // thread per texel of the FIXED 256x256 field, reading the particle state
+    // buffer directly - writes a per-texel binary coverage flag; the proven
+    // CopyBufferToTexture bridge carries it to a DEDICATED coverage texture;
+    // the view samples ONCE PER FRAGMENT - O(1) regardless of population), and
+    // the indirect-dispatch mechanism (DispatchWorkgroupsIndirect - GPU-driven
+    // counts / LOD) lands as the step entry's twin (args buffer COPY_DST|
+    // INDIRECT rewritten from the seeded count on every call; the kernel is the
+    // R128 integrator VERBATIM). Schedule: the Y schedule verbatim (DYADIC-
+    // EXACT - the CPU mirror is EXACT, zero FMA exposure). Witnesses:
+    // Z0 hygiene (error-counter baseline; gi passthrough re-asserted).
+    // Z1 refusals: NULL-host core forms (cover/cover-view/step-indirect), the
+    //    step-indirect parameter battery (dt=0/<0, bounds=0/<0, NaN dt/gx/gy/
+    //    bounds), cover-view clear_first out of domain, cover-view BEFORE cover
+    //    (U2 form - the coverage texture is NULL here; the pre-seed U2 forms
+    //    are pinned by the separate "zpre" fresh-process run). Counter unchanged.
+    // Z2 seed + cover + cover-view + the EXACT coverage pixel oracle: frame
+    //    pixel (bx,by) lit iff the coverage texel at the NEAREST-SAMPLING
+    //    mapping (tx = floor((bx+0.5)*256/W), ty likewise) is 1.0, where the
+    //    texel is lit iff SOME seeded particle box-hits its center (abs+compare
+    //    only - NO tolerance); lit census + non-vacuity; the counter UNCHANGED
+    //    across the lazy creations + dispatch (gate sanity).
+    // Z3 PIXEL MOTION through the coverage path: step to frame 3 (mirror to the
+    //    same frame), cover again - the frame DIFFERS from Z2's (the dots moved)
+    //    AND matches its own coverage oracle (frame-3 mirror positions). THE
+    //    TEETH: a stale coverage field (cover not re-run) or a kernel that did
+    //    not advance the state would fail both asserts.
+    // Z4 PRODUCTION-SCALE WITNESS: 1024 particles (32x32 grid, dyadic-exact)
+    //    through the coverage path - the scale the R128 box-test view cannot
+    //    carry; the SAME element-wise oracle (the O(field x count) work lives
+    //    GPU-side, fully parallel - the P0 probe measured ~1.5 ms at this scale).
+    // Z5 INDIRECT EQUIVALENCE: reseed + 4 steps via step_indirect -> the state
+    //    matches the CPU mirror EXACTLY element-wise ([pos|vel]); a TWIN run
+    //    (reseed + 4 regular steps) is BYTE-IDENTICAL to the indirect state
+    //    (diff=0 - the strongest witness: same kernel, different dispatch
+    //    mechanism). Counter unchanged (the args-buffer creation is clean).
+    // Z6 NEUTRALITY (the W5/Y7 shape): mesh frame A, part-4 ops (seed +
+    //    step-indirect + cover + cover-view), mesh frame B - A == B BYTE-
+    //    IDENTICAL (framediff=0) + non-vacuity.
+    // Z7 terminal hygiene (the counter still at the Z0 baseline).
+    // ========================================================================
+
+    // Z0. hygiene: snapshot the error counter (the part-4 creation windows must
+    // leave it untouched on the clean path) and re-assert the gi passthrough.
+    int zgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f);
+    enum { ZN = 130 };   // the Y schedule verbatim
+    static float zpos[ZN * 2], zvel[ZN * 2];       // seed state
+    static float zmir[ZN * 2], zvmir[ZN * 2];      // CPU mirror state
+    static float zret[ZN * 4], zret2[ZN * 4];      // readback buffers
+    for (int i = 0; i < ZN; i++) {
+        zpos[i * 2 + 0] = ((float)(i % 64) + 0.5f) / 64.0f;          // columns 0.5..63.5 /64
+        zpos[i * 2 + 1] = ((float)(i / 64) * 4.0f + 8.5f) / 64.0f;   // rows 8.5/12.5/16.5 /64
+        zvel[i * 2 + 0] = 0.0f;
+        zvel[i * 2 + 1] = 0.25f;
+    }
+    const float ZDT = 0.5f, ZGX = 0.0f, ZGY = 0.25f, ZB = 1.0f;
+
+    // Z1. refusals: the NULL-host core forms + the step-indirect parameter
+    // battery + the cover-view domain checks. The pre-seed U2 forms (cover /
+    // step-indirect BEFORE any seed) are pinned by the "zpre" fresh-process run
+    // (the lane is LIVE here from section Y); the cover-view-before-cover U2
+    // form IS testable here (the coverage texture is NULL until Z2).
+    int zgen1 = nh3d_error_gen();
+    CHECK(nh3d_compute_particles_cover(NULL) == 1, "Z1 NULL host cover refused (core)");
+    CHECK(nh3d_compute_particles_cover_view_render(NULL, 1) == 1, "Z1 NULL host cover-view refused (core)");
+    CHECK(nh3d_compute_particles_step_indirect(NULL, ZDT, ZGX, ZGY, ZB) == 1, "Z1 NULL host step-indirect refused (core)");
+    CHECK(nh3d_compute_particles_cover_view_render_3d(1) == 1, "Z1 cover-view pre-cover refused (U2 form)");
+    CHECK(nh3d_compute_particles_step_indirect_3d(0.0f, ZGX, ZGY, ZB) == 1, "Z1 step-indirect dt=0 refused");
+    CHECK(nh3d_compute_particles_step_indirect_3d(-1.0f, ZGX, ZGY, ZB) == 1, "Z1 step-indirect dt<0 refused");
+    CHECK(nh3d_compute_particles_step_indirect_3d(ZDT, ZGX, ZGY, 0.0f) == 1, "Z1 step-indirect bounds=0 refused");
+    CHECK(nh3d_compute_particles_step_indirect_3d(ZDT, ZGX, ZGY, -1.0f) == 1, "Z1 step-indirect bounds<0 refused");
+    float znan = 0.0f / 0.0f;
+    CHECK(nh3d_compute_particles_step_indirect_3d(znan, ZGX, ZGY, ZB) == 1, "Z1 step-indirect NaN dt refused");
+    CHECK(nh3d_compute_particles_step_indirect_3d(ZDT, znan, ZGY, ZB) == 1, "Z1 step-indirect NaN gx refused");
+    CHECK(nh3d_compute_particles_step_indirect_3d(ZDT, ZGX, znan, ZB) == 1, "Z1 step-indirect NaN gy refused");
+    CHECK(nh3d_compute_particles_step_indirect_3d(ZDT, ZGX, ZGY, znan) == 1, "Z1 step-indirect NaN bounds refused");
+    CHECK(nh3d_compute_particles_cover_view_render_3d(2) == 1, "Z1 cover-view clear_first=2 refused");
+    CHECK(nh3d_error_gen() == zgen1, "Z1 refusals left the counter unchanged");
+
+    // Z2. seed + cover + cover-view + the EXACT coverage pixel oracle. The
+    // lazy gated creations happen HERE (the coverage lane + texture + view
+    // pipeline); the counter must stay put across them (gate sanity). Oracle:
+    // frame pixel (bx,by) lit iff the coverage texel at the nearest-sampling
+    // mapping is 1.0; the texel is lit iff SOME seeded particle (frame-0 seed
+    // positions - no steps yet) box-hits the texel center (radius 0.02 - the
+    // NH3D_PARTICLE_VIEW_RADIUS convention). At the 64x64 frame the mapping is
+    // tx = 4*bx+2, ty = 4*by+2 (exact integers - the truncating cast is safe;
+    // the P0 probe proved the mapping against the GPU's nearest sampling).
+    int zgen2 = nh3d_error_gen();
+    CHECK(nh3d_compute_particles_seed_3d(zpos, zvel, ZN) == 0, "Z2 seed rc");
+    CHECK(nh3d_compute_particles_cover_3d() == 0, "Z2 cover rc");
+    CHECK(nh3d_error_gen() == zgen2, "Z2 cover error counter UNCHANGED (clean creation - gate sanity)");
+    CHECK(nh3d_compute_particles_cover_view_render_3d(1) == 0, "Z2 cover-view rc");
+    CHECK(nh_composite() == 0, "Z2 composite");
+    static uint8_t zfr[W * H * 4];
+    CHECK(nh_copy_pixels(zfr, (size_t)(W * H * 4)) == 0, "Z2 copy");
+    int zulit = 0, zoof = 0;
+    for (int py = 0; py < H; py++) {
+        for (int px = 0; px < W; px++) {
+            float uvx = ((float)px + 0.5f) / 64.0f;
+            float uvy = ((float)py + 0.5f) / 64.0f;
+            uint32_t tx = (uint32_t)(uvx * 256.0f);
+            uint32_t ty = (uint32_t)(uvy * 256.0f);
+            int lit = 0;
+            for (int i = 0; i < ZN && !lit; i++) {
+                float cx = ((float)tx + 0.5f) / 256.0f;
+                float cy = ((float)ty + 0.5f) / 256.0f;
+                float dx = cx - zpos[i * 2]; if (dx < 0.0f) dx = -dx;
+                float dy = cy - zpos[i * 2 + 1]; if (dy < 0.0f) dy = -dy;
+                if (dx < 0.02f && dy < 0.02f) lit = 1;
+            }
+            const uint8_t *p = zfr + ((size_t)py * W + px) * 4;
+            int got = (p[0] > 128);
+            if (got) zulit++;
+            if (got != lit) zoof++;
+            if (p[3] != 255u) zoof++;
+        }
+    }
+    printf("[hdcheck] Z2 lit=%d oracle mismatches=%d\n", zulit, zoof);
+    CHECK(zoof == 0, "Z2 coverage oracle EXACT (every pixel; nearest-sampling texel mapping)");
+    // Lit census (measured-then-pinned): the Y schedule's representative-texel
+    // offset (0.125/64 from each pixel center) never crosses the 0.02 radius
+    // boundary for dyadic positions, so the coverage-path census EQUALS the
+    // R128 box-test census (Y6's 393 = 192+192+9) EXACTLY - the two sampling
+    // resolutions agree on this schedule (the P0 probe proved the mapping
+    // against the GPU's nearest sampling; this pin proves the census equality).
+    CHECK(zulit == 393, "Z2 lit census EXACT (393 = the Y6 census: coverage sampling agrees with the box test on this schedule)");
+
+    // Z3. PIXEL MOTION through the coverage path: step to frame 3 (mirror to
+    // the same frame - semi-implicit Euler + reflect guard, the Y6b pattern),
+    // cover AGAIN (the field must refresh - a stale field would keep Z2's dots),
+    // render + the frame-3 oracle + the frame-diff vs Z2.
+    memcpy(zmir, zpos, sizeof(zpos));
+    memcpy(zvmir, zvel, sizeof(zvel));
+    for (int f = 0; f < 3; f++) {
+        CHECK(nh3d_compute_particles_step_3d(ZDT, ZGX, ZGY, ZB) == 0, "Z3 step rc");
+        for (int i = 0; i < ZN; i++) {
+            float *mp = zmir + i * 2, *mv = zvmir + i * 2;
+            mv[0] = mv[0] + ZGX * ZDT;
+            mv[1] = mv[1] + ZGY * ZDT;
+            mp[0] = mp[0] + mv[0] * ZDT;
+            mp[1] = mp[1] + mv[1] * ZDT;
+            if (mp[0] < 0.0f || mp[0] > ZB) { mp[0] = mp[0] < 0.0f ? 0.0f : ZB; mv[0] = -mv[0]; }
+            if (mp[1] < 0.0f || mp[1] > ZB) { mp[1] = mp[1] < 0.0f ? 0.0f : ZB; mv[1] = -mv[1]; }
+        }
+    }
+    CHECK(nh3d_compute_particles_cover_3d() == 0, "Z3 cover rc");
+    CHECK(nh3d_compute_particles_cover_view_render_3d(1) == 0, "Z3 cover-view rc");
+    CHECK(nh_composite() == 0, "Z3 composite");
+    static uint8_t zfr2[W * H * 4];
+    CHECK(nh_copy_pixels(zfr2, (size_t)(W * H * 4)) == 0, "Z3 copy");
+    int zmd = 0, zm2 = 0, zl2 = 0;
+    for (int py = 0; py < H; py++) {
+        for (int px = 0; px < W; px++) {
+            float uvx = ((float)px + 0.5f) / 64.0f;
+            float uvy = ((float)py + 0.5f) / 64.0f;
+            uint32_t tx = (uint32_t)(uvx * 256.0f);
+            uint32_t ty = (uint32_t)(uvy * 256.0f);
+            int lit = 0;
+            for (int i = 0; i < ZN && !lit; i++) {
+                float cx = ((float)tx + 0.5f) / 256.0f;
+                float cy = ((float)ty + 0.5f) / 256.0f;
+                float dx = cx - zmir[i * 2]; if (dx < 0.0f) dx = -dx;
+                float dy = cy - zmir[i * 2 + 1]; if (dy < 0.0f) dy = -dy;
+                if (dx < 0.02f && dy < 0.02f) lit = 1;
+            }
+            const uint8_t *p = zfr2 + ((size_t)py * W + px) * 4;
+            const uint8_t *q = zfr + ((size_t)py * W + px) * 4;
+            if (p[0] != q[0] || p[1] != q[1] || p[2] != q[2] || p[3] != q[3]) zmd++;
+            int got = (p[0] > 128);
+            if (got) zl2++;
+            if (got != lit) zm2++;
+            if (p[3] != 255u) zm2++;
+        }
+    }
+    printf("[hdcheck] Z3 changed=%d lit=%d oracle mismatches=%d\n", zmd, zl2, zm2);
+    // Pixel-motion census (measured-then-pinned; mirrors Y6b's structure):
+    // frame-3 lights 387 (the row-2 group bounced -> a single row band x its
+    // 3 columns), the bands are disjoint between the frames -> symmetric
+    // difference 393+387 = 780 changed pixels (EQUALS Y6b's 780 - the motion
+    // witness is identical across the two sampling paths on this schedule).
+    CHECK(zmd == 780, "Z3 frame differs from Z2 EXACT (780 pixels: 393+387 disjoint bands - equals Y6b)");
+    CHECK(zm2 == 0, "Z3 frame-3 coverage oracle EXACT (mirror positions)");
+    CHECK(zl2 == 387, "Z3 frame-3 lit census EXACT (387: the bounced row-2 group)");
+
+    // Z4. PRODUCTION-SCALE WITNESS: 1024 particles (32x32 grid, dyadic-exact)
+    // through the coverage path - the population scale the R128 box-test view
+    // cannot carry (O(count)-per-fragment). The SAME element-wise oracle (the
+    // O(field x count) work lives GPU-side: 65536 threads x 1024 particles,
+    // fully parallel - the P0 probe measured ~1.5 ms at this scale).
+    enum { Z4N = 1024 };
+    static float z4pos[Z4N * 2], z4vel[Z4N * 2];
+    for (int i = 0; i < Z4N; i++) {
+        z4pos[i * 2 + 0] = ((float)(i % 32) + 0.5f) / 32.0f;
+        z4pos[i * 2 + 1] = ((float)(i / 32) + 0.5f) / 32.0f;
+        z4vel[i * 2 + 0] = 0.0f;
+        z4vel[i * 2 + 1] = 0.0f;
+    }
+    CHECK(nh3d_compute_particles_seed_3d(z4pos, z4vel, Z4N) == 0, "Z4 seed rc");
+    CHECK(nh3d_compute_particles_cover_3d() == 0, "Z4 cover rc");
+    CHECK(nh3d_compute_particles_cover_view_render_3d(1) == 0, "Z4 cover-view rc");
+    CHECK(nh_composite() == 0, "Z4 composite");
+    static uint8_t zfr4[W * H * 4];
+    CHECK(nh_copy_pixels(zfr4, (size_t)(W * H * 4)) == 0, "Z4 copy");
+    int z4lit = 0, z4oof = 0;
+    for (int py = 0; py < H; py++) {
+        for (int px = 0; px < W; px++) {
+            float uvx = ((float)px + 0.5f) / 64.0f;
+            float uvy = ((float)py + 0.5f) / 64.0f;
+            uint32_t tx = (uint32_t)(uvx * 256.0f);
+            uint32_t ty = (uint32_t)(uvy * 256.0f);
+            int lit = 0;
+            for (int i = 0; i < Z4N && !lit; i++) {
+                float cx = ((float)tx + 0.5f) / 256.0f;
+                float cy = ((float)ty + 0.5f) / 256.0f;
+                float dx = cx - z4pos[i * 2]; if (dx < 0.0f) dx = -dx;
+                float dy = cy - z4pos[i * 2 + 1]; if (dy < 0.0f) dy = -dy;
+                if (dx < 0.02f && dy < 0.02f) lit = 1;
+            }
+            const uint8_t *p = zfr4 + ((size_t)py * W + px) * 4;
+            int got = (p[0] > 128);
+            if (got) z4lit++;
+            if (got != lit) z4oof++;
+            if (p[3] != 255u) z4oof++;
+        }
+    }
+    printf("[hdcheck] Z4 lit=%d oracle mismatches=%d\n", z4lit, z4oof);
+    CHECK(z4oof == 0, "Z4 1024-particle coverage oracle EXACT (production-scale witness)");
+    // Census (measured-then-pinned): the 32x32 grid's dot spacing (1/32) is
+    // BELOW the dot diameter (0.04), so the overlapping dots cover EVERY frame
+    // pixel at 64x64 - the full-frame lit count (4096) is the expected census
+    // (the element-wise oracle above is the discriminating witness, not the
+    // census; the census pins the saturation state).
+    CHECK(z4lit == 4096, "Z4 lit census EXACT (4096: the dense grid saturates the frame - overlapping dots)");
+
+    // Z5. INDIRECT EQUIVALENCE: reseed fresh + 4 steps via step_indirect -> the
+    // state matches the CPU mirror EXACTLY element-wise ([pos|vel] layout); a
+    // TWIN run (reseed + 4 REGULAR steps) is BYTE-IDENTICAL to the indirect
+    // state (diff=0 - the strongest witness: same kernel, different dispatch
+    // mechanism). The args-buffer creation happens at the FIRST successful
+    // step_indirect (CPU-side descriptor validation - the counter stays put).
+    CHECK(nh3d_compute_particles_seed_3d(zpos, zvel, ZN) == 0, "Z5 reseed rc");
+    memcpy(zmir, zpos, sizeof(zpos));
+    memcpy(zvmir, zvel, sizeof(zvel));
+    for (int f = 0; f < 4; f++) {
+        CHECK(nh3d_compute_particles_step_indirect_3d(ZDT, ZGX, ZGY, ZB) == 0, "Z5 step-indirect rc");
+        for (int i = 0; i < ZN; i++) {
+            float *mp = zmir + i * 2, *mv = zvmir + i * 2;
+            mv[0] = mv[0] + ZGX * ZDT;
+            mv[1] = mv[1] + ZGY * ZDT;
+            mp[0] = mp[0] + mv[0] * ZDT;
+            mp[1] = mp[1] + mv[1] * ZDT;
+            if (mp[0] < 0.0f || mp[0] > ZB) { mp[0] = mp[0] < 0.0f ? 0.0f : ZB; mv[0] = -mv[0]; }
+            if (mp[1] < 0.0f || mp[1] > ZB) { mp[1] = mp[1] < 0.0f ? 0.0f : ZB; mv[1] = -mv[1]; }
+        }
+    }
+    CHECK(nh3d_compute_particles_readback_3d(zret, (uint64_t)(ZN * 4)) == ZN * 4, "Z5 readback rc");
+    int zod = 0;
+    for (int k = 0; k < ZN * 4; k++) {
+        float want = (k < ZN * 2) ? zmir[k] : zvmir[k - ZN * 2];
+        if (zret[k] != want) zod++;
+    }
+    // Twin: reseed + 4 REGULAR steps -> byte-identical state.
+    CHECK(nh3d_compute_particles_seed_3d(zpos, zvel, ZN) == 0, "Z5 twin reseed rc");
+    for (int f = 0; f < 4; f++) {
+        CHECK(nh3d_compute_particles_step_3d(ZDT, ZGX, ZGY, ZB) == 0, "Z5 twin step rc");
+    }
+    CHECK(nh3d_compute_particles_readback_3d(zret2, (uint64_t)(ZN * 4)) == ZN * 4, "Z5 twin readback rc");
+    int ztd = 0;
+    for (int k = 0; k < ZN * 4; k++) { if (zret[k] != zret2[k]) ztd++; }
+    printf("[hdcheck] Z5 indirect-vs-mirror mismatches=%d twin-diff=%d\n", zod, ztd);
+    CHECK(zod == 0, "Z5 indirect state EXACT vs CPU mirror (4 frames)");
+    CHECK(ztd == 0, "Z5 indirect == direct-step state BYTE-IDENTICAL (twin equivalence)");
+    CHECK(nh3d_error_gen() == zgen2, "Z5 error counter UNCHANGED (gate sanity - args creation clean)");
+
+    // Z6. NEUTRALITY (the W5/Y7 shape): mesh frame A, part-4 ops BETWEEN the
+    // renders, mesh frame B - A must be BYTE-IDENTICAL to B (the part-4 lane
+    // leaves the render lane untouched; the render lane's own determinism was
+    // pinned by V4/W5/X8/Y7, so a divergence here indicts the part-4 lane).
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "Z6 frameA draw rc");
+    CHECK(nh_composite() == 0, "Z6 frameA composite");
+    static uint8_t zfrA[W * H * 4];
+    CHECK(nh_copy_pixels(zfrA, (size_t)(W * H * 4)) == 0, "Z6 frameA copy");
+    CHECK(!(UPXC(zfrA, 32, 32, 0) == 6 && UPXC(zfrA, 32, 32, 1) == 3 && UPXC(zfrA, 32, 32, 2) == 3),
+          "Z6 frameA center is quad content (non-vacuity)");
+    CHECK(nh3d_compute_particles_seed_3d(zpos, zvel, ZN) == 0, "Z6 particle seed rc");
+    CHECK(nh3d_compute_particles_step_indirect_3d(ZDT, ZGX, ZGY, ZB) == 0, "Z6 step-indirect rc");
+    CHECK(nh3d_compute_particles_cover_3d() == 0, "Z6 cover rc");
+    CHECK(nh3d_compute_particles_cover_view_render_3d(1) == 0, "Z6 cover-view rc");
+    CHECK(nh3d_draw_mesh_list_3d(uvw, 4, uui, 6, uvvo, uvn, uivo, uin, 1, qvp, udL, 0.25f, 1) == 0, "Z6 frameB draw rc");
+    CHECK(nh_composite() == 0, "Z6 frameB composite");
+    static uint8_t zfrB[W * H * 4];
+    CHECK(nh_copy_pixels(zfrB, (size_t)(W * H * 4)) == 0, "Z6 frameB copy");
+    int znd = 0;
+    for (size_t k = 0; k < sizeof(zfrA); k++) { if (zfrA[k] != zfrB[k]) znd++; }
+    printf("[hdcheck] Z6 neutrality framediff=%d\n", znd);
+    CHECK(znd == 0, "Z6 render lane BYTE-IDENTICAL across part-4 ops (neutrality)");
+
+    // Z7. terminal hygiene: the final error-counter snapshot must still equal
+    // the Z0 baseline (the WHOLE part-4 section - creation + every dispatch +
+    // every copy + every refusal - fired ZERO Path-A errors on the clean path).
+    CHECK(nh3d_error_gen() == zgen0, "Z7 error counter STILL at the Z0 baseline (whole-section gate sanity)");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;
@@ -6941,6 +7320,10 @@ env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/hd_check"
 # path only exists before the first ensure): set_resolution BEFORE any
 # draw/probe records the resolution, and the first creation builds at it.
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/hd_check" pres
+# Arc C part 4: the PRE-LANE U2 refusals need a FRESH process (the full run
+# leaves the particle lane LIVE from section Y): cover / cover-view / step-
+# indirect BEFORE any seed refuse closed (rc 1, counter unchanged).
+env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/hd_check" zpre
 
 echo "== leg 4: Blood-level end-to-end (hd_ wrapper via throwaway workspace) =="
 WS="$WORK/ws"

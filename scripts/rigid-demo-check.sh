@@ -28,6 +28,13 @@
 # closed; removal_floater: removing a sleeping stack's bottom box wakes the
 # floater which falls dy<0 to the ground - the sticky-sleep consequence closed
 # - while an unrelated far-away island stays bit-frozen) -
+# PLUS the B13 joint-expansion witnesses (spring_stretch: a spring distance
+# joint settles to the DISCRETE equilibrium stretch with bounded energy;
+# hinge_limits: a limited pendulum's kernel angle contained every step with the
+# bound genuinely reached and impacts dissipating; motor_spin: a zero-g hinge
+# motor converges to its target with bounded acceleration under the world-hinge
+# sign convention; motor_hold: a gravity-loaded motor at target 0 holds the body
+# frozen - no creep, no oscillation) -
 # with the wasip1 leg BYTE-IDENTICAL to the native one
 # (pure computation: no clock, no filesystem, no argv; the minimal WASI shim
 # runner scripts/run-wasm.js imports only fd_write + proc_exit). Exits
@@ -64,6 +71,10 @@ echo "$OUT" | grep -q "\[rigid\] kin_rotate omega_r=[0-9]\+ radial=[0-9]\+ yaw_e
 echo "$OUT" | grep -q "\[rigid\] kin_infinite identical=true bounced=true ball_vx=[0-9]\+ floater_dy=0 ok=true" || { echo "FAIL: kinematic infinite-mass witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] island_wake settled_at=[1-9][0-9]* awake_in_one_step=4 ok=true" || { echo "FAIL: island wake witness failed (gradual wake not closed?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] removal_floater fell=true dy=-[0-9]\+ unrel_frozen=true ok=true" || { echo "FAIL: removal floater witness failed (sticky-sleep not closed?)"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] spring_stretch stretch=[0-9]\+ expect=[0-9]\+ e_gain=[0-9]\+ ok=true" || { echo "FAIL: spring witness failed (equilibrium/bounded-energy?)"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] hinge_limits max_theta=7[0-9]\+ at_bound=[1-9][0-9]* e_loss=[0-9]\+ ok=true" || { echo "FAIL: hinge limit witness failed (containment/non-vacuity?)"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] motor_spin conv=15 min_wz=-3000 final_wz=-2999 ok=true" || { echo "FAIL: motor spin-up witness failed (convergence/convention?)"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] motor_hold drift=[0-9]\+ wz=0 v=0 ok=true" || { echo "FAIL: motor hold witness failed (frozen-against-gravity?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] dual=true" || { echo "FAIL: double-run identity failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] snapshot_replay=true" || { echo "FAIL: snapshot replay identity failed"; exit 1; }
 

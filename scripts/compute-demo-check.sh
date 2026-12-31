@@ -46,6 +46,21 @@
 #     determinism diff=0 + BOTH particle artifacts (/tmp/compute-demo-particles.
 #     bin 128 bytes LE f32; /tmp/compute-demo-pview.bin 16384 bytes BGRA) BYTE-
 #     IDENTICAL across runs, and the particle invalid-input fail-closed battery;
+#   - the PART-4 section (Arc C deepening part 4 - the TILED COVERAGE pass +
+#     the indirect dispatch) holds: the cover-view-before-cover refusal (U2
+#     form; the pre-seed forms are pinned host-side by the zpre run), the
+#     frame-0 EXACT coverage oracle (the nearest-sampling texel mapping tx =
+#     floor((bx+0.5)*256/64) - probe-proven against the GPU's nearest sampling)
+#     + the lit census 393 (= the Y6 box-test census EXACTLY - the two sampling
+#     resolutions agree on the dyadic schedule) + the greppable probes, the
+#     INDIRECT EQUIVALENCE (4 step_indirect frames vs the CPU mirror EXACT +
+#     a regular-step TWIN byte-identical, diff=0), the PIXEL MOTION through the
+#     coverage path (frame differs: changed=2340 bytes = 780 pixels x 3 RGB
+#     bytes + the frame-3 oracle EXACT), the PRODUCTION-SCALE witness (1024
+#     particles, 32x32 grid: oracle EXACT + the saturated census 4096), the
+#     determinism diff=0 + BOTH part-4 artifacts (/tmp/compute-demo-indirect.
+#     bin 2080 bytes LE f32; /tmp/compute-demo-coview.bin 16384 bytes BGRA)
+#     BYTE-IDENTICAL across runs;
 #   - the run is CAPTURE-DIAGNOSTIC-FREE (zero "nh3d: uncaptured device error"
 #     lines - the C-fixed compute creation windows are clean; the gate sanity).
 # LEG STATUS (standing gaps, documented honestly): mac (Darwin) + linux are
@@ -140,7 +155,23 @@ for w in \
   "compute-demo: particles bounce witnessed (final y=0.125)" \
   "compute-demo: particles determinism diff=0" \
   "compute-demo: wrote /tmp/compute-demo-particles.bin" \
-  "compute-demo: particles invalid input refused"; do
+  "compute-demo: particles invalid input refused" \
+  "compute-demo: cover pre-lane refused" \
+  "compute-demo: cover frame0 oracle mismatches=0" \
+  "compute-demo: cover frame0 lit=393" \
+  "compute-demo: particles probe cv-3-8 got_lit=true want_lit=true alpha=255 ok=true" \
+  "compute-demo: particles probe cv-3-20 got_lit=false want_lit=false alpha=255 ok=true" \
+  "compute-demo: cover frame0 non-vacuous" \
+  "compute-demo: wrote /tmp/compute-demo-coview.bin" \
+  "compute-demo: cover indirect oracle mismatches=0" \
+  "compute-demo: cover indirect twin diff=0" \
+  "compute-demo: cover frame3 oracle mismatches=0" \
+  "compute-demo: cover pixel motion changed=2340" \
+  "compute-demo: cover scale oracle mismatches=0" \
+  "compute-demo: cover scale lit=4096" \
+  "compute-demo: cover scale n=1024 production-scale witness" \
+  "compute-demo: cover determinism diff=0" \
+  "compute-demo: wrote /tmp/compute-demo-indirect.bin"; do
   if ! grep -q "$w" "$WORK/run1.log"; then
     echo "FAIL: witness '$w' missing from run 1"
     exit 1
@@ -197,6 +228,26 @@ if [ "$(wc -c < /tmp/compute-demo-pview.bin | tr -d ' ')" != "16384" ]; then
   exit 1
 fi
 cp /tmp/compute-demo-pview.bin "$WORK/pview1.bin"
+# Part-4 artifacts: the indirect-final state readback (520 f32 = 2080 bytes LE)
+# and the frame-0 coverage view (64*64*4 = 16384 BGRA bytes).
+if [ ! -f /tmp/compute-demo-indirect.bin ]; then
+  echo "FAIL: indirect state artifact missing"
+  exit 1
+fi
+if [ "$(wc -c < /tmp/compute-demo-indirect.bin | tr -d ' ')" != "2080" ]; then
+  echo "FAIL: indirect state artifact wrong size"
+  exit 1
+fi
+cp /tmp/compute-demo-indirect.bin "$WORK/indirect1.bin"
+if [ ! -f /tmp/compute-demo-coview.bin ]; then
+  echo "FAIL: coverage view artifact missing"
+  exit 1
+fi
+if [ "$(wc -c < /tmp/compute-demo-coview.bin | tr -d ' ')" != "16384" ]; then
+  echo "FAIL: coverage view artifact wrong size"
+  exit 1
+fi
+cp /tmp/compute-demo-coview.bin "$WORK/coview1.bin"
 
 echo "== compute-demo: run 2 (artifact-level determinism) =="
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/compute-demo" > "$WORK/run2.log" 2>&1
@@ -209,6 +260,8 @@ cp /tmp/compute-demo-out.bin "$WORK/demo2.bin"
 cp /tmp/compute-demo-interop.bin "$WORK/interop2.bin"
 cp /tmp/compute-demo-particles.bin "$WORK/particles2.bin"
 cp /tmp/compute-demo-pview.bin "$WORK/pview2.bin"
+cp /tmp/compute-demo-indirect.bin "$WORK/indirect2.bin"
+cp /tmp/compute-demo-coview.bin "$WORK/coview2.bin"
 if ! cmp -s "$WORK/demo1.bin" "$WORK/demo2.bin"; then
   echo "FAIL: raw artifact differs across runs (non-deterministic output)"
   exit 1
@@ -225,5 +278,13 @@ if ! cmp -s "$WORK/pview1.bin" "$WORK/pview2.bin"; then
   echo "FAIL: particle view artifact differs across runs (non-deterministic render)"
   exit 1
 fi
+if ! cmp -s "$WORK/indirect1.bin" "$WORK/indirect2.bin"; then
+  echo "FAIL: indirect state artifact differs across runs (non-deterministic indirect dispatch)"
+  exit 1
+fi
+if ! cmp -s "$WORK/coview1.bin" "$WORK/coview2.bin"; then
+  echo "FAIL: coverage view artifact differs across runs (non-deterministic coverage render)"
+  exit 1
+fi
 
-echo "compute-demo-check: ALL GREEN (native $OS; raw LE-f32 + interop BGRA + particle state/view artifacts byte-identical across runs)"
+echo "compute-demo-check: ALL GREEN (native $OS; raw LE-f32 + interop BGRA + particle state/view + indirect state/coverage view artifacts byte-identical across runs)"

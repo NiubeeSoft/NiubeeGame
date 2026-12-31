@@ -1594,6 +1594,95 @@ int nh3d_compute_particles_view_render_3d(uint64_t n, int clear_first) {
     return nh3d_compute_particles_view_render(&h, n, clear_first);
 }
 
+// ---- Arc C deepening part 4: tiled particle field pass + indirect dispatch ----
+// Same g_ctx fill shape as the R96-R128 wrappers above (FIELD-NAME NOTE, the
+// round-102 lesson: this linux context carries ow/oh (int) - verified against
+// THIS file's LHCtx struct; the Windows context uses client_w/client_h and
+// its copy reflects that). ADDITIVE ONLY - no existing symbol changes. The
+// sign-off contracts live in render3d_common.h's part-4 section (the Phase-0
+// probe verdicts; conventions table; failure contract). NOTE: cover keeps the
+// R126 compute-lane prerequisite (device+queue ONLY - render-independent);
+// cover_view_render rides the standard draw class; step_indirect keeps the
+// compute-lane prerequisite like step. These wrappers still fill the full
+// context (house pattern) so the lane rides the same init path as every other
+// lane. PATTERN-VERIFIED against this file's own wrappers; NOT compiled here
+// (the standing win/linux gap - documented honestly in the arc report).
+
+/// Arc C part 4: run the TILED COVERAGE pass for the whole seeded particle
+/// system (ONE compute dispatch of EXACTLY 1024 workgroups = one thread per
+/// texel of the fixed 256x256 coverage field + the single-box bridge into the
+/// DEDICATED coverage texture, in ONE submit). REQUIRES the particle lane LIVE
+/// (a successful nh3d_compute_particles_seed_3d - the U2-precedent form: called
+/// BEFORE any seed it refuses). FAIL-CLOSED (rc form: 0 = success, 1 =
+/// refusal/failure): unready host, the lane not live, or a latched/failed
+/// creation. REQUIRES an initialized host (device + queue) ONLY - independent
+/// of the render-lane resources (no cap bit). Returns 0 on success, 1 on
+/// refusal.
+int nh3d_compute_particles_cover_3d(void) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_particles_cover(&h);
+}
+
+/// Arc C part 4: render the coverage field into the scene target through the
+/// dedicated coverage-view pipeline - ONE texture sample PER FRAGMENT, O(1)
+/// regardless of population (the arc's headline). `clear_first`: the R127/R128
+/// view-render convention (1 clears the scene attachment to the standing clear
+/// value AND the light target to black opaque; 0 loads them). FAIL-CLOSED (rc
+/// form: 0 = success, 1 = refusal/failure): unready host, clear_first outside
+/// {0,1}, the coverage texture NOT LIVE (called BEFORE any successful
+/// nh3d_compute_particles_cover_3d - the U2-precedent form), or a latched/failed
+/// view-lane creation. REQUIRES the standard draw-prerequisite class (cap
+/// bit0); returns 0 on success, 1 on refusal.
+int nh3d_compute_particles_cover_view_render_3d(int clear_first) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_particles_cover_view_render(&h, clear_first);
+}
+
+/// Arc C part 4: advance the particle system ONE frame through the INDIRECT
+/// dispatch (the step entry's twin: identical validation + semantics, but the
+/// dispatch reads its workgroup count from the GPU args buffer via
+/// DispatchWorkgroupsIndirect; the args are rewritten from the seeded count on
+/// EVERY call - CPU-side validation at write time, the landing's only-writer
+/// contract; the kernel is the R128 integrator VERBATIM). FAIL-CLOSED (rc form:
+/// 0 = success, 1 = refusal/failure): unready host, the particle lane NOT LIVE
+/// (the pre-seed U2 form), non-finite parameters, dt <= 0, bounds <= 0, or a
+/// latched/failed args-buffer creation. REQUIRES an initialized host (device +
+/// queue) ONLY. Returns 0 on success, 1 on refusal.
+int nh3d_compute_particles_step_indirect_3d(float dt, float gx, float gy, float bounds) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_compute_particles_step_indirect(&h, dt, gx, gy, bounds);
+}
+
 // ---- Shadow comparison-bias / eye-distance state knobs (round 104) ---------
 // Same g_ctx fill shape as the R96-R103 wrappers above (FIELD-NAME NOTE, the
 // round-102 lesson: this host's context carries the offscreen/window size as

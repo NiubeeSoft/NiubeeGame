@@ -54,11 +54,17 @@ namespace niubee.runtime
 //                    variants; solved inside the GS velocity loop with a
 //                    separate position-projection pass, per-substep under the
 //                    CCD gate, frozen-anchor sleep semantics (the B7 stage
-//                    block records every pinned decision). Springs/limits/
-//                    motors/fixed/prismatic = follow-up candidates.
-//                    Joint rows are shape-agnostic (they read body state
-//                    generically): capsules attach to joints with no extra
-//                    machinery (pinned by the capsule-joint witness).
+//                    block records every pinned decision). B13 EXPANSION:
+//                    distance joints gain the SPRING/compliance lane (soft
+//                    suspension: implicit spring-damper row, bounded-energy
+//                    contract), hinge joints gain LIMITS (angular min/max -
+//                    door swing stops) and MOTORS (velocity-driven drives -
+//                    wheels/turrets, constraint-consistent delivery, island
+//                    wake). Fixed/prismatic/ball types and cross-step joint
+//                    warm-start stay deferred (the B13 block's deferral
+//                    record). Joint rows are shape-agnostic (they read body
+//                    state generically): capsules attach to joints with no
+//                    extra machinery (pinned by the capsule-joint witness).
 //   REMOVAL (B9) : rigid_remove_body (by stable id) + rigid_remove_static (by
 //                    index). Compaction semantics (indices shift), fail-closed
 //                    joint-refusal when a joint references the removed body,
@@ -169,6 +175,20 @@ namespace niubee.runtime
 //      falsification record names for warm-start safety; see the B11 block
 //      for the identity definitions, tie-break rules, and the measured
 //      carry-churn evidence)
+//   B12 island sleep / island-aware wake                - LANDED (this arc:
+//      union-find islands over dynamic-dynamic contacts + body-body joints;
+//      island-granular wake (a fired source wakes the whole component), joint-
+//      tension wake (a moving joint partner drags sleepers), removal-time
+//      island wake (the sticky-sleep floater class closed); fall-asleep stays
+//      per-body on measured deadlock evidence; see the B12 block)
+//   B13 joint expansion (springs + limits + motors)     - LANDED (this arc:
+//      distance-joint spring/compliance lane (implicit spring-damper soft
+//      row, bias-carries-everything formulation, bounded-energy contract,
+//      discrete equilibrium closed form), hinge LIMITS (anticipatory-band
+//      velocity kill + anchor-preserving angle projection), hinge MOTORS
+//      (Box2D velocity convention, pivot-axis effective mass + anchor-
+//      preserving template - the churn falsification record, island wake);
+//      fixed/prismatic/ball + warm-start deferred; see the B13 block)
 //
 // KNOWN V1 LIMITATIONS (follow-up candidates, documented not hidden):
 //   - No convex hulls. Kinematic bodies LANDED in B10 (their limits: no
@@ -176,12 +196,15 @@ namespace niubee.runtime
 //     detection - a platform driven faster than the CCD cap can still pass
 //     through thin obstacles, the pre-existing cap contract; no kinematic
 //     joints/motors lane yet - joints ATTACH to kinematic bodies but cannot
-//     DRIVE them). Joints LANDED in B7
-//     (distance + hinge); their limits: no spring/stretch compliance lane,
-//     no joint limits/motors, no fixed/prismatic/ball types, no cross-step
-//     joint warm-start carry, world-fixed hinge axes only, and the frozen-
-//     anchor sleep semantics absorb joint forces that should drag sleeping
-//     bodies (island-aware joint wake is the follow-up).
+//     DRIVE them). Joints LANDED in B7 and EXPANDED in B13
+//     (distance + hinge; springs/limits/motors); their remaining limits: no
+//     fixed/prismatic/ball types, no cross-step joint warm-start carry,
+//     world-fixed hinge axes only, single-revolution limit angles (theta wraps
+//     at +/-pi), body-body motors use the anchor-comoving gauge (O(delta*r)
+//     momentum leak for free-floating pairs), and no motor-disable API. The
+//     frozen-anchor sleep semantics were superseded by the B12 island-aware
+//     joint wake for the moving-partner case; motors wake their islands as
+//     drives (the B13 block records every pinned decision).
 //   - Capsules (B8): axis-aligned local segments only (off-axis segments need
 //     a full 3x3 inertia lane - follow-up); capsule-capsule is single-point
 //     (side-side rests are not tip-stable - the multi-point variant defers,
@@ -867,6 +890,12 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     // step's impulses (stage 3). B12: wake is ISLAND-granular (a fired source
     // wakes the whole island). Validity gates live in rb_wake_pass.
     rb_wake_pass(mut w, contacts, gravity, dt, awake_mask, roots)
+    // B13 spring-bias pass: AFTER integration (c_free carries this step's
+    // gravity kick) and AFTER the wake pass (the bias reads the same awake/
+    // frozen split the rows will), BEFORE the solve (positions are constant
+    // through the velocity phase, so one bias per substep is exact for the
+    // whole GS loop). No-op for joint-less and spring-less worlds.
+    rb_spring_bias_pass(mut w, dt)
     // Sequential Gauss-Seidel velocity iterations (fixed ceiling, fixed
     // order) with a deterministic early exit: a full pass that applies no
     // impulse at all means every contact is satisfied/separating, so further
@@ -894,7 +923,7 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
         // Joint-less worlds iterate an empty list - structural neutrality.
         let jvi = 0u64
         while jvi < w.joints.len() {
-            if rb_solve_joint_velocity(mut w, jvi) { applied = true }
+            if rb_solve_joint_velocity(mut w, jvi, dt) { applied = true }
             jvi = jvi + 1u64
         }
         if !applied { it = RIGID_VEL_ITERS }
@@ -1146,6 +1175,11 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
     }
     // B7 lanes: joints compared element-wise (every lane incl. the lam
     // accumulators - deterministic last-substep values; never folded hashes).
+    // B13: the comparison extends to the FULL 6-slot accumulator lane (row 5
+    // is the motor accumulator - a determinism proof that skipped it would
+    // miss motor divergences) and every B13 parameter/scratch lane (the
+    // "EVERY lane" contract of this helper, completed: a partial joint
+    // comparison was an oversight the B13 widening exposed).
     if a.joints.len() != b.joints.len() { return false }
     let ji = 0u64
     while ji < a.joints.len() {
@@ -1157,10 +1191,15 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
         if ja.rest != jb.rest { return false }
         if ja.axis.x != jb.axis.x || ja.axis.y != jb.axis.y || ja.axis.z != jb.axis.z { return false }
         let li = 0u64
-        while li < 5u64 {
+        while li < 6u64 {
             if ja.lam[li] != jb.lam[li] { return false }
             li = li + 1u64
         }
+        if ja.spring_k != jb.spring_k || ja.spring_d != jb.spring_d { return false }
+        if ja.spring_bias != jb.spring_bias { return false }
+        if ja.lim_lo != jb.lim_lo || ja.lim_hi != jb.lim_hi { return false }
+        if ja.has_limits != jb.has_limits { return false }
+        if ja.motor_speed != jb.motor_speed || ja.motor_force != jb.motor_force { return false }
         ji = ji + 1u64
     }
     return true
@@ -2295,6 +2334,29 @@ fn rb_wake_pass(mut w: RigidWorld, contacts: Vec<RbContact>, gravity: Vec3, dt: 
             }
         }
         ji = ji + 1u64
+    }
+    // B13 MOTOR WAKE: an active motor (motor_force > 0) is a DRIVE - like
+    // kinematic velocity it must not act on frozen anchors. Every sleeping
+    // side of a motored joint wakes its island here (world sides have no
+    // body to wake). No awake-at-step-start gate applies: the motor itself
+    // is the source (not partner motion), and same-pass cascade stays
+    // blocked because the contact/joint sources above keep their own gates
+    // (a body woken here was asleep at step start, so it never qualifies as
+    // THEIR source). Consequence (pinned): an active motor keeps its
+    // island's sleepers awake every step - drive semantics; a joint whose
+    // motor is off routes through the ordinary thresholds above.
+    let mi = 0u64
+    while mi < w.joints.len() {
+        let j = w.joints[mi]
+        if j.motor_force > 0.0f32 {
+            if w.bodies[j.a].sleeping {
+                rb_island_wake(mut w, roots, j.a)
+            }
+            if (j.b != RIGID_JOINT_WORLD) && w.bodies[j.b].sleeping {
+                rb_island_wake(mut w, roots, j.b)
+            }
+        }
+        mi = mi + 1u64
     }
 }
 
@@ -3847,12 +3909,21 @@ const RB_JOINT_VEL_EPS: f32 = 1.0e-5f32
 // parity with RbBody's radius/half_extents pair). `lam` holds the
 // within-step accumulated constraint impulses in the documented row order
 // (distance: row 0 radial; hinge: rows 0-2 point-to-point x/y/z, rows 3-4
-// angular t1/t2); reset per substep, surviving the step as the last
-// substep's solved value (observability). Size note (lint honesty): 88 bytes
-// (the linter's large_copy_struct advice joins the pre-existing RbBody/RbContact
-// advisories - same class, documented not hidden): the u64 index pair + the
-// 5-slot accumulator lane mirror RbContact's shape - index-aligned solver loops
-// beat byte-tight packing here.
+// angular t1/t2, row 5 the B13 motor); reset per substep, surviving the
+// step as the last substep's solved value (observability).
+// B13 EXTENSION LANES (springs/limits/motors - all default-INERT, so every
+// legacy construction and every pre-B13 joint stays bit-identical; see the
+// B13 stage block): `spring_k`/`spring_d` (distance-joint softness, both
+// zero = the rigid rod), `spring_bias` (the per-substep soft-row bias, a
+// transient scratch lane like `lam` - recomputed by rb_spring_bias_pass
+// before every solve), `lim_lo`/`lim_hi`/`has_limits` (hinge angular
+// bounds), `motor_speed`/`motor_force` (hinge drive; force > 0 enables).
+// Size note (lint honesty): 120 bytes (the linter's large_copy_struct
+// advice joins the pre-existing RbBody/RbContact/RbCacheRec advisories -
+// same class, documented not hidden): the u64 index pair + the 6-slot
+// accumulator lane mirror RbContact's shape, and the eight B13 f32/bool
+// lanes are the feature's whole parameter surface - index-aligned solver
+// loops and direct field reads beat byte-tight packing here.
 @derive(Copy) pub struct RbJoint {
     /// Joint kind (RB_JOINT_DISTANCE / RB_JOINT_HINGE).
     pub kind: u64
@@ -3869,8 +3940,45 @@ const RB_JOINT_VEL_EPS: f32 = 1.0e-5f32
     /// Normalized world-fixed hinge axis (distance joints keep zero).
     pub axis: Vec3
     /// Within-step accumulated constraint impulses (row order documented
-    /// above; reset per substep by rb_reset_joint_accumulators).
-    pub lam: [f32; 5] = [0.0f32; 5]
+    /// above; reset per substep by rb_reset_joint_accumulators). Row 5 is
+    /// the B13 hinge-motor accumulator (clamped to +/-motor_force*dt);
+    /// distance joints never touch it, plain hinges leave it at zero.
+    pub lam: [f32; 6] = [0.0f32; 6]
+    /// B13 spring stiffness (N/m, distance joints only). 0 with `spring_d`
+    /// = the rigid rod (the original row, bit-identical); either positive
+    /// switches the radial row to the soft-constraint lane (see the B13
+    /// block for the formulation and the stability contract).
+    pub spring_k: f32 = 0.0f32
+    /// B13 spring damping (N*s/m, distance joints only). Damping enters the
+    /// soft row IMPLICITLY (unconditionally stable in kd); 0 keeps the pure
+    /// spring (numerically dissipative backward-Euler dynamics - bounded,
+    /// never gains; documented in the B13 block).
+    pub spring_d: f32 = 0.0f32
+    /// B13 soft-row bias (transient scratch, distance springs only): the
+    /// per-substep target offset computed by rb_spring_bias_pass from the
+    /// post-integration state (stiffness term + free constraint velocity).
+    /// NOT simulation input - recomputed every substep before the solve.
+    pub spring_bias: f32 = 0.0f32
+    /// B13 hinge lower angular bound (rad; has_limits gates).
+    pub lim_lo: f32 = 0.0f32
+    /// B13 hinge upper angular bound (rad; has_limits gates).
+    pub lim_hi: f32 = 0.0f32
+    /// B13 limits-enabled flag (hinges only; false = the original five-row
+    /// hinge, bit-identical). A bool lane because [lo, hi] with lo == hi is
+    /// a LEGAL range (a locked hinge) - no sentinel encoding exists.
+    pub has_limits: bool = false
+    /// B13 hinge motor target speed (rad/s): the drive targets the hinge
+    /// coordinate rate theta_dot = (omega_b - omega_a) . axis toward this
+    /// value (Box2D revolute-motor convention; for a WORLD-anchored hinge
+    /// side b IS the frozen world, so a positive target spins body a
+    /// OPPOSITE the axis - the convention is pinned by the fixed suite).
+    pub motor_speed: f32 = 0.0f32
+    /// B13 hinge motor max torque (N*m): the motor impulse accumulator is
+    /// clamped to +/-motor_force*dt per substep (bounded acceleration).
+    /// > 0 enables the motor AND wakes both sides' islands every step (a
+    /// motor is a DRIVE - the kinematic-velocity wake precedent); there is
+    /// no disable API in this stage (follow-up candidate).
+    pub motor_force: f32 = 0.0f32
 }
 
 /// Add a DISTANCE joint between two dynamic bodies (bilateral rod: holds the
@@ -3892,7 +4000,7 @@ pub fn rigid_add_distance_joint(mut w: RigidWorld, a_id: u64, b_id: u64, anchor_
             let bb = w.bodies[bi]
             let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor_a, ba.pos))
             let lb = quat_rotate(rb_conj(bb.orient), v3_sub(anchor_b, bb.pos))
-            w.joints.push(RbJoint { kind: RB_JOINT_DISTANCE, a: ai, b: bi, la: la, lb: lb, rest: rest, axis: v3(0.0f32, 0.0f32, 0.0f32), lam: [0.0f32; 5] })
+            w.joints.push(RbJoint { kind: RB_JOINT_DISTANCE, a: ai, b: bi, la: la, lb: lb, rest: rest, axis: v3(0.0f32, 0.0f32, 0.0f32) })
             return true
         }
     }
@@ -3936,7 +4044,7 @@ pub fn rigid_add_distance_joint_world(mut w: RigidWorld, a_id: u64, body_anchor:
     if ia is .Some(ai) {
         let ba = w.bodies[ai]
         let la = quat_rotate(rb_conj(ba.orient), v3_sub(body_anchor, ba.pos))
-        w.joints.push(RbJoint { kind: RB_JOINT_DISTANCE, a: ai, b: RIGID_JOINT_WORLD, la: la, lb: world_anchor, rest: rest, axis: v3(0.0f32, 0.0f32, 0.0f32), lam: [0.0f32; 5] })
+        w.joints.push(RbJoint { kind: RB_JOINT_DISTANCE, a: ai, b: RIGID_JOINT_WORLD, la: la, lb: world_anchor, rest: rest, axis: v3(0.0f32, 0.0f32, 0.0f32) })
         return true
     }
     return false
@@ -3951,7 +4059,7 @@ pub fn rigid_add_distance_joint_center_world(mut w: RigidWorld, a_id: u64, world
     let ia = rigid_index_of(w, a_id)
     if ia is .None { return false }
     if ia is .Some(ai) {
-        w.joints.push(RbJoint { kind: RB_JOINT_DISTANCE, a: ai, b: RIGID_JOINT_WORLD, la: v3(0.0f32, 0.0f32, 0.0f32), lb: world_anchor, rest: rest, axis: v3(0.0f32, 0.0f32, 0.0f32), lam: [0.0f32; 5] })
+        w.joints.push(RbJoint { kind: RB_JOINT_DISTANCE, a: ai, b: RIGID_JOINT_WORLD, la: v3(0.0f32, 0.0f32, 0.0f32), lb: world_anchor, rest: rest, axis: v3(0.0f32, 0.0f32, 0.0f32) })
         return true
     }
     return false
@@ -3978,7 +4086,7 @@ pub fn rigid_add_hinge_joint(mut w: RigidWorld, a_id: u64, b_id: u64, anchor: Ve
             let bb = w.bodies[bi]
             let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
             let lb = quat_rotate(rb_conj(bb.orient), v3_sub(anchor, bb.pos))
-            w.joints.push(RbJoint { kind: RB_JOINT_HINGE, a: ai, b: bi, la: la, lb: lb, rest: 0.0f32, axis: na, lam: [0.0f32; 5] })
+            w.joints.push(RbJoint { kind: RB_JOINT_HINGE, a: ai, b: bi, la: la, lb: lb, rest: 0.0f32, axis: na })
             return true
         }
     }
@@ -3998,10 +4106,73 @@ pub fn rigid_add_hinge_joint_world(mut w: RigidWorld, a_id: u64, anchor: Vec3, a
         let na = v3_scale(axis, 1.0f32 / al)
         let ba = w.bodies[ai]
         let la = quat_rotate(rb_conj(ba.orient), v3_sub(anchor, ba.pos))
-        w.joints.push(RbJoint { kind: RB_JOINT_HINGE, a: ai, b: RIGID_JOINT_WORLD, la: la, lb: anchor, rest: 0.0f32, axis: na, lam: [0.0f32; 5] })
+        w.joints.push(RbJoint { kind: RB_JOINT_HINGE, a: ai, b: RIGID_JOINT_WORLD, la: la, lb: anchor, rest: 0.0f32, axis: na })
         return true
     }
     return false
+}
+
+/// B13 SPRING lane: configure a DISTANCE joint as a soft spring-damper
+/// (suspension/compliance idiom). `stiffness` (N/m) and `damping` (N*s/m)
+/// must both be >= 0 (NaN refused - the `!(x >= 0)` gate catches NaN with
+/// the negatives); stiffness == damping == 0 RESTORES the rigid rod (the
+/// original row, bit-identical). Any positive lane switches the radial row
+/// to the implicit soft-constraint formulation (unconditionally stable; see
+/// the B13 stage block for the derivation, the energy contract, and the
+/// stability notes). Fail-closed refusals: out-of-range index, non-distance
+/// joint, negative/NaN parameters. The position-projection pass skips
+/// spring joints by design (compliance is physical state).
+pub fn rigid_set_distance_joint_spring(mut w: RigidWorld, ji: u64, stiffness: f32, damping: f32) -> bool {
+    if ji >= w.joints.len() { return false }
+    if !(stiffness >= 0.0f32) { return false }
+    if !(damping >= 0.0f32) { return false }
+    if w.joints[ji].kind != RB_JOINT_DISTANCE { return false }
+    w.joints[ji].spring_k = stiffness
+    w.joints[ji].spring_d = damping
+    return true
+}
+
+/// B13 LIMITS: bound a HINGE joint's angular coordinate theta (the angle of
+/// side b relative to side a about the axis, right-hand rule; theta_dot =
+/// (omega_b - omega_a) . axis) to [lo, hi] radians. Validation: lo <= hi
+/// (the single gate also refuses NaN - comparisons against NaN are false);
+/// lo == hi is LEGAL (a locked hinge). Single-revolution contract: theta is
+/// wrapped to (-pi, pi], so bounds outside that range never engage and
+/// multi-turn joints must not use limits (documented in the B13 block).
+/// Mechanism: velocity-level outward-rate kills at the bounds (anticipatory
+/// RIGID_JOINT_SLOP band) + position-level angle projection back inside
+/// (rotation about each side's own anchor line, no velocity injected).
+/// Fail-closed refusals: out-of-range index, non-hinge joint, lo > hi/NaN.
+pub fn rigid_set_hinge_limits(mut w: RigidWorld, ji: u64, lo: f32, hi: f32) -> bool {
+    if ji >= w.joints.len() { return false }
+    if !(lo <= hi) { return false }
+    if w.joints[ji].kind != RB_JOINT_HINGE { return false }
+    w.joints[ji].lim_lo = lo
+    w.joints[ji].lim_hi = hi
+    w.joints[ji].has_limits = true
+    return true
+}
+
+/// B13 MOTORS: drive a HINGE joint's angular coordinate rate toward
+/// `target_speed` (rad/s; theta_dot = (omega_b - omega_a) . axis - Box2D
+/// revolute-motor convention; for a WORLD-anchored hinge side b IS the
+/// frozen world, so a POSITIVE target spins body a OPPOSITE the axis - the
+/// convention is pinned by the fixed suite's motor witness). `max_force`
+/// (N*m, the torque cap) must be > 0 (NaN and non-positive refused): the
+/// motor impulse accumulator clamps to +/-max_force*dt per substep, giving
+/// bounded acceleration. A motor is a DRIVE: while active it wakes both
+/// sides' islands every step (the kinematic-velocity wake precedent - a
+/// motorized jointed body cannot stay asleep). There is no disable API in
+/// this stage (follow-up candidate). Fail-closed refusals: out-of-range
+/// index, non-hinge joint, NaN speed, non-positive force.
+pub fn rigid_set_hinge_motor(mut w: RigidWorld, ji: u64, target_speed: f32, max_force: f32) -> bool {
+    if ji >= w.joints.len() { return false }
+    if !(target_speed == target_speed) { return false }
+    if !(max_force > 0.0f32) { return false }
+    if w.joints[ji].kind != RB_JOINT_HINGE { return false }
+    w.joints[ji].motor_speed = target_speed
+    w.joints[ji].motor_force = max_force
+    return true
 }
 
 /// World-space anchor points and lever arms of a joint (LIVE geometry,
@@ -4024,29 +4195,156 @@ fn rb_joint_anchors(w: RigidWorld, j: RbJoint) -> (Vec3, Vec3, Vec3, Vec3) {
 
 /// Reset every joint's accumulators (the per-substep scratch lifecycle:
 // contacts rebuild per substep, joints reset per substep - see the B7
-// header's CCD note). Runs at the top of rb_step_once.
+// header's CCD note). Runs at the top of rb_step_once. The B13 spring_bias
+// lane resets here too (it is per-substep scratch as well; the bias PASS
+// that fills it runs after integration + wake, before the solve - see
+// rb_spring_bias_pass).
 fn rb_reset_joint_accumulators(mut w: RigidWorld) {
     let i = 0u64
     while i < w.joints.len() {
-        w.joints[i].lam = [0.0f32; 5]
+        w.joints[i].lam = [0.0f32; 6]
+        w.joints[i].spring_bias = 0.0f32
         i = i + 1u64
+    }
+}
+
+/// B13 signed hinge angle around the joint's world axis (theta = the angle
+/// of side b RELATIVE to side a, right-hand rule about `axis`; theta_dot =
+/// (omega_b - omega_a) . axis exactly). Extraction: q_rel = conj(q_a) (*)
+/// q_b is the relative rotation; for a hinge its vector part lies along the
+/// axis, so theta = 2*atan2(dot(vec(q_rel), axis), w(q_rel)) - the standard
+/// quaternion-angle projection, wrapped to (-pi, pi] by atan2 (limits are a
+/// single-revolution contract: multi-turn joints must not use limits -
+/// documented in the B13 block). World-anchored hinges pass the identity
+/// orientation for the frozen world side (q_rel = conj(q_a): theta then
+/// measures body a against the world with the SAME sign convention).
+fn rb_hinge_angle(axis: Vec3, orient_a: Quat, orient_b: Quat) -> f32 {
+    let qr = quat_mul(rb_conj(orient_a), orient_b)
+    let s = v3_dot(v3(qr.x, qr.y, qr.z), axis)
+    return 2.0f32 * std.f32.atan2(s, qr.w)
+}
+
+/// B13 constrained-hinge effective mass kernel: the moment of inertia of a
+/// body about the hinge axis LINE THROUGH ITS ANCHOR POINT (parallel-axis
+/// term included), from the stored diagonal-local inverse tensor:
+/// I_axis = dot(n, I_com*n) + m*(|r|^2 - (n.r)^2), with dot(n, I_com*n)
+/// evaluated in the body-local frame (n_loc = R^-1 n; I = 1/inv_i per slot).
+/// Returns 0 for a side that cannot respond (zero inverse-inertia lane:
+/// kinematic or degenerate) - the caller gates on the awake/dynamic state
+/// anyway; the zero guard keeps the division fail-safe. The CONSEQUENCE of
+/// this kernel (pinned in the B13 block): a hinge motor/limit impulse must
+/// be delivered against THIS mass and through the anchor-preserving template
+/// (see rb_solve_joint_velocity's motor/limit rows) - a naive COM-torque
+/// injection fights the point-to-point rows (measured: the coincidence rows
+/// absorb ~97% of it for a 2 m lever arm, churning 80 iterations/step).
+fn rb_hinge_axis_inertia(b: RbBody, n: Vec3, r: Vec3) -> f32 {
+    if (b.inv_inertia.x <= 0.0f32) || (b.inv_inertia.y <= 0.0f32) || (b.inv_inertia.z <= 0.0f32) { return 0.0f32 }
+    let nl = quat_rotate(rb_conj(b.orient), n)
+    let i_nn = nl.x * nl.x / b.inv_inertia.x + nl.y * nl.y / b.inv_inertia.y + nl.z * nl.z / b.inv_inertia.z
+    let rr = v3_dot(r, r)
+    let nr = v3_dot(n, r)
+    return i_nn + b.mass * (rr - nr * nr)
+}
+
+/// B13 spring-bias pass: computes the soft-row bias for every ACTIVE spring
+/// joint ONCE per substep, from the post-integration, post-wake state (the
+/// row's "free" constraint velocity c_free and the positional error C are
+/// both constant through the velocity phase - positions integrate once
+/// before the solve and only the position pass moves them after - so a
+/// once-per-substep bias is exact for the whole GS loop). Runs AFTER
+/// integration, so the stored lin_vel lanes already carry this step's
+/// gravity kick: c_free read here IS the free constraint velocity (no
+/// gravity parameter needed - the R128 wake-source subtraction trick is
+/// unnecessary because this pass sits on the post-kick side of the line).
+/// Formulation (B13 block): the bias folds the FULL soft update into the
+/// per-substep target - c_f = (c_free - dt*ks*k*C)/(1 + dt*kd*k) (the
+/// fully implicit spring-damper discretization: spring force explicit at
+/// the current error, damping implicit), and the row drives c_dot to -bias
+/// = c_f with the TRUE effective mass k, landing EXACTLY in one visit. The
+/// rigid-limit and stability notes live in the B13 stage block; the
+/// MEASURED falsification record for the rejected augmented-mass variant
+/// lives at the row itself. Sleeping sides are frozen anchors (zero share,
+/// zero velocity - the row's semantics read identically here); zero-share
+/// pairs (k <= 0, e.g. two kinematic bodies) leave the bias at zero,
+/// matching the row's own k-gate skip. Degenerate separations leave the
+/// bias at zero too (the row's dist gate skips them). Non-spring joints
+/// are untouched.
+fn rb_spring_bias_pass(mut w: RigidWorld, dt: f32) {
+    let ji = 0u64
+    while ji < w.joints.len() {
+        let j = w.joints[ji]
+        if j.kind != RB_JOINT_DISTANCE { ji = ji + 1u64; continue }
+        if !(j.spring_k > 0.0f32) && !(j.spring_d > 0.0f32) { ji = ji + 1u64; continue }
+        let ba0 = w.bodies[j.a]
+        let ima = if ba0.sleeping { 0.0f32 } else { ba0.inv_mass }
+        let imb = 0.0f32
+        let orient_b = quat_identity()
+        let inv_ib = v3(0.0f32, 0.0f32, 0.0f32)
+        let awake_b = false
+        if j.b != RIGID_JOINT_WORLD {
+            let bb0 = w.bodies[j.b]
+            if !bb0.sleeping {
+                imb = bb0.inv_mass
+                orient_b = bb0.orient
+                inv_ib = bb0.inv_inertia
+                awake_b = true
+            }
+        }
+        let (pa, pb, r_a, r_b) = rb_joint_anchors(w, j)
+        let d = v3_sub(pa, pb)
+        let dist = v3_len(d)
+        if !(dist > RB_JOINT_DIST_EPS) {
+            w.joints[ji].spring_bias = 0.0f32
+            ji = ji + 1u64
+            continue
+        }
+        let n = v3_scale(d, 1.0f32 / dist)
+        let va = v3(0.0f32, 0.0f32, 0.0f32)
+        let vb = v3(0.0f32, 0.0f32, 0.0f32)
+        if !ba0.sleeping {
+            va = v3_add(ba0.lin_vel, v3_cross(ba0.ang_vel, r_a))
+        }
+        if awake_b {
+            let bb = w.bodies[j.b]
+            vb = v3_add(bb.lin_vel, v3_cross(bb.ang_vel, r_b))
+        }
+        let c_free = v3_dot(v3_sub(va, vb), n)
+        let ang_a = if !ba0.sleeping { rb_ang_term(ba0.orient, ba0.inv_inertia, r_a, n) } else { 0.0f32 }
+        let ang_b = if awake_b { rb_ang_term(orient_b, inv_ib, r_b, n) } else { 0.0f32 }
+        let k = ima + imb + ang_a + ang_b
+        if !(k > 0.0f32) {
+            w.joints[ji].spring_bias = 0.0f32
+            ji = ji + 1u64
+            continue
+        }
+        let err = dist - j.rest
+        let denom = 1.0f32 + k * dt * j.spring_d
+        w.joints[ji].spring_bias = (dt * j.spring_k * k * err - c_free) / denom
+        ji = ji + 1u64
     }
 }
 
 /// One Gauss-Seidel visit to one joint (INSIDE the velocity iteration loop,
 // contacts first). Sleeping sides are FULL FROZEN ANCHORS (zero share, zero
 // impulse received - the sleeper-leak-fix philosophy); both-asleep is a
-// no-op. Distance: one radial row (bilateral, unclamped accumulation).
-// Hinge: rows 0-2 point-to-point along world axes x/y/z (impulse at the
-// anchor, affecting both bodies' linear AND angular velocity through the
-// lever arms), rows 3-4 angular about the tangent basis perpendicular to the
-// axis (pure torque impulses, equal and opposite => angular momentum
-// conserved when both sides are awake). Row derivation (signs): linear row
-// lambda = -c_dot/k drives c_dot_new = c_dot + k*lambda = 0; angular row
-// C = dot(w_a - w_b, dir) with torque impulse -lambda*dir on a and
-// +lambda*dir on b gives C_new = C - lambda*k_ang, lambda = C/k_ang.
+// no-op. Distance: one radial row (bilateral, unclamped accumulation) - the
+// RIGID rod when spring_k == spring_d == 0 (the original code path,
+// bit-identical), or the B13 SOFT row when either spring lane is positive
+// (augmented-mass bias row; see the B13 block). Hinge: rows 0-2 point-to-
+// point along world axes x/y/z (impulse at the anchor, affecting both
+// bodies' linear AND angular velocity through the lever arms), rows 3-4
+// angular about the tangent basis perpendicular to the axis (pure torque
+// impulses, equal and opposite => angular momentum conserved when both
+// sides are awake), row 5 the B13 motor (velocity-driven, accumulator
+// clamped to +/-motor_force*dt), then the B13 limit velocity kills (after
+// the motor, so a motor pushing into a stop is absorbed within the visit).
+// Row derivation (signs): linear row lambda = -c_dot/k drives c_dot_new =
+// c_dot + k*lambda = 0; angular row C = dot(w_a - w_b, dir) with torque
+// impulse -lambda*dir on a and +lambda*dir on b gives C_new = C -
+// lambda*k_ang, lambda = C/k_ang. `dt` enters the B13 lanes only (spring
+// augmented mass, motor impulse cap); the rigid rows never read it.
 // Returns true iff any accumulator moved (the early-exit contract).
-fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64) -> bool {
+fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64, dt: f32) -> bool {
     let j = w.joints[ji]
     let ba0 = w.bodies[j.a]
     let awake_a = !ba0.sleeping
@@ -4083,14 +4381,34 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64) -> bool {
             vb = v3_add(bb.lin_vel, v3_cross(bb.ang_vel, r_b))
         }
         let c_dot = v3_dot(v3_sub(va, vb), n)
-        // Deadband (RB_JOINT_VEL_EPS): satisfied rows go quiet so the early
-        // exit fires instead of chasing the application-rounding floor.
-        if !(std.f32.abs(c_dot) > RB_JOINT_VEL_EPS) { return false }
         let ang_a = if awake_a { rb_ang_term(ba0.orient, ba0.inv_inertia, r_a, n) } else { 0.0f32 }
         let ang_b = if awake_b { rb_ang_term(orient_b, inv_ib, r_b, n) } else { 0.0f32 }
         let k = ima + imb + ang_a + ang_b
         if !(k > 0.0f32) { return false }
-        let lambda = -c_dot / k
+        let spring_active = (j.spring_k > 0.0f32) || (j.spring_d > 0.0f32)
+        // Deadband selection: the rigid row deadbands on |c_dot| (target 0);
+        // the soft row deadbands on the ROW RESIDUAL |c_dot + bias| (target
+        // -bias = the precomputed soft target c_f) - same velocity units,
+        // same residual-floor argument (the RB_JOINT_VEL_EPS note above), so
+        // satisfied springs go quiet too.
+        let resid = if spring_active { c_dot + j.spring_bias } else { c_dot }
+        if !(std.f32.abs(resid) > RB_JOINT_VEL_EPS) { return false }
+        // Effective mass: the TRUE row effective mass k for BOTH branches.
+        // The soft row's implicitness lives ENTIRELY in the precomputed bias
+        // (rb_spring_bias_pass folds the spring force AND the implicit
+        // damping into the per-substep target c_f = (c_free - dt*ks*k*C)/
+        // (1 + dt*kd*k)), so driving the residual with k lands the row on
+        // its target EXACTLY in one visit (convergence factor 1 - k/k = 0).
+        // MEASURED falsification record (pre-staging probe): an augmented
+        // inverse mass k_aug = 1/(ks*dt^2 + kd*dt) in this slot - the
+        // Box2D-soft-constraint shape - converges at (1 - k/k_aug) per GS
+        // visit, which is GLACIAL for soft springs (ks=25, m=1: 59% of the
+        // impulse delivered inside the 80-iteration budget => +21% energy
+        // gain and a +30% period error on the oscillation witness) and
+        // over-correcting for stiff ones. The bias-carries-everything form
+        // is exact, one-visit, and keeps the accumulator semantics (lam[0]
+        // = the step's total spring impulse).
+        let lambda = -resid / k
         let lam_old = w.joints[ji].lam[0]
         let lam_new = lam_old + lambda
         w.joints[ji].lam[0] = lam_new
@@ -4205,17 +4523,165 @@ fn rb_solve_joint_velocity(mut w: RigidWorld, ji: u64) -> bool {
         }
         ai = ai + 1u64
     }
+    // --- B13 hinge MOTOR (row 5): velocity-driven toward motor_speed, the
+    // accumulated generalized impulse clamped to +/-motor_force*dt per
+    // substep (Box2D revolute-motor convention; bounded acceleration).
+    // Residual: c_dot_m = motor_speed - r with r = (omega_b - omega_a) .
+    // axis = theta_dot. CONSTRAINT-CONSISTENT DELIVERY (the measured fix -
+    // see the B13 block's churn record): the row solves against the
+    // PIVOT-AXIS effective mass k_tot = 1/I_axis_a + 1/I_axis_b (parallel-
+    // axis inertias about the anchor line, rb_hinge_axis_inertia), and the
+    // impulse is applied through the ANCHOR-PRESERVING TEMPLATE: side s gets
+    // delta_omega_s = +/-delta_gen*k_s*axis with the compensating linear
+    // velocity -/+delta_gen*k_s*(axis x r_s), so the anchor-point velocities
+    // are UNCHANGED by the motor (delta_v_pa = delta_v_com + delta_omega x r
+    // = 0 exactly). A naive COM-torque injection instead violates anchor
+    // coincidence every step and the point-to-point rows absorb ~97% of it
+    // (measured: 80-iteration churn, ~100x sluggish convergence for a 2 m
+    // lever arm); the template delivers the full correction in one visit.
+    // Sleeping/kinematic/world sides contribute zero share (the zero-share
+    // semantics). For a WORLD hinge the dynamic side absorbs everything
+    // (k_world = 0) and the anchor (infinite mass) takes the reaction - the
+    // physically exact case. Body-body motors use the anchor-comoving gauge
+    // (documented approximation: the per-side compensation leaks O(delta*r)
+    // linear momentum for a free-floating pair; ground/contact-supported
+    // pairs - the vehicle-axle regime - absorb it physically). ---
+    if j.motor_force > 0.0f32 {
+        let ba = w.bodies[j.a]
+        let wa = v3(0.0f32, 0.0f32, 0.0f32)
+        let wb = v3(0.0f32, 0.0f32, 0.0f32)
+        if awake_a { wa = ba.ang_vel }
+        if awake_b {
+            let bb = w.bodies[j.b]
+            wb = bb.ang_vel
+        }
+        let r = v3_dot(v3_sub(wb, wa), j.axis)
+        let c_dot_m = j.motor_speed - r
+        if std.f32.abs(c_dot_m) > RB_JOINT_VEL_EPS {
+            let i_ax_a = if awake_a { rb_hinge_axis_inertia(ba, j.axis, r_a) } else { 0.0f32 }
+            let i_ax_b = 0.0f32
+            if awake_b && (j.b != RIGID_JOINT_WORLD) {
+                let bb0 = w.bodies[j.b]
+                i_ax_b = rb_hinge_axis_inertia(bb0, j.axis, r_b)
+            }
+            let k_da = if i_ax_a > 0.0f32 { 1.0f32 / i_ax_a } else { 0.0f32 }
+            let k_db = if i_ax_b > 0.0f32 { 1.0f32 / i_ax_b } else { 0.0f32 }
+            let k_tot = k_da + k_db
+            if k_tot > 0.0f32 {
+                let lambda = c_dot_m / k_tot
+                let cap = j.motor_force * dt
+                let lam_old = w.joints[ji].lam[5]
+                let lam_raw = lam_old + lambda
+                let lam_clamped = if lam_raw > cap { cap } else { if lam_raw < -cap { -cap } else { lam_raw } }
+                w.joints[ji].lam[5] = lam_clamped
+                let delta = lam_clamped - lam_old
+                if delta != 0.0f32 {
+                    // Template application (derivation above): dtheta_s =
+                    // delta*k_s per side; angular +/-dtheta*axis, linear
+                    // compensator -/+dtheta*(axis x r_s) keeps both anchor
+                    // points' velocities invariant.
+                    if awake_a && (k_da > 0.0f32) {
+                        let dta = delta * k_da
+                        let ba2 = w.bodies[j.a]
+                        ba2.lin_vel = v3_add(ba2.lin_vel, v3_scale(v3_cross(j.axis, r_a), dta))
+                        ba2.ang_vel = v3_sub(ba2.ang_vel, v3_scale(j.axis, dta))
+                        w.bodies[j.a] = ba2
+                    }
+                    if awake_b && (k_db > 0.0f32) {
+                        let dtb = delta * k_db
+                        let bb2 = w.bodies[j.b]
+                        bb2.lin_vel = v3_sub(bb2.lin_vel, v3_scale(v3_cross(j.axis, r_b), dtb))
+                        bb2.ang_vel = v3_add(bb2.ang_vel, v3_scale(j.axis, dtb))
+                        w.bodies[j.b] = bb2
+                    }
+                    applied = true
+                }
+            }
+        }
+    }
+    // --- B13 hinge LIMITS (velocity level): when the angle sits at/past a
+    // bound (within RIGID_JOINT_SLOP, the anticipatory band) AND the hinge
+    // rate points outward through it, kill the outward rate - delivered
+    // through the SAME constraint-consistent template as the motor (pivot-
+    // axis effective mass + anchor-preserving application; delta_gen =
+    // -r/k_tot drives r to exactly zero). An inelastic stop: the removed KE
+    // is the impact loss, bounded by construction. Runs AFTER the motor so
+    // a motor pushing into a stop is absorbed within the same visit (the
+    // stall regime: the motor saturates at its cap while the limit holds
+    // the angle - the iteration cost is documented in the B13 block). The
+    // position pass carries the angle back inside the bounds (no energy
+    // injected there). ---
+    if j.has_limits {
+        let ba = w.bodies[j.a]
+        // Side b's LIVE orientation (a sleeping side keeps its orientation -
+        // the frozen-anchor semantics govern impulse shares, not the angle
+        // measurement; the cached orient_b lane may hold identity for a
+        // sleeping side, so read the body directly).
+        let ob = quat_identity()
+        if j.b != RIGID_JOINT_WORLD {
+            ob = w.bodies[j.b].orient
+        }
+        let theta = rb_hinge_angle(j.axis, ba.orient, ob)
+        let wa = v3(0.0f32, 0.0f32, 0.0f32)
+        let wb = v3(0.0f32, 0.0f32, 0.0f32)
+        if awake_a { wa = ba.ang_vel }
+        if awake_b {
+            let bb = w.bodies[j.b]
+            wb = bb.ang_vel
+        }
+        let r = v3_dot(v3_sub(wb, wa), j.axis)
+        let at_hi = (theta >= j.lim_hi - RIGID_JOINT_SLOP) && (r > RB_JOINT_VEL_EPS)
+        let at_lo = (theta <= j.lim_lo + RIGID_JOINT_SLOP) && (r < -RB_JOINT_VEL_EPS)
+        if at_hi || at_lo {
+            let i_ax_a = if awake_a { rb_hinge_axis_inertia(ba, j.axis, r_a) } else { 0.0f32 }
+            let i_ax_b = 0.0f32
+            if awake_b && (j.b != RIGID_JOINT_WORLD) {
+                let bb0 = w.bodies[j.b]
+                i_ax_b = rb_hinge_axis_inertia(bb0, j.axis, r_b)
+            }
+            let k_da = if i_ax_a > 0.0f32 { 1.0f32 / i_ax_a } else { 0.0f32 }
+            let k_db = if i_ax_b > 0.0f32 { 1.0f32 / i_ax_b } else { 0.0f32 }
+            let k_tot = k_da + k_db
+            if k_tot > 0.0f32 {
+                let delta = -r / k_tot
+                if awake_a && (k_da > 0.0f32) {
+                    let dta = delta * k_da
+                    let ba2 = w.bodies[j.a]
+                    ba2.lin_vel = v3_add(ba2.lin_vel, v3_scale(v3_cross(j.axis, r_a), dta))
+                    ba2.ang_vel = v3_sub(ba2.ang_vel, v3_scale(j.axis, dta))
+                    w.bodies[j.a] = ba2
+                }
+                if awake_b && (k_db > 0.0f32) {
+                    let dtb = delta * k_db
+                    let bb2 = w.bodies[j.b]
+                    bb2.lin_vel = v3_sub(bb2.lin_vel, v3_scale(v3_cross(j.axis, r_b), dtb))
+                    bb2.ang_vel = v3_add(bb2.ang_vel, v3_scale(j.axis, dtb))
+                    w.bodies[j.b] = bb2
+                }
+                applied = true
+            }
+        }
+    }
     return applied
 }
 
 /// One joint position-projection iteration: recompute live anchor geometry,
 // correct the positional error directly (beta * error split by inverse
 // mass), NO velocity injected (the contact projection's no-energy-injection
-// shape). Distance: correct |d| toward rest along the anchor direction;
-// hinge: correct the anchor-coincidence error vector (translation-only -
-// the angular sector has no position-drift channel, see the B7 header).
-// Sleeping sides take zero share (frozen anchors); both-asleep is a no-op.
-// Deadband RIGID_JOINT_SLOP: sub-deadband error counts as satisfied.
+// shape). Distance: correct |d| toward rest along the anchor direction -
+// SKIPPED for B13 springs (the stretch/compliance is PHYSICAL state, not
+// numerical drift; projecting it away would re-rigidize the spring).
+// Hinge: correct the anchor-coincidence error vector (translation-only),
+// then the B13 LIMIT ANGLE lane: when the hinge angle sits outside a bound
+// (beyond the RIGID_JOINT_SLOP deadband), rotate the bodies back inside -
+// each about ITS OWN anchor point's axis line (orientation + position
+// paired, so every anchor point stays exactly put: the coincidence lane's
+// error is untouched and NO velocity is injected - the no-energy-injection
+// philosophy extended to the angular sector). The rotation splits by the
+// inverse-inertia share along the axis (the linear lane's inverse-mass
+// split philosophy, rotation form); frozen/kinematic sides take zero
+// share. Sleeping sides take zero share in both lanes; both-asleep is a
+// no-op. Deadband RIGID_JOINT_SLOP: sub-deadband error counts as satisfied.
 fn rb_project_joint_position(mut w: RigidWorld, ji: u64) {
     let j = w.joints[ji]
     let ba0 = w.bodies[j.a]
@@ -4229,6 +4695,8 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) {
     if !(total > 0.0f32) { return }
     let (pa, pb, _, _) = rb_joint_anchors(w, j)
     if j.kind == RB_JOINT_DISTANCE {
+        // B13 spring skip: a soft joint's separation error IS its physics.
+        if (j.spring_k > 0.0f32) || (j.spring_d > 0.0f32) { return }
         let d = v3_sub(pa, pb)
         let dist = v3_len(d)
         if !(dist > RB_JOINT_DIST_EPS) { return }
@@ -4249,20 +4717,292 @@ fn rb_project_joint_position(mut w: RigidWorld, ji: u64) {
     } else {
         let e = v3_sub(pa, pb)
         let elen = v3_len(e)
-        if !(elen > RIGID_JOINT_SLOP) { return }
-        let corr = RIGID_JOINT_POS_BETA
-        if ima > 0.0f32 {
-            let ba = w.bodies[j.a]
-            ba.pos = v3_sub(ba.pos, v3_scale(e, corr * ima / total))
-            w.bodies[j.a] = ba
+        if elen > RIGID_JOINT_SLOP {
+            let corr = RIGID_JOINT_POS_BETA
+            if ima > 0.0f32 {
+                let ba = w.bodies[j.a]
+                ba.pos = v3_sub(ba.pos, v3_scale(e, corr * ima / total))
+                w.bodies[j.a] = ba
+            }
+            if imb > 0.0f32 {
+                let bb = w.bodies[j.b]
+                bb.pos = v3_add(bb.pos, v3_scale(e, corr * imb / total))
+                w.bodies[j.b] = bb
+            }
         }
-        if imb > 0.0f32 {
-            let bb = w.bodies[j.b]
-            bb.pos = v3_add(bb.pos, v3_scale(e, corr * imb / total))
-            w.bodies[j.b] = bb
+        // --- B13 limit-angle lane (independent of the translation lane
+        // above: the angle can violate a bound with coincident anchors). ---
+        if j.has_limits {
+            let ba = w.bodies[j.a]
+            let ob = quat_identity()
+            if j.b != RIGID_JOINT_WORLD {
+                ob = w.bodies[j.b].orient
+            }
+            let theta = rb_hinge_angle(j.axis, ba.orient, ob)
+            let excess_hi = theta - j.lim_hi
+            let excess_lo = j.lim_lo - theta
+            // At most one bound can be violated (lo <= hi validated); pick
+            // the violated one, signed as the angle excess to remove.
+            let excess = if excess_hi > RIGID_JOINT_SLOP { excess_hi } else { if excess_lo > RIGID_JOINT_SLOP { -excess_lo } else { 0.0f32 } }
+            if excess != 0.0f32 {
+                let k_na = if !ba.sleeping { v3_dot(j.axis, rb_inv_inertia_apply(ba.orient, ba.inv_inertia, j.axis)) } else { 0.0f32 }
+                let k_nb = 0.0f32
+                if (j.b != RIGID_JOINT_WORLD) && !w.bodies[j.b].sleeping {
+                    let bb0 = w.bodies[j.b]
+                    k_nb = v3_dot(j.axis, rb_inv_inertia_apply(bb0.orient, bb0.inv_inertia, j.axis))
+                }
+                let kn = k_na + k_nb
+                if kn > 0.0f32 {
+                    let corr = excess * RIGID_JOINT_POS_BETA
+                    // Body a: +corr*share about its own anchor line.
+                    if k_na > 0.0f32 {
+                        let da = corr * (k_na / kn)
+                        let qrot = quat_from_axis_angle(j.axis, da)
+                        let ba2 = w.bodies[j.a]
+                        ba2.pos = v3_add(pa, quat_rotate(qrot, v3_sub(ba2.pos, pa)))
+                        ba2.orient = quat_normalize(quat_mul(qrot, ba2.orient))
+                        w.bodies[j.a] = ba2
+                    }
+                    // Body b: -corr*share about its own anchor line (net
+                    // angle change = -corr, the excess removed).
+                    if k_nb > 0.0f32 {
+                        let db = -corr * (k_nb / kn)
+                        let qrot = quat_from_axis_angle(j.axis, db)
+                        let bb = w.bodies[j.b]
+                        bb.pos = v3_add(pb, quat_rotate(qrot, v3_sub(bb.pos, pb)))
+                        bb.orient = quat_normalize(quat_mul(qrot, bb.orient))
+                        w.bodies[j.b] = bb
+                    }
+                }
+            }
         }
     }
 }
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B13: JOINT EXPANSION (springs + limits + motors).
+//
+// THE GAP (campaign gap-list item #3 post-island-sleep): the B7 row machinery
+// landed distance + hinge joints as RIGID constraints; this stage extends the
+// LANDED rows additively with the three highest-value softness/drive lanes:
+//   (1) SPRING/compliance on distance joints (soft suspension idiom),
+//   (2) LIMITS on hinge joints (angular min/max - door swing stops),
+//   (3) MOTORS on hinge joints (velocity-driven rotation - wheels, turrets).
+// Fixed/prismatic/ball types and cross-step joint warm-start stay DEFERRED
+// (staging authority: land what the budget supports cleanly; see the deferral
+// record at the bottom of this block). Every extension is a new branch beside
+// the B7 rows: joints without the new lanes execute the ORIGINAL code paths
+// bit-for-bit (the empty-lane neutrality argument the B5/B7 stages established,
+// extended per-feature), and the frozen sphere contact paths are untouched.
+//
+// API (setters over the existing add functions - one surface covers all four
+// distance-add variants and both hinge-add variants; runtime-tunable, which
+// the gameplay idioms want):
+//   rigid_set_distance_joint_spring(w, ji, stiffness, damping) - both >= 0
+//     (NaN refused by the `!(x >= 0)` gate); (0, 0) RESTORES the rigid rod.
+//   rigid_set_hinge_limits(w, ji, lo, hi) - lo <= hi (single gate refuses
+//     NaN too); lo == hi legal (a locked hinge). Single-revolution contract:
+//     theta wraps to (-pi, pi] (atan2 extraction), so bounds outside that
+//     range never engage and multi-turn joints must not use limits.
+//   rigid_set_hinge_motor(w, ji, target_speed, max_force) - force > 0 (the
+//     accumulator clamp IS the feature's torque budget; no disable API this
+//     stage - follow-up candidate).
+//   All three refuse out-of-range indices and wrong-kind joints fail-closed.
+//
+// SPRING FORMULATION (pinned: bias-carries-everything soft row):
+//   A spring distance joint replaces the rigid radial row's target: instead
+//   of driving c_dot -> 0, the row drives c_dot -> c_f, the fully implicit
+//   spring-damper update
+//       c_f = (c_free - dt*ks*k*C) / (1 + dt*kd*k)
+//   where C = |d| - rest is the positional error, c_free the free constraint
+//   velocity (post-integration, pre-solve), k the row's TRUE effective mass
+//   (ima + imb + angular terms), ks the stiffness (N/m), kd the damping
+//   (N*s/m). The target is computed ONCE per substep by rb_spring_bias_pass
+//   (stored in the spring_bias scratch lane) and held constant through the GS
+//   loop - exact because positions are constant through the velocity phase.
+//   The row itself is the rigid row's shape with the residual swapped:
+//   lambda = -(c_dot + bias)/k with bias = -c_f, accumulating in lam[0]
+//   (the step's total spring impulse - observability preserved). CONVERGENCE:
+//   driving the residual with the TRUE mass k lands the row on its target
+//   EXACTLY in one visit (factor 1 - k/k = 0) - the early-exit contract and
+//   the iteration economics survive intact (quiet springs exit in 2 passes).
+//   STABILITY: the denominator (1 + dt*kd*k) >= 1 always (kd >= 0) - the
+//   implicit damping can never divide toward zero or flip sign; the stiff-
+//   spring limit ks -> inf drives c_f -> -C/dt (position corrects to zero
+//   error in one step = the rigid behavior), so the lane deforms rigid<->soft
+//   continuously with NO explicit-force stability cliff (no omega*dt < 2
+//   contract on callers - a deliberate departure from explicit spring
+//   integration, which the campaign's stiff-gameplay-spring use case rules
+//   out). ENERGY CONTRACT (measured + pinned): the scheme is numerically
+//   dissipative (backward-Euler class) - total energy KE + 1/2*ks*C^2 +
+//   m*|g|*y is bounded above by its initial value plus a small ripple band
+//   (measured: +0.26% hard / +0.05% soft over the oscillation witnesses),
+//   net-decreasing with damping, never gaining secularly; a spring STORES and
+//   RELEASES energy (the conservation oracles become bounds, per the brief).
+//   DAMPING DECISION: kd ships as a parameter (spring-only kd=0 is legal -
+//   the pure spring keeps oscillating with bounded numerical damping; kd > 0
+//   makes suspensions settle - the gameplay default). DISCRETE STATIC
+//   EQUILIBRIUM (closed form, pinned by the equilibrium witness): the hung
+//   mass settles at stretch C* = (m*g/ks)*(1 + dt*kd*k) - the continuum
+//   m*g/ks PLUS the implicit-damping correction factor (the discrete scheme
+//   never truly rests: it carries a one-step velocity lag c* = -g*dt that
+//   the damper feels as an extra force; measured EXACT: ks=100, kd=10, m=1,
+//   g=20, dt=1/60 -> C* = 0.2333 vs the continuum 0.2). POSITION PASS SKIP
+//   (pinned): rb_project_joint_position SKIPS spring joints - the stretch IS
+//   physical state, not numerical drift; projecting it away would re-rigidize
+//   the spring (the equilibrium would collapse to slop). Spawn violations are
+//   therefore relaxed SOFTLY by the spring force over time (documented).
+//   MEASURED FALSIFICATION RECORD (pre-staging probe, kept per campaign
+//   discipline): the first implementation drove the residual with an AUGMENTED
+//   inverse mass k_aug = 1/(ks*dt^2 + kd*dt) - the Box2D-soft-constraint
+//   shape - while the bias ALSO carried c_free. The augmented mass converges
+//   at (1 - k/k_aug) per GS visit: GLACIAL for soft springs (ks=25, m=1: 59%
+//   of the impulse delivered inside the 80-iteration budget => +21% energy
+//   gain and a +30% period error on the oscillation witness) and
+//   over-correcting for stiff ones. With the bias carrying the full update
+//   (as above), the augmentation is redundant AND harmful; the true-mass row
+//   fixed both regimes (period errors +30%/+3.5% -> -0.5%/+0.8%, gains
+//   21%/0.46% -> 0.05%/0.26%). The lesson recorded: when the target is
+//   precomputed per substep, iterate against the TRUE effective mass.
+//   PERIOD DEVIATION SOURCES (the oscillation witness bands): backward-Euler
+//   phase lag O((omega*dt)^2) + the chord-shot scheme error documented in the
+//   B7 block (same integrator) + damping's tiny period shift (zeta^2/2).
+//   Measured: +0.8% (ks=100) / -0.5% (ks=25) vs the analytic 2*pi*sqrt(m/ks).
+//
+// LIMITS (pinned: velocity kill + position projection, anticipatory band):
+//   ANGLE EXTRACTION: theta = 2*atan2(dot(vec(q_rel), axis), w(q_rel)) with
+//   q_rel = conj(q_a) (*) q_b (identity for the frozen world side) - the
+//   relative rotation's projection onto the axis; theta_dot = (omega_b -
+//   omega_a) . axis EXACTLY, wrapped to (-pi, pi]. Sign convention (pinned by
+//   the motor witness): theta is the angle of side b RELATIVE to side a; for
+//   a WORLD-anchored hinge side b IS the world, so a positive motor target
+//   spins body a OPPOSITE the axis.
+//   VELOCITY LEVEL: when theta sits within RIGID_JOINT_SLOP of a bound
+//   (anticipatory band) AND the hinge rate points outward through it, the
+//   outward rate is killed - delivered through the SAME constraint-consistent
+//   template as the motor (below), delta_gen = -r/k_tot, an inelastic stop
+//   (the removed KE is the impact loss - bounded, measured). DIRECT (not
+//   accumulated): the kill is a projection, not a drive; runs AFTER the motor
+//   row so a motor pushing into a stop is absorbed within the visit (the
+//   stall regime: the motor saturates at its cap while the limit holds the
+//   angle - the 80-iteration cost is the documented price).
+//   POSITION LEVEL: rb_project_joint_position's hinge branch gains the limit-
+//   angle lane: beyond the slop deadband, the bodies rotate back inside -
+//   each about ITS OWN anchor point's axis line (orientation + position
+//   paired, so every anchor point stays EXACTLY put: the coincidence lane's
+//   error is untouched and NO velocity is injected - the no-energy-injection
+//   philosophy extended to the angular sector). The rotation splits by the
+//   inverse-inertia share along the axis (the linear lane's inverse-mass
+//   split philosophy, rotation form); beta = RIGID_JOINT_POS_BETA, 16
+//   iterations - the same convergence shape as the translation lane.
+//   SLEEP/WAKE INTERACTION (pinned): limits change nothing about sleep -
+//   they read live state and respect the frozen-anchor semantics (a sleeping
+//   side contributes zero share to the kill and the projection). A limit-
+//   clamped body that ALSO contacts can sleep (the contact-gated sleep
+//   criterion unchanged); a purely jointed body never sleeps (the B7
+//   had_contact contract unchanged). Rest-at-limit jitter (pinned by the
+//   settle witness): gravity re-kicks each step, the kill cancels it, the
+//   position lane holds the angle - the body settles into the slop band and
+//   stays there (no limit cycle: the kill is inelastic, the projection
+//   injects no velocity).
+//
+// MOTORS (pinned: Box2D velocity convention + CONSTRAINT-CONSISTENT delivery):
+//   The motor drives theta_dot toward motor_speed; the accumulated generalized
+//   impulse (lam[5]) clamps to +/-motor_force*dt per substep - the physical
+//   torque budget, giving bounded acceleration alpha = force/I_axis (measured
+//   EXACT on the spin-up witness: force 50, I_pivot 4.0417 => 0.206 rad/s per
+//   step, target 3 reached in 15 ticks, zero overshoot).
+//   THE CHURN FALSIFICATION RECORD (pre-staging probe, the stage's most
+//   important measurement): the first implementation applied the motor as a
+//   naive COM torque (+/-I^-1(n*delta) on the angular velocities, effective
+//   mass dot(n, I^-1 n)). That injection VIOLATES anchor coincidence every
+//   step - a COM torque moves the anchor point (delta_v_pa = delta_omega x
+//   r_a != 0) - and the point-to-point rows absorb ~97% of it for a 2 m lever
+//   arm (measured: 80-iteration churn per step, dirty velocity states with
+//   spurious COM drift, ~100x sluggish convergence near target). The fix is
+//   the constrained formulation, now pinned:
+//     - EFFECTIVE MASS: the PIVOT-AXIS inertia per side (parallel-axis term
+//       about the anchor line: I_axis = dot(n, I_com*n) + m*(|r|^2 - (n.r)^2),
+//       rb_hinge_axis_inertia), k_s = 1/I_axis; k_tot = k_a + k_b. The row
+//       solves lambda = c_dot_m/k_tot.
+//     - APPLICATION TEMPLATE (anchor-preserving): side s gets
+//       delta_omega_s = +/-delta*k_s*axis WITH the compensating linear
+//       velocity -/+delta*k_s*(axis x r_s), so delta_v_anchor = 0 EXACTLY -
+//       the coincidence rows never see the motor and never fight it. One
+//       visit delivers the full correction; the accumulator semantics and the
+//       clamp are unchanged.
+//   WORLD hinges are the EXACT case (the infinite-mass anchor takes the
+//   reaction - momentum non-conservation is the anchor's by design, the same
+//   contract as every world-anchored B7 row). BODY-BODY motors use the
+//   anchor-comoving gauge (each side's compensation keeps ITS OWN anchor
+//   velocity invariant): a documented approximation - the per-side
+//   compensation leaks O(delta*r) linear momentum for a free-floating pair;
+//   ground/contact-supported pairs (the vehicle-axle regime - the primary
+//   body-body use case) absorb the leak physically through their contacts.
+//   HOLD BEHAVIOR (pinned by the hold witness, MEASURED): a motor at target
+//   0 under gravity HOLDS THE BODY BIT-FROZEN at its current angle - the
+//   brake cancels the angular kick, and the coincidence POSITION lane closes
+//   the per-step positional gap (the pre-solve integration drift the velocity
+//   brake cannot reach is corrected by the projection). No creep, no
+//   oscillation, no drift over 600 ticks (measured: angle frozen at the milli
+//   level, wz = 0 exactly). The elevator/door idiom works WITHOUT limits;
+//   limits add the stall-stop semantics above.
+//   WAKE (pinned: motors are DRIVES): an active motor (force > 0) wakes BOTH
+//   sides' islands every step in rb_wake_pass (sleeping sides only) - the
+//   kinematic-velocity wake precedent (R126/R128): a drive must not act on
+//   frozen anchors. No awake-at-step-start gate applies (the motor IS the
+//   source, not partner motion); same-pass cascade stays blocked because the
+//   contact/joint sources keep their own gates. Consequence (pinned): an
+//   active motor keeps its island's sleepers awake - drive semantics; a
+//   joint whose motor is off routes through the ordinary thresholds.
+//   SLEEP NOTE: a motored body's sleep bookkeeping is unchanged (contact-
+//   gated); the wake pass simply re-raises it each step while the motor runs.
+//
+// CCD/CACHE/LIFECYCLE INTEGRATION: springs/limits/motors apply PER SUBSTEP
+// like the base rows (the bias pass + accumulator reset run per rb_step_once;
+// the motor clamp scales with the substep dt - physically correct across a
+// substep-count change). Joints stay OUT of the warm cache (the B7
+// non-interference contract unchanged - springs/limits/motors never read or
+// write w.cache). Removal of a jointed body still refuses fail-closed (the
+// B9 gate is kind/extension-agnostic). Snapshot/restore carry the new lanes
+// element-wise (the Copy-struct deep-copy path). State-vec: extended joints
+// APPEND 7 conditional lanes (the pinned plain-joint layout is untouched).
+//
+// DETERMINISM (paramount): every new branch is pure f32 arithmetic in fixed
+// evaluation order gated on the extension lanes; joint-less worlds and
+// plain-joint worlds route through byte-identical code (the additive-branch
+// neutrality the B5/B7 stages established). Double-run bit-identity holds
+// every step; the wasip1 leg is byte-identical (pinned by the fixed suite's
+// determinism witnesses + the demo dual battery).
+//
+// FROZEN SPHERE PATH MANDATE honored: kinds 0/1/2 solver code UNTOUCHED;
+// the extensions live in the joint-row pass only (shape-agnostic, the B7
+// contract).
+//
+// DEFERRAL RECORD (staging authority: land what the budget supports cleanly):
+//   - FIXED/PRISMATIC/BALL joint types: each is a new row set (fixed = 6 rows
+//     locking the relative frame; prismatic = one linear row + two angular
+//     locks; ball = three point-to-point rows without the angular sector).
+//     The row machinery generalizes (the hinge's five-row pattern is the
+//     template) but each type needs its own witness battery; deferred to the
+//     next joint arc.
+//   - CROSS-STEP JOINT WARM-START: the contact cache stays contact-only (the
+//     B7 decision); joint accumulators reset per substep with no carry. The
+//     feature-manifold work (B11) named persistent manifolds as the
+//     prerequisite for safe contact carries; joint carries need the same
+//     identity infrastructure (anchor feature tracking across steps). Deferred
+//     together with persistent manifolds.
+//   - MOTOR DISABLE API: force > 0 is required at set time; there is no
+//     "motor off" transition this stage (the wake-every-step semantics make
+//     a lingering motor costly). Follow-up: a clear/disable setter.
+//   - MULTI-TURN LIMITS: theta wraps at +/-pi; doors/swing stops (the landed
+//     use case) live inside one revolution. Wheels that spin freely simply
+//     omit limits. Unwrapped-angle tracking (a cumulative turn lane) is the
+//     follow-up if a gameplay need appears.
+//   - BODY-BODY MOTOR MOMENTUM EXACTNESS: the anchor-comoving gauge leaks
+//     O(delta*r) linear momentum for free-floating pairs (documented above);
+//     a COM-frame constrained derivation is the follow-up.
+// ============================================================================
 
 // ============================================================================
 // ARC B DEEPENING - STAGE B8: CAPSULE SHAPE (segment + radius).
@@ -5182,7 +5922,11 @@ fn rb_state_flag(b: bool) -> u64 {
 ///   per joint (13, B7 - appended AFTER statics; joint-less worlds keep the
 ///                  pinned layout): kind, a, b, milli(la.xyz), milli(lb.xyz),
 ///                  milli(rest), milli(axis.xyz). The within-step lam
-///                  accumulators are NOT lanes (transient scratch).
+///                  accumulators are NOT lanes (transient scratch). B13:
+///                  joints carrying springs/limits/motors APPEND 7 extension
+///                  lanes (milli spring_k/spring_d/lim_lo/lim_hi/motor_speed/
+///                  motor_force + has_limits flag); plain joints keep the
+///                  pinned 13-lane layout exactly.
 /// Insertion order throughout. LOSSY (milli grid) - desync diagnosis and
 /// fingerprint comparison only; never use for bit-identity proofs.
 pub fn rigid_state_vec(w: RigidWorld) -> Vec<u64> {
@@ -5254,6 +5998,11 @@ pub fn rigid_state_vec(w: RigidWorld) -> Vec<u64> {
     // milli(lb.xyz), milli(rest), milli(axis.xyz). The within-step lam
     // accumulators are deliberately NOT lanes (transient scratch; the last
     // step's values stay observable via w.joints[i].lam directly).
+    // B13 EXTENSION LANES (conditional, appended after the pinned 13 for
+    // joints that carry them - plain joints keep the pinned layout exactly):
+    // milli(spring_k), milli(spring_d), milli(lim_lo), milli(lim_hi),
+    // has_limits flag, milli(motor_speed), milli(motor_force) = 7 lanes.
+    // spring_bias is NOT a lane (per-substep transient scratch, like lam).
     let ji = 0u64
     while ji < w.joints.len() {
         let j = w.joints[ji]
@@ -5270,6 +6019,16 @@ pub fn rigid_state_vec(w: RigidWorld) -> Vec<u64> {
         out.push(rb_state_milli(j.axis.x))
         out.push(rb_state_milli(j.axis.y))
         out.push(rb_state_milli(j.axis.z))
+        let spring_on = (j.spring_k > 0.0f32) || (j.spring_d > 0.0f32)
+        if spring_on || j.has_limits || (j.motor_force > 0.0f32) {
+            out.push(rb_state_milli(j.spring_k))
+            out.push(rb_state_milli(j.spring_d))
+            out.push(rb_state_milli(j.lim_lo))
+            out.push(rb_state_milli(j.lim_hi))
+            out.push(rb_state_flag(j.has_limits))
+            out.push(rb_state_milli(j.motor_speed))
+            out.push(rb_state_milli(j.motor_force))
+        }
         ji = ji + 1u64
     }
     return out

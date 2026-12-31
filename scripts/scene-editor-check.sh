@@ -82,6 +82,26 @@
 #      renders DIFFERENTLY from both the no-blend last-write-wins run and the
 #      no-animation control at the SAME tick (pane-region pixel probes) with
 #      a determinism rerun.
+#   10. scenarios X (Arc D deepening part 9): ADDITIVE ANIMATION LAYERING -
+#      the animaddlayer/animaddlayerclear grammar (strict parse gates, op-level
+#      refusals incl. the negative reftime/weight domain and the self-layer
+#      form, play-lock membership), the persisted additive list (element-wise
+#      JSON fragments), the INSTANCE idle+wave composition witnesses (frame 0
+#      px=-1000/py=-1000 = the reference term pulling down; tick 45 px=3500/
+#      py=1250 hand-computed composed values; tick 60 px=5000/py=2000 with the
+#      ZERO-DELTA guard returning the base BIT-EXACTLY), the CUR readout
+#      showing the COMPOSED value on a covered channel (timeline-region pixel
+#      differential vs the no-addlayer control), the amber per-layer pip
+#      region (countable fill pixels), refusal forms leaving the doc untouched,
+#      neutrality (PRE == POST == never-played control), undo/redo
+#      byte-exactness and determinism.
+#   11. scenario X-pixels (Arc D deepening part 9): the additive MOTION
+#      witness - the imported mesh node under an idle+wave additive layer
+#      renders DIFFERENTLY from BOTH the no-addlayer last-write-wins run AND
+#      the naive (zero-reference) addition at the SAME tick (pane-region pixel
+#      probes: the composed motion is neither base-only nor crossfade-
+#      reparameterized), plus the no-animation control and the amber pip
+#      region, with a determinism rerun.
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -2192,4 +2212,406 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/wp_a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/ru
 cmp "$WORK/runWPa/scene_editor.bmp" "$WORK/runWPa2/scene_editor.bmp" || { echo "FAIL: scenario W-pixels BMP not deterministic across runs"; exit 1; }
 echo "scenario W-pixels green (crossfaded mesh pixels differ from no-blend and control at the same tick, identity-edge + midpoint witnesses, shade region, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 23 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario X: additive animation layering (Arc D deepening part 9) -
+# the editor gap list's animation item left after R128's crossfade. X
+# drives the FULL authoring cycle through the same se_run_cmd dispatch:
+# an idle clip (px 0 -> 2, py 0 -> 2) and a wave clip (px 0 -> 4, py 0 -> 1)
+# on one node composed by `animaddlayer Box idle wave idle 0.5 1` - the
+# classic idle+wave idiom with the reference = idle@0.5 (the explicit anchor
+# pose). PLAY samples the composition into the INSTANCE's node tree
+# (element-wise milli-unit anim witnesses, hand-computed: frame 0 px=-1000/
+# py=-1000 = the reference term pulling BOTH channels down - the naive form
+# would give 0; tick 45 px=3500/py=1250 = the composed midpoints; tick 60
+# px=5000/py=2000 with the ZERO-DELTA guard returning idle_py(1)=2.0
+# BIT-EXACTLY because wave_py(1) == ref_py). Refusal forms pin fail-closed
+# behavior (unknown node / unknown base / unknown layer / unknown reference /
+# self-layer / negative reftime / negative weight / duplicate triple rc=1;
+# exponent reftime / arity overflow badline at PARSE; the edit lock refuses
+# mid-play authoring reason=playing). The additive list PERSISTS (element-wise
+# JSON fragment). The timeline CUR readout shows the COMPOSED value on the
+# covered channel (pixel differential against the no-addlayer control at the
+# SAME cursor time) and one amber pip per add-layer (countable fill pixels).
+# Undo/redo byte-exactness for the additive entry. NEUTRALITY (load-bearing,
+# two-sided): PRE (saved AFTER the accepted add-layer, right before play) ==
+# POST (after the full play cycle incl. the refused mid-play authoring) proves
+# PLAY touched nothing; POST == a control run carrying the SAME refusal suite
+# but never playing proves the refusals left no trace. Determinism: full
+# rerun, JSON + anim markers + BMP byte-identical.
+# ---------------------------------------------------------------
+cat > "$WORK/x.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box idle 1 0
+animkey Box idle px 0 0
+animkey Box idle px 1 2
+animkey Box idle py 0 0
+animkey Box idle py 1 2
+animadd Box wave 1 0
+animkey Box wave px 0 0
+animkey Box wave px 1 4
+animkey Box wave py 0 0
+animkey Box wave py 1 1
+animaddlayer Ghost idle wave idle 0.5 1
+animaddlayer Box ghost wave idle 0.5 1
+animaddlayer Box idle ghost idle 0.5 1
+animaddlayer Box idle wave ghost 0.5 1
+animaddlayer Box idle idle idle 0.5 1
+animaddlayer Box idle wave idle -0.5 1
+animaddlayer Box idle wave idle 0.5 -1
+animaddlayer Box idle wave idle 1e5 1
+animaddlayer Box idle wave idle 0.5
+animaddlayerclear Box idle nosuch
+animaddlayer Box idle wave idle 0.5 1
+animaddlayer Box idle wave idle 0.25 0.5
+save $WORK/x_pre.json
+select 0
+animseek 0.5
+play
+animaddlayer Box idle wave idle 0.5 1
+playstep 45
+playstep 15
+stop
+save $WORK/x_post.json
+undo
+save $WORK/x_undo.json
+redo
+save $WORK/x_redo.json
+EOF
+# Control run: the SAME script minus every play-cycle command (the refusal
+# suite INCLUDED - POST == CTRL proves the refusals left no trace) and minus
+# the undo/redo tail. It carries the same select+seek so the CUR-readout
+# pixel differential compares like-for-like states.
+cat > "$WORK/xctrl.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box idle 1 0
+animkey Box idle px 0 0
+animkey Box idle px 1 2
+animkey Box idle py 0 0
+animkey Box idle py 1 2
+animadd Box wave 1 0
+animkey Box wave px 0 0
+animkey Box wave px 1 4
+animkey Box wave py 0 0
+animkey Box wave py 1 1
+animaddlayer Ghost idle wave idle 0.5 1
+animaddlayer Box ghost wave idle 0.5 1
+animaddlayer Box idle ghost idle 0.5 1
+animaddlayer Box idle wave ghost 0.5 1
+animaddlayer Box idle idle idle 0.5 1
+animaddlayer Box idle wave idle -0.5 1
+animaddlayer Box idle wave idle 0.5 -1
+animaddlayer Box idle wave idle 1e5 1
+animaddlayer Box idle wave idle 0.5
+animaddlayerclear Box idle nosuch
+animaddlayer Box idle wave idle 0.5 1
+animaddlayer Box idle wave idle 0.25 0.5
+select 0
+animseek 0.5
+save $WORK/x_ctrl.json
+EOF
+# No-addlayer control: identical clips WITHOUT the descriptor - the CUR
+# readout shows the single-clip sample (V:1) instead of the composed value
+# (V:2), and paints NO amber pip (the W scenario's blendless-control shape:
+# the neutrality ctrl above CARRIES the add-layer for the POST==CTRL cmp, so
+# the readout/pip differential needs this separate control).
+cat > "$WORK/xblendless.script" <<EOF
+new
+add Box _ 0 0 0
+animadd Box idle 1 0
+animkey Box idle px 0 0
+animkey Box idle px 1 2
+animkey Box idle py 0 0
+animkey Box idle py 1 2
+animadd Box wave 1 0
+animkey Box wave px 0 0
+animkey Box wave px 1 4
+animkey Box wave py 0 0
+animkey Box wave py 1 1
+select 0
+animseek 0.5
+save $WORK/x_blendless.json
+EOF
+mkdir -p "$WORK/runX" "$WORK/runXctrl" "$WORK/runXblendless"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/x.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runX" "$APP" > "$WORK/x.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/xctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runXctrl" "$APP" > "$WORK/xctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/xblendless.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runXblendless" "$APP" > "$WORK/xblendless.out" 2>&1
+# Authoring refusal forms (fail-closed, doc untouched - proven by the
+# PRE==POST cmp below: none of these refusals left a trace).
+grep -q "^\[se\] refused line=[0-9]* op=animaddlayer rc=1" "$WORK/x.out" || { echo "FAIL: scenario X animaddlayer refusal missing"; exit 1; }
+# 9 = the 7 authoring refusals (unknown node / unknown base / unknown layer /
+# unknown reference / self-layer / negative reftime / negative weight) PLUS
+# the duplicate-triple refusal PLUS the mid-play lock refusal (the hook prints
+# its generic refused line on top of the reason=playing marker - the standing
+# pattern scenario R pins for animadd).
+REFN=$(grep -c "^\[se\] refused line=[0-9]* op=animaddlayer rc=1" "$WORK/x.out")
+[ "$REFN" = "9" ] || { echo "FAIL: scenario X expected 9 animaddlayer rc=1 refusals, got $REFN"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animaddlayer Box idle wave idle 1e5 1" "$WORK/x.out" || { echo "FAIL: scenario X exponent-reftime badline missing"; exit 1; }
+grep -q "^\[se\] badline line=[0-9]* text=animaddlayer Box idle wave idle 0.5$" "$WORK/x.out" || { echo "FAIL: scenario X arity-overflow badline missing"; exit 1; }
+grep -q "^\[se\] refused line=[0-9]* op=animaddlayerclear rc=1" "$WORK/x.out" || { echo "FAIL: scenario X animaddlayerclear unknown-triple refusal missing"; exit 1; }
+# Edit lock: mid-play authoring refuses (reason=playing).
+grep -q "^\[se\] refused op=animaddlayer reason=playing" "$WORK/x.out" || { echo "FAIL: scenario X additive edit-lock refusal missing"; exit 1; }
+# Play-side composition witnesses (element-wise milli-units, hand-computed).
+grep -q "^\[se\] anim clip=idle node=0 px=-1000 py=-1000 pz=0 clip=wave node=0 px=-1000 py=-1000 pz=0$" "$WORK/x.out" || { echo "FAIL: scenario X frame-0 anim witness missing (reference term pulls down)"; grep "\[se\] anim" "$WORK/x.out"; exit 1; }
+grep -q "^\[se\] anim clip=idle node=0 px=3500 py=1250 pz=0 clip=wave node=0 px=3500 py=1250 pz=0$" "$WORK/x.out" || { echo "FAIL: scenario X t=0.75 composed witness missing (px=3500 = 1.5+(3.0-1.0), py=1250 = 1.5+(0.75-1.0))"; grep "\[se\] anim" "$WORK/x.out"; exit 1; }
+grep -q "^\[se\] anim clip=idle node=0 px=5000 py=2000 pz=0 clip=wave node=0 px=5000 py=2000 pz=0$" "$WORK/x.out" || { echo "FAIL: scenario X t=1.0 zero-delta witness missing (py=2000 = idle hold-last via the guard)"; grep "\[se\] anim" "$WORK/x.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/x.out" || { echo "FAIL: scenario X not green"; tail -5 "$WORK/x.out"; exit 1; }
+# Persisted additive list: element-wise JSON fragment (the encoder's exact
+# field order).
+grep -q '"addlayers":\[{"node":"Box","base":"idle","layer":"wave","reference":"idle","ref_time":0.5,"weight":1.0}\]' "$WORK/x_post.json" || { echo "FAIL: scenario X additive list not persisted verbatim"; cat "$WORK/x_post.json"; exit 1; }
+# Undo/redo fidelity: undo drops the add-layer (empty list), redo restores
+# the post-addlayer document BYTE-FOR-BYTE.
+grep -q '"addlayers":\[\]' "$WORK/x_undo.json" || { echo "FAIL: scenario X undo did not drop the add-layer"; exit 1; }
+cmp "$WORK/x_redo.json" "$WORK/x_post.json" || { echo "FAIL: scenario X redo did not reproduce the post-addlayer document byte-for-byte"; exit 1; }
+# NEUTRALITY (load-bearing): post-play doc == pre-play save, byte-exact;
+# and == the control run that never played.
+cmp "$WORK/x_pre.json" "$WORK/x_post.json" || { echo "FAIL: additive play mutated the session document (PRE != POST)"; exit 1; }
+cmp "$WORK/x_post.json" "$WORK/x_ctrl.json" || { echo "FAIL: post-additive-play doc != never-played control run"; exit 1; }
+# Timeline CUR readout + amber pip region: probe failures must surface the
+# friendly message, not an abrupt set -e abort (the scenario-D capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def rows(path, y0, y1, x0, x1):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0*3 : base + x1*3]
+    return bytes(out)
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+x_path = work + "/runX/scene_editor.bmp"
+l_path = work + "/runXblendless/scene_editor.bmp"
+# CUR readout row (timeline y 378..390): the additive run shows V:2 (the
+# composed px at t=0.5) while the no-addlayer control shows V:1 (the plain
+# idle sample) - different glyphs, different pixels.
+cur_x = rows(x_path, 378, 390, 640, 956)
+cur_l = rows(l_path, 378, 390, 640, 956)
+assert cur_x != cur_l, "CUR readout identical with and without the additive layer (readout override inert?)"
+# Amber pip region (ADDL RGB 230,180,60 -> BMP BGR 60,180,230) inside the
+# timeline row band: present in the additive run, ABSENT in the no-addlayer
+# control (byte-identical-frame contract).
+nx = count_color(x_path, 230, 180, 60, 396, 560, 640, 956)
+nl = count_color(l_path, 230, 180, 60, 396, 560, 640, 956)
+print("amber pips: additive=%d blendless=%d" % (nx, nl))
+assert nx > 0, "additive run shows no layer pip (pip pass inert?)"
+assert nl == 0, "no-addlayer control painted pip pixels (neutrality broken?)"
+PYEOF
+X_RC=$?
+set -e
+[ "$X_RC" = "0" ] || { echo "FAIL: scenario X timeline probes"; exit 1; }
+# Determinism: full rerun; saved JSON + anim markers + BMP byte-identical.
+cp "$WORK/x_post.json" "$WORK/x_post_run1.json"
+mkdir -p "$WORK/runX2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/x.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runX2" "$APP" > "$WORK/x2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/x2.out" || { echo "FAIL: scenario X determinism rerun not green"; exit 1; }
+cmp "$WORK/x_post_run1.json" "$WORK/x_post.json" || { echo "FAIL: scenario X saved JSON not deterministic across runs"; exit 1; }
+grep "\[se\] anim" "$WORK/x.out" > "$WORK/x_anim1.txt"
+grep "\[se\] anim" "$WORK/x2.out" > "$WORK/x_anim2.txt"
+cmp "$WORK/x_anim1.txt" "$WORK/x_anim2.txt" || { echo "FAIL: scenario X anim markers not deterministic across runs"; exit 1; }
+cmp "$WORK/runX/scene_editor.bmp" "$WORK/runX2/scene_editor.bmp" || { echo "FAIL: scenario X BMP not deterministic across runs"; exit 1; }
+echo "scenario X green (idle+wave composition witnesses + zero-delta guard, persistence, CUR readout override, amber pip region, refusals, edit lock, undo/redo, neutrality cmp x2, determinism)"
+
+# ---------------------------------------------------------------
+# Scenario X-pixels: the additive MOTION witness (the honest visual-gap
+# substitute - cua cannot screenshot the live window here, so the probe
+# reads the headless BMP witness, the SAME framebuffer the window uploads).
+# A glTF-imported mesh node (Side) carries an idle clip (px 0 -> 1) and a
+# wave clip (px 0 -> 2) over 1s. Three compositions at the SAME tick 45
+# (t=0.75):
+#   xp-a (additive):    idle + wave composed over reference idle@0.5:
+#                       px = 0.75 + (1.5 - 0.5) = 1.75 (the anim witness
+#                       pins px=1750);
+#   xp-b (no additive): the same clips WITHOUT the descriptor resolve
+#                       last-write-wins (wave drives px): px = 1.5 (witness
+#                       px=1500) - the pane pixels MUST DIFFER from xp-a
+#                       (the additive layer genuinely composes the rendered
+#                       motion);
+#   xp-c (naive):       the delta against a ZERO reference clip (px 0 -> 0)
+#                       reproduces the naive non-reference addition
+#                       base + w*layer: px = 0.75 + 1.5 = 2.25 (witness
+#                       px=2250) - the pane pixels MUST DIFFER from BOTH
+#                       xp-a and xp-b (the reference term is load-bearing:
+#                       the composed motion is neither base-only nor
+#                       crossfade-reparameterized);
+#   xp-d (control):     no animation at all - the pane differs from all.
+# The timeline pane additionally witnesses the amber layer pip (countable
+# fill pixels in xp-a, absent in xp-b). Determinism: xp-a rerun
+# byte-identical.
+# ---------------------------------------------------------------
+GLB_ADD="experiments/gltf-demo/assets/hierarchy.glb"
+test -s "$GLB_ADD" || { echo "FAIL: $GLB_ADD missing"; exit 1; }
+cat > "$WORK/xpa.script" <<EOF
+new
+importglb $PWD/$GLB_ADD
+animadd Side idle 1 0
+animkey Side idle px 0 0
+animkey Side idle px 1 1
+animadd Side wave 1 0
+animkey Side wave px 0 0
+animkey Side wave px 1 2
+animaddlayer Side idle wave idle 0.5 1
+select 1
+play
+playstep 45
+EOF
+cat > "$WORK/xpb.script" <<EOF
+new
+importglb $PWD/$GLB_ADD
+animadd Side idle 1 0
+animkey Side idle px 0 0
+animkey Side idle px 1 1
+animadd Side wave 1 0
+animkey Side wave px 0 0
+animkey Side wave px 1 2
+select 1
+play
+playstep 45
+EOF
+cat > "$WORK/xpc.script" <<EOF
+new
+importglb $PWD/$GLB_ADD
+animadd Side idle 1 0
+animkey Side idle px 0 0
+animkey Side idle px 1 1
+animadd Side wave 1 0
+animkey Side wave px 0 0
+animkey Side wave px 1 2
+animadd Side zero 1 0
+animkey Side zero px 0 0
+animkey Side zero px 1 0
+animaddlayer Side idle wave zero 0 1
+select 1
+play
+playstep 45
+EOF
+cat > "$WORK/xpd.script" <<EOF
+new
+importglb $PWD/$GLB_ADD
+select 1
+play
+playstep 45
+EOF
+mkdir -p "$WORK/runXPa" "$WORK/runXPb" "$WORK/runXPc" "$WORK/runXPd"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/xpa.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runXPa" "$APP" > "$WORK/xpa.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/xpb.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runXPb" "$APP" > "$WORK/xpb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/xpc.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runXPc" "$APP" > "$WORK/xpc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/xpd.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runXPd" "$APP" > "$WORK/xpd.out" 2>&1
+# State-dump witnesses (hand-computed): the composed midpoint at tick 45 vs
+# the base-only last-write-wins value vs the naive zero-reference value.
+grep -q "^\[se\] anim clip=idle node=1 px=1750 py=0 pz=3000 clip=wave node=1 px=1750 py=0 pz=3000" "$WORK/xpa.out" || { echo "FAIL: scenario X-pixels composed witness missing (px=1750 = 0.75+(1.5-0.5); pz=3000 proves untouched channels)"; grep "\[se\] anim" "$WORK/xpa.out"; exit 1; }
+grep -q "^\[se\] anim clip=idle node=1 px=1500 py=0 pz=3000 clip=wave node=1 px=1500 py=0 pz=3000" "$WORK/xpb.out" || { echo "FAIL: scenario X-pixels no-addlayer control witness missing (px=1500 = wave last-write-wins)"; grep "\[se\] anim" "$WORK/xpb.out"; exit 1; }
+grep -q "^\[se\] anim clip=idle node=1 px=2250 py=0 pz=3000 clip=wave node=1 px=2250 py=0 pz=3000 clip=zero node=1 px=2250 py=0 pz=3000" "$WORK/xpc.out" || { echo "FAIL: scenario X-pixels naive witness missing (px=2250 = 0.75+1.5 zero-reference)"; grep "\[se\] anim" "$WORK/xpc.out"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/xpa.out" || { echo "FAIL: scenario X-pixels xp-a not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/xpb.out" || { echo "FAIL: scenario X-pixels xp-b not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/xpc.out" || { echo "FAIL: scenario X-pixels xp-c not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/xpd.out" || { echo "FAIL: scenario X-pixels xp-d not green"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-D capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def pane_bytes(path):
+    """Extract the preview-pane region (x 644..951, y 28..315) as raw BGR
+    bytes - the region ABOVE the PLAYING label row, so the comparison sees
+    rasterized content only (never the tick-count label text)."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    out = bytearray()
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        out += data[base + 644*3 : base + 952*3]
+    return bytes(out)
+def count_nonbg(path):
+    """Count pixels inside the pane differing from the pane bg color
+    (RGB 12,13,18 -> BGR 18,13,12 in the 24-bit BMP)."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    n = 0
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        for x in range(644, 952):
+            i = base + x * 3
+            if not (data[i] == 18 and data[i + 1] == 13 and data[i + 2] == 12):
+                n += 1
+    return n
+def count_amber(path):
+    """Count ADDL-amber pixels (RGB 230,180,60 -> BGR 60,180,230) inside
+    the timeline row band (the layer-pip region)."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    n = 0
+    for y in range(396, 560):
+        base = off + (h - 1 - y) * row
+        for x in range(640, 956):
+            i = base + x * 3
+            if data[i] == 60 and data[i + 1] == 180 and data[i + 2] == 230:
+                n += 1
+    return n
+a_path = work + "/runXPa/scene_editor.bmp"
+b_path = work + "/runXPb/scene_editor.bmp"
+c_path = work + "/runXPc/scene_editor.bmp"
+d_path = work + "/runXPd/scene_editor.bmp"
+na = count_nonbg(a_path)
+nb = count_nonbg(b_path)
+nc = count_nonbg(c_path)
+nd = count_nonbg(d_path)
+aa = count_amber(a_path)
+ab = count_amber(b_path)
+print("pane non-bg px: additive=%d noblend=%d naive=%d noplay=%d | amber pip: additive=%d noblend=%d" % (na, nb, nc, nd, aa, ab))
+assert na > 500, "additive play pane shows no rasterized mesh content"
+assert nb > 500, "no-addlayer play pane shows no rasterized mesh content"
+assert nc > 500, "naive play pane shows no rasterized mesh content"
+assert nd > 500, "no-animation control pane shows no rasterized mesh content"
+a = pane_bytes(a_path)
+b = pane_bytes(b_path)
+c = pane_bytes(c_path)
+d = pane_bytes(d_path)
+assert a != b, "additive and no-addlayer panes identical at the SAME tick (additive layer inert? sampling not reaching the draw plan?)"
+assert a != c, "additive and naive panes identical at the SAME tick (the reference term degenerated to the naive form?)"
+assert b != c, "no-addlayer and naive panes identical at the SAME tick (clips inert?)"
+assert a != d, "additive pane identical to no-animation control (animation did not change the render?)"
+assert b != d, "no-addlayer pane identical to no-animation control (clips inert?)"
+assert c != d, "naive pane identical to no-animation control (clips inert?)"
+assert aa > 0, "additive run shows no layer pip (pip pass inert?)"
+assert ab == 0, "no-addlayer run painted pip pixels (neutrality broken?)"
+PYEOF
+XP_RC=$?
+set -e
+[ "$XP_RC" = "0" ] || { echo "FAIL: scenario X-pixels pane probe"; exit 1; }
+# Determinism: xp-a rerun byte-identical.
+mkdir -p "$WORK/runXPa2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/xpa.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runXPa2" "$APP" > "$WORK/xpa2.out" 2>&1
+cmp "$WORK/runXPa/scene_editor.bmp" "$WORK/runXPa2/scene_editor.bmp" || { echo "FAIL: scenario X-pixels BMP not deterministic across runs"; exit 1; }
+echo "scenario X-pixels green (composed mesh pixels differ from base-only AND naive at the same tick, no-animation control, amber pip region, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 25 headless scenarios)"

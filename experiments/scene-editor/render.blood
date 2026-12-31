@@ -115,6 +115,17 @@ const EASE_B: u8 = 130u8
 const BLEND_R: u8 = 120u8
 const BLEND_G: u8 = 70u8
 const BLEND_B: u8 = 200u8
+/// Additive-layer pip color (Arc D deepening part 9): the amber square
+/// painted per add-layer descriptor owned by the selected node (stacked at
+/// the row band's right margin - additive layers have NO time window, so
+/// they get a countable per-descriptor marker instead of a shade region).
+/// Distinct from every chrome color (panel, dim axis, accent blue, WARN
+/// orange markers, cursor white, ease green pips, BLEND violet, row
+/// highlight) so the pixel probes count it as its own region; nodes WITHOUT
+/// add-layers paint NO pips, keeping every pre-additive frame byte-identical.
+const ADDL_R: u8 = 230u8
+const ADDL_G: u8 = 180u8
+const ADDL_B: u8 = 60u8
 
 /// Uppercase ASCII for the case-insensitive bitmap font (font.blood's
 /// charset has no folding; lowercase would paint as blanks). Fail-closed:
@@ -545,6 +556,18 @@ fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: n
 /// shared channel (se_anim_sample_blend_at / se_anim_qsample_blend_at). Nodes
 /// without blends paint nothing extra: every pre-blend frame stays byte-
 /// identical (the additive-witness contract).
+///
+/// ADDITIVE-LAYER PIPS (Arc D deepening part 9): each add-layer descriptor
+/// owned by the selected node paints one amber 4x4 pip (ADDL_* palette) at
+/// the row band's right margin, stacked per descriptor (pass 3b - additive
+/// layers have NO time window, so they get countable per-descriptor markers
+/// instead of shade regions); the footer grows an " ADD:LAYERS" legend ONLY
+/// when add-layers exist. The CUR readout shows the COMPOSED value while the
+/// cursor's channel is covered by an add-layer (se_anim_sample_add_at /
+/// se_anim_qsample_add_at; additive wins over the blend override, mirroring
+/// the play composition order base -> blend -> additive). Nodes without
+/// add-layers paint nothing extra: every pre-additive frame stays byte-
+/// identical (the additive-witness contract).
 fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, anim_clip: str, anim_chan: str, anim_cursor: f32) {
     niubee.runtime.fb_fill_rect(mut fb, TL_X, TL_Y, TL_W, TL_H, PANEL_R, PANEL_G, PANEL_B)
     se_text(mut fb, "ANIM TIMELINE", (TL_X + 6u64).to_f32(), (TL_Y + 4u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
@@ -572,6 +595,11 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // window-shading source and the readout-override candidate list. Empty
     // for every pre-blend document (the byte-identical-frame contract).
     let blends = niubee.runtime.se_blends_of(d, nname.clone())
+    // Additive-layer descriptors owned by this node (Arc D deepening part
+    // 9): the amber-pip source and the readout-override candidate list.
+    // Empty for every pre-additive document (the byte-identical-frame
+    // contract).
+    let addlayers = niubee.runtime.se_addlayers_of(d, nname.clone())
     // Clip list row (cap 5 names or ~40 chars, overflow counted).
     let list = "CLIPS:"
     let shown = 0u64
@@ -641,6 +669,38 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
             }
         }
         bsi = bsi + 1u64
+    }
+    // Additive-aware readout (Arc D deepening part 9): while the cursor's
+    // active channel is COVERED by an add-layer on this node (all three
+    // clips carry usable tracks), the readout shows the COMPOSED value
+    // (base + w*(layer - reference) - what play renders with the additive
+    // pass painting last) instead of the single-clip sample. Additive wins
+    // over the blend override when both cover the channel (mirroring the
+    // play composition order base -> blend -> additive: the additive pass
+    // paints last, so its value is the final one). First matching descriptor
+    // in document order wins; deterministic. Nodes without add-layers keep
+    // the existing readout untouched (byte-identical-frame contract).
+    let asi = 0u64
+    let shown_add = false
+    while asi < addlayers.len() && !shown_add {
+        let al = d.addlayers[addlayers[asi]]
+        if niubee.runtime.se_add_covers_chan(d, al, chan.clone()) {
+            if chan == "rot" {
+                let aq = niubee.runtime.se_anim_qsample_add_at(d, al, anim_cursor)
+                if aq is .Some(q) {
+                    let qq = q
+                    vtxt = "${se_fmt_q3(qq.w)} ${se_fmt_q3(qq.x)} ${se_fmt_q3(qq.y)} ${se_fmt_q3(qq.z)}"
+                    shown_add = true
+                }
+            } else {
+                let av = niubee.runtime.se_anim_sample_add_at(d, al, chan.clone(), anim_cursor)
+                if av is .Some(v) {
+                    vtxt = niubee.runtime.se_fmt_num(v)
+                    shown_add = true
+                }
+            }
+        }
+        asi = asi + 1u64
     }
     se_text(mut fb, "CUR T:${niubee.runtime.se_fmt_num(anim_cursor)} CH:${chan} V:${vtxt}", (TL_X + 6u64).to_f32(), (TL_Y + 40u64).to_f32(), 1.0f32, INK_R, INK_G, INK_B)
     // Row band geometry (shared by all three passes below).
@@ -726,11 +786,30 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
         }
         r = r + 1u64
     }
+    // Pass 3b - additive-layer pips (Arc D deepening part 9): one amber 4x4
+    // square per add-layer descriptor owned by the selected node, stacked
+    // vertically at the row band's right margin (x = TL_TX1 + 2 - clear of
+    // the duration tick at TL_TX1 and of every marker footprint, which span
+    // at most to mx+1 <= TL_TX1+1). Additive layers have NO time window, so
+    // they get a countable per-descriptor marker instead of a shade region.
+    // Painted in the same last-paint family as the markers (countable on
+    // top). Nodes WITHOUT add-layers paint NOTHING (byte-identical-frame
+    // contract); pathological stacks stop at the panel margin (fail-safe).
+    let api = 0u64
+    let ay = TL_ROW_Y + 1u64
+    while api < addlayers.len() && ay + 4u64 <= TL_Y + TL_H - 16u64 {
+        niubee.runtime.fb_fill_rect(mut fb, TL_TX1 + 2u64, ay, 4u64, 4u64, ADDL_R, ADDL_G, ADDL_B)
+        api = api + 1u64
+        ay = ay + 6u64
+    }
     // Footer: the binding hint (all glyphs present in the bitmap charset).
     // Blend nodes append the shade legend (Arc D deepening part 8) - ONLY
     // when the node owns blends, so no-blend frames stay byte-identical.
+    // Additive nodes append the layer legend (Arc D deepening part 9) under
+    // the same rule (no-addlayer frames stay byte-identical).
     let footer = "K:INSERT C:CLIP T:TRACK -= SEEK HOME/END"
     if blends.len() > 0u64 { footer.push(" SHADED:BLENDS") }
+    if addlayers.len() > 0u64 { footer.push(" ADD:LAYERS") }
     se_text(mut fb, footer, (TL_X + 6u64).to_f32(), (TL_Y + TL_H - 12u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
 }
 

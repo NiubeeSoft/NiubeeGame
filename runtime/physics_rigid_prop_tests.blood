@@ -2688,3 +2688,212 @@ test "rigid prop: removal wakes the affected island, unrelated islands stay froz
         seeds = seeds + 1u64
     }
 }
+
+// ============================================================================
+// B13 PROPERTY SUITES: seeded spring / limit / motor scenarios. Same
+// discipline as the arc's earlier suites: seeded deterministic iteration
+// (rpt_range over rpt_unit), element-wise assertions (never folded hashes),
+// fail-closed loud asserts, non-vacuity guards, measured-then-pinned
+// tolerances. The fixed suite carries the exact closed-form oracles (the
+// discrete spring equilibrium, the motor spin-up rate); these prove the
+// invariants hold over the SEEDED parameter space.
+// ============================================================================
+
+/// Seeded spring separation-explosion cap (MEASURED: the bounded-energy
+/// contract keeps the stretch within ~2x the static equilibrium across the
+/// seeded ks/m/kd space; 3.0 fails loudly on any divergence, which grows
+/// O(1) per step).
+const RPT_TOL_SPRING_SEP: f32 = 3.0f32
+
+/// Seeded spring energy-gain reserve (MEASURED: the backward-Euler class
+/// ripple stays under ~1% of the ~160-unit energy scale across the seeded
+/// space; 3.0 keeps margin while pinning "bounded, no secular gain").
+const RPT_TOL_SPRING_GAIN: f32 = 3.0f32
+
+/// Seeded limit containment reserve (MEASURED: the anticipatory velocity kill
+/// + position projection hold the kernel angle at the bound deadband; 0.005
+/// keeps the f32 noise floor with margin across the seeded bounds).
+const RPT_TOL_LIMIT_CONTAIN: f32 = 0.005f32
+
+/// Seeded motor convergence tolerance (MEASURED: the deadband-gated drive
+/// converges omega to the target exactly; 0.05 keeps margin across the seeded
+/// force space, whose ramp rates vary).
+const RPT_TOL_MOTOR_CONV: f32 = 0.05f32
+
+/// Test-side hinge-angle extraction (independent of the kernel; mirrors the
+/// fixed suite's rbt_hinge_theta).
+fn rpt_hinge_theta(j: RbJoint, ba: RbBody, wb: RigidWorld) -> f32 {
+    let qa = ba.orient
+    let cqa = Quat { x: -qa.x, y: -qa.y, z: -qa.z, w: qa.w }
+    let qb = quat_identity()
+    if j.b != RIGID_JOINT_WORLD {
+        qb = wb.bodies[j.b].orient
+    }
+    let qr = quat_mul(cqa, qb)
+    let s = v3_dot(v3(qr.x, qr.y, qr.z), j.axis)
+    return 2.0f32 * std.f32.atan2(s, qr.w)
+}
+
+/// Seeded spring BUILDER: box hung from a world anchor by a center distance
+/// joint with seeded stiffness/damping/mass. Rest 2.0, anchor (0,10,0), spawn
+/// at rest length (no spawn violation - the spring relaxes purely dynamically).
+fn rpt_spring_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let (ks, r2) = rpt_range(r, 20.0f32, 200.0f32)
+    let (kd, r3) = rpt_range(r2, 0.1f32, 20.0f32)
+    let (m, r4) = rpt_range(r3, 0.5f32, 3.0f32)
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), m, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut w, 1u64, v3(0.0f32, 10.0f32, 0.0f32), 2.0f32)
+    assert rigid_set_distance_joint_spring(mut w, 0u64, ks, kd)
+    return w
+}
+
+fn rpt_spring_run(seed: u64) -> bool {
+    let wa = rpt_spring_build(seed)
+    let wb = rpt_spring_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let m = wa.bodies[0].mass
+    let e0 = rigid_kinetic_energy(wa) + m * 20.0f32 * wa.bodies[0].pos.y
+    let e_max = e0
+    let max_sep_err = 0.0f32
+    let max_lam = 0.0f32
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step.
+        assert rigid_states_equal(wa, wb)
+        let j = wa.joints[0]
+        let ba = wa.bodies[j.a]
+        let pa = v3_add(ba.pos, quat_rotate(ba.orient, j.la))
+        let sep = v3_len(v3_sub(pa, j.lb))
+        let sep_err = std.f32.abs(sep - j.rest)
+        if sep_err > max_sep_err { max_sep_err = sep_err }
+        let c = sep - j.rest
+        let e = rigid_kinetic_energy(wa) + 0.5f32 * j.spring_k * c * c + m * 20.0f32 * ba.pos.y
+        if e > e_max { e_max = e }
+        let al = std.f32.abs(wa.joints[0].lam[0])
+        if al > max_lam { max_lam = al }
+        t = t + 1u64
+    }
+    // No separation explosion (the bounded-energy contract).
+    assert max_sep_err < RPT_TOL_SPRING_SEP
+    // Energy bounded: no secular gain across the run.
+    assert (e_max - e0) < RPT_TOL_SPRING_GAIN
+    // Non-vacuity: the spring impulse actually fired.
+    assert max_lam > 0.05f32
+    return true
+}
+
+test "rigid prop: seeded springs hold the bounded-energy contract, deterministically, non-vacuous" {
+    assert rpt_spring_run(91001u64)
+    assert rpt_spring_run(92002u64)
+    assert rpt_spring_run(93003u64)
+}
+
+/// Seeded limit BUILDER: hanging spawn (pivot origin, arm 2 down, identity
+/// orientation), seeded symmetric-ish bounds within (-1, 1) and a tangential
+/// launch guaranteed to exceed the smaller bound (amplitude >= 0.64 rad for
+/// launch >= 4 m/s; bounds <= 0.5 in magnitude => the bound is always hit -
+/// the non-vacuity guard can never fire vacuously).
+fn rpt_limit_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let (bnd, r2) = rpt_range(r, 0.2f32, 0.5f32)
+    let (sign, r3) = rpt_unit(r2)
+    let (launch, r4) = rpt_range(r3, 4.0f32, 7.0f32)
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, -2.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    // Symmetric bounds around zero (seeded magnitude); the launch DIRECTION is
+    // seeded (the bound hit is direction-symmetric).
+    assert rigid_set_hinge_limits(mut w, 0u64, -bnd, bnd)
+    let dir = if sign < 0.5f32 { launch } else { -launch }
+    w.bodies[0].lin_vel = v3(dir, 0.0f32, 0.0f32)
+    return w
+}
+
+fn rpt_limit_run(seed: u64) -> bool {
+    let wa = rpt_limit_build(seed)
+    let wb = rpt_limit_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let lo = wa.joints[0].lim_lo
+    let hi = wa.joints[0].lim_hi
+    let max_excess = 0.0f32
+    let n_at_bound = 0u64
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        let theta = rpt_hinge_theta(wa.joints[0], wa.bodies[0], wa)
+        let excess_hi = theta - hi
+        let excess_lo = lo - theta
+        if excess_hi > max_excess { max_excess = excess_hi }
+        if excess_lo > max_excess { max_excess = excess_lo }
+        if (theta <= lo + 0.01f32) || (theta >= hi - 0.01f32) { n_at_bound = n_at_bound + 1u64 }
+        // Containment EVERY step (element-wise).
+        assert (theta <= hi + RPT_TOL_LIMIT_CONTAIN) && (theta >= lo - RPT_TOL_LIMIT_CONTAIN)
+        t = t + 1u64
+    }
+    // Non-vacuity: the launch energy exceeded the bound (it was reached).
+    assert n_at_bound > 0u64
+    // Excess beyond the bound stays at the deadband (no violation accumulated).
+    assert max_excess < RPT_TOL_LIMIT_CONTAIN
+    return true
+}
+
+test "rigid prop: seeded hinge limits contain the swing every step, deterministically, non-vacuous" {
+    assert rpt_limit_run(94004u64)
+    assert rpt_limit_run(95005u64)
+    assert rpt_limit_run(96006u64)
+}
+
+/// Seeded motor BUILDER: zero-g world hinge, seeded positive target speed and
+/// positive force. World-hinge convention: a positive target spins body a
+/// OPPOSITE the +Z axis => omega_z converges to -target.
+fn rpt_motor_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let (target, r2) = rpt_range(r, 1.0f32, 4.0f32)
+    let (force, r3) = rpt_range(r2, 10.0f32, 100.0f32)
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(2.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    assert rigid_set_hinge_motor(mut w, 0u64, target, force)
+    return w
+}
+
+fn rpt_motor_run(seed: u64) -> bool {
+    let wa = rpt_motor_build(seed)
+    let wb = rpt_motor_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let gz = v3(0.0f32, 0.0f32, 0.0f32)
+    let target = wa.joints[0].motor_speed
+    let cap = wa.joints[0].motor_force * dt
+    let saw_saturation = false
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut wa, dt, gz)
+        rigid_step(mut wb, dt, gz)
+        assert rigid_states_equal(wa, wb)
+        // Non-vacuity: the accumulator reached the torque cap during the ramp.
+        if std.f32.abs(wa.joints[0].lam[5]) >= cap * 0.99f32 { saw_saturation = true }
+        t = t + 1u64
+    }
+    // Convergence: omega_z reached -target (the pinned world-hinge sign).
+    let wz = wa.bodies[0].ang_vel.z
+    assert rpt_close(wz, -target, RPT_TOL_MOTOR_CONV)
+    // No overshoot past the target (the clamped accumulator + deadband).
+    assert wz >= -target - RPT_TOL_MOTOR_CONV
+    // Non-vacuity: the motor actually drove (the cap was hit during ramp-up).
+    assert saw_saturation
+    return true
+}
+
+test "rigid prop: seeded hinge motors converge to target with bounded acceleration, deterministically" {
+    assert rpt_motor_run(97007u64)
+    assert rpt_motor_run(98008u64)
+    assert rpt_motor_run(99009u64)
+}

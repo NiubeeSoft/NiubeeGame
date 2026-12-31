@@ -5667,3 +5667,627 @@ test "rigid: feature ids are approach-invariant - translated twins build identic
         ci = ci + 1u64
     }
 }
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B13 WITNESS: JOINT EXPANSION (SPRINGS + LIMITS +
+// MOTORS). ADDITIVE ONLY - zero deletions from the suite above; every
+// pre-existing witness runs unchanged against the extended joint rows (the
+// extension lanes default INERT, so plain joints route through the original
+// code paths bit-for-bit - the B5/B7 neutrality argument extended per lane).
+//
+// VERIFICATION SHAPE (campaign discipline): closed-form oracles FIRST-CLASS
+// (the discrete spring equilibrium C_eq = g*(1 + dt*kd*k)/(ks*k) - DERIVED
+// from the scheme's own fixed point, reproduced EXACTLY by measurement on two
+// parameter sets; the harmonic period vs 2*pi*sqrt(m/ks); the motor spin-up
+// rate force*dt/I_pivot and the world-hinge sign convention), gameplay
+// witnesses second (limit containment, motor hold, motor wake), determinism
+// paramount (double-run every step + snapshot replay). Tolerances are MEASURED
+// residuals times a margin (R87/R102 precedent); each constant records its
+// measured evidence. The B13 stage block in physics_rigid.blood carries the
+// formulation derivations and the two falsification records (the augmented-
+// mass spring row and the naive COM-torque motor).
+// ============================================================================
+
+/// Spring equilibrium band (MEASURED: the discrete closed form
+/// C_eq = g*(1 + dt*kd*k)/(ks*k) reproduces the settled stretch EXACTLY on
+/// two configs - 0.2333 and 0.8333 - because the fixed point IS the scheme's
+/// own equilibrium condition; 0.002 keeps the f32 settling residual with
+/// ~10x margin while still failing loudly on any force-balance bug, which
+/// deviates by O(0.1) or more).
+const RBT_TOL_SPRING_EQ: f32 = 0.002f32
+
+/// Spring oscillation period bands (MEASURED: config A ks=100/kd=0.5 -> 633 ms
+/// vs analytic 628 (+0.8%); config B ks=25/kd=0.25 -> 1250 ms vs analytic
+/// 1256 (-0.5%). Deviation sources: backward-Euler phase lag O((omega*dt)^2)
+/// + the chord-shot scheme error (the B7 block's integrator) + damping's tiny
+/// zeta^2/2 shift. Bands keep ~5x margin on the measured deviations).
+const RBT_TOL_SPRING_PERIOD_A_LO: f32 = 0.60f32
+const RBT_TOL_SPRING_PERIOD_A_HI: f32 = 0.66f32
+const RBT_TOL_SPRING_PERIOD_B_LO: f32 = 1.19f32
+const RBT_TOL_SPRING_PERIOD_B_HI: f32 = 1.32f32
+
+/// Spring energy-gain reserve (MEASURED: worst gain 0.422 J over E0 = 160 on
+/// config A, 0.088 J on config B - the backward-Euler class ripple, never
+/// secular; 2.0 keeps ~5x margin while pinning "bounded, no gain").
+const RBT_TOL_SPRING_GAIN: f32 = 2.0f32
+
+/// Limit containment reserve (MEASURED: the kernel angle NEVER exceeds the
+/// bound - min_k = -700 milli = exactly lo, max_k = 687 < +700 on the launch
+/// witness; the anticipatory velocity kill + position projection hold it at
+/// the deadband; 0.003 keeps the f32 noise floor with margin).
+const RBT_TOL_LIMIT_CONTAIN: f32 = 0.003f32
+
+/// Limit impact energy-loss reserve (MEASURED: 8.24 J dissipated over the
+/// launch witness's limit contacts - the inelastic stop; 2.0 keeps ~4x margin
+/// on "impacts dissipate, bounded").
+const RBT_TOL_LIMIT_LOSS: f32 = 2.0f32
+
+/// Motor spin-up rate band (MEASURED: force 50, I_pivot = 1/24 + 1*2^2 =
+/// 4.0417 => alpha = force/I_pivot = 12.37 rad/s^2 => 0.206 rad/s per step;
+/// omega_z at tick 4 = -1.030 (5 steps of ramp). Band [-1.3, -0.8] keeps
+/// margin on the measured ramp while pinning "bounded acceleration = the
+/// torque budget over the pivot inertia").
+const RBT_TOL_MOTOR_RAMP_LO: f32 = -1.3f32
+const RBT_TOL_MOTOR_RAMP_HI: f32 = -0.8f32
+
+/// Motor hold drift reserve (MEASURED: max angle drift 0.00047 rad over 600
+/// ticks under gravity with target 0 - the brake cancels the angular kick and
+/// the coincidence POSITION lane closes the per-step positional gap; wz/vx/vy
+/// end EXACTLY 0. 0.002 keeps ~4x margin on the measured drift).
+const RBT_TOL_MOTOR_HOLD: f32 = 0.002f32
+
+/// Test-side hinge-angle extraction (INDEPENDENT of the kernel's
+/// rb_hinge_angle: recomputes q_rel = conj(q_a) (*) q_b and projects onto the
+/// axis - the geometric identity, written from the quaternion definition).
+fn rbt_hinge_theta(j: RbJoint, ba: RbBody, wb: RigidWorld) -> f32 {
+    let qa = ba.orient
+    let cqa = Quat { x: -qa.x, y: -qa.y, z: -qa.z, w: qa.w }
+    let qb = quat_identity()
+    if j.b != RIGID_JOINT_WORLD {
+        qb = wb.bodies[j.b].orient
+    }
+    let qr = quat_mul(cqa, qb)
+    let s = v3_dot(v3(qr.x, qr.y, qr.z), j.axis)
+    return 2.0f32 * std.f32.atan2(s, qr.w)
+}
+
+/// Test-side anchor separation of a distance joint (independent recompute).
+fn rbt_spring_sep(w: RigidWorld, ji: u64) -> f32 {
+    let j = w.joints[ji]
+    let ba = w.bodies[j.a]
+    let pa = v3_add(ba.pos, quat_rotate(ba.orient, j.la))
+    let pb = v3(0.0f32, 0.0f32, 0.0f32)
+    if j.b == RIGID_JOINT_WORLD {
+        pb = j.lb
+    } else {
+        let bb = w.bodies[j.b]
+        pb = v3_add(bb.pos, quat_rotate(bb.orient, j.lb))
+    }
+    return v3_len(v3_sub(pa, pb))
+}
+
+test "rigid: spring setters validate fail-closed and (0,0) restores the rigid rod bit-identically" {
+    let w = rigid_world_new()
+    assert rigid_add_sphere(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_sphere(mut w, 2u64, v3(2.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 1u64, 2u64, 2.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    // Kind gates: spring setter refuses hinges; limits/motor refuse distances.
+    assert !rigid_set_distance_joint_spring(mut w, 1u64, 10.0f32, 0.0f32)
+    assert !rigid_set_hinge_limits(mut w, 0u64, 0.0f32, 1.0f32)
+    assert !rigid_set_hinge_motor(mut w, 0u64, 1.0f32, 1.0f32)
+    // Out-of-range indices.
+    assert !rigid_set_distance_joint_spring(mut w, 5u64, 10.0f32, 0.0f32)
+    assert !rigid_set_hinge_limits(mut w, 9u64, 0.0f32, 1.0f32)
+    assert !rigid_set_hinge_motor(mut w, 9u64, 1.0f32, 1.0f32)
+    // Negative / NaN refusals (the `!(x >= 0)` gate catches NaN with negatives).
+    assert !rigid_set_distance_joint_spring(mut w, 0u64, -1.0f32, 0.0f32)
+    assert !rigid_set_distance_joint_spring(mut w, 0u64, 0.0f32 / 0.0f32, 0.0f32)
+    assert !rigid_set_distance_joint_spring(mut w, 0u64, 10.0f32, -1.0f32)
+    assert !rigid_set_distance_joint_spring(mut w, 0u64, 10.0f32, 0.0f32 / 0.0f32)
+    assert !rigid_set_hinge_limits(mut w, 1u64, 1.0f32, -1.0f32)
+    assert !rigid_set_hinge_limits(mut w, 1u64, 0.0f32 / 0.0f32, 1.0f32)
+    assert !rigid_set_hinge_motor(mut w, 1u64, 1.0f32, 0.0f32)
+    assert !rigid_set_hinge_motor(mut w, 1u64, 1.0f32, -1.0f32)
+    assert !rigid_set_hinge_motor(mut w, 1u64, 0.0f32 / 0.0f32, 1.0f32)
+    // Legal forms: positive spring, locked hinge (lo == hi), positive motor.
+    assert rigid_set_distance_joint_spring(mut w, 0u64, 10.0f32, 1.0f32)
+    assert rigid_set_hinge_limits(mut w, 1u64, 0.5f32, 0.5f32)
+    assert rigid_set_hinge_motor(mut w, 1u64, 2.0f32, 1.0f32)
+    // (0,0) RESTORES the rigid rod: a spring-configured-then-reset joint must
+    // step bit-identically to a never-sprung twin (the restoration claim).
+    let wa = rigid_world_new()
+    assert rigid_add_sphere(mut wa, 1u64, v3(-0.5f32, 0.0f32, 0.0f32), 0.25f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_sphere(mut wa, 2u64, v3(1.0f32, 0.0f32, 0.0f32), 0.25f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    wa.bodies[0].lin_vel = v3(0.0f32, -0.4f32, 0.0f32)
+    wa.bodies[1].lin_vel = v3(0.0f32, 0.8f32, 0.0f32)
+    assert rigid_add_distance_joint_center(mut wa, 1u64, 2u64, 1.5f32)
+    let wb = rigid_world_new()
+    assert rigid_add_sphere(mut wb, 1u64, v3(-0.5f32, 0.0f32, 0.0f32), 0.25f32, 2.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_sphere(mut wb, 2u64, v3(1.0f32, 0.0f32, 0.0f32), 0.25f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    wb.bodies[0].lin_vel = v3(0.0f32, -0.4f32, 0.0f32)
+    wb.bodies[1].lin_vel = v3(0.0f32, 0.8f32, 0.0f32)
+    assert rigid_add_distance_joint_center(mut wb, 1u64, 2u64, 1.5f32)
+    assert rigid_set_distance_joint_spring(mut wb, 0u64, 500.0f32, 50.0f32)
+    assert rigid_set_distance_joint_spring(mut wb, 0u64, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let gz = v3(0.0f32, 0.0f32, 0.0f32)
+    let t = 0u64
+    while t < 120u64 {
+        rigid_step(mut wa, dt, gz)
+        rigid_step(mut wb, dt, gz)
+        assert rigid_states_equal(wa, wb)
+        t = t + 1u64
+    }
+}
+
+test "rigid: spring static equilibrium matches the discrete closed form C_eq = g*(1+dt*kd*k)/(ks*k)" {
+    // The discrete scheme's OWN equilibrium condition (derived from its fixed
+    // point in the B13 block): the post-solve velocity must be -g*dt to hold
+    // position against the gravity kick, which shifts the force balance to
+    // C_eq = g*(1 + dt*kd*k)/(ks*k) with k the row's effective inverse mass
+    // (= 1/m for a center-anchored joint). MEASURED: reproduced EXACTLY on two
+    // configs (0.2333 / 0.8333) - a genuine closed-form oracle, not a continuum
+    // approximation (the continuum m*g/ks = 0.2 / 0.8 misses by the discrete
+    // correction factor, documented).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let gm = 20.0f32
+    // Config A: ks=100, kd=10, m=1 -> C_eq = 20*(1 + (1/60)*10*1)/(100*1) = 0.2333.
+    let wa = rigid_world_new()
+    assert rigid_add_box(mut wa, 1u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut wa, 1u64, v3(0.0f32, 10.0f32, 0.0f32), 2.0f32)
+    assert rigid_set_distance_joint_spring(mut wa, 0u64, 100.0f32, 10.0f32)
+    let c_eq_a = gm * (1.0f32 + dt * 10.0f32 * 1.0f32) / (100.0f32 * 1.0f32)
+    // Config B: ks=50, kd=5, m=2 -> k = 1/2, C_eq = 20*(1 + (1/60)*5*0.5)/(50*0.5) = 0.8333.
+    let wb = rigid_world_new()
+    assert rigid_add_box(mut wb, 1u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 2.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut wb, 1u64, v3(0.0f32, 10.0f32, 0.0f32), 2.0f32)
+    assert rigid_set_distance_joint_spring(mut wb, 0u64, 50.0f32, 5.0f32)
+    let c_eq_b = gm * (1.0f32 + dt * 5.0f32 * 0.5f32) / (50.0f32 * 0.5f32)
+    let t = 0u64
+    let sum_a = 0.0f32
+    let sum_b = 0.0f32
+    let n_win = 0u64
+    let max_lam_a = 0.0f32
+    while t < 900u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        if t >= 700u64 {
+            sum_a = sum_a + rbt_spring_sep(wa, 0u64)
+            sum_b = sum_b + rbt_spring_sep(wb, 0u64)
+            n_win = n_win + 1u64
+        }
+        let al = std.f32.abs(wa.joints[0].lam[0])
+        if al > max_lam_a { max_lam_a = al }
+        t = t + 1u64
+    }
+    let avg_a = sum_a / n_win.to_f32()
+    let avg_b = sum_b / n_win.to_f32()
+    // Equilibrium stretch matches the discrete closed form (both configs).
+    assert rbt_close(avg_a - 2.0f32, c_eq_a, RBT_TOL_SPRING_EQ)
+    assert rbt_close(avg_b - 2.0f32, c_eq_b, RBT_TOL_SPRING_EQ)
+    // Convergence: the settle window is stable (final == window mean at milli).
+    let fin_a = rbt_spring_sep(wa, 0u64)
+    assert std.f32.abs(fin_a - avg_a) < 0.002f32
+    // Non-vacuity: the spring impulse fired (steady-state |lam| ~ m*g*dt = 0.333).
+    assert max_lam_a > 0.3f32
+    // Determinism: two independently constructed twins of the SAME scenario
+    // stepped in parallel stay bit-identical EVERY step (the suite's standing
+    // double-run pattern - fresh constructions, never a continuation of the
+    // measured world's history).
+    let ta = rbt_spring_eq_world_a()
+    let tb = rbt_spring_eq_world_a()
+    let t2 = 0u64
+    while t2 < 300u64 {
+        rigid_step(mut ta, dt, g)
+        rigid_step(mut tb, dt, g)
+        assert rigid_states_equal(ta, tb)
+        t2 = t2 + 1u64
+    }
+}
+
+/// Spring-equilibrium config A world builder (called once per twin).
+fn rbt_spring_eq_world_a() -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut w, 1u64, v3(0.0f32, 10.0f32, 0.0f32), 2.0f32)
+    assert rigid_set_distance_joint_spring(mut w, 0u64, 100.0f32, 10.0f32)
+    return w
+}
+
+test "rigid: spring oscillation period tracks the analytic harmonic period; energy bounded, no secular gain" {
+    // Two parameter sets bracketing the soft/stiff regimes. Period from
+    // successive separation minima; energy = KE + 1/2*ks*C^2 + m*|g|*y against
+    // the release value. Deviation sources recorded at the tolerance constants.
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let m = 1.0f32
+    // --- Config A: ks=100, kd=0.5 (stiff, light damping). ---
+    let wa = rigid_world_new()
+    assert rigid_add_box(mut wa, 1u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut wa, 1u64, v3(0.0f32, 10.0f32, 0.0f32), 2.0f32)
+    assert rigid_set_distance_joint_spring(mut wa, 0u64, 100.0f32, 0.5f32)
+    let e0_a = rigid_kinetic_energy(wa) + m * 20.0f32 * wa.bodies[0].pos.y
+    let e_max_a = e0_a
+    let e_min_a = e0_a
+    let sep_prev_a = 2.0f32
+    let sep_cur_a = 2.0f32
+    let min_t0_a = -1.0f32
+    let min_t1_a = -1.0f32
+    let n_min_a = 0u64
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut wa, dt, g)
+        let sep = rbt_spring_sep(wa, 0u64)
+        let c = sep - wa.joints[0].rest
+        let e = rigid_kinetic_energy(wa) + 0.5f32 * 100.0f32 * c * c + m * 20.0f32 * wa.bodies[0].pos.y
+        if e > e_max_a { e_max_a = e }
+        if e < e_min_a { e_min_a = e }
+        if t >= 2u64 {
+            if (sep_prev_a > sep_cur_a) && (sep_cur_a <= sep) {
+                if n_min_a == 0u64 { min_t0_a = (t - 1u64).to_f32() * dt } else { if n_min_a == 1u64 { min_t1_a = (t - 1u64).to_f32() * dt } }
+                n_min_a = n_min_a + 1u64
+            }
+        }
+        sep_prev_a = sep_cur_a
+        sep_cur_a = sep
+        t = t + 1u64
+    }
+    let period_a = if n_min_a >= 2u64 { min_t1_a - min_t0_a } else { 0.0f32 }
+    let analytic_a = 6.283185307179586f32 * std.f32.sqrt(m / 100.0f32)
+    assert n_min_a >= 2u64
+    assert (period_a > RBT_TOL_SPRING_PERIOD_A_LO) && (period_a < RBT_TOL_SPRING_PERIOD_A_HI)
+    assert rbt_close(period_a, analytic_a, 0.05f32)
+    // Energy: bounded gain (no secular growth), net dissipation with damping.
+    assert (e_max_a - e0_a) < RBT_TOL_SPRING_GAIN
+    let sep_fin_a = rbt_spring_sep(wa, 0u64)
+    let c_fin_a = sep_fin_a - wa.joints[0].rest
+    let e_fin_a = rigid_kinetic_energy(wa) + 0.5f32 * 100.0f32 * c_fin_a * c_fin_a + m * 20.0f32 * wa.bodies[0].pos.y
+    assert (e0_a - e_fin_a) > 0.5f32
+    // --- Config B: ks=25, kd=0.25 (soft regime - the falsified augmented-mass
+    // case: this is where the rejected variant gained +21% energy). ---
+    let wb = rigid_world_new()
+    assert rigid_add_box(mut wb, 1u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut wb, 1u64, v3(0.0f32, 10.0f32, 0.0f32), 2.0f32)
+    assert rigid_set_distance_joint_spring(mut wb, 0u64, 25.0f32, 0.25f32)
+    let e0_b = rigid_kinetic_energy(wb) + m * 20.0f32 * wb.bodies[0].pos.y
+    let e_max_b = e0_b
+    let sep_prev_b = 2.0f32
+    let sep_cur_b = 2.0f32
+    let min_t0_b = -1.0f32
+    let min_t1_b = -1.0f32
+    let n_min_b = 0u64
+    let t2 = 0u64
+    while t2 < 400u64 {
+        rigid_step(mut wb, dt, g)
+        let sep = rbt_spring_sep(wb, 0u64)
+        let c = sep - wb.joints[0].rest
+        let e = rigid_kinetic_energy(wb) + 0.5f32 * 25.0f32 * c * c + m * 20.0f32 * wb.bodies[0].pos.y
+        if e > e_max_b { e_max_b = e }
+        if t2 >= 2u64 {
+            if (sep_prev_b > sep_cur_b) && (sep_cur_b <= sep) {
+                if n_min_b == 0u64 { min_t0_b = (t2 - 1u64).to_f32() * dt } else { if n_min_b == 1u64 { min_t1_b = (t2 - 1u64).to_f32() * dt } }
+                n_min_b = n_min_b + 1u64
+            }
+        }
+        sep_prev_b = sep_cur_b
+        sep_cur_b = sep
+        t2 = t2 + 1u64
+    }
+    let period_b = if n_min_b >= 2u64 { min_t1_b - min_t0_b } else { 0.0f32 }
+    let analytic_b = 6.283185307179586f32 * std.f32.sqrt(m / 25.0f32)
+    assert n_min_b >= 2u64
+    assert (period_b > RBT_TOL_SPRING_PERIOD_B_LO) && (period_b < RBT_TOL_SPRING_PERIOD_B_HI)
+    assert rbt_close(period_b, analytic_b, 0.07f32)
+    assert (e_max_b - e0_b) < RBT_TOL_SPRING_GAIN
+    // Determinism: fresh twins of BOTH configs stepped in parallel stay
+    // bit-identical every step (the soft regime is where the rejected
+    // augmented-mass variant diverged - this pins the fixed row's identity).
+    let ta = rbt_spring_osc_world_a()
+    let tb = rbt_spring_osc_world_a()
+    let tc = rbt_spring_osc_world_b()
+    let td = rbt_spring_osc_world_b()
+    let t3 = 0u64
+    while t3 < 200u64 {
+        rigid_step(mut ta, dt, g)
+        rigid_step(mut tb, dt, g)
+        rigid_step(mut tc, dt, g)
+        rigid_step(mut td, dt, g)
+        assert rigid_states_equal(ta, tb)
+        assert rigid_states_equal(tc, td)
+        t3 = t3 + 1u64
+    }
+}
+
+/// Spring-oscillation config A world builder (ks=100, kd=0.5; once per twin).
+fn rbt_spring_osc_world_a() -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut w, 1u64, v3(0.0f32, 10.0f32, 0.0f32), 2.0f32)
+    assert rigid_set_distance_joint_spring(mut w, 0u64, 100.0f32, 0.5f32)
+    return w
+}
+
+/// Spring-oscillation config B world builder (ks=25, kd=0.25; once per twin).
+fn rbt_spring_osc_world_b() -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut w, 1u64, v3(0.0f32, 10.0f32, 0.0f32), 2.0f32)
+    assert rigid_set_distance_joint_spring(mut w, 0u64, 25.0f32, 0.25f32)
+    return w
+}
+
+test "rigid: hinge limits contain the swing element-wise every step; impacts dissipate bounded energy" {
+    // Hanging spawn (pivot at origin, arm 2 down, identity orientation => the
+    // kernel angle equals -arm, aligned), symmetric limits [-0.7, 0.7],
+    // tangential launch toward +arm (kernel goes negative -> hits the lo
+    // bound). Per-step kernel-angle containment (test-side extraction), limit
+    // contact (non-vacuity), energy gain/loss bounds, anchor containment.
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, -2.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    assert rigid_set_hinge_limits(mut w, 0u64, -0.7f32, 0.7f32)
+    w.bodies[0].lin_vel = v3(5.5f32, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let e0 = rigid_kinetic_energy(w) + 1.0f32 * 20.0f32 * w.bodies[0].pos.y
+    let e_gain = 0.0f32
+    let e_loss = 0.0f32
+    let max_anchor = 0.0f32
+    let n_at_lo = 0u64
+    let min_theta = 99.0f32
+    let max_theta = -99.0f32
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, dt, g)
+        let b = w.bodies[0]
+        let theta = rbt_hinge_theta(w.joints[0], b, w)
+        if theta < min_theta { min_theta = theta }
+        if theta > max_theta { max_theta = theta }
+        // Containment EVERY step (element-wise, never folded).
+        assert (theta <= 0.7f32 + RBT_TOL_LIMIT_CONTAIN) && (theta >= -0.7f32 - RBT_TOL_LIMIT_CONTAIN)
+        if theta < -0.69f32 { n_at_lo = n_at_lo + 1u64 }
+        let j = w.joints[0]
+        let pa = v3_add(b.pos, quat_rotate(b.orient, j.la))
+        let ae = v3_len(pa)
+        if ae > max_anchor { max_anchor = ae }
+        let e = rigid_kinetic_energy(w) + 1.0f32 * 20.0f32 * b.pos.y
+        let de = e - e0
+        if de > e_gain { e_gain = de }
+        if -de > e_loss { e_loss = -de }
+        t = t + 1u64
+    }
+    // Non-vacuity: the lo bound was actually reached (launch energy exceeds it).
+    assert n_at_lo > 0u64
+    assert min_theta < -0.69f32
+    // Energy: bounded gain (the scheme never injects at a stop), impacts
+    // dissipate (the inelastic kill removes KE).
+    assert e_gain < 0.5f32
+    assert e_loss > RBT_TOL_LIMIT_LOSS
+    // Anchor coincidence held throughout (the limit lane rotates about the
+    // anchor lines - it never breaks coincidence).
+    assert max_anchor < 0.005f32
+    // Determinism: fresh twins of the launch scenario stepped in parallel stay
+    // bit-identical every step (the limit kill + projection are pure f32 in
+    // fixed order - identity holds by construction, pinned here).
+    let ta = rbt_limit_launch_world()
+    let tb = rbt_limit_launch_world()
+    let t2 = 0u64
+    while t2 < 300u64 {
+        rigid_step(mut ta, dt, g)
+        rigid_step(mut tb, dt, g)
+        assert rigid_states_equal(ta, tb)
+        t2 = t2 + 1u64
+    }
+}
+
+/// Limit-launch world builder (hanging spawn, symmetric limits, tangential
+/// launch; called once per twin).
+fn rbt_limit_launch_world() -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, -2.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    assert rigid_set_hinge_limits(mut w, 0u64, -0.7f32, 0.7f32)
+    w.bodies[0].lin_vel = v3(5.5f32, 0.0f32, 0.0f32)
+    return w
+}
+
+test "rigid: hinge motor spins up to target with bounded acceleration, converges exactly, no overshoot (world-hinge sign convention pinned)" {
+    // Zero gravity, world hinge, motor target +3 rad/s, force 50 N*m. The
+    // WORLD-HINGE SIGN CONVENTION is pinned here: side b IS the frozen world,
+    // so theta_dot = (omega_b - omega_a) . axis = -omega_a . axis, and a
+    // POSITIVE target spins body a OPPOSITE the axis => omega_z converges to
+    // -3. Spin-up rate = force/I_pivot (I_pivot = 1/24 + m*L^2 = 4.0417 for
+    // this box at L=2): 0.206 rad/s per step. Convergence exact, no overshoot.
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(2.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    assert rigid_set_hinge_motor(mut w, 0u64, 3.0f32, 50.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let gz = v3(0.0f32, 0.0f32, 0.0f32)
+    let conv_tick = 0u64
+    let min_wz = 0.0f32
+    let wz_at_4 = 0.0f32
+    let t = 0u64
+    while t < 200u64 {
+        rigid_step(mut w, dt, gz)
+        let wz = w.bodies[0].ang_vel.z
+        if wz < min_wz { min_wz = wz }
+        if t == 4u64 { wz_at_4 = wz }
+        if conv_tick == 0u64 {
+            if std.f32.abs(wz + 3.0f32) < 0.001f32 { conv_tick = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // Convention + convergence: omega_z reached -3 (the pinned sign) within 20 ticks.
+    assert conv_tick > 0u64 && conv_tick <= 20u64
+    assert rbt_close(w.bodies[0].ang_vel.z, -3.0f32, 0.001f32)
+    // No overshoot: omega_z never went past the target.
+    assert min_wz >= -3.001f32
+    // Bounded acceleration: the ramp rate matches force/I_pivot (measured band).
+    assert (wz_at_4 > RBT_TOL_MOTOR_RAMP_LO) && (wz_at_4 < RBT_TOL_MOTOR_RAMP_HI)
+    // The accumulator saturated at the cap during the ramp then relaxed (the
+    // torque budget was the limiter, not the target).
+    assert std.f32.abs(w.joints[0].lam[5]) < 0.1f32
+    // Determinism: fresh twins of the spin-up scenario stepped in parallel
+    // stay bit-identical every step (the constraint-consistent template is
+    // pure f32 in fixed order - identity holds by construction).
+    let ta = rbt_motor_spin_world()
+    let tb = rbt_motor_spin_world()
+    let t2 = 0u64
+    while t2 < 100u64 {
+        rigid_step(mut ta, dt, gz)
+        rigid_step(mut tb, dt, gz)
+        assert rigid_states_equal(ta, tb)
+        t2 = t2 + 1u64
+    }
+}
+
+/// Motor spin-up world builder (zero-g world hinge, target +3, force 50;
+/// called once per twin).
+fn rbt_motor_spin_world() -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(2.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 0.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    assert rigid_set_hinge_motor(mut w, 0u64, 3.0f32, 50.0f32)
+    return w
+}
+
+test "rigid: hinge motor holds position against gravity - frozen at the release angle, no creep, no oscillation" {
+    // Horizontal release (arm 2, g=-20), motor target 0, force 100 (cap 1.667
+    // N*m*s > the gravity impulse 0.667). The brake cancels the angular kick
+    // and the coincidence POSITION lane closes the per-step positional gap:
+    // the body HOLDS BIT-FROZEN (measured: angle drift < 0.0005 rad over 600
+    // ticks, wz/vx/vy end EXACTLY 0). The elevator/door idiom works WITHOUT
+    // limits.
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(2.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    assert rigid_set_hinge_motor(mut w, 0u64, 0.0f32, 100.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let th0 = std.f32.atan2(w.bodies[0].pos.x, -w.bodies[0].pos.y)
+    let max_drift = 0.0f32
+    let t = 0u64
+    while t < 600u64 {
+        rigid_step(mut w, dt, g)
+        let b = w.bodies[0]
+        let th = std.f32.atan2(b.pos.x, -b.pos.y)
+        let drift = std.f32.abs(th - th0)
+        if drift > max_drift { max_drift = drift }
+        t = t + 1u64
+    }
+    let b = w.bodies[0]
+    // Hold: the angle never drifted beyond the reserve; velocities end at rest.
+    assert max_drift < RBT_TOL_MOTOR_HOLD
+    assert b.ang_vel.z == 0.0f32
+    assert b.lin_vel.x == 0.0f32 && b.lin_vel.y == 0.0f32
+    // Determinism: fresh twins of the hold scenario stepped in parallel stay
+    // bit-identical every step.
+    let ta = rbt_motor_hold_world()
+    let tb = rbt_motor_hold_world()
+    let t2 = 0u64
+    while t2 < 300u64 {
+        rigid_step(mut ta, dt, g)
+        rigid_step(mut tb, dt, g)
+        assert rigid_states_equal(ta, tb)
+        t2 = t2 + 1u64
+    }
+}
+
+/// Motor-hold world builder (horizontal release, target 0, force 100; called
+/// once per twin).
+fn rbt_motor_hold_world() -> RigidWorld {
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(2.0f32, 0.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 0.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    assert rigid_set_hinge_motor(mut w, 0u64, 0.0f32, 100.0f32)
+    return w
+}
+
+/// Motor-wake world builder (grounded box + world hinge through its center;
+/// the motor is enabled by the witness AFTER settling - no disable API exists,
+/// so the pre-motor state is built motor-less).
+fn rbt_motor_wake_world() -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(0.0f32, 0.5f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    return w
+}
+
+test "rigid: motor wakes its island - a settled jointed body rouses when its motor engages (drive semantics)" {
+    // A grounded box settles to sleep; its world hinge has NO motor yet. The
+    // witness enables the motor AFTER settling and checks the body wakes within
+    // ONE step (the kinematic-velocity wake precedent: a drive must not act on
+    // frozen anchors). A control world (motor never enabled) stays asleep.
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let w = rbt_motor_wake_world()
+    let wc = rbt_motor_wake_world()
+    let t = 0u64
+    let settled = false
+    while t < 300u64 {
+        rigid_step(mut w, dt, g)
+        rigid_step(mut wc, dt, g)
+        if (!settled) && w.bodies[0].sleeping { settled = true }
+        t = t + 1u64
+    }
+    assert settled
+    assert w.bodies[0].sleeping && wc.bodies[0].sleeping
+    // Enable the motor on the witness only; ONE step must rouse it.
+    assert rigid_set_hinge_motor(mut w, 0u64, 2.0f32, 5.0f32)
+    rigid_step(mut w, dt, g)
+    assert !w.bodies[0].sleeping
+    // The control (no motor) stays asleep through the same step.
+    rigid_step(mut wc, dt, g)
+    assert wc.bodies[0].sleeping
+}
+
+test "rigid: B13 extensions ride snapshot/restore and the conditional state-vec lanes intact" {
+    // Snapshot a spring+limit+motor world mid-flight, restore into a fresh
+    // world, replay, and require bit-identity against the source run. The
+    // state-vec: a plain joint keeps the pinned 13-lane layout; each extended
+    // joint APPENDS the 7 B13 lanes (spring_k, spring_d, lim_lo, lim_hi,
+    // has_limits, motor_speed, motor_force).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let w = rigid_world_new()
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 8.0f32, 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_distance_joint_center_world(mut w, 1u64, v3(0.0f32, 10.0f32, 0.0f32), 2.0f32)
+    assert rigid_set_distance_joint_spring(mut w, 0u64, 100.0f32, 1.0f32)
+    assert rigid_add_hinge_joint_world(mut w, 1u64, v3(5.0f32, 5.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    assert rigid_set_hinge_limits(mut w, 1u64, -0.5f32, 0.5f32)
+    assert rigid_set_hinge_motor(mut w, 1u64, 1.0f32, 10.0f32)
+    let t = 0u64
+    while t < 50u64 {
+        rigid_step(mut w, dt, g)
+        t = t + 1u64
+    }
+    // State-vec lane counts: header 8 + body 1*(27+4) + statics 0 + joints.
+    // Joint 0 (spring): 13 + 7 = 20. Joint 1 (limits+motor): 13 + 7 = 20.
+    let sv = rigid_state_vec(w)
+    assert sv.len() == 8u64 + 31u64 + 20u64 + 20u64
+    // A plain-joint world keeps the pinned layout (no extension lanes).
+    let wp = rigid_world_new()
+    assert rigid_add_sphere(mut wp, 1u64, v3(0.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_sphere(mut wp, 2u64, v3(2.0f32, 0.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.0f32, 1.0f32)
+    assert rigid_add_distance_joint_center(mut wp, 1u64, 2u64, 2.0f32)
+    let svp = rigid_state_vec(wp)
+    assert svp.len() == 8u64 + 2u64 * 27u64 + 13u64
+    // Snapshot/restore round-trip: replay 30 ticks bit-identically.
+    let snap = rigid_snapshot(w)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap)
+    assert rigid_states_equal(wr, w)
+    let t2 = 0u64
+    while t2 < 30u64 {
+        rigid_step(mut w, dt, g)
+        rigid_step(mut wr, dt, g)
+        assert rigid_states_equal(w, wr)
+        t2 = t2 + 1u64
+    }
+}

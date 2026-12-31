@@ -78,6 +78,22 @@ frame 8 (the guard fires at frame 4 — witnessed).
 | `particles determinism diff=0` + particle-artifact byte-identity | re-seed + re-run the full schedule → readback diff=0; `/tmp/compute-demo-particles.bin` (128 bytes LE f32) + `/tmp/compute-demo-pview.bin` (16384 BGRA bytes) identical across two independent process runs |
 | `particles invalid input refused` | empty/odd/mismatched/oversized seeds, dt=0 / NaN dt / negative bounds steps, view n=0 / n>count / bad clear_first, bridge n>count refuse closed |
 
+## Part-4 witnesses (Arc C part 4 — all element-wise EXACT; no tolerance needed)
+
+Schedules: the Y schedule verbatim (130 particles — x_i = ((i%64)+0.5)/64,
+y_i = ((i/64)*4+8.5)/64, vy = 0.25, gy = 0.25, bounds = 1.0, dt = 0.5 —
+dyadic-exact, CPU mirror EXACT) + the PRODUCTION-SCALE grid (1024 particles,
+32×32 — x_i = ((i%32)+0.5)/32, y_i = ((i/32)+0.5)/32).
+
+| witness | claim |
+|---------|-------|
+| `cover pre-lane refused` | the cover-view BEFORE any cover call refuses closed (U2 form — it never samples undefined content); the pre-seed U2 forms (cover / step-indirect before any seed) are pinned host-side by the zpre fresh-process run |
+| `cover frame0 oracle mismatches=0` + `cover frame0 lit=393` + `particles probe cv-3-8/cv-3-20 ... ok=true` | FULL-FRAME coverage EXACT pixel oracle: lit (255,255,255,255) iff the coverage texel at the NEAREST-SAMPLING mapping (tx = floor((bx+0.5)*256/64) = 4bx+2 — probe-proven against the GPU's nearest sampling) is 1.0, where the texel is lit iff some particle box-hits its center; census 393 = the Y6 box-test census EXACTLY (the two sampling resolutions agree on the dyadic schedule) |
+| `cover indirect oracle mismatches=0` + `cover indirect twin diff=0` | INDIRECT EQUIVALENCE: 4 step_indirect frames match the CPU mirror EXACTLY element-wise ([pos\|vel]); a regular-step TWIN run is BYTE-IDENTICAL to the indirect state (same kernel, different dispatch mechanism) |
+| `cover pixel motion changed=2340` + `cover frame3 oracle mismatches=0` | the dots MOVED through the coverage path: 780 pixels × 3 RGB bytes differ between frame-0 and frame-3 (393+387 disjoint bands — the Z3/Y6b census EXACTLY) AND frame-3 matches its own oracle (the frame-3 mirror positions) |
+| `cover scale oracle mismatches=0` + `cover scale lit=4096` + `cover scale n=1024 production-scale witness` | PRODUCTION SCALE: 1024 particles through the coverage path (the population scale the R128 box-test view cannot carry — O(count)-per-fragment, measured ~27.8 ms/frame at the full 32768 cap on a 64×64 frame); the dense grid's dots overlap (spacing 1/32 < diameter 0.04) → the frame saturates (census 4096 pins the saturation state; the element-wise oracle is the discriminating witness via the 130-particle frames) |
+| `cover determinism diff=0` + part-4-artifact byte-identity | re-seed + re-run the indirect schedule → readback diff=0; `/tmp/compute-demo-indirect.bin` (2080 bytes LE f32) + `/tmp/compute-demo-coview.bin` (16384 BGRA bytes) identical across two independent process runs |
+
 ## Conventions exercised
 
 Full record in `packages/niubee.host/render3d_common.h`, compute section (the
@@ -183,7 +199,8 @@ Phase-0 probe findings + conventions table + failure contract). Summary:
   f32-bit reconstruction + BOX dot test + dynamic uniform-count loop). Pixel
   oracle EXACT (white/black, no tolerance). Cost caveat: the loop is O(count)
   texture loads per fragment — witness-scale counts only (large populations
-  want a tiled/instanced renderer — gap-list item).
+  want a tiled/instanced renderer — CLOSED by the part-4 coverage field pass
+  below; the box-test view stays available as the witness-scale oracle).
 - **Failure contract**: the compute-lane + view-lane creation windows are
   counter-gated (the R117 contract) with DISJOINT latches (g_3d_part_failed /
   g_3d_pv_failed; the shared texture keeps the R127 latch); the encode+finish
@@ -195,6 +212,65 @@ Phase-0 probe findings + conventions table + failure contract). Summary:
   consumers that never call them are byte-identical by construction (the
   shared modulation texture is itself lazy).
 
+## Part-4 conventions (deepening part 4 — tiled field pass + indirect dispatch)
+
+Full record in `packages/niubee.host/render3d_common.h`, part-4 section (the
+Phase-0 probe verdicts + conventions table + failure contract). Summary:
+
+- **The problem**: the R128 box-test view's per-fragment cost is O(count)
+  texture loads (measured ~27.8 ms/frame at the full 32768 cap on a 64×64
+  frame; LINEAR in fragments × count — dead at production frame sizes).
+- **Coverage kernel**: `nh3d_compute_particles_cover` runs ONE fixed-convention
+  WGSL source — one thread per texel of the FIXED 256×256 field (a 1D dispatch
+  of EXACTLY 1024 workgroups × 64 = 65536 threads), each looping k in [0,
+  count) over the particle state buffer DIRECTLY (exact f32 — no texture
+  reconstruction on the compute side) and box-testing the texel center uv
+  against the dot box (abs+compare only — the CPU oracle is EXACT). Writes the
+  BINARY coverage flag. DETERMINISTIC: one writer per element, fixed loop
+  order, NO atomics. Binding table (group 0): `0: pos storage read_write` (the
+  particle lane's buffer), `1: var<uniform> cnt: CParams` (16 bytes: count +
+  radius), `2: cov storage read_write` (65536 f32).
+- **Coverage texture**: DEDICATED (NOT the shared R127 modulation texture —
+  that one carries positions and is invalidated by the transform bridge; the
+  coverage view stays live across transform bridges). BGRA8Unorm 256×256,
+  `COPY_DST|TEXTURE_BINDING`; bridged via a SINGLE-box CopyBufferToTexture
+  (65536 f32 = 256 rows × 1024 bytesPerRow — every texel written) in the SAME
+  encoder as the dispatch (the R127 same-encoder pattern; ONE submit).
+- **Coverage view**: `nh3d_compute_particles_cover_view_render` samples the
+  coverage texture ONCE PER FRAGMENT (nearest, O(1) regardless of population —
+  the arc's headline), reconstructs the f32 byte-exactly (the R128
+  truncation-safe form), outputs vec4(v,v,v,1.0). NO uniform (the field carries
+  everything). Pass shape: the R127/R128 view-render precedent. Cover-entry
+  granularity: NO count parameter (the whole seeded system; subset rendering
+  remains available through the R128 box-test view — BOTH paths ship).
+- **Indirect dispatch**: `nh3d_compute_particles_step_indirect` — the step
+  entry's twin with the dispatch going through a GPU args buffer (`COPY_DST|
+  INDIRECT`, {x,y,z} = {ceil(count/64),1,1}) via DispatchWorkgroupsIndirect.
+  The KERNEL is the R128 integrator VERBATIM (zero new shader surface). SAFETY
+  MODEL: (1) the args are written CPU-SIDE ONLY at this landing (rewritten from
+  the seeded count on every call — validated before upload); (2) the kernel's
+  `gid.x >= params.count` guard makes over-dispatch within limits inert
+  (probe-proven); (3) over-limit args are a SILENT no-op (probe-proven) — a
+  future GPU-side writer (LOD/culling stage) inherits the guard as the
+  load-bearing defense and MUST clamp to cap (documented contract).
+- **P0 probe verdicts** (the selection evidence): indirect dispatch SUPPORTED
+  end-to-end (args usage matrix + error classes mapped); instanced quads
+  FEASIBLE but feature-gated behind the native-only VertexWritableStorage
+  (rejected as the production path: portability risk); the coverage field pass
+  SELECTED (strongest precedent chain — every component proven in R126-R128 or
+  newly probed green; true O(1)-per-fragment; exact oracle continuity); screen-
+  space tiling REJECTED-by-design (no per-tile range source without sorting/
+  atomics or a CPU readback per frame).
+- **Failure contract**: the coverage compute lane + coverage-view lane keep
+  DISJOINT latches (g_3d_cov_failed / g_3d_cpv_failed — the R128 precedent);
+  the indirect args buffer keeps its own tiny latch; every creation window is
+  counter-gated where shader-sensitive; the encode+finish windows are checked
+  (the R127 discipline).
+- **Neutrality**: NO part-4 entry creates anything unless first called; the
+  coverage lane shares ONLY the particle lane's pos buffer (read-only binding)
+  — consumers that never call the entries are byte-identical by construction.
+
 The authoritative numeric validation lives in `scripts/host-depth-check.sh`
-sections W (compute) + X (interop) + Y (particles); this demo carries the
+sections W (compute) + X (interop) + Y (particles) + Z (part-4; the zpre
+fresh-process run pins the pre-lane U2 refusals); this demo carries the
 consumer-facing chain.

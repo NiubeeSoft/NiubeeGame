@@ -91,6 +91,27 @@ const CP_RNI: i32 = 32i32
 /// two independent process runs.
 const CP_ARTIFACT: str = "/tmp/compute-demo-particles.bin"
 const CP_VIEW_ARTIFACT: str = "/tmp/compute-demo-pview.bin"
+/// Part-4 section (Arc C deepening part 4): the production-scale coverage
+/// witness + the indirect-dispatch equivalence. CP4 schedule = the Y-schedule
+/// verbatim (130 particles, dyadic-exact - the CPU mirror is EXACT, zero FMA
+/// exposure); the coverage-path census on this schedule EQUALS the R128 box-test
+/// census (the representative-texel offset never crosses the radius boundary
+/// for dyadic positions). CP4D_N = 1024 (32x32 grid) is the PRODUCTION-SCALE
+/// witness - the population scale the R128 box-test view cannot carry (O(count)-
+/// per-fragment; measured ~27.8 ms/frame at the full 32768 cap on a 64x64
+/// frame). The dense grid's dots overlap (spacing 1/32 < diameter 0.04) -> the
+/// frame saturates (every pixel lit - the census pins the saturation state;
+/// the element-wise oracle is the discriminating witness via the 130-particle
+/// frames). Readback size: 4 f32 per particle ([pos(2n) | vel(2n)]; n = CP4_N).
+const CP4_N: u64 = 130u64
+const CP4D_N: u64 = 1024u64
+const CP4_RN: u64 = 520u64
+const CP4_RNI: i32 = 520i32
+/// Raw artifact paths (LE f32 bits of the indirect-final state; BGRA bytes of
+/// the frame-0 coverage view); the check script compares byte-identity across
+/// two independent process runs.
+const CP4_ARTIFACT: str = "/tmp/compute-demo-indirect.bin"
+const CP4_VIEW_ARTIFACT: str = "/tmp/compute-demo-coview.bin"
 
 pub fn main() -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
     // Entry points cannot list extern host services in needs; provide them
@@ -925,6 +946,395 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
         return 1u8
     }
     dbg("compute-demo: particles invalid input refused")
+
+    // ---- Part-4 section: TILED COVERAGE pass + INDIRECT dispatch -------------
+    // The arc's headline: the R128 box-test view's O(count)-texture-loads-PER-
+    // FRAGMENT cost (witness-scale only; measured ~27.8 ms/frame at the FULL
+    // 32768 cap on a 64x64 frame, linear in fragments x count) is replaced by
+    // a COVERAGE FIELD PASS whose per-fragment render cost is O(1) REGARDLESS
+    // of population: a second compute stage (one thread per texel of the fixed
+    // 256x256 field, reading the particle state buffer directly) writes a per-
+    // texel binary coverage flag; the proven CopyBufferToTexture bridge carries
+    // it to a DEDICATED coverage texture; the view samples ONCE PER FRAGMENT.
+    // The indirect-dispatch mechanism (DispatchWorkgroupsIndirect - GPU-driven
+    // counts / LOD) lands as the step entry's twin (args buffer COPY_DST|
+    // INDIRECT rewritten from the seeded count on every call; the kernel is the
+    // R128 integrator VERBATIM). The P0 probe record lives in render3d_common.h's
+    // part-4 section (the indirect SUPPORT verdict + error matrix; the three
+    // tiled-shape verdicts + the selection rationale; the measured scaling).
+    //
+    // P4-0: refusals. The pre-seed U2 forms (cover / step-indirect BEFORE any
+    // seed) are pinned host-side (the zpre fresh-process run - the lane is LIVE
+    // here from the particle section); the cover-view-before-cover U2 form IS
+    // testable here (the coverage texture is NULL until the first cover).
+    if niubee.host.hd_compute_particles_cover_view_render(1) {
+        dbg("compute-demo: cover-view pre-cover LEAKED (contract broken)")
+        return 1u8
+    }
+    if niubee.host.hd_compute_particles_cover_view_render(2) {
+        dbg("compute-demo: cover-view bad clear_first LEAKED (contract broken)")
+        return 1u8
+    }
+    if niubee.host.hd_compute_particles_step_indirect(0.0f32, CP_GX, CP_GY, CP_BOUNDS) {
+        dbg("compute-demo: step-indirect dt=0 LEAKED (contract broken)")
+        return 1u8
+    }
+    let cp4nan = 0.0f32 / 0.0f32
+    if niubee.host.hd_compute_particles_step_indirect(cp4nan, CP_GX, CP_GY, CP_BOUNDS) {
+        dbg("compute-demo: step-indirect NaN dt LEAKED (contract broken)")
+        return 1u8
+    }
+    if niubee.host.hd_compute_particles_step_indirect(CP_DT, CP_GX, CP_GY, -1.0f32) {
+        dbg("compute-demo: step-indirect negative bounds LEAKED (contract broken)")
+        return 1u8
+    }
+    dbg("compute-demo: cover pre-lane refused")
+
+    // ---- P4-1: seed the 130-particle Y schedule + cover + the EXACT coverage
+    // pixel oracle. The lazy gated creations happen HERE (the coverage lane +
+    // texture + view pipeline). Oracle: frame pixel (bx,by) lit iff the
+    // coverage texel at the NEAREST-SAMPLING mapping (tx = floor((bx+0.5)*256/
+    // 64) = 4*bx+2 at this frame size) is 1.0, where the texel is lit iff SOME
+    // seeded particle box-hits its center (radius CP_RADIUS - abs+compare only,
+    // NO tolerance). Census: 393 = the Y6 box-test census EXACTLY (the two
+    // sampling resolutions agree on this dyadic schedule - the representative-
+    // texel offset 0.125/64 never crosses the 0.02 boundary).
+    let cp4pos = Vec.new<f32>()
+    let cp4vel = Vec.new<f32>()
+    let ci4 = 0u64
+    while ci4 < CP4_N {
+        cp4pos.push(((ci4 % 64u64).to_f32() + 0.5f32) / 64.0f32)
+        cp4pos.push((((ci4 / 64u64) * 4u64).to_f32() + 8.5f32) / 64.0f32)
+        cp4vel.push(0.0f32)
+        cp4vel.push(0.25f32)
+        ci4 = ci4 + 1u64
+    }
+    if !niubee.host.hd_compute_particles_seed(cp4pos.view_of(), cp4vel.view_of()) {
+        dbg("compute-demo: cover seed refused")
+        return 1u8
+    }
+    if !niubee.host.hd_compute_particles_cover() {
+        dbg("compute-demo: cover refused")
+        return 1u8
+    }
+    if !niubee.host.hd_compute_particles_cover_view_render(1) {
+        dbg("compute-demo: cover-view refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: cover composite failed")
+        return 1u8
+    }
+    let cp4frm0 = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut cp4frm0)
+    let cp4omis = cover_oracle_scan(cp4frm0.view_of(), cp4pos.view_of(), CP4_N)
+    dbg("compute-demo: cover frame0 oracle mismatches=${cp4omis}")
+    if cp4omis != 0u64 {
+        dbg("compute-demo: cover frame0 oracle broken")
+        return 1u8
+    }
+    // Lit census pin (measured-then-pinned; equals the Y6 box-test census).
+    let cp4lit = 0u64
+    let cl4 = 0u64
+    while cl4 < npx / 4u64 {
+        if cp4frm0[cl4 * 4u64] > 128u8 { cp4lit = cp4lit + 1u64 }
+        cl4 = cl4 + 1u64
+    }
+    dbg("compute-demo: cover frame0 lit=${cp4lit}")
+    if cp4lit != 393u64 {
+        dbg("compute-demo: cover frame0 census broken=${cp4lit}")
+        return 1u8
+    }
+    // Probe witnesses (greppable): particle 3 at (3.5/64, 8.5/64) lights the
+    // 3x3 block bx in {2,3,4}, by in {7,8,9} (the CP probe positions - the Y
+    // schedule's particle 3 sits at the same spot): (3,8) white; (3,20) black.
+    if !probe_particle_px(cp4frm0.view_of(), 3u64, 8u64, true, "cv-3-8") { return 1u8 }
+    if !probe_particle_px(cp4frm0.view_of(), 3u64, 20u64, false, "cv-3-20") { return 1u8 }
+    dbg("compute-demo: cover frame0 non-vacuous")
+    // Raw artifact (BGRA bytes of the frame-0 coverage view; cross-run identity).
+    std.sys.Fs.write(CP4_VIEW_ARTIFACT, cp4frm0)?
+    dbg("compute-demo: wrote ${CP4_VIEW_ARTIFACT}")
+
+    // ---- P4-2: INDIRECT EQUIVALENCE at witness scale. Reseed + 4 steps via
+    // step_indirect -> the state matches the CPU mirror EXACTLY element-wise
+    // ([pos|vel] layout; semi-implicit Euler + reflect guard, op-for-op). A
+    // TWIN run (reseed + 4 REGULAR steps) is BYTE-IDENTICAL to the indirect
+    // state (diff=0 - the strongest witness: same kernel, different dispatch
+    // mechanism).
+    if !niubee.host.hd_compute_particles_seed(cp4pos.view_of(), cp4vel.view_of()) {
+        dbg("compute-demo: cover reseed refused")
+        return 1u8
+    }
+    let cp4mpos = Vec.new<f32>()
+    let cp4mvel = Vec.new<f32>()
+    let mi4 = 0u64
+    while mi4 < CP4_N * 2u64 {
+        cp4mpos.push(cp4pos[mi4])
+        cp4mvel.push(cp4vel[mi4])
+        mi4 = mi4 + 1u64
+    }
+    let fi4 = 0u64
+    while fi4 < 4u64 {
+        if !niubee.host.hd_compute_particles_step_indirect(CP_DT, CP_GX, CP_GY, CP_BOUNDS) {
+            dbg("compute-demo: step-indirect refused")
+            return 1u8
+        }
+        // CPU mirror one frame (op-for-op: v += a*dt THEN p += v*dt, reflect).
+        let pi4 = 0u64
+        while pi4 < CP4_N {
+            let b2 = 2u64 * pi4
+            let mvx = cp4mvel[b2] + CP_GX * CP_DT
+            let mvy = cp4mvel[b2 + 1u64] + CP_GY * CP_DT
+            let mpx = cp4mpos[b2] + mvx * CP_DT
+            let mpy = cp4mpos[b2 + 1u64] + mvy * CP_DT
+            if mpx < 0.0f32 || mpx > CP_BOUNDS {
+                if mpx < 0.0f32 { mpx = 0.0f32 } else { mpx = CP_BOUNDS }
+                mvx = 0.0f32 - mvx
+            }
+            if mpy < 0.0f32 || mpy > CP_BOUNDS {
+                if mpy < 0.0f32 { mpy = 0.0f32 } else { mpy = CP_BOUNDS }
+                mvy = 0.0f32 - mvy
+            }
+            cp4mpos[b2] = mpx
+            cp4mpos[b2 + 1u64] = mpy
+            cp4mvel[b2] = mvx
+            cp4mvel[b2 + 1u64] = mvy
+            pi4 = pi4 + 1u64
+        }
+        fi4 = fi4 + 1u64
+    }
+    let cp4ret = Vec.filled<f32>(CP4_RN, 0.0f32)
+    let cp4rn = niubee.host.hd_compute_particles_readback(mut cp4ret)
+    if cp4rn != CP4_RNI {
+        dbg("compute-demo: cover readback count wrong=${cp4rn}")
+        return 1u8
+    }
+    let cp4emis = 0u64
+    let ki4 = 0u64
+    while ki4 < CP4_RN {
+        let want = if ki4 < CP4_N * 2u64 { cp4mpos[ki4] } else { cp4mvel[ki4 - CP4_N * 2u64] }
+        if cp4ret[ki4] != want { cp4emis = cp4emis + 1u64 }
+        ki4 = ki4 + 1u64
+    }
+    dbg("compute-demo: cover indirect oracle mismatches=${cp4emis}")
+    if cp4emis != 0u64 {
+        dbg("compute-demo: cover indirect oracle broken")
+        return 1u8
+    }
+    // Twin: reseed + 4 REGULAR steps -> byte-identical state.
+    if !niubee.host.hd_compute_particles_seed(cp4pos.view_of(), cp4vel.view_of()) {
+        dbg("compute-demo: cover twin reseed refused")
+        return 1u8
+    }
+    let ti4 = 0u64
+    while ti4 < 4u64 {
+        if !niubee.host.hd_compute_particles_step(CP_DT, CP_GX, CP_GY, CP_BOUNDS) {
+            dbg("compute-demo: twin step refused")
+            return 1u8
+        }
+        ti4 = ti4 + 1u64
+    }
+    let cp4ret2 = Vec.filled<f32>(CP4_RN, 0.0f32)
+    let cp4rn2 = niubee.host.hd_compute_particles_readback(mut cp4ret2)
+    if cp4rn2 != CP4_RNI {
+        dbg("compute-demo: cover twin readback count wrong=${cp4rn2}")
+        return 1u8
+    }
+    let cp4twin = 0u64
+    let kt4 = 0u64
+    while kt4 < CP4_RN {
+        if cp4ret[kt4] != cp4ret2[kt4] { cp4twin = cp4twin + 1u64 }
+        kt4 = kt4 + 1u64
+    }
+    dbg("compute-demo: cover indirect twin diff=${cp4twin}")
+    if cp4twin != 0u64 {
+        dbg("compute-demo: cover indirect twin broken")
+        return 1u8
+    }
+
+    // ---- P4-3: PIXEL MOTION through the coverage path. Reseed + 3 regular
+    // steps (mirror to the same frame), cover AGAIN (the field must refresh -
+    // a stale field would keep P4-1's dots), render - the frame must DIFFER
+    // from P4-1's (the dots moved: changed=780 = 393+387 disjoint bands, the
+    // Y6b census EXACTLY) AND match its own coverage oracle (frame-3 mirror
+    // positions; census 387). THE TEETH: a stale coverage field (cover not
+    // re-run) or a kernel that did not advance the state would fail both.
+    if !niubee.host.hd_compute_particles_seed(cp4pos.view_of(), cp4vel.view_of()) {
+        dbg("compute-demo: cover motion reseed refused")
+        return 1u8
+    }
+    let cp4mpos2 = Vec.new<f32>()
+    let cp4mvel2 = Vec.new<f32>()
+    let mi5 = 0u64
+    while mi5 < CP4_N * 2u64 {
+        cp4mpos2.push(cp4pos[mi5])
+        cp4mvel2.push(cp4vel[mi5])
+        mi5 = mi5 + 1u64
+    }
+    let fj4 = 0u64
+    while fj4 < 3u64 {
+        if !niubee.host.hd_compute_particles_step(CP_DT, CP_GX, CP_GY, CP_BOUNDS) {
+            dbg("compute-demo: cover motion step refused")
+            return 1u8
+        }
+        let pj4 = 0u64
+        while pj4 < CP4_N {
+            let b2 = 2u64 * pj4
+            let mvx = cp4mvel2[b2] + CP_GX * CP_DT
+            let mvy = cp4mvel2[b2 + 1u64] + CP_GY * CP_DT
+            let mpx = cp4mpos2[b2] + mvx * CP_DT
+            let mpy = cp4mpos2[b2 + 1u64] + mvy * CP_DT
+            if mpx < 0.0f32 || mpx > CP_BOUNDS {
+                if mpx < 0.0f32 { mpx = 0.0f32 } else { mpx = CP_BOUNDS }
+                mvx = 0.0f32 - mvx
+            }
+            if mpy < 0.0f32 || mpy > CP_BOUNDS {
+                if mpy < 0.0f32 { mpy = 0.0f32 } else { mpy = CP_BOUNDS }
+                mvy = 0.0f32 - mvy
+            }
+            cp4mpos2[b2] = mpx
+            cp4mpos2[b2 + 1u64] = mpy
+            cp4mvel2[b2] = mvx
+            cp4mvel2[b2 + 1u64] = mvy
+            pj4 = pj4 + 1u64
+        }
+        fj4 = fj4 + 1u64
+    }
+    if !niubee.host.hd_compute_particles_cover() {
+        dbg("compute-demo: cover motion refused")
+        return 1u8
+    }
+    if !niubee.host.hd_compute_particles_cover_view_render(1) {
+        dbg("compute-demo: cover motion view refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: cover motion composite failed")
+        return 1u8
+    }
+    let cp4frm3 = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut cp4frm3)
+    let cp4dm = 0u64
+    let cp4om3 = cover_oracle_scan(cp4frm3.view_of(), cp4mpos2.view_of(), CP4_N)
+    dbg("compute-demo: cover frame3 oracle mismatches=${cp4om3}")
+    if cp4om3 != 0u64 {
+        dbg("compute-demo: cover frame3 oracle broken")
+        return 1u8
+    }
+    let di4 = 0u64
+    while di4 < npx {
+        if cp4frm3[di4] != cp4frm0[di4] { cp4dm = cp4dm + 1u64 }
+        di4 = di4 + 1u64
+    }
+    dbg("compute-demo: cover pixel motion changed=${cp4dm}")
+    // Pixel-motion census (measured-then-pinned; the CP section's byte-count
+    // convention - "changed=432 bytes = 144 pixels x 3 RGB bytes"): the compare
+    // above is per-BYTE over the whole frame (npx = 16384 bytes); a flipped
+    // pixel changes its 3 RGB channels (255 <-> 0) while the alpha channel
+    // stays 255 on BOTH sides (the view forces alpha 1.0). The lit-state flip
+    // count is 780 PIXELS (393+387 disjoint bands - the Z3/Y6b census EXACTLY),
+    // so the byte-diff is 780 x 3 = 2340.
+    if cp4dm != 2340u64 {
+        dbg("compute-demo: cover pixel motion broken=${cp4dm}")
+        return 1u8
+    }
+
+    // ---- P4-4: PRODUCTION-SCALE WITNESS. 1024 particles (32x32 grid, dyadic-
+    // exact) through the coverage path - the population scale the R128 box-test
+    // view cannot carry (O(count)-per-fragment). The SAME element-wise oracle
+    // (the O(field x count) work lives GPU-side: 65536 threads x 1024 particles,
+    // fully parallel - the P0 probe measured ~1.5 ms at this scale). The dense
+    // grid's dots overlap (spacing 1/32 < diameter 0.04) -> the frame SATURATES
+    // (every pixel lit - census 4096 pins the saturation state; the discriminating
+    // mapping witness is the 130-particle frames above).
+    let cp4dpos = Vec.new<f32>()
+    let cp4dvel = Vec.new<f32>()
+    let di5 = 0u64
+    while di5 < CP4D_N {
+        cp4dpos.push(((di5 % 32u64).to_f32() + 0.5f32) / 32.0f32)
+        cp4dpos.push(((di5 / 32u64).to_f32() + 0.5f32) / 32.0f32)
+        cp4dvel.push(0.0f32)
+        cp4dvel.push(0.0f32)
+        di5 = di5 + 1u64
+    }
+    if !niubee.host.hd_compute_particles_seed(cp4dpos.view_of(), cp4dvel.view_of()) {
+        dbg("compute-demo: cover-scale seed refused")
+        return 1u8
+    }
+    if !niubee.host.hd_compute_particles_cover() {
+        dbg("compute-demo: cover-scale refused")
+        return 1u8
+    }
+    if !niubee.host.hd_compute_particles_cover_view_render(1) {
+        dbg("compute-demo: cover-scale view refused")
+        return 1u8
+    }
+    if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+        dbg("compute-demo: cover-scale composite failed")
+        return 1u8
+    }
+    let cp4dfrm = Vec.filled<u8>(npx, 0u8)
+    niubee.host.NiubeeHost.nh_copy_pixels(mut cp4dfrm)
+    let cp4domis = cover_oracle_scan(cp4dfrm.view_of(), cp4dpos.view_of(), CP4D_N)
+    dbg("compute-demo: cover scale oracle mismatches=${cp4domis}")
+    if cp4domis != 0u64 {
+        dbg("compute-demo: cover scale oracle broken")
+        return 1u8
+    }
+    let cp4dlit = 0u64
+    let dl5 = 0u64
+    while dl5 < npx / 4u64 {
+        if cp4dfrm[dl5 * 4u64] > 128u8 { cp4dlit = cp4dlit + 1u64 }
+        dl5 = dl5 + 1u64
+    }
+    dbg("compute-demo: cover scale lit=${cp4dlit}")
+    if cp4dlit != 4096u64 {
+        dbg("compute-demo: cover scale census broken=${cp4dlit}")
+        return 1u8
+    }
+    dbg("compute-demo: cover scale n=${CP4D_N} production-scale witness")
+
+    // ---- P4-5: determinism (reseed + re-run the P4-2 indirect schedule ->
+    // readback BYTE-IDENTICAL, diff=0) + the raw state artifact (LE f32 bits of
+    // the final state; cross-run identity).
+    if !niubee.host.hd_compute_particles_seed(cp4pos.view_of(), cp4vel.view_of()) {
+        dbg("compute-demo: cover determinism reseed refused")
+        return 1u8
+    }
+    let dj4 = 0u64
+    while dj4 < 4u64 {
+        if !niubee.host.hd_compute_particles_step_indirect(CP_DT, CP_GX, CP_GY, CP_BOUNDS) {
+            dbg("compute-demo: cover determinism step refused")
+            return 1u8
+        }
+        dj4 = dj4 + 1u64
+    }
+    let cp4retd = Vec.filled<f32>(CP4_RN, 0.0f32)
+    let cp4rnd = niubee.host.hd_compute_particles_readback(mut cp4retd)
+    if cp4rnd != CP4_RNI {
+        dbg("compute-demo: cover determinism readback wrong=${cp4rnd}")
+        return 1u8
+    }
+    let cp4dd = 0u64
+    let dk4 = 0u64
+    while dk4 < CP4_RN {
+        if cp4retd[dk4] != cp4ret[dk4] { cp4dd = cp4dd + 1u64 }
+        dk4 = dk4 + 1u64
+    }
+    dbg("compute-demo: cover determinism diff=${cp4dd}")
+    if cp4dd != 0u64 {
+        dbg("compute-demo: cover determinism broken")
+        return 1u8
+    }
+    // Raw artifact (LE f32 bits of the final state; cross-run identity).
+    let cp4bytes = Vec.new<u8>()
+    let dk5 = 0u64
+    while dk5 < CP4_RN {
+        cp4bytes.push_u32_le(cp4retd[dk5].to_bits())
+        dk5 = dk5 + 1u64
+    }
+    std.sys.Fs.write(CP4_ARTIFACT, cp4bytes)?
+    dbg("compute-demo: wrote ${CP4_ARTIFACT}")
     // ---- Raw artifact (LE f32 bits of the output buffer; cross-run identity).
     let bytes = Vec.new<u8>()
     let yi = 0u64
@@ -1028,4 +1438,53 @@ fn probe_particle_px(frame: [u8], px: u64, py: u64, expect_lit: bool, tag: str) 
     let ok = got_lit == expect_lit && frame[off + 3u64] == 255u8
     dbg("compute-demo: particles probe ${tag} got_lit=${got_lit} want_lit=${expect_lit} alpha=${frame[off + 3u64]} ok=${ok}")
     return ok
+}
+
+/// Coverage-view oracle scan (part 4): EVERY pixel of the 64x64 frame must
+/// match the coverage field - lit (255,255,255,255) iff the coverage texel at
+/// the NEAREST-SAMPLING mapping (tx = floor((bx+0.5)*256/64), ty likewise - at
+/// this frame size tx = 4*bx+2, an EXACT integer so the truncating .to_u64()
+/// cast is safe under any conversion semantics; the P0 probe proved the mapping
+/// against the GPU's nearest sampling) is lit, where the texel is lit iff SOME
+/// particle (from the planar [x,y] position array) has |((tx+0.5)/256) - x| <
+/// CP_RADIUS AND |((ty+0.5)/256) - y| < CP_RADIUS; else (0,0,0,255). The box
+/// test is abs + compare ONLY (no sqrt/FMA exposure) and every schedule value
+/// is dyadic-exact, so the scan is EXACT (no tolerance). Early break on the
+/// first hit (any-hit semantics - identical result, faster on dense fields).
+/// Returns the mismatch count (element-wise, never folded).
+fn cover_oracle_scan(frame: [u8], pos: [f32], n: u64) -> u64 {
+    let mism = 0u64
+    let py = 0u64
+    while py < CI_H {
+        let px = 0u64
+        while px < CI_W {
+            let uvx = (px.to_f32() + 0.5f32) / 64.0f32
+            let uvy = (py.to_f32() + 0.5f32) / 64.0f32
+            let tx = (uvx * 256.0f32).to_u64()
+            let ty = (uvy * 256.0f32).to_u64()
+            let cx = (tx.to_f32() + 0.5f32) / 256.0f32
+            let cy = (ty.to_f32() + 0.5f32) / 256.0f32
+            let lit = false
+            let ki = 0u64
+            while ki < n && !lit {
+                let dx = cx - pos[2u64 * ki]
+                let dy = cy - pos[2u64 * ki + 1u64]
+                let adx = dx
+                if adx < 0.0f32 { adx = 0.0f32 - dx }
+                let ady = dy
+                if ady < 0.0f32 { ady = 0.0f32 - dy }
+                if adx < CP_RADIUS && ady < CP_RADIUS { lit = true }
+                ki = ki + 1u64
+            }
+            let off = (py * CI_W + px) * 4u64
+            if lit {
+                if !(frame[off] == 255u8 && frame[off + 1u64] == 255u8 && frame[off + 2u64] == 255u8 && frame[off + 3u64] == 255u8) { mism = mism + 1u64 }
+            } else {
+                if !(frame[off] == 0u8 && frame[off + 1u64] == 0u8 && frame[off + 2u64] == 0u8 && frame[off + 3u64] == 255u8) { mism = mism + 1u64 }
+            }
+            px = px + 1u64
+        }
+        py = py + 1u64
+    }
+    return mism
 }
