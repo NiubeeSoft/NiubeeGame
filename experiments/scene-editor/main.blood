@@ -28,6 +28,11 @@ namespace scene.editor
 //   Every step prints "[se] ..." marker lines the check script greps; the
 //   saved-scene files are the element-wise oracle witnesses (compared by
 //   scripts/scene-editor-check.sh, optionally through scene-tool's dump).
+//   NIUBEE_SCENE_EDITOR_SMOKE_MS=<ms>  WINDOWED bounded-run smoke hook: the
+//       poll/present loop runs normally and closes after the elapsed wall
+//       time, exiting through the normal loop-exit path (frames marker +
+//       exit 0) - the windowed CI verification without display input.
+//       Garbage values fail closed (exit 2).
 //
 // Interactive keys (Arc D editor-usability cluster): ESC quit/close-menu (or
 // cancel an inline edit) · Up/Down HIERARCHY-AWARE tree navigation over the
@@ -43,8 +48,24 @@ namespace scene.editor
 // '.' nudge X · '[' ']' nudge Y. Reparent and typed property edits still
 // live in the script grammar (documented gap); reparent reorder-on-move is
 // DEFERRED with the design recorded on se_reparent.
+//
+// PLAY-IN-EDITOR (Arc D deepening part 2): F5 (and the Run menu / `play`,
+// `playstep N`, `stop` grammar) instantiates the edited scene into a LIVE
+// MiniEngine via si_instantiate - the established instantiation pattern
+// (comp-smoke / m2-window) - and RUNS it: physics bodies step under gravity
+// per editor frame (me_frame at TICK_DT), the preview pane switches to the
+// instance's compiled draw plan plus one marker per body at its current
+// simulated position. While playing, every session-mutating op is refused
+// fail-closed (reason=playing; view-only select/nav stay live) and STOP
+// returns to editing. NEUTRALITY IS STRUCTURAL: play captures the doc by
+// clone (se_play_begin takes it by value), so the session document, history,
+// selection and dirty flag survive a full PLAY-stop cycle byte-identical -
+// witnessed by scripts/scene-editor-check.sh scenario J (cmp against a
+// pre-play control run). Hot swap is the STOP-edit-PLAY cycle; mid-play
+// re-instantiation refuses (already-playing) because the edit lock freezes
+// the doc, making it rebuild an identical instance (documented decision).
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -61,6 +82,11 @@ const SE_APP_EDIT_OPEN_RENAME: u64 = 102u64
 const SE_APP_EDIT_OPEN_ADD: u64 = 103u64
 const SE_APP_EDIT_TYPE_CH: u64 = 104u64
 const SE_APP_EDIT_BACKSPACE: u64 = 105u64
+/// Base of the app pseudo-op range: EVERY pseudo-op (nudges + interactive
+/// edit twins) is edit-family, so the play-mode edit lock treats
+/// `op >= SE_APP_PSEUDO_BASE` as locked on top of the core predicate
+/// (se_op_play_locked). Core opcodes never reach 100.
+const SE_APP_PSEUDO_BASE: u64 = 100u64
 
 /// Inline edit modes (EditState.mode).
 const SE_EDIT_MODE_RENAME: u64 = 0u64
@@ -93,6 +119,10 @@ const SE_SLOT: u32 = 1u32
     /// Mirror of the loop-owned EditState.active flag: draw() switches its
     /// key bindings on it (typing keys route to the buffer while editing).
     editing: bool
+    /// Mirror of the loop-owned play-active flag: F5 toggles between PLAY
+    /// and STOP through the act queue (the loop's edit lock refuses every
+    /// other mutating op while playing).
+    playing: bool
     /// Packed UI action queue (nav + edit), FIFO within a frame; the loop
     /// drains it through se_run_cmd in order after each poll batch.
     act_q: [u64; 16]
@@ -105,7 +135,7 @@ fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 
 fn st_new() -> State {
-    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, act_q: [0u64; 16], act_qn: 0u64 }
+    return State { req: SE_REQ_NONE, arg: 0.0f32, menu_open: SE_MENU_NONE, menu_sel: 0u64, sel: niubee.runtime.SE_NO_SEL, n_nodes: 0u64, dirty: false, frames: 0u64, editing: false, playing: false, act_q: [0u64; 16], act_qn: 0u64 }
 }
 
 /// Push one packed action onto the State queue (drop on overflow).
@@ -140,13 +170,17 @@ fn ed_new() -> EditState {
 /// App-side UI state the dispatch needs beyond the session: the inline edit
 /// buffer and (stage 3) the tree collapse set. Passed by mut place through
 /// se_run_cmd so scripted and interactive paths share one handler set.
+/// The play instance (Arc D play-in-editor) joins here: the dispatch owns
+/// the play lifecycle AND the edit lock, keeping scripted and keyboard paths
+/// on one handler set.
 struct EditorUi {
     ed: EditState
     collapsed: Vec<u64>
+    play: PlayState
 }
 
 fn ui_new() -> EditorUi {
-    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>() }
+    return EditorUi { ed: ed_new(), collapsed: Vec.new<u64>(), play: pl_new() }
 }
 
 /// Buffer contents as display text; fail-closed to "" on invalid UTF-8 (the
@@ -190,6 +224,9 @@ fn se_op_name(op: u64) -> str {
     if op == niubee.runtime.SE_OP_NAV_DOWN { return "navdown" }
     if op == niubee.runtime.SE_OP_NAV_LEFT { return "navleft" }
     if op == niubee.runtime.SE_OP_NAV_RIGHT { return "navright" }
+    if op == niubee.runtime.SE_OP_PLAY { return "play" }
+    if op == niubee.runtime.SE_OP_PLAYSTEP { return "playstep" }
+    if op == niubee.runtime.SE_OP_STOP { return "stop" }
     if op == SE_APP_NUDGE_X { return "nudge-x" }
     if op == SE_APP_NUDGE_Y { return "nudge-y" }
     if op == SE_APP_EDIT_OPEN_RENAME { return "editopen-rename" }
@@ -197,6 +234,81 @@ fn se_op_name(op: u64) -> str {
     if op == SE_APP_EDIT_TYPE_CH { return "editchar" }
     if op == SE_APP_EDIT_BACKSPACE { return "editbackspace" }
     return "?"
+}
+
+// ------------------------------------------------- Play state ---
+
+/// Loop-owned play state (Arc D play-in-editor): the live SePlay instance
+/// plus the last compiled draw plan for the preview pane. The pkg/ui State
+/// stays Copy (m2 lesson) and carries only the `playing` mirror; the loop
+/// owns everything here. `pl` holds an idle placeholder while inactive - it
+/// is read only when `active`, and the next play overwrites it.
+struct PlayState {
+    active: bool
+    pl: niubee.runtime.SePlay
+    last_plan: niubee.runtime.RPlan
+}
+
+fn pl_idle() -> niubee.runtime.SePlay {
+    return niubee.runtime.SePlay { eng: niubee.runtime.me_new(niubee.runtime.TICK_DT), ticks: 0u64 }
+}
+
+/// Empty draw plan (identity vp, no geometry): the placeholder before the
+/// first tick of a run. rplan_rasterize over zero indices draws nothing, so
+/// an accidental pre-tick frame shows markers-only, never garbage.
+fn pl_empty_plan() -> niubee.runtime.RPlan {
+    return niubee.runtime.RPlan { vp: niubee.runtime.mat4_identity(), light: niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32), ambient: 0.2f32, calls: Vec.new<niubee.runtime.RDrawCall>(), verts: Vec.new<f32>(), idx: Vec.new<u16>(), bill_inst: Vec.new<f32>() }
+}
+
+fn pl_new() -> PlayState {
+    return PlayState { active: false, pl: pl_idle(), last_plan: pl_empty_plan() }
+}
+
+/// Push a SIGNED integer into a marker string (std.text pushes unsigned;
+/// the falling-body witness needs negative milli-units).
+fn se_push_i64(mut out: str, v: i64) {
+    if v < 0i64 {
+        out.push("-")
+        std.text.push_u64(mut out, (-v).to_u64())
+    } else {
+        std.text.push_u64(mut out, v.to_u64())
+    }
+}
+
+/// Element-wise simulation witness for the play markers: the first few
+/// physics bodies' Y positions in truncated milli-units (comp-smoke's
+/// land-witness convention - exact integers, never folded floats). Empty
+/// when the instance has no bodies.
+fn pl_body_witness(pl: niubee.runtime.SePlay) -> str {
+    let out = ""
+    let n = pl.eng.phy.bodies.len()
+    let cap = if n < 4u64 { n } else { 4u64 }
+    let i = 0u64
+    while i < cap {
+        let milli = (pl.eng.phy.bodies[i].pos.y * 1000.0f32).to_i64()
+        out.push(" y")
+        std.text.push_u64(mut out, i)
+        out.push("=")
+        se_push_i64(mut out, milli)
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Build the renderer-facing play snapshot from the loop-owned play state:
+/// body positions collected element-wise (Vec3 is Copy); empty when
+/// inactive. The draw plan rides separately into se_render_frame as a
+/// borrowed parameter (RPlan is not Copy - no clone in the hot path).
+fn se_play_view(ps: PlayState) -> SePlayView {
+    let bp = Vec.new<niubee.runtime.Vec3>()
+    if ps.active {
+        let i = 0u64
+        while i < ps.pl.eng.phy.bodies.len() {
+            bp.push(ps.pl.eng.phy.bodies[i].pos)
+            i = i + 1u64
+        }
+    }
+    return SePlayView { active: ps.active, ticks: if ps.active { ps.pl.ticks } else { 0u64 }, bodies: if ps.active { niubee.runtime.se_play_bodies(ps.pl) } else { 0u64 }, body_pos: bp }
 }
 
 // ------------------------------------------------- Command dispatch ---
@@ -212,6 +324,78 @@ fn se_op_name(op: u64) -> str {
 /// scripted hook and the keyboard drain share ONE handler set.
 fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeCommand, mut meshes: Vec<niubee.runtime.Mesh>, mut eui: EditorUi) -> u64 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let op = cmd.op
+    // ------------------------------------------------ Play-mode lock ---
+    // While a play instance runs, every session-mutating op is refused
+    // fail-closed (reason=playing): the edited scene is frozen and the
+    // session document stays byte-identical until STOP. View-only ops
+    // (select/nav/status) and play control stay live. The core predicate
+    // covers the grammar opcodes; the app pseudo-op range (nudges + the
+    // interactive edit twins, all edit-family) joins the lock.
+    if eui.play.active && (niubee.runtime.se_op_play_locked(op) || op >= SE_APP_PSEUDO_BASE) {
+        let opname = se_op_name(op)
+        say("[se] refused op=${opname} reason=playing\n")?
+        return niubee.runtime.SE_REFUSED
+    }
+    // ------------------------------------------------ Play ops ---
+    // Arc D play-in-editor: PLAY captures the session document BY CLONE into
+    // a live MiniEngine (se_play_begin = se_valid gate + si_instantiate -
+    // the established instantiation pattern), steps its FIRST frame so the
+    // preview pane always shows a compiled frame, and locks editing until
+    // STOP. The session itself is never touched by play (neutrality
+    // contract, scenario J). Hot swap is the STOP-edit-PLAY cycle: mid-play
+    // re-instantiation refuses (already-playing) because the edit lock
+    // freezes the doc, making it rebuild an identical instance.
+    if op == niubee.runtime.SE_OP_PLAY {
+        if eui.play.active {
+            say("[se] refused op=play reason=already-playing\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let begun = niubee.runtime.se_play_begin(sess.doc.clone(), meshes)
+        if begun is .None {
+            say("[se] refused op=play reason=invalid\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let bp = pl_idle()
+        if begun is .Some(v) { bp = v }
+        eui.play.pl = bp
+        eui.play.active = true
+        eui.play.last_plan = pl_empty_plan()
+        // Frame 0: step once immediately (the window loop steps again per
+        // editor frame; the headless hook steps through playstep).
+        let rep = niubee.runtime.se_play_tick(mut eui.play.pl)
+        eui.play.last_plan = rep.plan.clone()
+        say("[se] play started nodes=${sess.doc.nodes.len()} bodies=${niubee.runtime.se_play_bodies(eui.play.pl)}\n")?
+        return niubee.runtime.SE_OK
+    }
+    if op == niubee.runtime.SE_OP_PLAYSTEP {
+        if !eui.play.active {
+            say("[se] refused op=playstep reason=notplaying\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let n = cmd.num.to_u64()
+        if n > niubee.runtime.SE_PLAYSTEP_MAX {
+            say("[se] refused op=playstep reason=toomany\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let i = 0u64
+        while i < n {
+            let rep = niubee.runtime.se_play_tick(mut eui.play.pl)
+            eui.play.last_plan = rep.plan.clone()
+            i = i + 1u64
+        }
+        say("[se] playstep n=${n} ticks=${eui.play.pl.ticks} bodies=${niubee.runtime.se_play_bodies(eui.play.pl)} ${pl_body_witness(eui.play.pl)}\n")?
+        return niubee.runtime.SE_OK
+    }
+    if op == niubee.runtime.SE_OP_STOP {
+        if !eui.play.active {
+            say("[se] refused op=stop reason=notplaying\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        let tk = eui.play.pl.ticks
+        eui.play.active = false
+        say("[se] stopped ticks=${tk}\n")?
+        return niubee.runtime.SE_OK
+    }
     if op == niubee.runtime.SE_OP_OPEN {
         let text = std.sys.Fs.read_text(cmd.a.clone())?
         let opened = niubee.runtime.se_open_text(text)
@@ -519,6 +703,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Backspace, ui.Mods {}, .Del)
         v.key(ui.KeyIn.Enter, ui.Mods {}, .MenuEnter)
         v.key(ui.KeyIn.F { n: 2 }, ui.Mods {}, .EditOpenRename) // F2: rename field
+        v.key(ui.KeyIn.F { n: 5 }, ui.Mods {}, .PlayToggle)    // F5: play/stop toggle
         v.key(ui.KeyIn.Char { ch: 97 }, ui.Mods {}, .EditOpenAdd) // a: add-node field
         v.key(ui.KeyIn.Char { ch: 122 }, ui.Mods {}, .Undo)    // z
         v.key(ui.KeyIn.Char { ch: 121 }, ui.Mods {}, .Redo)    // y
@@ -527,6 +712,7 @@ fn draw(s: State, mut v: ui.View<Msg>) {
         v.key(ui.KeyIn.Char { ch: 111 }, ui.Mods {}, .Open)    // o
         v.key(ui.KeyIn.Char { ch: 102 }, ui.Mods {}, .MenuFile) // f
         v.key(ui.KeyIn.Char { ch: 101 }, ui.Mods {}, .MenuEdit) // e
+        v.key(ui.KeyIn.Char { ch: 114 }, ui.Mods {}, .MenuRun)  // r: Run menu
         v.key(ui.KeyIn.Char { ch: 44 }, ui.Mods {}, .NudgeXL)  // ,
         v.key(ui.KeyIn.Char { ch: 46 }, ui.Mods {}, .NudgeXR)  // .
         v.key(ui.KeyIn.Char { ch: 91 }, ui.Mods {}, .NudgeYL)  // [
@@ -582,8 +768,9 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         }
         .NavDown => {
             // Per-menu item bound: File has 4 items (max index 3), Edit has 5
-            // (max index 4) since the subtree-removal entry landed.
-            if s.menu_open != SE_MENU_NONE { let mmax = if s.menu_open == 0u64 { 3u64 } else { 4u64 }; if s.menu_sel < mmax { s.menu_sel = s.menu_sel + 1u64 } } else { st_push_act(mut s, niubee.runtime.SE_OP_NAV_DOWN, 0u64) }
+            // (max index 4) since the subtree-removal entry landed, Run has 2
+            // (max index 1) since play-in-editor.
+            if s.menu_open != SE_MENU_NONE { let mmax = if s.menu_open == 0u64 { 3u64 } else { if s.menu_open == 1u64 { 4u64 } else { 1u64 } }; if s.menu_sel < mmax { s.menu_sel = s.menu_sel + 1u64 } } else { st_push_act(mut s, niubee.runtime.SE_OP_NAV_DOWN, 0u64) }
         }
         .NavLeft => {
             if s.menu_open == SE_MENU_NONE { st_push_act(mut s, niubee.runtime.SE_OP_NAV_LEFT, 0u64) }
@@ -608,6 +795,10 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .MenuEdit => {
             if s.menu_open == 1u64 { s.menu_open = SE_MENU_NONE } else { s.menu_open = 1u64; s.menu_sel = 0u64 }
         }
+        .MenuRun => {
+            // Run menu (Arc D play-in-editor): index 2, items Play/Stop.
+            if s.menu_open == 2u64 { s.menu_open = SE_MENU_NONE } else { s.menu_open = 2u64; s.menu_sel = 0u64 }
+        }
         .MenuEnter => {
             if s.menu_open == 0u64 {
                 if s.menu_sel == 0u64 { s.req = niubee.runtime.SE_OP_NEW }
@@ -620,6 +811,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
                 else if s.menu_sel == 2u64 { if s.sel != niubee.runtime.SE_NO_SEL { s.req = niubee.runtime.SE_OP_REMOVE_SUBTREE; s.arg = s.sel.to_f32() } }
                 else if s.menu_sel == 3u64 { s.req = niubee.runtime.SE_OP_UNDO }
                 else if s.menu_sel == 4u64 { s.req = niubee.runtime.SE_OP_REDO }
+            } else if s.menu_open == 2u64 {
+                // Play/Stop queue through the act queue into the SAME
+                // se_run_cmd dispatch; the wrong one while playing/stopped
+                // refuses fail-closed (already-playing / notplaying).
+                if s.menu_sel == 0u64 { st_push_act(mut s, niubee.runtime.SE_OP_PLAY, 0u64) }
+                else if s.menu_sel == 1u64 { st_push_act(mut s, niubee.runtime.SE_OP_STOP, 0u64) }
             }
             s.menu_open = SE_MENU_NONE
         }
@@ -635,6 +832,14 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .EditCommit => { st_push_act(mut s, niubee.runtime.SE_OP_EDIT_COMMIT, 0u64) }
         .EditCancel => { st_push_act(mut s, niubee.runtime.SE_OP_EDIT_CANCEL, 0u64) }
         .EditBackspace => { st_push_act(mut s, SE_APP_EDIT_BACKSPACE, 0u64) }
+        .PlayToggle => {
+            // F5 toggle: STOP when playing, PLAY otherwise - both queue
+            // through the act queue into the same dispatch the scripted
+            // hook uses. While playing, every OTHER mutating key still
+            // fires and is refused by the edit lock (reason=playing) -
+            // the lock speaks through the status line, bindings stay put.
+            if s.playing { st_push_act(mut s, niubee.runtime.SE_OP_STOP, 0u64) } else { st_push_act(mut s, niubee.runtime.SE_OP_PLAY, 0u64) }
+        }
     }
     move cmds
 }
@@ -654,13 +859,33 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
     let sh = ui.Window.open(SE_WIN_W.to_f32(), SE_WIN_H.to_f32(), "NiubeeGame Scene Editor", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
     if !sh.is_open() { return 2u8 }
     defer sh.close()
+    // Bounded-run smoke hook (windowed CI verification, the headless hook's
+    // windowed twin): NIUBEE_SCENE_EDITOR_SMOKE_MS=<ms> closes the window
+    // after the elapsed wall time, exiting through the NORMAL loop-exit path
+    // (poll loop ends -> defer close -> "window closed frames=N" -> 0). The
+    // poll/present loop runs exactly as interactively; no display input is
+    // needed. Garbage values fail closed (exit 2), never silently ignored.
+    let smoke_limit_ns = 0u64
+    let smoke_var = std.sys.Env.var("NIUBEE_SCENE_EDITOR_SMOKE_MS")
+    if smoke_var.is_some() {
+        let sv = smoke_var ?? ""
+        // Fail-closed with a diagnostic: unparsable OR zero both refuse.
+        let parsed_opt: Option<u64> = try { .Some(std.num.parse_u64(sv)?) } catch { _ => .None }
+        let parsed = parsed_opt ?? 0u64
+        if parsed_opt.is_none() || parsed == 0u64 {
+            say("[se] smoke hook: bad NIUBEE_SCENE_EDITOR_SMOKE_MS value\n")?
+            return 2u8
+        }
+        smoke_limit_ns = parsed * 1000000u64
+    }
+    let t0 = std.perf.now_ns()
     let scene = ui.Scene.open<Msg>(64, SE_WIN_W.to_f32(), SE_WIN_H.to_f32())
     let text = ui.OutlineText { advance: 8.5 }
     let sess = niubee.runtime.se_new()
     let meshes = Vec.new<niubee.runtime.Mesh>()
     let st = st_new()
     let eui = ui_new()
-    let msg = "READY - KEYS: A/F2 NAME-EDIT Z UNDO Y REDO S SAVE F/E MENUS".clone()
+    let msg = "READY - KEYS: F5 PLAY A/F2 EDIT Z/Y UNDO/REDO S SAVE F/E/R MENUS".clone()
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(16, ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 })
     let open = true
     while open {
@@ -694,16 +919,30 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
             qi = qi + 1u64
         }
         st.act_qn = 0u64
-        // Mirror the edit-active flag for draw()'s binding switch, then sync.
+        // Play mode: step the live instance one simulation frame per editor
+        // frame (the headless hook steps explicitly through playstep; the
+        // windowed cadence follows the present loop - documented
+        // frame-rate coupling, fully deterministic in headless mode).
+        if eui.play.active {
+            let rep = niubee.runtime.se_play_tick(mut eui.play.pl)
+            eui.play.last_plan = rep.plan.clone()
+        }
+        // Mirror the edit/play flags for draw()'s binding switch, then sync.
         st.editing = eui.ed.active
+        st.playing = eui.play.active
         st_sync(mut st, sess)
         // Render the editor frame and upload it through the external slot.
-        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor)
+        let pv = se_play_view(eui.play)
+        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, pv, eui.play.last_plan)
         let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
         let kind = scene.step_with(st, mut sh, text, draw)
         if !(kind is ui.engine.FrameKind.Idle) {
             let _ = sh.present(mut scene, kind, scene.wants_frame())
             st.frames += 1u64
+        }
+        // Smoke hook: bounded wall-clock run, graceful loop exit.
+        if smoke_limit_ns > 0u64 && std.perf.now_ns() - t0 >= smoke_limit_ns {
+            open = false
         }
     }
     say("[se] window closed frames=${st.frames}\n")?
@@ -758,7 +997,8 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             }
             st_sync(mut st, sess)
             // Exercise the full render+present path once per step (offscreen).
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor)
+            let pv = se_play_view(eui.play)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, pv, eui.play.last_plan)
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -770,7 +1010,8 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
         i = i + 1u64
     }
     // BMP witness of the final frame.
-    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor)
+    let pv = se_play_view(eui.play)
+    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, pv, eui.play.last_plan)
     let bmp = niubee.runtime.fb_to_bmp(fb)
     let bmp_path = std.path.join(out_dir, "scene_editor.bmp")
     std.sys.Fs.write(bmp_path, bmp)?

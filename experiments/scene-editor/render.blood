@@ -279,13 +279,25 @@ fn se_edit_menu() -> niubee.runtime.PopMenu {
     return m
 }
 
+/// The Run dropdown's items (Arc D play-in-editor): Play starts the live
+/// instance (the F5 twin), Stop tears it down. Both stay visible while
+/// playing - the dispatch refuses the wrong one (already-playing /
+/// notplaying), the fail-closed form; no dynamic menu relabeling.
+fn se_run_menu() -> niubee.runtime.PopMenu {
+    let m = niubee.runtime.pm_new()
+    let _r0 = niubee.runtime.pm_add(mut m, "Play")
+    let _r1 = niubee.runtime.pm_add(mut m, "Stop")
+    return m
+}
+
 fn se_r_menubar(mut fb: niubee.runtime.Framebuffer, menu_open: u64, menu_sel: u64) {
     let mb = niubee.runtime.mb_new()
     let _mf = niubee.runtime.mb_add_menu(mut mb, "File", se_file_menu())
     let _me = niubee.runtime.mb_add_menu(mut mb, "Edit", se_edit_menu())
+    let _mr = niubee.runtime.mb_add_menu(mut mb, "Run", se_run_menu())
     niubee.runtime.uir_draw_menubar(mut fb, mb, 0u64, 0u64, MENUBAR_H)
-    if menu_open != SE_MENU_NONE && menu_open < 2u64 {
-        let open_menu = if menu_open == 0u64 { se_file_menu() } else { se_edit_menu() }
+    if menu_open != SE_MENU_NONE && menu_open < 3u64 {
+        let open_menu = if menu_open == 0u64 { se_file_menu() } else { if menu_open == 1u64 { se_edit_menu() } else { se_run_menu() } }
         let _sel = niubee.runtime.pm_select(mut open_menu, menu_sel)
         let tx = niubee.runtime.mb_title_x(mb, menu_open, SE_WIN_W.to_f32())
         let _dr = niubee.runtime.uir_draw_popmenu(mut fb, open_menu, tx.to_u64(), MENUBAR_H, 14u64)
@@ -323,7 +335,56 @@ fn se_r_edit_field(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDo
     niubee.runtime.fb_fill_rect(mut fb, cx, ry + 2u64, 1u64, ROW_H - 4u64, 250u8, 250u8, 250u8)
 }
 
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64) -> niubee.runtime.Framebuffer {
+/// Renderer-facing snapshot of the play instance (Arc D play-in-editor): the
+/// loop owns the live SePlay and builds this view per frame; the renderer
+/// borrows it. body_pos carries each physics body's CURRENT simulated
+/// position - the markers witness the dynamic layer, which the established
+/// instantiation semantics keep separate from the node-tree transforms (the
+/// compiled plan below stays render-static; body-to-node sync is a documented
+/// future wiring). The draw plan itself arrives as a separate borrowed
+/// parameter of se_render_frame (RPlan is not Copy - no clone in the hot
+/// path).
+pub struct SePlayView {
+    pub active: bool
+    pub ticks: u64
+    pub bodies: u64
+    pub body_pos: Vec<niubee.runtime.Vec3>
+}
+
+/// Play-mode preview pane: rasterizes the LIVE instance's compiled draw plan
+/// through the engine's own rplan path (the same kernel the static preview
+/// uses) and paints one marker per physics body at its current simulated
+/// position, projected through the plan's own view-projection
+/// (mat4_xform_ndc - the same NDC convention rplan_rasterize uses
+/// internally). Markers outside the frustum are skipped (fail-closed: no
+/// off-screen garbage; the degenerate-w guard inside mat4_xform_ndc keeps
+/// behind-camera points out via the range check). The label witnesses the
+/// run length under the pane.
+fn se_r_preview_play(mut fb: niubee.runtime.Framebuffer, pv: SePlayView, plan: niubee.runtime.RPlan) {
+    niubee.runtime.fb_fill_rect(mut fb, PREV_X, PREV_Y, PREV_W, PREV_H, 12u8, 13u8, 18u8)
+    let sub = niubee.runtime.fb_new(PREV_W - 8u64, PREV_H - 8u64)
+    niubee.runtime.fb_clear(mut sub, 12u8, 13u8, 18u8)
+    let _px = niubee.runtime.rplan_rasterize(mut sub, plan)
+    let _blit = niubee.runtime.fb_blit_region(mut fb, sub, 0u64, 0u64, PREV_W - 8u64, PREV_H - 8u64, PREV_X + 4u64, PREV_Y + 4u64)
+    // Body markers: current simulated positions through the plan's vp.
+    let pw = (PREV_W - 8u64).to_f32()
+    let ph = (PREV_H - 8u64).to_f32()
+    let i = 0u64
+    while i < pv.body_pos.len() {
+        let ndc = niubee.runtime.mat4_xform_ndc(plan.vp, pv.body_pos[i])
+        if ndc.x >= -1.0f32 && ndc.x <= 1.0f32 && ndc.y >= -1.0f32 && ndc.y <= 1.0f32 && ndc.z >= -1.0f32 && ndc.z <= 1.0f32 {
+            let sx = (PREV_X + 4u64).to_f32() + (ndc.x * 0.5f32 + 0.5f32) * pw
+            let sy = (PREV_Y + 4u64).to_f32() + (1.0f32 - (ndc.y * 0.5f32 + 0.5f32)) * ph
+            // 4x4 marker centred on the projection; the frustum check above
+            // keeps sx/sy inside the pane, so the -2 offset never underflows.
+            niubee.runtime.fb_fill_rect(mut fb, sx.to_u64() - 2u64, sy.to_u64() - 2u64, 4u64, 4u64, WARN_R, WARN_G, WARN_B)
+        }
+        i = i + 1u64
+    }
+    se_text(mut fb, "PLAYING TICK:${pv.ticks} BODIES:${pv.bodies}", 648.0f32, (PREV_Y + PREV_H).to_f32() + 6.0f32, 1.0f32, WARN_R, WARN_G, WARN_B)
+}
+
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, pv: SePlayView, play_plan: niubee.runtime.RPlan) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
     se_r_tree(mut fb, d, selected, collapsed)
@@ -331,7 +392,11 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
         se_r_edit_field(mut fb, d, selected, collapsed, edit_text, edit_cursor)
     }
     se_r_props(mut fb, d, selected)
-    se_r_preview(mut fb, d, meshes)
+    if pv.active {
+        se_r_preview_play(mut fb, pv, play_plan)
+    } else {
+        se_r_preview(mut fb, d, meshes)
+    }
     se_r_menubar(mut fb, menu_open, menu_sel)
     se_r_status(mut fb, msg, d, dirty, can_undo, can_redo, path)
     return fb

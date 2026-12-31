@@ -1685,3 +1685,305 @@ test "rigid: SAT near-parallel edge sweep is stable across the cross-product eps
     assert !cc.0
     assert rbt_close(cc.2, 1.0f32, 1.0e-5f32)
 }
+
+// ============================================================================
+// STAGE B5 fixed examples: WARM STARTING / CONTACT CACHE.
+//
+// The cache lane is observable state (w.cache, w.cache_dt, w.last_vel_iters),
+// so these witnesses pin the mechanism directly: fid/kind packing, box-only
+// scope (sphere neutrality), the bounded increment store, the sleeper-drop
+// invariant decoded test-side from fids, churn lifecycle, and the measured
+// settling payoff (before/after numbers recorded at each constant).
+// ============================================================================
+
+/// Decode a cache record's body-a index from its fid (a_idx*1024 + code).
+fn rbt_cache_a_idx(fid: u64) -> u64 {
+    return fid / 1024u64
+}
+
+/// Decode a cache record's partner code from its fid.
+fn rbt_cache_partner_code(fid: u64) -> u64 {
+    return fid % 1024u64
+}
+
+/// True when NO cache record involves a sleeping body (the sleeper-drop
+/// invariant, checked test-side: record a-index and, for dynamic kinds, the
+/// partner index must both be awake). Dynamic partner codes are body indices
+/// (< 64); statics carry 128+s and the ground 254 - those never sleep.
+fn rbt_cache_has_no_sleeper(w: RigidWorld) -> bool {
+    let i = 0u64
+    while i < w.cache.len() {
+        let rec = w.cache[i]
+        let ai = rbt_cache_a_idx(rec.fid)
+        if ai < w.bodies.len() && w.bodies[ai].sleeping { return false }
+        if (rec.kind == 3u64) || (rec.kind == 6u64) {
+            let pc = rbt_cache_partner_code(rec.fid)
+            if pc < 64u64 && pc < w.bodies.len() && w.bodies[pc].sleeping { return false }
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+test "rigid: warm-start cache persists matched records with packed fids and box-only scope" {
+    // Three-box tower, ONE step: the ground record's fid must be exactly the
+    // OBB arc's packing (body 0, ground code 254). MEASURED caveat: initially
+    // exact-touching pairs can register sub-ulp phantom overlaps under f32
+    // rounding (strict positive-penetration gate), so the record COUNT is
+    // rounding-dependent (1..3 here) - the invariants pin, not the count.
+    let w = rbp_warm_tower(3u64)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    rigid_step(mut w, dt, g)
+    assert w.cache.len() >= 1u64
+    assert w.cache.len() <= w.last_contacts
+    assert w.cache_dt == dt
+    let found_ground = false
+    let ci = 0u64
+    while ci < w.cache.len() {
+        let rec = w.cache[ci]
+        // Box kinds only - sphere kinds 0/1/2 never enter the cache.
+        assert rec.kind >= 3u64 && rec.kind <= 6u64
+        // Normal accumulators are non-negative by construction.
+        let pi = 0u64
+        while pi < 4u64 {
+            assert rec.pn[pi] >= 0.0f32
+            pi = pi + 1u64
+        }
+        if rec.kind == 4u64 {
+            assert rbt_cache_a_idx(rec.fid) == 0u64
+            assert rbt_cache_partner_code(rec.fid) == 254u64
+            found_ground = true
+        }
+        ci = ci + 1u64
+    }
+    // The bottom box presses the ground on step 1: its record exists.
+    assert found_ground
+    // SPHERE NEUTRALITY (structural): a sphere-only world with ACTIVE contacts
+    // keeps an EMPTY cache - kinds 0/1/2 route through the frozen path and
+    // never enter the cache (the byte-identity mandate's observable face).
+    let ws = rigid_world_new()
+    rigid_set_ground(mut ws, 0.0f32)
+    assert rigid_add_sphere(mut ws, 1u64, v3(0.0f32, 1.0f32, 0.0f32), 0.5f32, 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+    let ts = 0u64
+    while ts < 60u64 {
+        rigid_step(mut ws, dt, g)
+        ts = ts + 1u64
+    }
+    assert ws.last_contacts > 0u64
+    assert ws.cache.len() == 0u64
+    assert ws.cache_dt == dt
+}
+
+test "rigid: warm-started towers settle tighter than the cold baseline with early exit preserved" {
+    // THE PAYOFF WITNESS (budget 80, the shipped constant). MEASURED
+    // before/after (probe, independent oracles):
+    //   cold baseline: 3-box settle tick 10, worst pen 13-milli band;
+    //                  5-box settle tick 17, worst pen 15-milli band.
+    //   warm (B5):     3-box settle tick 16, worst pen 0.013157;
+    //                  5-box settle tick 17, worst pen 0.014923 - STRICTLY
+    //                  below the cold 5-box band [0.015, 0.016) (tighter
+    //                  settled penetration at the same settle tick).
+    // The 3-box tick shift (10 -> 16) is a chaotic transient-path change:
+    // both settle cleanly, every pinned bound holds, and the property suites
+    // re-prove containment over seeded space. Early exit survives: a fully
+    // asleep tower costs <= 2 velocity passes per step (measured 1).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // --- 5-box tower: the arc's headline scenario.
+    let w5 = rbp_warm_tower(5u64)
+    let settled5 = 0u64
+    let t5 = 0u64
+    while t5 < 300u64 {
+        rigid_step(mut w5, dt, g)
+        if settled5 == 0u64 {
+            let all_s = true
+            let j = 0u64
+            while j < w5.bodies.len() {
+                if !w5.bodies[j].sleeping { all_s = false }
+                j = j + 1u64
+            }
+            if all_s { settled5 = t5 + 1u64 }
+        }
+        t5 = t5 + 1u64
+    }
+    assert settled5 > 0u64
+    // Settled worst penetration: MEASURED 0.014923 (cold band starts at
+    // 0.015); the bound keeps ~0.5% margin and stays strictly tighter than
+    // the cold baseline's entire milli band.
+    assert rbt_box_max_penetration(w5) <= 0.0150f32
+    let top5 = w5.bodies[4].pos.y
+    assert top5 > 4.35f32 && top5 <= 4.5f32
+    // Early exit + sleeper drop at full rest.
+    assert w5.last_vel_iters <= 2u64
+    assert w5.cache.len() == 0u64
+    // --- 3-box tower: same criteria, looser pen bound (measured 0.013157).
+    let w3 = rbp_warm_tower(3u64)
+    let settled3 = 0u64
+    let t3 = 0u64
+    while t3 < 300u64 {
+        rigid_step(mut w3, dt, g)
+        if settled3 == 0u64 {
+            let all_s = true
+            let j = 0u64
+            while j < w3.bodies.len() {
+                if !w3.bodies[j].sleeping { all_s = false }
+                j = j + 1u64
+            }
+            if all_s { settled3 = t3 + 1u64 }
+        }
+        t3 = t3 + 1u64
+    }
+    assert settled3 > 0u64
+    assert rbt_box_max_penetration(w3) <= 0.0135f32
+    assert w3.last_vel_iters <= 2u64
+    assert w3.cache.len() == 0u64
+}
+
+test "rigid: contact churn drops vanished records and re-collides cold, deterministically" {
+    // e=0.8 box bounce: the cache must track the contact lifecycle exactly -
+    // records present while contacting, DROPPED when the contact vanishes
+    // (airborne), re-created cold on re-collision. MEASURED: 8 full
+    // contact/airborne cycles within 200 ticks; reclen == last_contacts
+    // throughout every contact phase (the box is awake while contacting).
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.8f32
+    assert rigid_add_box(mut w, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.8f32, 0.0f32, 1.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let saw_airborne = false
+    let saw_contact_after_air = false
+    let was_air = false
+    let t = 0u64
+    while t < 200u64 {
+        rigid_step(mut w, dt, g)
+        if w.last_contacts == 0u64 {
+            // Airborne: every record must be gone (churn drop).
+            assert w.cache.len() == 0u64
+            was_air = true
+            saw_airborne = true
+        } else {
+            if was_air { saw_contact_after_air = true }
+            // Contacting + awake: one record per contact (kind-4 only here).
+            assert w.cache.len() == w.last_contacts
+            assert rbt_cache_has_no_sleeper(w)
+        }
+        t = t + 1u64
+    }
+    // Non-vacuity: both phases actually occurred.
+    assert saw_airborne
+    assert saw_contact_after_air
+    // Determinism through the churn: two INDEPENDENTLY constructed twins
+    // stepped in lockstep stay bit-identical EVERY step (rigid_states_equal
+    // now compares the cache lanes too).
+    let w3 = rigid_world_new()
+    rigid_set_ground(mut w3, 0.0f32)
+    w3.static_restitution = 0.8f32
+    assert rigid_add_box(mut w3, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.8f32, 0.0f32, 1.0f32)
+    let w4 = rigid_world_new()
+    rigid_set_ground(mut w4, 0.0f32)
+    w4.static_restitution = 0.8f32
+    assert rigid_add_box(mut w4, 1u64, v3(0.0f32, 3.0f32, 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.8f32, 0.0f32, 1.0f32)
+    let t2 = 0u64
+    while t2 < 200u64 {
+        rigid_step(mut w3, dt, g)
+        rigid_step(mut w4, dt, g)
+        assert rigid_states_equal(w3, w4)
+        t2 = t2 + 1u64
+    }
+}
+
+test "rigid: sleep/wake cycles with cached contacts preserve the frozen invariant and determinism" {
+    // The brief's sleeper directive, pinned end-to-end: while any body sleeps,
+    // NO cache record involves it (decoded test-side from fids); waking a
+    // sleeper re-settles cleanly; a twin stays bit-identical through the whole
+    // sleep/wake cycle (the cache evolves identically - determinism paramount).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let wa = rbp_warm_tower(3u64)
+    let wb = rbp_warm_tower(3u64)
+    // Phase 1: settle to full sleep (records drop as bodies sleep).
+    let slept = 0u64
+    let t = 0u64
+    while t < 300u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        assert rbt_cache_has_no_sleeper(wa)
+        if slept == 0u64 && wa.bodies[0].sleeping && wa.bodies[1].sleeping && wa.bodies[2].sleeping { slept = t + 1u64 }
+        t = t + 1u64
+    }
+    assert slept > 0u64
+    assert wa.cache.len() == 0u64
+    // Phase 2: wake the BOTTOM box (the stack's anchor) in BOTH twins and
+    // re-settle. The wake must not resurrect stale impulses: their contacts
+    // seed cold (records dropped while the bodies slept), the pairs re-settle,
+    // and the sleeper invariant holds at every step of the transient - while
+    // the twins stay bit-identical through the whole wake cycle (the cache
+    // evolves identically; determinism paramount).
+    assert rigid_apply_impulse(mut wa, 0u64, v3(0.0f32, 2.0f32, 0.0f32))
+    assert rigid_apply_impulse(mut wb, 0u64, v3(0.0f32, 2.0f32, 0.0f32))
+    assert !wa.bodies[0].sleeping && !wb.bodies[0].sleeping
+    let resettled = 0u64
+    let saw_wake_motion = false
+    // Non-vacuity probe: the anchor box's POSITION lane must change during
+    // the transient (MEASURED: the wake impulse is absorbed WITHIN the first
+    // step - the box slams into the frozen stack above and stops dead before
+    // any post-step sample, so post-step VELOCITY never exceeds the floor;
+    // the motion lives in the position lane: 0.487 -> 0.493 -> re-settle).
+    let y_prev = wa.bodies[0].pos.y
+    let t2 = 0u64
+    while t2 < 400u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        assert rbt_cache_has_no_sleeper(wa)
+        if wa.bodies[0].pos.y != y_prev { saw_wake_motion = true }
+        y_prev = wa.bodies[0].pos.y
+        if resettled == 0u64 && wa.bodies[0].sleeping && wa.bodies[1].sleeping && wa.bodies[2].sleeping { resettled = t2 + 1u64 }
+        t2 = t2 + 1u64
+    }
+    assert resettled > 0u64
+    assert saw_wake_motion
+    assert rbt_box_max_penetration(wa) <= RIGID_SLOP + 0.025f32
+}
+
+test "rigid: variable-dt stepping stays deterministic and settles with dt-scaled carries" {
+    // The dt-scaling lane (cache_dt/dt ratio): alternating 1/60 and 1/30 steps
+    // must stay bit-identical across twins EVERY step (the ratio is computed
+    // from identical states), and the tower must still settle (the scaled
+    // carries support correctly across the dt change).
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let wa = rbp_warm_tower(3u64)
+    let wb = rbp_warm_tower(3u64)
+    let settled = 0u64
+    let t = 0u64
+    while t < 400u64 {
+        let dt = if (t % 2u64) == 0u64 { 1.0f32 / 60.0f32 } else { 1.0f32 / 30.0f32 }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        assert rbt_cache_has_no_sleeper(wa)
+        if settled == 0u64 && wa.bodies[0].sleeping && wa.bodies[1].sleeping && wa.bodies[2].sleeping { settled = t + 1u64 }
+        t = t + 1u64
+    }
+    assert settled > 0u64
+    assert rbt_box_max_penetration(wa) <= RIGID_SLOP + 0.025f32
+    assert wa.cache_dt > 0.0f32
+}
+
+/// Shared warm-tower builder for the B5 witnesses (exact-touching column,
+/// the campaign's standard settling scenario).
+fn rbp_warm_tower(n: u64) -> RigidWorld {
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < n {
+        assert rigid_add_box(mut w, i, v3(0.0f32, 0.5f32 + i.to_f32(), 0.0f32), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    return w
+}

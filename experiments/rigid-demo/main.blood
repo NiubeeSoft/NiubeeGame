@@ -23,6 +23,12 @@ namespace rigid.demo
 //                      restitution solution + momentum drift (tight);
 //   7. box_stack     - three-box tower settling to frozen sleep (settle tick
 //                      reported; freeze verified bit-wise);
+//   8. box_tower_warm - FIVE-box warm-start tower (the B5 arc's headline
+//                      scenario): settle tick + settle-window velocity-
+//                      iteration cost + ground-contact penetration + top
+//                      height + bit-wise freeze (the consumer-facing payoff
+//                      witness; the full pairwise penetration oracle and the
+//                      tightened-vs-cold bounds live in the test suite);
 //   the dual battery (5) now covers the box worlds too (identical schedules).
 // Pure computation: no clock, no filesystem, no argv - the wasip1 leg is
 // byte-identical to the native one (the rb-demo precedent).
@@ -34,6 +40,7 @@ const RMD_CONSERVATION_TICKS: u64 = 120u64
 const RMD_BOX_BOUNCE_TICKS: u64 = 400u64
 const RMD_BOX_COLLISION_TICKS: u64 = 60u64
 const RMD_BOX_STACK_TICKS: u64 = 400u64
+const RMD_BOX_TOWER_WARM_TICKS: u64 = 400u64
 
 fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = std.bytes.of_str(s)
@@ -256,6 +263,70 @@ fn rmd_run_box_stack(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtim
     return settled_at
 }
 
+/// Five-box warm-start tower world (the B5 arc's headline scenario: exact-
+/// touching column on the ground, the campaign's standard settling setup).
+fn rmd_box_tower_warm_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < 5u64 {
+        // Exact-touching vertical column: centers at hy + i*2hy.
+        assert niubee.runtime.rigid_add_box(mut w, i, v3d(0.0f32, 0.5f32 + i.to_f32(), 0.0f32), v3d(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    return w
+}
+
+/// Warm tower runner: settle to full sleep within budget, accumulating the
+/// velocity-iteration cost of the settle window (last_vel_iters is the B5
+/// observability lane - the early-exit contract made iteration count the
+/// stiffness lever). Returns (settled_at, total velocity iterations).
+fn rmd_run_box_tower_warm(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, u64) {
+    let settled_at = 0u64
+    let total_iters = 0u64
+    let t = 0u64
+    while t < RMD_BOX_TOWER_WARM_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        if settled_at == 0u64 {
+            total_iters = total_iters + w.last_vel_iters
+            let all_s = true
+            let j = 0u64
+            while j < w.bodies.len() {
+                if !w.bodies[j].sleeping { all_s = false }
+                j = j + 1u64
+            }
+            if all_s { settled_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    return (settled_at, total_iters)
+}
+
+/// Worst GROUND-contact penetration of the column (per-vertex depths -
+/// written independently of the kernel; the full pairwise oracle lives in
+/// the test suite, which pins the tightened-vs-cold bound).
+fn rmd_tower_ground_pen(w: niubee.runtime.RigidWorld) -> f32 {
+    let worst = 0.0f32
+    let i = 0u64
+    while i < w.bodies.len() {
+        let b = w.bodies[i]
+        let vi = 0u64
+        while vi < 8u64 {
+            let sx = if (vi & 1u64) == 0u64 { -b.half_extents.x } else { b.half_extents.x }
+            let sy = if (vi & 2u64) == 0u64 { -b.half_extents.y } else { b.half_extents.y }
+            let sz = if (vi & 4u64) == 0u64 { -b.half_extents.z } else { b.half_extents.z }
+            let v = niubee.runtime.v3_add(b.pos, niubee.runtime.quat_rotate(b.orient, v3d(sx, sy, sz)))
+            let pen = w.ground_y - v.y
+            if pen > worst { worst = pen }
+            vi = vi + 1u64
+        }
+        i = i + 1u64
+    }
+    return worst
+}
+
 /// Conservation run: returns (momentum drift, KE drift) over the budget.
 fn rmd_run_conservation(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (f32, f32) {
     let px0 = w.bodies[0].mass * w.bodies[0].lin_vel.x + w.bodies[1].mass * w.bodies[1].lin_vel.x
@@ -367,6 +438,39 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_box_stack = (bsettled > 0u64) && bfrozen
     say("[rigid] box_stack settled_at=${bsettled} frozen=${bfrozen} ok=${ok_box_stack}\n")?
 
+    // 8. Warm-start tower witness (B5): the five-box tower's settling
+    //    economics + ground-contact containment. MEASURED at the shipped
+    //    budget (RIGID_VEL_ITERS=80): settled_at=17 (the cold baseline's
+    //    tick), settle-window velocity iterations 1204 (cold: 1184 -
+    //    comparable total work; the steady-state cost is ONE pass per step
+    //    once asleep, vs the cold ceiling for deep transients), ground pen
+    //    in the 1x-milli band with the top height inside the campaign's
+    //    column bounds. The suite pins the full-oracle tightening (worst
+    //    point 0.014923 vs the cold band starting at 0.015).
+    let btw = rmd_box_tower_warm_world()
+    let (bt_settled, bt_iters) = rmd_run_box_tower_warm(mut btw, dt, g_down)
+    let bt_pen = rmd_tower_ground_pen(btw)
+    let bt_top = btw.bodies[4].pos.y
+    // Frozen check over 30 further ticks (step accounting mirrors the other
+    // stack sections for the dual battery: btw ends at run+30 ticks).
+    let bt_snap = niubee.runtime.rigid_snapshot(btw)
+    let bti = 0u64
+    while bti < 30u64 {
+        niubee.runtime.rigid_step(mut btw, dt, g_down)
+        bti = bti + 1u64
+    }
+    let bt_frozen = true
+    let btb = 0u64
+    while btb < btw.bodies.len() {
+        let a = btw.bodies[btb]
+        let s = bt_snap.bodies[btb]
+        if a.pos.x != s.pos.x || a.pos.y != s.pos.y || a.pos.z != s.pos.z { bt_frozen = false }
+        if a.lin_vel.y != 0.0f32 { bt_frozen = false }
+        btb = btb + 1u64
+    }
+    let ok_bt = (bt_settled >= 1u64) && (bt_settled <= 40u64) && (rmd_milli(bt_pen) <= 15i64) && (bt_iters <= 2000u64) && (bt_top > 4.35f32) && (bt_top <= 4.5f32) && bt_frozen
+    say("[rigid] box_tower_warm settled_at=${bt_settled} pen=${rmd_milli(bt_pen)} iters=${bt_iters} frozen=${bt_frozen} ok=${ok_bt}\n")?
+
     // 5. Double-run identity over the whole battery (element-wise, per world).
     //    Each twin follows the IDENTICAL schedule: bounce/collision/conservation
     //    twins run the same runners (same break/stop points by determinism);
@@ -399,6 +503,13 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
         niubee.runtime.rigid_step(mut bsx2, dt, g_down)
         bsi = bsi + 1u64
     }
+    let btw2 = rmd_box_tower_warm_world()
+    let (_btw2s, _btw2i) = rmd_run_box_tower_warm(mut btw2, dt, g_down)
+    let bti2 = 0u64
+    while bti2 < 30u64 {
+        niubee.runtime.rigid_step(mut btw2, dt, g_down)
+        bti2 = bti2 + 1u64
+    }
     if !niubee.runtime.rigid_states_equal(bw, bw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw, cw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(sw, sw2) { dual = false }
@@ -406,6 +517,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(bxw, bxw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(bcx, bcx2) { dual = false }
     if !niubee.runtime.rigid_states_equal(bsx, bsx2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(btw, btw2) { dual = false }
     say("[rigid] dual=${dual}\n")?
 
     // 6. Snapshot round-trip: restore the tick-400 stack state into a fresh
@@ -421,7 +533,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

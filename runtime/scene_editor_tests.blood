@@ -1090,3 +1090,160 @@ test "scene-editor: nav opcodes parse and se_apply refuses them (app dispatches)
     assert se_apply(mut s, c4 ?? se_cmd_new()) == SE_REFUSED
     assert se_save_text(s) == before
 }
+
+// ------------------------------------------------- Stage: play mode ---
+
+test "scene-editor: play grammar parses, malformed forms fail closed, se_apply refuses (app dispatches)" {
+    let c1 = se_parse_command("play")
+    if c1 is .Some(v) { assert v.op == SE_OP_PLAY } else { assert false }
+    let c2 = se_parse_command("playstep 60")
+    if c2 is .Some(v) { assert v.op == SE_OP_PLAYSTEP && v.num == 60.0f32 } else { assert false }
+    let c3 = se_parse_command("stop")
+    if c3 is .Some(v) { assert v.op == SE_OP_STOP } else { assert false }
+    // Malformed arity/type fails closed (the numeric SANITY cap is app-side,
+    // like every other dispatch policy - the parser stays type-fail-closed).
+    if se_parse_command("play x").is_some() { assert false }
+    if se_parse_command("playstep").is_some() { assert false }
+    if se_parse_command("playstep x").is_some() { assert false }
+    if se_parse_command("playstep 1 2").is_some() { assert false }
+    if se_parse_command("stop extra").is_some() { assert false }
+    // App-dispatched ops (PLAY needs the mesh table + owns the instance):
+    // se_apply refuses all three through its catch-all, doc untouched.
+    let s = se_new()
+    assert se_add(mut s, "N".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    let before = se_save_text(s)
+    assert se_apply(mut s, c1 ?? se_cmd_new()) == SE_REFUSED
+    assert se_apply(mut s, c2 ?? se_cmd_new()) == SE_REFUSED
+    assert se_apply(mut s, c3 ?? se_cmd_new()) == SE_REFUSED
+    assert se_save_text(s) == before
+}
+
+test "scene-editor: play lifecycle - instantiate, deterministic fall; session byte-untouched" {
+    // A crate above the origin with a physics body: the established
+    // instantiation semantics (comp-smoke pattern) give a gravity-driven
+    // fall - the dynamic layer play mode exercises.
+    let s = se_new()
+    assert se_add(mut s, "Crate".clone(), "_".clone(), 0.0f32, 4.0f32, 0.0f32)
+    assert se_set_field(mut s, 0u64, "has_body".clone(), 1.0f32)
+    let meshes = Vec.new<Mesh>()
+    // Pre-play session state (the neutrality witness inputs).
+    let before = se_save_text(s)
+    let hist_before = s.hist.pos
+    let sel_before = s.selected
+    let dirty_before = s.dirty
+    // Begin: valid doc -> Some, one body, zero ticks.
+    let begun = se_play_begin(s.doc.clone(), meshes)
+    if begun is .None { assert false }
+    let p = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf = p
+    if begun is .Some(v) { pf = v }
+    assert se_play_bodies(pf) == 1u64
+    assert pf.ticks == 0u64
+    // 60 frames = one second at TICK_DT: the crate must have fallen.
+    let i = 0u64
+    while i < 60u64 {
+        let _r = se_play_tick(mut pf)
+        i = i + 1u64
+    }
+    assert pf.ticks == 60u64
+    let y0 = pf.eng.phy.bodies[0].pos.y
+    assert y0 < 4.0f32
+    assert y0 < 0.0f32
+    // Determinism: a second instance from the SAME doc lands bit-identically
+    // after the same tick count (element-wise exact float comparison).
+    let begun2 = se_play_begin(s.doc.clone(), meshes)
+    if begun2 is .None { assert false }
+    let p2 = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pf2 = p2
+    if begun2 is .Some(v) { pf2 = v }
+    let j = 0u64
+    while j < 60u64 {
+        let _r = se_play_tick(mut pf2)
+        j = j + 1u64
+    }
+    assert pf2.eng.phy.bodies[0].pos.x == pf.eng.phy.bodies[0].pos.x
+    assert pf2.eng.phy.bodies[0].pos.y == pf.eng.phy.bodies[0].pos.y
+    assert pf2.eng.phy.bodies[0].pos.z == pf.eng.phy.bodies[0].pos.z
+    // NEUTRALITY: the session's document, history position, selection and
+    // dirty flag are byte/state identical after the whole play cycle -
+    // play reads the cloned doc, never writes the session.
+    assert se_save_text(s) == before
+    assert s.hist.pos == hist_before
+    assert s.selected == sel_before
+    assert s.dirty == dirty_before
+    // Empty document is legal (Godot parity): runs with zero bodies.
+    let empty = se_new()
+    let be = se_play_begin(empty.doc.clone(), meshes)
+    if be is .None { assert false }
+    let pe = SePlay { eng: me_new(TICK_DT), ticks: 0u64 }
+    let pef = pe
+    if be is .Some(v) { pef = v }
+    assert se_play_bodies(pef) == 0u64
+    let _re = se_play_tick(mut pef)
+    assert pef.ticks == 1u64
+}
+
+test "scene-editor: play begin fails closed on invalid docs and bad mesh tables" {
+    let meshes = Vec.new<Mesh>()
+    // Dangling parent: se_valid refuses -> play never half-starts.
+    let d1 = si_doc_new()
+    d1.nodes.push(se_t_node("Kid".clone(), "Ghost".clone(), 0.0f32, 0.0f32, 0.0f32))
+    assert !se_valid(d1)
+    if se_play_begin(d1, meshes.clone()).is_some() { assert false }
+    // Duplicate name: same gate.
+    let d2 = si_doc_new()
+    d2.nodes.push(se_t_node("Dup".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    d2.nodes.push(se_t_node("Dup".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32))
+    assert !se_valid(d2)
+    if se_play_begin(d2, meshes.clone()).is_some() { assert false }
+    // Mesh index BEYOND the caller's table: se_valid passes it (it only flags
+    // mesh < -1 - the table is the caller's), but si_instantiate refuses ->
+    // the second gate fires. This pins the two-layer refusal.
+    let s = se_new()
+    assert se_add(mut s, "M".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_set_field(mut s, 0u64, "mesh".clone(), 5.0f32)
+    assert se_valid(s.doc)
+    if se_play_begin(s.doc.clone(), meshes.clone()).is_some() { assert false }
+    // Mesh below -1: the validity gate catches it (si_instantiate alone would
+    // NOT refuse it - layering documented here).
+    let dn = se_t_node("N".clone(), "".clone(), 0.0f32, 0.0f32, 0.0f32)
+    dn.mesh = -5i64
+    let d3 = si_doc_new()
+    d3.nodes.push(dn)
+    assert !se_valid(d3)
+    if se_play_begin(d3, meshes.clone()).is_some() { assert false }
+}
+
+test "scene-editor: play lock predicate pins the locked / view-only split" {
+    // Locked during play: document/history mutators, session-replacing I/O,
+    // the inline-edit family (commits mutate the document).
+    assert se_op_play_locked(SE_OP_NEW)
+    assert se_op_play_locked(SE_OP_OPEN)
+    assert se_op_play_locked(SE_OP_SAVE)
+    assert se_op_play_locked(SE_OP_ADD)
+    assert se_op_play_locked(SE_OP_REMOVE)
+    assert se_op_play_locked(SE_OP_RENAME)
+    assert se_op_play_locked(SE_OP_REPARENT)
+    assert se_op_play_locked(SE_OP_SETPROP)
+    assert se_op_play_locked(SE_OP_SETFIELD)
+    assert se_op_play_locked(SE_OP_UNDO)
+    assert se_op_play_locked(SE_OP_REDO)
+    assert se_op_play_locked(SE_OP_IMPORT_GLB)
+    assert se_op_play_locked(SE_OP_REMOVE_SUBTREE)
+    assert se_op_play_locked(SE_OP_EDIT_OPEN)
+    assert se_op_play_locked(SE_OP_EDIT_TYPE)
+    assert se_op_play_locked(SE_OP_EDIT_CLEAR)
+    assert se_op_play_locked(SE_OP_EDIT_COMMIT)
+    assert se_op_play_locked(SE_OP_EDIT_CANCEL)
+    // NOT locked: view-only selection/navigation/status/quit + play control.
+    assert !se_op_play_locked(SE_OP_SELECT)
+    assert !se_op_play_locked(SE_OP_NAV_UP)
+    assert !se_op_play_locked(SE_OP_NAV_DOWN)
+    assert !se_op_play_locked(SE_OP_NAV_LEFT)
+    assert !se_op_play_locked(SE_OP_NAV_RIGHT)
+    assert !se_op_play_locked(SE_OP_STATUS)
+    assert !se_op_play_locked(SE_OP_QUIT)
+    assert !se_op_play_locked(SE_OP_PLAY)
+    assert !se_op_play_locked(SE_OP_PLAYSTEP)
+    assert !se_op_play_locked(SE_OP_STOP)
+}

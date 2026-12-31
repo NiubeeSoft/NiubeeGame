@@ -86,6 +86,20 @@ pub const SE_OP_NAV_UP: u64 = 16u64
 pub const SE_OP_NAV_DOWN: u64 = 17u64
 pub const SE_OP_NAV_LEFT: u64 = 18u64
 pub const SE_OP_NAV_RIGHT: u64 = 19u64
+// Play-mode opcodes (Arc D deepening part 2, play-in-editor). App-dispatched
+// like the I/O and UI families above: PLAY instantiates the session document
+// into a live MiniEngine (si_instantiate), PLAYSTEP advances that instance N
+// simulation frames, STOP tears the instance down and returns to editing.
+// se_apply refuses all three through its catch-all refusal (oracle-pinned),
+// so a pure caller can never half-run a simulation; the PURE lifecycle
+// helpers (se_play_begin / se_play_tick / se_play_bodies) live at the bottom
+// of this file and are oracle-tested directly.
+pub const SE_OP_PLAY: u64 = 25u64
+pub const SE_OP_PLAYSTEP: u64 = 26u64
+pub const SE_OP_STOP: u64 = 27u64
+/// Sanity cap on one playstep command (script-typo guard; scenarios step tens
+/// of frames, the windowed loop steps one frame per editor frame).
+pub const SE_PLAYSTEP_MAX: u64 = 100000u64
 
 // se_apply result codes.
 pub const SE_OK: u64 = 0u64
@@ -198,6 +212,22 @@ pub fn se_parse_command(line: str) -> Option<SeCommand> {
     if op == "navup" || op == "navdown" || op == "navleft" || op == "navright" {
         if toks.len() != 1u64 { return .None }
         c.op = if op == "navup" { SE_OP_NAV_UP } else { if op == "navdown" { SE_OP_NAV_DOWN } else { if op == "navleft" { SE_OP_NAV_LEFT } else { SE_OP_NAV_RIGHT } } }
+        return .Some(c)
+    }
+    // Play-mode grammar (Arc D play-in-editor): play/stop take no args;
+    // playstep takes one frame count. The numeric SANITY cap is enforced
+    // app-side at dispatch (refusal form reason=toomany), not here - the
+    // parser stays arity/type-fail-closed only, like every other opcode.
+    if op == "play" || op == "stop" {
+        if toks.len() != 1u64 { return .None }
+        c.op = if op == "play" { SE_OP_PLAY } else { SE_OP_STOP }
+        return .Some(c)
+    }
+    if op == "playstep" {
+        if toks.len() != 2u64 { return .None }
+        let n = try { std.num.parse_u64(toks[1])? } catch { _ => return .None }
+        c.op = SE_OP_PLAYSTEP
+        c.num = n.to_f32()
         return .Some(c)
     }
     if op == "rename" {
@@ -1157,4 +1187,96 @@ pub fn se_apply(mut s: EditorSession, cmd: SeCommand) -> u64 {
         return if se_redo(mut s) { SE_OK } else { SE_REFUSED }
     }
     return SE_REFUSED
+}
+
+// ------------------------------------------------- Play mode ---
+
+// Play-in-editor (Arc D deepening part 2): the scene editor's F5 moment.
+// The play lifecycle is PURE over data and lives here (not in the app), so
+// the oracle suite can pin it without a window. It composes the existing
+// public layers exactly as the established consumers do (comp-smoke /
+// m2-window pattern):
+//   se_play_begin  = se_valid gate + si_instantiate(doc, meshes, TICK_DT)
+//   se_play_tick   = me_frame(engine, TICK_DT)
+//
+// What an instantiated SceneDoc DOES at runtime (investigated before wiring):
+// si_instantiate produces a full MiniEngine - physics bodies spawned at each
+// has_body node's WORLD transform (gravity-integrated, sleep-capable),
+// statics/boxes into the collision world, lifecycle nodes, and mesh bindings
+// compiled by me_frame into a draw plan from the NODE-TREE transforms. The
+// established semantics therefore give play mode a DYNAMIC physics layer and
+// a render-static mesh layer (bodies are not synced back into node-tree
+// transforms by any existing consumer); the editor app renders the compiled
+// plan plus one marker per body at its CURRENT simulated position, and
+// documents body-to-node transform sync as a future wiring.
+//
+// NEUTRALITY IS STRUCTURAL: se_play_begin takes the document BY VALUE (the
+// app passes sess.doc.clone()), so the session's own document, history,
+// selection and dirty flag cannot be touched by play - the byte-identical
+// post-play save is witnessed by scripts/scene-editor-check.sh scenario J.
+
+/// A live play run: the instantiated engine plus its tick counter. STOP does
+/// not reset the counter (the app discards the whole SePlay on stop); it
+/// witnesses the run length in the dispatch markers.
+pub struct SePlay {
+    pub eng: MiniEngine
+    pub ticks: u64
+}
+
+/// Begin a play run: validate the document, then instantiate it into a
+/// running MiniEngine. None (fail-closed) when the document carries ANY
+/// diagnostic OR instantiation itself fails (mesh index beyond the caller's
+/// table, capacity overflow) - play never half-starts. The document is
+/// borrowed, never mutated. An EMPTY document is legal (Godot parity: an
+/// empty scene runs).
+pub fn se_play_begin(d: SceneDoc, meshes: Vec<Mesh>) -> Option<SePlay> {
+    if !se_valid(d) { return .None }
+    let e_opt = si_instantiate(d, meshes, TICK_DT)
+    if e_opt is .None { return .None }
+    let eng = me_new(TICK_DT)
+    if e_opt is .Some(v) { eng = v }
+    return .Some(SePlay { eng: eng, ticks: 0u64 })
+}
+
+/// Step the live instance one simulation frame: the fixed-step accumulator,
+/// lifecycle FIXED calls, physics integration and trigger hits inside
+/// me_frame, plus the compiled draw plan returned for the renderer.
+pub fn se_play_tick(mut p: SePlay) -> MeReport {
+    p.ticks = p.ticks + 1u64
+    return me_frame(mut p.eng, TICK_DT)
+}
+
+/// Physics-body count of the live instance (witnesses the has_body wiring
+/// in the play markers).
+pub fn se_play_bodies(p: SePlay) -> u64 {
+    return p.eng.phy.bodies.len()
+}
+
+/// True when `op` MUST be refused while a play instance is running (the
+/// play-mode edit lock). Locked: every document/history-mutating op, the
+/// session-replacing I/O ops (OPEN/SAVE/IMPORT_GLB), and the inline-edit
+/// family (whose commits mutate the document). NOT locked (view-only or
+/// play control): SELECT, the NAV family, STATUS, QUIT, PLAY/PLAYSTEP/STOP.
+/// The app adds its own pseudo-op range (nudges + interactive edit twins,
+/// all edit-family) on top of this core predicate. Oracle-pinned directly;
+/// the witnessed refusal FORMS live in the app dispatch (reason=playing).
+pub fn se_op_play_locked(op: u64) -> bool {
+    return op == SE_OP_NEW
+        || op == SE_OP_OPEN
+        || op == SE_OP_SAVE
+        || op == SE_OP_ADD
+        || op == SE_OP_REMOVE
+        || op == SE_OP_RENAME
+        || op == SE_OP_REPARENT
+        || op == SE_OP_SETPROP
+        || op == SE_OP_UNDO
+        || op == SE_OP_REDO
+        || op == SE_OP_IMPORT_GLB
+        || op == SE_OP_SETFIELD
+        || op == SE_OP_REMOVE_SUBTREE
+        || op == SE_OP_EDIT_OPEN
+        || op == SE_OP_EDIT_TYPE
+        || op == SE_OP_EDIT_CLEAR
+        || op == SE_OP_EDIT_COMMIT
+        || op == SE_OP_EDIT_CANCEL
 }

@@ -1010,3 +1010,148 @@ test "rigid prop: box settling scenarios engage sleep, freeze, and wake on impul
         seeds = seeds + 1u64
     }
 }
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B5 PROPERTY SUITE: WARM STARTING / CONTACT CACHE.
+//
+// The cache is observable state, so the property lane pins its STRUCTURAL
+// invariants over seeded scenario space (uniqueness of the matching key, box-
+// only scope, non-negative normal accumulators, the sleeper-drop rule decoded
+// from fids, record-count bounds) alongside double-run determinism - the
+// cache evolves from identical states identically, element-wise every step.
+// The settling lane re-proves containment + quiescence for SEEDED towers
+// (offsets induce manifold churn mid-settle - exactly the regime where a
+// stale carry would misbehave). Seeds are run-unique per campaign convention.
+// ============================================================================
+
+/// True when every cache record satisfies the structural invariants: unique
+/// (fid, kind) keys, box kinds only, non-negative normal accumulators, and no
+/// record involving a sleeping body (the sleeper-drop rule, decoded test-side:
+/// dynamic partner codes < 64 are body indices; 128+s statics and the 254
+/// ground never sleep).
+fn rpt_cache_invariants(w: RigidWorld) -> bool {
+    let i = 0u64
+    while i < w.cache.len() {
+        let rec = w.cache[i]
+        // Box kinds only (sphere kinds stay cold behind the frozen path).
+        if (rec.kind < 3u64) || (rec.kind > 6u64) { return false }
+        // Non-negative normal accumulators (the accumulated clamp's contract).
+        let pi = 0u64
+        while pi < 4u64 {
+            if rec.pn[pi] < 0.0f32 { return false }
+            pi = pi + 1u64
+        }
+        // Sleeper drop: neither the record's body-a nor (dynamic kinds) its
+        // partner may be asleep.
+        let ai = rec.fid / 1024u64
+        if ai < w.bodies.len() && w.bodies[ai].sleeping { return false }
+        if (rec.kind == 3u64) || (rec.kind == 6u64) {
+            let pc = rec.fid % 1024u64
+            if pc < 64u64 && pc < w.bodies.len() && w.bodies[pc].sleeping { return false }
+        }
+        // Key uniqueness: no earlier record shares (fid, kind).
+        let j = 0u64
+        while j < i {
+            if (w.cache[j].fid == rec.fid) && (w.cache[j].kind == rec.kind) { return false }
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
+fn rpt_warm_cache_run(seed: u64) -> bool {
+    // Mixed-shape seeded world (ground + static + 2 boxes + 1 sphere): every
+    // contact kind family appears, sleepers appear and disappear.
+    let wa = rpt_box_det_world(seed)
+    let wb = rpt_box_det_world(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -9.8f32, 0.0f32)
+    let saw_contact = false
+    let t = 0u64
+    while t < 150u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise full-state equality EVERY step
+        // (rigid_states_equal now covers the cache lanes + cache_dt +
+        // last_vel_iters - the cache evolves identically or this fires).
+        assert rigid_states_equal(wa, wb)
+        // Structural cache invariants.
+        assert rpt_cache_invariants(wa)
+        assert wa.cache.len() <= wa.last_contacts
+        if wa.last_contacts > 0u64 { saw_contact = true }
+        t = t + 1u64
+    }
+    // Non-vacuity: contacts actually happened in this scenario.
+    assert saw_contact
+    return true
+}
+
+test "rigid prop: warm-start cache structural invariants and determinism hold over seeded scenarios" {
+    assert rpt_warm_cache_run(71001u64)
+    assert rpt_warm_cache_run(72002u64)
+    assert rpt_warm_cache_run(73003u64)
+}
+
+/// Seeded box tower BUILDER: n boxes (3-5) in a column with small seeded
+/// x/z offsets (manifold churn mid-settle - the stale-carry danger regime)
+/// and a tiny seeded yaw. Called once per twin (independent constructions).
+fn rpt_warm_tower_build(seed: u64) -> RigidWorld {
+    let r = rng_new(seed)
+    let n = 3u64 + rng_below(r, 3u64).0
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    let i = 0u64
+    while i < n {
+        let (ox, r2) = rpt_range(r, -0.04f32, 0.04f32)
+        let (oz, r3) = rpt_range(r2, -0.04f32, 0.04f32)
+        let (yaw, r4) = rpt_range(r3, -0.02f32, 0.02f32)
+        assert rigid_add_box(mut w, i, v3(ox, 0.5f32 + i.to_f32(), oz), v3(0.5f32, 0.5f32, 0.5f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        w.bodies[i].orient = quat_from_axis_angle(v3(0.0f32, 1.0f32, 0.0f32), yaw)
+        r = r4
+        i = i + 1u64
+    }
+    return w
+}
+
+fn rpt_warm_tower_run(seed: u64) -> bool {
+    let wa = rpt_warm_tower_build(seed)
+    let wb = rpt_warm_tower_build(seed)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let settled = 0u64
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        assert rpt_cache_invariants(wa)
+        let pen = rpt_box_max_penetration(wa)
+        if t < 120u64 {
+            assert pen <= RPT_PEN_TRANSIENT
+        } else {
+            assert pen <= RIGID_SLOP + RPT_PEN_RESERVE
+        }
+        if settled == 0u64 {
+            let all_s = true
+            let j = 0u64
+            while j < wa.bodies.len() {
+                if !wa.bodies[j].sleeping { all_s = false }
+                j = j + 1u64
+            }
+            if all_s { settled = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // Settling criterion: the seeded tower reaches full sleep within budget.
+    assert settled > 0u64
+    return true
+}
+
+test "rigid prop: warm-started seeded box towers settle contained and deterministically" {
+    assert rpt_warm_tower_run(74004u64)
+    assert rpt_warm_tower_run(75005u64)
+    assert rpt_warm_tower_run(76006u64)
+}

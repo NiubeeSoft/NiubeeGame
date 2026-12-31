@@ -15,6 +15,18 @@
 #      plain RENAME/ADD commands), hierarchy-aware navigation (pre-order
 #      vertical walking + collapse/expand with marker-level selection
 #      assertions), and subtree removal.
+#   4. scenario J: play-in-editor - the F5 moment headlessly: PLAY captures
+#      the doc by clone into a live MiniEngine (si_instantiate), the instance
+#      steps under gravity (element-wise milli-unit fall witness), STOP
+#      returns to editing; the EDIT LOCK refuses mutating ops mid-play
+#      (reason=playing) and the wrong-way play control refuses fail-closed;
+#      the LOAD-BEARING neutrality witness cmps the post-play saved document
+#      against the pre-play save AND a separate control run that never plays
+#      (byte-exact); a second STOP-edit-PLAY cycle witnesses the hot-swap
+#      shape; determinism reruns pin JSON + BMP byte identity; the play pane
+#      gets a direct pixel probe of the headless BMP witness (orange body
+#      markers inside the preview pane - present mid-play, absent in the
+#      no-play control, MOVING between tick counts: the instance is alive).
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -367,4 +379,170 @@ grep -q "^\[se\] frames=.* sel=0" "$WORK/i.out" || { echo "FAIL: scenario I fina
 grep -q "^\[se\] checks green" "$WORK/i.out" || { echo "FAIL: scenario I not green"; tail -5 "$WORK/i.out"; exit 1; }
 echo "scenario I green (pre-order nav + collapse/expand + no-selection entry, markers pinned)"
 
-echo "scene-editor check: all stages green (core oracles + 8 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario J: play-in-editor (Arc D deepening part 2) - the F5
+# moment, headlessly. J1 drives the FULL cycle through the same
+# se_run_cmd dispatch the keyboard uses: setup a physics crate,
+# save the PRE-play control, PLAY (instantiates via si_instantiate
+# and steps frame 0), refuse mutating ops mid-play (the edit lock),
+# refuse already-playing / toomany, step 60 frames (element-wise
+# milli-unit fall witness - the crate falls under gravity), STOP,
+# refuse notplaying forms, save POST-play, then a SECOND
+# STOP-edit-PLAY cycle (the hot-swap shape: edit between cycles,
+# re-instantiate fresh). Neutrality: PRE == POST byte-exact AND
+# POST == a control run that never plays. Determinism: full rerun,
+# JSON + BMP byte-identical.
+# ---------------------------------------------------------------
+cat > "$WORK/j.script" <<EOF
+new
+add Crate _ 0 4 0
+select 0
+setfield 0 has_body 1
+save $WORK/j_pre.json
+play
+add X _ 0 0 0
+undo
+play
+playstep 999999
+playstep 60
+stop
+stop
+playstep 5
+save $WORK/j_post.json
+add Floor _ 0 -5 0
+play
+playstep 30
+stop
+save $WORK/j_swap.json
+EOF
+# Control run: the SAME setup, no play commands at all - the neutrality
+# comparison target the task requires (post-play doc vs pre-play control).
+cat > "$WORK/jctrl.script" <<EOF
+new
+add Crate _ 0 4 0
+select 0
+setfield 0 has_body 1
+save $WORK/j_ctrl.json
+EOF
+mkdir -p "$WORK/runJ" "$WORK/runJctrl"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/j.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runJ" "$APP" > "$WORK/j.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/jctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runJctrl" "$APP" > "$WORK/jctrl.out" 2>&1
+# Play lifecycle markers.
+grep -q "^\[se\] play started nodes=1 bodies=1" "$WORK/j.out" || { echo "FAIL: scenario J play-start marker missing"; exit 1; }
+grep -q "^\[se\] playstep n=60 ticks=61 bodies=1  y0=-6505" "$WORK/j.out" || { echo "FAIL: scenario J fall witness missing (ticks=61: frame 0 at play + 60 steps)"; grep "playstep" "$WORK/j.out"; exit 1; }
+grep -q "^\[se\] stopped ticks=61" "$WORK/j.out" || { echo "FAIL: scenario J stop marker missing"; exit 1; }
+# Edit-lock refusals mid-play (fail-closed, reason=playing).
+grep -q "^\[se\] refused op=add reason=playing" "$WORK/j.out" || { echo "FAIL: scenario J edit-lock add refusal missing"; exit 1; }
+grep -q "^\[se\] refused op=undo reason=playing" "$WORK/j.out" || { echo "FAIL: scenario J edit-lock undo refusal missing"; exit 1; }
+# Wrong-way play control refusals.
+grep -q "^\[se\] refused op=play reason=already-playing" "$WORK/j.out" || { echo "FAIL: scenario J already-playing refusal missing"; exit 1; }
+grep -q "^\[se\] refused op=playstep reason=toomany" "$WORK/j.out" || { echo "FAIL: scenario J playstep cap refusal missing"; exit 1; }
+grep -q "^\[se\] refused op=stop reason=notplaying" "$WORK/j.out" || { echo "FAIL: scenario J stop-when-stopped refusal missing"; exit 1; }
+grep -q "^\[se\] refused op=playstep reason=notplaying" "$WORK/j.out" || { echo "FAIL: scenario J playstep-when-stopped refusal missing"; exit 1; }
+# Second cycle (hot-swap shape): fresh instance over the edited doc.
+grep -q "^\[se\] play started nodes=2 bodies=1" "$WORK/j.out" || { echo "FAIL: scenario J second-cycle play marker missing"; exit 1; }
+grep -q "^\[se\] playstep n=30 ticks=31 bodies=1" "$WORK/j.out" || { echo "FAIL: scenario J second-cycle playstep marker missing"; exit 1; }
+grep -q "^\[se\] stopped ticks=31" "$WORK/j.out" || { echo "FAIL: scenario J second-cycle stop marker missing"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/j.out" || { echo "FAIL: scenario J not green"; tail -5 "$WORK/j.out"; exit 1; }
+# NEUTRALITY (load-bearing): post-play doc == pre-play save, byte-exact;
+# and == the control run that never played. The refused mid-play add and
+# the refused undo left NO trace (they would have changed the doc).
+cmp "$WORK/j_pre.json" "$WORK/j_post.json" || { echo "FAIL: play mutated the session document (PRE != POST)"; exit 1; }
+cmp "$WORK/j_post.json" "$WORK/j_ctrl.json" || { echo "FAIL: post-play doc != never-played control run"; exit 1; }
+# The second cycle DID edit (Floor added) - proving the lock released at STOP.
+grep -q '"name":"Floor"' "$WORK/j_swap.json" || { echo "FAIL: post-stop edit did not persist (lock stuck?)"; exit 1; }
+# Determinism: full rerun; saved JSON + BMP byte-identical.
+cp "$WORK/j_post.json" "$WORK/j_post_run1.json"
+mkdir -p "$WORK/runJ2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/j.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runJ2" "$APP" > "$WORK/j2.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/j2.out" || { echo "FAIL: scenario J determinism rerun not green"; exit 1; }
+cmp "$WORK/j_post_run1.json" "$WORK/j_post.json" || { echo "FAIL: scenario J saved JSON not deterministic across runs"; exit 1; }
+cmp "$WORK/runJ/scene_editor.bmp" "$WORK/runJ2/scene_editor.bmp" || { echo "FAIL: scenario J BMP not deterministic across runs"; exit 1; }
+echo "scenario J green (play cycle, edit lock, neutrality cmp x2, hot-swap cycle, determinism)"
+
+# ---------------------------------------------------------------
+# Scenario J-pixels: the play pane's direct pixel probe (the honest
+# visual-gap substitute - cua cannot screenshot the live window here,
+# so the probe reads the headless BMP witness, the SAME framebuffer
+# the window uploads). J2a/J2b run the SAME falling-crate scene to
+# different tick counts and end MID-PLAY (final BMP shows the play
+# pane): orange body markers (WARN 220,120,60 -> BGR 60,120,220 in
+# the 24-bit BMP) must appear inside the preview pane region, the two
+# tick counts must differ (the marker MOVED - the instance is alive),
+# the no-play control must show ZERO marker pixels, and a J2a rerun
+# must be byte-identical (determinism).
+# ---------------------------------------------------------------
+cat > "$WORK/j2a.script" <<EOF
+new
+add Crate _ 0 4 0
+select 0
+setfield 0 has_body 1
+play
+playstep 20
+EOF
+cat > "$WORK/j2b.script" <<EOF
+new
+add Crate _ 0 4 0
+select 0
+setfield 0 has_body 1
+play
+playstep 40
+EOF
+cat > "$WORK/j2c.script" <<EOF
+new
+add Crate _ 0 4 0
+select 0
+setfield 0 has_body 1
+EOF
+mkdir -p "$WORK/runJ2a" "$WORK/runJ2b" "$WORK/runJ2c"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/j2a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runJ2a" "$APP" > "$WORK/j2a.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/j2b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runJ2b" "$APP" > "$WORK/j2b.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/j2c.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runJ2c" "$APP" > "$WORK/j2c.out" 2>&1
+grep -q "^\[se\] checks green" "$WORK/j2a.out" || { echo "FAIL: scenario J-pixels J2a not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/j2b.out" || { echo "FAIL: scenario J-pixels J2b not green"; exit 1; }
+grep -q "^\[se\] checks green" "$WORK/j2c.out" || { echo "FAIL: scenario J-pixels J2c not green"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e
+# abort (the scenario-D capture pattern).
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def count_orange(path):
+    """Count WARN-color pixels (BGR 60,120,220 = RGB 220,120,60) inside the
+    preview pane region (framebuffer coords x 644..951, y 28..315) of a
+    24-bit bottom-up BGR BMP with 4-byte row padding."""
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    n = 0
+    for y in range(28, 316):
+        base = off + (h - 1 - y) * row
+        for x in range(644, 952):
+            i = base + x * 3
+            if data[i] == 60 and data[i + 1] == 120 and data[i + 2] == 220:
+                n += 1
+    return n
+a = count_orange(work + "/runJ2a/scene_editor.bmp")
+b = count_orange(work + "/runJ2b/scene_editor.bmp")
+c = count_orange(work + "/runJ2c/scene_editor.bmp")
+print("marker pixels: tick20=%d tick40=%d noplay=%d" % (a, b, c))
+assert a >= 16, "tick-20 play pane shows no body marker (>=16 px expected for one 4x4 marker)"
+assert b >= 16, "tick-40 play pane shows no body marker"
+assert c == 0, "no-play control shows marker pixels (pane leaked?)"
+PYEOF
+PROBE_RC=$?
+set -e
+[ "$PROBE_RC" = "0" ] || { echo "FAIL: scenario J-pixels marker probe"; exit 1; }
+if cmp -s "$WORK/runJ2a/scene_editor.bmp" "$WORK/runJ2b/scene_editor.bmp"; then
+    echo "FAIL: tick-20 and tick-40 play panes identical (body marker inert? simulation not stepping?)"
+    exit 1
+fi
+# Determinism: J2a rerun byte-identical.
+mkdir -p "$WORK/runJ2a2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/j2a.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runJ2a2" "$APP" > "$WORK/j2a2.out" 2>&1
+cmp "$WORK/runJ2a/scene_editor.bmp" "$WORK/runJ2a2/scene_editor.bmp" || { echo "FAIL: scenario J-pixels BMP not deterministic across runs"; exit 1; }
+echo "scenario J-pixels green (markers present mid-play, absent in control, moving across ticks, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 10 headless scenarios)"

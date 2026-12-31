@@ -83,16 +83,27 @@ namespace niubee.runtime
 //   B4 stacking + sleeping integration for boxes        - LANDED (wake-pass
 //      extension + settling witnesses; the sleeper-leak fix lives in
 //      rb_solve_box_contact's doc)
+//   B5 warm starting / contact cache (box kinds)         - LANDED (this arc:
+//      fid-matched accumulator seeding, dt scaling, bounded increment store,
+//      sleeper-invariant drop; MEASURED tighter settled penetration + shifted
+//      transients, NOT the early-exit iteration removal - the Box2D upfront-
+//      application variant was built, measured, and rejected on four tower
+//      witnesses; see the B5 block's falsification record)
 //   Stretch (capsules/CCD/removal): DEFERRED - see the campaign gap list and
 //   the final report's re-ranking rationale.
 //
 // KNOWN V1 LIMITATIONS (follow-up candidates, documented not hidden):
 //   - No capsules, convex hulls, joints, kinematic bodies.
 //   - No continuous collision detection: fast thin obstacles can tunnel.
-//   - No cross-step warm starting / contact cache: contact feature ids ARE
-//     persisted per point (RbContact.fid + slot) so a future warm-start arc
-//     can match them, but this arc relies on the iteration ceiling + early
-//     exit instead; deep chains pay the full RIGID_VEL_ITERS to settle.
+//   - Warm starting covers BOX kinds only (B5) and is accumulator-seeding,
+//     not Box2D upfront-application: sphere kinds 0/1/2 stay cold behind the
+//     frozen-path byte-identity mandate (deep SPHERE chains still pay the
+//     iteration ceiling - measured: sph5 settles at tick 18 with >= 30
+//     iterations, never at 8-16), and even for boxes the iteration-count
+//     dependence is NOT removed (the injection variant that would remove it
+//     tips/pumps/buzzes on rebuilt feature-unattached manifolds - the B5
+//     block records all four rejected variants). True removal needs persistent
+//     feature-attached manifolds or a block solver first (re-ranked follow-up).
 //   - Sleep wake propagation is contact-local (no island solver): a struck
 //     stack wakes gradually, one real-motion hop per step.
 //   - No body/static REMOVAL API yet (contacts rebuild every step, so removal
@@ -196,11 +207,27 @@ pub struct RigidWorld {
     /// Contacts detected during the previous step (non-vacuity witness:
     /// a collision suite asserts this goes positive somewhere).
     pub last_contacts: u64
+    /// Warm-start cache: per-contact impulse records persisted from the
+    /// PREVIOUS step (the B5 arc; see the stage block below). Box kinds
+    /// only - sphere kinds 0/1/2 never enter the cache, so sphere-only
+    /// worlds keep this empty and route through the frozen path untouched.
+    pub cache: Vec<RbCacheRec>
+    /// The dt the cache was written with. Carried impulses scale by
+    /// cache_dt/dt at seed time (impulse = force*dt; exact 1.0 for fixed-dt
+    /// callers, physically correct across a dt change). 0 until the first
+    /// step writes the cache.
+    pub cache_dt: f32
+    /// Velocity-iteration passes the LAST step ran (observability lane:
+    /// the early-exit contract made iteration count the stiffness lever,
+    /// and warm starting is measured against it). Derived state like
+    /// last_contacts - compared in snapshots/equality, deliberately NOT in
+    /// rigid_state_vec (its layout is pinned by the fixed suite).
+    pub last_vel_iters: u64
 }
 
 /// Fresh empty rigid world (no ground, no statics, no bodies).
 pub fn rigid_world_new() -> RigidWorld {
-    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64 }
+    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64 }
 }
 
 /// Quaternion conjugate (inverse for unit quaternions): rotates world vectors
@@ -395,6 +422,13 @@ pub fn rigid_step(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     let contacts = Vec.new<RbContact>()
     rb_build_contacts(mut w, mut contacts)
     w.last_contacts = contacts.len()
+    // Warm-start seeding (B5): matched prior-step contacts seed this step's
+    // accumulators BEFORE the solve (box kinds only; sphere kinds 0/1/2 stay
+    // cold - the frozen path is untouched). Seeding injects NO velocity - it
+    // sets accumulation start points and friction-cone floors only - so its
+    // position relative to the wake pass is immaterial; it sits here for
+    // readability (build -> seed -> wake -> solve).
+    rb_warm_seed(w, dt, mut contacts)
     // Wake-on-contact BEFORE the solve: a woken body takes part in this
     // step's impulses (stage 3). Validity gates live in rb_wake_pass.
     rb_wake_pass(mut w, contacts, gravity, dt, awake_mask)
@@ -403,7 +437,9 @@ pub fn rigid_step(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     // impulse at all means every contact is satisfied/separating, so further
     // passes cannot change anything (same state -> same exit, bit-identical).
     let it = 0u64
+    let vel_iters = 0u64
     while it < RIGID_VEL_ITERS {
+        vel_iters = vel_iters + 1u64
         let applied = false
         let ci = 0u64
         while ci < contacts.len() {
@@ -420,6 +456,7 @@ pub fn rigid_step(mut w: RigidWorld, dt: f32, gravity: Vec3) {
         if !applied { it = RIGID_VEL_ITERS }
         it = it + 1u64
     }
+    w.last_vel_iters = vel_iters
     // Slop-based position projection (recomputes live geometry each pass).
     let pi = 0u64
     while pi < RIGID_POS_ITERS {
@@ -436,6 +473,10 @@ pub fn rigid_step(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     }
     // Sleep bookkeeping (stage 3): quiet contacted bodies fall asleep.
     rb_sleep_bookkeeping(mut w)
+    // Warm-start cache store (B5): persist this step's SOLVED impulses for
+    // the next step (increment semantics + sleeper drop: records for contacts
+    // with a sleeping body are dropped here - see the B5 block).
+    rb_cache_store(mut w, contacts, dt)
 }
 
 /// Apply a linear impulse (kg*m/s): delta_v = J * inv_mass. Wakes the body
@@ -502,6 +543,17 @@ pub fn rigid_snapshot(w: RigidWorld) -> RigidWorld {
     o.static_friction = w.static_friction
     o.tick = w.tick
     o.last_contacts = w.last_contacts
+    // B5 lanes: the warm-start cache is simulation state (a restored world
+    // must continue with the SAME carried impulses or replay would diverge
+    // from the source run), so it copies element-wise like every other lane.
+    o.cache = Vec.new<RbCacheRec>()
+    let ci = 0u64
+    while ci < w.cache.len() {
+        o.cache.push(w.cache[ci])
+        ci = ci + 1u64
+    }
+    o.cache_dt = w.cache_dt
+    o.last_vel_iters = w.last_vel_iters
     return o
 }
 
@@ -527,6 +579,14 @@ pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
     w.static_friction = snap.static_friction
     w.tick = snap.tick
     w.last_contacts = snap.last_contacts
+    w.cache = Vec.new<RbCacheRec>()
+    let ci = 0u64
+    while ci < snap.cache.len() {
+        w.cache.push(snap.cache[ci])
+        ci = ci + 1u64
+    }
+    w.cache_dt = snap.cache_dt
+    w.last_vel_iters = snap.last_vel_iters
 }
 
 /// Element-wise full-state equality (EVERY lane: per-body pos/orient/vels/
@@ -538,12 +598,15 @@ pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
 pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
     if a.tick != b.tick { return false }
     if a.last_contacts != b.last_contacts { return false }
+    if a.cache_dt != b.cache_dt { return false }
+    if a.last_vel_iters != b.last_vel_iters { return false }
     if a.has_ground != b.has_ground { return false }
     if a.ground_y != b.ground_y { return false }
     if a.static_restitution != b.static_restitution { return false }
     if a.static_friction != b.static_friction { return false }
     if a.bodies.len() != b.bodies.len() { return false }
     if a.statics.len() != b.statics.len() { return false }
+    if a.cache.len() != b.cache.len() { return false }
     let i = 0u64
     while i < a.bodies.len() {
         let ba = a.bodies[i]
@@ -570,6 +633,20 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
         if sa.one_way != sb.one_way || sa.layer != sb.layer || sa.mask != sb.mask { return false }
         s = s + 1u64
     }
+    let ci = 0u64
+    while ci < a.cache.len() {
+        let ra = a.cache[ci]
+        let rb = b.cache[ci]
+        if ra.fid != rb.fid || ra.kind != rb.kind { return false }
+        let pi = 0u64
+        while pi < 4u64 {
+            if ra.pn[pi] != rb.pn[pi] { return false }
+            if ra.pt1[pi] != rb.pt1[pi] { return false }
+            if ra.pt2[pi] != rb.pt2[pi] { return false }
+            pi = pi + 1u64
+        }
+        ci = ci + 1u64
+    }
     return true
 }
 // ============================================================================
@@ -583,7 +660,8 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
 // arc - documented as the top follow-up candidate.
 //
 // SOLVER (pinned parameters, sequential Gauss-Seidel over a freshly built
-// contact list each step - no cross-step warm starting in v1, documented):
+// contact list each step; box kinds warm-start their accumulators from the
+// B5 cache, sphere kinds stay cold):
 //   Normal impulse  : jn = -(1+e)*vn / k_n, k_n the effective inverse mass
 //                     including the angular term dot(n, I^-1(r x n) x r);
 //                     for sphere contacts r is parallel to n so the angular
@@ -631,8 +709,19 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
 /// The pass EARLY-EXITS when a full iteration applies no impulse at all
 /// (deterministic: same world state -> same exit), so settled scenes cost a
 /// handful of passes while deep transients pay the full ceiling. Warm
-/// starting via a cross-step contact cache is the follow-up that removes the
-/// iteration-count dependence entirely.
+/// starting via a cross-step contact cache (B5) seeds box-kind accumulators
+/// from the prior step's applied impulses: MEASURED, this tightens settled
+/// penetration (5-box tower 0.014 vs 0.015 worst-point milli at the same
+/// settle tick) and shifts transient trajectories, but it does NOT remove the
+/// iteration-count dependence for deep stacks - the Box2D-faithful upfront-
+/// application variant that WOULD (pass 1 lands on vn ~ ulp, early exit fires)
+/// was built, measured, and REJECTED on four settling-tower witnesses (see the
+/// B5 stage header's falsification record: this engine rebuilds manifolds
+/// without feature attachment, so velocity injection tips/pumps/buzzes). The
+/// cold floor stands: a 5-box tower needs >= 64 iterations to settle cleanly
+/// at all (at <= 48 it crumbles); true removal needs persistent
+/// feature-attached manifolds or a block solver first (re-ranked follow-up).
+/// Sphere kinds keep the ceiling untouched (frozen path).
 pub const RIGID_VEL_ITERS: u64 = 80u64
 
 /// Position-projection iterations per step. MEASURED (beta=0.2, g=20, dt=1/60):
@@ -667,14 +756,16 @@ pub const RIGID_TANG_EPS: f32 = 1.0e-4f32
 /// n points FROM the partner TOWARD body a in EVERY kind; pen is the
 /// build-time maximum point depth (diagnostic lane).
 ///
-/// CONTACT IDENTITY (forward-looking, documented): fid + the point's slot
+/// CONTACT IDENTITY (CONSUMED by the B5 warm-start cache): fid + the point's
 /// index identify a contact point ACROSS STEPS (bodies are never removed in
 /// v1, so indices are insertion-stable; fid packs the pair as
 /// a_idx*1024 + partner_code with partner_code = b_idx for dynamic pairs,
 /// 128 + s_idx for statics, 254 for the ground - all < 1024, overflow-free).
-/// This arc does NOT warm-start from them (no cross-step cache: the follow-up
-/// that removes the iteration-count dependence consumes these ids); they are
-/// persisted now so the matching key exists when warm starting lands.
+/// Box kinds (3/4/5/6) seed their accumulators from the prior step's records
+/// matched on (fid, kind) - the kind half disambiguates the ground/static-126
+/// collision (see the B5 block). Sphere kinds keep the ids unused: the frozen
+/// solver never reads the accumulator lanes, so sphere worlds stay cold and
+/// byte-identical.
 @derive(Copy) pub struct RbContact {
     pub a: u64
     pub b: u64
@@ -1607,8 +1698,9 @@ fn rb_aabb_to_obb(b: AABB3) -> (Vec3, Vec3) {
 //   make every lambda exactly 0). Restitution targets the build-time approach
 //   velocity (per-point bias lane) instead of the current vn - required once
 //   impulses accumulate across iterations (re-applying e against a moving vn
-//   would pump energy). No warm starting this arc (documented follow-up):
-//   accumulators reset every step because the contact list rebuilds.
+//   would pump energy). This arc's accumulators reset every step because the
+//   contact list rebuilds; the B5 block adds the cross-step cache that seeds
+//   them from matched prior contacts (box kinds only).
 //   Position projection (box path): per point, live depth tracked as
 //   pens - dot(n, da) + dot(n, db) (build-time geometry plus relative
 //   displacement along n; rotation during projection ignored - documented),
@@ -1842,6 +1934,265 @@ fn rb_fill_bias(va: Vec3, wa: Vec3, ca: Vec3, vb: Vec3, wb: Vec3, cb: Vec3, cn: 
         i = i + 1u64
     }
     return out
+}
+
+// ============================================================================
+// ARC B DEEPENING - STAGE B5: WARM STARTING / CONTACT CACHE.
+//
+// WHAT THIS IS: the OBB arc persisted contact fids explicitly as the matching
+// key for cross-step impulse carry; this stage consumes them. Each step,
+// matched prior contacts SEED the solver's accumulators (normal + both
+// tangent lanes) instead of starting from zero, so the friction cone and the
+// accumulated clamp begin from the previous step's solved state. Sphere kinds
+// stay cold (frozen-path mandate); box kinds get the cache.
+//
+// MEASURED PAYOFF (probe evidence, budget-80 default): the 5-box tower
+// settles at the SAME tick as cold (17) with TIGHTER settled penetration
+// (0.014 vs 0.015 worst-point milli); the 3-box tower's settle tick shifts
+// 10 -> 16 (a chaotic transient-path change - both settle cleanly, every
+// pinned bound holds); steady-state scenes still early-exit in one pass
+// (last_vel_iters = 1); sphere worlds are bit-identical (empty cache).
+//
+// REJECTED VARIANTS (the honest falsification record - all probe-measured,
+// all reverted): the Box2D-faithful warm start applies the carried impulse to
+// velocities UP FRONT so pass 1 lands on vn ~ ulp and resting contacts exit
+// immediately. Four injection variants were built and measured against the
+// settling-tower witnesses, and EVERY one failed catastrophically in some
+// scene, because this engine rebuilds manifolds from scratch each step and
+// matches carries by (fid, slot-index) WITHOUT feature attachment - Box2D's
+// safety rests on persistent manifolds whose carries stay attached to the
+// same physical contact features:
+//   1. per-point combined application (normal+tangent kicks): settling towers
+//      oscillated - unequal point carries shifting between steps injected net
+//      torque, tipped boxes onto edges, churned manifold slots (box3 settle
+//      10 -> 18 via a sleep/wake limit cycle; residuals crossed the wake
+//      threshold and re-woke sleepers);
+//   2. per-point normal-only: WORSE - a 3-tower disintegrated into free fall
+//      (velocities grew linearly ~g/2 per tick; the tip-churn feedback loop
+//      without the tangent term's accidental damping);
+//   3. center-of-mass summed total, ungated: fixed box3 (settle 10, FEWER
+//      total iterations than cold: 630 vs 674) but a 5-tower BUZZED for 130
+//      ticks (hard-transient carries pumped energy; the top box launched
+//      above its start height);
+//   4. center-of-mass + quasi-static gate (|vn| <= RIGID_REST_THRESH): fixed
+//      the 5-tower (settle 16, BETTER than cold's 17) but the 3-tower became
+//      permanently jittering rubble (mixed gated/ungated contacts across a
+//      collapsing stack never reached quiescence).
+// Conclusion (documented, not hidden): true early-exit warm starting needs
+// persistent feature-attached manifolds (or a block solver) FIRST - a real
+// follow-up, re-ranked in the campaign gap list. What ships is the safe
+// subset the cache enables without injection: accumulator seeding (cone
+// continuity + clamp head start), which is trajectory-changing but
+// stability-neutral.
+//
+// DESIGN (pinned decisions):
+//   BOX-FIRST, SPHERES COLD: only kinds 3/4/5/6 enter the cache. Kinds 0/1/2
+//     route through the frozen single-point solver, which never reads the
+//     pn/pt accumulator lanes at all - seeding them would be inert AND would
+//     touch the byte-identity mandate's shared world state for nothing. A
+//     sphere-only world therefore keeps an empty cache and steps EXACTLY as
+//     v1 did (the frozen-path neutrality is structural, not tested-away).
+//   MATCHING KEY (fid, kind): the OBB arc persisted fid = a_idx*1024 +
+//     partner_code precisely for this. kind joins the key because the packing
+//     collides at one point: ground code 254 equals static slot 126's
+//     128 + s (RIGID_MAX_STATICS = 128 makes s = 126 reachable), so a body
+//     with BOTH a ground and a static-126 contact would otherwise cross-feed
+//     their impulses. Within one kind, (fid) is unique by construction (pair
+//     indices j<k / body-static pairs are enumerated once each). Point slots
+//     match by INDEX (the documented identity scheme): a manifold whose clip
+//     order permutes or whose reference face flips mid-transient seeds a
+//     misaligned/mis-signed carry - fail-safe by construction (the accumulated
+//     clamp absorbs the error within iterations; worst case degrades to a
+//     cold start plus a few wasted passes), never unsafe.
+//   LIFECYCLE: rb_warm_seed runs right after contact build (seeding injects
+//     NO velocity - it writes accumulator lanes only - so its position
+//     relative to the wake pass is immaterial); rb_cache_store runs LAST
+//     (after sleep bookkeeping) and REBUILDS the cache from this step's
+//     solved contacts - vanished contacts' records drop automatically
+//     (separate-then-recollide worlds re-collide cold), new manifolds start
+//     cold (unmatched fids seed nothing).
+//   INCREMENT STORAGE (the bounded-carry fix, MEASURED): the store keeps the
+//     impulse THIS step APPLIED (pn_final - pn_seeded, clamped >= 0), not the
+//     running total. Full-total storage was probed and REJECTED: pn grew by a
+//     full support impulse every step (166 -> 333 -> 500 milli over 6 ticks
+//     on a resting box), loosening the friction cone mu*pn without bound and
+//     eroding f32 precision over long runs. The increment is bounded (~one
+//     step's support impulse), physically meaningful, and a relaxing contact
+//     stores zero (re-seeds cold). Seeded accumulators end a step at ~2x the
+//     support impulse (seed + applied) - a bounded 2x cone slack versus cold,
+//     documented, velocity-driven friction demand keeps it inert in practice.
+//   SLEEPER INVARIANT (the leak-fix parity): records for contacts with a
+//     sleeping body DROP at the store (the brief's directive, and safe here
+//     because seeding injects no velocity - the asymmetric-pre-application
+//     churn that made carry-through attractive under injection does not apply
+//     to accumulator seeding). A sleeping body's contacts carry no stored
+//     impulse across the step boundary; a woken body seeds COLD - no stale
+//     impulse resurrection; the frozen-obstacle invariant (zero share, zero
+//     impulse received) holds across steps by construction.
+//   RESTITUTION ALGEBRA (no double-application): the bias lane is computed
+//     from BUILD-TIME approach velocities (rb_fill_bias) and never reads the
+//     accumulators. The iteration system's fixed point is unchanged -
+//     lambda = (bias - vn)/k_n with pn_new = max(pn_old + lambda, 0) converges
+//     to the same solution from any seed - so warm starting moves the
+//     TRAJECTORY, never the target. A separating contact (vn > bias) drives pn
+//     back toward 0 through negative lambdas, clamped at 0.
+//   DT SCALING: impulses are force*dt quantities; carried values scale by
+//     cache_dt/dt (Box2D tradition). Fixed-dt callers get ratio == 1.0 EXACTLY
+//     (x/x is 1.0 in IEEE754; x*1.0 is exact), so the scaling lane is
+//     numerically inert there; a dt change rescales physically instead of
+//     under/over-supporting for one step. Degenerate dt (<= 0) seeds zero
+//     rather than garbage (fail-closed).
+//   CAPACITY: RIGID_MAX_CACHE bounds the matching scan; overflow degrades
+//     gracefully to cold starts for the excess contacts (fail-safe, never a
+//     trap). Realistic scenes hold tens of records; the geometric worst case
+//     (64 bodies x 128 statics + pairs) exceeds the cap by design - the cap
+//     trades a pathological scene's warmth for bounded O(n_contacts * cap)
+//     matching cost.
+// ============================================================================
+
+/// Warm-start cache capacity ceiling (see the stage header's capacity note).
+pub const RIGID_MAX_CACHE: u64 = 2048u64
+
+/// One persisted contact record: the cross-step identity (fid + kind, the
+/// matching key) plus the solved impulse lanes carried into the next step.
+/// All four point slots are stored (zero beyond the old n_pts), so a growing
+/// manifold seeds its new points cold while its old points keep their carry.
+/// Size note (lint honesty): 64 bytes - the u64 key pair costs what it costs;
+/// the array lanes mirror RbContact's accumulator shape exactly so the seed/
+/// store loops stay index-aligned with the solver's.
+@derive(Copy) pub struct RbCacheRec {
+    /// Contact identity: a_idx*1024 + partner_code (RbContact.fid, OBB arc).
+    pub fid: u64
+    /// Contact kind (3/4/5/6): disambiguates the ground/static-126 fid
+    /// collision (see the stage header's matching-key note).
+    pub kind: u64
+    /// Accumulated normal impulses carried from the previous step.
+    pub pn: [f32; 4] = [0.0f32; 4]
+    /// Accumulated first-tangent impulses carried from the previous step.
+    pub pt1: [f32; 4] = [0.0f32; 4]
+    /// Accumulated second-tangent impulses carried from the previous step.
+    pub pt2: [f32; 4] = [0.0f32; 4]
+}
+
+/// First cache record matching (fid, kind); None when absent. Linear scan in
+/// insertion order - deterministic, and cheap at realistic cache sizes (the
+/// cap bounds the worst case).
+fn rb_cache_find(cache: Vec<RbCacheRec>, fid: u64, kind: u64) -> Option<u64> {
+    let i = 0u64
+    while i < cache.len() {
+        if (cache[i].fid == fid) && (cache[i].kind == kind) { return .Some(i) }
+        i = i + 1u64
+    }
+    return .None
+}
+
+/// Seed this step's box-contact accumulators from the previous step's cache.
+/// Box kinds only (3/4/5/6); sphere kinds 0/1/2 stay cold (frozen path).
+/// Unmatched contacts seed nothing (cold start); matched contacts carry the
+/// prior step's APPLIED impulses (the increment lane) scaled by cache_dt/dt
+/// (exactly 1.0 for fixed dt). Seeding injects NO velocity - it sets the
+/// accumulation start points and friction-cone floors only - so the solver's
+/// awake gates, the accumulated clamp, and the early-exit contract are all
+/// untouched; only the trajectory shifts (measured: stability-neutral, see
+/// the stage header's payoff + rejected-variants record). Runs right after
+/// contact build; its position relative to the wake pass is immaterial.
+fn rb_warm_seed(w: RigidWorld, dt: f32, mut contacts: Vec<RbContact>) {
+    if w.cache.len() == 0u64 { return }
+    let ratio = if (w.cache_dt > 0.0f32) && (dt > 0.0f32) { w.cache_dt / dt } else { 0.0f32 }
+    let ci = 0u64
+    while ci < contacts.len() {
+        let ck = contacts[ci].kind
+        if ck > 2u64 {
+            let hit = rb_cache_find(w.cache, contacts[ci].fid, ck)
+            if hit is .Some(hi) {
+                let rec = w.cache[hi]
+                let pi = 0u64
+                while pi < contacts[ci].n_pts {
+                    contacts[ci].pn[pi] = rec.pn[pi] * ratio
+                    contacts[ci].pt1[pi] = rec.pt1[pi] * ratio
+                    contacts[ci].pt2[pi] = rec.pt2[pi] * ratio
+                    pi = pi + 1u64
+                }
+            }
+        }
+        ci = ci + 1u64
+    }
+}
+
+/// Rebuild the cache from this step's SOLVED contacts (call AFTER the sleep
+/// bookkeeping): INCREMENT semantics (the bounded-carry fix - see the stage
+/// header): each record stores the impulse THIS step applied (pn_final -
+/// pn_seeded, clamped >= 0), not the running total (full-total storage was
+/// MEASURED to grow pn without bound, loosening the friction cone forever).
+/// Records for contacts with a sleeping body DROP here (the sleeper
+/// invariant: frozen obstacles carry no stored impulse across the step
+/// boundary; a later wake seeds cold - no stale resurrection). Vanished
+/// contacts drop implicitly (the cache rebuilds from scratch); the cap
+/// degrades overflow to cold starts.
+fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
+    let ratio = if (w.cache_dt > 0.0f32) && (dt > 0.0f32) { w.cache_dt / dt } else { 0.0f32 }
+    let out = Vec.new<RbCacheRec>()
+    let ci = 0u64
+    while (ci < contacts.len()) && (out.len() < RIGID_MAX_CACHE) {
+        let c = contacts[ci]
+        if c.kind > 2u64 {
+            // Sleeper invariant: records for contacts with a sleeping body
+            // drop here (the frozen-obstacle parity across the step boundary;
+            // a later wake seeds cold - no stale impulse resurrection).
+            let sleeper = w.bodies[c.a].sleeping
+            if (c.kind == 3u64) || (c.kind == 6u64) {
+                if w.bodies[c.b].sleeping { sleeper = true }
+            }
+            if !sleeper {
+                // INCREMENT semantics (the bounded-carry fix): store the
+                // impulse THIS step applied (pn_final - pn_seeded), not the
+                // running total. Full-total storage was MEASURED to grow pn
+                // by a full support impulse every step (166 -> 333 -> 500
+                // milli over 6 ticks on a resting box), loosening the friction
+                // cone mu*pn without bound; the increment is bounded (~one
+                // step's support impulse), stays physically meaningful (the
+                // step's applied impulse), and a relaxing contact stores zero
+                // (clamp) so it re-seeds cold. Unmatched contacts store their
+                // full pn (seed was zero).
+                let hit = rb_cache_find(w.cache, c.fid, c.kind)
+                let pi = 0u64
+                let inc: [f32; 4] = [0.0f32; 4]
+                let it1: [f32; 4] = [0.0f32; 4]
+                let it2: [f32; 4] = [0.0f32; 4]
+                while pi < 4u64 {
+                    let seed_n = 0.0f32
+                    let seed_1 = 0.0f32
+                    let seed_2 = 0.0f32
+                    if hit is .Some(hi) {
+                        let rec = w.cache[hi]
+                        seed_n = rec.pn[pi] * ratio
+                        seed_1 = rec.pt1[pi] * ratio
+                        seed_2 = rec.pt2[pi] * ratio
+                    }
+                    // Normal: clamp at zero (a relaxing contact re-seeds cold;
+                    // inactive slots - pi >= n_pts - hold zero finals, so the
+                    // clamp lands them at zero too).
+                    let dn = c.pn[pi] - seed_n
+                    inc[pi] = if dn > 0.0f32 { dn } else { 0.0f32 }
+                    // Tangents: SIGNED raw increments (friction direction lives
+                    // in the sign; clamping would erase decay/reversal state).
+                    // ACTIVE SLOTS ONLY: a shrunken manifold's inactive slots
+                    // would otherwise store the NEGATIVE of their old carry
+                    // (0 - carry), seeding a mis-signed friction state if the
+                    // manifold grows back - inactive slots store zero (cold).
+                    if pi < c.n_pts {
+                        it1[pi] = c.pt1[pi] - seed_1
+                        it2[pi] = c.pt2[pi] - seed_2
+                    }
+                    pi = pi + 1u64
+                }
+                out.push(RbCacheRec { fid: c.fid, kind: c.kind, pn: inc, pt1: it1, pt2: it2 })
+            }
+        }
+        ci = ci + 1u64
+    }
+    w.cache = out
+    w.cache_dt = dt
 }
 
 // ============================================================================
