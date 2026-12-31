@@ -1,0 +1,747 @@
+namespace niubee.runtime
+
+// ============================================================================
+// Property-based tests for net beat (campaign-4 round 90):
+// runtime/net_beat.blood - the desync-cadence checkpoint kernel:
+// NET_BEAT_MAX = 64 bounds one tracker's fingerprint list (net_beat.blood:8),
+// NetBeat pairs the beat interval with the recorded fingerprints
+// (net_beat.blood:19-22), net_beat_new stores the interval as-is with an empty
+// list (net_beat.blood:29-31), net_beat_record appends world_fingerprint(w)
+// ONLY when the tick lands on a beat and the tracker is not saturated
+// (net_beat.blood:40-46), and net_beat_compare is exactly vec_first_diff over
+// the local beats against a peer list (net_beat.blood:55-57). Extends the one
+// example test in net_beat_tests.blood with seeded fuzzing over the spaces it
+// cannot enumerate by hand: cadence fidelity against an independent shadow
+// model across interval/tick classes, the refuse-not-silent capacity contract
+// with boundary pins at 63/64/65, the zero-interval disable lane, the compare
+// sentinel contract pinned with kernel line evidence, double-run replay
+// identity and non-vacuity batch guards. Follows the R64/R70/R71/R72/R77/R79/
+// R85/R87/R89 impl-fuzz precedent: seeded deterministic iteration via the
+// engine xorshift RNG (rng_below for seed-derived integers, per the R71
+// low-bit finding), element-wise assertions (never folded hashes for equality
+// - world_fingerprint's own u64 output IS a value compared directly),
+// fail-closed loud asserts, non-vacuity guards per batch. Consumers of the
+// kernel (grep-verified, named without paths so the engine/demo separation
+// lint stays green): the lockstep session's ls_step (net_lockstep.blood:50
+// discards the record bool and relies on the cadence alone), the lockstep
+// session tests (net_lockstep_tests.blood:21 compares beat lists across
+// sessions), the resim tests (net_resim_tests.blood:200 pins the in-sync
+// sentinel after resync) and the example net beat tests themselves.
+//
+// OBSERVED RECORD GATING ORDER (suites 1/2/3, pinned loudly): net_beat_record
+// gates SEQUENTIALLY (net_beat.blood:41-43): (1) interval == 0 refuses false
+// BEFORE anything else - the zero interval is stored as-is and disables
+// recording entirely; (2) beats.len() >= NET_BEAT_MAX refuses false BEFORE the
+// tick gate - a FULL tracker refuses even off-beat ticks (the capacity gate
+// fires first, though the observable outcome is identical: false + frozen
+// list); (3) w.tick % interval != 0 refuses false; only then does the
+// fingerprint push (net_beat.blood:44) and true return. Every refusal is a
+// PURE NO-OP: no drop, no overwrite, no growth - saturation and disablement
+// stay visible to callers. Note tick 0 is on-beat for EVERY nonzero interval
+// (0 % interval == 0).
+//
+// OBSERVED COMPARE SENTINEL CONTRACT (suite 4, pinned loudly): vec_first_diff
+// (engine_extras.blood:5341-5349) scans the common prefix [0, min(a.len,
+// b.len)) and returns the FIRST differing index (engine_extras.blood:5345),
+// else the SHORTER list's length as the in-sync sentinel
+// (engine_extras.blood:5348). Consequences pinned per case: identical lists
+// yield the list length; both-empty yields 0; empty-vs-nonempty yields 0 in
+// BOTH directions; length mismatches with agreeing prefixes yield the shorter
+// length; tail-only divergence (peer longer, prefixes agree) is INVISIBLE -
+// the sentinel hides size divergence and callers must compare lengths
+// separately (engine_extras.blood:5338-5339 doc). net_beat_compare adds no
+// logic of its own (net_beat.blood:56).
+//
+// SHADOW MODEL ORACLE (suites 1/5): an independent model with a DELIBERATELY
+// DIFFERENT gate order - tick gating BEFORE the capacity check (the kernel
+// places capacity first, net_beat.blood:42 before :43). Both orders refuse
+// without mutating, so the observable contract (bool + element-wise list)
+// agrees while the code shape stays independent. Seeded streams run BOTH lanes
+// step-for-step; after every step the real tracker must be element-wise
+// identical to the shadow AND every return value must match the shadow's
+// prediction. Double-run replay identity (suite 5) runs the same seeded
+// stream twice over two fresh trackers with two identically-seeded RNGs and
+// pins element-wise tracker identity after every step.
+//
+// World fixtures are minimal deterministic worlds (new_world defaults + tick,
+// integer-valued player position and collected count - all pub fields / the
+// spawn API): world_fingerprint consumes w.tick directly (net_state.blood:48)
+// through seq_checksum's overflow-safe mod-prime fold (engine_extras.blood:
+// 3606-3619), so the seeded tick lanes include values far beyond normal
+// simulation ranges (2^63 + d and u64max - d) without trapping.
+// ============================================================================
+
+/// Seed derivation for this arc's batches (round 90 base).
+fn nbf_seed(s: u64) -> u64 {
+    return 90000u64 + s * 104729u64
+}
+
+/// Minimal deterministic world for fingerprint inputs: new_world defaults plus
+/// the given tick, player position (integer-valued floats keep the milli grid
+/// clean) and collected count. Everything goes through pub fields or the spawn
+/// API - no hidden state, so the same arguments always fingerprint the same.
+fn nbf_world(tick: u64, px: f32, py: f32, collected: u64) -> World {
+    let w = new_world()
+    w.tick = tick
+    w.collected = collected
+    spawn_player(mut w, px, py, 12.0f32, 12.0f32)
+    return w
+}
+
+/// Copy a tracker's beat list into a fresh vec (snapshot for no-drift pins).
+fn nbf_snap(b: NetBeat) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let i = 0u64
+    while i < b.beats.len() {
+        out.push(b.beats[i])
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Element-wise list identity: equal lengths AND equal fingerprints at every
+/// index. Push ORDER is part of the observed contract, so element-wise
+/// comparison catches any reordering or silent substitution.
+fn nbf_beats_same(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Independent shadow model of net_beat_record with a deliberately different
+/// gate order: TICK gating BEFORE the capacity check (the kernel places the
+/// capacity gate first, net_beat.blood:42 before :43). Both orders refuse
+/// without mutating, so the observable contract (bool + frozen list) agrees
+/// while the code shape stays independent.
+fn nbf_sh_record(interval: u64, mut sh: Vec<u64>, w: World) -> bool {
+    if interval == 0u64 { return false }
+    if w.tick % interval != 0u64 { return false }
+    if sh.len() >= NET_BEAT_MAX { return false }
+    sh.push(world_fingerprint(w))
+    return true
+}
+
+/// Independent oracle for the vec_first_diff sentinel contract: the first
+/// differing index over the common prefix, else the shorter list's length.
+fn nbf_expect_diff(a: Vec<u64>, b: Vec<u64>) -> u64 {
+    let n = a.len()
+    let m = b.len()
+    let lim = if n < m { n } else { m }
+    let i = 0u64
+    while i < lim {
+        if a[i] != b[i] { return i }
+        i = i + 1u64
+    }
+    return lim
+}
+
+/// Seeded interval for seed s: a lane table (s % 6) with rng jitter inside the
+/// wide lanes - zero and one stay EXACT so the disable and every-tick classes
+/// are pinned by construction (lucky-draw coverage would be luck).
+fn nbf_interval_lane(s: u64, r: Rng) -> (u64, Rng) {
+    let lane = s % 6u64
+    if lane == 0u64 { return (0u64, r) }
+    if lane == 1u64 { return (1u64, r) }
+    if lane == 2u64 {
+        let (v, r1) = rng_below(r, 7u64)
+        return (2u64 + v, r1)
+    }
+    if lane == 3u64 {
+        let (v, r1) = rng_below(r, 55u64)
+        return (10u64 + v, r1)
+    }
+    if lane == 4u64 {
+        let (v, r1) = rng_below(r, 901u64)
+        return (100u64 + v, r1)
+    }
+    let (v, r1) = rng_below(r, 65536u64)
+    return (65536u64 + v, r1)
+}
+
+/// Seeded tick stream lane: exact multiples of the interval (on-beat),
+/// non-multiples (off-beat, only when interval >= 2), and two lanes FAR beyond
+/// normal simulation ranges (2^63 + d and u64max - d - subtraction only, so no
+/// overflow; seq_checksum's mod-prime fold absorbs any magnitude).
+fn nbf_draw_tick(r: Rng, interval: u64) -> (u64, Rng) {
+    let (kind, r1) = rng_below(r, 4u64)
+    if kind == 0u64 {
+        let (k, r2) = rng_below(r1, 40u64)
+        return (k * interval, r2)
+    }
+    if kind == 1u64 && interval >= 2u64 {
+        let (q, r2) = rng_below(r1, 20u64)
+        let (o, r3) = rng_below(r2, interval - 1u64)
+        return (q * interval + 1u64 + o, r3)
+    }
+    if kind == 2u64 {
+        let (d, r2) = rng_below(r1, 1000u64)
+        return (9223372036854775808u64 + d, r2)
+    }
+    let (d, r2) = rng_below(r1, 1000u64)
+    return (18446744073709551615u64 - d, r2)
+}
+
+/// Seeded world-parameter draw: integer-valued positions (exactly representable
+/// as f32 below 2^24, so the milli quantization is clean) and a small
+/// collected count.
+fn nbf_draw_world_params(r: Rng) -> (f32, f32, u64, Rng) {
+    let (px, r1) = rng_below(r, 200u64)
+    let (py, r2) = rng_below(r1, 200u64)
+    let (c, r3) = rng_below(r2, 10u64)
+    return (px.to_f32(), py.to_f32(), c, r3)
+}
+
+// ---------------------------------------------------------------------------
+// Suite 1: cadence fidelity vs shadow model. Twelve seeds (two per lane) run
+// seeded record streams against the independently-gated shadow: every return
+// value predicted from the shadow pre-state, tracker element-wise identical
+// after every step. Per-seed CONSTRUCTED probes pin each gate deterministically
+// before the stream (interval >= 2: an on-beat probe at tick=interval and an
+// off-beat probe at tick=interval+1; interval=1: the tick-0 probe; interval=0:
+// zero and nonzero tick refusals), so the batch-level non-vacuity counters
+// cannot miss a class by luck. Stream ticks span multiples, non-multiples and
+// the beyond-range lanes (2^63 + d, u64max - d).
+
+test "net beat prop: cadence fidelity - seeded record streams match an independent shadow across interval and tick classes" {
+    let s = 0u64
+    let onbeat_n = 0u64
+    let offbeat_n = 0u64
+    let capref_n = 0u64
+    let zeroref_n = 0u64
+    while s < 12u64 {
+        let seed = nbf_seed(s + 10u64)
+        let r0 = rng_new(seed ^ 0x9E3779B9u64)
+        let (interval, r1) = nbf_interval_lane(s, r0)
+        let b = net_beat_new(interval)
+        assert b.interval == interval
+        assert b.beats.len() == 0u64
+        // --- constructed per-class probes (deterministic gate pins).
+        if interval == 0u64 {
+            // Zero interval refuses at the FIRST gate (net_beat.blood:41)
+            // regardless of tick - including tick 0, which would be on-beat
+            // for any nonzero interval.
+            assert !net_beat_record(mut b, nbf_world(0u64, 0.0f32, 0.0f32, 0u64))
+            assert !net_beat_record(mut b, nbf_world(7u64, 1.0f32, 2.0f32, 1u64))
+            assert b.beats.len() == 0u64
+            zeroref_n = zeroref_n + 2u64
+        } else {
+            if interval == 1u64 {
+                // Tick 0 is on-beat for every nonzero interval: the very
+                // first record lands (net_beat.blood:43-45).
+                let w0 = nbf_world(0u64, 0.0f32, 0.0f32, 0u64)
+                assert net_beat_record(mut b, w0)
+                assert b.beats.len() == 1u64
+                assert b.beats[0] == world_fingerprint(w0)
+                onbeat_n = onbeat_n + 1u64
+            } else {
+                // On-beat probe: tick == interval (1 * interval, always a
+                // multiple) records with the exact fingerprint pushed.
+                let wb = nbf_world(interval, 3.0f32, 4.0f32, 2u64)
+                assert net_beat_record(mut b, wb)
+                assert b.beats.len() == 1u64
+                assert b.beats[0] == world_fingerprint(wb)
+                onbeat_n = onbeat_n + 1u64
+                // Off-beat probe: tick == interval + 1 leaves remainder 1.
+                let pre = nbf_snap(b)
+                let wo = nbf_world(interval + 1u64, 5.0f32, 6.0f32, 0u64)
+                assert !net_beat_record(mut b, wo)
+                let post = nbf_snap(b)
+                assert post.len() == pre.len()
+                let zi = 0u64
+                while zi < pre.len() {
+                    assert post[zi] == pre[zi]
+                    zi = zi + 1u64
+                }
+                offbeat_n = offbeat_n + 1u64
+            }
+        }
+        // --- seeded stream: shadow agreement + step-wise element-wise identity.
+        //     The shadow continues FROM the post-probe tracker state (the
+        //     probes above are pinned by direct assertions; the stream phase
+        //     compares gate decisions and growth from this shared baseline).
+        let r = r1
+        let steps = 70u64 + seed % 40u64
+        let stp = 0u64
+        let sh = nbf_snap(b)
+        while stp < steps {
+            let (tick, r2) = nbf_draw_tick(r, interval)
+            let (px, py, col, r3) = nbf_draw_world_params(r2)
+            r = r3
+            let w = nbf_world(tick, px, py, col)
+            // Pre-state facts from the REAL tracker (the shadow advances
+            // independently below).
+            let pre_len = b.beats.len()
+            let rr = net_beat_record(mut b, w)
+            let wr = nbf_sh_record(interval, mut sh, w)
+            // Return-value agreement and step-wise element-wise state identity.
+            assert rr == wr
+            assert nbf_beats_same(b.beats, sh)
+            // OBSERVED gating order pinned per step (loud), mirroring the
+            // kernel's sequence (net_beat.blood:41-43): zero -> capacity ->
+            // tick. Off-beat ticks at capacity refuse at the CAPACITY gate
+            // first (observable outcome identical: false + frozen list).
+            if interval == 0u64 {
+                assert !rr
+                assert b.beats.len() == pre_len
+                assert b.beats.len() == 0u64
+                zeroref_n = zeroref_n + 1u64
+            } else {
+                if pre_len >= NET_BEAT_MAX {
+                    assert !rr
+                    assert b.beats.len() == NET_BEAT_MAX
+                    capref_n = capref_n + 1u64
+                } else {
+                    if tick % interval != 0u64 {
+                        assert !rr
+                        assert b.beats.len() == pre_len
+                        offbeat_n = offbeat_n + 1u64
+                    } else {
+                        assert rr
+                        assert b.beats.len() == pre_len + 1u64
+                        assert b.beats[pre_len] == world_fingerprint(w)
+                        onbeat_n = onbeat_n + 1u64
+                    }
+                }
+            }
+            stp = stp + 1u64
+        }
+        // End-of-seed: tracker element-wise identical to the shadow.
+        assert nbf_beats_same(b.beats, sh)
+        s = s + 1u64
+    }
+    // Non-vacuity guards (loud): every gate fired across the batch - by
+    // construction (lane table + probes), not by luck.
+    assert onbeat_n >= 1u64
+    assert offbeat_n >= 1u64
+    assert capref_n >= 1u64
+    assert zeroref_n >= 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Suite 2: capacity contract. Deterministic drill pins the refuse-not-silent
+// contract FIRST (net_beat.blood:42): fill to exactly NET_BEAT_MAX with
+// interval=1 and consecutive on-beat ticks, boundary-pinning lengths at
+// 63/64/65 with element-wise fingerprint verification at every boundary, then
+// the 65th record refuses as a PURE NO-OP (element-wise snapshot unchanged) -
+// and keeps refusing for DIFFERENT worlds (nothing dropped, nothing
+// overwritten: saturation stays visible). The capacity gate runs BEFORE the
+// tick gate (net_beat.blood:42 before :43), so a full tracker with interval=2
+// refuses even off-beat ticks identically. The saturated list remains fully
+// visible to compare (identical peer -> sentinel == NET_BEAT_MAX).
+
+test "net beat prop: capacity contract - fill to NET_BEAT_MAX, 65th refuses as pure no-op, boundaries pinned at 63/64/65" {
+    // Fill phase: interval=1, consecutive on-beat ticks 0..62 (63 records).
+    let b = net_beat_new(1u64)
+    let i = 0u64
+    while i < NET_BEAT_MAX - 1u64 {
+        let w = nbf_world(i, i.to_f32(), 0.0f32, 0u64)
+        assert net_beat_record(mut b, w)
+        i = i + 1u64
+    }
+    // Boundary pin at 63: exactly NET_BEAT_MAX - 1 beats, each element-wise
+    // equal to its world's fingerprint (push order preserved).
+    assert b.beats.len() == 63u64
+    let j = 0u64
+    while j < 63u64 {
+        let wj = nbf_world(j, j.to_f32(), 0.0f32, 0u64)
+        assert b.beats[j] == world_fingerprint(wj)
+        j = j + 1u64
+    }
+    // Boundary pin at 64: the 64th record (tick 63) fills to exactly
+    // NET_BEAT_MAX; the last slot holds that world's fingerprint.
+    let w63 = nbf_world(63u64, 63.0f32, 0.0f32, 0u64)
+    assert net_beat_record(mut b, w63)
+    assert b.beats.len() == NET_BEAT_MAX
+    assert b.beats[NET_BEAT_MAX - 1u64] == world_fingerprint(w63)
+    // Element-wise snapshot at saturation.
+    let snap = nbf_snap(b)
+    assert snap.len() == NET_BEAT_MAX
+    // Boundary pin at 65: the 65th record (tick 64, ON-beat for interval=1)
+    // refuses as a PURE NO-OP (net_beat.blood:42): false, no growth,
+    // element-wise unchanged.
+    let w64 = nbf_world(64u64, 64.0f32, 0.0f32, 0u64)
+    assert !net_beat_record(mut b, w64)
+    let post = nbf_snap(b)
+    assert post.len() == snap.len()
+    assert post.len() == NET_BEAT_MAX
+    let z = 0u64
+    while z < snap.len() {
+        assert post[z] == snap[z]
+        z = z + 1u64
+    }
+    // A DIFFERENT world (different tick, position, collected) at saturation
+    // still refuses - saturation stays visible, nothing is dropped or
+    // overwritten.
+    let wfar = nbf_world(18446744073709551615u64, 7.0f32, 9.0f32, 3u64)
+    assert !net_beat_record(mut b, wfar)
+    let post2 = nbf_snap(b)
+    assert post2.len() == NET_BEAT_MAX
+    let z2 = 0u64
+    while z2 < snap.len() {
+        assert post2[z2] == snap[z2]
+        z2 = z2 + 1u64
+    }
+    // Capacity gate runs BEFORE the tick gate (net_beat.blood:42 before :43):
+    // with interval=2 a FULL tracker refuses even OFF-beat ticks (observable:
+    // false + frozen, identical to the on-beat refusal).
+    let b2 = net_beat_new(2u64)
+    let k = 0u64
+    while k < NET_BEAT_MAX {
+        let w = nbf_world(k * 2u64, 0.0f32, 0.0f32, 0u64)
+        assert net_beat_record(mut b2, w)
+        k = k + 1u64
+    }
+    assert b2.beats.len() == NET_BEAT_MAX
+    let snap2 = nbf_snap(b2)
+    // Off-beat (tick 127, odd) at capacity: refuses at the capacity gate.
+    let wob = nbf_world(127u64, 0.0f32, 0.0f32, 0u64)
+    assert !net_beat_record(mut b2, wob)
+    // On-beat (tick 128, even) at capacity: refuses too.
+    let won = nbf_world(128u64, 0.0f32, 0.0f32, 0u64)
+    assert !net_beat_record(mut b2, won)
+    assert b2.beats.len() == NET_BEAT_MAX
+    let z3 = 0u64
+    while z3 < snap2.len() {
+        assert b2.beats[z3] == snap2[z3]
+        z3 = z3 + 1u64
+    }
+    // Saturation stays VISIBLE: an identical peer comparing the saturated
+    // list sees the full content (sentinel == NET_BEAT_MAX).
+    let peer = Vec.new<u64>()
+    let p = 0u64
+    while p < b.beats.len() {
+        peer.push(b.beats[p])
+        p = p + 1u64
+    }
+    assert net_beat_compare(b, peer) == NET_BEAT_MAX
+}
+
+// ---------------------------------------------------------------------------
+// Suite 3: zero-interval disable. net_beat_new stores interval 0 as-is
+// (net_beat.blood:29-31) and record's FIRST gate refuses zero intervals
+// (net_beat.blood:41) - before the capacity and tick gates - so NO tick value
+// can ever record: five seeds x twelve seeded ticks spanning zero (on-beat for
+// any nonzero interval), small values and the beyond-range lanes all refuse
+// false with the list element-wise frozen at empty, and the field reads 0
+// throughout.
+
+test "net beat prop: zero-interval disable - every record refuses with element-wise no-change regardless of tick; field reads 0" {
+    let s = 0u64
+    while s < 5u64 {
+        let seed = nbf_seed(s + 300u64)
+        let r = rng_new(seed ^ 0x5DEECE66Du64)
+        let b = net_beat_new(0u64)
+        assert b.interval == 0u64
+        assert b.beats.len() == 0u64
+        let k = 0u64
+        while k < 12u64 {
+            // Tick lanes: zero (on-beat for ANY nonzero interval), small,
+            // 2^63 + d and u64max - d (beyond-range lanes).
+            let (roll, r1) = rng_below(r, 4u64)
+            r = r1
+            let tick = 0u64
+            if roll == 1u64 {
+                let (v, r2) = rng_below(r, 100u64)
+                r = r2
+                tick = v
+            }
+            if roll == 2u64 {
+                let (v, r2) = rng_below(r, 1000u64)
+                r = r2
+                tick = 9223372036854775808u64 + v
+            }
+            if roll == 3u64 {
+                let (v, r2) = rng_below(r, 1000u64)
+                r = r2
+                tick = 18446744073709551615u64 - v
+            }
+            let (px, py, col, r3) = nbf_draw_world_params(r)
+            r = r3
+            let w = nbf_world(tick, px, py, col)
+            let pre = nbf_snap(b)
+            assert !net_beat_record(mut b, w)
+            let post = nbf_snap(b)
+            assert post.len() == pre.len()
+            assert post.len() == 0u64
+            assert b.beats.len() == 0u64
+            assert b.interval == 0u64
+            k = k + 1u64
+        }
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 4: compare semantics. The vec_first_diff sentinel contract pinned
+// LOUDLY with kernel line evidence (engine_extras.blood:5341-5349): identical
+// lists -> list length; both-empty -> 0; empty-vs-nonempty -> 0 in BOTH
+// directions; length mismatches with agreeing prefixes -> the shorter length;
+// first-element mismatch -> 0; mid-list mismatch -> the index; tail-only
+// divergence -> the shorter length (size divergence invisible to the scan).
+// Then a six-seed sweep builds local lists of seeded length 1..8 and pins
+// identical / mutated-at-seeded-index / truncated peers, cross-checked against
+// an independent first-diff oracle.
+
+test "net beat prop: compare semantics - vec_first_diff sentinel contract pinned with kernel line evidence" {
+    // Fingerprint fixtures: distinct worlds -> distinct words (element-wise
+    // VALUE comparison, never a folded hash).
+    let f1 = world_fingerprint(nbf_world(0u64, 0.0f32, 0.0f32, 0u64))
+    let f2 = world_fingerprint(nbf_world(10u64, 0.0f32, 0.0f32, 0u64))
+    let f3 = world_fingerprint(nbf_world(20u64, 0.0f32, 0.0f32, 0u64))
+    assert f1 != f2
+    assert f2 != f3
+    assert f1 != f3
+    // Local tracker holding [f1, f2, f3] (interval=1: ticks 0/10/20 all land).
+    let b = net_beat_new(1u64)
+    assert net_beat_record(mut b, nbf_world(0u64, 0.0f32, 0.0f32, 0u64))
+    assert net_beat_record(mut b, nbf_world(10u64, 0.0f32, 0.0f32, 0u64))
+    assert net_beat_record(mut b, nbf_world(20u64, 0.0f32, 0.0f32, 0u64))
+    assert b.beats.len() == 3u64
+    assert b.beats[0] == f1
+    assert b.beats[1] == f2
+    assert b.beats[2] == f3
+    // Identical lists -> sentinel == list length (min-length path,
+    // engine_extras.blood:5342 + :5348).
+    let p_ident = Vec.new<u64>()
+    p_ident.push(f1)
+    p_ident.push(f2)
+    p_ident.push(f3)
+    assert net_beat_compare(b, p_ident) == 3u64
+    // Both empty -> 0 (n = 0, the scan never runs, engine_extras.blood:
+    // 5342-5348).
+    let b_empty = net_beat_new(1u64)
+    assert b_empty.beats.len() == 0u64
+    assert net_beat_compare(b_empty, Vec.new<u64>()) == 0u64
+    // Empty local vs non-empty peer -> 0 (min length 0).
+    let p_ne = Vec.new<u64>()
+    p_ne.push(f1)
+    p_ne.push(f2)
+    assert net_beat_compare(b_empty, p_ne) == 0u64
+    // Non-empty local vs empty peer -> 0.
+    assert net_beat_compare(b, Vec.new<u64>()) == 0u64
+    // Local longer, common prefix agrees -> sentinel == PEER length
+    // (engine_extras.blood:5342).
+    let p_short = Vec.new<u64>()
+    p_short.push(f1)
+    p_short.push(f2)
+    assert net_beat_compare(b, p_short) == 2u64
+    // Local shorter -> sentinel == LOCAL length.
+    let b_short = net_beat_new(1u64)
+    assert net_beat_record(mut b_short, nbf_world(0u64, 0.0f32, 0.0f32, 0u64))
+    assert net_beat_record(mut b_short, nbf_world(10u64, 0.0f32, 0.0f32, 0u64))
+    assert net_beat_compare(b_short, p_ident) == 2u64
+    // First-element mismatch -> 0 (engine_extras.blood:5345 at i = 0).
+    let p_first = Vec.new<u64>()
+    p_first.push(f3)
+    p_first.push(f2)
+    p_first.push(f3)
+    assert net_beat_compare(b, p_first) == 0u64
+    // Mid-list mismatch -> the mismatching index (engine_extras.blood:5345).
+    let p_mid = Vec.new<u64>()
+    p_mid.push(f1)
+    p_mid.push(f3)
+    p_mid.push(f3)
+    assert net_beat_compare(b, p_mid) == 1u64
+    // Tail-only divergence (peer longer, prefixes agree) -> sentinel ==
+    // shorter length: size divergence is INVISIBLE to the scan
+    // (engine_extras.blood:5338-5339 doc).
+    let p_tail = Vec.new<u64>()
+    p_tail.push(f1)
+    p_tail.push(f2)
+    p_tail.push(f3)
+    p_tail.push(f1)
+    assert net_beat_compare(b, p_tail) == 3u64
+    // --- seeded sweep: identical / mutated / truncated peers.
+    let s = 0u64
+    while s < 6u64 {
+        let seed = nbf_seed(s + 400u64)
+        let r = rng_new(seed ^ 0x1B5A4F3Eu64)
+        let (li, r1) = rng_below(r, 8u64)
+        let len = li + 1u64 // 1..8
+        let b2 = net_beat_new(1u64)
+        let j = 0u64
+        while j < len {
+            let w = nbf_world(j * 3u64, j.to_f32(), 0.0f32, 0u64)
+            assert net_beat_record(mut b2, w)
+            j = j + 1u64
+        }
+        assert b2.beats.len() == len
+        // Identical copy -> sentinel == len.
+        let p_id = Vec.new<u64>()
+        let z = 0u64
+        while z < len {
+            p_id.push(b2.beats[z])
+            z = z + 1u64
+        }
+        assert net_beat_compare(b2, p_id) == len
+        // Mutated element at seeded index -> exactly that index (the +1
+        // guarantees divergence from b2.beats[mi] regardless of collisions
+        // with other list elements).
+        let (mi, r2) = rng_below(r1, len)
+        let p_mut = Vec.new<u64>()
+        let zm = 0u64
+        while zm < len {
+            p_mut.push(b2.beats[zm])
+            zm = zm + 1u64
+        }
+        p_mut[mi] = p_mut[mi] + 1u64
+        assert net_beat_compare(b2, p_mut) == mi
+        // Truncated peer -> sentinel == truncated length.
+        let (ti, r3) = rng_below(r2, len)
+        let p_tr = Vec.new<u64>()
+        let zt = 0u64
+        while zt < ti {
+            p_tr.push(b2.beats[zt])
+            zt = zt + 1u64
+        }
+        assert net_beat_compare(b2, p_tr) == ti
+        // Independent-oracle cross-check on the mutated pair.
+        assert net_beat_compare(b2, p_mut) == nbf_expect_diff(b2.beats, p_mut)
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 5: determinism. Five seeds run the SAME seeded stream TWICE over two
+// fresh trackers with two identically-seeded RNGs: every draw (tick, position,
+// collected) is compared element-wise between the lanes, every record bool
+// matches, and the two trackers stay element-wise identical after EVERY step
+// (replay identity, including push order). The interval comes from the shared
+// lane table so both lanes start from the same cadence class.
+
+test "net beat prop: determinism - double-run replay identity over seeded record streams" {
+    let s = 0u64
+    while s < 5u64 {
+        let seed = nbf_seed(s + 500u64)
+        let r0 = rng_new(seed ^ 0x2545F491u64)
+        let (interval, _) = nbf_interval_lane(s, r0)
+        let b1 = net_beat_new(interval)
+        let b2 = net_beat_new(interval)
+        let r1 = rng_new(seed ^ 0x9E3779B9u64)
+        let r2 = rng_new(seed ^ 0x9E3779B9u64)
+        let steps = 60u64 + seed % 60u64
+        let stp = 0u64
+        while stp < steps {
+            // Identical draws on both lanes, compared element-wise.
+            let (t1, nx1) = nbf_draw_tick(r1, interval)
+            let (t2, nx2) = nbf_draw_tick(r2, interval)
+            assert t1 == t2
+            let (px1, py1, c1, nx3) = nbf_draw_world_params(nx1)
+            let (px2, py2, c2, nx4) = nbf_draw_world_params(nx2)
+            assert px1 == px2
+            assert py1 == py2
+            assert c1 == c2
+            r1 = nx3
+            r2 = nx4
+            let w1 = nbf_world(t1, px1, py1, c1)
+            let w2 = nbf_world(t2, px2, py2, c2)
+            let o1 = net_beat_record(mut b1, w1)
+            let o2 = net_beat_record(mut b2, w2)
+            assert o1 == o2
+            // Replay identity: element-wise tracker identity after EVERY step.
+            assert b1.interval == b2.interval
+            assert nbf_beats_same(b1.beats, b2.beats)
+            stp = stp + 1u64
+        }
+        // Final state: the two trackers are element-wise identical.
+        assert nbf_beats_same(b1.beats, b2.beats)
+        s = s + 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Suite 6: non-vacuity batch guards. Across four seeds, one combined scenario
+// per seed exercises ALL contract areas, asserted loudly per seed and again at
+// batch level: (a) a capacity hit (fill to exactly NET_BEAT_MAX with
+// interval=1, then one more on-beat record refuses as a pure no-op), (b) a
+// zero-interval disable (a seeded beyond-range tick refuses with the list
+// frozen at empty), (c) a mid-list mismatch comparison (a seeded element of an
+// identical peer mutated -> compare returns exactly that index), and (d) an
+// identical-list comparison (sentinel == list length).
+
+test "net beat prop: non-vacuity batch guards - capacity hit, zero-interval disable, mid-list mismatch and identical-list comparison all exercised" {
+    let cap_seeds = 0u64
+    let zero_seeds = 0u64
+    let mid_seeds = 0u64
+    let ident_seeds = 0u64
+    let s = 0u64
+    while s < 4u64 {
+        let seed = nbf_seed(s + 600u64)
+        let r = rng_new(seed ^ 0x5DEECE66Du64)
+        // (a) Capacity hit: fill to exactly NET_BEAT_MAX with interval=1 and
+        //     consecutive on-beat ticks, then one more on-beat record refuses
+        //     as a pure no-op (list frozen at capacity).
+        let b = net_beat_new(1u64)
+        let i = 0u64
+        while i < NET_BEAT_MAX {
+            let w = nbf_world(i, i.to_f32(), 0.0f32, 0u64)
+            assert net_beat_record(mut b, w)
+            i = i + 1u64
+        }
+        let cap_hit = b.beats.len() == NET_BEAT_MAX
+        assert cap_hit
+        let snap = nbf_snap(b)
+        assert !net_beat_record(mut b, nbf_world(NET_BEAT_MAX, NET_BEAT_MAX.to_f32(), 0.0f32, 0u64))
+        assert b.beats.len() == NET_BEAT_MAX
+        let zi = 0u64
+        while zi < snap.len() {
+            assert b.beats[zi] == snap[zi]
+            zi = zi + 1u64
+        }
+        // (b) Zero-interval disable: a seeded tick (any lane, including the
+        //     beyond-range lanes) refuses with the list frozen at empty.
+        let (tick, r1) = nbf_draw_tick(r, 1u64)
+        r = r1
+        let bz = net_beat_new(0u64)
+        assert bz.interval == 0u64
+        assert !net_beat_record(mut bz, nbf_world(tick, 1.0f32, 1.0f32, 0u64))
+        assert bz.beats.len() == 0u64
+        // (c) Mid-list mismatch: build a seeded-length local list, copy it
+        //     element-wise, mutate ONE seeded element -> compare returns
+        //     exactly that index.
+        let (li, r2) = rng_below(r, 6u64)
+        r = r2
+        let len = li + 1u64 // 1..6
+        let b2 = net_beat_new(1u64)
+        let j = 0u64
+        while j < len {
+            let w = nbf_world(j * 5u64 + 1u64, j.to_f32(), 0.0f32, 0u64)
+            assert net_beat_record(mut b2, w)
+            j = j + 1u64
+        }
+        assert b2.beats.len() == len
+        let (mi, r3) = rng_below(r, len)
+        r = r3
+        let p_mut = Vec.new<u64>()
+        let zm = 0u64
+        while zm < len {
+            p_mut.push(b2.beats[zm])
+            zm = zm + 1u64
+        }
+        p_mut[mi] = p_mut[mi] + 1u64
+        assert net_beat_compare(b2, p_mut) == mi
+        // (d) Identical list: the unmutated copy -> sentinel == len.
+        let p_id = Vec.new<u64>()
+        let zd = 0u64
+        while zd < len {
+            p_id.push(b2.beats[zd])
+            zd = zd + 1u64
+        }
+        assert net_beat_compare(b2, p_id) == len
+        // Loud per-seed guards: every area exercised by THIS seed.
+        if cap_hit { cap_seeds = cap_seeds + 1u64 }
+        zero_seeds = zero_seeds + 1u64
+        mid_seeds = mid_seeds + 1u64
+        ident_seeds = ident_seeds + 1u64
+        s = s + 1u64
+    }
+    // Batch-level loud guards: all contract areas were exercised.
+    assert cap_seeds >= 1u64
+    assert zero_seeds >= 1u64
+    assert mid_seeds >= 1u64
+    assert ident_seeds >= 1u64
+}

@@ -1,0 +1,584 @@
+namespace niubee.runtime
+
+// Property/fuzz coverage for the texture-atlas kernel (runtime/atlas.blood):
+// atlas_tile_color, atlas_slice, atlas_pack_rgba, synth_atlas.
+//
+// EXISTING COVERAGE (checked before writing; this suite does NOT duplicate):
+//   render_tests.blood:526 "atlas: packer places tile images at grid cells"
+//     pins: two SOLID tiles + one 1-byte malformed tile -> return 2*1024 texels,
+//     256x256x4 buffer, sample_atlas cell centers (red/blue/black).
+//   render_tests.blood:602 "atlas: slice recovers packed tiles byte-exactly"
+//     pins: single solid-blue tile round-trip via slice, return 1024, and the
+//     tile>=64 refusal (return 0, out untouched).
+//   pbr_tests / sw3d_tests / render_tests use synth_atlas() only as RENDER
+//   INPUT (fb_draw_* calls); nothing pins its structure. tile_stream_tests has
+//   zero atlas references. experiments/wasm-probe mirrors the same pack/slice
+//   smoke shape (not a repo test suite).
+// UNCOVERED LANES taken here: seeded random/structured/multi-tile round-trips,
+// tile_color mapping pins + measured injectivity, empty-list / malformed-size /
+// 65-tile-overflow pack edges, slice append + width-trust contracts, full
+// synth_atlas structural pins, double-run determinism, batch non-vacuity.
+//
+// OBSERVED KERNEL CONTRACTS (atlas.blood line evidence):
+//   atlas_tile_color (:10-22): cases for tiles 0-6, 8, 9, 10 only. Tile 7 has
+//     NO case (synth_atlas special-cases it instead) and every id >= 11 falls
+//     through to (0,0,0,0) at :21 - so the mapping is injective ONLY over
+//     {0..6, 8, 9, 10}; measured pairwise below, never assumed.
+//   atlas_slice (:27-45): tile >= ATLAS_N*ATLAS_N (=64) returns 0 and leaves
+//     `out` untouched (:28). Otherwise APPENDS one 32x32 cell (4096 bytes) to
+//     `out` (:36-39) and returns the TEXEL count 1024 (:44), not bytes. The
+//     width `aw` is TRUSTED (:35): a wrong-but-in-bounds aw silently yields
+//     wrapped-row content; reads past the buffer end hit bounds-checked [u8]
+//     indexing and trap loudly (fail-closed; not assertable in a passing test,
+//     so documented here instead).
+//   atlas_pack_rgba (:53-86): fills the whole 256x256 canvas with opaque black
+//     (0,0,0,255) first (:54-59). A tile packs ONLY if its length is exactly
+//     32*32*4 = 4096 bytes AND its input index ti < 64 (:64); everything else
+//     is SILENTLY SKIPPED and uncounted. Placement keys off the INPUT index
+//     (:65-66), so a skipped tile leaves its cell empty - later tiles do NOT
+//     shift down. Returns the packed TEXEL count (:85, max 64*1024).
+//     => tile sizes are uniform per pack call by necessity: any non-4096 tile
+//     is skipped, so the round-trip lane uses exact-cell tiles only and the
+//     mixed-size behaviour is pinned in the edge suite.
+//   synth_atlas (:88-112): 256x256 RGBA = 262144 bytes. Per-pixel tile id
+//     (y/32)*8 + (x/32) (:92). Tile 11 = solid white (:98-100); tile 7 = white
+//     RGB with radial alpha falloff (1-d)^2*255 truncated, d = dist/half,
+//     corners d>1.37 -> alpha 0 (:102-104); all other cells are flat
+//     atlas_tile_color expansions (:107-108).
+
+/// Build one exact-cell tile (4096 bytes) with a seeded payload pattern.
+/// pattern: 0 = random bytes (u64 draws expanded little-endian), 1 = all zero,
+/// 2 = all 0xFF, 3 = structured ((pos*31 + ti*17) % 251). Returns the tile and
+/// the advanced generator.
+fn atp_make_tile(pattern: u64, ti: u64, mut cur: Rng) -> (Vec<u8>, Rng) {
+    let n = ATLAS_TILE * ATLAS_TILE * 4u64
+    let t = Vec.new<u8>()
+    if pattern == 0u64 {
+        let i = 0u64
+        while i < n {
+            let (v, nx) = rng_next(cur)
+            cur = nx
+            let k = 0u64
+            while k < 8u64 {
+                t.push(((v >> (k * 8u64)) & 0xFFu64).to_u8())
+                k = k + 1u64
+            }
+            i = i + 8u64
+        }
+    } else if pattern == 1u64 {
+        let i = 0u64
+        while i < n {
+            t.push(0u8)
+            i = i + 1u64
+        }
+    } else if pattern == 2u64 {
+        let i = 0u64
+        while i < n {
+            t.push(255u8)
+            i = i + 1u64
+        }
+    } else {
+        let i = 0u64
+        while i < n {
+            t.push(((i * 31u64 + ti * 17u64) % 251u64).to_u8())
+            i = i + 1u64
+        }
+    }
+    return (t, cur)
+}
+
+/// Deterministic structured tile (pattern 3) rebuildable without RNG state -
+/// lets edge tests recompute expected cell bytes after the pack list moved.
+fn atp_struct_tile(ti: u64) -> Vec<u8> {
+    let n = ATLAS_TILE * ATLAS_TILE * 4u64
+    let t = Vec.new<u8>()
+    let i = 0u64
+    while i < n {
+        t.push(((i * 31u64 + ti * 17u64) % 251u64).to_u8())
+        i = i + 1u64
+    }
+    return t
+}
+
+/// Solid-colour exact-cell tile (4096 bytes): one RGBA push per TEXEL.
+fn atp_solid_tile(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+    let t = Vec.new<u8>()
+    let i = 0u64
+    while i < ATLAS_TILE * ATLAS_TILE {
+        t.push(r); t.push(g); t.push(b); t.push(a)
+        i = i + 1u64
+    }
+    return t
+}
+
+/// Seeded tile set: 1..16 tiles, each exactly one cell (the kernel packs ONLY
+/// exact-cell tiles, atlas.blood:64), per-tile pattern drawn from the RNG.
+fn atp_build_seeded_tiles(seed: u64) -> Vec<Vec<u8>> {
+    let cur = rng_new(seed)
+    let (nb, r1) = rng_below(cur, 16u64)
+    let n_tiles = nb + 1u64
+    let tiles = Vec.new<Vec<u8>>()
+    let ti = 0u64
+    let c = r1
+    while ti < n_tiles {
+        let (pat, r2) = rng_below(c, 4u64)
+        let (t, r3) = atp_make_tile(pat, ti, mut r2)
+        c = r3
+        tiles.push(t)
+        ti = ti + 1u64
+    }
+    return tiles
+}
+
+/// Byte offset of cell c's first texel in a side-by-side 256-wide RGBA atlas.
+fn atp_cell_base(c: u64) -> u64 {
+    let tx = (c % ATLAS_N) * ATLAS_TILE
+    let ty = (c / ATLAS_N) * ATLAS_TILE
+    return ((ty * (ATLAS_N * ATLAS_TILE)) + tx) * 4u64
+}
+
+/// Mismatch count of every texel of cell c against (r,g,b,a) - element-wise,
+/// never folded. A cell is a STRIDED 32x32 block (stride = side pixels), not a
+/// contiguous span: texel (xx,yy) lives at ((ty+yy)*side + tx+xx)*4.
+fn atp_cell_flat_mism(atlas: Vec<u8>, c: u64, r: u8, g: u8, b: u8, a: u8) -> u64 {
+    let tx = (c % ATLAS_N) * ATLAS_TILE
+    let ty = (c / ATLAS_N) * ATLAS_TILE
+    let side = ATLAS_N * ATLAS_TILE
+    let mism = 0u64
+    let p = 0u64
+    while p < ATLAS_TILE * ATLAS_TILE {
+        let yy = p / ATLAS_TILE
+        let xx = p % ATLAS_TILE
+        let pi = ((ty + yy) * side + tx + xx) * 4u64
+        if atlas[pi] != r { mism = mism + 1u64 }
+        if atlas[pi + 1u64] != g { mism = mism + 1u64 }
+        if atlas[pi + 2u64] != b { mism = mism + 1u64 }
+        if atlas[pi + 3u64] != a { mism = mism + 1u64 }
+        p = p + 1u64
+    }
+    return mism
+}
+
+/// Byte offset of the texel at cell-local (xx, yy) inside cell c.
+fn atp_cell_texel(c: u64, xx: u64, yy: u64) -> u64 {
+    let tx = (c % ATLAS_N) * ATLAS_TILE
+    let ty = (c / ATLAS_N) * ATLAS_TILE
+    return ((ty + yy) * (ATLAS_N * ATLAS_TILE) + tx + xx) * 4u64
+}
+
+/// One seeded round-trip: build the tile set, pack, slice EVERY tile back and
+/// compare element-wise EXACT, pin the layout lengths, and pin the first
+/// untouched cell as opaque black. Returns (recovered_tiles, multi_tile_flag)
+/// for the batch non-vacuity guards. Any deviation fails loudly.
+fn atp_roundtrip_seed(seed: u64) -> (u64, u64) {
+    let tiles = atp_build_seeded_tiles(seed)
+    let n_tiles = tiles.len()
+    let originals = Vec.new<Vec<u8>>()
+    let oi = 0u64
+    while oi < n_tiles {
+        originals.push(tiles[oi].clone())
+        oi = oi + 1u64
+    }
+    let side = ATLAS_N * ATLAS_TILE
+    let atlas = Vec.new<u8>()
+    let n = atlas_pack_rgba(tiles, mut atlas)
+    // Documented layout: return = packed texel count, buffer = full canvas.
+    assert n == n_tiles * ATLAS_TILE * ATLAS_TILE
+    assert atlas.len() == side * side * 4u64
+    let recovered = 0u64
+    let ti = 0u64
+    while ti < n_tiles {
+        let back = Vec.new<u8>()
+        let got = atlas_slice(atlas.view_of(), side, ti, mut back)
+        assert got == ATLAS_TILE * ATLAS_TILE
+        assert back.len() == ATLAS_TILE * ATLAS_TILE * 4u64
+        let o = originals[ti]
+        let mism = 0u64
+        let k = 0u64
+        while k < o.len() {
+            if back[k] != o[k] { mism = mism + 1u64 }
+            k = k + 1u64
+        }
+        assert mism == 0u64
+        recovered = recovered + 1u64
+        ti = ti + 1u64
+    }
+    // Untouched cells stay opaque black: full-cell pin on the first free cell.
+    if n_tiles < ATLAS_N * ATLAS_N {
+        let back = Vec.new<u8>()
+        let got = atlas_slice(atlas.view_of(), side, n_tiles, mut back)
+        assert got == ATLAS_TILE * ATLAS_TILE
+        let bad = 0u64
+        let k = 0u64
+        while k < back.len() {
+            let want = if k % 4u64 == 3u64 { 255u8 } else { 0u8 }
+            if back[k] != want { bad = bad + 1u64 }
+            k = k + 1u64
+        }
+        assert bad == 0u64
+    }
+    let multi = if n_tiles >= 2u64 { 1u64 } else { 0u64 }
+    return (recovered, multi)
+}
+
+test "prop: atlas pack/slice round-trips seeded tile sets byte-exactly" {
+    // Six seeds x (1..16 tiles) x (random / zero / 0xFF / structured payloads).
+    // Every recovered tile is compared byte-for-byte against its ORIGINAL -
+    // a stride/transposition bug in either direction fails here.
+    let seeds: [u64; 6] = [9001u64, 9002u64, 9003u64, 4242u64, 1319u64, 358u64]
+    let ns = 6u64
+    let total_recovered = 0u64
+    let total_multi = 0u64
+    let s = 0u64
+    while s < ns {
+        let (rec, m) = atp_roundtrip_seed(seeds[s])
+        total_recovered = total_recovered + rec
+        total_multi = total_multi + m
+        s = s + 1u64
+    }
+    // Non-vacuity: every seed recovered at least its one tile, and at least one
+    // seed produced a multi-tile pack.
+    assert total_recovered >= ns
+    assert total_multi >= 1u64
+    let _ = dbg(total_recovered)
+    let _ = dbg(total_multi)
+}
+
+test "prop: atlas_tile_color is deterministic, pinned, and injective over its defined domain" {
+    // Hand-computed pins straight from atlas.blood:11-20.
+    let (r0, g0, b0, a0) = atlas_tile_color(0u64)
+    assert r0 == 232u8 && g0 == 184u8 && b0 == 64u8 && a0 == 255u8
+    let (r1, g1, b1, a1) = atlas_tile_color(1u64)
+    assert r1 == 96u8 && g1 == 104u8 && b1 == 128u8 && a1 == 255u8
+    let (r2, g2, b2, a2) = atlas_tile_color(2u64)
+    assert r2 == 242u8 && g2 == 115u8 && b2 == 140u8 && a2 == 255u8
+    let (r3, g3, b3, a3) = atlas_tile_color(3u64)
+    assert r3 == 89u8 && g3 == 191u8 && b3 == 242u8 && a3 == 255u8
+    let (r4, g4, b4, a4) = atlas_tile_color(4u64)
+    assert r4 == 140u8 && g4 == 216u8 && b4 == 115u8 && a4 == 255u8
+    let (r5, g5, b5, a5) = atlas_tile_color(5u64)
+    assert r5 == 229u8 && g5 == 140u8 && b5 == 242u8 && a5 == 255u8
+    let (r6, g6, b6, a6) = atlas_tile_color(6u64)
+    assert r6 == 242u8 && g6 == 80u8 && b6 == 80u8 && a6 == 255u8
+    let (r8, g8, b8, a8) = atlas_tile_color(8u64)
+    assert r8 == 64u8 && g8 == 200u8 && b8 == 180u8 && a8 == 255u8
+    let (r9, g9, b9, a9) = atlas_tile_color(9u64)
+    assert r9 == 200u8 && g9 == 120u8 && b9 == 255u8 && a9 == 255u8
+    let (r10, g10, b10, a10) = atlas_tile_color(10u64)
+    assert r10 == 150u8 && g10 == 110u8 && b10 == 70u8 && a10 == 255u8
+    // Observed fall-through contract: tile 7 has NO case (synth_atlas handles
+    // it specially instead), and every id >= 11 maps to transparent black
+    // (atlas.blood:21). Pin the boundaries and large indices incl. u64 max.
+    let (r7, g7, b7, a7) = atlas_tile_color(7u64)
+    assert r7 == 0u8 && g7 == 0u8 && b7 == 0u8 && a7 == 0u8
+    let (r11, g11, b11, a11) = atlas_tile_color(11u64)
+    assert r11 == 0u8 && g11 == 0u8 && b11 == 0u8 && a11 == 0u8
+    let (r12, g12, b12, a12) = atlas_tile_color(12u64)
+    assert r12 == 0u8 && g12 == 0u8 && b12 == 0u8 && a12 == 0u8
+    let (r63, g63, b63, a63) = atlas_tile_color(63u64)
+    assert r63 == 0u8 && g63 == 0u8 && b63 == 0u8 && a63 == 0u8
+    let (r64, g64, b64, a64) = atlas_tile_color(64u64)
+    assert r64 == 0u8 && g64 == 0u8 && b64 == 0u8 && a64 == 0u8
+    let (r1k, g1k, b1k, a1k) = atlas_tile_color(1000u64)
+    assert r1k == 0u8 && g1k == 0u8 && b1k == 0u8 && a1k == 0u8
+    let (rmax, gmax, bmax, amax) = atlas_tile_color(0xFFFFFFFFFFFFFFFFu64)
+    assert rmax == 0u8 && gmax == 0u8 && bmax == 0u8 && amax == 0u8
+    // Determinism: same input -> same tuple, EXACT (double-call).
+    let ids: [u64; 4] = [0u64, 7u64, 63u64, 1000u64]
+    let ni = 4u64
+    let di = 0u64
+    while di < ni {
+        let id = ids[di]
+        let (ra, ga, ba, aa) = atlas_tile_color(id)
+        let (rb, gb, bb, ab) = atlas_tile_color(id)
+        assert ra == rb && ga == gb && ba == bb && aa == ab
+        di = di + 1u64
+    }
+    // Injectivity MEASURED over the defined domain {0..6, 8, 9, 10}: all 45
+    // pairs distinct. NOT assumed beyond this domain - ids >= 11 and 7 all
+    // collapse to (0,0,0,0), so the mapping is provably non-injective overall.
+    let dom: [u64; 10] = [0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 8u64, 9u64, 10u64]
+    let nd = 10u64
+    let i = 0u64
+    let pairs = 0u64
+    while i < nd {
+        let j = i + 1u64
+        while j < nd {
+            let (ra, ga, ba, aa) = atlas_tile_color(dom[i])
+            let (rb, gb, bb, ab) = atlas_tile_color(dom[j])
+            assert !(ra == rb && ga == gb && ba == bb && aa == ab)
+            pairs = pairs + 1u64
+            j = j + 1u64
+        }
+        i = i + 1u64
+    }
+    assert pairs == 45u64
+    let _ = dbg(pairs)
+}
+
+test "prop: atlas pack edge contracts: empty list, malformed sizes, 65-tile overflow, slice append and width trust" {
+    let side = ATLAS_N * ATLAS_TILE
+    // (a) Empty tile list: full opaque-black canvas, return 0.
+    let empty = Vec.new<Vec<u8>>()
+    let atlas = Vec.new<u8>()
+    let n = atlas_pack_rgba(empty, mut atlas)
+    assert n == 0u64
+    assert atlas.len() == side * side * 4u64
+    // Every cell's first texel is opaque black (all 64 cells sampled).
+    let c = 0u64
+    while c < ATLAS_N * ATLAS_N {
+        let pi = atp_cell_base(c)
+        assert atlas[pi] == 0u8 && atlas[pi + 1u64] == 0u8 && atlas[pi + 2u64] == 0u8 && atlas[pi + 3u64] == 255u8
+        c = c + 1u64
+    }
+    // One full untouched cell via slice: every byte (0,0,0,255).
+    let back = Vec.new<u8>()
+    let got = atlas_slice(atlas.view_of(), side, 5u64, mut back)
+    assert got == ATLAS_TILE * ATLAS_TILE
+    assert back.len() == ATLAS_TILE * ATLAS_TILE * 4u64
+    let bad = 0u64
+    let k = 0u64
+    while k < back.len() {
+        let want = if k % 4u64 == 3u64 { 255u8 } else { 0u8 }
+        if back[k] != want { bad = bad + 1u64 }
+        k = k + 1u64
+    }
+    assert bad == 0u64
+    // Out-of-range tile ids refuse cleanly across a spread of values (return 0,
+    // out untouched - atlas.blood:28).
+    let junk = Vec.new<u8>()
+    assert atlas_slice(atlas.view_of(), side, 64u64, mut junk) == 0u64 && junk.len() == 0u64
+    assert atlas_slice(atlas.view_of(), side, 65u64, mut junk) == 0u64 && junk.len() == 0u64
+    assert atlas_slice(atlas.view_of(), side, 1000u64, mut junk) == 0u64 && junk.len() == 0u64
+    assert atlas_slice(atlas.view_of(), side, 0xFFFFFFFFFFFFFFFFu64, mut junk) == 0u64 && junk.len() == 0u64
+    // (b) Malformed LEADING tile: a short tile at index 0 is skipped; cell 0
+    // stays black and the good tile at index 1 lands in cell 1 - placement
+    // keys off the INPUT index, so later tiles do NOT shift down
+    // (atlas.blood:62-66).
+    let good = atp_solid_tile(200u8, 0u8, 0u8, 255u8)
+    let short = Vec.new<u8>()
+    let si = 0u64
+    while si < ATLAS_TILE * ATLAS_TILE * 4u64 - 1u64 {
+        short.push(1u8)
+        si = si + 1u64
+    }
+    let tiles = Vec.new<Vec<u8>>()
+    tiles.push(short)
+    tiles.push(good.clone())
+    let atlas2 = Vec.new<u8>()
+    let n2 = atlas_pack_rgba(tiles, mut atlas2)
+    assert n2 == ATLAS_TILE * ATLAS_TILE
+    assert atlas2.len() == side * side * 4u64
+    let pi0 = atp_cell_base(0u64)
+    assert atlas2[pi0] == 0u8 && atlas2[pi0 + 3u64] == 255u8
+    let b1 = Vec.new<u8>()
+    let g1 = atlas_slice(atlas2.view_of(), side, 1u64, mut b1)
+    assert g1 == ATLAS_TILE * ATLAS_TILE
+    let mism1 = 0u64
+    let k1 = 0u64
+    while k1 < b1.len() {
+        if b1[k1] != good[k1] { mism1 = mism1 + 1u64 }
+        k1 = k1 + 1u64
+    }
+    assert mism1 == 0u64
+    // (c) Oversized tile (4097 bytes) is skipped by the same exact-length gate.
+    let big = Vec.new<u8>()
+    let bi = 0u64
+    while bi < ATLAS_TILE * ATLAS_TILE * 4u64 + 1u64 {
+        big.push(2u8)
+        bi = bi + 1u64
+    }
+    let tiles2 = Vec.new<Vec<u8>>()
+    tiles2.push(big)
+    tiles2.push(good.clone())
+    let atlas3 = Vec.new<u8>()
+    let n3 = atlas_pack_rgba(tiles2, mut atlas3)
+    assert n3 == ATLAS_TILE * ATLAS_TILE
+    let pi0b = atp_cell_base(0u64)
+    assert atlas3[pi0b] == 0u8 && atlas3[pi0b + 1u64] == 0u8 && atlas3[pi0b + 2u64] == 0u8 && atlas3[pi0b + 3u64] == 255u8
+    // (d) 65 well-formed tiles: only the first 64 pack (ti < 64 gate,
+    // atlas.blood:64); return caps at 64*1024 and the buffer stays 256x256.
+    // Structured payloads (non-constant) so a stride bug cannot hide.
+    let tiles3 = Vec.new<Vec<u8>>()
+    let ti3 = 0u64
+    while ti3 < 65u64 {
+        tiles3.push(atp_struct_tile(ti3))
+        ti3 = ti3 + 1u64
+    }
+    let atlas4 = Vec.new<u8>()
+    let n4 = atlas_pack_rgba(tiles3, mut atlas4)
+    assert n4 == 64u64 * ATLAS_TILE * ATLAS_TILE
+    assert atlas4.len() == side * side * 4u64
+    // Last ACCEPTED cell (63) recovers element-wise from a rebuilt payload;
+    // the rejected 65th tile landed nowhere.
+    let b63 = Vec.new<u8>()
+    let g63 = atlas_slice(atlas4.view_of(), side, 63u64, mut b63)
+    assert g63 == ATLAS_TILE * ATLAS_TILE
+    let want63 = atp_struct_tile(63u64)
+    let mism63 = 0u64
+    let k63 = 0u64
+    while k63 < b63.len() {
+        if b63[k63] != want63[k63] { mism63 = mism63 + 1u64 }
+        k63 = k63 + 1u64
+    }
+    assert mism63 == 0u64
+    // First cell (0) too - anchors the other end of the accepted range.
+    let b0 = Vec.new<u8>()
+    let g0 = atlas_slice(atlas4.view_of(), side, 0u64, mut b0)
+    assert g0 == ATLAS_TILE * ATLAS_TILE
+    let want0 = atp_struct_tile(0u64)
+    let mism0 = 0u64
+    let k0 = 0u64
+    while k0 < b0.len() {
+        if b0[k0] != want0[k0] { mism0 = mism0 + 1u64 }
+        k0 = k0 + 1u64
+    }
+    assert mism0 == 0u64
+    // (e) Slice APPENDS to a non-empty out (no clear - atlas.blood:36-39):
+    // prior bytes survive, result grows by exactly one cell, return is still
+    // the texel count (there is no capacity refusal: Vec grows on demand).
+    let pre = Vec.new<u8>()
+    pre.push(7u8); pre.push(8u8); pre.push(9u8)
+    let got2 = atlas_slice(atlas4.view_of(), side, 0u64, mut pre)
+    assert got2 == ATLAS_TILE * ATLAS_TILE
+    assert pre.len() == 3u64 + ATLAS_TILE * ATLAS_TILE * 4u64
+    assert pre[0] == 7u8 && pre[1] == 8u8 && pre[2] == 9u8
+    let mism_pre = 0u64
+    let kp = 0u64
+    while kp < want0.len() {
+        if pre[3u64 + kp] != want0[kp] { mism_pre = mism_pre + 1u64 }
+        kp = kp + 1u64
+    }
+    assert mism_pre == 0u64
+    // (f) Width trust: the kernel TRUSTS `aw` (atlas.blood:35). A wrong but
+    // in-bounds width stays silent and yields wrapped-row content - pinned as
+    // "differs from the true-width slice". Reads PAST the buffer end would hit
+    // bounds-checked [u8] indexing and trap loudly (fail-closed); that lane is
+    // documented, not asserted, because a trap fails the test.
+    let ref0 = Vec.new<u8>()
+    let gr0 = atlas_slice(atlas4.view_of(), side, 0u64, mut ref0)
+    assert gr0 == ATLAS_TILE * ATLAS_TILE
+    let wrong = Vec.new<u8>()
+    let gw = atlas_slice(atlas4.view_of(), 128u64, 0u64, mut wrong)
+    assert gw == ATLAS_TILE * ATLAS_TILE
+    assert wrong.len() == ATLAS_TILE * ATLAS_TILE * 4u64
+    let diff = 0u64
+    let kw = 0u64
+    while kw < wrong.len() {
+        if wrong[kw] != ref0[kw] { diff = diff + 1u64 }
+        kw = kw + 1u64
+    }
+    assert diff > 0u64
+    let _ = dbg(diff)
+}
+
+test "prop: synth_atlas structure: length, flat cells, white cell 11, glow cell 7, double-run identity" {
+    let a = synth_atlas()
+    // Documented dimensions: 256x256 RGBA8 = 262144 bytes (atlas.blood:3-8).
+    assert a.len() == ATLAS_PX.to_u64() * ATLAS_PX.to_u64() * 4u64
+    // Flat colour cells expand atlas_tile_color over the whole cell
+    // (atlas.blood:107-108): cell 0 (player gold), 6 (enemy red), 10 (crate).
+    let m0 = atp_cell_flat_mism(a, 0u64, 232u8, 184u8, 64u8, 255u8)
+    assert m0 == 0u64
+    let m6 = atp_cell_flat_mism(a, 6u64, 242u8, 80u8, 80u8, 255u8)
+    assert m6 == 0u64
+    let m10 = atp_cell_flat_mism(a, 10u64, 150u8, 110u8, 70u8, 255u8)
+    assert m10 == 0u64
+    // Cell 11 (font/glow): solid white everywhere (atlas.blood:98-100).
+    let m11 = atp_cell_flat_mism(a, 11u64, 255u8, 255u8, 255u8, 255u8)
+    assert m11 == 0u64
+    // Cell 7 (radial glow): RGB stays 255 everywhere; alpha is the squared
+    // radial falloff - 0 at the corners (d > 1, atlas.blood:102) and the
+    // observed truncated value at the cell centre. Strided cell walk.
+    let rgb_bad = 0u64
+    let p7 = 0u64
+    while p7 < ATLAS_TILE * ATLAS_TILE {
+        let yy = p7 / ATLAS_TILE
+        let xx = p7 % ATLAS_TILE
+        let pi = atp_cell_texel(7u64, xx, yy)
+        if a[pi] != 255u8 { rgb_bad = rgb_bad + 1u64 }
+        if a[pi + 1u64] != 255u8 { rgb_bad = rgb_bad + 1u64 }
+        if a[pi + 2u64] != 255u8 { rgb_bad = rgb_bad + 1u64 }
+        p7 = p7 + 1u64
+    }
+    assert rgb_bad == 0u64
+    // Corner texels: d = sqrt(15.5^2 + 15.5^2)/16 ~ 1.37 > 1 -> alpha 0 EXACT.
+    assert a[atp_cell_texel(7u64, 0u64, 0u64) + 3u64] == 0u8
+    assert a[atp_cell_texel(7u64, ATLAS_TILE - 1u64, ATLAS_TILE - 1u64) + 3u64] == 0u8
+    // Centre texel (cell-local 16,16): observed falloff value, pinned EXACT.
+    let centre_alpha = a[atp_cell_texel(7u64, 16u64, 16u64) + 3u64]
+    assert centre_alpha == 232u8
+    // Double-run identity: the generator is pure - two runs are byte-identical.
+    let b = synth_atlas()
+    assert b.len() == a.len()
+    let mism = 0u64
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { mism = mism + 1u64 }
+        i = i + 1u64
+    }
+    assert mism == 0u64
+    let _ = dbg(centre_alpha)
+}
+
+test "prop: atlas pack is byte-identical across double runs for identical seeds" {
+    // Same seed -> same tile set -> byte-identical packed buffers (element-wise).
+    let seeds: [u64; 3] = [777u64, 778u64, 779u64]
+    let ns = 3u64
+    let s = 0u64
+    while s < ns {
+        let seed = seeds[s]
+        let tiles_a = atp_build_seeded_tiles(seed)
+        let tiles_b = atp_build_seeded_tiles(seed)
+        let buf_a = Vec.new<u8>()
+        let ra = atlas_pack_rgba(tiles_a, mut buf_a)
+        let buf_b = Vec.new<u8>()
+        let rb = atlas_pack_rgba(tiles_b, mut buf_b)
+        assert ra == rb
+        assert buf_a.len() == buf_b.len()
+        let mism = 0u64
+        let i = 0u64
+        while i < buf_a.len() {
+            if buf_a[i] != buf_b[i] { mism = mism + 1u64 }
+            i = i + 1u64
+        }
+        assert mism == 0u64
+        s = s + 1u64
+    }
+}
+
+test "prop: atlas fuzz batch guards: multi-tile packs, round-trips, edge refusals, synth generation all exercised" {
+    // Cross-lane non-vacuity for the whole batch: at least one multi-tile pack,
+    // at least one round-trip recovery per seed, both edge-contract lanes, and
+    // one synth_atlas generation - all with loud asserts.
+    let seeds: [u64; 2] = [4242u64, 4243u64]
+    let ns = 2u64
+    let multi_seen = 0u64
+    let recovered_seen = 0u64
+    let s = 0u64
+    while s < ns {
+        let (rec, m) = atp_roundtrip_seed(seeds[s])
+        recovered_seen = recovered_seen + rec
+        multi_seen = multi_seen + m
+        s = s + 1u64
+    }
+    // Edge contracts exercised in this batch: empty-list pack + OOB refusal.
+    let edge_seen = 0u64
+    let empty = Vec.new<Vec<u8>>()
+    let ebuf = Vec.new<u8>()
+    let en = atlas_pack_rgba(empty, mut ebuf)
+    if en == 0u64 && ebuf.len() == (ATLAS_N * ATLAS_TILE) * (ATLAS_N * ATLAS_TILE) * 4u64 { edge_seen = edge_seen + 1u64 }
+    let junk = Vec.new<u8>()
+    if atlas_slice(ebuf.view_of(), ATLAS_N * ATLAS_TILE, 64u64, mut junk) == 0u64 && junk.len() == 0u64 { edge_seen = edge_seen + 1u64 }
+    // Synth generation exercised.
+    let sa = synth_atlas()
+    let synth_ok = if sa.len() == ATLAS_PX.to_u64() * ATLAS_PX.to_u64() * 4u64 { 1u64 } else { 0u64 }
+    assert multi_seen >= 1u64
+    assert recovered_seen >= ns
+    assert edge_seen == 2u64
+    assert synth_ok == 1u64
+    let _ = dbg(multi_seen)
+    let _ = dbg(recovered_seen)
+    let _ = dbg(edge_seen)
+    let _ = dbg(synth_ok)
+}
