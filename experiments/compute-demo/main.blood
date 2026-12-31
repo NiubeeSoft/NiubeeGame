@@ -138,6 +138,10 @@ const SK_VIEW_ARTIFACT: str = "/tmp/compute-demo-skinview.bin"
 /// (BGRA bytes of the F0 two-quad render - the lit/unlit pair) + the depth-
 /// phase readback state; cross-run byte-identity pinned by the check script.
 const SK7_ARTIFACT: str = "/tmp/compute-demo-skinshade.bin"
+/// Skinning shadow-slot section (Arc C deepening part 8): the SHADOWED witness
+/// frame (BGRA bytes of the caster-over-receiver render - the dyadic-exact
+/// shadow boundary); cross-run byte-identity pinned by the check script.
+const SK8_ARTIFACT: str = "/tmp/compute-demo-skinshadow.bin"
 
 pub fn main() -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
     // Entry points cannot list extern host services in needs; provide them
@@ -2090,6 +2094,248 @@ fn run() -> u8 needs { std.sys.Fs, niubee.host.NiubeeHost, niubee.host.NiubeeRen
             return 1u8
         }
         dbg("compute-demo: skinshade invalid input refused")
+    }
+
+    // ---- SK-P8: skinning shadow-slot variant (Arc C deepening part 8) --------
+    // The R132 arc priced the shadow-slot binding shape as feasible-but-
+    // deferred; this section witnesses the part-8 landing: hd_compute_skin_render
+    // now samples the engine's SHARED slot-0 shadow map (the fs_mesh composition
+    // verbatim - c = albedo * (ambient + (1-ambient) * lam) * sh), with the
+    // light-space position riding the uniform's lvp field (uploaded from the
+    // standing slot-0 shadow state) and the comparison bias riding the SHARED
+    // BiasU (uploaded per draw from the standing slot-0 knob). ALWAYS-ON (no
+    // knob): neutrality comes from the all-lit degeneration (factor 1.0 ->
+    // c * 1.0 = c BYTE-EXACT). Witness design (the P0 probe record - dyadic-
+    // exact, penumbra-free): the AXIS-ALIGNED shadow light L=(0,0,1); a caster
+    // quad at z=2.5 over a skinned receiver at z=0.5 casts a shadow whose
+    // light-space footprint EQUALS the caster's world xy EXACTLY (parallel
+    // projection along Z) -> a dyadic-exact screen-space boundary. Shading:
+    // albedo (1.0,0.6,0.2), ambient 0.25, light (0,0,1), normal (0,0,1) ->
+    // lam=1 -> LIT (255,153,51), SHADOWED (0,0,0) - every byte EXACT.
+    // Phases: SK8a ALL-LIT DEGENERATION (the receiver renders under an all-lit
+    // map -> the shadow-region probe reads FULL LIT - the neutrality mechanism);
+    // SK8b SHADOW WITNESS (render the caster, re-render the receiver -> the
+    // shadow-region probe reads BLACK, the lit probes stay LIT); SK8c determinism
+    // (twin renders byte-identical) + the shadowed-frame artifact.
+    {
+        // The axis-aligned shadow light (the set clears the map all-lit - the
+        // SK8a precondition).
+        let sk8slight = Vec.new<f32>()
+        sk8slight.push(0.0f32)
+        sk8slight.push(0.0f32)
+        sk8slight.push(1.0f32)
+        if !niubee.host.hd_shadow_set_light(sk8slight.view_of()) {
+            dbg("compute-demo: skinshadow set-light refused")
+            return 1u8
+        }
+        // The receiver: ONE skinned quad (single bone, identity pose), stride-8
+        // mesh layout (pos3+nrm3+uv2). x[-2,2] y[-0.5,1.5] z=0.5 (main-view
+        // depth 0.5 EXACT), normal (0,0,1). PERIMETER order BL,BR,TR,TL.
+        let sk8nv = 4u64
+        let sk8ni = 6u64
+        let sk8nj = 1u64
+        let sk8verts = Vec.filled<f32>(sk8nv * 8u64, 0.0f32)
+        let sk8attrs = Vec.filled<f32>(sk8nv * 8u64, 0.0f32)
+        let sk8invbind = Vec.filled<f32>(sk8nj * 16u64, 0.0f32)
+        let sk8idx = Vec.new<u16>()
+        {
+            let sk8xs = Vec.new<f32>()
+            sk8xs.push(-2.0f32)
+            sk8xs.push(2.0f32)
+            let sk8ys = Vec.new<f32>()
+            sk8ys.push(-0.5f32)
+            sk8ys.push(1.5f32)
+            // PERIMETER order BL,BR,TR,TL: (x0,y0),(x1,y0),(x1,y1),(x0,y1).
+            let p = 0u64
+            while p < 4u64 {
+                let vi = p
+                let cx = if p == 1u64 || p == 2u64 { 1u64 } else { 0u64 }
+                let ry = if p >= 2u64 { 1u64 } else { 0u64 }
+                sk8verts[vi * 8u64] = sk8xs[cx]
+                sk8verts[vi * 8u64 + 1u64] = sk8ys[ry]
+                sk8verts[vi * 8u64 + 2u64] = 0.5f32
+                sk8verts[vi * 8u64 + 5u64] = 1.0f32   // normal (0,0,1)
+                sk8attrs[vi * 8u64] = 1.0f32          // w0 = 1
+                sk8attrs[vi * 8u64 + 4u64] = 0.0f32   // b0 = 0
+                p = p + 1u64
+            }
+            let sk8six = Vec.new<u16>()
+            sk8six.push(0u16)
+            sk8six.push(1u16)
+            sk8six.push(2u16)
+            sk8six.push(0u16)
+            sk8six.push(2u16)
+            sk8six.push(3u16)
+            let i8 = 0u64
+            while i8 < sk8ni {
+                sk8idx.push(sk8six[i8])
+                i8 = i8 + 1u64
+            }
+        }
+        // Inverse-bind + pose: single identity bone.
+        sk8invbind[0u64] = 1.0f32
+        sk8invbind[5u64] = 1.0f32
+        sk8invbind[10u64] = 1.0f32
+        sk8invbind[15u64] = 1.0f32
+        let sk8pose = Vec.filled<f32>(sk8nj * 16u64, 0.0f32)
+        sk8pose[0u64] = 1.0f32
+        sk8pose[5u64] = 1.0f32
+        sk8pose[10u64] = 1.0f32
+        sk8pose[15u64] = 1.0f32
+        // Shading params + the render VP (the scale-only convention).
+        let sk8light = Vec.new<f32>()
+        sk8light.push(0.0f32)
+        sk8light.push(0.0f32)
+        sk8light.push(1.0f32)
+        let sk8amb = 0.25f32
+        let sk8alb = Vec.new<f32>()
+        sk8alb.push(1.0f32)
+        sk8alb.push(0.6f32)
+        sk8alb.push(0.2f32)
+        sk8alb.push(1.0f32)
+        let sk8vp = Vec.filled<f32>(16u64, 0.0f32)
+        sk8vp[0u64] = 0.4f32
+        sk8vp[5u64] = 0.4f32
+        sk8vp[10u64] = 1.0f32
+        sk8vp[13u64] = -0.6f32
+        sk8vp[15u64] = 1.0f32
+        // SK8a: setup + pose + the ALL-LIT DEGENERATION witness. The map is
+        // all-lit (set-light cleared it; no shadow render yet) -> the factor
+        // reads 1.0 everywhere -> the shadow-region probe reads the FULL LIT
+        // bytes (identical to the unshadowed pipeline's output).
+        if !niubee.host.hd_compute_skin_setup(sk8verts.view_of(), sk8attrs.view_of(), sk8invbind.view_of(), sk8idx.view_of()) {
+            dbg("compute-demo: skinshadow setup refused")
+            return 1u8
+        }
+        if !niubee.host.hd_compute_skin_pose(sk8pose.view_of()) {
+            dbg("compute-demo: skinshadow pose refused")
+            return 1u8
+        }
+        if !niubee.host.hd_compute_skin_render(sk8vp.view_of(), sk8alb.view_of(), sk8light.view_of(), sk8amb, 1) {
+            dbg("compute-demo: skinshadow render (all-lit) refused")
+            return 1u8
+        }
+        if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+            dbg("compute-demo: skinshadow composite (all-lit) failed")
+            return 1u8
+        }
+        let npxs8 = niubee.host.NiubeeHost.nh_pixel_bytes()
+        let sk8frA = Vec.filled<u8>(npxs8, 0u8)
+        niubee.host.NiubeeHost.nh_copy_pixels(mut sk8frA)
+        // Probe pixels: the shadow footprint x[-1,0] y[0,1] maps to px[19,32)
+        // py(38,51]; SHADOWED probe (26,45); LIT probes (44,44) and (10,44).
+        let s8aoff = (45u64 * CI_W + 26u64) * 4u64
+        let s8loff = (44u64 * CI_W + 44u64) * 4u64
+        dbg("compute-demo: skinshadow all-lit shadowpos=(${sk8frA[s8aoff + 2u64]},${sk8frA[s8aoff + 1u64]},${sk8frA[s8aoff]},${sk8frA[s8aoff + 3u64]})")
+        if !(sk8frA[s8aoff + 2u64] == 255u8 && sk8frA[s8aoff + 1u64] == 153u8 && sk8frA[s8aoff] == 51u8 && sk8frA[s8aoff + 3u64] == 255u8) {
+            dbg("compute-demo: skinshadow all-lit degeneration broken")
+            return 1u8
+        }
+        if !(sk8frA[s8loff + 2u64] == 255u8 && sk8frA[s8loff + 1u64] == 153u8 && sk8frA[s8loff] == 51u8) {
+            dbg("compute-demo: skinshadow all-lit lit-region broken")
+            return 1u8
+        }
+        dbg("compute-demo: skinshadow all-lit degeneration exact (factor 1.0 -> full LIT)")
+        // SK8b: THE SHADOW WITNESS. Render the caster (mesh-lane stride-8 format,
+        // quad x[-1,0] y[0,1] z=2.5, CCW-from-+Z winding) into the shadow map,
+        // then re-draw the receiver. The shadow-region probe must read BLACK
+        // (factor 0); the lit probes stay (255,153,51).
+        let sk8caster = Vec.filled<f32>(4u64 * 8u64, 0.0f32)
+        {
+            let sk8cxs = Vec.new<f32>()
+            sk8cxs.push(-1.0f32)
+            sk8cxs.push(0.0f32)
+            let sk8cys = Vec.new<f32>()
+            sk8cys.push(0.0f32)
+            sk8cys.push(1.0f32)
+            let p8 = 0u64
+            while p8 < 4u64 {
+                let cx = if p8 == 1u64 || p8 == 2u64 { 1u64 } else { 0u64 }
+                let ry = if p8 >= 2u64 { 1u64 } else { 0u64 }
+                sk8caster[p8 * 8u64] = sk8cxs[cx]
+                sk8caster[p8 * 8u64 + 1u64] = sk8cys[ry]
+                sk8caster[p8 * 8u64 + 2u64] = 2.5f32
+                sk8caster[p8 * 8u64 + 5u64] = 1.0f32
+                p8 = p8 + 1u64
+            }
+        }
+        let sk8ci = Vec.new<u16>()
+        sk8ci.push(0u16)
+        sk8ci.push(1u16)
+        sk8ci.push(2u16)
+        sk8ci.push(0u16)
+        sk8ci.push(2u16)
+        sk8ci.push(3u16)
+        let sk8vo = Vec.new<u64>()
+        sk8vo.push(0u64)
+        let sk8vn = Vec.new<u64>()
+        sk8vn.push(4u64)
+        let sk8io = Vec.new<u64>()
+        sk8io.push(0u64)
+        let sk8in = Vec.new<u64>()
+        sk8in.push(6u64)
+        if !niubee.host.hd_shadow_render(sk8caster.view_of(), 4u64, sk8ci.view_of(), 6u64,
+                                         sk8vo.view_of(), sk8vn.view_of(), sk8io.view_of(), sk8in.view_of(), 1u64, 1) {
+            dbg("compute-demo: skinshadow caster render refused")
+            return 1u8
+        }
+        if !niubee.host.hd_compute_skin_render(sk8vp.view_of(), sk8alb.view_of(), sk8light.view_of(), sk8amb, 1) {
+            dbg("compute-demo: skinshadow render (shadowed) refused")
+            return 1u8
+        }
+        if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+            dbg("compute-demo: skinshadow composite (shadowed) failed")
+            return 1u8
+        }
+        let sk8frB = Vec.filled<u8>(npxs8, 0u8)
+        niubee.host.NiubeeHost.nh_copy_pixels(mut sk8frB)
+        dbg("compute-demo: skinshadow shadowed shadowpos=(${sk8frB[s8aoff + 2u64]},${sk8frB[s8aoff + 1u64]},${sk8frB[s8aoff]},${sk8frB[s8aoff + 3u64]}) litpos=(${sk8frB[s8loff + 2u64]},${sk8frB[s8loff + 1u64]},${sk8frB[s8loff]},${sk8frB[s8loff + 3u64]})")
+        if !(sk8frB[s8aoff + 2u64] == 0u8 && sk8frB[s8aoff + 1u64] == 0u8 && sk8frB[s8aoff] == 0u8) {
+            dbg("compute-demo: skinshadow shadowed probe broken (shadow not applied?)")
+            return 1u8
+        }
+        if !(sk8frB[s8loff + 2u64] == 255u8 && sk8frB[s8loff + 1u64] == 153u8 && sk8frB[s8loff] == 51u8) {
+            dbg("compute-demo: skinshadow lit probe broken (boundary containment?)")
+            return 1u8
+        }
+        // Non-vacuity: the frame CHANGED vs the all-lit frame (the shadow region).
+        let sk8chg = sk_frame_diff(sk8frA.view_of(), sk8frB.view_of(), npxs8)
+        dbg("compute-demo: skinshadow changed=${sk8chg}")
+        if sk8chg == 0u64 {
+            dbg("compute-demo: skinshadow shadow vacuous")
+            return 1u8
+        }
+        dbg("compute-demo: skinshadow shadow oracle exact (shadowed BLACK + lit LIT)")
+        // SK8c: determinism (twin renders byte-identical) + the artifact.
+        if !niubee.host.hd_compute_skin_render(sk8vp.view_of(), sk8alb.view_of(), sk8light.view_of(), sk8amb, 1) {
+            dbg("compute-demo: skinshadow twin render refused")
+            return 1u8
+        }
+        if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+            dbg("compute-demo: skinshadow twin composite failed")
+            return 1u8
+        }
+        let sk8frC = Vec.filled<u8>(npxs8, 0u8)
+        niubee.host.NiubeeHost.nh_copy_pixels(mut sk8frC)
+        let sk8tdiff = sk_frame_diff(sk8frB.view_of(), sk8frC.view_of(), npxs8)
+        dbg("compute-demo: skinshadow determinism diff=${sk8tdiff}")
+        if sk8tdiff != 0u64 {
+            dbg("compute-demo: skinshadow determinism broken")
+            return 1u8
+        }
+        // The shadowed-frame artifact (cross-run byte-identity).
+        std.sys.Fs.write(SK8_ARTIFACT, sk8frB)?
+        dbg("compute-demo: wrote ${SK8_ARTIFACT}")
+        // State restore (hygiene): the default light (the set clears the map
+        // all-lit - the documented pre-shadow-render state).
+        let sk8dlight = Vec.new<f32>()
+        sk8dlight.push(0.25f32)
+        sk8dlight.push(0.25f32)
+        sk8dlight.push(1.0f32)
+        if !niubee.host.hd_shadow_set_light(sk8dlight.view_of()) {
+            dbg("compute-demo: skinshadow restore-light refused")
+            return 1u8
+        }
     }
 
     // ---- Raw artifact (LE f32 bits of the output buffer; cross-run identity).

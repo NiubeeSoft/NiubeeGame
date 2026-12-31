@@ -96,6 +96,22 @@
 #     battery (bad light length / clear_first=2 refuse at the local gates), and
 #     the skinshade view artifact (/tmp/compute-demo-skinshade.bin 16384 bytes
 #     BGRA - the F0 lit/unlit frame) BYTE-IDENTICAL across runs;
+#   - the SKINNING-SHADOW-SLOT section (Arc C deepening part 8 - the skinning
+#     shadow-slot variant: hd_compute_skin_render now samples the engine's
+#     SHARED slot-0 shadow map - the fs_mesh composition verbatim - with the
+#     light-space position riding the uniform's lvp field and the comparison
+#     bias riding the SHARED BiasU uploaded per draw from the standing slot-0
+#     knob; ALWAYS-ON, no knob) holds: the ALL-LIT DEGENERATION witness (the
+#     receiver renders under an all-lit map -> the shadow-region probe reads
+#     FULL LIT (255,153,51,255) - factor 1.0 -> c * 1.0 = c BYTE-EXACT, the
+#     neutrality mechanism), the SHADOW WITNESS on the dyadic-exact design
+#     (axis-aligned shadow light L=(0,0,1); caster quad z=2.5 over skinned
+#     receiver z=0.5 -> the shadow's light-space footprint EQUALS the caster's
+#     world xy EXACTLY): shadowed probe (0,0,0,255) + lit probes (255,153,51,
+#     255) EXACT + changed=507 non-vacuous + boundary containment, the twin-
+#     render determinism diff=0, and the skinshadow view artifact
+#     (/tmp/compute-demo-skinshadow.bin 16384 bytes BGRA - the shadowed frame)
+#     BYTE-IDENTICAL across runs;
 #   - the PART-4 section (Arc C deepening part 4 - the TILED COVERAGE pass +
 #     the indirect dispatch) holds: the cover-view-before-cover refusal (U2
 #     form; the pre-seed forms are pinned host-side by the zpre run), the
@@ -249,7 +265,14 @@ for w in \
   "compute-demo: skinshade overlap-kept=true" \
   "compute-demo: skinshade depth-readback count=4096" \
   "compute-demo: skinshade depth overlap=0.25 strip=0.5 bg=1.0" \
-  "compute-demo: skinshade invalid input refused"; do
+  "compute-demo: skinshade invalid input refused" \
+  "compute-demo: skinshadow all-lit shadowpos=(255,153,51,255)" \
+  "compute-demo: skinshadow all-lit degeneration exact (factor 1.0 -> full LIT)" \
+  "compute-demo: skinshadow shadowed shadowpos=(0,0,0,255) litpos=(255,153,51,255)" \
+  "compute-demo: skinshadow changed=507" \
+  "compute-demo: skinshadow shadow oracle exact (shadowed BLACK + lit LIT)" \
+  "compute-demo: skinshadow determinism diff=0" \
+  "compute-demo: wrote /tmp/compute-demo-skinshadow.bin"; do
   if ! grep -q "$w" "$WORK/run1.log"; then
     echo "FAIL: witness '$w' missing from run 1"
     exit 1
@@ -358,6 +381,18 @@ if [ "$(wc -c < /tmp/compute-demo-skinshade.bin | tr -d ' ')" != "16384" ]; then
   exit 1
 fi
 cp /tmp/compute-demo-skinshade.bin "$WORK/skinshade1.bin"
+# Part-8 artifacts: skinning shadow-slot SHADOWED view (caster-over-receiver
+# frame with dyadic-exact shadow boundary; 64*64*4 = 16384 BGRA bytes;
+# cross-run byte-identity below).
+if [ ! -f /tmp/compute-demo-skinshadow.bin ]; then
+  echo "FAIL: skinshadow view artifact missing"
+  exit 1
+fi
+if [ "$(wc -c < /tmp/compute-demo-skinshadow.bin | tr -d ' ')" != "16384" ]; then
+  echo "FAIL: skinshadow view artifact wrong size"
+  exit 1
+fi
+cp /tmp/compute-demo-skinshadow.bin "$WORK/skinshadow1.bin"
 
 echo "== compute-demo: run 2 (artifact-level determinism) =="
 env "$LIBENV_VAR=$REPO/$VENDOR_DIR/lib" "$WORK/compute-demo" > "$WORK/run2.log" 2>&1
@@ -375,6 +410,7 @@ cp /tmp/compute-demo-coview.bin "$WORK/coview2.bin"
 cp /tmp/compute-demo-skin.bin "$WORK/skin2.bin"
 cp /tmp/compute-demo-skinview.bin "$WORK/skinview2.bin"
 cp /tmp/compute-demo-skinshade.bin "$WORK/skinshade2.bin"
+cp /tmp/compute-demo-skinshadow.bin "$WORK/skinshadow2.bin"
 if ! cmp -s "$WORK/demo1.bin" "$WORK/demo2.bin"; then
   echo "FAIL: raw artifact differs across runs (non-deterministic output)"
   exit 1
@@ -411,5 +447,9 @@ if ! cmp -s "$WORK/skinshade1.bin" "$WORK/skinshade2.bin"; then
   echo "FAIL: skinshade view artifact differs across runs (non-deterministic shaded skinning render)"
   exit 1
 fi
+if ! cmp -s "$WORK/skinshadow1.bin" "$WORK/skinshadow2.bin"; then
+  echo "FAIL: skinshadow view artifact differs across runs (non-deterministic shadow-slot render)"
+  exit 1
+fi
 
-echo "compute-demo-check: ALL GREEN (native $OS; raw LE-f32 + interop BGRA + particle state/view + indirect state/coverage view + skin state/view + skinshade view artifacts byte-identical across runs)"
+echo "compute-demo-check: ALL GREEN (native $OS; raw LE-f32 + interop BGRA + particle state/view + indirect state/coverage view + skin state/view + skinshade view + skinshadow view artifacts byte-identical across runs)"

@@ -995,35 +995,37 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
             }
             ci = ci + 1u64
         }
-        // Phase 2a: box-lane block-normal sweep (per body ascending;
-        // joint-free pairs only - the B15 routing gate).
+        // Phase 2a: box-lane block-normal sweep (per body ascending). R133
+        // MERGE: jointed bodies ENTER the block system and their DISTANCE-joint
+        // radial rows join the same coupled assembly (the two-lane economics
+        // removed - see the merge banner).
         if rb_block_normal_sweep(mut w, mut contacts) { applied = true }
-        // Phase 2b: the LEGACY sequential solver for jointed-endpoint
-        // contacts (list order) - the measured block+joint alternation
-        // instability excludes them from the block system (see the legacy
-        // lane's doc). Every box-lane contact takes EXACTLY ONE normal lane
-        // per pass (2a xor 2b), so no contact double-solves.
-        let li = 0u64
-        while li < contacts.len() {
-            if (contacts[li].kind > 2u64) && rb_contact_jointed(w, contacts[li]) {
-                if rb_solve_box_contact(mut w, mut contacts, li) { applied = true }
-            }
-            li = li + 1u64
-        }
-        // Phase 3: box-lane friction pass for the BLOCK-solved (joint-free)
-        // contacts only (list order); the legacy lane carries its own
-        // friction internally, so jointed contacts are excluded here.
+        // Phase 2b REMOVED (R133): the legacy sequential lane for jointed-
+        // endpoint contacts is gone - those contacts now take the block sweep
+        // (phase 2a) exactly like joint-free ones. The B15 alternation
+        // instability it guarded against is closed at the source: the joint
+        // rows it alternated with are INSIDE the block now, not post-hoc.
+        // Phase 3: box-lane friction pass for ALL block-solved contacts (list
+        // order). R133: jointed contacts are included now (the legacy lane that
+        // carried their internal friction is removed), so every box contact
+        // takes block-normal (2a) + this friction pass uniformly.
         let fi = 0u64
         while fi < contacts.len() {
-            if (contacts[fi].kind > 2u64) && (!rb_contact_jointed(w, contacts[fi])) {
+            if contacts[fi].kind > 2u64 {
                 if rb_friction_lane(mut w, mut contacts, fi) { applied = true }
             }
             fi = fi + 1u64
         }
-        // Phase 4: joints (insertion order).
+        // Phase 4: joints (insertion order). R133: the MERGED distance joints
+        // (rb_joint_merged - box-bodied rods) are solved INSIDE the block
+        // system (phase 2a) and are SKIPPED here; sphere-bodied distance joints
+        // keep this pass (the frozen-sphere mandate) and every hinge keeps it
+        // (its angular / motor / limit rows stay on the proven template lane).
         let jvi = 0u64
         while jvi < w.joints.len() {
-            if rb_solve_joint_velocity(mut w, jvi, dt) { applied = true }
+            if !rb_joint_merged(w, jvi) {
+                if rb_solve_joint_velocity(mut w, jvi, dt) { applied = true }
+            }
             jvi = jvi + 1u64
         }
         if !applied { it = budget }
@@ -1407,8 +1409,10 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
 /// harmless under the block solver's early exit; lowering it is a future
 /// economics round's decision. SPHERE KINDS KEEP THE CEILING UNTOUCHED
 /// (frozen path - sphere chains keep their sequential floor BY DESIGN, the
-/// documented structural exclusion); jointed-contact scenes keep the legacy
-/// lane's economics (phase 2b routing).
+/// documented structural exclusion). R133 UPDATE: jointed-contact scenes no
+/// longer keep the legacy lane's economics - the distance-joint rows AND the
+/// jointed-endpoint contacts merged INTO the block system (the phase-2b routing
+/// is removed); the measured payoff + scope live in the R133 stage banner.
 pub const RIGID_VEL_ITERS: u64 = 80u64
 
 /// Position-projection iterations per step. MEASURED (beta=0.2, g=20, dt=1/60):
@@ -1476,9 +1480,11 @@ pub const RB_BLOCK_DELTA_EPS: f32 = 1.0e-6f32
 /// depths and restitution biases, and within-step impulse accumulators.
 /// Kinds 7 = capsule-ground, 8 = capsule-static, 9 = capsule-sphere,
 /// 10 = capsule-capsule (B8) continue the scheme on the same multi-point
-/// lanes (kinds > 2 route through rb_solve_box_contact / rb_position_pass_box;
-/// the dynamic-partner sleeper checks extend to 9/10; kinds 7/8 take the
-/// static-friction lane). n points FROM the partner TOWARD body a in EVERY
+/// lanes (kinds > 2 velocity-route through the per-body block-normal sweep -
+/// R133: the distance-joint rows and jointed-endpoint contacts are included, the
+/// legacy rb_solve_box_contact lane is retired - and position-route through
+/// rb_position_pass_box; the dynamic-partner sleeper checks extend to 9/10;
+/// kinds 7/8 take the static-friction lane). n points FROM the partner TOWARD body a in EVERY
 /// kind; pen is the build-time maximum point depth (diagnostic lane).
 ///
 /// CONTACT IDENTITY (CONSUMED by the B5 warm-start cache): fid + the point's
@@ -2042,11 +2048,16 @@ fn rb_solve_contact_velocity(mut w: RigidWorld, c: RbContact) -> bool {
 // absorb structurally. STATICS contribute zero partner state (no endpoint).
 // SPHERE KINDS 0/1/2 NEVER ENTER THIS PATH (phase 1 keeps the frozen solver;
 // sphere-only worlds are byte-identical by construction - the block sweep
-// gathers zero rows). Joints stay post-hoc (phase 4, unchanged).
+// gathers zero rows). Joints stayed post-hoc (phase 4) AT B15 - SUPERSEDED by
+// R133: the distance-joint rows AND the jointed-endpoint contacts now join THIS
+// block system (the phase-2b legacy lane is retired; see the R133 stage banner).
 // ============================================================================
 
 /// No-partner sentinel for block rows (statics/ground endpoints).
 const RB_BLOCK_NO_PARTNER: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// No-joint sentinel for block rows' joint index (contact rows; R133 merge).
+const RB_BLOCK_NO_JOINT: u64 = 0xFFFFFFFFFFFFFFFFu64
 
 /// True for the dynamic-dynamic box-lane kinds (a body partner exists):
 /// mirrors rb_build_islands' union-edge set minus sphere-sphere (kind 0 is
@@ -2055,33 +2066,65 @@ fn rb_block_dyn_partner(kind: u64) -> bool {
     return (kind == 3u64) || (kind == 6u64) || (kind == 9u64) || (kind == 10u64)
 }
 
+/// R133 MERGE GATE: true when a joint's rows join the block system (phase 2a
+/// gathers them; phase 4 skips it). ONLY distance joints merge, and ONLY when
+/// NEITHER body side is a sphere - the FROZEN SPHERE PATH MANDATE keeps
+/// sphere-bodied joints on their current (phase-4) routing so sphere-world
+/// semantics stay bit-identical across the merge. A world anchor is a frozen
+/// point, not a body, and never blocks the merge. Hinges never merge (their
+/// angular / motor / limit rows keep the proven template lane - the
+/// anchor-preserving motor and inelastic limit kill are orthogonal to the
+/// block's linear-at-lever rows). This single predicate gates BOTH the block
+/// gather and the phase-4 skip, so the two lanes can never disagree about a
+/// joint's routing (no double-solve, no dropped row).
+fn rb_joint_merged(w: RigidWorld, ji: u64) -> bool {
+    let j = w.joints[ji]
+    if j.kind != RB_JOINT_DISTANCE { return false }
+    if w.bodies[j.a].shape == RB_SHAPE_SPHERE { return false }
+    if (j.b != RIGID_JOINT_WORLD) && (w.bodies[j.b].shape == RB_SHAPE_SPHERE) { return false }
+    return true
+}
+
 /// One block-normal row: the contact's point identity plus BOTH endpoint
 /// specs (the row is owner-independent - the same row serves either endpoint
-/// body's block). Size note (lint honesty): 72 bytes (three Vec3 + one f32
-/// payload = 40, plus the u64 pair/sentinel triple = 24, plus 8 bytes of
-/// u64-alignment padding - the large_copy_struct advice joins the
-/// pre-existing RbBody/RbCacheRec/RbContact/RbJoint class, documented not
-/// hidden) - private file-local scratch, never persisted; the endpoint
-/// duplication is what lets ONE assembled row serve both owners' blocks
-/// without re-derivation.
+/// body's block). Size note (lint honesty): 96 bytes post-R133 (three Vec3 +
+/// one f32 payload = 40, the u64 ci/pi/e0/e1/jidx/slot sextet = 48, plus
+/// padding - the large_copy_struct advice joins the pre-existing
+/// RbBody/RbCacheRec/RbContact/RbJoint class, documented not hidden; the three
+/// R133 merge fields cls/jidx/slot are what lifted it from 72) - private
+/// file-local scratch, never persisted; the endpoint duplication is what lets
+/// ONE assembled row serve both owners' blocks without re-derivation.
 @derive(Copy) struct RbBlockRow {
-    /// Contact index in this step's contact list.
+    /// Contact index in this step's contact list (cls == 0 only).
     ci: u64
-    /// Point slot within the contact's manifold.
+    /// Point slot within the contact's manifold (cls == 0 only).
     pi: u64
-    /// Contact normal (FROM partner TOWARD the a-side; the row direction).
+    /// Row direction: the contact normal (FROM partner TOWARD the a-side) for
+    /// a contact row, the anchor separation direction for a distance-joint row.
     d: Vec3
-    /// Target relative normal velocity (the contact's build-time bias).
+    /// Target relative normal velocity: the contact's build-time bias, or for a
+    /// joint row the soft-row target (-spring_bias; 0 for a rigid rod).
     target: f32
     /// Endpoint 0: the a-side body (sign +1 in the K assembly).
     e0: u64
-    /// Lever of the contact point on endpoint 0 (world point - center).
+    /// Lever of the constraint point on endpoint 0 (world point - center).
     r0: Vec3
     /// Endpoint 1: the b-side body (sign -1) or RB_BLOCK_NO_PARTNER for
-    /// statics/ground (no contribution, no reaction).
+    /// statics/ground/world-anchor (no contribution, no reaction).
     e1: u64
-    /// Lever of the contact point on endpoint 1 (valid when e1 != sentinel).
+    /// Lever of the constraint point on endpoint 1 (valid when e1 != sentinel).
     r1: Vec3
+    /// R133 row class: 0 = CONTACT row (accumulator contacts[ci].pn[pi],
+    /// one-sided accumulated clamp pn >= 0); 1 = DISTANCE-JOINT row (accumulator
+    /// joints[jidx].lam[slot], BILATERAL - no clamp). The joint row joins the
+    /// SAME coupled assembly (the linear-at-lever gradient is identical to a
+    /// contact's); only the accumulator location and the clamp differ.
+    cls: u64
+    /// Joint index (cls == 1 only; sentinel otherwise).
+    jidx: u64
+    /// Accumulator slot within joints[jidx].lam (cls == 1 only; the distance
+    /// row is slot 0).
+    slot: u64
 }
 
 /// Hand-rolled Cholesky solve of the symmetric positive-(semi)definite system
@@ -2159,14 +2202,16 @@ fn rb_block_normal_sweep(mut w: RigidWorld, mut contacts: Vec<RbContact>) -> boo
     let i = 0u64
     while i < w.bodies.len() {
         let bi = w.bodies[i]
-        // B15 routing gate: a JOINTED body never enters the block system
-        // (the measured block+joint alternation instability - see the legacy
-        // lane's doc); its contacts route through phase 2b instead.
-        if (!bi.sleeping) && (!rb_body_jointed(w, i)) {
+        // R133 MERGE: a jointed body ENTERS the block system (the B15 routing
+        // gate is removed - with the joint rows gathered INTO the same coupled
+        // assembly the block+joint alternation source disappears; see the merge
+        // banner). Sleeping bodies still skip as owners.
+        if !bi.sleeping {
             // Gather this body's normal rows (each dynamic-dynamic contact
             // appears ONCE per owner body - the a-side view when c.a == i,
             // the b-side view when c.b == i; the row carries both endpoints
-            // so the SAME assembly serves either owner).
+            // so the SAME assembly serves either owner). Jointed-endpoint
+            // contacts are gathered TOO now (the two-lane economics removed).
             let rows = Vec.new<RbBlockRow>()
             let ci = 0u64
             while ci < contacts.len() {
@@ -2174,27 +2219,51 @@ fn rb_block_normal_sweep(mut w: RigidWorld, mut contacts: Vec<RbContact>) -> boo
                 if c.kind > 2u64 {
                     let dynp = rb_block_dyn_partner(c.kind)
                     let e1 = if dynp { c.b } else { RB_BLOCK_NO_PARTNER }
-                    // Routing gate: the contact must be joint-free on the
-                    // PARTNER side too (a jointed partner routes the whole
-                    // contact to the legacy lane - gathering it here would
-                    // double-solve it against phase 2b).
                     let mine_a = (c.a == i)
                     let mine_b = dynp && (c.b == i)
-                    let partner_free = if mine_a {
-                        (!dynp) || (!rb_body_jointed(w, c.b))
-                    } else {
-                        if mine_b { !rb_body_jointed(w, c.a) } else { false }
-                    }
                     let pi = 0u64
                     while pi < c.n_pts {
-                        if (mine_a || mine_b) && partner_free {
+                        if mine_a || mine_b {
                             let r1 = if dynp { v3_sub(c.pts[pi], w.bodies[c.b].pos) } else { v3(0.0f32, 0.0f32, 0.0f32) }
-                            rows.push(RbBlockRow { ci: ci, pi: pi, d: c.n, target: c.bias[pi], e0: c.a, r0: v3_sub(c.pts[pi], w.bodies[c.a].pos), e1: e1, r1: r1 })
+                            rows.push(RbBlockRow { ci: ci, pi: pi, d: c.n, target: c.bias[pi], e0: c.a, r0: v3_sub(c.pts[pi], w.bodies[c.a].pos), e1: e1, r1: r1, cls: 0u64, jidx: RB_BLOCK_NO_JOINT, slot: 0u64 })
                         }
                         pi = pi + 1u64
                     }
                 }
                 ci = ci + 1u64
+            }
+            // R133 MERGE: gather this body's DISTANCE-joint radial rows into the
+            // SAME block. A body-body distance joint's row is owner-independent
+            // (both sides gather the identical row, like a dynamic-dynamic
+            // contact); a world anchor is a frozen endpoint (e1 sentinel, zero
+            // share). The row's gradient is linear-at-lever (n at the anchor
+            // lever arms) - IDENTICAL in shape to a contact row - so it joins
+            // the K assembly unchanged; only the accumulator (joints[jidx].lam
+            // [slot]) and the bilateral clamp differ (handled at the active-set
+            // and application sites). The spring bias rides the target column
+            // (-spring_bias; 0 for a rigid rod) exactly as the legacy row's
+            // residual did. Deterministic order: joints in insertion order.
+            let ji = 0u64
+            while ji < w.joints.len() {
+                let j = w.joints[ji]
+                if rb_joint_merged(w, ji) {
+                    let is_a = (j.a == i)
+                    let is_b = (j.b != RIGID_JOINT_WORLD) && (j.b == i)
+                    if is_a || is_b {
+                        let (pa, pb, r_a, r_b) = rb_joint_anchors(w, j)
+                        let dv = v3_sub(pa, pb)
+                        let dist = v3_len(dv)
+                        if dist > RB_JOINT_DIST_EPS {
+                            let n = v3_scale(dv, 1.0f32 / dist)
+                            let spring_active = (j.spring_k > 0.0f32) || (j.spring_d > 0.0f32)
+                            let tgt = if spring_active { -j.spring_bias } else { 0.0f32 }
+                            let e1 = if j.b != RIGID_JOINT_WORLD { j.b } else { RB_BLOCK_NO_PARTNER }
+                            let r1 = if j.b != RIGID_JOINT_WORLD { r_b } else { v3(0.0f32, 0.0f32, 0.0f32) }
+                            rows.push(RbBlockRow { ci: 0u64, pi: 0u64, d: n, target: tgt, e0: j.a, r0: r_a, e1: e1, r1: r1, cls: 1u64, jidx: ji, slot: 0u64 })
+                        }
+                    }
+                }
+                ji = ji + 1u64
             }
             let m = rows.len()
             if m > 0u64 {
@@ -2369,11 +2438,14 @@ fn rb_block_normal_sweep(mut w: RigidWorld, mut contacts: Vec<RbContact>) -> boo
                                 lam[free[wri]] = lamf[wri]
                                 wri = wri + 1u64
                             }
-                            // Violation check: pin any free row wanting pn < 0.
+                            // Violation check: pin any free CONTACT row wanting
+                            // pn < 0. R133: JOINT rows are BILATERAL - they are
+                            // never pinned (the one-sided clamp is a contact-
+                            // manifold concept; a distance rod pushes AND pulls).
                             let mut_viol = false
                             let vi = 0u64
                             while vi < m {
-                                if pinned[vi] == 0u64 {
+                                if (pinned[vi] == 0u64) && (rows[vi].cls == 0u64) {
                                     let pn_old_v = contacts[rows[vi].ci].pn[rows[vi].pi]
                                     if pn_old_v + lam[vi] < 0.0f32 {
                                         pinned[vi] = 1u64
@@ -2391,14 +2463,15 @@ fn rb_block_normal_sweep(mut w: RigidWorld, mut contacts: Vec<RbContact>) -> boo
                     }
                     iter = iter + 1u64
                 }
-                // Cap-truncation safety: pin any remaining violators WITHOUT a
-                // re-solve (the free rows keep the last solve's lambdas - a
-                // bounded approximation; the pn >= 0 invariant holds because
-                // every row is now either pinned at 0 or verified >= 0).
+                // Cap-truncation safety: pin any remaining CONTACT violators
+                // WITHOUT a re-solve (the free rows keep the last solve's
+                // lambdas - a bounded approximation; the pn >= 0 invariant holds
+                // because every contact row is now either pinned at 0 or verified
+                // >= 0). R133: joint rows are bilateral - never pinned here.
                 if active {
                     let vi2 = 0u64
                     while vi2 < m {
-                        if pinned[vi2] == 0u64 {
+                        if (pinned[vi2] == 0u64) && (rows[vi2].cls == 0u64) {
                             let pn_old_v2 = contacts[rows[vi2].ci].pn[rows[vi2].pi]
                             if pn_old_v2 + lam[vi2] < 0.0f32 {
                                 lam[vi2] = -pn_old_v2
@@ -2412,14 +2485,33 @@ fn rb_block_normal_sweep(mut w: RigidWorld, mut contacts: Vec<RbContact>) -> boo
                     let k3 = 0u64
                     while k3 < m {
                         let row = rows[k3]
-                        let pn_old = contacts[row.ci].pn[row.pi]
-                        let pn_new = std.f32.max(pn_old + lam[k3], 0.0f32)
-                        let delta = pn_new - pn_old
-                        // Deadband: sub-eps deltas contribute NOTHING (no
-                        // impulse, NO accumulator write - the increment store
-                        // must never claim an impulse that was not applied).
-                        if (delta != 0.0f32) && (std.f32.abs(delta) >= RB_BLOCK_DELTA_EPS) {
-                            contacts[row.ci].pn[row.pi] = pn_new
+                        let delta = 0.0f32
+                        if row.cls == 0u64 {
+                            // CONTACT row: Box2D accumulated clamp (pn >= 0).
+                            let pn_old = contacts[row.ci].pn[row.pi]
+                            let pn_new = std.f32.max(pn_old + lam[k3], 0.0f32)
+                            let dlt = pn_new - pn_old
+                            // Deadband: sub-eps deltas contribute NOTHING (no
+                            // impulse, NO accumulator write - the increment store
+                            // must never claim an impulse that was not applied).
+                            if (dlt != 0.0f32) && (std.f32.abs(dlt) >= RB_BLOCK_DELTA_EPS) {
+                                contacts[row.ci].pn[row.pi] = pn_new
+                                delta = dlt
+                            }
+                        } else {
+                            // R133 JOINT row: BILATERAL accumulation (no clamp -
+                            // a distance rod pushes AND pulls). The accumulator
+                            // is joints[jidx].lam[slot]; the same deadband gates
+                            // the application (early-exit preservation).
+                            let lam_old = w.joints[row.jidx].lam[row.slot]
+                            let lam_new = lam_old + lam[k3]
+                            let dlt = lam_new - lam_old
+                            if (dlt != 0.0f32) && (std.f32.abs(dlt) >= RB_BLOCK_DELTA_EPS) {
+                                w.joints[row.jidx].lam[row.slot] = lam_new
+                                delta = dlt
+                            }
+                        }
+                        if delta != 0.0f32 {
                             let jv = v3_scale(row.d, delta)
                             // Endpoint 0 (a-side): +jv (awake-gated; kinematic
                             // bodies carry zero inverse lanes - structural no-op).
@@ -4908,6 +5000,131 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //     equilibrium reserve than the pre-R132 tightened bands (the bounded
 //     transient shift above); load-aware distribution remains the separate
 //     lever the B15 block named.
+// ============================================================================
+// ============================================================================
+// ARC B DEEPENING - STAGE R133: JOINT ROWS INTO THE BLOCK SYSTEM (the gap-list
+// #1 item post-island-sleep: "Joint rows into the block system (the principled
+// merge; legacy-lane economics remain for jointed contacts - viable under the
+// gate but convergence economics unchanged)"). This round EXECUTES the merge the
+// B15 banner deferred: each body's block solve now gathers its contact rows AND
+// its distance-joint rows into ONE coupled assembly, and the jointed-endpoint
+// CONTACTS join the block lane too - the two-lane economics (block contacts vs.
+// sequential joints + the legacy phase-2b routing) are REMOVED. The B15
+// alternation instability the routing gate guarded against is closed at its
+// SOURCE: the post-hoc joint correction that alternated with full-strength block
+// convergence no longer exists for the merged rows - they ARE the block.
+//
+// PART 1 - WHAT LANDED (the merge shape):
+//   rb_block_normal_sweep's per-body gather loses the B15 routing gates (the
+//   owner gate `!rb_body_jointed` and the partner gate `partner_free` are
+//   removed): EVERY awake body enters the block, and every box-lane contact it
+//   touches is gathered (jointed or not). NEW: the body's DISTANCE-joint radial
+//   rows join the SAME rows vec - a distance joint's row is owner-independent
+//   (both sides gather the identical row, like a dynamic-dynamic contact; a
+//   world anchor is a frozen e1 sentinel), its gradient is linear-at-lever (n at
+//   the anchor lever arms) IDENTICAL in shape to a contact row, so it joins the
+//   K assembly / Tikhonov / Cholesky / active-set machinery UNCHANGED. RbBlockRow
+//   gains cls/jidx/slot: cls 0 = contact row (accumulator contacts[ci].pn[pi],
+//   one-sided pn >= 0 clamp), cls 1 = joint row (accumulator joints[jidx].lam
+//   [slot], BILATERAL - never pinned). The active-set violation check + cap-
+//   truncation skip cls-1 rows; the application loop branches on cls for the
+//   accumulator write + clamp (the joint row's delta deadband rides
+//   RB_BLOCK_DELTA_EPS like contacts). Phase 2b (the legacy rb_solve_box_contact
+//   lane) is REMOVED - jointed contacts take the block sweep exactly like
+//   joint-free ones. Phase 3 friction now covers ALL box contacts (the legacy
+//   lane's internal friction is gone). Phase 4 skips the MERGED joints
+//   (rb_joint_merged) and keeps solving hinges + sphere-bodied distance joints.
+//   Determinism: bodies ascending, rows in contact-list-then-joint-insertion
+//   order, fixed endpoint-pair order, applications in row order, no hash
+//   dependence; the double-run twins stay bit-identical every step.
+//
+// PART 2 - JOINT-TYPE COVERAGE (the task's four lanes, measured):
+//   DISTANCE (rigid + spring): MERGED. The spring bias rides the row's target
+//     column (-spring_bias; 0 for a rigid rod) exactly as the legacy residual
+//     did - rb_spring_bias_pass is untouched and the block drives c_dot -> target
+//     with the TRUE effective mass in the coupled K (the bias-carries-everything
+//     formulation survives; teeth-B dropping the bias fires the equilibrium +
+//     oscillation witnesses). Hinge rows: NOT merged this round (PART 5 scope) -
+//     the angular/motor/limit lanes stay in phase 4 because the anchor-preserving
+//     motor template + the inelastic limit kill are ORTHOGONAL to the block's
+//     linear-at-lever rows (the motor keeps anchor velocities invariant, so it
+//     never fights the block) and carry pivot-axis effective masses the linear
+//     assembly does not model.
+//
+// PART 3 - THE FROZEN SPHERE MANDATE (honored structurally):
+//   kinds 0/1/2 CONTACT solver code is UNTOUCHED (phase 1 frozen path). Sphere-
+//   BODIED distance joints keep their current (phase-4) routing: rb_joint_merged
+//   refuses any joint with a sphere side, so sphere-world semantics stay
+//   bit-identical across the merge. The single predicate gates BOTH the block
+//   gather and the phase-4 skip - the two lanes can never disagree about a
+//   joint's routing (no double-solve, no dropped row). Box/capsule joints merge.
+//
+// PART 4 - THE MEASURED PAYOFF (throwaway probe, deleted; identical scenes
+//   before/after; iters = total velocity iterations until settle):
+//   SCENE                 budget   two-lane (pre)    merged (post)
+//   loaded ground chain     80        152                51   (-66%)
+//   loaded ground chain      8         77                44   (-43%)
+//   loaded ground chain      2       NEVER (800+)        15   (RESCUED)
+//   loaded single box       80        127                38   (-70%)
+//   hanging chain (pure)    80       7200/200t          2800/200t  (-61%)
+//   mixed world (stab.)     80       nan=false          nan=false (stable)
+//   TWO PAYOFF FACES, one mechanism: (a) JOINTED-CONTACT scenes (the chain on
+//   the ground) - most of the win is the CONTACT merge (the phase-2b routing
+//   removal: 77 -> 50 at budget 8), the joint-row merge adds 50 -> 44; (b)
+//   PURE-JOINT scenes (the hanging chain) - the joint-row merge is the ENTIRE
+//   win (7200 -> 2800: the block converges the joint system ~2.6x faster than
+//   the sequential phase-4 lane). The budget-2 RESCUE (the two-lane solver never
+//   settled the chain at 2 iterations/pass; the merged solver settles at tick
+//   15) is the convergence-failure face made permanent. Settled STATES are
+//   bit-identical pre/post (the probe's stretch/vmax lanes match; the demo's
+//   pre-existing witnesses are byte-identical - the merge changes ECONOMICS, not
+//   fixed points).
+//
+// PART 5 - WHAT THIS DOES NOT DO (honest scope):
+//   - It does NOT merge hinge point-to-point/angular/motor/limit rows (they keep
+//     the phase-4 template lane; the angular rows are orthogonal to the linear
+//     block assembly and the motor/limit templates carry pivot-axis masses the
+//     coupled K does not model). Hinge-with-contact scenes keep some legacy
+//     economics BY DESIGN (no measured witness fires; the mixed-world hinge
+//     pendulum is contact-free).
+//   - It does NOT touch the frozen sphere paths (kinds 0/1/2 contacts AND
+//     sphere-bodied joints keep their routing - structural exclusion).
+//   - It does NOT remove the legacy rb_solve_box_contact function (now DEAD code
+//     - the phase-2b caller is gone; kept as the documented historical lane, a
+//     follow-up cleanup candidate; rb_body_jointed/rb_contact_jointed likewise
+//     now dead).
+//   - Load-aware distribution, joint warm-start carry, Euler gyroscopic terms,
+//     CCD sweep re-estimation, convex hulls, capsule pairings, motor disable API,
+//     sphere-chain floor: all still open (the gap list's remaining items).
+//
+// PART 6 - PIN ACCOUNTING (the documented-flip procedure):
+//   ZERO existing pins flipped; the test-file edits are PURE ADDITIONS (fixed
+//   suite 128 -> 130, property suite 36 -> 37, zero deletions). Every pre-R133
+//   witness passes UNMODIFIED (the settled STATES held: the joint/chain/spring/
+//   motor/limit/island witnesses all stand at their pinned bounds - the
+//   convergence-economics shift stayed inside every asserted band because the
+//   witnesses pin settled states, not iteration counts). New witnesses: the two
+//   reduced-budget payoff fixed tests (the iteration-economics bound + the
+//   budget-2 rescue), the seeded reduced-budget merged-block property suite
+//   (4 seeds x budgets 8/4), and the demo's merged_chain contract (native +
+//   wasip1 byte-identical).
+//
+// PART 7 - TEETH RECORD (mutate-fire-revert, all uncached):
+//   A. Revert joints to phase-4-only (rb_joint_merged -> false): INFORMATIVE
+//      NON-FIRING on the chain payoff witness (iters 50 < 60 - the CONTACT merge
+//      dominates the chain scene), but the pure-joint hang scene's iters revert
+//      2800 -> 7200 (the joint-row merge IS the pure-joint payoff). Mechanism
+//      recorded: the chain payoff splits contact-merge-heavy / joint-merge-light.
+//   B. Drop the spring bias from the joint-row target column: FIRES - the spring
+//      static-equilibrium + oscillation-period witnesses fail (the soft row
+//      re-rigidizes). Restored green.
+//   C. Flip the joint-row direction (d -> -d): INFORMATIVE NON-FIRING - the block
+//      form is SIGN-SYMMETRIC for bilateral zero-target rows (flipping d yields
+//      the identical impulse when target = 0); only spring rows (target != 0)
+//      would move. A mathematical property of the assembly, recorded not hidden.
+//   D. Drop the joint-row partner reaction (e1 -> sentinel): FIRES - the jointed-
+//      body impact-hold + kinematic-drag witnesses fail (the constraint half-
+//      applies, momentum is not conserved). Restored green.
 // ============================================================================
 // ============================================================================
 // ARC B DEEPENING - STAGE B6: CCD (continuous collision detection) via

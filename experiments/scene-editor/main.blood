@@ -250,7 +250,7 @@ namespace scene.editor
 // (the single-window framebuffer architecture is the host pattern; this
 // per-pane state IS the prerequisite - documented).
 
-@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight }
+@derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 } }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
 /// NAME, which the Copy-safe State cannot carry - the loop resolves the
@@ -320,6 +320,18 @@ const SE_APP_ANIM_HANDLE_NUDGE: u64 = 115u64
 const SE_APP_LAYOUT_TOGGLE: u64 = 116u64
 const SE_APP_LAYOUT_PANE_CYCLE: u64 = 117u64
 const SE_APP_LAYOUT_RESIZE: u64 = 118u64
+// Pointer click twin (Arc D deepening part 13): the image node's on_input
+// Down handler queues ONE click per pointer press; the payload carries the
+// WINDOW-SPACE coordinates packed as x * 1000 + y (the act-queue payload slot
+// holds values below SE_ACT_MUL = 1_000_000, so the pair fits exactly; the
+// drain decodes with integer division before building the SeCommand). CLICK
+// is a ROUTER, not an op: it resolves the point through the core hit-test
+// helpers and recurses into se_run_cmd with the RESOLVED op, so the play lock
+// applies per resolved family (tree-click select stays live mid-play like the
+// keyboard nav; timeline/props clicks refuse reason=playing through the inner
+// recursion) - hence its documented exemption from the blanket pseudo-range
+// lock below.
+const SE_APP_CLICK: u64 = 119u64
 /// Handle-edit side words (the marker witnesses print WORDS, never bare
 /// numbers - the se_ease_label precedent).
 const SE_HEDIT_SIDE_OUT: u64 = 0u64
@@ -347,9 +359,14 @@ const SE_EDIT_MODE_NUM: u64 = 2u64
 /// loop-end path). No partial save: quit writes nothing.
 const SE_RC_QUIT: u64 = 3u64
 
-/// Packed-action queue encoding: act = opcode * 1000 + payload. Payloads stay
-/// below 1000 (ASCII scalars <= 126); opcodes never reach 1000.
-const SE_ACT_MUL: u64 = 1000u64
+/// Packed-action queue encoding: act = opcode * 1_000_000 + payload. Payloads
+/// stay below 1_000_000: ASCII scalars <= 126, field indices, directions 0-3,
+/// and the pointer click's x * 1000 + y pair (<= 959_599 at the default
+/// window); opcodes never reach 1_000_000. The MUL grew from 1000 to 1_000_000
+/// in Arc D deepening part 13 ONLY to widen the payload slot for the click
+/// coordinate pair - every pre-existing payload keeps its exact value (the
+/// packing is app-internal; no marker or pixel depends on it).
+const SE_ACT_MUL: u64 = 1000000u64
 /// Action-queue capacity per frame. Overflow drops actions (documented: 16
 /// actions/frame far exceeds human input rates; key auto-repeat included).
 const SE_ACT_CAP: u64 = 16u64
@@ -588,6 +605,7 @@ fn se_op_name(op: u64) -> str {
     if op == SE_APP_LAYOUT_TOGGLE { return "layouttoggle" }
     if op == SE_APP_LAYOUT_PANE_CYCLE { return "layoutpanecycle" }
     if op == SE_APP_LAYOUT_RESIZE { return "layoutresize" }
+    if op == SE_APP_CLICK { return "click" }
     if op == SE_APP_NUDGE_X { return "nudge-x" }
     if op == SE_APP_NUDGE_Y { return "nudge-y" }
     if op == SE_APP_EDIT_OPEN_RENAME { return "editopen-rename" }
@@ -804,7 +822,14 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
     // (select/nav/status) and play control stay live. The core predicate
     // covers the grammar opcodes; the app pseudo-op range (nudges + the
     // interactive edit twins, all edit-family) joins the lock.
-    if eui.play.active && (niubee.runtime.se_op_play_locked(op) || op >= SE_APP_PSEUDO_BASE) {
+    // CLICK is the documented ROUTER exception (Arc D deepening part 13): it
+    // carries no document intent of its own - it resolves the pointer point
+    // and recurses with the RESOLVED op, whose OWN lock semantics apply (tree-
+    // click select stays live mid-play exactly like the keyboard nav; timeline
+    // and props clicks refuse reason=playing through the inner recursion). The
+    // exclusion keeps the router out of the blanket rule without weakening it:
+    // every resolved family is still checked one level down.
+    if eui.play.active && (niubee.runtime.se_op_play_locked(op) || (op >= SE_APP_PSEUDO_BASE && op != SE_APP_CLICK)) {
         let opname = se_op_name(op)
         say("[se] refused op=${opname} reason=playing\n")?
         return niubee.runtime.SE_REFUSED
@@ -1803,11 +1828,119 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         say("[se] layout resize pane=${se_pane_label(pane)} dim=${se_dim_label(dim)} from=${from} to=${to}\n")?
         return niubee.runtime.SE_OK
     }
+    // Pointer click routing (Arc D deepening part 13): the image node's
+    // on_input Down handler queues ONE ClickAt per pointer press (the window
+    // path) or a synthetic EV_DOWN through route_event_with (the headless
+    // injection path) - BOTH converge here. This handler resolves the
+    // window-space point through the CORE hit-test helpers (se_layout_hit_test
+    // + the per-pane band helpers) and recurses into se_run_cmd with the
+    // RESOLVED op, so every target keeps its existing dispatch, markers and
+    // lock semantics by construction (the shared-handler-set culture):
+    //   tree row    -> SE_OP_SELECT          (view-only; live mid-play)
+    //   props row   -> SE_APP_EDIT_OPEN_NUM  (edit family; locked mid-play)
+    //   timeline    -> SE_OP_ANIM_SEEK       (authoring family; locked mid-play)
+    //   preview     -> refused reason=noview (3D raycast picking is a documented follow-up)
+    //   gaps/chrome -> refused reason=nopane (fail-closed)
+    // Coordinates ride cmd.num (x) / cmd.py (y): the drains decode the packed
+    // x*1000+y pair with INTEGER division before building the SeCommand, so
+    // both values are exact here (integers < 2^24 ride f32 exactly).
+    if op == SE_APP_CLICK {
+        let x = cmd.num.to_u64()
+        let y = cmd.py.to_u64()
+        let pane = niubee.runtime.se_layout_hit_test(eui.layout, x, y)
+        if pane == niubee.runtime.SE_PANE_TREE {
+            let rows = niubee.runtime.se_visible_rows(sess.doc, eui.collapsed.clone())
+            let ri = niubee.runtime.se_tree_row_at(rows.len(), y)
+            if ri < 0i64 {
+                say("[se] refused op=click x=${x} y=${y} reason=norow\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            let node = rows[ri.to_u64()].node
+            say("[se] click tree sel=${node} row=${ri}\n")?
+            let sel = niubee.runtime.SeCommand { op: niubee.runtime.SE_OP_SELECT, a: "".clone(), b: "".clone(), num: node.to_f32(), py: 0.0f32, pz: 0.0f32 }
+            return se_run_cmd(mut sess, sel, mut meshes, mut eui)?
+        }
+        if pane == niubee.runtime.SE_PANE_PROPS {
+            let fl = niubee.runtime.se_field_list()
+            let ri = niubee.runtime.se_prop_row_at(fl.len(), y)
+            if ri < 0i64 {
+                say("[se] refused op=click x=${x} y=${y} reason=norow\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            let fkey = fl[ri.to_u64()].clone()
+            say("[se] click props row=${ri} field=${fkey}\n")?
+            // The keyboard twin carries the FIELD INDEX as payload (the
+            // 'p'/Tab path); the click resolves the row to the same index.
+            let ec = niubee.runtime.SeCommand { op: SE_APP_EDIT_OPEN_NUM, a: "".clone(), b: "".clone(), num: ri.to_u64().to_f32(), py: 0.0f32, pz: 0.0f32 }
+            return se_run_cmd(mut sess, ec, mut meshes, mut eui)?
+        }
+        if pane == niubee.runtime.SE_PANE_TIMELINE {
+            // Zone resolution: the track-row band (the PAINTED row count -
+            // the active clip's tracks capped at TL_MAX_ROWS, the renderer's
+            // rmax) and the curve frame both seek (they share the time axis);
+            // the header band and the dead bands between them refuse nozone.
+            // No selection / no clip -> zero painted rows (curve zone only).
+            let nrows = 0u64
+            if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
+                let nname = sess.doc.nodes[sess.selected].name.clone()
+                let active = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
+                if active.len() > 0u64 {
+                    let ci = se_clip_index_of(sess, nname, active)
+                    if ci >= 0i64 {
+                        let tr = sess.doc.anims[ci.to_u64()].tracks.len()
+                        nrows = if tr < TL_MAX_ROWS { tr } else { TL_MAX_ROWS }
+                    }
+                }
+            }
+            let ry = niubee.runtime.se_layout_row_y(eui.layout)
+            let in_rows = nrows > 0u64 && y >= ry && y < ry + nrows * niubee.runtime.SE_TL_ROW_H
+            let in_curve = y >= niubee.runtime.se_layout_cv_y0(eui.layout) && y < niubee.runtime.se_layout_cv_y1(eui.layout)
+            if !in_rows && !in_curve {
+                say("[se] refused op=click x=${x} y=${y} pane=timeline reason=nozone\n")?
+                return niubee.runtime.SE_REFUSED
+            }
+            let dur = se_active_dur(sess, eui)
+            let t = niubee.runtime.se_timeline_time_at(eui.layout, x, dur)
+            say("[se] click timeline x=${x} y=${y} t=${niubee.runtime.se_fmt_num(t)}\n")?
+            // The grammar form takes the ABSOLUTE time (the inner dispatch
+            // clamps + prints the applied value - the animseek precedent).
+            let sk = niubee.runtime.SeCommand { op: niubee.runtime.SE_OP_ANIM_SEEK, a: "".clone(), b: "".clone(), num: t, py: 0.0f32, pz: 0.0f32 }
+            return se_run_cmd(mut sess, sk, mut meshes, mut eui)?
+        }
+        if pane == niubee.runtime.SE_PANE_PREVIEW {
+            say("[se] refused op=click x=${x} y=${y} reason=noview\n")?
+            return niubee.runtime.SE_REFUSED
+        }
+        say("[se] refused op=click x=${x} y=${y} reason=nopane\n")?
+        return niubee.runtime.SE_REFUSED
+    }
     // Pure document ops: core dispatch.
     return niubee.runtime.se_apply(mut sess, cmd)
 }
 
 // ------------------------------------------------- pkg/ui wiring ---
+
+/// Pointer reply for the editor image node (Arc D deepening part 13): PURE
+/// event inspection - a Down inside the window queues ClickAt (the dispatch
+/// hit-tests the point); everything else passes through. The mask attached at
+/// the call site filters to Down already; the `_ => .Pass` arm keeps future
+/// InputKind variants source-compatible (the package's own contract). The
+/// bounds check fails closed: negative/huge coordinates from synthetic
+/// injection never enter the queue (a stray EV_DOWN outside the window is
+/// dropped, not wrapped into a bogus click).
+fn se_ptr_reply(ev: ui.InputEvent) -> ui.Reply<Msg> {
+    match ev.kind {
+        .Down => {
+            if ev.x >= 0.0f32 && ev.x < SE_WIN_W.to_f32() && ev.y >= 0.0f32 && ev.y < SE_WIN_H.to_f32() {
+                let xi = ev.x.to_u64()
+                let yi = ev.y.to_u64()
+                return ui.Reply.Send(.ClickAt { x: xi, y: yi })
+            }
+            return ui.Reply.Pass
+        }
+        _ => ui.Reply.Pass
+    }
+}
 
 fn draw(s: State, mut v: ui.View<Msg>) {
     if s.editing {
@@ -1929,6 +2062,13 @@ fn draw(s: State, mut v: ui.View<Msg>) {
     let root = v.style(ui.Style { bg: .Some(ui.Color.srgb(16u8, 18u8, 28u8, 1.0)), pad: ui.Insets.all(0.0) })
     v.col("root", ui.Box { h: .Fill, gap: 0.0, style: root }) { mut v =>
         v.image("editor", ui.Size { w: SE_WIN_W.to_f32(), h: SE_WIN_H.to_f32() }, ui.ImageId.external(ui.ExternalSlot { raw: SE_SLOT }))
+        // Mouse targeting (Arc D deepening part 13): the WHOLE editor is this
+        // one image node, so the pkg/ui shell delivers raw logical coordinates
+        // and se_ptr_reply queues them as ClickAt - the se_run_cmd dispatch
+        // hit-tests against the SeLayout state (the layout makes every pane
+        // region derivable). Down-only mask: scratch probes run for pointer
+        // presses only; the capture latch rides the engine's Down bookkeeping.
+        v.on_input_masked(ui.InputMask.of(ui.InputMask.Flag.Down), |move e| se_ptr_reply(e))
     }
 }
 
@@ -2144,6 +2284,12 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
         .LayoutDown => { st_push_act(mut s, SE_APP_LAYOUT_RESIZE, 1u64) }
         .LayoutLeft => { st_push_act(mut s, SE_APP_LAYOUT_RESIZE, 2u64) }
         .LayoutRight => { st_push_act(mut s, SE_APP_LAYOUT_RESIZE, 3u64) }
+        // Pointer click (Arc D deepening part 13): the image node's on_input
+        // Down handler delivers the window-space point; the packed action
+        // carries it as x * 1000 + y (the payload slot holds values below
+        // SE_ACT_MUL = 1_000_000, so the pair fits exactly). The loop drain
+        // decodes with integer division before building the SeCommand.
+        .ClickAt { x, y } => { st_push_act(mut s, SE_APP_CLICK, x * 1000u64 + y) }
     }
     move cmds
 }
@@ -2155,6 +2301,84 @@ fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
 fn st_request_cmd(s: State) -> niubee.runtime.SeCommand {
     let c = niubee.runtime.SeCommand { op: s.req, a: "", b: "", num: s.arg, py: 0.0f32, pz: 0.0f32 }
     return c
+}
+
+/// Drain outcome (Arc D deepening part 13): the quit flag ends the caller's
+/// loop exactly like the old inline drain's `open = false`; the refusal count
+/// feeds the headless injection's strict-mode fails (the window loop ignores
+/// it - its status line carries the outcome).
+struct DrainOut {
+    quit: bool
+    refuses: u64
+}
+
+/// Drain the packed UI action queue IN ORDER through the SAME dispatch the
+/// script hook uses (Arc D deepening part 13: the window loop's inline drain
+/// moved here so the headless pointer/key injection runs the IDENTICAL
+/// handler set - the shared-handler-set culture). The CLICK coordinate pair
+/// (x * 1000 + y) decodes HERE with INTEGER division into num=x / py=y before
+/// the SeCommand is built (exact integers < 2^24 ride f32); every other op's
+/// payload keeps its exact value under the widened SE_ACT_MUL slot. Commit
+/// messages still name the UNDERLYING op (rename/add/setfield), not the edit
+/// wrapper; quit ends the drain and drops the remaining actions (mirrored
+/// exactly from the old inline form).
+fn drain_acts(mut sess: niubee.runtime.EditorSession, mut meshes: Vec<niubee.runtime.Mesh>, mut eui: EditorUi, mut st: State, mut msg: str) -> DrainOut needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let out = DrainOut { quit: false, refuses: 0u64 }
+    let qi = 0u64
+    while qi < st.act_qn {
+        let act = st.act_q[qi]
+        let aop = act / SE_ACT_MUL
+        let apay = act % SE_ACT_MUL
+        let anum = apay.to_f32()
+        let apy = 0.0f32
+        if aop == SE_APP_CLICK {
+            anum = (apay / 1000u64).to_f32()
+            apy = (apay % 1000u64).to_f32()
+        }
+        let acmd = niubee.runtime.SeCommand { op: aop, a: "".clone(), b: "".clone(), num: anum, py: apy, pz: 0.0f32 }
+        let rc = se_run_cmd(mut sess, acmd, mut meshes, mut eui)?
+        // Quit grammar (Arc D deepening part 3): SE_RC_QUIT ends the drain
+        // exactly like ESC/cmds.quit() does; remaining queued actions drop
+        // with it. No partial save - quit writes nothing.
+        if rc == SE_RC_QUIT {
+            out.quit = true
+            break
+        }
+        // Commit messages name the UNDERLYING op (rename/add/setfield),
+        // not the edit wrapper - the status line reads like the document.
+        let opname = if aop == niubee.runtime.SE_OP_EDIT_COMMIT {
+            if eui.ed.mode == SE_EDIT_MODE_ADD { "add".clone() } else if eui.ed.mode == SE_EDIT_MODE_NUM { "setfield".clone() } else { "rename".clone() }
+        } else { se_op_name(aop) }
+        if rc == niubee.runtime.SE_OK { msg = "OK ${opname}".clone() } else { msg = "REFUSED ${opname}".clone(); out.refuses = out.refuses + 1u64 }
+        qi = qi + 1u64
+    }
+    st.act_qn = 0u64
+    return out
+}
+
+/// Space-separated splitter for the injection-hook line forms (Arc D deepening
+/// part 13): mirrors the core tokenizer's shape (the core one is private; the
+/// injection forms are app-level TEST HOOKS, not grammar). Empty tokens never
+/// appear (runs of spaces collapse); the caller arity-checks the result.
+fn se_inject_split(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = line.len()
+    let pos = 0u64
+    while pos <= n {
+        let sp = try { line.find_from(" ", pos)? } catch { _ => n }
+        let end = if sp < n { sp } else { n }
+        if end > pos { out.push(line[pos..end].clone()) }
+        if sp >= n { break }
+        pos = end + 1u64
+    }
+    return out
+}
+
+/// Prefix test for the injection-hook line forms: true when `line` STARTS
+/// with `pre` (find_from at 0; not-found fails closed to false).
+fn se_has_prefix(line: str, pre: str) -> bool {
+    let f = try { line.find_from(pre, 0u64)? } catch { _ => line.len() + 1u64 }
+    return f == 0u64
 }
 
 // ------------------------------------------------- Windowed loop ---
@@ -2206,35 +2430,16 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
             st_sync(mut st, sess)
         }
         // Drain the packed UI action queue (inline edit ops; nav joins in
-        // stage 3) IN ORDER through the same dispatch the script hook uses.
-        let qi = 0u64
-        while qi < st.act_qn {
-            let act = st.act_q[qi]
-            let aop = act / SE_ACT_MUL
-            let apay = act % SE_ACT_MUL
-            let acmd = niubee.runtime.SeCommand { op: aop, a: "", b: "", num: apay.to_f32(), py: 0.0f32, pz: 0.0f32 }
-            let rc = se_run_cmd(mut sess, acmd, mut meshes, mut eui)?
-            // Quit grammar (Arc D deepening part 3): SE_RC_QUIT ends the poll
-            // loop exactly like ESC/cmds.quit() does (loop end -> defer close
-            // -> frames marker -> exit 0); remaining queued actions drop with
-            // it. No partial save - quit writes nothing.
-            if rc == SE_RC_QUIT {
-                open = false
-                break
-            }
-            // Commit messages name the UNDERLYING op (rename/add/setfield),
-            // not the edit wrapper - the status line reads like the document.
-            let opname = if aop == niubee.runtime.SE_OP_EDIT_COMMIT {
-                if eui.ed.mode == SE_EDIT_MODE_ADD { "add".clone() } else if eui.ed.mode == SE_EDIT_MODE_NUM { "setfield".clone() } else { "rename".clone() }
-            } else { se_op_name(aop) }
-            if rc == niubee.runtime.SE_OK { msg = "OK ${opname}".clone() } else { msg = "REFUSED ${opname}".clone() }
-            qi = qi + 1u64
-        }
-        st.act_qn = 0u64
+        // stage 3) IN ORDER through the same dispatch the script hook uses -
+        // the SHARED drain_acts helper (Arc D deepening part 13 moved this
+        // window loop's inline drain there so the headless pointer/key
+        // injection runs the IDENTICAL handler set; quit ends the loop exactly
+        // like the old inline form did).
+        let dout = drain_acts(mut sess, mut meshes, mut eui, mut st, mut msg)?
         // Quit fired mid-drain: skip the rest of this iteration and let the
         // loop condition end the run (the ESC path presents no final frame
         // either - mirrored exactly).
-        if !open { continue }
+        if dout.quit { open = false; continue }
         // Play mode: step the live instance one simulation frame per editor
         // frame (the headless hook steps explicitly through playstep; the
         // windowed cadence follows the present loop - documented
@@ -2256,7 +2461,7 @@ fn run_window() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.St
         st_sync(mut st, sess)
         // Render the editor frame and upload it through the external slot.
         let pv = se_play_view(eui.play)
-        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout)
+        let fb = se_render_frame(sess.doc.clone(), sess.selected, msg.clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), st.menu_open, st.menu_sel, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane)
         let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
         let kind = scene.step_with(st, mut sh, text, draw)
         if !(kind is ui.engine.FrameKind.Idle) {
@@ -2304,10 +2509,138 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
     let lines = script.lines()
     let fails = 0u64
     let i = 0u64
+    // Synthetic-event timestamp counter (Arc D deepening part 13): a fixed
+    // monotonic sequence keeps the injection path deterministic (now_ns would
+    // not); t_ns does not steer any editor logic, the counter only witnesses
+    // event order in the wire format.
+    let inject_t = 1u64
     while i < lines.len() {
         let line = lines[i].trim()
         if line.len() == 0u64 { i = i + 1u64; continue }
         if line.byte(0u64) == 35u8 { i = i + 1u64; continue } // '#' comment
+        // ------------------------------------------------ App-level injection hooks ---
+        // Arc D deepening part 13: TEST-HOOK line forms that exercise the
+        // WINDOW path's input plumbing headlessly - they are NOT core grammar
+        // (chrome interaction, like the keyboard twins):
+        //   pointer <x> <y>  synthetic EV_DOWN + EV_UP through the REAL pkg/ui
+        //                     routing (Window.route_event_with - the
+        //                     contract-test mechanism): the image node's
+        //                     on_input Down handler queues ClickAt, the shared
+        //                     drain_acts dispatch hit-tests it. The matching
+        //                     Up releases the capture latch (the Down-only mask
+        //                     filters it from the handler; the engine consumes
+        //                     it for capture bookkeeping). Wire coords ride
+        //                     HostEvent.a/b in 1/16 pt (the mac shell's
+        //                     convention); mods 0 = left button.
+        //   key <scalar>     one synthetic EV_KEY (named HOST_KEY_* codes or
+        //                     lowercase ASCII scalars - the shell's wire
+        //                     convention) -> the v.key bindings -> the SAME
+        //                     drain. Used by the resize-indicator scenario to
+        //                     drive 'g'/Tab without a display.
+        // Both fail closed on malformed coordinates (badline, the grammar
+        // form's responsibility split); refusals count into strict-mode fails
+        // exactly like grammar-command refusals do.
+        if se_has_prefix(line, "pointer ") {
+            let toks = se_inject_split(line)
+            let x_opt: Option<u64> = if toks.len() == 3u64 { try { .Some(std.num.parse_u64(toks[1])?) } catch { _ => .None } } else { .None }
+            let y_opt: Option<u64> = if toks.len() == 3u64 { try { .Some(std.num.parse_u64(toks[2])?) } catch { _ => .None } } else { .None }
+            if x_opt.is_none() || y_opt.is_none() {
+                say("[se] badline line=${i} text=${line}\n")?
+                fails = fails + 1u64
+                i = i + 1u64
+                continue
+            }
+            let px = x_opt ?? 0u64
+            let py = y_opt ?? 0u64
+            // Present once so the positional event targets PRESENTED geometry
+            // (route_event freezes pointer hit-testing on the last presented
+            // layout - the engine's contract).
+            let kind0 = scene.step_with(st, mut sh, text, draw)
+            let _p0 = sh.present_offscreen(mut scene, kind0, scene.wants_frame())
+            st.frames += 1u64
+            let evd = ui.engine.HostEvent { kind: ui.engine.EV_DOWN, mods: 0u32, a: (px * 16u64).to_i32(), b: (py * 16u64).to_i32(), t_ns: inject_t }
+            let evu = ui.engine.HostEvent { kind: ui.engine.EV_UP, mods: 0u32, a: (px * 16u64).to_i32(), b: (py * 16u64).to_i32(), t_ns: inject_t + 1u64 }
+            inject_t = inject_t + 2u64
+            // route_event_with returns false ONLY on EV_QUIT/w.quit - neither
+            // applies to synthetic pointer events (fail-safe ignore, documented).
+            let _ad = sh.route_event_with(evd, mut scene, mut st, draw, on)
+            let _au = sh.route_event_with(evu, mut scene, mut st, draw, on)
+            // Drain the queued ClickAt through the SHARED dispatch (the window
+            // loop's exact handler set).
+            let msgc = "SCRIPT click".clone()
+            let dout = drain_acts(mut sess, mut meshes, mut eui, mut st, mut msgc)?
+            // Mirror the mode flags for the NEXT line's binding switch (the
+            // window loop does the same after its drain).
+            st.editing = eui.ed.active
+            st.playing = eui.play.active
+            st.hedit = eui.hnd.active
+            st.lmode = eui.rsz.active
+            st_sync(mut st, sess)
+            // The drain mutated app state OUTSIDE App.on (the act queue is
+            // app-level); Scene.invalidate is the documented remedy for
+            // exactly that shape - it discards the staged draft and schedules
+            // a Rebuild, so the render step below rebuilds the declaration
+            // with the FRESH mirrors and the NEXT line's routing sees the
+            // updated key bindings (the binding-switch lag this witness
+            // caught: a Tab routed against the pre-toggle declaration).
+            scene.invalidate()
+            if dout.refuses > 0u64 {
+                say("[se] refused line=${i} op=click rc=1\n")?
+                fails = fails + 1u64
+            } else {
+                say("[se] ok line=${i} op=click\n")?
+            }
+            // Exercise the full render+present path once per step (offscreen).
+            let pv = se_play_view(eui.play)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT click".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane)
+            let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
+            let kind = scene.step_with(st, mut sh, text, draw)
+            let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
+            st.frames += 1u64
+            i = i + 1u64
+            continue
+        }
+        if se_has_prefix(line, "key ") {
+            let toks = se_inject_split(line)
+            let k_opt: Option<u64> = if toks.len() == 2u64 { try { .Some(std.num.parse_u64(toks[1])?) } catch { _ => .None } } else { .None }
+            let kv = k_opt ?? 0u64
+            if k_opt.is_none() || kv >= 1000000u64 {
+                say("[se] badline line=${i} text=${line}\n")?
+                fails = fails + 1u64
+                i = i + 1u64
+                continue
+            }
+            // Present once (the pointer hook's cadence).
+            let kind0 = scene.step_with(st, mut sh, text, draw)
+            let _p0 = sh.present_offscreen(mut scene, kind0, scene.wants_frame())
+            st.frames += 1u64
+            let evk = ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0u32, a: kv.to_i32(), b: 0, t_ns: inject_t }
+            inject_t = inject_t + 1u64
+            let _ak = sh.route_event_with(evk, mut scene, mut st, draw, on)
+            let msgk = "SCRIPT key".clone()
+            let dout = drain_acts(mut sess, mut meshes, mut eui, mut st, mut msgk)?
+            st.editing = eui.ed.active
+            st.playing = eui.play.active
+            st.hedit = eui.hnd.active
+            st.lmode = eui.rsz.active
+            st_sync(mut st, sess)
+            // Same external-mutation remedy as the pointer hook above.
+            scene.invalidate()
+            if dout.refuses > 0u64 {
+                say("[se] refused line=${i} op=key rc=1\n")?
+                fails = fails + 1u64
+            } else {
+                say("[se] ok line=${i} op=key\n")?
+            }
+            let pv = se_play_view(eui.play)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT key".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane)
+            let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
+            let kind = scene.step_with(st, mut sh, text, draw)
+            let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
+            st.frames += 1u64
+            i = i + 1u64
+            continue
+        }
         let parsed = niubee.runtime.se_parse_command(line)
         if parsed is .Some(cmd) {
             let rc = se_run_cmd(mut sess, cmd, mut meshes, mut eui)?
@@ -2329,7 +2662,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
             st_sync(mut st, sess)
             // Exercise the full render+present path once per step (offscreen).
             let pv = se_play_view(eui.play)
-            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout)
+            let fb = se_render_frame(sess.doc.clone(), sess.selected, "SCRIPT ${opname}".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane)
             let _up = sh.upload_external(ui.ExternalSlot { raw: SE_SLOT }, fb.px.view_of(), SE_WIN_W, SE_WIN_H, ui.PixelOrder.Rgba8)
             let kind = scene.step_with(st, mut sh, text, draw)
             let _ = sh.present_offscreen(mut scene, kind, scene.wants_frame())
@@ -2342,7 +2675,7 @@ fn run_headless() -> u8 needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.
     }
     // BMP witness of the final frame.
     let pv = se_play_view(eui.play)
-    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout)
+    let fb = se_render_frame(sess.doc.clone(), sess.selected, "HEADLESS DONE".clone(), sess.dirty, niubee.runtime.se_can_undo(sess), niubee.runtime.se_can_redo(sess), sess.path.clone(), SE_MENU_NONE, 0u64, meshes.clone(), eui.collapsed.clone(), eui.ed.active, ed_text(eui.ed), eui.ed.cursor, ed_render_field(eui), pv, eui.play.last_plan, eui.anim_clip.clone(), eui.anim_chan.clone(), eui.anim_cursor, eui.hnd.active, eui.hnd.key_t, eui.hnd.side, eui.layout, eui.rsz.active, eui.rsz.pane)
     let bmp = niubee.runtime.fb_to_bmp(fb)
     let bmp_path = std.path.join(out_dir, "scene_editor.bmp")
     std.sys.Fs.write(bmp_path, bmp)?

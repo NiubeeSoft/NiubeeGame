@@ -47,6 +47,11 @@
 # unit=true, the B12 deadlock's closure face - and the disturbed re-settle
 # pays single-digit wake events vs the per-body churn class the fixed suite
 # pins at 17) -
+# PLUS the R133 merged-block witness (merged_chain: the loaded ground chain at
+# velocity budget 8 settling with bounded iteration economics - the joint rows
+# folded INTO the block system co-converge the contact+joint island; the
+# pre-merge two-lane solver spent ~77 iterations at this budget vs the merged
+# ~44 the contract pins via ok=true) -
 # with the wasip1 leg BYTE-IDENTICAL to the native one
 # (pure computation: no clock, no filesystem, no argv; the minimal WASI shim
 # runner scripts/run-wasm.js imports only fd_write + proc_exit). Exits
@@ -76,6 +81,7 @@ echo "$OUT" | grep -q "\[rigid\] block_tower_reduced settled_at=[1-9][0-9]* pen=
 echo "$OUT" | grep -q "\[rigid\] ccd_bullet v=500000 contained=true contacts=true nsub=[0-9]\+ final_x=[0-9]\+ ok=true" || { echo "FAIL: CCD bullet witness failed (tunneling not contained?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] hinge_swing period=[0-9]\+ anchor_err=[0-9]\+ e_gain=[0-9]\+ e_loss=[0-9]\+ ok=true" || { echo "FAIL: hinge swing witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] distance_chain stretch=[0-9]\+ bottom_y=[0-9]\+ ok=true" || { echo "FAIL: distance chain witness failed"; exit 1; }
+echo "$OUT" | grep -q "\[rigid\] merged_chain budget=8 settle=[1-9][0-9]* iters=[0-9]\+ stretch_m=[0-9]\+ ok=true" || { echo "FAIL: R133 merged-block reduced-budget chain witness failed (settle/iteration economics?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_roll vx=[0-9]\+ wz_abs=[0-9]\+ roll_res=[0-9]\+ drift=[0-9]\+ ok=true" || { echo "FAIL: capsule roll witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_drop settled_at=[1-9][0-9]* pen=[0-9]\+ frozen=true ok=true" || { echo "FAIL: capsule drop witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_corner escaped=false final_y=[0-9]\+ ok=true" || { echo "FAIL: capsule corner witness failed"; exit 1; }

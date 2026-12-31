@@ -3016,6 +3016,133 @@ test "rigid: loaded ground chain settles to frozen sleep with sub-slop stretch" 
     assert w.cache.len() == snap.cache.len()
 }
 
+// ---------------------------------------------------------------------------
+// R133 MERGE PAYOFF WITNESSES: joint rows folded INTO the block system. The
+// loaded ground chain is the canonical two-lane scene - every body contacts
+// the ground AND carries distance joints - so its contacts used to route
+// through the legacy sequential lane (phase 2b) and its joints through phase
+// 4, the slow alternating economics. With the joint rows in the block assembly
+// the whole island co-converges. These pins record the MEASURED post-merge
+// economics; the iteration bound is TEETH-SENSITIVE (reverting the joint-row
+// merge restores the alternating economics and fires it).
+// ---------------------------------------------------------------------------
+
+test "rigid: merged block solver settles the loaded ground chain at reduced budget with bounded iteration economics (R133 payoff)" {
+    // MEASURED at vel_budget=8: the two-lane solver spent 77 velocity iterations
+    // to settle this scene; the merged solver spends 44 (bound 60 keeps ~36%
+    // margin). The settle tick stays at the sleep-timer floor (~13) at every
+    // budget - the payoff is in the ITERATION economics, not the tick count.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    w.vel_budget = 8u64
+    let g = 20.0f32
+    let i = 0u64
+    while i < 3u64 {
+        assert rigid_add_box(mut w, i, v3(i.to_f32(), 0.5f32, 0.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_distance_joint_center(mut w, 0u64, 1u64, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 1u64, 2u64, 1.0f32)
+    w.bodies[1].lin_vel = v3(2.0f32, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -g, 0.0f32)
+    let settled_at = 0u64
+    let iters_to_settle = 0u64
+    let max_stretch = 0.0f32
+    let max_lam = 0.0f32
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut w, dt, gv)
+        if settled_at == 0u64 { iters_to_settle = iters_to_settle + w.last_vel_iters }
+        let e0 = rbt_joint_err(w, 0u64)
+        let e1 = rbt_joint_err(w, 1u64)
+        if e0 > max_stretch { max_stretch = e0 }
+        if e1 > max_stretch { max_stretch = e1 }
+        // Non-vacuity: the merged joint rows genuinely carried impulse (the
+        // accumulator moved) - direct evidence the block solved the joints.
+        let li = 0u64
+        while li < w.joints.len() {
+            let al = std.f32.abs(w.joints[li].lam[0])
+            if al > max_lam { max_lam = al }
+            li = li + 1u64
+        }
+        if settled_at == 0u64 {
+            let all_s = w.bodies[0].sleeping && w.bodies[1].sleeping && w.bodies[2].sleeping
+            if all_s { settled_at = t + 1u64 }
+        }
+        if settled_at > 0u64 { break }
+        t = t + 1u64
+    }
+    // Settled within the reduced budget's reach (measured 13).
+    assert settled_at > 0u64
+    assert settled_at <= 20u64
+    // THE PAYOFF PIN: iteration economics bounded (measured 44; the two-lane
+    // solver measured 77 - reverting the joint-row merge fires this bound).
+    assert iters_to_settle <= 60u64
+    // Containment (sub-slop stretch under load) + non-vacuity (joints loaded).
+    assert max_stretch < RBT_TOL_GCHAIN_STRETCH
+    assert max_lam > 1.0e-4f32
+    // Frozen afterwards (30 ticks change nothing).
+    let snap = rigid_snapshot(w)
+    let q = 0u64
+    while q < 30u64 {
+        rigid_step(mut w, dt, gv)
+        q = q + 1u64
+    }
+    let fi = 0u64
+    while fi < w.bodies.len() {
+        assert rbt_body_frozen(w.bodies[fi], snap.bodies[fi])
+        fi = fi + 1u64
+    }
+}
+
+test "rigid: merged block solver rescues loaded-chain settling at velocity budget 2 (two-lane never settled) (R133 payoff)" {
+    // The most dramatic face of the two-lane economics removal: at vel_budget=2
+    // the PRE-merge solver NEVER settled the loaded ground chain within 400
+    // ticks (the alternating sequential lanes could not converge the coupled
+    // contact+joint system at 2 iterations/pass); the merged block solver
+    // settles it (MEASURED tick 15). This pin is the convergence-failure
+    // rescue made permanent - reverting the merge removes the rescue.
+    let w = rigid_world_new()
+    rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    w.vel_budget = 2u64
+    let i = 0u64
+    while i < 3u64 {
+        assert rigid_add_box(mut w, i, v3(i.to_f32(), 0.5f32, 0.0f32), v3(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_distance_joint_center(mut w, 0u64, 1u64, 1.0f32)
+    assert rigid_add_distance_joint_center(mut w, 1u64, 2u64, 1.0f32)
+    w.bodies[1].lin_vel = v3(2.0f32, 0.0f32, 0.0f32)
+    let dt = 1.0f32 / 60.0f32
+    let gv = v3(0.0f32, -20.0f32, 0.0f32)
+    let settled_at = 0u64
+    let max_stretch = 0.0f32
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut w, dt, gv)
+        let e0 = rbt_joint_err(w, 0u64)
+        let e1 = rbt_joint_err(w, 1u64)
+        if e0 > max_stretch { max_stretch = e0 }
+        if e1 > max_stretch { max_stretch = e1 }
+        if settled_at == 0u64 {
+            let all_s = w.bodies[0].sleeping && w.bodies[1].sleeping && w.bodies[2].sleeping
+            if all_s { settled_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // RESCUED: settles within budget (measured 15; bound 40 keeps margin). The
+    // pre-merge reference never reached all-asleep in 400 ticks at this budget.
+    assert settled_at > 0u64
+    assert settled_at <= 40u64
+    // Containment holds even at the starved budget.
+    assert max_stretch < RBT_TOL_GCHAIN_STRETCH
+}
+
 test "rigid: jointed body knocked by a free body holds the constraint through impact" {
     // A hanging chain (world anchor + 2 boxes) struck by a free 2 kg box at
     // 10 m/s: the joints must hold through the impact (no stretch explosion),

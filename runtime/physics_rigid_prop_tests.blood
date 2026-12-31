@@ -1618,6 +1618,80 @@ test "rigid prop: seeded loaded joint chains settle contained, deterministically
     assert rpt_joint_chain_run(83003u64)
 }
 
+// ------------------------------------------------- R133 merged-block budgets ---
+
+/// R133 MERGED-BLOCK PROPERTY SUITE: the joint-rows-into-block merge's
+/// convergence economics over SEEDED random jointed configurations at REDUCED
+/// velocity budgets - the regime where removing the two-lane economics pays.
+/// The seeded-chain suite above runs the SHIPPED budget; this suite STARVES the
+/// budget (vel_budget override) and pins that the merged block solver still
+/// settles every seeded scene contained, deterministically, and non-vacuously.
+/// Reuses the grounded-chain builder (jitter + drop + mass + kick randomization
+/// across the seeded space), so the configs span random jointed states while
+/// the oracle lanes match the proven suite: per-step twin determinism, joint-
+/// error containment, equilibrium penetration reserve, full-sleep settling,
+/// joint-impulse non-vacuity. The pre-merge reference did NOT settle these
+/// scenes at the starved budgets within the tick window (the alternating
+/// sequential lanes could not converge the coupled contact+joint system).
+fn rpt_merged_budget_run(seed: u64, budget: u64) -> bool {
+    let wa = rpt_joint_chain_build(seed)
+    let wb = rpt_joint_chain_build(seed)
+    wa.vel_budget = budget
+    wb.vel_budget = budget
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let settled_at = 0u64
+    let max_err = 0.0f32
+    let max_lam = 0.0f32
+    let max_pen = 0.0f32
+    let nj = wa.joints.len()
+    let t = 0u64
+    while t < 400u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step (never folded hashes).
+        assert rigid_states_equal(wa, wb)
+        let ji = 0u64
+        while ji < nj {
+            let e = rpt_joint_err(wa, ji)
+            if e > max_err { max_err = e }
+            let li = 0u64
+            while li < 6u64 {
+                let al = std.f32.abs(wa.joints[ji].lam[li])
+                if al > max_lam { max_lam = al }
+                li = li + 1u64
+            }
+            ji = ji + 1u64
+        }
+        let pen = rpt_box_max_penetration(wa)
+        if pen > max_pen { max_pen = pen }
+        if settled_at == 0u64 {
+            if rpt_all_sleeping(wa) { settled_at = t + 1u64 }
+        }
+        t = t + 1u64
+    }
+    // Settling under the starved budget (the merge's rescue face). Bound keeps
+    // wide margin over the measured ticks (budget 8 ~ 13, budget 4 ~ 14).
+    assert settled_at > 0u64
+    assert settled_at <= 60u64
+    // Containment: joint error + equilibrium penetration reserve (same oracles
+    // as the proven shipped-budget suite).
+    assert max_err < RPT_TOL_JOINT_ERR
+    assert max_pen <= RIGID_SLOP + RPT_PEN_RESERVE
+    // Non-vacuity: the merged joint rows genuinely carried impulse.
+    assert max_lam > 0.05f32
+    return true
+}
+
+test "rigid prop: merged block solver settles seeded jointed chains at reduced velocity budgets (R133)" {
+    // Budget 8 and 4 straddling the shipped ceiling's reduction range; the
+    // seeds span the builder's jitter/drop/mass/kick randomization.
+    assert rpt_merged_budget_run(91001u64, 8u64)
+    assert rpt_merged_budget_run(92002u64, 8u64)
+    assert rpt_merged_budget_run(93003u64, 4u64)
+    assert rpt_merged_budget_run(94004u64, 4u64)
+}
+
 /// Seeded CCD-orbit BUILDER: sphere or box orbiting a world anchor at seeded
 /// radius/speed. Every seed stays inside the gate-firing zone by construction:
 /// v >= 40 => sweep >= 0.67 > budget (budget <= min_extent <= 1.0 for these

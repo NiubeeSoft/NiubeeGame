@@ -103,3 +103,306 @@ test "sw3d: renders are bit-deterministic" {
     }
     assert painted > 100u64
 }
+
+// ---------------------------------------------------------------------------
+// MATERIAL-AWARE LANE witnesses (Arc A deepening part 9): the additive
+// fb_draw_mesh_3d_sw_mat / fb_draw_mesh_3d_sw_pbr_mat entries consume the
+// imported material knobs - albedo factor x texture, emission ADDED over the
+// lit result, the unlit lighting bypass - with hand-computed dyadic oracles
+// where the f32 tree is exact (ambient 1 pins k = 1; unlit pins kk = 1) and
+// f32-tree-pinned constants elsewhere. Every comparison is element-wise;
+// nothing here touches the pre-existing entries (additive slice).
+// ---------------------------------------------------------------------------
+
+/// Full-screen material-lane test quad: z=0 plane, normals +Z, uv [0,1]^2
+/// (v down), CCW-from-outside winding like the glTF witness quads.
+fn swmq_full() -> Mesh {
+    let m = mesh_new()
+    mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 0.0f32)
+    mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 0.0f32)
+    mesh_add_vert(mut m, v3(1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, 1.0f32)
+    mesh_add_vert(mut m, v3(-1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), 0.0f32, 1.0f32)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 3u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 1u16)
+    return m
+}
+
+/// Material-lane quad with LINEAR uv routing: u spans [u0, u1] across
+/// x in [-1, 1] (v fixed at 0.5) - the clamp-witness geometry (u leaves
+/// [0,1] on both sides when u0 < 0 and u1 > 1).
+fn swmq_uv(u0: f32, u1: f32) -> Mesh {
+    let m = mesh_new()
+    mesh_add_vert(mut m, v3(-1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), u0, 0.5f32)
+    mesh_add_vert(mut m, v3(1.0f32, 1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), u1, 0.5f32)
+    mesh_add_vert(mut m, v3(1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), u1, 0.5f32)
+    mesh_add_vert(mut m, v3(-1.0f32, -1.0f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32), u0, 0.5f32)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 3u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 0u16)
+    mesh_add_idx(mut m, 2u16)
+    mesh_add_idx(mut m, 1u16)
+    return m
+}
+
+/// Uniform RGBA atlas: w*h texels, every pixel (r, g, b, 255).
+fn swmq_atlas(w: u64, h: u64, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let a = Vec.filled<u8>(w * h * 4u64, 0u8)
+    let i = 0u64
+    while i < a.len() {
+        a[i] = r
+        a[i + 1u64] = g
+        a[i + 2u64] = b
+        a[i + 3u64] = 255u8
+        i = i + 4u64
+    }
+    return a
+}
+
+/// The lane's identity vp (full-screen mapping for the test quads).
+fn swmq_ident() -> Mat4 {
+    return Mat4 { m: [1.0f32, 0.0f32, 0.0f32, 0.0f32,
+                      0.0f32, 1.0f32, 0.0f32, 0.0f32,
+                      0.0f32, 0.0f32, 1.0f32, 0.0f32,
+                      0.0f32, 0.0f32, 0.0f32, 1.0f32] }
+}
+
+test "sw3d-mat: unlit flat albedo + emission exact (hand-computed dyadic)" {
+    // Unlit bypass: kk = 1 EXACTLY (the lighting term is never read), so
+    // out = albedo*1 + emission = (0.5+0.25, 0.25+0, 0.75+0) = (0.75, 0.25,
+    // 0.75) -> bytes (191, 63, 191) under truncation (0.75*255 = 191.25,
+    // 0.25*255 = 63.75). Ambient/light are irrelevant - asserted below by
+    // the light-invariance witness.
+    let m = swmq_full()
+    let mat = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.25f32, albedo_b: 0.75f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.25f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: false }
+    let fb = fb_new(64u64, 64u64)
+    let depth = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let n = fb_draw_mesh_3d_sw_mat(mut fb, m, swmq_ident(), v3(0.3f32, 0.5f32, 0.8f32), 0.25f32, mut depth, white.view_of(), 1u64, 1u64, mat)
+    assert n == 2u64
+    // Uniform across the quad (no texture, no lighting): several painted
+    // pixels carry the exact bytes.
+    assert swpix(fb, 32u64, 32u64, 0u64) == 191u8
+    assert swpix(fb, 32u64, 32u64, 1u64) == 63u8
+    assert swpix(fb, 32u64, 32u64, 2u64) == 191u8
+    assert swpix(fb, 32u64, 32u64, 3u64) == 255u8
+    assert swpix(fb, 1u64, 62u64, 0u64) == 191u8
+    assert swpix(fb, 62u64, 1u64, 2u64) == 191u8
+}
+
+test "sw3d-mat: unlit bypasses lighting - light-direction invariant" {
+    // The SAME unlit material under two very different light directions
+    // must render BYTE-IDENTICALLY (the lighting term is bypassed, not just
+    // dimmed); the lit twin (unlit=false, identical factors) MUST vary with
+    // the light - proving the invariance witness discriminates the flag.
+    let m = swmq_full()
+    let mat = Sw3DMat { albedo_r: 0.4f32, albedo_g: 0.8f32, albedo_b: 0.2f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: false }
+    let twin = Sw3DMat { albedo_r: 0.4f32, albedo_g: 0.8f32, albedo_b: 0.2f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let fa = fb_new(64u64, 64u64)
+    let da = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fa, m, swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut da, white.view_of(), 1u64, 1u64, mat)
+    let fb2 = fb_new(64u64, 64u64)
+    let db = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb2, m, swmq_ident(), v3(-0.7f32, -0.2f32, 0.3f32), 0.25f32, mut db, white.view_of(), 1u64, 1u64, mat)
+    let i = 0u64
+    while i < fa.px.len() {
+        assert fa.px[i] == fb2.px[i]
+        i = i + 1u64
+    }
+    // Flat-albedo bytes hold under BOTH lights (0.4, 0.8, 0.2 -> 102, 204,
+    // 51 under truncation: 0.4*255 = 102.0000015 -> 102 etc).
+    assert swpix(fa, 32u64, 32u64, 0u64) == 102u8
+    assert swpix(fa, 32u64, 32u64, 1u64) == 204u8
+    assert swpix(fa, 32u64, 32u64, 2u64) == 51u8
+    // The lit twin varies with the light: light (0,0,1) gives k = 1 (exact
+    // albedo), light (-0.7,-0.2,0.3) gives a smaller lambert factor.
+    let ta = fb_new(64u64, 64u64)
+    let dta = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut ta, m, swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 0.25f32, mut dta, white.view_of(), 1u64, 1u64, twin)
+    let tb = fb_new(64u64, 64u64)
+    let dtb = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut tb, m, swmq_ident(), v3(-0.7f32, -0.2f32, 0.3f32), 0.25f32, mut dtb, white.view_of(), 1u64, 1u64, twin)
+    let diff = 0u64
+    let j = 0u64
+    while j < ta.px.len() {
+        if ta.px[j] != tb.px[j] { diff = diff + 1u64 }
+        j = j + 1u64
+    }
+    assert diff > 100u64
+}
+
+test "sw3d-mat: emission adds over the lit result (ambient-0 backface exact)" {
+    // Backfacing triangle (normal +Z vs light -Z): the lambert term clamps
+    // to 0 and ambient 0 collapses the lit part, so out = emission EXACTLY:
+    // (0.5, 0.25, 0.75) -> bytes (127, 63, 191) under truncation. The
+    // fragment still writes (no culling - the existing lane convention).
+    let m = swmq_full()
+    let mat = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.5f32, emission_g: 0.25f32, emission_b: 0.75f32, unlit: false, use_tex: false }
+    let fb = fb_new(64u64, 64u64)
+    let depth = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let n = fb_draw_mesh_3d_sw_mat(mut fb, m, swmq_ident(), v3(0.0f32, 0.0f32, -1.0f32), 0.0f32, mut depth, white.view_of(), 1u64, 1u64, mat)
+    assert n == 2u64
+    assert swpix(fb, 32u64, 32u64, 0u64) == 127u8
+    assert swpix(fb, 32u64, 32u64, 1u64) == 63u8
+    assert swpix(fb, 32u64, 32u64, 2u64) == 191u8
+    assert swpix(fb, 32u64, 32u64, 3u64) == 255u8
+}
+
+test "sw3d-mat: albedo factor x texture sampling exact (ambient-1 k=1)" {
+    // Ambient 1 pins k = 1 EXACTLY (1 + 0*sl), so out = (texel/255)*factor
+    // with no lighting uncertainty. Uniform (200,100,50) atlas x factor
+    // (0.5,1.0,0.25): the pinned f32 tree gives (200/255)*0.5*255 = 100.0,
+    // (100/255)*1.0*255 = 100.0, (50/255)*0.25*255 = 12.5 -> trunc 12.
+    let m = swmq_full()
+    let mat = Sw3DMat { albedo_r: 0.5f32, albedo_g: 1.0f32, albedo_b: 0.25f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: true }
+    let atlas = swmq_atlas(4u64, 4u64, 200u8, 100u8, 50u8)
+    let fb = fb_new(64u64, 64u64)
+    let depth = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let n = fb_draw_mesh_3d_sw_mat(mut fb, m, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 1.0f32, mut depth, atlas.view_of(), 4u64, 4u64, mat)
+    assert n == 2u64
+    assert swpix(fb, 32u64, 32u64, 0u64) == 100u8
+    assert swpix(fb, 32u64, 32u64, 1u64) == 100u8
+    assert swpix(fb, 32u64, 32u64, 2u64) == 12u8
+    assert swpix(fb, 32u64, 32u64, 3u64) == 255u8
+}
+
+test "sw3d-mat: uv outside [0,1] CLAMPS to the edge texel (R131 convention)" {
+    // 2x1 atlas [RED, GREEN]; the quad routes u = 2.5x + 0.5 across
+    // x in [-1, 1], i.e. u in [-2, 3]. Pixel x=6 samples u ~ -1.49: a
+    // REPEAT wrap would land on GREEN (floor(-2.98) = -3 -> 1), CLAMP keeps
+    // RED; x=32 samples u ~ 0.54 -> GREEN in-range; x=57 samples u ~ 2.49
+    // -> clamps to GREEN. White factor + ambient 1 keep the bytes exact.
+    let m = swmq_uv(-2.0f32, 3.0f32)
+    let mat = Sw3DMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: true }
+    let atlas = Vec.filled<u8>(8u64, 0u8)
+    // texel (0,0) = RED (bytes 0..3), texel (1,0) = GREEN (bytes 4..7);
+    // row-major (iy*tw + ix)*4 with tw=2.
+    atlas[0u64] = 255u8
+    atlas[3u64] = 255u8
+    atlas[5u64] = 255u8
+    atlas[7u64] = 255u8
+    let fb = fb_new(64u64, 64u64)
+    let depth = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let n = fb_draw_mesh_3d_sw_mat(mut fb, m, swmq_ident(), v3(0.0f32, 0.0f32, 1.0f32), 1.0f32, mut depth, atlas.view_of(), 2u64, 1u64, mat)
+    assert n == 2u64
+    // Left region: CLAMPED red (not wrapped green).
+    assert swpix(fb, 6u64, 32u64, 0u64) == 255u8
+    assert swpix(fb, 6u64, 32u64, 1u64) == 0u8
+    assert swpix(fb, 6u64, 32u64, 2u64) == 0u8
+    // Mid: in-range green texel.
+    assert swpix(fb, 32u64, 32u64, 0u64) == 0u8
+    assert swpix(fb, 32u64, 32u64, 1u64) == 255u8
+    assert swpix(fb, 32u64, 32u64, 2u64) == 0u8
+    // Right region: CLAMPED green.
+    assert swpix(fb, 57u64, 32u64, 0u64) == 0u8
+    assert swpix(fb, 57u64, 32u64, 1u64) == 255u8
+    assert swpix(fb, 57u64, 32u64, 2u64) == 0u8
+}
+
+test "sw3d-mat: gltf_mat_to_sw3d maps every knob (use_tex from base_tex)" {
+    // Element-wise field copy (never folded): the converter passes the
+    // linear factors + strength-baked emission + unlit flag straight
+    // through and derives use_tex from base_tex (glTF's implicit white
+    // texture when -1).
+    let gm = GltfMat { albedo_r: 0.25f32, albedo_g: 0.5f32, albedo_b: 0.75f32, albedo_a: 1.0f32, metallic: 0.3f32, roughness: 0.7f32, emission_r: 0.125f32, emission_g: 0.25f32, emission_b: 0.0f32, base_tex: 3i64, unlit: true }
+    let sm = gltf_mat_to_sw3d(gm)
+    assert sm.albedo_r == 0.25f32
+    assert sm.albedo_g == 0.5f32
+    assert sm.albedo_b == 0.75f32
+    assert sm.metallic == 0.3f32
+    assert sm.roughness == 0.7f32
+    assert sm.emission_r == 0.125f32
+    assert sm.emission_g == 0.25f32
+    assert sm.emission_b == 0.0f32
+    assert sm.unlit
+    assert sm.use_tex
+    let gm2 = GltfMat { albedo_r: 1.0f32, albedo_g: 1.0f32, albedo_b: 1.0f32, albedo_a: 0.5f32, metallic: 0.0f32, roughness: 0.5f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, base_tex: -1i64, unlit: false }
+    let sm2 = gltf_mat_to_sw3d(gm2)
+    assert !sm2.use_tex
+    assert !sm2.unlit
+    assert sm2.albedo_r == 1.0f32
+    assert sm2.roughness == 0.5f32
+}
+
+test "sw3d-mat: PBR entry - unlit exact + metallic/roughness consumed" {
+    // Part A: the unlit bypass SHARES the legacy rule (out = base +
+    // emission, no ambient floor, no GGX): (0.5,0.25,0.75) + (0.25,0,0)
+    // -> (191, 63, 191) exact.
+    let m = swmq_full()
+    let mat_u = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.25f32, albedo_b: 0.75f32, metallic: 0.0f32, roughness: 0.0f32, emission_r: 0.25f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: true, use_tex: false }
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let fb = fb_new(64u64, 64u64)
+    let depth = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    let n = fb_draw_mesh_3d_sw_pbr_mat(mut fb, m, swmq_ident(), v3(0.4f32, 0.7f32, 0.6f32), 0.25f32, mut depth, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_u)
+    assert n == 2u64
+    assert swpix(fb, 32u64, 32u64, 0u64) == 191u8
+    assert swpix(fb, 32u64, 32u64, 1u64) == 63u8
+    assert swpix(fb, 32u64, 32u64, 2u64) == 191u8
+    // Part B: two records differing ONLY in metallic/roughness render
+    // BYTE-DIFFERENTLY through the PBR entry (the GGX kernel consumes
+    // them): metal (1.0, 0.25) vs dielectric (0.0, 0.9).
+    let mat_m = Sw3DMat { albedo_r: 0.7f32, albedo_g: 0.7f32, albedo_b: 0.7f32, metallic: 1.0f32, roughness: 0.25f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    let mat_d = Sw3DMat { albedo_r: 0.7f32, albedo_g: 0.7f32, albedo_b: 0.7f32, metallic: 0.0f32, roughness: 0.9f32, emission_r: 0.0f32, emission_g: 0.0f32, emission_b: 0.0f32, unlit: false, use_tex: false }
+    let fbm = fb_new(64u64, 64u64)
+    let dm = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbm, m, swmq_ident(), v3(0.4f32, 0.7f32, 0.6f32), 0.25f32, mut dm, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_m)
+    let fbd = fb_new(64u64, 64u64)
+    let dd = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_pbr_mat(mut fbd, m, swmq_ident(), v3(0.4f32, 0.7f32, 0.6f32), 0.25f32, mut dd, white.view_of(), 1u64, 1u64, v3(0.0f32, 0.0f32, 1.0f32), mat_d)
+    let pdiff = 0u64
+    let i = 0u64
+    while i < fbm.px.len() {
+        if fbm.px[i] != fbd.px[i] { pdiff = pdiff + 1u64 }
+        i = i + 1u64
+    }
+    assert pdiff > 100u64
+    // Part C: the SAME two records through the LEGACY material entry are
+    // byte-IDENTICAL (the legacy entry never reads metallic/roughness -
+    // the structural honesty pin for the documented scope).
+    let flm = fb_new(64u64, 64u64)
+    let dlm = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut flm, m, swmq_ident(), v3(0.4f32, 0.7f32, 0.6f32), 0.25f32, mut dlm, white.view_of(), 1u64, 1u64, mat_m)
+    let fld = fb_new(64u64, 64u64)
+    let dld = Vec.filled<f32>(64u64 * 64u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fld, m, swmq_ident(), v3(0.4f32, 0.7f32, 0.6f32), 0.25f32, mut dld, white.view_of(), 1u64, 1u64, mat_d)
+    let j = 0u64
+    while j < flm.px.len() {
+        assert flm.px[j] == fld.px[j]
+        j = j + 1u64
+    }
+}
+
+test "sw3d-mat: material renders are byte-deterministic" {
+    // Double-render of a textured + emissive + unlit mix: element-wise
+    // identical framebuffer bytes (the lane's determinism guarantee extends
+    // to the material path).
+    let m = swmq_full()
+    let atlas = swmq_atlas(8u64, 8u64, 180u8, 90u8, 220u8)
+    let mat = Sw3DMat { albedo_r: 0.5f32, albedo_g: 0.75f32, albedo_b: 1.0f32, metallic: 0.25f32, roughness: 0.5f32, emission_r: 0.125f32, emission_g: 0.0f32, emission_b: 0.0625f32, unlit: false, use_tex: true }
+    let fa = fb_new(48u64, 48u64)
+    let da = Vec.filled<f32>(48u64 * 48u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fa, m, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.3f32, mut da, atlas.view_of(), 8u64, 8u64, mat)
+    let fb2 = fb_new(48u64, 48u64)
+    let db = Vec.filled<f32>(48u64 * 48u64, 1.0f32)
+    fb_draw_mesh_3d_sw_mat(mut fb2, m, swmq_ident(), v3(0.4f32, 0.8f32, 0.4f32), 0.3f32, mut db, atlas.view_of(), 8u64, 8u64, mat)
+    let i = 0u64
+    while i < fa.px.len() {
+        assert fa.px[i] == fb2.px[i]
+        i = i + 1u64
+    }
+    let painted = 0u64
+    let j = 0u64
+    while j < fa.px.len() {
+        if fa.px[j + 3u64] == 255u8 && (fa.px[j] != 0u8 || fa.px[j + 1u64] != 0u8 || fa.px[j + 2u64] != 0u8) {
+            painted = painted + 1u64
+        }
+        j = j + 4u64
+    }
+    assert painted > 100u64
+}

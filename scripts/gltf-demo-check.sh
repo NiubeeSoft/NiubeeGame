@@ -82,6 +82,22 @@
 # and NO new BMP hex line; the contract lines print from the SHARED gd_core,
 # so both legs emit them identically and are grepped on BOTH legs below.
 #
+# PART-9 MATERIAL-LANE WITNESSES (Arc A deepening part 9): the GD8 six-material
+# scene renders through the MATERIAL-AWARE sw3d entries (fb_draw_mesh_3d_sw_mat
+# / fb_draw_mesh_3d_sw_pbr_mat) - the stored-but-unhonored import knobs land as
+# behavior: M-a mat-tex (albedo x texture through the material lane with the
+# import-time-baked UV transform: screen-TL GREEN / screen-BL YELLOW, the X3
+# expectations; the 8x8 solid texture proves the explicit-dimension sampler),
+# M-b mat-factor (factor x texture pixel EXACT vs the numpy-f32 oracle),
+# M-c mat-emissive (stored emission = factor x strength EXACT + rendered pixel
+# equals the lit+emission oracle + the zero-emission override proves the
+# addition per channel), M-d mat-unlit (flat-albedo oracle pixel + second-light
+# window BYTE-identity on the unlit quad while a lit quad's window differs +
+# the unlit-off override changes the bytes), M-e mat-pbr (metal vs dielectric
+# byte-differ through the GGX entry), M-f mat-det (double render byte-identical)
+# - grepped on BOTH legs. The material scene's BMP travels as [gd] hex7=... for
+# the same cross-leg byte-identity contract.
+#
 # GPU LEG (third build, native-only): gltf.demo.gpu.main uploads the decoded
 # pixels through nh_upload_atlas, draws through the host 3D mesh lane (which
 # samples the uploaded texture per-fragment), composites and reads the
@@ -201,6 +217,23 @@ NB6=$(sed -n 's/^\[gd\] bmp6-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
 [ -n "$NB6" ] || { echo "FAIL: native bmp6-bytes line missing"; exit 1; }
 FS6=$(wc -c < "$WORK/gltf_demo_cubic.bmp" | tr -d ' ')
 [ "$FS6" = "$NB6" ] || { echo "FAIL: cubic bmp file size $FS6 != declared $NB6"; exit 1; }
+# ---- PART-9 material-lane witnesses (M series, native leg) ----
+# RENDER-LEVEL (unlike the part-8 import-shape precedent): the material-aware
+# sw3d entries consume the imported factors; the oracle pixels are numpy-f32
+# mirrors of the rasterizer tree (generator-computed, margin-asserted).
+grep -q "\[gd\] mat-import=true nodes=1/1 meshes=6/6 mats=6/6 texs=2/2 matmap=true" "$WORK/native.out" || { echo "FAIL: material scene import shape + record-material map"; exit 1; }
+grep -q "\[gd\] mat-tex=true" "$WORK/native.out" || { echo "FAIL: textured albedo through the material lane (baked UV transform)"; exit 1; }
+grep -q "\[gd\] mat-factor=true" "$WORK/native.out" || { echo "FAIL: albedo factor x texture exact oracle"; exit 1; }
+grep -q "\[gd\] mat-emissive=true store=true adds=true" "$WORK/native.out" || { echo "FAIL: emission addition (stored strength scaling + visible delta)"; exit 1; }
+grep -q "\[gd\] mat-unlit=true flag-consumed=true light-inv=true lit-differs=true" "$WORK/native.out" || { echo "FAIL: unlit bypass (flat oracle + light invariance + flag consumed)"; exit 1; }
+grep -q "\[gd\] mat-pbr=true" "$WORK/native.out" || { echo "FAIL: metallic/roughness consumption via the PBR entry"; exit 1; }
+grep -q "\[gd\] mat-det=true" "$WORK/native.out" || { echo "FAIL: material render determinism"; exit 1; }
+grep -q "\[gd\] bmp7=written" "$WORK/native.out" || { echo "FAIL: material BMP export missing"; exit 1; }
+test -s "$WORK/gltf_demo_mat.bmp" || { echo "FAIL: gltf_demo_mat.bmp missing"; exit 1; }
+NB7=$(sed -n 's/^\[gd\] bmp7-bytes=\([0-9]*\).*$/\1/p' "$WORK/native.out")
+[ -n "$NB7" ] || { echo "FAIL: native bmp7-bytes line missing"; exit 1; }
+FS7=$(wc -c < "$WORK/gltf_demo_mat.bmp" | tr -d ' ')
+[ "$FS7" = "$NB7" ] || { echo "FAIL: mat bmp file size $FS7 != declared $NB7"; exit 1; }
 
 # wasip1 dual-build leg (skin-demo template): the import+render pipeline is
 # timing-free and host-free - no std.perf/clock, no filesystem, no argv - and
@@ -252,6 +285,16 @@ grep -q "\[gd\] cubic-mid=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic m
 grep -q "\[gd\] cubic-motion=true r-top=(\([0-9]\+\),\([0-9]\+\))" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic motion region counts"; exit 1; }
 grep -q "\[gd\] cubic-lindiff=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic-vs-LINEAR render difference"; exit 1; }
 grep -q "\[gd\] cubic-det=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 cubic determinism"; exit 1; }
+
+# ---- part-9 material-lane witnesses (M series, wasip1 leg) ----
+grep -q "\[gd\] mat-import=true nodes=1/1 meshes=6/6 mats=6/6 texs=2/2 matmap=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 material scene import shape"; exit 1; }
+grep -q "\[gd\] mat-tex=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 textured albedo through the material lane"; exit 1; }
+grep -q "\[gd\] mat-factor=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 factor x texture exact oracle"; exit 1; }
+grep -q "\[gd\] mat-emissive=true store=true adds=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 emission addition"; exit 1; }
+grep -q "\[gd\] mat-unlit=true flag-consumed=true light-inv=true lit-differs=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 unlit bypass"; exit 1; }
+grep -q "\[gd\] mat-pbr=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 metallic/roughness consumption"; exit 1; }
+grep -q "\[gd\] mat-det=true" "$WORK/wasi.out" || { echo "FAIL: wasip1 material render determinism"; exit 1; }
+grep -q "\[gd\] bmp7=memory" "$WORK/wasi.out" || { echo "FAIL: wasip1 in-memory material leg marker missing"; exit 1; }
 
 # ---- part-8 witnesses (V series, native + wasip1 legs) ----
 # IMPORT-LEVEL ONLY (no render path honors a slot yet - the unlit precedent:
@@ -314,6 +357,13 @@ WHEX6=$(sed -n "s/^\[gd\] hex6=\(.*\)$/\1/p" "$WORK/wasi.out")
 [ -n "$WHEX6" ] || { echo "FAIL: wasip1 hex6 payload missing"; exit 1; }
 [ "$NHEX6" = "$WHEX6" ] || { echo "FAIL: cubic BMP bytes diverge across legs"; exit 1; }
 [ "${#NHEX6}" = "$((NB6 * 2))" ] || { echo "FAIL: hex6 payload length != 2x declared bmp6-bytes"; exit 1; }
+# Material-scene BMP: same cross-leg identity contract (hex7).
+NHEX7=$(sed -n "s/^\[gd\] hex7=\(.*\)$/\1/p" "$WORK/native.out")
+WHEX7=$(sed -n "s/^\[gd\] hex7=\(.*\)$/\1/p" "$WORK/wasi.out")
+[ -n "$NHEX7" ] || { echo "FAIL: native hex7 payload missing"; exit 1; }
+[ -n "$WHEX7" ] || { echo "FAIL: wasip1 hex7 payload missing"; exit 1; }
+[ "$NHEX7" = "$WHEX7" ] || { echo "FAIL: material BMP bytes diverge across legs"; exit 1; }
+[ "${#NHEX7}" = "$((NB7 * 2))" ] || { echo "FAIL: hex7 payload length != 2x declared bmp7-bytes"; exit 1; }
 
 # ---- GPU leg (native-only): decoded pixels -> nh_upload_atlas -> GPU mesh
 # lane samples them -> composite -> readback proves the quadrant colors.
@@ -332,4 +382,4 @@ grep -q "\[gdg\] draw=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg mesh draw"; ex
 grep -q "\[gdg\] quads=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg sampled-texture pixels"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR and CUBICSPLINE scenes) + GPU leg green (upload -> sampled render)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE and MATERIAL-LANE scenes) + GPU leg green (upload -> sampled render)"

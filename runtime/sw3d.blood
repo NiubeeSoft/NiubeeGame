@@ -143,6 +143,337 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
     return drawn
 }
 
+// ---------------------------------------------------------------------------
+// MATERIAL-AWARE LANE (Arc A deepening part 9): imported glTF material
+// factors consumed by the CPU rasterizer. ADDITIVE slice (the PBR-variant
+// precedent): fb_draw_mesh_3d_sw and fb_draw_mesh_3d_sw_pbr stay textually
+// UNCHANGED, so every existing caller keeps bit-identical output; the two
+// entries below are the opt-in for material-bearing draws.
+//
+// DATA PATH: GltfImport.mats records reach these entries through
+// gltf_mat_to_sw3d (gltf_import.blood), which copies the linear factors
+// straight through - the emission factors ALREADY carry the KHR
+// emissiveStrength scaling baked at parse time (one f64 rounding at store),
+// and `unlit` passes the KHR_materials_unlit flag through verbatim. The
+// caller resolves the base texture itself (GltfMat.base_tex indexes
+// GltfImport.texs) and passes its decoded RGBA pixels as `atlas` with the
+// record's REAL dimensions - the sampler below takes explicit tw/th, unlike
+// the legacy lane's fixed-domain helper.
+//
+// CONSUMPTION SCOPE (honesty pattern - consume what the lane's shading model
+// supports, report the rest):
+// - CONSUMED (both entries): albedo factor x baseColorTexture (use_tex;
+//   factors only when the material resolved no texture - glTF's implicit
+//   white baseColorTexture), and emission ADDITIVE over the lit result per
+//   glTF semantics (emissive is self-luminance, not lighting: out =
+//   albedo-term x lighting + emission).
+// - CONSUMED (unlit flag): bypasses the lighting term ENTIRELY - out =
+//   albedo-term + emission, with no Lambert factor, no ambient floor and no
+//   GGX contribution (KHR_materials_unlit: the material is unaffected by
+//   lights; emission stays because it is not a light).
+// - CONSUMED (opt-in PBR entry only): metallic/roughness feed the GGX
+//   kernel pbr_shade; the legacy material entry NEVER reads them (the
+//   MaterialDef placeholder-field precedent), so metallic/roughness edits
+//   cannot move legacy-material bytes.
+// - STORED-NOT-CONSUMED (documented): the NRM/OCC slots (the CPU lane has no
+//   normal mapping and no indirect-light term for occlusion), the MR/EMI
+//   slot TEXTURES (per-slot sampler application is the documented host-side
+//   follow-up; a slot texture would need a second texture input the lane's
+//   draw signature does not carry), and albedo ALPHA (the lane writes opaque
+//   255 - no blending stage exists here).
+//
+// SAMPLING: nearest-texel with CLAMP-to-edge on both axes (the R131 lane
+// convention: no REPEAT - sampler application stays a documented deferral);
+// UV origin top-left, v-down, matching the decode order (PNG row order ==
+// engine UV v order, no flip). Affine (screen-space) interpolation of uv
+// like both legacy entries - perspective correction stays out of scope for
+// this deterministic CPU lane.
+// ---------------------------------------------------------------------------
+
+/// The sw3d lane's material input surface (part 9). All fields are consumed
+/// EXCEPT metallic/roughness in the legacy entry (documented there; the PBR
+/// entry feeds them to pbr_shade). Compose from a GltfMat with
+/// gltf_mat_to_sw3d; `use_tex` derives from base_tex >= 0 (factors-only when
+/// the material resolved no baseColorTexture).
+@derive(Copy) pub struct Sw3DMat {
+    /// Linear albedo factor, multiplied onto the sampled texel (or used
+    /// directly when use_tex is false - glTF's implicit white texture).
+    pub albedo_r: f32
+    pub albedo_g: f32
+    pub albedo_b: f32
+    /// GGX inputs (pbr entry only; the legacy entry never reads them).
+    pub metallic: f32
+    pub roughness: f32
+    /// Linear emission factor WITH the KHR emissiveStrength scaling already
+    /// baked at parse time; ADDED to the lit result (never multiplied).
+    pub emission_r: f32
+    pub emission_g: f32
+    pub emission_b: f32
+    /// KHR_materials_unlit flag: true bypasses the lighting term entirely.
+    pub unlit: bool
+    /// True = sample `atlas` (the resolved baseColorTexture) and multiply by
+    /// the albedo factor; false = factors only (white implicit texture).
+    pub use_tex: bool
+}
+
+/// Sample an RGBA8 texture at absolute uv with EXPLICIT dimensions (unlike
+/// sw_atlas_rgb, whose pixel domain is the fixed atlas constant). Nearest
+/// texel, CLAMP-to-edge both axes (the lane's R131 convention), top-left uv
+/// origin. Caller contract: atlas.len() >= tw*th*4 (same shape as the legacy
+/// lane's aw contract). Zero dimensions defend to 1 (fail-safe, never a
+/// u64 underflow on tw-1).
+fn sw_tex_rgb(atlas: [u8], tw: u64, th: u64, u: f32, v: f32) -> (u8, u8, u8) {
+    let tws = if tw == 0u64 { 1u64 } else { tw }
+    let ths = if th == 0u64 { 1u64 } else { th }
+    let px = u * tws.to_f32()
+    let py = v * ths.to_f32()
+    if px < 0.0f32 { px = 0.0f32 }
+    if py < 0.0f32 { py = 0.0f32 }
+    let ix = px.to_u64()
+    let iy = py.to_u64()
+    if ix >= tws { ix = tws - 1u64 }
+    if iy >= ths { iy = ths - 1u64 }
+    let i = (iy * tws + ix) * 4u64
+    (atlas[i], atlas[i + 1u64], atlas[i + 2u64])
+}
+
+/// Material-aware Lambert rasterizer (part 9): IDENTICAL projection, depth
+/// test, affine interpolation and per-vertex Lambert bake as
+/// fb_draw_mesh_3d_sw, but each fragment shades with the material record:
+///   base   = (texel/255) * albedo_factor   (texel = white when !use_tex)
+///   k      = unlit ? 1 : ambient + (1 - ambient) * lambert
+///   out    = base * k + emission           (emission ADDITIVE, clamped)
+/// `tw`/`th` are the atlas texture's real dimensions (ignored when
+/// !use_tex). Returns triangles drawn.
+pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, ambient: f32, mut depth: Vec<f32>, atlas: [u8], tw: u64, th: u64, mat: Sw3DMat) -> u64 {
+    let ln = v3_norm(light)
+    // Transform every vertex once: screen xy (pixels, y down) + ndc z.
+    let n = m.vert_n
+    let sx = Vec.new<f32>()
+    let sy = Vec.new<f32>()
+    let sz = Vec.new<f32>()
+    let vu = Vec.new<f32>()
+    let vv = Vec.new<f32>()
+    let vl = Vec.new<f32>()
+    let i = 0u64
+    while i < n {
+        let vt = m.verts[i]
+        let p = mat4_xform_ndc(vp, vt.pos)
+        sx.push((p.x * 0.5f32 + 0.5f32) * fb.w.to_f32())
+        sy.push((0.5f32 - p.y * 0.5f32) * fb.h.to_f32())
+        sz.push(p.z)
+        // Per-vertex: uv + Lambert factor (same bake as the legacy lane).
+        vu.push(vt.u)
+        vv.push(vt.v)
+        let lam = v3_dot(vt.normal, ln)
+        vl.push(if lam < 0.0f32 { 0.0f32 } else { lam })
+        i = i + 1u64
+    }
+    let drawn = 0u64
+    let t = 0u64
+    while t + 3u64 <= m.idx_n {
+        let i0 = m.idx[t].to_u64()
+        let i1 = m.idx[t + 1u64].to_u64()
+        let i2 = m.idx[t + 2u64].to_u64()
+        if i0 >= n || i1 >= n || i2 >= n {
+            t = t + 3u64
+            continue
+        }
+        let ax = sx[i0]
+        let ay = sy[i0]
+        let bx = sx[i1]
+        let by = sy[i1]
+        let cx = sx[i2]
+        let cy = sy[i2]
+        let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        // Bounding box clamped to the framebuffer (one-pixel margin) - same
+        // edge-function rasterization shape as the legacy lane above.
+        let minx = if ax < bx { if ax < cx { ax } else { cx } } else { if bx < cx { bx } else { cx } }
+        let maxx = if ax > bx { if ax > cx { ax } else { cx } } else { if bx > cx { bx } else { cx } }
+        let miny = if ay < by { if ay < cy { ay } else { cy } } else { if by < cy { by } else { cy } }
+        let maxy = if ay > by { if ay > cy { ay } else { cy } } else { if by > cy { by } else { cy } }
+        let x0 = if minx < 0.0f32 { 0u64 } else { minx.to_u64() }
+        let y0 = if miny < 0.0f32 { 0u64 } else { miny.to_u64() }
+        let x1f = maxx + 1.0f32
+        let y1f = maxy + 1.0f32
+        let x1 = if x1f > fb.w.to_f32() { fb.w } else { x1f.to_u64() }
+        let y1 = if y1f > fb.h.to_f32() { fb.h } else { y1f.to_u64() }
+        let py = y0
+        while py < y1 {
+            let pxx = x0
+            while pxx < x1 {
+                let fx = pxx.to_f32() + 0.5f32
+                let fy = py.to_f32() + 0.5f32
+                let d0 = (bx - ax) * (fy - ay) - (by - ay) * (fx - ax)
+                let d1 = (cx - bx) * (fy - by) - (cy - by) * (fx - bx)
+                let d2 = (ax - cx) * (fy - cy) - (ay - cy) * (fx - cx)
+                let inside = (d0 >= 0.0f32 && d1 >= 0.0f32 && d2 >= 0.0f32) || (d0 <= 0.0f32 && d1 <= 0.0f32 && d2 <= 0.0f32)
+                if inside {
+                    let inv = 1.0f32 / area
+                    // Same barycentric mapping as the legacy lane (d1 weights
+                    // A, d2 weights B, d0 weights C).
+                    let wa = d1 * inv
+                    let wb = d2 * inv
+                    let wc = d0 * inv
+                    let z = wa * sz[i0] + wb * sz[i1] + wc * sz[i2]
+                    let di = py * fb.w + pxx
+                    if z < depth[di] {
+                        depth[di] = z
+                        let su = wa * vu[i0] + wb * vu[i1] + wc * vu[i2]
+                        let sv = wa * vv[i0] + wb * vv[i1] + wc * vv[i2]
+                        let sl = wa * vl[i0] + wb * vl[i1] + wc * vl[i2]
+                        // Material shading: albedo factor x texture (white
+                        // implicit texture when !use_tex), lighting bypassed
+                        // entirely for unlit materials, emission ADDED last.
+                        let alb = if mat.use_tex { sw_tex_rgb(atlas, tw, th, su, sv) } else { (255u8, 255u8, 255u8) }
+                        let br = alb.0.to_f32() / 255.0f32 * mat.albedo_r
+                        let bg = alb.1.to_f32() / 255.0f32 * mat.albedo_g
+                        let bb = alb.2.to_f32() / 255.0f32 * mat.albedo_b
+                        let kk = if mat.unlit { 1.0f32 } else { ambient + (1.0f32 - ambient) * sl }
+                        let pi = di * 4u64
+                        fb.px[pi] = sw_byte(br * kk + mat.emission_r)
+                        fb.px[pi + 1u64] = sw_byte(bg * kk + mat.emission_g)
+                        fb.px[pi + 2u64] = sw_byte(bb * kk + mat.emission_b)
+                        fb.px[pi + 3u64] = 255u8
+                    }
+                }
+                pxx = pxx + 1u64
+            }
+            py = py + 1u64
+        }
+        drawn = drawn + 1u64
+        t = t + 3u64
+    }
+    return drawn
+}
+
+/// Material-aware PBR rasterizer (part 9): IDENTICAL projection, depth test,
+/// per-pixel normal interpolation and atlas sampling as fb_draw_mesh_3d_sw_pbr,
+/// but the fragment shade consumes the material record:
+///   base   = (texel/255) * albedo_factor   (texel = white when !use_tex)
+///   unlit  => out = base + emission        (no ambient floor, no GGX)
+///   lit    => out = base * ambient + pbr_shade(base, ..., metallic,
+///            roughness) + emission
+/// The ambient ADDITIVE-floor convention and the emission-after-shade order
+/// match the PBR lane's documented rules (material.blood module note:
+/// "callers add emission"); metallic/roughness come from the material
+/// record instead of per-draw parameters. Returns triangles drawn.
+pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, ambient: f32, mut depth: Vec<f32>, atlas: [u8], tw: u64, th: u64, view_dir: Vec3, mat: Sw3DMat) -> u64 {
+    let ln = v3_norm(light)
+    let vd = v3_norm(view_dir)
+    // Transform every vertex once: screen xy (pixels, y down) + ndc z.
+    let n = m.vert_n
+    let sx = Vec.new<f32>()
+    let sy = Vec.new<f32>()
+    let sz = Vec.new<f32>()
+    let vu = Vec.new<f32>()
+    let vv = Vec.new<f32>()
+    let nx = Vec.new<f32>()
+    let ny = Vec.new<f32>()
+    let nz = Vec.new<f32>()
+    let i = 0u64
+    while i < n {
+        let vt = m.verts[i]
+        let p = mat4_xform_ndc(vp, vt.pos)
+        sx.push((p.x * 0.5f32 + 0.5f32) * fb.w.to_f32())
+        sy.push((0.5f32 - p.y * 0.5f32) * fb.h.to_f32())
+        sz.push(p.z)
+        // Per-vertex: uv + object-space normal (interpolated per pixel below,
+        // exactly like the legacy PBR entry).
+        vu.push(vt.u)
+        vv.push(vt.v)
+        nx.push(vt.normal.x)
+        ny.push(vt.normal.y)
+        nz.push(vt.normal.z)
+        i = i + 1u64
+    }
+    let drawn = 0u64
+    let t = 0u64
+    while t + 3u64 <= m.idx_n {
+        let i0 = m.idx[t].to_u64()
+        let i1 = m.idx[t + 1u64].to_u64()
+        let i2 = m.idx[t + 2u64].to_u64()
+        if i0 >= n || i1 >= n || i2 >= n {
+            t = t + 3u64
+            continue
+        }
+        let ax = sx[i0]
+        let ay = sy[i0]
+        let bx = sx[i1]
+        let by = sy[i1]
+        let cx = sx[i2]
+        let cy = sy[i2]
+        let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        // Bounding box clamped to the framebuffer (one-pixel margin) - same
+        // edge-function rasterization shape as the legacy PBR entry above.
+        let minx = if ax < bx { if ax < cx { ax } else { cx } } else { if bx < cx { bx } else { cx } }
+        let maxx = if ax > bx { if ax > cx { ax } else { cx } } else { if bx > cx { bx } else { cx } }
+        let miny = if ay < by { if ay < cy { ay } else { cy } } else { if by < cy { by } else { cy } }
+        let maxy = if ay > by { if ay > cy { ay } else { cy } } else { if by > cy { by } else { cy } }
+        let x0 = if minx < 0.0f32 { 0u64 } else { minx.to_u64() }
+        let y0 = if miny < 0.0f32 { 0u64 } else { miny.to_u64() }
+        let x1f = maxx + 1.0f32
+        let y1f = maxy + 1.0f32
+        let x1 = if x1f > fb.w.to_f32() { fb.w } else { x1f.to_u64() }
+        let y1 = if y1f > fb.h.to_f32() { fb.h } else { y1f.to_u64() }
+        let py = y0
+        while py < y1 {
+            let pxx = x0
+            while pxx < x1 {
+                let fx = pxx.to_f32() + 0.5f32
+                let fy = py.to_f32() + 0.5f32
+                let d0 = (bx - ax) * (fy - ay) - (by - ay) * (fx - ax)
+                let d1 = (cx - bx) * (fy - by) - (cy - by) * (fx - bx)
+                let d2 = (ax - cx) * (fy - cy) - (ay - cy) * (fx - cx)
+                let inside = (d0 >= 0.0f32 && d1 >= 0.0f32 && d2 >= 0.0f32) || (d0 <= 0.0f32 && d1 <= 0.0f32 && d2 <= 0.0f32)
+                if inside {
+                    let inv = 1.0f32 / area
+                    // Same barycentric mapping as the legacy PBR entry (d1
+                    // weights A, d2 weights B, d0 weights C).
+                    let wa = d1 * inv
+                    let wb = d2 * inv
+                    let wc = d0 * inv
+                    let z = wa * sz[i0] + wb * sz[i1] + wc * sz[i2]
+                    let di = py * fb.w + pxx
+                    if z < depth[di] {
+                        depth[di] = z
+                        let su = wa * vu[i0] + wb * vu[i1] + wc * vu[i2]
+                        let sv = wa * vv[i0] + wb * vv[i1] + wc * vv[i2]
+                        let snx = wa * nx[i0] + wb * nx[i1] + wc * nx[i2]
+                        let sny = wa * ny[i0] + wb * ny[i1] + wc * ny[i2]
+                        let snz = wa * nz[i0] + wb * nz[i1] + wc * nz[i2]
+                        // Material shading: albedo factor x texture (white
+                        // implicit texture when !use_tex).
+                        let alb = if mat.use_tex { sw_tex_rgb(atlas, tw, th, su, sv) } else { (255u8, 255u8, 255u8) }
+                        let br = alb.0.to_f32() / 255.0f32 * mat.albedo_r
+                        let bg = alb.1.to_f32() / 255.0f32 * mat.albedo_g
+                        let bb = alb.2.to_f32() / 255.0f32 * mat.albedo_b
+                        let pi = di * 4u64
+                        if mat.unlit {
+                            // Unlit bypass: no ambient floor, no GGX - the
+                            // albedo term plus emission, directly.
+                            fb.px[pi] = sw_byte(br + mat.emission_r)
+                            fb.px[pi + 1u64] = sw_byte(bg + mat.emission_g)
+                            fb.px[pi + 2u64] = sw_byte(bb + mat.emission_b)
+                        } else {
+                            let lit = pbr_shade(v3(br, bg, bb), v3(snx, sny, snz), vd, ln, light, mat.metallic, mat.roughness)
+                            fb.px[pi] = sw_byte(br * ambient + lit.x + mat.emission_r)
+                            fb.px[pi + 1u64] = sw_byte(bg * ambient + lit.y + mat.emission_g)
+                            fb.px[pi + 2u64] = sw_byte(bb * ambient + lit.z + mat.emission_b)
+                        }
+                        fb.px[pi + 3u64] = 255u8
+                    }
+                }
+                pxx = pxx + 1u64
+            }
+            py = py + 1u64
+        }
+        drawn = drawn + 1u64
+        t = t + 3u64
+    }
+    return drawn
+}
+
 /// PBR variant of the rasterizer (campaign 4 round 74, rendering-depth arc):
 /// identical projection, depth test and atlas sampling as fb_draw_mesh_3d_sw,
 /// but shades each fragment with the Cook-Torrance GGX kernel (material.blood

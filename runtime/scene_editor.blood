@@ -3271,6 +3271,141 @@ pub fn se_layout_cv_label_y(l: SeLayout) -> u64 { return se_layout_cv_y0(l) - 12
 /// Interior plot column count: tx1 - tx0 - 1 (271 at default). Pure.
 pub fn se_layout_cv_nc(l: SeLayout) -> u64 { return se_layout_tx1(l) - se_layout_tx0(l) - 1u64 }
 
+// ------------------------------------------------- Pointer hit-testing ---
+
+// Mouse targeting / click selection (Arc D deepening part 13): the PURE
+// geometry layer the pointer events route through. The editor's whole UI is
+// ONE framebuffer image node (the m2-window external-slot pattern), so the
+// pkg/ui shell delivers raw logical coordinates and THIS layer decides what
+// they mean: pane rectangles first (se_layout_hit_test), then the per-pane
+// internal bands (tree rows / property rows / timeline track rows + the time
+// axis). Everything here is pure window-free geometry over SeLayout state -
+// the oracle suite pins every region, boundary and linked-split case without
+// a window, and the app dispatch (se_run_cmd's SE_APP_CLICK handler) consumes
+// the results through the SAME se_run_cmd recursion the grammar path uses.
+//
+// Boundary convention (documented, oracle-pinned): EVERY rectangle is
+// HALF-OPEN [x0, x0+w) x [y0, y0+h) - a point ON the far edge belongs to the
+// NEXT region (the gap or the neighbouring pane), never to this one. Gaps,
+// margins, the menu bar and the status band hit NOTHING (SE_PANE_COUNT - the
+// fail-closed form the dispatch refuses reason=nopane). Row bands follow the
+// same half-open rule row by row.
+//
+// The internal-band constants live HERE (single source of truth - the
+// render layer aliases them, the SE_WIN_W precedent) so the hit geometry and
+// the painted geometry can never diverge; the values reproduce the pre-arc
+// hardcoded renderer constants EXACTLY (tree rows from y=44 at 12px pitch,
+// property rows from y=96 at 14px pitch, timeline track rows at 22px pitch
+// from the layout-derived row_y getter).
+
+/// First tree row's y: the panel top (MENUBAR_H + 4 = 24) plus the 20px
+/// "SCENE HIERARCHY" header band (44 at the fixed tree chrome - the tree
+/// pane carries no height dimension, so its internal band is layout-INDEPENDENT). Pure.
+pub const SE_TREE_ROWS_Y0: u64 = 44u64
+/// Tree row pitch (the renderer's ROW_H). Pure.
+pub const SE_TREE_ROW_H: u64 = 12u64
+/// First property row's y (the whitelisted-field band start; the NODE/NAME/
+/// PARENT header lines paint above it). Pure.
+pub const SE_PROP_ROWS_Y0: u64 = 96u64
+/// Property row pitch (the renderer's PROP_ROW_H). Pure.
+pub const SE_PROP_ROW_H: u64 = 14u64
+/// Timeline track-row pitch (the renderer's TL_ROW_H; the row COUNT is the
+/// caller's - the active clip's tracks capped at the painted maximum). Pure.
+pub const SE_TL_ROW_H: u64 = 22u64
+
+/// Which pane contains the window-space point (x, y), or SE_PANE_COUNT when
+/// nothing does (gaps, margins, menu bar, status band, out-of-window). The
+/// pane rectangles come from the CURRENT layout state, so resized layouts
+/// hit-test correctly by construction (the linked preview/timeline split
+/// needs no special case - each pane carries its own rect). Half-open rects:
+/// see the section header. Pure.
+pub fn se_layout_hit_test(l: SeLayout, x: u64, y: u64) -> u64 {
+    // Tree: left column. The hit band matches the PAINT exactly: se_r_tree
+    // fills STATUS_Y - MENUBAR_H - 4 tall from COL_TOP (bottom edge 584 -
+    // the tree/props panels carry NO gap above the status line; only the
+    // right column does, via COL_BOTTOM).
+    if x >= l.tree_x && x < l.tree_x + l.tree_w && y >= SE_LAYOUT_COL_TOP && y < SE_LAYOUT_STATUS_Y {
+        return SE_PANE_TREE
+    }
+    // Props: middle column, the same painted band.
+    if x >= l.prop_x && x < l.prop_x + l.prop_w && y >= SE_LAYOUT_COL_TOP && y < SE_LAYOUT_STATUS_Y {
+        return SE_PANE_PROPS
+    }
+    // Preview: right column top (its own y band from the layout state).
+    if x >= l.prev_x && x < l.prev_x + l.prev_w && y >= l.prev_y && y < l.prev_y + l.prev_h {
+        return SE_PANE_PREVIEW
+    }
+    // Timeline: right column bottom.
+    if x >= l.tl_x && x < l.tl_x + l.tl_w && y >= l.tl_y && y < l.tl_y + l.tl_h {
+        return SE_PANE_TIMELINE
+    }
+    return SE_PANE_COUNT
+}
+
+/// Visible-tree-row index under window-space y, or -1 when the point misses
+/// the row band (above the first row, below the last VISIBLE row, or an
+/// empty forest). The caller passes the visible-row count (se_visible_rows
+/// length - collapse-filtered, so hidden rows never hit). Half-open row
+/// bands: row i covers [SE_TREE_ROWS_Y0 + i*SE_TREE_ROW_H, +SE_TREE_ROW_H).
+/// Layout-independent (the tree pane carries no height dimension). Pure.
+pub fn se_tree_row_at(vis: u64, y: u64) -> i64 {
+    if vis == 0u64 { return -1i64 }
+    if y < SE_TREE_ROWS_Y0 { return -1i64 }
+    let i = (y - SE_TREE_ROWS_Y0) / SE_TREE_ROW_H
+    if i >= vis { return -1i64 }
+    return i.to_i64()
+}
+
+/// Whitelisted-property-row index under window-space y, or -1 on a miss
+/// (above the field band, past the LAST field row, or zero fields). The
+/// caller passes se_field_list().len() - the canonical whitelisted count the
+/// renderer paints. Half-open row bands at SE_PROP_ROW_H pitch from
+/// SE_PROP_ROWS_Y0. Pure.
+pub fn se_prop_row_at(nfields: u64, y: u64) -> i64 {
+    if nfields == 0u64 { return -1i64 }
+    if y < SE_PROP_ROWS_Y0 { return -1i64 }
+    let i = (y - SE_PROP_ROWS_Y0) / SE_PROP_ROW_H
+    if i >= nfields { return -1i64 }
+    return i.to_i64()
+}
+
+/// Timeline track-row index under window-space y, or -1 on a miss (above
+/// the first row, past the last PAINTED row, or zero tracks). The caller
+/// passes the painted row count (the active clip's tracks capped at the
+/// renderer's maximum). Bands start at the layout-derived row_y getter, so
+/// a resized timeline hit-tests correctly by construction. Half-open bands
+/// at SE_TL_ROW_H pitch. Pure.
+pub fn se_tl_row_at(l: SeLayout, nrows: u64, y: u64) -> i64 {
+    if nrows == 0u64 { return -1i64 }
+    let ry = se_layout_row_y(l)
+    if y < ry { return -1i64 }
+    let i = (y - ry) / SE_TL_ROW_H
+    if i >= nrows { return -1i64 }
+    return i.to_i64()
+}
+
+/// Scrub time under window-space x across the timeline's time axis
+/// (se_layout_tx0..se_layout_tx1), CLAMPED into [0, dur] - the animseek
+/// clamp precedent (a click left of the axis pins the origin, right of it
+/// pins the end; the label band and the margin all clamp, never refuse).
+/// dur <= 0 pins 0 (the degenerate no-clip form). The mapping is linear in
+/// the pixel span: t = (x - tx0) / (tx1 - tx0) * dur. Pure.
+pub fn se_timeline_time_at(l: SeLayout, x: u64, dur: f32) -> f32 {
+    if dur <= 0.0f32 { return 0.0f32 }
+    let tx0 = se_layout_tx0(l)
+    let tx1 = se_layout_tx1(l)
+    let span = tx1 - tx0
+    if span == 0u64 { return 0.0f32 }
+    if x <= tx0 {
+        return 0.0f32
+    }
+    if x >= tx1 {
+        return dur
+    }
+    let u = (x - tx0).to_f32() / span.to_f32()
+    return u * dur
+}
+
 // ------------------------------------------------- Orientation extraction ---
 
 /// Basis (axis images as columns) back to a unit quaternion, trace-based

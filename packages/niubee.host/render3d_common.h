@@ -3245,4 +3245,133 @@ int nh3d_compute_skin_render(const Nh3dHost *h, const float *vp, const float *co
 // both ways). Sections that run AFTER a skin render and draw with
 // clear_first=1 (the standing frame-start convention) are unaffected.
 
+// ---- Arc C deepening part 8: skinning shadow-slot variant ---------------------
+// The R132-priced gap-list item #1 lands here ("Skinning shadow-slot variant -
+// binding shape probe-feasible (recorded in header); needs lvp uniform field +
+// shared shadow-resource bindings + bias knob policy decision"). The R132 arc
+// probed the binding shape as feasible but DEFERRED it (the factor would couple
+// the skinning lane to the shadow lane's state knobs; the mesh lane already
+// demonstrated the pattern). This round lands it: SKINNED GEOMETRY NOW RECEIVES
+// THE MESH LANE'S SHADOW-MAP TREATMENT. Additive surface: ZERO signature
+// changes, ZERO new symbols, ZERO wrapper/FBI/allowlist churn - the landing is
+// purely internal to render3d_common.c (the WGSL stage, the SkinU growth, the
+// bind-group extension, the resize site). Single-threaded-main assumption
+// matches the module.
+//
+// PHASE-0 PROBE RECORD (wgpu-native v29.0.1.1, macOS arm64 / real Metal; one
+// throwaway single-TU harness in /tmp incl host.m + render3d_common.c for
+// access to the engine's shared statics - deleted after the round per house
+// discipline; each error mode its own process because Path-B aborts kill it):
+//   - BINDING-SHAPE VERDICT (the core question): FEASIBLE AND CLEAN. The
+//     skinning pipeline needs its OWN bind-group layout VARIANT (the mesh
+//     lane's six-binding layout carries the atlas tex/samp entries this lane
+//     does not have), but it binds the SAME shared resource handles: binding 1
+//     = g_3d_shview (texture_depth_2d, TextureBinding usage live since R98/
+//     R100), binding 2 = g_3d_svsamp (sampler_comparison Less), binding 3 =
+//     g_3d_biasub (the shared 8B BiasU). Module / pipeline / bind-group
+//     creation all validate clean (counter unchanged) over the engine's shared
+//     resources. The R132 artifact RE-CONFIRMED: sampling a depth texture
+//     requires TextureBinding usage on the SOURCE - a RenderAttachment-only one
+//     fails the bind group as a CAPTURABLE set_bind_group validation error
+//     (counter+1, NON-NULL handle, survives); a comparison-sampler mismatch is
+//     the SAME capturable class; and a NULL textureView in a bind-group entry
+//     is a PATH-B abort (non-unwinding panic), so nh3d_skinr_ensure's top
+//     non-NULL checks fail closed BEFORE the window (nh3d_ensure guarantees the
+//     three handles, the checks are the defensive form).
+//   - ALL-LIT DEGENERATION (the neutrality mechanism): an all-lit shadow map
+//     reads factor 1.0 everywhere -> c * 1.0 = c BYTE-EXACT (IEEE multiply by
+//     1.0) -> output IDENTICAL to the pre-part-7 unshadowed shade. Probe-
+//     verified exact (the shadow-region probe reads the full lit bytes under an
+//     all-lit map). This is the SAME mechanism as round-100 Phase C's mesh-lane
+//     neutrality (the creation-time all-lit clear), now extended to the
+//     skinning lane.
+//   - SHADOW-WITNESS SHAPE (dyadic-exact, penumbra-free): the AXIS-ALIGNED
+//     shadow light L=(0,0,1) is the clean witness (the viewproj builder handles
+//     it without up-degeneracy: s=(1,0,0), u=(0,1,0)); a caster quad at z=2.5
+//     over a skinned receiver at z=0.5 casts a shadow whose light-space
+//     footprint EQUALS the caster's world xy EXACTLY (parallel projection along
+//     Z) -> a dyadic-exact screen-space boundary. Probe-measured: the shadowed
+//     probe reads (0,0,0) and the lit probes read (255,153,51) EXACTLY, every
+//     changed pixel sits inside the caster's screen footprint (boundary
+//     containment), and the binary comparison is penumbra-free (no PCF). The
+//     shipped oracles use this design (axis-aligned light + axis-aligned
+//     normals + dyadic z planes -> every dot/comparison exact, NO tolerance
+//     band).
+//   - BIAS-KNOB POLICY EVIDENCE: the standing slot-0 bias knob reaches the lane
+//     - raising it above the receiver/caster depth difference (0.0625 for the
+//     witness geometry over the [8,40] volume) flips the shadow region back to
+//     LIT; the default 0.002 keeps it shadowed. Out-of-domain values (>0.1)
+//     refuse closed at the setter (fail-closed, no GPU work).
+//
+// DESIGN (the landed shape):
+//   - FRAGMENT VARIANT: fs_skin gains the shadow factor - the fs_mesh
+//     composition VERBATIM (one shadow-consumption vocabulary across both
+//     lanes): c = albedo * (ambient + (1-ambient) * max(dot(normalize(nrm),
+//     light), 0)) * sh, sh = textureSampleCompare(shadow_tex, csamp, suv,
+//     lsp.z - biasu.bias) with the fs_mesh suv remap. vs_skin gains the lsp
+//     interpolant (@location(2) vec4f = lvp * vec4(pos,1)).
+//   - UNIFORM GROWTH: SkinU 112B -> 176B (the MatU/FogP/SkinU explicit-pad
+//     pattern): vp mat4@0, color/albedo vec4@64, light lr/lg/lb f32@80..91 +
+//     pad0@92, ambient f32@96 + pads@100..111, lvp mat4@112..175 (the part-8
+//     field). lvp rides the STANDING slot-0 shadow state (nh3d_shadow_viewproj_
+//     at(0) - the same builder the shadow pass uploads; one source of truth,
+//     the caller never supplies it, mirroring the mesh lane's VP uniform).
+//   - BIND-GROUP CONSTRUCTION: FOUR entries (0 uniform V|F; 1 depth texture F;
+//     2 comparison sampler F; 3 bias uniform F) over the engine's SHARED slot-0
+//     resources (g_3d_shview / g_3d_svsamp / g_3d_biasub - the same handles the
+//     mesh lane's variants capture; a buffer may appear in multiple bind groups,
+//     the round-104 precedent). The bias rides the SHARED BiasU, uploaded per
+//     draw from the standing slot-0 knob g_3d_shl_bias[0] (the mesh lane's
+//     per-draw upload pattern).
+//   - BIAS-KNOB POLICY (the decision): the skinning lane READS the standing
+//     slot-0 bias knob and carries NO knob of its own. Rationale: the bias is a
+//     property of how the shared shadow map is CONSUMED (the comparison
+//     reference offset), so a separate skinning bias would fork the convention
+//     into two sources of truth for the same comparison. One knob, one
+//     convention, both lanes.
+//   - ALWAYS-ON DECISION (no knob): the shadow sampling is UNCONDITIONAL - the
+//     faithful analogue of the mesh lane's binary shadow treatment (fs_mesh
+//     samples unconditionally since round 100; its neutrality comes from the
+//     all-lit clear, NOT a knob). Evidence: (i) zero API surface (lvp + bias
+//     both ride module state, so no signature/symbol/wrapper/allowlist churn
+//     and no contract flip); (ii) empirical neutrality for both suites (the
+//     harness's shadow map is all-lit when SK/SL run - no shadow render
+//     precedes them; the demo never renders a shadow map) - re-verified by the
+//     full-run measured diff; (iii) the R132 deferral concern (coupling to four
+//     knob families) is answered by CONSUMER-SIDE-ONLY coupling: the skinning
+//     lane reads the slot-0 standing state read-only and never writes any knob
+//     state. The mesh lane's ADVANCED variants (PCF/PBR/user/MRT/cascade) stay
+//     knob-gated (they REPLACE the fragment stage); the skinning lane's shadow
+//     slot is the BASIC treatment, so it follows the basic (unconditional)
+//     precedent.
+//   - PER-HOST REPLICATION: NONE REQUIRED - the render entry's signature is
+//     unchanged, so the three host wrappers, the hd_ wrapper, the FFI allowlist
+//     and the Blood surface are untouched (the R102/R104 audits are vacuous
+//     this round; recorded honestly).
+//   - RESIZE COVERAGE: the skinning bind group captures g_3d_shview, so it JOINS
+//     the resize rebuild list as SITE 13 (nh3d_rebind_skin mirrors the ensure-
+//     time entries with the new view passed explicitly - the R105 stale-handle
+//     discipline); rebuilt only when the skin render lane is live
+//     (g_3d_skinr_ready). The thirteen-site audit lives in
+//     nh3d_shadow_set_resolution's step-2 comment.
+//   - SLOT SCOPE: the skinning lane consumes the SLOT-0 standing shadow state
+//     only (slot selection is a follow-up gap item - the mesh lane's indexed
+//     surface is the precedent).
+//
+// FAILURE CONTRACT: unchanged house form (rc 0/1; fail-closed validation
+// BEFORE any GPU work; the U2 live-checks; the TWO disjoint skinning latches;
+// counter-gated creation windows; the encode-window gate). NEW refusal forms:
+// the shared shadow resources NULL (device-loss class after nh3d_ensure - the
+// defensive non-NULL checks in nh3d_skinr_ensure fail closed BEFORE the
+// bind-group window, since a NULL textureView there is a Path-B abort).
+//
+// NEUTRALITY (two layers): (i) consumers that never call the part-5 entries
+// remain byte-identical by construction (the lane is opt-in by lane usage);
+// (ii) WITHIN the skinning lane, an all-lit shadow map degenerates the shadow
+// factor to 1.0 BYTE-EXACTLY (c * 1.0 = c), so the pre-part-8 SK/SL baselines
+// reproduce EXACTLY (measured: the full-run diff against the pre-change capture
+// is zero for every existing leg). The compute kernels/readback are UNTOUCHED
+// (bit-exact oracles stand). The depth attachment / occlusion behaviour is
+// unchanged from part 7.
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

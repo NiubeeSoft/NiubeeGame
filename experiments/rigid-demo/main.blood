@@ -52,6 +52,15 @@ namespace rigid.demo
 //                       3 boxes, center-anchored distance joints): total
 //                       stretch containment every step + bottom-box height
 //                       band (the chain/rope idiom);
+//   11b. merged_chain  - R133 merged-block witness: the loaded ground chain
+//                        (3 boxes on the ground + 2 distance joints, middle
+//                        kicked) at velocity budget 8 - the two-lane economics
+//                        removal's payoff face. The joint rows solve INSIDE the
+//                        block system, so the contact+joint island co-converges:
+//                        MEASURED settle tick 13 spending 44 velocity iterations
+//                        (the pre-merge two-lane solver spent ~77 at this
+//                        budget); sub-slop stretch; the iteration bound is the
+//                        teeth-sensitive pin (reverting the merge fires it);
 //   12. capsule_roll   - B8 capsule witness: a rolling capsule's angular-
 //                        velocity coupling - the contact-point surface speed
 //                        (v_x + omega_z*r) collapses to the closed-form
@@ -131,6 +140,10 @@ const RMD_SPRING_TICKS: u64 = 600u64
 const RMD_LIMIT_TICKS: u64 = 600u64
 const RMD_MOTOR_TICKS: u64 = 200u64
 const RMD_MOTOR_HOLD_TICKS: u64 = 600u64
+// R133 merged-block witness: the loaded ground chain at a REDUCED velocity
+// budget (the two-lane economics removal's payoff regime) + its tick ceiling.
+const RMD_MERGED_BUDGET: u64 = 8u64
+const RMD_MERGED_CHAIN_TICKS: u64 = 300u64
 
 fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let bytes = std.bytes.of_str(s)
@@ -593,6 +606,64 @@ fn rmd_run_chain(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Ve
         t = t + 1u64
     }
     return (max_stretch, w.bodies[2].pos.y)
+}
+
+/// R133 merged-block witness world: the loaded ground chain (3 boxes on the
+/// ground, 2 center distance joints, middle box kicked) at a REDUCED velocity
+/// budget - the canonical two-lane scene (every body contacts the ground AND
+/// carries joints). With the joint rows folded into the block system the whole
+/// island co-converges; the pre-merge two-lane solver spent ~77 iterations to
+/// settle this at budget 8 (the merged solver spends ~44).
+fn rmd_merged_chain_world(budget: u64) -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    niubee.runtime.rigid_set_ground(mut w, 0.0f32)
+    w.static_restitution = 0.0f32
+    w.static_friction = 0.5f32
+    w.vel_budget = budget
+    let i = 0u64
+    while i < 3u64 {
+        assert niubee.runtime.rigid_add_box(mut w, i, v3d(i.to_f32(), 0.5f32, 0.0f32), v3d(0.4f32, 0.4f32, 0.4f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert niubee.runtime.rigid_add_distance_joint_center(mut w, 0u64, 1u64, 1.0f32)
+    assert niubee.runtime.rigid_add_distance_joint_center(mut w, 1u64, 2u64, 1.0f32)
+    w.bodies[1].lin_vel = v3d(2.0f32, 0.0f32, 0.0f32)
+    return w
+}
+
+/// Merged-chain run: steps until all-asleep (or the tick ceiling); returns
+/// (settle_tick, total_velocity_iters_until_settle, max_total_stretch). The
+/// iteration count is the merge payoff's measurable face (the two-lane solver
+/// needed ~77 at this budget; the bound below pins the merged economics).
+fn rmd_run_merged_chain(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, u64, f32) {
+    let settled_at = 0u64
+    let iters = 0u64
+    let max_stretch = 0.0f32
+    let t = 0u64
+    while t < RMD_MERGED_CHAIN_TICKS {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        if settled_at == 0u64 { iters = iters + w.last_vel_iters }
+        let st = 0.0f32
+        let ji = 0u64
+        while ji < w.joints.len() {
+            let j = w.joints[ji]
+            let ba = w.bodies[j.a]
+            let pa = niubee.runtime.v3_add(ba.pos, niubee.runtime.quat_rotate(ba.orient, j.la))
+            let bb = w.bodies[j.b]
+            let pb = niubee.runtime.v3_add(bb.pos, niubee.runtime.quat_rotate(bb.orient, j.lb))
+            let e = niubee.runtime.v3_len(niubee.runtime.v3_sub(pa, pb)) - j.rest
+            st = st + e
+            ji = ji + 1u64
+        }
+        if st > max_stretch { max_stretch = st }
+        if settled_at == 0u64 {
+            let all_s = w.bodies[0].sleeping && w.bodies[1].sleeping && w.bodies[2].sleeping
+            if all_s { settled_at = t + 1u64 }
+        }
+        if settled_at > 0u64 { break }
+        t = t + 1u64
+    }
+    return (settled_at, iters, max_stretch)
 }
 
 /// Conservation run: returns (momentum drift, KE drift) over the budget.
@@ -1434,6 +1505,18 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_chain = (cw_stretch < 0.02f32) && (cw_stretch > 0.001f32) && (cw_bottom > 6.9f32) && (cw_bottom < 7.05f32)
     say("[rigid] distance_chain stretch=${rmd_milli(cw_stretch)} bottom_y=${rmd_milli(cw_bottom)} ok=${ok_chain}\n")?
 
+    // 11b. R133 merged-block witness: the loaded ground chain at REDUCED
+    //     velocity budget 8 - the two-lane economics removal's payoff face. The
+    //     joint rows now solve INSIDE the block system, so the coupled
+    //     contact+joint island converges together. MEASURED: settles at tick 13
+    //     spending 44 velocity iterations (the pre-merge two-lane solver spent
+    //     77 at this budget; the iteration bound below is the teeth-sensitive
+    //     pin). Stretch stays sub-slop (measured ~0.9 milli).
+    let mcw = rmd_merged_chain_world(RMD_MERGED_BUDGET)
+    let (mc_settle, mc_iters, mc_stretch) = rmd_run_merged_chain(mut mcw, dt, g_down)
+    let ok_merged = (mc_settle > 0u64) && (mc_settle <= 30u64) && (mc_iters <= 60u64) && (mc_stretch < 0.005f32)
+    say("[rigid] merged_chain budget=${RMD_MERGED_BUDGET} settle=${mc_settle} iters=${mc_iters} stretch_m=${rmd_milli(mc_stretch)} ok=${ok_merged}\n")?
+
     // 12. Capsule roll witness (B8): the rolling capsule's angular-velocity
     //     coupling. MEASURED end state after 1200 ticks: v_x = 2718 milli
     //     (the ideal closed form from angular momentum about the contact line
@@ -1631,6 +1714,10 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let (_hw2p, _hw2a, _hw2g, _hw2l) = rmd_run_hinge(mut hw2, dt, g_down)
     let cw2j2 = rmd_chain_world()
     let (_cw2s2, _cw2b2) = rmd_run_chain(mut cw2j2, dt, g_down)
+    // The R133 merged-block twin follows the identical schedule (same builder +
+    // budget, same settle-break runner - determinism makes the paths match).
+    let mcw2 = rmd_merged_chain_world(RMD_MERGED_BUDGET)
+    let (_mc2s, _mc2i, _mc2st) = rmd_run_merged_chain(mut mcw2, dt, g_down)
     // The B8/B9 twins follow the identical schedules (the capsule drop twin
     // gets the same 400 + 30 freeze-tick accounting; the removal twin pair
     // follows the same removal tick).
@@ -1687,6 +1774,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(cbw, cbw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(hw, hw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cw2j, cw2j2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(mcw, mcw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(crw, crw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(cdp, cdp2) { dual = false }
     if !niubee.runtime.rigid_states_equal(ccw, ccw2) { dual = false }
@@ -1718,7 +1806,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

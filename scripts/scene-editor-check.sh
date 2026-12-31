@@ -159,6 +159,32 @@
 #       band probes PANEL) while the frame stays ANCHORED at its bottom-band
 #       position (the frame-top probe DIM in both); the revert (h back to
 #       236) restores the default frame BYTE-IDENTICALLY; determinism rerun.
+#   18. scenario AB (Arc D deepening part 13): mouse targeting / click
+#       selection - the headless pointer-injection hook (`pointer <x> <y>`
+#       lines route synthetic EV_DOWN/EV_UP through the REAL pkg/ui routing
+#       path) drives the se_run_cmd click router: a tree-row click selects
+#       the row's node, a timeline-band click seeks the scrub cursor to the
+#       dyadic-exact x-mapped time, a props-row click opens the numeric
+#       inline field for that field; the refusal forms pin fail-closed
+#       (nopane on the menu bar / column gap / status band - out-of-window
+#       coordinates never reach the dispatch: se_ptr_reply drops them, the
+#       encoding-overflow guard - noview on the preview, norow above the
+#       property field band, nozone in the timeline header).
+#   19. scenario AC (Arc D deepening part 13): the click-selection MOTION
+#       witnesses - TWO INDEPENDENT click runs against one control (the
+#       witnesses interfere when combined: selecting a clip-less node
+#       degenerates the timeline's cursor mapping): the tree click moves the
+#       selection accent (ACC blue) from row 0's band to row 2's band; the
+#       timeline click moves the scrub cursor (white playhead column) from
+#       the axis origin to the half-span; each clicked BMP differs from the
+#       control, the timeline-click rerun is byte-identical (determinism).
+#   20. scenario AD (Arc D deepening part 13): the resize-mode pane indicator
+#       - the keyboard alternative's visible focus model for the pane handles
+#       (`key <scalar>` injection drives 'g'/Tab without a display): mode ON
+#       paints the rose 2px border around the SELECTED pane (timeline by
+#       default), Tab cycles it to the tree (the border MOVES), mode OFF
+#       restores the control frame BYTE-IDENTICALLY; the inactive state paints
+#       zero rose pixels (the additive-witness contract); determinism rerun.
 # Saved-scene assertions are ELEMENT-WISE: exact JSON field fragments
 # grepped out of the serialized documents (never folded hashes); equality
 # claims use byte-exact cmp. Exits non-zero on any mismatch.
@@ -3517,4 +3543,261 @@ NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/aa_b.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/ru
 cmp "$WORK/runAAb/scene_editor.bmp" "$WORK/runAAb2/scene_editor.bmp" || { echo "FAIL: scenario AA-pixels BMP not deterministic across runs"; exit 1; }
 echo "scenario AA-pixels green (default rows 5-7 intrude the frame + enlarged clears them + anchored frame + revert byte-identity, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 31 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario AB (Arc D deepening part 13): mouse targeting / click
+# selection - markers + refusal forms via the headless pointer-injection
+# hook. The seed: Root/A/B nodes + one walk clip (duration 2, px/py
+# tracks) on Root - the SAME generator shape the AA scenario uses.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def skey(t, v):
+    return {"t": t, "v": v}
+def node(name, parent, px, py, pz):
+    return {"name": name, "parent": parent, "px": px, "py": py, "pz": pz, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+doc = {
+    "version": 3,
+    "nodes": [node("Root", "", 0.0, 0.0, 0.0), node("A", "Root", 1.0, 0.0, 0.0), node("B", "Root", -1.0, 2.0, 0.0)],
+    "statics": [],
+    "boxes": [],
+    "name": "",
+    "notes": "",
+    "props": [],
+    "anims": [{
+        "node": "Root", "name": "walk", "duration": 2.0, "is_loop": False,
+        "tracks": [
+            {"channel": "px", "keys": [skey(0.0, 0.0), skey(2.0, 4.0)], "qkeys": []},
+            {"channel": "py", "keys": [skey(0.0, 1.0), skey(2.0, 1.0)], "qkeys": []}
+        ]
+    }]
+}
+with open(work + "/seed_ab.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+print("seed_ab.json written (3 nodes + walk clip)")
+PYEOF
+cat > "$WORK/ab.script" <<'EOF'
+select 0
+pointer 810 420
+pointer 100 68
+pointer 400 110
+editcancel
+pointer 100 10
+pointer 700 100
+pointer 283 300
+pointer 800 590
+pointer 400 90
+pointer 800 350
+EOF
+mkdir -p "$WORK/runAB"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ab.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAB" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/ab.out" 2>&1
+grep -v "^\[gd\]" "$WORK/ab.out" | head -30 || true
+grep -q "^\[se] checks green" "$WORK/ab.out" || { echo "FAIL: scenario AB not green"; tail -5 "$WORK/ab.out"; exit 1; }
+# The three success paths: timeline seek (dyadic-exact t=1 at the half-span),
+# tree-row select (row 2 = B), props-row editnum open (row 1 = py).
+grep -q "^\[se] click timeline x=810 y=420 t=1" "$WORK/ab.out" || { echo "FAIL: AB timeline-click marker missing"; exit 1; }
+grep -q "^\[se] anim seek t=1 from=0" "$WORK/ab.out" || { echo "FAIL: AB inner animseek marker missing"; exit 1; }
+grep -q "^\[se] click tree sel=2 row=2" "$WORK/ab.out" || { echo "FAIL: AB tree-click marker missing"; exit 1; }
+grep -q "^\[se] click props row=1 field=py" "$WORK/ab.out" || { echo "FAIL: AB props-click marker missing"; exit 1; }
+grep -q "^\[se] edit open mode=num node=2 field=py" "$WORK/ab.out" || { echo "FAIL: AB inner editnum marker missing"; exit 1; }
+# The five refusal forms (fail-closed, doc untouched).
+grep -q "^\[se] refused op=click x=100 y=10 reason=nopane" "$WORK/ab.out" || { echo "FAIL: AB nopane (menubar) refusal missing"; exit 1; }
+grep -q "^\[se] refused op=click x=700 y=100 reason=noview" "$WORK/ab.out" || { echo "FAIL: AB noview refusal missing"; exit 1; }
+grep -q "^\[se] refused op=click x=283 y=300 reason=nopane" "$WORK/ab.out" || { echo "FAIL: AB column-gap nopane refusal missing"; exit 1; }
+grep -q "^\[se] refused op=click x=800 y=590 reason=nopane" "$WORK/ab.out" || { echo "FAIL: AB status-band nopane refusal missing"; exit 1; }
+grep -q "^\[se] refused op=click x=400 y=90 reason=norow" "$WORK/ab.out" || { echo "FAIL: AB norow refusal missing"; exit 1; }
+grep -q "^\[se] refused op=click x=800 y=350 pane=timeline reason=nozone" "$WORK/ab.out" || { echo "FAIL: AB nozone refusal missing"; exit 1; }
+# The final selection state (the tree click's lasting effect).
+grep -q "sel=2" "$WORK/ab.out" || { echo "FAIL: AB final sel marker missing"; exit 1; }
+test -s "$WORK/runAB/scene_editor.bmp" || { echo "FAIL: scenario AB BMP witness missing"; exit 1; }
+echo "scenario AB green (tree/timeline/props click targets + 5 refusal forms, sel=2 final)"
+
+# ---------------------------------------------------------------
+# Scenario AC (Arc D deepening part 13): the click-selection MOTION
+# pixel witnesses - the tree accent and the scrub cursor move under
+# clicks; control-vs-clicked differ, clicked rerun byte-identical.
+# ---------------------------------------------------------------
+cat > "$WORK/ac_ctrl.script" <<'EOF'
+select 0
+EOF
+cat > "$WORK/ac_tree.script" <<'EOF'
+select 0
+pointer 100 68
+EOF
+cat > "$WORK/ac_time.script" <<'EOF'
+select 0
+pointer 810 420
+EOF
+mkdir -p "$WORK/runACctrl" "$WORK/runACtree" "$WORK/runACtime" "$WORK/runACtime2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ac_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runACctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/acc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ac_tree.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runACtree" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/act.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ac_time.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runACtime" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/acm.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ac_time.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runACtime2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/acm2.out" 2>&1
+for f in acc act acm acm2; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AC $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# MOTION: each clicked frame differs from the control...
+cmp -s "$WORK/runACctrl/scene_editor.bmp" "$WORK/runACtree/scene_editor.bmp" && { echo "FAIL: AC tree click changed nothing (witness dead?)"; exit 1; }
+cmp -s "$WORK/runACctrl/scene_editor.bmp" "$WORK/runACtime/scene_editor.bmp" && { echo "FAIL: AC timeline click changed nothing (witness dead?)"; exit 1; }
+# ...and the timeline-click rerun is BYTE-IDENTICAL (determinism).
+cmp "$WORK/runACtime/scene_editor.bmp" "$WORK/runACtime2/scene_editor.bmp" || { echo "FAIL: scenario AC BMP not deterministic across runs"; exit 1; }
+# Probe failures must surface the friendly message, not an abrupt set -e abort.
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+ACCENT = (60, 90, 160)     # tree selection accent (se_r_tree's ACC band)
+CURSOR = (250, 250, 250)   # scrub playhead white
+ctrl = work + "/runACctrl/scene_editor.bmp"
+tree = work + "/runACtree/scene_editor.bmp"
+time_run = work + "/runACtime/scene_editor.bmp"
+# TREE ACCENT WITNESS: row 0's band (y 44..56) vs row 2's band (y 68..80),
+# x inside the panel (tree_x+2 .. tree_x+tree_w-2 = 6..278). Control selects
+# Root (row 0): accent countable in row 0's band, ZERO in row 2's. The tree
+# click selects B (row 2): the counts SWAP (the accent MOVES - the navigation
+# witness; measured: ctrl row0=3206/row2=0, clicked row0=0/row2=3242 - the
+# tree kernel paints glyphs over the accent, so the threshold stays well
+# above zero).
+c_row0 = count_color(ctrl, *ACCENT, y0=44, y1=56, x0=6, x1=278)
+c_row2 = count_color(ctrl, *ACCENT, y0=68, y1=80, x0=6, x1=278)
+t_row0 = count_color(tree, *ACCENT, y0=44, y1=56, x0=6, x1=278)
+t_row2 = count_color(tree, *ACCENT, y0=68, y1=80, x0=6, x1=278)
+print("tree accent px: ctrl(row0=%d,row2=%d) treeclick(row0=%d,row2=%d)" % (c_row0, c_row2, t_row0, t_row2))
+assert c_row0 > 50, "ctrl painted no accent on row 0 (control witness dead?)"
+assert c_row2 == 0, "ctrl painted accent on row 2 (%d px)" % c_row2
+assert t_row2 > 50, "tree click painted no accent on row 2 (tree-click motion dead?)"
+assert t_row0 == 0, "tree click kept accent on row 0 (%d px - accent did not move?)" % t_row0
+# CURSOR WITNESS: the playhead column moves from the axis origin (x=674,
+# t=0) to the half-span (x=810, t=1) under the timeline click ALONE (the
+# tree-click run would select a clip-less node and degenerate the cursor
+# mapping - the runs stay independent). The t=0 key marker (WARN) overlaps
+# the origin column's middle rows, but the cursor's remaining rows stay
+# countable (measured: ctrl col674=34); the half-span column carries NO
+# marker (keys sit at t=0/2 -> x=674/946), so its full cursor height counts.
+# Track band y 396..438 (2 tracks * 22px pitch - 2).
+c_col674 = count_color(ctrl, *CURSOR, y0=396, y1=438, x0=674, x1=675)
+c_col810 = count_color(ctrl, *CURSOR, y0=396, y1=438, x0=810, x1=811)
+m_col674 = count_color(time_run, *CURSOR, y0=396, y1=438, x0=674, x1=675)
+m_col810 = count_color(time_run, *CURSOR, y0=396, y1=438, x0=810, x1=811)
+print("cursor col px: ctrl(674=%d,810=%d) timeclick(674=%d,810=%d)" % (c_col674, c_col810, m_col674, m_col810))
+assert c_col674 > 10, "ctrl painted no playhead at the origin column (cursor witness dead?)"
+assert c_col810 == 0, "ctrl painted playhead at the half-span column (%d px)" % c_col810
+assert m_col810 > 10, "timeline click painted no playhead at the half-span column (timeline-click motion dead?)"
+assert m_col674 == 0, "timeline click kept playhead at the origin column (%d px - cursor did not move?)" % m_col674
+PYEOF
+ACP_RC=$?
+set -e
+[ "$ACP_RC" = "0" ] || { echo "FAIL: scenario AC pixel probe"; exit 1; }
+echo "scenario AC green (tree accent + scrub cursor MOVE under clicks, control clean, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario AD (Arc D deepening part 13): the resize-mode pane indicator
+# - the keyboard alternative's visible focus model. `key <scalar>`
+# injection drives 'g' (103) / Tab (9) without a display: mode ON paints
+# the rose border around the selected pane (timeline default), Tab cycles
+# it to the tree, mode OFF restores the control frame byte-identically.
+# ---------------------------------------------------------------
+cat > "$WORK/ad_ctrl.script" <<'EOF'
+select 0
+EOF
+cat > "$WORK/ad_on.script" <<'EOF'
+select 0
+key 103
+EOF
+cat > "$WORK/ad_cyc.script" <<'EOF'
+select 0
+key 103
+key 9
+EOF
+cat > "$WORK/ad_off.script" <<'EOF'
+select 0
+key 103
+key 9
+key 103
+EOF
+mkdir -p "$WORK/runADctrl" "$WORK/runADon" "$WORK/runADcyc" "$WORK/runADoff" "$WORK/runADon2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ad_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runADctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/adctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ad_on.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runADon" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/andon.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ad_cyc.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runADcyc" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/adcyc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ad_off.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runADoff" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/adoff.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ad_on.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runADon2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" "$APP" > "$WORK/andon2.out" 2>&1
+for f in adctrl andon adcyc adoff andon2; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AD $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] layout mode on pane=timeline" "$WORK/andon.out" || { echo "FAIL: AD mode-on marker missing"; exit 1; }
+grep -q "^\[se] layout pane from=timeline to=tree" "$WORK/adcyc.out" || { echo "FAIL: AD pane-cycle marker missing"; exit 1; }
+grep -q "^\[se] layout mode off" "$WORK/adoff.out" || { echo "FAIL: AD mode-off marker missing"; exit 1; }
+# REVERT: mode OFF restores the control frame BYTE-IDENTICALLY (the inactive
+# state paints nothing - the additive-witness contract).
+cmp "$WORK/runADctrl/scene_editor.bmp" "$WORK/runADoff/scene_editor.bmp" || { echo "FAIL: AD revert not byte-identical to control"; exit 1; }
+# DETERMINISM: the mode-on rerun byte-identical.
+cmp "$WORK/runADon/scene_editor.bmp" "$WORK/runADon2/scene_editor.bmp" || { echo "FAIL: scenario AD BMP not deterministic across runs"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(path, x, y):
+    data, off, w, h, row = read_bmp(path)
+    base = off + (h - 1 - y) * row
+    i = base + x * 3
+    return data[i + 2], data[i + 1], data[i]
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+RSZ = (255, 80, 170)       # resize-indicator rose (render.blood RSZ_*)
+ctrl = work + "/runADctrl/scene_editor.bmp"
+on = work + "/runADon/scene_editor.bmp"
+cyc = work + "/runADcyc/scene_editor.bmp"
+# INACTIVE WITNESS: the control paints ZERO rose pixels anywhere (the
+# additive-witness contract - every prior frame stays byte-identical).
+c_all = count_color(ctrl, *RSZ, y0=0, y1=600, x0=0, x1=960)
+print("rsz px: ctrl=%d on=%d cyc=%d" % (c_all, count_color(on, *RSZ, y0=0, y1=600, x0=0, x1=960), count_color(cyc, *RSZ, y0=0, y1=600, x0=0, x1=960)))
+assert c_all == 0, "ctrl painted rose pixels with resize mode OFF (%d)" % c_all
+# MODE-ON WITNESS: the 2px border wraps the TIMELINE pane (default selection:
+# tl rect 640,340 316x236 -> top border y 340..341, left border x 640..641).
+assert px(on, 641, 341) == RSZ, "mode-on timeline top-left border probe missed (got %s)" % (px(on, 641, 341),)
+assert px(on, 641, 340) == RSZ, "mode-on timeline top border probe missed (got %s)" % (px(on, 641, 340),)
+# The border is 2px: the interior starts at x 642 / y 342 (not rose).
+assert px(on, 643, 343) != RSZ, "mode-on border too thick (interior probe rose?)"
+# CYCLE WITNESS: Tab moves the border to the TREE pane (rect 4,24 276x560 ->
+# top border y 24..25, left border x 4..5); the timeline border is GONE.
+assert px(cyc, 5, 25) == RSZ, "cycled tree top-left border probe missed (got %s)" % (px(cyc, 5, 25),)
+assert px(cyc, 641, 341) != RSZ, "cycled kept the timeline border (border did not move?)"
+PYEOF
+ADP_RC=$?
+set -e
+[ "$ADP_RC" = "0" ] || { echo "FAIL: scenario AD pixel probe"; exit 1; }
+echo "scenario AD green (rose border paints around the selected pane, Tab moves it, OFF reverts byte-identically, deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 34 headless scenarios)"

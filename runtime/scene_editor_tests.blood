@@ -5871,3 +5871,173 @@ test "scene-editor: layoutset grammar parses, malformed forms fail closed, se_ap
     assert !se_op_play_locked(SE_OP_NAV_UP)
     assert !se_op_play_locked(SE_OP_STATUS)
 }
+
+// ------------------------------------------------- Pointer hit-testing (Arc D deepening part 13) ---
+
+test "scene-editor: hit-test constants reproduce the pre-arc renderer bands" {
+    // The neutrality contract for the hit geometry: the core constants must
+    // equal the hardcoded renderer constants they replace-by-alias EXACTLY
+    // (tree rows from 44 at 12px, property rows from 96 at 14px, timeline
+    // track rows at 22px). A perturbation fires this test AND the byte-identity
+    // BMP witness of every prior pixel scenario.
+    assert SE_TREE_ROWS_Y0 == 44u64
+    assert SE_TREE_ROW_H == 12u64
+    assert SE_PROP_ROWS_Y0 == 96u64
+    assert SE_PROP_ROW_H == 14u64
+    assert SE_TL_ROW_H == 22u64
+}
+
+test "scene-editor: hit-test maps every pane region at the default layout" {
+    // One interior point per pane (hand-computed against se_layout_default).
+    let l = se_layout_default()
+    assert se_layout_hit_test(l, 100u64, 300u64) == SE_PANE_TREE
+    assert se_layout_hit_test(l, 400u64, 300u64) == SE_PANE_PROPS
+    assert se_layout_hit_test(l, 800u64, 100u64) == SE_PANE_PREVIEW
+    assert se_layout_hit_test(l, 800u64, 400u64) == SE_PANE_TIMELINE
+}
+
+test "scene-editor: hit-test boundaries are half-open on every pane edge" {
+    // The documented convention: a point ON the far edge belongs to the NEXT
+    // region (gap/neighbour), never to this pane. Every edge of every pane is
+    // probed on both sides; the chrome bands (menu bar, status, margins,
+    // inter-pane gaps) hit NOTHING (SE_PANE_COUNT - the dispatch's nopane form).
+    let l = se_layout_default()
+    // Tree: x in [4, 280), y in [24, 584) - the hit band matches the PAINT
+    // (se_r_tree fills to STATUS_Y; the tree/props panels carry no gap above
+    // the status line).
+    assert se_layout_hit_test(l, 3u64, 300u64) == SE_PANE_COUNT   // left margin
+    assert se_layout_hit_test(l, 4u64, 300u64) == SE_PANE_TREE    // tree_x inclusive
+    assert se_layout_hit_test(l, 279u64, 300u64) == SE_PANE_TREE  // last column px
+    assert se_layout_hit_test(l, 280u64, 300u64) == SE_PANE_COUNT // gap (prop_x 288)
+    assert se_layout_hit_test(l, 100u64, 23u64) == SE_PANE_COUNT  // menu-bar band
+    assert se_layout_hit_test(l, 100u64, 24u64) == SE_PANE_TREE   // COL_TOP inclusive
+    assert se_layout_hit_test(l, 100u64, 575u64) == SE_PANE_TREE  // past COL_BOTTOM
+    assert se_layout_hit_test(l, 100u64, 583u64) == SE_PANE_TREE  // last painted px
+    assert se_layout_hit_test(l, 100u64, 584u64) == SE_PANE_COUNT // status band top
+    // Props: x in [288, 632).
+    assert se_layout_hit_test(l, 287u64, 300u64) == SE_PANE_COUNT // gap
+    assert se_layout_hit_test(l, 288u64, 300u64) == SE_PANE_PROPS // prop_x inclusive
+    assert se_layout_hit_test(l, 631u64, 300u64) == SE_PANE_PROPS // last column px
+    assert se_layout_hit_test(l, 632u64, 300u64) == SE_PANE_COUNT // gap (prev_x 640)
+    // Preview: x in [640, 956), y in [24, 320).
+    assert se_layout_hit_test(l, 639u64, 100u64) == SE_PANE_COUNT // gap
+    assert se_layout_hit_test(l, 640u64, 100u64) == SE_PANE_PREVIEW
+    assert se_layout_hit_test(l, 955u64, 100u64) == SE_PANE_PREVIEW
+    assert se_layout_hit_test(l, 956u64, 100u64) == SE_PANE_COUNT // right margin
+    assert se_layout_hit_test(l, 800u64, 23u64) == SE_PANE_COUNT  // above the column
+    assert se_layout_hit_test(l, 800u64, 319u64) == SE_PANE_PREVIEW
+    assert se_layout_hit_test(l, 800u64, 320u64) == SE_PANE_COUNT // split gap
+    // Timeline: x in [640, 956), y in [340, 576).
+    assert se_layout_hit_test(l, 800u64, 339u64) == SE_PANE_COUNT // split gap
+    assert se_layout_hit_test(l, 800u64, 340u64) == SE_PANE_TIMELINE
+    assert se_layout_hit_test(l, 800u64, 575u64) == SE_PANE_TIMELINE
+    assert se_layout_hit_test(l, 800u64, 576u64) == SE_PANE_COUNT // status band top
+    assert se_layout_hit_test(l, 800u64, 590u64) == SE_PANE_COUNT // status band
+    // Out-of-window points hit nothing (fail-closed).
+    assert se_layout_hit_test(l, 0u64, 0u64) == SE_PANE_COUNT
+    assert se_layout_hit_test(l, 5000u64, 5000u64) == SE_PANE_COUNT
+}
+
+test "scene-editor: hit-test follows the LINKED split when the timeline resizes" {
+    // The linked preview/timeline pair: enlarging the timeline (h 236 -> 300,
+    // the AA scenario's exact resize) moves tl_y 340 -> 276 and shrinks the
+    // preview to [24, 256). Points that hit PREVIEW at the default must hit
+    // TIMELINE or NOTHING after the resize - the hit-test reads the CURRENT
+    // layout state, no special-casing.
+    let l0 = se_layout_default()
+    let l1 = se_layout_apply(l0, SE_PANE_TIMELINE, SE_DIM_H, 300u64)
+    assert l1.tl_y == 276u64
+    assert l1.prev_h == 232u64
+    // (800, 300): default PREVIEW (24..320) -> resized TIMELINE (276..576).
+    assert se_layout_hit_test(l0, 800u64, 300u64) == SE_PANE_PREVIEW
+    assert se_layout_hit_test(l1, 800u64, 300u64) == SE_PANE_TIMELINE
+    // (800, 270): default PREVIEW -> resized SPLIT GAP (256..276) -> nothing.
+    assert se_layout_hit_test(l0, 800u64, 270u64) == SE_PANE_PREVIEW
+    assert se_layout_hit_test(l1, 800u64, 270u64) == SE_PANE_COUNT
+    // Boundary shift: preview bottom 319 -> 255; timeline top 340 -> 276.
+    assert se_layout_hit_test(l1, 800u64, 255u64) == SE_PANE_PREVIEW
+    assert se_layout_hit_test(l1, 800u64, 256u64) == SE_PANE_COUNT
+    assert se_layout_hit_test(l1, 800u64, 276u64) == SE_PANE_TIMELINE
+    // The revert restores the default hit geometry exactly (byte-neutrality
+    // of the layout cycle, the AA-pixels witness's geometry twin).
+    let l2 = se_layout_apply(l1, SE_PANE_TIMELINE, SE_DIM_H, 236u64)
+    assert se_layout_hit_test(l2, 800u64, 300u64) == SE_PANE_PREVIEW
+    assert se_layout_hit_test(l2, 800u64, 270u64) == SE_PANE_PREVIEW
+}
+
+test "scene-editor: tree-row hit bands are half-open and collapse-count bound" {
+    // Row i covers [44 + i*12, 44 + (i+1)*12); the visible count caps the
+    // band (hidden rows never hit - the caller passes se_visible_rows len).
+    assert se_tree_row_at(3u64, 43u64) == -1i64  // header band
+    assert se_tree_row_at(3u64, 44u64) == 0i64   // first row inclusive
+    assert se_tree_row_at(3u64, 55u64) == 0i64   // last px of row 0
+    assert se_tree_row_at(3u64, 56u64) == 1i64   // row 1 starts
+    assert se_tree_row_at(3u64, 67u64) == 1i64
+    assert se_tree_row_at(3u64, 68u64) == 2i64
+    assert se_tree_row_at(3u64, 79u64) == 2i64   // last px of row 2
+    assert se_tree_row_at(3u64, 80u64) == -1i64  // past the visible count
+    assert se_tree_row_at(0u64, 300u64) == -1i64 // empty forest
+}
+
+test "scene-editor: property-row hit bands match the whitelisted field count" {
+    // Row k covers [96 + k*14, 96 + (k+1)*14); the 12 whitelisted fields cap
+    // the band (the canonical se_field_list count the renderer paints).
+    let nf = se_field_list().len()
+    assert nf == 12u64
+    assert se_prop_row_at(nf, 95u64) == -1i64   // header lines band
+    assert se_prop_row_at(nf, 96u64) == 0i64    // px row inclusive
+    assert se_prop_row_at(nf, 109u64) == 0i64
+    assert se_prop_row_at(nf, 110u64) == 1i64   // py row
+    assert se_prop_row_at(nf, 96u64 + 11u64 * 14u64) == 11i64 // body_trigger row (last)
+    assert se_prop_row_at(nf, 96u64 + 12u64 * 14u64) == -1i64 // past the field band
+    assert se_prop_row_at(0u64, 300u64) == -1i64
+}
+
+test "scene-editor: timeline-row hit bands follow the layout-derived row origin" {
+    // Bands start at se_layout_row_y (396 default, 332 at the enlarged
+    // timeline) at 22px pitch; the painted row count caps the band.
+    let l0 = se_layout_default()
+    let ry = se_layout_row_y(l0)
+    assert ry == 396u64
+    assert se_tl_row_at(l0, 7u64, ry - 1u64) == -1i64 // header band
+    assert se_tl_row_at(l0, 7u64, ry) == 0i64
+    assert se_tl_row_at(l0, 7u64, ry + 21u64) == 0i64
+    assert se_tl_row_at(l0, 7u64, ry + 22u64) == 1i64
+    assert se_tl_row_at(l0, 7u64, ry + 6u64 * 22u64) == 6i64 // last painted row
+    assert se_tl_row_at(l0, 7u64, ry + 7u64 * 22u64) == -1i64 // past the count
+    assert se_tl_row_at(l0, 0u64, ry) == -1i64
+    // The resized layout moves the origin with the pane (row_y 332).
+    let l1 = se_layout_apply(l0, SE_PANE_TIMELINE, SE_DIM_H, 300u64)
+    assert se_layout_row_y(l1) == 332u64
+    assert se_tl_row_at(l1, 7u64, 332u64) == 0i64
+    // The bands MOVED with the pane: y=395 hits NOTHING at the default
+    // (header band, row_y 396); at the resized origin (332 - 395) / 22 = 2
+    // it lands on row 2 - the hit geometry tracks the layout state.
+    assert se_tl_row_at(l0, 7u64, 395u64) == -1i64
+    assert se_tl_row_at(l1, 7u64, 395u64) == 2i64
+}
+
+test "scene-editor: timeline time mapping clamps into [0, dur] dyadic-exactly" {
+    // The animseek clamp precedent as pure geometry: left of the axis pins 0,
+    // right of it pins dur; the interior maps linearly. Probes are dyadic-
+    // exact (span 272 at default: 68px = 0.25, 136px = 0.5 of the axis).
+    let l = se_layout_default()
+    assert se_timeline_time_at(l, 800u64, 0.0f32) == 0.0f32 // degenerate clip
+    assert se_timeline_time_at(l, 800u64, -1.0f32) == 0.0f32
+    let tx0 = se_layout_tx0(l)
+    let tx1 = se_layout_tx1(l)
+    assert tx0 == 674u64 && tx1 == 946u64
+    assert se_timeline_time_at(l, tx0 - 1u64, 2.0f32) == 0.0f32 // label band clamps
+    assert se_timeline_time_at(l, tx0, 2.0f32) == 0.0f32        // axis origin
+    assert se_timeline_time_at(l, tx1, 2.0f32) == 2.0f32        // axis end
+    assert se_timeline_time_at(l, tx1 + 100u64, 2.0f32) == 2.0f32 // past the axis
+    // Interior dyadic probes: 68px = quarter, 136px = half of the 272px span.
+    assert se_timeline_time_at(l, tx0 + 68u64, 2.0f32) == 0.5f32
+    assert se_timeline_time_at(l, tx0 + 136u64, 2.0f32) == 1.0f32
+    assert se_timeline_time_at(l, tx0 + 204u64, 2.0f32) == 1.5f32
+    // Monotonicity across the axis (element-wise, never folded).
+    let t1 = se_timeline_time_at(l, 700u64, 2.0f32)
+    let t2 = se_timeline_time_at(l, 800u64, 2.0f32)
+    let t3 = se_timeline_time_at(l, 900u64, 2.0f32)
+    assert t1 < t2 && t2 < t3
+}

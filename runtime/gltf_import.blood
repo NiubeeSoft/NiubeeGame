@@ -189,10 +189,13 @@ namespace niubee.runtime
 //   GLTF_E_EXT_PAYLOAD.
 // - KHR_materials_unlit (material): empty payload object. STORAGE-VS-RENDER
 //   HONESTY: the flag is stored on GltfMat.unlit and reported per material
-//   (GLTF_R_UNLIT_STORED, index = material index), but NO render path honors
-//   it today - the sw3d lane takes no material at all and MaterialDef has no
-//   unlit knob (zero-host is this arc's contract). A renderer follow-up
-//   reads GltfMat.unlit; until then the flag is data, not behavior.
+//   (GLTF_R_UNLIT_STORED, index = material index). The CPU/reference half is
+//   CLOSED (Arc A deepening part 9): the material-aware sw3d entries
+//   (fb_draw_mesh_3d_sw_mat / fb_draw_mesh_3d_sw_pbr_mat, fed via
+//   gltf_mat_to_sw3d) HONOR the flag - unlit bypasses the lighting term
+//   entirely (out = albedo-term + emission). The GPU mesh lane still ignores
+//   it (separate renderer follow-up); MaterialDef itself carries no unlit
+//   knob (the sw3d lane's Sw3DMat record does).
 // CURATED + REJECTED PAYLOADS: malformed curated-extension payloads refuse
 //   GLTF_E_EXT_PAYLOAD (semantic violations: negative emissiveStrength,
 //   texCoord > 0, unknown keys INSIDE a curated extension object); container/
@@ -227,10 +230,13 @@ namespace niubee.runtime
 // remaining textureInfo slots - metallicRoughnessTexture (inside
 // pbrMetallicRoughness), normalTexture / occlusionTexture / emissiveTexture
 // (material level; spec 5.5.1) - are parsed, validated, RESOLVED through the
-// baseColorTexture chain and reported per material, but NO render path honors
-// any of them yet (sw3d takes no material at all; MaterialDef has no slot
-// knobs; zero-host is this arc's contract). The data exists complete and
-// correct for the future renderer seam; until then it is stored + reported.
+// baseColorTexture chain and reported per material. SLOT TEXTURES remain
+// STORED-NOT-CONSUMED by every render path (part 9 note: the material-aware
+// sw3d entries consume the FACTOR surface - albedo/emission factors, the
+// unlit flag, metallic/roughness via the GGX kernel - but no slot TEXTURE:
+// the CPU lane has no normal mapping / indirect-light term / per-slot sampler
+// seam, documented in sw3d.blood's consumption-scope note). The data exists
+// complete and correct for the future renderer seam.
 // SCHEMA: GltfImport.mat_slots - flat Vec<GltfSlot>, ALWAYS parallel at stride
 // 4 (material m occupies [m*4, m*4+4) in GLTF_SLOT_MR/NRM/OCC/EMI order;
 // empty iff no materials). GltfSlot { kind, tex, tex_coord, scale, strength }:
@@ -604,8 +610,9 @@ pub const GLTF_R_ANIMATION_SKIPPED: u64 = 3u64
 pub const GLTF_R_EMPTY_MESH: u64 = 4u64
 pub const GLTF_R_NO_NORMAL: u64 = 5u64
 /// KHR_materials_unlit accepted: the flag is STORED on GltfMat.unlit but the
-/// render path ignores it today (storage-vs-render honesty report; index =
-/// material index). See the KHR EXTENSIONS section of the module banner.
+/// GPU mesh lane ignores it (part 9: the material-aware sw3d entries HONOR
+/// it - see gltf_mat_to_sw3d + sw3d.blood; storage-vs-render honesty report;
+/// index = material index). See the KHR EXTENSIONS section of the banner.
 pub const GLTF_R_UNLIT_STORED: u64 = 6u64
 /// Non-baseColor texture slots (part 8): the slot is PARSED + STORED on
 /// GltfImport.mat_slots but NO render path honors it today (storage-vs-render
@@ -651,9 +658,11 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
 /// kernel consumes metallic/roughness. Emission factors carry the KHR
 /// emissiveStrength scaling baked in at parse time (factor x strength, one
 /// f64 rounding at store). `unlit` stores the KHR_materials_unlit flag; NO
-/// render path honors it today (see GLTF_R_UNLIT_STORED + the module banner's
-/// storage-vs-render honesty note - MaterialDef has no unlit knob and this
-/// arc's contract is zero-host-change).
+/// render path honored it when this record shipped; part 9 CLOSED the CPU
+/// half: gltf_mat_to_sw3d feeds the flag (and the factor surface) into the
+/// material-aware sw3d entries, which bypass lighting for unlit materials
+/// (MaterialDef itself still carries no unlit knob; the GPU mesh lane still
+/// ignores the flag - separate renderer follow-up).
 @derive(Copy) pub struct GltfMat {
     pub albedo_r: f32
     pub albedo_g: f32
@@ -669,8 +678,9 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
     /// fallback with a GLTF_R_TEXTURE_SKIPPED report).
     pub base_tex: i64
     /// KHR_materials_unlit flag (curated KHR arc): true when the material
-    /// declared the extension. STORED + REPORTED only - the render path
-    /// ignores it today (GLTF_R_UNLIT_STORED).
+    /// declared the extension. STORED + REPORTED (GLTF_R_UNLIT_STORED); the
+    /// material-aware sw3d entries HONOR it via gltf_mat_to_sw3d (part 9),
+    /// the GPU mesh lane ignores it (follow-up).
     pub unlit: bool
 }
 
@@ -679,8 +689,11 @@ const GT_CHUNK_BIN_TYPE: u64 = 0x004E4942u64
 /// precedent): the reference is parsed, validated and RESOLVED like
 /// baseColorTexture (same chain, same image dedup, same graceful payload
 /// fallback) and reported per material (GLTF_R_SLOT_*_STORED), but NO render
-/// path honors any slot today - sw3d takes no material at all, so the data
-/// exists complete and correct for the future renderer seam, nothing more.
+/// path honors any slot TEXTURE yet (part 9: the material-aware sw3d entries
+/// consume the FACTOR surface - albedo/emission/unlit/metallic-roughness -
+/// not slot textures; the CPU lane has no normal mapping / indirect term /
+/// per-slot sampler seam - see sw3d.blood), so the data exists complete and
+/// correct for the future renderer seam, nothing more.
 /// Schema (spec 5.5.1 textureInfo objects): kind selects the slot (fixed
 /// table order, GLTF_SLOT_* constants); `tex` indexes GltfImport.texs AFTER
 /// resolution (-1 = absent, source-less, or payload-skipped); `tex_coord`
@@ -6055,6 +6068,34 @@ pub fn gltf_mat_to_def(m: GltfMat) -> MaterialDef {
         emission_g: m.emission_g,
         emission_b: m.emission_b,
         pbr_enabled: true,
+    }
+}
+
+/// Map a glTF material record onto the sw3d lane's material input surface
+/// (Arc A deepening part 9, material-aware CPU lane). Pure field copy - the
+/// linear factors pass straight through (the emission factors ALREADY carry
+/// the KHR emissiveStrength scaling baked at parse time; the unlit flag
+/// passes verbatim for the rasterizer's lighting bypass). `use_tex` derives
+/// from base_tex: >= 0 = the caller passes the resolved GltfTex.rgba as the
+/// draw's atlas (factors x texture); -1 = factors only (glTF's implicit
+/// white baseColorTexture). Metallic/roughness ride along for the opt-in PBR
+/// entry (fb_draw_mesh_3d_sw_pbr_mat); the legacy material entry never reads
+/// them. NOT carried (stored-not-consumed by the CPU lane, documented in
+/// sw3d.blood): the NRM/OCC slots, the MR/EMI slot textures and albedo
+/// alpha - no normal mapping / indirect term / per-slot sampler seam /
+/// blending exists there.
+pub fn gltf_mat_to_sw3d(m: GltfMat) -> Sw3DMat {
+    return Sw3DMat {
+        albedo_r: m.albedo_r,
+        albedo_g: m.albedo_g,
+        albedo_b: m.albedo_b,
+        metallic: m.metallic,
+        roughness: m.roughness,
+        emission_r: m.emission_r,
+        emission_g: m.emission_g,
+        emission_b: m.emission_b,
+        unlit: m.unlit,
+        use_tex: m.base_tex >= 0i64,
     }
 }
 

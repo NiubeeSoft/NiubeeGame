@@ -97,11 +97,14 @@ namespace gltf.demo
 //                      BYTE-DIFFER (content genuinely moved).
 //   X4 khr-emissive  - KHR_materials_emissive_strength: emission factors are
 //                      factor x strength EXACTLY (generator-packed f32 oracle;
-//                      NOT render-visible - the sw3d lane takes no material;
-//                      import-level witness only, documented).
+//                      import-level witness only HERE - the part-9 M series
+//                      renders the same scaling through the material-aware
+//                      sw3d lane, see GD8 below).
 //   X5 khr-unlit     - KHR_materials_unlit: the flag is STORED on the material
-//                      and REPORTED (GLTF_R_UNLIT_STORED); the render path
-//                      ignores it today (storage-vs-render honesty).
+//                      and REPORTED (GLTF_R_UNLIT_STORED); this witness stays
+//                      import-level - the part-9 M series proves the RENDER-
+//                      side consumption through the material-aware sw3d lane
+//                      (GD8 below).
 //   X6 khr-rot-uvbake - R131 part 7: the rotation-only quad's baked corner
 //                      UVs are element-wise EXACT against the VERIFIED
 //                      convention oracle (gen-khr-glb.py bake_rot).
@@ -164,6 +167,37 @@ namespace gltf.demo
 //   V7 sparse-inc-identical - the increasing-with-gap [0,2] pair imports
 //                       ELEMENT-WISE IDENTICAL to its dense twin (the
 //                       enforcement changes no valid-asset behavior).
+//
+// Material-lane witnesses (Arc A deepening part 9, GD8_* scene from
+// glb_mat_data.blood / gen-mat-glb.py): the material-aware sw3d entries
+// (fb_draw_mesh_3d_sw_mat / fb_draw_mesh_3d_sw_pbr_mat) CONSUME imported
+// glTF material factors - the stored-but-unhonored knobs land as behavior:
+//   M-a mat-tex      - albedo x texture through the MATERIAL lane with the
+//                      import-time-baked UV transform riding end-to-end
+//                      (offset [0.5, 0]: screen-TL GREEN / screen-BL YELLOW,
+//                      the X3 expectations) + an 8x8 solid texture proving
+//                      the explicit-dimension sampler (not the fixed 256
+//                      domain).
+//   M-b mat-factor   - albedo factor x texture pixel EXACT vs the numpy-f32
+//                      oracle ((texel/255)*factor*k bytes).
+//   M-c mat-emissive - emission ADDS over the lit result: the stored factor
+//                      is factor x strength EXACTLY (KHR scaling baked at
+//                      parse) AND the rendered pixel equals the oracle
+//                      (lit + scaled emission); the zero-emission override
+//                      render proves the addition is visible per channel.
+//   M-d mat-unlit    - the unlit flag BYPASSES lighting: the pixel is the
+//                      flat-albedo oracle regardless of light; a second
+//                      light direction leaves the unlit quad's window
+//                      BYTE-IDENTICAL while a lit quad's window differs;
+//                      the unlit-off override changes the bytes (the flag
+//                      is consumed, not decorative).
+//   M-e mat-pbr      - metallic/roughness CONSUMED by the opt-in PBR entry
+//                      (metal vs dielectric quads byte-differ at their
+//                      centers; the legacy material entry never reads them
+//                      - pinned structurally in the runtime suite).
+//   M-f mat-det      - double render byte-identical (BMP hex7 contract).
+//   The material scene's BMP travels as a seventh hex line ([gd] hex7=...)
+//   for the cross-leg byte-identity contract.
 //
 // Dual-leg contract (skin-demo precedent): BMP byte GENERATION is pure
 // computation shared by both legs; DISK WRITING is native-only (the wasip1
@@ -314,6 +348,89 @@ fn gd_region_ink(fb: niubee.runtime.Framebuffer, sx: f32, sy: f32, rad: i64) -> 
     return n
 }
 
+/// Count pixels whose RGBA bytes DIFFER within the square [-rad, +rad]^2
+/// window around a projected pixel (the part-9 light-invariance /
+/// override-comparison vocabulary: element-wise, never folded; 0 means the
+/// two renders agree byte-for-byte inside the window).
+fn gd_window_diff(fb1: niubee.runtime.Framebuffer, fb2: niubee.runtime.Framebuffer, sx: f32, sy: f32, rad: i64) -> u64 {
+    let px = sx.to_i64()
+    let py = sy.to_i64()
+    let n = 0u64
+    let dy = -rad
+    while dy <= rad {
+        let dx = -rad
+        while dx <= rad {
+            let x = px + dx
+            let y = py + dy
+            if x >= 0i64 && y >= 0i64 && x.to_u64() < fb1.w && y.to_u64() < fb1.h {
+                let i1 = (y.to_u64() * fb1.w + x.to_u64()) * 4u64
+                let i2 = (y.to_u64() * fb2.w + x.to_u64()) * 4u64
+                if fb1.px[i1] != fb2.px[i2] || fb1.px[i1 + 1u64] != fb2.px[i2 + 1u64] || fb1.px[i1 + 2u64] != fb2.px[i2 + 2u64] || fb1.px[i1 + 3u64] != fb2.px[i2 + 3u64] {
+                    n = n + 1u64
+                }
+            }
+            dx = dx + 1i64
+        }
+        dy = dy + 1i64
+    }
+    return n
+}
+
+/// One material-lane draw pass (part 9): clear, reset depth, rasterize every
+/// world mesh through the MATERIAL-AWARE sw3d entries with the material
+/// composed from its mesh record's GltfMat via gltf_mat_to_sw3d (records
+/// without a resolved material are skipped). Records at index >= pbr_from
+/// route through the opt-in PBR entry (view_dir constant per draw, the
+/// lane's documented convention); the rest take the legacy Lambert material
+/// entry. The three override knobs (mesh-record indices, -1 = none) flip ONE
+/// material field each so the witnesses can prove the rasterizer CONSUMES
+/// it: zero_emis zeroes the emission factors, lit_unlit forces unlit off,
+/// white_fac sets the albedo factor to white. Returns triangles drawn.
+fn gd_mat_draw_pass(mut fb: niubee.runtime.Framebuffer, mut depth: Vec<f32>, vp: niubee.runtime.Mat4, light: niubee.runtime.Vec3, imp: niubee.runtime.GltfImport, wm: Vec<niubee.runtime.Mesh>, zero_emis: i64, lit_unlit: i64, white_fac: i64, pbr_from: i64) -> u64 {
+    niubee.runtime.fb_clear(mut fb, 16u8, 18u8, 26u8)
+    gd_reset_depth(mut depth)
+    let white = Vec.filled<u8>(4u64, 255u8)
+    let tri = 0u64
+    let i = 0u64
+    while i < wm.len() {
+        let mid = imp.meshes[i].material
+        if mid >= 0i64 && mid.to_u64() < imp.mats.len() {
+            let gm = imp.mats[mid.to_u64()]
+            let mat = niubee.runtime.gltf_mat_to_sw3d(gm)
+            if i.to_i64() == zero_emis {
+                mat.emission_r = 0.0f32
+                mat.emission_g = 0.0f32
+                mat.emission_b = 0.0f32
+            }
+            if i.to_i64() == lit_unlit { mat.unlit = false }
+            if i.to_i64() == white_fac {
+                mat.albedo_r = 1.0f32
+                mat.albedo_g = 1.0f32
+                mat.albedo_b = 1.0f32
+            }
+            let n = 0u64
+            if i.to_i64() >= pbr_from {
+                if mat.use_tex {
+                    let t = imp.texs[gm.base_tex.to_u64()]
+                    n = niubee.runtime.fb_draw_mesh_3d_sw_pbr_mat(mut fb, wm[i], vp, light, 0.25f32, mut depth, t.rgba.view_of(), t.w, t.h, niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32), mat)
+                } else {
+                    n = niubee.runtime.fb_draw_mesh_3d_sw_pbr_mat(mut fb, wm[i], vp, light, 0.25f32, mut depth, white.view_of(), 1u64, 1u64, niubee.runtime.v3(0.0f32, 0.0f32, 1.0f32), mat)
+                }
+            } else {
+                if mat.use_tex {
+                    let t = imp.texs[gm.base_tex.to_u64()]
+                    n = niubee.runtime.fb_draw_mesh_3d_sw_mat(mut fb, wm[i], vp, light, 0.25f32, mut depth, t.rgba.view_of(), t.w, t.h, mat)
+                } else {
+                    n = niubee.runtime.fb_draw_mesh_3d_sw_mat(mut fb, wm[i], vp, light, 0.25f32, mut depth, white.view_of(), 1u64, 1u64, mat)
+                }
+            }
+            tri = tri + n
+        }
+        i = i + 1u64
+    }
+    return tri
+}
+
 /// Search the world meshes for a vertex at the exact expected position.
 fn gd_has_world_vert(wm: Vec<niubee.runtime.Mesh>, x: f32, y: f32, z: f32) -> bool {
     let i = 0u64
@@ -437,8 +554,8 @@ fn gd_draw_pass(mut fb: niubee.runtime.Framebuffer, mut depth: Vec<f32>, vp: niu
 /// witness, and print the greppable contract lines. Pure runtime kernels +
 /// Stdio only - no clock, no filesystem, no host services. Returns (good,
 /// scene BMP, textured-scene BMP, skinned-scene BMP, morphed-scene BMP,
-/// KHR-scene BMP, cubic-scene BMP).
-fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+/// KHR-scene BMP, cubic-scene BMP, material-lane BMP).
+fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     // ---- import ----
     let imp = niubee.runtime.gltf_import(GD_SCENE_GLB)
     let import_ok = imp.ok && imp.err == niubee.runtime.GLTF_OK
@@ -748,13 +865,15 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) nee
         shift_ok = tritk > 0u64 && ptk.2 && pbk.2 && gd_dominant(ctk, 1u64, 30u64) && gd_yellow(cbk, 30u64) && ctrl_differs
         say("[gd] khr-shift=${shift_ok} tl=(${ctk.0},${ctk.1},${ctk.2}) bl=(${cbk.0},${cbk.1},${cbk.2})\n")?
         say("[gd] bmp5-bytes=${bmp_k.len()}\n")?
-        // X4: emissive strength arithmetic exact (import-level; the sw3d
-        // lane takes no material, so this is NOT render-visible - honest
-        // scope note in the module header).
+        // X4: emissive strength arithmetic exact (import-level HERE; the
+        // part-9 GD8 M-c witness renders the same scaling through the
+        // material-aware sw3d lane - honest scope note in the module header).
         let m1 = impk.mats[1]
         emis_ok = m1.emission_r == GD5_EMISSION[0] && m1.emission_g == GD5_EMISSION[1] && m1.emission_b == GD5_EMISSION[2]
         say("[gd] khr-emissive=${emis_ok} r=${m1.emission_r} g=${m1.emission_g} b=${m1.emission_b}\n")?
-        // X5: unlit flag STORED + REPORTED (the render path ignores it today).
+        // X5: unlit flag STORED + REPORTED (import-level HERE; the part-9
+        // GD8 M-d witness proves render-side consumption via the material
+        // lane - the flag is no longer inert data engine-wide).
         let m2 = impk.mats[2]
         let unlit_n = 0u64
         let ri = 0u64
@@ -956,8 +1075,128 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) nee
     }
     let sparse_mono_ok = sdec_ok && sdup_ok && sinc_ok
     say("[gd] sparse-monotonic dec-reject=${sdec_ok} dup-reject=${sdup_ok} inc-identical=${sinc_ok}\n")?
-    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det && morph_ok_shape && weights_ok && bind_m && tip1_m && motion_m && morph_det && khr_shape_ok && uvbake_ok && shift_ok && emis_ok && unlit_ok && khr_rot_shape_ok && rotuv_ok && rotpix_ok && cubic_shape_ok && mid6_ok && motion6_ok && lindiff6_ok && cubic_det && slot_shape_ok && slot_fields_ok && slot_dedup_ok && slot_reports_ok && slot_reject_ok && sparse_mono_ok
-    return (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6)
+    // ---- PART 9 witnesses (M series, GD8_* scene from glb_mat_data.blood /
+    // gen-mat-glb.py): the material-aware sw3d lane CONSUMES imported glTF
+    // material factors - albedo x texture (with the import-time-baked UV
+    // transform riding end-to-end), emission ADDED over the lit result
+    // (KHR strength scaling baked at parse time), the unlit lighting bypass
+    // - plus metallic/roughness through the opt-in PBR entry. RENDER-LEVEL
+    // (unlike the part-8 import-shape precedent: this scene has a pixel leg
+    // and its own BMP hex line). Oracle pixels are numpy-f32 mirrors of the
+    // rasterizer tree (generator-computed, margin-asserted). ----
+    let imp8 = niubee.runtime.gltf_import(GD8_SCENE_GLB)
+    let mat_shape_ok = imp8.ok && imp8.nodes.len() == GD8_NODE_N && imp8.meshes.len() == GD8_MESHREC_N && imp8.mats.len() == GD8_MAT_N && imp8.texs.len() == GD8_TEX_N
+    // matmap: mesh record i carries material i (the generator's primitive
+    // order; the per-record material feed below depends on it).
+    let matmap_ok = false
+    if mat_shape_ok {
+        let okk = true
+        let mi = 0u64
+        while mi < imp8.meshes.len() {
+            if imp8.meshes[mi].material != mi.to_i64() { okk = false }
+            mi = mi + 1u64
+        }
+        matmap_ok = okk
+    }
+    say("[gd] mat-import=${mat_shape_ok} nodes=${imp8.nodes.len()}/${GD8_NODE_N} meshes=${imp8.meshes.len()}/${GD8_MESHREC_N} mats=${imp8.mats.len()}/${GD8_MAT_N} texs=${imp8.texs.len()}/${GD8_TEX_N} matmap=${matmap_ok}\n")?
+    let tex8_ok = false
+    let factor8_ok = false
+    let emis8_px_ok = false
+    let emis8_store_ok = false
+    let adds8_ok = false
+    let unlit8_px_ok = false
+    let flag8_ok = false
+    let linv8_ok = false
+    let ldiff8_ok = false
+    let pbr8_ok = false
+    let mat8_det = false
+    let bmp8 = Vec.new<u8>()
+    if mat_shape_ok && matmap_ok {
+        let wm8 = niubee.runtime.gltf_world_meshes(imp8)
+        let fb8 = niubee.runtime.fb_new(GD_W, GD_H)
+        let d8 = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+        let tri8 = gd_mat_draw_pass(mut fb8, mut d8, vp, light, imp8, wm8, -1i64, -1i64, -1i64, 4i64)
+        // M-a: textured albedo through the material lane with the BAKED UV
+        // transform (offset [0.5, 0]): screen-TL samples the TR quadrant
+        // (GREEN), screen-BL samples BR (YELLOW) - the X3 expectations, now
+        // through the MATERIAL entry (the 8x8 solid texture on quad 1 also
+        // proves the explicit-dimension sampler: NOT the fixed 256 domain).
+        let p0tl = gd_project(vp, niubee.runtime.v3(GD8_PROBE_TEX_TL[0], GD8_PROBE_TEX_TL[1], GD8_PROBE_TEX_TL[2]), GD_W, GD_H)
+        let p0bl = gd_project(vp, niubee.runtime.v3(GD8_PROBE_TEX_BL[0], GD8_PROBE_TEX_BL[1], GD8_PROBE_TEX_BL[2]), GD_W, GD_H)
+        let c0tl = gd_pixel(fb8, p0tl.0.to_i64(), p0tl.1.to_i64())
+        let c0bl = gd_pixel(fb8, p0bl.0.to_i64(), p0bl.1.to_i64())
+        tex8_ok = tri8 > 0u64 && p0tl.2 && p0bl.2 && gd_dominant(c0tl, 1u64, 30u64) && gd_yellow(c0bl, 30u64)
+        say("[gd] mat-tex=${tex8_ok} tris=${tri8} tl=(${c0tl.0},${c0tl.1},${c0tl.2}) bl=(${c0bl.0},${c0bl.1},${c0bl.2})\n")?
+        // M-b: albedo factor x texture EXACT (numpy-f32 oracle): quad 1's
+        // center pixel = (texel/255)*factor*k bytes.
+        let p1 = gd_project(vp, niubee.runtime.v3(GD8_PROBE_1[0], GD8_PROBE_1[1], GD8_PROBE_1[2]), GD_W, GD_H)
+        let c1 = gd_pixel(fb8, p1.0.to_i64(), p1.1.to_i64())
+        factor8_ok = p1.2 && c1.0 == GD8_FACTORTEX_PX[0] && c1.1 == GD8_FACTORTEX_PX[1] && c1.2 == GD8_FACTORTEX_PX[2]
+        say("[gd] mat-factor=${factor8_ok} px=(${c1.0},${c1.1},${c1.2}) want=(${GD8_FACTORTEX_PX[0]},${GD8_FACTORTEX_PX[1]},${GD8_FACTORTEX_PX[2]})\n")?
+        // M-c: emission ADDS over the lit result - the stored emission is
+        // factor x strength EXACTLY (import-level, like X4) AND the rendered
+        // pixel equals the numpy-f32 oracle (lit + scaled emission); the
+        // zero-emission override render proves the addition is VISIBLE (per-
+        // channel delta >= 50; measured ~(127, 191, 64)).
+        let m2 = imp8.mats[2]
+        emis8_store_ok = m2.emission_r == GD8_EMISSION_STORED[0] && m2.emission_g == GD8_EMISSION_STORED[1] && m2.emission_b == GD8_EMISSION_STORED[2]
+        let p2 = gd_project(vp, niubee.runtime.v3(GD8_PROBE_2[0], GD8_PROBE_2[1], GD8_PROBE_2[2]), GD_W, GD_H)
+        let c2 = gd_pixel(fb8, p2.0.to_i64(), p2.1.to_i64())
+        emis8_px_ok = p2.2 && c2.0 == GD8_EMISSIVE_PX[0] && c2.1 == GD8_EMISSIVE_PX[1] && c2.2 == GD8_EMISSIVE_PX[2]
+        let fb8e = niubee.runtime.fb_new(GD_W, GD_H)
+        let d8e = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+        gd_mat_draw_pass(mut fb8e, mut d8e, vp, light, imp8, wm8, 2i64, -1i64, -1i64, 4i64)
+        let c2e = gd_pixel(fb8e, p2.0.to_i64(), p2.1.to_i64())
+        adds8_ok = c2.0.to_u64() >= c2e.0.to_u64() + 50u64 && c2.1.to_u64() >= c2e.1.to_u64() + 50u64 && c2.2.to_u64() >= c2e.2.to_u64() + 50u64
+        say("[gd] mat-emissive=${emis8_px_ok} store=${emis8_store_ok} adds=${adds8_ok} px=(${c2.0},${c2.1},${c2.2}) want=(${GD8_EMISSIVE_PX[0]},${GD8_EMISSIVE_PX[1]},${GD8_EMISSIVE_PX[2]}) twin=(${c2e.0},${c2e.1},${c2e.2})\n")?
+        // M-d: unlit BYPASSES lighting - the rendered pixel is the flat
+        // albedo oracle regardless of light; the whole scene under a second
+        // light direction leaves the unlit quad's window BYTE-IDENTICAL
+        // while a LIT quad's window differs (the invariance claim
+        // discriminates); the unlit-off override changes the quad's bytes
+        // (the flag is consumed, not decorative).
+        let m3 = imp8.mats[3]
+        let p3 = gd_project(vp, niubee.runtime.v3(GD8_PROBE_3[0], GD8_PROBE_3[1], GD8_PROBE_3[2]), GD_W, GD_H)
+        let c3 = gd_pixel(fb8, p3.0.to_i64(), p3.1.to_i64())
+        unlit8_px_ok = p3.2 && m3.unlit && c3.0 == GD8_UNLIT_PX[0] && c3.1 == GD8_UNLIT_PX[1] && c3.2 == GD8_UNLIT_PX[2]
+        let fb8u = niubee.runtime.fb_new(GD_W, GD_H)
+        let d8u = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+        gd_mat_draw_pass(mut fb8u, mut d8u, vp, light, imp8, wm8, -1i64, 3i64, -1i64, 4i64)
+        let c3u = gd_pixel(fb8u, p3.0.to_i64(), p3.1.to_i64())
+        flag8_ok = c3u.0 != c3.0 || c3u.1 != c3.1 || c3u.2 != c3.2
+        let light8b = niubee.runtime.v3_norm(niubee.runtime.v3(-0.6f32, -0.2f32, 0.4f32))
+        let fb8b = niubee.runtime.fb_new(GD_W, GD_H)
+        let d8b = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+        gd_mat_draw_pass(mut fb8b, mut d8b, vp, light8b, imp8, wm8, -1i64, -1i64, -1i64, 4i64)
+        let win_unlit8 = gd_window_diff(fb8, fb8b, p3.0, p3.1, 20i64)
+        let win_lit8 = gd_window_diff(fb8, fb8b, p1.0, p1.1, 20i64)
+        linv8_ok = win_unlit8 == 0u64
+        ldiff8_ok = win_lit8 > 0u64
+        say("[gd] mat-unlit=${unlit8_px_ok} flag-consumed=${flag8_ok} light-inv=${linv8_ok} lit-differs=${ldiff8_ok} px=(${c3.0},${c3.1},${c3.2}) want=(${GD8_UNLIT_PX[0]},${GD8_UNLIT_PX[1]},${GD8_UNLIT_PX[2]}) win-unlit=${win_unlit8} win-lit=${win_lit8}\n")?
+        // M-e: metallic/roughness CONSUMED by the opt-in PBR entry: the
+        // metal (1.0, 0.25) vs dielectric (0.0, 0.9) quads render
+        // BYTE-DIFFERENTLY at their centers (the GGX kernel reads them; the
+        // legacy material entry never does - pinned structurally in the
+        // runtime suite's Part C).
+        let p4 = gd_project(vp, niubee.runtime.v3(GD8_PROBE_4[0], GD8_PROBE_4[1], GD8_PROBE_4[2]), GD_W, GD_H)
+        let p5 = gd_project(vp, niubee.runtime.v3(GD8_PROBE_5[0], GD8_PROBE_5[1], GD8_PROBE_5[2]), GD_W, GD_H)
+        let c4 = gd_pixel(fb8, p4.0.to_i64(), p4.1.to_i64())
+        let c5 = gd_pixel(fb8, p5.0.to_i64(), p5.1.to_i64())
+        pbr8_ok = p4.2 && p5.2 && (c4.0 != c5.0 || c4.1 != c5.1 || c4.2 != c5.2)
+        say("[gd] mat-pbr=${pbr8_ok} metal=(${c4.0},${c4.1},${c4.2}) diel=(${c5.0},${c5.1},${c5.2})\n")?
+        // M-f: determinism - double render byte-identical (BMP).
+        let fb8d = niubee.runtime.fb_new(GD_W, GD_H)
+        let d8d = Vec.filled<f32>(GD_W * GD_H, 1.0f32)
+        gd_mat_draw_pass(mut fb8d, mut d8d, vp, light, imp8, wm8, -1i64, -1i64, -1i64, 4i64)
+        let bmp8a = niubee.runtime.fb_to_bmp(fb8)
+        let bmp8b = niubee.runtime.fb_to_bmp(fb8d)
+        mat8_det = gd_bytes_eq(bmp8a.view_of(), bmp8b.view_of())
+        bmp8 = bmp8a
+    }
+    say("[gd] mat-det=${mat8_det}\n")?
+    say("[gd] bmp7-bytes=${bmp8.len()}\n")?
+    let good = shape_ok && apex_found && ink_ok && apex_ink && mirror_clear && bright_ok && color_ok && det && bmp_det && tex_shape_ok && texel_ok && quads_ok && diff_ok && skin_shape_ok && bind_ok && tip1_ok && motion_ok && mid_ok && skin_det && morph_ok_shape && weights_ok && bind_m && tip1_m && motion_m && morph_det && khr_shape_ok && uvbake_ok && shift_ok && emis_ok && unlit_ok && khr_rot_shape_ok && rotuv_ok && rotpix_ok && cubic_shape_ok && mid6_ok && motion6_ok && lindiff6_ok && cubic_det && slot_shape_ok && slot_fields_ok && slot_dedup_ok && slot_reports_ok && slot_reject_ok && sparse_mono_ok && mat_shape_ok && matmap_ok && tex8_ok && factor8_ok && emis8_px_ok && emis8_store_ok && adds8_ok && unlit8_px_ok && flag8_ok && linv8_ok && ldiff8_ok && pbr8_ok && mat8_det
+    return (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6, bmp8)
 }
 
 /// Native leg entry: the shared pure pipeline, then the native-only disk
@@ -965,25 +1204,28 @@ fn gd_core() -> (bool, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) nee
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let args = std.os.args()
     let out_dir = if args.len() > 0u64 { args[0] } else { "/tmp" }
-    let (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6) = gd_core()?
+    let (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6, bmp8) = gd_core()?
     gd_say_hex("hex", bmp.view_of())?
     gd_say_hex("hex2", bmp_t.view_of())?
     gd_say_hex("hex3", bmp_s.view_of())?
     gd_say_hex("hex4", bmp_m.view_of())?
     gd_say_hex("hex5", bmp_k.view_of())?
     gd_say_hex("hex6", bmp_c6.view_of())?
+    gd_say_hex("hex7", bmp8.view_of())?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo.bmp"), bmp)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_tex.bmp"), bmp_t)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_skin.bmp"), bmp_s)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_morph.bmp"), bmp_m)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_khr.bmp"), bmp_k)?
     std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_cubic.bmp"), bmp_c6)?
+    std.sys.Fs.write(std.path.join(out_dir, "gltf_demo_mat.bmp"), bmp8)?
     say("[gd] bmp=written\n")?
     say("[gd] bmp2=written\n")?
     say("[gd] bmp3=written\n")?
     say("[gd] bmp4=written\n")?
     say("[gd] bmp5=written\n")?
     say("[gd] bmp6=written\n")?
+    say("[gd] bmp7=written\n")?
     if !good {
         say("[gd] FAIL checks\n")?
         return 1u8
@@ -999,19 +1241,21 @@ namespace gltf.demo.wasi
 /// fd_write + proc_exit). Prints the same contract lines and transports the
 /// bytes as the same hex line; "[gd] bmp=memory" marks the no-disk-write leg.
 pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6) = gltf.demo.gd_core()?
+    let (good, bmp, bmp_t, bmp_s, bmp_m, bmp_k, bmp_c6, bmp8) = gltf.demo.gd_core()?
     gltf.demo.gd_say_hex("hex", bmp.view_of())?
     gltf.demo.gd_say_hex("hex2", bmp_t.view_of())?
     gltf.demo.gd_say_hex("hex3", bmp_s.view_of())?
     gltf.demo.gd_say_hex("hex4", bmp_m.view_of())?
     gltf.demo.gd_say_hex("hex5", bmp_k.view_of())?
     gltf.demo.gd_say_hex("hex6", bmp_c6.view_of())?
+    gltf.demo.gd_say_hex("hex7", bmp8.view_of())?
     gltf.demo.say("[gd] bmp=memory\n")?
     gltf.demo.say("[gd] bmp2=memory\n")?
     gltf.demo.say("[gd] bmp3=memory\n")?
     gltf.demo.say("[gd] bmp4=memory\n")?
     gltf.demo.say("[gd] bmp5=memory\n")?
     gltf.demo.say("[gd] bmp6=memory\n")?
+    gltf.demo.say("[gd] bmp7=memory\n")?
     if !good {
         gltf.demo.say("[gd] FAIL checks\n")?
         return 1u8

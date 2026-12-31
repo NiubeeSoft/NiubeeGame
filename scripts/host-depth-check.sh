@@ -8081,6 +8081,209 @@ int main(int argc, char **argv) {
     // SL5. terminal hygiene: the counter still at the SL0 baseline.
     CHECK(nh3d_error_gen() == slgen0, "SL5 error counter STILL at the SL0 baseline (whole-section gate sanity)");
 
+    // ========================================================================
+    // SECTION SM (Arc C deepening part 8): SKINNING SHADOW-SLOT VARIANT.
+    // Runs LAST (R101-R132 neutrality convention). The R132 arc priced the
+    // shadow-slot binding shape as feasible-but-deferred; this section witnesses
+    // the part-8 landing: fs_skin now multiplies the lit color by the BINARY
+    // shadow factor sampled from the engine's SHARED slot-0 shadow map (the
+    // fs_mesh composition verbatim), with the light-space position riding the
+    // uniform's lvp field (uploaded from the standing slot-0 shadow state) and
+    // the comparison bias riding the SHARED BiasU (uploaded per draw from the
+    // standing slot-0 knob - the skinning lane READS the standing knob and
+    // carries NO knob of its own). ALWAYS-ON (no knob): neutrality comes from
+    // the all-lit degeneration (factor 1.0 -> c * 1.0 = c BYTE-EXACT) PLUS the
+    // lane-usage opt-in (the pre-part-8 SK/SL legs above stay byte-identical -
+    // their shadow map is all-lit when they run; the full-run measured diff
+    // against the pre-change capture is zero).
+    // Witness design (the P0 probe record - dyadic-exact, penumbra-free): the
+    // AXIS-ALIGNED shadow light L=(0,0,1) (the viewproj builder handles it
+    // without up-degeneracy: s=(1,0,0), u=(0,1,0)); a caster quad at z=2.5 over
+    // a skinned receiver at z=0.5 casts a shadow whose light-space footprint
+    // EQUALS the caster's world xy EXACTLY (parallel projection along Z) -> a
+    // dyadic-exact screen-space boundary. Shading: albedo (1.0,0.6,0.2),
+    // ambient 0.25, light (0,0,1), normal (0,0,1) -> lam=1 -> LIT (255,153,51),
+    // SHADOWED (0,0,0) - every byte EXACT (axis-aligned normals + lights -> dot
+    // in {-1,0,1}; UNORM round-to-nearest). Schedule: SM0 hygiene + the
+    // axis-aligned shadow light. SM1 ALL-LIT DEGENERATION: the receiver renders
+    // under an all-lit map -> the shadow-region probe reads FULL LIT (the
+    // neutrality mechanism). SM2 SHADOW WITNESS: render the caster, re-render
+    // the receiver -> the shadow-region probe reads BLACK, the lit probes stay
+    // LIT, every changed pixel sits inside the caster footprint (boundary
+    // containment). SM3 BIAS-KNOB POLICY: the standing slot-0 knob reaches the
+    // lane (bias 0.08 > the 0.0625 receiver/caster depth difference flips the
+    // shadow region back to LIT; the default 0.002 keeps it shadowed) + the
+    // out-of-domain refusal (bias 1.0 > 0.1 refused closed). SM4 determinism
+    // (twin renders byte-identical). SM5 terminal hygiene (counter at the SM0
+    // baseline). SM6 state restore (hygiene: default light + all-lit map).
+    // ========================================================================
+
+    // SM0. hygiene: counter baseline + gi passthrough + the axis-aligned shadow
+    // light (the set clears the map all-lit - the SM1 precondition).
+    int smgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f);
+    static float smlight[3] = { 0.0f, 0.0f, 1.0f };
+    CHECK(nh3d_shadow_set_light_3d(smlight) == 0, "SM0 shadow light (0,0,1) set rc");
+    // The receiver: ONE skinned quad (single bone, identity pose), stride-8 mesh
+    // layout (pos3+nrm3+uv2). x[-2,2] y[-0.5,1.5] z=0.5 (main-view depth 0.5
+    // EXACT), normal (0,0,1). PERIMETER order BL,BR,TR,TL (the part-7 lesson).
+    enum { SMNV = 4, SMNI = 6, SMNJ = 1 };
+    static float smverts[SMNV * 8], smattrs[SMNV * 8], sminvbind[SMNJ * 16], smpose[SMNJ * 16];
+    static uint16_t smidx[SMNI];
+    {
+        static const float smxy[4][2] = { { -2.0f, -0.5f }, { 2.0f, -0.5f }, { 2.0f, 1.5f }, { -2.0f, 1.5f } };
+        for (int k = 0; k < 4; k++) {
+            smverts[k * 8 + 0] = smxy[k][0];
+            smverts[k * 8 + 1] = smxy[k][1];
+            smverts[k * 8 + 2] = 0.5f;
+            smverts[k * 8 + 5] = 1.0f;               // normal (0,0,1)
+            memset(smattrs + k * 8, 0, 8 * sizeof(float));
+            smattrs[k * 8] = 1.0f;                   // w0 = 1
+            smattrs[k * 8 + 4] = 0.0f;               // b0 = 0
+        }
+        const uint16_t smsix[6] = { 0, 1, 2, 0, 2, 3 };
+        memcpy(smidx, smsix, sizeof(smsix));
+        memset(sminvbind, 0, sizeof(sminvbind));
+        sminvbind[0] = sminvbind[5] = sminvbind[10] = sminvbind[15] = 1.0f;
+        memset(smpose, 0, sizeof(smpose));
+        smpose[0] = smpose[5] = smpose[10] = smpose[15] = 1.0f;   // identity
+    }
+    // The caster (shadow-map-only geometry, mesh-lane stride-8 format): quad
+    // x[-1,0] y[0,1] z=2.5, CCW-from-+Z winding (faces the light under the
+    // shadow pipeline's Back-cull/CCW convention). Light-space footprint =
+    // world xy EXACTLY (L=(0,0,1)) -> the shadow lands on the receiver's
+    // x[-1,0] y[0,1] region with a dyadic-exact boundary.
+    static float smcaster[4 * 8];
+    static uint16_t smci[6];
+    {
+        static const float smcxy[4][2] = { { -1.0f, 0.0f }, { 0.0f, 0.0f }, { 0.0f, 1.0f }, { -1.0f, 1.0f } };
+        for (int k = 0; k < 4; k++) {
+            smcaster[k * 8 + 0] = smcxy[k][0];
+            smcaster[k * 8 + 1] = smcxy[k][1];
+            smcaster[k * 8 + 2] = 2.5f;
+            smcaster[k * 8 + 5] = 1.0f;
+        }
+        const uint16_t smcsix[6] = { 0, 1, 2, 0, 2, 3 };
+        memcpy(smci, smcsix, sizeof(smcsix));
+    }
+    const uint64_t smvo[1] = { 0 }, smvn[1] = { 4 }, smio[1] = { 0 }, smin[1] = { 6 };
+    // The render VP (scale-only convention) + shading params.
+    static float smvp[16], smalb[4], smlight2[3];
+    memset(smvp, 0, sizeof(smvp));
+    smvp[0] = 0.4f; smvp[5] = 0.4f; smvp[10] = 1.0f; smvp[13] = -0.6f; smvp[15] = 1.0f;
+    smalb[0] = 1.0f; smalb[1] = 0.6f; smalb[2] = 0.2f; smalb[3] = 1.0f;
+    smlight2[0] = 0.0f; smlight2[1] = 0.0f; smlight2[2] = 1.0f;
+    static float smamb = 0.25f;
+    // Probe pixels (world -> screen): the shadow footprint x[-1,0] y[0,1] maps
+    // to px[19,32) py(38,51]; SHADOWED probe (26,45); LIT probes (44,44) and
+    // (10,44). Expected: LIT (R,G,B)=(255,153,51) A=255; SHADOWED (0,0,0) A=255.
+
+    // SM1. ALL-LIT DEGENERATION (the neutrality mechanism): the map is all-lit
+    // (SM0's set cleared it; no shadow render yet). The factor must read 1.0
+    // everywhere -> the shadow-region probe reads the FULL LIT bytes (identical
+    // to the unshadowed pipeline's output - c * 1.0 = c BYTE-EXACT).
+    CHECK(nh3d_compute_skin_setup_3d(smverts, SMNV, smattrs, sminvbind, SMNJ, smidx, SMNI) == 0, "SM1 setup rc");
+    CHECK(nh3d_compute_skin_pose_3d(smpose, SMNJ) == 0, "SM1 pose rc");
+    CHECK(nh3d_compute_skin_render_3d(smvp, smalb, smlight2, smamb, 1) == 0, "SM1 render (all-lit) rc");
+    CHECK(nh_composite() == 0, "SM1 composite");
+    static uint8_t smfrA[W * H * 4];
+    CHECK(nh_copy_pixels(smfrA, (size_t)(W * H * 4)) == 0, "SM1 copy");
+    printf("[hdcheck] SM1 all-lit shadowpos=(%u,%u,%u) litpos=(%u,%u,%u)\n",
+           (unsigned)UPXC(smfrA, 26, 45, 2), (unsigned)UPXC(smfrA, 26, 45, 1), (unsigned)UPXC(smfrA, 26, 45, 0),
+           (unsigned)UPXC(smfrA, 44, 44, 2), (unsigned)UPXC(smfrA, 44, 44, 1), (unsigned)UPXC(smfrA, 44, 44, 0));
+    CHECK(UPXC(smfrA, 26, 45, 2) == 255 && UPXC(smfrA, 26, 45, 1) == 153 && UPXC(smfrA, 26, 45, 0) == 51 && UPXC(smfrA, 26, 45, 3) == 255,
+          "SM1 all-lit: shadow-region probe reads FULL LIT (255,153,51) - factor 1.0 degeneration EXACT (neutrality mechanism)");
+    CHECK(UPXC(smfrA, 44, 44, 2) == 255 && UPXC(smfrA, 44, 44, 1) == 153 && UPXC(smfrA, 44, 44, 0) == 51,
+          "SM1 all-lit: lit-region probe reads (255,153,51)");
+
+    // SM2. SHADOW WITNESS: render the caster into the shadow map, then re-draw
+    // the receiver. THE TEETH: drop the sampling and the shadow region stays
+    // lit; corrupt the bias and the boundary moves.
+    CHECK(nh3d_shadow_render_3d(smcaster, 4, smci, 6, smvo, smvn, smio, smin, 1, 1) == 0, "SM2 shadow render rc");
+    CHECK(nh3d_compute_skin_render_3d(smvp, smalb, smlight2, smamb, 1) == 0, "SM2 render (shadowed) rc");
+    CHECK(nh_composite() == 0, "SM2 composite");
+    static uint8_t smfrB[W * H * 4];
+    CHECK(nh_copy_pixels(smfrB, (size_t)(W * H * 4)) == 0, "SM2 copy");
+    printf("[hdcheck] SM2 shadowpos=(%u,%u,%u) litpos=(%u,%u,%u)\n",
+           (unsigned)UPXC(smfrB, 26, 45, 2), (unsigned)UPXC(smfrB, 26, 45, 1), (unsigned)UPXC(smfrB, 26, 45, 0),
+           (unsigned)UPXC(smfrB, 44, 44, 2), (unsigned)UPXC(smfrB, 44, 44, 1), (unsigned)UPXC(smfrB, 44, 44, 0));
+    CHECK(UPXC(smfrB, 26, 45, 2) == 0 && UPXC(smfrB, 26, 45, 1) == 0 && UPXC(smfrB, 26, 45, 0) == 0,
+          "SM2 shadowed probe reads BLACK (0,0,0) - the caster's shadow lands EXACTLY (dyadic design; THE TEETH: drop the sampling and this stays lit)");
+    CHECK(UPXC(smfrB, 44, 44, 2) == 255 && UPXC(smfrB, 44, 44, 1) == 153 && UPXC(smfrB, 44, 44, 0) == 51,
+          "SM2 lit probe stays (255,153,51) - boundary containment");
+    CHECK(UPXC(smfrB, 10, 44, 2) == 255 && UPXC(smfrB, 10, 44, 1) == 153 && UPXC(smfrB, 10, 44, 0) == 51,
+          "SM2 second lit probe stays (255,153,51)");
+    // Non-vacuity: the frame CHANGED vs the all-lit frame (the shadow region).
+    int smchg = 0;
+    for (size_t k = 0; k < sizeof(smfrA); k++) { if (smfrA[k] != smfrB[k]) smchg++; }
+    printf("[hdcheck] SM2 changed=%d\n", smchg);
+    CHECK(smchg > 0, "SM2 frame differs from all-lit (non-vacuous)");
+    // Boundary containment teeth: every changed pixel sits NEAR the caster's
+    // screen footprint (theoretical px[19,32) py[38,51); the band adds a
+    // 1-pixel margin for the shadow-map texel quantization - 1 texel = 0.03125
+    // world = 0.4 px on screen).
+    int smout = 0;
+    for (int py = 0; py < H; py++) {
+        for (int px = 0; px < W; px++) {
+            const uint8_t *a = smfrA + ((size_t)py * W + px) * 4;
+            const uint8_t *b = smfrB + ((size_t)py * W + px) * 4;
+            if (a[0] != b[0] || a[1] != b[1] || a[2] != b[2] || a[3] != b[3]) {
+                if (px < 18 || px >= 33 || py < 37 || py >= 52) smout++;
+            }
+        }
+    }
+    printf("[hdcheck] SM2 changed-outside-footprint=%d\n", smout);
+    CHECK(smout == 0, "SM2 every changed pixel sits inside the caster footprint (boundary containment EXACT)");
+
+    // SM3. BIAS-KNOB POLICY: the standing slot-0 bias knob reaches the lane.
+    // The shadow region is SHADOWED at the default bias 0.002 (SM2). The flip
+    // threshold here is receiver_depth - caster_depth = 0.0625 (ortho z: the
+    // receiver at z=0.5 and caster at z=2.5 differ by 2.0 world units over the
+    // [8,40] volume = 2/32). Raising the bias ABOVE that (in-domain 0.08) drops
+    // the comparison reference below the caster's stored depth EVERYWHERE in
+    // the footprint -> the shadow region flips back to LIT. This proves BOTH
+    // that the uploaded bias IS the standing knob's value AND that the shader
+    // subtracts it. (1.0 would flip harder but is OUTSIDE the [0,0.1] domain -
+    // the setter correctly refuses it.)
+    CHECK(nh3d_shadow_set_bias_3d(1.0f) == 1, "SM3 out-of-domain bias 1.0 REFUSED (fail-closed)");
+    CHECK(nh3d_shadow_set_bias_3d(0.08f) == 0, "SM3 set bias 0.08 rc");
+    CHECK(nh3d_compute_skin_render_3d(smvp, smalb, smlight2, smamb, 1) == 0, "SM3 render (bias 0.08) rc");
+    CHECK(nh_composite() == 0, "SM3 composite");
+    static uint8_t smfrC[W * H * 4];
+    CHECK(nh_copy_pixels(smfrC, (size_t)(W * H * 4)) == 0, "SM3 copy");
+    printf("[hdcheck] SM3 shadowpos=(%u,%u,%u)\n",
+           (unsigned)UPXC(smfrC, 26, 45, 2), (unsigned)UPXC(smfrC, 26, 45, 1), (unsigned)UPXC(smfrC, 26, 45, 0));
+    CHECK(UPXC(smfrC, 26, 45, 2) == 255 && UPXC(smfrC, 26, 45, 1) == 153 && UPXC(smfrC, 26, 45, 0) == 51,
+          "SM3 bias=0.08 (> 0.0625 threshold) flips the shadow region to LIT - the standing bias knob REACHES the skinning lane (policy evidence)");
+    CHECK(UPXC(smfrC, 44, 44, 2) == 255 && UPXC(smfrC, 44, 44, 1) == 153 && UPXC(smfrC, 44, 44, 0) == 51,
+          "SM3 lit probes stay LIT at bias 0.08 (stored 1.0 background unaffected)");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SM3 restore bias rc");
+
+    // SM4. DETERMINISM: twin renders of the same state byte-identical.
+    CHECK(nh3d_compute_skin_render_3d(smvp, smalb, smlight2, smamb, 1) == 0, "SM4 twin render 1 rc");
+    CHECK(nh_composite() == 0, "SM4 composite 1");
+    static uint8_t smfrD1[W * H * 4], smfrD2[W * H * 4];
+    CHECK(nh_copy_pixels(smfrD1, (size_t)(W * H * 4)) == 0, "SM4 copy 1");
+    CHECK(nh3d_compute_skin_render_3d(smvp, smalb, smlight2, smamb, 1) == 0, "SM4 twin render 2 rc");
+    CHECK(nh_composite() == 0, "SM4 composite 2");
+    CHECK(nh_copy_pixels(smfrD2, (size_t)(W * H * 4)) == 0, "SM4 copy 2");
+    int smdd = 0;
+    for (size_t k = 0; k < sizeof(smfrD1); k++) { if (smfrD1[k] != smfrD2[k]) smdd++; }
+    printf("[hdcheck] SM4 determinism framediff=%d\n", smdd);
+    CHECK(smdd == 0, "SM4 twin renders byte-identical (determinism)");
+
+    // SM5. terminal hygiene: the counter still at the SM0 baseline (the WHOLE
+    // part-8 section - creation + every dispatch + every copy + every refusal -
+    // fired ZERO Path-A errors on the clean path).
+    CHECK(nh3d_error_gen() == smgen0, "SM5 error counter STILL at the SM0 baseline (whole-section gate sanity)");
+
+    // SM6. state restore (hygiene): the default light (the set clears the map
+    // all-lit - the documented pre-shadow-render state) + the bias already
+    // restored in SM3. Nothing runs after SM, so this is purely for the
+    // module's clean-state invariant.
+    static float smdeflight[3] = { 0.25f, 0.25f, 1.0f };
+    CHECK(nh3d_shadow_set_light_3d(smdeflight) == 0, "SM6 restore default light rc");
+
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");
     return 0;

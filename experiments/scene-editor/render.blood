@@ -56,20 +56,25 @@ pub const SE_MENU_NONE: u64 = 18446744073709551615u64
 // cv_label_y/cv_nc) because resizing the timeline moves them.
 const MENUBAR_H: u64 = niubee.runtime.SE_LAYOUT_MENUBAR_H
 const STATUS_Y: u64 = niubee.runtime.SE_LAYOUT_STATUS_Y
-const ROW_H: u64 = 12u64
+// Tree-row geometry ALIASED from the core hit-test constants (Arc D deepening
+// part 13): the pointer hit geometry and the painted row bands share ONE
+// source of truth (the SE_WIN_W aliasing precedent), so they can never
+// diverge. The values reproduce the pre-arc hardcoded constants EXACTLY.
+const TREE_ROWS_Y0: u64 = niubee.runtime.SE_TREE_ROWS_Y0
+const ROW_H: u64 = niubee.runtime.SE_TREE_ROW_H
 const INDENT: u64 = 10u64
 // Property-panel row geometry (Arc D deepening part 3): the whitelisted-field
 // rows paint top-to-bottom from PROP_ROW_Y at PROP_ROW_H spacing - the numeric
 // inline-edit overlay boxes EXACTLY these rows (shared constants keep the
 // panel and its overlay aligned by construction).
-const PROP_ROW_Y: u64 = 96u64
-const PROP_ROW_H: u64 = 14u64
+const PROP_ROW_Y: u64 = niubee.runtime.SE_PROP_ROWS_Y0
+const PROP_ROW_H: u64 = niubee.runtime.SE_PROP_ROW_H
 
 // Timeline panel INTERNAL geometry (Arc D deepening part 5; the pane RECT and
 // the track-area/curve bands are layout-derived since Arc D deepening part
 // 12 - see above). Track rows paint top-to-bottom at TL_ROW_H spacing from
 // the layout's first-row y (se_layout_row_y).
-const TL_ROW_H: u64 = 22u64
+const TL_ROW_H: u64 = niubee.runtime.SE_TL_ROW_H
 const TL_MAX_ROWS: u64 = 7u64
 // Curve-view geometry (Arc D deepening part 10; LAYOUT-DERIVED since Arc D
 // deepening part 12): the value-profile graph in the timeline pane's LOWER
@@ -182,6 +187,19 @@ const CV_BZ_B: u8 = 255u8
 const SEL_R: u8 = 255u8
 const SEL_G: u8 = 255u8
 const SEL_B: u8 = 255u8
+/// Resize-mode pane indicator color (Arc D deepening part 13): the rose hue
+/// painted as a 2px border around the SELECTED pane while resize mode ('g')
+/// is active - the keyboard alternative's visible focus model for the pane
+/// handles (the gap list's "pane resize HANDLES" item; Tab cycles the target,
+/// the border shows WHICH pane the arrows resize). Distinct from EVERY chrome
+/// color (panel, dim axis, accent blue, row highlight, WARN orange, cursor
+/// white, ease green, BLEND violet, ADDL amber, the five curve hues, handle
+/// blue, selection white) by exact RGB, so the pixel probes count it as its
+/// own region; resize mode INACTIVE paints NOTHING (every prior frame stays
+/// byte-identical - the additive-witness contract).
+const RSZ_R: u8 = 255u8
+const RSZ_G: u8 = 80u8
+const RSZ_B: u8 = 170u8
 
 /// One RGB triple (the curve palette's return shape - Copy POD).
 @derive(Copy) struct SeRgb {
@@ -365,7 +383,7 @@ fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, sel
         let i = 0u64
         while i < vrows.len() {
             if vrows[i].node == selected {
-                let ry = 44u64 + i * ROW_H
+                let ry = TREE_ROWS_Y0 + i * ROW_H
                 niubee.runtime.fb_fill_rect(mut fb, lay.tree_x + 2u64, ry, lay.tree_w - 4u64, ROW_H, ACC_R, ACC_G, ACC_B)
                 break
             }
@@ -374,7 +392,7 @@ fn se_r_tree(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, sel
     }
     let tv = niubee.runtime.tv_new()
     let _ids = se_build_tree(d, rows, mut tv, collapsed)
-    let _drawn = niubee.runtime.uir_draw_tree(mut fb, tv, lay.tree_x + 4u64, 44u64, ROW_H, INDENT)
+    let _drawn = niubee.runtime.uir_draw_tree(mut fb, tv, lay.tree_x + 4u64, TREE_ROWS_Y0, ROW_H, INDENT)
 }
 
 /// Property panel: selected node's identity, whitelisted fields and its
@@ -531,6 +549,42 @@ fn se_r_menubar(mut fb: niubee.runtime.Framebuffer, menu_open: u64, menu_sel: u6
 
 /// Render one full editor frame. Pure over its inputs - the determinism
 /// contract the check script pins (same state -> same BMP bytes).
+/// Resize-mode pane indicator (Arc D deepening part 13): a 2px rose border
+/// around the SELECTED pane while resize mode ('g') is active - the keyboard
+/// alternative's visible focus model for the pane handles (the gap list's
+/// "pane resize HANDLES" item; Tab cycles the target, the border shows WHICH
+/// pane the arrows resize). Painted LAST (above every pane fill, clear of the
+/// menu bar and status bands - no overlap either way). rsz_active false paints
+/// NOTHING (every prior frame stays byte-identical).
+fn se_r_rsz_indicator(mut fb: niubee.runtime.Framebuffer, lay: niubee.runtime.SeLayout, pane: u64) {
+    // The selected pane's rectangle (the same rects se_layout_hit_test reads).
+    let px = 0u64
+    let py = 0u64
+    let pw = 0u64
+    let ph = 0u64
+    if pane == niubee.runtime.SE_PANE_TREE {
+        px = lay.tree_x; py = niubee.runtime.SE_LAYOUT_COL_TOP; pw = lay.tree_w; ph = niubee.runtime.SE_LAYOUT_STATUS_Y - niubee.runtime.SE_LAYOUT_COL_TOP
+    } else if pane == niubee.runtime.SE_PANE_PROPS {
+        px = lay.prop_x; py = niubee.runtime.SE_LAYOUT_COL_TOP; pw = lay.prop_w; ph = niubee.runtime.SE_LAYOUT_STATUS_Y - niubee.runtime.SE_LAYOUT_COL_TOP
+    } else if pane == niubee.runtime.SE_PANE_PREVIEW {
+        px = lay.prev_x; py = lay.prev_y; pw = lay.prev_w; ph = lay.prev_h
+    } else if pane == niubee.runtime.SE_PANE_TIMELINE {
+        px = lay.tl_x; py = lay.tl_y; pw = lay.tl_w; ph = lay.tl_h
+    } else {
+        return // unknown pane: fail-safe, paint nothing
+    }
+    // 2px border: top + bottom rows, then left + right columns (the corners
+    // paint twice - same color, idempotent).
+    niubee.runtime.fb_fill_rect(mut fb, px, py, pw, 2u64, RSZ_R, RSZ_G, RSZ_B)
+    if ph >= 2u64 {
+        niubee.runtime.fb_fill_rect(mut fb, px, py + ph - 2u64, pw, 2u64, RSZ_R, RSZ_G, RSZ_B)
+    }
+    if pw >= 2u64 {
+        niubee.runtime.fb_fill_rect(mut fb, px, py, 2u64, ph, RSZ_R, RSZ_G, RSZ_B)
+        niubee.runtime.fb_fill_rect(mut fb, px + pw - 2u64, py, 2u64, ph, RSZ_R, RSZ_G, RSZ_B)
+    }
+}
+
 /// Inline edit field overlay (stage 2): the line-edit buffer painted over the
 /// selected node's tree row, Godot-rename-in-place style. The box spans the
 /// row; the text goes through se_upper like every other label (the bitmap
@@ -538,12 +592,12 @@ fn se_r_menubar(mut fb: niubee.runtime.Framebuffer, menu_open: u64, menu_sel: u6
 /// the typed bytes); a 1px caret marks the cursor. Falls back to the first row
 /// position when the selection has no row (add-mode with no selection).
 fn se_r_edit_field(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, selected: u64, collapsed: Vec<u64>, text: str, cursor: u64, lay: niubee.runtime.SeLayout) {
-    let ry = 44u64
+    let ry = TREE_ROWS_Y0
     if selected != niubee.runtime.SE_NO_SEL && selected < d.nodes.len() {
         let rows = niubee.runtime.se_visible_rows(d, collapsed)
         let i = 0u64
         while i < rows.len() {
-            if rows[i].node == selected { ry = 44u64 + i * ROW_H; break }
+            if rows[i].node == selected { ry = TREE_ROWS_Y0 + i * ROW_H; break }
             i = i + 1u64
         }
     }
@@ -1113,7 +1167,7 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// The layout parameter (Arc D deepening part 12) carries every pane
 /// rectangle; the DEFAULT layout reproduces the pre-layout hardcoded geometry
 /// byte-identically (the neutrality contract).
-pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout) -> niubee.runtime.Framebuffer {
+pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirty: bool, can_undo: bool, can_redo: bool, path: str, menu_open: u64, menu_sel: u64, meshes: Vec<niubee.runtime.Mesh>, collapsed: Vec<u64>, edit_active: bool, edit_text: str, edit_cursor: u64, edit_field: str, pv: SePlayView, play_plan: niubee.runtime.RPlan, anim_clip: str, anim_chan: str, anim_cursor: f32, hedit_active: bool, hedit_key_t: f32, hedit_side: u64, lay: niubee.runtime.SeLayout, rsz_active: bool, rsz_pane: u64) -> niubee.runtime.Framebuffer {
     let fb = niubee.runtime.fb_new(SE_WIN_W, SE_WIN_H)
     niubee.runtime.fb_clear(mut fb, BG_R, BG_G, BG_B)
     se_r_tree(mut fb, d, selected, collapsed, lay)
@@ -1141,6 +1195,12 @@ pub fn se_render_frame(d: niubee.runtime.SceneDoc, selected: u64, msg: str, dirt
     // parameters (Arc D deepening part 11) carry the window-only handle-edit
     // selection state into the glyph pass (white selected glyph).
     se_r_timeline(mut fb, d, selected, anim_clip, anim_chan, anim_cursor, hedit_active, hedit_key_t, hedit_side, lay)
+    // Resize-mode pane indicator (Arc D deepening part 13): painted above the
+    // panes, below the menu bar / status (no overlap either way). Inactive =
+    // no pixels (the additive-witness contract).
+    if rsz_active {
+        se_r_rsz_indicator(mut fb, lay, rsz_pane)
+    }
     se_r_menubar(mut fb, menu_open, menu_sel)
     se_r_status(mut fb, msg, d, dirty, can_undo, can_redo, path)
     return fb
