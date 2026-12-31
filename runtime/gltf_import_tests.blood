@@ -7838,3 +7838,173 @@ test "gltf: part-28 finiteness-gate witnesses - f32 overflow literals refuse" {
     assert gtt_rj_case(GTT28_TTOVR_GLB, GLTF_E_EXT_PAYLOAD, "part28_ttover")
     assert gtt_rj_case(GTT28_SLOVR_GLB, GLTF_E_TEXTURE, "part28_slovr")
 }
+
+// ---------------------------------------------------------------------------
+// PART 29 (Arc A deepening part 29 - Huffman-lane restart-interval witness).
+// Oracle constants come from runtime/gltf_tex_test_data.blood (PART 29
+// ADDITION section, hand-authored via the /tmp generator - provenance comment
+// there; the cjpeg `-restart NB` block-unit toolchain finding lives there).
+// The R144 baseline decoder's DRI/RST path carried NO ground-truth witness
+// (the documented gap this arc closes - and the arithmetic lane's JA9_RST
+// asset turned out to carry DRI but ZERO RSTs, so NEITHER lane had ever
+// exercised an actual resync). The assets are cjpeg `-restart 1B` encodes
+// (DRI=1, REAL RST boundaries: 15/15/3 across gray/444/420), each paired
+// with a NON-restart control encode of the same source at the same quality.
+// Restart intervals are a TRANSMISSION concern (coefficients invariant -
+// djpeg PPMs byte-identical across each pair, verified at generation time):
+//   (a) element-wise agreement vs Pillow ground truth - measured tolerance
+//       bands GTT_JPG_RST_TOL_* (gray=0 exact, 444=1, 420=75 stripe
+//       divergence - the part-20 structural-divergence culture);
+//   (b) the restart==control BYTE-EXACT identity (gtt_rgba_eq) - THE
+//       restart-specific witness: a missing DC-predictor reset or bit-buffer
+//       re-prime at an RST boundary corrupts every block after it (banding),
+//       breaking the identity at every boundary. Pillow decodes each pair
+//       identically too (verified), so the reference decoders agree.
+// Rejections: byte surgery on the gray restart asset (bad DRI interval /
+// duplicate DRI / RST-without-DRI / truncated final RST) - exact codes +
+// empty payloads (the gtt_jrj_case shape).
+// ---------------------------------------------------------------------------
+
+test "gltf: JPEG restart-interval grayscale (SOF0 + DRI=1, 15 RSTs) decode - element-wise vs Pillow ground truth" {
+    // The restart path's cleanest face: no color conversion, no subsampling -
+    // the band (0, EXACT) is the pure-DCT residue floor. Content is a diagonal
+    // gradient: every 8x8 block a distinct DC, monotone in MCU order - the
+    // maximum DC-predictor-reset stress (a stale predictor misreconstructs
+    // every block after the first boundary). 15 resync events over the
+    // 16-MCU grid.
+    let img = jpeg_decode(GTT_JPG_RST_GRAY_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_RST_GRAY_W && img.h == GTT_JPG_RST_GRAY_H
+    assert img.rgba.len() == GTT_JPG_RST_GRAY_W * GTT_JPG_RST_GRAY_H * 4u64
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_RST_GRAY_RGBA, GTT_JPG_RST_TOL_GRAY)
+}
+
+test "gltf: JPEG restart-interval 4:4:4 decode - element-wise vs Pillow ground truth" {
+    // The full color path under restarts: DAC-free Huffman lanes, three
+    // components, YCbCr merge - band (1) = IDCT + color-conversion rounding
+    // (the GTT_JPG_TOL_444 structure). 15 resync events.
+    let img = jpeg_decode(GTT_JPG_RST_444_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_RST_444_W && img.h == GTT_JPG_RST_444_H
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_RST_444_RGBA, GTT_JPG_RST_TOL_444)
+}
+
+test "gltf: JPEG restart-interval 4:2:0 decode - measured-divergence witness" {
+    // The subsampled-MCU face under restarts: Y(2,2)/Cb(1,1)/Cr(1,1), 16x16
+    // MCUs -> a 4-MCU grid -> 3 resync events. Band (75) equals the part-20
+    // stripe band exactly - the same fancy-vs-nearest chroma-edge structural
+    // divergence, not a decode error. Measured diff map: the 2px stripe
+    // pattern alternates chroma at EVERY chroma-sample column, so the fancy
+    // upsampler diverges from nearest replication across the image (max 75);
+    // the restart==control identity below proves the restart path itself adds
+    // nothing.
+    let img = jpeg_decode(GTT_JPG_RST_420_BYTES)
+    assert img.ok
+    assert img.err == JPEG_OK
+    assert img.w == GTT_JPG_RST_420_W && img.h == GTT_JPG_RST_420_H
+    assert gtt_rgba_tol(img.rgba.view_of(), GTT_JPG_RST_420_RGBA, GTT_JPG_RST_TOL_420)
+}
+
+test "gltf: JPEG restart==non-restart byte-exact cross-check (DC predictor reset witness)" {
+    // THE restart-specific witness. Each pair is the SAME source at the SAME
+    // quality, one with DRI=1 + real RSTs, one without: coefficients are
+    // invariant under restart insertion (djpeg PPMs byte-identical per pair,
+    // verified at generation time; Pillow decodes both identically), so the
+    // two decodes MUST be byte-identical. A missing DC-predictor reset
+    // (dcp zeroing at the boundary) or a missing bit-buffer re-prime (st.cur/
+    // st.bitidx reset + RST seek) corrupts every block after the first
+    // boundary - banding that breaks this identity at every RST. This is the
+    // Huffman-lane analog of the progressive==baseline byte-exact check.
+    let gr = jpeg_decode(GTT_JPG_RST_GRAY_BYTES)
+    let gc = jpeg_decode(GTT_JPG_RST_GRAY_CTL_BYTES)
+    assert gr.ok && gc.ok
+    assert gtt_rgba_eq(gr.rgba.view_of(), gc.rgba.view_of())
+    let rr = jpeg_decode(GTT_JPG_RST_444_BYTES)
+    let rc = jpeg_decode(GTT_JPG_RST_444_CTL_BYTES)
+    assert rr.ok && rc.ok
+    assert gtt_rgba_eq(rr.rgba.view_of(), rc.rgba.view_of())
+    let tr = jpeg_decode(GTT_JPG_RST_420_BYTES)
+    let tc = jpeg_decode(GTT_JPG_RST_420_CTL_BYTES)
+    assert tr.ok && tc.ok
+    assert gtt_rgba_eq(tr.rgba.view_of(), tc.rgba.view_of())
+}
+
+test "gltf: JPEG RST-number leniency - flattened-RST0 stream decodes identically" {
+    // T.81 B.2.3 puts the RSTn cycling obligation on the ENCODER; the decoder
+    // validates the marker RANGE (D0-D7) but not the sequence - matching
+    // libjpeg-turbo's process_restart. The asset is gray_rst with every RSTn
+    // flattened to RST0 (same length, bitstream untouched): it must decode
+    // byte-identically to the cycling-number original. A future hardening
+    // that enforces cycling fires here (conscious re-base).
+    let a = jpeg_decode(GTT_JPG_RST_NUM0_BYTES)
+    let b = jpeg_decode(GTT_JPG_RST_GRAY_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+}
+
+test "gltf: JPEG restart determinism - double decode element-wise identical" {
+    // The restart assets join the determinism contract (the part-20 test
+    // covers the non-restart assets; existing tests stay untouched).
+    let a = jpeg_decode(GTT_JPG_RST_GRAY_BYTES)
+    let b = jpeg_decode(GTT_JPG_RST_GRAY_BYTES)
+    assert a.ok && b.ok
+    assert gtt_rgba_eq(a.rgba.view_of(), b.rgba.view_of())
+    let c = jpeg_decode(GTT_JPG_RST_444_BYTES)
+    let d = jpeg_decode(GTT_JPG_RST_444_BYTES)
+    assert c.ok && d.ok
+    assert gtt_rgba_eq(c.rgba.view_of(), d.rgba.view_of())
+    let e = jpeg_decode(GTT_JPG_RST_420_BYTES)
+    let f = jpeg_decode(GTT_JPG_RST_420_BYTES)
+    assert e.ok && f.ok
+    assert gtt_rgba_eq(e.rgba.view_of(), f.rgba.view_of())
+    let g = jpeg_decode(GTT_JPG_RST_NUM0_BYTES)
+    let h = jpeg_decode(GTT_JPG_RST_NUM0_BYTES)
+    assert g.ok && h.ok
+    assert gtt_rgba_eq(g.rgba.view_of(), h.rgba.view_of())
+}
+
+test "gltf: JPEG restart-interval importer integration - bufferView image/jpeg rides GltfTex + sampler wiring" {
+    // End-to-end: the 4:4:4 restart payload as a bufferView image/jpeg rides
+    // the SAME GltfTex record + sampler wiring as every other format (the
+    // dispatch lives inside gt_resolve_image only - the part-20/27 precedent).
+    let imp = gltf_import(GTT_JPG_RST_444_GLB)
+    assert imp.ok
+    assert imp.texs.len() == 1u64
+    let t = imp.texs[0]
+    assert t.w == GTT_JPG_RST_444_W && t.h == GTT_JPG_RST_444_H
+    assert gtt_rgba_tol(t.rgba.view_of(), GTT_JPG_RST_444_RGBA, GTT_JPG_RST_TOL_444)
+    // Sampler round-trip (base_scene's distinctive enums).
+    assert t.wrap_s == 33071i64
+    assert t.wrap_t == 10497i64
+    assert t.min_filter == 9728i64
+    assert t.mag_filter == 9985i64
+    assert imp.mats[0].base_tex == 0i64
+    // Aggregate table-present report only (payload decoded).
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+}
+
+test "gltf: JPEG restart rejection battery (4 cases, exact codes + empty payloads)" {
+    // Restart-path refusals (byte surgery on the gray restart asset; the
+    // mechanisms are construction-clean - each fires its documented class):
+    //   JRST_DRI0   - DRI interval zeroed: JPEG_E_FORMAT (the DRI parse gate,
+    //                 "DRI interval 0" in the failure model).
+    //   JRST_DRIDUP - a duplicate DRI inserted before SOS: JPEG_E_FORMAT
+    //                 (the duplicate-DRI gate).
+    //   JRST_NODRI  - the DRI segment deleted, leaving RSTs inside the span
+    //                 with no DRI: JPEG_E_MARKER (the span scanner's
+    //                 RST-without-DRI placement gate - fires before any
+    //                 entropy decode).
+    //   JRST_RSTMIS - the entropy span truncated just before the LAST RST +
+    //                 EOI appended: every retained MCU (0..14) holds COMPLETE
+    //                 data, so the failure is exactly the documented
+    //                 "expected RST missing at a restart boundary" class -
+    //                 boundary 15 finds rst_i exhausted -> JPEG_E_TRUNC (not
+    //                 the generic bit-overrun path; the truncation point was
+    //                 chosen to keep all retained MCUs complete).
+    assert gtt_jrj_case(GTT_JRSTJ0_BYTES, GTT_JRSTJ0_CODE, GTT_JRSTJ0_NAME)
+    assert gtt_jrj_case(GTT_JRSTJ1_BYTES, GTT_JRSTJ1_CODE, GTT_JRSTJ1_NAME)
+    assert gtt_jrj_case(GTT_JRSTJ2_BYTES, GTT_JRSTJ2_CODE, GTT_JRSTJ2_NAME)
+    assert gtt_jrj_case(GTT_JRSTJ3_BYTES, GTT_JRSTJ3_CODE, GTT_JRSTJ3_NAME)
+}

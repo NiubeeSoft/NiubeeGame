@@ -9615,3 +9615,198 @@ test "scene-editor: se_props scrollbar geometry - thumb proportionality, bounds,
         np2 = np2 + 1u64
     }
 }
+
+test "scene-editor: scrollbar track-band hit geometry - band classifier, page-step size, clamped page offset" {
+    // Arc D deepening part 33: the track-band click page-step's PURE layers,
+    // pinned element-wise (the R138 lesson: integer-exact pins, never a float
+    // round trip). Test geometry: a 6px column at x 272, a 540px track from
+    // y 44, a 200px thumb at y 100..299 (half-open).
+    // --- se_sb_band_at: the three bands tile the track exactly ---
+    // ABOVE: y in [44, 100) - the top edge lands ABOVE (half-open).
+    assert se_sb_band_at(272u64, 44u64, 272u64, 6u64, 44u64, 540u64, 100u64, 200u64) == SE_SB_BAND_ABOVE
+    assert se_sb_band_at(274u64, 99u64, 272u64, 6u64, 44u64, 540u64, 100u64, 200u64) == SE_SB_BAND_ABOVE
+    // THUMB: y in [100, 300) - both edges land THUMB/BELOW per the tiling.
+    assert se_sb_band_at(272u64, 100u64, 272u64, 6u64, 44u64, 540u64, 100u64, 200u64) == SE_SB_BAND_THUMB
+    assert se_sb_band_at(277u64, 299u64, 272u64, 6u64, 44u64, 540u64, 100u64, 200u64) == SE_SB_BAND_THUMB
+    // BELOW: y in [300, 584) - the pixel JUST UNDER the thumb pages down.
+    assert se_sb_band_at(274u64, 300u64, 272u64, 6u64, 44u64, 540u64, 100u64, 200u64) == SE_SB_BAND_BELOW
+    assert se_sb_band_at(274u64, 583u64, 272u64, 6u64, 44u64, 540u64, 100u64, 200u64) == SE_SB_BAND_BELOW
+    // Off-column / off-track -> NONE (the fall-through signal).
+    assert se_sb_band_at(271u64, 200u64, 272u64, 6u64, 44u64, 540u64, 100u64, 200u64) == SE_SB_BAND_NONE
+    assert se_sb_band_at(278u64, 200u64, 272u64, 6u64, 44u64, 540u64, 100u64, 200u64) == SE_SB_BAND_NONE
+    assert se_sb_band_at(274u64, 43u64, 272u64, 6u64, 44u64, 540u64, 100u64, 200u64) == SE_SB_BAND_NONE
+    assert se_sb_band_at(274u64, 584u64, 272u64, 6u64, 44u64, 540u64, 100u64, 200u64) == SE_SB_BAND_NONE
+    // NO BAR PAINTED (thumb_h = 0): EVERY point classifies NONE (the
+    // fail-closed gate - an unpainted bar never intercepts).
+    assert se_sb_band_at(274u64, 200u64, 272u64, 6u64, 44u64, 540u64, 100u64, 0u64) == SE_SB_BAND_NONE
+    assert se_sb_band_at(274u64, 50u64, 272u64, 6u64, 44u64, 540u64, 44u64, 0u64) == SE_SB_BAND_NONE
+    assert se_sb_band_at(274u64, 583u64, 272u64, 6u64, 44u64, 540u64, 383u64, 0u64) == SE_SB_BAND_NONE
+    // Band tiling sweep: across the whole track every y lands in EXACTLY one
+    // of the three bands, and the counts sum to track_h (45 + 200 + 295).
+    let na = 0u64
+    let nt = 0u64
+    let nb = 0u64
+    let yy = 44u64
+    while yy < 584u64 {
+        let b = se_sb_band_at(274u64, yy, 272u64, 6u64, 44u64, 540u64, 100u64, 200u64)
+        assert b == SE_SB_BAND_ABOVE || b == SE_SB_BAND_THUMB || b == SE_SB_BAND_BELOW
+        if b == SE_SB_BAND_ABOVE { na = na + 1u64 } else { if b == SE_SB_BAND_THUMB { nt = nt + 1u64 } else { nb = nb + 1u64 } }
+        yy = yy + 1u64
+    }
+    assert na == 56u64   // [44, 100)
+    assert nt == 200u64  // [100, 300)
+    assert nb == 284u64  // [300, 584)
+    assert na + nt + nb == 540u64
+    // --- se_sb_page_rows: one viewport = floor(track_h / row_h) ---
+    assert se_sb_page_rows(540u64, 12u64) == 45u64   // tree: EXACTLY the paint cap
+    assert se_sb_page_rows(154u64, 22u64) == 7u64    // timeline: EXACTLY the paint cap
+    assert se_sb_page_rows(488u64, 14u64) == 34u64   // props: the whole-row floor (34.857)
+    assert se_sb_page_rows(se_tree_sb_track_h(), SE_TREE_ROW_H) == SE_TREE_ROWS_CAP
+    let lay0 = se_layout_default()
+    assert se_sb_page_rows(se_tl_sb_track_h(lay0), SE_TL_ROW_H) == SE_TL_MAX_ROWS
+    assert se_sb_page_rows(0u64, 12u64) == 0u64
+    assert se_sb_page_rows(540u64, 0u64) == 0u64     // fail-safe (unreachable)
+    // --- se_sb_page_offset: clamped page arithmetic ---
+    // UP: full step, partial step, floor at 0, already-at-0.
+    assert se_sb_page_offset(45u64, 0u64, 45u64, 55u64) == 0u64
+    assert se_sb_page_offset(50u64, 0u64, 45u64, 55u64) == 5u64
+    assert se_sb_page_offset(10u64, 0u64, 45u64, 55u64) == 0u64
+    assert se_sb_page_offset(0u64, 0u64, 45u64, 55u64) == 0u64
+    // DOWN: full step, clamp at smax (the step may exceed smax), at-cap.
+    assert se_sb_page_offset(0u64, 1u64, 45u64, 55u64) == 45u64
+    assert se_sb_page_offset(45u64, 1u64, 45u64, 55u64) == 55u64
+    assert se_sb_page_offset(55u64, 1u64, 45u64, 55u64) == 55u64
+    assert se_sb_page_offset(0u64, 1u64, 100u64, 30u64) == 30u64 // step > smax: one click reaches the end
+    assert se_sb_page_offset(30u64, 0u64, 100u64, 30u64) == 0u64
+    // Stale cur clamps FIRST (the defensive-clamp form).
+    assert se_sb_page_offset(999u64, 0u64, 45u64, 55u64) == 10u64 // 999 -> 55 -> 10
+    assert se_sb_page_offset(999u64, 1u64, 45u64, 55u64) == 55u64 // 999 -> 55 -> 55
+    // Unknown dir behaves as down (the documented fail-safe direction).
+    assert se_sb_page_offset(10u64, 7u64, 45u64, 55u64) == 55u64
+    // Step 0: a no-op in BOTH directions (the se_scroll_acc fail-safe shape).
+    assert se_sb_page_offset(5u64, 0u64, 0u64, 55u64) == 5u64
+    assert se_sb_page_offset(5u64, 1u64, 0u64, 55u64) == 5u64
+    // Bounds sweep: pages from every offset stay inside [0, smax] and the
+    // down-chain converges on smax (monotone, never overshoots).
+    let cc = 0u64
+    while cc <= 55u64 {
+        let pu = se_sb_page_offset(cc, 0u64, 45u64, 55u64)
+        let pd = se_sb_page_offset(cc, 1u64, 45u64, 55u64)
+        assert pu <= cc
+        assert pd >= cc
+        assert pu <= 55u64 && pd <= 55u64
+        cc = cc + 1u64
+    }
+    let chain = 0u64
+    let hops = 0u64
+    while chain < 55u64 && hops < 10u64 {
+        chain = se_sb_page_offset(chain, 1u64, 45u64, 55u64)
+        hops = hops + 1u64
+    }
+    assert chain == 55u64 // 0 -> 45 -> 55: two hops converge on the cap
+    assert hops == 2u64
+}
+
+test "scene-editor: scrollbar track-band per-pane gates - tree/timeline/props mirror the paint gates" {
+    // Arc D deepening part 33: the per-pane band classifiers MIRROR their
+    // panes' paint gates exactly (an unpainted bar never intercepts) and ride
+    // the SAME thumb geometry the paint uses (ONE geometry source - the
+    // R148-R152 picker-threading invariant). Default layout: tree bar x
+    // 272..277 track [44, 584); timeline bar x 952..955 track [396, 550);
+    // props bar x 624..629 track [96, 584).
+    let lay = se_layout_default()
+    // --- TREE: 60 visible rows, scroll 0 (thumb 405px top-pinned) ---
+    // At scroll = 0 the thumb pins to the band top: the ABOVE band is EMPTY
+    // (thy == track_top) and everything under the thumb is BELOW.
+    assert se_tree_sb_band_at(lay, 60u64, 0u64, 274u64, 44u64) == SE_SB_BAND_THUMB
+    assert se_tree_sb_band_at(lay, 60u64, 0u64, 274u64, 448u64) == SE_SB_BAND_THUMB
+    assert se_tree_sb_band_at(lay, 60u64, 0u64, 274u64, 449u64) == SE_SB_BAND_BELOW
+    assert se_tree_sb_band_at(lay, 60u64, 0u64, 274u64, 583u64) == SE_SB_BAND_BELOW
+    // At scroll = 5 the thumb sits at y 89 (44 + 135*5/15 - the BG pin):
+    // ABOVE opens ([44, 89)), THUMB [89, 494), BELOW [494, 584).
+    assert se_tree_sb_band_at(lay, 60u64, 5u64, 274u64, 60u64) == SE_SB_BAND_ABOVE
+    assert se_tree_sb_band_at(lay, 60u64, 5u64, 274u64, 88u64) == SE_SB_BAND_ABOVE
+    assert se_tree_sb_band_at(lay, 60u64, 5u64, 274u64, 89u64) == SE_SB_BAND_THUMB
+    assert se_tree_sb_band_at(lay, 60u64, 5u64, 274u64, 493u64) == SE_SB_BAND_THUMB
+    assert se_tree_sb_band_at(lay, 60u64, 5u64, 274u64, 494u64) == SE_SB_BAND_BELOW
+    // Band counts at scroll = 5: 45 ABOVE + 405 THUMB + 90 BELOW = 540.
+    let ta = 0u64
+    let tt = 0u64
+    let tb = 0u64
+    let yy = 44u64
+    while yy < 584u64 {
+        let b = se_tree_sb_band_at(lay, 60u64, 5u64, 274u64, yy)
+        if b == SE_SB_BAND_ABOVE { ta = ta + 1u64 } else { if b == SE_SB_BAND_THUMB { tt = tt + 1u64 } else { if b == SE_SB_BAND_BELOW { tb = tb + 1u64 } } }
+        yy = yy + 1u64
+    }
+    assert ta == 45u64 && tt == 405u64 && tb == 90u64
+    // Off-column / off-track -> NONE.
+    assert se_tree_sb_band_at(lay, 60u64, 0u64, 271u64, 300u64) == SE_SB_BAND_NONE
+    assert se_tree_sb_band_at(lay, 60u64, 0u64, 278u64, 300u64) == SE_SB_BAND_NONE
+    assert se_tree_sb_band_at(lay, 60u64, 0u64, 274u64, 43u64) == SE_SB_BAND_NONE
+    assert se_tree_sb_band_at(lay, 60u64, 0u64, 274u64, 584u64) == SE_SB_BAND_NONE
+    // PAINT GATE: vis <= CAP (no overflow) -> EVERY point NONE.
+    assert se_tree_sb_band_at(lay, 45u64, 0u64, 274u64, 300u64) == SE_SB_BAND_NONE
+    assert se_tree_sb_band_at(lay, 44u64, 0u64, 274u64, 500u64) == SE_SB_BAND_NONE
+    assert se_tree_sb_band_at(lay, 0u64, 0u64, 274u64, 300u64) == SE_SB_BAND_NONE
+    // Degenerate narrow pane (tree_w < SE_TREE_SB_W + 2): NONE despite overflow.
+    let narrow = SeLayout { tree_x: 4u64, tree_w: 7u64, prop_x: 288u64, prop_w: 344u64, prev_x: 640u64, prev_y: 24u64, prev_w: 316u64, prev_h: 296u64, tl_x: 640u64, tl_y: 340u64, tl_w: 316u64, tl_h: 236u64 }
+    assert se_tree_sb_band_at(narrow, 60u64, 0u64, 274u64, 500u64) == SE_SB_BAND_NONE
+    // --- TIMELINE: 20 tracks, scroll 0 (thumb 53px top-pinned at 396) ---
+    assert se_tl_sb_band_at(lay, 20u64, 0u64, 953u64, 396u64) == SE_SB_BAND_THUMB
+    assert se_tl_sb_band_at(lay, 20u64, 0u64, 953u64, 448u64) == SE_SB_BAND_THUMB
+    assert se_tl_sb_band_at(lay, 20u64, 0u64, 953u64, 449u64) == SE_SB_BAND_BELOW
+    assert se_tl_sb_band_at(lay, 20u64, 0u64, 953u64, 549u64) == SE_SB_BAND_BELOW
+    // At scroll = 7 the thumb sits at y 450 (396 + 101*7/13): ABOVE [396, 450).
+    assert se_tl_sb_band_at(lay, 20u64, 7u64, 953u64, 400u64) == SE_SB_BAND_ABOVE
+    assert se_tl_sb_band_at(lay, 20u64, 7u64, 953u64, 449u64) == SE_SB_BAND_ABOVE
+    assert se_tl_sb_band_at(lay, 20u64, 7u64, 953u64, 450u64) == SE_SB_BAND_THUMB
+    assert se_tl_sb_band_at(lay, 20u64, 7u64, 953u64, 502u64) == SE_SB_BAND_THUMB
+    assert se_tl_sb_band_at(lay, 20u64, 7u64, 953u64, 503u64) == SE_SB_BAND_BELOW
+    // Off-column / off-track -> NONE.
+    assert se_tl_sb_band_at(lay, 20u64, 0u64, 951u64, 400u64) == SE_SB_BAND_NONE
+    assert se_tl_sb_band_at(lay, 20u64, 0u64, 956u64, 400u64) == SE_SB_BAND_NONE
+    assert se_tl_sb_band_at(lay, 20u64, 0u64, 953u64, 395u64) == SE_SB_BAND_NONE
+    assert se_tl_sb_band_at(lay, 20u64, 0u64, 953u64, 550u64) == SE_SB_BAND_NONE
+    // PAINT GATE: nrows <= CAP -> NONE; narrow pane -> NONE; degenerate
+    // pane (track collapses to 0) -> NONE.
+    assert se_tl_sb_band_at(lay, 7u64, 0u64, 953u64, 400u64) == SE_SB_BAND_NONE
+    assert se_tl_sb_band_at(lay, 0u64, 0u64, 953u64, 400u64) == SE_SB_BAND_NONE
+    let narrow_tl = SeLayout { tree_x: 4u64, tree_w: 276u64, prop_x: 288u64, prop_w: 344u64, prev_x: 640u64, prev_y: 24u64, prev_w: 316u64, prev_h: 296u64, tl_x: 640u64, tl_y: 340u64, tl_w: 5u64, tl_h: 236u64 }
+    assert se_tl_sb_band_at(narrow_tl, 20u64, 0u64, 953u64, 400u64) == SE_SB_BAND_NONE
+    let deg = SeLayout { tree_x: 4u64, tree_w: 276u64, prop_x: 288u64, prop_w: 344u64, prev_x: 640u64, prev_y: 24u64, prev_w: 316u64, prev_h: 492u64, tl_x: 640u64, tl_y: 340u64, tl_w: 316u64, tl_h: 50u64 }
+    assert se_tl_sb_band_at(deg, 20u64, 0u64, 953u64, 400u64) == SE_SB_BAND_NONE
+    // --- PROPS: 12 fields + 60 props (smax 38, thumb 231px) ---
+    // At scroll = 0 the thumb pins to y 96: BELOW [327, 584).
+    assert se_props_sb_band_at(lay, 12u64, 60u64, 0u64, 626u64, 96u64) == SE_SB_BAND_THUMB
+    assert se_props_sb_band_at(lay, 12u64, 60u64, 0u64, 626u64, 326u64) == SE_SB_BAND_THUMB
+    assert se_props_sb_band_at(lay, 12u64, 60u64, 0u64, 626u64, 327u64) == SE_SB_BAND_BELOW
+    assert se_props_sb_band_at(lay, 12u64, 60u64, 0u64, 626u64, 583u64) == SE_SB_BAND_BELOW
+    // At scroll = 34 the thumb sits at y 325 (96 + 257*34/38): ABOVE [96, 325).
+    assert se_props_sb_band_at(lay, 12u64, 60u64, 34u64, 626u64, 200u64) == SE_SB_BAND_ABOVE
+    assert se_props_sb_band_at(lay, 12u64, 60u64, 34u64, 626u64, 324u64) == SE_SB_BAND_ABOVE
+    assert se_props_sb_band_at(lay, 12u64, 60u64, 34u64, 626u64, 325u64) == SE_SB_BAND_THUMB
+    assert se_props_sb_band_at(lay, 12u64, 60u64, 34u64, 626u64, 555u64) == SE_SB_BAND_THUMB
+    assert se_props_sb_band_at(lay, 12u64, 60u64, 34u64, 626u64, 556u64) == SE_SB_BAND_BELOW
+    // Off-column / off-track -> NONE.
+    assert se_props_sb_band_at(lay, 12u64, 60u64, 0u64, 623u64, 300u64) == SE_SB_BAND_NONE
+    assert se_props_sb_band_at(lay, 12u64, 60u64, 0u64, 630u64, 300u64) == SE_SB_BAND_NONE
+    assert se_props_sb_band_at(lay, 12u64, 60u64, 0u64, 626u64, 95u64) == SE_SB_BAND_NONE
+    assert se_props_sb_band_at(lay, 12u64, 60u64, 0u64, 626u64, 584u64) == SE_SB_BAND_NONE
+    // PAINT GATE: the partial-row corner (22 props overflow by 10px yet smax
+    // floors to 0) -> NONE; the field-only column (nprops = 0 - the
+    // no-selection mirror) -> NONE; narrow pane -> NONE.
+    assert se_props_sb_band_at(lay, 12u64, 22u64, 0u64, 626u64, 300u64) == SE_SB_BAND_NONE
+    assert se_props_sb_band_at(lay, 12u64, 21u64, 0u64, 626u64, 500u64) == SE_SB_BAND_NONE
+    assert se_props_sb_band_at(lay, 12u64, 0u64, 0u64, 626u64, 300u64) == SE_SB_BAND_NONE
+    let narrow_prop = SeLayout { tree_x: 4u64, tree_w: 276u64, prop_x: 288u64, prop_w: 7u64, prev_x: 640u64, prev_y: 24u64, prev_w: 316u64, prev_h: 296u64, tl_x: 640u64, tl_y: 340u64, tl_w: 316u64, tl_h: 236u64 }
+    assert se_props_sb_band_at(narrow_prop, 12u64, 60u64, 0u64, 626u64, 300u64) == SE_SB_BAND_NONE
+    // Stale scroll clamps defensively (the thumb getter owns the guard): at
+    // scroll = 999 each thumb pins bottom-flush (tree y 179, timeline y 497,
+    // props y 353), so the band above it classifies ABOVE and the thumb band
+    // itself still falls through (THUMB).
+    assert se_props_sb_band_at(lay, 12u64, 60u64, 999u64, 626u64, 300u64) == SE_SB_BAND_ABOVE
+    assert se_tree_sb_band_at(lay, 60u64, 999u64, 274u64, 100u64) == SE_SB_BAND_ABOVE
+    assert se_tree_sb_band_at(lay, 60u64, 999u64, 274u64, 300u64) == SE_SB_BAND_THUMB
+    assert se_tl_sb_band_at(lay, 20u64, 999u64, 953u64, 420u64) == SE_SB_BAND_ABOVE
+}

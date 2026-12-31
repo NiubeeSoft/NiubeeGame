@@ -565,6 +565,41 @@ namespace scene.editor
 // separate lock decision). DOC NEUTRALITY: pure view state (the scroll
 // family contract). Scenarios BG (affordance) + BH (reveal) witness both.
 
+// SCROLLBAR TRACK-BAND PAGE-STEP (Arc D deepening part 33): the interactive
+// complement to the R150/R152 PASSIVE indicators - clicking a scrollbar
+// TRACK band above/below the thumb pages-scrolls the pane by ONE viewport
+// (the standard scrollbar page-step convention). THE HIT GEOMETRY: the core's
+// se_sb_band_at classifier (NONE/THUMB/ABOVE/BELOW, half-open bands tiling
+// the track exactly) composed per pane by se_tree_sb_band_at /
+// se_tl_sb_band_at / se_props_sb_band_at - each MIRRORING its pane's paint
+// gate EXACTLY (overflow + width + degenerate-track guards; the thumb
+// geometry rides the SAME se_*_thumb_h / se_*_thumb_y getters the paint
+// uses, so hit and paint read ONE geometry source - the R148-R152
+// picker-threading invariant). DECISIONS (documented): (a) PAGE-STEP SIZE =
+// one viewport = floor(track_h / row_h) whole rows (se_sb_page_rows) -
+// EXACTLY the paint cap for tree (45) and timeline (7), the conservative
+// whole-row floor for props (34); (b) THUMB FALLS THROUGH - a press over the
+// thumb keeps resolving the row behind it byte-identically (R150/R152 made
+// the thumb passive; thumb-drag is the natural future gesture but collides
+// with row-select until then); (c) INTERCEPTION - the CLICK router checks
+// the band BEFORE the row mapper / zone resolver (a track-band press pages
+// instead of selecting the row behind it; the R152 note's tree case is the
+// motivating one), and the DBLCLICK router gates the tree branch too (the
+// pair's second press pages instead of mixing a page-step with an uninvited
+// rename overlay; timeline/props need no dblclick gate - their dblclick
+// form resolves no row, the "unbound" marker mutates NOTHING); (d) ACT SHAPE
+// - three new pseudo-ops (PAGE_TL/PAGE_PROPS/PAGE_TREE, the pane rides the
+// opcode per the SCROLL_* family precedent), the direction rides the payload
+// (0 = up, 1 = down; drain passes it through - no decode arm); the dispatch
+// jumps the offset by +/- one step clamped into [0, smax] through the ONE
+// core path (se_sb_page_offset, stale-offset clamp included) and MIRRORS the
+// wheel accumulator (a paged window must not snap back on the next wheel
+// event - the R150 reveal precedent verbatim). PLAY-LOCK: pure view state
+// (mutates eui.*_scroll/*_acc, never the doc) - joins the exemption with the
+// scroll twins (mid-play paging works; the DBLCLICK act itself stays under
+// the blanket lock per its established semantics). DOC NEUTRALITY: witnessed
+// on every run. Scenarios BL/BM/BN witness all three panes.
+
 @derive(Copy, Eq) enum Msg { Quit, NavUp, NavDown, NavLeft, NavRight, Del, EditOpenAdd, Undo, Redo, Save, New, Open, MenuFile, MenuEdit, MenuRun, MenuEnter, NudgeXL, NudgeXR, NudgeYL, NudgeYR, EditOpenRename, EditChar { ch: u32 }, EditCommit, EditCancel, EditBackspace, PlayToggle, EditOpenNum, EditNumCycle, AnimKeyInsert, AnimClipCycle, AnimTrackCycle, AnimSeekL, AnimSeekR, AnimSeekHome, AnimSeekEnd, AnimEaseCycle, AnimHandleToggle, AnimHandleSide, AnimHandleUp, AnimHandleDown, AnimHandleLeft, AnimHandleRight, LayoutToggle, LayoutPaneCycle, LayoutUp, LayoutDown, LayoutLeft, LayoutRight, ClickAt { x: u64, y: u64 }, DragEv { kind: u64, x: u64, y: u64 }, MenuClickAt { x: u64, y: u64, cl: u64 }, HoverAt { x: u64, y: u64 }, WheelAt { x: u64, y: u64, d: u64 }, BtnAt { x: u64, y: u64, btn: u64 }, BtnUp { x: u64, y: u64, btn: u64 } }
 
 /// App-level pseudo-opcodes (beyond the core grammar): nudges need a field
@@ -735,6 +770,24 @@ const SE_APP_SCROLL_TREE: u64 = 129u64
 // acts' uniformity precedent; the view-only select sub-action stays reachable
 // mid-play through the single-click router (unchanged).
 const SE_APP_DBLCLICK: u64 = 130u64
+// Scrollbar track-band page-step acts (Arc D deepening part 33): the
+// track-band click gesture - the interactive complement to the R150/R152
+// passive indicators. The click router intercepts a LEFT press on a painted
+// scrollbar TRACK band (above/below the thumb - the core's band classifiers
+// ride the SAME geometry the paint uses) and recurses into ONE of these with
+// the direction as payload (0 = page up, 1 = page down); the THUMB band and
+// every non-scrollbar point fall through byte-identically (the passive-
+// indicator decision: a press over the thumb keeps resolving the row behind
+// it - thumb-drag remains the natural future gesture). The pane rides the
+// opcode (the SCROLL_TL/PROPS/TREE family precedent - each pane's row-window
+// math differs); the payload is the bare direction (drain_acts passes it
+// through untouched - no decode arm needed; the value stays far below
+// SE_ACT_MUL). All three are PURE VIEW operations (they mutate the scroll
+// state + the wheel accumulator mirrors, never the doc - the SCROLL_* family
+// contract): they join the play-lock exemption with the scroll twins.
+const SE_APP_PAGE_TL: u64 = 131u64
+const SE_APP_PAGE_PROPS: u64 = 132u64
+const SE_APP_PAGE_TREE: u64 = 133u64
 /// Drag gesture kinds (DragState.kind - the marker witnesses print WORDS via
 /// se_drag_kind_label, never bare numbers).
 const SE_DRAG_KIND_NONE: u64 = 0u64
@@ -1312,6 +1365,9 @@ fn se_op_name(op: u64) -> str {
     if op == SE_APP_SCROLL_TL { return "scrolltl" }
     if op == SE_APP_SCROLL_PROPS { return "scrollprops" }
     if op == SE_APP_SCROLL_TREE { return "scrolltree" }
+    if op == SE_APP_PAGE_TL { return "pagetl" }
+    if op == SE_APP_PAGE_PROPS { return "pageprops" }
+    if op == SE_APP_PAGE_TREE { return "pagetree" }
     if op == SE_APP_NUDGE_X { return "nudge-x" }
     if op == SE_APP_NUDGE_Y { return "nudge-y" }
     if op == SE_APP_EDIT_OPEN_RENAME { return "editopen-rename" }
@@ -1580,7 +1636,7 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
     // stands documented: the play pane renders through the play plan's OWN vp
     // (se_r_preview_play), so a mid-play pan arms/persists but only reaches
     // the STATIC preview raster after STOP.
-    if eui.play.active && (niubee.runtime.se_op_play_locked(op) || (op >= SE_APP_PSEUDO_BASE && op != SE_APP_CLICK && op != SE_APP_SCROLL_TL && op != SE_APP_SCROLL_PROPS && op != SE_APP_SCROLL_TREE && op != SE_APP_BTN_RIGHT && op != SE_APP_BTN_MIDDLE && op != SE_APP_PAN_END)) {
+    if eui.play.active && (niubee.runtime.se_op_play_locked(op) || (op >= SE_APP_PSEUDO_BASE && op != SE_APP_CLICK && op != SE_APP_SCROLL_TL && op != SE_APP_SCROLL_PROPS && op != SE_APP_SCROLL_TREE && op != SE_APP_PAGE_TL && op != SE_APP_PAGE_PROPS && op != SE_APP_PAGE_TREE && op != SE_APP_BTN_RIGHT && op != SE_APP_BTN_MIDDLE && op != SE_APP_PAN_END)) {
         let opname = se_op_name(op)
         say("[se] refused op=${opname} reason=playing\n")?
         return niubee.runtime.SE_REFUSED
@@ -2684,6 +2740,24 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         let pane = niubee.runtime.se_layout_hit_test(eui.layout, x, y)
         if pane == niubee.runtime.SE_PANE_TREE {
             let rows = niubee.runtime.se_visible_rows(sess.doc, eui.collapsed.clone())
+            // Track-band interception (Arc D deepening part 33): a LEFT press
+            // on the tree bar's TRACK band (above/below the thumb) pages the
+            // row window by one viewport instead of selecting the row behind
+            // it (the R152 note "a press over the thumb currently selects the
+            // row behind it" - the TRACK band now intercepts BEFORE the row
+            // mapper; the THUMB band still falls through to it exactly as
+            // before - the passive-indicator decision stands, thumb-drag
+            // remains the natural future gesture). The classifier rides the
+            // SAME core geometry the paint uses (se_tree_sb_band_at mirrors
+            // the paint gate: overflow + width); non-overflowing trees
+            // classify NONE (byte-identical fall-through - every prior
+            // scenario's tree clicks stay put).
+            let tband = niubee.runtime.se_tree_sb_band_at(eui.layout, rows.len(), eui.tree_scroll, x, y)
+            if tband == niubee.runtime.SE_SB_BAND_ABOVE || tband == niubee.runtime.SE_SB_BAND_BELOW {
+                let dir = if tband == niubee.runtime.SE_SB_BAND_ABOVE { 0u64 } else { 1u64 }
+                let pg = niubee.runtime.SeCommand { op: SE_APP_PAGE_TREE, a: "".clone(), b: "".clone(), num: dir.to_f32(), py: 0.0f32, pz: 0.0f32 }
+                return se_run_cmd(mut sess, pg, mut meshes, mut eui)?
+            }
             // Part 29: the SCROLL-AWARE mapper - the clicked DISPLAY row
             // resolves to the ABSOLUTE visible-row index (display +
             // tree_scroll); at scroll = 0 it reproduces se_tree_row_at
@@ -2702,6 +2776,24 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         }
         if pane == niubee.runtime.SE_PANE_PROPS {
             let fl = niubee.runtime.se_field_list()
+            // Track-band interception (Arc D deepening part 33): a LEFT press
+            // on the props bar's TRACK band pages the content column by one
+            // viewport instead of opening the field editor behind it (the
+            // tree interception's shape extended; the THUMB band falls
+            // through byte-identically). nprops carries the SELECTED node's
+            // prop count (0 when nothing is selected - the se_r_props
+            // early-return mirror; the field-only column never overflows, so
+            // the classifier fails closed to NONE).
+            let nprops = 0u64
+            if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
+                nprops = niubee.runtime.se_props_of(sess.doc, sess.selected).len()
+            }
+            let pband = niubee.runtime.se_props_sb_band_at(eui.layout, fl.len(), nprops, eui.prop_scroll, x, y)
+            if pband == niubee.runtime.SE_SB_BAND_ABOVE || pband == niubee.runtime.SE_SB_BAND_BELOW {
+                let dir = if pband == niubee.runtime.SE_SB_BAND_ABOVE { 0u64 } else { 1u64 }
+                let pg = niubee.runtime.SeCommand { op: SE_APP_PAGE_PROPS, a: "".clone(), b: "".clone(), num: dir.to_f32(), py: 0.0f32, pz: 0.0f32 }
+                return se_run_cmd(mut sess, pg, mut meshes, mut eui)?
+            }
             // Part 16: the SCROLL-AWARE mapper - the clicked DISPLAY row
             // resolves to the ABSOLUTE field index (display + prop_scroll);
             // at scroll = 0 it reproduces se_prop_row_at EXACTLY (the AB
@@ -2720,23 +2812,44 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             return se_run_cmd(mut sess, ec, mut meshes, mut eui)?
         }
         if pane == niubee.runtime.SE_PANE_TIMELINE {
-            // Zone resolution: the track-row band (the PAINTED row count -
-            // the active clip's tracks capped at TL_MAX_ROWS, the renderer's
-            // rmax) and the curve frame both seek (they share the time axis);
-            // the header band and the dead bands between them refuse nozone.
-            // No selection / no clip -> zero painted rows (curve zone only).
-            let nrows = 0u64
+            // Track-band interception (Arc D deepening part 33): a LEFT press
+            // on the timeline bar's TRACK band pages the track-row window by
+            // one viewport instead of resolving the zone behind it (the
+            // click-router interception the passive indicator's complement
+            // needs). The classifier rides the SAME core geometry the paint
+            // uses and MIRRORS the paint gate (the UNCAPPED track count - the
+            // scroll-dispatch's measure); the THUMB band falls through to the
+            // zone resolution exactly as before (a press over the bar seeks
+            // the timeline behind it - the R152 passive decision stands).
+            // Non-overflowing clips classify NONE (byte-identical fall-through).
+            let nrows_all = 0u64
             if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
                 let nname = sess.doc.nodes[sess.selected].name.clone()
                 let active = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
                 if active.len() > 0u64 {
                     let ci = se_clip_index_of(sess, nname, active)
                     if ci >= 0i64 {
-                        let tr = sess.doc.anims[ci.to_u64()].tracks.len()
-                        nrows = if tr < TL_MAX_ROWS { tr } else { TL_MAX_ROWS }
+                        nrows_all = sess.doc.anims[ci.to_u64()].tracks.len()
                     }
                 }
             }
+            let tlband = niubee.runtime.se_tl_sb_band_at(eui.layout, nrows_all, eui.tl_scroll, x, y)
+            if tlband == niubee.runtime.SE_SB_BAND_ABOVE || tlband == niubee.runtime.SE_SB_BAND_BELOW {
+                let dir = if tlband == niubee.runtime.SE_SB_BAND_ABOVE { 0u64 } else { 1u64 }
+                let pg = niubee.runtime.SeCommand { op: SE_APP_PAGE_TL, a: "".clone(), b: "".clone(), num: dir.to_f32(), py: 0.0f32, pz: 0.0f32 }
+                return se_run_cmd(mut sess, pg, mut meshes, mut eui)?
+            }
+            // Zone resolution: the track-row band (the PAINTED row count -
+            // the active clip's tracks capped at TL_MAX_ROWS, the renderer's
+            // rmax) and the curve frame both seek (they share the time axis);
+            // the header band and the dead bands between them refuse nozone.
+            // No selection / no clip -> zero painted rows (curve zone only).
+            // The painted-row count derives from the SAME uncapped count the
+            // interception above resolved (ONE active-clip resolution per
+            // press - the provably-equivalent refactor: nrows_all = 0 without
+            // a selection/clip floors to 0 painted rows exactly as the
+            // pre-part-33 nested form did).
+            let nrows = if nrows_all < TL_MAX_ROWS { nrows_all } else { TL_MAX_ROWS }
             let ry = niubee.runtime.se_layout_row_y(eui.layout)
             let in_rows = nrows > 0u64 && y >= ry && y < ry + nrows * niubee.runtime.SE_TL_ROW_H
             let in_curve = y >= niubee.runtime.se_layout_cv_y0(eui.layout) && y < niubee.runtime.se_layout_cv_y1(eui.layout)
@@ -2814,6 +2927,24 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         let pane = niubee.runtime.se_layout_hit_test(eui.layout, x, y)
         if pane == niubee.runtime.SE_PANE_TREE {
             let rows = niubee.runtime.se_visible_rows(sess.doc, eui.collapsed.clone())
+            // Track-band interception (Arc D deepening part 33): the SECOND
+            // press of a pair on the tree bar's TRACK band pages instead of
+            // selecting the row behind it + opening rename (the first press
+            // already paged via the CLICK router; without this gate the pair
+            // would mix a page-step with an uninvited rename overlay). The
+            // THUMB band falls through to the select+rename pair exactly as
+            // before. Timeline/props need NO gate here: their dblclick form
+            // resolves no row (the "unbound" recognition marker mutates
+            // NOTHING), so a track-band second press stays inert by
+            // construction. Mid-play the DBLCLICK act itself stays under the
+            // blanket lock (its established semantics - reason=playing before
+            // the router runs); the single-click page path stays live.
+            let tband = niubee.runtime.se_tree_sb_band_at(eui.layout, rows.len(), eui.tree_scroll, x, y)
+            if tband == niubee.runtime.SE_SB_BAND_ABOVE || tband == niubee.runtime.SE_SB_BAND_BELOW {
+                let dir = if tband == niubee.runtime.SE_SB_BAND_ABOVE { 0u64 } else { 1u64 }
+                let pg = niubee.runtime.SeCommand { op: SE_APP_PAGE_TREE, a: "".clone(), b: "".clone(), num: dir.to_f32(), py: 0.0f32, pz: 0.0f32 }
+                return se_run_cmd(mut sess, pg, mut meshes, mut eui)?
+            }
             // The SAME scroll-aware mapper the click router rides (the
             // R136/R148 ONE-source-of-truth invariant: paint and pick share
             // the offset, so the pair's two presses resolve the SAME row).
@@ -2894,6 +3025,65 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             if eui.tree_acc > tmax.to_f32() { eui.tree_acc = tmax.to_f32() }
             eui.tree_scroll = niubee.runtime.se_scroll_acc(eui.tree_acc, tmax)
             say("[se] scroll tree=${eui.tree_scroll} max=${tmax}\n")?
+        }
+        return niubee.runtime.SE_OK
+    }
+    // ------------------------------------------------ Page step (part 33) ---
+    // View-only chrome navigation (the SCROLL_* family contract extended):
+    // the scrollbar TRACK-band click pages-scrolls the pane by one viewport
+    // (the click router intercepted the press above/below the thumb and
+    // recursed with the direction as payload - 0 = page up, 1 = page down).
+    // The offset jumps by +/- se_sb_page_rows (one visible capacity) and
+    // clamps into [0, smax] through the ONE core path (se_sb_page_offset,
+    // stale-offset clamp included); the wheel accumulator MIRRORS the new
+    // offset (a paged window must not snap back on the next wheel event -
+    // the R150 reveal precedent verbatim). The marker prints the APPLIED
+    // value + the cap (the scroll marker's shape - "page tl=" never
+    // substring-matches "scroll tl="). No selection / no clip / no props ->
+    // zero cap -> the event is a clean no-op with the marker (fail-safe,
+    // never a refusal - the scroll family's discipline). Pure view state
+    // (mutates eui.*_scroll/*_acc, never the doc): joins the play-lock
+    // exemption with the scroll twins.
+    if op == SE_APP_PAGE_TL || op == SE_APP_PAGE_PROPS || op == SE_APP_PAGE_TREE {
+        let dir = if cmd.num >= 0.5f32 { 1u64 } else { 0u64 }
+        if op == SE_APP_PAGE_TL {
+            let nrows = 0u64
+            if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
+                let nname = sess.doc.nodes[sess.selected].name.clone()
+                let active = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
+                if active.len() > 0u64 {
+                    let ci = se_clip_index_of(sess, nname, active)
+                    if ci >= 0i64 {
+                        nrows = sess.doc.anims[ci.to_u64()].tracks.len()
+                    }
+                }
+            }
+            let smax = niubee.runtime.se_tl_scroll_max(nrows)
+            let step = niubee.runtime.se_sb_page_rows(niubee.runtime.se_tl_sb_track_h(eui.layout), niubee.runtime.SE_TL_ROW_H)
+            let ns = niubee.runtime.se_sb_page_offset(eui.tl_scroll, dir, step, smax)
+            eui.tl_scroll = ns
+            eui.tl_acc = ns.to_f32()
+            say("[se] page tl=${ns} max=${smax}\n")?
+        } else if op == SE_APP_PAGE_PROPS {
+            let nprops = 0u64
+            if sess.selected != niubee.runtime.SE_NO_SEL && sess.selected < sess.doc.nodes.len() {
+                nprops = niubee.runtime.se_props_of(sess.doc, sess.selected).len()
+            }
+            let nfields = niubee.runtime.se_field_list().len()
+            let smax = niubee.runtime.se_prop_scroll_max(nfields, nprops)
+            let step = niubee.runtime.se_sb_page_rows(niubee.runtime.se_props_sb_track_h(), niubee.runtime.SE_PROP_ROW_H)
+            let ns = niubee.runtime.se_sb_page_offset(eui.prop_scroll, dir, step, smax)
+            eui.prop_scroll = ns
+            eui.prop_acc = ns.to_f32()
+            say("[se] page props=${ns} max=${smax}\n")?
+        } else {
+            let vrows = niubee.runtime.se_visible_rows(sess.doc, eui.collapsed.clone())
+            let smax = niubee.runtime.se_tree_scroll_max(vrows.len())
+            let step = niubee.runtime.se_sb_page_rows(niubee.runtime.se_tree_sb_track_h(), niubee.runtime.SE_TREE_ROW_H)
+            let ns = niubee.runtime.se_sb_page_offset(eui.tree_scroll, dir, step, smax)
+            eui.tree_scroll = ns
+            eui.tree_acc = ns.to_f32()
+            say("[se] page tree=${ns} max=${smax}\n")?
         }
         return niubee.runtime.SE_OK
     }

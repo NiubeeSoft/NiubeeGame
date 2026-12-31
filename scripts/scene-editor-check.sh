@@ -10090,3 +10090,765 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bk_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBkScroll2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bk.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bkscroll2.out" 2>&1
 cmp "$WORK/runBkScroll/scene_editor.bmp" "$WORK/runBkScroll2/scene_editor.bmp" || { echo "FAIL: scenario BK BMP not deterministic across runs"; exit 1; }
 echo "scenario BK green (props-pane scrollbar affordance: overflow-gated vertical track+thumb, thumb 390px top-pinned at scroll=0 across all 6 columns, continuity to y=120 at scroll=2, bottom-flush at scroll=8, timeline band bar-free (cross-pane gate), small-seed bar-free + content frames byte-identical, doc-neutral on every run, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BL (Arc D deepening part 33): TREE-PANE TRACK-BAND PAGE-STEP -
+# the editor gap list's post-R152 candidate ("scrollbar track-band click
+# (page-step) gesture") lands on the tree pane first. THE DESIGN (documented
+# decisions): (a) HIT GEOMETRY - the core's se_tree_sb_band_at classifier
+# (the generic se_sb_band_at composed over the SAME se_tree_sb_x /
+# se_tree_thumb_h / se_tree_thumb_y getters the R150 paint rides, MIRRORING
+# the paint gate exactly: visible rows > SE_TREE_ROWS_CAP AND tree_w >=
+# SE_TREE_SB_W + 2) splits the painted track [44, 584) into ABOVE-thumb /
+# THUMB / BELOW-thumb half-open bands (the pixel just under the thumb is
+# BELOW; the bands tile the track with no gaps). (b) PAGE-STEP SIZE = one
+# viewport = se_sb_page_rows(540, 12) = 45 rows - EXACTLY the paint cap
+# (the standard scrollbar page-step convention; the floor division keeps the
+# props pane's step a conservative whole-row count). (c) THUMB FALLS THROUGH
+# - a press over the thumb keeps selecting the row behind it byte-identically
+# (R150/R152 made the thumb passive; thumb-drag is the natural future gesture
+# but collides with row-select until then - the documented decision). (d)
+# INTERCEPTION - the CLICK router checks the band BEFORE the row mapper (the
+# R152 note "a press over the thumb currently selects the row behind it": the
+# TRACK band now pages instead; non-overflowing trees classify NONE, so every
+# prior scenario's tree clicks stay put byte-identically). (e) ACT SHAPE -
+# SE_APP_PAGE_TREE (the pane rides the opcode per the SCROLL_* family
+# precedent), the direction rides the payload (0 = up, 1 = down); the dispatch
+# jumps the offset through the ONE core path (se_sb_page_offset, clamped into
+# [0, smax], stale-offset clamp included) and MIRRORS the wheel accumulator
+# (a paged window must not snap back on the next wheel event - the R150
+# reveal precedent verbatim; the bl_acc run witnesses it). PLAY-LOCK: pure
+# view state (mutates eui.tree_scroll/tree_acc, never the doc) - joins the
+# exemption with the scroll twins (the bl_playlock run pins mid-play paging).
+# DOC NEUTRALITY: every run saves byte-identically. SEED: 100 flat roots
+# (smax 55 -> thumb 243px; step 45 < smax: clean pages AND clamps both
+# witness). Small seed (5 roots) witnesses the overflow gate. WITNESSES:
+#   - TOP POSITION (bl_base): at scroll = 0 the thumb occupies y 44..286
+#     (243px) and the track the rest (297px) - position-pinned column probes
+#     + exact pixel counts across ALL SIX bar columns (272..277).
+#   - PAGE-DOWN (bl_pagedown): one track-band click below the thumb (y=500)
+#     pages DOWN by one viewport: "page tree=45 max=55" and the thumb top
+#     jumps 44 -> 287 EXACTLY (44 + 297*45/55) - the pinned pixel above the
+#     new top is TRACK, the one at the new top is THUMB (the continuity
+#     witness's geometric half).
+#   - CAP CLAMP (bl_cap): a second click below the moved thumb (y=560) pages
+#     again and CLAMPS at smax: "page tree=55 max=55", thumb bottom flush
+#     with the status line (y 341..583).
+#   - PAGE-UP PARTIAL (bl_pageup): from the cap, a click ABOVE the thumb
+#     (y=100) pages UP by one viewport: "page tree=10 max=55" (55 - 45 = 10,
+#     the partial-page remainder), thumb top 341 -> 98 (44 + 297*10/55).
+#   - FLOOR CLAMP + RETURN-TO-TOP (bl_floor): a third click above the moved
+#     thumb (y=60) floors at 0: "page tree=0 max=55", the frame returns to
+#     the top-pinned thumb (y=44 THUMB again).
+#   - ACCUMULATOR MIRROR (bl_acc): page down to 45 THEN one wheel-down:
+#     "scroll tree=46 max=55" (NOT 1 - the paged offset rides the accumulator;
+#     the teeth mutation "drop the mirror" fires THIS marker), thumb top 292
+#     (44 + 297*46/55).
+#   - THUMB FALL-THROUGH (bl_thumb): a click ON the thumb (y=150, scroll=0)
+#     falls through to the row mapper: "click tree sel=8 row=8" (the passive-
+#     indicator decision stands - the press resolves the row behind it).
+#   - DBLCLICK-TRACK (bl_dbl): the SECOND press of a same-position pair on the
+#     track band (y=560, BELOW at both scroll=0 and scroll=45) pages AGAIN
+#     through the DBLCLICK router's own interception: "page tree=45" then
+#     "page tree=55" (no select+rename mix - the pair gate's track-band
+#     coherence; the timeline/props siblings need no gate - their dblclick
+#     form resolves no row, the inert "unbound" marker).
+#   - OVERFLOW GATE (bl_small_ctrl vs bl_small_page): the 5-root tree paints
+#     NO bar - zero THUMB/TRACK pixels ANYWHERE in the content band (y < 588)
+#     in BOTH runs, and the two frames are BYTE-IDENTICAL there (the small-run
+#     click at the bar-x position misses every row: "refused ... reason=norow"
+#     - the fall-through to the row mapper, unchanged by part 33).
+#   - CROSS-PANE GATE: the props band (x 624..629) + the timeline band
+#     (x 952..955) carry ZERO bar pixels in every overflow frame (the
+#     no-selection props/timeline panes paint no bar - one pane's bar never
+#     leaks into another).
+#   - PLAY-LOCK (bl_playlock): a mid-play track-band click pages under the
+#     exemption (zero "refused op=pagetree" markers - the J/BE idiom).
+#   - DOC NEUTRALITY + DETERMINISM: every run saves byte-identically; the
+#     bl_pagedown rerun is byte-identical.
+# TEETH (mutation targets, verified red-then-reverted): (1) disable the tree
+#   track-band interception (force the band check to NONE) -> bl_pagedown
+#   fires (NO "page tree=45" marker; the click falls through to row-select
+#   "click tree sel=38 row=38" and the thumb never moves - the pixel probe
+#   fires); (2) break the page-step size (se_sb_page_rows returns track_h
+#   instead of floor(track_h/row_h)) -> bl_pagedown fires ("page tree=55"
+#   instead of 45 - the clamp swallows the whole page); (3) drop the
+#   accumulator mirror (eui.tree_acc = ns.to_f32()) -> bl_acc fires
+#   ("scroll tree=1" instead of 46 - the wheel snaps back). Restore -> green.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def node(name, parent):
+    return {"name": name, "parent": parent, "px": 0.0, "py": 0.0, "pz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+# Large: 100 flat roots (capacity 45 -> smax 55; thumb floor(540*45/100) = 243;
+# page step 45 < smax: clean pages AND clamps both witness). Small: 5 roots.
+large = {"version": 3, "nodes": [node("N%03d" % i, "") for i in range(100)], "statics": [], "boxes": [], "name": "", "notes": "", "props": [], "anims": []}
+with open(work + "/seed_bl.json", "w") as f:
+    json.dump(large, f, separators=(",", ":"))
+small = {"version": 3, "nodes": [node("N%02d" % i, "") for i in range(5)], "statics": [], "boxes": [], "name": "", "notes": "", "props": [], "anims": []}
+with open(work + "/seed_bls.json", "w") as f:
+    json.dump(small, f, separators=(",", ":"))
+print("seed_bl.json (100 roots) + seed_bls.json (5 roots) written")
+PYEOF
+{ echo "save $WORK/runBlBase/BL_BASE"; } > "$WORK/bl_base.script"
+{ echo "pointer 274 500"; echo "save $WORK/runBlPagedown/BL_PAGEDOWN"; } > "$WORK/bl_pagedown.script"
+{ echo "pointer 274 500"; echo "pointer 274 560"; echo "save $WORK/runBlCap/BL_CAP"; } > "$WORK/bl_cap.script"
+{ echo "pointer 274 500"; echo "pointer 274 560"; echo "pointer 274 100"; echo "save $WORK/runBlPageup/BL_PAGEUP"; } > "$WORK/bl_pageup.script"
+{ echo "pointer 274 500"; echo "pointer 274 560"; echo "pointer 274 100"; echo "pointer 274 60"; echo "save $WORK/runBlFloor/BL_FLOOR"; } > "$WORK/bl_floor.script"
+{ echo "pointer 274 500"; echo "scroll 100 300 192"; echo "save $WORK/runBlAcc/BL_ACC"; } > "$WORK/bl_acc.script"
+{ echo "pointer 274 150"; echo "save $WORK/runBlThumb/BL_THUMB"; } > "$WORK/bl_thumb.script"
+{ echo "pointer 274 560"; echo "pointer 274 560"; echo "save $WORK/runBlDbl/BL_DBL"; } > "$WORK/bl_dbl.script"
+{ echo "save $WORK/runBlSmallCtrl/BL_SCTRL"; } > "$WORK/bl_small_ctrl.script"
+{ echo "pointer 274 570"; echo "save $WORK/runBlSmallScroll/BL_SSCROLL"; } > "$WORK/bl_small_page.script"
+{ echo "play"; echo "pointer 274 500"; echo "stop"; } > "$WORK/bl_playlock.script"
+mkdir -p "$WORK/runBlBase" "$WORK/runBlPagedown" "$WORK/runBlCap" "$WORK/runBlPageup" "$WORK/runBlFloor" "$WORK/runBlAcc" "$WORK/runBlThumb" "$WORK/runBlDbl" "$WORK/runBlSmallCtrl" "$WORK/runBlSmallScroll" "$WORK/runBlPlaylock" "$WORK/runBlPagedown2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bl_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBlBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/blbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bl_pagedown.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBlPagedown" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/blpagedown.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bl_cap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBlCap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/blcap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bl_pageup.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBlPageup" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/blpageup.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bl_floor.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBlFloor" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/blfloor.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bl_acc.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBlAcc" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/blacc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bl_thumb.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBlThumb" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/blthumb.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bl_dbl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBlDbl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bldbl.out" 2>&1
+# The small-page run EXPECTS the norow refusal (the fall-through witness) -
+# non-strict (the J/BE idiom: expected refusals are the witnesses).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bl_small_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBlSmallCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bls.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/blsmallctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bl_small_page.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBlSmallScroll" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bls.json" "$APP" > "$WORK/blsmallpage.out" 2>&1
+# The play-lock run is NON-STRICT (the J/BE idiom): mid-play exemptions are the
+# witnesses; strict mode would fail any unexpected refusal by design.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bl_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBlPlaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" "$APP" > "$WORK/blplaylock.out" 2>&1
+for f in blbase blpagedown blcap blpageup blfloor blacc blthumb bldbl blsmallctrl; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BL $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] checks green" "$WORK/blsmallpage.out" || { echo "FAIL: scenario BL small-page not green"; tail -5 "$WORK/blsmallpage.out"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/blplaylock.out" || { echo "FAIL: scenario BL playlock not green"; tail -5 "$WORK/blplaylock.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# PAGE-DOWN: one viewport (45 rows) from the top, cap printed.
+grep -q "^\[se] page tree=45 max=55" "$WORK/blpagedown.out" || { echo "FAIL: BL page-down marker missing"; exit 1; }
+# CAP CLAMP: the second page clamps at smax.
+grep -q "^\[se] page tree=45 max=55" "$WORK/blcap.out" || { echo "FAIL: BL cap first-page marker missing"; exit 1; }
+grep -q "^\[se] page tree=55 max=55" "$WORK/blcap.out" || { echo "FAIL: BL cap marker missing"; exit 1; }
+# PAGE-UP PARTIAL: 55 - 45 = 10 (the partial-page remainder).
+grep -q "^\[se] page tree=10 max=55" "$WORK/blpageup.out" || { echo "FAIL: BL page-up partial marker missing"; exit 1; }
+# FLOOR CLAMP: 10 - 45 floors at 0.
+grep -q "^\[se] page tree=0 max=55" "$WORK/blfloor.out" || { echo "FAIL: BL floor marker missing"; exit 1; }
+# ACCUMULATOR MIRROR: the wheel continues from the PAGED offset (46, not 1).
+grep -q "^\[se] page tree=45 max=55" "$WORK/blacc.out" || { echo "FAIL: BL acc page marker missing"; exit 1; }
+grep -q "^\[se] scroll tree=46 max=55" "$WORK/blacc.out" || { echo "FAIL: BL acc mirror marker missing (wheel snapped back?)"; exit 1; }
+# THUMB FALL-THROUGH: the press over the thumb selects the row behind it.
+grep -q "^\[se] click tree sel=8 row=8" "$WORK/blthumb.out" || { echo "FAIL: BL thumb fall-through marker missing"; exit 1; }
+# DBLCLICK-TRACK: the pair's second press pages again (both presses intercepted).
+grep -q "^\[se] page tree=45 max=55" "$WORK/bldbl.out" || { echo "FAIL: BL dblclick first-page marker missing"; exit 1; }
+grep -q "^\[se] page tree=55 max=55" "$WORK/bldbl.out" || { echo "FAIL: BL dblclick second-page marker missing"; exit 1; }
+grep -q "click tree sel=" "$WORK/bldbl.out" && { echo "FAIL: BL dblclick run leaked a row-select"; exit 1; }
+# OVERFLOW GATE: the small-run click at the bar-x position misses every row
+# (the fall-through to the row mapper, unchanged by part 33).
+grep -q "refused op=click x=274 y=570 reason=norow" "$WORK/blsmallpage.out" || { echo "FAIL: BL small-page norow marker missing"; exit 1; }
+# PLAY-LOCK: mid-play the track-band click pages under the exemption.
+grep -q "^\[se] page tree=45 max=55" "$WORK/blplaylock.out" || { echo "FAIL: BL play-lock page marker missing (mid-play exempted?)"; exit 1; }
+grep -q "refused op=pagetree" "$WORK/blplaylock.out" && { echo "FAIL: BL play-lock run refused a page act"; exit 1; }
+# --- DOC NEUTRALITY (the page-step is a view op) ---
+cmp "$WORK/runBlBase/BL_BASE" "$WORK/runBlPagedown/BL_PAGEDOWN" || { echo "FAIL: BL page-down mutated the doc"; exit 1; }
+cmp "$WORK/runBlBase/BL_BASE" "$WORK/runBlCap/BL_CAP" || { echo "FAIL: BL cap run mutated the doc"; exit 1; }
+cmp "$WORK/runBlBase/BL_BASE" "$WORK/runBlPageup/BL_PAGEUP" || { echo "FAIL: BL page-up run mutated the doc"; exit 1; }
+cmp "$WORK/runBlBase/BL_BASE" "$WORK/runBlFloor/BL_FLOOR" || { echo "FAIL: BL floor run mutated the doc"; exit 1; }
+cmp "$WORK/runBlBase/BL_BASE" "$WORK/runBlAcc/BL_ACC" || { echo "FAIL: BL acc run mutated the doc"; exit 1; }
+cmp "$WORK/runBlBase/BL_BASE" "$WORK/runBlThumb/BL_THUMB" || { echo "FAIL: BL thumb run mutated the doc"; exit 1; }
+cmp "$WORK/runBlBase/BL_BASE" "$WORK/runBlDbl/BL_DBL" || { echo "FAIL: BL dblclick run mutated the doc"; exit 1; }
+cmp "$WORK/runBlSmallCtrl/BL_SCTRL" "$WORK/runBlSmallScroll/BL_SSCROLL" || { echo "FAIL: BL small-page mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bl_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+base = read_bmp(work + "/runBlBase/scene_editor.bmp")
+pagedown = read_bmp(work + "/runBlPagedown/scene_editor.bmp")
+cap = read_bmp(work + "/runBlCap/scene_editor.bmp")
+pageup = read_bmp(work + "/runBlPageup/scene_editor.bmp")
+floor = read_bmp(work + "/runBlFloor/scene_editor.bmp")
+acc = read_bmp(work + "/runBlAcc/scene_editor.bmp")
+sctrl = read_bmp(work + "/runBlSmallCtrl/scene_editor.bmp")
+sscroll = read_bmp(work + "/runBlSmallScroll/scene_editor.bmp")
+# TOP POSITION (scroll = 0): thumb y 44..286 (243px), track y 287..583 (297px).
+assert px(base, 274, 44) == THUMB, "BL: thumb missing at the band top (scroll=0)"
+assert px(base, 274, 286) == THUMB, "BL: thumb bottom missing at y=286"
+assert px(base, 274, 287) == TRACK, "BL: track missing below the thumb (scroll=0)"
+assert px(base, 274, 583) == TRACK, "BL: track missing at the band bottom (scroll=0)"
+nthb = sum(1 for y in range(44, 584) if px(base, 274, y) == THUMB)
+ntrk = sum(1 for y in range(44, 584) if px(base, 274, y) == TRACK)
+assert nthb == 243, "BL: thumb height wrong at scroll=0 (%d != 243)" % nthb
+assert ntrk == 297, "BL: track height wrong at scroll=0 (%d != 297)" % ntrk
+# FULL-COLUMN consistency: all six bar columns (272..277) carry the same thumb.
+for xx in range(272, 278):
+    c = sum(1 for y in range(44, 584) if px(base, xx, y) == THUMB)
+    assert c == 243, "BL: bar column %d thumb count %d != 243" % (xx, c)
+# PAGE-DOWN CONTINUITY (scroll = 45): the thumb top jumps 44 -> 287 EXACTLY
+# (44 + 297*45/55) - the position-pinned probes (the R140/R142-R152 lesson).
+assert px(pagedown, 274, 287) == THUMB, "BL: thumb did not land at y=287 (scroll=45)"
+assert px(pagedown, 274, 286) == TRACK, "BL: track missing above the moved thumb"
+assert px(pagedown, 274, 529) == THUMB, "BL: thumb bottom missing at y=529"
+assert px(pagedown, 274, 530) == TRACK, "BL: track missing below the moved thumb"
+# CAP CLAMP (scroll = 55): thumb bottom flush with the status line.
+assert px(cap, 274, 341) == THUMB, "BL: thumb did not land at y=341 (scroll=55)"
+assert px(cap, 274, 340) == TRACK, "BL: track missing above the bottom-flush thumb"
+assert px(cap, 274, 583) == THUMB, "BL: thumb not flush with the status line"
+# PAGE-UP PARTIAL (scroll = 10): thumb top 341 -> 98 (44 + 297*10/55).
+assert px(pageup, 274, 98) == THUMB, "BL: thumb did not land at y=98 (scroll=10)"
+assert px(pageup, 274, 97) == TRACK, "BL: track missing above the partial-page thumb"
+assert px(pageup, 274, 340) == THUMB, "BL: thumb bottom missing at y=340"
+assert px(pageup, 274, 341) == TRACK, "BL: track missing below the partial-page thumb"
+# FLOOR CLAMP + RETURN-TO-TOP (scroll = 0): the top-pinned thumb is back.
+assert px(floor, 274, 44) == THUMB, "BL: thumb did not return to the band top"
+assert px(floor, 274, 286) == THUMB, "BL: returned thumb bottom missing at y=286"
+assert px(floor, 274, 287) == TRACK, "BL: track missing below the returned thumb"
+# ACCUMULATOR MIRROR (scroll = 46): thumb top 292 (44 + 297*46/55) - the wheel
+# continued from the PAGED offset (the mirror witness's pixel half).
+assert px(acc, 274, 292) == THUMB, "BL: thumb did not land at y=292 (scroll=46)"
+assert px(acc, 274, 291) == TRACK, "BL: track missing above the acc thumb"
+assert px(acc, 274, 534) == THUMB, "BL: acc thumb bottom missing at y=534"
+assert px(acc, 274, 535) == TRACK, "BL: track missing below the acc thumb"
+# CROSS-PANE GATE: the props band + the timeline band carry ZERO bar pixels in
+# every overflow frame (the no-selection panes paint no bar).
+for tag, t in (("base", base), ("pagedown", pagedown), ("cap", cap), ("pageup", pageup), ("floor", floor), ("acc", acc)):
+    for yy in range(96, 584):
+        for xx in range(624, 630):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BL: %s props band painted bar at (%d,%d)" % (tag, xx, yy)
+    for yy in range(396, 550):
+        for xx in range(952, 956):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BL: %s timeline band painted bar at (%d,%d)" % (tag, xx, yy)
+# OVERFLOW GATE: the 5-root tree paints NO bar in either small run - zero
+# THUMB/TRACK pixels ANYWHERE in the content band (y < 588 - the status
+# band's plabel is path-dependent per the BB note), and the two frames are
+# BYTE-IDENTICAL there (the small-run click refuses: max = 0 engages nothing).
+for tag, t in (("ctrl", sctrl), ("page", sscroll)):
+    for yy in range(0, 588):
+        for xx in range(0, 960):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BL: small %s painted bar colors at (%d,%d)" % (tag, xx, yy)
+for yy in range(0, 588):
+    for xx in range(0, 960):
+        assert px(sctrl, xx, yy) == px(sscroll, xx, yy), \
+            "BL: small-run click changed the content frame at (%d,%d)" % (xx, yy)
+print("bl px ok (thumb 243px top-pinned at scroll=0 across all 6 columns, page-down to y=287, cap-flush y=341, partial-page-up y=98, return-to-top y=44, acc-mirror y=292; props+timeline bands bar-free (cross-pane gate); small-seed bar-free + content frames identical)")
+PYEOF
+python3 "$WORK/bl_px.py" "$WORK"
+BLP_RC=$?
+set -e
+[ "$BLP_RC" = "0" ] || { echo "FAIL: scenario BL pixel probe"; exit 1; }
+# DETERMINISM: the bl_pagedown rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bl_pagedown.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBlPagedown2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bl.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/blpagedown2.out" 2>&1
+cmp "$WORK/runBlPagedown/scene_editor.bmp" "$WORK/runBlPagedown2/scene_editor.bmp" || { echo "FAIL: scenario BL BMP not deterministic across runs"; exit 1; }
+echo "scenario BL green (tree-pane track-band page-step: page-down one viewport (thumb 44->287), cap clamp (y=341 bottom-flush), partial page-up (y=98), floor clamp + return-to-top, accumulator mirror (wheel continues 45->46), thumb fall-through (sel=8 row=8), dblclick-track pages twice (45->55, no select leak), small-seed bar-free + content frames identical (norow fall-through), cross-pane gates, mid-play exemption, doc-neutral on every run, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BM (Arc D deepening part 33): TIMELINE-PANE TRACK-BAND PAGE-STEP -
+# the gap list's post-R152 candidate's second pane. THE DESIGN mirrors BL's
+# tree decisions verbatim (R152's falsified-horizontal finding stands: the
+# timeline scroll IS vertical - tl_scroll names the first visible track ROW):
+# (a) HIT GEOMETRY - se_tl_sb_band_at (the generic se_sb_band_at over the
+# SAME se_tl_sb_x / se_tl_thumb_h / se_tl_thumb_y getters the R152 paint
+# rides, MIRRORING the paint gate: tracks > SE_TL_MAX_ROWS AND tl_w >=
+# SE_TL_SB_W + 2 AND track_h > 0; the UNCAPPED track count - the scroll-
+# dispatch's measure) splits the painted track [396, 550) into ABOVE/THUMB/
+# BELOW half-open bands. (b) PAGE-STEP = se_sb_page_rows(154, 22) = 7 rows -
+# EXACTLY the paint cap. (c) THUMB FALLS THROUGH - a press over the thumb
+# keeps seeking the timeline behind it byte-identically (the R152 passive
+# decision; the bm_thumb run pins it). (d) INTERCEPTION - the CLICK router
+# checks the band BEFORE the zone resolver (a track-band press pages instead
+# of resolving the zone behind it; non-overflowing clips classify NONE - the
+# bm_small_page run pins the nozone fall-through byte-identically). (e) ACT
+# SHAPE - SE_APP_PAGE_TL, direction payload (0 = up, 1 = down); the dispatch
+# jumps the offset through se_sb_page_offset and MIRRORS tl_acc (the bm_acc
+# run witnesses it). PLAY-LOCK: pure view state - joins the exemption (the
+# bm_playlock run pins mid-play paging). DOC NEUTRALITY: every run saves
+# byte-identically (the seek/edit sub-actions of the fall-through are view
+# state too). SEED: the BJ shape - 20-track clip (smax 13 -> thumb 53px;
+# step 7 < smax: clean pages AND clamps both witness) + 5 props (the props
+# pane must NOT overflow - the cross-pane gate witness). Small seed (3 tracks
+# + 2 props) witnesses the overflow gate. WITNESSES:
+#   - TOP POSITION (bm_base): at scroll = 0 the thumb occupies y 396..448
+#     (53px) and the track the rest (101px) - position-pinned column probes
+#     + exact pixel counts across ALL FOUR bar columns (952..955).
+#   - PAGE-DOWN (bm_pagedown): one track-band click below the thumb (y=500)
+#     pages DOWN: "page tl=7 max=13", thumb top 396 -> 450 EXACTLY
+#     (396 + 101*7/13).
+#   - CAP CLAMP (bm_cap): a second click below the moved thumb (y=540) pages
+#     again and CLAMPS: "page tl=13 max=13", thumb bottom flush with the band
+#     bottom (y 497..549).
+#   - PAGE-UP PARTIAL (bm_pageup): from the cap, a click ABOVE the thumb
+#     (y=400) pages UP: "page tl=6 max=13" (13 - 7 = 6), thumb top 497 ->
+#     442 (396 + 101*6/13).
+#   - FLOOR CLAMP + RETURN-TO-TOP (bm_floor): a fourth click above the moved
+#     thumb (y=420, still ABOVE at scroll=6: thumb [442, 495)) floors at 0:
+#     "page tl=0 max=13", the frame returns to the top-pinned thumb.
+#   - ACCUMULATOR MIRROR (bm_acc): page down to 7 THEN one wheel-down:
+#     "scroll tl=8 max=13" (NOT 1), thumb top 458 (396 + 101*8/13).
+#   - THUMB FALL-THROUGH (bm_thumb): a click ON the thumb (y=420, scroll=0)
+#     falls through to the zone resolver: "click timeline x=953 y=420 t=2"
+#     (the seek behind the bar - the passive decision stands).
+#   - OVERFLOW GATE (bm_small_ctrl vs bm_small_page): the 3-track clip paints
+#     NO bar - zero THUMB/TRACK pixels ANYWHERE in the content band (y < 588)
+#     in BOTH runs, and the two frames are BYTE-IDENTICAL there (the small-run
+#     click at the bar-x position refuses nozone - the fall-through to the
+#     zone resolver, unchanged by part 33).
+#   - CROSS-PANE GATE: the tree band (x 272..277) + the props band
+#     (x 624..629) carry ZERO bar pixels in every overflow frame (the 1-node
+#     tree + 5-prop column do not overflow).
+#   - PLAY-LOCK (bm_playlock): a mid-play track-band click pages under the
+#     exemption (zero "refused op=pagetl" markers).
+#   - DOC NEUTRALITY + DETERMINISM: every run saves byte-identically; the
+#     bm_pagedown rerun is byte-identical.
+# TEETH (mutation targets, verified red-then-reverted): (1) disable the
+#   timeline interception -> bm_pagedown fires (NO "page tl=7" marker; the
+#   click falls through to the zone resolver - a seek at x=953 - and the
+#   thumb never moves); (2) break the page-step size (step = track_h instead
+#   of floor(track_h/row_h)) -> bm_pagedown fires ("page tl=13" instead of 7
+#   - the clamp swallows the whole page); (3) drop the tl_acc mirror ->
+#   bm_acc fires ("scroll tl=1" instead of 8). Restore -> green.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def skey(t, v):
+    return {"t": t, "v": v}
+def node(name, parent):
+    return {"name": name, "parent": parent, "px": 0.0, "py": 0.0, "pz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+# The BJ shape: 20 tracks (smax 13; thumb floor(154*7/20) = 53; step 7 < smax)
+# + 5 props (the props pane must NOT overflow - the cross-pane gate witness).
+channels = ["px", "py", "pz"]
+tracks = [{"channel": channels[i % 3], "keys": [skey(0.0, 0.0), skey(2.0, float(i))], "qkeys": []} for i in range(20)]
+props = [{"node": 0, "key": "p%d" % i, "value": float(i)} for i in range(5)]
+doc = {"version": 3, "nodes": [node("A", "")], "statics": [], "boxes": [], "name": "", "notes": "", "props": props,
+       "anims": [{"node": "A", "name": "walk", "duration": 2.0, "is_loop": False, "tracks": tracks}]}
+with open(work + "/seed_bm.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+# Small seed: 3 tracks (at the cap: smax = 0) + 2 props (no overflow).
+stracks = [{"channel": c, "keys": [skey(0.0, 0.0)], "qkeys": []} for c in channels]
+sprops = [{"node": 0, "key": "p%d" % i, "value": float(i)} for i in range(2)]
+sdoc = {"version": 3, "nodes": [node("A", "")], "statics": [], "boxes": [], "name": "", "notes": "", "props": sprops,
+        "anims": [{"node": "A", "name": "walk", "duration": 2.0, "is_loop": False, "tracks": stracks}]}
+with open(work + "/seed_bms30.json", "w") as f:
+    json.dump(sdoc, f, separators=(",", ":"))
+print("seed_bm.json (20-track clip + 5 props) + seed_bms30.json (3 tracks + 2 props) written")
+PYEOF
+{ echo "select 0"; echo "save $WORK/runBmBase/BM_BASE"; } > "$WORK/bm_base.script"
+{ echo "select 0"; echo "pointer 953 500"; echo "save $WORK/runBmPagedown/BM_PAGEDOWN"; } > "$WORK/bm_pagedown.script"
+{ echo "select 0"; echo "pointer 953 500"; echo "pointer 953 540"; echo "save $WORK/runBmCap/BM_CAP"; } > "$WORK/bm_cap.script"
+{ echo "select 0"; echo "pointer 953 500"; echo "pointer 953 540"; echo "pointer 953 400"; echo "save $WORK/runBmPageup/BM_PAGEUP"; } > "$WORK/bm_pageup.script"
+{ echo "select 0"; echo "pointer 953 500"; echo "pointer 953 540"; echo "pointer 953 400"; echo "pointer 953 420"; echo "save $WORK/runBmFloor/BM_FLOOR"; } > "$WORK/bm_floor.script"
+{ echo "select 0"; echo "pointer 953 500"; echo "scroll 800 400 352"; echo "save $WORK/runBmAcc/BM_ACC"; } > "$WORK/bm_acc.script"
+{ echo "select 0"; echo "pointer 953 420"; echo "save $WORK/runBmThumb/BM_THUMB"; } > "$WORK/bm_thumb.script"
+{ echo "select 0"; echo "save $WORK/runBmSmallCtrl/BM_SCTRL"; } > "$WORK/bm_small_ctrl.script"
+{ echo "select 0"; echo "pointer 953 380"; echo "save $WORK/runBmSmallScroll/BM_SSCROLL"; } > "$WORK/bm_small_page.script"
+{ echo "select 0"; echo "play"; echo "pointer 953 500"; echo "stop"; } > "$WORK/bm_playlock.script"
+mkdir -p "$WORK/runBmBase" "$WORK/runBmPagedown" "$WORK/runBmCap" "$WORK/runBmPageup" "$WORK/runBmFloor" "$WORK/runBmAcc" "$WORK/runBmThumb" "$WORK/runBmSmallCtrl" "$WORK/runBmSmallScroll" "$WORK/runBmPlaylock" "$WORK/runBmPagedown2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bm_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBmBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bm.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bmbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bm_pagedown.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBmPagedown" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bm.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bmpagedown.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bm_cap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBmCap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bm.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bmcappage.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bm_pageup.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBmPageup" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bm.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bmpageup.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bm_floor.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBmFloor" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bm.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bmfloor.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bm_acc.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBmAcc" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bm.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bmacc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bm_thumb.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBmThumb" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bm.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bmthumb.out" 2>&1
+# The small-page run EXPECTS the nozone refusal (the fall-through witness) -
+# non-strict (the J/BE idiom: expected refusals are the witnesses).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bm_small_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBmSmallCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bms30.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bmsmallctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bm_small_page.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBmSmallScroll" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bms30.json" "$APP" > "$WORK/bmsmallpage.out" 2>&1
+# The play-lock run is NON-STRICT (the J/BE idiom).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bm_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBmPlaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bm.json" "$APP" > "$WORK/bmplaylock.out" 2>&1
+for f in bmbase bmpagedown bmcappage bmpageup bmfloor bmacc bmthumb bmsmallctrl; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BM $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] checks green" "$WORK/bmsmallpage.out" || { echo "FAIL: scenario BM small-page not green"; tail -5 "$WORK/bmsmallpage.out"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/bmplaylock.out" || { echo "FAIL: scenario BM playlock not green"; tail -5 "$WORK/bmplaylock.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# PAGE-DOWN: one viewport (7 rows) from the top, cap printed.
+grep -q "^\[se] page tl=7 max=13" "$WORK/bmpagedown.out" || { echo "FAIL: BM page-down marker missing"; exit 1; }
+# CAP CLAMP: the second page clamps at smax.
+grep -q "^\[se] page tl=7 max=13" "$WORK/bmcappage.out" || { echo "FAIL: BM cap first-page marker missing"; exit 1; }
+grep -q "^\[se] page tl=13 max=13" "$WORK/bmcappage.out" || { echo "FAIL: BM cap marker missing"; exit 1; }
+# PAGE-UP PARTIAL: 13 - 7 = 6 (the partial-page remainder).
+grep -q "^\[se] page tl=6 max=13" "$WORK/bmpageup.out" || { echo "FAIL: BM page-up partial marker missing"; exit 1; }
+# FLOOR CLAMP: 6 - 7 floors at 0.
+grep -q "^\[se] page tl=0 max=13" "$WORK/bmfloor.out" || { echo "FAIL: BM floor marker missing"; exit 1; }
+# ACCUMULATOR MIRROR: the wheel continues from the PAGED offset (8, not 1).
+grep -q "^\[se] page tl=7 max=13" "$WORK/bmacc.out" || { echo "FAIL: BM acc page marker missing"; exit 1; }
+grep -q "^\[se] scroll tl=8 max=13" "$WORK/bmacc.out" || { echo "FAIL: BM acc mirror marker missing (wheel snapped back?)"; exit 1; }
+# THUMB FALL-THROUGH: the press over the thumb seeks the timeline behind it.
+grep -q "^\[se] click timeline x=953 y=420" "$WORK/bmthumb.out" || { echo "FAIL: BM thumb fall-through marker missing"; exit 1; }
+# OVERFLOW GATE: the small-run click at the bar-x position refuses nozone
+# (the fall-through to the zone resolver, unchanged by part 33).
+grep -q "refused op=click x=953 y=380 pane=timeline reason=nozone" "$WORK/bmsmallpage.out" || { echo "FAIL: BM small-page nozone marker missing"; exit 1; }
+# PLAY-LOCK: mid-play the track-band click pages under the exemption.
+grep -q "^\[se] page tl=7 max=13" "$WORK/bmplaylock.out" || { echo "FAIL: BM play-lock page marker missing (mid-play exempted?)"; exit 1; }
+grep -q "refused op=pagetl" "$WORK/bmplaylock.out" && { echo "FAIL: BM play-lock run refused a page act"; exit 1; }
+# --- DOC NEUTRALITY (the page-step is a view op; the seek is view state) ---
+cmp "$WORK/runBmBase/BM_BASE" "$WORK/runBmPagedown/BM_PAGEDOWN" || { echo "FAIL: BM page-down mutated the doc"; exit 1; }
+cmp "$WORK/runBmBase/BM_BASE" "$WORK/runBmCap/BM_CAP" || { echo "FAIL: BM cap run mutated the doc"; exit 1; }
+cmp "$WORK/runBmBase/BM_BASE" "$WORK/runBmPageup/BM_PAGEUP" || { echo "FAIL: BM page-up run mutated the doc"; exit 1; }
+cmp "$WORK/runBmBase/BM_BASE" "$WORK/runBmFloor/BM_FLOOR" || { echo "FAIL: BM floor run mutated the doc"; exit 1; }
+cmp "$WORK/runBmBase/BM_BASE" "$WORK/runBmAcc/BM_ACC" || { echo "FAIL: BM acc run mutated the doc"; exit 1; }
+cmp "$WORK/runBmBase/BM_BASE" "$WORK/runBmThumb/BM_THUMB" || { echo "FAIL: BM thumb run mutated the doc"; exit 1; }
+cmp "$WORK/runBmSmallCtrl/BM_SCTRL" "$WORK/runBmSmallScroll/BM_SSCROLL" || { echo "FAIL: BM small-page mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bm_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+base = read_bmp(work + "/runBmBase/scene_editor.bmp")
+pagedown = read_bmp(work + "/runBmPagedown/scene_editor.bmp")
+cap = read_bmp(work + "/runBmCap/scene_editor.bmp")
+pageup = read_bmp(work + "/runBmPageup/scene_editor.bmp")
+floor = read_bmp(work + "/runBmFloor/scene_editor.bmp")
+acc = read_bmp(work + "/runBmAcc/scene_editor.bmp")
+sctrl = read_bmp(work + "/runBmSmallCtrl/scene_editor.bmp")
+sscroll = read_bmp(work + "/runBmSmallScroll/scene_editor.bmp")
+# TOP POSITION (scroll = 0): thumb y 396..448 (53px), track y 449..549 (101px).
+assert px(base, 953, 396) == THUMB, "BM: thumb missing at the band top (scroll=0)"
+assert px(base, 953, 448) == THUMB, "BM: thumb bottom missing at y=448"
+assert px(base, 953, 449) == TRACK, "BM: track missing below the thumb (scroll=0)"
+assert px(base, 953, 549) == TRACK, "BM: track missing at the band bottom (scroll=0)"
+nthb = sum(1 for y in range(396, 550) if px(base, 953, y) == THUMB)
+ntrk = sum(1 for y in range(396, 550) if px(base, 953, y) == TRACK)
+assert nthb == 53, "BM: thumb height wrong at scroll=0 (%d != 53)" % nthb
+assert ntrk == 101, "BM: track height wrong at scroll=0 (%d != 101)" % ntrk
+# FULL-COLUMN consistency: all four bar columns (952..955) carry the same thumb.
+for xx in range(952, 956):
+    c = sum(1 for y in range(396, 550) if px(base, xx, y) == THUMB)
+    assert c == 53, "BM: bar column %d thumb count %d != 53" % (xx, c)
+# PAGE-DOWN CONTINUITY (scroll = 7): the thumb top jumps 396 -> 450 EXACTLY
+# (396 + 101*7/13) - the position-pinned probes (the R140/R142-R152 lesson).
+assert px(pagedown, 953, 450) == THUMB, "BM: thumb did not land at y=450 (scroll=7)"
+assert px(pagedown, 953, 449) == TRACK, "BM: track missing above the moved thumb"
+assert px(pagedown, 953, 502) == THUMB, "BM: thumb bottom missing at y=502"
+assert px(pagedown, 953, 503) == TRACK, "BM: track missing below the moved thumb"
+# CAP CLAMP (scroll = 13): thumb bottom flush with the band bottom.
+assert px(cap, 953, 497) == THUMB, "BM: thumb did not land at y=497 (scroll=13)"
+assert px(cap, 953, 496) == TRACK, "BM: track missing above the bottom-flush thumb"
+assert px(cap, 953, 549) == THUMB, "BM: thumb not flush with the band bottom"
+# PAGE-UP PARTIAL (scroll = 6): thumb top 497 -> 442 (396 + 101*6/13).
+assert px(pageup, 953, 442) == THUMB, "BM: thumb did not land at y=442 (scroll=6)"
+assert px(pageup, 953, 441) == TRACK, "BM: track missing above the partial-page thumb"
+assert px(pageup, 953, 494) == THUMB, "BM: thumb bottom missing at y=494"
+assert px(pageup, 953, 495) == TRACK, "BM: track missing below the partial-page thumb"
+# FLOOR CLAMP + RETURN-TO-TOP (scroll = 0): the top-pinned thumb is back.
+assert px(floor, 953, 396) == THUMB, "BM: thumb did not return to the band top"
+assert px(floor, 953, 448) == THUMB, "BM: returned thumb bottom missing at y=448"
+assert px(floor, 953, 449) == TRACK, "BM: track missing below the returned thumb"
+# ACCUMULATOR MIRROR (scroll = 8): thumb top 458 (396 + 101*8/13) - the wheel
+# continued from the PAGED offset (the mirror witness's pixel half).
+assert px(acc, 953, 458) == THUMB, "BM: thumb did not land at y=458 (scroll=8)"
+assert px(acc, 953, 457) == TRACK, "BM: track missing above the acc thumb"
+assert px(acc, 953, 510) == THUMB, "BM: acc thumb bottom missing at y=510"
+assert px(acc, 953, 511) == TRACK, "BM: track missing below the acc thumb"
+# CROSS-PANE GATE: the tree band + the props band carry ZERO bar pixels in
+# every overflow frame (the 1-node tree + 5-prop column do not overflow).
+for tag, t in (("base", base), ("pagedown", pagedown), ("cap", cap), ("pageup", pageup), ("floor", floor), ("acc", acc)):
+    for yy in range(44, 584):
+        for xx in range(272, 278):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BM: %s tree band painted bar at (%d,%d)" % (tag, xx, yy)
+    for yy in range(96, 584):
+        for xx in range(624, 630):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BM: %s props band painted bar at (%d,%d)" % (tag, xx, yy)
+# OVERFLOW GATE: the 3-track clip paints NO bar in either small run - zero
+# THUMB/TRACK pixels ANYWHERE in the content band (y < 588 - the status
+# band's plabel is path-dependent per the BB note), and the two frames are
+# BYTE-IDENTICAL there (the small-run click refuses: max = 0 engages nothing).
+for tag, t in (("ctrl", sctrl), ("page", sscroll)):
+    for yy in range(0, 588):
+        for xx in range(0, 960):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BM: small %s painted bar colors at (%d,%d)" % (tag, xx, yy)
+for yy in range(0, 588):
+    for xx in range(0, 960):
+        assert px(sctrl, xx, yy) == px(sscroll, xx, yy), \
+            "BM: small-run click changed the content frame at (%d,%d)" % (xx, yy)
+print("bm px ok (thumb 53px top-pinned at scroll=0 across all 4 columns, page-down to y=450, cap-flush y=497, partial-page-up y=442, return-to-top y=396, acc-mirror y=458; tree+props bands bar-free (cross-pane gate); small-seed bar-free + content frames identical)")
+PYEOF
+python3 "$WORK/bm_px.py" "$WORK"
+BMP_RC=$?
+set -e
+[ "$BMP_RC" = "0" ] || { echo "FAIL: scenario BM pixel probe"; exit 1; }
+# DETERMINISM: the bm_pagedown rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bm_pagedown.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBmPagedown2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bm.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bmpagedown2.out" 2>&1
+cmp "$WORK/runBmPagedown/scene_editor.bmp" "$WORK/runBmPagedown2/scene_editor.bmp" || { echo "FAIL: scenario BM BMP not deterministic across runs"; exit 1; }
+echo "scenario BM green (timeline-pane track-band page-step: page-down one viewport (thumb 396->450), cap clamp (y=497 bottom-flush), partial page-up (y=442), floor clamp + return-to-top, accumulator mirror (wheel continues 7->8), thumb fall-through (seek t=2), small-seed bar-free + content frames identical (nozone fall-through), cross-pane gates, mid-play exemption, doc-neutral on every run, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BN (Arc D deepening part 33): PROPS-PANE TRACK-BAND PAGE-STEP -
+# the gap list's post-R152 candidate's third pane. THE DESIGN mirrors BL/BM's
+# decisions verbatim (R152 established the props scroll IS vertical - the
+# content column shifts up by scroll * PROP_ROW_H as ONE column): (a) HIT
+# GEOMETRY - se_props_sb_band_at (the generic se_sb_band_at over the SAME
+# se_props_sb_x / se_props_thumb_h / se_props_thumb_y getters the R152 paint
+# rides, MIRRORING the paint gate: se_prop_scroll_max > 0 - the partial-row
+# corner included - AND prop_w >= SE_TREE_SB_W + 2) splits the painted track
+# [96, 584) into ABOVE/THUMB/BELOW half-open bands. (b) PAGE-STEP =
+# se_sb_page_rows(488, 14) = 34 rows - the conservative whole-row floor
+# (34.857; the 12px partial-row remainder stays unstepped). (c) THUMB FALLS
+# THROUGH - a press over the thumb keeps opening the field editor behind it
+# byte-identically (the R152 passive decision; the bn_thumb run pins it).
+# (d) INTERCEPTION - the CLICK router checks the band BEFORE the field mapper
+# (a track-band press pages instead of opening the editor; non-overflowing
+# columns classify NONE - the bn_small_page run pins the norow fall-through
+# byte-identically). (e) ACT SHAPE - SE_APP_PAGE_PROPS, direction payload
+# (0 = up, 1 = down); the dispatch jumps the offset through se_sb_page_offset
+# and MIRRORS prop_acc (the bn_acc run witnesses it). PLAY-LOCK: pure view
+# state - joins the exemption (the bn_playlock run pins mid-play paging).
+# DOC NEUTRALITY: every run saves byte-identically (the edit-open sub-action
+# of the fall-through mutates nothing until a commit). SEED: the BK shape
+# extended - 3 tracks (at the cap: the timeline pane must NOT overflow - the
+# cross-pane gate witness) + 60 props (smax 38 -> thumb 231px; step 34 < smax:
+# clean pages AND clamps both witness). Small seed (3 tracks + 2 props)
+# witnesses the overflow gate. WITNESSES:
+#   - TOP POSITION (bn_base): at scroll = 0 the thumb occupies y 96..326
+#     (231px) and the track the rest (257px) - position-pinned column probes
+#     + exact pixel counts across ALL SIX bar columns (624..629).
+#   - PAGE-DOWN (bn_pagedown): one track-band click below the thumb (y=400)
+#     pages DOWN: "page props=34 max=38", thumb top 96 -> 325 EXACTLY
+#     (96 + 257*34/38).
+#   - CAP CLAMP (bn_cap): a second click below the moved thumb (y=570) pages
+#     again and CLAMPS: "page props=38 max=38", thumb bottom flush with the
+#     status line (y 353..583).
+#   - PAGE-UP PARTIAL (bn_pageup): from the cap, a click ABOVE the thumb
+#     (y=200) pages UP: "page props=4 max=38" (38 - 34 = 4, the partial-page
+#     remainder), thumb top 353 -> 123 (96 + 257*4/38).
+#   - FLOOR CLAMP + RETURN-TO-TOP (bn_floor): a fourth click above the moved
+#     thumb (y=100, still ABOVE at scroll=4: thumb [123, 354)) floors at 0:
+#     "page props=0 max=38", the frame returns to the top-pinned thumb.
+#   - ACCUMULATOR MIRROR (bn_acc): page down to 34 THEN one wheel-down:
+#     "scroll props=35 max=38" (NOT 1), thumb top 332 (96 + 257*35/38).
+#   - THUMB FALL-THROUGH (bn_thumb): a click ON the thumb (y=200, scroll=0)
+#     falls through to the field mapper: "click props row=7 field=body_half"
+#     (the edit-open behind the bar - the passive decision stands).
+#   - OVERFLOW GATE (bn_small_ctrl vs bn_small_page): the 2-prop column paints
+#     NO bar - zero THUMB/TRACK pixels ANYWHERE in the content band (y < 588)
+#     in BOTH runs, and the two frames are BYTE-IDENTICAL there (the small-run
+#     click at the bar-x position misses every field row: "refused ...
+#     reason=norow" - the fall-through to the field mapper, unchanged).
+#   - CROSS-PANE GATE: the timeline band (x 952..955) + the tree band
+#     (x 272..277) carry ZERO bar pixels in every overflow frame (the 3-track
+#     clip + 1-node tree do not overflow).
+#   - PLAY-LOCK (bn_playlock): a mid-play track-band click pages under the
+#     exemption (zero "refused op=pageprops" markers).
+#   - DOC NEUTRALITY + DETERMINISM: every run saves byte-identically; the
+#     bn_pagedown rerun is byte-identical.
+# TEETH (mutation targets, verified red-then-reverted): (1) disable the props
+#   interception -> bn_pagedown fires (NO "page props=34" marker; the click
+#   falls through to the field mapper - row 21 opens the editor - and the
+#   thumb never moves); (2) break the page-step size (step = track_h instead
+#   of floor(track_h/row_h)) -> bn_pagedown fires ("page props=38" instead of
+#   34 - the clamp swallows the whole page); (3) drop the prop_acc mirror ->
+#   bn_acc fires ("scroll props=1" instead of 35). Restore -> green.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def skey(t, v):
+    return {"t": t, "v": v}
+def node(name, parent):
+    return {"name": name, "parent": parent, "px": 0.0, "py": 0.0, "pz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+# The BK shape extended: 3 tracks (at the cap: the timeline pane must NOT
+# overflow - the cross-pane gate witness) + 60 props (smax 38; thumb
+# floor(488^2/1030) = 231; step 34 < smax: clean pages AND clamps witness).
+channels = ["px", "py", "pz"]
+tracks = [{"channel": c, "keys": [skey(0.0, 0.0)], "qkeys": []} for c in channels]
+props = [{"node": 0, "key": "p%d" % i, "value": float(i)} for i in range(60)]
+doc = {"version": 3, "nodes": [node("A", "")], "statics": [], "boxes": [], "name": "", "notes": "", "props": props,
+       "anims": [{"node": "A", "name": "walk", "duration": 2.0, "is_loop": False, "tracks": tracks}]}
+with open(work + "/seed_bn.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+# Small seed: 3 tracks + 2 props (no overflow on either pane - the BK shape).
+sprops = [{"node": 0, "key": "p%d" % i, "value": float(i)} for i in range(2)]
+sdoc = {"version": 3, "nodes": [node("A", "")], "statics": [], "boxes": [], "name": "", "notes": "", "props": sprops,
+        "anims": [{"node": "A", "name": "walk", "duration": 2.0, "is_loop": False, "tracks": tracks}]}
+with open(work + "/seed_bns30.json", "w") as f:
+    json.dump(sdoc, f, separators=(",", ":"))
+print("seed_bn.json (3-track clip + 60 props) + seed_bns30.json (3 tracks + 2 props) written")
+PYEOF
+{ echo "select 0"; echo "save $WORK/runBnBase/BN_BASE"; } > "$WORK/bn_base.script"
+{ echo "select 0"; echo "pointer 626 400"; echo "save $WORK/runBnPagedown/BN_PAGEDOWN"; } > "$WORK/bn_pagedown.script"
+{ echo "select 0"; echo "pointer 626 400"; echo "pointer 626 570"; echo "save $WORK/runBnCap/BN_CAP"; } > "$WORK/bn_cap.script"
+{ echo "select 0"; echo "pointer 626 400"; echo "pointer 626 570"; echo "pointer 626 200"; echo "save $WORK/runBnPageup/BN_PAGEUP"; } > "$WORK/bn_pageup.script"
+{ echo "select 0"; echo "pointer 626 400"; echo "pointer 626 570"; echo "pointer 626 200"; echo "pointer 626 100"; echo "save $WORK/runBnFloor/BN_FLOOR"; } > "$WORK/bn_floor.script"
+{ echo "select 0"; echo "pointer 626 400"; echo "scroll 400 300 224"; echo "save $WORK/runBnAcc/BN_ACC"; } > "$WORK/bn_acc.script"
+{ echo "select 0"; echo "pointer 626 200"; echo "save $WORK/runBnThumb/BN_THUMB"; } > "$WORK/bn_thumb.script"
+{ echo "select 0"; echo "save $WORK/runBnSmallCtrl/BN_SCTRL"; } > "$WORK/bn_small_ctrl.script"
+{ echo "select 0"; echo "pointer 626 500"; echo "save $WORK/runBnSmallScroll/BN_SSCROLL"; } > "$WORK/bn_small_page.script"
+{ echo "select 0"; echo "play"; echo "pointer 626 400"; echo "stop"; } > "$WORK/bn_playlock.script"
+mkdir -p "$WORK/runBnBase" "$WORK/runBnPagedown" "$WORK/runBnCap" "$WORK/runBnPageup" "$WORK/runBnFloor" "$WORK/runBnAcc" "$WORK/runBnThumb" "$WORK/runBnSmallCtrl" "$WORK/runBnSmallScroll" "$WORK/runBnPlaylock" "$WORK/runBnPagedown2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bn_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBnBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bn.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bnbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bn_pagedown.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBnPagedown" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bn.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bnpagedown.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bn_cap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBnCap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bn.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bncap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bn_pageup.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBnPageup" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bn.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bnpageup.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bn_floor.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBnFloor" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bn.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bnfloor.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bn_acc.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBnAcc" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bn.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bnacc.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bn_thumb.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBnThumb" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bn.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bnthumb.out" 2>&1
+# The small-page run EXPECTS the norow refusal (the fall-through witness) -
+# non-strict (the J/BE idiom: expected refusals are the witnesses).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bn_small_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBnSmallCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bns30.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bnsmallctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bn_small_page.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBnSmallScroll" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bns30.json" "$APP" > "$WORK/bnsmallpage.out" 2>&1
+# The play-lock run is NON-STRICT (the J/BE idiom).
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bn_playlock.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBnPlaylock" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bn.json" "$APP" > "$WORK/bnplaylock.out" 2>&1
+for f in bnbase bnpagedown bncap bnpageup bnfloor bnacc bnthumb bnsmallctrl; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BN $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+grep -q "^\[se] checks green" "$WORK/bnsmallpage.out" || { echo "FAIL: scenario BN small-page not green"; tail -5 "$WORK/bnsmallpage.out"; exit 1; }
+grep -q "^\[se] checks green" "$WORK/bnplaylock.out" || { echo "FAIL: scenario BN playlock not green"; tail -5 "$WORK/bnplaylock.out"; exit 1; }
+# --- MARKER WITNESSES ---
+# PAGE-DOWN: one viewport (34 rows) from the top, cap printed.
+grep -q "^\[se] page props=34 max=38" "$WORK/bnpagedown.out" || { echo "FAIL: BN page-down marker missing"; exit 1; }
+# CAP CLAMP: the second page clamps at smax.
+grep -q "^\[se] page props=34 max=38" "$WORK/bncap.out" || { echo "FAIL: BN cap first-page marker missing"; exit 1; }
+grep -q "^\[se] page props=38 max=38" "$WORK/bncap.out" || { echo "FAIL: BN cap marker missing"; exit 1; }
+# PAGE-UP PARTIAL: 38 - 34 = 4 (the partial-page remainder).
+grep -q "^\[se] page props=4 max=38" "$WORK/bnpageup.out" || { echo "FAIL: BN page-up partial marker missing"; exit 1; }
+# FLOOR CLAMP: 4 - 34 floors at 0.
+grep -q "^\[se] page props=0 max=38" "$WORK/bnfloor.out" || { echo "FAIL: BN floor marker missing"; exit 1; }
+# ACCUMULATOR MIRROR: the wheel continues from the PAGED offset (35, not 1).
+grep -q "^\[se] page props=34 max=38" "$WORK/bnacc.out" || { echo "FAIL: BN acc page marker missing"; exit 1; }
+grep -q "^\[se] scroll props=35 max=38" "$WORK/bnacc.out" || { echo "FAIL: BN acc mirror marker missing (wheel snapped back?)"; exit 1; }
+# THUMB FALL-THROUGH: the press over the thumb opens the field editor behind it.
+grep -q "^\[se] click props row=7 field=body_half" "$WORK/bnthumb.out" || { echo "FAIL: BN thumb fall-through marker missing"; exit 1; }
+# OVERFLOW GATE: the small-run click at the bar-x position misses every field
+# row (the fall-through to the field mapper, unchanged by part 33).
+grep -q "refused op=click x=626 y=500 reason=norow" "$WORK/bnsmallpage.out" || { echo "FAIL: BN small-page norow marker missing"; exit 1; }
+# PLAY-LOCK: mid-play the track-band click pages under the exemption.
+grep -q "^\[se] page props=34 max=38" "$WORK/bnplaylock.out" || { echo "FAIL: BN play-lock page marker missing (mid-play exempted?)"; exit 1; }
+grep -q "refused op=pageprops" "$WORK/bnplaylock.out" && { echo "FAIL: BN play-lock run refused a page act"; exit 1; }
+# --- DOC NEUTRALITY (the page-step is a view op; the edit-open mutates nothing) ---
+cmp "$WORK/runBnBase/BN_BASE" "$WORK/runBnPagedown/BN_PAGEDOWN" || { echo "FAIL: BN page-down mutated the doc"; exit 1; }
+cmp "$WORK/runBnBase/BN_BASE" "$WORK/runBnCap/BN_CAP" || { echo "FAIL: BN cap run mutated the doc"; exit 1; }
+cmp "$WORK/runBnBase/BN_BASE" "$WORK/runBnPageup/BN_PAGEUP" || { echo "FAIL: BN page-up run mutated the doc"; exit 1; }
+cmp "$WORK/runBnBase/BN_BASE" "$WORK/runBnFloor/BN_FLOOR" || { echo "FAIL: BN floor run mutated the doc"; exit 1; }
+cmp "$WORK/runBnBase/BN_BASE" "$WORK/runBnAcc/BN_ACC" || { echo "FAIL: BN acc run mutated the doc"; exit 1; }
+cmp "$WORK/runBnBase/BN_BASE" "$WORK/runBnThumb/BN_THUMB" || { echo "FAIL: BN thumb run mutated the doc"; exit 1; }
+cmp "$WORK/runBnSmallCtrl/BN_SCTRL" "$WORK/runBnSmallScroll/BN_SSCROLL" || { echo "FAIL: BN small-page mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bn_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+base = read_bmp(work + "/runBnBase/scene_editor.bmp")
+pagedown = read_bmp(work + "/runBnPagedown/scene_editor.bmp")
+cap = read_bmp(work + "/runBnCap/scene_editor.bmp")
+pageup = read_bmp(work + "/runBnPageup/scene_editor.bmp")
+floor = read_bmp(work + "/runBnFloor/scene_editor.bmp")
+acc = read_bmp(work + "/runBnAcc/scene_editor.bmp")
+sctrl = read_bmp(work + "/runBnSmallCtrl/scene_editor.bmp")
+sscroll = read_bmp(work + "/runBnSmallScroll/scene_editor.bmp")
+# TOP POSITION (scroll = 0): thumb y 96..326 (231px), track y 327..583 (257px).
+assert px(base, 626, 96) == THUMB, "BN: thumb missing at the band top (scroll=0)"
+assert px(base, 626, 326) == THUMB, "BN: thumb bottom missing at y=326"
+assert px(base, 626, 327) == TRACK, "BN: track missing below the thumb (scroll=0)"
+assert px(base, 626, 583) == TRACK, "BN: track missing at the band bottom (scroll=0)"
+nthb = sum(1 for y in range(96, 584) if px(base, 626, y) == THUMB)
+ntrk = sum(1 for y in range(96, 584) if px(base, 626, y) == TRACK)
+assert nthb == 231, "BN: thumb height wrong at scroll=0 (%d != 231)" % nthb
+assert ntrk == 257, "BN: track height wrong at scroll=0 (%d != 257)" % ntrk
+# FULL-COLUMN consistency: all six bar columns (624..629) carry the same thumb.
+for xx in range(624, 630):
+    c = sum(1 for y in range(96, 584) if px(base, xx, y) == THUMB)
+    assert c == 231, "BN: bar column %d thumb count %d != 231" % (xx, c)
+# PAGE-DOWN CONTINUITY (scroll = 34): the thumb top jumps 96 -> 325 EXACTLY
+# (96 + 257*34/38) - the position-pinned probes (the R140/R142-R152 lesson).
+assert px(pagedown, 626, 325) == THUMB, "BN: thumb did not land at y=325 (scroll=34)"
+assert px(pagedown, 626, 324) == TRACK, "BN: track missing above the moved thumb"
+assert px(pagedown, 626, 555) == THUMB, "BN: thumb bottom missing at y=555"
+assert px(pagedown, 626, 556) == TRACK, "BN: track missing below the moved thumb"
+# CAP CLAMP (scroll = 38): thumb bottom flush with the status line.
+assert px(cap, 626, 353) == THUMB, "BN: thumb did not land at y=353 (scroll=38)"
+assert px(cap, 626, 352) == TRACK, "BN: track missing above the bottom-flush thumb"
+assert px(cap, 626, 583) == THUMB, "BN: thumb not flush with the status line"
+# PAGE-UP PARTIAL (scroll = 4): thumb top 353 -> 123 (96 + 257*4/38).
+assert px(pageup, 626, 123) == THUMB, "BN: thumb did not land at y=123 (scroll=4)"
+assert px(pageup, 626, 122) == TRACK, "BN: track missing above the partial-page thumb"
+assert px(pageup, 626, 353) == THUMB, "BN: thumb bottom missing at y=353"
+assert px(pageup, 626, 354) == TRACK, "BN: track missing below the partial-page thumb"
+# FLOOR CLAMP + RETURN-TO-TOP (scroll = 0): the top-pinned thumb is back.
+assert px(floor, 626, 96) == THUMB, "BN: thumb did not return to the band top"
+assert px(floor, 626, 326) == THUMB, "BN: returned thumb bottom missing at y=326"
+assert px(floor, 626, 327) == TRACK, "BN: track missing below the returned thumb"
+# ACCUMULATOR MIRROR (scroll = 35): thumb top 332 (96 + 257*35/38) - the wheel
+# continued from the PAGED offset (the mirror witness's pixel half).
+assert px(acc, 626, 332) == THUMB, "BN: thumb did not land at y=332 (scroll=35)"
+assert px(acc, 626, 331) == TRACK, "BN: track missing above the acc thumb"
+assert px(acc, 626, 562) == THUMB, "BN: acc thumb bottom missing at y=562"
+assert px(acc, 626, 563) == TRACK, "BN: track missing below the acc thumb"
+# CROSS-PANE GATE: the timeline band + the tree band carry ZERO bar pixels in
+# every overflow frame (the 3-track clip + 1-node tree do not overflow).
+for tag, t in (("base", base), ("pagedown", pagedown), ("cap", cap), ("pageup", pageup), ("floor", floor), ("acc", acc)):
+    for yy in range(396, 550):
+        for xx in range(952, 956):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BN: %s timeline band painted bar at (%d,%d)" % (tag, xx, yy)
+    for yy in range(44, 584):
+        for xx in range(272, 278):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BN: %s tree band painted bar at (%d,%d)" % (tag, xx, yy)
+# OVERFLOW GATE: the 2-prop column paints NO bar in either small run - zero
+# THUMB/TRACK pixels ANYWHERE in the content band (y < 588 - the status
+# band's plabel is path-dependent per the BB note), and the two frames are
+# BYTE-IDENTICAL there (the small-run click refuses: max = 0 engages nothing).
+for tag, t in (("ctrl", sctrl), ("page", sscroll)):
+    for yy in range(0, 588):
+        for xx in range(0, 960):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BN: small %s painted bar colors at (%d,%d)" % (tag, xx, yy)
+for yy in range(0, 588):
+    for xx in range(0, 960):
+        assert px(sctrl, xx, yy) == px(sscroll, xx, yy), \
+            "BN: small-run click changed the content frame at (%d,%d)" % (xx, yy)
+print("bn px ok (thumb 231px top-pinned at scroll=0 across all 6 columns, page-down to y=325, cap-flush y=353, partial-page-up y=123, return-to-top y=96, acc-mirror y=332; timeline+tree bands bar-free (cross-pane gate); small-seed bar-free + content frames identical)")
+PYEOF
+python3 "$WORK/bn_px.py" "$WORK"
+BNP_RC=$?
+set -e
+[ "$BNP_RC" = "0" ] || { echo "FAIL: scenario BN pixel probe"; exit 1; }
+# DETERMINISM: the bn_pagedown rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bn_pagedown.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBnPagedown2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bn.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bnpagedown2.out" 2>&1
+cmp "$WORK/runBnPagedown/scene_editor.bmp" "$WORK/runBnPagedown2/scene_editor.bmp" || { echo "FAIL: scenario BN BMP not deterministic across runs"; exit 1; }
+echo "scenario BN green (props-pane track-band page-step: page-down one viewport (thumb 96->325), cap clamp (y=353 bottom-flush), partial page-up (y=123), floor clamp + return-to-top, accumulator mirror (wheel continues 34->35), thumb fall-through (edit-open body_half), small-seed bar-free + content frames identical (norow fall-through), cross-pane gates, mid-play exemption, doc-neutral on every run, deterministic)"

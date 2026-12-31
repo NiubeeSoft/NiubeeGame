@@ -6852,6 +6852,150 @@ pub fn se_props_thumb_y(nfields: u64, nprops: u64, scroll: u64) -> u64 {
     return SE_PROP_ROWS_Y0 + (se_props_sb_track_h() - th) * sc / smax
 }
 
+// ------------------------------------------- Scrollbar track-band page step (part 33) ---
+//
+// Arc D deepening part 33: the track-band click page-step gesture - the
+// interactive complement to the R150/R152 PASSIVE indicators. Clicking a
+// scrollbar TRACK band ABOVE the thumb pages-scrolls the pane UP by one
+// viewport; BELOW the thumb pages-scrolls DOWN (the standard scrollbar
+// page-step convention). Four pure layers, each oracle-pinned element-wise:
+//   - se_sb_band_at: the generic band classifier (NONE/THUMB/ABOVE/BELOW) -
+//     the hit-test the click routers intercept with BEFORE row-select/pick;
+//   - se_sb_page_rows: the page-step size (one viewport = floor(track_h /
+//     row_h) whole rows - EXACTLY the paint cap for tree/timeline, the
+//     conservative whole-row floor for props);
+//   - se_sb_page_offset: the clamped page arithmetic (the se_tree_reveal
+//     minimal-move precedent extended to a fixed step, stale-offset clamp
+//     included);
+//   - the three per-pane band getters (se_tree_sb_band_at / se_tl_sb_band_at
+//     / se_props_sb_band_at): the classifiers composed over the SAME core
+//     geometry the paint rides, each MIRRORING its pane's paint gate exactly
+//     (overflow + width + degenerate-track guards) so an unpainted bar can
+//     never intercept a click (the R148-R152 picker-threading invariant:
+//     hit and paint read ONE geometry source).
+// The THUMB band falls through (SE_SB_BAND_THUMB): R150/R152 made the thumb
+// passive and a press over it keeps resolving the row behind it exactly as
+// before (the documented decision - thumb-drag is the natural future gesture
+// but collides with row-select until then, the R150 rationale stands).
+
+/// Band classification vocabulary (Arc D deepening part 33): the track-band
+/// hit-test result the click routers ride. NONE = the point is not on a
+/// PAINTED scrollbar (off the track column, outside the track band, or the
+/// pane does not overflow - the fall-through signal, byte-identical
+/// pre-part-33 behavior); THUMB = on the thumb itself (fall-through - the
+/// passive-indicator decision: the press resolves the row behind it exactly
+/// as before); ABOVE = the track band above the thumb (page-step UP); BELOW
+/// = the track band below the thumb (page-step DOWN). Pure.
+pub const SE_SB_BAND_NONE: u64 = 0u64
+pub const SE_SB_BAND_THUMB: u64 = 1u64
+pub const SE_SB_BAND_ABOVE: u64 = 2u64
+pub const SE_SB_BAND_BELOW: u64 = 3u64
+
+/// Generic scrollbar band classifier (Arc D deepening part 33): classify the
+/// window-space point (x, y) against ONE scrollbar's painted geometry. The
+/// track column spans [sb_x, sb_x + sb_w); the track band spans
+/// [track_top, track_top + track_h); the thumb spans [thumb_y, thumb_y +
+/// thumb_h) INSIDE it (endpoint-flush by construction, so the bands tile the
+/// track exactly with no gaps/overlaps). A thumb_h of 0 means NO BAR IS
+/// PAINTED (the renderer's don't-paint signal) - every point classifies NONE
+/// (the fail-closed gate: an unpainted bar never intercepts). Half-open bands
+/// throughout (the row-mapper discipline): y == thumb_y + thumb_h lands in
+/// BELOW (the pixel just under the thumb pages down), y == track_top lands
+/// in ABOVE/THUMB per the thumb position. Pure.
+pub fn se_sb_band_at(x: u64, y: u64, sb_x: u64, sb_w: u64, track_top: u64, track_h: u64, thumb_y: u64, thumb_h: u64) -> u64 {
+    if thumb_h == 0u64 { return SE_SB_BAND_NONE }
+    if x < sb_x || x >= sb_x + sb_w { return SE_SB_BAND_NONE }
+    if y < track_top || y >= track_top + track_h { return SE_SB_BAND_NONE }
+    if y >= thumb_y && y < thumb_y + thumb_h { return SE_SB_BAND_THUMB }
+    if y < thumb_y { return SE_SB_BAND_ABOVE }
+    return SE_SB_BAND_BELOW
+}
+
+/// Page-step size in rows (Arc D deepening part 33): ONE viewport =
+/// floor(track_h / row_h) whole rows - the standard scrollbar page-step
+/// convention (a track-band click moves the window by exactly the visible
+/// capacity). The floor division reproduces the paint caps EXACTLY for the
+/// row-pitched panes (tree: 540/12 = 45 = SE_TREE_ROWS_CAP; timeline:
+/// 154/22 = 7 = SE_TL_MAX_ROWS) and floors conservatively for the props pane
+/// (488/14 = 34 whole rows - the 12px partial-row remainder stays unstepped,
+/// the whole-row discipline se_prop_scroll_max shares). A zero row_h fails
+/// safe to 0 (unreachable from valid layouts; the caller's step-0 page is a
+/// no-op that still mirrors the accumulator - the se_scroll_acc fail-safe
+/// shape). Pure.
+pub fn se_sb_page_rows(track_h: u64, row_h: u64) -> u64 {
+    if row_h == 0u64 { return 0u64 }
+    return track_h / row_h
+}
+
+/// Clamped page-step offset (Arc D deepening part 33): the new scroll offset
+/// after a track-band page-step from `cur`. dir 0 pages UP (cur - step,
+/// floored at 0), dir 1 pages DOWN (cur + step, capped at smax); ANY other
+/// dir behaves as down (the router produces only 0/1 - the fail-safe
+/// direction is documented and oracle-pinned). A stale `cur` clamps into
+/// [0, smax] FIRST (the se_tree_thumb_y defensive-clamp form: a window whose
+/// doc shrank under it pages from the cap, never from an out-of-range
+/// offset). The step may exceed smax (a short overflow): the page lands ON
+/// smax/0 (the clamp witness's geometric half - one click reaches the end).
+/// Pure.
+pub fn se_sb_page_offset(cur: u64, dir: u64, step: u64, smax: u64) -> u64 {
+    let c = if cur > smax { smax } else { cur }
+    if dir == 0u64 {
+        if c > step { return c - step }
+        return 0u64
+    }
+    let n = c + step
+    if n > smax { return smax }
+    return n
+}
+
+/// Tree-pane scrollbar band classification (Arc D deepening part 33): the
+/// se_sb_band_at composition over the tree bar's painted geometry, MIRRORING
+/// the renderer's paint gate EXACTLY (visible rows > SE_TREE_ROWS_CAP,
+/// equivalently se_tree_scroll_max > 0, AND tree_w >= SE_TREE_SB_W + 2): a
+/// non-overflowing tree or a degenerate narrow pane classifies EVERY point
+/// NONE (no bar painted - the click falls through to the row mapper exactly
+/// as before part 33). The thumb geometry rides the SAME se_tree_thumb_h /
+/// se_tree_thumb_y getters the paint uses (ONE geometry source - the
+/// R148-R152 picker-threading invariant). Pure.
+pub fn se_tree_sb_band_at(lay: SeLayout, vis: u64, scroll: u64, x: u64, y: u64) -> u64 {
+    if vis <= SE_TREE_ROWS_CAP || lay.tree_w < SE_TREE_SB_W + 2u64 { return SE_SB_BAND_NONE }
+    let th = se_tree_thumb_h(vis)
+    let thy = se_tree_thumb_y(vis, scroll)
+    return se_sb_band_at(x, y, se_tree_sb_x(lay), SE_TREE_SB_W, SE_TREE_ROWS_Y0, se_tree_sb_track_h(), thy, th)
+}
+
+/// Timeline-pane scrollbar band classification (Arc D deepening part 33):
+/// the se_sb_band_at composition over the timeline bar's painted geometry,
+/// MIRRORING the renderer's paint gate EXACTLY (tracks > SE_TL_MAX_ROWS,
+/// AND tl_w >= SE_TL_SB_W + 2, AND the track height > 0 - the degenerate
+/// pane guard se_tl_sb_track_h carries). `nrows` is the UNCAPPED track count
+/// (the scroll-dispatch's measure - the same nrows the thumb geometry scales
+/// by). Pure.
+pub fn se_tl_sb_band_at(lay: SeLayout, nrows: u64, scroll: u64, x: u64, y: u64) -> u64 {
+    if nrows <= SE_TL_MAX_ROWS || lay.tl_w < SE_TL_SB_W + 2u64 { return SE_SB_BAND_NONE }
+    let tH = se_tl_sb_track_h(lay)
+    if tH == 0u64 { return SE_SB_BAND_NONE }
+    let th = se_tl_thumb_h(nrows, lay)
+    let thy = se_tl_thumb_y(nrows, scroll, lay)
+    return se_sb_band_at(x, y, se_tl_sb_x(lay), SE_TL_SB_W, se_layout_row_y(lay), tH, thy, th)
+}
+
+/// Props-pane scrollbar band classification (Arc D deepening part 33): the
+/// se_sb_band_at composition over the props bar's painted geometry,
+/// MIRRORING the renderer's paint gate EXACTLY (se_prop_scroll_max > 0 - the
+/// partial-row corner included: 22 props overflow by 10px yet smax floors to
+/// 0, NO bar paints, every point classifies NONE - AND prop_w >=
+/// SE_TREE_SB_W + 2). `nprops` must be the SELECTED node's prop count (the
+/// caller passes 0 when nothing is selected - the se_r_props early-return
+/// mirror; smax then measures the field-only column, which never overflows).
+/// Pure.
+pub fn se_props_sb_band_at(lay: SeLayout, nfields: u64, nprops: u64, scroll: u64, x: u64, y: u64) -> u64 {
+    if se_prop_scroll_max(nfields, nprops) == 0u64 || lay.prop_w < SE_TREE_SB_W + 2u64 { return SE_SB_BAND_NONE }
+    let th = se_props_thumb_h(nfields, nprops)
+    let thy = se_props_thumb_y(nfields, nprops, scroll)
+    return se_sb_band_at(x, y, se_props_sb_x(lay), SE_TREE_SB_W, SE_PROP_ROWS_Y0, se_props_sb_track_h(), thy, th)
+}
+
 // ------------------------------------------------- Pointer buttons ---
 
 /// Pointer-button vocabulary (Arc D deepening part 26): the button identity

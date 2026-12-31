@@ -5895,3 +5895,200 @@ test "rigid prop: R32 position-lane radial rows are tridiagonal (direct-solve ap
     assert ob3 == 0u64
     assert m3 == 10u64
 }
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R33 PROP LANES: the hinge-chain banded direct
+// solver landing's witnesses (gap-list #1 post-R152 - the next structural
+// class physposlane ranked). The characterization + scheme record lives on
+// the R33 stage banner in physics_rigid.blood. Two lanes:
+//   I. rpt_r33_hinge_chain_run (seeds 95101-95105): the SEEDED hinge-chain
+//      swing family - depth-10 hanging chains (world anchor + body-body
+//      hinges, jointdeep geometry, NO ground - the airborne invariant the
+//      isolation gate needs) with seeded kick speed (2-5 m/s), axis mode (all-
+//      Z planar vs alternating X/Z spatial - the band-envelope coverage face,
+//      MEASURED band 7 vs 8, both inside the RB_HINGE_CHAIN_BAND=14 envelope)
+//      and mass scale (0.5-2.0 - the conditioning face). Pins: the velocity-
+//      lane CONVERGENCE COLLAPSE (vi_max in [2, 12] - MEASURED ~4-6; a
+//      sequential revert returns 80 and fires the cap, a vacuous solve returns
+//      1 and fires the floor), zero capped ticks, per-step anchor-coincidence
+//      containment (the existing RPT_TOL_HINGE_ANCHOR), determinism twin EVERY
+//      step, non-vacuity (the kick genuinely re-entered the transient AND the
+//      direct lane loaded the accumulator slots), no-explosion bounds.
+//   II. rpt_r33_fixed_point_guard: the fixed-point-unchanged guard's hinge
+//      face - the direct solve lands the SAME system the block descent
+//      iterates: the end-of-window anchor error sits at the position lane's
+//      slop-class floor (MEASURED ~0-1 milli, the band carries margin AND
+//      fires on a factorization break - the application-sign mutation returns
+//      the O(10) milli class), and the settled-equilibrium face holds (the
+//      chain's hang-down geometry preserved: the bottom box stays below the
+//      anchor column - the exact solve never inverts the equilibrium).
+// The frozen SPHERE CONTACT boundary (kinds 0/1/2) rides the EXISTING guards
+// UNMODIFIED (contacts never enter this joint system - the isolation gate's
+// contact-free face); the R150/R151 distance-chain lanes ride their existing
+// pins (disjoint row sets - the isolation gates make mixed-joint components
+// ineligible for BOTH lanes).
+// ============================================================================
+
+/// Seeded hinge-chain BUILDER (the R33 prize class): a depth-10 hanging chain
+/// (world anchor + 10 boxes at exact rest spacing - the jointdeep geometry)
+/// joined by HINGES: a world hinge above body 0 and body-body hinges at the
+/// shared-face midpoints. SEEDED: kick speed (2-5 m/s), mass scale (0.5-2.0 -
+/// the K-conditioning face), axis mode (all-Z planar vs alternating X/Z
+/// spatial - the band-envelope face). NO ground: the chain stays airborne
+/// through the swing window (the isolation gate's contact-free face). The
+/// kick rides OUTSIDE the builder (the runner applies it at tick 5 via
+/// rigid_apply_impulse - the wake-on-impulse contract, the R32 lane's shape).
+fn rpt_hinge_chain_build(seed: u64) -> (RigidWorld, f32) {
+    let r = rng_new(seed)
+    let (kick_mag, r2) = rpt_range(r, 2.0f32, 5.0f32)
+    let (mass_sel, r3) = rpt_range(r2, 0.5f32, 2.0f32)
+    let (axis_sel, _r4) = rng_below(r3, 2u64)
+    let w = rigid_world_new()
+    let n = 10u64
+    let i = 0u64
+    while i < n {
+        assert rigid_add_box(mut w, i, v3(0.0f32, n.to_f32() + 1.0f32 - i.to_f32(), 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), mass_sel, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_hinge_joint_world(mut w, 0u64, v3(0.0f32, n.to_f32() + 1.5f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let j = 1u64
+    while j < n {
+        let axis = if (axis_sel == 1u64) && ((j % 2u64) == 1u64) { v3(1.0f32, 0.0f32, 0.0f32) } else { v3(0.0f32, 0.0f32, 1.0f32) }
+        assert rigid_add_hinge_joint(mut w, j - 1u64, j, v3(0.0f32, n.to_f32() + 1.5f32 - j.to_f32(), 0.0f32), axis)
+        j = j + 1u64
+    }
+    return (w, kick_mag)
+}
+
+/// R33 lane I run: the seeded hinge-chain swing family's velocity-lane
+/// convergence collapse + containment.
+fn rpt_r33_hinge_chain_run(seed: u64) -> bool {
+    let (built_a, kick) = rpt_hinge_chain_build(seed)
+    let (built_b, _kick2) = rpt_hinge_chain_build(seed)
+    let wa = built_a
+    let wb = built_b
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let nj = wa.joints.len()
+    let capped = 0u64
+    let vi_max = 0u64
+    let max_ae = 0.0f32
+    let max_speed = 0.0f32
+    let lam_max = 0.0f32
+    let t = 0u64
+    while t < 250u64 {
+        if t == 5u64 {
+            assert rigid_apply_impulse(mut wa, 9u64, v3(kick, 0.0f32, 0.0f32))
+            assert rigid_apply_impulse(mut wb, 9u64, v3(kick, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step through the transient.
+        assert rigid_states_equal(wa, wb)
+        if wa.last_vel_iters >= 80u64 { capped = capped + 1u64 }
+        if wa.last_vel_iters > vi_max { vi_max = wa.last_vel_iters }
+        // Per-step anchor-coincidence containment (the merged lane's core
+        // invariant - element-wise, never folded; the existing hinge tolerance).
+        let ji = 0u64
+        while ji < nj {
+            let ae = rpt_joint_err(wa, ji)
+            if ae > max_ae { max_ae = ae }
+            assert ae < RPT_TOL_HINGE_ANCHOR
+            let li = 0u64
+            while li < 5u64 {
+                let al = std.f32.abs(wa.joints[ji].lam[li])
+                if al > lam_max { lam_max = al }
+                li = li + 1u64
+            }
+            ji = ji + 1u64
+        }
+        // No explosion: velocities stay bounded (the bb-kick lane's bound).
+        let bi = 0u64
+        while bi < wa.bodies.len() {
+            let b = wa.bodies[bi]
+            let v2 = b.lin_vel.x * b.lin_vel.x + b.lin_vel.y * b.lin_vel.y + b.lin_vel.z * b.lin_vel.z
+            let w2 = b.ang_vel.x * b.ang_vel.x + b.ang_vel.y * b.ang_vel.y + b.ang_vel.z * b.ang_vel.z
+            assert (v2 < 2500.0f32) && (w2 < 2500.0f32)
+            let s = rb_speed_l1(b.lin_vel)
+            if s > max_speed { max_speed = s }
+            bi = bi + 1u64
+        }
+        t = t + 1u64
+    }
+    // THE VELOCITY-LANE COLLAPSE with work-completion: the one-shot + no-op-
+    // exit regime (MEASURED vi_max ~4-6 on the d14/d28 faces; d10 similar).
+    // The floor catches a vacuous solve (the skip-mark lands but nothing
+    // applies -> the loop exits at 1); the cap catches a sequential revert
+    // (the 80-cap swing regime returns).
+    assert capped == 0u64
+    assert vi_max <= 12u64
+    assert vi_max >= 2u64
+    // Containment: the anchor coincidence held every step (the per-step
+    // assert above; the peak face pins the window's extreme).
+    assert max_ae < RPT_TOL_HINGE_ANCHOR
+    // Non-vacuity faces: the kick genuinely re-entered the transient (max L1
+    // speed well above the sleep floor) AND the direct lane genuinely loaded
+    // the accumulator slots during it (the physical anchor-row scale).
+    assert max_speed > 1.0f32
+    assert lam_max > 1.0e-3f32
+    return true
+}
+
+test "rigid prop: R33 hinge-chain banded direct solver - seeded swing regimes collapse the velocity tail, contained, deterministic" {
+    assert rpt_r33_hinge_chain_run(95101u64)
+    assert rpt_r33_hinge_chain_run(95102u64)
+    assert rpt_r33_hinge_chain_run(95103u64)
+    assert rpt_r33_hinge_chain_run(95104u64)
+    assert rpt_r33_hinge_chain_run(95105u64)
+}
+
+/// R33 lane II run: the fixed-point-unchanged guard's hinge face. The direct
+/// solve targets the SAME system the block descent iterates - the settled
+/// state is the SAME system's exact solution. Faces: (a) the end-of-window
+/// anchor error sits at the position lane's slop-class floor (the exact
+/// velocity landing feeds the position lane a cleaner trajectory than the GS
+/// approximation; a factorization break - the application-sign mutation -
+/// returns the O(10) milli class and fires the band); (b) the hang-down
+/// equilibrium geometry holds (the bottom box stays below the anchor column -
+/// the exact solve never inverts the equilibrium the GS path also lands).
+fn rpt_r33_fixed_point_run(seed: u64) -> bool {
+    let (built_a, kick) = rpt_hinge_chain_build(seed)
+    let (built_b, _kick2) = rpt_hinge_chain_build(seed)
+    let wa = built_a
+    let wb = built_b
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let nj = wa.joints.len()
+    let t = 0u64
+    while t < 250u64 {
+        if t == 5u64 {
+            assert rigid_apply_impulse(mut wa, 9u64, v3(kick, 0.0f32, 0.0f32))
+            assert rigid_apply_impulse(mut wb, 9u64, v3(kick, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wb)
+        t = t + 1u64
+    }
+    // Face (a): the end-of-window anchor error at the slop-class floor.
+    let end_ae = 0.0f32
+    let ji = 0u64
+    while ji < nj {
+        let ae = rpt_joint_err(wa, ji)
+        if ae > end_ae { end_ae = ae }
+        ji = ji + 1u64
+    }
+    assert end_ae < RPT_TOL_HINGE_ANCHOR
+    // Face (b): the hang-down equilibrium geometry (the bottom box below the
+    // world anchor's height - the chain never inverts; the exact solve lands
+    // the same equilibrium the GS path's deadband compliance did).
+    let anchor_y = wa.joints[0].lb.y
+    assert wa.bodies[9].pos.y < anchor_y
+    return true
+}
+
+test "rigid prop: R33 hinge-chain fixed-point guard - the exact landing holds the slop-class anchor floor and the hang-down equilibrium" {
+    assert rpt_r33_fixed_point_run(95111u64)
+    assert rpt_r33_fixed_point_run(95112u64)
+    assert rpt_r33_fixed_point_run(95113u64)
+}

@@ -249,6 +249,28 @@ echo "$OUT" | grep -q "\[rigid\] spherechain_sleep settled_at=[1-9][0-9]* stretc
 # phase-4 revert returns vi_max=208 + ok=false and fails this; a fixed-point
 # shift (peak_milli != 42) or a settle-tick change fires it too.
 echo "$OUT" | grep -q "\[rigid\] spheredirect_converge vi_max=3 vi_budget=208 vi_total=[0-9]\+ settled_at=8 peak_milli=42 frozen=true ok=true" || { echo "FAIL: R31 sphere-direct convergence witness failed (direct-solve iteration collapse not landing?)"; exit 1; }
+# R33 hinge-chain banded-direct convergence contract: the gap-list #1 post-
+# R152 closure's ECONOMICS face (the next structural class physposlane ranked -
+# hinge coincidence + angular rows are wider than tridiagonal; p2p + angular
+# rows need banded LDL^T, not Thomas). The depth-14 hanging HINGE chain
+# (jointdeep geometry joined by hinges, airborne), kicked at window tick 30:
+# the pre-R33 velocity lane ran the 80-pass cap EVERY TICK through the
+# sustained swing (MEASURED final-pass corrections 83-695 micro - the
+# R149/R150 distance-chain plateau band; the swing's long-wavelength string
+# modes diffusing one hop per GS pass); the R33 banded Cholesky direct solve
+# of the component's five-row-per-hinge system collapses it to the one-shot +
+# no-op-exit regime - MEASURED vi_max=5 (a 16x ceiling collapse), vi_total
+# 1918 over 500 ticks vs the 40000 the cap regime carried (a 20.8x total
+# collapse), capped=0, peak anchor 0 milli (the fixed-point-unchanged
+# criterion: the exact solve lands the SAME system's equilibrium). The chain
+# does NOT sleep inside the window (the airborne swing carries no damping
+# lane - the R26 drift class's timescale), so the witness pins the ITERATION
+# COLLAPSE + containment, not a settle claim. The exact-value pins (vi_max=5,
+# capped=0, anchor_milli=0) carry the warm_econ/jointdeep discipline: a solver
+# revert returns vi_max=80 + capped=500 + ok=false and fails this; a
+# factorization break (application sign / pivot guard) fires the anchor band
+# or the determinism twin too.
+echo "$OUT" | grep -q "\[rigid\] hingechain_converge vi_max=5 vi_total=[0-9]\+ capped=0 anchor_milli=0 ok=true" || { echo "FAIL: R33 hinge-chain convergence witness failed (banded-direct iteration collapse not landing?)"; exit 1; }
 # R26 box-chain drift contract: the kicked d14 chain RE-SLEEPS past the legacy
 # 500-tick window (MEASURED settled_at=3170 - the undamped-pendulum timescale:
 # no linear-damping lane exists, the swing decays via the constraint solver's

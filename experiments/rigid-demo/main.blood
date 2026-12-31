@@ -90,6 +90,26 @@ namespace rigid.demo
 //                        at 8, peak 43 -> 42 milli (the fixed-point-unchanged
 //                        criterion). The exact-value contract pins vi_max=3 so a
 //                        phase-4 revert (208) fires it;
+//   11a3c. hingechain_converge - R33 hinge-chain banded-direct convergence
+//                        witness: the gap-list #1 post-R152 closure's ECONOMICS
+//                        face (the next structural class physposlane ranked -
+//                        hinge coincidence + angular rows are wider than
+//                        tridiagonal; p2p + angular rows need banded LDL^T, not
+//                        Thomas). The depth-14 hanging HINGE chain (jointdeep
+//                        geometry joined by hinges, airborne), kicked at window
+//                        tick 30: the pre-R33 velocity lane ran the 80-pass cap
+//                        EVERY TICK through the sustained swing (MEASURED final-
+//                        pass corrections 83-695 micro - the R149/R150
+//                        distance-chain plateau band); the R33 banded Cholesky
+//                        direct solve collapses it to the one-shot + no-op-exit
+//                        regime - MEASURED vi_max=5, capped=0/500, peak anchor
+//                        0 milli (the fixed-point-unchanged criterion). The
+//                        chain does NOT sleep inside the window (the airborne
+//                        swing carries no damping lane - the R26 drift class's
+//                        timescale), so the witness pins the ITERATION COLLAPSE
+//                        + containment, not a settle claim. The exact-value
+//                        contract pins vi_max/capped so a solver revert (80-cap)
+//                        fires it;
 //   11a4. boxchain_drift - R26 box-chain awake-drift closure witness: the
 //                        SAME d14 chain as jointdeep_kick run over its FULL
 //                        settling timescale. The class does NOT re-sleep inside
@@ -1150,6 +1170,89 @@ fn rmd_run_spheredirect_converge(mut w: niubee.runtime.RigidWorld, dt: f32, g: n
         fi = fi + 1u64
     }
     return (vi_max, vi_total, all_sleep, peak, frozen)
+}
+
+/// R33 hinge-chain witness world: a depth-14 hanging chain (world anchor + 14
+/// boxes at exact rest spacing - the jointdeep geometry verbatim) joined by
+/// HINGES: a world hinge above body 0 (anchor 0.5 above its center - the
+/// pendulum lever) and body-body hinges at the shared-face midpoints (z-axis
+/// - the planar swing class). NO ground: the chain stays AIRBORNE through the
+/// swing window (MEASURED contacts_max=0 over 500 post-kick ticks), so the
+/// R33 isolation gate's contact-free face holds and the component takes the
+/// banded direct lane every tick. The union-find component spans all 14
+/// members (>= RB_HINGE_CHAIN_MIN_MEMBERS), world-anchored, path-shaped -
+/// the R33 gate's prize class (the characterization record lives on the R33
+/// stage banner in physics_rigid.blood).
+fn rmd_hinge_chain_world() -> niubee.runtime.RigidWorld {
+    let w = niubee.runtime.rigid_world_new()
+    let i = 0u64
+    while i < 14u64 {
+        assert niubee.runtime.rigid_add_box(mut w, i, v3d(0.0f32, 15.0f32 - i.to_f32(), 0.0f32), v3d(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert niubee.runtime.rigid_add_hinge_joint_world(mut w, 0u64, v3d(0.0f32, 15.5f32, 0.0f32), v3d(0.0f32, 0.0f32, 1.0f32))
+    let j = 1u64
+    while j < 14u64 {
+        assert niubee.runtime.rigid_add_hinge_joint(mut w, j - 1u64, j, v3d(0.0f32, 15.5f32 - j.to_f32(), 0.0f32), v3d(0.0f32, 0.0f32, 1.0f32))
+        j = j + 1u64
+    }
+    return w
+}
+
+/// R33 hinge-chain convergence run: settle to equilibrium, kick the bottom
+/// box at window tick 30 (the jointdeep disturbance idiom - 4 m/s), step the
+/// 500-tick swing window. Returns (vi_max, vi_total, capped_ticks,
+/// peak_anchor_error). The pre-R33 baseline: EVERY tick capped at 80 (the
+/// swing regime's geometric tail - MEASURED final-pass corrections 83-695
+/// micro, the R149/R150 distance-chain plateau band); post-R33: the banded
+/// direct solve lands the component's five-row-per-hinge system exactly and
+/// the no-op exit collects the surplus - MEASURED vi_max 5, capped 0, peak
+/// anchor 0-1 milli. The chain does NOT sleep inside the window (the airborne
+/// swing carries no damping lane - the R26 drift class's timescale), so the
+/// witness pins the ITERATION COLLAPSE + containment, not a settle claim.
+fn rmd_run_hingechain_converge(mut w: niubee.runtime.RigidWorld, dt: f32, g: niubee.runtime.Vec3) -> (u64, u64, u64, f32) {
+    // Settle phase: the equilibrium spawn sleeps; the kick re-enters the
+    // awake swing regime the direct lane governs.
+    let ts = 0u64
+    let settled0 = false
+    while (ts < 600u64) && !settled0 {
+        niubee.runtime.rigid_step(mut w, dt, g)
+        if w.bodies[0].sleeping { settled0 = true }
+        ts = ts + 1u64
+    }
+    let vi_max = 0u64
+    let vi_total = 0u64
+    let capped = 0u64
+    let anchor_peak = 0.0f32
+    let t = 0u64
+    while t < 500u64 {
+        if t == 30u64 {
+            let _k = niubee.runtime.rigid_apply_impulse(mut w, 13u64, v3d(4.0f32, 0.0f32, 0.0f32))
+        }
+        niubee.runtime.rigid_step(mut w, dt, g)
+        let vi = w.last_vel_iters
+        vi_total = vi_total + vi
+        if vi > vi_max { vi_max = vi }
+        if vi >= 80u64 { capped = capped + 1u64 }
+        let ji = 0u64
+        while ji < w.joints.len() {
+            let j = w.joints[ji]
+            let ba = w.bodies[j.a]
+            let pa = niubee.runtime.v3_add(ba.pos, niubee.runtime.quat_rotate(ba.orient, j.la))
+            let pb = v3d(0.0f32, 0.0f32, 0.0f32)
+            if j.b == niubee.runtime.RIGID_JOINT_WORLD {
+                pb = j.lb
+            } else {
+                let bb = w.bodies[j.b]
+                pb = niubee.runtime.v3_add(bb.pos, niubee.runtime.quat_rotate(bb.orient, j.lb))
+            }
+            let ae = niubee.runtime.v3_len(niubee.runtime.v3_sub(pa, pb))
+            if ae > anchor_peak { anchor_peak = ae }
+            ji = ji + 1u64
+        }
+        t = t + 1u64
+    }
+    return (vi_max, vi_total, capped, anchor_peak)
 }
 
 /// R23 jointdeep witness world: a depth-14 hanging chain (world anchor + 14
@@ -2557,6 +2660,32 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_sd = (sd_vimax <= 16u64) && (sd_settled > 0u64) && (sd_settled <= 20u64) && (sd_peak > 0.020f32) && (sd_peak < 0.060f32) && sd_frozen
     say("[rigid] spheredirect_converge vi_max=${sd_vimax} vi_budget=208 vi_total=${sd_vitot} settled_at=${sd_settled} peak_milli=${rmd_milli(sd_peak)} frozen=${sd_frozen} ok=${ok_sd}\n")?
 
+    // 11a3c. R33 hinge-chain banded-direct convergence witness: the gap-list
+    //     #1 post-R152 closure's ECONOMICS face (the next structural class
+    //     physposlane ranked - hinge coincidence + angular rows are wider than
+    //     tridiagonal; p2p + angular rows need banded LDL^T, not Thomas). The
+    //     depth-14 hanging HINGE chain (the jointdeep geometry joined by
+    //     hinges, airborne), kicked at window tick 30: the pre-R33 velocity
+    //     lane ran the 80-pass cap EVERY TICK through the sustained swing
+    //     (MEASURED vi_max 80, final-pass corrections 83-695 micro - the
+    //     R149/R150 distance-chain plateau band; the swing's long-wavelength
+    //     string modes diffusing one hop per GS pass); the R33 banded Cholesky
+    //     direct solve of the component's five-row-per-hinge system collapses
+    //     it to the one-shot + no-op-exit regime - MEASURED vi_max 5, capped
+    //     0/500, peak anchor error 0 milli (the fixed-point-unchanged
+    //     criterion: the exact solve lands the SAME system's equilibrium).
+    //     The chain does NOT sleep inside the window (the airborne swing
+    //     carries no damping lane - the R26 drift class's timescale), so this
+    //     witness pins the ITERATION COLLAPSE + containment, not a settle
+    //     claim. The ok band pins the collapse (vi_max <= 12, capped == 0) so
+    //     a solver revert (80-cap regime) fires it; the grep contract below
+    //     pins the exact printed figures (the warm_econ/jointdeep exact-value
+    //     discipline).
+    let hcw = rmd_hinge_chain_world()
+    let (hc_vimax, hc_vitot, hc_capped, hc_anchor) = rmd_run_hingechain_converge(mut hcw, dt, g_down)
+    let ok_hcw = (hc_vimax <= 12u64) && (hc_capped == 0u64) && (hc_anchor < 0.005f32)
+    say("[rigid] hingechain_converge vi_max=${hc_vimax} vi_total=${hc_vitot} capped=${hc_capped} anchor_milli=${rmd_milli(hc_anchor)} ok=${ok_hcw}\n")?
+
     // 11a4. R26 box-chain drift witness: the awake drift-equilibrium closure
     //     of the disturbed box chain (the gap-list #1 post-R145). The SAME
     //     d14 chain as jointdeep_kick, run over its FULL settling timescale:
@@ -3021,6 +3150,11 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     // (same builder + runner - determinism makes the paths match bit-for-bit).
     let sdw2 = rmd_sphere_chain_world()
     let (_sd2v, _sd2t, _sd2s, _sd2p, _sd2f) = rmd_run_spheredirect_converge(mut sdw2, dt, g_down)
+    // The R33 hinge-chain convergence twin follows the identical schedule
+    // (same builder + settle/kick/window runner - determinism makes the
+    // swing paths match bit-for-bit).
+    let hcw2 = rmd_hinge_chain_world()
+    let (_hc2v, _hc2t, _hc2c, _hc2a) = rmd_run_hingechain_converge(mut hcw2, dt, g_down)
     // The R133 merged-block twin follows the identical schedule (same builder +
     // budget, same settle-break runner - determinism makes the paths match).
     let mcw2 = rmd_merged_chain_world(RMD_MERGED_BUDGET)
@@ -3148,6 +3282,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     if !niubee.runtime.rigid_states_equal(bddw, bddw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(vcw, vcw2) { dual = false }
     if !niubee.runtime.rigid_states_equal(pdw, pdw2) { dual = false }
+    if !niubee.runtime.rigid_states_equal(hcw, hcw2) { dual = false }
     say("[rigid] dual=${dual}\n")?
 
     // 6. Snapshot round-trip: restore the tick-400 stack state into a fresh
@@ -3163,7 +3298,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     let ok_snap = niubee.runtime.rigid_states_equal(rw, sw_frozen)
     say("[rigid] snapshot_replay=${ok_snap}\n")?
 
-    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_jsleep && ok_jointdeep && ok_sph && ok_sd && ok_bdrift && ok_bdd && ok_we && ok_vcp && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj && ok_pld
+    let ok = ok_bounce && ok_coll && ok_stack && ok_cons && dual && ok_snap && ok_box_bounce && ok_box_coll && ok_box_stack && ok_bt && ok_persist && ok_btr && ok_ccd && ok_hinge && ok_chain && ok_jsleep && ok_jointdeep && ok_sph && ok_sd && ok_hcw && ok_bdrift && ok_bdd && ok_we && ok_vcp && ok_merged && ok_croll && ok_cdrop && ok_ccorner && ok_removal && ok_kcarry && ok_krotate && ok_kinf && ok_iwake && ok_rfloater && ok_spring && ok_limit && ok_motor && ok_mhold && ok_isleep && ok_hc && ok_ang && ok_pl && ok_dj && ok_pld
     if ok { say("[rigid] checks green\n")? }
     if !ok { say("[rigid] checks FAILED\n")? }
     0u8

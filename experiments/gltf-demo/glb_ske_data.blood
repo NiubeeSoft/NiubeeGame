@@ -1,0 +1,363 @@
+// --------------------------------------------------------------------
+// Arc C part 27 (skinned CASCADE consumption END-TO-END): the GPU-leg
+// witness suite for experiments/gltf-demo - the shader arc's documented seam
+// post-R152 closes here. compcascade's record: "caster writes cascade maps
+// [done R152] + static cascade consumption [done R109], but skinned-caster ->
+// cascade-RECEIVER modulation through fs_mesh_cascade not directly witnessed".
+// THIS suite witnesses the FULL skinned-shadow pipeline end-to-end on the demo
+// leg: a SKINNED mesh CASTS into the cascade range maps (R152's
+// nh3d_shadow_cascade_render_skin_3d over the compute-written vout) AND a
+// RECEIVER samples those cascade shadow maps through the cascade fragment
+// variant (fs_mesh_casc_uv1 - the kMesh3dCascadeWgsl fs_mesh_cascade body
+// VERBATIM with the gated uv1 albedo) - the skinned-caster -> cascade-RECEIVER
+// modulation, directly observed for the first time on the GPU leg.
+// THE P0 VERDICT (the seam's true shape): a WITNESS gap, NOT a capability gap -
+// both halves exist and are mechanically connected (the skinned cascade caster
+// writes g_3d_shtexc[slot][r] per range; the cascade DRAW branch binds
+// g_3d_shviewc[0][0]/[0][1] into the cascade stage's bindings 3/4), but the
+// combination was never directly witnessed together. NO production code changes:
+// the consumption machinery is pre-existing and correct; this suite is additive
+// witness only. THE SEPARATE CAPABILITY GAP (documented, NOT landed): the SKIN
+// RENDER lane (fs_skin family) samples the SLOT-0 BINARY shadow map only - a
+// SKINNED RECEIVER gets no cascade modulation ("casting != consumption", R152's
+// gap note); closing THAT requires adding cascade consumption to fs_skin (a deep
+// change deferred to its own arc - the feasibility matrix lives in the part-27
+// report). The host-depth-check.sh SECTION SKE carries the parallel STATIC-
+// receiver witness (plain fs_mesh_cascade) with the exact-oracle choreography.
+// SUITE SHAPE (the gdm_cascuv1_render_witnesses carrier VERBATIM - the R142
+// GDG_BU asset's imported pixels bridge to the ATLAS; the receiver draws through
+// nh_draw_mesh_uv1_3d with base_tex_uv1 ON -> the CASCADE-uv1 composition over
+// the RENDERED caster cascade map): the ONLY change vs the BCA suite is the
+// CASTER - the static nh3d_shadow_cascade_render_3d over the stride-32 quad is
+// replaced by the SKINNED cast: the SAME quad geometry re-expressed as the
+// skinning lane's stride-8 vin (pos3/nrm3/uv2 - the cascuv1 caster stream IS
+// already stride-8), single bone0 w=1, identity inverse-bind, IDENTITY pose
+// (vout == vin bit-exact - dyadic-exact LBS), then nh3d_shadow_cascade_render_
+// skin_3d. THE DISCRIMINATION: the DEEP-SHADOW probe (inside the caster
+// footprint) reads BLACK EXACTLY (btex * factor 0 - the skinned caster's cascade
+// shadow reached the receiver) and the DEEP-LIT probe (outside it) reads BLUE
+// EXACTLY (factor 1). THE ABSENT CONTROL: the cascade maps reset ALL-LIT (the
+// set_light invalidation clear) -> the receiver re-draws -> the deep-shadow probe
+// FLIPS to BLUE (the skinned caster's contribution is gone) while the deep-lit
+// probe stays BYTE-IDENTICAL. THE DETERMINISM: re-render + re-draw byte-identical
+// to the discriminated frame. Namespace gltf.demo.gpu VERBATIM (run()'s
+// unqualified calls resolve unchanged); the resolver-budget split follows the
+// R142-R152 glb_*_data.blood precedent (gpu_main.blood carries ONE call
+// statement). HAND-AUTHORED (not generated): every constant below is a
+// dyadic-exact value derived inline (the quad geometry mirrors the cascuv1
+// caster verbatim; the pose is identity - the SK/SKC/SKCD family shape).
+// --------------------------------------------------------------------
+
+namespace gltf.demo.gpu
+
+// The skinned caster's bind-pose vertex stream (stride 8 f32: pos3/nrm3/uv2 -
+// the mesh_flatten format / the skinning lane's vin layout): ONE quad centered
+// (0.3, 0.8, 0.5), half-size 0.3 in x/y, normal +Z, CCW winding seen from +Z
+// (the shadow pipeline's Back/CCW cull keeps it a caster). IDENTICAL world
+// geometry to the BCA suite's static caster (cvx={0,0.6,0.6,0},
+// cvy={0.5,0.5,1.1,1.1}, z=0.5) - re-expressed stride-8 so the skinning compute
+// lane consumes it directly. With L=(0,0,1) the shadow falls straight down
+// spanning world x in [0, 0.6], y in [0.5, 1.1] on the receiver plane z=0.
+pub const SKEC_VERTS: [f32; 32] = [
+    0.0f32, 0.5f32, 0.5f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.6f32, 0.5f32, 0.5f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.6f32, 1.1f32, 0.5f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.1f32, 0.5f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32
+]
+
+// The per-vertex skin attributes (stride 8 f32: w0..w3 then b0..b3): bone0 w=1
+// on every vertex, rigid single-joint weights (the SKCD family shape).
+pub const SKEC_ATTRS: [f32; 32] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32
+]
+
+// The single joint's inverse-bind matrix (column-major 16 f32): identity.
+pub const SKEC_INVBIND: [f32; 16] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 1.0f32
+]
+
+// The index stream (two triangles, BL-BR-TR / BL-TR-TL - the cascuv1 caster
+// winding verbatim).
+pub const SKEC_IDX: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
+
+// Pose: identity (vout == vin bit-exact - dyadic-exact LBS with an identity
+// palette; the SKCD family shape). The skinned caster renders EXACTLY the bind
+// geometry, so the cascade maps hold what the static cascade cast would.
+pub const SKEC_POSE_ID: [f32; 16] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 1.0f32
+]
+
+// Arc C part 27: the SKINNED CASCADE CONSUMPTION end-to-end witness suite.
+// Schedule:
+//   SKE0 the documented default shadow state (volume half 8 / near 8 / far 40 /
+//        eye 24; light lv LAST so the invalidation clear lands whatever the
+//        setters touched) + the carrier state (PBR OFF / MRT OFF / unlit OFF /
+//        albedo WHITE / emission ZERO / mat-alpha 1.0 / every slot route CLEAR)
+//        + the GDG_BU atlas bridge (the imported pixels -> binding 1; the
+//        sampler-set rebuild recaptures the NEW atlas view in every live group).
+//   SKE1 the SKINNED CASCADE CAST: seed the skinning lane with the stride-8
+//        caster stream + bone0-w=1 attrs + identity inverse-bind + identity pose
+//        -> nh3d_shadow_cascade_render_skin_3d(1) renders BOTH cascade ranges
+//        from the compute-written vout (the R152 entry).
+//   SKE2 END-TO-END DISCRIMINATION: the receiver draws through the cascade
+//        fragment variant (cascade knob ON + base_tex_uv1 ON) over the RENDERED
+//        caster cascade map. The DEEP-SHADOW probe (0.3, 0.8, 0 - inside the
+//        caster footprint) reads BLACK EXACTLY (btex * factor 0); the DEEP-LIT
+//        probe (-0.7, 0.8, 0 - outside it) reads BLUE EXACTLY (factor 1). THE
+//        TEETH: a wrong vertex source / silent draw failure leaves the deep-
+//        shadow probe UNshadowed (blue) -> the black oracle fires.
+//   SKE3 ABSENT BYTE-IDENTITY: the cascade maps reset ALL-LIT (the set_light
+//        invalidation clear) -> the receiver re-draws -> the deep-shadow probe
+//        FLIPS to BLUE (the skinned caster's cascade contribution is gone) AND
+//        the deep-lit probe stays BYTE-IDENTICAL across the two frames AND the
+//        whole-frame diff is NONZERO (the footprint really changed).
+//   SKE4 DETERMINISM: re-render the skinned cast + re-draw the receiver ->
+//        byte-identical to SKE2's frame (no state drift; the full clear_first
+//        restart reproduces the frame exactly).
+fn gdm_skecons_suite(vp: niubee.runtime.Mat4, vpv: [f32], lv: [f32], npb_u: u64) -> u8 needs { std.sys.Stdio, niubee.host.NiubeeHost, niubee.host.NiubeeRenderTex, niubee.host.NiubeeRenderLight, niubee.host.NiubeeRender3d, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    // ---- SKE0a. data prep: the self-contained re-import of the R142 GDG_BU
+    // asset (the BCA suite's carrier verbatim): the stride-60 receiver stream +
+    // the imported 64x64 texture (the atlas bridge source). ----
+    let imp_s = niubee.runtime.gltf_import(gltf.demo.gpu.GDG_BU_SCENE_GLB)
+    if !imp_s.ok {
+        gdg_say("[gdg] FAIL skecons import\n")?
+        return 1u8
+    }
+    let wms = niubee.runtime.gltf_world_meshes(imp_s)
+    if wms.len() != 1u64 {
+        gdg_say("[gdg] FAIL skecons mesh-count=${wms.len()}\n")?
+        return 1u8
+    }
+    let ms = wms[0]
+    if ms.vert_n != 4u64 {
+        gdg_say("[gdg] FAIL skecons vert-n=${ms.vert_n}\n")?
+        return 1u8
+    }
+    let ts = imp_s.texs[0]
+    let vss = Vec.new<f32>()
+    let ins = Vec.new<u16>()
+    niubee.runtime.mesh_flatten_uv1(ms, mut vss)
+    niubee.runtime.mesh_indices_u16(ms, mut ins)
+    let lens_a = vss.len() == 60u64 && ins.len() == 6u64
+    let lens_b = ts.w == 64u64 && ts.h == 64u64
+    let lens_ok = lens_a && lens_b
+    if !lens_ok {
+        gdg_say("[gdg] FAIL skecons flatten (verts=${vss.len()} idxs=${ins.len()})\n")?
+        return 1u8
+    }
+    // ---- SKE0b. carrier state (the BCA suite verbatim): PBR OFF + MRT OFF +
+    // UNLIT OFF + albedo WHITE + emission ZERO + mat-alpha 1.0; every slot
+    // route CLEAR; the base route set in SKE2 (the cascade-uv1 composition). ----
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(1i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(2i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_slot_texture_3d(3i32)
+    let mrc_s = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    if mrc_s != 0i32 {
+        gdg_say("[gdg] FAIL skecons material reset\n")?
+        return 1u8
+    }
+    let rpc_s = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+    let mrtn_s = niubee.host.NiubeeDepth3d.nh3d_use_mrt_3d(0)
+    let st_s_a = rpc_s == 0i32 && mrtn_s == 0i32
+    if !st_s_a {
+        gdg_say("[gdg] FAIL skecons knob resets\n")?
+        return 1u8
+    }
+    let src_s_0 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(0i32, 0i32)
+    let src_s_1 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(1i32, 0i32)
+    let src_s_2 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(2i32, 0i32)
+    let src_s_3 = niubee.host.NiubeeDepth3d.nh3d_set_slot_uv1_3d(3i32, 0i32)
+    let src_s_o = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    let src_s_ab = src_s_0 == 0i32 && src_s_1 == 0i32
+    let src_s_cd = src_s_2 == 0i32 && src_s_3 == 0i32
+    let src_s_e = src_s_ab && src_s_cd
+    let src_s_ok = src_s_e && src_s_o == 0i32
+    if !src_s_ok {
+        gdg_say("[gdg] FAIL skecons route clears\n")?
+        return 1u8
+    }
+    // ---- SKE0c. shadow state (the documented volume convention; the light lv
+    // LAST so the invalidation clear lands the map AND any live cascade
+    // textures ALL-LIT whatever the setters touched). ----
+    let sv_s = niubee.host.NiubeeDepth3d.nh3d_shadow_set_volume_3d(8.0f32, 8.0f32, 40.0f32)
+    let sew_s = niubee.host.NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(24.0f32)
+    let slw_s = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    let sh_s_a = sv_s == 0i32 && sew_s == 0i32
+    let sh_s_ok = sh_s_a && slw_s == 0i32
+    if !sh_s_ok {
+        gdg_say("[gdg] FAIL skecons shadow reset\n")?
+        return 1u8
+    }
+    // ---- SKE0d. atlas bridge (the BCA suite verbatim): the imported half-split
+    // pixels bridge to the ATLAS (binding 1; 64*4 = 256 bpr structurally
+    // aligned); the sampler set forces the rebuild recapturing the NEW atlas
+    // view in every live group (the neutral CLAMP+LINEAR enums == today's fixed
+    // convention). ----
+    let ups = niubee.host.NiubeeRenderTex.nh_upload_atlas(ts.rgba.view_of(), ts.w.to_i32(), ts.h.to_i32())
+    if ups != 1 {
+        gdg_say("[gdg] FAIL skecons atlas upload\n")?
+        return 1u8
+    }
+    let crs = niubee.host.NiubeeDepth3d.nh3d_set_atlas_sampler_3d(33071i32, 33071i32, 9985i32, 9985i32)
+    if crs != 0 {
+        gdg_say("[gdg] FAIL skecons sampler rebuild\n")?
+        return 1u8
+    }
+    // ---- SKE1. THE SKINNED CASCADE CAST: seed the skinning lane with the
+    // stride-8 caster stream + bone0-w=1 attrs + identity inverse-bind, pose
+    // identity (vout == vin bit-exact), then render BOTH cascade ranges from the
+    // compute-written vout (the R152 entry - the per-range band view-proj + the
+    // vout vertex source). ----
+    let sk_setup = niubee.host.NiubeeDepth3d.nh3d_compute_skin_setup_3d(gltf.demo.gpu.SKEC_VERTS, 4u64, gltf.demo.gpu.SKEC_ATTRS, gltf.demo.gpu.SKEC_INVBIND, 1u64, gltf.demo.gpu.SKEC_IDX, 6u64)
+    if sk_setup != 0i32 {
+        gdg_say("[gdg] FAIL skecons skin setup\n")?
+        return 1u8
+    }
+    let sk_pose = niubee.host.NiubeeDepth3d.nh3d_compute_skin_pose_3d(gltf.demo.gpu.SKEC_POSE_ID, 1u64)
+    if sk_pose != 0i32 {
+        gdg_say("[gdg] FAIL skecons skin pose\n")?
+        return 1u8
+    }
+    let sk_cast = niubee.host.NiubeeDepth3d.nh3d_shadow_cascade_render_skin_3d(1i32)
+    if sk_cast != 0i32 {
+        gdg_say("[gdg] FAIL skecons skinned cascade cast\n")?
+        return 1u8
+    }
+    // ---- SKE2. END-TO-END DISCRIMINATION: the cascade knob ON (blend 0.5) +
+    // the base route ON -> the receiver draws through the CASCADE-uv1
+    // composition over the RENDERED skinned-caster cascade map. ----
+    let cas_s = niubee.host.NiubeeDepth3d.nh3d_shadow_set_cascade_3d(1i32, 0.5f32)
+    let src_s_f = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(1i32)
+    let st_s_f = cas_s == 0i32 && src_s_f == 0i32
+    if !st_s_f {
+        gdg_say("[gdg] FAIL skecons d2 setup\n")?
+        return 1u8
+    }
+    let amb_s = 0.0f32
+    let rc_s_f1 = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vss.view_of(), ms.vert_n, ins.view_of(), ins.len(), vpv, lv, amb_s, 1)
+    if rc_s_f1 != 0i32 {
+        gdg_say("[gdg] FAIL skecons-d2 draw\n")?
+        return 1u8
+    }
+    let rb_s_f1 = gdm_readback(npb_u)
+    if rb_s_f1.len() != npb_u {
+        gdg_say("[gdg] FAIL skecons-d2 readback\n")?
+        return 1u8
+    }
+    // The probe anchors (world space): the DEEP-SHADOW probe (0.3, 0.8, 0)
+    // inside the caster footprint; the DEEP-LIT probe (-0.7, 0.8, 0) outside it
+    // (x < 0). Both on the receiver plane (view distance 24 -> RANGE 1).
+    let ps_s = gdg_project(vp, niubee.runtime.v3(0.3f32, 0.8f32, 0.0f32), GDG_W, GDG_H)
+    if !ps_s.2 {
+        gdg_say("[gdg] FAIL skecons shadow projection\n")?
+        return 1u8
+    }
+    let pl_s = gdg_project(vp, niubee.runtime.v3(-0.7f32, 0.8f32, 0.0f32), GDG_W, GDG_H)
+    let pl_s_ok = pl_s.2
+    if !pl_s_ok {
+        gdg_say("[gdg] FAIL skecons lit projection\n")?
+        return 1u8
+    }
+    // The spot oracles (gdg_bgra returns (r, g, b)): the deep-shadow probe reads
+    // BLACK EXACTLY (btex * factor 0) and the deep-lit probe reads BLUE EXACTLY
+    // (btex * factor 1 - the GDG_BU right-half texel).
+    let px_s_s = gdg_bgra(rb_s_f1.view_of(), ps_s.0.to_i64(), ps_s.1.to_i64())
+    let px_s_l = gdg_bgra(rb_s_f1.view_of(), pl_s.0.to_i64(), pl_s.1.to_i64())
+    let sp_s_a = px_s_s.0 == 0u8 && px_s_s.1 == 0u8
+    let sp_s_ok = sp_s_a && px_s_s.2 == 0u8
+    let pl_s_a = px_s_l.2 == 255u8 && px_s_l.0 == 0u8
+    let pl_s_ok2 = pl_s_a && px_s_l.1 == 0u8
+    let spot_ok = sp_s_ok && pl_s_ok2
+    gdg_say("[gdg] skecons-disc=${spot_ok} shadow=(${px_s_s.0},${px_s_s.1},${px_s_s.2}) lit=(${px_s_l.0},${px_s_l.1},${px_s_l.2})\n")?
+    if !spot_ok {
+        gdg_say("[gdg] FAIL skecons-disc (the skinned caster's cascade shadow did not reach the receiver)\n")?
+        return 1u8
+    }
+    // ---- SKE3. ABSENT BYTE-IDENTITY: the cascade maps reset ALL-LIT (the
+    // set_light invalidation clear - the SAME value still clears; the policy
+    // extends to live cascade textures). The receiver re-draws over the ALL-LIT
+    // maps -> factor 1.0 EVERYWHERE -> the deep-shadow probe FLIPS to BLUE (the
+    // skinned caster's contribution is GONE) while the deep-lit probe stays
+    // BYTE-IDENTICAL and the whole-frame diff is NONZERO (the footprint really
+    // changed). THE TEETH: if the cascade maps still held the skinned caster's
+    // shadow, the deep-shadow probe would stay black -> the flip oracle fires. ----
+    let slw_s2 = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    if slw_s2 != 0i32 {
+        gdg_say("[gdg] FAIL skecons d3 cascade reset\n")?
+        return 1u8
+    }
+    let rc_s_f2 = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vss.view_of(), ms.vert_n, ins.view_of(), ins.len(), vpv, lv, amb_s, 1)
+    if rc_s_f2 != 0i32 {
+        gdg_say("[gdg] FAIL skecons-d3 draw\n")?
+        return 1u8
+    }
+    let rb_s_f2 = gdm_readback(npb_u)
+    if rb_s_f2.len() != npb_u {
+        gdg_say("[gdg] FAIL skecons-d3 readback\n")?
+        return 1u8
+    }
+    let px_s_a2 = gdg_bgra(rb_s_f2.view_of(), ps_s.0.to_i64(), ps_s.1.to_i64())
+    let px_s_l2 = gdg_bgra(rb_s_f2.view_of(), pl_s.0.to_i64(), pl_s.1.to_i64())
+    let flip_a = px_s_a2.2 == 255u8 && px_s_a2.0 == 0u8
+    let flip_ok = flip_a && px_s_a2.1 == 0u8
+    let lit_same_a = px_s_l2.2 == px_s_l.2 && px_s_l2.0 == px_s_l.0
+    let lit_same = lit_same_a && px_s_l2.1 == px_s_l.1
+    let fd_s = gdm_framediff(rb_s_f1.view_of(), rb_s_f2.view_of(), npb_u)
+    let absent_ab = flip_ok && lit_same
+    let absent_ok = absent_ab && fd_s > 0u64
+    gdg_say("[gdg] skecons-absent=${absent_ok} flipped=(${px_s_a2.0},${px_s_a2.1},${px_s_a2.2}) lit-same=${lit_same} framediff=${fd_s}\n")?
+    if !absent_ok {
+        gdg_say("[gdg] FAIL skecons-absent (the cascade reset did not remove the skinned caster's shadow)\n")?
+        return 1u8
+    }
+    // ---- SKE4. DETERMINISM: re-render the skinned cascade cast (identity pose)
+    // + re-draw the receiver -> BYTE-IDENTICAL to SKE2's frame (the full
+    // clear_first restart reproduces the frame exactly; no state drift). ----
+    let sk_cast2 = niubee.host.NiubeeDepth3d.nh3d_shadow_cascade_render_skin_3d(1i32)
+    if sk_cast2 != 0i32 {
+        gdg_say("[gdg] FAIL skecons d4 re-cast\n")?
+        return 1u8
+    }
+    let rc_s_h = niubee.host.NiubeeRender3d.nh_draw_mesh_uv1_3d(vss.view_of(), ms.vert_n, ins.view_of(), ins.len(), vpv, lv, amb_s, 1)
+    if rc_s_h != 0i32 {
+        gdg_say("[gdg] FAIL skecons-d4 draw\n")?
+        return 1u8
+    }
+    let rb_s_h = gdm_readback(npb_u)
+    if rb_s_h.len() != npb_u {
+        gdg_say("[gdg] FAIL skecons-d4 readback\n")?
+        return 1u8
+    }
+    let fd_s_det = gdm_framediff(rb_s_f1.view_of(), rb_s_h.view_of(), npb_u)
+    let det_ok = fd_s_det == 0u64
+    gdg_say("[gdg] skecons-det=${det_ok} framediff=${fd_s_det}\n")?
+    if !det_ok {
+        gdg_say("[gdg] FAIL skecons-det (re-render + re-draw drifted from the discriminated frame)\n")?
+        return 1u8
+    }
+    // ---- Terminal hygiene (the BCA suite verbatim): cascade OFF + the base
+    // route clear + the carrier state restored + the atlas-sampler override
+    // cleared + the shadow map back to ALL-LIT (the house convention - the
+    // process ends clean). ----
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_cascade_3d(0i32, 0.5f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_base_tex_uv1_3d(0i32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_unlit_3d(0i32)
+    let _ = gdm_set_mat(1.0f32, 1.0f32, 1.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 0i32, 1.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_set_material_pbr_3d(0)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_clear_atlas_sampler_3d()
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_volume_3d(8.0f32, 8.0f32, 40.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_eye_dist_3d(24.0f32)
+    let _ = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(lv)
+    gdg_say("[gdg] skecons-witnesses green\n")?
+    return 0u8
+}

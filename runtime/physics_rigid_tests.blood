@@ -8819,3 +8819,203 @@ test "rigid: R30 velocity-loop convergence collapse - the direct-solve lane zero
         si = si + 1u64
     }
 }
+
+// ============================================================================
+// R33 HINGE-CHAIN BANDED DIRECT SOLVER - the velocity-lane landing's
+// convergence-collapse witness (the physics gap-list #1 post-R152). The
+// characterization + scheme record lives on the R33 stage banner in
+// physics_rigid.blood; this test pins the ENGINE-level collapse on the prize
+// class: the depth-14 hanging hinge chain's gravity sustained-swing regime -
+// MEASURED pre-R33: 80-pass cap EVERY tick (vi_max 80, the early exit never
+// firing, final-pass corrections 83-695 micro - the R149/R150 distance-chain
+// plateau band), the swing's long-wavelength string modes diffusing one hop
+// per GS pass. Post-R33: the banded direct solve lands the component's five-
+// row-per-hinge system exactly at the phase-2a head; the no-op exit collects
+// the surplus - MEASURED: vi_max 5, capped 0/500, final-pass correction 0.0
+// on EVERY tick. The teeth: reverting the solver returns the 80-cap regime
+// and fires every band below; breaking the factorization (band envelope /
+// pivot guard / application sign) fires the containment or determinism faces.
+// ============================================================================
+
+/// R33 hinge-chain world builder: a depth-14 hanging chain (world anchor + 14
+/// boxes at exact rest spacing - the jointdeep geometry verbatim) joined by
+/// HINGES: a world hinge above body 0 (anchor 0.5 above its center - the
+/// pendulum lever) and body-body hinges at the shared-face midpoints (z-axis
+/// - the planar swing class). NO ground: the chain stays AIRBORNE through the
+/// swing window (MEASURED contacts_max=0 over 500 post-kick ticks), so the
+/// isolation gate's contact-free face holds and the component takes the
+/// direct lane every tick. The union-find component spans all 14 members
+/// (>= RB_HINGE_CHAIN_MIN_MEMBERS), world-anchored, path-shaped (<= 2 hinges
+/// per member) - the R33 gate's prize class.
+fn rbt_hinge_chain_world() -> RigidWorld {
+    let w = rigid_world_new()
+    let i = 0u64
+    while i < 14u64 {
+        assert rigid_add_box(mut w, i, v3(0.0f32, 15.0f32 - i.to_f32(), 0.0f32), v3(0.25f32, 0.25f32, 0.25f32), 1.0f32, 0.0f32, 0.5f32, 1.0f32)
+        i = i + 1u64
+    }
+    assert rigid_add_hinge_joint_world(mut w, 0u64, v3(0.0f32, 15.5f32, 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+    let j = 1u64
+    while j < 14u64 {
+        assert rigid_add_hinge_joint(mut w, j - 1u64, j, v3(0.0f32, 15.5f32 - j.to_f32(), 0.0f32), v3(0.0f32, 0.0f32, 1.0f32))
+        j = j + 1u64
+    }
+    return w
+}
+
+test "rigid: R33 hinge-chain banded direct solver collapses the deep-chain swing-regime velocity tail" {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Twin A: the witness schedule (settle, kick at window tick 30 - the
+    // jointdeep disturbance idiom) with the observer ON. Twin A2: its
+    // determinism twin (the equality below covers the corr lane too). Twin B:
+    // the observer OFF - the neutrality face (the recording reads state only;
+    // stepping must stay bit-identical).
+    let wa = rbt_hinge_chain_world()
+    let wa2 = rbt_hinge_chain_world()
+    let wb = rbt_hinge_chain_world()
+    wa.vel_corr_watch = true
+    wa2.vel_corr_watch = true
+    // Settle phase: the equilibrium spawn sleeps; the kick re-enters the
+    // awake swing regime the direct lane governs.
+    let ts = 0u64
+    let settled0 = false
+    while (ts < 600u64) && !settled0 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        rigid_step(mut wb, dt, g)
+        assert rigid_states_equal(wa, wa2)
+        if wa.bodies[0].sleeping { settled0 = true }
+        ts = ts + 1u64
+    }
+    let capped = 0u64
+    let max_viters = 0u64
+    let corr_max = 0.0f32
+    let anchor_max = 0.0f32
+    let contacts_max = 0u64
+    let lam_max = 0.0f32
+    let perp_max = 0.0f32
+    let neutral = true
+    let t = 0u64
+    while t < 500u64 {
+        if t == 30u64 {
+            // The kick carries an OUT-OF-PLANE component (z against the z-axis
+            // hinges): the planar swing leaves the angular rows STRUCTURALLY
+            // IDLE ((omega_b - omega_a) . t1/t2 = 0 identically for planar
+            // motion - the all-z witness class cannot observe an angular-row
+            // factorization break), so the spatial component excites them and
+            // the perp_max face below carries the real teeth (MEASURED: 64-70
+            // micro rad/s at the Tikhonov floor with the correct landing; an
+            // application-sign mutation feeds back exponentially and fires it).
+            let _k1 = rigid_apply_impulse(mut wa, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+            let _k2 = rigid_apply_impulse(mut wa2, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+            let _k3 = rigid_apply_impulse(mut wb, 13u64, v3(4.0f32, 0.0f32, 2.5f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wa2, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step (house discipline).
+        assert rigid_states_equal(wa, wa2)
+        // Neutrality face: the observer changes NO solver state.
+        if !rbt_bodies_same(wa, wb) { neutral = false }
+        if wa.last_vel_iters >= 80u64 { capped = capped + 1u64 }
+        if wa.last_vel_iters > max_viters { max_viters = wa.last_vel_iters }
+        let c = wa.last_vel_corr
+        if c > corr_max { corr_max = c }
+        if wa.last_contacts > contacts_max { contacts_max = wa.last_contacts }
+        // Anchor-coincidence containment + accumulator non-vacuity (the
+        // direct lane writes the lam slots during the transient).
+        let ji = 0u64
+        while ji < wa.joints.len() {
+            let j = wa.joints[ji]
+            let ba = wa.bodies[j.a]
+            let pa = v3_add(ba.pos, quat_rotate(ba.orient, j.la))
+            let var_pb = v3(0.0f32, 0.0f32, 0.0f32)
+            if j.b == RIGID_JOINT_WORLD {
+                var_pb = j.lb
+            } else {
+                let bb = wa.bodies[j.b]
+                var_pb = v3_add(bb.pos, quat_rotate(bb.orient, j.lb))
+            }
+            let ae = v3_len(v3_sub(pa, var_pb))
+            if ae > anchor_max { anchor_max = ae }
+            // The ANGULAR-ROW residual face (the factorization-correctness
+            // guard): the relative angular velocity's PERPENDICULAR component
+            // (the hinge allows only axis-relative rotation; the direct solve
+            // lands the angular rows at the Tikhonov floor - MEASURED 0 micro
+            // rad/s over the window; an application-sign mutation returns the
+            // O(0.1-10) rad/s class and fires the band below).
+            let ba2 = wa.bodies[j.a]
+            let wa_v = if ba2.sleeping { v3(0.0f32, 0.0f32, 0.0f32) } else { ba2.ang_vel }
+            let wb_v = v3(0.0f32, 0.0f32, 0.0f32)
+            if j.b != RIGID_JOINT_WORLD {
+                let bb2 = wa.bodies[j.b]
+                if !bb2.sleeping { wb_v = bb2.ang_vel }
+            }
+            let rel = v3_sub(wb_v, wa_v)
+            let par = v3_scale(j.axis, v3_dot(rel, j.axis))
+            let perp = v3_len(v3_sub(rel, par))
+            if perp > perp_max { perp_max = perp }
+            let li = 0u64
+            while li < 5u64 {
+                let al = std.f32.abs(j.lam[li])
+                if al > lam_max { lam_max = al }
+                li = li + 1u64
+            }
+            ji = ji + 1u64
+        }
+        t = t + 1u64
+    }
+    // Collapse face 1: NO tick runs the ceiling anywhere in the window (pre-
+    // R33: EVERY tick capped at 80 - the swing regime's geometric tail; post-
+    // R33: the one-shot banded solve converges inside any sane budget and the
+    // EXISTING no-op exit collects the surplus).
+    assert capped == 0u64
+    // Collapse face 2: the per-tick iteration ceiling. MEASURED max 9 (the
+    // spatial kick's transient resolves in the one-shot + residue-collection
+    // + no-op-exit regime; settled/sleeping ticks pay vi=1). The bound carries
+    // ~1.8x margin over the measured extreme and fires loudly on a revert (the
+    // geometric tail returns 80).
+    assert max_viters <= 16u64
+    // Collapse face 3: the plateau is GONE. MEASURED final-pass correction
+    // 0.0 on EVERY tick (the final pass is a pure no-op - the direct solve's
+    // deltas land in the earlier passes and the RB_BLOCK_DELTA_EPS deadband
+    // collects the regularization residue). Anything at or above 1e-6 here
+    // means the geometric tail is back (the pre-R33 band was 83-695 micro).
+    assert corr_max < 1.0e-6f32
+    // Containment face: the anchor coincidence stays contained through the
+    // swing (MEASURED max 1 milli - the position lane's slop-class residual;
+    // the velocity lane's exact landing feeds it a cleaner trajectory than
+    // the GS approximation did).
+    assert anchor_max < 0.005f32
+    // The angular-row correctness face: the relative perpendicular rate stays
+    // at the Tikhonov floor (MEASURED 64-70 micro rad/s with the spatial kick
+    // exciting the rows; the band carries ~140x margin over the measured
+    // extreme AND fires on an application-sign mutation - the exponential
+    // feedback returns the O(0.1-10) rad/s class within a handful of passes;
+    // the prop lanes' alternating-axis seeds carry the same teeth independently).
+    assert perp_max < 0.01f32
+    // Scene invariant: the chain stays AIRBORNE (the isolation gate's
+    // contact-free face; a ground touch would disqualify the component and
+    // shift the window's economics - the witness pins the measured scene).
+    assert contacts_max == 0u64
+    // Non-vacuity: the direct lane genuinely loaded the accumulator slots
+    // during the transient (MEASURED max ~5 impulse units - the physical
+    // anchor-row scale, the R150 PART 1(b) class).
+    assert lam_max > 1.0e-3f32
+    // The neutrality face held every step.
+    assert neutral
+    // The snapshot-lane face: the observer config + reading ride
+    // snapshot/restore (replay identity - the R30 template verbatim).
+    let snap = rigid_snapshot(wa)
+    let wr = rigid_world_new()
+    rigid_restore(mut wr, snap)
+    assert rigid_states_equal(wr, wa)
+    let si = 0u64
+    while si < 5u64 {
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wr, dt, g)
+        assert rigid_states_equal(wa, wr)
+        si = si + 1u64
+    }
+}
