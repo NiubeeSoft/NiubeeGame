@@ -1595,6 +1595,35 @@ int nh3d_set_material_3d(float ar, float ag, float ab, float metallic, float rou
     return nh3d_set_material(&h, ar, ag, ab, metallic, roughness);
 }
 
+/// Round 112: configure the GPU-lane EMISSION triplet (module state; DEFAULTS
+/// ZERO - byte-inert until called; closes the R108 PBR-arc residual by exposing
+/// mat_shade_pbr:199's "+emission convention" GPU-side). Consumed by the PBR
+/// pipeline variant only. DOMAIN (mirrors the CPU contract EXACTLY): ANY finite
+/// value accepted - PASS-THROUGH with NO clamp (material.blood:199 adds the raw
+/// f32 fields verbatim; negative/>1 shade verbatim, the UNORM store clamps -
+/// DIFFERENT from metallic/roughness, which pbr_shade:121-122 clamps). Sibling
+/// entry (additive-only discipline - no existing signature changes). NO
+/// invalidation clear (consumption, not contents). Returns 0 on success, 1 on
+/// refusal (unready host, non-finite component). Same g_ctx fill shape as the
+/// round-107 wrappers above (FIELD-NAME NOTE, the round-102 lesson: this mac
+/// context carries ow/oh, cast to u32 - the Windows context uses client_w/
+/// client_h instead); the sign-off contract lives in render3d_common.h's PBR
+/// section. ADDITIVE ONLY - no existing symbol changes.
+int nh3d_set_material_emission_3d(float er, float eg, float eb) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = (uint32_t)g_ctx.ow;
+    h.height = (uint32_t)g_ctx.oh;
+    return nh3d_set_material_emission(&h, er, eg, eb);
+}
+
 /// Round 107: the GPU-lane PBR opt-in knob (module state; DEFAULT OFF = the
 /// round-100..104 Lambert+shadow pipeline everywhere, byte-identical). enabled:
 /// 0 = off, 1 = on (other values refused); while ON the PBR pipeline variant

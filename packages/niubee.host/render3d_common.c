@@ -356,13 +356,20 @@ static int g_3d_mat_on = 0;                                    // PBR knob (defa
 static float g_3d_mat_alb[3] = { NH3D_MAT_ALB_DEF_R, NH3D_MAT_ALB_DEF_G, NH3D_MAT_ALB_DEF_B };
 static float g_3d_mat_m = NH3D_MAT_METALLIC_DEF;               // metallic (shader-clamped [0,1])
 static float g_3d_mat_r = NH3D_MAT_ROUGHNESS_DEF;              // roughness (shader-clamped [0,1])
+// R112: the emission triplet (mat_shade_pbr:199's parity term). DEFAULTS ZERO -
+// the additive term x 0 is byte-inert until a consumer calls
+// nh3d_set_material_emission (the neutrality level-(b) proof lives in section T
+// of scripts/host-depth-check.sh). PASS-THROUGH domain like albedo (the CPU
+// kernel adds the raw f32 fields verbatim - no clamp exists to mirror); the
+// setter refuses non-finite values first (the nh3d_set_material convention).
+static float g_3d_mat_em[3] = { 0.0f, 0.0f, 0.0f };
 // Main-pipeline PBR variant (lazy; the DEFAULT pipeline g_3d_pipe is untouched
 // and its shader module is never recompiled - the round-103 variant-isolation
 // precedent):
 static int g_3d_pbr_ready = 0;
 static WGPURenderPipeline g_3d_pipe_pbr = NULL;
 static WGPUBindGroup g_3d_pbgb = NULL;
-static WGPUBuffer g_3d_matub = NULL;             // 48B uniform: twelve plain f32 fields (MatU)
+static WGPUBuffer g_3d_matub = NULL;             // 64B uniform: sixteen plain f32 fields (MatU; R112 grew it with er/eg/eb)
 // Post-round-104 discipline: the PBR bind group CAPTURES g_3d_shview (binding
 // 3 - the shadow factor composes with PBR, deviation W2), so its layout is
 // stored here and its bind group joins the resize rebuild list (nh3d_rebind_pbr).
@@ -717,15 +724,16 @@ static int nh3d_draw_mesh_slot(const Nh3dHost *h, const float *verts, uint64_t n
         }
         float cam[3];
         if (!nh3d_vp_cam(view_proj, cam)) return 1;
-        // MatU upload order matches the WGSL struct EXACTLY (twelve plain f32
+        // MatU upload order matches the WGSL struct EXACTLY (sixteen plain f32
         // fields - the FogP no-padding-trap pattern): ar@0 ag@4 ab@8 pad@12,
         // metallic@16 roughness@20 pad@24 pad@28, camx@32 camy@36 camz@40
-        // pad@44 (48 bytes total).
-        float mu[12];
+        // pad@44, er@48 eg@52 eb@56 pad@60 (64 bytes total - the R112 growth).
+        float mu[16];
         mu[0] = g_3d_mat_alb[0]; mu[1] = g_3d_mat_alb[1]; mu[2] = g_3d_mat_alb[2]; mu[3] = 0.0f;
         mu[4] = g_3d_mat_m;      mu[5] = g_3d_mat_r;      mu[6] = 0.0f;             mu[7] = 0.0f;
         mu[8] = cam[0];          mu[9] = cam[1];          mu[10] = cam[2];           mu[11] = 0.0f;
-        wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 48u);
+        mu[12] = g_3d_mat_em[0]; mu[13] = g_3d_mat_em[1]; mu[14] = g_3d_mat_em[2];   mu[15] = 0.0f;
+        wgpuQueueWriteBuffer(h->queue, g_3d_matub, 0, mu, 64u);
     } else if (g_3d_shl_casc_on[slot]) {
         // Round 109 cascade opt-in (PRECEDENCE over PCF - documented in
         // render3d_common.h): when the NAMED slot's cascade knob is ON, draw
@@ -2115,7 +2123,7 @@ static WGPUBindGroup nh3d_rebind_pbr(const Nh3dHost *h, WGPUTextureView nview) {
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = nview };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
-    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_matub, .offset = 0, .size = 48 };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_matub, .offset = 0, .size = 64 };
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout = g_3d_pbr_blay; bgd.entries = ge; bgd.entryCount = 7;
@@ -3327,13 +3335,15 @@ static const char kMesh3dPbrWgsl[] =
     "struct VsOut { @builtin(position) clip: vec4f, @location(0) nrm: vec3f, @location(1) uv: vec2f, @location(2) lsp: vec4f, @location(3) pos: vec3f };\n"
     "struct VP { m: mat4x4f, lvp: mat4x4f, light: vec3f, ambient: f32 };\n"
     "struct BiasU { bias: f32 };\n"
-    // MatU: twelve plain f32 fields (the FogP no-padding-trap pattern; offsets
-    // 0..44, size 48 - the C-side upload order matches exactly): material
-    // albedo/metallic/roughness + the extracted camera position (deviation W5).
+    // MatU: sixteen plain f32 fields (the FogP no-padding-trap pattern; offsets
+    // 0..60, size 64 - the C-side upload order matches exactly): material
+    // albedo/metallic/roughness + the extracted camera position (deviation W5)
+    // + the R112 emission triplet (er/eg/eb - the mat_shade_pbr:199 parity term).
     "struct MatU {\n"
     "  ar: f32, ag: f32, ab: f32, pad0: f32,\n"
     "  metallic: f32, roughness: f32, pad1: f32, pad2: f32,\n"
     "  camx: f32, camy: f32, camz: f32, pad3: f32,\n"
+    "  er: f32, eg: f32, eb: f32, pad4: f32,\n"
     "};\n"
     "@group(0) @binding(0) var<uniform> vp: VP;\n"
     // Bindings 1/2 (atlas/sampler) stay declared and bound for layout symmetry
@@ -3367,6 +3377,12 @@ static const char kMesh3dPbrWgsl[] =
     "    let m = clamp(matu.metallic, 0.0, 1.0);\n"
     "    let r = clamp(matu.roughness, 0.0, 1.0);\n"
     "    let base = vec3f(matu.ar, matu.ag, matu.ab);\n"
+    // R112 emission vector - mat_shade_pbr:199's per-channel addition term
+    // (c.x + m.emission_r etc.). PASS-THROUGH: NO clamp here, mirroring the CPU
+    // contract EXACTLY (material.blood:199 adds the raw f32 fields verbatim -
+    // negative/>1 values shade verbatim and the UNORM store clamps, the Q5
+    // documented class); the C-side setter refuses non-finite values first.
+    "    let emv = vec3f(matu.er, matu.eg, matu.eb);\n"
     // View direction (deviation W5): per-pixel reconstruction from the extracted
     // camera position (MatU.cam*) minus the fragment's object-space position.
     // Light (deviation W6, sw3d precedent): the per-draw uniform serves BOTH
@@ -3381,7 +3397,9 @@ static const char kMesh3dPbrWgsl[] =
     // would sit exactly AT the camera position); kept as defense mirroring the
     // CPU degenerate table.
     "    if (dot(i.nrm, i.nrm) <= 0.0 || dot(vraw, vraw) <= 0.0 || dot(lraw, lraw) <= 0.0) {\n"
-    "        return vec4f(base, 1.0);\n"
+    // R112: emission rides EVERY return path exactly like mat_shade_pbr:199
+    // adds it to EVERY pbr_shade return (here: base-color fallback + em).
+    "        return vec4f(base + emv, 1.0);\n"
     "    }\n"
     "    let n = normalize(i.nrm);\n"
     "    let v = normalize(vraw);\n"
@@ -3391,14 +3409,18 @@ static const char kMesh3dPbrWgsl[] =
     // Facing guard - material.blood:136 (backface or edge-on -> zero; the spec
     // denominator 4*N.L*N.V would divide by zero without it).
     "    if (nol <= 0.0 || nov <= 0.0) {\n"
-    "        return vec4f(0.0, 0.0, 0.0, 1.0);\n"
+    // R112: the CPU lane returns v3(0+er, 0+eg, 0+eb) here (:136 zero + :199
+    // addition); IEEE 0.0+x == x for every finite x (the -0.0 sign case is
+    // erased by the UNORM store anyway), so emv alone is byte-identical.
+    "        return vec4f(emv, 1.0);\n"
     "    }\n"
     "    let hraw = v + l;\n"
     // H-degenerate defense - material.blood:140-143 (V == -L forces N.V = -N.L,
     // unreachable after the facing guard; kept with a diffuse-only result).
     "    if (dot(hraw, hraw) == 0.0) {\n"
     "        let d = base * ((1.0 - m) * nol);\n"
-    "        return vec4f(d * vp.light, 1.0);\n"
+    // R112: diffuse-only result + em (SAME op order as :141-142 then :199).
+    "        return vec4f(d * vp.light + emv, 1.0);\n"
     "    }\n"
     "    let h = normalize(hraw);\n"
     "    let noh = dot(n, h);\n"
@@ -3415,7 +3437,9 @@ static const char kMesh3dPbrWgsl[] =
     // N.H == 1) -> documented base-color fallback, pinned).
     "    let den = nohc * nohc * (a2 - 1.0) + 1.0;\n"
     "    if (den <= 0.0) {\n"
-    "        return vec4f(base, 1.0);\n"
+    // R112: mirror-delta base-color fallback + em (same op order as :156-157
+    // then :199).
+    "        return vec4f(base + emv, 1.0);\n"
     "    }\n"
     "    let PI: f32 = 3.14159265;\n"
     "    let d_ggx = a2 / (PI * den * den);\n"
@@ -3456,7 +3480,14 @@ static const char kMesh3dPbrWgsl[] =
     "    let su = vec2f(i.lsp.x * 0.5 + 0.5, 0.5 - i.lsp.y * 0.5);\n"
     "    let sh = textureSampleCompare(shadow_tex, csamp, su, i.lsp.z - biasu.bias);\n"
     "    let c = (base * vp.ambient + lit) * sh;\n"
-    "    return vec4f(c, 1.0);\n"
+    // R112 (deviation W7): emission ADDS AFTER the host-lane composition -
+    // unshadowed and unfloored, mirroring mat_shade_pbr:199 which adds emission
+    // AFTER pbr_shade returns (the CPU lane has no shadow/ambient inputs to the
+    // kernel, so its emission is outside everything too; self-emissive light is
+    // physically unshadowed). At the witness scenes' all-lit map (factor 1.0)
+    // and ambient 0 the output reduces to lit + emv - the bare kernel plus the
+    // parity term, SAME left-to-right op order as the oracle's kernel+em.
+    "    return vec4f(c + emv, 1.0);\n"
     "}\n";
 
 /// Round 107: extract the CAMERA POSITION from a view-proj matrix (column-major
@@ -3506,8 +3537,9 @@ static int nh3d_vp_cam(const float *vp, float *out) {
     return 1;
 }
 
-/// Round 107: lazy one-time setup of the MAIN-pipeline PBR variant (48-byte
-/// MatU uniform buffer, bind group layout - bindings 0-4 MIRROR the main
+/// Round 107: lazy one-time setup of the MAIN-pipeline PBR variant (64-byte
+/// MatU uniform buffer - R112 grew it from 48 with the er/eg/eb emission
+/// triplet, bind group layout - bindings 0-4 MIRROR the main
 /// pipeline's, binding 5 adds the MatU uniform, binding 6 the shared BiasU
 /// uniform - plus pipeline layout, shader module from kMesh3dPbrWgsl, render
 /// pipeline with the fs_mesh_pbr fragment entry, and a bind group reusing the
@@ -3526,10 +3558,12 @@ static int nh3d_pbr_ensure(const Nh3dHost *h) {
     // (fail closed on creation failure - same class as above; the round-103
     // cross-lane NULL-buffer trap cannot reach it).
     if (!nh3d_biasub_ensure(h)) return 0;
-    // MatU uniform buffer (48B: twelve plain f32 fields - the FogP
-    // no-padding-trap pattern; the C-side upload order matches exactly).
+    // MatU uniform buffer (64B: sixteen plain f32 fields - the FogP
+    // no-padding-trap pattern; the C-side upload order matches exactly; the
+    // R112 growth appended er/eg/eb/pad at offsets 48..60 - the binding-5
+    // entry size follows in BOTH bind-group creation sites below).
     WGPUBufferDescriptor bd = WGPU_BUFFER_DESCRIPTOR_INIT;
-    bd.size = 48;
+    bd.size = 64;
     bd.usage = WGPUBufferUsage_Uniform | WGPUBufferUsage_CopyDst;
     g_3d_matub = wgpuDeviceCreateBuffer(h->device, &bd);
     if (g_3d_matub == NULL) return 0;
@@ -3624,7 +3658,7 @@ static int nh3d_pbr_ensure(const Nh3dHost *h) {
     ge[2] = (WGPUBindGroupEntry){ .binding = 2, .sampler = h->sampler };
     ge[3] = (WGPUBindGroupEntry){ .binding = 3, .textureView = g_3d_shview };
     ge[4] = (WGPUBindGroupEntry){ .binding = 4, .sampler = g_3d_svsamp };
-    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_matub, .offset = 0, .size = 48 };
+    ge[5] = (WGPUBindGroupEntry){ .binding = 5, .buffer = g_3d_matub, .offset = 0, .size = 64 };
     ge[6] = (WGPUBindGroupEntry){ .binding = 6, .buffer = g_3d_biasub, .offset = 0, .size = 8 };
     WGPUBindGroupDescriptor bgd = WGPU_BIND_GROUP_DESCRIPTOR_INIT;
     bgd.layout = blay; bgd.entries = ge; bgd.entryCount = 7;
@@ -3657,6 +3691,33 @@ int nh3d_set_material(const Nh3dHost *h, float ar, float ag, float ab,
     g_3d_mat_alb[2] = ab;
     g_3d_mat_m = metallic;
     g_3d_mat_r = roughness;
+    return 0;
+}
+
+int nh3d_set_material_emission(const Nh3dHost *h, float er, float eg, float eb) {
+    // R112: the GPU-lane EMISSION triplet (closes the R108 PBR-arc residual -
+    // mat_shade_pbr:199's "+emission convention" was unreachable GPU-side).
+    // Fail-closed validation BEFORE any state mutation or GPU work (the
+    // nh3d_set_material convention: a refusal leaves the module state
+    // byte-identical and touches no resource; the behavioral no-mutation proof
+    // lives in scripts/host-depth-check.sh section T). DOMAIN (documented,
+    // mirroring the CPU contract EXACTLY): emission accepts ANY FINITE value -
+    // PASS-THROUGH with NO clamp, because material.blood:199 adds the raw f32
+    // fields verbatim (v3(c.x + m.emission_r, ...)) - negative/>1 components
+    // shade verbatim on both lanes and the UNORM store clamps (the Q5
+    // documented class; the probe pinned out(2,-1,0.5) -> (255,0,255)). This
+    // DIFFERS from metallic/roughness (shader-clamped because pbr_shade:121-122
+    // clamps them) - emission has NO kernel-side clamp to mirror. NON-FINITE
+    // values refuse closed (isfinite catches NaN/inf - the house setter
+    // convention; the CPU lane's NaN pass-through stays CPU-side only, the same
+    // documented divergence class as nh3d_set_material). NO invalidation clear
+    // (consumption, not contents - the R103/R104 rationale). Returns 0 on
+    // success, 1 on refusal. Single-threaded-main assumption matches the lane.
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (!isfinite(er) || !isfinite(eg) || !isfinite(eb)) return 1;
+    g_3d_mat_em[0] = er;
+    g_3d_mat_em[1] = eg;
+    g_3d_mat_em[2] = eb;
     return 0;
 }
 

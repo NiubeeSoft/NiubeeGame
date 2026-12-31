@@ -359,6 +359,110 @@
 #          light_x 3.395 within [1.513, 3.454] - whose texel correctly held the
 #          occluder's depth). CAP-BIT DECISION: NO new capability bit (documented
 #          in render3d_common.h's cascade section).
+#          ROUND 112 EXTENSION (GPU-LANE EMISSION PARITY - closes the R108
+#          PBR-arc residual): section T runs LAST (R101-R109 neutrality
+#          convention). The CPU lane's mat_shade_pbr (runtime/material.blood
+#          :193-200) adds the emission triplet PER CHANNEL AFTER the pbr_shade
+#          sum (v3(c.x + m.emission_r, ...) at :199) - NO clamp, NO guard, on
+#          EVERY kernel return path; the GPU lane carried no emission field
+#          anywhere (the R108 residual: "mat_shade_pbr's +emission convention
+#          unreachable GPU-side"). The fix: a SIBLING setter entry
+#          (nh3d_set_material_emission_3d / hd_set_material_emission - additive-
+#          only discipline, no existing signature changes; module state, DEFAULT
+#          ZERO = inert until used) + the fs_mesh_pbr W7 term (emission added
+#          PER CHANNEL AFTER the host-lane composition on EVERY return path -
+#          unshadowed/unfloored, mirroring the CPU lane's outside-everything
+#          addition; self-emissive light is physically unshadowed) + the MatU
+#          uniform growth 48B -> 64B (sixteen plain f32 fields; er@48 eg@52
+#          eb@56 pad@60 - the FogP no-padding-trap pattern continues; binding 5
+#          UNCHANGED, same buffer object, larger size in BOTH bind-group
+#          creation sites; the VP 144B layout untouched). DOMAIN (mirrors the
+#          CPU contract EXACTLY): ANY FINITE value accepted - PASS-THROUGH with
+#          NO clamp (material.blood:199 adds the raw f32 fields verbatim -
+#          negative/>1 shade verbatim, the UNORM store clamps, the Q5 class);
+#          DIFFERENT from metallic/roughness (shader-clamped because pbr_shade
+#          :121-122 clamps them - emission has NO kernel-side clamp to mirror);
+#          NON-FINITE refused fail-closed (the house setter convention; the
+#          CPU lane's NaN pass-through stays CPU-side only - the same documented
+#          divergence class as nh3d_set_material). Section T's five levels:
+#          T0 state hygiene (shadow defaults + all-lit clear - the Q0 pattern);
+#          T2 INERTNESS (neutrality level b) runs BEFORE T1 so the "never set"
+#          path is genuine: PBR ON + emission at its default zero reproduces the
+#          PRE-CHANGE PBR output BYTE-IDENTICALLY (the standing Q9 frame qdg -
+#          untouched by R/S, verified by inspection), both via the module
+#          default AND explicitly zero; T1 PARITY with emission: the Q witness
+#          scene, ambient 0 (bare kernel + em), grid = 3 emission points {(0,0,0)
+#          zero, (0.1,0.2,0.1) mid, (2.0,-1.0,0.5) saturated/negative channels}
+#          x 2 lights (qL1 frontal + qL2 oblique, RAW - W6 bundling) x 2 m/r
+#          configs {(0,1),(0.5,0.5)}, oracle = the SELF-PINNED pbr_oracle C port
+#          + em PER CHANNEL (the engine's OWN mat_shade_pbr:199 convention),
+#          +-1 UNORM tolerance + non-vacuity guards + the mid-vs-zero delta
+#          teeth (an inert term collapses the delta - the R110 lesson applied
+#          to the full harness path); T3 refusals (NaN/+-inf per channel, NULL
+#          host core -> rc 1; out-of-domain FINITE ACCEPTED - the pass-through
+#          domain pinned; behavioral no-mutation proof); T4 NEUTRALITY (level
+#          a): knob OFF redraws BYTE-IDENTICAL to the standing Q0 Lambert
+#          baseline (the default pipeline never reads MatU - invisible by
+#          construction, pinned empirically) + restore hygiene. ABORT-TRAP
+#          PRE-VERIFICATION (the house discipline): the new WGSL was probed on
+#          macOS arm64 / wgpu-native v29 via a STANDALONE real-Metal program
+#          BEFORE wiring - module parse, the 64B MatU bind-group entry
+#          validation, per-channel READBACK oracles proving er/eg/eb are
+#          actually read (the R110 vp[15] silent-corruption lesson: uniform-
+#          block edits get readback witnesses, not rc checks), emission-zero
+#          inertness, out-of-domain UNORM clamp (2,-1,0.5) -> (255,0,255), and
+#          BOTH early-return emission paths (facing -> em; degenerate -> base+em)
+#          - ALL GREEN on the first shipped-string run (the probe's WGSL string
+#          is byte-identical to kMesh3dPbrWgsl, verified by extraction diff).
+#          The probe ALSO caught three PROBE-SCENE validation traps during its
+#          own development (same-pass depth sample+write usage conflict x2,
+#          staging-buffer usage flags) - none reachable in the shipping lane
+#          (its architecture already separates the shadow map from the scene
+#          depth attachment), but they re-prove the probe-before-wiring value.
+#          CAP-BIT DECISION: NO new capability bit (round-101..109 precedent -
+#          a larger uniform buffer adds no resource/usage SHAPE; the lazy-ensure
+#          failure isolation is unchanged; prerequisite bit0, the draw path).
+#          PER-HOST WRAPPER FIELD AUDIT (R102 lesson, verified per file NOT a
+#          mechanical copy): mac/linux nh3d_set_material_emission_3d fill
+#          h.width/h.height from NHCtx ow/oh (cast u32); win from client_w/
+#          client_h (native u32, NO cast) - each copied from ITS OWN file's
+#          round-107 material wrapper. Win/linux status: pattern-verified against
+#          each file's own wrapper + NHCtx struct; NOT compiled here (the mac
+#          leg is the primary verification platform; win-offscreen readback gap
+#          + no linux toolchain on this machine - the standing header note).
+#          T-leg measured values (first green run): T2a/T2b inertness framediff=0
+#          (BOTH paths byte-identical to the standing pre-change Q9 frame - the
+#          extension is provably inert until used); T1 grid maxdiff=0 over ALL
+#          24 probes (EXACT byte agreement - the strongest parity result class
+#          the lane produces, matching Q1's maxdiff=0), informative=24/24;
+#          per-point table (pi=0 probes): E0 L0 gpu=(18,8,101)=cpu, E0 L1
+#          gpu=(28,13,10)=cpu, E1 L0 gpu=(43,59,127)=cpu, E1 L1 gpu=(53,64,35)=
+#          cpu, E2 L0 gpu=(255,0,229)=cpu (R saturated >1 -> 255, G negative
+#          -> 0, B mid - the pass-through + UNORM-clamp contract pinned on both
+#          lanes), E2 L1 gpu=(255,0,137)=cpu; delta teeth dR=25 dG=51 dB=26
+#          (the emission term is LIVE, not inert); T3 refusal no-mutation
+#          framediff=0; T4 neutrality framediff=0. TEETH (mutation checks, fired
+#          + reverted during the round): (A) the T1 oracle mutated to expect NO
+#          emission term where provably present (the +em dropped at every grid
+#          point): FAIL exit 1 at leg 3 ("T1 parity E1 L0 m=0.0 r=1.0
+#          probe(32,32) gpu=(43,59,127) cpu=(18,8,101)" - E0 unaffected as
+#          predicted, em=0 makes the mutant invisible there); (B) the T2a
+#          inertness bound loosened (== 0 -> != 0): FAIL exit 1 at leg 3
+#          ("MUTANT-B (teeth): T2a emission-default-zero PBR frame
+#          BYTE-IDENTICAL..." fires on correct data). Both reverted; the final
+#          run is green. Every pre-existing leg value stays byte-identical to
+#          the documented baselines (leg-3 caps=15, red=784 blue=1332, depth
+#          near=230 far=247 bg=255, ..., Q1 grid maxdiff=0 informative=34/36,
+#          Q9 neutrality framediff=0 + pbr-vs-lambert framediff=1637, R0-R4,
+#          S0-S5, pres occ=0.558970273; leg-4 near=221 far=241, readback
+#          0.8685352/0.944802, witness 0.001868546, shadow occ=0.5443425, viz
+#          0/255/255, counters red=1296 blue=2541; leg-5 texels=52962 pcf-
+#          inter=14 fog-shift=345; leg-6 pbr-dmax=441 inf=3 casc-r0=37455
+#          r1=37455 diff=52962 ml-s0=52962 s1=5760 stable=yes) - the new T legs
+#          run LAST so neutrality holds by construction. DEFECTS FOUND: none in
+#          the shipping code this round (the three probe-scene traps above are
+#          probe-development artifacts, documented, never reachable in the
+#          lane); the first full harness run was green on the first attempt.
 #          ROUND 111 EXTENSION (SUSTAINED-LOOP INTEGRATION OF THE TRIO - PBR +
 #          MULTI-LIGHT + CASCADE): the three newest GPU features shipped SINCE
 #          R106 with ISOLATED-harness coverage only (sections Q/R/S above); the
@@ -1297,12 +1401,16 @@ extern int nh3d_shadow_set_resolution_3d(int res);
 // Round 107 GPU-lane PBR wrappers.
 extern int nh3d_set_material_3d(float ar, float ag, float ab, float metallic, float roughness);
 extern int nh3d_set_material_pbr_3d(int enabled);
+// Round 112 GPU-lane EMISSION (closes the R108 PBR-arc residual - the
+// mat_shade_pbr:199 "+emission convention" made reachable GPU-side).
+extern int nh3d_set_material_emission_3d(float er, float eg, float eb);
 // Round 107: CORE entries for the NULL-host refusal test only (cast-compatible
 // declarations - the real parameters are const Nh3dHost*; NULL passes cleanly
 // at the ABI level and the core refuses BEFORE any dereference; the harness
 // never calls these with a real host pointer).
 extern int nh3d_set_material(const void *h, float ar, float ag, float ab, float metallic, float roughness);
 extern int nh3d_set_material_pbr(const void *h, int enabled);
+extern int nh3d_set_material_emission(const void *h, float er, float eg, float eb);
 // Round 108 multi-light shadow slots: the indexed wrapper surface (slot 0 =
 // the former singleton; out-of-range slots refuse closed C-side).
 extern int nh3d_shadow_set_light_at_3d(const float *dir, int slot);
@@ -4780,6 +4888,221 @@ int main(int argc, char **argv) {
         for (int k = 0; k < W * H * 4; k++) { if (sra[k] != srb[k]) rds++; }
         CHECK(rds == 0, "S5 refusals left the scene target byte-identical");
     }
+
+    // T. Round 112: GPU-LANE EMISSION PARITY - closes the R108 PBR-arc residual.
+    // Runs LAST (R101-R109 neutrality convention): every assert above stays
+    // byte-identical. The CPU lane's mat_shade_pbr (material.blood:193-200)
+    // adds the emission triplet PER CHANNEL AFTER the pbr_shade sum
+    // (v3(c.x + m.emission_r, ...) at :199) - NO clamp, NO guard, on EVERY
+    // kernel return path. The GPU lane carried no emission field anywhere (the
+    // R108 residual). This section verifies the new nh3d_set_material_emission_3d
+    // knob + fs_mesh_pbr's W7 term against the engine's OWN oracle at five
+    // levels:
+    //   T0 STATE HYGIENE: shadow defaults restored + the map cleared all-lit
+    //      (the Q0 pattern - a successful set clears the live map, so T's draws
+    //      see factor 1.0 regardless of R/S recorded content). The standing
+    //      baselines qbase (Q0 Lambert) and qdg (Q9 PBR frame) are untouched by
+    //      R/S (verified by inspection) and serve as the neutrality/inertness
+    //      witnesses.
+    //   T2 INERTNESS WITNESS (neutrality level b) - runs BEFORE T1 so the
+    //      "never set" path is genuine: PBR ON + emission at its DEFAULT ZERO
+    //      reproduces the PRE-CHANGE PBR output BYTE-IDENTICALLY (the standing
+    //      Q9 frame qdg: albedo (0.7,0.2,0.4), m=0.5, r=0.5, qL2, ambient
+    //      0.25) - the additive term x 0 is inert until used. TWO paths:
+    //      emission never set (module default) AND explicitly (0,0,0).
+    //   T1 PARITY with emission: the Q witness scene, PBR ON, ambient 0 (bare
+    //      kernel + em); grid = 3 emission points {(0,0,0) zero, (0.1,0.2,0.1)
+    //      mid, (2.0,-1.0,0.5) saturated/negative channels} x 2 lights
+    //      (frontal qL1 + oblique qL2, both RAW - deviation W6 bundling) x 2
+    //      m/r configs {(0,1),(0.5,0.5)}; the oracle = pbr_oracle(...) + em PER
+    //      CHANNEL (the engine's OWN convention mat_shade_pbr:199 - the harness
+    //      oracle is the SELF-PINNED C port of pbr_shade, Q0); every probe byte
+    //      within +-1 UNORM (the R102 technique), non-vacuity guards (informative
+    //      probes exist AND the mid-emission frame differs from the zero frame
+    //      by the emission delta at the primary probe - teeth against an inert
+    //      implementation, the R110 lesson applied to the full harness path),
+    //      and a max-diff report.
+    //   T3 REFUSALS + DOMAIN: NaN/+-inf per channel -> rc 1; NULL host core ->
+    //      rc 1; out-of-domain FINITE ACCEPTED (rc 0 - the pass-through domain
+    //      mirrors the CPU's no-clamp contract; unlike metallic/roughness there
+    //      is NO shader clamp to pin - material.blood:199 adds verbatim);
+    //      behavioral no-mutation proof (a refused set leaves the next redraw
+    //      byte-identical).
+    //   T4 NEUTRALITY (level a) + RESTORE: knob OFF redraws BYTE-IDENTICAL to
+    //      the standing Q0 Lambert baseline (qbase - the default pipeline never
+    //      reads MatU, so material/emission state is invisible there by
+    //      construction; pinned empirically); restore hygiene (emission zero,
+    //      material defaults, knob OFF).
+    // TEETH (mutation checks, fired + reverted during the round - recorded in
+    // the header): (A) T1's mid-emission parity expectation mutated to expect
+    // NO emission term where provably present (oracle WITHOUT +em) -> fires
+    // loudly at leg 3; (B) T2's inertness bound loosened (== 0 -> != 0) ->
+    // fires on correct data. CAP-BIT DECISION: NO new capability bit
+    // (round-101..109 precedent - a larger MatU uniform adds no resource/usage
+    // SHAPE; the lazy-ensure failure isolation is unchanged). PREREQUISITE:
+    // cap bit0 (the draw path), like the whole PBR family.
+    // T0 -------------------------------------------------------------------------
+    float tdL[3] = { 0.25f, 0.25f, 1.0f };
+    CHECK(nh3d_shadow_set_light_3d(tdL) == 0, "T0 set_light default rc (all-lit clear)");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "T0 set_bias default rc");
+    // T2 -------------------------------------------------------------------------
+    // Inertness runs FIRST (before T1 touches the emission state) so path (a)
+    // below is the genuine module-default-zero witness.
+    CHECK(nh3d_set_material_pbr_3d(1) == 0, "T2 enable PBR rc");
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 0.5f, 0.5f) == 0, "T2 set material rc");
+    // (a) emission NEVER set since process start (module default zero): the
+    // redraw of Q9's exact config must be BYTE-IDENTICAL to the standing
+    // pre-change PBR frame (qdg).
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "T2a draw rc");
+    CHECK(nh_composite() == 0, "T2a composite");
+    static uint8_t qtm[W * H * 4];
+    CHECK(nh_copy_pixels(qtm, (size_t)(W * H * 4)) == 0, "T2a copy");
+    {
+        int td2 = 0;
+        for (int k = 0; k < W * H * 4; k++) { if (qdg[k] != qtm[k]) td2++; }
+        printf("[hdcheck] T2a inertness(default-zero) framediff=%d\n", td2);
+        CHECK(td2 == 0, "T2a emission-default-zero PBR frame BYTE-IDENTICAL to the pre-change standing frame (inert until used)");
+    }
+    // (b) explicitly zero emission: same byte-identity (the setter's zero is
+    // the module default).
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "T2b explicit zero rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "T2b draw rc");
+    CHECK(nh_composite() == 0, "T2b composite");
+    CHECK(nh_copy_pixels(qtm, (size_t)(W * H * 4)) == 0, "T2b copy");
+    {
+        int td2b = 0;
+        for (int k = 0; k < W * H * 4; k++) { if (qdg[k] != qtm[k]) td2b++; }
+        printf("[hdcheck] T2b inertness(explicit-zero) framediff=%d\n", td2b);
+        CHECK(td2b == 0, "T2b explicit-zero emission frame BYTE-IDENTICAL to the pre-change standing frame");
+    }
+    // T1 -------------------------------------------------------------------------
+    CHECK(nh3d_set_material_pbr_3d(1) == 0, "T1 enable PBR rc");
+    static uint8_t qem[W * H * 4];
+    static uint8_t temid0[W * H * 4];
+    static uint8_t temid1[W * H * 4];
+    int temaxdiff = 0;
+    int teinform = 0;
+    int tenp = 0;
+    const float tes[3][3] = {
+        { 0.0f, 0.0f, 0.0f },     // zero (the inertness point inside the grid)
+        { 0.1f, 0.2f, 0.1f },     // mid
+        { 2.0f, -1.0f, 0.5f }     // saturated R (>1 -> 255), negative G (-> 0), mid B
+    };
+    const float tms[2] = { 0.0f, 0.5f };
+    const float trs[2] = { 1.0f, 0.5f };
+    for (int ei = 0; ei < 3; ei++) {
+        for (int li = 0; li < 2; li++) {
+            const float *L = (li == 0) ? qL1 : qL2;
+            for (int mi = 0; mi < 2; mi++) {
+                float m = tms[mi], r = trs[mi];
+                char tmsg[160];
+                CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, m, r) == 0, "T1 set_material rc");
+                CHECK(nh3d_set_material_emission_3d(tes[ei][0], tes[ei][1], tes[ei][2]) == 0, "T1 set_emission rc");
+                snprintf(tmsg, sizeof(tmsg), "T1 draw rc E%d L%d m=%.1f r=%.1f", ei, li, m, r);
+                CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, L, 0.0f, 1) == 0, tmsg);
+                CHECK(nh_composite() == 0, "T1 composite");
+                CHECK(nh_copy_pixels(qem, (size_t)(W * H * 4)) == 0, "T1 copy");
+                if (li == 0 && mi == 0 && (ei == 0 || ei == 1)) {
+                    if (ei == 0) memcpy(temid0, qem, sizeof(temid0));
+                    else memcpy(temid1, qem, sizeof(temid1));
+                }
+                for (int pi = 0; pi < 2; pi++) {
+                    int qx = qprx[pi], qy = qpry[pi];
+                    float ndcx = 2.0f * ((float)qx + 0.5f) / 64.0f - 1.0f;
+                    float ndcy = 1.0f - 2.0f * ((float)qy + 0.5f) / 64.0f;
+                    float pxw = ndcx * 7.0f / qf;
+                    float pyw = ndcy * 7.0f / qf;
+                    float torc[3];
+                    pbr_oracle(0.7f, 0.2f, 0.4f, 0, 0, 1, -pxw, -pyw, 7.0f,
+                               L[0], L[1], L[2], L[0], L[1], L[2], m, r, torc);
+                    // mat_shade_pbr:199 convention: the per-channel addition
+                    // AFTER the kernel sum (the engine's own op order).
+                    float expr = torc[0] + tes[ei][0];
+                    float expg = torc[1] + tes[ei][1];
+                    float expb = torc[2] + tes[ei][2];
+                    int gi = (qy * 64 + qx) * 4;
+                    int gr = qem[gi + 2], gg = qem[gi + 1], gb = qem[gi];
+                    int wr = q_unorm_byte(expr), wg = q_unorm_byte(expg), wb = q_unorm_byte(expb);
+                    int dr = abs(gr - wr), dg = abs(gg - wg), db = abs(gb - wb);
+                    if (dr > temaxdiff) temaxdiff = dr;
+                    if (dg > temaxdiff) temaxdiff = dg;
+                    if (db > temaxdiff) temaxdiff = db;
+                    snprintf(tmsg, sizeof(tmsg), "T1 parity E%d L%d m=%.1f r=%.1f probe(%d,%d) gpu=(%d,%d,%d) cpu=(%d,%d,%d)",
+                             ei, li, m, r, qx, qy, gr, gg, gb, wr, wg, wb);
+                    CHECK(dr <= 1 && dg <= 1 && db <= 1, tmsg);
+                    if ((gr != 0 && gr != 255) || (gg != 0 && gg != 255) || (gb != 0 && gb != 255)) teinform++;
+                    tenp++;
+                    if (pi == 0 && mi == 0) {
+                        printf("[hdcheck] T1 E%d L%d m=%.1f r=%.1f gpu=(%d,%d,%d) cpu=(%d,%d,%d)\n",
+                               ei, li, m, r, gr, gg, gb, wr, wg, wb);
+                    }
+                }
+            }
+        }
+    }
+    CHECK(temaxdiff <= 1, "T1 grid max diff <= 1 UNORM");
+    CHECK(teinform > 0, "T1 informative probes exist (non-vacuous parity)");
+    printf("[hdcheck] T1 grid maxdiff=%d informative=%d/%d\n", temaxdiff, teinform, tenp);
+    // Delta teeth: the mid-emission frame must differ from the zero-emission
+    // frame by the emission delta at the primary probe (an inert emission term
+    // would collapse the delta - the R110 silent-corruption lesson applied to
+    // the full harness path). Expected deltas at (0.1,0.2,0.1): ~25/51/26 bytes.
+    {
+        int gi0 = (qpry[0] * 64 + qprx[0]) * 4;
+        int drm = abs((int)temid1[gi0 + 2] - (int)temid0[gi0 + 2]);
+        int dgm = abs((int)temid1[gi0 + 1] - (int)temid0[gi0 + 1]);
+        int dbm = abs((int)temid1[gi0] - (int)temid0[gi0]);
+        printf("[hdcheck] T1 delta teeth mid-vs-zero: dR=%d dG=%d dB=%d\n", drm, dgm, dbm);
+        CHECK(drm >= 20 && dgm >= 45 && dbm >= 20, "T1 emission delta visible (term is LIVE, not inert)");
+    }
+    // T3 -------------------------------------------------------------------------
+    // Refusals + domain witnesses. Capture the good frame first (the
+    // post-refusal redraw target) with a known emission state.
+    CHECK(nh3d_set_material_3d(0.7f, 0.2f, 0.4f, 0.5f, 0.5f) == 0, "T3 set material rc");
+    CHECK(nh3d_set_material_emission_3d(0.1f, 0.2f, 0.1f) == 0, "T3 good emission rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "T3 good draw rc");
+    CHECK(nh_composite() == 0, "T3 good composite");
+    static uint8_t tqgood[W * H * 4];
+    CHECK(nh_copy_pixels(tqgood, (size_t)(W * H * 4)) == 0, "T3 good copy");
+    CHECK(nh3d_set_material_emission_3d(NAN, 0.0f, 0.0f) == 1, "T3 NaN er refused");
+    CHECK(nh3d_set_material_emission_3d(0.0f, INFINITY, 0.0f) == 1, "T3 inf eg refused");
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, -INFINITY) == 1, "T3 -inf eb refused");
+    CHECK(nh3d_set_material_emission(NULL, 0.1f, 0.1f, 0.1f) == 1, "T3 NULL host core refused");
+    // Out-of-domain FINITE values are ACCEPTED (the pass-through domain mirrors
+    // the CPU's no-clamp contract - material.blood:199 adds verbatim; unlike
+    // metallic/roughness there is NO shader clamp equivalence to pin here).
+    CHECK(nh3d_set_material_emission_3d(-2.0f, 5.0f, 0.3f) == 0, "T3 out-of-domain finite accepted");
+    // Behavioral no-mutation: restore the good emission explicitly and redraw -
+    // the frame must be BYTE-IDENTICAL to the pre-refusal capture (a refusal
+    // mutated nothing, and the knob stayed ON through the refusals).
+    CHECK(nh3d_set_material_emission_3d(0.1f, 0.2f, 0.1f) == 0, "T3 restore emission rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "T3 redraw rc");
+    CHECK(nh_composite() == 0, "T3 redraw composite");
+    CHECK(nh_copy_pixels(qem, (size_t)(W * H * 4)) == 0, "T3 redraw copy");
+    {
+        int td3 = 0;
+        for (int k = 0; k < W * H * 4; k++) { if (tqgood[k] != qem[k]) td3++; }
+        printf("[hdcheck] T3 refusal no-mutation framediff=%d\n", td3);
+        CHECK(td3 == 0, "T3 refusals left the render byte-identical (no mutation)");
+    }
+    // T4 -------------------------------------------------------------------------
+    // Neutrality (level a) + restore: knob OFF redraws BYTE-IDENTICAL to the
+    // standing Q0 Lambert baseline (qbase).
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "T4 disable PBR rc");
+    CHECK(nh3d_draw_mesh_list_3d(qwv, 4, qwi, 6, qvo, qwvn, qio, qwin, 1, qvp, qL2, 0.25f, 1) == 0, "T4 neutrality draw rc");
+    CHECK(nh_composite() == 0, "T4 neutrality composite");
+    static uint8_t tneu[W * H * 4];
+    CHECK(nh_copy_pixels(tneu, (size_t)(W * H * 4)) == 0, "T4 neutrality copy");
+    {
+        int td4 = 0;
+        for (int k = 0; k < W * H * 4; k++) { if (qbase[k] != tneu[k]) td4++; }
+        printf("[hdcheck] T4 neutrality framediff=%d\n", td4);
+        CHECK(td4 == 0, "T4 knob-off redraw BYTE-IDENTICAL to the standing Q0 baseline");
+    }
+    // Restore hygiene: emission zero + material defaults (the process ends here,
+    // but the house convention keeps the terminal state clean).
+    CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "T4 restore emission rc");
+    CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "T4 restore material rc");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

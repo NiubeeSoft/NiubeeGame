@@ -611,6 +611,10 @@ pub fn hd_shadow_set_resolution(res: i32) -> bool needs { niubee.host.NiubeeDept
 // Both setters need NO invalidation clear (material affects CONSUMPTION, not
 // contents - the R103/R104 rationale). While PBR is ON it supersedes the PCF
 // variant (documented precedence; composition is additive future work).
+// ROUND 112 ADDITION: hd_set_material_emission - the EMISSION triplet setter
+// closing the R108 PBR-arc residual (mat_shade_pbr:199's "+emission
+// convention" was unreachable GPU-side); same knob family, DEFAULT ZERO =
+// inert until called (see its doc for the pass-through domain note).
 
 /// Default material albedo component (module state initializes to white -
 /// mirrors NH3D_MAT_ALB_DEF_R/G/B in render3d_common.h; byte-identical until
@@ -654,6 +658,34 @@ pub fn hd_set_material(ar: f32, ag: f32, ab: f32, metallic: f32, roughness: f32)
     if !(metallic >= -HD_MAT_FIN_MAX) || !(metallic <= HD_MAT_FIN_MAX) { return false }
     if !(roughness >= -HD_MAT_FIN_MAX) || !(roughness <= HD_MAT_FIN_MAX) { return false }
     let rc = NiubeeDepth3d.nh3d_set_material_3d(ar, ag, ab, metallic, roughness)
+    hd_rc_ok(rc)
+}
+
+/// Round 112: configure the GPU-lane EMISSION triplet (module state; DEFAULTS
+/// ZERO - byte-inert until called; closes the R108 PBR-arc residual by exposing
+/// material.blood mat_shade_pbr:199's "+emission convention" GPU-side). Refuses
+/// closed BEFORE crossing FFI unless the depth-testing capability bit is set
+/// (bit0 - the draw path; NO new cap bit) AND the local finiteness gate passes
+/// (all three components finite - NaN inputs fail the comparisons closed, the
+/// hd_set_material pattern). DOMAIN NOTE (mirrors the CPU contract EXACTLY):
+/// emission accepts ANY FINITE value here - PASS-THROUGH with NO clamp, because
+/// material.blood:199 adds the raw f32 fields verbatim (v3(c.x +
+/// m.emission_r, ...)) - negative/>1 components shade verbatim on both lanes
+/// and the UNORM store clamps (the Q5 documented class). This DIFFERS from
+/// metallic/roughness in hd_set_material (shader-clamped because pbr_shade
+/// :121-122 clamps them): emission has NO kernel-side clamp to mirror. The
+/// AUTHORITATIVE numeric validation lives C-side as the single source of truth
+/// (nh3d_set_material_emission re-validates finiteness; rc 1 maps to false
+/// here). Sibling entry (additive-only discipline). NO invalidation clear
+/// (consumption, not contents). PRECONDITION: call AFTER host init + atlas
+/// upload (the capability gate probes). Returns true only for the documented
+/// success rc.
+pub fn hd_set_material_emission(er: f32, eg: f32, eb: f32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_depth_available() { return false }
+    if !(er >= -HD_MAT_FIN_MAX) || !(er <= HD_MAT_FIN_MAX) { return false }
+    if !(eg >= -HD_MAT_FIN_MAX) || !(eg <= HD_MAT_FIN_MAX) { return false }
+    if !(eb >= -HD_MAT_FIN_MAX) || !(eb <= HD_MAT_FIN_MAX) { return false }
+    let rc = NiubeeDepth3d.nh3d_set_material_emission_3d(er, eg, eb)
     hd_rc_ok(rc)
 }
 

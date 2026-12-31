@@ -1198,8 +1198,13 @@ int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes
 //        Cook-Torrance analog; pbr_shade itself excludes ambient ("callers add
 //        them", material.blood:108-109) and the two precedents split between
 //        additive-ambient (sw3d) and +emission (mat_shade_pbr) - the GPU draw
-//        API carries ambient but no emission field, so the additive-ambient
-//        sibling wins. ambient = 0 reduces to the bare kernel (parity points).
+//        API carried ambient but (pre-R112) no emission field, so the
+//        additive-ambient sibling won THEN. R112 UPDATE: emission is now
+//        exposed (nh3d_set_material_emission, deviation W7 below) and ADDS ON
+//        TOP of this composition - the W1 choice stands unchanged (the
+//        composition is untouched; emission rides outside it), so this
+//        rationale is historical. ambient = 0 reduces to the bare kernel
+//        (parity points).
 //   (W2) shadow: the PBR output MULTIPLIES by the same shadow factor as fs_mesh
 //        (binding 3/4, same biased textureSampleCompare) - shadows compose with
 //        PBR exactly as they compose with Lambert. The witness scenes keep the
@@ -1244,6 +1249,46 @@ int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes
 //        object-space-normal convention (sw3d.blood: "rotate meshes with
 //        mesh_transform before drawing for correct shading").
 //
+//   (W7) emission (R112): the mat_shade_pbr:199 "+emission convention" - the
+//        R108 PBR-arc residual - is now REACHABLE GPU-side. fs_mesh_pbr adds
+//        the emission triplet PER CHANNEL AFTER the host-lane composition
+//        (out = (base*ambient + lit)*shadow + emv), on EVERY return path
+//        (the degenerate/facing/H-degenerate/mirror-delta fallbacks included),
+//        EXACTLY mirroring mat_shade_pbr:199 which adds emission to EVERY
+//        pbr_shade return (v3(c.x + m.emission_r, ...)). Outside-the-shadow is
+//        deliberate: the CPU lane's kernel has no shadow input, so its emission
+//        is outside everything too (self-emissive light is physically
+//        unshadowed); at the witness scenes' all-lit map (factor 1.0) the
+//        output reduces to lit + emv - the bare kernel plus the parity term,
+//        SAME left-to-right op order as the oracle's kernel+em. DOMAIN:
+//        PASS-THROUGH with NO clamp - material.blood:199 adds the raw f32
+//        fields verbatim (negative/>1 shade verbatim; the UNORM store clamps,
+//        the Q5 documented class), so there is NO kernel-side clamp to mirror
+//        (DIFFERENT from metallic/roughness, which pbr_shade:121-122 clamps).
+//        The facing-guard early return emits emv alone where the CPU computes
+//        0.0+em per channel - IEEE value-identical for every finite input
+//        (the -0.0 sign case is erased by the UNORM store), pinned by the
+//        standalone probe. UNIFORM LAYOUT CHANGE (documented): MatU grew
+//        48B -> 64B (sixteen plain f32 fields; er@48 eg@52 eb@56 pad@60 - the
+//        FogP no-padding-trap pattern continues); binding 5 is UNCHANGED (same
+//        buffer object, same layout entry, larger size in BOTH bind-group
+//        creation sites); the VP 144B layout is untouched. CAP-BIT DECISION:
+//        NO new capability bit (round-101..109 precedent - a larger uniform
+//        buffer adds no resource/usage SHAPE; the lazy-ensure failure isolation
+//        is unchanged). NEUTRALITY (two levels, both pinned by section T):
+//        (a) PBR-off mode byte-identical (the standing baselines - the default
+//        pipeline never touches MatU); (b) PBR-ON with emission at its DEFAULT
+//        ZERO is byte-identical to the PRE-CHANGE PBR output (the additive
+//        term x 0 - the standing Q-section values are the witness). The new
+//        WGSL was PRE-VERIFIED on macOS arm64 / wgpu-native v29 via a
+//        standalone real-Metal probe BEFORE wiring (abort-trap discipline; the
+//        probe record lives in scripts/host-depth-check.sh's header): module
+//        parse, the 64B MatU bind-group entry validation, per-channel
+//        READBACK oracles proving er/eg/eb are actually read (the R110
+//        vp[15] silent-corruption lesson - uniform-block edits get readback
+//        witnesses, not rc checks), emission-zero inertness, out-of-domain
+//        UNORM clamp, and BOTH early-return emission paths, all green.
+
 // DEGENERATE TABLE (mirrors pbr_tests.blood's pinned classes; GPU behavior
 // PINNED, divergences DOCUMENTED rather than hidden):
 //   zero-length normal   -> base-color fallback (kernel :126-128 mirrored;
@@ -1305,6 +1350,8 @@ int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes
 /// never call nh3d_set_material are byte-identical; with the PBR knob OFF the
 /// values are invisible anyway). Documented defaults: white fully-rough
 /// dielectric - the closest PBR configuration to the legacy Lambert appearance.
+/// R112: the emission triplet's default is ZERO (g_3d_mat_em = {0,0,0} in
+/// render3d_common.c - no DEF macros needed; zero is the inert additive term).
 #define NH3D_MAT_ALB_DEF_R 1.0f
 #define NH3D_MAT_ALB_DEF_G 1.0f
 #define NH3D_MAT_ALB_DEF_B 1.0f
@@ -1331,6 +1378,30 @@ int nh3d_shadow_viz_pcf(const Nh3dHost *h, const float *probes, uint64_t nprobes
 /// on success, 1 on refusal. Single-threaded-main assumption matches the lane.
 int nh3d_set_material(const Nh3dHost *h, float ar, float ag, float ab,
                       float metallic, float roughness);
+
+/// Round 112: configure the GPU-lane EMISSION triplet (module state; DEFAULTS
+/// ZERO - the additive term x 0 is byte-inert until called; closes the R108
+/// PBR-arc residual by exposing mat_shade_pbr:199's "+emission convention"
+/// GPU-side). Consumed by the PBR pipeline variant ONLY (knob OFF = invisible;
+/// fs_mesh_pbr adds it PER CHANNEL AFTER the host-lane composition on EVERY
+/// return path - deviation W7 in the section note). DOMAIN (mirrors the CPU
+/// contract EXACTLY): emission accepts ANY FINITE value - PASS-THROUGH with NO
+/// clamp, because material.blood:199 adds the raw f32 fields verbatim
+/// (v3(c.x + m.emission_r, ...)) - negative/>1 components shade verbatim on
+/// both lanes and the UNORM store clamps (the Q5 documented class). This
+/// DIFFERS from metallic/roughness above (shader-clamped because pbr_shade:121-
+/// 122 clamps them): emission has NO kernel-side clamp to mirror. SIBLING
+/// ENTRY decision (additive-only discipline): a NEW symbol rather than growing
+/// nh3d_set_material's signature - no existing call site or ABI changes, the
+/// R101-R105 module-state-setter convention (independent state, consumed at
+/// draw time, free composition with nh3d_set_material). FAIL-CLOSED REFUSALS
+/// (documented rc form): NULL host/device/queue, or any NON-FINITE component
+/// (NaN/inf - the house setter convention; the CPU lane's NaN pass-through
+/// stays CPU-side only, the same divergence class as nh3d_set_material) ->
+/// rc 1 with NO state mutation and NO GPU work. NO invalidation clear
+/// (consumption, not contents). Returns 0 on success, 1 on refusal.
+/// Single-threaded-main assumption matches the lane.
+int nh3d_set_material_emission(const Nh3dHost *h, float er, float eg, float eb);
 
 /// Round 107: the GPU-lane PBR opt-in knob (module state; DEFAULT OFF = the
 /// round-100..104 Lambert+shadow pipeline everywhere, byte-identical). When
