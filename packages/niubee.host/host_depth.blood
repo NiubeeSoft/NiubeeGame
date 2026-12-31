@@ -1,0 +1,119 @@
+namespace niubee.host
+
+// U2 route B (round 96) signed-off host depth lane - thin Blood wrapper over
+// the NiubeeDepth3d extern service (host.blood) and the nh3d_* core entries
+// (render3d_common.c/h). This is the maintained depth-stencil path for future
+// GPU-lane rendering features (GPU shadow maps, post-FX depth input, PBR
+// depth); the gpu-package contract lane stays status quo by design (gaps
+// F1-F3 are documented in runtime/gpu_contract_tests.blood and were NOT
+// touched).
+//
+// PLACEMENT NOTE (deviation from the round-96 plan's runtime/host_depth.blood):
+// the CI separation lint (.github/workflows/ci.yml, "engine/demo separation
+// lint") forbids host-layer references under runtime/, and a runtime-declared
+// extern service cannot be provided there at all (runtime/package.blood
+// declares no .Ffi capability; its deps carry no allow_ffi - verified by
+// probe during the round). The wrapper therefore lives beside host.blood, in
+// the package that owns the FFI surface; helper names keep the planned hd_
+// prefix. The pure-logic helpers below (hd_rc_ok / hd_list_valid) are FFI-free
+// so host-free code can consume them without linking wgpu-native. Live
+// verification lives in scripts/host-depth-check.sh instead of a workspace
+// Blood test: any test that CALLS a host service hard-links wgpu-native and
+// dyld-crashes GPU-less CI runners at process load (probed during the round),
+// which is also why packages/niubee.host ships no *_tests.blood today.
+//
+// DOCUMENTED RC FORMS (mirrors the nh3d_* C convention, nh_draw_mesh_3d
+// lineage): 0 = success (HD_RC_OK), 1 = failure (HD_RC_FAIL: unsupported
+// host/device, invalid descriptor, or first-mesh failure). Capability bits:
+// bit0 (HD_CAP_DEPTH_TESTING) = depth-stencil attachment live; bit1/bit2 are
+// reserved for future rounds (sampleable depth / depth readback) and are
+// ALWAYS 0 today - see the round-96 gap analysis before building shadow-map
+// or post-FX-depth consumers on this surface.
+//
+// THREADING: single-threaded-main assumption, matching the rest of the host
+// lane (the C core keeps module-internal static state; one renderer per
+// process). Do not call from worker threads.
+
+/// Capability bit: the depth-stencil attachment is live (depth-tested draws
+/// work through this surface). Mirrors render3d_common.h nh3d_depth_caps bit0.
+pub const HD_CAP_DEPTH_TESTING: i32 = 1
+/// Reserved capability bit (future round): depth texture sampleable from
+/// shaders (shadow maps / post-FX depth input). Always 0 today.
+pub const HD_CAP_DEPTH_SAMPLED: i32 = 2
+/// Reserved capability bit (future round): depth copy-readback. Always 0 today.
+pub const HD_CAP_DEPTH_READBACK: i32 = 4
+
+/// Documented rc form: success.
+pub const HD_RC_OK: i32 = 0
+/// Documented rc form: failure (unsupported host / invalid descriptor /
+/// first-mesh failure). Any rc other than HD_RC_OK must be treated as closed.
+pub const HD_RC_FAIL: i32 = 1
+
+/// Maximum meshes per batched draw; mirrors NH3D_MAX_LIST_MESHES in
+/// render3d_common.h. Descriptors beyond this count are refused closed.
+pub const HD_MAX_LIST_MESHES: u64 = 8u64
+/// Per-mesh vertex/index limits; mirror MESH3D_MAX_VERTS/MAX_IDX in
+/// render3d_common.c (fixed-copy core buffers).
+pub const HD_MESH_MAX_VERTS: u64 = 256u64
+pub const HD_MESH_MAX_IDX: u64 = 256u64
+
+/// rc mapping (pure, FFI-free): true only for the documented success code.
+/// Every other value - including negative codes a future backend might add -
+/// maps closed.
+pub fn hd_rc_ok(rc: i32) -> bool {
+    rc == HD_RC_OK
+}
+
+/// Mesh-list descriptor validation (pure, FFI-free; mirrors the C fail-closed
+/// checks in nh3d_draw_mesh_list so callers can refuse bad scenes BEFORE
+/// crossing FFI). `vert_off`/`vert_n`/`idx_off`/`idx_n` must each hold at
+/// least `nmesh` entries (shorter arrays trap loudly on index - the house
+/// fail-closed behavior). Refusals: nmesh outside 1..=HD_MAX_LIST_MESHES,
+/// empty meshes, per-mesh counts above the 256/256 core limits, and any range
+/// reaching past the stream end (offset/count arithmetic is underflow-safe:
+/// the offset bound is checked before the subtraction).
+pub fn hd_list_valid(nv: u64, ni: u64, nmesh: u64, vert_off: [u64], vert_n: [u64], idx_off: [u64], idx_n: [u64]) -> bool {
+    if nmesh == 0u64 || nmesh > HD_MAX_LIST_MESHES { return false }
+    let i = 0u64
+    while i < nmesh {
+        if vert_n[i] == 0u64 || vert_n[i] > HD_MESH_MAX_VERTS { return false }
+        if vert_off[i] > nv || vert_n[i] > nv - vert_off[i] { return false }
+        if idx_n[i] == 0u64 || idx_n[i] > HD_MESH_MAX_IDX { return false }
+        if idx_off[i] > ni || idx_n[i] > ni - idx_off[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Live signed-off capability probe: true when the host reports the
+/// depth-stencil bit. Fail closed - 0 (unavailable host/device, pre-init)
+/// and reserved-bit-only results are both false. PRECONDITION: call after
+/// host init AND atlas upload (the depth-tested pipeline binds the atlas;
+/// pre-atlas it correctly reports unavailable). First successful call
+/// creates the depth resources on the C side (init side effect, documented).
+pub fn hd_depth_available() -> bool needs { niubee.host.NiubeeDepth3d } {
+    let caps = NiubeeDepth3d.nh3d_depth_probe()
+    (caps & HD_CAP_DEPTH_TESTING) != 0
+}
+
+/// Live signed-off batched depth-tested draw: validates descriptors locally
+/// (fail closed BEFORE crossing FFI), submits through the service, and maps
+/// the rc to bool. `clear_first` applies to the FIRST mesh only; later meshes
+/// compose in depth order. Slice params accept Vec (auto-borrow) or array
+/// literals; the offset/count arrays must hold at least `nmesh` entries.
+/// INDEX CONTRACT (mirrors nh3d_draw_mesh_list_3d): indices inside each
+/// mesh's idx sub-range must be 0-BASED RELATIVE to that sub-range - exactly
+/// what runtime/mesh3d.blood's per-mesh builders (mesh_cube_tile etc.)
+/// produce, so flattening several meshes into one stream and describing them
+/// with per-mesh offsets just works. vert_n/idx_n must be the EXACT per-mesh
+/// counts. Returns true only for the documented success rc.
+pub fn hd_draw_mesh_list(verts: [f32], nv: u64, idx: [u16], ni: u64,
+                         vert_off: [u64], vert_n: [u64], idx_off: [u64], idx_n: [u64],
+                         nmesh: u64, view_proj: [f32], light: [f32], ambient: f32,
+                         clear_first: i32) -> bool needs { niubee.host.NiubeeDepth3d } {
+    if !hd_list_valid(nv, ni, nmesh, vert_off, vert_n, idx_off, idx_n) { return false }
+    let rc = NiubeeDepth3d.nh3d_draw_mesh_list_3d(verts, nv, idx, ni,
+                                                  vert_off, vert_n, idx_off, idx_n, nmesh,
+                                                  view_proj, light, ambient, clear_first)
+    hd_rc_ok(rc)
+}

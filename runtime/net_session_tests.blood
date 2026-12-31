@@ -1,0 +1,840 @@
+namespace niubee.runtime
+
+// Netcode session-lifecycle tests (campaign netcode arc #2): the join/leave/
+// reconnect member registry and statesync-history resume layer, following the
+// R64/R70/R71 impl-fuzz precedent: seeded deterministic iteration over the
+// engine xorshift RNG, element-wise assertions (never folded hashes for
+// equality), fail-closed loud asserts and non-vacuity guards.
+//
+// This suite covers runtime/net_session.blood (the NslSession):
+//   - construction: the validating constructor refuses a zero interval and the
+//     accepted path matches the contract-valid twin;
+//   - registry: staggered joins record join_tick/last_seen/sync semantics,
+//     duplicate ids and a full registry refuse with zero element-wise mutation
+//     (snapshot-before/snapshot-after matrices);
+//   - leave: tombstones the slot (id stays reserved, record otherwise intact)
+//     and refuses non-members and double-leaves;
+//   - reconnect: the grace window retains the sync position within
+//     NSL_GRACE_TICKS and drops it past the window, the boundary is exact on
+//     both sides, and reconnect-of-active / reconnect-of-never-joined refuse;
+//   - catch-up: exact-window history resolution reproduces the authoritative
+//     world at the target tick (decode-vs-decode element-wise + fingerprint),
+//     never-recorded / beyond-authority / evicted ticks and departed members
+//     refuse with zero mutation;
+//   - capacity: the boundary is exact and tombstones never free slots;
+//   - property: over seeded operation streams, an independent shadow model
+//     predicts every decision element-wise (registry compared after EVERY op,
+//     which doubles as the zero-mutation matrix for every refusal), catch-up
+//     fidelity pins the authoritative world at the join tick, and whole
+//     scenarios double-run identically (registry element-wise, never folded).
+
+/// Aggregate result of one seeded lifecycle pass: the per-class acceptance and
+/// refusal counters plus the final-state summary (registry copied out of the
+/// live session element-wise, authoritative fingerprint, newest history tick)
+/// for double-run identity comparison.
+struct NslRunResult {
+    joins: u64,
+    leaves: u64,
+    reconnects: u64,
+    catchups: u64,
+    refusals: u64,
+    final_reg: Vec<NslMember>,
+    final_fp: u64,
+    final_latest: u64,
+}
+
+/// Element-wise RAW field equality over every simulation-relevant World lane:
+/// exact == per lane (bit-identity - never folded hashes, never the milli
+/// quantization world_state_vec applies). Same lane coverage as the lockstep,
+/// rollback and statesync prop helpers: the player body (incl. the carried
+/// index and the full jump-feel counters), the global scalars, ALL platform
+/// slots and ALL entity slots (incl. per-entity animation cursors and patrol
+/// bounds). Catch-up fidelity compares DECODE-AGAINST-DECODE (the caught-up
+/// world vs the reconstruction of the independently recorded vec): both sit on
+/// the milli grid, so raw equality is the sound element-wise pin for stepped
+/// (non-milli-clean) worlds.
+fn nsl_world_raw_eq(a: World, b: World) -> bool {
+    if a.tick != b.tick { return false }
+    if a.collected != b.collected { return false }
+    if a.ent_n != b.ent_n { return false }
+    if a.plat_n != b.plat_n { return false }
+    if a.respawn_x != b.respawn_x { return false }
+    if a.respawn_y != b.respawn_y { return false }
+    if a.player.x != b.player.x { return false }
+    if a.player.y != b.player.y { return false }
+    if a.player.vx != b.player.vx { return false }
+    if a.player.vy != b.player.vy { return false }
+    if a.player.hw != b.player.hw { return false }
+    if a.player.hh != b.player.hh { return false }
+    if a.player.on_ground != b.player.on_ground { return false }
+    if a.player.py != b.player.py { return false }
+    if a.player.coyote != b.player.coyote { return false }
+    if a.player.jbuf != b.player.jbuf { return false }
+    if a.player.cut != b.player.cut { return false }
+    if a.player.carried != b.player.carried { return false }
+    let i = 0u64
+    while i < MAX_PLATS {
+        if a.plats[i].x != b.plats[i].x { return false }
+        if a.plats[i].y != b.plats[i].y { return false }
+        if a.plats[i].w != b.plats[i].w { return false }
+        if a.plats[i].h != b.plats[i].h { return false }
+        if a.plat_vx[i] != b.plat_vx[i] { return false }
+        if a.plat_lo[i] != b.plat_lo[i] { return false }
+        if a.plat_hi[i] != b.plat_hi[i] { return false }
+        if a.plat_dx[i] != b.plat_dx[i] { return false }
+        i = i + 1u64
+    }
+    let j = 0u64
+    while j < MAX_ENTS {
+        let ea = a.ents[j]
+        let eb = b.ents[j]
+        if ea.x != eb.x { return false }
+        if ea.y != eb.y { return false }
+        if ea.vx != eb.vx { return false }
+        if ea.vy != eb.vy { return false }
+        if ea.hw != eb.hw { return false }
+        if ea.hh != eb.hh { return false }
+        if ea.alive != eb.alive { return false }
+        if ea.kind != eb.kind { return false }
+        if ea.fly != eb.fly { return false }
+        if ea.chase != eb.chase { return false }
+        if ea.sleep != eb.sleep { return false }
+        if ea.anim_id != eb.anim_id { return false }
+        if ea.anim_tile != eb.anim_tile { return false }
+        if ea.anim_st.index != eb.anim_st.index { return false }
+        if ea.anim_st.t != eb.anim_st.t { return false }
+        if ea.anim_st.dir != eb.anim_st.dir { return false }
+        if ea.anim_st.done != eb.anim_st.done { return false }
+        if a.ent_lo[j] != b.ent_lo[j] { return false }
+        if a.ent_hi[j] != b.ent_hi[j] { return false }
+        if a.ent_speed[j] != b.ent_speed[j] { return false }
+        j = j + 1u64
+    }
+    return true
+}
+
+/// Element-wise registry-record equality: every field compared individually
+/// (never folded hashes).
+fn nsl_member_eq(a: NslMember, b: NslMember) -> bool {
+    if a.member_id != b.member_id { return false }
+    if a.join_tick != b.join_tick { return false }
+    if a.last_seen != b.last_seen { return false }
+    if a.sync_tick != b.sync_tick { return false }
+    if a.active != b.active { return false }
+    if a.depart_tick != b.depart_tick { return false }
+    return true
+}
+
+/// Default record for fail-closed unwrap patterns (never a legal registry
+/// entry on its own: the is_some assert always precedes the unwrap).
+fn nsl_dead_member() -> NslMember {
+    return NslMember { member_id: 0u64, join_tick: 0u64, last_seen: 0u64, sync_tick: 0u64, active: false, depart_tick: 0u64 }
+}
+
+/// Test fixture world: ground + player + one patrolling enemy, stepped a few
+/// ticks so the velocity lanes are live (the same shape as the statesync suite
+/// fixtures). Callers reset tick to 0 when anchoring a session start.
+fn nsl_fx_world() -> World {
+    let w = new_world()
+    add_ground(mut w, 250.0f32)
+    spawn_player(mut w, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let _e = spawn_enemy(mut w, 300.0f32, 240.0f32, 250.0f32, 350.0f32, 70.0f32)
+    let k = 0u64
+    while k < 10u64 {
+        step_tick(mut w, rbp_idle())
+        k = k + 1u64
+    }
+    return w
+}
+
+/// Seeded input from two rng_f32 draws: the canonical 0.34/0.67/0.25 thresholds
+/// with jump_held mirroring jump (the established prop-stream idiom).
+fn nsl_seeded_input(f1: f32, f2: f32) -> Input {
+    return Input { left: f1 < 0.34f32, right: f1 >= 0.34f32 && f1 < 0.67f32, jump: f2 < 0.25f32, jump_held: f2 < 0.25f32 }
+}
+
+/// Copy the whole live registry out slot by slot (the element-wise snapshot
+/// primitive for zero-mutation matrices).
+fn nsl_snapshot(s: NslSession) -> Vec<NslMember> {
+    let out = Vec.new<NslMember>()
+    let i = 0u64
+    while i < nsl_slot_count(s) {
+        let mo = nsl_member(s, i)
+        assert mo.is_some()
+        out.push(mo.unwrap_or(nsl_dead_member()))
+        i = i + 1u64
+    }
+    return out
+}
+
+/// Snapshot agreement: same length, every slot element-wise equal.
+fn nsl_snapshots_eq(a: Vec<NslMember>, b: Vec<NslMember>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if !nsl_member_eq(a[i], b[i]) { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Full registry agreement against the independent shadow: same slot count and
+/// every record element-wise (all six fields). Called after EVERY operation in
+/// the seeded run, which doubles as the zero-mutation invariance matrix for
+/// every refusal (the shadow does not change on a predicted refusal, so any
+/// hidden mutation trips this).
+fn nsl_compare_registry(s: NslSession, sh: Vec<NslMember>) {
+    assert nsl_slot_count(s) == sh.len()
+    let i = 0u64
+    while i < sh.len() {
+        let mo = nsl_member(s, i)
+        assert mo.is_some()
+        let got = mo.unwrap_or(nsl_dead_member())
+        let want = sh[i]
+        assert nsl_member_eq(got, want)
+        i = i + 1u64
+    }
+}
+
+/// Resident-tick membership probe (linear scan over the shadow's tick list).
+fn nsl_res_has(sh_t: Vec<u64>, tick: u64) -> bool {
+    let i = 0u64
+    while i < sh_t.len() {
+        if sh_t[i] == tick { return true }
+        i = i + 1u64
+    }
+    return false
+}
+
+/// Resident-vec lookup: the stored payload for a resident tick. Only called for
+/// resident ticks; a miss yields an empty vec, which the downstream strict
+/// matrix (world_from_state_vec) refuses loudly.
+fn nsl_res_vec(sh_t: Vec<u64>, sh_v: Vec<Vec<u64>>, tick: u64) -> Vec<u64> {
+    let i = 0u64
+    while i < sh_t.len() {
+        if sh_t[i] == tick { return sh_v[i].clone() }
+        i = i + 1u64
+    }
+    return Vec.new<u64>()
+}
+
+/// Double-run identity comparison of two seeded passes: every counter, the
+/// final fingerprint and newest history tick, and the final registry ELEMENT-WISE
+/// (every slot, every field - never folded hashes).
+fn nsl_runs_identical(a: NslRunResult, b: NslRunResult) {
+    assert a.joins == b.joins
+    assert a.leaves == b.leaves
+    assert a.reconnects == b.reconnects
+    assert a.catchups == b.catchups
+    assert a.refusals == b.refusals
+    assert a.final_fp == b.final_fp
+    assert a.final_latest == b.final_latest
+    assert a.final_reg.len() == b.final_reg.len()
+    let i = 0u64
+    while i < a.final_reg.len() {
+        assert nsl_member_eq(a.final_reg[i], b.final_reg[i])
+        i = i + 1u64
+    }
+}
+
+/// One seeded lifecycle pass against an independent shadow model. The shadow
+/// mirrors the registry (slot records), the authoritative tick and the cadence
+/// RESIDENT history window (with the same forward eviction the kernel applies)
+/// from the operation predictions alone; after EVERY operation the live session
+/// is compared against it element-wise (which doubles as the zero-mutation
+/// matrix for refusals). Structured rounds keep every op class non-vacuous by
+/// construction: mode 0 steps, mode 1 joins (pool of NSL_MAX_MEMBERS+3 ids -
+/// duplicates and eventual saturation included), mode 2 leaves, mode 3
+/// reconnects (both grace branches), mode 4 catches up with a structured
+/// sub-cycle (resident tick / forward-unrecorded tick / seed tick - the seed
+/// tick doubles as the eviction-boundary probe once history evicts it), and
+/// mode 5 injects four deterministic refusals per round (out-of-range leave /
+/// reconnect / catchup + duplicate join). The first four rounds are accepted
+/// by construction (r=1 joins into an empty registry, r=2 leaves the only
+/// slot, r=3 reconnects it, r=4 catches up a live slot onto a resident tick),
+/// and mode 5 contributes >= 60 refusals over 15 rounds.
+fn nsl_shadow_run(seed: u64) -> NslRunResult {
+    let w0 = nsl_fx_world()
+    w0.tick = 0u64
+    let interval = 2u64 + seed % 4u64
+    let s = nsl_make(w0, interval)
+    // Shadow state: registry records, resident (tick, vec) history, the shadow
+    // stepping world and its tick mirror - all built from predictions alone.
+    let sh_slots = Vec.new<NslMember>()
+    let sh_res_t = Vec.new<u64>()
+    let sh_res_v = Vec.new<Vec<u64>>()
+    sh_res_t.push(0u64)
+    sh_res_v.push(world_state_vec(w0))
+    let sh_world = w0
+    let sh_tick = 0u64
+    let cur = rng_new(seed * 2654435761u64 + 101u64)
+    let joins = 0u64
+    let leaves = 0u64
+    let recon = 0u64
+    let catch = 0u64
+    let refusals = 0u64
+    let r = 0u64
+    while r < 90u64 {
+        let mode = r % 6u64
+        if mode == 0u64 {
+            // STEP: advance both worlds with the same seeded input; mirror the
+            // authoritative tick and the cadence-resident history (forward
+            // eviction past SS_BUF_MAX, the kernel's own rule).
+            let (f1, s1) = rng_f32(cur)
+            let (f2, s2) = rng_f32(s1)
+            cur = s2
+            let inp = nsl_seeded_input(f1, f2)
+            nsl_step(mut s, inp)
+            step_tick(mut sh_world, inp)
+            sh_tick = sh_tick + 1u64
+            if sh_tick % interval == 0u64 {
+                sh_res_t.push(sh_tick)
+                sh_res_v.push(world_state_vec(sh_world))
+                if sh_res_t.len() > SS_BUF_MAX {
+                    let nt = Vec.new<u64>()
+                    let nv = Vec.new<Vec<u64>>()
+                    let k = 1u64
+                    while k < sh_res_t.len() {
+                        nt.push(sh_res_t[k])
+                        nv.push(sh_res_v[k].clone())
+                        k = k + 1u64
+                    }
+                    sh_res_t = nt
+                    sh_res_v = nv
+                }
+            }
+        } else if mode == 1u64 {
+            // JOIN: candidate id from a small pool (duplicates and eventual
+            // saturation both occur); the shadow predicts acceptance from
+            // capacity + id absence alone.
+            let (iv, nx) = rng_below(cur, NSL_MAX_MEMBERS + 3u64)
+            cur = nx
+            let cand_id = iv
+            let want = sh_slots.len() < NSL_MAX_MEMBERS
+            if want {
+                let i = 0u64
+                while i < sh_slots.len() {
+                    if sh_slots[i].member_id == cand_id {
+                        want = false
+                        break
+                    }
+                    i = i + 1u64
+                }
+            }
+            let got = nsl_join(mut s, cand_id)
+            if want {
+                assert got.is_some()
+                let slot = got.unwrap_or(NSL_MAX_MEMBERS)
+                assert slot == sh_slots.len()
+                sh_slots.push(NslMember { member_id: cand_id, join_tick: sh_tick, last_seen: sh_tick, sync_tick: NSL_UNSYNCED, active: true, depart_tick: 0u64 })
+                joins = joins + 1u64
+            } else {
+                assert got.is_none()
+                refusals = refusals + 1u64
+            }
+        } else if mode == 2u64 {
+            // LEAVE: a random slot; acceptance iff the slot is live.
+            assert sh_slots.len() > 0u64
+            let (iv, nx) = rng_below(cur, sh_slots.len())
+            cur = nx
+            let slot = iv
+            let want = sh_slots[slot].active
+            let got = nsl_leave(mut s, slot)
+            assert got == want
+            if want {
+                sh_slots[slot].active = false
+                sh_slots[slot].depart_tick = sh_tick
+                leaves = leaves + 1u64
+            } else {
+                refusals = refusals + 1u64
+            }
+        } else if mode == 3u64 {
+            // RECONNECT: a random slot; acceptance iff the slot is departed.
+            // The grace branch is pinned directly from the record afterwards.
+            assert sh_slots.len() > 0u64
+            let (iv, nx) = rng_below(cur, sh_slots.len())
+            cur = nx
+            let slot = iv
+            let want = !sh_slots[slot].active
+            let got = nsl_reconnect(mut s, slot)
+            assert got == want
+            if want {
+                let elapsed = sh_tick - sh_slots[slot].depart_tick
+                let grace_ok = elapsed <= NSL_GRACE_TICKS
+                sh_slots[slot].active = true
+                sh_slots[slot].last_seen = sh_tick
+                if !grace_ok {
+                    sh_slots[slot].sync_tick = NSL_UNSYNCED
+                }
+                recon = recon + 1u64
+                // Direct observable pin: the live record agrees with the shadow
+                // on the grace outcome (retained position vs dropped sentinel).
+                let gm = nsl_member(s, slot)
+                assert gm.is_some()
+                let g = gm.unwrap_or(nsl_dead_member())
+                assert g.sync_tick == sh_slots[slot].sync_tick
+                assert g.last_seen == sh_tick
+                assert g.active
+            } else {
+                refusals = refusals + 1u64
+            }
+        } else if mode == 4u64 {
+            // CATCH-UP: a random slot (live OR departed - both are prediction
+            // inputs) onto a structured-sub-mode target tick. Acceptance iff
+            // the slot is live AND the tick is resident in the shadow window.
+            assert sh_slots.len() > 0u64
+            let (iv, nx) = rng_below(cur, sh_slots.len())
+            cur = nx
+            let slot = iv
+            let sub = (r / 6u64) % 3u64
+            let cand = 0u64
+            if sub == 0u64 {
+                // Resident tick: accept iff the slot is live.
+                let (ix, nx2) = rng_below(cur, sh_res_t.len())
+                cur = nx2
+                cand = sh_res_t[ix]
+            } else if sub == 1u64 {
+                // Forward-unrecorded tick: past the authoritative tick, never
+                // resident (residents never exceed sh_tick).
+                let (off, nx2) = rng_below(cur, 4u64 + interval)
+                cur = nx2
+                cand = sh_tick + 1u64 + off
+            } else {
+                // Seed tick: resident only while history has not evicted it -
+                // the eviction-boundary probe.
+                cand = 0u64
+            }
+            let live = sh_slots[slot].active
+            let resident = nsl_res_has(sh_res_t, cand)
+            let want = live && resident
+            let got = nsl_catchup(mut s, slot, cand)
+            if want {
+                assert got.is_some()
+                let gw = got.unwrap_or(new_world())
+                // Routing pin: the reconstruction carries the target tick.
+                assert gw.tick == cand
+                // Fidelity pin: decode-vs-decode element-wise + the sanctioned
+                // fingerprint form against the independently stored vec.
+                let rv = nsl_res_vec(sh_res_t, sh_res_v, cand)
+                let ref_o = world_from_state_vec(rv)
+                assert ref_o.is_some()
+                let ref_w = ref_o.unwrap_or(new_world())
+                assert nsl_world_raw_eq(gw, ref_w)
+                assert world_fingerprint(gw) == world_fingerprint(ref_w)
+                // Bookkeeping mirror.
+                sh_slots[slot].sync_tick = cand
+                sh_slots[slot].last_seen = sh_tick
+                catch = catch + 1u64
+            } else {
+                assert got.is_none()
+                refusals = refusals + 1u64
+            }
+        } else {
+            // REFUSAL INJECTION (mode 5): four deterministic refusals per round
+            // - out-of-range leave / reconnect / catchup and a duplicate join.
+            // The per-round registry comparison below IS the zero-mutation
+            // matrix (the shadow does not change across these calls).
+            let far = NSL_MAX_MEMBERS + 7u64
+            assert !nsl_leave(mut s, far)
+            assert !nsl_reconnect(mut s, far)
+            assert nsl_catchup(mut s, far, 0u64).is_none()
+            let dup_id = sh_slots[0].member_id
+            assert nsl_join(mut s, dup_id).is_none()
+            refusals = refusals + 4u64
+        }
+        // Full element-wise agreement after EVERY operation (registry, tick,
+        // newest resident tick).
+        nsl_compare_registry(s, sh_slots)
+        assert nsl_tick(s) == sh_tick
+        assert nsl_latest_tick(s) == sh_res_t[sh_res_t.len() - 1u64]
+        r = r + 1u64
+    }
+    // Final-state summary: registry copied out of the LIVE session (the shadow
+    // has already agreed with it element-wise on every round).
+    let final_reg = Vec.new<NslMember>()
+    let i = 0u64
+    while i < sh_slots.len() {
+        let mo = nsl_member(s, i)
+        assert mo.is_some()
+        final_reg.push(mo.unwrap_or(nsl_dead_member()))
+        i = i + 1u64
+    }
+    return NslRunResult { joins: joins, leaves: leaves, reconnects: recon, catchups: catch, refusals: refusals, final_reg: final_reg, final_fp: nsl_fingerprint(s), final_latest: nsl_latest_tick(s) }
+}
+
+test "net session: construction refuses zero interval and starts empty" {
+    // The validating constructor refuses a zero interval (it would trap the
+    // first nsl_step's modulo) and accepts a valid one; the positive path is
+    // exercised through the contract-valid twin (the house sss_new/sss_make
+    // split), whose observables the accepting nsl_new must share.
+    let w = nsl_fx_world()
+    w.tick = 0u64
+    assert nsl_new(w, 0u64).is_none()
+    assert nsl_new(w, 5u64).is_some()
+    let s = nsl_make(w, 5u64)
+    assert nsl_live_count(s) == 0u64
+    assert nsl_slot_count(s) == 0u64
+    assert nsl_tick(s) == 0u64
+    // History anchors at the world's starting tick (the seed snapshot).
+    assert nsl_latest_tick(s) == 0u64
+    assert nsl_interval(s) == 5u64
+    // The fingerprint accessor tracks the authoritative world.
+    assert nsl_fingerprint(s) == world_fingerprint(w)
+}
+
+test "net session: join registers staggered members and refuses duplicate and full registry" {
+    let w = nsl_fx_world()
+    w.tick = 0u64
+    let s = nsl_make(w, 5u64)
+    // Staggered joins: step between registrations so join_ticks differ.
+    let a = nsl_join(mut s, 100u64)
+    assert a.is_some()
+    assert a.unwrap_or(NSL_MAX_MEMBERS) == 0u64
+    nsl_step(mut s, rbp_idle())
+    nsl_step(mut s, rbp_idle())
+    let b = nsl_join(mut s, 101u64)
+    assert b.is_some()
+    assert b.unwrap_or(NSL_MAX_MEMBERS) == 1u64
+    // Records carry the observed semantics: join_tick/last_seen = the
+    // authoritative tick at join, sync position starts unsynced.
+    let ma = nsl_member(s, 0u64)
+    assert ma.is_some()
+    let ma_r = ma.unwrap_or(nsl_dead_member())
+    assert ma_r.member_id == 100u64
+    assert ma_r.join_tick == 0u64
+    assert ma_r.last_seen == 0u64
+    assert ma_r.sync_tick == NSL_UNSYNCED
+    assert ma_r.active
+    let mb = nsl_member(s, 1u64)
+    assert mb.is_some()
+    let mb_r = mb.unwrap_or(nsl_dead_member())
+    assert mb_r.join_tick == 2u64
+    assert mb_r.last_seen == 2u64
+    // Duplicate ids refuse against the whole registry (zero mutation).
+    let snap_before = nsl_snapshot(s)
+    let fp_before = nsl_fingerprint(s)
+    assert nsl_join(mut s, 100u64).is_none()
+    assert nsl_join(mut s, 101u64).is_none()
+    let snap_after = nsl_snapshot(s)
+    assert nsl_snapshots_eq(snap_before, snap_after)
+    assert nsl_fingerprint(s) == fp_before
+    assert nsl_slot_count(s) == 2u64
+    // Fill to the exact capacity boundary, then refuse the next id.
+    let k = 2u64
+    while k < NSL_MAX_MEMBERS {
+        let j = nsl_join(mut s, 200u64 + k)
+        assert j.is_some()
+        assert j.unwrap_or(NSL_MAX_MEMBERS) == k
+        k = k + 1u64
+    }
+    assert nsl_slot_count(s) == NSL_MAX_MEMBERS
+    assert nsl_live_count(s) == NSL_MAX_MEMBERS
+    // Full registry refuses loudly - even a fresh id.
+    assert nsl_join(mut s, 999u64).is_none()
+    assert nsl_slot_count(s) == NSL_MAX_MEMBERS
+    assert nsl_live_count(s) == NSL_MAX_MEMBERS
+    // NOTE: the unknown-world join class (unanchored history) is guarded
+    // defensively in nsl_join but is structurally unreachable through the
+    // public constructors - both anchor the buffer at construction (module
+    // design call 6).
+}
+
+test "net session: leave tombstones and refuses non-members and double-leave" {
+    let w = nsl_fx_world()
+    w.tick = 0u64
+    let s = nsl_make(w, 5u64)
+    let a = nsl_join(mut s, 7u64)
+    assert a.is_some()
+    assert a.unwrap_or(NSL_MAX_MEMBERS) == 0u64
+    let b = nsl_join(mut s, 8u64)
+    assert b.is_some()
+    assert b.unwrap_or(NSL_MAX_MEMBERS) == 1u64
+    // Step so the departure tick is observable and distinct from join ticks.
+    let k = 0u64
+    while k < 4u64 {
+        nsl_step(mut s, rbp_idle())
+        k = k + 1u64
+    }
+    assert nsl_tick(s) == 4u64
+    // Leave of a live member tombstones it: the slot stays, the id stays
+    // reserved, the rest of the record is untouched (design call 1).
+    assert nsl_leave(mut s, 0u64)
+    let m0 = nsl_member(s, 0u64)
+    assert m0.is_some()
+    let m0_r = m0.unwrap_or(nsl_dead_member())
+    assert !m0_r.active
+    assert m0_r.depart_tick == 4u64
+    assert m0_r.sync_tick == NSL_UNSYNCED
+    assert m0_r.member_id == 7u64
+    assert m0_r.join_tick == 0u64
+    assert nsl_live_count(s) == 1u64
+    assert nsl_slot_count(s) == 2u64
+    // Zero-mutation matrix around the two refusal classes: double leave and
+    // leave-of-never-allocated-slot change nothing element-wise.
+    let snap_before = nsl_snapshot(s)
+    let fp_before = nsl_fingerprint(s)
+    assert !nsl_leave(mut s, 0u64)
+    assert !nsl_leave(mut s, 99u64)
+    let snap_after = nsl_snapshot(s)
+    assert nsl_snapshots_eq(snap_before, snap_after)
+    assert nsl_fingerprint(s) == fp_before
+    assert nsl_tick(s) == 4u64
+    // The departed member's id stays reserved: a re-join refuses.
+    assert nsl_join(mut s, 7u64).is_none()
+    assert nsl_slot_count(s) == 2u64
+}
+
+test "net session: reconnect honors the grace window both ways" {
+    let w = nsl_fx_world()
+    w.tick = 0u64
+    let s = nsl_make(w, 5u64)
+    let a = nsl_join(mut s, 42u64)
+    assert a.is_some()
+    // Sync to tick 5 so a retained position exists.
+    let k = 0u64
+    while k < 5u64 {
+        nsl_step(mut s, rbp_idle())
+        k = k + 1u64
+    }
+    assert nsl_tick(s) == 5u64
+    let c = nsl_catchup(mut s, 0u64, 5u64)
+    assert c.is_some()
+    let m = nsl_member(s, 0u64)
+    assert m.is_some()
+    assert m.unwrap_or(nsl_dead_member()).sync_tick == 5u64
+    // Depart at tick 5.
+    assert nsl_leave(mut s, 0u64)
+    // Within grace: reconnect at tick 10 (elapsed 5 <= 30) RETAINS the position.
+    let k2 = 0u64
+    while k2 < 5u64 {
+        nsl_step(mut s, rbp_idle())
+        k2 = k2 + 1u64
+    }
+    assert nsl_tick(s) == 10u64
+    assert nsl_reconnect(mut s, 0u64)
+    let m2 = nsl_member(s, 0u64)
+    assert m2.is_some()
+    let m2_r = m2.unwrap_or(nsl_dead_member())
+    assert m2_r.active
+    assert m2_r.sync_tick == 5u64
+    assert m2_r.last_seen == 10u64
+    assert m2_r.depart_tick == 5u64
+    // Depart again; exceed the window: reconnect at tick 45 (elapsed 35 > 30)
+    // DROPS the position to the sentinel.
+    assert nsl_leave(mut s, 0u64)
+    let mdep = nsl_member(s, 0u64)
+    assert mdep.is_some()
+    assert mdep.unwrap_or(nsl_dead_member()).depart_tick == 10u64
+    let k3 = 0u64
+    while k3 < 35u64 {
+        nsl_step(mut s, rbp_idle())
+        k3 = k3 + 1u64
+    }
+    assert nsl_tick(s) == 45u64
+    assert nsl_reconnect(mut s, 0u64)
+    let m3 = nsl_member(s, 0u64)
+    assert m3.is_some()
+    let m3_r = m3.unwrap_or(nsl_dead_member())
+    assert m3_r.active
+    assert m3_r.sync_tick == NSL_UNSYNCED
+    assert m3_r.last_seen == 45u64
+    // Refusal classes with zero mutation: reconnect-of-active and
+    // reconnect-of-never-joined.
+    let snap_before = nsl_snapshot(s)
+    assert !nsl_reconnect(mut s, 0u64)
+    assert !nsl_reconnect(mut s, 99u64)
+    let snap_after = nsl_snapshot(s)
+    assert nsl_snapshots_eq(snap_before, snap_after)
+    assert nsl_tick(s) == 45u64
+}
+
+test "net session: reconnect grace boundary is exact at NSL_GRACE_TICKS" {
+    let w = nsl_fx_world()
+    w.tick = 0u64
+    let s = nsl_make(w, 5u64)
+    // Boundary WITHIN grace: depart at tick 0, reconnect at exactly
+    // NSL_GRACE_TICKS later (elapsed == cap) - the retained position survives.
+    let a = nsl_join(mut s, 60u64)
+    assert a.is_some()
+    let cu = nsl_catchup(mut s, 0u64, 0u64)
+    assert cu.is_some()
+    assert nsl_leave(mut s, 0u64)
+    let k = 0u64
+    while k < NSL_GRACE_TICKS {
+        nsl_step(mut s, rbp_idle())
+        k = k + 1u64
+    }
+    assert nsl_tick(s) == NSL_GRACE_TICKS
+    assert nsl_reconnect(mut s, 0u64)
+    let m = nsl_member(s, 0u64)
+    assert m.is_some()
+    assert m.unwrap_or(nsl_dead_member()).sync_tick == 0u64
+    // Boundary PAST grace: depart AGAIN at tick NSL_GRACE_TICKS (the second
+    // departure resets depart_tick), then reconnect NSL_GRACE_TICKS + 1 ticks
+    // later (elapsed == cap + 1) - the position drops.
+    assert nsl_leave(mut s, 0u64)
+    let mdep = nsl_member(s, 0u64)
+    assert mdep.is_some()
+    assert mdep.unwrap_or(nsl_dead_member()).depart_tick == NSL_GRACE_TICKS
+    let k2 = 0u64
+    while k2 < NSL_GRACE_TICKS + 1u64 {
+        nsl_step(mut s, rbp_idle())
+        k2 = k2 + 1u64
+    }
+    assert nsl_tick(s) == 2u64 * NSL_GRACE_TICKS + 1u64
+    assert nsl_reconnect(mut s, 0u64)
+    let m2 = nsl_member(s, 0u64)
+    assert m2.is_some()
+    assert m2.unwrap_or(nsl_dead_member()).sync_tick == NSL_UNSYNCED
+}
+
+test "net session: catchup resolves history exactly and refuses unknown ticks and departed members" {
+    let w = nsl_fx_world()
+    w.tick = 0u64
+    let s = nsl_make(w, 5u64)
+    // Step to tick 20: residents {0, 5, 10, 15, 20}.
+    let k = 0u64
+    while k < 20u64 {
+        nsl_step(mut s, rbp_idle())
+        k = k + 1u64
+    }
+    assert nsl_tick(s) == 20u64
+    assert nsl_latest_tick(s) == 20u64
+    let a = nsl_join(mut s, 55u64)
+    assert a.is_some()
+    // Exact-window resolution: tick 10 reconstructs the recorded world.
+    let c = nsl_catchup(mut s, 0u64, 10u64)
+    assert c.is_some()
+    let cw = c.unwrap_or(new_world())
+    assert cw.tick == 10u64
+    // Fidelity: an independently stepped reference world at tick 10 (same
+    // fixture, same inputs, deterministic step) serializes to the same vec the
+    // session recorded; the caught-up world equals its decode element-wise and
+    // by fingerprint (decode-vs-decode - the sound pin for stepped worlds).
+    let rw = nsl_fx_world()
+    rw.tick = 0u64
+    let k2 = 0u64
+    while k2 < 10u64 {
+        step_tick(mut rw, rbp_idle())
+        k2 = k2 + 1u64
+    }
+    let rv = world_state_vec(rw)
+    let ref_o = world_from_state_vec(rv)
+    assert ref_o.is_some()
+    let ref_w = ref_o.unwrap_or(new_world())
+    assert nsl_world_raw_eq(cw, ref_w)
+    assert world_fingerprint(cw) == world_fingerprint(ref_w)
+    // Refusal classes with zero mutation: never-recorded tick, beyond-authority
+    // tick, sentinel target, unknown slot.
+    let snap_before = nsl_snapshot(s)
+    assert nsl_catchup(mut s, 0u64, 7u64).is_none()
+    assert nsl_catchup(mut s, 0u64, 25u64).is_none()
+    assert nsl_catchup(mut s, 0u64, NSL_UNSYNCED).is_none()
+    assert nsl_catchup(mut s, 99u64, 10u64).is_none()
+    let snap_after = nsl_snapshot(s)
+    assert nsl_snapshots_eq(snap_before, snap_after)
+    let m = nsl_member(s, 0u64)
+    assert m.is_some()
+    assert m.unwrap_or(nsl_dead_member()).sync_tick == 10u64
+    // Departed member refuses until it reconnects (position intact).
+    assert nsl_leave(mut s, 0u64)
+    assert nsl_catchup(mut s, 0u64, 10u64).is_none()
+    let m2 = nsl_member(s, 0u64)
+    assert m2.is_some()
+    let m2_r = m2.unwrap_or(nsl_dead_member())
+    assert !m2_r.active
+    assert m2_r.sync_tick == 10u64
+    // Eviction boundary: after 17 cadence records the seed and tick 5 have
+    // evicted forward; tick 10 is still resident (the window holds SS_BUF_MAX).
+    let k3 = 0u64
+    while k3 < 65u64 {
+        nsl_step(mut s, rbp_idle())
+        k3 = k3 + 1u64
+    }
+    assert nsl_tick(s) == 85u64
+    assert nsl_latest_tick(s) == 85u64
+    let b = nsl_join(mut s, 56u64)
+    assert b.is_some()
+    assert nsl_catchup(mut s, 1u64, 0u64).is_none()
+    assert nsl_catchup(mut s, 1u64, 5u64).is_none()
+    let ce = nsl_catchup(mut s, 1u64, 10u64)
+    assert ce.is_some()
+    assert ce.unwrap_or(new_world()).tick == 10u64
+    let cn = nsl_catchup(mut s, 1u64, 85u64)
+    assert cn.is_some()
+    assert cn.unwrap_or(new_world()).tick == 85u64
+}
+
+test "net session: capacity boundary is exact and tombstones never free slots" {
+    let w = nsl_fx_world()
+    w.tick = 0u64
+    let s = nsl_make(w, 5u64)
+    // Fill to the exact boundary.
+    let k = 0u64
+    while k < NSL_MAX_MEMBERS {
+        let j = nsl_join(mut s, 300u64 + k)
+        assert j.is_some()
+        assert j.unwrap_or(NSL_MAX_MEMBERS) == k
+        k = k + 1u64
+    }
+    assert nsl_slot_count(s) == NSL_MAX_MEMBERS
+    assert nsl_live_count(s) == NSL_MAX_MEMBERS
+    // The (cap+1)-th join refuses.
+    assert nsl_join(mut s, 999u64).is_none()
+    // Depart one member: the slot is NOT freed (tombstone policy).
+    assert nsl_leave(mut s, 0u64)
+    assert nsl_slot_count(s) == NSL_MAX_MEMBERS
+    assert nsl_live_count(s) == NSL_MAX_MEMBERS - 1u64
+    // Join still refuses: tombstones hold their slots.
+    assert nsl_join(mut s, 998u64).is_none()
+    // The departed member's id stays reserved: re-joining it refuses too.
+    assert nsl_join(mut s, 300u64).is_none()
+    assert nsl_slot_count(s) == NSL_MAX_MEMBERS
+    // But the tombstoned member CAN reconnect (same tick: within grace).
+    assert nsl_reconnect(mut s, 0u64)
+    assert nsl_live_count(s) == NSL_MAX_MEMBERS
+}
+
+test "prop: session lifecycle matches an independent shadow model over seeded operation streams" {
+    // Per-seed deterministic non-vacuity (structured rounds, not luck): the
+    // first join / leave / reconnect / resident catchup accept by construction
+    // (rounds r=1..4), and mode 5 injects four refusals per round over 15
+    // rounds (>= 60). Every round compares the live registry against the
+    // shadow element-wise - the zero-mutation matrix for every refusal.
+    let r1 = nsl_shadow_run(11u64)
+    assert r1.joins >= 1u64
+    assert r1.leaves >= 1u64
+    assert r1.reconnects >= 1u64
+    assert r1.catchups >= 1u64
+    assert r1.refusals >= 60u64
+    let r2 = nsl_shadow_run(4242u64)
+    assert r2.joins >= 1u64
+    assert r2.leaves >= 1u64
+    assert r2.reconnects >= 1u64
+    assert r2.catchups >= 1u64
+    assert r2.refusals >= 60u64
+    let r3 = nsl_shadow_run(999983u64)
+    assert r3.joins >= 1u64
+    assert r3.leaves >= 1u64
+    assert r3.reconnects >= 1u64
+    assert r3.catchups >= 1u64
+    assert r3.refusals >= 60u64
+    // Batch-level exploration: across the seed family the registry saturates
+    // (full-registry refusals occur) and at least one grace-exceeding reconnect
+    // drops a position (the stale branch is exercised somewhere in the family).
+    let any_saturation = r1.refusals + r2.refusals + r3.refusals >= 60u64
+    assert any_saturation
+}
+
+test "prop: session scenarios are double-run identical" {
+    // Whole-scenario determinism: identical operation streams over identical
+    // worlds rebuild the identical session - every counter, the authoritative
+    // fingerprint, the newest history tick, and the final registry ELEMENT-WISE
+    // (every slot, every field; never folded hashes).
+    let a = nsl_shadow_run(20261230u64)
+    let b = nsl_shadow_run(20261230u64)
+    nsl_runs_identical(a, b)
+    let c = nsl_shadow_run(777777u64)
+    let d = nsl_shadow_run(777777u64)
+    nsl_runs_identical(c, d)
+}

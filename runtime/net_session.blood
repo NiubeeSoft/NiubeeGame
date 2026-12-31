@@ -1,0 +1,309 @@
+namespace niubee.runtime
+
+// Netcode session lifecycle (campaign netcode arc #2): the join/leave/reconnect
+// member registry and statesync-history resume layer that wraps the three named
+// netcode paradigms (lockstep frame-sync, rollback prediction, state-sync
+// interpolation). The paradigms reconcile WITHIN a session; this module owns the
+// session itself - who is in it, when they joined, where their sync position
+// sits, and how a returning or late member re-anchors to the authoritative
+// world. It composes over the already-gated primitives instead of reinventing
+// them: the history buffer IS an SsClient (net_statesync), every world payload
+// rides the world_state_vec / world_from_state_vec strict lanes (net_state),
+// and fidelity pins use world_fingerprint. The LockSession bundling pattern
+// (session + inputs + beat tracker in one mutable holder) is the structural
+// precedent for carrying the authoritative world, its history buffer and the
+// registry together in one value.
+//
+// DESIGN CALLS (each pinned here so consumers and tests agree):
+//
+// 1. TOMBSTONE, NOT SLOT REUSE. A departed member's slot stays in the registry
+//    with active=false forever; slots are never recycled and member ids stay
+//    reserved for the session's lifetime. Rationale: stable handles (every
+//    operation keys on the slot join returned, and a reused slot would silently
+//    re-point old handles at a different member) and trivially correct duplicate
+//    detection (a duplicate id refuses against the whole registry, active or
+//    not). The cost - the registry fills permanently with tombstones - is the
+//    refuse-not-silent pressure valve: once NSL_MAX_MEMBERS slots exist, join
+//    refuses loudly (the NET_BEAT_MAX saturation convention).
+//
+// 2. GRACE WINDOW ON SYNC POSITION. A leaving member's sync position is retained
+//    for NSL_GRACE_TICKS ticks past the departure. Reconnecting within the grace
+//    window resumes from the retained position (sync_tick unchanged); reconnecting
+//    after it drops the position to the NSL_UNSYNCED sentinel and the member must
+//    catch up fresh from history. Rationale for the length: NSL_GRACE_TICKS mirrors
+//    SS_EXTRAP_MAX's ~0.5s-at-60Hz dead-reckoning horizon - a reconnect inside the
+//    same window the presentation layer tolerates for gaps keeps its position;
+//    outside it the position is stale enough to warrant a full re-anchor. The
+//    buffer itself is NOT per-member: history is shared (one SsClient for the
+//    whole session), so "retained" means the member's POSITION survives, not a
+//    private copy of snapshots.
+//
+// 3. CATCH-UP PATH = HISTORY WALK VIA sss_world_at. A joining or reconnecting
+//    member re-anchors through the session's recorded snapshot history (the
+//    richer primitive: exact-window lookup reconstructs the authoritative world
+//    at ANY resident tick). The snapshot path (sss_snap_authority adopting a
+//    caller-supplied vec) is the documented alternative for resuming BEYOND the
+//    history depth - out of scope here: history depth is SS_BUF_MAX snapshots
+//    wide (NSL_MAX history ticks = SS_BUF_MAX * interval), and a target tick
+//    outside that window refuses with .None and zero mutation.
+//
+// 4. RECORD-AFTER-STEP CADENCE. nsl_step advances the authoritative world first,
+//    then hands the POST-STEP world to sss_record. The tick field and the vec's
+//    lane 11 are derived from the same world in the same call, so they agree by
+//    construction (the R72 mismatch class cannot arise on this path - the same
+//    argument sss_record's own docs make). Off-cadence ticks refuse inside
+//    sss_record and the result is intentionally ignored: cadence is the kernel's
+//    rule, not the driver's. History therefore holds the seed world at its
+//    starting tick plus every post-step world whose tick lands on a multiple of
+//    the interval.
+//
+// 5. LAST-SEEN SEMANTICS. last_seen advances on every successful member-facing
+//    operation (join, catchup, reconnect) to the AUTHORITATIVE tick at the time
+//    of the operation - the moment the session observed the member. There is no
+//    heartbeat op: minimal API surface; a consumer needing liveness polls
+//    last_seen against nsl_tick.
+//
+// 6. FAIL-CLOSED FORMS. Every refusal is a documented false/.None with ZERO
+//    element-wise mutation: unknown slot (out of range), duplicate join, full
+//    registry, leave-of-non-member (unknown slot OR already-departed slot),
+//    reconnect-of-never-joined (unknown slot), reconnect-of-active-member
+//    (out of contract - they are already here), catchup-of-departed-member
+//    (must reconnect first), and catchup-of-a-tick-the-history-does-not-hold.
+//    The "unknown-world" join class (joining a session whose authoritative world
+//    is not anchored in history) is guarded defensively in nsl_join; both public
+//    constructors anchor the buffer, so the class is structurally unreachable
+//    through the public API today and the guard is belt-and-braces for future
+//    constructors.
+//
+// 7. DETERMINISM. Every operation is tick-driven (no clock anywhere in this
+//    module): identical operation sequences over identical worlds yield
+//    bit-identical session state - registry records element-wise (never folded
+//    hashes), authoritative world fingerprint, history residency.
+
+/// Registry capacity in slots (live members AND tombstones together). Chosen
+/// inside the campaign's 8-16 guidance band: large enough for a small-party
+/// session, small enough that the linear scans below stay trivial. Past the cap
+/// join refuses loudly (refuse-not-silent, the NET_BEAT_MAX convention) - the
+/// tombstone policy (design call 1) means saturation is permanent until the
+/// session object itself is discarded.
+pub const NSL_MAX_MEMBERS: u64 = 12u64
+
+/// Reconnect grace window in ticks: a departing member's sync position is
+/// retained this many authoritative ticks past departure (design call 2).
+/// Mirrors SS_EXTRAP_MAX's ~0.5s-at-60Hz horizon.
+pub const NSL_GRACE_TICKS: u64 = 30u64
+
+/// Sentinel sync position meaning "not synced yet" (or "position dropped by a
+/// stale reconnect"). Distinct from every legal tick: no history tick can ever
+/// equal u64 max, so the sentinel can never alias a real position.
+pub const NSL_UNSYNCED: u64 = 0xFFFFFFFFFFFFFFFFu64
+
+/// One registry record: the member's logical wire identity, when it joined, when
+/// the session last saw it, where its sync position sits, whether it is still
+/// present, and (when departed) the tick it left. All scalar lanes, so the record
+/// is Copy and comparable element-wise field by field (never folded hashes).
+@derive(Copy) pub struct NslMember {
+    /// Logical member identity supplied by the caller at join; stays reserved
+    /// for the session's lifetime even after departure (tombstone policy).
+    pub member_id: u64,
+    /// Authoritative tick at which the member joined.
+    pub join_tick: u64,
+    /// Authoritative tick of the most recent successful member-facing operation
+    /// (join / catchup / reconnect) - design call 5.
+    pub last_seen: u64,
+    /// The member's current sync position: a history tick it has caught up to,
+    /// or NSL_UNSYNCED before the first catchup (or after a stale reconnect).
+    pub sync_tick: u64,
+    /// True while present; false marks the tombstone (slot retained, design call 1).
+    pub active: bool,
+    /// Authoritative tick at departure; meaningful only while active=false.
+    pub depart_tick: u64,
+}
+
+/// The session holder (LockSession bundling precedent): the member registry, the
+/// authoritative world, its shared statesync history buffer and the recording
+/// cadence in one mutable value. Fields are deliberately unexported (the
+/// SsClient kernel style): ALL mutation goes through the guarded operations
+/// below, so every fail-closed form stays the single source of truth.
+pub struct NslSession {
+    members: Vec<NslMember>,
+    world: World,
+    auth: SsClient,
+    interval: u64,
+}
+
+/// Validating constructor: refuses a zero interval (which would trap on the
+/// first nsl_step's modulo arithmetic) and otherwise anchors a fresh session on
+/// the given world: empty registry, history seeded with the world at its
+/// starting tick via sss_make (delay_ticks is irrelevant to record/lookup-only
+/// usage and kept at zero). Composes sss_make's seeding semantics.
+pub fn nsl_new(w: World, interval: u64) -> Option<NslSession> {
+    if interval == 0u64 { return .None }
+    return .Some(nsl_make(w, interval))
+}
+
+/// Contract-valid twin for consumers that have checked their inputs (demos,
+/// probes, tests): identical body to nsl_new's accepted path. Calling with
+/// interval zero violates the contract and traps at the first nsl_step.
+pub fn nsl_make(w: World, interval: u64) -> NslSession {
+    return NslSession {
+        members: Vec.new<NslMember>(),
+        world: w,
+        auth: sss_make(w, interval, 0u64),
+        interval: interval,
+    }
+}
+
+/// Join: registers a member and returns its slot (the handle every later
+/// operation uses). Refuses with .None and zero mutation when the registry is
+/// full (NSL_MAX_MEMBERS slots, tombstones included - design call 1), when the
+/// member id is already registered (active OR tombstoned: ids stay reserved),
+/// or - defensively - when the session's history holds no anchorable world
+/// (the unknown-world class; structurally unreachable through the public
+/// constructors, design call 6). The new member's sync position starts at
+/// NSL_UNSYNCED: joining does NOT auto-catch-up, it registers; nsl_catchup
+/// anchors the position explicitly.
+pub fn nsl_join(mut s: NslSession, member_id: u64) -> Option<u64> {
+    // Unknown-world guard (defensive; see design call 6).
+    if sss_buf_len(s.auth) == 0u64 { return .None }
+    // Full registry refuses loudly rather than evicting or growing.
+    if s.members.len() >= NSL_MAX_MEMBERS { return .None }
+    // Duplicate id refuses against the WHOLE registry (tombstones included).
+    let i = 0u64
+    while i < s.members.len() {
+        if s.members[i].member_id == member_id { return .None }
+        i = i + 1u64
+    }
+    let slot = s.members.len()
+    s.members.push(NslMember {
+        member_id: member_id,
+        join_tick: s.world.tick,
+        last_seen: s.world.tick,
+        sync_tick: NSL_UNSYNCED,
+        active: true,
+        depart_tick: 0u64,
+    })
+    return .Some(slot)
+}
+
+/// Leave: marks a live member departed (tombstone - design call 1). Returns true
+/// on success, recording the departure tick for the grace window. Refuses with
+/// false and zero mutation for an unknown slot (leave-of-non-member) or an
+/// already-departed slot (double leave). The member's sync position is RETAINED
+/// in the tombstone for the grace window; nothing else about the record changes.
+pub fn nsl_leave(mut s: NslSession, slot: u64) -> bool {
+    if slot >= s.members.len() { return false }
+    if !s.members[slot].active { return false }
+    s.members[slot].active = false
+    s.members[slot].depart_tick = s.world.tick
+    return true
+}
+
+/// Reconnect: reactivates a departed member. Within the grace window
+/// (authoritative tick - depart_tick <= NSL_GRACE_TICKS) the retained sync
+/// position survives untouched - the member resumes where it left off. Past the
+/// window the position drops to NSL_UNSYNCED and the member must catch up fresh
+/// from history (design call 2). Refuses with false and zero mutation for an
+/// unknown slot (reconnect-of-never-joined) or an active slot (reconnect-of-
+/// active-member: out of contract). last_seen advances on acceptance.
+pub fn nsl_reconnect(mut s: NslSession, slot: u64) -> bool {
+    if slot >= s.members.len() { return false }
+    if s.members[slot].active { return false }
+    // Subtraction form: depart_tick is always <= the monotonic authoritative
+    // tick, so elapsed cannot underflow, and no addition can overflow.
+    let elapsed = s.world.tick - s.members[slot].depart_tick
+    if elapsed > NSL_GRACE_TICKS {
+        s.members[slot].sync_tick = NSL_UNSYNCED
+    }
+    s.members[slot].active = true
+    s.members[slot].last_seen = s.world.tick
+    return true
+}
+
+/// Catch-up: the late-join / reconnect resume path (design call 3). Resolves the
+/// authoritative world at `tick` through the shared history buffer's exact-window
+/// lookup (sss_world_at) and returns the reconstruction; on success the member's
+/// sync position becomes `tick` and last_seen advances to the authoritative tick.
+/// Refuses with .None and zero member mutation when the slot is unknown or
+/// departed (a departed member must reconnect first) or when the history does
+/// not hold `tick` verbatim (never recorded, already evicted forward, or beyond
+/// the history depth - the sss_snap_authority path is the documented alternative
+/// there, out of scope for this module).
+pub fn nsl_catchup(mut s: NslSession, slot: u64, tick: u64) -> Option<World> {
+    if slot >= s.members.len() { return .None }
+    if !s.members[slot].active { return .None }
+    // Resolve FIRST (read-borrow of the history buffer), mutate only on success:
+    // a refused catchup leaves the registry element-wise untouched.
+    let wopt = sss_world_at(s.auth, tick)
+    if wopt.is_none() { return .None }
+    let w = wopt.unwrap_or(new_world())
+    s.members[slot].sync_tick = tick
+    s.members[slot].last_seen = s.world.tick
+    return .Some(w)
+}
+
+/// Advance the authoritative world by one tick (record-after-step, design call
+/// 4): step first, then hand the post-step world to sss_record. Off-cadence and
+/// stale records refuse inside the kernel and the result is intentionally
+/// ignored - cadence is the kernel's rule, not the driver's. Member records are
+/// untouched: stepping is session-internal, not a member-facing operation
+/// (design call 5).
+pub fn nsl_step(mut s: NslSession, input: Input) {
+    step_tick(mut s.world, input)
+    let _ = sss_record(mut s.auth, s.world)
+}
+
+/// Live member count (active slots only; tombstones excluded).
+pub fn nsl_live_count(s: NslSession) -> u64 {
+    let n = 0u64
+    let i = 0u64
+    while i < s.members.len() {
+        if s.members[i].active { n = n + 1u64 }
+        i = i + 1u64
+    }
+    return n
+}
+
+/// Slot count (live members AND tombstones): the registry occupancy the capacity
+/// bound measures (design call 1).
+pub fn nsl_slot_count(s: NslSession) -> u64 {
+    return s.members.len()
+}
+
+/// The authoritative tick (the world's own tick counter).
+pub fn nsl_tick(s: NslSession) -> u64 {
+    return s.world.tick
+}
+
+/// The newest tick the history buffer holds (the freshest legal catch-up target
+/// without stepping further). Seeds at the session's starting tick.
+pub fn nsl_latest_tick(s: NslSession) -> u64 {
+    return sss_latest(s.auth)
+}
+
+/// The recording cadence in ticks (constructor argument, mirrored for reads).
+pub fn nsl_interval(s: NslSession) -> u64 {
+    return s.interval
+}
+
+/// Registry record lookup: Some only for an allocated slot. The record is Copy,
+/// so callers compare it element-wise field by field (never folded hashes).
+pub fn nsl_member(s: NslSession, slot: u64) -> Option<NslMember> {
+    if slot >= s.members.len() { return .None }
+    return .Some(s.members[slot])
+}
+
+/// The authoritative world (copy). Consumers comparing it against a caught-up
+/// world must account for milli quantization: the sound element-wise pin is
+/// decode-vs-decode (catchup world vs world_from_state_vec of the recorded vec),
+/// with world_fingerprint as the sanctioned summary form.
+pub fn nsl_world(s: NslSession) -> World {
+    return s.world
+}
+
+/// Fingerprint of the authoritative world - the sanctioned one-word summary for
+/// divergence-style comparison (world_fingerprint composes world_state_vec and
+/// seq_checksum; identical worlds fingerprint identically on native and WASM).
+pub fn nsl_fingerprint(s: NslSession) -> u64 {
+    return world_fingerprint(s.world)
+}

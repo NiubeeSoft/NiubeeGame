@@ -27,4 +27,60 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
                    const uint16_t *idx, uint64_t ni, const float *view_proj,
                    const float *light, float ambient, int clear_first);
 
+// ---- U2 route B signed-off depth API (round 96) ---------------------------
+// Additive surface exposing the host lane's depth-stencil path to Blood
+// callers through the per-host wrappers (nh3d_depth_probe /
+// nh3d_draw_mesh_list_3d in host.m / host_linux.c / host_win.c). The
+// gpu-package contract lane stays status quo by design (see
+// runtime/gpu_contract_tests.blood header); this is the maintained depth
+// path for future GPU-lane features (shadow maps, post-FX depth input, PBR
+// depth). Every symbol below is prefixed nh3d_ and sign-off purpose is
+// documented per symbol. ADDITIVE ONLY: existing symbols/signatures are
+// untouched; no existing code path changes behavior.
+
+/// Maximum meshes per nh3d_draw_mesh_list batch (documented limit; mirrors
+/// the HD_MAX_LIST_MESHES constant in host_depth.blood).
+#define NH3D_MAX_LIST_MESHES 8
+
+/// U2 route B (round 96) signed-off depth capability probe. Ensures the
+/// shared 3D core is live (first call creates the depth texture, buffers,
+/// bind group and depth-stencil pipeline - an init side effect) and returns
+/// a capability bitmask:
+///   bit0 (1) = depth-stencil attachment active: depth-tested draws work;
+///   bit1 (2) = reserved, future round: depth texture sampleable (shadow
+///              maps / post-FX depth input need a TextureBinding usage bit
+///              the current depth texture does not carry);
+///   bit2 (4) = reserved, future round: depth copy-readback (needs CopySrc).
+/// PRECONDITION: call AFTER host init and atlas upload - the depth-tested
+/// pipeline binds the atlas texture, so before an atlas exists this returns
+/// 0 (fail closed) exactly like a draw would refuse.
+/// Returns 0 when the host/device is not ready or core init failed - callers
+/// MUST fail closed on 0 (e.g. hosts without the offscreen/GPU family, or
+/// pre-atlas state).
+int nh3d_depth_caps(const Nh3dHost *h);
+
+/// U2 route B (round 96) signed-off batched depth-tested draw: renders up to
+/// NH3D_MAX_LIST_MESHES meshes given as sub-ranges of concatenated vertex /
+/// index streams (vert_off/vert_n in vertices, idx_off/idx_n in indices),
+/// through the SAME depth-stencil path as nh3d_draw_mesh - one queue-ordered
+/// submit per mesh, so a later mesh's buffer write never races an earlier
+/// mesh's draw. `clear_first` applies to the FIRST mesh only (subsequent
+/// meshes preserve color+depth, composing in depth order). Every descriptor
+/// is validated BEFORE any draw (fail closed: a bad range leaves the frame
+/// untouched); per-mesh counts stay within MESH3D_MAX_VERTS/MAX_IDX.
+/// INDEX CONTRACT (read before calling): each mesh's sub-range is copied to
+/// the core vertex/index buffer at offset 0, so the indices inside a mesh's
+/// idx sub-range MUST be 0-BASED RELATIVE to that sub-range (exactly what
+/// the per-mesh builders in runtime/mesh3d.blood produce - every mesh's
+/// indices start at 0). Absolute stream-wide indices would reference the
+/// wrong buffer slots. vert_n/idx_n must be the EXACT per-mesh counts.
+/// Returns 0 when all meshes drew, 1 on the first failure (remaining meshes
+/// are skipped).
+int nh3d_draw_mesh_list(const Nh3dHost *h, const float *verts, uint64_t nv,
+                        const uint16_t *idx, uint64_t ni,
+                        const uint64_t *vert_off, const uint64_t *vert_n,
+                        const uint64_t *idx_off, const uint64_t *idx_n,
+                        uint64_t nmesh, const float *view_proj,
+                        const float *light, float ambient, int clear_first);
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

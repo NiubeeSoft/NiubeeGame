@@ -1200,6 +1200,53 @@ int nh_draw_mesh_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64
     return nh3d_draw_mesh(&h, verts, nv, idx, ni, view_proj, light, ambient, clear_first);
 }
 
+// ---- U2 route B signed-off depth lane (round 96): Blood-facing wrappers ----
+// Same g_ctx fill shape as nh_draw_mesh_3d above; the sign-off contract lives
+// in render3d_common.h. ADDITIVE ONLY - no existing symbol changes. NOTE: the
+// Windows host lacks the offscreen readback family (nh_init_offscreen /
+// nh_copy_pixels / nh_pixel_bytes), so these entries render into the window
+// target here and end-to-end PIXEL verification stays mac/linux-only (same
+// convention as the missing-offscreen-family gap); they are real wrappers,
+// not "unavailable" stubs, because the windowed 3D path exists on this host.
+
+/// Signed-off depth capability probe (bit0 = depth-stencil path live; 0 =
+/// unavailable, fail closed). Returns 0 before window init.
+int nh3d_depth_probe(void) {
+    if (!g_ctx.ready) return 0;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_depth_caps(&h);
+}
+
+/// Signed-off batched depth-tested mesh-list draw (see render3d_common.h).
+/// Returns 0 when all meshes drew, 1 on first failure or unready host.
+int nh3d_draw_mesh_list_3d(const float *verts, uint64_t nv, const uint16_t *idx, uint64_t ni,
+                           const uint64_t *vert_off, const uint64_t *vert_n,
+                           const uint64_t *idx_off, const uint64_t *idx_n, uint64_t nmesh,
+                           const float *view_proj, const float *light, float ambient, int clear_first) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_draw_mesh_list(&h, verts, nv, idx, ni, vert_off, vert_n,
+                               idx_off, idx_n, nmesh, view_proj, light, ambient, clear_first);
+}
+
 uint32_t nh_keys(void) { return g_ctx.keys; }
 int nh_should_quit(void) { return g_ctx.quit; }
 void nh_shutdown(void) { g_ctx.ready = 0; }

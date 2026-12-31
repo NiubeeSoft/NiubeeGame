@@ -76,6 +76,40 @@ extern service NiubeeRender3d {
                        clear_first: i32) -> i32 = "nh_draw_mesh_3d"
 }
 
+// ---- U2 route B signed-off depth lane (round 96) --------------------------
+// The host lane's maintained depth-stencil surface for future GPU-lane
+// rendering features (GPU shadow maps, post-FX depth input, PBR depth). The
+// gpu-package contract lane stays status quo by design (gaps F1-F3 documented
+// in runtime/gpu_contract_tests.blood); this service is the additive,
+// sign-off-purposed exposure over render3d_common.c's depth path. Thin Blood
+// wrapper with fail-closed rc mapping: see host_depth.blood (hd_ helpers).
+
+extern service NiubeeDepth3d {
+    /// Signed-off depth capability probe: returns a bitmask; bit0 (1) =
+    /// depth-stencil path live (depth-tested draws work), bit1 (2)/bit2 (4)
+    /// reserved for future sampleable/readback depth rounds. 0 = unavailable
+    /// on this host/device - callers MUST fail closed. PRECONDITION: call
+    /// after host init AND atlas upload (the depth-tested pipeline binds the
+    /// atlas; pre-atlas it correctly reports 0). First successful call
+    /// creates the depth resources (init side effect); 0 before host init.
+    fn nh3d_depth_probe() -> i32 = "nh3d_depth_probe"
+    /// Signed-off batched depth-tested mesh-list draw: `nmesh` (1..=8) meshes
+    /// as sub-ranges of the concatenated vertex/index streams (offsets/counts
+    /// in vertices/indices; arrays must hold at least `nmesh` entries).
+    /// INDEX CONTRACT: indices inside each mesh's idx sub-range must be
+    /// 0-BASED RELATIVE to that sub-range (what runtime/mesh3d.blood's
+    /// per-mesh builders produce); vert_n/idx_n must be exact per-mesh
+    /// counts. One queue-ordered submit per mesh; `clear_first` applies to
+    /// the FIRST mesh only. All descriptors are validated before any draw (a
+    /// bad range leaves the frame untouched). Returns 0 when all meshes drew,
+    /// 1 on the first failure (remaining meshes skipped) or unready host.
+    fn nh3d_draw_mesh_list_3d(@ptr verts: [f32], nv: u64, @ptr idx: [u16], ni: u64,
+                              @ptr vert_off: [u64], @ptr vert_n: [u64],
+                              @ptr idx_off: [u64], @ptr idx_n: [u64], nmesh: u64,
+                              @ptr view_proj: [f32], @ptr light: [f32], ambient: f32,
+                              clear_first: i32) -> i32 = "nh3d_draw_mesh_list_3d"
+}
+
 extern service NiubeePad {
     /// Bitmask of held gamepad buttons (0 when none attached).
     fn nh_gamepad_buttons() -> u64 = "nh_gamepad_buttons"

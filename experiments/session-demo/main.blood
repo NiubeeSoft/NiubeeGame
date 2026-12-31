@@ -1,0 +1,409 @@
+namespace session.demo
+
+// Headless netcode session-lifecycle demo (campaign netcode arc #2): the second
+// tier of the session arc, proving the join/leave/reconnect registry and the
+// statesync-history resume layer over a timing-free, host-free scenario - the
+// whole schedule is a deterministic function of the tick inside this binary (the
+// ss-demo precedent). Three members join at staggered ticks and each anchors
+// through nsl_catchup (history walk via sss_world_at); one member departs and
+// reconnects WITHIN the grace window (its sync position is retained) and catches
+// up again; a second member departs and reconnects PAST the window (its position
+// drops to the sentinel and re-anchors fresh). The final authoritative state is
+// pinned element-wise against an independently stepped reference world (vec
+// lanes compared one by one - never folded hashes). Every operation is guarded:
+// a contract violation flips a stage counter instead of trapping, so the check
+// script's grep verdict stays the single loud failure channel (the ss-demo
+// shape). Two distinct run functions (never the same one twice in sequence -
+// the round-52 wasip1 large-frame lesson) keep every greppable line reproducible.
+
+/// Snapshot cadence in ticks (mirrors SS_SNAP_INTERVAL / the module's default).
+const SDS_INTERVAL: u64 = 5u64
+
+/// Write a string to stdout (the per-package say precedent from scene-tool).
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(bytes.view_of())?
+}
+
+/// Server input script exercising the codec bits across the run (ss-demo shape).
+fn sds_script(t: u64) -> niubee.runtime.Input {
+    if t % 7u64 == 0u64 {
+        return niubee.runtime.Input { left: false, right: true, jump: false }
+    }
+    if t % 7u64 == 3u64 {
+        return niubee.runtime.Input { left: false, right: false, jump: true }
+    }
+    return niubee.runtime.rbp_idle()
+}
+
+fn sds_world() -> niubee.runtime.World {
+    let w = niubee.runtime.new_world()
+    niubee.runtime.add_ground(mut w, 250.0f32)
+    niubee.runtime.spawn_player(mut w, 150.0f32, 200.0f32, 12.0f32, 12.0f32)
+    let _e = niubee.runtime.spawn_enemy(mut w, 300.0f32, 240.0f32, 250.0f32, 350.0f32, 70.0f32)
+    return w
+}
+
+/// One reference-log entry: the independently stepped authority's serialized
+/// state at a tick (the ss-demo log precedent). Catch-up fidelity pins compare
+/// the caught-up reconstruction against the decode of the entry at the target
+/// tick (decode-vs-decode - the sound element-wise pin for stepped worlds).
+struct SdsRefEntry {
+    tick: u64,
+    vec: Vec<u64>,
+}
+
+/// Element-wise vec equality (lane by lane - never folded hashes).
+fn sds_vec_eq(a: Vec<u64>, b: Vec<u64>) -> bool {
+    if a.len() != b.len() { return false }
+    let i = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i = i + 1u64
+    }
+    return true
+}
+
+/// Reference-vec lookup by tick (a miss yields an empty vec, which the strict
+/// matrix refuses downstream - the pin then reads 0 and the verdict fails).
+fn sds_ref_vec(log: Vec<SdsRefEntry>, tick: u64) -> Vec<u64> {
+    let i = 0u64
+    while i < log.len() {
+        if log[i].tick == tick { return log[i].vec.clone() }
+        i = i + 1u64
+    }
+    return Vec.new<u64>()
+}
+
+/// Guarded catch-up + fidelity pin: performs nsl_catchup on the slot and checks
+/// the reconstruction against the reference decode at the target tick. Returns
+/// (accepted, pinned): accepted counts the registration-side success, pinned
+/// adds the routing (tick lane) and fingerprint fidelity. Every anomaly reads
+/// as a lower count, never as a trap.
+fn sds_pin_catchup(mut s: niubee.runtime.NslSession, slot: u64, tick: u64, log: Vec<SdsRefEntry>) -> (u64, u64) {
+    let got = niubee.runtime.nsl_catchup(mut s, slot, tick)
+    if got.is_none() { return (0u64, 0u64) }
+    let gw = got.unwrap_or(niubee.runtime.new_world())
+    if gw.tick != tick { return (1u64, 0u64) }
+    let rv = sds_ref_vec(log, tick)
+    let ref_o = niubee.runtime.world_from_state_vec(rv)
+    if ref_o.is_none() { return (1u64, 0u64) }
+    let ref_w = ref_o.unwrap_or(niubee.runtime.new_world())
+    if niubee.runtime.world_fingerprint(gw) == niubee.runtime.world_fingerprint(ref_w) { return (1u64, 1u64) }
+    return (1u64, 0u64)
+}
+
+/// Scenario result: the stage counters plus the final authoritative fingerprint
+/// for the double-run identity comparison.
+struct SdsResult {
+    joins: u64,
+    leaves: u64,
+    reconnects: u64,
+    catchups: u64,
+    refusals: u64,
+    grace: u64,
+    stale: u64,
+    pins: u64,
+    finalpin: u64,
+    final_fp: u64,
+}
+
+/// One full lifecycle pass. Timeline (authoritative ticks):
+///   t=0  m0 joins (slot 0), anchors to the seed snapshot (tick 0);
+///        duplicate-id join refuses.
+///   t=3  m1 joins late (slot 1), anchors to the newest resident (still 0 -
+///        ticks 1..3 are off cadence).
+///   t=7  m2 joins (slot 2), anchors to tick 5.
+///   t=20 m1 re-syncs to tick 20, then departs; double-leave and
+///        leave-of-non-member refuse.
+///   t=30 m1 reconnects WITHIN grace (elapsed 10 <= 30): its sync position
+///        (20) is retained, then it catches up to tick 30.
+///   t=30 m2 departs.
+///   t=65 m2 reconnects PAST grace (elapsed 35 > 30): its position drops to
+///        NSL_UNSYNCED and re-anchors fresh at tick 65; reconnect-of-active
+///        and reconnect-of-never-joined refuse.
+///   end  the authoritative world's vec is pinned element-wise against the
+///        independently stepped reference at tick 65.
+fn sds_scenario() -> SdsResult {
+    let w = sds_world()
+    let s = niubee.runtime.nsl_make(w, SDS_INTERVAL)
+    // Independent reference authority: same fixture, same input script, stepped
+    // in lockstep with the session. Its serialized states form the fidelity log.
+    let rw = sds_world()
+    let rtick = 0u64
+    let ref_log = Vec.new<SdsRefEntry>()
+    ref_log.push(SdsRefEntry { tick: 0u64, vec: niubee.runtime.world_state_vec(rw) })
+
+    let joins = 0u64
+    let leaves = 0u64
+    let reconnects = 0u64
+    let catchups = 0u64
+    let refusals = 0u64
+    let grace = 0u64
+    let stale = 0u64
+    let pins = 0u64
+    let finalpin = 0u64
+
+    // --- t=0: first member joins and anchors to the seed snapshot. ---
+    let a = niubee.runtime.nsl_join(mut s, 100u64)
+    if a is .Some(slot) {
+        if slot == 0u64 { joins = joins + 1u64 }
+    }
+    let p1 = sds_pin_catchup(mut s, 0u64, niubee.runtime.nsl_latest_tick(s), ref_log)
+    catchups = catchups + p1.0
+    pins = pins + p1.1
+    // Refusal class: duplicate id.
+    if niubee.runtime.nsl_join(mut s, 100u64).is_none() { refusals = refusals + 1u64 }
+
+    // --- t=3: late joiner anchors to the newest resident (still tick 0). ---
+    let k = 0u64
+    while k < 3u64 {
+        let inp = sds_script(rtick)
+        niubee.runtime.nsl_step(mut s, inp)
+        niubee.runtime.step_tick(mut rw, inp)
+        rtick = rtick + 1u64
+        ref_log.push(SdsRefEntry { tick: rtick, vec: niubee.runtime.world_state_vec(rw) })
+        k = k + 1u64
+    }
+    let b = niubee.runtime.nsl_join(mut s, 101u64)
+    if b is .Some(slot) {
+        if slot == 1u64 { joins = joins + 1u64 }
+    }
+    let p2 = sds_pin_catchup(mut s, 1u64, niubee.runtime.nsl_latest_tick(s), ref_log)
+    catchups = catchups + p2.0
+    pins = pins + p2.1
+
+    // --- t=7: third member joins and anchors to tick 5. ---
+    let k2 = 0u64
+    while k2 < 4u64 {
+        let inp = sds_script(rtick)
+        niubee.runtime.nsl_step(mut s, inp)
+        niubee.runtime.step_tick(mut rw, inp)
+        rtick = rtick + 1u64
+        ref_log.push(SdsRefEntry { tick: rtick, vec: niubee.runtime.world_state_vec(rw) })
+        k2 = k2 + 1u64
+    }
+    let c = niubee.runtime.nsl_join(mut s, 102u64)
+    if c is .Some(slot) {
+        if slot == 2u64 { joins = joins + 1u64 }
+    }
+    let p3 = sds_pin_catchup(mut s, 2u64, niubee.runtime.nsl_latest_tick(s), ref_log)
+    catchups = catchups + p3.0
+    pins = pins + p3.1
+
+    // --- t=20: m1 re-syncs, then departs; leave refusals fire. ---
+    let k3 = 0u64
+    while k3 < 13u64 {
+        let inp = sds_script(rtick)
+        niubee.runtime.nsl_step(mut s, inp)
+        niubee.runtime.step_tick(mut rw, inp)
+        rtick = rtick + 1u64
+        ref_log.push(SdsRefEntry { tick: rtick, vec: niubee.runtime.world_state_vec(rw) })
+        k3 = k3 + 1u64
+    }
+    let p4 = sds_pin_catchup(mut s, 1u64, 20u64, ref_log)
+    catchups = catchups + p4.0
+    pins = pins + p4.1
+    if niubee.runtime.nsl_leave(mut s, 1u64) { leaves = leaves + 1u64 }
+    // Refusal classes: double leave and leave-of-never-allocated-slot.
+    if !niubee.runtime.nsl_leave(mut s, 1u64) { refusals = refusals + 1u64 }
+    if !niubee.runtime.nsl_leave(mut s, 99u64) { refusals = refusals + 1u64 }
+
+    // --- t=30: m1 reconnects WITHIN grace (elapsed 10 <= 30): position retained. ---
+    let k4 = 0u64
+    while k4 < 10u64 {
+        let inp = sds_script(rtick)
+        niubee.runtime.nsl_step(mut s, inp)
+        niubee.runtime.step_tick(mut rw, inp)
+        rtick = rtick + 1u64
+        ref_log.push(SdsRefEntry { tick: rtick, vec: niubee.runtime.world_state_vec(rw) })
+        k4 = k4 + 1u64
+    }
+    if niubee.runtime.nsl_reconnect(mut s, 1u64) { reconnects = reconnects + 1u64 }
+    // Grace pin: the retained sync position (20) survived and last_seen advanced.
+    let mg = niubee.runtime.nsl_member(s, 1u64)
+    if mg is .Some(m) {
+        if m.sync_tick == 20u64 && m.last_seen == 30u64 { grace = 1u64 }
+    }
+    // Resume: catch up from the retained position to the newest resident (30).
+    let p5 = sds_pin_catchup(mut s, 1u64, niubee.runtime.nsl_latest_tick(s), ref_log)
+    catchups = catchups + p5.0
+    pins = pins + p5.1
+
+    // --- t=30 -> t=65: m2 departs, the window passes, it reconnects STALE. ---
+    if niubee.runtime.nsl_leave(mut s, 2u64) { leaves = leaves + 1u64 }
+    let k5 = 0u64
+    while k5 < 35u64 {
+        let inp = sds_script(rtick)
+        niubee.runtime.nsl_step(mut s, inp)
+        niubee.runtime.step_tick(mut rw, inp)
+        rtick = rtick + 1u64
+        ref_log.push(SdsRefEntry { tick: rtick, vec: niubee.runtime.world_state_vec(rw) })
+        k5 = k5 + 1u64
+    }
+    if niubee.runtime.nsl_reconnect(mut s, 2u64) { reconnects = reconnects + 1u64 }
+    // Stale pin: the position dropped to the sentinel and last_seen advanced.
+    let ms = niubee.runtime.nsl_member(s, 2u64)
+    if ms is .Some(m) {
+        if m.sync_tick == niubee.runtime.NSL_UNSYNCED && m.last_seen == 65u64 { stale = 1u64 }
+    }
+    // Fresh re-anchor at the newest resident (65).
+    let p6 = sds_pin_catchup(mut s, 2u64, niubee.runtime.nsl_latest_tick(s), ref_log)
+    catchups = catchups + p6.0
+    pins = pins + p6.1
+    // Refusal classes: reconnect-of-active-member and reconnect-of-never-joined.
+    if !niubee.runtime.nsl_reconnect(mut s, 0u64) { refusals = refusals + 1u64 }
+    if !niubee.runtime.nsl_reconnect(mut s, 99u64) { refusals = refusals + 1u64 }
+
+    // --- Final authoritative-state pin: the session world's serialized lanes
+    // equal the independently stepped reference's lanes, element-wise. ---
+    let svec = niubee.runtime.world_state_vec(niubee.runtime.nsl_world(s))
+    let rvec = niubee.runtime.world_state_vec(rw)
+    if sds_vec_eq(svec, rvec) { finalpin = 1u64 }
+
+    return SdsResult { joins: joins, leaves: leaves, reconnects: reconnects, catchups: catchups, refusals: refusals, grace: grace, stale: stale, pins: pins, finalpin: finalpin, final_fp: niubee.runtime.nsl_fingerprint(s) }
+}
+
+/// Twin of sds_scenario for the double-run identity (distinct top-level
+/// function: the wasip1 large-frame lesson forbids calling one such function
+/// twice in sequence from the wrapper). Verbatim copy of the scenario body.
+fn sds_scenario_twin() -> SdsResult {
+    let w = sds_world()
+    let s = niubee.runtime.nsl_make(w, SDS_INTERVAL)
+    let rw = sds_world()
+    let rtick = 0u64
+    let ref_log = Vec.new<SdsRefEntry>()
+    ref_log.push(SdsRefEntry { tick: 0u64, vec: niubee.runtime.world_state_vec(rw) })
+
+    let joins = 0u64
+    let leaves = 0u64
+    let reconnects = 0u64
+    let catchups = 0u64
+    let refusals = 0u64
+    let grace = 0u64
+    let stale = 0u64
+    let pins = 0u64
+    let finalpin = 0u64
+
+    let a = niubee.runtime.nsl_join(mut s, 100u64)
+    if a is .Some(slot) {
+        if slot == 0u64 { joins = joins + 1u64 }
+    }
+    let p1 = sds_pin_catchup(mut s, 0u64, niubee.runtime.nsl_latest_tick(s), ref_log)
+    catchups = catchups + p1.0
+    pins = pins + p1.1
+    if niubee.runtime.nsl_join(mut s, 100u64).is_none() { refusals = refusals + 1u64 }
+
+    let k = 0u64
+    while k < 3u64 {
+        let inp = sds_script(rtick)
+        niubee.runtime.nsl_step(mut s, inp)
+        niubee.runtime.step_tick(mut rw, inp)
+        rtick = rtick + 1u64
+        ref_log.push(SdsRefEntry { tick: rtick, vec: niubee.runtime.world_state_vec(rw) })
+        k = k + 1u64
+    }
+    let b = niubee.runtime.nsl_join(mut s, 101u64)
+    if b is .Some(slot) {
+        if slot == 1u64 { joins = joins + 1u64 }
+    }
+    let p2 = sds_pin_catchup(mut s, 1u64, niubee.runtime.nsl_latest_tick(s), ref_log)
+    catchups = catchups + p2.0
+    pins = pins + p2.1
+
+    let k2 = 0u64
+    while k2 < 4u64 {
+        let inp = sds_script(rtick)
+        niubee.runtime.nsl_step(mut s, inp)
+        niubee.runtime.step_tick(mut rw, inp)
+        rtick = rtick + 1u64
+        ref_log.push(SdsRefEntry { tick: rtick, vec: niubee.runtime.world_state_vec(rw) })
+        k2 = k2 + 1u64
+    }
+    let c = niubee.runtime.nsl_join(mut s, 102u64)
+    if c is .Some(slot) {
+        if slot == 2u64 { joins = joins + 1u64 }
+    }
+    let p3 = sds_pin_catchup(mut s, 2u64, niubee.runtime.nsl_latest_tick(s), ref_log)
+    catchups = catchups + p3.0
+    pins = pins + p3.1
+
+    let k3 = 0u64
+    while k3 < 13u64 {
+        let inp = sds_script(rtick)
+        niubee.runtime.nsl_step(mut s, inp)
+        niubee.runtime.step_tick(mut rw, inp)
+        rtick = rtick + 1u64
+        ref_log.push(SdsRefEntry { tick: rtick, vec: niubee.runtime.world_state_vec(rw) })
+        k3 = k3 + 1u64
+    }
+    let p4 = sds_pin_catchup(mut s, 1u64, 20u64, ref_log)
+    catchups = catchups + p4.0
+    pins = pins + p4.1
+    if niubee.runtime.nsl_leave(mut s, 1u64) { leaves = leaves + 1u64 }
+    if !niubee.runtime.nsl_leave(mut s, 1u64) { refusals = refusals + 1u64 }
+    if !niubee.runtime.nsl_leave(mut s, 99u64) { refusals = refusals + 1u64 }
+
+    let k4 = 0u64
+    while k4 < 10u64 {
+        let inp = sds_script(rtick)
+        niubee.runtime.nsl_step(mut s, inp)
+        niubee.runtime.step_tick(mut rw, inp)
+        rtick = rtick + 1u64
+        ref_log.push(SdsRefEntry { tick: rtick, vec: niubee.runtime.world_state_vec(rw) })
+        k4 = k4 + 1u64
+    }
+    if niubee.runtime.nsl_reconnect(mut s, 1u64) { reconnects = reconnects + 1u64 }
+    let mg = niubee.runtime.nsl_member(s, 1u64)
+    if mg is .Some(m) {
+        if m.sync_tick == 20u64 && m.last_seen == 30u64 { grace = 1u64 }
+    }
+    let p5 = sds_pin_catchup(mut s, 1u64, niubee.runtime.nsl_latest_tick(s), ref_log)
+    catchups = catchups + p5.0
+    pins = pins + p5.1
+
+    if niubee.runtime.nsl_leave(mut s, 2u64) { leaves = leaves + 1u64 }
+    let k5 = 0u64
+    while k5 < 35u64 {
+        let inp = sds_script(rtick)
+        niubee.runtime.nsl_step(mut s, inp)
+        niubee.runtime.step_tick(mut rw, inp)
+        rtick = rtick + 1u64
+        ref_log.push(SdsRefEntry { tick: rtick, vec: niubee.runtime.world_state_vec(rw) })
+        k5 = k5 + 1u64
+    }
+    if niubee.runtime.nsl_reconnect(mut s, 2u64) { reconnects = reconnects + 1u64 }
+    let ms = niubee.runtime.nsl_member(s, 2u64)
+    if ms is .Some(m) {
+        if m.sync_tick == niubee.runtime.NSL_UNSYNCED && m.last_seen == 65u64 { stale = 1u64 }
+    }
+    let p6 = sds_pin_catchup(mut s, 2u64, niubee.runtime.nsl_latest_tick(s), ref_log)
+    catchups = catchups + p6.0
+    pins = pins + p6.1
+    if !niubee.runtime.nsl_reconnect(mut s, 0u64) { refusals = refusals + 1u64 }
+    if !niubee.runtime.nsl_reconnect(mut s, 99u64) { refusals = refusals + 1u64 }
+
+    let svec = niubee.runtime.world_state_vec(niubee.runtime.nsl_world(s))
+    let rvec = niubee.runtime.world_state_vec(rw)
+    if sds_vec_eq(svec, rvec) { finalpin = 1u64 }
+
+    return SdsResult { joins: joins, leaves: leaves, reconnects: reconnects, catchups: catchups, refusals: refusals, grace: grace, stale: stale, pins: pins, finalpin: finalpin, final_fp: niubee.runtime.nsl_fingerprint(s) }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    // Phase 1: the lifecycle scenario.
+    let r = sds_scenario()
+    say("[sessiondemo] join=${r.joins} leave=${r.leaves} reconnect=${r.reconnects} catchup=${r.catchups} refuse=${r.refusals}\n")?
+    say("[sessiondemo] grace=${r.grace} stale=${r.stale} pins=${r.pins} finalpin=${r.finalpin}\n")?
+
+    // Phase 2: double-run identity over the twin (counters + final fingerprint).
+    let t = sds_scenario_twin()
+    let dual = r.joins == t.joins && r.leaves == t.leaves && r.reconnects == t.reconnects && r.catchups == t.catchups && r.refusals == t.refusals && r.grace == t.grace && r.stale == t.stale && r.pins == t.pins && r.finalpin == t.finalpin && r.final_fp == t.final_fp
+    say("[sessiondemo] dual=${dual}\n")?
+
+    // Verdict: every stage counter at its pinned value and the double-run identical.
+    let ok = r.joins == 3u64 && r.leaves == 2u64 && r.reconnects == 2u64 && r.catchups == 6u64 && r.refusals == 5u64 && r.grace == 1u64 && r.stale == 1u64 && r.pins == 6u64 && r.finalpin == 1u64 && dual
+    if ok { say("[sessiondemo] checks green\n")? }
+    if !ok { say("[sessiondemo] checks FAILED\n")? }
+    0u8
+}

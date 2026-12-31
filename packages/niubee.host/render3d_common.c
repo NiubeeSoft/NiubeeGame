@@ -215,3 +215,58 @@ int nh3d_draw_mesh(const Nh3dHost *h, const float *verts, uint64_t nv,
     return 0;
 }
 
+// ---- U2 route B signed-off depth API (round 96) ---------------------------
+// See render3d_common.h for the sign-off contract. Both entries are purely
+// additive: they reuse the module's existing static state (depth texture,
+// buffers, bind group, depth-stencil pipeline) and never alter an existing
+// code path. Single-threaded-main assumption matches the rest of the host
+// lane (module-internal statics, one renderer per process).
+
+int nh3d_depth_caps(const Nh3dHost *h) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 0;
+    if (!nh3d_ensure(h)) return 0;
+    // bit0: the depth-stencil attachment is live (texture + view + pipeline
+    // all created), so depth-tested draws through nh3d_draw_mesh /
+    // nh3d_draw_mesh_list work on this device. bit1/bit2 stay 0 until a
+    // future round makes the depth texture sampleable / copy-readable.
+    if (g_3d_depth != NULL && g_3d_dview != NULL && g_3d_pipe != NULL) return 1;
+    return 0;
+}
+
+int nh3d_draw_mesh_list(const Nh3dHost *h, const float *verts, uint64_t nv,
+                        const uint16_t *idx, uint64_t ni,
+                        const uint64_t *vert_off, const uint64_t *vert_n,
+                        const uint64_t *idx_off, const uint64_t *idx_n,
+                        uint64_t nmesh, const float *view_proj,
+                        const float *light, float ambient, int clear_first) {
+    if (h == NULL || verts == NULL || idx == NULL) return 1;
+    if (vert_off == NULL || vert_n == NULL || idx_off == NULL || idx_n == NULL) return 1;
+    if (view_proj == NULL || light == NULL) return 1;
+    if (nmesh == 0 || nmesh > NH3D_MAX_LIST_MESHES) return 1;
+    // Validate every descriptor before drawing anything: fail closed means a
+    // bad range must not leave a half-drawn frame on screen. The subtraction
+    // guards run only after the offset <= length checks, so no underflow.
+    uint64_t i = 0;
+    while (i < nmesh) {
+        if (vert_n[i] == 0 || vert_n[i] > MESH3D_MAX_VERTS) return 1;
+        if (vert_off[i] > nv || vert_n[i] > nv - vert_off[i]) return 1;
+        if (idx_n[i] == 0 || idx_n[i] > MESH3D_MAX_IDX) return 1;
+        if (idx_off[i] > ni || idx_n[i] > ni - idx_off[i]) return 1;
+        i = i + 1;
+    }
+    if (!nh3d_ensure(h)) return 1;
+    // One submit per mesh via the existing depth-stencil path (queue-ordered:
+    // mesh k+1's buffer write executes only after mesh k's submit completes).
+    // clear_first applies to the first mesh only; the rest compose in depth
+    // order over it.
+    i = 0;
+    while (i < nmesh) {
+        int rc = nh3d_draw_mesh(h, verts + vert_off[i] * 8, vert_n[i],
+                                idx + idx_off[i], idx_n[i],
+                                view_proj, light, ambient,
+                                (i == 0) ? clear_first : 0);
+        if (rc != 0) return 1;
+        i = i + 1;
+    }
+    return 0;
+}
