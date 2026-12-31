@@ -359,6 +359,86 @@
 #          light_x 3.395 within [1.513, 3.454] - whose texel correctly held the
 #          occluder's depth). CAP-BIT DECISION: NO new capability bit (documented
 #          in render3d_common.h's cascade section).
+#          ROUND 111 EXTENSION (SUSTAINED-LOOP INTEGRATION OF THE TRIO - PBR +
+#          MULTI-LIGHT + CASCADE): the three newest GPU features shipped SINCE
+#          R106 with ISOLATED-harness coverage only (sections Q/R/S above); the
+#          R106 FX stage proved the sustained-loop pattern catches what isolated
+#          legs miss (the R103 cross-lane buffer-reuse class), so this round
+#          extends the demo3d FX stage ADDITIVELY (default-neutral: every new
+#          call lives under the NIUBEE_DEMO3D_FX gate; the default BMP stays
+#          md5-identical) so a sustained 14-frame loop exercises all three per
+#          frame with witnesses proving each ran. CHOREOGRAPHY DECISION (the
+#          precedence matrix PBR > cascade > PCF > binary means one knob state
+#          selects one variant for ALL draws): three SEPARATE passes per frame,
+#          APPENDED after R106's existing sequence (nothing above restructured;
+#          R106's witnesses all print before the block runs): pass A = PBR draws
+#          (material values set ONCE at stage start - albedo (0.5,0.6,0.7),
+#          metallic 0.5, roughness 0.5, the documented non-trivial interior
+#          point - while the PBR KNOB toggles ON->OFF inside the pass), pass B =
+#          cascade draws (knob ON at blend 0.0 - the uniform-split extreme,
+#          chosen because the scene's vd span ~[20.8,27.2] STRADDLES the default
+#          volume's boundary (mid 24, band [23.2,24.8]): selection AND crossfade
+#          run under load and BOTH range maps record substantial content; the
+#          mixed-blend formula stays exhaustively covered by section S), pass C =
+#          multi-light draws (slot 1's map renders per-frame under the rational
+#          tilt normalize(1,0,1) - section R's L1; the SCENE SPLITS: plane draws
+#          through slot 0 with shading light lv, cube through slot 1 with shading
+#          light ld1 per the R101 caller discipline, so ONE frame carries BOTH
+#          slots' modulation simultaneously - both draws run the PCF variant at
+#          the restored frame-boundary knob state). The PBR/cascade knob
+#          toggles are DELIBERATE churn-under-load stretch witnesses: both knob
+#          states render correctly every frame (R106's PCF draws run with
+#          PBR/cascade OFF; each pass's draws with their variant selected); NO
+#          other mid-stream knob churn (frame-boundary state: PBR off / cascade
+#          off / PCF on / material values set). WITNESSES (extending the
+#          "demo3d-fx:" prefix; R106's texels/pcf-inter/fog-shift UNCHANGED):
+#          W5 PBR parity - the engine's OWN pbr_shade kernel (CPU lane, not a
+#          port) oracles the GPU PBR variant at the cube's top-face probe pixel
+#          (world (0.2,1.0,-0.1), normal (0,1,0), eye (4,3,5); bundled-light W6
+#          convention; ambient-0 bare-kernel draw; the probe pixel is provably
+#          LIT - the nearest surface along the light ray there is the top face
+#          itself and the 0.004 bias exceeds any sub-texel gradient on the
+#          planar face - so the shadow factor is 1 and the expected byte is
+#          clamp01(pbr_shade(...)) within +-1; the cube-only clear draw makes
+#          the witness self-proving: a wrong-face/background pixel fires the
+#          assert; dmax printed in integer milli-units, inf = strictly-
+#          intermediate channel count >= 1 against vacuous saturation). W6
+#          cascade - per-range readback texel counts > 0 (each range records
+#          geometry) + element-wise map difference > 0 (independent z-bands
+#          encode the same geometry differently everywhere they overlap OR one
+#          clears where the other records - the union footprint). W7 multi-light
+#          - BOTH slots' per-slot texel counts > 0 from the dedicated staging
+#          lanes (the R109 R4 consumption-flip technique miniaturized to counts)
+#          PLUS the slot-0 STABILITY witness: slot 0's main texture count must
+#          EQUAL W1's exactly (rendered by R106's pass, untouched by passes A/B
+#          - the appended passes do not disturb the R106 lane). GEOMETRIC FACTS
+#          pinned by the measured values: r0 == r1 EXACTLY (37455 - the scene
+#          is point-symmetric about the origin under the uniform split, so the
+#          two half-spaces record equal areas); diff == W1's footprint (52962 -
+#          every footprint texel differs: overlap strips encode differently,
+#          exclusive strips clear-vs-record); s1 = 5760 CUBE-ONLY texels (slot
+#          1's light has ZERO y-component - the ground plane is EDGE-ON to it
+#          and projects to zero area; the cube's silhouette is slot 1's entire
+#          recorded content - a caller-discipline entry: horizontal lights give
+#          horizontal receivers no shadow coverage). ABORT-TRAP PRE-VERIFICATION
+#          JUDGMENT (documented deviation from the standalone-probe norm): the
+#          per-frame sequence is a STRAIGHTFORWARD COMPOSITION of already-leg-
+#          verified calls (PBR draws via the nh3d_draw_mesh_slot path proven by
+#          Q1-Q8; cascade render + variant draw by S0-S5 + leg-4 r109; slot-1
+#          render + indexed draw by R0-R4 + leg-4 r108; every lazy bind-group
+#          creation individually proven), ALL matrices come from the engine's
+#          own builders (mat4_perspective/look_at/mul - the probe-side silent-
+#          corruption class was hand-built-matrix bugs), and the witness set
+#          includes the oracle-parity pixel (catches the silent-corruption
+#          class) + fail-closed rc gates (the abort family fires loudly). The
+#          fx-stage run IS the real-Metal sustained execution; judgment: no
+#          standalone probe needed - first run green on first attempt with every
+#          measured value structurally explained (symmetry identities above).
+#          LEG 6 greps the new witnesses (runs LAST; leg 5a's default silence
+#          untouched). DEFECTS FOUND: none this round - the sustained trio loop
+#          ran green on the FIRST attempt (no sequencing/interaction defect in
+#          the R103/R105/R108 trap families reproduced; the trio is now
+#          sustained-loop-verified alongside R106's shadow+PCF+fog chain).
 #   leg 4  Blood-level end-to-end: a throwaway workspace (temp dir, zero repo
 #          mutation) builds a mini package that drives the NiubeeDepth3d
 #          service THROUGH the hd_ wrapper (host_depth.blood) - probe, batched
@@ -599,6 +679,10 @@
 #          R103/R105 trap families did not reproduce under per-frame
 #          repetition of shadow-render -> draws -> viz -> redraw -> fog ->
 #          composite -> copy).
+#          ROUND 111 EXTENSION: leg 6 below extends this stage with the TRIO
+#          witnesses (PBR parity / cascade ranges / multi-light slots) - see
+#          the ROUND 111 paragraph above; leg 5a/5b/5c stay UNTOUCHED and the
+#          new leg runs LAST.
 # WHY NATIVE-ONLY (documented gaps, do NOT fake these legs):
 #   - Windows: the win host lacks the offscreen readback family
 #     (nh_init_offscreen/nh_copy_pixels/nh_pixel_bytes), so end-to-end pixel
@@ -1031,6 +1115,54 @@
 # range 1, correctly) - the leg's config moved to (8, 64)/blend 0.0 (scene
 # entirely in band 0, margin 1.4); the mixed-blend formula stays exhaustively
 # covered by the C harness's S section.
+# Teeth record (round 111, demo3d FX trio sustained-loop witnesses): one
+# independent mutation, confirmed firing before reverting - (A) leg-6 cascade
+# range-1 expectation inverted (CR1 -le 0 -> CR1 -ne 0, i.e. EXPECT zero
+# recorded texels where the uniform-split map PROVABLY records 37455 - the
+# r0==r1 point-symmetry identity documented above): FAIL exit 1 at leg 6
+# ("MUTANT-A leg 6 cascade range-1 texels expected zero but measured 37455")
+# on CORRECT data - fires ALONE (legs 1-5 green first), proving the per-range
+# cascade non-triviality assert is load-bearing. Neutrality evidence: the
+# default-mode BMP stays BYTE-IDENTICAL to the pre-change baseline (md5
+# 9fe84cdbeebd3900f6b79a00e0355834 - captured BEFORE the demo3d change and
+# re-verified after every run), default mode prints ZERO demo3d-fx lines
+# (leg 5a, UNTOUCHED), the FX BMP differs from the default (leg 5c - additive,
+# not inert), and every pre-existing leg value stays byte-identical to the
+# documented baselines (leg-3 red=784 blue=1332 ... pres occ=0.558970273
+# texels 30855/30855; leg-4 near=221 far=241, readback 0.8685352/0.944802,
+# witness 0.001868546, shadow occ=0.5443425, viz 0/255/255, counters
+# red=1296 blue=2541, pcf framediff=105, r107/r108/r109 values unchanged;
+# leg-5 texels=52962 pcf-inter=14 fog-shift=345) - the new leg 6 runs LAST so
+# neutrality holds by construction. Leg-6 measured values (first green run):
+# pbr parity gpu=(27,53,23) want=(27,52,22) dmax=441 inf=3 (the engine-own
+# pbr_shade oracle INSIDE the sustained loop; dmax 0.441 bytes within the +-1
+# UNORM tolerance - Metal round-to-even vs the f32 expectation, the Q2a/b
+# precedent; all three channels strictly intermediate - no vacuous saturation);
+# cascade ranges r0=37455 r1=37455 diff=52962 (blend=0.0; r0 == r1 EXACTLY by
+# the scene's point symmetry about the origin under the uniform split - the two
+# half-spaces record equal areas; diff == the full footprint 52962 - overlap
+# strips encode differently under the two band-extended mappings, exclusive
+# strips clear-vs-record); ml texels s0=52962 s1=5760 (s0 == W1's count
+# EXACTLY - the appended passes do NOT disturb the R106 lane, the stability
+# witness; s1 cube-only because slot 1's horizontal light leaves the ground
+# plane EDGE-ON - zero projected area - a caller-discipline entry: horizontal
+# lights give horizontal receivers no shadow coverage). SUSTAINED-LOOP VERDICT:
+# first green run - NO sequencing/interaction defect surfaced (the R103
+# cross-lane buffer-reuse, R105 stale-handle, and R108 dropped-assignment trap
+# families did NOT reproduce under per-frame repetition of shadow-render -> PCF
+# draws -> fog -> PBR draws -> cascade render -> cascade draws -> slot-1 render
+# -> two-slot indexed draws across 14 frames with deliberate per-frame PBR/
+# cascade knob toggles and interleaved readbacks). The trio (PBR/multi-light/
+# cascade) is now sustained-loop-verified alongside R106's shadow+PCF+fog
+# chain. ABORT-TRAP PRE-VERIFICATION JUDGMENT (documented deviation from the
+# standalone-probe norm): no standalone probe - the per-frame sequence is a
+# STRAIGHTFORWARD COMPOSITION of already-leg-verified calls (Q/S/R sections +
+# leg-4 r107/r108/r109; every lazy bind-group creation individually proven),
+# ALL matrices come from the engine's builders (the probe-side silent-
+# corruption class was hand-built-matrix bugs), and the oracle-parity witness
+# covers the silent-corruption class while the fail-closed rc gates make the
+# abort family fire loudly; the fx-stage run IS the real-Metal sustained
+# execution - first run green on the FIRST attempt.
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.blood/bin:$PATH"
@@ -6604,5 +6736,76 @@ if cmp -s "$WORK/demo3d-default.bmp" /tmp/demo3d-cube-fx.bmp; then
   exit 1
 fi
 echo "leg 5c ok: default BMP untouched across the FX run; FX BMP differs"
+
+# == leg 6: demo3d FX TRIO witnesses (R108/R109/R110 sustained-loop integration) ==
+# REUSES leg 5b's fx.log (the same FX-mode run - the gate is runtime-only and
+# the log is already validated by leg 5b); runs LAST per the R101+ neutrality
+# convention (leg 5a's default-silence asserts above are untouched). The three
+# newest GPU features (PBR / multi-light slots / cascades) each ran per-frame
+# through the sustained loop; these greps pin their witnesses with non-
+# triviality teeth. Witness formats (demo3d main.blood):
+#   demo3d-fx: trio knobs ok (...)
+#   demo3d-fx: pbr parity gpu=(R,G,B) want=(R,G,B) dmax=<milli-units> inf=<n>
+#   demo3d-fx: cascade ranges r0=<n> r1=<n> diff=<n> (blend=0.0)
+#   demo3d-fx: ml texels s0=<n> s1=<n> (plane=slot0 cube=slot1)
+if ! grep -q "demo3d-fx: trio knobs ok" "$WORK/fx.log"; then
+  echo "FAIL: leg 6 trio-knob configuration witness missing"
+  exit 1
+fi
+# W5: PBR parity - the engine-own pbr_shade oracle inside the sustained loop.
+# dmax is integer milli-units (x1000) of the max per-channel |gpu - want| byte
+# delta; the assert domain is <= 1000 (the +-1-byte UNORM tolerance - Metal
+# round-to-even vs the f32 expectation, the Q2a/b precedent). inf = the count
+# of strictly-intermediate gpu channels (>= 1 required - no vacuous saturation).
+DMAX=$(sed -n 's/.*pbr parity .* dmax=\([0-9][0-9]*\) inf=[0-9]$/\1/p' "$WORK/fx.log" | head -1)
+PINF=$(sed -n 's/.*pbr parity .* inf=\([0-9]\)$/\1/p' "$WORK/fx.log" | head -1)
+if [ -z "$DMAX" ] || [ "$DMAX" -gt 1000 ]; then
+  echo "FAIL: leg 6 PBR-parity witness missing or broken (DMAX='$DMAX')"
+  exit 1
+fi
+if [ -z "$PINF" ] || [ "$PINF" -lt 1 ]; then
+  echo "FAIL: leg 6 PBR-parity vacuous (PINF='$PINF')"
+  exit 1
+fi
+# W6: cascade - BOTH range maps must record geometry (texel counts > 0) and
+# the two maps must genuinely differ element-wise (independent z-bands). The
+# measured structural identities (r0 == r1 by point symmetry; diff == the full
+# footprint) are documented in the header, not asserted here - the assertions
+# are the non-triviality teeth.
+CR0=$(sed -n 's/.*cascade ranges r0=\([0-9][0-9]*\) r1=[0-9][0-9]* diff=[0-9][0-9]* .*/\1/p' "$WORK/fx.log" | head -1)
+CR1=$(sed -n 's/.*cascade ranges r0=[0-9][0-9]* r1=\([0-9][0-9]*\) diff=[0-9][0-9]* .*/\1/p' "$WORK/fx.log" | head -1)
+CDF=$(sed -n 's/.*cascade ranges r0=[0-9][0-9]* r1=[0-9][0-9]* diff=\([0-9][0-9]*\) .*/\1/p' "$WORK/fx.log" | head -1)
+if [ -z "$CR0" ] || [ "$CR0" -le 0 ]; then
+  echo "FAIL: leg 6 cascade range-0 texel witness missing or trivial (CR0='$CR0')"
+  exit 1
+fi
+if [ -z "$CR1" ] || [ "$CR1" -le 0 ]; then
+  echo "FAIL: leg 6 cascade range-1 texel witness missing or trivial (CR1='$CR1')"
+  exit 1
+fi
+if [ -z "$CDF" ] || [ "$CDF" -le 0 ]; then
+  echo "FAIL: leg 6 cascade map-difference witness missing or zero (CDF='$CDF')"
+  exit 1
+fi
+# W7: multi-light - BOTH slots' maps must record geometry (per-slot staging
+# lanes), AND slot 0's count must EQUAL leg 5b's W1 count EXACTLY (the
+# stability witness: slot 0's main texture was rendered by R106's pass and
+# untouched by the appended passes A/B - any disturbance shows up as a count
+# change here; STEX comes from leg 5b's parse above).
+MS0=$(sed -n 's/.*ml texels s0=\([0-9][0-9]*\) s1=[0-9][0-9]* .*/\1/p' "$WORK/fx.log" | head -1)
+MS1=$(sed -n 's/.*ml texels s0=[0-9][0-9]* s1=\([0-9][0-9]*\) .*/\1/p' "$WORK/fx.log" | head -1)
+if [ -z "$MS0" ] || [ "$MS0" -le 0 ]; then
+  echo "FAIL: leg 6 multi-light slot-0 texel witness missing or trivial (MS0='$MS0')"
+  exit 1
+fi
+if [ -z "$MS1" ] || [ "$MS1" -le 0 ]; then
+  echo "FAIL: leg 6 multi-light slot-1 texel witness missing or trivial (MS1='$MS1')"
+  exit 1
+fi
+if [ "$MS0" -ne "$STEX" ]; then
+  echo "FAIL: leg 6 slot-0 stability broken (W7 s0=$MS0 != W1 texels=$STEX - the appended passes disturbed the R106 lane)"
+  exit 1
+fi
+echo "leg 6 ok: trio witnesses (pbr-dmax=$DMAX inf=$PINF casc-r0=$CR0 r1=$CR1 diff=$CDF ml-s0=$MS0 s1=$MS1 stable=$([ "$MS0" -eq "$STEX" ] && echo yes || echo no))"
 
 echo "host-depth-check: all legs green (native $OS)"

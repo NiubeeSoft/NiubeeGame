@@ -70,6 +70,13 @@ fn run() -> u8 needs { std.sys.Fs, std.sys.Env, niubee.host.NiubeeHost, niubee.h
     let ld = niubee.runtime.v3_norm(niubee.runtime.v3(0.5f32, 0.8f32, 0.3f32))
     let lv = Vec.new<f32>()
     lv.push(ld.x); lv.push(ld.y); lv.push(ld.z)
+    // Trio-extension slot-1 light: the rational tilt normalize(1,0,1) (the
+    // section-R L1 - shadows displace by dz*(1,0), exact rational offsets).
+    // Vec3 form for the parity oracle, flat form for the FFI entries. Declared
+    // unconditionally (tiny, output-neutral); consumed only under the FX gate.
+    let ld1 = niubee.runtime.v3_norm(niubee.runtime.v3(1.0f32, 0.0f32, 1.0f32))
+    let lv1 = Vec.new<f32>()
+    lv1.push(ld1.x); lv1.push(ld1.y); lv1.push(ld1.z)
 
     // ---- FX stage: shadow-stream descriptors + one-time knob configuration ----
     // The shadow pass takes the SAME scene streams as the main draw (mesh-list
@@ -89,6 +96,27 @@ fn run() -> u8 needs { std.sys.Fs, std.sys.Env, niubee.host.NiubeeHost, niubee.h
     let sin = Vec.new<u64>()
     sin.push(6u64)
     sin.push(36u64)
+    // Trio-extension single-mesh descriptors (pass C's per-slot draws): the
+    // plane slice (4 verts / 6 idx) and the cube stream (24 verts / 36 idx),
+    // each a one-mesh list with 0-based-relative indices (the runtime
+    // builders' contract). Declared unconditionally like R106's shadow
+    // descriptors (tiny, output-neutral); consumed only under the FX gate.
+    let pvo = Vec.new<u64>()
+    pvo.push(0u64)
+    let pvn = Vec.new<u64>()
+    pvn.push(4u64)
+    let pio = Vec.new<u64>()
+    pio.push(0u64)
+    let pin = Vec.new<u64>()
+    pin.push(6u64)
+    let cvo = Vec.new<u64>()
+    cvo.push(0u64)
+    let cvn = Vec.new<u64>()
+    cvn.push(24u64)
+    let cio = Vec.new<u64>()
+    cio.push(0u64)
+    let cin = Vec.new<u64>()
+    cin.push(36u64)
     if fx_on {
         dbg("demo3d-fx: enabled (NIUBEE_DEMO3D_FX)")
         if !niubee.host.hd_shadow_available() {
@@ -124,6 +152,30 @@ fn run() -> u8 needs { std.sys.Fs, std.sys.Env, niubee.host.NiubeeHost, niubee.h
             return 1u8
         }
         dbg("demo3d-fx: knobs ok (light=draw-light pcf=1 r=1 bias=0.004 eye=24 res=512)")
+        // ---- Trio knobs (R108/R109/R110 sustained-loop extension) ----------
+        // Configured ONCE here (knob stability under sustained load): the PBR
+        // material VALUES are set now, but the PBR KNOB stays OFF until the
+        // per-frame pass A toggles it (so R106's draws above keep their PCF
+        // variant - the existing witnesses stay unchanged). Non-trivial
+        // interior point: metallic 0.5 / roughness 0.5 (the documented design
+        // example), cool-gray albedo (0.5,0.6,0.7). Slot 1's light: the
+        // rational tilt normalize(1,0,1); slot 1's volume/eye/bias stay at
+        // their documented defaults (half 8 / near 8 / far 40 / eye 24 / bias
+        // 0.002 - the per-slot setters exist but the defaults exercise the
+        // lazy slot-1 path without extra churn). Cascade blend: 0.0 (the
+        // uniform-split extreme - maximum margin; the scene's vd span
+        // straddles the boundary, exercising selection + crossfade under
+        // load; the mixed-blend formula stays exhaustively covered by the C
+        // harness's section S). All fail-closed.
+        if !niubee.host.hd_set_material(0.5f32, 0.6f32, 0.7f32, 0.5f32, 0.5f32) {
+            dbg("demo3d-fx: set_material refused")
+            return 1u8
+        }
+        if !niubee.host.hd_shadow_set_light_at(lv1.view_of(), 1) {
+            dbg("demo3d-fx: slot 1 set_light refused")
+            return 1u8
+        }
+        dbg("demo3d-fx: trio knobs ok (mat=(0.5,0.6,0.7) m=0.5 r=0.5 slot1=norm(1,0,1) casc-blend=0.0)")
     }
 
     // 14 frames: final rotation ~0.7 rad shows two side faces + top (good for
@@ -329,6 +381,271 @@ fn run() -> u8 needs { std.sys.Fs, std.sys.Env, niubee.host.NiubeeHost, niubee.h
                     return 1u8
                 }
             }
+            // ---- Trio extension (R108/R109/R110): three feature passes
+            // APPENDED to R106's sequence (additive - nothing above is
+            // restructured; R106's witnesses all print before this block).
+            // PRECEDENCE CHOREOGRAPHY: PBR > cascade > PCF > binary means one
+            // knob state selects one variant for ALL draws, so the three
+            // variants run in SEPARATE passes per frame (pass A = PBR draws,
+            // pass B = cascade draws, pass C = multi-light PCF draws). The
+            // PBR/cascade knobs toggle ON->OFF INSIDE their pass - deliberate
+            // churn-under-load stretch witness: both states render correctly
+            // every frame (R106's PCF draws run with PBR/cascade OFF; each
+            // pass's draws run with their variant selected). Knob state at
+            // every frame boundary: PBR off / cascade off / PCF on / material
+            // values set (stage start) - NO other mid-stream knob churn.
+            // Each pass restarts the frame's 3D flow (clear_first=1 on the
+            // plane draw), so the passes compose cleanly and the final BMP
+            // carries pass C's two-slot content (unfogged - R106's fog closed
+            // the R106 sequence above; the appended passes are additive).
+            // ---- Pass A: PBR draws (the lazily created PBR pipeline variant;
+            // binary shadow sampling inside the fragment stage per the
+            // documented composition).
+            if !niubee.host.hd_set_material_pbr(1) {
+                dbg("demo3d-fx: PBR enable refused at frame ${f}")
+                return 1u8
+            }
+            let pa1 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(pv.view_of(), pv.len(), pi.view_of(), pi.len(), vpv.view_of(), lv.view_of(), 0.25f32, 1)
+            let pa2 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(cv.view_of(), cv.len(), ci.view_of(), ci.len(), vpv.view_of(), lv.view_of(), 0.25f32, 0)
+            if pa1 != 0i32 || pa2 != 0i32 {
+                dbg("demo3d-fx: PBR draw failed rc1=${pa1} rc2=${pa2} at frame ${f}")
+                return 1u8
+            }
+            if f == 0u64 {
+                // W5: PBR parity - the engine's OWN pbr_shade kernel (CPU lane,
+                // NOT a port) oracles the GPU PBR variant INSIDE the sustained
+                // loop (the leg-4 r107 technique miniaturized). Probe: the
+                // cube's TOP face (y=+1 - the builder's half-extent h=1.0) at
+                // world point (0.2, 1.0, -0.1), normal (0,1,0), eye (4,3,5).
+                // The probe pixel is provably LIT in the shadow map: the
+                // nearest surface along the light ray there is the top face
+                // itself (stored ~= receiver depth on the planar face), and
+                // the 0.004 bias exceeds any sub-texel depth gradient - so the
+                // PBR variant's shadow factor is 1 and the expected byte is
+                // clamp01(pbr_shade(...)) exactly (ambient 0.0 draw = bare-
+                // kernel isolation; the additive floor contributes nothing).
+                // LIGHT BUNDLING (W6): the draw's light uniform serves BOTH
+                // kernel roles (direction normalized internally, color RAW),
+                // so the oracle passes ld as both light_dir and light_color.
+                // The cube-only parity draw (clear=1) makes the witness
+                // self-proving: a wrong-face/occlusion/background pixel reads
+                // bytes far from the oracle and FIRES the parity assert.
+                let ppb_pt = niubee.runtime.v3(0.2f32, 1.0f32, -0.1f32)
+                let ppb_n = niubee.runtime.v3(0.0f32, 1.0f32, 0.0f32)
+                let ppb_eye = niubee.runtime.v3(4.0f32, 3.0f32, 5.0f32)
+                let ppb_v = niubee.runtime.v3_norm(niubee.runtime.v3_sub(ppb_eye, ppb_pt))
+                let ppb_alb = niubee.runtime.v3(0.5f32, 0.6f32, 0.7f32)
+                let ppb_lit = niubee.runtime.pbr_shade(ppb_alb, ppb_n, ppb_v, ld, ld, 0.5f32, 0.5f32)
+                let ppb_er = fx_clamp01(ppb_lit.x) * 255.0f32
+                let ppb_eg = fx_clamp01(ppb_lit.y) * 255.0f32
+                let ppb_eb = fx_clamp01(ppb_lit.z) * 255.0f32
+                // Project the probe point through the frame's vp (column-major,
+                // element(row r, col c) = m[c*4+r]) to its screen pixel; fail
+                // closed if it lands behind the camera or off-screen. The
+                // oracle uses the world point itself (sub-pixel V deviation is
+                // bounded far below the +-1-byte tolerance - the broad r=0.5
+                // lobe); the parity assert below is what proves pixel-on-face.
+                let ppb_cw = vpv[3] * ppb_pt.x + vpv[7] * ppb_pt.y + vpv[11] * ppb_pt.z + vpv[15]
+                if !(ppb_cw > 0.0f32) {
+                    dbg("demo3d-fx: parity probe behind the camera")
+                    return 1u8
+                }
+                let ppb_cx = vpv[0] * ppb_pt.x + vpv[4] * ppb_pt.y + vpv[8] * ppb_pt.z + vpv[12]
+                let ppb_cy = vpv[1] * ppb_pt.x + vpv[5] * ppb_pt.y + vpv[9] * ppb_pt.z + vpv[13]
+                let ppb_sx = ((ppb_cx / ppb_cw) * 0.5f32 + 0.5f32) * 448.0f32
+                let ppb_sy = (0.5f32 - (ppb_cy / ppb_cw) * 0.5f32) * 280.0f32
+                let ppb_px = ppb_sx.to_u64()
+                let ppb_py = ppb_sy.to_u64()
+                if ppb_px >= 448u64 || ppb_py >= 280u64 {
+                    dbg("demo3d-fx: parity probe off-screen (${ppb_px},${ppb_py})")
+                    return 1u8
+                }
+                let ppb_rc = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(cv.view_of(), cv.len(), ci.view_of(), ci.len(), vpv.view_of(), lv.view_of(), 0.0f32, 1)
+                if ppb_rc != 0i32 {
+                    dbg("demo3d-fx: parity draw failed rc=${ppb_rc}")
+                    return 1u8
+                }
+                if niubee.host.NiubeeRenderLight.nh_composite() != 0 {
+                    dbg("demo3d-fx: parity composite failed")
+                    return 1u8
+                }
+                let ppb_npb = niubee.host.NiubeeHost.nh_pixel_bytes()
+                let ppb_buf = Vec.filled<u8>(ppb_npb, 0u8)
+                niubee.host.NiubeeHost.nh_copy_pixels(mut ppb_buf)
+                let ppb_pi = (ppb_py * 448u64 + ppb_px) * 4u64
+                let ppb_gr = ppb_buf[ppb_pi + 2u64]
+                let ppb_gg = ppb_buf[ppb_pi + 1u64]
+                let ppb_gb = ppb_buf[ppb_pi]
+                let ppb_dr = if ppb_gr.to_f32() > ppb_er { ppb_gr.to_f32() - ppb_er } else { ppb_er - ppb_gr.to_f32() }
+                let ppb_dg = if ppb_gg.to_f32() > ppb_eg { ppb_gg.to_f32() - ppb_eg } else { ppb_eg - ppb_gg.to_f32() }
+                let ppb_db = if ppb_gb.to_f32() > ppb_eb { ppb_gb.to_f32() - ppb_eb } else { ppb_eb - ppb_gb.to_f32() }
+                let ppb_dm = if ppb_dr > ppb_dg { if ppb_dr > ppb_db { ppb_dr } else { ppb_db } } else { if ppb_dg > ppb_db { ppb_dg } else { ppb_db } }
+                if ppb_dm > 1.0f32 {
+                    dbg("demo3d-fx: PBR parity broken gpu=(${ppb_gr},${ppb_gg},${ppb_gb}) want=(${ppb_er},${ppb_eg},${ppb_eb}) dmax=${ppb_dm}")
+                    return 1u8
+                }
+                let ppb_inf = 0u64
+                if ppb_gr > 0u8 && ppb_gr < 255u8 { ppb_inf = ppb_inf + 1u64 }
+                if ppb_gg > 0u8 && ppb_gg < 255u8 { ppb_inf = ppb_inf + 1u64 }
+                if ppb_gb > 0u8 && ppb_gb < 255u8 { ppb_inf = ppb_inf + 1u64 }
+                if ppb_inf == 0u64 {
+                    dbg("demo3d-fx: PBR parity vacuous (probe saturated)")
+                    return 1u8
+                }
+                // Machine-parseable witness: dmax scaled x1000 (integer milli-
+                // units; the assert domain is <= 1000), inf = strictly-
+                // intermediate channel count (>= 1 required - no vacuous
+                // saturation). want printed truncated for the human log.
+                let ppb_dms = ppb_dm * 1000.0f32
+                let ppb_ers = ppb_er.to_u64()
+                let ppb_egs = ppb_eg.to_u64()
+                let ppb_ebs = ppb_eb.to_u64()
+                dbg("demo3d-fx: pbr parity gpu=(${ppb_gr},${ppb_gg},${ppb_gb}) want=(${ppb_ers},${ppb_egs},${ppb_ebs}) dmax=${ppb_dms.to_u64()} inf=${ppb_inf}")
+            }
+            if !niubee.host.hd_set_material_pbr(0) {
+                dbg("demo3d-fx: PBR restore refused at frame ${f}")
+                return 1u8
+            }
+            // ---- Pass B: cascade draws (slot 0). The cascade knob toggles ON
+            // here (PBR off - precedence puts cascade above PCF); the render
+            // fills BOTH range targets from the SAME baked streams as R106's
+            // shadow pass; the draws then select the band PER FRAGMENT with
+            // the boundary crossfade. Blend 0.0 (uniform-split extreme): the
+            // scene's vd span ~[20.8, 27.2] STRADDLES the boundary (mid 24,
+            // band [23.2, 24.8] under the default volume 8/40) - selection AND
+            // crossfade run under sustained load, and BOTH range maps record
+            // substantial content (the leg-4 r109 whole-in-band-0 regime and
+            // the C harness's S mixed-blend regime stay covered elsewhere).
+            if !niubee.host.hd_shadow_set_cascade(1, 0.0f32) {
+                dbg("demo3d-fx: cascade enable refused at frame ${f}")
+                return 1u8
+            }
+            if !niubee.host.hd_shadow_cascade_render(svv.view_of(), svv.len(), sii.view_of(), sii.len(), swo.view_of(), swn.view_of(), sio.view_of(), sin.view_of(), 2u64, 1) {
+                dbg("demo3d-fx: cascade render refused at frame ${f}")
+                return 1u8
+            }
+            let pca1 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(pv.view_of(), pv.len(), pi.view_of(), pi.len(), vpv.view_of(), lv.view_of(), 0.25f32, 1)
+            let pca2 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(cv.view_of(), cv.len(), ci.view_of(), ci.len(), vpv.view_of(), lv.view_of(), 0.25f32, 0)
+            if pca1 != 0i32 || pca2 != 0i32 {
+                dbg("demo3d-fx: cascade draw failed rc1=${pca1} rc2=${pca2} at frame ${f}")
+                return 1u8
+            }
+            if f == 0u64 {
+                // W6: cascade evidence - per-range texel counts (every texel
+                // below the cleared 1.0 is recorded geometry) + the maps'
+                // element-wise difference (independent z-bands record different
+                // geometry - the S0 technique inside the loop). BOTH ranges
+                // must record (non-triviality teeth) and the maps must differ.
+                let pca_res = 512u64 * 512u64
+                let pca_b0 = Vec.filled<f32>(pca_res, 0.0f32)
+                let pca_n0 = niubee.host.hd_shadow_cascade_readback(mut pca_b0, pca_res, 0)
+                if pca_n0 != pca_res.to_i32() {
+                    dbg("demo3d-fx: cascade range 0 readback count broken pca_n0=${pca_n0}")
+                    return 1u8
+                }
+                let pca_t0 = 0u64
+                let pca_i = 0u64
+                while pca_i < pca_res {
+                    if pca_b0[pca_i] < 1.0f32 { pca_t0 = pca_t0 + 1u64 }
+                    pca_i = pca_i + 1u64
+                }
+                let pca_b1 = Vec.filled<f32>(pca_res, 0.0f32)
+                let pca_n1 = niubee.host.hd_shadow_cascade_readback(mut pca_b1, pca_res, 1)
+                if pca_n1 != pca_res.to_i32() {
+                    dbg("demo3d-fx: cascade range 1 readback count broken pca_n1=${pca_n1}")
+                    return 1u8
+                }
+                let pca_t1 = 0u64
+                let pca_j = 0u64
+                while pca_j < pca_res {
+                    if pca_b1[pca_j] < 1.0f32 { pca_t1 = pca_t1 + 1u64 }
+                    pca_j = pca_j + 1u64
+                }
+                if pca_t0 == 0u64 || pca_t1 == 0u64 {
+                    dbg("demo3d-fx: cascade range trivial (t0=${pca_t0} t1=${pca_t1})")
+                    return 1u8
+                }
+                let pca_df = 0u64
+                let pca_k = 0u64
+                while pca_k < pca_res {
+                    if pca_b0[pca_k] != pca_b1[pca_k] { pca_df = pca_df + 1u64 }
+                    pca_k = pca_k + 1u64
+                }
+                if pca_df == 0u64 {
+                    dbg("demo3d-fx: cascade maps identical (independent z-bands missing)")
+                    return 1u8
+                }
+                dbg("demo3d-fx: cascade ranges r0=${pca_t0} r1=${pca_t1} diff=${pca_df} (blend=0.0)")
+            }
+            if !niubee.host.hd_shadow_set_cascade(0, 0.0f32) {
+                dbg("demo3d-fx: cascade restore refused at frame ${f}")
+                return 1u8
+            }
+            // ---- Pass C: multi-light draws. Slot 1's map renders from THIS
+            // frame's baked streams under ld1 (per-frame cadence matching
+            // R106's slot-0 pass); the plane draws through slot 0 (shading
+            // light lv) and the cube through slot 1 (shading light ld1 - the
+            // R101 caller discipline: shading matches the shadow slot). Both
+            // draws run the PCF variant (PBR/cascade off at this point - the
+            // frame-boundary knob state restored), so ONE frame carries BOTH
+            // slots' shadow modulation simultaneously (the scene-split option,
+            // not alternating frames).
+            if !niubee.host.hd_shadow_render_at(svv.view_of(), svv.len(), sii.view_of(), sii.len(), swo.view_of(), swn.view_of(), sio.view_of(), sin.view_of(), 2u64, 1, 1) {
+                dbg("demo3d-fx: slot 1 shadow render refused at frame ${f}")
+                return 1u8
+            }
+            let pcm1 = niubee.host.hd_draw_mesh_list_at(pv.view_of(), pv.len(), pi.view_of(), pi.len(), pvo.view_of(), pvn.view_of(), pio.view_of(), pin.view_of(), 1u64, vpv.view_of(), lv.view_of(), 0.25f32, 1, 0)
+            let pcm2 = niubee.host.hd_draw_mesh_list_at(cv.view_of(), cv.len(), ci.view_of(), ci.len(), cvo.view_of(), cvn.view_of(), cio.view_of(), cin.view_of(), 1u64, vpv.view_of(), lv1.view_of(), 0.25f32, 0, 1)
+            if !pcm1 || !pcm2 {
+                dbg("demo3d-fx: multi-light draw refused at frame ${f} pcm1=${pcm1} pcm2=${pcm2}")
+                return 1u8
+            }
+            if f == 0u64 {
+                // W7: multi-light evidence - BOTH slots' per-slot texel counts
+                // from the dedicated staging lanes (the R109 R4 consumption-flip
+                // technique miniaturized to counts: each slot's map records
+                // geometry, and each draw consumes ITS slot's map). PLUS the
+                // slot-0 stability witness: slot 0's main texture was rendered
+                // by R106's pass at frame start and untouched by passes A/B
+                // (cascade writes the range targets, never the main texture),
+                // so its count must still be non-zero here - the appended
+                // passes do not disturb the R106 lane (the check script pins
+                // the exact equality against W1's count).
+                let pcm_res = 512u64 * 512u64
+                let pcm_b1 = Vec.filled<f32>(pcm_res, 0.0f32)
+                let pcm_n1 = niubee.host.hd_shadow_readback_at(mut pcm_b1, pcm_res, 1)
+                if pcm_n1 != pcm_res.to_i32() {
+                    dbg("demo3d-fx: slot 1 readback count broken pcm_n1=${pcm_n1}")
+                    return 1u8
+                }
+                let pcm_t1 = 0u64
+                let pcm_i = 0u64
+                while pcm_i < pcm_res {
+                    if pcm_b1[pcm_i] < 1.0f32 { pcm_t1 = pcm_t1 + 1u64 }
+                    pcm_i = pcm_i + 1u64
+                }
+                if pcm_t1 == 0u64 {
+                    dbg("demo3d-fx: slot 1 map trivial (no texels recorded)")
+                    return 1u8
+                }
+                let pcm_b0 = Vec.filled<f32>(pcm_res, 0.0f32)
+                let pcm_n0 = niubee.host.hd_shadow_readback(mut pcm_b0, pcm_res)
+                if pcm_n0 != pcm_res.to_i32() {
+                    dbg("demo3d-fx: slot 0 readback count broken pcm_n0=${pcm_n0}")
+                    return 1u8
+                }
+                let pcm_t0 = 0u64
+                let pcm_j = 0u64
+                while pcm_j < pcm_res {
+                    if pcm_b0[pcm_j] < 1.0f32 { pcm_t0 = pcm_t0 + 1u64 }
+                    pcm_j = pcm_j + 1u64
+                }
+                if pcm_t0 == 0u64 {
+                    dbg("demo3d-fx: slot 0 map trivial at pass C (R106 lane disturbed?)")
+                    return 1u8
+                }
+                dbg("demo3d-fx: ml texels s0=${pcm_t0} s1=${pcm_t1} (plane=slot0 cube=slot1)")
+            }
         } else {
             let r1 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(pv.view_of(), pv.len(), pi.view_of(), pi.len(), vpv.view_of(), lv.view_of(), 0.25f32, 1)
             let r2 = niubee.host.NiubeeRender3d.nh_draw_mesh_3d(cv.view_of(), cv.len(), ci.view_of(), ci.len(), vpv.view_of(), lv.view_of(), 0.25f32, 0)
@@ -361,4 +678,13 @@ fn run() -> u8 needs { std.sys.Fs, std.sys.Env, niubee.host.NiubeeHost, niubee.h
     std.sys.Fs.write(out_path, niubee.runtime.fb_to_bmp(fb))?
     dbg("demo3d: wrote ${out_path}")
     return 0u8
+}
+
+// Round-111 FX-trio extension: clamp into 0..1 (the UNORM store domain) for
+// the parity oracle - mirrors the check script's r107_clamp01. Pure f32
+// arithmetic; insertion-order evaluation, no clock => wasip1-safe.
+fn fx_clamp01(v: f32) -> f32 {
+    if v < 0.0f32 { return 0.0f32 }
+    if v > 1.0f32 { return 1.0f32 }
+    return v
 }
