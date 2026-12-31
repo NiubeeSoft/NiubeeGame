@@ -99,10 +99,16 @@ namespace niubee.runtime
 //   minFilter variants degrade to their base filter (the lane has no mipmaps -
 //   png_decode is single-level); the filter rule is LINEAR iff BOTH mag and
 //   degraded-min request it (no LOD machinery exists to pick a regime). The
-//   SLOT textures keep the fixed convention (documented deferral: per-slot
-//   sampler fields would mirror the slot-pixel pattern; the host's gap note
-//   names per-slot sampler application as the eventual target on both lanes).
-//   The GPU leg mirrors this consumption vocabulary as a separate follow-up.
+//   SLOT textures joined in PART 17 (per-slot sampler application, CPU arm):
+//   each slot texture carries its OWN sampler quad on Sw3DMat (occ_/mr_/emi_/
+//   nrm_wrap_s/wrap_t/min_filter/mag_filter, defaulted to the fixed
+//   CLAMP+NEAREST convention so absent/unrouted slots render byte-identically),
+//   wired by gltf_mat_slots_wire from the GltfTex record the slot's tex
+//   references and consumed at the six slot sampling sites through the SAME
+//   generalized sw_tex_rgba (base and slot samplers are INDEPENDENT sources -
+//   a material's baseColorTexture sampler is not its occlusionTexture
+//   sampler). The GPU leg landed its own per-texture sampler objects in the
+//   shader arc (R139); the host upload lane's fixed sampler stays a follow-up.
 // - SECOND UV SET / TEXCOORD_1 SLOT ROUTING (Arc A deepening part 15,
 //   CPU-only scope): MeshVert now carries an optional second UV pair
 //   (uv1_u/uv1_v + the explicit uv1_on presence flag - a legitimate uv1 of
@@ -120,9 +126,10 @@ namespace niubee.runtime
 //   texture with uv0 would be silently wrong - the class this arc refuses).
 //   uv1 rides morph/skin bakes and mesh_transform VERBATIM (UVs are not
 //   spatial vectors). uv1-routed slots keep the fixed CLAMP+NEAREST
-//   convention (per-slot sampler application remains a documented deferral -
-//   its TEXCOORD_n prerequisite is now CLOSED, the per-slot sampler fields
-//   are the follow-up). THE GPU MESH LANE IS UNTOUCHED: mesh_flatten AND
+//   convention ONLY until part 17 (per-slot sampler fields LANDED there -
+//   the TEXCOORD_n prerequisite closed with them); a uv1-routed slot now
+//   samples uv1 through ITS OWN wrap/filter quad under the same mesh gate.
+//   THE GPU MESH LANE IS UNTOUCHED: mesh_flatten AND
 //   mesh_flatten_tan skip uv1 (stride-32/48 layouts byte-identical); GPU
 //   multi-UV is a host vertex-layout follow-up.
 // - BASE-TEXTURE UV1 ROUTING (Arc A deepening part 16, CPU-only scope):
@@ -393,9 +400,14 @@ pub fn fb_draw_mesh_3d_sw(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec3, a
 // sampler fields (wired by gltf_mat_slots_wire from the GltfTex enums). The
 // defaults (CLAMP + NEAREST) reproduce the R131/R136 fixed convention
 // BYTE-IDENTICALLY, so absent-sampler records are unchanged. The SLOT textures
-// keep the fixed convention (their sites pass SW_WRAP_CLAMP/SW_FILTER_NEAREST
-// verbatim - per-slot sampler application is a documented deferral; applying
-// the base sampler to slots would be silently wrong for multi-sampler assets).
+// joined in part 17 (per-slot sampler application, CPU arm): each slot carries
+// its OWN sampler quad (occ_/mr_/emi_/nrm_ prefixed fields, defaulted to the
+// fixed CLAMP+NEAREST convention - absent/unrouted slots stay byte-identical),
+// wired from the GltfTex the slot's tex references and consumed at the six slot
+// sampling sites through the same generalized sw_tex_rgba. BASE AND SLOT
+// SAMPLERS ARE INDEPENDENT SOURCES (applying the base sampler to slots would
+// be silently wrong for multi-sampler assets - the class part 17 closes with
+// per-slot quads instead).
 // UV origin top-left, v-down, matching the decode order (PNG row order ==
 // engine UV v order, no flip). UV interpolation is PERSPECTIVE-CORRECT
 // (part 10, all four entries): 1/clip.w rides per vertex and the fragment
@@ -510,11 +522,10 @@ pub struct Sw3DMat {
     // (NEAREST + CLAMP-to-edge) EXACTLY, so a record with absent/default
     // samplers samples byte-identically to the pre-part-14 lane (the R136 gate
     // discipline extended to the sampler: structural, not arithmetic luck).
-    // SCOPE: the SLOT textures keep the fixed convention (their sampling sites
-    // pass SW_WRAP_CLAMP/SW_FILTER_NEAREST verbatim) - per-slot sampler
-    // application is a documented deferral whose prerequisite is per-slot
-    // sampler fields mirroring the slot-pixel pattern; applying the BASE
-    // sampler to slots would be silently wrong for multi-sampler assets. ----
+    // SCOPE: the BASE texture's sampler ONLY - the SLOT textures joined in
+    // part 17 with their OWN per-slot quads below (applying the base sampler
+    // to slots would be silently wrong for multi-sampler assets; base and
+    // slot samplers are independent sources). ----
     /// glTF wrapS enum of the base texture's sampler (10497 repeat, 33071
     /// clamp-to-edge, 33648 mirrored repeat). Default CLAMP-to-edge.
     pub wrap_s: u64 = 33071u64
@@ -543,8 +554,9 @@ pub struct Sw3DMat {
     // (as of part 15): the BASE texture kept sampling uv0 - SUPERSEDED by
     // part 16 (baseColorTexture's own texCoord landed; see base_tex_uv1
     // below); slots keep the fixed CLAMP+NEAREST convention (per-slot sampler
-    // application remains a documented deferral - its TEXCOORD_n prerequisite
-    // is now CLOSED, the fields themselves are the follow-up). ----
+    // application LANDED in part 17 - the per-slot sampler quads below close
+    // the deferral; a uv1-routed slot samples uv1 through ITS OWN wrap/filter
+    // under the same mesh gate). ----
     /// OCC slot samples from uv1 (tex_coord == 1 routing). Default false.
     pub occ_uv1: bool = false
     /// MR slot samples from uv1 (tex_coord == 1 routing). Default false.
@@ -576,15 +588,69 @@ pub struct Sw3DMat {
     /// Base texture samples from uv1 (baseColorTexture.texCoord == 1 routing;
     /// BOTH material entries). Default false.
     pub base_tex_uv1: bool = false
+    // ---- part 17: PER-SLOT SAMPLER surface (wrap/filter consumption for the
+    // slot textures - the sampler-application CPU arm's slot half, closing the
+    // R138 deferral). Each slot texture gets its OWN sampler quad, wired by
+    // gltf_mat_slots_wire from the GltfTex record the slot's tex references
+    // (imp.texs[slot.tex] - the same R124-extracted enums the BASE sampler
+    // consumes, spec defaults included: a slot texture referencing no sampler
+    // carries wrap REPEAT + min 9987 + mag 9985 on its GltfTex). BASE AND SLOT
+    // SAMPLERS ARE INDEPENDENT SOURCES (glTF: a material's baseColorTexture
+    // sampler is not its occlusionTexture sampler) - the two quads never
+    // cross-wire. Defaults reproduce the FIXED CLAMP+NEAREST convention
+    // EXACTLY, so absent/unrouted slots (and every pre-existing literal) render
+    // byte-identically - the R136/R138 gate discipline extended to per-slot
+    // samplers. Consumption: the six slot sampling sites pass their own quad
+    // to the SAME generalized sw_tex_rgba the base sites use (single source of
+    // truth - sw_mip_degrade + the LINEAR-iff-both AND-rule apply per-slot
+    // unchanged); the uv1 mesh gate composes (a uv1-routed slot samples uv1
+    // through ITS wrap/filter; gate failure stays INERT regardless of
+    // sampler). ----
+    /// OCC slot texture's wrapS enum (the referenced GltfTex's wrap_s).
+    /// Default CLAMP-to-edge (the fixed convention).
+    pub occ_wrap_s: u64 = 33071u64
+    /// OCC slot texture's wrapT enum. Default CLAMP-to-edge.
+    pub occ_wrap_t: u64 = 33071u64
+    /// OCC slot texture's minFilter enum (MIPMAP variants degrade at sample
+    /// time via sw_mip_degrade - the lane has no mipmaps). Default NEAREST.
+    pub occ_min_filter: u64 = 9728u64
+    /// OCC slot texture's magFilter enum. Default NEAREST.
+    pub occ_mag_filter: u64 = 9728u64
+    /// MR slot texture's wrapS enum. Default CLAMP-to-edge.
+    pub mr_wrap_s: u64 = 33071u64
+    /// MR slot texture's wrapT enum. Default CLAMP-to-edge.
+    pub mr_wrap_t: u64 = 33071u64
+    /// MR slot texture's minFilter enum. Default NEAREST.
+    pub mr_min_filter: u64 = 9728u64
+    /// MR slot texture's magFilter enum. Default NEAREST.
+    pub mr_mag_filter: u64 = 9728u64
+    /// EMI slot texture's wrapS enum. Default CLAMP-to-edge.
+    pub emi_wrap_s: u64 = 33071u64
+    /// EMI slot texture's wrapT enum. Default CLAMP-to-edge.
+    pub emi_wrap_t: u64 = 33071u64
+    /// EMI slot texture's minFilter enum. Default NEAREST.
+    pub emi_min_filter: u64 = 9728u64
+    /// EMI slot texture's magFilter enum. Default NEAREST.
+    pub emi_mag_filter: u64 = 9728u64
+    /// NRM slot texture's wrapS enum. Default CLAMP-to-edge.
+    pub nrm_wrap_s: u64 = 33071u64
+    /// NRM slot texture's wrapT enum. Default CLAMP-to-edge.
+    pub nrm_wrap_t: u64 = 33071u64
+    /// NRM slot texture's minFilter enum. Default NEAREST.
+    pub nrm_min_filter: u64 = 9728u64
+    /// NRM slot texture's magFilter enum. Default NEAREST.
+    pub nrm_mag_filter: u64 = 9728u64
 }
 
-/// Part 14 (sampler application CPU arm): the lane's fixed-convention enums.
-/// CLAMP-to-edge + NEAREST reproduce the R131/R136 lane convention EXACTLY -
-/// they are the Sw3DMat sampler-field defaults AND the enums the SLOT sampling
-/// sites pass verbatim, so absent/default samplers and every slot texture keep
-/// the pre-part-14 bytes by construction.
-const SW_WRAP_CLAMP: u64 = 33071u64    // glTF CLAMP_TO_EDGE
-const SW_FILTER_NEAREST: u64 = 9728u64 // glTF NEAREST
+// Part 14 (sampler application CPU arm): the lane's fixed-convention enums
+// (CLAMP-to-edge 33071 + NEAREST 9728) survive as the Sw3DMat sampler-field
+// DEFAULTS - the base quad (wrap_s/wrap_t/min_filter/mag_filter) and every
+// per-slot quad (part 17: occ_/mr_/emi_/nrm_ prefixed) default to them, so
+// absent/default samplers and unwired slots keep the pre-part-14 bytes by
+// construction. The part-14-era SW_WRAP_CLAMP/SW_FILTER_NEAREST constants
+// (the enums the SLOT sites passed verbatim under the fixed convention) were
+// RETIRED by part 17: the slot sites now pass their own per-slot quads, and
+// the convention lives in the defaulted field declarations instead.
 
 /// Part 14: degrade a minFilter enum's MIPMAP variants to their base filter.
 /// This lane has NO mipmaps (png_decode decodes a single level - the R136 gap
@@ -1071,7 +1137,7 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
                         let ou = if mat.occ_uv1 { su1 } else { su }
                         let ov = if mat.occ_uv1 { sv1 } else { sv }
                         let ao = if sw_slot_gate(mat.occ_on, mat.occ_w, mat.occ_h, mat.occ_rgba.len()) && (!mat.occ_uv1 || uv1_tri_ok) {
-                            let oc = sw_tex_rgba(mat.occ_rgba.view_of(), mat.occ_w, mat.occ_h, ou, ov, SW_WRAP_CLAMP, SW_WRAP_CLAMP, SW_FILTER_NEAREST, SW_FILTER_NEAREST)
+                            let oc = sw_tex_rgba(mat.occ_rgba.view_of(), mat.occ_w, mat.occ_h, ou, ov, mat.occ_wrap_s, mat.occ_wrap_t, mat.occ_min_filter, mat.occ_mag_filter)
                             1.0f32 + (oc.0.to_f32() / 255.0f32 - 1.0f32) * mat.occ_strength
                         } else {
                             1.0f32
@@ -1087,7 +1153,7 @@ pub fn fb_draw_mesh_3d_sw_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light: Vec
                         let eu = if mat.emi_uv1 { su1 } else { su }
                         let ev = if mat.emi_uv1 { sv1 } else { sv }
                         let emi_t = if sw_slot_gate(mat.emi_on, mat.emi_w, mat.emi_h, mat.emi_rgba.len()) && (!mat.emi_uv1 || uv1_tri_ok) {
-                            sw_tex_rgba(mat.emi_rgba.view_of(), mat.emi_w, mat.emi_h, eu, ev, SW_WRAP_CLAMP, SW_WRAP_CLAMP, SW_FILTER_NEAREST, SW_FILTER_NEAREST)
+                            sw_tex_rgba(mat.emi_rgba.view_of(), mat.emi_w, mat.emi_h, eu, ev, mat.emi_wrap_s, mat.emi_wrap_t, mat.emi_min_filter, mat.emi_mag_filter)
                         } else {
                             (255u8, 255u8, 255u8, 255u8)
                         }
@@ -1402,7 +1468,7 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                                 // triangle lacks uv1).
                                 let nu = if mat.nrm_uv1 { su1 } else { su }
                                 let nv = if mat.nrm_uv1 { sv1 } else { sv }
-                                let nt = sw_tex_rgba(mat.nrm_rgba.view_of(), mat.nrm_w, mat.nrm_h, nu, nv, SW_WRAP_CLAMP, SW_WRAP_CLAMP, SW_FILTER_NEAREST, SW_FILTER_NEAREST)
+                                let nt = sw_tex_rgba(mat.nrm_rgba.view_of(), mat.nrm_w, mat.nrm_h, nu, nv, mat.nrm_wrap_s, mat.nrm_wrap_t, mat.nrm_min_filter, mat.nrm_mag_filter)
                                 let sc = mat.nrm_scale
                                 let trx = (2.0f32 * (nt.0.to_f32() / 255.0f32) - 1.0f32) * sc
                                 let trv = (2.0f32 * (nt.1.to_f32() / 255.0f32) - 1.0f32) * sc
@@ -1445,7 +1511,7 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                         let mu = if mat.mr_uv1 { su1 } else { su }
                         let mv = if mat.mr_uv1 { sv1 } else { sv }
                         let mr_t = if sw_slot_gate(mat.mr_on, mat.mr_w, mat.mr_h, mat.mr_rgba.len()) && (!mat.mr_uv1 || uv1_tri_ok) {
-                            sw_tex_rgba(mat.mr_rgba.view_of(), mat.mr_w, mat.mr_h, mu, mv, SW_WRAP_CLAMP, SW_WRAP_CLAMP, SW_FILTER_NEAREST, SW_FILTER_NEAREST)
+                            sw_tex_rgba(mat.mr_rgba.view_of(), mat.mr_w, mat.mr_h, mu, mv, mat.mr_wrap_s, mat.mr_wrap_t, mat.mr_min_filter, mat.mr_mag_filter)
                         } else {
                             (255u8, 255u8, 255u8, 255u8)
                         }
@@ -1467,7 +1533,7 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                         let ou = if mat.occ_uv1 { su1 } else { su }
                         let ov = if mat.occ_uv1 { sv1 } else { sv }
                         let ao = if sw_slot_gate(mat.occ_on, mat.occ_w, mat.occ_h, mat.occ_rgba.len()) && (!mat.occ_uv1 || uv1_tri_ok) {
-                            let oc = sw_tex_rgba(mat.occ_rgba.view_of(), mat.occ_w, mat.occ_h, ou, ov, SW_WRAP_CLAMP, SW_WRAP_CLAMP, SW_FILTER_NEAREST, SW_FILTER_NEAREST)
+                            let oc = sw_tex_rgba(mat.occ_rgba.view_of(), mat.occ_w, mat.occ_h, ou, ov, mat.occ_wrap_s, mat.occ_wrap_t, mat.occ_min_filter, mat.occ_mag_filter)
                             1.0f32 + (oc.0.to_f32() / 255.0f32 - 1.0f32) * mat.occ_strength
                         } else {
                             1.0f32
@@ -1478,7 +1544,7 @@ pub fn fb_draw_mesh_3d_sw_pbr_mat(mut fb: Framebuffer, m: Mesh, vp: Mat4, light:
                         let eu = if mat.emi_uv1 { su1 } else { su }
                         let ev = if mat.emi_uv1 { sv1 } else { sv }
                         let emi_t = if sw_slot_gate(mat.emi_on, mat.emi_w, mat.emi_h, mat.emi_rgba.len()) && (!mat.emi_uv1 || uv1_tri_ok) {
-                            sw_tex_rgba(mat.emi_rgba.view_of(), mat.emi_w, mat.emi_h, eu, ev, SW_WRAP_CLAMP, SW_WRAP_CLAMP, SW_FILTER_NEAREST, SW_FILTER_NEAREST)
+                            sw_tex_rgba(mat.emi_rgba.view_of(), mat.emi_w, mat.emi_h, eu, ev, mat.emi_wrap_s, mat.emi_wrap_t, mat.emi_min_filter, mat.emi_mag_filter)
                         } else {
                             (255u8, 255u8, 255u8, 255u8)
                         }

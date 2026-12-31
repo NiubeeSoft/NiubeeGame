@@ -2071,6 +2071,54 @@ fn se_ovr_dy(k_t: f32, committed: f32, side: u64, ovr: SeCurveOvr) -> f32 {
     return committed
 }
 
+/// Provisional key-time override (Arc D deepening part 21): the live-drag
+/// preview state the timeline MARKER paint reads WHILE a key drag is live.
+/// When `active` AND the key's identity matches, the dragged key's marker
+/// paints at `p_key_t` instead of its committed time - the marker dot moves
+/// WITH the pointer mid-gesture instead of snapping at release (the R139
+/// DragState / R140 SeCurveOvr precedent extended to the last parked
+/// surface). Pure data - no document mutation, no session state; the
+/// provisional value lives app-side and rides in as plain fields. Copy POD
+/// (the SeCurveOvr precedent).
+///
+/// TRACK IDENTITY (element-wise, never folded): `clip_i` names the clip's
+/// index in doc.anims (the se_anim_find index space) and `trk_i` the track's
+/// index within that clip - the same pair the drag START captures from the
+/// marker-footprint walk (stable because the document is untouched until
+/// END). Unlike the curve override (whose track gate runs UPSTREAM in the
+/// sampler), the marker pass resolves (clip_i, trk_i) per painted row, so
+/// BOTH gates ride inside this resolver - one call per key, the paint site
+/// stays a single delegation. `key_t` is the dragged key's EXACT stored time
+/// (the exact-time targeting rule); duplicate-time siblings on OTHER tracks
+/// stay committed-painted (the trk_i gate), and other keys on the SAME track
+/// stay committed-painted (the key_t gate) - the sibling-isolation pin.
+@derive(Copy) pub struct SeKeyOvr {
+    pub active: bool
+    pub clip_i: u64
+    pub trk_i: u64
+    pub key_t: f32
+    pub p_key_t: f32
+}
+
+/// The INACTIVE override (the committed-document read). Every non-key-drag
+/// frame builds this form (or an equivalent all-false one), so the marker
+/// paint returns the committed time through the SAME expression - every
+/// pre-part-21 frame stays byte-identical BY CONSTRUCTION (the additive-
+/// witness contract; the se_ovr_none precedent).
+pub fn se_key_ovr_none() -> SeKeyOvr {
+    return SeKeyOvr { active: false, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 0.0f32 }
+}
+
+/// Resolve ONE key marker's PAINT time under the provisional override: the
+/// dragged key (element-wise identity match on clip index + track index +
+/// exact stored time) paints at `ovr.p_key_t`; everything else (inactive
+/// override, any mismatched identity component) paints its committed time
+/// untouched. Element-wise - no folding, no hash. Pure.
+pub fn se_key_ovr_t(k_t: f32, clip_i: u64, trk_i: u64, ovr: SeKeyOvr) -> f32 {
+    if ovr.active && ovr.clip_i == clip_i && ovr.trk_i == trk_i && ovr.key_t == k_t { return ovr.p_key_t }
+    return k_t
+}
+
 /// The right key's IN-handle VALUE offset when it carries handles, else 0.0
 /// (Arc D deepening part 11): the cubic lane activates on the segment's LEFT
 /// (owning) key's handles; the RIGHT key's IN handle refines the arrival

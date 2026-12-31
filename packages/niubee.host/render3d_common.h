@@ -2035,16 +2035,17 @@ int nh3d_clear_slot_sampler(const Nh3dHost *h, int kind);
 // the R139 CPU arm's coordinate routing (sw3d.blood :1018-1035) realized
 // GPU-side). THE MESH GATE IS STRUCTURAL: the routing rule guarantees every
 // vertex carries the flag whenever this variant draws, so the in-shader
-// coordinates are always real uv1 data for routed slots. NRM (kind 1) carries
-// NO routing flag: NRM uv1 routing requires the composed tan+uv1 variant (TBN
-// + uv1), a documented deferral - nh3d_set_slot_uv1 REFUSES kind 1 (fail-
-// closed beats a silently-inert flag). Knob exclusion while uv1 consumption
-// runs: MRT/USER/cascade/PCF/alpha/TBN are IGNORED (the uv1 entry serves the
-// PBR material family; composed variants are additive future work, the W4
-// deferral class the tan entry established). Slot 0 ONLY (no indexed-slot
-// form). SEPARATE module string (kMesh3dUv1Wgsl - the isolation precedent):
-// the DEFAULT and PBR module strings are NEVER touched, so every pre-existing
-// consumer is byte-identical by construction.
+// coordinates are always real uv1 data for routed slots. NRM (kind 1) carried
+// NO routing flag through part 14 (NRM uv1 routing required the composed
+// tan+uv1 variant - nh3d_set_slot_uv1 REFUSED kind 1, fail-closed beats a
+// silently-inert flag); Arc C part 15 LIFTS that refusal now that the composed
+// variant exists (see the ARC-C-PART-15 section below). Knob exclusion while
+// uv1 consumption runs: MRT/USER/cascade/PCF/alpha/TBN are IGNORED (the uv1
+// entry serves the PBR material family; the TBN composition landed in part 15
+// as the COMPOSED variant - a separate stage, this one untouched). Slot 0 ONLY
+// (no indexed-slot form). SEPARATE module string (kMesh3dUv1Wgsl - the
+// isolation precedent): the DEFAULT and PBR module strings are NEVER touched,
+// so every pre-existing consumer is byte-identical by construction.
 //
 // LIFECYCLE: the multi-UV variant's resources are LAZY (created on the first
 // routing-active draw; consumers that never reach it pay zero memory - the
@@ -2084,6 +2085,110 @@ int nh3d_draw_mesh_uv1(const Nh3dHost *h, const float *verts, uint64_t nv,
                        const uint16_t *idx, uint64_t ni, const float *view_proj,
                        const float *light, float ambient, int clear_first);
 int nh3d_set_slot_uv1(const Nh3dHost *h, int kind, int on);
+
+// ---- ARC C PART 15: COMPOSED tan+uv1 shader variant (the kind-1 re-entry
+// path; the shader arc's top remaining item post-R140) -------------------------
+// The composition sign-off record. R138/R139/R140 landed tangent-NRM
+// consumption, per-texture samplers, and GPU multi-UV as SEPARATE pipeline
+// variants that do not COMPOSE: a draw wanting BOTH NRM (TBN via tangents) AND
+// uv1 (tex_coord == 1 slot sampling) hit the kind-1 route refusal (the
+// composed-variant deferral the R140 setter pinned). This section lands the
+// composition - ONE variant carrying both capability families in a single
+// draw - and lifts the refusal. NO new public symbols: the composition rides
+// the EXISTING nh3d_draw_mesh_uv1 entry (the stride-60 stream already carries
+// tangents) + the EXISTING nh3d_set_slot_uv1 setter (kind 1 now accepted);
+// package.blood's ffi.symbols allowlist is UNCHANGED (R104 applies only to new
+// _3d symbols - none added).
+//
+// THE VARIANT: kMesh3dTbnUv1Wgsl (render3d_common.c) - the production
+// kMesh3dTanNrmWgsl (R138 TBN) with the R140 routing additions merged: the
+// stride-60 vertex state (pos3@0 nrm3@12 uv2@24 tan4@32 uv1_2@48 flag@56 -
+// the mesh_flatten_uv1 layout VERBATIM; six attributes), the tan attribute
+// FORWARDED as interpolant @location(4) + the uv1 interpolant @location(5)
+// (six inter-stage variables - the probe measured the device limit at 31), the
+// presence-flag attribute DECLARED but NOT forwarded (the gate runs C-SIDE,
+// the R138/R140 precedent), binding 15 UvcU with the pad slot @12 RENAMED
+// nrm_uv1 (the SAME 16B layout; the C-side upload order unchanged), and
+// fs_mesh_pbr_tbn_uv1 routing ALL FOUR slot sampling coordinates (MR/OCC/EMI/
+// NRM) through select(i.uv, i.uv1, flag). The two proven kernels' expressions
+// compose WITHOUT collision (the routing replaces the COORD argument at each
+// textureSample call; the TBN block wraps the NRM sample inside its own scope)
+// - the P0 probe verified the merge verbatim on real Metal (no kernel rewrite).
+// SEPARATE module string (the isolation precedent): the DEFAULT/PBR/tan/uv1
+// module strings are NEVER touched, so every pre-existing consumer is
+// byte-identical by construction. UNLIT inertness: the unlit early return sits
+// BEFORE the TBN block (the sw3d "NRM inert under unlit" parity, the tan
+// variant's contract carried verbatim).
+//
+// THE ROUTING RULE (nh3d_draw_mesh_uv1's active branch, extended): the kind-1
+// NRM flag joins any_route. (a) kind-1 routing requested -> the COMPOSED
+// variant, with ANY missing NRM-consumption condition REFUSING the draw (the
+// R140 requested-but-failed discipline): the per-draw tangent gate (stride-60
+// offset 11 element-wise scan), the PBR knob, and a bound non-white NRM view
+// (a white-default NRM decodes to a NON-identity perturbation - the
+// silent-wrong class). (b) NRM consumption active AND another slot routes ->
+// the COMPOSED variant carries TBN + routing in one draw (the nrm_uv1 flag
+// rides 0 - the NRM samples uv0 verbatim, its own texCoord's contract).
+// Everything else stays on the multi-UV variant (part-14 behavior verbatim for
+// tan-less streams) or splits back down the chain (no routing requested).
+// DOCUMENTED BOUNDARY (shared with the mr/occ/emi family since R140): the
+// routing flags ride the uv1 ENTRY ONLY - the tan/plain entries carry no uv1
+// data and do not participate (a kind-1 flag set globally cannot be honored by
+// a tangent-only mesh drawn through the tan entry; per-draw routing granularity
+// is a future item, the importer bridges per-mesh on the CPU lane).
+//
+// THE KIND-1 LIFT: nh3d_set_slot_uv1 accepts kind 1 (g_3d_slot_uv1_nrm module
+// state; the same pure-module-state lifecycle - per-draw UvcU upload contents,
+// no bind-group rebuild). The flag is consumed ONLY by the composed variant's
+// stage (the multi-UV variant declares the pad slot and never reads it - the
+// rename leaks into no other lane). The SU0b / uv-refuse pins that encoded the
+// refusal flip with justification (scripts/host-depth-check.sh SU0b +
+// scripts/gltf-demo-check.sh uv-refuse split - the R138 two-pin-flip precedent).
+//
+// LIFECYCLE: the composed variant's resources are LAZY (created on the first
+// composed draw; consumers that never reach it pay zero memory), every creation
+// gated on the engine-wide error counter (the R117 Phase-0 contract), with a
+// DEDICATED stride-60 vertex buffer + DEDICATED UvcU uniform (the R103
+// cross-lane-reuse lesson; the per-draw contents differ from the multi-UV
+// variant's - pad slot = the nrm flag vs 0.0). Its bind group CAPTURES
+// g_3d_shview (binding 3) + the slot views (bindings 7-10) + the atlas sampler
+// (binding 2), so it JOINS all three rebuild families: the resize rebuild list
+// as site 16, the slot-rebuild helper's seventh capture site (release7), and
+// the atlas-sampler rebuild's twelfth entry (release12). Per-host replication:
+// NONE needed (no new wrappers; the existing nh_draw_mesh_uv1_3d /
+// nh3d_set_slot_uv1_3d delegate to the common functions on all three hosts).
+//
+// PRE-VERIFICATION RECORD (the standalone real-Metal probe, /tmp throwaway -
+// deleted after landing): (a) the composed stride-60 six-attribute layout +
+// the MERGED kernel (TBN prefix + select() routing composing VERBATIM) parses
+// and validates on real Metal / vendored wgpu-native v29; (b) the 16-entry
+// bind-group layout validates + binds + samples cleanly (entry ORDER mirrors
+// the multi-UV variant's shape exactly); (c) the pixel-level joint proof: frame
+// A (nrm_uv1=0: NRM via uv0 = flat-blue near-identity, center B=255) vs frame
+// B (nrm_uv1=1: via uv1 = red-dominant tilt, center B=181 - EXACTLY the TG4
+// measured tilt oracle, the cross-lane translation confirmed) differing under
+// the flag ALONE (framediff 576) - a dead TBN block OR a dead select() routing
+// each collapses the pair; (d) device limits measured: maxInterStageShader-
+// Variables 31 / maxVertexAttributes 31 / maxVertexBufferArrayStride 2048 /
+// maxBindGroups 8 - the composed VsOut's 6 location outputs + 6 attributes +
+// stride 60 sit far inside every limit (the R140 record's 16-inter-stage figure
+// was a different query path; both readings leave huge headroom); (e) ERROR
+// CLASSES: a staging buffer used as BOTH queue-write target and copy source
+// needs the usage-flag UNION CopyDst|CopySrc (each half alone panics at submit
+// - the Path-B class); a depth texture's DEPTH_STENCIL_WRITE usage is EXCLUSIVE
+// within a pass scope (the sampled shadow map can NEVER double as the pass
+// depth attachment - two textures, the engine's g_3d_dview/g_3d_shview
+// separation generalized); readback mapping requires the MapRead usage flag
+// ("Buffer is not mapped" abort otherwise) + the map-after-submit +
+// DevicePoll(wait=true) ordering (the engine's documented trap pair); a second
+// wgpuQueueWriteBuffer overwrites shared staging BEFORE the first encoder's
+// copies run (each pixel-set needs its own write+copies+submit pair);
+// frame-to-frame depth Load + identical geometry fails the strict Less test
+// (per-frame depth clear). WIN/LINUX STATUS: no new wrappers/symbols; the two
+// existing wrappers are pattern-verified against each file's own siblings incl.
+// the round-102 field audit (mac/linux ow/oh CAST to u32; win client_w/client_h
+// ALREADY u32 - NO cast); they are NOT compiled on this macOS arm64 machine
+// (the standing cross-platform gap).
 
 // ---- Arc C: user-editable fragment shaders ----------------------------------
 // The shader-authoring gap closed: a user-provided FRAGMENT WGSL source runs

@@ -7463,3 +7463,148 @@ test "scene-editor: provisional curve sampling - END-commit seamlessness exact (
         ui3 = ui3 + 1u64
     }
 }
+
+// ------------------------------------------------ Arc D deepening part 21 ---
+// Key-marker live preview: the provisional key-time override (SeKeyOvr) and the
+// END-commit seamlessness pin. Same discipline as the layers above: the
+// resolver pinned element-wise against hand-computed identities (every mismatch
+// component isolates), the painted-pixel composition pinned through the CORE
+// marker mapping (se_tl_marker_x - the paint's own getter, so "painted marker
+// position == provisional-time-evaluated pixel" is a pure claim), and the
+// drag-shaped end-to-end composition (pointer -> provisional time -> retime
+// commit) pinned for exact mutation + sibling isolation + doc neutrality
+// mid-gesture + the idempotent no-MOVE exposure.
+
+test "scene-editor: key marker provisional resolver - exactness, element-wise isolation, neutrality" {
+    // Default geometry: tx0 674, span 272, axis 2.0. t=0 -> x 674; t=1 -> x 810.
+    let l = se_layout_default()
+    assert se_layout_tx0(l) == 674u64
+    let dur = 2.0f32
+    // The active override: the grabbed key is (clip 0, track 0, t=0), pending t=1.
+    let ovr = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 1.0f32 }
+    // EXACTNESS: the dragged key's identity reads the provisional time.
+    assert se_key_ovr_t(0.0f32, 0u64, 0u64, ovr) == 1.0f32
+    // SIBLING ISOLATION (element-wise - every mismatched component alone
+    // isolates): another key on the SAME track (key_t mismatch), the same key
+    // on ANOTHER track (trk_i mismatch), and the same key on ANOTHER clip
+    // (clip_i mismatch) ALL read their committed time untouched.
+    assert se_key_ovr_t(2.0f32, 0u64, 0u64, ovr) == 2.0f32
+    assert se_key_ovr_t(0.0f32, 0u64, 1u64, ovr) == 0.0f32
+    assert se_key_ovr_t(0.0f32, 1u64, 0u64, ovr) == 0.0f32
+    // NEUTRALITY: the inactive override (and se_key_ovr_none) returns the
+    // committed time through the SAME expression even on a matching identity.
+    let none = se_key_ovr_none()
+    assert !none.active
+    assert se_key_ovr_t(0.0f32, 0u64, 0u64, none) == 0.0f32
+    assert se_key_ovr_t(2.0f32, 3u64, 4u64, none) == 2.0f32
+    let off = SeKeyOvr { active: false, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 9.0f32 }
+    assert se_key_ovr_t(0.0f32, 0u64, 0u64, off) == 0.0f32
+    // PAINTED-PIXEL COMPOSITION (the load-bearing claim): the painted marker
+    // position IS the provisional-time-evaluated pixel through the CORE mapping
+    // (se_tl_marker_x restates pass 3's formula). The dragged key's pixel moves
+    // to the provisional one (810) and DIFFERS from its committed pixel (674) -
+    // the continuity witness as a pure claim; the isolated siblings keep their
+    // committed pixels.
+    let x_drag = se_tl_marker_x(l, se_key_ovr_t(0.0f32, 0u64, 0u64, ovr), dur)
+    let x_prov = se_tl_marker_x(l, 1.0f32, dur)
+    let x_commit = se_tl_marker_x(l, 0.0f32, dur)
+    assert x_prov == 810u64 && x_commit == 674u64
+    assert x_drag == x_prov
+    assert x_drag != x_commit
+    let x_sib = se_tl_marker_x(l, se_key_ovr_t(2.0f32, 0u64, 0u64, ovr), dur)
+    assert x_sib == se_tl_marker_x(l, 2.0f32, dur)
+    // NO QUANTIZATION INSIDE THE RESOLVER (the R138 lesson): the resolver
+    // returns the provisional time BIT-FOR-BIT (any f32); quantization rides
+    // the pixel mapping alone. A third-of-axis provisional survives exact.
+    let ovr_frac = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: 1.0f32 / 3.0f32 }
+    let rt = se_key_ovr_t(0.0f32, 0u64, 0u64, ovr_frac)
+    assert rt == 1.0f32 / 3.0f32
+    // Its pixel lands at the hand-computed rounded column: frac = (1/3)/2 =
+    // 1/6, so 674 + round(272/6 + 0.5) = 674 + 45 = 719 (the markers' rounded
+    // mapping family - the /dur step rides the mapping, not the resolver).
+    assert se_tl_marker_x(l, rt, dur) == 719u64
+    // DETERMINISM: repeated resolution agrees element-wise.
+    let di = 0u64
+    while di < 3u64 {
+        assert se_key_ovr_t(0.0f32, 0u64, 0u64, ovr) == 1.0f32
+        assert se_key_ovr_t(2.0f32, 0u64, 0u64, ovr) == 2.0f32
+        di = di + 1u64
+    }
+}
+
+test "scene-editor: key drag END-commit == provisional - seamless pin, sibling isolation, doc neutrality" {
+    // The drag-shaped composition: pointer x -> provisional time (the MOVE
+    // dispatch's derivation) -> retime commit (the END dispatch's commit). Pin
+    // the exact mutation, the sibling track's isolation, the doc untouched
+    // mid-gesture, and the seamless-transition invariant (post-commit painted
+    // pixel == mid-drag painted pixel BY CONSTRUCTION).
+    let s = se_new()
+    assert se_add(mut s, "Box".clone(), "_".clone(), 0.0f32, 0.0f32, 0.0f32)
+    assert se_anim_add(mut s, "Box".clone(), "ride".clone(), 2.0f32, false)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, 5.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "px".clone(), 2.0f32, 9.0f32)
+    // The SIBLING track (py): its t=0 key shares the dragged key's TIME - the
+    // cross-track duplicate-time case the trk_i gate must isolate.
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "py".clone(), 0.0f32, 1.0f32)
+    assert se_anim_key(mut s, "Box".clone(), "ride".clone(), "py".clone(), 2.0f32, 1.0f32)
+    let l = se_layout_default()
+    let dur = 2.0f32
+    let pre_text = si_save(s.doc.clone())
+    let hist_pre = s.hist.ops.len()
+    // The MOVE dispatch's derivation: pointer x=810 on the default axis
+    // (tx0 674, span 272, dur 2.0) maps to t=1.0 dyadic-exactly.
+    let p_t = se_timeline_time_at(l, 810u64, dur)
+    assert p_t == 1.0f32
+    // DOC-UNTOUCHED-MID-DRAG: the provisional state lives app-side (DragState);
+    // the resolver is pure, so the document text and history survive every
+    // mid-gesture evaluation byte-for-byte.
+    let ovr = SeKeyOvr { active: true, clip_i: 0u64, trk_i: 0u64, key_t: 0.0f32, p_key_t: p_t }
+    assert se_key_ovr_t(0.0f32, 0u64, 0u64, ovr) == 1.0f32
+    assert se_key_ovr_t(0.0f32, 1u64, 0u64, ovr) == 0.0f32
+    assert si_save(s.doc.clone()) == pre_text
+    assert s.hist.ops.len() == hist_pre
+    // MID-DRAG painted pixels: the dragged px key paints at the provisional
+    // column (810); its px sibling (t=2) and the py duplicate-time key (t=0,
+    // track 1 - isolated by trk_i) paint committed (946 / 674).
+    let x_mid_drag = se_tl_marker_x(l, se_key_ovr_t(0.0f32, 0u64, 0u64, ovr), dur)
+    let x_mid_px_sib = se_tl_marker_x(l, se_key_ovr_t(2.0f32, 0u64, 0u64, ovr), dur)
+    let x_mid_py_dup = se_tl_marker_x(l, se_key_ovr_t(0.0f32, 1u64, 0u64, ovr), dur)
+    assert x_mid_drag == 810u64
+    assert x_mid_px_sib == se_tl_marker_x(l, 2.0f32, dur)
+    assert x_mid_py_dup == se_tl_marker_x(l, 0.0f32, dur)
+    // END COMMIT: the stored provisional rides through the core retime op.
+    assert se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), 0.0f32, p_t)
+    let tr = s.doc.anims[0].tracks[0]
+    assert tr.keys.len() == 2u64
+    assert tr.keys[0].t == 1.0f32 && tr.keys[0].v == 5.0f32
+    assert tr.keys[1].t == 2.0f32 && tr.keys[1].v == 9.0f32
+    assert s.hist.ops.len() == hist_pre + 1u64 // ONE snapshot per gesture
+    // SIBLING TRACK ISOLATION (doc level): the py track rode verbatim - the
+    // duplicate-time t=0 key stayed put (the trk_i gate's doc-level twin).
+    let tr_py = s.doc.anims[0].tracks[1]
+    assert tr_py.channel == "py"
+    assert tr_py.keys.len() == 2u64
+    assert tr_py.keys[0].t == 0.0f32 && tr_py.keys[0].v == 1.0f32
+    assert tr_py.keys[1].t == 2.0f32 && tr_py.keys[1].v == 1.0f32
+    // SEAMLESS PIN: post-commit, the INACTIVE override reads the committed
+    // time through the SAME expression, and the post-commit painted pixel
+    // EQUALS the mid-drag painted pixel (810 == 810) - the marker transition
+    // has no jump BY CONSTRUCTION.
+    let idle = se_key_ovr_none()
+    assert se_key_ovr_t(tr.keys[0].t, 0u64, 0u64, idle) == tr.keys[0].t
+    let x_post = se_tl_marker_x(l, se_key_ovr_t(tr.keys[0].t, 0u64, 0u64, idle), dur)
+    assert x_post == x_mid_drag
+    // The py duplicate-time key post-commit STILL paints committed (the doc
+    // never touched it): its pixel stays at the origin column.
+    let x_py_post = se_tl_marker_x(l, se_key_ovr_t(tr_py.keys[0].t, 1u64, 0u64, idle), dur)
+    assert x_py_post == x_mid_py_dup
+    // The idempotent no-MOVE exposure: a moved gesture whose END lands without
+    // an intervening MOVE commits the START baseline - the applier's idempotence
+    // gate absorbs it (true, NO mutation, NO journal noise; the uniform part-19
+    // exposure the handle/blend families share).
+    let hist_now = s.hist.ops.len()
+    let text_now = si_save(s.doc.clone())
+    assert se_anim_key_retime(mut s, "Box".clone(), "ride".clone(), "px".clone(), 1.0f32, 1.0f32)
+    assert s.hist.ops.len() == hist_now
+    assert si_save(s.doc.clone()) == text_now
+}

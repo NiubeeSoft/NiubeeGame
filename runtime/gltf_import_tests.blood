@@ -5131,3 +5131,80 @@ test "gltf: baseColorTexture.texCoord=1 - wire routes base_tex_uv1 end-to-end" {
     // unchanged - the defaulted-field precedent).
     assert !base.base_tex_uv1
 }
+// ---------------------------------------------------------------------------
+// PART 17 PER-SLOT SAMPLER end-to-end oracle (Arc A deepening part 17 -
+// CPU-only scope): the importer-side witness for the per-slot sampler wire.
+// Asset: GUVC_SLOT_GLB (the R139 uv1 slot asset) - its occlusionTexture
+// references texture 0, whose sampler declares NEAREST/NEAREST filters with
+// NO wrapS/wrapT keys (gt_wrapf defaults them to REPEAT 10497 - the spec
+// default), and the material declares NO baseColorTexture (base_tex = -1).
+// The oracle pins three things on one record: (1) the OCC slot's sampler quad
+// wires element-wise from the referenced GltfTex (spec-default wraps + explicit
+// NEAREST filters), (2) BASE/SLOT SAMPLER INDEPENDENCE - the base quad keeps
+// its fixed-convention defaults while the slot quad wires (two independent
+// sampler sources; glTF: a material's baseColorTexture sampler is not its
+// occlusionTexture sampler), (3) unwired slots keep default quads + determinism
+// across double import + double wire.
+// ---------------------------------------------------------------------------
+
+test "gltf: per-slot sampler wire - GUVC_SLOT_GLB OCC sampler element-wise + base independence" {
+    let imp = gltf_import(GUVC_SLOT_GLB)
+    assert imp.ok
+    // The fixture's sampler: explicit NEAREST/NEAREST filters, absent wrap keys
+    // -> spec-default REPEAT wraps (gt_wrapf's 10497 default).
+    assert imp.texs.len() == 1u64
+    assert imp.texs[0].wrap_s == 10497i64
+    assert imp.texs[0].wrap_t == 10497i64
+    assert imp.texs[0].min_filter == 9728i64
+    assert imp.texs[0].mag_filter == 9728i64
+    // The OCC slot references tex 0 (texCoord 1, strength 0.5 - the R139 shape).
+    let so = imp.mat_slots[2u64]
+    assert so.kind == GLTF_SLOT_OCC
+    assert so.tex == 0i64
+    assert so.tex_coord == 1u64
+    assert so.strength == 0.5f32
+    // Wire: the OCC quad lands element-wise from the referenced GltfTex.
+    let base = gltf_mat_to_sw3d(imp.mats[0])
+    let out = gltf_mat_slots_wire(base, imp, 0i64)
+    assert out.occ_on
+    assert out.occ_uv1
+    assert out.occ_wrap_s == imp.texs[0].wrap_s.to_u64()
+    assert out.occ_wrap_t == imp.texs[0].wrap_t.to_u64()
+    assert out.occ_min_filter == imp.texs[0].min_filter.to_u64()
+    assert out.occ_mag_filter == imp.texs[0].mag_filter.to_u64()
+    // Absolute pins (the spec-default-wrap + explicit-NEAREST shape).
+    assert out.occ_wrap_s == 10497u64
+    assert out.occ_wrap_t == 10497u64
+    assert out.occ_min_filter == 9728u64
+    assert out.occ_mag_filter == 9728u64
+    // BASE INDEPENDENCE: the material declares NO baseColorTexture -> base_tex
+    // = -1 -> the base quad keeps its fixed-convention defaults WHILE the slot
+    // quad wires (the two sampler sources never cross-wire).
+    assert imp.mats[0].base_tex == -1i64
+    assert out.wrap_s == 33071u64
+    assert out.wrap_t == 33071u64
+    assert out.min_filter == 9728u64
+    assert out.mag_filter == 9728u64
+    // Unwired slots (MR/NRM/EMI absent) keep default quads.
+    assert !out.mr_on && !out.nrm_on && !out.emi_on
+    assert out.mr_wrap_s == 33071u64 && out.mr_wrap_t == 33071u64
+    assert out.mr_min_filter == 9728u64 && out.mr_mag_filter == 9728u64
+    assert out.nrm_wrap_s == 33071u64 && out.nrm_wrap_t == 33071u64
+    assert out.nrm_min_filter == 9728u64 && out.nrm_mag_filter == 9728u64
+    assert out.emi_wrap_s == 33071u64 && out.emi_wrap_t == 33071u64
+    assert out.emi_min_filter == 9728u64 && out.emi_mag_filter == 9728u64
+    // Determinism: double import + double wire element-wise identical.
+    let imp2 = gltf_import(GUVC_SLOT_GLB)
+    assert imp2.ok
+    let out2 = gltf_mat_slots_wire(gltf_mat_to_sw3d(imp2.mats[0]), imp2, 0i64)
+    assert out2.occ_wrap_s == out.occ_wrap_s
+    assert out2.occ_wrap_t == out.occ_wrap_t
+    assert out2.occ_min_filter == out.occ_min_filter
+    assert out2.occ_mag_filter == out.occ_mag_filter
+    assert out2.wrap_s == out.wrap_s
+    assert out2.wrap_t == out.wrap_t
+    assert out2.min_filter == out.min_filter
+    assert out2.mag_filter == out.mag_filter
+    assert out2.base_tex_uv1 == out.base_tex_uv1
+    assert out2.occ_uv1 == out.occ_uv1
+}

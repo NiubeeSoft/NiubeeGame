@@ -941,10 +941,10 @@ int nh_draw_mesh_uv1_3d(const float *verts, uint64_t nv, const uint16_t *idx, ui
 }
 
 // Arc C part 14: the per-slot-kind UV1 ROUTING setter (glTF texCoord == 1
-// routing; kinds 0/2/3 accepted, kind 1 (NRM) refuses closed - the composed
-// tan+uv1 variant deferral). Pure module state (per-draw UvcU upload contents -
-// no bind-group rebuild). Same g_ctx fill shape + validation convention as
-// nh3d_set_material_nrm_scale_3d.
+// routing; kinds 0/2/3 accepted; kind 1 (NRM) accepted since Arc C part 15 -
+// the composed tan+uv1 variant lifted the deferral). Pure module state (per-
+// draw UvcU upload contents - no bind-group rebuild). Same g_ctx fill shape +
+// validation convention as nh3d_set_material_nrm_scale_3d.
 int nh3d_set_slot_uv1_3d(int kind, int on) {
     if (!g_ctx.ready) return 1;
     nh_gi_ensure();

@@ -87,11 +87,14 @@
 # contact column - the full-magnitude landing's discriminator scene; the
 # five-box class cannot separate beta_box=0.6 from 1.0, the 16-box column
 # does: MEASURED worst 29 milli at 0.6 vs 18 at 1.0 (40 at the pre-R138
-# damped baseline), profile 18 -> 10 milli bottom-to-top; the ok band pins
-# the tightening - worst <= slop + 10 milli, bottom within 10 milli of top -
-# so a factor revert to 0.6 fires it; R138 had rejected 1.0 on realization-
-# dependent scatter risk that R139's source closure dissolved - the R20
-# stage banner carries the fresh sweep's verdict) -
+# damped baseline); R20 recorded the 1.0 profile's 18 -> 10 residual gradient
+# and R21's depth-adaptive box budget (island-depth curve floor 8 / step 6 /
+# cap 64) FLATTENS it - MEASURED worst 10 / bottom 10 / top 10 milli,
+# GRADIENT ZERO, every contact AT slop itself; the ok band carries the R21
+# tightening (worst <= slop + 3 milli, bottom within 2 milli of top) so BOTH
+# a factor revert to 0.6 AND a depth-adaptive revert fire it; the dedicated
+# grep contract below pins the flat profile's exact printed values as the
+# gradient-closure face) -
 # NOTE the R134 motor_hold shape change: the terminal linear velocity is now
 # printed in MICRO units (vmic=) as a bounded residual - the merged block
 # lands the coincidence rows Tikhonov-regularized instead of the sequential
@@ -147,6 +150,11 @@ echo "$OUT" | grep -q "\[rigid\] merged_angular settle=[1-9][0-9]* iters=[0-9]\+
 echo "$OUT" | grep -q "\[rigid\] posload_collapse settled_at=[1-9][0-9]* worst_milli=[0-9]\+ bot_milli=[0-9]\+ top_milli=[0-9]\+ ok=true" || { echo "FAIL: R138 posload witness failed (chain-compliance collapse bands?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] deepjitter_stack settled_at=[1-9][0-9]* tilt_milli=[0-9]\+ lat_milli=[0-9]\+ ok=true" || { echo "FAIL: R139 deep-jittered-stack stability witness failed (containment bands?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] posload_deep settled_at=[1-9][0-9]* worst_milli=[0-9]\+ bot_milli=[0-9]\+ top_milli=[0-9]\+ ok=true" || { echo "FAIL: R20 posload-deep witness failed (full-magnitude collapse bands?)"; exit 1; }
+# R21 gradient-closure contract: the depth-adaptive box budget flattens the
+# sixteen-box profile to slop EVERYWHERE - the exact printed values are the
+# witness (a depth-adaptive revert returns worst_milli=18 bot_milli=18 and
+# fails this; a factor revert to 0.6 returns 29/29 and fails it too).
+echo "$OUT" | grep -q "\[rigid\] posload_deep settled_at=[1-9][0-9]* worst_milli=10 bot_milli=10 top_milli=10 ok=true" || { echo "FAIL: R21 posload-deep gradient-closure contract failed (depth-adaptive budget not closing the deep-column gradient?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] dual=true" || { echo "FAIL: double-run identity failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] snapshot_replay=true" || { echo "FAIL: snapshot replay identity failed"; exit 1; }
 

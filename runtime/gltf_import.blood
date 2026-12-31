@@ -107,9 +107,13 @@ namespace niubee.runtime
 //   refuse (GLTF_E_TEXTURE) rather than silently dropping - v1 decodes PNG
 //   only (see png_decode.blood for the JPEG deferral rationale). No UV remap
 //   beyond passthrough. Sampler state is EXTRACTED + VALIDATED (raw glTF
-//   enums on GltfTex) but the host upload lane samples with its fixed
-//   LINEAR/LINEAR + repeat sampler today; per-texture sampler APPLICATION is
-//   a documented follow-up (would need a host-side sampler parameter).
+//   enums on GltfTex) and APPLIED on the CPU lane: the base-texture sampler
+//   landed part 14 (R138) and every slot texture its own sampler in part 17
+//   (gltf_mat_slots_wire wires both; the sw3d entries consume them through the
+//   generalized sw_tex_rgba). The GPU lane landed per-texture sampler objects
+//   in the shader arc (R139). The HOST upload lane still samples with its
+//   fixed LINEAR/LINEAR + repeat sampler; host-side sampler application is a
+//   documented follow-up (would need a host-side sampler parameter).
 // - Texture slots other than baseColorTexture (metallicRoughnessTexture,
 //   normalTexture, occlusionTexture, emissiveTexture): LANDED part 8 as
 //   STORED + REPORTED data (GltfImport.mat_slots + GLTF_R_SLOT_*_STORED; see
@@ -307,6 +311,13 @@ namespace niubee.runtime
 // The slot-side asymmetry stands: slots keep storing VERBATIM (>= 2 stored-
 // but-unwired), the base side REFUSES >= 2 at parse (GLTF_E_TEXCOORD) because
 // the base lane actively ROUTES on the field.
+// PART 17 UPDATE: every wired slot ALSO carries its OWN sampler enums - the
+// GltfTex record its tex references (imp.texs[slot.tex], R124 extraction with
+// spec defaults when the texture references no sampler) rides onto Sw3DMat's
+// per-slot sampler quads via gltf_mat_slots_wire, consumed at the sw3d slot
+// sampling sites (base and slot samplers are INDEPENDENT sources; unwired
+// slots keep the fixed CLAMP+NEAREST defaults - see the DEFERRALS note above
+// and sw3d.blood's part-17 banner).
 // DEDUP: gt_resolve_textures resolves all five lanes (baseColor + 4 slots)
 // through ONE img2tex table keyed by image index - a shared image decodes ONCE
 // no matter how many slots/materials reference it (the dedup extends naturally
@@ -6707,9 +6718,10 @@ pub fn gltf_mat_to_sw3d(m: GltfMat) -> Sw3DMat {
 /// argument); only the sampler rides the record, because the material-aware
 /// sw3d entries read their sampling parameters from it. Graceful no-wire on an
 /// absent/out-of-range base texture (fields keep today's-convention defaults).
-/// SCOPE: the BASE texture's sampler only - the SLOT textures keep the sw3d
-/// fixed convention (per-slot sampler application is a documented deferral;
-/// see sw3d.blood's part-14 banner).
+/// SCOPE: the BASE texture's sampler ONLY - the SLOT textures joined in part
+/// 17 below with their OWN per-slot quads (see sw3d.blood's part-17 banner);
+/// applying the base sampler to slots would be silently wrong for
+/// multi-sampler assets, so the two sources never cross-wire.
 ///
 /// PART 16 (baseColorTexture.texCoord routing): inside the SAME base-texture
 /// block this accessor ALSO wires the base lane's uv1 ROUTING flag -
@@ -6723,6 +6735,25 @@ pub fn gltf_mat_to_sw3d(m: GltfMat) -> Sw3DMat {
 /// the standard flow). The sw3d fragment stage consumes the flag under the
 /// per-triangle mesh gate (uv1-less mesh => base lane INERT to factors-only,
 /// never onto uv0 - the R139 slot-gate discipline extended to the base lane).
+///
+/// PART 17 (per-slot sampler application, CPU arm): each wired slot ALSO wires
+/// its OWN sampler quad (occ_/mr_/emi_/nrm_wrap_s/wrap_t/min_filter/mag_filter
+/// on Sw3DMat) from the GltfTex record its tex references - imp.texs[slot.tex]
+/// - the same R124-extracted enums (spec defaults included when the texture
+/// references no sampler: wrap REPEAT + min 9987 + mag 9985) the BASE sampler
+/// consumes. The cast is verbatim i64 -> u64 (parse-validated positive, the
+/// base-sampler precedent); the MIPMAP degradation + LINEAR-iff-both AND-rule
+/// apply at CONSUMPTION (sw_tex_rgba - single source of truth, not duplicated
+/// here). Wired INSIDE each slot's pixel gate: an unwired slot (absent/OOR/
+/// degenerate tex) never samples, so its quad keeps the fixed CLAMP+NEAREST
+/// defaults (byte-identity for hand-built records - the R136/R138 gate
+/// discipline extended to per-slot samplers). BASE AND SLOT SAMPLERS ARE
+/// INDEPENDENT SOURCES (glTF: a material's baseColorTexture sampler is not its
+/// occlusionTexture sampler) - the base block above and the slot blocks below
+/// derive from DIFFERENT GltfTex records and never cross-wire. The uv1 mesh
+/// gate composes unchanged: a uv1-routed slot samples uv1 through ITS OWN
+/// wrap/filter (the sw3d fragment stage routes coordinates and enums together;
+/// gate failure stays INERT regardless of sampler).
 pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
     // Rebuild the record field-wise (the input is a read borrow; the Vec
     // fields clone) so every exit path returns an owned value.
@@ -6765,6 +6796,22 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
         emi_uv1: mat.emi_uv1,
         nrm_uv1: mat.nrm_uv1,
         base_tex_uv1: mat.base_tex_uv1,
+        occ_wrap_s: mat.occ_wrap_s,
+        occ_wrap_t: mat.occ_wrap_t,
+        occ_min_filter: mat.occ_min_filter,
+        occ_mag_filter: mat.occ_mag_filter,
+        mr_wrap_s: mat.mr_wrap_s,
+        mr_wrap_t: mat.mr_wrap_t,
+        mr_min_filter: mat.mr_min_filter,
+        mr_mag_filter: mat.mr_mag_filter,
+        emi_wrap_s: mat.emi_wrap_s,
+        emi_wrap_t: mat.emi_wrap_t,
+        emi_min_filter: mat.emi_min_filter,
+        emi_mag_filter: mat.emi_mag_filter,
+        nrm_wrap_s: mat.nrm_wrap_s,
+        nrm_wrap_t: mat.nrm_wrap_t,
+        nrm_min_filter: mat.nrm_min_filter,
+        nrm_mag_filter: mat.nrm_mag_filter,
     }
     if mid >= 0i64 && mid.to_u64() < imp.mats.len() {
         // Part 14 (sampler application CPU arm): wire the resolved
@@ -6823,6 +6870,21 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
                     out.mr_w = t.w
                     out.mr_h = t.h
                     out.mr_uv1 = sm.tex_coord == 1u64
+                    // Part 17 (per-slot samplers): the slot's OWN sampler enums
+                    // ride from the referenced GltfTex (the same R124-extracted
+                    // records the BASE sampler consumes; spec defaults included
+                    // when the texture references no sampler). Verbatim i64 ->
+                    // u64 cast (gt_wrapf/gt_minf/gt_magf validated positive at
+                    // parse, range-safe - the base-sampler precedent). Wired
+                    // INSIDE the pixel gate: an unwired slot never samples, so
+                    // its quad keeps the fixed-convention defaults (byte-identity
+                    // for hand-built records). INDEPENDENT of the base sampler
+                    // above (glTF: the MR texture's sampler is not the
+                    // baseColorTexture's).
+                    out.mr_wrap_s = t.wrap_s.to_u64()
+                    out.mr_wrap_t = t.wrap_t.to_u64()
+                    out.mr_min_filter = t.min_filter.to_u64()
+                    out.mr_mag_filter = t.mag_filter.to_u64()
                 }
             }
             // NRM (position 1): normalTexture - part 13 wires it now that the
@@ -6841,6 +6903,13 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
                     out.nrm_h = t.h
                     out.nrm_scale = sn.scale
                     out.nrm_uv1 = sn.tex_coord == 1u64
+                    // Part 17: the NRM slot's own sampler quad (same rule as
+                    // MR above - referenced GltfTex, verbatim cast, inside the
+                    // pixel gate, independent of the base sampler).
+                    out.nrm_wrap_s = t.wrap_s.to_u64()
+                    out.nrm_wrap_t = t.wrap_t.to_u64()
+                    out.nrm_min_filter = t.min_filter.to_u64()
+                    out.nrm_mag_filter = t.mag_filter.to_u64()
                 }
             }
             // OCC (position 2): occlusionTexture (+ strength).
@@ -6854,6 +6923,13 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
                     out.occ_h = t.h
                     out.occ_strength = so.strength
                     out.occ_uv1 = so.tex_coord == 1u64
+                    // Part 17: the OCC slot's own sampler quad (same rule as
+                    // MR above - referenced GltfTex, verbatim cast, inside the
+                    // pixel gate, independent of the base sampler).
+                    out.occ_wrap_s = t.wrap_s.to_u64()
+                    out.occ_wrap_t = t.wrap_t.to_u64()
+                    out.occ_min_filter = t.min_filter.to_u64()
+                    out.occ_mag_filter = t.mag_filter.to_u64()
                 }
             }
             // EMI (position 3): emissiveTexture.
@@ -6866,6 +6942,13 @@ pub fn gltf_mat_slots_wire(mat: Sw3DMat, imp: GltfImport, mid: i64) -> Sw3DMat {
                     out.emi_w = t.w
                     out.emi_h = t.h
                     out.emi_uv1 = se.tex_coord == 1u64
+                    // Part 17: the EMI slot's own sampler quad (same rule as
+                    // MR above - referenced GltfTex, verbatim cast, inside the
+                    // pixel gate, independent of the base sampler).
+                    out.emi_wrap_s = t.wrap_s.to_u64()
+                    out.emi_wrap_t = t.wrap_t.to_u64()
+                    out.emi_min_filter = t.min_filter.to_u64()
+                    out.emi_mag_filter = t.mag_filter.to_u64()
                 }
             }
         }

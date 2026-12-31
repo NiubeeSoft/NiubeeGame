@@ -630,7 +630,46 @@ UVD=$(sed -nE 's/^\[gdg\] uv-route-oracle=true consumed=true framediff=([0-9]+).
 [ "$UVD" -gt 0 ] || { echo "FAIL: uv1 routing not consumed (framediff $UVD)"; exit 1; }
 grep -q "\[gdg\] uv-restore=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg uv1 route-off restore identity (bidirectional consumption)"; exit 1; }
 grep -q "\[gdg\] uv-det=true framediff=0 vs-route=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg multi-UV determinism"; exit 1; }
-grep -q "\[gdg\] uv-refuse=true partial-rc=1 k1-rc=1 no-mutation framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg multi-UV refusal battery (partial-uv1 / kind-1 / no-mutation)"; exit 1; }
+# ARC C PART 15 PIN FLIP (justified - the R138 two-pin-flip precedent): the
+# kind-1 refusal that pinned the composed-variant deferral LIFTS now that the
+# composed tan+uv1 variant landed. The old single battery line (partial-rc=1
+# k1-rc=1 ...) splits into TWO witnesses: uv-refuse (the remaining refusals
+# unchanged + the no-mutation proof) and uv-k1-lift (the kind-1 set/clear pair
+# ACCEPTS, rc 0).
+grep -q "\[gdg\] uv-refuse=true partial-rc=1 no-mutation framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg multi-UV refusal battery (partial-uv1 / no-mutation)"; exit 1; }
+grep -q "\[gdg\] uv-k1-lift=true k1-rc=0 k1-clear-rc=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg kind-1 lift witness (setter accepts)"; exit 1; }
+# ---- Arc C part 15 GPU-lane COMPOSED tan+uv1 witnesses (native GPU leg) ----
+# The shader arc's top remaining item post-R140 closed: ONE pipeline variant
+# (fs_mesh_pbr_tbn_uv1) consumes TBN normal mapping AND uv1 slot discrimination
+# in a single draw; the kind-1 route refusal LIFTS. EXACT-BYTE oracles: the
+# GDG_TV asset's imported half-split NRM pixels bridge to the composed path -
+# uv0 = (0.25,0.5) -> LEFT flat blue (the TG3 near-identity anchor), uv1 =
+# (0.75,0.5) -> RIGHT red-dominant tilt (the TG4 texel); frame A (kind-1 OFF)
+# matches gdn_oracle_px(flat-blue) within +-1, frame B (kind-1 ON) matches
+# gdn_oracle_px(red-tilt) within +-1 AND DIFFERS from frame A beyond the
+# near-identity band (the composition consumed - a dead TBN block OR a dead
+# select() routing each collapses the pair); flag-off restores frame A
+# BYTE-IDENTICALLY (bidirectional); the refusal battery fails closed (partial-
+# tangent / NRM-unbound / PBR-off + kind-1 -> rc 1; no mutation); determinism.
+# The standing [gdg] lines above stay BYTE-IDENTICAL (measured diff against the
+# HEAD-baseline capture; the uv-refuse battery's documented pin flip splits
+# into uv-refuse + uv-k1-lift above).
+grep -q "\[gdg\] tv-import=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg composed scene import shape"; exit 1; }
+grep -q "\[gdg\] tv-fields=true dims=64x64 tc=1" "$WORK/gpu.out" || { echo "FAIL: GPU leg element-wise tangent / uv1 / NRM-slot-tex_coord oracle"; exit 1; }
+grep -q "\[gdg\] tv-flatten=true verts=60 idxs=6" "$WORK/gpu.out" || { echo "FAIL: GPU leg stride-60 flatten prefix identity"; exit 1; }
+grep -q "\[gdg\] tv-bridge-rc=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg composed NRM bridge (imported record -> texture handle)"; exit 1; }
+grep -q "\[gdg\] tv-frameA-oracle=true px=(\([0-9]\+\),\([0-9]\+\),\([0-9]\+\)) orc=(\([0-9]\+\),\([0-9]\+\),\([0-9]\+\))" "$WORK/gpu.out" || { echo "FAIL: GPU leg composed frame-A (uv0 flat-blue) oracle"; exit 1; }
+grep -q "\[gdg\] tv-composed=true oracleB=true framediff=[0-9]\+ pxB=(\([0-9]\+\),\([0-9]\+\),\([0-9]\+\)) orcB=(\([0-9]\+\),\([0-9]\+\),\([0-9]\+\))" "$WORK/gpu.out" || { echo "FAIL: GPU leg composed frame-B (uv1 red-tilt) oracle + consumption"; exit 1; }
+# Shell-side arithmetic on the composition framediff (the binary prints it;
+# the >8 claim is re-derived here independently - a zero would mean the
+# composition was NOT consumed and the witness vacuous).
+TVCD=$(sed -nE 's/^\[gdg\] tv-composed=true oracleB=true framediff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
+[ -n "$TVCD" ] || { echo "FAIL: tv-composed framediff line missing"; exit 1; }
+[ "$TVCD" -gt 8 ] || { echo "FAIL: composition not consumed (framediff $TVCD)"; exit 1; }
+grep -q "\[gdg\] tv-restore=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg composed flag-off restore identity (bidirectional consumption)"; exit 1; }
+grep -q "\[gdg\] tv-k1-lift=true k1-rc=0 k1-clear-rc=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg composed kind-1 lift setter witness"; exit 1; }
+grep -q "\[gdg\] tv-refuse=true partial-rc=1 unbound-rc=1 pbroff-rc=1 no-mutation framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg composed refusal battery (partial / unbound / pbr-off / no-mutation)"; exit 1; }
+grep -q "\[gdg\] tv-det=true framediff=0 vs-frameB=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg composed determinism"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
-echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse)"
+echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det)"

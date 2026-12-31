@@ -461,6 +461,14 @@ pub struct RigidWorld {
     /// last_contacts - compared in snapshots/equality, deliberately NOT in
     /// rigid_state_vec (its layout is pinned by the fixed suite).
     pub last_vel_iters: u64
+    /// Position-projection sweeps the LAST step ran (R21 observability lane:
+    /// the per-lane budget split makes the position sweep count the depth-
+    /// stack convergence lever, and the economic witnesses pin the shallow-
+    /// scene cost against it). Derived state like last_vel_iters - compared
+    /// in snapshots/equality, deliberately NOT in rigid_state_vec (its layout
+    /// is pinned by the fixed suite). Under CCD substepping it reports the
+    /// LAST substep's count exactly like last_vel_iters.
+    pub last_pos_iters: u64
     /// Substep count the LAST step ran (B6 CCD observability lane): 1 when
     /// the displacement gate was idle (byte-identical to pre-CCD stepping),
     /// > 1 when adaptive substepping split the step to keep per-substep
@@ -483,6 +491,19 @@ pub struct RigidWorld {
     /// budget or the replay would diverge). The CCD substep path applies it
     /// per substep exactly like the ceiling.
     pub vel_budget: u64
+    /// Box-lane position-projection iteration budget override (R21): 0 = the
+    /// shipped depth-adaptive scheme (island-depth curve on the R21 banner);
+    /// > 0 = the box lane's per-step sweep ceiling the caller wants, bypassing
+    /// the adaptive resolution AND its cap (the measurement probes swept it
+    /// across the tower battery before the landing; the economic witnesses pin
+    /// the shallow-scene cost against it). SPHERE KINDS NEVER READ THIS FIELD -
+    /// their lane keeps the RIGID_POS_ITERS ceiling verbatim (the frozen-path
+    /// mandate); the override splits the BOX lane only. Caller configuration
+    /// like vel_budget - copied by snapshot/restore and compared by
+    /// rigid_states_equal (a restored or diverged world must run the same
+    /// budget or the replay would diverge). The CCD substep path applies it
+    /// per substep exactly like the ceiling.
+    pub pos_budget: u64
     /// Island-granular fall-asleep policy (R132): false = the proven per-body
     /// sleep semantics (each body falls asleep individually once its own quiet
     /// timer matures - the pre-R132 default); true = WAIT-FOR-ALL island gating
@@ -497,7 +518,7 @@ pub struct RigidWorld {
 
 /// Fresh empty rigid world (no ground, no statics, no bodies).
 pub fn rigid_world_new() -> RigidWorld {
-    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_substeps: 0u64, joints: Vec.new<RbJoint>(), vel_budget: 0u64, island_sleep: true }
+    RigidWorld { bodies: Vec.new<RbBody>(), statics: Vec.new<AABB3>(), has_ground: false, ground_y: 0.0f32, static_restitution: 0.0f32, static_friction: 0.0f32, tick: 0u64, last_contacts: 0u64, cache: Vec.new<RbCacheRec>(), cache_dt: 0.0f32, last_vel_iters: 0u64, last_pos_iters: 0u64, last_substeps: 0u64, joints: Vec.new<RbJoint>(), vel_budget: 0u64, pos_budget: 0u64, island_sleep: true }
 }
 
 /// Quaternion conjugate (inverse for unit quaternions): rotates world vectors
@@ -1093,21 +1114,55 @@ fn rb_step_once(mut w: RigidWorld, dt: f32, gravity: Vec3) {
     // inside the budget under its undamped factor (RIGID_POS_BETA_BOX). The
     // sphere lane's arithmetic is untouched (the frozen-path mandate) - the
     // exit is state-invariant for it by the same induction.
+    // R21 PER-LANE BUDGET SPLIT: the sweep loop carries TWO participation
+    // gates - sphere kinds (0/1/2) stay under the shipped RIGID_POS_ITERS
+    // ceiling VERBATIM (the frozen-path mandate: their visit sequence is
+    // bit-identical to the pre-R21 loop at ANY box budget), while box kinds
+    // read the box-lane budget (w.pos_budget override, else
+    // the R21 depth-adaptive curve). A sweep past the sphere ceiling skips sphere
+    // contacts entirely (a skipped contact cannot move, so the R138 fixed-
+    // point induction extends: a sweep where NO ACTIVE kind moved is still a
+    // global fixed point). Mixed worlds: sphere kinds receive exactly the
+    // visits they received pre-R21 (at most RIGID_POS_ITERS); box kinds
+    // continue up to their own ceiling.
+    // R21 DEPTH-ADAPTIVE RESOLUTION: the caller override (w.pos_budget > 0)
+    // wins outright (cap included - the vel_budget precedent); otherwise the
+    // box lane's budget follows the island-depth curve on the R21 banner
+    // (floor 8 / step 6 / cap 64 - the measured need curve; depths <= 8 keep
+    // the shipped budget verbatim, the 16-box class reaches full closure).
+    let box_pos_budget = w.pos_budget
+    if box_pos_budget == 0u64 {
+        let depth = rb_max_island_size(w, roots)
+        box_pos_budget = RIGID_POS_ITERS
+        if depth > RB_POS_DEPTH_FLOOR {
+            box_pos_budget = RIGID_POS_ITERS + RB_POS_DEPTH_STEP * (depth - RB_POS_DEPTH_FLOOR)
+        }
+        if box_pos_budget > RB_POS_BUDGET_MAX {
+            box_pos_budget = RB_POS_BUDGET_MAX
+        }
+    }
     let pi = 0u64
     let pos_moved = true
-    while (pi < RIGID_POS_ITERS) && pos_moved {
+    while pos_moved && (pi < RIGID_POS_ITERS || pi < box_pos_budget) {
+        let sphere_live = pi < RIGID_POS_ITERS
+        let box_live = pi < box_pos_budget
         pos_moved = false
         let ci = 0u64
         while ci < contacts.len() {
             if contacts[ci].kind <= 2u64 {
-                if rb_position_pass(mut w, contacts[ci]) { pos_moved = true }
+                if sphere_live {
+                    if rb_position_pass(mut w, contacts[ci]) { pos_moved = true }
+                }
             } else {
-                if rb_position_pass_box(mut w, contacts[ci]) { pos_moved = true }
+                if box_live {
+                    if rb_position_pass_box(mut w, contacts[ci]) { pos_moved = true }
+                }
             }
             ci = ci + 1u64
         }
         pi = pi + 1u64
     }
+    w.last_pos_iters = pi
     // Joint position projection (B7): separate budget beside the contact
     // projection, same no-energy-injection shape (direct position correction,
     // beta-split, deadband; see the B7 block's bias-algebra note).
@@ -1215,6 +1270,10 @@ pub fn rigid_snapshot(w: RigidWorld) -> RigidWorld {
     }
     o.cache_dt = w.cache_dt
     o.last_vel_iters = w.last_vel_iters
+    // R21 lane: the position-sweep count is simulation state (a restored
+    // world must report the same convergence economics as the source run),
+    // copied like the rest.
+    o.last_pos_iters = w.last_pos_iters
     // B6 lane: the substep count is simulation state (a restored world must
     // report the same gate decision as the source run), copied like the rest.
     o.last_substeps = w.last_substeps
@@ -1232,6 +1291,10 @@ pub fn rigid_snapshot(w: RigidWorld) -> RigidWorld {
     // B15 lane: the budget override is caller configuration that a restored
     // world must keep (a replay under a different budget diverges by design).
     o.vel_budget = w.vel_budget
+    // R21 lane: the box-lane position budget override is caller configuration
+    // that a restored world must keep (a replay under a different budget
+    // diverges by design).
+    o.pos_budget = w.pos_budget
     // R132 lane: the sleep policy is caller configuration that a restored
     // world must keep (a replay under a different policy diverges by design).
     o.island_sleep = w.island_sleep
@@ -1268,6 +1331,7 @@ pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
     }
     w.cache_dt = snap.cache_dt
     w.last_vel_iters = snap.last_vel_iters
+    w.last_pos_iters = snap.last_pos_iters
     w.last_substeps = snap.last_substeps
     w.joints = Vec.new<RbJoint>()
     let ji = 0u64
@@ -1276,6 +1340,7 @@ pub fn rigid_restore(mut w: RigidWorld, snap: RigidWorld) {
         ji = ji + 1u64
     }
     w.vel_budget = snap.vel_budget
+    w.pos_budget = snap.pos_budget
     w.island_sleep = snap.island_sleep
 }
 
@@ -1290,12 +1355,14 @@ pub fn rigid_states_equal(a: RigidWorld, b: RigidWorld) -> bool {
     if a.last_contacts != b.last_contacts { return false }
     if a.cache_dt != b.cache_dt { return false }
     if a.last_vel_iters != b.last_vel_iters { return false }
+    if a.last_pos_iters != b.last_pos_iters { return false }
     if a.last_substeps != b.last_substeps { return false }
     if a.has_ground != b.has_ground { return false }
     if a.ground_y != b.ground_y { return false }
     if a.static_restitution != b.static_restitution { return false }
     if a.static_friction != b.static_friction { return false }
     if a.vel_budget != b.vel_budget { return false }
+    if a.pos_budget != b.pos_budget { return false }
     if a.island_sleep != b.island_sleep { return false }
     if a.bodies.len() != b.bodies.len() { return false }
     if a.statics.len() != b.statics.len() { return false }
@@ -1524,13 +1591,84 @@ pub const RIGID_VEL_ITERS: u64 = 80u64
 /// (R20: the factor is now 1.0 - every settled contact lands AT slop, the
 /// 5-box tower's bottom excess drops 8 -> 0 milli; the position loop's early
 /// exit stops on a no-move iteration - a fixed point - so settled scenes pay
-/// ONE wasted pass instead of the full ceiling). A per-lane iteration SPLIT
-/// (box lane > 16) stays a follow-up candidate for depths beyond the shipped
-/// class: a 16-box probe stack still shows a residual gradient at this budget
-/// (MEASURED worst 18-milli at the shipped 1.0 factor vs 29 at 0.6 and 40 at
-/// the pre-R138 baseline; 64 iterations close it to 10 - the R138/R20 stage
-/// banners' tables are the evidence).
+/// ONE wasted pass instead of the full ceiling). R21 STATUS: the per-lane
+/// iteration SPLIT LANDED - this constant is now the SPHERE lane's ceiling
+/// (the frozen-path mandate: sphere kinds' participation gate caps them here
+/// verbatim at ANY box budget) AND the depth-adaptive curve's BASE; the box
+/// lane reads the island-depth curve on the RB_POS_DEPTH_FLOOR / STEP /
+/// RB_POS_BUDGET_MAX constants + the R21 banner (the 16-box residual gradient
+/// R20 recorded - MEASURED worst 18-milli at the shipped 1.0 factor vs 29 at
+/// 0.6 and 40 at the pre-R138 baseline; 64 iterations close it to 10 - the
+/// R138/R20 stage banners' tables are the evidence - is CLOSED by the
+/// depth-16 island resolving to budget 64: the settled profile flattens to
+/// 10 milli everywhere, MEASURED).
 pub const RIGID_POS_ITERS: u64 = 16u64
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R21: THE PER-LANE BUDGET SPLIT'S POSITION FACE -
+// DEPTH-ADAPTIVE BOX-LANE POSITION ITERATIONS. The R140 (R20-banner) record
+// left the 16-box exact tower retaining an 18 -> 10 milli bottom-to-top
+// gradient at the 16-iteration position budget (64 iterations flatten it to
+// 10): a propagation-rate residual specific to DEEP stacks - Gauss-Seidel
+// moves one contact hop per sweep, so the load path of length L needs ~L
+// sweeps to propagate its support correction end to end. This stage makes the
+// box lane's budget DEPTH-AWARE while the sphere lane keeps the shipped
+// RIGID_POS_ITERS ceiling VERBATIM (the frozen-path mandate: sphere kinds'
+// visit sequence is bit-identical at ANY box budget - measured, the R21
+// probe's SPH_NEUTRAL lanes).
+//
+// THE MEASURED NEED CURVE (R21 probe, exact towers, g=20 dt=1/60, settled
+// profiles in milli-units; budgets swept {16,24,32,48,64}):
+//   depth 5  : FLAT at 16 (10/10/10/10/10 + ground 10) - no need
+//   depth 8  : 11 -> 9 (one milli over flat; 64 flattens it) - marginal
+//   depth 16 : 18 -> 10 gradient at 16; 14 at 24; 12 at 32; 11 at 48;
+//              10 FLAT at 64 - the prize class
+// The need is CONVEX in depth: nothing below ~8, the full prize at 16. A
+// FLAT raise therefore taxes shallow scenes for nothing - MEASURED drop-scene
+// sweep totals (the economic face): 1-box 464 -> 656 (+41%) at 64, 3-box
+// 521 -> 905 (+74%), while their settled profiles were ALREADY flat at 16.
+// The cost concentrates in unconverged landing ticks (capped-tick counts
+// scale with depth: 3 / 8-9 / 21 for 1 / 3-5 / 16 boxes), which is exactly
+// where deep stacks need the sweeps. Hence the threshold form:
+//
+//   box_budget(depth) = RIGID_POS_ITERS                              depth <= FLOOR
+//                     = min(RIGID_POS_ITERS + STEP*(depth - FLOOR),
+//                           RB_POS_BUDGET_MAX)                       depth >  FLOOR
+//
+// with FLOOR = 8 (the largest depth whose measured 16-budget profile sits
+// within one milli of flat - conservative: depths <= 8 keep the shipped
+// behavior EXACTLY) and STEP = 6 (sized so the battery's deepest class, the
+// 16-box tower at depth 16, reaches the measured full-closure budget 64:
+// 16 + 6*8 = 64). Depth = the largest island member count this step (islands
+// are the R128 union-find components already built per step for sleep/wake -
+// NO new topology machinery; a tower of n touching boxes IS one island of n).
+// The cap 64 = the measured full-closure budget; islands deeper than 24
+// (16 + 6*8) saturate at it and retain a gradient - the honest boundary,
+// recorded not claimed (same shape as the R139 h=10 residual boundary).
+//
+// THE w.pos_budget OVERRIDE (the vel_budget precedent): a caller-set value
+// (> 0) bypasses the adaptive resolution ENTIRELY (cap included) - the
+// measurement probes swept it and the economic witnesses pin against it.
+// Sphere kinds NEVER read any of these: their lane's participation gate caps
+// them at RIGID_POS_ITERS visits regardless (the loop's per-kind gate).
+// ============================================================================
+
+/// R21 depth floor: islands at or below this member count keep the shipped
+/// RIGID_POS_ITERS budget verbatim (MEASURED: every depth <= 8's settled
+/// profile at budget 16 sits within one milli of flat - the extra sweeps
+///  would buy nothing and the shallow-scene economy says don't pay for them).
+pub const RB_POS_DEPTH_FLOOR: u64 = 8u64
+
+/// R21 depth step: sweeps added per island member above the floor (MEASURED
+/// sizing: STEP=6 lands the 16-box tower's depth-16 island on the measured
+/// full-closure budget 64; the intermediate budgets 24/32/48 measure
+/// worst 14/12/11 - the allocation is monotone in depth).
+pub const RB_POS_DEPTH_STEP: u64 = 6u64
+
+/// R21 box-lane budget cap: the measured full-closure budget (64 iterations
+/// flatten the 16-box gradient to 10; beyond it the returns are unmeasured
+/// and the cap keeps the worst-case transient cost bounded).
+pub const RB_POS_BUDGET_MAX: u64 = 64u64
 
 /// Penetration allowance kept uncorrected (Box2D b2_linearSlop parity).
 pub const RIGID_SLOP: f32 = 0.01f32
@@ -1563,10 +1701,13 @@ pub const RIGID_POS_BETA: f32 = 0.2f32
 /// (settle ticks + velocity iterations IDENTICAL across every column - the
 /// position pass injects NO velocity, the R131 convention holds. At 1.0 the
 /// fixed point IS the feasibility boundary: the 5-box profile lands every
-/// contact AT slop (10/10/10/10 + ground 10); the 16-box column retains an
-/// 18 -> 10 milli bottom-to-top gradient at the 16-iteration budget - the
-/// propagation-rate residual the per-lane iteration split would close,
-/// recorded not claimed.)
+/// contact AT slop (10/10/10/10 + ground 10); the 16-box column retained an
+/// 18 -> 10 milli bottom-to-top gradient at the flat 16-iteration budget -
+/// the propagation-rate residual the per-lane iteration split would close,
+/// recorded not claimed. R21 CLOSED IT: the depth-adaptive box budget
+/// resolves the 16-box tower's depth-16 island to 64 and the profile
+/// FLATTENS to 10 milli everywhere - MEASURED, the R21 banner carries the
+/// before/after profiles.)
 /// THE R138 REJECTION AND ITS SUPERSESSION (the honest arc): R138 built and
 /// MEASURED this variant, then REJECTED it at 0.6 on two pieces of evidence:
 /// (i) realization-dependent scatter - a sibling-RNG realization scattered 2
@@ -3483,6 +3624,31 @@ fn rb_build_islands(w: RigidWorld, contacts: Vec<RbContact>) -> Vec<u64> {
         ri = ri + 1u64
     }
     return roots
+}
+
+/// R21: the largest island member count this step - the depth-adaptive
+/// position budget's depth metric. roots[i] is body i's island root (a valid
+/// body index, the component's min member), so counting root occurrences and
+/// taking the max IS the largest component's size. O(n) over n <=
+/// RIGID_MAX_BODIES with a filled count array - no allocation growth, no new
+/// topology machinery (the R128 islands are already built per step for
+/// sleep/wake; this reads them). Deterministic: same contacts -> same counts.
+fn rb_max_island_size(w: RigidWorld, roots: Vec<u64>) -> u64 {
+    let n = w.bodies.len()
+    if n == 0u64 { return 0u64 }
+    let counts = Vec.filled<u64>(n, 0u64)
+    let i = 0u64
+    while i < n {
+        counts[roots[i]] = counts[roots[i]] + 1u64
+        i = i + 1u64
+    }
+    let mx = 0u64
+    i = 0u64
+    while i < n {
+        if counts[i] > mx { mx = counts[i] }
+        i = i + 1u64
+    }
+    return mx
 }
 
 /// Wake the ENTIRE island seeded by `seed`: every sleeping body sharing
@@ -6265,6 +6431,208 @@ fn rb_cache_store(mut w: RigidWorld, contacts: Vec<RbContact>, dt: f32) {
 //   lossless (lam_old == 0).
 // ============================================================================
 // ============================================================================
+// ============================================================================
+// ARC B DEEPENING - STAGE R21: THE PER-LANE BUDGET SPLIT'S POSITION FACE -
+// DEPTH-ADAPTIVE BOX-LANE POSITION ITERATIONS (the physics gap-list #1
+// post-R140: "Per-lane budget split (open - now THREE faces: velocity ceiling
+// R136 + position iterations + joint position lane; the 16-box 18->10m
+// gradient at budget 16 is its concrete prize, 64 iters close it to 10)").
+// The solver ran a UNIFORM 16-iteration position budget across all scenes;
+// the R20 measurement left the 16-box exact tower retaining an 18 -> 10
+// milli bottom-to-top gradient that 64 iterations flatten to 10 - a
+// propagation-rate residual specific to DEEP stacks. This round makes the
+// box lane's budget DEPTH-AWARE and lands the prize; the sphere lane keeps
+// the shipped ceiling verbatim (the frozen-path mandate); the velocity
+// ceiling stays 80 (R136's decision, untouched); the joint position lane is
+// ASSESSED and documented non-need (PART 5).
+//
+// PART 1 - THE MEASUREMENT MATRIX (throwaway probe package, deleted before
+//   landing; every number reproducible from the
+//   pinned witnesses + the tables here; g=20, dt=1/60, 400-tick budgets;
+//   twins built independently and stepped lockstep with per-tick element-wise
+//   identity asserts throughout). The battery swept:
+//   (i)   EXACT TOWERS n = 1/3/5/8/16 x pos_budget {16,24,32,48,64}: settled
+//         penetration profiles (ground + every pair), settle ticks, TOTAL
+//         position sweeps + max-per-tick + capped-tick counts;
+//   (ii)  DROP SCENES (free-fall + landing transients) n = 1/3/16 x {16,...,64};
+//   (iii) SPHERE-LANE NEUTRALITY: 5/8-sphere columns at budgets {16 vs 64}
+//         AND under the adaptive default vs the explicit 16 - element-wise
+//         body comparison EVERY tick;
+//   (iv)  JITTERED DEEP STACKS: the prop builder's nine seeds (91004-91012,
+//         realization B) x budgets {16,32,64} + the adaptive default; PLUS
+//         the deep-jittered class BEYOND the shipped depth (n = 12-16, seeds
+//         92001-92009) under the adaptive default;
+//   (v)   the transient containment profile (per-tick max pen, ticks 0-30)
+//         for the 16-box tower, adaptive vs budget-16.
+//
+// PART 2 - THE NEED CURVE (the characterization the task asked for FIRST):
+//   the gradient IS propagation-rate-limited (the R138 diagnosis confirmed at
+//   the current beta=1.0 state): monotone tightening with budget, no
+//   allocation artifact. Settled worst-pen profiles (milli-units):
+//     depth  scene    B=16        B=24    B=32    B=48    B=64
+//     1      1-box    9 flat      -       -       -       9 flat
+//     3      3-box    10/10/9     -       -       -       10/10/10
+//     5      5-box    10 flat     -       -       -       10 flat
+//     8      8-box    11->9       -       -       -       10 flat
+//     16     16-box   18->10      14->10  12->9   11->9   10 FLAT
+//   Settle ticks IDENTICAL across every budget column (the position pass
+//   injects NO velocity - the R131 convention holds; 16-box settles at 23
+//   everywhere). The need is CONVEX in depth: nothing below ~8 (flat or one
+//   milli over), the full prize at 16. The capped-tick counts (ticks where
+//   the loop ran to the ceiling unconverged) scale with depth: 3 / 8-9 / 21
+//   for 1 / 3-5 / 16 boxes - the cost concentrates exactly where the depth
+//   bonus is needed.
+//
+// PART 3 - THE ECONOMIC VERDICT (why NOT a flat raise): a flat budget raise
+//   taxes shallow scenes for NOTHING - MEASURED drop-scene sweep totals:
+//   1-box 464 -> 656 (+41%) at 64, 3-box 521 -> 905 (+74%), while their
+//   settled profiles were ALREADY flat at 16 (the extra sweeps buy zero
+//   tightening there). The campaign's budget-round discipline (R136) says a
+//   scheme that tightens deep stacks but doubles shallow-scene cost is a
+//   regression. The threshold form pays NOTHING on shallow scenes (MEASURED:
+//   the 1/3/5/8-box towers' max last_pos_iters = 16 at EVERY tick under the
+//   adaptive default - bit-identical trajectories to the pre-R21 scheme) and
+//   resolves the 16-box class to the full-closure budget 64 (MEASURED: the
+//   settled profile flattens to 10 milli EVERYWHERE - gradient ZERO; the deep
+//   scene pays +84% sweeps ON ITSELF, which is where the benefit lives).
+//
+// PART 4 - THE CANDIDATE VERDICTS (measured, falsification culture):
+//   (a) DEPTH-ADAPTIVE POSITION ITERATIONS - LANDED. budget(depth) = 16 for
+//       depth <= 8, else min(16 + 6*(depth-8), 64); depth = the largest
+//       island member count this step (the R128 union-find components are
+//       ALREADY built per step for sleep/wake - rb_max_island_size reads them,
+//       O(n), no new topology machinery). FLOOR=8: the largest depth whose
+//       measured 16-budget profile sits within one milli of flat (conservative:
+//       depths <= 8 keep the shipped behavior EXACTLY). STEP=6: sized so the
+//       battery's deepest class (depth 16) reaches the measured full-closure
+//       budget 64. CAP=64: islands deeper than 24 saturate and retain a
+//       gradient - the honest boundary, recorded not claimed (same shape as
+//       the R139 h=10 boundary). A w.pos_budget caller override (the
+//       vel_budget precedent) bypasses the curve AND the cap.
+//   (b) CONVERGENCE-GATED LOOP (residual-based exit) - ASSESSED, NOT LANDED:
+//       it cannot close the gradient (the residual is REAL correction mass
+//       still propagating, not churn - the capped ticks run unconverged even
+//       at 64), and the R138 no-move fixed-point exit already handles the
+//       settled case (one wasted pass). Its only lever would be shaving the
+//       convergence TAIL of unconverged ticks at the cost of stopping short
+//       of the fixed point - trading the prize for sweeps. NON-NEED on the
+//       measurement; the early exit's threshold is NOT the lever (there is no
+//       residual threshold to tune - the exit is exact by induction).
+//   (c) RAISED-BOUNDED CONSTANT - REJECTED on the PART 3 economics: every
+//       flat value either fails the prize (24/32/48 leave worst 14/12/11) or
+//       taxes shallow scenes heavily (64: +41-74% drop-scene sweeps for zero
+//       shallow benefit). The depth-adaptive form dominates it on both axes.
+//   (d) JOINT-LANE SPLIT - ASSESSED, NOT LANDED (PART 5).
+//   (e) PER-KIND PARTICIPATION GATING (the landing's neutrality machinery):
+//       the sweep loop carries TWO gates - sphere kinds stay under
+//       RIGID_POS_ITERS verbatim, box kinds read the adaptive curve. Mixed
+//       worlds: sphere kinds receive exactly their pre-R21 visit sequence
+//       (MEASURED bit-identical trajectories at every depth tested, including
+//       a 12-sphere column whose island resolves ABOVE the floor - the gate
+//       caps their visits regardless).
+//
+// PART 5 - THE JOINT POSITION LANE (the third face): ASSESSED, DOCUMENTED
+//   NON-NEED. MEASURED on a 14-joint hanging chain (anchor + 14 boxes, rest
+//   1.0): total settled stretch 313 milli at the shipped 16 joint iterations
+//   vs 76 at 64 (top joint 23 -> 5, bottom 2 -> 0) - the SAME propagation
+//   mechanism as the contact lane pre-R21 (damped beta=0.2 Gauss-Seidel, one
+//   hop per sweep). But NO witness in the battery fails on it (every joint
+//   scene is shallow - the demo chain is 3 links; the prop joint lanes pin
+//   bands that hold with margin) and splitting the lane needs the same
+//   per-kind gating (sphere-bodied joints must keep the ceiling verbatim -
+//   the frozen-path mandate). Landing it now = real machinery for an
+//   unmeasured failure mode; the re-entry condition lives on the constant's
+//   doc (a deep-joint scene class with a failing band).
+//
+// PART 6 - PIN ACCOUNTING (documented-flip procedure; all runs
+//   BLOOD_NO_VERDICT_CACHE=1).
+//   - FIXED SUITE: 137/137 pre-existing pass; ONE documented flip - the R20
+//     16-box witness's TRANSIENT containment band re-based 0.3 -> 0.4
+//     (MEASURED: the adaptive trajectory's compression transient peaks at
+//     0.375 at tick 14 vs the flat scheme's 0.285 - the stronger corrections
+//     overshoot the compression phase before relaxing monotonically to the
+//     flat settle; the band's ROLE is explosion-class containment and 0.4
+//     still sits far below every instability signature). The SAME witness's
+//     settled bands TIGHTEN (the payoff): per-contact cap slop+10m -> slop+3m
+//     (MEASURED 10 = slop itself everywhere), gradient allowance 10m -> 2m
+//     (MEASURED 0). Total 138.
+//   - PROP SUITE: 44/44 pre-existing pass UNMODIFIED (the R138/R139/R20
+//     lanes' bands hold - the deep-jittered class's settle ticks are
+//     seed-for-seed identical to the flat scheme's, MEASURED; the final bands
+//     tighten or hold). NEW: 2 lanes - the deep-jittered class beyond the
+//     shipped depth (n = 12-16, seeds 92001-92009: ALL settle ticks 18-22,
+//     final worst 10-milli FLAT, own 0.4 transient band for the class) + the
+//     economic lane (shallow cost guard: 1/3/5/8-box max sweeps = 16 at every
+//     tick; depth-bonus non-vacuity: 16-box max sweeps >= 32, MEASURED 64).
+//     Total 46.
+//   - DEMO: native + wasip1 legs green, stdout byte-identical across legs.
+//     Witness shifts vs the pre-R21 capture: EXACTLY ONE - posload_deep
+//     18/18/10 -> 10/10/10 (worst/bottom/top milli; the gradient closure;
+//     settled_at 23 unchanged). Every other witness bit-identical (the diff
+//     against the HEAD-built baseline carries one line). The ok band tightens
+//     (worst <= slop+3m, bottom within 2m of top) + a NEW grep contract pins
+//     the flat profile's exact printed values (worst_milli=10 bot_milli=10
+//     top_milli=10) as the gradient-closure face.
+//   - SPHERE NEUTRALITY: the frozen lane's arithmetic is byte-identical and
+//     its PARTICIPATION is gated at RIGID_POS_ITERS verbatim - MEASURED
+//     bit-identical trajectories for 5/8/12-sphere columns under the adaptive
+//     default vs the explicit shipped ceiling (element-wise every tick); the
+//     only observable difference is the last_pos_iters COUNT on deep sphere
+//     islands (one extra no-op sweep past the sphere gate when the box budget
+//     is higher - a skipped contact cannot move, so the fixed-point induction
+//     extends; 12-sphere column: 6778 vs 6385 sweeps, +6%, zero trajectory
+//     difference). Every sphere witness passes unmodified.
+//   - JOINT LANE: untouched (PART 5); the joint witnesses pass unmodified.
+//   - SETTLED STATES: the 30-tick bit-freeze phases of the fixed suite's
+//     settling witnesses pass unmodified.
+//
+// PART 7 - TEETH RECORD (mutate-fire-revert, uncached).
+//   1. RB_POS_DEPTH_STEP = 0 (the depth bonus dead - the flat budget-16
+//      scheme restored): FIRES - the fixed R20 witness fails its tightened
+//      gradient pin (MEASURED bot-top 1.84e-2 > 1.3e-2 cap: the budget-16
+//      18->10 gradient returns), BOTH prop R21 lanes fail (the deep-jittered
+//      end band + the cost-guard non-vacuity half), AND the demo's
+//      posload_deep prints worst=18 bot=18 ok=false (the check script fails
+//      on the ok band AND the new gradient-closure grep contract). Restored
+//      green.
+//   2. RB_POS_DEPTH_FLOOR = 0 (every island pays the bonus - the shallow
+//      scenes taxed): FIRES - the prop economic lane's cost guard fails (the
+//      5-box tower's sweeps exceed the shipped ceiling: the floor's promise
+//      broken). INFORMATIVE NON-FIRING companion: the fixed suite stays
+//      138/138 green under this mutation - the shallow scenes' existing bands
+//      carry enough margin that a trajectory shift alone does not break them;
+//      the cost-guard lane is the designated witness for the floor (recorded
+//      not hidden, the R129/R135 informative-non-firing precedent). Restored
+//      green.
+//
+// PART 8 - WHAT THIS DOES NOT DO (honest scope) + gap-list input.
+//   - It does NOT touch the frozen sphere paths: kinds 0/1/2 arithmetic is
+//     byte-identical AND their participation is gated at the shipped ceiling
+//     (MEASURED bit-identical trajectories at every depth tested). Sphere
+//     chains KEEP their ~0.0085 compliance by design (the structural
+//     exclusion stands).
+//   - It does NOT touch the velocity ceiling (80 stays - R136's decision) or
+//     the joint position lane (PART 5's assessed non-need).
+//   - It does NOT close islands deeper than 24 members (the cap 64 saturates;
+//     the gradient persists beyond - the honest boundary, recorded not
+//     claimed; RIGID_MAX_BODIES = 64 bounds the reachable depth).
+//   - It does NOT inject velocity anywhere (the R131 convention; the settle
+//     ticks are budget-invariant, MEASURED; the conservation witnesses pass
+//     unmodified).
+//   - GAP-LIST RE-RANK INPUT (post-R21): per-lane budget split CLOSED on its
+//     position face (the 16-box prize landed: gradient 8 -> 0 milli, shallow
+//     scenes pay nothing); the velocity face stays CLOSED-by-R136 (keep 80);
+//     the joint face stays OPEN-with-assessment (PART 5's measured table +
+//     re-entry condition). Remaining items reassessed: purely-jointed-body
+//     sleep (open, unchanged), joint warm-start re-entry ticket (R17 - open),
+//     Euler gyroscopic terms (open), CCD sweep re-estimation (open), convex
+//     hulls (open), capsule pairings (open), motor disable API (open),
+//     legacy-lane cleanup (open), sphere-chain floor (structural exclusion,
+//     stands), the R139 residual boundary h=10 scale-2.0 (unchanged - beyond
+//     the class's bounds, recorded not claimed). NEW boundary candidate: the
+//     depth-cap saturation at islands > 24 members (the 64-cap gradient
+//     residual) - same honesty shape as the R139 boundary.
+// ============================================================================
 // ARC B DEEPENING - STAGE R20: SLEEP-DELAY COUPLING + THE beta=1.0 FRESH
 // SWEEP - THE REJECTION SUPERSEDED AND THE FULL-MAGNITUDE LANDING.
 // The physics gap-list #1 post-R139 ("Sleep-delay coupling (open - NOW the
@@ -7273,7 +7641,18 @@ pub const RIGID_JOINT_WORLD: u64 = 0xFFFFFFFFFFFFFFFFu64
 
 /// Joint position-projection iterations per step (separate budget beside
 /// RIGID_POS_ITERS; mirrors its value - joint chains may want tuning later,
-// measured by the hanging-chain witnesses).
+/// measured by the hanging-chain witnesses). R21 ASSESSMENT (the third budget
+/// face - evaluated, NOT landed): the deep joint chain carries the SAME
+/// propagation-rate gradient as the contact lane did pre-R21 - MEASURED on a
+/// 14-joint hanging chain (anchor + 14 boxes, rest 1.0): total settled stretch
+/// 313 milli at this budget vs 76 at 64 (top joint 23 -> 5, bottom 2 -> 0).
+/// But NO witness in the battery fails on it (every joint scene is shallow -
+/// the demo chain is 3 links) and splitting the lane needs the same per-kind
+/// participation gating the contact lane uses (sphere-bodied joints must keep
+/// this ceiling verbatim - the frozen-path mandate), i.e., real machinery for
+/// an unmeasured need. RE-ENTRY CONDITION: a deep-joint scene class that
+/// exhibits a failing stretch/containment band (e.g., a long rope/chain
+/// feature); the measurement above is the starting table.
 pub const RIGID_JOINT_POS_ITERS: u64 = 16u64
 
 /// Joint position-projection factor per iteration (RIGID_POS_BETA parity:

@@ -812,15 +812,29 @@ struct DragState {
     p_dur: f32
     p_dx: f32
     p_dy: f32
-    /// LIVE-PREVIEW track identity (Arc D deepening part 20): the dragged
-    /// key's TRACK pair - the clip's index in doc.anims + the track's index
-    /// within that clip - captured at HANDLE START from the same
+    /// LIVE-PREVIEW provisional key time (Arc D deepening part 21): the
+    /// pending TIME of the dragged key marker (KEY kind only). MOVE derives it
+    /// from the pointer x through se_timeline_time_at (the SAME linear map END
+    /// commits through - pure, deterministic, clamped into [0, dur]); the
+    /// renderer paints the marker at it mid-gesture instead of the committed
+    /// k.t. START seeds it with the grabbed key's baseline time (so the first
+    /// painted frame equals the committed one - byte-identical); END commits
+    /// the STORED value through se_anim_key_retime (provisional == committed
+    /// at END by construction - the seamless-transition pin). Unused by the
+    /// other kinds.
+    p_key_t: f32
+    /// LIVE-PREVIEW track identity (Arc D deepening part 20, extended part 21):
+    /// the dragged key's TRACK pair - the clip's index in doc.anims + the
+    /// track's index within that clip - captured at HANDLE START from the same
     /// channel-resolution walk the renderer's curve sampler runs (last match;
-    /// stable because the doc is untouched until END). u64 indices, NOT names:
-    /// the preview struct rides into the Copy-POD render path (str never
-    /// copies - the invalid_copy contract). The provisional-curve sampler gates
-    /// on them ELEMENT-WISE, so only the curve whose track contains the dragged
-    /// key reshapes mid-drag (multi-track isolation). Unused by the other kinds.
+    /// stable because the doc is untouched until END) and at KEY START from
+    /// the marker-footprint walk (the grab's own row/track - the display row
+    /// maps to track soff + r exactly like the renderer's pass 3). u64 indices,
+    /// NOT names: the preview struct rides into the Copy-POD render path (str
+    /// never copies - the invalid_copy contract). The provisional-curve sampler
+    /// AND the provisional-marker resolver gate on them ELEMENT-WISE, so only
+    /// the curve/marker whose track contains the dragged key reshapes mid-drag
+    /// (multi-track isolation). Unused by the other kinds.
     p_clip_i: u64
     p_trk_i: u64
     /// The press point (window space) - the zero-move tap test compares the
@@ -830,7 +844,7 @@ struct DragState {
 }
 
 fn drg_new() -> DragState {
-    return DragState { active: false, kind: SE_DRAG_KIND_NONE, zone: niubee.runtime.SE_SPLIT_NONE, pane: niubee.runtime.SE_PANE_COUNT, dim: niubee.runtime.SE_DIM_W, base: 0u64, node: "".clone(), clip: "".clone(), chan: "".clone(), key_t: 0.0f32, h_side: SE_HEDIT_SIDE_OUT, h_base_v: 0.0f32, h_in_dx: 0.0f32, h_in_dy: 0.0f32, h_out_dx: 0.0f32, h_out_dy: 0.0f32, b_clip_a: "".clone(), b_clip_b: "".clone(), b_edge: niubee.runtime.SE_BLEND_EDGE_NONE, b_base_start: 0.0f32, b_base_dur: 0.0f32, b_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, p_dx: 0.0f32, p_dy: 0.0f32, p_clip_i: 0u64, p_trk_i: 0u64, start_x: 0u64, start_y: 0u64 }
+    return DragState { active: false, kind: SE_DRAG_KIND_NONE, zone: niubee.runtime.SE_SPLIT_NONE, pane: niubee.runtime.SE_PANE_COUNT, dim: niubee.runtime.SE_DIM_W, base: 0u64, node: "".clone(), clip: "".clone(), chan: "".clone(), key_t: 0.0f32, h_side: SE_HEDIT_SIDE_OUT, h_base_v: 0.0f32, h_in_dx: 0.0f32, h_in_dy: 0.0f32, h_out_dx: 0.0f32, h_out_dy: 0.0f32, b_clip_a: "".clone(), b_clip_b: "".clone(), b_edge: niubee.runtime.SE_BLEND_EDGE_NONE, b_base_start: 0.0f32, b_base_dur: 0.0f32, b_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, p_dx: 0.0f32, p_dy: 0.0f32, p_key_t: 0.0f32, p_clip_i: 0u64, p_trk_i: 0u64, start_x: 0u64, start_y: 0u64 }
 }
 
 /// Clear a gesture back to its idle shape (End/Cancel commit paths).
@@ -861,6 +875,7 @@ fn drg_reset(mut d: DragState) {
     d.p_dur = 0.0f32
     d.p_dx = 0.0f32
     d.p_dy = 0.0f32
+    d.p_key_t = 0.0f32
     d.p_clip_i = 0u64
     d.p_trk_i = 0u64
     d.start_x = 0u64
@@ -2470,6 +2485,13 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                 let g_clip = "".clone()
                 let g_chan = "".clone()
                 let g_t = 0.0f32
+                // Part 21 live preview: the grabbed key's TRACK pair (clip
+                // index + track index within the clip - the display row maps
+                // to track soff + r exactly like the renderer's pass 3), so
+                // the marker resolver can gate element-wise and only the
+                // dragged key's marker previews mid-drag.
+                let g_ci = 0u64
+                let g_ti = 0u64
                 let grabbed = false
                 let r = 0u64
                 while r < nrows && !grabbed {
@@ -2486,6 +2508,8 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                                     g_clip = niubee.runtime.se_anim_active_clip(sess.doc, sess.selected, eui.anim_clip.clone())
                                     g_chan = tr.channel.clone()
                                     g_t = tr.keys[k].t
+                                    g_ci = ci.to_u64()
+                                    g_ti = ti
                                 }
                                 k = k + 1u64
                             }
@@ -2501,6 +2525,13 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                     eui.drg.clip = g_clip.clone()
                     eui.drg.chan = g_chan.clone()
                     eui.drg.key_t = g_t
+                    // Part 21 live preview: seed the provisional key time with
+                    // the grabbed baseline (the first painted frame equals the
+                    // committed one - byte-identical) and carry the track pair
+                    // the marker resolver gates on.
+                    eui.drg.p_key_t = g_t
+                    eui.drg.p_clip_i = g_ci
+                    eui.drg.p_trk_i = g_ti
                     eui.drg.start_x = x
                     eui.drg.start_y = y
                     say("[se] drag start kind=key node=${g_node} clip=${g_clip} ch=${g_chan} t=${niubee.runtime.se_fmt_num(g_t)}\n")?
@@ -2876,9 +2907,24 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
                 say("[se] drag move kind=blendbody node=${eui.drg.node} clips=${eui.drg.b_clip_a}/${eui.drg.b_clip_b} x=${x} y=${y} pending start=${niubee.runtime.se_fmt_num(tgt.0)} dur=${niubee.runtime.se_fmt_num(tgt.1)}\n")?
                 return niubee.runtime.SE_OK
             }
-            // Key family: MOVE parks (the retime commits at END - one SNAP
-            // entry per gesture, not per frame).
-            say("[se] drag move kind=key node=${eui.drg.node} x=${x} y=${y}\n")?
+            if eui.drg.kind == SE_DRAG_KIND_KEY {
+                // Key family: MOVE parks (the retime commits at END - one SNAP
+                // entry per gesture, not per frame). Part 21 live preview: the
+                // pointer x maps onto the clip's time axis through the SAME
+                // linear map the END commit rides (se_timeline_time_at,
+                // clamped into [0, dur] - pure, deterministic, no float
+                // packing) and the result parks in DragState (NOT the doc),
+                // so the renderer paints the marker dot at the provisional
+                // time THIS frame; END commits these exact values.
+                let dur = se_active_dur(sess, eui)
+                let new_t = niubee.runtime.se_timeline_time_at(eui.layout, x, dur)
+                eui.drg.p_key_t = new_t
+                say("[se] drag move kind=key node=${eui.drg.node} x=${x} y=${y} pending t=${niubee.runtime.se_fmt_num(new_t)}\n")?
+                return niubee.runtime.SE_OK
+            }
+            // Fail-safe catch-all: every live kind returned above; an unknown
+            // kind parks nothing and must never fall into the END section.
+            say("[se] drag move kind=none x=${x} y=${y}\n")?
             return niubee.runtime.SE_OK
         }
         // SE_APP_DRAG_END.
@@ -2994,6 +3040,10 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
         let g_clip = eui.drg.clip.clone()
         let g_chan = eui.drg.chan.clone()
         let g_t = eui.drg.key_t
+        // Part 21: the provisional key time parked by the last MOVE (== the
+        // START baseline when no MOVE landed) - captured BEFORE the reset, the
+        // handle/blend families' part-19 precedent.
+        let p_t = eui.drg.p_key_t
         let s_x = eui.drg.start_x
         let s_y = eui.drg.start_y
         let moved = x != s_x || y != s_y
@@ -3018,15 +3068,22 @@ fn se_run_cmd(mut sess: niubee.runtime.EditorSession, cmd: niubee.runtime.SeComm
             let cc = niubee.runtime.SeCommand { op: SE_APP_CLICK, a: "".clone(), b: "".clone(), num: x.to_f32(), py: y.to_f32(), pz: 0.0f32 }
             return se_run_cmd(mut sess, cc, mut meshes, mut eui)?
         }
-        // The retime commit: pointer x -> absolute clip time through the
-        // SAME linear map the click seeks use (se_timeline_time_at, clamped
-        // into [0, dur]), then the core retime op (exact-time targeting,
-        // sorted discipline, ONE snapshot entry - undo restores the old time).
-        let dur = se_active_dur(sess, eui)
-        let new_t = niubee.runtime.se_timeline_time_at(eui.layout, x, dur)
-        let ok = niubee.runtime.se_anim_key_retime(mut sess, g_node.clone(), g_clip.clone(), g_chan.clone(), g_t, new_t)
+        // The retime commit (part 21 provisional-commit shape): the PENDING
+        // key time the last MOVE parked in DragState - derived from the pointer
+        // x through se_timeline_time_at (the SAME linear map the click seeks
+        // use, clamped into [0, dur]) - committed through the core retime op
+        // (exact-time targeting, sorted discipline, ONE snapshot entry - undo
+        // restores the old time). Committing the STORED provisional (not a
+        // re-derivation from END's x) makes provisional == committed at END BY
+        // CONSTRUCTION: the frame painted mid-drag and the post-commit frame
+        // agree (the seamless-transition pin the handle/blend families landed
+        // in part 19). A moved gesture whose END lands without an intervening
+        // MOVE commits the START baseline - se_anim_key_retime's idempotence
+        // gate absorbs it (true, no mutation, no journal noise; the uniform
+        // part-19 exposure).
+        let ok = niubee.runtime.se_anim_key_retime(mut sess, g_node.clone(), g_clip.clone(), g_chan.clone(), g_t, p_t)
         if ok {
-            say("[se] drag end kind=key node=${g_node} clip=${g_clip} ch=${g_chan} from=${niubee.runtime.se_fmt_num(g_t)} to=${niubee.runtime.se_fmt_num(new_t)}\n")?
+            say("[se] drag end kind=key node=${g_node} clip=${g_clip} ch=${g_chan} from=${niubee.runtime.se_fmt_num(g_t)} to=${niubee.runtime.se_fmt_num(p_t)}\n")?
             return niubee.runtime.SE_OK
         }
         say("[se] refused op=dragend kind=key node=${g_node} clip=${g_clip} ch=${g_chan} reason=refused\n")?
@@ -3485,18 +3542,20 @@ fn se_blend_drag_target(edge: u64, base_start: f32, base_dur: f32, new_time: f32
 }
 
 /// Build the renderer-facing LIVE-PREVIEW snapshot from the loop-owned DragState
-/// (Arc D deepening part 19): the provisional render state the frame paints while
-/// a blend-edge / blend-body / handle drag is live. Only those three kinds carry
-/// a preview (splitters already paint live geometry through the layout; key drags
-/// keep parking - neither rides this struct). The provisional values are READ
-/// straight from DragState (p_start/p_dur/p_dx/p_dy + the grab identity) - they
-/// were computed and parked by the MOVE dispatch, never re-derived here (the
-/// dispatch's derivation is the single source of truth). `active: false` for every
-/// other gesture shape, so the renderer paints the committed document values and
-/// every pre-part-19 frame stays byte-identical (the additive-witness contract).
-/// Pure over its input.
+/// (Arc D deepening part 19, extended part 21): the provisional render state the
+/// frame paints while a blend-edge / blend-body / handle / KEY drag is live.
+/// Four kinds carry a preview (splitters already paint live geometry through the
+/// layout - they never ride this struct). The provisional values are READ
+/// straight from DragState (p_start/p_dur/p_dx/p_dy/p_key_t + the grab identity)
+/// - they were computed and parked by the MOVE dispatch, never re-derived here
+/// (the dispatch's derivation is the single source of truth). `active: false`
+/// for every other gesture shape - INCLUDING a key gesture that grabbed nothing
+/// at START (the node-empty guard: the phantom gesture paints nothing extra) -
+/// so the renderer paints the committed document values and every pre-part-19
+/// frame stays byte-identical (the additive-witness contract). Pure over its
+/// input.
 fn se_drg_preview(d: DragState) -> SeDragPreview {
-    let p = SeDragPreview { active: false, kind: SE_DRAG_KIND_NONE, blend_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, key_t: 0.0f32, side: SE_HEDIT_SIDE_OUT, p_dx: 0.0f32, p_dy: 0.0f32, clip_i: 0u64, trk_i: 0u64 }
+    let p = SeDragPreview { active: false, kind: SE_DRAG_KIND_NONE, blend_idx: 0u64, p_start: 0.0f32, p_dur: 0.0f32, key_t: 0.0f32, side: SE_HEDIT_SIDE_OUT, p_dx: 0.0f32, p_dy: 0.0f32, p_key_t: 0.0f32, clip_i: 0u64, trk_i: 0u64 }
     if d.active && (d.kind == SE_DRAG_KIND_BLENDEDGE || d.kind == SE_DRAG_KIND_BLENDBODY) {
         p.active = true
         p.kind = d.kind
@@ -3514,6 +3573,19 @@ fn se_drg_preview(d: DragState) -> SeDragPreview {
         // Part 20: the grabbed key's track pair rides into the preview - the
         // polyline sampler's isolation gate (element-wise index match against
         // the resolved clip/track, so only the plotted track's curve reshapes).
+        p.clip_i = d.p_clip_i
+        p.trk_i = d.p_trk_i
+    }
+    if d.active && d.kind == SE_DRAG_KIND_KEY && d.node.len() > 0u64 {
+        // Part 21: the grabbed key's provisional time + track pair ride into
+        // the preview - the marker resolver's isolation gate (element-wise
+        // clip/track/key_t match, so only the dragged key's marker dot moves
+        // mid-drag). The node-empty guard keeps a START that grabbed nothing
+        // (the tap-fallback gesture) off the preview path entirely.
+        p.active = true
+        p.kind = d.kind
+        p.key_t = d.key_t
+        p.p_key_t = d.p_key_t
         p.clip_i = d.p_clip_i
         p.trk_i = d.p_trk_i
     }

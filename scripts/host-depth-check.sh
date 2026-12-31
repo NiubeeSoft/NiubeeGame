@@ -2299,20 +2299,77 @@
 #          MR/OCC/EMI sampling coordinates routed through select(uv0, uv1) on
 #          the UvcU binding-15 flags). SECTION SU witnesses: SU0 carrier state
 #          (PBR ON + UNLIT ON + albedo BLACK + emission WHITE -> out = emv =
-#          emi_texel EXACTLY) + the setter battery (kind 1 NRM refuses - the
-#          composed-variant deferral; unknown kinds / bad `on` / NULL host
-#          refuse); SU1 PLUMBING-INERTNESS (framediff=0 vs the stride-32 twin
-#          AND vs the uv1-less twin; the center pixel anchors the carrier:
-#          emi_texel(uv0) = RED EXACTLY under the standard stage); SU2
-#          DISCRIMINATION (EMI route ON -> the RIGHT half BLUE EXACTLY; the
-#          frame differs from the inert frame; flag-OFF restores the inert
-#          frame BYTE-IDENTICALLY - bidirectional consumption); SU3 REFUSAL
-#          BATTERY (partial-uv1 + route -> rc 1; PBR-off + route -> rc 1; the
-#          post-refusal redraw equals the pre-refusal frame byte-identically -
-#          the silent-wrong class "routed slot onto uv0" is refused, not
-#          rendered); SU4 MR FLAG CONSUMPTION (per-kind independence, framediff
-#          > 0 under LIT PBR with a two-region MR texture); SU5 DETERMINISM +
-#          the error counter STILL at the section baseline. PRE-VERIFICATION
+#          emi_texel EXACTLY) + the setter battery (ARC C PART 15 PIN FLIP:
+#          kind 1 NRM ACCEPTS - the composed tan+uv1 variant lifted the
+#          deferral, the R138 two-pin-flip precedent; unknown kinds / bad `on`
+#          / NULL host still refuse); SU1 PLUMBING-INERTNESS (framediff=0 vs
+#          the stride-32 twin AND vs the uv1-less twin; the center pixel
+#          anchors the carrier: emi_texel(uv0) = RED EXACTLY under the standard
+#          stage); SU2 DISCRIMINATION (EMI route ON -> the RIGHT half BLUE
+#          EXACTLY; the frame differs from the inert frame; flag-OFF restores
+#          the inert frame BYTE-IDENTICALLY - bidirectional consumption); SU3
+#          REFUSAL BATTERY (partial-uv1 + route -> rc 1; PBR-off + route -> rc
+#          1; the post-refusal redraw equals the pre-refusal frame byte-
+#          identically - the silent-wrong class "routed slot onto uv0" is
+#          refused, not rendered); SU4 MR FLAG CONSUMPTION (per-kind
+#          independence, framediff > 0 under LIT PBR with a two-region MR
+#          texture); SU5 DETERMINISM + the error counter STILL at the section
+#          baseline.
+#          ARC C PART 15 EXTENSION (COMPOSED tan+uv1 shader variants - the
+#          shader arc's top remaining item post-R140): section TV runs LAST.
+#          The composition lands ONE pipeline variant (fs_mesh_pbr_tbn_uv1)
+#          carrying the R138 TBN prefix AND the R140 select() routing - a
+#          stride-60 stream with BOTH tangents and uv1 consumes normal mapping
+#          AND uv1 slot discrimination in a single draw - and LIFTS the kind-1
+#          route refusal (nh3d_set_slot_uv1 accepts kind 1; the SU0b pin flips
+#          with justification above). TV witnesses: TV0/TV0b carrier state +
+#          the kind-1 set/clear lift + the remaining refusals; TV1 COMPOSITION
+#          CONSUMPTION (the MR route triggers the composed path; kind-1 OFF ->
+#          NRM via uv0 = flat-blue near-identity matching the TG3-translated
+#          tg_tbn+pbr_oracle oracle +-1; kind-1 ON -> via uv1 = red tilt
+#          matching the TG4-translated oracle +-1; the pair DIFFERS beyond the
+#          near-identity band - a dead TBN block OR a dead select() routing
+#          each collapses it); TV1b BIDIRECTIONAL (flag-off restores frame A
+#          BYTE-IDENTICALLY); TV2 REFUSAL BATTERY (partial-tangent + kind-1 ->
+#          rc 1; NRM-unbound + kind-1 -> rc 1 - the white default decodes to a
+#          NON-identity perturbation; PBR-off + kind-1 -> rc 1; the clears/
+#          rebinds exercise the extended rebuild paths - the composed variant's
+#          bind group joins the slot-rebuild seventh capture site; the post-
+#          refusal redraw equals the pre-refusal frame byte-identically); TV3
+#          DETERMINISM + the error counter STILL at the section baseline. The
+#          SHADOW PREMISE is the TG/MA0/MB0/ST all-lit precedent (no section
+#          between TG and TV renders a shadow map). PRE-VERIFICATION RECORD
+#          (the standalone real-Metal probe, /tmp throwaway - deleted after
+#          landing): the composed stride-60 six-attribute layout + the MERGED
+#          kernel (TBN prefix + select() routing composing VERBATIM - no kernel
+#          rewrite; the only structural change is the UvcU pad slot renamed
+#          nrm_uv1) + the 16-entry bind-group layout validate on real Metal /
+#          v29; the pixel-level joint proof: frame A (nrm_uv1=0: NRM via uv0 =
+#          flat blue, center B=255) vs frame B (nrm_uv1=1: via uv1 = red tilt,
+#          center B=181 - EXACTLY TG4's measured value, the cross-lane
+#          translation confirmed) differing under the flag ALONE (framediff
+#          576); device limits measured: maxInterStageShaderVariables 31 /
+#          maxVertexAttributes 31 / maxVertexBufferArrayStride 2048 /
+#          maxBindGroups 8 (the R140 record's 16-inter-stage figure was a
+#          different query path; both readings leave huge headroom); ERROR
+#          CLASSES recorded: staging buffers used as BOTH queue-write target
+#          and copy source need the usage-flag UNION CopyDst|CopySrc (each half
+#          alone panics at submit); a depth texture's DEPTH_STENCIL_WRITE usage
+#          is EXCLUSIVE within a pass scope (the sampled shadow map can NEVER
+#          double as the pass depth attachment); readback mapping requires the
+#          MapRead usage flag + the map-after-submit + DevicePoll(wait=true)
+#          ordering; a second wgpuQueueWriteBuffer overwrites shared staging
+#          BEFORE the first encoder's copies run (each pixel-set needs its own
+#          write+copies+submit pair); frame-to-frame depth Load + identical
+#          geometry fails the strict Less test (per-frame depth clear).
+#          WIN/LINUX STATUS: NO new wrappers/symbols (the composition rides the
+#          existing nh_draw_mesh_uv1_3d / nh3d_set_slot_uv1_3d entries); the
+#          two existing wrappers are PATTERN-VERIFIED against each file's own
+#          siblings incl. the round-102 field audit (mac/linux ow/oh CAST to
+#          u32; win client_w/client_h ALREADY u32 - NO cast) and package.blood's
+#          ffi.symbols allowlist is UNCHANGED (R104 applies only to new _3d
+#          symbols); they are NOT compiled on this macOS arm64 machine (the
+#          standing cross-platform gap). PRE-VERIFICATION
 #          RECORD (the standalone real-Metal probe, /tmp throwaway - deleted
 #          after landing): the stride-60 layout + six attributes + the vec2f
 #          uv1 @location(4) interpolant + the f32 flag @location(5)
@@ -10599,10 +10656,15 @@ int main(int argc, char **argv) {
         CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "SU0 MR route clear rc");
         CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "SU0 OCC route clear rc");
         CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "SU0 EMI route clear rc");
-        // SU0b. SETTER BATTERY (fail-closed; NO mutation): kind 1 (NRM) refuses
-        // (the composed tan+uv1 variant deferral), unknown kinds refuse, bad `on`
-        // refuses, NULL host core refuses.
-        CHECK(nh3d_set_slot_uv1_3d(1, 1) == 1, "SU0b kind 1 (NRM) REFUSED");
+        // SU0b. SETTER BATTERY (fail-closed; NO mutation). ARC C PART 15 PIN
+        // FLIP (justified - the R138 two-pin-flip precedent): the kind-1 refusal
+        // that pinned the composed-variant deferral LIFTS now that the composed
+        // tan+uv1 variant landed - the kind-1 set/clear pair ACCEPTS (rc 0, the
+        // LIFT witness; cleared IMMEDIATELY so SU1-SU5's draws see the pre-part-
+        // 15 module state byte-identically - the composition witnesses live in
+        // section TV below). Unknown kinds / bad `on` / NULL host still refuse.
+        CHECK(nh3d_set_slot_uv1_3d(1, 1) == 0, "SU0b kind 1 (NRM) ACCEPTED (part-15 lift)");
+        CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "SU0b kind 1 clear rc");
         CHECK(nh3d_set_slot_uv1_3d(4, 1) == 1, "SU0b kind 4 REFUSED");
         CHECK(nh3d_set_slot_uv1_3d(-1, 1) == 1, "SU0b kind -1 REFUSED");
         CHECK(nh3d_set_slot_uv1_3d(3, 2) == 1, "SU0b on=2 REFUSED");
@@ -10754,6 +10816,213 @@ int main(int argc, char **argv) {
         CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "SU5 alpha restore rc");
         CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "SU5 occ strength restore rc");
         CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "SU5 nrm scale restore rc");
+    }
+
+    // TV. Arc C part 15: COMPOSED tan+uv1 shader variant - the kind-1 re-entry
+    // path (the shader arc's top remaining item post-R140). Runs LAST (R101-
+    // R140 neutrality convention). The composition: ONE pipeline variant
+    // (fs_mesh_pbr_tbn_uv1) carrying the R138 TBN prefix AND the R140 select()
+    // routing - a stride-60 stream with BOTH tangents and uv1 consumes normal
+    // mapping AND uv1 slot discrimination in a single draw. SCENE: the TG on-
+    // axis quad (center origin, z=0, half-size 1.5, +Z normals, CCW winding;
+    // camera E=(0,0,7); light malA; ambient 0) with the stride-60 stream
+    // carrying T = (1,0,0), w = +1 (the TG tangent vocabulary), uv0 = (0.25,0.5)
+    // -> the NRM texture's LEFT half (flat blue (128,128,255), the TG3 near-
+    // identity anchor) and uv1 = (0.75,0.5) -> its RIGHT half (red-dominant
+    // tilt (255,128,255), the TG4 texel). SHADOW PREMISE (the TG/MA0/MB0/ST
+    // precedent): the map is ALL-LIT (recreated cleared 1.0, never rendered
+    // since - no section between TG and TV renders a shadow map). The kernel
+    // oracle is the harness's own tg_tbn + pbr_oracle pair fed with the ROUTED
+    // texel - the TG3/TG4 oracles TRANSLATED verbatim (the P0 probe confirmed
+    // the translation: its frame B center B=181 == TG4's measured value). The
+    // MR route rides as the zero-confounding trigger (solid white texture -
+    // both halves sample identically; the per-kind MR independence is SU4's
+    // witness on the multi-UV variant). PIXEL-BUFFER CONTRACT (the TG lesson):
+    // every synthetic slot buffer spans w*h*4 bytes (the 64x64 uploads are
+    // structurally aligned at 256 bpr).
+    {
+        int tvgen0 = nh3d_error_gen();
+        nh_set_gi(1.0f); // pure passthrough through fs_comp (black light target)
+        // ---- scene streams (stride-60 + the partial-tangent twin) ----
+        static float tvv[4 * 15];
+        static float tvp[4 * 15];
+        static uint16_t tvi[6];
+        {
+            static const float xs[4] = { -1.5f, 1.5f, 1.5f, -1.5f };
+            static const float ys[4] = { -1.5f, -1.5f, 1.5f, 1.5f };
+            for (int k = 0; k < 4; k++) {
+                float *p = tvv + k * 15;
+                p[0] = xs[k]; p[1] = ys[k]; p[2] = 0.0f;
+                p[3] = 0.0f; p[4] = 0.0f; p[5] = 1.0f;
+                p[6] = 0.25f; p[7] = 0.5f;                          // uv0 -> LEFT half
+                p[8] = 1.0f; p[9] = 0.0f; p[10] = 0.0f; p[11] = 1.0f; // T = +X, w = +1
+                p[12] = 0.75f; p[13] = 0.5f;                        // uv1 -> RIGHT half
+                p[14] = 1.0f;                                       // presence flag
+            }
+            tvi[0] = 0; tvi[1] = 1; tvi[2] = 2; tvi[3] = 0; tvi[4] = 2; tvi[5] = 3;
+        }
+        memcpy(tvp, tvv, sizeof(tvv));
+        tvp[2 * 15 + 11] = 0.0f;   // vertex 2's tangent w cleared -> the gate fails
+        // ---- vp (the TG on-axis shape) ----
+        static float tvP[16], tvV[16], tvvp[16];
+        perspective(tvP, 1.0471976f, 1.0f, 0.1f, 100.0f);
+        q_look_at(tvV, 0.0f, 0.0f, 7.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+        q_m4mul(tvvp, tvP, tvV);
+        // ---- carrier state: LIT PBR (the TBN block rides BELOW the unlit
+        // early return - unlit would skip it), albedo WHITE, metallic 0,
+        // roughness 1, emission BLACK, ambient 0; the routing flags all CLEAR.
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "TV0 material (white/m0/r1) rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "TV0 emission black rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "TV0 unlit OFF rc");
+        CHECK(nh3d_set_material_pbr_3d(1) == 0, "TV0 PBR ON rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "TV0 alpha default rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "TV0 occ strength default rc");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "TV0 nrm scale default rc");
+        CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "TV0 MR route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "TV0 NRM route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(2, 0) == 0, "TV0 OCC route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(3, 0) == 0, "TV0 EMI route clear rc");
+        // TV0b. SETTER BATTERY (the kind-1 LIFT witnessed here too): kind 1
+        // set/clear ACCEPTS (rc 0 - the part-15 lift; SU0b carries the flip
+        // pin), unknown kinds / bad `on` / NULL host still refuse.
+        CHECK(nh3d_set_slot_uv1_3d(1, 1) == 0, "TV0b kind 1 (NRM) ACCEPTED (lift)");
+        CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "TV0b kind 1 clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(4, 1) == 1, "TV0b kind 4 REFUSED");
+        CHECK(nh3d_set_slot_uv1_3d(3, 2) == 1, "TV0b on=2 REFUSED");
+        CHECK(nh3d_set_slot_uv1(NULL, 1, 1) == 1, "TV0b NULL host core REFUSED");
+        // ---- the witness textures: NRM = left flat-blue / right red-tilt;
+        // MR = solid white (the zero-confounding trigger). Both span w*h*4.
+        static uint8_t tvnrm[64 * 64 * 4];
+        static uint8_t tvmr[64 * 64 * 4];
+        for (int y = 0; y < 64; y++) {
+            for (int x = 0; x < 64; x++) {
+                size_t i = ((size_t)y * 64 + (size_t)x) * 4;
+                tvmr[i] = 255; tvmr[i+1] = 255; tvmr[i+2] = 255; tvmr[i+3] = 255;
+                if (x < 32) { tvnrm[i] = 128; tvnrm[i+1] = 128; tvnrm[i+2] = 255; }
+                else        { tvnrm[i] = 255; tvnrm[i+1] = 128; tvnrm[i+2] = 255; }
+                tvnrm[i+3] = 255;
+            }
+        }
+        CHECK(nh3d_set_slot_texture_3d(1, tvnrm, 64, 64) == 0, "TV0 NRM upload rc");
+        CHECK(nh3d_set_slot_texture_3d(0, tvmr, 64, 64) == 0, "TV0 MR upload rc");
+        #define TV_DRAW(stream, light3, amb, clear) \
+            nh_draw_mesh_uv1_3d((stream), 4, tvi, 6, tvvp, (light3), (amb), (clear))
+        // TV1. COMPOSITION CONSUMPTION (the core witness): the MR route ON
+        // triggers the composed path (NRM consumption active: tangents + bound
+        // NRM); kind-1 OFF -> the NRM samples via uv0 (LEFT, flat blue, near-
+        // identity); kind-1 ON -> via uv1 (RIGHT, red tilt). The SAME pipeline
+        // consumes BOTH mechanisms: frame A matches the TG3-translated oracle,
+        // frame B the TG4-translated oracle, and the pair DIFFERS beyond the
+        // near-identity band (a dead TBN block OR a dead select() routing each
+        // collapses it - the P0 probe's joint-proof shape, landed GPU-side).
+        CHECK(nh3d_set_slot_uv1_3d(0, 1) == 0, "TV1 MR route ON rc");
+        static uint8_t tvfr1a[W * H * 4], tvfr1b[W * H * 4];
+        CHECK(TV_DRAW(tvv, malA, 0.0f, 1) == 0, "TV1 frame A draw rc");
+        CHECK(nh_composite() == 0, "TV1 composite A");
+        CHECK(nh_copy_pixels(tvfr1a, (size_t)(W * H * 4)) == 0, "TV1 copy A");
+        CHECK(nh3d_set_slot_uv1_3d(1, 1) == 0, "TV1 NRM route ON rc");
+        CHECK(TV_DRAW(tvv, malA, 0.0f, 1) == 0, "TV1 frame B draw rc");
+        CHECK(nh_composite() == 0, "TV1 composite B");
+        CHECK(nh_copy_pixels(tvfr1b, (size_t)(W * H * 4)) == 0, "TV1 copy B");
+        int tv1_i = (32 * W + 32) * 4;
+        uint8_t tv_r1a = tvfr1a[tv1_i + 2], tv_g1a = tvfr1a[tv1_i + 1], tv_b1a = tvfr1a[tv1_i];
+        uint8_t tv_r1b = tvfr1b[tv1_i + 2], tv_g1b = tvfr1b[tv1_i + 1], tv_b1b = tvfr1b[tv1_i];
+        // Oracle A: the flat-blue (uv0) perturbed frame. Oracle B: the red-tilt
+        // (uv1) perturbed frame - the TG3/TG4 oracle pair translated verbatim.
+        float tvnx, tvny, tvnz, tvo1[3];
+        tg_tbn(128.0f / 255.0f, 128.0f / 255.0f, 255.0f / 255.0f, 1.0f, 1.0f, &tvnx, &tvny, &tvnz);
+        pbr_oracle(1.0f, 1.0f, 1.0f, tvnx, tvny, tvnz, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, tvo1);
+        uint8_t tver1a = (uint8_t)fminf(255.0f, fmaxf(0.0f, tvo1[0] * 255.0f + 0.5f));
+        uint8_t tveg1a = (uint8_t)fminf(255.0f, fmaxf(0.0f, tvo1[1] * 255.0f + 0.5f));
+        uint8_t tveb1a = (uint8_t)fminf(255.0f, fmaxf(0.0f, tvo1[2] * 255.0f + 0.5f));
+        int tv1a_d = abs((int)tv_r1a - (int)tver1a) <= 1 && abs((int)tv_g1a - (int)tveg1a) <= 1 && abs((int)tv_b1a - (int)tveb1a) <= 1;
+        tg_tbn(255.0f / 255.0f, 128.0f / 255.0f, 255.0f / 255.0f, 1.0f, 1.0f, &tvnx, &tvny, &tvnz);
+        pbr_oracle(1.0f, 1.0f, 1.0f, tvnx, tvny, tvnz, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, tvo1);
+        uint8_t tver1b = (uint8_t)fminf(255.0f, fmaxf(0.0f, tvo1[0] * 255.0f + 0.5f));
+        uint8_t tveg1b = (uint8_t)fminf(255.0f, fmaxf(0.0f, tvo1[1] * 255.0f + 0.5f));
+        uint8_t tveb1b = (uint8_t)fminf(255.0f, fmaxf(0.0f, tvo1[2] * 255.0f + 0.5f));
+        int tv1b_d = abs((int)tv_r1b - (int)tver1b) <= 1 && abs((int)tv_g1b - (int)tveg1b) <= 1 && abs((int)tv_b1b - (int)tveb1b) <= 1;
+        int tv1d = 0;
+        for (size_t k = 0; k < sizeof(tvfr1a); k++) { if (tvfr1a[k] != tvfr1b[k]) tv1d++; }
+        printf("[hdcheck] TV1 composed oracleA=%d oracleB=%d framediff=%d px=(%d,%d,%d) orc=(%d,%d,%d) pxB=(%d,%d,%d) orcB=(%d,%d,%d)\n",
+               tv1a_d, tv1b_d, tv1d, tv_r1a, tv_g1a, tv_b1a, tver1a, tveg1a, tveb1a,
+               tv_r1b, tv_g1b, tv_b1b, tver1b, tveg1b, tveb1b);
+        CHECK(tv1a_d, "TV1 frame A (uv0 flat-blue) matches the TG3-translated oracle (+-1)");
+        CHECK(tv1b_d, "TV1 frame B (uv1 red-tilt) matches the TG4-translated oracle (+-1)");
+        CHECK(tv1d > 8, "TV1 composition CONSUMED (TBN + select routing differ beyond the near-identity band)");
+        // TV1b. BIDIRECTIONAL CONSUMPTION: clearing the kind-1 flag restores
+        // frame A BYTE-IDENTICALLY (the flag is consumed, not baked into the
+        // stream or the pipeline - the SU2 discipline carried over).
+        CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "TV1b NRM route OFF rc");
+        static uint8_t tvfr1c[W * H * 4];
+        CHECK(TV_DRAW(tvv, malA, 0.0f, 1) == 0, "TV1b restored draw rc");
+        CHECK(nh_composite() == 0, "TV1b restored composite");
+        CHECK(nh_copy_pixels(tvfr1c, (size_t)(W * H * 4)) == 0, "TV1b restored copy");
+        int tv1r = 0;
+        for (size_t k = 0; k < sizeof(tvfr1a); k++) { if (tvfr1a[k] != tvfr1c[k]) tv1r++; }
+        printf("[hdcheck] TV1b restore framediff=%d\n", tv1r);
+        CHECK(tv1r == 0, "TV1b flag-off restores frame A BYTE-IDENTICALLY (bidirectional)");
+        // TV2. REFUSAL BATTERY (fail-closed; frame untouched): the composed
+        // path's requested-but-failed activations refuse (the R140 discipline):
+        // (a) kind-1 ON + PARTIAL-tangent stream -> rc 1 (the TBN block cannot
+        // run without valid tangents - the request cannot be honored); (b)
+        // kind-1 ON + NRM CLEARED (white default) -> rc 1 (the white default
+        // decodes to a NON-identity perturbation - the silent-wrong class);
+        // (c) PBR OFF + kind-1 ON -> rc 1 (the generic gate). The clears/
+        // rebinds in between EXERCISE the extended rebuild paths (the composed
+        // variant's bind group joins the slot-rebuild seventh capture site).
+        // The post-refusal redraw equals the pre-refusal frame byte-identically
+        // (no GPU work submitted by the refusals).
+        static uint8_t tvfr2a[W * H * 4], tvfr2b[W * H * 4];
+        CHECK(TV_DRAW(tvv, malA, 0.0f, 1) == 0, "TV2 pre-draw rc");
+        CHECK(nh_composite() == 0, "TV2 pre composite");
+        CHECK(nh_copy_pixels(tvfr2a, (size_t)(W * H * 4)) == 0, "TV2 pre copy");
+        CHECK(nh3d_set_slot_uv1_3d(1, 1) == 0, "TV2 NRM route ON rc");
+        CHECK(TV_DRAW(tvp, malA, 0.0f, 1) == 1, "TV2 partial-tangent + kind-1 REFUSED");
+        CHECK(nh3d_clear_slot_texture_3d(1) == 0, "TV2 NRM clear rc (rebuild path exercised)");
+        CHECK(TV_DRAW(tvv, malA, 0.0f, 1) == 1, "TV2 NRM-unbound + kind-1 REFUSED");
+        CHECK(nh3d_set_slot_texture_3d(1, tvnrm, 64, 64) == 0, "TV2 NRM rebind rc");
+        CHECK(nh3d_set_material_pbr_3d(0) == 0, "TV2 PBR off rc");
+        CHECK(TV_DRAW(tvv, malA, 0.0f, 1) == 1, "TV2 PBR-off + kind-1 REFUSED");
+        CHECK(nh3d_set_material_pbr_3d(1) == 0, "TV2 PBR on restore rc");
+        CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "TV2 NRM route OFF rc");
+        CHECK(TV_DRAW(tvv, malA, 0.0f, 1) == 0, "TV2 post-draw rc");
+        CHECK(nh_composite() == 0, "TV2 post composite");
+        CHECK(nh_copy_pixels(tvfr2b, (size_t)(W * H * 4)) == 0, "TV2 post copy");
+        int tv2d = 0;
+        for (size_t k = 0; k < sizeof(tvfr2a); k++) { if (tvfr2a[k] != tvfr2b[k]) tv2d++; }
+        printf("[hdcheck] TV2 refusal no-mutation framediff=%d\n", tv2d);
+        CHECK(tv2d == 0, "TV2 refusals left the render byte-identical (no mutation)");
+        // TV3. DETERMINISM + terminal hygiene + the error counter STILL at the
+        // section baseline. The frame B config re-rendered twice byte-identical
+        // AND equal to TV1's frame B (no state drift across the section).
+        CHECK(nh3d_set_slot_uv1_3d(1, 1) == 0, "TV3 NRM route ON rc");
+        static uint8_t tvfr3a[W * H * 4], tvfr3b[W * H * 4];
+        CHECK(TV_DRAW(tvv, malA, 0.0f, 1) == 0, "TV3 twin 1 rc");
+        CHECK(nh_composite() == 0, "TV3 twin 1 composite");
+        CHECK(nh_copy_pixels(tvfr3a, (size_t)(W * H * 4)) == 0, "TV3 twin 1 copy");
+        CHECK(TV_DRAW(tvv, malA, 0.0f, 1) == 0, "TV3 twin 2 rc");
+        CHECK(nh_composite() == 0, "TV3 twin 2 composite");
+        CHECK(nh_copy_pixels(tvfr3b, (size_t)(W * H * 4)) == 0, "TV3 twin 2 copy");
+        int tv3d = 0, tv3c = 0;
+        for (size_t k = 0; k < sizeof(tvfr3a); k++) { if (tvfr3a[k] != tvfr3b[k]) tv3d++; }
+        for (size_t k = 0; k < sizeof(tvfr1b); k++) { if (tvfr1b[k] != tvfr3a[k]) tv3c++; }
+        printf("[hdcheck] TV3 determinism framediff=%d vs-tv1b framediff=%d\n", tv3d, tv3c);
+        CHECK(tv3d == 0, "TV3 twin renders byte-identical (determinism)");
+        CHECK(tv3c == 0, "TV3 frame matches the TV1 frame B (no state drift)");
+        CHECK(nh3d_error_gen() == tvgen0, "TV3 error counter unchanged across the whole section");
+        // Terminal hygiene: clear the routes + slot textures + the carrier state.
+        CHECK(nh3d_set_slot_uv1_3d(0, 0) == 0, "TV3 MR route clear rc");
+        CHECK(nh3d_set_slot_uv1_3d(1, 0) == 0, "TV3 NRM route clear rc");
+        CHECK(nh3d_clear_slot_texture_3d(1) == 0, "TV3 NRM texture clear rc");
+        CHECK(nh3d_clear_slot_texture_3d(0) == 0, "TV3 MR texture clear rc");
+        CHECK(nh3d_set_material_unlit_3d(0) == 0, "TV3 unlit off rc");
+        CHECK(nh3d_set_material_3d(1.0f, 1.0f, 1.0f, 0.0f, 1.0f) == 0, "TV3 material restore rc");
+        CHECK(nh3d_set_material_emission_3d(0.0f, 0.0f, 0.0f) == 0, "TV3 emission restore rc");
+        CHECK(nh3d_set_material_pbr_3d(0) == 0, "TV3 PBR off rc");
+        CHECK(nh3d_set_material_alpha_3d(1.0f) == 0, "TV3 alpha restore rc");
+        CHECK(nh3d_set_material_occ_strength_3d(1.0f) == 0, "TV3 occ strength restore rc");
+        CHECK(nh3d_set_material_nrm_scale_3d(1.0f) == 0, "TV3 nrm scale restore rc");
     }
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }

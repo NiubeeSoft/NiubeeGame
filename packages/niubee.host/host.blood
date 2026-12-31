@@ -112,8 +112,14 @@ extern service NiubeeRender3d {
     /// OCC/EMI sampling coordinates routed through select(uv0, uv1)). A
     /// requested-but-failed activation REFUSES the draw (rc 1, frame untouched):
     /// the standard chain would sample routed slots onto uv0 - the silent-wrong
-    /// class the R139 CPU arm refuses. Same validation + return form as
-    /// nh_draw_mesh_tan_3d. See render3d_common.h's ARC-C-PART-14 section.
+    /// class the R139 CPU arm refuses. ARC C PART 15 EXTENSION: the kind-1 NRM
+    /// flag joins the routing read, and TWO composed branches join - kind-1
+    /// routing requested -> the COMPOSED tan+uv1 variant (TBN + uv1 routing in
+    /// one kernel; ANY missing NRM-consumption condition REFUSES), or NRM
+    /// consumption active AND another slot routes -> the COMPOSED variant
+    /// carries both capabilities in one draw. Same validation + return form as
+    /// nh_draw_mesh_tan_3d. See render3d_common.h's ARC-C-PART-14 +
+    /// ARC-C-PART-15 sections.
     fn nh_draw_mesh_uv1_3d(@ptr verts: [f32], nv: u64, @ptr idx: [u16], ni: u64,
                            @ptr view_proj: [f32], @ptr light: [f32], ambient: f32,
                            clear_first: i32) -> i32 = "nh_draw_mesh_uv1_3d"
@@ -501,19 +507,23 @@ extern service NiubeeDepth3d {
     /// CPU arm's Sw3DMat occ_uv1/mr_uv1/emi_uv1 vocabulary). KIND mirrors the
     /// runtime GLTF_SLOT_* numbering EXACTLY: 0 = MR, 2 = OCC, 3 = EMI accepted
     /// (the three kinds fs_mesh_pbr_uv1 routes through select(uv0, uv1)); kind
-    /// 1 (NRM) REFUSES CLOSED (rc 1): NRM uv1 routing requires the composed
-    /// tan+uv1 variant (TBN + uv1), a documented deferral - a silently-inert
-    /// flag would be the wrong-set class. `on` must be 0 or 1 (anything else
+    /// 1 (NRM) accepted since Arc C part 15 - the LIFT of the part-14 refusal
+    /// now that the COMPOSED tan+uv1 variant exists (fs_mesh_pbr_tbn_uv1 routes
+    /// the TBN block's NRM sample coordinate through select() on the UvcU pad-
+    /// slot flag; a draw requesting it activates the composed path when the
+    /// NRM-consumption conditions hold, ANY missing condition REFUSES - the
+    /// R140 requested-but-failed discipline). `on` must be 0 or 1 (anything else
     /// refuses). CONSUMPTION: nh_draw_mesh_uv1_3d's routing rule reads the
     /// flags - when any is set, the draw activates iff the mesh gate passes
     /// (EVERY vertex carries the presence flag) and the PBR knob is ON, and the
-    /// multi-UV variant samples the routed slots through uv1; a requested-but-
-    /// failed activation REFUSES the draw (the standard chain would sample
-    /// routed slots onto uv0 - the silent-wrong class). LIFECYCLE: pure module
-    /// state (per-draw UvcU upload contents - NO bind-group rebuild, no
-    /// invalidation concern). FAIL-CLOSED: NULL host / unknown kind / kind 1 /
-    /// bad `on` -> rc 1 with NO state mutation. Returns 0 on success, 1 on
-    /// refusal. See render3d_common.h's ARC-C-PART-14 section.
+    /// multi-UV (or COMPOSED, when NRM consumption is active / kind-1 requested)
+    /// variant samples the routed slots through uv1; a requested-but-failed
+    /// activation REFUSES the draw (the standard chain would sample routed slots
+    /// onto uv0 - the silent-wrong class). LIFECYCLE: pure module state (per-draw
+    /// UvcU upload contents - NO bind-group rebuild, no invalidation concern).
+    /// FAIL-CLOSED: NULL host / unknown kind / bad `on` -> rc 1 with NO state
+    /// mutation. Returns 0 on success, 1 on refusal. See render3d_common.h's
+    /// ARC-C-PART-14 + ARC-C-PART-15 sections.
     fn nh3d_set_slot_uv1_3d(kind: i32, on: i32) -> i32 = "nh3d_set_slot_uv1_3d"
     /// Arc C part 11: the GPU-lane SLOT-TEXTURE setter (per-kind user texture
     /// REPLACES the module-owned 1x1 white default at bindings 7/8/9 of the

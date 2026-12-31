@@ -5890,4 +5890,301 @@ set -e
 cmp "$WORK/runAQmid/scene_editor.bmp" "$WORK/runAQmid2/scene_editor.bmp" || { echo "FAIL: scenario AQ BMP not deterministic across runs"; exit 1; }
 echo "scenario AQ green (curve polyline reshapes live mid-drag at the hand-computed provisional rows, committed rows go clean, END curve band == mid-drag band byte-identical (seamless), doc untouched mid-drag, control paints the committed curve, deterministic)"
 
-echo "scene-editor check: all stages green (core oracles + 47 headless scenarios)"
+# ---------------------------------------------------------------
+# Scenario AR (Arc D deepening part 21): KEY-MARKER LIVE PREVIEW. The dragged
+# key's marker dot paints at its PROVISIONAL time mid-gesture (the DragState
+# p_key_t the MOVE parked through se_timeline_time_at), the doc stays untouched
+# until END commits the STORED provisional through se_anim_key_retime. Witnesses:
+# the CONTINUITY claim (mid-drag BMP: the marker footprint LEFT the committed
+# column and FILLED the provisional one - the dot moves WITH the pointer), the
+# sibling-isolation claim (the px t=2 same-track sibling AND the py duplicate-
+# time cross-track sibling keep their committed footprints mid-drag), the
+# doc-untouched-mid-drag claim (a save between dragmove and dragup carries the
+# ORIGINAL times), the SEAMLESS pin (the mid-drag marker band == the post-END
+# marker band BYTE-FOR-BYTE - no snap at release), the fine-form equivalence,
+# determinism rerun.
+# ---------------------------------------------------------------
+cat > "$WORK/ar_ctrl.script" <<'EOF'
+select 0
+animseek 0
+key 104
+EOF
+cat > "$WORK/ar_mid.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 674 406
+dragmove 810 406
+save AR_MID
+EOF
+cat > "$WORK/ar_drag.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 674 406
+dragmove 810 406
+dragup 810 406
+save AR_END
+EOF
+cat > "$WORK/ar_fine.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 674 406
+dragmove 810 406
+dragup 810 406
+save AR_FINE
+EOF
+# Placeholder -> absolute path substitution (the scenario A idiom).
+sed -i '' "s|AR_MID|$WORK/runARmid/AR_MID|" "$WORK/ar_mid.script" 2>/dev/null || sed -i "s|AR_MID|$WORK/runARmid/AR_MID|" "$WORK/ar_mid.script"
+sed -i '' "s|AR_END|$WORK/runARdrag/AR_END|" "$WORK/ar_drag.script" 2>/dev/null || sed -i "s|AR_END|$WORK/runARdrag/AR_END|" "$WORK/ar_drag.script"
+sed -i '' "s|AR_FINE|$WORK/runARfine/AR_FINE|" "$WORK/ar_fine.script" 2>/dev/null || sed -i "s|AR_FINE|$WORK/runARfine/AR_FINE|" "$WORK/ar_fine.script"
+mkdir -p "$WORK/runARctrl" "$WORK/runARmid" "$WORK/runARmid2" "$WORK/runARdrag" "$WORK/runARdrag2" "$WORK/runARfine"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ar_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runARctrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/arctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ar_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runARmid" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/armid.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ar_mid.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runARmid2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/armid2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ar_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runARdrag" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ardrag.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ar_drag.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runARdrag2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/ardrag2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/ar_fine.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runARfine" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/arfine.out" 2>&1
+for f in arctrl armid armid2 ardrag ardrag2 arfine; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AR $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# The MOVE parked the provisional time (x=810 -> t=1 dyadic-exact) and the END
+# committed the STORED provisional (from=0 to=1 - the seamless shape).
+grep -q "^\[se] drag start kind=key node=Root clip=walk ch=px t=0" "$WORK/ardrag.out" || { echo "FAIL: AR key-grab marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=key node=Root x=810 y=406 pending t=1" "$WORK/armid.out" || { echo "FAIL: AR provisional-park marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=key node=Root clip=walk ch=px from=0 to=1" "$WORK/ardrag.out" || { echo "FAIL: AR retime-commit marker missing"; exit 1; }
+# DOC WITNESSES: the mid-drag save carries the ORIGINAL times (neutrality);
+# the post-END save carries the retimed key element-wise; the fine form matches.
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+m = json.load(open(work + "/runARmid/AR_MID"))
+ts_m = [k["t"] for k in m["anims"][0]["tracks"][0]["keys"]]
+assert ts_m == [0.0, 2.0], "doc mutated mid-drag (neutrality broken): %s" % (ts_m,)
+ts_py_m = [k["t"] for k in m["anims"][0]["tracks"][1]["keys"]]
+assert ts_py_m == [0.0, 2.0], "py track drifted mid-drag: %s" % (ts_py_m,)
+d = json.load(open(work + "/runARdrag/AR_END"))
+ts = [k["t"] for k in d["anims"][0]["tracks"][0]["keys"]]
+vs = [k["v"] for k in d["anims"][0]["tracks"][0]["keys"]]
+assert ts == [1.0, 2.0], "END commit did not land the provisional time: %s" % (ts,)
+assert vs == [0.0, 4.0], "retimed values wrong (value must ride verbatim): %s" % (vs,)
+ts2 = [k["t"] for k in d["anims"][0]["tracks"][1]["keys"]]
+assert ts2 == [0.0, 2.0], "py track drifted at END: %s" % (ts2,)
+f = json.load(open(work + "/runARfine/AR_FINE"))
+tf = [k["t"] for k in f["anims"][0]["tracks"][0]["keys"]]
+assert tf == [1.0, 2.0], "fine-form retime differs: %s" % (tf,)
+print("ar json witnesses ok (mid-untouched [0,2], END [1,2], fine [1,2], py untouched)")
+PYEOF
+ARP_RC=$?
+set -e
+[ "$ARP_RC" = "0" ] || { echo "FAIL: scenario AR json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+WARN = (220, 120, 60)  # key-marker orange (render.blood WARN_*)
+ctrl = work + "/runARctrl/scene_editor.bmp"
+mid = work + "/runARmid/scene_editor.bmp"
+end = work + "/runARdrag/scene_editor.bmp"
+# CONTROL: the committed marker sits at the origin column [672,676) and NOT at
+# the provisional column [808,812).
+c_old = count_color(ctrl, *WARN, y0=404, y1=408, x0=672, x1=676)
+c_new = count_color(ctrl, *WARN, y0=404, y1=408, x0=808, x1=812)
+assert c_old == 16 and c_new == 0, "control markers wrong (old=%d new=%d)" % (c_old, c_new)
+# CONTINUITY WITNESS: MID-DRAG the marker footprint LEFT the committed column
+# (0 WARN - the white scrub cursor at x=674 paints CUR, never WARN) and FILLED
+# the provisional column (16) - the dot moves WITH the pointer, not at release.
+m_old = count_color(mid, *WARN, y0=404, y1=408, x0=672, x1=676)
+m_new = count_color(mid, *WARN, y0=404, y1=408, x0=808, x1=812)
+assert m_old == 0, "MID-DRAG kept the committed marker (%d) - preview inert?" % m_old
+assert m_new == 16, "MID-DRAG provisional marker footprint incomplete (%d)" % m_new
+# SIBLING ISOLATION: the px t=2 same-track sibling (column [944,948)) and the
+# py duplicate-time CROSS-track sibling (row 1, column [672,676)) keep their
+# committed footprints in BOTH the control and the mid-drag frame.
+c_px2 = count_color(ctrl, *WARN, y0=404, y1=408, x0=944, x1=948)
+m_px2 = count_color(mid, *WARN, y0=404, y1=408, x0=944, x1=948)
+c_py = count_color(ctrl, *WARN, y0=426, y1=430, x0=672, x1=676)
+m_py = count_color(mid, *WARN, y0=426, y1=430, x0=672, x1=676)
+m_py_new = count_color(mid, *WARN, y0=426, y1=430, x0=808, x1=812)
+assert c_px2 == 16 and m_px2 == 16, "px t=2 sibling drifted (ctrl=%d mid=%d)" % (c_px2, m_px2)
+assert c_py == 16 and m_py == 16, "py duplicate-time sibling drifted (ctrl=%d mid=%d)" % (c_py, m_py)
+assert m_py_new == 0, "py row painted the provisional column (isolation broken: %d)" % m_py_new
+# SEAMLESS PIN: the mid-drag marker band EQUALS the post-END marker band
+# BYTE-FOR-BYTE (the commit lands exactly where the provisional painted - no
+# snap at release; the status-bar flags differ outside the band, so the
+# comparison is region-limited to the px marker row band).
+def band(path, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+bm = band(mid, 404, 408, 672, 948)
+be = band(end, 404, 408, 672, 948)
+assert bm == be, "END marker band differs from mid-drag (snap at release?)"
+e_old = count_color(end, *WARN, y0=404, y1=408, x0=672, x1=676)
+e_new = count_color(end, *WARN, y0=404, y1=408, x0=808, x1=812)
+assert e_old == 0 and e_new == 16, "END markers wrong (old=%d new=%d)" % (e_old, e_new)
+print("ar continuity px ok (mid: 674->0 / 810->16; siblings isolated; mid band == end band)")
+PYEOF
+ARQ_RC=$?
+set -e
+[ "$ARQ_RC" = "0" ] || { echo "FAIL: scenario AR pixel probe"; exit 1; }
+# DETERMINISM: the mid-drag rerun byte-identical (the provisional frame carries
+# the live state - the interesting rerun).
+cmp "$WORK/runARmid/scene_editor.bmp" "$WORK/runARmid2/scene_editor.bmp" || { echo "FAIL: scenario AR mid BMP not deterministic across runs"; exit 1; }
+cmp "$WORK/runARdrag/scene_editor.bmp" "$WORK/runARdrag2/scene_editor.bmp" || { echo "FAIL: scenario AR BMP not deterministic across runs"; exit 1; }
+echo "scenario AR green (key marker previews provisional time mid-drag - dot moves with pointer, siblings isolated element-wise, doc untouched mid-drag, END band == mid band byte-identical (seamless), fine form identical, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario AS (Arc D deepening part 21): the MULTI-STEP continuity chain and
+# the tap inertness. Each dragmove parks a NEW provisional (the chain witnesses
+# the marker tracking the pointer through INTERMEDIATE columns - 742 first,
+# then 810 - not just the endpoint), the END lands the last provisional, and a
+# zero-move tap on the marker commits NOTHING (the click-router fallback keeps
+# its semantics with the preview present).
+# ---------------------------------------------------------------
+cat > "$WORK/as_s1.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 674 406
+dragmove 742 406
+EOF
+cat > "$WORK/as_s2.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 674 406
+dragmove 742 406
+dragmove 810 406
+EOF
+cat > "$WORK/as_end.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 674 406
+dragmove 742 406
+dragmove 810 406
+dragup 810 406
+save AS_END
+EOF
+cat > "$WORK/as_tap.script" <<'EOF'
+select 0
+animseek 0
+key 104
+dragdown 674 406
+dragup 674 406
+save AS_TAP
+EOF
+sed -i '' "s|AS_END|$WORK/runArend/AS_END|" "$WORK/as_end.script" 2>/dev/null || sed -i "s|AS_END|$WORK/runArend/AS_END|" "$WORK/as_end.script"
+sed -i '' "s|AS_TAP|$WORK/runAtap/AS_TAP|" "$WORK/as_tap.script" 2>/dev/null || sed -i "s|AS_TAP|$WORK/runAtap/AS_TAP|" "$WORK/as_tap.script"
+mkdir -p "$WORK/runAs1" "$WORK/runAs1b" "$WORK/runAs2" "$WORK/runArend" "$WORK/runAtap"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/as_s1.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAs1" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/as1.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/as_s1.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAs1b" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/as1b.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/as_s2.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAs2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/as2.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/as_end.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runArend" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/arend.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/as_tap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runAtap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/atao.out" 2>&1
+for f in as1 as1b as2 arend atao; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario AS $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# The chain parks BOTH provisionals (t=0.5 at x=742, then t=1 at x=810) and the
+# END commits the LAST one; the tap commits nothing (the click-router fallback).
+grep -q "^\[se] drag move kind=key node=Root x=742 y=406 pending t=0.5" "$WORK/as2.out" || { echo "FAIL: AS intermediate-provisional marker missing"; exit 1; }
+grep -q "^\[se] drag move kind=key node=Root x=810 y=406 pending t=1" "$WORK/as2.out" || { echo "FAIL: AS final-provisional marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=key node=Root clip=walk ch=px from=0 to=1" "$WORK/arend.out" || { echo "FAIL: AS end-commit marker missing"; exit 1; }
+grep -q "^\[se] drag end kind=key tap node=Root t=0" "$WORK/atao.out" || { echo "FAIL: AS tap marker missing"; exit 1; }
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+d = json.load(open(work + "/runArend/AS_END"))
+ts = [k["t"] for k in d["anims"][0]["tracks"][0]["keys"]]
+assert ts == [1.0, 2.0], "chain END did not land the last provisional: %s" % (ts,)
+t = json.load(open(work + "/runAtap/AS_TAP"))
+tt = [k["t"] for k in t["anims"][0]["tracks"][0]["keys"]]
+assert tt == [0.0, 2.0], "TAP committed a retime (must fall back to the click router): %s" % (tt,)
+print("as json witnesses ok (chain END [1,2], tap untouched [0,2])")
+PYEOF
+ASP_RC=$?
+set -e
+[ "$ASP_RC" = "0" ] || { echo "FAIL: scenario AS json witness"; exit 1; }
+set +e
+python3 - "$WORK" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def count_color(path, r, g, b, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    n = 0
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        for x in range(x0, x1):
+            i = base + x * 3
+            if data[i] == b and data[i + 1] == g and data[i + 2] == r:
+                n += 1
+    return n
+WARN = (220, 120, 60)
+s1 = work + "/runAs1/scene_editor.bmp"
+s2 = work + "/runAs2/scene_editor.bmp"
+end = work + "/runArend/scene_editor.bmp"
+tap = work + "/runAtap/scene_editor.bmp"
+# STEP 1: the marker sits at the FIRST provisional column [740,744) - neither
+# the committed column nor the endpoint column.
+a = count_color(s1, *WARN, y0=404, y1=408, x0=672, x1=676)
+b = count_color(s1, *WARN, y0=404, y1=408, x0=740, x1=744)
+c = count_color(s1, *WARN, y0=404, y1=408, x0=808, x1=812)
+assert a == 0 and b == 16 and c == 0, "step 1 marker wrong (commit=%d mid742=%d end810=%d)" % (a, b, c)
+# STEP 2: the SECOND provisional REPLACES the first - the marker moved again
+# (742 column empty, 810 column full): continuous tracking through the chain.
+a2 = count_color(s2, *WARN, y0=404, y1=408, x0=672, x1=676)
+b2 = count_color(s2, *WARN, y0=404, y1=408, x0=740, x1=744)
+c2 = count_color(s2, *WARN, y0=404, y1=408, x0=808, x1=812)
+assert a2 == 0 and b2 == 0 and c2 == 16, "step 2 marker wrong (commit=%d mid742=%d end810=%d)" % (a2, b2, c2)
+# SEAMLESS: the END marker band equals the step-2 band byte-for-byte.
+def band(path, y0, y1, x0, x1):
+    data, off, w, h, row = read_bmp(path)
+    out = bytearray()
+    for y in range(y0, y1):
+        base = off + (h - 1 - y) * row
+        out += data[base + x0 * 3 : base + x1 * 3]
+    return bytes(out)
+assert band(s2, 404, 408, 672, 948) == band(end, 404, 408, 672, 948), "END band differs from step-2 (snap at release?)"
+# TAP INERTNESS: the zero-move tap leaves the marker at its committed column.
+t_old = count_color(tap, *WARN, y0=404, y1=408, x0=672, x1=676)
+t_new = count_color(tap, *WARN, y0=404, y1=408, x0=808, x1=812)
+assert t_old == 16 and t_new == 0, "tap moved the marker (old=%d new=%d)" % (t_old, t_new)
+print("as chain px ok (742->810 tracking, END band == step-2 band, tap inert)")
+PYEOF
+ASS_RC=$?
+set -e
+[ "$ASS_RC" = "0" ] || { echo "FAIL: scenario AS pixel probe"; exit 1; }
+# DETERMINISM: the step-1 rerun byte-identical.
+cmp "$WORK/runAs1/scene_editor.bmp" "$WORK/runAs1b/scene_editor.bmp" || { echo "FAIL: scenario AS BMP not deterministic across runs"; exit 1; }
+echo "scenario AS green (multi-step chain tracks the pointer through intermediate columns 742 then 810, END band == last step band byte-identical (seamless), zero-move tap commits nothing (click-router fallback intact), deterministic)"
+
+echo "scene-editor check: all stages green (core oracles + 49 headless scenarios)"

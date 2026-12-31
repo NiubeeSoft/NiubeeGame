@@ -253,9 +253,10 @@ const HGH_B: u8 = 0u8
 /// of the committed document values - the continuous-pointer feedback the R138
 /// drag stack parked until END. The provisional state lives in the app's
 /// DragState (NOT the document), so session neutrality is structural: the doc is
-/// untouched until END commits, and `active: false` (no drag / a splitter or key
-/// drag, which keep their own semantics) paints NOTHING extra - every pre-part-
-/// 19 frame stays byte-identical (the additive-witness contract). Copy POD.
+/// untouched until END commits, and `active: false` (no drag / a splitter drag,
+/// which keeps its own semantics) paints NOTHING extra - every pre-part-19 frame
+/// stays byte-identical (the additive-witness contract). Part 21 extends the
+/// struct to KEY drags (p_key_t + the track pair). Copy POD.
 ///
 /// Field roles by kind (the app's SE_DRAG_KIND_* words):
 ///   BLENDEDGE / BLEND bodies - blend_idx names the grabbed blend's document-order
@@ -268,6 +269,11 @@ const HGH_B: u8 = 0u8
 ///     invalid_copy contract) - pass 1c's provisional-curve sampler gates on
 ///     them element-wise, so only the curve whose track contains the dragged
 ///     key reshapes mid-drag (multi-track isolation). HANDLE kind only.
+///   KEY (part 21) - key_t names the grabbed key's EXACT stored time; p_key_t is
+///     its pending TIME (pass 3 paints the marker dot at it when the identity
+///     matches); clip_i/trk_i ride the same track-pair discipline as HANDLE -
+///     the core's se_key_ovr_t resolver gates element-wise on all three, so
+///     only the dragged key's marker moves mid-drag (sibling-key isolation).
 @derive(Copy) pub struct SeDragPreview {
     pub active: bool
     pub kind: u64
@@ -278,6 +284,7 @@ const HGH_B: u8 = 0u8
     pub side: u64
     pub p_dx: f32
     pub p_dy: f32
+    pub p_key_t: f32
     pub clip_i: u64
     pub trk_i: u64
 }
@@ -1492,14 +1499,35 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // the time-proportional x (rounded, clamped into [tx0, tx1]).
     // Non-LINEAR keys add the 2x2 ease pip (Arc D deepening part 7) AFTER
     // the square - same last-paint pass, so pips stay countable like markers.
+    // LIVE MARKER PREVIEW (Arc D deepening part 21): while a key drag is live,
+    // the DRAGGED key's marker paints at its PROVISIONAL time (dprev.p_key_t -
+    // the DragState state the MOVE parked through se_timeline_time_at), not the
+    // committed k.t - the marker dot moves WITH the pointer mid-gesture instead
+    // of snapping at release (the R139/R140 story's last parked surface). The
+    // core's se_key_ovr_t resolver gates element-wise on (clip_i, trk_i, key_t):
+    // ci names the active clip's doc.anims index (resolved above) and soff + r
+    // the display track index (the SAME pair the drag START captured), so only
+    // the dragged key's marker moves - sibling keys on other tracks AND other
+    // keys on the same track keep their committed read. dprev inactive (no drag
+    // / a non-KEY kind / a START that grabbed nothing) builds an INACTIVE
+    // override - the resolver returns the committed time through the SAME
+    // expression, so every pre-part-21 frame stays byte-identical (the additive-
+    // witness contract). Pure function of (doc, dprev) - no doc mutation; END
+    // commits the stored provisional into the doc and clears dprev, so the
+    // post-commit frame equals the mid-drag one BY CONSTRUCTION (the seamless-
+    // transition pin extends to the marker dot).
+    let kovr_active = false
+    if dprev.active && dprev.kind == SE_DRAG_KIND_KEY { kovr_active = true }
+    let kovr = niubee.runtime.SeKeyOvr { active: kovr_active, clip_i: dprev.clip_i, trk_i: dprev.trk_i, key_t: dprev.key_t, p_key_t: dprev.p_key_t }
     let r = 0u64
     while r < rmax {
         let tr = a.tracks[soff + r]
         let ry = row_y + r * TL_ROW_H
         let k = 0u64
         while k < tr.keys.len() {
+            let kt_paint = niubee.runtime.se_key_ovr_t(tr.keys[k].t, ci, soff + r, kovr)
             let frac = 0.0f32
-            if dur > 0.0f32 { frac = tr.keys[k].t / dur }
+            if dur > 0.0f32 { frac = kt_paint / dur }
             if frac < 0.0f32 { frac = 0.0f32 }
             if frac > 1.0f32 { frac = 1.0f32 }
             let mx = tx0 + (frac * span + 0.5f32).to_u64()
