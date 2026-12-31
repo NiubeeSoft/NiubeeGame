@@ -344,9 +344,27 @@ namespace niubee.runtime
 // resolve time (same as baseColor). Wrong-typed optional params (texCoord /
 // scale / strength) refuse GLTF_E_FIELD (the house adapter rule); non-finite
 // scale/strength refuse GLTF_E_TEXTURE (domain class, defense-in-depth).
-// RANGE validation of scale/strength beyond finiteness is DEFERRED (the spec
-// text could not be web-verified this arc; negative/oversized values store
-// verbatim rather than refuse on an unverified bound - documented residual).
+// RANGE validation of scale/strength beyond finiteness: DECIDED in part 28
+// (import-validation hardening) - NO new refusals, and the deferral is
+// RETIRED as a settled decision rather than an open residual. Rationale
+// (evidence-based, web verification still unavailable): the repo's validator
+// pattern enforces SPEC-STATED bounds and invents none - metallicFactor/
+// roughnessFactor refuse outside [0,1] (spec-stated), emissiveStrength
+// refuses negative (spec minimum 0.0), while KHR_texture_transform's scale
+// carries NO spec-stated bound beyond numeric type (the extension's property
+// table gives defaults, not minima; negative scale is a legal UV mirror,
+// zero scale is a degenerate-but-well-defined affine map, and large scale is
+// legitimate heavy tiling - every major consumer applies the formula
+// verbatim, so refusing any of them would fabricate a bound AND break
+// interop; the R138 brief-enum lesson applied). The EXISTING finiteness
+// gates ARE the complete spec-correct domain: transform-lane non-finite
+// parameters refuse GLTF_E_EXT_PAYLOAD and slot-lane non-finite scale/
+// strength refuse GLTF_E_TEXTURE (both now witness-pinned by the part-28
+// GTT28_TTOVR/GTT28_SLOVR overflow literals - previously unpinned). The
+// accept face (negative/zero/large scale baking element-wise exact; slot
+// scale/strength storing verbatim) is pinned by the GTT28_TXS_* /
+// GTT28_SLOT_EXT witnesses, so any future accidental refusal OR accidental
+// acceptance of non-finite values fires loudly.
 // texCoord DECISION - STORE, do not refuse: refusing texCoord > 0 on a slot
 // would reject assets for a reference field (the slot's UV-set identity is
 // pure metadata; part 8's rationale, kept). Part 15 made the stored value
@@ -384,7 +402,11 @@ namespace niubee.runtime
 // base-lane routing arm; see the MATERIALS section + gltf_mat_slots_wire).
 // The slot-side asymmetry stands: slots keep storing VERBATIM (>= 2 stored-
 // but-unwired), the base side REFUSES >= 2 at parse (GLTF_E_TEXCOORD) because
-// the base lane actively ROUTES on the field.
+// the base lane actively ROUTES on the field. PART 28 UPDATE: when the base
+// lane's payload SKIPS (base_tex ends at -1), a stored base_tex_coord == 1
+// becomes INERT (the wire's base_tex_uv1 derive gates on base_tex >= 0) -
+// GLTF_R_BASE_TEXCOORD_INERT now surfaces that context per material (see the
+// constant's doc + the gt_resolve_textures fire site).
 // PART 19 UPDATE (cross-lane semantics fix - textureInfo-authoritative):
 // the base lane's texCoord == 1 KHR_texture_transform LANDED. Pre-part-19
 // the base bake ALWAYS landed on TEXCOORD_0 while the wire routed the base
@@ -947,6 +969,23 @@ pub const GLTF_R_SLOT_MR_STORED: u64 = 7u64
 pub const GLTF_R_SLOT_NRM_STORED: u64 = 8u64
 pub const GLTF_R_SLOT_OCC_STORED: u64 = 9u64
 pub const GLTF_R_SLOT_EMI_STORED: u64 = 10u64
+/// Part 28 (import-validation hardening - the base_tex_coord payload-skip
+/// report): the base lane's UV-set selector (GltfMat.base_tex_coord) was
+/// STORED but is INERT because the baseColorTexture lane ended at -1 - the
+/// textureInfo declared texCoord == 1 (uv1 routing requested), yet the
+/// payload skipped (undecodable image OR a source-less chain), so gltf_mat_
+/// slots_wire's base_tex_uv1 derive never fires (it gates on base_tex >= 0)
+/// and the coord's routing purpose is moot. Fires per material (index =
+/// material index) when, AFTER resolution, base_tex < 0 AND base_tex_coord
+/// == 1; report order keeps it with the base-lane diagnostics (immediately
+/// after the base lane's own GLTF_R_TEXTURE_SKIPPED, before the slot
+/// reports). A NEW code rather than an extension of GLTF_R_TEXTURE_SKIPPED:
+/// that code's firing condition is pinned by existing witnesses (its doc
+/// comment enumerates the two faces exactly), and one-code-per-diagnostic is
+/// the house convention (the SLOT_*_STORED family precedent). NOT a refusal
+/// and NOT a silent-wrong class - pure context surfacing (the stored value
+/// stays verbatim; the consumer learns WHY the coord cannot route).
+pub const GLTF_R_BASE_TEXCOORD_INERT: u64 = 11u64
 
 /// Slot kind enums (part 8): the four non-baseColor texture slots in the
 /// FIXED order the flat GltfImport.mat_slots table lays them out (material m
@@ -2050,8 +2089,11 @@ fn gt_parse_texinfo_exts(n: std.json.DocNode, max_tc: u64, mut err: u64) -> Opti
 /// other slots fall into the textureInfo permissiveness bucket (ignored, like
 /// unknown keys anywhere on a textureInfo object; the baseColorTexture site's
 /// long-standing behavior). Range validation of scale/strength (beyond
-/// finiteness) is DEFERRED pending spec-text verification (web unavailable
-/// this arc - documented in the MATERIAL SLOTS banner). The textureInfo
+/// finiteness): DECIDED in part 28 - NO new refusals (the spec states no
+/// bounds beyond numeric type; the repo's validator pattern enforces
+/// spec-stated bounds and invents none - see the MATERIAL SLOTS banner's
+/// part-28 DECISION note for the full rationale + witness pins). The
+/// textureInfo
 /// extension gate (gt_parse_texinfo_exts) runs on every present slot exactly
 /// like baseColorTexture EXCEPT the transform's texCoord ceiling (part 18:
 /// the slot site passes 1 - uncurated names refuse GLTF_E_EXTENSION,
@@ -5018,6 +5060,44 @@ fn gt_check_morph_span(parsed: GtParsed, acc_i: i64, mut err: u64) -> bool {
     return true
 }
 
+/// Finiteness scan over one decoded MORPH-DELTA stream (part 28 import-
+/// validation hardening): every xyz component must be finite, else refuse
+/// GLTF_E_MORPH (the morph DOMAIN class - the same class that owns the
+/// default-weight finiteness refusal at parse, completing the domain's
+/// coverage). RATIONALE: the JSON layer blocks NaN/Infinity TOKENS upstream,
+/// but binary-buffer bytes are the one hole - a hostile/corrupt accessor can
+/// carry non-finite f32 bit patterns, and pre-part-28 they propagated through
+/// gt_morph_local into the baked mesh at any nonzero weight (the shared
+/// documented residual, mirrored across the pos/nrm/tan lanes since R150).
+/// This gate closes the residual AT SOURCE (decode time, before the record
+/// exists) - strictly stronger than a post-bake re-check in the kernel, which
+/// has no error channel anyway. It MIRRORS every existing finiteness-gate
+/// convention in this file: skin weights (GLTF_E_SKIN), base TANGENT
+/// components (GLTF_E_TANGENT), TEXCOORD_1 (GLTF_E_TEXCOORD), animation
+/// times/outputs (GLTF_E_ANIMATION), TRS (GLTF_E_TRS) - ALL decode-time
+/// domain-class REFUSALS; the repo has NO clamp precedent anywhere, and a
+/// clamp would silently mutate geometry (the house silent-wrong class). The
+/// w=0 identity fast path's incidental shielding of adversarial bytes is
+/// NOT a validation policy (it predates this gate as an accident of the
+/// blend tree); well-formed assets carry finite deltas by construction, so
+/// the gate never fires on them (determinism preserved: same input -> same
+/// verdict). RETAINED RESIDUALS (documented, deliberately out of scope):
+/// the base POSITION/NORMAL/UV0 streams keep their no-finiteness-gate status
+/// quo, and accumulation OVERFLOW (finite delta x finite weight exceeding
+/// f32 range) stays a shared documented residual - the same class as the
+/// UV-bake overflow note on gt_bake_uvtx.
+fn gt_check_delta_finite(stream: Vec<Vec3>, mut err: u64) -> bool {
+    let i = 0u64
+    while i < stream.len() {
+        if !gt_finite(stream[i].x.to_f64()) || !gt_finite(stream[i].y.to_f64()) || !gt_finite(stream[i].z.to_f64()) {
+            err = GLTF_E_MORPH
+            return false
+        }
+        i = i + 1u64
+    }
+    return true
+}
+
 /// Pad a short stream (missing NORMAL/UV) with zero vectors up to vert_n.
 fn gt_pad_zero(mut v: Vec<Vec3>, n: u64) {
     let z = v3(0.0f32, 0.0f32, 0.0f32)
@@ -5461,6 +5541,11 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
             err = GLTF_E_MORPH
             return .None
         }
+        // Part 28 (import-validation hardening): decode-time finiteness gate
+        // (GLTF_E_MORPH, the morph domain class - see gt_check_delta_finite
+        // for the full rationale; this retires the "non-finite delta byte at
+        // nonzero weight propagates" residual for the POSITION lane).
+        if !gt_check_delta_finite(dpos, mut err) { return .None }
         // NORMAL delta (role mirrors the base NORMAL attribute; absent ->
         // zero stream, so position-only targets keep base normals
         // bit-exact through the blend kernel's zero-delta fast path).
@@ -5476,6 +5561,9 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
                 err = GLTF_E_MORPH
                 return .None
             }
+            // Part 28: decode-time finiteness gate (NORMAL delta lane; see
+            // gt_check_delta_finite).
+            if !gt_check_delta_finite(dnrm, mut err) { return .None }
         }
         gt_pad_zero(mut dnrm, vert_n)
         // TANGENT delta (part 26): role mirrors the BASE TANGENT attribute
@@ -5486,11 +5574,14 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
         // VEC4 FLOAT); the count must align 1:1 with POSITION like every other
         // delta role. gt_read_stream decodes all four components but keeps only
         // xyz - the delta's w is read-but-UNUSED (handedness rides the base
-        // frame verbatim; see gt_check_morph_tangent_role). No finiteness gate
-        // here: the morph POSITION/NORMAL delta lanes carry none either (the
-        // house status quo - the w=0 identity fast path shields adversarial
-        // bytes at zero weight); a non-finite delta byte at nonzero weight is
-        // the shared documented residual.
+        // frame verbatim; see gt_check_morph_tangent_role). Part 28
+        // (import-validation hardening): the finiteness scan below RETIRES
+        // the former "no finiteness gate here / shared documented residual"
+        // status for all three delta lanes - a non-finite delta byte now
+        // refuses GLTF_E_MORPH at decode time instead of propagating through
+        // the blend kernel at nonzero weight (the w=0 identity fast path's
+        // incidental shielding was never a validation policy; see
+        // gt_check_delta_finite for the full rationale + retained residuals).
         let dtan = Vec.new<Vec3>()
         if tgt.atan >= 0i64 {
             if !gt_check_morph_tangent_role(parsed, tgt.atan, mut err) { return .None }
@@ -5503,6 +5594,10 @@ fn gt_process_prim(prim: GtPrim, prim_i: u64, parsed: GtParsed, node_i: i64, ski
                 err = GLTF_E_MORPH
                 return .None
             }
+            // Part 28: decode-time finiteness gate (TANGENT delta lane; the
+            // scan covers the kept xyz components - the unused w never reaches
+            // the blend, mirroring gt_check_morph_tangent_role's w exemption).
+            if !gt_check_delta_finite(dtan, mut err) { return .None }
         }
         gt_pad_zero(mut dtan, vert_n)
         let k2 = 0u64
@@ -13602,6 +13697,23 @@ fn gt_resolve_textures(parsed: GtParsed, mut mats: Vec<GltfMat>, mut texs: Vec<G
                 }
             }
         }
+        // Part 28 (import-validation hardening - the base_tex_coord
+        // payload-skip report): when the base lane ended at -1 (payload skip
+        // OR source-less chain - both paths above converge here) AND the
+        // textureInfo declared texCoord == 1, the stored coord is INERT:
+        // gltf_mat_slots_wire derives base_tex_uv1 ONLY under base_tex >= 0,
+        // so the coord cannot route and its uv1 intent is moot. Surface the
+        // context (GLTF_R_BASE_TEXCOORD_INERT, index = material index; see
+        // the constant's doc for the new-code rationale). NOT a refusal, NOT
+        // a silent-wrong class - the stored value stays verbatim; the report
+        // tells the consumer WHY the coord is inert. base_tex_coord == 1
+        // implies a declared baseColorTexture (the field defaults to 0 when
+        // absent), so the undeclared face never fires this. Report order:
+        // base-lane diagnostics first (this sits immediately after the base
+        // lane's own TEXTURE_SKIPPED), then the slot reports below.
+        if mats[m].base_tex < 0i64 && mats[m].base_tex_coord == 1u64 {
+            reports.push(GltfReport { kind: GLTF_R_BASE_TEXCOORD_INERT, index: m })
+        }
         // ---- part 8: the four non-baseColor slots (stored + reported) ----
         // Same chain, same dedup, same graceful payload fallback as the
         // baseColor lane; a successfully STORED slot additionally fires its
@@ -14600,6 +14712,15 @@ fn gt_bake_skinned_mesh(src: Mesh, svs: Vec<GltfSkinVert>, bones: Vec<Mat4>, bon
 // non-finite delta bytes in adversarial buffers - the base POSITION stream
 // is not finiteness-checked, house status quo). Zero positional-delta sums
 // likewise emit the base position verbatim (no -0.0 + 0.0 sign flips).
+// PART 28 UPDATE (import-validation hardening): the DELTA lanes no longer
+// rely on that incidental shielding - gt_process_prim's morph-delta decode
+// now runs gt_check_delta_finite over every pos/nrm/tan stream (GLTF_E_MORPH
+// refusal), so non-finite delta bytes never reach this kernel at ANY weight
+// (the former "non-finite delta byte at nonzero weight propagates" residual
+// is CLOSED AT SOURCE). RETAINED (deliberately out of scope): the base
+// POSITION/NORMAL/UV0 streams keep their no-finiteness-gate status quo, and
+// accumulation overflow (finite x finite exceeding f32 range) stays a shared
+// documented residual - see gt_check_delta_finite for the full rationale.
 // WEIGHTS ARE NOT NORMALIZED (unlike the skin arc): morph weights are
 // direct blend coefficients per spec - no sum guard, no fallback (negative
 // or >1 weights are legal numbers; the blend is linear either way).

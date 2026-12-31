@@ -201,7 +201,7 @@ echo "$OUT" | grep -q "\[rigid\] ccd_bullet v=500000 contained=true contacts=tru
 echo "$OUT" | grep -q "\[rigid\] hinge_swing period=[0-9]\+ anchor_err=[0-9]\+ e_gain=[0-9]\+ e_loss=[0-9]\+ ok=true" || { echo "FAIL: hinge swing witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] distance_chain stretch=[0-9]\+ bottom_y=[0-9]\+ ok=true" || { echo "FAIL: distance chain witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] joint_sleep first=[1-9][0-9]* unit=true all=[1-9][0-9]* frozen=true ok=true" || { echo "FAIL: R22 joint-lane sleep witness failed (purely-jointed island not unit-sleeping/frozen?)"; exit 1; }
-# R23/R24 gradient-closure contract (R30 RE-BASE of the exact figures): the
+# R23/R24 gradient-closure contract (R32 RE-BASE of the exact figures): the
 # depth-adaptive joint budget closes the kicked deep chain's drift gradient,
 # under the R24 factor split - the exact printed values are the witness. R23
 # (damped beta=0.2): 313 -> 94 milli at the resolved 52-pass budget. R24
@@ -211,11 +211,16 @@ echo "$OUT" | grep -q "\[rigid\] joint_sleep first=[1-9][0-9]* unit=true all=[1-
 # direct solver converges the velocity lane exactly per substep): the
 # trajectory feeding the position lane shifts slightly - MEASURED forced-16
 # control 31 -> 29 milli, jpass 50 -> 49; adaptive_milli=11 and top_milli=0
-# UNCHANGED (the amplitude-independent containment face holds). A factor revert
-# to 0.2 returns base_milli=313 adaptive_milli=94 and fails this; a budget-
-# scheme revert returns adaptive_milli=313; a floor/step/cap revert returns
-# jpass=16; a direct-solve revert returns the pre-R30 31/50 pair and fails it.
-echo "$OUT" | grep -q "\[rigid\] jointdeep_kick base_milli=29 adaptive_milli=11 top_milli=0 jpass=49 ok=true" || { echo "FAIL: R23/R24 joint-deep witness failed (active deep-chain tightening not closing?)"; exit 1; }
+# UNCHANGED (the amplitude-independent containment face holds). R32 (the
+# position-lane direct solver collapses BOTH faces - the gate does not read
+# the budget, so the forced-16 control takes the direct lane too): MEASURED
+# base_milli 29 -> 0, adaptive_milli 11 -> 0, top_milli=0 UNCHANGED, jpass
+# 49 -> 2 (the one-shot + Newton-residue-exit regime). The ok band pins the
+# collapse (both faces < 2 milli + the pass ceiling with work-completion), so
+# a factor revert to 0.2 returns 313/94 and fails this; a budget-scheme revert
+# returns adaptive_milli=313; a direct-solve revert returns the 29/11/49 pair
+# and fails it.
+echo "$OUT" | grep -q "\[rigid\] jointdeep_kick base_milli=0 adaptive_milli=0 top_milli=0 jpass=2 ok=true" || { echo "FAIL: R23/R24/R32 joint-deep witness failed (deep-chain collapse not closing?)"; exit 1; }
 # R25 sphere-chain sleep contract: the depth-10 sphere-jointed chain now
 # UNIT-SLEEPS through the sphere-joint-gated depth-adaptive velocity budget
 # (pre-R25 it NEVER slept - the sequential phase-4 Gauss-Seidel lane left a
@@ -252,6 +257,12 @@ echo "$OUT" | grep -q "\[rigid\] spheredirect_converge vi_max=3 vi_budget=208 vi
 # the slop-deadband floor; a RIGID_JOINT_POS_BETA_BOX revert to 0.2 returns
 # 94 milli and fails this; a sleep-criterion break or an energy injection
 # that stalls the decay returns settled_at=0 and fails it too).
+# R32 SHIFT (justified): the position-lane direct solver's exact landing
+# collapses the residual into the micro-milli floor - MEASURED peak/final
+# 11 -> 0 milli, re-sleep 2639 -> 2638 (a one-tick shift inside the band; the
+# dissipation-profile change the R30 note named, extended). The range greps
+# carry the shape; the in-binary ok band (both faces < 2 milli) is the teeth -
+# a direct-solve revert returns 11 milli and fails it.
 echo "$OUT" | grep -q "\[rigid\] boxchain_drift settled_at=[1-9][0-9]* peak_milli=[0-9]\+ final_milli=[0-9]\+ frozen=true ok=true" || { echo "FAIL: R26 box-chain drift witness failed (bounded re-sleep / containment not closing?)"; exit 1; }
 # R27 box-chain damped contract: the kicked d14 chain with lin_damp = 1.0
 # (the recommended typical value) RE-SLEEPS INSIDE the legacy 500-tick
@@ -262,21 +273,28 @@ echo "$OUT" | grep -q "\[rigid\] boxchain_drift settled_at=[1-9][0-9]* peak_mill
 # EVERY sweep value). A lane revert returns settled_at=3170 (> 500, ok=false)
 # and fails this; a sleep-criterion break or an energy injection that stalls
 # the decay returns settled_at=0 and fails it too.
+# R32 SHIFT (justified): as in boxchain_drift - MEASURED peak/final 11 -> 0
+# milli, re-sleep 345 -> 344 (a one-tick shift inside the consumer window).
+# The range greps carry the shape; the in-binary ok band (both faces < 2
+# milli) is the teeth - a direct-solve revert returns 11 milli and fails it.
 echo "$OUT" | grep -q "\[rigid\] boxchain_damped settled_at=[1-9][0-9]* peak_milli=[0-9]\+ final_milli=[0-9]\+ frozen=true ok=true" || { echo "FAIL: R27 box-chain damped witness failed (in-window re-sleep / containment not closing?)"; exit 1; }
-# R28 warm-start economic-baseline contract (R30 RE-BASE): the d14 kick
-# chain's COLD-START iteration economics. The R28 baseline pinned the PRE-
-# direct-solve regime (vel_total=38262, jpos_total=22922, capped=478 - the
+# R28 warm-start economic-baseline contract (R30 RE-BASE; R32 RE-BASE): the
+# d14 kick chain's COLD-START iteration economics. The R28 baseline pinned the
+# PRE-direct-solve regime (vel_total=38262, jpos_total=22922, capped=478 - the
 # 95.6%-capped propagation-rate-limited deep-chain class). R30's tridiagonal
 # direct solver collapsed the velocity lane: MEASURED over the SAME 500-tick
-# window - vel_total=1456 (26.3x collapse), capped=0 (no tick runs the ceiling
-# anywhere - the one-shot solve converges inside any sane budget and the
-# existing no-op exit collects the surplus), jpos_total=22482 (the position
-# lane is UNTOUCHED - the -440 shift is the trajectory change feeding it). The
-# exact values pin the post-R30 baseline: any scheme that shifts the deep-
-# chain economics fires this contract and forces the re-evaluation with the
-# new mechanism (the R28 discipline carried forward); a direct-solve revert
-# returns 38262/22922/478 and fails it.
-echo "$OUT" | grep -q "\[rigid\] warm_econ vel_total=1456 jpos_total=22482 capped=0 ok=true" || { echo "FAIL: R28/R30 economic baseline witness failed (deep-chain iteration economics shifted?)"; exit 1; }
+# window - vel_total=1456 (26.3x collapse), capped=0, jpos_total=22482 (the
+# position lane UNTOUCHED). R32's position-lane direct solver collapsed the
+# position lane - the last remaining sequential tail once the velocity lane
+# fell (the re-measurement showed it carrying a real budget-dependent load,
+# the 503 -> 11 milli sweep the R30 PART 2(c) assessment missed): MEASURED
+# jpos_total=978 (23x collapse; the one-shot + Newton-residue-exit regime),
+# vel_total=1456 UNCHANGED (the velocity lane is untouched - the two lanes'
+# skip maps are disjoint), capped=0 UNCHANGED. The exact values pin the post-
+# R32 baseline: any scheme that shifts the deep-chain economics fires this
+# contract and forces the re-evaluation with the new mechanism (the R28
+# discipline carried forward); a direct-solve revert returns 22482 and fails it.
+echo "$OUT" | grep -q "\[rigid\] warm_econ vel_total=1456 jpos_total=978 capped=0 ok=true" || { echo "FAIL: R28/R30/R32 economic baseline witness failed (deep-chain iteration economics shifted?)"; exit 1; }
 # R30 velocity-loop convergence-collapse contract (the RE-BASE of the R29
 # early-exit economics probe): the d14 kick chain under the gated observer
 # lane. The R29 version pinned the PLATEAU (capped=478, final-pass corrections
@@ -294,6 +312,23 @@ echo "$OUT" | grep -q "\[rigid\] warm_econ vel_total=1456 jpos_total=22482 cappe
 # ok band carries them), so a revert to the geometric tail (478/80/1e-4-scale)
 # fires the contract.
 echo "$OUT" | grep -q "\[rigid\] velcorr_probe capped=0 max_viters=[0-9]\+ corr_max_micro=[0-9]\+ ok=true" || { echo "FAIL: R30 velocity-loop convergence-collapse witness failed (deep-chain correction tail returned?)"; exit 1; }
+# R32 position-lane direct-solve convergence contract (the gap-list #1
+# closure's ECONOMICS face - the NEW successor pistri ranked highest): the d14
+# kick chain reporting the POSITION-LANE iteration collapse. The pre-R32
+# sequential projection ran the propagation-rate-limited profile (MEASURED
+# jpos_total=22482 over 500 ticks, ceiling 49/tick, end-of-step stretch 11
+# milli - the budget-dependent 503 -> 11 milli sweep the R30 PART 2(c)
+# assessment missed as "flat at 6 milli"); the R32 tridiagonal Thomas direct
+# solve collapses it to the one-shot + Newton-residue-exit regime - MEASURED
+# jpos_total=978 (23x), ceiling 2/tick, end-of-step stretch 0 milli (the
+# micro-milli Tikhonov floor - the exact solution instead of the geometric
+# approximation, the R150 fixed-point criterion) - with the velocity lane
+# UNTOUCHED (vi_max=3, the R150/R151 collapse holds). The in-binary ok band
+# pins the collapse (jpos_total <= 2000 + the pass ceiling [2, 8] with work-
+# completion + the stretch band + velocity neutrality), so a revert to the
+# sequential lane returns 22482/49 and fails it; the grep below carries the
+# printed figures' shape (the totals are exact-pinned by warm_econ above).
+echo "$OUT" | grep -q "\[rigid\] poslane_direct jpos_total=[0-9]\+ jpass_max=[0-9]\+ end_milli=[0-9]\+ vi_max=[0-9]\+ woke=true ok=true" || { echo "FAIL: R32 position-lane convergence witness failed (position-lane iteration collapse not landing?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] merged_chain budget=8 settle=[1-9][0-9]* iters=[0-9]\+ stretch_m=[0-9]\+ ok=true" || { echo "FAIL: R133 merged-block reduced-budget chain witness failed (settle/iteration economics?)"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_roll vx=[0-9]\+ wz_abs=[0-9]\+ roll_res=[0-9]\+ drift=[0-9]\+ ok=true" || { echo "FAIL: capsule roll witness failed"; exit 1; }
 echo "$OUT" | grep -q "\[rigid\] capsule_drop settled_at=[1-9][0-9]* pen=[0-9]\+ frozen=true ok=true" || { echo "FAIL: capsule drop witness failed"; exit 1; }

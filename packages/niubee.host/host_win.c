@@ -2803,6 +2803,47 @@ int nh3d_shadow_render_skin_at_3d(int clear_first, int slot) {
     return nh3d_shadow_render_skin_at(&h, clear_first, slot);
 }
 
+/// Arc C deepening part 26 (skinned CASCADE caster): render the skinning
+/// COMPUTE lane's output into the SLOT-0 shadow's TWO cascade range targets as
+/// a depth caster (the cascade counterpart of nh3d_shadow_render_skin_3d).
+/// PRECONDITION: a successful nh3d_compute_skin_pose_3d precedes (the pre-pose
+/// form refuses closed C-side). Returns 0 on success, 1 on refusal/failure or
+/// unready host.
+int nh3d_shadow_cascade_render_skin_3d(int clear_first) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_shadow_cascade_render_skin(&h, clear_first);
+}
+
+/// Arc C deepening part 26 (skinned CASCADE caster): the SLOT-INDEXED form
+/// (same contract as nh3d_shadow_cascade_render_skin_3d plus the slot
+/// parameter; out-of-range slot refuses closed C-side; slot 1's resources are
+/// created lazily within this entry, failing closed inside it). Returns 0 on
+/// success, 1 on refusal.
+int nh3d_shadow_cascade_render_skin_at_3d(int clear_first, int slot) {
+    if (!g_ctx.ready) return 1;
+    nh_gi_ensure();
+    Nh3dHost h;
+    h.device = g_ctx.device;
+    h.queue = g_ctx.queue;
+    h.scene_view = g_ctx.stview;
+    h.light_view = g_ctx.ltview;
+    h.atlas_view = g_ctx.aview;
+    h.sampler = g_ctx.asamp;
+    h.width = g_ctx.client_w;
+    h.height = g_ctx.client_h;
+    return nh3d_shadow_cascade_render_skin_at(&h, clear_first, slot);
+}
+
 /// Round 108: exact f32 light-space depth readback of ONE slot's shadow texture
 /// (out-of-range slot refuses closed with the readback form's 0). Each slot's
 /// staging buffer is DEDICATED. Returns the number of samples written (>0) on

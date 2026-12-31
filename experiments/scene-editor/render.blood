@@ -224,17 +224,19 @@ const HOV_R: u8 = 48u8
 const HOV_G: u8 = 58u8
 const HOV_B: u8 = 78u8
 
-/// Tree-pane scrollbar colors (Arc D deepening part 30): the track (darker
-/// than the panel fill) + thumb (slate-gray, lighter than the track) of the
-/// hierarchy pane's visible position indicator for the wheel-only row window
-/// (the gap list's post-R149 item). Both distinct from EVERY chrome color
-/// (BG, PANEL, INK, DIM, ACC, WARN, CUR, EASE, BLEND, ADDL, the five curve
-/// hues, CV_BZ handle blue, SEL white, RSZ rose, the slate HOV tint, HGH
-/// green, the edit-field dark, the indent guides, the expand markers) by
-/// exact RGB, so the pixel probes count them as their own regions. Painted
-/// ONLY when the tree overflows the painted band (visible rows >
-/// SE_TREE_ROWS_CAP): small trees paint NOTHING (every pre-part-30 frame
-/// stays byte-identical - the additive-witness contract).
+/// Scrollbar colors (Arc D deepening part 30; REUSED verbatim by the timeline
+/// and property panes in part 32): the track (darker than the panel fill) +
+/// thumb (slate-gray, lighter than the track) of each pane's visible position
+/// indicator for its wheel-only scroll window (the gap list's post-R149 item -
+/// tree first, then timeline + props). ONE visual language across all three
+/// panes (the same colors, the same overflow gate, the same passive-indicator
+/// semantics); both distinct from EVERY chrome color (BG, PANEL, INK, DIM,
+/// ACC, WARN, CUR, EASE, BLEND, ADDL, the five curve hues, CV_BZ handle blue,
+/// SEL white, RSZ rose, the slate HOV tint, HGH green, the edit-field dark,
+/// the indent guides, the expand markers) by exact RGB, so the pixel probes
+/// count them as their own regions. Painted ONLY when the pane OVERFLOWS its
+/// painted band: non-overflowing panes paint NOTHING (every pre-affordance
+/// frame stays byte-identical - the additive-witness contract).
 const SBTRK_R: u8 = 16u8
 const SBTRK_G: u8 = 17u8
 const SBTRK_B: u8 = 22u8
@@ -776,6 +778,41 @@ fn se_r_props(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc, se
             se_text(mut fb, "${pkey}: ${pval}", px, rt, 1.0f32, INK_R, INK_G, INK_B)
         }
         p = p + 1u64
+    }
+    // Scrollbar affordance (Arc D deepening part 32): the vertical track +
+    // thumb showing the wheel-scroll position of the content column - the
+    // visible position indicator the gap list asked for (R16 landed the
+    // props wheel scroll with NO visible state). Painted LAST inside the pane
+    // (over the field glyphs, the prop rows and the hover tint's right
+    // margin), so the bar stays countable on top like every chrome overlay -
+    // and the numeric-edit overlay (painted after this function in
+    // se_render_frame) transiently covers it while a field edit is open, the
+    // same layering the tree pane's bar accepts. Gated on OVERFLOW (the
+    // content column exceeds the painted band, equivalently
+    // se_prop_scroll_max > 0 - the partial-row corner paints NOTHING: smax =
+    // 0 means the wheel cannot move the offset, there is no position to
+    // indicate): few props paint NOTHING (every pre-part-32 frame stays byte-
+    // identical - the additive-witness contract; scenario BK's small-seed
+    // probe pins it). Geometry rides the CORE getters (se_props_sb_x /
+    // se_props_sb_track_h / se_props_thumb_h / se_props_thumb_y - the oracle
+    // suite pins them element-wise): 6px-wide track at the pane's RIGHT edge
+    // minus the 2px margin every property band uses (the se_tree_sb_x form
+    // verbatim - unlike the timeline, this margin carries no occupant
+    // column), spanning [SE_PROP_ROWS_Y0, SE_LAYOUT_STATUS_Y); thumb height
+    // proportional to the visible/content pixel ratio, thumb position
+    // proportional to scroll/max_scroll, both integer-exact floor division
+    // (the R138 lesson). PASSIVE indicator (the R150 tree decision extended
+    // verbatim): the wheel remains the ONLY scroll input - no thumb-drag
+    // gesture. The bar changes NO row mapping - paint and pick ride the SAME
+    // se_prop_row_at_scrolled offset (a press over the bar resolves the field
+    // behind it exactly as before).
+    if niubee.runtime.se_prop_scroll_max(keys.len(), props.len()) > 0u64 && lay.prop_w >= niubee.runtime.SE_TREE_SB_W + 2u64 {
+        let sbx = niubee.runtime.se_props_sb_x(lay)
+        let sbh = niubee.runtime.se_props_sb_track_h()
+        let thb = niubee.runtime.se_props_thumb_h(keys.len(), props.len())
+        let thy = niubee.runtime.se_props_thumb_y(keys.len(), props.len(), scroll)
+        niubee.runtime.fb_fill_rect(mut fb, sbx, PROP_ROW_Y, niubee.runtime.SE_TREE_SB_W, sbh, SBTRK_R, SBTRK_G, SBTRK_B)
+        niubee.runtime.fb_fill_rect(mut fb, sbx, thy, niubee.runtime.SE_TREE_SB_W, thb, SBTHB_R, SBTHB_G, SBTHB_B)
     }
 }
 
@@ -1951,6 +1988,43 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
     // established).
     if has_handles { footer.push(" H:HANDLES") }
     se_text(mut fb, footer, (lay.tl_x + 6u64).to_f32(), (lay.tl_y + lay.tl_h - 12u64).to_f32(), 1.0f32, DIM_R, DIM_G, DIM_B)
+    // Scrollbar affordance (Arc D deepening part 32): the vertical track +
+    // thumb showing the wheel-scroll position of the track-row window - the
+    // visible position indicator the gap list asked for (R16 landed tl_scroll
+    // with NO visible state). VERTICAL like the tree/props bars (the scroll
+    // axis IS vertical: tl_scroll names the first visible track ROW - the
+    // time axis stays fixed at tx0..tx1, so a horizontal bar would misreport
+    // the scroll state). Painted LAST inside the pane (over the row bands'
+    // right margin - the active-row highlight ends at tl_x + tl_w - 2, so the
+    // bar covers its rightmost 2px exactly like the tree bar covers the
+    // hover tint's margin; the markers, cursor, blend shades and the pips'
+    // column all stay clear of x >= 952), so the bar stays countable on top
+    // like every chrome overlay. Gated on OVERFLOW (tracks > SE_TL_MAX_ROWS,
+    // equivalently se_tl_scroll_max > 0): clips at or below the cap paint
+    // NOTHING (every pre-part-32 frame stays byte-identical - the additive-
+    // witness contract; scenario BJ's small-seed probe pins it). Geometry
+    // rides the CORE getters (se_tl_sb_x / se_tl_sb_track_h / se_tl_thumb_h /
+    // se_tl_thumb_y - the oracle suite pins them element-wise): a 4px-wide
+    // track FLUSH WITH THE PANE'S RIGHT EDGE (the documented deviation from
+    // the tree's 6px/2px-margin form: the additive-pip column occupies that
+    // margin - see SE_TL_SB_W), spanning the painted row band [row_y, row_y +
+    // track_h) clamped to the pane bottom; thumb height proportional to
+    // visible/capacity, thumb position proportional to scroll/max_scroll,
+    // both integer-exact floor division (the R138 lesson). PASSIVE indicator
+    // (the R150 tree decision extended verbatim): the wheel remains the ONLY
+    // scroll input - no thumb-drag gesture. The bar changes NO row mapping -
+    // the row walks above read tracks[soff + r] unchanged (a press over the
+    // bar resolves the timeline behind it exactly as before).
+    if nrows > TL_MAX_ROWS && lay.tl_w >= niubee.runtime.SE_TL_SB_W + 2u64 {
+        let sbh = niubee.runtime.se_tl_sb_track_h(lay)
+        if sbh > 0u64 {
+            let sbx = niubee.runtime.se_tl_sb_x(lay)
+            let thb = niubee.runtime.se_tl_thumb_h(nrows, lay)
+            let thy = niubee.runtime.se_tl_thumb_y(nrows, soff, lay)
+            niubee.runtime.fb_fill_rect(mut fb, sbx, row_y, niubee.runtime.SE_TL_SB_W, sbh, SBTRK_R, SBTRK_G, SBTRK_B)
+            niubee.runtime.fb_fill_rect(mut fb, sbx, thy, niubee.runtime.SE_TL_SB_W, thb, SBTHB_R, SBTHB_G, SBTHB_B)
+        }
+    }
 }
 
 /// edit_field (Arc D deepening part 3): non-empty ONLY while a NUMERIC inline
@@ -1973,7 +2047,11 @@ fn se_r_timeline(mut fb: niubee.runtime.Framebuffer, d: niubee.runtime.SceneDoc,
 /// tl_scroll / prop_scroll (Arc D deepening part 16) carry the wheel-scroll
 /// row windows into the timeline and property panels; tree_scroll (Arc D
 /// deepening part 29) carries it into the hierarchy pane; at 0 all three
-/// panels paint exactly as before (the neutrality contract).
+/// panels paint exactly as before (the neutrality contract). Part 32 extends
+/// the R150 tree-pane scrollbar affordance to BOTH panes: an overflow-gated
+/// passive track + thumb indicator (the core's se_tl_* / se_props_thumb_*
+/// getters carry the geometry; non-overflowing panes paint NOTHING - every
+/// pre-part-32 frame stays byte-identical).
 /// cp (Arc D deepening part 28) carries the persistent middle-button pan
 /// offset into the preview camera (se_r_preview + the hover overlay + the
 /// hover pick all ride se_preview_cam_pan with it); at (0,0) the preview

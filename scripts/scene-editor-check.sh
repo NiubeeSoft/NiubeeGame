@@ -9673,3 +9673,420 @@ set -e
 NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bi_dbl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBiDbl2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_ab.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bidbl2.out" 2>&1
 cmp "$WORK/runBiDbl/scene_editor.bmp" "$WORK/runBiDbl2/scene_editor.bmp" || { echo "FAIL: scenario BI BMP not deterministic across runs"; exit 1; }
 echo "scenario BI green (double-click: clicks-counter discrimination via the pair gate, tree double-click opens the rename overlay at the node's row (dark fill + borders + caret pinned), single-click byte-preserves the select-only frame, pair-guard keeps the ah_close2 shape exact, confirm routes to the existing rename applier with undo byte-fidelity, unbound panes recognize, norow + play-lock refuse fail-closed, doc-neutral until confirm, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BJ (Arc D deepening part 32): TIMELINE-PANE SCROLLBAR AFFORDANCE -
+# the editor gap list's carried post-R151 item ("timeline/props scrollbar
+# affordance (tree-only here - R136/R16 scrolls stay wheel-only without
+# indicators)"). THE DESIGN (documented decisions, mirroring R150's tree
+# affordance verbatim where the geometry allows): (a) VERTICAL bar, NOT
+# horizontal - the task brief's "timeline scrollbar is HORIZONTAL (time axis)"
+# premise is FALSIFIED by the code: tl_scroll (R136) names the first visible
+# track ROW (the renderer walks a.tracks[soff + r]; se_tl_scroll_max counts
+# rows past SE_TL_MAX_ROWS = 7) while the time axis stays FIXED at tx0..tx1
+# (se_timeline_time_at maps the WHOLE duration onto that span - nothing
+# scrolls horizontally). A horizontal bar would misreport the scroll state;
+# the vertical bar mirrors the tree/props indicator exactly. (b) OVERFLOW-
+# GATED - track + thumb paint ONLY when the clip overflows the painted band
+# (tracks > SE_TL_MAX_ROWS, equivalently se_tl_scroll_max > 0): clips at or
+# below the cap paint NOTHING (every pre-part-32 frame stays byte-identical -
+# the additive-witness contract; the small-seed probe pins it). (c) PASSIVE
+# indicator - the wheel stays the ONLY scroll input (no thumb-drag gesture,
+# the R150 tree decision extended verbatim). (d) Geometry: a 4px-wide track
+# FLUSH WITH THE PANE'S RIGHT EDGE (x = tl_x + tl_w - 4 = 952 at the default
+# layout) - the documented deviation from the tree's 6px/2px-margin form: the
+# additive-pip column (pass 3b, x = tx1+2 .. tx1+6) occupies the tree-style
+# margin column, so the remaining 4px gap is the only collision-free band
+# (markers/cursor/blend shades all end at tx1 or below). The track spans the
+# painted row band [row_y, row_y + track_h) with track_h = min(CAP * ROW_H,
+# pane_bottom - row_y) = 154 at the default layout (the clamp rides pane
+# resizes; MIN_PANE = 120 keeps it >= 64). Thumb height proportional to
+# visible/capacity (track_h * CAP / nrows, floor division, 1px fail-safe
+# floor), thumb position proportional to scroll/max_scroll (floor division;
+# scroll = 0 pins the thumb to the band top, scroll = smax pins its bottom
+# flush with the band bottom). The core's se_tl_sb_x / se_tl_sb_track_h /
+# se_tl_thumb_h / se_tl_thumb_y getters carry the math (oracle-pinned
+# element-wise; the R138 lesson: integer floor math, never a float round
+# trip). The bar paints LAST inside the pane (countable on top) and changes NO
+# row mapping - the row walks read tracks[soff + r] unchanged (the R148/R149
+# picker-threading invariant holds by construction). PLAY-LOCK: pure view
+# (renders from existing scroll state; the BF/BG/BH exemption family already
+# pins mid-play scrolling). DOC NEUTRALITY: every run saves byte-identically.
+# KNOWN FLIP (the ONE prior scenario whose frames change - assessed,
+# justified, counted): scenario AK's seed carries an 8-track clip (ONE row of
+# overflow) + 30 props, so AK's four BMPs now paint BOTH bars: the timeline
+# bar adds pixels at x 952..955, y 396..549 (thumb 134px at scroll 0, moving
+# to y 416..549 at scroll 1) and the props bar at x 624..629, y 96..583.
+# AK's assertions survive ANALYZED + EMPIRICALLY: its ROWHL probe counts
+# (40,52,84) at x 642..953 - the bar covers the highlight's right 2px column
+# (x 952..953, ~40px at scroll 0) but c_hl stays in the thousands (>> 50) and
+# the scrolled frame's s_hl == 0 is untouched (the bar never paints ROWHL);
+# the motion cmp + determinism rerun hold (both sides carry the bar). Every
+# OTHER prior scenario uses small panes (grammar channels cap at {px,py,pz}
+# <= 3 tracks; setprop uses one key; the AA seed's 7 tracks fit the cap
+# EXACTLY) - their frames stay byte-identical (the small-seed probes below
+# pin the gate from the inside).
+# SEED: 20 tracks (px/py/pz cycling - duplicates legal, si_validate carries
+# NO uniqueness gate; smax 13 -> thumb_h = floor(154*7/20) = 53) + 5 props
+# (the props pane must NOT overflow - the cross-pane gate witness). Small
+# seed (3 tracks + 2 props) witnesses the overflow gate.
+# WITNESSES:
+#   - TOP POSITION (bj_base): at scroll = 0 the thumb occupies y 396..448
+#     (53px) and the track the rest (101px) - position-pinned column probes
+#     + exact pixel counts across ALL FOUR bar columns (the continuity
+#     witness's geometric half).
+#   - CONTINUITY (bj_scroll): one 22-point event (dy16=352 -> exactly one row
+#     at the 22px pitch) moves the thumb top from y=396 to y=403 EXACTLY
+#     (396 + 101*1/13) - the pinned pixel above the new top is TRACK, the one
+#     at the new top is THUMB, and the old top (y=396) is now TRACK (the
+#     thumb left it).
+#   - BOTTOM FLUSH (bj_cap): a single 286-point event (dy16=4576 -> 13 rows,
+#     clamped to smax) pins the thumb bottom flush with the band bottom
+#     (y 497..549; px(953,549) = THUMB, px(953,496) = TRACK).
+#   - CROSS-PANE GATE: the props band (x 624..629) and the tree band
+#     (x 272..277) carry ZERO bar pixels in every overflow frame (the 5-prop
+#     column + 1-node tree do not overflow - one pane's bar never leaks into
+#     another).
+#   - OVERFLOW GATE (bj_small_ctrl vs bj_small_scroll): the 3-track clip
+#     paints NO bar - zero THUMB/TRACK pixels exist ANYWHERE in the content
+#     band (y < 588 - the status band's plabel is path-dependent per the BB
+#     note) in BOTH runs, and the two frames are BYTE-IDENTICAL there (the
+#     wheel events engage nothing: max = 0 on both panes).
+#   - DOC NEUTRALITY + DETERMINISM: every run saves byte-identically; the
+#     bj_scroll rerun is byte-identical.
+# TEETH (mutation targets, verified red-then-reverted): (1) disable the
+#   timeline scrollbar render gate in se_r_timeline -> the bj_base/bj_scroll/
+#   bj_cap probes fire (no THUMB pixels); (2) make se_tl_thumb_y ignore the
+#   scroll (return the band top) -> the continuity probe fires (the thumb
+#   never moves); (3) drop the overflow gate (paint always) -> the small-seed
+#   byte-neutrality probe fires (bar pixels in the non-overflowing frame).
+#   Restore -> green.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def skey(t, v):
+    return {"t": t, "v": v}
+def node(name, parent):
+    return {"name": name, "parent": parent, "px": 0.0, "py": 0.0, "pz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+# 20 tracks (px/py/pz cycling; smax 13) + 5 props (the props pane must NOT
+# overflow - the cross-pane gate witness). The channels stay inside the scalar
+# whitelist so the document VALIDATES (duplicate channels are legal data -
+# si_validate carries NO uniqueness gate; the timeline paints one row per
+# track entry, the AK seed's shape).
+channels = ["px", "py", "pz"]
+tracks = [{"channel": channels[i % 3], "keys": [skey(0.0, 0.0), skey(2.0, float(i))], "qkeys": []} for i in range(20)]
+props = [{"node": 0, "key": "p%d" % i, "value": float(i)} for i in range(5)]
+doc = {"version": 3, "nodes": [node("A", "")], "statics": [], "boxes": [], "name": "", "notes": "", "props": props,
+       "anims": [{"node": "A", "name": "walk", "duration": 2.0, "is_loop": False, "tracks": tracks}]}
+with open(work + "/seed_bj.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+# Small seed: 3 tracks (at the cap: smax = 0) + 2 props (no overflow).
+stracks = [{"channel": c, "keys": [skey(0.0, 0.0)], "qkeys": []} for c in channels]
+sprops = [{"node": 0, "key": "p%d" % i, "value": float(i)} for i in range(2)]
+sdoc = {"version": 3, "nodes": [node("A", "")], "statics": [], "boxes": [], "name": "", "notes": "", "props": sprops,
+        "anims": [{"node": "A", "name": "walk", "duration": 2.0, "is_loop": False, "tracks": stracks}]}
+with open(work + "/seed_bjs30.json", "w") as f:
+    json.dump(sdoc, f, separators=(",", ":"))
+print("seed_bj.json (20-track clip + 5 props) + seed_bjs30.json (3 tracks + 2 props) written")
+PYEOF
+{ echo "select 0"; echo "save $WORK/runBjBase/BJ_BASE"; } > "$WORK/bj_base.script"
+{ echo "select 0"; echo "scroll 800 400 352"; echo "save $WORK/runBjScroll/BJ_SCROLL"; } > "$WORK/bj_scroll.script"
+{ echo "select 0"; echo "scroll 800 400 4576"; echo "save $WORK/runBjCap/BJ_CAP"; } > "$WORK/bj_cap.script"
+{ echo "select 0"; echo "save $WORK/runBjSmallCtrl/BJ_SCTRL"; } > "$WORK/bj_small_ctrl.script"
+{ echo "select 0"; echo "scroll 800 400 352"; echo "scroll 400 300 448"; echo "save $WORK/runBjSmallScroll/BJ_SSCROLL"; } > "$WORK/bj_small_scroll.script"
+mkdir -p "$WORK/runBjBase" "$WORK/runBjScroll" "$WORK/runBjCap" "$WORK/runBjSmallCtrl" "$WORK/runBjSmallScroll" "$WORK/runBjScroll2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bj_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBjBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bj.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bjbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bj_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBjScroll" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bj.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bjscroll.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bj_cap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBjCap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bj.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bjcap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bj_small_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBjSmallCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bjs30.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bjsmallctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bj_small_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBjSmallScroll" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bjs30.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bjsmallscroll.out" 2>&1
+for f in bjbase bjscroll bjcap bjsmallctrl bjsmallscroll; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BJ $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# --- MARKER WITNESSES ---
+grep -q "^\[se] scroll tl=1 max=13" "$WORK/bjscroll.out" || { echo "FAIL: BJ scroll marker missing"; exit 1; }
+grep -q "^\[se] scroll tl=13 max=13" "$WORK/bjcap.out" || { echo "FAIL: BJ cap marker missing"; exit 1; }
+grep -q "^\[se] scroll tl=0 max=0" "$WORK/bjsmallscroll.out" || { echo "FAIL: BJ small-run tl max=0 marker missing"; exit 1; }
+grep -q "^\[se] scroll props=0 max=0" "$WORK/bjsmallscroll.out" || { echo "FAIL: BJ small-run props max=0 marker missing"; exit 1; }
+# --- DOC NEUTRALITY (the bar is a view op; the scroll is a view op) ---
+cmp "$WORK/runBjBase/BJ_BASE" "$WORK/runBjScroll/BJ_SCROLL" || { echo "FAIL: BJ scroll mutated the doc"; exit 1; }
+cmp "$WORK/runBjBase/BJ_BASE" "$WORK/runBjCap/BJ_CAP" || { echo "FAIL: BJ cap run mutated the doc"; exit 1; }
+cmp "$WORK/runBjSmallCtrl/BJ_SCTRL" "$WORK/runBjSmallScroll/BJ_SSCROLL" || { echo "FAIL: BJ small-scroll mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bj_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+PANEL = (30, 33, 42)
+base = read_bmp(work + "/runBjBase/scene_editor.bmp")
+scroll = read_bmp(work + "/runBjScroll/scene_editor.bmp")
+cap = read_bmp(work + "/runBjCap/scene_editor.bmp")
+sctrl = read_bmp(work + "/runBjSmallCtrl/scene_editor.bmp")
+sscroll = read_bmp(work + "/runBjSmallScroll/scene_editor.bmp")
+# TOP POSITION (scroll = 0): thumb y 396..448 (53px), track y 449..549 (101px).
+assert px(base, 953, 396) == THUMB, "BJ: thumb missing at the band top (scroll=0)"
+assert px(base, 953, 448) == THUMB, "BJ: thumb bottom missing at y=448"
+assert px(base, 953, 449) == TRACK, "BJ: track missing below the thumb (scroll=0)"
+assert px(base, 953, 549) == TRACK, "BJ: track missing at the band bottom (scroll=0)"
+assert px(base, 953, 550) == PANEL, "BJ: bar leaked below the row band"
+nthb = sum(1 for y in range(396, 550) if px(base, 953, y) == THUMB)
+ntrk = sum(1 for y in range(396, 550) if px(base, 953, y) == TRACK)
+assert nthb == 53, "BJ: thumb height wrong at scroll=0 (%d != 53)" % nthb
+assert ntrk == 101, "BJ: track height wrong at scroll=0 (%d != 101)" % ntrk
+# FULL-COLUMN consistency: all four bar columns (952..955) carry the same thumb.
+for xx in (952, 953, 954, 955):
+    c = sum(1 for y in range(396, 550) if px(base, xx, y) == THUMB)
+    assert c == 53, "BJ: bar column %d thumb count %d != 53" % (xx, c)
+# CONTINUITY (scroll = 1): the thumb top moves 396 -> 403 EXACTLY (396 + 101*1/13).
+assert px(scroll, 953, 403) == THUMB, "BJ: thumb did not land at y=403 (scroll=1)"
+assert px(scroll, 953, 402) == TRACK, "BJ: track missing above the moved thumb"
+assert px(scroll, 953, 396) == TRACK, "BJ: the old thumb top did not become track"
+# BOTTOM FLUSH (scroll = 13): thumb y 497..549, bottom flush with the band bottom.
+assert px(cap, 953, 497) == THUMB, "BJ: thumb did not land at y=497 (scroll=13)"
+assert px(cap, 953, 496) == TRACK, "BJ: track missing above the bottom-flush thumb"
+assert px(cap, 953, 549) == THUMB, "BJ: thumb not flush with the band bottom"
+assert px(cap, 953, 550) == PANEL, "BJ: bar leaked below the row band at cap"
+# CROSS-PANE GATE: the props band + the tree band carry ZERO bar pixels in
+# every overflow frame (the 5-prop column + 1-node tree do not overflow).
+for tag, t in (("base", base), ("scroll", scroll), ("cap", cap)):
+    for yy in range(96, 584):
+        for xx in range(624, 630):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BJ: %s props band painted bar at (%d,%d)" % (tag, xx, yy)
+    for yy in range(44, 584):
+        for xx in range(272, 278):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BJ: %s tree band painted bar at (%d,%d)" % (tag, xx, yy)
+# OVERFLOW GATE: the 3-track clip paints NO bar in either small run - zero
+# THUMB/TRACK pixels ANYWHERE in the content band (y < 588 - the status
+# band's plabel is path-dependent per the BB note), and the two frames are
+# BYTE-IDENTICAL there (the wheel events engage nothing: max = 0).
+for tag, t in (("ctrl", sctrl), ("scroll", sscroll)):
+    for yy in range(0, 588):
+        for xx in range(0, 960):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BJ: small %s painted bar colors at (%d,%d)" % (tag, xx, yy)
+for yy in range(0, 588):
+    for xx in range(0, 960):
+        assert px(sctrl, xx, yy) == px(sscroll, xx, yy), \
+            "BJ: small-run wheel changed the content frame at (%d,%d)" % (xx, yy)
+print("bj px ok (thumb 53px top-pinned at scroll=0 across all 4 columns, moved to y=403 at scroll=1, bottom-flush at y=549 at scroll=13; props+tree bands bar-free; small-seed bar-free + content frames identical)")
+PYEOF
+python3 "$WORK/bj_px.py" "$WORK"
+BJP_RC=$?
+set -e
+[ "$BJP_RC" = "0" ] || { echo "FAIL: scenario BJ pixel probe"; exit 1; }
+# DETERMINISM: the bj_scroll rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bj_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBjScroll2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bj.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bjscroll2.out" 2>&1
+cmp "$WORK/runBjScroll/scene_editor.bmp" "$WORK/runBjScroll2/scene_editor.bmp" || { echo "FAIL: scenario BJ BMP not deterministic across runs"; exit 1; }
+echo "scenario BJ green (timeline-pane scrollbar affordance: overflow-gated vertical track+thumb, thumb 53px top-pinned at scroll=0 across all 4 columns, continuity to y=403 at scroll=1, bottom-flush at scroll=13, props+tree bands bar-free (cross-pane gate), small-seed bar-free + content frames byte-identical, doc-neutral on every run, deterministic)"
+
+# ---------------------------------------------------------------
+# Scenario BK (Arc D deepening part 32): PROPS-PANE SCROLLBAR AFFORDANCE -
+# the gap list's carried post-R151 item's second pane (R16 landed prop_scroll
+# wheel-only with NO visible indicator). THE DESIGN mirrors R150's tree
+# affordance VERBATIM here (the props scroll IS vertical - the content column
+# shifts up by scroll * PROP_ROW_H as ONE column, R16): (a) OVERFLOW-GATED -
+# track + thumb paint ONLY when the content column exceeds the painted band
+# (se_prop_scroll_max > 0; NOTE the partial-row corner: 22 props overflow by
+# 10px yet smax floors to 0, so NO bar paints - the wheel cannot move the
+# offset either, there is no position to indicate): few props paint NOTHING
+# (every pre-part-32 frame stays byte-identical - the additive-witness
+# contract; the small-seed probe pins it). (b) PASSIVE indicator - the wheel
+# stays the ONLY scroll input (no thumb-drag gesture, the R150 decision
+# extended verbatim). (c) Geometry: a 6px-wide track at the pane's RIGHT edge
+# minus the 2px margin every property band uses (x = prop_x + prop_w - 8 =
+# 624 at the default layout - the se_tree_sb_x form VERBATIM; unlike the
+# timeline, this margin carries no occupant column), spanning
+# [SE_PROP_ROWS_Y0, SE_LAYOUT_STATUS_Y) = 488px (the fixed painted band).
+# Thumb height proportional to the visible/content PIXEL ratio (track_h^2 /
+# content_h, floor division, 1px fail-safe floor - the se_tree_thumb_h
+# GENERALIZATION: CAP = track_h / ROW_H and content_h = vis * ROW_H make both
+# panes share ONE proportionality law), thumb position proportional to
+# scroll/max_scroll (floor division; scroll = 0 pins the thumb to the band
+# top, scroll = smax pins its bottom flush with the status line). The core's
+# se_props_sb_x / se_props_sb_track_h / se_props_content_h / se_props_thumb_h /
+# se_props_thumb_y getters carry the math (oracle-pinned element-wise; the
+# R138 lesson: integer floor math, never a float round trip; se_props_content_h
+# is ALSO se_prop_scroll_max's denominator now - the clamp and the indicator
+# can never diverge). The bar paints LAST inside the pane (countable on top,
+# over the field glyphs and the hover tint's right margin; the numeric-edit
+# overlay transiently covers it while a field edit is open - the same
+# layering the tree pane's bar accepts) and changes NO row mapping - paint and
+# pick ride the SAME se_prop_row_at_scrolled offset (a press over the bar
+# resolves the field behind it exactly as before). PLAY-LOCK: pure view
+# (renders from existing scroll state; the BF/BG/BH exemption family already
+# pins mid-play scrolling). DOC NEUTRALITY: every run saves byte-identically.
+# AK FLIP NOTE: scenario AK's 30-prop seed is the SAME overflow shape this
+# scenario witnesses (thumb 390px, smax 8) - AK's props-band pixels now carry
+# the bar (justified flip, quantified on BJ's header; AK's assertions survive
+# analyzed + empirically - its probes count ROWHL in the TIMELINE band only).
+# SEED: 3 tracks (at the cap: the timeline pane must NOT overflow - the
+# cross-pane gate witness) + 30 props (smax 8 -> thumb_h = floor(488^2/610) =
+# 390). Small seed (3 tracks + 2 props) witnesses the overflow gate.
+# WITNESSES:
+#   - TOP POSITION (bk_base): at scroll = 0 the thumb occupies y 96..485
+#     (390px) and the track the rest (98px) - position-pinned column probes
+#     + exact pixel counts across ALL SIX bar columns (the continuity
+#     witness's geometric half).
+#   - CONTINUITY (bk_scroll): one 28-point event (dy16=448 -> exactly two rows
+#     at the 14px pitch) moves the thumb top from y=96 to y=120 EXACTLY
+#     (96 + 98*2/8) - the pinned pixel above the new top is TRACK, the one at
+#     the new top is THUMB, and the old top (y=96) is now TRACK (the thumb
+#     left it).
+#   - BOTTOM FLUSH (bk_cap): a single 112-point event (dy16=1792 -> 8 rows,
+#     clamped to smax) pins the thumb bottom flush with the status line
+#     (y 194..583; px(626,583) = THUMB, px(626,193) = TRACK).
+#   - CROSS-PANE GATE: the timeline band (x 952..955) carries ZERO bar pixels
+#     in every overflow frame (the 3-track clip does not overflow - one pane's
+#     bar never leaks into another).
+#   - OVERFLOW GATE (bk_small_ctrl vs bk_small_scroll): the 2-prop column
+#     paints NO bar - zero THUMB/TRACK pixels exist ANYWHERE in the content
+#     band (y < 588) in BOTH runs, and the two frames are BYTE-IDENTICAL there
+#     (the wheel events engage nothing: max = 0 on both panes).
+#   - DOC NEUTRALITY + DETERMINISM: every run saves byte-identically; the
+#     bk_scroll rerun is byte-identical.
+# TEETH (mutation targets, verified red-then-reverted): (1) disable the props
+#   scrollbar render gate in se_r_props -> the bk_base/bk_scroll/bk_cap probes
+#   fire (no THUMB pixels); (2) make se_props_thumb_y ignore the scroll
+#   (return the band top) -> the continuity probe fires (the thumb never
+#   moves); (3) break the thumb geometry (track_h instead of track_h^2/
+#   content_h) -> the count probes fire (thumb fills the whole track, no
+#   track visible). Restore -> green.
+# ---------------------------------------------------------------
+python3 - "$WORK" <<'PYEOF'
+import json, sys
+work = sys.argv[1]
+def skey(t, v):
+    return {"t": t, "v": v}
+def node(name, parent):
+    return {"name": name, "parent": parent, "px": 0.0, "py": 0.0, "pz": 0.0, "qx": 0.0, "qy": 0.0, "qz": 0.0, "qw": 1.0, "has_body": False, "body_half": 0.5, "body_grav": 1.0, "body_trigger": False, "lc_flags": 0, "mesh": -1}
+# 3 tracks (at the cap: the timeline pane must NOT overflow - the cross-pane
+# gate witness) + 30 props (smax 8; the AK seed's prop shape).
+channels = ["px", "py", "pz"]
+tracks = [{"channel": c, "keys": [skey(0.0, 0.0)], "qkeys": []} for c in channels]
+props = [{"node": 0, "key": "p%d" % i, "value": float(i)} for i in range(30)]
+doc = {"version": 3, "nodes": [node("A", "")], "statics": [], "boxes": [], "name": "", "notes": "", "props": props,
+       "anims": [{"node": "A", "name": "walk", "duration": 2.0, "is_loop": False, "tracks": tracks}]}
+with open(work + "/seed_bk.json", "w") as f:
+    json.dump(doc, f, separators=(",", ":"))
+# Small seed: 3 tracks + 2 props (no overflow on either pane).
+sprops = [{"node": 0, "key": "p%d" % i, "value": float(i)} for i in range(2)]
+sdoc = {"version": 3, "nodes": [node("A", "")], "statics": [], "boxes": [], "name": "", "notes": "", "props": sprops,
+        "anims": [{"node": "A", "name": "walk", "duration": 2.0, "is_loop": False, "tracks": tracks}]}
+with open(work + "/seed_bks30.json", "w") as f:
+    json.dump(sdoc, f, separators=(",", ":"))
+print("seed_bk.json (3-track clip + 30 props) + seed_bks30.json (3 tracks + 2 props) written")
+PYEOF
+{ echo "select 0"; echo "save $WORK/runBkBase/BK_BASE"; } > "$WORK/bk_base.script"
+{ echo "select 0"; echo "scroll 400 300 448"; echo "save $WORK/runBkScroll/BK_SCROLL"; } > "$WORK/bk_scroll.script"
+{ echo "select 0"; echo "scroll 400 300 1792"; echo "save $WORK/runBkCap/BK_CAP"; } > "$WORK/bk_cap.script"
+{ echo "select 0"; echo "save $WORK/runBkSmallCtrl/BK_SCTRL"; } > "$WORK/bk_small_ctrl.script"
+{ echo "select 0"; echo "scroll 400 300 448"; echo "scroll 800 400 352"; echo "save $WORK/runBkSmallScroll/BK_SSCROLL"; } > "$WORK/bk_small_scroll.script"
+mkdir -p "$WORK/runBkBase" "$WORK/runBkScroll" "$WORK/runBkCap" "$WORK/runBkSmallCtrl" "$WORK/runBkSmallScroll" "$WORK/runBkScroll2"
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bk_base.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBkBase" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bk.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bkbase.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bk_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBkScroll" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bk.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bkscroll.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bk_cap.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBkCap" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bk.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bkcap.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bk_small_ctrl.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBkSmallCtrl" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bks30.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bksmallctrl.out" 2>&1
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bk_small_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBkSmallScroll" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bks30.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bksmallscroll.out" 2>&1
+for f in bkbase bkscroll bkcap bksmallctrl bksmallscroll; do
+    grep -q "^\[se] checks green" "$WORK/$f.out" || { echo "FAIL: scenario BK $f not green"; tail -5 "$WORK/$f.out"; exit 1; }
+done
+# --- MARKER WITNESSES ---
+grep -q "^\[se] scroll props=2 max=8" "$WORK/bkscroll.out" || { echo "FAIL: BK scroll marker missing"; exit 1; }
+grep -q "^\[se] scroll props=8 max=8" "$WORK/bkcap.out" || { echo "FAIL: BK cap marker missing"; exit 1; }
+grep -q "^\[se] scroll props=0 max=0" "$WORK/bksmallscroll.out" || { echo "FAIL: BK small-run props max=0 marker missing"; exit 1; }
+grep -q "^\[se] scroll tl=0 max=0" "$WORK/bksmallscroll.out" || { echo "FAIL: BK small-run tl max=0 marker missing"; exit 1; }
+# --- DOC NEUTRALITY (the bar is a view op; the scroll is a view op) ---
+cmp "$WORK/runBkBase/BK_BASE" "$WORK/runBkScroll/BK_SCROLL" || { echo "FAIL: BK scroll mutated the doc"; exit 1; }
+cmp "$WORK/runBkBase/BK_BASE" "$WORK/runBkCap/BK_CAP" || { echo "FAIL: BK cap run mutated the doc"; exit 1; }
+cmp "$WORK/runBkSmallCtrl/BK_SCTRL" "$WORK/runBkSmallScroll/BK_SSCROLL" || { echo "FAIL: BK small-scroll mutated the doc"; exit 1; }
+# --- PIXEL PROBES ---
+cat > "$WORK/bk_px.py" <<'PYEOF'
+import struct, sys
+work = sys.argv[1]
+def read_bmp(path):
+    data = open(path, 'rb').read()
+    off = struct.unpack('<I', data[10:14])[0]
+    w = struct.unpack('<i', data[18:22])[0]
+    h = struct.unpack('<i', data[22:26])[0]
+    row = (w * 3 + 3) // 4 * 4
+    return data, off, w, h, row
+def px(t, x, y):
+    data, off, w, h, row = t
+    b = off + (h - 1 - y) * row
+    i = b + x * 3
+    return (data[i + 2], data[i + 1], data[i])
+THUMB = (95, 105, 125)
+TRACK = (16, 17, 22)
+PANEL = (30, 33, 42)
+base = read_bmp(work + "/runBkBase/scene_editor.bmp")
+scroll = read_bmp(work + "/runBkScroll/scene_editor.bmp")
+cap = read_bmp(work + "/runBkCap/scene_editor.bmp")
+sctrl = read_bmp(work + "/runBkSmallCtrl/scene_editor.bmp")
+sscroll = read_bmp(work + "/runBkSmallScroll/scene_editor.bmp")
+# TOP POSITION (scroll = 0): thumb y 96..485 (390px), track y 486..583 (98px).
+assert px(base, 626, 96) == THUMB, "BK: thumb missing at the band top (scroll=0)"
+assert px(base, 626, 485) == THUMB, "BK: thumb bottom missing at y=485"
+assert px(base, 626, 486) == TRACK, "BK: track missing below the thumb (scroll=0)"
+assert px(base, 626, 583) == TRACK, "BK: track missing at the band bottom (scroll=0)"
+nthb = sum(1 for y in range(96, 584) if px(base, 626, y) == THUMB)
+ntrk = sum(1 for y in range(96, 584) if px(base, 626, y) == TRACK)
+assert nthb == 390, "BK: thumb height wrong at scroll=0 (%d != 390)" % nthb
+assert ntrk == 98, "BK: track height wrong at scroll=0 (%d != 98)" % ntrk
+# FULL-COLUMN consistency: all six bar columns (624..629) carry the same thumb.
+for xx in range(624, 630):
+    c = sum(1 for y in range(96, 584) if px(base, xx, y) == THUMB)
+    assert c == 390, "BK: bar column %d thumb count %d != 390" % (xx, c)
+# CONTINUITY (scroll = 2): the thumb top moves 96 -> 120 EXACTLY (96 + 98*2/8).
+assert px(scroll, 626, 120) == THUMB, "BK: thumb did not land at y=120 (scroll=2)"
+assert px(scroll, 626, 119) == TRACK, "BK: track missing above the moved thumb"
+assert px(scroll, 626, 96) == TRACK, "BK: the old thumb top did not become track"
+# BOTTOM FLUSH (scroll = 8): thumb y 194..583, bottom flush with the status line.
+assert px(cap, 626, 194) == THUMB, "BK: thumb did not land at y=194 (scroll=8)"
+assert px(cap, 626, 193) == TRACK, "BK: track missing above the bottom-flush thumb"
+assert px(cap, 626, 583) == THUMB, "BK: thumb not flush with the status line"
+# CROSS-PANE GATE: the timeline band carries ZERO bar pixels in every overflow
+# frame (the 3-track clip does not overflow).
+for tag, t in (("base", base), ("scroll", scroll), ("cap", cap)):
+    for yy in range(396, 550):
+        for xx in range(952, 956):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BK: %s timeline band painted bar at (%d,%d)" % (tag, xx, yy)
+# OVERFLOW GATE: the 2-prop column paints NO bar in either small run - zero
+# THUMB/TRACK pixels ANYWHERE in the content band (y < 588 - the status
+# band's plabel is path-dependent per the BB note), and the two frames are
+# BYTE-IDENTICAL there (the wheel events engage nothing: max = 0).
+for tag, t in (("ctrl", sctrl), ("scroll", sscroll)):
+    for yy in range(0, 588):
+        for xx in range(0, 960):
+            p = px(t, xx, yy)
+            assert p != THUMB and p != TRACK, "BK: small %s painted bar colors at (%d,%d)" % (tag, xx, yy)
+for yy in range(0, 588):
+    for xx in range(0, 960):
+        assert px(sctrl, xx, yy) == px(sscroll, xx, yy), \
+            "BK: small-run wheel changed the content frame at (%d,%d)" % (xx, yy)
+print("bk px ok (thumb 390px top-pinned at scroll=0 across all 6 columns, moved to y=120 at scroll=2, bottom-flush at y=583 at scroll=8; timeline band bar-free (cross-pane gate); small-seed bar-free + content frames identical)")
+PYEOF
+python3 "$WORK/bk_px.py" "$WORK"
+BKP_RC=$?
+set -e
+[ "$BKP_RC" = "0" ] || { echo "FAIL: scenario BK pixel probe"; exit 1; }
+# DETERMINISM: the bk_scroll rerun byte-identical.
+NIUBEE_SCENE_EDITOR_SCRIPT="$WORK/bk_scroll.script" NIUBEE_SCENE_EDITOR_OUT="$WORK/runBkScroll2" NIUBEE_SCENE_EDITOR_SCENE="$WORK/seed_bk.json" NIUBEE_SCENE_EDITOR_STRICT=1 "$APP" > "$WORK/bkscroll2.out" 2>&1
+cmp "$WORK/runBkScroll/scene_editor.bmp" "$WORK/runBkScroll2/scene_editor.bmp" || { echo "FAIL: scenario BK BMP not deterministic across runs"; exit 1; }
+echo "scenario BK green (props-pane scrollbar affordance: overflow-gated vertical track+thumb, thumb 390px top-pinned at scroll=0 across all 6 columns, continuity to y=120 at scroll=2, bottom-flush at scroll=8, timeline band bar-free (cross-pane gate), small-seed bar-free + content frames byte-identical, doc-neutral on every run, deterministic)"

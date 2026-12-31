@@ -15214,3 +15214,121 @@ int nh3d_shadow_render_skin_at(const Nh3dHost *h, int clear_first, int slot) {
     wgpuQueueSubmit(h->queue, 1, &cmd);
     return 0;
 }
+
+/// Arc C deepening part 26 (skinned CASCADE caster): the slot-0 wrapper over
+/// nh3d_shadow_cascade_render_skin_at (the R108 wrapper pattern verbatim). See
+/// the header's part-26 section for the FULL contract record (the P0 verdicts:
+/// the static cascade caster's per-range loop over g_3d_shubc/g_3d_shviewc +
+/// the band view-proj; the skin vout's compatibility - the SAME stride-8 f32
+/// layout the shadow pipeline fetches, so the cascade path's vertex source
+/// swaps exactly as the single-map path did in part 25; the ZERO buffer-layout
+/// ripple - the per-range uniform/bind-group/view resources all exist since
+/// round 109 and vertex/index buffers ride SetVertexBuffer/SetIndexBuffer).
+int nh3d_shadow_cascade_render_skin(const Nh3dHost *h, int clear_first) {
+    return nh3d_shadow_cascade_render_skin_at(h, clear_first, 0);
+}
+
+/// Arc C deepening part 26 (skinned CASCADE caster): render the skinning
+/// COMPUTE lane's output into ONE slot's TWO cascade range targets from THAT
+/// slot's light POV as a depth caster - the cascade counterpart of the part-25
+/// skinned-as-caster. Shape: the part-25 skinned caster's depth-only pass (the
+/// VERTEX SOURCE g_3d_skin_vout - Storage|VERTEX|COPY_SRC; stride-8 f32,
+/// skinned pos3 @offset 0, the shadow pipeline's Float32x3 @0 / stride-32
+/// fetch consumes it DIRECTLY - plus the INDEX SOURCE g_3d_skin_ib) wrapped in
+/// the STATIC cascade caster's per-range loop (nh3d_shadow_cascade_render_at's
+/// structure): per range r, the band view-proj over the band-extended z-range
+/// lands in the range's DEDICATED 64B uniform g_3d_shubc[slot][r]; the range's
+/// render bind group g_3d_shbgc[slot][r] binds it on the SHARED fragment-less
+/// pipeline layout; the range's view g_3d_shviewc[slot][r] (Depth32Float - the
+/// SAME format as the pipeline's depth-stencil state) is the pass's depth
+/// attachment. NO new buffer/shader/pipeline/bind-group layout (the part-25
+/// zero-ripple finding carries over verbatim). ORDERING: vout holds the LAST
+/// POSE'S output; the PRE-POSE refusal below enforces the precondition and the
+/// cross-submit dependency rides the queue ordering + wgpu v29's submit-time
+/// barrier insertion (the part-25 contract - ONE pose feeds BOTH ranges; the
+/// view-proj is PER-RANGE, the vertex source is pose-stable). Each range is a
+/// separate depth-only submit through the SHARED pipeline with the range's
+/// DEDICATED uniform + bind group; `clear_first` clears EACH range's target
+/// independently (the static cascade caster's per-range clear policy extended
+/// to the single-mesh form). The encode window carries the R127 gate (a dirty
+/// Finish releases the handle and NEVER submits - the missing-VERTEX/INDEX-
+/// usage class cannot fire here by construction: vout/ib carry the load-
+/// bearing usage flags since part 5, PROVEN by the part-25 render lane's every
+/// witness). Fail-closed BEFORE any GPU work: NULL host/device/queue,
+/// clear_first outside {0,1}, slot out of range, lane NOT LIVE (pre-setup U2),
+/// PRE-POSE U2. Returns 0 when the skinned mesh rendered into ALL ranges, 1 on
+/// first failure or unready host. Single-threaded-main assumption matches the
+/// module.
+int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int slot) {
+    if (h == NULL || h->device == NULL || h->queue == NULL) return 1;
+    if (clear_first != 0 && clear_first != 1) return 1;
+    // Slot validation BEFORE any GPU work (fail closed; the R108 form).
+    if (slot < 0 || slot >= NH3D_MAX_SHADOW_LIGHTS) return 1;
+    if (g_3d_skin_vin == NULL) return 1;   // lane not live (U2 precedent)
+    if (g_3d_skin_nj == 0) return 1;       // pre-pose (U2 precedent)
+    if (!nh3d_ensure(h)) return 1;         // standard draw-prerequisite class
+    if (slot == 0) {
+        if (!nh3d_shadow_ensure(h)) return 1;
+    } else {
+        if (!nh3d_shadow_ensure_slot1(h)) return 1;
+    }
+    if (!nh3d_shadow_ensure_cascade(h, slot)) return 1;
+    // The split derives from the slot's CURRENT state at call time (one source
+    // of truth - the static cascade caster's contract verbatim; a later volume
+    // set retunes it automatically).
+    float mid, band;
+    nh3d_cascade_split(g_3d_shl_near[slot], g_3d_shl_far[slot],
+                       g_3d_shl_casc_blend[slot], &mid, &band);
+    // Range 0: [near, mid + band]; range 1: [mid - band, far] (the OVERLAP
+    // extension - both maps cover the whole blend band; the static caster's
+    // range geometry verbatim).
+    float rzn[NH3D_CASCADE_RANGES], rzf[NH3D_CASCADE_RANGES];
+    rzn[0] = g_3d_shl_near[slot];
+    rzf[0] = mid + band;
+    rzn[1] = mid - band;
+    rzf[1] = g_3d_shl_far[slot];
+    for (int r = 0; r < NH3D_CASCADE_RANGES; r++) {
+        float vp[16];
+        nh3d_shadow_band_viewproj_at(slot, rzn[r], rzf[r], vp);
+        // Written once per range; identical for the single skinned mesh. The
+        // DEDICATED per-range uniform (the R103 cross-lane-reuse lesson - the
+        // static caster's shape verbatim).
+        wgpuQueueWriteBuffer(h->queue, g_3d_shubc[slot][r], 0, vp, 64u);
+        // Encode: ONE depth-only pass per range (the part-25 skinned caster's
+        // verified shape - colorAttachmentCount 0, Depth32Float attachment,
+        // clear/load per clear_first, clear value 1.0) with the vout vertex
+        // source + the lane's index buffer over the SHARED pipeline.
+        int genE = nh3d_error_gen();
+        WGPUCommandEncoderDescriptor ced = WGPU_COMMAND_ENCODER_DESCRIPTOR_INIT;
+        WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(h->device, &ced);
+        if (enc == NULL) return 1;
+        WGPURenderPassDepthStencilAttachment dsa = WGPU_RENDER_PASS_DEPTH_STENCIL_ATTACHMENT_INIT;
+        dsa.view = g_3d_shviewc[slot][r];
+        dsa.depthLoadOp = clear_first ? WGPULoadOp_Clear : WGPULoadOp_Load;
+        dsa.depthStoreOp = WGPUStoreOp_Store;
+        dsa.depthClearValue = 1.0f;
+        WGPURenderPassDescriptor rpd = WGPU_RENDER_PASS_DESCRIPTOR_INIT;
+        rpd.colorAttachmentCount = 0;      // depth-only pass (verified on real Metal)
+        rpd.colorAttachments = NULL;
+        rpd.depthStencilAttachment = &dsa;
+        WGPURenderPassEncoder rp = wgpuCommandEncoderBeginRenderPass(enc, &rpd);
+        if (rp == NULL) { wgpuCommandEncoderRelease(enc); return 1; }
+        wgpuRenderPassEncoderSetPipeline(rp, g_3d_shpipe);
+        wgpuRenderPassEncoderSetBindGroup(rp, 0, g_3d_shbgc[slot][r], 0, NULL);
+        wgpuRenderPassEncoderSetIndexBuffer(rp, g_3d_skin_ib, WGPUIndexFormat_Uint16, 0, (size_t)g_3d_skin_ni * sizeof(uint16_t));
+        wgpuRenderPassEncoderSetVertexBuffer(rp, 0, g_3d_skin_vout, 0, (size_t)g_3d_skin_nv * 32u);
+        wgpuRenderPassEncoderDrawIndexed(rp, (uint32_t)g_3d_skin_ni, 1, 0, 0, 0);
+        wgpuRenderPassEncoderEnd(rp);
+        WGPUCommandBufferDescriptor cbd = WGPU_COMMAND_BUFFER_DESCRIPTOR_INIT;
+        WGPUCommandBuffer cmd = wgpuCommandEncoderFinish(enc, &cbd);
+        // ENCODE-WINDOW GATE (the R127 discipline: a dirty Finish releases the
+        // handle and NEVER submits it - the part-25 matrix shows the capturable
+        // classes fire HERE with a NON-NULL cmd).
+        if (cmd == NULL || nh3d_error_gen() != genE) {
+            if (cmd != NULL) wgpuCommandBufferRelease(cmd);
+            return 1;
+        }
+        wgpuQueueSubmit(h->queue, 1, &cmd);
+    }
+    return 0;
+}

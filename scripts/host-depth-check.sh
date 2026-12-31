@@ -2828,6 +2828,13 @@ extern int nh3d_shadow_cascade_render_at_3d(const float *verts, uint64_t nv, con
                                             int clear_first, int slot);
 extern int nh3d_shadow_cascade_readback_3d(float *out, uint64_t max_samples, int range);
 extern int nh3d_shadow_cascade_readback_at_3d(float *out, uint64_t max_samples, int slot, int range);
+// Arc C deepening part 26 (skinned CASCADE caster): the cascade counterpart of
+// the part-25 skinned-as-caster entries (wrapper + slot-indexed form + the
+// NULL-host core form for the refusal test only - the cast-compatible core
+// declaration pattern above).
+extern int nh3d_shadow_cascade_render_skin_3d(int clear_first);
+extern int nh3d_shadow_cascade_render_skin_at_3d(int clear_first, int slot);
+extern int nh3d_shadow_cascade_render_skin(const void *h, int clear_first);
 // Arc C user-editable shaders: the user-shader surface + the engine-wide
 // uncaptured-error counter (the Phase-0 fail-closed gate signal; exported by
 // render3d_common.c - the harness reads it to prove the capture fired and the
@@ -13546,6 +13553,190 @@ int main(int argc, char **argv) {
     CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKC6 bias restore rc");
     CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "SKC6 resolution restore rc");
     CHECK(nh3d_error_gen() == skcgen0, "SKC6 error counter unchanged across the whole section");
+
+    // ========================================================================
+    // SECTION SKD (Arc C deepening part 26): SKINNED CASCADE CASTER - the
+    // skinning lane enters the CASCADE range maps. Runs LAST (R101-R135
+    // neutrality convention). THE STANDING GAP post-R151 ("the CASCADE range
+    // maps are NOT covered by this entry - a skinned cascade caster is a
+    // documented follow-up") closes here: the compute-written vout buffer
+    // binds as the vertex source DIRECTLY into the SHARED fragment-less
+    // depth-only shadow pipeline, wrapped in the STATIC cascade caster's
+    // per-range loop (per range r: the band view-proj over the band-extended
+    // z-range lands in the range's DEDICATED 64B uniform g_3d_shubc[slot][r];
+    // the range's bind group g_3d_shbgc[slot][r] binds it; the range's view
+    // g_3d_shviewc[slot][r] is the depth attachment). The buffer-layout ripple
+    // is ZERO (the part-25 finding carries over: vertex/index buffers ride
+    // SetVertexBuffer/SetIndexBuffer, NOT the bind group; vout's stride-8 f32
+    // layout IS the shadow pipeline's Float32x3 @0 / stride-32 fetch). ORDERING:
+    // vout holds the LAST POSE'S output (the PRE-POSE U2 refusal enforces the
+    // precondition); ONE pose feeds BOTH ranges (the view-proj is PER-RANGE,
+    // the vertex source is pose-stable). LIGHT CONVENTION: the documented
+    // default (L = normalize(0.25,0.25,1) toward the light, eye L*24 -> origin,
+    // ortho half 8 / near 8 / far 40). SKD0 restores the standing knob defaults
+    // defensively (idempotent same-value sets) AND pins the cascade blend to the
+    // engine default 0.5 (the split oracle below derives from it). Atlas state:
+    // the standing tile atlas is LIVE and the material state is the DEFAULT per
+    // the BE/SKC restores; SKD runs NO main-pipeline draw, so neither rides.
+    // Schedule: SKD0 hygiene + defensive restore + the INDEPENDENT closed-form
+    //    cascade-split port. SKD1 IDENTITY-POSE CASCADE CAST (the quad at
+    //    (0,0,-2) has view depth ~25.94 under the default light -> it lands in
+    //    RANGE 1 [mid-band, far]; its OWN center texel matches the RANGE-1
+    //    band-extended oracle; range 0 [near, mid+band] clips the quad ENTIRELY
+    //    -> all-lit EXACTLY - TEETH: a shared/wrong view-proj would draw the
+    //    quad into range 0). SKD2 DISPLACED-POSE DISCRIMINATION (bone0
+    //    translates (0,0,-2) -> the NEW center texel matches the z=-4 band
+    //    oracle AND the moved signature holds; TEETH: a bind-pose (vin) or
+    //    stale-vout consumption leaves the map UNCHANGED -> the new-texel oracle
+    //    fires). SKD3 DETERMINISM (re-render element-wise identical). SKD4
+    //    refusal battery (NULL host / slot out of range / clear_first=2 / pre-
+    //    pose U2 after a re-setup; counter unchanged). SKD5 terminal hygiene.
+    // ========================================================================
+
+    // SKD0. hygiene: counter baseline + gi passthrough + the DEFENSIVE default
+    // restore (slot 0's light/volume/bias/resolution - idempotent same-value
+    // sets) + the ROUTING hygiene (the SKC0 shape: PBR/pcf/cascade/user/mrt all
+    // OFF) + the cascade blend pinned to the engine default 0.5 (the split
+    // oracle below derives from it; the residual from SKC0 was 0.75).
+    int skdgen0 = nh3d_error_gen();
+    nh_set_gi(1.0f);
+    float skdnrm = sqrtf(0.0625f + 0.0625f + 1.0f);
+    const float skdL[3] = { 0.25f / skdnrm, 0.25f / skdnrm, 1.0f / skdnrm };
+    CHECK(nh3d_shadow_set_light_3d(skdL) == 0, "SKD0 light default restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "SKD0 volume default restore rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKD0 bias default restore rc");
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "SKD0 resolution default restore rc");
+    CHECK(nh3d_set_material_pbr_3d(0) == 0, "SKD0 PBR off rc");
+    CHECK(nh3d_shadow_set_pcf_3d(0, 1.0f) == 0, "SKD0 pcf off rc");
+    CHECK(nh3d_shadow_set_cascade_3d(0, 0.5f) == 0, "SKD0 cascade off + blend 0.5 rc");
+    CHECK(nh3d_use_user_shader_3d(0) == 0, "SKD0 user off rc");
+    CHECK(nh3d_use_mrt_3d(0) == 0, "SKD0 mrt off rc");
+
+    // The INDEPENDENT closed-form cascade-split port (nh3d_cascade_split's n=2
+    // formula, the CPU-lane precedent's cascade_split_distances): uni = the
+    // uniform midpoint, lg = the logarithmic midpoint, mid = uni + (lg-uni)*
+    // blend, band = NH3D_CASCADE_BLEND_FRAC * min(mid-near, far-mid). Ranges:
+    // [near, mid+band] / [mid-band, far] (the OVERLAP extension). With near=8,
+    // far=40, blend=0.5 the figures are printed below (measured-then-pinned).
+    float skdmid, skdband;
+    {
+        float skdzn = 8.0f, skdzf = 40.0f, skdblend = 0.5f;
+        float uni = skdzn + (skdzf - skdzn) * 0.5f;
+        float lg = skdzn * sqrtf(skdzf / skdzn);
+        float m = uni + (lg - uni) * skdblend;
+        float s0 = m - skdzn, s1 = skdzf - m;
+        float mn = (s0 < s1) ? s0 : s1;
+        skdmid = m;
+        skdband = 0.05f * mn;   // NH3D_CASCADE_BLEND_FRAC
+    }
+    float skdrzn0 = 8.0f, skdrzf0 = skdmid + skdband;
+    float skdrzn1 = skdmid - skdband, skdrzf1 = 40.0f;
+    printf("[hdcheck] SKD0 split mid=%.6f band=%.6f r0=[%.6f,%.6f] r1=[%.6f,%.6f]\n",
+           (double)skdmid, (double)skdband, (double)skdrzn0, (double)skdrzf0,
+           (double)skdrzn1, (double)skdrzf1);
+
+    // The SKD geometry: ONE quad centered (0,0,-2), half-size 0.5 (the add_quad
+    // contract: CCW seen from +Z, front face - the shadow pipeline's Back/CCW
+    // cull keeps it a caster). Single bone0 w=1, identity inverse-bind. The pose
+    // pair: identity (vout == vin bit-exact) and T(0,0,-2) (column-major m[14] =
+    // tz - the SK/SKC convention).
+    enum { SKD_NV = 4, SKD_NI = 6, SKD_NJ = 1 };
+    static float skdverts[SKD_NV * 8], skdattrs[SKD_NV * 8], skdinvbind[SKD_NJ * 16];
+    static uint16_t skdidx[SKD_NI];
+    static float skdpose_id[SKD_NJ * 16], skdpose_t[SKD_NJ * 16];
+    add_quad(skdverts, skdidx, 0, 0, -2.0f, 0.5f, 0);
+    memset(skdattrs, 0, sizeof(skdattrs));
+    for (int k = 0; k < SKD_NV; k++) skdattrs[k * 8] = 1.0f;   // bone0 w=1
+    memset(skdinvbind, 0, sizeof(skdinvbind));
+    skdinvbind[0] = skdinvbind[5] = skdinvbind[10] = skdinvbind[15] = 1.0f;
+    memset(skdpose_id, 0, sizeof(skdpose_id));
+    skdpose_id[0] = skdpose_id[5] = skdpose_id[10] = skdpose_id[15] = 1.0f;
+    memset(skdpose_t, 0, sizeof(skdpose_t));
+    skdpose_t[0] = skdpose_t[5] = skdpose_t[10] = 1.0f;
+    skdpose_t[14] = -2.0f;   // translation (0,0,-2): row 2, col 3 -> m[4*3+2]
+
+    CHECK(nh3d_compute_skin_setup_3d(skdverts, SKD_NV, skdattrs, skdinvbind, SKD_NJ, skdidx, SKD_NI) == 0, "SKD setup rc");
+
+    // SKD1. IDENTITY-POSE CASCADE CAST: render BOTH ranges (clear_first=1), read
+    // each back. The quad's view depth (~25.94) lands in RANGE 1; range 0 clips
+    // it entirely. Range 1's own center texel must match the RANGE-1 band-
+    // extended oracle; range 1's footprint non-trivial but small; range 0 all-
+    // lit EXACTLY (the per-range band mapping's discrimination teeth).
+    CHECK(nh3d_compute_skin_pose_3d(skdpose_id, SKD_NJ) == 0, "SKD1 pose id rc");
+    CHECK(nh3d_shadow_cascade_render_skin_3d(1) == 0, "SKD1 skin cascade render rc");
+    static float skdr0[512 * 512], skdr1[512 * 512];
+    int skdn0 = nh3d_shadow_cascade_readback_3d(skdr0, (uint64_t)(512 * 512), 0);
+    int skdn1 = nh3d_shadow_cascade_readback_3d(skdr1, (uint64_t)(512 * 512), 1);
+    CHECK(skdn0 == 512 * 512, "SKD1 range 0 readback count");
+    CHECK(skdn1 == 512 * 512, "SKD1 range 1 readback count");
+    int skd_c1 = sh_texel_v(skdL, 0.0f, 0.0f, -2.0f, 8.0f);
+    float skd_ke1 = sh_expected_depth_v(skdL, 0.0f, 0.0f, -2.0f, skdrzn1, skdrzf1);
+    int skd_non1 = 0;
+    for (int i = 0; i < 512 * 512; i++) { if (skdr1[i] < 1.0f) skd_non1++; }
+    int skd_non0 = 0;
+    for (int i = 0; i < 512 * 512; i++) { if (skdr0[i] < 1.0f) skd_non0++; }
+    printf("[hdcheck] SKD1 r1center=%.9f want=%.9f r1nonlit=%d r0nonlit=%d\n",
+           (double)skdr1[skd_c1], (double)skd_ke1, skd_non1, skd_non0);
+    CHECK(fabsf(skdr1[skd_c1] - skd_ke1) <= 0.002f, "SKD1 range 1: center texel matches the band-extended oracle");
+    CHECK(skd_non1 > 0 && skd_non1 < 512 * 512 / 4, "SKD1 range 1 footprint non-trivial but small (a single quad)");
+    CHECK(skd_non0 == 0, "SKD1 range 0: the quad clips out ENTIRELY (per-range band mapping; a shared view-proj would fire this)");
+
+    // SKD2. DISPLACED-POSE DISCRIMINATION (THE TEETH): bone0 translates
+    // (0,0,-2) -> the skinned quad's center lands at z=-4 (view depth ~27.88,
+    // still range 1); its OWN center texel (a DIFFERENT light-space texel - the
+    // displacement is along world Z, NOT the light ray) must match the z=-4 band
+    // oracle AND the moved signature |new - old| > 0.01 holds. TEETH: (a) an
+    // entry consuming the BIND POSE (vin) instead of the compute output (vout)
+    // leaves the quad at z=-2 -> the new texel reads the cleared 1.0 -> the
+    // oracle fires; (b) a stale vout (no re-pose) fails the SAME way; (c) the
+    // old texel no longer holding the identity depth pins that the map moved.
+    CHECK(nh3d_compute_skin_pose_3d(skdpose_t, SKD_NJ) == 0, "SKD2 pose t rc");
+    CHECK(nh3d_shadow_cascade_render_skin_3d(1) == 0, "SKD2 skin cascade render rc");
+    static float skdr2[512 * 512];
+    int skdn2 = nh3d_shadow_cascade_readback_3d(skdr2, (uint64_t)(512 * 512), 1);
+    CHECK(skdn2 == 512 * 512, "SKD2 range 1 readback count");
+    int skd_c2 = sh_texel_v(skdL, 0.0f, 0.0f, -4.0f, 8.0f);
+    float skd_ke2 = sh_expected_depth_v(skdL, 0.0f, 0.0f, -4.0f, skdrzn1, skdrzf1);
+    printf("[hdcheck] SKD2 newtexel=%.9f want(z=-4)=%.9f old-now=%.9f id-was=%.9f\n",
+           (double)skdr2[skd_c2], (double)skd_ke2, (double)skdr2[skd_c1], (double)skdr1[skd_c1]);
+    CHECK(fabsf(skdr2[skd_c2] - skd_ke2) <= 0.002f, "SKD2 displaced-pose cast: the NEW center texel matches the z=-4 band oracle");
+    CHECK(fabsf(skdr2[skd_c2] - skdr1[skd_c1]) > 0.01f, "SKD2 shadow MOVED with the pose (not bind-pose/stale-vout)");
+
+    // SKD3. DETERMINISM: re-render (still pose_t) -> element-wise identical
+    // readback to SKD2's range-1 snapshot (one writer per element, fixed loop
+    // order, no atomics - the compute lane's determinism contract).
+    CHECK(nh3d_shadow_cascade_render_skin_3d(1) == 0, "SKD3 re-render rc");
+    static float skdr3[512 * 512];
+    int skdn3 = nh3d_shadow_cascade_readback_3d(skdr3, (uint64_t)(512 * 512), 1);
+    CHECK(skdn3 == 512 * 512, "SKD3 readback count");
+    int skd3diff = 0;
+    for (int i = 0; i < 512 * 512; i++) { if (skdr3[i] != skdr2[i]) skd3diff++; }
+    printf("[hdcheck] SKD3 determinism diff=%d\n", skd3diff);
+    CHECK(skd3diff == 0, "SKD3 determinism: re-render ELEMENT-WISE IDENTICAL");
+
+    // SKD4. refusal battery + no-mutation (counter must not move): the NULL-host
+    // core form, the out-of-range slots, clear_first outside {0,1}, and the
+    // PRE-POSE U2 form (a re-setup resets the pose state -> the entry refuses
+    // until a fresh pose; it never casts undefined skinned content).
+    int skdgen4 = nh3d_error_gen();
+    CHECK(nh3d_shadow_cascade_render_skin(NULL, 1) == 1, "SKD4 NULL host refused (core)");
+    CHECK(nh3d_shadow_cascade_render_skin_at_3d(1, -1) == 1, "SKD4 slot -1 refused");
+    CHECK(nh3d_shadow_cascade_render_skin_at_3d(1, 2) == 1, "SKD4 slot 2 refused");
+    CHECK(nh3d_shadow_cascade_render_skin_3d(2) == 1, "SKD4 clear_first=2 refused");
+    CHECK(nh3d_compute_skin_setup_3d(skdverts, SKD_NV, skdattrs, skdinvbind, SKD_NJ, skdidx, SKD_NI) == 0, "SKD4 re-setup rc");
+    CHECK(nh3d_shadow_cascade_render_skin_3d(1) == 1, "SKD4 pre-pose refused (U2 form)");
+    CHECK(nh3d_compute_skin_pose_3d(skdpose_id, SKD_NJ) == 0, "SKD4 re-pose rc");
+    CHECK(nh3d_shadow_cascade_render_skin_3d(1) == 0, "SKD4 post-re-pose accepted");
+    CHECK(nh3d_error_gen() == skdgen4, "SKD4 refusals left the counter unchanged");
+
+    // SKD5. terminal hygiene: the standing knob defaults restored (the SKD0
+    // shape - idempotent) + the counter still at the SKD0 baseline (the whole
+    // section's GPU windows left it untouched on the clean path).
+    CHECK(nh3d_shadow_set_light_3d(skdL) == 0, "SKD5 light restore rc");
+    CHECK(nh3d_shadow_set_volume_3d(8.0f, 8.0f, 40.0f) == 0, "SKD5 volume restore rc");
+    CHECK(nh3d_shadow_set_bias_3d(0.002f) == 0, "SKD5 bias restore rc");
+    CHECK(nh3d_shadow_set_resolution_3d(512) == 0, "SKD5 resolution restore rc");
+    CHECK(nh3d_error_gen() == skdgen0, "SKD5 error counter unchanged across the whole section");
 
     if (g_fails != 0) { printf("[hdcheck] %d failure(s)\n", g_fails); return 1; }
     printf("[hdcheck] checks green\n");

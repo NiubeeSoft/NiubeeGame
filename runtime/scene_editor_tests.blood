@@ -9463,3 +9463,155 @@ test "scene-editor: se_tree scrollbar geometry - thumb proportionality, bounds, 
         v2 = v2 + 1u64
     }
 }
+
+test "scene-editor: se_tl scrollbar geometry - thumb proportionality, bounds, endpoint flush, sb x position" {
+    // Arc D deepening part 32: the TIMELINE pane's affordance geometry -
+    // integer-exact floor division (the R138 lesson: pin the TRUE invariant,
+    // never a float round trip). Track height = min(CAP * ROW_H, pane_bottom
+    // - row_y) = 154 at the default layout (tl_h - 56 = 180 > 154, the band
+    // wins exactly).
+    let lay = se_layout_default()
+    assert se_tl_sb_track_h(lay) == 154u64
+    assert se_tl_sb_track_h(lay) == SE_TL_MAX_ROWS * SE_TL_ROW_H
+    // Default-layout x: tl_x 640 + tl_w 316 - 4px width = 952 (flush with the
+    // pane's right edge - the additive-pip column occupies the tree-style
+    // margin column, the documented SE_TL_SB_W deviation).
+    assert SE_TL_SB_W == 4u64
+    assert se_tl_sb_x(lay) == 952u64
+    // Thumb heights: proportional to visible/capacity, 0 = don't paint.
+    assert se_tl_thumb_h(7u64, lay) == 0u64    // fits the band: no bar
+    assert se_tl_thumb_h(8u64, lay) == 134u64  // floor(154*7/8) = floor(1078/8)
+    assert se_tl_thumb_h(16u64, lay) == 67u64  // floor(1078/16)
+    assert se_tl_thumb_h(20u64, lay) == 53u64  // floor(1078/20)
+    assert se_tl_thumb_h(100u64, lay) == 10u64 // floor(1078/100)
+    assert se_tl_thumb_h(1078u64, lay) == 1u64 // exact 1
+    assert se_tl_thumb_h(50000u64, lay) == 1u64 // the 1px fail-safe floor
+    // Thumb positions: top at scroll 0, flush-bottom at smax, stale clamp.
+    assert se_tl_thumb_y(8u64, 0u64, lay) == 396u64
+    assert se_tl_thumb_y(8u64, 1u64, lay) == 416u64   // 396 + (154-134)*1/1
+    assert se_tl_thumb_y(20u64, 0u64, lay) == 396u64
+    assert se_tl_thumb_y(20u64, 1u64, lay) == 403u64  // 396 + 101*1/13 = 396+7
+    assert se_tl_thumb_y(20u64, 13u64, lay) == 497u64 // 396 + 101 (smax)
+    assert se_tl_thumb_y(20u64, 99u64, lay) == 497u64 // stale input clamps to smax
+    assert se_tl_thumb_y(7u64, 0u64, lay) == 396u64   // smax = 0: band top (unreachable gate)
+    // Endpoint flush: thumb bottom lands EXACTLY on the band bottom at smax
+    // for every overflow shape (the continuity witness's geometric half).
+    let vs = Vec.new<u64>()
+    vs.push(8u64); vs.push(20u64); vs.push(100u64); vs.push(1078u64)
+    let vi = 0u64
+    while vi < vs.len() {
+        let v = vs[vi]
+        let m = se_tl_scroll_max(v)
+        let th = se_tl_thumb_h(v, lay)
+        assert se_tl_thumb_y(v, m, lay) + th == se_layout_row_y(lay) + se_tl_sb_track_h(lay)
+        assert se_tl_thumb_y(v, 0u64, lay) == se_layout_row_y(lay)
+        // Bounds + monotonicity across the whole scroll range.
+        let s = 0u64
+        let prev = se_layout_row_y(lay)
+        while s <= m {
+            let ty = se_tl_thumb_y(v, s, lay)
+            assert ty >= se_layout_row_y(lay)
+            assert ty + th <= se_layout_row_y(lay) + se_tl_sb_track_h(lay)
+            assert ty >= prev
+            prev = ty
+            s = s + 1u64
+        }
+        vi = vi + 1u64
+    }
+    // Proportionality law: floor error stays under one row (thumb_h * nrows
+    // lands within [track*CAP - nrows, track*CAP]).
+    let v2 = 8u64
+    while v2 <= 300u64 {
+        let th = se_tl_thumb_h(v2, lay)
+        let diff = se_tl_sb_track_h(lay) * SE_TL_MAX_ROWS - th * v2
+        assert diff < v2
+        v2 = v2 + 1u64
+    }
+    // Layout-derived track: shrinking the pane lifts the clamp (tl_h 120 ->
+    // pane_bottom - row_y = 64 < 154; the curve-frame anchor precedent - the
+    // bar rides the pane).
+    let small = SeLayout { tree_x: 4u64, tree_w: 276u64, prop_x: 288u64, prop_w: 344u64, prev_x: 640u64, prev_y: 24u64, prev_w: 316u64, prev_h: 412u64, tl_x: 640u64, tl_y: 340u64, tl_w: 316u64, tl_h: 120u64 }
+    assert se_tl_sb_track_h(small) == 64u64
+    assert se_tl_thumb_h(8u64, small) == 56u64    // floor(64*7/8)
+    assert se_tl_thumb_y(8u64, 1u64, small) == 404u64 // 396 + (64-56)*1/1
+    // Degenerate pane (bottom AT OR ABOVE the first row): track 0, thumb 0,
+    // thumb_y falls back to the band top (fail-safe - unreachable from valid
+    // layouts; MIN_PANE = 120 leaves 64px).
+    let deg = SeLayout { tree_x: 4u64, tree_w: 276u64, prop_x: 288u64, prop_w: 344u64, prev_x: 640u64, prev_y: 24u64, prev_w: 316u64, prev_h: 492u64, tl_x: 640u64, tl_y: 340u64, tl_w: 316u64, tl_h: 50u64 }
+    assert se_tl_sb_track_h(deg) == 0u64
+    assert se_tl_thumb_h(8u64, deg) == 0u64
+    assert se_tl_thumb_y(8u64, 1u64, deg) == 396u64
+}
+
+test "scene-editor: se_props scrollbar geometry - thumb proportionality, bounds, endpoint flush, sb x position" {
+    // Arc D deepening part 32: the PROPS pane's affordance geometry - the
+    // se_tree_thumb_h GENERALIZATION (track_h * CAP / vis IS track_h^2 /
+    // content_h because CAP = track_h / ROW_H and content_h = vis * ROW_H, so
+    // both panes share ONE proportionality law). Track height = STATUS_Y -
+    // PROP_ROWS_Y0 = 488 (the fixed painted band, every layout).
+    assert se_props_sb_track_h() == 488u64
+    let lay = se_layout_default()
+    // Default-layout x: prop_x 288 + prop_w 344 - 2px margin - 6px width =
+    // 624 (flush with the hover/field bands' right edge - the se_tree_sb_x
+    // form verbatim; unlike the timeline, no occupant column here).
+    assert se_props_sb_x(lay) == 624u64
+    // Content measure (the shared se_prop_scroll_max denominator): fields +
+    // header band + prop rows ("(NONE)" counts as one placeholder row).
+    assert se_props_content_h(12u64, 0u64) == 204u64
+    assert se_props_content_h(12u64, 21u64) == 484u64
+    assert se_props_content_h(12u64, 23u64) == 512u64
+    assert se_props_content_h(12u64, 30u64) == 610u64
+    // The refactor neutrality: se_prop_scroll_max rides the SAME measure
+    // (element-wise pins - the partial-row corner keeps smax = 0).
+    assert se_prop_scroll_max(12u64, 21u64) == 0u64 // 580 <= 584: fits
+    assert se_prop_scroll_max(12u64, 22u64) == 0u64 // 594 > 584 but the 10px partial row floors to 0
+    assert se_prop_scroll_max(12u64, 23u64) == 1u64 // 608 -> 24/14
+    assert se_prop_scroll_max(12u64, 30u64) == 8u64 // 706 -> 122/14
+    // Thumb heights: proportional to the visible/content pixel ratio, 0 =
+    // don't paint (the partial-row corner: 22 props overflow by 10px yet
+    // smax = 0 gates the bar off - the wheel cannot move the offset either).
+    assert se_props_thumb_h(12u64, 21u64) == 0u64
+    assert se_props_thumb_h(12u64, 22u64) == 0u64
+    assert se_props_thumb_h(12u64, 23u64) == 465u64   // floor(238144/512)
+    assert se_props_thumb_h(12u64, 30u64) == 390u64   // floor(238144/610)
+    assert se_props_thumb_h(12u64, 100000u64) == 1u64 // the 1px fail-safe floor
+    // Thumb positions: top at scroll 0, flush-bottom at smax, stale clamp.
+    assert se_props_thumb_y(12u64, 30u64, 0u64) == 96u64
+    assert se_props_thumb_y(12u64, 30u64, 2u64) == 120u64 // 96 + 98*2/8 = 96+24
+    assert se_props_thumb_y(12u64, 30u64, 8u64) == 194u64 // 96 + 98 (smax)
+    assert se_props_thumb_y(12u64, 30u64, 99u64) == 194u64 // stale input clamps to smax
+    assert se_props_thumb_y(12u64, 23u64, 1u64) == 119u64 // 96 + (488-465)*1/1
+    assert se_props_thumb_y(12u64, 21u64, 0u64) == 96u64  // smax = 0: band top (unreachable gate)
+    // Endpoint flush + bounds + monotonicity across the whole scroll range.
+    let ns = Vec.new<u64>()
+    ns.push(23u64); ns.push(30u64); ns.push(100u64)
+    let ni = 0u64
+    while ni < ns.len() {
+        let np = ns[ni]
+        let m = se_prop_scroll_max(12u64, np)
+        let th = se_props_thumb_h(12u64, np)
+        assert se_props_thumb_y(12u64, np, m) + th == SE_LAYOUT_STATUS_Y
+        assert se_props_thumb_y(12u64, np, 0u64) == SE_PROP_ROWS_Y0
+        let s = 0u64
+        let prev = SE_PROP_ROWS_Y0
+        while s <= m {
+            let ty = se_props_thumb_y(12u64, np, s)
+            assert ty >= SE_PROP_ROWS_Y0
+            assert ty + th <= SE_LAYOUT_STATUS_Y
+            assert ty >= prev
+            prev = ty
+            s = s + 1u64
+        }
+        ni = ni + 1u64
+    }
+    // Proportionality law: floor error stays under one content row (thumb_h *
+    // content_h lands within [track^2 - content_h, track^2]).
+    let np2 = 23u64
+    while np2 <= 200u64 {
+        let th = se_props_thumb_h(12u64, np2)
+        let ch = se_props_content_h(12u64, np2)
+        let diff = se_props_sb_track_h() * se_props_sb_track_h() - th * ch
+        assert diff < ch
+        np2 = np2 + 1u64
+    }
+}

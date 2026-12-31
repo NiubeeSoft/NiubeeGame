@@ -1,0 +1,259 @@
+// --------------------------------------------------------------------
+// Arc C part 26 (skinned CASCADE caster): the GPU-leg witness suite for
+// experiments/gltf-demo - the shader arc's standing gap post-R151 ("the
+// CASCADE range maps are NOT covered by this entry - a skinned cascade
+// caster is a documented follow-up"). The compute-written vout buffer
+// (Storage|VERTEX|COPY_SRC; stride-8 f32 - skinned pos3 @offset 0) binds as
+// the vertex source DIRECTLY into the SHARED fragment-less depth-only shadow
+// pipeline, wrapped in the STATIC cascade caster's per-range loop via
+// nh3d_shadow_cascade_render_skin_3d - per range r the band view-proj over
+// the band-extended z-range lands in the range's DEDICATED 64B uniform, the
+// range's bind group binds it, the range's view is the depth attachment. NO
+// CPU vertex upload, NO new buffer/shader/pipeline (the part-25 zero-ripple
+// verdict carries over verbatim; the P0 record lives in render3d_common.h's
+// part-26 section).
+// SUITE SCOPE NOTE: this suite carries the READBACK core only (the two-range
+// depth census + the range-0 clip discrimination + determinism + pose
+// discrimination) - the END-TO-END loop (the skinned caster shadowing a
+// MAIN-pipeline receiver through the cascade fragment variant) lives in
+// host-depth-check.sh's SECTION SKD (its J-scene reproduction needs the
+// standing atlas/material state choreography; the demo leg keeps the
+// additive-only discipline). No witness GLB: the compute lane takes RAW
+// streams (verts/attrs/invbind/idx), so the skinned cascade caster needs NO
+// bone/skin/joint GLB authoring - the R141 embedded-GLB complexity class is
+// sidestepped by construction (the part-25 raw-stream approach applies).
+// Namespace gltf.demo.gpu VERBATIM (run()'s unqualified calls resolve
+// unchanged); the resolver-budget split follows the R142-R151
+// glb_*_data.blood precedent (gpu_main.blood carries ONE call statement).
+// HAND-AUTHORED (not generated): every constant below is a dyadic-exact
+// value derived inline (the quad geometry mirrors the harness add_quad
+// contract verbatim; the poses are identity / T(0,0,-2) - the SK/SKC family
+// shape).
+// --------------------------------------------------------------------
+
+namespace gltf.demo.gpu
+
+// The skinned caster's bind-pose vertex stream (stride 8 f32: pos3/nrm3/
+// uv2 - the mesh_flatten format): ONE quad centered (0,0,-2), half-size
+// 0.5, normal +Z, CCW winding seen from +Z (the shadow pipeline's Back/CCW
+// cull keeps it a caster), uv covering atlas tile 0. Perimeter order
+// BL,BR,TR,TL (the add_quad contract). IDENTICAL to the part-25 SKC stream
+// (re-declared here so this sibling stays SELF-CONTAINED).
+pub const SKCD_VERTS: [f32; 32] = [
+    -0.5f32, -0.5f32, -2.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.5f32, -0.5f32, -2.0f32, 0.0f32, 0.0f32, 1.0f32, 0.125f32, 0.0f32,
+    0.5f32, 0.5f32, -2.0f32, 0.0f32, 0.0f32, 1.0f32, 0.125f32, 0.125f32,
+    -0.5f32, 0.5f32, -2.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32, 0.125f32
+]
+
+// The per-vertex skin attributes (stride 8 f32: w0..w3 then b0..b3): bone0
+// w=1 on every vertex, rigid single-joint weights (the BE/SC/SKC family shape).
+pub const SKCD_ATTRS: [f32; 32] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32,
+    1.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32
+]
+
+// The single joint's inverse-bind matrix (column-major 16 f32): identity.
+pub const SKCD_INVBIND: [f32; 16] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 1.0f32
+]
+
+// The index stream (two triangles, BL-BR-TR / BL-TR-TL).
+pub const SKCD_IDX: [u16; 6] = [0u16, 1u16, 2u16, 0u16, 2u16, 3u16]
+
+// Pose A: identity (vout == vin bit-exact - dyadic-exact LBS with an
+// identity palette; the part-5 no-FMA-exposure record).
+pub const SKCD_POSE_ID: [f32; 16] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    0.0f32, 0.0f32, 0.0f32, 1.0f32
+]
+
+// Pose B: translation (0,0,-2) - column-major m[14] = tz (row 2, col 3 ->
+// m[4*3+2]; the SK/SKC convention). The skinned quad's center lands at
+// z=-4: the shadow MAP MOVES (the discrimination witness below).
+pub const SKCD_POSE_T: [f32; 16] = [
+    1.0f32, 0.0f32, 0.0f32, 0.0f32,
+    0.0f32, 1.0f32, 0.0f32, 0.0f32,
+    0.0f32, 0.0f32, 1.0f32, 0.0f32,
+    0.0f32, 0.0f32, -2.0f32, 1.0f32
+]
+
+// Arc C part 26: the SKINNED CASCADE CASTER witness suite. Schedule:
+//   SKCD0 the documented default shadow light (normalize(0.25,0.25,1) raw
+//        form - the setter normalizes C-side) + the default volume (half 8 /
+//        near 8 / far 40) + the cascade blend pinned to the engine default
+//        0.5 (the split the census bands below derive from; the invalidation
+//        clear is harmless: SKCD1 renders with clear_first=1 anyway).
+//   SKCD1 IDENTITY-POSE CASCADE CAST: seed + pose +
+//        nh3d_shadow_cascade_render_skin_3d(1) + the exact 512x512 readback
+//        of BOTH ranges. The quad (view depth ~25.94 under the default light)
+//        lands in RANGE 1 ([mid-band, far] = [~20.30, 40]): the range-1 census
+//        asserts the caster RECORDED depth (nonlit > 0, small footprint) at a
+//        plausible light depth (the closed-form band: the quad's corner depths
+//        under range 1 span ~0.274..0.298 - d = 24 - dot(P,L), depth =
+//        (d - rzn1)/(rzf1 - rzn1); the wide (0.20,0.40) band absorbs
+//        rasterization coverage). RANGE 0 ([near, mid+band] = [8, ~21.59])
+//        clips the quad ENTIRELY (every fragment beyond its far plane) -> the
+//        range-0 census reads ALL-LIT (nonlit == 0). THE TEETH: a silent draw
+//        failure / wrong vertex source leaves range 1 all-lit (nonlit == 0) or
+//        records garbage (band miss); a SHARED/wrong view-proj draws the quad
+//        into range 0 (nonlit > 0) - the range-0 witness fires.
+//   SKCD2 DETERMINISM: re-render -> element-wise identical readback (range 1).
+//   SKCD3 DISCRIMINATION: pose B (T(0,0,-2)) -> re-render -> the range-1 map
+//        MOVED (element-wise diff > 0 vs pose A AND still non-trivial).
+//        THE TEETH: a bind-pose (vin) or stale-vout consumption leaves the
+//        map UNCHANGED (diff == 0) - the check fires.
+fn gdm_skdccaster_suite() -> u8 needs { std.sys.Stdio, niubee.host.NiubeeDepth3d } fails { std.sys.IoError } {
+    // SKCD0: the documented default light (raw rational form) + volume + cascade blend.
+    let sldir: [f32; 3] = [0.25f32, 0.25f32, 1.0f32]
+    let slrc = niubee.host.NiubeeDepth3d.nh3d_shadow_set_light_3d(sldir)
+    if slrc != 0i32 {
+        gdg_say("[gdg] FAIL skcd light set\n")?
+        return 1u8
+    }
+    let svrc = niubee.host.NiubeeDepth3d.nh3d_shadow_set_volume_3d(8.0f32, 8.0f32, 40.0f32)
+    if svrc != 0i32 {
+        gdg_say("[gdg] FAIL skcd volume set\n")?
+        return 1u8
+    }
+    let scrc = niubee.host.NiubeeDepth3d.nh3d_shadow_set_cascade_3d(0i32, 0.5f32)
+    if scrc != 0i32 {
+        gdg_say("[gdg] FAIL skcd cascade blend set\n")?
+        return 1u8
+    }
+    // SKCD1: seed + identity pose + the skinned CASCADE shadow cast (both ranges).
+    let sr1 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_setup_3d(gltf.demo.gpu.SKCD_VERTS, 4u64, gltf.demo.gpu.SKCD_ATTRS, gltf.demo.gpu.SKCD_INVBIND, 1u64, gltf.demo.gpu.SKCD_IDX, 6u64)
+    if sr1 != 0i32 {
+        gdg_say("[gdg] FAIL skcd setup\n")?
+        return 1u8
+    }
+    let sr2 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_pose_3d(gltf.demo.gpu.SKCD_POSE_ID, 1u64)
+    if sr2 != 0i32 {
+        gdg_say("[gdg] FAIL skcd pose-id\n")?
+        return 1u8
+    }
+    let sr3 = niubee.host.NiubeeDepth3d.nh3d_shadow_cascade_render_skin_3d(1i32)
+    if sr3 != 0i32 {
+        gdg_say("[gdg] FAIL skcd cascade render\n")?
+        return 1u8
+    }
+    let smap = 512u64 * 512u64
+    // Range 1 (the quad's natural range) readback + census.
+    let r1buf = Vec.filled<f32>(smap, 0.0f32)
+    let n1 = niubee.host.NiubeeDepth3d.nh3d_shadow_cascade_readback_3d(mut r1buf.view_of_mut(), smap, 1i32)
+    if n1 != smap.to_i32() {
+        gdg_say("[gdg] FAIL skcd r1 readback count n=${n1}\n")?
+        return 1u8
+    }
+    let r1nonlit = 0u64
+    let r1mind = 2.0f32
+    let ri = 0u64
+    while ri < smap {
+        if r1buf[ri] < 1.0f32 {
+            r1nonlit = r1nonlit + 1u64
+            if r1buf[ri] < r1mind {
+                r1mind = r1buf[ri]
+            }
+        }
+        ri = ri + 1u64
+    }
+    // The band oracle: the quad's corner depths under range 1 span ~0.274..0.298
+    // (closed-form); the wide band absorbs coverage.
+    let r1band = (r1mind > 0.20f32) && (r1mind < 0.40f32)
+    if r1nonlit == 0u64 || r1nonlit >= 16384u64 || !r1band {
+        gdg_say("[gdg] FAIL skcd r1 census nonlit=${r1nonlit} mind=${r1mind}\n")?
+        return 1u8
+    }
+    // Range 0 (the quad clips out ENTIRELY) readback + all-lit census.
+    let r0buf = Vec.filled<f32>(smap, 0.0f32)
+    let n0 = niubee.host.NiubeeDepth3d.nh3d_shadow_cascade_readback_3d(mut r0buf.view_of_mut(), smap, 0i32)
+    if n0 != smap.to_i32() {
+        gdg_say("[gdg] FAIL skcd r0 readback count n=${n0}\n")?
+        return 1u8
+    }
+    let r0nonlit = 0u64
+    let rj = 0u64
+    while rj < smap {
+        if r0buf[rj] < 1.0f32 {
+            r0nonlit = r0nonlit + 1u64
+        }
+        rj = rj + 1u64
+    }
+    // THE CASCADE DISCRIMINATION: range 0 must be ALL-LIT (the per-range band
+    // mapping keeps the quad OUT of range 0). A shared/wrong view-proj would
+    // draw the quad into range 0 -> r0nonlit > 0 -> this fires.
+    if r0nonlit != 0u64 {
+        gdg_say("[gdg] FAIL skcd r0 not-all-lit nonlit=${r0nonlit}\n")?
+        return 1u8
+    }
+    // SKCD2: determinism - re-render -> element-wise identical (range 1).
+    let sr4 = niubee.host.NiubeeDepth3d.nh3d_shadow_cascade_render_skin_3d(1i32)
+    if sr4 != 0i32 {
+        gdg_say("[gdg] FAIL skcd re-render\n")?
+        return 1u8
+    }
+    let r1buf2 = Vec.filled<f32>(smap, 0.0f32)
+    let n2 = niubee.host.NiubeeDepth3d.nh3d_shadow_cascade_readback_3d(mut r1buf2.view_of_mut(), smap, 1i32)
+    if n2 != smap.to_i32() {
+        gdg_say("[gdg] FAIL skcd r1 re-readback count n=${n2}\n")?
+        return 1u8
+    }
+    let adet = 0u64
+    let di = 0u64
+    while di < smap {
+        if r1buf[di] != r1buf2[di] {
+            adet = adet + 1u64
+        }
+        di = di + 1u64
+    }
+    if adet != 0u64 {
+        gdg_say("[gdg] FAIL skcd determinism diff=${adet}\n")?
+        return 1u8
+    }
+    // SKCD3: discrimination - pose B moves the range-1 map (vout consumption).
+    let sr5 = niubee.host.NiubeeDepth3d.nh3d_compute_skin_pose_3d(gltf.demo.gpu.SKCD_POSE_T, 1u64)
+    if sr5 != 0i32 {
+        gdg_say("[gdg] FAIL skcd pose-t\n")?
+        return 1u8
+    }
+    let sr6 = niubee.host.NiubeeDepth3d.nh3d_shadow_cascade_render_skin_3d(1i32)
+    if sr6 != 0i32 {
+        gdg_say("[gdg] FAIL skcd posed render\n")?
+        return 1u8
+    }
+    let r1buf3 = Vec.filled<f32>(smap, 0.0f32)
+    let n3 = niubee.host.NiubeeDepth3d.nh3d_shadow_cascade_readback_3d(mut r1buf3.view_of_mut(), smap, 1i32)
+    if n3 != smap.to_i32() {
+        gdg_say("[gdg] FAIL skcd posed readback count n=${n3}\n")?
+        return 1u8
+    }
+    let amoved = 0u64
+    let cnonlit = 0u64
+    let ci = 0u64
+    while ci < smap {
+        if r1buf[ci] != r1buf3[ci] {
+            amoved = amoved + 1u64
+        }
+        if r1buf3[ci] < 1.0f32 {
+            cnonlit = cnonlit + 1u64
+        }
+        ci = ci + 1u64
+    }
+    if amoved == 0u64 || cnonlit == 0u64 {
+        gdg_say("[gdg] FAIL skcd moved diff=${amoved} cnonlit=${cnonlit}\n")?
+        return 1u8
+    }
+    gdg_say("[gdg] skcd-cast=true nonlit=${r1nonlit} depth-band=${r1band}\n")?
+    gdg_say("[gdg] skcd-r0lit=true nonlit=${r0nonlit}\n")?
+    gdg_say("[gdg] skcd-det=true framediff=${adet}\n")?
+    gdg_say("[gdg] skcd-moved=true diff=${amoved} nonlit=${cnonlit}\n")?
+    gdg_say("[gdg] skcd-witnesses green\n")?
+    return 0u8
+}

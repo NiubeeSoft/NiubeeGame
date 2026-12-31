@@ -6535,16 +6535,28 @@ pub fn se_scroll_acc(acc: f32, max_rows: u64) -> u64 {
     return acc.to_u64()
 }
 
+/// Content height (property pane, pixels) from the band top to the content
+/// bottom (Arc D deepening part 32): fields at SE_PROP_ROW_H pitch, the
+/// INSPECTOR PROPS header band (+8 gap + one row), then the prop rows ("(NONE)"
+/// counts as one placeholder row) - the ONE measure se_prop_scroll_max divides
+/// against AND the scrollbar thumb geometry scales by (the single-source-of-
+/// truth discipline: the scroll clamp and the indicator can never diverge).
+/// Pure.
+pub fn se_props_content_h(nfields: u64, nprops: u64) -> u64 {
+    let nrows = if nprops == 0u64 { 1u64 } else { nprops }
+    return nfields * SE_PROP_ROW_H + 8u64 + SE_PROP_ROW_H + nrows * SE_PROP_ROW_H
+}
+
 /// Max property-panel scroll offset (content rows scrolled off the top) for
 /// `nfields` whitelisted fields + `nprops` inspector props. The content
-/// column measures: fields at SE_PROP_ROW_H pitch from SE_PROP_ROWS_Y0, the
-/// INSPECTOR PROPS header band (+8 gap + one row), then the prop rows ("(NONE)"
-/// counts as one placeholder row). Overflow pixels floor-divide into whole
-/// rows against the panel's painted bottom band (SE_LAYOUT_STATUS_Y - the
-/// last partial row stays visible, conservative). Pure.
+/// column measures via se_props_content_h (the shared denominator). Overflow
+/// pixels floor-divide into whole rows against the panel's painted bottom band
+/// (SE_LAYOUT_STATUS_Y - the last partial row stays visible, conservative: a
+/// sub-row overflow keeps smax = 0, which also gates the scrollbar affordance
+/// off - the wheel cannot move the offset either, there is no position to
+/// indicate). Pure.
 pub fn se_prop_scroll_max(nfields: u64, nprops: u64) -> u64 {
-    let nrows = if nprops == 0u64 { 1u64 } else { nprops }
-    let content_bottom = SE_PROP_ROWS_Y0 + nfields * SE_PROP_ROW_H + 8u64 + SE_PROP_ROW_H + nrows * SE_PROP_ROW_H
+    let content_bottom = SE_PROP_ROWS_Y0 + se_props_content_h(nfields, nprops)
     if content_bottom <= SE_LAYOUT_STATUS_Y { return 0u64 }
     return (content_bottom - SE_LAYOUT_STATUS_Y) / SE_PROP_ROW_H
 }
@@ -6707,6 +6719,137 @@ pub fn se_tree_reveal_of(d: SceneDoc, collapsed: Vec<u64>, sel: u64, scroll: u64
     }
     if ri < 0i64 { return scroll }
     return se_tree_reveal(rows.len(), ri, scroll)
+}
+
+// ------------------------------------------- Timeline + props scrollbar (part 32) ---
+
+/// Timeline scrollbar width (Arc D deepening part 32): a 4px column flush
+/// with the pane's RIGHT edge - the visible position indicator for the
+/// wheel-only track-row window (tl_scroll, R136; the gap list's carried item
+/// "timeline/props scrollbar affordance"). DOCUMENTED DEVIATION from
+/// SE_TREE_SB_W = 6: the timeline's right margin ALREADY carries the
+/// additive-pip column (pass 3b paints at x = tx1 + 2 .. tx1 + 6 = tl_x +
+/// tl_w - 8 .. tl_x + tl_w - 4), so the tree-style 2px-margin column is
+/// occupied; the remaining 4px gap between the pip column and the pane edge
+/// is the only collision-free band (markers, the scrub cursor and the blend
+/// shades all end at tx1 or below). The renderer gates on tl_w >=
+/// SE_TL_SB_W + 2 before painting (a degenerate narrow pane never underflows).
+/// Pure.
+pub const SE_TL_SB_W: u64 = 4u64
+
+/// Scrollbar x position (timeline): flush with the pane's right edge.
+/// Layout-derived (the se_tree_sb_x precedent: resizing the pane moves the
+/// bar with it). Pure.
+pub fn se_tl_sb_x(lay: SeLayout) -> u64 {
+    return lay.tl_x + lay.tl_w - SE_TL_SB_W
+}
+
+/// Scrollbar track height (timeline, pixels): the painted row band
+/// ([se_layout_row_y, + SE_TL_MAX_ROWS * SE_TL_ROW_H)) clamped to the pane's
+/// bottom edge. At the default layout tl_h - 56 = 180 > 154, so the band wins
+/// (exactly CAP * ROW_H - the thumb's proportional math stays integer-exact
+/// against whole rows); shrinking the pane lifts the clamp (the curve-frame
+/// anchor precedent: the bar rides the pane). Fail-safe: a pane whose bottom
+/// sits AT OR ABOVE the first row returns 0 (unreachable from valid layouts -
+/// MIN_PANE = 120 leaves 64px - but the getter must never underflow on a
+/// hand-built layout). Pure.
+pub fn se_tl_sb_track_h(lay: SeLayout) -> u64 {
+    let ry = se_layout_row_y(lay)
+    let pane_bot = lay.tl_y + lay.tl_h
+    if pane_bot <= ry { return 0u64 }
+    let avail = pane_bot - ry
+    let band = SE_TL_MAX_ROWS * SE_TL_ROW_H
+    if avail < band { return avail }
+    return band
+}
+
+/// Scrollbar thumb height (timeline, pixels) for `nrows` tracks: proportional
+/// to the visible/capacity ratio (track_h * CAP / nrows, floor-divided) with
+/// a 1px fail-safe floor; 0 when the clip fits the band (nrows <=
+/// SE_TL_MAX_ROWS - the renderer's don't-paint signal, mirroring
+/// se_tree_thumb_h's 0) or the track itself collapses to 0. The floor division
+/// is deterministic and element-wise pinnable (the R138 lesson: pin the TRUE
+/// invariant - thumb_h * nrows lands within one row of track_h * CAP, never
+/// an exact float round trip). Pure.
+pub fn se_tl_thumb_h(nrows: u64, lay: SeLayout) -> u64 {
+    if nrows <= SE_TL_MAX_ROWS { return 0u64 }
+    let th = se_tl_sb_track_h(lay)
+    if th == 0u64 { return 0u64 }
+    let h = th * SE_TL_MAX_ROWS / nrows
+    if h < 1u64 { return 1u64 }
+    return h
+}
+
+/// Scrollbar thumb y (timeline, pixels) for `nrows` tracks at `scroll`:
+/// position proportional to scroll/max_scroll across the free track span
+/// (track_h - thumb_h), floor-divided - scroll = 0 pins the thumb to the band
+/// top, scroll = smax pins its bottom flush with the band bottom (thumb_y +
+/// thumb_h == row_y + track_h exactly at the cap). A stale offset clamps
+/// defensively (the se_tree_thumb_y form). Returns the band top for smax = 0
+/// (unreachable - the renderer gates on overflow). Pure.
+pub fn se_tl_thumb_y(nrows: u64, scroll: u64, lay: SeLayout) -> u64 {
+    let smax = se_tl_scroll_max(nrows)
+    let ry = se_layout_row_y(lay)
+    if smax == 0u64 { return ry }
+    let tH = se_tl_sb_track_h(lay)
+    if tH == 0u64 { return ry }
+    let th = se_tl_thumb_h(nrows, lay)
+    let sc = if scroll > smax { smax } else { scroll }
+    return ry + (tH - th) * sc / smax
+}
+
+/// Scrollbar track height (props pane, pixels): the painted content band
+/// ([SE_PROP_ROWS_Y0, SE_LAYOUT_STATUS_Y)) - the SAME band the field rows,
+/// the inspector header and the prop rows paint into (the se_tree_sb_track_h
+/// precedent; 488px at EVERY layout - the band is fixed, only the pane WIDTH
+/// moves). Pure.
+pub fn se_props_sb_track_h() -> u64 {
+    return SE_LAYOUT_STATUS_Y - SE_PROP_ROWS_Y0
+}
+
+/// Scrollbar x position (props pane): the pane's RIGHT edge minus the 2px
+/// margin every property band already uses (the hover/field bands end at
+/// prop_x + prop_w - 2), so the track sits flush with the pane chrome - the
+/// se_tree_sb_x form VERBATIM (width 6: unlike the timeline, the props pane's
+/// right margin carries no occupant column). The caller gates on prop_w >=
+/// SE_TREE_SB_W + 2 before painting. Pure.
+pub fn se_props_sb_x(lay: SeLayout) -> u64 {
+    return lay.prop_x + lay.prop_w - 2u64 - SE_TREE_SB_W
+}
+
+/// Scrollbar thumb height (props pane, pixels) for `nfields` fields +
+/// `nprops` props: proportional to the visible/content PIXEL ratio (track_h *
+/// track_h / content_h, floor-divided) with a 1px fail-safe floor - the
+/// se_tree_thumb_h GENERALIZATION: the tree's track_h * CAP / vis IS
+/// track_h^2 / content_h because CAP = track_h / ROW_H and content_h =
+/// vis * ROW_H, so both panes share ONE proportionality law. 0 when the
+/// column fits the band (se_prop_scroll_max = 0 - the renderer's don't-paint
+/// signal; NOTE the partial-row corner: 22 props overflow by 10px yet smax
+/// floors to 0, so NO bar paints - the wheel cannot move the offset either,
+/// there is no position to indicate). Pure.
+pub fn se_props_thumb_h(nfields: u64, nprops: u64) -> u64 {
+    if se_prop_scroll_max(nfields, nprops) == 0u64 { return 0u64 }
+    let ch = se_props_content_h(nfields, nprops)
+    let t = se_props_sb_track_h()
+    let h = t * t / ch
+    if h < 1u64 { return 1u64 }
+    return h
+}
+
+/// Scrollbar thumb y (props pane, pixels) for `nfields` fields + `nprops`
+/// props at `scroll`: position proportional to scroll/max_scroll across the
+/// free track span (track_h - thumb_h), floor-divided - scroll = 0 pins the
+/// thumb to the band top, scroll = smax pins its bottom flush with the status
+/// line (thumb_y + thumb_h == SE_LAYOUT_STATUS_Y exactly at the cap). A stale
+/// offset clamps defensively (the se_tree_thumb_y form - the props renderer
+/// does NOT clamp locally, so this getter owns the guard). Returns the band
+/// top for smax = 0 (unreachable - the renderer gates on overflow). Pure.
+pub fn se_props_thumb_y(nfields: u64, nprops: u64, scroll: u64) -> u64 {
+    let smax = se_prop_scroll_max(nfields, nprops)
+    if smax == 0u64 { return SE_PROP_ROWS_Y0 }
+    let th = se_props_thumb_h(nfields, nprops)
+    let sc = if scroll > smax { smax } else { scroll }
+    return SE_PROP_ROWS_Y0 + (se_props_sb_track_h() - th) * sc / smax
 }
 
 // ------------------------------------------------- Pointer buttons ---

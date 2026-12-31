@@ -4973,4 +4973,59 @@ int nh3d_set_skin_texture(const Nh3dHost *h, int enabled);
 int nh3d_shadow_render_skin(const Nh3dHost *h, int clear_first);
 int nh3d_shadow_render_skin_at(const Nh3dHost *h, int clear_first, int slot);
 
+/// Arc C deepening part 26 (skinned CASCADE caster): render the skinning
+/// COMPUTE lane's OUTPUT into ONE slot's TWO cascade range targets as a depth
+/// caster - the cascade counterpart of the part-25 skinned-as-caster (the
+/// standing gap post-R151 recorded there: "the CASCADE range maps are NOT
+/// covered by this entry (a skinned cascade caster is a documented follow-up -
+/// the mechanism is the same per-range loop over g_3d_shubc/g_3d_shviewc with
+/// the band view-proj)"). Shape: the part-25 skinned caster's depth-only pass
+/// (the compute-written g_3d_skin_vout - Storage|VERTEX|COPY_SRC; stride-8 f32,
+/// skinned pos3 @offset 0 - binds as the vertex source DIRECTLY, plus the
+/// lane's g_3d_skin_ib index source - over the SHARED fragment-less shadow
+/// pipeline g_3d_shpipe) wrapped in the STATIC cascade caster's per-range loop
+/// (nh3d_shadow_cascade_render_at's structure): per range r, the band view-
+/// proj over the band-extended z-range [near, mid + band] / [mid - band, far]
+/// (the split derived from the slot's CURRENT state at call time - callers
+/// never build the matrices) lands in the range's DEDICATED 64B uniform
+/// g_3d_shubc[slot][r]; the range's render bind group g_3d_shbgc[slot][r]
+/// (single entry on the SHARED layout g_3d_sh_rlay) binds it; the range's view
+/// g_3d_shviewc[slot][r] (Depth32Float - the SAME format as the pipeline's
+/// depth-stencil state, so the R145 submit-time mismatch class cannot fire) is
+/// the pass's depth attachment. Each range is a SEPARATE depth-only submit
+/// through the SHARED pipeline with the range's DEDICATED uniform + bind group.
+/// BUFFER-LAYOUT RIPPLE: ZERO (the part-25 finding carries over verbatim -
+/// vertex/index buffers ride SetVertexBuffer/SetIndexBuffer, NOT the bind
+/// group; vout's stride-8 f32 layout IS the shadow pipeline's Float32x3 @0 /
+/// stride-32 fetch; the per-range uniform/bind-group/view resources all exist
+/// since round 109). PER-RANGE VIEW-PROJ vs POSE-STABLE VOUT: each range's
+/// view-proj DIFFERS (the band-extended z-ranges) while the vout vertex source
+/// is pose-stable across ranges (ONE pose feeds BOTH ranges - the ordering
+/// contract below). ORDERING CONTRACT: vout holds the LAST POSE'S output - a
+/// successful nh3d_compute_skin_pose must precede this call (the PRE-POSE U2
+/// form below refuses otherwise); the cross-submit dependency rides the queue
+/// ordering + wgpu v29's submit-time barrier insertion (the part-6 BARRIER-
+/// SEMANTICS VERDICT + the part-25 ENGINE-PATH probe's compute->render-across-
+/// submits EXACT finding - the same consumption pattern nh3d_compute_skin_render
+/// and nh3d_shadow_render_skin already rely on). `clear_first`: 1 clears EACH
+/// range's target to 1.0 (all-lit) before its draw (each target clears
+/// independently - the static cascade caster's per-range clear policy extended
+/// to the single-mesh form); 0 loads it. KNOB INTERACTION: NONE - like the
+/// static cascade caster, this entry renders into the cascade range maps
+/// REGARDLESS of the slot's cascade consumption knob (the knob governs how the
+/// MAIN pipeline samples them; the caster only writes them). SLOT SCOPE: slot 0
+/// or slot 1 via the _at form; the cascade resources are created lazily within
+/// this entry (nh3d_shadow_ensure_cascade), failing closed inside it. FAIL-
+/// CLOSED REFUSALS (rc form: 0 = success, 1 = refusal/failure): NULL
+/// host/device/queue, clear_first outside {0,1}, slot outside [0,
+/// NH3D_MAX_SHADOW_LIGHTS), the lane NOT LIVE (the pre-setup U2 form), the
+/// PRE-POSE U2 form (no successful pose yet - never casts undefined skinned
+/// content), or a latched/failed creation. REQUIRES the standard draw-
+/// prerequisite class (nh3d_ensure) + cap bit3's shadow core. NEUTRALITY:
+/// absolute by construction - consumers that never call these entries are
+/// byte-identical (the lane is opt-in by usage; no existing symbol/signature/
+/// state changes). Single-threaded-main assumption matches the module.
+int nh3d_shadow_cascade_render_skin(const Nh3dHost *h, int clear_first);
+int nh3d_shadow_cascade_render_skin_at(const Nh3dHost *h, int clear_first, int slot);
+
 #endif /* NIUBEE_RENDER3D_COMMON_H */

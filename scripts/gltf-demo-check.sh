@@ -870,6 +870,26 @@ SKCMD=$(sed -nE 's/^\[gdg\] skc-moved=true diff=([0-9]+).*$/\1/p' "$WORK/gpu.out
 [ -n "$SKCMD" ] || { echo "FAIL: skc-moved diff line missing"; exit 1; }
 [ "$SKCMD" -gt 0 ] || { echo "FAIL: skinned shadow map did not move with the pose (diff $SKCMD - bind-pose/stale-vout consumption?)"; exit 1; }
 grep -q "\[gdg\] skc-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg skinned-as-caster suite not green"; exit 1; }
+# ---- Arc C part 26 GPU-lane SKINNED CASCADE CASTER witnesses (native GPU leg) ----
+# The shader arc's standing gap post-R151 ("the CASCADE range maps are NOT
+# covered by this entry - a skinned cascade caster is a documented follow-up"):
+# the compute-written vout buffer binds as the vertex source per cascade range
+# into the SHARED fragment-less depth-only shadow pipeline via
+# nh3d_shadow_cascade_render_skin_3d (per-range band view-proj + the vout
+# vertex source). The two-range census (range 1 records the quad at its band
+# depth; range 0 clips it ENTIRELY -> all-lit - the per-range band mapping's
+# discrimination teeth) / determinism / moved claims are asserted in-binary;
+# the moved-diff > 0 claim is re-derived here independently (shell-side
+# arithmetic - a zero diff would mean the cascade map ignored the pose, i.e. a
+# bind-pose/stale-vout consumption). The standing [gdg] lines above stay
+# BYTE-IDENTICAL (additive-only greps).
+grep -q "\[gdg\] skcd-cast=true nonlit=[0-9]\+ depth-band=true" "$WORK/gpu.out" || { echo "FAIL: GPU leg skinned-cascade-caster range-1 cast census / depth-band oracle"; exit 1; }
+grep -q "\[gdg\] skcd-r0lit=true nonlit=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg skinned-cascade-caster range-0 clip discrimination (a shared/wrong view-proj would draw the quad into range 0)"; exit 1; }
+grep -q "\[gdg\] skcd-det=true framediff=0" "$WORK/gpu.out" || { echo "FAIL: GPU leg skinned-cascade-caster determinism"; exit 1; }
+SKCDDIFF=$(sed -nE 's/^\[gdg\] skcd-moved=true diff=([0-9]+).*$/\1/p' "$WORK/gpu.out")
+[ -n "$SKCDDIFF" ] || { echo "FAIL: skcd-moved diff line missing"; exit 1; }
+[ "$SKCDDIFF" -gt 0 ] || { echo "FAIL: skinned cascade map did not move with the pose (diff $SKCDDIFF - bind-pose/stale-vout consumption?)"; exit 1; }
+grep -q "\[gdg\] skcd-witnesses green" "$WORK/gpu.out" || { echo "FAIL: GPU leg skinned-cascade-caster suite not green"; exit 1; }
 grep -q "\[gdg\] checks green" "$WORK/gpu.out" || { echo "FAIL: GPU leg not green"; exit 1; }
 
 echo "gltf-demo check: native + wasip1 all green (BMP byte identity across legs, incl. the KHR, CUBICSPLINE, MATERIAL-LANE and RENDERING-FIDELITY scenes) + GPU leg green (upload -> sampled render + ROUND-134 material witnesses: degenerate/bridge/albedo/emission/unlit/determinism + ROUND-135 alpha blending + PBR MR witnesses: canvas/import/oracle/opaque-parity/det/refusal/mr-ignore/mr-consumes + ARC-C-PART-11 slot-texture witnesses: import/fields/neutrality/bridge/occ-emi-mr-exact-oracles/det/nrm-lift/refusal + ARC-C-PART-12 TANGENT witnesses: import/fields/flatten/inertness + NRM consumption: flat-identity/tilt/scale/mirror/absent/gate-fallback/det + ARC-C-PART-13 SAMPLER witnesses: import/enums/neutral/repeat/filter/mirror/det/refuse + ARC-C-PART-14 MULTI-UV witnesses: import/fields/flatten/bridge/inertness/route-oracle/restore/det/refuse/k1-lift + ARC-C-PART-15 COMPOSED tan+uv1 witnesses: import/fields/flatten/bridge/frameA-oracle/composed-oracle+consumption/restore/k1-lift/refuse/det + ARC-C-PART-16 BASECOLOR-TEXCOORD witnesses: import/fields/flatten/default-white/route-blue/gate-inert/restore-det + ARC-C-PART-17 BINARY-BASE-UV1 witnesses: default-red/route-blue/gate-inert-white/restore-det + ARC-C-PART-18 ALPHA+MRT COMPOSITION witnesses: alpha-default/alpha-route/gate-inert-canvas-pair/det/mrt-route/mrt-gate-inert + ARC-C-PART-19 PCF+UV1 COMPOSITION witnesses: disc-penumbra-band/gate-inert-white/det + ARC-C-PART-20 CASCADE+UV1 COMPOSITION witnesses: disc-shadow-footprint/spots/gate-inert-white/det + ARC-C-PART-21 USER+UV1 PRELUDE-CONTRACT witnesses: default-red/route-blue/parity-byte-identical/gate-inert-white/det)"

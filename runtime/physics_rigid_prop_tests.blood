@@ -4321,6 +4321,19 @@ test "rigid prop: R21 shallow cost guard holds and the depth bonus fires on deep
 /// still sits above it - the bands separate the two regimes by construction.
 const RPT_R23_STRETCH_BAND: f32 = 0.020f32
 
+/// R32 COLLAPSE band: the deep-chain peak-stretch ceiling under the position-
+/// lane direct solver's exact landing (the R150/R29 re-base template's new
+/// regime). MEASURED ~10-50 micro across the seeded deep classes (the d14
+/// kick chain's end-of-step absolute stretch reads 0 at milli print); the
+/// 2-milli band carries ~40x margin over the measured extreme AND fires on a
+/// solver revert - the sequential profile returns 11-31 milli on these scenes
+/// - and on a factor revert (94 milli). The old deadband-referenced LOWER
+/// bounds (peak > RIGID_JOINT_SLOP) are superseded by construction: the exact
+/// solve tightens the residue below the deadband, so "loaded" is witnessed by
+/// the work-completion face (jp_max >= 2 - the solver applied something)
+/// instead.
+const RPT_R32_COLLAPSE_BAND: f32 = 0.002f32
+
 /// R23 body-lane-only element-wise equality (EXCLUDES the caller-configuration
 /// lanes - jpos_budget/last_jpos_iters - so an adaptive twin can be compared
 /// against a forced-budget twin whose budget lanes differ BY DESIGN; the
@@ -4406,11 +4419,13 @@ fn rpt_r23_deep_build(seed: u64) -> (RigidWorld, u64, f32) {
 
 /// R23 lane A run: the adaptive default vs its determinism twin (bit-identical
 /// EVERY step - full-state, both carry the same budget lanes) and the forced-16
-/// pre-R23 control (the contrast face). Pins: the containment band, the
-/// tightening ratio (>= 1.5x - MEASURED 1.77-4.0x), the control's gradient
-/// non-vacuity (>= 0.12 - MEASURED 0.168-0.608), the EXACT curve-budget
-/// resolution (the floor/step/cap arithmetic verbatim at every seed), the
-/// post-kick wake, and the loaded-joint non-vacuity.
+/// pre-R23 control. R32 RE-BASE: the position-lane direct solver collapsed the
+/// budget-contrast regime this lane originally pinned (the gate does not read
+/// the budget - BOTH faces take the direct lane); the pins now carry the
+/// collapse face: both faces inside the micro-milli collapse band, the pass-
+/// count collapse with work-completion (jp_max in [2, 8]), determinism, and
+/// the post-kick wake. The superseded budget-resolution figures (28/34/46/52/
+/// 64 at every seed) are recorded on the R32 stage banner.
 fn rpt_r23_deep_run(seed: u64) -> bool {
     let (built, depth, kick) = rpt_r23_deep_build(seed)
     let wa = built
@@ -4450,28 +4465,33 @@ fn rpt_r23_deep_run(seed: u64) -> bool {
     // MEASURED worst 15 milli under the shipped factor; the band carries 33%
     // margin - was 151 milli / 0.20 under the damped baseline).
     assert max_a <= RPT_R23_STRETCH_BAND
-    // TIGHTENING: at least 1.5x tighter than the forced-16 control (R24 RE-PIN:
-    // MEASURED ratios 1.77-4.13x under the shipped factor - the contrast narrows
-    // from 1.77-4.0x because the FACTOR tightens the control too) - and the
-    // control genuinely carries the gradient (non-vacuity re-pin: MEASURED
-    // >= 15 milli, the band sits at 10; was >= 168 milli / band 120 under the
-    // damped baseline).
-    assert max_a * 1.5f32 < max_b
-    assert max_b >= 0.010f32
-    // THE RESOLUTION FACE: the adaptive twin's passes reach EXACTLY the curve
-    // budget for this depth (MEASURED at every seed: 28/34/46/52/64) - a
-    // floor/step/cap revert fires this.
-    let exp_jb = RIGID_JOINT_POS_ITERS
-    if depth > RB_JPOS_DEPTH_FLOOR {
-        exp_jb = RIGID_JOINT_POS_ITERS + RB_JPOS_DEPTH_STEP * (depth - RB_JPOS_DEPTH_FLOOR)
-        if exp_jb > RB_JPOS_BUDGET_MAX { exp_jb = RB_JPOS_BUDGET_MAX }
-    }
-    assert jp_max == exp_jb
+    // R32 RE-BASE (the position-lane direct solver's collapse face - the
+    // R150/R29 re-base template): the budget-contrast pins are SUPERSEDED -
+    // the tridiagonal direct solve collapses BOTH faces (the gate does not
+    // read the budget: the forced-16 control takes the direct lane too), so
+    // the tightening ratio and the control's gradient non-vacuity go with the
+    // regime they pinned. The re-measurement's verdict made permanent: the
+    // budget no longer governs the gated class (the {1..52} sweep is flat at
+    // the collapsed profile). What the lane now pins:
+    //   - BOTH faces collapse into the micro-milli floor (MEASURED ~10-50
+    //     micro across the seed class; the 2-milli band carries ~40x margin
+    //     AND fires on a solver revert - the sequential profile returns
+    //     11-31 milli here - and on a factor revert, 94 milli);
+    //   - the pass-count COLLAPSE with work-completion (MEASURED jp_max 2:
+    //     the solve applies, the residue-exit collects; >= 2 proves the lane
+    //     did work - a vacuous solver returns 1, a sequential revert returns
+    //     28-64 and fires the cap);
+    //   - determinism / wake / scene identity unchanged.
+    assert max_a <= RPT_R32_COLLAPSE_BAND
+    assert max_b <= RPT_R32_COLLAPSE_BAND
+    assert jp_max <= 8u64
+    assert jp_max >= 2u64
     // NON-VACUITY: the kick woke the island (the scene is genuinely active
-    // post-kick) and the joints genuinely loaded (the stretch exceeds the
-    // deadband by an order of magnitude at the run's peak).
+    // post-kick). The loaded-joint face moved to the work-completion pin
+    // above (jp_max >= 2): the exact-solve landing tightens the peak stretch
+    // below the deadband by construction, so the old "peak > slop" reading no
+    // longer witnesses load.
     assert woke
-    assert max_a > RIGID_JOINT_SLOP
     return true
 }
 
@@ -4823,11 +4843,14 @@ fn rpt_r25_box_neutrality_run(seed: u64) -> bool {
     // early-exit after sleep; a gate leak resolving depth 10 -> 208 fires
     // this).
     assert vi_max <= RIGID_VEL_ITERS
-    // THE BOX-TIGHTENING PIN: the box chain stays tight under
-    // RIGID_JOINT_POS_BETA_BOX=1.0 (MEASURED 8-11 milli; a box-factor revert
-    // to 0.2 loosens past this band and fires it).
-    assert peak_a > RIGID_JOINT_SLOP
-    assert peak_a < 0.020f32
+    // THE BOX-TIGHTENING PIN (R32 RE-BASE): the box chain collapses into the
+    // micro-milli floor under the position-lane direct solver (MEASURED ~10-50
+    // micro; the 2-milli band carries ~40x margin AND fires on a solver revert
+    // - the sequential profile returns 8-11 milli here - and on a factor
+    // revert, 94+ milli). The old deadband-referenced lower bound is superseded
+    // by construction (the exact solve tightens below the deadband); "loaded"
+    // is witnessed by the sleep + velocity faces below.
+    assert peak_a < RPT_R32_COLLAPSE_BAND
     // Unit sleep within the window (MEASURED 57-93 - the seeded jitter delays
     // the settle vs the fixed chain's tick 8, the R22 face holds).
     assert slept_at > 0u64
@@ -5207,10 +5230,13 @@ fn rpt_r26_drift_run(seed: u64) -> bool {
     // sleep-criterion break or a stalled decay fires it).
     assert slept_at > 30u64
     assert slept_at <= 4200u64
-    // THE AMPLITUDE-INDEPENDENT CONTAINMENT (measured 11 milli at every
-    // amplitude/direction; a factor revert to 0.2 loosens past the band).
-    assert peak_a > RIGID_JOINT_SLOP
-    assert peak_a < 0.020f32
+    // THE AMPLITUDE-INDEPENDENT CONTAINMENT (R32 RE-BASE): the direct solver's
+    // exact landing collapses the residual into the micro-milli floor at every
+    // amplitude/direction (MEASURED ~10-50 micro; the 2-milli band carries ~40x
+    // margin AND fires on a solver revert - the sequential profile returns
+    // 11 milli here - and on a factor revert, 94 milli). The old deadband-
+    // referenced lower bound is superseded by construction.
+    assert peak_a < RPT_R32_COLLAPSE_BAND
     // THE VELOCITY-CEILING NEUTRALITY (the R25 gate face: box worlds stay at
     // the shipped ceiling; a gate leak resolving depth 14 -> 208+ fires it).
     assert vi_max <= RIGID_VEL_ITERS
@@ -5352,10 +5378,13 @@ fn rpt_r27_damped_drift_run(seed: u64) -> bool {
     // revert fires it at lane F's undamped 1164-3039).
     assert slept_at > 30u64
     assert slept_at <= 500u64
-    // THE AMPLITUDE-INDEPENDENT CONTAINMENT (damping-independent: measured
-    // 11 milli at every seed; a factor revert to 0.2 loosens past the band).
-    assert peak_a > RIGID_JOINT_SLOP
-    assert peak_a < 0.020f32
+    // THE AMPLITUDE-INDEPENDENT CONTAINMENT (R32 RE-BASE; damping-independent:
+    // the direct solver's exact landing collapses the residual into the
+    // micro-milli floor at every seed - MEASURED ~10-50 micro; the 2-milli
+    // band carries ~40x margin AND fires on a solver revert - the sequential
+    // profile returns 11 milli here - and on a factor revert, 94 milli). The
+    // old deadband-referenced lower bound is superseded by construction.
+    assert peak_a < RPT_R32_COLLAPSE_BAND
     // THE VELOCITY-CEILING NEUTRALITY (the R25 gate face: measured exactly
     // 80 at every damping value - the lane touches no solver arithmetic).
     assert vi_max <= RIGID_VEL_ITERS
@@ -5567,4 +5596,302 @@ fn rpt_r30_direct_run(n: u64, seed: u64) -> bool {
 test "rigid prop: R30 deep-chain direct-solve lane - damped seeded depths hold the fixed point, collapse the iterations, and re-sleep" {
     assert rpt_r30_direct_run(12u64, 98012u64)
     assert rpt_r30_direct_run(16u64, 98016u64)
+}
+
+// ============================================================================
+// ARC B DEEPENING - STAGE R32 PROP LANES: the position-lane direct-solve
+// landing's witnesses (gap-list #1 post-R151 - the position-lane binding
+// RE-MEASUREMENT's landing). The re-measurement (the R32 stage banner PART 0)
+// falsified R30 PART 2(c)'s economic-no-op assessment: the d14 kick chain's
+// end-of-step absolute stretch measures 503 / 250 / 124 / 60 / 29 / 14 / 11
+// milli across forced jpos_budget {1,2,4,8,16,32,52} - strongly monotonic,
+// NOT flat - and the position lane carried ~15x the velocity lane's iteration
+// count once R150/R151 collapsed the velocity lane. Three lanes:
+//   I. rpt_r32_poslane_collapse_run (seeds 94101-94105): the box d14 kick
+//      chain's POSITION-LANE CONVERGENCE COLLAPSE under the tridiagonal direct
+//      solver - the verdict made permanent. Pins: the pass-count collapse with
+//      work-completion (jp_max in [2, 8] - MEASURED 2; a sequential revert
+//      returns 28-64 and fires the cap, a vacuous solve returns 1 and fires
+//      the floor), the stretch collapse (the post-kick peak AND end-of-step
+//      absolute stretch inside the 2-milli floor - MEASURED ~10-50 micro; the
+//      sequential profile returns 11 milli and fires it), determinism twin
+//      EVERY step, and non-vacuity (the kick genuinely re-entered the
+//      transient).
+//   J. rpt_r32_budget_invariance_run (seeds 94111-94113): the re-measurement's
+//      ECONOMIC verdict made permanent - the budget no longer governs the
+//      gated class. Forced jpos_budget {1, 16, 52} twins ALL land inside the
+//      collapse band with the collapsed pass profile (MEASURED: every budget
+//      reads the one-shot + Newton-residue-exit regime) - the pre-R32 sweep's
+//      503 -> 11 milli monotonic dependence is gone. A sequential revert
+//      fires every budget's face (503 @ 1, 11 @ 52).
+//   K. rpt_r32_tridiagonal_probe: the position-lane's linearized system
+//      A = J W J^T (translation-only - rb_project_joint_position's distance
+//      rows move POSITIONS only, so NO inertia terms enter) carries EXACTLY
+//      zero off-band violations at live states - the R30 PART 2(c) promise
+//      ("the tridiagonal structure characterizes identically there") confirmed
+//      empirically, with the non-vacuity face (the awake states carry REAL
+//      band coupling - not a vacuous all-zero matrix).
+// The frozen SPHERE CONTACT boundary (kinds 0/1/2) and the sphere-jointed
+// position lane ride the EXISTING guards UNMODIFIED: rpt_r31_frozen_contact_run
+// (the contact-path structural inertness) and rpt_r24_sphere_run (the R23 PART
+// 4 mandate cap + the R24 loose-regime neutrality pin) both pass untouched -
+// the position-lane landing's row-set exclusion keeps them byte-identical.
+// ============================================================================
+
+/// R32 lane I run: the box d14 kick chain's position-lane convergence collapse.
+fn rpt_r32_poslane_collapse_run(seed: u64) -> bool {
+    let wa = rpt_deep_chain_build(14u64)
+    let wb = rpt_deep_chain_build(14u64)
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let r = rng_new(seed)
+    let (kick_mag, _r2) = rpt_range(r, 3.0f32, 5.0f32)
+    let nj = wa.joints.len()
+    let jp_max = 0u64
+    let peak_postkick = 0.0f32
+    let max_speed = 0.0f32
+    let t = 0u64
+    while t < 250u64 {
+        if t == 5u64 {
+            assert rigid_apply_impulse(mut wa, 13u64, v3(kick_mag, 0.0f32, 0.0f32))
+            assert rigid_apply_impulse(mut wb, 13u64, v3(kick_mag, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wa, dt, g)
+        rigid_step(mut wb, dt, g)
+        // Determinism paramount: element-wise every step through the transient.
+        assert rigid_states_equal(wa, wb)
+        if wa.last_jpos_iters > jp_max { jp_max = wa.last_jpos_iters }
+        if t >= 6u64 {
+            // The post-kick peak absolute stretch (sum of per-joint |err| -
+            // the no-cancellation face; the sequential profile carried 11
+            // milli here, the exact solve the micro-milli floor).
+            let ae = 0.0f32
+            let ji = 0u64
+            while ji < nj {
+                ae = ae + rpt_joint_err(wa, ji)
+                ji = ji + 1u64
+            }
+            if ae > peak_postkick { peak_postkick = ae }
+        }
+        let li = 0u64
+        while li < wa.bodies.len() {
+            let s = rb_speed_l1(wa.bodies[li].lin_vel)
+            if s > max_speed { max_speed = s }
+            li = li + 1u64
+        }
+        t = t + 1u64
+    }
+    // THE PASS-COUNT COLLAPSE with work-completion: the one-shot + Newton-
+    // residue-exit regime (MEASURED jp_max 2). The floor catches a vacuous
+    // solve (the skip-mark lands but nothing applies -> the loop exits at 1);
+    // the cap catches a sequential revert (28-64 return).
+    assert jp_max <= 8u64
+    assert jp_max >= 2u64
+    // THE STRETCH COLLAPSE (the fixed-point-unchanged guard's collapse face):
+    // the post-kick peak AND the end-of-step absolute stretch sit inside the
+    // micro-milli floor (MEASURED ~10-50 micro; the band carries ~40x margin
+    // AND fires on a sequential revert - 11 milli returns - and on a factor
+    // revert, 94+ milli).
+    assert peak_postkick < RPT_R32_COLLAPSE_BAND
+    let end_abs = 0.0f32
+    let ji2 = 0u64
+    while ji2 < nj {
+        end_abs = end_abs + rpt_joint_err(wa, ji2)
+        ji2 = ji2 + 1u64
+    }
+    assert end_abs < RPT_R32_COLLAPSE_BAND
+    // Non-vacuity: the kick genuinely re-entered the transient (max L1 speed
+    // well above the sleep floor - real dynamics, not an artifact).
+    assert max_speed > 1.0f32
+    return true
+}
+
+test "rigid prop: R32 position-lane convergence collapse - the deep chain's position lane lands the exact solution in O(1) passes, deterministic" {
+    assert rpt_r32_poslane_collapse_run(94101u64)
+    assert rpt_r32_poslane_collapse_run(94102u64)
+    assert rpt_r32_poslane_collapse_run(94103u64)
+    assert rpt_r32_poslane_collapse_run(94104u64)
+    assert rpt_r32_poslane_collapse_run(94105u64)
+}
+
+/// R32 lane J run: the budget-invariance face - forced jpos_budget {1, 16, 52}
+/// twins ALL land inside the collapse profile (the re-measurement's economic
+/// verdict: the budget no longer governs the gated class).
+fn rpt_r32_budget_invariance_run(seed: u64) -> bool {
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    let r = rng_new(seed)
+    let (kick_mag, _r2) = rpt_range(r, 3.0f32, 5.0f32)
+    let budgets = Vec.new<u64>()
+    budgets.push(1u64)
+    budgets.push(16u64)
+    budgets.push(52u64)
+    let bi = 0u64
+    while bi < budgets.len() {
+        let jb = budgets[bi]
+        let w = rpt_deep_chain_build(14u64)
+        w.jpos_budget = jb
+        let nj = w.joints.len()
+        let jp_max = 0u64
+        let t = 0u64
+        while t < 150u64 {
+            if t == 5u64 {
+                assert rigid_apply_impulse(mut w, 13u64, v3(kick_mag, 0.0f32, 0.0f32))
+            }
+            rigid_step(mut w, dt, g)
+            if w.last_jpos_iters > jp_max { jp_max = w.last_jpos_iters }
+            t = t + 1u64
+        }
+        // The collapse profile AT EVERY BUDGET: the pass ceiling (the one-shot
+        // + residue-exit regime - a sequential revert returns 28-64) and the
+        // end-of-step stretch inside the micro-milli floor (the pre-R32 sweep's
+        // 503 @ 1 / 11 @ 52 monotonic dependence is gone).
+        assert jp_max <= 8u64
+        let end_abs = 0.0f32
+        let ji = 0u64
+        while ji < nj {
+            end_abs = end_abs + rpt_joint_err(w, ji)
+            ji = ji + 1u64
+        }
+        assert end_abs < RPT_R32_COLLAPSE_BAND
+        bi = bi + 1u64
+    }
+    return true
+}
+
+test "rigid prop: R32 budget-invariance face - the gated class's position lane collapses at ANY budget (the re-measurement's verdict)" {
+    assert rpt_r32_budget_invariance_run(94111u64)
+    assert rpt_r32_budget_invariance_run(94112u64)
+    assert rpt_r32_budget_invariance_run(94113u64)
+}
+
+/// R32 probe: the POSITION-LANE linearized system's off-band violation count.
+/// rb_project_joint_position's distance rows move POSITIONS only (no angular
+/// lane), so the linearized constraint system is A = J W J^T with W =
+/// diag(inv_mass) over awake bodies (sleeping sides take zero share - the
+/// projection's own gate) and NO inertia terms. Row i's gradient: +n_i at
+/// body a, -n_i at body b (world anchors contribute nothing). Assembled dense
+/// from live state; off-band = |i-k| > 1 with a non-zero entry. Returns
+/// (offband_count, row_count, band_nonzero_count).
+fn rpt_poslane_offband_count(w: RigidWorld) -> (u64, u64, u64) {
+    let nj = w.joints.len()
+    let row_list = Vec.new<u64>()
+    let ji = 0u64
+    while ji < nj {
+        let j = w.joints[ji]
+        if (j.kind == RB_JOINT_DISTANCE) && !((j.spring_k > 0.0f32) || (j.spring_d > 0.0f32)) {
+            row_list.push(ji)
+        }
+        ji = ji + 1u64
+    }
+    let m = row_list.len()
+    if m == 0u64 { return (0u64, 0u64, 0u64) }
+    // Per-row gradient + endpoint weights (the projection's own gates).
+    let Ng = Vec.new<Vec3>()
+    let Wa = Vec.new<f32>()
+    let Wb = Vec.new<f32>()
+    let gli = 0u64
+    while gli < m {
+        let j = w.joints[row_list[gli]]
+        let ba = w.bodies[j.a]
+        let ima = if ba.sleeping { 0.0f32 } else { ba.inv_mass }
+        let (pa, pb, _, _) = rb_joint_anchors(w, j)
+        let dv = v3_sub(pa, pb)
+        let dist = v3_len(dv)
+        let nd = v3_scale(dv, 1.0f32 / dist)
+        Ng.push(nd)
+        Wa.push(ima)
+        let imb = 0.0f32
+        if j.b != RIGID_JOINT_WORLD {
+            let bb = w.bodies[j.b]
+            if !bb.sleeping { imb = bb.inv_mass }
+        }
+        Wb.push(imb)
+        gli = gli + 1u64
+    }
+    // Dense A = J W J^T (translation-only): A[i][k] = sum over shared bodies
+    // of sign_i(b)*sign_k(b)*w_b*(n_i . n_k).
+    let band_nz = 0u64
+    let offband = 0u64
+    let vi = 0u64
+    while vi < m {
+        let vk = 0u64
+        while vk < m {
+            let rj = w.joints[row_list[vi]]
+            let rk = w.joints[row_list[vk]]
+            let dd = v3_dot(Ng[vi], Ng[vk])
+            let av = 0.0f32
+            if rj.a == rk.a {
+                av = av + Wa[vi] * dd
+            }
+            if (rk.b != RIGID_JOINT_WORLD) && (rj.a == rk.b) {
+                av = av - Wa[vi] * dd
+            }
+            if (rj.b != RIGID_JOINT_WORLD) && (rj.b == rk.a) {
+                av = av - Wb[vi] * dd
+            }
+            if (rj.b != RIGID_JOINT_WORLD) && (rj.b == rk.b) {
+                av = av + Wb[vi] * dd
+            }
+            if av != 0.0f32 {
+                let span = if vi > vk { vi - vk } else { vk - vi }
+                if span > 1u64 {
+                    offband = offband + 1u64
+                } else {
+                    band_nz = band_nz + 1u64
+                }
+            }
+            vk = vk + 1u64
+        }
+        vi = vi + 1u64
+    }
+    return (offband, m, band_nz)
+}
+
+test "rigid prop: R32 position-lane radial rows are tridiagonal (direct-solve applicability probe)" {
+    // Characterization (the R32 re-measurement's PART 0d, measured): the
+    // position lane's translation-only A = J W J^T carries EXACTLY zero
+    // off-band violations at every loaded state - the path topology couples
+    // only adjacent rows and the projection moves POSITIONS only (no inertia
+    // terms), so the structure is SIMPLER than the velocity lane's. The awake
+    // faces additionally carry REAL band coupling (the non-vacuity face - not
+    // a vacuous all-zero matrix); the settled/sphere faces trivially zero
+    // (sleeping weights are zero - recorded for completeness).
+    let dt = 1.0f32 / 60.0f32
+    let g = v3(0.0f32, -20.0f32, 0.0f32)
+    // Box d14 mid-transient (post-kick, all awake).
+    let wb = rpt_deep_chain_build(14u64)
+    let t = 0u64
+    while t < 20u64 {
+        if t == 5u64 {
+            assert rigid_apply_impulse(mut wb, 13u64, v3(4.0f32, 0.0f32, 0.0f32))
+        }
+        rigid_step(mut wb, dt, g)
+        t = t + 1u64
+    }
+    let (ob1, m1, bn1) = rpt_poslane_offband_count(wb)
+    assert ob1 == 0u64
+    assert m1 == 14u64
+    assert bn1 > 0u64
+    // Box d14 late swing (still awake).
+    let t2 = 0u64
+    while t2 < 180u64 {
+        rigid_step(mut wb, dt, g)
+        t2 = t2 + 1u64
+    }
+    let (ob2, _m2, bn2) = rpt_poslane_offband_count(wb)
+    assert ob2 == 0u64
+    assert bn2 > 0u64
+    // Sphere d10 mid-window (the mandate-excluded class - the probe confirms
+    // the structure holds there too; the lane's exclusion is mandate-driven,
+    // not structural - the R31 finding extended to the position lane).
+    let ws = rpt_r24_sphere_build(94121u64)
+    let t3 = 0u64
+    while t3 < 5u64 {
+        rigid_step(mut ws, dt, g)
+        t3 = t3 + 1u64
+    }
+    let (ob3, m3, _bn3) = rpt_poslane_offband_count(ws)
+    assert ob3 == 0u64
+    assert m3 == 10u64
 }

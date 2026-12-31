@@ -7603,3 +7603,238 @@ test "gltf: arithmetic zero-filled entropy decodes via zero-fill continuation (d
     assert img2.ok
     assert gtt_rgba_eq(img.rgba.view_of(), img2.rgba.view_of())
 }
+
+// ---------------------------------------------------------------------------
+// PART 28 - import-validation hardening bundle (Arc A deepening part 28).
+// Three coherent validation/reporting gaps closed in one pass:
+//   (a) slot scale/strength RANGE validation - DECIDED (no new refusals):
+//       the spec states no bounds beyond numeric type on KHR_texture_transform
+//       scale / the textureInfo scale+strength params; the repo's validator
+//       pattern enforces spec-stated bounds and invents none (metallicFactor
+//       [0,1], emissiveStrength >= 0 are the spec-stated precedents). The
+//       EXISTING finiteness gates are the complete domain - now witness-pinned
+//       for the first time (the GTT28_TTOVR/GTT28_SLOVR overflow literals;
+//       both gates were previously unpinned), alongside the accept-face pins
+//       (negative/zero/large scale bake exact; slot params store verbatim).
+//   (b) base_tex_coord payload-skip report - NEW GLTF_R_BASE_TEXCOORD_INERT
+//       (code 11): fires per material when the base lane ends at -1 (payload
+//       skip OR source-less chain) AND base_tex_coord == 1 (the stored coord
+//       is inert - the wire's base_tex_uv1 derive gates on base_tex >= 0).
+//       Controls pin the fire condition's exact shape (tc0 skip silent, tc1
+//       resolve clean).
+//   (c) post-bake finiteness - the morph-delta lanes' decode-time finiteness
+//       gate (GLTF_E_MORPH): non-finite delta bytes (NaN/Inf bit patterns
+//       written DIRECTLY into binary buffers - the one hole the JSON layer's
+//       NaN/Infinity token refusal cannot cover) now refuse at decode instead
+//       of propagating through gt_morph_local at nonzero weight. The accept
+//       pair proves no over-rejection. RETAINED residuals (documented, out of
+//       scope): base POSITION/NORMAL/UV0 status quo + accumulation overflow.
+// Asset provenance: the GTT28_*/MFD28_* constants live in the part-28
+// appendix sections of runtime/gltf_tex_test_data.blood /
+// runtime/gltf_morph_test_data.blood (hand-authored via
+// /tmp/probe28/gen_part28_assets.py; carry-over-on-regen notes there).
+// ---------------------------------------------------------------------------
+
+test "gltf: part-28 morph-delta finiteness battery (4 cases, codes + empty payloads)" {
+    // Every case is a minimal morph quad whose target carries a finite-zero
+    // POSITION delta (the importer requires a POSITION ref per target) PLUS
+    // a non-finite component in the role-under-test lane - so the refusal is
+    // attributable to the finiteness gate, not the role check:
+    //   NANPOS - POSITION delta v0.x = quiet NaN (0x7FC00000).
+    //   INFPOS - POSITION delta v1.y = +Inf (0x7F800000).
+    //   NANNRM - NORMAL   delta v2.z = quiet NaN.
+    //   NANTAN - TANGENT  delta v3.x = quiet NaN (VEC4 lane; the scan covers
+    //            the kept xyz - the unused w never reaches the blend).
+    // All refuse GLTF_E_MORPH (30) - the morph DOMAIN class (the same class
+    // that owns the default-weight finiteness refusal at parse).
+    assert gtm_rj_case(MFD28_NANPOS_GLB, GLTF_E_MORPH, "mfd28_nanpos")
+    assert gtm_rj_case(MFD28_INFPOS_GLB, GLTF_E_MORPH, "mfd28_infpos")
+    assert gtm_rj_case(MFD28_NANNRM_GLB, GLTF_E_MORPH, "mfd28_nannrm")
+    assert gtm_rj_case(MFD28_NANTAN_GLB, GLTF_E_MORPH, "mfd28_nantan")
+}
+
+test "gltf: part-28 morph-delta finiteness accept pair - finite delta blends exact + determinism" {
+    // MFD28_OK is the ACCEPT PAIR of NANPOS: identical structure, the NaN
+    // component replaced by 1.0. The gate must NOT over-reject: the import
+    // succeeds and the pinned blend (weights [1.0], delta v0 = (1,0,0)) is
+    // element-wise exact; the zero-delta fast path keeps normals bit-faithful.
+    let imp = gltf_import(MFD28_OK_GLB)
+    assert imp.ok
+    assert imp.err == GLTF_OK
+    assert imp.meshes.len() == 1u64
+    let mo = gltf_morphed_world_meshes(imp, 0i64, gts_f32v([1.0f32]))
+    assert mo.is_some()
+    if mo is .Some(m) {
+        assert m.vert_n == MFD28_VERT_N
+        assert gts_pos_eq(m, MFD28_OK_POS, MFD28_VERT_N)
+        assert gts_nrm_eq(m, MFD28_OK_NRM, MFD28_VERT_N)
+    }
+    // w=0 identity still holds (the fast path is untouched by the gate).
+    let w0o = gltf_morphed_world_meshes(imp, 0i64, gts_f32v([0.0f32]))
+    assert w0o.is_some()
+    let wm = gltf_world_meshes(imp)
+    if w0o is .Some(w0) {
+        assert gts_mesh_full_eq(w0, wm[0])
+    }
+    // Determinism: double import + double bake element-wise identical.
+    let imp2 = gltf_import(MFD28_OK_GLB)
+    assert imp2.ok
+    let mo2 = gltf_morphed_world_meshes(imp2, 0i64, gts_f32v([1.0f32]))
+    assert mo2.is_some()
+    if mo is .Some(ma) && mo2 is .Some(mb) {
+        assert gts_mesh_full_eq(ma, mb)
+    }
+}
+
+test "gltf: part-28 base_tex_coord inert report - texCoord 1 + undecodable payload fires" {
+    // baseColorTexture {texCoord: 1} over a signature-only junk PNG: the
+    // payload skip leaves base_tex -1, so the stored coord cannot route (the
+    // wire's base_tex_uv1 derive gates on base_tex >= 0) - the new report
+    // surfaces that context. Report composition (deterministic order):
+    // aggregate TEXTURE_SKIPPED(0) [parse-time table diagnostic], per-mat
+    // TEXTURE_SKIPPED(0) [the payload skip], BASE_TEXCOORD_INERT(0) - 3 total.
+    let imp = gltf_import(GTT28_BTI_TC1_BADPNG_GLB)
+    assert imp.ok
+    assert imp.mats.len() == 1u64
+    assert imp.mats[0].base_tex == -1i64
+    assert imp.mats[0].base_tex_coord == 1u64
+    assert imp.texs.len() == 0u64
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 2u64
+    assert gt_count_kind(imp.reports, GLTF_R_BASE_TEXCOORD_INERT) == 1u64
+    assert imp.reports.len() == 3u64
+    // Order: the INERT report sits with the base-lane diagnostics (last here -
+    // no slots on this asset).
+    assert imp.reports[2].kind == GLTF_R_BASE_TEXCOORD_INERT
+    assert imp.reports[2].index == 0u64
+}
+
+test "gltf: part-28 base_tex_coord inert report - source-less chain path fires" {
+    // The OTHER path to base_tex -1: a legal-but-empty texture (no source).
+    // Same report shape as the payload-skip face (the post-resolution
+    // condition is identical).
+    let imp = gltf_import(GTT28_BTI_TC1_NOSRC_GLB)
+    assert imp.ok
+    assert imp.mats[0].base_tex == -1i64
+    assert imp.mats[0].base_tex_coord == 1u64
+    assert imp.texs.len() == 0u64
+    assert gt_count_kind(imp.reports, GLTF_R_TEXTURE_SKIPPED) == 2u64
+    assert gt_count_kind(imp.reports, GLTF_R_BASE_TEXCOORD_INERT) == 1u64
+    assert imp.reports.len() == 3u64
+    assert imp.reports[2].kind == GLTF_R_BASE_TEXCOORD_INERT
+    assert imp.reports[2].index == 0u64
+}
+
+test "gltf: part-28 base_tex_coord inert controls - tc0 skip silent, tc1 resolve clean" {
+    // CONTROL 1: texCoord 0 (the default routing) + junk payload - the coord
+    // carries no special intent, so NOTHING extra fires (TEXTURE_SKIPPED
+    // only: aggregate + per-mat = 2; ZERO INERT).
+    let c0 = gltf_import(GTT28_BTI_TC0_BADPNG_GLB)
+    assert c0.ok
+    assert c0.mats[0].base_tex == -1i64
+    assert c0.mats[0].base_tex_coord == 0u64
+    assert gt_count_kind(c0.reports, GLTF_R_TEXTURE_SKIPPED) == 2u64
+    assert gt_count_kind(c0.reports, GLTF_R_BASE_TEXCOORD_INERT) == 0u64
+    assert c0.reports.len() == 2u64
+    // CONTROL 2: texCoord 1 + VALID payload - the coord is load-bearing (the
+    // wire routes base_tex_uv1), so NOTHING fires beyond the aggregate
+    // table-present diagnostic (status quo); base_tex resolves.
+    let ok = gltf_import(GTT28_BTI_TC1_OK_GLB)
+    assert ok.ok
+    assert ok.mats[0].base_tex == 0i64
+    assert ok.mats[0].base_tex_coord == 1u64
+    assert ok.texs.len() == 1u64
+    assert gt_count_kind(ok.reports, GLTF_R_TEXTURE_SKIPPED) == 1u64
+    assert gt_count_kind(ok.reports, GLTF_R_BASE_TEXCOORD_INERT) == 0u64
+    assert ok.reports.len() == 1u64
+}
+
+test "gltf: part-28 inert report determinism - double import element-wise identical" {
+    let a = gltf_import(GTT28_BTI_TC1_BADPNG_GLB)
+    let b = gltf_import(GTT28_BTI_TC1_BADPNG_GLB)
+    assert a.ok && b.ok
+    assert a.reports.len() == b.reports.len()
+    let i = 0u64
+    while i < a.reports.len() {
+        assert a.reports[i].kind == b.reports[i].kind
+        assert a.reports[i].index == b.reports[i].index
+        i = i + 1u64
+    }
+    assert a.mats[0].base_tex == b.mats[0].base_tex
+    assert a.mats[0].base_tex_coord == b.mats[0].base_tex_coord
+}
+
+test "gltf: part-28 transform scale-domain accepts - negative/zero/large bake exact" {
+    // The item-(a) DECISION's accept face: the spec states NO bounds beyond
+    // numeric type on KHR_texture_transform scale, so negative (UV mirror),
+    // zero (degenerate-but-well-defined affine map) and large (heavy tiling)
+    // scales all IMPORT and bake element-wise exact through the pinned tree
+    // (rot=0 reduces every term to an exact dyadic f32 product; the oracle
+    // streams come from the generator's independent bake_uv reference,
+    // permuted to the importer's output vertex order). Any future accidental
+    // refusal fires HERE.
+    let neg = gltf_import(GTT28_TXS_NEG_GLB)
+    assert neg.ok
+    assert gtt_uv_eq(neg.meshes[0].mesh, GTT28_TXS_NEG_UV, 4u64)
+    assert neg.mats[0].base_tex == 0i64
+    let zero = gltf_import(GTT28_TXS_ZERO_GLB)
+    assert zero.ok
+    assert gtt_uv_eq(zero.meshes[0].mesh, GTT28_TXS_ZERO_UV, 4u64)
+    assert zero.mats[0].base_tex == 0i64
+    let big = gltf_import(GTT28_TXS_BIG_GLB)
+    assert big.ok
+    assert gtt_uv_eq(big.meshes[0].mesh, GTT28_TXS_BIG_UV, 4u64)
+    assert big.mats[0].base_tex == 0i64
+    // Determinism: double import of the negative-scale asset element-wise
+    // identical (UVs + reports).
+    let neg2 = gltf_import(GTT28_TXS_NEG_GLB)
+    assert neg2.ok
+    assert gtt_uv_eq(neg2.meshes[0].mesh, GTT28_TXS_NEG_UV, 4u64)
+    assert neg.reports.len() == neg2.reports.len()
+    let ri = 0u64
+    while ri < neg.reports.len() {
+        assert neg.reports[ri].kind == neg2.reports[ri].kind
+        assert neg.reports[ri].index == neg2.reports[ri].index
+        ri = ri + 1u64
+    }
+}
+
+test "gltf: part-28 slot scale/strength verbatim store - negative/zero extremes" {
+    // The slot-lane accept face of the item-(a) decision: textureInfo
+    // scale (NORMAL) / strength (OCCLUSION) store VERBATIM beyond finiteness
+    // (no spec-stated bounds to enforce). Two materials on the shared quad:
+    // mat0 NRM scale -2.0 + OCC strength -1.5; mat1 NRM scale 0.0 + OCC
+    // strength 0.0. All four slots reference the SAME image (dedup: one
+    // decode). Reports: aggregate TS(0) + NRM_STORED(0) + OCC_STORED(0) +
+    // NRM_STORED(1) + OCC_STORED(1) = 5 (GTT28_SLOT_EXT_REPORT_N).
+    let imp = gltf_import(GTT28_SLOT_EXT_GLB)
+    assert imp.ok
+    assert imp.mat_slots.len() == 8u64
+    assert imp.mat_slots[1].kind == GLTF_SLOT_NRM
+    assert imp.mat_slots[2].kind == GLTF_SLOT_OCC
+    assert imp.mat_slots[5].kind == GLTF_SLOT_NRM
+    assert imp.mat_slots[6].kind == GLTF_SLOT_OCC
+    assert imp.mat_slots[1].scale == -2.0f32
+    assert imp.mat_slots[2].strength == -1.5f32
+    assert imp.mat_slots[5].scale == 0.0f32
+    assert imp.mat_slots[6].strength == 0.0f32
+    // All four resolved to the shared deduped record.
+    assert imp.mat_slots[1].tex == 0i64
+    assert imp.mat_slots[2].tex == 0i64
+    assert imp.mat_slots[5].tex == 0i64
+    assert imp.mat_slots[6].tex == 0i64
+    assert imp.texs.len() == 1u64
+    assert imp.reports.len() == GTT28_SLOT_EXT_REPORT_N
+}
+
+test "gltf: part-28 finiteness-gate witnesses - f32 overflow literals refuse" {
+    // The item-(a) decision's REJECT face - the EXISTING finiteness gates'
+    // FIRST witnesses (both previously unpinned). A finite-f64 literal
+    // (1e300, verified empirically to survive as_f64) overflows f32 at the
+    // parse-time conversion: the transform lane refuses GLTF_E_EXT_PAYLOAD
+    // (31, the curated-extension semantic class) and the slot lane refuses
+    // GLTF_E_TEXTURE (28, the texture-reference/domain class). This pins the
+    // gates that ARE the complete spec-correct domain for scale/strength -
+    // any future loosening (accepting non-finite scale/strength) fires here.
+    assert gtt_rj_case(GTT28_TTOVR_GLB, GLTF_E_EXT_PAYLOAD, "part28_ttover")
+    assert gtt_rj_case(GTT28_SLOVR_GLB, GLTF_E_TEXTURE, "part28_slovr")
+}
