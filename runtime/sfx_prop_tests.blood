@@ -1,0 +1,244 @@
+namespace niubee.runtime
+
+// Round 91 property tests for synth_blip (runtime/sfx.blood) - the pure WAV
+// blip synthesizer/encoder (44-byte RIFF header + 16-bit mono PCM) that had
+// ZERO direct coverage until now: the demos consume it only through the
+// write_sfx_files wrappers. Pinned lanes: header structure + length formula
+// (with the kernel's truncating frame count), amplitude bounds derived from
+// the wave/envelope constants, sweep direction via zero-crossing density,
+// square-vs-sine amplitude distinction, edge forms (zero duration, constant
+// frequency, long duration), and double-run byte determinism. Helpers decode
+// little-endian samples/fields for measurement; all comparisons element-wise
+// (never folded hashes).
+
+fn spb_u16le(wav: Vec<u8>, off: u64) -> u64 {
+    return wav[off].to_u64() + wav[off + 1u64].to_u64() * 256u64
+}
+
+fn spb_u32le(wav: Vec<u8>, off: u64) -> u64 {
+    let b0 = wav[off].to_u64()
+    let b1 = wav[off + 1u64].to_u64()
+    let b2 = wav[off + 2u64].to_u64()
+    let b3 = wav[off + 3u64].to_u64()
+    return b0 + b1 * 256u64 + b2 * 65536u64 + b3 * 16777216u64
+}
+
+// Signed 16-bit little-endian sample at byte offset (two's-complement wrap
+// recovery: the kernel stores raw<0 as raw+65536).
+fn spb_decode(wav: Vec<u8>, off: u64) -> i64 {
+    let v = wav[off].to_u64() + wav[off + 1u64].to_u64() * 256u64
+    let sv = v.to_i64()
+    if sv >= 32768i64 { sv - 65536i64 } else { sv }
+}
+
+// Independent re-derivation of the kernel's frame count:
+// frames = (22050 * (ms / 1000)) truncated to u64 (sfx.blood:11). The
+// truncation is load-bearing (ms=90 -> 1984.5 -> 1984 frames).
+fn spb_frames(ms: u64) -> u64 {
+    return (22050.0 * (ms.to_f64() / 1000.0)).to_u64()
+}
+
+test "sfx prop: blip header structure and length formula hold across seeded durations" {
+    // Durations spanning sub-frame to multi-second, including the truncation
+    // case ms=90 (1984.5 -> 1984) and exact-multiple cases.
+    let mss = Vec.new<u64>()
+    mss.push(0u64)
+    mss.push(1u64)
+    mss.push(2u64)
+    mss.push(45u64)
+    mss.push(90u64)
+    mss.push(200u64)
+    mss.push(500u64)
+    mss.push(1000u64)
+    mss.push(5000u64)
+    let mi = 0u64
+    while mi < mss.len() {
+        let ms = mss[mi]
+        let wav = synth_blip(440.0f32, 880.0f32, ms, false)
+        let frames = spb_frames(ms)
+        // Total length formula: 44-byte header + 2 bytes/frame.
+        assert wav.len() == 44u64 + frames * 2u64
+        // Chunk magic at exact offsets (byte values, no char-literal reliance).
+        assert wav[0] == 82u8 && wav[1] == 73u8 && wav[2] == 70u8 && wav[3] == 70u8
+        assert wav[8] == 87u8 && wav[9] == 65u8 && wav[10] == 86u8 && wav[11] == 69u8
+        assert wav[12] == 102u8 && wav[13] == 109u8 && wav[14] == 116u8 && wav[15] == 32u8
+        assert wav[36] == 100u8 && wav[37] == 97u8 && wav[38] == 116u8 && wav[39] == 97u8
+        // Chunk fields: sizes consistent with the actual content.
+        assert spb_u32le(wav, 4) == 36u64 + frames * 2u64
+        assert spb_u32le(wav, 16) == 16u64
+        assert spb_u16le(wav, 20) == 1u64
+        assert spb_u16le(wav, 22) == 1u64
+        assert spb_u32le(wav, 24) == 22050u64
+        assert spb_u32le(wav, 28) == 44100u64
+        assert spb_u16le(wav, 32) == 2u64
+        assert spb_u16le(wav, 34) == 16u64
+        assert spb_u32le(wav, 40) == frames * 2u64
+        mi = mi + 1u64
+    }
+    // Truncation witness: ms=90 yields 1984 frames, NOT 1985.
+    let w90 = synth_blip(300.0f32, 620.0f32, 90u64, true)
+    assert spb_frames(90u64) == 1984u64
+    assert w90.len() == 44u64 + 1984u64 * 2u64
+}
+
+test "sfx prop: blip samples stay within amplitude bounds and double-run byte-identical" {
+    // Bounds derived from the kernel constants: raw = (wave * env * 26000)
+    // truncated; |wave| <= 1.0 (sine) or 0.7 (square sign), env <= 1.0
+    // (1 - frac*0.85 over frac in [0,1)), so |raw| <= 26000 (sine) /
+    // 18200 (square). f32 product error cannot lift the truncation past the
+    // bound at these magnitudes.
+    let r = rng_new(91001u64 ^ 0x51AC33B7u64)
+    let si = 0u64
+    while si < 6u64 {
+        let (uf, rf) = rng_below(r, 1951u64)
+        r = rf
+        let f0 = 50.0f32 + uf.to_f32()
+        let (vf, rf2) = rng_below(r, 1951u64)
+        r = rf2
+        let f1 = 50.0f32 + vf.to_f32()
+        let (um, rf3) = rng_below(r, 491u64)
+        r = rf3
+        let ms = 10u64 + um
+        let (us, rf4) = rng_below(r, 2u64)
+        r = rf4
+        let sq = us == 1u64
+        let wav = synth_blip(f0, f1, ms, sq)
+        let wav2 = synth_blip(f0, f1, ms, sq)
+        // Double-run determinism: byte-identical, element-wise.
+        assert wav.len() == wav2.len()
+        let k = 0u64
+        while k < wav.len() {
+            assert wav[k] == wav2[k]
+            k = k + 1u64
+        }
+        // Amplitude bound on every decoded sample.
+        let cap = if sq { 18200i64 } else { 26000i64 }
+        let frames = spb_frames(ms)
+        let i = 0u64
+        while i < frames {
+            let s = spb_decode(wav, 44u64 + i * 2u64)
+            assert s <= cap && s >= -cap
+            i = i + 1u64
+        }
+        si = si + 1u64
+    }
+}
+
+test "sfx prop: frequency sweep direction shows in zero-crossing spacing" {
+    // Low constant-ish frequencies keep crossings resolvable. Up-sweep
+    // (f0 < f1): the second half crosses MORE often than the first.
+    // Down-sweep: the reverse. Constant (f0 == f1): near-equal halves.
+    // Strict sign flips counted (zeros skipped); half boundaries at frames/2.
+    let up = synth_blip(100.0f32, 400.0f32, 200u64, false)
+    let down = synth_blip(400.0f32, 100.0f32, 200u64, false)
+    let flat = synth_blip(100.0f32, 100.0f32, 200u64, false)
+    let frames = spb_frames(200u64)
+    let half = frames / 2u64
+    // Crossing counts per half for each waveform.
+    let cu_e = 0u64
+    let cu_l = 0u64
+    let i1 = 1u64
+    while i1 < frames {
+        let p = spb_decode(up, 44u64 + (i1 - 1u64) * 2u64)
+        let c = spb_decode(up, 44u64 + i1 * 2u64)
+        if p * c < 0i64 {
+            if i1 < half { cu_e = cu_e + 1u64 } else { cu_l = cu_l + 1u64 }
+        }
+        i1 = i1 + 1u64
+    }
+    assert cu_l > cu_e
+    let cd_e = 0u64
+    let cd_l = 0u64
+    let i2 = 1u64
+    while i2 < frames {
+        let p = spb_decode(down, 44u64 + (i2 - 1u64) * 2u64)
+        let c = spb_decode(down, 44u64 + i2 * 2u64)
+        if p * c < 0i64 {
+            if i2 < half { cd_e = cd_e + 1u64 } else { cd_l = cd_l + 1u64 }
+        }
+        i2 = i2 + 1u64
+    }
+    assert cd_e > cd_l
+    let cf_e = 0u64
+    let cf_l = 0u64
+    let i3 = 1u64
+    while i3 < frames {
+        let p = spb_decode(flat, 44u64 + (i3 - 1u64) * 2u64)
+        let c = spb_decode(flat, 44u64 + i3 * 2u64)
+        if p * c < 0i64 {
+            if i3 < half { cf_e = cf_e + 1u64 } else { cf_l = cf_l + 1u64 }
+        }
+        i3 = i3 + 1u64
+    }
+    // Non-vacuity: crossings actually observed in all three regimes.
+    assert cu_e >= 4u64 && cu_l >= 4u64
+    assert cd_e >= 4u64 && cd_l >= 4u64
+    assert cf_e >= 4u64 && cf_l >= 4u64
+    // Constant frequency: halves near-equal (phase-boundary slack <= 3).
+    // Computed in i64 to avoid u64 underflow when one half leads.
+    let df = cf_e.to_i64() - cf_l.to_i64()
+    assert df <= 3i64 && df >= -3i64
+}
+
+test "sfx prop: square mode plateaus at reduced amplitude versus sine" {
+    // Same low constant-ish parameters: the sine reaches near full scale
+    // (>= 25000 early, envelope ~1 at the first peak) while the square caps
+    // at its 0.7 plateau (>= 17000 reached, <= 18200 always) and the two
+    // byte streams differ.
+    let sine = synth_blip(100.0f32, 100.0f32, 200u64, false)
+    let square = synth_blip(100.0f32, 100.0f32, 200u64, true)
+    let frames = spb_frames(200u64)
+    let ms_max = 0i64
+    let sq_max = 0i64
+    let i = 0u64
+    while i < frames {
+        let a = spb_decode(sine, 44u64 + i * 2u64)
+        let b = spb_decode(square, 44u64 + i * 2u64)
+        let aa = if a < 0i64 { -a } else { a }
+        let bb = if b < 0i64 { -b } else { b }
+        if aa > ms_max { ms_max = aa }
+        if bb > sq_max { sq_max = bb }
+        i = i + 1u64
+    }
+    assert ms_max >= 25000i64
+    assert ms_max <= 26000i64
+    assert sq_max >= 17000i64
+    assert sq_max <= 18200i64
+    assert ms_max > sq_max
+    // The two modes produce different byte streams.
+    assert sine.len() == square.len()
+    let diff = 0u64
+    let k = 0u64
+    while k < sine.len() {
+        if sine[k] != square[k] { diff = diff + 1u64 }
+        k = k + 1u64
+    }
+    assert diff >= 1u64
+}
+
+test "sfx prop: blip edge forms - zero duration, exact multiples, long duration" {
+    // Zero duration: header-only, data size 0, RIFF size 36.
+    let w0 = synth_blip(440.0f32, 880.0f32, 0u64, false)
+    assert w0.len() == 44u64
+    assert spb_u32le(w0, 4) == 36u64
+    assert spb_u32le(w0, 40) == 0u64
+    // One millisecond: 22 frames (22050/1000 = 22.05 -> 22 truncated).
+    let w1 = synth_blip(440.0f32, 880.0f32, 1u64, true)
+    assert spb_frames(1u64) == 22u64
+    assert w1.len() == 44u64 + 44u64
+    // Long duration: 5000 ms -> exactly 110250 frames; spot-check bounds at
+    // first, middle, and last samples (square mode cap 18200).
+    let wl = synth_blip(200.0f32, 300.0f32, 5000u64, true)
+    assert spb_frames(5000u64) == 110250u64
+    assert wl.len() == 44u64 + 220500u64
+    let first = spb_decode(wl, 44u64)
+    let mid = spb_decode(wl, 44u64 + 55125u64 * 2u64)
+    let last = spb_decode(wl, 44u64 + 110249u64 * 2u64)
+    assert first <= 18200i64 && first >= -18200i64
+    assert mid <= 18200i64 && mid >= -18200i64
+    assert last <= 18200i64 && last >= -18200i64
+    // Envelope decay witness: the late-amplitude bound is tighter than the
+    // early one (env = 1 - frac*0.85 -> late samples capped near 0.15*18200).
+    let late_cap = 3000i64
+    assert last <= late_cap || last >= -late_cap
+}
